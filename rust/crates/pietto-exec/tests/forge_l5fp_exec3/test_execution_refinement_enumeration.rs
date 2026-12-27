@@ -5,10 +5,11 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
+use pietto_exec::_project::project_execution::ExecutionLimits;
 use pietto_exec::_project::project_execution_reader::NativeMeta;
 use pietto_exec::_project::project_refinement_enumeration::{Enumeration, PageRequest};
 use pietto_exec::_project::project_refinement_order::{
-    Coordinate, CoordinateAddress, before, check_coordinates, check_value, compare,
+    Coordinate, CoordinateAddress, KeyOrder, before, check_coordinates, check_value, compare,
     integer_coordinate,
 };
 use pietto_exec::_project::project_refinement_rendering::{NativeStatement, r#ref, render};
@@ -21,8 +22,8 @@ use pyvalue::PyStr;
 use pyvalue::json::Value as Json;
 
 use super::common::{
-    CLOCK, Truth, environment, int, observed_enumerator, page_metadata, page_query, refined,
-    sql_truth, text,
+    CLOCK, Truth, environment, int, observed_enumerator, observed_within, page_metadata,
+    page_query, refined, sql_truth, text,
 };
 use crate::forge::fixture;
 
@@ -31,6 +32,14 @@ const HIGH: i64 = i64::MAX;
 
 fn address(name: &str) -> CoordinateAddress {
     CoordinateAddress::Tuple(vec![CoordinateAddress::Str(name.to_owned())])
+}
+
+fn key_order(descending: bool, nulls_first: bool) -> KeyOrder {
+    KeyOrder {
+        descending,
+        nulls_first,
+        nullable: true,
+    }
 }
 
 fn opt(value: Option<i64>) -> PyValue {
@@ -48,20 +57,20 @@ fn debug<T: std::fmt::Debug>(value: &T) -> String {
 /// tests/test_execution_refinement_enumeration.py::test_native_and_client_comparators_match_literal_order
 #[test]
 fn test_native_and_client_comparators_match_literal_order() {
-    let cases: [(&str, &str, [Option<i64>; 4]); 4] = [
-        ("postgres", "asc", [Some(-1), Some(0), Some(1), None]),
-        ("postgres", "desc", [None, Some(1), Some(0), Some(-1)]),
-        ("mysql", "asc", [None, Some(-1), Some(0), Some(1)]),
-        ("mysql", "desc", [Some(1), Some(0), Some(-1), None]),
+    let cases: [(bool, bool, [Option<i64>; 4]); 4] = [
+        (false, false, [Some(-1), Some(0), Some(1), None]),
+        (true, true, [None, Some(1), Some(0), Some(-1)]),
+        (false, true, [None, Some(-1), Some(0), Some(1)]),
+        (true, false, [Some(1), Some(0), Some(-1), None]),
     ];
-    for (family, direction, ordered) in cases {
+    for (descending, nulls_first, ordered) in cases {
+        let order = key_order(descending, nulls_first);
         // `replace(integer_coordinate(("test",), -1, 1), nullable=True)`
         let coordinate = Coordinate {
             nullable: true,
             ..integer_coordinate(address("test"), -1, 1)
         };
-        let expression =
-            before(&[r#ref("a", "v")], &[r#ref("b", "v")], &[direction], family).expect("before");
+        let expression = before(&[r#ref("a", "v")], &[r#ref("b", "v")], &[order]).expect("before");
         for (i, a) in ordered.iter().enumerate() {
             for (j, b) in ordered.iter().enumerate() {
                 let values = HashMap::from([(("a", "v"), *a), (("b", "v"), *b)]);
@@ -70,8 +79,7 @@ fn test_native_and_client_comparators_match_literal_order() {
                     &[opt(*a)],
                     &[opt(*b)],
                     std::slice::from_ref(&coordinate),
-                    &[direction],
-                    family,
+                    &[order],
                 )
                 .expect("compare");
                 assert_eq!(order, (i as i32 - j as i32).signum());
@@ -98,8 +106,7 @@ fn test_mixed_direction_nullable_tuple_has_no_unknown_holes() {
     let expression = before(
         &[r#ref("a", "x"), r#ref("a", "y")],
         &[r#ref("b", "x"), r#ref("b", "y")],
-        &["asc", "desc"],
-        "postgres",
+        &[key_order(false, false), key_order(true, true)],
     )
     .expect("before");
     for (i, a) in ordered.iter().enumerate() {
@@ -115,8 +122,7 @@ fn test_mixed_direction_nullable_tuple_has_no_unknown_holes() {
                 &[opt(a.0), opt(a.1)],
                 &[opt(b.0), opt(b.1)],
                 &[coordinate.clone(), coordinate.clone()],
-                &["asc", "desc"],
-                "postgres",
+                &[key_order(false, false), key_order(true, true)],
             )
             .expect("compare");
             assert_eq!(order, (i as i32 - j as i32).signum());
@@ -222,24 +228,44 @@ fn test_full_page_is_not_eof_and_equal_payload_copies_survive() {
     );
 }
 
-/// A recovery page reads a `char(n)` column of its source as text, and does not verify without the
-/// cast: the column itself ignores or loses the spaces at its end.
+/// A recovery page reads a `char(n)` column of its source as text and a column of another collation
+/// under the binary one, and does not verify without either: the column itself ignores or loses the
+/// spaces at its end, or orders its keys otherwise.
 #[test]
-fn a_page_reads_a_char_column_as_text() {
-    for (target, stored, char, column, close) in [
+fn a_page_reads_a_char_column_as_text_and_a_collation_as_the_binary_one() {
+    let my_char = " AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_0900_bin";
+    for (target, stored, char, column, first, close) in [
         (
             "postgres",
             r#"{"kind":"pg_text"}"#,
             r#"{"kind":"pg_char","length":64}"#,
             "\"text `\"\"é\"",
+            "CAST(",
             " AS pg_catalog.text)",
+        ),
+        (
+            "postgres",
+            r#""collation":"C""#,
+            r#""collation":"en_US.utf8""#,
+            "\"text `\"\"é\"",
+            "",
+            " COLLATE \"C\"",
         ),
         (
             "mysql",
             r#"{"kind":"my_varchar","length":64}"#,
             r#"{"kind":"my_char","length":64}"#,
             "`text ``\"é`",
-            " AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_0900_bin",
+            "CAST(",
+            my_char,
+        ),
+        (
+            "mysql",
+            r#""collation":"utf8mb4_0900_bin""#,
+            r#""collation":"utf8mb4_0900_ai_ci""#,
+            "`text ``\"é`",
+            "",
+            " COLLATE utf8mb4_0900_bin",
         ),
     ] {
         let (source, contract, policy) = fixture(&format!("bag/{target}"));
@@ -250,13 +276,13 @@ fn a_page_reads_a_char_column_as_text() {
             (query, native.expect("rendered"))
         };
         let (query, honest) = page(&contract.replace(stored, char));
-        verify_native(&honest, &query, None, None, None).expect("the cast verifies");
+        verify_native(&honest, &query, None, None, None).expect("the read verifies");
         // The source's CTE reads the column once, as `alias.column`.
         let cast = sql(&honest);
-        let end = cast.find(&format!("{column}{close}")).expect("a cast read");
-        let open = cast[..end].rfind("CAST(").expect("its CAST");
-        let read = &cast[open + "CAST(".len()..end + column.len()];
-        let plain = cast.replace(&format!("CAST({read}{close}"), read);
+        let end = cast.find(&format!("{column}{close}")).expect("the read");
+        let alias = cast[..end].rfind(['(', ' ']).expect("its alias") + 1;
+        let read = &cast[alias..end + column.len()];
+        let plain = cast.replace(&format!("{first}{read}{close}"), read);
         assert_eq!(plain, sql(&page(&contract).1), "{target}");
         let forged = NativeStatement {
             statement: honest.statement.clone(),
@@ -351,6 +377,35 @@ fn test_bad_pages_do_not_advance() {
         );
         assert_eq!(stream.progress(), (0, 0, false, true), "{damage}");
     }
+}
+
+/// A page past `batch_bytes` has another label than one past `max_rows` or `max_bytes`, as the
+/// batches of `execute()` have.
+#[test]
+fn a_page_past_the_batch_limit_is_no_budget_refusal() {
+    let query = page_query(false);
+    let page = |change: fn(&mut ExecutionLimits)| {
+        let mut limits = ExecutionLimits {
+            batch_rows: 2,
+            ..ExecutionLimits::default()
+        };
+        change(&mut limits);
+        let stream = observed_within(&query, limits, None, None).expect("enumeration");
+        let page = stream.request_page(None, None).expect("page");
+        let rows = [row(&[7, 0, 1]), row(&[8, 0, 2])];
+        stream.check_page(&page, &page_metadata(&query), &rows, "NORMAL", None, None)
+    };
+    // Three Ints in each row, of 16 bytes each.
+    page(|limits| limits.batch_bytes = 96).expect("a page at the limit");
+    let batch = "^REFINEMENT_BATCH_LIMIT$";
+    assert_py_err!(
+        page(|limits| limits.batch_bytes = 95),
+        ["ValueError"],
+        batch
+    );
+    // Past both limits, a page has the label of the attempt's rows, which `execute()` counts first.
+    let both = page(|limits| (limits.batch_bytes, limits.max_rows) = (95, 1));
+    assert_py_err!(both, ["ValueError"], "^REFINEMENT_RESOURCE_LIMIT$");
 }
 
 /// tests/test_execution_refinement_enumeration.py::test_every_page_of_an_attempt_binds_its_one_statement_time

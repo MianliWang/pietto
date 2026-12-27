@@ -648,10 +648,31 @@ pub fn compiled_join_rejections<E: crate::ports::EmissionPort + ?Sized>(
         Value::Str(text) => Ok(text.clone()),
         _ => Err(SchemaError::Python("TypeError")),
     };
+    // Only what the JOIN's own condition names: the program holds the conditions of every JOIN.
+    let mut pending = Vec::new();
+    for a in join
+        .get("equalities")?
+        .tuple()
+        .ok_or(SchemaError::Python("TypeError"))?
+    {
+        let record = a
+            .address()
+            .and_then(|address| records.get(address))
+            .ok_or(SchemaError::Python("KeyError"))?;
+        pending.extend([record.get("left")?, record.get("right")?]);
+    }
+    pending.push(join.get("predicate")?);
     let mut nodes: std::collections::HashMap<usize, ConditionNode> =
         std::collections::HashMap::new();
-    for (address, record) in records {
-        let key = id(&Value::Address((**address).clone()));
+    while let Some(value) = pending.pop() {
+        let key = id(value);
+        let Some((address, record)) = value
+            .address()
+            .filter(|_| !nodes.contains_key(&key))
+            .and_then(|address| Some((address, records.get(address)?)))
+        else {
+            continue;
+        };
         let node = match address.kind.as_str() {
             "read" => (
                 "read".to_owned(),
@@ -677,6 +698,7 @@ pub fn compiled_join_rejections<E: crate::ports::EmissionPort + ?Sized>(
                     .get("operands")?
                     .tuple()
                     .ok_or(SchemaError::Python("TypeError"))?;
+                pending.extend(operands);
                 (
                     kind,
                     Some(token),
@@ -839,6 +861,9 @@ mod compiled_rejection_tests {
                 a("join_equality", 0),
                 vec![Value::None, a("read", 2), a("literal", 0)],
             ),
+            // Only the JOIN's own condition is read: each of a hundred JOINs would otherwise
+            // read the conditions of all of them. This one, of another JOIN, says nothing.
+            (a("operation", 7), Vec::new()),
         ];
         let records: crate::_project::project_sql_plan::CompiledRecords = rows
             .into_iter()

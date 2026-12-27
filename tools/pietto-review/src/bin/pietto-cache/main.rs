@@ -10,7 +10,7 @@ mod disk;
 
 use pietto_cli_core::cli::on_command_stack;
 use pietto_emit::_project::project_sql_emission_cli::{
-    _EmissionContext, POLICIES, PreparedBatch, REWRITE_RULES,
+    _EmissionContext, DEFAULT_RULES, POLICIES, PreparedBatch, REWRITE_RULES,
 };
 use pietto_project_core::_project::trusted_source::require_trusted_sources;
 use sha2::{Digest, Sha256};
@@ -58,7 +58,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Option<Args> {
         "postgres" | "mysql" | "duckdb" | "sqlite"
     ) || flags
         .get("--kind")
-        .is_some_and(|s| !matches!(s.as_str(), "table" | "query"))
+        .is_some_and(|s| !matches!(s.as_str(), "table" | "query" | "check"))
     {
         return None;
     }
@@ -70,7 +70,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Option<Args> {
     }
     let rules = flags
         .entry("--rewrite-rules".into())
-        .or_insert("off".into());
+        .or_insert(DEFAULT_RULES.into());
     if !REWRITE_RULES.contains(&rules.as_str()) {
         return None;
     }

@@ -74,8 +74,9 @@ pub fn read_columns(path: &str, columns: &[ColumnSchema]) -> Result<Snapshot, Dr
                 sql_type,
                 not_null: !column.nullable,
                 collation: None,
+                collation_names: Vec::new(),
                 generated: false,
-                invisible: false,
+                invisible: None,
             }
         })
         .collect();

@@ -7,6 +7,7 @@ use pietto_diag::errors::{Diagnostic, Severity, SourceLocation, StrOrPath, sourc
 use pietto_sql::sql::model::SqlArtifact;
 use pyvalue::json::{DumpsOptions, Key, Value, dumps};
 use pyvalue::{PyError, PyErrorKind, PyInt, PyStr};
+use std::collections::BTreeMap;
 
 /// py: `cli_json.py:18`
 pub const _SCHEMA_VERSION: i64 = 1;
@@ -130,13 +131,24 @@ pub fn cli_error_to_json_dict(error: &CliError) -> Value {
     ])
 }
 
-/// py: `cli_json.py:84` — serialize one SQL artifact without changing its SQL text.
-pub fn artifact_to_json_dict(artifact: &SqlArtifact) -> Value {
-    json_object([
+/// What the artifacts of a file say beside their SQL, by their names: `measures` and
+/// `grouping_sets`.
+pub type ArtifactMembers = BTreeMap<String, Vec<(&'static str, Value)>>;
+
+/// py: `cli_json.py:84` — serialize one SQL artifact without changing its SQL text; `own` are its
+/// members beside the SQL.
+pub fn artifact_to_json_dict(artifact: &SqlArtifact, own: &[(&'static str, Value)]) -> Value {
+    let members = [
         ("kind", json_str(artifact.kind.value())),
         ("name", json_str(&artifact.name)),
         ("sql", json_str(&artifact.sql)),
-    ])
+    ];
+    let Value::Object(mut members) = json_object(members) else {
+        unreachable!("an object")
+    };
+    let own = own.iter();
+    members.extend(own.map(|(name, value)| (Key::Str(PyStr::from(*name)), value.clone())));
+    Value::Object(members)
 }
 
 fn diagnostics_to_json(
@@ -184,6 +196,7 @@ pub fn emit_sql_result_to_json_dict(
     cli_errors: &[std::sync::Arc<CliError>],
     artifacts: &[std::sync::Arc<SqlArtifact>],
     output: Option<&OutputStatus>,
+    members: &ArtifactMembers,
 ) -> Value {
     json_object([
         ("schema_version", json_int(_SCHEMA_VERSION)),
@@ -198,10 +211,89 @@ pub fn emit_sql_result_to_json_dict(
             Value::Array(
                 artifacts
                     .iter()
-                    .map(|artifact| artifact_to_json_dict(artifact))
+                    .map(|artifact| {
+                        let own = members.get(&artifact.name);
+                        artifact_to_json_dict(artifact, own.map_or(&[], Vec::as_slice))
+                    })
                     .collect(),
             ),
         ),
+        ("output", _output_to_json_dict(output)),
+    ])
+}
+
+/// One data rule of an emission: its catalog facts, the statement that counts its violations and
+/// the one that selects the violating rows.
+pub struct EmittedCheck<'a> {
+    pub name: &'a str,
+    pub kind: &'a str,
+    /// A declared check's form.
+    pub form: Option<&'a str>,
+    /// The relation whose rows the rule constrains.
+    pub source: &'a str,
+    /// The schema, where the connector writes one, and the name of the table of a source.
+    pub relation: Option<(Option<String>, String)>,
+    pub fields: &'a [String],
+    /// How the selected table or query relies on the rule.
+    pub roles: Vec<&'a str>,
+    pub sql: &'a str,
+    pub rows_sql: &'a str,
+}
+
+/// native: the document of `emit-sql FILE --kind check`, whose rules are all emitted; `owner` is
+/// the kind and name of what `--name` selected.
+pub fn check_emission_to_json_dict(
+    path: StrOrPath<'_>,
+    dialect: &str,
+    (kind, name): (&str, Option<&PyStr>),
+    checks: &[EmittedCheck<'_>],
+    diagnostics: &[std::sync::Arc<Diagnostic>],
+    output: Option<&OutputStatus>,
+) -> Value {
+    let check = |check: &EmittedCheck<'_>| {
+        json_object([
+            ("name", json_str(check.name)),
+            ("kind", json_str(check.kind)),
+            ("form", json_opt_str(check.form)),
+            ("source", json_str(check.source)),
+            (
+                "relation",
+                check
+                    .relation
+                    .as_ref()
+                    .map_or(Value::Null, |(namespace, name)| {
+                        json_object([
+                            ("namespace", json_opt_str(namespace.as_deref())),
+                            ("name", json_str(name.as_str())),
+                        ])
+                    }),
+            ),
+            (
+                "fields",
+                Value::Array(check.fields.iter().map(json_str).collect()),
+            ),
+            (
+                "roles",
+                Value::Array(check.roles.iter().copied().map(json_str).collect()),
+            ),
+            ("sql", json_str(check.sql)),
+            ("rows_sql", json_str(check.rows_sql)),
+        ])
+    };
+    json_object([
+        ("format", json_str("pietto.check-emission.v1")),
+        ("mode", json_str("file")),
+        ("dialect", json_str(dialect)),
+        (
+            "owner",
+            json_object([
+                ("module", json_opt_str(_path_text(Some(path)))),
+                ("kind", json_str(kind)),
+                ("name", json_opt_str(name)),
+            ]),
+        ),
+        ("checks", Value::Array(checks.iter().map(check).collect())),
+        ("diagnostics", diagnostics_to_json(diagnostics, Some(path))),
         ("output", _output_to_json_dict(output)),
     ])
 }
@@ -375,6 +467,7 @@ mod tests {
             &[],
             &[artifact],
             None,
+            &Default::default(),
         );
         assert_eq!(
             render_json_document(&doc).unwrap(),
@@ -439,6 +532,7 @@ mod tests {
                     StrOrPath::Str(&PyStr::from("out.sql")),
                     written,
                 )),
+                &Default::default(),
             ))
             .unwrap()
         };
@@ -459,7 +553,8 @@ mod tests {
                 &[],
                 &[],
                 &[],
-                None
+                None,
+                &Default::default()
             ))
             .unwrap(),
             "{\"schema_version\": 1, \"command\": \"emit-sql\", \"ok\": true, \"path\": null, \

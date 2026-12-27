@@ -19,17 +19,79 @@ class _Sets(_State):
         _need(None not in states, "SET operand nullability")
         return states
 
+    def set_digits(self, read):
+        """The digits of an operand's exact numbers: 19 for any Int."""
+        if read["realization"]["tag"] == "Int":
+            return 19, 0
+        domain = read["realization"]["domain"]
+        return domain["precision"], domain["scale"]
+
+    def set_none(self, read):
+        """Whether an operand has only None in a column."""
+        return read["realization"]["storage"] in (None, {"kind": "typed_null"})
+
+    def set_null(self, realization):
+        """The NULL of such an operand: PostgreSQL's names the type of the column."""
+        if self.family == "mysql":
+            return "NULL"
+        storage, digits = realization["storage"], ""
+        if realization["tag"] == "Decimal":
+            digits = "({precision}, {scale})".format(**storage)
+        collate = ' COLLATE "C"' if realization["tag"] == "Text" else ""
+        kind = storage["kind"].removeprefix("pg_")
+        return f"CAST(NULL AS pg_catalog.{kind}{digits}){collate}"
+
+    def set_fails(self, read, realization):
+        """Whether a value of an operand may have too many digits for its column."""
+        if realization["tag"] != "Decimal" or self.set_none(read):
+            return False
+        precision, scale = (realization["domain"][k] for k in ("precision", "scale"))
+        own, places = self.set_digits(read)
+        return places != scale and own - places > precision - scale
+
+    def set_cast(self, read, realization):
+        """The SQL around an operand's value whose digits are not its column's."""
+        if realization["tag"] != "Decimal" or self.set_none(read):
+            return None
+        precision, scale = (realization["domain"][k] for k in ("precision", "scale"))
+        _, places = self.set_digits(read)
+        if read["realization"]["tag"] == "Decimal" and places == scale:
+            return None
+        if self.family == "postgres":
+            return "CAST(", f" AS pg_catalog.numeric({precision}, {scale}))"
+        target = f"DECIMAL({precision},{scale})"
+        # MySQL's CAST gives the largest value for one that does not fit.
+        if self.set_fails(read, realization):
+            close = f" AS JSON), _utf8mb4'$' RETURNING {target} ERROR ON ERROR)"
+            return "JSON_VALUE(CAST(", close
+        return "CAST(", f" AS {target})"
+
     def set_realization(self, kind, quantifier, reads):
         """Independently derive one SET output's realization from operand reads."""
+        states = self.set_states(reads)
+        # A column that is only None in an operand has the type of the others.
+        reads = [read for read in reads if not self.set_none(read)]
+        _need(reads, "SET column of None alone")
         tags = {read["realization"]["tag"] for read in reads}
-        _need(len(tags) == 1, "SET column logical tags")
-        (tag,) = tags
+        _need(len(tags) == 1 or tags == {"Int", "Decimal"}, "SET column logical tags")
+        tag = "Decimal" if "Decimal" in tags else reads[0]["realization"]["tag"]
         union_all = (kind, quantifier) == ("union", "all")
         _need(
-            tag in {"Int", "Bool", "Text", "Decimal"}
-            or (union_all and tag == "Float")
-            or (tag == "Float" and all(_float_key(r["realization"]) for r in reads))
-            or (kind == "union" and tag == "Timestamp"),
+            tag
+            in {
+                "Int",
+                "Bool",
+                "Text",
+                "Decimal",
+                "Date",
+                "Timestamp",
+                "UUID",
+                "Instant",
+                "Duration",
+                "Enum",
+            }
+            or (union_all and tag in {"Float", "Bytes", "Json"})
+            or (tag == "Float" and all(_float_key(r["realization"]) for r in reads)),
             "SET comparison domain",
         )
         first = reads[0]["realization"]
@@ -57,8 +119,11 @@ class _Sets(_State):
             }:
                 kinds.discard("my_signed_int")
                 storage = {"kind": "my_signed_int"}
+            # Every target gives the column its widest Int.
+            if storage["kind"] != "my_signed_int":
+                storage = {"kind": max(kinds, key=lambda kind: widths.get(kind, 0))}
             _need(
-                len({widths.get(kind) for kind in kinds}) <= 1
+                kinds <= widths.keys()
                 and all(
                     r["realization"]["domain"]["kind"] == "int_range" for r in reads
                 ),
@@ -70,11 +135,45 @@ class _Sets(_State):
                 "max": str(max(int(r["realization"]["domain"]["max"]) for r in reads)),
             }
             proofs = [r["realization"].get("proven_int_range") for r in reads]
+        elif tag == "Decimal":
+            digits = [self.set_digits(r) for r in reads]
+            places = max(scale for _, scale in digits)
+            most = max(38, *(precision for precision, _ in digits))
+            whole = max(precision - scale for precision, scale in digits)
+            common = {"precision": min(whole + places, most), "scale": places}
+            kind_of = "pg_numeric" if self.family == "postgres" else "my_decimal"
+            # Decimals of one scale take the size of the widest.
+            parts = []
+            for part, name in (("storage", kind_of), ("domain", "decimal")):
+                if len({scale for _, scale in digits}) > 1 or "Int" in tags:
+                    parts.append({"kind": name, **common})
+                    continue
+                own = [r["realization"][part] for r in reads]
+                widest = max(own, key=lambda values: values.get("precision", 0))
+                _need(
+                    all(
+                        {**values, "precision": 0} == {**widest, "precision": 0}
+                        and values.keys() == widest.keys()
+                        for values in own
+                    ),
+                    f"SET decimal {part}",
+                )
+                parts.append(dict(widest))
+            storage, domain = parts
         else:
-            _need(
-                all(r["realization"]["storage"] == storage for r in reads),
-                "SET storage",
-            )
+            stored = [r["realization"]["storage"] for r in reads]
+            longest = {"my_utf8mb4_text", "my_blob"}
+            sized = {own["kind"] for own in stored}
+            if sized <= {"my_varchar", "my_varbinary", *longest}:
+                # MySQL keeps texts and bytes of two sizes in the longer type.
+                storage = max(
+                    stored,
+                    key=lambda own: (own["kind"] in longest, own.get("length") or 0),
+                )
+            elif sized == {"my_bool01", "my_signed_bool"}:
+                storage = {"kind": "my_signed_bool"}
+            else:
+                _need(all(own == storage for own in stored), "SET storage")
             if tag == "Text":
                 keys = ("encoding", "collation", "padding")
                 _need(
@@ -93,26 +192,11 @@ class _Sets(_State):
                 domain["max_characters"] = (
                     None if None in widths else max(map(int, widths))
                 )
-            elif tag == "Decimal":
-                _need(
-                    len(
-                        {
-                            (
-                                r["realization"]["domain"].get("precision"),
-                                r["realization"]["domain"].get("scale"),
-                            )
-                            for r in reads
-                        }
-                    )
-                    == 1,
-                    "SET decimal parameters",
-                )
             else:
                 _need(
                     all(r["realization"]["domain"] == first["domain"] for r in reads),
                     "SET domain",
                 )
-        states = self.set_states(reads)
         if kind == "except":
             nullable = states[0]
         elif kind == "intersect" and False in states:
@@ -138,6 +222,8 @@ class _Sets(_State):
                 min(low for low, _ in bounds),
                 max(high for _, high in bounds),
             )
+            if any(read["realization"].get("varies") for read in reads):
+                result["varies"] = True
         return result
 
     def set_select(self, block, final, cte_terminals):
@@ -149,8 +235,8 @@ class _Sets(_State):
         never inlined and no column is compared independently of its tuple.
         """
         _need(block["kind"] == "set_body", "SET body scope")
-        own_table = f"u{len(self.row_ctes)}"
-        # The Float columns that a grouped set shows by ANY_VALUE and compares by
+        own_table = f"u{self.cte_last + final}"
+        # The Float columns that a grouped set shows by `ANY_VALUE(x) + 0e0` and compares by
         # `x + 0e0`, each list as a SELECT list, a PARTITION BY or the GROUP BY has it.
         members, zeros = [], []
 
@@ -214,16 +300,26 @@ class _Sets(_State):
                 member = self.peek() == "set_member_open"
                 if member:
                     self.take("syntax", "set_member_open", "ANY_VALUE(")
-                token, _ = self.take("identifier", "set_derived_scope", own_table)
+                # Every operand under the table gives this column as None.
+                none = self.peek() == "set_null"
+                if none:
+                    token, _ = self.take("syntax", "set_null", "NULL")
+                else:
+                    token, _ = self.take("identifier", "set_derived_scope", own_table)
                 subject = token["subject"]
                 _need(
                     separator is None or separator["subject"] == subject,
                     "SET derived separator",
                 )
-                self.take("syntax", "set_derived_qualifier", ".", subject)
-                _, name = self.take("identifier", "set_derived_column", None, subject)
+                name = None
+                if not none:
+                    self.take("syntax", "set_derived_qualifier", ".", subject)
+                    _, name = self.take(
+                        "identifier", "set_derived_column", None, subject
+                    )
                 if member:
                     self.take("syntax", "set_member_close", ")", subject)
+                _need(self.one_zero(subject) == member, "SET member shows one zero")
                 shown.append(member)
                 self.take("syntax", "alias", " AS ", subject)
                 token, label = self.take("identifier", "label")
@@ -289,16 +385,34 @@ class _Sets(_State):
                 as_nullable = self.peek() == "set_nullable_open"
                 if as_nullable:
                     self.take("syntax", "set_nullable_open", "IF(TRUE, ", subject)
-                _, alias = self.take("identifier", "set_input_scope", None, subject)
+                cast = None
+                if self.peek() == "set_cast_open":
+                    cast = (self.take("syntax", "set_cast_open", None, subject)[1],)
+                typed = self.peek() == "set_type_open"
+                if typed:
+                    self.take("syntax", "set_type_open", "CAST(", subject)
                 _need(subject["kind"] == "set_input", "SET input subject kind")
                 _need(
                     separator is None or separator["subject"] == subject,
                     "SET separator",
                 )
-                self.take("syntax", "set_input_qualifier", ".", subject)
-                column_token, name = self.take("identifier", "set_input_column")
+                null, alias, name, terminal = None, None, None, None
+                if self.peek() == "set_null":
+                    null = self.take("syntax", "set_null", None, subject)[1]
+                else:
+                    _, alias = self.take("identifier", "set_input_scope", None, subject)
+                    self.take("syntax", "set_input_qualifier", ".", subject)
+                    column_token, name = self.take("identifier", "set_input_column")
+                    terminal = column_token["subject"]
+                digits = None
+                if typed:
+                    _, digits = self.take("syntax", "set_type_close", None, subject)
+                if cast is not None:
+                    close = self.take("syntax", "set_cast_close", None, subject)[1]
+                    cast = (*cast, close)
                 if as_nullable:
                     self.take("syntax", "set_nullable_close", ", NULL)", subject)
+                one_zero = self.one_zero(subject)
                 self.take("syntax", "alias", " AS ", subject)
                 label_token, label = self.take("identifier", "label")
                 export = label_token["subject"]
@@ -308,10 +422,14 @@ class _Sets(_State):
                         "input": subject,
                         "alias": alias,
                         "name": name,
-                        "terminal": column_token["subject"],
+                        "terminal": terminal,
+                        "null": null,
                         "export": export,
                         "label": label,
                         "as_nullable": as_nullable,
+                        "digits": digits,
+                        "cast": cast,
+                        "one_zero": one_zero,
                     }
                 )
                 if self.peek() != "separator":
@@ -367,9 +485,14 @@ class _Sets(_State):
             _need(alias == f"o{reference['position']}", "SET operand alias spelling")
             if scan["kind"] == "named":
                 self.copy_columns(name, copied)
+            _need(len(parsed) == len(reads), "a SET operand carries every column")
+            for item, read in zip(parsed, reads, strict=True):
+                if item["null"] is not None:
+                    item.update(
+                        alias=alias, name=read["name"], terminal=read["terminal"]
+                    )
             _need(
-                len(parsed) == len(reads)
-                and all(
+                all(
                     item["alias"] == alias
                     and item["name"] == read["name"]
                     and item["terminal"] == read["terminal"]
@@ -439,10 +562,10 @@ class _Sets(_State):
             self.take("syntax", "set_derived_close", ") AS ", block)
             self.take("identifier", "set_derived_alias", own_table, block)
             groups = grouped_by()
-            limited = self.peek() == "set_derived_limit"
-            if limited:
-                every_row = " LIMIT 18446744073709551615"
-                self.take("syntax", "set_derived_limit", every_row, block)
+        limited = self.peek() == "set_derived_limit"
+        if limited:
+            every_row = " LIMIT 18446744073709551615"
+            self.take("syntax", "set_derived_limit", every_row, block)
         spelled = operator.strip().split(" ")
         _need(
             len(spelled) == 2
@@ -524,23 +647,16 @@ class _Sets(_State):
             width > 0 and all(len(item["columns"]) == width for item in operands),
             "SET positional arity",
         )
-        # A key lookup in MySQL's table of a UNION DISTINCT finds no NULL, so a CTE that may
-        # hold one takes the rows of a UNION ALL with SELECT DISTINCT.
+        # In MySQL's table of a UNION DISTINCT a key lookup finds no NULL and a semijoin takes
+        # rows for one, so a CTE takes the rows of a UNION ALL with SELECT DISTINCT.
         unique = (
-            self.family == "mysql"
-            and kind == "union"
-            and groups is None
-            and not final
-            and any(
-                set(self.set_states([item["reads"][i] for item in operands])) != {False}
-                for i in range(width)
-            )
+            self.family == "mysql" and kind == "union" and groups is None and not final
         )
         if distinct[0]:
             _need(unique and quantifier == "all", "SET DISTINCT of a UNION ALL")
             quantifier = "distinct"
         else:
-            _need(not unique or quantifier == "all", "SET UNION DISTINCT with a NULL")
+            _need(not unique or quantifier == "all", "SET UNION DISTINCT that is read")
         inner = [item["label"] for item in operands[0]["columns"]]
         exports = [item["export"] for item in operands[0]["columns"]]
         _need(
@@ -577,13 +693,34 @@ class _Sets(_State):
             derived == (own if copied or distinct[0] or groups is not None else []),
             "SET derived table",
         )
-        _need(limited == copied, "SET derived LIMIT")
+        # A server tests a reader's condition in each operand, but not in a set that it stores
+        # for a LIMIT or as MATERIALIZED: one whose conversion of a value can fail.
+        checked = False
+        for i in range(width):
+            reads = [item["reads"][i] for item in operands]
+            column = self.set_realization(kind, quantifier, reads)
+            checked |= any(self.set_fails(read, column) for read in reads)
+        fenced = checked and self.family == "mysql" and not final
+        _need(limited == (copied or fenced), "SET derived LIMIT")
+        _need(
+            final or self.set_stored == (checked and self.family == "postgres"),
+            "SET stored",
+        )
+        # MySQL stores a column that is NULL in every operand of a UNION ALL as a binary
+        # text, so the SELECT over the operands that an EXCEPT removes writes the NULL.
+        removed = [
+            all(self.set_none(item["reads"][i]) for item in operands[1:])
+            for i in range(width)
+        ]
         _need(
             union
             in (
                 None,
                 (
-                    [(c, name, name, e) for c, name, _, e in own],
+                    [
+                        (c, None if removed[i] else name, name, e)
+                        for i, (c, name, _, e) in enumerate(own)
+                    ],
                     [(c, own_table, name, c) for c, name, _, _ in own],
                 ),
             ),
@@ -654,13 +791,54 @@ class _Sets(_State):
                 ),
                 "SET member",
             )
+            merged = groups is None and (kind, quantifier) != ("union", "all")
+            _need(
+                all(
+                    item["columns"][position]["one_zero"] == (zero and merged)
+                    for item in operands
+                ),
+                "a Float of a SET shows one zero",
+            )
             floats.append(zero)
+            _need(
+                all(
+                    item["columns"][position]["cast"]
+                    == self.set_cast(read, realization)
+                    for item, read in zip(operands, reads, strict=True)
+                ),
+                "SET operand type",
+            )
+            _need(
+                all(
+                    item["columns"][position]["null"]
+                    == (self.set_null(realization) if self.set_none(read) else None)
+                    for item, read in zip(operands, reads, strict=True)
+                ),
+                "SET operand that is only None",
+            )
+            # PostgreSQL gives the column of an INTERSECT or EXCEPT the type of the first
+            # operand, and that of a UNION the type of the one operand that a plan leaves.
+            size = realization["domain"]
+            for place, (item, read) in enumerate(zip(operands, reads, strict=True)):
+                column, digits = item["columns"][position], None
+                if (
+                    self.family == "postgres"
+                    and (kind == "union" or place == 0)
+                    and column["cast"] is None
+                    and column["null"] is None
+                    and read["realization"]["domain"].get("precision")
+                    != size.get("precision")
+                ):
+                    named = f"pg_catalog.numeric({size['precision']}, {size['scale']})"
+                    digits = f" AS {named})"
+                _need(column["digits"] == digits, "the digits of a SET")
             # Such a table reads a NULL as 0 or '' where MySQL takes another operand's
             # column for NOT NULL, so each operand's column is nullable or none is.
             needed = removing and set(self.set_states(reads)) != {False}
             _need(
                 all(
-                    item["columns"][position]["as_nullable"] == needed
+                    item["columns"][position]["as_nullable"]
+                    == (needed and item["columns"][position]["null"] is None)
                     for item in operands
                 ),
                 "SET operand nullable read",
@@ -679,6 +857,8 @@ class _Sets(_State):
                 )
             )
             terminal = terminals[position]
+            untyped = any(item.get("untyped") for item in reads)
+            _need(not (final and untyped), "a result without its type")
             if final:
                 _need(position < len(self.document["columns"]), "published SET columns")
                 published = self.document["columns"][position]
@@ -733,6 +913,7 @@ class _Sets(_State):
                     "literal": None,
                     "origin": None,
                     "helper": False,
+                    "untyped": untyped,
                 }
             )
             columns.append(
@@ -779,6 +960,7 @@ class _Sets(_State):
             "header": cte_terminals,
             "deferred": [],
             "helpers": 0,
+            "width": len(outgoing),
             "set": True,
             "stored": True,
             # Whether two copies of its SQL may stand for a CTE read twice.

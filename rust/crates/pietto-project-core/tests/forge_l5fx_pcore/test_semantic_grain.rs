@@ -51,6 +51,7 @@ fn test_dependency_kernel_is_typed_local_finite_and_arbitrary_width() {
         .collect();
     let universe = ProjectGrainFactorUniverse::new(factors.clone()).unwrap();
     let dependency = Arc::new(ProjectGrainDependencyFact {
+        relied: Default::default(),
         determinants: vec![factors[0].identity.clone()],
         dependents: vec![factors[69].identity.clone()],
     });
@@ -63,6 +64,19 @@ fn test_dependency_kernel_is_typed_local_finite_and_arbitrary_width() {
     assert!(index.rules[0].rhs_mask == Mask::bit(69));
     assert_eq!(closure.mask.count(), 2);
     assert!(closure.factors == [factors[0].identity.clone(), factors[69].identity.clone()]);
+    let next = Arc::new(ProjectGrainDependencyFact {
+        relied: Default::default(),
+        determinants: vec![factors[0].identity.clone(), factors[69].identity.clone()],
+        dependents: vec![factors[63].identity.clone()],
+    });
+    let extended = index.with_facts(&[next]).unwrap();
+    assert_eq!(extended.incidents[0], [0, 1]);
+    assert_eq!(extended.incidents[69], [1]);
+    assert_eq!(
+        grain_dependency_closure(&extended, &seed).unwrap().mask,
+        Mask::sum([0, 63, 69])
+    );
+    assert_eq!(index.incidents[0], [0]);
     let subset = ProjectGrainFactorUniverse::new(vec![factors[0].clone()]).unwrap();
     let detached = ProjectGrainFactorSet::new(&subset, vec![factors[0].identity.clone()]).unwrap();
     assert_py_err!(

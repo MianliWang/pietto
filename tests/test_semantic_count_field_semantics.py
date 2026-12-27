@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import pytest
 
+from _pietto_semantic_messages import aggregate_argument
 from _pietto_semantic_public import Checked, checked, output_types
 
 SOURCE_PREFIX = (
@@ -189,16 +190,14 @@ def test_count_missing_field_uses_existing_unresolved_field_diagnostic_only() ->
             "known_values = count(1)",
             (
                 "PIE-S2315",
-                "Aggregate function count requires a direct field argument; "
-                "expression arguments are not supported yet",
+                aggregate_argument("count"),
             ),
         ),
         (
             'known_values = count("x")',
             (
                 "PIE-S2315",
-                "Aggregate function count requires a direct field argument; "
-                "expression arguments are not supported yet",
+                aggregate_argument("count"),
             ),
         ),
         (
@@ -206,10 +205,10 @@ def test_count_missing_field_uses_existing_unresolved_field_diagnostic_only() ->
             ("PIE-S2311", "Nested aggregate count() is not supported"),
         ),
         (
-            "known_values = count(amount) if True else 1",
+            "known_values = count(amount) if any(o.amount > 0 for o in orders) else 1",
             (
                 "PIE-S2310",
-                "Aggregate composition requires scalar calls or arithmetic over direct aggregates, group keys and literals; invalid composition around count(); select the count() under a name in one query, then compute with that name in another that reads it with `from`",
+                "An output that computes over count() cannot hold `any(...)` over a relation; select the count() under a name in one query, then compute with that name in another that reads it with `from`",
             ),
         ),
         (
@@ -245,7 +244,7 @@ def test_mixed_no_group_count_field_projection_remains_rejected() -> None:
         (
             "PIE-S2312",
             "Aggregate projections cannot be mixed with non-aggregate "
-            "projections without GROUP BY; group by the other fields, or select only aggregates here and add the other columns, such as a constant, in another query that reads this one with `from`",
+            "projections without GROUP BY; group by the other fields, or select only aggregates here and add the other columns in another query that reads this one with `from`",
         )
     ]
 
@@ -282,7 +281,7 @@ def test_existing_sum_avg_min_max_semantics_remain_unchanged() -> None:
 
     assert _errors(result) == []
     _assert_field(schema["total"], "Int", "non_null")
-    _assert_field(schema["revenue"], "Int", "nullable")
+    _assert_field(schema["revenue"], "Int", "non_null")
     _assert_field(
         schema["average_score"],
         "Float",
@@ -303,7 +302,7 @@ def test_existing_sum_avg_min_max_semantics_remain_unchanged() -> None:
             "value = sum(status)",
             (
                 "PIE-S2314",
-                "Aggregate function sum expects Int, Float, or Decimal field "
+                "Aggregate function sum expects Int, Float, Decimal, or Duration field "
                 "argument, got Text",
             ),
         ),
@@ -311,7 +310,7 @@ def test_existing_sum_avg_min_max_semantics_remain_unchanged() -> None:
             "value = avg(status)",
             (
                 "PIE-S2314",
-                "Aggregate function avg expects Int, Float, or Decimal field "
+                "Aggregate function avg expects Int, Float, Decimal, or Duration field "
                 "argument, got Text",
             ),
         ),
@@ -319,16 +318,15 @@ def test_existing_sum_avg_min_max_semantics_remain_unchanged() -> None:
             "value = min(status)",
             (
                 "PIE-S2314",
-                "Aggregate function min expects Int, Float, Decimal, Date, or "
-                "Timestamp field argument, got Text",
+                "Aggregate function min expects Int, Float, Decimal, Date, Timestamp, Duration, or Instant field argument, got Text; write `first(status, order by status, ...)` (not on MySQL); the order has to end in a unique key",
             ),
         ),
         (
             "value = max(active)",
             (
                 "PIE-S2314",
-                "Aggregate function max expects Int, Float, Decimal, Date, or "
-                "Timestamp field argument, got Bool; for a test of the group write "
+                "Aggregate function max expects Int, Float, Decimal, Date, Timestamp, "
+                "Duration, or Instant field argument, got Bool; for a test of the group write "
                 "`any(o.active for o in group)`",
             ),
         ),

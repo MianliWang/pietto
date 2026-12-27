@@ -274,6 +274,7 @@ fn test_refined_guards_keep_whole_subject_and_distinct_control_domain() {
 /// tests/test_execution_guard_programs.py::test_a_guarded_correlated_float_membership_is_refused_on_mysql
 #[test]
 fn test_a_guarded_correlated_float_membership_prepares_on_both_dialects() {
+    let _floats = pietto_syntax::forge_float_literals::read();
     let body = DIRECT
         .replace(
             "query result:\n",

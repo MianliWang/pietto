@@ -1,18 +1,35 @@
-//! Mirror of `pietto._editor_facts` (`src/pietto/_editor_facts.py`, 249 lines; Pietto 191f0eed).
-//!
 //! Detached editor facts projected from one semantic analysis: a single file whose check
 //! succeeds, or each module that a project editor check keeps. Nodes are arena ids of the one
-//! [`Ast`] the analysis read; `type(node).__name__` is [`NodeKind::name`].
+//! [`Ast`] the analysis read. The words of a module and what each names are [`EditorNames`]'.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use pietto_ast::ast_nodes::{
-    Ast, Definition, Id, ImportStatement, Node, NodeId, NodeKind, Script, Span,
-};
+use indexmap::IndexMap;
+use pietto_ast::ast_nodes::{Ast, Id, ImportStatement, Node, NodeId, NodeKind, Script, Span};
 use pietto_diag::errors::SourceLocation;
+use pietto_metadata::_metadata::lineage::{
+    FileFacts, Leaf, LineageBuilder, Place, Relation, Target, file_relations, member_fields,
+};
+use pietto_metadata::_metadata::lineage_document::field_reads;
+use pietto_metadata::_metadata::lineage_premises::PremiseFacts;
 pub use pietto_project_core::_project::file_relations::lower_file_relations;
-use pietto_semantic::py::SourceDefOrTableDefOrQueryDef;
-use pietto_semantic::semantic::model::SemanticModel;
+use pietto_semantic::semantic::analyzer::query_rows;
+use pietto_semantic::semantic::data_rules::checks;
+use pietto_semantic::semantic::expressions::TypeExpansions;
+use pietto_semantic::semantic::model::{
+    RowField, RowSchema, SemanticResult, TypeKind, ValueType, ValueTypeKind,
+};
+use pietto_semantic::semantic::source_connectors::connector_target;
+use pietto_semantic::semantic::total_order::{FileFacts as RowsOf, FileRows};
+use pietto_semantic::semantic::typed_places::TypedPlaces;
+use pietto_syntax::change::Change;
+
+use crate::_editor_models::{MeasurePlans, measure_plans};
+use crate::_editor_names::{
+    Checked, EditorColumn, EditorNames, EditorScope, Module, Rows, canonical_text, declared_names,
+    list_text,
+};
 
 /// py: `_editor_facts.py:27`: one declaration location and display value detached from
 /// semantic state.
@@ -22,14 +39,29 @@ pub struct EditorDeclaration {
     pub name: String,
     pub kind: i64,
     pub detail: String,
+    /// Native only: a source's database family and the string its connector is called with.
+    pub connector: Option<(&'static str, String)>,
 }
 
 /// py: `_editor_facts.py:37`: one exact authored use, never a name-based approximation.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct EditorUse {
     pub location: Arc<SourceLocation>,
-    pub detail: String,
+    /// What the name is; uses share one text, which can hold a whole definition.
+    pub detail: Arc<str>,
+    /// What follows it: how a query computes the measure, the fields that an output reads, the
+    /// premises of a relation.
+    pub lines: Vec<Arc<str>>,
     pub target: Option<Arc<EditorDeclaration>>,
+}
+
+impl EditorUse {
+    /// All that a hover shows.
+    #[must_use]
+    pub fn text(&self) -> String {
+        let lines = std::iter::once(&self.detail).chain(&self.lines);
+        lines.map(|line| &**line).collect::<Vec<_>>().join("\n")
+    }
 }
 
 /// py: `_editor_facts.py:46`: one import path occurrence and the path of the one module that
@@ -38,6 +70,25 @@ pub struct EditorUse {
 pub struct EditorLink {
     pub location: Arc<SourceLocation>,
     pub target: pyvalue::PyStr,
+    /// The path as the import writes it.
+    pub written: String,
+}
+
+/// A place of a document that names source fields: a field of a shape, which names it in each
+/// source of the shape, or an authored read of a source's field.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct EditorField {
+    pub location: Arc<SourceLocation>,
+    pub fields: Vec<Arc<Leaf>>,
+    pub declaration: bool,
+}
+
+/// One place of a document where a table's or query's value or row role reads a source field, as
+/// `explain --lineage --uses` lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct EditorReader {
+    pub location: Arc<SourceLocation>,
+    pub field: Arc<Leaf>,
 }
 
 /// py: `_editor_facts.py:55`: the pure editor projection for one source document.
@@ -46,188 +97,205 @@ pub struct EditorFacts {
     pub declarations: Vec<Arc<EditorDeclaration>>,
     pub uses: Vec<Arc<EditorUse>>,
     pub links: Vec<Arc<EditorLink>>,
+    /// In source order, as `readers`.
+    pub fields: Vec<EditorField>,
+    pub readers: Vec<EditorReader>,
+    /// What completion offers beside the vocabulary.
+    pub scope: Arc<EditorScope>,
 }
 
 impl EditorFacts {
-    /// Detach changes while their source and verified shape references are in
-    /// hand. No statement SQL, database objects or literal values survive.
-    pub fn changes(
-        changes: &[pietto_syntax::change::Change],
-        path: Option<&pyvalue::PyStr>,
-    ) -> Self {
-        let mut facts = Self::default();
-        for change in changes {
-            facts.declarations.push(Arc::new(EditorDeclaration {
-                name: change.name().to_owned(),
-                kind: 5,
-                detail: format!("change {}", change.name()),
-                location: _span_location(change.span(), path),
-            }));
-            for reference in change
-                .statements()
-                .iter()
-                .filter_map(|step| step.shape.as_ref())
-            {
-                let detail = format!("shape {}", reference.name.text);
-                facts.uses.push(Arc::new(EditorUse {
-                    location: _span_location(&reference.name.span, path),
-                    detail: detail.clone(),
-                    target: Some(Arc::new(EditorDeclaration {
-                        location: _span_location(&reference.declaration, path),
-                        name: reference.name.text.clone(),
-                        kind: 5,
-                        detail,
-                    })),
-                }));
+    /// Add the column lineage of the tables and queries of the document at `path`, `relations`,
+    /// and its shape fields, `declared`, with the source fields each declares.
+    pub fn add_lineage(
+        &mut self,
+        relations: &[Arc<Relation>],
+        declared: IndexMap<Arc<SourceLocation>, Vec<Arc<Leaf>>>,
+    ) {
+        let mut readers = BTreeSet::new();
+        for relation in relations {
+            for read in &relation.reads {
+                if let Target::Source(field) = &read.target {
+                    self.fields.push(EditorField {
+                        location: Arc::clone(&read.location),
+                        fields: vec![Arc::clone(field)],
+                        declaration: false,
+                    });
+                }
             }
+            readers.extend(
+                field_reads(relation).map(|(_, _, field, location)| EditorReader {
+                    location: Arc::clone(location),
+                    field: Arc::clone(field),
+                }),
+            );
         }
-        facts
-    }
-
-    /// The check blocks of `script`, each a declaration `check NAME`: the project reads them apart
-    /// from the script its other facts come from.
-    pub fn checks(ast: &Ast, script: Id<Script>, path: Option<&pyvalue::PyStr>) -> Self {
-        Self {
-            declarations: pietto_semantic::semantic::data_rules::checks(ast, script)
-                .into_iter()
-                .filter_map(|check| _declaration(ast, check.raw(), path))
-                .collect(),
-            ..Self::default()
-        }
-    }
-
-    /// Merge only into a module that the editor check already retained.
-    pub fn add_changes(facts: &mut Arc<Self>, changes: Self) {
-        if changes.declarations.is_empty() {
-            return;
-        }
-        let current = Arc::make_mut(facts);
-        if !changes.uses.is_empty() {
-            // Match the complete verified declaration, including its path and
-            // source range. A same-named shape elsewhere is never a substitute.
-            let kept: std::collections::HashSet<_> = current.declarations.iter().collect();
-            current.uses.extend(changes.uses.into_iter().filter(|item| {
-                item.target
-                    .as_ref()
-                    .is_some_and(|target| kept.contains(target))
-            }));
-        }
-        current.declarations.extend(changes.declarations);
-        current
-            .declarations
-            .sort_by_key(|d| (d.location.line, d.location.column));
+        self.readers = readers.into_iter().collect();
+        let declared = declared.into_iter().map(|(location, fields)| EditorField {
+            location,
+            fields,
+            declaration: true,
+        });
+        self.fields.extend(declared);
+        self.fields.sort();
     }
 }
 
-fn relation_node(relation: &SourceDefOrTableDefOrQueryDef) -> NodeId {
-    match relation {
-        SourceDefOrTableDefOrQueryDef::SourceDef(id) => id.raw(),
-        SourceDefOrTableDefOrQueryDef::TableDef(id) => id.raw(),
-        SourceDefOrTableDefOrQueryDef::QueryDef(id) => id.raw(),
-    }
-}
-
-/// py: `_editor_facts.py:63`: project exact single-file type and FROM resolutions, JOIN field
-/// reads and relationship calls into pure values.
+/// The facts of one single file that checks: its text, its script as the author wrote it, its change
+/// blocks, and what the check found, `semantic` and `types`.
 pub fn single_file_editor_facts(
     ast: &Ast,
-    script: Id<Script>,
-    model: &SemanticModel,
+    (script, changes, text): (Id<Script>, &[Change], &str),
+    (semantic, types): (&SemanticResult, &TypedPlaces),
     path: Option<&pyvalue::PyStr>,
 ) -> Arc<EditorFacts> {
-    let declarations = authored_declarations(ast, script)
+    let model = &*semantic.model;
+    let place = Place::default();
+    let found = FileFacts {
+        ast,
+        script,
+        members: member_fields(&model.model_reads),
+    };
+    let premises = PremiseFacts::of_file(ast, script, model).ok();
+    let mut builder = LineageBuilder::new(ast, &found).worded();
+    if let Some(premises) = &premises {
+        builder = builder.premised(premises);
+    }
+    let relations: Vec<_> = file_relations(ast, script)
         .into_iter()
+        .filter_map(|node| builder.relation(node, &place).ok())
+        .collect();
+    for check in checks(ast, script) {
+        // A read that the walk cannot place leaves the block's other words.
+        let _ = builder.check(check, &place);
+    }
+    for model in ast.get(script).models.clone() {
+        builder.model(model, &place);
+    }
+    let (words, built) = builder.into_words();
+    let mut rows = Rows::new();
+    for (relation, schema) in &model.relation_row_schemas {
+        let span = span(ast, relation.raw());
+        if span.occurrence == 0 && !schema.is_unknown {
+            rows.insert(
+                (None, (span.line, span.column)),
+                columns(ast, schema, &model.type_expansions),
+            );
+        }
+    }
+    let module = Module {
+        place: place.clone(),
+        text,
+        script,
+        changes,
+        names: declared_names(ast, script, &place),
+    };
+    let modules = [module];
+    let measures = measures(ast, semantic);
+    let names = EditorNames::new(
+        Checked {
+            ast,
+            facts: &found,
+            types,
+            rows: &rows,
+            relations: &built,
+            models: &semantic.models,
+            aliases: Some(&model.type_expansions),
+            measures: &measures,
+            path,
+        },
+        &modules,
+    );
+    let [module] = &modules;
+    let (uses, scope) = names.module(module, &words, &relations);
+    let mut facts = EditorFacts {
+        declarations: declarations(ast, script, changes, path),
+        uses,
+        scope: Arc::new(scope),
+        ..EditorFacts::default()
+    };
+    let mut declared: IndexMap<_, Vec<_>> = IndexMap::new();
+    for (source, schema) in &model.source_row_schemas {
+        for (field, row) in &schema.fields {
+            if let Some(definition) = row.definition {
+                let leaf = Leaf {
+                    place: place.clone(),
+                    source: ast.get(*source).name.clone(),
+                    field: field.clone(),
+                };
+                let location = _location(ast, definition.raw(), path);
+                declared.entry(location).or_default().push(Arc::new(leaf));
+            }
+        }
+    }
+    facts.add_lineage(&relations, declared);
+    Arc::new(facts)
+}
+
+/// How each query of a file computes the measures that it reads.
+fn measures(ast: &Ast, semantic: &SemanticResult) -> MeasurePlans {
+    let model = &*semantic.model;
+    let mut queries = model.model_reads.queries.iter();
+    let mut found = MeasurePlans::new();
+    if queries.any(|query| !query.measures.is_empty()) {
+        let mut rows = FileRows::new(ast, RowsOf::from(model), &semantic.diagnostics);
+        let mut rows = |query: &_| query_rows(ast, model, &mut rows, query);
+        measure_plans(ast, &model.model_reads, None, &mut rows, &mut found);
+    }
+    found
+}
+
+fn columns(ast: &Ast, schema: &RowSchema, aliases: &TypeExpansions) -> Vec<EditorColumn> {
+    let column = |field: &RowField, elements: Vec<EditorColumn>| EditorColumn {
+        name: field.name.clone(),
+        type_text: match &field.elements {
+            Some(_) => list_text(&elements),
+            None if field.resolved_type.kind == TypeKind::Unknown => String::new(),
+            None => canonical_text(
+                ast,
+                &ValueType {
+                    resolved_type: Arc::clone(&field.resolved_type),
+                    nullability: field.nullability,
+                    kind: ValueTypeKind::Known,
+                    digits: field.digits,
+                },
+                Some(aliases),
+            ),
+        },
+        nullability: field.nullability,
+        stands_for: None,
+        elements,
+    };
+    let elements = |field: &RowField| {
+        (field.elements.as_ref()).map_or_else(Vec::new, |elements| columns(ast, elements, aliases))
+    };
+    (schema.fields.values())
+        .map(|field| column(field, elements(field)))
+        .collect()
+}
+
+/// The outline of one module: its declarations and its check and change blocks, in source order.
+/// No statement SQL, database objects or literal values survive.
+pub fn declarations(
+    ast: &Ast,
+    script: Id<Script>,
+    changes: &[Change],
+    path: Option<&pyvalue::PyStr>,
+) -> Vec<Arc<EditorDeclaration>> {
+    let mut found: Vec<_> = (authored_declarations(ast, script).into_iter())
         .filter_map(|definition| _declaration(ast, definition, path))
         .collect();
-    let mut uses = Vec::new();
-    for (from_clause, target) in &model.from_resolutions {
-        let target = relation_node(target);
-        // Local names are scoped to a block. Their lowered bindings and
-        // the type carriers of VALUES have no public top-level definition.
-        if ast
-            .node(target)
-            .text_field("name")
-            .is_some_and(|name| name.starts_with('$'))
-        {
-            continue;
-        }
-        uses.push(Arc::new(EditorUse {
-            location: _location(ast, from_clause.raw(), path),
-            detail: _display(ast, target),
-            target: _declaration(ast, target, path),
-        }));
-    }
-    // Only the occurrence the author wrote: a copy that inlining a def, expanding a
-    // relationship call or rewriting max or min adds has occurrence above 0.
-    for (type_expr, resolved) in &model.type_resolutions {
-        if ast.get(*type_expr).span.occurrence != 0 {
-            continue;
-        }
-        // The hover shows the canonical type, as in a project; the target stays the direct
-        // declaration, such as an alias. Analysis expands every resolved type expression.
-        let canonical = &model.type_expansions[type_expr];
-        let target = resolved
-            .definition
-            .filter(|&definition| Definition::of(ast, definition).is_some())
-            .and_then(|definition| _declaration(ast, definition, path));
-        uses.push(Arc::new(EditorUse {
-            location: _location(ast, type_expr.raw(), path),
-            detail: format!("{} {}", canonical.kind.value(), canonical.name),
-            target,
-        }));
-    }
-    for joins in model.relation_joins.values() {
-        for (read_expression, read) in &joins.field_reads {
-            if span(ast, read_expression.raw()).occurrence != 0 {
-                continue;
-            }
-            // Python's `{item.ordinal: item.relation}[read.input]`: the last input wins.
-            let relation = joins
-                .inputs
-                .iter()
-                .rev()
-                .find(|item| item.ordinal == read.input)
-                .map(|item| &item.relation)
-                .expect("a JOIN field read names one of its inputs");
-            let schema = match relation {
-                SourceDefOrTableDefOrQueryDef::SourceDef(source) => {
-                    model.source_row_schemas.get(source)
-                }
-                _ => None,
-            };
-            let definition = schema
-                .and_then(|schema| schema.fields.get(&read.field))
-                .and_then(|row| row.definition);
-            uses.push(editor_use(
-                ast,
-                read_expression.raw(),
-                &format!("field {}", read.field),
-                definition
-                    .map(|definition| editor_binding(ast, definition.raw(), "field", path))
-                    .as_ref(),
-                path,
-            ));
-        }
-    }
-    for call in &model.relationship_calls {
-        let callee = ast.get(call.call).callee.raw();
-        if span(ast, callee).occurrence != 0 {
-            continue;
-        }
-        let declaration = call.template.declaration;
-        uses.push(editor_use(
-            ast,
-            callee,
-            &format!("relationship {}", ast.get(declaration).name),
-            _declaration(ast, declaration.raw(), path).as_ref(),
-            path,
-        ));
-    }
-    Arc::new(EditorFacts {
-        declarations,
-        uses,
-        links: Vec::new(),
-    })
+    found.extend(changes.iter().map(|change| {
+        Arc::new(EditorDeclaration {
+            name: change.name().to_owned(),
+            kind: 5,
+            detail: format!("change {}", change.name()),
+            connector: None,
+            location: _span_location(change.span(), path),
+        })
+    }));
+    found.sort_by_key(|declaration| (declaration.location.line, declaration.location.column));
+    found
 }
 
 /// py: `_editor_facts.py:145`: every currently admitted named top-level declaration in source
@@ -245,59 +313,13 @@ pub fn authored_declarations(ast: &Ast, script: Id<Script>) -> Vec<NodeId> {
                 .map(|template| template.raw()),
         )
         .chain(script.constants.iter().map(|constant| constant.raw()))
+        .chain(script.models.iter().map(|model| model.raw()))
         .collect();
     declarations.sort_by_key(|&item| {
         let span = span(ast, item);
         (span.line, span.column)
     });
     declarations
-}
-
-/// py: `_editor_facts.py:158`: detach a named declaration, or refuse a node without that
-/// identity.
-pub fn editor_declaration(
-    ast: &Ast,
-    definition: NodeId,
-    path: Option<&pyvalue::PyStr>,
-) -> Option<Arc<EditorDeclaration>> {
-    _declaration(ast, definition, path)
-}
-
-/// py: `_editor_facts.py:166`: build one detached use after its caller already proved its
-/// binding.
-pub fn editor_use(
-    ast: &Ast,
-    node: NodeId,
-    detail: &str,
-    target: Option<&Arc<EditorDeclaration>>,
-    path: Option<&pyvalue::PyStr>,
-) -> Arc<EditorUse> {
-    Arc::new(EditorUse {
-        location: _location(ast, node, path),
-        detail: detail.to_owned(),
-        target: target.cloned(),
-    })
-}
-
-/// py: `_editor_facts.py:178`: detach a field, `let` or relation-let target (a `FieldDef`,
-/// `LetBinding` or `LetRelationDef`), which is no top-level declaration, after its caller proved
-/// the binding.
-pub fn editor_binding(
-    ast: &Ast,
-    node: NodeId,
-    word: &str,
-    path: Option<&pyvalue::PyStr>,
-) -> Arc<EditorDeclaration> {
-    let name = ast
-        .node(node)
-        .text_field("name")
-        .expect("a field, let or relation-let binding has a name");
-    Arc::new(EditorDeclaration {
-        location: _location(ast, node, path),
-        name: name.to_owned(),
-        kind: if word == "field" { 8 } else { 13 },
-        detail: format!("{word} {name}"),
-    })
 }
 
 /// py: `_editor_facts.py:192`: detach one import path after its caller resolved it to one
@@ -311,6 +333,7 @@ pub fn editor_link(
     Arc::new(EditorLink {
         location: _span_location(&ast.get(statement).target_span, Some(path)),
         target: target.clone(),
+        written: ast.get(statement).target.clone(),
     })
 }
 
@@ -336,6 +359,13 @@ pub fn _declaration(
         name: name.to_owned(),
         kind,
         detail: format!("{} {name}", _kind(ast, definition)),
+        connector: match ast.node(definition) {
+            Node::SourceDef(source) => match connector_target(ast, source.connector) {
+                (Some(family), Some(text)) => Some((family, text)),
+                _ => None,
+            },
+            _ => None,
+        },
     }))
 }
 

@@ -295,7 +295,6 @@ query q_hidden:
 def test_inferred_join_causes_are_the_project_cause_texts_at_the_same_join(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    prefix = "Project relation semantic completion is unavailable: "
     causes = [
         (message, line, column)
         for code, _path, line, column, message in _check(
@@ -304,8 +303,8 @@ def test_inferred_join_causes_are_the_project_cause_texts_at_the_same_join(
         if code == "PIE-S2333"
     ]
     reported = [
-        (f"{prefix}{name} ({item.message})", item.location.line, item.location.column)
-        for name, items in _single_file_errors(_AGREEMENT_SOURCE).items()
+        (item.message, item.location.line, item.location.column)
+        for items in _single_file_errors(_AGREEMENT_SOURCE).values()
         for item in items
         if item.code == _S2335
     ]

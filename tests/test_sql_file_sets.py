@@ -1,0 +1,985 @@
+"""`union`, `intersect` and `except` in one file: columns, types, refusals and SQL."""
+
+from __future__ import annotations
+
+import re
+import sqlite3
+import subprocess
+import sys
+from collections import Counter
+from itertools import product
+from pathlib import Path
+
+import pytest
+
+from _pietto_cli_public import emit_sql
+from _pietto_semantic_check import check
+from pietto import cli
+
+_SHAPES = """\
+shape Sale:
+    id: Int
+    region: Text
+    nation: Text | None
+    qty: Int | None
+    rate: Float | None
+{extra}    sale_key = unique(id)
+
+source sales: Sale = {connector}.table("sales")
+
+"""
+_MONEY = "    amount: Decimal(15, 2)\n    fine: Decimal(10, 4) | None\n"
+_PADDED = """\
+query by_nation:
+    from sales
+    group by region, nation
+    select region, nation, n = count()
+
+query by_region:
+    from sales
+    group by region
+    select region, nation = None, n = count()
+
+query grand:
+    from sales
+    select region = None, nation = None, n = count()
+
+query report:
+    union all by_nation, by_region, grand
+"""
+
+
+def _source(body: str, connector: str = "postgres") -> str:
+    extra = "" if connector == "sqlite" else _MONEY
+    return _SHAPES.format(connector=connector, extra=extra) + body
+
+
+def _emitted(tmp_path: Path, body: str, dialect: str, name: str) -> str:
+    result = emit_sql(tmp_path, _source(body, dialect), dialect)
+    assert (result.code, result.err) == (0, b""), result
+    statements = dict(
+        part.split("\n", 1) for part in result.text.split("-- ") if part.strip()
+    )
+    return statements[name].strip().removesuffix(";")
+
+
+def _found(body: str, connector: str = "postgres") -> list[tuple[str, int, int]]:
+    line = _source("", connector).count("\n")
+    return [
+        (item.code, item.location.line - line, item.location.column)
+        for item in check(_source(body, connector)).diagnostics
+    ]
+
+
+_SIDES = """\
+query a:
+    from sales
+    select region, qty
+
+query b:
+    from sales
+    where id > 3
+    select place = region, n = qty
+
+"""
+
+
+@pytest.mark.parametrize("kind", ("union", "intersect", "except"))
+@pytest.mark.parametrize("quantifier", ("all", "distinct"))
+def test_postgres_writes_the_operator_over_the_columns_by_place(
+    tmp_path: Path, kind: str, quantifier: str
+) -> None:
+    sql = _emitted(
+        tmp_path, f"{_SIDES}query q:\n    {kind} {quantifier} a, b\n", "postgres", "q"
+    )
+    assert sql.endswith(
+        ")\n"
+        'SELECT\n    "region" AS "region",\n    "qty" AS "qty"\nFROM "a"\n'
+        f"{kind.upper()} {quantifier.upper()}\n"
+        'SELECT\n    "place" AS "region",\n    "n" AS "qty"\nFROM "b"'
+    )
+
+
+def test_a_source_is_an_operand_and_a_set_is_read_as_any_relation(
+    tmp_path: Path,
+) -> None:
+    body = (
+        "table all_sales:\n    union all sales, sales\n\n"
+        "query q:\n    from all_sales\n    where qty > 1\n"
+        "    group by region\n    select region, n = count()\n"
+    )
+    sql = _emitted(tmp_path, body, "postgres", "q")
+    assert sql.count('FROM "sales"') == 2
+    assert 'WITH "all_sales" AS (' in sql and 'FROM "all_sales"' in sql
+
+
+@pytest.mark.parametrize(
+    ("rows", "marker", "copies"),
+    [
+        ("union all a, b", "__pietto_row", 2),
+        ("intersect distinct b, a", "__pietto_row2", 2),
+        ("values(qty: Int | None):\n        2\n        None", "__pietto_row", 1),
+        ("values(qty: Int | None)", "__pietto_row", 1),
+    ],
+)
+def test_postgres_outer_join_marks_rows_of_the_set_or_values_only(
+    tmp_path: Path, rows: str, marker: str, copies: int
+) -> None:
+    """An operand may already use the name that the set gives to its marker."""
+    body = f"""table a:
+    from sales
+    select qty, id
+table b:
+    from sales
+    select qty, __pietto_row = id
+table u:
+    {rows}
+table j:
+    from sales
+    left join u on sales.id == u.qty and u.qty > 1
+    select k = u.qty
+table f:
+    from j
+    select t = k + 1
+query q:
+    from f
+    where t > 0
+    select t
+"""
+    sql = _emitted(tmp_path, body, "postgres", "q")
+    operands, _, rest = sql.partition('"u" AS (')
+    assert '1 AS "__pietto_row' not in operands
+    assert rest.partition('"j" AS (')[0].count(f'1 AS "{marker}"') == copies
+    assert f'"u"."{marker}" IS NULL' in rest
+    plain = _emitted(tmp_path, body.replace(" and u.qty > 1", ""), "postgres", "q")
+    assert '1 AS "__pietto_row' not in plain
+
+
+def test_a_None_column_takes_the_type_of_the_other_operands(tmp_path: Path) -> None:
+    assert [
+        item for item in check(_source(_PADDED)).diagnostics if item.severity == "error"
+    ] == []
+    sql = _emitted(tmp_path, _PADDED, "postgres", "report")
+    assert sql.count('CAST(NULL AS TEXT) AS "nation"') == 2
+    assert sql.count('CAST(NULL AS TEXT) AS "region"') == 1
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "digits"),
+    (
+        # T4: the most digits before the point and the most after it.
+        ("amount", "fine", "17, 4"),
+        ("fine", "amount", "17, 4"),
+        # An Int of 19 digits beside a Decimal, as in a conditional.
+        ("amount", "qty", "21, 2"),
+    ),
+)
+def test_a_Decimal_column_holds_every_operand_and_one_of_other_places_is_cast(
+    tmp_path: Path, first: str, second: str, digits: str
+) -> None:
+    body = (
+        f"query a:\n    from sales\n    select v = {first}\n\n"
+        f"query b:\n    from sales\n    select v = {second}\n\n"
+        "query q:\n    union all a, b\n"
+    )
+    sql = _emitted(tmp_path, body, "postgres", "q").rsplit(")\n", 1)[1]
+    assert sql.count(f'CAST("v" AS pg_catalog.numeric({digits})) AS "v"') == 1
+
+
+def test_postgres_casts_an_operation_where_the_set_shows_its_type(
+    tmp_path: Path,
+) -> None:
+    body = (
+        "table a:\n    from sales\n    select v = amount * fine, w = amount + fine\n\n"
+        "table b:\n    from sales\n    select v = amount, w = fine\n\n"
+        "table r:\n    union all a, b\n\n"
+        "query {name}:\n    from r\n    {read}\n"
+    )
+    computed = {}
+    for name, read in (("shown", "select v"), ("counted", "select n = count()")):
+        text = body.format(name=name, read=read)
+        sql = _emitted(tmp_path, text, "postgres", name)
+        computed[name] = [
+            f'CAST("amount" {operator} "fine"' in sql for operator in ("*", "+")
+        ]
+    computed["set"] = [
+        f'CAST("amount" {operator} "fine"' in _emitted(tmp_path, text, "postgres", "r")
+        for operator in ("*", "+")
+    ]
+    assert computed == {
+        "shown": [True, False],
+        "counted": [False, False],
+        "set": [True, True],
+    }
+
+
+_ALIASES = """\
+type Email = Text
+type Money = Decimal(12, 3)
+type Number = Int
+
+shape Person:
+    mail: Email
+    paid: Money
+    count: Number
+    owed: Decimal(10, 2)
+
+source here: Person = {0}.table("here")
+source there: Person = {0}.table("there")
+
+query a:
+    from here
+    select v = {1}
+
+query b:
+    from there
+    select v = {2}
+
+query q:
+    {3} a, b
+"""
+
+
+@pytest.mark.parametrize(
+    "form",
+    (
+        "union distinct",
+        "intersect distinct",
+        "intersect all",
+        "except distinct",
+        "except all",
+    ),
+)
+def test_a_renamed_column_of_a_type_alias_is_a_value_of_its_type(
+    tmp_path: Path, form: str
+) -> None:
+    """MySQL compares a Text without its COLLATE by the collation of the column."""
+
+    def sql(dialect: str, one: str, other: str) -> str:
+        text = _ALIASES.format(dialect, one, other, form)
+        result = emit_sql(tmp_path, text, dialect)
+        assert (result.code, result.err) == (0, b""), result
+        return result.text.split("-- q\n")[1]
+
+    assert (
+        sql("mysql", "mail", "mail").count("`v` COLLATE utf8mb4_0900_bin AS `v`") == 2
+    )
+    # The columns of a source, and of a source beside a query.
+    more = "query more:\n    from there\n    select mail, paid, count, owed\n\n"
+    for operands in ("here, there", "here, more"):
+        text = _ALIASES.format("mysql", "mail", "mail", form)
+        text = text.replace("query q:", f"{more}query q:").replace(
+            "a, b\n", f"{operands}\n"
+        )
+        result = emit_sql(tmp_path, text, "mysql")
+        assert (result.code, result.err) == (0, b""), result
+        own = result.text.split("-- q\n")[1]
+        assert own.count("`mail` COLLATE utf8mb4_0900_bin AS `mail`") == 2
+        assert own.count("`count` + 0 AS `count`") == 2
+        assert "CAST(" not in own
+    for dialect, cast in (
+        ("mysql", "AS DECIMAL("),
+        ("postgres", "AS pg_catalog.numeric("),
+    ):
+        assert cast not in sql(dialect, "paid", "paid")
+        for one, other in (("count", "paid"), ("owed", "paid"), ("owed", "count")):
+            assert sql(dialect, one, other).count(cast) == 1, (dialect, one, other)
+
+
+def test_a_Decimal_without_digits_keeps_its_places_and_is_refused_on_mysql(
+    tmp_path: Path,
+) -> None:
+    """The column of a UNION on MySQL cuts a value that it does not hold."""
+
+    shape = "shape Sale:\n    id: Int\n    amount: Decimal\n    fee: Decimal(10, 2)\n\n"
+    source = 'source {0}: Sale = {1}.table("{0}")\n\n'
+    head = shape + source.format("jan", "{0}") + source.format("feb", "{0}")
+    body = "query {}:\n    from {}\n    select v = {}\n\n"
+    mixed = "".join(
+        body.format(name, "jan", value)
+        for name, value in (
+            ("a", "None"),
+            ("b", "None"),
+            ("c", "amount"),
+            ("d", "fee"),
+            ("e", "id"),
+        )
+    )
+    for form in ("union all", "union distinct", "intersect all"):
+        for text in (
+            "query q:\n    {} jan, feb\n",
+            mixed + "query q:\n    {} a, b, c, d, e\n",
+        ):
+            text = head + text.format(form)
+            result = emit_sql(tmp_path, text.replace("{0}", "postgres"), "postgres")
+            assert (result.code, result.err) == (0, b""), result
+            sql = result.text.split("-- q\n")[1]
+            assert sql.count("CAST(") == sql.count("CAST(NULL AS pg_catalog.numeric)")
+            result = emit_sql(tmp_path, text.replace("{0}", "mysql"), "mysql")
+            assert result.code == 1
+            assert b"declare the field that it reads as Decimal(p, s)" in result.err
+
+
+def test_a_set_of_one_relation_twice_needs_no_cast(tmp_path: Path) -> None:
+    body = (
+        "query a:\n    from sales\n    group by region\n"
+        "    select region, total = sum(amount)\n\nquery q:\n    union all a, a\n"
+    )
+    sql = _emitted(tmp_path, body, "postgres", "q").rsplit("\n)\n", 1)[1]
+    assert "CAST" not in sql and sql.count('FROM "a"') == 2
+
+
+@pytest.mark.parametrize(
+    ("one", "other", "code"),
+    (
+        ("v = qty", "v = rate", "PIE-S2343"),
+        ("v = region", "v = qty", "PIE-S2343"),
+        ("v = None", "v = None", "PIE-S2343"),
+        ("v = qty", "v = qty, w = id", "PIE-S2342"),
+    ),
+)
+def test_operands_that_no_conditional_would_join_are_refused_at_their_place(
+    one: str, other: str, code: str
+) -> None:
+    body = (
+        f"query a:\n    from sales\n    select {one}\n\n"
+        f"query b:\n    from sales\n    select {other}\n\n"
+        "query q:\n    union all a, b\n"
+    )
+    found = [item for item in _found(body) if item[0].startswith("PIE-S234")]
+    place = {"v = None": (10, 15), "v = qty, w = id": (10, 5)}.get(other, (10, 18))
+    assert found == [(code, *place)]
+
+
+def _refusal(body: str) -> str:
+    (found,) = [
+        item for item in check(_source(body)).diagnostics if item.severity == "error"
+    ]
+    return found.message
+
+
+@pytest.mark.parametrize(
+    ("one", "other", "converted"),
+    (
+        ("qty", "rate", ("Float(qty)", "rate")),
+        ("rate", "amount", ("rate", "Float(amount)")),
+        ("region", "qty", ("region", "Text(qty)")),
+        # `Text(...)` takes an Int alone, and nothing makes a number of a Text.
+        ("amount", "region", None),
+        ("rate", "region", None),
+    ),
+)
+def test_a_refused_type_names_the_conversion_that_gives_it(
+    one: str, other: str, converted: tuple[str, str] | None
+) -> None:
+    body = (
+        "query a:\n    from sales\n    select v = {}\n\n"
+        "query b:\n    from sales\n    select w = {}\n\n"
+        "query q:\n    union all a, b\n"
+    )
+    _, _, way = _refusal(body.format(one, other)).partition("; ")
+    if converted is None:
+        assert way == ""
+        return
+    operand = 1 if converted[1] == other else 2
+    name, call = " vw"[operand], converted[operand - 1].split("(")[0]
+    assert way == (
+        f"convert the value of `{name}` in operand {operand}, `{name} = {call}(...)`"
+    )
+    assert _found(body.format(*converted)) == []
+
+
+def test_every_operand_needs_a_name_for_each_output() -> None:
+    a = "query a:\n    from sales\n    select id, more = id + 1\n\n"
+    b = "query b:\n    from sales\n    select id, id + 1\n\n"
+    for operands, operand in (("a, b", 2), ("b, a", 1)):
+        assert _refusal(f"{a}{b}query q:\n    union all {operands}\n") == (
+            f"Set operand {operand}, field 2 has no name; write `name = ...` for that output"
+        )
+
+
+def test_a_set_needs_its_quantifier_and_two_operands_and_names_that_exist() -> None:
+    operand = "query a:\n    from sales\n    select id\n\n"
+    assert _found(f"{operand}query q:\n    union a, a\n") == [("PIE-S2341", 6, 5)]
+    block = f"{operand}query q:\n    union all:\n        from a\n"
+    assert _found(block) == [("PIE-S2341", 6, 5)]
+    assert _found(f"{operand}query q:\n    union all a, gone\n") == [
+        ("PIE-S2301", 6, 18)
+    ]
+
+
+def test_a_JOIN_reads_a_set_unless_an_operand_has_no_shape() -> None:
+    body = (
+        "table both:\n    union all {operands}\n\n"
+        "query q:\n    from both\n    inner join sales on both.id == sales.id\n"
+        "    select id = both.id\n"
+    )
+    assert _found(body.format(operands="sales, sales")) == []
+    bare = 'source bare = postgres.table("bare")\n\n'
+    codes = [code for code, *_ in _found(bare + body.format(operands="sales, bare"))]
+    assert "PIE-S2334" in codes
+
+
+@pytest.mark.parametrize("connector", ("postgres", "mysql"))
+def test_a_table_that_a_CTE_would_hide_is_found_behind_an_operand(
+    connector: str,
+) -> None:
+    """Only PostgreSQL has the rule, so the operands also tell the file's engine."""
+
+    body = (
+        f'source raw: Sale = {connector}.table("a")\n\n'
+        "query a:\n    from sales\n    select id\n\n"
+        "query b:\n    from raw\n    select id\n\n"
+        "table both:\n    union all a, b\n\n"
+        "query q:\n    from both\n    select id\n"
+    )
+    found = [(code, line) for code, line, _ in _found(body, connector)]
+    expected = [("PIE-S2385", 11), ("PIE-S2385", 14)]
+    assert found == (expected if connector == "postgres" else [])
+
+
+def test_a_None_column_of_one_operand_has_the_type_of_the_others(
+    tmp_path: Path,
+) -> None:
+    body = (
+        "query a:\n    from sales\n    select region, nation = None\n\n"
+        "query b:\n    from sales\n    select region, nation\n\n"
+        "query q:\n    union all a, b\n"
+    )
+    assert _found(body) == []
+    sql = _emitted(tmp_path, body, "postgres", "q")
+    assert sql.count('CAST(NULL AS TEXT) AS "nation"') == 1
+    assert "NULL AS `nation`" in _emitted(tmp_path, body, "sqlite", "q")
+
+
+def test_a_column_without_a_type_says_why() -> None:
+    a = "query a:\n    from sales\n    select x = None\n\n"
+    b = "query b:\n    from {}\n    select {}\n\n"
+    reasons = {
+        "is None in every operand": a + "query q:\n    union all a, a\n",
+        "the type of `x` is not known": (
+            a
+            + b.format("a", "x")
+            + "query q:\n    union all b, sales_x\n\n"
+            + "query sales_x:\n    from sales\n    select region\n"
+        ),
+    }
+    for reason, body in reasons.items():
+        (found,) = [
+            item
+            for item in check(_source(body)).diagnostics
+            if item.severity == "error"
+        ]
+        assert found.code == "PIE-S2343" and reason in found.message
+
+
+def test_values_without_equality_stand_in_a_union_all_alone() -> None:
+    body = (
+        "enum Status:\n    open\n    closed\n\n"
+        "shape Case:\n    status: Status\n    note: Json | None\n\n"
+        'source cases: Case = postgres.table("cases")\n\n'
+        "query q:\n    {} cases, cases\n"
+    )
+    assert _found(body.format("union all")) == []
+    for form in ("union distinct", "intersect all", "except distinct"):
+        found = _found(body.format(form))
+        assert [code for code, *_ in found] == ["PIE-S2344"] * 2, form
+
+
+def test_a_union_all_hands_on_what_no_target_compares(tmp_path: Path) -> None:
+    text = (
+        "shape Visit:\n    scan: Bytes | None\n\n"
+        'source visits: Visit = {}.table("visits")\n\n'
+        "query q:\n    union all visits, visits\n"
+    )
+    for target in ("postgres", "sqlite"):
+        result = emit_sql(tmp_path, text.format(target), target)
+        assert (result.code, result.err) == (0, b""), result
+        assert result.text.count("UNION ALL") == 1
+
+
+@pytest.mark.parametrize(
+    ("value", "kind"),
+    (
+        ("left - came", "BIGINT"),
+        ("scan", "BYTEA"),
+        ("fare", "pg_catalog.numeric(8, 2)"),
+        ("tip", "pg_catalog.numeric"),
+    ),
+)
+def test_postgres_types_a_column_that_is_None_in_the_first_two_operands(
+    tmp_path: Path, value: str, kind: str
+) -> None:
+    text = (
+        "shape Visit:\n    came: Timestamp\n    left: Timestamp\n    scan: Bytes\n"
+        "    fare: Decimal(8, 2)\n    tip: Decimal\n\n"
+        'source visits: Visit = postgres.table("visits")\n\n'
+        "query none:\n    from visits\n    select v = None\n\n"
+        f"query some:\n    from visits\n    select v = {value}\n\n"
+        "query q:\n    union all none, none, some\n"
+    )
+    result = emit_sql(tmp_path, text, "postgres")
+    assert (result.code, result.err) == (0, b""), result
+    assert result.text.count(f"CAST(NULL AS {kind}) AS") == 2
+
+
+def test_a_walk_over_source_columns_stays_a_project_form() -> None:
+    body = (
+        "query q:\n    let walk:\n        recursive union all limit 2:\n"
+        "            anchor sales.id\n            step sales.id, sales.qty\n"
+        "    from walk\n    select vertex, depth\n"
+    )
+    assert _found(body) == [("PIE-S2345", 2, 5)]
+
+
+def test_a_name_given_to_two_sets_is_one_error() -> None:
+    body = "table r:\n    union all sales, sales\n\n"
+    assert _found(body + body) == [("PIE-S2001", 4, 1)]
+
+
+def test_a_set_that_reads_itself_is_a_cycle() -> None:
+    body = "query a:\n    from q\n    select id\n\nquery q:\n    union all sales, a\n"
+    assert [code for code, *_ in _found(body)] == ["PIE-S2302"]
+
+
+def test_a_total_over_a_set_is_judged_as_one_over_its_operand() -> None:
+    """A row that a JOIN repeats is repeated in a set of such rows too."""
+
+    body = (
+        "query pairs:\n    from sales\n    let s = sales\n"
+        "    inner join s on sales.region == s.region\n"
+        "    select id = sales.id, qty = sales.qty\n\n"
+        "query both:\n    union all pairs, pairs\n\n"
+        "query q:\n    from {read}\n    select total = sum(qty)\n"
+    )
+    codes = [
+        [code for code, line, _ in _found(body.format(read=read)) if line >= 11]
+        for read in ("pairs", "both")
+    ]
+    assert codes[0] == codes[1] == ["PIE-S2381"]
+    (found,) = [
+        item
+        for item in check(_source(body.format(read="both"))).diagnostics
+        if item.code == "PIE-S2381"
+    ]
+    assert "JOIN s of query pairs, read through query both:" in found.message
+
+
+def test_a_set_reads_every_group_of_a_table_that_another_reader_narrows(
+    tmp_path: Path,
+) -> None:
+    """The rewrite of a grouped table keeps the groups that its one reader needs. An
+    operand of a set is a reader too."""
+
+    text = """\
+shape Part:
+    id: Int
+    brand: Text
+    part_key = unique(id)
+
+shape Line:
+    part: Int
+    qty: Int
+
+source parts: Part = postgres.table("parts")
+
+source lines: Line = postgres.table("lines")
+
+table totals:
+    from lines
+    group by part
+    select part, total = count()
+
+table others:
+    from lines
+    select part, total = qty
+
+table every:
+    except distinct others, {operand}
+
+query q:
+    from parts
+    inner join totals on totals.part == parts.id
+    inner join every on every.part == totals.part
+    where parts.brand == "x"
+    select parts.id, t = totals.total, o = every.total
+"""
+    changed = {}
+    for operand in ("totals", "others"):
+        written = {
+            emit_sql(
+                tmp_path, text.format(operand=operand), "postgres", *options
+            ).text.split("-- q\n")[1]
+            for options in ((), ("--rewrite-rules", "off"))
+        }
+        changed[operand] = len(written) == 2
+    assert changed == {"totals": False, "others": True}
+    # A statement that does not read the set is rewritten beside it, also where it leaves out the
+    # operands.
+    text = text.format(operand="others")
+    text = text.replace("    inner join every on every.part == totals.part\n", "")
+    text = text.replace(", o = every.total", "")
+    alone, off = (
+        emit_sql(tmp_path, text, "postgres", *options).text.split("-- q\n")[1]
+        for options in ((), ("--rewrite-rules", "off"))
+    )
+    assert alone != off
+
+
+def test_a_set_in_a_relation_let_reads_the_lets_beside_it(tmp_path: Path) -> None:
+    body = (
+        "query q:\n"
+        "    let small:\n        from sales\n        where id < 3\n        select id\n"
+        "    let large:\n        from sales\n        where id > 5\n        select id\n"
+        "    let both:\n        union all small, large\n"
+        "    from both\n    select id\n"
+    )
+    sql = _emitted(tmp_path, body, "postgres", "q")
+    assert sql.count("UNION ALL") == 1
+
+
+_ROWS = [
+    (1, "a", None, 1, 0.0),
+    (2, "a", None, 1, -0.0),
+    (3, "b", "x", None, 1.5),
+    (4, "a", None, 1, 0.0),
+    (5, "b", "x", None, 1.5),
+    (6, "c", "", 2, None),
+]
+
+
+@pytest.mark.parametrize("kind", ("union", "intersect", "except"))
+@pytest.mark.parametrize("quantifier", ("all", "distinct"))
+@pytest.mark.parametrize("operands", ("a, b", "a, b, c", "b, a, a"))
+def test_sqlite_gives_each_row_as_often_as_the_law_says(
+    tmp_path: Path, kind: str, quantifier: str, operands: str
+) -> None:
+    """INTERSECT ALL and EXCEPT ALL, which SQLite does not have, among them."""
+
+    tests = {"a": "id < 6", "b": "id > 2", "c": "id == 1"}
+    body = "".join(
+        f"query {name}:\n    from sales\n    where {test}\n"
+        "    select region, nation, qty, rate\n\n"
+        for name, test in tests.items()
+    )
+    body += f"query q:\n    {kind} {quantifier} {operands}\n"
+    sql = _emitted(tmp_path, body, "sqlite", "q")
+    holds = {
+        "a": lambda row: row[0] < 6,
+        "b": lambda row: row[0] > 2,
+        "c": lambda row: row[0] == 1,
+    }
+    sides = [
+        Counter(row[1:] for row in _ROWS if holds[name](row))
+        for name in operands.split(", ")
+    ]
+    expected = sides[0]
+    for side in sides[1:]:
+        if kind == "union":
+            expected = expected + side
+        elif kind == "intersect":
+            expected = expected & side
+        elif quantifier == "all":
+            expected = expected - side
+        else:
+            expected = Counter({row: 1 for row in expected if row not in side})
+    if quantifier == "distinct":
+        expected = Counter(dict.fromkeys(expected, 1))
+    with sqlite3.connect(":memory:") as database:
+        database.execute(
+            "CREATE TABLE sales (id INTEGER, region TEXT, nation TEXT, qty INTEGER,"
+            " rate REAL)"
+        )
+        database.executemany("INSERT INTO sales VALUES (?, ?, ?, ?, ?)", _ROWS)
+        assert Counter(database.execute(sql).fetchall()) == expected
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql", "sqlite"))
+def test_a_set_compares_durations(tmp_path: Path, target: str) -> None:
+    body = (
+        "query a:\n    from sales\n    where id < 6\n    select stay = minutes(qty)\n\n"
+        "query b:\n    from sales\n    where id > 2\n    select stay = seconds(60 * qty)\n\n"
+        "query q:\n    {} a, b\n"
+    )
+    a, b = (
+        Counter(None if row[3] is None else row[3] * 60_000_000 for row in rows)
+        for rows in (
+            [row for row in _ROWS if row[0] < 6],
+            [row for row in _ROWS if row[0] > 2],
+        )
+    )
+    expected = {
+        "union distinct": Counter(dict.fromkeys(a + b, 1)),
+        "intersect all": a & b,
+        "intersect distinct": Counter(dict.fromkeys(a & b, 1)),
+        "except all": a - b,
+        "except distinct": Counter(dict.fromkeys(set(a) - set(b), 1)),
+    }
+    for form, rows in expected.items():
+        sql = _emitted(tmp_path, body.format(form), target, "q")
+        if target != "sqlite":
+            continue
+        with sqlite3.connect(":memory:") as database:
+            database.execute("CREATE TABLE sales (id, region, nation, qty, rate)")
+            database.executemany("INSERT INTO sales VALUES (?, ?, ?, ?, ?)", _ROWS)
+            assert Counter(row for (row,) in database.execute(sql)) == rows, form
+
+
+_RIGHT = """\
+query a:
+    from sales
+    where id < 5
+    select region, n = qty
+
+query b:
+    from sales
+    select region, n = None
+
+query c:
+    from sales
+    select region, n = id
+
+"""
+
+
+def _mysql(tmp_path: Path, body: str, name: str = "q") -> str:
+    return " ".join(_emitted(tmp_path, body, "mysql", name).split())
+
+
+@pytest.mark.parametrize("kind", ("union", "intersect", "except"))
+@pytest.mark.parametrize("quantifier", ("all", "distinct"))
+def test_mysql_keeps_a_year_beside_a_tinyint(
+    tmp_path: Path, kind: str, quantifier: str
+) -> None:
+    """Either Int can be YEAR 2155, which a TINYINT would turn into 127."""
+    for operands in ("a, c", "c, a"):
+        sql = _mysql(
+            tmp_path, f"{_RIGHT}query q:\n    {kind} {quantifier} {operands}\n"
+        )
+        assert sql.count("`n` + 0 AS `n`") == 2
+        assert "AS SIGNED" not in sql
+        assert " + 0 AS `s`" not in sql
+
+
+def test_mysql_groups_the_rows_of_a_set_that_compares_them(tmp_path: Path) -> None:
+    """Its own INTERSECT and EXCEPT lose copies, read a NULL as 0 and cannot be read
+    twice. Each operand has the one collation that MySQL needs to compare Texts."""
+
+    having = {
+        "intersect": "MIN(`s`) = 1 AND MAX(`s` = 2) = 1 AND MAX(`s`) = 3",
+        "except": "MAX(`s`) = 1",
+    }
+    for kind, test in having.items():
+        sql = _mysql(tmp_path, f"{_RIGHT}query q:\n    {kind} distinct a, b, c\n")
+        tags = (1, 2, 3) if kind == "intersect" else (1, 2, 2)
+        columns = ("`n` + 0 AS `n`", "NULL AS `n`", "`n` + 0 AS `n`")
+        rows = " UNION ALL ".join(
+            "SELECT `region` COLLATE utf8mb4_0900_bin AS `region`, "
+            f"{column}, {tag} AS `s` FROM `{name}`"
+            for column, tag, name in zip(columns, tags, "abc", strict=True)
+        )
+        assert sql.endswith(
+            f"`region` AS `region`, `n` AS `n` FROM ( {rows} ) AS `u` "
+            "GROUP BY `region`, `n` "
+            f"HAVING {test}"
+        ), sql
+        assert " INTERSECT " not in sql and " EXCEPT " not in sql
+        assert "hash_set_operations" not in sql
+
+
+def test_mysql_numbers_the_copies_of_a_row_for_an_all_form(tmp_path: Path) -> None:
+    sql = _mysql(tmp_path, f"{_RIGHT}query q:\n    except all a, b, c\n")
+    # `a - b - c` takes the copies in b and in c away: one number runs over both.
+    assert sql.count("ROW_NUMBER() OVER (PARTITION BY") == 2
+    assert "`__pietto_rest` AS ( SELECT" in sql
+    assert sql.endswith(", `n`, `n2` HAVING MAX(`s`) = 1"), sql
+
+
+@pytest.mark.parametrize("value", ("qty + 1", "sum(qty)"))
+def test_a_mysql_except_all_of_three_operands_compiles_beside_any_number(
+    tmp_path: Path, value: str
+) -> None:
+    """The rest of the operands is a relation with columns of its own: two relations of one
+    name sent the compiler round for ever."""
+
+    path = tmp_path / "rest.pietto"
+    path.write_text(
+        _source(
+            f"{_RIGHT}query more:\n    from sales\n    select n = {value}\n\n"
+            "query q:\n    except all a, c, c\n",
+            "mysql",
+        )
+    )
+    run = "import sys; from pietto import cli; sys.exit(cli.main(sys.argv[1:]))"
+    command = [sys.executable, "-c", run, "emit-sql", str(path), "--dialect", "mysql"]
+    result = subprocess.run(command, capture_output=True, timeout=60)
+    assert (result.returncode, result.stderr) == (0, b""), result
+
+
+@pytest.mark.parametrize("name", ("__pietto_rest", "other"))
+def test_a_mysql_except_all_reads_a_table_with_the_name_of_its_own_relation(
+    tmp_path: Path, name: str
+) -> None:
+    """The relation that holds the rest of the operands took the name of a source or of a table,
+    and an operand then read the wrong rows, or the compiler never ended."""
+
+    table = "__pietto_rest" if name == "other" else "theirs"
+    path = tmp_path / "rest.pietto"
+    path.write_text(
+        _source(
+            f'source {name}: Sale = mysql.table("{table}")\n\n'
+            "query more:\n    from sales\n    select n = qty + 1\n\n"
+            f"query q:\n    except all {name}, sales, {name}\n",
+            "mysql",
+        )
+    )
+    run = "import sys; from pietto import cli; sys.exit(cli.main(sys.argv[1:]))"
+    command = [sys.executable, "-c", run, "emit-sql", str(path), "--dialect", "mysql"]
+    result = subprocess.run(command, capture_output=True, timeout=60)
+    assert (result.returncode, result.stderr) == (0, b""), result
+    sql = result.stdout.decode()
+    assert "`__pietto_rest2` AS (" in sql
+    assert sql.count(f"FROM `{table}`") == 2
+    assert "`__pietto_rest` AS (" not in sql
+
+
+def test_mysql_takes_128_operands_of_an_intersect(tmp_path: Path) -> None:
+    for kind, count, code in (
+        ("intersect", 128, 0),
+        ("intersect", 129, 1),
+        ("except", 300, 0),
+    ):
+        for quantifier in ("all", "distinct"):
+            text = f"query q:\n    {kind} {quantifier} {', '.join(['sales'] * count)}\n"
+            result = emit_sql(tmp_path, _source(text, "mysql"), "mysql")
+            assert result.code == code, (kind, quantifier, count)
+            assert (b"takes at most 128 operands" in result.err) == bool(code)
+
+
+def test_mysql_keeps_its_own_union_where_that_is_right(tmp_path: Path) -> None:
+    """In the stored table of a UNION DISTINCT a lookup finds no NULL and a semijoin takes
+    rows for one, and that UNION can keep -0.0 beside 0.0."""
+
+    rates = "query d:\n    from sales\n    select region, n = rate\n\n"
+    read = "query r:\n    from q\n    where n is None\n    select region\n"
+    for body, name, own in (
+        ("query q:\n    union distinct a, b\n", "q", True),
+        ("query q:\n    union distinct a, b\n\n" + read, "r", False),
+        ("query q:\n    union distinct c, c\n\n" + read, "r", False),
+        (rates + "query q:\n    union distinct d, d\n", "q", False),
+    ):
+        sql = _mysql(tmp_path, _RIGHT + body, name)
+        assert (" UNION DISTINCT " in sql, " GROUP BY " in sql) == (own, not own)
+
+
+@pytest.mark.parametrize(
+    ("operand", "read", "pushed"),
+    (
+        ("select id, n = id", "where n > 3", True),
+        # The operand's own test keeps the rows out for which the value fails.
+        ("where id != 0\n    select id, n = 10 / id", "where n > 3", False),
+        ("where id != 0\n    select id, n = id", "where 10 / n > 3", False),
+        (
+            "let s = sales\n    left join s on sales.id == s.qty\n"
+            "    select id = sales.id, n = s.id",
+            "where n == id",
+            False,
+        ),
+        # MySQL reads the ON of a `not any` as that of an outer JOIN.
+        (
+            "let s = sales\n    inner join s on sales.id == s.qty\n"
+            "    where not any(s.id == e.id and s.qty == e.qty for e in sales)\n"
+            "    select id = sales.id, n = coalesce(s.id, s.qty)",
+            "where n == id",
+            False,
+        ),
+        (
+            "where any(sales.id == e.qty for e in sales)\n    select id, n = id",
+            "where n > 3",
+            True,
+        ),
+    ),
+    ids=(
+        "plain",
+        "value that fails",
+        "condition that fails",
+        "outer JOIN",
+        "not any",
+        "any",
+    ),
+)
+def test_mysql_pushes_no_condition_into_a_set_that_it_could_break(
+    tmp_path: Path, operand: str, read: str, pushed: bool
+) -> None:
+    body = (
+        f"table a:\n    from sales\n    {operand}\n\ntable r:\n    union all a, a\n\n"
+        f"query q:\n    from r\n    {read}\n    select id\n"
+    )
+    result = emit_sql(tmp_path, _source(body, "mysql"), "mysql")
+    sql = result.text.split("-- q\n", 1)[1]
+    union = sql[sql.index("`r` AS (") :]
+    assert ("LIMIT 18446744073709551615" in union[: union.index("\n)\n")]) is not pushed
+
+
+def test_a_mysql_total_over_a_set_counts_the_digits_of_every_operand(
+    tmp_path: Path,
+) -> None:
+    """A `sum` of an Int is a DECIMAL on MySQL, which a product with it could clamp."""
+
+    body = (
+        "table a:\n    from sales\n    select n = id\n\n"
+        "table b:\n    from sales\n    group by region\n    select n = sum(id)\n\n"
+        "table r:\n    union all a, {}\n\n"
+        "query q:\n    from r\n    select x = n * 1.50\n"
+    )
+    checked = [
+        "JSON_VALUE(" in _mysql(tmp_path, body.format(operand)) for operand in "ab"
+    ]
+    assert checked == [False, True]
+    # The digits of the operands also say that this total stays within MySQL's 65.
+    total = body.format("b").replace("x = n * 1.50", "x = sum(n * 1.50)")
+    assert "SUM((`n` * 1.50))" in _mysql(tmp_path, total)
+
+
+def test_a_check_over_a_set_reads_its_rows_on_every_target(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    body = (
+        f"{_RIGHT}table r:\n    intersect distinct a, c\n\n"
+        "check small:\n    from r\n    select region, n\n    ensure n < 9\n"
+    )
+    for target in ("postgres", "mysql", "sqlite"):
+        path = tmp_path / f"{target}.pietto"
+        path.write_text(_source(body, target))
+        command = ["emit-sql", str(path), "--dialect", target, "--kind", "check"]
+        assert cli.main(command) == 0, capsys.readouterr().err
+        sql = capsys.readouterr().out
+        assert "\0" not in sql
+        assert ("HAVING" if target == "mysql" else "INTERSECT") in sql
+
+
+def test_a_chain_of_sets_that_each_read_the_last_twice_compiles_at_once(
+    tmp_path: Path,
+) -> None:
+    """MySQL SQL follows a condition through each operand, 2**40 ways here."""
+
+    body = "table s0:\n    from sales\n    select id, region\n\n"
+    for level in range(1, 41):
+        last = f"s{level - 1}"
+        body += f"table s{level}:\n    except distinct {last}, {last}\n\n"
+    body += "query q:\n    from s40\n    where id == 3\n    select region\n"
+    result = emit_sql(tmp_path, _source(body, "mysql"), "mysql")
+    assert result.code == 1
+    assert set(re.findall(rb"PIE-\w+", result.err)) == {b"PIE-B1000"}
+
+
+def test_sqlite_types_a_None_column_nowhere(tmp_path: Path) -> None:
+    sql = _emitted(tmp_path, _PADDED, "sqlite", "report")
+    assert sql.count("NULL AS `nation`") >= 2
+
+
+@pytest.mark.parametrize(
+    ("kind", "quantifier"), tuple(product(("union", "except"), ("all", "distinct")))
+)
+def test_a_check_that_no_set_changes_says_nothing(kind: str, quantifier: str) -> None:
+    assert _found(f"{_SIDES}query q:\n    {kind} {quantifier} a, b\n") == []

@@ -5,9 +5,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const USAGE: &str = "usage: pietto export-dbt [-h] --project ROOT --emission-contract FILE
-                         [--set NAME=VALUE] [--model-checks] --prefix NAME
-                         --output DIR [--module LOGICAL_MODULE]
-                         [--kind {table,query}] [--name NAME]
+                         [--set NAME=VALUE] [--model-checks] [--data-tests]
+                         --prefix NAME --output DIR [--lineage]
+                         [--module LOGICAL_MODULE] [--kind {table,query}]
+                         [--name NAME]
 ";
 
 fn bin(args: &[&str]) -> (Option<i32>, String, String) {
@@ -41,7 +42,7 @@ fn the_main_parser_lists_export_dbt_and_its_help_names_every_option() {
     let (code, stdout, stderr) = bin(&["--help"]);
     assert_eq!((code, stderr.as_str()), (Some(0), ""));
     assert!(stdout.contains(
-        "{check,emit-sql,explain,migrate,fmt,lsp,fetch,export-dbt,export-cube,capabilities,emit-change,contract}"
+        "{check,emit-sql,explain,describe,migrate,fmt,lsp,fetch,export-dbt,export-cube,capabilities,emit-change,contract,package,import}"
     ));
     assert!(stdout.contains("    export-dbt          write a dbt package of a PostgreSQL project's verified\n                        tables and queries\n"));
     let help = format!(
@@ -55,9 +56,13 @@ options:
                         (repeatable)
   --model-checks        add dbt dependencies between selected models and tests
                         for verified column facts
+  --data-tests          add dbt tests of the data rules of the source tables
+                        and of the declared checks
   --prefix NAME         the dbt project's name, which prefixes every model and
                         source
   --output DIR          new directory to write the package to
+  --lineage             record the source fields that each model column reads
+                        in its config meta
   --module LOGICAL_MODULE
                         project-relative module path, e.g.
                         models/queries.pietto
@@ -73,10 +78,25 @@ options:
 
 #[test]
 fn usage_errors_exit_2_on_stderr_only() {
+    let error = "pietto export-dbt: error: the following arguments are required:";
     let required = format!(
-        "{USAGE}pietto export-dbt: error: the following arguments are required: --project, --emission-contract, --prefix, --output\n"
+        "{USAGE}{error} --project, --emission-contract, --prefix, --output; `pietto contract draft \
+         --project ROOT --dialect postgres --from catalog.json --emission-contract contract.json \
+         --write` writes one from catalog.json, the result of the query that `pietto contract \
+         snapshot-query --dialect postgres` prints\n"
     );
     assert_eq!(bin(&["export-dbt"]), (Some(2), String::new(), required));
+    let given = [
+        "export-dbt",
+        "--emission-contract",
+        "c",
+        "--project",
+        "p",
+        "--prefix",
+        "x",
+    ];
+    let required = format!("{USAGE}{error} --output\n");
+    assert_eq!(bin(&given), (Some(2), String::new(), required));
     let kind = format!(
         "{USAGE}pietto export-dbt: error: argument --kind: invalid choice: 'view' (choose from table, query)\n"
     );
@@ -100,7 +120,10 @@ fn usage_errors_exit_2_on_stderr_only() {
 fn an_export_prints_one_line_and_a_refusal_prints_nothing_on_stdout() {
     let dir = scratch("runs");
     let (project, out) = (project(), dir.join("out"));
-    let run = |prefix: &str, name: Option<&str>| {
+    let models = |out: &Path| {
+        std::fs::read_to_string(out.join("models/_pietto_models.yml")).expect("models")
+    };
+    let run = |prefix: &str, name: Option<&str>, more: &[&'static str]| {
         let mut args = vec![
             "export-dbt",
             "--project",
@@ -113,10 +136,11 @@ fn an_export_prints_one_line_and_a_refusal_prints_nothing_on_stdout() {
             out.to_str().expect("UTF-8"),
         ];
         args.extend(name.iter().flat_map(|name| ["--name", name]));
+        args.extend(more);
         bin(&args)
     };
     if !pietto_cli_text::_batch_output::supported(pietto_argparse::Version::ANCHOR) {
-        let (code, stdout, stderr) = run("shop", None);
+        let (code, stdout, stderr) = run("shop", None, &[]);
         assert_eq!((code, stdout.as_str()), (Some(2), ""));
         assert!(stderr.contains("error batch_output_platform: "), "{stderr}");
         assert!(!out.exists());
@@ -124,19 +148,32 @@ fn an_export_prints_one_line_and_a_refusal_prints_nothing_on_stdout() {
     }
     // The prefix's refusal (exit 2) comes first, then each model name's.
     let refused = "pietto export-dbt: error: dbt_statement: query recent_orders in models/shop.pietto becomes model Shop_recent_orders, which is not a lowercase snake-case name.\n";
-    let (code, stdout, stderr) = run("Shop", Some("recent_orders"));
+    let (code, stdout, stderr) = run("Shop", Some("recent_orders"), &[]);
     assert_eq!((code, stdout.as_str()), (Some(2), ""));
     assert!(stderr.ends_with(refused), "{stderr}");
     assert!(!out.exists());
-    let (code, stdout, stderr) = run("shop", Some("recent_orders"));
+    let (code, stdout, stderr) = run("shop", Some("recent_orders"), &[]);
     let line = format!(
         "Wrote dbt package shop to {}: 1 model, 2 source tables.\n",
         out.display()
     );
     assert_eq!((code, stdout, stderr), (Some(0), line, String::new()));
     assert!(out.join("dbt_project.yml").is_file());
+    assert!(!models(&out).contains("lineage:"));
+    std::fs::remove_dir_all(&out).expect("removed");
+    let (code, _, stderr) = run("shop", Some("recent_orders"), &["--lineage"]);
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    assert_eq!(models(&out).matches("              lineage:\n").count(), 4);
+    // The option reaches the exporter: the ten fields of the two tables that hold no None.
+    std::fs::remove_dir_all(&out).expect("removed");
+    let (code, _, stderr) = run("shop", Some("recent_orders"), &["--data-tests"]);
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    let tests = std::fs::read_dir(out.join("tests")).expect("tests");
+    let names = tests.map(|test| test.expect("a file").file_name());
+    let required = names.filter(|name| name.to_string_lossy().ends_with(".not_null.sql"));
+    assert_eq!(required.count(), 10);
     // An existing DIR is refused by the batch writer's rules: exit 2.
-    let (code, stdout, stderr) = run("shop", None);
+    let (code, stdout, stderr) = run("shop", None, &[]);
     assert_eq!((code, stdout.as_str()), (Some(2), ""));
     assert_eq!(
         stderr,
@@ -150,6 +187,7 @@ fn cube_selectors_distinguish_sources_and_never_write_a_partial_document() {
     assert_eq!((code, error.as_str()), (Some(0), ""));
     assert!(help.contains("--kind {source,table,query}"));
     assert!(help.contains("--time-dimensions"));
+    assert!(help.contains("--lineage"));
     assert!(!help.contains("--prefix") && !help.contains("--output"));
     let (code, body, error) = bin(&["export-cube"]);
     assert_eq!((code, body.as_str()), (Some(2), ""));
@@ -180,6 +218,13 @@ fn cube_selectors_distinguish_sources_and_never_write_a_partial_document() {
         "{body}"
     );
     assert_eq!(run("source", "orders").1, body);
+    let args =
+        "export-cube --emission-contract contract.json --kind source --name orders --lineage";
+    let mut args: Vec<_> = args.split(' ').collect();
+    args.extend(["--project", project.to_str().unwrap()]);
+    let (code, read, error) = bin(&args);
+    assert_eq!((code, error.as_str()), (Some(0), ""));
+    assert_eq!(read.matches("            lineage:\n").count(), 9, "{read}");
     let (code, body, error) = run("query", "tagged");
     assert_eq!((code, body.as_str()), (Some(1), ""));
     assert!(error.contains("cube_statement"), "{error}");

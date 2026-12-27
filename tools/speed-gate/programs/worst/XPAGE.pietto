@@ -1,0 +1,15 @@
+from "binding.pietto" import source lineitem, source part
+
+query part_qty:
+    from lineitem
+    group by l_partkey
+    select l_partkey, qty = sum(l_quantity)
+
+query xpage:
+    from part
+    let q = part_qty
+    inner join q on q.l_partkey == part.p_partkey
+    where part.p_brand == "Brand#23"
+    select part.p_partkey, part.p_name, q.qty
+    order by p_partkey
+    limit 10

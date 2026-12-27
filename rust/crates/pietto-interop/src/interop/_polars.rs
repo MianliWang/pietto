@@ -15,6 +15,8 @@ pub const ADMITS: &[Kind] = &[
     Kind::Decimal,
     Kind::Date,
     Kind::Timestamp,
+    Kind::Instant,
+    Kind::Duration,
     Kind::UUID,
     Kind::Nested,
 ];
@@ -31,6 +33,10 @@ pub enum PolarsType {
     Date,
     /// `polars.Datetime("us")`.
     Datetime,
+    /// `polars.Datetime("us", "UTC")`.
+    DatetimeUtc,
+    /// `polars.Duration("us")`.
+    Duration,
     Binary,
     /// `polars.Decimal(precision, scale)`.
     Decimal(i32, i32),
@@ -52,6 +58,10 @@ pub fn _mapped(data_type: &DataType) -> PolarsType {
         DataType::Utf8 | DataType::LargeUtf8 => PolarsType::String,
         DataType::Date32 => PolarsType::Date,
         DataType::Timestamp(unit, None) if unit == "us" => PolarsType::Datetime,
+        DataType::Timestamp(unit, Some(zone)) if unit == "us" && zone == "UTC" => {
+            PolarsType::DatetimeUtc
+        }
+        DataType::Duration(unit) if unit == "us" => PolarsType::Duration,
         // A UUID is its 16 bytes, unchanged.
         DataType::Uuid => PolarsType::Binary,
         DataType::List(item) => {

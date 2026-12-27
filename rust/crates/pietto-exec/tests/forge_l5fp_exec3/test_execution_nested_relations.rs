@@ -25,7 +25,7 @@ use pietto_results::_project::project_result_contract::{
     PiettoResultContract, Shape, build_result_contract,
 };
 
-use super::common::built_at;
+use super::common::{Dumped, built_from, dumped};
 use crate::forge::{artifact, rooted, supported};
 
 fn s(text: &str) -> Value {
@@ -62,9 +62,7 @@ fn get<'a>(record: &'a Record, name: &str) -> &'a Value {
 
 /// `_records(description)`.
 fn records(description: &Description) -> Records {
-    (description.records())
-        .map(|r| (r.address.clone(), r.clone()))
-        .collect()
+    description.by_address()
 }
 
 /// `_set(record, **fields)`.
@@ -88,7 +86,7 @@ fn changed(description: &Description, changes: &[Record]) -> Description {
     for (_, group) in &mut result.members {
         for record in group.iter_mut() {
             if let Some(found) = new.get(&record.address) {
-                *record = (*found).clone();
+                *record = Arc::new((*found).clone());
             }
         }
     }
@@ -97,7 +95,7 @@ fn changed(description: &Description, changes: &[Record]) -> Description {
 
 /// `_one(records, kind, **fields)`.
 fn one<'a>(records: &'a Records, kind: &str, fields: &[(&str, Value)]) -> &'a Record {
-    let found: Vec<&Record> = (records.values())
+    let found: Vec<&Record> = (records.values().map(Arc::as_ref))
         .filter(|r| r.address.kind == kind && fields.iter().all(|(n, v)| get(r, n) == v))
         .collect();
     assert_eq!(found.len(), 1, "one {kind} {fields:?}");
@@ -105,7 +103,7 @@ fn one<'a>(records: &'a Records, kind: &str, fields: &[(&str, Value)]) -> &'a Re
 }
 
 fn of_kind<'a>(records: &'a Records, kind: &'a str) -> impl Iterator<Item = &'a Record> + 'a {
-    records.values().filter(move |r| r.address.kind == kind)
+    (records.values().map(Arc::as_ref)).filter(move |r| r.address.kind == kind)
 }
 
 /// `_collected(description)`: each scalar read of a let's parent projection row read as a
@@ -217,7 +215,12 @@ impl Built {
 
 /// `build_compiled(artifact)` of a recorded program.
 fn compiled(key: &str) -> Built {
-    let (directory, outcome) = built_at(key);
+    compiled_from(key, dumped(key))
+}
+
+/// [`compiled`] of `item`, the case `key` as a test has edited it.
+fn compiled_from(key: &str, item: Dumped) -> Built {
+    let (directory, outcome) = built_from(key, item);
     let live = artifact(&outcome);
     let ArtifactFields::Project(base) = live.fields() else {
         panic!("a live artifact")
@@ -256,12 +259,13 @@ fn shape(contract: &PiettoResultContract) -> Vec<String> {
         let canonical = field.canonical().map(|c| c.name.clone());
         let meaning = field.meaning.as_ref().map(|m| match m {
             pietto_emit::_project::project_scalar_meaning::Meaning::Clock => "clock".to_owned(),
+            pietto_emit::_project::project_scalar_meaning::Meaning::Converted => {
+                "converted".to_owned()
+            }
             pietto_emit::_project::project_scalar_meaning::Meaning::UuidParameter(n) => {
                 format!("uuid_parameter:{n}")
             }
-            pietto_emit::_project::project_scalar_meaning::Meaning::Entry(e) => {
-                format!("{:?}", e.law)
-            }
+            _ => format!("{:?}", m.law()),
         });
         format!(
             "{}|{}|{canonical:?}|{:?}|{meaning:?}",
@@ -321,13 +325,8 @@ fn with(description: &Description, member: &str, added: &[Record], first: bool) 
     let mut result = description.clone();
     for (name, group) in &mut result.members {
         if name == member {
-            if first {
-                let mut items = added.to_vec();
-                items.append(group);
-                *group = items;
-            } else {
-                group.extend_from_slice(added);
-            }
+            let at = if first { 0 } else { group.len() };
+            group.splice(at..at, added.iter().cloned().map(Arc::new));
         }
     }
     result
@@ -557,7 +556,8 @@ fn test_a_collect_stands_in_its_lets_parent_entry_or_not() {
             &[("logical", collection())],
         ),
     ];
-    verified(&changed(&description, &again));
+    let again = changed(&description, &again);
+    verified(&crate::recorded_reliances::relied(again));
 }
 
 /// tests/test_execution_nested_relations.py::test_a_table_function_beside_the_lets_is_no_parent
@@ -638,7 +638,11 @@ fn test_only_a_collect_and_its_carriers_have_a_collection_logical() {
                     carrier,
                     &[(
                         "ordering",
-                        Value::Tuple(vec![Value::Tuple(vec![addr(&read.address), s("asc")])]),
+                        Value::Tuple(vec![Value::Tuple(vec![
+                            addr(&read.address),
+                            s("asc"),
+                            s("last"),
+                        ])]),
                     )],
                 ),
                 set(carrier, &[("distinct", Value::Bool(true))]),
@@ -681,6 +685,97 @@ fn test_only_a_collect_and_its_carriers_have_a_collection_logical() {
             "COMPILED_COLLECTION_LOGICAL"
         );
     }
+}
+
+/// Each stage of a query over a relation with a collected list, which it reads or not, hands the list
+/// on as it is: a window too, though no window reads one.
+#[test]
+fn a_window_hands_on_a_collected_list_and_reads_none() {
+    let over = |body: &str| {
+        let mut item = dumped("real/closed");
+        for (_, text) in &mut item.files {
+            *text = text.replace("query result:", "query lists:");
+            text.push_str(&format!("query result:\n    from lists\n{body}"));
+        }
+        compiled_from("real/closed", item)
+    };
+    for body in [
+        "    select id\n    qualify row_number() window(order by id) <= 2\n",
+        "    group by nested\n    select nested, n = count()\n    having n > 1\n",
+        "    select id, place = row_number() window(partition by id order by id)\n",
+    ] {
+        let built = over(body);
+        verified(built.description());
+        without_sources(&built);
+        let lowered = lower(&built.build).unwrap_or_else(|e| panic!("{body}: {e:?}"));
+        assert_eq!(lowered.0.rendered.sql, built.sql(), "{body}");
+    }
+    let built = over("    select id, last = max(id) window(partition by id order by id)\n");
+    let (description, records) = (built.description(), records(built.description()));
+    let window = one(&records, "window", &[]);
+    let handed: Vec<_> = (of_kind(&records, "port"))
+        .filter(|port| {
+            get(port, "owner") == &addr(&window.address) && get(port, "logical") == &collection()
+        })
+        .collect();
+    let [port] = handed[..] else {
+        panic!("one list")
+    };
+    let read = get(port, "source");
+    let input = &records[at(get(&records[at(read)], "port"))];
+    let value = one(&records, "window_value", &[]);
+    let spec = one(&records, "window_spec", &[]);
+    let with = |values: &Value, more: Value| {
+        Value::Tuple(items(values).iter().cloned().chain([more]).collect())
+    };
+    let ordering = Value::Tuple(vec![read.clone(), s("asc"), s("last")]);
+    let changes = [
+        // A key of the window reads the list.
+        (
+            set(
+                spec,
+                &[("partition", with(get(spec, "partition"), read.clone()))],
+            ),
+            "COMPILED_COLLECTION_READ",
+        ),
+        (
+            set(spec, &[("ordering", with(get(spec, "ordering"), ordering))]),
+            "COMPILED_COLLECTION_READ",
+        ),
+        (
+            set(
+                value,
+                &[(
+                    "arguments",
+                    Value::Tuple(vec![Value::Tuple(vec![s("value"), read.clone()])]),
+                )],
+            ),
+            "COMPILED_COLLECTION_READ",
+        ),
+        // The window value has the list as an input, but its window another one.
+        (
+            set(
+                window,
+                &[(
+                    "input",
+                    get(&records[at(get(input, "owner"))], "input").clone(),
+                )],
+            ),
+            "COMPILED_WINDOW_INPUT",
+        ),
+        (
+            set(port, &[("logical", pair("collection", "nullable"))]),
+            "COMPILED_COLLECTION_PORT",
+        ),
+        (
+            set(port, &[("logical", pair("Int", "non_null"))]),
+            "COMPILED_COLLECTION_PORT",
+        ),
+    ];
+    let found = (changes.iter())
+        .map(|(change, _)| refused(&changed(description, std::slice::from_ref(change))));
+    let expected = changes.iter().map(|(_, category)| *category);
+    assert_eq!(found.collect::<Vec<_>>(), expected.collect::<Vec<_>>());
 }
 
 /// tests/test_execution_nested_relations.py::test_a_mysql_description_has_no_collect
@@ -816,7 +911,7 @@ fn test_opened_unnest_leaves_build_load_lower_and_reject_tampering() {
         let records = records(built.description());
         let unnest = one(&records, "unnest", &[]);
         let fields: Vec<&Record> = (items(get(unnest, "fields")).iter())
-            .map(|a| &records[at(a)])
+            .map(|a| &*records[at(a)])
             .collect();
         let head = |f: &Record| items(get(f, "logical"))[0].clone();
         let damages: Vec<Record> = if leaves.contains("Decimal") {
@@ -1091,7 +1186,7 @@ fn test_a_list_operation_bundle_lowers_to_the_live_statement() {
         let operands = items(get(summed, "operands")).to_vec();
         let test = (operands.iter())
             .find(|a| at(a).kind == "operation")
-            .map(|a| &records[at(a)])
+            .map(|a| &*records[at(a)])
             .expect("a test");
         let test_operands = items(get(test, "operands")).to_vec();
         let mut looped_operands = vec![addr(&test.address)];

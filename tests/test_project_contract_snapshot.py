@@ -128,7 +128,8 @@ NULLS = {
         'postgres.table("extra.events_near")',
         ("id", True),
     ),
-    "mysql view coalesce": ("mysql", 'mysql.table("extra.v_edge")', ("ci", True)),
+    # No view definition in the snapshot proves a plain projection.
+    "mysql view coalesce": ("mysql", 'mysql.table("extra.v_edge")', ("ci", False)),
     "duckdb view": ("duckdb", 'duckdb.arrow("v_edge")', ("id", False)),
     "sqlite rowid alias": ("sqlite", 'sqlite.table("edge")', ("id", True)),
     "sqlite unique column": ("sqlite", 'sqlite.table("edge")', ("k", False)),
@@ -260,6 +261,12 @@ def test_the_postgresql_query_reads_the_recorded_catalog(tmp_path: Path):
     expected["relations"] = [
         r for r in expected["relations"] if r["namespace"] != "public"
     ]
+    # Keep the snapshot from before enum support as input to the other tests.
+    # Every column of these recorded relations has a type with no labels.
+    for relation in expected["relations"]:
+        for column in relation["columns"]:
+            assert column["type_type"] != "e"
+            column["enum_labels"] = None
     schemas = ("--schema", "extra", "--schema", "o'dd\\sch")
     query = cli.run("contract", "snapshot-query", "--dialect", "postgres", *schemas)
     assert query.code == 0
@@ -272,7 +279,14 @@ def test_the_postgresql_query_reads_the_recorded_catalog(tmp_path: Path):
         with postgres.manager.cursor() as cursor:
             cursor.execute((contract.FIXTURES / "extra.postgres.sql").read_bytes())
             ((text,),) = cursor.execute(query.out).fetchall()
+            cursor.execute("CREATE TYPE extra.mood AS ENUM ('sad', 'ok', 'happy')")
+            cursor.execute("CREATE TABLE extra.person (mood extra.mood)")
+            ((enums,),) = cursor.execute(query.out).fetchall()
     finally:
         cleanup = postgres.cleanup()["status"]
     assert cleanup == "success"
     assert (json.loads(text) if isinstance(text, str) else text) == expected
+    catalog = json.loads(enums) if isinstance(enums, str) else enums
+    (mood,) = contract.relation(catalog, "extra", "person")["columns"]
+    assert mood["type_type"] == "e"
+    assert mood["enum_labels"] == ["sad", "ok", "happy"]

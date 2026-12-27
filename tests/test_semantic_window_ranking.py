@@ -47,6 +47,7 @@ def _program(
         "    id: Int\n"
         "    observed_at: Timestamp\n"
         "    label: Text\n"
+        "    observed_at_key = unique(observed_at)\n"
         'source rows: Row = postgres.table("rows")\n'
     )
     input_name = "rows"
@@ -112,7 +113,7 @@ def _diagnostics(result: Run) -> list[tuple[Any, ...]]:
 
 def _call_diagnostic(code: str, message: str, call: str) -> tuple[Any, ...]:
     """A diagnostic on the window call of the `ranking_value` line."""
-    return (code, message, 9, 25, 9, 25 + len(call))
+    return (code, message, 10, 25, 10, 25 + len(call))
 
 
 def _ranked(directory: Path) -> dict[str, Any]:
@@ -147,7 +148,7 @@ def _accepted(
     ]
 
 
-RANKING_VALUE = ("ranking_value", "Int", "non_null", (9, 9, 11, 29))
+RANKING_VALUE = ("ranking_value", "Int", "non_null", (10, 9, 12, 29))
 
 
 @pytest.mark.parametrize(
@@ -164,7 +165,7 @@ def test_ranking_policy_is_the_emitted_window_function(
 ) -> None:
     source = _program(call=call)
     assert _accepted(tmp_path, source) == [
-        ("ranking_value", type_name, "non_null", (9, 9, 11, 29))
+        ("ranking_value", type_name, "non_null", (10, 9, 12, 29))
     ]
     emitted = emit_sql(tmp_path, source, "postgres", "--format", "json")
     assert emitted.code == 0
@@ -250,7 +251,7 @@ def test_ranking_result_is_int_non_null_in_explain_and_project_columns(
     source = _program(
         kind=kind, call=f"{function_name}()", order=(order,), upstream=upstream
     )
-    first = 15 if upstream else 9
+    first = 16 if upstream else 10
     assert _accepted(tmp_path, source) == [
         (
             "ranking_value",
@@ -289,12 +290,12 @@ def test_ranking_result_is_int_non_null_in_explain_and_project_columns(
 @pytest.mark.parametrize(
     ("ordinary", "first"),
     (
-        ("id", ("id", "Int", "non_null", (9, 9, 9, 11))),
-        ("renamed = id", ("renamed", "Int", "non_null", (9, 9, 9, 21))),
-        ("literal = 1", ("literal", "Int", "non_null", (9, 9, 9, 20))),
-        ("text = label", ("text", "Text", "non_null", (9, 9, 9, 21))),
-        ("sum_id = id + 1", ("sum_id", "Int", "unknown", (9, 9, 9, 24))),
-        ("lowered = lower(label)", ("lowered", "Text", "non_null", (9, 9, 9, 31))),
+        ("id", ("id", "Int", "non_null", (10, 9, 10, 11))),
+        ("renamed = id", ("renamed", "Int", "non_null", (10, 9, 10, 21))),
+        ("literal = 1", ("literal", "Int", "non_null", (10, 9, 10, 20))),
+        ("text = label", ("text", "Text", "non_null", (10, 9, 10, 21))),
+        ("sum_id = id + 1", ("sum_id", "Int", "non_null", (10, 9, 10, 24))),
+        ("lowered = lower(label)", ("lowered", "Text", "non_null", (10, 9, 10, 31))),
     ),
 )
 def test_rank_dense_rank_coexist_with_ordinary_outputs(
@@ -306,7 +307,7 @@ def test_rank_dense_rank_coexist_with_ordinary_outputs(
     source = _program(call=f"{function_name}()", before=(ordinary,))
     assert _accepted(tmp_path, source) == [
         first,
-        ("ranking_value", "Int", "non_null", (10, 9, 12, 29)),
+        ("ranking_value", "Int", "non_null", (11, 9, 13, 29)),
     ]
 
 
@@ -408,7 +409,7 @@ def test_ranking_unknown_and_invalid_qualified_order_fields_fail_closed(
 ) -> None:
     result = check(tmp_path, _program(call=f"{function_name}()", order=(order,)))
     assert _diagnostics(result) == [
-        ("PIE-S2102", f"Unknown field: {order}", 11, 17, 11, 17 + len(order))
+        ("PIE-S2102", f"Unknown field: {order}", 12, 17, 12, 17 + len(order))
     ]
 
 
@@ -424,16 +425,16 @@ def test_ranking_original_source_qualifier_does_not_cross_upstream(
         order=("rows.observed_at",),
     )
     assert _diagnostics(check(tmp_path, source)) == [
-        ("PIE-S2102", "Unknown field: rows.observed_at", 17, 17, 17, 33)
+        ("PIE-S2102", "Unknown field: rows.observed_at", 18, 17, 18, 33)
     ]
 
 
 MIXED_AGGREGATE = (
     "PIE-S2312",
-    "Aggregate projections cannot be mixed with non-aggregate projections without GROUP BY; group by the other fields, or select only aggregates here and add the other columns, such as a constant, in another query that reads this one with `from`",
-    12,
+    "Aggregate projections cannot be mixed with non-aggregate projections without GROUP BY; group by the other fields, or select only aggregates here and add the other columns in another query that reads this one with `from`",
+    13,
     27,
-    12,
+    13,
     34,
 )
 GROUPED_WITHOUT_AGGREGATE = "Grouped output without an aggregate is not supported yet"
@@ -446,16 +447,16 @@ GROUPED_WITHOUT_AGGREGATE = "Grouped output without an aggregate is not supporte
         (
             "group by id",
             (),
-            [("PIE-S2320", GROUPED_WITHOUT_AGGREGATE, 8, 5, 8, 16)],
+            [("PIE-S2320", GROUPED_WITHOUT_AGGREGATE, 9, 5, 9, 16)],
         ),
         (
             "group by label",
             (),
-            [("PIE-S2320", GROUPED_WITHOUT_AGGREGATE, 8, 5, 8, 19)],
+            [("PIE-S2320", GROUPED_WITHOUT_AGGREGATE, 9, 5, 9, 19)],
         ),
         ("", ("aggregate_value = count()",), [MIXED_AGGREGATE]),
         ("", ("aggregate_value = sum(id)",), [MIXED_AGGREGATE]),
-        ("having", (), [("PIE-S2323", "`having` requires GROUP BY", 12, 5, 12, 14)]),
+        ("having", (), [("PIE-S2323", "`having` requires GROUP BY", 13, 5, 13, 14)]),
         ("let", (), []),
     ),
 )
@@ -471,7 +472,7 @@ def test_ranking_group_aggregate_satisfying_and_let_contexts_fail_closed(
         assert _diagnostics(check(tmp_path, source)) == diagnostics
     else:
         assert _accepted(tmp_path, source) == [
-            ("ranking_value", "Int", "non_null", (10, 9, 12, 29))
+            ("ranking_value", "Int", "non_null", (11, 9, 13, 29))
         ]
 
 
@@ -483,7 +484,7 @@ def test_ranking_windows_in_one_select_are_separate_occurrences(
     source = _program(call=f"{function_name}()", after=(second,))
     assert _accepted(tmp_path, source) == [
         RANKING_VALUE,
-        ("ranking_value_0", "Int", "non_null", (12, 9, 12, 9 + len(second))),
+        ("ranking_value_0", "Int", "non_null", (13, 9, 13, 9 + len(second))),
     ]
 
 
@@ -511,7 +512,12 @@ def test_ranking_where_final_order_and_limit_coexist_without_alias_visibility(
         final_order=final_order,
         limit=limit,
     )
-    line = 10 if where else 9
+    if limit and not final_order:
+        # Two runs may keep other rows.
+        refused = _diagnostics(check(tmp_path, source))
+        assert [item[0] for item in refused] == ["PIE-S2389"]
+        return
+    line = 11 if where else 10
     assert _accepted(tmp_path, source) == [
         ("ranking_value", "Int", "non_null", (line, 9, line + 2, 29))
     ]
@@ -523,7 +529,7 @@ def test_ranking_diagnostic_code_message_location_and_order_are_exact(
 ) -> None:
     unknown = check(tmp_path, _program(call=f"{function_name}()", order=("missing",)))
     assert _diagnostics(unknown) == [
-        ("PIE-S2102", "Unknown field: missing", 11, 17, 11, 24)
+        ("PIE-S2102", "Unknown field: missing", 12, 17, 12, 24)
     ]
     call = f"X{function_name}()"
     identity = check(tmp_path, _program(call=call))

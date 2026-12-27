@@ -140,10 +140,10 @@ macro_rules! with_expressions {
 fn test_the_ranked_where_law_reads_only_is_not_none() {
     let body = query("f = first(v_int, order by a, id)", "a is not None");
     let refused = refusal(&body.replace("not ", ""));
-    let codes: Vec<_> = (issues(&refused, "diagnostics").into_iter())
+    let codes: Vec<_> = (issues(&refused, "blockers").into_iter())
         .map(|(code, _)| code)
         .collect();
-    assert_eq!(codes, ["PIE-S2104"]);
+    assert_eq!(codes, ["PIE-B1003"]);
 
     let artifact = emitted(&body).expect("`is not None` emits");
     let base = artifact.base().expect("a project artifact");
@@ -184,6 +184,22 @@ fn test_the_ranked_where_law_reads_only_is_not_none() {
         let found = grouping::_ranked_filter(ast, law, &grouping::_ranked_origin(law));
         assert_eq!(found.is_some(), admitted);
     }
+}
+
+/// MySQL computes each OVER clause apart that repeats a window's text: the values of one order read
+/// one rank.
+#[test]
+fn test_first_and_last_values_of_one_order_read_one_rank() {
+    let select = "f = first(v_int, order by a, id); l = last(v_int, order by a, id); \
+                  t = first(v_text, order by a, id); m = last(v_text, order by a, id)";
+    let artifact = emitted(&query(select, "a is not None")).expect("first and last emit");
+    let rendered = &artifact.base().expect("a project artifact").rendered;
+    let sql = String::from_utf8_lossy(&rendered.sql);
+    assert_eq!(sql.matches("ROW_NUMBER() OVER (").count(), 2, "{sql}");
+    let ranks: Vec<_> = (sql.split("MAX(CASE WHEN `t1`.`").skip(1))
+        .map(|read| &read[..2])
+        .collect();
+    assert_eq!(ranks, ["r1", "r2", "r1", "r2"], "{sql}");
 }
 
 /// The emission laws Python's `FORGERIES` replace (`monkeypatch.setattr(grouping, law, ...)`).
@@ -458,9 +474,9 @@ fn test_a_tampered_ranked_bundle_or_observation_is_refused() {
         panic!("one source")
     };
     let declaration = field(source, "declaration").clone();
-    type Forge = Box<dyn Fn(&[Record]) -> Vec<Record>>;
+    type Forge = Box<dyn Fn(&[Arc<Record>]) -> Vec<Arc<Record>>>;
     fn each_record(edit: impl Fn(&Record) -> Record + 'static) -> Forge {
-        Box::new(move |records| records.iter().map(&edit).collect())
+        Box::new(move |records| records.iter().map(|r| Arc::new(edit(r))).collect())
     }
     let forges: Vec<Forge> = vec![
         // The result ordered descending.
@@ -474,9 +490,13 @@ fn test_a_tampered_ranked_bundle_or_observation_is_refused() {
             let ordering = (ordering.iter())
                 .map(|item| {
                     let W::Tuple(pair) = item else {
-                        panic!("a pair")
+                        panic!("a key")
                     };
-                    W::Tuple(vec![pair[0].clone(), W::Str("desc".into())])
+                    W::Tuple(vec![
+                        pair[0].clone(),
+                        W::Str("desc".into()),
+                        pair[2].clone(),
+                    ])
                 })
                 .collect();
             with_field(r, "ordering", W::Tuple(ordering))
@@ -506,13 +526,13 @@ fn test_a_tampered_ranked_bundle_or_observation_is_refused() {
                 .collect();
             let mut records = records.to_vec();
             if !operations.is_empty() {
-                records.push(Record {
+                records.push(Arc::new(Record {
                     address: Address {
                         kind: "operation".to_owned(),
                         position: i64::try_from(operations.len()).expect("a position"),
                     },
                     values: operations[1].values.clone(),
-                });
+                }));
             }
             records
         }),

@@ -1,4 +1,4 @@
-//! The one type rule of exact Decimal values (rules T1 to T6 and T10 of the 2026-12-21 decisions
+//! The one type rule of exact Decimal values (rules T1 to T6 of the 2026-12-21 decisions
 //! Q1, Q2 and D6 in `docs/decisions.md`): the digits of a value do not depend on the target, and a
 //! computed value has at most 38. The verifier, for DuckDB too, and the Python replay each keep
 //! their own copy, so that a wrong formula here cannot agree with itself.
@@ -29,6 +29,13 @@ pub const NULL: DecimalType = DecimalType {
     scale: 0,
 };
 
+/// A bound value that a comparison reads: its digits are part of no type, so it is any number that
+/// PostgreSQL and MySQL both hold as it is.
+pub const COMPARED: DecimalType = DecimalType {
+    precision: 65,
+    scale: 30,
+};
+
 /// The type of one operation. `checked`: its exact value can need more digits than the type
 /// holds, and then its SQL fails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,7 +63,11 @@ pub fn int_literal(text: &str) -> DecimalType {
 }
 
 /// T3: the exact `integer` and `scale` digits of an operation over `operands`, capped.
-fn capped(integer: i64, scale: i64, operands: &[DecimalType]) -> Result<Computed, TooFine> {
+pub(crate) fn capped(
+    integer: i64,
+    scale: i64,
+    operands: &[DecimalType],
+) -> Result<Computed, TooFine> {
     let widest = operands.iter().map(|operand| operand.precision).max();
     let most = widest.unwrap_or(0).max(COMPUTED_DIGITS);
     if scale > most {
@@ -80,6 +91,17 @@ fn widest(operands: &[DecimalType]) -> (i64, i64) {
             scale.max(operand.scale),
         )
     })
+}
+
+/// Whether two exact numbers of these types compare as their nearest Floats do. Binary64 keeps all
+/// numbers of 15 digits apart, and one of 15 digits apart from every whole number, however long.
+#[must_use]
+pub fn compare_as_floats(left: DecimalType, right: DecimalType) -> bool {
+    let most = i64::from(f64::DIGITS);
+    let (integer, scale) = widest(&[left, right]);
+    integer + scale <= most
+        || left.scale == 0 && right.precision <= most
+        || right.scale == 0 && left.precision <= most
 }
 
 /// T2: `left operator right` of `+`, `-` or `*`; None for any other operator.
@@ -133,26 +155,53 @@ pub fn sum(value: DecimalType) -> Computed {
     }
 }
 
-/// T10: `round(value, places)`, with one more integer digit where it can carry.
-#[must_use]
-pub fn rounded(value: DecimalType, places: i128) -> Option<Result<Computed, TooFine>> {
-    let places = i64::try_from(places)
-        .ok()
-        .filter(|places| (-30..=30).contains(places))?;
-    let scale = places.max(0);
-    let carry = i64::from(places < value.scale);
-    Some(capped(
-        value.precision - value.scale + carry,
-        scale,
+/// Q4: the exact value at a position between two of these values, which a fraction of `places`
+/// decimal places, its trailing zeros dropped, tells.
+///
+/// # Errors
+/// A result of more decimal places than a computed value holds.
+pub fn quantile(value: DecimalType, places: i64) -> Result<Computed, TooFine> {
+    capped(
+        value.precision - value.scale,
+        value.scale + places,
         &[value],
-    ))
+    )
+}
+
+/// L7: `Decimal(value)`, which keeps the type of `value`, or `Decimal(value, precision, scale)`
+/// of the type `declared`, which never rounds.
+///
+/// # Errors
+/// A value of more decimal places than `declared` holds.
+pub fn converted(value: DecimalType, declared: Option<DecimalType>) -> Result<Computed, TooFine> {
+    let digits = declared.unwrap_or(value);
+    if value.scale > digits.scale {
+        return Err(TooFine {
+            scale: value.scale,
+            most: digits.scale,
+        });
+    }
+    Ok(Computed {
+        digits,
+        checked: value.precision - value.scale > digits.precision - digits.scale,
+    })
 }
 
 /// The digits of a Decimal value, or of an `Int` literal beside one, that a type carries: None
-/// where they are not known, as for a bare `Decimal`. They never tell two types apart: legality
-/// compares types by name, so a comparison of types ignores them.
+/// where they are not known, as for a bare `Decimal`. The flag says that the value holds a
+/// quotient or an average already rounded, which a further `round` rounds twice (PIE-S2115).
+/// Neither tells two types apart: legality compares types by name, so a comparison of types
+/// ignores them.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct Digits(pub Option<DecimalType>);
+pub struct Digits(pub Option<DecimalType>, pub bool);
+
+impl Digits {
+    /// `digits` for a value made of `parts`, itself a quotient if it `divides`.
+    #[must_use]
+    pub fn of(digits: Option<DecimalType>, parts: &[Digits], divides: bool) -> Self {
+        Self(digits, divides || parts.iter().any(|part| part.1))
+    }
+}
 
 impl PartialEq for Digits {
     fn eq(&self, _: &Self) -> bool {
@@ -186,6 +235,47 @@ mod tests {
         result
             .map(|Computed { digits, checked }| (digits.precision, digits.scale, checked))
             .map_err(|fine| (fine.scale, fine.most))
+    }
+
+    #[test]
+    fn numbers_compare_as_their_floats_where_binary64_keeps_them_apart() {
+        for (left, right, alike) in [
+            ((12, 2), (12, 2), true),
+            ((10, 2), (12, 4), true),
+            ((14, 2), (13, 4), false),
+            ((16, 2), (16, 2), false),
+            ((19, 0), (19, 0), false),
+            ((19, 0), (15, 13), true),
+            ((19, 0), (16, 2), false),
+            ((38, 0), (15, 15), true),
+        ] {
+            for (left, right) in [(left, right), (right, left)] {
+                assert_eq!(compare_as_floats(digits(left), digits(right)), alike);
+            }
+        }
+        let float = |units: i64, scale: usize| -> f64 {
+            let text = format!("{units:0>width$}", width = scale + 1);
+            let (whole, places) = text.split_at(text.len() - scale);
+            format!("{whole}.{places}").parse().unwrap_or(f64::NAN)
+        };
+        for scale in 0..=15 {
+            // The longest numbers, those at a power of two, and those beside a whole number.
+            let unit = 10_i64.pow(scale as u32);
+            let near = [
+                999_999_999_999_990,
+                562_949_953_421_300,
+                (700_000_000_000_000 / unit * unit).max(10),
+            ];
+            for units in near.into_iter().flat_map(|near| near - 9..near + 9) {
+                let (this, next) = (float(units, scale), float(units + 1, scale));
+                assert!(this < next, "{units} {scale}");
+                assert_eq!(this.fract() == 0.0, units % unit == 0, "{units} {scale}");
+            }
+        }
+        assert_eq!(
+            float(9_007_199_254_740_993, 0),
+            float(9_007_199_254_740_992, 0)
+        );
     }
 
     /// A table kept by hand: made once from the exact extremes of the operands, not from the
@@ -246,16 +336,14 @@ mod tests {
     }
 
     #[test]
-    fn a_rounded_value_can_carry_only_where_a_place_is_dropped() {
-        let shown = |value, places| rounded(digits(value), places).map(shown);
-        assert_eq!(shown((12, 2), 0), Some(Ok((11, 0, false))));
-        assert_eq!(shown((12, 2), 1), Some(Ok((12, 1, false))));
-        assert_eq!(shown((12, 2), 2), Some(Ok((12, 2, false))));
-        assert_eq!(shown((12, 2), 4), Some(Ok((14, 4, false))));
-        assert_eq!(shown((12, 2), -3), Some(Ok((11, 0, false))));
-        assert_eq!(shown((38, 2), 4), Some(Ok((38, 4, true))));
-        assert_eq!(shown((2, 2), 0), Some(Ok((1, 0, false))));
-        assert_eq!(shown((12, 2), 31), None);
+    fn a_quantile_adds_the_places_of_its_fraction() {
+        let shown = |value, places| shown(quantile(digits(value), places));
+        assert_eq!(shown((12, 2), 0), Ok((12, 2, false)));
+        assert_eq!(shown((12, 2), 1), Ok((13, 3, false)));
+        assert_eq!(shown((38, 2), 1), Ok((38, 3, true)));
+        assert_eq!(shown((65, 30), 0), Ok((65, 30, false)));
+        assert_eq!(shown((50, 48), 2), Ok((50, 50, true)));
+        assert_eq!(shown((38, 38), 1), Err((39, 38)));
     }
 
     #[test]
@@ -267,6 +355,6 @@ mod tests {
 
     #[test]
     fn digits_never_tell_two_types_apart() {
-        assert_eq!(Digits(Some(INT)), Digits(None));
+        assert_eq!(Digits(Some(INT), true), Digits(None, false));
     }
 }

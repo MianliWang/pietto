@@ -40,7 +40,7 @@ NAV = {
         ("Projects & packages", "docs/project-package.md"),
         ("Dialect capabilities", "docs/capabilities.md"),
         ("Numeric types", "docs/numeric-types.md"),
-        ("SQL migration", "tools/pietto-review/IMPORT.md"),
+        ("Import existing SQL", "docs/import.md"),
     ],
     "Reference": [
         ("Reference index", SPEC),

@@ -100,6 +100,7 @@ fn oracle_validators() {
                             targets: Vec::new(),
                         })
                     }),
+                    contracts: Default::default(),
                 };
                 unit(config.__post_init__())
             }

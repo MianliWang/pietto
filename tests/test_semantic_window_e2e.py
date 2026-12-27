@@ -9,6 +9,7 @@ PREFIX = """shape Row:
     id: Int
     value: Int | None
     category: Text | None
+    id_key = unique(id)
 """
 
 POSTGRES_NATIVE = (
@@ -32,6 +33,7 @@ query result:
         total > 0
     order by:
         ranking
+        group_name
     limit 5
 """
 )
@@ -84,7 +86,7 @@ query result:
 
 POSTGRES_NATIVE_SQL = """SELECT
     "category" AS "group_name",
-    CAST(SUM(CAST("value" AS pg_catalog.int8)) AS pg_catalog.int8) AS "total",
+    COALESCE(CAST(SUM(CAST("value" AS pg_catalog.int8)) AS pg_catalog.int8), 0) AS "total",
     ROW_NUMBER() OVER "child" AS "ranking",
     FIRST_VALUE("category") OVER ("child" RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE NO OTHERS) AS "first",
     NTH_VALUE("category", 2) OVER ("child" RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE NO OTHERS) AS "nth",
@@ -93,12 +95,13 @@ FROM "rows"
 GROUP BY
     "category"
 HAVING
-    CAST(SUM(CAST("value" AS pg_catalog.int8)) AS pg_catalog.int8) > 0
+    COALESCE(CAST(SUM(CAST("value" AS pg_catalog.int8)) AS pg_catalog.int8), 0) > 0
 WINDOW
-    "base" AS (PARTITION BY "category" ORDER BY CAST(SUM(CAST("value" AS pg_catalog.int8)) AS pg_catalog.int8) DESC),
+    "base" AS (PARTITION BY "category" ORDER BY COALESCE(CAST(SUM(CAST("value" AS pg_catalog.int8)) AS pg_catalog.int8), 0) DESC),
     "child" AS ("base")
 ORDER BY
-    "ranking" ASC
+    "ranking" ASC,
+    "category" ASC
 LIMIT 5"""
 
 POSTGRES_FALLBACK_SQL = '''SELECT
@@ -115,7 +118,7 @@ MYSQL_NATIVE_SQL = """SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firs
 FROM `rows`
 WINDOW
     `child` AS (`base`),
-    `base` AS (PARTITION BY `category` ORDER BY `id` DESC)"""
+    `base` AS (PARTITION BY `category` COLLATE utf8mb4_0900_bin ORDER BY `id` DESC)"""
 
 
 def _sql(tmp_path: Path, source: str, dialect: str) -> str:

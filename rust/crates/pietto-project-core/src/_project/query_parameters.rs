@@ -28,6 +28,7 @@ use pietto_ast::ast_nodes::{
 use pietto_ast::syntax_admission::admitted_header;
 use pietto_diag::errors::{Diagnostic, Severity, SourceLocation};
 use pietto_semantic::semantic::aggregates::{SEMANTIC_AGGREGATE_NAMES, list_generator_of};
+use pietto_semantic::semantic::window_stages::{is_window_stage, stage_key};
 
 use crate::_project::module_catalog::{
     ProjectDeclarationOccurrence, ProjectModuleCatalog, ProjectModuleCatalogSet,
@@ -280,7 +281,10 @@ pub fn query_parameter_unbound_naming_diagnostics(
         authored.definitions.iter().zip(&normalized.definitions)
     {
         let raws = _header_bodies(ast, *raw_definition);
-        let currents = _header_bodies(ast, *normalized_definition);
+        // The private lets that a body's windows need hold clauses of that body.
+        let (stages, currents): (Vec<_>, Vec<_>) = _header_bodies(ast, *normalized_definition)
+            .into_iter()
+            .partition(|body| is_window_stage(&body.name));
         assert_eq!(
             raws.len(),
             currents.len(),
@@ -288,23 +292,26 @@ pub fn query_parameter_unbound_naming_diagnostics(
         );
         for (raw, current) in raws.iter().zip(&currents) {
             let mut retained: BTreeSet<&str> = BTreeSet::new();
-            if let Some(clause) = current.let_clause {
-                retained.extend(
-                    ast.get(clause)
-                        .bindings
-                        .iter()
-                        .map(|binding| ast.get(*binding).name.as_str()),
-                );
-            }
-            if let Some(name) = &ast.get(current.from_clause).binding_name {
-                retained.insert(name);
-            }
-            for clause in &current.join_clauses {
-                retained.insert(&ast.get(*clause).target_binding_name);
-            }
-            for clause in &current.join_clauses {
-                if let Some(name) = &ast.get(*clause).source_binding_name {
+            let below = (stages.iter()).filter(|body| stage_key(&body.name) == Some(&raw.name));
+            for current in std::iter::once(current).chain(below) {
+                if let Some(clause) = current.let_clause {
+                    retained.extend(
+                        ast.get(clause)
+                            .bindings
+                            .iter()
+                            .map(|binding| ast.get(*binding).name.as_str()),
+                    );
+                }
+                if let Some(name) = &ast.get(current.from_clause).binding_name {
                     retained.insert(name);
+                }
+                for clause in &current.join_clauses {
+                    retained.insert(&ast.get(*clause).target_binding_name);
+                }
+                for clause in &current.join_clauses {
+                    if let Some(name) = &ast.get(*clause).source_binding_name {
+                        retained.insert(name);
+                    }
                 }
             }
             let names: BTreeSet<&str> = raw

@@ -219,14 +219,15 @@ def test_alias_operands_and_aggregate_arguments_emit_the_base_typed_sql(
             f"    {q}age{q} * 2 DESC,\n"
             f"    {q}id{q} ASC",
             f"SELECT {MYSQL_HINT}\n"
-            f"    CAST(SUM({q}amount{q}) AS DECIMAL(31, 2)) AS {q}total{q},\n"
-            f"    AVG({q}fee{q}) AS {q}mean{q},\n"
+            f"    CAST(COALESCE(SUM({q}amount{q}), 0) AS DECIMAL(31, 2)) AS {q}total{q},\n"
+            f"    CAST(ROUND((SUM({q}fee{q}) + 0.0000000000000) / COUNT({q}fee{q}), 12)"
+            f" AS DECIMAL(22, 12)) AS {q}mean{q},\n"
             f"    MAX({q}amount{q}) AS {q}top{q},\n"
             f"    MIN({q}age{q}) AS {q}low{q},\n"
-            f"    {ages} AS {q}ages{q}\n"
+            f"    COALESCE({ages}, 0) AS {q}ages{q}\n"
             f"FROM {q}orders{q}",
             f"SELECT {MYSQL_HINT}\n"
-            f"    {q}region{q} AS {q}region{q},\n"
+            f"    ANY_VALUE({q}region{q}) AS {q}region{q},\n"
             f"    {rank} AS {q}r{q},\n"
             f"    CAST(SUM({q}amount{q}) AS DECIMAL(31, 2)) AS {q}total{q},\n"
             f"    {ages} AS {q}ages{q},\n"
@@ -234,7 +235,7 @@ def test_alias_operands_and_aggregate_arguments_emit_the_base_typed_sql(
             f"    COUNT(DISTINCT {q}age{q}) AS {q}distinct_ages{q}\n"
             f"FROM {q}orders{q}\n"
             "GROUP BY\n"
-            f"    {q}region{q}\n"
+            f"    {q}region{q} COLLATE utf8mb4_0900_bin\n"
             "HAVING\n"
             f"    SUM({q}amount{q}) > 0",
         ]
@@ -294,6 +295,7 @@ def _text_bool_alias_program(connector: str, relations: str, *, aliased: bool) -
         + f"    amount: {typed('Money', 'Decimal(12, 2)')}\n"
         + "    flagged = check(flag)\n"
         + "    flagged_ix = index(id) when flag\n"
+        + "    id_key = unique(id)\n"
         + f'source people: Person = {connector}("people")\n'
         + relations
     )
@@ -440,21 +442,26 @@ def test_alias_arguments_and_conditions_are_checked_as_their_base_type(
         "use `concat(...)` with `Text(n)` to join Text values"
     )
     refused = (
-        ("PIE-S2202", "Expected Bool expression in where clause", 17, 11),
+        (
+            "PIE-S2202",
+            "Expected Bool expression in where clause; a condition is a test: write `amount != 0`",
+            18,
+            11,
+        ),
         (
             "PIE-S2104",
             "Invalid argument type for function lower at position 1: "
             "expected Text, got Money",
-            22,
+            23,
             13,
         ),
         (
             "PIE-S2105",
             "Invalid operands for operator like: expected Text operands",
-            23,
+            24,
             13,
         ),
-        ("PIE-S2105", plus, 24, 13),
+        ("PIE-S2105", plus, 25, 13),
     )
     assert facts(relations, aliased=True) == refused
     assert facts(relations, aliased=False) == tuple(
@@ -516,7 +523,7 @@ def test_count_of_an_enum_alias_is_refused_as_count_of_the_enum(
     count = "Aggregate function count expects concrete non-Any field argument, got "
     count_distinct = (
         "Aggregate function count_distinct expects Bool, Int, Float, Decimal, "
-        "Text, Date, Timestamp, or UUID field argument, got "
+        "Text, Date, Timestamp, Duration, Instant, or UUID field argument, got "
     )
     assert facts(aliased=True) == (
         ("PIE-S2314", count + "Phase (Status)", 15, 13),

@@ -1,6 +1,7 @@
 //! Set operations and their numbered operands.
 
 use super::*;
+use pietto_semantic::semantic::decimal_types::DecimalType;
 
 /// py: `_project/project_sql_emission_rendering.py:1869`: one operand, a wrapper SELECT over
 /// its producer's complete terminal, labelled with the SET-owned output labels.
@@ -13,7 +14,6 @@ pub fn _set_operand_select(
 ) -> Raises<()> {
     let reference = Subject::from(&operand.operand.r#ref());
     let alias = operand.symbol.name.as_str();
-    let counted = mysql_counted(w, unit);
     w.syntax("(", "set_operand_open", &reference)?;
     w.syntax("SELECT ", "select", &reference)?;
     if operand.columns.len() != operand.inputs.len() || operand.columns.len() != unit.columns.len()
@@ -31,24 +31,19 @@ pub fn _set_operand_select(
         if position > 0 {
             w.syntax(", ", "separator", &subject)?;
         }
-        // Inside a statement MySQL makes such a set's column NOT NULL when the column of one
-        // operand is, and then reads NULL as 0 or ''. IF keeps the type and is nullable.
-        let nullable = counted && may_be_null(output);
-        if nullable {
-            w.syntax("IF(TRUE, ", "set_nullable_open", &subject)?;
+        let none = (column.realization.as_deref()).is_some_and(rows::_typed_null);
+        if none {
+            let null = setting::untyped_null(w.family(), &output.realization, unit.r#final)
+                .ok_or_else(|| unrenderable("set operand type"))?;
+            w.syntax(&null, "set_null", &subject)?;
+        } else {
+            set_operand_value(w, unit, (operand, position), (column, output), &subject)?;
         }
-        w.char_open(column.char_source(), &subject)?;
-        w.identifier(alias, "set_input_scope", &subject)?;
-        w.syntax(".", "set_input_qualifier", &subject)?;
-        w.identifier(
-            &column.name,
-            "set_input_column",
-            &Subject::from(&column.terminal),
+        // PostgreSQL shows the row of one operand. A grouped set adds the zero to its groups.
+        w.one_zero(
+            !grouped_set(w, unit) && merges_floats(unit) && float_column(output),
+            &subject,
         )?;
-        w.char_close(column.char_source(), &subject)?;
-        if nullable {
-            w.syntax(", NULL)", "set_nullable_close", &subject)?;
-        }
         w.syntax(" AS ", "alias", &subject)?;
         let label = if numbered_set(w, unit) || grouped_set(w, unit) {
             inner_label(unit, output)
@@ -66,6 +61,7 @@ pub fn _set_operand_select(
                 column.name.as_str(),
                 Subject::from(&input.r#ref()),
                 terminal,
+                (column.realization.as_deref()).is_some_and(rows::own_collation),
             )
         });
         set_number(w, unit, &reference, alias, reads)?;
@@ -96,6 +92,93 @@ pub fn _set_operand_select(
     w.syntax(")", "set_operand_close", &reference)
 }
 
+/// The end of the CAST of a column of an operand to the digits of the set. PostgreSQL gives an
+/// INTERSECT or EXCEPT the type of its first operand. A UNION of other digits has a type without
+/// any, but where the plan drops the operands that give no row it has the digits of the one left.
+fn set_digits(
+    w: &_Writer<'_>,
+    unit: &SetBody,
+    operand: &SetOperandBody,
+    column: &StageColumn,
+    output: &SetColumn,
+    guarded: bool,
+) -> Option<String> {
+    let first = std::ptr::eq(operand, &**unit.operands.first()?);
+    if w.family() != "postgres" || unit.kind != SetOperationKind::Union && !first {
+        return None;
+    }
+    let digits = |of: &rows::Realization| rows::_decimal_parameters("postgres", of);
+    let (precision, scale) = digits(&output.realization)?;
+    let own = column.realization.as_deref().and_then(digits);
+    // The implicit NULL arm of a filter's CASE loses even a checked column's typmod.
+    (own != Some((precision, scale)) || guarded && column.open_digits())
+        .then(|| rows::decimal_cast("postgres", DecimalType { precision, scale }))
+}
+
+/// The value that an operand reads for a set column, in the column's type.
+fn set_operand_value(
+    w: &mut _Writer<'_>,
+    unit: &Arc<SetBody>,
+    (operand, position): (&SetOperandBody, usize),
+    (column, output): (&StageColumn, &SetColumn),
+    subject: &Subject,
+) -> Raises<()> {
+    let counted = mysql_counted(w, unit);
+    // Inside a statement MySQL makes such a set's column NOT NULL when the column of one
+    // operand is, and then reads NULL as 0 or ''. IF keeps the type and is nullable.
+    // server fault: null-as-a-value-in-a-set
+    let nullable = counted && may_be_null(output);
+    if nullable {
+        w.syntax("IF(TRUE, ", "set_nullable_open", subject)?;
+    }
+    let own = column.realization.as_deref();
+    let conversion = setting::operand_conversion(w.family(), own, &output.realization);
+    if let Some([open, _]) = &conversion {
+        w.syntax(open, "set_cast_open", subject)?;
+    }
+    let site = (std::ptr::from_ref(operand) as usize, position);
+    let tests = w.guards.checked.get(&site).cloned();
+    let digits = set_digits(w, unit, operand, column, output, tests.is_some())
+        .filter(|_| conversion.is_none());
+    if digits.is_some() {
+        w.syntax("CAST(", "set_type_open", subject)?;
+    }
+    let label = unit.r#final && enums::native(own);
+    // Beside a TINYINT, MySQL gives a UNION of a YEAR the smaller type.
+    // server fault: year-cut-in-a-union
+    let char = (label.then_some(ReadCast::Label)).or(column.char_source());
+    guarded(w, tests.as_ref(), "", subject, |w| {
+        w.char_open(char, subject)?;
+        w.identifier(&operand.symbol.name, "set_input_scope", subject)?;
+        w.syntax(".", "set_input_qualifier", subject)?;
+        w.identifier(
+            &column.name,
+            "set_input_column",
+            &Subject::from(&column.terminal),
+        )?;
+        w.char_close(char, subject)
+    })?;
+    if let Some(digits) = digits {
+        w.syntax(&digits, "set_type_close", subject)?;
+    }
+    let compares =
+        unit.kind != SetOperationKind::Union || unit.quantifier == SetOperationQuantifier::Distinct;
+    let inputs: Vec<_> = output
+        .inputs
+        .iter()
+        .map(|c| c.realization.as_deref().filter(|r| !rows::_typed_null(r)))
+        .collect();
+    let takes = rows::set_collates(w.family(), compares, column.realization.as_deref(), &inputs);
+    w.collate(takes, subject)?;
+    if let Some([_, close]) = &conversion {
+        w.syntax(close, "set_cast_close", subject)?;
+    }
+    if nullable {
+        w.syntax(", NULL)", "set_nullable_close", subject)?;
+    }
+    Ok(())
+}
+
 /// Whether MySQL computes this set as an INTERSECT or EXCEPT, in a table that keeps the
 /// removed rows beside a hidden counter.
 pub(super) fn mysql_counted(w: &_Writer<'_>, unit: &SetBody) -> bool {
@@ -103,6 +186,7 @@ pub(super) fn mysql_counted(w: &_Writer<'_>, unit: &SetBody) -> bool {
 }
 
 /// Whether MySQL SQL numbers the copies of the rows of this set.
+// server fault: copies-lost-in-a-spilled-set
 fn numbered_set(w: &_Writer<'_>, unit: &SetBody) -> bool {
     w.family() == "mysql"
         && unit.kind != SetOperationKind::Union
@@ -110,14 +194,14 @@ fn numbered_set(w: &_Writer<'_>, unit: &SetBody) -> bool {
 }
 
 /// Whether MySQL SQL writes this set as a GROUP BY of the UNION ALL of its operands. MySQL's own
-/// UNION DISTINCT, INTERSECT and EXCEPT can keep `-0.0` and `0.0` apart, and over `x + 0e0`
-/// they show `0.0` for rows that all hold `-0.0`: b-sheet4/r2/engines/sets.txt.
+/// UNION DISTINCT, INTERSECT and EXCEPT can keep `-0.0` and `0.0` apart:
+/// b-sheet4/r2/engines/sets.txt.
 fn grouped_set(w: &_Writer<'_>, unit: &SetBody) -> bool {
-    w.family() == "mysql" && mysql_grouped(unit)
+    w.family() == "mysql" && merges_floats(unit)
 }
 
-/// `grouped_set` in a MySQL statement.
-pub(super) fn mysql_grouped(unit: &SetBody) -> bool {
+/// Whether a row of this set stands for equal rows of its operands and holds a Float.
+pub(super) fn merges_floats(unit: &SetBody) -> bool {
     (unit.kind, unit.quantifier) != (SetOperationKind::Union, SetOperationQuantifier::All)
         && unit.columns.iter().any(|column| float_column(column))
 }
@@ -143,6 +227,16 @@ fn may_be_null(column: &SetColumn) -> bool {
     })
 }
 
+/// Whether the operands that an EXCEPT removes give a column as None alone. MySQL would store it
+/// as a binary text in their UNION ALL, and give the column of the whole set that type.
+fn removed_none(unit: &SetBody, position: usize) -> bool {
+    (unit.operands.iter().skip(1)).all(|operand| {
+        (operand.columns.get(position))
+            .and_then(|column| column.realization.as_deref())
+            .is_some_and(rows::_typed_null)
+    })
+}
+
 /// A last column, the number of each row among its equals. It has a name in a grouped set alone,
 /// where the GROUP BY reads it.
 fn set_number<'a>(
@@ -150,7 +244,7 @@ fn set_number<'a>(
     unit: &SetBody,
     reference: &Subject,
     alias: &str,
-    reads: impl Iterator<Item = (&'a str, Subject, Subject)>,
+    reads: impl Iterator<Item = (&'a str, Subject, Subject, bool)>,
 ) -> Raises<()> {
     w.syntax(
         ", ROW_NUMBER() OVER (PARTITION BY ",
@@ -158,15 +252,18 @@ fn set_number<'a>(
         reference,
     )?;
     let grouped = grouped_set(w, unit);
-    for (position, ((name, subject, terminal), column)) in reads.zip(&unit.columns).enumerate() {
+    for (position, ((name, subject, terminal, collated), column)) in
+        reads.zip(&unit.columns).enumerate()
+    {
         if position > 0 {
             w.syntax(", ", "separator", &subject)?;
         }
         w.identifier(alias, "set_number_scope", &subject)?;
         w.syntax(".", "set_number_qualifier", &subject)?;
         w.identifier(name, "set_number_column", &terminal)?;
+        w.collate(collated, &subject)?;
         if grouped && float_column(column) {
-            w.syntax(CANONICAL_ZERO, "set_zero", &subject)?;
+            w.syntax(ONE_ZERO, "set_zero", &subject)?;
         }
     }
     w.syntax(")", "set_number_close", reference)?;
@@ -177,8 +274,6 @@ fn set_number<'a>(
     Ok(())
 }
 
-/// What makes `-0.0` and `0.0` one key of a MySQL temporary table or sort.
-const CANONICAL_ZERO: &str = " + 0e0";
 /// The columns of a grouped set beside its own `c0`, `c1`, ...: the operand of each row, and the
 /// number of the row among its equals there.
 const SET_TAG: &str = "s";
@@ -207,7 +302,7 @@ fn set_group(w: &mut _Writer<'_>, unit: &SetBody, alias: &str) -> Raises<()> {
         }
         read(w, &inner_label(unit, column), &subject)?;
         if float_column(column) {
-            w.syntax(CANONICAL_ZERO, "set_zero", &subject)?;
+            w.syntax(ONE_ZERO, "set_zero", &subject)?;
         }
     }
     if numbered_set(w, unit) {
@@ -260,12 +355,17 @@ fn set_derived_columns(
         if member {
             w.syntax("ANY_VALUE(", "set_member_open", &subject)?;
         }
-        w.identifier(alias, "set_derived_scope", &subject)?;
-        w.syntax(".", "set_derived_qualifier", &subject)?;
-        w.identifier(&inner, "set_derived_column", &subject)?;
+        if !outer && removed_none(unit, position) {
+            w.syntax("NULL", "set_null", &subject)?;
+        } else {
+            w.identifier(alias, "set_derived_scope", &subject)?;
+            w.syntax(".", "set_derived_qualifier", &subject)?;
+            w.identifier(&inner, "set_derived_column", &subject)?;
+        }
         if member {
             w.syntax(")", "set_member_close", &subject)?;
         }
+        w.one_zero(member, &subject)?;
         w.syntax(" AS ", "alias", &subject)?;
         let export = Subject::from(&column.export.r#ref());
         w.identifier(if outer { &column.label } else { &inner }, "label", &export)?;
@@ -279,22 +379,24 @@ fn set_derived_columns(
 pub fn _set_select(w: &mut _Writer<'_>, unit: &Arc<SetBody>) -> Raises<()> {
     let reference = Subject::from(&unit.body.r#ref());
     let counted = mysql_counted(w, unit);
+    // server fault: hashed-set-out-of-memory
     w.needs.sets |= counted;
     // MySQL forgets that a row stood there more than once when the set outgrows its buffer, so
     // ALL numbers equal rows and compares the numbers with DISTINCT.
     let numbered = numbered_set(w, unit);
     let grouped = grouped_set(w, unit);
+    // server fault: set-read-more-than-once
     // Only a full scan of that table skips the removed rows; a second reader, an index lookup
     // and a one-row read do not. So a CTE selects from the set as a derived table, and MySQL's
     // largest LIMIT, which keeps every row, makes MySQL give the CTE a plain table of its own.
-    // An index lookup in the table of a MySQL UNION DISTINCT finds no NULL, so a CTE that may
-    // hold one takes the rows of a UNION ALL with SELECT DISTINCT.
+    // In the table of a MySQL UNION DISTINCT an index lookup finds no NULL, and a semijoin takes
+    // different rows for one, so a CTE takes the rows of a UNION ALL with SELECT DISTINCT.
+    // server fault: null-missed-in-a-distinct-union, rows-of-a-distinct-union-taken-for-one
     let distinct = w.family() == "mysql"
         && unit.kind == SetOperationKind::Union
         && unit.quantifier == SetOperationQuantifier::Distinct
         && !unit.r#final
-        && !grouped
-        && unit.columns.iter().any(|column| may_be_null(column));
+        && !grouped;
     let derived = counted && (numbered || !unit.r#final) || distinct || grouped;
     let alias = format!("u{}", unit.index);
     if derived {
@@ -327,7 +429,7 @@ pub fn _set_select(w: &mut _Writer<'_>, unit: &Arc<SetBody>) -> Raises<()> {
             .collect();
         let reads = (unit.columns.iter().zip(&names)).map(|(column, name)| {
             let subject = Subject::from(&column.source.r#ref());
-            (name.as_str(), subject.clone(), subject)
+            (name.as_str(), subject.clone(), subject, false)
         });
         set_number(w, unit, &reference, &alias, reads)?;
         set_tag(w, &reference, tag(2))?;
@@ -361,7 +463,9 @@ pub fn _set_select(w: &mut _Writer<'_>, unit: &Arc<SetBody>) -> Raises<()> {
     if grouped {
         set_group(w, unit, &alias)?;
     }
-    if derived && counted {
+    let checked =
+        w.family() == "mysql" && !unit.r#final && setting::converts_checked(w.family(), unit);
+    if derived && counted || checked {
         w.syntax(
             " LIMIT 18446744073709551615",
             "set_derived_limit",

@@ -12,7 +12,10 @@ use arrow::{
     datatypes::*,
     record_batch::RecordBatch,
 };
-use libduckdb_sys::v1::duckdb_vector;
+use libduckdb_sys::v1::{
+    duckdb_string_t, duckdb_string_t__bindgen_ty_1, duckdb_string_t__bindgen_ty_1__bindgen_ty_1,
+    duckdb_string_t__bindgen_ty_1__bindgen_ty_2, duckdb_vector,
+};
 use num::{ToPrimitive, cast::AsPrimitive};
 
 use crate::{
@@ -299,6 +302,78 @@ pub fn record_batch_to_duckdb_data_chunk(
         write_arrow_array_to_vector(col, &mut DataChunkHandleSlice::new(chunk, i))?;
     }
     chunk.set_len(batch.num_rows());
+    Ok(())
+}
+
+/// Like [`record_batch_to_duckdb_data_chunk`], but the strings and blobs of the chunk point into the `Utf8`,
+/// `Binary` (each also `Large`) and `FixedSizeBinary` columns of `batch`, as in DuckDB's own Arrow scan. The
+/// other function copies them into the vector's string heap, whose allocation counts against `memory_limit`
+/// and throws beyond it: a C++ exception, which aborts the process when it unwinds into Rust.
+///
+/// # Safety
+/// The buffers of `batch` must live, unchanged, as long as `chunk` and each vector that refers to its values.
+pub(crate) unsafe fn record_batch_to_borrowing_data_chunk(
+    batch: &RecordBatch,
+    chunk: &mut DataChunkHandle,
+) -> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(batch.num_columns(), chunk.num_columns());
+    for (i, col) in batch.columns().iter().enumerate() {
+        let mut slice = DataChunkHandleSlice::new(chunk, i);
+        let uuid = slice.flat_vector().logical_type().id() == LogicalTypeId::Uuid;
+        let out = &mut slice.flat_vector();
+        // SAFETY: the caller keeps the buffers, and these columns, but for a UUID, fill VARCHAR and BLOB vectors.
+        unsafe {
+            match col.data_type() {
+                DataType::Utf8 => borrow_values(col.as_string::<i32>().iter(), out)?,
+                DataType::LargeUtf8 => borrow_values(col.as_string::<i64>().iter(), out)?,
+                DataType::Binary => borrow_values(col.as_binary::<i32>().iter(), out)?,
+                DataType::LargeBinary => borrow_values(col.as_binary::<i64>().iter(), out)?,
+                DataType::FixedSizeBinary(_) if !uuid => borrow_values(col.as_fixed_size_binary().iter(), out)?,
+                _ => write_arrow_array_to_vector(col, &mut slice)?,
+            }
+        }
+    }
+    chunk.set_len(batch.num_rows());
+    Ok(())
+}
+
+/// Writes each value as DuckDB's `string_t`: its length, then its bytes up to 12, else the first 4 and a pointer
+/// to all of them.
+///
+/// # Safety
+/// The bytes must live, unchanged, as long as `out` and each vector that refers to its values, and `out` must
+/// hold `string_t`, as a VARCHAR and a BLOB vector do.
+unsafe fn borrow_values<'b, B: AsRef<[u8]> + ?Sized + 'b>(
+    values: impl ExactSizeIterator<Item = Option<&'b B>>,
+    out: &mut FlatVector<'_>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    assert!(values.len() <= out.capacity());
+    for (i, value) in values.enumerate() {
+        let Some(bytes) = value.map(B::as_ref) else {
+            out.set_null(i);
+            continue;
+        };
+        let length = u32::try_from(bytes.len())?;
+        let value = if bytes.len() <= 12 {
+            let mut inlined = [0; 12];
+            for (to, from) in inlined.iter_mut().zip(bytes) {
+                *to = *from as _;
+            }
+            duckdb_string_t__bindgen_ty_1 {
+                inlined: duckdb_string_t__bindgen_ty_1__bindgen_ty_2 { length, inlined },
+            }
+        } else {
+            duckdb_string_t__bindgen_ty_1 {
+                pointer: duckdb_string_t__bindgen_ty_1__bindgen_ty_1 {
+                    length,
+                    prefix: [0, 1, 2, 3].map(|at| bytes[at] as _),
+                    ptr: bytes.as_ptr().cast_mut().cast(),
+                },
+            }
+        };
+        // SAFETY: `i` is below the vector's capacity.
+        unsafe { out.as_mut_ptr::<duckdb_string_t>().add(i).write(duckdb_string_t { value }) };
+    }
     Ok(())
 }
 

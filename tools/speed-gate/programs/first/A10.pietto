@@ -1,0 +1,25 @@
+from "binding.pietto" import source orders, source lineitem
+from "types.pietto" import relationship LineOrder
+
+query a10_orders:
+    from orders
+    group by o_custkey
+    select o_custkey, orders = count(), order_total = sum(o_totalprice)
+
+query a10_lines:
+    from lineitem
+    let o = orders
+    inner join o on LineOrder(lineitem, o)
+    group by o.o_custkey
+    select o_custkey = o.o_custkey, line_quantity = sum(lineitem.l_quantity)
+
+query a10:
+    from a10_orders
+    let l = a10_lines
+    left join l on l.o_custkey == a10_orders.o_custkey
+    select:
+        c_custkey = a10_orders.o_custkey
+        orders = a10_orders.orders
+        order_total = a10_orders.order_total
+        line_quantity = l.line_quantity
+    order by a10_orders.o_custkey

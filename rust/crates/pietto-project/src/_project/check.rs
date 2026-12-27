@@ -11,10 +11,10 @@
     clippy::enum_variant_names
 )] // Python names kept (RS-6)
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Weak};
 
 use indexmap::{IndexMap, IndexSet};
 use pietto_ast::ast_nodes::{
@@ -58,8 +58,10 @@ use pietto_project_core::_project::module_graph::{
 };
 use pietto_project_core::_project::module_package_compilation::ProjectPackageCompilation;
 use pietto_project_core::_project::project_completed_semantics::{
-    ProjectCompletedSemanticResult, build_project_completed_semantic_result_at,
+    ProjectCompletedSemanticResult, ProjectConcreteCompletedSemanticResult,
+    build_project_completed_semantic_result_at,
 };
+use pietto_project_core::_project::project_once::{MeasurePlans, next_plans};
 use pietto_project_core::_project::project_relationship_predicates::normalize_project_query_names;
 use pietto_project_core::_project::query_parameters::{
     query_parameter_diagnostics, query_parameter_unbound_naming_diagnostics,
@@ -84,45 +86,49 @@ use pietto_semantic::semantic::analyzer::{
 };
 use pietto_semantic::semantic::constants::substitute_constants;
 use pietto_semantic::semantic::data_rules::{
-    CheckSite, check_diagnostics, hidden_queries, relation_names, without_checks,
+    CheckSite, check_diagnostics, hidden_queries, relation_names, rule_texts, within,
+    without_checks,
 };
 use pietto_semantic::semantic::existence_generators::without_any;
 use pietto_semantic::semantic::existence_generators::{
     AnyUseInfo, AnyValueTrace, collect_any_values, normalize_existence_generators,
     rebind_existence_generators,
 };
-use pietto_semantic::semantic::generators::{group_any_calls, normalize_group_generators};
+use pietto_semantic::semantic::expressions::without_hint;
+use pietto_semantic::semantic::generators::{
+    argument_lets, group_any_calls, normalize_group_generators,
+};
 use pietto_semantic::semantic::inline_functions::{
     DefTemplate, drop_repeated_operand_diagnostics, inline_functions, reserved_import_name,
 };
+use pietto_semantic::semantic::member_reads::{
+    ModelReads, hint_imports, model_texts, path_names, path_tests, settle,
+};
+use pietto_semantic::semantic::model_members::{HiddenModels, hidden_models, read_models};
+use pietto_semantic::semantic::models::{ModelFact, ModelModule, without_models};
 use pietto_semantic::semantic::modern_inputs::normalize_query_names;
 use pietto_semantic::semantic::type_aliases::{DepthExceeded, caller_frames, with_caller_frames};
+use pietto_semantic::semantic::typed_places::{TypedPlaces, keeping_types};
 use pietto_syntax::parser_api::{
     MAX_CHAIN_EXPRESSIONS, parse_project_source, source_declares_concat,
 };
 use pyvalue::hashlib::sha256_hexdigest;
 use pyvalue::{PyErrorKind, PyStr};
 
-use crate::_editor_facts::{
-    EditorDeclaration, EditorFacts, EditorLink, EditorUse, authored_declarations, editor_binding,
-    editor_declaration, editor_link, editor_use,
-};
+use crate::_editor_facts::{EditorFacts, EditorLink, editor_link};
 use crate::_project::json_v2::{RelatedLocations, module_related_locations};
 use crate::py::ProjectParseCheckResultOrProjectSemanticResult;
-use pietto_ast::ast_nodes::NodeKind;
-use pietto_project_core::_project::model::{ProjectResolvedTypeKind, ProjectSymbolNamespace};
-use pietto_project_core::_project::module_catalog::occ_def_raw;
-use pietto_project_core::_project::module_semantic_fact_preservation::{
-    ProjectModuleCandidateBucketStatus, ProjectModuleSemanticFactEnvironment,
-};
-use pietto_project_core::py::DefinitionOrValuesRelationDefEtcab6652 as OccDef;
-use pietto_project_core::py::NameExprOrDottedNameExpr;
+use pietto_project_core::_project::model::ProjectSymbolKind;
 
 use crate::_project::constants::{
-    ConstantModules, ConstantSetting, Declaration, ImportedConstants, imported_constants,
+    ConstantModules, ConstantSetting, ImportedConstants, imported_constants,
     module_constant_diagnostics, set_constants, with_imported_constants,
 };
+use crate::_project::models::{
+    ImportedNames, ModelImport, ProjectModelRows, brought_tables, model_modules, written,
+};
 use crate::_project::source_selection::{_SELECTED_STATUS, select_project_sources};
+use crate::_project_explain::lineage::{EditorModule, editor_facts};
 use crate::py::ProjectOverlaySourceOrDiagnostic;
 
 /// py: `_project/check.py:116`
@@ -379,19 +385,21 @@ pub fn _check_pass(
     let mut ast = Ast::new();
     #[cfg(feature = "forge-counters")]
     crate::forge_counters::PASSES.with_borrow_mut(|passes| passes.push(excluded.clone()));
-    let mut changes = Vec::new();
+    let mut editor = Vec::new();
     let mut checks = None;
     let parse = read_project(
         &mut ast,
         root,
         overlays,
+        None,
         excluded,
         _PASS_FRAMES,
         ProjectAdmission::PackageRoot,
         &[],
-        Some(&mut changes),
+        Some(&mut editor),
         None,
         Some(&mut checks),
+        None,
     );
     let parse = with_import_hints(&ast, parse);
     let mut related = module_related_locations(
@@ -401,23 +409,26 @@ pub fn _check_pass(
     );
     let explicit = parse.compilation_mode == ProjectCompilationMode::ExplicitModules;
     if parse.ok() {
-        // `check --project` reaches it through `check_project_semantics`, 3 frames shallower.
-        let (diagnostics, _, semantic_related, stopped, mut facts) = with_caller_frames(3, || {
-            _check_project_semantics_with_facts(&mut ast, &parse, true)
-        });
-        for (path, extra) in changes {
-            if let Some(kept) = facts.get_mut(&path) {
-                EditorFacts::add_changes(kept, extra);
+        // The facts of a check block hold the types that this analysis of its body finds.
+        let (checks, mut types) = match checks {
+            Some(checks) => {
+                let (checks, types) = keeping_types(|| checks.checked(&mut ast));
+                (Some(checks), types)
             }
-        }
+            None => (None, TypedPlaces::default()),
+        };
+        let mut pass = EditorPass::new(&editor, &mut types, checks);
+        // `check --project` reaches it through `check_project_semantics`, 3 frames shallower.
+        let (diagnostics, _, semantic_related, stopped, facts) = with_caller_frames(3, || {
+            _check_project_semantics_with_facts(&mut ast, &parse, Some(&mut pass), None)
+        });
         related.extend(semantic_related);
-        let checked = checks.map(|checks| checks.diagnostics(&mut ast, &diagnostics));
         let diagnostics = parse
             .diagnostics
             .iter()
             .cloned()
             .chain(diagnostics)
-            .chain(checked.into_iter().flatten())
+            .chain(pass.hidden)
             .collect();
         return _Pass {
             ast,
@@ -600,17 +611,78 @@ pub fn check_project_semantics(
     parse_result: &Arc<ProjectParseCheckResult>,
 ) -> (Vec<Arc<Diagnostic>>, bool, RelatedLocations) {
     let (diagnostics, ok, related, _, _) =
-        _check_project_semantics_with_facts(ast, parse_result, false);
+        _check_project_semantics_with_facts(ast, parse_result, None, None);
     (diagnostics, ok, related)
 }
 
-/// py: `_project/check.py:447`: run one semantic pass. With `editor_facts`, also return the
-/// modules it fails when it stops, and the editor facts of its modules only when it neither stops
-/// nor exceeds the recursion limit; without it, both are empty.
+/// What a semantic pass without an editor finds: its diagnostics, whether it passes, their related
+/// places and the completed result.
+type SemanticPass = (
+    Vec<Arc<Diagnostic>>,
+    bool,
+    RelatedLocations,
+    Option<Arc<ProjectConcreteCompletedSemanticResult>>,
+);
+
+thread_local! {
+    /// The last pass of [`Named::with_measure_plans`], of the project that it gave: whoever reads that
+    /// project asks for the same pass next.
+    static LAST_PASS: RefCell<Option<(Weak<ProjectParseCheckResult>, SemanticPass)>> =
+        const { RefCell::new(None) };
+}
+
+/// The completed result of `parse_result`, where the last pass was its own and it passed.
+#[must_use]
+pub fn last_completed(
+    parse_result: &Arc<ProjectParseCheckResult>,
+) -> Option<Arc<ProjectConcreteCompletedSemanticResult>> {
+    let (project, (_, ok, _, completed)) = LAST_PASS.take()?;
+    completed.filter(|_| ok && project.ptr_eq(&Arc::downgrade(parse_result)))
+}
+
+/// What a semantic pass of an editor reads beside the project, and what it finds of its checks and
+/// models.
+pub struct EditorPass<'a> {
+    /// The modules' scripts as the author wrote them, and their change blocks.
+    modules: &'a [EditorModule],
+    /// The types that the checks' own analysis found; the pass adds its own.
+    types: &'a mut TypedPlaces,
+    checks: Option<Checked>,
+    /// The diagnostics of the checks and models.
+    hidden: Vec<Arc<Diagnostic>>,
+    models: Vec<ModelFact>,
+}
+
+impl<'a> EditorPass<'a> {
+    fn new(
+        modules: &'a [EditorModule],
+        types: &'a mut TypedPlaces,
+        checks: Option<Checked>,
+    ) -> Self {
+        Self {
+            modules,
+            types,
+            checks,
+            hidden: Vec::new(),
+            models: Vec::new(),
+        }
+    }
+
+    /// The pass over `modules` alone, without their checks and models.
+    pub fn of(modules: &'a [EditorModule], types: &'a mut TypedPlaces) -> Self {
+        Self::new(modules, types, None)
+    }
+}
+
+/// py: `_project/check.py:447`: run one semantic pass. With `editor`, also return the modules it
+/// fails when it stops, and the editor facts
+/// of its modules only when it neither stops nor exceeds the recursion limit; without it, both are
+/// empty. `completed_out` takes the completed result of a pass that has one.
 pub fn _check_project_semantics_with_facts(
     ast: &mut Ast,
     parse_result: &Arc<ProjectParseCheckResult>,
-    editor_facts: bool,
+    mut editor: Option<&mut EditorPass<'_>>,
+    completed_out: Option<&mut Option<Arc<ProjectConcreteCompletedSemanticResult>>>,
 ) -> (
     Vec<Arc<Diagnostic>>,
     bool,
@@ -618,6 +690,15 @@ pub fn _check_project_semantics_with_facts(
     BTreeSet<PyStr>,
     IndexMap<PyStr, Arc<EditorFacts>>,
 ) {
+    if let Some((project, (diagnostics, ok, related, completed))) = LAST_PASS.take()
+        && editor.is_none()
+        && project.ptr_eq(&Arc::downgrade(parse_result))
+    {
+        if let Some(out) = completed_out {
+            *out = completed;
+        }
+        return (diagnostics, ok, related, BTreeSet::new(), IndexMap::new());
+    }
     let mut related = RelatedLocations::new();
     let mut stopped = BTreeSet::new();
     let mut facts = IndexMap::new();
@@ -625,31 +706,47 @@ pub fn _check_project_semantics_with_facts(
     // Python's frame depth at `build_empty_project_semantic_result` here: a frame above the
     // completion's (the LSP root adds its caller frames).
     let depth = i64::try_from(_COMPLETION_DEPTH - 1 + caller_frames()).expect("a frame depth");
-    let checked =
+    let mut check = || {
         build_empty_project_semantic_result_at(ast, parse_result, depth).and_then(|semantic| {
             related = module_related_locations(
                 &ProjectParseCheckResultOrProjectSemanticResult::ProjectSemanticResult(Arc::clone(
                     &semantic,
                 )),
             );
-            project_semantic_boundary(ast, &semantic).map(|found| (semantic, found))
-        });
+            project_semantic_boundary(ast, &semantic).map(|found| {
+                // Completion may have typed the reads again, with the rows that it found.
+                let typed = found.2.as_ref().map(|found| &found.semantic_result);
+                (Arc::clone(typed.unwrap_or(&semantic)), found)
+            })
+        })
+    };
+    let checked = match &mut editor {
+        Some(pass) => {
+            let (checked, found) = keeping_types(check);
+            pass.types.extend(found);
+            checked
+        }
+        None => check(),
+    };
+    // What the editor facts of a pass that completes are made of.
+    let mut whole = None;
     let (mut diagnostics, ok) = match checked {
-        Ok((semantic_result, (diagnostics, ok))) => {
-            if editor_facts {
+        Ok((semantic_result, (diagnostics, ok, completed))) => {
+            if editor.is_some() {
                 stopped = _stopped_modules(ast, parse_result, ok);
-                if stopped.is_empty() {
-                    facts = _project_editor_facts(ast, &semantic_result);
-                    #[cfg(feature = "forge-counters")]
-                    crate::forge_counters::PROJECTED.with_borrow_mut(|projected| {
-                        projected.push(facts.keys().cloned().collect())
-                    });
+                if stopped.is_empty()
+                    && semantic_result.compilation_mode == ProjectCompilationMode::ExplicitModules
+                {
+                    whole = Some((semantic_result, completed.clone()));
                 }
+            }
+            if let Some(out) = completed_out {
+                *out = completed;
             }
             (diagnostics, ok)
         }
         Err(error) if error.kind == PyErrorKind::RecursionError => {
-            if editor_facts {
+            if editor.is_some() {
                 stopped = _stopped_modules(ast, parse_result, false);
             }
             (
@@ -666,10 +763,51 @@ pub fn _check_project_semantics_with_facts(
             .map(|item| &**item)
             .collect();
         let unique: IndexSet<Arc<Diagnostic>> = diagnostics.into_iter().collect();
+        // Two passes may report one read, and one of them knows its way.
+        let bare: HashSet<Diagnostic> = (unique.iter())
+            .filter_map(|item| {
+                Some(Diagnostic {
+                    message: without_hint(item)?,
+                    suggestion: None,
+                    ..(**item).clone()
+                })
+            })
+            .collect();
         diagnostics = unique
             .into_iter()
-            .filter(|item| !earlier.contains(&**item))
+            .filter(|item| !earlier.contains(&**item) && !bare.contains(&**item))
             .collect();
+    }
+    if let Some(pass) = editor {
+        // A module with an error keeps no facts, and nothing reads its lineage.
+        let erring: Vec<PyStr> = (diagnostics.iter())
+            .filter(|item| item.severity == Severity::Error)
+            .filter_map(|item| item.location.path.clone())
+            .collect();
+        if let Some(checks) = pass.checks.take() {
+            (pass.hidden, pass.models) = checks.diagnostics(ast, &mut diagnostics);
+        }
+        if let Some((semantic_result, completed)) = whole {
+            let found = editor_facts(
+                ast,
+                parse_result,
+                &semantic_result,
+                completed.as_deref(),
+                pass.modules,
+                (&*pass.types, &pass.models),
+                &erring.iter().collect(),
+            );
+            let mut links = _project_editor_links(ast, &semantic_result);
+            facts = (found.into_iter())
+                .map(|(path, mut found)| {
+                    found.links = links.remove(&path).unwrap_or_default();
+                    (path, Arc::new(found))
+                })
+                .collect();
+            #[cfg(feature = "forge-counters")]
+            crate::forge_counters::PROJECTED
+                .with_borrow_mut(|projected| projected.push(facts.keys().cloned().collect()));
+        }
     }
     (diagnostics, ok, related, stopped, facts)
 }
@@ -688,30 +826,20 @@ pub fn _stopped_modules(
     _failed_modules(ast, Some(&facts), &[], &[])
 }
 
-/// py: `_project/check.py:498`: detach exact schema-v2 declaration, type and FROM resolution
-/// facts, and each import path that the module graph resolved to one module.
-pub fn _project_editor_facts(
-    ast: &mut Ast,
+/// The import paths of each module that the module graph resolved to one module. The graph has one
+/// evidence edge for each import item whose module path names a selected module, so the items of
+/// one import statement share its one path occurrence.
+pub fn _project_editor_links(
+    ast: &Ast,
     semantic_result: &ProjectSemanticResult,
-) -> IndexMap<PyStr, Arc<EditorFacts>> {
-    if semantic_result.compilation_mode != ProjectCompilationMode::ExplicitModules {
-        return IndexMap::new();
-    }
-    let (Some(type_roots), Some(relation_roots), Some(graph)) = (
-        &semantic_result.module_type_source_resolutions,
-        &semantic_result.module_relation_resolutions,
-        &semantic_result.module_graph,
-    ) else {
-        return IndexMap::new();
-    };
-    // The graph has one evidence edge for each import item whose module path names a selected
-    // module, so the items of one import statement share its one path occurrence.
-    let mut links: HashMap<&PyStr, BTreeMap<i64, Arc<EditorLink>>> = HashMap::new();
-    for edge in &graph.evidence_edges {
+) -> HashMap<PyStr, Vec<Arc<EditorLink>>> {
+    let mut links: HashMap<PyStr, BTreeMap<i64, Arc<EditorLink>>> = HashMap::new();
+    let edges = semantic_result.module_graph.iter();
+    for edge in edges.flat_map(|graph| &graph.evidence_edges) {
         let request = &edge.request;
         let origin = &edge.origin.identity.path;
         links
-            .entry(origin)
+            .entry(origin.clone())
             .or_default()
             .entry(request.module_statement_position)
             .or_insert_with(|| {
@@ -723,219 +851,9 @@ pub fn _project_editor_facts(
                 )
             });
     }
-    let types: HashMap<&PyStr, _> = type_roots
-        .environments
-        .iter()
-        .map(|environment| (&environment.module.path, environment))
-        .collect();
-    let relations: HashMap<&PyStr, _> = relation_roots
-        .environments
-        .iter()
-        .map(|environment| (&environment.module.path, environment))
-        .collect();
-    let semantic_environments: HashMap<&PyStr, _> = semantic_result
-        .module_semantic_facts
-        .iter()
-        .flat_map(|facts| &facts.environments)
-        .map(|environment| (&environment.module.path, environment))
-        .collect();
-    let mut facts = IndexMap::new();
-    for module in &semantic_result.modules {
-        let Some(parsed) = &module.parsed_input else {
-            continue;
-        };
-        let path = &module.path;
-        // The checked script has its def calls inlined and its constants read; the module's
-        // authored defs are its scalar callables.
-        let mut authored = ast.get(parsed.script).clone();
-        authored
-            .definitions
-            .retain(|item| !matches!(item, Definition::FunctionDef(_)));
-        authored.definitions.extend(
-            parsed
-                .scalar_callables
-                .iter()
-                .map(|&item| Definition::FunctionDef(item)),
-        );
-        authored.constants = parsed.constants.iter().map(|(item, _)| *item).collect();
-        let authored = ast.push(authored);
-        let ast: &Ast = ast;
-        let declarations: Vec<Arc<EditorDeclaration>> = authored_declarations(ast, authored)
-            .into_iter()
-            .filter_map(|definition| editor_declaration(ast, definition, Some(path)))
-            .collect();
-        let mut uses = Vec::new();
-        for resolution in relations
-            .get(path)
-            .into_iter()
-            .flat_map(|environment| &environment.resolutions)
-        {
-            let target = &resolution.target_symbol.target_occurrence;
-            let from_clause = resolution.reference.from_clause.raw();
-            let written = target.authored();
-            if ast.kind(written) == NodeKind::LetRelationDef {
-                // A generated layer of a recursive let has no authored
-                // binding. Its source range belongs to the anchor or step.
-                if ast
-                    .node(written)
-                    .span()
-                    .is_some_and(|span| span.occurrence != 0)
-                {
-                    continue;
-                }
-                let name = ast.node(written).text_field("name").unwrap_or_default();
-                let binding =
-                    editor_binding(ast, written, "let", Some(&target.identity.module_path));
-                uses.push(editor_use(
-                    ast,
-                    from_clause,
-                    &format!("let {name}"),
-                    Some(&binding),
-                    Some(path),
-                ));
-                continue;
-            }
-            // A table-function input or an Unnest let is no declaration that a use can name.
-            if target.block_local() {
-                continue;
-            }
-            let Some(declaration) = editor_declaration(
-                ast,
-                occ_def_raw(&target.definition),
-                Some(&target.identity.module_path),
-            ) else {
-                continue;
-            };
-            uses.push(editor_use(
-                ast,
-                from_clause,
-                &format!(
-                    "{} {}",
-                    target.identity.declaration_kind.value(),
-                    target.identity.declared_name
-                ),
-                Some(&declaration),
-                Some(path),
-            ));
-        }
-        for resolution in types
-            .get(path)
-            .into_iter()
-            .flat_map(|environment| &environment.type_resolutions)
-        {
-            if resolution.canonical_kind == ProjectResolvedTypeKind::Unknown {
-                continue;
-            }
-            let declaration = resolution.direct_symbol.as_ref().and_then(|symbol| {
-                editor_declaration(
-                    ast,
-                    occ_def_raw(&symbol.target_occurrence.definition),
-                    Some(&symbol.target_occurrence.identity.module_path),
-                )
-            });
-            uses.push(editor_use(
-                ast,
-                resolution.reference.type_expr.raw(),
-                &format!(
-                    "{} {}",
-                    resolution.canonical_kind.value(),
-                    resolution.canonical_name
-                ),
-                declaration.as_ref(),
-                Some(path),
-            ));
-        }
-        if let Some(environment) = semantic_environments.get(path) {
-            uses.extend(_reference_uses(ast, environment, path));
-        }
-        facts.insert(
-            module.path.clone(),
-            Arc::new(EditorFacts {
-                declarations,
-                uses,
-                links: links
-                    .get(path)
-                    .map(|found| found.values().cloned().collect())
-                    .unwrap_or_default(),
-            }),
-        );
-    }
-    facts
-}
-
-/// py: `_project/check.py:636`: one use for each name that a `let` value, `select` item or
-/// `where` of a relation without JOIN reads, when its retained candidate bucket is concrete and
-/// holds one candidate. The occurrence that inlining a def adds again has no use.
-pub fn _reference_uses(
-    ast: &Ast,
-    environment: &ProjectModuleSemanticFactEnvironment,
-    path: &PyStr,
-) -> Vec<Arc<EditorUse>> {
-    let mut uses = Vec::new();
-    for relation in &environment.relation_facts {
-        let reads_source = relation.resolution.as_ref().is_some_and(|resolution| {
-            matches!(
-                resolution.target_symbol.target_occurrence.definition,
-                OccDef::Definition(Definition::SourceDef(_))
-            )
-        });
-        let references = relation
-            .let_bindings
-            .iter()
-            .flat_map(|binding| &binding.references)
-            .chain(
-                relation
-                    .select_facts
-                    .iter()
-                    .flat_map(|selection| &selection.references),
-            )
-            .chain(
-                relation
-                    .where_fact
-                    .iter()
-                    .flat_map(|found| &found.references),
-            );
-        for reference in references {
-            let expression = match reference.expression {
-                NameExprOrDottedNameExpr::NameExpr(id) => id.raw(),
-                NameExprOrDottedNameExpr::DottedNameExpr(id) => id.raw(),
-            };
-            let field = &reference.input_field;
-            let lets = &reference.let_candidates;
-            if ast
-                .node(expression)
-                .span()
-                .is_some_and(|span| span.occurrence != 0)
-                || reference.status != ProjectModuleCandidateBucketStatus::Concrete
-                || !reference.selected_output_candidates.is_empty()
-                || usize::from(field.is_some()) + lets.len() != 1
-            {
-                continue;
-            }
-            let (target, detail) = match field {
-                None => {
-                    let target = editor_binding(ast, lets[0].raw(), "let", Some(path));
-                    let detail = target.detail.clone();
-                    (Some(target), detail)
-                }
-                Some(field) => (
-                    field
-                        .field_def
-                        .filter(|_| reads_source)
-                        .map(|field_def| editor_binding(ast, field_def.raw(), "field", None)),
-                    format!("field {}", field.name),
-                ),
-            };
-            uses.push(editor_use(
-                ast,
-                expression,
-                &detail,
-                target.as_ref(),
-                Some(path),
-            ));
-        }
-    }
-    uses
+    (links.into_iter())
+        .map(|(path, found)| (path, found.into_values().collect()))
+        .collect()
 }
 
 /// Python's frame depth at `build_project_completed_semantic_result` on the `check --project`
@@ -943,6 +861,14 @@ pub fn _reference_uses(
 /// is the 7th frame, then `project_semantic_boundary` and itself. The LSP's is 3 deeper
 /// (`caller_frames`).
 const _COMPLETION_DEPTH: usize = 9;
+
+/// What the semantic boundary finds: its diagnostics, whether it passes, and the completed result
+/// of an explicit-module project where its semantics are all concrete.
+type SemanticBoundary = (
+    Vec<Arc<Diagnostic>>,
+    bool,
+    Option<Arc<ProjectConcreteCompletedSemanticResult>>,
+);
 
 /// py: `_project/check.py:688`: the completed boundary for explicit-module project checks and the
 /// legacy-flat semantic checks for legacy-flat ones.
@@ -952,7 +878,7 @@ const _COMPLETION_DEPTH: usize = 9;
 pub fn project_semantic_boundary(
     ast: &mut Ast,
     semantic_result: &Arc<ProjectSemanticResult>,
-) -> Result<(Vec<Arc<Diagnostic>>, bool), pyvalue::PyError> {
+) -> Result<SemanticBoundary, pyvalue::PyError> {
     Ok(match semantic_result.compilation_mode {
         ProjectCompilationMode::ExplicitModules => {
             match build_project_completed_semantic_result_at(
@@ -961,15 +887,22 @@ pub fn project_semantic_boundary(
                 _COMPLETION_DEPTH + caller_frames(),
             )? {
                 ProjectCompletedSemanticResult::ProjectConcreteCompletedSemanticResult(found) => {
-                    (found.diagnostics.clone(), found.ok)
+                    (found.diagnostics.clone(), found.ok, Some(found))
                 }
                 ProjectCompletedSemanticResult::ProjectNonConcreteCompletedSemanticResult(
                     found,
-                ) => (found.diagnostics.clone(), found.ok),
+                ) => (found.diagnostics.clone(), found.ok, None),
             }
         }
-        ProjectCompilationMode::LegacyFlat => check_legacy_flat_semantics(ast, semantic_result),
-        _ => (semantic_result.diagnostics.clone(), semantic_result.ok()),
+        ProjectCompilationMode::LegacyFlat => {
+            let (diagnostics, ok) = check_legacy_flat_semantics(ast, semantic_result);
+            (diagnostics, ok, None)
+        }
+        _ => (
+            semantic_result.diagnostics.clone(),
+            semantic_result.ok(),
+            None,
+        ),
     })
 }
 
@@ -1133,10 +1066,12 @@ pub fn _check_project_parse_only(
         ast,
         root,
         overlays,
+        None,
         exclude,
         frames,
         admission,
         &[],
+        None,
         None,
         None,
         None,
@@ -1151,13 +1086,22 @@ pub fn check_project_parse_with_checks(
     admission: ProjectAdmission,
     settings: &[ConstantSetting],
 ) -> (Arc<ProjectParseCheckResult>, Option<CheckInputs>) {
-    parse_with_checks(ast, root, _CHECK_FRAMES, admission, settings)
+    parse_with_checks(
+        ast,
+        root,
+        &BTreeSet::new(),
+        _CHECK_FRAMES,
+        admission,
+        settings,
+    )
 }
 
-/// [`check_project_parse_with_checks`] with `frames` at `load_project_config` (`_parse_only`).
+/// [`check_project_parse_with_checks`] without the modules in `exclude`, with `frames` at
+/// `load_project_config` (`_parse_only`).
 pub fn parse_with_checks(
     ast: &mut Ast,
     root: &crate::py::StrOrPath,
+    exclude: &BTreeSet<PyStr>,
     frames: u32,
     admission: ProjectAdmission,
     settings: &[ConstantSetting],
@@ -1167,13 +1111,15 @@ pub fn parse_with_checks(
         ast,
         root,
         &IndexMap::new(),
-        &BTreeSet::new(),
+        None,
+        exclude,
         frames,
         admission,
         settings,
         None,
         None,
         Some(&mut checks),
+        None,
     );
     (with_import_hints(ast, result), checks)
 }
@@ -1181,10 +1127,14 @@ pub fn parse_with_checks(
 /// A target that casts literals before applying unary signs needs the
 /// minimum as one signed Int. Keep the ordinary project for the first
 /// check, including syntax and semantics of all unselected owners; and the
-/// project's check blocks, which every command that checks it checks too.
+/// project's check blocks, which every command that checks it checks too. A selected path in
+/// `overlays` is read from that editor text instead of the disk. An `explicit-modules` project has
+/// `added` too, a module that is no file: its path and its text.
 pub fn parse_for_sql(
     ast: &mut Ast,
     root: &crate::py::StrOrPath,
+    overlays: &IndexMap<PyStr, String>,
+    added: Option<(&str, &str)>,
     frames: u32,
     admission: ProjectAdmission,
     settings: &[ConstantSetting],
@@ -1193,12 +1143,14 @@ pub fn parse_for_sql(
     Arc<ProjectParseCheckResult>,
     Option<SignedInputs>,
     Option<CheckInputs>,
+    Option<RuleInputs>,
 ) {
-    let (mut signed, mut checks) = (None, None);
+    let (mut signed, mut checks, mut rules) = (None, None, None);
     let parsed = read_project(
         ast,
         root,
-        &IndexMap::new(),
+        overlays,
+        added,
         &BTreeSet::new(),
         frames,
         admission,
@@ -1206,8 +1158,9 @@ pub fn parse_for_sql(
         None,
         anchor_ints.then_some(&mut signed),
         Some(&mut checks),
+        Some(&mut rules),
     );
-    (with_import_hints(ast, parsed), signed, checks)
+    (with_import_hints(ast, parsed), signed, checks, rules)
 }
 
 /// Native only (Q17): [`parse_for_sql`] of the `schema_version = 2` project whose selected sources
@@ -1227,6 +1180,7 @@ pub fn read_memory_project(
         Arc<ProjectParseCheckResult>,
         Option<SignedInputs>,
         Option<CheckInputs>,
+        Option<RuleInputs>,
     ),
     pyvalue::PyError,
 > {
@@ -1236,65 +1190,127 @@ pub fn read_memory_project(
             message: "In-memory project modules must be in path order.".to_owned(),
         });
     }
-    // No file has these states: they only keep the selection's facts distinct and consistent.
-    let state = |inode: usize, size: usize| ProjectFilesystemState {
-        physical_identity: ProjectPhysicalIdentity {
-            device: 0,
-            inode: inode as u128,
-        },
-        file_type: S_IFREG,
-        size: size as i64,
-        mtime_ns: 0,
-        ctime_ns: 0,
-    };
     let root = PathBuf::from(if cfg!(windows) { r"C:\" } else { "/" });
     let mut snapshots = Vec::with_capacity(modules.len());
     for (position, (path, text)) in modules.iter().enumerate() {
-        let identity = Arc::new(ProjectModuleIdentity::new(path)?);
-        let state = Arc::new(state(position + 2, text.len()));
-        let selected_input = Arc::new(ProjectSelectedInputEntry {
-            identity,
-            position: position as i64,
-            project_input: Arc::new(ProjectInput {
-                path: path.clone(),
-                status: _SELECTED_STATUS.to_owned(),
-            }),
-            canonical_path: pyvalue::path::joinpath(&root, path)?,
-            logical_leaf_state: Arc::clone(&state),
-            final_target_state: Arc::clone(&state),
-            final_leaf_is_symlink: false,
-            symlink_target: None,
-        });
-        snapshots.push(Arc::new(ProjectTrustedSourceSnapshot {
-            selected_input,
-            byte_count: text.len() as i64,
-            sha256: sha256_hexdigest(text.as_bytes()),
-            source_text: text.clone(),
-            constants: Vec::new(),
-            opened_target_state: state,
-        }));
+        let inode = position as u128 + 2;
+        snapshots.push(memory_source(&root, position, inode, path, text)?);
     }
     let pinned_root = Arc::new(ProjectPinnedRoot {
         display_path: _PROJECT_ROOT_PATH.to_owned(),
         invocation_path: root.clone(),
         canonical_path: root,
-        physical_identity: state(1, 0).physical_identity,
+        physical_identity: memory_state(1, 0).physical_identity,
     });
-    let selection = snapshot_selection(None, None, pinned_root, &snapshots)?;
-    let (mut signed, mut checks) = (None, None);
+    let selection = entry_selection(None, None, pinned_root, entries_of(&snapshots))?;
+    let (mut signed, mut checks, mut rules) = (None, None, None);
     let parsed = read_selection(
         ast,
         &selection,
         None,
         Some(&snapshots),
+        None,
         &IndexMap::new(),
         settings,
         frames,
         None,
         anchor_ints.then_some(&mut signed),
         Some(&mut checks),
+        Some(&mut rules),
     );
-    Ok((with_import_hints(ast, parsed), signed, checks))
+    Ok((with_import_hints(ast, parsed), signed, checks, rules))
+}
+
+/// The state of a source that is no file. No file has it: it only keeps the facts of a selection
+/// distinct and consistent.
+fn memory_state(inode: u128, size: usize) -> ProjectFilesystemState {
+    ProjectFilesystemState {
+        physical_identity: ProjectPhysicalIdentity { device: 0, inode },
+        file_type: S_IFREG,
+        size: size as i64,
+        mtime_ns: 0,
+        ctime_ns: 0,
+    }
+}
+
+/// The source at `position` of a selection under `root` whose text is `text` and no file's.
+fn memory_source(
+    root: &Path,
+    position: usize,
+    inode: u128,
+    path: &PyStr,
+    text: &str,
+) -> Result<Arc<ProjectTrustedSourceSnapshot>, pyvalue::PyError> {
+    let state = Arc::new(memory_state(inode, text.len()));
+    let selected_input = Arc::new(ProjectSelectedInputEntry {
+        identity: Arc::new(ProjectModuleIdentity::new(path)?),
+        position: position as i64,
+        project_input: Arc::new(ProjectInput {
+            path: path.clone(),
+            status: _SELECTED_STATUS.to_owned(),
+        }),
+        canonical_path: pyvalue::path::joinpath(root, path)?,
+        logical_leaf_state: Arc::clone(&state),
+        final_target_state: Arc::clone(&state),
+        final_leaf_is_symlink: false,
+        symlink_target: None,
+    });
+    Ok(Arc::new(ProjectTrustedSourceSnapshot {
+        selected_input,
+        byte_count: text.len() as i64,
+        sha256: sha256_hexdigest(text.as_bytes()),
+        source_text: text.to_owned(),
+        constants: Vec::new(),
+        opened_target_state: state,
+    }))
+}
+
+/// `selection` with the module `path` of the text `text`, which is no file, as its last one; in a
+/// package tree it is a module of the root package.
+fn with_module(
+    selection: &ProjectDiscoveryResult,
+    package: Option<&mut Arc<ProjectPackageCompilation>>,
+    (path, text): (&str, &str),
+) -> Result<
+    (
+        Arc<ProjectDiscoveryResult>,
+        Arc<ProjectTrustedSourceSnapshot>,
+    ),
+    pyvalue::PyError,
+> {
+    let refused = |message: &str| {
+        Err(pyvalue::PyError {
+            kind: PyErrorKind::ValueError,
+            message: message.to_owned(),
+        })
+    };
+    let (Some(pinned_root), Some(index)) =
+        (&selection.pinned_root, &selection.selected_input_index)
+    else {
+        return refused("Project trust facts are unavailable.");
+    };
+    if index.find_path(&PyStr::from(path)).is_some() {
+        return refused("The project has a file with the name that this module takes; rename it.");
+    }
+    let mut entries = index.entries.clone();
+    let root = &pinned_root.canonical_path;
+    let source = memory_source(root, entries.len(), u128::MAX, &PyStr::from(path), text)?;
+    entries.push(Arc::clone(&source.selected_input));
+    let selection = entry_selection(
+        selection.root.clone(),
+        selection.config_path.clone(),
+        Arc::clone(pinned_root),
+        entries,
+    )?;
+    if let Some(package) = package {
+        let mut packages = (**package).clone();
+        if let Some(owner) = packages.packages.iter().position(|package| package.root) {
+            let identity = Arc::clone(&source.selected_input.identity);
+            packages.module_package.insert(identity, owner);
+        }
+        *package = Arc::new(packages);
+    }
+    Ok((selection, source))
 }
 
 /// The same opened sources, with direct signs lowered before inlining.
@@ -1323,23 +1339,135 @@ impl SignedInputs {
     }
 }
 
-/// The same opened sources with each check block read as the queries that hold it
-/// (`data_rules::hidden_queries`), the checks so read, and what their names and selects refuse.
+/// The opened sources of an explicit-module project, for the queries of its data rules.
+pub struct RuleInputs {
+    selection: Arc<ProjectDiscoveryResult>,
+    package: Option<Arc<ProjectPackageCompilation>>,
+    frames: u32,
+    read: Vec<RuleInput>,
+    models: Option<Arc<HiddenModels>>,
+}
+
+struct RuleInput {
+    entry: Arc<ProjectSelectedInputEntry>,
+    trusted_source: ProjectSource,
+    diagnostics: Vec<Arc<Diagnostic>>,
+    parsed: Id<Script>,
+}
+
+impl RuleInputs {
+    /// The script of the module at `path` as parsed, its check blocks included.
+    #[must_use]
+    pub fn parsed(&self, path: &PyStr) -> Option<Id<Script>> {
+        self.read
+            .iter()
+            .find(|input| input.entry.identity.path == *path)
+            .map(|input| input.parsed)
+    }
+
+    /// The models that the module at `path` can read, and its place among their modules.
+    #[must_use]
+    pub fn models(&self, path: &PyStr) -> Option<(Arc<HiddenModels>, usize)> {
+        let models = self.models.as_ref()?;
+        let mut modules = models.modules().iter();
+        let place = modules.position(|module| module.path.as_ref() == Some(path))?;
+        Some((Arc::clone(models), place))
+    }
+
+    /// The project of the same opened sources where `scripts` holds the script of some modules;
+    /// `anchor_ints` as [`parse_for_sql`]'s.
+    pub fn project(
+        &self,
+        ast: &mut Ast,
+        scripts: &IndexMap<PyStr, Id<Script>>,
+        anchor_ints: bool,
+    ) -> Arc<ProjectParseCheckResult> {
+        let read: Vec<_Read> = self
+            .read
+            .iter()
+            .map(|input| {
+                let script = scripts.get(&input.entry.identity.path);
+                let script = script.copied().unwrap_or(input.parsed);
+                admit_input(
+                    ast,
+                    &input.entry,
+                    input.trusted_source.clone(),
+                    input.diagnostics.clone(),
+                    script,
+                    script,
+                    true,
+                )
+            })
+            .collect();
+        if anchor_ints {
+            ast.sign_least_int();
+        }
+        let signed = anchor_ints.then(|| signed_inputs(ast, &read)).flatten();
+        let read = signed.unwrap_or(read);
+        let package = self.package.clone();
+        let result = finish_project(
+            ast,
+            &self.selection,
+            package,
+            self.frames,
+            read,
+            &Cell::new(0),
+        );
+        with_import_hints(ast, result)
+    }
+}
+
+/// The same opened sources with each check block and each model read as the queries that hold it
+/// (`data_rules::hidden_queries`, `model_members::hidden_models`), the checks and models so read,
+/// and what the names and selects of the checks refuse.
 pub struct CheckInputs {
     inputs: SignedInputs,
     sites: Vec<CheckSite>,
     diagnostics: Vec<Arc<Diagnostic>>,
     /// What parsing the sources reported, which the project reports itself.
     parsed: IndexSet<Arc<Diagnostic>>,
+    models: Option<HiddenModels>,
+    /// What the queries of the project without them read of the models.
+    own: Vec<Arc<ModelReads>>,
+}
+
+/// The checks and models of a project once it was checked with their queries, and what that
+/// reported, but what parsing the sources did.
+struct Checked {
+    sites: Vec<CheckSite>,
+    diagnostics: Vec<Arc<Diagnostic>>,
+    found: Vec<Arc<Diagnostic>>,
+    models: Option<HiddenModels>,
+    project: Arc<ProjectParseCheckResult>,
+    /// What the queries of each module read of them, and what `own` ones do, which are read where an
+    /// error of a model stops the others.
+    reads: Vec<Arc<ModelReads>>,
+    own: Vec<Arc<ModelReads>>,
+    completed: Option<Arc<ProjectConcreteCompletedSemanticResult>>,
 }
 
 impl CheckInputs {
-    /// The diagnostics of the checks: their names and selects, and what checking the project
-    /// with their queries reports inside them, but what parsing the sources reported, in source
-    /// order. `own` is what checking the project without its checks reported.
-    pub fn diagnostics(self, ast: &mut Ast, own: &[Arc<Diagnostic>]) -> Vec<Arc<Diagnostic>> {
-        // shortcut: a project that declares a check is checked twice, about doubling
-        // `check --project`'s time; check the checks' queries in the one pass if that cost shows.
+    /// The diagnostics of the checks and models: their names and selects, and what checking the
+    /// project with their queries reports inside them, but what parsing the sources reported, in
+    /// source order, with the facts of the models. `own` is what checking the project without them
+    /// reported, and loses what only a model's error made of a query that reads it.
+    pub fn diagnostics(
+        self,
+        ast: &mut Ast,
+        own: &mut Vec<Arc<Diagnostic>>,
+    ) -> (Vec<Arc<Diagnostic>>, Vec<ModelFact>) {
+        self.checked(ast).diagnostics(ast, own)
+    }
+
+    /// Whether a module declares a model.
+    #[must_use]
+    pub fn has_models(&self) -> bool {
+        self.models.is_some()
+    }
+
+    fn checked(self, ast: &mut Ast) -> Checked {
+        // shortcut: a project that declares a check or a model is checked twice, about doubling
+        // `check --project`'s time; check the hidden queries in the one pass if that cost shows.
         let project = self.inputs.finish(ast);
         let mut found: Vec<Arc<Diagnostic>> = project
             .diagnostics
@@ -1347,13 +1475,64 @@ impl CheckInputs {
             .filter(|diagnostic| !self.parsed.contains(*diagnostic))
             .cloned()
             .collect();
+        let mut completed = None;
         if project.ok() {
-            found.extend(check_project_semantics(ast, &project).0);
+            found.extend(
+                _check_project_semantics_with_facts(ast, &project, None, Some(&mut completed)).0,
+            );
         }
+        Checked {
+            reads: model_reads(&project),
+            own: self.own,
+            sites: self.sites,
+            diagnostics: self.diagnostics,
+            found,
+            models: self.models,
+            project,
+            completed,
+        }
+    }
+}
+
+/// What the queries of each module of `project` read of models.
+fn model_reads(project: &ProjectParseCheckResult) -> Vec<Arc<ModelReads>> {
+    (project.parsed_inputs.iter())
+        .map(|input| Arc::clone(&input.model_reads))
+        .collect()
+}
+
+impl Checked {
+    /// [`CheckInputs::diagnostics`], and the facts of the models.
+    fn diagnostics(
+        self,
+        ast: &Ast,
+        own: &mut Vec<Arc<Diagnostic>>,
+    ) -> (Vec<Arc<Diagnostic>>, Vec<ModelFact>) {
         let mut diagnostics = self.diagnostics;
-        diagnostics.extend(check_diagnostics(&self.sites, &found, own));
+        let (of_checks, of_models): (Vec<_>, Vec<_>) = (self.found.into_iter()).partition(|item| {
+            self.models.is_none() || self.sites.iter().any(|site| within(site, item))
+        });
+        diagnostics.extend(check_diagnostics(&self.sites, &of_checks, own));
+        let mut facts = Vec::new();
+        if let Some(models) = self.models {
+            let completed = self.completed.as_deref();
+            let mut rows = ProjectModelRows::new(&self.project, completed, models.modules());
+            // An error of a check that stops the semantics leaves the relations without rows.
+            let mut told = own.clone();
+            told.extend(of_checks.into_iter().filter(|_| completed.is_none()));
+            let (found, read) = models.read_facts(ast, &mut rows, &of_models, &told);
+            let refused = _has_errors(&found);
+            facts = read;
+            hint_imports(ast, models.modules(), &rows, &facts, own);
+            let own = [own, &mut diagnostics];
+            let mut reads = self.reads;
+            reads.extend(self.own.into_iter().filter(|_| refused));
+            let of_reads = settle(ast, &facts, &reads, refused, "PIE-S2333", own);
+            diagnostics.extend(found);
+            diagnostics.extend(of_reads);
+        }
         diagnostics.sort_by(|left, right| source_order(left).cmp(&source_order(right)));
-        diagnostics
+        (diagnostics, facts)
     }
 }
 
@@ -1365,36 +1544,165 @@ pub fn with_check_diagnostics(
     mut diagnostics: Vec<Arc<Diagnostic>>,
     ok: bool,
 ) -> (Vec<Arc<Diagnostic>>, bool) {
-    let found = checks.map_or_else(Vec::new, |checks| checks.diagnostics(ast, &diagnostics));
+    let found = checks.map_or_else(Vec::new, |checks| {
+        checks.diagnostics(ast, &mut diagnostics).0
+    });
     let ok = ok && !_has_errors(&found);
     diagnostics.extend(found);
     (diagnostics, ok)
 }
 
-/// The read inputs with each check block read as the queries that hold it, the checks so read,
-/// what their names and selects refuse, and what parsing the inputs reported.
-type CheckInputParts = (
-    Vec<_Read>,
-    Vec<CheckSite>,
-    Vec<Arc<Diagnostic>>,
-    IndexSet<Arc<Diagnostic>>,
-);
+/// What `check --project` finds of a project, and what a catalog of its models shows beside that.
+pub struct DescribedProject {
+    pub parse: Arc<ProjectParseCheckResult>,
+    /// The diagnostics but those of `parse`, those of check blocks and models last.
+    pub diagnostics: Vec<Arc<Diagnostic>>,
+    pub ok: bool,
+    pub related: RelatedLocations,
+    /// None where the check fails.
+    pub facts: IndexMap<PyStr, Arc<EditorFacts>>,
+    pub types: TypedPlaces,
+    pub models: Vec<ModelFact>,
+}
 
-/// The read inputs again with each check block read as the queries that hold it, when a module
-/// declares one and every input was read.
+/// The check of [`check_project_parse_with_checks`], [`check_project_semantics`] and
+/// [`with_check_diagnostics`], with its facts. A selected path in `overlays` is read from there
+/// instead of the disk.
+pub fn describe_project(
+    ast: &mut Ast,
+    root: &crate::py::StrOrPath,
+    overlays: &IndexMap<PyStr, String>,
+) -> DescribedProject {
+    let (mut editor, mut checks) = (Vec::new(), None);
+    let parse = read_project(
+        ast,
+        root,
+        overlays,
+        None,
+        &BTreeSet::new(),
+        _CHECK_FRAMES,
+        ProjectAdmission::PackageRoot,
+        &[],
+        Some(&mut editor),
+        None,
+        Some(&mut checks),
+        None,
+    );
+    let parse = with_import_hints(ast, parse);
+    let mut found = DescribedProject {
+        related: module_related_locations(
+            &ProjectParseCheckResultOrProjectSemanticResult::ProjectParseCheckResult(Arc::clone(
+                &parse,
+            )),
+        ),
+        parse,
+        diagnostics: Vec::new(),
+        ok: false,
+        facts: IndexMap::new(),
+        types: TypedPlaces::default(),
+        models: Vec::new(),
+    };
+    if !found.parse.ok() {
+        return found;
+    }
+    // The hidden queries of checks and models first: the project's own places keep the types that
+    // its own check finds.
+    let (checks, mut types) = keeping_types(|| checks.map(|checks| checks.checked(ast)));
+    let mut pass = EditorPass::new(&editor, &mut types, checks);
+    let (diagnostics, ok, related, _, facts) =
+        _check_project_semantics_with_facts(ast, &found.parse, Some(&mut pass), None);
+    let (hidden, models) = (pass.hidden, pass.models);
+    found.related.extend(related);
+    found.ok = ok && !_has_errors(&hidden);
+    found.diagnostics = [diagnostics, hidden].concat();
+    (found.facts, found.types, found.models) = (facts, types, models);
+    found
+}
+
+/// The read inputs with each check block and model read as the queries that hold it, the checks and
+/// models so read, what the names and selects of the checks refuse, and what parsing the inputs
+/// reported.
+struct CheckInputParts {
+    read: Vec<_Read>,
+    sites: Vec<CheckSite>,
+    diagnostics: Vec<Arc<Diagnostic>>,
+    parsed: IndexSet<Arc<Diagnostic>>,
+    models: Option<HiddenModels>,
+}
+
+/// Whether a module of `read` declares a model.
+fn declares_models(ast: &Ast, read: &[_Read]) -> bool {
+    (read.iter())
+        .any(|input| matches!(input, _Read::Input(item) if !ast.get(item.ast).models.is_empty()))
+}
+
+/// Reads each `any(... for x in INPUT.NAME)` over a path of a model as a test of a relation's rows
+/// ([`path_tests`]), where the module declares or imports a model of the relation of INPUT that has the
+/// path.
+fn read_path_tests(ast: &mut Ast, read: &mut [_Read]) {
+    let paths: HashSet<(String, String)> = (read.iter())
+        .filter_map(|item| match item {
+            _Read::Input(input) => Some(ast.get(input.ast).models.iter()),
+            _Read::Outcome(_) => None,
+        })
+        .flatten()
+        .flat_map(|model| path_names(ast, *model))
+        .collect();
+    for item in read {
+        let _Read::Input(input) = item else {
+            continue;
+        };
+        let script = ast.get(input.ast);
+        // The names of the models that the module sees, each with that of its declaration.
+        let mut seen: HashMap<String, String> = (script.models.iter())
+            .map(|model| ast.get(*model).name.clone())
+            .map(|name| (name.clone(), name))
+            .collect();
+        for statement in &script.module_statements {
+            let ModuleStatement::ImportStatement(id) = statement else {
+                continue;
+            };
+            let items = ast.get(*id).items.iter().map(|item| ast.get(*item));
+            for item in items.filter(|item| item.declaration_kind == ModuleDeclarationKind::Model) {
+                let local = item.local_name.as_ref().unwrap_or(&item.exported_name);
+                seen.insert(local.clone(), item.exported_name.clone());
+            }
+        }
+        let script = path_tests(ast, input.ast, &|relation, name| {
+            (seen.get(relation))
+                .is_some_and(|model| paths.contains(&(model.clone(), name.to_owned())))
+        });
+        if script != input.ast {
+            *item = admit_input(
+                ast,
+                &Arc::clone(&input.entry),
+                input.trusted_source.clone(),
+                input.diagnostics.clone(),
+                script,
+                script,
+                true,
+            );
+        }
+    }
+}
+
+/// The read inputs again with each check block and each model read as the queries that hold it, when
+/// a module declares one and every input was read. `models` holds what the models may name.
 fn check_inputs(
     ast: &mut Ast,
     inputs: &[_Read],
     explicit_modules: bool,
+    models: Option<Vec<ModelModule>>,
     expanded: &Cell<i64>,
 ) -> Option<CheckInputParts> {
-    if !inputs
-        .iter()
-        .any(|input| matches!(input, _Read::Input(item) if !pietto_semantic::semantic::data_rules::checks(ast, item.ast).is_empty()))
+    if models.is_none()
+        && !inputs
+            .iter()
+            .any(|input| matches!(input, _Read::Input(item) if !pietto_semantic::semantic::data_rules::checks(ast, item.ast).is_empty()))
     {
         return None;
     }
-    let mut read = Vec::with_capacity(inputs.len());
+    let models = models.map(|modules| read_models(ast, modules));
     let (mut sites, mut diagnostics, mut parsed) = (Vec::new(), Vec::new(), IndexSet::new());
     // A schema-1 project's modules share one namespace, so a check's name is taken by any
     // module's table, query or earlier check.
@@ -1407,37 +1715,69 @@ fn check_inputs(
         })
         .flatten()
         .collect();
-    for input in inputs {
+    let (mut items, mut scripts) = (Vec::new(), Vec::new());
+    let written: Vec<Id<Script>> = (inputs.iter())
+        .filter_map(|input| match input {
+            _Read::Input(item) => Some(item.ast),
+            _Read::Outcome(_) => None,
+        })
+        .collect();
+    for (place, input) in inputs.iter().enumerate() {
         let _Read::Input(item) = input else {
             return None;
         };
         let mut own: HashSet<String>;
         let taken = if explicit_modules {
             own = relation_names(ast, item.ast);
+            if let Some(module) = models
+                .as_ref()
+                .and_then(|models| models.modules().get(place))
+            {
+                own.extend(brought_tables(ast, module, &written));
+            }
             &mut own
         } else {
             &mut shared
         };
-        let script = match hidden_queries(ast, item.ast, taken, expanded) {
-            Some(hidden) => {
-                sites.extend(hidden.sites);
-                diagnostics.extend(hidden.diagnostics);
-                hidden.script
-            }
-            None => item.ast,
-        };
+        let reached =
+            |relation: &str, parts: &[String]| models.as_ref()?.reached(place, relation, parts);
+        scripts.push(
+            match hidden_queries(ast, item.ast, taken, expanded, &reached) {
+                Some(hidden) => {
+                    sites.extend(hidden.sites);
+                    diagnostics.extend(hidden.diagnostics);
+                    hidden.script
+                }
+                None => item.ast,
+            },
+        );
         parsed.extend(item.diagnostics.iter().cloned());
-        read.push(admit_input(
-            ast,
-            &item.entry,
-            item.trusted_source.clone(),
-            item.diagnostics.clone(),
-            item.ast,
-            script,
-            explicit_modules,
-        ));
+        items.push(item);
     }
-    Some((read, sites, diagnostics, parsed))
+    let models = models.map(|models| hidden_models(ast, models, &scripts, expanded));
+    if let Some(models) = &models {
+        scripts.clone_from(&models.scripts);
+    }
+    let read = (items.into_iter().zip(scripts))
+        .map(|(item, script)| {
+            admit_input(
+                ast,
+                &item.entry,
+                item.trusted_source.clone(),
+                item.diagnostics.clone(),
+                item.ast,
+                script,
+                explicit_modules,
+            )
+        })
+        .collect();
+    Some(CheckInputParts {
+        read,
+        sites,
+        diagnostics,
+        parsed,
+        models,
+    })
 }
 
 fn signed_inputs(ast: &mut Ast, inputs: &[_Read]) -> Option<Vec<_Read>> {
@@ -1493,20 +1833,19 @@ fn signed_inputs(ast: &mut Ast, inputs: &[_Read]) -> Option<Vec<_Read>> {
     changed.then_some(read)
 }
 
-// Local to one pass. A retry gets its own facts from its own opened inputs.
-type EditorChanges = Vec<(PyStr, EditorFacts)>;
-
 fn read_project(
     ast: &mut Ast,
     root: &crate::py::StrOrPath,
     overlays: &IndexMap<PyStr, String>,
+    added: Option<(&str, &str)>,
     exclude: &BTreeSet<PyStr>,
     frames: u32,
     admission: ProjectAdmission,
     settings: &[ConstantSetting],
-    changes: Option<&mut EditorChanges>,
+    editor: Option<&mut Vec<EditorModule>>,
     signed: Option<&mut Option<SignedInputs>>,
     checks: Option<&mut Option<CheckInputs>>,
+    rules: Option<&mut Option<RuleInputs>>,
 ) -> Arc<ProjectParseCheckResult> {
     let config_result = load_project_config(&package_root(root), frames);
     // The front half reads and verifies the disk bytes before any overlay is looked at, so an
@@ -1519,7 +1858,7 @@ fn read_project(
     } else {
         None
     };
-    let (selection, snapshots) = match &package {
+    let (mut selection, snapshots) = match &package {
         Some((_, snapshots)) => _package_selection(&config_result, snapshots, exclude),
         None => (select_project_sources(&config_result, exclude), Vec::new()),
     };
@@ -1532,34 +1871,54 @@ fn read_project(
     {
         return selection_error(&selection, Vec::new());
     }
-    let compilation = (package.as_ref()).map(|(compilation, _)| Arc::clone(compilation));
+    let mut compilation = (package.as_ref()).map(|(compilation, _)| Arc::clone(compilation));
+    let mut source = None;
+    if let Some(module) =
+        added.filter(|_| selection.compilation_mode == ProjectCompilationMode::ExplicitModules)
+    {
+        match with_module(&selection, compilation.as_mut(), module) {
+            Ok((with, added)) => (selection, source) = (with, Some(added)),
+            Err(error) => {
+                let error = ProjectDiscoveryError {
+                    kind: ProjectDiscoveryErrorKind::ProjectPath,
+                    message: error.message,
+                    path: Some(PyStr::from(module.0)),
+                };
+                return selection_error(&selection, vec![Arc::new(error)]);
+            }
+        }
+    }
     read_selection(
         ast,
         &selection,
         compilation,
         package.is_some().then_some(&snapshots),
+        source.as_ref(),
         overlays,
         settings,
         frames,
-        changes,
+        editor,
         signed,
         checks,
+        rules,
     )
 }
 
 /// Read and finish a selection's sources: an overlay's text, else the snapshot in `snapshots`
-/// (one for each entry), else, without snapshots, the file.
+/// (one for each entry but that of `added`, which is its own), else, without snapshots, the file.
 fn read_selection(
     ast: &mut Ast,
     selection: &Arc<ProjectDiscoveryResult>,
     package: Option<Arc<ProjectPackageCompilation>>,
     snapshots: Option<&Vec<Arc<ProjectTrustedSourceSnapshot>>>,
+    added: Option<&Arc<ProjectTrustedSourceSnapshot>>,
     overlays: &IndexMap<PyStr, String>,
     settings: &[ConstantSetting],
     frames: u32,
-    mut changes: Option<&mut EditorChanges>,
+    mut editor: Option<&mut Vec<EditorModule>>,
     signed: Option<&mut Option<SignedInputs>>,
     checks: Option<&mut Option<CheckInputs>>,
+    rules: Option<&mut Option<RuleInputs>>,
 ) -> Arc<ProjectParseCheckResult> {
     let (Some(pinned_root), Some(index)) =
         (&selection.pinned_root, &selection.selected_input_index)
@@ -1580,9 +1939,12 @@ fn read_selection(
                     .is_some_and(|&owner| compilation.packages[owner].root)
             })
         });
-        let source = match (overlay, snapshots) {
+        let verified = added
+            .filter(|source| Arc::ptr_eq(&source.selected_input, entry))
+            .or_else(|| snapshots.map(|snapshots| &snapshots[position]));
+        let source = match (overlay, verified) {
             (Some(text), _) => _InputSource::Overlay(text),
-            (None, Some(snapshots)) => _InputSource::Verified(&snapshots[position]),
+            (None, Some(source)) => _InputSource::Verified(source),
             (None, None) => _InputSource::Disk,
         };
         let outcome = read_input(
@@ -1591,7 +1953,7 @@ fn read_selection(
             entry,
             source,
             explicit_modules,
-            changes.as_deref_mut(),
+            editor.as_deref_mut(),
             &mut chain_expressions_left,
         );
         let stop = matches!(&outcome, _Read::Outcome(found) if found.3.first().is_some_and(|error| error.path.is_none()));
@@ -1609,6 +1971,12 @@ fn read_selection(
     ) {
         return selection_error(selection, vec![error]);
     }
+    if signed.is_some() {
+        ast.sign_least_int();
+    }
+    if explicit_modules && declares_models(ast, &read) {
+        read_path_tests(ast, &mut read);
+    }
     if explicit_modules
         && let Some(slot) = signed
         && let Some(alternate) = signed_inputs(ast, &read)
@@ -1622,24 +1990,57 @@ fn read_selection(
         });
     }
     let expanded = Cell::new(0);
-    if let Some(slot) = checks
-        && let Some((alternate, sites, diagnostics, parsed)) =
-            check_inputs(ast, &read, explicit_modules, &expanded)
-    {
-        *slot = Some(CheckInputs {
-            inputs: SignedInputs {
-                selection: selection.clone(),
-                package: package.clone(),
-                frames,
-                read: alternate,
-                expanded,
-            },
-            sites,
-            diagnostics,
-            parsed,
+    let mut checks = checks;
+    let read_checks = checks.is_some() || rules.is_some();
+    let imports = (read_checks && explicit_modules && declares_models(ast, &read))
+        .then(|| _def_imports(ast, index, &read, package.as_ref()))
+        .flatten();
+    // Imports that fail stop the project before its semantics, and its checks with it.
+    let models = imports
+        .filter(|imports| !imports.stop)
+        .and_then(|imports| model_modules(ast, &read, &imports));
+    if let Some(slot) = checks.as_deref_mut() {
+        let models = models.clone();
+        if let Some(found) = check_inputs(ast, &read, explicit_modules, models, &expanded) {
+            *slot = Some(CheckInputs {
+                inputs: SignedInputs {
+                    selection: selection.clone(),
+                    package: package.clone(),
+                    frames,
+                    read: found.read,
+                    expanded,
+                },
+                sites: found.sites,
+                diagnostics: found.diagnostics,
+                parsed: found.parsed,
+                models: found.models,
+                own: Vec::new(),
+            });
+        }
+    }
+    if explicit_modules && let Some(slot) = rules {
+        let inputs = read.iter().map(|input| match input {
+            _Read::Input(item) => Some(RuleInput {
+                entry: Arc::clone(&item.entry),
+                trusted_source: item.trusted_source.clone(),
+                diagnostics: item.diagnostics.clone(),
+                parsed: item.ast,
+            }),
+            _Read::Outcome(_) => None,
+        });
+        *slot = inputs.collect::<Option<Vec<_>>>().map(|read| RuleInputs {
+            selection: selection.clone(),
+            package: package.clone(),
+            frames,
+            read,
+            models: models.map(|modules| Arc::new(read_models(ast, modules))),
         });
     }
-    finish_project(ast, selection, package, frames, read, &Cell::new(0))
+    let project = finish_project(ast, selection, package, frames, read, &Cell::new(0));
+    if let Some(checks) = checks.and_then(Option::as_mut) {
+        checks.own = model_reads(&project);
+    }
+    project
 }
 
 fn finish_project(
@@ -1661,6 +2062,16 @@ fn finish_project(
     } else {
         None
     };
+    if let Some(imports) = def_imports.as_ref().filter(|_| declares_models(ast, &read)) {
+        let written = written(&read);
+        for item in &mut read {
+            if let _Read::Input(input) = item {
+                let path = &input.entry.identity.path;
+                input.script =
+                    (imports.names).bringing_relations(ast, &written, path, input.script);
+            }
+        }
+    }
     let mut finished: HashMap<usize, (_InputOutcome, Vec<Arc<Diagnostic>>, Vec<Arc<Diagnostic>>)> =
         HashMap::new();
     let mut templates: IndexMap<PyStr, IndexMap<String, Arc<DefTemplate>>> = IndexMap::new();
@@ -1694,8 +2105,12 @@ fn finish_project(
             &failed,
             blocked,
             &constants,
-            Some(&mut own),
+            &mut own,
             &relationships,
+            def_imports
+                .as_ref()
+                .and_then(|found| found.names.models.get(&path))
+                .map_or(&[], Vec::as_slice),
             Some(&mut captured),
             Some(&mut parameter_positions),
             Some(&mut unadmitted_paths),
@@ -1828,7 +2243,118 @@ fn finish_project(
                 def_imports.as_ref(),
             );
         }
-        let normalized = normalize_project_query_names(ast, &naming_input);
+        let named = Named {
+            result: &result,
+            input: &naming_input,
+            def_imports: def_imports.as_ref(),
+            captures: &raw_capture_diagnostics,
+            parameters: &raw_parameter_positions,
+            frames,
+        };
+        return named.with_measure_plans(ast);
+    }
+    if result.compilation_mode == ProjectCompilationMode::LegacyFlat
+        && result.ok()
+        && !result.parsed_inputs.is_empty()
+    {
+        return _resolve_legacy_flat_query_names(ast, &result);
+    }
+    result
+}
+
+/// An explicit-module project whose modules parsed, before the names of its queries are normalized.
+struct Named<'a> {
+    result: &'a Arc<ProjectParseCheckResult>,
+    input: &'a Arc<ProjectParseCheckResult>,
+    def_imports: Option<&'a _DefImports>,
+    captures: &'a [Arc<Diagnostic>],
+    parameters: &'a [Arc<Diagnostic>],
+    frames: u32,
+}
+
+impl Named<'_> {
+    /// The project whose queries are one SELECT each, or several where a measure needs them
+    /// (`measure_plans`): whether one does is known once the queries have types.
+    fn with_measure_plans(&self, ast: &mut Ast) -> Arc<ProjectParseCheckResult> {
+        let mut plans = MeasurePlans::default();
+        let whole = self.normalized(ast, &plans);
+        let queries = |project: &ProjectParseCheckResult| {
+            let mut inputs = project.parsed_inputs.iter();
+            inputs.any(|input| {
+                let mut queries = input.model_reads.queries.iter();
+                queries.any(|query| query.joined && !query.measures.is_empty())
+            })
+        };
+        let mut project = Arc::clone(&whole);
+        while project.ok() && queries(&project) {
+            let mut completed = None;
+            let (found, ok, related, ..) =
+                _check_project_semantics_with_facts(ast, &project, None, Some(&mut completed));
+            let next = match &completed {
+                Some(completed) if !_has_errors(&found) => next_plans(ast, completed, &plans),
+                _ => Ok(None),
+            };
+            let reported = match (&plans.reported, &completed) {
+                (Some(reported), _) => Vec::clone(reported),
+                (None, Some(completed)) => completed.diagnostics.clone(),
+                (None, None) => Vec::new(),
+            };
+            let refusals = match next {
+                Ok(None) => {
+                    let pass = (found, ok, related, completed);
+                    LAST_PASS.set(Some((Arc::downgrade(&project), pass)));
+                    break;
+                }
+                Ok(Some(next)) => {
+                    plans = next;
+                    project = self.normalized(ast, &plans);
+                    if project.ok() {
+                        continue;
+                    }
+                    let mut refusals = project.diagnostics.clone();
+                    refusals.retain(|item| !whole.diagnostics.contains(item));
+                    refusals
+                }
+                Err(refusals) => refusals,
+            };
+            return self.without_plan(ast, reported, refusals);
+        }
+        project
+    }
+
+    /// The project with each query as one SELECT, which reports the `refusals` of its plans beside what
+    /// it `reported`: its models have rows, so that an error of theirs is told too.
+    fn without_plan(
+        &self,
+        ast: &mut Ast,
+        mut reported: Vec<Arc<Diagnostic>>,
+        refusals: Vec<Arc<Diagnostic>>,
+    ) -> Arc<ProjectParseCheckResult> {
+        reported.extend(refusals);
+        reported.sort_by_key(|item| {
+            let own = |input: &Arc<ProjectInput>| item.location.path.as_ref() == Some(&input.path);
+            let module = self.result.inputs.iter().position(own);
+            (module, item.location.line, item.location.column)
+        });
+        let plans = MeasurePlans {
+            reported: Some(Arc::new(reported)),
+            ..MeasurePlans::default()
+        };
+        self.normalized(ast, &plans)
+    }
+
+    /// The project with the names of its queries resolved, whose measures are read by `plans`.
+    fn normalized(&self, ast: &mut Ast, plans: &MeasurePlans) -> Arc<ProjectParseCheckResult> {
+        let Self {
+            result,
+            input: naming_input,
+            def_imports,
+            frames,
+            ..
+        } = *self;
+        let mut raw_capture_diagnostics = self.captures.to_vec();
+        let raw_parameter_positions = self.parameters;
+        let normalized = normalize_project_query_names(ast, naming_input, plans);
         let positions: HashMap<&PyStr, usize> = result
             .inputs
             .iter()
@@ -1886,16 +2412,32 @@ fn finish_project(
             return _with_module_diagnostics(
                 ast,
                 &normalized,
-                &naming_input,
+                naming_input,
                 &admitted,
-                def_imports.as_ref(),
+                def_imports,
             );
+        }
+        // Where every name resolves, what an alias alone made of a capture is no error.
+        let unresolved = |item: &Arc<Diagnostic>| {
+            matches!(item.code.as_str(), "PIE-S2301" | "PIE-S2330" | "PIE-S2604")
+        };
+        if !normalized.diagnostics.iter().any(unresolved) {
+            let mut captures: Vec<Arc<Diagnostic>> = Vec::new();
+            for source in &normalized.parsed_inputs {
+                captures.extend(
+                    capture_diagnostics(ast, source.script, frames)
+                        .expect("the first capture pass admitted this script")
+                        .iter()
+                        .map(|item| _with_project_relative_path(item, &source.path)),
+                );
+            }
+            raw_capture_diagnostics.retain(|item| captures.contains(item));
         }
         let mut deferred_order: Vec<Arc<Diagnostic>> = normalized
             .diagnostics
             .iter()
             .chain(&raw_capture_diagnostics)
-            .chain(&raw_parameter_positions)
+            .chain(raw_parameter_positions)
             .cloned()
             .collect();
         deferred_order.sort_by(|left, right| {
@@ -1912,21 +2454,8 @@ fn finish_project(
             };
             key(left).cmp(&key(right))
         });
-        return _with_module_diagnostics(
-            ast,
-            &normalized,
-            &naming_input,
-            &deferred_order,
-            def_imports.as_ref(),
-        );
+        _with_module_diagnostics(ast, &normalized, naming_input, &deferred_order, def_imports)
     }
-    if result.compilation_mode == ProjectCompilationMode::LegacyFlat
-        && result.ok()
-        && !result.parsed_inputs.is_empty()
-    {
-        return _resolve_legacy_flat_query_names(ast, &result);
-    }
-    result
 }
 
 /// Native only: a schema-4 root whose package tree the front half refused: its errors, nothing
@@ -1987,27 +2516,32 @@ fn _package_selection(
             })
         })
         .collect();
-    let selection = snapshot_selection(
+    let selection = entry_selection(
         config_result.root.clone(),
         config_result.config_path.clone(),
         pinned_root,
-        &kept,
+        entries_of(&kept),
     )
     .unwrap_or_else(|error| panic!("{error}"));
     (selection, kept)
 }
 
-/// The explicit-module selection whose entries are those of `snapshots`.
-fn snapshot_selection(
+fn entries_of(
+    snapshots: &[Arc<ProjectTrustedSourceSnapshot>],
+) -> Vec<Arc<ProjectSelectedInputEntry>> {
+    snapshots
+        .iter()
+        .map(|snapshot| Arc::clone(&snapshot.selected_input))
+        .collect()
+}
+
+/// The explicit-module selection of `entries`.
+fn entry_selection(
     root: Option<Arc<ProjectRoot>>,
     config_path: Option<Arc<ProjectConfigPath>>,
     pinned_root: Arc<ProjectPinnedRoot>,
-    snapshots: &[Arc<ProjectTrustedSourceSnapshot>],
+    entries: Vec<Arc<ProjectSelectedInputEntry>>,
 ) -> Result<Arc<ProjectDiscoveryResult>, pyvalue::PyError> {
-    let entries: Vec<Arc<ProjectSelectedInputEntry>> = snapshots
-        .iter()
-        .map(|snapshot| Arc::clone(&snapshot.selected_input))
-        .collect();
     let inputs: Vec<Arc<ProjectInput>> = entries
         .iter()
         .map(|entry| Arc::clone(&entry.project_input))
@@ -2183,6 +2717,7 @@ fn _callable_kind(kind: ModuleDeclarationKind) -> bool {
         ModuleDeclarationKind::Def
             | ModuleDeclarationKind::Relationship
             | ModuleDeclarationKind::Constant
+            | ModuleDeclarationKind::Model
     )
 }
 
@@ -2194,8 +2729,8 @@ pub struct _DefImports {
     /// The constants each module imports: the local name, the import item, and the module and
     /// name of the declaration.
     pub constants: IndexMap<PyStr, Vec<(String, Id<ImportItem>, PyStr, String)>>,
-    /// The types and relations each module imports, by namespace and local name.
-    pub declared: IndexMap<PyStr, IndexMap<(ProjectSymbolNamespace, String), Declaration>>,
+    /// The types, relations and models each module imports.
+    pub names: ImportedNames,
     pub blocked: BTreeSet<PyStr>,
     pub facts: Arc<ProjectModuleDiagnosticSet>,
     pub diagnostics: Vec<Arc<Diagnostic>>,
@@ -2224,7 +2759,9 @@ pub fn _def_imports(
             .iter()
             .any(|item| !item.gate.is_empty() || !item.existence_diagnostics.is_empty())
         || !inputs.iter().any(|item| {
-            _callable_items(ast, item.script) || !ast.get(item.script).constants.is_empty()
+            _callable_items(ast, item.script)
+                || !ast.get(item.script).constants.is_empty()
+                || !ast.get(item.ast).models.is_empty()
         })
     {
         return None;
@@ -2232,9 +2769,18 @@ pub fn _def_imports(
     let parsed: Vec<Arc<ProjectParsedInput>> = inputs
         .iter()
         .map(|item| {
+            let models = &ast.get(item.ast).models;
+            let script = if models.is_empty() {
+                item.script
+            } else {
+                let models = models.clone();
+                let mut copy = ast.get(item.script).clone();
+                copy.models = models;
+                ast.push(copy)
+            };
             Arc::new(_parsed_input(
                 item.entry.identity.path.clone(),
-                item.script,
+                script,
                 true,
             ))
         })
@@ -2277,12 +2823,16 @@ pub fn _def_imports(
             .environments
             .iter()
             .flat_map(|environment| &environment.issues)
-            .any(|issue| _callable_kind(ast.get(issue.request.source_item).declaration_kind));
+            .any(|issue| {
+                _callable_kind(ast.get(issue.request.source_item).declaration_kind)
+                    // Once the model brings its relation, the item would name that.
+                    || (issue.target_entries.iter())
+                        .any(|entry| entry.declaration_kind == ProjectSymbolKind::Model)
+            });
     let mut bound: IndexMap<PyStr, IndexMap<String, (PyStr, String)>> = IndexMap::new();
     let mut relationships: IndexMap<PyStr, Vec<(String, PyStr, String)>> = IndexMap::new();
     let mut constants: IndexMap<PyStr, Vec<(String, Id<ImportItem>, PyStr, String)>> =
         IndexMap::new();
-    let mut declared: IndexMap<PyStr, IndexMap<_, Declaration>> = IndexMap::new();
     let mut blocked: BTreeSet<PyStr> = BTreeSet::new();
     let mut found: Vec<Arc<Diagnostic>> = Vec::new();
     for environment in &bindings.environments {
@@ -2294,14 +2844,6 @@ pub fn _def_imports(
             let local = &binding.identity.local_binding_name;
             let target = &binding.target_identity;
             if !_callable_kind(kind) {
-                declared.entry(path.clone()).or_default().insert(
-                    (target.namespace, local.clone()),
-                    (
-                        target.module_path.clone(),
-                        target.namespace,
-                        target.declared_name.clone(),
-                    ),
-                );
                 continue;
             }
             if let Some(cycle) = cycle_of.get(path)
@@ -2319,6 +2861,8 @@ pub fn _def_imports(
                     target.module_path.clone(),
                     target.declared_name.clone(),
                 ));
+            } else if kind == ModuleDeclarationKind::Model {
+                // It has the name of its relation, which any name may be ([`ImportedNames`]).
             } else if reserved_import_name(local) {
                 found.push(_span_diagnostic(
                     "PIE-S2398",
@@ -2345,11 +2889,13 @@ pub fn _def_imports(
         }
     }
     let stop = stop || !found.is_empty();
+    let written = written(read);
+    let names = ImportedNames::new(ast, &bindings, &written);
     Some(_DefImports {
         bound,
         relationships,
         constants,
-        declared,
+        names,
         blocked,
         facts,
         diagnostics: found,
@@ -2367,11 +2913,18 @@ pub fn _parsed_input(path: PyStr, script: Id<Script>, callable_view: bool) -> Pr
         exported_defs: Vec::new(),
         exported_relationships: Vec::new(),
         constants: Vec::new(),
+        models: Vec::new(),
         imported_relationships: Vec::new(),
+        imported_models: Vec::new(),
+        model_reads: Arc::default(),
         imported_nodes: BTreeSet::new(),
+        def_calls: BTreeSet::new(),
+        def_bodies: Vec::new(),
+        rule_texts: BTreeSet::new(),
         existence_generators: Vec::new(),
         existence_values: Vec::new(),
         authored_script: None,
+        written: script,
         callable_view,
     }
 }
@@ -2572,6 +3125,8 @@ pub fn _span_diagnostic(code: &str, message: &str, span: &Span, path: &PyStr) ->
             end_column: Some(span.end_column.into()),
         }),
         suggestion: None,
+        fixes: Vec::new(),
+        related: Vec::new(),
     })
 }
 
@@ -2810,7 +3365,8 @@ pub fn _parse_selected_input(
                 &IndexMap::new(),
                 false,
                 &ImportedConstants::default(),
-                None,
+                &mut IndexMap::new(),
+                &[],
                 &[],
                 capture_diagnostics_out,
                 parameter_positions_out,
@@ -2862,7 +3418,7 @@ fn read_input(
     selected_input: &Arc<ProjectSelectedInputEntry>,
     source: _InputSource,
     explicit_modules: bool,
-    changes: Option<&mut EditorChanges>,
+    editor: Option<&mut Vec<EditorModule>>,
     chain_expressions_left: &mut usize,
 ) -> _Read {
     let path = &selected_input.identity.path;
@@ -2927,16 +3483,14 @@ fn read_input(
             diagnostics,
         ));
     };
-    if let Some(changes) = changes {
-        let mut found = EditorFacts::changes(&parse_result.changes, Some(path));
-        found
-            .declarations
-            .extend(EditorFacts::checks(&parse_result.nodes, parsed, Some(path)).declarations);
-        if !found.declarations.is_empty() {
-            changes.push((path.clone(), found));
-        }
-    }
     let parsed = parsed.rebased(ast.append(parse_result.nodes));
+    if let Some(editor) = editor {
+        editor.push(EditorModule {
+            path: path.clone(),
+            script: parsed,
+            changes: parse_result.changes,
+        });
+    }
     admit_input(
         ast,
         selected_input,
@@ -2957,8 +3511,13 @@ pub(super) fn admit_input(
     script: Id<Script>,
     explicit_modules: bool,
 ) -> _Read {
-    // A check block is read apart, as the queries that hold it ([`CheckInputs`]).
+    // A check block and a model are read apart, as the queries that hold them ([`CheckInputs`]).
     let script = without_checks(ast, script);
+    let script = if explicit_modules {
+        without_models(ast, script)
+    } else {
+        script
+    };
     // A SELECT item's `any(... for o in group)` is the test of a group.
     let mut script = group_any_calls(ast, script);
     let (mut existence_generators, mut existence_diagnostics, mut any_trace) =
@@ -3008,8 +3567,9 @@ pub fn _finish_selected_input(
     failed: &IndexMap<String, Id<FunctionDef>>,
     blocked: bool,
     constants: &ImportedConstants,
-    templates_out: Option<&mut IndexMap<String, Arc<DefTemplate>>>,
+    templates_out: &mut IndexMap<String, Arc<DefTemplate>>,
     imported_relationships: &[(String, PyStr, String)],
+    imported_models: &[ModelImport],
     capture_diagnostics_out: Option<&mut Vec<Arc<Diagnostic>>>,
     parameter_positions_out: Option<&mut Vec<Arc<Diagnostic>>>,
     unadmitted_paths_out: Option<&mut BTreeSet<PyStr>>,
@@ -3028,6 +3588,7 @@ pub fn _finish_selected_input(
     let mut admitted = any_trace.is_some() && gate.is_empty() && existence_diagnostics.is_empty();
     // Each constant read is its literal from here on, as if written there.
     let declaring = with_imported_constants(ast, script, constants);
+    let mut models = ast.get(read.ast).models.clone();
     // While one has no value, only the constants' own errors and earlier ones are reported.
     let mut unread = constants.blocked || !ast.get(declaring).constants.is_empty();
     if admitted && unread {
@@ -3073,14 +3634,28 @@ pub fn _finish_selected_input(
             Some(&mut |ast: &Ast, before, after| trace.record(ast, before, after)),
             imported,
             &IndexMap::new(),
-            templates_out,
+            Some(templates_out),
             expanded,
         );
         imported_spans = imported_nodes(&scope).into_iter().collect();
         drop(open);
+        script = argument_lets(ast, script);
         existence_generators =
             rebind_existence_generators(ast, before_inlining, script, &existence_generators);
         inlined = name_uncallable_calls(ast, &found, false, &[read.ast]);
+        if inlined.is_empty() {
+            models = model_texts(ast, &models, declaring, &mut |ast, texts| {
+                let texts = group_any_calls(ast, texts);
+                let texts = substitute_constants(ast, texts, None);
+                let texts = normalize_group_generators(ast, texts);
+                let scope = builtin_shadows(ast, &[], [], &[read.ast]);
+                let _open = scope.enter();
+                let none = IndexMap::new();
+                let (inlined, found) =
+                    inline_functions(ast, &scope, texts, None, imported, &none, None, expanded);
+                if found.is_empty() { inlined } else { texts }
+            });
+        }
     }
     if let Some(trace) = &any_trace {
         existence_values = collect_any_values(ast, script, trace);
@@ -3145,7 +3720,7 @@ pub fn _finish_selected_input(
         .cloned()
         .chain(rebased_admission)
         .collect();
-    let scalar_callables = ast
+    let scalar_callables: Vec<Id<FunctionDef>> = ast
         .get(read.ast)
         .definitions
         .iter()
@@ -3154,6 +3729,15 @@ pub fn _finish_selected_input(
             _ => None,
         })
         .collect();
+    let def_calls = {
+        let callables = (scalar_callables.iter())
+            .map(|id| ast.get(*id).name.as_str())
+            .chain(imported.keys().map(String::as_str))
+            .collect();
+        pietto_semantic::semantic::habit_warnings::def_calls(ast, read.ast, &callables)
+    };
+    let def_bodies =
+        pietto_semantic::semantic::habit_warnings::def_bodies(ast, read.ast, templates_out);
     let parsed = ProjectParsedInput {
         script: _without_callable_items(ast, script),
         existence_generators,
@@ -3168,8 +3752,19 @@ pub fn _finish_selected_input(
                 .map(|item| (*item, exported.contains(&ast.get(*item).name)))
                 .collect()
         },
+        models: {
+            let exported = _exported(ast, read.ast, ModuleDeclarationKind::Model);
+            (models.into_iter())
+                .map(|item| (item, exported.contains(&ast.get(item).name)))
+                .collect()
+        },
         imported_relationships: imported_relationships.to_vec(),
+        imported_models: imported_models.to_vec(),
         imported_nodes: imported_spans,
+        def_calls,
+        def_bodies,
+        rule_texts: rule_texts(ast, read.ast),
+        written: read.ast,
         .._parsed_input(path.clone(), script, false)
     };
     parsed
@@ -3209,6 +3804,8 @@ pub fn _overlay_source(
                 end_column: None,
             }),
             suggestion: None,
+            fixes: Vec::new(),
+            related: Vec::new(),
         }));
     }
     ProjectOverlaySourceOrDiagnostic::ProjectOverlaySource(Arc::new(ProjectOverlaySource {

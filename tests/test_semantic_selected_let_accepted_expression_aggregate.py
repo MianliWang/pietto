@@ -49,7 +49,7 @@ def test_selected_let_is_direct_aliased_call_with_table_query_wrapper_parity(
     )
 
     assert _columns(tmp_path, relations) == _grouped(
-        grouped, ("total", "Int", "nullable")
+        grouped, ("total", "Int", "non_null")
     )
 
 
@@ -68,12 +68,12 @@ def test_exact_current_inline_expression_matrix_has_canonical_results(
         ("count_bool = count(active and True)", "Int", "non_null"),
         ("count_literal = count(amount + 1)", "Int", "non_null"),
         ("distinct_text = count_distinct(lower(trim(status)))", "Int", "non_null"),
-        ("sum_int = sum(amount + tax)", "Int", "nullable"),
-        ("sum_unary = sum(-amount)", "Int", "nullable"),
-        ("sum_literal = sum(amount + 1)", "Int", "nullable"),
+        ("sum_int = sum(amount + tax)", "Int", "non_null"),
+        ("sum_unary = sum(-amount)", "Int", "non_null"),
+        ("sum_literal = sum(amount + 1)", "Int", "non_null"),
         ("avg_float = avg(score * weight)", "Float", "nullable"),
         ("avg_literal = avg(score + 1.5)", "Float", "nullable"),
-        ("sum_decimal = sum(price + fee)", "Decimal", "nullable"),
+        ("sum_decimal = sum(price + fee)", "Decimal", "non_null"),
         ("avg_decimal = avg(price - fee)", "Decimal", "nullable"),
     )
     relations = _relation_body(
@@ -115,8 +115,8 @@ def test_concrete_direct_qualified_chained_and_computed_row_let_matrix(
         ("count_active = count(active_value)", "Int", "non_null"),
         ("distinct_normalized = count_distinct(normalized)", "Int", "non_null"),
         ("distinct_chained = count_distinct(normalized_again)", "Int", "non_null"),
-        ("sum_gross = sum(gross)", "Int", "nullable"),
-        ("sum_chained = sum(net)", "Int", "nullable"),
+        ("sum_gross = sum(gross)", "Int", "non_null"),
+        ("sum_chained = sum(net)", "Int", "non_null"),
         ("avg_weighted = avg(weighted)", "Float", "nullable"),
     )
     relations = _relation_body(
@@ -142,7 +142,7 @@ def test_concrete_direct_qualified_chained_and_computed_row_let_matrix(
             "    let gross = amount + tax\n"
             "    select:\n"
             "        exported = gross\n",
-            [("exported", "Int", "unknown")],
+            [("exported", "Int", "nullable")],
         ),
         (
             "query candidate:\n"
@@ -174,7 +174,7 @@ def test_concrete_direct_qualified_chained_and_computed_row_let_matrix(
             "    let gross = amount + tax\n"
             "    select:\n"
             "        total = sum(gross) + amount\n",
-            [("PIE-S2310", 23)],
+            [("PIE-S2318", 23)],
         ),
     ),
 )
@@ -199,7 +199,7 @@ def test_selected_let_direct_call_boundary_rejects_ordinary_hidden_qualified_ali
         ("min(amount % tax)", "PIE-S2315"),
         ("max(abs(score))", "PIE-S2315"),
         ("sum(avg(amount))", "PIE-S2311"),
-        ("sum(amount) + amount", "PIE-S2310"),
+        ("sum(amount) + amount", "PIE-S2318"),
     ),
 )
 def test_unsupported_inline_literal_division_comparison_call_extrema_nested_and_composed_forms_are_rejected(
@@ -336,8 +336,8 @@ def test_expression_and_row_let_aggregate_relations_are_concrete_private_and_per
         (relation["kind"], relation["name"], _fields(relation))
         for relation in explained.json["relations"]
     ] == [
-        ("query", "aggregate_expression", [("total", "Int", "nullable")]),
-        ("table", "grouped_row_let", [REGION, ("total", "Int", "nullable")]),
+        ("query", "aggregate_expression", [("total", "Int", "non_null")]),
+        ("table", "grouped_row_let", [REGION, ("total", "Int", "non_null")]),
     ]
     assert checked.code == 0
     for name in (

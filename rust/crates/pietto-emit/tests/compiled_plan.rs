@@ -371,7 +371,8 @@ fn lines(plan: &CompiledSQLPlan) -> Vec<String> {
 fn cell(record: &Value) -> Vec<String> {
     let port = CompletionPortImpl;
     let raw = text(get(record, "payload").expect("payload"));
-    let (description, _) = decode(raw.as_bytes()).expect("golden payload decodes");
+    let (description, _) =
+        decode(crate::recorded_orders::placed(&raw).as_bytes()).expect("golden payload decodes");
     let root = CompiledProjectInput::new(Arc::new(description), Arc::new(Accepted)).expect("root");
     let completed = match derive_compiled_semantics(&port, &root, &[], None) {
         Ok(completed) => completed,

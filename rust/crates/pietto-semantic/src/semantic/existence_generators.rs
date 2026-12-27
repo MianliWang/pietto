@@ -2,22 +2,24 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use indexmap::IndexMap;
 use pietto_ast::ast_nodes::{
     AnyExpr, Ast, AuthoredJoinKind, Definition, Expr, Id, JoinClause, JoinFilterClause,
     JoinOnClause, LiteralExpr, LiteralValue, NameOrDotted, Node, NodeId, NodeKind, QualifyClause,
-    Script,
+    Script, Span,
 };
 use pietto_diag::errors::{Diagnostic, Severity};
 
 use crate::_generated_names::generated_name;
 use crate::py::{JoinFilterClauseOrWhereClause, TableDefOrQueryDef};
+use crate::semantic::generators::arguments_with_any;
 use crate::semantic::inline_functions::{
-    _child_names, _children, _rebuild, _tree_nodes, OccurrenceObserver,
+    _children, _rebuild, _tree_nodes, OccurrenceObserver, is_callee,
 };
+use crate::semantic::member_reads::is_path_join;
 
 /// py: `semantic/existence_generators.py:18` — one authored generator and its exact current hidden input occurrence.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -58,6 +60,14 @@ fn joins_of(ast: &Ast, owner: TableDefOrQueryDef) -> &[Id<JoinClause>] {
     }
 }
 
+/// How many of the first `prefix` JOINs of `owner` are those of paths of models, which the reads of
+/// members add behind the ones that the author wrote.
+fn path_joins(ast: &Ast, owner: TableDefOrQueryDef, prefix: i64) -> i64 {
+    let joins = joins_of(ast, owner).iter();
+    let before = joins.take(usize::try_from(prefix).unwrap_or(0));
+    int(before.filter(|join| is_path_join(ast, **join)).count())
+}
+
 /// py: `semantic/existence_generators.py:42` — every `any(...)` of each relation's
 /// value contexts, in source order, with the scope it is read in.
 pub fn _any_inventory(ast: &Ast, script: Id<Script>) -> Vec<AnyOccurrence> {
@@ -89,6 +99,12 @@ pub fn _any_inventory(ast: &Ast, script: Id<Script>) -> Vec<AnyOccurrence> {
                 }
                 for &item in &node.select_items {
                     contexts.push((item.raw(), ast.get(item).expression, all));
+                }
+                let having = node.satisfying_clause.map(|clause| clause.raw());
+                let order_by = node.order_by_clause.map(|clause| clause.raw());
+                for clause in having.into_iter().chain(order_by) {
+                    let arguments = arguments_with_any(ast, vec![clause], false);
+                    contexts.extend(arguments.into_iter().map(|item| (clause, item, all)));
                 }
                 if let Some(clause) = node.let_clause {
                     for &item in &ast.get(clause).bindings {
@@ -129,7 +145,7 @@ pub fn _any_inventory(ast: &Ast, script: Id<Script>) -> Vec<AnyOccurrence> {
 pub type AnyOrigin = (Id<AnyExpr>, Id<AnyExpr>, TableDefOrQueryDef, NodeId, i64);
 
 /// py: `semantic/existence_generators.py:92` — the authored identity of each current `any(...)`.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct AnyValueTrace {
     /// `id(current) -> (current, authored, authored owner, authored context, authored JOIN count)`.
     pub _origins: IndexMap<NodeId, AnyOrigin>,
@@ -189,7 +205,8 @@ impl AnyValueTrace {
                         used.authored_expression,
                         used.authored_owner,
                         used.authored_context,
-                        used.authored_join_count,
+                        used.authored_join_count
+                            - path_joins(ast, used.owner, used.join_prefix_count),
                     ),
                 );
             }
@@ -200,6 +217,15 @@ impl AnyValueTrace {
             );
         }
         Self { _origins: origins }
+    }
+
+    /// The `any(...)` that the source writes for each one below `root`.
+    #[must_use]
+    pub fn authored(&self, ast: &Ast, root: NodeId) -> HashMap<NodeId, Id<AnyExpr>> {
+        let nodes = _tree_nodes(ast, root).into_iter();
+        nodes
+            .filter_map(|node| Some((node, self._origins.get(&node)?.1)))
+            .collect()
     }
 
     /// py: line 140 — an `any(...)` rebuilt as `after` keeps the authored identity of `before`.
@@ -237,7 +263,8 @@ pub fn collect_any_values(
                 authored_expression: authored,
                 authored_owner,
                 authored_context,
-                authored_join_count: authored_prefix,
+                // A path is a JOIN that the author did not write out.
+                authored_join_count: authored_prefix + path_joins(ast, owner, prefix),
                 expression,
                 owner,
                 context,
@@ -287,6 +314,12 @@ pub fn any_binders(ast: &Ast, uses: &[Arc<AnyUseInfo>]) -> IndexMap<String, Stri
         .collect()
 }
 
+/// The name to show for a JOIN input, including a candidate for a bare field.
+#[must_use]
+pub fn written_binding<'a>(name: &'a str, binders: &'a IndexMap<String, String>) -> &'a str {
+    binders.get(name).map_or(name, String::as_str)
+}
+
 /// py: `semantic/existence_generators.py:199` — `node` as written: a read of a
 /// hidden JOIN's generated binding names the binder of its `any`.
 pub fn written_read(ast: &Ast, node: NameOrDotted, binders: &IndexMap<String, String>) -> String {
@@ -294,7 +327,7 @@ pub fn written_read(ast: &Ast, node: NameOrDotted, binders: &IndexMap<String, St
         NameOrDotted::NameExpr(id) => vec![ast.get(id).name.as_str()],
         NameOrDotted::DottedNameExpr(id) => ast.get(id).parts.iter().map(String::as_str).collect(),
     };
-    let head = binders.get(parts[0]).map_or(parts[0], String::as_str);
+    let head = written_binding(parts[0], binders);
     std::iter::once(head)
         .chain(parts[1..].iter().copied())
         .collect::<Vec<_>>()
@@ -443,6 +476,62 @@ fn casefold(name: &str) -> String {
         .to_owned()
 }
 
+/// The `any(...)` that `condition` is, and whether it is negated.
+pub(crate) fn existence_test(ast: &Ast, condition: Expr) -> Option<(bool, Id<AnyExpr>)> {
+    let (negative, test) = match condition {
+        Expr::UnaryExpr(id) if ast.get(id).operator == "not" => (true, ast.get(id).operand),
+        _ => (false, condition),
+    };
+    match test {
+        Expr::AnyExpr(any) => Some((negative, any)),
+        _ => None,
+    }
+}
+
+/// The SEMI JOIN, or ANTI JOIN where the test is `negative`, that keeps the rows that `any`
+/// keeps. Its input is `binding`, which `predicate` reads.
+pub(crate) fn existence_join(
+    ast: &mut Ast,
+    any: Id<AnyExpr>,
+    negative: bool,
+    binding: String,
+    predicate: Expr,
+    span: Span,
+) -> Id<JoinClause> {
+    let written = any.raw();
+    let any = ast.get(any).clone();
+    let on_span = crate::py::span(ast, any.predicate.raw()).clone();
+    let on_clause = push_checked(
+        ast,
+        JoinOnClause {
+            expression: predicate,
+            span: on_span,
+        },
+    );
+    let join = push_checked(
+        ast,
+        JoinClause {
+            kind: if negative {
+                AuthoredJoinKind::Anti
+            } else {
+                AuthoredJoinKind::Semi
+            },
+            target_relation_name: any.relation_name,
+            target_binding_name: binding,
+            source_binding_name: None,
+            traversal_steps: vec![],
+            on_clause: Some(on_clause),
+            target_binding_span: Some(any.binding_span),
+            uses_named_input: true,
+            asof: false,
+            span,
+        },
+    );
+    // A window split can move this JOIN into a private relation outside the owner's inventory.
+    ast.note_written(join.raw(), written);
+    join
+}
+
 /// py: `semantic/existence_generators.py:231` — lower inter-JOIN existential
 /// filters while preserving scalar values. With `group_hint`, an unsupported
 /// `any(... for o in group)` that names no relation suggests selecting the
@@ -502,13 +591,7 @@ pub fn normalize_existence_generators(
                 }
                 for condition in _conjuncts(ast, ast.get(clause).expression) {
                     // append_filter
-                    let (negative, expression) = match condition {
-                        Expr::UnaryExpr(id) if ast.get(id).operator == "not" => {
-                            (true, ast.get(id).operand)
-                        }
-                        _ => (false, condition),
-                    };
-                    let Expr::AnyExpr(expression) = expression else {
+                    let Some((negative, expression)) = existence_test(ast, condition) else {
                         diagnostics.push(_unsupported(ast, condition));
                         continue;
                     };
@@ -520,23 +603,22 @@ pub fn normalize_existence_generators(
                     .expect("an endless candidate list");
                     let any = ast.get(expression).clone();
                     let written = any.binding_name.clone();
-                    let mut rename = |ast: &mut Ast, _before: NodeId, after: NodeId| -> NodeId {
-                        if let Some(name) = ast.cast::<pietto_ast::ast_nodes::NameExpr>(after)
-                            && ast.get(name).name == written
-                        {
-                            let mut node = ast.get(name).clone();
-                            node.name = binding.clone();
-                            return push_checked(ast, node).raw();
-                        }
-                        if let Some(dotted) =
-                            ast.cast::<pietto_ast::ast_nodes::DottedNameExpr>(after)
-                            && ast.get(dotted).parts[0] == written
-                        {
-                            let mut node = ast.get(dotted).clone();
-                            node.parts[0] = binding.clone();
-                            return push_checked(ast, node).raw();
-                        }
-                        after
+                    let mut rename = |ast: &mut Ast, before: NodeId, after: NodeId| -> NodeId {
+                        let renamed = match ast.node(after) {
+                            Node::NameExpr(name) if name.name == written => {
+                                let mut node = name.clone();
+                                node.name = binding.clone();
+                                push_checked(ast, node).raw()
+                            }
+                            Node::DottedNameExpr(dotted) if dotted.parts[0] == written => {
+                                let mut node = dotted.clone();
+                                node.parts[0] = binding.clone();
+                                push_checked(ast, node).raw()
+                            }
+                            _ => return after,
+                        };
+                        ast.note_written(renamed, before);
+                        renamed
                     };
                     let predicate = _rebuild_unshadowed(
                         ast,
@@ -548,34 +630,8 @@ pub fn normalize_existence_generators(
                             .map(|o| &mut **o as &mut dyn FnMut(&Ast, NodeId, NodeId)),
                     );
                     let predicate = Expr::of(ast, predicate).expect("a rebuilt Expression");
-                    let on_span = crate::py::span(ast, any.predicate.raw()).clone();
-                    let on_clause = push_checked(
-                        ast,
-                        JoinOnClause {
-                            expression: predicate,
-                            span: on_span,
-                        },
-                    );
                     let span = crate::py::span(ast, condition.raw()).clone();
-                    let join = push_checked(
-                        ast,
-                        JoinClause {
-                            kind: if negative {
-                                AuthoredJoinKind::Anti
-                            } else {
-                                AuthoredJoinKind::Semi
-                            },
-                            target_relation_name: any.relation_name.clone(),
-                            target_binding_name: binding,
-                            source_binding_name: None,
-                            traversal_steps: vec![],
-                            on_clause: Some(on_clause),
-                            target_binding_span: Some(any.binding_span.clone()),
-                            uses_named_input: true,
-                            asof: false,
-                            span,
-                        },
-                    );
+                    let join = existence_join(ast, expression, negative, binding, predicate, span);
                     joins.push(join);
                     own.push(AnyUseInfo {
                         expression,
@@ -696,19 +752,35 @@ pub fn rebind_existence_generators(
     let mapping: IndexMap<NodeId, TableDefOrQueryDef> =
         old.iter().map(|l| l.raw()).zip(new).collect();
     uses.iter()
-        .map(|used| {
-            let owner = mapping[&used.owner.raw()];
-            let (now, then) = (joins_of(ast, owner), joins_of(ast, used.owner));
-            assert_eq!(now.len(), then.len());
-            let index = usize::try_from(used.input_ordinal - 1).expect("a JOIN ordinal");
-            assert_eq!(then[index], used.clause);
-            Arc::new(AnyUseInfo {
-                owner,
-                clause: now[index],
-                ..(**used).clone()
-            })
-        })
+        .map(|used| rebound_use(ast, used, mapping[&used.owner.raw()]))
         .collect()
+}
+
+/// `used` in `owner`, which a transform made of the owner that it has: one that keeps every JOIN, or
+/// adds the JOINs of the paths that a query reads (`member_reads`) before some of them.
+///
+/// # Panics
+/// When the JOINs of the two do not pair up.
+#[must_use]
+pub fn rebound_use(ast: &Ast, used: &AnyUseInfo, owner: TableDefOrQueryDef) -> Arc<AnyUseInfo> {
+    let (now, then) = (joins_of(ast, owner), joins_of(ast, used.owner));
+    let index = usize::try_from(used.input_ordinal - 1).expect("a JOIN ordinal");
+    assert_eq!(then[index], used.clause);
+    let row = &ast.get(used.clause).target_binding_name;
+    let moved = if now.len() == then.len() {
+        0
+    } else {
+        let place = now
+            .iter()
+            .position(|join| ast.get(*join).target_binding_name == *row);
+        place.expect("a JOIN of its row") - index
+    };
+    Arc::new(AnyUseInfo {
+        owner,
+        clause: now[index + moved],
+        input_ordinal: used.input_ordinal + int(moved),
+        ..used.clone()
+    })
 }
 
 /// py: `semantic/existence_generators.py:436` — `_rebuild` that leaves alone
@@ -743,13 +815,13 @@ pub fn _rebuild_unshadowed(
         let rebuilt = if rebuilt_children == children {
             value
         } else {
-            let names = _child_names(ast, value);
+            let kind = ast.kind(value);
             let mut next = rebuilt_children.into_iter();
             ast.replace_children(value, &mut |field, old| {
-                if names.contains(&field) {
-                    next.next().expect("one rebuilt child per child")
-                } else {
+                if is_callee(kind, field) {
                     old
+                } else {
+                    next.next().expect("one rebuilt child per child")
                 }
             })
             .unwrap_or_else(|error| panic!("replace() raised: {error}"))

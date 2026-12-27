@@ -13,6 +13,7 @@
 //! Outer JOINs and antijoins fill the table above themselves, but MySQL makes an inner JOIN of
 //! an outer one where a later condition drops the rows that it fills with NULL. Then the earlier
 //! of the outer JOIN and the table is kept apart from the other.
+// server fault: lateral-rows-of-another-row, duplicates-over-a-lateral-table
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 

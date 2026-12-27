@@ -1,0 +1,13 @@
+from "binding.pietto" import source customer, source orders, source lineitem, source supplier, source nation, source region
+
+query t05:
+    from lineitem
+    inner join orders on l_orderkey == o_orderkey
+    inner join customer on o_custkey == c_custkey
+    inner join supplier on l_suppkey == s_suppkey and c_nationkey == s_nationkey
+    inner join nation on s_nationkey == n_nationkey
+    inner join region on n_regionkey == r_regionkey
+    where r_name == "ASIA" and "1994-01-01" <= o_orderdate < "1995-01-01"
+    group by n_name
+    select n_name, revenue = sum(l_extendedprice * (1 - l_discount))
+    order by revenue desc

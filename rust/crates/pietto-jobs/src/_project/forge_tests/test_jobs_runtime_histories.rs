@@ -1,4 +1,4 @@
-//! `tests/test_jobs_runtime_histories.py`: S17 process histories over a v7 workspace (one
+//! `tests/test_jobs_runtime_histories.py`: S17 process histories over a v8 workspace (one
 //! coordinator per workspace across processes, a reader and a collector in two processes,
 //! SIGKILL at each collection step, a coordinator's death, an inherited lease descriptor, a live
 //! publisher's stage against a concurrent collector). Children are this test binary run again
@@ -26,7 +26,7 @@ use crate::_project::project_job_workspace as w;
 /// The database name of the coordinator child's gated source.
 const GATE_DATABASE: &str = "pietto_forge_gate";
 
-/// The `setup` fixture: a v7 store over the small bundle template, or None (the test returns)
+/// The `setup` fixture: a v8 store over the small bundle template, or None (the test returns)
 /// where the host's storage is not qualified.
 fn setup(tag: &str) -> Option<(forge::Store, PathBuf)> {
     let root = forge::scratch(tag);
@@ -38,7 +38,7 @@ fn setup(tag: &str) -> Option<(forge::Store, PathBuf)> {
         &root.join("workspace"),
         &forge::small().template,
         &values,
-        w::FORMAT_V7,
+        w::FORMAT_V8,
     );
     Some((store, root))
 }
@@ -73,6 +73,7 @@ fn source(database: &str) -> Arc<rt::NativeSource> {
                 ca_file: None,
             },
         )),
+        verify: pietto_exec::_project::project_execution::Verify::Trust,
         schemas: vec!["public".to_owned(), "pg_catalog".to_owned()],
         limits: ex::ExecutionLimits {
             batch_rows: 2,

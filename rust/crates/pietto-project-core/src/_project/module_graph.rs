@@ -25,7 +25,9 @@ use pietto_diag::errors::{Diagnostic, Severity, SourceLocation};
 use pyvalue::json::{self, DumpsOptions};
 use pyvalue::{PyError, PyErrorKind, PyStr};
 
-use crate::_project::model::{_classify_project_definition, ProjectParsedInput, ProjectSymbolKind};
+use crate::_project::model::{
+    _classify_project_definition, ProjectParsedInput, ProjectSymbolKind, ProjectSymbolNamespace,
+};
 use crate::_project::module_bindings::{
     _import_target_path, ProjectModuleBindingEnvironment, ProjectModuleBindingEnvironmentSet,
     ProjectModuleBindingIssue, ProjectModuleBindingIssueStatus as BindingStatus,
@@ -89,6 +91,10 @@ fn target_span(ast: &Ast, request: &ProjectModuleImportRequest) -> Span {
 fn authored_target<'a>(ast: &'a Ast, request: &ProjectModuleImportRequest) -> &'a str {
     &ast.get(request.source_statement).target
 }
+
+/// The module that holds the query of an `emit-sql --request`. No file holds it, so no message tells
+/// its author to import a name there.
+pub const REQUEST_MODULE: &str = "$request.pietto";
 
 /// Native only (PC3): how the module `importer` writes the module `exporter` as an import
 /// target, or `None` when it cannot import it; without a package compilation, the path itself.
@@ -744,8 +750,8 @@ impl ProjectModuleDiagnosticFact {
             "Module diagnostics are fail-closed errors.",
         )?;
         check(
-            self.diagnostic.suggestion.is_none(),
-            "Module diagnostics do not carry suggestions.",
+            self.diagnostic.suggestion.is_none() || self.diagnostic.code == "PIE-S2705",
+            "Only an unknown imported name carries a suggestion.",
         )?;
         check(
             self.related_locations == _ordered_locations(&self.related_locations),
@@ -1788,14 +1794,50 @@ pub fn _diagnostic_fact_from_binding_collision(
         .chain(requests.iter().map(|item| _import_binding_span(ast, item)))
         .map(|span| _location(&span, owner))
         .collect();
-    // The hint names the first def, relationship or constant item of the bindings.
+    let kind_of = |item: &ProjectModuleImportRequest| ast.get(item.source_item).declaration_kind;
+    let model = (requests.iter()).find(|item| kind_of(item) == ModuleDeclarationKind::Model);
+    let relation = (requests.iter()).find(|item| {
+        matches!(
+            kind_of(item),
+            ModuleDeclarationKind::Source
+                | ModuleDeclarationKind::Table
+                | ModuleDeclarationKind::Query
+        )
+    });
+    // The models and the relations that the module declares under the name.
+    let (models, relations): (Vec<_>, Vec<_>) = (issues.iter())
+        .flat_map(|issue| &issue.local_occurrences)
+        .partition(|occurrence| occurrence.identity.namespace == ProjectSymbolNamespace::Model);
+    if let Some(model) = model
+        && relation.is_none()
+        && relations.is_empty()
+        && !models.is_empty()
+    {
+        // The local one names the relation that the imported one brings.
+        message += &format!(
+            "; a relation has one model: define the members in model {}, which {} exports",
+            model.exported_name, model.target_module_path
+        );
+        requests.clear();
+    } else if let Some((model, relation)) = model.zip(relation) {
+        message += &format!(
+            "; model {} brings its relation: import only the model if {} {} is that relation, else \
+             import one of them as <name>",
+            model.exported_name,
+            kind_of(relation).value(),
+            relation.exported_name
+        );
+        requests.clear();
+    }
+    // The hint names the first def, relationship, constant or model item of the bindings.
     for item in &requests {
-        let kind = ast.get(item.source_item).declaration_kind;
+        let kind = kind_of(item);
         if matches!(
             kind,
             ModuleDeclarationKind::Def
                 | ModuleDeclarationKind::Relationship
                 | ModuleDeclarationKind::Constant
+                | ModuleDeclarationKind::Model
         ) {
             message += &format!("; import {} {} as <name>", kind.value(), item.exported_name);
             break;
@@ -1837,6 +1879,7 @@ pub fn _diagnostic_fact_from_binding_issues(
     let exported_name = &request.exported_name;
     let target = _copyable_target(authored_target(ast, request));
     let mut target_spans: Vec<Span> = Vec::new();
+    let mut near = None;
     let (code, message, primary_span) = match issue.status {
         BindingStatus::UnknownExportedName => {
             let imported = format!("{kind} {exported_name} from {target}");
@@ -1878,6 +1921,14 @@ pub fn _diagnostic_fact_from_binding_issues(
                     .and_then(|target| _callable_kind(ast, target, exported_name, &imported))
             {
                 message = mismatch;
+            } else if target_spans.is_empty() {
+                near = pietto_semantic::semantic::expressions::near_name(
+                    exported_name,
+                    (issue.target_surfaces.iter())
+                        .flat_map(|surface| &surface.requests)
+                        .filter(|item| item.declaration_kind == request.identity.declaration_kind)
+                        .map(|item| item.local_name.as_str()),
+                );
             }
             ("PIE-S2705", message, item.exported_name_span.clone())
         }
@@ -1945,9 +1996,15 @@ pub fn _diagnostic_fact_from_binding_issues(
         .chain(target_spans)
         .map(|span| _location(&span, owner))
         .collect();
+    let diagnostic = _diagnostic(code, &message, &primary);
     checked_fact(ProjectModuleDiagnosticFact {
         origin: ProjectModuleDiagnosticOrigin::Binding,
-        diagnostic: _diagnostic(code, &message, &primary),
+        diagnostic: match near {
+            Some(near) => {
+                pietto_semantic::semantic::expressions::with_near_name_hint(&diagnostic, near)
+            }
+            None => diagnostic,
+        },
         module_position,
         module_statement_position: Some(request.module_statement_position),
         item_position: Some(request.item_position),
@@ -2213,8 +2270,8 @@ fn _callable_kind(
     name: &str,
     imported: &str,
 ) -> Option<String> {
-    use ProjectSymbolKind::{Constant, Def, Relationship};
-    let found = |found: [(ProjectSymbolKind, bool); 3]| -> HashSet<ProjectSymbolKind> {
+    use ProjectSymbolKind::{Constant, Def, Model, Relationship};
+    let found = |found: [(ProjectSymbolKind, bool); 4]| -> HashSet<ProjectSymbolKind> {
         found
             .into_iter()
             .filter_map(|(kind, found)| found.then_some(kind))
@@ -2242,6 +2299,10 @@ fn _callable_kind(
                 .iter()
                 .any(|(item, _)| ast.get(*item).name == name),
         ),
+        (
+            Model,
+            (target.models.iter()).any(|(item, _)| ast.get(*item).name == name),
+        ),
     ]);
     let exported = found([
         (Def, target.exported_defs.iter().any(|item| item == name)),
@@ -2258,6 +2319,10 @@ fn _callable_kind(
                 .constants
                 .iter()
                 .any(|(item, exported)| *exported && ast.get(*item).name == name),
+        ),
+        (
+            Model,
+            (target.models.iter()).any(|(item, exported)| *exported && ast.get(*item).name == name),
         ),
     ]);
     _another_kind(imported, name, &exported, &declared)
@@ -2504,8 +2569,8 @@ pub fn import_hints(
         else {
             continue;
         };
-        // An import hint takes the place of a near-name guess.
-        let message = pietto_semantic::semantic::expressions::without_near_name_hint(diagnostic)
+        // An import hint takes the place of a near-name guess and of the way of a Python word.
+        let message = pietto_semantic::semantic::expressions::without_hint(diagnostic)
             .unwrap_or_else(|| diagnostic.message.clone());
         if message.contains(&PyStr::from(";")) {
             continue;
@@ -2518,6 +2583,9 @@ pub fn import_hints(
             continue;
         };
         let path = diagnostic.location.path.as_ref();
+        if path.is_some_and(|path| *path == REQUEST_MODULE) {
+            continue;
+        }
         let spell = |module: &PyStr| spelled(compilation, path, module);
         let others: Vec<Arc<ProjectParsedInput>> = by_path
             .iter()
@@ -2607,6 +2675,12 @@ pub fn import_hints(
             advice = format!("export it there with {}, then ", additions.join(" or "));
         }
         if found.is_empty() {
+            if diagnostic.code == "PIE-S2002" {
+                hinted[position] = pietto_semantic::semantic::expressions::with_type_hint(
+                    diagnostic.clone(),
+                    name,
+                );
+            }
             continue;
         }
         let symbol = |kind: ModuleDeclarationKind| [_eligible_export_kind(kind).1];
@@ -2949,6 +3023,26 @@ pub fn _importers(
         }
     }
     found
+}
+
+/// What the module at `path` writes after `from` to import from the module at `of`; `None` where
+/// that would close a cycle (PIE-S2703), no import spells it or no file holds the module.
+#[must_use]
+pub fn import_path(
+    ast: &Ast,
+    modules: &[Arc<ProjectParsedInput>],
+    path: &PyStr,
+    of: &PyStr,
+    compilation: Option<&ProjectPackageCompilation>,
+) -> Option<String> {
+    if *path == REQUEST_MODULE
+        || _importers(ast, modules, Some(path), compilation).contains(of)
+        || !_spellable(of)
+    {
+        return None;
+    }
+    let target = spelled(compilation, Some(path), of)?;
+    _copyable_path(&target).as_str().map(str::to_owned)
 }
 
 /// py: `_project/module_graph.py:2430`

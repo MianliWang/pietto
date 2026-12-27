@@ -5,13 +5,19 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use pietto_ast::ast_nodes::{
-    Ast, CallExpr, CastExpr, ComparisonExpr, ConditionalExpr, Expr, Id, IsNullExpr, NameOrDotted,
-    Node, NodeId, Nullability, Script, Span, TypeExpr,
+    Ast, CallExpr, CastExpr, ComparisonExpr, ConditionalExpr, Expr, Id, IsNullExpr, LiteralExpr,
+    LiteralValue, NameOrDotted, Node, NodeId, Nullability, Script, Span, TypeArgument, TypeExpr,
+    UnaryExpr,
 };
 use pietto_diag::errors::Diagnostic;
+use pyvalue::decimal::PyDecimal;
 
 pub use crate::_builtin_shadows::{builtin_shadows, in_concat_file, shadowed_builtin_names};
 use crate::py::span;
+use crate::semantic::analyzer::_decimal_precision_scale_fact;
+use crate::semantic::constant_numbers::LITERAL_DIGITS;
+use crate::semantic::constants::_number;
+use crate::semantic::expressions::{as_written, stands_there, with_suggestion};
 
 /// py: `semantic/constructor_calls.py:27` — `max(a, b)` and `min(a, b)` and their comparison operators.
 pub const _EXTREMA: &[(&str, &str)] = &[("max", "<"), ("min", ">")];
@@ -35,7 +41,7 @@ pub fn normalize_float_calls(
         _measure, _ordered, _rebuild, _size_diagnostic, _total_diagnostic, _tree_nodes,
     };
 
-    let constructors = ["Float", "Text"];
+    let constructors = ["Decimal", "Float", "Text"];
     let shadowed = shadowed_builtin_names(ast, script);
     let mut diagnostics: Vec<Arc<Diagnostic>> = Vec::new();
     // A window's or a table function's own call stays a call, whose reader
@@ -205,21 +211,78 @@ pub fn normalize_float_calls(
                     ));
                     return rebuilt;
                 }
-                if node.arguments.len() == 1 {
-                    let (span, value) = (node.span.clone(), node.arguments[0]);
+                let decimal = name == "Decimal";
+                if node.arguments.len() == 1 || decimal && node.arguments.len() == 3 {
+                    let (span, mut value) = (node.span.clone(), node.arguments[0]);
+                    let digits = node.arguments[1..].to_vec();
                     let NameOrDotted::NameExpr(callee) = node.callee else {
                         unreachable!("a named call")
                     };
                     let callee_span = ast.get(callee).span.clone();
+                    let arguments = digits
+                        .into_iter()
+                        .map(|value| {
+                            let span = crate::py::span(ast, value.raw()).clone();
+                            push(
+                                ast,
+                                TypeArgument {
+                                    span,
+                                    name: None,
+                                    value,
+                                },
+                            )
+                        })
+                        .collect();
                     let target = push(
                         ast,
                         TypeExpr {
                             span: callee_span,
                             name,
-                            arguments: vec![],
+                            arguments,
                             nullability: Nullability::Implicit,
                         },
                     );
+                    if let (_, Some(refused)) = _decimal_precision_scale_fact(ast, target) {
+                        let message = format!(
+                            "Invalid arguments for constructor Decimal: {}",
+                            refused.message.as_str().unwrap_or_default()
+                        );
+                        diagnostics.push(_diagnostic(ast, "PIE-S2104", &message, span));
+                        return rebuilt;
+                    }
+                    if decimal
+                        && let Expr::LiteralExpr(literal) = value
+                        && let LiteralValue::Str(text) = &ast.get(literal).value
+                    {
+                        match written_decimal(text) {
+                            Ok((negative, number)) => {
+                                value = signed_literal(ast, negative, number, literal);
+                            }
+                            Err(message) => {
+                                // The digits after the text stay as they are.
+                                let at = crate::py::location(&ast.get(literal).span);
+                                let refusal = _diagnostic(ast, "PIE-S2104", &message, span);
+                                diagnostics.push(match message.split_once("; write ") {
+                                    Some((_, form)) => {
+                                        let text = form.trim_start_matches("Decimal(");
+                                        let refusal =
+                                            with_suggestion(refusal, format!("write {form}"));
+                                        if stands_there(ast, value) {
+                                            refusal.with_fix(
+                                                format!("Write {form}"),
+                                                at,
+                                                text.trim_end_matches(')'),
+                                            )
+                                        } else {
+                                            refusal
+                                        }
+                                    }
+                                    None => refusal,
+                                });
+                                return rebuilt;
+                            }
+                        }
+                    }
                     rebuilt = push(
                         ast,
                         CastExpr {
@@ -231,7 +294,8 @@ pub fn normalize_float_calls(
                     .raw();
                 } else {
                     let message = format!(
-                        "Invalid arguments for constructor {name}: expected 1, got {}",
+                        "Invalid arguments for constructor {name}: expected {}, got {}",
+                        if decimal { "1 or 3" } else { "1" },
                         node.arguments.len()
                     );
                     let span = node.span.clone();
@@ -260,6 +324,66 @@ pub fn normalize_float_calls(
     );
     let normalized = ast.cast(normalized).expect("a Script");
     (normalized, _ordered(&diagnostics))
+}
+
+/// The number that the text of `Decimal("...")` writes: a number literal, under a minus sign or
+/// not.
+///
+/// # Errors
+/// The message, with the text that `Decimal` takes where there is one.
+pub(crate) fn written_decimal(text: &str) -> Result<(bool, LiteralValue), String> {
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(digits) => (true, digits),
+        None => (false, text),
+    };
+    let signed = negative && digits.starts_with('-');
+    if !signed && let Some(value) = _number(digits, true).or_else(|| _number(digits, false)) {
+        return Ok((negative, value));
+    }
+    let digits = i64::try_from(LITERAL_DIGITS).unwrap_or(i64::MAX);
+    let meant = PyDecimal::from_literal(text.trim())
+        .filter(|value| {
+            let (_, written, exponent) = value.as_tuple();
+            exponent.abs().saturating_add(written.len() as i64) <= digits
+        })
+        .map(|value| format!("; write Decimal(\"{}\")", value.format_f()));
+    Err(format!(
+        "Invalid argument for constructor Decimal: its text is a number such as \"0.0001\" or \"-12.50\", without an exponent or spaces, of at most {digits} digits{}",
+        meant.unwrap_or_default()
+    ))
+}
+
+/// The number `value` that `text` writes, under a minus sign where it is `negative`.
+fn signed_literal(
+    ast: &mut Ast,
+    negative: bool,
+    value: LiteralValue,
+    text: Id<LiteralExpr>,
+) -> Expr {
+    let span = ast.get(text).span.clone();
+    let number = push(
+        ast,
+        LiteralExpr {
+            span: span.clone(),
+            value,
+        },
+    );
+    let places: Arc<[Span]> = ast.declared_places(text).into();
+    if !places.is_empty() {
+        ast.declare_literal(number.raw(), places);
+    }
+    let literal = Expr::LiteralExpr(number);
+    if !negative {
+        return literal;
+    }
+    Expr::UnaryExpr(push(
+        ast,
+        UnaryExpr {
+            span,
+            operator: "-".to_owned(),
+            operand: literal,
+        },
+    ))
 }
 
 /// A new node, as the dataclass constructor checks it.
@@ -297,7 +421,8 @@ pub fn written_extremum(
         return None;
     };
     let compared = ast.get(comparison);
-    let left = span(ast, compared.left.raw());
+    // The value of a `let` stands there for its name.
+    let left = span(ast, as_written(ast, compared.left).raw());
     if !_EXTREMA
         .iter()
         .any(|(_, operator)| *operator == compared.operator)

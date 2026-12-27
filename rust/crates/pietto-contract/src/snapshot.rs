@@ -5,6 +5,10 @@
 use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 
+use pietto_emit::_project::project_catalog_storage::{
+    ColumnType, EnumType, enum_summary, numeric_typmod, view_column,
+};
+use pietto_emit::_project::project_mysql_enum::{self, Comparison};
 use pyvalue::json::{Key, Value};
 use pyvalue::json_read::{Hooks, loads};
 use pyvalue::{PyError, PyErrorKind, PyStr};
@@ -80,35 +84,6 @@ impl RelationKind {
     }
 }
 
-/// A column's type as its target's catalog states it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ColumnType {
-    Postgres {
-        oid: i64,
-        typmod: i64,
-        namespace: String,
-        name: String,
-        typtype: String,
-    },
-    Mysql {
-        data_type: String,
-        column_type: String,
-        max_characters: Option<i64>,
-        precision: Option<i64>,
-        scale: Option<i64>,
-        datetime_precision: Option<i64>,
-        character_set: Option<String>,
-    },
-    Duckdb {
-        name: String,
-        precision: Option<i64>,
-        scale: Option<i64>,
-    },
-    Sqlite {
-        declared: String,
-    },
-}
-
 /// One column.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Column {
@@ -119,15 +94,62 @@ pub struct Column {
     pub sql_type: ColumnType,
     /// The catalog proves that no row holds NULL here: a valid NOT NULL constraint of a table
     /// (on PostgreSQL one its inheritance children inherit, of a table without a foreign table
-    /// among its descendants), a MySQL view column the server derives as NOT NULL, a SQLite
+    /// among its descendants), a SQLite
     /// rowid alias or WITHOUT ROWID key.
     pub not_null: bool,
-    /// The column's collation (PostgreSQL and MySQL); PostgreSQL's `default` stays `default`.
+    /// The column's collation; PostgreSQL's `default` stays `default`, and a collation outside
+    /// `pg_catalog` is `"schema"."name"`. On DuckDB and SQLite only a schema dump gives it.
     pub collation: Option<String>,
+    /// The names under which a contract can declare it, the drafted one first; the PostgreSQL
+    /// execution routes prove the same ones.
+    pub collation_names: Vec<String>,
     /// A generated (computed) column.
     pub generated: bool,
-    /// MySQL's `INVISIBLE`, which `SELECT *` leaves out.
-    pub invisible: bool,
+    /// MySQL's `INVISIBLE`. Only a MySQL snapshot or schema dump states visibility.
+    pub invisible: Option<bool>,
+}
+
+impl Column {
+    /// The raw modifier of a PostgreSQL numeric, even when its digits have no Pietto type.
+    pub(crate) fn numeric_typmod(&self) -> Option<i64> {
+        match &self.sql_type {
+            ColumnType::Postgres {
+                oid: 1700,
+                typmod,
+                namespace,
+                enumeration: None,
+            } if namespace == "pg_catalog" => Some(*typmod),
+            _ => None,
+        }
+    }
+
+    /// Both the catalog type and its modifier must say an insert preserves every scale.
+    /// Dumps and dbt catalogs already use the spelling of PostgreSQL's `format_type`.
+    #[must_use]
+    pub fn is_unconstrained_numeric(&self) -> bool {
+        self.type_text == "numeric" && self.numeric_typmod() == Some(-1)
+    }
+
+    /// Whether the server marks this column as excluded from `SELECT *`.
+    #[must_use]
+    pub fn is_invisible(&self) -> bool {
+        self.invisible == Some(true)
+    }
+
+    /// The type as a text for a reader names it. A column of SQLite can have none.
+    #[must_use]
+    pub fn shown_type(&self) -> &str {
+        match self.type_text.as_str() {
+            "" => "no declared type",
+            text => text,
+        }
+    }
+
+    /// The type in a diagnostic, without a long list of MySQL enum labels.
+    #[must_use]
+    pub fn diagnostic_type(&self) -> String {
+        enum_summary(&self.sql_type).unwrap_or_else(|| self.shown_type().to_owned())
+    }
 }
 
 /// What declares a key.
@@ -175,8 +197,8 @@ pub struct Relation {
     pub keys: Vec<UniqueKey>,
     pub foreign_keys: Vec<ForeignKey>,
     /// Why the target's route reads no row of the relation, as the word it reports and the
-    /// reason (SQLite: a view, a table that is not STRICT, an index with a WHERE clause or an
-    /// expression key, a generated column); `None` when it may.
+    /// reason (SQLite: a view, an index with a WHERE clause or an expression key, a generated
+    /// column); `None` when it may.
     pub unreadable: Option<(&'static str, String)>,
 }
 
@@ -185,6 +207,13 @@ impl Relation {
     #[must_use]
     pub fn unstated(&self) -> bool {
         self.columns.is_empty() && self.unreadable.is_some()
+    }
+
+    /// Whether a key proves that no two rows share a value of `column`.
+    #[must_use]
+    pub fn unique(&self, column: &str) -> bool {
+        let proves = |k: &UniqueKey| k.unproven.is_none() && k.columns == [column];
+        self.keys.iter().any(proves)
     }
 }
 
@@ -202,6 +231,17 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// Whether the input states that PostgreSQL sorts a text of the database's own collation by its
+    /// bytes, as each locale of the builtin provider does.
+    #[must_use]
+    pub fn sorts_by_bytes(&self) -> bool {
+        match self.setting("datlocprovider") {
+            Some("b") => true,
+            Some("c") => matches!(self.setting("datcollate"), Some("C" | "POSIX")),
+            _ => false,
+        }
+    }
+
     /// A server setting's text value.
     #[must_use]
     pub fn setting(&self, name: &str) -> Option<&str> {
@@ -212,20 +252,6 @@ impl Snapshot {
                 Value::Str(text) => text.as_str(),
                 _ => None,
             })
-    }
-
-    /// The collation that a PostgreSQL column's `default` stands for, from the database's
-    /// provider and locale; another collation name as it is.
-    #[must_use]
-    pub fn resolved_collation<'a>(&'a self, collation: &'a str) -> Option<&'a str> {
-        if self.dialect != "postgres" || collation != "default" {
-            return Some(collation);
-        }
-        match self.setting("datlocprovider")? {
-            "c" => self.setting("datcollate"),
-            "b" | "i" => self.setting("datlocale"),
-            _ => None,
-        }
     }
 }
 
@@ -535,7 +561,7 @@ pub(crate) fn assemble(
         let (value, path) = (value.borrow(), format!("/relations/{i}"));
         relations.push(match dialect {
             "postgres" => postgres_relation(value, path)?,
-            "mysql" => mysql_relation(value, path)?,
+            "mysql" => mysql_relation(value, path, server.is_empty())?,
             "duckdb" => duckdb_relation(value, path)?,
             _ => sqlite_relation(value, path)?,
         });
@@ -551,7 +577,7 @@ pub(crate) fn assemble(
         ));
     }
     if dialect != "postgres" {
-        respell(dialect, &mut relations);
+        respell(&mut relations);
     }
     Ok(Snapshot {
         dialect: dialect.to_owned(),
@@ -561,44 +587,20 @@ pub(crate) fn assemble(
     })
 }
 
-/// Spell the columns of each key as their relation does: DuckDB and SQLite report some in the
-/// letters of the constraint, and only PostgreSQL compares the letter case of columns.
-fn respell(dialect: &str, relations: &mut [Relation]) {
-    let label = |namespace: &str, name: &str| match dialect {
-        "mysql" => (namespace.to_owned(), name.to_owned()),
-        _ => (namespace.to_ascii_lowercase(), name.to_ascii_lowercase()),
-    };
-    let spell = |columns: &HashMap<String, String>, names: &mut Vec<String>| {
-        for name in names {
-            if let Some(own) = columns.get(&name.to_ascii_lowercase()) {
+/// Spell local keys as their table does. A foreign key needs the whole set of inputs.
+fn respell(relations: &mut [Relation]) {
+    for relation in relations {
+        let mut columns = HashMap::new();
+        for column in &relation.columns {
+            columns
+                .entry(column.name.to_ascii_lowercase())
+                .and_modify(|name| *name = None)
+                .or_insert(Some(&column.name));
+        }
+        for name in relation.keys.iter_mut().flat_map(|k| &mut k.columns) {
+            if let Some(Some(own)) = columns.get(&name.to_ascii_lowercase()) {
                 name.clone_from(own);
             }
-        }
-    };
-    let parents: HashSet<(String, String)> = relations
-        .iter()
-        .flat_map(|r| &r.foreign_keys)
-        .map(|key| label(&key.namespace, &key.relation))
-        .collect();
-    let mut known = HashMap::new();
-    for relation in &mut *relations {
-        let own = label(&relation.namespace, &relation.name);
-        let columns = relation.columns.iter();
-        let columns = columns.map(|c| (c.name.to_ascii_lowercase(), c.name.clone()));
-        let columns: HashMap<String, String> = columns.collect();
-        for key in &mut relation.keys {
-            spell(&columns, &mut key.columns);
-        }
-        for key in &mut relation.foreign_keys {
-            spell(&columns, &mut key.columns);
-        }
-        if parents.contains(&own) {
-            known.insert(own, columns);
-        }
-    }
-    for key in relations.iter_mut().flat_map(|r| &mut r.foreign_keys) {
-        if let Some(columns) = known.get(&label(&key.namespace, &key.relation)) {
-            spell(columns, &mut key.referenced);
         }
     }
 }
@@ -620,6 +622,40 @@ pub(crate) fn ordered(mut columns: Vec<Column>, path: &str) -> Result<Vec<Column
         column.ordinal = ordinal;
     }
     Ok(columns)
+}
+
+/// The modifier as displayed, empty when only the numeric type name was given.
+fn numeric_display(text: &str) -> Option<&str> {
+    let text = text.trim();
+    let (head, digits) = text.split_at(text.find('(').unwrap_or(text.len()));
+    let name = match head.trim().split_once('.') {
+        Some((schema, name))
+            if schema.trim().eq_ignore_ascii_case("pg_catalog")
+                || schema.trim() == "\"pg_catalog\"" =>
+        {
+            name.trim()
+        }
+        Some(_) => return None,
+        None => head.trim(),
+    };
+    (name == "\"numeric\""
+        || ["numeric", "decimal", "dec"]
+            .iter()
+            .any(|n| name.eq_ignore_ascii_case(n)))
+    .then_some(digits)
+}
+
+fn numeric_digits_agree(display: &str, typmod: i64) -> bool {
+    if display.is_empty() {
+        return true;
+    }
+    let Some(digits) = display.strip_prefix('(').and_then(|d| d.strip_suffix(')')) else {
+        return false;
+    };
+    let (p, s) = digits.split_once(',').unwrap_or((digits, "0"));
+    numeric_typmod(typmod).is_some_and(|(precision, scale)| {
+        p.trim().parse() == Ok(precision) && s.trim().parse() == Ok(scale)
+    })
 }
 
 fn postgres_relation(value: &Value, path: String) -> Result<Relation, SnapshotError> {
@@ -658,6 +694,9 @@ fn postgres_relation(value: &Value, path: String) -> Result<Relation, SnapshotEr
     };
     let mut columns = Vec::new();
     for (i, value) in r.array("columns")?.iter().enumerate() {
+        // A snapshot of an earlier release has no labels.
+        let labels = matches!(value, Value::Object(items) if (items.iter())
+            .any(|(key, _)| matches!(key, Key::Str(key) if key.as_str() == Some("enum_labels"))));
         let c = Reader::object(
             value,
             format!("{}/{i}", r.at("columns")),
@@ -672,25 +711,82 @@ fn postgres_relation(value: &Value, path: String) -> Result<Relation, SnapshotEr
                 "type_type",
                 "collation",
                 "collation_namespace",
+                "collation_names",
                 "not_null",
                 "not_null_valid",
                 "not_null_no_inherit",
                 "identity",
                 "generated",
-            ],
+                "enum_labels",
+            ][..if labels { 17 } else { 16 }],
         )?;
         c.text("identity")?;
+        let mut type_text = c.text("type")?;
+        let kind = c.text("type_type")?;
+        if kind == "e" && !labels {
+            type_text.push_str(
+                ", an enum of which this snapshot, made by the query of an earlier release, has no \
+                 labels: take a new one with `pietto contract snapshot-query`",
+            );
+        }
+        let (type_name, type_namespace) = (c.text("type_name")?, c.text("type_namespace")?);
+        let labels = match c.get("enum_labels") {
+            Value::Null => None,
+            _ => {
+                let (labels, nulls) = c.names("enum_labels")?;
+                if labels.is_empty()
+                    || nulls != 0
+                    || labels.iter().collect::<HashSet<_>>().len() != labels.len()
+                {
+                    return Err(format_error(
+                        &c.at("enum_labels"),
+                        "a nonempty list of distinct labels",
+                    ));
+                }
+                Some(labels)
+            }
+        };
+        let ordinal = c.int("ordinal")?;
+        let name = c.text("name")?;
+        let oid = c.int("type_oid")?;
+        let typmod = c.int("typmod")?;
+        let display = numeric_display(&type_text);
+        let catalog = type_namespace == "pg_catalog";
+        let numeric = oid == 1700 || catalog && (type_name == "numeric" || display.is_some());
+        let sql_type = if numeric
+            && !(oid == 1700
+                && catalog
+                && type_name == "numeric"
+                && kind == "b"
+                && labels.is_none()
+                && display.is_some_and(|d| numeric_digits_agree(d, typmod)))
+        {
+            ColumnType::PostgresNumericConflict {
+                oid,
+                typmod,
+                namespace: type_namespace,
+                name: type_name,
+                kind,
+                labels,
+            }
+        } else {
+            let enumeration = labels.map(|labels| EnumType {
+                schema: type_namespace.clone(),
+                name: type_name,
+                labels,
+            });
+            ColumnType::Postgres {
+                oid,
+                typmod,
+                namespace: type_namespace,
+                enumeration,
+            }
+        };
         columns.push(Column {
-            ordinal: c.int("ordinal")?,
-            name: c.text("name")?,
-            type_text: c.text("type")?,
-            sql_type: ColumnType::Postgres {
-                oid: c.int("type_oid")?,
-                typmod: c.int("typmod")?,
-                namespace: c.text("type_namespace")?,
-                name: c.text("type_name")?,
-                typtype: c.text("type_type")?,
-            },
+            ordinal,
+            name,
+            type_text,
+            sql_type,
             not_null: enforced
                 && c.flag("not_null")?
                 && c.optional_flag("not_null_valid")? == Some(true)
@@ -700,11 +796,12 @@ fn postgres_relation(value: &Value, path: String) -> Result<Relation, SnapshotEr
                 c.optional_text("collation_namespace")?,
             ) {
                 (Some(name), Some(namespace)) if namespace == "pg_catalog" => Some(name),
-                (Some(name), Some(namespace)) => Some(format!("{namespace}.{name}")),
+                (Some(name), Some(namespace)) => Some(format!("\"{namespace}\".\"{name}\"")),
                 _ => None,
             },
+            collation_names: c.names("collation_names")?.0,
             generated: !c.text("generated")?.is_empty(),
-            invisible: false,
+            invisible: None,
         });
     }
     let columns = ordered(columns, &r.at("columns"))?;
@@ -805,7 +902,7 @@ fn postgres_relation(value: &Value, path: String) -> Result<Relation, SnapshotEr
     })
 }
 
-fn mysql_relation(value: &Value, path: String) -> Result<Relation, SnapshotError> {
+fn mysql_relation(value: &Value, path: String, dump: bool) -> Result<Relation, SnapshotError> {
     let r = Reader::object(
         value,
         path,
@@ -825,6 +922,8 @@ fn mysql_relation(value: &Value, path: String) -> Result<Relation, SnapshotError
     };
     let mut columns = Vec::new();
     for (i, value) in r.array("columns")?.iter().enumerate() {
+        let evidence = matches!(value, Value::Object(items) if items.iter()
+            .any(|(key, _)| matches!(key, Key::Str(key) if key.as_str() == Some("enum_duplicate"))));
         let c = Reader::object(
             value,
             format!("{}/{i}", r.at("columns")),
@@ -841,26 +940,70 @@ fn mysql_relation(value: &Value, path: String) -> Result<Relation, SnapshotError
                 "collation",
                 "not_null",
                 "extra",
-            ],
+                "enum_duplicate",
+            ][..if evidence { 13 } else { 12 }],
         )?;
         let extra = c.text("extra")?;
+        c.optional_int("datetime_precision")?;
+        let data_type = c.text("data_type")?;
+        let column_type = c.text("type")?;
+        let character_set = c.optional_text("character_set")?;
+        let collation = c.optional_text("collation")?;
+        let invalid = || {
+            format_error(
+                &c.at("enum_duplicate"),
+                "expected two ordered label positions or an empty array for a utf8mb4 enum",
+            )
+        };
+        let is_enum = data_type == "enum" && character_set.as_deref() == Some("utf8mb4");
+        let max_characters = c.optional_int("max_characters")?;
+        let duplicate = match c.get("enum_duplicate") {
+            Value::Null => None,
+            Value::Array(items) if is_enum && items.len() <= 2 => Some(
+                items
+                    .iter()
+                    .map(|value| {
+                        let Value::Int(n) = value else {
+                            return Err(invalid());
+                        };
+                        n.decimal_unlimited()
+                            .parse::<usize>()
+                            .map_err(|_| invalid())
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+            _ => return Err(invalid()),
+        };
+        let enum_comparison = if is_enum {
+            // In DDL an explicit CHARACTER SET utf8mb4 with no COLLATE takes
+            // either general_ci or 0900_ai_ci. They agree on ASCII names.
+            let name = collation
+                .as_deref()
+                .or(dump.then_some("utf8mb4_general_ci"));
+            project_mysql_enum::comparison(&column_type, name, max_characters, duplicate.as_deref())
+                .ok_or_else(invalid)?
+        } else {
+            Comparison::Unproved
+        };
         columns.push(Column {
             ordinal: c.int("ordinal")?,
             name: c.text("name")?,
-            type_text: c.text("type")?,
+            type_text: column_type.clone(),
             sql_type: ColumnType::Mysql {
-                data_type: c.text("data_type")?,
-                column_type: c.text("type")?,
-                max_characters: c.optional_int("max_characters")?,
+                data_type,
+                column_type,
+                max_characters,
                 precision: c.optional_int("precision")?,
                 scale: c.optional_int("scale")?,
-                datetime_precision: c.optional_int("datetime_precision")?,
-                character_set: c.optional_text("character_set")?,
+                character_set,
+                enum_comparison,
             },
-            not_null: c.flag("not_null")?,
-            collation: c.optional_text("collation")?,
+            // A snapshot has no definition with which to prove a plain view projection.
+            not_null: c.flag("not_null")? && kind == RelationKind::Table,
+            collation_names: collation.clone().into_iter().collect(),
+            collation,
             generated: extra.contains(" GENERATED"),
-            invisible: extra.contains("INVISIBLE"),
+            invisible: Some(extra.contains("INVISIBLE")),
         });
     }
     let columns = ordered(columns, &r.at("columns"))?;
@@ -908,7 +1051,10 @@ fn mysql_relation(value: &Value, path: String) -> Result<Relation, SnapshotError
             }
         }
     }
-    let mut rows: Vec<(String, i64, String, String, String, String)> = Vec::new();
+    if kind == RelationKind::View {
+        keys.clear();
+    }
+    let mut rows = Vec::new();
     for (i, value) in r.array("foreign_keys")?.iter().enumerate() {
         let k = Reader::object(
             value,
@@ -926,7 +1072,7 @@ fn mysql_relation(value: &Value, path: String) -> Result<Relation, SnapshotError
             k.text("column")?,
             to.text("namespace")?,
             to.text("name")?,
-            to.text("column")?,
+            Some(to.text("column")?),
         ));
     }
     Ok(Relation {
@@ -940,9 +1086,12 @@ fn mysql_relation(value: &Value, path: String) -> Result<Relation, SnapshotError
     })
 }
 
-/// Rows of (name, position, column, namespace, relation, referenced column) as keys.
+/// Name, position, column, namespace, relation and referenced column. Only SQLite can
+/// omit the parent columns. An empty string explicitly names a column.
+type ForeignKeyRow = (String, i64, String, String, String, Option<String>);
+
 fn grouped_foreign_keys(
-    mut rows: Vec<(String, i64, String, String, String, String)>,
+    mut rows: Vec<ForeignKeyRow>,
     unproven: Option<&'static str>,
 ) -> Vec<ForeignKey> {
     rows.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
@@ -960,9 +1109,7 @@ fn grouped_foreign_keys(
         }
         if let Some(key) = keys.last_mut() {
             key.columns.push(column);
-            if !referenced.is_empty() {
-                key.referenced.push(referenced);
-            }
+            key.referenced.extend(referenced);
         }
     }
     keys
@@ -998,8 +1145,9 @@ fn duckdb_relation(value: &Value, path: String) -> Result<Relation, SnapshotErro
             },
             not_null: kind == RelationKind::Table && c.flag("not_null")?,
             collation: None,
+            collation_names: Vec::new(),
             generated: false,
-            invisible: false,
+            invisible: None,
         });
     }
     let columns = ordered(columns, &r.at("columns"))?;
@@ -1074,7 +1222,8 @@ fn sqlite_relation(value: &Value, path: String) -> Result<Relation, SnapshotErro
         "view" => RelationKind::View,
         _ => return Err(format_error(&r.at("kind"), "an unknown relation kind")),
     };
-    let strict = r.flag("strict")?;
+    // Part of the format: `sqlite_file` checks each value, whichever table keeps it.
+    r.flag("strict")?;
     let without_rowid = r.flag("without_rowid")?;
     let mut columns = Vec::new();
     // (position, name, declared type) of the primary key's columns
@@ -1102,15 +1251,23 @@ fn sqlite_relation(value: &Value, path: String) -> Result<Relation, SnapshotErro
         if hidden && generated.is_none() {
             generated = Some(name.clone());
         }
+        let (type_text, sql_type) = match kind {
+            RelationKind::View if declared.is_empty() => {
+                ("a computed column".to_owned(), view_column(""))
+            }
+            RelationKind::View => (declared.clone(), view_column(&declared)),
+            _ => (declared.clone(), ColumnType::Sqlite { declared }),
+        };
         columns.push(Column {
             ordinal: c.int("ordinal")?,
             name,
-            type_text: declared.clone(),
-            sql_type: ColumnType::Sqlite { declared },
+            type_text,
+            sql_type,
             not_null: kind == RelationKind::Table && c.flag("not_null")?,
             collation: None,
+            collation_names: Vec::new(),
             generated: hidden,
-            invisible: false,
+            invisible: None,
         });
     }
     primary.sort();
@@ -1206,21 +1363,15 @@ fn sqlite_relation(value: &Value, path: String) -> Result<Relation, SnapshotErro
             k.text("column")?,
             namespace.clone(),
             to.text("name")?,
-            to.optional_text("column")?.unwrap_or_default(),
+            to.optional_text("column")?,
         ));
     }
-    // `sqlite_file` reads only a STRICT table without a generated column and without an index
+    // `sqlite_file` reads a table only without a generated column and without an index
     // whose WHERE clause or expression key the integrity check would compute
-    // (docs/spec/sqlite-project-v1.md, "Defences 4 and 5"), in that order.
+    // (docs/spec/sqlite-project-v1.md, "Defences 4 and 5"), in that order. What a view reads and
+    // calls is no part of a snapshot.
     let name = r.text("name")?;
-    let why = if kind == RelationKind::View {
-        Some(("source_object_mismatch", "it is a view".to_owned()))
-    } else if !strict {
-        Some((
-            "source_object_mismatch",
-            "it is not a STRICT table".to_owned(),
-        ))
-    } else if let Some((index, why)) = refused {
+    let why = if let Some((index, why)) = refused {
         Some(("source_object_mismatch", format!("its index {index} {why}")))
     } else {
         generated.map(|column| {
@@ -1287,7 +1438,7 @@ mod tests {
     }
 
     #[test]
-    fn sqlite_file_reads_only_a_plain_strict_table() {
+    fn sqlite_file_reads_a_view_and_a_plain_table() {
         let unreadable = |text: &str| {
             let snapshot = read(text, "sqlite").unwrap_or_else(|e| panic!("{e:?}"));
             snapshot.relations[0].unreadable.clone().map(|(word, why)| {
@@ -1297,24 +1448,22 @@ mod tests {
                 )
             })
         };
-        let strict = SQLITE.replacen("\"strict\":0", "\"strict\":1", 1);
-        let whole = strict.replacen("\"partial\":1", "\"partial\":0", 1);
+        let whole = SQLITE.replacen("\"partial\":1", "\"partial\":0", 1);
         let plain = whole.replacen("[null]", "[\"k\"]", 1);
         let lookup = plain.replacen(
             "\"name\":\"t_e\",\"unique\":1",
             "\"name\":\"t_e\",\"unique\":0",
             1,
         );
-        let view = SQLITE.replacen("\"kind\":\"table\"", "\"kind\":\"view\"", 1);
+        // The catalog query gives a view neither indexes nor keys.
+        let (columns, _) = SQLITE.split_once("\"indexes\"").expect("the indexes");
+        let view = columns.replacen("\"kind\":\"table\"", "\"kind\":\"view\"", 1)
+            + r#""indexes":[],"foreign_keys":[]}]}"#;
         let generated = plain.replacen("\"hidden\":0}", "\"hidden\":3}", 1);
-        let cases = [
+        let cases: [(&str, Option<&str>); 5] = [
+            (&view, None),
             (
                 SQLITE,
-                Some("source_object_mismatch: it is not a STRICT table"),
-            ),
-            (&view, Some("source_object_mismatch: it is a view")),
-            (
-                &strict,
                 Some("source_object_mismatch: its index t_k has a WHERE clause"),
             ),
             (
@@ -1330,6 +1479,28 @@ mod tests {
         for (text, expected) in cases {
             assert_eq!(unreadable(text).as_deref(), expected, "{text}");
         }
+        // A column that the view computes has no type, or the `BLOB` of two arms of other types.
+        let computed = |declared: &str| {
+            let text = view.replacen("\"type\":\"TEXT\"", declared, 1);
+            let snapshot = read(&text, "sqlite").unwrap_or_else(|e| panic!("{e:?}"));
+            snapshot.relations[0].columns[1].clone()
+        };
+        let untyped = computed("\"type\":\"\"");
+        assert_eq!(
+            untyped.sql_type,
+            ColumnType::SqliteComputed { numeric: false }
+        );
+        let number = computed("\"type\":\"NUM\"");
+        assert_eq!(
+            number.sql_type,
+            ColumnType::SqliteComputed { numeric: true }
+        );
+        assert_eq!(untyped.type_text, "a computed column");
+        let arms = computed("\"type\":\"BLOB\"");
+        assert_eq!(arms.sql_type, ColumnType::SqliteComputed { numeric: false });
+        let declared = "VARCHAR(10)".to_owned();
+        let typed = computed("\"type\":\"VARCHAR(10)\"");
+        assert_eq!(typed.sql_type, ColumnType::Sqlite { declared });
         // An index that is not unique still makes the table unreadable, but proves no key.
         let keys = read(&lookup, "sqlite").unwrap_or_else(|e| panic!("{e:?}"));
         assert_eq!(keys.relations[0].keys.len(), 2);
@@ -1348,7 +1519,7 @@ mod tests {
                 .unreadable
                 .as_ref()
                 .map(|(_, why)| why.as_str()),
-            Some("sqlite_file does not read main.t: it is not a STRICT table")
+            Some("sqlite_file does not read main.t: its index t_k has a WHERE clause")
         );
     }
 

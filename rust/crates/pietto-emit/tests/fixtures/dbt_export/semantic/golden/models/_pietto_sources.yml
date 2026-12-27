@@ -1,0 +1,16 @@
+sources:
+  - name: "shop_public"
+    schema: "public"
+    quoting:
+      database: true
+      schema: true
+      identifier: true
+    tables:
+      - name: "orders"
+        identifier: "orders"
+      - name: "customer"
+        identifier: "customer"
+      - name: "nation"
+        identifier: "nation"
+      - name: "lineitem"
+        identifier: "lineitem"

@@ -15,13 +15,16 @@ use std::sync::Arc;
 
 use pietto_emit::_project::project_sql_emission_ast::{Producer, Unit};
 use pietto_emit::_project::project_sql_emission_joins::JoinInput;
-use pietto_emit::_project::project_sql_emission_rendering::{RenderedSQL, RenderingEvent};
+use pietto_emit::_project::project_sql_emission_rendering::{
+    MysqlNeeds, RenderedSQL, RenderingEvent, mysql_hint, mysql_needs,
+};
 use pietto_emit::_project::project_sql_emission_results::ResultOrderItem;
 use pietto_emit::py::ResultColumnOrResultGroupColumn as R;
 use pietto_plan::_project::project_sql_plan::Raised;
 use pietto_results::_project::project_result_output::OutputUnit;
 
 use crate::_project::project_guard_program::{GuardProgram, GuardStatement, value_error};
+use crate::_project::project_refinement_order::KeyOrder;
 
 /// py: `_project/project_guard_lowering.py:16`
 /// One complete unit of the independently verified original AST and its rendering events.
@@ -54,16 +57,28 @@ impl std::hash::Hash for OriginalFragment {
 /// An extra ORDER BY read of the final unit: `(name, alias, read, item)`.
 pub type OrderRead = (String, String, String, Arc<ResultOrderItem>);
 
-/// The hint of the original's own SELECT, which a statement of its fragments takes too: its
-/// windows are among them. Empty on PostgreSQL.
-pub fn original_hint(program: &GuardProgram) -> Result<&str, Raised> {
+/// The hint of the original's own SELECT, which `statement` of its fragments takes too: its
+/// windows are among them. Its guards are EXISTS, so only one without them takes
+/// `MysqlNeeds::many`. Empty on PostgreSQL.
+pub fn original_hint(statement: &GuardStatement) -> Result<String, Raised> {
+    let program = &statement.program;
     let rendered = program.preparation.artifact.fields().rendered();
     let hint = (rendered.events.iter()).find(|event| event.role == "statement_hint");
     let text = hint.map_or(Some(&[][..]), |event| {
         (rendered.sql).get(event.start as usize..event.end as usize)
     });
-    (text.and_then(|text| std::str::from_utf8(text).ok()))
-        .ok_or_else(|| value_error("GUARD_ORIGINAL_HINT"))
+    let hint = (text.and_then(|text| std::str::from_utf8(text).ok()))
+        .ok_or_else(|| value_error("GUARD_ORIGINAL_HINT"))?;
+    Ok(match hint.strip_suffix(' ').and_then(mysql_needs) {
+        Some(needs) if statement.kind != "data" => {
+            let needs = MysqlNeeds {
+                many: None,
+                ..needs
+            };
+            format!("{} ", mysql_hint(needs))
+        }
+        _ => hint.to_owned(),
+    })
 }
 
 /// py: `_project/project_guard_lowering.py:22`
@@ -100,26 +115,31 @@ pub fn original_fragments(program: &GuardProgram) -> Result<Vec<OriginalFragment
         .collect())
 }
 
-/// The names of these columns, which stand last before the opening of a CTE's body.
-fn told(rendered: &RenderedSQL, open: &Arc<RenderingEvent>) -> Vec<String> {
-    let mut events = rendered.events.iter().rev();
-    events.by_ref().find(|event| Arc::ptr_eq(event, open));
-    let columns = events.take_while(|event| event.role.starts_with("kept_"));
-    let columns = columns.filter(|event| event.role == "kept_column");
-    let mut names: Vec<_> = columns
-        .filter_map(|event| rendered.sql.get(event.start as usize..event.end as usize))
-        .map(|name| String::from_utf8_lossy(name).replace('`', ""))
-        .collect();
-    names.reverse();
+/// The names of these columns, by their labels in the CTE's body, which a set or a derived table in
+/// it can repeat.
+pub fn told(rendered: &RenderedSQL, open: &RenderingEvent) -> Vec<String> {
+    let mut names = Vec::new();
+    for pair in rendered.events.windows(2) {
+        let [alias, column] = pair else { continue };
+        let labels = (&*alias.role, &*column.role) == ("kept_alias", "kept_column");
+        if !labels || alias.subject != open.subject {
+            continue;
+        }
+        let name = rendered.sql.get(column.start as usize..column.end as usize);
+        let name = String::from_utf8_lossy(name.unwrap_or_default()).replace('`', "");
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
     names
 }
 
 /// py: `_project/project_guard_lowering.py:42`
 /// Carry only the original final order, without selecting a tie refinement: the extra reads and
-/// the `(name, direction)` order.
+/// the `(name, order)` keys.
 pub fn terminal_order(
     program: &GuardProgram,
-) -> Result<(Vec<OrderRead>, Vec<(String, String)>), Raised> {
+) -> Result<(Vec<OrderRead>, Vec<(String, KeyOrder)>), Raised> {
     let Some(OutputUnit::Unit(Unit::Result(unit))) = program.output.units.last() else {
         return Ok((Vec::new(), Vec::new()));
     };
@@ -153,7 +173,11 @@ pub fn terminal_order(
             ));
             name
         };
-        ordered.push((name, item.direction.clone()));
+        let realization =
+            (item.read.realization.as_deref()).ok_or_else(|| value_error("GUARD_ORDER"))?;
+        let order = KeyOrder::authored(&item.direction, item.nulls, realization)
+            .map_err(|error| value_error(&error.0))?;
+        ordered.push((name, order));
     }
     Ok((extra, ordered))
 }
@@ -281,6 +305,5 @@ pub fn refined_guard_syntax(
     Ok(Statement {
         ctes: query.statement.ctes.clone(),
         query: Arc::new(Select::new(columns, None)),
-        recursive: query.statement.recursive,
     })
 }

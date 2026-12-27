@@ -23,7 +23,7 @@ The second statement has two potential writes. Its `effect.target` names
 both operations together for review. Confirm the predicate, destination
 columns, triggers and transaction behavior in the original system. Avoid
 turning the final `SELECT` into a standalone read. For ordinary read candidates
-see the [query import guide](IMPORT.md).
+see the [query import guide](../../docs/import.md).
 
 ## Read the report
 
@@ -86,6 +86,6 @@ optimizer hint markers even inside strings. The one exception is the
 [hint](../../docs/language.md#mysqls-optimizer-switches) that Pietto writes into
 each MySQL query, byte for byte: it chooses how the server computes the rows and
 not which rows are right, and every command reads the query as if it were absent. The shared parser limits the
-whole file to 256 non-whitespace tokens, eight JOIN keywords and nesting and
-parser recursion limits of 16. Review unsupported scripts in their original
+whole file to 2,048 non-whitespace tokens, 32 JOIN keywords, 32 open brackets and a
+parser recursion limit of 128. Review unsupported scripts in their original
 toolchain, keeping delimiters, transaction boundaries and raw bytes intact.

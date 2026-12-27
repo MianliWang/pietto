@@ -16,11 +16,15 @@ use crate::_project::project_completed_semantics::{
 };
 use crate::py::BoolOrStr;
 use pietto_project_base::_project::project_compiled_schema::{Address, Record, Value};
+use pietto_semantic::semantic::decimal_quotients::Fraction;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 /// The `(realization, problem)` of a `project_sql_emission_rows` resolver: Ok, or `(code, detail)`.
 pub type RowResolved = Result<Arc<Realization>, (&'static str, &'static str)>;
+
+/// One value of the fraction that a Decimal `round` rounds, with its literal.
+pub type DecimalLeaf = (Arc<Realization>, Option<(String, PyValue)>);
 
 /// The `storage` and `domain` dicts of a `Realization`: str keys, JSON scalar values.
 pub type RealizationDict = indexmap::IndexMap<String, pyvalue::json::Value>;
@@ -35,9 +39,20 @@ pub struct Realization {
     pub domain: RealizationDict,
     pub proven_int_range: Option<(i64, i64)>,
     pub binding: bool,
+    /// Whether a slot or a header parameter decides the range or the width. A binding knows those of
+    /// its value, but every binding has the text of the template: no text may follow them.
+    pub varies: bool,
+    /// Whether a binding gives None: what an operator computes from it is None, beside any value.
+    pub absent: bool,
     pub obligation: Option<String>,
-    /// While the width of a Text waits for a binding, the widest of its branches that are proven.
-    pub proven_characters: Option<i128>,
+    /// While the width of a Text or the range of an Int waits for a binding, the most characters or
+    /// the greatest number that it has whatever the binding is, and in a binding the characters that
+    /// chose the CAST of the statement (`written_most`).
+    pub proven_most: Option<i128>,
+    /// The declared collations of the columns that a Text comes from (`source_realization`). They
+    /// stay where the SQL has given the value the binary collation. `lower` and `upper` read them,
+    /// and refuse a `string_agg`, which has none, for its unknown width.
+    pub origins: BTreeSet<String>,
 }
 impl PartialEq for Realization {
     /// Python identity (`eq=False` or a plain class).
@@ -67,9 +82,32 @@ impl Realization {
             domain,
             proven_int_range,
             binding: false,
+            varies: false,
+            absent: false,
             obligation: None,
-            proven_characters: None,
+            proven_most: None,
+            origins: BTreeSet::new(),
         }
+    }
+    /// This value with the origins of the Texts that it is made of, varying where one of them does.
+    #[must_use]
+    pub fn from_texts<'a>(mut self, texts: impl IntoIterator<Item = &'a Realization>) -> Self {
+        self.origins = (texts.into_iter())
+            .inspect(|text| self.varies |= text.varies)
+            .flat_map(|text| text.origins.iter().cloned())
+            .collect();
+        self
+    }
+    /// This value, computed from `values`, varying where one of them does.
+    #[must_use]
+    pub fn varying(self: Arc<Self>, values: &[Arc<Self>]) -> Arc<Self> {
+        if self.varies || !values.iter().any(|value| value.varies) {
+            return self;
+        }
+        Arc::new(Self {
+            varies: true,
+            ..(*self).clone()
+        })
     }
     /// `nullable is True`
     pub fn nullable_true(&self) -> bool {
@@ -103,14 +141,6 @@ impl Cell {
 pub trait CompletionPort: Send + Sync {
     // `pietto._project.project_sql_emission_aggregation.FILTERED_FUNCTIONS` (a value; called from `project_completed_semantics:3451`, `project_completed_semantics:3998`, `project_completed_semantics:5516`)
     // `pietto._project.project_sql_emission_aggregation.SPELLING` (a value; called from `project_completed_semantics:3998`, `project_completed_semantics:5516`)
-    /// `pietto._project.project_sql_emission_aggregation.mysql_compiled_spread_cell` (called from `project_completed_semantics:3568`)
-    fn mysql_compiled_spread_cell(
-        &self,
-        records: &crate::_project::project_completed_semantics::_CompiledRecords,
-        entry: &pietto_project_base::_project::project_compiled_schema::Record,
-    ) -> crate::_project::project_completed_semantics::_Compiled<
-        Option<pietto_project_base::_project::project_compiled_schema::Address>,
-    >;
     /// `pietto._project.project_sql_emission_aggregation.ranked_records` (called from `project_completed_semantics:3016`)
     fn ranked_records(
         &self,
@@ -127,10 +157,7 @@ pub trait CompletionPort: Send + Sync {
         direct_reference: bool,
         realization: Option<&Realization>,
         family: &str,
-        mysql_sum: bool,
-        cell: bool,
         ranked: bool,
-        mysql_s03: bool,
     ) -> Option<(String, String)>;
     /// `pietto._project.project_sql_emission_aggregation.resolved_filtered_problem` (called from `project_completed_semantics:3998`, `project_completed_semantics:5516`)
     fn resolved_filtered_problem(
@@ -138,17 +165,15 @@ pub trait CompletionPort: Send + Sync {
         function: &str,
         inputs: &[(String, Option<Arc<Realization>>)],
         family: &str,
-        mysql_s03: bool,
-        mysql_sum: bool,
     ) -> Option<(String, String)>;
-    /// `pietto._project.project_sql_emission_aggregation.result_realization` (called from `project_completed_semantics:3998`); `argument` is the argument fact's realization
+    /// `pietto._project.project_sql_emission_aggregation.result_realization` (called from `project_completed_semantics:3998`); `argument` is the argument fact's realization, and `fraction` that of a `quantile`
     fn result_realization(
         &self,
         family: &str,
         function: &str,
         argument: Option<&Realization>,
+        fraction: Option<&Realization>,
         retained: &(String, BoolOrStr),
-        window: bool,
     ) -> (Option<Arc<Realization>>, Option<(String, String)>);
     /// `pietto._project.project_sql_emission_aggregation.signature_arity` (called from `project_completed_semantics:3998`, `project_completed_semantics:5516`)
     fn signature_arity(&self, function: &str, count: i64) -> bool;
@@ -170,6 +195,7 @@ pub trait CompletionPort: Send + Sync {
         tag: &str,
         result: &PyValue,
         family: &str,
+        digits: Option<(i64, i64)>,
     ) -> _Compiled<pyvalue::json::Value>;
     /// `pietto._project.project_sql_emission_parameters.parameter_valid` (called from `project_completed_semantics:2618`)
     fn parameter_valid(
@@ -225,12 +251,19 @@ pub trait CompletionPort: Send + Sync {
         inner: &Arc<Realization>,
         nullable: &BoolOrStr,
     ) -> Option<Arc<Realization>>;
-    /// `pietto._project.project_sql_emission_rows.mysql_compiled_cells` (called from `project_completed_semantics:3584`, `project_completed_semantics:4996`): checked, sums, remainders
+    /// A `Duration` under a sign.
+    fn duration_sign(
+        &self,
+        operator: &str,
+        inner: &Arc<Realization>,
+        nullable: &BoolOrStr,
+    ) -> RowResolved;
+    /// `pietto._project.project_sql_emission_rows.mysql_compiled_cells` (called from `project_completed_semantics:3584`, `project_completed_semantics:4996`): checked, remainders
     fn mysql_compiled_cells(
         &self,
         records: &_CompiledRecords,
         entry: &Record,
-    ) -> _Compiled<(BTreeSet<Address>, BTreeSet<Address>, BTreeSet<Address>)>;
+    ) -> _Compiled<(BTreeSet<Address>, BTreeSet<Address>)>;
     /// `pietto._project.project_sql_emission_rows.mysql_compiled_float_join_statement` (called from `project_completed_semantics:2785`, `project_completed_semantics:3584`, `project_completed_semantics:4996`, `project_completed_semantics:6199`, `project_completed_semantics:6240`, `project_completed_semantics:6257`, `project_completed_semantics:6280`, `project_completed_semantics:6295`, `project_completed_semantics:6310`, `project_completed_semantics:6344`)
     fn mysql_compiled_float_join_statement(
         &self,
@@ -239,12 +272,6 @@ pub trait CompletionPort: Send + Sync {
     ) -> crate::_project::project_completed_semantics::_Compiled<
         std::collections::BTreeSet<pietto_project_base::_project::project_compiled_schema::Address>,
     >;
-    /// `pietto._project.project_sql_emission_rows.mysql_s03_compiled` (called from `project_completed_semantics:3584`, `project_completed_semantics:4996`)
-    fn mysql_s03_compiled(
-        &self,
-        records: &_CompiledRecords,
-        entry: &Record,
-    ) -> _Compiled<BTreeSet<Address>>;
     /// `pietto._project.project_sql_emission_rows.parameter_realization` (called from `project_completed_semantics:3584`, `project_completed_semantics:4996`)
     fn parameter_realization(
         &self,
@@ -285,8 +312,10 @@ pub trait CompletionPort: Send + Sync {
         &self,
         family: &str,
         tag: &str,
+        decimal: Option<(i64, i64)>,
         nullable: &BoolOrStr,
-        value: &Realization,
+        value: &Arc<Realization>,
+        origin: Option<&str>,
     ) -> RowResolved;
     /// `pietto._project.project_sql_emission_rows.resolved_comparison_realization` (called from `project_completed_semantics:3584`)
     fn resolved_comparison_realization(
@@ -324,6 +353,14 @@ pub trait CompletionPort: Send + Sync {
         nullable: &BoolOrStr,
         values: &[Arc<Realization>],
     ) -> RowResolved;
+    /// The type of a Decimal `round` of this fraction; `arguments` are the literals after its value.
+    fn resolved_decimal_rounding(
+        &self,
+        family: &str,
+        nullable: &BoolOrStr,
+        fraction: &Fraction<DecimalLeaf>,
+        arguments: &[Option<(String, PyValue)>],
+    ) -> RowResolved;
     /// `pietto._project.project_sql_emission_rows.resolved_scalar_call_realization` (called from `project_completed_semantics:3584`, `project_completed_semantics:4996`); `callable` is the name of `SymbolId(CALLABLE, callable)`
     fn resolved_scalar_call_realization(
         &self,
@@ -336,6 +373,11 @@ pub trait CompletionPort: Send + Sync {
         leaf_operands: bool,
         mysql_checked: bool,
     ) -> RowResolved;
+    /// `project_sql_emission_rows::written_most`: the characters of a Text in the query itself.
+    fn written_most(&self, value: &Realization) -> Option<i128>;
+    /// `project_sql_emission_rows::cast_text`: the Text of a MySQL `concat` or `replace` in a
+    /// binding of a query that has `written` characters there.
+    fn cast_text(&self, text: &Arc<Realization>, written: i128) -> Option<Arc<Realization>>;
     /// `pietto._project.project_sql_emission_rows.scalar_read_realization` (called from `project_completed_semantics:3584`)
     fn scalar_read_realization(
         &self,
@@ -346,6 +388,12 @@ pub trait CompletionPort: Send + Sync {
         &self,
         realization: &std::sync::Arc<Realization>,
     ) -> Option<std::sync::Arc<Realization>>;
+    /// `project_sql_emission_rows::binary_realization`: a key of GROUP BY or DISTINCT as the
+    /// statement shows it.
+    fn binary_realization(
+        &self,
+        realization: &std::sync::Arc<Realization>,
+    ) -> std::sync::Arc<Realization>;
     /// `pietto._project.project_sql_emission_sets.resolved_column_realization` (called from `project_completed_semantics:4230`); `inputs` are the input facts' realizations
     fn resolved_column_realization(
         &self,
@@ -363,14 +411,14 @@ pub trait CompletionPort: Send + Sync {
     fn count_upper(&self) -> &'static [(&'static str, i64)];
     /// `pietto._project.project_sql_emission_verification._COUNT_STORAGE` (family -> storage kind)
     fn count_storage(&self) -> &'static [(&'static str, &'static str)];
-    /// `pietto._project.project_sql_emission_verification._aggregate_result_realization` (called from `project_completed_semantics:5513`); `argument` is the argument fact's realization. Err (here and in the four below): a raised ValueError's message, or the raised exception's class name (`KeyError`, `TypeError`, ...)
+    /// `pietto._project.project_sql_emission_verification._aggregate_result_realization` (called from `project_completed_semantics:5513`); `argument` is the argument fact's realization, and `fraction` that of a `quantile`. Err (here and in the four below): a raised ValueError's message, or the raised exception's class name (`KeyError`, `TypeError`, ...)
     fn _aggregate_result_realization(
         &self,
         family: &str,
         function: &str,
         argument: Option<&Realization>,
+        fraction: Option<&Realization>,
         retained: &(String, BoolOrStr),
-        window: bool,
     ) -> Result<Arc<Realization>, &'static str>;
     /// `pietto._project.project_sql_emission_verification._window_result_realization` (called from `project_completed_semantics:5786`); `argument` is the one value argument, `WindowArgument(0, "value", argument)`
     fn _window_result_realization(
@@ -696,7 +744,8 @@ impl DecimalValue {
 
 /// Moved down from `pietto-plan` with `PyValue` (an impl of a foreign trait lives with its type).
 impl From<&pietto_ast::ast_nodes::LiteralValue> for PyValue {
-    /// A source literal's value as the SQL layer holds it.
+    /// A source literal's value as the SQL layer holds it: a caller that knows the literal's type
+    /// passes `value.typed(name)`.
     fn from(value: &pietto_ast::ast_nodes::LiteralValue) -> Self {
         let date = |d: &pietto_ast::ast_nodes::Date| Date {
             year: i32::from(d.year),
@@ -708,7 +757,9 @@ impl From<&pietto_ast::ast_nodes::LiteralValue> for PyValue {
             pietto_ast::ast_nodes::LiteralValue::Bool(flag) => PyValue::Bool(*flag),
             pietto_ast::ast_nodes::LiteralValue::Int(int) => PyValue::Int(int.clone()),
             pietto_ast::ast_nodes::LiteralValue::Float(float) => PyValue::Float(*float),
-            pietto_ast::ast_nodes::LiteralValue::Decimal(number) => PyValue::Float(number.to_f64()),
+            pietto_ast::ast_nodes::LiteralValue::Decimal(number) => {
+                PyValue::Decimal(DecimalValue::Finite((**number).clone()))
+            }
             pietto_ast::ast_nodes::LiteralValue::Str(text) => {
                 PyValue::Str(pyvalue::PyStr::from(text))
             }

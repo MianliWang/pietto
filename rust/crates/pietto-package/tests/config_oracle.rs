@@ -307,3 +307,60 @@ fn run() {
     eprintln!("config: {} / {cells} cells equal", cells - failures);
     assert_eq!(failures, 0);
 }
+
+/// `[contract.FAMILY]`, which the oracle's configuration has not: schema 2 and 4 carry its files
+/// by family, each key optional; schema 1 and 3 refuse the table.
+#[test]
+fn contract_files_are_carried_by_family() {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("config-contract");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let sources = "[sources]\ninclude = [\"*.pietto\"]\n";
+    let package = "[package]\npath = \".\"\nnamespace = \"n\"\nname = \"a\"\nversion = \"1.0.0\"\n";
+    let environment = format!("{package}[capability_environment]\n");
+    for (schema, tables, admitted) in [
+        (1, sources, false),
+        (2, sources, true),
+        (3, package, false),
+        (4, environment.as_str(), true),
+    ] {
+        let config = format!(
+            "schema_version = {schema}\n{tables}[contract.postgres]\n\
+             emission_contract = \"contracts/pg.json\"\nsnapshot = \"snapshots/pg.json\"\n\
+             [contract.duckdb]\nsnapshot = \"duck.json\"\n"
+        );
+        std::fs::write(root.join("pietto.toml"), config).unwrap();
+        let loaded = load_project_config(&StrOrPath::Path(root.clone()), 1000);
+        let Some(config) = &loaded.config else {
+            assert!(!admitted, "{:?}", loaded.errors);
+            assert_eq!(
+                loaded.errors[0].message,
+                "Project configuration contains unsupported top-level key: contract."
+            );
+            continue;
+        };
+        assert!(admitted, "schema {schema}");
+        let files: Vec<_> = config
+            .contracts
+            .iter()
+            .map(|(family, files)| {
+                (
+                    family.as_str(),
+                    files.emission_contract.as_deref(),
+                    files.snapshot.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            files,
+            [
+                ("duckdb", None, Some("duck.json")),
+                (
+                    "postgres",
+                    Some("contracts/pg.json"),
+                    Some("snapshots/pg.json")
+                ),
+            ]
+        );
+    }
+}

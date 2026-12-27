@@ -328,6 +328,64 @@ def test_let_inline_expansion_is_bounded_on_read_paths(
     assert (location.line, location.column) == _position(source, select[4:])
 
 
+@pytest.mark.parametrize(
+    ("count", "test", "culprits"),
+    [
+        (13, "v{0} and v{0}", None),
+        # The first test that is too long is told, not each one that reads it.
+        (14, "v{0} and v{0}", [""]),
+        (40, "v{0} and v{0}", [""]),
+        # A test is a query of its own, whose nesting the server limits.
+        (330, "v{0}", None),
+    ],
+)
+def test_let_inline_expansion_counts_the_test_of_an_any(
+    count: int, test: str, culprits: list[str] | None
+) -> None:
+    # Before, no `any(...)` counted: `check` accepted the query, and emission
+    # wrote each binding again for each read, with 18 of them out of memory.
+    lets = "".join(
+        f"    let v{k} = any(o.id == 1 and {test.format(k - 1)} for o in others)\n"
+        for k in range(1, count + 1)
+    )
+    source = (
+        'source others: Order = postgres.table("others")\n\n'
+        "query chained:\n    from orders\n    let v0 = amount > 0\n"
+        + lets
+        + f"    select id, x = v{count}\n"
+    )
+    semantic = _analyze_relation(source)
+
+    assert [(d.code, d.message) for d in semantic.diagnostics] == [
+        (
+            "PIE-S2328",
+            "Expression exceeds the single-file let inline expansion limit of "
+            "100000 expression nodes after inlining the let bindings it reads"
+            + (f" (first at let binding {culprit})" if culprit else ""),
+        )
+        for culprit in culprits or ()
+    ]
+
+
+def test_each_any_that_is_too_long_by_itself_has_its_error() -> None:
+    lets = _let_chain(17, "{previous} + {previous}")
+    source = (
+        'source others: Order = postgres.table("others")\n\n'
+        f"query chained:\n    from orders\n{lets}"
+        "    let first = any(o.id == v16 for o in others)\n"
+        "    let second = any(o.id == v16 + 1 for o in others)\n"
+        "    let third = any(o.id == 1 and first and second for o in others)\n"
+        "    select id, first, third, last = v16, "
+        "own = any(o.id == v16 and third for o in others)\n"
+    )
+    semantic = _analyze_relation(source)
+
+    assert [(d.code, d.location.line) for d in semantic.diagnostics] == [
+        ("PIE-S2328", _position(source, text)[0])
+        for text in ("o.id == v16 for", "o.id == v16 + 1", "last = v16")
+    ]
+
+
 @pytest.mark.parametrize("count", [61, 62, 63, 64, 127, 200])
 def test_let_inline_expansion_count_does_not_wrap(count: int) -> None:
     # Each binding reads the one before twice, so the inlined size doubles
@@ -588,7 +646,7 @@ def test_a_let_name_bound_through_null_is_typed_as_its_value_written_there() -> 
             16,
             13,
             "`/` of two Int values truncates in SQL (`7 / 2` is 3, not 3.5); "
-            "write `Float(x) / y` for a fractional result",
+            "write `Float(x) / y`, or `Decimal(x) / y` except on SQLite, for a fractional result",
         ),
     ]
     # `q`'s PIE-S2106 above reads `j` as Int; explain prints no types with errors.
@@ -625,7 +683,7 @@ def test_a_let_name_over_an_unknown_row_is_typed_as_its_binding() -> None:
             16,
             13,
             "`/` of two Int values truncates in SQL (`7 / 2` is 3, not 3.5); "
-            "write `Float(x) / y` for a fractional result",
+            "write `Float(x) / y`, or `Decimal(x) / y` except on SQLite, for a fractional result",
         ),
     ]
     # `q`'s PIE-S2106 above reads `u` as Int; explain prints no types with errors.

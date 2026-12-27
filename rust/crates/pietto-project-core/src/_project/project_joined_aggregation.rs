@@ -12,26 +12,32 @@
     clippy::enum_variant_names
 )] // Python names kept (RS-6)
 
-use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::{Arc, LazyLock};
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, LazyLock, PoisonError};
 
 use indexmap::{IndexMap, IndexSet};
 use pietto_ast::ast_nodes::{
-    Ast, CallExpr, Definition, Expr, GroupByClause, GroupByItem, Id, NameExpr, NameOrDotted,
-    NodeId, SatisfyingClause, SelectItem,
+    Ast, CallExpr, Definition, Expr, GroupByClause, GroupByItem, Id, JoinClause, NameExpr,
+    NameOrDotted, NodeId, SatisfyingClause, SelectItem,
 };
 use pietto_ast::codec::encode_document;
 use pietto_diag::errors::{Diagnostic, Severity};
 use pietto_project_base::_project::project_compiled_schema::{
-    Address, CompiledError, MAX_RECORDS, Record, Records, ScalarValue, Value, predicate_equalities,
+    Address, CompiledError, LATEST_ROW, MAX_RECORDS, READ_ONCE, Record, Records, Value,
+    compiled_grouping_sets, is_join_law, predicate_equalities,
 };
 use pietto_project_base::moved::_project::project_compiled_verification::need;
+use pietto_semantic::py::LetBindingOrSelectItem;
 use pietto_semantic::semantic::aggregates as semantic_aggregates;
+use pietto_semantic::semantic::catalog::GROUPING_FLAG_NAMES;
 use pietto_semantic::semantic::expressions::{
-    _call_diagnostic, _check_inlined_argument, _reads_only_null, comparison_literals,
-    infer_row_expression, query_parameter_value_type, resolved_comparison_value_type,
+    _builtin_value_type, _call_diagnostic, _check_inlined_argument, _join_nullability,
+    _reads_only_null, comparison_diagnostic, comparison_literals, conditional_part_errors,
+    constants_follow, decimal_constant_type, junction_way, query_parameter_value_type,
+    resolved_comparison_value_type, type_quantile_fraction, with_way,
 };
+use pietto_semantic::semantic::generators::{GROUP_SOURCE, generator_of, joined_test_diagnostic};
 use pietto_semantic::semantic::group_by as semantic_group_by;
 use pietto_semantic::semantic::join_rows::{
     self, _merge_bounds, _only_null, _unknown, Answer, Bounds, JoinSide, KeyMatch, RegionJoin,
@@ -41,26 +47,35 @@ pub use pietto_semantic::semantic::join_rows::{
     _held, Atom, IntConst, LeafKey, Literal, Shape, UseKey, UseSet, Values, expression_values,
     never_true, written_values,
 };
-use pietto_semantic::semantic::model::{RowSchema, TypeKind, ValueType, ValueTypeKind};
+use pietto_semantic::semantic::let_bindings as semantic_lets;
+use pietto_semantic::semantic::model::{
+    CheckMode, EffectiveNullability, RowSchema, TypeKind, ValueType, ValueTypeKind,
+};
+use pietto_semantic::semantic::premises::Relied;
+use pietto_semantic::semantic::relation_schemas::_unnamed_projection_diagnostic;
 use pietto_semantic::semantic::satisfying as semantic_satisfying;
+use pietto_semantic::semantic::total_order::once;
+use pietto_semantic::semantic::typed_places::keep_typed;
 
+use crate::_project::aggregate_grouped_schema::infer_composition;
 use crate::_project::existence_values::{ProjectAnyReference, ProjectAnyValue};
 use crate::moved::_project::project_query_block_ir::CompiledIRReference;
-use crate::ports::{CompiledIrBlock, CompiledIrOperator};
+use crate::ports::{CompiledIrBlock, CompiledIrOperator, PyValue};
 
 use crate::_project::model::{
     ProjectAggregateCompositionResultFact, ProjectAggregateLeafFact, ProjectRowFieldNullability,
 };
+use crate::_project::module_catalog::occ_def_raw;
 use crate::_project::project_current_join_inputs::ProjectCurrentSourceField;
 use crate::_project::project_current_joins::{
-    ProjectCurrentBinaryJoin, ProjectCurrentJoinRegion, compiled_forward_at_most_one,
-    compiled_grouped_input, compiled_grouped_key_match, current_forward_at_most_one,
+    _matched_key, ProjectCurrentBinaryJoin, ProjectCurrentJoinRegion, compiled_forward_at_most_one,
+    compiled_grouped_input, compiled_grouped_key_match, compiled_latest_one,
     current_grouped_key_match,
 };
 use crate::_project::project_grain::{
-    _compile_grain_dependency_index, CompiledGrainFactorIdentity, ProjectGrainBasisState,
-    ProjectGrainDependencyFact, ProjectGrainDependencyIndex, ProjectGrainFactorIdentity,
-    ProjectGrainFactorSet, grain_dependency_closure,
+    CompiledGrainFactorIdentity, ProjectGrainBasisState, ProjectGrainDependencyFact,
+    ProjectGrainDependencyIndex, ProjectGrainFactorIdentity, ProjectGrainFactorSet,
+    grain_dependency_closure,
 };
 use crate::_project::project_ir::ProjectIRJoinInputUseOccurrence;
 use crate::_project::project_ir_joins::{_introduction_use, _is_join_factor, JoinUseRef};
@@ -81,18 +96,20 @@ use crate::_project::project_joined_row_filter::{
 };
 use crate::_project::project_joined_row_semantics::ProjectJoinedRowFieldSemantics;
 use crate::_project::project_multifact::{
-    _common_grain, _compare_grains, _factor_set, _localized_input_factors, _same_arcs,
-    CompiledGrainUse, CompiledMultiFactRegion, CompiledMultiplicityExposure,
+    _compare_grains, _factor_set, _localized_input_factors, _same_arcs, CompiledGrainUse,
+    CompiledMultiFactRegion, CompiledMultiplicityExposure, GrainPairs,
     ProjectCommonGrainCandidateEvidence, ProjectCommonGrainResult, ProjectCommonGrainStatus,
     ProjectCurrentMultiFactRegion, ProjectCurrentMultiplicityExposure, ProjectFactContextualGrain,
     ProjectFactGrainComparison, ProjectMultiFactMultiplicityRisk, ProjectMultiFactRequirement,
-    ProjectMultiFactStructuralAlignment, build_compiled_region, verify_compiled_grain_comparison,
-    verify_compiled_region,
+    ProjectMultiFactStructuralAlignment, RegionOrphans, build_compiled_region,
+    verify_compiled_grain_comparison, verify_compiled_region,
 };
+use crate::_project::project_once::{ProjectReads, Reader, model_reads};
 use crate::_project::project_relationship_uses::ProjectRelationBindingOccurrence;
+use crate::_project::project_reliances::least;
 use crate::_project::project_row_keys::ProjectRowUniquenessStrength;
 use crate::_project::project_scalar_namespaces::{
-    _shape_value_types, ProjectConcreteJoinedNamespaceExpression,
+    _authored_bindings, _shape_value_types, ProjectConcreteJoinedNamespaceExpression,
     ProjectJoinedLetReferenceResolution, ProjectJoinedLetValue,
     ProjectJoinedNamespaceExpressionResult, ProjectJoinedNamespaceReferenceResolution,
     ProjectJoinedScalarNamespace, ProjectNonConcreteJoinedNamespaceExpression,
@@ -103,6 +120,7 @@ use crate::_project::project_scalar_references::{
     _name_expr, ProjectScalarEnvironmentField, ProjectScalarReferenceOccurrence,
     ProjectScalarReferenceResolution,
 };
+use crate::_project::project_value_fds::Mask;
 use crate::_project::row_dependency_graph::_expression_location;
 use crate::_project::row_expression_type_facts::{
     is_nested_relation_field, nested_reference_diagnostic, scalar_field_reference_leaves,
@@ -310,6 +328,10 @@ pub fn _direct_field_resolution(
                     .as_ref()
                     .map(|target| _field_semantics(input_filter, target))
                     .transpose()?;
+                if let Some(field) = &field {
+                    let found = &field.scalar_field.value_type;
+                    keep_typed(ast, _name_expr(&current), None, found);
+                }
                 return Ok((resolutions, field, false));
             }
             ProjectJoinedNamespaceReferenceResolution::ProjectJoinedLetReferenceResolution(
@@ -792,7 +814,7 @@ impl ProjectJoinedAggregateOccurrence {
             });
             if !exact
                 || (self.field_dependencies.is_empty()
-                    && !_is_let_extremum(
+                    && !_needs_no_field(
                         ast,
                         &self.function_name,
                         first,
@@ -1227,6 +1249,9 @@ struct _FieldDependencies<'a> {
     ast: &'a Ast,
     input_filter: &'a Arc<ProjectConcreteJoinedRowFilter>,
     dependencies: Vec<_ResolvedFieldDependency>,
+    /// The `let` values read so far. Each gives its fields where the walk first meets it: a chain of
+    /// them that each read the last twice has a path to the first for each of 2^n readings.
+    followed: HashSet<*const ProjectJoinedLetValue>,
 }
 
 impl _FieldDependencies<'_> {
@@ -1246,6 +1271,9 @@ impl _FieldDependencies<'_> {
                     return Err(value_error(
                         "Exact LET prefixes cannot change capture identity or contain a cycle.",
                     ));
+                }
+                if !self.followed.insert(Arc::as_ptr(target)) {
+                    return Ok(());
                 }
                 let mut path = let_path.to_vec();
                 path.push(target.clone());
@@ -1327,6 +1355,9 @@ impl _FieldDependencies<'_> {
                             if let_path.iter().any(|item| Arc::ptr_eq(item, authority)) {
                                 return Err(value_error("ANY LET dependency requires its exact joined prefix."));
                             }
+                            if !self.followed.insert(Arc::as_ptr(authority)) {
+                                continue;
+                            }
                             let mut path = let_path.to_vec();
                             path.push(authority.clone());
                             self.visit(
@@ -1399,6 +1430,7 @@ pub fn _resolved_field_dependencies(
         ast,
         input_filter,
         dependencies: Vec::new(),
+        followed: HashSet::new(),
     };
     walk.visit(namespace, expression, &[], existence_values)?;
     Ok(walk.dependencies)
@@ -1571,6 +1603,12 @@ pub fn _aggregate_attempt(
             diagnostics,
         )
     };
+    let blockers = |ast: &Ast, analysis: &Analysis| match analysis {
+        Analysis::ProjectNonConcreteJoinedNamespaceExpression(analysis) => {
+            _reference_blocker_diagnostics(ast, analysis)
+        }
+        Analysis::ProjectConcreteJoinedNamespaceExpression(_) => Vec::new(),
+    };
     if let Some(nested) = semantic_aggregates::nested_semantic_aggregate(ast, expression) {
         let diagnostic = semantic_aggregates::nested_aggregate_diagnostic(ast, nested);
         return issue(ast, Kind::Nested, None, vec![diagnostic]);
@@ -1585,6 +1623,19 @@ pub fn _aggregate_attempt(
     if ast.get(item).alias.is_none() {
         let diagnostic = semantic_aggregates::aggregate_alias_required_diagnostic(ast, call);
         return issue(ast, Kind::AliasRequired, None, vec![diagnostic]);
+    }
+    // The plan of these rows has no form for a generator over the group.
+    if let Some(generator) =
+        generator_of(ast, call.raw()).filter(|id| ast.get(*id).source == [GROUP_SOURCE])
+    {
+        let way = "join in one query, then group it in another that reads it with `from`";
+        let diagnostic = joined_test_diagnostic(ast, call, generator, way);
+        return issue(
+            ast,
+            Kind::ArgumentExpressionUnsupported,
+            None,
+            vec![diagnostic],
+        );
     }
     let arguments = ast.get(call).arguments.clone();
     if !semantic_aggregates::is_supported_semantic_aggregate_arity(
@@ -1639,6 +1690,24 @@ pub fn _aggregate_attempt(
                 return Ok(blocker);
             }
         }
+        if GROUPING_FLAG_NAMES.contains(&function_name.as_str()) {
+            // No key of a flag after the first one is read again, so an unknown name in it is named here.
+            let mut blocked: Vec<Analysis> = Vec::new();
+            for &key in arguments.iter().skip(1) {
+                let key = analyze_project_joined_namespace_expression(
+                    ast,
+                    &input_filter.namespace,
+                    key,
+                    None,
+                );
+                blocked.extend(Some(key).filter(|key| !blockers(ast, key).is_empty()));
+            }
+            if let Some(blocker) = blocked.first().cloned() {
+                let all = std::iter::once(&first).chain(&blocked);
+                let diagnostics = all.flat_map(|key| blockers(ast, key)).collect();
+                return issue(ast, Kind::ArgumentNonConcrete, Some(blocker), diagnostics);
+            }
+        }
         let mut analysis = match first {
             Analysis::ProjectNonConcreteJoinedNamespaceExpression(analysis) => {
                 let mut diagnostics = _reference_blocker_diagnostics(ast, &analysis);
@@ -1655,6 +1724,12 @@ pub fn _aggregate_attempt(
                     .blocking_resolutions
                     .iter()
                     .all(|resolution| refused_read(ast, resolution, &written))
+                    && conditional_part_errors(
+                        ast,
+                        analysis.normalized_expression(),
+                        &analysis.diagnostics,
+                    )
+                    .is_empty()
                     && !_unfit_argument_alone(
                         ast,
                         &function_name,
@@ -1663,18 +1738,22 @@ pub fn _aggregate_attempt(
                         &let_expansions,
                     )
                 {
-                    diagnostics.push(
-                        semantic_aggregates::deferred_argument_expression_diagnostic(
-                            ast,
-                            call,
-                            true,
-                            semantic_aggregates::RefusedArgument::Untyped(
-                                Some(&analysis.value_types),
-                                None,
-                            ),
-                            Some(&let_expansions),
+                    // A `let` without a type, such as `w = None`, is still the value to name.
+                    let mut lets = let_expansions;
+                    for id in _authored_bindings(ast, &analysis.namespace.binding_environment) {
+                        let binding = ast.get(id);
+                        (lets.entry(binding.name.clone())).or_insert(binding.expression);
+                    }
+                    diagnostics.push(refused_argument(ast, input_filter)(
+                        ast,
+                        call,
+                        semantic_aggregates::RefusedArgument::Untyped(
+                            Some(&analysis.value_types),
+                            None,
                         ),
-                    );
+                        Some(&lets),
+                        false,
+                    ));
                 }
                 return issue(
                     ast,
@@ -1697,8 +1776,8 @@ pub fn _aggregate_attempt(
                     None,
                 )
         {
-            // Its fraction, a Float literal that reads no row, is typed beside
-            // the argument, as a single-input aggregate types every argument.
+            // Its fraction, a literal that reads no row, is typed beside the
+            // argument, as a single-input aggregate types every argument.
             let mut value_types = analysis.value_types.clone();
             value_types.extend(
                 fraction
@@ -1706,6 +1785,7 @@ pub fn _aggregate_attempt(
                     .iter()
                     .map(|(node, value)| (*node, value.clone())),
             );
+            type_quantile_fraction(ast, arguments[1], &analysis.value_type, &mut value_types);
             analysis = _with_value_types(ast, &analysis, value_types);
         }
         argument_analysis = Some(analysis.clone());
@@ -1732,12 +1812,12 @@ pub fn _aggregate_attempt(
             )
             && !_is_let_extremum(ast, &function_name, argument, &let_expansions)
         {
-            let diagnostic = semantic_aggregates::deferred_argument_expression_diagnostic(
+            let diagnostic = refused_argument(ast, input_filter)(
                 ast,
                 call,
-                true,
                 semantic_aggregates::RefusedArgument::Typed(&value_type),
                 Some(&let_expansions),
+                false,
             );
             return issue(
                 ast,
@@ -1751,8 +1831,14 @@ pub fn _aggregate_attempt(
             &value_type,
         ) {
             let shown = _shown_argument_type(ast, input_filter, argument, &value_type)?;
-            let diagnostic =
-                semantic_aggregates::wrong_argument_type_diagnostic(ast, call, &shown, true);
+            let diagnostic = semantic_aggregates::wrong_argument_type_diagnostic(
+                ast,
+                call,
+                &shown,
+                &value_type,
+                Some(&let_expansions),
+                None,
+            );
             return issue(ast, Kind::WrongArgumentType, concrete(), vec![diagnostic]);
         }
         let argument_form = if _is_extremum_name(&function_name) {
@@ -1768,12 +1854,12 @@ pub fn _aggregate_attempt(
             Some(&let_expansions),
             false,
         ) {
-            let diagnostic = semantic_aggregates::deferred_argument_expression_diagnostic(
+            let diagnostic = refused_argument(ast, input_filter)(
                 ast,
                 call,
-                true,
                 semantic_aggregates::RefusedArgument::Typed(&value_type),
                 Some(&let_expansions),
+                false,
             );
             return issue(
                 ast,
@@ -1826,10 +1912,9 @@ pub fn _aggregate_attempt(
         &function_name,
         argument_type.as_deref(),
     ) else {
-        let diagnostic = semantic_aggregates::deferred_argument_expression_diagnostic(
+        let diagnostic = refused_argument(ast, input_filter)(
             ast,
             call,
-            true,
             argument_type.as_deref().map_or(
                 semantic_aggregates::RefusedArgument::Untyped(
                     argument_analysis
@@ -1840,6 +1925,7 @@ pub fn _aggregate_attempt(
                 semantic_aggregates::RefusedArgument::Typed,
             ),
             Some(&_let_expansions(ast, input_filter)),
+            false,
         );
         return issue(
             ast,
@@ -1848,6 +1934,15 @@ pub fn _aggregate_attempt(
             vec![diagnostic],
         );
     };
+    if let Some(refusal) = argument_type
+        .as_deref()
+        .and_then(|value| semantic_aggregates::unknown_places_diagnostic(ast, call, value))
+    {
+        return issue(ast, Kind::WrongArity, None, vec![refusal]);
+    }
+    let result_type =
+        semantic_aggregates::with_quantile_digits(ast, call, argument_type.as_deref(), result_type);
+    keep_typed(ast, expression, argument_type.as_ref(), &result_type);
     // An aggregate passed to a def is its result, which must fit the parameter
     // (PIE-S2395) as in a single file.
     let mut unfit = Vec::new();
@@ -1862,7 +1957,7 @@ pub fn _aggregate_attempt(
     }
     if let Some(&first) = arguments.first()
         && dependencies.is_empty()
-        && !_is_let_extremum(
+        && !_needs_no_field(
             ast,
             &function_name,
             first,
@@ -1871,12 +1966,12 @@ pub fn _aggregate_attempt(
     {
         // An argument that reads no JOIN field, such as `string_agg("x",
         // ...)`, links the aggregate to no JOIN side; only MIN and MAX of a
-        // `let:` name need none (A12), as the occurrence requires. It is the
-        // last check, so the checks above keep their diagnostics.
-        let diagnostic = semantic_aggregates::deferred_argument_expression_diagnostic(
+        // `let:` name (A12), the flags of a key and a value that an `any(...)`
+        // decides need none, as the occurrence requires. It is the last check,
+        // so the checks above keep their diagnostics.
+        let diagnostic = refused_argument(ast, input_filter)(
             ast,
             call,
-            true,
             argument_type.as_deref().map_or(
                 semantic_aggregates::RefusedArgument::Untyped(
                     argument_analysis
@@ -1887,6 +1982,7 @@ pub fn _aggregate_attempt(
                 semantic_aggregates::RefusedArgument::Typed,
             ),
             Some(&_let_expansions(ast, input_filter)),
+            false,
         );
         return issue(
             ast,
@@ -1987,12 +2083,12 @@ pub fn _tuple_aggregate_attempt(
     )
     .or_else(|| {
         (concrete.len() != analyses.len()).then(|| {
-            semantic_aggregates::deferred_argument_expression_diagnostic(
+            refused_argument(ast, input_filter)(
                 ast,
                 expression,
-                true,
                 semantic_aggregates::RefusedArgument::Untyped(None, None),
                 Some(&let_expansions),
+                false,
             )
         })
     }) {
@@ -2110,6 +2206,34 @@ pub fn _is_let_extremum(
 ) -> bool {
     _is_extremum_name(function_name)
         && matches!(argument, Expr::NameExpr(id) if let_expansions.contains_key(&ast.get(id).name))
+}
+
+/// Whether an aggregate of `argument` reads no field of the JOIN rows and is one of them all the same:
+/// MIN and MAX of a `let` name, a flag of a key, which can be a constant, and a value that an `any(...)`
+/// decides, as in a single file.
+fn _needs_no_field(
+    ast: &Ast,
+    function_name: &str,
+    argument: Expr,
+    let_expansions: &IndexMap<String, Expr>,
+) -> bool {
+    if GROUPING_FLAG_NAMES.contains(&function_name)
+        || _is_let_extremum(ast, function_name, argument, let_expansions)
+    {
+        return true;
+    }
+    let (mut pending, mut seen) = (vec![argument], HashSet::new());
+    while let Some(node) = pending.pop() {
+        if !seen.insert(node) {
+            continue;
+        }
+        match node {
+            Expr::AnyExpr(_) => return true,
+            Expr::NameExpr(id) => pending.extend(let_expansions.get(&ast.get(id).name)),
+            _ => pending.extend(semantic_aggregates::child_expressions(ast, node)),
+        }
+    }
+    false
 }
 
 /// py: `_project/project_joined_aggregation.py:1352`
@@ -2263,6 +2387,7 @@ impl ProjectJoinedStageOutputOccurrence {
             if keys_exact {
                 for (part, key) in &self.composition_group_keys {
                     let (input_filter, value_type) = _any_key_parts(key);
+                    let shown = shown_key_type(ast, input_filter, key)?;
                     if !Arc::ptr_eq(input_filter, &self.input_filter)
                         || _group_key_expression(
                             ast,
@@ -2275,7 +2400,13 @@ impl ProjectJoinedStageOutputOccurrence {
                         || !composition
                             .expression_value_types
                             .get(part)
-                            .is_some_and(|found| Arc::ptr_eq(found, value_type))
+                            .is_some_and(|found| {
+                                if Arc::ptr_eq(&shown, value_type) {
+                                    Arc::ptr_eq(found, value_type)
+                                } else {
+                                    **found == *shown
+                                }
+                            })
                     {
                         keys_exact = false;
                         break;
@@ -2291,7 +2422,10 @@ impl ProjectJoinedStageOutputOccurrence {
                 || !composition
                     .expression_value_types
                     .get(&expression)
-                    .is_some_and(|found| Arc::ptr_eq(found, &self.value_type))
+                    .is_some_and(|found| {
+                        Arc::ptr_eq(found, &self.value_type)
+                            || self.value_type.kind == ValueTypeKind::Unknown
+                    })
                 || !leaves_exact
                 || !keys_exact
             {
@@ -2309,13 +2443,18 @@ impl ProjectJoinedStageOutputOccurrence {
                     )
                 })
                 .collect();
-            values.extend(
-                self.composition_group_keys
-                    .iter()
-                    .map(|(part, key)| (*part, _any_key_parts(key).1.clone())),
-            );
+            for (part, key) in &self.composition_group_keys {
+                values.insert(*part, shown_key_type(ast, &self.input_filter, key)?);
+            }
             let mut diagnostics = Vec::new();
-            let expected = _infer_composition(ast, expression, &mut values, &mut diagnostics);
+            let expected = infer_composition(
+                ast,
+                expression,
+                None,
+                &_averaged_types(&self.composition_aggregates),
+                &mut values,
+                &mut diagnostics,
+            );
             if !diagnostics.is_empty()
                 || *expected != *self.value_type
                 || !values.keys().eq(composition.expression_value_types.keys())
@@ -2340,8 +2479,10 @@ impl ProjectJoinedStageOutputOccurrence {
         if self.role == ProjectJoinedStageOutputRole::GroupKey {
             let exact = if let Some(key) = &self.group_key {
                 let (input, ty) = _any_key_parts(key);
+                let shown = shown_key_type(ast, input, key)?;
                 Arc::ptr_eq(input, &self.input_filter)
-                    && Arc::ptr_eq(ty, &self.value_type)
+                    && (Arc::ptr_eq(ty, &self.value_type) || *shown == *self.value_type)
+                    && shown.nullability == self.value_type.nullability
                     && _group_key_expression(ast, input, expression, std::slice::from_ref(key))?
                         .as_ref()
                         == Some(key)
@@ -2368,6 +2509,50 @@ impl ProjectJoinedStageOutputOccurrence {
     }
 }
 
+/// The types of the arguments of `aggregates`.
+fn _averaged_types(
+    aggregates: &[Arc<ProjectJoinedAggregateOccurrence>],
+) -> IndexMap<Expr, Arc<ValueType>> {
+    (aggregates.iter())
+        .flat_map(_aggregate_argument_value_types)
+        .collect()
+}
+
+/// The keys that a group of every grouping set holds, all of a plain GROUP BY: what a proof about
+/// each group may rest on. A set that has more keys has smaller groups.
+pub fn keys_of_every_set(
+    ast: &Ast,
+    clause: Option<Id<GroupByClause>>,
+    group_keys: &[ProjectJoinedAnyGroupKey],
+) -> Vec<ProjectJoinedAnyGroupKey> {
+    use pietto_semantic::semantic::grouping_sets::totalled;
+    (group_keys.iter())
+        .filter(|key| clause.is_none_or(|clause| !totalled(ast, clause, _key_item(key))))
+        .cloned()
+        .collect()
+}
+
+/// The type of `key` where the groups show it: it may be None in the rows that total it.
+fn shown_key_type(
+    ast: &Ast,
+    input_filter: &Arc<ProjectConcreteJoinedRowFilter>,
+    key: &ProjectJoinedAnyGroupKey,
+) -> Checked<Arc<ValueType>> {
+    let value_type = _any_key_parts(key).1;
+    let definition = _definition(input_filter)?;
+    let totalled = _group_by_clause(ast, &definition).is_some_and(|clause| {
+        pietto_semantic::semantic::grouping_sets::totalled(ast, clause, _key_item(key))
+    });
+    Ok(if totalled {
+        Arc::new(ValueType {
+            nullability: EffectiveNullability::Nullable,
+            ..(**value_type).clone()
+        })
+    } else {
+        value_type.clone()
+    })
+}
+
 /// `key.input_filter` and `key.value_type` of either group-key variant.
 fn _any_key_parts(
     key: &ProjectJoinedAnyGroupKey,
@@ -2382,29 +2567,9 @@ fn _any_key_parts(
     }
 }
 
-/// `infer_row_expression(expression, RowSchema(), values, diagnostics, report_unknown_name=True)`.
-fn _infer_composition(
-    ast: &Ast,
-    expression: Expr,
-    values: &mut IndexMap<Expr, Arc<ValueType>>,
-    diagnostics: &mut Vec<Arc<Diagnostic>>,
-) -> Arc<ValueType> {
-    infer_row_expression(
-        ast,
-        expression,
-        &RowSchema::default(),
-        values,
-        diagnostics,
-        true,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        &[],
-    )
+/// The type of a GROUP BY key in the rows that are grouped.
+pub(crate) fn key_type(key: &ProjectJoinedAnyGroupKey) -> &ValueType {
+    _any_key_parts(key).1
 }
 
 /// py: `_project/project_joined_aggregation.py:1553`
@@ -2430,6 +2595,8 @@ pub enum ProjectJoinedSelectedOutputIssueKind {
     CollectReadProjection,
     /// `NESTED_FIELD_PROJECTION`
     NestedFieldProjection,
+    /// An accepted form whose value has no type.
+    UntypedProjection,
 }
 impl ProjectJoinedSelectedOutputIssueKind {
     pub const ALL: &'static [Self] = &[
@@ -2443,6 +2610,7 @@ impl ProjectJoinedSelectedOutputIssueKind {
         Self::LetReadProjection,
         Self::CollectReadProjection,
         Self::NestedFieldProjection,
+        Self::UntypedProjection,
     ];
     pub fn value(self) -> &'static str {
         match self {
@@ -2456,6 +2624,7 @@ impl ProjectJoinedSelectedOutputIssueKind {
             Self::LetReadProjection => "let_read_projection",
             Self::CollectReadProjection => "collect_read_projection",
             Self::NestedFieldProjection => "nested_field_projection",
+            Self::UntypedProjection => "untyped_projection",
         }
     }
 }
@@ -2497,12 +2666,12 @@ impl ProjectJoinedSelectedOutputIssue {
     /// py: line 1588
     pub fn __post_init__(&self, ast: &Ast) -> Result<(), pyvalue::PyError> {
         use ProjectJoinedSelectedOutputIssueKind as Kind;
-        // Only a `let:` read leaves its PIE-S2333 to the relation, and a
-        // Collect read its own PIE-S2803.
+        // Only an output without a type leaves its PIE-S2333 to the relation, and a Collect
+        // read its own PIE-S2803.
         if self.diagnostics.is_empty()
             != matches!(
                 self.kind,
-                Kind::LetReadProjection | Kind::CollectReadProjection
+                Kind::CollectReadProjection | Kind::UntypedProjection
             )
         {
             return Err(value_error(
@@ -2604,9 +2773,9 @@ pub fn _composition_output(
     use crate::py::ProjectJoinedStageOutputOccurrenceOrList as Composed;
     let expression = ast.get(item).expression;
     let invalid = || {
-        Composed::List(vec![semantic_aggregates::deferred_composition_diagnostic(
-            ast, expression,
-        )])
+        let aggregate = semantic_aggregates::contains_semantic_aggregate(ast, expression);
+        let refusal = || semantic_aggregates::deferred_composition_diagnostic(ast, expression);
+        Composed::List(aggregate.then(refusal).into_iter().collect())
     };
     let (Some(parts), Some(alias)) = (
         semantic_aggregates::aggregate_composition_leaves(ast, expression),
@@ -2629,7 +2798,7 @@ pub fn _composition_output(
     let grouped = _group_by_clause(ast, &definition).is_some();
     // Without GROUP BY an output with no aggregate is a row projection
     // (PIE-S2312), as in a single file.
-    if calls.is_empty() && !grouped {
+    if calls.is_empty() && !grouped && !semantic_aggregates::is_constant_output(ast, expression) {
         return Ok(Composed::List(Vec::new()));
     }
     let mut keys: IndexMap<Expr, ProjectJoinedAnyGroupKey> = IndexMap::new();
@@ -2653,6 +2822,10 @@ pub fn _composition_output(
                         };
                         let (resolutions, input_field, reads_let) =
                             _direct_field_resolution(ast, input_filter, &reference, false)?;
+                        // A `let` whose own error is reported is no unknown name.
+                        let reads_let = reads_let
+                            || (input_filter.namespace.refused_names(ast))
+                                .contains(&semantic_group_by::_field_text(ast, &reference));
                         diagnostics.push(if input_field.is_none() && !reads_let {
                             _direct_read_diagnostic(ast, input_filter, &reference, &resolutions, "")
                         } else {
@@ -2668,14 +2841,10 @@ pub fn _composition_output(
                         });
                     }
                     Some(key) => {
-                        values.insert(part, _any_key_parts(&key).1.clone());
+                        values.insert(part, shown_key_type(ast, input_filter, &key)?);
                         keys.insert(part, key);
                     }
                 }
-            }
-            // SELECT parameters remain owned by the existing PIE-S2355 gate.
-            Expr::ParameterRefExpr(_) => {
-                return Ok(invalid());
             }
             _ => {}
         }
@@ -2683,12 +2852,20 @@ pub fn _composition_output(
     if !diagnostics.is_empty() {
         return Ok(Composed::List(diagnostics));
     }
-    let result_type = _infer_composition(ast, expression, &mut values, &mut diagnostics);
+    let result_type = infer_composition(
+        ast,
+        expression,
+        None,
+        &_averaged_types(aggregates),
+        &mut values,
+        &mut diagnostics,
+    );
     if !diagnostics.is_empty() {
         return Ok(Composed::List(diagnostics));
     }
+    // An output that is only None has no type.
     if result_type.kind != ValueTypeKind::Known
-        || result_type.resolved_type.kind != TypeKind::Builtin
+        && !_reads_only_null(ast, expression, &IndexMap::new())
     {
         return Ok(invalid());
     }
@@ -2776,13 +2953,33 @@ pub fn _build_stage_outputs(
             read_types.as_ref(),
         );
         let mut diagnostics = analysis.diagnostics().to_vec();
-        diagnostics.extend(found.diagnostics.iter().cloned());
+        let refused = (found.diagnostics.iter()).filter(|item| {
+            let at = (item.location.line, item.location.column);
+            // Composition has no row. Only the bound analysis knows a method receiver's
+            // type, so the same call can have a different hint in the two passes.
+            !diagnostics.iter().any(|bound| {
+                bound == *item
+                    || (item.code == "PIE-S2103"
+                        && bound.code == item.code
+                        && bound.location == item.location)
+            }) && !(item.code == "PIE-S2318"
+                && semantic_group_by::in_unknown_function(at, &diagnostics))
+        });
+        let refused: Vec<_> = refused.cloned().collect();
+        diagnostics.extend(refused);
         diagnostics.sort_by_key(pietto_semantic::semantic::analyzer::_diagnostic_order);
         let issue = ProjectJoinedSelectedOutputIssue {
             input_filter: input_filter.clone(),
             selected_output_ordinal: found.selected_output_ordinal,
             item: found.item,
-            kind: found.kind,
+            kind: match found.kind {
+                ProjectJoinedSelectedOutputIssueKind::UntypedProjection
+                    if !diagnostics.is_empty() =>
+                {
+                    ProjectJoinedSelectedOutputIssueKind::GroupedScalarProjection
+                }
+                kind => kind,
+            },
             diagnostics,
         };
         issue.__post_init__(ast)?;
@@ -2921,15 +3118,18 @@ fn _stage_outputs(
                     continue;
                 }
                 crate::py::ProjectJoinedStageOutputOccurrenceOrList::List(composed) => {
-                    if semantic_aggregates::contains_semantic_aggregate(ast, expression) {
-                        if !composed.is_empty() {
-                            issues.push(issue(
-                                Some(ordinal),
-                                Some(item),
-                                Kind::GroupedScalarProjection,
-                                composed,
-                            )?);
+                    let aggregate =
+                        semantic_aggregates::contains_semantic_aggregate(ast, expression);
+                    if !composed.is_empty()
+                        && _name_of(expression).is_none()
+                        && (aggregate
+                            || _nested_field_reads(ast, input_filter, expression)?.is_empty())
+                    {
+                        if !aggregate {
+                            scalar.push((issues.len(), item));
                         }
+                        let kind = Kind::GroupedScalarProjection;
+                        issues.push(issue(Some(ordinal), Some(item), kind, composed)?);
                         continue;
                     }
                 }
@@ -2957,8 +3157,11 @@ fn _stage_outputs(
             )?);
             continue;
         }
-        non_aggregate_items.push((ordinal, item));
-        if mode == ProjectJoinedAggregationMode::Global {
+        // A constant stands beside the aggregates of all rows; only its name is missing here.
+        let unnamed_constant =
+            output_name.is_none() && semantic_aggregates::is_constant_output(ast, expression);
+        if mode == ProjectJoinedAggregationMode::Global && !unnamed_constant {
+            non_aggregate_items.push((ordinal, item));
             continue;
         }
         if let (Some(key), Some(output_name)) = (key, output_name) {
@@ -2975,12 +3178,14 @@ fn _stage_outputs(
                 )?);
                 continue;
             }
+            let shown = shown_key_type(ast, input_filter, &key)?;
+            keep_typed(ast, expression, None, &shown);
             match output(
                 ordinal,
                 item,
                 output_name,
                 ProjectJoinedStageOutputRole::GroupKey,
-                value_type,
+                shown,
                 Some(key),
                 None,
             ) {
@@ -2991,19 +3196,45 @@ fn _stage_outputs(
         }
         let (issue_kind, diagnostic) = match _name_of(expression) {
             Some(reference) => {
-                let (resolutions, field_semantics, reads_let) =
+                let (resolutions, field_semantics, _) =
                     _direct_field_resolution(ast, input_filter, &reference, false)?;
-                if reads_let {
-                    (Kind::LetReadProjection, None)
+                let name = semantic_group_by::_field_text(ast, &reference);
+                // As a single file's `grouped_let_select_hint`: a key that
+                // names it reports it instead.
+                let keyed = _group_by_clause(ast, &definition).is_some_and(|clause| {
+                    ast.get(clause).items.iter().any(|key| {
+                        semantic_group_by::_field_text(ast, &_key(ast.get(*key).key)) == name
+                    })
+                });
+                let hint = if keyed {
+                    String::new()
+                } else {
+                    semantic_group_by::no_key_hint(&name)
+                };
+                if let Some(
+                    ProjectJoinedNamespaceReferenceResolution::ProjectJoinedLetReferenceResolution(
+                        read,
+                    ),
+                ) = resolutions.first()
+                {
+                    // As a single file reports each of the two selections, the first alone
+                    // where the query has both.
+                    let selects = |item| semantic_lets::_selects_binding(ast, item, &name);
+                    let diagnostic = if selects(item) {
+                        semantic_lets::_invalid_let_name_diagnostic(
+                            ast,
+                            &LetBindingOrSelectItem::LetBinding(read.target.occurrence.binding),
+                            &name,
+                            "Let binding conflicts with projection output name",
+                            &hint,
+                        )
+                    } else if _select_items(ast, &definition).iter().copied().any(selects) {
+                        continue;
+                    } else {
+                        semantic_group_by::_unknown_field_diagnostic(ast, &reference, &hint)
+                    };
+                    (Kind::LetReadProjection, Some(diagnostic))
                 } else if field_semantics.is_none() {
-                    let name = semantic_group_by::_field_text(ast, &reference);
-                    // As a single file's `grouped_let_select_hint`: a key that
-                    // names it reports it instead.
-                    let keyed = _group_by_clause(ast, &definition).is_some_and(|clause| {
-                        ast.get(clause).items.iter().any(|key| {
-                            semantic_group_by::_field_text(ast, &_key(ast.get(*key).key)) == name
-                        })
-                    });
                     (
                         Kind::UnknownGroupKeyProjection,
                         Some(_direct_read_diagnostic(
@@ -3011,11 +3242,7 @@ fn _stage_outputs(
                             input_filter,
                             &reference,
                             &resolutions,
-                            &if keyed {
-                                String::new()
-                            } else {
-                                semantic_group_by::no_key_hint(&name)
-                            },
+                            &hint,
                         )),
                     )
                 } else {
@@ -3035,12 +3262,22 @@ fn _stage_outputs(
             }
             None => {
                 scalar.push((issues.len(), item));
-                (
-                    Kind::GroupedScalarProjection,
-                    Some(semantic_group_by::_scalar_grouped_projection_diagnostic(
-                        ast, expression,
-                    )),
-                )
+                let refusal =
+                    if let Some(form) = semantic_aggregates::refused_output_form(ast, expression) {
+                        Some(semantic_group_by::_scalar_grouped_projection_diagnostic(
+                            ast, expression, form,
+                        ))
+                    } else if ast.get(item).alias.is_none() {
+                        _unnamed_projection_diagnostic(ast, item, CheckMode::Strict)
+                    } else {
+                        None
+                    };
+                let kind = if refusal.is_some() {
+                    Kind::GroupedScalarProjection
+                } else {
+                    Kind::UntypedProjection
+                };
+                (kind, refusal)
             }
         };
         issues.push(issue(
@@ -3359,23 +3596,21 @@ pub fn _ordered_factors(
 pub fn _argument_factors(
     ast: &Ast,
     aggregate: &Arc<ProjectJoinedAggregateOccurrence>,
+    index: &Arc<ProjectGrainDependencyIndex>,
+    protected: &[ProjectGrainFactorIdentity],
 ) -> Checked<Vec<ProjectGrainFactorIdentity>> {
     let final_grain = aggregate
         .input_filter
         .joined_semantics
         .property_bridge
         .grain();
+    if let Some(values) = argument_values(ast, aggregate, true)? {
+        return conditional_factors(index, &final_grain, &values, protected);
+    }
     let dependencies: Vec<_> = aggregate
         .field_dependencies
         .iter()
-        .map(|dependency| {
-            (
-                dependency.field_semantics.input_properties.grain.clone(),
-                IntroductionUse::ProjectIRJoinInputUseOccurrence(
-                    dependency.field_semantics.introduction_use(),
-                ),
-            )
-        })
+        .map(|dependency| grain_read(&dependency.field_semantics))
         .collect();
     resolved_argument_factors(
         &final_grain,
@@ -3385,8 +3620,267 @@ pub fn _argument_factors(
     )
 }
 
+/// The input that a field read introduces, as the grain laws take it.
+fn grain_read(field: &ProjectJoinedRowFieldSemantics) -> GrainRead {
+    (
+        field.input_properties.grain.clone(),
+        IntroductionUse::ProjectIRJoinInputUseOccurrence(field.introduction_use()),
+    )
+}
+
+/// The grain of the input that one read introduces, and its use there.
+pub type GrainRead = (Arc<ProjectIRProvidedIntrinsicGrain>, IntroductionUse);
+
+/// One value that a conditional argument can be: what it reads, and what holds on the rows that
+/// an aggregate of it alone, or of the conditional, reads.
+pub struct ArgumentValue {
+    pub reads: Vec<GrainRead>,
+    pub dependencies: Vec<Arc<ProjectGrainDependencyFact>>,
+}
+
+/// One value of a conditional argument: the names that it reads, its expression and the inputs
+/// that it reads.
+type WrittenValue = (Arc<ProjectJoinedScalarNamespace>, Expr, Vec<GrainRead>);
+
+/// The values that the conditional argument of an aggregate that counts each row can be, each `let`
+/// name read as its value; None where the argument is no conditional. A constant is left out: it
+/// counts rows, as `count()` does. The test is no part of them: it decides which value a row
+/// gives, as WHERE decides which rows there are.
+fn written_branches(
+    ast: &Ast,
+    aggregate: &ProjectJoinedAggregateOccurrence,
+) -> Checked<Option<Vec<WrittenValue>>> {
+    let input_filter = &aggregate.input_filter;
+    let (Some(analysis), true) = (
+        &aggregate.argument_analysis,
+        semantic_aggregates::counts_each_row(&aggregate.function_name),
+    ) else {
+        return Ok(None);
+    };
+    let mut conditional = false;
+    let mut values = Vec::new();
+    let mut followed = HashSet::new();
+    let mut pending = vec![(
+        input_filter.namespace.clone(),
+        analysis.normalized_expression(),
+    )];
+    while let Some((namespace, value)) = pending.pop() {
+        if let Expr::ConditionalExpr(id) = value {
+            conditional = true;
+            let node = ast.get(id);
+            pending.push((namespace.clone(), node.when_false));
+            pending.push((namespace, node.when_true));
+            continue;
+        }
+        if let Some(name) = _name_of(value)
+            && let ProjectJoinedNamespaceReferenceResolution::ProjectJoinedLetReferenceResolution(
+                read,
+            ) = _resolve(ast, &namespace, &name)
+        {
+            // A name read again adds no value.
+            let target = &read.target;
+            if followed.insert(target.normalized_expression()) {
+                pending.push((target.namespace.clone(), target.normalized_expression()));
+            }
+            continue;
+        }
+        values.push((namespace, value));
+    }
+    if !conditional {
+        return Ok(None);
+    }
+    let mut found = Vec::new();
+    for (namespace, value) in values {
+        let reads: Vec<_> =
+            _resolved_field_dependencies(ast, input_filter, &namespace, value, &[])?
+                .iter()
+                .map(|(_, _, _, field)| grain_read(field))
+                .collect();
+        if !reads.is_empty() {
+            found.push((namespace, value, reads));
+        }
+    }
+    Ok(Some(found))
+}
+
+/// [`written_branches`] with what holds on the rows of each.
+pub fn argument_values(
+    ast: &Ast,
+    aggregate: &ProjectJoinedAggregateOccurrence,
+    unmatched_only: bool,
+) -> Checked<Option<Vec<ArgumentValue>>> {
+    let Some(values) = written_branches(ast, aggregate)? else {
+        return Ok(None);
+    };
+    let whole = own_dependencies(ast, aggregate, unmatched_only)?;
+    values
+        .into_iter()
+        .map(|(namespace, value, reads)| {
+            let mut dependencies = value_dependencies(
+                ast,
+                &aggregate.input_filter,
+                &namespace,
+                value,
+                unmatched_only,
+            )?;
+            dependencies.extend(whole.iter().cloned());
+            Ok(ArgumentValue {
+                reads,
+                dependencies,
+            })
+        })
+        .collect::<Checked<_>>()
+        .map(Some)
+}
+
+/// `value`, the argument of `aggregate` or a branch of it, as one that reads the JOIN inputs at
+/// `places` alone; None where the argument reads another one there.
+pub fn value_of_inputs(
+    ast: &Ast,
+    aggregate: &ProjectJoinedAggregateOccurrence,
+    value: Expr,
+    places: &BTreeSet<usize>,
+) -> Checked<Option<ArgumentValue>> {
+    let input_filter = &aggregate.input_filter;
+    let rows = input_filter.joined_semantics.row_source();
+    let read = |place: &usize| {
+        let introduction = rows.region.binding_introductions.get(*place)?;
+        (aggregate.field_dependencies.iter())
+            .map(|dependency| &dependency.field_semantics)
+            .find(|field| Arc::ptr_eq(&field.introduction_use(), introduction))
+            .map(|field| grain_read(field))
+    };
+    let Some(reads) = places.iter().map(read).collect() else {
+        return Ok(None);
+    };
+    let mut dependencies = own_dependencies(ast, aggregate, true)?;
+    let branches = written_branches(ast, aggregate)?.unwrap_or_default();
+    if let Some((namespace, ..)) = branches.iter().find(|(_, branch, _)| *branch == value) {
+        let own = value_dependencies(ast, input_filter, namespace, value, true)?;
+        dependencies.extend(own);
+    }
+    Ok(Some(ArgumentValue {
+        reads,
+        dependencies,
+    }))
+}
+
+/// Whether a repeated JOIN row changes nothing that the aggregate should say, so that it asks for
+/// no key of any input: it counts JOIN rows, or takes a set of values.
+pub fn reads_every_row(ast: &Ast, aggregate: &ProjectJoinedAggregateOccurrence) -> Checked<bool> {
+    Ok(ast.get(aggregate.call).arguments.is_empty()
+        || !semantic_aggregates::counts_each_row(&aggregate.function_name)
+        || written_branches(ast, aggregate)?.is_some_and(|values| values.is_empty()))
+}
+
+/// The active factors that each value of a conditional argument determines together with the
+/// `protected` ones: all of them exactly where a plain aggregate of each value is admitted. What
+/// several closed sets share is closed, so the closure of the aggregate adds nothing to them.
+pub fn conditional_factors(
+    index: &Arc<ProjectGrainDependencyIndex>,
+    final_grain: &Arc<ProjectIRProvidedIntrinsicGrain>,
+    values: &[ArgumentValue],
+    protected: &[ProjectGrainFactorIdentity],
+) -> Checked<Vec<ProjectGrainFactorIdentity>> {
+    let mut shared = final_grain.active.clone();
+    for value in values {
+        let mut factors = value_factors(final_grain, &value.reads)?;
+        factors.extend(protected.iter().cloned());
+        let seed = _factor_set(index, &_ordered_factors(&final_grain.active, &factors)?)?;
+        let closure = aggregate_closure(index, &value.dependencies, &seed, &final_grain.active)?;
+        shared.retain(|factor| closure.factors.contains(factor));
+    }
+    Ok(shared)
+}
+
+/// The first value of a conditional argument that a JOIN may repeat: the fields that it reads, as
+/// written, with the factors and the dependencies that judge it.
+pub fn refused_value(
+    ast: &Ast,
+    linkage: &ProjectJoinedAggregateGrainLinkage,
+    unmatched_only: bool,
+) -> Checked<Option<RefusedValue>> {
+    let aggregate = &linkage.aggregate;
+    let (Some(written), Some(values)) = (
+        written_branches(ast, aggregate)?,
+        argument_values(ast, aggregate, unmatched_only)?,
+    ) else {
+        return Ok(None);
+    };
+    let (index, grain) = (
+        &linkage.multifact_region.evidence()?.grain_index,
+        &linkage.final_grain,
+    );
+    let protected = &linkage.group_protection_factors;
+    for ((namespace, expression, _), value) in written.into_iter().zip(values) {
+        let judged = conditional_factors(index, grain, std::slice::from_ref(&value), protected)?;
+        if judged.len() == grain.active.len() {
+            continue;
+        }
+        let fields: IndexSet<String> = _resolved_field_dependencies(
+            ast,
+            &aggregate.input_filter,
+            &namespace,
+            expression,
+            &[],
+        )?
+        .iter()
+        .map(|(read, ..)| semantic_group_by::_field_text(ast, &read.expression))
+        .collect();
+        let mut factors = value_factors(grain, &value.reads)?;
+        factors.extend(protected.iter().cloned());
+        return Ok(Some((
+            fields.into_iter().collect(),
+            factors,
+            value.dependencies,
+        )));
+    }
+    Ok(None)
+}
+
+/// The fields, the factors and the dependencies of a value that [`refused_value`] finds.
+pub type RefusedValue = (
+    Vec<String>,
+    Vec<ProjectGrainFactorIdentity>,
+    Vec<Arc<ProjectGrainDependencyFact>>,
+);
+
+/// The factors of the final grain that the inputs of `reads` have.
+pub fn value_factors(
+    final_grain: &Arc<ProjectIRProvidedIntrinsicGrain>,
+    reads: &[GrainRead],
+) -> Checked<Vec<ProjectGrainFactorIdentity>> {
+    let mut factors = Vec::new();
+    for (grain, introduction) in reads {
+        factors.extend(_localized_input_factors(grain, introduction, final_grain)?);
+    }
+    _ordered_factors(&final_grain.active, &factors)
+}
+
 /// LET answers of `_namespace_leaf`, by `(id(value), nulls, maybe)`.
 pub type _KnownLetAnswers = HashMap<(usize, UseSet, UseSet), (Values, Option<LeafKey>)>;
+
+/// The refusal of an argument over the rows of `input_filter`. A test in `where`, which is a SEMI or
+/// ANTI JOIN by now, repeats none of them.
+fn refused_argument(
+    ast: &Ast,
+    input_filter: &Arc<ProjectConcreteJoinedRowFilter>,
+) -> semantic_aggregates::DeferredArgument {
+    let joins = _definition(input_filter).map_or_else(
+        |_| Vec::new(),
+        |definition| match definition {
+            TableDefOrQueryDef::TableDef(id) => ast.get(id).join_clauses.clone(),
+            TableDefOrQueryDef::QueryDef(id) => ast.get(id).join_clauses.clone(),
+        },
+    );
+    let test = |join: &Id<JoinClause>| {
+        matches!(
+            ast.get(*join).kind,
+            AuthoredJoinKind::Semi | AuthoredJoinKind::Anti
+        )
+    };
+    semantic_aggregates::deferred_argument(!joins.iter().all(test))
+}
 
 /// An aggregate argument's type as a single file names it: a field declared through an alias
 /// by that alias, with the type its definition writes, such as `Money (Decimal(15, 2))`.
@@ -3566,42 +4060,72 @@ fn _where(
 /// NULL-extended: its argument is NULL there, or else WHERE is never TRUE there.
 pub struct CurrentUnread {
     pub input_filter: Arc<ProjectConcreteJoinedRowFilter>,
+    pub namespace: Arc<ProjectJoinedScalarNamespace>,
     pub argument: Expr,
     answers: _KnownLetAnswers,
 }
 impl CurrentUnread {
     /// `unread(nulls, maybe)`.
     pub fn unread(&mut self, ast: &Ast, nulls: &UseSet, maybe: &UseSet) -> Checked<bool> {
-        let leaf = _NamespaceLeaf {
+        let read = |namespace: &Arc<ProjectJoinedScalarNamespace>| _NamespaceLeaf {
             input_filter: &self.input_filter,
-            namespace: self.input_filter.namespace.clone(),
+            namespace: namespace.clone(),
             nulls,
             maybe,
         };
         let answers = &mut self.answers;
+        let leaf = read(&self.namespace);
         if always_null(&written_values(ast, self.argument, &mut |name| {
             leaf.leaf(ast, answers, name)
         })?) {
             return Ok(true);
         }
-        let Some(clause) = _where(&self.input_filter) else {
-            return Ok(false);
-        };
-        Ok(never_true(&written_values(
-            ast,
-            ast.get(clause).expression,
-            &mut |name| leaf.leaf(ast, answers, name),
-        )?))
+        let clause = where_answer(ast, &self.input_filter, nulls, maybe)?;
+        Ok(clause.is_some_and(|answer| never_true(&answer.0)))
     }
+}
+
+/// What WHERE can be in the rows in which every input of `nulls` is NULL-extended, given that only
+/// those of `maybe` may be; None without one. All aggregates ask the same of it.
+fn where_answer(
+    ast: &Ast,
+    input_filter: &Arc<ProjectConcreteJoinedRowFilter>,
+    nulls: &UseSet,
+    maybe: &UseSet,
+) -> Checked<Option<Arc<Answer>>> {
+    let Some(clause) = _where(input_filter) else {
+        return Ok(None);
+    };
+    let rows = (nulls.clone(), maybe.clone());
+    let known = || (input_filter.where_answers.lock()).unwrap_or_else(PoisonError::into_inner);
+    if let Some(answer) = known().get(&rows) {
+        return Ok(Some(answer.clone()));
+    }
+    let leaf = _NamespaceLeaf {
+        input_filter,
+        namespace: input_filter.namespace.clone(),
+        nulls,
+        maybe,
+    };
+    let mut answers = _KnownLetAnswers::new();
+    let answer = Arc::new(written_answer(
+        ast,
+        ast.get(clause).expression,
+        &mut |name| leaf.leaf(ast, &mut answers, name),
+    )?);
+    known().insert(rows, answer.clone());
+    Ok(Some(answer))
 }
 
 /// py: `_project/project_joined_aggregation.py:2667`
 pub fn current_unread(
     input_filter: &Arc<ProjectConcreteJoinedRowFilter>,
+    namespace: &Arc<ProjectJoinedScalarNamespace>,
     argument: Expr,
 ) -> CurrentUnread {
     CurrentUnread {
         input_filter: input_filter.clone(),
+        namespace: namespace.clone(),
         argument,
         answers: _KnownLetAnswers::new(),
     }
@@ -3613,26 +4137,12 @@ pub fn current_unread(
 /// every input of `nulls` is NULL-extended.
 pub struct CurrentHeld {
     pub input_filter: Arc<ProjectConcreteJoinedRowFilter>,
-    answers: _KnownLetAnswers,
 }
 impl CurrentHeld {
     /// `held(nulls, maybe)`.
-    pub fn held(&mut self, ast: &Ast, nulls: &UseSet, maybe: &UseSet) -> Checked<HashSet<LeafKey>> {
-        let Some(clause) = _where(&self.input_filter) else {
-            return Ok(HashSet::new());
-        };
-        let leaf = _NamespaceLeaf {
-            input_filter: &self.input_filter,
-            namespace: self.input_filter.namespace.clone(),
-            nulls,
-            maybe,
-        };
-        let answers = &mut self.answers;
-        Ok(_held(&[written_answer(
-            ast,
-            ast.get(clause).expression,
-            &mut |name| leaf.leaf(ast, answers, name),
-        )?]))
+    pub fn held(&self, ast: &Ast, nulls: &UseSet, maybe: &UseSet) -> Checked<HashSet<LeafKey>> {
+        let clause = where_answer(ast, &self.input_filter, nulls, maybe)?;
+        Ok(clause.map_or_else(HashSet::new, |answer| _held(std::slice::from_ref(&*answer))))
     }
 }
 
@@ -3640,42 +4150,39 @@ impl CurrentHeld {
 pub fn current_held(input_filter: &Arc<ProjectConcreteJoinedRowFilter>) -> CurrentHeld {
     CurrentHeld {
         input_filter: input_filter.clone(),
-        answers: _KnownLetAnswers::new(),
     }
 }
 
 /// py: `_project/project_joined_aggregation.py:2704`
 ///
 /// Whether the fields of `held` that an input (`use_key`, as a read names it) holds to one
-/// value each cover a key of its `properties`: then at most one of its rows is read.
+/// value each cover a key of its `properties`: then at most one of its rows is read. The
+/// declared keys behind that key.
 pub fn _held_key(
     properties: Option<&Arc<ProjectIROutputRelationalProperties>>,
     use_key: UseKey,
     held: &HashSet<LeafKey>,
-) -> bool {
+) -> Option<Relied> {
     let positions: HashSet<i64> = held
         .iter()
         .filter(|(use_, _)| *use_ == use_key)
         .map(|(_, position)| *position)
         .collect();
-    let Some(properties) = properties else {
-        return false;
-    };
-    !positions.is_empty()
-        && _holds_key(
-            properties,
-            &properties
-                .value_classes
-                .iter()
-                .filter(|group| {
-                    group
-                        .members
-                        .iter()
-                        .any(|member| positions.contains(&member.field_position))
-                })
-                .cloned()
-                .collect::<Vec<_>>(),
-        )
+    let properties = properties.filter(|_| !positions.is_empty())?;
+    _holds_key(
+        properties,
+        &properties
+            .value_classes
+            .iter()
+            .filter(|group| {
+                group
+                    .members
+                    .iter()
+                    .any(|member| positions.contains(&member.field_position))
+            })
+            .cloned()
+            .collect::<Vec<_>>(),
+    )
 }
 
 /// One JOIN of an aggregate's region for the shared rule, with its left and right inputs
@@ -3691,6 +4198,7 @@ pub struct _RegionJoin<'a> {
 pub fn resolved_orphan_free_dependencies(
     final_grain: &Arc<ProjectIRProvidedIntrinsicGrain>,
     joins: &[_RegionJoin<'_>],
+    orphans: &RegionOrphans,
     unread: &mut dyn FnMut(&UseSet, &UseSet) -> Checked<bool>,
     grouped_holder: &mut dyn FnMut(UseKey) -> Checked<bool>,
     held: &mut dyn FnMut(&UseSet, &UseSet) -> Checked<HashSet<LeafKey>>,
@@ -3719,12 +4227,19 @@ pub fn resolved_orphan_free_dependencies(
         let factors = _localized_input_factors(&side.0, &side.1, final_grain)?;
         Ok((!factors.is_empty()).then_some(factors))
     };
+    let factors = |side: JoinSide| orphans.factors(side, || factors(side));
     let rule: Vec<_> = joins.iter().map(|item| &item.join).collect();
     let key_matches = needs_key_matches(&rule);
     let mut dependencies = Vec::new();
-    for item in
-        join_rows::orphan_free_dependencies(&rule, unread, grouped_holder, held, key_matches)?
-            .dependencies
+    for item in join_rows::orphan_free_dependencies(
+        &rule,
+        &orphans.rows,
+        unread,
+        grouped_holder,
+        held,
+        key_matches,
+    )?
+    .dependencies
     {
         let Some(dependents) = factors(JoinSide::Input(item.dependent))? else {
             continue;
@@ -3758,6 +4273,7 @@ pub fn resolved_orphan_free_dependencies(
             let fact = ProjectGrainDependencyFact {
                 determinants,
                 dependents: dependents.clone(),
+                relied: item.relied.clone(),
             };
             fact.__post_init__();
             dependencies.push(Arc::new(fact));
@@ -3801,6 +4317,7 @@ fn _key_matches(
                 matches.push(KeyMatch {
                     input: *input,
                     fields,
+                    relied: key.relied.clone(),
                 });
             }
         }
@@ -3810,12 +4327,12 @@ fn _key_matches(
 
 /// py: `_project/project_joined_aggregation.py:2926`
 ///
-/// Whether matched value classes of an input cover one of its keys.
+/// The declared keys behind a key of an input that matched value classes cover, if one is.
 pub fn _holds_key(
     properties: &Arc<ProjectIROutputRelationalProperties>,
     matched: &[Arc<ProjectIROutputValueClass>],
-) -> bool {
-    !matched.is_empty() && !resolved_matching_keys(&properties.keys, matched).is_empty()
+) -> Option<Relied> {
+    least(&resolved_matching_keys(&properties.keys, matched))
 }
 
 fn _use_key(use_: &Arc<ProjectIRJoinInputUseOccurrence>) -> UseKey {
@@ -3999,7 +4516,7 @@ pub fn _region_join<'a>(
             }
         }
     }
-    let mut pins = UseSet::new();
+    let mut pins = BTreeMap::new();
     for (binding, fields) in &equated {
         if let Some(properties) = &binding.output {
             let matched: Vec<_> = properties
@@ -4017,8 +4534,8 @@ pub fn _region_join<'a>(
                 })
                 .cloned()
                 .collect();
-            if _holds_key(properties, &matched) {
-                pins.insert(_use_key(&region.introduction(binding)?));
+            if let Some(relied) = _holds_key(properties, &matched) {
+                pins.insert(_use_key(&region.introduction(binding)?), relied);
             }
         }
     }
@@ -4041,7 +4558,8 @@ pub fn _region_join<'a>(
     // Every independently proven prior input key remains an exact pin.
     for proof in &condition.key_matches {
         if !Arc::ptr_eq(&proof.binding, target_binding) {
-            pins.insert(_use_key(&region.introduction(&proof.binding)?));
+            pins.entry(_use_key(&region.introduction(&proof.binding)?))
+                .or_insert_with(|| proof.key.relied.clone());
         }
     }
     let target_output = condition.r#use.target_binding.output.clone();
@@ -4052,11 +4570,12 @@ pub fn _region_join<'a>(
         right,
         join: RegionJoin {
             kind: join.kind.value(),
-            // An INNER or LEFT JOIN's own rows say it, but for a grouped right input.
+            // An INNER or LEFT JOIN's own rows say it, but for a grouped right input and an asof
+            // JOIN. The statement relies on an asof JOIN's key whatever reads it (role `asof`).
             forward_one: if matches!(join.kind, AuthoredJoinKind::Inner | AuthoredJoinKind::Left) {
-                current_grouped_key_match(join)
+                (current_grouped_key_match(join) || condition.latest_one(ast)).then(Relied::default)
             } else {
-                current_forward_at_most_one(condition)
+                _matched_key(condition, target_binding)
             },
             left_inputs: join
                 .output
@@ -4105,15 +4624,31 @@ pub fn orphan_free_dependencies(
 /// the row of NULLs which a JOIN of [`unmatched_only_joins`] adds.
 pub fn own_dependencies(
     ast: &Ast,
-    aggregate: &Arc<ProjectJoinedAggregateOccurrence>,
+    aggregate: &ProjectJoinedAggregateOccurrence,
     unmatched_only: bool,
 ) -> Checked<Vec<Arc<ProjectGrainDependencyFact>>> {
     let input_filter = &aggregate.input_filter;
-    let region = input_filter.joined_semantics.multifact_region();
-    let arguments = &ast.get(aggregate.call).arguments;
-    if arguments.is_empty() {
-        return Ok(Vec::new());
+    match ast.get(aggregate.call).arguments.first() {
+        Some(&argument) => value_dependencies(
+            ast,
+            input_filter,
+            &input_filter.namespace,
+            argument,
+            unmatched_only,
+        ),
+        None => Ok(Vec::new()),
     }
+}
+
+/// What holds on the rows in which `value` is no NULL.
+fn value_dependencies(
+    ast: &Ast,
+    input_filter: &Arc<ProjectConcreteJoinedRowFilter>,
+    namespace: &Arc<ProjectJoinedScalarNamespace>,
+    value: Expr,
+    unmatched_only: bool,
+) -> Checked<Vec<Arc<ProjectGrainDependencyFact>>> {
+    let region = input_filter.joined_semantics.multifact_region();
     let mut groups: Option<Vec<ProjectJoinedProtectionMember>> = None;
     let mut grouped_holder = |target: UseKey| -> Checked<bool> {
         let groups = match &groups {
@@ -4128,7 +4663,8 @@ pub fn own_dependencies(
                         _ => None,
                     })
                     .collect();
-                groups.insert(_protection_members(&keys))
+                let clause = _group_by_clause(ast, &_definition(input_filter)?);
+                groups.insert(_protection_members(&keys_of_every_set(ast, clause, &keys)))
             }
         };
         for (properties, use_, keys, _) in groups {
@@ -4153,11 +4689,12 @@ pub fn own_dependencies(
         .iter()
         .map(|join| _region_join(ast, &region.region, join))
         .collect::<Checked<_>>()?;
-    let mut unread = current_unread(input_filter, arguments[0]);
-    let mut held = current_held(input_filter);
+    let mut unread = current_unread(input_filter, namespace, value);
+    let held = current_held(input_filter);
     resolved_orphan_free_dependencies(
         &region.final_properties.relational.grain,
         &joins,
+        &region.orphans,
         &mut |nulls, maybe| {
             Ok((unmatched_only || !nulls.is_empty()) && unread.unread(ast, nulls, maybe)?)
         },
@@ -4187,7 +4724,7 @@ pub fn unmatched_only_joins(
         .iter()
         .map(|join| _region_join(ast, &region.region, join))
         .collect::<Checked<_>>()?;
-    let mut unread = current_unread(input_filter, arguments[0]);
+    let mut unread = current_unread(input_filter, &input_filter.namespace, arguments[0]);
     let maybe = null_extensible(&joins.iter().map(|item| &item.join).collect::<Vec<_>>())
         .pop()
         .ok_or_else(|| value_error("Missing final null-extension state."))?;
@@ -4219,44 +4756,33 @@ pub fn aggregate_closure(
     let index = if dependencies.is_empty() {
         index.clone()
     } else {
-        let mut facts = index.facts.clone();
-        facts.extend(dependencies.iter().cloned());
-        _compile_grain_dependency_index(&index.universe, &facts)?
+        index.with_facts(dependencies)?
     };
     let closure = grain_dependency_closure(&index, seed)?;
-    ProjectGrainFactorSet::new(
+    let active: Mask = active
+        .iter()
+        .filter_map(|factor| usize::try_from(*index.positions.get(factor)?).ok())
+        .collect();
+    Ok(ProjectGrainFactorSet::selected(
         &closure.universe,
-        closure
-            .factors
-            .iter()
-            .filter(|factor| active.contains(factor))
-            .cloned()
-            .collect(),
-    )
+        closure.mask.and(&active),
+    ))
 }
 
-/// py: `_project/project_joined_aggregation.py:3165`
-///
-/// The aggregates whose value is a function of the set of non-NULL argument values of a
-/// group: a JOIN that repeats a row repeats a value already in that set, so, as `count()`
-/// counts every JOIN row, they read the full JOIN grain.
-pub const SET_INSENSITIVE_AGGREGATES: [&str; 3] = ["min", "max", "count_distinct"];
-
 /// py: `_project/project_joined_aggregation.py:3168`
+///
+/// An aggregate that a repeated row does not change reads the full JOIN grain, as `count()`
+/// counts every JOIN row.
 pub fn resolved_argument_factors(
     final_grain: &Arc<ProjectIRProvidedIntrinsicGrain>,
     function: &str,
     has_arguments: bool,
-    dependencies: &[(Arc<ProjectIRProvidedIntrinsicGrain>, IntroductionUse)],
+    dependencies: &[GrainRead],
 ) -> Checked<Vec<ProjectGrainFactorIdentity>> {
-    if !has_arguments || SET_INSENSITIVE_AGGREGATES.contains(&function) {
+    if !has_arguments || !semantic_aggregates::counts_each_row(function) {
         return Ok(final_grain.active.clone());
     }
-    let mut factors = Vec::new();
-    for (grain, introduction) in dependencies {
-        factors.extend(_localized_input_factors(grain, introduction, final_grain)?);
-    }
-    _ordered_factors(&final_grain.active, &factors)
+    value_factors(final_grain, dependencies)
 }
 
 /// py: `_project/project_joined_aggregation.py:3181`
@@ -4353,6 +4879,9 @@ pub fn resolved_multiplicity_exposures<J: Clone>(
 pub struct ProjectJoinedAggregateGrainLinkage {
     pub aggregate: Arc<ProjectJoinedAggregateOccurrence>,
     pub multifact_region: Arc<ProjectCurrentMultiFactRegion>,
+    /// Whether it reads each stored row once by `total_order::once` alone. Its argument then has
+    /// the grain of the JOIN rows.
+    pub read_once: bool,
     pub argument_factors: Vec<ProjectGrainFactorIdentity>,
     pub group_protection_factors: Vec<ProjectGrainFactorIdentity>,
     /// The JOIN-side factors computed determinants read; recorded, never seeded.
@@ -4406,7 +4935,16 @@ impl ProjectJoinedAggregateGrainLinkage {
     /// py: line 3262
     #[allow(clippy::mutable_key_type)] // identities hash by value; no lock is read
     pub fn __post_init__(&self, ast: &Ast) -> Result<(), pyvalue::PyError> {
-        let expected_argument = _argument_factors(ast, &self.aggregate)?;
+        let expected_argument = if self.read_once {
+            self.final_grain.active.clone()
+        } else {
+            _argument_factors(
+                ast,
+                &self.aggregate,
+                &self.multifact_region.evidence()?.grain_index,
+                &self.group_protection_factors,
+            )?
+        };
         let mut combined = self.argument_factors.clone();
         combined.extend(self.group_protection_factors.iter().cloned());
         let expected_combined = _ordered_factors(&self.final_grain.active, &combined)?;
@@ -4533,8 +5071,9 @@ pub fn _build_grain_linkages(
 ) -> Checked<Vec<Arc<ProjectJoinedAggregateGrainLinkage>>> {
     let region = input_filter.joined_semantics.multifact_region();
     let final_grain = region.final_properties.relational.grain.clone();
-    // An UNKNOWN grain has no contextual factors; only a result that already has a
-    // group-key, aggregate or output issue reaches here with one.
+    // An UNKNOWN grain has no contextual factors; only aggregates that read every row, those that
+    // `total_order::once` alone proves, or a result that already has a group-key, aggregate or
+    // output issue, reach here with one.
     if aggregates.is_empty() || final_grain.state == ProjectGrainBasisState::Unknown {
         return Ok(Vec::new());
     }
@@ -4551,53 +5090,128 @@ pub fn _build_grain_linkages(
         final_grain.active.clone(),
         region.final_properties.clone(),
     )?;
-    aggregates
-        .iter()
-        .map(|aggregate| {
-            let argument_factors = _argument_factors(ast, aggregate)?;
-            let mut combined = argument_factors.clone();
-            combined.extend(protection_factors.iter().cloned());
-            let combined = _ordered_factors(&final_grain.active, &combined)?;
-            let seed = _factor_set(index, &combined)?;
-            let closure = aggregate_closure(
-                index,
-                &orphan_free_dependencies(ast, aggregate)?,
-                &seed,
-                &final_grain.active,
-            )?;
-            let contextual = ProjectFactContextualGrain::new(
-                final_grain.clone(),
-                if closure.factors.is_empty() {
-                    ProjectGrainBasisState::Global
-                } else {
-                    ProjectGrainBasisState::Factorized
-                },
-                closure.factors.clone(),
-                aggregate.clone(),
-            )?;
-            let comparison = _compare_grains(index, &contextual, &full)?;
-            let exposures = _multiplicity_exposures(aggregate, &comparison)?;
-            let (risks, requirements) =
-                _risks_and_requirements(!exposures.is_empty(), false, false);
-            let linkage = ProjectJoinedAggregateGrainLinkage {
-                aggregate: aggregate.clone(),
-                multifact_region: region.clone(),
-                argument_factors,
-                group_protection_factors: protection_factors.clone(),
-                computed_key_factors: computed_factors.clone(),
-                combined_seed: seed,
-                closure,
-                contextual_grain: contextual,
-                final_grain: final_grain.clone(),
-                final_comparison: comparison,
-                multiplicity_exposures: exposures,
-                multiplicity_risks: risks,
-                requirements,
-            };
-            linkage.__post_init__(ast)?;
-            Ok(Arc::new(linkage))
+    let linkage = |aggregate: &Arc<ProjectJoinedAggregateOccurrence>, read_once: bool| {
+        let argument_factors = if read_once {
+            final_grain.active.clone()
+        } else {
+            _argument_factors(ast, aggregate, index, &protection_factors)?
+        };
+        let mut combined = argument_factors.clone();
+        combined.extend(protection_factors.iter().cloned());
+        let combined = _ordered_factors(&final_grain.active, &combined)?;
+        let seed = _factor_set(index, &combined)?;
+        let closure = aggregate_closure(
+            index,
+            &orphan_free_dependencies(ast, aggregate)?,
+            &seed,
+            &final_grain.active,
+        )?;
+        let contextual = ProjectFactContextualGrain::new(
+            final_grain.clone(),
+            if closure.factors.is_empty() {
+                ProjectGrainBasisState::Global
+            } else {
+                ProjectGrainBasisState::Factorized
+            },
+            closure.factors.clone(),
+            aggregate.clone(),
+        )?;
+        let comparison = _compare_grains(index, &contextual, &full)?;
+        let exposures = _multiplicity_exposures(aggregate, &comparison)?;
+        let (risks, requirements) = _risks_and_requirements(!exposures.is_empty(), false, false);
+        let linkage = ProjectJoinedAggregateGrainLinkage {
+            aggregate: aggregate.clone(),
+            multifact_region: region.clone(),
+            read_once,
+            argument_factors,
+            group_protection_factors: protection_factors.clone(),
+            computed_key_factors: computed_factors.clone(),
+            combined_seed: seed,
+            closure,
+            contextual_grain: contextual,
+            final_grain: final_grain.clone(),
+            final_comparison: comparison,
+            multiplicity_exposures: exposures,
+            multiplicity_risks: risks,
+            requirements,
+        };
+        linkage.__post_init__(ast)?;
+        Checked::Ok(Arc::new(linkage))
+    };
+    let mut linkages: Vec<_> = (aggregates.iter())
+        .map(|aggregate| linkage(aggregate, false))
+        .collect::<Checked<_>>()?;
+    let refused = |linkage: &ProjectJoinedAggregateGrainLinkage| !linkage.requirements.is_empty();
+    if linkages.iter().any(|linkage| refused(linkage)) {
+        let once = calls_read_once(ast, input_filter, &mut input_filter.completion.reads());
+        for (place, aggregate) in aggregates.iter().enumerate() {
+            if refused(&linkages[place]) && once.get(&aggregate.call) == Some(&true) {
+                linkages[place] = linkage(aggregate, true)?;
+            }
+        }
+    }
+    Ok(linkages)
+}
+
+/// Whether one of `aggregates` has its proof from `total_order::once`: its linkage says so, or,
+/// where the JOIN rows have an UNKNOWN grain and none has a linkage, it does not read every row.
+fn _reads_once(
+    ast: &Ast,
+    aggregates: &[Arc<ProjectJoinedAggregateOccurrence>],
+    linkages: &[Arc<ProjectJoinedAggregateGrainLinkage>],
+) -> Checked<bool> {
+    if linkages.len() == aggregates.len() {
+        return Ok(linkages.iter().any(|linkage| linkage.read_once));
+    }
+    for aggregate in aggregates {
+        if !reads_every_row(ast, aggregate)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether each aggregate over the JOIN rows of `input_filter` that a repeated row changes reads
+/// each stored row once, by `total_order::once`. One of a measure counts as such, and one that takes no
+/// JOIN rows: where it does not, it has a plan of its own (`ProjectReads::apart`), and no SQL of this
+/// query.
+#[must_use]
+pub fn calls_read_once(
+    ast: &Ast,
+    input_filter: &ProjectConcreteJoinedRowFilter,
+    reads: &mut ProjectReads,
+) -> HashMap<Id<CallExpr>, bool> {
+    let reader = Reader::Joined(input_filter);
+    let completion = &input_filter.completion;
+    let measures = model_reads(completion, &input_filter.entry.owner);
+    let owner = occ_def_raw(&input_filter.entry.owner.definition);
+    let answers = reads.answers(ast, completion, reader, &|_| true, &|_, _| None);
+    (answers.into_iter())
+        .filter_map(|(site, answer)| match site {
+            Expr::CallExpr(call) => {
+                let once = answer.is_ok() || reads.waits(ast, owner, &measures, site);
+                Some((call, once))
+            }
+            _ => None,
         })
+        .chain((measures.joinless_below(ast, owner).into_iter()).map(|call| (call, true)))
         .collect()
+}
+
+/// Whether `aggregates`, over JOIN rows of which some have no factor that names them, read each
+/// stored row once as `calls` says.
+#[must_use]
+pub fn unnamed_rows_read_once(
+    ast: &Ast,
+    aggregates: &[Arc<ProjectJoinedAggregateOccurrence>],
+    calls: &HashMap<Id<CallExpr>, bool>,
+) -> bool {
+    (aggregates.iter().map(|aggregate| aggregate.call)).all(|call| {
+        calls
+            .get(&call)
+            .copied()
+            .unwrap_or_else(|| !once::is_asked(ast, call))
+    })
 }
 
 /// py: `_project/project_joined_aggregation.py:3457`
@@ -4747,27 +5361,23 @@ impl ProjectJoinedAggregatePairLinkage {
 }
 
 /// py: `_project/project_joined_aggregation.py:3582`
-pub fn _build_pair_linkage(
-    left: &Arc<ProjectJoinedAggregateGrainLinkage>,
-    right: &Arc<ProjectJoinedAggregateGrainLinkage>,
+fn _build_pair_linkage(
+    linkages: &[Arc<ProjectJoinedAggregateGrainLinkage>],
+    pairs: &mut GrainPairs,
+    left_position: usize,
+    right_position: usize,
 ) -> Checked<Arc<ProjectJoinedAggregatePairLinkage>> {
-    let region = &left.multifact_region;
-    if !Arc::ptr_eq(&right.multifact_region, region) {
+    let (left, right) = (&linkages[left_position], &linkages[right_position]);
+    if !Arc::ptr_eq(&right.multifact_region, &left.multifact_region) {
         return Err(value_error(
             "Aggregate pair requires one exact multi-fact region.",
         ));
     }
-    let comparison = _compare_grains(
-        &region.evidence()?.grain_index,
-        &left.contextual_grain,
-        &right.contextual_grain,
+    let comparison = pairs.comparison(
+        (left_position, &left.contextual_grain),
+        (right_position, &right.contextual_grain),
     )?;
-    let common = _common_grain(
-        &region.evidence()?.grain_index,
-        &left.contextual_grain,
-        &right.contextual_grain,
-        &region.evidence()?.actual_candidates,
-    )?;
+    let common = pairs.common(left_position, right_position)?;
     let (structural, finer, chasm_candidates) = _pair_shape(left, right, &comparison, &common);
     let (risks, requirements) = _risks_and_requirements(
         !left.multiplicity_exposures.is_empty() || !right.multiplicity_exposures.is_empty(),
@@ -4793,9 +5403,18 @@ pub fn _build_pair_linkage(
 pub fn _build_pair_linkages(
     linkages: &[Arc<ProjectJoinedAggregateGrainLinkage>],
 ) -> Checked<Vec<Arc<ProjectJoinedAggregatePairLinkage>>> {
+    let Some(first) = linkages.first() else {
+        return Ok(Vec::new());
+    };
+    let evidence = first.multifact_region.evidence()?;
+    let mut pairs = GrainPairs::new(
+        &evidence.grain_index,
+        &evidence.actual_candidates,
+        linkages.iter().map(|linkage| &linkage.contextual_grain),
+    )?;
     (0..linkages.len())
         .flat_map(|left| ((left + 1)..linkages.len()).map(move |right| (left, right)))
-        .map(|(left, right)| _build_pair_linkage(&linkages[left], &linkages[right]))
+        .map(|(left, right)| _build_pair_linkage(linkages, &mut pairs, left, right))
         .collect()
 }
 
@@ -5190,9 +5809,14 @@ fn _satisfying_value_body(
     let unknown = || semantic_satisfying::_UNKNOWN_VALUE_TYPE.clone();
     Ok(match expression {
         Expr::LiteralExpr(id) => semantic_satisfying::_literal_value_type(ast, id),
+        Expr::CastExpr(id) if let Some(value_type) = decimal_constant_type(ast, id) => value_type,
         Expr::ParameterRefExpr(id) => {
             let parameter = ast.get(id);
-            query_parameter_value_type(ast, &parameter.type_name, parameter.nullability)
+            query_parameter_value_type(
+                &parameter.type_name,
+                parameter.nullability,
+                parameter.decimal,
+            )
         }
         Expr::NameExpr(id) => {
             let name = ast.get(id).name.clone();
@@ -5343,6 +5967,7 @@ fn _satisfying_predicate_body(
     let value_type = match expression {
         Expr::NameExpr(_)
         | Expr::LiteralExpr(_)
+        | Expr::CastExpr(_)
         | Expr::ParameterRefExpr(_)
         | Expr::CallExpr(_) => {
             return _infer_satisfying_value(
@@ -5381,6 +6006,10 @@ fn _satisfying_predicate_body(
                     value_types,
                     references,
                 )?;
+                let mut operand_types = [left, right];
+                let operands = [node.left, node.right];
+                constants_follow(ast, &operands, &mut operand_types, value_types, None);
+                let [left, right] = operand_types;
                 if left.kind == ValueTypeKind::Unknown || right.kind == ValueTypeKind::Unknown {
                     unknown()
                 } else {
@@ -5394,10 +6023,9 @@ fn _satisfying_predicate_body(
                     let (value_type, expected) =
                         resolved_comparison_value_type(ast, &left, &right, None, Some(&literals));
                     if let Some(expected) = expected {
-                        diagnostics.push(semantic_satisfying::comparison_operands_diagnostic(
+                        diagnostics.push(comparison_diagnostic(
                             ast,
                             expression,
-                            &node.operator,
                             expected,
                             [&left, &right],
                             &literals,
@@ -5431,13 +6059,24 @@ fn _satisfying_predicate_body(
             } else if semantic_satisfying::_is_bool(ast, &left, None)
                 && semantic_satisfying::_is_bool(ast, &right, None)
             {
-                semantic_satisfying::_BOOL_VALUE_TYPE.clone()
+                _builtin_value_type(
+                    "Bool",
+                    _join_nullability(&[left.nullability, right.nullability]),
+                )
             } else {
-                diagnostics.push(semantic_satisfying::_invalid_operands_diagnostic(
-                    ast,
-                    expression,
-                    &node.operator,
-                    "Bool operands",
+                diagnostics.push(with_way(
+                    semantic_satisfying::_invalid_operands_diagnostic(
+                        ast,
+                        expression,
+                        &node.operator,
+                        "Bool operands",
+                    ),
+                    junction_way(
+                        ast,
+                        &node.operator,
+                        [(node.left, &left), (node.right, &right)],
+                        None,
+                    ),
                 ));
                 unknown()
             }
@@ -5627,6 +6266,12 @@ pub fn _require_stage_evidence(
         })
         .map(|(ordinal, item)| (ordinal as i64, *item))
         .collect();
+    // Without factors for every row no aggregate has a linkage (`calls_read_once`).
+    let linked = if final_grain.state == ProjectGrainBasisState::Unknown {
+        &[]
+    } else {
+        aggregates
+    };
     let output_leaves: Vec<Arc<ProjectJoinedAggregateOccurrence>> = stage_outputs
         .iter()
         .flat_map(|output| match &output.aggregate {
@@ -5664,10 +6309,10 @@ pub fn _require_stage_evidence(
             .any(|(aggregate, (item, call))| {
                 aggregate.item != *item || Expr::CallExpr(aggregate.call) != *call
             })
-        || grain_linkages.len() != aggregates.len()
+        || grain_linkages.len() != linked.len()
         || grain_linkages
             .iter()
-            .zip(aggregates)
+            .zip(linked)
             .any(|(linkage, aggregate)| !Arc::ptr_eq(&linkage.aggregate, aggregate))
     {
         return Err(value_error(
@@ -5709,7 +6354,7 @@ pub fn _require_stage_evidence(
     }
     if mode == ProjectJoinedAggregationMode::Grouped {
         let clause = _group_by_clause(ast, &definition);
-        let members = _protection_members(group_keys);
+        let members = _protection_members(&keys_of_every_set(ast, clause, group_keys));
         let exact = clause.is_some_and(|clause| {
             let items = &ast.get(clause).items;
             group_keys.len() == items.len()
@@ -5829,6 +6474,8 @@ pub struct ProjectConcreteJoinedAggregation {
     pub stage_outputs: Vec<Arc<ProjectJoinedStageOutputOccurrence>>,
     pub group_protections: Vec<Arc<ProjectJoinedGroupProtection>>,
     pub grain_linkages: Vec<Arc<ProjectJoinedAggregateGrainLinkage>>,
+    /// Whether `total_order::once` proves an aggregate of the stage, and the factors do not.
+    pub read_once: bool,
     pub pair_linkages: Vec<Arc<ProjectJoinedAggregatePairLinkage>>,
     pub satisfying: Option<Arc<ProjectJoinedSatisfyingAnalysis>>,
     pub post_aggregate: Arc<ProjectJoinedPostAggregateNamespace>,
@@ -5863,6 +6510,7 @@ impl ProjectConcreteJoinedAggregation {
         let retained =
             ProjectJoinedRowFilterResult::ProjectConcreteJoinedRowFilter(self.input_filter.clone());
         if !self.filter_set.results.contains(&retained)
+            || self.read_once != _reads_once(ast, &self.aggregates, &self.grain_linkages)?
             || !Arc::ptr_eq(&self.post_aggregate.input_filter, &self.input_filter)
             || self.post_aggregate.mode != self.mode
             || !_same_arcs(&self.post_aggregate.outputs, &self.stage_outputs)
@@ -6035,7 +6683,7 @@ impl ProjectNonConcreteJoinedAggregation {
     }
 
     /// py: line 4493
-    pub fn __post_init__(&self) -> Result<(), pyvalue::PyError> {
+    pub fn __post_init__(&self, ast: &Ast) -> Result<(), pyvalue::PyError> {
         use ProjectJoinedAggregationNonConcreteReason as Reason;
         if !self.filter_set.results.contains(&self.input_filter) {
             return Err(value_error(
@@ -6101,6 +6749,18 @@ impl ProjectNonConcreteJoinedAggregation {
                 .as_ref()
                 .is_some_and(|blocker| Arc::ptr_eq(blocker, &final_grain))
                 || final_grain.state != ProjectGrainBasisState::Unknown
+                || self
+                    .aggregate_results
+                    .iter()
+                    .map(|result| match result {
+                        ProjectJoinedAggregateResult::ProjectJoinedAggregateOccurrence(item) => {
+                            reads_every_row(ast, item)
+                        }
+                        ProjectJoinedAggregateResult::ProjectJoinedAggregateIssue(_) => Ok(true),
+                    })
+                    .collect::<Checked<Vec<_>>>()?
+                    .into_iter()
+                    .all(|every| every)
                 || mode == ProjectJoinedAggregationMode::Absent
                 || self.aggregate_results.is_empty()
                 || has_group_issue
@@ -6240,6 +6900,8 @@ pub fn _ordered_diagnostics(
     if let Some(satisfying) = satisfying {
         ordered.extend(satisfying.diagnostics.iter().cloned());
     }
+    // A `let` stands before each clause that is read here.
+    ordered.sort_by_key(|item| item.code != "PIE-S2329");
     ordered
 }
 
@@ -6252,8 +6914,8 @@ pub fn build_project_joined_aggregation(
     input_filter: &ProjectJoinedRowFilterResult,
 ) -> Checked<ProjectJoinedAggregationResult> {
     use ProjectJoinedAggregationNonConcreteReason as Reason;
-    let terminal = |terminal: ProjectNonConcreteJoinedAggregation| {
-        terminal.__post_init__()?;
+    let terminal = |ast: &Ast, terminal: ProjectNonConcreteJoinedAggregation| {
+        terminal.__post_init__(ast)?;
         Ok(ProjectJoinedAggregationResult::ProjectNonConcreteJoinedAggregation(Arc::new(terminal)))
     };
     if !filter_set.results.contains(input_filter) {
@@ -6263,12 +6925,15 @@ pub fn build_project_joined_aggregation(
     }
     let input_filter = match input_filter {
         ProjectJoinedRowFilterResult::ProjectNonConcreteJoinedRowFilter(_) => {
-            return terminal(ProjectNonConcreteJoinedAggregation::empty(
-                filter_set,
-                input_filter.clone(),
-                Reason::UpstreamFilterNonConcrete,
-                None,
-            ));
+            return terminal(
+                ast,
+                ProjectNonConcreteJoinedAggregation::empty(
+                    filter_set,
+                    input_filter.clone(),
+                    Reason::UpstreamFilterNonConcrete,
+                    None,
+                ),
+            );
         }
         ProjectJoinedRowFilterResult::ProjectConcreteJoinedRowFilter(input_filter) => input_filter,
     };
@@ -6310,7 +6975,8 @@ pub fn build_project_joined_aggregation(
     let has_group_issue = group_keys.len() != group_key_results.len();
     let has_aggregate_issue = aggregates.len() != aggregate_results.len();
     let group_protections = if mode == ProjectJoinedAggregationMode::Grouped && !has_group_issue {
-        _build_group_protections(input_filter, &group_keys)?
+        let clause = _group_by_clause(ast, &definition);
+        _build_group_protections(input_filter, &keys_of_every_set(ast, clause, &group_keys))?
     } else {
         Vec::new()
     };
@@ -6326,20 +6992,31 @@ pub fn build_project_joined_aggregation(
             .relational
             .grain
             .clone();
-        if final_grain.state == ProjectGrainBasisState::Unknown {
-            return terminal(ProjectNonConcreteJoinedAggregation {
-                group_key_results,
-                aggregate_results,
-                stage_outputs,
-                group_protections,
-                grain_blocker: Some(final_grain),
-                ..ProjectNonConcreteJoinedAggregation::empty(
-                    filter_set,
-                    retained,
-                    Reason::IntrinsicGrainNonConcrete,
-                    Some(mode),
-                )
-            });
+        let mut every_row = true;
+        for aggregate in &aggregates {
+            every_row &= reads_every_row(ast, aggregate)?;
+        }
+        let once = |ast: &Ast| {
+            let calls = calls_read_once(ast, input_filter, &mut input_filter.completion.reads());
+            unnamed_rows_read_once(ast, &aggregates, &calls)
+        };
+        if final_grain.state == ProjectGrainBasisState::Unknown && !every_row && !once(ast) {
+            return terminal(
+                ast,
+                ProjectNonConcreteJoinedAggregation {
+                    group_key_results,
+                    aggregate_results,
+                    stage_outputs,
+                    group_protections,
+                    grain_blocker: Some(final_grain),
+                    ..ProjectNonConcreteJoinedAggregation::empty(
+                        filter_set,
+                        retained,
+                        Reason::IntrinsicGrainNonConcrete,
+                        Some(mode),
+                    )
+                },
+            );
         }
     }
     let grain_linkages = _build_grain_linkages(
@@ -6406,24 +7083,33 @@ pub fn build_project_joined_aggregation(
             !selected_output_issues.is_empty(),
             has_risk,
         );
-        return terminal(ProjectNonConcreteJoinedAggregation {
-            group_key_results,
-            aggregate_results,
-            stage_outputs,
-            selected_output_issues,
-            group_protections,
-            grain_linkages,
-            pair_linkages,
-            satisfying,
-            diagnostics,
-            ..ProjectNonConcreteJoinedAggregation::empty(filter_set, retained, reason, Some(mode))
-        });
+        return terminal(
+            ast,
+            ProjectNonConcreteJoinedAggregation {
+                group_key_results,
+                aggregate_results,
+                stage_outputs,
+                selected_output_issues,
+                group_protections,
+                grain_linkages,
+                pair_linkages,
+                satisfying,
+                diagnostics,
+                ..ProjectNonConcreteJoinedAggregation::empty(
+                    filter_set,
+                    retained,
+                    reason,
+                    Some(mode),
+                )
+            },
+        );
     }
     let post_aggregate = Arc::new(ProjectJoinedPostAggregateNamespace::new(
         input_filter.clone(),
         mode,
         stage_outputs.clone(),
     )?);
+    let read_once = _reads_once(ast, &aggregates, &grain_linkages)?;
     let concrete = ProjectConcreteJoinedAggregation {
         filter_set: filter_set.clone(),
         input_filter: input_filter.clone(),
@@ -6433,6 +7119,7 @@ pub fn build_project_joined_aggregation(
         stage_outputs,
         group_protections,
         grain_linkages,
+        read_once,
         pair_linkages,
         satisfying,
         post_aggregate,
@@ -6625,23 +7312,9 @@ pub fn resolved_group_protection(
     Ok((seed, strict_keys, determinations, protected))
 }
 
-/// `ir.completed.root.records` (records are identities: `Arc`s by address).
-type _RootRecords = IndexMap<Arc<Address>, Arc<Record>>;
-
 /// `ir.completed.root.records`.
-fn _records(ir: &dyn CompiledIrBlock) -> &_RootRecords {
+fn _records(ir: &dyn CompiledIrBlock) -> &Records {
     &ir.completed().root.records
-}
-
-/// The records as the schema helpers take them (`predicate_equalities`,
-/// `compiled_forward_at_most_one`).
-/// shortcut: copies every record once per call; share one view per IR if this shows up
-/// in a profile.
-fn _schema_records(records: &_RootRecords) -> Records {
-    records
-        .iter()
-        .map(|(address, record)| ((**address).clone(), (**record).clone()))
-        .collect()
 }
 
 fn compiled_evidence_error(error: pyvalue::PyError) -> CompiledError {
@@ -6697,16 +7370,11 @@ fn _field_str<'a>(record: &'a Record, name: &str) -> Checked<&'a str> {
 }
 
 /// `records[address]`.
-fn _at<'a>(records: &'a _RootRecords, address: &Address) -> Checked<&'a Record> {
+fn _at<'a>(records: &'a Records, address: &Address) -> Checked<&'a Record> {
     records
         .get(address)
         .map(AsRef::as_ref)
         .ok_or_else(invalid_dependency)
-}
-
-/// `records[address]` over the schema helpers' records.
-fn _at_schema<'a>(records: &'a Records, address: &Address) -> Checked<&'a Record> {
-    records.get(address).ok_or_else(invalid_dependency)
 }
 
 /// `ir.references[address]`.
@@ -6719,7 +7387,7 @@ fn _compiled_ref(ir: &dyn CompiledIrBlock, address: &Address) -> Checked<Arc<Com
 
 /// Whether the producer of use `address` is not one of `joins` (`records[use].get("producer") not in joins`).
 fn _not_join_produced(
-    records: &_RootRecords,
+    records: &Records,
     address: &Address,
     joins: &HashSet<&Address>,
 ) -> Checked<bool> {
@@ -6928,14 +7596,17 @@ pub fn compiled_field_dependencies(
     let mut retained = Vec::new();
     let mut visits = 0usize;
     for argument in arguments {
-        // Keep one ordered ancestry per DFS path. Siblings may revisit the same read.
-        let mut path = IndexSet::new();
+        // One ordered ancestry for each read, the first that the walk meets.
+        let (mut path, mut seen) = (IndexSet::new(), HashSet::new());
         let mut pending = vec![(argument.clone(), 0)];
         while let Some((address, depth)) = pending.pop() {
             visits += 1;
             path.truncate(depth);
             if visits > MAX_RECORDS || !path.insert(address.clone()) {
                 return Err(value_error("COMPILED_AGGREGATE_DEPENDENCY_EXPANSION"));
+            }
+            if !seen.insert(address.clone()) {
+                continue;
             }
             let record = _at(records, &address)?;
             match address.kind.as_str() {
@@ -6984,6 +7655,114 @@ pub fn compiled_field_dependencies(
     Ok(retained)
 }
 
+/// The counterpart of [`written_branches`] for the compiled argument of `function`: a read of a
+/// stage's value is followed to the expression that gives it.
+fn compiled_branches(
+    ir: &dyn CompiledIrBlock,
+    region: &CompiledMultiFactRegion,
+    function: &str,
+    arguments: &[Address],
+) -> Checked<Option<Vec<([Address; 1], Vec<GrainRead>)>>> {
+    let ([argument, ..], true) = (arguments, semantic_aggregates::counts_each_row(function)) else {
+        return Ok(None);
+    };
+    let records = _records(ir);
+    let joins: HashSet<&Address> = region
+        .joins
+        .iter()
+        .map(|join| &join.record().address)
+        .collect();
+    let mut conditional = false;
+    let mut values = Vec::new();
+    let mut seen = HashSet::new();
+    let mut pending = vec![argument.clone()];
+    while let Some(address) = pending.pop() {
+        // A value that is read again adds none.
+        if !seen.insert(address.clone()) {
+            continue;
+        }
+        let record = _at(records, &address)?;
+        let introduces = |use_: &Address| -> Checked<bool> {
+            Ok(region.uses.contains_key(use_) && _not_join_produced(records, use_, &joins)?)
+        };
+        match address.kind.as_str() {
+            "read" => match _field(record, "use")?.address() {
+                Some(use_) if introduces(use_)? => values.push(address),
+                _ => pending.push(_field_address(record, "port")?.clone()),
+            },
+            "port" => pending.push(_field_address(record, "source")?.clone()),
+            "join_value" => pending.push(_field_address(record, "input")?.clone()),
+            "operation" if _field(record, "operator")?.is_pair("conditional", "if_else") => {
+                conditional = true;
+                let operands = _field_addresses(record, "operands")?;
+                let [when_true, _, when_false] = operands.as_slice() else {
+                    return Err(invalid_dependency());
+                };
+                pending.extend([when_false.clone(), when_true.clone()]);
+            }
+            _ => values.push(address),
+        }
+    }
+    if !conditional {
+        return Ok(None);
+    }
+    let mut found = Vec::new();
+    for value in values {
+        let value = [value];
+        let reads: Vec<GrainRead> = compiled_field_dependencies(ir, region, &value)?
+            .into_iter()
+            .map(|(_, _, properties, use_, _)| {
+                (
+                    properties.grain.clone(),
+                    IntroductionUse::CompiledGrainUse(use_),
+                )
+            })
+            .collect();
+        if !reads.is_empty() {
+            found.push((value, reads));
+        }
+    }
+    Ok(Some(found))
+}
+
+/// The counterpart of [`argument_values`].
+fn compiled_argument_values(
+    orphans: &CompiledOrphans<'_>,
+    function: &str,
+    arguments: &[Address],
+) -> Checked<Option<Vec<ArgumentValue>>> {
+    let region = orphans.answers.region;
+    let Some(values) = compiled_branches(orphans.ir, region, function, arguments)? else {
+        return Ok(None);
+    };
+    let whole = orphans.dependencies(arguments)?;
+    values
+        .into_iter()
+        .map(|(value, reads)| {
+            let mut dependencies = orphans.dependencies(&value)?;
+            dependencies.extend(whole.iter().cloned());
+            Ok(ArgumentValue {
+                reads,
+                dependencies,
+            })
+        })
+        .collect::<Checked<_>>()
+        .map(Some)
+}
+
+/// The counterpart of [`reads_every_row`].
+fn compiled_reads_every_row(
+    ir: &dyn CompiledIrBlock,
+    region: &CompiledMultiFactRegion,
+    function: &str,
+    arguments: &[Address],
+) -> Checked<bool> {
+    Ok(arguments.is_empty()
+        || !semantic_aggregates::counts_each_row(function)
+        || compiled_branches(ir, region, function, arguments)?
+            .is_some_and(|values| values.is_empty()))
+}
+
 /// The introducing input and field ordinal one compiled read takes (`origin`).
 type _CompiledOrigin = (Address, i64);
 
@@ -7001,7 +7780,7 @@ pub fn _compiled_predicate_source_match(
     earlier: &HashSet<Address>,
 ) -> Checked<Option<_CompiledSourceMatch>> {
     let predicate = _field(join, "predicate")?;
-    if *_field(join, "law")? != Value::str("current")
+    if !is_join_law(_field(join, "law")?)
         || _field(join, "equalities")?
             .tuple()
             .is_some_and(|items| !items.is_empty())
@@ -7037,7 +7816,7 @@ pub fn _compiled_predicate_source_match(
             unconditional = false;
             continue;
         }
-        let record = _at_schema(records, &address)?;
+        let record = _at(records, &address)?;
         let operands = _field_addresses(record, "operands")?;
         if _field(record, "operator")?.is_pair("binary", "and") {
             pending.extend(operands.into_iter().rev());
@@ -7071,10 +7850,7 @@ pub fn _compiled_predicate_source_match(
     let source = pairs[0].0.0.clone();
     let mut declarations = Vec::with_capacity(2);
     for (position, use_) in [&source, &right].into_iter().enumerate() {
-        let producer = _at_schema(
-            records,
-            _field_address(_at_schema(records, use_)?, "producer")?,
-        )?;
+        let producer = _at(records, _field_address(_at(records, use_)?, "producer")?)?;
         if producer.address.kind != "source" {
             return Ok(None);
         }
@@ -7088,7 +7864,7 @@ pub fn _compiled_predicate_source_match(
         }) {
             return Ok(None);
         }
-        let declaration = _at_schema(records, _field_address(producer, "declaration")?)?;
+        let declaration = _at(records, _field_address(producer, "declaration")?)?;
         if *_field(declaration, "namespace")? != Value::str("relation")
             || *_field(declaration, "kind")? != Value::str("source")
             || !_field(declaration, "let")?.is_none()
@@ -7142,14 +7918,37 @@ fn _static_role(role: &str) -> &'static str {
 
 /// The memoized `answer`/`values` of `compiled_orphan_free_dependencies`.
 struct _CompiledAnswers<'a> {
-    records: &'a _RootRecords,
+    records: &'a Records,
+    /// The values that the statement runs with: a binding replaces those of the records.
+    literals: HashMap<&'a Address, &'a PyValue>,
     region: &'a CompiledMultiFactRegion,
     joins: HashSet<&'a Address>,
     memos: RefCell<HashMap<(UseSet, UseSet), HashMap<Address, Answer>>>,
+    givers: RefCell<HashMap<Address, Address>>,
     visits: Cell<usize>,
 }
 
-impl _CompiledAnswers<'_> {
+impl<'a> _CompiledAnswers<'a> {
+    fn new(ir: &'a dyn CompiledIrBlock, region: &'a CompiledMultiFactRegion) -> Self {
+        let facts = ir.completed().facts.iter();
+        Self {
+            records: _records(ir),
+            literals: facts
+                .filter(|fact| fact.address.kind == "literal")
+                .map(|fact| (&*fact.address, &fact.value))
+                .collect(),
+            region,
+            joins: region
+                .joins
+                .iter()
+                .map(|join| &join.record().address)
+                .collect(),
+            memos: RefCell::new(HashMap::new()),
+            givers: RefCell::new(HashMap::new()),
+            visits: Cell::new(0),
+        }
+    }
+
     /// The identity key of a region use (its position in `region.uses`).
     fn key(&self, address: &Address) -> Checked<UseKey> {
         self.region
@@ -7158,69 +7957,81 @@ impl _CompiledAnswers<'_> {
             .ok_or_else(invalid_dependency)
     }
 
-    /// `origin(address)`: the introducing input and its field ordinal one read takes.
-    fn origin(&self, address: &Address) -> Checked<Option<_CompiledOrigin>> {
-        // A read can pass through a chain of ports and JOIN values. Reject a
-        // repeated address before following an invalid producer indefinitely.
+    /// The input of the region that a read introduces, if it reads one.
+    fn introduced<'r>(&self, read: &'r Record) -> Checked<Option<&'r Address>> {
+        let Some(use_) = _field(read, "use")?.address() else {
+            return Ok(None);
+        };
+        let introduces = self.region.uses.contains_key(use_)
+            && _not_join_produced(self.records, use_, &self.joins)?;
+        Ok(introduces.then_some(use_))
+    }
+
+    /// The record that gives the value of `address`: other reads, ports and JOIN values pass it
+    /// on. Kept, because each JOIN asks again for every field that passes through it.
+    fn giver(&self, address: &Address) -> Checked<Address> {
+        if let Some(giver) = self.givers.borrow().get(address) {
+            return Ok(giver.clone());
+        }
+        // Reject a repeated address before following an invalid producer indefinitely.
         let mut current = address;
         for _ in 0..=self.records.len() {
             let record = _at(self.records, current)?;
-            current = match current.kind.as_str() {
-                "read" => {
-                    let port = _field_address(record, "port")?;
-                    if let Some(use_) = _field(record, "use")?.address()
-                        && self.region.uses.contains_key(use_)
-                        && _not_join_produced(self.records, use_, &self.joins)?
-                    {
-                        let ordinal = _field_int(_at(self.records, port)?, "ordinal")?;
-                        return Ok(Some((use_.clone(), ordinal)));
-                    }
-                    port
+            let below = match current.kind.as_str() {
+                "read" if self.introduced(record)?.is_none() => "port",
+                "port" => "source",
+                "join_value" => "input",
+                _ => {
+                    let mut givers = self.givers.borrow_mut();
+                    givers.insert(address.clone(), current.clone());
+                    return Ok(current.clone());
                 }
-                "port" => _field_address(record, "source")?,
-                "join_value" => _field_address(record, "input")?,
-                _ => return Ok(None),
             };
+            current = _field_address(record, below)?;
         }
         Err(value_error("COMPILED_AGGREGATE_DEPENDENCY_EXPANSION"))
     }
 
+    /// `origin(address)`: the introducing input and its field ordinal one read takes.
+    fn origin(&self, address: &Address) -> Checked<Option<_CompiledOrigin>> {
+        let giver = self.giver(address)?;
+        if giver.kind != "read" {
+            return Ok(None);
+        }
+        let read = _at(self.records, &giver)?;
+        let use_ = self.introduced(read)?.ok_or_else(invalid_dependency)?;
+        let port = _at(self.records, _field_address(read, "port")?)?;
+        Ok(Some((use_.clone(), _field_int(port, "ordinal")?)))
+    }
+
     fn describe(&self, node: &Address, nulls: &UseSet, maybe: &UseSet) -> Checked<Shape<Address>> {
+        #[cfg(feature = "forge-counters")]
+        pietto_semantic::forge_counters::hit("_CompiledAnswers.describe");
         // expression_values calls describe once per address per (nulls, maybe)
         // memo. The visit budget is shared by all such states of this analysis.
         if self.visits.get() >= MAX_RECORDS {
             return Err(value_error("COMPILED_AGGREGATE_DEPENDENCY_EXPANSION"));
         }
         self.visits.set(self.visits.get() + 1);
+        let giver = self.giver(node)?;
+        if giver != *node {
+            return Ok(Shape::Pass(giver));
+        }
         let record = _at(self.records, node)?;
         Ok(match node.kind.as_str() {
             "read" => {
-                if let Some(use_) = _field(record, "use")?.address()
-                    && let Some(grain_use) = self.region.uses.get(use_)
-                    && _not_join_produced(self.records, use_, &self.joins)?
-                {
-                    let ordinal = _field_int(
-                        _at(self.records, _field_address(record, "port")?)?,
-                        "ordinal",
-                    )?;
-                    let key = self.key(use_)?;
-                    if nulls.contains(&key) {
-                        return Ok(Shape::Leaf(_only_null(), Some((key, ordinal))));
-                    }
-                    let relational = grain_use.producer.relational();
-                    let input_field = relational
-                        .fields
-                        .get(usize::try_from(ordinal).map_err(|_| invalid_dependency())?)
-                        .ok_or_else(invalid_dependency)?;
-                    return Ok(Shape::Leaf(
-                        _field_values(input_field, key, maybe),
-                        Some((key, ordinal)),
-                    ));
+                let (use_, ordinal) = self.origin(node)?.ok_or_else(invalid_dependency)?;
+                let key = self.key(&use_)?;
+                if nulls.contains(&key) {
+                    return Ok(Shape::Leaf(_only_null(), Some((key, ordinal))));
                 }
-                Shape::Pass(_field_address(record, "port")?.clone())
+                let input = self.region.uses.get(&use_).ok_or_else(invalid_dependency)?;
+                let input_field = usize::try_from(ordinal)
+                    .ok()
+                    .and_then(|ordinal| input.producer.relational().fields.get(ordinal))
+                    .ok_or_else(invalid_dependency)?;
+                Shape::Leaf(_field_values(input_field, key, maybe), Some((key, ordinal)))
             }
-            "port" => Shape::Pass(_field_address(record, "source")?.clone()),
-            "join_value" => Shape::Pass(_field_address(record, "input")?.clone()),
             "operation" => {
                 let Some([Value::Str(role), Value::Str(token)]) =
                     _field(record, "operator")?.tuple()
@@ -7233,15 +8044,11 @@ impl _CompiledAnswers<'_> {
                     _field_addresses(record, "operands")?,
                 )
             }
-            "literal" => Shape::Literal(match _field(record, "value")? {
-                Value::Scalar(scalar) => match &scalar.value {
-                    ScalarValue::Bool(value) => Literal::Bool(*value),
-                    ScalarValue::Int(value) => {
-                        Literal::Int(IntConst::from_decimal(&value.to_string()))
-                    }
-                    ScalarValue::Float(_) | ScalarValue::Str(_) => Literal::Other,
-                },
-                _ => return Err(invalid_dependency()),
+            "literal" => Shape::Literal(match self.literals.get(node) {
+                Some(PyValue::Bool(value)) => Literal::Bool(*value),
+                Some(PyValue::Int(value)) => Literal::Int(IntConst::from_pyint(value)),
+                Some(_) => Literal::Other,
+                None => return Err(invalid_dependency()),
             }),
             "null_literal" => Shape::Literal(Literal::None),
             _ => Shape::Unknown,
@@ -7279,21 +8086,35 @@ pub fn compiled_orphan_free_dependencies(
     stage: &Arc<dyn CompiledIrOperator>,
     arguments: &[Address],
 ) -> Checked<Vec<Arc<ProjectGrainDependencyFact>>> {
-    let records = _records(ir);
+    let answers = _CompiledAnswers::new(ir, region);
+    CompiledOrphans::new(ir, stage, &answers).dependencies(arguments)
+}
+
+/// [`compiled_orphan_free_dependencies`] for the aggregates of one stage: what the JOINs prove by
+/// themselves, and the way from a read to its input, is worked out once for all of them.
+struct CompiledOrphans<'a> {
+    ir: &'a dyn CompiledIrBlock,
+    stage: &'a Arc<dyn CompiledIrOperator>,
+    answers: &'a _CompiledAnswers<'a>,
+    orphans: RegionOrphans,
+    /// The JOINs, or None where none gives an aggregate a dependency back.
+    joins: OnceCell<Option<Vec<_RegionJoin<'a>>>>,
+    groups: OnceCell<Vec<CompiledProtectionGroup>>,
+}
+
+/// The JOINs of a region for the shared rule; None where none of them gives an aggregate a
+/// dependency back.
+fn compiled_region_joins<'a>(
+    answers: &'a _CompiledAnswers<'a>,
+) -> Checked<Option<Vec<_RegionJoin<'a>>>> {
+    let (records, region) = (answers.records, answers.region);
     let join_by_address: HashMap<&Address, &Arc<dyn CompiledIrOperator>> = region
         .joins
         .iter()
         .map(|join| (&join.record().address, join))
         .collect();
-    let answers = _CompiledAnswers {
-        records,
-        region,
-        joins: join_by_address.keys().copied().collect(),
-        memos: RefCell::new(HashMap::new()),
-        visits: Cell::new(0),
-    };
     fn introductions(
-        records: &_RootRecords,
+        records: &Records,
         joins: &HashMap<&Address, &Arc<dyn CompiledIrOperator>>,
         use_: &Address,
     ) -> Checked<HashSet<Address>> {
@@ -7317,12 +8138,8 @@ pub fn compiled_orphan_free_dependencies(
         }
         Ok(result)
     }
-    if arguments.is_empty() {
-        return Ok(Vec::new());
-    }
-    let schema_records = _schema_records(records);
-    // Only an outer JOIN, an INNER or LEFT JOIN onto a grouped input, or one whose
-    // `on` may close a triangle gives an aggregate a dependency back.
+    // Only an outer JOIN, an INNER or LEFT JOIN onto a grouped input, an asof JOIN, or one
+    // whose `on` may close a triangle gives an aggregate a dependency back.
     let mut relevant = false;
     for join in &region.joins {
         let record = join.record();
@@ -7334,8 +8151,8 @@ pub fn compiled_orphan_free_dependencies(
                     .cloned()
                     .ok_or_else(invalid_dependency)?;
                 let mut related = HashSet::new();
-                for equality in predicate_equalities(&schema_records, record)
-                    .map_err(|_| invalid_dependency())?
+                for equality in
+                    predicate_equalities(records, record).map_err(|_| invalid_dependency())?
                 {
                     for operand in _field_addresses(equality, "operands")? {
                         if let Some((input, _)) = answers.origin(&operand)?
@@ -7346,7 +8163,8 @@ pub fn compiled_orphan_free_dependencies(
                     }
                 }
                 related.len() > 1
-                    || compiled_grouped_input(&schema_records, &right)
+                    || matches!(_field(record, "law")?, Value::Str(law) if law == LATEST_ROW)
+                    || compiled_grouped_input(records, &right)
                         .map_err(|_| invalid_dependency())?
                         .is_some()
             }
@@ -7357,9 +8175,8 @@ pub fn compiled_orphan_free_dependencies(
         }
     }
     if !relevant {
-        return Ok(Vec::new());
+        return Ok(None);
     }
-    let answers = &answers;
     let mut declarations: IndexSet<Address> = IndexSet::new();
     let mut entries: Vec<_RegionJoin<'_>> = Vec::new();
     for join in &region.joins {
@@ -7406,9 +8223,7 @@ pub fn compiled_orphan_free_dependencies(
         }
         let mut matched: Vec<[_CompiledOrigin; 2]> = Vec::new();
         // Only an equality that keeps a key's distinctions pins (PL.134).
-        for equality in
-            predicate_equalities(&schema_records, record).map_err(|_| invalid_dependency())?
-        {
+        for equality in predicate_equalities(records, record).map_err(|_| invalid_dependency())? {
             let sides: Vec<Option<_CompiledOrigin>> = _field_addresses(equality, "operands")?
                 .iter()
                 .map(|operand| answers.origin(operand))
@@ -7428,7 +8243,7 @@ pub fn compiled_orphan_free_dependencies(
                 }
             }
         }
-        let mut pins = UseSet::new();
+        let mut pins = BTreeMap::new();
         for (use_, ordinals) in &equated {
             let properties = region
                 .uses
@@ -7447,8 +8262,8 @@ pub fn compiled_orphan_free_dependencies(
                 })
                 .cloned()
                 .collect();
-            if _holds_key(properties, &matched) {
-                pins.insert(answers.key(use_)?);
+            if let Some(relied) = _holds_key(properties, &matched) {
+                pins.insert(answers.key(use_)?, relied);
             }
         }
         let mut source_match: Option<_CompiledSourceMatch> = None;
@@ -7499,7 +8314,7 @@ pub fn compiled_orphan_free_dependencies(
         let earlier = introductions(records, &join_by_address, &left_address)?;
         if source_match.is_none() {
             source_match = _compiled_predicate_source_match(
-                &schema_records,
+                records,
                 record,
                 &|address: &Address| answers.origin(address),
                 &earlier,
@@ -7546,14 +8361,13 @@ pub fn compiled_orphan_free_dependencies(
                 None => false,
             })
         };
-        // An INNER or LEFT JOIN's own rows say it, but for a grouped right input.
+        // An INNER or LEFT JOIN's own rows say it, but for a grouped right input and an asof JOIN.
         let forward_one = match kind {
-            "right" | "full" => {
-                compiled_forward_at_most_one(&schema_records, record, &right_properties)
-            }
-            "inner" | "left" => {
-                compiled_grouped_key_match(&schema_records, record, &right_properties)
-            }
+            "right" | "full" => compiled_forward_at_most_one(records, record, &right_properties),
+            "inner" | "left" => compiled_grouped_key_match(records, record, &right_properties)
+                .and_then(|grouped| {
+                    Ok(grouped || compiled_latest_one(records, record, &right_properties)?)
+                }),
             _ => Ok(false),
         }
         .map_err(|_| invalid_dependency())?;
@@ -7568,7 +8382,7 @@ pub fn compiled_orphan_free_dependencies(
             ),
             join: RegionJoin {
                 kind: _static_kind(kind),
-                forward_one,
+                forward_one: forward_one.then(Relied::default),
                 left_inputs,
                 target,
                 rejects: Box::new(rejects),
@@ -7581,60 +8395,102 @@ pub fn compiled_orphan_free_dependencies(
             },
         });
     }
-    let mut predicates: Vec<Address> = Vec::new();
-    let owner = _field(stage.record(), "owner")?;
-    let mut producer = _field_address(stage.record(), "input")?.clone();
-    let mut remaining = records.len();
-    while producer.kind == "row" && _field(_at(records, &producer)?, "owner")? == owner {
-        remaining = remaining.checked_sub(1).ok_or_else(invalid_dependency)?;
-        let row = _at(records, &producer)?;
-        if let Some(predicate) = _field(row, "predicate")?.address() {
-            predicates.push(predicate.clone());
+    Ok(Some(entries))
+}
+
+impl<'a> CompiledOrphans<'a> {
+    fn new(
+        ir: &'a dyn CompiledIrBlock,
+        stage: &'a Arc<dyn CompiledIrOperator>,
+        answers: &'a _CompiledAnswers<'a>,
+    ) -> Self {
+        Self {
+            ir,
+            stage,
+            answers,
+            orphans: RegionOrphans::default(),
+            joins: OnceCell::new(),
+            groups: OnceCell::new(),
         }
-        producer = _field_address(row, "input")?.clone();
     }
-    let mut groups: Option<Vec<CompiledProtectionGroup>> = None;
-    let mut grouped_holder = |target: UseKey| {
-        let groups = match &groups {
-            Some(groups) => groups,
-            None => groups.insert(_compiled_protection_inputs(ir, stage, region)?.0),
+
+    fn dependencies(&self, arguments: &[Address]) -> Checked<Vec<Arc<ProjectGrainDependencyFact>>> {
+        let Some(argument) = arguments.first() else {
+            return Ok(Vec::new());
         };
-        let (_, target_use) = region
-            .uses
-            .get_index(target)
-            .ok_or_else(invalid_dependency)?;
-        for (properties, use_, keys, classes, _) in groups {
-            if Arc::ptr_eq(use_, target_use)
-                && !keys.is_empty()
-                && _grouped_nullable_key(
-                    properties,
-                    classes,
-                    &_compiled_non_null_classes(ir, region, properties, use_)?,
-                )
-            {
-                return Ok(true);
+        // The budget of one aggregate.
+        self.answers.visits.set(0);
+        let joins = match self.joins.get() {
+            Some(joins) => joins,
+            None => {
+                let joins = compiled_region_joins(self.answers)?;
+                self.joins.get_or_init(|| joins)
             }
+        };
+        let Some(joins) = joins else {
+            return Ok(Vec::new());
+        };
+        let (answers, stage) = (self.answers, self.stage);
+        let (records, region) = (answers.records, answers.region);
+        let mut predicates: Vec<Address> = Vec::new();
+        let owner = _field(stage.record(), "owner")?;
+        let mut producer = _field_address(stage.record(), "input")?.clone();
+        let mut remaining = records.len();
+        while producer.kind == "row" && _field(_at(records, &producer)?, "owner")? == owner {
+            remaining = remaining.checked_sub(1).ok_or_else(invalid_dependency)?;
+            let row = _at(records, &producer)?;
+            if let Some(predicate) = _field(row, "predicate")?.address() {
+                predicates.push(predicate.clone());
+            }
+            producer = _field_address(row, "input")?.clone();
         }
-        Ok(false)
-    };
-    let predicate_answers = |nulls: &UseSet, maybe: &UseSet| -> Checked<Vec<Answer>> {
-        predicates
-            .iter()
-            .map(|predicate| answers.answer(predicate, nulls, maybe))
-            .collect()
-    };
-    let mut unread = |nulls: &UseSet, maybe: &UseSet| {
-        Ok(always_null(&answers.values(&arguments[0], nulls, maybe)?)
-            || _never_all(&predicate_answers(nulls, maybe)?))
-    };
-    let mut held = |nulls: &UseSet, maybe: &UseSet| Ok(_held(&predicate_answers(nulls, maybe)?));
-    resolved_orphan_free_dependencies(
-        &region.final_properties.grain,
-        &entries,
-        &mut unread,
-        &mut grouped_holder,
-        &mut held,
-    )
+        let mut grouped_holder = |target: UseKey| {
+            let groups = match self.groups.get() {
+                Some(groups) => groups,
+                None => {
+                    let groups = _compiled_protection_inputs(self.ir, stage, region)?.0;
+                    self.groups.get_or_init(|| groups)
+                }
+            };
+            let (_, target_use) = region
+                .uses
+                .get_index(target)
+                .ok_or_else(invalid_dependency)?;
+            for (properties, use_, keys, classes, _) in groups {
+                if Arc::ptr_eq(use_, target_use)
+                    && !keys.is_empty()
+                    && _grouped_nullable_key(
+                        properties,
+                        classes,
+                        &_compiled_non_null_classes(self.ir, region, properties, use_)?,
+                    )
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        let predicate_answers = |nulls: &UseSet, maybe: &UseSet| -> Checked<Vec<Answer>> {
+            predicates
+                .iter()
+                .map(|predicate| answers.answer(predicate, nulls, maybe))
+                .collect()
+        };
+        let mut unread = |nulls: &UseSet, maybe: &UseSet| {
+            Ok(always_null(&answers.values(argument, nulls, maybe)?)
+                || _never_all(&predicate_answers(nulls, maybe)?))
+        };
+        let mut held =
+            |nulls: &UseSet, maybe: &UseSet| Ok(_held(&predicate_answers(nulls, maybe)?));
+        resolved_orphan_free_dependencies(
+            &region.final_properties.grain,
+            joins,
+            &self.orphans,
+            &mut unread,
+            &mut grouped_holder,
+            &mut held,
+        )
+    }
 }
 
 /// py: `_project/project_joined_aggregation.py:5377`
@@ -7734,7 +8590,13 @@ pub fn _compiled_protection_inputs(
             });
         &mut groups[position]
     }
-    for key in _field_addresses(stage.record(), "keys")? {
+    // A set without a key has rows of all its values in one group.
+    let sets = compiled_grouping_sets(_records(ir), &stage.record().address)
+        .map_err(|_| value_error("COMPILED_GROUPING_SET"))?;
+    let keys = _field_addresses(stage.record(), "keys")?
+        .into_iter()
+        .enumerate();
+    for (_, key) in keys.filter(|(place, _)| sets.iter().all(|set| set.contains(place))) {
         let reference = _compiled_ref(ir, &key)?;
         let dependencies = compiled_field_dependencies(ir, region, std::slice::from_ref(&key))?;
         if let [(_, path, properties, use_, field)] = &dependencies[..]
@@ -7786,22 +8648,18 @@ pub type CompiledPairValues = (
 );
 
 /// py: `_project/project_joined_aggregation.py:5457`
-pub fn _compiled_pair_values(
-    left: &Arc<CompiledAggregateGrainLinkage>,
-    right: &Arc<CompiledAggregateGrainLinkage>,
+fn _compiled_pair_values(
+    linkages: &[Arc<CompiledAggregateGrainLinkage>],
+    pairs: &mut GrainPairs,
+    left_position: usize,
+    right_position: usize,
 ) -> Checked<CompiledPairValues> {
-    let region = &left.multifact_region;
-    let comparison = _compare_grains(
-        &region.grain_index,
-        &left.contextual_grain,
-        &right.contextual_grain,
+    let (left, right) = (&linkages[left_position], &linkages[right_position]);
+    let comparison = pairs.comparison(
+        (left_position, &left.contextual_grain),
+        (right_position, &right.contextual_grain),
     )?;
-    let common = _common_grain(
-        &region.grain_index,
-        &left.contextual_grain,
-        &right.contextual_grain,
-        &region.actual_candidates,
-    )?;
+    let common = pairs.common(left_position, right_position)?;
     let (structural, finer, chasms) = resolved_pair_shape(
         &left.contextual_grain,
         &right.contextual_grain,
@@ -7844,11 +8702,16 @@ fn _compiled_factors(
         .collect()
 }
 
-/// The aggregate stages that carry a risk law.
-fn _risk_stages(ir: &Arc<dyn CompiledIrBlock>) -> Checked<Vec<Arc<dyn CompiledIrOperator>>> {
+/// The aggregate stages whose risk has the replay law `law`: the records prove `current`.
+fn _risk_stages(
+    ir: &Arc<dyn CompiledIrBlock>,
+    law: &str,
+) -> Checked<Vec<Arc<dyn CompiledIrOperator>>> {
     let mut stages = Vec::new();
     for operator in ir.operators() {
-        if operator.kind() == "aggregate" && !_field(operator.record(), "risk_law")?.is_none() {
+        if operator.kind() == "aggregate"
+            && *_field(operator.record(), "risk_law")? == Value::Str(law.to_owned())
+        {
             stages.push(operator);
         }
     }
@@ -7875,9 +8738,30 @@ fn _join_inputs(
 pub fn build_compiled_aggregate_evidence(
     ir: &Arc<dyn CompiledIrBlock>,
 ) -> Result<Vec<Arc<CompiledAggregateEvidence>>, CompiledError> {
+    let stages = _risk_stages(ir, "current").map_err(compiled_evidence_error)?;
+    _evidence_of(ir, stages)
+}
+
+/// What the records alone prove of the stages that `total_order::once` proved: an aggregate that
+/// it does not prove rests on them, and so on the values of the literals. A stage whose rows
+/// have no known grain has no such proof.
+pub fn compiled_own_evidence(
+    ir: &Arc<dyn CompiledIrBlock>,
+) -> Result<Vec<Arc<CompiledAggregateEvidence>>, CompiledError> {
+    let stages = _risk_stages(ir, READ_ONCE).map_err(compiled_evidence_error)?;
+    Ok((stages.into_iter())
+        .filter_map(|stage| _evidence_of(ir, vec![stage]).ok())
+        .flatten()
+        .collect())
+}
+
+fn _evidence_of(
+    ir: &Arc<dyn CompiledIrBlock>,
+    stages: Vec<Arc<dyn CompiledIrOperator>>,
+) -> Result<Vec<Arc<CompiledAggregateEvidence>>, CompiledError> {
     let records = _records(&**ir);
     let mut result = Vec::new();
-    for stage in _risk_stages(ir).map_err(compiled_evidence_error)? {
+    for stage in stages {
         let region = build_compiled_region(ir, &stage)?;
         let (grain, index) = (&region.final_properties.grain, &region.grain_index);
         let (groups, computed_reads) =
@@ -7917,13 +8801,19 @@ pub fn build_compiled_aggregate_evidence(
         .map_err(compiled_evidence_error)?;
         let mut aggregates = Vec::new();
         let mut linkages: Vec<Arc<CompiledAggregateGrainLinkage>> = Vec::new();
-        let full = ProjectFactContextualGrain::new(
-            grain.clone(),
-            grain.state,
-            grain.active.clone(),
-            region.final_properties.clone(),
-        )
-        .map_err(compiled_evidence_error)?;
+        let full = (grain.state != ProjectGrainBasisState::Unknown)
+            .then(|| {
+                ProjectFactContextualGrain::new(
+                    grain.clone(),
+                    grain.state,
+                    grain.active.clone(),
+                    region.final_properties.clone(),
+                )
+            })
+            .transpose()
+            .map_err(compiled_evidence_error)?;
+        let answers = _CompiledAnswers::new(&**ir, &region);
+        let orphans = CompiledOrphans::new(&**ir, &stage, &answers);
         for address in
             _field_addresses(stage.record(), "values").map_err(compiled_evidence_error)?
         {
@@ -7961,20 +8851,35 @@ pub fn build_compiled_aggregate_evidence(
                 field_dependencies: dependencies.clone(),
             });
             aggregates.push(aggregate.clone());
-            let argument_factors = resolved_argument_factors(
-                grain,
-                &function,
-                !arguments.is_empty(),
-                &dependencies
-                    .iter()
-                    .map(|dependency| {
-                        (
-                            dependency.input_properties.grain.clone(),
-                            IntroductionUse::CompiledGrainUse(dependency.introduction_use.clone()),
-                        )
-                    })
-                    .collect::<Vec<_>>(),
-            )
+            let Some(full) = &full else {
+                if !compiled_reads_every_row(&**ir, &region, &function, &arguments)
+                    .map_err(compiled_evidence_error)?
+                {
+                    return Err(CompiledError::new("COMPILED_AGGREGATE_GRAIN"));
+                }
+                continue;
+            };
+            let argument_factors = match compiled_argument_values(&orphans, &function, &arguments)
+                .map_err(compiled_evidence_error)?
+            {
+                Some(values) => conditional_factors(index, grain, &values, &protected),
+                None => resolved_argument_factors(
+                    grain,
+                    &function,
+                    !arguments.is_empty(),
+                    &dependencies
+                        .iter()
+                        .map(|dependency| {
+                            (
+                                dependency.input_properties.grain.clone(),
+                                IntroductionUse::CompiledGrainUse(
+                                    dependency.introduction_use.clone(),
+                                ),
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                ),
+            }
             .map_err(compiled_evidence_error)?;
             let mut combined = argument_factors.clone();
             combined.extend(protected.iter().cloned());
@@ -7983,8 +8888,7 @@ pub fn build_compiled_aggregate_evidence(
             let seed = _factor_set(index, &combined).map_err(compiled_evidence_error)?;
             let closure = aggregate_closure(
                 index,
-                &compiled_orphan_free_dependencies(&**ir, &region, &stage, &arguments)
-                    .map_err(compiled_evidence_error)?,
+                &(orphans.dependencies(&arguments)).map_err(compiled_evidence_error)?,
                 &seed,
                 &grain.active,
             )
@@ -8001,7 +8905,7 @@ pub fn build_compiled_aggregate_evidence(
             )
             .map_err(compiled_evidence_error)?;
             let comparison =
-                _compare_grains(index, &contextual, &full).map_err(compiled_evidence_error)?;
+                _compare_grains(index, &contextual, full).map_err(compiled_evidence_error)?;
             let exposures: Vec<Arc<CompiledMultiplicityExposure>> =
                 resolved_multiplicity_exposures(
                     &comparison,
@@ -8037,10 +8941,15 @@ pub fn build_compiled_aggregate_evidence(
                 requirements,
             }));
         }
+        let mut grain_pairs = GrainPairs::new(
+            index,
+            &region.actual_candidates,
+            linkages.iter().map(|linkage| &linkage.contextual_grain),
+        )
+        .map_err(compiled_evidence_error)?;
         let pairs = (0..linkages.len())
             .flat_map(|left| ((left + 1)..linkages.len()).map(move |right| (left, right)))
             .map(|(left, right)| {
-                let (left, right) = (&linkages[left], &linkages[right]);
                 let (
                     grain_comparison,
                     common_grain,
@@ -8049,10 +8958,11 @@ pub fn build_compiled_aggregate_evidence(
                     finer,
                     multiplicity_risks,
                     requirements,
-                ) = _compiled_pair_values(left, right).map_err(compiled_evidence_error)?;
+                ) = _compiled_pair_values(&linkages, &mut grain_pairs, left, right)
+                    .map_err(compiled_evidence_error)?;
                 Ok(Arc::new(CompiledAggregatePairLinkage {
-                    left: left.clone(),
-                    right: right.clone(),
+                    left: linkages[left].clone(),
+                    right: linkages[right].clone(),
                     grain_comparison,
                     common_grain,
                     chasm_candidates,
@@ -8064,8 +8974,8 @@ pub fn build_compiled_aggregate_evidence(
             })
             .collect::<Result<_, CompiledError>>()?;
         result.push(Arc::new(CompiledAggregateEvidence {
-            stage,
-            region,
+            stage: stage.clone(),
+            region: region.clone(),
             group_protections: protections,
             aggregates,
             grain_linkages: linkages,
@@ -8105,7 +9015,7 @@ pub fn verify_compiled_aggregate_evidence(
     ir: &Arc<dyn CompiledIrBlock>,
     supplied: &[Arc<CompiledAggregateEvidence>],
 ) -> Result<(), CompiledError> {
-    let stages = _risk_stages(ir).map_err(compiled_evidence_error)?;
+    let stages = _risk_stages(ir, "current").map_err(compiled_evidence_error)?;
     let records = _records(&**ir);
     need(
         supplied.len() == stages.len(),
@@ -8208,7 +9118,12 @@ pub fn verify_compiled_aggregate_evidence(
         let values = _field_addresses(stage.record(), "values").map_err(compiled_evidence_error)?;
         need(
             evidence.aggregates.len() == values.len()
-                && values.len() == evidence.grain_linkages.len(),
+                && evidence.grain_linkages.len()
+                    == if grain.state == ProjectGrainBasisState::Unknown {
+                        0
+                    } else {
+                        values.len()
+                    },
             "AGGREGATE_LINKAGE_INVENTORY",
         )?;
         let protected = _ordered_factors(
@@ -8220,11 +9135,9 @@ pub fn verify_compiled_aggregate_evidence(
                 .collect::<Vec<_>>(),
         )
         .map_err(compiled_evidence_error)?;
-        for ((aggregate, linkage), address) in evidence
-            .aggregates
-            .iter()
-            .zip(&evidence.grain_linkages)
-            .zip(&values)
+        let answers = _CompiledAnswers::new(&**ir, region);
+        let orphans = CompiledOrphans::new(&**ir, stage, &answers);
+        for (position, (aggregate, address)) in evidence.aggregates.iter().zip(&values).enumerate()
         {
             let record = _at(records, address).map_err(compiled_evidence_error)?;
             let arguments =
@@ -8260,20 +9173,33 @@ pub fn verify_compiled_aggregate_evidence(
                     "AGGREGATE_FIELD_DEPENDENCY",
                 )?;
             }
-            let argument_factors = resolved_argument_factors(
-                grain,
-                function,
-                !arguments.is_empty(),
-                &parts
-                    .iter()
-                    .map(|part| {
-                        (
-                            part.2.grain.clone(),
-                            IntroductionUse::CompiledGrainUse(part.3.clone()),
-                        )
-                    })
-                    .collect::<Vec<_>>(),
-            )
+            let Some(linkage) = evidence.grain_linkages.get(position) else {
+                need(
+                    compiled_reads_every_row(&**ir, region, function, &arguments)
+                        .map_err(compiled_evidence_error)?,
+                    "AGGREGATE_GRAIN",
+                )?;
+                continue;
+            };
+            let argument_factors = match compiled_argument_values(&orphans, function, &arguments)
+                .map_err(compiled_evidence_error)?
+            {
+                Some(values) => conditional_factors(index, grain, &values, &protected),
+                None => resolved_argument_factors(
+                    grain,
+                    function,
+                    !arguments.is_empty(),
+                    &parts
+                        .iter()
+                        .map(|part| {
+                            (
+                                part.2.grain.clone(),
+                                IntroductionUse::CompiledGrainUse(part.3.clone()),
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                ),
+            }
             .map_err(compiled_evidence_error)?;
             let mut combined = argument_factors.clone();
             combined.extend(protected.iter().cloned());
@@ -8292,8 +9218,7 @@ pub fn verify_compiled_aggregate_evidence(
             )?;
             let closure = aggregate_closure(
                 index,
-                &compiled_orphan_free_dependencies(&**ir, region, stage, &arguments)
-                    .map_err(compiled_evidence_error)?,
+                &(orphans.dependencies(&arguments)).map_err(compiled_evidence_error)?,
                 &linkage.combined_seed,
                 &grain.active,
             )
@@ -8363,10 +9288,13 @@ pub fn verify_compiled_aggregate_evidence(
             evidence.pair_linkages.len() == pairs.len(),
             "AGGREGATE_PAIR_INVENTORY",
         )?;
-        for (pair, (left, right)) in evidence.pair_linkages.iter().zip(&pairs) {
+        let grains = (evidence.grain_linkages.iter()).map(|linkage| &linkage.contextual_grain);
+        let mut grain_pairs = GrainPairs::new(index, &region.actual_candidates, grains)
+            .map_err(compiled_evidence_error)?;
+        for (pair, &(left_position, right_position)) in evidence.pair_linkages.iter().zip(&pairs) {
             let (left, right) = (
-                &evidence.grain_linkages[*left],
-                &evidence.grain_linkages[*right],
+                &evidence.grain_linkages[left_position],
+                &evidence.grain_linkages[right_position],
             );
             need(
                 Arc::ptr_eq(&pair.left, left) && Arc::ptr_eq(&pair.right, right),
@@ -8384,13 +9312,8 @@ pub fn verify_compiled_aggregate_evidence(
                 &left.contextual_grain,
                 &right.contextual_grain,
             )?;
-            let expected_common = _common_grain(
-                index,
-                &left.contextual_grain,
-                &right.contextual_grain,
-                &region.actual_candidates,
-            )
-            .map_err(compiled_evidence_error)?;
+            let expected_common = (grain_pairs.common(left_position, right_position))
+                .map_err(compiled_evidence_error)?;
             need(
                 _same_common_grain(&pair.common_grain, &expected_common),
                 "AGGREGATE_COMMON_GRAIN",

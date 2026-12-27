@@ -41,9 +41,7 @@ _LEFT_EXTRA = (
     "An asof `on` takes one time test; to keep every orders row, test the "
     "chosen row in select instead: `x = price.<field> if {test} else None`."
 )
-_TYPES = (
-    "The time test needs Date on both sides or Timestamp on both sides; got {} and {}."
-)
+_TYPES = "The time test needs two values of one type, Date, Timestamp or Instant; got {} and {}."
 _TIE = "Several rows of price may be the latest for one orders row; Pietto does not pick one. "
 _ONLY_ORDERS = "select order_id = orders.id"
 _BOTH = "select order_id = orders.id, c = price.amount_cents"
@@ -659,14 +657,8 @@ def test_a_project_refuses_each_asof_form_as_a_single_file_does(
     single = [(code, message) for _, code, message in _diagnostics(source)]
     assert single
     if name == "missing_on":
-        # A project reports every JOIN without `on` as its relation's PIE-S2333.
-        single = [
-            (
-                "PIE-S2333",
-                f"Project relation semantic completion is unavailable: q ({message})",
-            )
-            for _, message in single
-        ]
+        # A project reports every JOIN without `on` as PIE-S2333.
+        single = [("PIE-S2333", message) for _, message in single]
     assert _project_diagnostics(tmp_path / "p", source) == single
 
 
@@ -742,7 +734,7 @@ _SOURCE_ONLY = (
 )
 _VALUES_TYPE = (
     "PIE-S2361",
-    "VALUES column type must be Bool, Int, Float or Text, optionally followed by "
+    "VALUES column type must be Bool, Int, Float, Text or Decimal(precision, scale), optionally followed by "
     "'| None'.",
 )
 _CROSS = (
@@ -787,7 +779,7 @@ def test_a_project_lowers_an_asof_join_only_where_normalization_takes_its_any(
 
 _PARENT = (
     "\nquery parent:\n    let all_prices:\n        from prices\n        select:\n"
-    "            product_id\n            valid_from\n        order by product_id\n"
+    "            product_id\n            valid_from\n        order by product_id, valid_from\n"
     "    from orders\n    select:\n        id\n        product_id\n"
     "        ordered_at\n        nested = collect all_prices\n"
 )
@@ -851,24 +843,105 @@ def test_an_unlowered_project_asof_join_keeps_its_uniqueness_proof(
     assert _project_diagnostics(tmp_path / "p", source) == [("PIE-S2386", message)]
 
 
-def test_a_project_refuses_an_aggregate_over_an_asof_join(tmp_path: Path) -> None:
-    """v1: a project proves no single joined row, so it refuses an aggregate
-    after an asof JOIN that a single file admits over the earlier input."""
+@pytest.mark.parametrize("kind", ["left", "inner"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        "sum(orders.amount)",
+        "count(orders.amount)",
+        "avg(orders.amount)",
+        "sum(orders.amount * 2)",
+    ],
+)
+def test_a_project_admits_an_aggregate_of_earlier_fields_over_an_asof_join(
+    tmp_path: Path, value: str, kind: str
+) -> None:
+    """The latest-row test keeps one joined row, so no earlier row repeats."""
+
+    for group in ("    group by orders.product_id\n", ""):
+        source = asof_query(
+            f"asof {kind} join price on {KEY} and {TIME}",
+            after=group,
+            select=f"select n = {value}",
+        )
+        assert _diagnostics(source) == []
+        assert _project_diagnostics(tmp_path / f"p{len(group)}", source) == []
+
+
+def test_a_file_and_a_project_read_an_asof_join_as_one_row_of_a_full_join_too(
+    tmp_path: Path,
+) -> None:
+    """The asof JOIN gives an order one row, so the FULL JOIN's key names one order."""
+    source = """shape Order:
+    id: Int
+    product: Int
+    at: Timestamp
+    order_key = unique(id)
+
+shape Price:
+    product: Int
+    since: Timestamp
+    price_key = unique(product, since)
+
+shape Line:
+    id: Int
+    parent: Int | None
+    n: Int | None
+    line_key = unique(id)
+
+source orders: Order = postgres.table("shop.orders")
+
+source prices: Price = postgres.table("shop.prices")
+
+source lines: Line = postgres.table("shop.lines")
+
+query parts:
+    from orders
+    let line = lines
+    let part = lines
+    asof left join prices on orders.product == prices.product and orders.at >= prices.since
+    full join line on line.parent == orders.id
+    inner join part on part.parent == line.id
+    select n = sum(part.n)
+"""
+    assert _diagnostics(source) == []
+    assert _project_diagnostics(tmp_path / "p", source) == []
+    # Without the whole key each order can meet several prices.
+    source = source.replace("asof left join", "left join")
+    assert [code for _, code, _ in _diagnostics(source)] == ["PIE-S2381"]
+    ((code, _),) = _project_diagnostics(tmp_path / "q", source)
+    assert code == "PIE-S2333"
+
+
+_ASOF_LINE = f"asof left join price on {KEY} and {TIME}"
+_LATER = (
+    "    let rate = rates\n    left join rate on rate.amount_cents == orders.amount\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("value", "after", "repeats"),
+    [
+        ("sum(price.amount_cents)", "", "price"),
+        ("sum(orders.amount)", _LATER, "rate"),
+    ],
+    ids=["joined_field", "later_join"],
+)
+def test_a_project_still_refuses_an_aggregate_of_repeated_rows_beside_an_asof_join(
+    tmp_path: Path, value: str, after: str, repeats: str
+) -> None:
+    """The proof covers the earlier fields through the asof JOIN only: one
+    price serves many orders, and another JOIN needs its own key."""
 
     source = asof_query(
-        f"asof left join price on {KEY} and {TIME}",
-        after="    group by orders.product_id\n",
-        select="select p = orders.product_id, n = sum(orders.amount)",
+        _ASOF_LINE,
+        after=after + "    group by orders.product_id\n",
+        select=f"select p = orders.product_id, n = {value}",
     )
-    assert _diagnostics(source) == []
-    assert _project_diagnostics(tmp_path / "p", source) == [
-        (
-            "PIE-S2333",
-            "Project relation semantic completion is unavailable: q (an aggregate "
-            "may read rows repeated by JOIN price; use `any(...)` for an input that "
-            "only filters rows, or aggregate in a separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it)",
-        )
-    ]
+    assert [code for _, code, _ in _diagnostics(source)] == ["PIE-S2381"]
+    ((code, message),) = _project_diagnostics(tmp_path / "p", source)
+    assert code == "PIE-S2333"
+    assert f"An aggregate may read rows repeated by JOIN {repeats};" in message
 
 
 def test_a_project_admits_an_aggregate_when_the_asof_keys_match_a_unique_key(

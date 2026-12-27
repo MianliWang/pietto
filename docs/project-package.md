@@ -108,12 +108,16 @@ Each project command reads only some schema versions:
 | `schema_version` | Top-level tables | `check --project` | `emit-sql --project` | `explain --project` | `fmt --project` |
 |---|---|---|---|---|---|
 | `1` legacy-flat | `[sources]` | yes | no | no | no |
-| `2` explicit modules | `[sources]` | yes | yes | yes: [relation columns](#listing-relation-columns) | yes |
+| `2` explicit modules | `[sources]`, `[contract]` | yes | yes | yes: [relation columns](#listing-relation-columns) | yes |
 | `3` package root | `[package]` | no | no | no; convert it to `4` | no |
-| `4` package root | `[package]`, `[capability_environment]` | yes: [every package](#compiling-a-package-root-project) | yes: the root package's tables and queries | yes: the root package's [relation columns](#listing-relation-columns) | yes: the root package's modules |
+| `4` package root | `[package]`, `[capability_environment]`, `[contract]` | yes: [every package](#compiling-a-package-root-project) | yes: the root package's tables and queries | yes: the root package's [relation columns](#listing-relation-columns) | yes: the root package's modules |
 
 A command given another version fails with `config_schema`; `explain
---project` writes that failure in the relation columns document.
+--project` writes that failure in the relation columns document. The optional
+[`[contract]` table](spec/pietto-config-v1.md#contract-table) names the
+emission contract and the catalog snapshot of each database family for
+[the editor](editor-lsp.md#contract-entries-for-a-source); of the commands, only
+[`pietto package update`](#what-a-new-version-changes) reads its `snapshot`.
 Schema 3 and 4 select no source files, so `[sources]` is rejected there; they
 name one package instead, whose manifest lists its modules (see
 [Laying out a package-root project](#laying-out-a-package-root-project) and
@@ -155,7 +159,7 @@ warns PIE-S2106), a projection without an aggregate beside it is PIE-S2312
 reports its errors and warnings too (`m + "a"` is PIE-S2105, `m / 2` warns
 PIE-S2106), where each passed before; a window over `m`, such as
 `lag(m) window(order by m)`, passes instead of PIE-S2103, as in an
-EXPLICIT_MODULES check, which has no PIE-S2106.
+EXPLICIT_MODULES check.
 As in a single file, an ungrouped ORDER BY key reads input fields, `let`
 bindings and a SELECT output named alone, so with `x = n + 1` and a window
 result `w` selected the keys `w` and `x` pass, while `w + 1`, `-w` and `x + 1` are
@@ -255,7 +259,9 @@ explain for explicit-module projects remains a
 `pietto explain --lineage --project ROOT [--module MODULE]` reports, for each
 table and query, what every output column reads and which reads decide the
 rows, through JOINs, lets, relation lets, upstream queries, imports and
-packages; `--uses SOURCE.FIELD` lists every output and row role of the whole
+packages, and the
+[declared keys, non-null fields and checks](spec/lineage-v1.md#premises) that it
+relies on, each with its module; `--uses SOURCE.FIELD` lists every output and row role of the whole
 tree, dependency packages included, that reads one source field. It reads
 only what `check --project` resolved, so it needs no dialect and no emission
 contract:
@@ -276,7 +282,9 @@ and refuses a statement whose two answers differ
 The JSON form, `pietto.lineage.v1`, the OpenLineage form and
 `pietto.compiler.lineage(...)` are defined by the
 [column lineage contract](spec/lineage-v1.md); the same command reads a single
-file without `--project`.
+file without `--project`. [`pietto lsp`](editor-lsp.md) shows the same source
+fields, readers and rules in the editor, and `export-dbt` and `export-cube`
+write the fields and rules with `--lineage`.
 
 ## Laying out a package-root project
 
@@ -319,7 +327,7 @@ path = "pkg"
 namespace = "example"
 name = "shop"
 version = "1.0.0"
-sha256 = "<the digest that package_digest.py prints>"
+sha256 = "<the pin that pietto package pack prints>"
 
 [capability_environment]
 ```
@@ -331,59 +339,34 @@ formatting its modules needs no new pin. With it, it pins the exact bytes of
 the manifest and every asset, framed as described in
 [Package activation](#package-activation-manifest-normalization-and-root-validation),
 and every command that reads the tree checks it. A dependency's pin
-(`[[dependencies]]`, below) is always required. No Pietto command computes a
-pin. This standard-library script prints it for one package directory:
+(`[[dependencies]]`, below) is always required. `pietto package pack` prints
+the pin of one package directory and writes the package's stream:
 
-```python
-# package_digest.py: python package_digest.py shop/pkg
-import hashlib
-import sys
-import tomllib
-from pathlib import Path
-
-package = Path(sys.argv[1])
-manifest = (package / "pietto-package.toml").read_bytes()
-records = [("pietto-package.toml", manifest)]
-for asset in tomllib.loads(manifest.decode("utf-8"))["assets"]:
-    records.append((asset["path"], (package / asset["path"]).read_bytes()))
-digest = hashlib.sha256(b"pietto-package-content-v1\0")
-for path, content in records:
-    name = path.encode("utf-8")
-    digest.update(len(name).to_bytes(8, "big") + name)
-    digest.update(len(content).to_bytes(8, "big") + content)
-print(digest.hexdigest())
+```bash
+pietto package pack shop/pkg --output shop.stream
 ```
 
-Run it again after every edit of the manifest or a module of a pinned
-package: a stale root pin is `project_resource` ("Package content digest does
-not match the declared root sha256 (found <64 hex>).", with the digest the
-files have now), and a stale dependency pin states no digest, so that a pin is
-never copied from the error into another package's manifest unseen.
+`DIR` is read under the same trusted-read rules as a root without a pin, and
+`FILE` must be a new name outside `DIR`. The pin, 64 lowercase hexadecimal
+digits, is the only line on stdout. [Re-pinning edited
+packages](#re-pinning-edited-packages) writes new pins into a project.
 
-The pin is also the SHA-256 of the package's stream: one file that carries
-the package, whose bytes are exactly what `package_digest.py` hashes (the tag,
-then the manifest's record, then each asset's record in the manifest's order).
-This script writes the stream of one package directory, and `sha256sum` of the
-file prints the pin that `package_digest.py` prints:
+`pack` refuses a stream over 64 MiB, which is more than
+[`pietto fetch`](#fetching-dependencies) takes; `repin` still writes the pin of
+such a package in a project. `pack` does not look at the names of the files:
+fetch creates none with a leading dot or a colon, for example, nor one that
+Windows reserves, such as `con.pietto`.
 
-```python
-# package_pack.py: python package_pack.py shop/pkg > shop.stream
-import sys
-import tomllib
-from pathlib import Path
+Re-pin after every edit of the manifest or a module of a pinned package: a
+stale root pin is `project_resource` ("Package content digest does not match
+the declared root sha256 (found <64 hex>).", with the digest the files have
+now), and a stale dependency pin states no digest, so that a pin is never
+copied from the error into another package's manifest unseen.
 
-package = Path(sys.argv[1])
-manifest = (package / "pietto-package.toml").read_bytes()
-records = [("pietto-package.toml", manifest)]
-for asset in tomllib.loads(manifest.decode("utf-8"))["assets"]:
-    records.append((asset["path"], (package / asset["path"]).read_bytes()))
-stream = sys.stdout.buffer
-stream.write(b"pietto-package-content-v1\0")
-for path, content in records:
-    name = path.encode("utf-8")
-    stream.write(len(name).to_bytes(8, "big") + name)
-    stream.write(len(content).to_bytes(8, "big") + content)
-```
+The pin is the SHA-256 of the package's stream: one file that carries the
+package, framed as the same section describes (the tag, then the manifest's
+record, then each asset's record in the manifest's order). So `sha256sum` of
+the file prints the pin too.
 
 A stream holds nothing else: no directory entry, link, file mode or
 compression, and no file that its manifest does not list.
@@ -487,7 +470,7 @@ path = "queries.pietto"
 namespace = "example"
 name = "model"
 version = "1.0.0"
-sha256 = "<what python package_digest.py shop/deps/model prints>"
+sha256 = "<the pin of shop/deps/model>"
 path = "deps/model"
 ```
 
@@ -502,18 +485,19 @@ path = "."
 namespace = "example"
 name = "shop"
 version = "1.0.0"
-sha256 = "<what python package_digest.py shop prints>"
+sha256 = "<the pin of shop>"
 
 [capability_environment]
 ```
 
-The [digest script](#laying-out-a-package-root-project) prints each pin. A
+[`pietto package pack`](#laying-out-a-package-root-project) prints each pin. A
 dependency's pin is part of the manifest that declares it, so pin from the
 leaves up: the model package first, then the root, whose digest covers the new
 pin. An edit of a module or a manifest needs a new pin for its package and for
-every package above it, the root only while it keeps its own pin; no Pietto
-command computes or rewrites a pin. A stale pin fails the load, either on
-verification or as a [conflict](#what-is-checked) with another declaration.
+every package above it, the root only while it keeps its own pin:
+[`pietto package repin`](#re-pinning-edited-packages) writes them all. A stale
+pin fails the load, either on verification or as a
+[conflict](#what-is-checked) with another declaration.
 
 ### Imports across packages
 
@@ -524,7 +508,7 @@ imports from a direct dependency with a `package:` target: `package:`, the
 dependency's namespace and name, and the path of the module in that package,
 each separated by `/`:
 
-```pietto PIE-S2708
+```pietto PIE-S2708 project PIE-S2701
 from "package:example/model/shop.pietto" import (
     source customers,
     source orders,
@@ -637,10 +621,10 @@ bytes and runs the same load to verify them.
   the package step verified, in module order, and exits as on
   `schema_version = 2`. A dependency's modules, every manifest and
   `pietto.toml` are never written, and nothing is re-pinned: after
-  `--write` a root that keeps its own `sha256` needs a new pin or can leave it
-  out. A failure of the package step refuses the whole run with the errors
-  `check --project` reports, and a root module over the size limit is
-  `source_read`.
+  `--write` a root that keeps its own `sha256` needs
+  [a new pin](#re-pinning-edited-packages) or can leave it out. A failure of
+  the package step refuses the whole run with the errors `check --project`
+  reports, and a root module over the size limit is `source_read`.
 
 ### What is emitted
 
@@ -658,8 +642,7 @@ bytes and runs the same load to verify them.
   runs it on every route. `export_bundle`, `save`, `save_recoverable`,
   `recover` and `relay_live` refuse it with `RequestRejected` `PIE-R1004`,
   detail `package_root_query_not_admitted`, before they open a workspace, sink
-  or connection (`export_bundle` of a DuckDB or SQLite query gives
-  `bundle_dialect_not_admitted` first): a compiled record holds no package identity yet. A
+  or connection: a bundle holds no package identity yet. A
   refused emission fails as for an explicit-module project, a BLOCKED query
   with `CompileRejected` and the command's document.
 
@@ -669,8 +652,8 @@ bytes and runs the same load to verify them.
 - emitting a dependency's tables and queries;
 - bundles, saved results and jobs, relay and R2 (`PIE-R1004`
   `package_root_query_not_admitted`);
-- a command that computes pins, version selection (two versions of one
-  package or a version no entry names), version ranges and lockfiles
+- version selection (two versions of one package or a version no entry
+  names), version ranges and lockfiles
   ([roadmap](roadmap.md#package-compilation-pc)).
 
 ### Sharing the model between two packages
@@ -688,9 +671,10 @@ from the queries package. The report can then import it with
 and select its `name` column alongside a separate query on the model's
 `customers`. `pietto check --project shop` checks the model once.
 
-After editing the model, update both model pins, then the queries pin in
-the root and finally the optional root pin. Leaving the old model pin in
-`queries` fails the check and the error names `example/queries`.
+After editing the model, `pietto package repin --project shop example/model`
+updates both model pins, then the queries pin in the root and finally the
+optional root pin. Leaving the old model pin in `queries` fails the check and
+the error names `example/queries`.
 
 ### Usability
 
@@ -717,7 +701,7 @@ and CA checks below still apply when you supply those options.
 
 `pietto fetch` places each dependency package of a `schema_version = 4`
 project whose directory is missing, from the package's stream (the file that
-`package_pack.py` writes), found in a local directory or at an https
+`pietto package pack` writes), found in a local directory or at an https
 location:
 
 ```bash
@@ -763,14 +747,16 @@ shared dependency only other packages declare, the first entry reached
 supplies the sole `source` hint. Changing the order can change whether the
 stream is found. Every declarer's pin must still match the same bytes.
 
-If the root declares both a directory and a package beneath it, list the
-parent first for portability. Linux can also place the child first when
-the parent directory is missing. This needs inotify and `/proc/self/fd`
-to verify the creation of the parent. Only a directory created by this
-run and still containing its own unchanged child directories qualifies.
-The parent's assets must be separate from those directories. An existing
-parent is always verified as present, even when empty. Other platforms
-without this creation check cannot fill a parent after placing a child.
+If a manifest declares a package and one inside its directory, list the
+outer one first for portability. Linux can also place the inner one first,
+whichever packages declare the two, when the outer directory is missing.
+This needs inotify and `/proc/self/fd` to verify the creation of that
+directory. Only a directory created by this run and still containing its
+own unchanged child directories qualifies. The outer package's modules may
+lie in a folder on the way to the inner one, but not in the inner one's own
+directory. An outer directory that was there before is always verified as
+present, even when empty. Other platforms without this creation check cannot
+place a package around another that came first.
 
 When every package is in place, the project is loaded as `check --project`
 loads it, and only then does fetch print one line per package, each after
@@ -911,16 +897,15 @@ change or remove them, and its release notes say so.
 
 Suppose `shop` declares `deps/model`, and the model declares `deps/geo`
 inside its directory. Start with a trusted, complete copy in `original`.
-Use the [package_pack.py script](#laying-out-a-package-root-project)
-above to pack the child first, then the parent. Check each digest against
-the pin in the declaring manifest before sharing either stream.
+Pack each with [`pietto package pack`](#laying-out-a-package-root-project),
+and check the pin it prints against the pin in the declaring manifest before
+sharing either stream.
 
 ```bash
 mkdir streams
 for path in deps/model/deps/geo deps/model
 do
-    python package_pack.py "original/$path" > package.stream
-    pin=$(sha256sum package.stream | cut -d ' ' -f 1)
+    pin=$(pietto package pack "original/$path" --output package.stream)
     echo "$path $pin"
     mv package.stream "streams/$pin"
 done
@@ -962,6 +947,270 @@ stop with `fetch_content` because the stream fails the pin in the model.
 Even a valid server certificate cannot authorize that change. Test with
 a fresh copy because fetch verifies already present packages locally.
 
+## Re-pinning edited packages
+
+The `pietto package` commands are new after `0.2.8`. `pietto package repin`
+writes the new pins of the packages that you edited in place into a
+`schema_version = 4` project:
+
+```bash
+pietto package repin --project shop example/geo
+```
+
+```text
+repinned example/geo@1.0.0 at deps/model/deps/geo 07200e01... -> 7e5fbd52...
+repinned example/model@1.0.0 at deps/model dea6d0a2... -> a1187d6f...
+repinned example/shop@1.0.0 at . a7f651cc... -> aca9fbef...
+```
+
+Name each edited package as `NAMESPACE/NAME`. Every manifest that declares it
+gets its new `sha256`, so each of those packages gets a new pin too, up to the
+root, whose `sha256` in `pietto.toml` changes when it has one. No version
+changes. The lines give the full pins, each package after its own
+dependencies; several old pins of one package are separated by commas, and
+`unchanged` stands before a named package whose pins cover its bytes already.
+`--format json` writes one `pietto.package-update.v1` document instead, with
+`namespace`, `name`, `version`, `path`, `old_pins` and `new_pin` of each
+package.
+
+Only what you name is pinned anew. Any other package of the tree, the root
+with a `sha256` included, must match its pins, or the run stops before it
+writes: look at the change, then name that package as well. A new
+`[[dependencies]]` entry can start with 64 zeros as its `sha256`: name its
+package, and the package whose manifest got the entry unless that is a root
+without a `sha256`, and `repin` writes the pins. An entry's `source` stays as it
+is, so put the new stream there too before others fetch the project.
+
+A value is rewritten in place, and nothing else in the file changes. That
+needs `sha256` on its own line as `sha256 = "..."`; another spelling is
+refused. When the pins are written, the project is checked as `pietto check
+--project` checks it, and the warnings of that check go to stderr. If it does
+not check, or a file cannot be written, every file gets its old bytes back,
+newest first. A file that another program changed meanwhile keeps what it has,
+and an error names it. A run that is killed between two files leaves some pins
+new, and perhaps a temporary file: run it again and name each package that it
+reports. Do not start two `repin` or `update` runs on one project at the same
+time: they can leave a mix of both, which you repair in the same way.
+
+`pack` and `repin` exit 0, or 2 with the reason on stderr and nothing on
+stdout. They print the loader's errors as `check --project` does, and their
+own as `pietto package COMMAND: error: <kind>: <text>`:
+
+| Kind | When |
+| --- | --- |
+| `package_input` | `DIR` is not a readable directory or its stream is over fetch's 64 MiB; `FILE` exists, is inside `DIR` or cannot be written; a name is not `NAMESPACE/NAME` |
+| `package_selection` | the project names no root package, is still of `schema_version = 3`, or has no such package; the named root has no `sha256` |
+| `package_manifest` | a package that is not named has changes; a pin cannot be rewritten in place; a manifest or `pietto.toml` cannot be written or restored |
+| `package_check` | the project does not check with the new pins; its errors follow |
+
+Neither `pack` nor `repin` contacts a host. Both are kept alpha: a later `0.2.x` release
+may change or remove them, and its release notes say so.
+
+### Updating a dependency
+
+`pietto package update` replaces one dependency of a `schema_version = 4`
+project by the version that you name, from that version's stream:
+
+```bash
+pietto package update --project shop example/geo --version 1.1.0 --from streams
+```
+
+```text
+updated example/geo@1.0.0 -> 1.1.0 at deps/model/deps/geo 7e5fbd52... -> 7b50094f...
+repinned example/model@1.0.0 at deps/model a1187d6f... -> e10ba36b...
+repinned example/shop@1.0.0 at . aca9fbef... -> 4864f930...
+```
+
+Each `--from` is a location as [`pietto fetch`](#fetching-dependencies) takes
+it; repeat it to give several. In a local directory `update` reads every file
+whose name is 64 hex digits, and takes the stream of that package and version
+whose SHA-256 is its name. Two different streams of one version are refused,
+with both pins. `--pin SHA` names the stream instead. An https location has no
+list, so it needs `--pin` as well as `--ca-file`. `update` never reads an
+entry's `source`, and it leaves that key as it is.
+
+`update` picks no version: it takes any one that you name, an older one too.
+It writes the version and pin into every manifest that declares the package,
+and the new pins up to the root, as `repin` does. Then it checks the project.
+If it does not check, the version is not taken. If it does, the warnings of
+that check go to stderr, as for `repin`.
+
+A version may declare a package that the project does not hold, and so may that
+package in its turn. `update` places each of them, from the same `--from`
+locations, by the pin of the manifest that declares it. The report has a line
+for each after the first one:
+
+```text
+updated example/geo@1.0.0 -> 1.1.0 at deps/model/deps/geo 7e5fbd52... -> 7b50094f...
+placed example/units@2.0.0 at deps/model/deps/geo/deps/units 41c09a3e...
+```
+
+If no location holds one of the streams, `update` refuses before it writes
+anything, and names each package that is missing, with its pin. The names, the
+limits and the places are those of [`pietto fetch`](#fetching-dependencies). A
+package that stands at its place already, with the right pin, is taken as it
+is. If the project does not check, the placed packages go again, and nothing
+that was there before.
+
+Three kinds of version need steps of yours:
+
+- One that breaks another package that reads it. First edit that package, and
+  write its new pin, which `pietto package pack` prints, into each manifest
+  that declares it, and so on up to the root. Then run `update`.
+- One that leads to a package outside the directory that holds the root's own
+  dependency: a new one, or one that the project has and the old version did not
+  lead to. `fetch` places nothing there for that dependency, so `update` refuses
+  such a version. Declare each package that the message lists in the root manifest
+  too, in that order, with its version, its pin and its place, and write the
+  root's new pin into `pietto.toml` if that holds one. The message gives the place
+  from the project directory, and a manifest gives it from its own directory. Run
+  [`pietto fetch`](#fetching-dependencies) with the streams, then `update` again.
+  Keep these entries: without them `fetch` cannot place the packages in a fresh
+  copy of the project.
+- One that declares another version of a package which the project holds.
+  Update that package first, then this one.
+
+Two new versions may each need the other, a new dependency may belong where the
+old version has another package, or the new version may have files of its own
+where the old one had another package. Then take both by hand. Write the versions
+and their pins into each manifest that declares them, and the new pins into the
+manifests above. Move the old directories out of the project, and run `pietto
+fetch` with the streams of both and of every package that was inside those
+directories. Fetch places a package only beneath the directory that holds the
+root's own dependency, and only on Linux around another that came first. So
+declare one that lies elsewhere in the root manifest too, and elsewhere than on
+Linux one that lies around another, before every other entry there, and list
+each directory before those inside it.
+
+Every package of the tree must match its pins before the run, and the directory
+that is replaced may hold nothing but the package's own files and other
+packages. Those packages stay where they are, also when nothing declares them
+any more. The report then has a line such as `undeclared example/geo@1.0.0 at
+deps/model/deps/geo`, and you can remove that directory unless a package that
+the project still declares is inside it. So nothing that no pin covers is
+deleted. Two packages that have files in one directory cannot be
+updated. The new package is written beside the old one, as `NAME.pietto-new`,
+and the old one waits as `NAME.pietto-old` until the project checks. If anything
+fails, or you press Ctrl-C before then, every name and byte is as it was. After
+a later Ctrl-C the new version stays, and the report is printed first; one that
+comes while the report is printed ends it there.
+
+The directories are renamed. In a container image, a project that an earlier
+layer holds may refuse that: copy the project, and update the copy.
+
+A run that is killed can leave either directory, a file such as
+`.pietto-0123abcd.tmp`, packages that it placed, and some manifests with new
+values. If the project checks, remove what is left of `NAME.pietto-new`,
+`NAME.pietto-old` and the file. Otherwise put `NAME.pietto-old` back in its
+place, with the packages that were inside it, remove the placed packages, and
+restore the manifests from your version control. The next `update` of that
+package refuses to start while either directory is there.
+
+After the lines of the pins the command says [what the new version
+changes](#what-a-new-version-changes).
+
+The kinds are those of `repin`, and `fetch_location`, `fetch_content`,
+`fetch_transport` and `fetch_destination` with the texts of
+[`pietto fetch`](#fetching-dependencies) after `pietto package update: error:`.
+`--format json` writes `pietto.package-update.v1` with `command` `update`, the
+package in `updated` (`namespace`, `name`, `path`, `old_version`,
+`new_version`, `old_pin`, `new_pin`), the packages that came with it in `placed`
+(`namespace`, `name`, `version`, `path`, `pin`), the re-pinned ones in
+`packages`, those that nothing declares any more in `undeclared` (`namespace`,
+`name`, `version`, `path`), and the members of the next section. On Windows
+`update` is refused before it reads anything. It is alpha as `repin` is.
+
+#### What a new version changes
+
+`update` checks the project before and after, and compares the two. Say that
+version 1.1.0 of `example/geo` gives its shape `Country` a field `population`
+and more digits to `area`:
+
+```text
+changed export shape Country in deps/geo/geo.pietto: added population Int | None; retyped area Decimal(12, 2) -> Decimal(14, 2)
+changed export source countries in deps/geo/geo.pietto: added population Int | None; retyped area Decimal(12, 2) -> Decimal(14, 2)
+changed export query listed in deps/geo/geo.pietto, through table sized in deps/geo/geo.pietto
+postgres contract entry of source countries in deps/geo/geo.pietto to change: added population Int | None; retyped area Decimal(12, 2) -> Decimal(14, 2)
+  drafted from snapshots/postgres.json: {"selector":{"module":"deps/geo/geo.pietto",...
+added field deps/geo/geo.pietto/countries.population
+retyped field deps/geo/geo.pietto/countries.area
+  read by shop.pietto table report.size rename 13:16
+```
+
+- **Exports** (`exports` in JSON): what the modules of the package export, each
+  `added`, `removed` or `changed`, and its `fields`: those of a shape or
+  source, or the columns of a table or query. A type is given past its aliases.
+  An export is changed when its text is, comments and spacing apart (of an enum
+  only its labels), when a type of its fields is, or `through` another
+  declaration that it names, directly or not: here a table that the query reads
+  and that the package does not export. Of a shape whose source a table or
+  query reads, only the `unique`, `check` and `ensure` count there, since most
+  readers of a shape do not read the field that changed; the last list tells who
+  does. A `model` names what its paths, dimensions and measures read, and a query
+  the models whose members it reads. A declaration that the new version keeps in
+  another module is compared with the one that went from the old place, unless
+  several of its kind and name went or came.
+- **Types that are written the same** can still have changed: a field is
+  `retyped` `through` its enum when that has other labels, the same ones in
+  another order, or is another enum of the same name, and `through` an alias when
+  the words of its `ensure` are others:
+  `retyped status Status through enum Status in deps/geo/geo.pietto`.
+  `through` can also name what such an `ensure` uses, as a constant. A column
+  has the `ensure` of a field only when it shows the field as it is: none that
+  is computed from it, and no list. The last list has these columns too.
+- **Contract entries** (`contracts`): every source of the project, in any
+  package, whose fields, or whose connector, are not what they were. Its entry
+  in the [emission contract](#emission-contract-values) of that database family
+  is out of date. `moved` is a field with the same type at another `ordinal`; the
+  text gives only their number. An entry says nothing of an enum's labels or of
+  an `ensure`, so a change of these alone leaves it as it is. When
+  `[contract.FAMILY]` of `pietto.toml` names a
+  [`snapshot`](spec/pietto-config-v1.md#contract-table), the entry is drafted
+  from it with the [rules and the `review`](spec/contract-snapshot-v1.md#draft)
+  of `pietto contract draft --replace`, so it keeps the
+  [column of each field](spec/contract-snapshot-v1.md#the-column-of-a-field) that the
+  old entry names. The draft computes ranges afresh. On PostgreSQL and MySQL
+  the old entry's schema can distinguish tables with the same name. On
+  PostgreSQL the entry can also tell which side of a dot belongs to the
+  schema. If only a namesake of the original table remains, the report
+  gives `draft_relation_conflict` in the source's `error` and no proposed
+  entry. On MySQL this includes a change in ASCII letter case alone
+  in the schema or table name when the new snapshot distinguishes the two.
+  To switch tables, change the connector to name the new table
+  explicitly, edit the old entry's `relation` or remove that entry.
+  If two fields in the old contract name the same column with the same
+  spelling and the new version removes one of them, the draft looks up the
+  remaining field by name. A missing or invalid field name cannot count as
+  a removed field. `update` writes no contract. First delete
+  each entry `to remove` by hand: the contract does not read while it has an
+  entry of a source that is gone. Then take over what you need of the others,
+  or run `pietto contract draft` with `--write` and a `--replace NAME` for each
+  entry `to change`. Take the snapshot again before that when the database has
+  changed too.
+- **Readers** (`readers`): each field of these sources that was added, retyped or
+  removed, with every output and row role that reads it, as [`explain --lineage
+  --uses`](spec/lineage-v1.md#readers---uses) lists them: those of the old
+  project for a removed field, and else those of the new one.
+
+In JSON an export has `change`, `module`, `kind`, `name`, `fields` and `through`;
+a contract entry `change`, `family`, `module`, `source`, `old_relation` and
+`new_relation` (what the connector is called with), `fields`, and `snapshot`,
+`entry`, `review` and `error` of the draft; and a changed field `change`, `uses`,
+`through` and `readers`. A field has `change`, `name`, `ordinal`, `through`, and
+`old` and `new` with `type` and `nullability`. What does not apply is `null`, or
+an empty list.
+
+A project whose own modules are already written for the new version does not
+check before the update. Then only the package and its dependencies are compared
+with their old text (`compared` is `package`, not `project`). The other modules
+count as they are now, so the report has nothing of what you changed in them
+yourself: a source there is listed when its shape, or a type in its own shape,
+comes from the package and changed, and the readers of a removed field are only
+those inside the package and its dependencies. Where they do not check alone
+either, nothing is compared: the text says `not compared`, and the four members
+are `null`. A version that changes none of this adds no line, and its lists are
+empty. The update stands in each case.
+
 ## Trusted source identity
 
 The project root, configuration file, and selected sources are opened through
@@ -986,8 +1235,9 @@ source or treating equal rendered text as equal authority.
 
 An editor's unsaved buffer is not a trusted read. [`pietto lsp`](editor-lsp.md)
 checks the buffer of a selected file in place of the file, only to report
-diagnostics; emission, compiled builds and package code refuse buffer text by
-type.
+diagnostics and facts and to [draft a contract
+entry](editor-lsp.md#contract-entries-for-a-source); emission, compiled builds
+and package code refuse buffer text by type.
 
 ## Modules
 
@@ -996,9 +1246,10 @@ source-ordered local catalog. Imports, aliases, exports, and re-exports retain
 exact declaration kind, owner, target, occurrence, and source order.
 
 Module source uses Python-style lists with an explicit kind on every item.
-For example, a module may import and re-export all nine admitted kinds:
+For example, a module may import and re-export these kinds (`model`, the tenth, is
+in [Models, paths and measures](language.md#models-paths-and-measures)):
 
-```pietto PIE-S2708 PIE-S2708
+```pietto PIE-S2708 PIE-S2708 project PIE-S2701
 from "models.pietto" import (
     type UserId,
     enum Status,
@@ -1047,7 +1298,7 @@ suggestions there are only targets the importing module can write.
 The target module must export the requested declarations, with the kind they
 are exported as; a module may re-export an imported declaration, and such
 re-exports chain through any number of modules. Kinds are `type`, `enum`,
-`shape`, `source`, `table`, `query`, `def`, `relationship` and `constant` in an
+`shape`, `source`, `table`, `query`, `def`, `relationship`, `constant` and `model` in an
 EXPLICIT_MODULES project, and across packages in a package-root project;
 `constraint` and `derive` declarations are not importable or exportable.
 Through `0.2.4` a package module refused each `def` or `relationship` item
@@ -1175,8 +1426,9 @@ filesystem identities, or object ids. Exact duplicate and shared edges
 accepted by the planner remain accepted and produce no rejection.
 
 This is a private package foundation, not a package manager. It adds no version
-ranges, solver, remote or registry access, installation beyond
-[`pietto fetch`](#fetching-dependencies)'s placement of pinned packages,
+ranges, solver, remote or registry access, installation beyond the pinned
+packages that [`pietto fetch`](#fetching-dependencies) and
+[`pietto package update`](#updating-a-dependency) place,
 lockfile, public package graph, public diagnostic code, recovery behavior, database behavior, or
 public package API.
 
@@ -1214,12 +1466,16 @@ Their historical-looking names do not make them lifecycle status authority;
 
 ## Project SQL emission
 
-`pietto emit-sql --project ROOT --module LOGICAL_MODULE --kind {table,query} --name NAME
+`pietto emit-sql --project ROOT --module LOGICAL_MODULE --kind {table,query,check} --name NAME
 --dialect {postgres,mysql,duckdb,sqlite} --emission-contract FILE` compiles exactly one declaration of an
 explicit-module project (schema 2) or the [root package](#compiling-a-package-root-project)
 of a schema 4 project into the `pietto.sql-emission.v1` artifact
 (`pietto.sql-emission.v2` for a VERIFIED query with header parameters, see
 [project CLI JSON v2](spec/project-cli-json-v2.md#emit-sql-result)).
+With `--kind check` it compiles one
+[data rule of the project](language.md#data-rules-of-a-project) into the
+`pietto.check-emission.v1` document, or, where NAME is a table or query, the
+[rules that it relies on](language.md#the-rules-that-a-query-relies-on).
 `--module` is the module's project-relative path with `/` separators, such as
 `models/queries.pietto`; when nothing matches, the error lists the project's
 modules, or the declarations of that kind in the module.
@@ -1229,8 +1485,12 @@ same pinned-root trust rules as project sources; legacy-flat projects and
 [PostgreSQL example](../examples/README.md#postgresql)
 and the [Slice13 contract](spec/phase66-slice13-project-emit-sql-cli-explicit-contract-atomic-output-v1.md).
 
+`--request FILE`, in place of `--module`, `--kind` and `--name`, compiles a query over one
+[model](language.md#models-paths-and-measures) that a JSON document asks for, and no module holds
+([Request v1](spec/request-v1.md)).
+
 Use [`emit-change`](spec/cli-json-v1.md#emit-change) for a file-local
-change. `emit-sql --all` selects tables and queries only. A
+change. `emit-sql --all` selects tables, queries and data rules only. A
 [recursive relation let](language.md#recursive-relation-lets) belongs to
 its enclosing relation and has no independent selector.
 
@@ -1239,14 +1499,20 @@ module's error stops every owner: a parse or semantic error in any selected
 module, one that no other module imports included, makes every table and
 query BLOCKED with every diagnostic of the project in order, and `--all` then
 returns that failure document with no items
-([project CLI JSON v2](spec/project-cli-json-v2.md#emit-sql-result)). A
-VERIFIED document carries every diagnostic of the project too, its warnings.
+([project CLI JSON v2](spec/project-cli-json-v2.md#emit-sql-result)). The
+document of one owner carries the warnings that stand in no table, query or data
+rule and those of the relations whose SQL its statement holds, and the document
+of a data rule those of its own text; `check --project` lists all of them.
 `explain --project`, `compile_sql`, `compile_all_sql` and `compile_query`
 follow the same rule, and `fmt --project` refuses the whole run for a module
 that does not parse. A target's refusal is per owner instead: a PIE-B
 blocker blocks its owner and every owner whose SQL reads the refused
-relation, and the others stay VERIFIED; only `--all --output DIR`, which
-writes nothing unless every item is VERIFIED, needs them all. To emit while a
+relation, and the others stay VERIFIED, as does a set operation that gives a
+`None` output of the refused relation
+[its type](language.md#types-of-set-columns); only `--all --output DIR`, which
+writes nothing unless every item is VERIFIED, needs them all. A relation that
+only such a set reads can be a relation `let` of the set's query, which is no
+item. To emit while a
 module is broken, leave it out of the selection with `[sources].exclude`,
 together with every module that imports it, and drop its entries from the
 emission contract.
@@ -1260,7 +1526,9 @@ reports, makes the emission INPUT_REJECTED, and an error in any module
 BLOCKED. Only the root package's tables and queries are emitted: `--module`
 names a module of the root package, a module of a dependency package is
 refused as `emission_selector`, and `--all` covers the root package's tables
-and queries in project authority order. A contract's `sources[].module` names
+and queries in project authority order. The data rules of a dependency's module,
+whose rows are in your database as much as the root's are, are selected with
+`--kind check` and `--module`. A contract's `sources[].module` names
 any module by its project-relative path, a dependency's too. `--output` that
 names any package's manifest, the root's included, is refused as `output_path`,
 as one that names the configuration, a source or the contract is.
@@ -1272,10 +1540,14 @@ holds the JSON document. Only a VERIFIED artifact is written.
 `--all` selects all module-level tables and queries, exported or not, never
 a relation `let`, or the exact AND
 filter supplied by any of `--module`, `--kind`, and `--name`, in project
-authority order. With `--format json`, stdout is `pietto.sql-emission.batch.v1`;
+authority order. After them come the checks that the modules declare, or with
+`--kind check` every data rule alone; there a `--name` that no rule has selects
+the tables and queries of that name, each with the
+[rules that it relies on](language.md#the-rules-that-a-query-relies-on).
+With `--format json`, stdout is `pietto.sql-emission.batch.v1`;
 `--format text` concatenates the existing per-item text/error presentations.
 Every JSON item embeds
-the byte-identical single-owner v1/v2 document. Its `--output DIR` creates a
+the byte-identical single-owner document. Its `--output DIR` creates a
 new directory on Windows and on supported Linux
 filesystems, writes numbered
 JSON artifacts atomically without replacing existing names, and writes the
@@ -1302,16 +1574,13 @@ call, a cast, a conditional, a literal list or a comparison chain may stand: an
 `on`, a WHERE, a `let`, a `qualify`, a SELECT item and the test of a group's rows
 all take it, in the query with the JOIN and in the queries beside it. Each
 operation must have a supported argument and result representation on the
-selected target. One exception remains: the
-`partition by` and `order by` of a window beside a JOIN take only fields:
-a `let` with a computed value is PIE-S2103 there, so compute it in an earlier
-query and join that one. An `on` keeps the filter with its
+selected target. An `on` keeps the filter with its
 JOIN: `left join r on l.id == r.id and lower(r.label) == "x"` returns every row
 of `l`. A FULL JOIN takes only
 [equalities of fields](language.md#mysql-project-full-join), `==` or `same_value`.
-Timestamp UNION ALL/DISTINCT uses the existing exact
-civil-microsecond carrier; Timestamp INTERSECT/EXCEPT and other unreviewed
-set carriers remain refused. A finite `Float` column takes part in
+Every set form takes each type whose [values compare](language.md#equal-rows-of-a-set), and
+`union all` also `Bytes` and `Json`. The result contract gives a `Timestamp` or an `Instant`
+six decimal places, however few the column of an operand has. A finite `Float` column takes part in
 every set form on PostgreSQL, comparing by Float equality (`-0.0 == 0.0`; see
 [Float values](language.md#float-values)), and so does a window
 `percent_rank`/`cume_dist` result. MySQL takes both in every set form too,
@@ -1371,6 +1640,9 @@ refusals.
 Use [`--model-checks`](spec/dbt-export-v1.md#model-checks) to include
 dependencies between selected models and dbt tests for required fields
 and eligible grouping keys. The SQL body still reads its original inputs.
+Use [`--data-tests`](spec/dbt-export-v1.md#source-data-tests) to have dbt test
+the source tables before it builds the models: the rules that their shapes, types
+and contract state, and the project's `check` blocks.
 Pietto writes files only. Running dbt is a separate operation. The
 [tested combination](spec/dbt-export-v1.md#status) is dbt Core 1.12
 with dbt-postgres 1.11.0 on Linux x86-64.
@@ -1380,7 +1652,9 @@ with dbt-postgres 1.11.0 on Linux x86-64.
 `pietto export-cube --project ROOT --emission-contract FILE` writes one
 YAML document to standard output. This alpha command maps PostgreSQL
 sources to physical relations and verified tables and queries to SQL.
-It exposes dimensions. Add measures separately in Cube.
+A Pietto model adds keys, joins, dimensions, measures and a view rooted
+at its relation. Use that view for requests and read `meta.pietto.omitted`
+for paths or members the [mapping](spec/cube-export-v1.md#models) leaves out.
 Date and timestamp dimensions default to strings. Pass `--time-dimensions`
 for calendar grouping and check the database and Cube time zones together.
 
@@ -1396,7 +1670,11 @@ The contract `target` is `{"family": "postgres", "release": "18.7"}`,
 `{"family": "mysql", "release": "8.4.13"}`,
 `{"family": "duckdb", "release": "2.0.1"}` or
 `{"family": "sqlite", "release": "3.53.1"}`. Its family must equal `--dialect`,
-or the command fails with `emission_contract_schema`; another release is
+or, for an export command, be `postgres`: else the command fails with
+`emission_contract_schema` before it reads the rest, and names the
+[commands that write one](#writing-a-contract-for-an-existing-database) for
+that target, as it does for a file that is not there and as each command that
+needs the option does without it. Another release is
 BLOCKED with `PIE-B1003`. A DuckDB source has the `scan`
 `"arrow_registration"` and the `relation` `{"namespace": "arrow", "name":
 KEY}`, whose name is its `duckdb.arrow` key, and DuckDB emission admits only
@@ -1413,16 +1691,18 @@ one) and its `domain`:
 
 | Logical type | PostgreSQL `storage` | MySQL `storage` | DuckDB `storage` | SQLite `storage` | `domain` |
 |---|---|---|---|---|---|
-| `Int` | `pg_int2`, `pg_int4`, `pg_int8` | `my_smallint`, `my_int`, `my_bigint` | `arrow_int64` | `sqlite_integer` | `int_range`, with string `min` and `max` inside the storage range |
+| `Int` | `pg_int2`, `pg_int4`, `pg_int8` | `my_tinyint`, `my_smallint`, `my_mediumint`, `my_int`, `my_bigint`; unsigned `my_utinyint`, `my_usmallint`, `my_umediumint`, `my_uint`, `my_ubigint`; `my_year` ([MySQL's integers](#mysql-integers)) | `arrow_int64` | `sqlite_integer` | `int_range`, with string `min` and `max` inside the storage range, which ends at 9223372036854775807 for `my_ubigint` and is 0 to 2155 for `my_year` |
 | `Bool` | `pg_bool` | `my_bool01` | `arrow_bool` | `sqlite_bool01` | `bool01` |
-| `Text` | `pg_text`, `pg_varchar`, `pg_char` | `my_varchar`, `my_char`, `my_text` ([`length`](#text-storages)) | `arrow_string` | `sqlite_text` | `text`, with `max_characters`, `encoding` `UTF8` (MySQL `utf8mb4`, SQLite `UTF-8`), `collation` `C` (MySQL `utf8mb4_0900_bin`, SQLite `BINARY`) and `padding` `NO PAD` |
-| `Decimal(p, s)` | `pg_numeric` | `my_decimal` | `arrow_decimal128`, `p` at most 38 | none | `decimal`; the storage and domain `precision` and `scale` are `p` and `s` |
+| `Text` | `pg_text`, `pg_varchar`, `pg_char` | `my_varchar`, `my_char`, `my_text` ([`length`](#text-storages)) | `arrow_string` | `sqlite_text` | `text`, with `max_characters`, `encoding` `UTF8` (MySQL `utf8mb4`, SQLite `UTF-8`), `collation` the [column's own](#text-collation), such as `C` or `en_US.utf8` (MySQL `utf8mb4_0900_bin` or another `utf8mb4_` one; SQLite `BINARY`, DuckDB `C`), and `padding` `NO PAD`, or `PAD SPACE` where another collation than the binary one pads |
+| `Decimal(p, s)` | `pg_numeric`, with `precision` and `scale` `null` for a [`numeric` without digits](#numeric-without-digits) | `my_decimal` | `arrow_decimal128`, `p` at most 38 | `sqlite_decimal_integer` or `sqlite_decimal_text`, `p` at most 18, or `sqlite_decimal_real`, `p` at most 15 ([Decimal values](spec/sqlite-project-v1.md#decimal-values)) | `decimal`; the domain's `precision` and `scale` are `p` and `s`, and so are the storage's when it specifies digits. SQLite storage has only its `kind`. On DuckDB and SQLite the domain may also have `min`, `max` or both, as exact decimal text such as `"0"` ([Decimal sums](spec/duckdb-arrow-route-v1.md#decimal-sums)) |
 | `Float` | `pg_float8` | `my_double` | `arrow_float64` | `sqlite_real` | `finite_float`, with `format` `binary64` |
-| `Timestamp` | `pg_timestamp` | `my_datetime` | `arrow_timestamp_us` | `sqlite_timestamp_text_us` | `timestamp`, with `fractional_seconds` 6 on the PostgreSQL and MySQL storage |
+| `Timestamp` | `pg_timestamp` | `my_datetime` | `arrow_timestamp_us` | `sqlite_timestamp_text_us` | `timestamp`, with the decimal places of the column's seconds, 0 to 6, as `fractional_seconds` of the PostgreSQL and MySQL storage |
+| `Instant` | `pg_timestamptz` | `my_datetime`, which holds UTC, or `my_timestamp` | `arrow_timestamp_us_utc` | `sqlite_instant_text_us`, the text of a timestamp in UTC, or `sqlite_instant_integer_us`, the microseconds since 1970-01-01 00:00:00 UTC | `instant`, with `fractional_seconds` as for a `Timestamp` |
 | `Date` | `pg_date` | `my_date` | `arrow_date32` | `sqlite_date_text` | `date` |
 | `UUID` | `pg_uuid` | `my_uuid_bytes` | `arrow_uuid_fixed_size_binary_16` | `sqlite_uuid_blob` | `uuid`, with `encoding` `standard_bytes` |
 | `Bytes` | `pg_bytea` | `my_blob`, or `my_varbinary` with a `length` of 1 to 65535 bytes | `arrow_binary` | `sqlite_blob` | `bytes` |
 | `Json` | `pg_json`, `pg_jsonb` | `my_json` | `arrow_json_utf8` | none | `json` |
+| an `enum` | `pg_enum`, with the `schema` and the `name` of the type | `my_enum` | none | none | [`enum`](#enum-storages), with its `labels` in the order of the database |
 
 <a id="text-storages"></a>
 On PostgreSQL and MySQL a `Text` field's `storage` names the type of its
@@ -1444,10 +1724,10 @@ both targets, so no value of one equals `"ab "`. PostgreSQL pads such a column
 with spaces that some of its operations ignore and others keep, so Pietto's SQL
 reads it as `CAST(column AS pg_catalog.text)` in each place. An index on the
 column itself does not serve such a read; one on `(column::text)` does. The
-cast hides the type of the column, so before the statement both PostgreSQL
-routes look it up in the catalog: a `pg_char` field over a column that is not a
-`char(n)`, and a `char(n)` column under another storage, are refused with
-`PIE-R2007` (`source_column_type_mismatch`).
+cast hides the type of the column, so both PostgreSQL routes compare it with the
+catalog before a statement that reads it, also under `verify="trust"`: a
+`pg_char` field over a column that is not a `char(n)`, and a `char(n)` column
+under another storage, are refused with `PIE-R2007` (`source_column_type_mismatch`).
 
 MySQL gives a `CHAR` value without the spaces, and its SQL reads the column as
 it is, with two exceptions. In an index on the column `ab ` stands as `ab`, and
@@ -1471,9 +1751,7 @@ Every other rule for `Text` is the same for each of these columns: what a page
 says of a `VARCHAR` column holds for a `CHAR` one too. MySQL project emission
 refuses a `my_text` column in more places:
 
-- `count_distinct` of several columns, and `count_distinct` beside an `Int`
-  `sum` with `group by`;
-- the key of an `Int` `sum`;
+- `count_distinct` of several columns;
 - `first` and `last`, as the value or in their `order by`;
 - `lag` and `lead` with a default;
 - the `on` of a FULL JOIN;
@@ -1508,6 +1786,50 @@ whitespace, key order and duplicate keys before Pietto sees the document.
 For example, PostgreSQL `jsonb` can collapse duplicate keys that `json`
 preserves. JSON has no implicit comparison or conversion to `Text`.
 
+<a id="enum-storages"></a>
+A field of an `enum` reads a column of a type that `CREATE TYPE app.mood AS ENUM (...)` made
+on PostgreSQL, or a MySQL column `ENUM(...)` of the character set `utf8mb4`:
+
+```json
+{"storage": {"kind": "pg_enum", "schema": "app", "name": "mood"}, "nullable": false,
+ "domain": {"kind": "enum", "labels": ["sad", "ok", "happy"]}}
+```
+
+On MySQL the storage is `{"kind": "my_enum"}`. The `labels` are those of the column in the order in
+which the server sorts them, and the module's `enum` has the same labels in the same order. Another
+order is BLOCKED with `PIE-B1001` `enum_labels_mismatch`, since `<` and `order by` go by the
+[order of the declaration](language.md#enum-order). Before a query that reads the column a route compares the
+contract's labels with the catalog, also under `verify="trust"`, and refuses others with `PIE-R2007`
+`source_enum_labels_mismatch`. `pietto contract draft` writes the `enum` and the entry; a label that
+no `enum` can declare, such as `in progress` or the empty one, leaves the column out, and its review item says how
+to read it as a `Text`. On PostgreSQL use a view with `st::text`. On MySQL the route refuses a view with
+`CAST(st AS CHAR)`, even though it can read a view with `CAST(n AS SIGNED)` for an integer column `n`.
+Give the label a column of its own with `ADD COLUMN st_text VARCHAR(11) CHARACTER SET utf8mb4 AS (CAST(st
+AS CHAR CHARACTER SET utf8mb4)) STORED`.
+
+On MySQL, `pietto contract` and the route refuse an `ENUM` whose collation takes two labels for one,
+such as `'ok'` and `'OK'` under `utf8mb4_0900_ai_ci`. Its groups and indexes can merge the two. Give the column
+a collation that tells them apart, such as `utf8mb4_0900_as_cs` for this pair. If the column repeats the
+same spelling, remove the duplicate first. Even a case-sensitive collation can merge labels.
+For example, `utf8mb4_hu_0900_as_cs` treats `Ccs` and `CsCs` as equal. The
+[snapshot query](spec/contract-snapshot-v1.md#the-snapshot) and each execution ask MySQL to compare
+the labels under the column's own collation. If a dump or an older snapshot cannot prove that the
+labels differ, take a new snapshot with `pietto contract snapshot-query`.
+
+On PostgreSQL, `pietto contract draft` and `pietto contract check` see the labels in the snapshot. The snapshot says
+nothing about casts or operator classes. Before reading the column, both PostgreSQL routes check the live
+catalog, even under `verify="trust"`. They refuse the enum with `PIE-R2007` `source_type_not_admitted` if
+you added an implicit cast from it, a cast from it to `text` or `json` through a function, or a default B-tree or
+hash operator class for it. These can change how SQL converts or compares the labels.
+
+A result has the label as a text. Two enums compare only where they are one `enum` and, on
+PostgreSQL, one type of the database. MySQL stores `''` for a text that is no label where its SQL mode is not strict:
+the rule [`SOURCE.FIELD.enum`](language.md#data-rules-of-a-project) finds such a row, and a query that
+returns it fails with `PIE-R3005`. A query that only tests or counts it does not fail: no `<`, `==` or `in`
+beside a label is True for it, `is not None` is, and a group of its own has it. On DuckDB and SQLite an `enum` has no storage
+(`PIE-B1003` `enum_storage_not_admitted`): declare the field as `Text` and test its labels with a
+[`check`](language.md#data-rules).
+
 `finite_float` excludes NaN and ±Infinity: `row_domain_matches` declares
 that every stored Float is finite. A row that holds one violates that premise
 and its results are undefined.
@@ -1518,21 +1840,22 @@ statement premise goes in `environment` with `"scope": "statement"`:
 
 | Key | Scope | PostgreSQL value | MySQL value | DuckDB value | SQLite value | Needed |
 |---|---|---|---|---|---|---|
-| `row_domain_matches` | source | `true` | `true` | `true` | `true` | on every source the statement reads; otherwise `PIE-B1001` |
+| `row_domain_matches` | source | `true` | `true` | `true` | `true` | on every source the statement reads, but for a [data rule](language.md#data-rules-of-a-project) that tests it; otherwise `PIE-B1001` |
 | `read_only_object` | source | `true` | `true` | `true` | `true` | on every source the statement reads; otherwise `PIE-B1001` |
+| `row_security` | source | the name of the role that reads the source, such as `"app_reader"` | none: BLOCKED with `PIE-B1003` `premise_not_admitted` on a source that the statement reads | none: BLOCKED with the same word | none: BLOCKED as on DuckDB | on a source whose table, or a table below its view, has [row security](execution.md#row-security): the SQL is the same without it, and the attempt is refused |
 | `client_encoding` | statement | `"UTF8"` | `"utf8mb4"` | `"UTF8"` | `"UTF-8"` | whenever the statement reads a source |
 | `operator_environment` | statement | `"builtin_only"` | `"builtin_only"` | `"builtin_only"` | `"builtin_only"` | when the SQL computes more than the selected columns, for example a value, a filter, an ordering or a limit; on DuckDB only when the statement has a `where`, a `having` or arithmetic in its final projection |
 | `identifier_case` | statement | `"quoted_exact"` | `"lower_case_table_names=0"` | none: BLOCKED with `PIE-B1003` `premise_not_admitted` | none: BLOCKED as on DuckDB | when the SQL needs named stages (a `WITH` clause), for example for `where`, `group by`, `order by`, `limit`, a window, a JOIN, a relation `let`, a set operation, or a read of another table |
+| `session_time_zone` | statement | not used | `"+00:00"` | none: BLOCKED with `PIE-B1003` `premise_not_admitted` | none: BLOCKED as on DuckDB | on MySQL when a source that the statement reads has a field in `my_timestamp`, whose values MySQL shows in the session's time zone |
 | `parameter_protocol` | statement | `"postgres_extended"` | `"mysql_prepared"` | `"duckdb_prepared"` | `"sqlite_prepared"` | when the artifact has a placeholder: a literal under `--literal-policy bind-safe`, or a read of a header parameter |
 
 A needed statement premise that is missing is BLOCKED with `PIE-B1004`, and
 one with another value with `PIE-B1005`. A plain projection of source columns
 needs only the source premises and `client_encoding`. The statement premise
 `resource_limits` (an object that lowers `sql_bytes`, `artifact_bytes`,
-`nodes`, `parameters` or `columns`), `session_sql_mode` and
-`session_time_zone` are optional; a DuckDB or SQLite contract that declares
-`session_sql_mode` or `session_time_zone` is BLOCKED like one that declares
-`identifier_case`. The field premises `value_domain`,
+`nodes`, `parameters` or `columns`) and `session_sql_mode` are optional; a
+DuckDB or SQLite contract that declares `session_sql_mode` is BLOCKED like one
+that declares `identifier_case`. The field premises `value_domain`,
 `encoding`, `collation`, `padding` and `comparison_prefix_bytes` are optional
 and must agree with the field's `domain`.
 
@@ -1600,7 +1923,10 @@ pietto contract draft --project . --dialect postgres --from catalog.json \
     --emission-contract contract.json --write
 ```
 
-The draft's `review` list names every member it could not take from the
+With `--module PATH` the draft also declares the snapshot's other tables in that
+file, which may be the project's first. A table or a column whose name is no Pietto name, such as
+`"Unit Price"`, gets [another one](spec/contract-snapshot-v1.md#names-of-a-new-module) there, `unit_price`,
+and the contract keeps the name in the database. The draft's `review` list names every member it could not take from the
 catalog; [offline contracts](spec/contract-snapshot-v1.md) give the rules.
 Without access to the database, `--from` also takes a schema dump
 (`pg_dump --schema-only`, `mysqldump --no-data --databases`, DuckDB's
@@ -1612,53 +1938,79 @@ the tables and columns that your existing SELECT statements read, with a
 relationship for each join on a key.
 `pietto contract check --project . --emission-contract contract.json
 --against catalog.json` later reports where the database has drifted from
-the contract, such as a renamed column. A contract may also be written by
-hand. Its members come from three places:
+the contract, such as a renamed column; the server routes refuse a query that
+reads such a column with the [same words](execution.md#premise-verification).
+A contract may also be written by hand. Its members come from three places:
 
 - **The project and the target.** Each entry's `selector` and `scan`, the
   fields' `ordinal`s and `name`s in shape order, each `nullable`, which
   follows the field, each `domain` kind, a `Decimal(p, s)` field's
-  `precision` and `scale`, and a `Text` domain's `encoding`, `collation`
-  and `padding`, which are the target's values in the table above. The
-  premise values are those of the premise table.
+  `precision` and `scale`, and a `Text` domain's `encoding`, which are the
+  target's values in the table above, as are its `collation` and `padding` on
+  DuckDB and SQLite. The premise values are those of the premise table.
 - **The database's catalog.** The `relation`'s namespace and name and each
   field's `column`; on PostgreSQL and MySQL the contract is the only
   authority for these names, so a source may read a table other than the
   one its connector string names, while a SQLite or DuckDB relation repeats
   its connector's name. Also an `Int` column's width, which picks its
-  `storage` and bounds its `int_range`, and a `Text` column's type and
-  length ([`Text` storages](#text-storages)).
+  `storage` and bounds its `int_range`, and a `Text` column's type,
+  length ([`Text` storages](#text-storages)) and, on PostgreSQL and MySQL, its
+  [collation](#text-collation).
 - **Your promises, which no catalog states.** Every premise is a fact about the
   database that the compiler cannot see: `row_domain_matches` promises
   that every stored row fits its fields as declared, with no NULL behind a
   non-null field, only finite `Float` values and no `Int` outside its
-  `int_range`, and `client_encoding`, `operator_environment`,
+  `int_range`, which the `not_null` and `domain`
+  [data rules](language.md#data-rules-of-a-project) test before you promise it,
+  and `client_encoding`, `operator_environment`,
   `identifier_case` and `parameter_protocol` promise the session that runs
   the SQL. An `int_range` or `max_characters` narrower than the column
   allows is a promise too; on SQLite a narrowed `int_range` is the evidence
   that admits `sum` and arithmetic
   ([SQLite project mode](spec/sqlite-project-v1.md#emission-contract-values)).
+  The compiler takes your word for each promise. On PostgreSQL and MySQL
+  `execute()` verifies two parts by default: that no NULL stands behind a
+  non-null field that the query reads, and that each `Text` column that it
+  compares, orders or groups, or whose letters it reads, has the declared collation
+  ([Premise verification](execution.md#premise-verification)).
 
-Each target makes the `Text` `collation` hold in its own way. SQLite
-project SQL writes `COLLATE BINARY` at each `Text` comparison, key and
+<a id="text-collation"></a>A `Text` value has [one equality and one
+order](language.md#text-collation), those of its bytes, on every target. The
+`collation` of a PostgreSQL or MySQL field says what the column has, and the SQL
+follows from it:
+
+| Declared `collation` | The SQL |
+|---|---|
+| binary: `C`, `POSIX`, `ucs_basic` or `pg_c_utf8` on PostgreSQL, `utf8mb4_0900_bin` on MySQL | uses the column as it is, and so its indexes |
+| another: any other deterministic collation of the schema `pg_catalog`, such as `en_US.utf8`, or any other `utf8mb4_` collation, such as MySQL 8.4's default `utf8mb4_0900_ai_ci` | writes `COLLATE "C"` or `COLLATE utf8mb4_0900_bin` after the field, on MySQL in every equality, a JOIN's `on` and `x in r` too, and on both in an `order by`, `<`, `between` and `like`, in a `matches`, in a `group by`, `distinct`, `partition by` and `count_distinct`, and in a set operation that compares rows, and on PostgreSQL after a field that `x if test else y`, `coalesce` or `nullif` can give [beside a literal](language.md#text-collation). [`lower` and `upper`](language.md#text-collation) name the declared one again where the SQL has changed it on PostgreSQL, and the binary one on MySQL |
+
+A MySQL contract that declares `utf8mb4_0900_bin` for a column with
+`utf8mb4_0900_ai_ci` can give SQL that takes `'a'` and `'A'` for one text.
+Draft the contract from the database. If you run the SQL yourself, run the
+[collation checks](language.md#the-rules-that-a-query-relies-on) first.
+PostgreSQL's deterministic collations all compare `==` by the bytes, so there only two
+fields with two collations get it. A literal or parameter beside a field has none either in a
+`==`, `!=`, `in` or `not in`, and in a range where the field's collation is binary: the
+comparison takes the field's own, and an index over the field serves it. `pietto contract draft` copies each column's
+collation. For a PostgreSQL `default` it takes the first name of `pg_catalog` that
+has the locale of the database, such as `en_US.utf8`, or `default` itself where
+none has it, as on a server that lists no collations of its operating system. Give
+every name as the catalog spells it, in the same letter case. `en_US.utf8` and
+`en_US` have one order, but PostgreSQL refuses to compare a column of the one with
+a column of the other (`42P22`), so each column is declared with its own. A
+misdeclared collation can give wrong rows without an error if you run the SQL
+yourself or rely on the declaration with `verify="trust"`. `pietto contract check`
+compares the declaration with a snapshot. For the collations a query relies on,
+`pietto emit-sql --kind check --name QUERY` writes catalog checks. With
+`verify="catalog"` (the default) or `verify="data"`, the routes refuse a mismatch
+(`PIE-R2007` `source_collation_mismatch`). A column with a collation outside `pg_catalog` is
+`source_collation_not_admitted` on `postgres_rows` and `postgres_adbc`, for the
+queries that read it.
+
+SQLite project SQL writes `COLLATE BINARY` at each `Text` comparison, key and
 `count_distinct` argument, so a column's declared collation does not matter
 there, and DuckDB SQL writes no `COLLATE` and compares bytes under the
 default collation that the `duckdb_arrow` route's session reads back.
-PostgreSQL and MySQL SQL write `COLLATE "C"` or `COLLATE utf8mb4_0900_bin`
-only after a `Text` value that the SQL itself writes, such as a literal or a
-parameter, so a comparison with one follows the contract; a comparison of
-two columns, a JOIN's `on` included, an `order by`, `group by` or window key
-and a `count_distinct` argument follow the columns' declared collation.
-Declare each `Text` column `COLLATE "C"` on PostgreSQL, as the
-[execution example](execution.md#example) does, and
-`COLLATE utf8mb4_0900_bin` on MySQL. `postgres_rows` and `postgres_adbc`
-refuse a column of a source relation whose collation is not pg_catalog's
-`default`, `C` or `POSIX` with `PIE-R2007`, and R2's guarded and refined
-execution one whose collation is not `C`; a `default` column orders by the
-database's default collation. `mysql_rows` checks no table column's
-collation, only the `collation_connection` that a view keeps
-([MySQL rows](execution.md#mysql-rows)), so under MySQL 8.4's default
-`utf8mb4_0900_ai_ci` `'a'` and `'A'` are one group.
 
 The emitter names what a contract lacks. A source that the statement reads
 and the contract does not describe is BLOCKED with `PIE-B1001`
@@ -1674,8 +2026,12 @@ The next rules cover PostgreSQL and MySQL projects. For the other targets
 see [DuckDB admission](spec/duckdb-arrow-route-v1.md#admission) and
 [SQLite admission](spec/sqlite-project-v1.md#admission).
 
-Timestamp requires PostgreSQL `timestamp(6) without time zone` or MySQL
-`DATETIME(6)` and the fixed civil law. UUID requires PostgreSQL `uuid` or MySQL
+Timestamp requires PostgreSQL `timestamp without time zone` or MySQL
+`DATETIME` and the fixed civil law, and an `Instant` PostgreSQL `timestamptz`, MySQL
+`TIMESTAMP`, or a MySQL `DATETIME` that `row_domain_matches` promises to hold UTC. The contract
+states the decimal places of the column's seconds as `fractional_seconds`: 6 for a PostgreSQL
+column without a precision, 0 for such a MySQL one. [Below](#mysql-times-of-fewer-places) stands
+how MySQL SQL reads such a column. UUID requires PostgreSQL `uuid` or MySQL
 `BINARY(16)` and standard big-endian bytes. The compiler infers neither law from a
 declared logical type, result metadata, or a compatible-looking backend value.
 The same boundary admits the closed Q1 scalar surface and the bounded Q2 numeric
@@ -1687,7 +2043,8 @@ Timestamp carrier and emits a derived Date with PostgreSQL `DATE` or MySQL
 MySQL `DATE` and the civil range 1000-01-01 to 9999-12-31 without a time zone,
 which `row_domain_matches` declares. A source or derived Date supports
 carrying, `==` and `!=`, `count`, `count_distinct`, DISTINCT, GROUP BY and
-`year`/`month`/`day`, and a source Date field is an equality JOIN key
+`year`/`month`/`day`, `quarter`, `weekday`, `day_of_year`, `iso_year`,
+`iso_week` and `months_between` ([Expressions](language.md#expressions)), and a source Date field is an equality JOIN key
 (INNER, LEFT, RIGHT). Both targets also admit a Date column derived by
 `date_of(ts)` in a table or query that the JOIN reads. Use `add_months`
 for calendar offsets. Date has no literal of its own: a
@@ -1705,24 +2062,23 @@ GROUP BY compares them. UUID values of one carrier also compare with `<`,
 `<=`, `>`, `>=` and an inclusive comparison chain and order a result or a
 window, by their 16 bytes compared as unsigned big-endian values (the order of
 PostgreSQL `uuid_cmp`, of MySQL `BINARY(16)` comparison and of Python
-`uuid.UUID`). `min`/`max` of a UUID stay refused
+`uuid.UUID`). A [`Text` literal beside a UUID](language.md#uuid-literals)
+is the UUID that it spells. `min`/`max` of a UUID stay refused
 (`PIE-S2314`). A Date compares with a Timestamp as the midnight that begins it.
 [MySQL project FULL JOINs](language.md#mysql-project-full-join) accept
 direct equality keys of type Date, Timestamp and UUID.
-A PostgreSQL FULL JOIN matches `Int` fields of any two widths and carries every
-Timestamp, Date and UUID field of its inputs, but takes none as its key.
-Either target's CROSS JOIN and a `where any(...)` or `not any(...)` filter
-before a JOIN (a SEMI or ANTI JOIN) carry a Timestamp or UUID field that the
-statement does not read, unchanged and never output, and a Date field, read or
-not. A statement with such a JOIN (on PostgreSQL not the CROSS JOIN of an
-`unnest` let) or filter that reads a Timestamp or UUID field of any input
-through any of its JOINs is BLOCKED (`PIE-B1003` `field_meaning_not_admitted`,
-at the first such JOIN or filter). A `let` with `capture` lines reads the fields
-of the captured input that it names, and no other. The hint names the way that
-keeps the rows:
+A PostgreSQL FULL JOIN matches `Int` fields of any two widths and `Duration` fields,
+and carries every Timestamp, Date and UUID field of its inputs, but takes none as its key.
+Either target's CROSS JOIN carries every field, as `inner join x on True` does.
+A `where any(...)` or `not any(...)` filter
+before a JOIN (a SEMI or ANTI JOIN) admits a Timestamp or UUID field that the
+statement does not read, which [its SQL leaves out](language.md#columns-that-nothing-reads),
+and a Date field, read or not. A statement with such a filter that reads a Timestamp or UUID field of any
+input through any of its JOINs is BLOCKED (`PIE-B1003`
+`field_meaning_not_admitted`, at the first such filter). A `let` with `capture`
+lines reads the fields of the captured input that it names, and no other. The
+hint names the way that keeps the rows:
 
-- `cross join x` is written `inner join x on True`. Under `--literal-policy
-  bind-safe` that literal needs `parameter_protocol` in the contract.
 - The filter goes to the `where` after the last JOIN. Where a RIGHT or FULL
   JOIN follows, whose unmatched rows it never tested, it goes with the JOINs
   before it to an earlier query, which this one reads with `from`.
@@ -1731,19 +2087,17 @@ keeps the rows:
 
 Q1 conditionals retain SQL `CASE` order for parameter occurrences (condition,
 true branch, false branch); a bind-safe artifact therefore requires its exact
-`fixed_values` and `parameter_uses`, rather than SQL text alone. A computed
-relation ORDER item must reuse a visible established selected expression, with
-its authored direction and target NULL/collation behavior; hidden-input reuse
-is rejected. Q2 accepts only independently proved numeric realizations:
-signed-range Int arithmetic and direct `avg(Int)` with an input range and a
+`fixed_values` and `parameter_uses`, rather than SQL text alone. Q2 accepts
+only independently proved numeric realizations: signed-range Int arithmetic and direct `avg(Int)` with an input range and a
 target Float carrier, and, on PostgreSQL, the `Int` results its checked
 `bigint` operations bound. MySQL uses
 [checked arithmetic and guarded sums](language.md#aggregates-and-grouping).
-PostgreSQL emits
-`sum(Int)` of a direct `Int` input as
-`CAST(SUM(CAST(x AS pg_catalog.int8)) AS pg_catalog.int8)`: the sum
-accumulates exactly, and its result is a nullable `Int` with storage
-`pg_int8` over the whole signed 64-bit range. An `Int` sign, `+`, `-`, `*` or
+PostgreSQL sums a direct `Int` input exactly. Where a sum can have
+[no values to add](language.md#a-sum-over-no-rows), the SQL is
+`CAST(COALESCE(SUM(CAST(x AS pg_catalog.int8)), 0) AS pg_catalog.int8)`.
+Where the group always has a value, the SQL omits the `COALESCE`.
+Both forms give a non-null `Int` with storage `pg_int8` over the whole
+signed 64-bit range. An `Int` sign, `+`, `-`, `*` or
 `abs` over `bigint` operands whose exact range leaves signed 64 bits but meets
 them is emitted unchanged, and its result keeps the part of that range inside
 signed 64 bits. Neither ever returns a wrong value: a sum or result outside
@@ -1764,25 +2118,25 @@ same checked `sum(Int)` spelling, so a sum of a `bigint` column outside signed
 64 bits also fails with 22003 rather than returning an out-of-range `numeric`.
 MySQL can check a signed operation such as `id + 1` on a full-range
 `BIGINT`. If the computed range falls wholly outside signed 64 bits,
-emission is BLOCKED with `PIE-B1002`. The sum of a signed expression such
-as `sum(id + 1)` carries its own overflow guard. MySQL's unguarded
-`CAST(DECIMAL AS SIGNED)` would clamp an out-of-range sum. A direct
-`sum(Int)` without a [supported guard](language.md#mysql-project-sumint-forms)
-remains BLOCKED with `PIE-B1004`.
+emission is BLOCKED with `PIE-B1002`. MySQL's unguarded
+`CAST(DECIMAL AS SIGNED)` would clamp an out-of-range sum, so every `Int`
+total carries [its own check](language.md#mysql-project-sumint-forms).
 PostgreSQL, MySQL and DuckDB emit `+`, `-`, `*` and signs of `Decimal` and `Int`
 values, and `round`, `coalesce`, `nullif`, a conditional, `max(a, b)` and
 `min(a, b)` that give a `Decimal`, with the types of
 [Decimal results](language.md#decimal-results). The digits come from the declared
 types and not from a storage kind, an `int_range` or the target: an `Int` read
 counts 19 digits also from a `pg_int2` or `my_int` column, and `amount + 1` over
-a `Decimal(12, 2)` is a `Decimal(13, 2)` on all three. Operands may be computed
-themselves. Each value is converted to its type, and where it may need more
+a `Decimal(12, 2)` is a `Decimal(13, 2)` on every target. Operands may be computed
+themselves. SQLite does this arithmetic on
+[64-bit units](spec/sqlite-project-v1.md#decimal-values). Each value is converted to its type, and where it may need more
 digits than its type has, the statement fails instead (SQLSTATE 22003): the
 requirement's evidence is then `{"overflow": "target_checked_decimal_overflow"}`.
 
 An operation is BLOCKED with `PIE-B1002` `decimal_scale_limit_exceeded` where its
-exact result has more decimal places than 38 or its widest operand, and on MySQL
-more than 30, and with `PIE-B1004` `decimal_digits_limit_exceeded` for a MySQL
+exact result has more decimal places than 38 or its widest operand, on MySQL
+more than 30 and on SQLite more than 18, and with `PIE-B1004`
+`decimal_digits_limit_exceeded` for a MySQL
 `+`, `-` or `*` whose digits fill more than nine groups of nine. MySQL counts the
 digits before the decimal point and the decimal places of each operand in their
 own groups, so round an operand to fewer places first. A MySQL equality of two
@@ -1794,28 +2148,31 @@ PostgreSQL and MySQL admit an Int or a Decimal parameter wherever they admit a
 field of its type in this arithmetic and in comparisons, but for the
 [places where a parameter cannot stand](language.md#where-a-parameter-cannot-stand).
 A `None` operand of Decimal arithmetic is refused with `PIE-B1003`
-`decimal_operand_not_admitted`. Project
-Decimal division and project Decimal average remain refused. These rules apply
-independently of the surrounding SELECT items.
+`decimal_operand_not_admitted`.
+[Decimal division](language.md#decimal-division), the remainder and `avg` of a
+`Decimal` are exact on every target.
+These rules apply independently of the surrounding SELECT items.
 
-PostgreSQL project `sum(Decimal(p, s))` emits only for a direct qualified
-Decimal field with `p + 19 <= 65`. It is
-`CAST(SUM(x) AS pg_catalog.numeric(p + 19, s))`: PostgreSQL returns the exact
-carrier or raises SQLSTATE 22003 when the sum is too wide. Its R13 evidence is
-`{"overflow": "target_checked_decimal_overflow"}`. This cast does not claim a
-source-row count.
+`sum` of a `Decimal(p, s)` value is a non-null `Decimal(P, s)` on PostgreSQL, MySQL
+and DuckDB, where `P` is `p + 19`, but at most 38 or `p` where that is larger.
+The sum is exact, or the statement fails with SQLSTATE 22003 (`PIE-R3003`
+`decimal_overflow` on a declared route). PostgreSQL usually casts the sum to
+`pg_catalog.numeric(P, s)`, with `COALESCE(SUM(x), 0)` when the sum can be empty.
+For a [`numeric` without digits](#numeric-without-digits), it checks the total first
+and a mismatch gives SQLSTATE 22P02. MySQL casts the sum too, and where
+`p + 19` passes `P` it tests the total first, because MySQL's `CAST` clamps.
+Where the total may need more digits than `P`, for a `p` of 20 or more, the
+requirement's evidence is `{"overflow": "target_checked_decimal_overflow"}`;
+a smaller `p` needs none, as no input has 10^19 rows. MySQL sums values of at
+most 46 digits; a wider one is `PIE-B1004` `decimal_sum_limit_exceeded`. None of
+the three needs a key or a query shape for it: the value is a field or computed,
+over a whole relation, groups, JOIN rows whose fan-out is proved, earlier
+queries and windows. SQLite gives the total the same type and
+[adds it in two parts](spec/sqlite-project-v1.md#decimal-values).
 
-MySQL project `sum(Decimal(p, s))` uses the native nullable
-`Decimal(p + 22, s)` result when `p <= 43`, `s <= 30` and the
-[whole-source form](language.md#aggregates-and-grouping) holds. Its
-single-field, non-null `Int` unique key bounds the number of source rows
-by 2^64. Every partial sum therefore needs at most `p + 20` digits at
-scale `s`. The source must satisfy the declared key. This proof needs
-no overflow cast or R13 checked-overflow evidence. The MySQL reader
-checks both precision and scale.
-
-`avg(Decimal)` and Decimal sums outside these rules fail with `PIE-B1004`
-(`decimal_aggregate_range_proof_missing`).
+The `avg` of a `Decimal` takes each value that its `sum` takes. It is
+[the exact sum over the count](language.md#decimal-averages), and MySQL refuses
+it too for values of more than 46 digits, or of more than 43 before the point.
 
 The earlier qualified scalar-expression rules postdate the published `0.1.2` (GitHub
 pre-release `v0.1.2` and PyPI `0.1.2`) and are not part of those
@@ -1830,18 +2187,17 @@ Git publication and natural exact-head CI remain the lifecycle authority.
 Since `0.1.11`, aggregate composition uses these same qualified
 carriers for scalar calls and arithmetic over direct aggregate results,
 group keys and literals. For `qty: Int | None`, a PostgreSQL project can
-select `total = coalesce(sum(qty), 0)` without a second query. Every aggregate
+select `most = coalesce(max(qty), 0)` without a second query. Every aggregate
 still needs its own argument, carrier and JOIN fan-out proof; a Decimal
 operation keeps its established carrier and operation-specific proof.
-The checked Decimal SUM cast above does not prove a product's digit bound.
 Grouped outputs without aggregate leaves are admitted only beside a real
 SELECT aggregate and only over group keys and literals. HAVING and ORDER BY
 may reuse admitted selected outputs; they gain no new expression syntax.
 
-MySQL project emission admits an authored outer composition when it admits
-each of its aggregates and scalars alone.
+MySQL project emission admits an authored outer composition when it admits each of its aggregates and scalars alone. SQLite projects have
+[their own rules](spec/sqlite-project-v1.md#outputs-computed-over-aggregates).
 The existing two-query route remains available within its target's existing
-rules. Project Decimal `avg` and nested aggregates are not admitted. A
+rules. Nested aggregates are not admitted. A
 parameter may stand in a composition, but an emission observation
 containing parameter reads remains `OUTSIDE_SCHEMA` for portable export.
 When one authored literal has a specialized use across SELECT and HAVING,
@@ -1850,13 +2206,13 @@ at a different source occurrence does not share that restriction; this is
 not a blanket refusal of bind-safe slots.
 
 These proofs belong to project SQL emission, not to `check --project`: the
-check accepts, for example, `avg` over a `Decimal` field, or `sum` over an
-`Int`, `Float` or `Decimal` field on MySQL, and `emit-sql --project` then
+check accepts, for example, `sum` over a `Decimal` field of 50 digits on MySQL,
+and `emit-sql --project` then
 reports the table or query BLOCKED with `PIE-B1004`. Single-file
 `emit-sql` keeps its own target-native aggregate rules.
 
-PostgreSQL project SQL emits a `Float` `+`, `-` or `*` whose operands are not
-both `Float` literals, such as `price * 2.0`, `price + cost` or
+PostgreSQL project SQL emits a `Float` `+`, `-` or `*` that reads a value of a
+row, such as `price * 2.0`, `price + cost` or
 `cost - price * price`, and a sign on a `Float` value, such as `-price`, as
 `(a * CAST('2.0' AS pg_catalog.float8))`, `(a + b)` and `(-a)`, uncast. The
 result is a `Float` (`pg_float8`, `finite_float`) whose value is Python's
@@ -1872,7 +2228,8 @@ requirement of each such `+`, `-` or `*` carries the evidence
 `{"overflow": "target_checked_binary64_overflow"}`, a `*` also
 `{"underflow": "target_checked_binary64_underflow"}`, and the emission
 observation lists them; a sign carries none, as it never fails. Arithmetic of
-two `Float` literals is still folded and checked when the SQL is emitted: a
+two `Float` literals, such as `Float(1.5) * Float(2.0)`, is folded and checked
+when the SQL is emitted: a
 result outside binary64, or a product of two non-zero literals that rounds to
 zero, is `PIE-B1002` `float_result_out_of_range`, and a typed `None` operand keeps
 `PIE-B1003` `float_operand_not_admitted`. The same arithmetic is
@@ -1890,27 +2247,29 @@ result as a relation `order by` key. Each compares by Float equality
 (`-0.0 == 0.0`) and orders by real value, as the
 [Float values](language.md#float-values) contract states: `-0.0` and `0.0`
 are one partition and peers of a window order, a FULL JOIN matches them, and
-a merged row shows some member's value. PostgreSQL's float8 `=` and btree
+a merged row shows [`0.0`](language.md#one-zero). PostgreSQL's float8 `=` and btree
 order compare them equal and its float8 hash hashes both as one value, so
 this holds whatever plan PostgreSQL picks. A `percent_rank` or `cume_dist`
 result is a finite value in [0, 1] and never `-0.0`, so another relation
 that reads it computes with it as with a `Float` field: `+`, `-`, `*`, `/`,
 `%` and a sign, with the same evidence. An offset `RANGE` frame
-still needs a non-null `Int` order key, and `count_distinct`, `min` and `max`
+still needs an `Int` order key, and `count_distinct`, `min` and `max`
 of a distribution result stay BLOCKED.
 
 Project SQL emits `sum` and `avg` of a finite `Float` (`pg_float8`,
-`my_double`) as [Float totals](language.md#float-totals), uncast, with a nullable
-`Float` result of the same storage and domain and the R13 evidence
+`my_double`) as [Float totals](language.md#float-totals). Both return a
+`Float` of the same storage and domain. When no values contribute, `sum`
+gives `0.0` and `avg` gives `None`. Both carry the R13 evidence
 `{"overflow": "target_checked_binary64_overflow"}`, to which PostgreSQL's `avg`
 adds `{"underflow": "target_checked_binary64_underflow"}`: a total outside
 binary64 fails the statement (SQLSTATE 22003, error 1690 on MySQL).
 PostgreSQL project SQL emits `count` and
 `count_distinct` of a `Text`, `Bool`, `Float` or `Decimal` argument and `min`
 and `max` of a `Float` or `Decimal` argument as `COUNT(x)`,
-`COUNT(DISTINCT x)`, `MIN(x)` and `MAX(x)`, when the argument's carrier
-satisfies the GROUP BY key law (so `-0.0` and `0.0` are one distinct value,
-and an extreme of equal values may be either member); `min` and `max` keep the
+`COUNT(DISTINCT x)`, `MIN(x)` and `MAX(x)`, of a `Float` `MIN(x) + 0e0` and
+`MAX(x) + 0e0`, when the argument's carrier satisfies the GROUP BY key law (so
+`-0.0` and `0.0` are one distinct value, and an extreme that is zero is
+[`0.0`](language.md#one-zero)); `min` and `max` keep the
 argument's carrier and become nullable. An aggregate whose argument is a row
 expression (`sum(qty * 2)`, `count(lower(label))`) is lowered by the same rules
 as a `let` in the ordinary case. For example, `sum(qty * 2)` has the same
@@ -1925,24 +2284,7 @@ emits the same `count`, `count_distinct`, `min` and `max` forms, with a
 non-null `my_bigint` count and the argument's own nullable carrier for an
 extreme, and row expression arguments such as `count(lower(label))`
 and `sum(qty * 2)`. MySQL supports `count_distinct` on a
-[single finite DOUBLE](language.md#float-values). A
-`count_distinct(x, y)` with a `Float` stays refused. A direct `sum` of an `Int`
-stays BLOCKED (`sum_range_proof_missing`) outside the
-`0.1.12` (Phase77 S02) cell of a direct nullable `BIGINT` field, as `0.2.2`
-(MC G1) widens it to a `BIGINT` or `INT` field, nullable or not, or a value
-`let` that reads one (MC G2: also beside any `count_distinct` of a `BIGINT`,
-`INT` or `VARCHAR` field and any `max` or `avg` of a `BIGINT` or `INT` field,
-each one direct field read, and grouped by any `BIGINT`, `INT` or `VARCHAR`
-keys, nullable or not; MC G3: also with HAVING, ORDER BY, LIMIT and DISTINCT
-as the language page states them; MC G4: also through relation aliases,
-unread windows, qualified reads, imported sources and one plain or
-aggregating upstream as it states them; MC G5: also with header parameters
-and bind-safe literals as it states them; MC G6: also over INNER, LEFT and
-RIGHT JOINs of sources whose `on` links an `Int` field of each side as it
-states them; MC G8: also at every level of a chain of levels as it states
-them), and outside the S03 JOIN and two-level forms and the MC s03n
-two- and three-level forms that the
-[language page](language.md#mysql-project-sumint-forms) states.
+[single finite DOUBLE](language.md#float-values).
 
 PostgreSQL project SQL emits `stddev`, `variance`, `pvariance` and `pstdev` of
 one direct `Int` field, whose carrier is `int2`, `int4` or `int8`, as
@@ -1971,10 +2313,12 @@ As a key of GROUP BY, a DISTINCT of several columns or a window, or as a column
 of a UNION DISTINCT, INTERSECT or EXCEPT, such a result is BLOCKED on MySQL with
 `PIE-B1003` `variance_key_not_admitted`
 ([MySQL's `Float` keys](language.md#mysql-float-keys)).
+On both targets the argument can be `Float(x)` too, which is the way for a
+`Decimal`, and for an `Int` on MySQL.
 A composition over one, such as `coalesce(stddev(x), 0.0)`, is emitted where
 the target admits the function itself.
 
-PostgreSQL project SQL emits `median` and `quantile` of one direct `Int` field,
+PostgreSQL project SQL emits `median` and `quantile` of a direct `Int` field,
 whose carrier is `int2`, `int4` or `int8`, as
 `PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY CAST(x AS pg_catalog.float8))`,
 the fraction of a `quantile` an anchored Float literal such as
@@ -1982,13 +2326,23 @@ the fraction of a `quantile` an anchored Float literal such as
 literal policy, as an aggregate argument is). It is VERIFIED with no
 `int_range` requirement and no R13 evidence: the float8 image of any signed
 64-bit value is finite, and so is an interpolation between two of them. Its
-result is a nullable `Float` (`pg_float8`, `finite_float`). A `Float` argument
-is BLOCKED with `PIE-B1004` (`float_aggregate_range_proof_missing`):
-PostgreSQL interpolates between two finite values more than the largest
-float8 apart to an infinity without an error. MySQL project SQL keeps both
-BLOCKED with `PIE-B1003` (`quantile_not_admitted`). Live and loaded
+result is a nullable `Float` (`pg_float8`, `finite_float`). Of a `Decimal` or a
+`Float` it reads two elements of the sorted array of a group's values, as
+PostgreSQL has no exact percentile and interpolates between two finite values
+more than the largest float8 apart to an infinity without an error. That of a
+`Float` ends in [`+ 0e0`](language.md#one-zero), and its R13 requirement carries the
+evidence `{"underflow": "target_checked_binary64_underflow"}`: a product of a value
+that is not zero and its part fails the statement where it rounds to zero. The result of
+a `Decimal(p, s)` is a nullable `Decimal(p + k, s + k)`, k the decimal places
+of the fraction and 1 for a `median`, and nothing is rounded. MySQL project SQL
+emits both of an `Int`, a `Float` and a `Decimal` over a derived table that
+ranks each value in its group. A fraction with
+more decimal places than the target holds of the result is BLOCKED with `PIE-B1002`
+(`decimal_scale_limit_exceeded`) or `PIE-B1004`
+(`decimal_digits_limit_exceeded`) at the fraction. Live and loaded
 templates carry them unchanged (the compiled description holds a
 `quantile` fraction as its second, literal argument).
+See [Aggregates](language.md#aggregates-and-grouping).
 
 PostgreSQL project SQL emits the conditional count of a group,
 `sum(1 for o in group if TEST)`, as `COUNT(CASE WHEN TEST THEN 1 END)` and
@@ -2005,13 +2359,10 @@ is the count premise `0` to `9223372036854775807`, the sum's the signed
 evidence `{"overflow": "target_checked_signed64_narrowing"}` (a sum outside
 signed 64 bits fails with SQLSTATE 22003). MySQL project SQL emits the same
 conditional count when the predicate reads a field and has a proven
-`Bool` representation. It refuses a conditional sum with
-`PIE-B1004` (`sum_range_proof_missing`), outside the `0.1.12`
-(Phase77 S03) conditional sum forms, the conditional sums of the S02 cell
-as `0.2.2` (MC G7) widens it, and the MC s03n conditional forms with one
-clause or source organization that the [language page](language.md)
-states, where it is a non-null `my_signed_int` from S02's guarded `SUM`
-under `COALESCE(..., 0)` with the same R13 evidence. Live and loaded
+`Bool` representation. Its conditional
+sum is a non-null `my_signed_int`, the
+[checked total](language.md#mysql-project-sumint-forms) under
+`COALESCE(..., 0)`, with the same R13 evidence. Live and loaded
 templates carry them unchanged: the compiled `aggregate_value` function is
 `filtered_count` with the test as its one argument, or `filtered_sum` with
 the field read, then the test.
@@ -2035,8 +2386,9 @@ MySQL projects emit `COUNT(DISTINCT a, b, ...)` for a tuple of direct signed
 `Int` and `Bool` fields and text fields of `VARCHAR` and `CHAR` columns. Text uses `utf8mb4_0900_bin` with
 NO PAD. A tuple containing a NULL is skipped. Windows support `count()`
 with a partition or order key and `count` over `Int`, `Float`, `Decimal`,
-`Text`, `Bool`, `Date`, `Timestamp` and `UUID` fields. Window `min` and `max`
-support `Int`, `Float`, `Decimal`, `Date` and `Timestamp` fields. A narrow
+`Text`, `Bool`, `Date`, `Timestamp`, `Instant`, `Duration` and `UUID` fields. Window `min`
+and `max` support `Int`, `Float`, `Decimal`, `Date`, `Timestamp`, `Instant` and
+`Duration` fields. A narrow
 integer extremum is cast to `SIGNED`. [Windows](language.md#windows) states
 their results.
 
@@ -2054,7 +2406,8 @@ bound uses the character count of the literal. Wider results can appear
 as BLOB through a derived table and stay blocked with PIE-B1003. A header
 parameter as the default gives the width when it is bound, up to 16383
 characters: a longer value fails with `PIE-R1004` `slot_value_out_of_range`
-before a connection.
+before a connection. Beside a computed value that can itself pass 16383 characters it is
+refused as a literal is.
 
 MySQL projects also emit signed-`Int` `/` (as `DIV`) and `%`, whose zero
 divisor raises error 1690 under a guard unless the dividend is NULL
@@ -2067,10 +2420,6 @@ A `Text` default that a field gives remains refused.
 `emit-sql --project` reports BLOCKED on both dialects whatever the contract
 declares:
 
-- a comparison of a `Float` with an `Int` (`price > 1`; write `price > 1.0`)
-  or of a `Decimal` value with a literal that has a decimal point
-  (`amount > 1.5`; `amount > 1` is emitted);
-- `Decimal` division outside a SELECT item (below);
 - a `Text` default of `lag` or `lead` that a field gives;
 - `Int` arithmetic whose range lies wholly outside signed 64 bits, such as
   `9223372036854775807 + 1`, with `PIE-B1002`.
@@ -2091,37 +2440,29 @@ Projects keep these numeric restrictions on all targets.
 - `round(value, digits)` of a `Float`, such as `round(level, 2)` or
   `round(avg(level), 2)`, fails `check` with `PIE-S2104` (`Invalid arguments
   for function round: ...`), in a single file too.
-- A SELECT item that reads a `Decimal` quotient, such as `half = amount / 2`
-  or `ok = amount / 2 > 1`, fails `check --project` with the bare
-  `PIE-S2333`, as the quotient has no type. One elsewhere passes
-  `check --project` and is BLOCKED, such as one in a `where` test,
-  `where amount / 2 > 1`, with `PIE-B1003`: `expression_evidence_missing`
-  on PostgreSQL and MySQL and `query_shape_not_admitted` on DuckDB.
-- A grouped or whole-relation `avg` of a `Decimal` passes `check --project`
-  and is BLOCKED: `PIE-B1004` `decimal_aggregate_range_proof_missing` on
-  PostgreSQL and MySQL, `PIE-B1003` `aggregate_not_admitted` on
-  DuckDB. In a window it is the same `PIE-B1004` on PostgreSQL and MySQL.
-  DuckDB also refuses a Decimal `avg` window.
-- SQLite has no `Decimal` field: its contracts have no `Decimal` storage,
-  and a source with a `Decimal` field is BLOCKED with `PIE-B1003`
-  `field_type_not_admitted` unless an earlier refusal of the
-  [order](spec/sqlite-project-v1.md#compile-refusals) comes first.
+- SQLite computes a `Decimal` field, and what `+`, `-` and `*` make of it, on
+  64-bit integers: a field has at most 18 digits, a computed value at most 18
+  decimal places, and a value past 64 bits fails the statement
+  ([Decimal values](spec/sqlite-project-v1.md#decimal-values)). A quotient and an
+  average stand in
+  [two integers](spec/sqlite-project-v1.md#decimal-quotients-and-averages).
 
 In a single file PostgreSQL emits `matches(...)` as `~` and MySQL as
-`REGEXP_LIKE`. Both emit `Decimal` division and `avg` as `/` and `AVG`.
-SQLite refuses `matches(...)`, `/` of two `Int` values, `%` and a `Decimal`
+`REGEXP_LIKE`. Both emit the same exact division and `avg` of `Decimal(p, s)`
+fields as a project, and `/` and `AVG` over a
+[bare `Decimal`](language.md#bare-decimal-division).
+SQLite refuses `matches(...)`, `%` of a `Float` and a `Decimal`
 field with `PIE-B1000`. DuckDB has no single file.
 
 On MySQL `emit-sql --project` also reports BLOCKED the `Float` forms that
-PostgreSQL emits (above): a `*` or `/` with an
-[operand that its guard cannot read again](language.md#mysql-float-arithmetic-cell),
-and a relation `order by` over a window `percent_rank` or `cume_dist` result. MySQL has no project `string_agg`.
+PostgreSQL emits (above): a `*` or `/` with an [operand that its guard cannot read again](language.md#mysql-float-arithmetic-cell), and a relation `order by` over a window
+`percent_rank` or `cume_dist` result. MySQL has no project `string_agg`.
 A [project FULL JOIN](language.md#mysql-project-full-join) needs comparable
-direct keys. Every comparison, `in` and `not in` of `Float` values
-emits on both dialects; MySQL compares the sums of its operands with zero where
+direct keys. Every comparison, `in` and `not in` of `Float` values emits on both
+dialects; MySQL compares the sums of its operands with zero where
 it may look one of them up in a temporary table, and the column otherwise
 ([Float values](language.md#mysql-float-equality)).
-On MySQL 8.4.12 and 8.4.13, DISTINCT, GROUP BY and UNION DISTINCT kept
+On MySQL 8.4.12 and 8.4.13, UNION DISTINCT kept
 `-0.0` and `0.0` apart beside a `VARCHAR(1000)` key, and INTERSECT and
 EXCEPT compared them as different values. So a Float
 [key](language.md#mysql-float-keys) and a Float
@@ -2143,6 +2484,79 @@ broaden source representations, Bool aggregate emission or another project
 schema's capabilities. See [Boolean existence](language.md#boolean-existence-with-any)
 for the source and scope rules.
 
+<a id="mysql-times-of-fewer-places"></a>MySQL rounds the other side of a comparison to the type of a
+column to look it up in an index, and then drops the test of an equality: with a key on `at DATETIME`,
+`at = TIMESTAMP'2024-01-01 00:00:00.500000'` gives the row of `00:00:01`. PostgreSQL does not, so its
+SQL is the same for every number of places. The MySQL SQL of a project computes with a `TIMESTAMP`
+column, and with a `DATETIME` of fewer than 6 places, as with a `DATETIME(6)`, and so are its results.
+The tables of the program hand such a `DATETIME` on as it is, so that an index serves an `order by`, a
+`group by`, a `distinct`, a `count_distinct`, a `min` or a `max` of it, and these tests in a `where`, an
+`on`, a `having` or an `any`:
+
+| Test | SQL |
+|---|---|
+| `at >= x`, `at < x`, `at in (x, y)` | the column as it is: MySQL rounds the bounds for the index and tests the rows again |
+| `at == x`, x a constant or a parameter | `at IN (x, NULL)`; `at = x` where x is written and the column can hold it |
+| `x <= at <= y` | `at >= x AND at <= y`; `at BETWEEN x AND y` where the column can hold both |
+| `at == ts`, two columns | `at = ts AND CAST(at AS DATETIME(6)) = ts`; `at = ts` where both keep the same places |
+| `at is None`, `at is not None` | the column as it is: nothing is rounded |
+| `at != x`; `at == x` in a `not`, in a conditional or as a value | the column as it is where it can hold x, a written time or a column of no more places; else under the cast, and no index serves it |
+| `same_value(at, x)`, `at in r` over the column of a relation `r` | under the cast; no index serves it |
+
+Under one of these tests with a constant that the column cannot hold, a `min` or `max` of the column
+without `group by` reads the rows, since MySQL would take the row of the rounded constant. A
+`TIMESTAMP` column stands as it is only in `is None` and `is not None` and beside times that the query
+writes and it can hold, such as `seen >= "2024-01-01 00:00:00"`; every other use of it reads all rows.
+
+<a id="mysql-integers"></a>An `Int` field reads every integer type of MySQL and `YEAR`, and computes as over
+a PostgreSQL `bigint`. MySQL itself does not: over an unsigned `qty`, `qty - 6` fails where the result is
+below 0 (error 1690), `BIGINT UNSIGNED` beside `BIGINT` makes a set of `DECIMAL(20, 0)`, and
+beside a `YEAR` the number 24 is the year 2024. So a value of a `TINYINT`, a `MEDIUMINT`, an unsigned or
+`ZEROFILL` integer or a `YEAR` is `CAST(qty AS SIGNED)` where the query computes with it, in a set operation
+and in a later query too. The column stands as it is where MySQL compares the same values, so that an
+index serves it:
+
+| Use | SQL |
+|---|---|
+| an output, a key of `group by`, `distinct`, `order by` or a window, `count(x)`, `x is None` | the column |
+| `==`, `!=`, `<`, `<=`, `>`, `>=`, `in` or a range beside other `Int` values, in a `where`, an `on`, a `having` or an `any`; `x in relation` | the column; a `YEAR` only beside another `YEAR` and beside numbers from 1901 to 2155 that the SQL holds, not a bound one; a `BIGINT UNSIGNED` not in an `in` of several options with a column among them, which MySQL compares by their bits |
+| `min(x)`, `max(x)` | the cast around it: `CAST(MAX(qty) AS SIGNED)` |
+| anything else, such as `x - 6`, `x > 1.5` or the order key of a `range` frame | under the cast |
+
+A value of a `BIGINT UNSIGNED` column is `-(-id)`, which is a `BIGINT` as well, and fails for a value above
+9223372036854775807, where `CAST` would give a negative number: `execute()` reports `int_overflow` where a
+statement computes with such a value, and `result_value_out_of_range` where it returns the column. A statement
+that uses such values only in the ways of the first two rows takes them as they are. Those of the other
+two compute with them: `having max(id) > 5` and `id > 1.5` too, and so do `same_value`, a `count_distinct` of several
+values and a set operation. A value that a `where` removes fails no statement, but
+[in the cases listed there](language.md#filtered-values).
+
+The contract tells the compiler the type of a column, so a single file does not know it. There
+`qty - 6` over an unsigned column ends with MySQL's error 1690 below 0, never with a wrong number, but
+`made == 24` finds the year 2024. Read such tables in a project.
+
+<a id="numeric-without-digits"></a>A PostgreSQL column can be a `numeric` without precision and scale, or
+one whose digits no `Decimal` has, such as `numeric(100, 2)` or `numeric(5, -2)`. Declare the field with the
+digits that its values have, such as `amount: Decimal(20, 4)`; the contract then states
+`{"kind": "pg_numeric", "precision": null, "scale": null}`. The digits are a promise that the SQL checks,
+and the check never rounds a value to fit. A value that a query shows or computes with has at most 4 decimal places and 16
+digits before the point, or the statement fails with `PIE-R3003` `decimal_overflow`, and
+`failure.relation` and `failure.field` name the column. A NaN and an infinity fail so too. A test, a key and a count
+read the stored value and check nothing, so an index serves them:
+
+| Use | SQL |
+|---|---|
+| `==`, `!=`, `<`, `<=`, `>`, `>=`, `in` or a range beside `Int` and `Decimal` values, in a `where`, an `on`, a `having` or an `any`; `x in relation`; `x is None` | the column; a NaN is above every number, as PostgreSQL has it |
+| a key of `group by`, `order by` or a window, `count(x)`, `count_distinct(x)` | the column |
+| `sum(x)`, `avg(x)`, `min(x)`, `max(x)` in groups | the check around the total or the least or greatest value. The sum of 1.00005 and 1.99995 passes as 3.0000. An average also has to fit its result type |
+| an output, a set operation, an operand of arithmetic, `round`, `coalesce`, a conditional, `same_value` or a comparison with a `Float`, the argument of a window and of any other aggregate | the check around the column |
+
+An operation checks its operand and not only its result: 1.00005 * 2 has four places, but the value is not one
+that the field has. In a condition the check follows the rules for
+[filtered values](language.md#filtered-values-on-postgresql). PostgreSQL can check an output
+before a `limit` leaves the row out. `save_recoverable` refuses a query that returns such a column
+(`refinement_sql_not_admitted`); `save` takes it.
+
 ### Queries for what a project refuses
 
 The hint of a blocker names the way past a refused JOIN or form. This section
@@ -2150,9 +2564,7 @@ writes these ways out. Each keeps the rows of the query as it was written, with
 their duplicates, and emits on PostgreSQL and on MySQL unless it says
 otherwise. In a query with header parameters the helper queries are `let`
 blocks, since no table or other query reads its parameters, and
-[what no `let` block holds](#what-no-let-block-holds) goes before them. On MySQL
-a `sum(qty)` of an `Int` that then reads an earlier query is written
-[`sum(qty * 1)`](language.md#mysql-project-sumint-forms).
+[what no `let` block holds](#what-no-let-block-holds) goes before them.
 
 #### What no `let` block holds
 
@@ -2257,11 +2669,10 @@ query best_visits(high: Int):
 #### A FULL JOIN as a union all
 
 A FULL JOIN gives the rows of the LEFT JOIN on its condition and the rows of the
-joined side that have no match. A `union all` takes no Date or UUID column, so
-these queries pair the unique keys of the two sides and then join each side
-back:
+joined side that have no match. These queries pair the unique keys of the two
+sides and then join each side back.
 
-```pietto PIE-S2334 PIE-S2334
+```pietto
 shape Order:
     id: Int
     customer_id: Int | None
@@ -2304,25 +2715,28 @@ query orders_and_customers:
     select placed = o.placed, joined = c.joined
 ```
 
-- Where the statement reads no Date or UUID column, `matched` and `unmatched`
-  can select the columns themselves, and nothing is joined back.
+- To avoid joining the sides back, select the columns themselves in `matched`
+  and `unmatched`. A `union all` takes `Date` and `UUID` columns too.
 - `where o.id is None` needs a column that is never `None` in a match. A side
   without one takes a constant, such as `one = 1`, from an earlier query.
-- A side that is joined back needs a unique key that is no Date or UUID. For
-  another side, an earlier query numbers the rows, with `row_number()` ordered
-  by all its columns, on MySQL by those other than Float.
-- An aggregate reads the joined rows from one more query. So do both parts of a
-  second FULL JOIN. That query selects the two keys and a constant, and no row
+- A side that is joined back needs a unique key. If it has none, an earlier
+  query numbers its rows with `row_number()` ordered by all its columns.
+- An aggregate over the columns of one side can stand in the last query itself, where
+  that side has a unique key: `count(o.id)` counts each order once. One that Pietto
+  refuses there reads the joined rows from one more query, as both parts of a
+  second FULL JOIN do. That query selects the two keys and a constant, and no row
   needs a number.
+- Where the condition pairs a row with several others, a `sum` or `count(x)` of its
+  fields in that query is refused, as over any JOIN: count the side by `count_distinct`
+  of its key, or [group by the key first](language.md#through-a-table).
 - A scalar call, list, chain, conditional or cast in the condition stands in the
   `on` of both LEFT JOINs.
 - A test over one side needs no `union all`: with `k = id if region == 3 else
   None` in a query over that side, `full join` matches `k`.
-- No PostgreSQL or MySQL query of a project compares two types, but for a Date
-  with a Timestamp, either of them with a Text literal that writes its value in
-  full, and a Decimal with an Int or a Decimal of other digits. A number
-  with a decimal point, as in `amount > 1.5`, is a Float. A header parameter of the
-  field's type can stand for that literal in `k`.
+- No PostgreSQL or MySQL query of a project compares two types, other than a
+  Decimal with an Int or a Float, a Date with a Timestamp, or either of the
+  last two with a Text literal that writes its value in full. A header
+  parameter of the field's type can stand for a literal in `k`.
   Otherwise emit from a single file. It takes a FULL JOIN on Int fields of its two
   sides, such as `k`, and no `union all`. For a test over both sides, a query
   pairs their unique keys first, as `pairs` does here:
@@ -2420,32 +2834,23 @@ query unvisited_orders(low: Int):
 - The block holds the JOINs before the filter as well, and selects each column
   that the query reads.
 - `distinct` keeps one row for each unique key, so the block selects that key.
-  Rows without one are numbered first, as above, but not on MySQL before a FULL
-  JOIN, which reads each side twice.
-- MySQL takes no result of `stddev`, `pstdev`, `variance` or `pvariance` beside
-  another column in `distinct`. There `qualify row_number() window(partition by id order by id) == 1`
-  stands in its place.
+  Rows without one are numbered first, as above.
 - For `not any(...)` the test for `None` needs a column that is never `None` in
   a match, as above.
 
 #### A form beside a JOIN
 
-A project statement with a JOIN admits a scalar call, `same_value` included, an
-in-list, a chained comparison, a conditional or a cast wherever it has a
-condition, but for the `on` of a FULL JOIN, which takes only `==` and
-`same_value` between fields.
-
-Some types pass in no PostgreSQL or MySQL query of a project: an Int beside a
-Float, such as `quantity + 1.5`, and a Decimal compared with a Float, such as
-`amount > 1.5`. A single file emits them, unless the source uses a form that it
-refuses, such as an imported name, a header parameter or a set operation.
+A project statement with a JOIN admits a scalar call, `same_value` included, an in-list, a chained
+comparison, a conditional or a cast wherever it has a condition, but for
+the `on` of
+a FULL JOIN, which takes only `==` and `same_value` between fields.
 
 ## Installing a release
 
 Use the [version-pinned installation commands](../README.md#install) in
-a virtual environment. The [four 0.2.7 wheels](releases/0.2.7.md#artifact-verification)
-range from 36.7 to 44.1 MB (35 to 42 MiB). On Linux x86-64 the unpacked
-installation occupies about 111 MiB, including the native engine even
+a virtual environment. The [four 0.2.8 wheels](releases/0.2.8.md#artifact-verification)
+range from 41.9 to 49.5 MB (40 to 47 MiB). On Linux x86-64 the unpacked
+installation occupies about 124 MiB, including the native engine even
 for compiler-only use. A platform without a matching wheel may otherwise
 resolve to 0.2.3. Check the [platform matrix](spec/support-matrix-v1.md#interpreters-and-platforms).
 
@@ -2543,7 +2948,7 @@ state, not an effect of recompilation.
 From `0.2.4` the core distribution depends on no other distribution: its
 native extension holds the parser that `0.2.3` ran on
 `antlr4-python3-runtime==4.13.2`.
-The public selector `pietto[arrow]` adds exactly `pyarrow==26.0.1` (the
+The public selector `pietto[arrow]` adds exactly `pyarrow==27.0.0` (the
 published `0.1.10` adds `26.0.0`); it changes
 available dependencies, not the public Python API or CLI. Phase67 result
 modules remain private under `pietto._project`; Phase69 exposes the three
@@ -2553,7 +2958,7 @@ is `>=3.13` from `0.2.4` (SW-28; `0.2.3`: `>=3.12`). Its versioned GitHub pre-re
 distribution availability.
 The extra matrix is CPython 3.13 on Linux x86-64: the published `0.1.10`
 was verified with PyArrow 26.0.0, and the CI Arrow compatibility jobs check
-this checkout's PyArrow 26.0.1.
+this checkout's PyArrow 27.0.0.
 See [how to install an extra from a checkout](development.md#install-from-a-checkout).
 This is not a broader platform/version support promise.
 

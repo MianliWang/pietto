@@ -9,9 +9,10 @@
 //! `{"$ref": id}`. A [`Span`] is `[path, line, column, end_line, end_column,
 //! occurrence]`; a `date`/`datetime` is `{"date": iso}`/`{"datetime": iso}`,
 //! and a number written with a dot is `{"decimal": digits}`;
-//! a tuple is an array and an enum member its value. Reading is strict: any
-//! other key, order or type is an error, so a document that reads back
-//! writes the same bytes.
+//! a tuple is an array and an enum member its value. A field newer than the
+//! recorded documents ([`Field::NEWER`]) is written only when it holds a
+//! value. Reading is strict: any other key, order or type is an error, so a
+//! document that reads back writes the same bytes.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -23,7 +24,8 @@ use pyvalue::json::{self, DumpsOptions, Key, Value};
 use pyvalue::json_read::{self, Hooks};
 
 use crate::ast_nodes::{
-    Ast, AstNode, Date, DateTime, FieldValue, Id, LiteralValue, NodeId, NodeKind, Span, check,
+    Ast, AstNode, ConstantQuotient, Date, DateTime, DecimalLiteral, FieldValue, Id, LiteralValue,
+    NodeId, NodeKind, Span, check,
 };
 use crate::inline_argument::InlinedArgument;
 use crate::window_identity::WindowFunctionIdentity;
@@ -65,9 +67,24 @@ impl std::error::Error for CodecError {}
 /// What `json.dumps` raises for the same value (nesting deeper than its
 /// recursion budget, an int over 4300 digits).
 pub fn encode_document(ast: &Ast, root: Option<NodeId>) -> Result<String, CodecError> {
+    encode(ast, root, true)
+}
+
+/// [`encode_document`] of one node without its places and the `def` parameters it is an argument
+/// of: two nodes written alike in two places have one shape. It is a comparison key, which
+/// nothing reads back.
+///
+/// # Errors
+/// As [`encode_document`].
+pub fn encode_shape(ast: &Ast, root: NodeId) -> Result<String, CodecError> {
+    encode(ast, Some(root), false)
+}
+
+fn encode(ast: &Ast, root: Option<NodeId>, spans: bool) -> Result<String, CodecError> {
     let mut encoder = Encoder {
         ast,
         seen: HashMap::new(),
+        spans,
     };
     let root = root.map_or(Value::Null, |raw| encode_node(&mut encoder, raw));
     let document = Value::Object(vec![
@@ -139,6 +156,8 @@ pub fn decode_value(value: &Value) -> Result<(Ast, Option<NodeId>), CodecError> 
 pub struct Encoder<'a> {
     ast: &'a Ast,
     seen: HashMap<NodeId, u32>,
+    /// Whether a span is written: a shape has none.
+    spans: bool,
 }
 
 /// Reads nodes into a fresh arena.
@@ -206,6 +225,17 @@ pub trait NodeFields: Sized {
 
 /// One field type's encoding.
 pub trait Field: Sized + Clone {
+    /// Whether an `Option` or a `Vec` of this type that holds nothing has no key: the
+    /// documents recorded before the field came have none either.
+    const NEWER: bool = false;
+    /// The value of a field that has no key; `None` when it needs one.
+    fn absent() -> Option<Self> {
+        None
+    }
+    /// Whether the field is written without a key.
+    fn omitted(&self) -> bool {
+        false
+    }
     /// The JSON value.
     fn encode(&self, encoder: &mut Encoder<'_>) -> Value;
     /// Read the JSON value.
@@ -266,6 +296,9 @@ impl<'v> ObjectReader<'v> {
     /// # Errors
     /// Another key, or a value `T` does not read.
     pub fn field<T: Field>(&mut self, name: &str, decoder: &mut Decoder) -> Result<T, CodecError> {
+        if let Some(absent) = T::absent().filter(|_| !self.next_is(name)) {
+            return Ok(absent);
+        }
         let value = self.take(name)?;
         T::decode(value, decoder).map_err(|error| error.at(name))
     }
@@ -377,7 +410,31 @@ impl Field for i64 {
     }
 }
 
+/// The precision and scale of a Decimal.
+impl Field for (i64, i64) {
+    const NEWER: bool = true;
+
+    fn encode(&self, encoder: &mut Encoder<'_>) -> Value {
+        vec![self.0, self.1].encode(encoder)
+    }
+
+    fn decode(value: &Value, decoder: &mut Decoder) -> Result<Self, CodecError> {
+        match Vec::decode(value, decoder)?[..] {
+            [precision, scale] => Ok((precision, scale)),
+            _ => Err(CodecError::new("expected a precision and a scale")),
+        }
+    }
+}
+
 impl<T: Field> Field for Option<T> {
+    fn absent() -> Option<Self> {
+        T::NEWER.then_some(None)
+    }
+
+    fn omitted(&self) -> bool {
+        T::NEWER && self.is_none()
+    }
+
     fn encode(&self, encoder: &mut Encoder<'_>) -> Value {
         self.as_ref()
             .map_or(Value::Null, |inner| inner.encode(encoder))
@@ -385,7 +442,7 @@ impl<T: Field> Field for Option<T> {
 
     fn decode(value: &Value, decoder: &mut Decoder) -> Result<Self, CodecError> {
         match value {
-            Value::Null => Ok(None),
+            Value::Null if !T::NEWER => Ok(None),
             _ => T::decode(value, decoder).map(Some),
         }
     }
@@ -404,6 +461,14 @@ impl<T: Field> Field for Option<T> {
 }
 
 impl<T: Field> Field for Vec<T> {
+    fn absent() -> Option<Self> {
+        T::NEWER.then(Self::new)
+    }
+
+    fn omitted(&self) -> bool {
+        T::NEWER && self.is_empty()
+    }
+
     fn encode(&self, encoder: &mut Encoder<'_>) -> Value {
         Value::Array(self.iter().map(|item| item.encode(encoder)).collect())
     }
@@ -448,7 +513,10 @@ impl<T: Field> Field for [T; 2] {
 }
 
 impl Field for Span {
-    fn encode(&self, _: &mut Encoder<'_>) -> Value {
+    fn encode(&self, encoder: &mut Encoder<'_>) -> Value {
+        if !encoder.spans {
+            return Value::Null;
+        }
         Value::Array(vec![
             self.path
                 .as_deref()
@@ -488,7 +556,17 @@ impl Field for LiteralValue {
             Self::Int(number) => Value::Int(number.clone()),
             Self::Float(number) => Value::Float(*number),
             Self::Decimal(number) => {
-                Value::Object(vec![(key("decimal"), text(&number.format_f()))])
+                let mut pairs = vec![(key("decimal"), text(&number.format_f()))];
+                if let Some(quotient) = number.quotient() {
+                    pairs.extend([
+                        (key("dividend"), text(&quotient.dividend.format_f())),
+                        (key("divisor"), text(&quotient.divisor.format_f())),
+                    ]);
+                }
+                if let Some(value) = number.own_binary64() {
+                    pairs.push((key("binary64"), Value::Float(value)));
+                }
+                Value::Object(pairs)
             }
             Self::Str(value) => text(value),
             Self::Date(date) => Value::Object(vec![(key("date"), text(&date.isoformat()))]),
@@ -514,13 +592,39 @@ impl Field for LiteralValue {
                     DateTime::from_isoformat(as_text(iso)?)
                         .ok_or_else(|| CodecError::new("bad datetime"))?,
                 ),
-                [(Key::Str(tag), digits)] if tag.as_str() == Some("decimal") => {
-                    let digits = as_text(digits)?;
-                    Self::Decimal(
+                [(Key::Str(tag), digits), read @ ..] if tag.as_str() == Some("decimal") => {
+                    let decimal = |digits: &Value| {
+                        let digits = as_text(digits)?;
                         PyDecimal::from_literal(digits)
                             .filter(|number| number.format_f() == digits)
-                            .ok_or_else(|| CodecError::new("bad decimal"))?,
-                    )
+                            .ok_or_else(|| CodecError::new("bad decimal"))
+                    };
+                    let digits = decimal(digits)?;
+                    Self::Decimal(match read {
+                        [] => digits.into(),
+                        [(Key::Str(tag), Value::Float(value))]
+                            if tag.as_str() == Some("binary64") =>
+                        {
+                            DecimalLiteral::read_as(digits, *value)
+                        }
+                        [
+                            (Key::Str(dividend), dividend_digits),
+                            (Key::Str(divisor), divisor_digits),
+                            (Key::Str(binary64), Value::Float(value)),
+                        ] if [dividend, divisor, binary64].map(|key| key.as_str())
+                            == [Some("dividend"), Some("divisor"), Some("binary64")] =>
+                        {
+                            DecimalLiteral::rounded(
+                                digits,
+                                ConstantQuotient {
+                                    dividend: decimal(dividend_digits)?,
+                                    divisor: decimal(divisor_digits)?,
+                                },
+                                *value,
+                            )
+                        }
+                        _ => return Err(CodecError::new("bad quotient")),
+                    })
                 }
                 _ => {
                     return Err(CodecError::new(
@@ -603,7 +707,7 @@ fn encode_node(encoder: &mut Encoder<'_>, raw: NodeId) -> Value {
     let mut out = vec![(key("$"), text(ast.kind(raw).name()))];
     ast.node(raw).encode_fields(encoder, &mut out);
     let inlined = ast.inlined_arguments_raw(raw);
-    if !inlined.is_empty() {
+    if encoder.spans && !inlined.is_empty() {
         out.push((
             key("$inlined"),
             Value::Array(inlined.iter().map(|item| item.encode(encoder)).collect()),
@@ -613,6 +717,11 @@ fn encode_node(encoder: &mut Encoder<'_>, raw: NodeId) -> Value {
 }
 
 impl<T: AstNode> Field for Id<T> {
+    const NEWER: bool = matches!(
+        T::KIND,
+        NodeKind::CallKeys | NodeKind::ModelDef | NodeKind::GroupingSets
+    );
+
     fn encode(&self, encoder: &mut Encoder<'_>) -> Value {
         encode_node(encoder, self.raw())
     }

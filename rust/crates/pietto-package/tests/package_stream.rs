@@ -14,7 +14,8 @@ use pietto_package::_project::package_loader::{
     _compute_package_content_sha256, LoadedRootPackage, PACKAGE_CONTENT_DOMAIN,
 };
 use pietto_package::_project::package_stream::{
-    _PACKAGE_STREAM_BYTE_LIMIT, _decode_package_stream, PackageStreamError, PackageStreamStage,
+    _PACKAGE_STREAM_BYTE_LIMIT, _decode_package_stream, _encode_package_stream, PackageStreamError,
+    PackageStreamStage,
 };
 use pietto_project_core::_project::model::ProjectDiscoveryErrorKind;
 use sha2::{Digest, Sha256};
@@ -26,7 +27,7 @@ use PackageStreamStage::{ManifestNotFirst, RecordLength, RecordsDiffer, Tag, Tra
 /// The frames `_build_package_load_plan_with(.., FRAMES)` gives `_load_dependency_package`.
 const LOAD_FRAMES: u32 = FRAMES - 1;
 
-/// What `package_pack.py` writes: the tag, then each `(path, content)` record.
+/// The stream, framed without the encoder: the tag, then each `(path, content)` record.
 fn pack(records: &[(&str, &[u8])]) -> Vec<u8> {
     let mut stream = PACKAGE_CONTENT_DOMAIN.to_vec();
     for (path, content) in records {
@@ -36,6 +37,18 @@ fn pack(records: &[(&str, &[u8])]) -> Vec<u8> {
         stream.extend(*content);
     }
     stream
+}
+
+#[test]
+fn the_encoder_writes_the_framing_that_the_pin_hashes() {
+    let manifest = dep_manifest();
+    let assets: [(&str, &[u8]); 2] = [("a.pietto", A), ("sub/b.pietto", B)];
+    let stream = _encode_package_stream(&manifest, &assets);
+    assert_eq!(stream, dep_stream());
+    assert_eq!(
+        sha256_hex(&stream),
+        _compute_package_content_sha256(&manifest, &assets)
+    );
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {

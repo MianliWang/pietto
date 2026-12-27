@@ -133,6 +133,7 @@ fn observation(value: &Value) -> ProducerObservation {
                     Value::Int(_) => Some(int(&t[4])),
                     _ => None,
                 },
+                labels: None,
             })
         }
     };
@@ -199,8 +200,11 @@ fn verify_leaf_matches_oracle() {
             domain: dict(field(r, "domain")),
             proven_int_range: None,
             binding: false,
+            varies: false,
+            absent: false,
             obligation: None,
-            proven_characters: None,
+            proven_most: None,
+            origins: std::collections::BTreeSet::new(),
         };
         let leaf = field(a, "leaf");
         let canonical = ProjectResolvedType {
@@ -212,6 +216,7 @@ fn verify_leaf_matches_oracle() {
             },
             symbol: None,
             nested: None,
+            digits: Default::default(),
         };
         let nullability = match text(field(leaf, "nullability")).as_str() {
             "NULLABLE" => N::Nullable,
@@ -290,6 +295,7 @@ fn a_text_width_past_an_i64_is_no_observed_width() {
         kind: K::Builtin,
         symbol: None,
         nested: None,
+        digits: Default::default(),
     };
     let mut observed = ProducerObservation::new(0, "v", "postgres", "pg_text");
     (observed.domain, observed.carrier) = ("text".into(), "str".into());
@@ -304,6 +310,7 @@ fn a_text_width_past_an_i64_is_no_observed_width() {
             collation: "C".into(),
             padding: "NO PAD".into(),
             storage_length: None,
+            labels: None,
         });
         outcome(_verify_leaf(
             "postgres",
@@ -322,8 +329,11 @@ fn a_text_width_past_an_i64_is_no_observed_width() {
                 domain: dict(field(&realized, "domain")),
                 proven_int_range: None,
                 binding: false,
+                varies: false,
+                absent: false,
                 obligation: None,
-                proven_characters: None,
+                proven_most: None,
+                origins: std::collections::BTreeSet::new(),
             }),
             None,
             &|| Ok(None),

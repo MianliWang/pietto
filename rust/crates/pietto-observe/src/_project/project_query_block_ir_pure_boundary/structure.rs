@@ -570,7 +570,7 @@ pub(super) fn validate_grain<'a>(document: &'a ProjectQueryBlockIRPureDocument, 
             return reject(S::InvalidGrain);
         }
         let kinds: &[&str] = if flat {
-            &["source_domain", "group_domain", "distinct_domain", "set_domain"]
+            &["source_domain", "group_domain", "distinct_domain", "set_domain", "relation_domain"]
         } else {
             &["source_domain", "group_domain"]
         };

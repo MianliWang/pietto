@@ -380,7 +380,12 @@
       "RECURSIVE",
       "ANCHOR",
       "STEP",
-      "CONSTANT"
+      "CONSTANT",
+      "MODEL",
+      "ROLLUP",
+      "CUBE",
+      "GROUPING",
+      "SETS"
     ],
     "literalNames": [
       "<INVALID>",
@@ -634,6 +639,7 @@
       "multiplicativeExpression",
       "unaryExpression",
       "primaryExpression",
+      "expressionWindow",
       "anyExpression",
       "callArguments",
       "generatorTail",
@@ -656,7 +662,12 @@
       "recursiveStep",
       "recursiveValue",
       "checkRuleDefinition",
-      "checkBody"
+      "checkBody",
+      "modelDefinition",
+      "modelBody",
+      "modelItem",
+      "groupingSets",
+      "groupingSet"
     ]
   },
   "builtins": {
@@ -665,27 +676,40 @@
       "add_months",
       "contains",
       "date_of",
+      "days",
       "ends_with",
       "hour",
+      "hours",
       "len",
+      "local",
       "lower",
       "lpad",
       "matches",
       "microsecond",
+      "microseconds",
+      "milliseconds",
       "minute",
+      "minutes",
       "replace",
       "second",
+      "seconds",
       "starts_with",
       "substr",
+      "total_seconds",
       "trim",
-      "upper"
+      "upper",
+      "weeks"
     ],
     "specialFunctions": [
       "coalesce",
       "concat",
+      "date_bin",
       "date_trunc",
       "day",
       "day_of_year",
+      "grouping",
+      "grouping_id",
+      "instant",
       "iso_week",
       "iso_year",
       "month",
@@ -705,7 +729,9 @@
       "Bytes",
       "Date",
       "Decimal",
+      "Duration",
       "Float",
+      "Instant",
       "Int",
       "Json",
       "Text",
@@ -745,6 +771,9 @@
       "percent_rank",
       "rank",
       "row_number"
+    ],
+    "measureFunctions": [
+      "total"
     ]
   }
 }

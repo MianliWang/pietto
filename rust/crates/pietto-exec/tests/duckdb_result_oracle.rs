@@ -95,8 +95,11 @@ fn facts(result: Vec<Column>) -> DuckDBExecutionFacts {
         sources: Vec::new(),
         sql: String::new(),
         result,
+        elements: Default::default(),
+        list_sizes: Vec::new(),
         parameters: Vec::new(),
         placeholders: Vec::new(),
+        threads: 1,
     }
 }
 
@@ -713,4 +716,34 @@ fn uuid_output_checks_every_blob_before_restoring_the_extension() {
     assert!(ids.is_null(1));
     assert_eq!(ids.value(2), value);
     assert!(bind_duckdb_result(&result, &uuid).is_err());
+}
+
+/// DuckDB computes a `Duration` as a BIGINT of microseconds, and a value outside its range is no
+/// `Duration`.
+#[test]
+fn a_duration_is_the_bigint_of_its_microseconds() {
+    use pietto_semantic::semantic::times::MAX_DURATION;
+    let most = i64::try_from(MAX_DURATION).unwrap();
+    let int = facts(vec![("w".into(), "Int".into(), true, None)]);
+    let duration = facts(vec![("w".into(), "Duration".into(), true, None)]);
+    let batch = |value: i64| {
+        let column = arrow_array::Int64Array::from(vec![Some(-most), None, Some(value)]);
+        RecordBatch::try_new(result_schema(&int).unwrap(), vec![Arc::new(column)]).unwrap()
+    };
+    let result = bind_duckdb_result(&batch(most), &duration).unwrap();
+    assert_eq!(
+        result.schema().field(0).data_type(),
+        &DataType::Duration(arrow_schema::TimeUnit::Microsecond)
+    );
+    let values = result
+        .column(0)
+        .as_primitive::<arrow_array::types::DurationMicrosecondType>();
+    assert_eq!(
+        values.iter().collect::<Vec<_>>(),
+        [Some(-most), None, Some(most)]
+    );
+    assert_eq!(nbytes(&result), 3 * 8 + 1);
+    for wrong in [most + 1, -most - 1, i64::MIN] {
+        assert!(bind_duckdb_result(&batch(wrong), &duration).is_err());
+    }
 }

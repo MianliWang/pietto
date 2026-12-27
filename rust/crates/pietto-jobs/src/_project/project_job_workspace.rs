@@ -49,6 +49,9 @@ pub const FORMAT_V6: &str = "pietto.job-workspace.v6";
 /// py: `_project/project_job_workspace.py:36`
 pub const FORMAT_V7: &str = "pietto.job-workspace.v7";
 
+/// v7 with the reason that a failed run's reply gave.
+pub const FORMAT_V8: &str = "pietto.job-workspace.v8";
+
 /// py: `_project/project_job_workspace.py:37`
 pub const ENVELOPE: &str = "workspace.json";
 
@@ -261,6 +264,12 @@ pub const COLLECTION_SCHEMA: &[&str] = &[
     "CREATE TABLE removal(chunk TEXT PRIMARY KEY REFERENCES tombstone(chunk), runtime INTEGER NOT NULL REFERENCES runtime_owner(epoch), basis TEXT NOT NULL CHECK (basis IN ('UNLINKED', 'ABSENT'))) STRICT, WITHOUT ROWID",
 ];
 
+/// Why a run failed, in the words of its reply (`failure`, JSON), and the caller's `operation`
+/// that a later process asks by. It is written with the attempt's terminal, never alone.
+pub const FAILURE_SCHEMA: &[&str] = &[
+    "CREATE TABLE attempt_failure(attempt TEXT PRIMARY KEY REFERENCES attempt_terminal(attempt), operation TEXT UNIQUE REFERENCES operation(identity), failure TEXT NOT NULL) STRICT, WITHOUT ROWID",
+];
+
 /// One row of the closed known-version table: envelope features, `user_version`, exact schema
 /// (as its concatenated parts) and private directories.
 #[derive(Debug)]
@@ -386,6 +395,34 @@ pub const VERSIONS: &[(&str, Version)] = &[
             directories: CAPTURE_DIRECTORIES,
         },
     ),
+    (
+        FORMAT_V8,
+        Version {
+            features: &[
+                "result-chunks",
+                "saved-replay",
+                "extraction-resume",
+                "cooperative-delivery",
+                "complete-publication",
+                "bounded-job-runtime",
+                "concurrent-gc",
+                "attempt-failure",
+            ],
+            user_version: 8,
+            parts: &[
+                SCHEMA,
+                CAPTURE_SCHEMA,
+                REPLAY_SCHEMA,
+                EXTRACTION_SCHEMA,
+                DELIVERY_SCHEMA,
+                PUBLICATION_SCHEMA,
+                RUNTIME_SCHEMA,
+                COLLECTION_SCHEMA,
+                FAILURE_SCHEMA,
+            ],
+            directories: CAPTURE_DIRECTORIES,
+        },
+    ),
 ];
 
 /// `VERSIONS.get(format)`.
@@ -446,6 +483,13 @@ pub enum JobError {
     Compiled(pietto_project_base::_project::project_compiled_schema::CompiledError),
     /// An exception of the execution layer (`BindingError`, ...) that propagates.
     Raised(pietto_plan::_project::project_sql_plan::Raised),
+    /// A driver's error that a route owner let through: its class's module, its SQLSTATE, and its
+    /// class and `str(error)`.
+    Driver {
+        module: &'static str,
+        sqlstate: Option<String>,
+        error: pietto_plan::_project::project_sql_plan::Raised,
+    },
 }
 
 impl JobError {
@@ -471,7 +515,9 @@ impl std::fmt::Display for JobError {
             Self::Sqlite(error) => write!(f, "sqlite3.Error: {error}"),
             Self::Py(error) => write!(f, "{error}"),
             Self::Compiled(error) => write!(f, "CompiledError: {error}"),
-            Self::Raised(error) => write!(f, "{}: {}", error.class, error.message),
+            Self::Raised(error) | Self::Driver { error, .. } => {
+                write!(f, "{}: {}", error.class, error.message)
+            }
         }
     }
 }
@@ -536,26 +582,40 @@ impl From<pietto_exec::_project::project_execution_mysql_native::MySQLError> for
                     (Some(errno), _) => format!("{errno}: {}", error.message),
                     (None, _) => error.message,
                 };
-                Self::Raised(pietto_plan::_project::project_sql_plan::Raised::new(
-                    error.class,
-                    &text,
-                ))
+                Self::Driver {
+                    module: match error.class {
+                        "error" => "struct",
+                        "IndexError" | "UnicodeDecodeError" | "ValueError" => "builtins",
+                        _ => "mysql.connector.errors",
+                    },
+                    sqlstate: error.sqlstate,
+                    error: pietto_plan::_project::project_sql_plan::Raised::new(error.class, &text),
+                }
             }
         }
     }
 }
 
-/// A route owner's failure propagates as raised: a driver error is its class and `str(error)`
-/// (nothing in the job layer reads its SQLSTATE).
+/// A route owner's failure propagates as raised: a driver error is its class and `str(error)`,
+/// of psycopg's modules on the ADBC route too, which no reader tells apart.
 #[cfg(unix)]
 impl From<pietto_exec::_project::project_execution_postgres::OwnerError> for JobError {
     fn from(error: pietto_exec::_project::project_execution_postgres::OwnerError) -> Self {
         use pietto_exec::_project::project_execution_postgres::OwnerError;
         match error {
             OwnerError::Raised(raised) => Self::Raised(raised),
-            OwnerError::Driver(error) => Self::Raised(
-                pietto_plan::_project::project_sql_plan::Raised::new(error.class, &error.message),
-            ),
+            OwnerError::Driver(error) => Self::Driver {
+                module: if error.sqlstate.is_some() {
+                    "psycopg.errors"
+                } else {
+                    "psycopg"
+                },
+                sqlstate: error.sqlstate,
+                error: pietto_plan::_project::project_sql_plan::Raised::new(
+                    error.class,
+                    &error.message,
+                ),
+            },
         }
     }
 }
@@ -1831,7 +1891,7 @@ pub fn create_workspace(
     let (root, parent, name) = _canonical_root(root)?;
     let busy = _busy(busy_seconds)?;
     if !(MIN_BUDGET..=MAX_BUDGET).contains(&budget_bytes) {
-        return Err(JobError::store("WORKSPACE_BUDGET"));
+        return Err(JobError::store("WORKSPACE_BUDGET_BOUND"));
     }
     if version(format).is_none() {
         return Err(JobError::store("WORKSPACE_FORMAT"));

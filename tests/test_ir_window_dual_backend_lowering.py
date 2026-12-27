@@ -38,6 +38,7 @@ SOURCE_PREFIX = (
     "    category: Text | None\n"
     "    amount: Int | None\n"
     "    score: Float\n"
+    "    id_key = unique(id)\n"
 )
 
 
@@ -137,8 +138,9 @@ def test_mysql_reads_the_argument_of_an_ordered_extremum_through_coalesce(
 ) -> None:
     """MySQL takes MIN and MAX of their window's own ORDER BY key, under any name that
     a merged CTE gives it, from the edge of a ROWS frame, NULL included. COALESCE of
-    the argument alone stops that; another frame, and a window without an order key,
-    keep their SQL."""
+    the argument alone stops that. In a SELECT of more than four windows the default
+    frame stays one of RANGE, which has no such edge, and a window without an order key
+    keeps its SQL."""
     body = (
         "table shown:\n    from rows\n    select:\n"
         "        id\n        a = amount\n        b = amount\n"
@@ -146,13 +148,13 @@ def test_mysql_reads_the_argument_of_an_ordered_extremum_through_coalesce(
         "    let whole = window(partition by id)\n"
         "    let ordered = window whole(order by b desc)\n"
         "    select:\n"
-        "        least = min(a) window(order by b rows unbounded preceding)\n"
+        "        least = min(a) window(order by b, id rows unbounded preceding)\n"
         "        most = max(a) window ordered\n"
         "        framed = min(a) window ordered(rows current row)\n"
         "        keyless = max(a) window whole\n"
         "        everywhere = min(a) window()\n"
         "        present = count(a) window ordered\n"
-        "    qualify max(b) window(order by b desc rows 1 preceding) > 1\n"
+        "    qualify max(b) window(order by b desc, id rows 1 preceding) > 1\n"
     )
     for dialect, connector, argument in (
         ("postgres", "postgresql", "{}"),

@@ -2,17 +2,92 @@
 
 from __future__ import annotations
 
+from collections import Counter
 import re
+from typing import Any
 
-from _pietto_sql_emission import _need, encoded
+from _pietto_sql_emission import HIDDEN_KEYS, _need, encoded
+from _pietto_sql_emission_scalars import RELATION_READS, _holds, null_result
 from _pietto_sql_emission_state import _State
+
+
+def _absent(node, ports, *, condition=False):
+    """A value that is NULL, or a condition that cannot be true, without one JOIN side."""
+    if not node:
+        return False
+    kind = node.get("kind")
+    if kind == "value":
+        return _absent(node["value"], ports)
+    if kind in {"reference", "carry", "flat", None}:
+        return node.get("frame") is None and encoded(node["terminal"]) in ports
+    parts = node.get("operands", ())
+    if not parts:
+        return False
+    if condition and kind == "logical":
+        test = any if node["operator"] == " AND " else all
+        return test(_absent(part, ports, condition=True) for part in parts)
+    if condition and kind == "null_test":
+        return node["operator"] == "is not null" and _absent(parts[0], ports)
+    return null_result(node, [_absent(part, ports) for part in parts])
+
+
+def _after_join_filter(body):
+    """A subquery filter can stay with an inner JOIN on its carried columns."""
+    test = body.get("test") or {}
+    if (
+        body.get("kind") != "inner"
+        or "on" not in body
+        or body["on"][1]
+        or test.get("kind") != "comparison"
+        or test["operator"] != " = "
+        or not all(part["kind"] == "reference" for part in test["operands"])
+    ):
+        return False
+    for source in body["inputs"]:
+        projection = source.get("body") or {}
+        if not projection.get("projection") or "passed" not in projection:
+            continue
+        parent = projection["scan"].get("body") or {}
+        predicate = parent.get("test")
+        if predicate is None or not _holds(
+            predicate, lambda item: item["kind"] in RELATION_READS
+        ):
+            continue
+        carried = [
+            column["terminal"]
+            for column, node in zip(
+                projection["outgoing"], projection["passed"], strict=True
+            )
+            if node["kind"] == "carry"
+            or node["kind"] == "value"
+            and node["value"]["kind"] == "reference"
+        ]
+        if all(
+            part["terminal"] in carried
+            for part in test["operands"]
+            if part["alias"] == source["alias"]
+        ):
+            return True
+    return False
 
 
 class _Joins(_State):
     def every_row(self, block, body):
         """MySQL's largest LIMIT, which keeps MySQL from merging the relation, or a HAVING,
-        which does so too but takes a reader's conditions."""
-        if self.peek() == "every_row":
+        which does so too but takes a reader's conditions. PostgreSQL's OFFSET can follow the
+        subquery filter, a JOIN on its keys, groups of filtered source rows, or a HAVING
+        before a subquery tests its output."""
+        if self.peek() == "every_row" and self.family == "postgres":
+            selects = [text for _, text in self.lexical[self.body_start : self.cursor]]
+            if (
+                selects.count("SELECT ") <= 1
+                and not _after_join_filter(body)
+                and not body.get("filtered_groups")
+            ):
+                _need(body.get("having"), "no filter reads another relation")
+                body["fenced_having"] = True
+            self.take("syntax", "every_row", " OFFSET 0", block)
+        elif self.peek() == "every_row":
             self.take("syntax", "every_row", " LIMIT 18446744073709551615", block)
             body["every_row"] = "no outer JOIN needs it"
             for column in body["outgoing"]:
@@ -20,6 +95,8 @@ class _Joins(_State):
         elif self.peek() == "kept_apart":
             self.take("syntax", "kept_apart", " HAVING TRUE", block)
             body["kept_apart"] = "no LATERAL table needs it"
+            for column in body["outgoing"]:
+                column["apart"] = True
 
     def never_null(self, column):
         nullable = column["realization"]["nullable"]
@@ -50,25 +127,38 @@ class _Joins(_State):
             return self.recomputed(column) if limits else column.get("value", False)
         return self.left_out_column(column)[limits] != "null"
 
-    def extension_markers(self, kind, inputs, nulls, equalities, predicate):
+    def extension_markers(self, kind, inputs, nulls, equalities, predicate, shown):
         """By each NULL-extended side whose input publishes values that MySQL computes for a
         missing row too, and that are not NULL there by themselves, or of a FULL JOIN, the
         columns that are no such computation and NULL only there. An input without one is a
-        relation that MySQL may not merge, also where Pietto's SQL can fail for one of its
+        relation that MySQL may not merge, where the JOIN shows such a value, also where Pietto's SQL can fail for one of its
         values: no guard above the JOIN could tell a missing row."""
         found = {}
         for side in nulls if self.family == "mysql" else ():
             columns = [c for c in inputs[side]["columns"] if c.get("group") is None]
+            alias = inputs[side]["alias"]
+            self.fields_valued |= {
+                (alias, c["name"]) for c in columns if self.never_none(c)
+            }
             merges = kind != "full" and inputs[side]["kind"] in {"join", "named"}
             if merges and not any(self.tells(c, limits=False) for c in columns):
                 inputs[side]["body"]["untold"] = True
+            # A let keeps the LIMIT that it had for a value that the statement leaves out.
+            if (
+                inputs[side]["kind"] == "lateral"
+                and self.columns_left_out
+                and "every_row" in inputs[side]["body"]
+                and all(
+                    c.get("value", False) or not self.never_null(c) for c in columns
+                )
+            ):
+                inputs[side]["body"]["every_row"] = None
+            seen = [c for c in columns if any(c is s for s in shown)]
             # No filter of a let with a capture counts above its JOIN.
             raises = inputs[side]["kind"] != "lateral" and any(
-                self.raises_column(c) for c in columns
+                self.raises_column(c) for c in seen
             )
-            if not raises and not any(
-                self.filled(kind, c, limits=False) for c in columns
-            ):
+            if not raises and not any(self.filled(kind, c, limits=False) for c in seen):
                 continue
             # Only a FULL JOIN keeps a row of the side that its ON does not match.
             matched = (
@@ -91,6 +181,20 @@ class _Joins(_State):
                 body["every_row"] = None
             found[side] = telling(self.recomputed)
         return found
+
+    def all_columns(self, relation):
+        """The columns of a JOIN input by their places, None for each that it leaves out."""
+        body, columns = relation["body"], relation["columns"]
+        if relation["kind"] in {"scan", "unnest"}:
+            return columns
+        if "places" in body:
+            # A stage of first tests: its columns have the names of what it reads.
+            named = {column["name"]: column for column in columns}
+            return [named.get(name) for name in body["places"]]
+        result: list[Any] = [None] * body["width"]
+        for column in columns:
+            result[self.place(column["name"])] = column
+        return result
 
     def join_relation(self, expected_kind, lateral_frame=None):
         """One JOIN input relation, its capture-free alias and pre-match columns."""
@@ -231,7 +335,7 @@ class _Joins(_State):
                 "relationship equality subject kind",
             )
             start = open_token["start"]
-            pair, token, zeros = self.compared_pair(
+            pair, token, zeros, collated = self.compared_pair(
                 match,
                 "equality_operator",
                 lambda _: self.equality_side(
@@ -240,6 +344,9 @@ class _Joins(_State):
             )
             (left, right), casts = zip(*pair, strict=True)
             _need(token == " = ", "a relationship equality")
+            self.text_equality(
+                [side["read"]["realization"] for side in (left, right)], collated
+            )
             closed, _ = self.take("syntax", "equality_close", ")", match)
             _need(
                 left["alias"] != right["alias"],
@@ -315,6 +422,20 @@ class _Joins(_State):
 
     def join_equality_side(self, scopes, match):
         """One equality operand: an exact pre-match port of one of the inputs."""
+        if self.peek() == "lookup_key_open":
+            side = self.hidden_key(
+                match, lambda: self.join_equality_side(scopes, match)
+            )
+            _need(side["read"]["realization"]["tag"] in HIDDEN_KEYS, "a hidden key")
+            return side
+        if self.peek() == "equality_coalesce_open":
+            opened, _ = self.take("syntax", "equality_coalesce_open", "COALESCE(")
+            side = self.join_equality_side(scopes, match)
+            closed, _ = self.take("syntax", "equality_coalesce_close", ")", match)
+            span = ("equality_coalesce", match, opened["start"], closed["end"])
+            self.expected_ranges.append(span)
+            self.equality_coalesces += 1
+            return side
         scope_token, alias = self.take("identifier", "equality_scope")
         port = scope_token["subject"]
         _need(port["kind"] == "join_port", "equality operand port kind")
@@ -357,6 +478,10 @@ class _Joins(_State):
         pending = [] if predicate is None else [predicate]
         while pending:
             node = pending.pop()
+            if "shared" in node:
+                # The query has the `or` alone.
+                pending.append(node["operands"][1])
+                continue
             if node["kind"] == "logical":
                 if node["operator"] == " AND ":
                     pending.extend(node["operands"])
@@ -388,7 +513,8 @@ class _Joins(_State):
     ):
         """Prove disjointness using a left key that must be non-null on a match, or a
         left column that is never NULL where MySQL computes the key; where each key is
-        `same_value`, using a generated row that is there with each left row."""
+        `same_value`, using a generated row that is there with each left row. Gives the
+        keys that the test stands for."""
         matches = [
             side["read"]
             for item in equalities
@@ -411,13 +537,16 @@ class _Joins(_State):
         # Copy the already checked projections, bindings and condition exactly.
         # Match endpoints again because RIGHT and LEFT have different widths.
         arm = self.lexical[arm_start : self.cursor]
+        self.equality_coalesces += sum(
+            token["role"] == "equality_coalesce_open" for token, _ in arm
+        )
         self.take("syntax", "full_union", " UNION ALL ", join_ref)
         ranges = self.expected_ranges[range_start:]
         if not matches:
             join = " CROSS JOIN (SELECT 1 AS `c0`) AS `m` RIGHT JOIN "
             self.repeated_tokens(arm, ranges, right_join=join_ref, join=join)
             self.take("syntax", "full_orphan", " WHERE `m`.`c0` IS NULL", join_ref)
-            return
+            return []
         self.repeated_tokens(arm, ranges, right_join=join_ref)
         self.take("syntax", "full_orphan", " WHERE ", join_ref)
         self.take("identifier", "full_key_scope", left["alias"], join_ref)
@@ -428,7 +557,18 @@ class _Joins(_State):
             for c in left["columns"]
             if c["name"] == name and c["terminal"] == key["subject"]
         ]
-        markers = self.extension_markers("full", [left], (0,), equalities, predicate)
+        keys = [
+            c
+            for c in left["columns"]
+            if any(
+                c["name"] == m["name"] and c["terminal"] == m["terminal"]
+                for m in matches
+            )
+        ]
+        shown = read if any(c is k for c in read for k in keys) else keys
+        markers = self.extension_markers(
+            "full", [left], (0,), equalities, predicate, shown
+        )
         told = markers.get(0, [])
         _need(
             len(read) == 1
@@ -443,6 +583,7 @@ class _Joins(_State):
             "FULL orphan test must read a left equality key",
         )
         self.take("syntax", "full_key_null", " IS NULL", join_ref)
+        return shown
 
     def mixes_a_read(self, tokens):
         """Whether a column holds a field and a subquery: MySQL merges a LATERAL body
@@ -476,9 +617,10 @@ class _Joins(_State):
             )
             self.take("syntax", f"lateral_row_{role}", text, join_ref)
 
-    def join_select(self, join_ref, header, header_names):
+    def join_select(self, join_ref, header):
         """One JOIN occurrence's own generated SELECT, independently reconciled."""
         arm_start, range_start = self.cursor, len(self.expected_ranges)
+        window = self.asof_window(join_ref)
         self.take("syntax", "select", "SELECT ", join_ref)
         parsed = []
         while True:
@@ -487,11 +629,18 @@ class _Joins(_State):
                 separator, _ = self.take("syntax", "separator", ", ")
             if self.following("join_column_scope", "qualifier"):
                 match = self.lexical[self.cursor][0]["subject"]
-                _need(
-                    match["kind"] == "join_port" and len(parsed) < len(header_names),
-                    "JOIN nested input",
+                _need(match["kind"] == "join_port", "JOIN nested input")
+                # The label of the count says at which position the group is published.
+                label = next(
+                    text
+                    for token, text in self.lexical[self.cursor :]
+                    if token["role"] == "label"
                 )
-                position = int(header_names[len(parsed)][1:])
+                _need(
+                    re.fullmatch(r"c[0-9]+", label) is not None,
+                    "published JOIN column label",
+                )
+                position = int(label[1:])
                 group = self.carrier_group(
                     "join_column_scope",
                     match,
@@ -561,7 +710,9 @@ class _Joins(_State):
                 break
         self.take("syntax", "from", " FROM ", join_ref)
         left = self.join_relation("left")
-        membership, kind = None, None
+        membership, kind, orphans = None, None, []
+        if window is not None:
+            window(left)
         if self.peek() == "join_kind":
             _, token = self.take("syntax", "join_kind", subject=join_ref)
             _need(token in self.NATIVE_JOIN_KINDS, "native JOIN kind spelling")
@@ -585,9 +736,17 @@ class _Joins(_State):
                 )
                 self.null_safe_keys(predicate)
                 self.outer_on[0] = False
+                if window is not None:
+                    # The tests that the window stands for are not in the SQL.
+                    self.conditions.pop()
+                    self.expected_ranges[range_start:] = [
+                        item
+                        for item in self.expected_ranges[range_start:]
+                        if item[2] is not None
+                    ]
                 if self.peek() == "full_union":
                     _need(self.family == "mysql" and kind == "left")
-                    self.full_orphans(
+                    orphans = self.full_orphans(
                         join_ref, arm_start, range_start, left, equalities, predicate
                     )
                     kind = "full"
@@ -637,19 +796,27 @@ class _Joins(_State):
             self.take("syntax", "membership_close", closing, join_ref)
             self.condition_cte[0] = cte
         inputs = (left, right)
-        carriers = [*left["columns"], *right["columns"]]
-        nulls = () if membership is not None else self.JOIN_NULLS[kind]
-        rejected = self.join_null_rejected(kind, inputs, equalities, predicate)
-        markers = self.extension_markers(kind, inputs, nulls, equalities, predicate)
-        widths = (len(left["columns"]), len(right["columns"]))
+        sides = [self.all_columns(item) for item in inputs]
+        carriers = [*sides[0], *sides[1]]
+        # A PostgreSQL guard can hide a later condition that drops unmatched rows.
+        authored = kind
+        if self.family == "postgres" and kind in {"inner", "left", "right"}:
+            authored = self.authored_kind(join_ref, kind, parsed, len(sides[0]))
+        nulls = () if membership is not None else self.JOIN_NULLS[authored]
+        missing = () if membership is not None else self.JOIN_NULLS[kind]
+        rejected = self.join_null_rejected(authored, inputs, equalities, predicate)
+        widths = (len(sides[0]), len(sides[1]))
         logical_width = widths[0] if membership is not None else len(carriers)
         _need(bool(parsed), "nonempty published JOIN")
         positions = [int(item["label"][1:]) for item in parsed]
         _need(
             positions == sorted(set(positions))
-            and all(0 <= i < logical_width for i in positions)
-            and header_names == [item["label"] for item in parsed],
+            and all(0 <= i < logical_width for i in positions),
             "published JOIN port arity/names",
+        )
+        shown = [*(carriers[i] for i in positions), *orphans]
+        markers = self.extension_markers(
+            kind, inputs, missing, equalities, predicate, shown
         )
         base = parsed[0]["match"]["position"] - positions[0]
         _need(
@@ -669,18 +836,15 @@ class _Joins(_State):
                 == self.ref("join_port", base + descriptor["group_position"]),
                 "Unnest exact logical source slot",
             )
-        omitted = set(range(logical_width)) - set(positions)
-        _need(
-            all(carriers[i].get("group") is not None for i in omitted),
-            "only nested JOIN ports may be withheld",
-        )
         outgoing, columns = [], []
         for position, item in zip(positions, parsed, strict=True):
             side = 0 if position < widths[0] else 1
             carrier = carriers[position]
             _need(
-                not carrier.get("withheld", False), "withheld JOIN input cannot be read"
+                carrier is not None,
+                "a JOIN publishes a column that its input leaves out",
             )
+            assert carrier is not None
             if item["kind"] == "group":
                 group = carrier.get("group")
                 _need(
@@ -715,7 +879,6 @@ class _Joins(_State):
                         "proof": False,
                         "nulled": nulled,
                         "group": renamed,
-                        "withheld": False,
                     }
                 )
                 columns.append({"port": item["port"], "nulled": nulled})
@@ -727,10 +890,12 @@ class _Joins(_State):
                 "a published JOIN port must carry its own pre-match column",
             )
             telling = markers.get(side, []) if self.filled(kind, carrier) else []
+            # MySQL stores one of `lost_ctes`, which are not known yet.
+            stored = carrier.get("apart", False) and self.columns_left_out
             _need(
                 item["marker"]
                 in [(item["alias"], c["name"], c["terminal"]) for c in telling]
-                or not telling
+                or (stored or not telling)
                 and item["marker"] is None,
                 "a value on MySQL's NULL-extended side is NULL by a column that tells",
             )
@@ -766,11 +931,12 @@ class _Joins(_State):
                     "derived": (False if narrowing else carrier.get("derived"))
                     if computed
                     else None,
-                    "value": side not in nulls and carrier.get("value", False),
+                    "value": side not in missing and carrier.get("value", False),
                     "limited": carrier.get("limited", False),
                     "left_out": carrier.get("left_out"),
                     "raises": carrier.get("raises", False),
                     "never_none": side not in nulls and self.never_none(carrier),
+                    "untyped": carrier.get("untyped", False),
                 }
             )
             columns.append({"port": item["port"], "nulled": nulled})
@@ -789,22 +955,17 @@ class _Joins(_State):
         for i, carrier in enumerate(carriers[:logical_width]):
             side = 0 if i < widths[0] else 1
             port = self.ref("join_port", base + len(carriers) + i)
+            if i not in by_position:
+                # Nothing reads it, so the JOIN leaves it out.
+                _need(encoded(port) not in self.join_outputs, "a JOIN output unread")
+                continue
+            assert carrier is not None
             nulled = bool(carrier.get("nulled", False)) or side in nulls
             logical_outputs.append({"port": port, "nulled": nulled})
-            logical_outgoing.append(
-                by_position[i]
-                if i in by_position
-                else {
-                    **carrier,
-                    "name": f"c{i}",
-                    "terminal": port,
-                    "withheld": True,
-                    "nulled": nulled,
-                }
-            )
+            logical_outgoing.append(by_position[i])
         self.join_generated(
             join_ref,
-            kind,
+            authored,
             membership,
             inputs,
             equalities,
@@ -821,6 +982,7 @@ class _Joins(_State):
             "scan": {"kind": "join"},
             "header": header,
             "join": True,
+            "width": logical_width,
             "stored": True if kind == "full" else None,
             "kind": kind,
             "inputs": inputs,
@@ -830,6 +992,31 @@ class _Joins(_State):
                 if item["kind"] == "group"
             },
         }
+        if authored != kind:
+            _need(
+                self.guarded and set(missing) < set(nulls),
+                "unmatched rows removed without a guard",
+            )
+            body["omitted"] = [
+                {
+                    encoded(item["port"])
+                    for item in parsed
+                    if item["kind"] == "flat" and item["alias"] == inputs[side]["alias"]
+                }
+                for side in nulls
+                if side not in missing
+            ]
+        if self.family == "postgres" and self.guarded and window is None:
+            body["on"] = (
+                authored,
+                {
+                    encoded(pair[side]["read"]["terminal"])
+                    for pair in equalities
+                    for side in ("left", "right")
+                },
+            )
+            body["test"] = predicate
+            body["passed"] = parsed
         self.row_bodies.append(body)
         _need(
             sum(
@@ -840,6 +1027,84 @@ class _Joins(_State):
             "JOIN physical column limit",
         )
         return body
+
+    def authored_kind(self, join_ref, kind, parsed, left):
+        """How the author wrote this JOIN: `parsed` has its columns, `left` of them the first
+        input's."""
+        rules = [
+            item["rule"]
+            for item in self.document["requirements"]
+            if item["kind"] == "join" and item["subject"] == join_ref
+        ]
+        if any(
+            item["kind"] == "full_condition" and item["subject"] == join_ref
+            for item in self.document["requirements"]
+        ):
+            return "full"
+        if not self.guarded or "R08" not in rules:
+            return kind
+        nulled = [
+            item["subject"]
+            for item in self.document["requirements"]
+            if item["kind"] == "null_extension"
+        ]
+        first = any(
+            item["port"] in nulled and int(item["label"][1:]) < left for item in parsed
+        )
+        return "right" if first else "left"
+
+    def verify_postgres_guards(self):
+        """Follow a fenced HAVING and each class of omitted rows to its sole reader.
+
+        The absent side's ports hold NULL. A condition has to exclude those rows
+        even when the other side has values, including NULL, of its own.
+        """
+        if self.family != "postgres" or not self.guarded:
+            return
+        omitted = {
+            id(body): body["omitted"] for body in self.row_bodies if body.get("omitted")
+        }
+        groups = {id(body) for body in self.row_bodies if body.get("fenced_having")}
+        if not omitted and not groups:
+            return
+        reads = Counter(
+            text for token, text in self.lexical if token["role"].endswith("_reference")
+        )
+        shared = {id(body) for name, body in self.row_ctes.items() if reads[name] > 1}
+        for body in self.row_bodies:
+            for name in body.get("tested_ctes", ()):
+                projection = self.row_ctes.get(name)
+                if projection and id(projection) not in shared:
+                    groups.discard(id(projection["scan"].get("body")))
+            sources = body.get("inputs", [body["scan"]])
+            for side, source in enumerate(sources):
+                producer = id(source.get("body"))
+                if producer not in omitted:
+                    continue
+                _need(producer not in shared, "another reader of unmatched rows")
+                for ports in omitted.pop(producer):
+                    _need("passed" in body, "unmatched rows reach a result")
+                    predicate = body.get("test")
+                    if "on" in body:
+                        kind, keys = body["on"]
+                        opposite = "right" if side == 0 else "left"
+                        if kind not in {"inner", "semi", opposite}:
+                            # This JOIN keeps unmatched rows of this input.
+                            predicate = None
+                        elif keys & ports:
+                            continue
+                    if _absent(predicate, ports, condition=True):
+                        continue
+                    carried = {
+                        encoded(column["terminal"])
+                        for column, node in zip(
+                            body["outgoing"], body["passed"], strict=True
+                        )
+                        if _absent(node, ports)
+                    }
+                    omitted.setdefault(id(body), []).append(carried)
+        _need(not groups, "a fenced HAVING without a subquery reader")
+        _need(not omitted, "unmatched rows without a rejecting condition")
 
     def join_generated(
         self, join_ref, kind, membership, inputs, equalities, predicate, columns, scopes
@@ -890,10 +1155,13 @@ class _Joins(_State):
                 ("relationship_equality", item["match"], "R07", "naming", None)
             )
         if predicate is not None:
+            own = predicate
+            while "shared" in own:
+                own = own["operands"][1]
             root_ref = (
-                predicate["value"]["expression"]
-                if predicate["kind"] == "constant"
-                else predicate["expression"]
+                own["value"]["expression"]
+                if own["kind"] == "constant"
+                else own["expression"]
             )
             self.row_generated.append(
                 (

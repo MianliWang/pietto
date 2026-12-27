@@ -499,14 +499,13 @@ def test_computed_and_let_inputs_retain_completed_field_authority(
     # completed types.
     assert "computed_upstream_join" not in reported
     assert "let_upstream_join" not in reported
-    unknown = (
+    nullable = (
         "PIE-S2395",
-        "Invalid argument for def inc at position 1 (x): "
-        "expected Int, got Int of unknown nullability",
+        "Invalid argument for def inc at position 1 (x): expected Int, got Int | None",
     )
     assert reported["computed_reads"] == [
-        (*unknown, "b = inc(computed.adjusted)"),
-        (*unknown, "c = inc(derived.adjusted)"),
+        (*nullable, "b = inc(computed.adjusted)"),
+        (*nullable, "c = inc(derived.adjusted)"),
     ]
 
 
@@ -805,6 +804,11 @@ ENUM_JOINED_READS = {
     "group_key_selected": (
         ENUM_GROUPED,
         "        v = c.status\n        n = count()\n",
+        [],
+    ),
+    "group_key_computed": (
+        ENUM_GROUPED,
+        "        v = c.status if count() > 1 else None\n        n = count()\n",
         [],
     ),
     "let_selected": ("    let e = c.status\n", "        v = e\n", []),

@@ -15,7 +15,6 @@ import functools
 import json
 import math
 import operator
-import struct
 import sys
 from pathlib import Path
 
@@ -73,6 +72,7 @@ READ_BACK = (
     ("python_enable_replacements", "false"),
     ("python_scan_all_frames", "false"),
     ("temp_directory", ""),
+    ("TimeZone", "UTC"),
     ("threads", "1"),
     ("enable_external_access", "false"),
     ("lock_configuration", "true"),
@@ -125,19 +125,19 @@ C02A_SEEN = [
     # access; an empty tuple names no input (check 9).
     ["PIE-R1002", "access_type_mismatch"],
     ["PIE-R1002", "access_type_mismatch"],
-    ["PIE-R1002", "source_schema_mismatch"],
+    ["PIE-R1002", "source_relation_missing"],
 ]
 C02B_SEEN = [
     ["RequestRejected", "PIE-R1002", detail]
     for detail in (
-        "source_schema_mismatch",
-        "source_schema_mismatch",
+        "source_relation_missing",
+        "source_relation_missing",
         "isolation_not_admitted",
         "isolation_not_admitted",
         "limits_not_admitted",
         "limits_not_admitted",
-        "source_schema_mismatch",
-        "source_schema_mismatch",
+        "source_column_missing",
+        "source_relation_missing",
         "isolation_not_admitted",
         "limits_not_admitted",
     )
@@ -358,8 +358,10 @@ TEXT_7C = (
 )
 TEXT_8 = (
     "compare fields or selected outputs with literals or query parameters of"
-    " the same type, and join the tests with and, or and not, such as where"
-    " amount >= min_amount and note is not None"
+    " the same type, or numbers of any two types, and join the tests with and,"
+    " or and not, such as where amount >= min_amount and note is not None;"
+    " write a value that is no column, literal or arithmetic between an exact number"
+    " and a Float as two comparisons"
 )
 TEXT_5 = (
     "DuckDB emission admits duckdb.arrow source reads joined by inner or left"
@@ -386,7 +388,12 @@ TEXT_10 = (
     " Decimal(p, s) fields with p at most 38"
 )
 # The existing text of the representation check that joins rule 10 (code).
-TEXT_B1002 = "use the DuckDB storage and domain of the field's logical type"
+TEXT_B1002 = (
+    "Give this field in the emission contract the storage of its column and a domain "
+    "that fits the field's type, from the DuckDB column of "
+    "docs/project-package.md#emission-contract-values. `pietto contract draft --replace "
+    "NAME` writes the entry of a source again."
+)
 
 
 class Overflow(Exception):
@@ -436,15 +443,9 @@ def _truth(expr, row, values):
     return True if True in (a, b) else None if None in (a, b) else False
 
 
-def _shown(values):
-    """A value of a class equal under `==`: a Float class that holds both
-    zeros shows either member."""
-    first = values[0]
-    if isinstance(first, float) and first == 0.0:
-        signs = {struct.pack(">d", v) for v in values}
-        if len(signs) == 2:
-            return {"$any": [cases.encode(0.0), cases.encode(-0.0)]}
-    return cases.encode(first)
+def _one_zero(value):
+    """A Float key, minimum or maximum shows 0.0 for either zero."""
+    return 0.0 if isinstance(value, float) and value == 0.0 else value
 
 
 def _aggregate(item, rows):
@@ -454,20 +455,19 @@ def _aggregate(item, rows):
         n = len(rows) if field is None else sum(r[field] is not None for r in rows)
         return n, cases.encode(n)
     seen = [r[field] for r in rows if r[field] is not None]
-    if not seen:
-        return None, None
     if function == "sum":
         total = sum(seen)
         if not INT64[0] <= total <= INT64[1]:
             return OUT, None
         return total, cases.encode(total)
-    extreme = (min if function == "min" else max)(seen)
-    return extreme, _shown([v for v in seen if v == extreme])
+    if not seen:
+        return None, None
+    extreme = _one_zero((min if function == "min" else max)(seen))
+    return extreme, cases.encode(extreme)
 
 
 def _compare(keys, a, b):
-    """NULL last ascending and first descending, as the PostgreSQL emitter
-    places it; 0 for rows that tie on every key."""
+    """NULL last in both directions; 0 for rows that tie on every key."""
     for name, desc in keys:
         x, y = a[name], b[name]
         if x is OUT or y is OUT:
@@ -475,9 +475,9 @@ def _compare(keys, a, b):
         if x is None or y is None:
             order = (x is None) - (y is None)
         else:
-            order = (x > y) - (x < y)
+            order = (x < y) - (x > y) if desc else (x > y) - (x < y)
         if order:
-            return -order if desc else order
+            return order
     return 0
 
 
@@ -544,16 +544,14 @@ def _evaluated(spec, source):
         groups = {(): source}
     out = []
     for members in groups.values():
+        keys = {name: _one_zero(members[0][name]) for name in spec["group"]}
         raw, encoded = {}, []
         for label, item in spec["select"]:
             if item[0] == "agg":
                 value, shown = _aggregate(item, members)
             else:
-                # A key's arithmetic, per member: a class of both zeros may
-                # show either sign.
-                each = [_scalar(item, m, values) for m in members]
-                value = each[0]
-                shown = None if value is None else _shown(each)
+                value = _scalar(item, keys, values)
+                shown = None if value is None else cases.encode(value)
             raw[label] = value
             encoded.append(shown)
         out.append((raw, encoded))
@@ -568,7 +566,7 @@ def _schema(spec):
     for label, item in spec["select"]:
         if item[0] == "agg":
             kind = "Int" if item[1] in ("count", "sum") else KINDS[item[2]]
-            columns.append([label, ARROW[kind], item[1] != "count"])
+            columns.append([label, ARROW[kind], item[1] not in ("count", "sum")])
         else:
             optional = _optional(spec["project"], item[1])
             columns.append([label, ARROW[KINDS[item[1]]], optional])
@@ -608,8 +606,6 @@ def _rows_expected(spec, out):
     rows = [encoded for _raw, encoded in out]
     if limit is not None:
         return {"$ordered": {"classes": [rows], "limit": limit}}
-    if any(isinstance(v, dict) for row in rows for v in row):
-        return {"$bag_any": rows}
     return {"$bag": rows}
 
 
@@ -873,10 +869,8 @@ def _t2_schema(spec):
     for label, item in spec["select"]:
         if item[0] == "agg":
             function = item[1]
-            if function == "count":
+            if function in ("count", "sum"):
                 columns.append([label, "int64", False])
-            elif function == "sum":
-                columns.append([label, "int64", True])
             else:
                 columns.append([label, _arrow(kinds[item[2]][0]), True])
             continue
@@ -1204,12 +1198,17 @@ def _c25():
 
 def _forged_detail(sub):
     """C06: a NULL, a value outside its domain, or another column or type."""
-    if sub == "id:NULL":
-        return "source_null_found"
+    named = {
+        "id:NULL": "source_null_found",
+        "schema:amount missing": "source_column_missing",
+        "schema:ID": "source_column_missing",
+        "schema:second id": "source_schema_mismatch",
+    }
+    if sub in named:
+        return named[sub]
     ranged = ("NaN", "Inf", "invalid UTF-8", " characters", " NULs", " 101")
-    return (
-        f"source_{'value_out_of_range' if sub.endswith(ranged) else 'schema_mismatch'}"
-    )
+    problem = "value_out_of_range" if sub.endswith(ranged) else "column_type_mismatch"
+    return f"source_{problem}"
 
 
 def _c27():
@@ -1220,12 +1219,13 @@ def _c27():
         return {"raised": rejected("PIE-R1002", detail), **nothing}
 
     schema = refused("source_schema_mismatch")
+    missing = refused("source_relation_missing")
     limit = refused("capture_limit_exceeded")
     ranged = refused("source_value_out_of_range")
     cells = {
         f"typed:{name}": ranged
         if name.endswith((" 1000", " 9999", " the end", " its precision"))
-        else schema
+        else refused("source_column_type_mismatch")
         for name in cases.TYPED_FORGED
     }
     cells.update(
@@ -1233,9 +1233,9 @@ def _c27():
             "typed:edges": handle,
             "names:list": refused("access_type_mismatch"),
             "names:repeated": schema,
-            "names:missing": schema,
+            "names:missing": missing,
             "names:extra": schema,
-            "names:case": schema,
+            "names:case": missing,
             "names:one in a tuple": handle,
             "rows:each input at the limit": handle,
             "rows:one input beyond": limit,
@@ -1465,7 +1465,7 @@ def expected():
             },
         },
         "C15": {
-            sub: {"raised": rejected("PIE-R1004", "bundle_dialect_not_admitted")}
+            sub: {"bundle": ["bundle", True, True]}
             if sub.endswith("bundle")
             else {"routes": {"$excludes": "duckdb_arrow"}}
             if sub == "job_store"

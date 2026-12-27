@@ -469,7 +469,7 @@ fn test_registry_boolean_and_extra_rows_cannot_admit_source() {
             })
         }));
         let mut connection =
-            super::_connect(&request_on(&artifact, server.port)).expect("a session");
+            super::_connect(&request_on(&artifact, server.port), || false).expect("a session");
         let refused = admit_postgres_source(&mut connection, &requirement, "pietto_query", 1);
         let Err(AdmissionRaise::Raised(raised)) = refused else {
             panic!("not refused by a check: {refused:?}")

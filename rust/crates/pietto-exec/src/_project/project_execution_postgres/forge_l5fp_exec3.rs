@@ -32,7 +32,7 @@ use scripted::postgres::{Cell, Event, INT4, INT8, Reply, Rows, Server, Session, 
 const SESSION_SQL: &str = "SELECT current_user,current_setting('transaction_isolation'),current_setting('transaction_read_only'),current_setting('client_encoding'),current_setting('search_path'),pg_backend_pid()";
 const TIMEOUT_SQL: &str = "SELECT pg_catalog.set_config('statement_timeout',$1,true)";
 /// Python's `SESSION`: the options after the statement timeout on `postgres_rows`.
-const SESSION: &str = "-c client_encoding=UTF8 -c search_path=pg_catalog -c extra_float_digits=1 -c DateStyle=ISO,MDY -c timezone=UTC -c standard_conforming_strings=on";
+const SESSION: &str = "-c client_encoding=UTF8 -c search_path=pg_catalog -c extra_float_digits=1 -c timezone=UTC -c standard_conforming_strings=on";
 const SENTINEL: &str = "pietto-s10-loader-sentinel-4f1c";
 
 type Script = dyn Fn(&mut Session, &str, &[Option<String>]) -> Option<Reply> + Send + Sync;
@@ -193,7 +193,7 @@ fn test_each_statement_is_limited_to_exactly_10_seconds() {
         let (_, legacy) = bound(server.port, limits.clone(), "");
         let mut request = forge::copy_request(&legacy.request);
         request.route = "postgres_rows".to_owned();
-        let mut connection = super::_connect(&request).expect("a session");
+        let mut connection = super::_connect(&request, || false).expect("a session");
         connection.close();
         let logins = server.logins();
         assert_eq!(
@@ -203,7 +203,7 @@ fn test_each_statement_is_limited_to_exactly_10_seconds() {
 
         let (sql, mut owner) = bound(server.port, limits, "");
         owner.__enter__().expect("open");
-        owner.set_statement_timeout(seconds).expect("set");
+        (owner.set_statement_timeout(seconds, super::STATEMENT_LIMIT)).expect("set");
         let reduced = server.statements().pop().expect("a statement");
         assert_eq!(
             reduced,
@@ -391,61 +391,35 @@ fn test_cancel_wins_before_a_blocked_read_can_publish_eof_completion() {
     assert!(!server.sql().iter().any(|s| s == "COMMIT"));
 }
 
-/// tests/test_execution_api_postgres_rows.py::test_a_collected_fields_loader_text_never_leaves_the_fetch
-///
-/// The second fetch meets a value no loader reads. Python's `_payloads=SimpleNamespace(nested=)`
-/// is the owned payloads' `nested` set after the first batch. Nested: `ResultError`
-/// `EXECUTION_CARRIER`, no driver text anywhere, primary `(read, ResultError)`; flat: the
-/// driver's own exception, primary `(read, its class)`.
+/// The second fetch of a flat result meets a value no loader reads: the driver's own exception,
+/// primary `(read, its class)`. A list's is `EXECUTION_CARRIER`
+/// (`postgres_scripted::a_list_that_is_not_what_it_counts_is_refused`).
 #[test]
-fn test_a_collected_fields_loader_text_never_leaves_the_fetch() {
+fn a_flat_loader_failure_is_the_drivers() {
     if forge::rerun_clean() {
         return;
     }
-    for nested in [true, false] {
-        let server = server(Box::new(|_, sql, _| {
-            is_bound(sql).then(|| rows(vec![good(), bad()]))
-        }));
-        let (_, mut owner) = bound(server.port, one_row_batches(), "");
-        owner.__enter__().expect("open");
-        owner.__next__().expect("a batch").expect("one row").close();
-        owner._payloads.as_mut().expect("payloads").nested = nested;
-        let Err(raised) = owner.__next__() else {
-            panic!("no failure")
-        };
-        let text = format!("{raised:?}");
-        if nested {
-            let OwnerError::Raised(r) = &raised else {
-                panic!("{raised:?}")
-            };
-            assert_eq!(
-                (r.class, r.message.as_str()),
-                ("ResultError", "EXECUTION_CARRIER")
-            );
-            assert!(!text.contains(SENTINEL));
-            assert_eq!(
-                primary(&owner),
-                Some(("read".to_owned(), "ResultError".to_owned()))
-            );
-        } else {
-            let OwnerError::Driver(error) = &raised else {
-                panic!("{raised:?}")
-            };
-            assert!(error.sqlstate.is_none());
-            assert_eq!(
-                primary(&owner),
-                Some(("read".to_owned(), error.class.to_owned()))
-            );
-        }
-    }
+    let server = server(Box::new(|_, sql, _| {
+        is_bound(sql).then(|| rows(vec![good(), bad()]))
+    }));
+    let (_, mut owner) = bound(server.port, one_row_batches(), "");
+    owner.__enter__().expect("open");
+    owner.__next__().expect("a batch").expect("one row").close();
+    let Err(OwnerError::Driver(error)) = owner.__next__() else {
+        panic!("not the driver's exception")
+    };
+    assert!(error.sqlstate.is_none());
+    assert_eq!(
+        primary(&owner),
+        Some(("read".to_owned(), error.class.to_owned()))
+    );
 }
 
 /// tests/test_execution_api_postgres_rows.py::test_a_server_state_during_a_nested_fetch_keeps_its_exception
 ///
 /// The server answers the statement `57014`: the driver reads the whole reply at submission, so
 /// the server state arrives there, and it keeps its own exception (`QueryCanceled`, SQLSTATE
-/// `57014`), never `EXECUTION_CARRIER`; the fetch's own branch keeps any error with a SQLSTATE
-/// for the same reason (`_read`).
+/// `57014`), never `EXECUTION_CARRIER`.
 #[test]
 fn test_a_server_state_during_a_nested_fetch_keeps_its_exception() {
     if forge::rerun_clean() {
@@ -501,7 +475,8 @@ fn test_cancel_after_empty_fetch_before_eof_claim_never_commits() {
 /// tests/test_execution_api_postgres_rows.py::test_primary_failure_claim_blocks_a_late_deadline_during_its_cleanup
 ///
 /// The read fails, the owner claims `FAILED` and rolls back; the ROLLBACK waits on the server
-/// while the deadline fires: the deadline is late and changes nothing.
+/// while the deadline fires: the deadline is late and settles no other terminal, but the owner
+/// waits no longer for a server that keeps its answer.
 #[test]
 fn test_primary_failure_claim_blocks_a_late_deadline_during_its_cleanup() {
     if forge::rerun_clean() {
@@ -537,6 +512,7 @@ fn test_primary_failure_claim_blocks_a_late_deadline_during_its_cleanup() {
         primary(&owner),
         Some(("read".to_owned(), error.class.to_owned()))
     );
+    assert_eq!(owner.outcome().transaction, "UNKNOWN");
 }
 
 /// tests/test_execution_api_postgres_rows.py::test_locally_elapsed_deadline_claims_deadline_without_requesting_cancel
@@ -579,14 +555,15 @@ fn test_locally_elapsed_deadline_claims_deadline_without_requesting_cancel() {
 ///
 /// The session runs through a one-connection relay, so the cancel request (a new connection to
 /// the same address) is refused: the manual winner stays `CANCELLED`, nothing was sent, and the
-/// failed cancel is recorded as a cleanup failure in phase `cancel`. Python's stand-in owner was
-/// mid-statement (`_source` `EXECUTING`); here the control's source is set so.
+/// failed cancel is recorded as a cleanup failure in phase `cancel`. The statement waits for the
+/// server meanwhile.
 #[test]
 fn test_failed_driver_cancel_keeps_manual_winner_and_records_its_cleanup() {
     if forge::rerun_clean() {
         return;
     }
-    let server = server(Box::new(|_, _, _| None));
+    let (barrier, script) = gated("<bound>", || Some(rows(vec![good()])));
+    let server = server(script);
     let relay = TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = relay.local_addr().expect("address").port();
     let upstream = server.port;
@@ -604,10 +581,17 @@ fn test_failed_driver_cancel_keeps_manual_winner_and_records_its_cleanup() {
     });
     let (_, mut owner) = bound(port, ExecutionLimits::default(), "");
     owner.__enter__().expect("open");
-    owner.control.lock().source = "EXECUTING";
-    let signal = owner.control().cancel(false);
+    let control = owner.control();
+    let canceller = std::thread::spawn(move || {
+        barrier.wait();
+        let signal = control.cancel(false);
+        barrier.wait();
+        signal
+    });
+    let refused = forge::raised(owner.__next__());
+    forge::check_raised(&refused, &["ExecutionError"], "^EXECUTION_CANCELED$");
+    let signal = canceller.join().expect("canceller");
     assert!(signal.requested && !signal.sent && !signal.observed && !signal.late);
-    owner._finish(false);
     let outcome = owner.outcome();
     assert_eq!(terminal(&owner), Some("CANCELLED"));
     assert_eq!(

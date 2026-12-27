@@ -13,6 +13,7 @@ mod arrow_ffi;
 mod contract;
 mod execution;
 mod fetch;
+mod import;
 mod interop;
 #[cfg(unix)] // pietto.execution's job store imports fcntl
 mod saved;
@@ -35,7 +36,9 @@ mod _native {
 
     /// pietto.execution's execute and its result objects (lead ruling R-W9-30).
     #[pymodule_export]
-    use super::execution::{_result_batch, ResultBatch, ResultHandle, execute};
+    use super::execution::{
+        _result_batch, CompiledChecks, ResultBatch, ResultHandle, check, execute,
+    };
 
     /// pietto.interop's seven functions (api.interop, PL.138 (2)).
     #[pymodule_export]
@@ -118,20 +121,26 @@ mod _native {
     /// the shell's `shutil.get_terminal_size().columns`; argparse text follows this interpreter's
     /// `sys.version_info` (lead ruling R-W9-45). Arguments and stderr are `PyStr`s, so a lone
     /// surrogate (a file name that is not UTF-8) is kept; a JSON document that would hold one
-    /// raises `UnicodeEncodeError`, as Python's `canonical` does.
+    /// raises `UnicodeEncodeError`, as Python's `canonical` does. `request` is what `--request -`
+    /// reads.
     #[pyfunction]
+    #[pyo3(signature = (arguments, columns, request=None))]
     fn run_project_emit_sql<'py>(
         py: Python<'py>,
         arguments: Vec<Bound<'py, PyString>>,
         #[pyo3(from_py_with = terminal_width)] columns: i64,
+        request: Option<Vec<u8>>,
     ) -> PyResult<(i64, Bound<'py, PyBytes>, Bound<'py, PyAny>, bool)> {
         let info = py.version_info();
         let python = pietto_argparse::Version(info.major, info.minor, info.patch);
         let arguments = arguments.iter().map(py_str).collect::<PyResult<Vec<_>>>()?;
         let result = py.detach(move || {
             on_command_stack(move || {
-                pietto_emit::_project::project_sql_emission_cli::run_project_emit_sql_at(
-                    &arguments, columns, python,
+                pietto_emit::_project::project_sql_emission_cli::run_project_emit_sql_reading(
+                    &arguments,
+                    columns,
+                    python,
+                    &mut || request.clone(),
                 )
             })
         });
@@ -370,8 +379,12 @@ mod _native {
             "explain" => {
                 |path, format, _, mode, settings| cli::_run_explain(path, format, mode, settings)
             }
-            "emit-sql-json" => cli::_run_emit_sql_json,
-            "emit-sql" => cli::_run_emit_sql,
+            "emit-sql-json" => |path, dialect, output, mode, settings| {
+                cli::_run_emit_sql_json(path, dialect, output, mode, settings, None, "v2")
+            },
+            "emit-sql" => |path, dialect, output, mode, settings| {
+                cli::_run_emit_sql(path, dialect, output, mode, settings, None, "v2")
+            },
             _ => return Err(PyValueError::new_err(format!("unknown file seam: {seam}"))),
         };
         let check_mode = check_mode
@@ -468,17 +481,32 @@ mod _native {
             version: version.unwrap_or_else(|| cli::_FALLBACK_VERSION.to_owned()),
             python: pietto_argparse::Version(info.major, info.minor, info.patch),
             schemas: Vec::new(),
+            compared: None,
+            input: None,
         };
         let arguments = arguments.iter().map(py_str).collect::<PyResult<Vec<_>>>()?;
-        let (end, mut chunks) = py.detach(move || {
-            on_command_stack(move || match cli::run_in_shell(&arguments, shell.clone()) {
+        let (mut end, mut chunks) = py.detach(|| {
+            on_command_stack(|| match cli::run_in_shell(&arguments, shell.clone()) {
                 (ShellEnd::Contract(files), _) => {
                     shell.schemas = crate::contract::schemas(files);
-                    cli::run_in_shell(&arguments, shell)
+                    cli::run_in_shell(&arguments, shell.clone())
                 }
                 done => done,
             })
         });
+        if end == ShellEnd::Input {
+            shell.input = Some(standard_input(py)?);
+            (end, chunks) = py.detach(|| on_command_stack(|| cli::run_in_shell(&arguments, shell)));
+        } else if let ShellEnd::ImportCompare(request) = end {
+            let (compared, interrupt) = crate::fetch::interruptible(py, |interrupted| {
+                crate::import::compared(request, interrupted)
+            });
+            if let Some(error) = interrupt {
+                return Err(error);
+            }
+            shell.compared = Some(compared);
+            (end, chunks) = py.detach(|| on_command_stack(|| cli::run_in_shell(&arguments, shell)));
+        }
         let end = match end {
             ShellEnd::Exit(code) => code.into_bound_py_any(py)?,
             ShellEnd::Lsp => py.None().into_bound(py),
@@ -488,18 +516,50 @@ mod _native {
                 chunks.extend(written);
                 code.into_bound_py_any(py)?
             }
-            // The second run has every schema that the first asked for.
-            ShellEnd::Contract(_) => 2.into_bound_py_any(py)?,
+            ShellEnd::PackageUpdate(request) => {
+                let (code, written) = crate::fetch::run_update(py, request)?;
+                chunks.extend(written);
+                code.into_bound_py_any(py)?
+            }
+            // The second run has what the first asked for.
+            ShellEnd::Contract(_) | ShellEnd::ImportCompare(_) | ShellEnd::Input => {
+                2.into_bound_py_any(py)?
+            }
         };
         let chunks = chunks
             .into_iter()
-            .map(|chunk| match chunk {
-                Chunk::Text(data) => (0, PyBytes::new(py, &data), None),
-                Chunk::Bytes(data, note) => (1, PyBytes::new(py, &data), note),
-                Chunk::Stderr(data) => (2, PyBytes::new(py, &data), None),
+            .map(|chunk| {
+                Ok(match chunk {
+                    Chunk::Text(data) => (0, PyBytes::new(py, &data), None),
+                    Chunk::Bytes(data, note) => (1, PyBytes::new(py, &data), note),
+                    Chunk::Stderr(data) => (2, PyBytes::new(py, &data), None),
+                    Chunk::Lineage(json) => {
+                        let size = py.detach(|| json.byte_len())?;
+                        let bytes = PyBytes::new_with(py, size, |buffer| {
+                            py.detach(|| json.write_to(buffer))?;
+                            Ok(())
+                        })?;
+                        (1, bytes, None)
+                    }
+                })
             })
-            .collect();
+            .collect::<PyResult<_>>()?;
         Ok((end, chunks))
+    }
+
+    /// What `sys.stdin` holds, at most one byte more than a request may; None where it cannot be
+    /// read. Python reads it, so that an interrupt ends the wait.
+    fn standard_input(py: Python<'_>) -> PyResult<Option<Vec<u8>>> {
+        use pietto_emit::_project::project_sql_emission_contract::MAX_INPUT_BYTES;
+        let read = py
+            .import("sys")
+            .and_then(|sys| sys.getattr("stdin")?.getattr("buffer"))
+            .and_then(|input| input.call_method1("read", (MAX_INPUT_BYTES + 1,)))
+            .and_then(|data| data.extract::<Vec<u8>>());
+        match read {
+            Err(error) if !error.is_instance_of::<pyo3::exceptions::PyException>(py) => Err(error),
+            read => Ok(read.ok()),
+        }
     }
 
     /// One diagnostic of `parse_source`: code, severity value, message, then the location's
@@ -694,7 +754,7 @@ mod _native {
         })
     }
 
-    /// compile_query's `constants`: none, or a mapping of names to the text of their values;
+    /// The `constants` of a compile call: none, or a mapping of names to the text of their values;
     /// None for any other value.
     fn constant_values(
         constants: &Bound<'_, PyAny>,
@@ -838,22 +898,13 @@ mod _native {
         ))
     }
 
-    /// `("request", *Failure fields)`: the shell raises `RequestRejected(Failure(...))`.
+    /// `("request", Failure)`: the shell raises `RequestRejected(Failure)`.
     pub(crate) fn request_refusal<'py>(
         py: Python<'py>,
         error: &RequestRejected,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let f = &*error.failure;
-        (
-            "request",
-            &f.code,
-            &f.category,
-            &f.detail,
-            &f.phase,
-            &f.sqlstate,
-            &f.cause,
-        )
-            .into_bound_py_any(py)
+        let failure = super::execution::py_failure(py, &error.failure)?;
+        ("request", failure).into_bound_py_any(py)
     }
 
     /// `("ok", CompiledTemplate)`, or the refusal the shell raises.
@@ -885,7 +936,7 @@ mod _native {
     }
 
     /// `pietto.execution.compile_query` (route key `project.emit.bundle`): `("ok", template)`,
-    /// `("request", *failure)` or
+    /// `("request", Failure)` or
     /// `("compile", status, emission, text)`. A `str` with a lone surrogate keeps it, as the
     /// CLI's argv does.
     #[pyfunction]
@@ -899,6 +950,7 @@ mod _native {
         dialect: &Bound<'py, PyAny>,
         emission_contract: &Bound<'py, PyAny>,
         literal_policy: &Bound<'py, PyAny>,
+        rewrite_rules: &Bound<'py, PyAny>,
         constants: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let checked = project_value(project)?;
@@ -909,6 +961,7 @@ mod _native {
             value(dialect)?,
             value(emission_contract)?,
             value(literal_policy)?,
+            value(rewrite_rules)?,
         ];
         let [
             module,
@@ -917,6 +970,7 @@ mod _native {
             dialect,
             emission_contract,
             literal_policy,
+            rewrite_rules,
         ] = &named;
         let arguments = [
             ("module", module),
@@ -925,6 +979,7 @@ mod _native {
             ("dialect", dialect),
             ("emission_contract", emission_contract),
             ("literal_policy", literal_policy),
+            ("rewrite_rules", rewrite_rules),
         ];
         if let Err(refusal) = _query::_checked_arguments(&checked, &arguments) {
             return request_refusal(py, &refusal);
@@ -950,6 +1005,7 @@ mod _native {
                     dialect,
                     emission_contract,
                     literal_policy,
+                    rewrite_rules,
                     &constants,
                     &compatibility,
                 )
@@ -984,9 +1040,71 @@ mod _native {
         }
     }
 
+    /// `pietto.execution.compile_checks`: `("ok", checks)` or a refusal as [`compile_query`]'s.
+    #[pyfunction]
+    fn compile_checks<'py>(
+        py: Python<'py>,
+        project: &Bound<'py, PyAny>,
+        module: &Bound<'py, PyAny>,
+        name: &Bound<'py, PyAny>,
+        dialect: &Bound<'py, PyAny>,
+        emission_contract: &Bound<'py, PyAny>,
+        constants: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let checked = project_value(project)?;
+        let (module, name) = (value(module)?, value(name)?);
+        let (dialect, contract) = (value(dialect)?, value(emission_contract)?);
+        let given = [("module", &module), ("name", &name)];
+        let mut arguments: Vec<_> = (given.into_iter())
+            .filter(|(_, value)| **value != Value::None)
+            .collect();
+        arguments.extend([("dialect", &dialect), ("emission_contract", &contract)]);
+        if let Err(refusal) = _query::_checked_arguments(&checked, &arguments) {
+            return request_refusal(py, &refusal);
+        }
+        let Some(constants) = constant_values(constants)? else {
+            return request_refusal(py, &_query::argument_type());
+        };
+        let project = match root(project, checked)? {
+            Root::Path(project) => project,
+            Root::Unpinned => return unpinned(py, dialect.text().unwrap_or_default()),
+            Root::Raised(error) => return request_refusal(py, &request_failed(py, &error, false)),
+        };
+        let (compatibility, unsupported) = self::compatibility(py)?;
+        let frames = caller_frames(py)?;
+        let found = py.detach(|| {
+            on_command_stack(|| {
+                pietto_execution::execution::_check::compile_checks(
+                    frames,
+                    &project,
+                    &module,
+                    &name,
+                    &dialect,
+                    &contract,
+                    &constants,
+                    &compatibility,
+                )
+            })
+        });
+        match (found, unsupported) {
+            (Err(_query::CompileQueryError::CompileRejected(error)), _) => (
+                "compile",
+                &error.status,
+                PyBytes::new(py, &error.emission),
+                &error.text,
+            )
+                .into_bound_py_any(py),
+            (_, Some(raised)) => request_refusal(py, &request_failed(py, &raised, true)),
+            (Err(_query::CompileQueryError::RequestRejected(error)), None) => {
+                request_refusal(py, &error)
+            }
+            (Ok(checks), None) => ("ok", CompiledChecks(checks)).into_bound_py_any(py),
+        }
+    }
+
     /// `pietto.execution.export_bundle` of a query this extension compiled or loaded (the shell
     /// checks None and the type first): `("ok", payload, pin, producer, compatibility)` or
-    /// `("request", *failure)`.
+    /// `("request", Failure)`.
     #[pyfunction]
     fn export_bundle<'py>(
         py: Python<'py>,
@@ -1007,7 +1125,7 @@ mod _native {
     }
 
     /// `pietto.execution.load_bundle` (route key `project.emit.bundle`): `("ok", template)` or
-    /// `("request", *failure)`.
+    /// `("request", Failure)`.
     #[pyfunction]
     fn load_bundle<'py>(
         py: Python<'py>,
@@ -1103,24 +1221,43 @@ mod _native {
         Ok(codes)
     }
 
-    /// The registry of the public detail words: word to its PIE-B codes, PIE-R codes, reports
-    /// and parameter names.
+    /// The registry of the public detail words: word to its PIE-B codes, PIE-R codes, PIE-M
+    /// codes, reports and parameter names.
     #[pyfunction]
     fn _detail_words(py: Python<'_>) -> PyResult<Bound<'_, pyo3::types::PyDict>> {
         let words = pyo3::types::PyDict::new(py);
         for entry in pietto_diag::details::WORDS {
             words.set_item(
                 entry.word,
-                (entry.compile, entry.run, entry.reports, entry.params),
+                (
+                    entry.compile,
+                    entry.run,
+                    entry.import,
+                    entry.reports,
+                    entry.params,
+                ),
             )?;
         }
         Ok(words)
     }
 
+    /// A failure's `relation`, `field`, `key_fields`, `count`, `found_type`, `expected_type`,
+    /// `function` and `rule`.
+    type Place = (
+        Option<(String, String)>,
+        Option<String>,
+        Option<Vec<String>>,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+
     /// `str()` of the package's `Failure`: the code, its category and the explanation for its
     /// detail, then the context; `KeyError` for a code that is not a PIE-R code.
     #[pyfunction]
-    #[pyo3(signature = (code, category, detail=None, phase=None, sqlstate=None, cause=None))]
+    #[allow(clippy::too_many_arguments)] // the fields of `Failure`
     fn _execution_failure_text(
         code: String,
         category: String,
@@ -1128,8 +1265,32 @@ mod _native {
         phase: Option<String>,
         sqlstate: Option<String>,
         cause: Option<String>,
+        place: Place,
+        explanation: Option<String>,
     ) -> PyResult<String> {
+        use pietto_exec::_project::project_premise_verification::{
+            FailedPremise, PremiseSubject, RefusedView,
+        };
         let missing = code.clone();
+        let (relation, field, key, count, found, expected, function, rule) = place;
+        let premise = relation.map(|(namespace, name)| {
+            let subject = match (field.clone(), key) {
+                (Some(field), _) => PremiseSubject::Field(field),
+                (None, Some(key)) => PremiseSubject::Key(key),
+                (None, None) => PremiseSubject::Relation,
+            };
+            std::sync::Arc::new(FailedPremise {
+                count,
+                types: found.map(|found| (found, expected)),
+                view: function.is_some().then(|| {
+                    Box::new(RefusedView {
+                        function,
+                        explanation: None,
+                    })
+                }),
+                ..FailedPremise::new(&namespace, &name, subject)
+            })
+        });
         pietto_execution::execution::_errors::Failure {
             code,
             category,
@@ -1137,7 +1298,10 @@ mod _native {
             phase,
             sqlstate,
             cause,
-            duplicate_key: None,
+            premise,
+            column: field,
+            rule: rule.map(|rule| (rule, String::new())),
+            explanation,
         }
         .__str__()
         .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err(missing))

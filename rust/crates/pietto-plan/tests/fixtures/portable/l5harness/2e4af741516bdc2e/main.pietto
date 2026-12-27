@@ -2,6 +2,7 @@ shape Row:
     id: Int
     value: Int | None
     flag: Bool | None
+    id_key = unique(id)
 source rows: Row = postgres.table("rows")
 query result:
     from rows

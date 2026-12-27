@@ -233,7 +233,7 @@ impl ProjectDistinct {
                         && ordering
                             .items
                             .iter()
-                            .all(|item| _relation_order_source_is_rooted(&item.source, &root))
+                            .all(|item| _relation_order_source_is_rooted(item, &fields, &root))
                 }),
             "ValueError: DISTINCT ORDER requires exact authored/source roots."
         );
@@ -581,6 +581,25 @@ impl std::hash::Hash for ProjectNoJoinScalarExpression {
     }
 }
 impl ProjectNoJoinScalarExpression {
+    /// The analysis of a SELECT item that is only None, with the types of `type_unread_none`.
+    fn unread_none(&self, ast: &Ast) -> Arc<Self> {
+        let mut value_types = self.value_types.clone();
+        crate::_project::row_expression_type_facts::type_unread_none(&mut value_types);
+        Self::new(
+            ast,
+            Arc::clone(&self.owner),
+            Arc::clone(&self.input_schema),
+            Arc::clone(&self.let_scope),
+            self.expression,
+            ProjectNoJoinScalarStatus::Concrete,
+            value_types.get(&self.expression).cloned(),
+            value_types,
+            self.diagnostics.clone(),
+            self.existence_values.clone(),
+            self.predicate_expression.clone(),
+        )
+    }
+
     /// py: line 658
     pub fn normalized_expression(
         &self,
@@ -1110,6 +1129,8 @@ pub enum ProjectNoJoinQualifyCandidate {
             crate::_project::module_semantic_fact_preservation::ProjectModuleWindowOutputFact,
         >,
     ),
+    /// A computed SELECT output, which has no value before the projection.
+    SelectItem(Id<pietto_ast::ast_nodes::SelectItem>),
 }
 
 /// py: `_project/project_final_outputs.py:997`
@@ -1158,12 +1179,12 @@ impl ProjectNoJoinQualifyReferenceResolution {
                 == _no_join_qualify_candidates(ast, &owner, &scope, &selected_windows, &expression),
             "ValueError: No-JOIN QUALIFY candidates must be complete and ordered."
         );
-        let status = match candidates.len() {
-            0 => Status::Absent,
-            1 => Status::Concrete,
-            _ => Status::Ambiguous,
+        let (status, target) = match &candidates[..] {
+            [] => (Status::Absent, None),
+            [ProjectNoJoinQualifyCandidate::SelectItem(_)] => (Status::Blocked, None),
+            [only] => (Status::Concrete, Some(only.clone())),
+            _ => (Status::Ambiguous, None),
         };
-        let target = (candidates.len() == 1).then(|| candidates[0].clone());
         Arc::new(Self {
             owner,
             scope,
@@ -1523,79 +1544,6 @@ impl Ord for ProjectRelationOrderDirection {
     }
 }
 
-/// One operation on a single field. The type checker, plan and target still
-/// have to establish its identity, Int type and overflow behavior.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ProjectIntKey {
-    Negate,
-    Binary(&'static str, i64),
-}
-impl ProjectIntKey {
-    #[must_use]
-    pub fn parse(ast: &Ast, expr: Expr) -> Option<(Self, Expr)> {
-        let (operation, read) = match expr {
-            Expr::UnaryExpr(u) if ast.get(u).operator == "-" => {
-                Some((Self::Negate, ast.get(u).operand))
-            }
-            Expr::BinaryExpr(b) => {
-                let node = ast.get(b);
-                let operator = match node.operator.as_str() {
-                    "+" => "+",
-                    "-" => "-",
-                    "*" => "*",
-                    _ => return None,
-                };
-                let Expr::LiteralExpr(literal) = node.right else {
-                    return None;
-                };
-                let LiteralValue::Int(n) = &ast.get(literal).value else {
-                    return None;
-                };
-                Some((
-                    Self::Binary(operator, n.decimal_unlimited().parse().ok()?),
-                    node.left,
-                ))
-            }
-            _ => None,
-        }?;
-        matches!(read, Expr::NameExpr(_) | Expr::DottedNameExpr(_)).then_some((operation, read))
-    }
-
-    /// A field `+`, `-` or `*` a header parameter, which an ORDER key reads through its output only.
-    fn reads_parameter(ast: &Ast, expression: Expr) -> bool {
-        let Expr::BinaryExpr(id) = expression else {
-            return false;
-        };
-        let node = ast.get(id);
-        matches!(node.operator.as_str(), "+" | "-" | "*")
-            && matches!(node.left, Expr::NameExpr(_) | Expr::DottedNameExpr(_))
-            && matches!(node.right, Expr::ParameterRefExpr(_))
-    }
-
-    /// A whole ORDER key can name one already checked output. This never
-    /// resolves a reference inside another expression through a SELECT name.
-    #[must_use]
-    pub fn projected_type(
-        ast: &Ast,
-        selection: &crate::_project::module_semantic_fact_preservation::ProjectModuleSelectFact,
-    ) -> Option<Arc<ValueType>> {
-        let expression = ast.get(selection.item).expression;
-        if selection.aggregate_result_fact.is_some()
-            || (!matches!(expression, Expr::NameExpr(_) | Expr::DottedNameExpr(_))
-                && Self::parse(ast, expression).is_none()
-                && !Self::reads_parameter(ast, expression))
-        {
-            return None;
-        }
-        let field = selection.field.as_ref()?;
-        let ty = project_row_field_to_semantic_value_type(field, field.nullability, false);
-        (ty.kind == ValueTypeKind::Known
-            && ty.resolved_type.kind == pietto_semantic::semantic::model::TypeKind::Builtin
-            && ty.resolved_type.name == "Int")
-            .then_some(ty)
-    }
-}
-
 /// py: `_project/project_final_outputs.py:1278`
 #[derive(Clone, PartialEq, Eq)]
 pub enum ProjectRelationOrderSource {
@@ -1705,7 +1653,7 @@ pub struct ProjectRelationOrderInput {
     pub expression: pietto_ast::ast_nodes::Expr,
     pub position: i64,
     pub resolution:
-        crate::py::ProjectModuleOrderReferenceFactOrProjectScalarReferenceResolutionEtc47d45b,
+        crate::py::ProjectModuleExpressionReferenceFactOrProjectScalarReferenceResolutionEtc47d45b,
     pub target: ProjectRetainedTarget,
     pub determination_target: ProjectRetainedTarget,
     pub value_type: std::sync::Arc<pietto_semantic::semantic::model::ValueType>,
@@ -1803,10 +1751,6 @@ pub enum ProjectRelationOrderingNonConcreteReason {
     GlobalOrderUnsupported,
     /// `DISTINCT_ORDER_NOT_DETERMINED`
     DistinctOrderNotDetermined,
-    /// `OUTPUT_NAME_AMBIGUOUS`
-    OutputNameAmbiguous,
-    /// `SHAPE_OPERAND`
-    ShapeOperand,
     /// `KEY_UNRESOLVED`
     KeyUnresolved,
 }
@@ -1816,8 +1760,6 @@ impl ProjectRelationOrderingNonConcreteReason {
         Self::GroupedOrderUnsupported,
         Self::GlobalOrderUnsupported,
         Self::DistinctOrderNotDetermined,
-        Self::OutputNameAmbiguous,
-        Self::ShapeOperand,
         Self::KeyUnresolved,
     ];
     pub fn value(self) -> &'static str {
@@ -1826,8 +1768,6 @@ impl ProjectRelationOrderingNonConcreteReason {
             Self::GroupedOrderUnsupported => "grouped_order_unsupported",
             Self::GlobalOrderUnsupported => "global_order_unsupported",
             Self::DistinctOrderNotDetermined => "distinct_order_not_determined",
-            Self::OutputNameAmbiguous => "output_name_ambiguous",
-            Self::ShapeOperand => "shape_operand",
             Self::KeyUnresolved => "key_unresolved",
         }
     }
@@ -1932,13 +1872,6 @@ pub enum ProjectRelationOrderingResult {
     ),
     None,
 }
-
-/// py: `_project/project_final_outputs.py:1468`
-pub const CHECKED_ORDER_REASONS: &[ProjectRelationOrderingNonConcreteReason] = &[
-    ProjectRelationOrderingNonConcreteReason::OutputNameAmbiguous,
-    ProjectRelationOrderingNonConcreteReason::ShapeOperand,
-    ProjectRelationOrderingNonConcreteReason::KeyUnresolved,
-];
 
 /// py: `_project/project_final_outputs.py:1478`
 #[derive(Debug)]
@@ -3782,6 +3715,7 @@ pub fn _current_input_properties(
     use crate::_project::project_grain::{
         ProjectGrainBasisState as State, ProjectGrainDependencyFact, ProjectGrainDomainFactor,
         ProjectGrainFactorIdentity, ProjectGroupedGrainFactorIdentity,
+        ProjectRelationGrainFactorIdentity,
     };
     use crate::_project::project_ir_relational_properties as props;
     use ProjectConcreteEffectiveOutputEntry as Entry;
@@ -4027,10 +3961,12 @@ pub fn _current_input_properties(
                 let active = vec![factor.clone()];
                 let mut factors = original.factors.clone();
                 factors.push(Arc::new(ProjectGrainDomainFactor { identity: factor }));
-                if !original.active.is_empty() {
+                let several_sets = props::has_grouping_sets(ast, &entry.owner.definition);
+                if !original.active.is_empty() && !several_sets {
                     let fact = ProjectGrainDependencyFact {
                         determinants: original.active.clone(),
                         dependents: active.clone(),
+                        relied: Relied::default(),
                     };
                     fact.__post_init__();
                     dependencies.push(Arc::new(fact));
@@ -4106,7 +4042,7 @@ pub fn _current_input_properties(
                 let (grouped_classes, keys) = props::grouped_key_classes(
                     &row_output,
                     &fields,
-                    Some(&members),
+                    (!several_sets).then_some(&members[..]),
                     &key_inputs,
                     &incoming,
                     &[
@@ -4135,6 +4071,13 @@ pub fn _current_input_properties(
         );
         (classes, keys, fds, grain)
     };
+    let grain = grain.finished(|| {
+        ProjectGrainFactorIdentity::ProjectRelationGrainFactorIdentity(
+            ProjectRelationGrainFactorIdentity::new(
+                crate::_project::project_ir::_declaration_identity(&entry.owner),
+            ),
+        )
+    });
     let grain = match &distinct {
         Some(distinct) => props::distinct_output_grain(
             &row_output,
@@ -4626,8 +4569,7 @@ pub fn _validate_relation_order_source(
             Arc::ptr_eq(&source.owner, owner)
                 && name.is_some()
                 && source.output_name.as_deref() == name
-                && ProjectIntKey::projected_type(ast, source)
-                    .is_some_and(|t| *t == *output.value_type)
+                && source.aggregate_result_fact.is_none()
         }
         Source::ProjectConcreteJoinedNamespaceExpression(source) => {
             Arc::ptr_eq(&source.namespace.binding_environment.ledger.owner, owner)
@@ -4721,6 +4663,9 @@ pub fn collect_read_ordering(
     let Some(target) = &read.target else {
         return Result::None;
     };
+    if let Some(row) = &target.completed_row {
+        return (row.ordering.clone()).map_or(Result::None, Result::ProjectRelationOrdering);
+    }
     let (Some(input_state), Some(let_scope)) = (&target.input_state, &target.let_scope_facts)
     else {
         return Result::None;
@@ -4738,7 +4683,7 @@ pub fn collect_read_ordering(
         crate::_project::project_joined_aggregation::_mode(ast, &_table_or_query(&definition)),
         &target.clause_dependencies,
         &target.window_outputs,
-        &[],
+        &existing_outputs(target),
         nested,
     );
     match &ordering {
@@ -5079,7 +5024,7 @@ pub fn _validate_completed_output_sources(
         output.ordering.as_ref().is_none_or(|ordering| ordering
             .items
             .iter()
-            .all(|item| _relation_order_source_is_rooted(&item.source, &output.root))),
+            .all(|item| _relation_order_source_is_rooted(item, &output.fields, &output.root))),
         "ValueError: Relation ORDER source must retain its exact entry root."
     );
 }
@@ -5150,10 +5095,17 @@ pub fn _completed_field_source_is_rooted(
 
 /// py: `_project/project_final_outputs.py:3421`
 pub fn _relation_order_source_is_rooted(
-    source: &crate::_project::project_final_outputs::ProjectRelationOrderSource,
+    item: &ProjectRelationOrderItem,
+    fields: &[Arc<ProjectCompletedOutputField>],
     root: &crate::_project::project_final_outputs::ProjectFinalOutputRoot,
 ) -> bool {
     use ProjectRelationOrderSource as Source;
+    let source = &item.source;
+    if let Source::ProjectModuleSelectFact(source) = source {
+        return _completed_outputs(fields).iter().any(|(fact, field)| {
+            Arc::ptr_eq(fact, source) && *_output_type(field) == *item.value_type
+        });
+    }
     match root {
         ProjectFinalOutputRoot::ProjectConcreteJoinedQualify(root) => {
             let stage = &root.window_stage;
@@ -5723,7 +5675,7 @@ pub fn _analyze_no_join_scalar_record(
             failed_calls,
         )
     };
-    let start = diagnostics.len();
+    let start = crate::_project::row_expression_type_facts::each_diagnostic_once(&mut diagnostics);
     let value_type = infer(
         &crate::_project::row_expression_type_facts::project_row_schema_to_semantic_row_schema(
             input_schema,
@@ -6257,6 +6209,8 @@ pub fn _joined_final_fields(
         "ValueError: zip() arguments differ in length"
     );
     let type_symbols = _joined_type_symbols(aggregation);
+    // DISTINCT needs a type of each column.
+    let distinct = derived!(ast, &definition, distinct_clause).is_some();
     let mut completed = Vec::new();
     let mut blocker: Option<Blocker> = None;
     let mut blocked: Vec<Arc<Diagnostic>> = Vec::new();
@@ -6269,6 +6223,8 @@ pub fn _joined_final_fields(
         let ordinal = i64::try_from(ordinal).expect("a SELECT ordinal fits i64");
         let expression = ast.get(item).expression;
         let location = _source_location(ast, expression);
+        // An output that is only None, whose value has the type of `type_unread_none`.
+        let mut untyped = false;
         let (source, row_field): (Source, Option<Arc<crate::_project::model::ProjectRowField>>) =
             if matches!(expression, Expr::WindowExpr(_)) {
                 let Some(source) = stage
@@ -6358,9 +6314,14 @@ pub fn _joined_final_fields(
                     Some(&read_types),
                 ) {
                     Analysis::ProjectNonConcreteJoinedNamespaceExpression(analysis) => {
-                        blocked.extend(analysis.diagnostics.iter().cloned());
-                        blocker.get_or_insert(Blocker::ProjectNonConcreteJoinedNamespaceExpression(analysis));
-                        continue;
+                        if let Some(none) = analysis.unread_none(ast) {
+                            untyped = true;
+                            none
+                        } else {
+                            blocked.extend(analysis.diagnostics.iter().cloned());
+                            blocker.get_or_insert(Blocker::ProjectNonConcreteJoinedNamespaceExpression(analysis));
+                            continue;
+                        }
                     }
                     Analysis::ProjectConcreteJoinedNamespaceExpression(analysis) => analysis,
                 };
@@ -6409,9 +6370,16 @@ pub fn _joined_final_fields(
                 } else {
                     Role::AggregateResult
                 };
+                let mut value_type = &source.value_type;
+                if let Some(composition) = &source.composition
+                    && value_type.kind == ValueTypeKind::Unknown
+                {
+                    untyped = true;
+                    value_type = &composition.expression_value_types[&expression];
+                }
                 let row_field = _field_from_value_type(
                     name,
-                    &source.value_type,
+                    value_type,
                     role,
                     &type_symbols,
                     if role == Role::GroupKey {
@@ -6433,6 +6401,15 @@ pub fn _joined_final_fields(
                 Some(blocker.unwrap_or_else(|| _source_blocker(&source))),
                 blocked,
             );
+        };
+        if untyped && distinct {
+            let blocker = blocker.unwrap_or_else(|| _source_blocker(&source));
+            return (None, Some(blocker), blocked);
+        }
+        let row_field = if untyped {
+            Arc::new(row_field.untyped_none())
+        } else {
+            row_field
         };
         completed.push(_completed_field(
             ast,
@@ -6724,7 +6701,7 @@ pub fn _prepare_relation_order_inputs(
     item: &std::sync::Arc<crate::_project::project_final_outputs::ProjectRelationOrderItem>,
 ) -> Vec<std::sync::Arc<crate::_project::project_final_outputs::ProjectRelationOrderInput>> {
     use crate::_project::project_scalar_namespaces::ProjectJoinedNamespaceReferenceResolution as Joined;
-    use crate::py::ProjectModuleOrderReferenceFactOrProjectScalarReferenceResolutionEtc47d45b as Resolution;
+    use crate::py::ProjectModuleExpressionReferenceFactOrProjectScalarReferenceResolutionEtc47d45b as Resolution;
     use ProjectRelationOrderSource as Source;
     use ProjectRetainedTarget as Target;
     #[cfg(feature = "forge-counters")]
@@ -6775,7 +6752,7 @@ pub fn _prepare_relation_order_inputs(
                 let expression = leaf(&reference.expression);
                 values.push((
                     expression,
-                    Resolution::ProjectModuleOrderReferenceFact(Arc::clone(&reference)),
+                    Resolution::ProjectModuleExpressionReferenceFact(Arc::clone(&reference)),
                     target,
                     determination,
                     typed(&source.value_types, expression),
@@ -6961,82 +6938,6 @@ pub fn _joined_order_output_ambiguity(
     )
 }
 
-/// py: `_project/project_final_outputs.py:4845`
-///
-/// The errors an ungrouped no-JOIN ORDER BY key has only because a field of a shape is
-/// that shape, also through a `let` name, as in a single file.
-pub fn _no_join_shape_diagnostics(
-    ast: &pietto_ast::ast_nodes::Ast,
-    definition: &crate::_project::project_final_outputs::_DerivedRelation,
-    input_schema: &std::sync::Arc<crate::_project::model::ProjectRowSchema>,
-    let_scope: &std::sync::Arc<crate::_project::let_scope_facts::ProjectRelationLetScopeFacts>,
-    key: pietto_ast::ast_nodes::Expr,
-) -> Vec<std::sync::Arc<pietto_diag::errors::Diagnostic>> {
-    let shape_lets = &let_scope.binding_value_types;
-    // A project reads a `let` name whose value is a shape as it reads the
-    // field: unknown.
-    let project_lets: IndexMap<String, Arc<ValueType>> = shape_lets
-        .iter()
-        .filter(|(_, value_type)| {
-            value_type.kind != ValueTypeKind::Known
-                || value_type.resolved_type.kind
-                    != pietto_semantic::semantic::model::TypeKind::Shape
-        })
-        .map(|(name, value_type)| (name.clone(), Arc::clone(value_type)))
-        .collect();
-    let from_clause = ast.get(*derived!(ast, definition, from_clause));
-    let qualifier = from_clause
-        .binding_name
-        .as_deref()
-        .unwrap_or(&from_clause.source_name);
-    let infer = |schema: &pietto_semantic::semantic::model::RowSchema,
-                 found: &mut Vec<Arc<Diagnostic>>,
-                 lets: &IndexMap<String, Arc<ValueType>>| {
-        // Each typing writes the values in with its own types.
-        let let_values = crate::_project::let_scope_facts::checked_let_values(
-            ast,
-            let_scope,
-            &let_scope.binding_expressions,
-        );
-        pietto_semantic::semantic::expressions::infer_row_expression(
-            ast,
-            key,
-            schema,
-            &mut IndexMap::new(),
-            found,
-            true,
-            Some(qualifier),
-            Some(lets),
-            Some(&let_values),
-            None,
-            None,
-            None,
-            None,
-            &[],
-        );
-    };
-    let mut reported = Vec::new();
-    infer(
-        &crate::_project::row_expression_type_facts::project_row_schema_to_semantic_row_schema(
-            input_schema,
-            false,
-        ),
-        &mut reported,
-        &project_lets,
-    );
-    let first = reported.clone();
-    crate::_project::row_expression_type_facts::add_shape_typed_diagnostics(
-        input_schema,
-        &mut reported,
-        0,
-        &mut |schema, found| infer(schema, found, shape_lets),
-    );
-    reported
-        .into_iter()
-        .filter(|item| !first.contains(item) && item.severity == Severity::Error)
-        .collect()
-}
-
 /// py: `_project/project_final_outputs.py:4901`
 ///
 /// The ORDER BY output-name ambiguity of a no-JOIN relation, as a single file reports it.
@@ -7071,34 +6972,6 @@ pub fn _no_join_order_output_ambiguity(
     )
 }
 
-/// py: `_project/project_final_outputs.py:4921`
-///
-/// PIE-S2102 for a key that names a SELECT output alone in a relation whose completion
-/// does not order by one yet.
-pub fn _order_output_name_diagnostic(
-    ast: &pietto_ast::ast_nodes::Ast,
-    expression: pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::NameExpr>,
-    joined: bool,
-) -> std::sync::Arc<pietto_diag::errors::Diagnostic> {
-    let relation = if joined {
-        "a project relation with JOIN inputs"
-    } else {
-        "this project relation"
-    };
-    Arc::new(Diagnostic::new(
-        "PIE-S2102",
-        Severity::Error,
-        format!(
-            "Unknown field: {}; {relation} cannot order by a SELECT output yet (compute it in \
-             an earlier query, or in a `let` block where it reads a header parameter, and order by \
-             it in a query that reads that one with `from`)",
-            ast.get(expression).name
-        ),
-        _source_location(ast, expression.into()),
-        None,
-    ))
-}
-
 /// py: `_project/project_final_outputs.py:4951`
 pub fn _joined_fallback_is_absent(
     analysis: &std::sync::Arc<
@@ -7116,10 +6989,87 @@ pub fn _joined_fallback_is_absent(
         })
 }
 
+/// A SELECT output that is a scalar value of its row, with its field.
+pub type ScalarOutput = (
+    Arc<crate::_project::module_semantic_fact_preservation::ProjectModuleSelectFact>,
+    Arc<crate::_project::model::ProjectRowField>,
+);
+
+/// The scalar outputs of a completed relation; a window result and a grouped output have
+/// their own ORDER BY sources.
+fn _completed_outputs(fields: &[Arc<ProjectCompletedOutputField>]) -> Vec<ScalarOutput> {
+    (fields.iter())
+        .filter(|output| {
+            matches!(
+                output.source,
+                ProjectCompletedOutputSource::ProjectNoJoinScalarExpression(_)
+                    | ProjectCompletedOutputSource::ProjectConcreteJoinedNamespaceExpression(_)
+            )
+        })
+        .map(|output| (Arc::clone(&output.select_fact), Arc::clone(&output.field)))
+        .collect()
+}
+
+/// The scalar outputs of a relation that its module's own facts complete.
+pub fn existing_outputs(
+    facts: &crate::_project::module_semantic_fact_preservation::ProjectModuleRelationSemanticFacts,
+) -> Vec<ScalarOutput> {
+    (facts.select_facts.iter())
+        .filter(|fact| fact.aggregate_result_fact.is_none())
+        .filter_map(|fact| Some((Arc::clone(fact), Arc::clone(fact.field.as_ref()?))))
+        .collect()
+}
+
+fn _output_type(field: &Arc<crate::_project::model::ProjectRowField>) -> Arc<ValueType> {
+    project_row_field_to_semantic_value_type(field, field.nullability, false)
+}
+
+/// The one scalar output that an ORDER BY key names alone, with its type. No other place in a
+/// key reads an output name.
+fn _named_output(
+    outputs: &[ScalarOutput],
+    name: &str,
+) -> Option<(ProjectRelationOrderSource, Arc<ValueType>)> {
+    let mut named = outputs
+        .iter()
+        .filter(|(fact, _)| fact.output_name.as_deref() == Some(name));
+    let (fact, field) = named.next()?;
+    let value_type = _output_type(field);
+    (named.next().is_none() && value_type.kind == ValueTypeKind::Known).then(|| {
+        (
+            ProjectRelationOrderSource::ProjectModuleSelectFact(Arc::clone(fact)),
+            value_type,
+        )
+    })
+}
+
+/// The refusal of an ORDER BY key that names an output that is only None.
+fn none_output_key(
+    ast: &Ast,
+    outputs: &[ScalarOutput],
+    name: Option<&str>,
+    key: Expr,
+) -> Option<Vec<Arc<Diagnostic>>> {
+    let name = name?;
+    (outputs.iter())
+        .any(|(fact, field)| fact.output_name.as_deref() == Some(name) && field.is_untyped_none())
+        .then(|| vec![constant_key(ast, key)])
+}
+
+fn constant_key(ast: &Ast, key: Expr) -> Arc<Diagnostic> {
+    pietto_semantic::semantic::expressions::_order_key_diagnostic(
+        ast,
+        key,
+        "Constant ORDER BY key: a target reads a bare constant key as a column position or \
+         rejects it",
+    )
+}
+
 /// py: `_project/project_final_outputs.py:4961`
 pub fn _joined_relation_ordering(
     ast: &mut Ast,
     result: &std::sync::Arc<crate::_project::project_joined_qualify::ProjectConcreteJoinedQualify>,
+    outputs: &[ScalarOutput],
 ) -> crate::_project::project_final_outputs::ProjectRelationOrderingResult {
     use crate::_project::project_joined_aggregation::ProjectJoinedAggregationMode as Mode;
     use crate::_project::project_scalar_namespaces::ProjectJoinedNamespaceExpressionResult as Analysis;
@@ -7153,6 +7103,10 @@ pub fn _joined_relation_ordering(
     let namespace = Arc::clone(&aggregation.input_filter.namespace);
     let items = ast.get(clause).items.clone();
     let mut ordered = Vec::new();
+    // The first key that stops the order, and each error of every key, as a single file reports
+    // them.
+    let mut stopped = None;
+    let mut found: Vec<Arc<Diagnostic>> = Vec::new();
     for (ordinal, &item) in items.iter().enumerate() {
         let expression = ast.get(item).expression;
         let (source, value_type) = if aggregation.mode == Mode::Grouped {
@@ -7162,12 +7116,12 @@ pub fn _joined_relation_ordering(
                         ast,
                         expression.raw(),
                     );
-                return refuse(
-                    ast,
+                found.push(diagnostic);
+                stopped.get_or_insert((
                     Reason::GroupedOrderUnsupported,
                     ProjectRelationOrderingBlocker::OrderItem(item),
-                    vec![diagnostic],
-                );
+                ));
+                continue;
             };
             let input_candidates = stage
                 .post_window
@@ -7194,30 +7148,41 @@ pub fn _joined_relation_ordering(
                         ast,
                         expression.raw(),
                     );
-                return refuse(
-                    ast,
+                found.push(diagnostic);
+                stopped.get_or_insert((
                     Reason::GroupedOrderUnsupported,
                     ProjectRelationOrderingBlocker::JoinedCandidates(
                         input_candidates,
                         selected_candidates,
                     ),
-                    vec![diagnostic],
-                );
+                ));
+                continue;
             }
         } else {
             if let Some(ambiguity) =
                 _joined_order_output_ambiguity(ast, &namespace, &definition, expression)
             {
-                return refuse(
-                    ast,
+                found.push(ambiguity);
+                stopped.get_or_insert((
                     Reason::ExpressionNonConcrete,
                     ProjectRelationOrderingBlocker::OrderItem(item),
-                    vec![ambiguity],
-                );
+                ));
+                continue;
             }
+            let reported = found.len();
+            pietto_semantic::semantic::expressions::_append_invalid_count_context_diagnostic(
+                ast, expression, &mut found, "order by",
+            );
             match crate::_project::project_scalar_namespaces::analyze_project_joined_namespace_expression(
                 ast, &namespace, expression, None,
             ) {
+                Analysis::ProjectConcreteJoinedNamespaceExpression(_) if found.len() > reported => {
+                    stopped.get_or_insert((
+                        Reason::ExpressionNonConcrete,
+                        ProjectRelationOrderingBlocker::OrderItem(item),
+                    ));
+                    continue;
+                }
                 Analysis::ProjectConcreteJoinedNamespaceExpression(analysis) => {
                     let value_type = Arc::clone(&analysis.value_type);
                     (ProjectRelationOrderSource::ProjectConcreteJoinedNamespaceExpression(analysis), value_type)
@@ -7230,44 +7195,32 @@ pub fn _joined_relation_ordering(
                     let selected_candidates = fallback
                         .map(|name| stage.post_window.selected_candidates(&ast.get(name).name))
                         .unwrap_or_default();
-                    if selected_candidates.len() != 1 {
-                        // Project SQL has no ordering by a SELECT output other
-                        // than a window result yet.
-                        let mut analysis = analysis;
-                        if let Some(name) = fallback
-                            && selected_candidates.is_empty()
-                            && derived!(ast, &definition, select_items).iter().any(|&selected| {
-                                crate::_project::model::_projection_output_name(ast, selected).as_deref()
-                                    == Some(ast.get(name).name.as_str())
-                            })
-                        {
-                            let replaced = crate::_project::project_scalar_namespaces::ProjectNonConcreteJoinedNamespaceExpression {
-                                namespace: Arc::clone(&analysis.namespace),
-                                expression: analysis.expression,
-                                resolutions: analysis.resolutions.clone(),
-                                reason: analysis.reason,
-                                blocking_resolutions: analysis.blocking_resolutions.clone(),
-                                kernel_value_type: analysis.kernel_value_type.clone(),
-                                value_types: analysis.value_types.clone(),
-                                diagnostics: vec![_order_output_name_diagnostic(ast, name, true)],
-                                existence_values: analysis.existence_values.clone(),
-                                predicate_expression: analysis.predicate_expression.clone(),
-                                value_type: (),
-                            };
-                            replaced.__post_init__(ast);
-                            analysis = Arc::new(replaced);
+                    let named = fallback
+                        .filter(|_| selected_candidates.is_empty())
+                        .and_then(|name| _named_output(outputs, &ast.get(name).name));
+                    if let Some(named) = named {
+                        named
+                    } else if selected_candidates.len() != 1 {
+                        let name = fallback.map(|name| ast.get(name).name.as_str());
+                        if let Some(diagnostics) = none_output_key(ast, outputs, name, expression) {
+                            found.extend(diagnostics);
+                            stopped.get_or_insert((
+                                Reason::ExpressionNonConcrete,
+                                ProjectRelationOrderingBlocker::OrderItem(item),
+                            ));
+                            continue;
                         }
-                        let diagnostics = analysis.diagnostics.clone();
-                        return refuse(
-                            ast,
+                        found.extend(analysis.diagnostics.iter().cloned());
+                        stopped.get_or_insert((
                             Reason::ExpressionNonConcrete,
                             ProjectRelationOrderingBlocker::JoinedNamespace(analysis),
-                            diagnostics,
-                        );
+                        ));
+                        continue;
+                    } else {
+                        let source = Arc::clone(&selected_candidates[0]);
+                        let value_type = Arc::clone(&source.value_type);
+                        (ProjectRelationOrderSource::ProjectSelectedWindowResultBinding(source), value_type)
                     }
-                    let source = Arc::clone(&selected_candidates[0]);
-                    let value_type = Arc::clone(&source.value_type);
-                    (ProjectRelationOrderSource::ProjectSelectedWindowResultBinding(source), value_type)
                 }
             }
         };
@@ -7282,6 +7235,9 @@ pub fn _joined_relation_ordering(
             value_type,
             source,
         ));
+    }
+    if let Some((reason, blocker)) = stopped {
+        return refuse(ast, reason, blocker, found);
     }
     let prepared = ordered
         .iter()
@@ -7704,7 +7660,7 @@ pub fn _mixed_qualify_diagnostics(
                     nullability: item.value_type.nullability,
                     definition: item.evidence.field_def,
                     elements: None,
-                    digits: Default::default(),
+                    digits: item.value_type.digits,
                 }),
             );
         }
@@ -7919,43 +7875,58 @@ pub fn _no_join_qualify_candidates(
     >],
     expression: &crate::py::NameExprOrDottedNameExpr,
 ) -> Vec<crate::_project::project_final_outputs::ProjectNoJoinQualifyCandidate> {
+    use crate::py::NameExprOrDottedNameExpr as Leaf;
     use ProjectNoJoinQualifyCandidate as Candidate;
     let definition = _derived_definition(owner);
-    let parts = match *expression {
-        crate::py::NameExprOrDottedNameExpr::NameExpr(id) => {
-            let name = &ast.get(id).name;
-            return scope
-                .bindings
-                .iter()
-                .filter(|item| item.name == *name)
-                .map(|item| Candidate::WindowInputBinding(Arc::clone(item)))
-                .chain(
-                    selected_windows
-                        .iter()
-                        .filter(|item| item.output_name.as_ref() == Some(name))
-                        .map(|item| Candidate::ProjectModuleWindowOutputFact(Arc::clone(item))),
-                )
-                .collect();
+    let inputs = |leaf: &Leaf| -> Vec<Candidate> {
+        let parts = match *leaf {
+            Leaf::NameExpr(id) => {
+                let name = &ast.get(id).name;
+                return (scope.bindings.iter())
+                    .filter(|item| item.name == *name)
+                    .map(|item| Candidate::WindowInputBinding(Arc::clone(item)))
+                    .collect();
+            }
+            Leaf::DottedNameExpr(id) => &ast.get(id).parts,
+        };
+        let from_clause = ast.get(*derived!(ast, &definition, from_clause));
+        if !scope.allows_qualified_fields
+            || parts.len() != 2
+            || parts[0]
+                != *from_clause
+                    .binding_name
+                    .as_ref()
+                    .unwrap_or(&from_clause.source_name)
+        {
+            return Vec::new();
         }
-        crate::py::NameExprOrDottedNameExpr::DottedNameExpr(id) => &ast.get(id).parts,
+        (scope.bindings.iter())
+            .filter(|item| {
+                item.name == parts[1] && item.origin == WindowInputOriginKind::UpstreamField
+            })
+            .map(|item| Candidate::WindowInputBinding(Arc::clone(item)))
+            .collect()
     };
-    let from_clause = ast.get(*derived!(ast, &definition, from_clause));
-    if !scope.allows_qualified_fields
-        || parts.len() != 2
-        || parts[0]
-            != *from_clause
-                .binding_name
-                .as_ref()
-                .unwrap_or(&from_clause.source_name)
-    {
-        return Vec::new();
-    }
-    scope
-        .bindings
-        .iter()
-        .filter(|item| item.name == parts[1] && item.origin == WindowInputOriginKind::UpstreamField)
-        .map(|item| Candidate::WindowInputBinding(Arc::clone(item)))
-        .collect()
+    let mut candidates = inputs(expression);
+    let Leaf::NameExpr(key) = *expression else {
+        return candidates;
+    };
+    let name = &ast.get(key).name;
+    candidates.extend(
+        selected_windows
+            .iter()
+            .filter(|item| item.output_name.as_ref() == Some(name))
+            .map(|item| Candidate::ProjectModuleWindowOutputFact(Arc::clone(item))),
+    );
+    crate::_project::project_joined_qualify::add_row_outputs(
+        ast,
+        &_table_or_query(&definition),
+        key,
+        inputs,
+        Candidate::SelectItem,
+        &mut candidates,
+    );
+    candidates
 }
 
 /// py: `_project/project_final_outputs.py:5495`
@@ -7966,6 +7937,9 @@ pub fn _no_join_qualify_candidate_value_type(
         ProjectNoJoinQualifyCandidate::WindowInputBinding(item) => Arc::clone(&item.value_type),
         ProjectNoJoinQualifyCandidate::ProjectModuleWindowOutputFact(item) => {
             _window_output_value_type(item)
+        }
+        ProjectNoJoinQualifyCandidate::SelectItem(_) => {
+            panic!("AssertionError: A computed output is no QUALIFY target.")
         }
     }
 }
@@ -8236,7 +8210,12 @@ pub fn _hidden_no_join_window(
                 nested_leaves.contains(&Some(_source_location(ast, leaf)))
             })
     });
-    if reads_nested {
+    let ambiguous =
+        pietto_semantic::semantic::window_analysis::ambiguous_reads(ast, scope, expression, None);
+    if !ambiguous.is_empty() {
+        diagnostics = ambiguous;
+        analysis = unsupported("window reads a name an output and an input field share");
+    } else if reads_nested {
         diagnostics = match &analysis {
             Analysis::WindowComputationUnsupported(refused) => {
                 let leaves: Vec<_> = nested_leaves.iter().cloned().collect();
@@ -8370,6 +8349,7 @@ pub fn _no_join_qualify(
             diagnostics.push(
                 crate::_project::project_joined_qualify::_qualify_reference_diagnostic(
                     ast,
+                    owner,
                     &expression,
                     resolution.status,
                 ),
@@ -8498,6 +8478,11 @@ pub fn _no_join_final_fields(
     {
         let expression = ast.get(item).expression;
         let base_field = base_schema.fields.get(name);
+        // An output that is only None, or that reads one. DISTINCT needs a type of each column.
+        let untyped = derived!(ast, &definition, distinct_clause).is_none()
+            && base_field.is_some_and(|field| {
+                field.resolved_type.kind == crate::_project::model::ProjectResolvedTypeKind::Unknown
+            });
         let (source, row_field) = match expression {
             Expr::WindowExpr(_) => {
                 let ordinal = i64::try_from(ordinal).expect("a SELECT ordinal fits i64");
@@ -8598,6 +8583,11 @@ pub fn _no_join_final_fields(
                                 )
                             }
                         };
+                        let analysis = if untyped {
+                            analysis.unread_none(ast)
+                        } else {
+                            analysis
+                        };
                         if analysis.status != ProjectNoJoinScalarStatus::Concrete {
                             let diagnostics = analysis.diagnostics.clone();
                             return (
@@ -8641,6 +8631,7 @@ pub fn _no_join_final_fields(
         let Some(row_field) = row_field.filter(|row_field| {
             crate::_project::model::SCALAR_RESOLVED_TYPE_KINDS
                 .contains(&row_field.resolved_type.kind)
+                || untyped
                 || matches!(
                     source,
                     Source::ProjectModuleCollectReadFact(_)
@@ -8681,9 +8672,8 @@ pub fn _no_join_fallback_is_absent(
 
 /// py: `_project/project_final_outputs.py:5967`
 ///
-/// What a single file reports of one ungrouped ORDER BY key before it types it: each
-/// field or function the key reads that the relation does not have (PIE-S2102,
-/// PIE-S2103), else a key written as a bare constant (PIE-S2380).
+/// What a single file reports of one ungrouped ORDER BY key: an aggregate in it, then each error
+/// of its typing, else a key written as a bare constant (PIE-S2380).
 pub fn _no_join_order_key_diagnostics(
     ast: &Ast,
     definition: &crate::_project::project_final_outputs::_DerivedRelation,
@@ -8691,16 +8681,12 @@ pub fn _no_join_order_key_diagnostics(
     let_scope: &std::sync::Arc<crate::_project::let_scope_facts::ProjectRelationLetScopeFacts>,
     key: pietto_ast::ast_nodes::Expr,
 ) -> Vec<std::sync::Arc<pietto_diag::errors::Diagnostic>> {
-    use pietto_semantic::semantic::aggregates::{child_expressions, contains_semantic_aggregate};
-    if contains_semantic_aggregate(ast, key) {
-        return Vec::new();
-    }
+    use pietto_semantic::semantic::aggregates::child_expressions;
     let mut pending = vec![key];
     while let Some(node) = pending.pop() {
         if matches!(
             node,
-            Expr::AnyExpr(_)
-                | Expr::CapturedFieldExpr(_)
+            Expr::CapturedFieldExpr(_)
                 | Expr::CollectRelationExpr(_)
                 | Expr::RelationExistsExpr(_)
                 | Expr::RelationMembershipExpr(_)
@@ -8727,6 +8713,9 @@ pub fn _no_join_order_key_diagnostics(
         }
     }
     let mut found = Vec::new();
+    pietto_semantic::semantic::expressions::_append_invalid_count_context_diagnostic(
+        ast, key, &mut found, "order by",
+    );
     let from_clause = ast.get(*derived!(ast, definition, from_clause));
     let let_values = crate::_project::let_scope_facts::checked_let_values(
         ast,
@@ -8757,15 +8746,14 @@ pub fn _no_join_order_key_diagnostics(
         None,
         &[],
     );
-    let unknown: Vec<_> = found
+    let refused: Vec<_> = found
         .into_iter()
         .filter(|diagnostic| {
             diagnostic.severity == Severity::Error
-                && (diagnostic.code == "PIE-S2103"
+                && (diagnostic.code != "PIE-S2102"
                     // Over an input row of unknown type every name may be one of its
                     // fields; a `let:` name with an error of its own reports it there.
-                    || (diagnostic.code == "PIE-S2102"
-                        && !input_schema.is_unknown
+                    || (!input_schema.is_unknown
                         && !pietto_semantic::semantic::expressions::without_near_name_hint(diagnostic)
                             .unwrap_or_else(|| diagnostic.message.clone())
                             .as_str()
@@ -8776,8 +8764,8 @@ pub fn _no_join_order_key_diagnostics(
                             })))
         })
         .collect();
-    if !unknown.is_empty() {
-        return unknown;
+    if !refused.is_empty() {
+        return refused;
     }
     // Project SQL orders by a constant that a `let` name binds as a value
     // column; a constant written as the key itself has no such port.
@@ -8792,14 +8780,7 @@ pub fn _no_join_order_key_diagnostics(
     ) {
         return Vec::new();
     }
-    vec![
-        pietto_semantic::semantic::expressions::_order_key_diagnostic(
-            ast,
-            key,
-            "Constant ORDER BY key: a target reads a bare constant key as a column position or \
-         rejects it",
-        ),
-    ]
+    vec![constant_key(ast, key)]
 }
 
 /// py: `_project/project_final_outputs.py:6050`
@@ -8818,9 +8799,7 @@ pub fn _no_join_relation_ordering(
     window_outputs: &[std::sync::Arc<
         crate::_project::module_semantic_fact_preservation::ProjectModuleWindowOutputFact,
     >],
-    projections: &[Arc<
-        crate::_project::module_semantic_fact_preservation::ProjectModuleSelectFact,
-    >],
+    outputs: &[ScalarOutput],
     nested: &[std::sync::Arc<pietto_diag::errors::Diagnostic>],
 ) -> crate::_project::project_final_outputs::ProjectRelationOrderingResult {
     use crate::_project::module_semantic_fact_preservation::{
@@ -8859,51 +8838,33 @@ pub fn _no_join_relation_ordering(
         &let_scope.binding_expressions,
     );
     if mode != Mode::Grouped {
-        // Each key's unknown names and its shape operand errors, key by key,
-        // as a single file reports them.
-        let mut unresolved = false;
+        // Each key's errors, key by key, as a single file reports them.
         let mut found: Vec<Arc<Diagnostic>> = Vec::new();
         for &item in &items {
-            let expression = ast.get(item).expression;
-            let key_unresolved = _no_join_order_key_diagnostics(
-                ast,
-                &definition,
-                input_schema,
-                let_scope,
-                expression,
-            );
-            unresolved |= !key_unresolved.is_empty();
-            found.extend(key_unresolved);
-            if !pietto_semantic::semantic::aggregates::contains_semantic_aggregate(ast, expression)
-            {
-                found.extend(_no_join_shape_diagnostics(
-                    ast,
-                    &definition,
-                    input_schema,
-                    let_scope,
-                    expression,
-                ));
+            let key = ast.get(item).expression;
+            let ambiguity =
+                _no_join_order_output_ambiguity(ast, &definition, input_schema, let_scope, key);
+            for diagnostic in ambiguity.map_or_else(
+                || _no_join_order_key_diagnostics(ast, &definition, input_schema, let_scope, key),
+                |ambiguity| vec![ambiguity],
+            ) {
+                if !found.contains(&diagnostic) {
+                    found.push(diagnostic);
+                }
             }
         }
         if !found.is_empty() {
-            let mut unique: Vec<Arc<Diagnostic>> = Vec::new();
-            for item in found {
-                if !unique.contains(&item) {
-                    unique.push(item);
-                }
-            }
             return refuse(
-                if unresolved {
-                    Reason::KeyUnresolved
-                } else {
-                    Reason::ShapeOperand
-                },
+                Reason::KeyUnresolved,
                 ProjectRelationOrderingBlocker::Clause(clause),
-                unique,
+                found,
             );
         }
     }
     let mut ordered = Vec::new();
+    // The first grouped key that names no output, and the error of each.
+    let mut stopped = None;
+    let mut unsupported = Vec::new();
     for (ordinal, &item) in items.iter().enumerate() {
         let expression = ast.get(item).expression;
         let ordinal = i64::try_from(ordinal).expect("an ORDER ordinal fits i64");
@@ -8928,16 +8889,14 @@ pub fn _no_join_relation_ordering(
                 // A collected list may be a group key, but has no order.
                 || is_nested_relation_field(facts[0].target_fields.first())
             {
-                let diagnostic =
+                unsupported.push(
                     pietto_semantic::semantic::group_by::_grouped_order_by_unsupported_diagnostic(
                         ast,
                         expression.raw(),
-                    );
-                return refuse(
-                    Reason::GroupedOrderUnsupported,
-                    ProjectRelationOrderingBlocker::ClauseDependencies(facts),
-                    with_nested_references(&[diagnostic], nested),
+                    ),
                 );
+                stopped.get_or_insert(ProjectRelationOrderingBlocker::ClauseDependencies(facts));
+                continue;
             }
             let fact = Arc::clone(&facts[0]);
             let target = fact.target_occurrences[0].clone();
@@ -8972,19 +8931,6 @@ pub fn _no_join_relation_ordering(
                 )
             }
         } else {
-            if let Some(ambiguity) = _no_join_order_output_ambiguity(
-                ast,
-                &definition,
-                input_schema,
-                let_scope,
-                expression,
-            ) {
-                return refuse(
-                    Reason::OutputNameAmbiguous,
-                    ProjectRelationOrderingBlocker::OrderItem(item),
-                    vec![ambiguity],
-                );
-            }
             if pietto_semantic::semantic::aggregates::contains_semantic_aggregate(ast, expression) {
                 let diagnostic = pietto_semantic::semantic::aggregates::invalid_context_diagnostic(
                     ast, expression, "order by",
@@ -9045,50 +8991,21 @@ pub fn _no_join_relation_ordering(
                             .collect()
                     })
                     .unwrap_or_default();
-                if let Some(name) = fallback
-                    && let_scope.bindings.is_empty()
-                    && window_outputs.is_empty()
-                    && nested.is_empty()
+                let named = fallback
+                    .filter(|_| selected.is_empty())
+                    .and_then(|name| _named_output(outputs, name));
+                if let Some(named) = named {
+                    named
+                } else if let Some(diagnostics) =
+                    none_output_key(ast, outputs, fallback, expression)
                 {
-                    let mut candidates = projections
-                        .iter()
-                        .filter(|f| f.output_name.as_deref() == Some(name));
-                    if let Some(selection) = candidates.next()
-                        && candidates.next().is_none()
-                        && let Some(ty) = ProjectIntKey::projected_type(ast, selection)
-                    {
-                        ordered.push(ProjectRelationOrderItem::new(
-                            ast,
-                            Arc::clone(owner),
-                            clause,
-                            ordinal,
-                            item,
-                            expression,
-                            _order_direction(ast, item),
-                            ty,
-                            ProjectRelationOrderSource::ProjectModuleSelectFact(selection.clone()),
-                        ));
-                        continue;
-                    }
-                }
-                if selected.len() != 1 {
-                    // Do not manufacture an input for an unresolved SELECT alias.
+                    return refuse(
+                        Reason::ExpressionNonConcrete,
+                        ProjectRelationOrderingBlocker::OrderItem(item),
+                        diagnostics,
+                    );
+                } else if selected.len() != 1 {
                     let mut analysis = analysis;
-                    if let (Some(name), Expr::NameExpr(id)) = (fallback, expression)
-                        && derived!(ast, &definition, select_items)
-                            .iter()
-                            .any(|&selected| {
-                                crate::_project::model::_projection_output_name(ast, selected)
-                                    .as_deref()
-                                    == Some(name)
-                            })
-                    {
-                        analysis = _replace_no_join_diagnostics(
-                            ast,
-                            &analysis,
-                            vec![_order_output_name_diagnostic(ast, id, false)],
-                        );
-                    }
                     if !nested.is_empty() {
                         let diagnostics = with_nested_references(&analysis.diagnostics, nested);
                         analysis = _replace_no_join_diagnostics(ast, &analysis, diagnostics);
@@ -9099,15 +9016,24 @@ pub fn _no_join_relation_ordering(
                         ProjectRelationOrderingBlocker::NoJoinScalar(analysis),
                         diagnostics,
                     );
+                } else {
+                    let source = Arc::clone(selected[0]);
+                    let value_type = _window_output_value_type(&source);
+                    (
+                        ProjectRelationOrderSource::ProjectModuleWindowOutputFact(source),
+                        value_type,
+                    )
                 }
-                let source = Arc::clone(selected[0]);
-                let value_type = _window_output_value_type(&source);
-                (
-                    ProjectRelationOrderSource::ProjectModuleWindowOutputFact(source),
-                    value_type,
-                )
             }
         };
+        if value_type.kind != ValueTypeKind::Known {
+            // A None output of a grouped query.
+            return refuse(
+                Reason::ExpressionNonConcrete,
+                ProjectRelationOrderingBlocker::OrderItem(item),
+                Vec::new(),
+            );
+        }
         ordered.push(ProjectRelationOrderItem::new(
             ast,
             Arc::clone(owner),
@@ -9119,6 +9045,13 @@ pub fn _no_join_relation_ordering(
             value_type,
             source,
         ));
+    }
+    if let Some(blocker) = stopped {
+        return refuse(
+            Reason::GroupedOrderUnsupported,
+            blocker,
+            with_nested_references(&unsupported, nested),
+        );
     }
     let prepared = ordered
         .iter()
@@ -9562,45 +9495,53 @@ pub fn _validate_distinct_order_proofs(
     }
 }
 
-/// py: `_project/project_final_outputs.py:6527`
+/// py: `_project/project_final_outputs.py:6527`. A set operation can read the one before it several
+/// times, so each domain is looked at once.
 pub fn _domain_is_global(
     ast: &Ast,
     domain: &crate::_project::project_final_outputs::ProjectPreservedRowDomainAuthority,
 ) -> bool {
-    let domain = match domain {
-        ProjectPreservedRowDomainAuthority::ProjectIRProvidedIntrinsicGrain(grain) => {
-            return grain.state == crate::_project::project_grain::ProjectGrainBasisState::Global;
-        }
-        ProjectPreservedRowDomainAuthority::ProjectCompletedRowDomain(domain) => domain,
-    };
-    match domain.kind {
-        ProjectCompletedRowDomainKind::Global => true,
-        ProjectCompletedRowDomainKind::Set => {
-            let Some(origin) = &domain.set_origin else {
-                return false;
-            };
-            if origin.factor.is_some() {
-                return false;
+    let mut pending = vec![domain];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(domain) = pending.pop() {
+        let domain = match domain {
+            ProjectPreservedRowDomainAuthority::ProjectIRProvidedIntrinsicGrain(grain) => {
+                if grain.state == crate::_project::project_grain::ProjectGrainBasisState::Global {
+                    return true;
+                }
+                continue;
             }
-            let crate::py::DefinitionOrValuesRelationDefEtcab6652::Definition(
-                pietto_ast::ast_nodes::Definition::SetRelationDef(definition),
-            ) = &origin.witness.owner.definition
-            else {
-                panic!("AssertionError: a set origin's owner is a set relation");
-            };
-            let body = ast.get(ast.get(*definition).body);
-            let domains = if body.kind == pietto_ast::ast_nodes::SetOperationKind::Intersect {
-                &origin.input_domains[..]
-            } else {
-                &origin.input_domains[..origin.input_domains.len().min(1)]
-            };
-            domains.iter().any(|item| _domain_is_global(ast, item))
+            ProjectPreservedRowDomainAuthority::ProjectCompletedRowDomain(domain) => domain,
+        };
+        if !seen.insert(std::sync::Arc::as_ptr(domain)) {
+            continue;
         }
-        _ => domain
-            .preserved
-            .as_ref()
-            .is_some_and(|item| _domain_is_global(ast, item)),
+        match domain.kind {
+            ProjectCompletedRowDomainKind::Global => return true,
+            ProjectCompletedRowDomainKind::Set => {
+                let Some(origin) = &domain.set_origin else {
+                    continue;
+                };
+                if origin.factor.is_some() {
+                    continue;
+                }
+                let crate::py::DefinitionOrValuesRelationDefEtcab6652::Definition(
+                    pietto_ast::ast_nodes::Definition::SetRelationDef(definition),
+                ) = &origin.witness.owner.definition
+                else {
+                    panic!("AssertionError: a set origin's owner is a set relation");
+                };
+                let body = ast.get(ast.get(*definition).body);
+                let read = match body.kind {
+                    pietto_ast::ast_nodes::SetOperationKind::Intersect => usize::MAX,
+                    _ => 1,
+                };
+                pending.extend(origin.input_domains.iter().take(read));
+            }
+            _ => pending.extend(&domain.preserved),
+        }
     }
+    false
 }
 
 /// py: `_project/project_final_outputs.py:6550`
@@ -9727,7 +9668,9 @@ pub fn _distinct_source_targets(
             .stage_output
             .as_ref()
             .map(|output| vec![Target::StageOutput(Arc::clone(output))]),
-        _DistinctSource::Order(Order::ProjectModuleSelectFact(_)) => None,
+        _DistinctSource::Order(Order::ProjectModuleSelectFact(source)) => {
+            Some(vec![Target::SelectItem(source.item)])
+        }
         _DistinctSource::Order(Order::ProjectModuleClauseDependencyFact(source)) => Some(
             source
                 .target_occurrences
@@ -9848,6 +9791,22 @@ pub fn _distinct_ordering(
     let mut proofs = Vec::new();
     for item in &ordering.items {
         let targets = _distinct_source_targets(ast, _DistinctSource::Order(&item.source));
+        if let ProjectRelationOrderSource::ProjectModuleSelectFact(_) = &item.source {
+            // An output that the key names is itself a value of the merged row.
+            let output = targets.unwrap_or_default();
+            let mut shown = visible.clone();
+            shown.extend(
+                (output.iter())
+                    .filter(|target| !visible.iter().any(|value| target.is(value)))
+                    .cloned(),
+            );
+            proofs.push(ProjectDistinctOrderProof::Visible(
+                Arc::clone(item),
+                shown,
+                output,
+            ));
+            continue;
+        }
         if let Some(targets) = &targets
             && targets
                 .iter()
@@ -10247,33 +10206,96 @@ pub fn _complete_set_output(
             )],
         );
     }
-    for (operand, item) in uses.iter().enumerate() {
-        for (position, (first, other)) in uses[0].fields.iter().zip(&item.fields).enumerate() {
-            if !crate::_project::project_row_equivalence::compatible_row_types(first, other) {
-                blockers.push(Blocker::Field(Arc::clone(first)));
-                blockers.push(Blocker::Field(Arc::clone(other)));
-                let shown = if operand == 0 {
-                    format!("its field is {}", set_field_type_text(first))
-                } else {
-                    format!(
-                        "operand 1 has {}, and this one {}",
-                        set_field_type_text(first),
-                        set_field_type_text(other)
+    for position in 0..widths[0] {
+        use crate::_project::project_row_equivalence::{column_type, untyped_none};
+        let column: Vec<_> = (uses.iter())
+            .map(|item| Arc::clone(&item.fields[position]))
+            .collect();
+        // `coalesce(None, None)` has no SQL of its own, unlike a `None`.
+        let computed = || {
+            (uses.iter().zip(&column)).position(|(item, field)| {
+                untyped_none(field) && {
+                    let definition = _derived_definition(&item.authority.owner);
+                    let item = derived!(ast, &definition, select_items)[position];
+                    !pietto_semantic::semantic::expressions::_is_null_literal(
+                        ast,
+                        ast.get(item).expression,
                     )
-                };
-                diagnostics.push(set_diagnostic(
-                    ast,
-                    &scope,
-                    "PIE-S2343",
-                    &format!(
-                        "Set operand {}, field {} requires exact compatible types and validated identical Decimal precision/scale; {shown}.",
-                        operand + 1,
-                        position + 1
-                    ),
-                    Some(operand),
-                ));
-            }
-        }
+                }
+            })
+        };
+        let common = column_type(&column);
+        let Some(operand) = common.as_ref().err().copied().or_else(computed) else {
+            continue;
+        };
+        let field = &column[operand];
+        let typed = (column[..operand].iter()).position(|field| !untyped_none(field));
+        let place = format!("Set operand {}, field {}", operand + 1, position + 1);
+        let name = &crate::_project::project_row_equivalence::selected_field(&field.selected).name;
+        let message = if untyped_none(field) && common.is_ok() {
+            format!(
+                "{place}: `{name}` is None in every row; write `{name} = None`, which takes its type \
+                 from the other operands"
+            )
+        } else if untyped_none(field) {
+            format!(
+                "Field {} of the set operation is None in every operand, which gives it no type; \
+                 select a typed value in one of them, such as `x if test else None`",
+                position + 1
+            )
+        } else if let Some(first) = typed.filter(|_| field.type_concrete()) {
+            blockers.push(Blocker::Field(Arc::clone(&column[first])));
+            let builtin = |place: usize| {
+                let field = crate::_project::project_row_equivalence::selected_field(
+                    &column[place].selected,
+                );
+                let kind = &field.resolved_type;
+                let builtin = kind.kind == crate::_project::model::ProjectResolvedTypeKind::Builtin;
+                builtin.then(|| (place, field.name.clone(), kind.name.clone()))
+            };
+            let way =
+                (builtin(first).zip(builtin(operand))).map(|(one, other)| conversion(one, other));
+            // Two enums of one name are told apart by their modules.
+            let named = |place: usize| {
+                let field = &column[place].selected;
+                &crate::_project::project_row_equivalence::selected_field(field)
+                    .resolved_type
+                    .name
+            };
+            let alike = named(first) == named(operand);
+            format!(
+                "{place} needs a type that goes with the others: {} in operand {}, and {} in \
+                 operand {}{}",
+                set_field_type_text(&column[first], alike),
+                first + 1,
+                set_field_type_text(field, alike),
+                operand + 1,
+                way.unwrap_or_default()
+            )
+        } else if field.reason
+            == Some(
+                crate::_project::project_row_equivalence::ProjectRowEquivalenceReason::UnknownType,
+            )
+        {
+            format!(
+                "{place}: the type of `{name}` is not known, as where it comes from a None of an \
+                 earlier query; give it a typed value there, such as `x if test else None`"
+            )
+        } else {
+            format!(
+                "{place}: {}; write its value as `Decimal(..., 18, 2)`, with the digits that it \
+                 needs",
+                set_field_type_text(field, false)
+            )
+        };
+        blockers.push(Blocker::Field(Arc::clone(field)));
+        diagnostics.push(set_diagnostic(
+            ast,
+            &scope,
+            "PIE-S2343",
+            &message,
+            Some(operand),
+        ));
     }
     if !blockers.is_empty() {
         return failed(Reason::TypeMismatch, blockers, diagnostics);
@@ -10283,20 +10305,21 @@ pub fn _complete_set_output(
     {
         for (operand, item) in uses.iter().enumerate() {
             for (position, fact) in item.fields.iter().enumerate() {
-                if let Some(reason) = fact.reason {
+                if crate::_project::project_row_equivalence::untyped_none(fact) {
+                    continue;
+                }
+                if fact.reason.is_some() {
                     blockers.push(Blocker::Field(Arc::clone(fact)));
                     diagnostics.push(set_diagnostic(
                         ast,
                         &scope,
                         "PIE-S2344",
                         &format!(
-                            "Set operand {}, field {} of type '{}' lacks required row equivalence: {}.",
+                            "Set operand {}, field {}: {}, a type that only `union all` takes: the \
+                             other set operations compare rows",
                             operand + 1,
                             position + 1,
-                            crate::_project::project_row_equivalence::selected_field(&fact.selected)
-                                .resolved_type
-                                .name,
-                            reason.value()
+                            set_field_type_text(fact, false)
                         ),
                         Some(operand),
                     ));
@@ -10592,7 +10615,7 @@ pub fn _complete_joined_output(
             diagnostics,
         ));
     };
-    let ordering = match _joined_relation_ordering(ast, &concrete) {
+    let ordering = match _joined_relation_ordering(ast, &concrete, &_completed_outputs(&fields)) {
         ProjectRelationOrderingResult::ProjectNonConcreteRelationOrdering(ordering) => {
             let diagnostics = ordering.diagnostics.clone();
             return Ok(stop(
@@ -10973,6 +10996,50 @@ pub fn _complete_no_join_output(
         &let_scope.binding_expressions,
     );
     let select_items = derived!(ast, &definition, select_items).clone();
+    // Each error of the items that hold no aggregate, but one where an error is `reported`: what
+    // stops the relation reports its own alone.
+    let item_errors = |ast: &mut Ast, reported: &[Arc<Diagnostic>]| {
+        let mut found: Vec<Arc<Diagnostic>> = Vec::new();
+        for &item in &select_items {
+            let expression = ast.get(item).expression;
+            if matches!(
+                expression,
+                Expr::WindowExpr(_) | Expr::CollectRelationExpr(_)
+            ) || pietto_semantic::semantic::aggregates::contains_semantic_aggregate(
+                ast, expression,
+            ) {
+                continue;
+            }
+            let record = crate::_project::project_relationship_predicates::select_project_predicate_expression(
+                ast,
+                &predicate_expressions,
+                &owner,
+                expression,
+            );
+            let analysis = _analyze_no_join_scalar_record(
+                ast,
+                &owner,
+                Some(completion),
+                available,
+                &input_schema,
+                &let_scope,
+                &let_values,
+                expression,
+                Some(&read_types),
+                Some(&semantic.captured_value_types),
+                record,
+            );
+            found.extend(
+                (analysis.diagnostics.iter())
+                    .filter(|error| {
+                        error.severity == Severity::Error
+                            && !(reported.iter()).any(|item| item.location == error.location)
+                    })
+                    .cloned(),
+            );
+        }
+        found
+    };
     let pretype =
         |ast: &mut Ast,
          expression: Expr,
@@ -11008,7 +11075,8 @@ pub fn _complete_no_join_output(
                 record,
             );
             if analysis.status != ProjectNoJoinScalarStatus::Concrete {
-                let diagnostics = analysis.diagnostics.clone();
+                let found = item_errors(ast, &analysis.diagnostics);
+                let diagnostics = facts::merge_in_source_order(&analysis.diagnostics, &found);
                 return Some(stop(
                     ast,
                     PROJECTION,
@@ -11021,20 +11089,31 @@ pub fn _complete_no_join_output(
             None
         };
     if mode != ProjectJoinedAggregationMode::Absent {
+        use pietto_semantic::semantic::aggregates::{
+            aggregate_composition_leaves, is_semantic_aggregate_call,
+        };
         for &item in &select_items {
-            let Expr::CallExpr(call) = ast.get(item).expression else {
+            let Some(parts) = aggregate_composition_leaves(ast, ast.get(item).expression) else {
                 continue;
             };
-            let [argument] = ast.get(call).arguments[..] else {
-                continue;
-            };
-            if let Some(stopped) = pretype(
-                ast,
-                argument,
-                Reason::AggregationNonConcrete,
-                &mut pretyped_arguments,
-            ) {
-                return stopped;
+            for leaf in parts {
+                let Expr::CallExpr(call) = leaf else {
+                    continue;
+                };
+                if !is_semantic_aggregate_call(ast, leaf) {
+                    continue;
+                }
+                let [argument] = ast.get(call).arguments[..] else {
+                    continue;
+                };
+                if let Some(stopped) = pretype(
+                    ast,
+                    argument,
+                    Reason::AggregationNonConcrete,
+                    &mut pretyped_arguments,
+                ) {
+                    return stopped;
+                }
             }
         }
     }
@@ -11043,6 +11122,10 @@ pub fn _complete_no_join_output(
     if mode == ProjectJoinedAggregationMode::Absent {
         for &item in &select_items {
             let expression = ast.get(item).expression;
+            // The window stage types a window, whose call is no scalar one.
+            if matches!(expression, Expr::WindowExpr(_)) {
+                continue;
+            }
             if let Some(stopped) = pretype(
                 ast,
                 expression,
@@ -11081,12 +11164,15 @@ pub fn _complete_no_join_output(
         )
         .expect("a direct row schema result has one exact state");
         if !nested.projection.is_empty() || base_state.status != SchemaStatus::Concrete {
+            // The schema types each item and drops why one has no type.
+            let mut diagnostics = schema_result.diagnostics.clone();
+            diagnostics.extend(item_errors(ast, &schema_result.diagnostics));
             return stop(
                 ast,
                 PROJECTION,
                 Reason::ProjectionNonConcrete,
                 Blocker::ProjectRelationRowSchemaState(Arc::clone(&base_state)),
-                &schema_result.diagnostics,
+                &diagnostics,
             );
         }
         aggregate_result_facts = Vec::new();
@@ -11105,6 +11191,7 @@ pub fn _complete_no_join_output(
             crate::_project::aggregate_grouped_clause_facts::with_single_file_grouping_diagnostics(
                 ast,
                 &built,
+                &semantic.base_row_fact.state,
                 &input_schema,
                 Some(&let_scope),
             );
@@ -11120,12 +11207,14 @@ pub fn _complete_no_join_output(
                     ProjectRelationLimitResult::ProjectNonConcreteRelationLimit(_)
                 ))
         {
+            let found = item_errors(ast, &readiness.diagnostics);
+            let diagnostics = facts::merge_in_source_order(&readiness.diagnostics, &found);
             return stop(
                 ast,
                 PROJECTION,
                 Reason::AggregationNonConcrete,
                 Blocker::ProjectAggregateGroupedClauseReadiness(readiness),
-                &[],
+                &diagnostics,
             );
         }
         aggregate_result_facts = select_items
@@ -11163,7 +11252,11 @@ pub fn _complete_no_join_output(
     }
     let named = match &semantic.named_window_namespace {
         Some(crate::py::ResolvedNamedWindowNamespaceOrNamedWindowResolutionFailure::NamedWindowResolutionFailure(failure)) => {
-            return stop(ast, WINDOWS, Reason::WindowNonConcrete, Blocker::NamedWindowResolutionFailure(Arc::clone(failure)), &[]);
+            let diagnostics = pietto_semantic::semantic::window_analysis::named_window_resolution_diagnostics(
+                ast,
+                &pietto_semantic::py::NamedWindowResolutionFailureOrNamedWindowUseResolutionFailure::NamedWindowResolutionFailure(Arc::clone(failure)),
+            );
+            return stop(ast, WINDOWS, Reason::WindowNonConcrete, Blocker::NamedWindowResolutionFailure(Arc::clone(failure)), &diagnostics);
         }
         Some(crate::py::ResolvedNamedWindowNamespaceOrNamedWindowResolutionFailure::ResolvedNamedWindowNamespace(named)) => Some(named),
         None => None,
@@ -11287,7 +11380,7 @@ pub fn _complete_no_join_output(
         mode,
         &clause_dependencies,
         &window_outputs,
-        &[],
+        &_completed_outputs(&fields),
         &nested.order,
     );
     if let ProjectRelationLimitResult::ProjectNonConcreteRelationLimit(limit) = &limit {
@@ -11296,7 +11389,7 @@ pub fn _complete_no_join_output(
         // read of a nested field included.
         let checked: &[Arc<Diagnostic>] = match &ordering {
             ProjectRelationOrderingResult::ProjectNonConcreteRelationOrdering(ordering)
-                if CHECKED_ORDER_REASONS.contains(&ordering.reason) =>
+                if ordering.reason == ProjectRelationOrderingNonConcreteReason::KeyUnresolved =>
             {
                 &ordering.diagnostics
             }
@@ -11506,11 +11599,8 @@ pub fn _promoted_scalar_producer(
     };
     if !root.window_outputs.is_empty() || qualify.kind != ProjectNoJoinQualifyKind::Absent {
         // A completed window or QUALIFY body transports its own window results:
-        // admitted only concrete, without an ORDER or LIMIT barrier, and only where
-        // an authored JOIN consumes this producer.
-        if replay.ordering.is_some()
-            || replay.limit.is_some()
-            || !qualify.concrete()
+        // admitted only concrete, and only where an authored JOIN consumes this producer.
+        if !qualify.concrete()
             || qualify.hidden_attempts.iter().any(|attempt| {
                 !matches!(
                     attempt.analysis,
@@ -11528,6 +11618,7 @@ pub fn _promoted_scalar_producer(
             matches!(
                 source,
                 Source::ProjectNoJoinScalarExpression(_)
+                    | Source::ProjectNoJoinGroupedOutput(_)
                     | Source::ProjectModuleWindowOutputFact(_)
                     | Source::ProjectModuleCollectReadFact(_)
                     | Source::ProjectModuleNestedCarryFact(_)
@@ -11552,14 +11643,12 @@ pub fn _promoted_scalar_producer(
             )
         })
     } else {
-        // A grouped or global result needs its own concrete readiness, no result
-        // barrier, and an authored JOIN that consumes this producer.
+        // A grouped or global result needs its own concrete readiness and an authored
+        // JOIN that consumes this producer.
         if root
             .aggregate_readiness
             .as_ref()
             .is_none_or(|readiness| readiness.status != ReadinessStatus::Concrete)
-            || replay.ordering.is_some()
-            || replay.limit.is_some()
             || !_joined_consumer(ast, completion, &base_entry.owner)
         {
             return None;
@@ -13072,9 +13161,10 @@ pub fn completed_set_admission_diagnostics(
 // typing (`entry.owner`, `entry.base_entry`, `entry.dependencies`). Enum
 // `==` already compares the variant's object by identity (`is`).
 /// A set operand field as PIE-S2343 names it: its name and type, a Decimal with its precision and
-/// scale or the reason it has none.
+/// scale or the reason it has none, and a declared type with its `module`.
 fn set_field_type_text(
     field: &crate::_project::project_row_equivalence::ProjectRowEquivalenceField,
+    module: bool,
 ) -> String {
     use crate::_project::project_row_equivalence::{
         ProjectRowEquivalenceReason as Reason, selected_field,
@@ -13083,7 +13173,7 @@ fn set_field_type_text(
     let kind = match (&field.decimal, field.reason) {
         (Some(decimal), _) => format!("Decimal({}, {})", decimal.precision, decimal.scale),
         (None, Some(Reason::DecimalParametersMissing)) if field.decimal_type_expr.is_none() => {
-            "a computed Decimal, whose digits a set operation does not read".to_owned()
+            "a computed Decimal of unknown digits".to_owned()
         }
         (None, Some(Reason::DecimalParametersMissing)) => {
             "a Decimal without a known precision and scale".to_owned()
@@ -13094,9 +13184,15 @@ fn set_field_type_text(
         (None, Some(Reason::UnknownType | Reason::TypeEvidenceMismatch)) => {
             "of no known type".to_owned()
         }
-        _ => row.resolved_type.name.clone(),
+        _ => {
+            let (name, symbol) = (&row.resolved_type.name, &row.resolved_type.symbol);
+            match symbol.as_ref().and_then(|symbol| symbol.path.as_str()) {
+                Some(path) if module => format!("{name} of {path}"),
+                _ => name.clone(),
+            }
+        }
     };
-    format!("`{}`, {kind}", row.name)
+    format!("`{}` is {kind}", row.name)
 }
 
 use crate::_project::module_catalog::ProjectDeclarationOccurrence;
@@ -13113,15 +13209,15 @@ use crate::_project::row_expression_type_facts::{
 };
 use crate::py::DefinitionOrValuesRelationDefEtcab6652;
 use indexmap::IndexMap;
-use pietto_ast::ast_nodes::{
-    Ast, Definition, Expr, Id, LimitClause, LiteralValue, SelectItem, WindowExpr,
-};
+use pietto_ast::ast_nodes::{Ast, Definition, Expr, Id, LimitClause, SelectItem, WindowExpr};
 use pietto_diag::errors::{Diagnostic, Severity, SourceLocation};
 use pietto_semantic::py::LiteralExprOrParameterRefExpr;
 use pietto_semantic::semantic::model::{ValueType, ValueTypeKind};
+use pietto_semantic::semantic::premises::Relied;
 use pietto_semantic::semantic::relation_limits::{
     _INVALID_LIMIT_MESSAGE, MAX_RELATION_LIMIT, resolved_limit,
 };
+use pietto_semantic::semantic::set_operations::conversion;
 use pietto_semantic::semantic::window_input_analysis::{
     WindowInputBinding, WindowInputOriginKind, WindowInputScope,
 };

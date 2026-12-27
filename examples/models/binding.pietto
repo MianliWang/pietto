@@ -1,0 +1,11 @@
+from "types.pietto" import shape Nation, shape Customer, shape Order, shape Line
+
+source nation: Nation = postgres.table("nation")
+
+source customer: Customer = postgres.table("customer")
+
+source orders: Order = postgres.table("orders")
+
+source lineitem: Line = postgres.table("lineitem")
+
+export source nation, source customer, source orders, source lineitem

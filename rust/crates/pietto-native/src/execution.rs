@@ -3,7 +3,10 @@
 //! result batches out through the Arrow C data interface, and `UnclosedHandleWarning` from a
 //! `weakref.finalize` as Python arms it. Refusals are raised as the Python package's own classes
 //! (`pietto.execution._errors`), outcomes built as its `Outcome`.
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::mpsc::{RecvTimeoutError, SendError, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::{PyMemoryError, PyRuntimeError, PyTypeError};
@@ -11,14 +14,17 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyCapsule, PyDict, PyFloat, PyInt, PyString, PyTuple};
 
 use pietto_cli_core::cli::on_command_stack;
+use pietto_exec::_project::project_check_execution::Value as Sql;
 use pietto_exec::_project::project_execution::{
-    ExecutionError as ProjectExecutionError, Origin, Pin,
+    ExecutionError as ProjectExecutionError, Origin, Pin, RowSecurity,
 };
 use pietto_exec::_project::project_execution_postgres_adbc_native::DRIVERS;
+use pietto_exec::_project::project_premise_verification::PremiseSubject;
 use pietto_execution::execution::_access::{
-    ArrowTable, CallerTable, DuckDBArrowInput, ExecutionLimits, MySQLAccess,
+    ArrowTable, CallerTable, DuckDBArrowInput, DuckDBArrowResources, ExecutionLimits, MySQLAccess,
     MySQLDeploymentPremise, PostgresAccess, PostgresDeploymentPremise, SQLiteFileInput,
 };
+use pietto_execution::execution::_check as checks;
 use pietto_execution::execution::_errors::{ExecutionError, Failure, Raised};
 use pietto_execution::execution::_handle as core;
 use pietto_execution::py::{Instance, Scalar, Value};
@@ -283,12 +289,12 @@ fn instance(py: Python<'_>, obj: &Bound<'_, PyAny>, depth: u8) -> PyResult<Optio
     } else if exact(obj, access, "PostgresDeploymentPremise")? {
         Instance::PostgresDeploymentPremise(Arc::new(PostgresDeploymentPremise {
             schemas: field("schemas")?,
-            verify_keys: field("verify_keys")?,
+            verify: field("verify")?,
         }))
     } else if exact(obj, access, "MySQLDeploymentPremise")? {
         Instance::MySQLDeploymentPremise(Arc::new(MySQLDeploymentPremise {
             schemas: field("schemas")?,
-            verify_keys: field("verify_keys")?,
+            verify: field("verify")?,
         }))
     } else if exact(obj, access, "DuckDBArrowInput")? {
         Instance::DuckDBArrowInput(Arc::new(DuckDBArrowInput {
@@ -299,6 +305,12 @@ fn instance(py: Python<'_>, obj: &Bound<'_, PyAny>, depth: u8) -> PyResult<Optio
         Instance::SQLiteFileInput(Arc::new(SQLiteFileInput {
             path: path(py, &obj.getattr("path")?)?,
         }))
+    } else if exact(obj, access, "DuckDBArrowResources")? {
+        Instance::DuckDBArrowResources(Arc::new(DuckDBArrowResources {
+            input_bytes: field("input_bytes")?,
+            memory_bytes: field("memory_bytes")?,
+            threads: field("threads")?,
+        }))
     } else if exact(obj, access, "ExecutionLimits")? {
         Instance::ExecutionLimits(Arc::new(ExecutionLimits {
             batch_rows: field("batch_rows")?,
@@ -306,6 +318,7 @@ fn instance(py: Python<'_>, obj: &Bound<'_, PyAny>, depth: u8) -> PyResult<Optio
             max_rows: field("max_rows")?,
             max_bytes: field("max_bytes")?,
             seconds: field("seconds")?,
+            second_run: field("second_run")?,
         }))
     } else {
         return Ok(None);
@@ -425,6 +438,19 @@ impl CallerTable for PyTable {
                     (name, arrow_ffi::field_type(&field))
                 })
                 .collect()
+        })
+    }
+
+    fn type_name(&self, index: usize) -> String {
+        Python::attach(|py| {
+            let schema = self.0.bind(py).getattr("schema");
+            let field = schema.and_then(|schema| schema.call_method1("field", (index,)));
+            // An extension type's `str()` is the caller's code.
+            let name = field.and_then(|field| Ok(field.getattr("type")?.str()?.to_string()));
+            name.map_or_else(
+                |_| "another type".to_owned(),
+                |name| name.chars().take(200).collect(),
+            )
         })
     }
 
@@ -572,6 +598,7 @@ pub(crate) fn raised(py: Python<'_>, error: &PyErr) -> Raised {
             .and_then(|c| c.extract().ok()),
         text: value.str().map(|s| s.to_string()).unwrap_or_default(),
         import_error: value.is_instance_of::<pyo3::exceptions::PyImportError>(),
+        column: None,
     }
 }
 
@@ -581,15 +608,33 @@ fn errors(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
 
 /// The package's `Failure`.
 pub(crate) fn py_failure<'py>(py: Python<'py>, f: &Failure) -> PyResult<Bound<'py, PyAny>> {
-    let kwargs = if let Some(key) = &f.duplicate_key {
-        let fields = PyTuple::new(py, key.fields.iter().map(|field| &field.column))?;
-        let names = PyDict::new(py);
-        names.set_item("relation", (&key.namespace, &key.name))?;
-        names.set_item("key_fields", fields)?;
-        Some(names)
-    } else {
-        None
-    };
+    let names = PyDict::new(py);
+    if let Some(premise) = &f.premise {
+        names.set_item("relation", (&premise.namespace, &premise.name))?;
+        match &premise.subject {
+            PremiseSubject::Relation => {}
+            PremiseSubject::Field(field) => names.set_item("field", field)?,
+            PremiseSubject::Key(fields) => {
+                names.set_item("key_fields", PyTuple::new(py, fields)?)?;
+            }
+        }
+        names.set_item("count", premise.count)?;
+        if let Some((found, expected)) = &premise.types {
+            names.set_item("found_type", found)?;
+            names.set_item("expected_type", expected)?;
+        }
+        names.set_item("function", premise.view.as_ref().map(|view| &view.function))?;
+    } else if let Some(column) = &f.column {
+        names.set_item("field", column)?;
+    }
+    if let Some((rule, kind)) = &f.rule {
+        names.set_item("rule", rule)?;
+        names.set_item("rule_kind", kind)?;
+    }
+    let view = f.premise.as_ref().and_then(|p| p.view.as_ref());
+    if let Some(explanation) = (f.explanation.as_ref()).or_else(|| view?.explanation.as_ref()) {
+        names.set_item("explanation", explanation)?;
+    }
     errors(py)?.getattr("Failure")?.call(
         (
             &f.code,
@@ -599,8 +644,20 @@ pub(crate) fn py_failure<'py>(py: Python<'py>, f: &Failure) -> PyResult<Bound<'p
             &f.sqlstate,
             &f.cause,
         ),
-        kwargs.as_ref(),
+        Some(&names),
     )
+}
+
+/// A tuple of the package's `RowSecurity`.
+pub(crate) fn py_row_security<'py>(
+    py: Python<'py>,
+    rows: &[RowSecurity],
+) -> PyResult<Bound<'py, PyTuple>> {
+    let class = (py.import("pietto.execution._handle")?).getattr("RowSecurity")?;
+    let rows = (rows.iter())
+        .map(|row| class.call1((&row.relation, &row.role, &row.policies_of, row.active)))
+        .collect::<PyResult<Vec<_>>>()?;
+    PyTuple::new(py, rows)
 }
 
 /// The package's `Outcome`.
@@ -624,6 +681,18 @@ fn py_outcome<'py>(py: Python<'py>, o: &core::Outcome) -> PyResult<Bound<'py, Py
         o.deadline_expired,
     )
         .into_pyobject(py)?;
+    let resources = (o.resources.as_ref())
+        .map(|r| {
+            let fields = PyDict::new(py);
+            fields.set_item("input_bytes", r.input_bytes)?;
+            fields.set_item("memory_bytes", r.memory_bytes)?;
+            fields.set_item("threads", r.threads)?;
+            let class = py
+                .import("pietto.execution._access")?
+                .getattr("DuckDBArrowResources")?;
+            class.call((), Some(&fields))
+        })
+        .transpose()?;
     let arguments = arguments.add((
         o.cancel_requested,
         o.cancel_sent,
@@ -632,6 +701,9 @@ fn py_outcome<'py>(py: Python<'py>, o: &core::Outcome) -> PyResult<Bound<'py, Py
         PyTuple::new(py, cleanup)?,
         &o.premise_compliance,
         &o.native_definition_lifetime_exclusion,
+        resources,
+        PyTuple::new(py, &o.notes)?,
+        py_row_security(py, &o.row_security)?,
     ))?;
     py.import("pietto.execution._handle")?
         .getattr("Outcome")?
@@ -742,6 +814,8 @@ pub(crate) struct ResultHandle {
     /// The handle of the running [`Holder`] thread, joined once the attempt closed (py
     /// `self._timer.join`).
     thread: Mutex<Option<Py<PyAny>>>,
+    /// Where the steps of a `postgres_rows` attempt run while their caller waits for them.
+    steps: Mutex<Option<Steps>>,
 }
 
 impl ResultHandle {
@@ -780,6 +854,8 @@ impl ResultHandle {
             }
         }
         if !armed {
+            let steps = lock(&this.steps).take();
+            py.detach(|| steps.map(Steps::end));
             // Taken out first: the join waits for a thread that takes the GIL to end. The owner
             // already waited up to 3 s for its own thread (py `self._timer.join(timeout=3)`).
             let thread = lock(&this.thread).take();
@@ -809,16 +885,127 @@ impl ResultHandle {
             .call((held,), Some(&keywords))
     }
 
-    /// A step of the attempt without the GIL, then the arming mirrored.
-    fn step<T: Send>(
+    /// A step of the attempt without the GIL, then the arming mirrored. An exception of a signal
+    /// handler that ended the step ([`Self::watched`]) leaves the call in its place.
+    fn step<T: Send + 'static>(
         slf: &Bound<'_, Self>,
-        run: impl FnOnce(&core::ResultHandle) -> Result<T, ExecutionError> + Send,
+        run: impl FnOnce(&core::ResultHandle) -> Result<T, ExecutionError> + Send + 'static,
     ) -> PyResult<T> {
         let py = slf.py();
-        let inner = slf.get().inner.clone();
-        let result = py.detach(move || run(&inner));
-        Self::sync(slf)?;
-        result.map_err(|error| py_error(py, &error))
+        let this = slf.get();
+        // No Python code before this: a signal there would skip the step, and `close` is one.
+        let (result, raised) = if this.inner._route == "postgres_rows" {
+            py.detach(move || this.watched(run))
+        } else {
+            (py.detach(move || run(&this.inner)), None)
+        };
+        let synced = Self::sync(slf);
+        let Some(error) = raised.or(synced.err()) else {
+            return result.map_err(|error| py_error(py, &error));
+        };
+        // `with` calls no `__exit__` for an exception that leaves `__enter__`, although the attempt
+        // can be open by then: a signal came as it opened, or while Python code ran in `sync`.
+        let (name, exception) = caught(py, &error);
+        py.detach(|| this.inner.__exit__(Some((&name, exception))));
+        let _ = Self::sync(slf);
+        Err(error)
+    }
+
+    /// `run` on the thread of [`Steps`], while this one runs the handlers of the signals that come,
+    /// if it is Python's main thread: a wait for the server hears of none, and with TLS not even
+    /// that one came. A handler that raises, as Ctrl-C's does, ends the attempt, and its exception is
+    /// returned beside what `run` then gives.
+    fn watched<T: Send + 'static>(
+        &self,
+        run: impl FnOnce(&core::ResultHandle) -> T + Send + 'static,
+    ) -> (T, Option<PyErr>) {
+        let (ended, step) = channel();
+        let inner = self.inner.clone();
+        let job: Job = Box::new(move || {
+            let ran = catch_unwind(AssertUnwindSafe(|| run(&inner)));
+            // The caller's reference is the last one, not this thread's.
+            drop(inner);
+            let _ = ended.send(ran);
+        });
+        let mut steps = lock(&self.steps);
+        if (steps.as_ref()).is_none_or(|steps| steps.process != std::process::id()) {
+            *steps = Steps::start();
+        }
+        // With no thread to be had the step runs here.
+        let left = match &*steps {
+            Some(steps) => steps.jobs.send(job).err().map(|SendError(job)| job),
+            None => Some(job),
+        };
+        drop(steps);
+        if let Some(job) = left {
+            job();
+        }
+        let mut raised = None;
+        let ran = loop {
+            match step.recv_timeout(SIGNALS) {
+                Ok(ran) => break ran,
+                Err(RecvTimeoutError::Disconnected) => panic!("the thread of the steps ended"),
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            // None once the interpreter ends, which waits for no daemon thread.
+            let signal = Python::try_attach(|py| {
+                let error = py.check_signals().err()?;
+                Some((caught(py, &error), error))
+            });
+            if raised.is_none()
+                && let Some(((name, exception), error)) = signal.flatten()
+            {
+                self.inner.interrupt((&name, exception));
+                raised = Some(error);
+            }
+        };
+        (ran.unwrap_or_else(|panic| resume_unwind(panic)), raised)
+    }
+}
+
+/// What an outcome says of an exception: the name of its type, and whether it is an `Exception`.
+fn caught(py: Python<'_>, error: &PyErr) -> (String, bool) {
+    let name = type_name(error.value(py)).unwrap_or_default();
+    (
+        name,
+        error.is_instance_of::<pyo3::exceptions::PyException>(py),
+    )
+}
+
+/// How often [`ResultHandle::watched`] looks for a signal.
+const SIGNALS: Duration = Duration::from_millis(50);
+
+type Job = Box<dyn FnOnce() + Send>;
+
+/// The thread of an attempt's steps, one for all: a new one for each makes the reading of many
+/// batches more than twice as slow. A fork leaves it behind, so its process is kept with it.
+struct Steps {
+    process: u32,
+    jobs: Sender<Job>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl Steps {
+    fn start() -> Option<Self> {
+        let (jobs, queue) = channel::<Job>();
+        let thread = std::thread::Builder::new()
+            .name("pietto-steps".to_owned())
+            // As much as the main thread has.
+            .stack_size(8 << 20)
+            .spawn(move || queue.into_iter().for_each(|job| job()));
+        Some(Self {
+            process: std::process::id(),
+            jobs,
+            thread: thread.ok()?,
+        })
+    }
+
+    /// Ends the thread, so that a program without an open attempt has none of Pietto's.
+    fn end(self) {
+        drop(self.jobs);
+        if self.process == std::process::id() {
+            let _ = self.thread.join();
+        }
     }
 }
 
@@ -912,7 +1099,7 @@ impl ResultHandle {
     /// Request cancellation; the sole cross-thread handle operation.
     ///
     /// It returns ``None``. Its settled requested/sent/observed facts and
-    /// terminal winner are in ``outcome``; a late request is a no-op.
+    /// terminal winner are in ``outcome``; a late request selects no other terminal.
     fn cancel(&self, py: Python<'_>) {
         let inner = self.inner.clone();
         py.detach(move || inner.cancel());
@@ -1096,6 +1283,167 @@ impl ResultBatch {
     }
 }
 
+/// `pietto.execution.CompiledChecks`: the data rules of a project, compiled for one target.
+#[pyclass(frozen, module = "pietto.execution._check")]
+pub(crate) struct CompiledChecks(pub(crate) Arc<checks::CompiledChecks>);
+
+#[pymethods]
+impl CompiledChecks {
+    /// The target that the rules were compiled for.
+    #[getter]
+    fn dialect(&self) -> &str {
+        &self.0.dialect
+    }
+
+    /// The rules in order, each `(module, name, kind)`.
+    #[getter]
+    fn rules<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        let rules = (self.0.identities.iter())
+            .map(|rule| (text(py, &rule.module)?, &rule.name, &rule.kind).into_pyobject(py))
+            .collect::<PyResult<Vec<_>>>()?;
+        PyTuple::new(py, rules)
+    }
+
+    fn __reduce_ex__(&self, _protocol: &Bound<'_, PyAny>) -> PyResult<()> {
+        let refusal = "CompiledChecks cannot be pickled or copied; compile again";
+        Err(PyTypeError::new_err(refusal))
+    }
+
+    fn __repr__(&self) -> String {
+        let count = self.0.identities.len();
+        format!(
+            "CompiledChecks(dialect='{}', rules=<{count}>)",
+            self.0.dialect
+        )
+    }
+}
+
+/// A `str` that keeps its lone surrogates.
+fn text<'py>(py: Python<'py>, text: &pyvalue::PyStr) -> PyResult<Bound<'py, PyAny>> {
+    PyBytes::new(py, text.as_surrogatepass_bytes())
+        .call_method1("decode", ("utf-8", "surrogatepass"))
+}
+
+/// A value of a sample as the Python value of its type.
+fn sampled<'py>(py: Python<'py>, value: &Sql) -> PyResult<Bound<'py, PyAny>> {
+    let datetime = || py.import("datetime");
+    match value {
+        Sql::None => Ok(py.None().into_bound(py)),
+        Sql::Bool(value) => value.into_bound_py_any(py),
+        Sql::Int(value) => (py.get_type::<PyInt>()).call1((value.decimal_unlimited(),)),
+        Sql::Float(value) => value.into_bound_py_any(py),
+        Sql::Str(value) => text(py, value),
+        Sql::Decimal(value) => {
+            let class = py.import("decimal")?.getattr("Decimal")?;
+            class.call1((value.to_sci_string(),))
+        }
+        Sql::Date(date) => {
+            let class = datetime()?.getattr("date")?;
+            class.call1((date.year, date.month, date.day))
+        }
+        Sql::Datetime(value, zone) => {
+            let date = value.date;
+            let day = (date.year, date.month, date.day);
+            let class = datetime()?.getattr("datetime")?;
+            let utc = match zone {
+                Some(_) => Some(datetime()?.getattr("timezone")?.getattr("utc")?),
+                None => None,
+            };
+            class.call1((
+                day.0,
+                day.1,
+                day.2,
+                value.hour,
+                value.minute,
+                value.second,
+                value.microsecond,
+                utc,
+            ))
+        }
+        Sql::Timedelta {
+            days,
+            seconds,
+            microseconds,
+        } => {
+            let class = datetime()?.getattr("timedelta")?;
+            class.call1((days, seconds, microseconds))
+        }
+        Sql::Uuid(value) => {
+            let fields = PyDict::new(py);
+            fields.set_item("bytes", PyBytes::new(py, &value.to_be_bytes()))?;
+            let class = py.import("uuid")?.getattr("UUID")?;
+            class.call((), Some(&fields))
+        }
+        Sql::Bytes(value) => PyBytes::new(py, value).into_bound_py_any(py),
+        // No target gives another type for a column of a source or of a rule's query.
+        other => other.repr().into_bound_py_any(py),
+    }
+}
+
+/// `pietto.execution.check` of rules that this extension compiled: `(results, route, elapsed)`,
+/// each result as the fields of `CheckResult` but its `status`, in their order. A refusal and a
+/// failed attempt are raised as the package's classes.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)] // the Python function's
+pub(crate) fn check<'py>(
+    py: Python<'py>,
+    rules: &Bound<'py, CompiledChecks>,
+    route: &Bound<'py, PyAny>,
+    access: &Bound<'py, PyAny>,
+    premise: &Bound<'py, PyAny>,
+    limits: &Bound<'py, PyAny>,
+    samples: &Bound<'py, PyAny>,
+    resources: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let rules = rules.get().0.clone();
+    let route = value(py, route, 0)?;
+    let access = value(py, access, 0)?;
+    let premise = value(py, premise, 0)?;
+    let limits = value(py, limits, 0)?;
+    let samples = value(py, samples, 0)?;
+    let resources = value(py, resources, 0)?;
+    let (supported, unsupported) = crate::_native::compatibility(py)?;
+    if let Some(raised) = unsupported {
+        let refusal = crate::_native::request_failed(py, &raised, true);
+        let refusal = ExecutionError::RequestRejected(Arc::new(refusal));
+        return Err(py_error(py, &refusal));
+    }
+    let report = py.detach(|| {
+        on_command_stack(|| {
+            checks::check(
+                &rules, &route, &access, &premise, &limits, &samples, &resources, &supported,
+            )
+        })
+    });
+    let report = report.map_err(|error| py_error(py, &error))?;
+    let results = (report.results.iter())
+        .map(|(rule, found)| {
+            let rows = (found.samples.iter())
+                .map(|row| {
+                    let row = row.iter().map(|cell| sampled(py, cell));
+                    PyTuple::new(py, row.collect::<PyResult<Vec<_>>>()?)
+                })
+                .collect::<PyResult<Vec<_>>>()?;
+            let failure = found.failure.as_ref().map(|found| py_failure(py, found));
+            (
+                text(py, &rule.module)?,
+                &rule.name,
+                &rule.kind,
+                (text(py, &rule.source.0)?, &rule.source.1),
+                &rule.relation,
+                PyTuple::new(py, &rule.columns)?,
+                found.violations,
+                found.seconds,
+                PyTuple::new(py, &rule.sample_columns)?,
+                PyTuple::new(py, rows)?,
+                failure.transpose()?,
+            )
+                .into_bound_py_any(py)
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    (PyTuple::new(py, results)?, &report.route, report.seconds).into_bound_py_any(py)
+}
+
 /// `ResultBatch.__reduce__`'s reconstructor: a batch over `batch`'s rows. Only an exact
 /// `pyarrow.RecordBatch`, as `__reduce__` passes: its capsule pair is fresh and matched, where any
 /// other object's pair would be trusted to describe its own array (the C data interface's trust).
@@ -1119,7 +1467,7 @@ pub(crate) fn _result_batch(batch: &Bound<'_, PyAny>, closed: bool) -> PyResult<
 
 /// `pietto.execution.execute` of a query this extension compiled or loaded (the shell checks
 /// that, and passes its keyword arguments with their defaults applied): `("ok", handle)` or
-/// `("request", *failure)`.
+/// `("request", Failure)`.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)] // execute's arguments, in its order
 pub(crate) fn execute<'py>(
@@ -1132,6 +1480,7 @@ pub(crate) fn execute<'py>(
     isolation: &Bound<'py, PyAny>,
     values: &Bound<'py, PyAny>,
     parameters: &Bound<'py, PyAny>,
+    resources: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let arguments = [
         value(py, query, 0)?,
@@ -1142,6 +1491,7 @@ pub(crate) fn execute<'py>(
         value(py, isolation, 0)?,
         value(py, values, 0)?,
         value(py, parameters, 0)?,
+        value(py, resources, 0)?,
     ];
     let (supported, unsupported) = crate::_native::compatibility(py)?;
     let [
@@ -1153,11 +1503,13 @@ pub(crate) fn execute<'py>(
         isolation,
         values,
         parameters,
+        resources,
     ] = &arguments;
     let prepared = py.detach(|| {
         on_command_stack(|| {
             core::execute(
-                query, route, access, premise, limits, isolation, values, parameters, &supported,
+                query, route, access, premise, limits, isolation, values, parameters, resources,
+                &supported,
             )
         })
     });
@@ -1179,6 +1531,7 @@ pub(crate) fn execute<'py>(
                 inner,
                 finalizer: Mutex::new(None),
                 thread: Mutex::new(None),
+                steps: Mutex::new(None),
             };
             ("ok", handle).into_bound_py_any(py)
         }

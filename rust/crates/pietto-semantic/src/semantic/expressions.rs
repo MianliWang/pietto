@@ -29,11 +29,13 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use indexmap::IndexMap;
 use pietto_ast::ast_nodes::{
     Ast, BetweenExpr, CallExpr, CapturedFieldExpr, CastExpr, ConditionalExpr, Definition, Expr, Id,
-    LiteralExpr, LiteralValue, MembershipExpr, NameExpr, NameOrDotted, NodeId, Nullability, Script,
-    SelectItem, ShapeItem, Span, TypeArgument, TypeDef, TypeExpr, UnaryExpr, WindowExpr,
+    LiteralExpr, LiteralOrigin, LiteralValue, MembershipExpr, ModuleDeclarationKind, NameExpr,
+    NameOrDotted, NodeId, Nullability, Script, SelectItem, ShapeDef, ShapeItem, Span, TypeArgument,
+    TypeDef, TypeExpr, UnaryExpr, WindowExpr,
 };
 use pietto_ast::inline_argument::InlinedArgument;
-use pietto_diag::errors::{Diagnostic, Severity, SourceLocation};
+use pietto_diag::errors::{Diagnostic, Fix, Severity, SourceLocation};
+use pietto_diag::python_words::{self, Kind};
 
 use crate::_builtin_shadows::{ShadowScope, in_concat_file};
 use crate::semantic::aggregates::{
@@ -41,23 +43,37 @@ use crate::semantic::aggregates::{
     SEMANTIC_AGGREGATE_NAMES, accepts_argument_form, accepts_projection_argument,
     aggregate_argument_can_use_let_scope, aggregate_composition_leaves, aggregate_reads_let_values,
     contains_semantic_aggregate, count_distinct_tuple_diagnostic, extremum_reads_let,
-    extremum_refuses_let, generator_aggregate_result_value_type, has_unknown_field_reference,
-    internal_order_diagnostic, invalid_context_diagnostic, is_count_distinct_tuple,
-    is_semantic_aggregate_call, list_generator_of, ordered_value_result,
-    quantile_fraction_diagnostic, semantic_aggregate_call_name,
-    semantic_projection_aggregate_result_value_type,
+    extremum_refuses_let, fewer_digits, generator_aggregate_result_value_type,
+    has_unknown_field_reference, internal_order_diagnostic, invalid_context_diagnostic,
+    is_count_distinct_tuple, is_semantic_aggregate_call, list_generator_of, ordered_value_result,
+    quantile_digits, quantile_fraction_diagnostic, renamed_field, semantic_aggregate_call_name,
+    semantic_projection_aggregate_result_value_type, unknown_places_diagnostic,
+    with_quantile_digits,
 };
+use crate::semantic::analyzer::_decimal_precision_scale_fact;
 use crate::semantic::catalog::{
-    _ADD_MONTHS_TIMESTAMP, BuiltinFunction, CIVIL_DATE_PART_NAMES, builtin_signature,
-    is_builtin_function_name,
+    _ADD_MONTHS_TIMESTAMP, BuiltinFunction, CIVIL_DATE_PART_NAMES, GROUPING_FLAG_NAMES,
+    builtin_signature, is_builtin_function_name,
 };
+use crate::semantic::constant_expressions::{
+    constant_digits, constant_value, divides_by_int_name, free_constant, holds_rounded_constant,
+    written_number,
+};
+use crate::semantic::constant_numbers::ConstantNumber;
+use crate::semantic::constants;
 use crate::semantic::constructor_calls::written_extremum;
+use crate::semantic::decimal_quotients::{self, Core, Fraction, Part, Step};
+use crate::semantic::decimal_rounding::{ROUNDINGS, Rounding};
 use crate::semantic::decimal_types::{self, DecimalType, Digits, TooFine};
+use crate::semantic::grouping_sets::{MOST_FLAGS, flag_type, is_flag, sets_of};
+use crate::semantic::inline_functions::{_children, _text};
 use crate::semantic::model::{
     EffectiveNullability, ResolvedType, RowField, RowSchema, TypeKind, ValueType, ValueTypeKind,
 };
 use crate::semantic::relationship_predicates::RelationshipCallFailure;
 use crate::semantic::row_lookup::{bare_field, has_bare_field, qualified_field};
+use crate::semantic::times;
+use crate::semantic::typed_places;
 use crate::semantic::window_navigation_analysis::_is_count_parameter;
 
 /// py: `semantic/expressions.py:106`
@@ -176,8 +192,6 @@ pub enum TypesKind {
     FailedRelationship,
     /// `_WrittenTypes`.
     Written,
-    /// `DefBodyTypes`.
-    DefBody,
 }
 
 /// `dict[Expression, ValueType]` and its subclasses: the types, and for
@@ -242,15 +256,6 @@ impl ValueTypes {
         }
     }
 
-    /// py: `semantic/expressions.py:3051` (`DefBodyTypes()`)
-    #[must_use]
-    pub fn def_body() -> Self {
-        Self {
-            kind: TypesKind::DefBody,
-            ..Self::default()
-        }
-    }
-
     /// `isinstance(value_types, (_FailedRelationshipTypes, _WrittenTypes))`.
     #[must_use]
     pub fn holds_failures(&self) -> bool {
@@ -307,10 +312,15 @@ fn differing(lets: Option<Lets<'_>>) -> Option<&LetValues> {
     let_values(lets).filter(|values| values.differs())
 }
 
+/// A project JOIN seeds the types of field reads, but a method receiver occurs only in the
+/// callee's spelling. This lookup is for its diagnostic alone.
+type MethodField<'a> = &'a dyn Fn(&str) -> Option<Arc<ResolvedType>>;
+
 /// The keyword arguments every typer of this module threads (`_infer`'s), plus the
 /// `_builtin_shadows` scope its ContextVars hold.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct Infer<'a> {
+    pub method_field: Option<MethodField<'a>>,
     pub shadows: &'a ShadowScope,
     pub row_schema: &'a RowSchema,
     pub report_unknown_name: bool,
@@ -336,6 +346,7 @@ impl<'a> Infer<'a> {
             row_schema,
             report_unknown_name,
             field_qualifier: None,
+            method_field: None,
             allow_aggregate_projection: false,
             bare_value_types: None,
             bare_value_expressions: None,
@@ -411,6 +422,13 @@ pub fn _check_inlined_argument(
     unknown()
 }
 
+pub(crate) fn parameter_error(slot: &InlinedArgument) -> String {
+    format!(
+        "Invalid argument for def {} at position {} ({}):",
+        slot.function, slot.position, slot.parameter
+    )
+}
+
 /// py: `semantic/expressions.py:216`
 #[must_use]
 pub fn _has_error(diagnostics: &[Arc<Diagnostic>]) -> bool {
@@ -430,8 +448,7 @@ pub fn _fits_parameters(
     null: Option<bool>,
     unchecked: Option<&dyn Fn() -> bool>,
 ) -> bool {
-    let slots = ast.inlined_arguments(expression);
-    if slots.is_empty() {
+    if ast.inlined_arguments(expression).is_empty() {
         return true;
     }
     let null_cell = Cell::new(null);
@@ -452,47 +469,54 @@ pub fn _fits_parameters(
     } else {
         None
     };
-    for slot in slots {
-        let type_fits = !known
-            || canonical.as_ref().is_some_and(|canonical| {
-                canonical.kind == TypeKind::Builtin
-                    && (canonical.name == slot.type_name
-                        || (slot.nullable && _fits_null_number(canonical, slot, &is_null)))
-            });
-        if type_fits
-            && (slot.nullable
-                || (value_type.nullability == EffectiveNullability::NonNull && !is_null())
-                || (value_type.nullability == EffectiveNullability::Unknown
-                    && unchecked.is_some()
-                    && !is_null()
-                    && unchecked.is_some_and(|unchecked| unchecked())))
-        {
-            continue;
+    // Report every failed call. Its value becomes unknown inside that call,
+    // but an independent use of the same column still has its inferred type.
+    let mut usable = false;
+    'calls: for (_, slots) in ast.argument_checks(expression) {
+        for slot in slots {
+            let type_fits = !known
+                || canonical.as_ref().is_some_and(|canonical| {
+                    canonical.kind == TypeKind::Builtin
+                        && (canonical.name == slot.type_name
+                            || (slot.nullable && _fits_null_number(canonical, slot, &is_null)))
+                });
+            if type_fits
+                && (slot.nullable
+                    || (value_type.nullability == EffectiveNullability::NonNull && !is_null())
+                    || (value_type.nullability == EffectiveNullability::Unknown
+                        && unchecked.is_some()
+                        && !is_null()
+                        && unchecked.is_some_and(|unchecked| unchecked())))
+            {
+                continue;
+            }
+            let actual = if type_fits && is_null() {
+                "null".to_owned()
+            } else {
+                let name = canonical
+                    .as_ref()
+                    .map_or(&value_type.resolved_type.name, |canonical| &canonical.name);
+                format!("{name}{}", _nullability_text(value_type.nullability))
+            };
+            let expected = if slot.nullable { " | None" } else { "" };
+            diagnostics.push(Arc::new(Diagnostic::new(
+                "PIE-S2395",
+                Severity::Error,
+                format!(
+                    "{} expected {}{expected}, got {actual}",
+                    parameter_error(slot),
+                    slot.type_name
+                ),
+                _span_location(&slot.call),
+                None,
+            )));
+            // An inner call's parameter comes first; once it does not fit, the
+            // value is unknown to every call around it.
+            continue 'calls;
         }
-        let actual = if type_fits && is_null() {
-            "null".to_owned()
-        } else {
-            let name = canonical
-                .as_ref()
-                .map_or(&value_type.resolved_type.name, |canonical| &canonical.name);
-            format!("{name}{}", _nullability_text(value_type.nullability))
-        };
-        let expected = if slot.nullable { " | None" } else { "" };
-        diagnostics.push(Arc::new(Diagnostic::new(
-            "PIE-S2395",
-            Severity::Error,
-            format!(
-                "Invalid argument for def {} at position {} ({}): expected {}{expected}, got {actual}",
-                slot.function, slot.position, slot.parameter, slot.type_name
-            ),
-            _span_location(&slot.call),
-            None,
-        )));
-        // An inner call's parameter comes first; once it does not fit, the
-        // value is unknown to every call around it.
-        return false;
+        usable = true;
     }
-    true
+    usable
 }
 
 /// py: `semantic/expressions.py:316` (`_UNKNOWN_SPREADING`)
@@ -1342,22 +1366,25 @@ pub fn _nullability_text(nullability: EffectiveNullability) -> &'static str {
     }
 }
 
-/// py: `semantic/expressions.py:1044` (`ast` unused: the skeleton's signature, which callers use)
+/// py: `semantic/expressions.py:1044`: the type of a header parameter; `decimal` is the precision
+/// and scale that a `Decimal` declares.
 ///
 /// # Panics
 /// The `ValueError` of a parameter without a validated declaration, which no checked
 /// header holds.
 #[must_use]
 pub fn query_parameter_value_type(
-    _ast: &Ast,
     type_name: &str,
     nullability: Nullability,
+    decimal: Option<(i64, i64)>,
 ) -> Arc<ValueType> {
     let effective = _query_parameter_nullability(nullability);
+    let digits = decimal.map(|(precision, scale)| DecimalType { precision, scale });
     match effective {
-        Some(effective) if QUERY_PARAMETER_TYPES.contains(&type_name) => {
-            _builtin_value_type(type_name, effective)
-        }
+        Some(effective) if QUERY_PARAMETER_TYPES.contains(&type_name) => _with_digits(
+            _builtin_value_type(type_name, effective),
+            Digits(digits, false),
+        ),
         _ => panic!("ValueError: Query parameter lacks a validated declaration."),
     }
 }
@@ -1560,6 +1587,8 @@ struct Relation {
     qualifier: String,
     where_clause: Option<Expr>,
     group_keys: Option<Vec<NameOrDotted>>,
+    /// Whether each of its groups has a row: a GROUP BY without a set of no key.
+    groups_of_rows: bool,
     select_items: Vec<Id<SelectItem>>,
     order_keys: Option<Vec<Expr>>,
     qualify: Option<Expr>,
@@ -1588,6 +1617,8 @@ fn relation(ast: &Ast, definition: DerivedRelation) -> Relation {
                         .collect()
                 }),
                 select_items: node.select_items.clone(),
+                groups_of_rows: node.group_by_clause.is_some()
+                    && (sets_of(ast, node.group_by_clause).iter()).all(|set| !set.is_empty()),
                 order_keys: node.order_by_clause.map(|clause| {
                     ast.get(clause)
                         .items
@@ -1979,6 +2010,24 @@ pub fn type_relation_expressions(
                 }
                 continue;
             }
+            // The query of the groups of several sets selects each flag whole, over its keys.
+            if single_file
+                && let Some(flag) = flag_type(ast, expression)
+                && let Expr::CallExpr(call) = expression
+            {
+                checks_inlined_arguments(
+                    ast,
+                    expression,
+                    &mut diagnostics,
+                    &mut value_types,
+                    type_expansions,
+                    |ast, diagnostics, types| {
+                        _call_argument_types(ast, call, &base, types, diagnostics);
+                        flag
+                    },
+                );
+                continue;
+            }
             // Type aggregate leaves in their row scope before the scalar result.
             if alias.is_some() && !is_semantic_aggregate_call(ast, expression) {
                 for leaf in aggregate_composition_leaves(ast, expression).unwrap_or_default() {
@@ -1993,14 +2042,15 @@ pub fn type_relation_expressions(
                     if semantic_aggregate_call_name(ast, leaf)
                         .is_some_and(|name| ORDERED_VALUE_AGGREGATE_NAMES.contains(&name.as_str()))
                     {
-                        value_types
-                            .insert(leaf, ordered_value_result(&typed, rel.group_keys.is_some()));
+                        let typed = ordered_value_result(&typed, rel.groups_of_rows);
+                        typed_places::keep_typed(ast, leaf, None, &typed);
+                        value_types.insert(leaf, typed);
                     }
                 }
             }
             let select_let_value_types = if (rel.group_keys.is_none()
                 && !contains_semantic_aggregate(ast, expression))
-                || (alias.is_some() && any_aggregate)
+                || alias.is_some()
                 || matches!((expression, &rel.group_keys), (Expr::NameExpr(name), Some(keys))
                     if keys.iter().any(|key| matches!(key, NameOrDotted::NameExpr(key)
                         if ast.get(*key).name == ast.get(name).name)))
@@ -2029,10 +2079,9 @@ pub fn type_relation_expressions(
                 && let Some(typed) = value_types.get(&expression).cloned()
                 && typed.kind == ValueTypeKind::Known
             {
-                value_types.insert(
-                    expression,
-                    ordered_value_result(&typed, rel.group_keys.is_some()),
-                );
+                let typed = ordered_value_result(&typed, rel.groups_of_rows);
+                typed_places::keep_typed(ast, expression, None, &typed);
+                value_types.insert(expression, typed);
             }
         }
         if let Some(qualify) = rel.qualify {
@@ -2310,6 +2359,7 @@ pub fn append_qualify_diagnostics(
             name,
             definition,
             input_schema,
+            let_map,
             &let_names,
             grouped_input.as_ref().map(|(schema, _)| schema),
         );
@@ -2761,8 +2811,11 @@ pub fn _is_bare_constant(
     let_expressions: Option<&NameExprs>,
 ) -> bool {
     let mut value = let_value(ast, expression, input_schema, let_expressions);
+    // A binding that reads itself, `let x = -x`, is reported there.
+    let mut seen: HashSet<Expr> = HashSet::new();
     while let Expr::UnaryExpr(id) = value
         && matches!(ast.get(id).operator.as_str(), "+" | "-")
+        && seen.insert(value)
     {
         value = let_value(ast, ast.get(id).operand, input_schema, let_expressions);
     }
@@ -2910,15 +2963,18 @@ mod python_frames_tests {
 /// does not make): a binary node types its operands through `_binary_value_type` (2 frames a
 /// level), a comparison other than LIKE types them itself and then reads them through
 /// `_reads_null_literal`, its two generator expressions and `_let_chain` (4 frames); a node
-/// already typed returns at once. Measured on CPython 3.13.13 (`tools/capbound2`).
+/// already typed returns at once. Measured on CPython 3.13.13 (`tools/capbound2`). A node that a chain
+/// of `let`s shares is read again only at a greater depth.
 fn _infer_frames(ast: &Ast, expression: Expr, types: &ValueTypes, depth: usize) -> usize {
     let mut deepest = depth;
+    let mut read: HashMap<Expr, usize> = HashMap::new();
     let mut pending = vec![(expression, depth)];
     while let Some((node, depth)) = pending.pop() {
         deepest = deepest.max(depth);
-        if types.contains_key(&node) {
+        if types.contains_key(&node) || read.get(&node).is_some_and(|known| *known >= depth) {
             continue;
         }
+        read.insert(node, depth);
         let (left, right, depth) = match node {
             Expr::BinaryExpr(id) => (ast.get(id).left, ast.get(id).right, depth + 2),
             Expr::ComparisonExpr(id) => {
@@ -3420,6 +3476,12 @@ pub fn _infer(
                 (list_id(diagnostics), reported, diagnostics.len()),
             );
         }
+        let around = typed_places::Around {
+            types: value_types,
+            expansions: cx.type_expansions,
+            lets: cx.lets(),
+        };
+        typed_places::keep(ast, expression, &existing, &around);
         return existing;
     }
 
@@ -3438,7 +3500,7 @@ pub fn _infer(
         Expr::LiteralExpr(id) => _literal_value_type(ast, id),
         Expr::ParameterRefExpr(id) => {
             let node = ast.get(id);
-            query_parameter_value_type(ast, &node.type_name, node.nullability)
+            query_parameter_value_type(&node.type_name, node.nullability, node.decimal)
         }
         Expr::NameExpr(id) => _name_value_type(
             ast,
@@ -3556,15 +3618,18 @@ pub fn _infer(
                     left_type = contextual[0].clone();
                 }
             }
+            let literal = _comparison_literal(ast, value, row_schema, lets);
             if let Some(column) = &column {
-                let literal = _comparison_literal(ast, value, row_schema, lets);
                 left_type = _membership_text_literal_types(
                     ast,
-                    &[literal, None],
+                    &[literal.clone(), None],
                     &[left_type.clone(), column.clone()],
                     type_expansions,
                 )[0]
                 .clone();
+                let mut types = [left_type, column.clone()];
+                constants_follow(ast, &[value], &mut types, value_types, type_expansions);
+                [left_type, _] = types;
             }
             if left_type.kind == ValueTypeKind::Unknown {
                 unknown()
@@ -3576,11 +3641,15 @@ pub fn _infer(
                 )
                 .is_none()
             {
-                diagnostics.push(_invalid_operator_operands_diagnostic(
-                    ast,
-                    expression,
-                    "same canonical membership operands",
-                ));
+                let column = std::slice::from_ref(column);
+                diagnostics.push(match misspelled(ast, column, &[literal], type_expansions) {
+                    Some(problem) => _operator_operands_diagnostic(ast, expression, &problem, None),
+                    None => _invalid_operator_operands_diagnostic(
+                        ast,
+                        expression,
+                        "same canonical membership operands",
+                    ),
+                });
                 unknown()
             } else {
                 _builtin_value_type("Bool", EffectiveNullability::Nullable)
@@ -3597,15 +3666,17 @@ pub fn _infer(
             if diagnostics.len() > reported
                 && let Some(written) = written_extremum(ast, id)
             {
+                let read = [written.1, written.2]
+                    .map(|argument| value_types.get(&argument).cloned().unwrap_or_else(unknown));
                 _report_extremum_at_call(
                     ast,
                     id,
                     &written,
+                    &read,
                     diagnostics,
                     reported,
                     row_schema,
-                    cx.bare_value_types,
-                    cx.bare_value_expressions,
+                    cx,
                 );
             }
             value_type
@@ -3615,8 +3686,16 @@ pub fn _infer(
         Expr::BinaryExpr(id) => _binary_value_type(ast, id, cx, value_types, diagnostics),
         Expr::ComparisonExpr(id) => {
             let node = ast.get(id).clone();
-            let left_type = _infer(ast, node.left, &operand_cx, value_types, diagnostics, None);
-            let right_type = _infer(ast, node.right, &operand_cx, value_types, diagnostics, None);
+            let mut operand_types = [node.left, node.right]
+                .map(|operand| _infer(ast, operand, &operand_cx, value_types, diagnostics, None));
+            constants_follow(
+                ast,
+                &[node.left, node.right],
+                &mut operand_types,
+                value_types,
+                type_expansions,
+            );
+            let [left_type, right_type] = operand_types;
             let (value_type, mut expected): (Arc<ValueType>, Option<String>);
             if matches!(node.operator.as_str(), "like" | "not like") {
                 // LIKE reads a type alias operand as the type it expands to.
@@ -3665,14 +3744,14 @@ pub fn _infer(
                 expected = None;
                 if let Some(problem) = problem {
                     // Both operands have a type here: a comparison family is known.
-                    let (rule, hint) = comparison_refusal(
+                    diagnostics.push(comparison_diagnostic(
                         ast,
+                        expression,
                         problem,
                         [&left_type, &right_type],
                         &literals,
                         type_expansions,
-                    );
-                    diagnostics.push(_ruled_operands_diagnostic(ast, expression, &rule, hint));
+                    ));
                 }
             }
             if let Some(expected) = expected {
@@ -3788,15 +3867,12 @@ pub fn _infer(
             value_type = unknown();
         }
     }
-    if value_types.kind == TypesKind::DefBody
-        && value_type.kind == ValueTypeKind::Known
-        && _non_null_operands(ast, expression, value_types)
-    {
-        value_type = Arc::new(ValueType {
-            nullability: EffectiveNullability::NonNull,
-            ..(*value_type).clone()
-        });
-    }
+    let around = typed_places::Around {
+        types: value_types,
+        expansions: type_expansions,
+        lets,
+    };
+    typed_places::keep(ast, expression, &value_type, &around);
     value_types.insert(expression, value_type.clone());
     if let Some(values) = differing(cx.bare_value_expressions) {
         lock(&values.typed).insert(
@@ -3807,25 +3883,23 @@ pub fn _infer(
     value_type
 }
 
-/// py: `semantic/expressions.py:3060`
+/// Whether `expression` is a number other than 0 that the source writes in this place, a sign
+/// allowed. The name of a constant is none, since `--set` gives it another value. A slot counts
+/// by the number that the query writes: each value of a slot gives the same types, and 0 for a
+/// divisor fails the statement.
 #[must_use]
-pub fn _non_null_operands(ast: &Ast, expression: Expr, value_types: &TypeMap) -> bool {
-    let operands = match expression {
-        Expr::ComparisonExpr(id) => vec![ast.get(id).left, ast.get(id).right],
-        Expr::BetweenExpr(id) => {
-            let node = ast.get(id);
-            vec![node.value, node.lower, node.upper]
-        }
-        Expr::BinaryExpr(id) if matches!(ast.get(id).operator.as_str(), "+" | "-" | "*") => {
-            vec![ast.get(id).left, ast.get(id).right]
-        }
-        _ => return false,
+pub fn written_nonzero(ast: &Ast, mut expression: Expr) -> bool {
+    while let Expr::UnaryExpr(id) = expression
+        && matches!(ast.get(id).operator.as_str(), "+" | "-")
+    {
+        expression = ast.get(id).operand;
+    }
+    let Expr::LiteralExpr(id) = expression else {
+        return false;
     };
-    operands.iter().all(|operand| {
-        value_types
-            .get(operand)
-            .is_some_and(|value_type| value_type.nullability == EffectiveNullability::NonNull)
-    })
+    let id = ast.replaced_literal(id.raw()).unwrap_or(id);
+    ast.literal_origin(id.raw()).is_none()
+        && (ast.get(id).value.typed("Float").binary64()).is_some_and(|number| number != 0.0)
 }
 
 /// py: `semantic/expressions.py:3082`
@@ -3890,10 +3964,12 @@ pub fn _unary_value_type(
         expected = None;
     }
     if let Some(expected) = expected {
-        diagnostics.push(_invalid_operator_operands_diagnostic(
-            ast,
-            Expr::UnaryExpr(expression),
-            expected,
+        let way = (node.operator == "not")
+            .then(|| condition_way(ast, node.operand, &operand_type, cx.type_expansions))
+            .flatten();
+        diagnostics.push(with_way(
+            _invalid_operator_operands_diagnostic(ast, Expr::UnaryExpr(expression), expected),
+            way,
         ));
     } else if Arc::ptr_eq(&operand_type, &_UNKNOWN_NUMBER)
         && matches!(node.operator.as_str(), "+" | "-")
@@ -3927,7 +4003,10 @@ pub fn resolved_unary_value_type(
         }
         return (unknown(), Some("Bool operand"));
     }
-    if !(_is_numeric(operand_type) || _is_builtin(operand_type, "Decimal")) {
+    if !(_is_numeric(operand_type)
+        || _is_builtin(operand_type, "Decimal")
+        || _is_builtin(operand_type, "Duration"))
+    {
         return (unknown(), Some("numeric operand"));
     }
     (same(), None)
@@ -4014,6 +4093,22 @@ pub fn _conditional_value_type(
         when_true_type = branch_types[0].clone();
         when_false_type = branch_types[1].clone();
     }
+    let mut branches = [when_true_type, when_false_type];
+    constants_follow(
+        ast,
+        &[node.when_true, node.when_false],
+        &mut branches,
+        value_types,
+        type_expansions,
+    );
+    count_declared_ints(
+        ast,
+        &[node.when_true, node.when_false],
+        &mut branches,
+        value_types,
+        type_expansions,
+    );
+    [when_true_type, when_false_type] = branches;
     if condition_null && condition_type.kind == ValueTypeKind::Unknown {
         condition_type = _contextual_null_literal_type(&NullType::Name("Bool"));
         value_types.insert(node.condition, condition_type.clone());
@@ -4044,10 +4139,9 @@ pub fn _conditional_value_type(
             type_expansions,
         ) && !explained(diagnostics)
         {
-            diagnostics.push(_invalid_operator_operands_diagnostic(
-                ast,
-                whole,
-                "Bool condition",
+            diagnostics.push(with_way(
+                _invalid_operator_operands_diagnostic(ast, whole, "Bool condition"),
+                condition_way(ast, node.condition, &condition_type, type_expansions),
             ));
         } else if _is_canonical_builtin(ast, &condition_type, "Bool", type_expansions)
             || !explained(diagnostics)
@@ -4080,10 +4174,9 @@ pub fn _conditional_value_type(
         return unknown();
     }
     if !_is_canonical_builtin(ast, &condition_type, "Bool", type_expansions) {
-        diagnostics.push(_invalid_operator_operands_diagnostic(
-            ast,
-            whole,
-            "Bool condition",
+        diagnostics.push(with_way(
+            _invalid_operator_operands_diagnostic(ast, whole, "Bool condition"),
+            condition_way(ast, node.condition, &condition_type, type_expansions),
         ));
         return unknown();
     }
@@ -4103,6 +4196,16 @@ pub fn _conditional_value_type(
         .map(|null_number| null_number.resolved_type.clone());
     }
     let Some(canonical) = canonical else {
+        if let Some(mixed) = decimal_beside_float(
+            ast,
+            whole,
+            &[node.when_true, node.when_false],
+            &branches,
+            type_expansions,
+        ) {
+            diagnostics.push(mixed);
+            return unknown();
+        }
         diagnostics.push(_invalid_operator_operands_diagnostic(
             ast,
             whole,
@@ -4119,13 +4222,7 @@ pub fn _conditional_value_type(
         return unknown();
     };
     Arc::new(ValueType {
-        digits: _branch_digits(
-            ast,
-            &canonical,
-            &[node.when_true, node.when_false],
-            &branches,
-            type_expansions,
-        ),
+        digits: _branch_digits(ast, &canonical, &branches, type_expansions),
         resolved_type: canonical,
         nullability: _join_nullability(&[when_true_type.nullability, when_false_type.nullability]),
         kind: ValueTypeKind::Known,
@@ -4202,6 +4299,13 @@ pub fn _membership_value_type(
     ) {
         child_types = contextual;
     }
+    constants_follow(
+        ast,
+        &operands,
+        &mut child_types,
+        value_types,
+        type_expansions,
+    );
     // A null option that operands of two types leave untyped is checked as if
     // it were not there.
     let kept: Vec<(Expr, Arc<ValueType>)> = operands
@@ -4257,11 +4361,22 @@ pub fn _membership_value_type(
             // membership result is Bool and its NULL option can make it NULL.
             return _builtin_value_type("Bool", EffectiveNullability::Nullable);
         }
-        diagnostics.push(_invalid_operator_operands_diagnostic(
-            ast,
-            whole,
-            "same canonical membership operands",
-        ));
+        diagnostics.push(
+            decimal_beside_float(ast, whole, &kept_operands, &checked, type_expansions)
+                .unwrap_or_else(|| {
+                    let literals: Vec<_> = (kept_operands.iter())
+                        .map(|&operand| _comparison_literal(ast, operand, row_schema, lets))
+                        .collect();
+                    match misspelled(ast, &checked, &literals, type_expansions) {
+                        Some(problem) => _operator_operands_diagnostic(ast, whole, &problem, None),
+                        None => _invalid_operator_operands_diagnostic(
+                            ast,
+                            whole,
+                            "same canonical membership operands",
+                        ),
+                    }
+                }),
+        );
         return unknown();
     }
     if node.options.is_empty() {
@@ -4284,12 +4399,16 @@ pub fn _cast_value_type(
 ) -> Arc<ValueType> {
     let diagnostic_count = diagnostics.len();
     let node = ast.get(expression).clone();
-    let value_type = _infer(ast, node.value, &cx.child(), value_types, diagnostics, None);
+    let mut value_type = _infer(ast, node.value, &cx.child(), value_types, diagnostics, None);
     let target = ast.get(node.target).clone();
     let target_name = target.name.clone();
-    let supported_target = matches!(target_name.as_str(), "Float" | "Text")
-        && target.arguments.is_empty()
-        && target.nullability == Nullability::Implicit;
+    let digits = _decimal_precision_scale_fact(ast, node.target).0;
+    let supported_target = target.nullability == Nullability::Implicit
+        && match target_name.as_str() {
+            "Float" | "Text" => target.arguments.is_empty(),
+            "Decimal" => target.arguments.is_empty() || digits.is_some(),
+            _ => false,
+        };
     if value_type.kind == ValueTypeKind::Unknown {
         // A null operand and the target are known without the operand's type;
         // a silent unknown operand is refused unless the cast is to Float or Text. Only
@@ -4320,7 +4439,15 @@ pub fn _cast_value_type(
         }
         return unknown();
     }
-    if !supported_target || !_is_canonical_builtin(ast, &value_type, "Int", cx.type_expansions) {
+    if target_name == "Decimal" {
+        // The digits of a number that no `Int` holds are a Decimal's here (rule L7).
+        let decimal = _builtin_value_type("Decimal", EffectiveNullability::NonNull);
+        let mut types = [value_type, decimal];
+        constants_follow(ast, &[node.value], &mut types, value_types, None);
+        [value_type, _] = types;
+    }
+    let from = |name| _is_canonical_builtin(ast, &value_type, name, cx.type_expansions);
+    if !supported_target || !(from("Int") || target_name != "Text" && from("Decimal")) {
         diagnostics.push(_invalid_cast_diagnostic(
             ast,
             expression,
@@ -4330,7 +4457,89 @@ pub fn _cast_value_type(
         ));
         return unknown();
     }
-    _builtin_value_type(&target_name, value_type.nullability)
+    let result = _builtin_value_type(&target_name, value_type.nullability);
+    if target_name != "Decimal" {
+        return result;
+    }
+    note_declared_int(ast, node.value, value_types);
+    let value_digits = _operand_digits(ast, &value_type, cx.type_expansions);
+    let Some(digits) = digits else {
+        return _with_digits(result, Digits(value_digits, value_type.digits.1));
+    };
+    if let Some(from) = value_digits
+        && from.scale > digits.scale
+    {
+        let (precision, scale) = (digits.precision, digits.scale);
+        // Each parameter's implicit cast has its own spelling and edit range.
+        for (id, slots) in ast.argument_checks(Expr::CastExpr(expression)) {
+            let Some(expression) = ast.cast::<CastExpr>(id) else {
+                continue;
+            };
+            let node = ast.get(expression);
+            let value = expression_text(ast, node.value, None);
+            // A `def` argument stands where the call writes it, under no conversion of its own.
+            let argument = slots
+                .first()
+                .filter(|_| node.span == *crate::py::span(ast, node.value.raw()));
+            let written = value.as_deref().unwrap_or("x");
+            let (code, subject, form) = match argument {
+                Some(argument) => (
+                    "PIE-S2395",
+                    format!(
+                        "Invalid argument for def {} at position {} ({}): it has {} decimal places \
+                         and the parameter {scale}",
+                        argument.function, argument.position, argument.parameter, from.scale
+                    ),
+                    format!("round({written}, {scale})"),
+                ),
+                None => (
+                    "PIE-S2104",
+                    format!(
+                        "Invalid arguments for constructor Decimal: the value has {} decimal places \
+                         and the type {scale}",
+                        from.scale
+                    ),
+                    format!("Decimal(round({written}, {scale}), {precision}, {scale})"),
+                ),
+            };
+            // The tree has the value of a top-level constant and not its name.
+            let way = match value {
+                Some(_) => format!("write {form}"),
+                None => format!("round it to {scale} decimal places with round(...)"),
+            };
+            let refusal = Arc::new(Diagnostic::new(
+                code,
+                Severity::Error,
+                format!("{subject}; {way}"),
+                _span_location(&node.span),
+                Some(PyStr::from(way)),
+            ));
+            diagnostics.push(
+                match value.and(expression_text(ast, Expr::CastExpr(expression), None)) {
+                    Some(read) => refusal.fixed(Fix {
+                        title: format!("Write {form}"),
+                        location: _span_location(&node.span),
+                        text: form,
+                        open: false,
+                        read: Some(read),
+                        also: Vec::new(),
+                    }),
+                    None => refusal,
+                },
+            );
+        }
+        return unknown();
+    }
+    _with_digits(
+        result,
+        Digits(
+            Some(DecimalType {
+                precision: digits.precision,
+                scale: digits.scale,
+            }),
+            value_type.digits.1,
+        ),
+    )
 }
 
 /// py: `semantic/expressions.py:3575`
@@ -4349,8 +4558,23 @@ pub fn _binary_value_type(
     let lets = cx.lets();
     let operator = node.operator.as_str();
     let start = diagnostics.len();
-    let left_type = _infer(ast, node.left, &operand_cx, value_types, diagnostics, None);
-    let right_type = _infer(ast, node.right, &operand_cx, value_types, diagnostics, None);
+    let mut operand_types = [node.left, node.right]
+        .map(|operand| _infer(ast, operand, &operand_cx, value_types, diagnostics, None));
+    constants_follow(
+        ast,
+        &[node.left, node.right],
+        &mut operand_types,
+        value_types,
+        type_expansions,
+    );
+    count_declared_ints(
+        ast,
+        &[node.left, node.right],
+        &mut operand_types,
+        value_types,
+        type_expansions,
+    );
+    let [left_type, right_type] = operand_types;
     // The `+` hints point to `concat` where it is the builtin.
     let joins = !in_concat_file(cx.shadows, ast, expression.raw());
     // An operator reads a type alias as the type it expands to.
@@ -4359,6 +4583,7 @@ pub fn _binary_value_type(
         &_canonical_value_type(ast, &left_type, type_expansions, false),
         &_canonical_value_type(ast, &right_type, type_expansions, false),
         joins,
+        written_nonzero(ast, node.right),
     );
     let arithmetic = matches!(operator, "+" | "-" | "*" | "/" | "%");
     if matches!(operator, "and" | "or")
@@ -4400,7 +4625,7 @@ pub fn _binary_value_type(
             {
                 let canonical = _canonical_value_type(ast, other_type, type_expansions, false);
                 let (typed, problem) =
-                    resolved_binary_value_type(operator, &canonical, &canonical, joins);
+                    resolved_binary_value_type(operator, &canonical, &canonical, joins, false);
                 expected = problem;
                 if expected.is_none() && !_has_error(&slice(diagnostics, start, usize::MAX)) {
                     if typed.kind == ValueTypeKind::Known {
@@ -4433,7 +4658,7 @@ pub fn _binary_value_type(
             expected = _number_misfit(
                 ast,
                 &|types: &[Arc<ValueType>]| {
-                    resolved_binary_value_type(operator, &types[0], &types[1], joins).1
+                    resolved_binary_value_type(operator, &types[0], &types[1], joins, false).1
                 },
                 &[left_type.clone(), right_type.clone()],
                 type_expansions,
@@ -4474,58 +4699,65 @@ pub fn _binary_value_type(
         let canonical = |value_type: &Arc<ValueType>| {
             _canonical_value_type(ast, value_type, type_expansions, false)
         };
-        let temporal = [&left_type, &right_type]
-            .into_iter()
-            .map(canonical)
-            .find(|value_type| {
-                _is_builtin(value_type, "Timestamp") || _is_builtin(value_type, "Date")
-            });
+        let operand_types = [&left_type, &right_type].map(canonical);
+        let [left, right] = [&operand_types[0], &operand_types[1]]
+            .map(|operand| builtin_name(operand).unwrap_or_default());
+        // `%` of a Date or a Timestamp keeps the rule of `%`.
+        let temporal = (expected == "numeric operands"
+            || [left, right]
+                .iter()
+                .any(|name| matches!(*name, "Duration" | "Instant")))
+        .then(|| times::refusal(operator, left, right))
+        .flatten()
+        .filter(|_| arithmetic);
         diagnostics.push(match temporal {
             // The canonical names, which a project's operands also have.
-            _ if expected == _DECIMAL_FLOAT => _ruled_operands_diagnostic(
-                ast,
-                whole,
-                &format!(
-                    "{_DECIMAL_FLOAT}, here {} and {}",
-                    canonical(&left_type).resolved_type.name,
-                    canonical(&right_type).resolved_type.name
-                ),
-                // Only a Float literal has an Int rewrite.
-                if _float_literal(
+            _ if [_DECIMAL_FLOAT, _DECIMAL_FLOAT_QUOTIENT].contains(&expected.as_str()) => {
+                decimal_beside_float_diagnostic(
                     ast,
-                    if _is_builtin(&canonical(&left_type), "Float") {
-                        node.left
-                    } else {
-                        node.right
-                    },
-                    lets,
-                    lets.map_or(0, IndexMap::len),
-                ) {
-                    _NO_DECIMAL_LITERAL
-                } else {
-                    _NO_DECIMAL_FLOAT_FORM
-                },
-            ),
-            Some(temporal) if arithmetic && expected == "numeric operands" => {
-                let (rule, hint) = if _is_builtin(&temporal, "Timestamp") {
-                    (
-                        "a Timestamp takes no arithmetic, and no Timestamp interval exists",
-                        "read its parts with year, quarter, month, day, hour, minute, second, microsecond, \
-                         weekday, day_of_year, iso_year, iso_week, date_trunc or date_of, move it by months \
-                         with add_months, or count the whole months between two with months_between",
-                    )
-                } else {
-                    (
-                        "a Date takes no arithmetic, and no Date interval exists",
-                        "read its parts with year, quarter, month, day, weekday, day_of_year, iso_year, \
-                         iso_week or date_trunc, move it by months with add_months, or count the whole \
-                         months between two with months_between",
-                    )
-                };
-                _ruled_operands_diagnostic(ast, whole, rule, hint)
+                    whole,
+                    &[
+                        (node.left, canonical(&left_type)),
+                        (node.right, canonical(&right_type)),
+                    ],
+                )
             }
-            _ => _invalid_operator_operands_diagnostic(ast, whole, &expected),
+            Some((rule, hint)) => _ruled_operands_diagnostic(ast, whole, &rule, hint),
+            _ => {
+                let way = match operator {
+                    "and" | "or" => junction_way(
+                        ast,
+                        operator,
+                        [(node.left, &left_type), (node.right, &right_type)],
+                        type_expansions,
+                    ),
+                    "*" if joins => {
+                        repeated_text_way(ast, [(node.left, left), (node.right, right)])
+                    }
+                    _ => None,
+                };
+                with_way(
+                    _invalid_operator_operands_diagnostic(ast, whole, &expected),
+                    way,
+                )
+            }
         });
+    }
+    if _is_builtin(&result, "Date")
+        && ![(node.left, &left_type), (node.right, &right_type)]
+            .iter()
+            .any(|(operand, operand_type)| {
+                _is_canonical_builtin(ast, operand_type, "Duration", type_expansions)
+                    && times::whole_days(ast, *operand, lets)
+            })
+    {
+        diagnostics.push(_ruled_operands_diagnostic(
+            ast,
+            whole,
+            times::DATE_RULE,
+            times::DATE_HINT,
+        ));
+        return unknown();
     }
     if _is_builtin(&result, "Decimal") {
         // A null operand adds no digit.
@@ -4534,42 +4766,262 @@ pub fn _binary_value_type(
                 return _reads_null_literal(ast, &[operand], row_schema, lets, false)
                     .then_some(decimal_types::NULL);
             }
-            _operand_digits(ast, operand, operand_type, type_expansions)
+            _operand_digits(ast, operand_type, type_expansions)
         };
         let typed = digits(node.left, &left_type)
             .zip(digits(node.right, &right_type))
-            .and_then(|(left, right)| decimal_types::arithmetic(operator, left, right));
+            .and_then(|(left, right)| decimal_quotients::arithmetic(operator, left, right));
         let digits = match typed.transpose() {
             Ok(typed) => typed.map(|typed| typed.digits),
             Err(fine) => {
-                diagnostics.push(_too_fine_diagnostic(ast, whole, fine));
-                None
+                diagnostics.extend(_too_fine_diagnostic(
+                    ast,
+                    whole,
+                    fine,
+                    None,
+                    type_expansions,
+                ));
+                // It adds no digit, as a None, so that nothing refuses what reads it again.
+                Some(decimal_types::NULL)
             }
         };
-        return _with_digits(result, Digits(digits));
+        let parts = [left_type.digits, right_type.digits];
+        return _with_digits(result, Digits::of(digits, &parts, operator == "/"));
     }
     result
 }
 
-/// The way past a Decimal that meets a Float literal.
-pub const _NO_DECIMAL_LITERAL: &str = "there is no Decimal literal: rewrite the algebra with Int numbers, such as `x * 10000 > y` for `x > y * 0.0001`";
-/// A Decimal that meets a Float value other than a literal.
-pub const _NO_DECIMAL_FLOAT_FORM: &str =
-    "no form mixes a Decimal with a Float today, and neither converts to the other";
+/// [`decimal_beside_float_diagnostic`] of a choice between `operands`; None where no Decimal
+/// stands beside a Float.
+fn decimal_beside_float(
+    ast: &Ast,
+    whole: Expr,
+    operands: &[Expr],
+    operand_types: &[Arc<ValueType>],
+    type_expansions: Option<&TypeExpansions>,
+) -> Option<Arc<Diagnostic>> {
+    let typed: Vec<_> = (operands.iter().copied())
+        .zip(
+            (operand_types.iter())
+                .map(|found| _canonical_value_type(ast, found, type_expansions, true)),
+        )
+        .collect();
+    ["Decimal", "Float"]
+        .iter()
+        .all(|name| typed.iter().any(|(_, found)| _is_builtin(found, name)))
+        .then(|| decimal_beside_float_diagnostic(ast, whole, &typed))
+}
 
-/// Whether `expression` is a Float literal, under a sign or as the value of a `let` name, `hops`
-/// such reads deep at most (a binding that reads itself is reported where it is bound).
-fn _float_literal(ast: &Ast, expression: Expr, lets: Option<&NameExprs>, hops: usize) -> bool {
-    match expression {
-        Expr::LiteralExpr(id) => ast.get(id).value.binary64().is_some(),
-        Expr::UnaryExpr(id) => _float_literal(ast, ast.get(id).operand, lets, hops),
-        Expr::NameExpr(id) => {
-            hops > 0
-                && lets
-                    .and_then(|lets| lets.get(&ast.get(id).name))
-                    .is_some_and(|value| _float_literal(ast, *value, lets, hops - 1))
+/// PIE-S2105 for a Decimal beside a Float in `whole`, an operation or a choice between values: no
+/// value converts by itself. It names the Decimal and the form with `Float(...)`, also where a
+/// dotted literal made an `Int` a Decimal.
+pub fn decimal_beside_float_diagnostic(
+    ast: &Ast,
+    whole: Expr,
+    operands: &[(Expr, Arc<ValueType>)],
+) -> Arc<Diagnostic> {
+    let of = |name| {
+        (operands.iter())
+            .find(|(_, operand_type)| _is_builtin(operand_type, name))
+            .map(|(operand, _)| *operand)
+    };
+    let (Some(decimal), Some(float)) = (of("Decimal"), of("Float")) else {
+        unreachable!("a Decimal beside a Float")
+    };
+    let text = |expression| expression_text(ast, expression, None);
+    let converted = expression_text(ast, decimal, Some(decimal));
+    // An `Int` name has any value, so `Float(...)` around the calculation would round it first.
+    let named = divides_by_int_name(ast, decimal);
+    let form = if named {
+        None
+    } else if let Expr::BinaryExpr(_) = whole {
+        expression_text(ast, whole, Some(decimal))
+    } else {
+        (converted.as_ref().zip(text(decimal)))
+            .map(|(converted, written)| format!("{converted} for {written}"))
+    };
+    let hint = match &form {
+        Some(form) => format!("write {form}"),
+        None if named => {
+            "make the Int name in it a Float, as in n: Float = 9 or 5.0 / Float(n)".to_owned()
         }
-        _ => false,
+        None => "convert the Decimal with Float(...)".to_owned(),
+    };
+    let mut names: Vec<&str> = Vec::new();
+    for (_, operand_type) in operands {
+        let name = operand_type.resolved_type.name.as_str();
+        if matches!(name, "Decimal" | "Float") && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    let rule = match (dotted_literal(ast, decimal), text(decimal), text(float)) {
+        (Some(literal), Some(decimal), Some(float)) => format!(
+            "`{decimal}` is an exact Decimal because `{literal}` is an exact decimal; it does not \
+             mix with the Float `{float}`"
+        ),
+        _ if let Expr::BinaryExpr(id) = whole => {
+            let rule = match ast.get(id).operator.as_str() {
+                "/" | "%" => _DECIMAL_FLOAT_QUOTIENT,
+                _ => _DECIMAL_FLOAT,
+            };
+            format!("{rule}, here {}", names.join(" and "))
+        }
+        _ => format!(
+            "a Decimal does not mix with a Float, here {}",
+            names.join(" and ")
+        ),
+    };
+    let refusal = _ruled_operands_diagnostic(ast, whole, &rule, &hint);
+    let (parent, part) = converted_part(ast, whole, decimal);
+    match form.zip(expression_text(ast, part, Some(part))) {
+        Some((form, text)) => {
+            with_operand_fix(ast, refusal, format!("Write {form}"), (parent, part), text)
+        }
+        None => refusal,
+    }
+}
+
+/// The dotted literal that alone makes `expression` a Decimal: every other value it reads beside
+/// that literal is an `Int` name.
+fn dotted_literal(ast: &Ast, expression: Expr) -> Option<String> {
+    let Expr::BinaryExpr(id) = expression else {
+        return None;
+    };
+    let node = ast.get(id);
+    let (literal, other) = match (
+        constant_value(ast, node.left),
+        constant_value(ast, node.right),
+    ) {
+        (Some(_), None) => (node.left, node.right),
+        (None, Some(_)) => (node.right, node.left),
+        _ => return None,
+    };
+    let whole = constant_value(ast, literal)?.is_integer();
+    if whole {
+        dotted_literal(ast, other)
+    } else {
+        expression_text(ast, literal, None)
+    }
+}
+
+/// What the author wrote where `expression` is a column or a value that a pass put there.
+pub(crate) fn as_written(ast: &Ast, mut expression: Expr) -> Expr {
+    while let Some(written) = (ast.written(expression.raw())).and_then(|raw| Expr::of(ast, raw)) {
+        expression = written;
+    }
+    expression
+}
+
+/// `expression` as Pietto source, `floated` within it converted with `Float(...)`: a number
+/// constant beside it is a Float then, so only the other operand is converted. None for a form
+/// that a message does not repeat: a long or an inlined one.
+#[must_use]
+pub fn expression_text(ast: &Ast, expression: Expr, floated: Option<Expr>) -> Option<String> {
+    let (text, _) = form_text(ast, expression, floated)?;
+    (text.chars().count() <= 80).then_some(text)
+}
+
+/// The text of [`expression_text`], and how tightly its operator binds.
+fn form_text(ast: &Ast, expression: Expr, floated: Option<Expr>) -> Option<(String, u8)> {
+    const WHOLE: u8 = 9;
+    if !ast.inlined_arguments(expression).is_empty() {
+        return None;
+    }
+    let binds = |operator: &str| match operator {
+        "+" | "-" => Some(1),
+        "*" | "/" | "%" => Some(2),
+        _ => None,
+    };
+    let operand = |operand, floated, least: u8| {
+        let (text, bound) = form_text(ast, operand, floated)?;
+        Some(if bound < least {
+            format!("({text})")
+        } else {
+            text
+        })
+    };
+    if floated == Some(expression) {
+        if let Expr::BinaryExpr(id) = expression {
+            let node = ast.get(id);
+            let free = |operand| free_constant(ast, operand).is_some();
+            let (left, right) = match (free(node.left), free(node.right)) {
+                (true, false) => (None, Some(node.right)),
+                (false, true) => (Some(node.left), None),
+                _ => {
+                    return Some((
+                        format!("Float({})", form_text(ast, expression, None)?.0),
+                        WHOLE,
+                    ));
+                }
+            };
+            let bound = binds(&node.operator)?;
+            let left = operand(node.left, left, bound)?;
+            let right = operand(node.right, right, bound + 1)?;
+            return Some((format!("{left} {} {right}", node.operator), bound));
+        }
+        if let Expr::CastExpr(id) = expression
+            && ast.get(ast.get(id).target).name == "Decimal"
+            && free_constant(ast, ast.get(id).value).is_some()
+        {
+            return form_text(ast, ast.get(id).value, None)
+                .filter(|_| span_of(ast, expression) != span_of(ast, ast.get(id).value));
+        }
+        return Some((
+            format!("Float({})", form_text(ast, expression, None)?.0),
+            WHOLE,
+        ));
+    }
+    match expression {
+        _ if ast.written(expression.raw()).is_some() => {
+            form_text(ast, as_written(ast, expression), floated)
+        }
+        Expr::NameExpr(id) => Some((ast.get(id).name.clone(), WHOLE)),
+        Expr::DottedNameExpr(id) => Some((ast.get(id).parts.join("."), WHOLE)),
+        Expr::LiteralExpr(id)
+            if !(ast.literal_origin(id.raw())).is_some_and(LiteralOrigin::is_constant) =>
+        {
+            match &ast.get(id).value {
+                LiteralValue::Int(value) => Some((value.decimal_unlimited(), WHOLE)),
+                LiteralValue::Decimal(value) => Some((value.format_f(), WHOLE)),
+                LiteralValue::Float(value) => Some((format!("Float({value})"), WHOLE)),
+                _ => None,
+            }
+        }
+        Expr::UnaryExpr(id) if matches!(ast.get(id).operator.as_str(), "+" | "-") => {
+            let node = ast.get(id);
+            // `--x` has the warning PIE-P1009.
+            let operand = operand(node.operand, floated, 4)?;
+            Some((format!("{}{operand}", node.operator), 3))
+        }
+        Expr::BinaryExpr(id) => {
+            let node = ast.get(id);
+            let bound = binds(&node.operator)?;
+            let left = operand(node.left, floated, bound)?;
+            let right = operand(node.right, floated, bound + 1)?;
+            Some((format!("{left} {} {right}", node.operator), bound))
+        }
+        Expr::CastExpr(id) => {
+            let node = ast.get(id);
+            if span_of(ast, expression) == span_of(ast, node.value) {
+                return None;
+            }
+            let target = ast.get(node.target);
+            let mut arguments = vec![form_text(ast, node.value, floated)?.0];
+            arguments.extend(
+                (target.arguments.iter()).map(|&argument| _type_argument_text(ast, argument)),
+            );
+            Some((format!("{}({})", target.name, arguments.join(", ")), WHOLE))
+        }
+        Expr::CallExpr(id) if ast.get(id).aggregate_order_by.is_empty() => {
+            let arguments: Option<Vec<String>> = (ast.get(id).arguments.iter())
+                .map(|&argument| Some(form_text(ast, argument, floated)?.0))
+                .collect();
+            Some((
+                format!("{}({})", _callee_name(ast, id), arguments?.join(", ")),
+                WHOLE,
+            ))
+        }
+        _ => None,
     }
 }
 
@@ -4600,28 +5052,36 @@ pub fn _canonical_value_type(
     })
 }
 
-/// py: `semantic/expressions.py:3749`
+/// py: `semantic/expressions.py:3749`. The value is None only where an operand is, except that a
+/// `/` or `%` may be None by any divisor that is not a `written_nonzero` (`nonzero`).
 #[must_use]
 pub fn resolved_binary_value_type(
     operator: &str,
     left_type: &ValueType,
     right_type: &ValueType,
     joins: bool,
+    nonzero: bool,
 ) -> (Arc<ValueType>, Option<String>) {
     if left_type.kind == ValueTypeKind::Unknown || right_type.kind == ValueTypeKind::Unknown {
         return (unknown(), None);
     }
     let refused = |expected: &str| (unknown(), Some(expected.to_owned()));
-    let typed = |name: &str| {
-        (
-            _builtin_value_type(name, EffectiveNullability::Unknown),
-            None,
-        )
+    let nullability = match _join_nullability(&[left_type.nullability, right_type.nullability]) {
+        EffectiveNullability::NonNull if matches!(operator, "/" | "%") && !nonzero => {
+            EffectiveNullability::Nullable
+        }
+        joined => joined,
     };
+    let typed = |name: &str| (_builtin_value_type(name, nullability), None);
+    if let [Some(left), Some(right)] = [left_type, right_type].map(builtin_name)
+        && let Some(name) = times::arithmetic(operator, left, right)
+    {
+        return typed(name);
+    }
     if operator == "/" {
         // SQL division: Int / Int is Int, truncated toward zero, and a Float
-        // operand gives Float. A Decimal operand has no decided rule and stays
-        // deferred; every other known operand type is not numeric.
+        // operand gives Float. A Decimal divides, and is divided by, a Decimal
+        // or an Int; every other known operand type is not numeric.
         if _is_numeric(left_type) && _is_numeric(right_type) {
             let float = _is_builtin(left_type, "Float") || _is_builtin(right_type, "Float");
             return typed(if float { "Float" } else { "Int" });
@@ -4632,7 +5092,10 @@ pub fn resolved_binary_value_type(
         {
             return refused("numeric operands");
         }
-        return (unknown(), None);
+        if _is_decimal_float_pair(left_type, right_type) {
+            return refused(_DECIMAL_FLOAT_QUOTIENT);
+        }
+        return typed("Decimal");
     }
     if matches!(operator, "and" | "or") {
         if _is_builtin(left_type, "Bool") && _is_builtin(right_type, "Bool") {
@@ -4646,6 +5109,16 @@ pub fn resolved_binary_value_type(
         }
         if _is_builtin(left_type, "Float") && _is_builtin(right_type, "Float") {
             return typed("Float");
+        }
+        if _is_decimal_float_pair(left_type, right_type) {
+            return refused(_DECIMAL_FLOAT_QUOTIENT);
+        }
+        if [left_type, right_type].iter().all(|value_type| {
+            ["Int", "Decimal"]
+                .iter()
+                .any(|name| _is_builtin(value_type, name))
+        }) {
+            return typed("Decimal");
         }
         return refused("Int operands");
     }
@@ -4669,8 +5142,8 @@ pub fn resolved_binary_value_type(
 
 /// py: `semantic/expressions.py:3807`
 pub const _DECIMAL_FLOAT: &str = "a Decimal does not mix with a Float in `+`, `-` or `*`";
-/// py: `semantic/expressions.py:3808`
-pub const _DECIMAL_RULES: &[&str] = &[_DECIMAL_FLOAT];
+/// The same rule of the two operators that divide.
+pub const _DECIMAL_FLOAT_QUOTIENT: &str = "a Decimal does not mix with a Float in `/` or `%`";
 /// py: `semantic/expressions.py:3810`
 pub const _TEXT_JOIN: &str = "numeric operands; use `concat(...)` to join Text values";
 /// py: `semantic/expressions.py:3811`
@@ -4701,6 +5174,8 @@ pub const _COMPARISON_FAMILIES: &[(&str, &str)] = &[
     ("Bool", "boolean"),
     ("Date", "temporal"),
     ("Timestamp", "temporal"),
+    ("Duration", "duration"),
+    ("Instant", "instant"),
     ("UUID", "identifier"),
     ("Bytes", "binary"),
     ("Json", "json"),
@@ -4749,11 +5224,55 @@ pub fn resolved_comparison_value_type(
         })
     {
         return (
-            _builtin_value_type("Bool", EffectiveNullability::Unknown),
+            _builtin_value_type(
+                "Bool",
+                _join_nullability(&[left_type.nullability, right_type.nullability]),
+            ),
             None,
         );
     }
     (unknown(), Some("comparable operands"))
+}
+
+/// PIE-S2105 for two operands that do not compare: a text that is [`misspelled`], or
+/// [`comparison_refusal`].
+#[must_use]
+pub fn comparison_diagnostic(
+    ast: &Ast,
+    expression: Expr,
+    problem: &str,
+    operands: [&Arc<ValueType>; 2],
+    literals: &[Option<LiteralValue>; 2],
+    type_expansions: Option<&TypeExpansions>,
+) -> Arc<Diagnostic> {
+    if let Some(problem) = misspelled(ast, &operands.map(Arc::clone), literals, type_expansions) {
+        return _operator_operands_diagnostic(ast, expression, &problem, None);
+    }
+    let (rule, hint) = comparison_refusal(ast, problem, operands, literals, type_expansions);
+    _ruled_operands_diagnostic(ast, expression, &rule, hint)
+}
+
+/// What is wrong with the first of `literals` that writes a day no month has beside a Date or a
+/// Timestamp among `types`, or that is no UUID beside one.
+pub(crate) fn misspelled(
+    ast: &Ast,
+    types: &[Arc<ValueType>],
+    literals: &[Option<LiteralValue>],
+    type_expansions: Option<&TypeExpansions>,
+) -> Option<String> {
+    let wrong = types.iter().find_map(|value_type| {
+        misspelling(_comparison_resolved_type(ast, value_type, type_expansions).as_deref())
+    })?;
+    (literals.iter()).find_map(|literal| wrong(literal_text(literal.as_ref())?))
+}
+
+/// What tells of a text beside a value of the type `other` why it spells no value of that type.
+fn misspelling(other: Option<&ResolvedType>) -> Option<fn(&str) -> Option<String>> {
+    match _comparison_family(other)? {
+        Family::Builtin("temporal") => Some(times::missing_day),
+        Family::Builtin("identifier") => Some(constants::no_uuid),
+        _ => None,
+    }
 }
 
 /// PIE-S2105's detail for two operands that do not compare (`problem`), with both types, and
@@ -4778,7 +5297,14 @@ pub fn comparison_refusal(
             .is_none_or(|resolved| resolved.kind != TypeKind::Shape)
     })
     .map(|value_type| _canonical_value_type(ast, value_type, type_expansions, false));
+    let names = [left_type, right_type]
+        .map(|operand| _canonical_value_type(ast, operand, type_expansions, false));
+    let time = times::comparison_hint(
+        builtin_name(&names[0]).unwrap_or_default(),
+        builtin_name(&names[1]).unwrap_or_default(),
+    );
     let hint = match other {
+        _ if let Some(time) = time => time,
         Some(other) if _is_builtin(&other, "Text") => {
             "compare a Text with a Text, such as a quoted literal"
         }
@@ -4906,7 +5432,10 @@ pub fn _text_compares_with(
     if _comparison_family(Some(other)).is_some_and(
         |family| matches!(family, Family::Builtin(name) if _TEXT_CONSTANT_FAMILIES.contains(&name)),
     ) {
-        return !checked || literal_text(literal).is_some();
+        return !checked
+            || literal_text(literal).is_some_and(|text| {
+                misspelling(Some(other)).is_none_or(|wrong| wrong(text).is_none())
+            });
     }
     other.kind == TypeKind::Enum
         && (!checked
@@ -5143,10 +5672,16 @@ pub fn _between_value_type(
     let whole = Expr::BetweenExpr(expression);
     let row_schema = cx.row_schema;
     let lets = cx.lets();
-    let child_types: Vec<Arc<ValueType>> = [node.value, node.lower, node.upper]
-        .into_iter()
-        .map(|child| _infer(ast, child, &operand_cx, value_types, diagnostics, None))
-        .collect();
+    let operands = [node.value, node.lower, node.upper];
+    let mut child_types =
+        operands.map(|child| _infer(ast, child, &operand_cx, value_types, diagnostics, None));
+    chain_constants_follow(
+        ast,
+        &operands,
+        &mut child_types,
+        value_types,
+        cx.type_expansions,
+    );
     // `value >= lower and value <= upper` is always NULL when both comparisons
     // read the null literal; one null bound is never TRUE but may be FALSE.
     if _reads_null_literal(ast, &[node.value], row_schema, lets, false)
@@ -5168,39 +5703,69 @@ pub fn _between_value_type(
     {
         return unknown();
     }
-    for (bound, bound_type) in &known[1..] {
-        let literals = comparison_literals(ast, node.value, *bound, row_schema, lets);
+    // Two written texts take the third operand's type. A Text column keeps its own comparison.
+    let written = |operand| {
+        matches!(
+            _comparison_literal(ast, operand, row_schema, lets),
+            Some(LiteralValue::Str(_))
+        )
+    };
+    let outer = match known.as_slice() {
+        [(value, _), lower, upper] if written(*value) && (written(lower.0) || written(upper.0)) => {
+            Some((lower, upper))
+        }
+        _ => None,
+    };
+    let adjacent = known[1..].iter().map(|bound| (&known[0], bound));
+    for ((left, left_type), (right, right_type)) in adjacent.chain(outer) {
+        let literals = comparison_literals(ast, *left, *right, row_schema, lets);
         let (_, expected) = resolved_comparison_value_type(
             ast,
-            &child_types[0],
-            bound_type,
+            left_type,
+            right_type,
             cx.type_expansions,
             Some(&literals),
         );
         if let Some(expected) = expected {
-            let (rule, hint) = comparison_refusal(
+            diagnostics.push(comparison_diagnostic(
                 ast,
+                whole,
                 expected,
-                [&child_types[0], bound_type],
+                [left_type, right_type],
                 &literals,
                 cx.type_expansions,
-            );
-            diagnostics.push(_ruled_operands_diagnostic(ast, whole, &rule, hint));
+            ));
             return unknown();
         }
     }
     // The surviving comparison has been checked. Give a bare NULL bound
     // the value's type, as for a NULL option in a membership test. Keep
     // the expression and both bounds so a failed comparison stays false.
-    if known.len() == 2
+    if let [(_, value), (_, other)] = known.as_slice()
         && let Some(bound) = [node.lower, node.upper].into_iter().find(
             |bound| matches!(bound, Expr::LiteralExpr(id) if matches!(ast.get(*id).value, LiteralValue::None))
         )
-        && let Some(canonical) = _canonical_resolved_type(ast, &child_types[0], cx.type_expansions)
+        && let Some(canonical) = _canonical_resolved_type(ast, value, cx.type_expansions)
     {
-        value_types.insert(bound, _contextual_null_literal_type(&NullType::Resolved(canonical)));
+        // A written middle value compares in the other bound's type on both sides.
+        // Keep the declaration of an enum whose label the comparison just checked.
+        let context = if let Some(LiteralValue::Str(text)) =
+            _comparison_literal(ast, node.value, row_schema, lets)
+            && let Some(against) = _canonical_resolved_type(ast, other, cx.type_expansions)
+            && (against.kind == TypeKind::Enum
+                || against.kind == TypeKind::Builtin && constants::spells(&against.name, &text))
+        {
+            against
+        } else {
+            canonical
+        };
+        value_types.insert(bound, _contextual_null_literal_type(&NullType::Resolved(context)));
     }
-    _builtin_value_type("Bool", EffectiveNullability::Unknown)
+    if known.len() < 3 {
+        return _builtin_value_type("Bool", EffectiveNullability::Nullable);
+    }
+    let nullabilities = child_types.map(|child_type| child_type.nullability);
+    _builtin_value_type("Bool", _join_nullability(&nullabilities))
 }
 
 /// py: `semantic/expressions.py:4204`
@@ -5246,22 +5811,25 @@ pub fn _call_value_type(
         // (PIE-S2103). A bare name it is given is typed but reports nothing:
         // it may name a row, as for a relationship the module does not
         // declare. Each other argument keeps its own errors.
-        diagnostics.push(_unknown_function_diagnostic(
-            ast,
-            cx.shadows,
-            expression,
-            &function_name,
-            Some(row_schema),
-            Some(&value_types.items),
-        ));
+        let mut own: Diags = Vec::new();
         for &argument in &call.arguments {
             if matches!(argument, Expr::NameExpr(_)) {
                 let mut silent: Diags = Vec::new();
                 _infer(ast, argument, &operand_cx, value_types, &mut silent, None);
             } else {
-                _infer(ast, argument, &operand_cx, value_types, diagnostics, None);
+                _infer(ast, argument, &operand_cx, value_types, &mut own, None);
             }
         }
+        // The way for the callee reads the types of the arguments.
+        diagnostics.push(_unknown_function_diagnostic(
+            ast,
+            cx.shadows,
+            expression,
+            &function_name,
+            Some(cx),
+            Some(&value_types.items),
+        ));
+        diagnostics.append(&mut own);
         return unknown();
     }
     let diagnostic_count = diagnostics.len();
@@ -5289,6 +5857,12 @@ pub fn _call_value_type(
             names.extend(cx.suppressed_unknown_names.into_iter().flatten().cloned());
             _reads_erroneous_let(ast, whole, row_schema, lets.unwrap_or(&EMPTY_LETS), &names)
         });
+    if GROUPING_FLAG_NAMES.contains(&function_name.as_str()) && !is_flag(ast, whole) {
+        if !explained {
+            diagnostics.push(_grouping_flag_diagnostic(ast, expression, &function_name));
+        }
+        return unknown();
+    }
     let values = matches!(function_name.as_str(), "coalesce" | "nullif");
     let nulls = _null_reads(
         ast,
@@ -5310,6 +5884,22 @@ pub fn _call_value_type(
             true,
         );
         let Some(contextual) = contextual else {
+            // A wrong number of arguments is one whatever their types are.
+            let count = argument_types.len();
+            if !explained && (count < 2 || function_name == "nullif" && count != 2) {
+                let refuse = if function_name == "coalesce" {
+                    _coalesce_value_type
+                } else {
+                    _nullif_value_type
+                };
+                return refuse(
+                    ast,
+                    expression,
+                    &argument_types,
+                    type_expansions,
+                    diagnostics,
+                );
+            }
             // Beside an argument of unknown type the arguments of known type
             // must still have one type where two of them are of families that
             // do not compare, as the database then has no common type for
@@ -5335,6 +5925,20 @@ pub fn _call_value_type(
             return unknown();
         };
         argument_types = contextual;
+        constants_follow(
+            ast,
+            &call.arguments,
+            &mut argument_types,
+            value_types,
+            type_expansions,
+        );
+        count_declared_ints(
+            ast,
+            &call.arguments,
+            &mut argument_types,
+            value_types,
+            type_expansions,
+        );
         let null_number = if argument_types.len() < 2
             || _membership_canonical_type(ast, &argument_types, type_expansions).is_some()
         {
@@ -5362,6 +5966,17 @@ pub fn _call_value_type(
                     })
                 })
                 .collect();
+        } else if argument_types.len() > 1
+            && let Some(mixed) = decimal_beside_float(
+                ast,
+                whole,
+                &call.arguments,
+                &argument_types,
+                type_expansions,
+            )
+        {
+            diagnostics.push(mixed);
+            return unknown();
         }
         if function_name == "coalesce" {
             return _coalesce_value_type(
@@ -5382,6 +5997,13 @@ pub fn _call_value_type(
     }
 
     if function_name == "same_value" {
+        constants_follow(
+            ast,
+            &call.arguments,
+            &mut argument_types,
+            value_types,
+            type_expansions,
+        );
         return _same_value_call_type(
             ast,
             expression,
@@ -5514,6 +6136,26 @@ pub fn _call_value_type(
                 type_expansions,
                 false,
             ) {
+                // The decimal places that an exact quantile needs and no value can hold.
+                let value = (argument_types.first())
+                    .map(|value| _canonical_value_type(ast, value, type_expansions, false));
+                if let Some(refusal) = (value.as_ref())
+                    .and_then(|value| unknown_places_diagnostic(ast, expression, value))
+                {
+                    diagnostics.push(refusal);
+                    return unknown();
+                }
+                let quantile =
+                    (value.as_ref()).and_then(|value| quantile_digits(ast, expression, value));
+                if let Some(Err(fine)) = quantile {
+                    diagnostics.extend(_too_fine_diagnostic(
+                        ast,
+                        call.arguments.get(1).copied().unwrap_or(whole),
+                        fine,
+                        value.as_deref(),
+                        type_expansions,
+                    ));
+                }
                 return result_type;
             }
             if function_name == "string_agg" {
@@ -5587,7 +6229,7 @@ pub fn _call_value_type(
     }
     if function_name == "round" {
         if let Some(&value) = call.arguments.first()
-            && matches!(argument_types.len(), 1 | 2)
+            && matches!(argument_types.len(), 1..=3)
             && argument_types[0].kind == ValueTypeKind::Unknown
             && (
                 // An aggregate over fields of known type is Unknown only
@@ -5614,6 +6256,7 @@ pub fn _call_value_type(
             ast,
             expression,
             &argument_types,
+            &value_types.items,
             diagnostics,
             type_expansions,
             lets,
@@ -5683,6 +6326,30 @@ pub fn _call_value_type(
         &nulls,
     );
     let signature = _overload_signature(ast, signature, &argument_types, type_expansions);
+    let mut argument_types = argument_types;
+    for (index, argument) in call.arguments.iter().enumerate() {
+        match times::civil_text(ast, &signature, index, *argument, lets) {
+            None => {}
+            Some(true) => {
+                argument_types[index] =
+                    _builtin_value_type("Timestamp", EffectiveNullability::NonNull);
+            }
+            Some(false) => {
+                let refusal = _call_diagnostic(
+                    ast,
+                    expression,
+                    "PIE-S2104",
+                    &format!(
+                        "Invalid arguments for function {function_name}: the Text literal at position {} is no Timestamp; {}",
+                        index + 1,
+                        times::CIVIL_TEXT
+                    ),
+                );
+                diagnostics.push(with_suggestion(refusal, times::CIVIL_TEXT));
+                return unknown();
+            }
+        }
+    }
     if function_name == "abs" {
         // `abs` keeps an Int, Float or Decimal argument's type, so over an
         // argument of unknown type that no error explains it is a number of
@@ -5695,15 +6362,17 @@ pub fn _call_value_type(
                 _UNKNOWN_NUMBER.clone()
             };
         }
-        for name in ["Int", "Float"] {
+        for name in ["Int", "Float", "Duration"] {
             if _is_canonical_builtin(ast, &argument_types[0], name, type_expansions) {
                 return _builtin_value_type(name, argument_types[0].nullability);
             }
         }
     }
-    let kept = Digits((argument_types.first()).and_then(|argument| {
-        (argument.digits.0).filter(|digits| function_name == "abs" && digits.precision > 0)
-    }));
+    let kept = (argument_types.first().map(|argument| argument.digits))
+        .filter(|Digits(digits, _)| {
+            function_name == "abs" && digits.is_none_or(|digits| digits.precision > 0)
+        })
+        .unwrap_or_default();
     if explained
         && argument_types
             .iter()
@@ -5720,6 +6389,10 @@ pub fn _call_value_type(
         return unknown();
     }
 
+    if let Some(refusal) = times::dotted_refusal(ast, expression) {
+        diagnostics.push(refusal);
+        return unknown();
+    }
     if let Some((_, mismatch)) = _builtin_argument_mismatch(
         ast,
         expression,
@@ -5740,6 +6413,11 @@ pub fn _call_value_type(
         return unknown();
     }
 
+    if let Some(refusal) = times::call_refusal(ast, expression, lets) {
+        diagnostics.push(refusal);
+        return unknown();
+    }
+
     if function_name == "matches" {
         return _builtin_value_type("Bool", EffectiveNullability::Unknown);
     }
@@ -5748,6 +6426,11 @@ pub fn _call_value_type(
         .iter()
         .map(|argument_type| argument_type.nullability)
         .collect();
+    let kept = if function_name == "total_seconds" {
+        times::SECONDS
+    } else {
+        kept
+    };
     _with_digits(
         _builtin_value_type(&signature.return_type, _join_nullability(&nullabilities)),
         kept,
@@ -5798,14 +6481,14 @@ pub fn _builtin_argument_mismatch(
         }
         if _is_canonical_builtin(ast, argument_type, expected_name, type_expansions)
             || (signature.name == "abs"
-                && ["Int", "Float"]
+                && ["Int", "Float", "Duration"]
                     .iter()
                     .any(|name| _is_canonical_builtin(ast, argument_type, name, type_expansions)))
         {
             continue;
         }
         let expected = if signature.name == "abs" {
-            "Int, Float or Decimal"
+            "Int, Float, Decimal or Duration"
         } else if signature.name == "add_months" && position == 1 {
             "Date or Timestamp"
         } else {
@@ -5819,6 +6502,11 @@ pub fn _builtin_argument_mismatch(
             expected,
             &argument_type.resolved_type.name,
         );
+        let hint =
+            _canonical_resolved_type(ast, argument_type, type_expansions).and_then(|canonical| {
+                times::argument_hint(&signature.name, position, expected, &canonical.name)
+            });
+        let diagnostic = hint.map_or(diagnostic.clone(), |hint| hinted(&diagnostic, hint));
         return Some((position, diagnostic));
     }
     None
@@ -5930,6 +6618,22 @@ pub fn null_arithmetic_argument_diagnostics(
         }
     }
     found
+}
+
+/// The errors of `reported` at a part of `argument`, a conditional that an aggregate takes: each
+/// says at its place why the argument has no type.
+#[must_use]
+pub fn conditional_part_errors(ast: &Ast, argument: Expr, reported: &[Arc<Diagnostic>]) -> Diags {
+    if !matches!(argument, Expr::ConditionalExpr(_)) {
+        return Vec::new();
+    }
+    let whole = crate::py::span(ast, argument.raw());
+    let own = _span_location(whole);
+    (reported.iter())
+        .filter(|error| error.severity == Severity::Error && error.location != own)
+        .filter(|error| crate::semantic::emission_warnings::_holds_span(whole, &error.location))
+        .cloned()
+        .collect()
 }
 
 /// py: `semantic/expressions.py:4817`
@@ -6462,13 +7166,7 @@ pub fn _coalesce_value_type(
         EffectiveNullability::Nullable
     };
     Arc::new(ValueType {
-        digits: _branch_digits(
-            ast,
-            &canonical,
-            &ast.get(expression).arguments,
-            argument_types,
-            type_expansions,
-        ),
+        digits: _branch_digits(ast, &canonical, argument_types, type_expansions),
         resolved_type: canonical,
         nullability,
         kind: ValueTypeKind::Known,
@@ -6480,19 +7178,19 @@ pub fn _report_extremum_at_call(
     ast: &Ast,
     expression: Id<ConditionalExpr>,
     written: &(String, Expr, Expr, Vec<Expr>),
+    argument_types: &[Arc<ValueType>],
     diagnostics: &mut Diags,
     reported: usize,
     row_schema: &RowSchema,
-    bare_value_types: Option<&NameTypes>,
-    bare_value_expressions: Option<Lets<'_>>,
+    cx: &Infer<'_>,
 ) {
     let (name, first, second, parts) = written;
     let nulls = _null_reads(
         ast,
         &[*first, *second],
         row_schema,
-        bare_value_types,
-        bare_value_expressions,
+        cx.bare_value_types,
+        cx.bare_value_expressions,
         true,
         None,
     );
@@ -6505,13 +7203,23 @@ pub fn _report_extremum_at_call(
             "Invalid argument types for function {name}: expected same canonical comparable type"
         ),
     };
-    let reported_at = Arc::new(Diagnostic::new(
-        "PIE-S2104",
-        Severity::Error,
-        message,
-        _span_location(&ast.get(expression).span),
-        None,
-    ));
+    let whole = Expr::ConditionalExpr(expression);
+    let mixed = decimal_beside_float(
+        ast,
+        whole,
+        &[*first, *second],
+        argument_types,
+        cx.type_expansions,
+    );
+    let reported_at = mixed.unwrap_or_else(|| {
+        Arc::new(Diagnostic::new(
+            "PIE-S2104",
+            Severity::Error,
+            message,
+            _span_location(&ast.get(expression).span),
+            None,
+        ))
+    });
     let unwritten: HashSet<Arc<SourceLocation>> = parts
         .iter()
         .map(|&part| _span_location(span_of(ast, part)))
@@ -6611,11 +7319,13 @@ pub fn _same_value_call_type(
         );
     }
     if let Some(expected) = expected {
+        let problem = misspelled(ast, argument_types, &literals, type_expansions)
+            .unwrap_or_else(|| format!("expected {expected}"));
         diagnostics.push(_call_diagnostic(
             ast,
             expression,
             "PIE-S2104",
-            &format!("Invalid argument types for function same_value: expected {expected}"),
+            &format!("Invalid argument types for function same_value: {problem}"),
         ));
         return unknown();
     }
@@ -6645,13 +7355,7 @@ pub fn _nullif_value_type(
     };
     let left_nullability = argument_types[0].nullability;
     Arc::new(ValueType {
-        digits: _branch_digits(
-            ast,
-            &canonical,
-            &ast.get(expression).arguments,
-            argument_types,
-            type_expansions,
-        ),
+        digits: _branch_digits(ast, &canonical, argument_types, type_expansions),
         resolved_type: canonical,
         nullability: if left_nullability == EffectiveNullability::NonNull {
             EffectiveNullability::Nullable
@@ -6857,7 +7561,7 @@ pub fn _contextual_null_literal_type(resolved: &NullType) -> Arc<ValueType> {
         resolved_type,
         nullability: EffectiveNullability::Nullable,
         kind: ValueTypeKind::Known,
-        digits: Digits(Some(decimal_types::NULL)),
+        digits: Digits(Some(decimal_types::NULL), false),
     })
 }
 
@@ -6974,7 +7678,7 @@ pub fn _sign_value_type(
     if !(_is_canonical_builtin(ast, argument_type, "Int", type_expansions)
         || _is_canonical_builtin(ast, argument_type, "Decimal", type_expansions))
     {
-        diagnostics.push(_call_diagnostic(
+        let refusal = _call_diagnostic(
             ast,
             expression,
             "PIE-S2104",
@@ -6982,7 +7686,14 @@ pub fn _sign_value_type(
                 "Invalid argument type for function sign at position 1: expected Int or Decimal, got {}",
                 argument_type.resolved_type.name
             ),
-        ));
+        );
+        let way = _is_canonical_builtin(ast, argument_type, "Float", type_expansions)
+            .then(|| {
+                let value = written_name(ast, ast.get(expression).arguments[0]);
+                python_words::way(Kind::Operator, "sign Float", "", &[value]).map(|way| way.text)
+            })
+            .flatten();
+        diagnostics.push(with_way(refusal, way));
         return unknown();
     }
     _builtin_value_type("Int", argument_type.nullability)
@@ -7052,6 +7763,17 @@ fn _calendar_argument_mismatch(
             argument_types[index].resolved_type.name
         ),
     );
+    let hint = _canonical_resolved_type(ast, &argument_types[index], type_expansions).and_then(
+        |canonical| {
+            times::argument_hint(
+                &_callee_name(ast, expression),
+                index + 1,
+                "Date or Timestamp",
+                &canonical.name,
+            )
+        },
+    );
+    let diagnostic = hint.map_or(diagnostic.clone(), |hint| hinted(&diagnostic, hint));
     Some((index + 1, diagnostic))
 }
 
@@ -7180,46 +7902,83 @@ pub fn _round_value_type(
     ast: &Ast,
     expression: Id<CallExpr>,
     argument_types: &[Arc<ValueType>],
+    value_types: &TypeMap,
     diagnostics: &mut Diags,
     type_expansions: Option<&TypeExpansions>,
     lets: Option<&NameExprs>,
 ) -> Arc<ValueType> {
-    if !matches!(argument_types.len(), 1 | 2) {
-        diagnostics.push(_call_diagnostic(
+    let refused = |detail: String| {
+        _call_diagnostic(
             ast,
             expression,
             "PIE-S2104",
-            &format!(
-                "Invalid arguments for function round: expected 1 or 2, got {}",
-                argument_types.len()
-            ),
-        ));
+            &format!("Invalid arguments for function round{detail}"),
+        )
+    };
+    if !matches!(argument_types.len(), 1..=3) {
+        diagnostics.push(refused(format!(
+            ": expected 1 to 3, got {}",
+            argument_types.len()
+        )));
         return unknown();
     }
     let value = &argument_types[0];
+    let arguments = &ast.get(expression).arguments;
     if _is_canonical_builtin(ast, value, "Float", type_expansions) {
         if argument_types.len() == 1 {
             return _builtin_value_type("Float", value.nullability);
         }
     } else if _is_canonical_builtin(ast, value, "Decimal", type_expansions) {
-        let rounded = |places: i128| {
-            // At most 30 places never pass the 38 that a computed value holds.
-            let digits = (value.digits.0)
-                .and_then(|digits| decimal_types::rounded(digits, places)?.ok())
-                .map(|rounded| rounded.digits);
-            _with_digits(
-                _builtin_value_type("Decimal", value.nullability),
-                Digits(digits),
-            )
+        let places = match arguments.get(1) {
+            None => Some(0),
+            Some(&places) => match _static_literal(ast, places, lets) {
+                Some(StaticLiteral::Int(Some(places))) => decimal_quotients::round_places(places),
+                _ => None,
+            },
         };
-        if argument_types.len() == 1 {
-            return rounded(0);
+        let mode = match arguments.get(2) {
+            None => Ok(Rounding::HalfAwayFromZero),
+            Some(&mode) => _rounding_mode(ast, mode, lets),
+        };
+        if let (Some(_), Err(problem), Some(&written)) = (places, &mode, arguments.get(2)) {
+            let mut refusal = refused(format!(": {problem}"));
+            if let Some((_, way)) = problem.split_once("; ") {
+                let at = _span_location(span_of(ast, written));
+                let text = "\"half_away_from_zero\"";
+                refusal = with_suggestion(refusal, way);
+                if stands_there(ast, written) {
+                    refusal = refusal.with_fix(format!("Write {text}"), at, text);
+                }
+            }
+            diagnostics.push(refusal);
+            return unknown();
         }
-        let scale = _static_literal(ast, ast.get(expression).arguments[1], lets);
-        if let Some(StaticLiteral::Int(Some(scale))) = scale
-            && (-30..=30).contains(&scale)
-        {
-            return rounded(scale);
+        if let (Some(places), Ok(mode)) = (places, mode) {
+            let read = _round_fraction(ast, arguments[0], value_types, type_expansions);
+            let digits = read.read(|part| {
+                let digits = value_types.get(part);
+                digits
+                    .and_then(|part| _operand_digits(ast, part, type_expansions))
+                    .ok_or(())
+            });
+            let digits = digits.ok();
+            // A project, whose analysis expands no type, takes the digits of its contract.
+            if type_expansions.is_some() && digits.is_none() && arguments.len() == 3 {
+                diagnostics.push(refused(
+                    ": a bare Decimal has no digits to round exactly; declare its field as \
+                     Decimal(p, s)"
+                        .to_owned(),
+                ));
+                return unknown();
+            }
+            // At most 30 places never pass the 38 that a computed value holds.
+            let digits = digits
+                .and_then(|digits| digits.at(places, mode).ok())
+                .map(|rounded| rounded.digits);
+            return _with_digits(
+                _builtin_value_type("Decimal", value.nullability),
+                Digits(digits, false),
+            );
         }
     }
     // A value of unknown type, such as a refused aggregate, has nothing to
@@ -7230,13 +7989,197 @@ pub fn _round_value_type(
         ": write round(value) with a Decimal or Float value, or round(value, digits) with a \
          Decimal value and digits an Int literal from -30 to 30"
     };
-    diagnostics.push(_call_diagnostic(
-        ast,
-        expression,
-        "PIE-S2104",
-        &format!("Invalid arguments for function round{hint}"),
-    ));
+    let float = _is_canonical_builtin(ast, value, "Float", type_expansions);
+    let places = arguments
+        .get(1)
+        .and_then(|&places| match _static_literal(ast, places, lets) {
+            Some(StaticLiteral::Int(Some(places))) => i32::try_from(places).ok(),
+            _ => None,
+        });
+    let of = if float {
+        "Float"
+    } else if _is_canonical_builtin(ast, value, "Int", type_expansions) {
+        "Int"
+    } else {
+        ""
+    };
+    let places = places.or((arguments.len() == 1).then_some(0));
+    let way = (arguments.len() < 3 && places.is_some())
+        .then(|| rounding_way(written_name(ast, arguments[0]), of, places))
+        .flatten();
+    diagnostics.push(with_way(refused(hint.to_owned()), way));
     unknown()
+}
+
+/// The mode that the third argument of `round` writes, or what is wrong with it.
+pub(crate) fn _rounding_mode(
+    ast: &Ast,
+    mode: Expr,
+    lets: Option<&NameExprs>,
+) -> Result<Rounding, String> {
+    let written = match _static_literal(ast, mode, lets) {
+        Some(StaticLiteral::Str(written)) => Some(written),
+        _ => None,
+    };
+    if let Some(mode) = written.as_deref().and_then(Rounding::named) {
+        return Ok(mode);
+    }
+    let names: Vec<String> = ROUNDINGS
+        .iter()
+        .map(|(name, _)| format!("\"{name}\""))
+        .collect();
+    let (last, names) = names.split_last().ok_or_else(String::new)?;
+    let hint = if written.as_deref() == Some("half_up") {
+        "; write \"half_away_from_zero\" for a tie that rounds away from zero"
+    } else {
+        ""
+    };
+    Err(format!(
+        "the rounding mode is a Text literal, one of {} or {last}{hint}",
+        names.join(", ")
+    ))
+}
+
+/// The one exact fraction that a `round` over `value` takes (rule R).
+pub fn _round_fraction(
+    ast: &Ast,
+    value: Expr,
+    value_types: &TypeMap,
+    type_expansions: Option<&TypeExpansions>,
+) -> Fraction<Expr> {
+    decimal_quotients::fraction(value, &|value: &Expr| {
+        let decimal = value_types.get(value).is_some_and(|value_type| {
+            _is_canonical_builtin(ast, value_type, "Decimal", type_expansions)
+        });
+        if decimal {
+            _decimal_part(ast, *value)
+        } else {
+            Part::Whole
+        }
+    })
+}
+
+/// What the Decimal `value` is to that fraction.
+pub fn _decimal_part(ast: &Ast, value: Expr) -> Part<Expr> {
+    match value {
+        Expr::BinaryExpr(id) => {
+            let node = ast.get(id);
+            let (left, right) = (node.left, node.right);
+            match node.operator.as_str() {
+                "/" => Part::Quotient(left, right),
+                "*" => Part::Times(left, right),
+                "+" => Part::Plus(left, right),
+                "-" => Part::Minus(left, right),
+                _ => Part::Of(vec![left, right]),
+            }
+        }
+        Expr::UnaryExpr(id) if ast.get(id).operator == "-" => Part::Negated(ast.get(id).operand),
+        Expr::UnaryExpr(id) => Part::Signed(ast.get(id).operand),
+        Expr::ConditionalExpr(id) => {
+            let node = ast.get(id);
+            Part::Of(vec![node.when_true, node.when_false])
+        }
+        Expr::CastExpr(id) => Part::Of(vec![ast.get(id).value]),
+        Expr::CallExpr(id) => match (
+            semantic_aggregate_call_name(ast, value).as_deref(),
+            &ast.get(id).arguments[..],
+        ) {
+            (Some("avg"), [argument]) => Part::Average(*argument),
+            (Some(_), _) => Part::Whole,
+            (None, _) if _callee_name(ast, id) == "round" => Part::Whole,
+            (None, arguments) => Part::Of(arguments.to_vec()),
+        },
+        _ => Part::Whole,
+    }
+}
+
+/// PIE-S2115: what a `round` with fewer places than its value does to a quotient that is
+/// already rounded, with the way to round once; None for any other `round`.
+pub fn round_of_a_rounded_quotient(
+    ast: &Ast,
+    expression: Id<CallExpr>,
+    value_types: &TypeMap,
+    type_expansions: Option<&TypeExpansions>,
+) -> Option<String> {
+    let scale = |value| value_types.get(&value)?.digits.0.map(|digits| digits.scale);
+    // The places that a `round` keeps, where they are fewer than those of its value: 12, the fewest
+    // of a quotient of declared digits, where its digits are not known.
+    let shortened = |round: Id<CallExpr>| {
+        let arguments = &ast.get(round).arguments;
+        let places = match arguments.get(1) {
+            None => 0,
+            Some(&places) => match _static_literal(ast, places, None)? {
+                StaticLiteral::Int(places) => places?,
+                StaticLiteral::Str(_) => return None,
+            },
+        };
+        let least = || decimal_quotients::least_places(0);
+        let read = scale(*arguments.first()?).unwrap_or_else(least);
+        (places < i128::from(read)).then_some(places)
+    };
+    let &value = ast.get(expression).arguments.first()?;
+    let value_type = value_types.get(&value)?;
+    if !_is_canonical_builtin(ast, value_type, "Decimal", type_expansions) {
+        return None;
+    }
+    let first = holds_rounded_constant(ast, value, &|round| shortened(round).is_some());
+    if !value_type.digits.1 && !first {
+        return None;
+    }
+    let places = shortened(expression)?;
+    // One fraction is rounded once, unless a value that it reads is rounded already.
+    let fraction = _round_fraction(ast, value, value_types, type_expansions);
+    let is_rounded = |value: &Expr| value_types.get(value).is_some_and(|read| read.digits.1);
+    let operands = match &fraction.core {
+        Core::Quotient(left, right) => Some(vec![left, right]),
+        Core::Average(_) => Some(Vec::new()),
+        Core::Value(_) => None,
+    };
+    let mut twice: Vec<Expr> = Vec::new();
+    if let Some(operands) = operands {
+        let read = (operands.into_iter()).chain(fraction.steps.iter().filter_map(Step::value));
+        twice.extend(read.filter(|value| is_rounded(value)));
+        if twice.is_empty() && !first {
+            return None;
+        }
+    }
+    let held = |value| match scale(value) {
+        Some(scale) => format!(" already, at {scale} decimal places"),
+        None => " already".to_owned(),
+    };
+    let name_of = |value| match as_written(ast, value) {
+        Expr::NameExpr(id) => Some(ast.get(id).name.clone()),
+        Expr::DottedNameExpr(id) => ast.get(id).parts.last().cloned(),
+        _ => None,
+    };
+    if let Some(name) = name_of(value) {
+        return Some(format!(
+            "`{name}` holds a quotient or an average that is rounded{}, so this `round` rounds it \
+             twice; round once where it is computed, such as `{name} = round(a / b, {places})`",
+            held(value)
+        ));
+    }
+    // The name behind which a value of the one quotient is rounded.
+    while let Some(value) = twice.pop() {
+        if let Some(name) = name_of(value) {
+            return Some(format!(
+                "`{name}` holds a quotient or an average that is rounded{}, so this `round` rounds \
+                 it twice; divide once, by reading what `{name}` is computed from, such as \
+                 `round(a / (b * c), {places})`",
+                held(value)
+            ));
+        }
+        let parts = _children(ast, value.raw()).into_iter();
+        twice.extend(
+            parts
+                .filter_map(|part| Expr::of(ast, part))
+                .filter(|part| is_rounded(part)),
+        );
+    }
+    Some(format!(
+        "this value holds a quotient or an average that is rounded before `round` reads it, so it \
+         is rounded twice; round one quotient, such as `round(100 * part / whole, {places})`"
+    ))
 }
 
 /// py: `semantic/expressions.py:5845`
@@ -7277,6 +8220,17 @@ pub fn _date_trunc_value_type(
             return _builtin_value_type("Timestamp", value.nullability);
         }
     }
+    if _is_canonical_builtin(ast, value, "Instant", type_expansions) {
+        let refusal = _call_diagnostic(
+            ast,
+            expression,
+            "PIE-S2104",
+            "Invalid arguments for function date_trunc: an Instant has no calendar",
+        );
+        let hint = "write `date_trunc(\"day\", local(i, \"UTC\"))`";
+        diagnostics.push(hinted(&refusal, hint.to_owned()));
+        return unknown();
+    }
     // A known unit beside a value of unknown type, such as a refused aggregate,
     // has nothing to rewrite in this call.
     let hint = if unit_text.is_some_and(timestamp_unit) && value.kind == ValueTypeKind::Unknown {
@@ -7302,7 +8256,7 @@ pub fn _invalid_substr_bounds_diagnostic(ast: &Ast, expression: Id<CallExpr>) ->
         ast,
         expression,
         "PIE-S2104",
-        "Invalid arguments for function substr: start must be a positive Int literal and count must be \
+        "Invalid arguments for function substr: start must be a positive Int literal (the first character is at 1) and count must be \
          a non-negative Int literal",
     )
 }
@@ -7377,8 +8331,10 @@ pub fn _call_argument_types(
     let whole = Expr::CallExpr(expression);
     if cx.allow_aggregate_projection
         && is_semantic_aggregate_call(ast, whole)
-        // A `quantile` fraction, its second argument, is a literal.
+        // A `quantile` fraction, its second argument, is a literal. `string_agg` takes two
+        // arguments, so nothing refuses one alone but that argument's own error or the count.
         && call.arguments.len() == if function_name == "quantile" { 2 } else { 1 }
+        && function_name != "string_agg"
         && !contains_semantic_aggregate(ast, call.arguments[0])
     {
         let argument = call.arguments[0];
@@ -7472,7 +8428,7 @@ pub fn _call_argument_types(
         {
             diagnostics.extend(temporary_diagnostics);
         } else if !temporary_diagnostics.is_empty() {
-            let null_errors = null_arithmetic_argument_diagnostics(
+            let mut kept = null_arithmetic_argument_diagnostics(
                 ast,
                 cx.shadows,
                 argument,
@@ -7482,22 +8438,22 @@ pub fn _call_argument_types(
                 cx.type_expansions,
                 &temporary_diagnostics,
             );
+            kept.extend(conditional_part_errors(
+                ast,
+                argument,
+                &temporary_diagnostics,
+            ));
             diagnostics.extend(
                 temporary_diagnostics
                     .into_iter()
-                    .filter(|diagnostic| null_errors.contains(diagnostic)),
+                    .filter(|diagnostic| kept.contains(diagnostic)),
             );
         }
         let mut types = vec![argument_type];
         for &fraction in &call.arguments[1..] {
-            types.push(_infer(
-                ast,
-                fraction,
-                &operand_cx,
-                value_types,
-                diagnostics,
-                None,
-            ));
+            let written = _infer(ast, fraction, &operand_cx, value_types, diagnostics, None);
+            type_quantile_fraction(ast, fraction, &types[0], value_types);
+            types.push(value_types.get(&fraction).cloned().unwrap_or(written));
         }
         return (types, HashSet::new());
     }
@@ -7567,6 +8523,7 @@ pub fn _aggregate_value_type(
     }
     let refused = if window {
         extremum_reads_let(ast, &function_name, argument, let_expansions, row_schema)
+            && renamed_field(ast, argument, let_expansions).is_none()
     } else {
         extremum_refuses_let(ast, &function_name, argument, let_expansions, row_schema)
     };
@@ -7582,7 +8539,14 @@ pub fn _aggregate_value_type(
     {
         return None;
     }
-    semantic_projection_aggregate_result_value_type(&function_name, Some(&argument_types[0]))
+    let result =
+        semantic_projection_aggregate_result_value_type(&function_name, Some(&argument_types[0]))?;
+    Some(with_quantile_digits(
+        ast,
+        expression,
+        Some(&argument_types[0]),
+        result,
+    ))
 }
 
 /// py: `semantic/expressions.py:6199`
@@ -7600,7 +8564,221 @@ pub fn _append_invalid_count_context_diagnostic(
 /// py: `semantic/expressions.py:6211`
 #[must_use]
 pub fn _literal_value_type(ast: &Ast, expression: Id<LiteralExpr>) -> Arc<ValueType> {
-    resolved_literal_value_type(&ast.get(expression).value)
+    let mut value = &ast.get(expression).value;
+    // A bound Decimal keeps the digits of the number that the source writes in its place.
+    if let (LiteralValue::Decimal(_), Some(written)) =
+        (value, ast.replaced_literal(expression.raw()))
+    {
+        value = &ast.get(written).value;
+    }
+    let value_type = resolved_literal_value_type(value);
+    match ast.literal_origin(expression.raw()) {
+        Some(LiteralOrigin::Decimal(precision, scale)) => {
+            let digits = Digits(Some(DecimalType { precision, scale }), value_type.digits.1);
+            _with_digits(value_type, digits)
+        }
+        // An `Int` constant has the digits of any `Int`, whatever its value.
+        Some(origin) if origin.is_declared() => _with_digits(value_type, Digits::default()),
+        _ => value_type,
+    }
+}
+
+/// The type of `Decimal(...)` over a number literal under signs, the form of a Decimal constant;
+/// None for any other cast, and for digits that the literal does not fit.
+#[must_use]
+pub fn decimal_constant_type(ast: &Ast, expression: Id<CastExpr>) -> Option<Arc<ValueType>> {
+    let node = ast.get(expression);
+    let number = constant_value(ast, node.value)?;
+    let target = ast.get(node.target);
+    if target.name != "Decimal" || target.nullability != Nullability::Implicit {
+        return None;
+    }
+    let digits = match _decimal_precision_scale_fact(ast, node.target).0 {
+        Some(declared) if number.misfit(declared.precision, declared.scale).is_some() => {
+            return None;
+        }
+        Some(declared) => DecimalType {
+            precision: declared.precision,
+            scale: declared.scale,
+        },
+        None if target.arguments.is_empty() => constant_digits(ast, node.value)?,
+        None => return None,
+    };
+    Some(_with_digits(
+        _builtin_value_type("Decimal", EffectiveNullability::NonNull),
+        Digits(Some(digits), false),
+    ))
+}
+
+/// Rule L4: beside a Float a number constant is a Float, the binary64 nearest its digits; beside
+/// a Decimal an `Int` literal that no `Int` holds is the Decimal of its digits. `value_types`
+/// says so of each node, and every reader takes a literal's value by that type.
+pub fn constants_follow(
+    ast: &Ast,
+    operands: &[Expr],
+    operand_types: &mut [Arc<ValueType>],
+    value_types: &mut TypeMap,
+    type_expansions: Option<&TypeExpansions>,
+) {
+    let beside = |name| {
+        (operand_types.iter())
+            .any(|operand_type| _is_canonical_builtin(ast, operand_type, name, type_expansions))
+    };
+    let (float, decimal) = (beside("Float"), beside("Decimal"));
+    if !float && !decimal {
+        return;
+    }
+    for (operand, operand_type) in operands.iter().zip(operand_types) {
+        let Some(nodes) = free_constant(ast, *operand) else {
+            continue;
+        };
+        if !float {
+            // A literal under signs only: no digits past 65 make a value.
+            let literal = matches!(nodes.last(), Some(Expr::LiteralExpr(_)))
+                && (nodes.iter())
+                    .all(|node| matches!(node, Expr::LiteralExpr(_) | Expr::UnaryExpr(_)));
+            let held = || {
+                constant_value(ast, *operand).is_some_and(|value| value.integer::<i64>().is_some())
+            };
+            if !literal || !_is_builtin(operand_type, "Int") || held() {
+                continue;
+            }
+        }
+        for node in nodes.into_iter().rev() {
+            let known = value_types
+                .get(&node)
+                .or_else(|| (node == *operand).then_some(&*operand_type));
+            let Some(node_type) = known.cloned() else {
+                continue;
+            };
+            let typed = _builtin_value_type(
+                if float { "Float" } else { "Decimal" },
+                node_type.nullability,
+            );
+            let typed = if float {
+                typed
+            } else {
+                _with_digits(typed, node_type.digits)
+            };
+            if node == *operand {
+                *operand_type = typed.clone();
+            }
+            value_types.insert(node, typed);
+        }
+    }
+}
+
+/// [`constants_follow`] for the value and the two bounds of a chain, which compares each pair by
+/// itself: two exact numbers of it that do not compare as Floats do keep their digits.
+fn chain_constants_follow(
+    ast: &Ast,
+    operands: &[Expr; 3],
+    operand_types: &mut [Arc<ValueType>; 3],
+    value_types: &mut TypeMap,
+    type_expansions: Option<&TypeExpansions>,
+) {
+    let is =
+        |at: usize, name| _is_canonical_builtin(ast, &operand_types[at], name, type_expansions);
+    let exact = |at| is(at, "Int") || is(at, "Decimal");
+    let digits = |at: usize| _operand_digits(ast, &operand_types[at], type_expansions);
+    let apart = |bound| {
+        !matches!((digits(0), digits(bound)), (Some(value), Some(bound))
+            if decimal_types::compare_as_floats(value, bound))
+    };
+    let kept = [(1, 2), (2, 1)]
+        .into_iter()
+        .find(|&(bound, float)| exact(0) && exact(bound) && is(float, "Float") && apart(bound));
+    let [value, lower, upper] = operand_types;
+    if let Some((bound, _)) = kept {
+        let other = if bound == 1 { lower } else { upper };
+        let mut pair = [Arc::clone(value), Arc::clone(other)];
+        let both = [operands[0], operands[bound]];
+        constants_follow(ast, &both, &mut pair, value_types, type_expansions);
+        [*value, *other] = pair;
+    } else {
+        constants_follow(ast, operands, operand_types, value_types, type_expansions);
+    }
+}
+
+/// Rule L4 for the fraction of a `quantile`: beside Decimals it keeps its digits, as a position
+/// among them is exact, and beside any other value it is a Float.
+pub fn type_quantile_fraction(
+    ast: &Ast,
+    fraction: Expr,
+    argument_type: &ValueType,
+    value_types: &mut TypeMap,
+) {
+    let Some(written) = value_types.get(&fraction).cloned() else {
+        return;
+    };
+    if !_is_builtin(argument_type, "Decimal") {
+        let float = _builtin_value_type("Float", EffectiveNullability::NonNull);
+        constants_follow(ast, &[fraction], &mut [written, float], value_types, None);
+    }
+}
+
+/// Rule T1: a read of an `Int` constant that a Decimal operation takes counts as any `Int`, so
+/// that no value of the constant changes the type of the result.
+fn count_declared_ints(
+    ast: &Ast,
+    operands: &[Expr],
+    operand_types: &mut [Arc<ValueType>],
+    value_types: &mut TypeMap,
+    type_expansions: Option<&TypeExpansions>,
+) {
+    if !(operand_types.iter())
+        .any(|operand_type| _is_canonical_builtin(ast, operand_type, "Decimal", type_expansions))
+    {
+        return;
+    }
+    for (operand, operand_type) in operands.iter().zip(operand_types) {
+        if let Some(counted) = note_declared_int(ast, *operand, value_types) {
+            *operand_type = counted;
+        }
+    }
+}
+
+/// `value_types` with the digits of any `Int` for `expression` and what stands under its signs,
+/// where it reads an `Int` constant; its type then.
+fn note_declared_int(
+    ast: &Ast,
+    expression: Expr,
+    value_types: &mut TypeMap,
+) -> Option<Arc<ValueType>> {
+    let mut nodes = vec![expression];
+    let literal = loop {
+        match *nodes.last()? {
+            Expr::UnaryExpr(id) => nodes.push(ast.get(id).operand),
+            Expr::LiteralExpr(id) => break id,
+            _ => return None,
+        }
+    };
+    if !ast
+        .literal_origin(literal.raw())
+        .is_some_and(LiteralOrigin::is_declared)
+        || !matches!(ast.get(literal).value, LiteralValue::Int(_))
+        || !nodes
+            .iter()
+            .all(|node| (value_types.get(node)).is_some_and(|known| _is_builtin(known, "Int")))
+    {
+        return None;
+    }
+    let counted = _with_digits(
+        _builtin_value_type("Int", EffectiveNullability::NonNull),
+        Digits(Some(decimal_types::INT), false),
+    );
+    for node in nodes {
+        value_types.insert(node, Arc::clone(&counted));
+    }
+    Some(counted)
+}
+
+/// Whether the `Int` literal `written`, of the type `value_type`, counts as any `Int` beside a
+/// Decimal, not as the digits that it writes.
+#[must_use]
+pub fn counts_as_any_int(value_type: &ValueType, written: &str) -> bool {
+    value_type.digits.0 == Some(decimal_types::INT)
+        && decimal_types::int_literal(written) != decimal_types::INT
 }
 
 /// py: `semantic/expressions.py:6217`
@@ -7610,12 +8788,27 @@ pub fn resolved_literal_value_type(value: &LiteralValue) -> Arc<ValueType> {
         LiteralValue::Bool(_) => "Bool",
         LiteralValue::Str(_) => "Text",
         LiteralValue::Int(_) => "Int",
-        LiteralValue::Float(_) | LiteralValue::Decimal(_) => "Float",
+        LiteralValue::Float(_) => "Float",
+        LiteralValue::Decimal(_) => "Decimal",
         LiteralValue::DateTime(_) => "Timestamp", // a read of a Timestamp constant
         LiteralValue::Date(_) => "Date",          // a read of a Date constant
         LiteralValue::None => return unknown(),
     };
-    _builtin_value_type(name, EffectiveNullability::NonNull)
+    let digits = match value {
+        LiteralValue::Int(value) => Some(decimal_types::int_literal(&value.decimal_unlimited())),
+        LiteralValue::Decimal(_) => ConstantNumber::literal(value).and_then(|number| {
+            let (precision, scale) = number.precision_scale();
+            Some(DecimalType {
+                precision: i64::try_from(precision).ok()?,
+                scale: i64::try_from(scale).ok()?,
+            })
+        }),
+        _ => None,
+    };
+    _with_digits(
+        _builtin_value_type(name, EffectiveNullability::NonNull),
+        Digits(digits, ConstantNumber::rounded_by(value).is_some()),
+    )
 }
 
 /// `value_type` with other digits.
@@ -7626,79 +8819,77 @@ pub fn _with_digits(value_type: Arc<ValueType>, digits: Digits) -> Arc<ValueType
     value_type
 }
 
-/// The digits of an `Int` literal written at `expression`, also under signs; None for every other
-/// value, one that a name reads included: the value of a constant or a `let` changes no type.
+/// The digits `value_type` has beside a Decimal: a Decimal's own, where they are known, and an
+/// `Int`'s.
 #[must_use]
-pub fn written_digits(ast: &Ast, expression: Expr) -> Option<DecimalType> {
-    match expression {
-        Expr::LiteralExpr(literal) if !ast.reads_constant(literal) => {
-            match &ast.get(literal).value {
-                LiteralValue::Int(value) => {
-                    Some(decimal_types::int_literal(&value.decimal_unlimited()))
-                }
-                _ => None,
-            }
-        }
-        Expr::UnaryExpr(sign) if ast.get(sign).operator != "not" => {
-            written_digits(ast, ast.get(sign).operand)
-        }
-        _ => None,
-    }
-}
-
-/// The digits that `operand` of `value_type` has beside a Decimal: a Decimal's own, where they are
-/// known, and an `Int`'s.
-fn _operand_digits(
+pub fn _operand_digits(
     ast: &Ast,
-    operand: Expr,
     value_type: &ValueType,
     type_expansions: Option<&TypeExpansions>,
 ) -> Option<DecimalType> {
-    if _is_canonical_builtin(ast, value_type, "Int", type_expansions) {
-        return Some(written_digits(ast, operand).unwrap_or(decimal_types::INT));
-    }
-    value_type.digits.0
+    let int = _is_canonical_builtin(ast, value_type, "Int", type_expansions);
+    (value_type.digits.0).or_else(|| int.then_some(decimal_types::INT))
 }
 
 /// The digits of one value of `branches`, whose common type is `resolved_type`.
-fn _branch_digits(
+#[must_use]
+pub fn _branch_digits(
     ast: &Ast,
     resolved_type: &ResolvedType,
-    branches: &[Expr],
-    branch_types: &[Arc<ValueType>],
+    branches: &[Arc<ValueType>],
     type_expansions: Option<&TypeExpansions>,
 ) -> Digits {
     let decimal = resolved_type.kind != TypeKind::Unknown
-        && branch_types
+        && branches
             .iter()
             .any(|branch| _is_canonical_builtin(ast, branch, "Decimal", type_expansions));
     let digits = || -> Option<Vec<_>> {
-        (branches.iter().zip(branch_types))
-            .map(|(branch, branch_type)| {
-                _operand_digits(ast, *branch, branch_type, type_expansions)
-            })
+        (branches.iter())
+            .map(|branch| _operand_digits(ast, branch, type_expansions))
             .collect()
     };
-    Digits(if decimal {
-        digits().map(|digits| decimal_types::branches(&digits).digits)
-    } else {
-        None
-    })
+    if !decimal {
+        return Digits::default();
+    }
+    let digits = digits().map(|digits| decimal_types::branches(&digits).digits);
+    let parts: Vec<_> = branches.iter().map(|branch| branch.digits).collect();
+    Digits::of(digits, &parts, false)
 }
 
-/// PIE-S2116: an operation whose exact value has more decimal places than a value can hold.
-fn _too_fine_diagnostic(ast: &Ast, expression: Expr, fine: TooFine) -> Arc<Diagnostic> {
-    Arc::new(Diagnostic::new(
+/// PIE-S2116: a product whose exact value has more decimal places than a value can hold, as one of
+/// four quotients of 12 places has, or a median or a quantile of `value`, at the fraction. No other
+/// operation has more places than an operand. In a project, whose analysis expands no type, the
+/// emission refuses the value.
+fn _too_fine_diagnostic(
+    ast: &Ast,
+    expression: Expr,
+    fine: TooFine,
+    value: Option<&ValueType>,
+    type_expansions: Option<&TypeExpansions>,
+) -> Option<Arc<Diagnostic>> {
+    type_expansions?;
+    let (way, more) = match value.and_then(|value| value.digits.0) {
+        None => (
+            "round an operand first, round(x, n)".to_owned(),
+            ", such as round(a * b, 12) * c",
+        ),
+        Some(value) => {
+            let holds = |value, places| decimal_types::quantile(value, places).is_ok();
+            let places = fine.scale - value.scale;
+            let written = matches!(expression, Expr::LiteralExpr(_));
+            (fewer_digits(value, places, written, holds), "")
+        }
+    };
+    Some(Arc::new(Diagnostic::new(
         "PIE-S2116",
         Severity::Error,
         format!(
-            "Invalid Decimal scale: the exact result needs {} decimal places; at most {}: round an \
-             operand first, round(x, n)",
+            "Invalid Decimal scale: the exact result needs {} decimal places; at most {}: {way}{more}",
             fine.scale, fine.most
         ),
         _span_location(span_of(ast, expression)),
-        Some("round an operand first, round(x, n)".into()),
-    ))
+        Some(way.into()),
+    )))
 }
 
 /// py: `semantic/expressions.py:6236`
@@ -7975,6 +9166,12 @@ pub fn _is_builtin(value_type: &ValueType, name: &str) -> bool {
     value_type.resolved_type.kind == TypeKind::Builtin && value_type.resolved_type.name == name
 }
 
+/// The name of `value_type` where it is a builtin type.
+fn builtin_name(value_type: &ValueType) -> Option<&str> {
+    let resolved = &value_type.resolved_type;
+    (resolved.kind == TypeKind::Builtin).then_some(resolved.name.as_str())
+}
+
 /// py: `semantic/expressions.py:6479`
 #[must_use]
 pub fn _is_canonical_builtin(
@@ -8009,9 +9206,6 @@ pub fn _invalid_operator_operands_diagnostic(
     expression: Expr,
     expected: &str,
 ) -> Arc<Diagnostic> {
-    if _DECIMAL_RULES.contains(&expected) {
-        return _ruled_operands_diagnostic(ast, expression, expected, _NO_DECIMAL_FLOAT_FORM);
-    }
     _operator_operands_diagnostic(ast, expression, &format!("expected {expected}"), None)
 }
 
@@ -8040,6 +9234,126 @@ pub fn _null_comparison_diagnostic(
     _operator_operands_diagnostic(ast, expression, &detail, None)
 }
 
+/// The part of `operand`, an operand of `parent`, that [`expression_text`] converts, and what it is
+/// an operand of.
+fn converted_part(ast: &Ast, parent: Expr, operand: Expr) -> (Expr, Expr) {
+    let free = |operand| free_constant(ast, operand).is_some();
+    let (mut parent, mut part) = (parent, operand);
+    while let Expr::BinaryExpr(id) = part {
+        let node = ast.get(id);
+        let next = match (free(node.left), free(node.right)) {
+            (true, false) => node.right,
+            (false, true) => node.left,
+            _ => break,
+        };
+        (parent, part) = (part, next);
+    }
+    (parent, part)
+}
+
+/// `diagnostic` with the quick fix `title`, which writes `text` for `part`, an operand of `parent`.
+pub(crate) fn with_operand_fix(
+    ast: &Ast,
+    diagnostic: Arc<Diagnostic>,
+    title: String,
+    (parent, part): (Expr, Expr),
+    text: String,
+) -> Arc<Diagnostic> {
+    let Some(read) = expression_text(ast, part, None) else {
+        return diagnostic;
+    };
+    let span = span_of(ast, part);
+    let mut location = _span_location(span);
+    // Every operator of a chain has the place of the chain, in each copy of it: the left one ends
+    // with its right operand. A constant folded there ends where the tree does not say, so its
+    // place does not hold what is `read`.
+    let last = match part {
+        Expr::BinaryExpr(id) if _text(span) == _text(span_of(ast, parent)) => {
+            Some(ast.get(id).right)
+        }
+        _ => None,
+    };
+    if let Some(last) = last {
+        let last = span_of(ast, last);
+        let location = Arc::make_mut(&mut location);
+        location.end_line = Some(last.end_line.into());
+        location.end_column = Some(last.end_column.into());
+    }
+    let open = last.is_some();
+    diagnostic.fixed(Fix {
+        title,
+        location,
+        text,
+        open,
+        read: Some(read),
+        also: Vec::new(),
+    })
+}
+
+/// `diagnostic` with `way`, if there is one, after its message and, where nothing is left open in
+/// it, as its suggestion.
+#[must_use]
+pub fn with_way(diagnostic: Arc<Diagnostic>, way: Option<String>) -> Arc<Diagnostic> {
+    match way {
+        Some(way) => {
+            let mut diagnostic = Arc::unwrap_or_clone(hinted(&diagnostic, way));
+            let way = diagnostic.suggestion.take();
+            let whole = |way: &PyStr| way.as_str().and_then(python_words::suggestion).is_some();
+            diagnostic.suggestion = way.filter(whole);
+            Arc::new(diagnostic)
+        }
+        None => diagnostic,
+    }
+}
+
+/// `diagnostic` with `hint` after its message and as its suggestion.
+fn hinted(diagnostic: &Diagnostic, hint: String) -> Arc<Diagnostic> {
+    Arc::new(Diagnostic {
+        message: pyvalue::pycat!(diagnostic.message, "; ", hint),
+        suggestion: Some(PyStr::from(hint)),
+        ..diagnostic.clone()
+    })
+}
+
+/// Whether the source writes the literal `expression` in its place. A constant's literal stands
+/// where its name does, and a `let` name is no literal: a quick fix there would replace the name
+/// and leave the text that is wrong.
+pub(crate) fn stands_there(ast: &Ast, expression: Expr) -> bool {
+    matches!(expression, Expr::LiteralExpr(id) if ast.declared_places(id).is_empty())
+}
+
+/// `diagnostic` with `suggestion`, which its message already names.
+pub(crate) fn with_suggestion(
+    diagnostic: Arc<Diagnostic>,
+    suggestion: impl Into<PyStr>,
+) -> Arc<Diagnostic> {
+    let mut diagnostic = Arc::unwrap_or_clone(diagnostic);
+    diagnostic.suggestion = Some(suggestion.into());
+    Arc::new(diagnostic)
+}
+
+/// The `refusal` of a number that the digits of `declared` do not hold, with the type that `needs`
+/// names (`ConstantNumber::misfit`) as its suggestion and its quick fix.
+#[must_use]
+pub fn declaring_digits(
+    ast: &Ast,
+    refusal: Arc<Diagnostic>,
+    needs: &str,
+    declared: Id<TypeExpr>,
+) -> Arc<Diagnostic> {
+    let Some((_, digits)) = needs.split_once("; declare ") else {
+        return refusal;
+    };
+    let declared = ast.get(declared);
+    let nullable = declared.nullability == Nullability::Nullable;
+    let text = format!("{digits}{}", if nullable { " | None" } else { "" });
+    with_suggestion(refusal, format!("declare {digits}")).with_fix(
+        format!("Declare {digits}"),
+        _span_location(&declared.span),
+        text,
+    )
+}
+
 /// py: `semantic/expressions.py:6537`
 #[must_use]
 pub fn _operator_operands_diagnostic(
@@ -8050,7 +9364,9 @@ pub fn _operator_operands_diagnostic(
 ) -> Arc<Diagnostic> {
     let operator = match expression {
         Expr::BetweenExpr(_) => "between".to_owned(),
-        Expr::ConditionalExpr(_) => "conditional".to_owned(),
+        Expr::ConditionalExpr(id) => {
+            written_extremum(ast, id).map_or_else(|| "conditional".to_owned(), |written| written.0)
+        }
         Expr::MembershipExpr(id) => if ast.get(id).negated { "not in" } else { "in" }.to_owned(),
         Expr::RelationMembershipExpr(id) => {
             if ast.get(id).negated { "not in" } else { "in" }.to_owned()
@@ -8058,12 +9374,18 @@ pub fn _operator_operands_diagnostic(
         Expr::UnaryExpr(id) => ast.get(id).operator.clone(),
         Expr::BinaryExpr(id) => ast.get(id).operator.clone(),
         Expr::ComparisonExpr(id) => ast.get(id).operator.clone(),
+        Expr::CallExpr(id) => _callee_name(ast, id),
         _ => unreachable!("an operator expression"),
+    };
+    let kind = match expression {
+        Expr::CallExpr(_) => "function",
+        Expr::ConditionalExpr(_) if operator != "conditional" => "function",
+        _ => "operator",
     };
     Arc::new(Diagnostic::new(
         "PIE-S2105",
         Severity::Error,
-        format!("Invalid operands for operator {operator}: {detail}"),
+        format!("Invalid operands for {kind} {operator}: {detail}"),
         _span_location(span_of(ast, expression)),
         suggestion.map(PyStr::from),
     ))
@@ -8091,23 +9413,37 @@ pub fn _invalid_cast_diagnostic(
     let target = _type_expression_text(ast, node.target);
     let plain =
         target_node.arguments.is_empty() && target_node.nullability == Nullability::Implicit;
-    // A cast to Float or Text is the form its hint would name, so it names only the rule.
-    let hint = if source == "Decimal" {
-        "no conversion from Decimal exists"
-    } else if target_node.name == "Text" && plain {
-        "only Int-to-Text conversion is supported"
-    } else if target_node.name == "Float" && plain {
-        "only Int-to-Float conversion is supported"
-    } else {
-        "only Int-to-Float conversion is supported; write Float(expression)"
+    let decimal = target_node.name == "Decimal" && target_node.nullability == Nullability::Implicit;
+    // A constructor is the form its hint would name, so it names only the rule.
+    let hint = match (target_node.name.as_str(), source.as_str()) {
+        ("Decimal", "Float") if decimal => {
+            "a Float is no exact decimal, and no conversion from Float to Decimal exists"
+        }
+        ("Decimal", "Text") if decimal => {
+            "Decimal takes an Int, a Decimal or the text of a number, such as Decimal(\"0.0001\"), \
+             and no Text value"
+        }
+        ("Decimal", _) if decimal => "Decimal takes an Int or a Decimal",
+        ("Text", _) if plain => "only Int-to-Text conversion is supported",
+        ("Float", _) if plain => "Float takes an Int or a Decimal",
+        _ => "write Decimal(expression), Float(expression) or Text(expression)",
     };
-    Arc::new(Diagnostic::new(
-        "PIE-S2105",
+    let refusal = Arc::new(Diagnostic::new(
+        if decimal && !matches!(source.as_str(), "Float" | "null" | "unknown") {
+            "PIE-S2104"
+        } else {
+            "PIE-S2105"
+        },
         Severity::Error,
         format!("Invalid cast from {source} to {target}: {hint}"),
         _span_location(&node.span),
         None,
-    ))
+    ));
+    // Python's `str(x)`.
+    let way = (plain && target_node.name == "Text" && value_type.kind == ValueTypeKind::Known)
+        .then(|| python_words::way(Kind::Call, "str", &source, &[written_name(ast, node.value)]))
+        .flatten();
+    with_way(refusal, way.map(|way| way.text))
 }
 
 /// The one candidate close to a misspelled `name`, if exactly one is: at most one edit
@@ -8152,11 +9488,51 @@ pub fn without_near_name_hint(diagnostic: &Diagnostic) -> Option<PyStr> {
     if !(hint.starts_with("did you mean `") && hint.ends_with("`?")) {
         return None;
     }
+    without_hint(diagnostic)
+}
+
+/// `diagnostic`'s message without the hint that is its suggestion, if it ends with one: a
+/// declaration of the program that has the name takes the hint's place.
+#[must_use]
+pub fn without_hint(diagnostic: &Diagnostic) -> Option<PyStr> {
     let message = diagnostic.message.as_str()?;
+    let Some(hint) = diagnostic.suggestion.as_ref() else {
+        // A way that leaves something open is in the message alone.
+        let (head, way) = message.split_once("; ")?;
+        return way.contains("...").then(|| PyStr::from(head));
+    };
+    let hint = hint.as_str()?;
     message
         .strip_suffix(hint)
         .and_then(|head| head.strip_suffix("; "))
         .map(PyStr::from)
+}
+
+/// `diagnostic` of the unknown type `name` with the built-in type that it means: the one of an SQL
+/// type, else the one of a near name.
+#[must_use]
+pub fn with_type_hint(diagnostic: Arc<Diagnostic>, name: &str) -> Arc<Diagnostic> {
+    let meant = match name.to_ascii_lowercase().as_str() {
+        "varchar" | "char" | "character" | "nvarchar" | "string" | "str" => Some("Text"),
+        "integer" | "bigint" | "smallint" | "tinyint" | "int2" | "int4" | "int8" | "int64" => {
+            Some("Int")
+        }
+        "numeric" => Some("Decimal"),
+        "double" | "real" | "float4" | "float8" => Some("Float"),
+        "boolean" => Some("Bool"),
+        "datetime" => Some("Timestamp"),
+        "timestamptz" => Some("Instant"),
+        "interval" | "timedelta" => Some("Duration"),
+        "bytea" | "blob" | "varbinary" => Some("Bytes"),
+        _ => near_name(
+            name,
+            crate::semantic::catalog::BUILTIN_TYPE_NAMES.iter().copied(),
+        ),
+    };
+    match meant {
+        Some(meant) => with_near_name_hint(&diagnostic, meant),
+        None => diagnostic,
+    }
 }
 
 /// Optimal string alignment distance: insertions, deletions, substitutions and adjacent swaps.
@@ -8229,7 +9605,7 @@ pub fn _type_argument_text(ast: &Ast, argument: Id<TypeArgument>) -> String {
         Expr::LiteralExpr(id) => match &ast.get(id).value {
             LiteralValue::Int(value) => value.decimal_unlimited(),
             LiteralValue::Float(value) => pyvalue::float::repr(*value),
-            LiteralValue::Decimal(value) => pyvalue::float::repr(value.to_f64()),
+            LiteralValue::Decimal(value) => value.format_f(),
             _ => "...".to_owned(),
         },
         _ => "...".to_owned(),
@@ -8272,10 +9648,32 @@ pub fn _unknown_field_near_diagnostic(
         Expr::DottedNameExpr(id) => ast.get(id).parts.clone(),
         _ => return diagnostic,
     };
+    let way = row_read_way(ast, &parts, row_schema);
+    if way.is_some() {
+        return with_way(diagnostic, way);
+    }
     match crate::semantic::row_lookup::near_read(row_schema, &parts, qualifier) {
         None => diagnostic,
         Some(read) => with_near_name_hint(&diagnostic, &read),
     }
+}
+
+/// [`read_way`] of the read `parts` of no field of `row_schema`.
+#[must_use]
+pub fn row_read_way(ast: &Ast, parts: &[String], row_schema: &RowSchema) -> Option<String> {
+    let known = Operands {
+        ast,
+        row: Some(row_schema),
+        types: None,
+        lets: None,
+        names: None,
+        method_field: None,
+        qualifier: None,
+    };
+    read_way(parts, |receiver| {
+        let field = known.field(&receiver.join("."))?;
+        Some(type_name(ast, &field))
+    })
 }
 
 /// `diagnostic` with the `near_name_hint` for `read` after its message and as its suggestion.
@@ -8337,28 +9735,44 @@ pub fn order_output_ambiguity(
         return None;
     }
     let qualified = qualified_input(ast, name, definition, input_schema)?;
-    let same_field = |item: Id<SelectItem>| {
-        let (_, expression) = select_item(ast, item);
-        if matches!(expression, Expr::WindowExpr(_)) {
-            return false;
-        }
-        match let_value(ast, expression, input_schema, let_expressions) {
-            Expr::NameExpr(id) => ast.get(id).name == *name,
-            Expr::DottedNameExpr(id) => ast.get(id).parts.join(".") == qualified,
-            _ => false,
-        }
-    };
-    if relation(ast, definition)
-        .select_items
-        .iter()
-        .filter(|&&item| _relation_projection_output_name(ast, item).as_deref() == Some(name))
-        .all(|&item| same_field(item))
-    {
+    if outputs_are_field(
+        ast,
+        name,
+        &qualified,
+        definition,
+        input_schema,
+        let_expressions,
+    ) {
         return None;
     }
     Some(order_output_ambiguity_diagnostic(
         ast, key, &qualified, true,
     ))
+}
+
+/// Whether each output called `name` is the input field `qualified` itself, unchanged: then the
+/// name has one meaning.
+fn outputs_are_field(
+    ast: &Ast,
+    name: &str,
+    qualified: &str,
+    definition: DerivedRelation,
+    input_schema: &RowSchema,
+    let_expressions: Option<&NameExprs>,
+) -> bool {
+    (relation(ast, definition).select_items.iter())
+        .filter(|&&item| _relation_projection_output_name(ast, item).as_deref() == Some(name))
+        .all(|&item| {
+            let (_, expression) = select_item(ast, item);
+            if matches!(expression, Expr::WindowExpr(_)) {
+                return false;
+            }
+            match let_value(ast, expression, input_schema, let_expressions) {
+                Expr::NameExpr(id) => ast.get(id).name == *name,
+                Expr::DottedNameExpr(id) => ast.get(id).parts.join(".") == qualified,
+                _ => false,
+            }
+        })
 }
 
 /// py: `semantic/expressions.py:6719`
@@ -8368,6 +9782,7 @@ pub fn qualify_output_ambiguity(
     key: Id<NameExpr>,
     definition: DerivedRelation,
     input_schema: &RowSchema,
+    let_expressions: Option<&NameExprs>,
     let_names: &BTreeSet<String>,
     readable: Option<&RowSchema>,
 ) -> Option<Arc<Diagnostic>> {
@@ -8376,11 +9791,14 @@ pub fn qualify_output_ambiguity(
         return None;
     }
     let qualified = qualified_input(ast, name, definition, input_schema)?;
-    if !relation(ast, definition)
-        .select_items
-        .iter()
-        .any(|&item| _relation_projection_output_name(ast, item).as_deref() == Some(name))
-    {
+    if outputs_are_field(
+        ast,
+        name,
+        &qualified,
+        definition,
+        input_schema,
+        let_expressions,
+    ) {
         return None;
     }
     let field = if input_schema.joined {
@@ -8429,96 +9847,6 @@ pub static _AGGREGATE_NAMES: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
     names.dedup();
     names
 });
-/// py: `semantic/expressions.py:6789`
-pub const _CONDITIONAL_HABITS: &[&str] = &["count_if", "countif", "sum_if", "sumif"];
-/// Calendar part names of SQL and pandas, each with the Pietto part it means.
-pub const _CALENDAR_PART_HABITS: &[(&str, &str)] = &[
-    (
-        "dayofweek",
-        "write `weekday(x)`, Monday 0 to Sunday 6 (pandas `dayofweek`, Python `weekday()`); MySQL \
-         `DAYOFWEEK`, Sunday 1 to Saturday 7, is `(weekday(x) + 1) % 7 + 1`",
-    ),
-    (
-        "day_of_week",
-        "write `weekday(x)`, Monday 0 to Sunday 6 (pandas `day_of_week`, Python `weekday()`)",
-    ),
-    (
-        "dow",
-        "write `weekday(x)`, Monday 0 to Sunday 6; PostgreSQL `dow`, Sunday 0 to Saturday 6, is \
-         `(weekday(x) + 1) % 7`",
-    ),
-    (
-        "isodow",
-        "write `weekday(x) + 1` for the ISO day of the week, Monday 1 to Sunday 7; `weekday(x)` is \
-         Monday 0 to Sunday 6",
-    ),
-    (
-        "weekofyear",
-        "write `iso_week(x)`, the ISO week 1 to 53 (MySQL `WEEKOFYEAR`, pandas `weekofyear`), whose year \
-         is `iso_year(x)`",
-    ),
-    (
-        "week",
-        "write `iso_week(x)`, the ISO week 1 to 53 that starts on a Monday, whose year is `iso_year(x)`",
-    ),
-    ("dayofyear", "write `day_of_year(x)`, 1 to 366"),
-    ("doy", "write `day_of_year(x)`, 1 to 366"),
-];
-/// py: `semantic/expressions.py:6794`
-pub const _SPREAD_HINTS: &[(&str, &str)] = &[
-    (
-        "var",
-        "pandas `var()` is the sample variance: write `variance(x)`; numpy `var` is the population \
-         variance: write `pvariance(x)`",
-    ),
-    (
-        "variance",
-        "write lowercase `variance(x)` for the sample variance (PostgreSQL `VARIANCE`, pandas `var()`); \
-         MySQL `VARIANCE` and numpy `var` are the population variance: write `pvariance(x)`",
-    ),
-    (
-        "std",
-        "pandas `std()` is the sample deviation: write `stddev(x)`; numpy `std` and MySQL `STD` are the \
-         population deviation: write `pstdev(x)`",
-    ),
-    (
-        "stddev",
-        "write lowercase `stddev(x)` for the sample deviation (PostgreSQL `STDDEV`, pandas `std()`); \
-         MySQL `STDDEV` and numpy `std` are the population deviation: write `pstdev(x)`",
-    ),
-    (
-        "var_samp",
-        "write `variance(x)`, the sample variance (Python `statistics.variance`)",
-    ),
-    (
-        "statistics.variance",
-        "write `variance(x)`, the sample variance (Python `statistics.variance`)",
-    ),
-    (
-        "var_pop",
-        "write `pvariance(x)`, the population variance (Python `statistics.pvariance`)",
-    ),
-    (
-        "statistics.pvariance",
-        "write `pvariance(x)`, the population variance (Python `statistics.pvariance`)",
-    ),
-    (
-        "stddev_pop",
-        "write `pstdev(x)`, the population standard deviation (Python `statistics.pstdev`)",
-    ),
-    (
-        "pstddev",
-        "write `pstdev(x)`, the population standard deviation (Python `statistics.pstdev`)",
-    ),
-    (
-        "statistics.pstdev",
-        "write `pstdev(x)`, the population standard deviation (Python `statistics.pstdev`)",
-    ),
-    ("pvariance", "write lowercase `pvariance(x)`"),
-    ("pstdev", "write lowercase `pstdev(x)`"),
-];
-/// py: `semantic/expressions.py:6822`
-pub const _DISTINCT_COUNT_HABITS: &[&str] = &["nunique", "n_unique"];
 /// py: `semantic/expressions.py:6825`
 pub const _GROUP_TEST_HABITS: &[(&str, &str)] = &[
     ("all", "all"),
@@ -8527,200 +9855,8 @@ pub const _GROUP_TEST_HABITS: &[(&str, &str)] = &[
     ("any", "any"),
     ("bool_or", "any"),
 ];
-/// py: `semantic/expressions.py:6833`
-pub const _ORDERED_VALUE_HABITS: &[&str] = &[
-    "any_value",
-    "nth",
-    "head",
-    "arg_max",
-    "argmax",
-    "max_by",
-    "idxmax",
-    "arg_min",
-    "argmin",
-    "min_by",
-    "idxmin",
-];
-
-/// py: `semantic/expressions.py:6840` — the hint by lowercase name, in the dict's order
-/// (a later key's value replaces an earlier one's, as the dict literal does).
-pub static _UNKNOWN_FUNCTION_HINTS: LazyLock<IndexMap<&'static str, String>> = LazyLock::new(
-    || {
-        let mut hints: IndexMap<&'static str, String> = IndexMap::new();
-        let mut put = |names: &[&'static str], hint: &str| {
-            for &name in names {
-                hints.insert(name, hint.to_owned());
-            }
-        };
-        put(&["length", "char_length"], "use `len(Text)` instead");
-        put(&["concat"], "write `concat(...)` in lowercase");
-        put(
-            &["generate_series"],
-            "it is a table function, read with `from generate_series(start, stop, step) as n` in an \
-         EXPLICIT_MODULES project",
-        );
-        put(
-            &["collect", "list"],
-            "a Collect read is the select item `name = collect relation` in an EXPLICIT_MODULES project",
-        );
-        put(
-            &["unnest"],
-            "an Unnest is `let o = unnest(binding.field)` that a later JOIN of the same body reads, in an \
-         EXPLICIT_MODULES project",
-        );
-        let names = &*_AGGREGATE_NAMES;
-        let available = format!(
-            "the available aggregates are {} and {}",
-            names[..names.len() - 1].join(", "),
-            names[names.len() - 1]
-        );
-        put(
-            &[
-                "array_agg",
-                "group_concat",
-                "mean",
-                "median",
-                "quantile",
-                "string_agg",
-            ],
-            &available,
-        );
-        put(
-            &["stdev", "stddev_samp", "statistics.stdev"],
-            "write `stddev`, the sample standard deviation (Python `statistics.stdev`)",
-        );
-        for &(name, hint) in _SPREAD_HINTS {
-            put(&[name], hint);
-        }
-        put(
-            _CONDITIONAL_HABITS,
-            "write `sum(1 for o in group if ...)` or `sum(o.v for o in group if ...)`",
-        );
-        put(
-            _DISTINCT_COUNT_HABITS,
-            "write `count_distinct(x)`, which does not count None (polars `n_unique` counts null as a value; \
-         pandas `nunique()` skips it by default); for several columns `count_distinct(a, b)`",
-        );
-        put(
-            &["set"],
-            "write `count_distinct(a, b)` for the number of distinct combinations of several columns, \
-         `count_distinct(x)` for one",
-        );
-        put(
-            &_ORDERED_VALUE_HABITS[..3],
-            "Pietto never picks an arbitrary row; write `first(x, order by k, id)`",
-        );
-        put(
-            &_ORDERED_VALUE_HABITS[3..7],
-            "write `first(x, order by v desc, id)`; numpy and polars `argmax` return a position, not a value",
-        );
-        put(
-            &_ORDERED_VALUE_HABITS[7..],
-            "write `first(x, order by v, id)`",
-        );
-        put(
-            &["greatest"],
-            "write `max(a, b)`, which is None when either value is None",
-        );
-        put(
-            &["least"],
-            "write `min(a, b)`, which is None when either value is None",
-        );
-        put(
-            &[
-                "percentile",
-                "percentile_approx",
-                "percentile_cont",
-                "approx_percentile",
-            ],
-            "write `quantile(x, q)`, the interpolated quantile (pandas `Series.quantile`) with q a Float \
-         literal from 0.0 to 1.0; `median(x)` is `quantile(x, 0.5)`",
-        );
-        put(
-            &["percentile_disc"],
-            "write `quantile(x, q)`, the interpolated quantile (pandas `Series.quantile`) with q a Float \
-         literal from 0.0 to 1.0; a discrete percentile that picks one value is not available",
-        );
-        put(
-            &[
-                "current_timestamp",
-                "utcnow",
-                "utc_now",
-                "datetime.now",
-                "datetime.utcnow",
-            ],
-            "write `now()`, the UTC time when the query runs",
-        );
-        put(&["now"], "write `now()` in lowercase");
-        put(
-            &["today", "date.today"],
-            "write `date_of(now())`, the UTC date when the query runs",
-        );
-        for &(name, hint) in _CALENDAR_PART_HABITS {
-            put(&[name], hint);
-        }
-        put(&["in_range"], "write the half-open range `a <= ts < b`");
-        put(
-            &["ranges_overlap"],
-            "write `a_start < b_stop and b_start < a_stop`",
-        );
-        put(
-            &["rjust"],
-            "write `lpad(s, width, fill)`, which pads like Python `str.rjust` and never truncates",
-        );
-        put(&["second"], "write `second(ts)` in lowercase");
-        put(
-            &[
-                "epoch",
-                "date_diff",
-                "datediff",
-                "timestampdiff",
-                "date_part",
-                "extract",
-                "age",
-            ],
-            "year, quarter, month, day, hour, minute, second, microsecond, weekday, day_of_year, \
-         iso_year, iso_week, date_trunc and date_of read a Timestamp's parts, months_between counts \
-         the whole months between two, and no other Timestamp difference or interval exists",
-        );
-        put(
-            &["int"],
-            "no conversion to Int exists; `Float(n)` and `Text(n)` convert an Int",
-        );
-        put(
-            &["cast"],
-            "Pietto has no cast: `Float(n)` and `Text(n)` convert an Int, and `date_of(ts)` gives a \
-         Timestamp's Date",
-        );
-        put(
-            &["mid"],
-            "write `substr(s, start, count)`, which counts from 1",
-        );
-        put(&["btrim"], "write `trim(s)`, which trims both ends");
-        hints
-    },
-);
-
-/// The local names of the defs that the file of `span` imports. A project analysis reads its
-/// modules without their def imports, which stay in the arena as written.
-fn _imported_def_names<'a>(ast: &'a Ast, span: &'a Span) -> impl Iterator<Item = &'a str> {
-    ast.ids()
-        .filter_map(|raw| ast.cast::<pietto_ast::ast_nodes::ImportItem>(raw))
-        .map(|id| ast.get(id))
-        .filter(move |item| {
-            item.declaration_kind == pietto_ast::ast_nodes::ModuleDeclarationKind::Def
-                && item.exported_name_span.path == span.path
-        })
-        .map(|item| {
-            item.local_name
-                .as_deref()
-                .filter(|local| !local.is_empty())
-                .unwrap_or(&item.exported_name)
-        })
-}
-
 /// Whether `outer` holds `inner`: one path, and `inner` starts and ends within `outer`.
-fn encloses(outer: &Span, inner: &Span) -> bool {
+pub fn encloses(outer: &Span, inner: &Span) -> bool {
     outer.path == inner.path
         && (outer.line, outer.column) <= (inner.line, inner.column)
         && (inner.end_line, inner.end_column) <= (outer.end_line, outer.end_column)
@@ -8739,21 +9875,25 @@ pub const _SQL_ONLY_NAMES: &[&str] = &[
     "date_le",
     "date_lt",
     "date_mi",
+    "date_mii",
     "date_ne",
     "date_out",
     "dow",
     "doy",
     "eomonth",
     "in",
+    "inetand",
     "int2le",
     "int4le",
     "int8le",
     "ln",
+    "locate",
     "log",
     "loread",
     "ltrim",
     "mad",
     "map",
+    "millisecond",
     "pow",
     "power",
     "rand",
@@ -8779,7 +9919,15 @@ pub fn is_unknown_function_call_in(
     expression: Id<CallExpr>,
 ) -> bool {
     let name = _callee_name(ast, expression);
+    // A file that is checked alone does not see the body of a def that it imports.
+    let imported = || {
+        let path = &ast.get(expression).span.path;
+        (shadows.imports(ast).iter()).any(|(file, kind, bound)| {
+            (file, kind, bound) == (path, &ModuleDeclarationKind::Def, &name)
+        })
+    };
     (name == "concat" && in_concat_file(shadows, ast, expression.raw()))
+        || (GROUPING_FLAG_NAMES.contains(&name.as_str()) && imported())
         || !(is_builtin_function_name(&name)
             || is_semantic_aggregate_call(ast, Expr::CallExpr(expression))
             || crate::semantic::window_semantics::WINDOW_FUNCTION_NAMES.contains(&name.as_str()))
@@ -8817,27 +9965,45 @@ pub fn _unknown_function_diagnostic(
     shadows: &ShadowScope,
     expression: Id<CallExpr>,
     function_name: &str,
-    row_schema: Option<&RowSchema>,
+    cx: Option<&Infer<'_>>,
     value_types: Option<&TypeMap>,
 ) -> Arc<Diagnostic> {
+    let row_schema = cx.map(|cx| cx.row_schema);
     let lowered = lower(function_name);
-    let mut hint: Option<String> =
-        if lowered == "concat" && in_concat_file(shadows, ast, expression.raw()) {
-            // The 0.1.7 hint, in a file whose own callable `concat` the call names.
-            Some("string concatenation is not supported yet".to_owned())
-        } else {
-            _UNKNOWN_FUNCTION_HINTS
-                .get(lowered.as_str())
-                .cloned()
-                .or_else(|| {
-                    // Python's method form, `code.rjust(5, "0")`.
-                    (lowered
-                        .rsplit_once('.')
-                        .map_or(lowered.as_str(), |(_, tail)| tail)
-                        == "rjust")
-                        .then(|| _UNKNOWN_FUNCTION_HINTS["rjust"].clone())
-                })
-        };
+    let span = &ast.get(expression).span;
+    let imports = shadows.imports(ast);
+    // The defs the call's file declares, but not one whose body holds the call, which cannot call
+    // itself, and those it imports.
+    let own: Vec<&str> = (shadows.callables.iter())
+        .filter(|(_, declared)| declared.path == span.path && !encloses(declared, span))
+        .map(|(name, _)| name.as_str())
+        .chain(imports.iter().filter_map(|(path, kind, name)| {
+            (*kind == ModuleDeclarationKind::Def && *path == span.path).then_some(name.as_str())
+        }))
+        .collect();
+    if lowered == "concat" && in_concat_file(shadows, ast, expression.raw()) {
+        // The 0.1.7 hint, in a file whose own callable `concat` the call names.
+        let message =
+            format!("Unknown function: {function_name}; string concatenation is not supported yet");
+        return _call_diagnostic(ast, expression, "PIE-S2103", &message);
+    }
+    let known = Operands {
+        ast,
+        row: row_schema,
+        types: value_types,
+        lets: cx.and_then(Infer::lets),
+        names: cx.and_then(|cx| cx.bare_value_types),
+        method_field: cx.and_then(|cx| cx.method_field),
+        qualifier: cx.and_then(|cx| cx.field_qualifier),
+    };
+    let callee = python_words::callee(function_name, &lowered, |text| known.reads(text));
+    let way = known
+        .way(expression, &callee, function_name, &own)
+        // A constructor whose name the program takes for itself is no word of Python.
+        .filter(|way| !way.text.starts_with(&format!("write `{function_name}(")))
+        .or_else(|| known.method_way(expression, &callee, function_name, &own));
+    let whole = way.as_ref().is_none_or(|way| way.whole);
+    let (mut hint, call) = way.map_or((None, None), |way| (Some(way.text), way.call));
     let test = _GROUP_TEST_HABITS
         .iter()
         .find(|(name, _)| *name == lowered)
@@ -8873,7 +10039,6 @@ pub fn _unknown_function_diagnostic(
         hint = Some(format!("write `{test}(o.{field} for o in group)`"));
     }
     // A name that SQL knows and Pietto spells otherwise, or not at all, is no misspelling.
-    let call_span = &ast.get(expression).span;
     let near = (hint.is_none() && !_SQL_ONLY_NAMES.contains(&lowered.as_str()))
         .then(|| {
             let builtins = crate::semantic::catalog::BUILTIN_FUNCTIONS
@@ -8898,13 +10063,7 @@ pub fn _unknown_function_diagnostic(
                             .iter()
                             .copied(),
                     )
-                    // The defs the call's file declares, but not one whose body holds the
-                    // call, which cannot call itself, and those it imports.
-                    .chain(shadows.callables.iter().filter_map(|(name, span)| {
-                        (span.path == call_span.path && !encloses(span, call_span))
-                            .then_some(name.as_str())
-                    }))
-                    .chain(_imported_def_names(ast, call_span)),
+                    .chain(own),
             )
         })
         .flatten()
@@ -8912,30 +10071,1035 @@ pub fn _unknown_function_diagnostic(
     if near.is_some() {
         hint.clone_from(&near);
     }
+    if hint.is_none() && _AGGREGATE_NAMES.contains(&lowered.as_str()) {
+        hint = Some(format!("write `{lowered}(...)` in lowercase"));
+    }
     let message = match &hint {
         None => format!("Unknown function: {function_name}"),
         Some(hint) => format!("Unknown function: {function_name}; {hint}"),
     };
     let diagnostic = _call_diagnostic(ast, expression, "PIE-S2103", &message);
-    if _CALENDAR_PART_HABITS
-        .iter()
-        .any(|(name, _)| *name == lowered)
-        || _CONDITIONAL_HABITS.contains(&lowered.as_str())
-        || _DISTINCT_COUNT_HABITS.contains(&lowered.as_str())
-        || lowered == "set"
-        || _ORDERED_VALUE_HABITS.contains(&lowered.as_str())
-        || _SPREAD_HINTS.iter().any(|(name, _)| *name == lowered)
-        || test.is_some()
-        || near.is_some()
-    {
-        // A conditional-count, a variance, a distinct-count, a group-test or a
-        // `first` habit's hint is also the JSON suggestion.
-        return Arc::new(Diagnostic {
-            suggestion: hint.map(pyvalue::PyStr::from),
-            ..(*diagnostic).clone()
-        });
+    // The way is also the JSON suggestion, and what an editor writes where it is the same value.
+    let Some(hint) = hint else {
+        return diagnostic;
+    };
+    if !whole {
+        return diagnostic;
     }
-    diagnostic
+    let diagnostic = with_suggestion(diagnostic, hint);
+    match call {
+        Some(call) => diagnostic.with_fix(format!("Write {call}"), _span_location(span), call),
+        None => diagnostic,
+    }
+}
+
+/// The numbers of operands, the least and the most, that the built-in function `name` takes.
+fn operand_counts(name: &str) -> (usize, usize) {
+    match name {
+        "now" => (0, 0),
+        "coalesce" | "concat" => (2, usize::MAX),
+        "grouping_id" => (1, usize::MAX),
+        "nullif" | "same_value" | "months_between" | "date_trunc" => (2, 2),
+        "instant" | "date_bin" => (2, 3),
+        "round" => (1, 3),
+        _ => {
+            let signature = crate::semantic::catalog::BUILTIN_FUNCTIONS.get(name);
+            let count = signature.map_or(1, |signature| signature.parameter_types.len());
+            (count, count)
+        }
+    }
+}
+
+/// The way for `round(value, places)` of a Float or an Int, which `round` does not take: Python
+/// rounds a Float to digits, and an Int to tens. No `places` are such that no message repeats.
+fn rounding_way(value: Option<String>, of: &str, places: Option<i32>) -> Option<String> {
+    let mut operands = vec![value];
+    let word = match (of, places) {
+        ("Float", Some(places @ 1..=9)) => {
+            operands.push(Some(format!("{}.0", 10_i64.pow(places.unsigned_abs()))));
+            "round digits"
+        }
+        ("Int", Some(0..)) => "round whole",
+        ("Int", places) => {
+            let places = places.filter(|places| *places >= -9);
+            operands.push(places.map(|places| 10_i64.pow(places.unsigned_abs()).to_string()));
+            "round Int"
+        }
+        _ => return None,
+    };
+    python_words::way(Kind::Operator, word, "", &operands).map(|way| way.text)
+}
+
+/// Whether the rows of a call are a direct source's, or projected from one without
+/// a JOIN. Projection keeps a field's definition even when the JOIN repeated it.
+fn unjoined_input(ast: &Ast, call: Id<CallExpr>, shape: &ShapeDef) -> Option<bool> {
+    let at = &ast.get(call).span;
+    // The owning script follows its definitions in the arena. A later query can have
+    // any number of nodes, and a project can check HAVING outside the original scope.
+    let script = ast
+        .ids_after(call.raw())
+        .find_map(|id| ast.cast::<Script>(id))?;
+    let mut reads = HashMap::new();
+    let mut input = None;
+    for &definition in &ast.get(script).definitions {
+        let (name, span, from, joined) = match definition {
+            Definition::QueryDef(id) => {
+                let q = ast.get(id);
+                (&q.name, &q.span, q.from_clause, !q.join_clauses.is_empty())
+            }
+            Definition::TableDef(id) => {
+                let q = ast.get(id);
+                (&q.name, &q.span, q.from_clause, !q.join_clauses.is_empty())
+            }
+            Definition::SourceDef(id) => {
+                let source = ast.get(id);
+                if source.shape_name.as_ref() == Some(&shape.name)
+                    && reads.insert(&source.name, None).is_some()
+                {
+                    return None;
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        let from = &ast.get(from).source_name;
+        if encloses(span, at) && input.replace(name).is_some() {
+            return None;
+        }
+        if reads.insert(name, Some((from, joined))).is_some() {
+            return None;
+        }
+    }
+    // Removing each step also ends a cycle without assigning it a key.
+    let mut name = input?;
+    let mut steps = 0;
+    while let Some((from, joined)) = reads.remove(name)? {
+        if joined {
+            return None;
+        }
+        name = from;
+        steps += 1;
+    }
+    Some(steps == 1)
+}
+
+/// The fields of `row` that are a `unique(...)` key of the shape of its field `value`, or of its
+/// first field from a shape, none of which may be None; and whether `row` is all of a source's.
+#[must_use]
+pub fn unique_key(
+    ast: &Ast,
+    call: Id<CallExpr>,
+    row: &RowSchema,
+    value: Option<&str>,
+) -> Option<(Vec<String>, bool)> {
+    // A shape proves a key of one input only. A JOIN can repeat even its non-null keys.
+    if row.joined {
+        return None;
+    }
+    let fields = &row.fields;
+    let named = value.and_then(|name| fields.get(name.rsplit('.').next()?));
+    let declared = named
+        .into_iter()
+        .chain(fields.values())
+        .find_map(|field| field.definition)?;
+    // A shape follows its fields, however many it declares.
+    let shape = ast
+        .ids_after(declared.raw())
+        .find_map(|raw| ast.cast::<ShapeDef>(raw))
+        .map(|shape| ast.get(shape))
+        .filter(|shape| shape.fields().contains(&declared))?;
+    let key = shape.uniques().into_iter().find_map(|unique| {
+        let names = ast.get(unique).field_names.iter().map(|name| {
+            let read = fields.get(name)?;
+            (ast.get(read.definition?).name == *name
+                && read.nullability == EffectiveNullability::NonNull)
+                .then(|| name.clone())
+        });
+        names.collect::<Option<Vec<_>>>()
+    })?;
+    Some((key, unjoined_input(ast, call, shape)?))
+}
+
+/// A reason alone when there is no type-correct call to suggest.
+fn incomplete_way(mut text: String, rest: &[Option<String>]) -> python_words::Way {
+    if !rest.is_empty() {
+        text.push_str(&python_words::leaves_out(rest));
+    }
+    python_words::Way {
+        text,
+        call: None,
+        whole: false,
+    }
+}
+
+/// What the message of a refused word reads of its operands.
+struct Operands<'a> {
+    method_field: Option<MethodField<'a>>,
+    ast: &'a Ast,
+    row: Option<&'a RowSchema>,
+    types: Option<&'a TypeMap>,
+    lets: Option<&'a NameExprs>,
+    names: Option<&'a NameTypes>,
+    qualifier: Option<&'a str>,
+}
+
+impl Operands<'_> {
+    /// The operands of `call` as they were written, the receiver of `callee` first, and the type of
+    /// the first one, empty where it is not known.
+    fn of_call(
+        &self,
+        call: Id<CallExpr>,
+        callee: &python_words::Callee,
+    ) -> (Vec<Option<String>>, String) {
+        let arguments = &self.ast.get(call).arguments;
+        let of = match (&callee.receiver, arguments.first()) {
+            (Some(receiver), _) => (self.field(receiver))
+                .map(|field| type_name(self.ast, &field))
+                .or_else(|| {
+                    let ty = self.names?.get(receiver)?;
+                    (ty.kind == ValueTypeKind::Known)
+                        .then(|| type_name(self.ast, &ty.resolved_type))
+                })
+                .or_else(|| Some(self.name(*self.lets?.get(receiver)?)))
+                .unwrap_or_default(),
+            (None, Some(&argument)) => self.name(argument),
+            (None, None) => String::new(),
+        };
+        let receiver = callee.receiver.clone().map(Some);
+        let arguments = arguments.iter().map(|&argument| self.written(argument));
+        (receiver.into_iter().chain(arguments).collect(), of)
+    }
+
+    /// The way of the call of `callee`, which is none of the `own` functions of its file.
+    fn way(
+        &self,
+        call: Id<CallExpr>,
+        callee: &python_words::Callee,
+        name: &str,
+        own: &[&str],
+    ) -> Option<python_words::Way> {
+        // Pietto's own name behind a value or a module is no word of another language.
+        let own_name = name.rsplit_once('.').map_or("", |(_, method)| method);
+        let is_own = is_builtin_function_name(own_name) || _AGGREGATE_NAMES.contains(&own_name);
+        if callee.words.iter().any(|word| own.contains(&word.as_str())) {
+            return None;
+        }
+        let arguments = &self.ast.get(call).arguments;
+        let (mut written, of) = self.of_call(call, callee);
+        // Both the table and the built-in method fallback must be able to use these values.
+        let method = callee.words.last()?.as_str();
+        let args = &arguments[usize::from(callee.receiver.is_none()).min(arguments.len())..];
+        let deviation = matches!(
+            method,
+            "std"
+                | "stdev"
+                | "stddev"
+                | "stddev_samp"
+                | "stddev_pop"
+                | "pstddev"
+                | "pstdev"
+                | "var"
+                | "variance"
+                | "var_samp"
+                | "var_pop"
+                | "pvariance"
+        );
+        let aggregate = match method {
+            "mean" | "fmean" => "avg",
+            _ => method,
+        };
+        if let Some(Some(value)) = written.first()
+            && (deviation
+                || matches!(aggregate, "sum" | "avg")
+                    && self.lets.is_some_and(|lets| lets.contains_key(value)))
+        {
+            if deviation && !of.is_empty() && !_NUMBER_NAMES.contains(&of.as_str()) {
+                return Some(incomplete_way(
+                    format!("`{method}` cannot aggregate a value of type {of}"),
+                    &written[1..],
+                ));
+            }
+            let allowed = match self.lets.and_then(|lets| lets.get(value)) {
+                Some(&expr) => crate::semantic::aggregates::numeric_way(
+                    self.ast, expr, self.lets, aggregate, &of,
+                ),
+                None => !deviation || self.field(value).is_some(),
+            };
+            if of.is_empty() || !allowed {
+                return Some(incomplete_way(
+                    format!(
+                        "`{method}` needs a numeric field or a supported expression; select the value in one query and aggregate its field in another"
+                    ),
+                    &written[1..],
+                ));
+            }
+        }
+        let total = matches!(method, "accumulate" | "cumsum");
+        let navigation = matches!(
+            method,
+            "shift" | "diff" | "pct_change" | "ffill" | "bfill" | "interpolate"
+        );
+        let mut literal_window = false;
+        if (total || navigation)
+            && let Some(Some(value)) = written.first()
+        {
+            let reads_row = match self
+                .lets
+                .and_then(|lets| lets.get(value).map(|expr| (lets, expr)))
+            {
+                Some((lets, &expr)) => {
+                    crate::semantic::window_stages::reads_row(self.ast, expr, lets)
+                }
+                None => self.field(value).is_some(),
+            };
+            if total
+                && (!reads_row
+                    || !crate::semantic::aggregates::is_supported_sum_argument(
+                        &_builtin_value_type(&of, EffectiveNullability::NonNull),
+                    ))
+            {
+                return Some(incomplete_way(
+                    format!("`{method}` needs a number or Duration from the row for a running sum"),
+                    &written[1..],
+                ));
+            }
+            if navigation && !reads_row && !of.is_empty() {
+                literal_window = callee.receiver.is_none()
+                    && arguments.first().is_some_and(|&expr| {
+                        matches!(as_written(self.ast, expr), Expr::LiteralExpr(_))
+                    })
+                    && value != "None";
+                if !literal_window {
+                    return Some(incomplete_way(
+                        format!(
+                            "`{method}` needs a field or a value computed from the row for `lag` or `lead`"
+                        ),
+                        &written[1..],
+                    ));
+                }
+            }
+        }
+        if navigation && of.is_empty() {
+            if let Some(value) = written.first_mut() {
+                *value = None;
+            }
+        } else if matches!(method, "diff" | "pct_change")
+            && !_NUMBER_NAMES.contains(&of.as_str())
+            && !(method == "diff" && times::arithmetic("-", &of, &of).is_some())
+        {
+            let needs = if method == "diff" {
+                "two values that Pietto can subtract"
+            } else {
+                "two numbers that Pietto can divide"
+            };
+            return Some(incomplete_way(
+                format!("`{method}` needs {needs}"),
+                written.get(1..).unwrap_or_default(),
+            ));
+        }
+        let text_arguments = match method {
+            "startswith" | "endswith" | "removeprefix" | "regexp_like" | "regexp_matches" => 1,
+            // A bare misspelling of a built-in only suggests its name.
+            "starts_with" | "ends_with" | "contains" | "matches" if name.contains('.') => 1,
+            "replace" if name.contains('.') => 2,
+            _ if matches!(
+                callee.words.first().map(String::as_str),
+                Some("re.search" | "re.match" | "re.fullmatch")
+            ) =>
+            {
+                1
+            }
+            _ => 0,
+        };
+        if text_arguments != 0
+            && (of != "Text"
+                || args
+                    .iter()
+                    .take(text_arguments)
+                    .any(|&arg| self.name(arg) != "Text"))
+        {
+            return Some(incomplete_way(
+                format!("`{method}` needs Text values"),
+                written.get(text_arguments + 1..).unwrap_or_default(),
+            ));
+        }
+        // Only a quoted character can fill a pad or be counted by the change of length.
+        let not_character = |text: &mut String| {
+            !text
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .is_some_and(|s| s.chars().count() == 1)
+        };
+        callee.words.iter().find_map(|word| {
+            // A sign can move under lpad, and lower does not fold case.
+            let same = !matches!(word.as_str(), "zfill" | "casefold");
+            let mut word = word.as_str();
+            let mut operands = written.clone();
+            let mut rest = Vec::new();
+            let mut note = "";
+            let second = operands.get(1).cloned().flatten();
+            let original = word;
+            let wrong_type = || {
+                incomplete_way(
+                    format!("`{original}` cannot aggregate a value of type {of}"),
+                    written.get(1..).unwrap_or_default(),
+                )
+            };
+            if !of.is_empty() {
+                let aggregate = match word {
+                    "mean" | "fmean" => "avg",
+                    _ => word,
+                };
+                if _AGGREGATE_NAMES.contains(&aggregate)
+                    && !matches!(
+                        (aggregate, of.as_str()),
+                        ("min" | "max", "Text") | ("avg", "Bool")
+                    )
+                    && !(deviation && of == "Decimal")
+                    && !crate::semantic::aggregates::is_supported_semantic_aggregate_argument(
+                        aggregate,
+                        &_builtin_value_type(&of, EffectiveNullability::NonNull),
+                    )
+                {
+                    return Some(wrong_type());
+                }
+            }
+            match word {
+                "date" | "weekday" | "isoweekday" | "time" if of == "Instant" => {
+                    word = "Instant calendar";
+                }
+                // A name of a month or a day, `day.strftime("%B")`.
+                "strftime"
+                    if second.as_deref().is_some_and(|format| {
+                        ["%B", "%b", "%A", "%a"]
+                            .iter()
+                            .any(|name| format.contains(name))
+                    }) =>
+                {
+                    word = "strftime name";
+                }
+                "count" => {
+                    if let Some(text) = operands.get_mut(1) {
+                        text.take_if(not_character);
+                    }
+                }
+                // An axis is no value to order by.
+                "arg_max" | "argmax" | "max_by" | "idxmax" | "arg_min" | "argmin" | "min_by"
+                | "idxmin" => {
+                    let two = second.as_deref().is_some_and(|value| self.reads(value));
+                    rest = operands.split_off(operands.len().min(1 + usize::from(two)));
+                }
+                "removeprefix" if operands.len() > 1 => {
+                    let start = second.as_deref().and_then(|prefix| {
+                        let prefix = prefix.strip_prefix('"')?.strip_suffix('"')?;
+                        Some((prefix.chars().count() + 1).to_string())
+                    });
+                    if start.is_none() {
+                        operands[1] = None;
+                    }
+                    operands.insert(2, start);
+                }
+                // pandas reads a pattern in both; a plain text finds the same.
+                "str.contains" | "str.count" => {
+                    let plain = second.as_deref().is_some_and(|text| {
+                        text.strip_prefix('"').is_some_and(|text| {
+                            !text.contains([
+                                '.', '^', '$', '*', '+', '?', '{', '}', '[', ']', '|', '(', ')',
+                            ])
+                        })
+                    });
+                    if plain || callee.receiver.is_none() {
+                        return None;
+                    }
+                    if word == "str.count" {
+                        word = "count pattern";
+                    }
+                }
+                "shift" | "diff" | "pct_change" if operands.len() > 1 => {
+                    let rows = args
+                        .first()
+                        .and_then(|&arg| constant_value(self.ast, arg)?.integer::<i64>());
+                    let count = rows.and_then(i64::checked_abs);
+                    if count.is_some_and(|n| {
+                        !crate::semantic::emission_warnings::_INT32.contains(&i128::from(n))
+                    }) {
+                        note = " (not on PostgreSQL)";
+                    }
+                    let reader = if rows.is_some_and(|n| n < 0) {
+                        "lead"
+                    } else {
+                        "lag"
+                    };
+                    operands[1] = count.map(|n| n.to_string());
+                    operands.insert(2, Some(reader.to_owned()));
+                }
+                "clip" if operands.len() > 1 => {
+                    rest = operands.split_off(operands.len().min(3));
+                    if of.is_empty() || operands[0].as_deref() == Some("None") {
+                        operands[0] = None;
+                    } else {
+                        for (&arg, written) in args.iter().zip(&operands[1..]) {
+                            if let Some(bound) = written.as_deref().filter(|s| *s != "None")
+                                && let Some(reason) = self.clip_bound(&of, arg, bound)
+                            {
+                                return Some(incomplete_way(reason, &rest));
+                            }
+                        }
+                    }
+                    if operands.get(2).and_then(Option::as_deref) == Some("None") {
+                        operands.pop();
+                    }
+                    if second.as_deref() == Some("None") {
+                        operands.remove(1);
+                        if operands.len() == 1 {
+                            return Some(incomplete_way(
+                                "neither bound is set, so there is nothing to clip".to_owned(),
+                                &rest,
+                            ));
+                        }
+                        word = "clip upper";
+                    }
+                }
+                "np.where" | "where" | "iif" => {
+                    if let (Some(&test), Some(first)) = (arguments.first(), operands.first_mut()) {
+                        *first = self.test(test);
+                    }
+                }
+                // `coalesce` takes no other type beside the value.
+                "fillna" if operands.len() == 2 => {
+                    let given = arguments.last().map(|&argument| self.name(argument));
+                    let given = given.unwrap_or_default();
+                    let literal = arguments.last().is_some_and(|&arg| {
+                        written_number(self.ast, as_written(self.ast, arg)).is_some()
+                    });
+                    if !of.is_empty() && !given.is_empty() && !beside(&of, &given, literal) {
+                        operands[1] = None;
+                    }
+                }
+                "pow" | "math.pow" if operands.len() == 2 => {
+                    let product = (operands.first().and_then(Option::as_deref))
+                        .zip(second.as_deref())
+                        .and_then(|(factor, power)| python_words::product(factor, power));
+                    if let Some(product) = product {
+                        word = "pow product";
+                        operands = vec![Some(product)];
+                    } else if let Some(factor) = operands.first_mut() {
+                        factor.take_if(|factor| !self.reads(factor));
+                    }
+                }
+                // `heapq.nlargest(3, m)`, and `m.nlargest(3)` and `ev.nlargest(3, "m")` of pandas.
+                "nlargest"
+                    if callee
+                        .receiver
+                        .as_ref()
+                        .is_none_or(|value| !self.reads(value)) =>
+                {
+                    // Put the column first. The order has no place for a count or a tie policy.
+                    let table = callee.receiver.is_some();
+                    let mut args = operands.into_iter().skip(usize::from(table));
+                    let count = args.next();
+                    let key = args.next().flatten();
+                    let key = if table {
+                        key.map(|column| column.trim_matches('"').to_owned())
+                    } else {
+                        key
+                    };
+                    operands = vec![key.filter(|value| self.reads(value))];
+                    operands.extend(count);
+                    operands.extend(args);
+                }
+                "rolling" if operands.len() > 1 => {
+                    rest = operands.split_off(2);
+                    operands[1] = second
+                        .and_then(|width| width.parse::<u32>().ok()?.checked_sub(1))
+                        .map(|count| count.to_string());
+                }
+                "zfill" | "rjust" | "center" | "ljust" => {
+                    // `lpad` fills with one character.
+                    if word == "zfill" {
+                        rest = operands.split_off(operands.len().min(2));
+                    } else if let Some(fill) = operands.get_mut(2) {
+                        fill.take_if(not_character);
+                    }
+                    let field = second.is_some_and(|width| self.reads(&width))
+                        && arguments
+                            .get(usize::from(callee.receiver.is_none()))
+                            .is_some_and(|&width| self.name(width) == "Int");
+                    if field && matches!(word, "zfill" | "rjust") {
+                        if word == "zfill" {
+                            operands.insert(2, Some("\"0\"".to_owned()));
+                            note = ", for a text without a sign";
+                        }
+                        word = "pad to field";
+                    } else if let Some(width) = operands.get_mut(1) {
+                        let count = width.as_deref().and_then(|n| n.parse::<i128>().ok());
+                        match count {
+                            Some(n)
+                                if n >= 0
+                                    && crate::semantic::emission_warnings::_INT32.contains(&n) =>
+                            {
+                                // sqlite_render::padding expands a literal prefix up to 256.
+                                if n > 256 {
+                                    note = " (not on SQLite)";
+                                }
+                            }
+                            _ => *width = None,
+                        }
+                    }
+                }
+                _ if deviation => {
+                    self.floated(&mut operands, &of);
+                }
+                _ => {}
+            }
+            let value = operands.iter().flatten().find(|value| self.reads(value));
+            let (key, source) = if python_words::WORDS
+                .iter()
+                .any(|row| row.words.contains(&word) && row.text.contains("{key"))
+            {
+                self.key(call, value.map(String::as_str))
+            } else {
+                Default::default()
+            };
+            let order = python_words::Order { key: &key, source };
+            let way = |kind| python_words::ordered_way(kind, word, &of, &operands, order);
+            let method = callee.receiver.as_ref().and_then(|_| way(Kind::Method));
+            let call = || (!is_own || word != own_name).then(|| way(Kind::Call))?;
+            let mut way = method.or_else(call)?;
+            if literal_window {
+                way.text.push_str(" (in projects only on DuckDB)");
+            } else if navigation && matches!(of.as_str(), "UUID" | "Bytes") {
+                way.text.push_str(" (not on DuckDB or SQLite)");
+            }
+            way.text.push_str(note);
+            if !same {
+                way.call = None;
+            }
+            if !rest.is_empty() {
+                way.text.push_str(&python_words::leaves_out(&rest));
+                way.call = None;
+            }
+            Some(way)
+        })
+    }
+
+    /// A missing pandas threshold keeps the value. SQL min and max would lose it.
+    fn clip_bound(&self, of: &str, arg: Expr, bound: &str) -> Option<String> {
+        let given = self.name(arg);
+        let literal = written_number(self.ast, as_written(self.ast, arg)).is_some();
+        if given.is_empty() || !beside(of, &given, literal) {
+            return Some(format!(
+                "the clip bound `{bound}` needs the same comparable type as the value"
+            ));
+        }
+        if literal && given == "Int" && bound.parse::<i64>().is_err() {
+            return Some(format!(
+                "the clip bound `{bound}` is outside the range of Int"
+            ));
+        }
+        let known = self.types.and_then(|types| types.get(&arg));
+        if !known.is_some_and(|ty| {
+            ty.kind == ValueTypeKind::Known && ty.nullability == EffectiveNullability::NonNull
+        }) {
+            return Some(format!(
+                "where the clip bound `{bound}` is None, pandas keeps the value; test the bound before applying it"
+            ));
+        }
+        None
+    }
+
+    /// An Int or a Decimal in the place of the Float that a deviation or a variance takes on each
+    /// target that has them.
+    fn floated(&self, operands: &mut [Option<String>], of: &str) {
+        if let (Some(Some(first)), "Int" | "Decimal") = (operands.first_mut(), of) {
+            *first = format!("Float({first})");
+        }
+    }
+
+    /// The way for `name`, such as `email.lower` and `np.abs`, which writes a function as a method
+    /// or behind a module: the function is built in or one of the file's `own`.
+    fn method_way(
+        &self,
+        call: Id<CallExpr>,
+        callee: &python_words::Callee,
+        name: &str,
+        own: &[&str],
+    ) -> Option<python_words::Way> {
+        let (_, method) = name.rsplit_once('.')?;
+        let (mut operands, of) = self.of_call(call, callee);
+        let (least, mut most) = if own.contains(&method) {
+            (0, usize::MAX)
+        } else if _AGGREGATE_NAMES.contains(&method) {
+            match method {
+                "quantile" => (2, 2),
+                "count_distinct" => (1, usize::MAX),
+                // An axis or a second value is none of the aggregate's.
+                _ => (1, 1),
+            }
+        } else if is_builtin_function_name(method) {
+            operand_counts(method)
+        } else {
+            return None;
+        };
+        if operands.is_empty() && least > 0 {
+            return None;
+        }
+        let mut note = "";
+        let value = operands.iter().flatten().find(|value| self.reads(value));
+        let (key, source) = if matches!(method, "max" | "min" | "first" | "last" | "string_agg") {
+            self.key(call, value.map(String::as_str))
+        } else {
+            Default::default()
+        };
+        let order = python_words::Order { key: &key, source };
+        if !own.contains(&method) {
+            // What the function itself refuses has the way of its own message.
+            let word = match (method, of.as_str()) {
+                ("max", "Text") => "max Text",
+                ("min", "Text") => "min Text",
+                ("avg", "Bool") => "avg Bool",
+                ("sign", "Float") => "sign Float",
+                ("replace", _) if operands.len() == 4 => "replace count",
+                _ => "",
+            };
+            if !word.is_empty() {
+                let way = python_words::ordered_way(Kind::Operator, word, "", &operands, order)?;
+                return Some(python_words::Way { call: None, ..way });
+            }
+            match method {
+                "string_agg" | "first" | "last" => {
+                    let (kind, word) = match method {
+                        "string_agg" => (Kind::Call, "group_concat"),
+                        word => (Kind::Method, word),
+                    };
+                    return python_words::ordered_way(kind, word, "", &operands, order);
+                }
+                "round" if matches!(of.as_str(), "Int" | "Float") => {
+                    let places = match operands.get(1) {
+                        Some(places) => places.as_deref().and_then(|places| places.parse().ok()),
+                        None => Some(0),
+                    };
+                    if of == "Float" && places == Some(0) && operands.len() > 1 {
+                        operands.remove(1);
+                    }
+                    if (operands.len() > 1 || of == "Int")
+                        && let Some(mut text) =
+                            rounding_way(operands.first().cloned().flatten(), &of, places)
+                    {
+                        if operands.len() > 2 {
+                            text.push_str(&python_words::leaves_out(&operands[2..]));
+                        }
+                        let whole = python_words::suggestion(&text).is_some();
+                        let call = None;
+                        return Some(python_words::Way { text, call, whole });
+                    }
+                    most = 1;
+                    note = " (not on SQLite)";
+                }
+                "stddev" | "variance" | "pstdev" | "pvariance" => {
+                    self.floated(&mut operands, &of);
+                    note = " (not on SQLite)";
+                }
+                "matches" | "now" => note = " (not on SQLite)",
+                "count_distinct" if operands.len() > 1 => note = " (not on SQLite)",
+                // The unit stands before the time.
+                "date_trunc" | "date_bin" if callee.receiver.is_some() && operands.len() == 2 => {
+                    operands.reverse();
+                }
+                _ => {}
+            }
+        }
+        let rest = operands.split_off(operands.len().min(most));
+        operands.resize(operands.len().max(least), None);
+        let named = operands.iter().all(Option::is_some);
+        let whole = rest.is_empty() && named;
+        let operands: Vec<_> = (operands.into_iter())
+            .map(|operand| operand.unwrap_or("...".to_owned()))
+            .collect();
+        let call = format!("{method}({})", operands.join(", "));
+        let mut text = format!("write `{call}`{note}");
+        if !rest.is_empty() {
+            text.push_str(&python_words::leaves_out(&rest));
+        }
+        Some(python_words::Way {
+            text,
+            call: whole.then_some(call),
+            whole: named,
+        })
+    }
+
+    /// [`unique_key`] of the row, whose field or `let` is `value`.
+    fn key(&self, call: Id<CallExpr>, value: Option<&str>) -> (Vec<String>, bool) {
+        self.row
+            .and_then(|row| unique_key(self.ast, call, row, value))
+            .unwrap_or_default()
+    }
+
+    /// Whether `name` is a value of the row or of a `let`.
+    fn reads(&self, name: &str) -> bool {
+        self.field(name).is_some() || self.lets.is_some_and(|lets| lets.contains_key(name))
+    }
+
+    /// The field that `name` reads, alone or behind the name of its relation.
+    fn field(&self, name: &str) -> Option<Arc<ResolvedType>> {
+        if let Some(lookup) = self.method_field {
+            return lookup(name);
+        }
+        let row = self.row?;
+        let field = match name.split_once('.') {
+            None => bare_field(row, name)?,
+            Some(_) if row.joined => row.fields.get(name)?.clone(),
+            Some((source, field)) if self.qualifier.is_none_or(|q| q == source) => {
+                row.fields.get(field)?.clone()
+            }
+            _ => return None,
+        };
+        Some(Arc::clone(&field.resolved_type))
+    }
+
+    /// The name of the type of `expression`, empty where it is not known.
+    fn name(&self, expression: Expr) -> String {
+        let read = match expression {
+            Expr::NameExpr(id) => self.field(&self.ast.get(id).name),
+            Expr::DottedNameExpr(id) => self.field(&self.ast.get(id).parts.join(".")),
+            Expr::LiteralExpr(id) if matches!(self.ast.get(id).value, LiteralValue::Str(_)) => {
+                return "Text".to_owned();
+            }
+            _ => None,
+        };
+        let typed = self.types.and_then(|types| types.get(&expression));
+        typed
+            .filter(|value_type| value_type.kind == ValueTypeKind::Known)
+            .map(|value_type| &value_type.resolved_type)
+            .or(read.as_ref())
+            .map(|resolved| type_name(self.ast, resolved))
+            .unwrap_or_default()
+    }
+
+    /// `expression` as it was written, if it is a name or a literal.
+    fn written(&self, expression: Expr) -> Option<String> {
+        written_operand(self.ast, expression)
+    }
+
+    /// The test `expression` as it was written, if it is a name or compares two operands.
+    fn test(&self, expression: Expr) -> Option<String> {
+        let Expr::ComparisonExpr(id) = expression else {
+            // A value that is no Bool is no test.
+            return (self.written(expression))
+                .filter(|_| matches!(self.name(expression).as_str(), "Bool" | ""));
+        };
+        let node = self.ast.get(id);
+        let (left, right) = (self.written(node.left)?, self.written(node.right)?);
+        Some(format!("{left} {} {right}", node.operator))
+    }
+}
+
+/// The name of the type `resolved`, or of the type that its alias stands for.
+fn type_name(ast: &Ast, resolved: &ResolvedType) -> String {
+    let alias = (resolved.definition).and_then(|definition| ast.cast::<TypeDef>(definition));
+    alias.map_or_else(
+        || resolved.name.clone(),
+        |alias| ast.get(ast.get(alias).base).name.clone(),
+    )
+}
+
+/// The way for `operand`, a value of a known type that is no Bool, where a condition stands.
+#[must_use]
+pub fn condition_way(
+    ast: &Ast,
+    operand: Expr,
+    value_type: &Arc<ValueType>,
+    type_expansions: Option<&TypeExpansions>,
+) -> Option<String> {
+    if value_type.kind == ValueTypeKind::Unknown {
+        return None;
+    }
+    let of = _canonical_value_type(ast, value_type, type_expansions, false);
+    let name = written_name(ast, operand);
+    let way = python_words::way(Kind::Operator, "condition", &of.resolved_type.name, &[name])?;
+    Some(way.text)
+}
+
+/// The way for `a or b` and `a and b` over a value that is no Bool: Python's `or` gives the first
+/// value that is true.
+#[must_use]
+pub fn junction_way(
+    ast: &Ast,
+    operator: &str,
+    operands: [(Expr, &Arc<ValueType>); 2],
+    type_expansions: Option<&TypeExpansions>,
+) -> Option<String> {
+    let known = operands.map(|(_, value_type)| {
+        (value_type.kind != ValueTypeKind::Unknown)
+            .then(|| _canonical_value_type(ast, value_type, type_expansions, false))
+    });
+    let [left, right] = [0, 1].map(|side| {
+        let known = known[side].as_ref();
+        known.map(|value_type| value_type.resolved_type.name.as_str())
+    });
+    let written = operands.map(|(operand, _)| written_operand(ast, operand));
+    if let Some(way) = second_value_way(ast, operator, operands.map(|(operand, _)| operand)) {
+        return Some(way);
+    }
+    if let ("or", Some(left), Some(right)) = (operator, left, right)
+        && left != "Bool"
+        && right != "Bool"
+    {
+        let literal = written_name(ast, operands[1].0).is_none() && written[1].is_some();
+        let mut written = written;
+        if !beside(left, right, literal) {
+            // A Float beside an exact number needs the other one as a Float; no value of another
+            // type stands for one.
+            let side = usize::from(left == "Float");
+            if ![left, right].contains(&"Float") || !is_exact([left, right][side]) {
+                return None;
+            }
+            written[side] = written[side].take().map(|text| format!("Float({text})"));
+        }
+        return python_words::way(Kind::Operator, "or", left, &written).map(|way| way.text);
+    }
+    let (operand, value_type) = (operands.into_iter().zip([left, right]))
+        .find(|(_, name)| name.is_some_and(|name| name != "Bool"))?
+        .0;
+    // A literal beside a test has no test that is worth a name.
+    let literal = written_name(ast, operand).is_none() && written_operand(ast, operand).is_some();
+    (!literal).then(|| condition_way(ast, operand, value_type, type_expansions))?
+}
+
+fn is_exact(name: &str) -> bool {
+    matches!(name, "Int" | "Decimal")
+}
+
+/// Whether `coalesce` takes a value of the type `right`, a `literal` or not, beside one of the type
+/// `left`: one type, exact numbers, and a number literal beside each number.
+fn beside(left: &str, right: &str, literal: bool) -> bool {
+    left == right
+        || is_exact(right) && (is_exact(left) || literal && left == "Float")
+        || literal && right == "Float" && is_exact(left)
+}
+
+/// The way for `kind == "a" or "b"` and `kind != "a" and "b"`, whose literal is a second value of
+/// the comparison beside it.
+fn second_value_way(ast: &Ast, operator: &str, operands: [Expr; 2]) -> Option<String> {
+    let (Expr::ComparisonExpr(id), value) = (match operands {
+        [left @ Expr::ComparisonExpr(_), right] => (left, right),
+        [left, right] => (right, left),
+    }) else {
+        return None;
+    };
+    let node = ast.get(id);
+    let word = match (operator, node.operator.as_str()) {
+        ("or", "==") => "second value",
+        ("and", "!=") => "not second value",
+        _ => return None,
+    };
+    let (field, first) = match written_name(ast, node.left) {
+        Some(field) => (field, node.right),
+        None => (written_name(ast, node.right)?, node.left),
+    };
+    let literal = |operand| match written_name(ast, operand) {
+        None => written_operand(ast, operand),
+        Some(_) => None,
+    };
+    let mut values = [literal(first)?, literal(value)?];
+    if values[0].starts_with('"') != values[1].starts_with('"') {
+        return None;
+    }
+    if matches!(operands[1], Expr::ComparisonExpr(_)) {
+        values.reverse();
+    }
+    let operands = [Some(field), Some(values.join(", "))];
+    python_words::way(Kind::Operator, word, "", &operands).map(|way| way.text)
+}
+
+/// The way for a Text times an Int, which repeats the text in Python.
+fn repeated_text_way(ast: &Ast, operands: [(Expr, &str); 2]) -> Option<String> {
+    let [(left, one), (right, two)] = operands;
+    let (text, count) = match (one, two) {
+        ("Text", "Int") => (left, right),
+        ("Int", "Text") => (right, left),
+        _ => return None,
+    };
+    let count = match count {
+        Expr::LiteralExpr(id) => match &ast.get(id).value {
+            LiteralValue::Int(count) => count.decimal_unlimited().parse::<usize>().ok(),
+            _ => None,
+        },
+        _ => None,
+    };
+    let text = written_operand(ast, text);
+    let (word, operand) = match count.filter(|count| (2..=5).contains(count)) {
+        Some(count) => {
+            let copy = text.unwrap_or("...".to_owned());
+            ("* text", Some(vec![copy; count].join(", ")))
+        }
+        None => ("* text often", text),
+    };
+    python_words::way(Kind::Operator, word, "", &[operand]).map(|way| way.text)
+}
+
+/// The way for the read `parts` of no field: `len(group)` of Python, and `ts.year` and `ts.dt.year`
+/// of a Date or a Timestamp, whose type `typed` gives for the parts before the last one.
+#[must_use]
+pub fn read_way(parts: &[String], typed: impl Fn(&[String]) -> Option<String>) -> Option<String> {
+    if parts == ["group"] {
+        return python_words::way(Kind::Operator, "len group", "", &[]).map(|way| way.text);
+    }
+    let (part, receiver) = parts.split_last()?;
+    let (function, timed) = match part.as_str() {
+        part @ ("year" | "quarter" | "month" | "day") => (part, false),
+        "weekday" | "dayofweek" | "day_of_week" => ("weekday", false),
+        "dayofyear" | "day_of_year" => ("day_of_year", false),
+        "week" => ("iso_week", false),
+        part @ ("hour" | "minute" | "second" | "microsecond") => (part, true),
+        "date" => ("date_of", true),
+        _ => return None,
+    };
+    let read = |receiver: &[String]| match typed(receiver)?.as_str() {
+        "Timestamp" => Some(()),
+        "Date" if !timed => Some(()),
+        _ => None,
+    };
+    let receiver = match receiver.split_last() {
+        Some((dt, rest)) if dt == "dt" && read(rest).is_some() => rest,
+        _ => read(receiver).map(|()| receiver)?,
+    };
+    let operands = [Some(receiver.join(".")), Some(function.to_owned())];
+    python_words::way(Kind::Operator, "calendar part", "", &operands).map(|way| way.text)
+}
+
+/// `expression` as it was written, if it is a name.
+pub(crate) fn written_name(ast: &Ast, expression: Expr) -> Option<String> {
+    let name = matches!(
+        as_written(ast, expression),
+        Expr::NameExpr(_) | Expr::DottedNameExpr(_)
+    );
+    name.then(|| written_operand(ast, expression))?
+}
+
+/// `expression` as it was written, if it is a name or a literal that a message can repeat.
+pub(crate) fn written_operand(ast: &Ast, expression: Expr) -> Option<String> {
+    match as_written(ast, expression) {
+        Expr::NameExpr(id) => Some(ast.get(id).name.clone()),
+        Expr::DottedNameExpr(id) => Some(ast.get(id).parts.join(".")),
+        literal @ Expr::LiteralExpr(id) if stands_there(ast, literal) => match &ast.get(id).value {
+            LiteralValue::Int(value) => Some(value.decimal_unlimited()),
+            LiteralValue::Decimal(value) => Some(value.format_f()),
+            LiteralValue::Str(text) => python_words::text_literal(text),
+            LiteralValue::Bool(true) => Some("True".to_owned()),
+            LiteralValue::Bool(false) => Some("False".to_owned()),
+            LiteralValue::None => Some("None".to_owned()),
+            _ => None,
+        }
+        .filter(|text| text.len() <= 42),
+        Expr::UnaryExpr(id) if ast.get(id).operator == "-" => {
+            let operand = ast.get(id).operand;
+            matches!(operand, Expr::LiteralExpr(_))
+                .then(|| written_operand(ast, operand))?
+                .map(|number| format!("-{number}"))
+        }
+        _ => None,
+    }
 }
 
 /// py: `semantic/expressions.py:7025`
@@ -8961,6 +11125,24 @@ pub fn _window_without_spec_diagnostic(
     )
 }
 
+/// Why a call of `grouping` or `grouping_id` with another number of keys is refused.
+fn _grouping_flag_diagnostic(ast: &Ast, call: Id<CallExpr>, name: &str) -> Arc<Diagnostic> {
+    let message = match (name, ast.get(call).arguments.len()) {
+        ("grouping_id", 0) => {
+            "Invalid arguments for function grouping_id: expected at least 1, got 0".to_owned()
+        }
+        ("grouping_id", count) => format!(
+            "Invalid arguments for function grouping_id: expected at most {MOST_FLAGS}, got {count}"
+        ),
+        (_, 0) => "Invalid arguments for function grouping: expected 1, got 0".to_owned(),
+        (_, count) => format!(
+            "Invalid arguments for function grouping: expected 1, got {count}; write \
+             grouping_id(...) for the flags of several keys"
+        ),
+    };
+    _call_diagnostic(ast, call, "PIE-S2104", &message)
+}
+
 /// py: `semantic/expressions.py:7042`
 #[must_use]
 pub fn _wrong_arity_diagnostic(
@@ -8975,16 +11157,28 @@ pub fn _wrong_arity_diagnostic(
     } else {
         String::new()
     };
-    _call_diagnostic(
+    // Python's `replace` takes the number of times.
+    let way = (signature.name == "replace" && arguments == 4)
+        .then(|| {
+            let written = ast.get(expression).arguments[..3].iter();
+            let operands: Vec<_> = written.map(|&part| written_operand(ast, part)).collect();
+            python_words::way(Kind::Operator, "replace count", "", &operands).map(|way| way.text)
+        })
+        .flatten();
+    let refusal = _call_diagnostic(
         ast,
         expression,
         "PIE-S2104",
         &format!(
             "Invalid arguments for function {}: expected {}, got {arguments}{fill}",
             signature.name,
-            signature.parameter_types.len()
+            match signature.name.as_str() {
+                "instant" | "date_bin" => "2 or 3".to_owned(),
+                _ => signature.parameter_types.len().to_string(),
+            }
         ),
-    )
+    );
+    with_way(refusal, way)
 }
 
 /// py: `semantic/expressions.py:7064`

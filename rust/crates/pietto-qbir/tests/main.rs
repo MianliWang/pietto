@@ -7,6 +7,8 @@
 
 mod forge;
 
+#[path = "../../pietto-emit/tests/forge/recorded_orders.rs"]
+mod recorded_orders;
 #[path = "../../pietto-ast/tests/thread_hook.rs"]
 mod thread_hook;
 

@@ -66,13 +66,18 @@ fn owner_name(result: &ProjectJoinedWindowStageResult) -> String {
     entry.owner.identity.declared_name.clone()
 }
 
-/// `_stage(built, name)`: the one stage result of `name`.
-fn result(one: &sm::One, name: &str) -> ProjectJoinedWindowStageResult {
-    let matches: Vec<_> = (one.completed.effective_outputs.current_tails.iter())
+/// The stage results of `name`.
+fn results(one: &sm::One, name: &str) -> Vec<ProjectJoinedWindowStageResult> {
+    (one.completed.effective_outputs.current_tails.iter())
         .flat_map(|tail| tail.window_set.results.iter())
         .filter(|result| owner_name(result) == name)
         .cloned()
-        .collect();
+        .collect()
+}
+
+/// `_stage(built, name)`: the one stage result of `name`.
+fn result(one: &sm::One, name: &str) -> ProjectJoinedWindowStageResult {
+    let matches = results(one, name);
     assert_eq!(matches.len(), 1, "{name}");
     matches[0].clone()
 }
@@ -386,13 +391,11 @@ fn test_joined_input_is_occurrence_safe_and_let_admission_is_bounded() {
     let bare_unique = good.pre_window.candidates(&one.ast, &bare);
     assert!(bare_unique.len() == 1 && bare_unique[0].name == "account_id");
 
-    for name in [
-        "window_ambiguous",
-        "window_computed_let",
-        "window_relation_fallback",
-    ] {
+    for name in ["window_ambiguous", "window_relation_fallback"] {
         refused(&one, name);
     }
+    // A key that is computed belongs to a query of its own, which has the JOIN.
+    assert!(results(&one, "window_computed_let").is_empty());
     let ambiguous = refused(&one, "window_ambiguous");
     assert_eq!(
         ambiguous.reason,
@@ -448,8 +451,10 @@ fn test_grouped_inputs_are_exact_stage_outputs_and_group_key_let_aliases() {
         targets,
         ["key_chain", "total", "total", "total", "event_id"]
     );
+    // Each needs a query of its own for its groups: the first is refused there, as its key is
+    // no GROUP BY key.
     for name in ["window_grouped_raw_input", "window_grouped_qualified_input"] {
-        refused(&one, name);
+        assert!(results(&one, name).is_empty(), "{name}");
     }
 }
 

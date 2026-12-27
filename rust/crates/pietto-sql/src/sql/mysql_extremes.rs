@@ -15,6 +15,18 @@
 //! argument that is no column of an index does, such as `COALESCE(b)`, which is `b`, and so does an
 //! aggregate of another kind, such as COUNT(*). MySQL never takes the plan for the rows of a JOIN
 //! or of a relation that it stores. All this was measured, on 8.4.12 and 8.4.13.1 alike.
+//!
+//! A MIN or MAX without GROUP BY MySQL looks up in an index before it reads a row (`Select tables
+//! optimized away`), beside other aggregates and over an outer or a cross JOIN too, and it tests the
+//! row that it finds by no condition. It looks for a constant as the type of the column holds it:
+//! `n <= 4.5` over an INT column gives the 5, as does a fraction of a second beside a DATETIME(0),
+//! and a range whose end is such a constant can give none; so does 4.1 beside a FLOAT. A subquery
+//! that reads no row of the SELECT is such a constant, as is the time of the statement; a
+//! correlated one is not. So is a value of columns that are constants in the relations that MySQL
+//! merges, or that the conditions make equal to one, as in `q = 1 AND n <= q + 3.5`.
+//! `COALESCE(n)` stops this too. Measured on 8.4.13.1; a constant beyond the range of the column,
+//! and one beside a DECIMAL, a DOUBLE or a VARCHAR, never went wrong.
+// server fault: group-read-from-one-key
 
 #![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
@@ -49,6 +61,24 @@ impl<C: PartialEq> Computed<C> {
             Self::Value
         }
     }
+}
+
+/// Whether `rounds` holds for one of the `operands` of a comparison that `is_column` takes and
+/// another one beside it. A list can be long, and most of it is no column.
+pub fn any_other<T>(
+    operands: &[T],
+    is_column: impl Fn(&T) -> bool,
+    rounds: impl Fn(&T, &T) -> bool,
+) -> bool {
+    let columns = operands.iter().enumerate();
+    let mut columns = columns.filter(|(_, operand)| is_column(operand));
+    columns.any(|(at, operand)| {
+        let mut others = operands
+            .iter()
+            .enumerate()
+            .filter(|(other, _)| *other != at);
+        others.any(|(_, other)| rounds(operand, other))
+    })
 }
 
 /// How the type of a column holds a constant that a condition compares it with.
@@ -277,6 +307,8 @@ impl<'a, C: Eq> Choice<'a, C> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
     use Held::{Exactly, Rounded};
     use Test::{All, Any, Null, Other};
@@ -318,6 +350,18 @@ mod tests {
         ] {
             assert!(!wrong(&right), "{right:?}");
         }
+    }
+
+    #[test]
+    fn a_long_list_is_read_once_for_its_column() {
+        let calls = Cell::new(0);
+        let operands = Vec::from_iter(0..4_000);
+        let count = |_: &i32, _: &i32| {
+            calls.set(calls.get() + 1);
+            false
+        };
+        assert!(!any_other(&operands, |operand| *operand == 0, count));
+        assert_eq!(calls.get(), 3_999);
     }
 
     #[test]

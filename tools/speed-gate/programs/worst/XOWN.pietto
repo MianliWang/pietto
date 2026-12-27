@@ -1,0 +1,17 @@
+from "binding.pietto" import source events, source users
+
+query one_user:
+    from users
+    where user_id == 101
+    select user_id, country
+
+query last_event:
+    from events
+    select user_id, event_time, kind, amount_cents
+    qualify row_number() window(partition by user_id order by event_time desc, ingest_id desc) == 1
+
+query xown:
+    from one_user
+    inner join last_event on last_event.user_id == one_user.user_id
+    where last_event.kind == "view"
+    select one_user.user_id, one_user.country, last_event.event_time

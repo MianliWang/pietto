@@ -26,7 +26,7 @@ use crate::forge::{self, Graft, PRESERVE, Roots};
 use crate::forge_l5fp_plan3::common::{self, Product, stale};
 
 /// `_pietto_plan_windows.SOURCES["selected_and_hidden"]`.
-pub const SELECTED_AND_HIDDEN: &str = "shape Row:\n    id: Int\n    value: Int | None\n    flag: Bool | None\nsource rows: Row = postgres.table(\"rows\")\nquery result:\n    from rows\n    select:\n        id\n        w = row_number() window(order by id)\n    qualify:\n        row_number() window(order by id) <= 3 and w <= 2\n";
+pub const SELECTED_AND_HIDDEN: &str = "shape Row:\n    id: Int\n    value: Int | None\n    flag: Bool | None\n    id_key = unique(id)\nsource rows: Row = postgres.table(\"rows\")\nquery result:\n    from rows\n    select:\n        id\n        w = row_number() window(order by id)\n    qualify:\n        row_number() window(order by id) <= 3 and w <= 2\n";
 
 /// The module fixture `window_plans`: two products of one source (one arena).
 fn window_plans() -> Vec<Product> {
@@ -300,7 +300,7 @@ graftable! {
 }
 
 /// `_pietto_plan_windows.SOURCES["ordinary_selected"]`.
-const ORDINARY_SELECTED: &str = "shape Row:\n    id: Int\n    value: Int | None\n    flag: Bool | None\nsource rows: Row = postgres.table(\"rows\")\nquery result:\n    from rows\n    select:\n        id\n        w = row_number() window(order by id)\n";
+const ORDINARY_SELECTED: &str = "shape Row:\n    id: Int\n    value: Int | None\n    flag: Bool | None\n    id_key = unique(id)\nsource rows: Row = postgres.table(\"rows\")\nquery result:\n    from rows\n    select:\n        id\n        w = row_number() window(order by id)\n";
 
 /// `_roots(tmp_path, SOURCES["ordinary_selected"])` and its one `WindowResultProjectFact`
 /// (Python's `_reachable` walk finds it in the module window output the plan's window reads).
@@ -489,9 +489,9 @@ fn test_retained_fact_context_cannot_cross_computations() {
 
 /// The rest of `_pietto_plan_windows.SOURCES` (with `ORDINARY_SELECTED` and
 /// `SELECTED_AND_HIDDEN`).
-const NAMED_USE: &str = "shape Row:\n    id: Int\n    value: Int | None\n    flag: Bool | None\nsource rows: Row = postgres.table(\"rows\")\nquery result:\n    from rows\n    let named = window(order by id)\n    select:\n        id\n        w = rank() window named\n        w2 = dense_rank() window named\n";
-const GROUPED_SATISFYING_WINDOW: &str = "shape Row:\n    id: Int\n    value: Int | None\n    flag: Bool | None\nsource rows: Row = postgres.table(\"rows\")\nquery result:\n    from rows\n    group by:\n        id\n    select:\n        total = count()\n        w = rank() window(order by total)\n    having:\n        total > 0\n    qualify:\n        w <= 3\n";
-const ARGUMENT_DEFAULT_PARTITION_ORDER: &str = "shape Row:\n    id: Int\n    value: Int | None\n    flag: Bool | None\nsource rows: Row = postgres.table(\"rows\")\nquery result:\n    from rows\n    let alias = value\n    select:\n        w = lag(alias, 1, id) window(partition by id order by id)\n";
+const NAMED_USE: &str = "shape Row:\n    id: Int\n    value: Int | None\n    flag: Bool | None\n    id_key = unique(id)\nsource rows: Row = postgres.table(\"rows\")\nquery result:\n    from rows\n    let named = window(order by id)\n    select:\n        id\n        w = rank() window named\n        w2 = dense_rank() window named\n";
+const GROUPED_SATISFYING_WINDOW: &str = "shape Row:\n    id: Int\n    value: Int | None\n    flag: Bool | None\n    id_key = unique(id)\nsource rows: Row = postgres.table(\"rows\")\nquery result:\n    from rows\n    group by:\n        id\n    select:\n        total = count()\n        w = rank() window(order by total)\n    having:\n        total > 0\n    qualify:\n        w <= 3\n";
+const ARGUMENT_DEFAULT_PARTITION_ORDER: &str = "shape Row:\n    id: Int\n    value: Int | None\n    flag: Bool | None\n    id_key = unique(id)\nsource rows: Row = postgres.table(\"rows\")\nquery result:\n    from rows\n    let alias = value\n    select:\n        w = lag(alias, 1, id) window(partition by id order by id)\n";
 const SOURCES: [(&str, &str); 5] = [
     ("ordinary_selected", ORDINARY_SELECTED),
     ("named_use", NAMED_USE),
@@ -507,15 +507,15 @@ const SOURCES: [(&str, &str); 5] = [
 const HIDDEN_SOURCES: [(&str, &str); 3] = [
     (
         "hidden_bare",
-        "shape Row:\n    id: Int\n    other: Int\nsource rows: Row = postgres.table(\"rows\")\nquery result:\n    from rows\n    select:\n        constant = 1\n    qualify:\n        row_number() window(order by id) <= 3\n",
+        "shape Row:\n    id: Int\n    other: Int\n    id_key = unique(id)\nsource rows: Row = postgres.table(\"rows\")\nquery result:\n    from rows\n    select:\n        constant = 1\n    qualify:\n        row_number() window(order by id) <= 3\n",
     ),
     (
         "hidden_qualified",
-        "shape Row:\n    id: Int\n    other: Int\nsource rows: Row = postgres.table(\"rows\")\nquery result:\n    from rows\n    select:\n        constant = 1\n    qualify:\n        row_number() window(order by rows.id) <= 3\n",
+        "shape Row:\n    id: Int\n    other: Int\n    id_key = unique(id)\nsource rows: Row = postgres.table(\"rows\")\nquery result:\n    from rows\n    select:\n        constant = 1\n    qualify:\n        row_number() window(order by rows.id) <= 3\n",
     ),
     (
         "hidden_navigation",
-        "shape Row:\n    id: Int\n    other: Int\nsource rows: Row = postgres.table(\"rows\")\nquery result:\n    from rows\n    select:\n        constant = 1\n    qualify:\n        lag(rows.id, 1, rows.other) window(partition by rows.other order by rows.id) > 0\n",
+        "shape Row:\n    id: Int\n    other: Int\n    id_key = unique(id)\nsource rows: Row = postgres.table(\"rows\")\nquery result:\n    from rows\n    select:\n        constant = 1\n    qualify:\n        lag(rows.id, 1, rows.other) window(partition by rows.other order by rows.id) > 0\n",
     ),
 ];
 

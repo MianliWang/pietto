@@ -219,6 +219,7 @@ pub fn order(ast: &mut Ast, expression: Expr) -> Id<OrderItem> {
         span,
         expression,
         direction: None,
+        nulls: None,
     })
 }
 

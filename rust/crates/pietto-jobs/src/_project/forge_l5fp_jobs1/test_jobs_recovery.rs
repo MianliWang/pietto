@@ -745,6 +745,7 @@ fn test_every_admitted_r2_family_reconstructs_its_specification() {
     use pietto_exec::_project::project_execution::compiled_output;
     use pietto_exec::_project::project_execution_template::{bind_values, prepare_live_template};
 
+    let _floats = pietto_syntax::forge_float_literals::read();
     let cells = super::families::cells();
     let count = |target: &str| cells.iter().filter(|c| c.target == target).count();
     assert_eq!((count("postgres"), count("mysql")), (62, 62));
@@ -812,8 +813,13 @@ fn test_every_admitted_r2_family_reconstructs_its_specification() {
             ours.len() == 64 && ours.bytes().all(|b| b.is_ascii_hexdigit()),
             "{label}"
         );
+        // The oracle's scheme leaves the place of None in each key to the target.
+        let (before, nulls) = texts[0]
+            .split_once(r#",\"nulls\":["#)
+            .unwrap_or_else(|| panic!("{label}: the places of None"));
+        let (_, after) = nulls.split_once(']').expect("the end of the places");
         assert_eq!(
-            texts[0].replacen(&ours, &theirs, 1),
+            format!("{before}{after}").replacen(&ours, &theirs, 1),
             cell.spec,
             "{label}: the oracle's specification"
         );

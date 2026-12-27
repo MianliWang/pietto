@@ -11,11 +11,26 @@
     clippy::enum_variant_names
 )] // Python names kept (RS-6)
 
-use crate::py::DefinitionOrValuesRelationDefEtcab6652;
+use crate::_project::model::TYPED_NONE;
+use crate::_project::module_semantic_fact_preservation::{
+    CompletedRow, CompletedRows, awaited_rows,
+};
+use crate::py::{DefinitionOrValuesRelationDefEtcab6652, TableDefOrQueryDef};
 use indexmap::IndexMap;
-use pietto_ast::ast_nodes::{Ast, Definition};
+use pietto_ast::ast_nodes::{Ast, Definition, Id, Node};
 use pietto_diag::errors::{Diagnostic, Severity, SourceLocation};
-use pietto_project_base::_project::project_compiled_schema::{Address, Record, SchemaError, Value};
+use pietto_project_base::_project::project_compiled_schema::{
+    Address, Conversion, Record, SchemaError, Value, aggregate_function, compiled_grouping_sets,
+};
+use pietto_semantic::semantic::aggregates::{
+    ALWAYS_NONE, always_none_branch, contains_semantic_aggregate,
+};
+use pietto_semantic::semantic::decimal_quotients::{self, Fraction, Part};
+use pietto_semantic::semantic::expressions::_reads_only_null;
+use pietto_semantic::semantic::generators::is_argument_let;
+use pietto_semantic::semantic::habit_warnings::_nodes;
+use pietto_semantic::semantic::window_stages::{WrittenStage, settle_stage_diagnostics, stage_key};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// py: `_project/project_completed_semantics.py:146`
@@ -95,7 +110,7 @@ pub fn _completed_order_facts(
                     crate::_project::project_joined_aggregation::_mode(ast, &definition),
                     &facts.clause_dependencies,
                     &facts.window_outputs,
-                    &facts.select_facts,
+                    &crate::_project::project_final_outputs::existing_outputs(&facts),
                     &[],
                 );
                 (
@@ -208,11 +223,13 @@ pub fn _completed_row_references(
                 Source::ProjectNoJoinScalarExpression(source) => {
                     return source.normalized_expression(ast);
                 }
-                Source::ProjectNoJoinGroupedOutput(source) => {
-                    // A composition has an analysis for each aggregate, and none has a predicate.
-                    let analyses = source.readiness.finalization.analyses.iter();
-                    let mut analyses = analyses.filter(|analysis| analysis.item == item);
-                    if let Some(predicate) = analyses.find_map(|analysis| analysis.predicate_expression.as_ref()) {
+                Source::ProjectNoJoinGroupedOutput(_) => {
+                    // Keep all sibling leaves, including keys and arguments without predicates.
+                    if let Some(predicate) = root.predicate_expressions.iter().find(|record| {
+                        Arc::ptr_eq(&record.owner, &root.owner)
+                            && record.context == item.raw()
+                            && record.authored == ast.get(item).expression
+                    }) {
                         return predicate.expression;
                     }
                 }
@@ -534,6 +551,8 @@ pub struct _ProjectCompletedSemanticRoots {
     pub order_facts: Vec<
         std::sync::Arc<crate::_project::project_completed_semantics::ProjectCompletedOrderFacts>,
     >,
+    /// The proof of each order that a result depends on.
+    pub order_proofs: Vec<crate::_project::project_total_order::ProjectOrderProof>,
     pub verification: std::sync::Arc<
         crate::_project::project_phase62_verification::ProjectPhase62VerificationResult,
     >,
@@ -541,6 +560,7 @@ pub struct _ProjectCompletedSemanticRoots {
     pub effective_outputs:
         std::sync::Arc<crate::_project::project_final_outputs::ProjectEffectiveOutputCompletion>,
     pub join_conditions: crate::py::ProjectJoinConditionSetOrProjectJoinConditionCompletion,
+    pub declarations: pietto_semantic::semantic::analyzer::CheckedDeclarations,
     pub diagnostics: Vec<std::sync::Arc<pietto_diag::errors::Diagnostic>>,
 }
 impl PartialEq for _ProjectCompletedSemanticRoots {
@@ -561,12 +581,14 @@ impl _ProjectCompletedSemanticRoots {
     pub fn new(
         ast: &mut Ast,
         shadows: &pietto_semantic::_builtin_shadows::ShadowScope,
-        semantic_result: Arc<crate::_project::model::ProjectSemanticResult>,
+        mut semantic_result: Arc<crate::_project::model::ProjectSemanticResult>,
     ) -> Result<Arc<Self>, pyvalue::PyError> {
         let _frames = pietto_semantic::semantic::expressions::PythonFrames::enter(2); // py: `__init__`, `__post_init__`
         use crate::_project::project_final_outputs::{
             ProjectEffectiveOutputCompletionEntry as E, completed_set_admission_diagnostics,
         };
+        use crate::_project::project_reliances::fan_out;
+        use pietto_ast::ast_nodes::Expr;
         if semantic_result.compilation_mode
             != crate::_project::module_carrier::ProjectCompilationMode::ExplicitModules
         {
@@ -575,27 +597,39 @@ impl _ProjectCompletedSemanticRoots {
             ));
         }
         let source_diagnostics = _source_connector_diagnostics(ast, shadows, &semantic_result);
-        let verification = _build_phase62_verification(ast, &semantic_result)?;
-        let join_conditions =
-            crate::_project::project_join_conditions::build_project_join_conditions(
-                ast,
-                &verification.root.join_regions.uses,
-            );
-        let completion =
-            crate::_project::project_completion::build_project_completion(ast, &verification)?;
-        let filters = crate::_project::project_joined_row_filter::build_project_joined_row_filters(
-            ast,
-            &completion,
-        );
-        let qualifies =
-            crate::_project::project_joined_qualify::build_project_joined_tail(ast, &filters)?;
-        let effective_outputs =
-            crate::_project::project_final_outputs::build_project_effective_output_completion(
-                ast,
-                &completion,
-                &qualifies,
-                Some(&join_conditions),
-            )?;
+        let mut rows = CompletedRows::new();
+        let (verification, completion, effective_outputs) = loop {
+            let verification = _build_phase62_verification(ast, &semantic_result)?;
+            let join_conditions =
+                crate::_project::project_join_conditions::build_project_join_conditions(
+                    ast,
+                    &verification.root.join_regions.uses,
+                );
+            let completion =
+                crate::_project::project_completion::build_project_completion(ast, &verification)?;
+            let filters =
+                crate::_project::project_joined_row_filter::build_project_joined_row_filters(
+                    ast,
+                    &completion,
+                );
+            let qualifies =
+                crate::_project::project_joined_qualify::build_project_joined_tail(ast, &filters)?;
+            let effective_outputs =
+                crate::_project::project_final_outputs::build_project_effective_output_completion(
+                    ast,
+                    &completion,
+                    &qualifies,
+                    Some(&join_conditions),
+                )?;
+            // A read that types its column before completion is typed again with the row that
+            // completion has found, so each round ends one more relation of a chain of them.
+            let Some(typed) =
+                _with_completed_rows(ast, &semantic_result, &effective_outputs, &mut rows)?
+            else {
+                break (verification, completion, effective_outputs);
+            };
+            semantic_result = typed;
+        };
         let row_references = _completed_row_references(ast, &effective_outputs);
         let order_facts = _completed_order_facts(ast, &effective_outputs);
         let join_conditions = effective_outputs
@@ -612,9 +646,10 @@ impl _ProjectCompletedSemanticRoots {
             .flat_map(|admission| admission.diagnostics.iter().cloned())
             .chain(completed_set_admission_diagnostics(ast, &effective_outputs))
             .collect();
+        let declarations = _checked_declarations(ast, shadows, &semantic_result);
         let mut reported = _final_diagnostics(
             ast,
-            shadows,
+            &declarations.diagnostics,
             &semantic_result,
             &effective_outputs,
             &retired,
@@ -628,21 +663,98 @@ impl _ProjectCompletedSemanticRoots {
             &order_facts,
         )?;
         reported.extend(source_diagnostics);
-        let ordered = crate::_project::ordered_value_facts::ordered_value_project_diagnostics(
+        let mut ordered = crate::_project::ordered_value_facts::ordered_value_project_diagnostics(
             ast,
             &semantic_result,
             &effective_outputs,
             &reported,
         );
-        let errors: Vec<_> = ordered.iter().map(|(_, error)| Arc::clone(error)).collect();
+        let earlier: Vec<_> = (reported.iter())
+            .chain(ordered.iter().map(|(_, error)| error))
+            .cloned()
+            .collect();
+        let order_proofs = crate::_project::project_total_order::project_order_proofs(
+            ast,
+            &semantic_result,
+            &effective_outputs,
+            &earlier,
+            None,
+        );
+        ordered.extend(order_proofs.iter().filter_map(|proof| {
+            let error = Arc::clone(proof.keys.as_ref().err()?);
+            let owner = crate::_project::module_catalog::occ_def_raw(&proof.owner.definition);
+            Some((pietto_semantic::py::span(ast, owner).clone(), error))
+        }));
+        // An aggregate that adds a stored row more than once.
+        for entry in effective_outputs.entries.iter().filter_map(E::concrete) {
+            let read = |_: &Expr| true;
+            let (_, refusals) = fan_out(ast, &effective_outputs.base, &entry, &read)?;
+            let owner = crate::_project::module_catalog::occ_def_raw(&entry.owner().definition);
+            let span = pietto_semantic::py::span(ast, owner);
+            ordered.extend(refusals.into_iter().map(|error| (span.clone(), error)));
+        }
+        let earlier: Vec<_> = (reported.iter())
+            .chain(ordered.iter().map(|(_, error)| error))
+            .cloned()
+            .collect();
+        ordered.extend(crate::_project::project_total_order::project_totalled_keys(
+            ast,
+            &semantic_result,
+            &effective_outputs,
+            &earlier,
+        ));
+        // Reporting these during name normalization would skip checking the
+        // relations that implement the total, including the original WHERE.
+        for input in semantic_result
+            .modules
+            .iter()
+            .filter_map(|m| m.parsed_input.as_ref())
+        {
+            for query in &input.model_reads.totals {
+                ordered.extend(
+                    query
+                        .diagnostics(&reported)
+                        .map(|error| (query.span.clone(), error)),
+                );
+            }
+        }
         // A fallback without a cause adds nothing beside an order proof's error inside its
         // relation (a `let:` order key), as beside an earlier stage's (`_final_diagnostics`).
         let kept: Vec<_> = reported
             .iter()
-            .filter(|diagnostic| !_bare_fallback_beside(diagnostic, &errors))
+            .filter(|diagnostic| !_bare_fallback_beside(ast, diagnostic, &ordered))
             .cloned()
             .collect();
         let mut diagnostics = _in_source_order(ast, &kept, &ordered);
+        let stages: Vec<WrittenStage> = (effective_outputs.entries.iter())
+            .filter_map(|entry| {
+                let owner = entry.owner();
+                let private = owner.identity.declared_name.as_str();
+                let definition = crate::_project::module_catalog::occ_def_raw(&owner.definition);
+                Some(WrittenStage::new(
+                    ast,
+                    definition,
+                    private,
+                    stage_key(private)?,
+                    owner.identity.module_path.as_str().map(str::to_owned),
+                    pietto_semantic::py::span(ast, definition),
+                ))
+            })
+            .collect();
+        settle_stage_diagnostics(ast, &stages, &mut diagnostics);
+        pietto_semantic::semantic::member_reads::show_let_names(&mut diagnostics);
+        // The author wrote each query as one SELECT: what is said of the others that a measure plan
+        // makes of it is no more than an error.
+        let modules = &semantic_result.modules;
+        let mut parsed = modules
+            .iter()
+            .filter_map(|module| module.parsed_input.as_ref());
+        if let Some(reported) = parsed.find_map(|input| input.model_reads.reported.clone()) {
+            diagnostics.retain(|item| {
+                item.severity == Severity::Error && !reported.iter().any(|known| known == item)
+            });
+            diagnostics.splice(0..0, reported.iter().cloned());
+        }
         // Every concrete input, VALUES bodies included, names its fields.
         let input_fields: IndexMap<_, std::collections::BTreeSet<String>> = effective_outputs
             .entries
@@ -675,13 +787,58 @@ impl _ProjectCompletedSemanticRoots {
             semantic_result,
             row_references,
             order_facts,
+            order_proofs,
             verification,
             completion,
             effective_outputs,
             join_conditions,
+            declarations,
             diagnostics,
         }))
     }
+}
+
+/// `semantic_result` with the rows of `effective_outputs` that its `collect`, `scalar` and `in`
+/// reads wait for, added to `rows`; None where no read waits for a row that is known now.
+fn _with_completed_rows(
+    ast: &mut Ast,
+    semantic_result: &crate::_project::model::ProjectSemanticResult,
+    effective_outputs: &crate::_project::project_final_outputs::ProjectEffectiveOutputCompletion,
+    rows: &mut CompletedRows,
+) -> Result<Option<Arc<crate::_project::model::ProjectSemanticResult>>, pyvalue::PyError> {
+    use crate::_project::project_final_outputs::ProjectConcreteEffectiveOutputEntry as Entry;
+    let (Some(facts), Some(attribution)) = (
+        &semantic_result.module_semantic_facts,
+        &semantic_result.module_attribution_facts,
+    ) else {
+        return Ok(None);
+    };
+    let awaited: HashSet<&Arc<_>> = awaited_rows(ast, facts).collect();
+    if awaited.is_empty() {
+        return Ok(None);
+    }
+    let known = rows.len();
+    rows.extend(effective_outputs.entries.iter().filter_map(|entry| {
+        let owner = entry.owner();
+        let row = awaited
+            .contains(&owner)
+            .then(|| entry.concrete())
+            .flatten()?;
+        let row = CompletedRow {
+            schema: crate::_project::project_final_outputs::_entry_schema(&row),
+            ordering: match row {
+                Entry::ProjectCompletedEffectiveOutput(output) => output.ordering.clone(),
+                _ => None,
+            },
+        };
+        Some((owner, row))
+    }));
+    if rows.len() == known {
+        return Ok(None);
+    }
+    let parse_result = Arc::clone(&attribution._authority.parse_result);
+    crate::_project::model::with_module_facts(ast, &parse_result, semantic_result.clone(), rows)
+        .map(Some)
 }
 
 /// py: `_project/project_completed_semantics.py:598`
@@ -740,12 +897,24 @@ impl ProjectConcreteCompletedSemanticResult {
             .iter()
             .map(|module| module.path.clone())
             .collect();
-        let mut diagnostics = _with_null_warnings(
-            ast,
-            &modules,
-            &effective_outputs,
-            &_without_latest_rows(ast, &semantic_result, &unique),
-        );
+        let mut diagnostics = _without_latest_rows(ast, &semantic_result, &unique);
+        // The roots have those of the project whose queries were one SELECT each.
+        let mut parsed = semantic_result.modules.iter();
+        let warned = parsed.any(|module| {
+            (module.parsed_input.as_ref()).is_some_and(|input| input.model_reads.reported.is_some())
+        });
+        if !warned {
+            let warnings = pietto_semantic::semantic::typed_places::keeping_none(|| {
+                crate::_project::project_warnings::project_warnings(
+                    ast,
+                    &semantic_result,
+                    &effective_outputs,
+                    &roots.declarations,
+                    &diagnostics,
+                )
+            });
+            diagnostics = _with_warnings(&modules, &diagnostics, warnings);
+        }
         let single_matches = crate::_project::project_single_match::ProjectSingleMatchSet::new(
             ast,
             &effective_outputs,
@@ -754,7 +923,10 @@ impl ProjectConcreteCompletedSemanticResult {
         let fresh: Vec<_> = single_matches
             .diagnostics
             .iter()
-            .filter(|diagnostic| !diagnostics.iter().any(|kept| Arc::ptr_eq(kept, diagnostic)))
+            .filter(|diagnostic| {
+                let known = |kept| Arc::ptr_eq(kept, diagnostic) || warned && kept == *diagnostic;
+                !diagnostics.iter().any(known)
+            })
             .cloned()
             .collect();
         diagnostics.extend(fresh);
@@ -801,177 +973,70 @@ pub enum ProjectCompletedSemanticResult {
     ),
 }
 
-/// Use the same strict WHERE tests as single-file analysis, but only for one
-/// ordinary LEFT JOIN with completed project facts. Even in a self-join the
-/// right input has its own introduction, independent of its source declaration.
-fn left_join_where_warning(
-    ast: &Ast,
-    filter: &crate::_project::project_joined_row_filter::ProjectConcreteJoinedRowFilter,
-) -> Option<Arc<Diagnostic>> {
-    use crate::_project::project_scalar_namespaces::ProjectJoinedNamespaceReferenceResolution as Resolution;
-    use crate::_project::project_scalar_references::{_name_expr, ProjectScalarSourceField};
-    use pietto_ast::ast_nodes::AuthoredJoinKind;
-    use pietto_semantic::semantic::null_warnings;
-
-    let analysis = filter.expression_analysis.as_ref()?;
-    let env = &filter.namespace.binding_environment;
-    let ([_, right], [join]) = (env.bindings.as_slice(), env.ledger.uses.as_slice()) else {
-        return None;
-    };
-    let clause = ast.get(join.clause);
-    let target = &right.binding.target.as_ref()?.target_occurrence;
-    if clause.kind != AuthoredJoinKind::Left
-        || clause.asof
-        || clause.on_clause.is_none()
-        || target.unnest.is_some()
-    {
-        return None;
-    }
-    let mut reads = std::collections::HashSet::new();
-    for resolution in &analysis.resolutions {
-        if let Resolution::ProjectScalarReferenceResolution(read) = resolution
-            && let Some(field) = &read.target
-            && let ProjectScalarSourceField::ProjectIRJoinedRowField(field) = &field.source_field
-            && Arc::ptr_eq(&field.introduction_use, &right.introduction_use)
-        {
-            reads.insert(_name_expr(&read.reference.expression));
-        }
-    }
-    // Resolutions refer to the expanded predicate, including relationship calls.
-    let (test, leaf) = null_warnings::rejecting_where_reads(ast, analysis.normalized_expression())
-        .find(|(_, leaf)| reads.contains(&null_warnings::leaf_expr(*leaf)))?;
-    Some(null_warnings::left_join_where_warning(
-        ast,
-        test,
-        leaf,
-        &right.binding.name,
-        false,
-    ))
-}
-
-/// Place PIE-S2383 and PIE-S2385 for error-free relations before the first
-/// later diagnostic of the same module or, in a module with none, before the
-/// first diagnostic of a later module in `module_paths` order.
-pub fn _with_null_warnings(
-    ast: &Ast,
+/// `diagnostics` with each of `warnings` before the first later diagnostic of its module or,
+/// where its module has none, before the first diagnostic of a later module in `module_paths`.
+fn _with_warnings(
     module_paths: &[pyvalue::PyStr],
-    effective_outputs: &std::sync::Arc<
-        crate::_project::project_final_outputs::ProjectEffectiveOutputCompletion,
-    >,
-    diagnostics: &[std::sync::Arc<pietto_diag::errors::Diagnostic>],
-) -> Vec<std::sync::Arc<pietto_diag::errors::Diagnostic>> {
-    use crate::_project::project_final_outputs::{
-        ProjectEffectiveOutputCompletionEntry as E, ProjectFinalOutputRoot,
-    };
-    // Only build the index if a warning needs placement across modules.
-    // Scanning all paths for each previous diagnostic would be cubic.
-    let order = std::cell::LazyCell::new(|| module_paths.iter().collect::<indexmap::IndexSet<_>>());
-    let rank = |path: Option<&pyvalue::PyStr>| path.and_then(|path| order.get_index_of(path));
-    let mut result = diagnostics.to_vec();
-    let mut insert = |warning: Arc<Diagnostic>| {
-        let location = &warning.location;
-        let mut position = None;
-        for (index, other) in result.iter().enumerate() {
-            let other = &other.location;
-            if other.path == location.path {
-                if (other.line, other.column) > (location.line, location.column) {
-                    position = Some(index);
-                    break;
+    diagnostics: &[Arc<Diagnostic>],
+    warnings: Vec<Arc<Diagnostic>>,
+) -> Vec<Arc<Diagnostic>> {
+    if warnings.is_empty() {
+        return diagnostics.to_vec();
+    }
+    let order: indexmap::IndexSet<_> = module_paths.iter().collect();
+    let rank =
+        |item: &Diagnostic| (item.location.path.as_ref()).and_then(|path| order.get_index_of(path));
+    let start = |item: &Diagnostic| (item.location.line, item.location.column);
+    let mut own: IndexMap<Option<&pyvalue::PyStr>, Vec<usize>> = IndexMap::new();
+    // Where the first diagnostic of a module after each rank stands.
+    let mut later: Vec<usize> = Vec::new();
+    for (index, item) in diagnostics.iter().enumerate() {
+        own.entry(item.location.path.as_ref())
+            .or_default()
+            .push(index);
+        if let Some(rank) = rank(item) {
+            later.resize(later.len().max(rank), index);
+        }
+    }
+    let mut placed: Vec<(usize, Arc<Diagnostic>)> = Vec::with_capacity(warnings.len());
+    let mut warnings: Vec<_> = (warnings.into_iter())
+        .map(|item| (rank(&item).unwrap_or(module_paths.len()), item))
+        .collect();
+    warnings.sort_by_key(|(rank, item)| (*rank, start(item)));
+    // Both lists of one module go forward together: a later warning stands no earlier.
+    let mut module = None;
+    let mut seen = 0;
+    for (rank, warning) in warnings {
+        let path = warning.location.path.clone();
+        if module.as_ref() != Some(&path) {
+            seen = 0;
+        }
+        let position = match own.get(&path.as_ref()) {
+            Some(own) => {
+                while own
+                    .get(seen)
+                    .is_some_and(|index| start(&diagnostics[*index]) <= start(&warning))
+                {
+                    seen += 1;
                 }
-                position = Some(index + 1);
+                match own.get(seen) {
+                    Some(index) => *index,
+                    None => own.last().map_or(0, |index| index + 1),
+                }
             }
-        }
-        let position = position.unwrap_or_else(|| {
-            let module = rank(location.path.as_ref()).unwrap_or(module_paths.len());
-            result
-                .iter()
-                .position(|diagnostic| {
-                    rank(diagnostic.location.path.as_ref()).is_some_and(|other| other > module)
-                })
-                .unwrap_or(result.len())
-        });
-        result.insert(position, warning);
-    };
-    for entry in &effective_outputs.entries {
-        let (schema, joined) = match entry {
-            E::ProjectExistingEffectiveOutput(entry) => {
-                (entry.fragment.semantic_facts().state.schema.clone(), None)
-            }
-            E::ProjectCompletedEffectiveOutput(entry) => {
-                let joined = match &entry.root {
-                    ProjectFinalOutputRoot::ProjectConcreteNoJoinReplay(_) => None,
-                    ProjectFinalOutputRoot::ProjectConcreteJoinedQualify(root) => Some(root),
-                };
-                (Some(Arc::clone(&entry.schema)), joined)
-            }
-            _ => continue,
+            None => later.get(rank).copied().unwrap_or(diagnostics.len()),
         };
-        let owner = entry.owner();
-        let (span, select_items) = match &owner.definition {
-            DefinitionOrValuesRelationDefEtcab6652::Definition(Definition::TableDef(id)) => {
-                (ast.get(*id).span.clone(), &ast.get(*id).select_items)
-            }
-            DefinitionOrValuesRelationDefEtcab6652::Definition(Definition::QueryDef(id)) => {
-                (ast.get(*id).span.clone(), &ast.get(*id).select_items)
-            }
-            _ => continue,
-        };
-        let Some(schema) = schema.filter(|schema| !schema.is_unknown) else {
-            continue;
-        };
-        if diagnostics.iter().any(|diagnostic| {
-            diagnostic.severity == Severity::Error
-                && pietto_semantic::semantic::analyzer::_within(
-                    ast,
-                    &diagnostic.location,
-                    span.clone(),
-                )
-        }) {
-            continue;
+        module = Some(path);
+        placed.push((position, warning));
+    }
+    placed.sort_by_key(|(position, _)| *position);
+    let mut placed = placed.into_iter().peekable();
+    let mut result = Vec::with_capacity(diagnostics.len() + placed.len());
+    for index in 0..=diagnostics.len() {
+        while let Some((_, warning)) = placed.next_if(|(position, _)| *position == index) {
+            result.push(warning);
         }
-        if let Some(root) = joined {
-            let filter = &root.window_stage.input_aggregation.input_filter;
-            if let Some(warning) = left_join_where_warning(ast, filter) {
-                insert(warning);
-            }
-            continue;
-        }
-        for item in select_items {
-            let Some(field) = ast
-                .get(*item)
-                .alias
-                .as_ref()
-                .and_then(|alias| schema.fields.get(alias))
-            else {
-                continue;
-            };
-            let Some(location) = field
-                .provenance
-                .as_ref()
-                .filter(|provenance| provenance.untyped_null)
-                .and_then(|provenance| provenance.location.clone())
-            else {
-                continue;
-            };
-            let untyped = field.resolved_type.kind
-                == crate::_project::model::ProjectResolvedTypeKind::Unknown;
-            let warning = Arc::new(Diagnostic::new(
-                "PIE-S2385",
-                Severity::Warning,
-                format!(
-                    "Project SQL emission is unavailable because `{}` {}; this warning does not change check's exit status, but emit-sql will refuse this relation.",
-                    field.name,
-                    if untyped {
-                        "is an untyped all-None output"
-                    } else {
-                        "reads an untyped all-None value"
-                    }
-                ),
-                Arc::clone(&location),
-                None,
-            ));
-            insert(warning);
-        }
+        result.extend(diagnostics.get(index).cloned());
     }
     result
 }
@@ -1310,6 +1375,10 @@ mod carriers {
 /// py: `_project/project_completed_semantics.py:1012`
 pub const _BARE_FALLBACK: &str = "Project relation semantic completion is unavailable: ";
 
+/// The fallback of an aggregated relation with such a `let`, which no conditional of an output reads.
+const _NONE_LET: &str = "A `let` that is None in every row has no type here: remove it, and write \
+     `None` where it is read";
+
 /// py: `_project/project_completed_semantics.py:1015`. `reported` with each of `ordered`
 /// just before the first diagnostic inside its relation's span listed after every one there
 /// that precedes it in source, else last.
@@ -1353,37 +1422,38 @@ pub fn _in_source_order(
 }
 
 /// py: `_project/project_completed_semantics.py:1043`. Whether `diagnostic` is a relation's
-/// fallback without a cause and one of `errors` lies inside that relation.
+/// fallback without a proven cause and one of `ordered`, each with its relation's span, is an
+/// error of that relation.
 pub fn _bare_fallback_beside(
+    ast: &Ast,
     diagnostic: &std::sync::Arc<pietto_diag::errors::Diagnostic>,
-    errors: &[std::sync::Arc<pietto_diag::errors::Diagnostic>],
+    ordered: &[(
+        pietto_ast::ast_nodes::Span,
+        std::sync::Arc<pietto_diag::errors::Diagnostic>,
+    )],
 ) -> bool {
-    let location = &diagnostic.location;
     diagnostic.code == "PIE-S2333"
-        && diagnostic.message.starts_with(_BARE_FALLBACK)
-        && !diagnostic.message.contains(&pyvalue::PyStr::from("("))
-        && errors.iter().any(|error| {
-            let at = (error.location.line, error.location.column);
-            error.location.path == location.path
-                && (location.line, location.column) <= at
-                // Python compares `(line, column) < (end_line, end_column)` with `None` ends
-                // only on located spans; a relation's fallback always has both.
-                && location
-                    .end_line
-                    .zip(location.end_column)
-                    .is_some_and(|end| at < end)
+        && (diagnostic.message.starts_with(_BARE_FALLBACK)
+            || diagnostic.message.ends_with(TYPED_NONE)
+            || diagnostic.message == _NONE_LET
+            || diagnostic.message == _sentence(ALWAYS_NONE))
+        && ordered.iter().any(|(relation, _)| {
+            pietto_semantic::semantic::analyzer::_within(
+                ast,
+                &diagnostic.location,
+                relation.clone(),
+            )
         })
 }
 
 /// py: `_project/project_completed_semantics.py:1064`. Also whether the fallback names no cause
-/// of its own (it may still name a form a project leaves without a type, `_untyped_form`).
+/// of its own (it may still name an output a project leaves without a type, `_none_read` and
+/// `_untyped_form`). A cause stands alone and at the place it concerns; only a fallback without one
+/// says that the relation is unavailable.
 pub fn _fallback_diagnostic(
     ast: &Ast,
     entry: &crate::_project::project_final_outputs::ProjectEffectiveOutputCompletionEntry,
-    read_types: Option<
-        &IndexMap<pietto_ast::ast_nodes::Expr, Arc<pietto_semantic::semantic::model::ValueType>>,
-    >,
-    input: Option<&crate::_project::model::ProjectRowSchema>,
+    outputs: &crate::_project::project_final_outputs::ProjectEffectiveOutputCompletion,
 ) -> Result<(std::sync::Arc<pietto_diag::errors::Diagnostic>, bool), pyvalue::PyError> {
     use crate::_project::project_final_outputs::ProjectEffectiveOutputCompletionEntry as E;
     use DefinitionOrValuesRelationDefEtcab6652 as Occ;
@@ -1411,164 +1481,217 @@ pub fn _fallback_diagnostic(
     let name = &owner.identity.declared_name;
     // A source without a shape stops only itself; say what it needs.
     let cause = match &owner.definition {
-        Occ::Definition(Definition::SourceDef(id)) if ast.get(*id).shape_name.is_none() => format!(
-            " (source {name} has no shape, which a project needs to type its rows: write `source {name}: <shape> = ...`)"
-        ),
+        Occ::Definition(Definition::SourceDef(id)) if ast.get(*id).shape_name.is_none() => {
+            Some(_unavailable_at(
+                &span,
+                format!(
+                    "Source {name} has no shape, which a project needs to type its rows: write `source {name}: <shape> = ...`"
+                ),
+            ))
+        }
         _ => _fanout_cause(ast, entry)?,
     };
-    let bare = cause.is_empty();
-    // No parenthesis: `_bare_fallback_beside` still reads such a fallback as bare.
-    let untyped = match (&owner.definition, bare) {
-        (Occ::Definition(Definition::TableDef(id)), true) => _untyped_form(
-            ast,
-            &ast.get(*id).select_items,
-            ast.get(*id).let_clause,
-            read_types,
-            input,
-        ),
-        (Occ::Definition(Definition::QueryDef(id)), true) => _untyped_form(
-            ast,
-            &ast.get(*id).select_items,
-            ast.get(*id).let_clause,
-            read_types,
-            input,
-        ),
+    let bare = cause.is_none();
+    let definition = match &owner.definition {
+        Occ::Definition(Definition::TableDef(id)) => Some(TableDefOrQueryDef::TableDef(*id)),
+        Occ::Definition(Definition::QueryDef(id)) => Some(TableDefOrQueryDef::QueryDef(*id)),
         _ => None,
-    }
-    .map_or_else(String::new, |form| format!("; {form}"));
-    Ok((
-        Arc::new(Diagnostic::new(
-            "PIE-S2333",
-            Severity::Error,
-            format!("{_BARE_FALLBACK}{name}{cause}{untyped}"),
-            Arc::new(SourceLocation::new(
-                span.path.as_deref().cloned(),
-                span.line.into(),
-                span.column.into(),
-                Some(span.end_line.into()),
-                Some(span.end_column.into()),
-            )),
-            None,
+    };
+    let form = definition.filter(|_| bare).and_then(|definition| {
+        let (items, lets) = match definition {
+            TableDefOrQueryDef::TableDef(id) => (&ast.get(id).select_items, ast.get(id).let_clause),
+            TableDefOrQueryDef::QueryDef(id) => (&ast.get(id).select_items, ast.get(id).let_clause),
+        };
+        _none_read(ast, &owner, &definition, outputs)
+            .or_else(|| _untyped_form(ast, items, lets))
+            .or_else(|| _one_row_order(ast, &definition))
+    });
+    let cause = cause.unwrap_or_else(|| {
+        let (span, message) = form.unwrap_or_else(|| (span, format!("{_BARE_FALLBACK}{name}")));
+        _unavailable_at(&span, message)
+    });
+    Ok((cause, bare))
+}
+
+/// PIE-S2333 at `span`.
+fn _unavailable_at(
+    span: &pietto_ast::ast_nodes::Span,
+    message: String,
+) -> std::sync::Arc<pietto_diag::errors::Diagnostic> {
+    Arc::new(Diagnostic::new(
+        "PIE-S2333",
+        Severity::Error,
+        message,
+        Arc::new(SourceLocation::new(
+            span.path.as_deref().cloned(),
+            span.line.into(),
+            span.column.into(),
+            Some(span.end_line.into()),
+            Some(span.end_column.into()),
         )),
-        bare,
+        None,
     ))
+}
+
+/// `cause` as a sentence of its own.
+fn _sentence(cause: &str) -> String {
+    let mut chars = cause.chars();
+    chars
+        .next()
+        .into_iter()
+        .flat_map(char::to_uppercase)
+        .chain(chars)
+        .collect()
 }
 
 /// The way past a refusal that only a project makes, in every message that names it: a single
 /// file refuses the forms that only a project has (docs/language.md, Single files and projects),
 /// so the way is there only for a source without them.
 pub const SINGLE_FILE: &str = "emit from a single file, unless the source uses a form that it \
-     refuses, such as an imported name, a header parameter or a set operation";
+     refuses, such as an imported name, a header parameter or `in` a relation";
 
-/// The form of a relation's SELECT or `let` values that a project leaves without a result type,
-/// so that its completion fails without an error of its own: a `/` that reads a Decimal, or a
-/// `None` output. `read_types` types the relation's field reads.
+/// What a relation says at its first read of an input's output that is only None, outside the
+/// WHERE clause, which may test one, and but for an output that only passes one on, which completes
+/// without a JOIN and a DISTINCT. A sort key that is another output of that name reads none.
+fn _none_read(
+    ast: &Ast,
+    owner: &Arc<crate::_project::module_catalog::ProjectDeclarationOccurrence>,
+    definition: &TableDefOrQueryDef,
+    outputs: &crate::_project::project_final_outputs::ProjectEffectiveOutputCompletion,
+) -> Option<(pietto_ast::ast_nodes::Span, String)> {
+    use crate::py::ProjectResolvedModuleRelationReferenceOrProjectRelationBindingOccurrenceEtc16094c as Evidence;
+    let reads = (outputs.dependencies.iter()).filter(|read| Arc::ptr_eq(&read.consumer, owner));
+    let inputs: Vec<_> = reads
+        .filter_map(|read| {
+            let name = match &read.evidence {
+                Evidence::ProjectResolvedModuleRelationReference(from) => {
+                    let from = ast.get(from.reference.from_clause);
+                    from.binding_name.as_ref().unwrap_or(&from.source_name)
+                }
+                Evidence::ProjectRelationBindingOccurrence(binding) => &binding.name,
+                _ => return None,
+            };
+            let entry = (outputs.entries.iter())
+                .find(|entry| Arc::ptr_eq(&entry.owner(), &read.target))?
+                .concrete()?;
+            let schema = crate::_project::project_final_outputs::_entry_schema(&entry);
+            Some((name.clone(), schema))
+        })
+        .collect();
+    let (test, items, order, joined) = match *definition {
+        TableDefOrQueryDef::TableDef(id) => {
+            let node = ast.get(id);
+            let joined = !node.join_clauses.is_empty() || node.distinct_clause.is_some();
+            (
+                node.where_clause,
+                &node.select_items,
+                node.order_by_clause,
+                joined,
+            )
+        }
+        TableDefOrQueryDef::QueryDef(id) => {
+            let node = ast.get(id);
+            let joined = !node.join_clauses.is_empty() || node.distinct_clause.is_some();
+            (
+                node.where_clause,
+                &node.select_items,
+                node.order_by_clause,
+                joined,
+            )
+        }
+    };
+    let test: Vec<_> = test.map(Id::raw).into_iter().collect();
+    let mut tests: HashSet<_> = _nodes(ast, &test).into_iter().collect();
+    if !joined {
+        tests.extend(items.iter().map(|item| ast.get(*item).expression.raw()));
+    }
+    for key in order.into_iter().flat_map(|clause| &ast.get(clause).items) {
+        let key = ast.get(*key).expression;
+        if let pietto_ast::ast_nodes::Expr::NameExpr(name) = key
+            && items.iter().any(|item| {
+                let item = ast.get(*item);
+                item.alias.as_ref() == Some(&ast.get(name).name)
+            })
+        {
+            tests.insert(key.raw());
+        }
+    }
+    let definition = crate::_project::module_catalog::occ_def_raw(&owner.definition);
+    (_nodes(ast, &[definition]).into_iter())
+        .filter(|node| !tests.contains(node))
+        .find_map(|node| {
+            let (input, column) = match ast.node(node) {
+                Node::NameExpr(read) => (None, &read.name),
+                Node::DottedNameExpr(read) => match &read.parts[..] {
+                    [input, column] => (Some(input), column),
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            (inputs.iter())
+                .filter(|(name, _)| input.is_none_or(|input| input == name))
+                .find_map(|(name, schema)| schema.fields.get(column)?.none_read(name))
+                .map(|message| (pietto_semantic::py::span(ast, node).clone(), message))
+        })
+}
+
+/// What a relation says at its first `None` output, which a project leaves without a type, so that
+/// its completion fails without an error of its own; with an aggregate also at the first value of
+/// a conditional or of a `let` that is None in every row.
 fn _untyped_form(
     ast: &Ast,
     select_items: &[pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::SelectItem>],
     let_clause: Option<pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::LetClause>>,
-    read_types: Option<
-        &IndexMap<pietto_ast::ast_nodes::Expr, Arc<pietto_semantic::semantic::model::ValueType>>,
-    >,
-    input: Option<&crate::_project::model::ProjectRowSchema>,
-) -> Option<String> {
-    use pietto_ast::ast_nodes::{Expr, LiteralValue};
-    use pietto_semantic::semantic::aggregates::{child_expressions, contains_semantic_aggregate};
-    let lets: Vec<(String, Expr)> = let_clause
-        .map(|clause| {
-            ast.get(clause)
-                .bindings
-                .iter()
-                .map(|binding| (ast.get(*binding).name.clone(), ast.get(*binding).expression))
-                .collect()
-        })
-        .unwrap_or_default();
-    let is_none = |expression: Expr| matches!(expression, Expr::LiteralExpr(id) if matches!(ast.get(id).value, LiteralValue::None));
-    let decimal = |value_type: &pietto_semantic::semantic::model::ValueType| match value_type
-        .resolved_type
-        .kind
-    {
-        pietto_semantic::semantic::model::TypeKind::Builtin => {
-            value_type.resolved_type.name == "Decimal"
-        }
-        pietto_semantic::semantic::model::TypeKind::TypeAlias => value_type
-            .resolved_type
-            .definition
-            .and_then(|definition| ast.cast::<pietto_ast::ast_nodes::TypeDef>(definition))
-            .is_some_and(|definition| ast.get(ast.get(definition).base).name == "Decimal"),
-        _ => false,
-    };
-    // A field of the input row: its type is canonical there, as `Decimal`.
-    let input_decimal = |node: Expr| {
-        let name = match node {
-            Expr::NameExpr(id) => ast.get(id).name.clone(),
-            Expr::DottedNameExpr(id) => ast.get(id).parts.join("."),
-            _ => return false,
+) -> Option<(pietto_ast::ast_nodes::Span, String)> {
+    let bindings = let_clause.map_or(&[][..], |clause| &ast.get(clause).bindings);
+    let lets: IndexMap<String, pietto_ast::ast_nodes::Expr> = (bindings.iter())
+        .map(|binding| (ast.get(*binding).name.clone(), ast.get(*binding).expression))
+        .collect();
+    let grouped = (select_items.iter())
+        .any(|item| contains_semantic_aggregate(ast, ast.get(*item).expression));
+    let found = select_items.iter().find_map(|item| {
+        let output = ast.get(*item).expression;
+        let (at, message) = if _reads_only_null(ast, output, &lets) {
+            let message = format!("A None output has no type in a project: {TYPED_NONE}");
+            (output, message)
+        } else {
+            let value = always_none_branch(ast, output, Some(&lets)).filter(|_| grouped)?;
+            (value, _sentence(ALWAYS_NONE))
         };
-        input.is_some_and(|schema| {
-            schema
-                .fields
-                .get(&name)
-                .or_else(|| {
-                    name.rsplit_once('.')
-                        .and_then(|(_, field)| schema.fields.get(field))
-                })
-                .is_some_and(|field| field.resolved_type.name == "Decimal")
-        })
+        Some((at, message))
+    });
+    let none = || {
+        let binding = *(bindings.iter().filter(|_| grouped))
+            .find(|item| _reads_only_null(ast, ast.get(**item).expression, &lets))?;
+        let message = if is_argument_let(ast, binding) {
+            _sentence(ALWAYS_NONE)
+        } else {
+            _NONE_LET.to_owned()
+        };
+        Some((ast.get(binding).expression, message))
     };
-    let reads_decimal = |root: Expr| {
-        let mut pending = vec![root];
-        while let Some(node) = pending.pop() {
-            if input_decimal(node)
-                || read_types
-                    .and_then(|types| types.get(&node))
-                    .is_some_and(|value_type| decimal(value_type))
-            {
-                return true;
-            }
-            pending.extend(child_expressions(ast, node));
-        }
-        false
-    };
-    let mut pending: Vec<Expr> = select_items
-        .iter()
-        .map(|item| ast.get(*item).expression)
-        .chain(lets.iter().map(|(_, value)| *value))
-        .collect();
-    let outputs: Vec<Expr> = select_items
-        .iter()
-        .map(|item| ast.get(*item).expression)
-        .collect();
-    if outputs.iter().any(|output| {
-        is_none(*output)
-            || matches!(output, Expr::NameExpr(id)
-                if lets.iter().any(|(name, value)| name == &ast.get(*id).name && is_none(*value)))
-    }) {
-        return Some(
-            "a None output has no type in a project: select a typed value that may be None \
-             instead, such as `x if test else None` with a typed `x`, or a field of a typed VALUES let"
+    let (at, message) = found.or_else(none)?;
+    Some((pietto_semantic::py::span(ast, at.raw()).clone(), message))
+}
+
+/// What a relation says at the ORDER BY of its one aggregated row, which a project refuses.
+fn _one_row_order(
+    ast: &Ast,
+    definition: &crate::py::TableDefOrQueryDef,
+) -> Option<(pietto_ast::ast_nodes::Span, String)> {
+    use crate::_project::project_joined_aggregation::{_mode, ProjectJoinedAggregationMode};
+    let clause = match *definition {
+        crate::py::TableDefOrQueryDef::TableDef(id) => ast.get(id).order_by_clause,
+        crate::py::TableDefOrQueryDef::QueryDef(id) => ast.get(id).order_by_clause,
+    }?;
+    (_mode(ast, definition) == ProjectJoinedAggregationMode::Global).then(|| {
+        (
+            ast.get(clause).span.clone(),
+            "An aggregate without `group by` gives one row, which a project does not order: \
+             remove the `order by`"
                 .to_owned(),
-        );
-    }
-    while let Some(node) = pending.pop() {
-        if let Expr::BinaryExpr(id) = node
-            && ast.get(id).operator == "/"
-            && (reads_decimal(ast.get(id).left) || reads_decimal(ast.get(id).right))
-        {
-            // A single file emits no quotient of two aggregates in one SELECT item.
-            let staged = if contains_semantic_aggregate(ast, node) {
-                "select the aggregates in one query, divide them in another that reads it, and "
-            } else {
-                ""
-            };
-            return Some(format!(
-                "a `/` that reads a Decimal has no result type in a project; for the target's own \
-                 division, {staged}{SINGLE_FILE}"
-            ));
-        }
-        pending.extend(child_expressions(ast, node));
-    }
-    None
+        )
+    })
 }
 
 /// py: `_project/project_completed_semantics.py:1103`. Name what each JOIN without `on`
@@ -1674,33 +1797,6 @@ pub fn _join_causes(
     found
 }
 
-/// py: `_project/project_completed_semantics.py:1188`. PIE-S2333 at a JOIN without `on`,
-/// with its cause.
-pub fn _join_cause_diagnostic(
-    ast: &pietto_ast::ast_nodes::Ast,
-    entry: &crate::_project::project_final_outputs::ProjectEffectiveOutputCompletionEntry,
-    clause: pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::JoinClause>,
-    cause: &str,
-) -> std::sync::Arc<pietto_diag::errors::Diagnostic> {
-    let span = &ast.get(clause).span;
-    Arc::new(Diagnostic::new(
-        "PIE-S2333",
-        Severity::Error,
-        format!(
-            "Project relation semantic completion is unavailable: {} ({cause})",
-            entry.owner().identity.declared_name
-        ),
-        Arc::new(SourceLocation::new(
-            span.path.as_deref().cloned(),
-            span.line.into(),
-            span.column.into(),
-            Some(span.end_line.into()),
-            Some(span.end_column.into()),
-        )),
-        None,
-    ))
-}
-
 /// py: `_project/project_completed_semantics.py:1210`
 pub fn _or_list(names: &[String]) -> String {
     match names {
@@ -1740,60 +1836,136 @@ pub fn _refused_aggregation(
 }
 
 /// py: `_project/project_completed_semantics.py:1239`. Name the JOINs that may repeat this
-/// relation's own aggregate rows.
+/// relation's own aggregate rows, at the first aggregate that reads them.
 pub fn _fanout_cause(
     ast: &pietto_ast::ast_nodes::Ast,
     entry: &crate::_project::project_final_outputs::ProjectEffectiveOutputCompletionEntry,
-) -> Result<String, pyvalue::PyError> {
+) -> Result<Option<Arc<Diagnostic>>, pyvalue::PyError> {
+    use crate::_project::project_joined_aggregation::ProjectJoinedAggregationNonConcreteReason as Reason;
     // Fan-out is the refusal's root only when no other issue precedes it in the reason
     // ladder; a mixed projection (PIE-S2312) reports its fan-out at each aggregate instead.
-    let Some(aggregation) = _refused_aggregation(entry).filter(|aggregation| {
-        aggregation.reason
-            == crate::_project::project_joined_aggregation::ProjectJoinedAggregationNonConcreteReason::AggregateAlgebraRequired
-    }) else {
-        return Ok(String::new());
+    let aggregation = match _refused_aggregation(entry) {
+        Some(aggregation) if aggregation.reason == Reason::AggregateAlgebraRequired => aggregation,
+        Some(aggregation) if aggregation.reason == Reason::IntrinsicGrainNonConcrete => {
+            return Ok(_unnamed_rows_cause(ast, &aggregation));
+        }
+        _ => return Ok(None),
     };
-    let risky = _fanout_linkages(ast, &aggregation);
-    let clause = if risky.is_empty() {
-        _REPEATED_ROWS.to_owned()
-    } else {
-        _fanout_clause(ast, &risky)?
+    let risky = _fanout_linkages(&aggregation);
+    let Some(first) = risky.first() else {
+        return Ok(None);
     };
+    if let Some(cause) = _listed_texts_cause(ast, first, "PIE-S2333") {
+        return Ok(Some(cause));
+    }
+    let clause = _fanout_clause(ast, &risky)?;
     // PIE-S2333 names a cause only when it names a JOIN or a remedy, then the route that a
     // single file's PIE-S2381 gives.
-    Ok(if clause == _REPEATED_ROWS {
-        String::new()
-    } else {
-        format!(
-            " ({clause}{})",
-            pietto_semantic::semantic::join_fanout::TWO_LEVEL_ROUTE
+    Ok((clause != _REPEATED_ROWS).then(|| {
+        _unavailable_at(
+            &ast.get(first.aggregate.call).span,
+            format!(
+                "{}{}",
+                _sentence(&clause),
+                pietto_semantic::semantic::join_fanout::TWO_LEVEL_ROUTE
+            ),
         )
-    })
+    }))
+}
+
+/// The refusal of an aggregate that lists the texts of rows which a JOIN repeats, with ways for a
+/// text, as a single file's.
+fn _listed_texts_cause(
+    ast: &pietto_ast::ast_nodes::Ast,
+    linkage: &crate::_project::project_joined_aggregation::ProjectJoinedAggregateGrainLinkage,
+    code: &str,
+) -> Option<Arc<Diagnostic>> {
+    use crate::_project::project_once::Reader;
+    let filter = &linkage.aggregate.input_filter;
+    let site = pietto_ast::ast_nodes::Expr::CallExpr(linkage.aggregate.call);
+    if !pietto_semantic::semantic::total_order::once::lists_texts(ast, site) {
+        return None;
+    }
+    let mut reads = filter.completion.reads();
+    let reader = Reader::Joined(filter);
+    let own = |asked: &pietto_ast::ast_nodes::Expr| *asked == site;
+    let answers = reads.answers(ast, &filter.completion, reader, &own, &|_, _| None);
+    let repeats = answers.first()?.1.as_ref().err()?;
+    let owner = &filter.joined_semantics.row_source().region.ledger.owner;
+    let owner = crate::_project::module_catalog::occ_def_raw(&owner.definition);
+    let refused = reads.refused(ast, owner, site, repeats)?;
+    Some(refused.diagnostic(ast, site, code))
+}
+
+/// Name what repeats the rows of an aggregate whose JOINs have an input without a key, as VALUES:
+/// one of these JOINs, or a table behind them.
+fn _unnamed_rows_cause(
+    ast: &pietto_ast::ast_nodes::Ast,
+    aggregation: &crate::_project::project_joined_aggregation::ProjectNonConcreteJoinedAggregation,
+) -> Option<Arc<Diagnostic>> {
+    use crate::_project::project_joined_row_filter::ProjectJoinedRowFilterResult as Filter;
+    use crate::_project::project_once::Reader;
+    use pietto_semantic::semantic::total_order::once::{Cause, Side};
+    let Filter::ProjectConcreteJoinedRowFilter(filter) = &aggregation.input_filter else {
+        return None;
+    };
+    let completion = &filter.completion;
+    let calls = |site: &pietto_ast::ast_nodes::Expr| {
+        matches!(site, pietto_ast::ast_nodes::Expr::CallExpr(_))
+    };
+    let reader = Reader::Joined(filter);
+    let mut reads = completion.reads();
+    let answers = reads.answers(ast, completion, reader, &calls, &|_, _| None);
+    let ledger = &filter.joined_semantics.row_source().region.ledger;
+    let bindings = &ledger.bindings;
+    let names = |sides: &[Side], or: bool| {
+        let names: Vec<String> = (sides.iter())
+            .filter_map(|side| Some(bindings.get(side.place)?.name.clone()))
+            .collect();
+        if or {
+            _or_list(&names)
+        } else {
+            names.join(" and ")
+        }
+    };
+    let (site, repeats) =
+        (answers.iter()).find_map(|(site, answer)| Some((*site, answer.as_ref().err()?)))?;
+    match &repeats.cause {
+        Cause::Joins {
+            repeated,
+            repeating,
+        } if !repeated.is_empty() && !repeating.is_empty() => Some(_unavailable_at(
+            pietto_semantic::py::span(ast, site.raw()),
+            format!(
+                "The JOIN may show a row of {} once for each row of {}, and no key says that one \
+                 alone matches: aggregate each side in a query of its own before the JOIN, or \
+                 compare a whole key of {}",
+                names(repeated, true),
+                names(repeating, false),
+                names(repeating, false),
+            ),
+        )),
+        _ => {
+            let owner = crate::_project::module_catalog::occ_def_raw(&ledger.owner.definition);
+            let refused = reads.refused(ast, owner, site, repeats)?;
+            Some(refused.diagnostic(ast, site, "PIE-S2333"))
+        }
+    }
 }
 
 /// py: `_project/project_completed_semantics.py:1260`. The aggregates that may read rows a
-/// JOIN repeats, in SELECT order, but for a `first` or `last` that is a SELECT item: it is
-/// PIE-S2334 over any JOIN rows (`ordered_value_facts`), so no remedy named here admits it.
+/// JOIN repeats, in SELECT order.
 pub fn _fanout_linkages(
-    ast: &pietto_ast::ast_nodes::Ast,
     aggregation: &std::sync::Arc<
         crate::_project::project_joined_aggregation::ProjectNonConcreteJoinedAggregation,
     >,
 ) -> Vec<
     std::sync::Arc<crate::_project::project_joined_aggregation::ProjectJoinedAggregateGrainLinkage>,
 > {
-    use pietto_ast::ast_nodes::Expr;
-    use pietto_semantic::semantic::aggregates::ORDERED_VALUE_AGGREGATE_NAMES;
-
     aggregation
         .grain_linkages
         .iter()
-        .filter(|linkage| {
-            let aggregate = &linkage.aggregate;
-            !linkage.multiplicity_exposures.is_empty()
-                && !(ORDERED_VALUE_AGGREGATE_NAMES.contains(&aggregate.function_name.as_str())
-                    && ast.get(aggregate.item).expression == Expr::CallExpr(aggregate.call))
-        })
+        .filter(|linkage| !linkage.multiplicity_exposures.is_empty())
         .cloned()
         .collect()
 }
@@ -1920,27 +2092,24 @@ pub fn _mixed_aggregate_diagnostics(
     let linkages = if read_fails {
         Vec::new()
     } else {
-        _fanout_linkages(ast, &aggregation)
+        _fanout_linkages(&aggregation)
     };
     let mut reported: Vec<Arc<Diagnostic>> = linkages
         .iter()
         .map(|linkage| {
+            if let Some(cause) = _listed_texts_cause(ast, linkage, "PIE-S2381") {
+                return Ok(cause);
+            }
             // A cause that names no JOIN and no remedy is the bare one, as a single file's
             // PIE-S2381 states it, with its two-level route.
             let cause = _fanout_clause(ast, std::slice::from_ref(linkage))?;
-            let mut chars = cause.chars();
-            let first: String = chars
-                .next()
-                .into_iter()
-                .flat_map(char::to_uppercase)
-                .collect();
             let span = &ast.get(linkage.aggregate.call).span;
             Ok(Arc::new(Diagnostic::new(
                 "PIE-S2381",
                 Severity::Error,
                 format!(
-                    "{first}{}{}",
-                    chars.as_str(),
+                    "{}{}",
+                    _sentence(&cause),
                     pietto_semantic::semantic::join_fanout::TWO_LEVEL_ROUTE
                 ),
                 Arc::new(SourceLocation::new(
@@ -2026,7 +2195,16 @@ pub fn _fanout_clause(
             .iter()
             .map(|linkage| {
                 let aggregate = &linkage.aggregate;
-                let own = aggregation::own_dependencies(ast, aggregate, unmatched_only)?
+                // Of a conditional the value that a JOIN may repeat, as it is judged alone.
+                let (factors, own) = match aggregation::refused_value(ast, linkage, unmatched_only)?
+                {
+                    Some((_, factors, own)) => (factors, own),
+                    None => (
+                        linkage.combined_seed.factors.to_vec(),
+                        aggregation::own_dependencies(ast, aggregate, unmatched_only)?,
+                    ),
+                };
+                let own = own
                     .iter()
                     .map(|fact| {
                         (
@@ -2036,8 +2214,7 @@ pub fn _fanout_clause(
                     })
                     .collect();
                 let unmatched = aggregation::unmatched_only_joins(ast, aggregate)?;
-                let seed = linkage.combined_seed.factors.iter().cloned().collect();
-                Ok((seed, own, unmatched))
+                Ok((factors.into_iter().collect(), own, unmatched))
             })
             .collect()
     };
@@ -2295,14 +2472,16 @@ pub fn _fanout_clause(
                 if source.is_empty() || target.is_empty() {
                     continue;
                 }
-                // An INNER or LEFT JOIN whose `on` matches a unique key of its target joins each
-                // row it reads at most once: it repeats none of the rows the aggregate reads on
-                // its earlier side. A RIGHT or FULL JOIN also keeps target rows without a match.
+                // An INNER or LEFT JOIN whose `on` matches a unique key of its target, or keeps
+                // the latest row by one (asof), joins each row it reads at most once: it repeats
+                // none of the rows the aggregate reads on its earlier side. A RIGHT or FULL JOIN
+                // also keeps target rows without a match.
                 let at_most_one =
                     matches!(join.kind, AuthoredJoinKind::Inner | AuthoredJoinKind::Left)
-                        && crate::_project::project_current_joins::current_forward_at_most_one(
-                            &join.condition,
-                        );
+                        && (join.condition.latest_one(ast)
+                            || crate::_project::project_current_joins::current_forward_at_most_one(
+                                &join.condition,
+                            ));
                 for (seed, own, unmatched_only) in seeds {
                     let reached = closure(seed, own)?;
                     let (read_source, read_target) =
@@ -2410,8 +2589,12 @@ pub fn _fanout_clause(
     } else if grouped(&keyed)? {
         remedies.push(others.to_owned());
     }
+    let read = crate::_project::project_joined_aggregation::refused_value(ast, first, true)?
+        .map(|(fields, ..)| fields)
+        .unwrap_or_default();
+    let read = pietto_semantic::semantic::join_fanout::_read_from(&read);
     let cause = if repeated.is_empty() {
-        _REPEATED_ROWS.to_owned()
+        format!("an aggregate may read {read}rows that a JOIN repeats")
     } else {
         let mut unique: Vec<String> = Vec::new();
         for name in repeated {
@@ -2420,7 +2603,7 @@ pub fn _fanout_clause(
             }
         }
         format!(
-            "an aggregate may read rows repeated by {}",
+            "an aggregate may read {read}rows repeated by {}",
             _and_list(&unique)
         )
     };
@@ -2611,11 +2794,11 @@ pub fn _enum_member_diagnostics(
 
 /// py: `_project/project_completed_semantics.py:1703`. Check each module's declarations as
 /// single-file checks do, each type name in its module's namespace, imported types included.
-pub fn _declaration_diagnostics(
+pub fn _checked_declarations(
     ast: &mut Ast,
     shadows: &pietto_semantic::_builtin_shadows::ShadowScope,
     semantic_result: &std::sync::Arc<crate::_project::model::ProjectSemanticResult>,
-) -> Vec<std::sync::Arc<pietto_diag::errors::Diagnostic>> {
+) -> pietto_semantic::semantic::analyzer::CheckedDeclarations {
     let resolutions = semantic_result
         .module_type_source_resolutions
         .as_ref()
@@ -2651,12 +2834,12 @@ pub fn _declaration_diagnostics(
     pietto_semantic::semantic::analyzer::check_module_declarations(ast, shadows, &modules)
 }
 
-/// py: `_project/project_completed_semantics.py:1733` (`shadows`: the project's
-/// `builtin_shadows` scope, which `_declaration_diagnostics` checks under).
+/// py: `_project/project_completed_semantics.py:1733` (`declarations`: the diagnostics of
+/// `_checked_declarations`).
 #[allow(clippy::mutable_key_type)] // diagnostics hash by value; no lock is read
 pub fn _final_diagnostics(
     ast: &mut Ast,
-    shadows: &pietto_semantic::_builtin_shadows::ShadowScope,
+    declarations: &[std::sync::Arc<pietto_diag::errors::Diagnostic>],
     semantic_result: &std::sync::Arc<crate::_project::model::ProjectSemanticResult>,
     effective_outputs: &std::sync::Arc<
         crate::_project::project_final_outputs::ProjectEffectiveOutputCompletion,
@@ -2671,7 +2854,7 @@ pub fn _final_diagnostics(
     use crate::_project::module_catalog::ProjectDeclarationOccurrence as Occurrence;
     use crate::_project::module_relation_resolution::ProjectModuleRelationResolutionIssueStatus as IssueStatus;
     use crate::_project::project_final_outputs::{
-        CHECKED_ORDER_REASONS, ProjectEffectiveOutputCompletionEntry as E,
+        ProjectEffectiveOutputCompletionEntry as E, ProjectRelationOrderingNonConcreteReason,
         ProjectRelationOrderingResult,
     };
     use crate::py::ProjectDeclarationOccurrenceOrBool as Cause;
@@ -2683,11 +2866,11 @@ pub fn _final_diagnostics(
     let at = |owner: &Arc<Occurrence>| Arc::as_ptr(owner) as usize;
     let retired_ids: HashSet<usize> = retired.iter().map(id).collect();
     // A check reports no other ORDER result of an existing entry.
-    let ambiguous_orders: HashMap<usize, Vec<Arc<Diagnostic>>> = orders
+    let refused_orders: HashMap<usize, Vec<Arc<Diagnostic>>> = orders
         .iter()
         .filter_map(|facts| match &facts.ordering {
             ProjectRelationOrderingResult::ProjectNonConcreteRelationOrdering(ordering)
-                if CHECKED_ORDER_REASONS.contains(&ordering.reason) =>
+                if ordering.reason == ProjectRelationOrderingNonConcreteReason::KeyUnresolved =>
             {
                 let entry = match &facts.entry {
                     OrderEntry::ProjectExistingEffectiveOutput(entry) => {
@@ -2697,7 +2880,9 @@ pub fn _final_diagnostics(
                         Arc::as_ptr(entry) as usize
                     }
                 };
-                Some((entry, ordering.diagnostics.clone()))
+                let mut found = ordering.diagnostics.clone();
+                found.sort_by_key(pietto_semantic::semantic::analyzer::_diagnostic_order);
+                Some((entry, found))
             }
             _ => None,
         })
@@ -2744,7 +2929,7 @@ pub fn _final_diagnostics(
     // kind per module in selected-module order.
     retained.extend(_enum_member_diagnostics(ast, semantic_result));
     retained.extend(shapes.iter().cloned());
-    retained.extend(_declaration_diagnostics(ast, shadows, semantic_result));
+    retained.extend(declarations.iter().cloned());
     let conditions = effective_outputs.operative_conditions.as_ref();
     let (owner_conditions, condition_diagnostics, condition_predicates) = match conditions {
         None => (&[][..], &[][..], None),
@@ -3051,8 +3236,10 @@ pub fn _final_diagnostics(
             unavailable_ids.extend(condition.unavailable_diagnostics.iter().map(id));
         }
     }
-    // A scalar or Collect read of a relation that fails says only that its columns are not
-    // known; that relation reports its own failure.
+    // A scalar or Collect read of a relation that fails, and a captured field of one, say only
+    // that its columns are not known; that relation reports its own failure.
+    let mut unknown_columns: HashSet<Arc<Diagnostic>> = HashSet::new();
+    let mut captured_owners: HashSet<usize> = HashSet::new();
     for entry in &effective_outputs.entries {
         for facts in facts_of(&entry.owner()) {
             let reads = facts
@@ -3073,7 +3260,16 @@ pub fn _final_diagnostics(
                         .ends_with(" are not known before completion.")
                     && terminals.contains_key(&at(&target.target_occurrence))
                 {
-                    unavailable_ids.insert(id(diagnostic));
+                    unknown_columns.insert(Arc::clone(diagnostic));
+                }
+            }
+            for (field, input) in &facts.awaited_captures {
+                if terminals.contains_key(&at(input))
+                    && let Some(crate::py::ValueTypeOrDiagnostic::Diagnostic(diagnostic)) =
+                        facts.captured_value_types.get(field)
+                {
+                    unknown_columns.insert(Arc::clone(diagnostic));
+                    captured_owners.insert(at(&entry.owner()));
                 }
             }
         }
@@ -3152,29 +3348,6 @@ pub fn _final_diagnostics(
         .iter()
         .map(|entry| (at(&entry.owner()), entry))
         .collect();
-    // The input row of a relation with JOINs: a field of a binding is read as `d.cost` or `cost`.
-    let joined_row = |owner: &Arc<Occurrence>| {
-        use crate::py::ProjectJoinConditionSetOrProjectJoinConditionCompletion as Conditions;
-        let uses = match conditions? {
-            Conditions::ProjectJoinConditionSet(set) => &set.uses,
-            Conditions::ProjectJoinConditionCompletion(set) => &set.historical.uses,
-        };
-        let ledger = (uses.ledgers.iter()).find(|ledger| Arc::ptr_eq(&ledger.owner, owner))?;
-        let mut fields = IndexMap::new();
-        for binding in &ledger.bindings {
-            let target = binding.target.as_ref()?;
-            let producer = (final_entries.get(&at(&target.target_occurrence))?).concrete()?;
-            let row = crate::_project::project_final_outputs::_entry_schema(&producer);
-            for (name, field) in &row.fields {
-                fields.insert(format!("{}.{name}", binding.name), Arc::clone(field));
-                fields.insert(name.clone(), Arc::clone(field));
-            }
-        }
-        Some(Arc::new(crate::_project::model::ProjectRowSchema {
-            fields,
-            is_unknown: false,
-        }))
-    };
     // An Unnest whose producer's row only completion builds checks its field against that
     // completed row; a producer that does not complete has its own error (D-S05-5).
     let unnest_field_diagnostics = |ast: &Ast,
@@ -3214,14 +3387,15 @@ pub fn _final_diagnostics(
         let completed = match entry {
             E::ProjectExistingEffectiveOutput(existing) => {
                 let own = _ordinary_row_diagnostics(&existing.fragment.semantic_facts(), &[]);
-                let orders = ambiguous_orders.get(&(Arc::as_ptr(existing) as usize));
+                let orders = refused_orders.get(&(Arc::as_ptr(existing) as usize));
                 let stops = joined_stops.get(&at(&existing.owner));
                 for diagnostic in own
                     .iter()
                     .chain(orders.into_iter().flatten())
                     .chain(stops.into_iter().flatten())
                 {
-                    if retained_ids.insert(id(diagnostic)) {
+                    if !unknown_columns.contains(diagnostic) && retained_ids.insert(id(diagnostic))
+                    {
                         retained.push(Arc::clone(diagnostic));
                     }
                 }
@@ -3268,6 +3442,7 @@ pub fn _final_diagnostics(
             .filter(|diagnostic| {
                 !retired_ids.contains(&id(diagnostic))
                     && !unavailable_ids.contains(&id(diagnostic))
+                    && !unknown_columns.contains(diagnostic)
                     && !admissions.contains(diagnostic)
                     && !unnest_join_noise(diagnostic)
             })
@@ -3279,7 +3454,7 @@ pub fn _final_diagnostics(
                 independent_order_keys(ast, facts, &mut errors);
             }
             for (clause, cause) in _join_causes(ast, entry, conditions, nested) {
-                errors.push(_join_cause_diagnostic(ast, entry, clause, &cause));
+                errors.push(_unavailable_at(&ast.get(clause).span, _sentence(&cause)));
             }
         }
         let unresolved = matches!(entry, E::ProjectEffectiveOutputTerminal(terminal)
@@ -3307,20 +3482,12 @@ pub fn _final_diagnostics(
             && !(unresolved && resolution_reported)
             && !follows(ast, entry)
             && !refused_collect_owners.contains(&at(&owner))
+            && !captured_owners.contains(&at(&owner))
             // An Unnest whose field is untyped has its producer's error.
             && owner.unnest.is_none()
             && !unnest_owners.contains(&at(&owner))
         {
-            let input = match &owner_facts[..] {
-                [facts] => facts
-                    .input_state
-                    .as_ref()
-                    .and_then(|state| state.schema.clone()),
-                _ => None,
-            }
-            .or_else(|| joined_row(&owner));
-            let (fallback, bare) =
-                _fallback_diagnostic(ast, entry, read_types.as_ref(), input.as_deref())?;
+            let (fallback, bare) = _fallback_diagnostic(ast, entry, effective_outputs)?;
             // A fallback without a cause adds nothing beside an error that an earlier stage
             // already reports inside the relation.
             let span = ast
@@ -3711,7 +3878,7 @@ pub fn with_project_single_match_requests(
 }
 
 /// `root.records`: the compiled records by address (each record is an identity).
-pub type _CompiledRecords = IndexMap<Arc<Address>, Arc<Record>>;
+pub type _CompiledRecords = pietto_project_base::_project::project_compiled_schema::Records;
 
 /// A compiled-route result: Python's `CompiledError`, and the `KeyError`/`TypeError`/
 /// `ValueError` a malformed record graph raises, which the compiled route's callers catch.
@@ -3777,16 +3944,6 @@ fn _by_kind(records: &_CompiledRecords) -> IndexMap<&str, Vec<&Arc<Record>>> {
     by_kind
 }
 
-/// `records` as project-base's `Records`, whose readers (`captured_logical`, ...) take that map.
-pub fn _plain_records(
-    records: &_CompiledRecords,
-) -> pietto_project_base::_project::project_compiled_schema::Records {
-    records
-        .iter()
-        .map(|(address, record)| ((**address).clone(), (**record).clone()))
-        .collect()
-}
-
 /// The `{f.address: f.value for f in facts}` the compiled key readers read, as the two facts
 /// they read of each value (`CompiledLiteral`): whether it is 0 and whether it is below 2**53
 /// in magnitude.
@@ -3830,9 +3987,9 @@ fn _common_type(
         .find(|item| numbers && item.name == "Decimal")
 }
 
-/// The type and value of each Int or Text literal among the operands of a call or a branch: for a
-/// conditional, `coalesce` or `nullif`, whose Decimal type counts its digits, of one that is
-/// written there; for any other function also of a `let`.
+/// The type and value of each Int, Text or Timestamp literal among the operands of a call or a
+/// branch: for a conditional, `coalesce` or `nullif`, whose Decimal type counts its digits, of one
+/// that is written there; for any other function also of a `let`.
 fn _static_values(
     records: &_CompiledRecords,
     operands: &[impl std::borrow::Borrow<Address>],
@@ -3844,8 +4001,11 @@ fn _static_values(
     (operands.iter().zip(facts))
         .map(|(operand, fact)| {
             let fact = fact.as_ref();
-            let literal =
-                fact.origin == "literal" && matches!(fact.value, PyValue::Int(_) | PyValue::Str(_));
+            let literal = fact.origin == "literal"
+                && matches!(
+                    fact.value,
+                    PyValue::Int(_) | PyValue::Str(_) | PyValue::Datetime(_)
+                );
             let read = literal && (named || _compiled_written_literal(records, operand.borrow())?);
             Ok(read.then(|| {
                 let tag = fact.value_type.resolved_type.name.clone();
@@ -3873,17 +4033,31 @@ pub struct CompiledScalarFact {
         Vec<std::sync::Arc<pietto_project_base::_project::project_compiled_schema::Address>>,
     pub nested: Option<std::sync::Arc<crate::_project::model::ProjectResolvedType>>,
 }
-/// The operands of the test `(role, token)` that are `Text` literals beside a `Date` or a
-/// `Timestamp`, each with the type it compares as; None for every other operand.
+/// The type a written text takes beside a Date, Timestamp, UUID or enum in this test.
 pub fn civil_literals(
     role: &str,
     token: &str,
     operands: &[&Arc<CompiledScalarFact>],
 ) -> Vec<Option<&'static str>> {
+    // The Timestamp that `instant` reads and the origin of `date_bin`.
+    let read = match (role, token) {
+        ("scalar_call", "instant") => Some(0),
+        ("scalar_call", "date_bin") => Some(2),
+        _ => None,
+    };
     if !(matches!(role, "comparison" | "between" | "membership")
-        || role == "scalar_call" && token == "same_value")
+        || role == "scalar_call" && token == "same_value"
+        || read.is_some())
     {
         return vec![None; operands.len()];
+    }
+    if let Some(read) = read {
+        return (operands.iter().enumerate())
+            .map(|(index, fact)| {
+                (index == read && fact.value_type.resolved_type.name == "Text")
+                    .then_some("Timestamp")
+            })
+            .collect();
     }
     let operands: Vec<_> = (operands.iter())
         .map(|fact| {
@@ -3896,6 +4070,79 @@ pub fn civil_literals(
         .collect();
     pietto_semantic::semantic::constants::civil_literals(&operands)
 }
+/// The value that `civil_literals` reads as a Date, Timestamp, UUID or enum label.
+fn _civil_type(
+    tag: &str,
+    nullability: pietto_semantic::semantic::model::EffectiveNullability,
+) -> Arc<pietto_semantic::semantic::model::ValueType> {
+    use pietto_semantic::semantic::model::TypeKind;
+    let kind = if tag == ENUM {
+        TypeKind::Enum
+    } else {
+        TypeKind::Builtin
+    };
+    _value_type(tag, kind, nullability)
+}
+/// The realization of the operand that `civil_literals` reads as `tag`. A label is held as the first
+/// `enum` beside it that is not a bare None.
+fn _civil_realization(
+    port: &dyn crate::ports::CompletionPort,
+    family: &str,
+    tag: &str,
+    literal: &CompiledScalarFact,
+    operands: &[&Arc<CompiledScalarFact>],
+) -> _Compiled<Arc<crate::ports::Realization>> {
+    use pyvalue::json::Value as Json;
+    if tag != ENUM {
+        let none = &crate::ports::PyValue::None;
+        return port.parameter_realization(family, tag, false, false, none, None);
+    }
+    let of = (operands.iter())
+        .filter_map(|fact| fact.realization.as_ref())
+        .find(|of| of.tag == ENUM && of.domain.contains_key("labels"));
+    let Some(of) = of else {
+        return _compiled_fail("COMPILED_LOGICAL_ONLY_FACT");
+    };
+    // Source checking saw the written label. A Text slot can now hold another value.
+    let (crate::ports::PyValue::Str(text), Some(Json::Array(labels))) =
+        (&literal.value, of.domain.get("labels"))
+    else {
+        return _compiled_fail("COMPILED_LOGICAL_ONLY_FACT");
+    };
+    let mut member = false;
+    for label in labels {
+        let Json::Str(name) = label else {
+            return _compiled_fail("COMPILED_LOGICAL_ONLY_FACT");
+        };
+        member |= name == text;
+    }
+    if !member {
+        return _compiled_fail("COMPILED_OPERATOR_TYPE");
+    }
+    Ok(Arc::new(crate::ports::Realization::new(
+        ENUM,
+        of.storage.clone(),
+        crate::py::BoolOrStr::Bool(false),
+        of.domain.clone(),
+        None,
+    )))
+}
+/// The name of the type of each `enum` in the compiled records, whichever it is: the domain of a
+/// value has its labels.
+const ENUM: &str = "Enum";
+
+/// A NULL bound takes the tested value's type after the literal is read in context.
+fn null_bound_type(
+    value: &Arc<CompiledScalarFact>,
+    other: &Arc<CompiledScalarFact>,
+) -> Arc<pietto_semantic::semantic::model::ValueType> {
+    let source = match civil_literals("between", "", &[value, other]).as_slice() {
+        [Some(_), _] => other,
+        _ => value,
+    };
+    Arc::clone(&source.value_type)
+}
+
 /// The types that a NULL of the test or call `(role, token)` may take from its other operands: a
 /// builtin name for a `Text` literal that `civil_literals` reads as one, else the operand's own.
 fn null_siblings(
@@ -3965,9 +4212,9 @@ impl std::hash::Hash for CompiledCompletedSemanticResult {
 }
 
 /// py: `_project/project_completed_semantics.py:2492`. A captured field read widened to
-/// nullable or unknown by the capture rule. `plain` is `records` as `_plain_records` gives them.
+/// nullable or unknown by the capture rule.
 pub fn _captured(
-    plain: &pietto_project_base::_project::project_compiled_schema::Records,
+    records: &_CompiledRecords,
     read: &Address,
     typed: Arc<pietto_semantic::semantic::model::ValueType>,
     realized: Option<Arc<crate::ports::Realization>>,
@@ -3979,7 +4226,7 @@ pub fn _captured(
     use pietto_semantic::semantic::model::{EffectiveNullability, ValueType, ValueTypeKind};
     let (_, nullability) =
         pietto_project_base::_project::project_compiled_schema::captured_logical(
-            plain,
+            records,
             &Value::Address(read.clone()),
         )?;
     let (nullability, nullable) = if _is_str(&nullability, "nullable") {
@@ -3997,7 +4244,7 @@ pub fn _captured(
             resolved_type: Arc::clone(&typed.resolved_type),
             nullability,
             kind: ValueTypeKind::Known,
-            digits: Default::default(),
+            digits: typed.digits,
         }),
         realized.map(|realized| {
             Arc::new(crate::ports::Realization {
@@ -4015,12 +4262,7 @@ pub fn compiled_collected_ports(
     records: &_CompiledRecords,
     operation: &Value,
 ) -> _Compiled<Vec<Address>> {
-    let mut uses = Vec::new();
-    for record in records.values() {
-        if record.address.kind == "expression_block_use" && record.get("operation")? == operation {
-            uses.push(record);
-        }
-    }
+    let uses = records.with("expression_block_use", "operation", operation)?;
     let [r#use] = uses[..] else {
         return Err(SchemaError::Compiled(
             pietto_project_base::_project::project_compiled_schema::CompiledError::new(
@@ -4028,14 +4270,10 @@ pub fn compiled_collected_ports(
             ),
         ));
     };
-    let producer = r#use.get("producer")?;
-    let mut ports = Vec::new();
-    for record in records.values() {
-        if record.address.kind == "port" && record.get("owner")? == producer {
-            ports.push(record.address.clone());
-        }
-    }
-    Ok(ports)
+    pietto_project_base::_project::project_compiled_schema::owned_ports(
+        records,
+        r#use.get("producer")?,
+    )
 }
 
 /// py: `_project/project_completed_semantics.py:2524`. The value type of a nested fact: no
@@ -4071,12 +4309,7 @@ pub fn _compiled_nested_type(
         ProjectRowField, ProjectRowFieldNullability, ProjectRowResultRole, ProjectSymbolKind,
         ProjectSymbolNamespace, nested_relation_type,
     };
-    let mut uses = Vec::new();
-    for record in records.values() {
-        if record.address.kind == "expression_block_use" && record.get("operation")? == operation {
-            uses.push(record);
-        }
-    }
+    let uses = records.with("expression_block_use", "operation", operation)?;
     let [r#use] = uses[..] else {
         return Err(SchemaError::Python("ValueError"));
     };
@@ -4154,6 +4387,7 @@ pub fn _compiled_nested_type(
             kind: ProjectResolvedTypeKind::Builtin,
             symbol: None,
             nested: None,
+            digits: child.value_type.column_digits(),
         };
         resolved.__post_init__().map_err(|_| element())?;
         let nullability = *ProjectRowFieldNullability::ALL
@@ -4188,7 +4422,7 @@ pub fn _compiled_nested_type(
         element_relation: relation,
         element_fields: fields,
         collection_depth: 1,
-        unique_order: false,
+        unique_order: None,
     };
     nested.__post_init__().map_err(|_| element())?;
     Ok(nested_relation_type(&Arc::new(nested)))
@@ -4247,6 +4481,34 @@ fn _decimal_pair(value: &Value) -> Option<(i64, i64)> {
     }
 }
 
+/// The declared digits of a window's value: those of the argument that `function` gives back; a
+/// sum, an average and a count declare none.
+fn _window_digits(
+    function: &str,
+    argument: Option<&std::sync::Arc<CompiledScalarFact>>,
+) -> Option<(i64, i64)> {
+    argument
+        .filter(|_| !matches!(function, "sum" | "avg" | "count"))?
+        .parameters
+}
+
+/// Whether `digits`, those of an Unnest field's column, are the digits of the collected `child`
+/// that it reads: the declared ones or, of a computed Decimal, which declares none, the ones of
+/// its value, where the statement writes it.
+fn _forwards_digits(
+    port: &dyn crate::ports::CompletionPort,
+    family: &str,
+    child: &CompiledScalarFact,
+    digits: Option<(i64, i64)>,
+) -> bool {
+    match (child.parameters, &child.realization) {
+        _ if child.value_type.resolved_type.name != "Decimal" => digits.is_none(),
+        (None, None) => true,
+        (None, Some(realization)) => port._decimal_parameters(family, realization) == digits,
+        (declared, _) => declared == digits,
+    }
+}
+
 /// py: `_project/project_completed_semantics.py:2637`. Arithmetic with a NULL operand, which
 /// takes the other operand's type, is NULL on every row: of the operator's result type,
 /// nullable (D-12).
@@ -4264,7 +4526,7 @@ pub fn _null_arithmetic_type(
             resolved_type: Arc::clone(&typed.resolved_type),
             nullability: EffectiveNullability::Nullable,
             kind: ValueTypeKind::Known,
-            digits: Default::default(),
+            digits: typed.digits,
         });
     }
     Arc::clone(typed)
@@ -4285,6 +4547,35 @@ pub fn _compiled_written_literal(records: &_CompiledRecords, address: &Address) 
         record = _compiled_at(records, _compiled_address(first)?)?;
     }
     Ok(record.address.kind == "literal")
+}
+
+/// Whether the operation `record` has a type that is never None and the divisor `address` is a
+/// number other than 0 in the query, whatever value its slot holds. A constant is such a literal
+/// here too, but the type over it says `| None`, which holds as well.
+fn _written_nonzero(
+    records: &_CompiledRecords,
+    record: &Record,
+    token: &str,
+    address: &Address,
+) -> _Compiled<bool> {
+    use pietto_semantic::semantic::model::EffectiveNullability;
+    if !matches!(token, "/" | "%")
+        || !_compiled_written_literal(records, address)?
+        || _declared(record.get("logical")?)?.nullability != EffectiveNullability::NonNull
+    {
+        return Ok(false);
+    }
+    let mut literal = _compiled_at(records, address)?;
+    while literal.address.kind == "operation" {
+        let operands = _compiled_tuple(literal.get("operands")?)?;
+        let first = operands.first().ok_or(SchemaError::Python("IndexError"))?;
+        literal = _compiled_at(records, _compiled_address(first)?)?;
+    }
+    let Value::Scalar(written) = literal.get("value")? else {
+        return _compiled_fail("COMPILED_LITERAL");
+    };
+    let written = _literal_value(&_scalar_value(written)).typed("Float");
+    Ok(written.binary64().is_some_and(|number| number != 0.0))
 }
 
 /// The MySQL operations that render a value more than once accept leaves;
@@ -4312,9 +4603,88 @@ fn compiled_repeatable_operands(
     }
 }
 
+/// The exact fraction that a Decimal `round` rounds (rule R of the decision Q2), with the
+/// realization and the literal of each of its values.
+fn compiled_fraction<'a>(
+    records: &_CompiledRecords,
+    value: &Address,
+    fact: impl Fn(&Address) -> Option<&'a Arc<CompiledScalarFact>>,
+) -> _Compiled<Fraction<crate::ports::DecimalLeaf>> {
+    let failure = std::cell::RefCell::new(None);
+    let part = |address: &Address| {
+        compiled_decimal_part(records, address).unwrap_or_else(|error| {
+            *failure.borrow_mut() = Some(error);
+            Part::Whole
+        })
+    };
+    let fraction = decimal_quotients::fraction(value.clone(), &part);
+    if let Some(error) = failure.into_inner() {
+        return Err(error);
+    }
+    fraction.read(|address| {
+        let fact = fact(address).ok_or(SchemaError::Python("KeyError"))?;
+        let realization = fact.realization.clone();
+        let realization = realization.ok_or(SchemaError::Python("AttributeError"))?;
+        // A name, of a `let` too, is an `Int` of any value.
+        let mut literal = _static_values(records, &[address], &[fact], "coalesce")?;
+        Ok((realization, literal.pop().flatten()))
+    })
+}
+
+/// What one compiled value is to the search for the quotient that a `round` takes.
+fn compiled_decimal_part(
+    records: &_CompiledRecords,
+    address: &Address,
+) -> _Compiled<Part<Address>> {
+    let mut source = address;
+    while source.kind == "read" {
+        let port = _compiled_address(_compiled_at(records, source)?.get("port")?)?;
+        if port.kind != "port" {
+            return Ok(Part::Whole);
+        }
+        source = _compiled_address(_compiled_at(records, port)?.get("source")?)?;
+    }
+    if source != address && source.kind == "aggregate_value" {
+        let aggregate = _compiled_at(records, source)?;
+        let carried = matches!(aggregate.get("function")?,
+            Value::Str(function) if aggregate_function(function).1);
+        return Ok(match _compiled_tuple(aggregate.get("arguments")?)? {
+            [averaged] if carried => Part::Average(_compiled_address(averaged)?.clone()),
+            _ => Part::Whole,
+        });
+    }
+    if address.kind != "operation" {
+        return Ok(Part::Whole);
+    }
+    let record = _compiled_at(records, address)?;
+    let [Value::Str(role), Value::Str(token)] = _compiled_tuple(record.get("operator")?)? else {
+        return _compiled_fail("COMPILED_OPERATOR");
+    };
+    if _declared(record.get("logical")?)?.resolved_type.name != "Decimal" {
+        return Ok(Part::Whole);
+    }
+    let operands = (_compiled_tuple(record.get("operands")?)?.iter())
+        .map(|operand| _compiled_address(operand).cloned())
+        .collect::<_Compiled<Vec<_>>>()?;
+    Ok(match (role.as_str(), token.as_str(), operands.as_slice()) {
+        ("exists" | "scalar" | "relation_membership", ..) | ("scalar_call", "round", _) => {
+            Part::Whole
+        }
+        ("binary", "/", [left, right]) => Part::Quotient(left.clone(), right.clone()),
+        ("binary", "*", [left, right]) => Part::Times(left.clone(), right.clone()),
+        ("binary", "+", [left, right]) => Part::Plus(left.clone(), right.clone()),
+        ("binary", "-", [left, right]) => Part::Minus(left.clone(), right.clone()),
+        ("unary", "-", [value]) => Part::Negated(value.clone()),
+        ("unary", _, [value]) => Part::Signed(value.clone()),
+        ("conditional", _, [yes, _, no]) => Part::Of(vec![yes.clone(), no.clone()]),
+        _ => Part::Of(operands),
+    })
+}
+
 /// Whether MySQL's Float `round` may write this value again: it reads no
 /// header parameter and no other relation, and `copies`, the computed Float
-/// `round` calls above it, stays below two.
+/// `round` calls and the Decimal operations that repeat an operand above it,
+/// stays below two.
 fn compiled_repeatable(
     records: &_CompiledRecords,
     address: &Address,
@@ -4341,9 +4711,23 @@ fn compiled_repeatable(
         [operand] => operand.kind == "operation" && !_compiled_written_literal(records, operand)?,
         _ => false,
     };
-    let copying = role == "scalar_call" && token == "round" && computed;
-    let float = copying && _declared(record.get("logical")?)?.resolved_type.name == "Float";
-    let copies = copies + usize::from(float);
+    let round = role == "scalar_call" && token == "round";
+    let copying = matches!(token.as_str(), "/" | "%") || round;
+    let copying = copying
+        && match _declared(record.get("logical")?)?
+            .resolved_type
+            .name
+            .as_str()
+        {
+            "Float" => round && computed,
+            "Decimal" if round => operands.len() == 3,
+            "Decimal" => match operands[..] {
+                [_, divisor] => !_compiled_written_literal(records, divisor)?,
+                _ => false,
+            },
+            _ => false,
+        };
+    let copies = copies + usize::from(copying);
     if copies == 2 {
         return Ok(false);
     }
@@ -4501,6 +4885,19 @@ pub fn _field_operands<'a>(
     }
 }
 
+/// Whether `record` is a conversion to `target`.
+fn _converts(record: &Record, target: &str) -> _Compiled<bool> {
+    if record.address.kind != "operation" {
+        return Ok(false);
+    }
+    Ok(match _compiled_tuple(record.get("operator")?)? {
+        [role, Value::Str(token)] if _is_str(role, "cast") => {
+            Conversion::read(token).is_some_and(|found| found.target == target)
+        }
+        _ => false,
+    })
+}
+
 /// The reads and constants below `address`, a `let:` value already followed, through these
 /// operators and one-argument calls, following each operand's `let:` value; None for any other
 /// form (`_source_argument.leaves`).
@@ -4511,10 +4908,31 @@ fn _argument_leaves<'a>(
     binary: &[&str],
     calls: &[&str],
 ) -> _Compiled<Option<Vec<&'a Arc<Record>>>> {
+    let mut found = Vec::new();
+    let forms = [unary, binary, calls];
+    let taken = _leaves_below(records, address, forms, &mut found, &mut HashMap::new())?;
+    Ok(taken.map(|_| found))
+}
+
+/// Adds the leaves below `address` to `found`: whether a read is among them, None for another form.
+/// `known` holds the answers, since a chain of `let` values that each read the last twice has a path
+/// to the first for each of 2^n readings: an operation adds its leaves once.
+fn _leaves_below<'a>(
+    records: &'a _CompiledRecords,
+    address: &Address,
+    forms: [&[&str]; 3],
+    found: &mut Vec<&'a Arc<Record>>,
+    known: &mut HashMap<Address, Option<bool>>,
+) -> _Compiled<Option<bool>> {
     let record = _compiled_at(records, address)?;
     if address.kind != "operation" {
-        return Ok(Some(vec![record]));
+        found.push(record);
+        return Ok(Some(address.kind == "read"));
     }
+    if let Some(answer) = known.get(address) {
+        return Ok(*answer);
+    }
+    let [unary, binary, calls] = forms;
     let [role, token] = _compiled_tuple(record.get("operator")?)? else {
         return Err(SchemaError::Python("ValueError"));
     };
@@ -4533,17 +4951,197 @@ fn _argument_leaves<'a>(
                 || _is_str(token, "or")
                 || operands.iter().all(|operand| operand.kind != "null_literal"))
         || _is_str(role, "scalar_call") && count == 1 && among(calls);
-    if !admitted {
+    // In a number argument `Float(...)` holds what its value holds, and `Decimal(...)` of a constant
+    // is one, as the semantic law reads them.
+    let number = !binary.is_empty();
+    let constant = number && _converts(record, "Decimal")?;
+    if !admitted && !constant && !(number && _converts(record, "Float")?) {
         return Ok(None);
     }
-    let (mut found, mut missing) = (Vec::new(), false);
+    let (mut reads, mut missing) = (false, false);
     for operand in &operands {
-        match _argument_leaves(records, operand, unary, binary, calls)? {
-            Some(leaves) => found.extend(leaves),
+        match _leaves_below(records, operand, forms, found, known)? {
+            Some(read) => reads |= read,
             None => missing = true,
         }
     }
-    Ok((!missing).then_some(found))
+    let answer = (!missing && !(constant && reads)).then_some(reads);
+    known.insert(address.clone(), answer);
+    Ok(answer)
+}
+
+/// Whether each of these leaves of a numeric argument is a read or a numeric constant.
+fn _numeric_leaves(records: &_CompiledRecords, leaves: &[&Arc<Record>]) -> _Compiled<bool> {
+    use pietto_project_base::_project::project_compiled_schema::ScalarValue;
+    for record in leaves {
+        let admitted = match record.address.kind.as_str() {
+            "read" => true,
+            "literal" => match record.get("value")? {
+                Value::Scalar(scalar) => {
+                    use ScalarValue::{Decimal, Float, Int};
+                    matches!(scalar.value, Int(_) | Float(_) | Decimal(_))
+                }
+                _ => return Err(SchemaError::Python("AttributeError")),
+            },
+            "parameter_read" => {
+                let parameter = _compiled_address(record.get("parameter")?)?;
+                let tag = _compiled_at(records, parameter)?.get("tag")?;
+                _is_str(tag, "Int") || _is_str(tag, "Float")
+            }
+            _ => false,
+        };
+        if !admitted {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The leaves of a value that `count` takes, a field or not among them; None for another form.
+fn _counted_leaves<'a>(
+    records: &'a _CompiledRecords,
+    address: &Address,
+) -> _Compiled<Option<Vec<&'a Arc<Record>>>> {
+    let found = _argument_leaves(
+        records,
+        address,
+        &["+", "-"],
+        &["+", "-", "*", "%", "and", "or"],
+        &["lower", "trim", "len"],
+    )?;
+    let kinds = ["read", "literal", "null_literal", "parameter_read"];
+    Ok(found
+        .filter(|found| (found.iter()).all(|record| kinds.contains(&record.address.kind.as_str()))))
+}
+
+/// The type of a set column, what a conditional over its inputs has, and its declared precision
+/// and scale, None beside a computed input; no answer where the inputs have no common type.
+fn _set_parameters(
+    inputs: &[&Arc<CompiledScalarFact>],
+) -> Option<(
+    Arc<pietto_semantic::semantic::model::ResolvedType>,
+    Option<(i64, i64)>,
+)> {
+    use pietto_semantic::semantic::decimal_types::{self, DecimalType};
+    use pietto_semantic::semantic::model::EffectiveNullability;
+    let named = |item: &&&Arc<CompiledScalarFact>, name: &str| {
+        let own = &item.value_type.resolved_type;
+        own.kind == pietto_semantic::semantic::model::TypeKind::Builtin && own.name == name
+    };
+    // An operand that is only None has the type of the others.
+    let inputs: Vec<_> = (inputs.iter().copied())
+        .filter(|item| {
+            item.origin != "literal"
+                || item.value_type.nullability != EffectiveNullability::Nullable
+        })
+        .collect();
+    let decimal = inputs.iter().find(|item| named(item, "Decimal"));
+    let common = &decimal.or(inputs.first())?.value_type.resolved_type;
+    let same = (inputs.iter()).all(|item| {
+        item.value_type.resolved_type == *common || decimal.is_some() && named(&item, "Int")
+    });
+    let digits: Option<Vec<_>> = (inputs.iter())
+        .map(|item| match item.parameters {
+            Some((precision, scale)) => Some(DecimalType { precision, scale }),
+            None => named(&item, "Int").then_some(decimal_types::INT),
+        })
+        .collect();
+    let digits = digits.filter(|_| decimal.is_some());
+    let digits = digits.map(|digits| decimal_types::branches(&digits).digits);
+    same.then(|| {
+        (
+            Arc::clone(common),
+            digits.map(|digits| (digits.precision, digits.scale)),
+        )
+    })
+}
+
+/// The values that a conditional at `address` can be: each branch of it, of one in a branch
+/// too, but for None, each `let:` value followed; None for another record.
+fn _conditional_values(
+    records: &_CompiledRecords,
+    address: &Address,
+) -> _Compiled<Option<Vec<Address>>> {
+    let (mut conditional, mut values) = (false, Vec::new());
+    let (mut pending, mut seen) = (vec![address.clone()], HashSet::new());
+    while let Some(value) = pending.pop() {
+        if !seen.insert(value.clone()) {
+            continue;
+        }
+        if value.kind == "operation" {
+            let record = _compiled_at(records, &value)?;
+            let [role, _] = _compiled_tuple(record.get("operator")?)? else {
+                return Err(SchemaError::Python("ValueError"));
+            };
+            if _is_str(role, "conditional") {
+                let [when_true, _, when_false] = _compiled_tuple(record.get("operands")?)? else {
+                    return Err(SchemaError::Python("ValueError"));
+                };
+                for branch in [when_true, when_false] {
+                    pending.push(_let_value(records, _compiled_address(branch)?)?);
+                }
+                conditional = true;
+                continue;
+            }
+        }
+        if value.kind != "null_literal" {
+            values.push(value);
+        }
+    }
+    Ok(conditional.then_some(values))
+}
+
+/// Whether aggregate `function` takes this value of a conditional: a field, a constant or an
+/// expression that it takes itself.
+fn _conditional_value(
+    records: &_CompiledRecords,
+    function: &str,
+    value: &Address,
+) -> _Compiled<bool> {
+    if matches!(value.kind.as_str(), "read" | "literal" | "parameter_read") {
+        return Ok(true);
+    }
+    if function == "count" {
+        return Ok(_counted_leaves(records, value)?.is_some());
+    }
+    if function == "count_distinct" {
+        let texts = _argument_leaves(records, value, &[], &[], &["lower", "trim"])?;
+        if texts.is_some_and(|found| found.iter().all(|record| record.address.kind == "read")) {
+            return Ok(true);
+        }
+    }
+    let Some(found) = _argument_leaves(records, value, &["+", "-"], &["+", "-", "*"], &[])? else {
+        return Ok(false);
+    };
+    Ok(_numeric_leaves(records, &found)?
+        && (function != "count_distinct"
+            || found.iter().all(|record| record.address.kind != "read")))
+}
+
+/// Whether the value at `address` reads an input or an `any(...)`, in a part of it or in its tests.
+fn _reads_an_input(records: &_CompiledRecords, address: &Address) -> _Compiled<bool> {
+    let (mut pending, mut seen) = (vec![address.clone()], HashSet::new());
+    while let Some(value) = pending.pop() {
+        if value.kind == "read" {
+            return Ok(true);
+        }
+        if !seen.insert(value.clone()) {
+            continue;
+        }
+        if value.kind == "operation" {
+            let record = _compiled_at(records, &value)?;
+            let [role, _] = _compiled_tuple(record.get("operator")?)? else {
+                return Err(SchemaError::Python("ValueError"));
+            };
+            if _is_str(role, "exists") {
+                return Ok(true);
+            }
+            for operand in _compiled_tuple(record.get("operands")?)? {
+                pending.push(_let_value(records, _compiled_address(operand)?)?);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// A computed extremum needs one ordinary aggregation over an unjoined row.
@@ -4590,9 +5188,10 @@ pub fn _source_argument(
     {
         return replaced(records, function, argument);
     }
-    use pietto_project_base::_project::project_compiled_schema::ScalarValue;
     use pietto_semantic::semantic::aggregates::{
-        is_supported_count_argument, is_supported_numeric_argument,
+        CONDITIONAL_AGGREGATE_NAMES, FLOAT_STATISTIC_AGGREGATE_NAMES, is_supported_count_argument,
+        is_supported_extrema_argument, is_supported_semantic_aggregate_argument,
+        is_supported_sum_argument,
     };
     use pietto_semantic::semantic::model::TypeKind;
     let builtin = |names: &[&str]| {
@@ -4607,57 +5206,40 @@ pub fn _source_argument(
         return Ok(true);
     }
     let reads = |record: &&Arc<Record>| record.address.kind == "read";
+    if CONDITIONAL_AGGREGATE_NAMES.contains(&function)
+        && let Some(values) = _conditional_values(records, &address)?
+    {
+        for value in &values {
+            if !_conditional_value(records, function, value)? {
+                return Ok(false);
+            }
+        }
+        return Ok(_reads_an_input(records, &address)?
+            && is_supported_semantic_aggregate_argument(function, &argument.value_type));
+    }
+    let statistic = FLOAT_STATISTIC_AGGREGATE_NAMES.contains(&function);
     match function {
         "min" | "max" if !single_input || address.kind != "operation" => Ok(false),
-        "sum" | "avg" | "min" | "max" => {
+        // A statistic computes no number argument but `Float(...)`.
+        _ if statistic && !_converts(_compiled_at(records, &address)?, "Float")? => Ok(false),
+        _ if statistic || matches!(function, "sum" | "avg" | "min" | "max") => {
             let found = _argument_leaves(records, &address, &["+", "-"], &["+", "-", "*"], &[])?;
             let Some(found) = found.filter(|found| found.iter().any(reads)) else {
                 return Ok(false);
             };
-            let constants: Vec<_> = found.iter().filter(|record| !reads(record)).collect();
-            if constants.is_empty() {
-                return Ok(is_supported_numeric_argument(&argument.value_type));
-            }
-            if !builtin(&["Int", "Float"]) {
+            let supported = match function {
+                "min" | "max" => is_supported_extrema_argument,
+                _ => is_supported_sum_argument,
+            };
+            if !supported(&argument.value_type) {
                 return Ok(false);
             }
-            for record in constants {
-                let admitted = match record.address.kind.as_str() {
-                    "literal" => match record.get("value")? {
-                        Value::Scalar(scalar) => {
-                            matches!(scalar.value, ScalarValue::Int(_) | ScalarValue::Float(_))
-                        }
-                        _ => return Err(SchemaError::Python("AttributeError")),
-                    },
-                    "parameter_read" => {
-                        let tag =
-                            _compiled_at(records, _compiled_address(record.get("parameter")?)?)?
-                                .get("tag")?;
-                        _is_str(tag, "Int") || _is_str(tag, "Float")
-                    }
-                    _ => false,
-                };
-                if !admitted {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
+            _numeric_leaves(records, &found)
         }
         "count" => {
-            let found = _argument_leaves(
-                records,
-                &address,
-                &["+", "-"],
-                &["+", "-", "*", "%", "and", "or"],
-                &["lower", "trim", "len"],
-            )?;
-            let kinds = ["read", "literal", "null_literal", "parameter_read"];
-            Ok(found.is_some_and(|found| {
-                found.iter().any(reads)
-                    && found
-                        .iter()
-                        .all(|record| kinds.contains(&record.address.kind.as_str()))
-            }) && is_supported_count_argument(&argument.value_type))
+            let found = _counted_leaves(records, &address)?;
+            Ok(found.is_some_and(|found| found.iter().any(reads))
+                && is_supported_count_argument(&argument.value_type))
         }
         "count_distinct" => {
             let found = _argument_leaves(records, &address, &[], &[], &["lower", "trim"])?;
@@ -4683,52 +5265,29 @@ pub fn _ordered_value_type(
         return Ok(Some(typed));
     }
     let mut modes: Vec<&Value> = Vec::new();
-    for parent in records.values() {
-        if parent.address.kind == "aggregate"
-            && _compiled_tuple(parent.get("values")?)?
-                .iter()
-                .any(|value| value.address() == Some(&record.address))
+    let mut total = false;
+    for parent in records.of("aggregate") {
+        if _compiled_tuple(parent.get("values")?)?
+            .iter()
+            .any(|value| value.address() == Some(&record.address))
         {
             let mode = parent.get("mode")?;
             if !modes.contains(&mode) {
                 modes.push(mode);
             }
+            // The set of no key has its row also without a row of the input.
+            let sets = compiled_grouping_sets(records, &parent.address)?;
+            total |= sets.iter().any(Vec::is_empty);
         }
     }
     let grouped = match modes[..] {
-        [mode] if _is_str(mode, "grouped") => true,
+        [mode] if _is_str(mode, "grouped") => !total,
         [mode] if _is_str(mode, "global") => false,
         _ => return Ok(None),
     };
     Ok(Some(
         pietto_semantic::semantic::aggregates::ordered_value_result(&typed, grouped),
     ))
-}
-
-/// py: `_project/project_completed_semantics.py:3564`. The S05 cell of a MySQL bundle (its one
-/// `aggregate_value` address), from its records alone; None elsewhere.
-pub fn _spread_cell(
-    port: &dyn crate::ports::CompletionPort,
-    records: &_CompiledRecords,
-    entry: &Record,
-    family: &str,
-) -> _Compiled<Option<Address>> {
-    #[cfg(feature = "forge-hooks")]
-    if let Some(replaced) = crate::_project::forge_hooks::hook::<
-        fn(
-            &dyn crate::ports::CompletionPort,
-            &_CompiledRecords,
-            &Record,
-            &str,
-        ) -> _Compiled<Option<Address>>,
-    >("semantics._spread_cell")
-    {
-        return replaced(port, records, entry, family);
-    }
-    if family != "mysql" {
-        return Ok(None);
-    }
-    port.mysql_compiled_spread_cell(records, entry)
 }
 
 /// The role of a LIMIT's or a frame offset's parameter: a signed 64-bit count from 0.
@@ -4826,6 +5385,50 @@ fn _compiled_at_value<'a>(
     _compiled_get(records, value).ok_or(SchemaError::Python("KeyError"))
 }
 
+/// Whether a port shows a key of GROUP BY or of DISTINCT.
+fn _shows_key(records: &_CompiledRecords, port: &Record) -> _Compiled<bool> {
+    let owner = _compiled_at_value(records, port.get("owner")?)?;
+    Ok(match owner.address.kind.as_str() {
+        "aggregate" => port.get("source")?.kind()? == "read",
+        "result" => matches!(owner.get("distinct")?, Value::Bool(true)),
+        _ => false,
+    })
+}
+
+/// Whether a port shows a key of GROUP BY that a grouping set of its aggregation leaves out.
+fn _totals_key(records: &_CompiledRecords, port: &Record) -> _Compiled<bool> {
+    let owner = _compiled_address(port.get("owner")?)?;
+    if owner.kind != "aggregate" || port.get("source")?.kind()? != "read" {
+        return Ok(false);
+    }
+    let sets = compiled_grouping_sets(records, owner)?;
+    let place = port.get("ordinal")?;
+    let of =
+        |key: &usize| matches!(place, Value::Int(place) if usize::try_from(*place) == Ok(*key));
+    Ok(sets.iter().any(|set| !set.iter().any(of)))
+}
+
+/// The type of a key that a grouping set totals: None in the rows that total it, whatever its input
+/// holds.
+fn _or_none(
+    typed: &pietto_semantic::semantic::model::ValueType,
+    realized: Option<Arc<crate::ports::Realization>>,
+) -> (
+    Arc<pietto_semantic::semantic::model::ValueType>,
+    Option<Arc<crate::ports::Realization>>,
+) {
+    let typed = pietto_semantic::semantic::model::ValueType {
+        nullability: pietto_semantic::semantic::model::EffectiveNullability::Nullable,
+        ..typed.clone()
+    };
+    let realized = realized.map(|key| {
+        let mut key = (*key).clone();
+        key.nullable = crate::py::BoolOrStr::Bool(true);
+        Arc::new(key)
+    });
+    (Arc::new(typed), realized)
+}
+
 /// A record value read as a str (a TypeError otherwise).
 fn _compiled_str(value: &Value) -> _Compiled<&str> {
     match value {
@@ -4849,7 +5452,6 @@ fn _realization_of(fact: &CompiledScalarFact) -> _Compiled<&crate::ports::Realiz
         .ok_or(SchemaError::Python("AttributeError"))
 }
 
-/// `ValueType(ResolvedType(name, kind), nullability)`.
 /// `expressions.resolved_comparison_value_type(left, right)`, the module function Python's
 /// derivation and verifier look up at call time (a `forge-hooks` stand-in when a test set one).
 fn _comparison_value_type(
@@ -4881,6 +5483,7 @@ fn _comparison_value_type(
     )
 }
 
+/// `ValueType(ResolvedType(name, kind), nullability)`.
 fn _value_type(
     name: &str,
     kind: pietto_semantic::semantic::model::TypeKind,
@@ -4939,7 +5542,7 @@ where
 
 /// The `declared(value)` of `derive_compiled_semantics`: a record's `(tag, nullability)` pair.
 fn _declared(value: &Value) -> _Compiled<Arc<pietto_semantic::semantic::model::ValueType>> {
-    use pietto_semantic::semantic::model::{EffectiveNullability, TypeKind};
+    use pietto_semantic::semantic::model::EffectiveNullability;
     const TAGS: &[&str] = &[
         "Int",
         "Bool",
@@ -4948,17 +5551,19 @@ fn _declared(value: &Value) -> _Compiled<Arc<pietto_semantic::semantic::model::V
         "Decimal",
         "Date",
         "Timestamp",
+        "Duration",
+        "Instant",
         "UUID",
         "Bytes",
         "Json",
     ];
     if let Some([Value::Str(tag), Value::Str(nullability)]) = value.tuple()
-        && TAGS.contains(&tag.as_str())
+        && (TAGS.contains(&tag.as_str()) || tag == ENUM)
         && let Some(nullability) = EffectiveNullability::ALL
             .iter()
             .find(|item| item.value() == nullability)
     {
-        return Ok(_value_type(tag, TypeKind::Builtin, *nullability));
+        return Ok(_civil_type(tag, *nullability));
     }
     _compiled_fail("COMPILED_LOGICAL_TYPE")
 }
@@ -5011,6 +5616,24 @@ fn _realization_dict(value: &pyvalue::json::Value) -> _Compiled<crate::ports::Re
         .collect()
 }
 
+/// The value of a field that no other value of the records gives. A Text of VALUES comes from no
+/// column, as a literal elsewhere.
+fn _source_value(
+    port: &dyn crate::ports::CompletionPort,
+    field: &Record,
+    name: &str,
+    described: &pyvalue::json::Value,
+) -> _Compiled<Option<Arc<crate::ports::Realization>>> {
+    let described = Arc::new(_described_realization(name, described, None)?);
+    let mut value = port.source_realization(&described);
+    if field.get("source")?.kind()? != "source"
+        && let Some(value) = &mut value
+    {
+        Arc::make_mut(value).origins.clear();
+    }
+    Ok(value)
+}
+
 /// `physical.Realization(tag, d["storage"], d["nullable"], d["domain"], proven)` of a loaded
 /// `{storage, nullable, domain}` dict.
 fn _described_realization(
@@ -5037,6 +5660,22 @@ fn _described_realization(
 /// `canonical(value)` (a ValueError for a non-finite float).
 fn _canonical(value: &pyvalue::json::Value) -> _Compiled<Vec<u8>> {
     pyvalue::json::dumps_canonical(value).map_err(|_| SchemaError::Python("ValueError"))
+}
+
+/// Whether a field of a collected list, which the compiled records describe, is `value`. The field
+/// has the range and the width of the template, a value that `varies` those of its binding.
+pub fn is_described(value: &crate::ports::Realization, described: &Value) -> _Compiled<bool> {
+    let described = _json_loads(described)?;
+    let mut held = value.clone();
+    if value.varies {
+        let mut domain = _realization_dict(_json_item(&described, "domain")?)?;
+        for key in ["min", "max", "max_characters"] {
+            if let (Some(own), Some(range)) = (held.domain.get_mut(key), domain.swap_remove(key)) {
+                *own = range;
+            }
+        }
+    }
+    Ok(_canonical(&described)? == _canonical(&_realization_json(&held))?)
 }
 
 /// `{"storage": .., "nullable": .., "domain": ..}` of a realization, as JSON.
@@ -5083,13 +5722,17 @@ pub fn _scalar_value(
         ScalarValue::Bool(flag) => PyValue::Bool(*flag),
         ScalarValue::Int(number) => PyValue::Int(pyvalue::PyInt::from(*number)),
         ScalarValue::Float(number) => PyValue::Float(*number),
+        ScalarValue::Decimal(number) => {
+            PyValue::Decimal(crate::ports::DecimalValue::Finite(number.clone()))
+        }
         ScalarValue::Str(text) => PyValue::Str(pyvalue::PyStr::from(text.as_str())),
     }
 }
 
 /// A literal value as the AST's literal (`resolved_literal_value_type` reads its type); a
-/// compiled literal holds only a `Scalar`'s bool, int, float, str, date or naive datetime
-/// (`value_valid` admits no other), so any other value reads as unknown, as Python's does.
+/// compiled literal holds only a `Scalar`'s bool, int, float, Decimal, str, date or naive
+/// datetime (`value_valid` admits no other), so any other value reads as unknown, as Python's
+/// does.
 fn _literal_value(value: &crate::ports::PyValue) -> pietto_ast::ast_nodes::LiteralValue {
     use crate::ports::PyValue;
     use pietto_ast::ast_nodes::LiteralValue;
@@ -5097,6 +5740,9 @@ fn _literal_value(value: &crate::ports::PyValue) -> pietto_ast::ast_nodes::Liter
         PyValue::Bool(flag) => LiteralValue::Bool(*flag),
         PyValue::Int(number) => LiteralValue::Int(number.clone()),
         PyValue::Float(number) => LiteralValue::Float(*number),
+        PyValue::Decimal(crate::ports::DecimalValue::Finite(number)) => {
+            LiteralValue::Decimal(number.clone().into())
+        }
         PyValue::Str(text) => LiteralValue::Str(text.as_str().unwrap_or_default().into()),
         PyValue::Date(date) => ast_date(date).map_or(LiteralValue::None, LiteralValue::Date),
         PyValue::Datetime(stamp) if stamp.utcoffset.is_none() => ast_date(&stamp.date)
@@ -5122,6 +5768,48 @@ fn ast_date(date: &crate::ports::Date) -> Option<pietto_ast::ast_nodes::Date> {
     )
 }
 
+/// The class of one operand of a Decimal operation or of `Decimal(...)`, from its fact.
+fn _operand_origin(
+    port: &dyn crate::ports::CompletionPort,
+    family: &str,
+    records: &_CompiledRecords,
+    address: &Address,
+    item: &CompiledScalarFact,
+) -> _Compiled<Option<&'static str>> {
+    let sql = matches!(family, "postgres" | "mysql");
+    let kind = item.address.kind.as_str();
+    let computed = sql && ["read", "port", "operation"].contains(&kind);
+    let realized = |test: &dyn Fn(&Arc<crate::ports::Realization>) -> bool| {
+        item.realization.as_ref().is_some_and(test)
+    };
+    Ok(
+        match (item.value_type.resolved_type.name.as_str(), &*item.origin) {
+            ("Decimal", "field") => Some("decimal_column"),
+            ("Decimal", _)
+                if (computed || sql && kind == "literal")
+                    && realized(&|found| port._decimal_parameters(family, found).is_some()) =>
+            {
+                Some("decimal")
+            }
+            ("Decimal", "parameter") => Some("decimal_parameter"),
+            ("Int", "literal")
+                if matches!(item.value, crate::ports::PyValue::Int(_))
+                    && _compiled_written_literal(records, address)? =>
+            {
+                Some("int_literal")
+            }
+            ("Int", "field") => Some("int"),
+            ("Int", _)
+                if computed && realized(&|found| port.proven_int_bounds(found).is_some()) =>
+            {
+                Some("int")
+            }
+            ("Int", "parameter") => Some("int_parameter"),
+            _ => None,
+        },
+    )
+}
+
 /// An int value within i64, or None.
 fn _int64(value: &crate::ports::PyValue) -> Option<i64> {
     match value {
@@ -5130,9 +5818,120 @@ fn _int64(value: &crate::ports::PyValue) -> Option<i64> {
     }
 }
 
-/// `-value` (`token == "-"`) or `+value` of an int or float; None for another value.
+/// The type of the literal of `record`, `value` in place of `original`: one that the plan notes as a
+/// read of an `Int` constant in a Decimal operation counts as any `Int`, and a Decimal has the digits
+/// that its source writes, whatever value is bound to it.
+fn _literal_type(
+    records: &_CompiledRecords,
+    record: &Record,
+    original: &pietto_project_base::_project::project_compiled_schema::Scalar,
+    value: &crate::ports::PyValue,
+) -> _Compiled<Arc<pietto_semantic::semantic::model::ValueType>> {
+    use pietto_semantic::semantic::decimal_types::{Digits, INT};
+    use pietto_semantic::semantic::expressions::{_with_digits, resolved_literal_value_type};
+    let typed = if original.tag == "Decimal" {
+        resolved_literal_value_type(&_literal_value(&_scalar_value(original)))
+    } else {
+        resolved_literal_value_type(&_literal_value(value))
+    };
+    let site = _compiled_at_value(records, record.get("site")?)?;
+    if *site.get("reason")? != Value::str("declared_constant_type") {
+        return Ok(typed);
+    }
+    if typed.resolved_type.name != "Int" {
+        return _compiled_fail("COMPILED_LITERAL");
+    }
+    Ok(_with_digits(typed, Digits(Some(INT), false)))
+}
+
+/// The type (precision, scale) of a Decimal slot that is part of a value, from the digits that its
+/// source writes; None for one that a comparison reads and for another tag.
+pub fn compiled_slot_digits(
+    records: &_CompiledRecords,
+    slot: &Record,
+) -> _Compiled<Option<(i64, i64)>> {
+    if *slot.get("tag")? != Value::str("Decimal") {
+        return Ok(None);
+    }
+    let site = _compiled_at_value(records, slot.get("site")?)?;
+    let ancestry = match site.get("ancestry")? {
+        Value::Tuple(ancestry) => ancestry.as_slice(),
+        _ => &[],
+    };
+    let reader = (ancestry.iter().rev())
+        .filter_map(|around| match around {
+            Value::Tuple(around) => around.first(),
+            _ => None,
+        })
+        .find(|kind| !_is_str(kind, "unary"));
+    let comparisons = ["comparison", "between", "membership"];
+    if reader.is_some_and(|kind| comparisons.iter().any(|name| _is_str(kind, name))) {
+        return Ok(None);
+    }
+    let literal = _compiled_at_value(records, slot.get("literal")?)?;
+    let Value::Scalar(original) = literal.get("value")? else {
+        return _compiled_fail("COMPILED_LITERAL");
+    };
+    let typed = pietto_semantic::semantic::expressions::resolved_literal_value_type(
+        &_literal_value(&_scalar_value(original)),
+    );
+    match typed.digits.0 {
+        Some(digits) => Ok(Some((digits.precision, digits.scale))),
+        None => _compiled_fail("COMPILED_LITERAL"),
+    }
+}
+
+/// The type (precision, scale) of each Decimal slot of `slots`, by its literal.
+fn _slot_digits(
+    records: &_CompiledRecords,
+    slots: &[&Arc<Record>],
+) -> _Compiled<IndexMap<Value, (i64, i64)>> {
+    use pietto_semantic::semantic::decimal_types::COMPARED;
+    let mut digits = IndexMap::new();
+    for slot in slots {
+        if *slot.get("tag")? == Value::str("Decimal") {
+            let typed = compiled_slot_digits(records, slot)?;
+            let held = typed.unwrap_or((COMPARED.precision, COMPARED.scale));
+            digits.insert(slot.get("literal")?.clone(), held);
+        }
+    }
+    Ok(digits)
+}
+
+/// The type (precision, scale) of a literal that is a Decimal: its slot's, else that of its digits.
+fn _literal_digits(
+    slots: &IndexMap<Value, (i64, i64)>,
+    literal: &Address,
+    typed: &pietto_semantic::semantic::model::ValueType,
+) -> Option<(i64, i64)> {
+    let digits = typed
+        .digits
+        .0
+        .map(|digits| (digits.precision, digits.scale));
+    slots
+        .get(&Value::Address(literal.clone()))
+        .copied()
+        .or(digits)
+}
+
+/// The proven range of a literal of the type `typed`: its value, or any `Int`.
+fn _literal_range(
+    tag: &str,
+    typed: &pietto_semantic::semantic::model::ValueType,
+    value: &crate::ports::PyValue,
+) -> Option<(i64, i64)> {
+    let value = _int64(value).filter(|_| tag == "Int")?;
+    let any = pietto_semantic::semantic::expressions::counts_as_any_int(typed, &value.to_string());
+    Some(if any {
+        (i64::MIN, i64::MAX)
+    } else {
+        (value, value)
+    })
+}
+
+/// `-value` (`token == "-"`) or `+value` of an int, float or Decimal; None for another value.
 fn _signed(value: &crate::ports::PyValue, token: &str) -> Option<crate::ports::PyValue> {
-    use crate::ports::PyValue;
+    use crate::ports::{DecimalValue, PyValue};
     match value {
         PyValue::Int(number) if token == "-" => {
             let text = number.decimal_unlimited();
@@ -5143,7 +5942,12 @@ fn _signed(value: &crate::ports::PyValue, token: &str) -> Option<crate::ports::P
             pyvalue::PyInt::from_decimal(negative, digits).map(PyValue::Int)
         }
         PyValue::Float(number) if token == "-" => Some(PyValue::Float(-number)),
-        PyValue::Int(_) | PyValue::Float(_) => Some(value.clone()),
+        PyValue::Decimal(DecimalValue::Finite(number)) if token == "-" => {
+            Some(PyValue::Decimal(DecimalValue::Finite(number.negated())))
+        }
+        PyValue::Int(_) | PyValue::Float(_) | PyValue::Decimal(DecimalValue::Finite(_)) => {
+            Some(value.clone())
+        }
         _ => None,
     }
 }
@@ -5151,7 +5955,6 @@ fn _signed(value: &crate::ports::PyValue, token: &str) -> Option<crate::ports::P
 /// The dependencies of one scalar record (py 3705): the raw tuple (None: not a tuple).
 fn _value_dependencies(
     records: &_CompiledRecords,
-    plain: &pietto_project_base::_project::project_compiled_schema::Records,
     record: &Record,
 ) -> _Compiled<Option<Vec<Value>>> {
     use pietto_project_base::_project::project_compiled_schema::{
@@ -5162,7 +5965,7 @@ fn _value_dependencies(
     let address = |value: &Address| Value::Address(value.clone());
     if kind == "field" {
         return Ok(Some(
-            unnest_field_source(plain, record)?
+            unnest_field_source(records, record)?
                 .iter()
                 .map(address)
                 .collect(),
@@ -5187,7 +5990,7 @@ fn _value_dependencies(
     }
     if kind == "operation" && record.get("operator")?.is_pair("scalar", "scalar") {
         // A scalar read reads the one producer output its block use names.
-        let port = scalar_read_port(plain, &Value::Address(record.address.clone()))?;
+        let port = scalar_read_port(records, &Value::Address(record.address.clone()))?;
         return match port {
             Some(port) if !_truthy(record.get("operands")?) => Ok(Some(vec![Value::Address(port)])),
             _ => _compiled_fail("COMPILED_BLOCK_READ"),
@@ -5232,9 +6035,7 @@ fn _value_dependencies(
             let [_, read] = _compiled_tuple(argument)? else {
                 return Err(SchemaError::Python("ValueError"));
             };
-            if read.kind()? != "null_literal" {
-                children.push(read.clone());
-            }
+            children.push(read.clone());
         }
         children.extend(_compiled_tuple(spec.get("partition")?)?.iter().cloned());
         for item in _compiled_tuple(spec.get("ordering")?)? {
@@ -5252,13 +6053,76 @@ fn _value_dependencies(
     }))
 }
 
+/// What each NULL literal takes its type from: the operations that hold it, with its place in each,
+/// and the windows whose default it is, with the place of the value that the window reads.
+type _NullParents<'a> = std::collections::HashMap<Address, Vec<(&'a Arc<Record>, usize)>>;
+
+fn _null_parents(records: &_CompiledRecords) -> _Compiled<_NullParents<'_>> {
+    let mut parents = _NullParents::new();
+    for record in records.values() {
+        let mut add = |null: &Value, position| -> _Compiled<()> {
+            let null = _compiled_address(null)?.clone();
+            parents.entry(null).or_default().push((record, position));
+            Ok(())
+        };
+        if record.address.kind == "operation" {
+            for (position, operand) in _compiled_tuple(record.get("operands")?)?.iter().enumerate()
+            {
+                if operand.kind()? == "null_literal" {
+                    add(operand, position)?;
+                }
+            }
+        } else if record.address.kind == "window_value" {
+            let arguments = _compiled_tuple(record.get("arguments")?)?;
+            let place = |wanted: &str| {
+                arguments.iter().position(
+                    |argument| matches!(argument.tuple(), Some([role, _]) if _is_str(role, wanted)),
+                )
+            };
+            if let (Some(value), Some(default)) = (place("value"), place("default"))
+                && let [_, default] = _compiled_tuple(&arguments[default])?
+                && default.kind()? == "null_literal"
+            {
+                add(default, value)?;
+            }
+        }
+    }
+    Ok(parents)
+}
+
+/// The NULL literals that no value reads. A HAVING over an output has a site of its own for each
+/// literal of that output, beside the one that the output's value holds.
+fn _unread_nulls(
+    records: &_CompiledRecords,
+    parents: &_NullParents<'_>,
+) -> _Compiled<std::collections::HashSet<Address>> {
+    let mut unread = std::collections::HashSet::new();
+    for address in records.keys() {
+        if address.kind == "null_literal"
+            && !parents.contains_key(address)
+            && (records.with("port", "source", &Value::Address((**address).clone()))?).is_empty()
+        {
+            unread.insert((**address).clone());
+        }
+    }
+    Ok(unread)
+}
+
+/// Why the literal of a NULL with these parents stays in the text: a window's argument is no slot.
+fn _null_reason(parents: &[(&Arc<Record>, usize)]) -> &'static str {
+    if (parents.iter()).any(|(parent, _)| parent.address.kind == "window_value") {
+        "specialized_or_structural_context"
+    } else {
+        "contextual_typed_null"
+    }
+}
+
 /// `_value_dependencies` checked (py 3790): each a scalar record's address; None when not.
 fn _value_children(
     records: &_CompiledRecords,
-    plain: &pietto_project_base::_project::project_compiled_schema::Records,
     record: &Record,
 ) -> _Compiled<Option<Vec<Arc<Address>>>> {
-    let Some(children) = _value_dependencies(records, plain, record)? else {
+    let Some(children) = _value_dependencies(records, record)? else {
         return Ok(None);
     };
     Ok(children
@@ -5271,6 +6135,36 @@ fn _value_children(
                 .map(|(address, _)| Arc::clone(address))
         })
         .collect())
+}
+
+/// The characters of each MySQL `concat` and `replace` in the query itself, whose CASTs are those of
+/// each binding of it; None for the query itself and for another target.
+fn _written_texts<'a>(
+    port: &dyn crate::ports::CompletionPort,
+    root: &'a Arc<crate::_project::model::CompiledProjectInput>,
+    family: &str,
+    slots: &[&Arc<Record>],
+    values: &[crate::ports::PyValue],
+    parameters: Option<&[crate::ports::PyValue]>,
+) -> _Compiled<Option<&'a HashMap<Address, i128>>> {
+    if family != "mysql" {
+        return Ok(None);
+    }
+    let mut own = Vec::with_capacity(slots.len());
+    let mut binding = parameters.is_some();
+    for (slot, value) in slots.iter().zip(values) {
+        let literal = _compiled_at_value(&root.records, slot.get("literal")?)?;
+        let Value::Scalar(original) = literal.get("value")? else {
+            return _compiled_fail("COMPILED_LITERAL");
+        };
+        let original = _scalar_value(original);
+        binding |= !port.same_value(&original, value)?;
+        own.push(original);
+    }
+    if binding && root.texts.get().is_none() {
+        derive_compiled_semantics(port, root, &own, None)?;
+    }
+    Ok(root.texts.get().filter(|_| binding))
 }
 
 /// py: `_project/project_completed_semantics.py:3575`. Derive resolved scalar inputs without
@@ -5293,17 +6187,15 @@ pub fn derive_compiled_semantics(
         COLLECT_OPERATOR, selected_records,
     };
     use pietto_semantic::semantic::expressions::{
-        resolved_binary_value_type, resolved_like_value_type, resolved_literal_value_type,
-        resolved_unary_value_type,
+        resolved_binary_value_type, resolved_like_value_type, resolved_unary_value_type,
     };
     use pietto_semantic::semantic::model::{EffectiveNullability, TypeKind, ValueTypeKind};
     use std::collections::{HashMap, HashSet};
 
     root.verify()?;
     let records = &root.records;
-    let plain = _plain_records(records);
     let query = _compiled_at(records, &root.description.query)?;
-    let executable = selected_records(&plain, query)?;
+    let executable = selected_records(records, query)?;
     let slots: Vec<&Arc<Record>> = records
         .values()
         .filter(|r| r.address.kind == "slot")
@@ -5313,20 +6205,14 @@ pub fn derive_compiled_semantics(
         Value::Str(family) => family.as_str(),
         _ => "",
     };
-    let spread_cell = _spread_cell(port, records, query, family)?;
     let (unique_operations, unique_reads) = mysql_unique_expression_sites(family, records)?;
     if family == "mysql" && !unique_operations {
         return _compiled_fail("COMPILED_PHYSICAL_DOMAIN");
     }
     let ranked = _ranked_values(port, records, query, family)?;
     let single_inputs = single_input_values(records)?;
-    let (mysql_checked, mysql_sums, mysql_remainders) = if family == "mysql" {
+    let (mysql_checked, mysql_remainders) = if family == "mysql" {
         port.mysql_compiled_cells(records, query)?
-    } else {
-        Default::default()
-    };
-    let mysql_s03 = if family == "mysql" {
-        port.mysql_s03_compiled(records, query)?
     } else {
         Default::default()
     };
@@ -5344,8 +6230,10 @@ pub fn derive_compiled_semantics(
         }
         replacements.insert(slot.get("literal")?.clone(), value.clone());
     }
+    let slot_digits = _slot_digits(records, &slots)?;
     let (_declared_parameters, bound) =
         _compiled_parameter_values(port, records, parameters, family)?;
+    let texts = _written_texts(port, root, family, &slots, values, parameters)?;
     // A header parameter read as a window offset, bucket count or position.
     let mut counts: HashMap<Address, String> = HashMap::new();
     for r in records
@@ -5369,20 +6257,13 @@ pub fn derive_compiled_semantics(
     }
     let mut facts: HashMap<Address, Arc<CompiledScalarFact>> = HashMap::new();
     let mut active: HashSet<Address> = HashSet::new();
-    let mut null_parents: HashMap<Address, Vec<(Arc<Record>, usize)>> = HashMap::new();
-    for record in records.values().filter(|r| r.address.kind == "operation") {
-        for (position, operand) in _compiled_tuple(record.get("operands")?)?.iter().enumerate() {
-            if operand.kind()? == "null_literal" {
-                null_parents
-                    .entry(_compiled_address(operand)?.clone())
-                    .or_default()
-                    .push((Arc::clone(record), position));
-            }
-        }
-    }
+    let null_parents = _null_parents(records)?;
+    let unread_nulls = _unread_nulls(records, &null_parents)?;
 
     for address in records.keys() {
-        if !_SCALAR_KINDS.contains(&address.kind.as_str()) || address.kind == "null_literal" {
+        if !_SCALAR_KINDS.contains(&address.kind.as_str())
+            || address.kind == "null_literal" && !unread_nulls.contains(&**address)
+        {
             // A contextual NULL has no leaf type. Its retained parent edge supplies the only
             // admitted local constraint after the non-NULL siblings exist.
             continue;
@@ -5399,7 +6280,7 @@ pub fn derive_compiled_semantics(
                 }
                 active.insert((*r).clone());
                 pending.push((Arc::clone(&r), true));
-                let Some(mut children) = _value_children(records, &plain, record)? else {
+                let Some(mut children) = _value_children(records, record)? else {
                     return _compiled_fail("COMPILED_VALUE_DEPENDENCY");
                 };
                 children.sort_by_key(|child| child.kind == "null_literal");
@@ -5411,7 +6292,7 @@ pub fn derive_compiled_semantics(
             let get = move |name: &str| record.get(name);
             let mut value = PyValue::None;
             let mut operator: Option<(String, String)> = None;
-            let operands = _value_children(records, &plain, record)?.unwrap_or_default();
+            let operands = _value_children(records, record)?.unwrap_or_default();
             let physical_required = executable.contains(&*r);
             let mut origin = String::from("unsupported");
             let mut type_parameters: Option<(i64, i64)> = None;
@@ -5436,22 +6317,20 @@ pub fn derive_compiled_semantics(
                     let child = operand_fact(0)?;
                     if *child.value_type != *typed
                         || child.nested.is_some()
-                        || child.parameters != type_parameters
+                        || !_forwards_digits(port, family, child, type_parameters)
                     {
                         return _compiled_fail("COMPILED_UNNEST_FIELD");
                     }
+                    type_parameters = child.parameters;
                     realized = if physical_required {
                         child.realization.clone()
                     } else {
                         None
                     };
                     if physical_required {
-                        let described = _json_loads(get("physical")?)?;
                         let same = match &realized {
                             None => false,
-                            Some(realized) => {
-                                _canonical(&described)? == _canonical(&_realization_json(realized))?
-                            }
+                            Some(realized) => is_described(realized, get("physical")?)?,
                         };
                         if !same {
                             return _compiled_fail("COMPILED_UNNEST_FIELD");
@@ -5459,11 +6338,7 @@ pub fn derive_compiled_semantics(
                     }
                 } else if physical_required {
                     let described = _json_loads(get("physical")?)?;
-                    realized = port.source_realization(&Arc::new(_described_realization(
-                        &typed.resolved_type.name,
-                        &described,
-                        None,
-                    )?));
+                    realized = _source_value(port, record, &typed.resolved_type.name, &described)?;
                     if realized.is_none() {
                         return _compiled_fail("COMPILED_FIELD_DOMAIN");
                     }
@@ -5482,18 +6357,15 @@ pub fn derive_compiled_semantics(
                 if !port.value_valid(&original.tag, &value, family) {
                     return _compiled_fail("COMPILED_BINDING_VALUE");
                 }
-                typed = resolved_literal_value_type(&_literal_value(&value));
+                typed = _literal_type(records, record, original, &value)?;
                 realized = if physical_required {
-                    let described = port.literal_representation(&original.tag, &value, family)?;
-                    let proven = (original.tag == "Int")
-                        .then(|| _int64(&value))
-                        .flatten()
-                        .map(|n| (n, n));
-                    Some(Arc::new(_described_realization(
-                        &original.tag,
-                        &described,
-                        proven,
-                    )?))
+                    let digits = _literal_digits(&slot_digits, &r, &typed);
+                    let described =
+                        port.literal_representation(&original.tag, &value, family, digits)?;
+                    let proven = _literal_range(&original.tag, &typed, &value);
+                    let mut held = _described_realization(&original.tag, &described, proven)?;
+                    held.varies = replacements.contains_key(&Value::Address((*r).clone()));
+                    Some(Arc::new(held))
                 } else {
                     None
                 };
@@ -5545,23 +6417,35 @@ pub fn derive_compiled_semantics(
                 }
             } else if kind == "null_literal" {
                 let site = _compiled_at_value(records, get("site")?)?;
-                if !_is_str(site.get("reason")?, "contextual_typed_null") {
+                let parents = null_parents.get(&*r).map(Vec::as_slice).unwrap_or_default();
+                let unread = unread_nulls.contains(&*r);
+                if !unread && !_is_str(site.get("reason")?, _null_reason(parents)) {
                     return _compiled_fail("COMPILED_NULL_CONTEXT");
                 }
                 // A candidate: a builtin type name or a sibling's value type.
                 let mut candidates: Vec<
                     Result<String, Arc<pietto_semantic::semantic::model::ValueType>>,
                 > = Vec::new();
+                if parents.is_empty() {
+                    // No value reads it, or it is an output that is only None, which a set
+                    // operation alone reads and writes as a NULL of its own: any type does.
+                    candidates.push(Ok("Bool".to_owned()));
+                }
                 let sibling_type = |sibling: &Value| {
                     sibling
                         .address()
                         .and_then(|address| facts.get(address))
                         .map(|fact| Arc::clone(&fact.value_type))
                 };
-                for (parent, position) in
-                    null_parents.get(&*r).map(Vec::as_slice).unwrap_or_default()
-                {
+                for (parent, position) in parents {
                     let position = *position;
+                    if parent.address.kind == "window_value" {
+                        let arguments = _compiled_tuple(parent.get("arguments")?)?;
+                        if let [_, value] = _compiled_tuple(&arguments[position])? {
+                            candidates.extend(sibling_type(value).map(Err));
+                        }
+                        continue;
+                    }
                     let [role, token] = _compiled_tuple(parent.get("operator")?)? else {
                         return Err(SchemaError::Python("ValueError"));
                     };
@@ -5595,8 +6479,8 @@ pub fn derive_compiled_semantics(
                         && matches!(position, 1 | 2)
                         && parent_operands[3 - position].kind()? != "null_literal"
                     {
-                        // Only a bound takes its type from the tested value.
-                        candidates.extend(sibling_type(&parent_operands[0]).map(Err));
+                        let fact = |i| _fact(&facts, _compiled_address(&parent_operands[i])?);
+                        candidates.push(Err(null_bound_type(fact(0)?, fact(3 - position)?)));
                     } else if role == "binary"
                         && ["+", "-", "*", "/", "%"].contains(&token)
                         && parent_operands.len() == 2
@@ -5615,19 +6499,10 @@ pub fn derive_compiled_semantics(
                         candidates.extend(null_siblings(role, token, &siblings));
                     } else if role == "relation_membership" && position == 0 {
                         // A bare NULL left value takes the read column's type.
-                        for r#use in records.values() {
-                            if r#use.address.kind != "expression_block_use"
-                                || *r#use.get("operation")?
-                                    != Value::Address(parent.address.clone())
-                            {
-                                continue;
-                            }
-                            for column in records.values() {
-                                if column.address.kind == "port"
-                                    && column.get("owner")? == r#use.get("producer")?
-                                {
-                                    candidates.push(Err(_declared(column.get("logical")?)?));
-                                }
+                        let here = Value::Address(parent.address.clone());
+                        for r#use in records.with("expression_block_use", "operation", &here)? {
+                            for column in records.with("port", "owner", r#use.get("producer")?)? {
+                                candidates.push(Err(_declared(column.get("logical")?)?));
                             }
                         }
                     } else if role == "scalar_call"
@@ -5645,9 +6520,7 @@ pub fn derive_compiled_semantics(
                 for candidate in candidates {
                     let candidate = match candidate {
                         Ok(name) if name == "Int|Decimal" || name == "T" => continue,
-                        Ok(name) => {
-                            _value_type(&name, TypeKind::Builtin, EffectiveNullability::Nullable)
-                        }
+                        Ok(name) => _civil_type(&name, EffectiveNullability::Nullable),
                         Err(value_type) => value_type,
                     };
                     if candidate.kind == ValueTypeKind::Known {
@@ -5680,7 +6553,7 @@ pub fn derive_compiled_semantics(
                     filtered_aggregate_result_value_type, semantic_aggregate_result_value_type,
                 };
                 let function = match get("function")? {
-                    Value::Str(function) => function.as_str(),
+                    Value::Str(function) => aggregate_function(function).0,
                     _ => return _compiled_fail("COMPILED_AGGREGATE_SIGNATURE"),
                 };
                 if !port
@@ -5696,8 +6569,11 @@ pub fn derive_compiled_semantics(
                     .map(|o| Value::Address((**o).clone()))
                     .collect();
                 let mut lets: Vec<Value> = _field_operands(port, function, &raw).to_vec();
-                for item in _compiled_tuple(get("order_by")?)? {
-                    lets.push(_compiled_at_value(records, item)?.get("value")?.clone());
+                // `string_agg` takes a computed `let:` value as an order key.
+                if function != "string_agg" {
+                    for item in _compiled_tuple(get("order_by")?)? {
+                        lets.push(_compiled_at_value(records, item)?.get("value")?.clone());
+                    }
                 }
                 for item in &lets {
                     if _reads_a_let_value(records, _compiled_address(item)?)? {
@@ -5714,9 +6590,6 @@ pub fn derive_compiled_semantics(
                                     item.address.kind == "read",
                                     item.realization.as_deref(),
                                     family,
-                                    false,
-                                    false,
-                                    false,
                                     false,
                                 )
                                 .is_some()
@@ -5789,8 +6662,6 @@ pub fn derive_compiled_semantics(
                                     })
                                     .collect::<Vec<_>>(),
                                 family,
-                                mysql_s03.contains(&*r),
-                                mysql_sums.contains(&*r),
                             )
                             .is_some()
                     {
@@ -5830,10 +6701,7 @@ pub fn derive_compiled_semantics(
                                     argument.address.kind == "read",
                                     argument.realization.as_deref(),
                                     family,
-                                    mysql_sums.contains(&*r),
-                                    spread_cell.as_ref() == Some(&*r),
                                     ranked.contains(&Value::Address(record.address.clone())),
-                                    mysql_s03.contains(&*r),
                                 )
                                 .is_some())
                     {
@@ -5867,8 +6735,9 @@ pub fn derive_compiled_semantics(
                         argument
                             .as_ref()
                             .and_then(|argument| argument.realization.as_deref()),
+                        (delimiter.as_ref().filter(|_| function == "quantile"))
+                            .and_then(|fraction| fraction.realization.as_deref()),
                         &retained,
-                        false,
                     ) {
                         (Some(realized), None) => Some(realized),
                         _ => return _compiled_fail("COMPILED_AGGREGATE_DOMAIN"),
@@ -5996,14 +6865,10 @@ pub fn derive_compiled_semantics(
                 let inputs = (0..operands.len())
                     .map(operand_fact)
                     .collect::<_Compiled<Vec<_>>>()?;
-                let first = *inputs.first().ok_or(SchemaError::Python("IndexError"))?;
-                if inputs.iter().any(|item| {
-                    item.value_type.resolved_type != first.value_type.resolved_type
-                        || item.parameters != first.parameters
-                }) {
+                let Some((common, parameters)) = _set_parameters(&inputs) else {
                     return _compiled_fail("COMPILED_SET_TYPE");
-                }
-                type_parameters = first.parameters;
+                };
+                type_parameters = parameters;
                 let set_kind = SetOperationKind::from_value(_compiled_str(operation.get("kind")?)?)
                     .ok_or(SchemaError::Python("ValueError"))?;
                 let quantifier = SetOperationQuantifier::from_value(_compiled_str(
@@ -6028,7 +6893,7 @@ pub fn derive_compiled_semantics(
                     .copied()
                     .find(|item| item.value() == nullable.value())
                     .ok_or(SchemaError::Python("ValueError"))?;
-                typed = _retyped(&first.value_type.resolved_type, nullable);
+                typed = _retyped(&common, nullable);
                 if *typed != *_declared(get("logical")?)? {
                     return _compiled_fail("COMPILED_SET_NULLABILITY");
                 }
@@ -6085,7 +6950,7 @@ pub fn derive_compiled_semantics(
                     argument.as_ref().map(|argument| &*argument.value_type),
                     &r#static,
                 )?;
-                type_parameters = argument.as_ref().and_then(|argument| argument.parameters);
+                type_parameters = _window_digits(function, argument.as_ref());
                 if *typed != *_declared(get("logical")?)? {
                     return _compiled_fail("COMPILED_WINDOW_TYPE");
                 }
@@ -6257,6 +7122,13 @@ pub fn derive_compiled_semantics(
                 }
                 let mut read_type = Arc::clone(&first.value_type);
                 realized = first.realization.clone();
+                if kind == "port" && _shows_key(records, record)? {
+                    realized = realized.map(|key| port.binary_realization(&key));
+                }
+                if kind == "port" && _totals_key(records, record)? {
+                    value = PyValue::None;
+                    (read_type, realized) = _or_none(&read_type, realized);
+                }
                 nested = first.nested.clone();
                 if kind == "port"
                     && if nested.is_some() {
@@ -6268,7 +7140,7 @@ pub fn derive_compiled_semantics(
                     return _compiled_fail("COMPILED_PORT_TYPE");
                 }
                 if kind == "read" && _is_str(get("role")?, "capture") {
-                    (read_type, realized) = _captured(&plain, &r, read_type, realized)?;
+                    (read_type, realized) = _captured(records, &r, read_type, realized)?;
                 }
                 typed = read_type;
             } else {
@@ -6297,9 +7169,7 @@ pub fn derive_compiled_semantics(
                 let civil = civil_literals(role, token, &input_facts.iter().collect::<Vec<_>>());
                 let arguments: Vec<_> = (input_facts.iter().zip(&civil))
                     .map(|(fact, civil)| match civil {
-                        Some(tag) => {
-                            _value_type(tag, TypeKind::Builtin, fact.value_type.nullability)
-                        }
+                        Some(tag) => _civil_type(tag, fact.value_type.nullability),
                         None => Arc::clone(&fact.value_type),
                     })
                     .collect();
@@ -6326,8 +7196,14 @@ pub fn derive_compiled_semantics(
                     && ["+", "-", "*", "/", "%", "and", "or"].contains(&token)
                     && n == 2
                 {
-                    let (binary, problem) =
-                        resolved_binary_value_type(token, &arguments[0], &arguments[1], true);
+                    let nonzero = _written_nonzero(records, record, token, &operands[1])?;
+                    let (binary, problem) = resolved_binary_value_type(
+                        token,
+                        &arguments[0],
+                        &arguments[1],
+                        true,
+                        nonzero,
+                    );
                     error = problem;
                     let kinds: Vec<&str> =
                         operands.iter().map(|child| child.kind.as_str()).collect();
@@ -6352,7 +7228,7 @@ pub fn derive_compiled_semantics(
                         .iter()
                         .map(|bound| comparison(&arguments[0], bound).1)
                         .find_map(|problem| problem.map(str::to_owned));
-                    result = bool_type(EffectiveNullability::Unknown);
+                    result = bool_type(_widest(arguments.iter().map(|item| item.nullability))?);
                 } else if role == "conditional" && n == 3 {
                     let branches = [arguments[0].clone(), arguments[2].clone()];
                     let common = _common_type(&branches);
@@ -6389,18 +7265,14 @@ pub fn derive_compiled_semantics(
                     // conservatively nullable.
                     result = bool_type(EffectiveNullability::Nullable);
                 } else if role == "cast"
-                    && (token == "int_to_float" || token == "int_to_text")
                     && n == 1
+                    && let Some(conversion) = Conversion::read(token)
                 {
-                    if arguments[0].resolved_type.name != "Int" {
+                    if arguments[0].resolved_type.name != conversion.source {
                         error = Some("cast operand".to_owned());
                     }
                     result = _value_type(
-                        if token == "int_to_float" {
-                            "Float"
-                        } else {
-                            "Text"
-                        },
+                        conversion.target,
                         TypeKind::Builtin,
                         arguments[0].nullability,
                     );
@@ -6421,16 +7293,10 @@ pub fn derive_compiled_semantics(
                 realized = if !physical_required {
                     None
                 } else {
+                    let beside: Vec<_> = input_facts.iter().collect();
                     let inputs = (input_facts.iter().zip(&civil))
                         .map(|(item, civil)| match civil {
-                            Some(tag) => port.parameter_realization(
-                                family,
-                                tag,
-                                false,
-                                false,
-                                &PyValue::None,
-                                None,
-                            ),
+                            Some(tag) => _civil_realization(port, family, tag, item, &beside),
                             None => item.require_realization(),
                         })
                         .collect::<_Compiled<Vec<_>>>()?;
@@ -6438,16 +7304,24 @@ pub fn derive_compiled_semantics(
                     let tag = typed.resolved_type.name.as_str();
                     let static_values = _static_values(records, &operands, &input_facts, token)?;
                     let resolved: crate::ports::RowResolved = if role == "scalar_call" {
-                        port.resolved_scalar_call_realization(
-                            family,
-                            token,
-                            tag,
-                            &nullable,
-                            &inputs,
-                            Some(static_values.as_slice()),
-                            compiled_repeatable_operands(records, token, tag, &operands)?,
-                            mysql_checked.contains(&*r),
-                        )
+                        if token == "round" && tag == "Decimal" {
+                            let fraction = compiled_fraction(records, &operands[0], |address| {
+                                facts.get(address)
+                            })?;
+                            let arguments = &static_values[1..];
+                            port.resolved_decimal_rounding(family, &nullable, &fraction, arguments)
+                        } else {
+                            port.resolved_scalar_call_realization(
+                                family,
+                                token,
+                                tag,
+                                &nullable,
+                                &inputs,
+                                Some(static_values.as_slice()),
+                                compiled_repeatable_operands(records, token, tag, &operands)?,
+                                mysql_checked.contains(&*r),
+                            )
+                        }
                     } else if role == "conditional" {
                         port.resolved_conditional_realization(
                             family,
@@ -6459,54 +7333,25 @@ pub fn derive_compiled_semantics(
                     } else if role == "membership" {
                         port.resolved_membership_realization(family, tag, &nullable, &inputs)
                     } else if role == "cast" {
-                        port.resolved_cast_realization(family, tag, &nullable, &inputs[0])
+                        port.resolved_cast_realization(
+                            family,
+                            tag,
+                            Conversion::read(token).and_then(|conversion| conversion.decimal),
+                            &nullable,
+                            &inputs[0],
+                            _operand_origin(port, family, records, &operands[0], &input_facts[0])?,
+                        )
                     } else if role == "between" {
                         port.resolved_between_realization(family, tag, &nullable, &inputs)
                     } else if (role == "unary" || role == "not") && token == "not" {
                         Ok(port._bool(family, &nullable))
                     } else if role == "binary" {
-                        let mut origins = Vec::new();
-                        for (operand, item) in operands.iter().zip(&input_facts) {
-                            let name = item.value_type.resolved_type.name.as_str();
-                            let computed = matches!(family, "postgres" | "mysql")
-                                && ["read", "port", "operation"]
-                                    .contains(&item.address.kind.as_str())
-                                && item.realization.is_some();
-                            let decimal = |realization: &Arc<Realization>| {
-                                port._decimal_parameters(family, realization).is_some()
-                            };
-                            let bounded = |realization: &Arc<Realization>| {
-                                port.proven_int_bounds(realization).is_some()
-                            };
-                            origins.push(
-                                if name == "Decimal" && item.origin == "field" {
-                                    Some("decimal_column")
-                                } else if name == "Decimal"
-                                    && (computed && item.realization.as_ref().is_some_and(decimal))
-                                {
-                                    Some("decimal")
-                                } else if name == "Decimal" && item.origin == "parameter" {
-                                    Some("decimal_parameter")
-                                } else if name == "Int"
-                                    && item.origin == "literal"
-                                    && matches!(item.value, PyValue::Int(_))
-                                    && _compiled_written_literal(records, operand)?
-                                {
-                                    Some("int_literal")
-                                } else if name == "Int"
-                                    && (item.origin == "field"
-                                        || computed
-                                            && item.realization.as_ref().is_some_and(bounded))
-                                {
-                                    Some("int")
-                                } else if name == "Int" && item.origin == "parameter" {
-                                    Some("int_parameter")
-                                } else {
-                                    None
-                                }
-                                .map(str::to_owned),
-                            );
-                        }
+                        let origins = (operands.iter().zip(&input_facts))
+                            .map(|(operand, item)| {
+                                _operand_origin(port, family, records, operand, item)
+                                    .map(|origin| origin.map(str::to_owned))
+                            })
+                            .collect::<_Compiled<Vec<_>>>()?;
                         let mut floats = Vec::new();
                         for (child, item) in operands.iter().zip(&input_facts) {
                             match item.value {
@@ -6552,12 +7397,11 @@ pub fn derive_compiled_semantics(
                         Ok(port._bool(family, &nullable))
                     } else if let Some(signed) = _signed(&input_facts[0].value, token) {
                         value = signed;
-                        let described = port.literal_representation(tag, &value, family)?;
-                        let proven = (tag == "Int")
-                            .then(|| _int64(&value))
-                            .flatten()
-                            .map(|n| (n, n));
-                        Ok(Arc::new(_described_realization(tag, &described, proven)?))
+                        let digits = port._decimal_parameters(family, &inputs[0]);
+                        let described = port.literal_representation(tag, &value, family, digits)?;
+                        let proven = _literal_range(tag, &arguments[0], &value);
+                        let signed = Arc::new(_described_realization(tag, &described, proven)?);
+                        Ok(signed.varying(&inputs))
                     } else if tag == "Decimal" && matches!(family, "postgres" | "mysql") {
                         let inner = &inputs[0];
                         if port._decimal_parameters(family, inner).is_none() {
@@ -6573,6 +7417,8 @@ pub fn derive_compiled_semantics(
                     } else if tag == "Float" {
                         port.float_sign(family, &inputs[0], &nullable)
                             .ok_or(("", ""))
+                    } else if tag == "Duration" {
+                        port.duration_sign(token, &inputs[0], &nullable)
                     } else {
                         let inner = &inputs[0];
                         let Some((low, high)) =
@@ -6595,10 +7441,15 @@ pub fn derive_compiled_semantics(
                         )
                         .ok_or(("", ""))
                     };
-                    match resolved {
-                        Ok(realized) => Some(realized),
-                        Err(_) => return _compiled_fail("COMPILED_PHYSICAL_DOMAIN"),
-                    }
+                    let written = texts.and_then(|texts| texts.get(&*r));
+                    let realized = match (resolved, written) {
+                        (Ok(text), Some(written)) => port.cast_text(&text, *written),
+                        (resolved, _) => resolved.ok(),
+                    };
+                    let Some(realized) = realized else {
+                        return _compiled_fail("COMPILED_PHYSICAL_DOMAIN");
+                    };
+                    Some(realized)
                 };
             }
             if !physical_required {
@@ -6644,10 +7495,8 @@ pub fn derive_compiled_semantics(
         // A membership read pairs its left value with its producer's one column under the
         // literal-list type and carrier rules of emission.
         let mut columns = Vec::new();
-        for r in records.values() {
-            if r.address.kind == "port" && r.get("owner")? == record.get("producer")? {
-                columns.push(r.get("source")?);
-            }
+        for r in records.with("port", "owner", record.get("producer")?)? {
+            columns.push(r.get("source")?);
         }
         let left_address = _compiled_tuple(operation.get("operands")?)?
             .first()
@@ -6686,6 +7535,18 @@ pub fn derive_compiled_semantics(
         crate::_project::project_single_match::compiled_requests(root, &declarations)?;
     if !unique_reads {
         return _compiled_fail("COMPILED_PHYSICAL_DOMAIN");
+    }
+    if family == "mysql" && texts.is_none() {
+        let cast = |fact: &CompiledScalarFact| {
+            let (role, token) = fact.operator.as_ref()?;
+            (role == "scalar_call" && matches!(token.as_str(), "concat" | "replace"))
+                .then(|| port.written_most(fact.realization.as_ref()?))?
+        };
+        root.texts.get_or_init(|| {
+            (facts.iter())
+                .filter_map(|(address, fact)| Some((address.clone(), cast(fact)?)))
+                .collect()
+        });
     }
     Ok(Arc::new(CompiledCompletedSemanticResult {
         root: Arc::clone(root),
@@ -6786,15 +7647,15 @@ fn _scalar_call_type(
             .or(signatures.first())
             .cloned();
         let c5_kept = token == "round"
-            && (n == 1 || n == 2)
-            && ["Decimal", "Float"].contains(&name(0))
+            && ((1..=2).contains(&n) && ["Decimal", "Float"].contains(&name(0))
+                || n == 3 && name(0) == "Decimal" && name(2) == "Text")
             && (n == 1 || name(1) == "Int")
             || token == "date_trunc"
                 && n == 2
                 && name(0) == "Text"
                 && ["Date", "Timestamp"].contains(&name(1));
         // `abs` keeps an Int or Float argument's type.
-        let kept = token == "abs" && n == 1 && ["Int", "Float"].contains(&name(0));
+        let kept = token == "abs" && n == 1 && ["Int", "Float", "Duration"].contains(&name(0));
         if !(kept
             || c5_kept
             || token == "sign" && n == 1 && ["Int", "Decimal"].contains(&name(0))
@@ -6891,7 +7752,7 @@ fn _window_default(
             LiteralValue::Int(number) => number.decimal_unlimited(),
             LiteralValue::Bool(flag) => if *flag { "True" } else { "False" }.to_owned(),
             LiteralValue::Float(number) => pyvalue::float::repr(*number),
-            LiteralValue::Decimal(number) => pyvalue::float::repr(number.to_f64()),
+            LiteralValue::Decimal(number) => number.format_f(),
             // resolved_arguments yields only None, int and str literals.
             _ => return Err(SchemaError::Python("TypeError")),
         }),
@@ -6965,8 +7826,7 @@ pub fn verify_compiled_semantics(
     };
     use pietto_project_base::moved::_project::project_compiled_verification::need;
     use pietto_semantic::semantic::expressions::{
-        resolved_binary_value_type, resolved_like_value_type, resolved_literal_value_type,
-        resolved_unary_value_type,
+        resolved_binary_value_type, resolved_like_value_type, resolved_unary_value_type,
     };
     use pietto_semantic::semantic::model::{EffectiveNullability, TypeKind, ValueTypeKind};
     use std::collections::{HashMap, HashSet};
@@ -6974,9 +7834,8 @@ pub fn verify_compiled_semantics(
     let root = &value.root;
     root.verify()?;
     let records = &root.records;
-    let plain = _plain_records(records);
     let query = _compiled_at(records, &root.description.query)?;
-    let executable = selected_records(&plain, query)?;
+    let executable = selected_records(records, query)?;
 
     let declarations: Vec<&Arc<Record>> = records
         .values()
@@ -7074,18 +7933,12 @@ pub fn verify_compiled_semantics(
         Value::Str(family) => family.as_str(),
         _ => "",
     };
-    let spread_cell = _spread_cell(port, records, query, family)?;
     let (unique_operations, unique_reads) = mysql_unique_expression_sites(family, records)?;
     need(family != "mysql" || unique_operations, "SEMANTIC_DOMAIN")?;
     let ranked = _ranked_values(port, records, query, family)?;
     let single_inputs = single_input_values(records)?;
-    let (mysql_checked, mysql_sums, mysql_remainders) = if family == "mysql" {
+    let (mysql_checked, mysql_remainders) = if family == "mysql" {
         port.mysql_compiled_cells(records, query)?
-    } else {
-        Default::default()
-    };
-    let mysql_s03 = if family == "mysql" {
-        port.mysql_s03_compiled(records, query)?
     } else {
         Default::default()
     };
@@ -7103,6 +7956,7 @@ pub fn verify_compiled_semantics(
         need(valid, "SEMANTIC_BINDING")?;
         replacements.insert(slot.get("literal")?.clone(), scalar.clone());
     }
+    let slot_digits = _slot_digits(records, &slots)?;
     let declared_parameters: Vec<&Arc<Record>> = records
         .values()
         .filter(|r| r.address.kind == "parameter")
@@ -7128,6 +7982,8 @@ pub fn verify_compiled_semantics(
         }
     };
     need(parameters_valid, "SEMANTIC_BINDING")?;
+    let parameters = value.parameters.as_deref();
+    let texts = _written_texts(port, root, family, &slots, &value.values, parameters)?;
     let bound_parameters: Option<HashMap<&Address, &PyValue>> =
         value.parameters.as_ref().map(|parameters| {
             declared_parameters
@@ -7155,17 +8011,8 @@ pub fn verify_compiled_semantics(
         }
     }
     let signed64: HashSet<Address> = _signed64_reads(records)?.into_iter().collect();
-    let mut null_parents: HashMap<Address, Vec<(&Arc<Record>, usize)>> = HashMap::new();
-    for record in records.values().filter(|r| r.address.kind == "operation") {
-        for (position, operand) in _compiled_tuple(record.get("operands")?)?.iter().enumerate() {
-            if operand.kind()? == "null_literal" {
-                null_parents
-                    .entry(_compiled_address(operand)?.clone())
-                    .or_default()
-                    .push((record, position));
-            }
-        }
-    }
+    let null_parents = _null_parents(records)?;
+    let unread_nulls = _unread_nulls(records, &null_parents)?;
     let expected_records: Vec<&Arc<Record>> = records
         .values()
         .filter(|r| _SCALAR_KINDS.contains(&r.address.kind.as_str()))
@@ -7202,7 +8049,7 @@ pub fn verify_compiled_semantics(
     let mut checked: HashSet<Address> = HashSet::new();
     let mut active: HashSet<Address> = HashSet::new();
     for address in by_address.keys() {
-        if address.kind == "null_literal" {
+        if address.kind == "null_literal" && !unread_nulls.contains(address) {
             continue;
         }
         let mut stack = vec![(address.clone(), false)];
@@ -7222,7 +8069,7 @@ pub fn verify_compiled_semantics(
             let raw_children =
                 if kind == "operation" && get("operator")?.is_pair("scalar", "scalar") {
                     Some(
-                        scalar_read_port(&plain, &at_current)?
+                        scalar_read_port(records, &at_current)?
                             .into_iter()
                             .map(Value::Address)
                             .collect(),
@@ -7235,7 +8082,7 @@ pub fn verify_compiled_semantics(
                             .collect(),
                     )
                 } else {
-                    _value_dependencies(records, &plain, record)?
+                    _value_dependencies(records, record)?
                 };
             let children: Option<Vec<Address>> = raw_children.and_then(|items| {
                 items
@@ -7287,27 +8134,24 @@ pub fn verify_compiled_semantics(
                 origin = "field".to_owned();
                 type_parameters = _decimal_pair(get("decimal")?);
                 let (name, nullability) = _logical(get("logical")?)?;
-                typed = _value_type(name, TypeKind::Builtin, nullability);
+                typed = _civil_type(name, nullability);
                 if let Some(child) = inputs.first() {
                     if *child.value_type != *typed
                         || child.nested.is_some()
-                        || child.parameters != type_parameters
+                        || !_forwards_digits(port, family, child, type_parameters)
                     {
                         return Err(SchemaError::Python("ValueError"));
                     }
+                    type_parameters = child.parameters;
                     realization = if physical_required {
                         child.realization.clone()
                     } else {
                         None
                     };
                     if physical_required {
-                        let expected = _json_loads(get("physical")?)?;
                         let same = match &realization {
                             None => false,
-                            Some(realization) => {
-                                _canonical(&expected)?
-                                    == _canonical(&_realization_json(realization))?
-                            }
+                            Some(realization) => is_described(realization, get("physical")?)?,
                         };
                         if !same {
                             return Err(SchemaError::Python("ValueError"));
@@ -7315,9 +8159,7 @@ pub fn verify_compiled_semantics(
                     }
                 } else if physical_required {
                     let expected = _json_loads(get("physical")?)?;
-                    realization = port.source_realization(&Arc::new(_described_realization(
-                        name, &expected, None,
-                    )?));
+                    realization = _source_value(port, record, name, &expected)?;
                     if realization.is_none() {
                         return Err(SchemaError::Python("ValueError"));
                     }
@@ -7333,14 +8175,13 @@ pub fn verify_compiled_semantics(
                     .get(&at_current)
                     .cloned()
                     .unwrap_or_else(|| _scalar_value(original));
-                typed = resolved_literal_value_type(&_literal_value(&expected_value));
+                typed = _literal_type(records, record, original, &expected_value)?;
                 realization = if physical_required {
                     let tag = _compiled_str(get("tag")?)?;
-                    let expected = port.literal_representation(tag, &expected_value, family)?;
-                    let proven = (tag == "Int")
-                        .then(|| _int64(&expected_value))
-                        .flatten()
-                        .map(|n| (n, n));
+                    let digits = _literal_digits(&slot_digits, &record.address, &typed);
+                    let expected =
+                        port.literal_representation(tag, &expected_value, family, digits)?;
+                    let proven = _literal_range(tag, &typed, &expected_value);
                     Some(Arc::new(_described_realization(tag, &expected, proven)?))
                 } else {
                     None
@@ -7419,10 +8260,13 @@ pub fn verify_compiled_semantics(
                         ]),
                         proven_int_range: Some((low, high)),
                         binding: bound_parameters.is_none(),
+                        varies: false,
+                        absent: false,
                         obligation: bound_parameters
                             .is_none()
                             .then(|| "structural_count_interval".to_owned()),
-                        proven_characters: None,
+                        proven_most: None,
+                        origins: std::collections::BTreeSet::new(),
                     }));
                 } else {
                     let bound_value = match &bound_parameters {
@@ -7443,26 +8287,39 @@ pub fn verify_compiled_semantics(
                 }
             } else if kind == "null_literal" {
                 let site = _compiled_at_value(records, get("site")?)?;
+                let parents = null_parents
+                    .get(&current)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                let unread = unread_nulls.contains(&current);
                 need(
-                    _is_str(site.get("reason")?, "contextual_typed_null"),
+                    unread || _is_str(site.get("reason")?, _null_reason(parents)),
                     "SEMANTIC_NULL",
                 )?;
                 // A candidate: a builtin type name or a fact's value type.
                 let mut candidates: Vec<
                     Result<String, Arc<pietto_semantic::semantic::model::ValueType>>,
                 > = Vec::new();
+                if parents.is_empty() {
+                    // No value reads it, or it is an output that is only None, which a set
+                    // operation alone reads and writes as a NULL of its own: any type does.
+                    candidates.push(Ok("Bool".to_owned()));
+                }
                 let sibling_type = |sibling: &Value| {
                     sibling
                         .address()
                         .and_then(|address| by_address.get(address))
                         .map(|fact| Arc::clone(&fact.value_type))
                 };
-                for (parent, position) in null_parents
-                    .get(&current)
-                    .map(Vec::as_slice)
-                    .unwrap_or_default()
-                {
+                for (parent, position) in parents {
                     let position = *position;
+                    if parent.address.kind == "window_value" {
+                        let arguments = _compiled_tuple(parent.get("arguments")?)?;
+                        if let [_, value] = _compiled_tuple(&arguments[position])? {
+                            candidates.extend(sibling_type(value).map(Err));
+                        }
+                        continue;
+                    }
                     let [role, token] = _compiled_tuple(parent.get("operator")?)? else {
                         return Err(SchemaError::Python("ValueError"));
                     };
@@ -7494,8 +8351,10 @@ pub fn verify_compiled_semantics(
                         && matches!(position, 1 | 2)
                         && parent_operands[3 - position].kind()? != "null_literal"
                     {
-                        // Only a bound takes its type from the tested value.
-                        candidates.extend(sibling_type(&parent_operands[0]).map(Err));
+                        candidates.push(Err(null_bound_type(
+                            fact_of(&parent_operands[0])?,
+                            fact_of(&parent_operands[3 - position])?,
+                        )));
                     } else if role == "binary"
                         && ["+", "-", "*", "/", "%"].contains(&token)
                         && parent_operands.len() == 2
@@ -7511,22 +8370,13 @@ pub fn verify_compiled_semantics(
                         candidates.extend(null_siblings(role, token, &siblings));
                     } else if role == "relation_membership" && position == 0 {
                         // A bare NULL left value takes the read column's type.
-                        for r#use in records.values() {
-                            if r#use.address.kind != "expression_block_use"
-                                || *r#use.get("operation")?
-                                    != Value::Address(parent.address.clone())
-                            {
-                                continue;
-                            }
-                            for column in records.values() {
-                                if column.address.kind == "port"
-                                    && column.get("owner")? == r#use.get("producer")?
-                                {
-                                    let fact = by_address
-                                        .get(&column.address)
-                                        .ok_or(SchemaError::Python("KeyError"))?;
-                                    candidates.push(Err(Arc::clone(&fact.value_type)));
-                                }
+                        let here = Value::Address(parent.address.clone());
+                        for r#use in records.with("expression_block_use", "operation", &here)? {
+                            for column in records.with("port", "owner", r#use.get("producer")?)? {
+                                let fact = by_address
+                                    .get(&column.address)
+                                    .ok_or(SchemaError::Python("KeyError"))?;
+                                candidates.push(Err(Arc::clone(&fact.value_type)));
                             }
                         }
                     } else if role == "scalar_call"
@@ -7544,9 +8394,7 @@ pub fn verify_compiled_semantics(
                 for candidate in candidates {
                     let candidate = match candidate {
                         Ok(name) if name == "Int|Decimal" || name == "T" => continue,
-                        Ok(name) => {
-                            _value_type(&name, TypeKind::Builtin, EffectiveNullability::Nullable)
-                        }
+                        Ok(name) => _civil_type(&name, EffectiveNullability::Nullable),
                         Err(value_type) => value_type,
                     };
                     if candidate.kind == ValueTypeKind::Known {
@@ -7574,7 +8422,7 @@ pub fn verify_compiled_semantics(
                     filtered_aggregate_result_value_type, semantic_aggregate_result_value_type,
                 };
                 let function = match get("function")? {
-                    Value::Str(function) => function.as_str(),
+                    Value::Str(function) => aggregate_function(function).0,
                     _ => "",
                 };
                 need(
@@ -7586,8 +8434,11 @@ pub fn verify_compiled_semantics(
                 )?;
                 let mut lets: Vec<Value> =
                     _field_operands(port, function, _compiled_tuple(get("arguments")?)?).to_vec();
-                for item in _compiled_tuple(get("order_by")?)? {
-                    lets.push(_compiled_at_value(records, item)?.get("value")?.clone());
+                // `string_agg` takes a computed `let:` value as an order key.
+                if function != "string_agg" {
+                    for item in _compiled_tuple(get("order_by")?)? {
+                        lets.push(_compiled_at_value(records, item)?.get("value")?.clone());
+                    }
                 }
                 for item in &lets {
                     need(
@@ -7605,9 +8456,6 @@ pub fn verify_compiled_semantics(
                                 member.address.kind == "read",
                                 member.realization.as_deref(),
                                 family,
-                                false,
-                                false,
-                                false,
                                 false,
                             )
                             .is_none()
@@ -7659,8 +8507,6 @@ pub fn verify_compiled_semantics(
                                 .map(|item| (item.address.kind.clone(), item.realization.clone()))
                                 .collect::<Vec<_>>(),
                             family,
-                            mysql_s03.contains(&current),
-                            mysql_sums.contains(&current),
                         )
                         .is_none(),
                         "SEMANTIC_AGGREGATE_ARGUMENT",
@@ -7674,10 +8520,7 @@ pub fn verify_compiled_semantics(
                                     argument.address.kind == "read",
                                     argument.realization.as_deref(),
                                     family,
-                                    mysql_sums.contains(&current),
-                                    spread_cell.as_ref() == Some(&current),
                                     ranked.contains(&Value::Address(record.address.clone())),
-                                    mysql_s03.contains(&current),
                                 )
                                 .is_none(),
                         "SEMANTIC_AGGREGATE_ARGUMENT",
@@ -7719,8 +8562,9 @@ pub fn verify_compiled_semantics(
                             family,
                             function,
                             argument.and_then(|argument| argument.realization.as_deref()),
+                            (delimiter.filter(|_| function == "quantile"))
+                                .and_then(|fraction| fraction.realization.as_deref()),
                             &retained,
-                            false,
                         )
                         .map_err(_raised)?,
                     )
@@ -7841,15 +8685,10 @@ pub fn verify_compiled_semantics(
             } else if kind == "set_value" {
                 use pietto_ast::ast_nodes::{SetOperationKind, SetOperationQuantifier};
                 let operation = _compiled_at_value(records, get("owner")?)?;
-                let first = input(0)?;
-                need(
-                    inputs.iter().all(|item| {
-                        item.value_type.resolved_type == first.value_type.resolved_type
-                            && item.parameters == first.parameters
-                    }),
-                    "SEMANTIC_SET_TYPE",
-                )?;
-                type_parameters = first.parameters;
+                let common = _set_parameters(&inputs);
+                need(common.is_some(), "SEMANTIC_SET_TYPE")?;
+                let (common, parameters) = common.ok_or(SchemaError::Python("ValueError"))?;
+                type_parameters = parameters;
                 let set_kind = SetOperationKind::from_value(_compiled_str(operation.get("kind")?)?)
                     .ok_or(SchemaError::Python("ValueError"))?;
                 let quantifier = SetOperationQuantifier::from_value(_compiled_str(
@@ -7874,7 +8713,7 @@ pub fn verify_compiled_semantics(
                     .copied()
                     .find(|item| item.value() == nullable.value())
                     .ok_or(SchemaError::Python("ValueError"))?;
-                typed = _retyped(&first.value_type.resolved_type, nullable);
+                typed = _retyped(&common, nullable);
                 realization = if physical_required {
                     let reasons: Vec<_> = inputs
                         .iter()
@@ -7932,7 +8771,7 @@ pub fn verify_compiled_semantics(
                     argument.map(|argument| &*argument.value_type),
                     &r#static,
                 )?;
-                type_parameters = argument.and_then(|argument| argument.parameters);
+                type_parameters = _window_digits(function, argument);
                 let retained = (
                     typed.resolved_type.name.clone(),
                     port.nullability(typed.nullability),
@@ -8079,6 +8918,13 @@ pub fn verify_compiled_semantics(
                 expected_value = first.value.clone();
                 let mut read_type = Arc::clone(&first.value_type);
                 realization = first.realization.clone();
+                if kind == "port" && _shows_key(records, record)? {
+                    realization = realization.map(|key| port.binary_realization(&key));
+                }
+                if kind == "port" && _totals_key(records, record)? {
+                    expected_value = PyValue::None;
+                    (read_type, realization) = _or_none(&read_type, realization);
+                }
                 nested = first.nested.clone();
                 if kind == "port" && nested.is_some() {
                     need(
@@ -8087,7 +8933,8 @@ pub fn verify_compiled_semantics(
                     )?;
                 }
                 if kind == "read" && _is_str(get("role")?, "capture") {
-                    (read_type, realization) = _captured(&plain, &current, read_type, realization)?;
+                    (read_type, realization) =
+                        _captured(records, &current, read_type, realization)?;
                 }
                 typed = read_type;
                 type_parameters = first.parameters;
@@ -8110,14 +8957,13 @@ pub fn verify_compiled_semantics(
                     ""
                 };
                 let civil = civil_literals(role, token, &inputs);
-                let arguments: Vec<Arc<pietto_semantic::semantic::model::ValueType>> = (inputs
-                    .iter()
-                    .zip(&civil))
-                .map(|(item, civil)| match civil {
-                    Some(tag) => _value_type(tag, TypeKind::Builtin, item.value_type.nullability),
-                    None => Arc::clone(&item.value_type),
-                })
-                .collect();
+                let arguments: Vec<Arc<pietto_semantic::semantic::model::ValueType>> =
+                    (inputs.iter().zip(&civil))
+                        .map(|(item, civil)| match civil {
+                            Some(tag) => _civil_type(tag, item.value_type.nullability),
+                            None => Arc::clone(&item.value_type),
+                        })
+                        .collect();
                 let n = arguments.len();
                 let comparison =
                     |left: &pietto_semantic::semantic::model::ValueType,
@@ -8143,7 +8989,9 @@ pub fn verify_compiled_semantics(
                     (result, problem) = (unary, error.map(str::to_owned));
                 } else if role == "binary" {
                     let (left, right) = two()?;
-                    let (binary, error) = resolved_binary_value_type(token, left, right, true);
+                    let nonzero = _written_nonzero(records, record, token, &input(1)?.address)?;
+                    let (binary, error) =
+                        resolved_binary_value_type(token, left, right, true, nonzero);
                     let kinds: Vec<&str> = inputs
                         .iter()
                         .map(|item| item.address.kind.as_str())
@@ -8167,7 +9015,7 @@ pub fn verify_compiled_semantics(
                         .iter()
                         .find_map(|bound| comparison(&arguments[0], bound).1)
                         .map(str::to_owned);
-                    result = bool_type(EffectiveNullability::Unknown);
+                    result = bool_type(_widest(arguments.iter().map(|item| item.nullability))?);
                 } else if role == "conditional" && n == 3 {
                     let branches = [arguments[0].clone(), arguments[2].clone()];
                     let common = _common_type(&branches);
@@ -8204,18 +9052,14 @@ pub fn verify_compiled_semantics(
                 {
                     result = bool_type(EffectiveNullability::Nullable);
                 } else if role == "cast"
-                    && (token == "int_to_float" || token == "int_to_text")
                     && n == 1
+                    && let Some(conversion) = Conversion::read(token)
                 {
-                    if arguments[0].resolved_type.name != "Int" {
+                    if arguments[0].resolved_type.name != conversion.source {
                         problem = Some("cast operand".to_owned());
                     }
                     result = _value_type(
-                        if token == "int_to_float" {
-                            "Float"
-                        } else {
-                            "Text"
-                        },
+                        conversion.target,
                         TypeKind::Builtin,
                         arguments[0].nullability,
                     );
@@ -8242,16 +9086,9 @@ pub fn verify_compiled_semantics(
                 } else {
                     let realizations = (inputs.iter().zip(&civil))
                         .map(|(item, civil)| match civil {
-                            Some(tag) => port
-                                .parameter_realization(
-                                    family,
-                                    tag,
-                                    false,
-                                    false,
-                                    &PyValue::None,
-                                    None,
-                                )
-                                .map(Some),
+                            Some(tag) => {
+                                _civil_realization(port, family, tag, item, &inputs).map(Some)
+                            }
                             None => Ok(item.realization.clone()),
                         })
                         .collect::<_Compiled<Vec<Option<Arc<Realization>>>>>()?;
@@ -8269,16 +9106,33 @@ pub fn verify_compiled_semantics(
                     let tag = typed.resolved_type.name.as_str();
                     if role == "scalar_call" {
                         let static_values = _static_values(records, &children, &inputs, token)?;
-                        Some(domain(port.resolved_scalar_call_realization(
-                            family,
-                            token,
-                            tag,
-                            &nullable,
-                            &required()?,
-                            Some(static_values.as_slice()),
-                            compiled_repeatable_operands(records, token, tag, &children)?,
-                            mysql_checked.contains(&current),
-                        ))?)
+                        let resolved = domain(if token == "round" && tag == "Decimal" {
+                            let value = &children[0];
+                            let fraction = compiled_fraction(records, value, |address| {
+                                by_address.get(address).copied()
+                            })?;
+                            let arguments = &static_values[1..];
+                            port.resolved_decimal_rounding(family, &nullable, &fraction, arguments)
+                        } else {
+                            port.resolved_scalar_call_realization(
+                                family,
+                                token,
+                                tag,
+                                &nullable,
+                                &required()?,
+                                Some(static_values.as_slice()),
+                                compiled_repeatable_operands(records, token, tag, &children)?,
+                                mysql_checked.contains(&current),
+                            )
+                        })?;
+                        match texts.and_then(|texts| texts.get(&current)) {
+                            None => Some(resolved),
+                            Some(written) => {
+                                let cast = port.cast_text(&resolved, *written);
+                                need(cast.is_some(), "SEMANTIC_DOMAIN")?;
+                                cast
+                            }
+                        }
                     } else if role == "conditional" {
                         let static_values = _static_values(records, &children, &inputs, token)?;
                         Some(domain(port.resolved_conditional_realization(
@@ -8299,8 +9153,10 @@ pub fn verify_compiled_semantics(
                         Some(domain(port.resolved_cast_realization(
                             family,
                             tag,
+                            Conversion::read(token).and_then(|conversion| conversion.decimal),
                             &nullable,
                             &required()?[0],
+                            _operand_origin(port, family, records, &children[0], input(0)?)?,
                         ))?)
                     } else if role == "between" {
                         Some(domain(port.resolved_between_realization(
@@ -8313,66 +9169,33 @@ pub fn verify_compiled_semantics(
                         Some(port._bool(family, &nullable))
                     } else if role == "scalar" {
                         let read = input(0)?.require_realization()?;
-                        Some(Arc::new(Realization::new(
-                            &read.tag,
-                            read.storage.clone(),
-                            BoolOrStr::Bool(true),
-                            read.domain.clone(),
-                            read.proven_int_range,
-                        )))
+                        Some(Arc::new(
+                            Realization::new(
+                                &read.tag,
+                                read.storage.clone(),
+                                BoolOrStr::Bool(true),
+                                read.domain.clone(),
+                                read.proven_int_range,
+                            )
+                            .from_texts([&*read]),
+                        ))
                     } else if role == "unary"
                         && let Some(signed) = _signed(&input(0)?.value, token)
                     {
                         expected_value = signed;
-                        let expected = port.literal_representation(tag, &expected_value, family)?;
-                        let proven = (tag == "Int")
-                            .then(|| _int64(&expected_value))
-                            .flatten()
-                            .map(|n| (n, n));
+                        let digits =
+                            port._decimal_parameters(family, &input(0)?.require_realization()?);
+                        let expected =
+                            port.literal_representation(tag, &expected_value, family, digits)?;
+                        let proven = _literal_range(tag, &arguments[0], &expected_value);
                         Some(Arc::new(_described_realization(tag, &expected, proven)?))
                     } else {
-                        let mut origins = Vec::new();
-                        for (operand, item) in children.iter().zip(&inputs) {
-                            let name = item.value_type.resolved_type.name.as_str();
-                            let computed = matches!(family, "postgres" | "mysql")
-                                && ["read", "port", "operation"]
-                                    .contains(&item.address.kind.as_str());
-                            origins.push(
-                                if name == "Decimal" && item.origin == "field" {
-                                    Some("decimal_column")
-                                } else if name == "Decimal"
-                                    && (computed
-                                        && item.realization.as_ref().is_some_and(|realization| {
-                                            port._decimal_parameters(family, realization).is_some()
-                                        }))
-                                {
-                                    Some("decimal")
-                                } else if name == "Decimal" && item.origin == "parameter" {
-                                    Some("decimal_parameter")
-                                } else if name == "Int"
-                                    && item.origin == "literal"
-                                    && matches!(item.value, PyValue::Int(_))
-                                    && _compiled_written_literal(records, operand)?
-                                {
-                                    Some("int_literal")
-                                } else if name == "Int"
-                                    && (item.origin == "field"
-                                        || computed
-                                            && item.realization.as_ref().is_some_and(
-                                                |realization| {
-                                                    port.proven_int_bounds(realization).is_some()
-                                                },
-                                            ))
-                                {
-                                    Some("int")
-                                } else if name == "Int" && item.origin == "parameter" {
-                                    Some("int_parameter")
-                                } else {
-                                    None
-                                }
-                                .map(str::to_owned),
-                            );
-                        }
+                        let origins = (children.iter().zip(&inputs))
+                            .map(|(operand, item)| {
+                                _operand_origin(port, family, records, operand, item)
+                                    .map(|origin| origin.map(str::to_owned))
+                            })
+                            .collect::<_Compiled<Vec<_>>>()?;
                         let mut floats = Some(Vec::new());
                         for (child, item) in children.iter().zip(&inputs) {
                             match item.value {
@@ -8490,10 +9313,8 @@ pub fn verify_compiled_semantics(
         }
         // Membership pairs the left value with the producer's one column.
         let mut columns = Vec::new();
-        for r in records.values() {
-            if r.address.kind == "port" && r.get("owner")? == record.get("producer")? {
-                columns.push(fact_of(r.get("source")?)?);
-            }
+        for r in records.with("port", "owner", record.get("producer")?)? {
+            columns.push(fact_of(r.get("source")?)?);
         }
         let left = fact_of(
             _compiled_tuple(operation.get("operands")?)?
@@ -8622,7 +9443,7 @@ mod tests {
                 Value::None,
             ],
         };
-        let mut records: _CompiledRecords = IndexMap::new();
+        let mut records = _CompiledRecords::new();
         let mut put = |position, mut record: Record| {
             record.address.position = position;
             records.insert(Arc::new(record.address.clone()), Arc::new(record));
@@ -8687,7 +9508,7 @@ mod tests {
         use pietto_semantic::semantic::model::EffectiveNullability;
         let address = |kind: &str, position| Address::new(kind, position);
         let a = |kind: &str, position| Value::Address(address(kind, position));
-        let mut records: _CompiledRecords = IndexMap::new();
+        let mut records = _CompiledRecords::new();
         let mut put = |kind: &str, position, values: Vec<Value>| {
             let record = Record {
                 address: address(kind, position),

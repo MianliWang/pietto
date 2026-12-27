@@ -16,9 +16,11 @@ framework, transaction manager, runtime query optimizer, web UI, or a way
 to run arbitrary Python, network, or file I/O from Pietto programs.
 Its compile-time optimizer chooses only among SQL forms proven equivalent to
 the authored query, from explicit compiler inputs such as a statistics
-snapshot; it never connects to, observes or executes a database, and it hints
-one only where a MySQL statement pins, for its correctness alone, an optimizer
-switch whose defect a recorded measurement shows.
+snapshot. It never connects to, observes or executes a database. Only a MySQL
+statement may carry an optimizer setting. It may pin a setting for correctness
+where a recorded measurement shows a defect. At or above a measured number of
+joined relations, it may also use a setting that only shortens planning if a
+recorded differential test showed that the rows were the same.
 
 The implementation is the Rust workspace under `rust/`. The Python package in
 `src/pietto` is thin glue over the extension module `pietto._native`, and
@@ -295,7 +297,9 @@ paths, formatting, and ordinary hashes do not require new authority.
   the editor features of `pietto lsp`, its partial project analysis with the
   editor-only messages, the `duckdb_arrow` and `sqlite_file` routes,
   saved results, relay, jobs and R2, `pietto fetch` with the package stream
-  format and the manifest's `source` key, `pietto export-dbt`, `pietto export-cube`,
+  format and the manifest's `source` key, the `pietto package` and
+  `pietto import` commands, models (`model` blocks, `pietto describe` and
+  `--request`), `pietto export-dbt`, `pietto export-cube`,
   the `pietto contract` commands with their documents, the vocabulary file
   `pietto/vocabulary.json` for the editor extension, the
   `--rewrite-rules` option of project `emit-sql` with its `rewrite_rules`

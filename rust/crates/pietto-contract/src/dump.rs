@@ -10,12 +10,14 @@
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
+use pietto_emit::_project::project_catalog_storage::{ColumnType, EnumType, enum_labels};
 use pyvalue::json::Value;
 
 use crate::draft::{DraftError, Item};
 use crate::lex::{Lexer, Statement, Token};
 use crate::project::{object, string};
-use crate::snapshot::{ColumnType, MAX_BYTES, Relation, RelationKind, Snapshot, assemble};
+use crate::snapshot::{MAX_BYTES, Relation, RelationKind, Snapshot, assemble};
+use crate::types::storages;
 
 /// Schemas of a search path: each name without one is looked up in every one of them.
 const MAX_PATH: usize = 16;
@@ -32,7 +34,8 @@ const MAX_INHERITED: usize = 100_000;
 const MAX_PARTITION_DEPTH: usize = 16;
 /// The most tables above one that leaves its parent that are looked at.
 const MAX_ABOVE: usize = 64;
-/// The tables, keys and foreign keys that statements which reach other tables pass over.
+/// The tables, keys and foreign keys that statements which reach other tables pass over, and the
+/// names that PostgreSQL passes over for an index that the text does not name.
 const MAX_WORK: usize = 5_000_000;
 /// The bits that hold a statement's number on its line, of which `MAX_BYTES` have fewer.
 const NTH: u32 = 24;
@@ -69,6 +72,8 @@ struct Field {
     generated: bool,
     /// MySQL's `INVISIBLE`.
     invisible: bool,
+    /// The line of the statement that says NULL of it, or 0.
+    null: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -76,6 +81,17 @@ enum Declared {
     Primary,
     Unique,
     Index,
+}
+
+impl Declared {
+    /// What PostgreSQL calls the key in its name.
+    fn word(self) -> &'static str {
+        match self {
+            Self::Primary => "pkey",
+            Self::Unique => "key",
+            Self::Index => "idx",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -111,6 +127,20 @@ impl Key {
     fn shape(&self) -> Shape<'_> {
         let parts = (&self.parts[..], &self.include[..]);
         (self.unique, self.partial, self.nulls, parts.0, parts.1)
+    }
+
+    /// Whether it is an index over an expression.
+    fn expression(&self) -> bool {
+        self.declared == Declared::Index && self.parts.iter().any(|(column, _)| column.is_none())
+    }
+
+    /// The columns in PostgreSQL's name for the index: those of INCLUDE count too.
+    fn columns(&self) -> String {
+        joined(
+            plain(self)
+                .chain(&self.include)
+                .filter(|_| self.declared != Declared::Primary),
+        )
     }
 
     /// Whether PostgreSQL can rest a foreign key to these columns on the index.
@@ -167,6 +197,8 @@ struct Table {
     unstated: Option<String>,
     /// The line of the last statement that changes its children in a way that is not read, or 0.
     spread: usize,
+    /// Made by an `IF NOT EXISTS`, unless an index has the name, which the text does not decide.
+    doubtful: bool,
     strict: bool,
     without_rowid: bool,
     /// MySQL's default character set and collation of the table's columns.
@@ -179,6 +211,14 @@ impl Table {
     /// What a statement that compares the table's keys counts as work.
     fn work(&self) -> usize {
         1 + self.keys.iter().map(|k| 1 + k.parts.len()).sum::<usize>()
+    }
+
+    /// The names that its indexes can have in the schema.
+    fn indexes(&self) -> impl Iterator<Item = &String> {
+        self.keys
+            .iter()
+            .map(|key| &key.name)
+            .chain(self.names.keys())
     }
 
     /// A statement at the line, if any, changed it through a table above it.
@@ -253,6 +293,16 @@ impl<'t, 'a> Cursor<'t, 'a> {
         };
         self.at += 1;
         Ok(name)
+    }
+
+    /// A label of an enum. One with an escape is not read.
+    fn label(&mut self) -> Option<String> {
+        let label = match self.peek()? {
+            Token::Text(label) if !label.contains('\\') => label.replace("''", "'"),
+            _ => return None,
+        };
+        self.at += 1;
+        Some(label)
     }
 
     /// `[[database.]schema.]name`.
@@ -433,92 +483,78 @@ fn postgres_type(tokens: &[Token<'_>]) -> (String, ColumnType, bool) {
     let known = match (head.as_str(), &mods[..], tail.as_str()) {
         ("smallserial" | "serial2", [], "") => {
             serial = true;
-            Some(("smallint".to_owned(), 21, -1, "int2"))
+            Some(("smallint".to_owned(), 21, -1))
         }
         ("serial" | "serial4", [], "") => {
             serial = true;
-            Some(("integer".to_owned(), 23, -1, "int4"))
+            Some(("integer".to_owned(), 23, -1))
         }
         ("bigserial" | "serial8", [], "") => {
             serial = true;
-            Some(("bigint".to_owned(), 20, -1, "int8"))
+            Some(("bigint".to_owned(), 20, -1))
         }
-        ("smallint" | "int2", [], "") => Some(("smallint".to_owned(), 21, -1, "int2")),
-        ("integer" | "int" | "int4", [], "") => Some(("integer".to_owned(), 23, -1, "int4")),
-        ("bigint" | "int8", [], "") => Some(("bigint".to_owned(), 20, -1, "int8")),
-        ("boolean" | "bool", [], "") => Some(("boolean".to_owned(), 16, -1, "bool")),
-        ("text", [], "") => Some(("text".to_owned(), 25, -1, "text")),
+        ("smallint" | "int2", [], "") => Some(("smallint".to_owned(), 21, -1)),
+        ("integer" | "int" | "int4", [], "") => Some(("integer".to_owned(), 23, -1)),
+        ("bigint" | "int8", [], "") => Some(("bigint".to_owned(), 20, -1)),
+        ("boolean" | "bool", [], "") => Some(("boolean".to_owned(), 16, -1)),
+        ("text", [], "") => Some(("text".to_owned(), 25, -1)),
         ("double precision" | "float8" | "float", [], "") | ("float", [25..=53], "") => {
-            Some(("double precision".to_owned(), 701, -1, "float8"))
+            Some(("double precision".to_owned(), 701, -1))
         }
-        ("real" | "float4", [], "") | ("float", [1..=24], "") => {
-            Some(("real".to_owned(), 700, -1, "float4"))
-        }
-        ("numeric" | "decimal" | "dec", [], "") => {
-            Some(("numeric".to_owned(), 1700, -1, "numeric"))
+        ("real" | "float4", [], "") | ("float", [1..=24], "") => Some(("real".to_owned(), 700, -1)),
+        ("numeric" | "decimal" | "dec", [], "") if tokens.len() == 1 => {
+            Some(("numeric".to_owned(), 1700, -1))
         }
         ("numeric" | "decimal" | "dec", [p @ 1..=1000], "") => {
-            Some((format!("numeric({p},0)"), 1700, (p << 16) + 4, "numeric"))
+            Some((format!("numeric({p},0)"), 1700, (p << 16) + 4))
         }
-        ("numeric" | "decimal" | "dec", [p @ 1..=1000, s @ 0..=1000], "") => Some((
-            format!("numeric({p},{s})"),
-            1700,
-            ((p << 16) | s) + 4,
-            "numeric",
-        )),
-        ("date", [], "") => Some(("date".to_owned(), 1082, -1, "date")),
+        ("numeric" | "decimal" | "dec", [p @ 1..=1000, s @ -1000..=1000], "") => {
+            // PostgreSQL packs the signed scale into the low 11 bits.
+            let packed = (p << 16) | (s & 0x7ff);
+            Some((format!("numeric({p},{s})"), 1700, packed + 4))
+        }
+        ("date", [], "") => Some(("date".to_owned(), 1082, -1)),
         ("timestamp", [], "" | "without time zone") | ("timestamp without time zone", [], "") => {
-            Some((
-                "timestamp without time zone".to_owned(),
-                1114,
-                -1,
-                "timestamp",
-            ))
+            Some(("timestamp without time zone".to_owned(), 1114, -1))
         }
-        ("timestamp", [p @ 0..=6], "" | "without time zone") => Some((
-            format!("timestamp({p}) without time zone"),
-            1114,
-            *p,
-            "timestamp",
-        )),
+        ("timestamp", [p @ 0..=6], "" | "without time zone") => {
+            Some((format!("timestamp({p}) without time zone"), 1114, *p))
+        }
         ("timestamp", [], "with time zone")
-        | ("timestamptz" | "timestamp with time zone", [], "") => Some((
-            "timestamp with time zone".to_owned(),
-            1184,
-            -1,
-            "timestamptz",
-        )),
-        ("uuid", [], "") => Some(("uuid".to_owned(), 2950, -1, "uuid")),
-        ("bytea", [], "") => Some(("bytea".to_owned(), 17, -1, "bytea")),
-        ("json", [], "") => Some(("json".to_owned(), 114, -1, "json")),
-        ("jsonb", [], "") => Some(("jsonb".to_owned(), 3802, -1, "jsonb")),
+        | ("timestamptz" | "timestamp with time zone", [], "") => {
+            Some(("timestamp with time zone".to_owned(), 1184, -1))
+        }
+        ("timestamp", [p @ 0..=6], "with time zone") | ("timestamptz", [p @ 0..=6], "") => {
+            Some((format!("timestamp({p}) with time zone"), 1184, *p))
+        }
+        ("uuid", [], "") => Some(("uuid".to_owned(), 2950, -1)),
+        ("bytea", [], "") => Some(("bytea".to_owned(), 17, -1)),
+        ("json", [], "") => Some(("json".to_owned(), 114, -1)),
+        ("jsonb", [], "") => Some(("jsonb".to_owned(), 3802, -1)),
         ("character varying" | "varchar" | "char varying", [], "") => {
-            Some(("character varying".to_owned(), 1043, -1, "varchar"))
+            Some(("character varying".to_owned(), 1043, -1))
         }
         ("character varying" | "varchar" | "char varying", [n @ 1..=MAX_LENGTH], "") => {
-            Some((format!("character varying({n})"), 1043, n + 4, "varchar"))
+            Some((format!("character varying({n})"), 1043, n + 4))
         }
-        ("character" | "char", [], "") => Some(("character(1)".to_owned(), 1042, 5, "bpchar")),
+        ("character" | "char", [], "") => Some(("character(1)".to_owned(), 1042, 5)),
         ("character" | "char" | "bpchar", [n @ 1..=MAX_LENGTH], "") => {
-            Some((format!("character({n})"), 1042, n + 4, "bpchar"))
+            Some((format!("character({n})"), 1042, n + 4))
         }
         _ => None,
     };
-    let postgres = |oid, typmod, namespace: &str, name: &str| ColumnType::Postgres {
+    let postgres = |oid, typmod, namespace: &str| ColumnType::Postgres {
         oid,
         typmod,
         namespace: namespace.to_owned(),
-        name: name.to_owned(),
-        typtype: "b".to_owned(),
+        enumeration: None,
     };
     match known {
-        Some((text, oid, typmod, name)) => {
-            (text, postgres(oid, typmod, "pg_catalog", name), serial)
-        }
+        Some((text, oid, typmod)) => (text, postgres(oid, typmod, "pg_catalog"), serial),
         // An enum, domain, array, extension or other type: no storage describes it.
         None => {
             let text = Cursor::spell(tokens, str::to_ascii_lowercase);
-            (text.clone(), postgres(0, -1, "", &text), false)
+            (text, postgres(0, -1, ""), false)
         }
     }
 }
@@ -562,15 +598,8 @@ fn mysql_type(
         (true, _) => " unsigned",
         _ => "",
     };
-    // (DATA_TYPE, what its parentheses hold, characters or bytes, precision, scale, fraction)
-    type Facts = (
-        &'static str,
-        String,
-        Option<i64>,
-        Option<i64>,
-        Option<i64>,
-        Option<i64>,
-    );
+    // (DATA_TYPE, what its parentheses hold, characters or bytes, precision, scale)
+    type Facts = (&'static str, String, Option<i64>, Option<i64>, Option<i64>);
     // A display width, as in `int(11)`, changes nothing that the column stores, and the catalog
     // keeps it for ZEROFILL.
     let width = match &mods[..] {
@@ -578,52 +607,47 @@ fn mysql_type(
         _ => String::new(),
     };
     let whole = |name, precision| -> Option<Facts> {
-        Some((name, width.clone(), None, Some(precision), Some(0), None))
+        Some((name, width.clone(), None, Some(precision), Some(0)))
     };
-    let sized = |name, size: i64| -> Option<Facts> {
-        Some((name, String::new(), Some(size), None, None, None))
-    };
-    let counted = |name, n: i64| -> Option<Facts> {
-        Some((name, format!("({n})"), Some(n), None, None, None))
-    };
+    let sized =
+        |name, size: i64| -> Option<Facts> { Some((name, String::new(), Some(size), None, None)) };
+    let counted =
+        |name, n: i64| -> Option<Facts> { Some((name, format!("({n})"), Some(n), None, None)) };
     let timed = |name, n: i64| -> Option<Facts> {
         let text = if n == 0 {
             String::new()
         } else {
             format!("({n})")
         };
-        Some((name, text, None, None, None, Some(n)))
+        Some((name, text, None, None, None))
     };
     let known = match (head.as_str(), &mods[..]) {
-        ("bool" | "boolean", []) => {
-            Some(("tinyint", "(1)".to_owned(), None, Some(3), Some(0), None))
-        }
+        ("bool" | "boolean", []) => Some(("tinyint", "(1)".to_owned(), None, Some(3), Some(0))),
         ("tinyint" | "int1", [1]) if !unsigned => {
-            Some(("tinyint", "(1)".to_owned(), None, Some(3), Some(0), None))
+            Some(("tinyint", "(1)".to_owned(), None, Some(3), Some(0)))
         }
         (_, [n, ..]) if *n < 0 => None,
-        ("tinyint" | "int1", [] | [_]) => whole("tinyint", 3),
-        ("smallint" | "int2", [] | [_]) => whole("smallint", 5),
-        ("mediumint" | "int3" | "middleint", [] | [_]) => whole("mediumint", 7),
-        ("int" | "integer" | "int4", [] | [_]) => whole("int", 10),
-        ("bigint" | "int8", [] | [_]) => whole("bigint", if unsigned { 20 } else { 19 }),
-        ("decimal" | "dec" | "numeric" | "fixed", [] | [_] | [_, _]) => {
+        ("tinyint" | "int1", [] | [..=255]) => whole("tinyint", 3),
+        ("smallint" | "int2", [] | [..=255]) => whole("smallint", 5),
+        ("mediumint" | "int3" | "middleint", [] | [..=255]) => whole("mediumint", 7),
+        ("int" | "integer" | "int4", [] | [..=255]) => whole("int", 10),
+        ("bigint" | "int8", [] | [..=255]) => whole("bigint", if unsigned { 20 } else { 19 }),
+        // MySQL keeps at most 30 places.
+        ("decimal" | "dec" | "numeric" | "fixed", [] | [_] | [_, ..=30]) => {
             let p = mods.first().copied().filter(|p| *p != 0).unwrap_or(10);
             let s = mods.get(1).copied().unwrap_or(0);
-            Some((
-                "decimal",
-                format!("({p},{s})"),
-                None,
-                Some(p),
-                Some(s),
-                None,
-            ))
+            Some(("decimal", format!("({p},{s})"), None, Some(p), Some(s)))
         }
         ("double" | "double precision" | "real" | "float8", []) if !unread => {
-            Some(("double", String::new(), None, Some(22), None, None))
+            Some(("double", String::new(), None, Some(22), None))
         }
-        ("float", [25..=53]) => Some(("double", String::new(), None, Some(22), None, None)),
-        ("float", [] | [_]) => Some(("float", String::new(), None, Some(12), None, None)),
+        ("double" | "double precision" | "real" | "float8", [p @ 1..=255, s @ ..=30])
+            if !unread && s <= p =>
+        {
+            Some(("double", format!("({p},{s})"), None, Some(*p), Some(*s)))
+        }
+        ("float", [25..=53]) => Some(("double", String::new(), None, Some(22), None)),
+        ("float", [] | [_]) => Some(("float", String::new(), None, Some(12), None)),
         ("varchar" | "character varying" | "char varying" | "varcharacter", [n]) => {
             counted("varchar", *n)
         }
@@ -631,13 +655,23 @@ fn mysql_type(
         ("char" | "character", [n]) => counted("char", *n),
         ("tinytext", []) => sized("tinytext", 255),
         ("text", []) => sized("text", 65_535),
+        // The smallest of the four that holds so many characters, of up to 4 bytes here.
+        ("text", [n @ ..=4_294_967_295]) if charset == Some("utf8mb4") => match n * 4 {
+            ..=255 => sized("tinytext", 255),
+            256..=65_535 => sized("text", 65_535),
+            65_536..=16_777_215 => sized("mediumtext", 16_777_215),
+            _ => sized("longtext", 4_294_967_295),
+        },
+        ("text", [n @ ..=4_294_967_295]) if charset.is_none() => {
+            Some(("text", format!("({n})"), None, None, None))
+        }
         ("mediumtext" | "long" | "long varchar", []) => sized("mediumtext", 16_777_215),
         ("longtext", []) => sized("longtext", 4_294_967_295),
         ("binary", []) => counted("binary", 1),
         ("binary", [n]) => counted("binary", *n),
         ("varbinary", [n]) => counted("varbinary", *n),
         ("tinyblob", []) => sized("tinyblob", 255),
-        ("blob", []) => sized("blob", 65_535),
+        ("blob", [] | [..=4_294_967_295]) => sized("blob", 65_535),
         ("mediumblob" | "long varbinary", []) => sized("mediumblob", 16_777_215),
         ("longblob", []) => sized("longblob", 4_294_967_295),
         ("datetime", []) => timed("datetime", 0),
@@ -646,23 +680,24 @@ fn mysql_type(
         ("timestamp", [n]) => timed("timestamp", *n),
         ("time", []) => timed("time", 0),
         ("time", [n]) => timed("time", *n),
-        ("date", []) => Some(("date", String::new(), None, None, None, None)),
-        ("json", []) => Some(("json", String::new(), None, None, None, None)),
+        ("date", []) => Some(("date", String::new(), None, None, None)),
+        ("year", [] | [4]) => Some(("year", String::new(), None, None, None)),
+        ("json", []) => Some(("json", String::new(), None, None, None)),
         _ => None,
     };
     let mysql = |data_type: &str, column_type: String, facts: Facts| ColumnType::Mysql {
         character_set: matches!(
             data_type,
-            "varchar" | "char" | "tinytext" | "text" | "mediumtext" | "longtext"
+            "varchar" | "char" | "tinytext" | "text" | "mediumtext" | "longtext" | "enum"
         )
         .then(|| charset.map(str::to_owned))
         .flatten(),
+        enum_comparison: pietto_emit::_project::project_mysql_enum::Comparison::Unproved,
         data_type: data_type.to_owned(),
         column_type,
         max_characters: facts.2,
         precision: facts.3,
         scale: facts.4,
-        datetime_precision: facts.5,
     };
     match known {
         Some(facts) => {
@@ -677,12 +712,19 @@ fn mysql_type(
         }
         None => {
             let mut text = Cursor::spell(tokens, str::to_ascii_lowercase);
-            let name = text.split(['(', ' ']).next().unwrap_or_default().to_owned();
             if unread {
                 text.push_str(" under a sql_mode that is not read");
             }
-            let none = ("", String::new(), None, None, None, None);
-            (text.clone(), mysql(&name, text, none))
+            let named = |name: &str| {
+                let none = ("", String::new(), None, None, None);
+                mysql(name, text.clone(), none)
+            };
+            let mut sql_type = named(text.split(['(', ' ']).next().unwrap_or_default());
+            // `int identity` is no `int`.
+            if !storages(&sql_type).is_empty() && enum_labels(&sql_type).is_none() {
+                sql_type = named(&text);
+            }
+            (text.clone(), sql_type)
         }
     }
 }
@@ -690,10 +732,20 @@ fn mysql_type(
 /// A DuckDB column type as `duckdb_columns()` reports it.
 fn duckdb_type(tokens: &[Token<'_>]) -> (String, ColumnType) {
     let (head, mods, tail) = type_parts(tokens);
-    let upper = head.to_ascii_uppercase();
+    // DuckDB folds a quoted type name too. A quoted phrase is still just one name.
+    let word = match tokens {
+        [Token::Name(name)] | [Token::Name(name), Token::Mark('('), ..]
+            if name.bytes().all(|b| b.is_ascii_alphanumeric()) =>
+        {
+            name.as_ref()
+        }
+        _ => head.as_str(),
+    };
+    let upper = word.to_ascii_uppercase();
     let (name, precision, scale) = match (upper.as_str(), &mods[..], tail.as_str()) {
         ("BIGINT" | "INT8" | "LONG" | "INT64", [], "") => ("BIGINT", Some(64), Some(0)),
         ("INTEGER" | "INT" | "INT4" | "SIGNED" | "INT32", [], "") => ("INTEGER", Some(32), Some(0)),
+        ("UUID", [], "") => ("UUID", None, None),
         ("BOOLEAN" | "BOOL" | "LOGICAL", [], "") => ("BOOLEAN", None, None),
         (
             "VARCHAR" | "TEXT" | "STRING" | "CHAR" | "BPCHAR" | "NVARCHAR",
@@ -704,6 +756,9 @@ fn duckdb_type(tokens: &[Token<'_>]) -> (String, ColumnType) {
         ("DATE", [], "") => ("DATE", None, None),
         ("TIMESTAMP" | "DATETIME" | "TIMESTAMP WITHOUT TIME ZONE", [] | [6], "") => {
             ("TIMESTAMP", None, None)
+        }
+        ("TIMESTAMPTZ" | "TIMESTAMP WITH TIME ZONE", [], "") => {
+            ("TIMESTAMP WITH TIME ZONE", None, None)
         }
         ("BLOB" | "BYTEA" | "BINARY" | "VARBINARY", [], "") => ("BLOB", None, None),
         ("JSON", [], "") => ("JSON", None, None),
@@ -780,11 +835,17 @@ struct Reader<'a> {
     path: Vec<String>,
     /// By the name as the target compares it.
     tables: BTreeMap<Name, Table>,
-    /// The temporary tables, views and indexes, whose names hide the others (`hidden`).
-    temporary: HashSet<Name>,
+    /// The labels of PostgreSQL's enum types, in the order in which the server sorts them.
+    enums: HashMap<Name, Vec<String>>,
+    /// The temporary tables, views and indexes, whose names hide the others (`hidden`), each index
+    /// with its table.
+    temporary: HashMap<Name, Option<Name>>,
     /// The table of each index that has a name in its schema: those of `CREATE INDEX` and
-    /// PostgreSQL's constraints.
+    /// PostgreSQL's constraints. One whose table is not known has itself.
     indexes: HashMap<Name, Name>,
+    /// The number from which PostgreSQL's search for a free index name goes on, by the name without
+    /// one, until a name is free again.
+    next: HashMap<Name, usize>,
     /// Each table's partitions and inheritance children, with the lines that make them so.
     children: HashMap<Name, BTreeMap<Name, usize>>,
     /// The columns of all tables.
@@ -832,8 +893,10 @@ pub fn read_dump(data: &[u8], dialect: &str) -> Result<Snapshot, DraftError> {
         dialect,
         path: first_path(dialect),
         tables: BTreeMap::new(),
-        temporary: HashSet::new(),
+        enums: HashMap::new(),
+        temporary: HashMap::new(),
         indexes: HashMap::new(),
+        next: HashMap::new(),
         children: HashMap::new(),
         columns: 0,
         attached: BTreeMap::new(),
@@ -878,15 +941,9 @@ pub fn read_dump(data: &[u8], dialect: &str) -> Result<Snapshot, DraftError> {
                 &format!("it creates more than {MAX_RELATIONS} relations or {MAX_COLUMNS} columns"),
             ));
         }
-        if reader.work > MAX_WORK {
-            return Err(refused(
-                statement.line,
-                &format!(
-                    "its DROP and RENAME statements and those that change a constraint pass over \
-                     more than {MAX_WORK} tables and keys"
-                ),
-            ));
-        }
+        reader
+            .worked()
+            .map_err(|what| refused(statement.line, &what))?;
     }
     if reader.tables.is_empty() {
         return Err(not_admitted(format!(
@@ -1052,6 +1109,17 @@ impl<'a> Reader<'a> {
         self.dialect == "sqlite"
     }
 
+    /// Refuse a text whose statements take too long.
+    fn worked(&self) -> Read<()> {
+        if self.work > MAX_WORK {
+            return Err(format!(
+                "its DROP and RENAME statements, those that change a constraint and the indexes \
+                 without a name pass over more than {MAX_WORK} tables, keys and names"
+            ));
+        }
+        Ok(())
+    }
+
     /// The name of a relation as written, in its schema or database.
     fn written(&self, c: &mut Cursor<'_, '_>) -> Read<Name> {
         let (namespace, name) = c.qualified()?;
@@ -1085,8 +1153,9 @@ impl<'a> Reader<'a> {
     }
 
     /// A temporary relation gets this name. What a later statement changes is its or, once it is
-    /// gone with its transaction or session, that of another table with the name.
-    fn hide(&mut self, hidden: Name) {
+    /// gone with its transaction or session, that of another table with the name. An index is `on`
+    /// a temporary table.
+    fn hide(&mut self, hidden: Name, on: Option<Name>) {
         self.work += self.tables.len() + self.indexes.len();
         let schema = hidden.0.strip_prefix('\0').filter(|_| self.mysql());
         let indexes = self.indexes.iter().filter(|_| schema.is_none());
@@ -1098,7 +1167,7 @@ impl<'a> Reader<'a> {
                 table.unstated.get_or_insert(shared(&table.name));
             }
         }
-        self.temporary.insert(hidden);
+        self.temporary.insert(hidden, on);
     }
 
     /// The key in `tables` of the relation whose name comes next.
@@ -1112,7 +1181,7 @@ impl<'a> Reader<'a> {
             && (namespace.as_ref()).is_some_and(|n| n.eq_ignore_ascii_case("main"));
         if alone || main || self.mysql() {
             let hidden = self.hidden(namespace, name);
-            if self.temporary.contains(&hidden) {
+            if self.temporary.contains_key(&hidden) {
                 *c = own;
                 return Ok(hidden);
             }
@@ -1125,6 +1194,88 @@ impl<'a> Reader<'a> {
     /// Whether the schema has a relation of this name. MySQL's indexes are none.
     fn taken(&self, name: &Name) -> bool {
         self.tables.contains_key(name) || (!self.mysql() && self.indexes.contains_key(name))
+    }
+
+    /// Whether the schema has a relation of this name, which `IF NOT EXISTS` asks, or `None` where
+    /// the text does not decide it: the server named the index, or its table is not followed, so
+    /// that the index may be gone.
+    fn has(&mut self, name: &Name) -> Option<bool> {
+        if self.tables.contains_key(name) {
+            return Some(true);
+        }
+        if !self.taken(name) {
+            return (!self.guessed(name)).then_some(false);
+        }
+        let on = self.indexes.get(name).and_then(|on| self.tables.get(on))?;
+        self.work += on.keys.len();
+        let made = on.keys.iter().any(|k| k.made && k.name == name.1);
+        (on.unstated.is_none() && !made).then_some(true)
+    }
+
+    /// Whether PostgreSQL may have given this name to an index that the text does not name: one
+    /// over an expression, or a partition's for one of its table's.
+    /// shortcut: a name of a renamed table, or one that is cut, is not found; keep the names that
+    /// the server may give when a text needs it.
+    fn guessed(&mut self, name: &Name) -> bool {
+        if !self.postgres() {
+            return false;
+        }
+        // The server reads no more of a name.
+        let whole = cut(&name.1, MOST).trim_end_matches(|c: char| c.is_ascii_digit());
+        for (at, _) in whole.match_indices('_') {
+            let own = &whole[..at];
+            let Some(table) = self.tables.get(&(name.0.clone(), own.to_owned())) else {
+                continue;
+            };
+            let may = |key: &Key| {
+                if !key.expression() {
+                    return named(own, &key.columns(), key.declared.word(), "") == whole;
+                }
+                // The columns before the expression, its own name, which is not read, and `idx`.
+                let mut first = joined(key.parts.iter().map_while(|(column, _)| column.as_ref()));
+                if !first.is_empty() {
+                    first.push('_');
+                }
+                let rest = whole[at + 1..].strip_suffix("_idx");
+                let rest = rest.and_then(|rest| rest.strip_prefix(&first));
+                rest.is_some_and(|rest| !rest.is_empty())
+            };
+            // Its own indexes over an expression, and all those of the partitioned tables above it.
+            let unnamed = |key: &&Key| key.made && key.expression();
+            let mut found = table.keys.iter().filter(unnamed).any(may);
+            let mut open = vec![table];
+            for _ in 0..MAX_ABOVE {
+                let Some(table) = open.pop() else { break };
+                self.work += table.keys.len();
+                let above = table
+                    .parents
+                    .iter()
+                    .filter_map(|name| self.tables.get(name));
+                for table in above.filter(|t| t.kind == RelationKind::PartitionedTable) {
+                    found |= table.keys.iter().any(may);
+                    open.push(table);
+                }
+            }
+            if found {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Make room for a table that gets this name, spelled `to`: one that is replaced goes, and one
+    /// that the text may not have made.
+    fn vacate(&mut self, name: &Name, to: &Name, replace: bool) -> Read<()> {
+        match self.tables.get(name) {
+            Some(old) if !(replace || old.doubtful) => {
+                Err(format!("{}.{} is created twice", to.0, to.1))
+            }
+            Some(_) => {
+                self.remove(name.clone());
+                Ok(())
+            }
+            None => Ok(()),
+        }
     }
 
     /// The table or index of a name without a schema: that of the first schema in the path that
@@ -1218,6 +1369,8 @@ impl<'a> Reader<'a> {
             self.alter_other(&mut c).unwrap_or(false)
         } else if self.postgres() && c.eat(&["ALTER", "SCHEMA"]) {
             self.alter_schema(&mut c)?
+        } else if self.postgres() && c.eat(&["ALTER", "TYPE"]) {
+            self.alter_enum(&mut c)
         } else if self.mysql() && (c.eat(&["RENAME", "TABLE"]) || c.eat(&["RENAME", "TABLES"])) {
             if statement.cut {
                 return Err("RENAME TABLE has too many tokens".to_owned());
@@ -1343,20 +1496,61 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
+    /// The enum type of a name, None for another type.
+    fn enum_named(&self, c: &mut Cursor<'_, '_>) -> Option<Name> {
+        let (schema, name) = c.qualified().ok()?;
+        let known = |name: &Name| self.enums.contains_key(name);
+        match schema {
+            Some(schema) => Some((schema, name)).filter(known),
+            None => (self.path.iter())
+                .map(|schema| (schema.clone(), name.clone()))
+                .find(known),
+        }
+    }
+
+    /// `CREATE TYPE name AS ENUM ('label', ...)`; None for a type of another kind.
+    fn create_enum(&mut self, c: &mut Cursor<'_, '_>) -> Option<()> {
+        let name = self.written(c).ok()?;
+        let list = c.eat(&["AS", "ENUM"]).then(|| c.group())??;
+        let labels = (list.items().iter_mut())
+            .map(|item| item.label().filter(|_| item.peek().is_none()))
+            .collect::<Option<_>>()?;
+        self.enums.insert(name, labels);
+        Some(())
+    }
+
+    /// `ALTER TYPE` of an enum. After a change that is not read no column has its labels.
+    fn alter_enum(&mut self, c: &mut Cursor<'_, '_>) -> bool {
+        let Some(name) = self.enum_named(c) else {
+            return false;
+        };
+        if c.eat(&["OWNER", "TO"]) {
+            return true;
+        }
+        let changed = (self.enums.remove(&name)).and_then(|labels| changed_labels(labels, c));
+        let read = changed.is_some();
+        self.enums.extend(changed.map(|labels| (name, labels)));
+        read
+    }
+
     /// Drop a relation with its partitions and inheritance children.
     fn remove(&mut self, name: Name) {
-        if self.temporary.remove(&name) {
+        if self.temporary.remove(&name).is_some() {
+            self.work += self.temporary.len();
+            // Its indexes go with it.
+            self.temporary.retain(|_, on| on.as_ref() != Some(&name));
             return;
         }
         let mut gone = vec![name];
         while let Some(name) = gone.pop() {
             if let Some(table) = self.tables.remove(&name) {
                 self.columns -= table.fields.len();
+                self.next.clear();
                 for parent in &table.parents {
                     self.leave(parent, &name);
                 }
-                for key in &table.keys {
-                    let index = self.fold(&(name.0.clone(), key.name.clone()));
+                for index in table.indexes() {
+                    let index = self.fold(&(name.0.clone(), index.clone()));
                     if self.indexes.get(&index) == Some(&name) {
                         self.indexes.remove(&index);
                     }
@@ -1397,16 +1591,26 @@ impl<'a> Reader<'a> {
             let _ = c.eat(&["IF", "EXISTS"]);
             for mut item in c.items() {
                 let name = self.relation(&mut item)?;
-                if !temporary || self.temporary.contains(&name) {
+                if !temporary || self.temporary.contains_key(&name) {
                     self.remove(name);
                 }
             }
             return Ok(true);
         }
+        if self.postgres() && c.eat(&["TYPE"]) {
+            let _ = c.eat(&["IF", "EXISTS"]);
+            for mut item in c.items() {
+                if let Some(name) = self.enum_named(&mut item) {
+                    self.enums.remove(&name);
+                }
+            }
+            return Ok(false);
+        }
         if c.eat(&["SCHEMA"]) || (!self.postgres() && c.eat(&["DATABASE"])) {
             let _ = c.eat(&["IF", "EXISTS"]);
             for mut item in c.items() {
                 let schema = item.name()?;
+                self.enums.retain(|name, _| name.0 != schema);
                 for name in self.within(schema) {
                     self.remove(name);
                 }
@@ -1425,10 +1629,14 @@ impl<'a> Reader<'a> {
                     Some(self.relation(&mut item)?)
                 } else {
                     let index = self.relation(&mut index)?;
-                    if self.temporary.remove(&index) {
+                    if self.temporary.remove(&index).is_some() {
                         continue;
                     }
-                    self.indexes.get(&index).cloned()
+                    let on = self.indexes.get(&index).filter(|on| **on != index).cloned();
+                    if on.is_none() {
+                        self.indexes.remove(&index);
+                    }
+                    on
                 };
                 let Some(on) = on else {
                     self.unknown_index(&name, None);
@@ -1462,6 +1670,7 @@ impl<'a> Reader<'a> {
                     // The names that are free now start at their first numbers again.
                     table.names.remove(&self.place(&key.name));
                     table.names.values_mut().for_each(|n| *n = 0);
+                    self.next.clear();
                     let index = self.fold(&(on.0.clone(), key.name.clone()));
                     self.indexes.remove(&index);
                     let (before, behind) = table.keys.split_at(*at);
@@ -1506,7 +1715,8 @@ impl<'a> Reader<'a> {
             self.work += table.work();
             let made = |k: &&Key| k.made && k.declared == Declared::Index;
             let mut keys = table.keys.iter().filter(made);
-            other |= full.starts_with(&format!("{}_", table.name.1))
+            let of = full.strip_prefix(&*table.name.1);
+            other |= of.is_some_and(|rest| rest.starts_with('_'))
                 && (keys.clone()).any(|k| k.parts.iter().any(|(column, _)| column.is_none()));
             // A name that is cut has less room before a longer number.
             if keys.any(|k| k.unique && (!whole || base(&k.name) == name)) {
@@ -1668,18 +1878,25 @@ impl<'a> Reader<'a> {
 
     /// Give a table, or on PostgreSQL an index, its new name; false when the text has neither.
     fn rename(&mut self, from: &Name, to: Name) -> Read<bool> {
-        if self.temporary.remove(from) {
+        if let Some(on) = self.temporary.remove(from) {
             let hidden = self.hidden(Some(to.0), to.1);
-            self.hide(hidden);
+            self.work += self.temporary.len();
+            for on in self.temporary.values_mut().flatten() {
+                if on == from {
+                    on.clone_from(&hidden);
+                }
+            }
+            self.hide(hidden, on);
             return Ok(true);
         }
         let name = self.fold(&to);
         if !self.tables.contains_key(from) {
             return Ok(self.postgres() && self.rename_index(from, name));
         }
-        if name != *from && self.tables.contains_key(&name) {
-            return Err(format!("{}.{} is created twice", to.0, to.1));
+        if name != *from {
+            self.vacate(&name, &to, false)?;
         }
+        self.next.clear();
         let Some(mut table) = self.tables.remove(from) else {
             return Ok(false);
         };
@@ -1701,16 +1918,16 @@ impl<'a> Reader<'a> {
                 children.insert(name.clone(), line);
             }
         }
-        for key in &table.keys {
-            let old = self.fold(&(from.0.clone(), key.name.clone()));
+        for index in table.indexes() {
+            let old = self.fold(&(from.0.clone(), index.clone()));
             let new = (name.0.clone(), old.1.clone());
             // Another table's index may have the name that this one was given.
             if self.indexes.get(&old) == Some(from) {
                 self.indexes.remove(&old);
                 self.indexes.insert(new.clone(), name.clone());
-            }
-            if new != old {
-                self.move_attached(&old, new);
+                if new != old {
+                    self.move_attached(&old, new);
+                }
             }
         }
         // DuckDB renames no table that another one references, and a foreign key of the table to
@@ -1740,7 +1957,7 @@ impl<'a> Reader<'a> {
             let new = format!("{}.{}", table.name.0, table.name.1);
             *why = why.replacen(&format!("{}.{}", old.0, old.1), &new, 1);
         }
-        if self.temporary.contains(&hidden) {
+        if self.temporary.contains_key(&hidden) {
             table.unstated.get_or_insert(shared(&table.name));
         }
         self.tables.insert(name, table);
@@ -1748,26 +1965,28 @@ impl<'a> Reader<'a> {
     }
 
     fn rename_index(&mut self, from: &Name, to: Name) -> bool {
+        self.next.clear();
         let Some(on) = self.indexes.remove(from) else {
+            self.indexes.insert(to.clone(), to);
             self.unknown_index(&from.1, None);
             return false;
         };
         let hidden = self.hidden(None, to.1.clone());
+        self.indexes.insert(to.clone(), on.clone());
         let Some(table) = self.tables.get_mut(&on) else {
             return false;
         };
         self.work += table.keys.len();
+        table.names.remove(&from.1);
+        table.names.entry(to.1.clone()).or_default();
         let Some(key) = table.keys.iter_mut().rfind(|k| k.name == from.1) else {
             return false;
         };
         key.name.clone_from(&to.1);
         let made = std::mem::take(&mut key.made);
-        table.names.remove(&from.1);
-        table.names.entry(to.1.clone()).or_default();
-        if self.temporary.contains(&hidden) {
+        if self.temporary.contains_key(&hidden) {
             table.unstated.get_or_insert(shared(&table.name));
         }
-        self.indexes.insert(to.clone(), on.clone());
         if made {
             self.unknown_index(&from.1, Some(&on));
         }
@@ -1807,6 +2026,7 @@ impl<'a> Reader<'a> {
         let (Ok(from), true, Ok(to)) = (c.name(), c.eat(&["RENAME", "TO"]), c.name()) else {
             return Ok(false);
         };
+        self.enums.retain(|name, _| name.0 != from);
         for name in self.within(from) {
             self.rename(&name, (to.clone(), name.1.clone()))?;
         }
@@ -1853,6 +2073,9 @@ impl<'a> Reader<'a> {
             // An index that is not read proves nothing, so the table is still drafted.
             return Ok(self.index(c, self.line).unwrap_or(false));
         } else {
+            if self.postgres() && c.eat(&["TYPE"]) {
+                return Ok(self.create_enum(c).is_some());
+            }
             // PostgreSQL's CREATE SCHEMA can hold the tables it creates.
             if self.postgres() && c.eat(&["SCHEMA"]) && c.has(&["CREATE"]) {
                 return Err("CREATE SCHEMA holds other statements".to_owned());
@@ -1868,22 +2091,18 @@ impl<'a> Reader<'a> {
         let hidden = self.hidden(namespace, own);
         // No session but the one that made it reads a temporary relation.
         if temporary {
-            self.hide(hidden);
+            self.hide(hidden, None);
             return Ok(false);
         }
         let written = self.written(c)?;
         let name = self.fold(&written);
         let label = format!("{}.{}", written.0, written.1);
         let view = matches!(kind, RelationKind::View | RelationKind::MaterializedView);
-        if exists && self.taken(&name) {
+        let found = if exists { self.has(&name) } else { Some(false) };
+        if found == Some(true) {
             return Ok(true);
         }
-        if self.tables.contains_key(&name) {
-            if !replace {
-                return Err(format!("{label} is created twice"));
-            }
-            self.remove(name.clone());
-        }
+        self.vacate(&name, &written, replace)?;
         // SQLite's own tables hold no data of the user's.
         if self.sqlite() && name.1.starts_with("sqlite_") {
             return Ok(true);
@@ -1901,6 +2120,7 @@ impl<'a> Reader<'a> {
             parents: Vec::new(),
             unstated: None,
             spread: 0,
+            doubtful: found.is_none(),
             strict: false,
             without_rowid: false,
             charset: (None, None),
@@ -1924,8 +2144,14 @@ impl<'a> Reader<'a> {
                 }
             }
         }
-        if self.temporary.contains(&hidden) {
+        if self.temporary.contains_key(&hidden) {
             table.unstated.get_or_insert(shared(&table.name));
+        }
+        if table.doubtful {
+            table.unstated.get_or_insert(format!(
+                "the CREATE TABLE IF NOT EXISTS of {label} makes no table where an index has the \
+                 name, which the text does not decide"
+            ));
         }
         for parent in &table.parents {
             self.join(parent, &name, self.line);
@@ -1945,8 +2171,14 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// A statement that is not read gives an index of the table `on` this name.
+    fn give(&mut self, on: &Name, table: &mut Table, index: String) {
+        table.names.entry(index.clone()).or_default();
+        self.indexes.insert((on.0.clone(), index), on.clone());
+    }
+
     /// What follows the name of a `CREATE TABLE`.
-    fn body(&self, table: &mut Table, c: &mut Cursor<'_, '_>) -> Read<()> {
+    fn body(&mut self, table: &mut Table, c: &mut Cursor<'_, '_>) -> Read<()> {
         let name = table.name.clone();
         let elsewhere = |from: &str| {
             Some(format!(
@@ -2025,7 +2257,7 @@ impl<'a> Reader<'a> {
 
     /// PostgreSQL makes one index for the equal keys of one `CREATE TABLE`: the primary key's,
     /// or the first one's. It has the first name that the text gives.
-    fn merge(&self, table: &mut Table) {
+    fn merge(&mut self, table: &mut Table) {
         let mut keys = std::mem::take(&mut table.keys);
         keys.sort_by_key(|k| k.declared != Declared::Primary);
         let (mut found, stated) = (HashMap::new(), keys.len());
@@ -2056,8 +2288,9 @@ impl<'a> Reader<'a> {
             for key in keys.iter().filter(|k| k.made) {
                 table.names.remove(&key.name);
             }
+            self.next.clear();
             for key in keys.iter_mut().filter(|k| k.made) {
-                key.name = self.index_name(table, key.declared, &key.parts, &key.include);
+                key.name = self.index_name(table, key);
                 table.names.entry(key.name.clone()).or_default();
             }
             table.keys = keys;
@@ -2085,7 +2318,7 @@ impl<'a> Reader<'a> {
 
     /// The table constraint that comes next, and on SQLite those that follow it without a comma;
     /// false when a column comes next.
-    fn constraint(&self, table: &mut Table, c: &mut Cursor<'_, '_>, only: usize) -> Read<bool> {
+    fn constraint(&mut self, table: &mut Table, c: &mut Cursor<'_, '_>, only: usize) -> Read<bool> {
         let mut found = false;
         while (!found || c.peek().is_some()) && self.one_constraint(table, c, only)? {
             Self::options(c);
@@ -2153,7 +2386,12 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn one_constraint(&self, table: &mut Table, c: &mut Cursor<'_, '_>, only: usize) -> Read<bool> {
+    fn one_constraint(
+        &mut self,
+        table: &mut Table,
+        c: &mut Cursor<'_, '_>,
+        only: usize,
+    ) -> Read<bool> {
         let mut symbol = None;
         while c.eat(&["CONSTRAINT"]) && !c.any(&["PRIMARY", "UNIQUE", "FOREIGN", "CHECK"]) {
             symbol = Some(c.name()?);
@@ -2316,86 +2554,42 @@ impl<'a> Reader<'a> {
         name
     }
 
-    /// PostgreSQL's name for a key or foreign key: the names of the table and of the columns,
-    /// the longer one cut first, so that the whole has 63 bytes, and what the key is.
-    fn made(table: &mut Table, columns: &[&str], what: &str) -> String {
-        fn cut(text: &str, most: usize) -> &str {
-            let mut end = most.min(text.len());
-            while !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            text.get(..end).unwrap_or_default()
-        }
-        let mut joined = String::new();
-        for column in columns {
-            if joined.len() > MOST {
-                break;
-            }
-            if !joined.is_empty() {
-                joined.push('_');
-            }
-            joined.push_str(column);
-        }
-        let own = table.name.1.clone();
-        Self::free(&mut table.names, 1, |n| {
-            let between = usize::from(!joined.is_empty());
-            let room = MOST.saturating_sub(what.len() + n.len() + 1 + between);
-            let (mut first, mut second) = (own.len(), joined.len());
-            while first + second > room {
-                if first > second {
-                    first -= 1;
-                } else {
-                    second -= 1;
-                }
-            }
-            let (first, second) = (cut(&own, first), cut(&joined, second));
-            let gap = if between > 0 { "_" } else { "" };
-            format!("{first}{gap}{second}_{what}{n}")
-        })
+    /// PostgreSQL's name for a foreign key.
+    fn made(table: &mut Table, columns: &[String]) -> String {
+        let (own, columns) = (table.name.1.clone(), columns.join("_"));
+        Self::free(&mut table.names, 1, |n| named(&own, &columns, "fkey", n))
     }
 
-    /// PostgreSQL's name for an index: it counts the columns of INCLUDE, and one that repeats
-    /// has a number. No other relation of the schema has the name.
-    fn index_name(
-        &self,
-        table: &mut Table,
-        declared: Declared,
-        parts: &[(Option<String>, bool)],
-        include: &[String],
-    ) -> String {
-        let mut found: Vec<String> = Vec::new();
-        let columns = parts.iter().filter_map(|(column, _)| column.as_ref());
-        // An index has 32 columns at most.
-        for column in columns.chain(include).take(32) {
-            let mut own = column.clone();
-            let mut n = 0;
-            while found.contains(&own) {
-                n += 1;
-                own = format!("{column}{n}");
-            }
-            found.push(own);
+    /// PostgreSQL's name for the last of the table's keys: no other relation of the schema has it.
+    /// That of an index over an expression is not read, so it has none.
+    fn index_name(&mut self, table: &Table, key: &Key) -> String {
+        if key.expression() {
+            return String::new();
         }
-        let mut found: Vec<&str> = found.iter().map(String::as_str).collect();
-        let what = match declared {
-            Declared::Primary => "pkey",
-            Declared::Unique => "key",
-            Declared::Index => "idx",
+        let columns = key.columns();
+        let make = |n: &str| named(&table.name.1, &columns, key.declared.word(), n);
+        let base = (table.name.0.clone(), make(""));
+        let (mut name, mut n) = (base.clone(), 0);
+        let taken = |reader: &Self, name: &Name| {
+            *name == table.name || table.names.contains_key(&name.1) || reader.taken(name)
         };
-        if declared == Declared::Primary {
-            found.clear();
+        // Each turn passes one of those names.
+        while self.work <= MAX_WORK && taken(self, &name) {
+            self.work += 1;
+            n = match n {
+                0 => self.next.get(&base).copied().unwrap_or(1),
+                n => n + 1,
+            };
+            name.1 = make(&n.to_string());
         }
-        loop {
-            let own = Self::made(table, &found, what);
-            if !self.taken(&(table.name.0.clone(), own.clone())) {
-                return own;
-            }
-            // Each turn passes one of those names.
-            table.names.entry(own).or_default();
+        if n > 0 {
+            self.next.insert(base, n + 1);
         }
+        name.1
     }
 
     fn key(
-        &self,
+        &mut self,
         table: &mut Table,
         symbol: Option<String>,
         declared: Declared,
@@ -2424,33 +2618,9 @@ impl<'a> Reader<'a> {
         {
             return Err(format!("two keys have the name {symbol}"));
         }
-        let made = symbol.is_none();
-        let own = match (self.dialect, declared) {
-            ("mysql", Declared::Primary) => "PRIMARY".to_owned(),
-            ("sqlite", _) => String::new(),
-            _ => match (symbol, declared) {
-                // `settle` names DuckDB's, which hold the table's last name.
-                _ if self.duckdb() => String::new(),
-                (Some(symbol), _) => symbol,
-                _ if self.mysql() => {
-                    let whole = parts.iter().all(|(column, _)| column.is_some());
-                    let first = (parts.first().filter(|_| whole))
-                        .and_then(|(column, _)| column.as_deref())
-                        .unwrap_or("functional_index");
-                    let base = self.place(first);
-                    let own = Self::free(&mut table.names, 2, |n| {
-                        let gap = if n.is_empty() { "" } else { "_" };
-                        format!("{base}{gap}{n}")
-                    });
-                    format!("{first}{}", own.strip_prefix(&base).unwrap_or_default())
-                }
-                _ => self.index_name(table, declared, &parts, &include),
-            },
-        };
-        table.names.entry(self.place(&own)).or_default();
-        table.keys.push(Key {
-            name: own,
-            made,
+        let mut key = Key {
+            name: String::new(),
+            made: symbol.is_none(),
             declared,
             unique: true,
             parts,
@@ -2461,7 +2631,31 @@ impl<'a> Reader<'a> {
             only,
             descending: false,
             line: self.line,
-        });
+        };
+        key.name = match (self.dialect, declared) {
+            ("mysql", Declared::Primary) => "PRIMARY".to_owned(),
+            ("sqlite", _) => String::new(),
+            _ => match (symbol, declared) {
+                // `settle` names DuckDB's, which hold the table's last name.
+                _ if self.duckdb() => String::new(),
+                (Some(symbol), _) => symbol,
+                _ if self.mysql() => {
+                    let whole = key.parts.iter().all(|(column, _)| column.is_some());
+                    let first = (key.parts.first().filter(|_| whole))
+                        .and_then(|(column, _)| column.as_deref())
+                        .unwrap_or("functional_index");
+                    let base = self.place(first);
+                    let own = Self::free(&mut table.names, 2, |n| {
+                        let gap = if n.is_empty() { "" } else { "_" };
+                        format!("{base}{gap}{n}")
+                    });
+                    format!("{first}{}", own.strip_prefix(&base).unwrap_or_default())
+                }
+                _ => self.index_name(table, &key),
+            },
+        };
+        table.names.entry(self.place(&key.name)).or_default();
+        table.keys.push(key);
         Ok(())
     }
 
@@ -2536,10 +2730,7 @@ impl<'a> Reader<'a> {
             _ if self.mysql() => {
                 Self::free(&mut table.foreign_names, 0, |n| format!("{name}_ibfk_{n}"))
             }
-            _ => {
-                let named: Vec<&str> = columns.iter().map(String::as_str).collect();
-                Self::made(table, &named, "fkey")
-            }
+            _ => Self::made(table, &columns),
         };
         let names = if self.mysql() {
             &mut table.foreign_names
@@ -2627,7 +2818,7 @@ impl<'a> Reader<'a> {
     }
 
     /// A column, whose type a partition does not state again.
-    fn column(&self, table: &mut Table, c: &mut Cursor<'_, '_>, typed: bool) -> Read<()> {
+    fn column(&mut self, table: &mut Table, c: &mut Cursor<'_, '_>, typed: bool) -> Read<()> {
         let name = c.name()?;
         if self.field(table, &name).is_some() || table.fields.len() >= MAX_MEMBERS {
             return Err(format!("the column {name} repeats or is one too many"));
@@ -2657,12 +2848,14 @@ impl<'a> Reader<'a> {
             collation: None,
             generated: false,
             invisible: false,
+            null: 0,
         };
-        let (mut own_charset, mut symbol, mut binary) = (None, None, false);
+        let (mut own_charset, mut symbol, mut binary, mut unset) = (None, None, false, false);
         let keys = table.keys.len();
         // MySQL makes one key of a word that a column repeats.
+        let mysql = self.mysql();
         let again = |table: &Table, declared| {
-            self.mysql() && table.keys[keys..].iter().any(|k| k.declared == declared)
+            mysql && table.keys[keys..].iter().any(|k| k.declared == declared)
         };
         while c.peek().is_some() {
             if c.eat(&["CONSTRAINT"]) {
@@ -2673,11 +2866,11 @@ impl<'a> Reader<'a> {
             if c.eat(&["NOT", "NULL"]) {
                 field.not_null = true;
                 field.no_inherit = c.eat(&["NO", "INHERIT"]);
-            } else if self.mysql() && c.eat(&["NULL"]) {
-                // The last word holds.
-                field.not_null = false;
-            } else if c.eat(&["NULL"])
-                || c.eat(&["NOT", "DEFERRABLE"])
+            } else if c.eat(&["NULL"]) {
+                field.null = self.line;
+                // On MySQL the last word holds.
+                field.not_null &= !mysql;
+            } else if c.eat(&["NOT", "DEFERRABLE"])
                 || c.eat(&["DEFERRABLE"])
                 || c.eat(&["INITIALLY", "DEFERRED"])
                 || c.eat(&["INITIALLY", "IMMEDIATE"])
@@ -2686,6 +2879,7 @@ impl<'a> Reader<'a> {
                 || c.eat(&["NO", "INHERIT"])
             {
             } else if c.eat(&["DEFAULT"]) {
+                unset = c.is("NULL");
                 // The first token is the value's, also when it is NULL.
                 c.skip();
                 while !self.ends(c) {
@@ -2723,6 +2917,13 @@ impl<'a> Reader<'a> {
                 if c.group().is_none() {
                     return Err(format!("the CHECK of the column {name} is not read"));
                 }
+            } else if self.duckdb() && c.eat(&["COLLATE"]) {
+                // It joins several by dots, as in `NOCASE.NOACCENT`.
+                let mut name = c.name()?;
+                while c.mark('.') {
+                    name = format!("{name}.{}", c.name()?);
+                }
+                field.collation = Some((String::new(), name));
             } else if c.eat(&["COLLATE"]) {
                 let (schema, collation) = c.qualified()?;
                 field.collation =
@@ -2790,8 +2991,29 @@ impl<'a> Reader<'a> {
         }
         match self.dialect {
             "postgres" => {
-                let (text, sql_type, serial) = postgres_type(spelled);
+                let (text, mut sql_type, serial) = postgres_type(spelled);
+                let mut named = c.of(spelled);
+                if let ColumnType::Postgres {
+                    oid: 0,
+                    enumeration,
+                    ..
+                } = &mut sql_type
+                    && let Some(name) = self.enum_named(&mut named)
+                    && named.peek().is_none()
+                {
+                    self.work += self.enums.get(&name).map_or(0, Vec::len);
+                    // `finish` reads the labels, which a later statement can change.
+                    *enumeration = Some(EnumType {
+                        schema: name.0,
+                        name: name.1,
+                        labels: Vec::new(),
+                    });
+                }
                 field.not_null |= serial;
+                let primary = (table.keys[keys..].iter()).any(|k| k.declared == Declared::Primary);
+                if field.null != 0 && (field.not_null || primary) {
+                    return Err(format!("the column {name} is NULL and NOT NULL"));
+                }
                 if field.collation.is_none()
                     && matches!(
                         sql_type,
@@ -2806,6 +3028,10 @@ impl<'a> Reader<'a> {
                 (field.text, field.sql_type) = (text, sql_type);
             }
             "mysql" => {
+                // As NULL itself, but for a DEFAULT behind it.
+                if unset {
+                    field.null = self.line;
+                }
                 let collation = field.collation.take().map(|c| c.1.to_ascii_lowercase());
                 let of =
                     |collation: &str| collation.split('_').next().unwrap_or_default().to_owned();
@@ -2879,10 +3105,10 @@ impl<'a> Reader<'a> {
         }
         let only = c.eat(&["ONLY"]);
         let name = self.relation(c)?;
-        if self.temporary.contains(&name) {
+        if self.temporary.contains_key(&name) {
             // The server finds it before another one with its name, too.
             if let Some(symbol) = symbol.filter(|_| !self.mysql()) {
-                self.hide(self.hidden(None, symbol));
+                self.hide(self.hidden(None, symbol), Some(name));
             }
             return Ok(false);
         }
@@ -2919,16 +3145,13 @@ impl<'a> Reader<'a> {
         }
         let own = symbol.as_ref().filter(|_| !self.mysql());
         if let Some(index) = own.map(|own| self.fold(&(name.0.clone(), own.clone())))
-            && self.taken(&index)
+            && (exists || self.taken(&index))
         {
-            // One that the server named has another name in truth, and one of a table that is not
-            // followed is gone, or the text would fail here.
-            let on = self.indexes.get(&index).and_then(|on| self.tables.get(on));
-            let free = on.is_some_and(|on| {
-                on.unstated.is_some() || on.keys.iter().any(|k| k.made && k.name == index.1)
-            });
-            if exists || !free {
-                return Ok(exists);
+            match self.has(&index) {
+                Some(true) => return Ok(exists),
+                None if exists => return Ok(false),
+                // No index has the name, or the text would fail here.
+                _ => {}
             }
         }
         let Some(mut table) = self.tables.remove(&name) else {
@@ -2946,10 +3169,12 @@ impl<'a> Reader<'a> {
             }
             let index = self.fold(&(name.0.clone(), key.name.clone()));
             let hidden = self.hidden(None, index.1.clone());
-            if !self.mysql() && self.temporary.contains(&hidden) {
+            if !self.mysql() && self.temporary.contains_key(&hidden) {
                 table.unstated.get_or_insert(shared(&table.name));
             }
-            self.indexes.insert(index, name.clone());
+            if !index.1.is_empty() {
+                self.indexes.insert(index, name.clone());
+            }
         }
         self.tables.insert(name, table);
         // The review names PostgreSQL's plain ones, of which the draft holds nothing.
@@ -3033,7 +3258,7 @@ impl<'a> Reader<'a> {
                 let symbol = own.name()?;
                 // `UNIQUE USING INDEX` is not read, but gives the index this name.
                 if self.postgres() && own.has(&["USING", "INDEX"]) {
-                    self.indexes.insert((name.0.clone(), symbol), name.clone());
+                    self.give(name, table, symbol);
                 }
             }
             let null = (own.eat(&["NOT", "NULL"]) && !own.has(&["NOT", "VALID"]))
@@ -3115,6 +3340,14 @@ impl<'a> Reader<'a> {
                 table.parents.retain(|one| *one != parent);
                 table.changed(line);
                 return Ok(Action::Idle);
+            }
+            if c.eat(&["RENAME", "CONSTRAINT"]) {
+                c.name()?;
+                if c.eat(&["TO"]) {
+                    let own = c.name()?;
+                    self.give(name, table, own);
+                }
+                return Ok(Action::Below);
             }
             if c.eat(&["ALTER", "CONSTRAINT"]) || c.is("VALIDATE") {
                 let validated = c.eat(&["VALIDATE", "CONSTRAINT"]);
@@ -3333,7 +3566,14 @@ impl<'a> Reader<'a> {
             if parent.kind != RelationKind::PartitionedTable {
                 continue;
             }
-            let keys = parent.keys.clone();
+            // A plain index is no key of a partition. Its name counts for that of a unique one, but
+            // only where the columns begin alike: a long name is cut.
+            let start = |key: &Key| key.columns().bytes().take(20).collect::<Vec<u8>>();
+            let known = |key: &&Key| key.declared == Declared::Index && !key.expression();
+            let unique = parent.keys.iter().filter(|k| k.unique);
+            let starts: HashSet<Vec<u8>> = unique.filter(known).map(start).collect();
+            let counts = |key: &&Key| key.unique || (known(key) && starts.contains(&start(key)));
+            let keys: Vec<Key> = parent.keys.iter().filter(counts).cloned().collect();
             let foreign = parent.foreign.clone();
             let children = self.children.get(&name).into_iter().flatten();
             let children: Vec<_> = children.map(|(name, line)| (name.clone(), *line)).collect();
@@ -3344,6 +3584,7 @@ impl<'a> Reader<'a> {
                 if let Some(mut table) = self.tables.remove(&child) {
                     let keys = keys.iter().filter(|k| k.only < from);
                     self.take(&mut table, keys, &foreign, &mut left)?;
+                    self.worked()?;
                     self.tables.insert(child.clone(), table);
                 }
                 open.push(child);
@@ -3354,7 +3595,7 @@ impl<'a> Reader<'a> {
 
     /// Add to a partition those of its table's `keys` and `foreign` keys that it has not.
     fn take<'k>(
-        &self,
+        &mut self,
         table: &mut Table,
         keys: impl Iterator<Item = &'k Key>,
         foreign: &[Foreign],
@@ -3412,8 +3653,7 @@ impl<'a> Reader<'a> {
         for key in foreign {
             let mut key = key.clone();
             if table.names.contains_key(&key.name) {
-                let named: Vec<&str> = key.columns.iter().map(String::as_str).collect();
-                key.name = Self::made(table, &named, "fkey");
+                key.name = Self::made(table, &key.columns);
             }
             table.names.entry(key.name.clone()).or_default();
             table.foreign.push(key);
@@ -3494,6 +3734,7 @@ impl<'a> Reader<'a> {
     /// the NOT NULL that the server gives them.
     fn settle(&mut self) -> Read<()> {
         let (postgres, sqlite, duckdb) = (self.postgres(), self.sqlite(), self.duckdb());
+        let mysql = self.mysql();
         let fold = |name: &str| {
             if postgres {
                 name.to_owned()
@@ -3563,12 +3804,17 @@ impl<'a> Reader<'a> {
                 }
             }
             if !sqlite || table.without_rowid || (table.strict && !alias(table)) {
-                let keyed: HashSet<&String> = table
-                    .keys
-                    .iter()
-                    .filter(|k| k.declared == Declared::Primary)
-                    .flat_map(plain)
-                    .collect();
+                let primary = table.keys.iter().find(|k| k.declared == Declared::Primary);
+                let keyed: HashSet<&String> = primary.into_iter().flat_map(plain).collect();
+                // MySQL makes a column NOT NULL for a later primary key alone.
+                let null = |f: &&Field| f.null >= primary.map_or(usize::MAX, |key| key.line);
+                let mut key = table.fields.iter().filter(|f| keyed.contains(&f.name));
+                if mysql && let Some(field) = key.find(null) {
+                    let (schema, table, column) = (&name.0, &name.1, &field.name);
+                    return Err(format!(
+                        "the column {column} of {schema}.{table} is NULL and in the primary key"
+                    ));
+                }
                 for field in &mut table.fields {
                     field.not_null |= keyed.contains(&field.name);
                 }
@@ -3607,6 +3853,7 @@ impl<'a> Reader<'a> {
         let values = stated.map(|(name, table)| match self.dialect {
             "postgres" => postgres_facts(
                 table,
+                &self.enums,
                 parents.contains(name),
                 foreign.contains(name),
                 &|key| covered.contains(&(name, key.name.as_str())),
@@ -3638,9 +3885,53 @@ impl<'a> Reader<'a> {
                  inheritance child or a partition that the dump leaves out, as pg_dump -t does",
             ));
         }
-        assemble(self.dialect, Vec::new(), values, unstated, review)
-            .map_err(|error| not_admitted(error.message()))
+        let mut snapshot = assemble(self.dialect, Vec::new(), values, unstated, review)
+            .map_err(|error| not_admitted(error.message()))?;
+        // The catalogs of the two do not give it, so a snapshot has no member for it.
+        if matches!(self.dialect, "duckdb" | "sqlite") {
+            for relation in &mut snapshot.relations {
+                let name = (relation.namespace.clone(), relation.name.clone());
+                let fields = self
+                    .tables
+                    .get(&self.fold(&name))
+                    .map_or(&[][..], |table| &table.fields);
+                for column in &mut relation.columns {
+                    let stated = fields.iter().find(|f| f.name == column.name);
+                    let stated = stated.and_then(|f| f.collation.as_ref());
+                    column.collation = stated.map(|(_, name)| name.clone());
+                }
+            }
+        }
+        Ok(snapshot)
     }
+}
+
+/// `labels` after the `ADD VALUE` or `RENAME VALUE` that `c` holds; None for any other change.
+fn changed_labels(mut labels: Vec<String>, c: &mut Cursor<'_, '_>) -> Option<Vec<String>> {
+    let place = |labels: &[String], label: String| labels.iter().position(|item| *item == label);
+    if c.eat(&["RENAME", "VALUE"]) {
+        let at = place(&labels, c.label()?)?;
+        let label = c.eat(&["TO"]).then(|| c.label())??;
+        *labels.get_mut(at)? = label;
+        return Some(labels);
+    }
+    if !c.eat(&["ADD", "VALUE"]) {
+        return None;
+    }
+    let exists = c.eat(&["IF", "NOT", "EXISTS"]);
+    let label = c.label()?;
+    if labels.contains(&label) {
+        return exists.then_some(labels);
+    }
+    let at = if c.eat(&["BEFORE"]) {
+        place(&labels, c.label()?)?
+    } else if c.eat(&["AFTER"]) {
+        place(&labels, c.label()?)? + 1
+    } else {
+        labels.len()
+    };
+    labels.insert(at, label);
+    Some(labels)
 }
 
 /// The schemas of a `search_path`; `"$user"` stands for none.
@@ -3670,6 +3961,48 @@ fn names(list: &Cursor<'_, '_>) -> Read<Vec<String>> {
             }
         })
         .collect()
+}
+
+/// The columns in PostgreSQL's name for an index: one that repeats has a number.
+fn joined<'k>(columns: impl Iterator<Item = &'k String>) -> String {
+    let mut found: Vec<String> = Vec::new();
+    // An index has 32 columns at most.
+    for column in columns.take(32) {
+        let mut own = column.clone();
+        let mut n = 0;
+        while found.contains(&own) {
+            n += 1;
+            own = format!("{column}{n}");
+        }
+        found.push(own);
+    }
+    found.join("_")
+}
+
+/// The first `most` bytes of a name, or one to three less where a character ends after them.
+fn cut(text: &str, most: usize) -> &str {
+    let mut end = most.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.get(..end).unwrap_or_default()
+}
+
+/// PostgreSQL's name for a key or foreign key: the names of the table `own` and of the columns, the
+/// longer one cut first, so that the whole has 63 bytes, what the key is and a number.
+fn named(own: &str, columns: &str, what: &str, n: &str) -> String {
+    let gap = if columns.is_empty() { "" } else { "_" };
+    let room = MOST.saturating_sub(what.len() + n.len() + 1 + gap.len());
+    let (mut first, mut second) = (own.len().min(MOST), columns.len().min(MOST));
+    while first + second > room {
+        if first > second {
+            first -= 1;
+        } else {
+            second -= 1;
+        }
+    }
+    let (first, second) = (cut(own, first), cut(columns, second));
+    format!("{first}{gap}{second}_{what}{n}")
 }
 
 /// Why the columns of a table that an `ALTER TABLE` changed are not stated.
@@ -3766,6 +4099,7 @@ fn plain(key: &Key) -> impl Iterator<Item = &String> {
 
 fn postgres_facts(
     table: &Table,
+    enums: &HashMap<Name, Vec<String>>,
     children: bool,
     foreign: bool,
     covered: &dyn Fn(&Key) -> bool,
@@ -3778,21 +4112,36 @@ fn postgres_facts(
             oid,
             typmod,
             namespace,
-            name,
-            typtype,
+            enumeration,
         } = &f.sql_type
         else {
             return Value::Null;
         };
+        let of = (enumeration.as_ref())
+            .and_then(|of| enums.get_key_value(&(of.schema.clone(), of.name.clone())));
         object([
             ("ordinal", int(i + 1)),
             ("name", string(&f.name)),
             ("type", string(&f.text)),
             ("type_oid", long(Some(*oid))),
             ("typmod", long(Some(*typmod))),
-            ("type_name", string(name)),
-            ("type_namespace", string(namespace)),
-            ("type_type", string(typtype)),
+            (
+                "type_name",
+                string(if *oid == 1700 {
+                    "numeric"
+                } else {
+                    of.map_or(&f.text, |(name, _)| &name.1)
+                }),
+            ),
+            (
+                "type_namespace",
+                string(of.map_or(namespace, |(name, _)| &name.0)),
+            ),
+            ("type_type", string(if of.is_some() { "e" } else { "b" })),
+            (
+                "enum_labels",
+                of.map_or(Value::Null, |(_, labels)| list(labels.iter())),
+            ),
             (
                 "collation",
                 text(f.collation.as_ref().map(|c| c.1.as_str())),
@@ -3800,6 +4149,15 @@ fn postgres_facts(
             (
                 "collation_namespace",
                 text(f.collation.as_ref().map(|c| c.0.as_str())),
+            ),
+            (
+                "collation_names",
+                // The database's default has no name here.
+                list(
+                    (f.collation.iter())
+                        .filter(|(schema, name)| schema == "pg_catalog" && name != "default")
+                        .map(|(_, name)| name),
+                ),
             ),
             ("not_null", Value::Bool(f.not_null)),
             ("not_null_valid", Value::Bool(f.not_null && f.valid)),
@@ -3813,10 +4171,14 @@ fn postgres_facts(
     for key in table.keys.iter().filter(|k| k.unique) {
         if key.declared == Declared::Index {
             let expressions = key.parts.iter().any(|(c, _)| c.is_none());
+            let name = match key.name.as_str() {
+                "" => "an index that the text does not name",
+                name => name,
+            };
             indexes.push((
-                &key.name,
+                name,
                 object([
-                    ("name", string(&key.name)),
+                    ("name", string(name)),
                     ("valid", Value::Bool(valid(key))),
                     ("partial", Value::Bool(key.partial)),
                     ("expressions", Value::Bool(expressions)),
@@ -3893,8 +4255,8 @@ fn mysql_facts(table: &Table) -> Value {
             max_characters,
             precision,
             scale,
-            datetime_precision,
             character_set,
+            ..
         } = &f.sql_type
         else {
             return Value::Null;
@@ -3907,7 +4269,7 @@ fn mysql_facts(table: &Table) -> Value {
             ("max_characters", long(*max_characters)),
             ("precision", long(*precision)),
             ("scale", long(*scale)),
-            ("datetime_precision", long(*datetime_precision)),
+            ("datetime_precision", Value::Null),
             ("character_set", text(character_set.as_deref())),
             (
                 "collation",
@@ -4211,10 +4573,73 @@ mod tests {
     }
 
     #[test]
+    fn a_column_of_duckdb_or_sqlite_names_its_collation() {
+        for (dialect, clause, named) in [
+            ("duckdb", "COLLATE nocase.\"DE\"", "nocase.DE"),
+            ("sqlite", "COLLATE nocase", "nocase"),
+        ] {
+            let table = |clause: &str| {
+                let text = format!("CREATE TABLE Part (a TEXT {clause} NOT NULL);");
+                read_dump(text.as_bytes(), dialect).unwrap()
+            };
+            let collation = |of: &[&str]| {
+                let inputs = of.iter().enumerate().map(|(position, c)| {
+                    let label = (*c).to_owned();
+                    (crate::draft::InputPath { label, position }, table(c))
+                });
+                let merged = crate::draft::merge(inputs.collect()).map_err(|e| e.kind)?;
+                Ok::<_, &str>(merged.unwrap().relations[0].columns[0].collation.clone())
+            };
+            assert_eq!(collation(&[""]), Ok(None));
+            for of in [&[clause][..], &[clause, ""], &["", clause]] {
+                assert_eq!(collation(of), Ok(Some(named.to_owned())), "{of:?}");
+            }
+            // The engines read a collation's name without regard to letter case.
+            let same = [clause, &clause.to_ascii_uppercase()];
+            assert_eq!(collation(&same), Ok(Some(named.to_owned())));
+            let two = [clause, "COLLATE rtrim"];
+            assert_eq!(collation(&two), Err("draft_input_mismatch"));
+        }
+    }
+
+    #[test]
     fn postgres_keeps_a_table_without_columns() {
         let dump = "CREATE TABLE none (\n);\nCREATE TABLE t (a int);";
         assert_eq!(read("postgres", dump).unwrap(), ["none()", "t(a integer)"]);
         assert!(read("duckdb", dump).is_err());
+    }
+
+    #[test]
+    fn postgres_numeric_scales_use_the_catalog_typmod() {
+        // The contract leaves the digits open, so only the column records the signed scale.
+        // extra.edge.nn in snapshot.postgres.json has typmod 329730.
+        for (written, canonical, typmod) in [
+            ("numeric(5,-2)", "numeric(5,-2)", 329_730),
+            ("DECIMAL(5, -1)", "numeric(5,-1)", 329_731),
+            ("dec(1,-1000)", "numeric(1,-1000)", 66_588),
+            (
+                "pg_catalog.numeric(1000,-1000)",
+                "numeric(1000,-1000)",
+                65_537_052,
+            ),
+            (r#""pg_catalog"."numeric"(5,-2)"#, "numeric(5,-2)", 329_730),
+            ("numeric(1000,1000)", "numeric(1000,1000)", 65_537_004),
+            ("numeric(5,2)", "numeric(5,2)", 327_686),
+            ("dec", "numeric", -1),
+        ] {
+            let (text, column) = named_type("postgres", written);
+            assert_eq!(text, canonical, "{written}");
+            assert_eq!(
+                column,
+                ColumnType::Postgres {
+                    oid: 1700,
+                    typmod,
+                    namespace: "pg_catalog".to_owned(),
+                    enumeration: None,
+                },
+                "{written}"
+            );
+        }
     }
 
     #[test]
@@ -4233,10 +4658,116 @@ mod tests {
         assert_eq!(
             read(
                 "mysql",
-                "USE d; CREATE TABLE t (a varchar(5), b TEXT CHARSET utf8mb4);"
+                "USE d; CREATE TABLE t (a varchar(5), b TEXT CHARSET utf8mb4, c TEXT(100));"
             )
             .unwrap(),
-            ["t(a varchar(5) without a stated character set, b text)"]
+            [
+                "t(a varchar(5) without a stated character set, b text, c text(100) without a \
+                 stated character set)"
+            ]
+        );
+    }
+
+    /// The words behind the parentheses, as pg_dump writes `timestamp(3) with time zone`, belong to
+    /// the type.
+    #[test]
+    fn a_dump_states_the_places_of_each_time() {
+        for (dialect, written, text, storage) in [
+            (
+                "postgres",
+                "timestamp without time zone",
+                "",
+                "pg_timestamp 6",
+            ),
+            (
+                "postgres",
+                "timestamp(3) without time zone",
+                "",
+                "pg_timestamp 3",
+            ),
+            (
+                "postgres",
+                "timestamp with time zone",
+                "",
+                "pg_timestamptz 6",
+            ),
+            (
+                "postgres",
+                "timestamp(6) with time zone",
+                "",
+                "pg_timestamptz 6",
+            ),
+            (
+                "postgres",
+                "timestamp(0) with time zone",
+                "",
+                "pg_timestamptz 0",
+            ),
+            (
+                "postgres",
+                "timestamptz(3)",
+                "timestamp(3) with time zone",
+                "pg_timestamptz 3",
+            ),
+            ("postgres", "timestamp(7) with time zone", "", ""),
+            ("postgres", "time(3) with time zone", "", ""),
+            ("mysql", "datetime", "", "my_datetime 0"),
+            ("mysql", "datetime(3)", "", "my_datetime 3"),
+            ("mysql", "timestamp", "", "my_timestamp 0"),
+            ("mysql", "timestamp(6)", "", "my_timestamp 6"),
+            ("mysql", "time(6)", "", ""),
+            (
+                "duckdb",
+                "TIMESTAMP WITH TIME ZONE",
+                "",
+                "arrow_timestamp_us_utc",
+            ),
+            (
+                "duckdb",
+                "timestamptz",
+                "TIMESTAMP WITH TIME ZONE",
+                "arrow_timestamp_us_utc",
+            ),
+        ] {
+            let (named, sql_type) = named_type(dialect, written);
+            assert_eq!(named, if text.is_empty() { written } else { text });
+            let found = storages(&sql_type).first().map(|(storage, _)| {
+                let places = storage
+                    .fractional_seconds
+                    .map(|places| format!(" {places}"));
+                format!("{}{}", storage.kind, places.unwrap_or_default())
+            });
+            assert_eq!(found.unwrap_or_default(), storage, "{dialect} {written}");
+        }
+    }
+
+    /// MySQL 5.7 writes the widths, and 8.4 takes them.
+    #[test]
+    fn a_width_changes_no_integer_and_no_year() {
+        for (written, storage) in [
+            ("tinyint(4)", "my_tinyint"),
+            ("int(10) unsigned", "my_uint"),
+            ("bigint(20) unsigned zerofill", "my_ubigint"),
+            ("year", "my_year"),
+            ("year(4)", "my_year"),
+            ("year(2)", ""),
+        ] {
+            let (_, sql_type) = named_type("mysql", written);
+            let found = storages(&sql_type).first().map(|(storage, _)| storage.kind);
+            assert_eq!(found.unwrap_or_default(), storage, "{written}");
+        }
+    }
+
+    /// Neither a NULL of an earlier statement nor a DEFAULT NULL before another DEFAULT keeps MySQL
+    /// from making a primary key of the column.
+    #[test]
+    fn a_primary_key_takes_a_column_that_said_null() {
+        let dump = "USE d; CREATE TABLE t (a int NULL, b int DEFAULT NULL); \
+                    ALTER TABLE t ADD PRIMARY KEY (a, b); \
+                    CREATE TABLE u (a int DEFAULT NULL DEFAULT 1 PRIMARY KEY);";
+        assert_eq!(
+            read("mysql", dump).unwrap(),
+            ["t(a int!, b int!) PRIMARY(a, b)", "u(a int!) PRIMARY(a)"]
         );
     }
 
@@ -4256,10 +4787,75 @@ mod tests {
             ),
             ("postgres", "CREATE TABLE t (a);", ""),
             ("duckdb", "CREATE TABLE t (a INTEGER,, b INTEGER);", ""),
+            (
+                "postgres",
+                "CREATE TABLE t (a int NOT NULL NULL);",
+                "a is NULL and NOT NULL",
+            ),
+            (
+                "postgres",
+                "CREATE TABLE t (a int NULL PRIMARY KEY);",
+                "a is NULL and NOT NULL",
+            ),
+            (
+                "postgres",
+                "CREATE TABLE t (a serial NULL);",
+                "a is NULL and NOT NULL",
+            ),
+            (
+                "mysql",
+                "USE d; CREATE TABLE t (a int NULL NOT NULL PRIMARY KEY);",
+                "a of d.t is NULL and in the primary key",
+            ),
+            (
+                "mysql",
+                "USE d; CREATE TABLE t (a int DEFAULT NULL, PRIMARY KEY (A));",
+                "a of d.t is NULL and in the primary key",
+            ),
+            (
+                "mysql",
+                "USE d; CREATE TABLE t (a int PRIMARY KEY); ALTER TABLE t MODIFY a int NULL;",
+                "a of d.t is NULL and in the primary key",
+            ),
         ] {
             let error = read(dialect, text).unwrap_err();
             assert!(error.contains(what), "{text}: {error}");
         }
+        // A type that MySQL does not know has none of its storages.
+        for text in [
+            "int identity",
+            "int(3,4)",
+            "decimal(65,31)",
+            "int(256)",
+            "double(0,0)",
+            "double(10,31)",
+            "double(5,6)",
+            "double(256,2)",
+            "blob(4294967296)",
+            "text(4294967296)",
+            "bigint asc",
+            "tinyint(1) desc",
+        ] {
+            let sql_type = named_type("mysql", text).1;
+            assert!(storages(&sql_type).is_empty(), "{text}");
+        }
+        for (text, kind) in [
+            ("double(255,30)", "my_double"),
+            ("blob(4294967295)", "my_blob"),
+            ("int(255)", "my_int"),
+        ] {
+            let sql_type = named_type("mysql", text).1;
+            assert_eq!(storages(&sql_type)[0].0.kind, kind, "{text}");
+        }
+        let read = read(
+            "mysql",
+            "USE d; CREATE TABLE t (a TEXT(63), b TEXT(64), c TEXT(16384), d TEXT(4194304)) \
+             CHARSET utf8mb4;",
+        );
+        assert_eq!(
+            read.unwrap(),
+            ["t(a tinytext, b text, c mediumtext, d longtext)"]
+        );
     }
 
     #[test]
@@ -4743,8 +5339,16 @@ mod tests {
             let table = format!("USE d; CREATE TABLE t ({});", fields.join(", "));
             table + &format!("ALTER TABLE t MODIFY {name}{:04} int;", columns / 2).repeat(20_000)
         };
+        // The server cuts the long names to one, so that it numbers the indexes.
+        let unnamed = |table: &str| {
+            let one = |n| {
+                format!("CREATE TABLE {table}{n:05} (a int); CREATE INDEX ON {table}{n:05} (a);")
+            };
+            (0..4_000).map(one).collect::<String>()
+        };
         for (dialect, dumps) in [
             ("postgres", [attached(48, 100), attached(2400, 2)]),
+            ("postgres", [unnamed("t"), unnamed(&"t".repeat(57))]),
             ("mysql", [modified(8), modified(4096)]),
         ] {
             let mut least = [Duration::MAX; 2];
@@ -5445,9 +6049,149 @@ mod tests {
         );
         let found = read("postgres", &text).unwrap();
         assert_eq!(found, ["a()", "b(u bigint, v bigint) i(v)"]);
+        // The table's own name counts too.
+        let own = format!("{}_u_key", "x".repeat(57));
+        let found = read(
+            "postgres",
+            &format!("CREATE TABLE {own} (u bigint UNIQUE);"),
+        )
+        .unwrap();
+        let key = format!("{}_u_key1", "x".repeat(56));
+        assert_eq!(found, [format!("{own}(u bigint) {key}(u)")]);
         let text = "CREATE TABLE a (u INT); CREATE TABLE b (u INT); CREATE INDEX i ON a (u);
             CREATE UNIQUE INDEX IF NOT EXISTS I ON b (u);";
         assert_eq!(read("sqlite", text).unwrap(), ["a(u INT)", "b(u INT)"]);
+    }
+
+    /// `IF NOT EXISTS` makes a table or index where the text says that no other has the name. Where
+    /// it does not decide that, the table has no columns, and the index is listed and is no key.
+    #[test]
+    fn if_not_exists_finds_the_names_that_the_text_decides() {
+        const TABLES: &str =
+            "CREATE TABLE a (u bigint, v bigint); CREATE TABLE b (u bigint, v bigint);";
+        const MADE: &str = "CREATE TABLE a (u bigint UNIQUE);
+            CREATE TABLE IF NOT EXISTS a_u_key (id bigint PRIMARY KEY);";
+        let both = |a: &str, b: &str| {
+            let one = |name, keys| format!("{name}(u bigint, v bigint){keys}");
+            vec![one("a", a), one("b", b)]
+        };
+        let whole = |found: &[&str]| found.iter().map(|r| (*r).to_owned()).collect::<Vec<_>>();
+        let long = "x".repeat(60);
+        for (text, found, listed) in [
+            // The constraint or the column took its index along, but the change is not read.
+            (
+                "CREATE TABLE a (u bigint, v bigint); ALTER TABLE a ADD CONSTRAINT a_b UNIQUE (v);
+                ALTER TABLE a DROP CONSTRAINT a_b; CREATE TABLE IF NOT EXISTS a_b (id bigint);"
+                    .to_owned(),
+                whole(&["a()", "a_b()"]),
+                0,
+            ),
+            (
+                format!("{TABLES} CREATE UNIQUE INDEX i ON a (v); ALTER TABLE a DROP COLUMN v;
+                    CREATE UNIQUE INDEX IF NOT EXISTS i ON b (v);"),
+                whole(&["a()", "b(u bigint, v bigint)"]),
+                1,
+            ),
+            // The server named the index, perhaps with a number.
+            (MADE.to_owned(), whole(&["a(u bigint) a_u_key(u)", "a_u_key()"]), 0),
+            (
+                format!("{MADE} DROP TABLE a; CREATE TABLE a_u_key (id bigint PRIMARY KEY);"),
+                whole(&["a_u_key(id bigint!) a_u_key_pkey(id)"]),
+                0,
+            ),
+            (
+                format!("{MADE} DROP TABLE a; CREATE TABLE c (id bigint); ALTER TABLE c RENAME TO a_u_key;"),
+                whole(&["a_u_key(id bigint)"]),
+                0,
+            ),
+            // No other index counts the name of one over an expression, which is not read.
+            (
+                format!("{TABLES} CREATE INDEX ON a (u, abs(v)); CREATE UNIQUE INDEX ON a (u);"),
+                both(" a_u_idx(u)", ""),
+                1,
+            ),
+            (
+                format!("{TABLES} CREATE INDEX ON a (u, abs(v));
+                    CREATE UNIQUE INDEX IF NOT EXISTS a_u_idx ON a (u);"),
+                both(" a_u_idx(u)", ""),
+                1,
+            ),
+            (
+                format!("{TABLES} CREATE INDEX ON a (u, abs(v));
+                    CREATE TABLE IF NOT EXISTS a_u_idx (id bigint);"),
+                whole(&["a(u bigint, v bigint)", "a_u_idx(id bigint)", "b(u bigint, v bigint)"]),
+                1,
+            ),
+            (
+                format!("{TABLES} CREATE INDEX ON a (u, abs(v));
+                    CREATE UNIQUE INDEX IF NOT EXISTS a_u_abs_idx ON b (v);"),
+                both("", ""),
+                2,
+            ),
+            (
+                format!("{TABLES} CREATE INDEX ON a (abs(v)); ALTER INDEX a_abs_idx RENAME TO i;
+                    CREATE UNIQUE INDEX IF NOT EXISTS i ON b (v);"),
+                both("", ""),
+                2,
+            ),
+            // The index of a partition for its table's, and a constraint's new name.
+            (
+                "CREATE TABLE a (u bigint, v bigint) PARTITION BY RANGE (u); CREATE TABLE b (u bigint, v bigint);
+                CREATE TABLE c PARTITION OF a DEFAULT; CREATE INDEX ON a (u);
+                CREATE UNIQUE INDEX IF NOT EXISTS c_u_idx ON b (u);
+                CREATE UNIQUE INDEX IF NOT EXISTS c_v_idx ON b (v);"
+                    .to_owned(),
+                [both("", " c_v_idx(v)"), whole(&["c()"])].concat(),
+                2,
+            ),
+            // The server reads 63 bytes of a name.
+            (
+                format!("CREATE TABLE a (u bigint, {long} bigint) PARTITION BY RANGE (u); CREATE TABLE b (v bigint);
+                CREATE TABLE c PARTITION OF a DEFAULT; CREATE INDEX ON a ({long});
+                CREATE UNIQUE INDEX IF NOT EXISTS c_{}_idx_and_more ON b (v);", &long[..57]),
+                whole(&[&format!("a(u bigint, {long} bigint)"), "b(v bigint)", "c()"]),
+                2,
+            ),
+            (
+                format!("{TABLES} ALTER TABLE a ADD CONSTRAINT k UNIQUE (u);
+                    ALTER TABLE a RENAME CONSTRAINT k TO m; CREATE UNIQUE INDEX IF NOT EXISTS m ON b (v);"),
+                whole(&["a()", "b(u bigint, v bigint)"]),
+                1,
+            ),
+            // A name that was passed over once is free again.
+            (
+                format!("{TABLES} CREATE UNIQUE INDEX a_u_idx ON b (v); CREATE INDEX ON a (u);
+                    DROP INDEX a_u_idx; CREATE UNIQUE INDEX ON a (u);"),
+                both(" a_u_idx(u)", ""),
+                1,
+            ),
+        ] {
+            assert_eq!(read("postgres", &text).unwrap(), found, "{text}");
+            let review = read_dump(text.as_bytes(), "postgres").unwrap().review;
+            let count = |item: &Item| {
+                let note = item.note.strip_prefix("CREATE INDEX: ")?;
+                note.split(' ').next()?.parse::<usize>().ok()
+            };
+            let count = review.iter().find_map(count).unwrap_or(0);
+            assert_eq!(count, listed, "{text}");
+        }
+    }
+
+    /// The plain indexes of a partitioned table are no keys that its partitions take, but the
+    /// server names them too.
+    #[test]
+    fn a_partition_takes_no_plain_index() {
+        let mut text = "CREATE TABLE p (a bigint, b bigint) PARTITION BY RANGE (a);
+            CREATE UNIQUE INDEX ON p (a);"
+            .to_owned();
+        text.extend((0..12).map(|n| format!("CREATE INDEX i{n} ON p (a, b);")));
+        text.extend((0..9_000).map(|n| {
+            format!(
+                "CREATE TABLE c{n} PARTITION OF p FOR VALUES FROM ({n}) TO ({});",
+                n + 1
+            )
+        }));
+        assert_eq!(read("postgres", &text).unwrap().len(), 9_001);
     }
 
     /// PostgreSQL's `SELECT ... INTO` makes a table, whose columns the text does not state.
@@ -5521,12 +6265,35 @@ mod tests {
         }
     }
 
-    /// The name of a temporary index that is dropped is free for others.
+    /// The name of a temporary index that is dropped, or whose table is, is free for others.
     #[test]
     fn a_dropped_temporary_index_hides_none() {
-        let text = "CREATE TABLE p (a bigint); CREATE TEMP TABLE x (a bigint);
-            CREATE UNIQUE INDEX i ON x (a); DROP INDEX i; CREATE UNIQUE INDEX i ON p (a);";
-        assert_eq!(read("postgres", text).unwrap(), ["p(a bigint) i(a)"]);
+        for (drop, found) in [
+            ("DROP INDEX i;", "p(a bigint) i(a)"),
+            ("DROP TABLE x;", "p(a bigint) i(a)"),
+            (
+                "ALTER TABLE x RENAME TO y; DROP TABLE y;",
+                "p(a bigint) i(a)",
+            ),
+            (
+                "ALTER INDEX i RENAME TO j; ALTER INDEX j RENAME TO i; DROP TABLE x;",
+                "p(a bigint) i(a)",
+            ),
+            ("CREATE TEMP TABLE y (a bigint); DROP TABLE y;", "p()"),
+            (
+                "DROP INDEX i; CREATE TEMP TABLE y (a bigint); CREATE INDEX i ON y (a); DROP TABLE x;",
+                "p()",
+            ),
+        ] {
+            let text = format!(
+                "CREATE TABLE p (a bigint); CREATE TEMP TABLE x (a bigint);
+                CREATE UNIQUE INDEX i ON x (a); {drop} CREATE UNIQUE INDEX i ON p (a);"
+            );
+            assert_eq!(read("postgres", &text).unwrap(), [found], "{drop}");
+        }
+        let text = "CREATE TABLE p (a INT); CREATE TEMP TABLE x (a INT); CREATE INDEX i ON x (a);
+            DROP TABLE x; CREATE UNIQUE INDEX i ON p (a);";
+        assert_eq!(read("sqlite", text).unwrap(), ["p(a INT) i(a)"]);
     }
 
     /// A temporary table is found before another one with its name.

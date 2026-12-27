@@ -84,6 +84,7 @@ fn slot_values(description: &Description) -> Vec<PyValue> {
                     ScalarValue::Bool(b) => PyValue::Bool(*b),
                     ScalarValue::Int(i) => PyValue::Int(pyvalue::PyInt::from(*i)),
                     ScalarValue::Float(f) => PyValue::Float(*f),
+                    ScalarValue::Decimal(_) => unreachable!("no slot holds a Decimal"),
                     ScalarValue::Str(s) => PyValue::Str(PyStr::from(s.as_str())),
                 },
                 other => panic!("slot literal value {other:?}"),
@@ -105,7 +106,8 @@ enum Cell {
 
 fn cell(line: &Json) -> Cell {
     let raw = text(get(line, "payload").expect("payload"));
-    let (description, _) = decode(raw.as_bytes()).expect("golden payload decodes");
+    let (description, _) =
+        decode(crate::recorded_orders::placed(&raw).as_bytes()).expect("golden payload decodes");
     let values = slot_values(&description);
     let root = CompiledProjectInput::new(Arc::new(description), Arc::new(Accepted)).expect("root");
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -331,7 +333,8 @@ fn a_compiled_inspection_refuses_a_project_plan_scope() {
         .find(|line| text(get(line, "outcome").expect("outcome")) == "ok")
         .expect("an accepted payload");
     let raw = text(get(&line, "payload").expect("payload"));
-    let (description, _) = decode(raw.as_bytes()).expect("golden payload decodes");
+    let (description, _) =
+        decode(crate::recorded_orders::placed(&raw).as_bytes()).expect("golden payload decodes");
     let values = slot_values(&description);
     let root = CompiledProjectInput::new(Arc::new(description), Arc::new(Accepted)).expect("root");
     let (artifact, _) = emit_compiled(&root, &values, None, &pietto_compiled::ports::NoExec)

@@ -1,0 +1,18 @@
+from "binding.pietto" import source supplier, source lineitem, source orders, source customer, source nation
+
+query t07:
+    from lineitem
+    inner join supplier on l_suppkey == s_suppkey
+    inner join orders on l_orderkey == o_orderkey
+    inner join customer on o_custkey == c_custkey
+    let n1 = nation
+    inner join n1 on s_nationkey == n1.n_nationkey
+    let n2 = nation
+    inner join n2 on c_nationkey == n2.n_nationkey
+    let l_year = year(l_shipdate)
+    where:
+        (n1.n_name == "FRANCE" and n2.n_name == "GERMANY") or (n1.n_name == "GERMANY" and n2.n_name == "FRANCE")
+        "1995-01-01" <= l_shipdate <= "1996-12-31"
+    group by n1.n_name, n2.n_name, l_year
+    select supp_nation = n1.n_name, cust_nation = n2.n_name, l_year, revenue = sum(l_extendedprice * (1 - l_discount))
+    order by supp_nation, cust_nation, l_year

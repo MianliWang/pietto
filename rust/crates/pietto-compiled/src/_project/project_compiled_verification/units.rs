@@ -25,10 +25,12 @@ use pietto_project_base::_project::project_compiled_schema::collection_source;
 use pietto_project_base::_project::project_compiled_schema::{
     Address, COLLECT_OPERATOR, MAX_RECORDS, Record, SchemaError, Value,
 };
-use pietto_project_core::_project::project_completed_semantics::CompiledScalarFact;
+use pietto_project_core::_project::project_completed_semantics::{
+    CompiledScalarFact, is_described,
+};
 use pietto_project_core::_project::project_values::ProjectValuesLiteral;
-use pietto_project_core::ports::PyValue;
 use pietto_project_core::ports::WindowStatic;
+use pietto_project_core::ports::{DecimalValue, PyValue};
 
 use super::emission::{
     EmissionContext, addr, get, names_are, port_is, real_is, ref_is, row_label, str_is,
@@ -329,8 +331,6 @@ pub fn verify_compiled_result_unit(
             "RESULT_ORDER",
         )?;
         for (position, (item, described)) in order.items.iter().zip(ordering.iter()).enumerate() {
-            let integer_key =
-                pietto_emit::_project::project_sql_emission_results::compiled_order_key(described)?;
             let described = items(described)?;
             let read = cx.rec(get(&described, 0)?)?;
             let port = cx.port(addr(read.get("port")?)?)?;
@@ -347,9 +347,9 @@ pub fn verify_compiled_result_unit(
                     && port_is(&item.port, port)
                     && ref_is(&item.read.terminal, &port.r#ref)
                     && item.read.name == column_name(i)?
-                    && item.integer_key == integer_key
+                    && described.len() == 3
                     && str_is(get(&described, 1)?, &item.direction)
-                    && item.nulls.is_none(),
+                    && str_is(get(&described, 2)?, item.nulls.value()),
                 "RESULT_ORDER_ITEM",
             )?;
         }
@@ -497,8 +497,7 @@ impl WindowCheck<'_> {
                 item.position == i as i64
                     && window_subject_is(&item.binding, cx.rv(a)?)
                     && str_is(direction, &item.direction)
-                    && item.nulls.is_none()
-                    && nulls.is_none()
+                    && str_is(nulls, item.nulls.value())
                     && windowing::order_key_admitted(realization, family),
                 "WINDOW_ORDER_ITEM",
             )?;
@@ -562,7 +561,7 @@ impl WindowCheck<'_> {
                     && actual_frame.end == bounds[1]
                     && exclusion_ok
                     && windowing::frame_problem(Some(actual_frame), family).is_none()
-                    && windowing::offset_range_problem(Some(actual_frame), &actual.orders)
+                    && windowing::offset_range_problem(Some(actual_frame), &actual.orders, family)
                         .is_none()
                     && windowing::range_arithmetic_problem(
                         Some(actual_frame),
@@ -656,8 +655,7 @@ pub fn verify_compiled_window_stage(
         .collect();
     need(
         stage.columns.len() == expected_columns.len()
-            && (stage.columns.iter().zip(&expected_columns)).all(|(a, b)| Arc::ptr_eq(a, b))
-            && windowing::resource_problem(family, stage.columns.len() as i64).is_none(),
+            && (stage.columns.iter().zip(&expected_columns)).all(|(a, b)| Arc::ptr_eq(a, b)),
         "WINDOW_COLUMN_INVENTORY",
     )?;
     let outputs = items(record.get("outputs")?)?;
@@ -798,11 +796,11 @@ pub fn verify_compiled_window_stage(
                 family, function, argument,
             ) {
             Some("SIGNED".to_owned())
-        } else if function == "sum" && family == "postgres" {
+        } else if function == "sum" {
             // The independently reconstructed output fixes the Decimal
             // precision and scale. Float sums do not have a result cast.
             match expected.tag.as_str() {
-                "Int" => Some("pg_catalog.int8".to_owned()),
+                "Int" | "Duration" if family == "postgres" => Some("pg_catalog.int8".to_owned()),
                 "Decimal" => {
                     let number = |key: &str| {
                         expected
@@ -811,11 +809,12 @@ pub fn verify_compiled_window_stage(
                             .and_then(pietto_emit::_project::project_sql_emission_rows::int_of)
                             .ok_or(SchemaError::Python("ValueError"))
                     };
-                    Some(format!(
-                        "pg_catalog.numeric({}, {})",
-                        number("precision")?,
-                        number("scale")?
-                    ))
+                    let (precision, scale) = (number("precision")?, number("scale")?);
+                    Some(if family == "postgres" {
+                        format!("pg_catalog.numeric({precision}, {scale})")
+                    } else {
+                        format!("DECIMAL({precision},{scale})")
+                    })
                 }
                 _ => None,
             }
@@ -1272,10 +1271,12 @@ pub fn verify_compiled_values_unit(
             ("postgres", "Bool") => Some("pg_bool"),
             ("postgres", "Int") => Some("pg_int8"),
             ("postgres", "Float") => Some("pg_float8"),
+            ("postgres", "Decimal") => Some("pg_numeric"),
             ("postgres", "Text") => Some("pg_text"),
             ("mysql", "Bool") => Some("my_signed_bool"),
             ("mysql", "Int") => Some("my_signed_int"),
             ("mysql", "Float") => Some("my_double"),
+            ("mysql", "Decimal") => Some("my_decimal"),
             ("mysql", "Text") => Some("my_utf8mb4_text"),
             _ => None,
         };
@@ -1299,6 +1300,7 @@ fn scalar_py(
         S::Bool(b) => PyValue::Bool(*b),
         S::Int(i) => PyValue::Int(pyvalue::PyInt::from(*i)),
         S::Float(f) => PyValue::Float(*f),
+        S::Decimal(d) => PyValue::Decimal(DecimalValue::Finite(d.clone())),
         S::Str(s) => PyValue::Str(pyvalue::PyStr::from(s.as_str())),
     }
 }
@@ -1308,6 +1310,7 @@ fn literal_py(value: &ProjectValuesLiteral) -> PyValue {
         ProjectValuesLiteral::Bool(b) => PyValue::Bool(*b),
         ProjectValuesLiteral::Int(i) => PyValue::Int(i.clone()),
         ProjectValuesLiteral::Float(f) => PyValue::Float(*f),
+        ProjectValuesLiteral::Decimal(d) => PyValue::Decimal(DecimalValue::Finite(d.clone())),
         ProjectValuesLiteral::Str(s) => PyValue::Str(pyvalue::PyStr::from(s.as_str())),
         ProjectValuesLiteral::None => PyValue::None,
     }
@@ -2057,10 +2060,7 @@ fn verify_compiled_unnest_join_unit(
                 )
                 && output_record.get("source")? == field
                 && *output_record.get("logical")? == build::realized_strict(realization()?)
-                && str_is(
-                    field_record.get("physical")?,
-                    &build::physical(realization()?)?,
-                ),
+                && is_described(realization()?, field_record.get("physical")?)?,
             "UNNEST_CHILD",
         )?;
     }

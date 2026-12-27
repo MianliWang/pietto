@@ -161,42 +161,6 @@ def test_cli_json_and_explain_shapes_remain_compatible(
         ),
         (
             "    from orders\n"
-            "    let gross = amount + tax\n"
-            "    group by:\n"
-            "        status\n"
-            "    select:\n"
-            "        status\n"
-            "        total = sum(gross)\n"
-            "    having:\n"
-            "        sum(amount + tax) > 10\n",
-            "PIE-S2308",
-        ),
-        (
-            "    from orders\n"
-            "    let gross = amount + tax\n"
-            "    group by:\n"
-            "        status\n"
-            "    select:\n"
-            "        status\n"
-            "        total = count()\n"
-            "    having:\n"
-            "        sum(gross) > 10\n",
-            "PIE-S2308",
-        ),
-        (
-            "    from orders\n"
-            "    let gross = amount + tax\n"
-            "    group by:\n"
-            "        status\n"
-            "    select:\n"
-            "        status\n"
-            "        total = sum(gross)\n"
-            "    having:\n"
-            "        min(gross) > 10\n",
-            "PIE-S2308",
-        ),
-        (
-            "    from orders\n"
             "    let one = 1\n"
             "    group by:\n"
             "        status\n"

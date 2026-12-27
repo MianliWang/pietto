@@ -177,6 +177,7 @@ fn hidden_order_is_a_pending_realization() {
 /// `test_literal_composite_propositions_and_bidirectional_context_links`.
 #[test]
 fn literal_demands_link_to_their_contexts() {
+    let _floats = pietto_syntax::forge_float_literals::read();
     let roots = case("literal_tags");
     for policy in ProjectSQLLiteralPolicy::ALL {
         let (plan, report) = roots.report(*policy);
@@ -186,8 +187,9 @@ fn literal_demands_link_to_their_contexts() {
         assert_eq!(literals.len(), plan.bind_uses.len(), "{policy:?}");
         if *policy == ProjectSQLLiteralPolicy::BindSafeLiterals {
             let tags: BTreeSet<_> = literals.iter().filter_map(|e| e.subkind.value()).collect();
-            let all: BTreeSet<_> = ProjectSQLLiteralTag::ALL
-                .iter()
+            // The case reads each number with a dot as a Float.
+            let all: BTreeSet<_> = (ProjectSQLLiteralTag::ALL.iter())
+                .filter(|t| **t != ProjectSQLLiteralTag::Decimal)
                 .map(|t| t.value())
                 .collect();
             assert_eq!(tags, all);
@@ -332,7 +334,7 @@ fn grafted_plan_inventories_fail_verification() {
         .map(|entry| entry.expect("entry").path())
         .collect();
     names.sort();
-    assert_eq!(names.len(), 15);
+    assert_eq!(names.len(), 16);
     let mut forged = 0;
     for path in names {
         let name = path
@@ -380,7 +382,7 @@ fn fixtures() -> Vec<(String, Roots)> {
         .map(|entry| entry.expect("entry").path())
         .collect();
     paths.sort();
-    assert_eq!(paths.len(), 15);
+    assert_eq!(paths.len(), 16);
     (paths.into_iter())
         .map(|path| {
             let name = path

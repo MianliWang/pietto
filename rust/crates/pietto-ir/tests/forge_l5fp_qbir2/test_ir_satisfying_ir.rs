@@ -86,6 +86,7 @@ fn comparison(
 /// `_amount_sum_gt_1000()`.
 fn amount_sum_gt_1000() -> ExpressionIR {
     let sum = ExpressionIR::AggregateCallIR(Arc::new(AggregateCallIR {
+        or_zero: false,
         span: span(),
         value_type: builtin("Int", NullabilityIR::Nullable),
         function: "sum".to_owned(),
@@ -136,11 +137,13 @@ fn constructed_relation(predicate: Arc<ResultPredicateIR>) -> RelationIR {
         order_by: Vec::new(),
         limit: None,
         group_keys: Vec::new(),
+        grouping_sets: Vec::new(),
         result_predicate: Some(predicate),
         qualify: None,
         named_windows: Vec::new(),
         inputs: Vec::new(),
         joins: Vec::new(),
+        set: None,
     };
     relation.__post_init__().expect("a valid relation");
     relation

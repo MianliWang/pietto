@@ -4,7 +4,8 @@ Each registered case (tests/_pietto_harness_generated_forms.py) gets seeded
 rows, and its own SQL (tests/_pietto_harness_engine_oracle.py) runs in an
 in-memory SQLite database and, where the ``execute-duckdb`` extra is
 installed, in DuckDB; the two engines must agree, and no column that the
-generator's oracle types ``non_null`` may hold a NULL. Then, wherever the
+generator's oracle types ``non_null`` may hold a NULL. Python's ``datetime``
+answers the cases of the time profile in their place. Then, wherever the
 product accepts the case, its public outputs must return the oracle's rows:
 the SQL of single-file ``emit-sql --dialect sqlite`` and of ``compile_query``
 for a SQLite project, run on the same database, and ``execute`` on the
@@ -26,6 +27,9 @@ their oracle rows change when the NULL places swap, so none passes without
 the target's NULL order. One more keeps a row that a LEFT JOIN matches with
 no row, on both project routes; its oracle rows change when the JOIN is read
 as INNER, so it cannot pass with LEFT emitted as INNER.
+
+The queries over models (tests/_pietto_harness_measure_forms.py) have seeds and
+an oracle of their own, and run on all three routes.
 
 Product SQLite SQL runs only on the measured build, under the SQLite class
 of docs/development.md ("SQLite target validation"): elsewhere the oracle,
@@ -55,12 +59,15 @@ from typing import Any
 
 import _pietto_harness_engine_oracle as engines
 import _pietto_harness_generated_forms as forms
+import _pietto_harness_measure_forms as measures
 import _pietto_sql_duckdb as duckdb_files
 import _pietto_sql_sqlite as sqlite_files
 import pytest
 
 from pietto import cli, execution
 
+CASES = [(seed, profile) for seed in forms.SEEDS for profile in forms.PROFILES]
+CASES += [(seed, forms.TIME) for seed in forms.TIME_SEEDS]
 # For each route, registered cases it must accept and compare: a row case and
 # an aggregate case, each project route's JOIN and Date paths.
 WITNESSES = {
@@ -99,6 +106,21 @@ REACH = {
     },
     "duckdb project": {"row", "aggregate", "inner join", "left join", "Date"},
 }
+# The parts of the plans of some measure cases, so that the seeds reach each form.
+PLANS = {
+    1: ("direct", "distinct_keys", "grain", "distinct_keys"),
+    2: ("direct",),
+    44: ("distinct_keys",),  # a GROUP BY key is a field of the key
+    76: ("spine", "grain", "distinct_keys", "distinct_keys"),
+}
+# A distinct-keys part may have no row for the grand total. Even by itself, it
+# needs the groups of the query when there are subtotals.
+SET_PLANS = {
+    **PLANS,
+    44: ("spine", "distinct_keys"),
+    # When the cube drops sale.at.sales.id, each item repeats for every sale at its shop.
+    76: ("spine", "distinct_keys", "distinct_keys", "distinct_keys"),
+}
 SQLITE_ROUTES = ("single-file sqlite", "sqlite project")
 # Explicit cases whose first ORDER BY key is an optional field holding NULLs.
 NULL_ORDERS = [
@@ -136,7 +158,10 @@ def _compiled(case: forms.Case, root: Path, dialect: str) -> Any:
     if _unrepresented(case, dialect):
         return None
     connector = {"sqlite": "sqlite.table", "duckdb": "duckdb.arrow"}[dialect]
-    project = _project(root / dialect, case, connector, files)
+    return _query(_project(root / dialect, case, connector, files), dialect)
+
+
+def _query(project: Path, dialect: str) -> Any:
     try:
         return execution.compile_query(
             project,
@@ -168,9 +193,9 @@ def _columns(emission: bytes | None) -> list[tuple[str, str, str]]:
     ]
 
 
-def _single_file_sql(case: forms.Case, root: Path) -> str | None:
+def _single_file_sql(module: str, root: Path) -> str | None:
     path = root / "sqlite.pietto"
-    path.write_text(_module(case, "sqlite.table"), encoding="utf-8")
+    path.write_text(module, encoding="utf-8")
     out = io.StringIO()
     with redirect_stdout(out):
         code = cli.main(
@@ -204,6 +229,9 @@ class _Routes:
         ``witness``."""
         witness = (
             route in self.witness
+            # Every project opens the time profile.
+            or self.case.profile == forms.TIME
+            and route.endswith("project")
             or (self.case.seed, self.case.profile) in WITNESSES[route]
         )
         if not accepted and witness:
@@ -227,6 +255,16 @@ class _Routes:
         )
 
 
+def _oracle(case: forms.Case, connection: Any) -> list[tuple]:
+    """The case's rows without its LIMIT: Python's for the time profile, else those
+    of the engine of ``connection``."""
+    if case.profile == forms.TIME:
+        rows = engines.answers(case, *(engines.python_rows(case, s) for s in "tu"))
+    else:
+        rows = connection.execute(engines.oracle_sql(case)).fetchall()
+    return engines.normalized(case, rows)
+
+
 def _sqlite_oracle(case: forms.Case) -> sqlite3.Connection:
     connection = sqlite3.connect(":memory:")
     engines.load(connection, case, "sqlite")
@@ -237,9 +275,13 @@ def _sqlite_columns(case: forms.Case) -> list[tuple[str, str, str]]:
     """SQLite represents an unknown export nullability as nullable
     (docs/spec/sqlite-project-v1.md), including comparisons."""
     return [
-        (name, kind, forms.NULLABLE if state == forms.UNKNOWN else state)
+        (name, _named(kind), forms.NULLABLE if state == forms.UNKNOWN else state)
         for name, kind, state in forms.expected_columns(case)
     ]
+
+
+def _named(kind: str) -> str:
+    return kind.partition("(")[0]
 
 
 @pytest.fixture(scope="module")
@@ -262,14 +304,12 @@ def _on_sqlite(
 ) -> None:
     category, declared = sqlite_build
     with closing(_sqlite_oracle(case)) as connection:
-        wanted = engines.normalized(
-            case, connection.execute(engines.oracle_sql(case)).fetchall()
-        )
+        wanted = _oracle(case, connection)
         routes = _Routes(case, wanted, witness=witness)
         nulls = engines.null_in_non_null(case, wanted)
         if nulls:
             routes.problems.append(f"oracle: NULL in non_null columns {nulls}")
-        sql = _single_file_sql(case, root)
+        sql = _single_file_sql(_module(case, "sqlite.table"), root)
         query = _compiled(case, root, "sqlite")
         if query is not None:
             columns = _columns(query.emission)
@@ -294,20 +334,60 @@ def _on_sqlite(
         sqlite_files.decide(category, declared)
 
 
-@pytest.mark.parametrize("profile", forms.PROFILES)
-@pytest.mark.parametrize("seed", forms.SEEDS)
+@pytest.mark.parametrize(("seed", "profile"), CASES)
 def test_generated_case_on_sqlite(
     seed: int, profile: str, tmp_path: Path, sqlite_build: tuple[str | None, str]
 ) -> None:
     _on_sqlite(forms.generate(seed, profile), tmp_path, sqlite_build)
 
 
+@pytest.mark.parametrize("seed", measures.SEEDS)
+@pytest.mark.parametrize("subtotals", [False, True], ids=["plain", "sets"])
+def test_generated_measures_on_sqlite(
+    seed: int, subtotals: bool, tmp_path: Path, sqlite_build: tuple[str | None, str]
+) -> None:
+    """A file and a project write each case, and each measure is over its own rows."""
+    case = measures.generate(seed)
+    if subtotals:
+        case = measures.over_sets(case)
+    module = measures.module_text(case, "sqlite.table")
+    files = sqlite_files
+    entries = (files.source_entry(*item) for item in measures.FIELDS.items())
+    root = files.write(tmp_path / "p", "", files.contract(*entries), header=module)
+    query = _query(root, "sqlite")
+    texts = [_single_file_sql(module, tmp_path)]
+    assert query is not None and texts[0] is not None, module
+    document = json.loads(query.emission or b"null")
+    texts.append(document["sql"])
+    plans = SET_PLANS if subtotals else PLANS
+    if seed in plans:
+        branches = document["measures"]["branches"]
+        assert tuple(branch["strategy"] for branch in branches) == plans[seed]
+    category, declared = sqlite_build
+    with closing(sqlite3.connect(":memory:")) as connection:
+        for name, fields in measures.FIELDS.items():
+            columns = [field for field, _, _ in fields]
+            connection.execute(f"CREATE TABLE {name} ({', '.join(columns)})")
+            connection.executemany(
+                f"INSERT INTO {name} VALUES ({', '.join('?' * len(columns))})",
+                [tuple(row.values()) for row in case.rows[name]],
+            )
+        if category is None:  # the measured build: product SQL runs
+            for sql in texts:
+                rows = connection.execute(str(sql)).fetchall()
+                assert rows == measures.answers(case), (module, sql, case.rows)
+    if category is not None:
+        files.decide(category, declared)
+
+
 _ARROW = {
-    "Int": "int64",
-    "Float": "float64",
-    "Text": "string",
-    "Bool": "bool_",
-    "Date": "date32",  # the DuckDB contract's arrow_date32 (_pietto_sql_duckdb)
+    "Int": ("int64",),
+    "Float": ("float64",),
+    "Text": ("string",),
+    "Bool": ("bool_",),
+    "Date": ("date32",),  # the DuckDB contract's arrow_date32 (_pietto_sql_duckdb)
+    "Timestamp": ("timestamp", "us"),
+    "Instant": ("timestamp", "us", "UTC"),
 }
 # The Arrow type of a result column of each oracle type, as the route's
 # schema names it.
@@ -317,56 +397,57 @@ _RESULT_TYPES = {
     "Text": "string",
     "Bool": "bool",
     "Date": "date32[day]",
+    "Timestamp": "timestamp[us]",
+    "Instant": "timestamp[us, tz=UTC]",
+    "Duration": "duration[us]",
+    "Decimal(18, 6)": "decimal128(18, 6)",
 }
 
 
-def _arrow_value(kind: str, value: Any) -> Any:
-    # The oracle loads ISO date texts; the route takes dates.
-    if kind == "Date" and value is not None:
-        return date.fromisoformat(value)
-    return value
-
-
 def _arrow_table(pa: Any, case: forms.Case, source: str) -> Any:
-    """The rows of ``source`` as the route's Arrow input."""
-    values = engines.rows(case, source)
-    return pa.table(
-        {
-            name: pa.array(
-                [_arrow_value(kind, row[i]) for row in values],
-                type=getattr(pa, _ARROW[kind])(),
-            )
-            for i, (name, kind, _) in enumerate(case.fields)
-        }
-    )
+    """The rows of ``source`` as the route's Arrow input, its dates and times Python's."""
+    values = engines.python_rows(case, source)
+    columns = {}
+    for i, (name, kind, _) in enumerate(case.fields):
+        named, *arguments = _ARROW[kind]
+        arrow = getattr(pa, named)(*arguments)
+        columns[name] = pa.array([row[i] for row in values], type=arrow)
+    return pa.table(columns)
 
 
-def _duckdb_columns(case: forms.Case) -> list[tuple[str, str, str]]:
+_COMPUTED = ("call", "neg", "cmp", "arith", "bool", "if", "in")
+
+
+def _duckdb_columns(case: forms.Case, sql: str) -> list[tuple[str, str, str]]:
     """Arrow needs a concrete nullable flag for each selected field.
 
-    Computations keep declared optionality and outer JOIN nulls. Only
-    direct reads benefit from an INNER JOIN's proof of non-null keys.
+    Computations and the reads of a stage, whose relation is named `r`, keep
+    declared optionality and outer JOIN nulls. Only the direct reads of one
+    stage benefit from an INNER JOIN's proof of non-null keys.
     """
+    staged = ' AS "r"' in sql
     operands = case
     if case.join and case.join[0] == "inner":
         operands = replace(case, join=None)
     columns = []
     for name, expression in case.items:
+        while expression[0] == "let":
+            expression = dict(case.lets)[expression[1]]
         tag = expression[0]
-        source = operands if tag in ("call", "neg", "cmp", "arith") else case
+        source = operands if staged or tag in _COMPUTED else case
         kind, state = forms.typed(source, expression)
-        if tag in ("call", "neg", "cmp", "arith"):
+        if tag in _COMPUTED:
             state = _duckdb_state(operands, expression)
         columns.append((name, kind, state))
     return columns
 
 
 def _duckdb_state(case: forms.Case, expression: tuple) -> str:
-    """Nullability v1 leaves a comparison or arithmetic value unknown; on
-    DuckDB, inside a call too, either operand being NULL makes it NULL and
+    """Nullability v1 leaves a comparison, `and`, `or` or arithmetic value unknown;
+    on DuckDB, inside a call too, either operand being NULL makes it NULL and
     nothing else does. Calls combine their arguments' states as v1 does."""
     tag = expression[0]
-    if tag in ("cmp", "arith"):
+    if tag in ("cmp", "arith", "bool"):
         states = {_duckdb_state(case, arg) for arg in expression[2:]}
         assert forms.UNKNOWN not in states
         return forms.NULLABLE if forms.NULLABLE in states else forms.NON_NULL
@@ -374,7 +455,9 @@ def _duckdb_state(case: forms.Case, expression: tuple) -> str:
         return _duckdb_state(case, expression[1])
     if tag == "let":
         return _duckdb_state(case, dict(case.lets)[expression[1]])
-    if tag == "call":
+    if expression[1] == "nullif":
+        return forms.NULLABLE
+    if tag in ("call", "if", "in"):
         states = {_duckdb_state(case, arg) for arg in expression[2:]}
         if expression[1] == "coalesce":
             order = (forms.NON_NULL, forms.UNKNOWN, forms.NULLABLE)
@@ -387,24 +470,21 @@ def _duckdb_state(case: forms.Case, expression: tuple) -> str:
 def _on_duckdb(case: forms.Case, root: Path, *, witness: tuple[str, ...] = ()) -> None:
     pa = pytest.importorskip("pyarrow", reason="the route needs PyArrow")
     duckdb = pytest.importorskip("duckdb", reason="the oracle needs the pinned duckdb")
-    with closing(duckdb.connect()) as connection:
-        engines.load(connection, case, "duckdb")
-        wanted = engines.normalized(
-            case, connection.execute(engines.oracle_sql(case)).fetchall()
-        )
     with closing(_sqlite_oracle(case)) as connection:
-        other = engines.normalized(
-            case, connection.execute(engines.oracle_sql(case)).fetchall()
-        )
+        wanted = other = _oracle(case, connection)
+    if case.profile != forms.TIME:
+        with closing(duckdb.connect()) as connection:
+            engines.load(connection, case, "duckdb")
+            wanted = _oracle(case, connection)
     routes = _Routes(case, wanted, witness=witness)
     if engines.disagreement(replace(case, limit=None), other, wanted):
         routes.problems.append(f"oracles: sqlite {other} != duckdb {wanted}")
     query = _compiled(case, root, "duckdb")
     records = None
     if query is not None:
-        expected = _duckdb_columns(case)
+        expected = _duckdb_columns(case, json.loads(query.emission or b"null")["sql"])
         columns = _columns(query.emission)
-        if columns != expected:
+        if columns != [(name, _named(kind), state) for name, kind, state in expected]:
             routes.problems.append(f"duckdb project: {columns} != {expected}")
         # One input per relation the statement reads, matched by name: a JOIN
         # form reads `u` as `r` beside `t` (D79.19).
@@ -441,8 +521,51 @@ def _on_duckdb(case: forms.Case, root: Path, *, witness: tuple[str, ...] = ()) -
     assert not routes.problems, routes.report()
 
 
-@pytest.mark.parametrize("profile", forms.PROFILES)
-@pytest.mark.parametrize("seed", forms.SEEDS)
+@pytest.mark.parametrize("seed", measures.SEEDS)
+@pytest.mark.parametrize("subtotals", [False, True], ids=["plain", "sets"])
+def test_generated_measures_on_duckdb(
+    seed: int, tmp_path: Path, subtotals: bool
+) -> None:
+    """Each measure is over its own rows, and the keys that the plan relies on hold."""
+    pa = pytest.importorskip("pyarrow", reason="the route needs PyArrow")
+    pytest.importorskip("duckdb", reason="the route needs the pinned duckdb")
+    case = measures.generate(seed)
+    if subtotals:
+        case = measures.over_sets(case)
+    module = measures.module_text(case, "duckdb.arrow")
+    files = duckdb_files
+    entries = (files.source_entry(*item) for item in measures.FIELDS.items())
+    root = files.write(tmp_path / "p", "", files.contract(*entries), header=module)
+    query = _query(root, "duckdb")
+    assert query is not None, module
+    document = json.loads(query.emission or b"null")
+    plans = SET_PLANS if subtotals else PLANS
+    if seed in plans:
+        branches = document["measures"]["branches"]
+        assert tuple(branch["strategy"] for branch in branches) == plans[seed]
+    access = []
+    for source in document["request"]["contract"]["sources"]:
+        name = source["relation"]["name"]
+        columns = {}
+        for field, kind, _ in measures.FIELDS[name]:
+            values = [row[field] for row in case.rows[name]]
+            if kind == "Date":
+                values = [date.fromisoformat(value) for value in values]
+            named, *arguments = _ARROW[kind]
+            columns[field] = pa.array(values, type=getattr(pa, named)(*arguments))
+        access.append(execution.DuckDBArrowInput(name, pa.table(columns)))
+    with execution.execute(
+        query, route="duckdb_arrow", access=tuple(access), premise=None
+    ) as result:
+        rows = [
+            tuple(v.isoformat() if isinstance(v, date) else v for v in row.values())
+            for batch in result
+            for row in pa.record_batch(batch).to_pylist()
+        ]
+    assert rows == measures.answers(case), (module, document["sql"], case.rows)
+
+
+@pytest.mark.parametrize(("seed", "profile"), CASES)
 def test_generated_case_on_duckdb(seed: int, profile: str, tmp_path: Path) -> None:
     _on_duckdb(forms.generate(seed, profile), tmp_path)
 
@@ -590,7 +713,10 @@ def test_each_route_reaches_the_forms_it_opens(tmp_path: Path) -> None:
             root = tmp_path / f"{profile}-{seed}"
             root.mkdir()
             verdicts = {
-                "single-file sqlite": _single_file_sql(case, root) is not None,
+                "single-file sqlite": _single_file_sql(
+                    _module(case, "sqlite.table"), root
+                )
+                is not None,
                 "sqlite project": _compiled(case, root, "sqlite") is not None,
                 "duckdb project": _compiled(case, root, "duckdb") is not None,
             }
@@ -667,6 +793,9 @@ def test_engine_oracle_restates_the_case_without_pietto() -> None:
         "__future__",
         "_pietto_harness_generated_forms",
         "collections",
+        "datetime",
+        "decimal",
+        "operator",
         "random",
         "typing",
     }

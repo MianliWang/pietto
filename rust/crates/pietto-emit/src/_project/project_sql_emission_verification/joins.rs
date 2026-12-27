@@ -1,6 +1,8 @@
 //! Join reads, join units and join ports.
 
 use super::*;
+use crate::_project::project_asof_joins::latest_row;
+use pietto_plan::_project::project_sql_emission_parameters::OriginalRef;
 
 /// Python's `join_context` (`verify_row_query`): the plan's JOIN maps and the scopes one JOIN
 /// unit reads. `produced`, `by_join` and `lateral` are `_verify_join_unit`'s own arguments (the
@@ -594,6 +596,33 @@ pub fn _verify_join_unit(
         {
             return Err("match condition site");
         }
+    }
+    // The window of an asof JOIN reads what the plan's latest-row JOIN reads.
+    let written = unit.latest.as_ref().map(|latest| {
+        let project = |port: &rows::PlanRef| port.project().cloned();
+        let tests = latest.tests.iter().map(|test| {
+            let node = test.comparison.original.original_ref();
+            (
+                project(&test.earlier.port),
+                project(&test.joined.port),
+                node,
+            )
+        });
+        (
+            tests.collect::<Vec<_>>(),
+            latest.any.original.original_ref(),
+        )
+    });
+    let planned = latest_row(ast, &plan, join, Arc::ptr_eq).map(|row| {
+        let tests = row.sides.into_iter().zip(&row.tests).map(|((e, j), test)| {
+            let node = OriginalRef::Project(test.r#ref.clone());
+            (Some(e), Some(j), node)
+        });
+        let any = OriginalRef::Project(row.any.r#ref.clone());
+        (tests.collect::<Vec<_>>(), any)
+    });
+    if planned != written {
+        return Err("asof JOIN");
     }
     let conditioned = !unit.equalities.is_empty() || unit.predicate.is_some();
     if join.kind == AuthoredJoinKind::Cross && conditioned {

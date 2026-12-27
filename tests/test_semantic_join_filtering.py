@@ -345,9 +345,16 @@ def test_predicate_consumer_accepts_bool_and_rejects_only_known_non_bool(
         "where_equality_no_refinement",
     ):
         assert row_errors[name] == (), name
-    for name in ("where_known_int", "where_known_text"):
+    for name, way in (
+        ("where_known_int", "purchase.customer_id != 0"),
+        ("where_known_text", 'x != ""'),
+    ):
         assert row_errors[name] == (
-            ("PIE-S2202", "Expected Bool expression in where clause"),
+            (
+                "PIE-S2202",
+                "Expected Bool expression in where clause; a condition is a test: "
+                f"write `{way}`",
+            ),
         )
     # An unknown field's type is unknown, never a non-Bool.
     assert row_errors["where_unknown_field"] == (
@@ -403,7 +410,8 @@ def test_equivalent_single_input_where_decisions_remain_compatible(
     expected_code: str | None,
 ) -> None:
     single = tuple(
-        (item.code, item.message)
+        # The way after the refusal names the operand, which a JOIN qualifies.
+        (item.code, item.message.split("; a condition is")[0])
         for item in check(
             SINGLE_INPUT_PREFIX + "query filtered:\n" + body,
             "single-input-where.pietto",
@@ -412,4 +420,8 @@ def test_equivalent_single_input_where_decisions_remain_compatible(
     assert tuple(code for code, _ in single) == (
         () if expected_code is None else (expected_code,)
     )
-    assert row_errors[joined_name] == single
+    joined = tuple(
+        (code, message.split("; a condition is")[0])
+        for code, message in row_errors[joined_name]
+    )
+    assert joined == single

@@ -8,10 +8,10 @@ use pietto_project_core::_project::project_row_keys::{
     ProjectConstraintEvidenceTrust, build_project_row_keys,
 };
 use pietto_project_core::_project::project_value_fds::{
-    _compile_project_value_fd_index, Mask, ProjectStrictClosureResult, ProjectValueFDBasis,
-    ProjectValueFDBasisSet, ProjectValueFDDeterminationStatus as Status, ProjectValueFDFact,
-    ProjectValueFDFieldSet, ProjectValueFDFieldUniverse, ProjectValueFDIdentity,
-    build_project_value_fds, strict_value_fd_closure, strictly_determines,
+    _compile_project_value_fd_index, _field_mask, Mask, ProjectStrictClosureResult,
+    ProjectValueFDBasis, ProjectValueFDBasisSet, ProjectValueFDDeterminationStatus as Status,
+    ProjectValueFDFact, ProjectValueFDFieldSet, ProjectValueFDFieldUniverse,
+    ProjectValueFDIdentity, build_project_value_fds, strict_value_fd_closure, strictly_determines,
 };
 
 use super::common::configured;
@@ -94,6 +94,26 @@ fn test_compiled_indexes_are_universe_local_and_support_arbitrary_width() {
     let right_a = field_set(&right.universe, &["a"]);
     assert!(left_a.mask == Mask::bit(0) && right_a.mask == Mask::bit(0));
     assert!(!Arc::ptr_eq(&left_a.universe, &right_a.universe));
+    let mut field = (*left_a.fields[0]).clone();
+    assert_eq!(
+        _field_mask(
+            &left.universe,
+            &[left_a.fields[0].clone(), Arc::new(field.clone())]
+        ),
+        Mask::bit(0)
+    );
+    let reject = |field| {
+        assert_py_err!(
+            py_panic(|| _field_mask(&left.universe, &[field])),
+            ValueError,
+            "outside the exact universe"
+        );
+    };
+    reject(right_a.fields[0].clone());
+    for position in [-1, 1, left.universe.fields.len() as i64] {
+        field.field_position = position;
+        reject(Arc::new(field.clone()));
+    }
     assert_eq!(
         left.index.positions[left.universe.fields.last().expect("a field")],
         3

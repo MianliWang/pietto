@@ -41,8 +41,9 @@ EXPLAIN_USAGE = (
     " [--emission-contract FILE] [--uses SOURCE.FIELD] [path]\npietto explain: error: "
 )
 EMIT_USAGE = (
-    "usage: pietto emit-sql [-h] --dialect {postgres,mysql,sqlite} [--output OUTPUT]"
-    " [--format {text,json}] [--check-mode {loose,checked,strict}]"
+    "usage: pietto emit-sql [-h] --dialect {postgres,mysql,sqlite} [--kind {check}]"
+    " [--name NAME] [--output OUTPUT] [--format {text,json}]"
+    " [--check-mode {loose,checked,strict}]"
     " [--set NAME=VALUE] path\npietto emit-sql: error: "
 )
 
@@ -97,7 +98,7 @@ def test_mysql_emits_each_relation_that_reads_a_constant(
         "(`orders`.`id` = `tags`.`id`) AND (`tags`.`weight` > {lo})",
     }
 
-    for settings, lo in (((), "1.5"), (("--set", "lo=0.5"), "0.5")):
+    for settings, lo in (((), "1.5e0"), (("--set", "lo=0.5"), "0.5e0")):
         code, out, err = _run(
             capsys, "emit-sql", "--dialect", "mysql", *settings, str(path)
         )
@@ -141,7 +142,11 @@ def test_set_emits_the_bytes_of_the_value_written_in_the_source(
         overridden,
         "",
     )
-    assert "DATE '2024-02-29'" in overridden and "(-2.25)" in overridden
+    assert "DATE '2024-02-29'" in overridden
+    assert {
+        "postgres": "(-CAST('2.25' AS pg_catalog.float8))",
+        "mysql": "(-2.25e0)",
+    }[dialect] in overridden
     code, document, err = _run(
         capsys,
         "emit-sql",
@@ -177,7 +182,7 @@ def test_check_and_explain_read_the_set_value(
 @pytest.mark.parametrize(
     ("written", "setting", "code"),
     [
-        ({"= 1.5": "= 1"}, "lo=0.5", "PIE-S2391"),
+        ({"= 1.5": "= True"}, "lo=0.5", "PIE-S2391"),
         ({'"2024-01-31"': 'date("2024-01-31")'}, "cutoff=2024-02-29", "PIE-S2391"),
         (
             {'Date = "2024-01-31"': "Timestamp = now()"},
@@ -228,10 +233,10 @@ def test_set_never_hides_an_invalid_initializer(
             "--set lo is given more than once",
         ),
         (
-            ("emit-sql", "--dialect", "postgres", "--set", "lo=2", "{path}"),
+            ("emit-sql", "--dialect", "postgres", "--set", "lo=x", "{path}"),
             EMIT_USAGE,
-            "--set lo: constant lo has type Float; write a number with a decimal point "
-            "such as 1.5 or -1.5",
+            "--set lo: constant lo has type Float; write a number such as 1.5, "
+            "-1.5 or 2",
         ),
         (
             (
@@ -289,8 +294,8 @@ def test_text_usage_errors_exit_two_with_their_exact_text(
         ),
         (
             ("emit-sql", "--dialect", "postgres", "--format", "json", "--set", "lo=x"),
-            "--set lo: constant lo has type Float; write a number with a decimal point "
-            "such as 1.5 or -1.5",
+            "--set lo: constant lo has type Float; write a number such as 1.5, "
+            "-1.5 or 2",
         ),
         (
             ("check", "--format", "json", "--set", "novalue"),
@@ -372,8 +377,7 @@ def test_a_project_command_sets_a_constant_by_its_declared_name(
         ("low=2.5", "--set low: no top-level constant low is declared"),
         (
             "lo=x",
-            "--set lo: constant lo has type Float; write a number with a decimal point "
-            "such as 1.5 or -1.5",
+            "--set lo: constant lo has type Float; write a number such as 1.5, -1.5 or 2",
         ),
         (
             "size=3",
@@ -449,3 +453,20 @@ def test_a_project_record_names_the_values_that_were_set(
     assert changed["sql"] == plain["sql"].replace("2024-01-31", "2024-02-29").replace(
         "'1.5'", "'2.5'"
     )
+
+
+def test_set_of_a_decimal_constant_must_fit_its_declared_type(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    path = tmp_path / "rate.pietto"
+    path.write_text(
+        "rate: Decimal(5, 4) = 0.0001\n\n"
+        "shape Item:\n    price: Decimal(12, 2)\n\n"
+        'source items: Item = postgres.table("items")\n\n'
+        "query q:\n    from items\n    select x = price * rate\n"
+    )
+
+    code, _, err = _run(capsys, "check", "--set", "rate=0.00015", str(path))
+    assert code == 2 and "constant rate has type Decimal(5, 4)" in err
+    code, out, err = _run(capsys, "check", "--set", "rate=0.0015", str(path))
+    assert (code, err) == (0, "")

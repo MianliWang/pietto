@@ -1,5 +1,6 @@
 //! Re-read of set operations.
 
+use super::super::sets::{is_none, set_operand_digits};
 use super::*;
 
 /// The number of a row among those equal to it, the last and unnamed column of a set operand.
@@ -44,21 +45,17 @@ impl RowBytes<'_> {
             if position > 0 {
                 self.syn("separator", &subject, ", ")?;
             }
-            // A column that some operand may give as NULL is nullable in every operand.
-            let nullable = self.keeps_removed_rows(unit) && !proven_non_null(unit, position);
-            if nullable {
-                self.syn("set_nullable_open", &subject, "IF(TRUE, ")?;
-            }
-            self.char_open(column.char_source(), &subject)?;
-            self.ident("set_input_scope", &subject, alias)?;
-            self.syn("set_input_qualifier", &subject, ".")?;
-            self.ident("set_input_column", &sub(&column.terminal), &column.name)?;
-            self.char_close(column.char_source(), &subject)?;
-            if nullable {
-                self.syn("set_nullable_close", &subject, ", NULL)")?;
-            }
-            self.syn("alias", &subject, " AS ")?;
             let output = unit.columns.get(position).ok_or("IndexError")?;
+            if column.realization.as_deref().is_some_and(is_none) {
+                let null = self.set_null(&output.realization, unit.r#final)?;
+                self.syn("set_null", &subject, &null)?;
+            } else {
+                self.set_value(unit, position, operand, (column, output), &subject)?;
+            }
+            // MySQL's groups have the zero instead of its operands.
+            let merged = self.pg() && in_groups(unit) && holds_zeros(unit, position);
+            self.one_zero(merged, &subject)?;
+            self.syn("alias", &subject, " AS ")?;
             // A final numbered or grouped set names its columns by position inside its
             // derived table.
             let label = if (self.numbered(unit) || self.grouped(unit)) && unit.r#final {
@@ -79,6 +76,7 @@ impl RowBytes<'_> {
                 self.ident("set_number_scope", &subject, alias)?;
                 self.syn("set_number_qualifier", &subject, ".")?;
                 self.ident("set_number_column", &sub(&column.terminal), &column.name)?;
+                self.collate(self.collated_key(column.realization.as_deref()), &subject)?;
                 self.set_zero(unit, position, &subject)?;
             }
             self.set_number_close(unit, &reference)?;
@@ -106,6 +104,149 @@ impl RowBytes<'_> {
             self.copy_columns(producer, copied)?;
         }
         self.syn("set_operand_close", &reference, ")")
+    }
+
+    /// One read of an operand, in the type of its column.
+    fn set_value(
+        &mut self,
+        unit: &SetBody,
+        position: usize,
+        operand: &SetOperandBody,
+        (column, output): (&StageColumn, &SetColumn),
+        subject: &RenderSubject,
+    ) -> Check<()> {
+        // A column that some operand may give as NULL is nullable in every operand.
+        let nullable = self.keeps_removed_rows(unit) && !proven_non_null(unit, position);
+        if nullable {
+            self.syn("set_nullable_open", subject, "IF(TRUE, ")?;
+        }
+        let close = match self.set_cast(column, output) {
+            Some((digits, passes)) => {
+                let guarded = passes && !self.pg();
+                let open = if guarded { "JSON_VALUE(CAST(" } else { "CAST(" };
+                self.syn("set_cast_open", subject, open)?;
+                let target = decimals::spelling(self.family, digits);
+                Some(if guarded {
+                    format!(" AS JSON), _utf8mb4'$' RETURNING {target} ERROR ON ERROR)")
+                } else {
+                    format!(" AS {target})")
+                })
+            }
+            None => None,
+        };
+        // The column of PostgreSQL's INTERSECT and EXCEPT has the type of the first operand, and
+        // that of a UNION the type of any one whose rows alone are left.
+        let size = |item: &rows::Realization| rows::_decimal_parameters("postgres", item);
+        let own = column.realization.as_deref().and_then(size);
+        let site = (std::ptr::from_ref(operand) as usize, position);
+        let tests = self.guards.checked.get(&site).cloned();
+        let typed = size(&output.realization).filter(|size| {
+            self.pg()
+                && close.is_none()
+                && (unit.kind == SetOperationKind::Union
+                    || std::ptr::eq(operand, &*unit.operands[0]))
+                && (own != Some(*size) || tests.is_some() && column.open_digits())
+        });
+        if typed.is_some() {
+            self.syn("set_type_open", subject, "CAST(")?;
+        }
+        let shown = self.pg() && unit.r#final && enums::ordered(column);
+        let char = if shown {
+            Some(ReadCast::Label)
+        } else {
+            column.char_source()
+        };
+        self.kept_case(tests.as_ref(), "", subject, |r| {
+            r.char_open(char, subject)?;
+            r.ident("set_input_scope", subject, &operand.symbol.name)?;
+            r.syn("set_input_qualifier", subject, ".")?;
+            r.ident("set_input_column", &sub(&column.terminal), &column.name)?;
+            r.char_close(char, subject)
+        })?;
+        if let Some(size) = typed {
+            let target = decimals::spelling("postgres", size);
+            self.syn("set_type_close", subject, &format!(" AS {target})"))?;
+        }
+        let name = Self::collation_of(column.realization.as_deref());
+        let differs = (output.inputs.iter())
+            .filter(|input| !input.realization.as_deref().is_some_and(is_none))
+            .any(|input| Self::collation_of(input.realization.as_deref()) != name);
+        let removes = unit.kind != SetOperationKind::Union
+            || unit.quantifier == SetOperationQuantifier::Distinct;
+        let target = if self.pg() { "C" } else { "utf8mb4_0900_bin" };
+        let takes = removes && self.collated_key(column.realization.as_deref())
+            || differs && name.is_some_and(|name| name != target);
+        self.collate(takes, subject)?;
+        if let Some(close) = close {
+            self.syn("set_cast_close", subject, &close)?;
+        }
+        if nullable {
+            self.syn("set_nullable_close", subject, ", NULL)")?;
+        }
+        Ok(())
+    }
+
+    /// The NULL of a column that an operand has only None in: PostgreSQL's names the type.
+    fn set_null(&self, column: &Realization, shown: bool) -> Check<String> {
+        if !self.pg() {
+            return Ok("NULL".to_owned());
+        }
+        let name = |kind: &str| rows::str_is(&column.storage["kind"], kind);
+        let target = match column.tag.as_str() {
+            // A Duration is a count of microseconds.
+            "Int" | "Duration" => (["int2", "int4", "int8"].into_iter())
+                .find(|own| name(&format!("pg_{own}")))
+                .ok_or("set null")?,
+            "Bool" => "bool",
+            "Float" => "float8",
+            "Text" => "text",
+            "Date" => "date",
+            "Timestamp" => "timestamp",
+            "Instant" => "timestamptz",
+            "UUID" => "uuid",
+            "Bytes" => "bytea",
+            "Json" => (["json", "jsonb"].into_iter())
+                .find(|own| name(&format!("pg_{own}")))
+                .ok_or("set null")?,
+            "Decimal" => {
+                let digits = rows::_decimal_parameters(self.family, column).ok_or("set null")?;
+                return Ok(format!(
+                    "CAST(NULL AS {})",
+                    decimals::spelling(self.family, digits)
+                ));
+            }
+            enums::TAG if shown => "text",
+            enums::TAG => {
+                let named = parameters::enum_type(&column.storage).ok_or("set null")?;
+                return Ok(format!("CAST(NULL AS {named})"));
+            }
+            _ => return Err("set null"),
+        };
+        let collate = if column.tag == "Text" {
+            " COLLATE \"C\""
+        } else {
+            ""
+        };
+        Ok(format!("CAST(NULL AS pg_catalog.{target}){collate}"))
+    }
+
+    /// The type of a Decimal column for an operand whose values have other places, or are Ints,
+    /// and whether one of them may have too many digits before the point.
+    fn set_cast(&self, read: &StageColumn, output: &SetColumn) -> Option<(decimals::Digits, bool)> {
+        let read = read.realization.as_deref()?;
+        let (precision, scale) = rows::_decimal_parameters(self.family, &output.realization)?;
+        let (own, places) = set_operand_digits(self.family, read)?;
+        (read.tag == "Int" || places != scale)
+            .then_some(((precision, scale), own - places > precision - scale))
+    }
+
+    /// Whether a conversion of an operand can fail: a server gets no condition of a reader to
+    /// push there, where it could test it for a row that the operand removes.
+    pub(super) fn conversion_fails(&self, unit: &SetBody) -> bool {
+        unit.operands.iter().any(|operand| {
+            (operand.columns.iter().zip(&unit.columns))
+                .any(|(read, output)| matches!(self.set_cast(read, output), Some((_, true))))
+        })
     }
 
     /// MySQL's table of an INTERSECT or EXCEPT, which keeps the rows that the set removes.
@@ -223,12 +364,24 @@ impl RowBytes<'_> {
             if member {
                 self.syn("set_member_open", &subject, "ANY_VALUE(")?;
             }
-            self.ident("set_derived_scope", &subject, alias)?;
-            self.syn("set_derived_qualifier", &subject, ".")?;
-            self.ident("set_derived_column", &subject, &inner)?;
+            // A column of nothing but NULLs is a binary text for MySQL once it is stored.
+            let removed = unit.operands.get(1..).unwrap_or_default();
+            let absent = !outer
+                && removed.iter().all(|operand| {
+                    let column = operand.columns.get(position);
+                    column.is_some_and(|c| c.realization.as_deref().is_some_and(is_none))
+                });
+            if absent {
+                self.syn("set_null", &subject, "NULL")?;
+            } else {
+                self.ident("set_derived_scope", &subject, alias)?;
+                self.syn("set_derived_qualifier", &subject, ".")?;
+                self.ident("set_derived_column", &subject, &inner)?;
+            }
             if member {
                 self.syn("set_member_close", &subject, ")")?;
             }
+            self.one_zero(member, &subject)?;
             self.syn("alias", &subject, " AS ")?;
             let label = if outer { &column.label } else { &inner };
             self.ident("label", &sub(&column.export.r#ref()), label)?;
@@ -245,14 +398,13 @@ impl RowBytes<'_> {
         // The client scans the final body; any other reader needs a table without them, and
         // the numbers leave neither.
         let alias = format!("u{}", unit.index);
-        // A key lookup in MySQL's table of a UNION DISTINCT finds no NULL: a CTE that may
-        // hold one is a SELECT DISTINCT of a UNION ALL.
+        // A key lookup in MySQL's table of a UNION DISTINCT finds no NULL and a semijoin takes
+        // its rows for one: a CTE is a SELECT DISTINCT of a UNION ALL.
         let distinct = self.family == "mysql"
             && unit.kind == SetOperationKind::Union
             && !all
             && !grouped
-            && !unit.r#final
-            && (0..unit.columns.len()).any(|position| !proven_non_null(unit, position));
+            && !unit.r#final;
         let derived =
             numbered || grouped || self.keeps_removed_rows(unit) && !unit.r#final || distinct;
         if derived {
@@ -339,7 +491,8 @@ impl RowBytes<'_> {
         if grouped {
             self.set_groups(unit, &alias)?;
         }
-        if derived && self.keeps_removed_rows(unit) {
+        let fenced = !self.pg() && !unit.r#final && self.conversion_fails(unit);
+        if derived && self.keeps_removed_rows(unit) || fenced {
             let every_row = " LIMIT 18446744073709551615";
             self.syn("set_derived_limit", &reference, every_row)?;
         }

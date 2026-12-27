@@ -11,7 +11,9 @@ column names, Arrow types and nullability and no NULL in a column the oracle
 types ``non_null``, and the two results to each other: a complete outcome and
 the same rows as far as the language promises them. The decimal profile, whose
 forms DuckDB projects open too, runs on the same two containers and in process
-on ``duckdb_arrow``, whose SQL has its own writer. The place of NULL in an
+on ``duckdb_arrow``, whose SQL has its own writer. So does the time profile, and
+each result of it is also held to the rows that Python computes
+(tests/_pietto_harness_engine_oracle.py). The place of NULL in an
 order is the target's (docs/language.md), and tied rows have no promised
 order, so the row sequence is compared only under a
 total ORDER BY of keys that cannot be NULL; otherwise the rows are compared as
@@ -41,7 +43,7 @@ from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
-from datetime import date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 import hashlib
 import itertools
@@ -58,6 +60,7 @@ import sys
 import time
 from typing import Any
 
+import _pietto_harness_engine_oracle as engines
 import _pietto_harness_generated_forms as forms
 import _pietto_harness_generated_forms_plan as plans
 import _pietto_sql_duckdb as duckdb_files
@@ -76,6 +79,8 @@ SEEDS = range(1000)
 CORPUS_SHA256 = "faad1c006fb8dfddd11394f967b16c4d345b1f1c95c974a4c9649e8c0d657c30"
 # The registered campaign of the decimal profile, on every target.
 DECIMAL_SHA256 = "0f785d457e66b47623656363f5a62230827d5c939430175f1fbbcfbb6dbdb056"
+# The registered campaign of the time profile, on every target.
+TIME_SHA256 = "384f95a7b41dd7a87b1cd41fe56241453271bf1603a53693146c61e81c41a503"
 # Values within the contract's domains (Int -1000..1000, Text of at most 16
 # characters with no padding), few enough that joins, groups and ties occur.
 POOL: dict[str, tuple] = {
@@ -88,6 +93,21 @@ POOL: dict[str, tuple] = {
         date(2000, 1, 1),
         date(2024, 2, 29),
         date(2031, 6, 15),
+    ),
+    # Every value of the time profile's expressions over these is inside its range.
+    "Timestamp": (
+        datetime(1969, 12, 31, 23, 59, 59, 999999),
+        datetime(1970, 1, 1),
+        datetime(2024, 2, 29, 23, 59, 59, 500000),
+        datetime(2024, 3, 10, 2, 30),
+        datetime(2038, 1, 19, 3, 14, 8),
+    ),
+    "Instant": (
+        datetime(1969, 12, 31, 23, 59, 59, 999999, UTC),
+        datetime(1970, 1, 1, tzinfo=UTC),
+        datetime(2024, 3, 10, 6, 59, 59, 999999, UTC),
+        datetime(2024, 3, 10, 7, tzinfo=UTC),
+        datetime(2038, 1, 19, 3, 14, 8, tzinfo=UTC),
     ),
     # Every value of the decimal profile's expressions over these is inside its
     # type, so that no target may report decimal_overflow.
@@ -106,6 +126,9 @@ ARROW_TYPES = {
     "Bool": "bool",
     "Date": "date32[day]",
     "Decimal": "decimal128",
+    "Timestamp": "timestamp[us]",
+    "Instant": "timestamp[us, tz=UTC]",
+    "Duration": "duration[us]",
 }
 # Column definitions of the contract's storage per target
 # (tests/_pietto_harness_generated_forms.py, _REPRESENTATION).
@@ -117,6 +140,8 @@ COLUMN = {
         "Bool": "BOOLEAN",
         "Date": "DATE",
         "Decimal": "NUMERIC",
+        "Timestamp": "TIMESTAMP(6)",
+        "Instant": "TIMESTAMPTZ(6)",
     },
     "mysql": {
         "Int": "BIGINT",
@@ -125,6 +150,8 @@ COLUMN = {
         "Bool": "TINYINT",
         "Date": "DATE",
         "Decimal": "DECIMAL",
+        "Timestamp": "DATETIME(6)",
+        "Instant": "DATETIME(6)",
     },
 }
 
@@ -173,7 +200,9 @@ def _literal(value: Any, target: str) -> str:
         text = format(value, ".17e")
         return f"'{text}'::float8" if target == "postgres" else text
     if isinstance(value, datetime):
-        return f"TIMESTAMP '{value.isoformat(' ')}'"
+        zoned = value.tzinfo is not None and target == "postgres"
+        value = value if zoned else value.replace(tzinfo=None)  # MySQL's is in UTC
+        return f"TIMESTAMP{'TZ' * zoned} '{value.isoformat(' ')}'"
     if isinstance(value, date):
         return f"DATE '{value.isoformat()}'"
     if isinstance(value, Decimal):
@@ -187,8 +216,12 @@ def _column(kind: str, target: str) -> str:
     """The column type of a field kind (``representation`` of the forms)."""
     if kind in COLUMN[target]:
         return COLUMN[target][kind]
-    storage, _ = forms.representation(kind, target)
+    if kind in forms.NARROW_INTS:
+        return "BIGINT" if target == "postgres" else forms.NARROW_INTS[kind][1]
+    storage, domain = forms.representation(kind, target)
     text = COLUMN[target]["Text"].replace("(16)", f"({storage.get('length')})")
+    text = text.replace("utf8mb4_0900_bin", domain.get("collation", ""))
+    digits = storage.get("fractional_seconds")
     return {
         "pg_int8": "BIGINT",
         "my_bigint": "BIGINT",
@@ -196,8 +229,8 @@ def _column(kind: str, target: str) -> str:
         "my_int": "INT",
         "pg_text": text,
         "my_varchar": text,
-        "pg_timestamp": "TIMESTAMP(6)",
-        "my_datetime": "DATETIME(6)",
+        "pg_timestamp": f"TIMESTAMP({digits})",
+        "my_datetime": f"DATETIME({digits})",
         "pg_numeric": kind.replace("Decimal", "NUMERIC"),
         "my_decimal": kind.replace("Decimal", "DECIMAL"),
     }[storage["kind"]]
@@ -276,6 +309,8 @@ def encode(value: Any) -> Any:
         return {"date": value.isoformat()}
     if isinstance(value, Decimal):
         return {"decimal": str(value)}
+    if isinstance(value, timedelta):
+        return {"microseconds": value // engines.MICROSECOND}
     return value
 
 
@@ -347,6 +382,18 @@ def compare(case: forms.Case, limited: dict, full: dict | None = None) -> list[s
     return problems
 
 
+def against_python(case: forms.Case, observed: dict) -> list[str]:
+    """Where a result for a case of the time profile differs from Python's rows."""
+    answers = engines.answers(case, rows(case, "t"), rows(case, "u"))
+    wanted = [tuple(encode(value) for value in row) for row in answers]
+    problems = []
+    for target, result in observed.items():
+        seen = [tuple(row) for row in result.get("rows", ())]
+        if why := engines.disagreement(case, seen, wanted):
+            problems.append(f"{target}: {why}: {seen} != Python's {wanted}")
+    return problems
+
+
 # ---- the campaign: containers, compile_query and execute() ----
 
 
@@ -396,7 +443,13 @@ def _inputs(case: forms.Case) -> tuple:
     def column(kind: str) -> Any:
         if kind in forms.DECIMALS:
             return pa.decimal128(*map(int, kind[8:-1].split(",")))
-        return {"Int": pa.int64(), "Bool": pa.bool_()}[kind]
+        return {
+            "Int": pa.int64(),
+            "Bool": pa.bool_(),
+            "Date": pa.date32(),
+            "Timestamp": pa.timestamp("us"),
+            "Instant": pa.timestamp("us", "UTC"),
+        }[kind]
 
     return tuple(
         DuckDBArrowInput(
@@ -458,7 +511,8 @@ def _resource(target: str, directory: Path) -> Any:
 
 def _prepare(resource: Any) -> tuple:
     """Acquire the container, the reader role and the ``app`` namespace, and
-    return the public access and deployment premise of its route."""
+    return the public access and deployment premise of its route, which reads the
+    tables' key from the data: they have no index."""
     from _pietto_execution_api_mysql_native import _configure_tls
     from _pietto_execution_source_assurance_probe import manager
 
@@ -485,7 +539,7 @@ def _prepare(resource: Any) -> tuple:
                 password,
                 "disable",
             ),
-            PostgresDeploymentPremise(schemas=("app", "pg_catalog")),
+            PostgresDeploymentPremise(schemas=("app", "pg_catalog"), verify="data"),
         )
     _configure_tls(resource)
     manager(
@@ -510,7 +564,7 @@ def _prepare(resource: Any) -> tuple:
             str(resource.ca_path),
             "pietto_query@%",
         ),
-        MySQLDeploymentPremise(schemas=("app",)),
+        MySQLDeploymentPremise(schemas=("app",), verify="data"),
     )
 
 
@@ -593,7 +647,7 @@ def campaign(directory: Path, seeds: range, profile: str = PROFILE) -> dict:
         "disagreements": [],
     }
     with _engines(directory, directory, report) as (resources, endpoints):
-        if profile == forms.DECIMAL:
+        if profile != PROFILE:
             endpoints["duckdb"] = None  # in process, over the case's own rows
         for seed in seeds:
             case = forms.generate(seed, profile)
@@ -607,6 +661,8 @@ def campaign(directory: Path, seeds: range, profile: str = PROFILE) -> dict:
             if case.limit is not None and not promised(case):
                 full = _observe(replace(case, limit=None), work / "full", endpoints)
             problems = compare(case, limited, full)
+            if profile == forms.TIME:
+                problems += against_python(case, limited)
             report["cases"].append(
                 {
                     "seed": seed,
@@ -701,7 +757,7 @@ def _open(target: str, manager: bool = False) -> Any:
         raw=True,
         consume_results=True,  # the rows that ``_asked`` leaves unread
         charset="utf8mb4",
-        collation="utf8mb4_0900_bin",
+        collation="utf8mb4_0900_ai_ci",  # an ordinary client's
         ssl_ca=ca_path,
         ssl_verify_cert=True,
         connection_timeout=20,
@@ -712,7 +768,7 @@ def _open(target: str, manager: bool = False) -> Any:
 def _decoders() -> dict[int, Any]:
     from mysql.connector.constants import FieldType as kind
 
-    exact = (kind.TINY, kind.SHORT, kind.INT24, kind.LONG, kind.LONGLONG)
+    exact = (kind.TINY, kind.SHORT, kind.INT24, kind.LONG, kind.LONGLONG, kind.YEAR)
     return (
         dict.fromkeys(exact, int)
         | dict.fromkeys((kind.FLOAT, kind.DOUBLE), float)
@@ -777,6 +833,17 @@ def _asked(
         return {"fails": plans.failure(error.errno, str(error.msg))}
 
 
+def _told(connection: Any, sql: str) -> list:
+    """The one row that MySQL answers about its session. A full server can fail
+    even that, while others hold the room that it needs, so ask again."""
+    for pause in (0, 1, 2, 4, 8):
+        time.sleep(pause)
+        answer = _asked("mysql", connection, sql)
+        if "rows" in answer:
+            return answer["rows"][0]
+    raise ValueError(f"MySQL does not answer {sql}: {answer['fails']}")
+
+
 def _session(target: str, setting: str = "", manager: bool = False) -> Any:
     """This process's connection of ``target`` under ``setting``. A new one
     takes the server's global values, which ``hold`` has set, and must read
@@ -799,14 +866,13 @@ def _session(target: str, setting: str = "", manager: bool = False) -> Any:
         with connection.cursor() as cursor:
             cursor.execute("SET SESSION max_execution_time = 10000")
         for name, value in _HOLD["settings"][setting].items():
-            held = _asked(target, connection, f"SELECT @@{name}")["rows"][0][0]
+            held = _told(connection, f"SELECT @@{name}")[0]
             wanted = {"ON": "1", "OFF": "0"}.get(str(value), str(value)).split(",")
             if not set(wanted) <= set(str(held).split(",")):
                 raise _NotHeld(f"{setting}: {name} is {held}")
         for switches in _HOLD["fixed"]:
             hint = f"/*+ SET_VAR(optimizer_switch='{switches}') */"
-            seen = _asked(target, connection, f"SELECT {hint} @@optimizer_switch")
-            held = str(seen["rows"][0][0])
+            held = _told(connection, f"SELECT {hint} @@optimizer_switch")[0]
             if not set(switches.split(",")) <= set(held.split(",")):
                 raise _NotHeld(f"{setting}: with {switches} a statement has {held}")
         if setting in plans.MEASURED:
@@ -820,7 +886,7 @@ def _status(connection: Any, setting: str) -> int:
     """What the session has of the thing that ``setting`` is there for, that of
     the question itself among them."""
     status = f"SHOW SESSION STATUS LIKE '{plans.MEASURED[setting]}'"
-    return int(_asked("mysql", connection, status)["rows"][0][1])
+    return int(_told(connection, status)[1])
 
 
 def _spelled(target: str, sql: str, index: int | str) -> str:
@@ -867,11 +933,13 @@ def _load(job: tuple[str, int]) -> None:
     connection = _session(target, manager=True)
     _run(connection, _held(fields, data, target, index))
     for name, rows in (("t", data.t), ("u", data.u)):
-        read = f"SELECT * FROM d{index}.{name} ORDER BY id"
-        held = _asked(target, connection, read).get("rows", ())
-        if [list(map(plans.normal, r)) for r in held] != [
-            list(map(plans.normal, r)) for r in rows
-        ]:
+        read = f"SELECT * FROM d{index}.{name}"
+        held = _asked(target, connection, read, most=len(rows)).get("rows", ())
+        found, wrote = (
+            sorted(repr(list(map(plans.normal, row))) for row in part)
+            for part in (held, rows)
+        )
+        if found != wrote:
             raise ValueError(f"{target} does not hold the rows of {data.name}.{name}")
 
 
@@ -888,45 +956,47 @@ def _postgres(program: Any, sql: dict, index: int | str, held: tuple) -> dict:
     if "members" in sql:
         query = _spelled("postgres", sql["members"], index)
         members = _asked("postgres", session, query, most=sys.maxsize)
-        if "rows" in members:  # or no class is known, and every sign counts
+        if "rows" in members:  # or no class is known, and every rounding counts
             one["members"] = members
-    elif program.merged or program.sums:
+    elif program.sums:
         one["members"] = plans.values_named(program, *held)
     return one
 
 
 # What PostgreSQL leaves unjudged on a table.
 _UNREAD = (
-    "timeout",
+    *plans._SERVERS_OWN,
     "more rows than are read",
-    "fewer columns than `merged` and `sums` name",
+    "fewer columns than `sums` names",
 )
 
 
 def _reference(job: tuple[int, list[int]]) -> list[dict]:
     """PostgreSQL's result of a statement on each of the tables: its kind of
-    failure, or the hash of its rows."""
+    failure, or the hash of its rows, which no result has where a zero is wrong."""
     number, indices = job
     program, sql = _HOLD["statements"][number]
-    named, seen = (*program.merged, *program.sums), []
+    seen = []
     for index in indices:
         text = _spelled("postgres", sql["postgres"], index)
         one = _asked("postgres", _session("postgres"), text)
         if len(one.get("rows", ())) > plans.MAX_ROWS:
-            one = {"fails": _UNREAD[1]}
-        elif one.get("rows") and max(named, default=0) >= len(one["rows"][0]):
-            one = {"fails": _UNREAD[2]}
+            one = {"fails": _UNREAD[-2]}
+        elif one.get("rows") and max(program.sums, default=0) >= len(one["rows"][0]):
+            one = {"fails": _UNREAD[-1]}
         elif "rows" in one:
-            one = {"key": _hash(plans.canonical(program, one["rows"]))}
+            wrong = plans.wrong_zero(program, one["rows"])
+            key = b"" if wrong else _hash(plans.canonical(program, one["rows"]))
+            one = {"key": key}
         seen.append(one)
     return seen
 
 
 def _observed(job: tuple[str, int, list[tuple]]) -> tuple:
     """MySQL's results of a statement under a setting on each of the tables,
-    as (outcome, ``key`` of rows that are the same), with its warnings, the
-    steps of its plans and, of its runs over many rows, how many did what the
-    setting is there for."""
+    as (outcome, ``key`` of rows that are the same, the failures behind it), with
+    its warnings, the steps of its plans and, of its runs over many rows, how many
+    did what the setting is there for."""
     setting, number, wanted = job
     program, sql = _HOLD["statements"][number]
     outcomes, wrote = [], [0, 0]
@@ -946,18 +1016,25 @@ def _observed(job: tuple[str, int, list[tuple]]) -> tuple:
         if data.explained:
             tree = _asked("mysql", connection, f"EXPLAIN FORMAT=TREE {text}")
             steps.update(plans.steps(tree["rows"][0][0]) if "rows" in tree else ())
-        if "key" in reference and "key" in seen:
-            if (
-                "rows" not in seen
-                or _hash(plans.canonical(program, seen["rows"])) == reference["key"]
-            ):
-                outcomes.append(("same", seen["key"]))
-                continue
+        if "key" in seen and (
+            "rows" not in seen  # these bytes were the same in an earlier setting
+            or "key" in reference
+            and _hash(plans.canonical(program, seen["rows"])) == reference["key"]
+        ):
+            outcomes.append(("same", seen["key"], ""))
+            continue
         # The bytes differ, or one fails: now by the whole rule.
         one = _postgres(program, sql, index, _HOLD["data"][index])
         words = plans.difference(program, one, seen)
+        most = max(len(side.get("rows", ())) for side in (one, seen))
+        if "fails" in reference and most > plans.MAX_ROWS:
+            # The answer that did not fail is cut, and may yet fail: MySQL's after
+            # the rows read here, PostgreSQL's under its plan of a moment ago.
+            words = "left to the plan"
         same = "both fail" if "fails" in seen else "same"
-        outcomes.append((words or same, None if words else seen.get("key")))
+        why = " / ".join(side["fails"] for side in (one, seen) if "fails" in side)
+        key = None if words else seen.get("key")
+        outcomes.append((words or same, key, why))
     return number, outcomes, warned, steps, wrote
 
 
@@ -1131,7 +1208,7 @@ def _set(resource: Any, setting: str) -> None:
 
 
 def _references(
-    readers: Any, statements: list, held: list, end: float
+    readers: Any, statements: list, held: list[dict[int, str]], end: float
 ) -> tuple[dict, list]:
     """For each statement the tables it is judged on, each with PostgreSQL's
     result; and what is not judged."""
@@ -1147,7 +1224,7 @@ def _references(
         wanted[number] = []
         for i, one in zip(indices, results):
             if one.get("fails") in _UNREAD:
-                where = [program.clause, program.beside, mode, data[i][1].name]
+                where = [program.clause, program.beside, mode, held[plan][i]]
                 unjudged.append([plan, *where, one["fails"]])
             else:
                 wanted[number].append((i, one))
@@ -1172,15 +1249,15 @@ def _pass(readers: Any, jobs: list, report: dict, statements: list, end: float) 
             before = record["written"].get(setting, (0, 0))
             record["written"][setting] = [a + b for a, b in zip(before, wrote)]
         where = plan, program.clause, program.beside, mode, setting
-        for (index, one), (outcome, key) in zip(wanted, outcomes):
+        for (index, one), (outcome, key, why) in zip(wanted, outcomes):
             cells[*where, outcome] += 1
             if key:  # the next settings mostly give the same bytes
                 one.setdefault("known", set()).add(key)
-            data = _HOLD["data"][index][1]
-            if data.t and outcome not in plans.UNJUDGED:
+            if _HOLD["data"][index][1].t and outcome not in plans.UNJUDGED:
                 judged[plan].add(number)
             if outcome not in plans.ALIKE:
-                found = [number, index, data.name, setting, outcome]
+                name = _HOLD["names"][plan][index]
+                found = [number, index, name, setting, outcome, why]
                 record["differences"].append(found)
         for code, count in warned.items():
             cells[*where, f"warning {code}"] += count
@@ -1200,7 +1277,7 @@ def _examples(record: dict, statements: list, resource: Any, end: float) -> None
         return program.clause, found[4], program.beside, mode
 
     def plainness(found: list) -> tuple:
-        number, index, _, setting, _ = found
+        number, index, _, setting, *_ = found
         _, program, _, sql = statements[number]
         size = len(_HOLD["data"][index][1].t)
         return size, bool(program.beside), setting != "default", len(sql["mysql"])
@@ -1214,10 +1291,11 @@ def _examples(record: dict, statements: list, resource: Any, end: float) -> None
     for key in sorted(chosen, key=lambda key: first[key[:2]] != key):
         if time.monotonic() > end:
             return
-        number, index, _, setting, words = chosen[key]
+        number, index, name, setting, words, _ = chosen[key]
         _set(resource, setting)
         shown = _example(number, index, setting, words, end)
-        record["examples"].append({"mode": statements[number][2]} | shown)
+        shown |= {"mode": statements[number][2], "data": name}
+        record["examples"].append(shown)
 
 
 def hold(directory: Path, seconds: float = HOLD_SECONDS) -> dict:
@@ -1233,16 +1311,17 @@ def hold(directory: Path, seconds: float = HOLD_SECONDS) -> dict:
     report["status"] = "PARTIAL"
     _write(report, directory)  # the digests, before the first statement runs
     tables: dict[str, int] = {}
-    data, held = [], []
+    data: list = []
+    held: list[dict[int, str]] = []
     for plan in opened:
-        held.append([])
+        held.append({})  # its tables, with its own names for them
         for each in plans.data(plan):
             # By their text: as values, -0.0 == 0.0 would join two tables.
-            key = repr((plan.fields, each.t, each.u, each.keyed))
+            key = repr((plan.fields, each.t, each.u, each.keyed, each.values))
             if key not in tables:
                 tables[key] = len(data)
                 data.append((plan.fields, each))
-            held[-1].append(tables[key])
+            held[-1].setdefault(tables[key], each.name)
     work = directory / f"hold-{len(report['holds'])}"
     work.mkdir(mode=0o700)
 
@@ -1302,6 +1381,7 @@ def hold(directory: Path, seconds: float = HOLD_SECONDS) -> dict:
                     for target, r in resources.items()
                 },
                 data=data,
+                names=held,
                 statements=[(program, sql) for _, program, _, sql in statements],
                 settings=order,
                 fixed=sorted(
@@ -1342,7 +1422,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--directory", type=Path, required=True)
     parser.add_argument("--first", type=int, default=SEEDS.start)
     parser.add_argument("--stop", type=int, default=SEEDS.stop)
-    parser.add_argument("--profile", choices=(PROFILE, forms.DECIMAL), default=PROFILE)
+    profiles = (PROFILE, forms.DECIMAL, forms.TIME)
+    parser.add_argument("--profile", choices=profiles, default=PROFILE)
     args = parser.parse_args(argv)
     report = campaign(args.directory, range(args.first, args.stop), args.profile)
     print(report["status"], len(report["cases"]), report.get("disagreements"))

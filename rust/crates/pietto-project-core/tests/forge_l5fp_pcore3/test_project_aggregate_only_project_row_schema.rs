@@ -107,6 +107,7 @@ fn test_aggregate_carriers_are_exact_frozen_slots_defensive_and_fail_closed() {
                 kind: ProjectResolvedTypeKind::Unknown,
                 symbol: None,
                 nested: None,
+                digits: Default::default(),
             })
         }),
         field_with(field, |f| f.nullability = N::Unknown),
@@ -188,6 +189,7 @@ fn test_unknown_missing_and_empty_inputs_have_no_partial_candidate() {
             kind: ProjectResolvedTypeKind::Unknown,
             symbol: None,
             nested: None,
+            digits: Default::default(),
         });
         f.nullability = N::Unknown;
     });
@@ -232,8 +234,12 @@ fn test_unknown_missing_and_empty_inputs_have_no_partial_candidate() {
 fn test_composition_retains_every_aggregate_occurrence() {
     let cases: [(&str, N, &[&str]); 3] = [
         ("coalesce(sum(amount), 0)", N::NonNull, &["sum"]),
-        ("sum(amount) + sum(amount)", N::Unknown, &["sum", "sum"]),
-        ("sum(amount) * 100 / count()", N::Unknown, &["sum", "count"]),
+        ("sum(amount) + sum(amount)", N::NonNull, &["sum", "sum"]),
+        (
+            "sum(amount) * 100 / count()",
+            N::Nullable,
+            &["sum", "count"],
+        ),
     ];
     for (n, (expression, nullable, functions)) in cases.into_iter().enumerate() {
         let mut i = inputs(

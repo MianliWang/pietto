@@ -1,6 +1,6 @@
 //! pietto.execution's `save`, `relay_live`, `save_recoverable` and `recover` over
 //! pietto-execution (route key api.execution, lead ruling R-W9-30): the other readers of
-//! `CompiledQuery._template`. Each returns `("ok", *reply fields)` or `("request", *failure)`;
+//! `CompiledQuery._template`. Each returns `("ok", *reply fields)` or `("request", Failure)`;
 //! the shell builds its own SaveReply or RelayReply, whose cleanup handle keeps this crate's
 //! [`PendingCleanup`] as `_pending`.
 use std::sync::Arc;
@@ -8,14 +8,14 @@ use std::sync::Arc;
 use pyo3::IntoPyObjectExt;
 use pyo3::prelude::*;
 
-use pietto_execution::execution::_errors::{ExecutionError, RequestRejected};
+use pietto_execution::execution::_errors::{ExecutionError, Failure, RequestRejected};
 use pietto_execution::execution::_r2;
 use pietto_execution::execution::_relay::{self, RelayCloseHandle, RelayError};
 use pietto_execution::execution::_saved::{self, SaveCloseHandle, SaveReply};
 use pietto_execution::execution::_workspace::OperationReply;
 
 use crate::_native::{compatibility, detached, request_failed, request_refusal};
-use crate::execution::{py_error, value};
+use crate::execution::{py_error, py_failure, value};
 use pietto_execution::py::Value;
 
 /// A reply's cleanup: the Python SaveCloseHandle or RelayCloseHandle keeps it as `_pending` and
@@ -59,7 +59,7 @@ fn replayed<T>(
 }
 
 /// A reply's fields: `(workspace, operation, job, generation, admission, terminal, settlement,
-/// cleanup)`, the operation as `operation_result` gives it.
+/// cleanup, failure)`, the operation as `operation_result` gives it.
 #[allow(clippy::too_many_arguments)] // the reply's fields, in its order
 fn fields<'py, C: IntoPyObject<'py>>(
     py: Python<'py>,
@@ -71,13 +71,16 @@ fn fields<'py, C: IntoPyObject<'py>>(
     terminal: impl IntoPyObject<'py>,
     settlement: &Option<String>,
     cleanup: Option<C>,
+    failure: Option<&Failure>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let operation = match operation {
         Some(found) => crate::workspace::operation(py, found)?.into_any(),
         None => py.None().into_bound(py),
     };
+    let failure = failure.map(|failure| py_failure(py, failure)).transpose()?;
     (
         "ok", workspace, operation, job, generation, admission, terminal, settlement, cleanup,
+        failure,
     )
         .into_bound_py_any(py)
 }
@@ -129,6 +132,7 @@ fn saved<'py>(
             &reply.terminal,
             &reply.settlement,
             (reply.cleanup.clone()).map(|handle| PendingCleanup(Cleanup::Save(handle))),
+            reply.failure.as_ref(),
         ),
         Err(error) => request_refusal(py, &error),
     }
@@ -324,6 +328,7 @@ pub(crate) fn relay_live<'py>(
             &reply.terminal,
             &reply.settlement,
             (reply.cleanup.clone()).map(|handle| PendingCleanup(Cleanup::Relay(handle))),
+            reply.failure.as_ref(),
         ),
         Err(error) => request_refusal(py, &error),
     }

@@ -18,6 +18,8 @@
 //! (`PIETTO_FINITE_READER=<dump.jsonl>`): the checked finite reader over sources of the batch
 //! `build_owned_batch` makes, its pulls, final state, descriptors and completion.
 //!
+//! `an_average_of_nothing_is_null_beside_a_sum_of_zero` states its facts itself.
+//!
 //! `interop_matches_the_oracle` runs `tools/results/dump_interop.py`'s facts
 //! (`PIETTO_INTEROP=<dump.jsonl>`): managed batches (transfers, requested schemas, close, limits,
 //! leases, imports), managed streams (`manage_stream`, `import_stream`, `ingest_reader`: pulls,
@@ -28,7 +30,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use arrow_array::{RecordBatch, RecordBatchIterator, new_null_array};
+use arrow_array::{Float64Array, RecordBatch, RecordBatchIterator, new_null_array};
 use arrow_buffer::Buffer;
 use arrow_schema::Schema;
 use pietto_ast::ast_nodes::Ast;
@@ -193,6 +195,7 @@ fn observation(value: &Value) -> ProducerObservation {
                 collation: text(&t[2]),
                 padding: text(&t[3]),
                 storage_length: opt_int(&t[4]),
+                labels: None,
             })
         }
     };
@@ -577,6 +580,7 @@ fn dump_path(variable: &str, fixture: &str) -> PathBuf {
 
 #[test]
 fn outputs_and_bindings_match_the_oracle() {
+    let _floats = pietto_syntax::forge_float_literals::read();
     let path = dump_path("PIETTO_OUTPUT_BINDING", "output_binding.jsonl");
     let mut tally = Tally::default();
     let artifacts = each_owner(&path, "output_binding", &mut tally, run_owner);
@@ -619,6 +623,7 @@ fn slot_values(description: &Description) -> Vec<PyValue> {
                     ScalarValue::Bool(b) => PyValue::Bool(*b),
                     ScalarValue::Int(i) => PyValue::Int(PyInt::from(*i)),
                     ScalarValue::Float(f) => PyValue::Float(*f),
+                    ScalarValue::Decimal(_) => unreachable!("no slot holds a Decimal"),
                     ScalarValue::Str(s) => PyValue::Str(PyStr::from(s.as_str())),
                 },
                 other => panic!("slot literal value {other:?}"),
@@ -642,7 +647,7 @@ fn compiled_outputs_match_the_oracle() {
         if has(&line, "skip") || text(field(&line, "outcome")) != "ok" {
             continue;
         }
-        let raw = text(field(&line, "payload"));
+        let raw = crate::recorded_orders::placed(&text(field(&line, "payload")));
         let (description, producer) = decode(raw.as_bytes()).expect("an oracle payload decodes");
         let values = slot_values(&description);
         let root =
@@ -996,6 +1001,7 @@ fn arrow_owner(
 
 #[test]
 fn arrow_batches_match_the_oracle() {
+    let _floats = pietto_syntax::forge_float_literals::read();
     let path = dump_path("PIETTO_ARROW_BATCHES", "arrow_batches.jsonl");
     let mut tally = Tally::default();
     let artifacts = each_owner(&path, "arrow_batches", &mut tally, arrow_owner);
@@ -1347,6 +1353,7 @@ fn reader_owner(
 
 #[test]
 fn finite_reader_matches_the_oracle() {
+    let _floats = pietto_syntax::forge_float_literals::read();
     let path = dump_path("PIETTO_FINITE_READER", "finite_reader.jsonl");
     let mut tally = Tally::default();
     let artifacts = each_owner(&path, "finite_reader", &mut tally, reader_owner);
@@ -1361,6 +1368,179 @@ fn finite_reader_matches_the_oracle() {
         tally.failures.join("\n")
     );
     assert!(tally.equal > 0, "{summary}");
+}
+
+const AVERAGE_BESIDE_SUM: &str = r#"shape Row:
+    id: Int
+    f0: Float | None
+    f1: Text
+
+source t: Row = postgres.table("app.t")
+
+query q:
+    from t
+    where id > -2000
+    group by:
+        f1
+        id
+    select:
+        f1
+        id
+        a0 = avg(f0)
+        a1 = sum(f0)
+    order by:
+        f1 desc
+        id
+"#;
+const AVERAGE_BESIDE_SUM_CONTRACT: &str = r#"{"environment": [
+  {"key": "operator_environment", "scope": "statement", "value": "builtin_only"},
+  {"key": "client_encoding", "scope": "statement", "value": "UTF8"},
+  {"key": "identifier_case", "scope": "statement", "value": "quoted_exact"},
+  {"key": "parameter_protocol", "scope": "statement", "value": "postgres_extended"}],
+ "format": "pietto.emission-contract.v1",
+ "sources": [{"fields": [
+   {"column": "id", "name": "id", "ordinal": 0, "representation": {"nullable": false,
+    "domain": {"kind": "int_range", "max": "1000", "min": "-1000"}, "storage": {"kind": "pg_int8"}}},
+   {"column": "f0", "name": "f0", "ordinal": 1, "representation": {"nullable": true,
+    "domain": {"format": "binary64", "kind": "finite_float"}, "storage": {"kind": "pg_float8"}}},
+   {"column": "f1", "name": "f1", "ordinal": 2, "representation": {"nullable": false,
+    "domain": {"collation": "C", "encoding": "UTF8", "kind": "text", "max_characters": 16,
+     "padding": "NO PAD"}, "storage": {"kind": "pg_text"}}}],
+  "premises": [{"key": "row_domain_matches", "scope": "source", "value": true},
+   {"key": "read_only_object", "scope": "source", "value": true}],
+  "relation": {"name": "t", "namespace": "app"}, "scan": "relation_rows",
+  "selector": {"kind": "source", "module": "main.pietto", "name": "t"}}],
+ "target": {"family": "postgres", "release": "18.6"}}"#;
+
+/// `avg(f0)` beside `sum(f0)`, where one group has no value of `f0`: None beside 0.0, under both
+/// literal policies, through the binding, the batch, the reader and the frame. A None for the sum
+/// is no value of its column.
+#[test]
+fn an_average_of_nothing_is_null_beside_a_sum_of_zero() {
+    let _floats = pietto_syntax::forge_float_literals::read();
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("average_beside_sum");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("dir");
+    for (name, content) in [
+        (
+            "pietto.toml",
+            "schema_version = 2\n\n[sources]\ninclude = [\"*.pietto\"]\n",
+        ),
+        ("main.pietto", AVERAGE_BESIDE_SUM),
+        ("contract.json", AVERAGE_BESIDE_SUM_CONTRACT),
+    ] {
+        std::fs::write(root.join(name), content).expect("file");
+    }
+    let context = _prepare_emission_context(&root, &"contract.json".into())
+        .ok()
+        .expect("context");
+    let of = |ordinal: i64, label: &str, storage: &str, domain: &str, carrier: &str| {
+        let mut seen = ProducerObservation::new(ordinal, label, "postgres", storage);
+        seen.domain = domain.to_owned();
+        seen.carrier = carrier.to_owned();
+        seen
+    };
+    let mut name = of(0, "f1", "pg_text", "text", "str");
+    name.text = Some(TextObservation {
+        max_characters: Some(16),
+        encoding: "UTF8".to_owned(),
+        collation: "C".to_owned(),
+        padding: "NO PAD".to_owned(),
+        storage_length: None,
+        labels: None,
+    });
+    let mut id = of(1, "id", "pg_int8", "int_range", "int");
+    (id.lower, id.upper) = (Some(-1000), Some(1000));
+    let seen = [
+        name,
+        id,
+        of(2, "a0", "pg_float8", "finite_float", "float"),
+        of(3, "a1", "pg_float8", "finite_float", "float"),
+    ]
+    .map(Observed::Scalar);
+    let rows = |sum_of_nothing: Cell| {
+        let row = |name: &str, id: i64, mean: Cell, sum: Cell| {
+            let id = Cell::Int(PyInt::from(id));
+            Cell::Tuple(vec![Cell::Str(PyStr::from(name)), id, mean, sum])
+        };
+        Cell::List(vec![
+            row("aézaéza", 1000, Cell::Float(-1.5), Cell::Float(-1.5)),
+            row("", -1000, Cell::Float(0.0), Cell::Float(0.0)),
+            row("", -999, Cell::None, sum_of_nothing),
+        ])
+    };
+    for policy in [
+        ProjectSQLLiteralPolicy::PreserveLiterals,
+        ProjectSQLLiteralPolicy::BindSafeLiterals,
+    ] {
+        let emitted = _emit_owner(&context, &context.owners[0], "postgres", policy, false);
+        let Outcome::EmissionOutcome(outcome) = emitted else {
+            panic!("no emission");
+        };
+        let artifact = InspectionArtifact::Project(outcome.artifact.clone().expect("VERIFIED"));
+        let output = prepare_output(&artifact, None).expect("output");
+        let producer = bind_producer(
+            &output.contract,
+            &artifact,
+            &seen,
+            None,
+            Some(output.clone()),
+        )
+        .expect("producer");
+        let binding = bind_arrow(&producer, None, None, None, None, None).expect("binding");
+        let fields = binding.schema.fields().iter();
+        let fields: Vec<_> = fields
+            .map(|f| (f.name().as_str(), f.is_nullable()))
+            .collect();
+        assert_eq!(
+            fields,
+            [("f1", false), ("id", false), ("a0", true), ("a1", false)]
+        );
+
+        let limits = BatchLimits::default();
+        let refused = build_owned_batch(&binding, &rows(Cell::None), &limits);
+        let refused = raised(refused, |_| Value::Null);
+        assert_eq!(refused, object("err", s("NULL")));
+        let batch = build_owned_batch(&binding, &rows(Cell::Float(0.0)), &limits).expect("batch");
+        let floats = |at: usize| -> Vec<Option<f64>> {
+            let column = batch.column(at).as_any().downcast_ref::<Float64Array>();
+            column.expect("floats").iter().collect()
+        };
+        assert_eq!(floats(2), [Some(-1.5), Some(0.0), None]);
+        assert_eq!(floats(3), [Some(-1.5), Some(0.0), Some(0.0)]);
+        // The text has 4 offsets of 4 bytes and 9 bytes, each other column 3 values of 8, and the
+        // average alone a byte of validity. The charge counts such a byte for every column.
+        let held = _checked_batch_usage(&Carrier::from(&batch), &binding, &producer, &limits);
+        assert_eq!(held.ok(), Some((16 + 9 + 3 * 24 + 4, 16 + 9 + 3 * 24 + 1)));
+
+        let twice = || {
+            let batches = vec![Ok(batch.clone()), Ok(batch.clone())];
+            source(RecordBatchIterator::new(batches, binding.schema.clone()))
+        };
+        let whole = FiniteReaderLimits::default();
+        let mut pulled = open_finite_reader(&binding, twice(), Some(6), &whole).expect("open");
+        for expected in [Some(&batch), Some(&batch), None] {
+            assert_eq!(pulled.read_next_batch().expect("pull").as_ref(), expected);
+        }
+        let done = pulled.completion().expect("completion").expect("complete");
+        assert_eq!(
+            (done.rows, done.batches, done.charge, done.pulls),
+            (6, 2, 202, 3)
+        );
+        let mut claimed = open_finite_reader(&binding, twice(), Some(6), &whole).expect("open");
+        claimed._claim().expect("claim");
+        let refused = raised(claimed.read_next_batch(), |_| Value::Null);
+        assert_eq!(refused, object("err", s("READER_CLAIMED")));
+
+        let ipc = IPCLimits::default();
+        let frame = encode_ipc(&binding, twice(), Some(6), &whole, &ipc).expect("frame");
+        let stream = std::io::Cursor::new(frame[_HEADER_SIZE..].to_vec());
+        let read = arrow_ipc::reader::StreamReader::try_new(stream, None).expect("stream");
+        let read: Vec<_> = read.map(|part| part.expect("part")).collect();
+        assert_eq!(read, [batch.clone(), batch.clone()]);
+        let opened = open_ipc(&binding, Buffer::from_vec(frame), 6, &whole, &ipc);
+        assert!(opened.is_ok());
+    }
 }
 
 /// An object with its keys in the oracle's (`sort_keys`) order.

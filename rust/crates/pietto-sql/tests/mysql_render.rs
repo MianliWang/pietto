@@ -6,8 +6,8 @@
 use pietto_ast::ast_nodes::{Date, DateTime};
 use pietto_ir::ir::model::StaticValue;
 use pietto_sql::sql::mysql_render::{
-    MYSQL_ALIAS_MAX_CHARACTERS, MYSQL_IDENTIFIER_MAX_CHARACTERS, quote_identifier,
-    quote_qualified_identifier, render_literal,
+    MYSQL_ALIAS_MAX_CHARACTERS, MYSQL_IDENTIFIER_MAX_CHARACTERS, apart_text_literal,
+    quote_identifier, quote_qualified_identifier, render_literal,
 };
 use pietto_sql::sql::render::SqlErrorKind;
 
@@ -106,8 +106,8 @@ fn scalar_literals_render_under_the_mysql_contract() {
         (StaticValue::Bool(false), "FALSE"),
         (StaticValue::Int(42), "42"),
         (StaticValue::Int(-7), "-7"),
-        (StaticValue::Float(1.5), "1.5"),
-        (StaticValue::Float(-0.0), "-0.0"),
+        (StaticValue::Float(1.5), "1.5e0"),
+        (StaticValue::Float(-0.0), "-0.0e0"),
         (StaticValue::Str("Alice".into()), "'Alice'"),
         (StaticValue::Str("O'Reilly".into()), "'O''Reilly'"),
         (StaticValue::Str("你好".into()), "'你好'"),
@@ -145,4 +145,40 @@ fn invalid_text_and_non_finite_floats_are_refused() {
             "MySQL float literals must be finite"
         );
     }
+}
+
+/// Two texts of one statement never have one JSON document, however a collation folds them.
+#[test]
+fn an_apart_text_is_a_numbered_json_document() {
+    let hex = |document: &str| {
+        let hex: String = document.bytes().map(|b| format!("{b:02x}")).collect();
+        format!("_utf8mb4 X'{hex}'")
+    };
+    for (text, number, document, length) in [
+        ("A", 1, "'[\"A\", 1]'".to_owned(), 1),
+        ("", 2, "'[\"\", 2]'".to_owned(), 0),
+        ("it's", 3, "'[\"it''s\", 3]'".to_owned(), 4),
+        ("已付款 😀", 12, "'[\"已付款 😀\", 12]'".to_owned(), 5),
+        // The document holds a backslash, which NO_BACKSLASH_ESCAPES reads otherwise.
+        ("say \"hi\"", 4, hex(r#"["say \"hi\"", 4]"#), 8),
+        (r"a\b", 5, hex(r#"["a\\b", 5]"#), 3),
+        (
+            "\u{1}\n\u{1f}\u{7f}",
+            6,
+            hex("[\"\\u0001\\u000a\\u001f\u{7f}\", 6]"),
+            4,
+        ),
+    ] {
+        assert_eq!(
+            apart_text_literal(text, number).map_err(|error| error.message),
+            Ok(format!(
+                "JSON_VALUE({document}, _utf8mb4'$[0]' RETURNING CHAR({length}))"
+            )),
+        );
+    }
+    let error = apart_text_literal("a\0", 1).map_err(|error| error.message);
+    assert_eq!(
+        error,
+        Err("MySQL string literal must not contain NUL".to_owned())
+    );
 }

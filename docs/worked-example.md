@@ -360,7 +360,7 @@ relationship member_rides(member: Member, counted: MemberRides): member.id == co
 `report.pietto` imports them; as a single file it knows none of the imported
 names, so the block shows the codes a single-file check reports:
 
-```pietto PIE-S2708 PIE-S2301 PIE-S2103 PIE-S2301 PIE-S2301
+```pietto PIE-S2708 PIE-S2301 PIE-S2103 PIE-S2301 PIE-S2301 project PIE-S2701
 from "models.pietto" import (
     source members,
     source rides,

@@ -352,6 +352,7 @@ fn test_computed_literal_call_and_nested_partition_shapes_use_pie_s2103() {
                         callee: NameOrDotted::NameExpr(callee),
                         arguments: vec![label],
                         aggregate_order_by: Vec::new(),
+                        by: None,
                     }))
                 }
                 3 => {

@@ -422,7 +422,7 @@ pub fn _modern_only_context(c: &Cst<'_>, node: u32) -> bool {
                 .iter()
                 .any(|step| c.rule(*step, RULE_whereClause).is_some())
         }
-        "windowSpec" | "qualifyInlineWindowSpec" => has(LPAREN),
+        "expressionWindow" | "qualifyInlineWindowSpec" => has(LPAREN),
         "namedWindowDeclaration" => has(LET),
         "satisfyingClause" => has(HAVING),
         "nullabilityModifier" => has(PIPE),

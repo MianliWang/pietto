@@ -9,6 +9,7 @@ shape Order:
     note: Text | None
     price: Decimal(9, 2) | None
     small: Int | None
+    id_key = unique(id)
 shape Payment:
     id: Int
     customer_id: Int | None

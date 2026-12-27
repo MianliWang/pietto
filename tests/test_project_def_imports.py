@@ -14,6 +14,8 @@ from pathlib import Path
 
 import pytest
 
+import _pietto_cli_public as cli_public
+import _pietto_project_contract as contract
 from _pietto_project_check import _check, _check_packages, _package
 from _pietto_project_package import _TreePackage
 import pietto.cli as cli
@@ -935,3 +937,39 @@ def test_fmt_keeps_a_package_target_as_written(
     assert capsys.readouterr().out == formatted
     path.write_bytes(formatted.encode())
     assert cli.main(["fmt", "--check", str(path)]) == 0
+
+
+@pytest.mark.parametrize("name", ("def pos", "source region"))
+def test_an_unknown_import_names_the_near_export_of_its_kind(
+    tmp_path: Path, name: str
+) -> None:
+    """The name that the hint gives imports, and the query of the import emits."""
+    importer = (
+        'from "main.pietto" import def pos, source region\n'
+        "query q:\n    from region\n    where pos(r_regionkey)\n    select r_name\n"
+    )
+    root = contract.project(tmp_path, "postgres")
+    main = (root / "main.pietto").read_text(encoding="utf-8")
+    (root / "main.pietto").write_text(
+        f"export def pos, source region, source nation\n{main}"
+        "def pos(x: Int) -> Bool:\n    return x > 0\n",
+        encoding="utf-8",
+    )
+    snapshot = contract.write_snapshot(tmp_path, "postgres")
+    assert contract.draft(root, "postgres", "--from", snapshot, "--write").code == 0
+
+    def emit(text: str) -> dict:
+        (root / "b.pietto").write_text(text, encoding="utf-8")
+        return cli_public.run(
+            *("emit-sql", "--project", root, "--module", "b.pietto", "--kind", "query"),
+            *("--name", "q", "--dialect", "postgres", "--format", "json"),
+            *("--emission-contract", "contract.json"),
+        ).json
+
+    refused = emit(importer.replace(name, f"{name}z", 1))["diagnostics"][0]
+    assert (refused["code"], refused["message"]) == (
+        "PIE-S2705",
+        f'Unknown imported declaration: {name}z from "main.pietto"; '
+        f"did you mean `{name.split()[1]}`?",
+    )
+    assert emit(importer)["status"] == "VERIFIED"

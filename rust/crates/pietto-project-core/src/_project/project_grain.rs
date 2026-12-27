@@ -15,8 +15,8 @@
     clippy::enum_variant_names
 )] // Python names kept (RS-6)
 
-use std::collections::{HashSet, VecDeque};
-use std::sync::{Arc, Weak};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use super::model::value_error;
 use indexmap::IndexMap;
@@ -42,9 +42,12 @@ use crate::_project::project_ir_properties::{
     ProjectIRCurrentRowShape, ProjectIRStageRowCheckpointKind,
 };
 use crate::_project::project_set_operations::ProjectSetOperation;
-use crate::_project::project_value_fds::{Mask, ProjectValueFDBasis, ProjectValueFDBasisSet};
+use crate::_project::project_value_fds::{
+    Mask, ProjectValueFDBasis, ProjectValueFDBasisSet, rule_incidents,
+};
 use crate::moved::_project::project_query_block_ir::CompiledIRReference;
 use crate::py::DefinitionOrValuesRelationDefEtcab6652 as OccDef;
+use pietto_semantic::semantic::premises::Relied;
 
 /// `eq=False` (or a plain class): Python identity, which is the allocation's address.
 macro_rules! identity_eq {
@@ -181,6 +184,8 @@ pub enum ProjectGrainFactorKind {
     DistinctDomain,
     /// `SET_DOMAIN`
     SetDomain,
+    /// The rows of one finished relation that a JOIN makes.
+    RelationDomain,
 }
 impl ProjectGrainFactorKind {
     pub const ALL: &'static [Self] = &[
@@ -188,6 +193,7 @@ impl ProjectGrainFactorKind {
         Self::GroupDomain,
         Self::DistinctDomain,
         Self::SetDomain,
+        Self::RelationDomain,
     ];
     pub fn value(self) -> &'static str {
         match self {
@@ -195,6 +201,7 @@ impl ProjectGrainFactorKind {
             Self::GroupDomain => "group_domain",
             Self::DistinctDomain => "distinct_domain",
             Self::SetDomain => "set_domain",
+            Self::RelationDomain => "relation_domain",
         }
     }
 }
@@ -344,6 +351,23 @@ impl ProjectSetGrainFactorIdentity {
     }
 }
 
+/// The rows of one finished relation whose body reads by JOIN, as one unit. Every read of the
+/// relation refers to it by its own occurrence, so no reader repeats the JOINs below.
+#[derive(Clone)]
+pub struct ProjectRelationGrainFactorIdentity {
+    pub owner: Arc<ProjectDeclarationOccurrenceIdentity>,
+    pub kind: ProjectGrainFactorKind,
+}
+py_eq!(ProjectRelationGrainFactorIdentity; hash; owner, kind);
+impl ProjectRelationGrainFactorIdentity {
+    pub fn new(owner: Arc<ProjectDeclarationOccurrenceIdentity>) -> Arc<Self> {
+        Arc::new(Self {
+            owner,
+            kind: ProjectGrainFactorKind::RelationDomain,
+        })
+    }
+}
+
 /// py: `_project/project_grain.py:191` (`eq=False`: identity)
 #[derive(Debug)]
 pub struct CompiledGrainFactorIdentity {
@@ -399,6 +423,7 @@ impl CompiledGrainFactorIdentity {
                 "aggregate" => Some(ProjectGrainFactorKind::GroupDomain),
                 "result" => Some(ProjectGrainFactorKind::DistinctDomain),
                 "set" => Some(ProjectGrainFactorKind::SetDomain),
+                "row" => Some(ProjectGrainFactorKind::RelationDomain),
                 _ => None,
             };
             if Some(self.kind) != expected
@@ -418,6 +443,7 @@ impl CompiledGrainFactorIdentity {
             let established = match self.r#ref.kind.as_str() {
                 "aggregate" => text("mode") == Some("grouped"),
                 "result" => matches!(record.get("distinct"), Ok(Value::Bool(true))),
+                "row" => text("stage") == Some("projection"),
                 _ => true,
             };
             if !established {
@@ -451,6 +477,7 @@ pub enum ProjectBaseGrainFactorIdentity {
     ProjectGroupedGrainFactorIdentity(Arc<ProjectGroupedGrainFactorIdentity>),
     ProjectDistinctGrainFactorIdentity(Arc<ProjectDistinctGrainFactorIdentity>),
     ProjectSetGrainFactorIdentity(Arc<ProjectSetGrainFactorIdentity>),
+    ProjectRelationGrainFactorIdentity(Arc<ProjectRelationGrainFactorIdentity>),
 }
 impl ProjectBaseGrainFactorIdentity {
     /// `base.kind`.
@@ -460,6 +487,7 @@ impl ProjectBaseGrainFactorIdentity {
             Self::ProjectGroupedGrainFactorIdentity(item) => item.kind,
             Self::ProjectDistinctGrainFactorIdentity(item) => item.kind,
             Self::ProjectSetGrainFactorIdentity(item) => item.kind,
+            Self::ProjectRelationGrainFactorIdentity(item) => item.kind,
         }
     }
     /// The same factor as a [`ProjectGrainFactorIdentity`].
@@ -477,18 +505,49 @@ impl ProjectBaseGrainFactorIdentity {
             Self::ProjectSetGrainFactorIdentity(item) => {
                 ProjectGrainFactorIdentity::ProjectSetGrainFactorIdentity(item.clone())
             }
+            Self::ProjectRelationGrainFactorIdentity(item) => {
+                ProjectGrainFactorIdentity::ProjectRelationGrainFactorIdentity(item.clone())
+            }
         }
     }
 }
 
+/// The hash of a value that many maps ask for, computed once. A copy of the value computes its own.
+#[derive(Default)]
+pub struct HashOnce(OnceLock<u64>);
+
+impl Clone for HashOnce {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
 /// py: `_project/project_grain.py:291`
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone)]
 pub struct ProjectJoinGrainFactorIdentity {
     pub base: ProjectBaseGrainFactorIdentity,
     pub introduction_use: Arc<ProjectIRUseRef>,
     pub nulling_joins: Vec<Arc<ProjectIRPlanNodeRef>>,
     pub source_factor: Option<Arc<ProjectJoinGrainFactorIdentity>>,
     pub kind: ProjectGrainFactorKind,
+    pub hashed: HashOnce,
+}
+py_eq!(ProjectJoinGrainFactorIdentity; base, introduction_use, nulling_joins, source_factor, kind);
+impl std::hash::Hash for ProjectJoinGrainFactorIdentity {
+    /// Each JOIN gives a factor another source factor and another name of a JOIN that can null it.
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        #[cfg(feature = "forge-counters")]
+        pietto_semantic::forge_counters::hit("ProjectJoinGrainFactorIdentity.hash");
+        state.write_u64(*self.hashed.0.get_or_init(|| {
+            let mut own = std::hash::DefaultHasher::new();
+            self.base.hash(&mut own);
+            self.introduction_use.hash(&mut own);
+            self.nulling_joins.hash(&mut own);
+            self.source_factor.hash(&mut own);
+            self.kind.hash(&mut own);
+            std::hash::Hasher::finish(&own)
+        }));
+    }
 }
 impl ProjectJoinGrainFactorIdentity {
     pub fn new(
@@ -503,6 +562,7 @@ impl ProjectJoinGrainFactorIdentity {
             introduction_use,
             nulling_joins,
             source_factor,
+            hashed: HashOnce::default(),
         };
         value.__post_init__();
         Arc::new(value)
@@ -543,6 +603,7 @@ pub enum ProjectGrainFactorIdentity {
     ProjectGroupedGrainFactorIdentity(Arc<ProjectGroupedGrainFactorIdentity>),
     ProjectDistinctGrainFactorIdentity(Arc<ProjectDistinctGrainFactorIdentity>),
     ProjectSetGrainFactorIdentity(Arc<ProjectSetGrainFactorIdentity>),
+    ProjectRelationGrainFactorIdentity(Arc<ProjectRelationGrainFactorIdentity>),
     ProjectJoinGrainFactorIdentity(Arc<ProjectJoinGrainFactorIdentity>),
     CompiledGrainFactorIdentity(Arc<CompiledGrainFactorIdentity>),
 }
@@ -554,6 +615,7 @@ impl ProjectGrainFactorIdentity {
             Self::ProjectGroupedGrainFactorIdentity(item) => item.kind,
             Self::ProjectDistinctGrainFactorIdentity(item) => item.kind,
             Self::ProjectSetGrainFactorIdentity(item) => item.kind,
+            Self::ProjectRelationGrainFactorIdentity(item) => item.kind,
             Self::ProjectJoinGrainFactorIdentity(item) => item.kind,
             Self::CompiledGrainFactorIdentity(item) => item.kind,
         }
@@ -567,11 +629,14 @@ pub struct ProjectGrainDomainFactor {
 }
 
 /// py: `_project/project_grain.py:366`
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone)]
 pub struct ProjectGrainDependencyFact {
     pub determinants: Vec<ProjectGrainFactorIdentity>,
     pub dependents: Vec<ProjectGrainFactorIdentity>,
+    /// The declared keys it rests on. Not compared.
+    pub relied: Relied,
 }
+crate::_project::project_ir::py_eq!(ProjectGrainDependencyFact; hash; determinants, dependents);
 impl ProjectGrainDependencyFact {
     /// py: line 372
     pub fn __post_init__(&self) {
@@ -655,9 +720,20 @@ pub fn _factor_mask(
                 "Grain factor positions must be distinct and in range.",
             ));
         }
-        mask = mask.or(&Mask::bit(position as usize));
+        mask.set(position as usize);
     }
     Ok(mask)
+}
+
+/// The closures that were asked of an index, by the mask of their seed: each is computed once, for
+/// however many JOINs, aggregates and candidates ask. A copy of the index starts without them.
+#[derive(Default)]
+pub struct GrainClosures(Mutex<HashMap<Mask, Arc<ProjectGrainFactorSet>>>);
+
+impl Clone for GrainClosures {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
 }
 
 /// py: `_project/project_grain.py:463`
@@ -668,6 +744,7 @@ pub struct ProjectGrainDependencyIndex {
     pub positions: IndexMap<ProjectGrainFactorIdentity, i64>,
     pub rules: Vec<Arc<ProjectCompiledGrainDependencyRule>>,
     pub incidents: Vec<Vec<i64>>,
+    pub closures: GrainClosures,
 }
 py_eq!(ProjectGrainDependencyIndex; universe, facts, rules, incidents);
 
@@ -703,13 +780,56 @@ pub fn _compile_grain_dependency_index(
             "Grain universe factors must remain distinct and ordered.",
         ));
     }
-    let rules: Vec<_> = facts
+    let rules = _dependency_rules(&positions, facts)?;
+    let incidents = _rule_incidents(&rules, universe.factors.len() as i64);
+    Ok(Arc::new(ProjectGrainDependencyIndex {
+        universe: universe.clone(),
+        facts: facts.to_vec(),
+        positions,
+        rules,
+        incidents,
+        closures: GrainClosures::default(),
+    }))
+}
+
+impl ProjectGrainDependencyIndex {
+    /// The index of `more` facts beside its own, as [`_compile_grain_dependency_index`] gives it.
+    ///
+    /// # Errors
+    /// A new fact names a factor outside the universe, or one twice.
+    #[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+    pub fn with_facts(
+        &self,
+        more: &[Arc<ProjectGrainDependencyFact>],
+    ) -> Result<Arc<Self>, PyError> {
+        let rules: Vec<_> = self
+            .rules
+            .iter()
+            .cloned()
+            .chain(_dependency_rules(&self.positions, more)?)
+            .collect();
+        Ok(Arc::new(Self {
+            universe: self.universe.clone(),
+            facts: self.facts.iter().chain(more).cloned().collect(),
+            positions: self.positions.clone(),
+            incidents: _rule_incidents(&rules, self.universe.factors.len() as i64),
+            rules,
+            closures: GrainClosures::default(),
+        }))
+    }
+}
+
+fn _dependency_rules(
+    positions: &IndexMap<ProjectGrainFactorIdentity, i64>,
+    facts: &[Arc<ProjectGrainDependencyFact>],
+) -> Result<Vec<Arc<ProjectCompiledGrainDependencyRule>>, PyError> {
+    facts
         .iter()
         .map(|fact| {
             let rule = ProjectCompiledGrainDependencyRule {
                 fact: fact.clone(),
-                lhs_mask: _factor_mask(&positions, &fact.determinants)?,
-                rhs_mask: _factor_mask(&positions, &fact.dependents)?,
+                lhs_mask: _factor_mask(positions, &fact.determinants)?,
+                rhs_mask: _factor_mask(positions, &fact.dependents)?,
             };
             if rule.lhs_mask.is_zero()
                 || rule.rhs_mask.is_zero()
@@ -721,31 +841,16 @@ pub fn _compile_grain_dependency_index(
             }
             Ok(Arc::new(rule))
         })
-        .collect::<Result<_, PyError>>()?;
-    let incidents = _rule_incidents(&rules, universe.factors.len() as i64);
-    Ok(Arc::new(ProjectGrainDependencyIndex {
-        universe: universe.clone(),
-        facts: facts.to_vec(),
-        positions,
-        rules,
-        incidents,
-    }))
+        .collect()
 }
 
 /// py: `_project/project_grain.py:534`
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 pub fn _rule_incidents(
     rules: &[Arc<ProjectCompiledGrainDependencyRule>],
     size: i64,
 ) -> Vec<Vec<i64>> {
-    let mut incidents = vec![Vec::new(); size as usize];
-    for (rule_position, rule) in rules.iter().enumerate() {
-        for (position, incident) in incidents.iter_mut().enumerate() {
-            if rule.lhs_mask.has(position) {
-                incident.push(rule_position as i64);
-            }
-        }
-    }
-    incidents
+    rule_incidents(size as usize, rules.iter().map(|rule| &rule.lhs_mask))
 }
 
 /// py: `_project/project_grain.py:551`
@@ -775,15 +880,27 @@ impl ProjectGrainFactorSet {
         Ok(Arc::new(set))
     }
 
+    /// The factors of the positions in `mask`, in the order of the universe.
+    pub fn selected(universe: &Arc<ProjectGrainFactorUniverse>, mask: Mask) -> Arc<Self> {
+        let factors = mask
+            .selected(&universe.factors)
+            .map(|factor| factor.identity.clone())
+            .collect();
+        Arc::new(Self {
+            universe: universe.clone(),
+            factors,
+            mask,
+        })
+    }
+
     pub fn matches_mask(&self) -> bool {
+        #[cfg(feature = "forge-counters")]
+        pietto_semantic::forge_counters::hit("ProjectGrainFactorSet.matches_mask");
         self.mask.count() as usize == self.factors.len()
             && self.factors.iter().eq(self
-                .universe
-                .factors
-                .iter()
-                .enumerate()
-                .filter(|(position, _)| self.mask.has(*position))
-                .map(|(_, factor)| &factor.identity))
+                .mask
+                .selected(&self.universe.factors)
+                .map(|factor| &factor.identity))
     }
 }
 
@@ -798,6 +915,16 @@ pub fn grain_dependency_closure(
         ));
     }
     let size = index.universe.factors.len();
+    let invalid = || value_error("Grain closure requires the complete local dependency index.");
+    if index.incidents.len() != size || index.positions.len() != size || !seed.matches_mask() {
+        return Err(invalid());
+    }
+    let closures = || (index.closures.0.lock()).unwrap_or_else(PoisonError::into_inner);
+    if let Some(closure) = closures().get(&seed.mask) {
+        return Ok(closure.clone());
+    }
+    #[cfg(feature = "forge-counters")]
+    pietto_semantic::forge_counters::hit("grain_dependency_closure");
     let mut closure_mask = seed.mask.clone();
     let mut unsatisfied: Vec<u32> = index
         .rules
@@ -805,10 +932,6 @@ pub fn grain_dependency_closure(
         .map(|rule| rule.lhs_mask.count())
         .collect();
     let mut fired = vec![false; index.rules.len()];
-    let invalid = || value_error("Grain closure requires the complete local dependency index.");
-    if index.incidents.len() != size || index.positions.len() != size || !seed.matches_mask() {
-        return Err(invalid());
-    }
     let mut pending: VecDeque<usize> = seed
         .factors
         .iter()
@@ -835,20 +958,12 @@ pub fn grain_dependency_closure(
             fired[rule_position] = true;
             let new_mask = index.rules[rule_position].rhs_mask.and_not(&closure_mask);
             closure_mask = closure_mask.or(&new_mask);
-            pending.extend((0..size).filter(|position| new_mask.has(*position)));
+            pending.extend(new_mask.positions(size));
         }
     }
-    ProjectGrainFactorSet::new(
-        &index.universe,
-        index
-            .universe
-            .factors
-            .iter()
-            .enumerate()
-            .filter(|(position, _)| closure_mask.has(*position))
-            .map(|(_, factor)| factor.identity.clone())
-            .collect(),
-    )
+    let closure = ProjectGrainFactorSet::selected(&index.universe, closure_mask);
+    closures().insert(seed.mask.clone(), closure.clone());
+    Ok(closure)
 }
 
 /// py: `_project/project_grain.py:615`
@@ -1365,6 +1480,7 @@ fn _empty_dependency_index(
         universe,
         facts: Vec::new(),
         rules: Vec::new(),
+        closures: GrainClosures::default(),
     })
 }
 

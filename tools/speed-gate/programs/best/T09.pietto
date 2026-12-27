@@ -1,0 +1,14 @@
+from "binding.pietto" import source part, source supplier, source lineitem, source partsupp, source orders, source nation
+
+query t09:
+    from lineitem
+    inner join supplier on l_suppkey == s_suppkey
+    inner join partsupp on l_partkey == ps_partkey and l_suppkey == ps_suppkey
+    inner join part on l_partkey == p_partkey
+    inner join orders on l_orderkey == o_orderkey
+    inner join nation on s_nationkey == n_nationkey
+    let o_year = year(o_orderdate)
+    where p_name like "%green%"
+    group by n_name, o_year
+    select nation = n_name, o_year, sum_profit = sum(l_extendedprice * (1 - l_discount) - ps_supplycost * l_quantity)
+    order by nation, o_year desc

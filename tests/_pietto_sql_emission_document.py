@@ -8,11 +8,61 @@ import re
 from typing import Any, cast
 
 from _pietto_sql_emission import _need, encoded
-from _pietto_sql_mysql_plans import plans_again
+from _pietto_sql_mysql_plans import (
+    joins_many,
+    joins_no_tests,
+    keeps_doubles,
+    looks_none_up,
+    plans_again,
+    stores_tests,
+)
 
 
 def _keys(value, keys):
     _need(type(value) is dict and set(value) == set(keys))
+
+
+def _measures(value):
+    """The member `measures` (docs/spec/project-cli-json-v2.md) of a direct plan."""
+
+    def names(value):
+        return type(value) is list and all(type(name) is str and name for name in value)
+
+    def relation(value):
+        _keys(value, ("module", "kind", "name"))
+        _need(value["kind"] in {"source", "table", "query"})
+
+    _keys(value, ("plan", "group_keys", "branches", "outputs", "totals"))
+    _need(value["plan"] == "direct" and value["totals"] == [])
+    _need(names(value["group_keys"]))
+    [branch] = value["branches"]
+    _keys(
+        branch,
+        ("branch", "strategy", "anchor", "grain_key", "joins", "reverse")
+        + ("covers_groups",),
+    )
+    _need((branch["branch"], branch["strategy"]) == (0, "direct"))
+    _need(branch["grain_key"] is None and branch["reverse"] == [])
+    _keys(branch["anchor"], ("binding", "path", "relation"))
+    relation(branch["anchor"]["relation"])
+    for join in branch["joins"]:
+        _keys(join, ("from", "path", "cardinality", "key"))
+        _need(names(join["path"]) and join["cardinality"] in {"one", "many"})
+        if join["key"] is not None:
+            _keys(join["key"], ("name", "fields"))
+            _need(join["cardinality"] == "one" and names(join["key"]["fields"]))
+    _need(type(value["outputs"]) is list and bool(value["outputs"]))
+    for output in value["outputs"]:
+        _keys(
+            output,
+            ("output", "member", "read", "branch", "aggregate", "empty", "additive")
+            + ("overlap_keys",),
+        )
+        _keys(output["member"], ("module", "model", "name"))
+        _need(output["branch"] == 0 and output["empty"] in {None, "0", "false", "true"})
+        _need(names(output["overlap_keys"]))
+        _need(set(output["overlap_keys"]) <= set(value["group_keys"]))
+        _need(output["additive"] is (output["overlap_keys"] == []))
 
 
 def _ordinal(value):
@@ -51,6 +101,7 @@ def _premise_shape(premise, enclosing=None):
     local = {
         "row_domain_matches",
         "read_only_object",
+        "row_security",
         "value_domain",
         "encoding",
         "collation",
@@ -447,6 +498,29 @@ def _identifier_token(text, family, role):
     return value
 
 
+def _text_token(token, family):
+    """The value of one Text literal: between quotes as it is where every character is an
+    ASCII letter, a digit, a space or one of `_-.,/+()&#=`, and else escaped as a whole.
+    MySQL compares two literals of a statement under the connection's collation, so one that
+    another can equal there, in the case of a letter or by a space at its end, is binary."""
+    plain = "[A-Za-z0-9 _.,/+()&#=-]*"
+    quoted = re.fullmatch(f"(_binary)?'({plain})'", token)
+    if quoted is not None:
+        twins = family == "mysql" and re.search("[A-Za-z]| $", quoted[2]) is not None
+        _need((quoted[1] is not None) == twins, "a plain Text literal")
+        return quoted[2]
+    if family == "postgres":
+        _need(re.fullmatch(r"E'(?:\\[0-3][0-7]{2})*'", token) is not None)
+        value = bytes(
+            int(token[i + 1 : i + 4], 8) for i in range(2, len(token) - 1, 4)
+        ).decode()
+    else:
+        _need(re.fullmatch(r"X'(?:[0-9a-f]{2})*'", token) is not None)
+        value = bytes.fromhex(token[2:-1]).decode()
+    _need(re.fullmatch(plain, value) is None, "an escaped Text literal needs it")
+    return value
+
+
 def _without_value_spaces(document):
     """The document as it were if MySQL never confused two bound values.
 
@@ -507,24 +581,59 @@ def _without_value_spaces(document):
     return _cut(document, spaces)
 
 
-def mysql_hint(*, windows=False, sets=False, again=False):
+def mysql_hint(
+    *,
+    windows=False,
+    sets=False,
+    again=False,
+    stored=False,
+    doubled=False,
+    unjoined=False,
+    many=0,
+    batched=False,
+):
     """The text that every MySQL statement holds once.
 
     It pins two optimizer switches that Pietto needs on for its rows to be correct,
     whatever the session set. A statement with an INTERSECT or EXCEPT (`sets`) also
-    turns the hashed set operations off, with which it can fail by chance, one for which
-    MySQL may plan a table again for each row (`again`) the intersections of indexes, with
-    which it then loses rows, and one with a window that adds DOUBLE values (`windows`)
-    sets the variable under which their sum or average is not kept by subtraction.
+    turns the hashed set operations off, with which it can fail by chance, one for
+    which MySQL may plan a table again for each row (`again`) the intersections of
+    indexes, with which it then loses rows, one of which MySQL may read one stored test
+    for another (`stored`) the storing of subqueries, with which it can take the second
+    for true, one with tests of several tables (`doubled`) the removal of
+    duplicates by places, with which it can return rows twice, where it also sets the
+    default search depth, below which MySQL does that all the same, one for which that
+    would make it plan too many tables at once (`unjoined`) the joins that answer tests,
+    one that may look a None up (`batched`) the batches in which it finds one, and one
+    with a window that adds DOUBLE values (`windows`) sets the variable under which their
+    sum or average is not kept by subtraction. One that joins many stored relations has
+    MySQL try fewer of their orders, to the depth `many`, to save planning time. It also
+    turns semijoins off: at such a depth a view with an EXISTS or an IN would return rows
+    twice. It turns hash joins off too, as one run of the test could keep the last
+    row of the previous run.
     """
     hashed = ",hash_set_operations=off" if sets else ""
     alone = ",index_merge_intersection=off" if again else ""
+    apart = ",materialization=off" if stored else ""
     exact = " SET_VAR(windowing_use_high_precision=ON)" if windows else ""
-    switches = f"derived_merge=on,firstmatch=on{hashed}{alone}"
-    return f"/*+ SET_VAR(optimizer_switch='{switches}'){exact} */"
+    single = ",duplicateweedout=off" if doubled else ""
+    none = ",batched_key_access=off" if batched else ""
+    joins = ",semijoin=off" if unjoined or many and not doubled else ""
+    hashes = ",block_nested_loop=off" if many and not doubled else ""
+    tests = f"{apart}{single}{none}{joins}{hashes}"
+    switches = f"derived_merge=on,firstmatch=on{hashed}{alone}{tests}"
+    depth = 62 if doubled else many
+    order = f" SET_VAR(optimizer_search_depth={depth})" if depth else ""
+    return f"/*+ SET_VAR(optimizer_switch='{switches}'){exact}{order} */"
 
 
 MYSQL_HINT = mysql_hint()
+
+
+def without_alias_digest(sql: str) -> str:
+    """The SQL with each `__pietto_input<n>` of MySQL without the digest that makes it one
+    which no view of another statement has."""
+    return re.sub(r"(__pietto_input\d+)_[0-9a-f]{8}", r"\1", sql)
 
 
 def _without_hint(document):
@@ -556,9 +665,18 @@ def _without_hint(document):
         item["role"] == "set_operator" and word.split()[0] in {"INTERSECT", "EXCEPT"}
         for item, word in zip(tokens, words, strict=True)
     )
-    again = plans_again(document["sql"])
-    expected = mysql_hint(windows=totals, sets=sets, again=again)
-    _need(hints == [at] and words[at] == expected + " ", "wrong MySQL statement hint")
+    unjoined = joins_no_tests(document["sql"])
+    plain = mysql_hint(
+        windows=totals,
+        sets=sets,
+        again=plans_again(document["sql"]),
+        stored=stores_tests(document["sql"]),
+        doubled=not unjoined and keeps_doubles(document["sql"]),
+        unjoined=unjoined,
+        many=joins_many(document["sql"]),
+        batched=looks_none_up(document["sql"]),
+    )
+    _need(hints == [at] and words[at] == plain + " ", "wrong MySQL statement hint")
     before, hint = tokens[at - 1 : at + 1]
     place = {"role": "select", "start": 0, "end": 0}
     _need(
@@ -610,6 +728,7 @@ def _scan_definitions(document, occurrences):
     naming = []
     repeated = False
     copy = None
+    joined = False
     for interval in sorted(
         _records(document["ranges"]), key=lambda item: (item["start"], item["end"])
     ):
@@ -625,6 +744,11 @@ def _scan_definitions(document, occurrences):
         elif role == "full_orphan":
             _need(repeated)
             repeated = False
+        elif role in {"asof_union", "asof_bound_open"}:
+            # The window reads the joined source once, for its latest-row test.
+            joined = role == "asof_union"
+        elif joined and role == "asof_namespace":
+            naming.append(interval["subject"])
         elif not repeated and role in {
             "namespace",
             "join_namespace",
@@ -1068,22 +1192,6 @@ def _field_premises(premises, description, scoped, field_uses):
     }
 
 
-# S02: MySQL's guarded SUM of an Int, as (role, text) around its three
-# argument reads; restated here, never imported from the emitter.
-MYSQL_SUM_GUARD = (
-    ("aggregate_guard_open", "CASE WHEN SUM("),
-    (
-        "aggregate_guard_high",
-        ") > 9223372036854775807 THEN CAST(9223372036854775807 AS SIGNED)"
-        " + CAST(1 AS SIGNED) WHEN SUM(",
-    ),
-    (
-        "aggregate_guard_low",
-        ") < -9223372036854775808 THEN CAST(-9223372036854775808 AS SIGNED)"
-        " - CAST(1 AS SIGNED) ELSE CAST(SUM(",
-    ),
-    ("aggregate_guard_close", ") AS SIGNED) END"),
-)
 # MC.05: MySQL's guarded Float `*`, as (role, text) around its operands x, y,
 # x, y, x, y; restated here, never imported from the emitter.
 MYSQL_PRODUCT_GUARD = (

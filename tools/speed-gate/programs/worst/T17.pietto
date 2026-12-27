@@ -1,0 +1,26 @@
+from "binding.pietto" import source lineitem, source part
+from "types.pietto" import relationship LinePart
+
+query t17_avg:
+    from lineitem
+    group by l_partkey
+    select l_partkey, avg_qty = avg(l_quantity)
+
+query t17_small:
+    from lineitem
+    let p = part
+    inner join p on LinePart(lineitem, p)
+    let a = t17_avg
+    inner join a on a.l_partkey == lineitem.l_partkey
+    where:
+        p.p_size >= 1
+        lineitem.l_quantity * 5 < a.avg_qty
+    select l_extendedprice = lineitem.l_extendedprice
+
+query t17_sum:
+    from t17_small
+    select total = sum(l_extendedprice)
+
+query t17:
+    from t17_sum
+    select avg_yearly = total / 7

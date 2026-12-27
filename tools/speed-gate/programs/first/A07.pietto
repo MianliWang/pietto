@@ -1,0 +1,52 @@
+from "binding.pietto" import source users, source events
+
+query a07_users:
+    from users
+    select user_id, signup_time, cohort_month = date_of(date_trunc("month", signup_time))
+
+query a07_sizes:
+    from a07_users
+    group by cohort_month
+    select cohort_month, cohort_users = count()
+
+query a07_buys:
+    from a07_users
+    let e = events
+    inner join e on e.user_id == a07_users.user_id
+    where:
+        e.kind == "buy"
+        e.event_time >= a07_users.signup_time
+    select:
+        cohort_month = a07_users.cohort_month
+        user_id = a07_users.user_id
+        month_offset = (year(e.event_time) - year(a07_users.signup_time)) * 12 + month(e.event_time) - month(a07_users.signup_time)
+
+query a07_buyers:
+    from a07_buys
+    group by cohort_month, user_id, month_offset
+    select cohort_month, user_id, month_offset, n = count()
+
+query a07_counts:
+    from a07_buyers
+    group by cohort_month, month_offset
+    select cohort_month, month_offset, buyers = count()
+
+query a07:
+    let k:
+        values(month_offset: Int):
+            0
+            1
+            2
+            3
+    from a07_sizes
+    cross join k
+    let b = a07_counts
+    left join b on b.cohort_month == a07_sizes.cohort_month and b.month_offset == k.month_offset
+    let nbuyers = coalesce(b.buyers, 0)
+    select:
+        cohort_month = a07_sizes.cohort_month
+        month_offset = k.month_offset
+        cohort_users = a07_sizes.cohort_users
+        buyers = nbuyers
+        share = Float(nbuyers) / Float(a07_sizes.cohort_users)
+    order by a07_sizes.cohort_month, k.month_offset

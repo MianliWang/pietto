@@ -12,7 +12,7 @@ use pietto_emit::_project::project_sql_emission_ast::{
 };
 use pietto_emit::_project::project_sql_emission_contract::BoundSource;
 use pietto_emit::_project::project_sql_emission_extremes::{
-    misread_distinct, misread_extremes, misread_operand, misread_rows,
+    misread_distinct, misread_extremes, misread_rows,
 };
 use pietto_emit::_project::project_sql_emission_inspection::{
     InspectionArtifact, InspectionColumn, last_columns, unit_columns,
@@ -20,7 +20,7 @@ use pietto_emit::_project::project_sql_emission_inspection::{
 use pietto_emit::_project::project_sql_emission_joins::{JoinBody, JoinOutput, NATIVE_KINDS};
 use pietto_emit::_project::project_sql_emission_results::RowResultUse;
 use pietto_emit::_project::project_sql_emission_rows::{
-    Realization, RowValue, StageColumn, char_column,
+    Realization, RowValue, StageColumn, char_column, collated_column,
 };
 use pietto_emit::_project::project_sql_emission_sets::{SetBody, SetColumn};
 use pietto_emit::py::{
@@ -41,11 +41,11 @@ use crate::_project::project_refinement::{
     UnitRefinement, conjuncts, existence_reads, existence_test,
 };
 use crate::_project::project_refinement_order::{
-    Coordinate, CoordinateAddress as A, before, equality, integer_coordinate, scalar_coordinate,
+    Coordinate, CoordinateAddress as A, KeyOrder, integer_coordinate, scalar_coordinate,
 };
 use crate::_project::project_refinement_rendering::{
     Arg, CTE, Expr, Join, Order, Relation, Select, SetQuery, Source, Statement, Syntax, absent_key,
-    conjunction, integer, original_aggregate, r#ref, syntax_work,
+    conjunction, integer, limit_count, original_aggregate, r#ref, syntax_work,
 };
 use crate::_project::project_refinement_windows::{WindowRequest, lower_window};
 use crate::py::{IntOrExpr, SelectOrSetQuery, ValueError};
@@ -59,7 +59,7 @@ pub struct Input {
     pub coordinates: Vec<Arc<Coordinate>>,
     pub order_names: Vec<String>,
     pub order_coordinates: Vec<Arc<Coordinate>>,
-    pub directions: Vec<String>,
+    pub orders: Vec<KeyOrder>,
     pub dependency: i64,
 }
 
@@ -79,7 +79,7 @@ impl Input {
             coordinates,
             order_names: Vec::new(),
             order_coordinates: Vec::new(),
-            directions: Vec::new(),
+            orders: Vec::new(),
             dependency,
         }
     }
@@ -162,14 +162,16 @@ fn cast_integer(value: Arc<Expr>) -> Arc<Expr> {
     unary("cast_integer", value)
 }
 
-/// A source column as its CTE reads it: a `char(n)` as text.
+/// A source column as its CTE reads it: a `char(n)` as text, a Text of the binary collation.
 fn source_column(source: &BoundSource, alias: &str, column: &str) -> Arc<Expr> {
-    let read = r#ref(alias, column);
+    let mut read = r#ref(alias, column);
     if char_column(source, column) {
-        unary("cast_text", read)
-    } else {
-        read
+        read = unary("cast_text", read);
     }
+    if collated_column(source, column) {
+        read = unary("collate_binary", read);
+    }
+    read
 }
 
 fn original_scalar(value: RowValue, alias: &str) -> Arc<Expr> {
@@ -205,10 +207,6 @@ fn reads(alias: &str, fields: &[String]) -> Vec<(String, Arc<Expr>)> {
         .iter()
         .map(|n| (n.clone(), r#ref(alias, n)))
         .collect()
-}
-
-fn asc(count: usize) -> Vec<&'static str> {
-    vec!["asc"; count]
 }
 
 fn concat<T: Clone>(a: &[T], b: &[T]) -> Vec<T> {
@@ -318,7 +316,7 @@ struct Branch {
     coordinates: Vec<Arc<Coordinate>>,
     order_count: usize,
     order_coordinates: Vec<Arc<Coordinate>>,
-    directions: Vec<String>,
+    orders: Vec<KeyOrder>,
     capacity: &'static str,
 }
 
@@ -331,7 +329,6 @@ struct Lowering<'a> {
     prefix: String,
     ctes: Vec<Arc<CTE>>,
     charged_nodes: i64,
-    recursive: bool,
     /// Keyed by the identity of a source, a unit or a SELECT body (Python's `inputs` dict).
     inputs: HashMap<usize, Input>,
 }
@@ -396,6 +393,7 @@ impl Lowering<'_> {
             UnitScan::Row(Scan::Named(scan)) => self.input(unit_key(&scan.body)),
             UnitScan::Row(Scan::Stage(scan)) => self.input(ptr(&scan.body)),
             UnitScan::Row(Scan::Join(scan)) => self.input(ptr(&scan.body)),
+            UnitScan::Row(Scan::Input(input)) => self.input_of(&input.producer),
             UnitScan::Row(Scan::Result(scan)) | &UnitScan::Result(scan) => {
                 self.input(ptr(&scan.body))
             }
@@ -426,174 +424,105 @@ impl Lowering<'_> {
         Ok(original_scalar(value.clone(), alias))
     }
 
-    /// Pair equal-class successors; no count, rank, or copy ordinal.
-    ///
-    /// The recursive native operation is resource bounded by the attempt, and normal
-    /// completion is required. A recursion/deadline refusal is never EOF. Keys only label
-    /// copies; public values come from the exact quotient. `misread` is `misread_operand` of the
-    /// left rows.
-    fn set_all_step(
+    /// The relation of an INTERSECT ALL or EXCEPT ALL: the rows of every operand with its place as
+    /// their side, of which windows number the equal rows of the first and count those of the
+    /// others. A k-th copy stays where each other operand has k, or where the others together have
+    /// fewer. The keys are those of the first operand.
+    fn set_all(
         &mut self,
-        left: &Input,
-        right: &Input,
-        labels: &[String],
+        operands: &[Input],
+        names: &[String],
         kind: &str,
-        name: &str,
-        misread: bool,
-    ) -> Result<Input, Raised> {
-        let family = self.family;
-        let [a, b, middle, p] = ["a", "b", "m", "p"].map(|suffix| format!("{name}{suffix}"));
-        let all_keys = [left, right];
-        let triangle = |n: usize| (n * (n + 1) / 2) as i64;
-        if (all_keys.iter()).any(|inp| triangle(inp.key_names.len()) > self.limits.nodes) {
+        terminal: &str,
+    ) -> Result<(), Raised> {
+        let first = operands.first().ok_or_else(index_error)?;
+        let others = if kind == "INTERSECT" {
+            operands.len() - 1
+        } else {
+            1
+        };
+        let own = self.names("c", 2 + others)?;
+        let (side, number, counts) = (&own[0], &own[1], &own[2..]);
+        if (own.len() + names.len() + first.key_names.len()) as i64 > self.limits.columns {
             return Err(resource_limit());
         }
-        let mut successor_names = Vec::new();
-        for (side, operand) in all_keys.iter().enumerate() {
-            let current = values(&a, &operand.key_names);
-            let following = values(&b, &operand.key_names);
-            let inside = values(&middle, &operand.key_names);
-            let ds = asc(current.len());
-            let no_between = not(self.exists(
-                &operand.name,
-                &middle,
-                conjunction([
-                    equality(&values(&a, labels), &values(&middle, labels)).map_err(value_error)?,
-                    before(&current, &inside, &ds, family).map_err(value_error)?,
-                    before(&inside, &following, &ds, family).map_err(value_error)?,
-                ]),
-            ));
-            let source = join(
-                relation(&operand.name, &a),
-                relation(&operand.name, &b),
-                "INNER",
-                conjunction([
-                    equality(&values(&a, labels), &values(&b, labels)).map_err(value_error)?,
-                    before(&current, &following, &ds, family).map_err(value_error)?,
-                ]),
-            );
-            let sn = format!("{name}successor{side}");
-            successor_names.push(sn.clone());
-            let mut columns = pairs(&self.names("c", current.len())?, current.clone())?;
-            columns.extend(pairs(&self.names("n", current.len())?, following)?);
-            let mut select = Select::new(columns, Some(source));
-            select.r#where = Some(no_between);
-            self.publish(&sn, select)?;
+        let shown = concat(names, &first.key_names);
+        let mut rows = None;
+        for (place, operand) in operands.iter().enumerate() {
+            let mut columns = vec![(side.clone(), cast_integer(integer(place as i64)))];
+            columns.extend(pairs(names, values("s", names))?);
+            columns.extend(pairs(
+                &first.key_names,
+                if place == 0 {
+                    values("s", &first.key_names)
+                } else {
+                    (first.coordinates.iter())
+                        .map(|key| absent_key(self.family, operands.len(), key))
+                        .collect()
+                },
+            )?);
+            let right = Select::new(columns, Some(relation(&operand.name, "s")));
+            let right = SelectOrSetQuery::Select(Arc::new(right));
+            rows = Some(match rows {
+                None => right,
+                Some(left) => SelectOrSetQuery::SetQuery(Arc::new(SetQuery {
+                    left,
+                    right,
+                    kind: "UNION".to_owned(),
+                    quantifier: "ALL".to_owned(),
+                })),
+            });
         }
-
-        let (left_keys, right_keys) = (values(&a, &left.key_names), values(&b, &right.key_names));
-        let (pair_left, pair_right) = (
-            self.names("l", left_keys.len())?,
-            self.names("r", right_keys.len())?,
-        );
-        let mut initial =
-            equality(&values(&a, labels), &values(&b, labels)).map_err(value_error)?;
-        for (operand, scope, keys) in [(left, &a, &left_keys), (right, &b, &right_keys)] {
-            let test = self.exists(
-                &operand.name,
-                &middle,
-                conjunction([
-                    equality(&values(&middle, labels), &values(scope, labels))
-                        .map_err(value_error)?,
-                    before(
-                        &values(&middle, &operand.key_names),
-                        keys,
-                        &asc(keys.len()),
-                        family,
-                    )
-                    .map_err(value_error)?,
-                ]),
-            );
-            initial = conjunction([initial, not(test)]);
-        }
-        let pair_names = concat(&pair_left, &pair_right);
-        let anchor = Select::new(
-            pairs(&pair_names, concat(&left_keys, &right_keys))?,
-            Some(join(
-                relation(&left.name, &a),
-                relation(&right.name, &b),
-                "INNER",
-                initial,
-            )),
-        );
-        let pair_name = format!("{name}pairs");
-        let advance = join(
-            relation(&pair_name, &p),
-            relation(&successor_names[0], &a),
-            "INNER",
-            equality(
-                &values(&p, &pair_left),
-                &values(&a, &self.names("c", pair_left.len())?),
-            )
-            .map_err(value_error)?,
-        );
-        let advance = join(
-            advance,
-            relation(&successor_names[1], &b),
-            "INNER",
-            equality(
-                &values(&p, &pair_right),
-                &values(&b, &self.names("c", pair_right.len())?),
-            )
-            .map_err(value_error)?,
-        );
-        let step = Select::new(
-            pairs(
-                &pair_names,
-                concat(
-                    &values(&a, &self.names("n", pair_left.len())?),
-                    &values(&b, &self.names("n", pair_right.len())?),
-                ),
-            )?,
-            Some(advance),
-        );
+        let copies = format!("{terminal}copies");
         self.ctes.push(Arc::new(CTE {
-            name: pair_name.clone(),
-            columns: pair_names,
-            query: SelectOrSetQuery::SetQuery(Arc::new(SetQuery {
-                left: SelectOrSetQuery::Select(Arc::new(anchor)),
-                right: SelectOrSetQuery::Select(Arc::new(step)),
-                kind: "UNION".to_owned(),
-                quantifier: "ALL".to_owned(),
-            })),
+            name: copies.clone(),
+            columns: concat(std::slice::from_ref(side), &shown),
+            query: rows.ok_or_else(index_error)?,
         }));
-        let quotient = format!("{name}classes");
-        let mut classes = Select::new(
-            pairs(labels, values(&a, labels))?,
-            Some(relation(&left.name, &a)),
-        );
-        classes.make_distinct(misread);
-        self.publish(&quotient, classes)?;
-        let paired = self.exists(
-            &pair_name,
-            &p,
-            equality(&values(&p, &pair_left), &left_keys).map_err(value_error)?,
-        );
-        let selected = if kind == "INTERSECT" {
-            paired
-        } else {
-            not(paired)
+        let is_side = |place: usize| {
+            let sides = [r#ref("s", side), integer(place as i64)];
+            Expr::new("=", sides.map(Arg::Expr).to_vec())
         };
-        let mut columns = pairs(labels, values(&b, labels))?;
-        columns.extend(pairs(&left.key_names, left_keys)?);
-        let mut select = Select::new(
-            columns,
-            Some(join(
-                relation(&left.name, &a),
-                relation(&quotient, &b),
-                "INNER",
-                equality(&values(&a, labels), &values(&b, labels)).map_err(value_error)?,
-            )),
-        );
-        select.r#where = Some(selected);
-        self.publish(name, select)?;
-        Ok(Input::new(
-            name.to_owned(),
-            labels.to_vec(),
-            left.key_names.clone(),
-            left.coordinates.clone(),
-            -1,
-        ))
+        let orders = std::iter::once((side, KeyOrder::ADDED))
+            .chain(
+                (first.key_names.iter()).zip(first.coordinates.iter().map(|c| KeyOrder::added(c))),
+            )
+            .map(|(name, order)| {
+                let value = r#ref("s", name);
+                Arc::new(Order { value, order })
+            })
+            .collect();
+        let over = |kind: &str, counted: Option<Arc<Expr>>, orders| {
+            let mut args: Vec<Arg> = counted.into_iter().map(Arg::Expr).collect();
+            args.extend([Arg::Exprs(values("s", names)), Arg::Orders(orders)]);
+            Expr::new(kind, args)
+        };
+        let mut columns = pairs(&shown, values("s", &shown))?;
+        columns.push((side.clone(), r#ref("s", side)));
+        columns.push((number.clone(), over("number", None, orders)));
+        for (at, count) in counts.iter().enumerate() {
+            let (one, null) = (integer(1), Expr::new("null", Vec::new()));
+            let parts = if kind == "INTERSECT" {
+                [is_side(at + 1), one, null]
+            } else {
+                [is_side(0), null, one]
+            };
+            let counted = Expr::new("case", parts.map(Arg::Expr).to_vec());
+            columns.push((count.clone(), over("count", Some(counted), Vec::new())));
+        }
+        let numbered = format!("{terminal}numbered");
+        self.publish(
+            &numbered,
+            Select::new(columns, Some(relation(&copies, "s"))),
+        )?;
+        let compared = if kind == "INTERSECT" { "<=" } else { ">" };
+        let tests = counts.iter().map(|count| {
+            let sides = [r#ref("s", number), r#ref("s", count)];
+            Expr::new(compared, sides.map(Arg::Expr).to_vec())
+        });
+        let mut select = Select::new(reads("s", &shown), Some(relation(&numbered, "s")));
+        select.r#where = Some(conjunction(std::iter::once(is_side(0)).chain(tests)));
+        self.publish(terminal, select)
     }
 
     /// A set unit (`type(unit) is SetBody`).
@@ -612,10 +541,6 @@ impl Lowering<'_> {
         if (kind, quantifier) == ("union", "all")
             && (1 + widths.iter().sum::<usize>() + public_names.len()) as i64 > columns
         {
-            return Err(resource_limit());
-        }
-        let widest = widths.iter().copied().max().unwrap_or_default();
-        if quantifier == "all" && kind != "union" && 2 * widest as i64 > columns {
             return Err(resource_limit());
         }
         let rule = format!("set_{kind}_{quantifier}");
@@ -642,7 +567,6 @@ impl Lowering<'_> {
         }
         let dependencies = operands.iter().map(|o| o.dependency).collect();
         let (kind, quantifier) = (kind.to_uppercase(), quantifier.to_uppercase());
-        let mut capacity = "structural_keys";
         let (key_names, coordinates);
         let fold = |queries: Vec<Select>, kind: &str, quantifier: &str| {
             (queries.into_iter())
@@ -693,8 +617,9 @@ impl Lowering<'_> {
         } else if quantifier == "DISTINCT" {
             // A MySQL INTERSECT or EXCEPT, as in the emitted SQL: a column that may be NULL is
             // nullable in every operand, and DISTINCT below keeps the quotient at one reader.
-            // A key lookup in the table of a MySQL UNION DISTINCT finds no NULL, so one that
-            // may hold one is a UNION ALL that its one reader takes DISTINCT.
+            // server fault: null-missed-in-a-distinct-union, rows-of-a-distinct-union-taken-for-one
+            // In the table of a MySQL UNION DISTINCT a key lookup finds no NULL, and a semijoin
+            // takes different rows for one: it is a UNION ALL that its one reader takes DISTINCT.
             let removing = self.family == "mysql" && kind != "UNION";
             let proven = |column: &SetColumn| {
                 column.inputs.iter().all(|c| {
@@ -702,7 +627,6 @@ impl Lowering<'_> {
                 })
             };
             let unique = self.family == "mysql" && kind == "UNION";
-            let unique = unique && !unit.columns.iter().all(|column| proven(column));
             let mut reads = values("s", public_names);
             for (read, column) in reads.iter_mut().zip(&unit.columns) {
                 if removing && !proven(column) {
@@ -740,26 +664,9 @@ impl Lowering<'_> {
             select.distinct = removing || unique;
             self.publish(terminal, select)?;
         } else {
-            self.recursive = true;
-            capacity = "structural_successor_pairing_native_resource_terminal";
-            let mut current = operands.first().ok_or_else(index_error)?.clone();
-            for (j, operand) in operands.iter().skip(1).enumerate() {
-                let name = format!("{terminal}fold{j}");
-                // The steps before make every later left side a JOIN.
-                let misread =
-                    j == 0 && misread_operand(self.ast, self.family, &unit.operands[0].producer);
-                current =
-                    self.set_all_step(&current, operand, public_names, &kind, &name, misread)?;
-            }
-            coordinates = current.coordinates.clone();
-            key_names = current.key_names.clone();
-            self.publish(
-                terminal,
-                Select::new(
-                    reads("s", &concat(public_names, &key_names)),
-                    Some(relation(&current.name, "s")),
-                ),
-            )?;
+            let first = operands.first().ok_or_else(index_error)?;
+            (key_names, coordinates) = (first.key_names.clone(), first.coordinates.clone());
+            self.set_all(&operands, public_names, &kind, terminal)?;
         }
         Ok(Branch {
             rule,
@@ -768,8 +675,8 @@ impl Lowering<'_> {
             coordinates,
             order_count: 0,
             order_coordinates: Vec::new(),
-            directions: Vec::new(),
-            capacity,
+            orders: Vec::new(),
+            capacity: "structural_keys",
         })
     }
 
@@ -886,7 +793,7 @@ impl Lowering<'_> {
             coordinates,
             order_count: 0,
             order_coordinates: Vec::new(),
-            directions: Vec::new(),
+            orders: Vec::new(),
             capacity: "structural_keys",
         })
     }
@@ -939,7 +846,7 @@ impl Lowering<'_> {
         }
         let mut order_exprs = values(alias, &inp.order_names);
         let mut order_coordinates = inp.order_coordinates.clone();
-        let mut directions = inp.directions.clone();
+        let mut orders = inp.orders.clone();
         let (aggregation, predicate, window) = match unit {
             OutputUnit::Unit(Unit::Row(body)) => (
                 body.aggregation.as_ref(),
@@ -991,7 +898,7 @@ impl Lowering<'_> {
                 keys.iter().map(|r| realized(&r.realization)),
             )?;
             coordinates = class_coordinates(address, "group", found);
-            (order_exprs, order_coordinates, directions) = Default::default();
+            (order_exprs, order_coordinates, orders) = Default::default();
         }
         if let OutputUnit::Unit(Unit::Result(body)) = unit {
             rule = "result";
@@ -1017,7 +924,7 @@ impl Lowering<'_> {
                     }),
                 )?;
                 coordinates = class_coordinates(address, "class", found);
-                (order_exprs, order_coordinates, directions) = Default::default();
+                (order_exprs, order_coordinates, orders) = Default::default();
             }
             if let Some(order) = &body.order {
                 order_exprs = (order.items.iter())
@@ -1028,7 +935,12 @@ impl Lowering<'_> {
                     "order",
                     (order.items.iter()).map(|item| realized(&item.read.realization)),
                 )?;
-                directions = order.items.iter().map(|i| i.direction.clone()).collect();
+                orders = (order.items.iter())
+                    .map(|i| {
+                        let realization = realized(&i.read.realization)?;
+                        KeyOrder::authored(&i.direction, i.nulls, realization).map_err(value_error)
+                    })
+                    .collect::<Result<_, _>>()?;
             }
         }
         let name_at = |position: usize| public_names.get(position).cloned().ok_or_else(index_error);
@@ -1066,6 +978,7 @@ impl Lowering<'_> {
                                 &relation_name,
                                 alias,
                                 &inp.key_names,
+                                &inp.coordinates,
                                 &format!("{terminal}w{position}"),
                                 misread_rows(
                                     self.ast,
@@ -1104,23 +1017,16 @@ impl Lowering<'_> {
         columns.extend(pairs(&order_names, order_exprs.clone())?);
         let mut select = Select::new(columns, Some(relation(&relation_name, alias)));
         if let OutputUnit::Unit(Unit::Result(body)) = unit {
-            strict(order_exprs.len(), directions.len())?;
-            select.orders = (order_exprs.iter().zip(&directions))
-                .map(|(v, d)| {
-                    Arc::new(Order {
-                        value: v.clone(),
-                        direction: d.clone(),
-                    })
-                })
-                .chain(key_exprs.into_iter().map(|v| Arc::new(Order::new(v))))
+            strict(order_exprs.len(), orders.len())?;
+            let keys = coordinates.iter().map(|c| KeyOrder::added(c));
+            select.orders = (order_exprs.iter().cloned().zip(orders.iter().copied()))
+                .chain(key_exprs.into_iter().zip(keys))
+                .map(|(value, order)| Arc::new(Order { value, order }))
                 .collect();
-            select.limit = (body.limit.as_ref())
-                .map(|l| {
-                    l.count()
-                        .map(IntOrExpr::Int)
-                        .ok_or_else(|| Raised::value_error("REFINEMENT_LIMIT"))
-                })
-                .transpose()?;
+            select.limit = body.limit.as_deref().map(limit_count).transpose()?;
+        }
+        if matches!(unit, OutputUnit::Unit(Unit::Row(body)) if body.apart.is_some()) {
+            select.limit = Some(IntOrExpr::Int(i64::MAX));
         }
         select.r#where = filter;
         select.groups = groups;
@@ -1132,7 +1038,7 @@ impl Lowering<'_> {
             coordinates,
             order_count: order_exprs.len(),
             order_coordinates,
-            directions,
+            orders,
             capacity,
         })
     }
@@ -1217,7 +1123,6 @@ pub fn lower(
         prefix: prefix.clone(),
         ctes: Vec::new(),
         charged_nodes: 0,
-        recursive: false,
         inputs: HashMap::new(),
     };
 
@@ -1312,7 +1217,7 @@ pub fn lower(
             coordinates: branch.coordinates.clone(),
             order_names: order_names.clone(),
             order_coordinates: branch.order_coordinates.clone(),
-            directions: branch.directions.clone(),
+            orders: branch.orders.clone(),
             capacity: branch.capacity.to_owned(),
         }));
         let input = Input {
@@ -1322,7 +1227,7 @@ pub fn lower(
             coordinates: branch.coordinates,
             order_names,
             order_coordinates: branch.order_coordinates,
-            directions: branch.directions,
+            orders: branch.orders,
             dependency: at,
         };
         l.inputs.insert(output_key(unit), input);
@@ -1338,22 +1243,21 @@ pub fn lower(
         .collect();
     let tail = concat(&last.order_names, &last.key_names);
     final_columns.extend(reads(&alias, &tail));
-    let directions =
-        (last.directions.iter().cloned()).chain(last.key_names.iter().map(|_| "asc".to_owned()));
-    strict(tail.len(), last.directions.len() + last.key_names.len())?;
+    let orders =
+        (last.orders.iter().copied()).chain(last.coordinates.iter().map(|c| KeyOrder::added(c)));
+    strict(tail.len(), last.orders.len() + last.coordinates.len())?;
     let mut query = Select::new(final_columns, Some(relation(&last.terminal, &alias)));
-    query.orders = (tail.iter().zip(directions))
-        .map(|(n, direction)| {
+    query.orders = (tail.iter().zip(orders))
+        .map(|(n, order)| {
             Arc::new(Order {
                 value: r#ref(&alias, n),
-                direction,
+                order,
             })
         })
         .collect();
     let statement = Arc::new(Statement {
         ctes: l.ctes,
         query: Arc::new(query),
-        recursive: l.recursive,
     });
     syntax_work(Syntax::Statement(&statement), limits.nodes).map_err(value_error)?;
     Ok((units, statement, prefix))

@@ -12,6 +12,14 @@ def staging(name: str) -> str:
     )
 
 
+def joined_staging(name: str) -> str:
+    """The same over JOIN rows."""
+    return (
+        f"{staging(name)}; where a JOIN repeats the row, a query between the two groups by "
+        "its key"
+    )
+
+
 def staged_column(name: str) -> str:
     """The way of a `sum` or `avg` of a conditional whose `else` is None."""
     return (
@@ -25,29 +33,36 @@ def untyped(name: str, cause: str = "the argument has no type") -> str:
     return f"{cause}, and no {name} of it exists yet"
 
 
-def decimal_division(name: str) -> str:
-    """No way: a `/` that reads a Decimal has no result type."""
-    return untyped(name, "a `/` that reads a Decimal has no result type")
-
-
 def aggregate_argument(name: str, way: str | None = None) -> str:
-    """PIE-S2315 for an aggregate argument that the rules refuse. `sum` and
-    `avg` state their rule and the ways past it for fields joined by `+`, `-`
-    and `*`, or `way` instead (`""` for none)."""
-    if name not in ("sum", "avg"):
+    """PIE-S2315 for an aggregate argument that the rules refuse. `sum`, `avg`, `count` and, in a query
+    that reads one input, `min` and `max` state their rule and `way` past it, a staging query by
+    default (`""` for none)."""
+    if name in ("stddev", "variance", "pstdev", "pvariance", "median", "quantile"):
+        way = staging(name) if way is None else way
+        return f"Aggregate function {name} takes a field or `Float(...)`; {way}"
+    if name == "count":
+        rule = (
+            "Aggregate function count takes a field, fields and constants joined by `+`, `-`, "
+            "`*`, `%`, `and` and `or`, `lower(...)`, `trim(...)` or `len(...)` of these, or a "
+            "conditional of these"
+        )
+        way = staging(name) if way is None else way
+        return f"{rule}; {way}" if way else rule
+    if name not in ("sum", "avg", "min", "max"):
         return (
             f"Aggregate function {name} requires a direct field argument; "
             "expression arguments are not supported yet"
         )
+    types = (
+        "Int, Float, Decimal or Duration"
+        if name in ("sum", "avg")
+        else "Int, Float, Decimal, Date, Timestamp, Duration or Instant"
+    )
     rule = (
-        f"Aggregate function {name} takes a field, or fields joined by `+`, `-` "
-        "and `*`, of an Int, Float or Decimal type; a number literal may join "
-        "them only in an Int or Float result"
+        f"Aggregate function {name} takes a field, fields and number literals "
+        "joined by `+`, `-` and `*`, `Float(...)` of these, or a conditional of these, of "
+        f"an {types} type"
     )
     if way is None:
-        way = (
-            "write it as fields joined by `+`, `-` and `*` alone, such as "
-            f"`{name}(p - p * d)` for `{name}(p * (1 - d))`, also in a def over the "
-            "fields, or " + staging(name)
-        )
+        way = staging(name)
     return f"{rule}; {way}" if way else rule

@@ -2,8 +2,8 @@
 
 Use this Linux experiment when a person wants to inspect the exact
 output before creating a review project. It handles one plain SQL query
-with the same [conversion limits](IMPORT.md#check-the-limits) as the
-manual converter for the selected target. It never connects to a database,
+with the same [conversion limits](../../docs/import.md#check-the-limits) as
+[`pietto import convert`](../../docs/import.md) for the selected target. It never connects to a database,
 runs SQL or dbt, invokes a shell, edits an existing project or switches
 consumers.
 It cannot apply a patch, a dbt model or arbitrary instructions.
@@ -29,20 +29,11 @@ namespace. These values match the [example projects](../../examples/projects).
 | DuckDB | `propose-duckdb` | `apply-duckdb` | `verify-duckdb` | `arrow` |
 | SQLite | `propose-sqlite` | `apply-sqlite` | `verify-sqlite` | `main` |
 
-For [PostgreSQL parameters](IMPORT.md#postgresql-parameters), append the
+For [PostgreSQL parameters](../../docs/import.md#postgresql-parameters), append the
 same `--parameter-types` list after the output directory for `propose-postgres`
 and after the digest for `apply-postgres`. Inspect `parameter_types` in
 `approval.json` against the original caller's binding types. The digest
 binds these declarations. Keep actual parameter values out of the proposal.
-
-For a [MySQL amount total](IMPORT.md#mysql-joins-and-totals), append
-`--assume-unique entries.seq` after the output directory for
-`propose-mysql` and after the digest for `apply-mysql`. Substitute the
-actual logical source and field. Check the mapped physical column in
-both `review.json` and `approval.json` against independent evidence of
-uniqueness. The digest covers the assumption. Changing it requires a
-fresh proposal. `verify-mysql` takes the directory and digest as usual
-and cannot establish that the rows satisfy the assumption.
 
 The example below uses PostgreSQL. Each target has its own supported
 query forms. Changing the target requires a new proposal.
@@ -96,7 +87,7 @@ and review it before applying a proposal from an older tool.
 
 When a preview changes, compare the SQL, the local bindings in
 `main.pietto` and the generated SQL side by side. Check every use of a
-[repeated relation](IMPORT.md#check-which-rows-survive-a-join), the side
+[repeated relation](../../docs/import.md#check-which-rows-survive-a-join), the side
 of a join on which a filter runs, output labels, ordering and NULL
 placement. Then check the file identities in `approval.json`. A changed
 file timestamp can require a fresh review even when the SQL bytes match.

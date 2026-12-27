@@ -1,0 +1,17 @@
+from "binding.pietto" import source lineitem, source part
+
+query t19:
+    from lineitem
+    inner join part on l_partkey == p_partkey
+    where:
+        l_shipmode in ("AIR", "AIR REG")
+        l_shipinstruct == "DELIVER IN PERSON"
+        (
+            (p_brand == "Brand#12" and p_container in ("SM CASE", "SM BOX", "SM PACK", "SM PKG")
+                and 1.0 <= l_quantity <= 11.0 and 1 <= p_size <= 5)
+            or (p_brand == "Brand#23" and p_container in ("MED BAG", "MED BOX", "MED PKG", "MED PACK")
+                and 10.0 <= l_quantity <= 20.0 and 1 <= p_size <= 10)
+            or (p_brand == "Brand#34" and p_container in ("LG CASE", "LG BOX", "LG PACK", "LG PKG")
+                and 20.0 <= l_quantity <= 30.0 and 1 <= p_size <= 15)
+        )
+    select revenue = sum(l_extendedprice * (1.0 - l_discount))

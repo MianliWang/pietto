@@ -17,9 +17,11 @@ use std::time::{Duration, Instant};
 use pietto_drivers::Value as Native;
 use pietto_drivers::postgres::adapt::Param;
 use pietto_drivers::postgres::conn::{
-    CancelHandle, Column, ConnectParams, Connection, Cursor, SslMode, TransactionStatus,
+    CancelHandle, Column, ConnectParams, Connection, Cursor, RESULT_SIZE, SslMode,
+    TransactionStatus,
 };
 use pietto_drivers::postgres::errors::PgError;
+use pietto_emit::_project::project_premise_proof::{RelationFacts, RelationPremises};
 use pietto_plan::_project::project_sql_emission_parameters::PyValue;
 use pietto_plan::_project::project_sql_plan::Raised;
 use pietto_project_base::_project::project_verification_scope::boundary;
@@ -27,19 +29,19 @@ use pietto_results::_project::project_arrow_interop::ManagedBatch;
 use pietto_results::_project::project_arrow_result::Value;
 use pietto_results::_project::project_result_output::source_read_columns;
 use pietto_sql::sql::server_limits::outgrows_jit;
-use pyvalue::{PyInt, PyStr};
+use pyvalue::PyStr;
 
+use crate::_project::project_check_execution::{CheckOwner, ROLLBACK_TO_SAVEPOINT, SAVEPOINT};
 use crate::_project::project_execution::{
     CompiledExecution, CompiledOwner, ExecutionError, ExecutionFailure, ExecutionFailureBase,
-    ExecutionOutcome, ExecutionRequest, execution_arguments, pinned, refuse_ambient, request_state,
-    results_raised, verify_compiled_owner, verify_execution_limits, verify_execution_request,
+    ExecutionOutcome, ExecutionRequest, RowSecurity, execution_arguments, pinned, refuse_ambient,
+    request_state, results_raised, verify_compiled_owner, verify_execution_limits,
+    verify_execution_request, verify_mode,
 };
 use crate::_project::project_execution_binding_verification::State;
-use crate::_project::project_execution_nested::{
-    CollectionPreflight, CollectionReply, request_collection_operations, run_collection_preflight,
-    verify_collection_preflight,
-};
-use crate::_project::project_execution_postgres_adbc_native::{CONTEXT_SQL, JIT_OFF_SQL};
+use crate::_project::project_execution_interrupt::{connecting, watch};
+use crate::_project::project_execution_nested::{read_batch, reads_collection, returns_collection};
+use crate::_project::project_execution_postgres_adbc_native::{CONTEXT_SQL, JIT_OFF_SQL, SETTINGS};
 use crate::_project::project_execution_reader::{ExecutionPayloads, NativeMeta, PgColumnMeta};
 use crate::_project::project_execution_source::{
     AdmissionRaise, ConnectionIdentity, RetainedSourceRequirement, SourceAdmission,
@@ -51,15 +53,15 @@ use crate::_project::project_guard_context::{
 use crate::_project::project_guard_runtime::{
     GuardRequest, GuardRun, GuardedExecutionRequest, verify_guarded_execution,
 };
-use crate::_project::project_key_verification::{
-    RelationKey, keys_to_verify, postgres_key_scan, verify_keys,
-};
 use crate::_project::project_postgres_source_assurance::{
-    SQL, SourceQualification, qualify_sources, verify_temporal_uuid_catalog,
+    SQL, SourceQualification, hold_qualified, lock_sources, qualify_sources, reads_once, scans_once,
+};
+use crate::_project::project_premise_verification::{
+    FailedPremise, PremiseOwner, postgres_facts, verify_premises,
 };
 use crate::_project::project_refinement_enumeration::{
     _size, Enumeration, PageRequest, RefinedExecutionRequest, RefinementState, attempt_clock,
-    refinement_state, verify_refined_execution,
+    refinement_state, value_size, verify_refined_execution,
 };
 use crate::py::{ArtifactFields, PostgresAccessOrMySQLAccess as Access};
 
@@ -151,8 +153,12 @@ fn ceil(x: f64) -> i64 {
 ///
 /// # Errors
 /// `EXECUTION_AMBIENT_CONNECTION_PROFILE`, `drivers()`'s, `EXECUTION_NULL_DEVICE`,
-/// `EXECUTION_TARGET` for an access of another engine, the driver's connection error.
-pub fn _connect(request: &ExecutionRequest) -> Result<Connection, OwnerError> {
+/// `EXECUTION_TARGET` for an access of another engine, `connecting`'s, the driver's connection
+/// error.
+pub fn _connect(
+    request: &ExecutionRequest,
+    cancelled: impl Fn() -> bool,
+) -> Result<Connection, OwnerError> {
     refuse_ambient(&["PG"])?;
     // The Arrow owner loads before the connection: without PyArrow the attempt is refused here,
     // never after the server ran its statement.
@@ -167,11 +173,14 @@ pub fn _connect(request: &ExecutionRequest) -> Result<Connection, OwnerError> {
     };
     let seconds = request.limits.seconds;
     let mut options = format!(
-        "-c statement_timeout={} -c client_encoding=UTF8 -c search_path=pg_catalog -c extra_float_digits=1 -c DateStyle=ISO,MDY",
-        ceil(seconds * 1000.0).clamp(1, 10000)
+        "-c statement_timeout={} -c client_encoding=UTF8 -c search_path=pg_catalog -c extra_float_digits=1",
+        ceil(seconds * 1000.0).clamp(1, STATEMENT_LIMIT)
     );
     if request.route == "postgres_rows" {
+        // `CONTEXT_SQL` sets the style of dates, and keeps the server's order of day and month.
         options.push_str(" -c timezone=UTC -c standard_conforming_strings=on");
+    } else {
+        options.push_str(" -c DateStyle=ISO,MDY");
     }
     let sslmode = match (a.ca_file.is_some(), a.sslmode.as_str()) {
         (true, _) => SslMode::VerifyFull,
@@ -194,7 +203,9 @@ pub fn _connect(request: &ExecutionRequest) -> Result<Connection, OwnerError> {
         options,
         application_name: "pietto_private_execution".to_owned(),
     };
-    Ok(Connection::connect(&params)?)
+    Ok(connecting(cancelled, move || {
+        Connection::connect(&params)
+    })??)
 }
 
 /// `stat.S_ISCHR(Path("/dev/null").stat().st_mode)` (0 when the stat fails).
@@ -452,6 +463,16 @@ pub struct CancelSignal {
     pub late: bool,
 }
 
+/// The longest that the server lets a statement run, in milliseconds.
+const STATEMENT_LIMIT: i64 = 10_000;
+
+/// Lets the server look once a second whether its client is still there, until the transaction
+/// ends. A server on Windows cannot, and refuses any value but 0.
+const CLIENT_CHECK_SQL: &str = "SELECT pg_catalog.set_config('client_connection_check_interval',CASE pg_catalog.current_setting('dynamic_shared_memory_type') WHEN 'windows' THEN '0' ELSE '1s' END,true)";
+
+/// How long an attempt waits for its server after a deadline or a cancel, its own end included.
+const ANSWER: Duration = Duration::from_millis(1500);
+
 /// The attempt state Python guards with `_lock` or another thread reads.
 #[derive(Debug)]
 pub struct Control {
@@ -463,6 +484,8 @@ pub struct Control {
     pub cancel_sent: bool,
     pub cancel_observed: bool,
     pub deadline_expired: bool,
+    /// The moment of a deadline or a cancel that came while the attempt waited for the server.
+    cancelled: Option<Instant>,
     pub cleanup_errors: Vec<ExecutionFailure>,
     /// `_owned_connection`'s cancel handle, set once the connection is registered.
     connection: Option<Arc<CancelHandle>>,
@@ -473,6 +496,13 @@ pub struct Control {
 pub struct PostgresControl {
     state: Mutex<Control>,
     cancel: AtomicBool,
+}
+impl Control {
+    /// The connection, while a call of the attempt waits for its server: an attempt that waits for
+    /// its caller has nothing to cancel and keeps its session.
+    fn answering(&self) -> Option<Arc<CancelHandle>> {
+        (self.connection.clone()).filter(|connection| connection.waiting())
+    }
 }
 impl PostgresControl {
     fn new() -> Self {
@@ -486,6 +516,7 @@ impl PostgresControl {
                 cancel_sent: false,
                 cancel_observed: false,
                 deadline_expired: false,
+                cancelled: None,
                 cleanup_errors: Vec::new(),
                 connection: None,
             }),
@@ -519,9 +550,14 @@ impl PostgresControl {
     }
 
     /// py: line 1082
+    ///
+    /// It keeps the lock while it waits for the server's answer, so that no cancel reaches a
+    /// statement of the attempt's own end ([`PostgresExecution::_finish`] takes the lock first).
     pub fn cancel(&self, deadline: bool) -> CancelSignal {
         let mut s = self.lock();
         if s.terminal.is_some() || s.closed || s.finalizing {
+            drop(s);
+            self.give_up_the_end();
             return CancelSignal {
                 requested: false,
                 sent: false,
@@ -532,9 +568,7 @@ impl PostgresControl {
         s.terminal = Some(if deadline { "DEADLINE" } else { "CANCELLED" });
         s.deadline_expired = deadline;
         self.cancel.store(true, Ordering::SeqCst);
-        let connection = (s.connection.clone())
-            .filter(|_| s.transaction != "COMMIT_ACK" && s.source == "EXECUTING");
-        let Some(connection) = connection else {
+        let Some(connection) = s.answering() else {
             return CancelSignal {
                 requested: true,
                 sent: false,
@@ -542,7 +576,8 @@ impl PostgresControl {
                 late: s.closed,
             };
         };
-        match connection.cancel_safe(Duration::from_secs(2)) {
+        s.cancelled = Some(Instant::now());
+        match connection.cancel_safe(ANSWER) {
             Ok(()) => {
                 s.cancel_sent = true;
                 CancelSignal {
@@ -560,6 +595,49 @@ impl PostgresControl {
                     observed: false,
                     late: false,
                 }
+            }
+        }
+    }
+
+    /// After a deadline or a cancel that came once the attempt had its terminal, its own end takes
+    /// no longer than [`ANSWER`]: past it the connection goes, and a statement that waits fails.
+    fn give_up_the_end(&self) {
+        // One that came before the end bounds it as well (`PostgresExecution::_finish`).
+        if self.is_set() {
+            return;
+        }
+        let since = Instant::now();
+        loop {
+            let s = self.lock();
+            if s.closed {
+                return;
+            }
+            if since.elapsed() >= ANSWER {
+                if let Some(connection) = s.connection.as_ref().filter(|_| s.finalizing) {
+                    connection.give_up();
+                }
+                return;
+            }
+            drop(s);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The cancel of the moment `since` once more, while the attempt still waits for the server;
+    /// one that answers no cancel loses the connection instead.
+    fn cancel_again(&self, since: Instant) {
+        let mut s = self.lock();
+        if s.closed || s.finalizing {
+            return;
+        }
+        if let Some(connection) = s.answering() {
+            s.cancelled.get_or_insert(since);
+            // Read under the lock, which the caller's own cancel can hold until now.
+            let left = ANSWER.saturating_sub(since.elapsed());
+            if left.is_zero() {
+                connection.give_up();
+            } else if connection.cancel_safe(left).is_ok() {
+                s.cancel_sent = true;
             }
         }
     }
@@ -608,7 +686,7 @@ pub struct PostgresExecution {
     _delivery: &'static str,
     _cleanup: &'static str,
     _primary: Option<ExecutionFailure>,
-    duplicate_key: Option<RelationKey>,
+    failed_premise: Option<FailedPremise>,
     _timer: Option<Timer>,
     pub control_events: Vec<(&'static str, Fact)>,
     pub session_id: Option<i64>,
@@ -628,7 +706,6 @@ pub struct PostgresExecution {
     pub guard_events: Vec<(&'static str, Fact)>,
     pub(crate) _guard_bytes: AtomicI64,
     pub(crate) _qualification: Option<Arc<SourceQualification>>,
-    _collection_preflight: Option<Arc<CollectionPreflight>>,
     pub(crate) _profile_context: Option<Vec<Native>>,
     pub(crate) _initial_profile_context: Option<Vec<Native>>,
     pub(crate) _context_native: Option<Arc<PostgresCatalogReply>>,
@@ -677,6 +754,7 @@ impl PostgresExecution {
                     refinement: refinement.clone(),
                     live_r2: guarded.live_r2.clone(),
                     clock: None,
+                    proven: Default::default(),
                 }));
             }
         }
@@ -718,7 +796,7 @@ impl PostgresExecution {
             _delivery: "NOT_STARTED",
             _cleanup: "NOT_STARTED",
             _primary: None,
-            duplicate_key: None,
+            failed_premise: None,
             _timer: None,
             control_events: Vec::new(),
             session_id: None,
@@ -736,7 +814,6 @@ impl PostgresExecution {
             guard_events: Vec::new(),
             _guard_bytes: AtomicI64::new(0),
             _qualification: None,
-            _collection_preflight: None,
             _profile_context: None,
             _initial_profile_context: None,
             _context_native: None,
@@ -762,12 +839,6 @@ impl PostgresExecution {
     #[must_use]
     pub fn payloads(&self) -> Option<&ExecutionPayloads> {
         self._payloads.as_ref()
-    }
-
-    /// `_collection_preflight`: the collection preflight receipt of a postgres_rows attempt.
-    #[must_use]
-    pub fn collection_preflight(&self) -> Option<&Arc<CollectionPreflight>> {
-        self._collection_preflight.as_ref()
     }
 
     /// The control lane's handle: `cancel()` from another thread.
@@ -814,7 +885,7 @@ impl PostgresExecution {
 
     /// One control statement on the owned connection, its rows fetched when asked (`with
     /// connection.cursor() as control: control.execute(...)`).
-    fn control_statement(
+    pub(crate) fn control_statement(
         &self,
         sql: &str,
         arguments: Option<&[Param]>,
@@ -1019,64 +1090,6 @@ impl PostgresExecution {
         self._profile_read(sql, arguments, false)
     }
 
-    /// py: line 432
-    /// One fixed S12 preflight scalar inside this owned transaction.
-    ///
-    /// # Errors
-    /// `_checkpoint`'s, `_check_connection`'s, `POSTGRES_SOURCE_CATALOG_SCHEMA`,
-    /// `COLLECTION_RESOURCE_LIMIT`, `POSTGRES_SOURCE_CATALOG_TERMINAL`, the driver's.
-    pub fn _collection_preflight_read(
-        &self,
-        sql: &str,
-        arguments: &[i64],
-    ) -> Result<Arc<CollectionReply>, OwnerError> {
-        self._checkpoint()?;
-        self._check_connection()?;
-        // The cursor is closed whatever happens; closing one cannot fail here.
-        let mut cursor = Cursor::new();
-        let read = (|| {
-            let given: Vec<PyValue> = (arguments.iter())
-                .map(|n| {
-                    PyValue::Int(
-                        PyInt::from_decimal(*n < 0, &n.unsigned_abs().to_string()).expect("digits"),
-                    )
-                })
-                .collect();
-            cursor.execute(
-                &mut *self.connection_mut()?,
-                sql,
-                Some(&params(&given)?),
-                None,
-            )?;
-            let Some(description) = cursor.description() else {
-                return Err(exec("POSTGRES_SOURCE_CATALOG_SCHEMA"));
-            };
-            let metadata: Vec<(i64, String, i64)> = (description.iter().enumerate())
-                .map(|(i, c)| (i as i64, c.name.clone(), i64::from(c.type_code)))
-                .collect();
-            let rows = cursor.fetchmany(2)?;
-            if rows.len() != 1 || cursor.fetchone()?.is_some() {
-                return Err(exec("COLLECTION_RESOURCE_LIMIT"));
-            }
-            let Some(status) = cursor.pgresult().map(|r| r.status).filter(|s| *s == 2) else {
-                return Err(exec("POSTGRES_SOURCE_CATALOG_TERMINAL"));
-            };
-            self._check_connection()?;
-            self._checkpoint()?;
-            let connection = self.connection().as_ref().map(ConnectionIdentity::of);
-            Ok(Arc::new(CollectionReply {
-                connection: connection.ok_or_else(|| exec("EXECUTION_CONNECTION"))?,
-                sql: sql.to_owned(),
-                arguments: arguments.to_vec(),
-                metadata,
-                rows,
-                status: i64::from(status),
-            }))
-        })();
-        cursor.close();
-        read
-    }
-
     /// py: line 478
     ///
     /// # Errors
@@ -1096,16 +1109,6 @@ impl PostgresExecution {
         } else {
             "serializable"
         };
-        let settings = [
-            strength,
-            "on",
-            "UTF8",
-            "pg_catalog",
-            "UTC",
-            "1",
-            "ISO, MDY",
-            "on",
-        ];
         let digits = |value: &Native| matches!(value, Native::Str(s) if s.as_str().is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())));
         if !matches!(&context[0], Native::Int(n) if int(n) == Some(pietto_emit::release::POSTGRES_VERSION_NUM))
             || !text(&context[1], &access.database)
@@ -1113,7 +1116,8 @@ impl PostgresExecution {
             || !text(&context[3], &access.user)
             || !matches!((&context[6], self.session_id), (Native::Int(n), Some(id)) if int(n) == Some(id))
             || !digits(&context[7])
-            || !(context[8..16].iter().zip(settings)).all(|(v, e)| text(v, e))
+            || !text(&context[8], strength)
+            || !(context[9..16].iter().zip(SETTINGS)).all(|(v, e)| e.iter().any(|e| text(v, e)))
         {
             return Err(exec("POSTGRES_SOURCE_NATIVE_CONTEXT"));
         }
@@ -1191,27 +1195,16 @@ impl PostgresExecution {
         if self.guards.is_some() {
             refresh_postgres_guard_context(self)?;
         }
-        if self.request.route == "postgres_rows" && self.transaction() == "OPEN" {
+        // While the server sends the rows of the statement, nothing else can run in its session.
+        if self.request.route == "postgres_rows"
+            && self.transaction() == "OPEN"
+            && !self.rows_open()
+        {
             self._refresh_profile(false)?;
             let Some(qualification) = self._qualification.clone() else {
                 return Err(exec("POSTGRES_SOURCE_QUALIFICATION_IDENTITY"));
             };
             qualification.verify(self)?;
-            if !request_collection_operations(&self.request).is_empty() {
-                let Some(receipt) = &self._collection_preflight else {
-                    return Err(exec("COLLECTION_RESOURCE_LIMIT"));
-                };
-                let connection = self.connection().as_ref().map(ConnectionIdentity::of);
-                verify_collection_preflight(
-                    &self.request,
-                    Some(receipt),
-                    connection.as_ref(),
-                    Some(&qualification),
-                    self._profile_context.as_deref(),
-                )?;
-            } else if self._collection_preflight.is_some() {
-                return Err(exec("COLLECTION_RESOURCE_LIMIT"));
-            }
         }
         Ok(())
     }
@@ -1233,9 +1226,20 @@ impl PostgresExecution {
         Ok(remaining)
     }
 
-    /// `set_config('statement_timeout', ...)` of the time left, in milliseconds (1..10000).
-    fn set_statement_timeout(&self, remaining: f64) -> Result<(), OwnerError> {
-        let ms = ceil(remaining * 1000.0).clamp(1, 10000).to_string();
+    /// The terminal of a failed step. The server's statement limit is the time left at most, so its
+    /// 57014 can come before the timer's cancel: the deadline ended that statement.
+    fn _claim_failed(&self, error: &OwnerError) {
+        if error.sqlstate() != Some("57014") || self._remaining().is_ok() {
+            self._claim_terminal("FAILED");
+        } else {
+            let mut control = self.control.lock();
+            control.deadline_expired |= control.terminal == Some("DEADLINE");
+        }
+    }
+
+    /// `set_config('statement_timeout', ...)` of the time left, in milliseconds (1..`most`).
+    fn set_statement_timeout(&self, remaining: f64, most: i64) -> Result<(), OwnerError> {
+        let ms = ceil(remaining * 1000.0).clamp(1, most).to_string();
         self.control_statement(
             "SELECT pg_catalog.set_config('statement_timeout',$1,true)",
             Some(&[Param::Str(PyStr::from(ms.as_str()))]),
@@ -1255,6 +1259,9 @@ impl PostgresExecution {
     }
 
     /// One prepared statement on a fresh owned cursor (`self._cursor`).
+    ///
+    /// The rows of a result with collections stay with the server until they are read
+    /// ([`read_batch`]); any other result is held whole.
     fn submit(&mut self, sql: &[u8], arguments: &[PyValue]) -> Result<(), OwnerError> {
         let sql = utf8(sql)?;
         let arguments = params(arguments)?;
@@ -1262,8 +1269,28 @@ impl PostgresExecution {
         let mut connection = RefMut::filter_map(self._connection.borrow_mut(), Option::as_mut)
             .map_err(|_| exec("EXECUTION_CONNECTION"))?;
         let cursor = self._cursor.get_or_insert_with(Cursor::new);
-        cursor.execute(&mut connection, &sql, Some(&arguments), Some(true))?;
+        if returns_collection(&self.request) {
+            cursor.execute_rows(&mut connection, &sql, Some(&arguments), Some(true))?;
+        } else {
+            cursor.execute(&mut connection, &sql, Some(&arguments), Some(true))?;
+        }
         Ok(())
+    }
+
+    /// Whether the statement still sends its rows, so that the session runs nothing else.
+    fn rows_open(&self) -> bool {
+        (self.connection().as_ref()).is_some_and(Connection::rows_open)
+    }
+
+    /// [`read_batch`] of the open statement.
+    fn read_rows(&mut self) -> Result<Option<ManagedBatch>, OwnerError> {
+        let mut connection = RefMut::filter_map(self._connection.borrow_mut(), Option::as_mut)
+            .map_err(|_| exec("EXECUTION_CONNECTION"))?;
+        let cursor = self._cursor.as_ref();
+        let cursor = cursor.ok_or_else(|| exec("EXECUTION_CONNECTION"))?;
+        let payloads = self._payloads.as_mut();
+        let payloads = payloads.ok_or_else(|| exec("EXECUTION_METADATA"))?;
+        read_batch(payloads, cursor, &mut connection)
     }
 
     /// The owned cursor's description, recorded as `actual_metadata(_details)`, and its
@@ -1308,10 +1335,11 @@ impl PostgresExecution {
             match self._open() {
                 Ok(()) => Ok(()),
                 Err(error) => {
-                    self._claim_terminal("FAILED");
+                    self._claim_failed(&error);
                     if self._primary.is_none() {
                         self._primary = Some(failure(&error, "admission"));
                     }
+                    self.control.lock().cancel_observed = self.cancel_observed(&error);
                     self.set_source("FAILED");
                     self._delivery = "FAILED";
                     self._finish(false);
@@ -1319,6 +1347,13 @@ impl PostgresExecution {
                 }
             }
         })
+    }
+
+    /// `_cancel_observed`: the server's own cancel reply to this attempt's request.
+    fn cancel_observed(&self, error: &OwnerError) -> bool {
+        error.sqlstate() == Some("57014")
+            && self.control.is_set()
+            && matches!(error, OwnerError::Driver(e) if e.message.contains("due to user request"))
     }
 
     fn _open(&mut self) -> Result<(), OwnerError> {
@@ -1329,15 +1364,20 @@ impl PostgresExecution {
         let (stop, wait) = mpsc::channel::<()>();
         let (end, ended) = mpsc::channel::<()>();
         let control = self.control.clone();
-        let interval = Duration::try_from_secs_f64(self.request.limits.seconds.max(0.0))
-            .unwrap_or(Duration::MAX);
+        let seconds = self.request.limits.seconds;
         let handle = std::thread::Builder::new()
             .name(name.clone())
             .spawn(move || {
                 let _end = end;
-                if let Err(mpsc::RecvTimeoutError::Timeout) = wait.recv_timeout(interval) {
-                    control.cancel(true);
-                }
+                watch(
+                    &wait,
+                    seconds,
+                    || control.is_set(),
+                    || {
+                        control.cancel(true);
+                    },
+                    |since| control.cancel_again(since),
+                );
             })
             .map_err(|_| Raised::new("RuntimeError", "can't start new thread"))?;
         self.control_events
@@ -1354,7 +1394,7 @@ impl PostgresExecution {
         }
         self.control_events
             .push(("connection_open_intent", Fact::Str(self.attempt.clone())));
-        let connection = _connect(&self.request)?;
+        let connection = _connect(&self.request, || self.control.is_set())?;
         let pid = i64::from(connection.backend_pid());
         let server_version = server_version(&connection);
         {
@@ -1377,17 +1417,14 @@ impl PostgresExecution {
         } else {
             "SERIALIZABLE"
         };
+        self.set_transaction("UNKNOWN");
+        let begin = "BEGIN ISOLATION LEVEL ".to_owned() + strength + " READ ONLY";
+        self.control_statement(&begin, None, false)?;
+        self.set_transaction("OPEN");
+        let locked = self.request.route != "postgres_rows" || lock_sources(self, &begin)?;
         let row = {
             let mut connection = self.connection_mut()?;
             let mut control = Cursor::new();
-            self.set_transaction("UNKNOWN");
-            control.execute(
-                &mut connection,
-                &("BEGIN ISOLATION LEVEL ".to_owned() + strength + " READ ONLY"),
-                None,
-                None,
-            )?;
-            self.set_transaction("OPEN");
             control.execute(
                 &mut connection,
                 "SELECT current_user,current_setting('transaction_isolation'),current_setting('transaction_read_only'),current_setting('client_encoding'),current_setting('search_path'),pg_backend_pid()",
@@ -1422,18 +1459,16 @@ impl PostgresExecution {
         if self.request.route == "postgres_rows" {
             self._refresh_profile(false)?;
             let qualification = qualify_sources(self)?;
-            verify_temporal_uuid_catalog(&qualification, self)?;
+            if !locked || qualification.reads_past_locks() {
+                hold_qualified(self, &qualification)?;
+            }
             self._refresh_profile(false)?;
-            let connection = self.connection().as_ref().map(ConnectionIdentity::of);
-            let receipt = run_collection_preflight(
-                &self.request,
-                |sql, arguments| self._collection_preflight_read(sql, arguments),
-                connection.as_ref(),
-                self._qualification.as_ref(),
-                self._profile_context.as_deref(),
-            )?;
-            if receipt.is_some() {
-                self._collection_preflight = receipt;
+            if reads_collection(&self.request) {
+                let encoding = "SELECT current_setting('server_encoding')";
+                let rows = self.control_statement(encoding, None, true)?;
+                if rows != [vec![Native::Str(PyStr::from("UTF8"))]] {
+                    return Err(exec("POSTGRES_SOURCE_ENCODING"));
+                }
             }
         }
         let role = user;
@@ -1487,43 +1522,21 @@ impl PostgresExecution {
             self.enumeration = Some(Arc::new(enumeration));
         }
         self._remaining()?;
-        self._verify_keys()?;
+        self._verify_premises()?;
         self._delivery = "OPEN";
         Ok(())
     }
 
-    /// The first declared key whose scan returned a row, with physical names only.
+    /// The premise that ended the attempt as it opened, with physical names only.
     #[must_use]
-    pub fn duplicate_key(&self) -> Option<&RelationKey> {
-        self.duplicate_key.as_ref()
+    pub fn failed_premise(&self) -> Option<&FailedPremise> {
+        self.failed_premise.as_ref()
     }
 
-    /// Phase87: with the premise's `verify_keys` on, one scan of each key `keys_to_verify` gives,
-    /// in this attempt's READ ONLY transaction, each under a statement timeout of the time left
-    /// (at most 10 s, as the statement's), its row counted under `max_bytes` as the qualifying
-    /// reads are; a row back is `POSTGRES_SOURCE_UNIQUE`.
-    fn _verify_keys(&mut self) -> Result<(), OwnerError> {
-        if !verify_keys(&self.request) {
-            return Ok(());
-        }
-        for key in keys_to_verify(&self.request)? {
-            let sql = postgres_key_scan(&key)?;
-            self._checkpoint()?;
-            self._check_connection()?;
-            // This route has no deadline timer: the server ends a scan at the deadline.
-            self.set_statement_timeout(self._remaining()?)?;
-            let rows = self.control_statement(&sql, None, true)?;
-            let limit = self.request.limits.max_bytes;
-            for value in rows.iter().flatten() {
-                self._catalog_bytes += catalog_size(value, limit)? + 8;
-            }
-            self._check_profile_bytes(0)?;
-            if !rows.is_empty() {
-                self.duplicate_key = Some(key);
-                return Err(exec("POSTGRES_SOURCE_UNIQUE"));
-            }
-        }
-        Ok(())
+    /// The statement's premises as the deployment premise's `verify` says ([`verify_premises`]).
+    fn _verify_premises(&mut self) -> Result<(), OwnerError> {
+        let request = self.request.clone();
+        verify_premises(self, &request, verify_mode(&request))
     }
 
     /// py: line 719
@@ -1567,14 +1580,11 @@ impl PostgresExecution {
     /// The failure path of a page: terminal FAILED, the primary failure, the cancel
     /// observation, source INCOMPLETE (in a `checked` phase) or FAILED, delivery FAILED, finish.
     fn fail(&mut self, error: &OwnerError, phase: &str, checked: &[&str]) {
-        self._claim_terminal("FAILED");
+        self._claim_failed(error);
         if self._primary.is_none() {
             self._primary = Some(failure(error, phase));
         }
-        // `_cancel_observed`: the server's own cancel reply to this attempt's request.
-        let observed = error.sqlstate() == Some("57014")
-            && self.control.is_set()
-            && matches!(error, OwnerError::Driver(e) if e.message.contains("due to user request"));
+        let observed = self.cancel_observed(error);
         {
             let mut control = self.control.lock();
             control.cancel_observed = observed;
@@ -1634,7 +1644,14 @@ impl PostgresExecution {
             return Err(exec("EXECUTION_CONNECTION"));
         }
         if !self._submitted {
-            self.set_statement_timeout(remaining)?;
+            if returns_collection(&self.request) {
+                // The server sends the rows while the caller reads them, so the statement has all
+                // of the time left, and must not go on for a client that is gone.
+                self.set_statement_timeout(remaining, i32::MAX.into())?;
+                self.control_statement(CLIENT_CHECK_SQL, None, false)?;
+            } else {
+                self.set_statement_timeout(remaining, STATEMENT_LIMIT)?;
+            }
             let sql = match &guarded_native {
                 Some(native) => native.sql.clone(),
                 None => self.request.artifact.fields().rendered().sql.clone(),
@@ -1673,6 +1690,22 @@ impl PostgresExecution {
         }
         self._remaining_then_cancel()?;
         *phase = "read";
+        if returns_collection(&self.request) {
+            let open = self.rows_open();
+            let read = self.read_rows();
+            if !matches!(read, Err(OwnerError::Driver(_))) {
+                *phase = "check";
+            }
+            let Some(batch) = read? else {
+                self._remaining_then_cancel()?;
+                if open {
+                    // The session could not be read while the rows were.
+                    self._verify()?;
+                }
+                return self.complete(phase);
+            };
+            return self.checked(batch).map(Some);
+        }
         let mut rows = self._read()?;
         if let Some(guards) = &guards {
             rows = guards.public_rows(self, rows)?;
@@ -1686,7 +1719,12 @@ impl PostgresExecution {
             return Err(exec("EXECUTION_METADATA"));
         };
         let rows: Vec<Value> = rows.into_iter().map(Value::Tuple).collect();
-        let mut batch = payloads.accept(&rows)?;
+        let batch = payloads.accept(&rows)?;
+        self.checked(batch).map(Some)
+    }
+
+    /// A batch that the payloads took, within the attempt's other limits; it is closed past them.
+    fn checked(&mut self, mut batch: ManagedBatch) -> Result<ManagedBatch, OwnerError> {
         #[cfg(feature = "forge-hooks")]
         if let Some(spy) =
             pietto_emit::_project::forge_hooks::hook::<AcceptSpy>("ExecutionPayloads.accept")
@@ -1715,17 +1753,16 @@ impl PostgresExecution {
             }
             return Err(error);
         }
-        Ok(Some(batch))
+        Ok(batch)
     }
 
     /// py: line 875
-    /// One fetch; a collected field's loader text never leaves it.
+    /// One fetch of a result without collections.
     ///
     /// # Errors
-    /// The driver's with a SQLSTATE, else (nested) `ResultError` `EXECUTION_CARRIER`.
+    /// The driver's.
     pub fn _read(&mut self) -> Result<Vec<Vec<Value>>, OwnerError> {
         let size = usize::try_from(self.request.limits.batch_rows).unwrap_or(0);
-        let nested = self._payloads.as_ref().is_some_and(|p| p.nested);
         // Test seam (feature `forge-hooks`): Python's `monkeypatch.setattr(Cursor, "fetchmany",
         // fail)`; the replacement answers its error, or `None` for the real fetch.
         #[cfg(feature = "forge-hooks")]
@@ -1737,13 +1774,7 @@ impl PostgresExecution {
             Some(error) => Err(error),
             None => self.cursor()?.fetchmany(size),
         };
-        match fetched {
-            Ok(rows) => Ok(rows.into_iter().map(result_row).collect()),
-            Err(error) if !nested || error.sqlstate.is_some() => Err(error.into()),
-            // A server state keeps its own classification; a loader message can carry result
-            // data (S02 invariant 5).
-            Err(_) => Err(Raised::new("ResultError", "EXECUTION_CARRIER").into()),
-        }
+        Ok(fetched?.into_iter().map(result_row).collect())
     }
 
     /// py: line 890
@@ -1786,7 +1817,7 @@ impl PostgresExecution {
             Ok(())
         })();
         if let Err(error) = run {
-            self._claim_terminal("FAILED");
+            self._claim_failed(&error);
             if self._primary.is_none() {
                 self._primary = Some(failure(&error, "guard"));
             }
@@ -1848,7 +1879,7 @@ impl PostgresExecution {
             // All reconstruction and verification precede this checkpoint and the native
             // submission.
             let remaining = self._remaining_then_cancel()?;
-            self.set_statement_timeout(remaining)?;
+            self.set_statement_timeout(remaining, STATEMENT_LIMIT)?;
             if self.request.route == "postgres_rows" {
                 self.turn_jit_off()?;
             }
@@ -1976,9 +2007,21 @@ impl PostgresExecution {
             cursor.close();
         }
         if self.connection().is_some() {
+            // Rows that nobody reads any more: their statement ends first, and a cancel of it has
+            // aborted the transaction, whose context then answers no read.
+            let stopped = (self._connection.borrow_mut().as_mut())
+                .is_some_and(|connection| connection.stop_rows(ANSWER));
             if self.transaction() == "OPEN" {
+                // A deadline or a cancel that comes from here on ends the wait itself.
+                if self.control.is_set()
+                    && let Some(connection) = self._connection.borrow_mut().as_mut()
+                {
+                    // An attempt that waited for its caller has kept its session until now.
+                    let since = self.control.lock().cancelled;
+                    connection.answer_by(since.unwrap_or_else(Instant::now) + ANSWER);
+                }
                 let ended = (|| {
-                    if self.request.route == "postgres_rows" {
+                    if self.request.route == "postgres_rows" && !stopped {
                         if self._initial_profile_context.is_none() {
                             return Err(exec("POSTGRES_TRANSACTION_NOT_ESTABLISHED"));
                         }
@@ -2011,6 +2054,7 @@ impl PostgresExecution {
             let mut control = self.control.lock();
             control.closed = true;
             control.finalizing = false;
+            control.connection = None;
         }
         if let Some(timer) = self._timer.as_mut() {
             timer.stop.take();
@@ -2089,6 +2133,7 @@ impl PostgresExecution {
             cancel_requested: self.control.is_set(),
             cancel_sent: control.cancel_sent,
             cancel_observed: control.cancel_observed,
+            notes: Vec::new(),
         }
     }
 
@@ -2168,6 +2213,9 @@ impl CompiledOwner for PostgresExecution {
     fn qualified(&self) -> bool {
         self._qualification.is_some()
     }
+    fn row_security(&self) -> Vec<RowSecurity> {
+        (self._qualification.as_ref()).map_or_else(Vec::new, |q| q.row_security.clone())
+    }
     fn context_open(&self) -> bool {
         self.context.is_some()
     }
@@ -2214,3 +2262,101 @@ mod forge_tests;
 #[cfg(test)]
 #[path = "../../tests/scripted/mod.rs"]
 mod scripted;
+
+impl PremiseOwner for PostgresExecution {
+    type Error = OwnerError;
+    const FAMILY: &'static str = "postgres";
+    fn facts(&mut self, premises: &RelationPremises) -> Result<RelationFacts, OwnerError> {
+        postgres_facts(self, premises)
+    }
+    fn scan(
+        &mut self,
+        write: &dyn Fn(f64) -> Result<String, Raised>,
+    ) -> Result<Vec<Vec<Native>>, OwnerError> {
+        self.data_rows(write, Cursor::fetchall)
+    }
+    fn scans_once(&mut self, premises: &RelationPremises) -> Result<(), OwnerError> {
+        scans_once(self, &(premises.namespace.clone(), premises.name.clone()))
+    }
+    fn fail(&mut self, premise: FailedPremise) {
+        self.failed_premise = Some(premise);
+    }
+    fn lacks_zone(&self, error: &OwnerError) -> bool {
+        // invalid_parameter_value
+        error.sqlstate() == Some("22023")
+    }
+}
+
+impl PostgresExecution {
+    /// The rows of one data statement, [`PremiseOwner::scan`], as `fetch` reads them.
+    fn data_rows(
+        &mut self,
+        write: &dyn Fn(f64) -> Result<String, Raised>,
+        fetch: fn(&mut Cursor) -> Result<Vec<Vec<Native>>, PgError>,
+    ) -> Result<Vec<Vec<Native>>, OwnerError> {
+        let remaining = self._remaining()?;
+        let sql = write(remaining)?;
+        self._checkpoint()?;
+        self._check_connection()?;
+        // The server ends a scan at the deadline too.
+        self.set_statement_timeout(remaining, STATEMENT_LIMIT)?;
+        // The driver holds the result before its values are charged below: no text is longer than
+        // twice its value's charge.
+        let left = self.request.limits.max_bytes - self._catalog_bytes;
+        let most = usize::try_from(left.saturating_mul(2)).unwrap_or(0);
+        let rows = {
+            let mut connection = self.connection_mut()?;
+            let mut control = Cursor::new();
+            (control.execute_within(&mut connection, &sql, most)).map_err(|error| {
+                if error.class == RESULT_SIZE {
+                    exec("EXECUTION_RESOURCE_LIMIT")
+                } else {
+                    error.into()
+                }
+            })?;
+            fetch(&mut control)?
+        };
+        for value in rows.iter().flatten() {
+            self._catalog_bytes += value_size(&result_value(value.clone()))? + 8;
+        }
+        self._check_profile_bytes(0)?;
+        Ok(rows)
+    }
+}
+
+impl CheckOwner for PostgresExecution {
+    fn begin_checks(&mut self) -> Result<(), OwnerError> {
+        self._checkpoint()?;
+        self.control_statement(SAVEPOINT, None, false)?;
+        Ok(())
+    }
+    fn check_rows(&mut self, sql: &str, most: usize) -> Result<Vec<Vec<Native>>, OwnerError> {
+        reads_once(self, sql.as_bytes())?;
+        let rows = self.data_rows(&|_| Ok(sql.to_owned()), Cursor::fetchall_stored)?;
+        if rows.len() > most {
+            return Err(exec("EXECUTION_METADATA"));
+        }
+        Ok(rows)
+    }
+    fn resume(&mut self) -> Result<(), OwnerError> {
+        self._checkpoint()?;
+        self.control_statement(ROLLBACK_TO_SAVEPOINT, None, false)?;
+        self._check_connection()
+    }
+    fn end_checks(&mut self, ran: Result<(), OwnerError>) -> Result<(), OwnerError> {
+        boundary(|| {
+            let mut phase = "query";
+            let ended = ran.and_then(|()| {
+                self._checkpoint()?;
+                self.complete(&mut phase)
+            });
+            match ended {
+                Ok(_) => Ok(()),
+                Err(error) => {
+                    self.fail(&error, phase, &[]);
+                    Err(error)
+                }
+            }
+        })
+    }
+}

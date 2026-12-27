@@ -124,6 +124,7 @@ fn run_case(case: &Value, msfp: bool) -> Result<Vec<String>, String> {
                 module_statements,
                 relationship_templates,
                 constants: Vec::new(),
+                models: Vec::new(),
             })
         };
         let n = count(field(module, "defs")).expect("defs");
@@ -154,12 +155,19 @@ fn run_case(case: &Value, msfp: bool) -> Result<Vec<String>, String> {
         parsed.push(Arc::new(ProjectParsedInput {
             path: path.into(),
             script: main,
+            written: main,
             scalar_callables: Vec::new(),
             exported_defs: Vec::new(),
             exported_relationships: Vec::new(),
             constants: Vec::new(),
+            models: Vec::new(),
             imported_relationships: Vec::new(),
+            imported_models: Vec::new(),
+            model_reads: Default::default(),
             imported_nodes: Default::default(),
+            def_calls: Default::default(),
+            def_bodies: Vec::new(),
+            rule_texts: Default::default(),
             existence_generators,
             existence_values,
             authored_script,
@@ -944,6 +952,12 @@ fn check_text(name: &str, data: &str) {
         if let Some(want) = &expected_facts {
             facts += 1;
             let got = got_facts.unwrap_or_default();
+            let want: &Vec<String> = &(want.iter().enumerate())
+                .map(|(at, line)| match got.get(at) {
+                    Some(found) => vectors::typed_since(line, found),
+                    None => line.clone(),
+                })
+                .collect();
             if got.last().is_some_and(|line| line.starts_with("WAITING ")) {
                 facts_waiting += 1;
             } else if got == *want {
@@ -1143,7 +1157,7 @@ fn nested_type(t: Option<&Arc<ProjectNestedRelationType>>) -> String {
                 occid(&t.element_relation),
                 t.element_fields.len(),
                 t.collection_depth,
-                u8::from(t.unique_order)
+                u8::from(t.unique_order.is_some())
             )
         },
     )

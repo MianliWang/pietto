@@ -725,11 +725,6 @@ def verify_emission_generation(value, target, expected, members):
                     # against an overflowing checked physical result.
                     "float_arithmetic": "PIE-B1003",
                     "between": "PIE-B1003",
-                    # The numeric realization keeps SUM blocked without a range
-                    # proof.  AVG(Int) is a verified result-cast path and does
-                    # not reach this blocked-outcome branch.
-                    "sum_direct": "PIE-B1004",
-                    "sum_hidden_right": "PIE-B1004",
                     # Lane F: MySQL refuses an Int stddev (it computes it in
                     # DOUBLE).
                     "stddev_direct": "PIE-B1003",
@@ -746,10 +741,6 @@ def verify_emission_generation(value, target, expected, members):
                     "exclude": "PIE-B1003",
                     # A hidden STRICT-FD ordering key remains unproved.
                     "hidden_strict_fd": "PIE-B1003",
-                    # Slice11: R22 refuses a physical representation mismatch
-                    # at emission (arity and logical type mismatches stay
-                    # upstream semantic rejections).
-                    "physical_mismatch": "PIE-B1002",
                     # Phase70 S15: MySQL refuses generate_series, joined or not.
                     "ascending": "PIE-B1003",
                     "joined": "PIE-B1003",

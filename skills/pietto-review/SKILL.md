@@ -33,7 +33,8 @@ pietto emit-sql --project examples/projects/postgres --module main.pietto \
 
 For an explicit-module project, use `pietto capabilities` with the same
 project arguments as `emit-sql` to distinguish checking from SQL generation.
-On the 0.2.7 wheel this report covers PostgreSQL and MySQL. With the local
+The report covers all four targets, on the 0.2.7 wheel PostgreSQL and MySQL
+alone. With the local
 MCP tool, use the launcher’s fixed selection and the available read-only
 tools. Default summaries omit file names, messages and suggestions.
 Keep missing location details unspecified and respect the disclosure

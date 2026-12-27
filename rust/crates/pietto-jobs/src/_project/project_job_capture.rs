@@ -32,8 +32,10 @@ use pietto_exec::_project::project_execution::{
 };
 use pietto_exec::_project::project_execution_reader::bind_stored_output;
 use pietto_exec::_project::project_execution_template::{ExecutionBinding, ExecutionTemplate};
+use pietto_exec::_project::project_public_execution::AttemptOwner;
 use pietto_exec::_project::project_refinement::RefinedQuery;
 use pietto_exec::_project::project_refinement_enumeration::{Atom, CheckedPage, Enumeration, atom};
+use pietto_exec::_project::project_refinement_order::KeyOrder;
 use pietto_project_base::_project::project_compiled_schema as schema;
 use pietto_results::_project::project_arrow_interop::ManagedBatch;
 use pietto_results::_project::project_arrow_result::bind_arrow;
@@ -123,13 +125,14 @@ pub fn coordinate_scheme(refinement: Option<&RefinedQuery>) -> JobResult<String>
             }
         })
         .collect::<JobResult<_>>()?;
-    let asc = std::iter::repeat_n("asc", unit.key_names.len());
+    let added = std::iter::repeat_n(KeyOrder::ADDED, unit.key_names.len());
+    let orders: Vec<KeyOrder> = unit.orders.iter().copied().chain(added).collect();
     utf8(&_json(&object(vec![
         ("choice", text(&refinement.policy.choice)),
         ("coordinates", Json::Array(coordinates)),
         (
             "directions",
-            texts(&mut unit.directions.iter().map(String::as_str).chain(asc)),
+            texts(&mut (orders.iter()).map(|o| if o.descending { "desc" } else { "asc" })),
         ),
         (
             "erasure",
@@ -142,6 +145,10 @@ pub fn coordinate_scheme(refinement: Option<&RefinedQuery>) -> JobResult<String>
         (
             "keys",
             texts(&mut unit.key_names.iter().map(String::as_str)),
+        ),
+        (
+            "nulls",
+            texts(&mut (orders.iter()).map(|o| if o.nulls_first { "first" } else { "last" })),
         ),
         (
             "order",
@@ -289,6 +296,10 @@ pub trait CaptureOwner: CompiledOwner {
     fn open(&mut self) -> JobResult<()>;
     /// `owner.close()`: idempotent; `closed()` says when it is done.
     fn close(&mut self);
+    /// The route's own owner, whose facts say why its attempt failed.
+    fn attempt_owner(&self) -> Option<&dyn AttemptOwner> {
+        None
+    }
 }
 
 /// The three route owners as capture owners (`_owner` builds them).
@@ -309,6 +320,9 @@ macro_rules! capture_owner {
             }
             fn close(&mut self) {
                 <$owner>::close(self);
+            }
+            fn attempt_owner(&self) -> Option<&dyn AttemptOwner> {
+                Some(self)
             }
         }
     };
@@ -860,7 +874,7 @@ impl CaptureSession {
                 return Err(JobError::store("CAPTURE_OVERLAP"));
             }
             if ranges.len() as i64 >= MAX_CHUNKS_PER_GENERATION {
-                return Err(JobError::store("STORE_LIMIT"));
+                return Err(JobError::store("GENERATION_CHUNK_LIMIT"));
             }
             _limit(c, "chunk")?;
             if supports(workspace, "concurrent-gc") {

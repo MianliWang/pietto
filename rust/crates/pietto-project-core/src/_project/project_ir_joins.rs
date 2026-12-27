@@ -45,8 +45,10 @@ use crate::_project::project_relationship_uses::{
     ProjectRelationshipUseSet,
 };
 use crate::_project::project_row_keys::ProjectRowUniquenessStrength;
+use crate::_project::project_value_fds::Mask;
 use crate::moved::_project::project_query_block_ir::CompiledIRReference;
 use crate::py::ProjectBaseGrainFactorIdentityOrCompiledGrainFactorIdentity as BaseFactor;
+use pietto_semantic::semantic::premises::Relied;
 
 type ValueClass = Arc<ProjectIROutputValueClass>;
 
@@ -222,7 +224,8 @@ pub fn _ordered_classes(values: &[ValueClass], universe: &[ValueClass]) -> Vec<V
 }
 
 /// py: `_project/project_ir_joins.py:203`. `single_match`: the JOIN keeps this side's keys
-/// alone, as its rows match at most once.
+/// alone, as its rows match at most once, by the declared keys it holds.
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 pub fn _image_key(
     key: &Arc<ProjectIROutputCandidateKey>,
     images: &IndexMap<ValueClass, ValueClass>,
@@ -230,7 +233,7 @@ pub fn _image_key(
     output: &ProjectIRRelationalRowOutput,
     force_lax: bool,
     support: &ProjectIRSupport,
-    single_match: bool,
+    single_match: Option<&Relied>,
 ) -> Arc<ProjectIROutputCandidateKey> {
     let mapped: Vec<ValueClass> = key
         .determinants
@@ -245,22 +248,21 @@ pub fn _image_key(
     } else {
         key.strength
     };
-    let mut supports = key.supports.clone();
-    supports.push(support.clone());
     let image = ProjectIROutputCandidateKey {
         output: output.clone(),
         determinants,
         strength,
-        supports,
+        supports: key.supports.iter().chain([support]).cloned().collect(),
         alternative: key.alternative,
         // shortcut: a key the JOIN keeps alone rests on a single-match proof, which carries no
         // marker before 88B's R2, so it is Unknown, and so is each pair built from this one
         // image; give single-match proofs their marker with R2 in 88B.
-        provenance: if single_match {
+        provenance: if single_match.is_some() {
             ProjectIRFactProvenance::Unknown
         } else {
             key.provenance
         },
+        relied: single_match.map_or_else(|| key.relied.clone(), |keys| key.relied.and(keys)),
     };
     image.__post_init__();
     Arc::new(image)
@@ -292,20 +294,22 @@ pub fn _positioned_classes(
     positions: &IndexMap<ValueClass, i64>,
     excluded: &[ValueClass],
 ) -> Vec<ValueClass> {
-    let mut selected: Vec<(i64, ValueClass)> = Vec::new();
-    for value in values {
-        if let Some(position) = positions.get(value)
-            && !excluded.contains(value)
-            && !selected.iter().any(|(_, item)| item == value)
-        {
-            selected.push((*position, value.clone()));
-        }
-    }
+    let excluded: Mask = excluded
+        .iter()
+        .filter_map(|value| positions.get(value).map(|position| *position as usize))
+        .collect();
+    let mut selected: Vec<(i64, &ValueClass)> = values
+        .iter()
+        .filter_map(|value| positions.get(value).map(|position| (*position, value)))
+        .filter(|(position, _)| !excluded.has(*position as usize))
+        .collect();
     selected.sort_by_key(|(position, _)| *position);
-    selected.into_iter().map(|(_, item)| item).collect()
+    selected.dedup_by_key(|(position, _)| *position);
+    selected.into_iter().map(|(_, item)| item.clone()).collect()
 }
 
 /// py: `_project/project_ir_joins.py:262`
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 pub fn _image_fd(
     fact: &Arc<ProjectIROutputValueFD>,
     images: &IndexMap<ValueClass, ValueClass>,
@@ -322,15 +326,14 @@ pub fn _image_fd(
     if dependents.is_empty() {
         return None;
     }
-    let mut supports = fact.supports.clone();
-    supports.push(support.clone());
     let image = ProjectIROutputValueFD {
         output: output.clone(),
         determinants,
         dependents,
         strength,
-        supports,
+        supports: fact.supports.iter().chain([support]).cloned().collect(),
         provenance: fact.provenance,
+        relied: fact.relied.clone(),
     };
     image.__post_init__();
     Some(Arc::new(image))
@@ -375,6 +378,9 @@ pub fn _base_factor(identity: &ProjectGrainFactorIdentity) -> BaseFactor {
             B::ProjectDistinctGrainFactorIdentity(item.clone())
         }
         G::ProjectSetGrainFactorIdentity(item) => B::ProjectSetGrainFactorIdentity(item.clone()),
+        G::ProjectRelationGrainFactorIdentity(item) => {
+            B::ProjectRelationGrainFactorIdentity(item.clone())
+        }
     };
     BaseFactor::ProjectBaseGrainFactorIdentity(base)
 }
@@ -557,14 +563,14 @@ pub fn _grain(
     right_use: &JoinUseRef,
     nulling: &[JoinNodeRef],
     left_nulling: &[JoinNodeRef],
-    forward_at_most_one: bool,
-    reverse_at_most_one: bool,
+    forward_at_most_one: Option<Relied>,
+    reverse_at_most_one: Option<Relied>,
     witness: &crate::py::Witness,
     origin_set: Option<&Arc<dyn ProjectGrainOriginAuthority>>,
     named_left_input: bool,
     left_only: bool,
     empty_state: ProjectGrainBasisState,
-    local_reverse_sources: &[Vec<ProjectGrainFactorIdentity>],
+    local_reverse_sources: &[(Vec<ProjectGrainFactorIdentity>, Relied)],
 ) -> Arc<ProjectIRProvidedIntrinsicGrain> {
     if !left_only
         && origin_set.is_none()
@@ -626,11 +632,12 @@ pub(crate) struct JoinGrain {
     right_use: JoinUseRef,
     nulling: Vec<JoinNodeRef>,
     left_nulling: Vec<JoinNodeRef>,
-    forward_at_most_one: bool,
-    reverse_at_most_one: bool,
+    /// The declared keys by which each left row matches at most one right row, where one does.
+    forward_at_most_one: Option<Relied>,
+    reverse_at_most_one: Option<Relied>,
     named_left_input: bool,
     left_only: bool,
-    local_reverse_sources: Vec<Vec<ProjectGrainFactorIdentity>>,
+    local_reverse_sources: Vec<(Vec<ProjectGrainFactorIdentity>, Relied)>,
     state: ProjectGrainBasisState,
     pub(crate) has_active: bool,
     pub(crate) expanded: std::sync::OnceLock<ProjectGrainFacts>,
@@ -673,8 +680,8 @@ impl JoinGrain {
         let left_only = self.left_only;
         let nulling = &self.nulling;
         let left_nulling = &self.left_nulling;
-        let forward_at_most_one = self.forward_at_most_one;
-        let reverse_at_most_one = self.reverse_at_most_one;
+        let forward_at_most_one = &self.forward_at_most_one;
+        let reverse_at_most_one = &self.reverse_at_most_one;
         let local_reverse_sources = &self.local_reverse_sources;
         let mut left_images: IndexMap<G, G> = IndexMap::new();
         for factor in &left.factors {
@@ -745,10 +752,11 @@ impl JoinGrain {
             )
             .map(|identity| Arc::new(ProjectGrainDomainFactor { identity }))
             .collect();
-        let dependency = |determinants: Vec<G>, dependents: Vec<G>| {
+        let dependency = |determinants: Vec<G>, dependents: Vec<G>, relied: &Relied| {
             let fact = ProjectGrainDependencyFact {
                 determinants,
                 dependents,
+                relied: relied.clone(),
             };
             fact.__post_init__();
             Arc::new(fact)
@@ -767,6 +775,7 @@ impl JoinGrain {
                 dependency(
                     image(images, &fact.determinants),
                     image(images, &fact.dependents),
+                    &fact.relied,
                 )
             })
             .collect();
@@ -775,26 +784,35 @@ impl JoinGrain {
         // that matches no left row beside one NULL left part, so with NULL as a value
         // the left side determines nothing; an aggregate that never reads such a row
         // gets this dependency back (`project_joined_aggregation`).
-        if forward_at_most_one
+        if let Some(relied) = forward_at_most_one
             && left_nulling.is_empty()
             && !left_active.is_empty()
             && !right_active.is_empty()
         {
-            dependencies.push(dependency(left_active.clone(), right_active.clone()));
+            dependencies.push(dependency(
+                left_active.clone(),
+                right_active.clone(),
+                relied,
+            ));
         }
-        if reverse_at_most_one
+        if let Some(relied) = reverse_at_most_one
             && nulling.is_empty()
             && !right_active.is_empty()
             && !left_active.is_empty()
         {
-            dependencies.push(dependency(right_active.clone(), left_active.clone()));
+            dependencies.push(dependency(
+                right_active.clone(),
+                left_active.clone(),
+                relied,
+            ));
         }
-        if !reverse_at_most_one && nulling.is_empty() && !right_active.is_empty() {
-            for source in local_reverse_sources {
+        if reverse_at_most_one.is_none() && nulling.is_empty() && !right_active.is_empty() {
+            for (source, relied) in local_reverse_sources {
                 if !source.is_empty() {
                     dependencies.push(dependency(
                         right_active.clone(),
                         image(&left_images, source),
+                        relied,
                     ));
                 }
             }

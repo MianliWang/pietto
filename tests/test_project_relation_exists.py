@@ -81,22 +81,6 @@ REFUSED = {
             )
         ],
     ),
-    "window_argument": (
-        "query q:\n    from lhs\n    select:\n        id\n"
-        "        n = first_value(exists rhs) window(\n            order by\n"
-        "                id)\n",
-        (10, 25),
-        "a window",
-        [
-            (
-                "PIE-S2104",
-                "Invalid arguments for function first_value: value must be a direct"
-                " field or Bool, Text, Int, Float, or NULL literal",
-                10,
-                13,
-            )
-        ],
-    ),
     "named_window": (
         "query q:\n    from lhs\n    let w = window(\n        order by\n"
         "            exists rhs)\n    select:\n        id\n"
@@ -151,6 +135,8 @@ REFUSED = {
     ),
 }
 ADMITTED = {
+    "window_argument": "query q:\n    from lhs\n    select:\n        id\n"
+    "        n = count(1 if exists rhs else None) window(order by id, key)\n",
     "grouped_where": "query q:\n    from lhs\n    where exists rhs\n    group by:\n"
     "        id\n    select:\n        id\n        n = count()\n",
     "nested_values": "query q:\n    from lhs\n"

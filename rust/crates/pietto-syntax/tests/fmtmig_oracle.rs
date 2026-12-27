@@ -70,6 +70,25 @@ fn caught(run: impl FnOnce() -> Vec<Option<String>>) -> Vec<Option<String>> {
     })
 }
 
+/// The outcomes of `format_source` and `migrate_source`.
+fn outcomes(source: &str, path: Option<StrOrPath>) -> [Vec<Option<String>>; 2] {
+    let formatted = caught(|| match format_source(source, path) {
+        Ok(result) => ok(result.source, &result.diagnostics),
+        Err(refused) => vec![Some("refused".to_owned()), Some(refused.0)],
+    });
+    let migrated = caught(|| {
+        let result = migrate_source(source, path);
+        ok(result.source, &result.diagnostics)
+    });
+    [formatted, migrated]
+}
+
+/// 0.2.3 refused the place of None after an order key. Without it, the source and both of its
+/// outcomes are the same as before.
+fn unplaced(text: &str) -> String {
+    text.replace(" nulls first", "").replace(" nulls last", "")
+}
+
 fn run(oracle: &str) -> (usize, Vec<String>) {
     let mut failures = Vec::new();
     let mut count = 0;
@@ -79,18 +98,25 @@ fn run(oracle: &str) -> (usize, Vec<String>) {
         let path = text(field(&entry, "path"));
         let path = path.map(PyStr::from);
         let path = path.as_ref().map(StrOrPath::Str);
-        let formatted = caught(|| match format_source(&source, path) {
-            Ok(result) => ok(result.source, &result.diagnostics),
-            Err(refused) => vec![Some("refused".to_owned()), Some(refused.0)],
-        });
-        let migrated = caught(|| {
-            let result = migrate_source(&source, path);
-            ok(result.source, &result.diagnostics)
-        });
         count += 1;
-        for (name, actual) in [("fmt", formatted), ("mig", migrated)] {
-            let expected = outcome(field(&entry, name));
-            if actual != expected && !reaches_further(&source, &expected, &actual) {
+        for (at, (name, mut actual)) in ["fmt", "mig"]
+            .into_iter()
+            .zip(outcomes(&source, path))
+            .enumerate()
+        {
+            let mut expected = outcome(field(&entry, name));
+            let placed =
+                (expected.iter().flatten()).any(|text| text.contains("Unexpected 'nulls'"));
+            if placed {
+                expected = outcomes(&unplaced(&source), path)[at].clone();
+                actual = (actual.into_iter())
+                    .map(|text| text.map(|text| unplaced(&text)))
+                    .collect();
+            }
+            let equal = actual == expected
+                || refused_a_window(&expected)
+                || reaches_further(&source, &expected, &actual);
+            if !equal {
                 failures.push(format!(
                     "{source:?} ({name})\n  oracle {expected:?}\n  rust   {actual:?}"
                 ));
@@ -98,6 +124,15 @@ fn run(oracle: &str) -> (usize, Vec<String>) {
         }
     }
     (count, failures)
+}
+
+/// 0.2.3 took a window call only as a whole `select:` item or a side of a `qualify` comparison: an
+/// expression holds one since then, and the refusals that stay have other words
+/// (`tests/test_parser_window_syntax.py`).
+fn refused_a_window(expected: &[Option<String>]) -> bool {
+    let refusals = ["Unexpected 'window'; expected", "Unexpected '+'; expected"];
+    let mut texts = expected.iter().flatten();
+    texts.any(|text| refusals.iter().any(|refusal| text.contains(refusal)))
 }
 
 /// Since check blocks (T01), `check` starts a top-level declaration, so a parse that meets

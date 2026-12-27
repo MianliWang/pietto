@@ -70,7 +70,7 @@ SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */
     `orders`.`id` AS `order_id`,
     `customer`.`name` AS `customer_name`
 FROM `shop`.`orders` AS `orders`
-LEFT JOIN `shop`.`customers` AS `customer` ON (`orders`.`customer_id` = `customer`.`id`) AND (`customer`.`name` <> 'x');
+LEFT JOIN `shop`.`customers` AS `customer` ON (`orders`.`customer_id` = `customer`.`id`) AND (`customer`.`name` <> 'x' COLLATE utf8mb4_0900_bin);
 
 -- recent_order_regions
 SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */
@@ -104,7 +104,7 @@ SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */
     `id` AS `id`,
     `name` AS `name`
 FROM `shop`.`customers`
-WHERE `name` <> '';
+WHERE `name` <> '' COLLATE utf8mb4_0900_bin;
 
 -- orders_of_named_customers
 WITH `named_customers` AS (
@@ -112,7 +112,7 @@ SELECT
     `id` AS `id`,
     `name` AS `name`
 FROM `shop`.`customers`
-WHERE `name` <> ''
+WHERE `name` <> '' COLLATE utf8mb4_0900_bin
 )
 SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */
     `orders`.`id` AS `order_id`,
@@ -122,13 +122,13 @@ INNER JOIN `named_customers` AS `c` ON `orders`.`customer_id` = `c`.`id`;
 
 -- order_stats
 SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */
-    `customer`.`name` AS `name`,
+    ANY_VALUE(`customer`.`name`) AS `name`,
     MAX(`orders`.`amount`) AS `biggest`,
     COUNT(*) AS `n`
 FROM `shop`.`orders` AS `orders`
 INNER JOIN `shop`.`customers` AS `customer` ON `orders`.`customer_id` = `customer`.`id`
 GROUP BY
     `customer`.`id`,
-    `customer`.`name`
+    `customer`.`name` COLLATE utf8mb4_0900_bin
 HAVING
     COUNT(*) > 1;

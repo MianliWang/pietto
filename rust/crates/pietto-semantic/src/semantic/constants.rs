@@ -5,15 +5,19 @@ use std::sync::{Arc, LazyLock};
 
 use indexmap::IndexMap;
 use pietto_ast::ast_nodes::{
-    Ast, ConstantDef, Date, DateTime, Definition, Expr, GroupByItem, Id, LiteralExpr, LiteralValue,
-    ModuleDeclarationKind, NameExpr, Node, NodeId, Nullability, OrderItem, Script, SelectItem,
-    Span, TypeExpr, UnaryExpr, ValuesRow,
+    Ast, CastExpr, ConstantDef, Date, DateTime, Definition, Expr, GroupByItem, Id, LiteralExpr,
+    LiteralOrigin, LiteralValue, ModuleDeclarationKind, NameExpr, NameOrDotted, Node, NodeId,
+    Nullability, OrderItem, Script, SelectItem, Span, TypeArgument, TypeExpr, UnaryExpr, ValuesRow,
 };
 use pietto_diag::errors::{Diagnostic, Severity, SourceLocation};
+use pyvalue::decimal::PyDecimal;
 use pyvalue::{PyInt, PyStr};
 
 use crate::_builtin_shadows::_SHADOWABLE;
 use crate::py::TableDefOrQueryDef;
+use crate::semantic::analyzer::_decimal_precision_scale_fact;
+use crate::semantic::constant_numbers::ConstantNumber;
+use crate::semantic::expressions::{TypeMap, declaring_digits, encloses};
 use crate::semantic::inline_functions::{
     _RESERVED_NAMES, _children, _def_call_name, _rebuild, _text, _tree_nodes, DefTemplate,
     OccurrenceObserver,
@@ -24,11 +28,18 @@ use crate::semantic::model::SemanticModel;
 pub const CONSTANT_CODE: &str = "PIE-S2391";
 
 /// py: `semantic/constants.py:50`
-pub const _TYPES: &[&str] = &["Bool", "Int", "Float", "Text", "Date", "Timestamp"];
+pub const _TYPES: &[&str] = &[
+    "Bool",
+    "Int",
+    "Float",
+    "Decimal",
+    "Text",
+    "Date",
+    "Timestamp",
+];
 
 /// py: `semantic/constants.py:51`
-pub const _TYPE_MESSAGE: &str =
-    "A constant is `Bool`, `Int`, `Float`, `Text`, `Date` or `Timestamp`, without `| None`.";
+pub const _TYPE_MESSAGE: &str = "A constant is `Bool`, `Int`, `Float`, `Decimal`, `Text`, `Date` or `Timestamp`, without `| None`.";
 
 /// py: `semantic/constants.py:56`
 pub const _SOURCE_FORMS: &[(&str, &str)] = &[
@@ -37,9 +48,10 @@ pub const _SOURCE_FORMS: &[(&str, &str)] = &[
         "Int",
         "an integer such as `10` or `-10`, from -9223372036854775808 to 9223372036854775807",
     ),
+    ("Float", "a number such as `1.5`, `-1.5` or `2`"),
     (
-        "Float",
-        "a number with a decimal point such as `1.5` or `-1.5`",
+        "Decimal",
+        "a number of at most 65 digits such as `1.5`, `-1.5` or `2`, or `Decimal(\"1.5\")`",
     ),
     ("Text", "a Text literal such as `\"EU\"`"),
     (
@@ -59,7 +71,8 @@ pub const _VALUE_FORMS: &[(&str, &str)] = &[
         "Int",
         "an integer such as 10 or -10, from -9223372036854775808 to 9223372036854775807",
     ),
-    ("Float", "a number with a decimal point such as 1.5 or -1.5"),
+    ("Float", "a number such as 1.5, -1.5 or 2"),
+    ("Decimal", "a number such as 1.5, -1.5 or 2"),
     ("Text", "UTF-8 text"),
     ("Date", "YYYY-MM-DD from 1000-01-01 to 9999-12-31"),
     (
@@ -126,11 +139,42 @@ fn form(table: &[(&str, &'static str)], type_name: &str) -> &'static str {
 
 /// py: `semantic/constants.py:110`
 pub fn _admitted_type(ast: &Ast, declared: Id<TypeExpr>) -> Option<String> {
-    let declared = ast.get(declared);
-    (_TYPES.contains(&declared.name.as_str())
-        && declared.arguments.is_empty()
-        && declared.nullability != Nullability::Nullable)
-        .then(|| declared.name.clone())
+    let node = ast.get(declared);
+    (_TYPES.contains(&node.name.as_str())
+        && (node.arguments.is_empty() || _decimal_precision_scale_fact(ast, declared).0.is_some())
+        && node.nullability != Nullability::Nullable)
+        .then(|| node.name.clone())
+}
+
+/// The precision and scale of a Decimal constant.
+type Digits = Option<(i64, i64)>;
+
+/// The digits of the Decimal constant `constant`, whose source value is `value`: those that its
+/// type writes, else those of the value.
+fn decimal_digits(ast: &Ast, constant: &ConstantDef, value: &_Value) -> Digits {
+    if ast.get(constant.r#type).name != "Decimal" {
+        return None;
+    }
+    if let (Some(declared), _) = _decimal_precision_scale_fact(ast, constant.r#type) {
+        return Some((declared.precision, declared.scale));
+    }
+    let (precision, scale) = ConstantNumber::literal(value)?.precision_scale();
+    Some((i64::try_from(precision).ok()?, i64::try_from(scale).ok()?))
+}
+
+/// The type, the value and, for a Decimal, the digits of `constant`; None where one is not
+/// admitted.
+pub fn declared_value(ast: &Ast, constant: &ConstantDef) -> Option<(String, _Value, Digits)> {
+    let type_name = _admitted_type(ast, constant.r#type)?;
+    let value = _source_value(ast, &type_name, constant.value)?;
+    let digits = decimal_digits(ast, constant, &value);
+    (misfit(digits, &value).is_none()).then_some((type_name, value, digits))
+}
+
+/// What `value` needs that the digits of a Decimal constant do not hold.
+fn misfit(digits: Digits, value: &_Value) -> Option<String> {
+    let (precision, scale) = digits?;
+    ConstantNumber::literal(value)?.misfit(precision, scale)
 }
 
 /// py: `semantic/constants.py:120` — `type(value) is int` and in the signed
@@ -139,7 +183,7 @@ pub fn _int64(value: Option<&PyInt>) -> bool {
     value.is_some_and(|value| value.decimal_unlimited().parse::<i64>().is_ok())
 }
 
-fn negated(value: &PyInt) -> PyInt {
+pub(crate) fn negated(value: &PyInt) -> PyInt {
     let text = value.decimal_unlimited();
     match text.strip_prefix('-') {
         Some(digits) => PyInt::from_decimal(false, digits),
@@ -179,18 +223,17 @@ fn digits_at(text: &[u8], at: usize, n: usize) -> Option<u32> {
 }
 
 /// py: `semantic/constants.py:124` — the number a `--set` text spells, when
-/// it is one Int (`float = false`) or Float literal.
-pub fn _number(text: &str, float: bool) -> Option<_Value> {
+/// it is one Int (`dotted = false`) literal or one with a dot, its digits as written.
+pub fn _number(text: &str, dotted: bool) -> Option<_Value> {
     if text.chars().count() > _MAX_NUMBER_LENGTH {
         return None;
     }
     let clean = text.replace('_', "");
-    if float {
+    if dotted {
         if !float_text(text) {
             return None;
         }
-        let value: f64 = clean.parse().expect("a decimal float");
-        value.is_finite().then_some(LiteralValue::Float(value))
+        PyDecimal::from_literal(&clean).map(|value| LiteralValue::Decimal(value.into()))
     } else {
         if !int_text(text) {
             return None;
@@ -291,19 +334,58 @@ pub fn _temporal(type_name: &str, text: &str) -> Option<_Value> {
     (year >= 1000).then_some(value)
 }
 
+/// The UUID that `text` writes: 32 hexadecimal digits of any case as 8-4-4-4-12, the one form that
+/// each target reads alike.
+#[must_use]
+pub fn uuid(text: &str) -> Option<u128> {
+    let written = text.len() == 36
+        && (text.bytes().enumerate()).all(|(at, byte)| match at {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        });
+    written.then(|| u128::from_str_radix(&text.replace('-', ""), 16).ok())?
+}
+
+/// What is wrong with a text beside a UUID that spells none. It quotes no more than the longest
+/// spelling of a UUID has, `urn:uuid:` before 36 characters: a constant is quoted at each use.
+#[must_use]
+pub fn no_uuid(text: &str) -> Option<String> {
+    if uuid(text).is_some() {
+        return None;
+    }
+    let shown: String = text.chars().take(45).collect();
+    let cut = if shown.len() < text.len() { "..." } else { "" };
+    Some(format!(
+        "\"{shown}{cut}\" is no UUID; write 32 hexadecimal digits as 8-4-4-4-12"
+    ))
+}
+
+/// Whether a `Text` literal beside a value of the type `tag` spells one.
+#[must_use]
+pub fn spells(tag: &str, text: &str) -> bool {
+    match tag {
+        "UUID" => uuid(text).is_some(),
+        // The check has refused each text that is no label.
+        "Enum" => true,
+        _ => _temporal(tag, text).is_some(),
+    }
+}
+
 /// The operands of one comparison, range, membership or `same_value` that are `Text` literals
-/// beside a `Date` or a `Timestamp` and compare as the value that they spell, each with that
-/// type. An operand is its type and, where it is a literal, its text.
+/// beside a `Date`, a `Timestamp` or a `UUID` and compare as the value that they spell, each with
+/// that type, or that are labels beside an `enum`. An operand is its type, `Enum` for each `enum`,
+/// and, where it is a literal, its text.
 pub fn civil_literals(operands: &[(&str, Option<&str>)]) -> Vec<Option<&'static str>> {
     let civil = operands.iter().find_map(|(tag, _)| match *tag {
         "Date" => Some("Date"),
         "Timestamp" => Some("Timestamp"),
+        "UUID" => Some("UUID"),
+        "Enum" => Some("Enum"),
         _ => None,
     });
     (operands.iter())
         .map(|(tag, text)| {
-            let spells = |civil: &&str| text.is_some_and(|text| _temporal(civil, text).is_some());
-            civil.filter(|civil| *tag == "Text" && spells(civil))
+            civil.filter(|civil| *tag == "Text" && text.is_some_and(|text| spells(civil, text)))
         })
         .collect()
 }
@@ -320,13 +402,43 @@ fn timestamp_key(value: &DateTime) -> (u16, u8, u8, u8, u8, u8, u32) {
     )
 }
 
+/// `value`, a number, as a Decimal of at most `LITERAL_DIGITS` digits.
+fn decimal(value: &_Value) -> Option<_Value> {
+    ConstantNumber::literal(value)?;
+    Some(value.typed("Decimal"))
+}
+
+/// The number that `Decimal("...")` writes, which a Decimal constant takes too.
+fn decimal_call(ast: &Ast, expression: Expr) -> Option<_Value> {
+    let Expr::CallExpr(id) = expression else {
+        return None;
+    };
+    let call = ast.get(id);
+    let (NameOrDotted::NameExpr(callee), [Expr::LiteralExpr(argument)]) =
+        (call.callee, &call.arguments[..])
+    else {
+        return None;
+    };
+    match &ast.get(*argument).value {
+        LiteralValue::Str(text) if ast.get(callee).name == "Decimal" => {
+            decimal(&_number(text, true).or_else(|| _number(text, false))?)
+        }
+        _ => None,
+    }
+}
+
 /// py: `semantic/constants.py:150` — the value of a constant's initializer
 /// when it is one literal of its type: a negative number is a minus sign
 /// before the literal.
 pub fn _source_value(ast: &Ast, type_name: &str, expression: Expr) -> Option<_Value> {
     let mut negative = false;
     let mut expression = expression;
-    if matches!(type_name, "Int" | "Float")
+    if type_name == "Decimal"
+        && let Some(value) = decimal_call(ast, expression)
+    {
+        return Some(value);
+    }
+    if matches!(type_name, "Int" | "Float" | "Decimal")
         && let Expr::UnaryExpr(id) = expression
         && ast.get(id).operator == "-"
     {
@@ -345,9 +457,21 @@ pub fn _source_value(ast: &Ast, type_name: &str, expression: Expr) -> Option<_Va
             _int64(Some(&signed)).then_some(LiteralValue::Int(signed))
         }
         ("Int", _) => None,
-        ("Float", value) => value
-            .binary64()
-            .map(|float| LiteralValue::Float(if negative { -float } else { float })),
+        ("Float", value) => {
+            let float = value.typed("Float").binary64()?;
+            float
+                .is_finite()
+                .then_some(LiteralValue::Float(if negative { -float } else { float }))
+        }
+        ("Decimal", LiteralValue::Int(_) | LiteralValue::Decimal(_)) => {
+            let LiteralValue::Decimal(value) = decimal(value)? else {
+                return None;
+            };
+            let sign = if negative { "-" } else { "" };
+            let value = PyDecimal::from_literal(&format!("{sign}{}", value.format_f()))?;
+            Some(LiteralValue::Decimal(value.into()))
+        }
+        ("Decimal", _) => None,
         ("Text", LiteralValue::Str(_)) => Some(value.clone()),
         (_, LiteralValue::Str(text)) => _temporal(type_name, text),
         _ => None,
@@ -369,7 +493,13 @@ pub fn _set_value(type_name: &str, text: &PyStr) -> Option<_Value> {
             LiteralValue::Int(int) => _int64(Some(int)),
             _ => false,
         }),
-        "Float" => _number(text, true),
+        "Float" => {
+            _number(text, true).or_else(|| _number(text, false))?;
+            // From the text: `-0` is the negative zero here, as it is in a file.
+            let value: f64 = text.replace('_', "").parse().ok()?;
+            value.is_finite().then_some(LiteralValue::Float(value))
+        }
+        "Decimal" => decimal(&_number(text, true).or_else(|| _number(text, false))?),
         "Text" => Some(LiteralValue::Str(text.into())),
         _ => _temporal(type_name, text),
     }
@@ -389,6 +519,7 @@ pub fn value_text(value: &_Value) -> String {
                 text + ".0"
             }
         }
+        LiteralValue::Decimal(value) => value.format_f(),
         LiteralValue::Str(value) => value.to_string(),
         LiteralValue::Date(value) => value.isoformat(),
         LiteralValue::DateTime(value) => value.isoformat().replacen('T', " ", 1),
@@ -398,8 +529,21 @@ pub fn value_text(value: &_Value) -> String {
 
 /// py: `semantic/constants.py:194` — the expression a read of a constant of
 /// `value` stands for, as it would be written there: a negative number keeps
-/// its minus sign, as `-0.0` does.
-pub fn _expression(ast: &mut Ast, type_name: &str, value: &_Value, span: &Span) -> Expr {
+/// its minus sign, as `-0.0` does. Its type is the declared one, whatever stands beside it: a
+/// Decimal has the digits `digits`, and an `Int` those of any `Int`. The constant's value stands at
+/// `declared`.
+pub fn _expression(
+    ast: &mut Ast,
+    type_name: &str,
+    value: &_Value,
+    digits: Option<(i64, i64)>,
+    span: &Span,
+    declared: &Span,
+) -> Expr {
+    if let Some((precision, scale)) = digits {
+        return decimal_expression(ast, value, precision, scale, span)
+            .expect("a constant fits its digits");
+    }
     let negative = match (type_name, value) {
         ("Int", LiteralValue::Int(int)) => int.decimal_unlimited().starts_with('-'),
         ("Float", LiteralValue::Float(float)) => float.is_sign_negative(),
@@ -411,7 +555,7 @@ pub fn _expression(ast: &mut Ast, type_name: &str, value: &_Value, span: &Span) 
             LiteralValue::Float(float) => LiteralValue::Float(-float),
             _ => unreachable!("a negative number"),
         };
-        let operand = literal(ast, positive, span);
+        let operand = declared_literal(ast, positive, span, declared);
         let unary = ast
             .push_checked(UnaryExpr {
                 span: span.clone(),
@@ -421,7 +565,16 @@ pub fn _expression(ast: &mut Ast, type_name: &str, value: &_Value, span: &Span) 
             .expect("a unary minus");
         return Expr::UnaryExpr(unary);
     }
-    literal(ast, value.clone(), span)
+    declared_literal(ast, value.clone(), span, declared)
+}
+
+/// A literal of a declared type: its digits say nothing about its type, and no value beside it
+/// changes it.
+fn declared_literal(ast: &mut Ast, value: LiteralValue, span: &Span, declared: &Span) -> Expr {
+    let literal = literal(ast, value, span);
+    ast.name_literal(literal.raw(), LiteralOrigin::Constant);
+    ast.declare_literal(literal.raw(), Arc::new([declared.clone()]));
+    literal
 }
 
 fn literal(ast: &mut Ast, value: LiteralValue, span: &Span) -> Expr {
@@ -432,6 +585,61 @@ fn literal(ast: &mut Ast, value: LiteralValue, span: &Span) -> Expr {
         })
         .expect("a literal"),
     )
+}
+
+/// `Decimal(value, precision, scale)`, its literal written with every decimal place of its type.
+fn decimal_expression(
+    ast: &mut Ast,
+    value: &_Value,
+    precision: i64,
+    scale: i64,
+    span: &Span,
+) -> Option<Expr> {
+    let places = usize::try_from(scale).ok()?;
+    let (negative, number) = ConstantNumber::literal(value)?
+        .at_scale(places)?
+        .written()?;
+    let mut operand = literal(ast, number, span);
+    if negative {
+        operand = Expr::UnaryExpr(ast.push(UnaryExpr {
+            span: span.clone(),
+            operator: "-".to_owned(),
+            operand,
+        }));
+    }
+    Some(decimal_cast(ast, operand, precision, scale, &|| {
+        span.clone()
+    }))
+}
+
+/// Express a checked Decimal conversion in a compiler-written expression.
+pub(crate) fn decimal_cast(
+    ast: &mut Ast,
+    operand: Expr,
+    precision: i64,
+    scale: i64,
+    place: &dyn Fn() -> Span,
+) -> Expr {
+    let mut digit = |number: i64| {
+        let value = literal(ast, LiteralValue::Int(PyInt::from(number)), &place());
+        ast.push(TypeArgument {
+            span: place(),
+            name: None,
+            value,
+        })
+    };
+    let arguments = vec![digit(precision), digit(scale)];
+    let target = ast.push(TypeExpr {
+        span: place(),
+        name: "Decimal".to_owned(),
+        arguments,
+        nullability: Nullability::Implicit,
+    });
+    Expr::CastExpr(ast.push(CastExpr {
+        span: place(),
+        value: operand,
+        target,
+    }))
 }
 
 /// py: `semantic/constants.py:210` — `script` with each `--set NAME=VALUE`
@@ -472,17 +680,30 @@ pub fn override_constants(
             let Some(type_name) = _admitted_type(ast, constant.r#type) else {
                 continue;
             };
+            let source = _source_value(ast, &type_name, constant.value);
+            let digits = (source.as_ref()).and_then(|value| decimal_digits(ast, &constant, value));
+            let shown = digits.map_or_else(
+                || type_name.clone(),
+                |(precision, scale)| format!("{type_name}({precision}, {scale})"),
+            );
             let (Some(value), Some(utf8)) = (_set_value(&type_name, text), text.as_str()) else {
                 return Err(usage(&[
                     &PyStr::from(": constant "),
                     name,
                     &PyStr::from(format!(
-                        " has type {type_name}; write {}",
+                        " has type {shown}; write {}",
                         form(_VALUE_FORMS, &type_name)
                     )),
                 ]));
             };
-            if _source_value(ast, &type_name, constant.value).is_none() {
+            if let Some(needs) = misfit(digits, &value) {
+                return Err(usage(&[
+                    &PyStr::from(": constant "),
+                    name,
+                    &PyStr::from(format!(" has type {shown}, and the value {needs}")),
+                ]));
+            }
+            if source.is_none() {
                 continue;
             }
             let span = ast
@@ -491,13 +712,26 @@ pub fn override_constants(
                 .expect("an expression is a Node")
                 .clone();
             // As written in source: a Date or Timestamp is a Text literal.
+            let mut r#type = constant.r#type;
             let value = if matches!(type_name.as_str(), "Date" | "Timestamp") {
                 literal(ast, LiteralValue::Str(utf8.into()), &span)
             } else {
-                _expression(ast, &type_name, &value, &span)
+                let value = _expression(ast, &type_name, &value, digits, &span, &span);
+                // A bare `Decimal` keeps the digits of the value in the file, and a constant
+                // is a literal under its sign.
+                if let Expr::CastExpr(cast) = value {
+                    r#type = ast.get(cast).target;
+                    ast.get(cast).value
+                } else {
+                    value
+                }
             };
             constants[index] = ast
-                .push_checked(ConstantDef { value, ..constant })
+                .push_checked(ConstantDef {
+                    value,
+                    r#type,
+                    ..constant
+                })
                 .expect("a constant");
         }
     }
@@ -522,23 +756,41 @@ pub fn constant_diagnostics(ast: &Ast, script: Id<Script>) -> Vec<Arc<Diagnostic
     for constant in &root.constants {
         let constant = ast.get(*constant);
         match _admitted_type(ast, constant.r#type) {
-            None => found.push(_error(
-                CONSTANT_CODE,
-                _TYPE_MESSAGE,
-                &ast.get(constant.r#type).span,
-            )),
+            None => {
+                let decimal = _decimal_precision_scale_fact(ast, constant.r#type);
+                let message = match &decimal {
+                    (_, Some(_)) => {
+                        "A constant's `Decimal(p, s)` has a p from 1 to 65 and an s from 0 to p."
+                    }
+                    _ => _TYPE_MESSAGE,
+                };
+                found.push(_error(
+                    CONSTANT_CODE,
+                    message,
+                    &ast.get(constant.r#type).span,
+                ));
+            }
             Some(type_name) => {
-                if _source_value(ast, &type_name, constant.value).is_none() {
-                    found.push(_error(
-                        CONSTANT_CODE,
-                        &format!(
-                            "Constant `{}` takes one `{type_name}` literal: {}.",
-                            constant.name,
-                            form(_SOURCE_FORMS, &type_name)
-                        ),
-                        span_of(ast, constant.value.raw()),
-                    ));
-                }
+                let value = _source_value(ast, &type_name, constant.value);
+                let refused = |message: &str| {
+                    _error(CONSTANT_CODE, message, span_of(ast, constant.value.raw()))
+                };
+                found.extend(match &value {
+                    None => Some(refused(&format!(
+                        "Constant `{}` takes one `{type_name}` literal: {}.",
+                        constant.name,
+                        form(_SOURCE_FORMS, &type_name)
+                    ))),
+                    Some(value) => {
+                        misfit(decimal_digits(ast, constant, value), value).map(|needs| {
+                            let refusal = refused(&format!(
+                                "Constant `{}` does not fit its type: it {needs}.",
+                                constant.name
+                            ));
+                            declaring_digits(ast, refusal, &needs, constant.r#type)
+                        })
+                    }
+                });
             }
         }
         if seen.contains(&constant.name) {
@@ -663,15 +915,11 @@ pub fn substitute_constants(
     if ast.get(script).constants.is_empty() {
         return script;
     }
-    // One literal is read as it is: a project whose SQL casts a literal before its sign holds the
-    // minimum Int so.
-    let mut values: IndexMap<String, (String, _Value, bool)> = IndexMap::new();
+    let mut values = IndexMap::new();
     for constant in ast.get(script).constants.clone() {
         let constant = ast.get(constant);
-        let type_name = _admitted_type(ast, constant.r#type).expect("an admitted type");
-        let value = _source_value(ast, &type_name, constant.value).expect("a literal value");
-        let one = matches!(constant.value, Expr::LiteralExpr(_));
-        values.insert(constant.name.clone(), (type_name, value, one));
+        let read = ConstantRead::new(ast, constant).expect("a valid constant");
+        values.insert(constant.name.clone(), read);
     }
 
     let mut visit = |ast: &mut Ast, original: NodeId, rebuilt: NodeId| -> NodeId {
@@ -680,28 +928,49 @@ pub fn substitute_constants(
             return original;
         }
         if let Some(name) = ast.cast::<NameExpr>(rebuilt)
-            && let Some((type_name, value, one)) = values.get(&ast.get(name).name)
+            && let Some(read) = values.get(&ast.get(name).name)
         {
             let span = ast.get(name).span.clone();
-            let read = if *one {
-                literal(ast, value.clone(), &span)
-            } else {
-                _expression(ast, type_name, value, &span)
-            };
-            let literal = match read {
-                Expr::UnaryExpr(unary) => ast.get(unary).operand,
-                read => read,
-            };
-            if let Expr::LiteralExpr(literal) = literal {
-                ast.mark_constant_read(literal);
-            }
-            return read.raw();
+            return read.at(ast, &span).raw();
         }
         rebuilt
     };
     let root = _without_constants(ast, script);
     let rebuilt = _rebuild(ast, root.raw(), &mut visit, occurrence_observer);
     ast.cast::<Script>(rebuilt).expect("a script")
+}
+
+/// What stands in place of a read of a constant.
+pub(crate) struct ConstantRead {
+    type_name: String,
+    value: _Value,
+    digits: Digits,
+    /// One literal is read as it is: a project whose SQL casts a literal before its sign holds the
+    /// minimum Int so.
+    one: bool,
+    declared: Span,
+}
+
+impl ConstantRead {
+    /// None where `constant` is not valid.
+    pub(crate) fn new(ast: &Ast, constant: &ConstantDef) -> Option<Self> {
+        let (type_name, value, digits) = declared_value(ast, constant)?;
+        Some(Self {
+            type_name,
+            value,
+            digits,
+            one: digits.is_none() && matches!(constant.value, Expr::LiteralExpr(_)),
+            declared: span_of(ast, constant.value.raw()).clone(),
+        })
+    }
+
+    pub(crate) fn at(&self, ast: &mut Ast, span: &Span) -> Expr {
+        let (value, declared) = (&self.value, &self.declared);
+        if self.one {
+            return declared_literal(ast, value.clone(), span, declared);
+        }
+        _expression(ast, &self.type_name, value, self.digits, span, declared)
+    }
 }
 
 /// py: `semantic/constants.py:383`
@@ -782,6 +1051,8 @@ pub fn _declared_names(ast: &Ast, script: Id<Script>) -> BTreeSet<String> {
             Node::JoinClause(node) => Some(&node.target_binding_name),
             Node::LetBinding(node) => Some(&node.name),
             Node::LetRelationDef(node) => Some(&node.name),
+            Node::ModelMemberDef(node) => Some(&node.name),
+            Node::ModelPathDef(node) => Some(&node.name),
             Node::NamedWindowDeclaration(node) => Some(&node.name),
             Node::Parameter(node) => Some(&node.name),
             Node::QueryDef(node) => Some(&node.name),
@@ -814,8 +1085,13 @@ pub fn _declared_names(ast: &Ast, script: Id<Script>) -> BTreeSet<String> {
 /// py: `semantic/constants.py:431` — PIE-S2364 at each Int literal of a single
 /// file outside the signed 64-bit range, a sign written directly before it
 /// included, as a VALUES cell is read: SQL would compute such a value as a
-/// decimal or fail.
-pub fn int_literal_diagnostics(ast: &Ast, script: Id<Script>) -> Vec<Arc<Diagnostic>> {
+/// decimal or fail. A literal within one of `decimals`, the literals that the
+/// values beside them make a Decimal or a Float, is no Int.
+pub fn int_literal_diagnostics(
+    ast: &Ast,
+    script: Id<Script>,
+    decimals: &[Span],
+) -> Vec<Arc<Diagnostic>> {
     let mut signed: BTreeSet<NodeId> = BTreeSet::new();
     let mut found = Vec::new();
     for node in _tree_nodes(ast, script.raw()) {
@@ -840,6 +1116,7 @@ pub fn int_literal_diagnostics(ast: &Ast, script: Id<Script>) -> Vec<Arc<Diagnos
         };
         if let Some(value) = value
             && !_int64(Some(&value))
+            && !(decimals.iter()).any(|decimal| encloses(decimal, span_of(ast, node)))
         {
             found.push(_error(
                 "PIE-S2364",
@@ -852,6 +1129,48 @@ pub fn int_literal_diagnostics(ast: &Ast, script: Id<Script>) -> Vec<Arc<Diagnos
         }
     }
     found
+}
+
+/// The number literals of `value_types` that are a Decimal or a Float, and PIE-S2364 at each that
+/// its type does not hold: a Decimal has at most 65 digits, and a Float is finite.
+pub fn number_literal_diagnostics(
+    ast: &Ast,
+    value_types: &TypeMap,
+) -> (Vec<Span>, Vec<Arc<Diagnostic>>) {
+    let mut spans = Vec::new();
+    let mut found = Vec::new();
+    for (expression, value_type) in value_types {
+        let Expr::LiteralExpr(id) = expression else {
+            continue;
+        };
+        let LiteralExpr { span, value } = ast.get(*id);
+        if !matches!(value, LiteralValue::Int(_) | LiteralValue::Decimal(_)) {
+            continue;
+        }
+        let message = match value_type.resolved_type.name.as_str() {
+            "Decimal" if ConstantNumber::literal(value).is_none() => {
+                match ast.literal_origin(id.raw()) {
+                    Some(LiteralOrigin::Fixed) => {
+                        "Decimal literal has too many digits: a Decimal holds at most 65 digits, \
+                         and this calculation of numbers has more; round an operand first, \
+                         round(x, n), such as round(a * b, 12) * c."
+                    }
+                    _ => "Decimal literal has too many digits: a Decimal holds at most 65 digits.",
+                }
+            }
+            "Float" if !value.typed("Float").binary64().is_some_and(f64::is_finite) => {
+                "Float literal is outside the range of a Float."
+            }
+            "Decimal" | "Float" => {
+                spans.push(span.clone());
+                continue;
+            }
+            _ => continue,
+        };
+        spans.push(span.clone());
+        found.push(_error("PIE-S2364", message, span));
+    }
+    (spans, found)
 }
 
 /// The unsigned digit token that can form a signed Int only under a direct minus.

@@ -27,6 +27,7 @@ from typing import Any
 import pytest
 
 from _pietto_repo_examples import guide_commands
+import _pietto_sql_check_project as checks_model
 import _pietto_sql_duckdb as duckdb
 import _pietto_sql_emission as probe
 import _pietto_sql_emission_parameters as emission_parameters
@@ -34,6 +35,7 @@ import _pietto_sql_emission_public as emission_public
 import _pietto_sql_sqlite as sqlite
 from pietto import cli
 import _pietto_project_package as package_tree
+from _pietto_cli_public import run as public_run
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 TARGETS = ("postgres", "mysql")
@@ -351,6 +353,146 @@ def test_an_unimported_broken_module_blocks_every_owner_until_excluded(
     assert (code, err, batch_document(out)["status"]) == (0, "", "VERIFIED")
 
 
+_HALVED = (
+    "shape Order:\n    id: Int\n    n: Int\n    order_key = unique(id)\n"
+    "    half = check(n / 2 < 100)\n\n"
+)
+
+
+def _halves(root: Path, modules: dict[str, str], source: str) -> Path:
+    """A project over `source` orders of `modules`, with its contract."""
+    fields = {"id": "Int", "n": "Int"}
+    described = checks_model.source("postgres", source, "orders", fields)
+    return checks_model.write(
+        root, modules, checks_model.contract("postgres", described)
+    )
+
+
+def _listed(document: dict[str, Any]) -> list[tuple[str, int]]:
+    """The place of each warning in `document`, all of them of one division."""
+    assert {item["code"] for item in document["diagnostics"]} <= {"PIE-S2106"}
+    return [
+        (item["location"]["path"], item["location"]["line"])
+        for item in document["diagnostics"]
+    ]
+
+
+def test_a_document_lists_the_warnings_of_what_its_statement_reads(
+    tmp_path: Path,
+) -> None:
+    shop = _HALVED + (
+        'source orders: Order = postgres.table("app.orders")\n\n'
+        "def part(x: Int, y: Int) -> Int | None:\n    return x / y\n\n"
+        "query recent:\n    from orders\n    select id, r = n / id\n\n"
+        "query spare:\n    from orders\n    select id, r = n / id\n\n"
+        "check halves:\n    from recent\n    ensure r > 1\n\n"
+        "export source orders, def part, query recent\n"
+    )
+    main = (
+        'from "package:example/model/shop.pietto" import source orders, def part, '
+        "query recent\n\n"
+        "query read:\n    from recent\n    select id, r = r / 2, s = part(id, 3)\n\n"
+        "query aside:\n    let kept:\n        from orders\n"
+        "        select id, r = n / 2\n    from kept\n    select id, r\n\n"
+        "query refused:\n    from recent\n    let k = r / 3\n"
+        "    select r = lag(k) ignore nulls window(order by id)\n"
+    )
+    lib = "deps/model/shop.pietto"
+    root = _halves(tmp_path, {"main.pietto": main}, lib)
+    package_tree._write_package_tree(
+        root,
+        package_tree._TreePackage(
+            "deps/model", "model", (("shop.pietto", shop.encode()),)
+        ),
+        package_tree._TreePackage(
+            ".", "root", (("main.pietto", main.encode()),), ("deps/model",)
+        ),
+    )
+    everywhere = [(lib, 10)]
+    expected = {
+        "read": [*everywhere, (lib, 14), ("main.pietto", 5)],
+        "aside": [*everywhere, ("main.pietto", 10)],
+        "refused": [*everywhere, (lib, 14), ("main.pietto", 16)],
+    }
+    code, out, _ = run(batch_argv(root, "postgres"))
+    items = batch_document(out)["items"]
+    text = run(batch_argv(root, "postgres", format="text"))
+
+    def rule(module: str, name: str) -> list[tuple[str, int]]:
+        result = public_run(
+            *(
+                "emit-sql",
+                "--project",
+                root,
+                "--dialect",
+                "postgres",
+                "--kind",
+                "check",
+            ),
+            *("--module", module, "--name", name, "--format", "json"),
+            *("--emission-contract", "contract.json"),
+        )
+        assert result.json["status"] == "VERIFIED"
+        return _listed(result.json)
+
+    assert code == 1
+    for item in items:
+        document = dict(item["document"])
+        document["diagnostics"] = [
+            found for found in document["diagnostics"] if found["code"] != "PIE-S2385"
+        ]
+        assert _listed(document) == expected[item["owner"]["name"]]
+    # A warning in the dependency's other query stands in no document, and one in a data rule
+    # in those of the rule: `check` and `explain` list all.
+    for command in ("check", "explain"):
+        whole = public_run(command, "--project", root, "--format", "json").json
+        places = {
+            (item["location"]["path"], item["location"]["line"])
+            for item in whole["diagnostics"]
+            if item["code"] == "PIE-S2106"
+        }
+        rules = {(lib, 5), (lib, 18)}
+        assert places == {*sum(expected.values(), []), *rules}, command
+    assert (text[1] + text[2].encode()).count(b"main.pietto:10:") == 1
+    assert rule(lib, "orders.half") == [(lib, 5), *everywhere]
+    assert rule(lib, "halves") == [*everywhere, (lib, 14)]
+    assert rule("main.pietto", "read") == expected["read"]
+
+
+@pytest.mark.parametrize("form", ["queries", "chain", "rules"])
+def test_a_batch_grows_with_its_statements_and_not_with_its_warnings(
+    tmp_path: Path, form: str
+) -> None:
+    # Each document of a chain holds the SQL of all the queries before it.
+    count = 60 if form == "chain" else 470
+    chain, rules = form == "chain", form == "rules"
+
+    def emitted(operator: str) -> tuple[int, int]:
+        queries = "".join(
+            f"check c{at}:\n    from orders\n    ensure n {operator} 2 > {at}\n\n"
+            if rules
+            else f"query q{at}:\n    from {f'q{at - 1}' if chain and at else 'orders'}\n"
+            f"    select id, n, r = n {operator} 2\n\n"
+            for at in range(count)
+        )
+        source = 'source orders: Order = postgres.table("app.orders")\n\n'
+        text = _HALVED.replace("n / 2 < 100", "n < 100") + source + queries
+        root = _halves(
+            tmp_path / ("div" if operator == "/" else "times"),
+            {"main.pietto": text},
+            "main.pietto",
+        )
+        kind = {"kind": "check"} if rules else {}
+        code, out, _ = run(batch_argv(root, "postgres", **kind))
+        return code, len(out)
+
+    code, size = emitted("/")
+    assert code == 0
+    # At most one warning for each query whose SQL a document holds, or for its rule, whose
+    # document is shorter.
+    assert size < emitted("*")[1] * (1.25 if rules else 1.1)
+
+
 def test_project_batch_keeps_each_owner_outcome_when_one_is_blocked(
     tmp_path: Path,
 ) -> None:
@@ -488,17 +630,13 @@ def test_legacy_single_file_forms_are_unchanged(
         ["emit-sql", str(LEGACY_INPUT), "--dialect", "postgres", "--module", "x"]
     )
     assert code == 2 and out == b"" and "unrecognized arguments" in err
-    # Only the project parsers admit the option, even when its value is the default.
+    # A file has the default rule set and the authored form; v1 is a project's.
     single = ["emit-sql", str(LEGACY_INPUT), "--dialect", "postgres", "--rewrite-rules"]
-    code, out, err = run([*single, "off"])
-    assert (
-        code == 2 and not out and "unrecognized arguments: --rewrite-rules off" in err
-    )
+    assert run([*single, "off"]) == run([*single, "v2"]) == run(single[:-1])
     code, out, err = run([*single, "v1", "--format", "json"])
     assert code == 2 and not err
     [error] = json.loads(out)["cli_errors"]
-    assert error["kind"] == "usage"
-    assert error["message"] == "unrecognized arguments: --rewrite-rules v1"
+    assert error["kind"] == "usage" and "invalid choice: 'v1'" in error["message"]
     code, out, err = run(["emit-sql", "missing.pietto", "--dialect", "sqlite"])
     assert code == 2 and out == b""
     # argparse wraps help to COLUMNS and may break inside a hyphenated option.
@@ -513,9 +651,9 @@ def test_legacy_single_file_forms_are_unchanged(
     # It lists the batch form too, as `--project PATH --all --help` prints it.
     batch = (
         "pietto emit-sql --project PATH --all --dialect {postgres,mysql,duckdb,sqlite}"
-        " --emission-contract FILE [--module LOGICAL_MODULE] [--kind {table,query}]"
+        " --emission-contract FILE [--module LOGICAL_MODULE] [--kind {table,query,check}]"
         " [--name NAME] [--literal-policy {preserve,bind-safe}]"
-        " [--rewrite-rules {off,v1}] [--set NAME=VALUE] [--format {text,json}]"
+        " [--rewrite-rules {off,v1,v2}] [--set NAME=VALUE] [--format {text,json}]"
         " [--output DIR]"
     )
     # Compared without whitespace: the wrap may also break inside `emit-sql`.
@@ -533,9 +671,9 @@ def test_legacy_single_file_forms_are_unchanged(
     (
         ([], "required: --module, --kind, --name, --dialect, --emission-contract"),
         (["--module", "m", "--kind", "table", "--name", "r"], "required: --dialect"),
-        (["--kind", "view"], "invalid choice"),
+        (["--kind", "view"], "(choose from table, query, check)"),
         (["--literal-policy", "rebind"], "invalid choice"),
-        (["--rewrite-rules", "v2"], "invalid choice"),
+        (["--rewrite-rules", "v3"], "invalid choice"),
         (["--rewrite-rules", "v1", "--rewrite-rules", "v1"], "given more than once"),
         (["--rewrite", "v1"], "unrecognized arguments"),
         (["--format", "yaml"], "invalid choice"),
@@ -648,8 +786,8 @@ REWRITES_REFUSED = "rewrite_rules_not_admitted"
 
 def refused_rewrites_hint(target: str) -> str:
     return (
-        f"{target} emission takes --rewrite-rules off only;"
-        " rewrite rules are reviewed for PostgreSQL 18.7"
+        f"{target} emission does not take --rewrite-rules v1;"
+        " leave the option out, as its rules are reviewed for PostgreSQL 18.7"
     )
 
 
@@ -754,6 +892,52 @@ def test_rewrite_rules_v1_blocks_mysql_beside_the_default_blockers(
         REWRITES_REFUSED in [b["subject"]["detail"] for b in i["document"]["blockers"]]
         for i in items
     )
+
+
+@pytest.mark.parametrize("family", ("postgres", "mysql", "duckdb", "sqlite"))
+def test_only_a_postgres_source_names_the_role_of_its_row_security(
+    tmp_path: Path, family: str
+) -> None:
+    if family in ("postgres", "mysql"):
+        root, item = project(tmp_path, family)
+        contract = json.loads(item["contract"])
+    else:
+        adapter: Any = {"duckdb": duckdb, "sqlite": sqlite}[family]
+        contract = adapter.contract()
+        root = adapter.write(tmp_path / "verified", adapter.PROJECTION, contract)
+
+    def emitted(*added: dict[str, Any]) -> tuple[int, bytes, str]:
+        document = json.loads(json.dumps(contract))
+        document["sources"][0]["premises"] += added
+        (root / "contract.json").write_text(json.dumps(document), encoding="utf-8")
+        return run(argv(root, family))
+
+    def role(value: Any, scope: Any = "source") -> dict[str, Any]:
+        return {"key": "row_security", "scope": scope, "value": value}
+
+    plain = emitted()
+    code, out, err = emitted(role("app_reader"))
+    if family == "postgres":
+        assert (plain[0], code, err) == (0, 0, "")
+        texts = [emission_public.decode_public(each)["sql"] for each in (plain[1], out)]
+        assert texts[0] == texts[1]
+        # One role for one source; the same one twice is an exact repeat.
+        assert emitted(role("app_reader"), role("app_reader"))[0] == 0
+        code, out, _ = emitted(role("app_reader"), role("app_owner"))
+        assert (code, blockers(out)) == (1, [("PIE-B1005", "declared_scope_conflict")])
+    else:
+        assert (code, err) == (1, "")
+        assert blockers(out) == [("PIE-B1003", "premise_not_admitted")]
+    # The contract's reader refuses what is no name of a role, and any scope but a whole source.
+    for value in ("", None, True, 3, ["app_reader"]):
+        code, out, _ = emitted(role(value))
+        [(kind, path)] = kinds(out)
+        assert (code, kind) == (2, "emission_contract_schema"), value
+        assert path is not None and path.endswith("/value")
+    code, out, _ = emitted(role("app_reader", "statement"))
+    [(kind, path)] = kinds(out)
+    assert (code, kind) == (2, "emission_contract_schema")
+    assert path is not None and path.endswith("/scope")
 
 
 @pytest.mark.parametrize(
@@ -962,17 +1146,24 @@ def test_a_selected_file_name_that_is_not_utf8_rejects_emission(
     )
     if target == "mysql":
         assert [item["subject"]["detail"] for item in document["blockers"]] == [
-            "decimal_aggregate_range_proof_missing",
             "identifier_case_premise_missing",
         ]
-    # AVG remains refused before source-path serialization on both targets.
-    main.write_text(main.read_text().replace("n = sum(money)", "n = avg(money)"))
+    # A sum of a window's Float results is refused before the source path is serialized,
+    # on both targets.
+    main.write_text(
+        main.read_text().replace(
+            "query counted:\n    from rows\n    select:\n        n = sum(money)\n",
+            "table ranked:\n    from rows\n    select:\n"
+            "        part = percent_rank() window(order by money)\n\n"
+            "query counted:\n    from ranked\n    select:\n        n = sum(part)\n",
+        )
+    )
     code, out, err = run(changed(8, "counted", "query"))
     document = failure(out)
     assert (code, document["status"], document["cli_errors"]) == (1, "BLOCKED", [])
     # Only the PostgreSQL contract above gained the identifier_case it needs.
     assert [item["subject"]["detail"] for item in document["blockers"]] == [
-        "decimal_aggregate_range_proof_missing",
+        "float_aggregate_range_proof_missing",
         *(["identifier_case_premise_missing"] if target == "mysql" else []),
     ]
     assert kinds(run(changed(8, "nosuch"))[1]) == [("emission_selector", None)]
@@ -1223,7 +1414,8 @@ def test_a_correlated_existence_read_emits_through_the_project_command(
     outer = f"{quote}s1{quote}.{quote}key value{quote}"
     assert document["status"] == "VERIFIED" and len(document["parameter_uses"]) == 1
     assert document["sql"].count("EXISTS (SELECT 1 FROM (SELECT ") == 1
-    assert document["sql"].count(outer) == 2
+    # The test reads the captured column, and nothing reads that column of the let itself.
+    assert document["sql"].count(outer) == 1
 
 
 @pytest.mark.parametrize("target", TARGETS)
@@ -1593,7 +1785,7 @@ def test_the_recursion_limit_blocks_emission_with_one_diagnostic(
                 "path": "main.pietto",
                 "line": 1,
                 "column": 1,
-                "end_line": 13 if stage == "def" else 12,
+                "end_line": 14 if stage == "def" else 13,
                 "end_column": 11,
             },
             "suggestion": None,
@@ -2232,7 +2424,7 @@ query aggregates:
         a = sum(amount)
         b = count_distinct(price)
         c = max(amount)
-        d = avg(amount)
+        d = sum(amount * qty)
 
 query ratio_group:
     from ranked
@@ -2245,7 +2437,7 @@ query renamed:
     from items
     select:
         item = label
-    order by item
+    order by item, None is None
 
 query arithmetic:
     from items
@@ -2349,7 +2541,7 @@ def _reasons(tmp_path: Path, name: str, contract: dict[str, Any]) -> tuple[int, 
 REASONS_REFUSED = """
 query compared:
     from items
-    where amount >= price
+    where now() >= "2024-3-1"
     select id
 
 query joined_forms:
@@ -2377,13 +2569,14 @@ def test_a_refused_form_is_named_at_its_place_with_the_way_past_it(
         1,
         "pietto.sql-emission.v1 BLOCKED\n"
         "blocker PIE-B1003 UNSUPPORTED_RULE: comparison_types_not_admitted (main.pietto:51:5)\n"
-        "  hint: Compare two values of one type and carrier, or a Decimal with an Int. A"
-        " Date or Timestamp also compares with the other of the two and with a Text"
-        ' literal that writes its value in full, such as "2024-03-01" or "2024-03-01'
-        ' 12:30:00". In place of any other Text literal, or a number with a decimal'
-        " point, beside a Date or Decimal field, read a header parameter of the field's"
-        " type, such as `query q(since: Date):` with"
-        f" `where shipped >= since`; otherwise, {probe.SINGLE_FILE}.\n",
+        "  hint: Compare two values of one type and carrier, or two numbers: an Int, a"
+        " Decimal and a Float compare with each other. A Date"
+        " or Timestamp also compares with the other of the two and with a Text literal"
+        ' that writes its value in full, such as "2024-03-01" or "2024-03-01 12:30:00".'
+        " In place of any other Text literal beside a Date field, read a header"
+        " parameter of the field's type, such as"
+        " `query q(since: Date):` with `where shipped >= since`;"
+        f" otherwise, {probe.SINGLE_FILE}.\n",
     )
     arguments[8] = "joined_forms"
     code, out, err = run(arguments)
@@ -2392,39 +2585,25 @@ def test_a_refused_form_is_named_at_its_place_with_the_way_past_it(
 
 
 def test_blockers_name_their_own_reason_place_and_remedy(tmp_path: Path) -> None:
-    decimal_hint = (
-        "  hint: A PostgreSQL project emits a Decimal sum only of a field read"
-        " directly with a precision of at most 46, and no Decimal avg. Select a"
-        " computed argument as a column of an earlier query (a `let` block for a header"
-        " parameter) and sum that column where its precision is at most 46; otherwise,"
-        f" {probe.SINGLE_FILE}. Do not invent a range in the contract.\n"
-    )
     contract = _reasons_contract()
-    # Decimal SUM now emits with its checked widened carrier; AVG retains its
-    # exact refusal location and remedy, beside accepted extremes and counts.
-    assert _reasons(tmp_path, "aggregates", contract) == (
-        1,
-        "pietto.sql-emission.v1 BLOCKED\n"
-        "blocker PIE-B1004 MISSING_EVIDENCE:"
-        f" decimal_aggregate_range_proof_missing (main.pietto:19:9)\n{decimal_hint}",
-    )
     # A window distribution result groups on PostgreSQL (E6), as a plain
     # Float field does.
+    # So does every aggregate of Decimals.
     arguments = argv(_reasons_project(tmp_path, contract), "postgres", kind="query")
-    arguments[8] = "ratio_group"
-    code, text, err = run([*arguments, "--format", "text"])
-    assert (code, err) == (0, "")
-    assert text.startswith(b"pietto.sql-emission.v1 VERIFIED\n")
-    # A plan-stage refusal is at its clause, not the whole declaration.
+    for name in ("ratio_group", "aggregates"):
+        arguments[8] = name
+        code, text, err = run([*arguments, "--format", "text"])
+        assert (code, err) == (0, ""), name
+        assert text.startswith(b"pietto.sql-emission.v1 VERIFIED\n")
+    # A plan-stage refusal is at its key, not the whole declaration.
     assert _reasons(tmp_path, "renamed", contract) == (
         1,
         "pietto.sql-emission.v1 BLOCKED\n"
         "blocker PIE-B1003 UNSUPPORTED_RULE: order_by_evidence_missing"
-        " (main.pietto:32:5)\n"
-        "  hint: without GROUP BY, order by an input field or a `let` name, of a type"
-        " that orders; a value that reads a relation by `scalar`, `exists` or `in`,"
-        " which no such `let` takes, is selected in an earlier query and ordered by its"
-        " column\n",
+        " (main.pietto:32:20)\n"
+        "  hint: without GROUP BY, a key must be an input field, an expression,"
+        " a let name or a SELECT output, with every part of a known type that"
+        " orders\n",
     )
     assert _reasons(tmp_path, "arithmetic", contract) == (
         1,

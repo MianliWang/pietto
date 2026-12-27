@@ -7,6 +7,7 @@ use super::*;
 /// NULL cell): the storage kind and the realization.
 pub fn _values_column_realization(
     tag: &str,
+    decimal: Option<(i64, i64)>,
     nullable: &BoolOrStr,
     cells: &[PyValue],
     family: &str,
@@ -20,6 +21,10 @@ pub fn _values_column_realization(
         ("Bool", PyValue::Bool(_)) => Ok(true),
         ("Int", PyValue::Int(n)) => Ok(int64(n).is_some()),
         ("Float", PyValue::Float(x)) => Ok(x.is_finite()),
+        // Written with the places of its column, and no more digits before them.
+        ("Decimal", cell) => Ok(decimals::literal_digits(cell).zip(decimal).is_some_and(
+            |((precision, places), (most, scale))| places == scale && precision <= most,
+        )),
         // A lone surrogate fails `encode("utf-8")` (UnicodeEncodeError, a ValueError).
         ("Text", PyValue::Str(s)) => {
             Ok((family != "postgres" || !s.code_points().any(|c| c == 0)) && s.as_str().is_some())
@@ -32,19 +37,38 @@ pub fn _values_column_realization(
             return Err("values cell domain");
         }
     }
-    if present.is_empty() && !["Bool", "Int", "Float", "Text"].contains(&tag) {
+    if present.is_empty() && !["Bool", "Int", "Float", "Decimal", "Text"].contains(&tag) {
         return Err("KeyError");
+    }
+    let sized = |(precision, scale): (i64, i64)| {
+        (1..=65).contains(&precision)
+            && (0..=precision).contains(&scale)
+            && (family == "postgres" || scale <= 30)
+    };
+    if decimal.is_some() != (tag == "Decimal") || !decimal.is_none_or(sized) {
+        return Err("values column digits");
     }
     let storage = match (family, tag) {
         ("postgres", "Bool") => "pg_bool",
         ("postgres", "Int") => "pg_int8",
         ("postgres", "Float") => "pg_float8",
+        ("postgres", "Decimal") => "pg_numeric",
         ("postgres", "Text") => "pg_text",
         ("mysql", "Bool") => "my_signed_bool",
         ("mysql", "Int") => "my_signed_int",
         ("mysql", "Float") => "my_double",
+        ("mysql", "Decimal") => "my_decimal",
         ("mysql", "Text") => "my_utf8mb4_text",
         _ => return Err("KeyError"),
+    };
+    let digits = |kind: &str| {
+        let mut described = dict(&[("kind", kind)]);
+        for (name, value) in (decimal.iter())
+            .flat_map(|(precision, scale)| [("precision", *precision), ("scale", *scale)])
+        {
+            described.insert(name.to_owned(), rows::int_value(value));
+        }
+        described
     };
     let mut proven = None;
     let domain = match tag {
@@ -87,17 +111,12 @@ pub fn _values_column_realization(
             ])
         }
         "Bool" => dict(&[("kind", "bool01")]),
+        "Decimal" => digits("decimal"),
         _ => dict(&[("kind", "finite_float"), ("format", "binary64")]),
     };
     Ok((
         storage,
-        Realization::new(
-            tag,
-            dict(&[("kind", storage)]),
-            nullable.clone(),
-            domain,
-            proven,
-        ),
+        Realization::new(tag, digits(storage), nullable.clone(), domain, proven),
     ))
 }
 
@@ -190,10 +209,12 @@ pub fn _verify_values_unit(
         let declared_type = ast.get(declared.r#type);
         let nullability = declared_type.nullability.value();
         let nullable = nullability == "nullable";
+        let decimal = declared_decimal(ast, declared.r#type);
         if !matches!(
             declared_type.name.as_str(),
-            "Bool" | "Int" | "Float" | "Text"
-        ) || !declared_type.arguments.is_empty()
+            "Bool" | "Int" | "Float" | "Decimal" | "Text"
+        ) || declared_type.arguments.is_empty() != decimal.is_none()
+            || column.source.decimal != decimal
             || !matches!(nullability, "nullable" | "not_null")
             || column.source.name != declared.name
             || column.source.logical_type != declared_type.name
@@ -212,6 +233,7 @@ pub fn _verify_values_unit(
             .collect();
         let (storage, realization) = _values_column_realization(
             &declared_type.name,
+            decimal,
             &BoolOrStr::Bool(nullable),
             &cells,
             family,
@@ -339,7 +361,7 @@ pub fn _verify_function_unit(
         &definition.terminals[0],
     );
     let (storage, realization) =
-        _values_column_realization("Int", &BoolOrStr::Bool(false), &[], "postgres")?;
+        _values_column_realization("Int", None, &BoolOrStr::Bool(false), &[], "postgres")?;
     let image = StageColumn::new(
         0,
         "c0",

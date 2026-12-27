@@ -13,6 +13,11 @@ autotests = false
 [lints]
 workspace = true
 
+[features]
+# Test-only: the tests that replay the Python implementation's recorded answers read a dotted number
+# as the Float it was there (`forge_float_literals`). Dev-dependencies only; no release build sets it.
+forge-float-literals = []
+
 [dependencies]
 pyvalue = { path = "../pyvalue" }
 pietto-ast = { path = "../pietto-ast" }

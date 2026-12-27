@@ -1517,6 +1517,7 @@ pub fn qualify_target(
                 N::ProjectModuleWindowOutputFact(fact) => Ok(StageKey::Source(selected_source(
                     &Selected::ProjectModuleWindowOutputFact(fact.clone()),
                 ))),
+                N::SelectItem(_) => Err(unambiguous()),
             }
         }
         Reference::ProjectQualifyReferenceResolution(r) => {
@@ -1544,6 +1545,7 @@ pub fn qualify_target(
                         &Selected::ProjectSelectedWindowResultBinding(binding.clone()),
                     )))
                 }
+                J::SelectItem(_) => Err(unambiguous()),
                 J::ProjectJoinedLetValue(value) => Ok(StageKey::ProjectJoinedLetOccurrence(
                     value.occurrence.clone(),
                 )),

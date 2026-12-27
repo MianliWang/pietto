@@ -112,6 +112,7 @@ pub(crate) fn emissions(
         &contract.into(),
         &[],
         policy,
+        "v2",
     );
     let inputs = canonical(&inputs?);
     let (memory, memory_main_emits, read) = emit_inputs_as_main(&inputs);
@@ -600,6 +601,7 @@ fn a_package_root_gives_no_inputs() {
         &"contract.json".into(),
         &[],
         POLICIES[0].1,
+        "v2",
     );
     let Outcome::EmissionOutcome(outcome) = outcome else {
         panic!("a PostgreSQL outcome")

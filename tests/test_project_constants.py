@@ -484,7 +484,10 @@ ONE_MODULE = SHAPE.format(dialect="postgres") + CONSTANTS + QUERY
     ("old", "new", "code"),
     [
         ("", "", None),
-        ("lo: Float = -1.5", "lo: Float = 2", "PIE-S2391"),
+        ("lo: Float = -1.5", 'lo: Float = "2"', "PIE-S2391"),
+        ("lo: Float = -1.5", "lo: Float = 2", None),
+        ("lo: Float", "extra: Decimal(3, 2) = 1.005\n\nlo: Float", "PIE-S2391"),
+        ("lo: Float", "extra: Decimal(5, 4) = 0.05\n\nlo: Float", None),
         ("lo: Float = -1.5", "lo: Float = -1.5\n\nlo: Float = 2.0", "PIE-S2001"),
         ("lo: Float", "amount: Float", "PIE-S2391"),
         ("day <= cutoff", "day <= flag", "PIE-S2105"),
@@ -501,6 +504,9 @@ ONE_MODULE = SHAPE.format(dialect="postgres") + CONSTANTS + QUERY
     ids=[
         "accepted",
         "value",
+        "whole_float",
+        "digits",
+        "decimal",
         "repeated",
         "field_name",
         "type",

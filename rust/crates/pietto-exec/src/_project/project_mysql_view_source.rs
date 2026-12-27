@@ -60,6 +60,19 @@ pub struct Node {
     pub end: i64,
     pub children: Vec<Arc<Node>>,
 }
+// A flat SELECT can have thousands of operands within the token budget. Its left spine
+// must be safe to discard even if the parser never gets to the depth check in verify_view.
+impl Drop for Node {
+    fn drop(&mut self) {
+        let mut pending = std::mem::take(&mut self.children);
+        while let Some(child) = pending.pop() {
+            if let Some(mut node) = Arc::into_inner(child) {
+                pending.append(&mut node.children);
+            }
+        }
+    }
+}
+
 impl PartialEq for Node {
     /// Python identity (`eq=False` or a plain class).
     fn eq(&self, other: &Self) -> bool {
@@ -166,6 +179,8 @@ fn is_alnum(c: char) -> bool {
 
 const SYMBOLS: &[&str] = &[
     "<=>", "<=", ">=", "<>", "!=", "=", "<", ">", "+", "-", "*", "/", "%", ".", ",", "(", ")", "@",
+    // The reader stops at these, and names them.
+    "|", "&", "^", "~",
 ];
 
 /// `sql.startswith(prefix, i)` over code points.
@@ -175,8 +190,12 @@ fn starts(sql: &[char], i: usize, prefix: &str) -> bool {
         .all(|(k, p)| sql.get(k) == Some(&p))
 }
 
-/// `[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?` matched at `i`: its length.
+/// `0x[0-9A-Fa-f]+|[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?` matched at `i`: its length.
 fn number_length(sql: &[char], i: usize) -> usize {
+    if starts(sql, i, "0x") {
+        let hex = sql[i + 2..].iter().take_while(|c| c.is_ascii_hexdigit());
+        return 2 + hex.count();
+    }
     let digits = |from: usize| {
         sql[from.min(sql.len())..]
             .iter()
@@ -317,10 +336,76 @@ pub fn lex(sql: &str, limits: &ViewLimits) -> Result<Vec<Token>, ViewSourceError
     Ok(tokens)
 }
 
+/// The words that end an alias's place.
+const AFTER_ALIAS: &[&str] = &[
+    "FROM",
+    "WHERE",
+    "UNION",
+    "GROUP",
+    "HAVING",
+    "WINDOW",
+    "ORDER",
+    "LIMIT",
+    "ON",
+    "JOIN",
+    "INNER",
+    "CROSS",
+    "LEFT",
+    "RIGHT",
+    "LATERAL",
+    "STRAIGHT_JOIN",
+    "INTERSECT",
+    "EXCEPT",
+    "FOR",
+    "USE",
+    "FORCE",
+    "IGNORE",
+    "PARTITION",
+];
+pub(crate) const TRIM_SIDES: &[&str] = &["LEADING", "TRAILING", "BOTH"];
+/// The units that MySQL prints in an INTERVAL and in an EXTRACT.
+pub(crate) const UNITS: &[&str] = &[
+    "MICROSECOND",
+    "SECOND",
+    "MINUTE",
+    "HOUR",
+    "DAY",
+    "WEEK",
+    "MONTH",
+    "QUARTER",
+    "YEAR",
+    "YEAR_MONTH",
+    "DAY_HOUR",
+    "DAY_MINUTE",
+    "DAY_SECOND",
+    "DAY_MICROSECOND",
+    "HOUR_MINUTE",
+    "HOUR_SECOND",
+    "HOUR_MICROSECOND",
+    "MINUTE_SECOND",
+    "MINUTE_MICROSECOND",
+    "SECOND_MICROSECOND",
+];
+pub(crate) const CAST_TYPES: &[&str] = &[
+    "SIGNED", "UNSIGNED", "CHAR", "BINARY", "DECIMAL", "DATE", "DATETIME", "TIME", "YEAR",
+    "DOUBLE", "FLOAT", "JSON",
+];
+pub(crate) const FRAME: &[&str] = &[
+    "ROWS",
+    "RANGE",
+    "BETWEEN",
+    "AND",
+    "UNBOUNDED",
+    "PRECEDING",
+    "FOLLOWING",
+    "CURRENT",
+    "ROW",
+];
+
 /// `{"OR": 1, "AND": 2, ...}.get(op, 0)`.
 fn precedence(op: &str) -> i64 {
     match op {
-        "OR" => 1,
+        "OR" | "XOR" => 1,
         "AND" => 2,
         "=" | "<>" | "!=" | "<" | ">" | "<=" | ">=" | "<=>" => 3,
         "+" | "-" => 4,
@@ -356,7 +441,7 @@ impl<'a> _Parser<'a> {
     pub fn at(&self, value: &str) -> bool {
         self.tokens
             .get(self.i)
-            .is_some_and(|t| t.kind != "id" && upper(&t.value) == value)
+            .is_some_and(|t| (t.kind == "word" || t.kind == "symbol") && upper(&t.value) == value)
     }
 
     fn kind_in(&self, at: usize, kinds: &[&str]) -> bool {
@@ -374,6 +459,30 @@ impl<'a> _Parser<'a> {
             return err("MYSQL_VIEW_SYNTAX");
         }
         self.i += 1;
+        Ok(())
+    }
+
+    fn any(&self, values: &[&str]) -> bool {
+        values.iter().any(|value| self.at(value))
+    }
+
+    /// Takes `value` when it is next.
+    fn maybe(&mut self, value: &str) -> bool {
+        let found = self.at(value);
+        self.i += usize::from(found);
+        found
+    }
+
+    /// `item` once, and again after each comma.
+    fn list(
+        &mut self,
+        into: &mut Vec<Arc<Node>>,
+        item: &mut dyn FnMut(&mut Self) -> Result<Arc<Node>, ViewSourceError>,
+    ) -> Result<(), ViewSourceError> {
+        into.push(item(self)?);
+        while self.maybe(",") {
+            into.push(item(self)?);
+        }
         Ok(())
     }
 
@@ -416,26 +525,86 @@ impl<'a> _Parser<'a> {
             node = Node::new("unary", start, self.pos(), vec![child]);
         } else if self.at("(") {
             self.i += 1;
-            let query = self.at("SELECT");
-            let child = if query {
-                self.query()?
+            let query = self.any(&["SELECT", "WITH"]);
+            let mut children = Vec::new();
+            if query {
+                children.push(self.query()?);
             } else {
-                self.expression(0, depth + 1)?
-            };
+                self.list(&mut children, &mut |p| p.expression(0, depth + 1))?;
+            }
             self.take(")")?;
-            let rule = if query { "subquery" } else { "group" };
-            node = Node::new(rule, start, self.pos(), vec![child]);
+            let rule = match (query, children.len()) {
+                (true, _) => "subquery",
+                (false, 1) => "group",
+                _ => "tuple",
+            };
+            node = Node::new(rule, start, self.pos(), children);
         } else if self.at("CAST") {
             self.i += 1;
             self.take("(")?;
             let child = self.expression(0, depth + 1)?;
             self.take("AS")?;
-            self.take("SIGNED")?;
-            if self.at("INTEGER") {
-                self.i += 1;
-            }
+            self.cast_type()?;
             self.take(")")?;
             node = Node::new("cast", start, self.pos(), vec![child]);
+        } else if self.at("CONVERT") && self.follows("(") {
+            self.i += 2;
+            let child = self.expression(0, depth + 1)?;
+            self.take("USING")?;
+            self.i += usize::from(self.kind_in(self.i, &["word"]));
+            self.take(")")?;
+            node = Node::new("convert", start, self.pos(), vec![child]);
+        } else if self.at("CASE") {
+            self.i += 1;
+            let mut children = Vec::new();
+            if !self.at("WHEN") {
+                children.push(self.expression(0, depth + 1)?);
+            }
+            loop {
+                self.take("WHEN")?;
+                children.push(self.expression(0, depth + 1)?);
+                self.take("THEN")?;
+                children.push(self.expression(0, depth + 1)?);
+                if !self.at("WHEN") {
+                    break;
+                }
+            }
+            if self.maybe("ELSE") {
+                children.push(self.expression(0, depth + 1)?);
+            }
+            self.take("END")?;
+            node = Node::new("case", start, self.pos(), children);
+        } else if self.at("EXISTS") && self.follows("(") {
+            self.i += 2;
+            let child = self.query()?;
+            self.take(")")?;
+            node = Node::new("exists", start, self.pos(), vec![child]);
+        } else if self.at("INTERVAL") && !self.follows("(") {
+            self.i += 1;
+            let child = self.expression(6, depth + 1)?;
+            self.unit()?;
+            node = Node::new("interval", start, self.pos(), vec![child]);
+        } else if self.at("EXTRACT") && self.follows("(") {
+            self.i += 2;
+            self.unit()?;
+            self.take("FROM")?;
+            let child = self.expression(0, depth + 1)?;
+            self.take(")")?;
+            node = Node::new("extract", start, self.pos(), vec![child]);
+        } else if self.at("TRIM") && self.follows("(") {
+            self.i += 2;
+            let mut children = Vec::new();
+            if self.any(TRIM_SIDES) {
+                self.i += 1;
+                children.push(self.expression(0, depth + 1)?);
+                self.take("FROM")?;
+            }
+            children.push(self.expression(0, depth + 1)?);
+            if children.len() == 1 && self.maybe("FROM") {
+                children.push(self.expression(0, depth + 1)?);
+            }
+            self.take(")")?;
+            node = Node::new("trim", start, self.pos(), children);
         } else if self.i < self.tokens.len()
             && (self.kind_in(self.i, &["number", "string"])
                 || ["NULL", "TRUE", "FALSE"].iter().any(|x| self.at(x)))
@@ -444,8 +613,18 @@ impl<'a> _Parser<'a> {
             node = Node::new("literal", start, self.pos(), vec![]);
         } else if self.i + 1 < self.tokens.len()
             && self.tokens[self.i].kind == "word"
-            && ["_utf8mb4", "_utf8mb3", "_utf8", "_binary", "_latin1", "n"]
-                .contains(&lower(&self.tokens[self.i].value).as_str())
+            && [
+                "_utf8mb4",
+                "_utf8mb3",
+                "_utf8",
+                "_binary",
+                "_latin1",
+                "n",
+                "date",
+                "time",
+                "timestamp",
+            ]
+            .contains(&lower(&self.tokens[self.i].value).as_str())
             && self.tokens[self.i + 1].kind == "string"
         {
             self.i += 2;
@@ -453,20 +632,40 @@ impl<'a> _Parser<'a> {
         } else if self.at("*") {
             self.i += 1;
             node = Node::new("star", start, self.pos(), vec![]);
+        } else if self.any(&["ANY", "ALL"]) {
+            return err("MYSQL_VIEW_SYNTAX");
         } else {
             let name = self.name(3)?;
             if self.at("(") {
                 self.i += 1;
                 let mut children = vec![name];
                 if !self.at(")") {
-                    children.push(self.expression(0, depth + 1)?);
-                    while self.at(",") {
+                    self.maybe("DISTINCT");
+                    // `timestampdiff(MONTH, a, b)`
+                    if self.any(UNITS) && !self.follows("(") {
+                        children.push(Node::new("unit", self.pos(), self.pos() + 1, vec![]));
                         self.i += 1;
-                        children.push(self.expression(0, depth + 1)?);
+                        self.take(",")?;
+                    }
+                    self.list(&mut children, &mut |p| p.expression(0, depth + 1))?;
+                    if self.maybe("ORDER") {
+                        self.take("BY")?;
+                        self.list(&mut children, &mut |p| p.order_item(depth + 1))?;
+                    }
+                    if self.maybe("SEPARATOR") {
+                        self.i += usize::from(self.kind_in(self.i, &["string"]));
                     }
                 }
                 self.take(")")?;
                 node = Node::new("call", start, self.pos(), children);
+                if self.maybe("OVER") {
+                    let window = if self.at("(") {
+                        self.window(depth + 1)?
+                    } else {
+                        self.name(1)?
+                    };
+                    node = Node::new("over", start, self.pos(), vec![node, window]);
+                }
             } else {
                 node = name;
             }
@@ -477,8 +676,55 @@ impl<'a> _Parser<'a> {
                 if self.at("NOT") {
                     self.i += 1;
                 }
+                if self.any(&["TRUE", "FALSE"]) {
+                    self.i += 1;
+                    node = Node::new("is_true", start, self.pos(), vec![node]);
+                    continue;
+                }
                 self.take("NULL")?;
                 node = Node::new("is_null", start, self.pos(), vec![node]);
+                continue;
+            }
+            if self.maybe("COLLATE") {
+                self.i += usize::from(self.kind_in(self.i, &["word"]));
+                node = Node::new("collate", start, self.pos(), vec![node]);
+                continue;
+            }
+            let negated = usize::from(self.at("NOT"));
+            let test = self
+                .tokens
+                .get(self.i + negated)
+                .filter(|t| t.kind == "word");
+            let test = test.map(|t| upper(&t.value)).unwrap_or_default();
+            if minimum <= 3 && ["IN", "BETWEEN", "LIKE"].contains(&test.as_str()) {
+                self.i += negated + 1;
+                let mut children = vec![node];
+                let rule = match test.as_str() {
+                    "IN" => {
+                        self.take("(")?;
+                        if self.any(&["SELECT", "WITH"]) {
+                            children.push(self.query()?);
+                        } else {
+                            self.list(&mut children, &mut |p| p.expression(0, depth + 1))?;
+                        }
+                        self.take(")")?;
+                        "in"
+                    }
+                    "BETWEEN" => {
+                        children.push(self.expression(4, depth + 1)?);
+                        self.take("AND")?;
+                        children.push(self.expression(4, depth + 1)?);
+                        "between"
+                    }
+                    _ => {
+                        children.push(self.expression(4, depth + 1)?);
+                        if self.maybe("ESCAPE") {
+                            children.push(self.expression(4, depth + 1)?);
+                        }
+                        "like"
+                    }
+                };
+                node = Node::new(rule, start, self.pos(), children);
                 continue;
             }
             let token = &self.tokens[self.i];
@@ -497,6 +743,71 @@ impl<'a> _Parser<'a> {
         Ok(node)
     }
 
+    fn follows(&self, value: &str) -> bool {
+        (self.tokens.get(self.i + 1)).is_some_and(|t| t.kind == "symbol" && t.value == value)
+    }
+
+    /// The unit of an INTERVAL or an EXTRACT.
+    fn unit(&mut self) -> Result<(), ViewSourceError> {
+        if !self.any(UNITS) {
+            return err("MYSQL_VIEW_SYNTAX");
+        }
+        self.i += 1;
+        Ok(())
+    }
+
+    /// The type of a CAST, up to its closing parenthesis; the verifier reads which it is.
+    fn cast_type(&mut self) -> Result<(), ViewSourceError> {
+        if !self.any(CAST_TYPES) {
+            return err("MYSQL_VIEW_SYNTAX");
+        }
+        self.i += 1;
+        if self.maybe("(") {
+            self.i += usize::from(self.kind_in(self.i, &["number"]));
+            if self.maybe(",") {
+                self.i += usize::from(self.kind_in(self.i, &["number"]));
+            }
+            self.take(")")?;
+        }
+        if self.maybe("CHARSET") {
+            self.i += usize::from(self.kind_in(self.i, &["word"]));
+        }
+        self.maybe("INTEGER");
+        Ok(())
+    }
+
+    fn order_item(&mut self, depth: i64) -> Result<Arc<Node>, ViewSourceError> {
+        let start = self.pos();
+        let child = self.expression(0, depth)?;
+        self.i += usize::from(self.any(&["ASC", "DESC"]));
+        Ok(Node::new("order_item", start, self.pos(), vec![child]))
+    }
+
+    /// `(PARTITION BY ... ORDER BY ... ROWS ...)`, which may begin with the name of another window.
+    fn window(&mut self, depth: i64) -> Result<Arc<Node>, ViewSourceError> {
+        let start = self.pos();
+        self.take("(")?;
+        let mut children = Vec::new();
+        if self.kind_in(self.i, &["id"]) {
+            children.push(self.name(1)?);
+        }
+        if self.maybe("PARTITION") {
+            self.take("BY")?;
+            self.list(&mut children, &mut |p| p.expression(0, depth))?;
+        }
+        if self.maybe("ORDER") {
+            self.take("BY")?;
+            self.list(&mut children, &mut |p| p.order_item(depth))?;
+        }
+        if self.any(&["ROWS", "RANGE"]) {
+            while self.any(FRAME) || self.kind_in(self.i, &["number"]) {
+                self.i += 1;
+            }
+        }
+        self.take(")")?;
+        Ok(Node::new("window", start, self.pos(), children))
+    }
+
     /// py: line 290
     ///
     /// # Errors
@@ -506,9 +817,7 @@ impl<'a> _Parser<'a> {
             self.i += 1;
             return self.name(1).map(Some);
         }
-        if self.kind_in(self.i, &["id", "word"])
-            && !["FROM", "WHERE", "UNION"].iter().any(|k| self.at(k))
-        {
+        if self.kind_in(self.i, &["id", "word"]) && !self.any(AFTER_ALIAS) {
             return self.name(1).map(Some);
         }
         Ok(None)
@@ -527,6 +836,10 @@ impl<'a> _Parser<'a> {
             return Ok(Node::new("query_group", start, self.pos(), vec![q]));
         }
         self.take("SELECT")?;
+        self.maybe("DISTINCT");
+        if self.at("STRAIGHT_JOIN") {
+            return err("MYSQL_VIEW_SYNTAX");
+        }
         let mut children = Vec::new();
         loop {
             let begin = self.pos();
@@ -540,32 +853,117 @@ impl<'a> _Parser<'a> {
             }
             self.i += 1;
         }
-        if self.at("FROM") {
-            self.i += 1;
-            let begin = self.pos();
-            let relation = if self.at("(") {
-                self.i += 1;
-                let q = self.query()?;
-                self.take(")")?;
-                let Some(alias) = self.alias()? else {
-                    return err("MYSQL_VIEW_DERIVED_ALIAS");
-                };
-                Node::new("derived", begin, self.pos(), vec![q, alias])
-            } else {
-                let name = self.name(2)?;
-                let alias = self.alias()?;
-                let mut items = vec![name];
-                items.extend(alias);
-                Node::new("relation", begin, self.pos(), items)
-            };
-            children.push(relation);
+        if self.maybe("FROM") && !self.maybe("DUAL") {
+            children.push(self.relation_tree(0)?);
         }
         if self.at("WHERE") {
             self.i += 1;
             let expr = self.expression(0, 0)?;
             children.push(Node::new("where", expr.start, expr.end, vec![expr]));
         }
+        if self.maybe("GROUP") {
+            self.take("BY")?;
+            let begin = self.pos();
+            let mut keys = Vec::new();
+            self.list(&mut keys, &mut |p| p.expression(0, 0))?;
+            children.push(Node::new("group_by", begin, self.pos(), keys));
+        }
+        if self.maybe("HAVING") {
+            let expr = self.expression(0, 0)?;
+            children.push(Node::new("having", expr.start, expr.end, vec![expr]));
+        }
+        if self.maybe("WINDOW") {
+            self.list(&mut children, &mut |p| {
+                let begin = p.pos();
+                let name = p.name(1)?;
+                p.take("AS")?;
+                let window = p.window(0)?;
+                Ok(Node::new(
+                    "named_window",
+                    begin,
+                    p.pos(),
+                    vec![name, window],
+                ))
+            })?;
+        }
         Ok(Node::new("select", start, self.pos(), children))
+    }
+
+    /// A table, a view, a derived table or a JOIN of them.
+    fn relation_tree(&mut self, depth: i64) -> Result<Arc<Node>, ViewSourceError> {
+        if depth > self.depth_limit {
+            return err("MYSQL_VIEW_NESTING");
+        }
+        let start = self.pos();
+        let mut node = self.one_relation(depth)?;
+        while self.any(&["JOIN", "INNER", "CROSS", "LEFT"]) {
+            if self.any(&["INNER", "CROSS", "LEFT"]) {
+                self.i += 1;
+            }
+            self.take("JOIN")?;
+            let mut children = vec![node, self.one_relation(depth)?];
+            if self.maybe("ON") {
+                children.push(self.expression(0, 0)?);
+            }
+            node = Node::new("join", start, self.pos(), children);
+        }
+        Ok(node)
+    }
+
+    /// Whether the parenthesis at `at` holds a query. `((select ...` may also begin a JOIN whose first
+    /// table is a derived one, and only that has an alias behind its own parenthesis.
+    fn opens_query(&self, at: usize) -> bool {
+        let word = |i: usize, words: &[&str]| {
+            (self.tokens.get(i))
+                .is_some_and(|t| t.kind != "string" && words.contains(&upper(&t.value).as_str()))
+        };
+        if word(at + 1, &["SELECT", "WITH"]) {
+            return true;
+        }
+        if !word(at + 1, &["("]) || !self.opens_query(at + 1) {
+            return false;
+        }
+        let mut open = 0;
+        let close = (at + 1..self.tokens.len()).find(|&i| {
+            open += i32::from(word(i, &["("])) - i32::from(word(i, &[")"]));
+            open == 0
+        });
+        close.is_some_and(|i| word(i + 1, &[")", "UNION", "ORDER", "LIMIT"]))
+    }
+
+    fn one_relation(&mut self, depth: i64) -> Result<Arc<Node>, ViewSourceError> {
+        let begin = self.pos();
+        if !self.at("(") {
+            let name = self.name(2)?;
+            let alias = self.alias()?;
+            let mut items = vec![name];
+            items.extend(alias);
+            return Ok(Node::new("relation", begin, self.pos(), items));
+        }
+        let query = self.opens_query(self.i);
+        self.i += 1;
+        if !query {
+            let join = self.relation_tree(depth + 1)?;
+            self.take(")")?;
+            return Ok(Node::new("join_group", begin, self.pos(), vec![join]));
+        }
+        let q = self.query()?;
+        self.take(")")?;
+        let Some(alias) = self.alias()? else {
+            return err("MYSQL_VIEW_DERIVED_ALIAS");
+        };
+        let mut items = vec![q, alias];
+        self.column_names(&mut items)?;
+        Ok(Node::new("derived", begin, self.pos(), items))
+    }
+
+    /// The column names of a derived table or a common table expression, `(a, b)`, if it has them.
+    fn column_names(&mut self, into: &mut Vec<Arc<Node>>) -> Result<(), ViewSourceError> {
+        if self.maybe("(") {
+            self.list(into, &mut |p| p.name(1))?;
+            self.take(")")?;
+        }
+        Ok(())
     }
 
     /// py: line 354
@@ -573,12 +971,45 @@ impl<'a> _Parser<'a> {
     /// # Errors
     /// The oracle's categories.
     pub fn query(&mut self) -> Result<Arc<Node>, ViewSourceError> {
+        let start = self.pos();
+        if self.maybe("WITH") {
+            if self.at("RECURSIVE") {
+                return err("MYSQL_VIEW_SYNTAX");
+            }
+            let mut children = Vec::new();
+            self.list(&mut children, &mut |p| {
+                let begin = p.pos();
+                let mut items = vec![p.name(1)?];
+                p.column_names(&mut items)?;
+                p.take("AS")?;
+                p.take("(")?;
+                items.push(p.query()?);
+                p.take(")")?;
+                Ok(Node::new("cte", begin, p.pos(), items))
+            })?;
+            children.push(self.query()?);
+            return Ok(Node::new("with", start, self.pos(), children));
+        }
         let mut node = self.select()?;
         while self.at("UNION") {
             self.i += 1;
-            self.take("ALL")?;
+            self.maybe("ALL");
             let right = self.select()?;
             node = Node::new("union", node.start, self.pos(), vec![node, right]);
+        }
+        if self.any(&["ORDER", "LIMIT"]) {
+            let mut children = vec![node];
+            if self.maybe("ORDER") {
+                self.take("BY")?;
+                self.list(&mut children, &mut |p| p.order_item(0))?;
+            }
+            if self.maybe("LIMIT") {
+                self.i += usize::from(self.kind_in(self.i, &["number"]));
+                if self.maybe(",") {
+                    self.i += usize::from(self.kind_in(self.i, &["number"]));
+                }
+            }
+            node = Node::new("result", start, self.pos(), children);
         }
         Ok(node)
     }
@@ -613,14 +1044,90 @@ impl<'a> _Parser<'a> {
         }
         self.i += 1;
         self.take("VIEW")?;
-        let name = self.name(2)?;
+        let mut children = vec![self.name(2)?];
+        self.column_names(&mut children)?;
         self.take("AS")?;
-        let query = self.query()?;
+        children.push(self.query()?);
+        // `WITH CASCADED CHECK OPTION` binds who writes through the view.
+        if self.at("WITH") && self.tokens.len() == self.i + 4 {
+            self.i += 1;
+            self.i += usize::from(self.any(&["CASCADED", "LOCAL"]));
+            self.take("CHECK")?;
+            self.take("OPTION")?;
+        }
         if self.i != self.tokens.len() {
             return err("MYSQL_VIEW_TRAILING_SYNTAX");
         }
-        Ok(Node::new("view", 0, self.pos(), vec![name, query]))
+        Ok(Node::new("view", 0, self.pos(), children))
     }
+}
+
+/// Each table or view that `node` reads, with its place: a name in `scope`, those of the common table
+/// expressions around it, is none.
+fn relations(tokens: &[Token], node: &Node, schema: &str) -> Vec<(i64, String, String)> {
+    let names = |node: &Node| -> Vec<String> {
+        tokens[node.start as usize..node.end as usize]
+            .iter()
+            .filter(|t| t.kind == "id" || t.kind == "word")
+            .map(|t| t.value.clone())
+            .collect()
+    };
+    // Count references before the independent verifier checks tree depth. A long,
+    // flat UNION can reach the edge limit without a single nested parenthesis.
+    let mut refs = Vec::new();
+    let mut scope = Vec::new();
+    let mut pending = vec![(node, None)];
+    while let Some((node, exit)) = pending.pop() {
+        if let Some(known) = exit {
+            scope.truncate(known);
+            // A CTE is in scope for its later siblings, never for its own definition.
+            if node.rule == "cte" {
+                scope.extend(names(&node.children[0]));
+            }
+        } else if node.rule == "relation" {
+            match &names(&node.children[0])[..] {
+                [name] if scope.contains(name) => {}
+                [name] => refs.push((node.start, schema.to_owned(), name.clone())),
+                [schema, .., name] => refs.push((node.start, schema.clone(), name.clone())),
+                [] => {}
+            }
+        } else {
+            pending.push((node, Some(scope.len())));
+            pending.extend(
+                node.children
+                    .iter()
+                    .rev()
+                    .map(|child| (child.as_ref(), None)),
+            );
+        }
+    }
+    refs
+}
+
+/// What the text holds where the reader stops, for a refusal to name.
+#[must_use]
+pub fn stopped_at(sql: &str, limits: &ViewLimits) -> Option<String> {
+    let tokens = match lex(sql, limits) {
+        Ok(tokens) => tokens,
+        Err(_) => return None,
+    };
+    let mut parser = _Parser::new(&tokens, limits.depth);
+    parser.view().err()?;
+    let mut token = tokens.get(parser.i)?;
+    // `lateral (` and `json_table(` read as the name of a table, up to the parenthesis.
+    if token.value == "(" {
+        let before = parser.i.checked_sub(1).and_then(|i| tokens.get(i));
+        token = before.filter(|t| t.kind == "word").unwrap_or(token);
+    }
+    if token.kind != "word" {
+        return Some(token.value.clone());
+    }
+    let word = upper(&token.value);
+    // `WITH ROLLUP`
+    let next = (tokens.get(parser.i + 1)).filter(|next| word == "WITH" && next.kind == "word");
+    Some(next.map_or(word.clone(), |next| {
+        format!("{word} {}", upper(&next.value))
+    }))
 }
 
 /// py: `_project/project_mysql_view_source.py:394` (`charset="utf8mb4"`,
@@ -637,25 +1144,8 @@ pub fn recognize_view(
 ) -> Result<ViewDefinition, ViewSourceError> {
     let tokens = lex(sql, limits)?;
     let tree = _Parser::new(&tokens, limits.depth).view()?;
-    let mut refs = Vec::new();
-    let mut pending = vec![tree.clone()];
-    while let Some(node) = pending.pop() {
-        if node.rule == "relation" {
-            let name = &node.children[0];
-            let values: Vec<&str> = tokens[name.start as usize..name.end as usize]
-                .iter()
-                .filter(|t| t.kind == "id" || t.kind == "word")
-                .map(|t| t.value.as_str())
-                .collect();
-            let schema = if values.len() == 1 {
-                key.0.clone()
-            } else {
-                values[0].to_owned()
-            };
-            refs.push((node.start, schema, values[values.len() - 1].to_owned()));
-        }
-        pending.extend(node.children.iter().rev().cloned());
-    }
+    let mut refs = relations(&tokens, &tree, &key.0);
+    refs.sort();
     if refs.len() as i128 > i128::from(limits.edges) {
         return err("MYSQL_VIEW_EDGE_LIMIT");
     }

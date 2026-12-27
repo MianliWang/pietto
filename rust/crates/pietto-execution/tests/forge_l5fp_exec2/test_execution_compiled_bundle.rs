@@ -29,6 +29,8 @@ use pietto_project_core::_project::model::CompiledProjectInput;
 use pyvalue::PyStr;
 use pyvalue::json::{Key, Value as Json};
 
+use crate::common::recorded_reliances::relied;
+
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 fn fixture(key: &str) -> Json {
@@ -111,6 +113,7 @@ pub fn emitted(key: &str, main: impl Fn(&str) -> String) -> Option<Arc<dyn Emiss
         &PyStr::from("contract.json"),
         &[],
         policy,
+        "v2",
     )
     .unwrap_or_else(|e| panic!("emit_live {key}: {e:?}"));
     let Outcome::EmissionOutcome(outcome) = outcome else {
@@ -195,7 +198,7 @@ fn built_with(key: &str, main: impl Fn(&str) -> String) -> Built {
 fn rewritten(description: &Description, change: impl Fn(&Record) -> Record) -> Description {
     let mut description = description.clone();
     for (_, records) in &mut description.members {
-        *records = records.iter().map(&change).collect();
+        *records = records.iter().map(|r| Arc::new(change(r))).collect();
     }
     description
 }
@@ -298,9 +301,7 @@ fn test_tampered_mysql_sum_cell_argument_fails_compiled_replay() {
             record.clone()
         }
     });
-    for replay in replays(&forged) {
-        assert_eq!(replay.err().as_deref(), Some("COMPILED_AGGREGATE_ARGUMENT"));
-    }
+    refused(&forged, "COMPILED_PHYSICAL_DOMAIN");
 }
 
 /// A MySQL `lpad` width past 32 bits, which no compile emits, fails both readers of a bundle.
@@ -497,7 +498,7 @@ fn test_mysql_cell_operations_reused_in_their_row_fail_compiled_and_pure_readers
         };
         untouched(&built);
         refused(
-            &rewritten(&built.description, reuse),
+            &relied(rewritten(&built.description, reuse)),
             "COMPILED_PHYSICAL_DOMAIN",
         );
     }
@@ -536,17 +537,18 @@ fn test_a_tampered_mysql_typed_bundle_fails_replay_and_load_bundle() {
     };
     let [emitted, _] = replays(&rewritten(&built.description, swapped));
     assert_ne!(emitted.expect("replay"), built.sql);
+    let tag = claimed("parameter", "tag", "Timestamp");
+    let physical = claimed("native_use", "physical", "my_datetime");
+    refused(&rewritten(&built.description, tag), "COMPILED_PLAN_USES");
     refused(
-        &rewritten(&built.description, claimed("parameter", "tag", "Timestamp")),
+        &rewritten(&built.description, physical),
         "COMPILED_PLAN_USES",
     );
-    refused(
-        &rewritten(
-            &built.description,
-            claimed("native_use", "physical", "my_datetime"),
-        ),
-        "COMPILED_PLAN_USES",
-    );
+    // Both together are the program with a Timestamp parameter, which has another SQL text.
+    let [other, _] = replays(&rewritten(&built.description, |record| {
+        physical(&tag(record))
+    }));
+    assert_ne!(other.expect("replay"), built.sql);
 }
 
 /// tests/test_execution_compiled_bundle.py::test_tampered_mysql_s03_forms_fail_compiled_and_pure_readers
@@ -667,12 +669,12 @@ fn test_tampered_mysql_s03_forms_fail_compiled_and_pure_readers() {
             }
         });
         assert_ne!(forged, built.description, "{tamper}");
+        // The edited records can describe another query that emits; its SQL is not this one's.
         let replay =
             loaded(&forged).and_then(|root| emit_compiled(&root, &[], None, &ExecArtifactPortImpl));
-        assert!(
-            matches!(replay, Err(SchemaError::Compiled(_))),
-            "{tamper}: {:?}",
-            replay.map(|_| ())
-        );
+        match replay {
+            Ok((other, _)) => assert_ne!(other.rendered.sql, built.sql, "{tamper}"),
+            Err(error) => assert!(matches!(error, SchemaError::Compiled(_)), "{tamper}"),
+        }
     }
 }

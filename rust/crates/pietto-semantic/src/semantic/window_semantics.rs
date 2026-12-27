@@ -442,6 +442,15 @@ pub struct ResolvedWindowFrame {
     pub exclusion: Option<crate::semantic::window_semantics::WindowFrameExclusion>,
 }
 impl ResolvedWindowFrame {
+    /// `frame_holds_its_row` of this frame.
+    #[must_use]
+    pub fn holds_its_row(&self, ast: &Ast) -> bool {
+        self.start.zip(self.end).is_some_and(|(start, end)| {
+            let [start, end] = [start, end].map(|bound| frame_distance(ast, bound));
+            frame_holds_its_row(start, end, self.exclusion)
+        })
+    }
+
     /// py: line 123
     pub fn __post_init__(&self, ast: &Ast) -> Result<(), PyError> {
         if self.applicability == WindowFrameApplicability::NotApplicable {
@@ -4166,6 +4175,7 @@ pub fn _subtract_position_span(
 /// `nth_value`'s, and 1 also stands for one that only the execution knows. PostgreSQL's value
 /// functions count the current row in every such frame. Over one that leaves it out they give NULL
 /// or a wrong row, or fail (XX000), unless the frame holds too few rows for that to show.
+// server fault: exclude-ties-counts-the-current-row
 pub fn postgres_misreads_ties(
     function: &str,
     position: i128,
@@ -4194,11 +4204,39 @@ pub enum FrameSide {
 /// ROWS or RANGE frame over a relation that it reads as one constant row (a unique key equal to a
 /// constant, one stored row), and its aggregates and value functions take that row; its
 /// ROW_NUMBER and LEAD are right there, so MySQL SQL asks them first whether a row lies there.
+// server fault: frame-of-one-constant-row
 pub fn frame_side(start: Option<i128>, end: Option<i128>) -> Option<FrameSide> {
     if end.is_some_and(|end| end < 0) {
         return Some(FrameSide::Before);
     }
     (start.is_some_and(|start| start > 0)).then_some(FrameSide::After)
+}
+
+/// Signed distance for [`frame_side`]. Only a known zero offset includes
+/// this row on both sides. A parameter can still put the bound past it.
+#[must_use]
+pub fn frame_distance(ast: &Ast, bound: Id<WindowFrameBound>) -> Option<i128> {
+    use WindowFrameBoundKind::*;
+    let bound = ast.get(bound);
+    let offset = || i128::from(literal_offset(ast, bound.offset).unwrap_or(1));
+    match bound.kind {
+        UnboundedPreceding | UnboundedFollowing => None,
+        CurrentRow => Some(0),
+        OffsetPreceding => Some(-offset()),
+        OffsetFollowing => Some(offset()),
+    }
+}
+
+/// Whether this row belongs to the frame after exclusions, given the
+/// signed distances of its bounds as for [`frame_side`].
+#[must_use]
+pub fn frame_holds_its_row(
+    start: Option<i128>,
+    end: Option<i128>,
+    exclusion: Option<WindowFrameExclusion>,
+) -> bool {
+    use WindowFrameExclusion::{CurrentRow, Group};
+    frame_side(start, end).is_none() && !matches!(exclusion, Some(CurrentRow | Group))
 }
 
 /// py: `semantic/window_semantics.py:3191`

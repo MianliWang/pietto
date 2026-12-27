@@ -53,26 +53,6 @@ def test_grouped_satisfying_over_group_key_alias_is_accepted() -> None:
     assert _errors(result) == []
 
 
-@pytest.mark.parametrize(
-    ("selected", "repeated"),
-    [
-        ("sum(amount)", "sum(tax)"),
-        ("sum(amount)", "avg(amount)"),
-        ("sum(amount)", "sum(other.amount)"),
-        ("sum(status)", "sum(status)"),
-    ],
-)
-def test_having_does_not_suggest_a_different_or_invalid_output(
-    selected: str, repeated: str
-) -> None:
-    text = _grouped_relation(
-        projections=("region", f"total = {selected}"),
-        satisfying=f"{repeated} > 0",
-    )
-    diagnostics = run_json("check", text)["diagnostics"]
-    assert [d["suggestion"] for d in diagnostics if d["code"] == "PIE-S2308"] == [None]
-
-
 def test_no_group_satisfying_is_rejected() -> None:
     result = analysis(
         SOURCE_PREFIX + "table high_value_orders:\n"
@@ -124,14 +104,25 @@ def test_unknown_select_output_name_in_satisfying_is_rejected() -> None:
     ]
 
 
-def test_input_field_reference_in_satisfying_must_use_select_output() -> None:
+@pytest.mark.parametrize(
+    "satisfying",
+    [
+        "amount > 1000",
+        # Behind a test that a query over the groups takes, too.
+        "total_orders + 1 > 1 and doubled > amount",
+    ],
+)
+def test_input_field_reference_in_satisfying_must_use_select_output(
+    satisfying: str,
+) -> None:
     result = analysis(
         _grouped_relation(
             projections=(
                 "region",
                 "total_orders = count()",
+                "doubled = sum(amount) * 2",
             ),
-            satisfying="amount > 1000",
+            satisfying=satisfying,
         )
     )
 
@@ -143,33 +134,16 @@ def test_input_field_reference_in_satisfying_must_use_select_output() -> None:
     ]
 
 
-def test_renamed_group_key_exposes_only_alias_to_satisfying() -> None:
-    valid = analysis(
+@pytest.mark.parametrize("name", ["r", "region"])
+def test_satisfying_reads_a_renamed_group_key_by_both_names(name: str) -> None:
+    result = analysis(
         _grouped_relation(
-            projections=(
-                "r = region",
-                "total_orders = count()",
-            ),
-            satisfying='r == "east"',
-        )
-    )
-    invalid = analysis(
-        _grouped_relation(
-            projections=(
-                "r = region",
-                "total_orders = count()",
-            ),
-            satisfying='region == "east"',
+            projections=("r = region", "total_orders = count()"),
+            satisfying=f'{name} == "east"',
         )
     )
 
-    assert _errors(valid) == []
-    assert _errors(invalid) == [
-        (
-            "PIE-S2325",
-            "Having reference must use select output name, not input field: region",
-        ),
-    ]
+    assert _errors(result) == []
 
 
 @pytest.mark.parametrize(
@@ -218,27 +192,15 @@ def test_satisfying_that_cannot_be_validated_reports_s2327(
     ]
 
 
-@pytest.mark.parametrize(
-    ("satisfying", "form"),
-    (
-        ('upper(r) == "A"', "function call"),
-        ('high_value_regions.r == "A"', "qualified name"),
-        ("total_amount + 1 > 1000", "operator `+`"),
-    ),
-)
-def test_unsupported_satisfying_forms_are_named_in_plain_words(
-    satisfying: str, form: str
-) -> None:
+def test_satisfying_reads_no_output_by_the_name_of_its_query() -> None:
     result = analysis(
         _grouped_relation(
             projections=("r = region", "total_amount = sum(amount)"),
-            satisfying=satisfying,
+            satisfying='high_value_regions.r == "A"',
         )
     )
 
-    assert _errors(result) == [
-        ("PIE-S2327", f"Unsupported having expression form: {form}")
-    ]
+    assert _errors(result) == [("PIE-S2102", "Unknown field: high_value_regions.r")]
 
 
 def test_satisfying_over_an_output_of_unknown_type_is_not_refused_at_check() -> None:
@@ -290,12 +252,17 @@ def test_satisfying_over_an_unknown_row_reads_a_count_output_as_an_int() -> None
         for d in result.diagnostics
         if d.severity == "error"
     ] == [
-        ("PIE-S2202", 8, 12, "Expected Bool expression in having clause"),
+        (
+            "PIE-S2202",
+            8,
+            12,
+            "Expected Bool expression in having clause; a condition is a test: write `c != 0`",
+        ),
         (
             "PIE-S2105",
             15,
             12,
-            "Invalid operands for operator and: expected Bool operands",
+            "Invalid operands for operator and: expected Bool operands; a condition is a test: write `c != 0`",
         ),
         (
             "PIE-S2105",
@@ -328,10 +295,13 @@ def test_computed_projection_output_in_satisfying_is_deferred() -> None:
     )
 
     assert _errors(result) == [
-        (
-            "PIE-S2319",
-            "Grouped scalar projection expressions are not supported yet; select the GROUP BY keys and aggregates by name here, then compute or add the column in another query that reads this one with `from` and has no `group by`",
-        ),
+        *[
+            (
+                "PIE-S2318",
+                "Grouped projection is not a GROUP BY key: amount; add amount to `group by`, or select an aggregate of it, such as `max(amount)`",
+            )
+        ]
+        * 2,
         (
             "PIE-S2326",
             "Having output is not a group-key or direct aggregate projection: doubled",
@@ -340,16 +310,22 @@ def test_computed_projection_output_in_satisfying_is_deferred() -> None:
 
 
 @pytest.mark.parametrize(
-    "satisfying",
+    ("satisfying", "expected"),
     [
-        "sum(amount) > 1000",
-        "sum(amount + tax) > 1000",
-        "sum(avg(amount)) > 1000",
-        "sum() > 1000",
+        ("sum(amount) > 1000", []),
+        ("sum(amount + tax) > 1000", []),
+        (
+            "sum(avg(amount)) > 1000",
+            [("PIE-S2311", "Nested aggregate avg() is not supported")],
+        ),
+        (
+            "sum() > 1000",
+            [("PIE-S2309", "Aggregate function sum expects 1 arguments, got 0")],
+        ),
     ],
 )
-def test_aggregate_calls_inside_satisfying_use_invalid_context_diagnostic(
-    satisfying: str,
+def test_aggregate_calls_inside_satisfying_follow_the_rules_of_a_projection(
+    satisfying: str, expected: list[tuple[str, str]]
 ) -> None:
     result = analysis(
         _grouped_relation(
@@ -361,12 +337,7 @@ def test_aggregate_calls_inside_satisfying_use_invalid_context_diagnostic(
         )
     )
 
-    assert _errors(result) == [
-        (
-            "PIE-S2308",
-            "Aggregate sum() is not allowed in having clause; use it only as a direct aliased select projection; `having` reads it by the name its select item gives it in a query with `group by`, such as `having total > 0` after `total = sum(x)`",
-        ),
-    ]
+    assert _errors(result) == expected
 
 
 def test_satisfying_resolves_aggregate_expression_projection_alias() -> None:
@@ -396,7 +367,7 @@ def test_satisfying_resolves_aggregate_expression_projection_alias() -> None:
         "region is not None",
     ],
 )
-def test_unsupported_satisfying_expression_forms_are_deferred(
+def test_satisfying_takes_any_test_over_the_groups(
     satisfying: str,
 ) -> None:
     result = analysis(
@@ -409,7 +380,7 @@ def test_unsupported_satisfying_expression_forms_are_deferred(
         )
     )
 
-    assert _error_codes(result) == ["PIE-S2327"]
+    assert _error_codes(result) == []
 
 
 def test_non_bool_satisfying_predicate_reuses_predicate_diagnostic() -> None:
@@ -424,7 +395,10 @@ def test_non_bool_satisfying_predicate_reuses_predicate_diagnostic() -> None:
     )
 
     assert _errors(result) == [
-        ("PIE-S2202", "Expected Bool expression in having clause"),
+        (
+            "PIE-S2202",
+            "Expected Bool expression in having clause; a condition is a test: write `total_amount != 0`",
+        ),
     ]
 
 
@@ -456,7 +430,7 @@ def test_invalid_and_or_operands_reuse_operator_diagnostic() -> None:
     assert _errors(result) == [
         (
             "PIE-S2105",
-            "Invalid operands for operator and: expected Bool operands",
+            "Invalid operands for operator and: expected Bool operands; a condition is a test: write `total_amount != 0`",
         ),
     ]
 
@@ -657,7 +631,7 @@ def test_join_satisfying_reads_grouped_outputs_and_recognizes_input_fields(
 
 
 @pytest.mark.parametrize("predicate", ["total + 1 > 0", "coalesce(total, 0) > 0"])
-def test_composed_output_alias_does_not_expand_having_expression_forms(
+def test_satisfying_computes_with_a_composed_output(
     predicate: str,
 ) -> None:
     source = (
@@ -665,8 +639,7 @@ def test_composed_output_alias_does_not_expand_having_expression_forms(
         'source orders: Order = postgres.table("orders")\n'
         + f"query summary:\n    from orders\n    group by region\n    select region, total = coalesce(sum(amount), 0)\n    having {predicate}\n"
     )
-    semantic = analysis(source)
-    assert any(d.code == "PIE-S2327" for d in semantic.diagnostics)
+    assert _errors(analysis(source)) == []
 
 
 @pytest.mark.parametrize(
@@ -678,4 +651,4 @@ def test_unknown_row_having_does_not_admit_a_raw_composition_sibling(
 ) -> None:
     source = f'source rows = postgres.table("rows")\nquery q:\n    from rows\n    group by key\n    select total = {projection}\n    having total > 0\n'
     semantic = analysis(source)
-    assert any(d.code == "PIE-S2310" for d in semantic.diagnostics)
+    assert any(d.code == "PIE-S2318" for d in semantic.diagnostics)

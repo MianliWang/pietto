@@ -9,7 +9,8 @@
 //! construction: each is one private field here.
 
 use std::cell::{Cell, RefCell};
-use std::net::TcpStream;
+use std::collections::HashMap;
+use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -17,26 +18,30 @@ use std::time::{Duration, Instant};
 use pietto_drivers::Value as Native;
 use pietto_drivers::mysql::conn::{Connection, Cursor, Row};
 use pietto_drivers::mysql::conversion::Field;
+use pietto_emit::_project::project_premise_proof::{RelationFacts, RelationPremises};
 use pietto_plan::_project::project_sql_emission_parameters::PyValue;
 use pietto_plan::_project::project_sql_plan::Raised;
 use pietto_project_base::_project::project_verification_scope::boundary;
 use pietto_results::_project::project_arrow_interop::ManagedBatch;
 use pietto_results::_project::project_arrow_result::Value;
+use pietto_results::_project::project_result_output::Column;
+use pietto_sql::sql::server_limits::statement_select;
 
+use crate::_project::project_check_execution::CheckOwner;
 use crate::_project::project_execution::{
-    CompiledExecution, CompiledOwner, ExecutionFailure, ExecutionOutcome, ExecutionRequest,
-    MySQLAccess, execution_arguments, request_state, verify_compiled_owner,
-    verify_execution_limits, verify_execution_request,
+    CompiledExecution, CompiledOwner, ExecutionError, ExecutionFailure, ExecutionOutcome,
+    ExecutionRequest, MySQLAccess, SECOND_RUN, assured_sources, execution_arguments, request_state,
+    verify_compiled_owner, verify_execution_limits, verify_execution_request, verify_mode,
 };
 use crate::_project::project_execution_binding_verification::State;
 use crate::_project::project_execution_mysql_context::{
     EPOCH_SQL, MySQLGuardContext, MySQLSourceAdmission, MySQLSourceQualification,
-    PacketRequirement, admit_sources, data_read, native_context, native_epoch, qualify_sources,
-    verify_mysql_text_packet_capacity,
+    PacketRequirement, admit_sources, admit_view_reads, data_read, native_context, native_epoch,
+    of_view, qualify_sources, scans_once, verify_mysql_text_packet_capacity,
 };
 use crate::_project::project_execution_mysql_control::MySQLControl;
 use crate::_project::project_execution_mysql_native::{
-    Channel, MySQLError, NativeStatement, Transport, connect, exec, failure, native_meta,
+    Channel, Control, MySQLError, NativeStatement, Transport, connect, exec, failure, native_meta,
     read_control, text, transport_state,
 };
 use crate::_project::project_execution_postgres::{
@@ -53,15 +58,18 @@ use crate::_project::project_guard_runtime::{
     GuardRequest, GuardRun, GuardedExecutionRequest, verify_guarded_execution,
 };
 use crate::_project::project_guard_verification::verify_native_guard;
-use crate::_project::project_key_verification::{
-    RelationKey, keys_to_verify, mysql_key_scan, verify_keys,
+use crate::_project::project_mysql_view_source_verification::{Key, SourceObject, ViewTraits};
+use crate::_project::project_premise_verification::{
+    FailedPremise, PremiseOwner, mysql_bound, mysql_facts, verify_premises,
 };
-use crate::_project::project_mysql_view_source_verification::SourceObject;
 use crate::_project::project_refinement_enumeration::{
     Enumeration, PageRequest, RefinedExecutionRequest, RefinementState, refinement_state,
     value_size, verify_refined_execution,
 };
 use crate::py::{ArtifactFields, PostgresAccessOrMySQLAccess as Access};
+
+/// How long an attempt waits for its server after a deadline or a cancel, its own end included.
+pub(crate) const ANSWER: Duration = Duration::from_secs(2);
 
 /// The attempt state Python guards with `_gate` (or another thread reads).
 #[derive(Debug)]
@@ -82,8 +90,9 @@ pub struct Gate {
     pub internal_bytes: i64,
     /// `_controls`: cursors whose close failed, closed again by the finish.
     pub(crate) controls: Vec<(Channel, Cursor)>,
-    /// The data connection's socket, for the control thread's shutdown.
+    /// The sockets of the data and the control connection, for `give_up`, until the attempt ends.
     pub(crate) data_socket: Option<TcpStream>,
+    pub(crate) control_socket: Option<TcpStream>,
     /// `_owned_connection is not None`.
     pub(crate) data_registered: bool,
     pub(crate) epoch: Option<Vec<Native>>,
@@ -98,7 +107,9 @@ pub struct MySQLShared {
     gate: Mutex<Option<Connection>>,
     state: Mutex<Gate>,
     cancel: AtomicBool,
-    /// The controller's `(wake, stop, exited)` events.
+    /// When the deadline or a cancel took the terminal.
+    cancelled: OnceLock<Instant>,
+    /// The controller's `(wake, stop, interrupted)` events.
     flags: Mutex<(bool, bool, bool)>,
     pub(crate) signal: Condvar,
     pub(crate) started: OnceLock<Instant>,
@@ -133,12 +144,14 @@ impl MySQLShared {
                 internal_bytes: 0,
                 controls: Vec::new(),
                 data_socket: None,
+                control_socket: None,
                 data_registered: false,
                 epoch: None,
                 session_id: None,
                 transports: false,
             }),
             cancel: AtomicBool::new(false),
+            cancelled: OnceLock::new(),
             flags: Mutex::new((false, false, false)),
             signal: Condvar::new(),
             started: OnceLock::new(),
@@ -164,6 +177,36 @@ impl MySQLShared {
     /// `_cancel.is_set()`.
     pub fn is_set(&self) -> bool {
         self.cancel.load(Ordering::SeqCst)
+    }
+
+    /// When the deadline or a cancel took the terminal, if one did.
+    pub(crate) fn cancelled(&self) -> Option<Instant> {
+        self.cancelled.get().copied()
+    }
+
+    /// Whatever still waits for the server [`ANSWER`] after the deadline or the cancel of `since`
+    /// loses both connections and fails: a statement, the cancel's own or one of the attempt's end.
+    /// One that came `late` ends only the attempt's end.
+    pub(crate) fn give_up(&self, since: Instant, late: bool) {
+        loop {
+            let s = self.state();
+            if s.closed {
+                return;
+            }
+            if since.elapsed() >= ANSWER {
+                let sockets = [&s.data_socket, &s.control_socket];
+                for socket in sockets
+                    .into_iter()
+                    .flatten()
+                    .filter(|_| !late || s.finalizing)
+                {
+                    let _ = socket.shutdown(Shutdown::Both);
+                }
+                return;
+            }
+            drop(s);
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// `control_events.append((name, *values))`.
@@ -197,6 +240,11 @@ impl MySQLShared {
         let signal = {
             let mut s = self.state();
             if s.terminal.is_some() || s.closed || s.finalizing {
+                drop(s);
+                // One that came first has the control thread bound the rest of the attempt.
+                if !self.is_set() {
+                    self.give_up(Instant::now(), true);
+                }
                 return CancelSignal {
                     requested: false,
                     sent: false,
@@ -206,6 +254,7 @@ impl MySQLShared {
             }
             s.terminal = Some(if deadline { "DEADLINE" } else { "CANCELLED" });
             s.deadline_expired = deadline;
+            let _ = self.cancelled.set(Instant::now());
             self.cancel.store(true, Ordering::SeqCst);
             CancelSignal {
                 requested: true,
@@ -246,7 +295,7 @@ pub struct MySQLExecution {
     _delivery: &'static str,
     _cleanup: &'static str,
     _primary: Option<ExecutionFailure>,
-    duplicate_key: Option<RelationKey>,
+    failed_premise: Option<FailedPremise>,
     pub guard_events: Vec<(&'static str, Vec<Native>)>,
     pub session_id: Option<i64>,
     pub context: Option<Vec<Native>>,
@@ -257,6 +306,8 @@ pub struct MySQLExecution {
     pub environment: Option<Vec<PyValue>>,
     pub(crate) _qualification: Option<Arc<MySQLSourceQualification>>,
     pub(crate) _sources: Arc<Vec<Arc<SourceObject>>>,
+    /// What the statement must know of each source view and the views below.
+    pub(crate) _views: Arc<HashMap<Key, ViewTraits>>,
     pub(crate) _source_schema: Vec<Vec<NativeMeta>>,
     pub source_admissions: Option<Arc<SourceAdmissions>>,
     pub enumeration: Option<Arc<Enumeration>>,
@@ -268,8 +319,10 @@ pub struct MySQLExecution {
     _public_metadata: Option<Vec<NativeMeta>>,
     pub actual_metadata: Option<Vec<Field>>,
     pub last_page: Option<Arc<PageRequest>>,
-    /// Phase87: a declared-key scan ended at its own bound before the deadline (PIE-R3002).
-    pub key_scan_bound: bool,
+    /// A premise scan ended at its own bound before the deadline (PIE-R3002).
+    pub premise_scan_bound: bool,
+    /// The attempt runs a second time ([`SECOND_RUN`]).
+    _second_run: bool,
 }
 impl PartialEq for MySQLExecution {
     /// Python identity (`eq=False` or a plain class).
@@ -316,6 +369,7 @@ impl MySQLExecution {
                     refinement: refinement.clone(),
                     live_r2: guarded.live_r2.clone(),
                     clock: None,
+                    proven: Default::default(),
                 }));
             }
         }
@@ -359,7 +413,7 @@ impl MySQLExecution {
             _delivery: "NOT_STARTED",
             _cleanup: "NOT_STARTED",
             _primary: None,
-            duplicate_key: None,
+            failed_premise: None,
             guard_events: Vec::new(),
             session_id: None,
             context: None,
@@ -370,6 +424,7 @@ impl MySQLExecution {
             environment: None,
             _qualification: None,
             _sources: Arc::new(Vec::new()),
+            _views: Arc::default(),
             _source_schema: Vec::new(),
             source_admissions: None,
             enumeration: None,
@@ -381,7 +436,8 @@ impl MySQLExecution {
             _public_metadata: None,
             actual_metadata: None,
             last_page: None,
-            key_scan_bound: false,
+            premise_scan_bound: false,
+            _second_run: false,
         })
     }
 
@@ -484,6 +540,11 @@ impl MySQLExecution {
         (self._connection.borrow().as_ref()).is_some_and(Connection::unread_result)
     }
 
+    /// Whether the data connection is closed, as a read past its wait leaves it.
+    fn data_closed(&self) -> bool {
+        (self._connection.borrow().as_ref()).is_some_and(|c| !c.is_open())
+    }
+
     /// The current statement.
     fn with_statement<R>(
         &self,
@@ -520,6 +581,7 @@ impl MySQLExecution {
             // Preserve the observed deadline even if completion already won the terminal race
             // and is now finalizing. The terminal fact itself is still first-winner only.
             self.shared.state().deadline_expired = true;
+            let _ = self.shared.cancelled.set(Instant::now());
             self.shared.cancel.store(true, Ordering::SeqCst);
             self._claim_terminal("DEADLINE");
             if self._controller.is_some() {
@@ -570,7 +632,7 @@ impl MySQLExecution {
                 // No per-value ceiling: a value longer than the whole budget, such as a long
                 // view definition, is this budget's `EXECUTION_RESOURCE_LIMIT` (PIE-R3004)
                 // below, not R2's `REFINEMENT_RESOURCE_LIMIT`.
-                charge += value_size(&result_value(v.clone()), i64::MAX)? + 8;
+                charge += value_size(&result_value(v.clone()))? + 8;
             }
         }
         let mut s = self.shared.state();
@@ -725,7 +787,7 @@ impl MySQLExecution {
             let started = Instant::now();
             self._started = Some(started);
             let _ = self.shared.started.set(started);
-            match self._open() {
+            match self._open().or_else(|error| self._run_again(error)) {
                 Ok(()) => Ok(()),
                 Err(error) => {
                     self._failed(&error, "admission");
@@ -760,9 +822,16 @@ impl MySQLExecution {
         connect(self, &mut control, true)?;
         self._transport = Some(self.data(|c| transport_state(c))?);
         self._control_transport = Some(transport_state(&control));
+        self.shared.state().control_socket = control.shutdown_handle();
         *self.shared.gate() = Some(control);
         self.shared.state().transports = true;
         data_read(self, "SET SESSION time_zone='+00:00'", &[])?;
+        self._begin()
+    }
+
+    /// Start the transaction in the owned session and check in its snapshot all that the statement
+    /// relies on.
+    fn _begin(&mut self) -> Result<(), MySQLError> {
         let stable = self.request.isolation == "stable";
         let strength = if stable {
             "REPEATABLE READ"
@@ -854,41 +923,69 @@ impl MySQLExecution {
             self.enumeration = Some(Arc::new(enumeration));
         }
         self._verify()?;
-        self._verify_keys()?;
+        self._verify_premises()?;
         self._delivery = "OPEN";
         Ok(())
     }
 
-    /// The first declared key whose scan returned a row, with physical names only.
-    #[must_use]
-    pub fn duplicate_key(&self) -> Option<&RelationKey> {
-        self.duplicate_key.as_ref()
+    /// Begin the attempt once more after `first`, where that is the server's lack of memory for a
+    /// temporary table of its own and no row was handed out: in the same session, whose temporary
+    /// tables go to disk from then on, and in a new snapshot, with every check. The session ends
+    /// with the attempt, so nothing puts the setting back.
+    ///
+    /// A refined request keeps to one run, since what it stores names its snapshot.
+    ///
+    /// # Errors
+    /// `first`, where the attempt runs no second time; else what fails as it begins.
+    fn _run_again(&mut self, first: MySQLError) -> Result<(), MySQLError> {
+        // server fault: second-read-without-memory
+        let once_more = first.lost_temporary_table()
+            && self.request.limits.second_run
+            && !self._second_run
+            && self.refined_request.is_none()
+            && self._payloads.as_ref().is_none_or(|p| p.batches == 0);
+        if !once_more || self._end_first_run().is_err() {
+            return Err(first);
+        }
+        self._second_run = true;
+        self._begin()
     }
 
-    /// Phase87: with the premise's `verify_keys` on, one scan of each key `keys_to_verify` gives,
-    /// in this attempt's READ ONLY transaction, each ended by the server at the time left (at most
-    /// 10 s), its row counted under `max_bytes` as the qualifying reads are; a row back is
-    /// `MYSQL_SOURCE_UNIQUE`. Error 3024 is that bound, or the read wait at the same 10 s: before
-    /// the deadline it sets `key_scan_bound`, after it `_remaining` records the deadline.
-    fn _verify_keys(&mut self) -> Result<(), MySQLError> {
-        if !verify_keys(&self.request) {
-            return Ok(());
+    /// Roll the first run back and forget what it read.
+    fn _end_first_run(&mut self) -> Result<(), MySQLError> {
+        self._checkpoint()?;
+        if self._statement.is_some() {
+            self.close_statement()?;
         }
-        for key in keys_to_verify(&self.request)? {
-            let sql = mysql_key_scan(&key, self._remaining()?)?;
-            let rows = match data_read(self, &sql, &[]) {
-                Ok((_, rows)) => rows,
-                Err(error) => {
-                    self.key_scan_bound = error.errno() == Some(3024) && self._remaining().is_ok();
-                    return Err(error);
-                }
-            };
-            if !rows.is_empty() {
-                self.duplicate_key = Some(key);
-                return Err(exec("MYSQL_SOURCE_UNIQUE"));
-            }
+        let shared = self.shared.clone();
+        let ended = self._end_transaction(shared.gate().as_mut(), false)?;
+        self.set_transaction(ended);
+        if let Some(guards) = self.guards.take() {
+            guards.close();
         }
+        (self._epoch, self._initial_epoch) = (None, None);
+        self._qualification = None;
+        self.source_admissions = None;
+        self._guard_context = None;
+        self._payloads = None;
+        self._submitted = false;
+        self._delivery = "NOT_STARTED";
+        shared.state().internal_bytes = 0;
+        self._guard_bytes.store(0, Ordering::SeqCst);
+        data_read(self, "SET SESSION big_tables=ON", &[])?;
         Ok(())
+    }
+
+    /// The premise that ended the attempt as it opened, with physical names only.
+    #[must_use]
+    pub fn failed_premise(&self) -> Option<&FailedPremise> {
+        self.failed_premise.as_ref()
+    }
+
+    /// The statement's premises as the deployment premise's `verify` says ([`verify_premises`]).
+    fn _verify_premises(&mut self) -> Result<(), MySQLError> {
+        let request = self.request.clone();
+        verify_premises(self, &request, verify_mode(&request))
     }
 
     /// py: line 393
@@ -1034,7 +1131,11 @@ impl MySQLExecution {
                 self.open()?;
             }
             let mut batch = None;
-            match self._next(&mut batch) {
+            let next = self._next(&mut batch).or_else(|error| {
+                self._run_again(error)?;
+                self._next(&mut batch)
+            });
+            match next {
                 Ok(next) => Ok(next),
                 Err(error) => {
                     if let Some(mut batch) = batch {
@@ -1055,6 +1156,30 @@ impl MySQLExecution {
             .output
             .clone()
             .ok_or_else(|| exec("EXECUTION_TARGET"))
+    }
+
+    /// Gives each of `columns` in `metadata` that is a column of a source view its contracted type
+    /// ([`of_view`]).
+    fn contracted<'a>(
+        &self,
+        metadata: &mut [NativeMeta],
+        columns: impl Iterator<Item = (usize, &'a Column)>,
+    ) {
+        let views = assured_sources(&self.request).iter().filter(|source| {
+            let key = (source.namespace.clone(), source.name.clone());
+            self._views.contains_key(&key)
+        });
+        let fields: Vec<_> = views.flat_map(|view| &view.fields).collect();
+        for (at, column) in columns {
+            let Column::Output(column) = column else {
+                continue;
+            };
+            let field = (column.source_field.as_ref())
+                .filter(|field| fields.iter().any(|known| Arc::ptr_eq(known, field)));
+            if let (Some(field), Some(meta)) = (field, metadata.get_mut(at)) {
+                of_view(field, meta);
+            }
+        }
     }
 
     fn _next(
@@ -1095,6 +1220,7 @@ impl MySQLExecution {
                 }
                 public = guards.accept_header(self, &public, header.as_deref())?;
             }
+            self.contracted(&mut public, output.columns.iter().enumerate());
             let (producer, _) = decode_native_rows(&output, "mysql_rows", Some(&public), &[])?;
             self._public_metadata = Some(public);
             self._payloads = Some(ExecutionPayloads::new(
@@ -1209,11 +1335,17 @@ impl MySQLExecution {
             let rows = self._complete_rows(page.size)?;
             self._refresh()?;
             let rows: Vec<Vec<Value>> = rows.into_iter().map(result_row).collect();
+            let mut metadata = native_meta(&metadata);
+            let columns = enumeration.query.erasure.iter();
+            self.contracted(
+                &mut metadata,
+                columns.map(|(at, column)| (*at as usize, column)),
+            );
             let checked = {
                 let owner = guarded.then_some(self as &dyn GuardOwner);
                 enumeration.check_page(
                     &page,
-                    &native_meta(&metadata),
+                    &metadata,
                     &rows,
                     "NORMAL",
                     owner,
@@ -1304,8 +1436,10 @@ impl MySQLExecution {
             }
             s.finalizing = true;
         }
-        if let Some(controller) = self._controller.as_mut()
-            && let Err(error) = controller.join()
+        // The control thread bounds the end too, but its own statements come first.
+        if self.shared.is_set()
+            && let Some(controller) = self._controller.as_mut()
+            && let Err(error) = controller.interrupted()
         {
             self.shared
                 .cleanup_error(failure(&error.into(), "control_join"));
@@ -1322,7 +1456,8 @@ impl MySQLExecution {
         let mut discard = {
             let s = shared.state();
             s.discarded || s.active.is_some()
-        } || self.data_unread();
+        } || self.data_unread()
+            || self.data_closed();
         {
             let mut connection = self._connection.borrow_mut();
             for statement in self._statements.borrow_mut().iter_mut() {
@@ -1382,10 +1517,16 @@ impl MySQLExecution {
             connection.shutdown();
         }
         drop(gate);
-        let mut s = shared.state();
-        s.closed = true;
-        s.finalizing = false;
-        self._cleanup = if s.cleanup_errors.is_empty() {
+        {
+            let mut s = shared.state();
+            s.closed = true;
+            s.finalizing = false;
+            (s.data_socket, s.control_socket) = (None, None);
+        }
+        if let Some(controller) = self._controller.as_mut() {
+            controller.join();
+        }
+        self._cleanup = if shared.state().cleanup_errors.is_empty() {
             "LOCAL_CLOSED_REMOTE_UNOBSERVED"
         } else {
             "FAILED"
@@ -1420,8 +1561,7 @@ impl MySQLExecution {
             Channel::Control,
             EPOCH_SQL,
             &[id, text(&self._access.user)],
-            true,
-            false,
+            Control::Cleanup,
         )?;
         if observed.len() != 1 || Some(&observed[0]) != self._initial_epoch.as_ref() {
             return Err(exec("MYSQL_TRANSACTION_CHANGED"));
@@ -1431,7 +1571,7 @@ impl MySQLExecution {
             self._checkpoint()?;
         }
         let sql = if commit { "COMMIT" } else { "ROLLBACK" };
-        self.data(|c| read_control(self, c, Channel::Data, sql, &[], true, false))??;
+        self.data(|c| read_control(self, c, Channel::Data, sql, &[], Control::Cleanup))??;
         Ok(if commit { "COMMIT_ACK" } else { "ROLLBACK_ACK" })
     }
 
@@ -1529,6 +1669,7 @@ impl MySQLExecution {
             cancel_requested: self.shared.is_set(),
             cancel_sent: s.cancel_sent,
             cancel_observed: s.cancel_observed,
+            notes: self._second_run.then_some(SECOND_RUN).into_iter().collect(),
         }
     }
 }
@@ -1609,5 +1750,76 @@ impl CompiledOwner for MySQLExecution {
     }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
+    }
+}
+
+impl PremiseOwner for MySQLExecution {
+    type Error = MySQLError;
+    const FAMILY: &'static str = "mysql";
+    fn facts(&mut self, premises: &RelationPremises) -> Result<RelationFacts, MySQLError> {
+        mysql_facts(self, premises)
+    }
+    /// Error 3024 is the statement's own bound, or the wait of [`Control::Scan`]: before the
+    /// deadline it sets `premise_scan_bound`, after it `_remaining` records the deadline.
+    fn scan(
+        &mut self,
+        write: &dyn Fn(f64) -> Result<String, Raised>,
+    ) -> Result<Vec<Vec<Native>>, MySQLError> {
+        let sql = write(self._remaining()?)?;
+        let read = |c: &mut Connection| {
+            read_control(self, c, Channel::Data, &sql, &[], Control::Scan).map(|(_, rows)| rows)
+        };
+        let read = self.data(read).and_then(|read| read);
+        read.inspect_err(|error| self.again(error))
+    }
+    fn scans_once(&mut self, premises: &RelationPremises) -> Result<(), MySQLError> {
+        scans_once(self, &(premises.namespace.clone(), premises.name.clone()))
+    }
+    fn again(&mut self, error: &MySQLError) {
+        self.premise_scan_bound = error.errno() == Some(3024) && self._remaining().is_ok();
+    }
+    fn fail(&mut self, premise: FailedPremise) {
+        // A failed count of a found duplicate is no failure of the attempt.
+        self.premise_scan_bound = false;
+        self.failed_premise = Some(premise);
+    }
+}
+
+impl CheckOwner for MySQLExecution {
+    /// A failed SELECT ends no transaction here, so there is nothing to mark.
+    fn begin_checks(&mut self) -> Result<(), MySQLError> {
+        Ok(())
+    }
+    /// The SELECT of a rule's statement has the hint of `MYSQL_PINS`, which takes the bound of
+    /// [`PremiseOwner::scan`] too: a SELECT reads one hint comment.
+    fn check_rows(&mut self, sql: &str, _most: usize) -> Result<Vec<Vec<Native>>, MySQLError> {
+        const HINT: &str = "SELECT /*+ ";
+        admit_view_reads(self, sql)?;
+        self.scan(&|remaining| {
+            let (ctes, rest) = statement_select(sql.as_bytes())
+                .and_then(|select| sql.split_at_checked(select))
+                .and_then(|(ctes, body)| Some((ctes, body.strip_prefix(HINT)?)))
+                .ok_or_else(|| Raised::from(ExecutionError::new("EXECUTION_ARTIFACT")))?;
+            Ok(format!("{ctes}{HINT}{} {rest}", mysql_bound(remaining)))
+        })
+    }
+    fn resume(&mut self) -> Result<(), MySQLError> {
+        self.premise_scan_bound = false;
+        self._refresh()
+    }
+    fn end_checks(&mut self, ran: Result<(), MySQLError>) -> Result<(), MySQLError> {
+        boundary(|| {
+            let ended = ran.and_then(|()| {
+                self._checkpoint()?;
+                self.complete()
+            });
+            match ended {
+                Ok(_) => Ok(()),
+                Err(error) => {
+                    self._failed(&error, "query");
+                    Err(error)
+                }
+            }
+        })
     }
 }

@@ -27,7 +27,7 @@
  "ordered": {
   "parameters": "min_total:Int:false:-",
   "placeholders": "0",
-  "result": "note:Text:true:-;ok:Bool:false:-;n:Int:false:-;filled:Int:false:-;c1:Int:true:-;low:Float:true:-;high:Int:true:-"
+  "result": "note:Text:true:-;ok:Bool:false:-;n:Int:false:-;filled:Int:false:-;c1:Int:false:-;low:Float:true:-;high:Int:true:-"
  },
  "predicated": {
   "parameters": "label:Text:false:-;low:Int:false:-;flag:Bool:false:-;cap:Float:false:-",

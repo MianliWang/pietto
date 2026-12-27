@@ -30,20 +30,24 @@ use pietto_plan::py::SQLLiteralOrSQLParameter;
 
 use pietto_plan::_project::project_sql_plan_joins::ProjectSQLRelationshipMatch;
 
+use crate::_project::project_asof_joins::{LatestRows, latest_tests};
 use crate::_project::project_sql_emission_aggregation as grouping;
-use crate::_project::project_sql_emission_ast::{OrCompiled, Producer, SQLSymbol};
+use crate::_project::project_sql_emission_ast::{
+    OrCompiled, Producer, RowBody, SQLSymbol, Scan, Unit,
+};
 use crate::_project::project_sql_emission_rendering::now;
 use crate::_project::project_sql_emission_results as resulting;
 use crate::_project::project_sql_emission_rows::{
     self as rows, PlanRef, Realization, RowValue, SQLOperation, StageColumn,
 };
 use crate::_project::project_sql_emission_sets as setting;
-use crate::_project::project_sql_emission_suggestions::MYSQL_CONDITIONAL_SUM;
 use crate::_project::project_sql_emission_unnest as unnesting;
 use crate::_project::project_sql_emission_windows as windowing;
 use crate::py::BoolOrStr;
 use pietto_plan::_project::project_sql_plan::CompiledSQLPort;
-use pietto_project_base::_project::project_compiled_schema::{Address, SchemaError, Value};
+use pietto_project_base::_project::project_compiled_schema::{
+    Address, LATEST_ROW, SchemaError, Value,
+};
 use pietto_project_core::_project::module_catalog::ProjectDeclarationOccurrence;
 use pietto_project_core::_project::project_completed_semantics::SINGLE_FILE;
 use pietto_project_core::moved::_project::project_query_block_ir::CompiledIRReference;
@@ -95,6 +99,7 @@ pub use crate::_project::project_sql_emission_sets::NULLABILITY;
 pub const SENTINEL: &str = "1";
 
 /// py: `_project/project_sql_emission_joins.py:60`
+#[derive(Clone)]
 pub struct JoinInput {
     pub original: OrCompiled<ProjectSQLJoinInput, CompiledJoinPart>,
     pub ordinal: i64,
@@ -106,6 +111,8 @@ pub struct JoinInput {
     pub ports: Vec<PlanRef>,
     /// The plan source definition this input scans, when it reaches one.
     pub source: Option<PlanRef>,
+    /// Whether the statement leaves out a field of this input that is None in none of its rows.
+    pub lost_field: bool,
 }
 impl PartialEq for JoinInput {
     /// Python identity (`eq=False` or a plain class).
@@ -168,6 +175,7 @@ impl std::hash::Hash for JoinColumn {
 }
 
 /// py: `_project/project_sql_emission_joins.py:102`
+#[derive(Clone)]
 pub struct JoinBody {
     pub join: OrCompiled<ProjectSQLJoin, CompiledJoinSubject>,
     pub index: i64,
@@ -177,14 +185,31 @@ pub struct JoinBody {
     ),
     pub equalities: Vec<std::sync::Arc<crate::_project::project_sql_emission_joins::JoinEquality>>,
     pub predicate: Option<RowValue>,
+    /// What an asof JOIN reads, whose SQL finds the latest rows with a window and not with
+    /// the latest-row test of `predicate`.
+    pub latest: Option<LatestRows>,
     pub columns: Vec<JoinOutput>,
     pub symbol: Arc<SQLSymbol>,
     pub cte_columns: Vec<Arc<SQLSymbol>>,
     pub membership: Option<&'static str>,
     pub sentinel: Option<PlanRef>,
+    /// How the statement writes an outer JOIN whose rows without a partner a later condition drops
+    /// (`project_sql_emission_orphans`).
+    pub narrowed: Option<AuthoredJoinKind>,
 }
 
 impl JoinBody {
+    /// The stage of the tests that this asof JOIN has before it (`project_sql_emission_first`),
+    /// beside the JOIN.
+    pub(crate) fn first_tests(&self) -> Option<(&RowBody, &Self)> {
+        match &self.inputs.0.producer {
+            Producer::Unit(Unit::Row(body)) if matches!(body.scan, Scan::Input(_)) => {
+                Some((body, self))
+            }
+            _ => None,
+        }
+    }
+
     /// In a conjunction of cross-input equalities the key from the earlier input of an
     /// ordinary one can be NULL in the RIGHT arm only on an orphan; the first such key, with
     /// the port that reads it. None where each is `same_value`, whose key a pair can leave NULL.
@@ -273,8 +298,12 @@ impl JoinBody {
         }
     }
 
-    /// `unit.join.kind` on either path.
+    /// The kind of the JOIN that the statement writes.
     pub fn kind(&self) -> AuthoredJoinKind {
+        self.narrowed.unwrap_or_else(|| self.authored_kind())
+    }
+    /// `unit.join.kind` on either path.
+    pub fn authored_kind(&self) -> AuthoredJoinKind {
         match &self.join {
             OrCompiled::Project(join) => join.kind,
             OrCompiled::Compiled(join) => join.kind,
@@ -368,8 +397,11 @@ pub fn sited_admitted(expression: &ProjectSQLExpression, family: &str) -> bool {
     use pietto_plan::_project::project_sql_plan_expressions::{
         ProjectSQLExpressionRole as Role, ProjectSQLSite as Site,
     };
-    let selected =
-        matches!(expression.site(), Site::ProjectSQLJoinedSite(site) if site.role == Role::Select);
+    // A computed ORDER BY key is a value of the same projection.
+    let selected = matches!(
+        expression.site(),
+        Site::ProjectSQLJoinedSite(site) if matches!(site.role, Role::Select | Role::Order)
+    );
     SITED(expression) && (selected || rows::extended_expressions(family))
         || matches!(expression, E::ProjectSQLAggregateArgumentCall(_))
             && !selected
@@ -421,6 +453,7 @@ pub fn site_word(expression: &ProjectSQLExpression) -> &'static str {
         Role::AggregateArgument => "aggregate_argument_not_admitted",
         Role::Satisfying => "group_test_not_admitted",
         Role::Qualify => "qualify_predicate_not_admitted",
+        Role::Order => "order_expression_not_admitted",
     }
 }
 
@@ -443,16 +476,12 @@ pub fn refused_full_way(
     typed: bool,
 ) -> String {
     let fields = if family == "mysql" {
-        "fields of its two sides that have one type and are no `TEXT` columns"
+        "fields of its two sides that have one type and are no enums, `Json` fields or `TEXT` columns"
     } else {
-        "two Int or two Float fields of its two sides"
+        "Int, Float or Duration fields of its two sides"
     };
     let rest = if !typed {
-        format!(
-            "Write any other FULL JOIN {}{}",
-            full_as_union(ast, join),
-            staged_sum(ast, plan, family)
-        )
+        format!("Write any other FULL JOIN {}", full_as_union(ast, join))
     } else {
         // PostgreSQL compares two Float fields.
         let project = if family == "mysql" {
@@ -461,9 +490,8 @@ pub fn refused_full_way(
             "project"
         };
         format!(
-            "No {project} compares these types: in place of a literal beside a Date or Decimal field, read a \
-             header parameter of the field's type in the key, in a `let` block; otherwise, {SINGLE_FILE}; \
-             docs/project-package.md#a-full-join-as-a-union-all shows its FULL JOIN."
+            "No {project} compares these types: in place of a Text literal beside a Date field, read a header parameter of the field's type in the key, \
+             in a `let` block; otherwise, {SINGLE_FILE}; docs/project-package.md#a-full-join-as-a-union-all shows its FULL JOIN."
         )
     };
     let stage = helper_query(plan);
@@ -544,29 +572,6 @@ pub fn beside_blocks(
     } else {
         ""
     }
-}
-
-/// How the Int totals of a query that a way changes keep emitting on MySQL, which has no range proof
-/// for the column of an earlier query.
-pub fn staged_sum(ast: &Ast, plan: &ProjectSQLPlan, family: &str) -> String {
-    let has = |function: &str| {
-        family == "mysql"
-            && plan.aggregates.iter().any(|a| {
-                // The total of a Float needs no proof.
-                grouping::function_name(ast, &a.source).is_some_and(|name| name == function)
-                    && (a.arguments.first())
-                        .and_then(|read| plan.expressions.get(read.position as usize))
-                        .is_some_and(|read| read.value_type().resolved_type.name == "Int")
-            })
-    };
-    let mut text = String::new();
-    if has("sum") {
-        text += " On MySQL a `sum(qty)` of an Int that then reads an earlier query is written `sum(qty * 1)`.";
-    }
-    if has("filtered_sum") {
-        text += &format!(" On MySQL write {MYSQL_CONDITIONAL_SUM}.");
-    }
-    text
 }
 
 /// Ordered JOIN chains over admitted inputs with the existing row tail.
@@ -804,19 +809,17 @@ pub fn port_realization(
     outer: bool,
     proved: bool,
 ) -> Result<Arc<Realization>, (&'static str, &'static str)> {
+    use crate::_project::project_sql_emission_enums as enums;
     use pietto_plan::py::ProjectIROutputFieldOccurrenceOrProjectIRJoinedRowField as F;
-    use pietto_project_core::_project::model::ProjectResolvedTypeKind;
     let (evidence, nullability) = match &port.field {
         F::ProjectIROutputFieldOccurrence(f) => (&f.evidence, f.effective_nullability),
         F::ProjectIRJoinedRowField(f) => (&f.evidence, f.effective_nullability),
     };
     let logical = &evidence.resolved_type;
     // `NULLABILITY.get` covers every nullability member.
-    if logical.kind != ProjectResolvedTypeKind::Builtin {
-        return Err(("PIE-B1004", "join_field_type_missing"));
-    }
+    let tag = enums::field_tag(logical).ok_or(("PIE-B1004", "join_field_type_missing"))?;
     resolved_port_realization(
-        &logical.name,
+        tag,
         &NULLABILITY(nullability),
         read.realization(),
         outer,
@@ -846,13 +849,16 @@ pub fn resolved_port_realization(
     {
         return Err(("PIE-B1002", "internal_join_output_nullability_drift"));
     }
-    Ok(Arc::new(Realization::new(
-        &carrier.tag,
-        carrier.storage.clone(),
-        nullable.clone(),
-        carrier.domain.clone(),
-        carrier.proven_int_range,
-    )))
+    Ok(Arc::new(
+        Realization::new(
+            &carrier.tag,
+            carrier.storage.clone(),
+            nullable.clone(),
+            carrier.domain.clone(),
+            carrier.proven_int_range,
+        )
+        .from_texts([carrier]),
+    ))
 }
 
 /// py: `_project/project_sql_emission_joins.py:455`
@@ -884,13 +890,13 @@ pub fn full_admissible(
             || !leaves.iter().all(|(left, right)| {
                 left.tag == right.tag
                     && [left, right].into_iter().all(|v| match v.tag.as_str() {
-                        "Int" | "Bool" | "Text" => grouping::mysql_distinct_member(v),
+                        "Int" | "Bool" | "Text" | "Duration" => grouping::mysql_distinct_member(v),
                         "Float" => rows::float_carrier(v, Some(family), true),
                         "Decimal" => {
                             rows::_decimal_parameters(family, v).is_some()
                                 && left.storage == right.storage
                         }
-                        "Date" | "Timestamp" | "UUID" => {
+                        "Date" | "Timestamp" | "Instant" | "UUID" => {
                             grouping::grouping_problem(v).is_none()
                                 && v.storage.get("kind").is_some_and(|k| {
                                     ["my_date", "my_datetime", "my_uuid_bytes"]
@@ -917,20 +923,15 @@ pub fn full_admissible(
     }
     for (left, right) in &leaves {
         // E6: PostgreSQL's float8 `=` is merge- and hash-joinable and matches -0.0 with 0.0,
-        // the Float equality law.
-        if [left, right]
-            .iter()
-            .all(|side| rows::float_carrier(side, Some(family), true))
-        {
-            continue;
-        }
-        // Its int2, int4 and int8 `=`, mixed widths included, are of one btree and hash family.
+        // the Float equality law. Its int2, int4 and int8 `=`, mixed widths included, are of one
+        // btree and hash family, and beside a Float an Int is a float8 too. A `Duration` is an int8.
         let full = [left, right].iter().all(|side| {
-            side.tag == "Int"
-                && side
-                    .storage
-                    .get("kind")
-                    .is_some_and(|kind| FULL_STORAGE.iter().any(|k| rows::str_is(kind, k)))
+            rows::float_carrier(side, Some(family), true)
+                || matches!(side.tag.as_str(), "Int" | "Duration")
+                    && side
+                        .storage
+                        .get("kind")
+                        .is_some_and(|kind| FULL_STORAGE.iter().any(|k| rows::str_is(kind, k)))
         });
         if !full {
             return Some(("PIE-B1003", "full_join_operand_type_not_admitted"));
@@ -939,7 +940,7 @@ pub fn full_admissible(
     None
 }
 
-fn same_value(operation: &SQLOperation) -> bool {
+pub fn same_value(operation: &SQLOperation) -> bool {
     operation.kind == "scalar_call" && operation.original.callee_name() == Some("same_value")
 }
 
@@ -1138,6 +1139,7 @@ pub fn build_compiled_unit(
                 .map(|p| p.input_port.compiled().r#ref.clone().into())
                 .collect(),
             source: source.clone().map(Into::into),
+            lost_field: false,
         }));
     }
     if addresses.len() != images.len() {
@@ -1350,11 +1352,20 @@ pub fn build_compiled_unit(
         return Err(type_error());
     };
     let membership = MEMBERSHIP(kind);
+    let latest = match (record.get("law")?, &predicate) {
+        (Value::Str(law), Some(on)) if law == LATEST_ROW => Some(
+            latest_tests(&ast, left_input, right_input, on)
+                .ok_or_else(|| fail("COMPILED_JOIN_LATEST_ROW"))?,
+        ),
+        _ => None,
+    };
     Ok(Arc::new(JoinBody {
+        narrowed: None,
         index,
         inputs: (left_input.clone(), right_input.clone()),
         equalities,
         predicate,
+        latest,
         columns,
         symbol: SQLSymbol::new(index, subject.r#ref.clone(), name.clone()),
         cte_columns,

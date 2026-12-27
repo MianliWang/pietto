@@ -399,8 +399,8 @@ def test_type_kernel_reuse_covers_chains_calls_and_left_null_extension(
         "        size_value = size\n",
     )
     assert columns["let_chain_join"] == [
-        ("subtotal_value", "Int", "unknown"),
-        ("doubled_value", "Int", "unknown"),
+        ("subtotal_value", "Int", "nullable"),
+        ("doubled_value", "Int", "nullable"),
         ("maybe_customer_value", "Int", "nullable"),
     ]
     assert columns["let_call_join"] == [
@@ -558,7 +558,7 @@ def test_projection_collision_alias_visibility_and_direct_selection_laws(
     assert _let_facts(tmp_path / "direct", direct) == (True, [])
     assert _columns(tmp_path / "direct-columns", direct)[
         "direct_selected_let_join"
-    ] == [("gross", "Int", "unknown")]
+    ] == [("gross", "Int", "nullable")]
     assert _let_facts(
         tmp_path / "leak", LET_QUERIES["projection_alias_leak_let_join"]
     ) == (
@@ -771,8 +771,7 @@ def test_a_joined_def_argument_reads_let_values_with_their_join_fields(
     ) == [
         (
             "PIE-S2395",
-            "Invalid argument for def tnn at position 1 (x): expected Text, "
-            "got Int of unknown nullability",
+            "Invalid argument for def tnn at position 1 (x): expected Text, got Int",
             34,
             13,
         )
@@ -821,8 +820,7 @@ def test_a_joined_def_argument_reads_join_fields_at_any_depth(
     ) == [
         (
             "PIE-S2395",
-            "Invalid argument for def tnn at position 1 (x): expected Text, "
-            "got Int of unknown nullability",
+            "Invalid argument for def tnn at position 1 (x): expected Text, got Int",
             41,
             11,
         )

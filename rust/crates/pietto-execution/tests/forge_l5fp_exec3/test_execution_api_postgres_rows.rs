@@ -15,7 +15,7 @@ use pietto_exec::_project::project_duckdb_result::DuckDBBatch;
 use pietto_exec::_project::project_execution::{
     ExecutionFailure, ExecutionFailureBase, ExecutionOutcome,
 };
-use pietto_exec::_project::project_key_verification::{KeyField, RelationKey};
+use pietto_exec::_project::project_premise_verification::{FailedPremise, PremiseSubject};
 use pietto_execution::execution::_errors::{ExecutionError, Failure, Raised};
 use pietto_execution::execution::_handle::{
     _dropped, _handle, AttemptFacts, Managed, Outcome, Owner, OwnerMethods, ResultBatch,
@@ -62,7 +62,7 @@ struct State {
     delivery: String,
     cleanup: String,
     primary: Option<ExecutionFailure>,
-    duplicate_key: Option<RelationKey>,
+    premise: Option<FailedPremise>,
     numeric_word: Option<&'static str>,
     finalization: Option<ExecutionFailure>,
     failing_steps: Vec<&'static str>,
@@ -95,7 +95,7 @@ impl StubOwner {
             delivery: not(),
             cleanup: not(),
             primary: None,
-            duplicate_key: None,
+            premise: None,
             numeric_word: None,
             finalization,
             failing_steps: cleanup.to_vec(),
@@ -170,8 +170,8 @@ impl State {
 
 impl Owner for StubOwner {}
 impl OwnerMethods for StubOwner {
-    fn duplicate_key(&self) -> Option<RelationKey> {
-        self.state().duplicate_key.clone()
+    fn failed_premise(&self, _error: &Raised) -> Option<FailedPremise> {
+        self.state().premise.clone()
     }
     fn numeric_word(&self, _error: &Raised) -> Option<&'static str> {
         self.state().numeric_word
@@ -201,6 +201,7 @@ impl OwnerMethods for StubOwner {
                 cancel_requested: s.cancel_requested,
                 cancel_sent: false,
                 cancel_observed: false,
+                notes: Vec::new(),
             },
             terminal: s.terminal,
         }
@@ -361,7 +362,10 @@ fn public_failure(
     cause: Option<&str>,
 ) -> Failure {
     Failure {
-        duplicate_key: None,
+        premise: None,
+        column: None,
+        rule: None,
+        explanation: None,
         code: code.to_owned(),
         category: category.to_owned(),
         detail: None,
@@ -451,9 +455,13 @@ fn test_outcomes_name_complete_stopped_failed_and_deadline() {
 
     let (failing, _) = stubbed(vec![
         Step::Batch(2),
-        Step::Raise(Raised::new(RESULT_ERROR, "VALUE_DOMAIN")),
+        Step::Raise(Raised {
+            column: Some("total".to_owned()),
+            ..Raised::new(RESULT_ERROR, "VALUE_DOMAIN")
+        }),
     ]);
     let failed = attempt_failed(within(&failing, || drain(&failing)));
+    assert_eq!(failed.failure.column.as_deref(), Some("total"));
     assert_eq!(
         (
             failed.failure.code.as_str(),
@@ -596,12 +604,11 @@ fn test_a_finalization_failure_keeps_the_identity_the_owner_recorded() {
 /// the budget's refusal, not a failed ROLLBACK (PIE-R3006).
 #[test]
 fn a_cleanup_read_past_max_bytes_is_the_budget_refusal() {
-    let limit = "EXECUTION_RESOURCE_LIMIT";
     let record = ExecutionFailure::ExecutionFailureBase(Arc::new(ExecutionFailureBase {
         phase: "transaction".to_owned(),
         kind: "ExecutionError".to_owned(),
         sqlstate: None,
-        detail: Some(limit),
+        detail: Some("EXECUTION_RESOURCE_LIMIT"),
     }));
     let (handle, _) = stubbed_with(vec![Step::Batch(2), Step::Eof], Some(record), &[]);
     within(&handle, || handle.__next__()).expect("one batch");
@@ -624,16 +631,11 @@ fn a_cleanup_read_past_max_bytes_is_the_budget_refusal() {
 }
 
 #[test]
-fn only_the_duplicate_refusal_carries_the_verified_key_through_cleanup() {
-    let key = RelationKey {
-        namespace: "tenant.a".into(),
-        name: "Order.Items".into(),
-        fields: ["zone", "item_id"]
-            .map(|column| KeyField {
-                column: column.into(),
-                type_name: "Int".into(),
-            })
-            .into(),
+fn only_a_source_failure_carries_its_premise_through_cleanup() {
+    let subject = PremiseSubject::Key(vec!["zone".into(), "item_id".into()]);
+    let key = FailedPremise {
+        count: Some(2),
+        ..FailedPremise::new("tenant.a", "Order.Items", subject)
     };
     for (label, detail, verified, expected) in [
         (
@@ -655,18 +657,19 @@ fn only_the_duplicate_refusal_carries_the_verified_key_through_cleanup() {
             None,
             &["connection_close"],
         );
-        owner.state().duplicate_key = verified.then(|| key.clone());
+        owner.state().premise = verified.then(|| key.clone());
         let failed = attempt_failed(within(&handle, || drain(&handle)));
         let failure = failed.failure.as_ref();
         assert_eq!(failure.code, "PIE-R2007");
         assert_eq!(failure.detail.as_deref(), Some(detail));
-        assert_eq!(failure.duplicate_key.as_deref(), expected);
-        assert!(!failure.__str__().expect("text").contains("Order.Items"));
+        assert_eq!(failure.premise.as_deref(), expected);
+        let shown = failure.__str__().expect("text").contains("Order.Items");
+        assert_eq!(shown, expected.is_some());
         let end = outcome(&handle);
         assert_eq!(failed.outcome.as_deref(), Some(end.as_ref()));
         assert_eq!(end.primary.as_ref(), Some(failure));
         assert_eq!(end.cleanup_failures.len(), 1);
-        assert!(end.cleanup_failures[0].duplicate_key.is_none());
+        assert!(end.cleanup_failures[0].premise.is_none());
     }
 }
 
@@ -914,6 +917,11 @@ fn example_with(extra: &str) -> std::path::PathBuf {
     for name in ["pietto.toml", "main.pietto", "contract.json"] {
         let mut text = std::fs::read_to_string(format!("{example}/{name}")).expect("example");
         if name == "main.pietto" {
+            // `id` is the key of the rows, which the order of a window needs.
+            text = text.replace(
+                "    label: Text\n",
+                "    label: Text\n    id_key = unique(id)\n",
+            );
             text.push_str(extra);
         }
         std::fs::write(root.join(name), text).expect("since");
@@ -964,7 +972,7 @@ fn premise() -> pietto_execution::py::Value {
     Value::Object(Instance::PostgresDeploymentPremise(Arc::new(
         PostgresDeploymentPremise {
             schemas: Value::Tuple(vec![s("fixture"), s("pg_catalog")]),
-            verify_keys: pietto_execution::py::Value::Bool(false),
+            verify: pietto_execution::py::Value::Str("trust".into()),
         },
     )))
 }
@@ -989,6 +997,7 @@ fn execute_query(
         &s("stable"),
         &Value::None,
         &parameters,
+        &Value::None,
         &super::supported(),
     )
 }
@@ -1082,7 +1091,7 @@ fn test_execute_binds_parameters_by_name_without_any_io() {
                 Arc::new(access.private()),
                 "postgres_rows",
                 vec!["fixture".to_owned(), "pg_catalog".to_owned()],
-                false,
+                pietto_exec::_project::project_execution::Verify::Trust,
                 Arc::new(pietto_exec::_project::project_execution::ExecutionLimits::default()),
                 "stable",
                 None,
@@ -1303,7 +1312,7 @@ fn test_window_parameters_compile_and_bind_their_count_interval() {
             Arc::new(access.private()),
             "postgres_rows",
             vec!["fixture".to_owned(), "pg_catalog".to_owned()],
-            false,
+            pietto_exec::_project::project_execution::Verify::Trust,
             Arc::new(pietto_exec::_project::project_execution::ExecutionLimits::default()),
             "stable",
             None,
@@ -1454,7 +1463,7 @@ fn terminal_owner() -> Real {
         Arc::new(access.private()),
         "postgres_rows",
         vec!["fixture".to_owned(), "pg_catalog".to_owned()],
-        false,
+        pietto_exec::_project::project_execution::Verify::Trust,
         Arc::new(pietto_exec::_project::project_execution::ExecutionLimits::default()),
         "stable",
         None,
@@ -1596,7 +1605,7 @@ fn test_execute_refuses_each_invalid_input_before_any_io() {
         Value::Object(Instance::PostgresDeploymentPremise(Arc::new(
             PostgresDeploymentPremise {
                 schemas: names,
-                verify_keys: pietto_execution::py::Value::Bool(false),
+                verify: pietto_execution::py::Value::Str("trust".into()),
             },
         )))
     };
@@ -1888,6 +1897,7 @@ fn test_execute_refuses_each_invalid_input_before_any_io() {
             &isolation,
             &Value::None,
             &Value::None,
+            &Value::None,
             &super::supported(),
         );
         let (got, got_detail, rejected) = super::refusal(refused);
@@ -2126,6 +2136,7 @@ fn connection_attempt(
         &s("stable"),
         &Value::None,
         &Value::None,
+        &Value::None,
         &super::supported(),
     )
     .unwrap_or_else(|e| panic!("{e:?}"));
@@ -2315,7 +2326,7 @@ fn test_the_connection_carries_the_explicit_profile_only() {
             Some("reader".to_owned()),
             Some("app".to_owned()),
             Some(
-                "-c statement_timeout=10000 -c client_encoding=UTF8 -c search_path=pg_catalog -c extra_float_digits=1 -c DateStyle=ISO,MDY -c timezone=UTC -c standard_conforming_strings=on"
+                "-c statement_timeout=10000 -c client_encoding=UTF8 -c search_path=pg_catalog -c extra_float_digits=1 -c timezone=UTC -c standard_conforming_strings=on"
                     .to_owned()
             ),
             Some("pietto_private_execution".to_owned()),

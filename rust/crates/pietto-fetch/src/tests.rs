@@ -22,6 +22,8 @@ use crate::Resolve;
 use crate::https_tests::{Reply, ca_file, loopback, ok, serve};
 use crate::walk::{AT, LIMITS, Limits};
 
+mod update;
+
 /// A fresh directory under the process's temporary directory (`TMPDIR`).
 fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("pietto-fetch-{}-{name}", std::process::id()));
@@ -130,7 +132,7 @@ fn text(chunks: Vec<Chunk>) -> (String, String) {
         match chunk {
             Chunk::Text(data) => stdout.push_str(&String::from_utf8(data).unwrap()),
             Chunk::Stderr(data) => stderr.push_str(&String::from_utf8(data).unwrap()),
-            Chunk::Bytes(..) => unreachable!("fetch writes text"),
+            Chunk::Bytes(..) | Chunk::Lineage(_) => unreachable!("fetch writes text"),
         }
     }
     (stdout, stderr)
@@ -414,6 +416,85 @@ fn a_root_can_declare_a_and_its_nested_dependency_in_either_order() {
         &[&a, &b],
         "pietto fetch: error: fetch_location: No --from location and no source holds the pinned stream of acme/c@1.0.0.\n",
     );
+}
+
+/// A package that others declare is placed around one inside it that came first, whoever declares
+/// the two, and its modules may lie in a folder on the way to that one: as vendored by hand.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_transitive_package_goes_around_one_that_came_first() {
+    let (_, b) = chain();
+    let inner = |path: &str| dependency("b", &pin(&b.stream), path);
+    let modules = [
+        ("deps/more/u.pietto", ""),
+        ("deps/u.pietto", ""),
+        ("u.pietto", ""),
+    ];
+    let u = package("u", &modules, &inner("deps/more/b"));
+    let outer = |path: &str| dependency("u", &pin(&u.stream), path);
+    let module = [("m.pietto", "")];
+    let (first, last) = (inner("../u/deps/more/b"), outer("../u"));
+    let one = |declared: String| (package("a", &module, &declared), package("c", &module, ""));
+    let cases = [
+        one(format!("{first}{last}")),
+        one(format!("{last}{first}")),
+        (package("a", &module, &first), package("c", &module, &last)),
+    ];
+    let tree = |dir: &Path| -> Vec<_> {
+        let paths = listing(dir).into_iter();
+        paths
+            .map(|path| (fs::read(dir.join(&path)).ok(), path))
+            .collect()
+    };
+    for (a, c) in &cases {
+        let dir = scratch("nested-order");
+        let expected = scratch("nested-order-expected");
+        let entries = dependency("a", &pin(&a.stream), "../vendor/a")
+            + &dependency("c", &pin(&c.stream), "../vendor/c");
+        project(&dir, &entries);
+        project(&expected, &entries);
+        for (path, part) in [("a", a), ("c", c), ("u", &u), ("u/deps/more/b", &b)] {
+            vendor(&expected.join("vendor").join(path), part);
+        }
+        let local = streams(&dir, &[a, c, &u, &b]);
+        let (code, _, stderr) = fetch(&dir, &[&local]);
+        assert_eq!((code, stderr.as_str()), (0, ""));
+        assert_eq!(tree(&dir), tree(&expected));
+        assert_eq!(check_text(&dir), "");
+        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&expected).unwrap();
+    }
+
+    // Not with a module in the inner one's own directory, nor in a directory that only the root
+    // may name.
+    let inside = package("u", &[("deps/b/u.pietto", "")], "");
+    let plain = package("u", &[("u.pietto", "")], "");
+    for (u, place, text) in [
+        (
+            &inside,
+            "u",
+            "Path vendor/u/deps/b changed while fetch wrote it.",
+        ),
+        (
+            &plain,
+            ".u",
+            "Path vendor/.u of acme/u@1.0.0 has a name that fetch does not create: a leading dot.",
+        ),
+    ] {
+        let a = package(
+            "a",
+            &module,
+            &dependency("u", &pin(&u.stream), &format!("../{place}")),
+        );
+        let entries = inner(&format!("../vendor/{place}/deps/b"))
+            + &dependency("a", &pin(&a.stream), "../vendor/a");
+        refused(
+            "nested-order-refused",
+            &entries,
+            &[&a, u, &b],
+            &format!("pietto fetch: error: fetch_destination: {text}\n"),
+        );
+    }
 }
 
 #[test]

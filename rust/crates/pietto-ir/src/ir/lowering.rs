@@ -13,21 +13,28 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use indexmap::IndexMap;
 use pietto_ast::ast_nodes::{
     AnyExpr, Ast, AuthoredWindowFrame, AuthoredWindowFrameExclusion, AuthoredWindowFrameKind,
-    CallExpr, Expr, Id, LiteralValue, NameOrDotted, NodeId, OrderItem, SourceDef, Span, TypeDef,
-    TypeExpr, WindowExpr, WindowFrameBoundKind, WindowFrameUnit, WindowSpec, WindowUseKind,
+    CallExpr, CastExpr, Expr, Id, LiteralValue, NameOrDotted, NodeId, NodeKind, OrderItem,
+    SourceDef, Span, TypeDef, TypeExpr, WindowExpr, WindowFrameBoundKind, WindowFrameUnit,
+    WindowSpec, WindowUseKind,
 };
 use pietto_ast::window_identity::WindowFunctionRole;
 use pietto_semantic::py::{FromClauseOrJoinClauseOrAnyExpr, SourceDefOrTableDefOrQueryDef};
 use pietto_semantic::semantic::aggregates::{
-    GROUP_TEST_AGGREGATE_NAMES, ORDERED_VALUE_AGGREGATE_NAMES, aggregate_composition_leaves,
-    aggregate_reads_let_values, generator_aggregate_result_value_type, ordered_value_result,
-    semantic_aggregate_call_name, semantic_aggregate_result_value_type,
+    GROUP_TEST_AGGREGATE_NAMES, ORDERED_VALUE_AGGREGATE_NAMES, SUM_AGGREGATE_NAME, SumOverNothing,
+    aggregate_composition_leaves, aggregate_reads_let_values,
+    generator_aggregate_result_value_type, ordered_value_result, semantic_aggregate_call_name,
+    semantic_aggregate_result_value_type, sum_over_nothing,
 };
 use pietto_semantic::semantic::analyzer::declared_digits;
 use pietto_semantic::semantic::catalog::is_builtin_function_name;
+use pietto_semantic::semantic::constant_expressions::constant_value;
 use pietto_semantic::semantic::decimal_types::Digits;
-use pietto_semantic::semantic::expressions::{_canonical_value_type, written_digits};
+use pietto_semantic::semantic::expressions::{
+    _canonical_value_type, _reads_only_null, decimal_constant_type,
+};
 use pietto_semantic::semantic::generators::generator_of;
+use pietto_semantic::semantic::grouping_sets::{is_flag, sets_of};
+use pietto_semantic::semantic::inline_functions::_tree_nodes;
 use pietto_semantic::semantic::model::{
     AnyFieldReadInfo, AnyValueSemanticInfo, EffectiveNullability, ResolvedType, RowField,
     RowSchema, SemanticModel, TypeKind, ValueType, ValueTypeKind,
@@ -172,6 +179,35 @@ pub(crate) fn relation_name<'a>(ast: &'a Ast, relation: &SourceDefOrTableDefOrQu
     }
 }
 
+/// A Decimal constant, which is the literal of its value written with the places of its type,
+/// under its sign; None for any other conversion.
+pub(crate) fn decimal_constant(
+    ast: &Ast,
+    expression: Id<CastExpr>,
+    span: &Arc<SourceSpan>,
+    value_type: &Arc<TypeRefIR>,
+) -> Option<ExpressionIR> {
+    decimal_constant_type(ast, expression)?;
+    let places = usize::try_from(value_type.digits.0?.scale).ok()?;
+    let number = constant_value(ast, ast.get(expression).value)?;
+    let (negative, value) = number.at_scale(places)?.written()?;
+    let literal = ExpressionIR::LiteralIR(Arc::new(LiteralIR {
+        value: static_value(&value),
+        span: Arc::clone(span),
+        value_type: Arc::clone(value_type),
+    }));
+    Some(if negative {
+        ExpressionIR::UnaryIR(Arc::new(UnaryIR {
+            operand: literal,
+            operator: "-".to_owned(),
+            span: Arc::clone(span),
+            value_type: Arc::clone(value_type),
+        }))
+    } else {
+        literal
+    })
+}
+
 /// A literal's value in the IR.
 pub(crate) fn static_value(value: &LiteralValue) -> StaticValue {
     match value {
@@ -184,7 +220,7 @@ pub(crate) fn static_value(value: &LiteralValue) -> StaticValue {
                 .expect("an IR int literal fits i128 (PIE-S2364)"),
         ),
         LiteralValue::Float(value) => StaticValue::Float(*value),
-        LiteralValue::Decimal(value) => StaticValue::Decimal(value.clone()),
+        LiteralValue::Decimal(value) => StaticValue::Decimal((**value).clone()),
         LiteralValue::Str(value) => StaticValue::Str(value.clone()),
         LiteralValue::Date(date) => StaticValue::Date(
             i32::from(date.year),
@@ -300,6 +336,54 @@ pub fn lower_type_ref(
     )
 }
 
+/// The value of a `let` name where it is read. The name holds each quotient and average of the
+/// value rounded to its own type, so that a `round` around the name does not take in the exact
+/// fraction (rule R): each is written as the `round` that gives that type, which has the same SQL.
+pub(crate) fn held(value: ExpressionIR) -> ExpressionIR {
+    let value_type = value.value_type();
+    if value_type.canonical_name != "Decimal" || value_type.canonical_kind != TypeKindIR::Builtin {
+        return value;
+    }
+    let fraction = match &value {
+        ExpressionIR::BinaryIR(node) => node.operator == "/",
+        ExpressionIR::AggregateCallIR(call) if call.function == "avg" => true,
+        ExpressionIR::UnaryIR(_) | ExpressionIR::ConditionalIR(_) => false,
+        ExpressionIR::CallIR(call) if call.callee != "round" => false,
+        _ => return value,
+    };
+    let Some(digits) = value_type.digits.0.filter(|_| fraction) else {
+        return value.map_expression_fields(|part| held(part.clone()));
+    };
+    let int = Arc::new(SymbolId {
+        namespace: SymbolNamespace::Type,
+        name: "Int".to_owned(),
+    });
+    let places = ExpressionIR::LiteralIR(Arc::new(LiteralIR {
+        value: StaticValue::Int(digits.scale.into()),
+        span: value.span().clone(),
+        value_type: Arc::new(TypeRefIR {
+            symbol: Some(int.clone()),
+            canonical_symbol: Some(int),
+            declared_name: "Int".to_owned(),
+            canonical_name: "Int".to_owned(),
+            kind: TypeKindIR::Builtin,
+            canonical_kind: TypeKindIR::Builtin,
+            nullability: NullabilityIR::NonNull,
+            digits: Digits::default(),
+        }),
+    }));
+    ExpressionIR::CallIR(Arc::new(CallIR {
+        span: value.span().clone(),
+        value_type: value_type.clone(),
+        callee: "round".to_owned(),
+        callee_symbol: Some(Arc::new(SymbolId {
+            namespace: SymbolNamespace::Callable,
+            name: "round".to_owned(),
+        })),
+        arguments: vec![value, places],
+    }))
+}
+
 /// py: `ir/lowering.py:186`
 pub fn lower_canonical_type_ref(
     ast: &Ast,
@@ -340,20 +424,6 @@ pub fn lower_value_type(
         value_type.nullability,
         value_type.digits,
     )
-}
-
-/// `value_type` of `expression`, with the digits of an `Int` literal that is written there.
-fn lower_expression_type(
-    ast: &Ast,
-    expression: Expr,
-    value_type: &ValueType,
-    semantic_model: &SemanticModel,
-) -> Arc<TypeRefIR> {
-    let mut lowered = lower_value_type(ast, value_type, semantic_model);
-    if let Some(digits) = written_digits(ast, expression) {
-        Arc::make_mut(&mut lowered).digits = Digits(Some(digits));
-    }
-    lowered
 }
 
 /// py: `ir/lowering.py:225`
@@ -497,7 +567,7 @@ fn lower_aggregate_operand(
             .expression_value_types
             .get(&operand)
             .expect("KeyError: an aggregate window operand has a value type");
-        lower_expression_type(ast, operand, semantic, semantic_model)
+        lower_value_type(ast, semantic, semantic_model)
     };
     let span = || lower_span(span_of(ast, operand.raw()));
     match operand {
@@ -671,6 +741,11 @@ pub fn _lower_window_expr(
         return Ok(WindowCallIROrAggregateWindowCallIR::AggregateWindowCallIR(
             checked(
                 AggregateWindowCallIR {
+                    or_zero: or_zero(
+                        &identity.name,
+                        &arguments,
+                        validated_frame.resolved.holds_its_row(ast),
+                    ),
                     span,
                     value_type,
                     function: identity.name.clone(),
@@ -856,6 +931,7 @@ pub fn _lower_window_order_item(
             expression,
             direction: order_direction(node.direction.as_deref())?,
             direction_is_explicit: node.direction.is_some(),
+            nulls_first: node.null_order().is_first(),
             span: lower_span(&node.span),
         },
         WindowOrderItemIR::__post_init__,
@@ -1390,9 +1466,8 @@ pub fn _lower_expr_node(
             .map(|item| rec(*item))
             .collect::<Lowered<Vec<_>>>()
     };
-    let value_type = lower_expression_type(
+    let value_type = lower_value_type(
         ast,
-        expression,
         semantic_model
             .expression_value_types
             .get(&expression)
@@ -1513,7 +1588,7 @@ pub fn _lower_expr_node(
     }
     if let Expr::LiteralExpr(literal) = expression {
         return Ok(ExpressionIR::LiteralIR(Arc::new(LiteralIR {
-            value: static_value(&ast.get(literal).value),
+            value: static_value(&ast.get(literal).value.typed(&value_type.canonical_name)),
             span,
             value_type,
         })));
@@ -1559,7 +1634,7 @@ pub fn _lower_expr_node(
                     value_type,
                 })));
             }
-            return Ok(match lowered {
+            return Ok(held(match lowered {
                 ExpressionIR::LiteralIR(mut literal) => {
                     let literal_type = &mut Arc::make_mut(&mut literal).value_type;
                     Arc::make_mut(literal_type).digits = value_type.digits;
@@ -1571,7 +1646,7 @@ pub fn _lower_expr_node(
                     ExpressionIR::UnaryIR(sign)
                 }
                 lowered => lowered,
-            });
+            }));
         }
         if let Some(reads) = env.join_reads {
             return reads_field_ref(ast, reads, expression, &span, &value_type);
@@ -1621,7 +1696,7 @@ pub fn _lower_expr_node(
         let callee = _callee_name(ast, call_id);
         let generator = generator_of(ast, expression.raw());
         if let Some(generator) = generator
-            && _is_valid_aggregate_projection(ast, call_id, semantic_model, &value_type)
+            && _is_valid_aggregate_projection(ast, call_id, semantic_model, &value_type).is_some()
         {
             // The member row is the input row: its test, after the summed
             // field of a conditional sum, reads the row (`semantic.generators`);
@@ -1645,11 +1720,24 @@ pub fn _lower_expr_node(
                 function,
                 arguments,
                 order_by: Vec::new(),
+                or_zero: false,
                 span,
                 value_type,
             })));
         }
-        if _is_valid_aggregate_projection(ast, call_id, semantic_model, &value_type) {
+        if is_flag(ast, expression) {
+            return Ok(ExpressionIR::AggregateCallIR(Arc::new(AggregateCallIR {
+                function: callee,
+                arguments: rec_list(&call.arguments)?,
+                order_by: Vec::new(),
+                or_zero: false,
+                span,
+                value_type,
+            })));
+        }
+        if let Some(grouped) =
+            _is_valid_aggregate_projection(ast, call_id, semantic_model, &value_type)
+        {
             // The distinct tuples of several fields have their own identity.
             let function = if callee == "count_distinct" && call.arguments.len() > 1 {
                 "count_distinct_tuple".to_owned()
@@ -1677,10 +1765,12 @@ pub fn _lower_expr_node(
                 order_by.push(Arc::new(OrderItemIR {
                     expression: rec(item.expression)?,
                     direction: order_direction(item.direction.as_deref())?,
+                    nulls_first: item.null_order().is_first(),
                     span: lower_span(&item.span),
                 }));
             }
             return Ok(ExpressionIR::AggregateCallIR(Arc::new(AggregateCallIR {
+                or_zero: or_zero(&function, &arguments, grouped),
                 function,
                 arguments,
                 order_by,
@@ -1737,6 +1827,9 @@ pub fn _lower_expr_node(
             }))
         }
         Expr::CastExpr(id) => {
+            if let Some(constant) = decimal_constant(ast, id, &span, &value_type) {
+                return Ok(constant);
+            }
             let node = ast.get(id);
             let value = rec(node.value)?;
             ExpressionIR::CastIR(Arc::new(CastIR {
@@ -1814,7 +1907,14 @@ pub fn _aggregate_argument_let_expansions<'a>(
     // A whole `let:` name of `min` or `max` is inlined too (PL.48 (3)).
     let whole_name = matches!(function_name, "min" | "max")
         && matches!(argument, Expr::NameExpr(id) if let_expansions.contains_key(&ast.get(id).name));
-    if aggregate_reads_let_values(ast, function_name, argument, Some(let_expansions)) || whole_name
+    // The predicate of an `any(...)` reads a name as it does outside the aggregate.
+    let holds_any = || {
+        (_tree_nodes(ast, argument.raw()).into_iter())
+            .any(|node| ast.kind(node) == NodeKind::AnyExpr)
+    };
+    if whole_name
+        || aggregate_reads_let_values(ast, function_name, argument, Some(let_expansions))
+        || holds_any()
     {
         return let_expansions;
     }
@@ -1847,35 +1947,35 @@ pub struct _WindowExpressionLoweringError {
 fn relation_select(
     ast: &Ast,
     relation: pietto_semantic::py::TableDefOrQueryDef,
-) -> (&[Id<pietto_ast::ast_nodes::SelectItem>], bool) {
+) -> (
+    &[Id<pietto_ast::ast_nodes::SelectItem>],
+    Option<Id<pietto_ast::ast_nodes::GroupByClause>>,
+) {
     match relation {
         pietto_semantic::py::TableDefOrQueryDef::TableDef(id) => {
             let node = ast.get(id);
-            (&node.select_items, node.group_by_clause.is_some())
+            (&node.select_items, node.group_by_clause)
         }
         pietto_semantic::py::TableDefOrQueryDef::QueryDef(id) => {
             let node = ast.get(id);
-            (&node.select_items, node.group_by_clause.is_some())
+            (&node.select_items, node.group_by_clause)
         }
     }
 }
 
-/// py: `ir/lowering.py:1455`
+/// py: `ir/lowering.py:1455`. For a valid aggregate, whether each group of its relation has a row.
 pub fn _is_valid_aggregate_projection(
     ast: &Ast,
     expression: Id<CallExpr>,
     semantic_model: &SemanticModel,
     value_type: &TypeRefIR,
-) -> bool {
+) -> Option<bool> {
     let call = Expr::CallExpr(expression);
-    let Some(function_name) = semantic_aggregate_call_name(ast, call) else {
-        return false;
-    };
-    let Some(semantic_value_type) = semantic_model.expression_value_types.get(&call) else {
-        return false;
-    };
+    let function_name = semantic_aggregate_call_name(ast, call)?;
+    let semantic_value_type = semantic_model.expression_value_types.get(&call)?;
     for (relation, schema) in &semantic_model.relation_row_schemas {
-        let (select_items, grouped) = relation_select(ast, *relation);
+        let (select_items, clause) = relation_select(ast, *relation);
+        let grouped = clause.is_some() && sets_of(ast, clause).iter().all(|set| !set.is_empty());
         for item in select_items {
             let item = ast.get(*item);
             let Some(alias) = &item.alias else {
@@ -1896,20 +1996,33 @@ pub fn _is_valid_aggregate_projection(
                 value_type,
                 grouped,
             ) {
-                return false;
+                return None;
             }
             let field = schema.fields.get(alias);
             if item.expression != call {
-                return field.is_some_and(|field| field.resolved_type.kind != TypeKind::Unknown);
+                let valid = field.is_some_and(|field| {
+                    field.resolved_type.kind != TypeKind::Unknown
+                        || _reads_only_null(ast, item.expression, &IndexMap::new())
+                });
+                return valid.then_some(grouped);
             }
-            return field.is_some_and(|field| {
+            let valid = field.is_some_and(|field| {
                 field.resolved_type.kind == semantic_value_type.resolved_type.kind
                     && field.resolved_type.name == semantic_value_type.resolved_type.name
                     && field.nullability == semantic_value_type.nullability
             });
+            return valid.then_some(grouped);
         }
     }
-    false
+    None
+}
+
+/// Whether the SQL of the aggregate `function` over `arguments` gives 0 where there is nothing to add.
+fn or_zero(function: &str, arguments: &[ExpressionIR], has_row: bool) -> bool {
+    let never_none = (arguments.iter())
+        .all(|value| value.value_type().nullability == crate::ir::model::NullabilityIR::NonNull);
+    function == SUM_AGGREGATE_NAME
+        && sum_over_nothing(never_none, has_row) == SumOverNothing::OrZero
 }
 
 /// py: `ir/lowering.py:1500`

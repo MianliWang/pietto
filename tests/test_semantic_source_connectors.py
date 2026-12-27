@@ -232,6 +232,10 @@ def test_malformed_dotted_table_name_reports_pie_s2306_at_argument(
     [
         ("\U0001f600.users", True),
         ("app.users ", True),
+        (r"app.users\t", True),
+        (r"app\n.users", True),
+        (r"app.user\ts", False),
+        ("app.users\xa0", False),
         ("   ", True),
         ("app/users", True),
         ("app.a\\\\b", True),

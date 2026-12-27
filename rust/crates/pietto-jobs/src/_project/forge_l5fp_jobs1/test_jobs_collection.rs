@@ -35,7 +35,7 @@ use crate::_project::project_job_runtime as rt;
 use crate::_project::project_job_store as s;
 use crate::_project::project_job_workspace::{self as w, JobError, JobResult};
 
-/// The `setup` fixture: a v7 store of the small template and a runtime open on it.
+/// The `setup` fixture: a v8 store of the small template and a runtime open on it.
 struct X {
     st: forge::Store,
     runtime: Arc<rt::Runtime>,
@@ -58,7 +58,7 @@ fn setup(tag: &str) -> Option<X> {
         &root.join("workspace"),
         &forge::small().template,
         &[PyValue::Int(1.into())],
-        w::FORMAT_V7,
+        w::FORMAT_V8,
     );
     let runtime = open_runtime(&st);
     Some(X { st, runtime, root })
@@ -90,6 +90,7 @@ fn source() -> Arc<rt::NativeSource> {
                 ca_file: None,
             },
         )),
+        verify: pietto_exec::_project::project_execution::Verify::Trust,
         schemas: vec!["public".to_owned(), "pg_catalog".to_owned()],
         limits: ex::ExecutionLimits {
             batch_rows: 2,
@@ -371,6 +372,47 @@ fn with_fault<T>(name: &'static str, body: impl FnOnce() -> T) -> T {
     result
 }
 
+/// v8 is v7 with the reasons of failed runs. A v7 workspace is neither changed nor given one.
+#[test]
+fn v8_is_v7_with_the_reason_of_a_failed_run() {
+    let root = forge::scratch("p2r-v8");
+    if !forge::qualified(&root) {
+        return;
+    }
+    let (v7, v8) = (schema_names(w::FORMAT_V7), schema_names(w::FORMAT_V8));
+    let added: Vec<&str> = v8.difference(&v7).map(String::as_str).collect();
+    assert_eq!(
+        added,
+        ["attempt_failure", "sqlite_autoindex_attempt_failure_2"]
+    );
+    let rows8 = w::expected_schema(w::FORMAT_V8).expect("v8");
+    assert!((w::expected_schema(w::FORMAT_V7).expect("v7").iter()).all(|row| rows8.contains(row)));
+    for (format, version) in [(w::FORMAT_V7, 7), (w::FORMAT_V8, 8)] {
+        let at = root.join(format);
+        let made = forge::create_workspace(&at, w::DEFAULT_BUDGET, format).expect("created");
+        assert_eq!(w::supports(&made, "attempt-failure"), version == 8);
+        made.close().expect("close");
+        let before = std::fs::read(at.join("workspace.json")).expect("envelope");
+        let opened = forge::open_workspace(at.to_str().expect("UTF-8"), &made.identity)
+            .expect("each opens under its own version");
+        assert_eq!(opened.format, format);
+        let stored: i64 = (opened.r#use().expect("use"))
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .expect("user_version");
+        assert_eq!(stored, version);
+        opened.close().expect("close");
+        assert_eq!(
+            std::fs::read(at.join("workspace.json")).expect("envelope"),
+            before
+        );
+        // An envelope that names the other version does not open the same store.
+        let other = format!("pietto.job-workspace.v{}", 15 - version);
+        let text = String::from_utf8(before).expect("ASCII");
+        std::fs::write(at.join("workspace.json"), text.replace(format, &other)).expect("relabel");
+        assert!(forge::open_workspace(at.to_str().expect("UTF-8"), &made.identity).is_err());
+    }
+}
+
 /// tests/test_jobs_collection.py::test_v7_is_an_explicit_closed_capability_set
 #[test]
 fn test_v7_is_an_explicit_closed_capability_set() {
@@ -425,7 +467,7 @@ fn test_v7_is_an_explicit_closed_capability_set() {
     for bad in [
         replace(",\"concurrent-gc\"", ""),
         replace(",\"bounded-job-runtime\"", ""),
-        replace("job-workspace.v7", "job-workspace.v8"),
+        replace("job-workspace.v7", "job-workspace.v9"),
         replace("job-workspace.v7", "job-workspace.v6"),
     ] {
         raises_store(w::read_envelope(&bad), "WORKSPACE_FORMAT");
@@ -1690,7 +1732,7 @@ fn test_s14_continuation_inputs_and_candidates_are_protected() {
         &root.join("ws"),
         &built.template,
         &built.values,
-        w::FORMAT_V7,
+        w::FORMAT_V8,
     );
     let runtime = open_runtime(&st);
     let collect = || {

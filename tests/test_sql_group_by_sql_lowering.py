@@ -204,7 +204,7 @@ def test_cli_check_succeeds_for_valid_grouped_relation(
             "    group by:\n"
             "        status\n"
             "    select:\n"
-            "        label = lower(status) if True else status\n"
+            "        label = any(o.amount > 1 for o in orders)\n"
             "        total = count()\n",
             ["PIE-S2319"],
         ),
@@ -334,6 +334,7 @@ def test_postgres_group_keys_render_in_ir_source_order_with_qualified_alias(
         "        status\n"
         "        bucket = orders.region\n"
         "        total = count()\n"
+        "    order by status, bucket\n"
         "    limit 10\n",
         "postgres",
     )
@@ -348,6 +349,9 @@ def test_postgres_group_keys_render_in_ir_source_order_with_qualified_alias(
         "GROUP BY\n"
         '    "status",\n'
         '    "orders"."region"\n'
+        "ORDER BY\n"
+        '    "status" ASC,\n'
+        '    "orders"."region" ASC\n'
         "LIMIT 10"
     )
 
@@ -360,8 +364,8 @@ def test_single_file_float_group_by_and_zero_literal_keep_their_bytes(
     connector: str, dialect: str, q: str, tmp_path: Path
 ) -> None:
     """B3: single-file Float GROUP BY is the target's own GROUP BY, which puts
-    -0.0 and 0.0 in one group, on MySQL of a key with one zero; a single-file
-    `-0.0` stays bare SQL text."""
+    -0.0 and 0.0 in one group, on MySQL of a key with one zero, and shows 0.0 for
+    both; a single-file `-0.0` stays bare SQL text."""
     result = _emit(
         tmp_path,
         "shape M:\n    price: Float\n"
@@ -375,9 +379,9 @@ def test_single_file_float_group_by_and_zero_literal_keep_their_bytes(
     grouped, zero = (artifact["sql"] for artifact in result["artifacts"])
     select = f"SELECT {MYSQL_HINT}" if dialect == "mysql" else "SELECT"
     shown, key = (
-        ("ANY_VALUE(`price`)", "`price` + 0e0")
+        ("ANY_VALUE(`price`) + 0", "`price` + 0")
         if dialect == "mysql"
-        else ('"price"', '"price"')
+        else ('"price" + 0', '"price"')
     )
     assert grouped == (
         f"{select}\n"
@@ -387,6 +391,65 @@ def test_single_file_float_group_by_and_zero_literal_keep_their_bytes(
         f"GROUP BY\n    {key}"
     )
     assert zero == f"{select}\n    -0.0 AS {q}z{q}\nFROM {q}m{q}"
+
+
+@pytest.mark.parametrize(
+    ("dialect", "select", "tail"),
+    (
+        (
+            "postgres",
+            'SELECT DISTINCT\n    "price" + 0 AS "price"\nFROM "m"\n',
+            'ORDER BY\n    "price" + 0 ASC',
+        ),
+        (
+            "mysql",
+            f"SELECT {MYSQL_HINT}\n    ANY_VALUE(`price`) + 0 AS `price`\nFROM `m`\n",
+            "GROUP BY\n    `price` + 0\nORDER BY\n    ANY_VALUE(`m`.`price`) ASC",
+        ),
+        (
+            "sqlite",
+            "SELECT DISTINCT\n    `m`.`price` + 0 AS `price`\nFROM `m`\n",
+            "ORDER BY\n    `m`.`price` ASC NULLS LAST",
+        ),
+    ),
+)
+def test_a_single_file_distinct_of_a_float_has_one_zero(
+    dialect: str, select: str, tail: str, tmp_path: Path
+) -> None:
+    """The zero is an integer, so that a DECIMAL or BIGINT column stays exact."""
+    result = _emit(
+        tmp_path,
+        f'shape M:\n    price: Float\nsource m: M = {dialect}.table("m")\n'
+        "query prices:\n    from m\n    select distinct price\n    order by price\n",
+        dialect,
+    )
+    assert result["diagnostics"] == []
+    assert [artifact["sql"] for artifact in result["artifacts"]] == [select + tail]
+
+
+@pytest.mark.parametrize("dialect", ("postgres", "mysql"))
+def test_a_single_file_quantile_of_a_float_has_one_zero(
+    dialect: str, tmp_path: Path
+) -> None:
+    """PERCENTILE_CONT gives the zero of the row that its sort put there."""
+    result = _emit(
+        tmp_path,
+        f'shape M:\n    price: Float\n    qty: Int\nsource m: M = {dialect}.table("m")\n'
+        "query q:\n    from m\n    select:\n        a = median(price)\n"
+        "        b = quantile(price, 0.9)\n        c = -median(price)\n"
+        "        d = median(qty)\n",
+        dialect,
+    )
+    assert result["diagnostics"] == []
+    shown = result["artifacts"][0]["sql"].splitlines()[1:5]
+    if dialect == "postgres":
+        middle = 'PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY "price")'
+        assert shown[0] == f'    {middle} + 0 AS "a",'
+        assert shown[1].endswith('(ORDER BY "price") + 0 AS "b",')
+        assert shown[2] == f'    -({middle} + 0) AS "c",'
+        assert shown[3].endswith(' AS double precision)) AS "d"')
+    else:
+        assert [line.count(" + 0") for line in shown] == [1, 1, 1, 0]
 
 
 _DIALECTS = (
@@ -658,9 +721,20 @@ def test_computed_group_key_emits_with_dependencies_and_distinct_binding_identit
     assert len(keys) == 2
     assert len(select.split(",\n")) == 3
     # A bare constant would be a SELECT position or an error in both clauses.
-    assert order_by == keys[0] + " ASC"
+    key = keys[0]
+    if dialect == "mysql" and value == "lower(region)":
+        # Beside its test for None the key is no whole ORDER BY item. It is grouped by its
+        # bytes, so ANY_VALUE reads it.
+        binary = " COLLATE utf8mb4_0900_bin"
+        read = f"ANY_VALUE({key.strip().removesuffix(binary)})"
+        key = f"    ({read}) IS NULL, {read}{binary}"
+    elif dialect == "mysql" and value == '"all"':
+        assert key == "    COALESCE('all', 'all') COLLATE utf8mb4_0900_bin"
+        key = "    ANY_VALUE('all') COLLATE utf8mb4_0900_bin"
+    assert order_by == key + " ASC"
+    constant = value in {"1", "-1", "amount in ()"}
     assert order_by.startswith("    COALESCE(") == (
-        value in {"1", "-1", '"all"', "amount in ()"}
+        constant or value == '"all"' and dialect != "mysql"
     )
 
 
@@ -678,6 +752,29 @@ def test_computed_key_can_depend_on_multiple_earlier_lets(tmp_path: Path) -> Non
     assert artifact["kind"] == "relation"
     sql = artifact["sql"]
     assert "GROUP BY" in sql and "COUNT(*)" in sql
+
+
+@pytest.mark.parametrize("operator", ["and", "or"])
+def test_postgres_keeps_a_key_whole_at_the_head_of_a_longer_test(
+    operator: str, tmp_path: Path
+) -> None:
+    """PostgreSQL reads `(a AND b) AND c` as one AND of three, in which it finds no key
+    `a AND b` (error 42803)."""
+    result = _emit(
+        tmp_path,
+        COMPUTED_KEY_SOURCE_PREFIX + "query grouped_orders:\n    from orders\n"
+        f"    let both = amount > 1 {operator} tax > 1\n    group by both\n"
+        f"    select:\n        both\n        first = both {operator} count() > 1\n"
+        f"        last = count() > 1 {operator} both\n",
+        "postgres",
+    )
+    assert (result["ok"], result["diagnostics"]) == (True, [])
+    sql = result["artifacts"][0]["sql"]
+    join = operator.upper()
+    key = f'("amount" > 1) {join} ("tax" > 1)'
+    assert f'(({key}) = TRUE) {join} (COUNT(*) > 1) AS "first"' in sql
+    assert f'(COUNT(*) > 1) {join} ({key}) AS "last"' in sql
+    assert sql.endswith(f"GROUP BY\n    {key}")
 
 
 @pytest.mark.parametrize("dialect", ["postgres", "mysql"])
@@ -698,6 +795,22 @@ def test_constant_group_key_orders_by_its_value_after_qualify(
     assert (result["ok"], result["diagnostics"]) == (True, [])
     sql = result["artifacts"][0]["sql"]
     assert sql.endswith("\nORDER BY\n    COALESCE(2, 2) DESC")
+
+
+@pytest.mark.parametrize("dialect", ["postgres", "mysql"])
+def test_a_none_under_a_test_of_an_aggregate_stands_in_the_sql(
+    dialect: str, tmp_path: Path
+) -> None:
+    result = _emit(
+        tmp_path,
+        COMPUTED_KEY_SOURCE_PREFIX.replace("postgres.table", dialect + ".table")
+        + "query grouped_orders:\n    from orders\n    group by status\n"
+        "    select status, v = None if count() > 1 else None\n",
+        dialect,
+    )
+    assert (result["ok"], result["diagnostics"]) == (True, [])
+    sql = result["artifacts"][0]["sql"]
+    assert "CASE WHEN (COUNT(*) > 1) THEN NULL ELSE NULL END AS " in sql
 
 
 def _mysql_grouped(tmp_path: Path, body: str) -> str:
@@ -744,9 +857,11 @@ ANY_KEY = (
         pytest.param(
             "    let k = lower(region)\n    group by k\n"
             '    select region = concat(k, "!"), n = count()\n    order by region\n',
-            f"SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ CONCAT(MIN(ANY_VALUE({mysql_lower('`region`')})), '!') AS `region`, COUNT(*) AS `n` "
-            f"FROM `orders` GROUP BY {mysql_lower('`region`')} "
-            f"ORDER BY CONCAT(MIN(ANY_VALUE({mysql_lower('`orders`.`region`')})), '!') ASC",
+            f"SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ CONCAT(ANY_VALUE({mysql_lower('`region`')}), '!') AS `region`, COUNT(*) AS `n` "
+            f"FROM `orders` GROUP BY {mysql_lower('`region`')} COLLATE utf8mb4_0900_bin "
+            f"ORDER BY (CONCAT(ANY_VALUE({mysql_lower('`orders`.`region`')}), '!')) IS NULL, "
+            f"CONCAT(ANY_VALUE({mysql_lower('`orders`.`region`')}), '!') "
+            "COLLATE utf8mb4_0900_bin ASC",
             id="a Text key, in an output with the name of its field",
         ),
         pytest.param(
@@ -774,7 +889,7 @@ ANY_KEY = (
         pytest.param(
             "    let k = None + amount\n    group by k\n"
             "    select half = k * 0.5, n = count()\n",
-            "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ CAST(MIN(CAST(NULL AS SIGNED) + `amount`) AS DOUBLE) * 0.5 AS `half`, "
+            "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ CAST(MIN(CAST(NULL AS SIGNED) + `amount`) * 0.5 AS DECIMAL(20, 1)) AS `half`, "
             "COUNT(*) AS `n` FROM `orders` GROUP BY CAST(NULL AS SIGNED) + `amount`",
             id="a key that is always None, with its number type",
         ),
@@ -785,6 +900,19 @@ ANY_KEY = (
             "FROM `orders` GROUP BY `amount` - 2, `amount`, COALESCE(1, 1) "
             "HAVING ((`amount` - 2) * 2) > 0",
             id="a key over another key and a constant, known to MySQL",
+        ),
+        pytest.param(
+            # The GROUP BY writes a Float or Text key as another value, which MySQL
+            # knows in neither its own key nor a key over it.
+            "    let k = Float(amount)\n    let size = len(status)\n"
+            "    group by amount, status, k, size\n"
+            "    select v = k + 1.0, s = size + 1, n = count()\n    having v > 0.0\n",
+            "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ (ANY_VALUE(CAST(`amount` AS DOUBLE)) + 0) + 1.0e0 AS `v`, "
+            "MIN(CHAR_LENGTH(`status`)) + 1 AS `s`, COUNT(*) AS `n` FROM `orders` "
+            "GROUP BY `amount`, `status` COLLATE utf8mb4_0900_bin, "
+            "CAST(`amount` AS DOUBLE) + 0, CHAR_LENGTH(`status`) "
+            "HAVING (MIN(CAST(`amount` AS DOUBLE)) + 1.0e0) > 0.0e0",
+            id="a Float key over an Int key and an Int key over a Text key",
         ),
         pytest.param(
             "    let k = amount - 2\n    group by k\n    select twice = k * 2, n = count()\n"
@@ -803,6 +931,129 @@ def test_mysql_reads_each_form_of_computed_group_key(
     assert _mysql_grouped(tmp_path, body) == expected
 
 
+def test_mysql_groups_by_a_float_column_of_a_relation_as_it_is_computed(
+    tmp_path: Path,
+) -> None:
+    """`amount * 0.5` is a DECIMAL to MySQL, which has one zero, so the key is the column
+    itself; `Float(amount)` is a DOUBLE."""
+    result = _emit(
+        tmp_path,
+        COMPUTED_KEY_SOURCE_PREFIX.replace("postgres.table", "mysql.table")
+        + "table low:\n    from orders\n"
+        "    select half = amount * 0.5, whole = Float(amount)\n"
+        "query grouped_low:\n    from low\n    group by half, whole\n"
+        "    select half, whole, n = count()\n",
+        "mysql",
+    )
+    assert (result["ok"], result["diagnostics"]) == (True, [])
+    sql = " ".join(result["artifacts"][-1]["sql"].split())
+    assert sql.endswith(
+        "`half` AS `half`, ANY_VALUE(`whole`) + 0 AS `whole`, COUNT(*) AS `n` "
+        "FROM `low` GROUP BY `half`, `whole` + 0"
+    )
+
+
+@pytest.mark.parametrize(
+    ("body", "column", "key"),
+    [
+        (
+            "    group by status\n    select status, k = min(half)\n",
+            "MIN(`half`) AS `k`",
+            "`k`",
+        ),
+        (
+            "    group by status\n    select status, k = max(whole)\n",
+            "MAX(`whole`) + 0 AS `k`",
+            "`k` + 0",
+        ),
+        (
+            "    group by status\n    select status, k = min(half) * 2.0\n",
+            "CAST(MIN(`half`) * 2.0 AS DECIMAL(22, 2)) AS `k`",
+            "`k`",
+        ),
+        (
+            "    group by status\n    select status, k = pvariance(whole)\n",
+            "VAR_POP(`whole`) AS `k`",
+            "`k` + 0",
+        ),
+        (
+            "    select:\n        status\n        k = max(half) window(partition by amount)\n",
+            "MAX(`half`) OVER (PARTITION BY `amount`) AS `k`",
+            "`k`",
+        ),
+        (
+            "    select:\n        status\n        k = min(whole) window(partition by amount)\n",
+            "MIN(`whole`) OVER (PARTITION BY `amount`) + 0 AS `k`",
+            "`k` + 0",
+        ),
+        (
+            "    select:\n        status\n        k = lag(half, 1, 0.5) window(order by id)\n",
+            "CAST(LAG(`half`, 1, 0.5) OVER (ORDER BY `id` ASC) AS DECIMAL(20, 1)) AS `k`",
+            "`k`",
+        ),
+        (
+            "    select:\n        status\n        k = lag(whole, 1, 0.5) window(order by id)\n",
+            "LAG(`whole`, 1, 0.5e0) OVER (ORDER BY `id` ASC) AS `k`",
+            "`k` + 0",
+        ),
+        (
+            "    select status, k = coalesce(whole + None, whole)\n",
+            "COALESCE((`whole` + CAST(NULL AS DOUBLE)), `whole`) AS `k`",
+            "`k` + 0",
+        ),
+        (
+            "    select status, k = whole if amount > 1 else amount + None\n",
+            "CASE WHEN (`amount` > 1) THEN `whole` "
+            "ELSE CAST((`amount` + CAST(NULL AS SIGNED)) AS DOUBLE) END AS `k`",
+            "`k` + 0",
+        ),
+        (
+            "    select status, k = half if amount > 1 else amount + None\n",
+            "CAST(CASE WHEN (`amount` > 1) THEN `half` "
+            "ELSE (`amount` + CAST(NULL AS SIGNED)) END AS DECIMAL(20, 1)) AS `k`",
+            "`k`",
+        ),
+    ],
+    ids=[
+        "min",
+        "max of a DOUBLE",
+        "a calculation on a min",
+        "spread",
+        "max window",
+        "min window of a DOUBLE",
+        "lag",
+        "lag of a DOUBLE",
+        "arithmetic on None",
+        "an Int NULL beside a Float",
+        "an Int NULL beside a Decimal",
+    ],
+)
+def test_mysql_keys_a_column_of_a_relation_by_its_type(
+    tmp_path: Path, body: str, column: str, key: str
+) -> None:
+    """A Decimal has one zero. A Float is a DOUBLE, whose -0.0 and 0.0 were two groups beside
+    a VARCHAR(1000) key."""
+    result = _emit(
+        tmp_path,
+        COMPUTED_KEY_SOURCE_PREFIX.replace("postgres.table", "mysql.table").replace(
+            "    active: Bool\n", "    active: Bool\n    by_id = unique(id)\n"
+        )
+        + "table low:\n    from orders\n    select:\n        id\n        amount\n        status\n"
+        "        half = amount * 0.5\n        whole = Float(amount)\n"
+        f"table ends:\n    from low\n{body}"
+        "query keyed:\n    from ends\n    group by k\n"
+        "    select n = count_distinct(k, status)\n",
+        "mysql",
+    )
+    assert (result["ok"], result["diagnostics"]) == (True, [])
+    sql = " ".join(result["artifacts"][-1]["sql"].split())
+    assert f"{column} FROM `low`" in sql
+    assert sql.endswith(
+        f" COUNT(DISTINCT {key}, `status` COLLATE utf8mb4_0900_bin) AS `n` "
+        f"FROM `ends` GROUP BY {key}"
+    )
+
+
 @pytest.mark.parametrize(
     ("test", "expected"),
     [
@@ -816,8 +1067,9 @@ def test_mysql_reads_each_form_of_computed_group_key(
         ),
         (
             "orders.status not in (o.status, 'x')",
-            "COALESCE(`orders`.`status`, `orders`.`status`) NOT IN "
-            "(`_pietto_value_1`.`status`, 'x')",
+            "COALESCE(`orders`.`status`, `orders`.`status`) COLLATE utf8mb4_0900_bin NOT IN "
+            "(`_pietto_value_1`.`status` COLLATE utf8mb4_0900_bin, "
+            "'x' COLLATE utf8mb4_0900_bin)",
         ),
         # MySQL reads one option as `=`, may look its own row up and reads no column in the last.
         ("orders.amount in (1,)", "`orders`.`amount` IN (1)"),
@@ -850,7 +1102,10 @@ def test_mysql_reads_no_column_of_the_grouped_row_by_an_in_list_within_an_any_ke
 @pytest.mark.parametrize(
     ("group", "value"),
     [
-        (" GROUP BY `status`", "COALESCE(`orders`.`amount`, `orders`.`amount`)"),
+        (
+            " GROUP BY `status` COLLATE utf8mb4_0900_bin",
+            "COALESCE(`orders`.`amount`, `orders`.`amount`)",
+        ),
         # MySQL needs no temporary table for the one group of all rows.
         ("", "`orders`.`amount`"),
     ],
@@ -884,3 +1139,6 @@ def test_mysql_keeps_an_in_list_of_the_row_outside_within_an_any_of_a_where(
             "WHERE EXISTS (SELECT 1 FROM `orders` AS `_pietto_value_1` WHERE "
             "(`orders`.`amount` IN (1, 2)) AND (`_pietto_value_1`.`id` > `orders`.`tax`))"
         ) in sql
+
+
+# Forged-input tests: ported to Rust by the forge-port lanes (owner 2026-12-07), kept until then.

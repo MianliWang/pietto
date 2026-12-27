@@ -55,9 +55,8 @@ def test_a_date_or_timestamp_read_is_typed_as_declared() -> None:
             "10 or -10, from -9223372036854775808 to 9223372036854775807",
         ),
         (
-            ("lo", "2"),
-            "--set lo: constant lo has type Float; write a number with a decimal point "
-            "such as 1.5 or -1.5",
+            ("lo", "x"),
+            "--set lo: constant lo has type Float; write a number such as 1.5, -1.5 or 2",
         ),
         (
             ("cutoff", "2024-02-30"),
@@ -159,18 +158,18 @@ def _set(setting: tuple[str, str]) -> tuple[int, list[str]]:
 
 
 TYPE_ERROR = (
-    "A constant is `Bool`, `Int`, `Float`, `Text`, `Date` or `Timestamp`, "
-    "without `| None`."
+    "A constant is `Bool`, `Int`, `Float`, `Decimal`, `Text`, `Date` or "
+    "`Timestamp`, without `| None`."
 )
 
 
 def test_declarations_that_are_not_one_literal_of_a_constant_type() -> None:
     source = (
-        "a: Decimal = 1\n\n"
+        "a: UUID = 1\n\n"
         "b: Int | None = 1\n\n"
         'c: Date = date("2024-01-01")\n\n'
         "d: Float = Float(1)\n\n"
-        "e: Float = 1\n\n"
+        "e: Float = True\n\n"
         "f: Bool = None\n\n"
         "g: Int = 1 + 2\n\n"
         'h: Text = "x"\n\n'
@@ -192,15 +191,15 @@ def test_declarations_that_are_not_one_literal_of_a_constant_type() -> None:
             "PIE-S2391",
             7,
             12,
-            "Constant `d` takes one `Float` literal: a number with a decimal point "
-            "such as `1.5` or `-1.5`.",
+            "Constant `d` takes one `Float` literal: a number such as "
+            "`1.5`, `-1.5` or `2`.",
         ),
         (
             "PIE-S2391",
             9,
             12,
-            "Constant `e` takes one `Float` literal: a number with a decimal point "
-            "such as `1.5` or `-1.5`.",
+            "Constant `e` takes one `Float` literal: a number such as "
+            "`1.5`, `-1.5` or `2`.",
         ),
         (
             "PIE-S2391",
@@ -282,8 +281,8 @@ def test_a_constant_is_no_builtin_call_name_and_no_source_connector_argument() -
 
 def test_a_constant_value_is_never_now_and_never_named_like_a_new_builtin() -> None:
     """`now()` as a constant's value is the generic `now()` refusal, reported
-    before the constant rules; `median`, `quantile` and `now` are built-in
-    names that no constant takes."""
+    before the constant rules; `median`, `quantile`, `now` and `days` are
+    built-in names that no constant takes."""
 
     assert _errors(
         "t: Timestamp = now()\n\nquery q:\n    from events\n    select:\n        id\n"
@@ -299,10 +298,74 @@ def test_a_constant_value_is_never_now_and_never_named_like_a_new_builtin() -> N
         "has the name of a built-in function; give the constant a name of its own."
     )
     assert _errors(
-        "median: Int = 1\n\nquantile: Int = 2\n\nnow: Int = 3\n\n"
+        "median: Int = 1\n\nquantile: Int = 2\n\nnow: Int = 3\n\ndays: Int = 30\n\n"
         "query q:\n    from events\n    select:\n        id\n"
     ) == [
         ("PIE-S2391", 1, 1, f"Constant `median` {builtin}"),
         ("PIE-S2391", 3, 1, f"Constant `quantile` {builtin}"),
         ("PIE-S2391", 5, 1, f"Constant `now` {builtin}"),
+        ("PIE-S2391", 7, 1, f"Constant `days` {builtin}"),
     ]
+
+
+PRICED = (
+    "shape Item:\n    id: Int\n    price: Decimal(12, 2)\n    f: Float\n\n"
+    'source items: Item = postgres.table("items")\n\n'
+)
+
+
+def _value(constant: str, expression: str, *settings: str) -> str:
+    flags = [word for item in settings for word in ("--set", item)]
+    query = f"query q:\n    from items\n    select x = {expression}\n"
+    (text,) = sql(PRICED + constant + "\n\n" + query, "postgres", *flags).values()
+    return text
+
+
+def test_a_decimal_constant_is_its_exact_digits_in_its_declared_type() -> None:
+    expected = 'CAST("price" * 0.0001 AS pg_catalog.numeric({}, {})) AS "x"'
+    # The declared type, or the type of the digits, gives the digits of the product.
+    declared = _value("rate: Decimal(5, 4) = 0.0001", "price * rate")
+    assert expected.format(17, 6) in declared
+    assert expected.format(16, 6) in _value("rate: Decimal = 0.0001", "price * rate")
+    assert expected.format(16, 6) in _value(
+        'rate: Decimal = Decimal("0.0001")', "price * rate"
+    )
+    changed = _value("rate: Decimal(5, 4) = 0.5", "price * rate", "rate=0.0001")
+    assert changed == declared
+
+
+@pytest.mark.parametrize("digits", ["66, 0", "5, 6", "0, 0"])
+def test_a_decimal_constant_with_other_digits_names_their_limits(digits: str) -> None:
+    (error,) = check(PRICED + f"rate: Decimal({digits}) = 1\n")
+
+    assert (error.code, error.message) == (
+        "PIE-S2391",
+        "A constant's `Decimal(p, s)` has a p from 1 to 65 and an s from 0 to p.",
+    )
+
+
+@pytest.mark.parametrize(
+    ("declared", "way"),
+    [
+        (
+            "Decimal(5, 4) = 0.00015",
+            "needs 5 decimal places; declare Decimal(6, 5)",
+        ),
+        ("Decimal(5, 4) = 12.5", "needs 2 integer digits; declare Decimal(6, 4)"),
+    ],
+)
+def test_a_decimal_constant_that_does_not_fit_names_the_type_that_does(
+    declared: str, way: str
+) -> None:
+    (error,) = check(PRICED + f"rate: {declared}\n")
+
+    assert error.code == "PIE-S2391" and way in error.message
+
+
+def test_a_float_constant_takes_an_int_literal_and_keeps_its_sign_of_zero() -> None:
+    written = _value("rate: Float = 1.0", "f * rate")
+    assert _value("rate: Float = 1", "f * rate") == written
+    assert _value("rate: Float = 2.5", "f * rate", "rate=1") == written
+    negative = _value("rate: Float = -0.0", "f * rate")
+    assert _value("rate: Float = -0", "f * rate") == negative != written
+    assert _value("rate: Float = 2.5", "f * rate", "rate=-0") == negative

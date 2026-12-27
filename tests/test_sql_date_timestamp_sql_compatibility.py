@@ -190,8 +190,8 @@ def test_date_timestamp_generic_comparison_posture_is_locked(tmp_path: Path) -> 
     )
 
     assert _columns(tmp_path, source) == {
-        "same_date": ("builtin", "Bool", "unknown"),
-        "before_created": ("builtin", "Bool", "unknown"),
+        "same_date": ("builtin", "Bool", "nullable"),
+        "before_created": ("builtin", "Bool", "non_null"),
     }
     sql = _emit(tmp_path, source, "postgres")
     assert '    "event_date" = "event_date" AS "same_date",\n' in sql
@@ -203,8 +203,8 @@ def test_date_timestamp_generic_comparison_posture_is_locked(tmp_path: Path) -> 
     [
         ("value = event_date + 1", "PIE-S2105"),
         ("value = created_at + 1", "PIE-S2105"),
-        ("value = event_date - event_date", "PIE-S2105"),
-        ("value = created_at - created_at", "PIE-S2105"),
+        ("value = event_date + event_date", "PIE-S2105"),
+        ("value = created_at + created_at", "PIE-S2105"),
         ('value = Date("2024-01-01")', "PIE-S2103"),
         ('value = Timestamp("2024-01-01T00:00:00")', "PIE-S2103"),
     ],
@@ -218,6 +218,12 @@ def test_temporal_arithmetic_literals_and_functions_fail_closed(
     assert _error_codes(tmp_path, _projected_source("postgres.table", projection)) == [
         expected_code
     ]
+
+
+TYPE_HINTS = {
+    "DateTime": "; did you mean `Timestamp`?",
+    "Interval": "; did you mean `Duration`?",
+}
 
 
 @pytest.mark.parametrize("type_name", ["DateTime", "Time", "Interval"])
@@ -235,7 +241,7 @@ def test_temporal_type_names_remain_unsupported(type_name: str, tmp_path: Path) 
 
     assert run.code == 1
     assert [(item["code"], item["message"]) for item in run.json["diagnostics"]] == [
-        ("PIE-S2002", f"Unknown type: {type_name}")
+        ("PIE-S2002", f"Unknown type: {type_name}{TYPE_HINTS.get(type_name, '')}")
     ]
 
 

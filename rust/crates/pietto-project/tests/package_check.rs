@@ -1089,7 +1089,16 @@ fn an_editor_check_of_a_package_root_leaves_out_a_failed_module_and_its_importer
     let config = "schema_version = 2\n\n[sources]\ninclude = [\"*.pietto\"]\n";
     std::fs::write(twin.join("pietto.toml"), config).unwrap();
     let staged = editor(&tree_root, &[]);
-    assert_eq!(staged, editor(&twin, &[]));
+    let mut bare = staged.as_ref().clone();
+    for facts in bare.facts.values_mut() {
+        // Only a source field's identity names the package.
+        let facts = Arc::make_mut(facts);
+        let fields = facts.fields.iter_mut().flat_map(|item| &mut item.fields);
+        for field in fields.chain(facts.readers.iter_mut().map(|item| &mut item.field)) {
+            assert!(Arc::make_mut(field).place.package.take().is_some());
+        }
+    }
+    assert_eq!(bare, *editor(&twin, &[]));
     let codes: BTreeSet<(&str, &str)> = (staged.report.diagnostics.iter())
         .map(|d| (at(&d.location.path), d.code.as_str()))
         .collect();

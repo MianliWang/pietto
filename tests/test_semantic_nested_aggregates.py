@@ -51,10 +51,10 @@ def test_nested_aggregates_remain_rejected_with_existing_diagnostic(
 @pytest.mark.parametrize(
     "projection",
     [
-        "value = sum(amount) if True else 1",
-        "value = count(amount) if True else 1",
-        "value = count_distinct(customer_id) if True else 1",
-        "value = min(amount) if True else 1",
+        "value = sum(amount) if any(o.amount > 0 for o in orders) else 1",
+        "value = count(amount) if any(o.amount > 0 for o in orders) else 1",
+        "value = count_distinct(customer_id) if any(o.amount > 0 for o in orders) else 1",
+        "value = min(amount) if any(o.amount > 0 for o in orders) else 1",
     ],
 )
 def test_non_scalar_aggregate_projection_composition_remains_rejected(

@@ -12,7 +12,7 @@
 )] // Python names kept (RS-6)
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use pietto_ast::ast_nodes::{Ast, BlockRelationDef, CaptureClause, Definition, Id};
 use pietto_diag::errors::Diagnostic;
@@ -39,6 +39,7 @@ use crate::_project::project_joined_row_semantics::{
     ProjectJoinedRowSemanticsResult, build_project_joined_row_semantics,
 };
 use crate::_project::project_multifact::_same_arcs;
+use crate::_project::project_once::ProjectReads;
 use crate::_project::project_phase62_verification::ProjectPhase62VerificationResult;
 use crate::_project::project_query_block::{
     ProjectQueryBlockConstructionResult, build_project_query_block_from_join_region,
@@ -1122,6 +1123,8 @@ pub struct ProjectCompletion {
     pub schedule: Vec<Occurrence>,
     pub entries: Vec<ProjectEffectiveOutputEntry>,
     pub topology: Arc<ProjectCompletionTopology>,
+    /// What the project's aggregates have asked of its relations.
+    pub reads: Arc<Mutex<ProjectReads>>,
 }
 impl PartialEq for ProjectCompletion {
     /// Python identity (`eq=False` or a plain class).
@@ -1136,6 +1139,10 @@ impl std::hash::Hash for ProjectCompletion {
     }
 }
 impl ProjectCompletion {
+    /// What the project's aggregates have asked of its relations.
+    pub fn reads(&self) -> MutexGuard<'_, ProjectReads> {
+        self.reads.lock().unwrap_or_else(PoisonError::into_inner)
+    }
     /// py: line 891
     ///
     /// Expression-to-block edges; scheduled with, never inside, dependencies.
@@ -1825,6 +1832,7 @@ pub fn build_project_completion(
         schedule,
         entries,
         topology,
+        reads: Arc::default(),
     };
     completion.__post_init__(ast);
     Ok(Arc::new(completion))

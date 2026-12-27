@@ -150,10 +150,18 @@ switches that every MySQL query pins
 ([MySQL's optimizer switches](../language.md#mysqls-optimizer-switches)),
 is not a rewrite.
 A compile-time optimizer's
-rewrite comes only behind an option that a caller enables explicitly: no
-release through `0.2.6` has such an option, and `0.2.7` adds
-[`--rewrite-rules`](../language.md#rewrite-rules), off by default, whose
-rule sets apply to PostgreSQL project emission only.
+rewrite keeps the rows, their types and names and every refusal, and
+[`--rewrite-rules off`](../language.md#rewrite-rules) gives the authored form.
+Since the release after `0.2.8` its rule set `v2` is the default on PostgreSQL
+and MySQL, in single files, projects and `compile_query`: it
+[computes only what the result needs](../language.md#computes-only-what-the-result-needs), and
+on MySQL it
+[reads a relation once beside its own total](../language.md#one-read-of-a-relation-beside-its-own-total).
+So the SQL text of a statement may change with a release where one of these
+rules applies. A part that no result needs may stay uncomputed also where it would
+fail, and a declared key or a check may choose between two forms that are both
+right, never change a result. Every other rewrite, such as those of `v1`, comes
+only by name. Through `0.2.8` no rewrite was a default.
 
 ## Correctness and fail-open repairs
 
@@ -212,7 +220,7 @@ have these classes:
 | Class | Rule | Identifiers |
 | --- | --- | --- |
 | P, public | Frozen with its contract; it changes only as [compatible changes](#compatible-changes) allow. | `pietto.emission-contract.v1`, `pietto.sql-emission.v1`, `pietto.sql-emission.v2`, `pietto.sql-emission.batch.v1`, `pietto.project-relation-columns.v1`; `pietto.project-explain.v1` until `0.2.5`, which retired it (no command writes it) |
-| B, bound | Bound to the installed code and never misread: an artifact is refused when its format version differs or, for bundles and saved jobs, when the code that made it differs, as [bundles and saved jobs](#bundles-and-saved-jobs) states with its restart condition; a record embedded in a bundle or saved job is checked through the bundle or job that carries it; its version number may change. | `pietto.binding-vector.v2`, `pietto.compiled-build.v2`, `pietto.compiled-execution.v3`, `pietto.compiled-execution.content.v1`, `pietto.compiled-result-contract.v1`, `pietto.compiled-result-contract.v2`, `pietto.compiled-semantic-code.v1`, `pietto.coordinate-atoms.v1`, `pietto.extraction-spec.v1`, `pietto.job-workspace.v1` to `pietto.job-workspace.v7`, `pietto.publication.v1`, `pietto.reference-sink.v1`, `pietto.result-chunk.v1`, `pietto.result-contract.v1`, `pietto.result-contract.v2`, `pietto.scalar-meaning.v1`, `pietto.sink-layout.v1`, `pietto.sink-retention.v1` |
+| B, bound | Bound to the installed code and never misread: an artifact is refused when its format version differs or, for bundles and saved jobs, when the code that made it differs, as [bundles and saved jobs](#bundles-and-saved-jobs) states with its restart condition; a record embedded in a bundle or saved job is checked through the bundle or job that carries it; its version number may change. | `pietto.binding-vector.v2`, `pietto.compiled-build.v2`, `pietto.compiled-execution.v3`, `pietto.compiled-execution.content.v1`, `pietto.compiled-result-contract.v1`, `pietto.compiled-result-contract.v2`, `pietto.compiled-semantic-code.v1`, `pietto.coordinate-atoms.v1`, `pietto.extraction-spec.v1`, `pietto.job-workspace.v1` to `pietto.job-workspace.v8`, `pietto.publication.v1`, `pietto.reference-sink.v1`, `pietto.result-chunk.v1`, `pietto.result-contract.v1`, `pietto.result-contract.v2`, `pietto.scalar-meaning.v1`, `pietto.sink-layout.v1`, `pietto.sink-retention.v1` |
 | I, internal | Any `0.2.x` release may change it. `pietto.sql-emission-observation.v1` is a conformance aid, not a contract; `pietto.package-inspection.v1`, one too, retired in `0.2.5`. | `pietto.capability-inspection.v1`, `pietto.capability-profile.v1`, `pietto.extension-catalog.v1`, `pietto.extension-catalog-differential.v1`, `pietto.extension-catalog-inspection.v1`, `pietto.module-inspection.v1`, `pietto.package-inspection.v1`, `pietto.phase62-inspection.v1`, `pietto.phase63-query-block-ir-inspection.v1`, `pietto.phase64-flat-relational-ir-inspection.v1`, `pietto.phase65-sql-plan-observation.v1`, `pietto.project-ir-inspection.v1`, `pietto.sql-emission-observation.v1`, `pietto.target-conformance-receipt.v1` to `pietto.target-conformance-receipt.v3`, `pietto.validation-resource-pressure.v1` |
 
 An identifier that only the repository's tests, scripts or CI name gets no
@@ -247,7 +255,10 @@ the [explicit target
 conformance](../development.md#explicit-target-conformance), and for
 each execution route of its family the execution probes, those of TLS
 among them, the live row cases and the joint acceptance ([native
-validation](../development.md#native-validation)). Another receipt of
+validation](../development.md#native-validation)). The [table of server
+faults](../development.md#faults-of-the-servers) then says for each fault
+whether that release has it, and a repair that it no longer needs is
+deleted. Another receipt of
 the [support matrix](support-matrix-v1.md#receipts) names the release
 that it ran on until it runs again. An emission contract that names the
 old release is then BLOCKED with `PIE-B1003` `target_release_mismatch`,
@@ -267,17 +278,23 @@ page names it kept alpha. A surface kept alpha carries its change clause on
 its own page: [editor support](../editor-lsp.md), partial project analysis
 in [LSP diagnostics v1](lsp-diagnostics-v1.md#stability) with the
 [editor-only messages](diagnostics.md#editor-only-messages),
-[LSP editor facts v1](lsp-editor-facts-v1.md#stability), the
+[LSP editor facts v1](lsp-editor-facts-v1.md#stability) with its
+[contract help](lsp-editor-facts-v1.md#contract-help), the
 [DuckDB Arrow route](duckdb-arrow-route-v1.md#status),
 [SQLite project mode](sqlite-project-v1.md#status), the
 [execution reference](../execution.md),
 [`pietto fetch`](../project-package.md#fetching-dependencies) with the package
-stream format and the manifest's `source` key, the
+stream format and the manifest's `source` key,
+[`pietto package`](../project-package.md#re-pinning-edited-packages), the
 [dbt export](dbt-export-v1.md#status), [Cube export](cube-export-v1.md#status), the
 [`pietto contract` commands and their documents](contract-snapshot-v1.md#status), the
+[`pietto import` commands and their documents](../import.md), the
 [vocabulary file](../editor-lsp.md#the-vocabulary-file-alpha), the
 [rewrite rules option](../language.md#rewrite-rules) or
-[column lineage](lineage-v1.md#status) with `pietto.compiler.lineage`. A change outside its
+[column lineage](lineage-v1.md#status) with `pietto.compiler.lineage`,
+[`model` blocks](../language.md#models-paths-and-measures), the
+[semantic catalog](semantic-catalog-v1.md#status) of `pietto describe`, or
+[requests](request-v1.md#status) with `pietto.compiler.compile_request`. A change outside its
 clause is breaking.
 
 ## Breaking changes and versions

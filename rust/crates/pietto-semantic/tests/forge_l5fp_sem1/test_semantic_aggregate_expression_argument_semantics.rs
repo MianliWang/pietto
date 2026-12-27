@@ -13,7 +13,7 @@ use crate::forge_l5fp_sem1::common::message;
 fn test_aggregate_let_argument_expands_each_shared_let_value_once() {
     let messages = |code: &str| match code {
         "PIE-S2315" => {
-            "Aggregate function count requires a direct field argument; expression arguments are not supported yet"
+            "Aggregate function count takes a field, fields and constants joined by `+`, `-`, `*`, `%`, `and` and `or`, `lower(...)`, `trim(...)` or `len(...)` of these, or a conditional of these; select the expression under a name in one query and `count` that name in another that reads it with `from`"
         }
         _ => {
             "Expression exceeds the single-file let inline expansion limit of 100000 expression nodes after inlining the let bindings it reads (first at let binding a16)"

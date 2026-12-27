@@ -21,10 +21,13 @@ use pietto_plan::_project::project_sql_emission_parameters::{
 use pietto_plan::_project::project_sql_plan::Raised;
 use pietto_project_core::py::BoolOrStr;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use pietto_ast::ast_nodes::{Ast, FieldValue, LiteralExpr, NodeId};
-use pietto_plan::_project::project_sql_emission_parameters::{parameter_valid, value_valid};
+use pietto_plan::_project::project_sql_emission_parameters::{
+    DecimalValue, decimal_fits, parameter_valid, value_valid,
+};
+use pietto_project_base::_project::project_compiled_schema::{Records, SchemaError, Value, at};
 use pietto_project_core::_project::model::ProjectParseCheckResult;
 use pietto_project_core::_project::project_completed_semantics::ProjectConcreteCompletedSemanticResult;
 
@@ -388,6 +391,7 @@ pub fn native_value(tag: &str, value: &PyValue, family: &str) -> Result<PyValue,
 /// Read actual use occurrences, preserving PG reuse and MySQL multiplicity. `values` follow
 /// the literal slots and `parameters` the header; a header parameter bound to None sends a
 /// typed NULL through its anchor.
+#[allow(clippy::mutable_key_type)] // slots and parameters hash by identity, not by interior state
 pub fn native_arguments(
     artifact: &Artifact,
     values: &[PyValue],
@@ -399,47 +403,29 @@ pub fn native_arguments(
         return Err(binding_error("BINDING_VALUES"));
     }
     let family = fields.family();
-    let (mut arguments, mut seen) = (Vec::new(), Vec::<UseOwner>::new());
+    let sent = by_owner(slots, header, values.iter().chain(parameters));
+    let (mut arguments, mut seen) = (Vec::new(), HashMap::<UseOwner, i64>::new());
     for (ordinal, r#use) in fields.parameter_uses().iter().enumerate() {
         if r#use.ordinal != ordinal as i64 {
             return Err(binding_error("BINDING_USES"));
         }
-        let (owner, value, tag) = if let Some(parameter) = &r#use.parameter {
-            let matches: Vec<usize> = (0..header.len())
-                .filter(|&i| header[i] == *parameter)
-                .collect();
-            if matches.len() != 1 || r#use.slot.is_some() {
-                return Err(binding_error("BINDING_USES"));
-            }
-            let found = &header[matches[0]];
-            (
-                UseOwner::Parameter(found.clone()),
-                &parameters[matches[0]],
-                found.tag(),
-            )
-        } else {
-            let matches: Vec<usize> = (0..slots.len())
-                .filter(|&i| r#use.slot.as_ref() == Some(&slots[i]))
-                .collect();
-            if matches.len() != 1 {
-                return Err(binding_error("BINDING_USES"));
-            }
-            let found = &slots[matches[0]];
-            (
-                UseOwner::Slot(found.clone()),
-                &values[matches[0]],
-                slot_tag(found),
-            )
+        if r#use.parameter.is_some() == r#use.slot.is_some() {
+            return Err(binding_error("BINDING_USES"));
+        }
+        let (owner, tag) = (use_owner(r#use), use_tag(r#use));
+        let Some(Some(value)) = sent.get(&owner) else {
+            return Err(binding_error("BINDING_USES"));
         };
         if Some(r#use.physical_type.as_str()) != parameter_physical(family, tag) {
             return Err(binding_error("BINDING_ANCHOR"));
         }
-        let server_index = match seen.iter().position(|s| *s == owner) {
-            Some(position) if family != "mysql" => position as i64 + 1,
+        let server_index = match seen.get(&owner) {
+            Some(&index) if family != "mysql" => index,
             _ => {
-                seen.push(owner);
                 arguments.push(native_value(tag, value, family)?);
-                arguments.len() as i64
+                let index = arguments.len() as i64;
+                seen.insert(owner, index);
+                index
             }
         };
         if r#use.server_index != server_index {
@@ -490,28 +476,37 @@ pub fn artifact_arguments(artifact: &Artifact) -> Result<Vec<PyValue>, Raised> {
     native_arguments(artifact, &values, &parameters)
 }
 
+#[allow(clippy::mutable_key_type)] // slots and parameters hash by identity, not by interior state
+/// The value of each owner, `None` for one that stands twice.
+fn by_owner<V>(
+    slots: Vec<Slot>,
+    header: Vec<Parameter>,
+    values: impl Iterator<Item = V>,
+) -> HashMap<UseOwner, Option<V>> {
+    let owners =
+        (slots.into_iter().map(UseOwner::Slot)).chain(header.into_iter().map(UseOwner::Parameter));
+    let mut found = HashMap::new();
+    for (owner, value) in owners.zip(values) {
+        (found.entry(owner))
+            .and_modify(|value| *value = None)
+            .or_insert(Some(value));
+    }
+    found
+}
+
 /// py: `_project/project_execution_binding_verification.py:263`
-/// The value one native occurrence sends (before any MySQL Bool widening).
-pub fn occurrence_value(artifact: &Artifact, r#use: &Arc<NativeUse>) -> Result<PyValue, Raised> {
+/// The value that each native occurrence of `artifact` sends, by its owner (before any MySQL Bool
+/// widening).
+pub fn occurrence_values(
+    artifact: &Artifact,
+) -> Result<HashMap<UseOwner, Option<PyValue>>, Raised> {
     let (values, parameters) = artifact_values(artifact)?;
     let (slots, header) = plan_owners(artifact.fields())?;
-    // `(index,) = ...`: exactly one owner, or Python's unpacking ValueError.
-    let one = |found: Vec<usize>| -> Result<usize, Raised> {
-        match found[..] {
-            [index] => Ok(index),
-            _ => Err(Raised::value_error("unpacking: not exactly one owner")),
-        }
-    };
-    if let Some(parameter) = &r#use.parameter {
-        let index = one((0..header.len())
-            .filter(|&i| header[i] == *parameter)
-            .collect())?;
-        return Ok(parameters[index].clone());
-    }
-    let index = one((0..slots.len())
-        .filter(|&i| r#use.slot.as_ref() == Some(&slots[i]))
-        .collect())?;
-    Ok(values[index].clone())
+    Ok(by_owner(
+        slots,
+        header,
+        values.into_iter().chain(parameters),
+    ))
 }
 
 /// py: `_project/project_execution_binding_verification.py:279`
@@ -778,12 +773,10 @@ pub fn verify_binding(binding: &ExecutionBinding) -> Result<(), Raised> {
         if values.len() != template.slots.len() {
             return Err(binding_error("BINDING_VALUES"));
         }
-        if template
-            .slots
-            .iter()
-            .zip(values)
-            .any(|(s, v)| !value_valid(&s.tag, v, family))
-        {
+        if template.slots.iter().zip(values).any(|(s, v)| {
+            !value_valid(&s.tag, v, family)
+                || (s.original.digits()).is_some_and(|(p, q)| !decimal_fits(v, p, q))
+        }) {
             return Err(binding_error("BINDING_VALUE"));
         }
         let named = &binding.parameters;
@@ -795,9 +788,7 @@ pub fn verify_binding(binding: &ExecutionBinding) -> Result<(), Raised> {
         {
             return Err(binding_error("BINDING_PARAMETERS"));
         }
-        if !template.parameters.is_empty()
-            && artifact.fields().rendered().sql != template.artifact.fields().rendered().sql
-        {
+        if artifact.fields().rendered().sql != template.artifact.fields().rendered().sql {
             // A binding never changes the statement: only its arguments differ.
             return Err(binding_error("BINDING_TEMPLATE_BYTES"));
         }
@@ -958,11 +949,17 @@ pub fn _compiled_correspondence(
     // is one to one only where c is not 0, and WHERE's `Float(x) == c` fixes
     // `x` only below 2**53. A binding under which an aggregate may read rows
     // a JOIN repeats, PIE-S2333 at `check`, binds nothing.
-    let (was, is) = (_repeating(old.plan()), _repeating(new.plan()));
+    let (was, is) = (_repeating(old.plan())?, _repeating(new.plan())?);
     if was.len() != is.len() {
         return Err(Raised::value_error("zip() arguments differ in length"));
     }
     if was.iter().zip(&is).any(|(a, b)| *b && !*a) {
+        return Err(binding_error("BINDING_INVALID"));
+    }
+    let written: Vec<&PyValue> = x.fixed_values.iter().map(|fixed| &fixed.value).collect();
+    if _other_zero(&after.root.records, &written, values)
+        .map_err(crate::_project::project_execution_template::schema_raised)?
+    {
         return Err(binding_error("BINDING_INVALID"));
     }
     let (uses_before, uses_after) = (&x.parameter_uses, &y.parameter_uses);
@@ -1002,9 +999,19 @@ pub fn _compiled_correspondence(
 
 /// py: `_project/project_execution_binding_verification.py:572`: for each aggregate linkage of
 /// a compiled plan, whether it requires aggregate algebra, which refuses the aggregate.
-fn _repeating(plan: &pietto_plan::_project::project_sql_plan::CompiledSQLPlan) -> Vec<bool> {
-    plan.aggregate_evidence
+fn _repeating(
+    plan: &pietto_plan::_project::project_sql_plan::CompiledSQLPlan,
+) -> Result<Vec<bool>, Raised> {
+    let block: Arc<dyn pietto_project_core::ports::CompiledIrBlock> = plan.ir.clone();
+    let own =
+        pietto_project_core::_project::project_joined_aggregation::compiled_own_evidence(&block)
+            .map_err(|error| {
+                crate::_project::project_execution_template::schema_raised(error.into())
+            })?;
+    Ok(plan
+        .aggregate_evidence
         .iter()
+        .chain(&own)
         .flat_map(|evidence| {
             evidence
                 .grain_linkages
@@ -1017,7 +1024,203 @@ fn _repeating(plan: &pietto_plan::_project::project_sql_plan::CompiledSQLPlan) -
                         .map(|linkage| !linkage.requirements.is_empty()),
                 )
         })
-        .collect()
+        .collect())
+}
+
+/// Whether a binding gives another number to a written 0 that a `sum` adds as the column of an
+/// earlier relation, one that shows constants alone, as `1 if lines.qty > 0 else 0`: the proof
+/// that the sum adds no row twice (`total_order::once`) takes a row with that 0 for none.
+fn _other_zero(
+    records: &Records,
+    written: &[&PyValue],
+    values: &[PyValue],
+) -> Result<bool, SchemaError> {
+    let is_other = |(written, value): &(&&PyValue, &PyValue)| _is_zero(written) && !_is_zero(value);
+    if !written.iter().zip(values).any(|pair| is_other(&pair)) {
+        return Ok(false);
+    }
+    let slots = records.values().filter(|r| r.address.kind == "slot");
+    let changed: HashSet<&Value> = (slots.zip(written.iter().zip(values)))
+        .filter(|(_, pair)| is_other(pair))
+        .map(|(slot, _)| slot.get("literal"))
+        .collect::<Result<_, _>>()?;
+    let mut pending = Vec::new();
+    for sum in (records.values()).filter(|r| r.address.kind == "aggregate_value") {
+        if matches!(sum.get("function")?, Value::Str(name) if matches!(name.as_str(), "sum" | "filtered_sum"))
+        {
+            // The second argument of a filtered sum is its test.
+            let value = sum
+                .get("arguments")?
+                .tuple()
+                .and_then(|args| args.first())
+                .ok_or(SchemaError::Python("IndexError"))?;
+            pending.push((value, false));
+        }
+    }
+    let nulls = _where_nulls(records)?;
+    let mut seen = HashSet::new();
+    while let Some((value, is_column)) = pending.pop() {
+        if !seen.insert((value, is_column)) {
+            continue;
+        }
+        if let Some(inputs) = _column_inputs(records, value)? {
+            pending.extend(inputs.iter().map(|input| (input, true)));
+        } else if value.kind()? == "operation" {
+            let (mut shown, mut choices) = (Vec::new(), vec![value]);
+            while let Some(value) = choices.pop() {
+                match _choices(records, value)? {
+                    Some(values) => choices.extend(values),
+                    None => shown.push(value),
+                }
+            }
+            if is_column && shown.iter().any(|value| changed.contains(value)) {
+                let mut reads = false;
+                for value in &shown {
+                    reads |= _reads(records, value, &nulls)?;
+                }
+                if !reads {
+                    return Ok(true);
+                }
+            }
+            let shown = shown.into_iter().filter(|other| *other != value);
+            pending.extend(shown.map(|value| (value, is_column)));
+        }
+    }
+    Ok(false)
+}
+
+/// The values forwarded by a column, also through JOINs and set operations.
+fn _column_inputs<'a>(
+    records: &'a Records,
+    value: &Value,
+) -> Result<Option<&'a [Value]>, SchemaError> {
+    let record = at(records, value)?;
+    let field = match value.kind()? {
+        "read" => "port",
+        "port" => "source",
+        "join_value" => "input",
+        "set_value" => return Ok(record.get("inputs")?.tuple()),
+        _ => return Ok(None),
+    };
+    Ok(Some(std::slice::from_ref(record.get(field)?)))
+}
+
+fn _is_zero(value: &PyValue) -> bool {
+    match value {
+        PyValue::Int(number) => number.decimal_unlimited() == "0",
+        PyValue::Float(number) => *number == 0.0,
+        PyValue::Decimal(DecimalValue::Finite(number)) => number.is_zero(),
+        _ => false,
+    }
+}
+
+/// The values of which `value`, a conditional, a `coalesce` or a `nullif`, shows one in a row.
+fn _choices<'a>(
+    records: &'a Records,
+    value: &Value,
+) -> Result<Option<Vec<&'a Value>>, SchemaError> {
+    if value.kind()? != "operation" {
+        return Ok(None);
+    }
+    let record = at(records, value)?;
+    let operands = record.get("operands")?.tuple().unwrap_or_default();
+    let token = |at: usize| match record
+        .get("operator")?
+        .tuple()
+        .and_then(|names| names.get(at))
+    {
+        Some(Value::Str(name)) => Ok(name.as_str()),
+        _ => Err(SchemaError::Python("TypeError")),
+    };
+    Ok(match (token(0)?, token(1)?, operands) {
+        ("conditional", _, [yes, _, no]) => Some(vec![yes, no]),
+        ("scalar_call", "coalesce", _) => Some(operands.iter().collect()),
+        ("scalar_call", "nullif", [value, _]) => Some(vec![value]),
+        _ => None,
+    })
+}
+
+/// A WHERE can leave only None in a choice that reads a field. Keep the zero beside it
+/// even when the test names a computed value or is itself named by a let.
+fn _where_nulls(records: &Records) -> Result<HashSet<&Value>, SchemaError> {
+    let (mut nulls, mut seen) = (HashSet::new(), HashSet::new());
+    let mut pending = Vec::new();
+    for row in records.values().filter(|r| r.address.kind == "row") {
+        if *row.get("stage")? == Value::str("where") {
+            pending.push((row.get("predicate")?, false));
+        }
+    }
+    while let Some((value, tested)) = pending.pop() {
+        if !seen.insert((value, tested)) {
+            continue;
+        }
+        let record = at(records, value)?;
+        match value.kind()? {
+            "read" => {
+                let port = record.get("port")?;
+                if tested {
+                    nulls.insert(port);
+                }
+                let input = at(records, port)?;
+                if input.get("owner")?.kind()? == "row" {
+                    pending.push((input.get("source")?, tested));
+                }
+            }
+            "operation" => {
+                let op = record.get("operator")?;
+                let tested = tested || op.is_pair("null_test", "is_null");
+                if tested || op.is_pair("binary", "and") {
+                    let args = record.get("operands")?.tuple().unwrap_or_default();
+                    pending.extend(args.iter().map(|arg| (arg, tested)));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(nulls)
+}
+
+/// A field beside the zero can supply a value, unless a WHERE or a written None
+/// can leave it empty. Follow projections too, as in `n = qty + None`.
+fn _reads(records: &Records, value: &Value, nulls: &HashSet<&Value>) -> Result<bool, SchemaError> {
+    let mut pending = vec![value];
+    let mut seen = HashSet::new();
+    let mut reads = false;
+    while let Some(value) = pending.pop() {
+        if !seen.insert(value) {
+            continue;
+        }
+        if nulls.contains(value) || value.kind()? == "null_literal" {
+            return Ok(false);
+        }
+        if let Some(inputs) = _column_inputs(records, value)? {
+            // A let can name a choice of constants. Only its definition can
+            // tell whether it reads a field, even through later row stages.
+            reads |= match value.kind()? {
+                "read" => false,
+                "port" => {
+                    let owner = at(records, value)?.get("owner")?;
+                    owner.kind()? != "row"
+                        || *at(records, owner)?.get("stage")? == Value::str("projection")
+                }
+                _ => true,
+            };
+            pending.extend(inputs);
+            continue;
+        }
+        match value.kind()? {
+            "literal" | "parameter_read" => {}
+            "operation" => match _choices(records, value)? {
+                Some(values) => pending.extend(values),
+                None => {
+                    let operands = at(records, value)?.get("operands")?.tuple();
+                    pending.extend(operands.unwrap_or_default());
+                }
+            },
+            _ => reads = true,
+        }
+    }
+    Ok(reads)
 }
 
 /// The re-derived node a deferred check reads: a row value node, or a window argument standing
@@ -1085,7 +1288,7 @@ pub fn _text_width_discharged(
             if family == "mysql"
                 && matches!(operation.original.callee_name(), Some("concat" | "replace")) =>
         {
-            rows::mysql_cast_width(operation)
+            rows::mysql_cast_width(operation, false)
         }
         _ => None,
     };

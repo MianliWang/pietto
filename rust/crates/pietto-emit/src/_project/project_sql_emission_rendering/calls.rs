@@ -2,7 +2,12 @@
 
 use super::*;
 
-use pietto_sql::sql::failures::{DATE_OUT_OF_RANGE, LPAD_RESULT_LIMIT, MYSQL_DATE_RAISE};
+use pietto_sql::sql::expressions::{_DATE_PARTS, lookup};
+use pietto_sql::sql::failures::{
+    DATE_OUT_OF_RANGE, LPAD_RESULT_LIMIT, MYSQL_DATE_OUT_OF_RANGE, MYSQL_DATE_RAISE,
+    MYSQL_TIMESTAMP_OUT_OF_RANGE, TIMESTAMP_OUT_OF_RANGE, mysql_raise,
+};
+use pietto_sql::sql::mysql_expressions::_DATE_PARTS as MYSQL_DATE_PARTS;
 
 /// A family-specific spelling for a scalar call.
 fn call_spelling(family: &str, name: &str) -> Option<&'static str> {
@@ -56,10 +61,10 @@ pub fn now(value: &RowValue) -> bool {
 /// whose NULL tests are compared beside it.
 fn null_stand_in(tag: &str) -> Option<&'static str> {
     Some(match tag {
-        "Int" | "Float" | "Decimal" => "0",
+        "Int" | "Float" | "Decimal" | "Duration" => "0",
         "Bool" => "FALSE",
         "Text" | "Bytes" => "''",
-        "Date" | "Timestamp" => "'1970-01-01'",
+        "Date" | "Timestamp" | "Instant" => "'1970-01-01'",
         "UUID" => "'00000000-0000-0000-0000-000000000000'",
         _ => return None,
     })
@@ -78,11 +83,43 @@ impl<'a> _Writer<'a> {
         Ok(())
     }
 
+    /// Whether the first argument of this MySQL call takes the binary COLLATE: INSTR compares by its
+    /// collation, whatever the second's, and a NULLIF, REPLACE or LPAD has it, where our result is
+    /// a binary Text.
+    fn first_decides(&self, value: &SQLOperation) -> bool {
+        self.family() == "mysql" && self.loses_collation(value, 0)
+    }
+
+    /// Whether an operand has the collation of a column that is no binary one, where our result is
+    /// a binary Text.
+    fn loses_collation(&self, value: &SQLOperation, position: usize) -> bool {
+        !rows::own_collation(&value.realization) && self.own_text(&value.operands[position])
+    }
+
+    /// Whether an operand whose value a conditional, `coalesce` or `nullif` can give takes the
+    /// binary COLLATE on PostgreSQL. It plans a CASE whose test it knows, and a NULLIF with NULL, as
+    /// that operand alone, and sorts by the collation of what is left.
+    pub(super) fn given_alone(&self, value: &SQLOperation, position: usize) -> bool {
+        self.family() == "postgres" && self.loses_collation(value, position)
+    }
+
+    /// Whether the SQL of this value has the collation of a column that is no binary one.
+    fn own_text(&self, value: &RowValue) -> bool {
+        (rows::text_operands(self.ast, self.family(), std::slice::from_ref(value)).iter())
+            .flatten()
+            .any(|text| rows::own_collation(text))
+    }
+
     /// Whether a binding can change the proven range of a `lpad` width: that of any computed value
     /// in a query with header parameters. Such a width stands under its guard, since no binding
     /// may change the statement.
     fn bound_width(&self, width: &RowValue) -> bool {
-        self.parameterized && rows::constant_of(width).is_none()
+        self.parameterized && rows::constant_of(width).is_none() || self.varies(width)
+    }
+
+    /// Whether another value of a slot can change the width or the range of `value`.
+    fn varies(&self, value: &RowValue) -> bool {
+        self.slotted && rows::reads_computed_column(self.ast, value)
     }
 
     /// MySQL `lpad`: it keeps a longer text, which LPAD() cuts, and fails the statement where
@@ -112,7 +149,7 @@ impl<'a> _Writer<'a> {
                     ("), CASE WHEN ", t),
                     (" IS NOT NULL AND ", w),
                     (
-                        " IS NOT NULL THEN CAST(9223372036854775807 AS SIGNED) + CAST(6 AS SIGNED) END) END",
+                        " IS NOT NULL THEN CAST(9223372036854775807 AS SIGNED) + CAST(8 AS SIGNED) END) END",
                         None,
                     ),
                 ]
@@ -149,6 +186,8 @@ impl<'a> _Writer<'a> {
                 }
                 None => {}
             }
+            // One branch of the CASE decides for all.
+            self.collate(index == 2 && self.first_decides(value), &reference)?;
         }
         for (index, (operand, column)) in columns.into_iter().enumerate() {
             let part = if index == 0 { " FROM (SELECT " } else { ", " };
@@ -182,8 +221,22 @@ impl<'a> _Writer<'a> {
         if !matches!(family, "postgres" | "mysql") {
             return Err(unrenderable("scalar call"));
         }
+        if self.duration(value, alias)? {
+            self.enclose("scalar_call", &reference, start);
+            return Ok(());
+        }
         let spelling = call_spelling(family, name);
         let postgres = family == "postgres";
+        let date = tag == "Date";
+        let unit = (name == "date_trunc" && operands.len() == 2)
+            .then(|| rows::_static_literal_value(self.ast, &operands[0]))
+            .flatten();
+        // An operand that holds a placeholder has the order of `written_operand_order`.
+        let placed = operands.iter().any(rows::holds_placeholder);
+        // A second read of the value stands without the guard, as any other unit's call does.
+        let unguarded = self.unguarded && !placed;
+        let guarded_week = !unguarded && !self.bare && rows::week_unit(&unit);
+        let counted = rows::mysql_counted_unit(&unit).filter(|_| family == "mysql");
         match name {
             "now" => {
                 let opening = match family {
@@ -268,20 +321,71 @@ impl<'a> _Writer<'a> {
                     _ => return Err(unrenderable("scalar call")),
                 }
             }
-            "lpad" if family == "mysql" => self.mysql_pad(value, alias)?,
-            "lpad" | "add_months" => {
-                let raise = format!(
+            "lpad" if !postgres => self.mysql_pad(value, alias)?,
+            _ if let Some(unit) = counted => {
+                let (epoch, failure) = if date {
+                    ("DATE '0001-01-01'", MYSQL_DATE_OUT_OF_RANGE)
+                } else {
+                    (
+                        "TIMESTAMP '0001-01-01 00:00:00.000000'",
+                        MYSQL_TIMESTAMP_OUT_OF_RANGE,
+                    )
+                };
+                self.syntax("CASE ", "scalar_call_open", &reference)?;
+                self.scalar(&operands[0], alias)?;
+                let opening = format!(
+                    " WHEN '{}' THEN DATE_ADD({epoch}, INTERVAL ",
+                    unit.to_lowercase()
+                );
+                self.syntax(&opening, "scalar_call_separator", &reference)?;
+                let (mut guard, mut end) = (String::new(), "");
+                if guarded_week {
+                    // DATE() is NULL for a row that an outer JOIN lacks, where MySQL 8.4.13 takes a
+                    // comparison of a column that is never NULL for true.
+                    // server fault: compared-time-without-its-row
+                    self.syntax("CASE WHEN DATE(", "scalar_call_separator", &reference)?;
+                    self.scalar(&operands[1], alias)?;
+                    guard = format!(") < DATE '1000-01-06' THEN {} ELSE ", mysql_raise(failure));
+                    end = " END";
+                }
+                let count = format!("{guard}TIMESTAMPDIFF({unit}, DATE '0001-01-01', ");
+                self.syntax(&count, "scalar_call_separator", &reference)?;
+                let outer = self.unguarded;
+                self.unguarded |= guarded_week;
+                self.scalar(value.repeats.first().unwrap_or(&operands[1]), alias)?;
+                self.unguarded = outer;
+                let closing = format!("){end} {unit}) END");
+                self.syntax(&closing, "scalar_call_close", &reference)?;
+            }
+            _ if guarded_week || matches!(name, "lpad" | "add_months" | "months_between") => {
+                let failure = if date {
+                    DATE_OUT_OF_RANGE
+                } else {
+                    TIMESTAMP_OUT_OF_RANGE
+                };
+                let raise = if guarded_week {
+                    let kind = if date { "DATE" } else { "TIMESTAMP" };
+                    format!(" < {kind} '1000-01-06' THEN CAST('{failure}' || substr(CAST(")
+                } else if postgres {
+                    format!(
+                        ", 0) AS pg_catalog.int4)) AND TIMESTAMP '9999-12-31 23:59:59.499999' THEN CAST('{failure}' || substr(CAST("
+                    )
+                } else {
+                    format!(
+                        ", TIMESTAMP '9999-12-31 23:59:59.499999') THEN {} ELSE ",
+                        mysql_raise(MYSQL_TIMESTAMP_OUT_OF_RANGE)
+                    )
+                };
+                let shifted = format!(
                     " AS pg_catalog.int4) END), TIMESTAMP '9000-01-01 12:00:00'), TIMESTAMP '18000-01-01'), TIMESTAMP '8999-12-31'), TIMESTAMP '18000-01-01'), TIMESTAMP '8999-12-31'), CAST((SELECT '{DATE_OUT_OF_RANGE}') || '' AS timestamp)), TIMESTAMP '9000-01-01 12:00:00') AS date) - 2921940)"
                 );
-                let (before, last, date) = (
+                let (before, last, after) = (
                     format!(
                         ", 0), -108000) MONTH), INTERVAL {MYSQL_DATE_RAISE}(DATE_SUB(DATE '0999-12-31', INTERVAL GREATEST(LEAST("
                     ),
                     format!(", 0), 108000) MONTH), INTERVAL {MYSQL_DATE_RAISE}("),
                     ", DATE_SUB(DATE '9999-12-31', INTERVAL LEAST(GREATEST(",
                 );
-                // An operand that holds a placeholder has the order of `written_operand_order`.
-                let placed = operands.iter().any(rows::holds_placeholder);
                 let wide = name == "lpad"
                     && postgres
                     && operands.get(1).is_some_and(|width| {
@@ -296,13 +400,14 @@ impl<'a> _Writer<'a> {
                     rows::POSTGRES_PAD_CHARACTERS
                 );
                 let limit = format!(" THEN CAST('{LPAD_RESULT_LIMIT}' || left(");
-                // The text before each operand, which these positions name, then the closing
-                // text. lpad never truncates a longer text, as both servers' LPAD() does.
-                // add_months reads its date once (`pietto_sql`'s `_render_call` says how it fails).
-                let (texts, positions): (&[&str], &[usize]) = match (name, family) {
+                // The text before each operand of `written_operand_order`, then the closing text; a
+                // form without the guard writes other operands, in an order of its own. lpad never
+                // truncates a longer text, as both servers' LPAD() does. add_months reads its Date
+                // once (`pietto_sql`'s `_render_call` says how it fails).
+                let (texts, own): (&[&str], Option<&[usize]>) = match (name, family) {
                     // Of a width that int4 may not hold: a NULL text or width gives NULL. The
                     // failure reads both operands, or PostgreSQL would fold it while it plans.
-                    ("lpad", "postgres") if wide && self.unguarded && !placed => (
+                    ("lpad", "postgres") if wide && unguarded => (
                         &[
                             "(CASE WHEN length(",
                             ") >= ",
@@ -313,7 +418,7 @@ impl<'a> _Writer<'a> {
                             " AS pg_catalog.int4) END, ",
                             ") END)",
                         ],
-                        &[0, 1, 0, 0, 1, 1, 2],
+                        Some(&[0, 1, 0, 0, 1, 1, 2]),
                     ),
                     ("lpad", "postgres") if wide => (
                         &[
@@ -330,7 +435,7 @@ impl<'a> _Writer<'a> {
                             " * 0 AS pg_catalog.int4)) AS pg_catalog.int4) END, ",
                             ") END)",
                         ],
-                        &[0, 1, 0, 0, 1, 1, 0, 1, 0, 1, 2],
+                        None,
                     ),
                     ("lpad", "postgres") => (
                         &[
@@ -342,38 +447,146 @@ impl<'a> _Writer<'a> {
                             " AS pg_catalog.int4), ",
                             ") END)",
                         ],
-                        &[0, 1, 0, 0, 1, 2],
+                        None,
+                    ),
+                    // Only the week of 1000-01-01 starts before the first date.
+                    ("date_trunc", _) if date => (
+                        &[
+                            "(CASE WHEN ",
+                            &raise,
+                            " AS pg_catalog.text), 1, 0) AS date) ELSE CAST(date_trunc(",
+                            ", CAST(",
+                            " AS timestamp)) AS date) END)",
+                        ],
+                        None,
+                    ),
+                    ("date_trunc", _) => (
+                        &[
+                            "(CASE WHEN ",
+                            &raise,
+                            " AS pg_catalog.text), 1, 0) AS timestamp) ELSE date_trunc(",
+                            ", ",
+                            ") END)",
+                        ],
+                        None,
+                    ),
+                    // The months between the two calendar months, less one where so many months
+                    // put the first value after the second. date_part() is exact here, and half
+                    // the time of EXTRACT, whose numeric arithmetic the statement does not need.
+                    ("months_between", "postgres") => (
+                        &[
+                            "CAST(12 * (date_part('year', ",
+                            ") - date_part('year', ",
+                            ")) + date_part('month', ",
+                            ") - date_part('month', ",
+                            ") - CASE WHEN ",
+                            " + make_interval(years => CAST(date_part('year', ",
+                            ") - date_part('year', ",
+                            ") AS pg_catalog.int4), months => CAST(date_part('month', ",
+                            ") - date_part('month', ",
+                            ") AS pg_catalog.int4)) > ",
+                            " THEN 1 ELSE 0 END AS pg_catalog.int8)",
+                        ],
+                        None,
+                    ),
+                    // TIMESTAMPDIFF(MONTH, a, b) itself does not move the day to the end of a
+                    // shorter month.
+                    ("months_between", "mysql") => (
+                        &[
+                            "CAST(TIMESTAMPDIFF(MONTH, DATE '0001-01-01', ",
+                            ") - TIMESTAMPDIFF(MONTH, DATE '0001-01-01', ",
+                            ") - (DATE_ADD(",
+                            ", INTERVAL TIMESTAMPDIFF(MONTH, DATE '0001-01-01', ",
+                            ") - TIMESTAMPDIFF(MONTH, DATE '0001-01-01', ",
+                            ") MONTH) > ",
+                            ") AS SIGNED)",
+                        ],
+                        None,
+                    ),
+                    // PostgreSQL computes a call of literals while it plans, so an unguarded
+                    // one wraps months that no result has.
+                    ("add_months", "postgres") if unguarded && !date => (
+                        &[
+                            "(",
+                            " + make_interval(months => CAST(",
+                            " % 108000 AS pg_catalog.int4)))",
+                        ],
+                        Some(&[0, 1]),
+                    ),
+                    // The last timestamp moved back is no bound: it would refuse the last half
+                    // second of a shorter month. The result itself, which PostgreSQL has, is one.
+                    ("add_months", "postgres") if !date => (
+                        &[
+                            "(",
+                            " + make_interval(months => CASE WHEN ",
+                            " NOT BETWEEN -107999 AND 107999 OR ",
+                            " + make_interval(months => CAST(GREATEST(",
+                            ", 0) AS pg_catalog.int4)) NOT BETWEEN TIMESTAMP '1000-01-01' - make_interval(months => CAST(LEAST(",
+                            &raise,
+                            " AS pg_catalog.text) || CAST(",
+                            " AS pg_catalog.text), 1, 0) AS pg_catalog.int4) ELSE CAST(",
+                            " AS pg_catalog.int4) END))",
+                        ],
+                        None,
                     ),
                     ("add_months", "postgres") => (
                         &[
                             "(CAST(NULLIF(COALESCE(NULLIF(NULLIF(GREATEST(LEAST(COALESCE(",
                             " + make_interval(years => 8000, months => CASE WHEN ",
                             " NOT BETWEEN -108000 AND 108000 THEN 1200000 ELSE CAST(",
-                            &raise,
+                            &shifted,
                         ],
-                        &[0, 1, 1],
+                        None,
                     ),
                     ("add_months", "mysql") if self.bare => {
-                        (&["DATE_ADD(", ", INTERVAL ", " * 0 MONTH)"], &[0, 1])
+                        (&["DATE_ADD(", ", INTERVAL ", " * 0 MONTH)"], Some(&[0, 1]))
                     }
+                    ("add_months", "mysql") if unguarded => {
+                        (&["DATE_ADD(", ", INTERVAL ", " MONTH)"], Some(&[0, 1]))
+                    }
+                    ("add_months", "mysql") if !date => (
+                        &[
+                            "DATE_ADD(",
+                            ", INTERVAL CASE WHEN ",
+                            " NOT BETWEEN TIMESTAMPDIFF(MONTH, ",
+                            ", TIMESTAMP '1000-01-01 00:00:00') AND TIMESTAMPDIFF(MONTH, ",
+                            &raise,
+                            " END MONTH)",
+                        ],
+                        None,
+                    ),
                     ("add_months", "mysql") => (
                         &[
                             "DATE_ADD(DATE_SUB(DATE_SUB(DATE '0999-12-31', INTERVAL GREATEST(LEAST(",
                             &before,
                             ", 0), -108000) MONTH), DATE_ADD(DATE_SUB(DATE '9999-12-31', INTERVAL LEAST(GREATEST(",
                             &last,
-                            date,
+                            after,
                             ", 0), 108000) MONTH)) + 6) - 9223372036854775807 DAY)) + 7) - 9223372036854775807 - 1 DAY), INTERVAL ",
                             " MONTH)",
                         ],
-                        &[1, 1, 1, 0, 1, 1],
+                        None,
                     ),
                     _ => return Err(unrenderable("scalar call")),
                 };
-                if operands.len() != if name == "lpad" { 3 } else { 2 } {
+                let constant = name != "lpad" || !wide;
+                let order = rows::written_operand_order(
+                    family,
+                    "scalar_call",
+                    Some(name),
+                    tag,
+                    operands.len(),
+                    usize::from(constant),
+                );
+                let order = order.into_iter().map(|(position, _)| position).collect();
+                let positions: Vec<usize> = own.map_or(order, <[usize]>::to_vec);
+                let written = value.written();
+                if operands.len() != if name == "lpad" { 3 } else { 2 }
+                    || texts.len() != positions.len() + 1
+                    || placed && (own.is_some() || written.len() != positions.len())
+                {
                     return Err(unrenderable("scalar call"));
                 }
-                let written = value.written();
                 for (index, text) in texts.iter().enumerate() {
                     let role = if index == 0 {
                         "scalar_call_open"
@@ -384,7 +597,7 @@ impl<'a> _Writer<'a> {
                     };
                     self.syntax(text, role, &reference)?;
                     if let Some(&position) = positions.get(index) {
-                        let unguarded = self.unguarded;
+                        let outer = self.unguarded;
                         self.unguarded |= positions[..index].contains(&position);
                         let operand = if placed {
                             written.get(index).copied()
@@ -392,7 +605,7 @@ impl<'a> _Writer<'a> {
                             operands.get(position)
                         };
                         self.scalar(operand.ok_or_else(|| unrenderable("scalar call"))?, alias)?;
-                        self.unguarded = unguarded;
+                        self.unguarded = outer;
                     }
                 }
             }
@@ -419,7 +632,6 @@ impl<'a> _Writer<'a> {
                 if !postgres || operands.len() != 2 {
                     return Err(unrenderable("scalar call"));
                 }
-                let date = tag == "Date";
                 let opening = if date {
                     "CAST(date_trunc("
                 } else {
@@ -495,6 +707,7 @@ impl<'a> _Writer<'a> {
                 let [left, right] = operands.as_slice() else {
                     return Err(unrenderable("scalar call"));
                 };
+                let collates = self.text_collates(rows::TextUse::Equal, operands);
                 let keyed = (self.keyed.iter()).any(|key| std::ptr::eq(&**key, value));
                 let zeroed = self.zeroed(value);
                 let casts = rows::equality_operands(self.ast, family, value);
@@ -515,9 +728,13 @@ impl<'a> _Writer<'a> {
                         (0, &format!(", {a}) = COALESCE(")),
                     ] {
                         side(self, position)?;
+                        if !text.starts_with(" IS NULL") {
+                            self.collate(collates[position], &reference)?;
+                        }
                         self.syntax(text, "scalar_call_separator", &reference)?;
                     }
                     side(self, 1)?;
+                    self.collate(collates[1], &reference)?;
                     self.syntax(&format!(", {b}))"), "scalar_call_close", &reference)?;
                 } else if test != ZeroTest::Plain {
                     let role = "scalar_call_separator";
@@ -526,14 +743,23 @@ impl<'a> _Writer<'a> {
                         w.operand(value, side, alias)
                     })?;
                     self.syntax(")", "scalar_call_close", &reference)?;
+                } else if self.looked.equates(value) {
+                    let first = usize::from(self.looked.test(value) == Form::Turned);
+                    self.syntax("(", "scalar_call_open", &reference)?;
+                    side(self, first)?;
+                    self.syntax(" = ", "scalar_call_separator", &reference)?;
+                    side(self, 1 - first)?;
+                    self.syntax(")", "scalar_call_close", &reference)?;
                 // A sum with zero gives MySQL no column to look up by.
                 } else if !zeroed && beside_equality(self.ast, &self.equated, operands) {
                     self.syntax("(COALESCE(", "scalar_call_open", &reference)?;
                     for (position, text) in [(0, ") <=> "), (1, " AND "), (0, " <=> COALESCE(")] {
                         side(self, position)?;
+                        self.collate(collates[position], &reference)?;
                         self.syntax(text, "scalar_call_separator", &reference)?;
                     }
                     side(self, 1)?;
+                    self.collate(collates[1], &reference)?;
                     self.syntax("))", "scalar_call_close", &reference)?;
                 } else {
                     let operator = if postgres {
@@ -543,9 +769,11 @@ impl<'a> _Writer<'a> {
                     };
                     self.syntax("(", "scalar_call_open", &reference)?;
                     side(self, 0)?;
+                    self.collate(collates[0], &reference)?;
                     self.canonical_zero(zeroed, &reference)?;
                     self.syntax(operator, "scalar_call_separator", &reference)?;
                     side(self, 1)?;
+                    self.collate(collates[1], &reference)?;
                     self.canonical_zero(zeroed, &reference)?;
                     self.syntax(")", "scalar_call_close", &reference)?;
                 }
@@ -559,22 +787,28 @@ impl<'a> _Writer<'a> {
                 } else {
                     ("REGEXP_LIKE(", ", ", ", 'c')")
                 };
+                let collates = self.text_collates(rows::TextUse::Order, operands);
                 self.syntax(open, "scalar_call_open", &reference)?;
                 self.scalar(value, alias)?;
+                self.collate(collates[0], &reference)?;
                 self.syntax(operator, "scalar_call_separator", &reference)?;
                 self.scalar(pattern, alias)?;
+                self.collate(collates[1], &reference)?;
                 self.syntax(close, "scalar_call_close", &reference)?;
             }
             "contains" | "starts_with" | "ends_with" => {
                 if operands.len() != 2 {
                     return Err(unrenderable("scalar call"));
                 }
+                let collates = self.text_collates(rows::TextUse::Equal, operands);
                 if name == "contains" {
                     let opening = if postgres { "(strpos(" } else { "(INSTR(" };
                     self.syntax(opening, "scalar_call_open", &reference)?;
                     self.scalar(&operands[0], alias)?;
+                    self.collate(collates[0] || self.first_decides(value), &reference)?;
                     self.syntax(", ", "scalar_call_separator", &reference)?;
                     self.scalar(&operands[1], alias)?;
+                    self.collate(collates[1], &reference)?;
                     self.syntax(") > 0)", "scalar_call_close", &reference)?;
                 } else {
                     let written = value.written();
@@ -589,6 +823,7 @@ impl<'a> _Writer<'a> {
                     }
                     self.syntax(&format!("({function}("), "scalar_call_open", &reference)?;
                     self.scalar(&operands[0], alias)?;
+                    self.collate(collates[0], &reference)?;
                     self.syntax(", ", "scalar_call_separator", &reference)?;
                     let length = if postgres { "length(" } else { "CHAR_LENGTH(" };
                     self.syntax(length, "scalar_call_nested_open", &reference)?;
@@ -596,36 +831,27 @@ impl<'a> _Writer<'a> {
                     self.syntax(")", "scalar_call_nested_close", &reference)?;
                     self.syntax(" ) = ", "scalar_call_operator", &reference)?;
                     self.scalar(written[2], alias)?;
+                    self.collate(collates[1], &reference)?;
                     self.syntax(")", "scalar_call_close", &reference)?;
                 }
             }
-            "sign" | "year" | "month" | "day" | "hour" | "minute" => {
+            _ if name == "sign" || lookup(_DATE_PARTS, name).is_some() => {
                 let [operand] = operands.as_slice() else {
                     return Err(unrenderable("scalar call"));
                 };
-                if postgres && name != "sign" {
-                    self.syntax(
-                        &format!("CAST(EXTRACT({} FROM ", name.to_uppercase()),
-                        "scalar_call_open",
-                        &reference,
-                    )?;
-                    self.scalar(operand, alias)?;
-                    self.syntax(") AS pg_catalog.int8)", "scalar_call_close", &reference)?;
+                let (parts, sign, cast) = if postgres {
+                    (_DATE_PARTS, "sign(", "pg_catalog.int8")
                 } else {
-                    let function = if family == "mysql" {
-                        name.to_uppercase()
-                    } else {
-                        name.to_owned()
-                    };
-                    let cast = if postgres {
-                        "pg_catalog.int8"
-                    } else {
-                        "SIGNED"
-                    };
-                    self.syntax(&format!("CAST({function}("), "scalar_call_open", &reference)?;
-                    self.scalar(operand, alias)?;
-                    self.syntax(&format!(") AS {cast})"), "scalar_call_close", &reference)?;
-                }
+                    (MYSQL_DATE_PARTS, "SIGN(", "SIGNED")
+                };
+                let (open, close) = lookup(parts, name).unwrap_or((sign, ")"));
+                self.syntax(&format!("CAST({open}"), "scalar_call_open", &reference)?;
+                self.scalar(operand, alias)?;
+                self.syntax(
+                    &format!("{close} AS {cast})"),
+                    "scalar_call_close",
+                    &reference,
+                )?;
             }
             "lower" | "upper"
                 if family == "mysql"
@@ -653,8 +879,8 @@ impl<'a> _Writer<'a> {
                     if rows::mysql_case(self.ast, name, &operands[0]) == rows::MysqlCase::Copied {
                         (vec![copied], copy_close.to_owned())
                     } else if name == "upper"
+                        && !rows::mysql_reads_slot(&operands[0])
                         && rows::repeatable_scalar_operands(self.ast, operands)
-                        && !operands.iter().any(rows::reads_placeholder)
                     {
                         // MySQL finds a missing row by an IF whose two values are NULL for it.
                         let [open, then, other, close] = match self.guards.outer {
@@ -681,6 +907,7 @@ impl<'a> _Writer<'a> {
                     };
                     self.syntax(text, role, &reference)?;
                     self.scalar(&operands[0], alias)?;
+                    self.collate(self.own_text(&operands[0]), &reference)?;
                 }
                 self.syntax(&after, "scalar_call_close", &reference)?;
             }
@@ -691,14 +918,19 @@ impl<'a> _Writer<'a> {
                 let width = |realization: &rows::Realization| {
                     (realization.domain.get("max_characters")).and_then(rows::int_wide)
                 };
+                // Whether an operand can have more characters than `most`.
+                let wider = |operand: &RowValue, most: i128| {
+                    self.varies(operand)
+                        || width(&rows::realization_of(self.ast, operand, family)) > Some(most)
+                };
                 let longer = name == "replace"
                     && (operands.iter().any(rows::reads_placeholder)
-                        || width(&value.realization)
-                            > width(&rows::realization_of(self.ast, &operands[0], family)));
+                        || wider(&operands[0], 0) && wider(&operands[2], 1));
                 let (opening, closing) = if family == "mysql" && (name == "concat" || longer) {
                     // CONCAT metadata depends on storage widths and literal bytes, and MySQL
                     // types a REPLACE that adds characters too short: a stored one is cut.
-                    let Some(width) = rows::mysql_cast_width(value) else {
+                    let vary = operands.iter().any(|operand| self.varies(operand));
+                    let Some(width) = rows::mysql_cast_width(value, vary) else {
                         return Err(unrenderable("scalar call"));
                     };
                     (
@@ -707,7 +939,11 @@ impl<'a> _Writer<'a> {
                             ") AS CHAR({width}) CHARACTER SET utf8mb4) COLLATE utf8mb4_0900_bin"
                         ),
                     )
-                } else if name == "nullif" && family == "mysql" && tag == "Timestamp" {
+                } else if name == "nullif"
+                    && family == "mysql"
+                    && matches!(tag, "Timestamp" | "Instant")
+                {
+                    // server fault: nullif-of-a-time-loses-digits
                     // MySQL types this NULLIF as VARCHAR, and reads it as a number,
                     // losing digits, where a DATETIME is needed; cast its text.
                     (
@@ -719,6 +955,21 @@ impl<'a> _Writer<'a> {
                         "CAST(CAST(NULLIF(".to_owned(),
                         ") AS CHAR) AS DATE)".to_owned(),
                     )
+                } else if matches!(name, "lower" | "upper")
+                    && let Some(own) = rows::case_collation(
+                        family,
+                        &rows::realization_of(self.ast, &operands[0], family),
+                    )
+                {
+                    // Two named collations in one comparison are an error (42P21), so the binary
+                    // one ends the value.
+                    (
+                        format!("({spelling}("),
+                        format!(
+                            " COLLATE pg_catalog.\"{}\") COLLATE \"C\")",
+                            own.replace('"', "\"\"")
+                        ),
+                    )
                 } else {
                     // The least Int has no absolute value.
                     let zero = self.bare && name == "abs" && tag == "Int";
@@ -727,11 +978,26 @@ impl<'a> _Writer<'a> {
                 };
                 self.syntax(&opening, "scalar_call_open", &reference)?;
                 let separator = if spelling.is_empty() { " || " } else { ", " };
-                for position in 0..operands.len() {
+                // NULLIF compares its two values.
+                let r#use = if name == "nullif" {
+                    rows::TextUse::Equal
+                } else {
+                    rows::TextUse::Mix
+                };
+                let mut collates = self.text_collates(r#use, operands);
+                collates[0] |= match name {
+                    "lower" | "upper" => family == "mysql" && self.own_text(&operands[0]),
+                    "nullif" => self.loses_collation(value, 0),
+                    "replace" => !longer && self.first_decides(value),
+                    _ => false,
+                };
+                for (position, collates) in collates.into_iter().enumerate() {
                     if position > 0 {
                         self.syntax(separator, "scalar_call_separator", &reference)?;
                     }
                     self.operand(value, position, alias)?;
+                    let alone = name == "coalesce" && self.given_alone(value, position);
+                    self.collate(collates || alone, &reference)?;
                 }
                 self.syntax(&closing, "scalar_call_close", &reference)?;
             }

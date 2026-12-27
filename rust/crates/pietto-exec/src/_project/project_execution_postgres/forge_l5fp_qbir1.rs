@@ -235,7 +235,7 @@ fn test_status_precedes_public_delivery_and_receipt_is_transaction_local() {
 
 /// A data row's channel, status or trailing value longer than the whole `max_bytes` is that
 /// budget's `GUARD_RESOURCE_LIMIT` (PIE-R3004) from `charge_guard`, as values that only together
-/// pass it are, never R2's `REFINEMENT_RESOURCE_LIMIT` (PIE-R3999 at the attempt); a row that
+/// pass it are, never R2's `REFINEMENT_RESOURCE_LIMIT`; a row that
 /// fills the budget exactly is delivered.
 #[test]
 fn a_data_row_value_longer_than_max_bytes_is_the_budget_refusal() {

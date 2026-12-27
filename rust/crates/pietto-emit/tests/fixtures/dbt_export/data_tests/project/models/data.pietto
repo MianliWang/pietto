@@ -1,0 +1,45 @@
+export (source customers, source lines, source rates)
+
+type Percent = Int:
+    ensure 0 <= self <= 100
+
+shape Customer:
+    id: Int
+    region: Text | None
+    note: Text
+    customer_key = unique(id)
+    note_key = unique(note)
+
+shape Line:
+    order_id: Int
+    line_no: Int
+    customer_id: Int
+    placed_on: Date
+    amount: Int | None
+    line_key = unique(order_id, line_no)
+    paid = check(amount is None or amount > 0)
+    customer_line_key = unique(customer_id, order_id, line_no)
+
+shape Rate:
+    customer_id: Int
+    since: Date
+    rate: Percent
+    rate_key = unique(customer_id, since)
+
+source customers: Customer = postgres.table("sales.customers")
+source lines: Line = postgres.table("sales.lines")
+source rates: Rate = postgres.table("sales.rates")
+
+relationship LineCustomer(l: Line, c: Customer):
+    l.customer_id == c.id
+
+relationship RateLine(r: Rate, l: Line):
+    r.customer_id == l.customer_id and r.since == l.placed_on
+
+check lines_have_customers:
+    from lines
+    ensure any(LineCustomer(lines, c) for c in customers)
+
+check rates_have_lines:
+    from rates
+    ensure any(RateLine(rates, l) for l in lines)

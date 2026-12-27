@@ -25,6 +25,7 @@ use pyvalue::json::{Key, Value as Json};
 use pyvalue::json_read::{Hooks, loads};
 
 use crate::common::Exec;
+use crate::recorded_orders;
 
 pub fn get<'a>(json: &'a Json, key: &str) -> &'a Json {
     let Json::Object(pairs) = json else {
@@ -109,7 +110,16 @@ pub fn cases(function: &str) -> Vec<Case> {
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
-/// The case's project and contract under `CARGO_TARGET_TMPDIR`, unique per call.
+pub fn family(case: &Case) -> &'static str {
+    if (case.contract.replace(' ', "")).contains(r#""family":"mysql""#) {
+        "mysql"
+    } else {
+        "postgres"
+    }
+}
+
+/// The case's project, with 0.2.3's place of None spelled in its orders, and its contract under
+/// `CARGO_TARGET_TMPDIR`, unique per call.
 pub fn project(case: &Case) -> PathBuf {
     let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
         "forge-l5fp-plan1-{}-{}",
@@ -117,8 +127,14 @@ pub fn project(case: &Case) -> PathBuf {
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     let _ = std::fs::remove_dir_all(&root);
+    let mysql = family(case) == "mysql";
     for (name, text) in &case.files {
         let path = root.join(name);
+        let text = if name.ends_with(".pietto") {
+            &recorded_orders::source(text, mysql)
+        } else {
+            text
+        };
         std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
         std::fs::write(path, text).expect("file");
     }
@@ -136,17 +152,8 @@ pub fn original(case: &Case) -> Arc<pietto_emit::_project::project_sql_emission:
         .filter(|o| occ_def_name(&context.ast, &o.definition) == Some("result"))
         .collect();
     assert_eq!(owners.len(), 1, "probe selection is not unique");
-    let family = if case
-        .contract
-        .replace(' ', "")
-        .contains(r#""family":"mysql""#)
-    {
-        "mysql"
-    } else {
-        "postgres"
-    };
     let Outcome::EmissionOutcome(outcome) =
-        _emit_owner(&context, owners[0], family, case.policy, false)
+        _emit_owner(&context, owners[0], family(case), case.policy, false)
     else {
         panic!("not an emission outcome")
     };
@@ -176,7 +183,11 @@ pub fn replay(
         supported(),
         Arc::new(DescriptionCheckImpl(Exec)),
     )
-    .unwrap_or_else(|_| panic!("build_compiled"));
+    .unwrap_or_else(|error| match error {
+        SchemaError::Compiled(error) => panic!("build_compiled: {}", error.0),
+        SchemaError::Python(name) => panic!("build_compiled: {name}"),
+        SchemaError::Raised(name, text) => panic!("build_compiled: {name} {text}"),
+    });
     let values: Vec<PyValue> = (artifact.fixed_values.iter())
         .map(|f| (&f.value).into())
         .collect();
@@ -188,6 +199,7 @@ pub fn replay(
 /// A field-for-field copy (the base `dataclasses.replace` starts from; the plan is not `Clone`).
 pub fn copy_plan(p: &CompiledSQLPlan) -> CompiledSQLPlan {
     CompiledSQLPlan {
+        proven: Default::default(),
         ir: p.ir.clone(),
         scope: p.scope,
         references: p.references.clone(),

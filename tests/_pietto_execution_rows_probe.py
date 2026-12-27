@@ -173,16 +173,15 @@ def check_transport(record, route, sql, args):
 
 def seven_sql(precision, state, target="postgres"):
     import _pietto_results_product as product
+    from _pietto_sql_emission_document import MYSQL_HINT
 
     quote = '"' if target == "postgres" else "`"
 
     def field(name):
         return quote + name + quote
 
-    hint = "/*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ "
     return (
-        "SELECT "
-        + (hint if target == "mysql" else "")
+        ("SELECT " if target == "postgres" else f"SELECT {MYSQL_HINT} ")
         + ", ".join(
             field("s0") + "." + field(name) + " AS " + field(label)
             for name, label in zip(

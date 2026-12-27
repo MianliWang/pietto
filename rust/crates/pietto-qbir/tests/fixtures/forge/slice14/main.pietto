@@ -186,9 +186,9 @@ query left_selected_hidden:
     left join event on account_events(accounts, event)
     select:
         event_id = event.id
-        ranked = row_number() window(order by event.id)
+        ranked = row_number() window(order by event.id, accounts.id)
     qualify:
-        ranked <= 3 and row_number() window(order by event.id) <= 3
+        ranked <= 3 and row_number() window(order by event.id, accounts.id) <= 3
 query semantic_bad:
     from missing
     select:

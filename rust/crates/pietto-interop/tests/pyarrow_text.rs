@@ -48,6 +48,11 @@ fn kinds() {
         (
             DataType::Timestamp("us".into(), Some("UTC".into())),
             "timestamp[us, tz=UTC]",
+            Some(Kind::Instant),
+        ),
+        (
+            DataType::Timestamp("us".into(), Some("Europe/Paris".into())),
+            "timestamp[us, tz=Europe/Paris]",
             None,
         ),
         (
@@ -55,6 +60,12 @@ fn kinds() {
             "timestamp[ns]",
             None,
         ),
+        (
+            DataType::Duration("us".into()),
+            "duration[us]",
+            Some(Kind::Duration),
+        ),
+        (DataType::Duration("ns".into()), "duration[ns]", None),
         (DataType::Uuid, "extension<arrow.uuid>", Some(Kind::UUID)),
         (DataType::FixedSizeBinary(16), "fixed_size_binary[16]", None),
         (other("binary"), "binary", None),
@@ -189,6 +200,14 @@ fn polars_held() {
     assert_eq!(
         _mapped(&DataType::Timestamp("us".into(), None)),
         PolarsType::Datetime
+    );
+    assert_eq!(
+        _mapped(&DataType::Duration("us".into())),
+        PolarsType::Duration
+    );
+    assert_eq!(
+        _mapped(&DataType::Timestamp("us".into(), Some("UTC".into()))),
+        PolarsType::DatetimeUtc
     );
     assert_eq!(_mapped(&DataType::Uuid), PolarsType::Binary);
     assert_eq!(

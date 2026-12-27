@@ -23,8 +23,8 @@ use std::sync::{Arc, LazyLock};
 
 use indexmap::IndexMap;
 use pietto_ast::ast_nodes::{
-    Ast, AuthoredJoinKind, BlockRelationDef, CollectRelationExpr, Definition, Expr, Id, JoinClause,
-    NodeId, QueryLetDeclaration, ShapeDef, ShapeItem,
+    Ast, AuthoredJoinKind, BlockRelationDef, CapturedFieldExpr, CollectRelationExpr, Definition,
+    Expr, Id, JoinClause, NodeId, QueryLetDeclaration, ShapeDef,
 };
 use pietto_ast::syntax_admission::{
     Body, UNNEST_JOIN_KINDS, UnnestInput, unnest_lets, unnest_source_inputs,
@@ -36,6 +36,7 @@ use pietto_semantic::semantic::model::{
     EffectiveNullability, ResolvedType, TypeKind, ValueType, ValueTypeKind,
 };
 use pietto_semantic::semantic::nullability_formulas::SignatureResultFormula;
+use pietto_semantic::semantic::premises::SourceKey;
 use pietto_semantic::semantic::window_semantics::WindowExpressionUnsupported;
 
 use crate::_project::aggregate_grouped_clause_facts::{
@@ -62,7 +63,8 @@ use crate::_project::module_relation_resolution::{
 };
 use crate::_project::project_values::{ProjectValuesRelation, expression_span, span_location};
 use crate::_project::relation_captures::{
-    captured_field_diagnostic, captured_field_reads, null_extended_bindings, outer_row_bindings,
+    captured_field_diagnostic, captured_field_reads, null_extended_bindings,
+    null_extended_positions, outer_row_bindings,
 };
 use crate::_project::row_expression_type_facts::{
     NESTED_IN_IN_READ, NESTED_IN_SCALAR_READ, admits_nested_carry, is_nested_relation_field,
@@ -657,34 +659,6 @@ fn _references_follow_ledger(
                     && reference.expression == *leaf
             },
         )
-}
-
-/// py: `_project/module_semantic_fact_preservation.py:686`
-#[derive(Debug)]
-pub struct ProjectModuleOrderReferenceFact {
-    pub owner: std::sync::Arc<crate::_project::module_catalog::ProjectDeclarationOccurrence>,
-    pub item: pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::OrderItem>,
-    pub container_ordinal: i64,
-    pub dependency_ordinal: i64,
-    pub expression: crate::py::NameExprOrDottedNameExpr,
-    pub local_name: String,
-    pub input_field: Option<std::sync::Arc<crate::_project::model::ProjectRowField>>,
-    pub let_candidates: Vec<pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::LetBinding>>,
-    pub status:
-        crate::_project::module_semantic_fact_preservation::ProjectModuleCandidateBucketStatus,
-    pub role: crate::_project::module_semantic_fact_preservation::ProjectModuleOrderReferenceRole,
-}
-impl PartialEq for ProjectModuleOrderReferenceFact {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectModuleOrderReferenceFact {}
-impl std::hash::Hash for ProjectModuleOrderReferenceFact {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
 }
 
 /// py: `_project/module_semantic_fact_preservation.py:717`
@@ -1975,6 +1949,10 @@ pub struct ProjectModuleRelationSemanticFacts {
     pub captured_value_types: crate::_project::module_semantic_fact_preservation::_CaptureEnvironment,
     pub unnest_occurrence: Option<std::sync::Arc<crate::_project::module_semantic_fact_preservation::ProjectModuleUnnestOccurrenceFact>>,
     pub nested_carries: Vec<std::sync::Arc<crate::_project::module_semantic_fact_preservation::ProjectModuleNestedCarryFact>>,
+    /// The captured fields of a relation whose row only completion knows, with that relation.
+    pub awaited_captures: Vec<(Id<CapturedFieldExpr>, Arc<Occ>)>,
+    /// What an earlier completion found, where `state` has no row ([`CompletedRows`]).
+    pub completed_row: Option<CompletedRow>,
 }
 impl ProjectModuleRelationSemanticFacts {
     /// The facts of an owner with no derived row (a source, a set, VALUES, a table function or
@@ -2010,6 +1988,8 @@ impl ProjectModuleRelationSemanticFacts {
             captured_value_types: IndexMap::new(),
             unnest_occurrence: None,
             nested_carries: Vec::new(),
+            awaited_captures: Vec::new(),
+            completed_row: None,
         }
     }
     /// py: line 2010. The exact-type `TypeError`s are the field types. Python's `is` between
@@ -3551,6 +3531,36 @@ pub fn _validate_builder_inputs(
     Ok(())
 }
 
+/// A row that only completion knows (of a JOIN, a set operation or a table function), with the
+/// order that a `collect` of the relation keeps.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CompletedRow {
+    pub schema: Arc<ProjectRowSchema>,
+    pub ordering: Option<Arc<crate::_project::project_final_outputs::ProjectRelationOrdering>>,
+}
+
+/// The rows that the `collect`, `scalar` and `in` reads and the captured fields waited for: the
+/// facts are built again with them.
+pub type CompletedRows = IndexMap<Arc<Occ>, CompletedRow>;
+
+/// The relations that a `collect`, `scalar` or `in` read or a captured field takes its columns
+/// from and whose row `facts` do not know.
+pub fn awaited_rows<'a>(
+    ast: &'a Ast,
+    facts: &'a ProjectModuleSemanticFactSet,
+) -> impl Iterator<Item = &'a Arc<Occ>> {
+    (facts.environments.iter())
+        .flat_map(|environment| &environment.relation_facts)
+        .flat_map(|facts| {
+            let scalars = facts.scalar_reads.iter().map(|read| &read.target);
+            (scalars.chain(facts.collect_reads.iter().map(|read| &read.target)))
+                .flatten()
+                .filter(|target| _read_row(ast, target).is_none())
+                .map(|target| &target.owner)
+                .chain(facts.awaited_captures.iter().map(|(_, input)| input))
+        })
+}
+
 /// py: `_project/module_semantic_fact_preservation.py:3357`
 ///
 /// `ast` is mutable: window analysis builds the effective named-window nodes.
@@ -3562,6 +3572,21 @@ pub fn _build_project_module_semantic_fact_set(
     modules: &[Arc<ProjectLogicalModule>],
     catalogs: &Arc<ProjectModuleCatalogSet>,
     relation_resolutions: &Arc<ProjectModuleRelationResolutionSet>,
+) -> Result<Arc<ProjectModuleSemanticFactSet>, pyvalue::PyError> {
+    let rows = CompletedRows::new();
+    build_semantic_facts_over(ast, modules, catalogs, relation_resolutions, &rows)
+}
+
+/// [`_build_project_module_semantic_fact_set`] with the rows that an earlier completion found.
+///
+/// # Errors
+/// As there.
+pub fn build_semantic_facts_over(
+    ast: &mut Ast,
+    modules: &[Arc<ProjectLogicalModule>],
+    catalogs: &Arc<ProjectModuleCatalogSet>,
+    relation_resolutions: &Arc<ProjectModuleRelationResolutionSet>,
+    rows: &CompletedRows,
 ) -> Result<Arc<ProjectModuleSemanticFactSet>, pyvalue::PyError> {
     _validate_builder_inputs(modules, catalogs, relation_resolutions)?;
     let capabilities = _capability_inventory();
@@ -3611,11 +3636,14 @@ pub fn _build_project_module_semantic_fact_set(
         let row_facts = resolution_environment.row_facts.clone();
         let mut pending = row_facts.clone();
         let mut built_for_module: Vec<Arc<Facts>> = Vec::new();
-        let mut finish = |semantic_fact: Arc<Facts>,
+        let mut finish = |mut semantic_fact: Arc<Facts>,
                           pre_window_state: Arc<ProjectRelationRowSchemaState>,
                           base_row_fact: &Arc<ProjectModuleRelationRowFact>,
                           pending: &mut Vec<Arc<ProjectModuleRelationRowFact>>,
                           completed: &mut Vec<Arc<Facts>>| {
+            if let Some(row) = rows.get(&semantic_fact.owner) {
+                Arc::make_mut(&mut semantic_fact).completed_row = Some(row.clone());
+            }
             built_for_module.push(Arc::clone(&semantic_fact));
             completed.push(Arc::clone(&semantic_fact));
             pre_window_projections.push((semantic_fact, pre_window_state));
@@ -3710,12 +3738,13 @@ pub fn _build_project_module_semantic_fact_set(
                         {
                             continue;
                         }
-                        let Some(captures) = _capture_environment(
+                        let Some((captures, awaited)) = _capture_environment(
                             ast,
                             owner,
                             catalog,
                             resolution_environment,
                             &completed,
+                            &scopes,
                         ) else {
                             continue;
                         };
@@ -3728,7 +3757,7 @@ pub fn _build_project_module_semantic_fact_set(
                             &completed,
                             &shapes,
                         );
-                        let (semantic_fact, pre_window_state) = _build_derived_relation_facts(
+                        let (mut semantic_fact, pre_window_state) = _build_derived_relation_facts(
                             ast,
                             owner,
                             &base_row_fact,
@@ -3739,6 +3768,7 @@ pub fn _build_project_module_semantic_fact_set(
                             &collect_reads,
                             &captures,
                         )?;
+                        Arc::make_mut(&mut semantic_fact).awaited_captures = awaited;
                         let snapshot = completed.clone();
                         let relations: ProjectRelationFactsLookup =
                             Arc::new(move |target: &Arc<Occ>| _find_exact_owner(&snapshot, target));
@@ -3830,14 +3860,20 @@ pub fn _build_project_module_semantic_fact_set(
                 let from_clause = clauses(ast, &definition).from_clause;
                 let resolutions = resolution_environment.find_from_clause(ast, from_clause);
                 let resolution = (resolutions.len() == 1).then(|| Arc::clone(&resolutions[0]));
-                let captures =
-                    _capture_environment(ast, owner, catalog, resolution_environment, &completed)
-                        .unwrap_or_else(|| _unknown_captures(ast, owner));
+                let (captures, awaited) = _capture_environment(
+                    ast,
+                    owner,
+                    catalog,
+                    resolution_environment,
+                    &completed,
+                    &scopes,
+                )
+                .unwrap_or_else(|| (_unknown_captures(ast, owner), Vec::new()));
                 let scalar_reads =
                     _scalar_read_facts(ast, owner, resolution_environment, &completed);
                 let collect_reads =
                     _collect_read_facts(ast, owner, resolution_environment, &completed, &shapes);
-                let (semantic_fact, pre_window_state) = _build_derived_relation_facts(
+                let (mut semantic_fact, pre_window_state) = _build_derived_relation_facts(
                     ast,
                     owner,
                     &base_row_fact,
@@ -3848,6 +3884,7 @@ pub fn _build_project_module_semantic_fact_set(
                     &collect_reads,
                     &captures,
                 )?;
+                Arc::make_mut(&mut semantic_fact).awaited_captures = awaited;
                 finish(
                     semantic_fact,
                     pre_window_state,
@@ -3974,19 +4011,21 @@ pub fn _unknown_captures(ast: &Ast, owner: &Arc<Occ>) -> _CaptureEnvironment {
 }
 
 /// py: `_project/module_semantic_fact_preservation.py:3732`: `None` is Python's
-/// `_CAPTURE_PENDING` (an outer input not yet built).
+/// `_CAPTURE_PENDING` (an outer input not yet built). Beside the types, the fields that wait for
+/// the completion of their input.
 pub fn _capture_environment(
     ast: &Ast,
     owner: &Arc<Occ>,
     catalog: &Arc<ProjectModuleCatalog>,
     environment: &Arc<ResolutionEnvironment>,
     completed: &[Arc<Facts>],
-) -> Option<_CaptureEnvironment> {
+    scopes: &ProjectModuleResolutionScopes,
+) -> Option<(_CaptureEnvironment, Vec<(Id<CapturedFieldExpr>, Arc<Occ>)>)> {
     let Some(Block::LetRelationDef(r#let)) = owner.authored_block else {
-        return Some(IndexMap::new());
+        return Some((IndexMap::new(), Vec::new()));
     };
     if ast.get(r#let).captures.is_empty() {
-        return Some(IndexMap::new());
+        return Some((IndexMap::new(), Vec::new()));
     }
     let declaration = &catalog.occurrences[usize::try_from(owner.declaration_position).ok()?];
     let Some(Block::BlockRelationDef(block)) = declaration.authored_block else {
@@ -3996,7 +4035,7 @@ pub fn _capture_environment(
     let body = clauses(ast, &body);
     let positions: IndexMap<String, i64> = outer_row_bindings(ast, block).into_iter().collect();
     let nulled = null_extended_bindings(ast, block, Some(r#let));
-    let mut rows: IndexMap<String, (Option<Arc<ProjectRowSchema>>, bool, bool)> = IndexMap::new();
+    let mut rows: IndexMap<String, (Option<(Arc<Facts>, Arc<Occ>)>, bool)> = IndexMap::new();
     for &clause in &ast.get(r#let).captures {
         let name = &ast.get(clause).name;
         let position = *positions
@@ -4019,33 +4058,38 @@ pub fn _capture_environment(
         if target.is_some() && facts.is_none() {
             return None;
         }
-        let schema = facts.as_ref().and_then(|facts| {
-            (facts.state.status == ProjectRelationRowSchemaStatus::Concrete)
-                .then(|| facts.state.schema.clone())
-                .flatten()
-                .filter(|schema| !schema.is_unknown)
-        });
-        let deferred = facts.is_some() && schema.is_none();
         rows.entry(name.clone())
-            .or_insert((schema, nulled.contains(&position), deferred));
+            .or_insert((facts.zip(target), nulled.contains(&position)));
     }
-    let mut types = IndexMap::new();
+    let (mut types, mut awaited) = (IndexMap::new(), Vec::new());
     for read in captured_field_reads(ast, r#let) {
         let node = ast.get(read);
-        let (schema, extended, deferred) = &rows[&node.capture];
-        let field = schema
-            .as_ref()
-            .and_then(|schema| schema.fields.get(&node.field));
-        let value = if *deferred {
+        let (input, extended) = &rows[&node.capture];
+        let facts = input.as_ref().map(|(facts, _)| facts);
+        let field = match facts {
+            Some(facts) => match _output_field(ast, facts, &node.field, scopes, completed) {
+                OutputField::Pending => return None,
+                OutputField::Unknown => (facts.completed_row.as_ref())
+                    .and_then(|row| row.schema.fields.get(&node.field).cloned()),
+                OutputField::Known(field) => Some(field),
+            },
+            None => None,
+        };
+        let waits = |(facts, _): &&(Arc<Facts>, Arc<Occ>)| {
+            facts.completed_row.is_none()
+                && _output_names(ast, facts).is_none_or(|names| names.contains(&node.field))
+        };
+        let value = if let (None, Some((_, target))) = (&field, input.as_ref().filter(waits)) {
+            awaited.push((read, Arc::clone(target)));
             ValueTypeOrDiagnostic::Diagnostic(captured_field_diagnostic(
                 &node.capture,
                 &node.field,
                 &node.span,
                 false,
             ))
-        } else if schema.is_none() {
+        } else if facts.is_none() {
             ValueTypeOrDiagnostic::ValueType(Arc::clone(&_UNKNOWN_CAPTURED_VALUE))
-        } else if let Some(field) = field {
+        } else if let Some(field) = &field {
             if is_nested_relation_field(Some(field)) {
                 let definition = table_or_query(&owner.definition).expect("a let's body");
                 ValueTypeOrDiagnostic::Diagnostic(nested_reference_diagnostic(
@@ -4076,7 +4120,125 @@ pub fn _capture_environment(
         };
         types.insert(read, value);
     }
-    Some(types)
+    Some((types, awaited))
+}
+
+/// What is known of an output before its relation's completion.
+enum OutputField {
+    /// A relation on the way to it has no facts yet.
+    Pending,
+    Unknown,
+    Known(Arc<ProjectRowField>),
+}
+
+/// The output `name` of a relation, followed through relations over JOINs, whose rows are known
+/// only after completion, to the row that has it: nullable where an outer JOIN on the way may
+/// leave that row out.
+fn _output_field(
+    ast: &Ast,
+    facts: &Arc<Facts>,
+    name: &str,
+    scopes: &ProjectModuleResolutionScopes,
+    completed: &[Arc<Facts>],
+) -> OutputField {
+    let (mut facts, mut name) = (Arc::clone(facts), name.to_owned());
+    let mut extended = false;
+    let mut read = Vec::new();
+    // Relations that read each other in a circle have facts too, and no row.
+    while !read.contains(&(Arc::as_ptr(&facts), name.clone())) {
+        read.push((Arc::as_ptr(&facts), name.clone()));
+        if let Some(schema) = _read_block_schema(ast, &facts).filter(|schema| !schema.is_unknown) {
+            return match schema.fields.get(&name) {
+                Some(field) if extended => OutputField::Known(Arc::new(ProjectRowField {
+                    nullability: ProjectRowFieldNullability::Nullable,
+                    ..(**field).clone()
+                })),
+                Some(field) => OutputField::Known(Arc::clone(field)),
+                None => OutputField::Unknown,
+            };
+        }
+        let (Some(definition), Some((environment, _))) = (
+            table_or_query(&facts.owner.definition),
+            scopes.get(&facts.owner.identity.module_path),
+        ) else {
+            return OutputField::Unknown;
+        };
+        let body = clauses(ast, &definition);
+        let mut items = (body.select_items.iter())
+            .filter(|item| _projection_output_name(ast, **item).as_deref() == Some(&name));
+        let (Some(item), None) = (items.next(), items.next()) else {
+            return OutputField::Unknown;
+        };
+        let (binding, field) = match ast.get(*item).expression {
+            Expr::NameExpr(id) => (None, ast.get(id).name.clone()),
+            Expr::DottedNameExpr(id) => match ast.get(id).parts.as_slice() {
+                [binding, field] => (Some(binding), field.clone()),
+                _ => return OutputField::Unknown,
+            },
+            _ => return OutputField::Unknown,
+        };
+        let lets = body.let_clause.map(|clause| &ast.get(clause).bindings);
+        if binding.is_none()
+            && (lets.into_iter().flatten()).any(|value| ast.get(*value).name == field)
+        {
+            return OutputField::Unknown;
+        }
+        let mut inputs = vec![(
+            relation_qualifier(ast, &definition),
+            (environment.find_from_clause(ast, body.from_clause).iter())
+                .map(|item| Arc::clone(&item.target_symbol))
+                .collect::<Vec<_>>(),
+        )];
+        inputs.extend(body.join_clauses.iter().map(|join| {
+            let join = ast.get(*join);
+            let targets =
+                environment.find_scoped_relation_name(&facts.owner, &join.target_relation_name);
+            (join.target_binding_name.clone(), targets)
+        }));
+        let filters = |position: usize| {
+            position > 0
+                && crate::_project::relation_captures::_FILTERING_JOINS
+                    .contains(&ast.get(body.join_clauses[position - 1]).kind)
+        };
+        let mut origin = None;
+        for (position, (own, targets)) in inputs.iter().enumerate() {
+            if filters(position) || binding.is_some_and(|binding| binding != own) {
+                continue;
+            }
+            let [target] = targets.as_slice() else {
+                return OutputField::Unknown;
+            };
+            let Some(input) = _find_exact_owner(completed, &target.target_occurrence) else {
+                return OutputField::Pending;
+            };
+            if binding.is_none() {
+                match _output_names(ast, &input) {
+                    None => return OutputField::Unknown,
+                    Some(names) if !names.contains(&field) => continue,
+                    Some(_) if origin.is_some() => return OutputField::Unknown,
+                    Some(_) => {}
+                }
+            }
+            origin = Some((position, input));
+        }
+        let Some((position, input)) = origin else {
+            return OutputField::Unknown;
+        };
+        extended |= null_extended_positions(ast, body.join_clauses).contains(&(position as i64));
+        (facts, name) = (input, field);
+    }
+    OutputField::Unknown
+}
+
+/// The names of the outputs of a relation, where they are known before completion.
+fn _output_names(ast: &Ast, facts: &Arc<Facts>) -> Option<Vec<String>> {
+    if let Some(schema) = _read_block_schema(ast, facts).filter(|schema| !schema.is_unknown) {
+        return Some(schema.fields.keys().cloned().collect());
+    }
+    let definition = table_or_query(&facts.owner.definition)?;
+    (clauses(ast, &definition).select_items.iter())
+        .map(|item| _projection_output_name(ast, *item))
+        .collect()
 }
 
 /// py: `_project/module_semantic_fact_preservation.py:3858`
@@ -4648,9 +4810,7 @@ pub fn _scalar_read_facts(
             .target_symbol
             .as_ref()
             .and_then(|symbol| _find_exact_owner(completed, &symbol.target_occurrence));
-        let schema = target
-            .as_ref()
-            .and_then(|target| _read_block_schema(ast, target));
+        let schema = target.as_ref().and_then(|target| _read_row(ast, target));
         let (mut column, mut value_type, mut diagnostic) = (None, None, None);
         let known = |column: &Arc<ProjectRowField>| {
             let typed = project_row_field_to_semantic_value_type(
@@ -4718,7 +4878,17 @@ pub fn _scalar_read_facts(
                                 None,
                             ));
                         }
-                        Some(found) => value_type = known(found),
+                        Some(found) => match found.none_read(&expression.relation_name) {
+                            None => value_type = known(found),
+                            Some(none) => {
+                                diagnostic = Some(_scalar_read_diagnostic(
+                                    ast,
+                                    Expr::RelationScalarExpr(id),
+                                    "PIE-S2348",
+                                    &none,
+                                ));
+                            }
+                        },
                     }
                 } else if target.is_some() {
                     // A read block whose row is not concrete here (a set, an authored JOIN, a
@@ -4794,7 +4964,7 @@ pub fn _collect_read_facts(
         if let Some(target) = &target
             && _is_local_let(&target.owner, owner)
         {
-            let schema = _concrete_relation_schema(target);
+            let schema = _read_row(ast, target).filter(|schema| !schema.is_unknown);
             let name = &ast.get(expression).relation_name;
             let layer = match (&schema, &body) {
                 (None, Some(body)) => _selected_nested_field(ast, target, body),
@@ -4823,8 +4993,19 @@ pub fn _collect_read_facts(
                     "PIE-S2803",
                     &format!(
                         "Collect relation read {name} is not yet available: the columns of {name} \
-                         are not known before completion. {}",
-                        crate::_project::relation_captures::KNOWN_COLUMNS_HINT
+                         are not known before completion."
+                    ),
+                    None,
+                ));
+            } else if body.is_none() {
+                diagnostic = Some(_collect_diagnostic(
+                    ast,
+                    expression,
+                    "PIE-S2804",
+                    &format!(
+                        "Relation let {name} read by `collect` has no ORDER BY, and a set \
+                         operation and a VALUES body take none: read {name} with `from` in \
+                         another let that ends in `order by`, and collect that let."
                     ),
                     None,
                 ));
@@ -4888,16 +5069,14 @@ pub fn _unique_collect_order(
     target: &Arc<Facts>,
     body: &_DerivedRelation,
     shapes: &IndexMap<NodeId, Id<ShapeDef>>,
-) -> bool {
-    let Some(state) = &target.input_state else {
-        return false;
-    };
-    let Some(schema) = &state.schema else {
-        return false;
-    };
+) -> Option<SourceKey> {
+    let state = target.input_state.as_ref()?;
+    let schema = state.schema.as_ref()?;
     let clauses = clauses(ast, body);
-    let Some(order_by) = clauses.order_by_clause else {
-        return false;
+    let order_by = clauses.order_by_clause?;
+    let resolved = &target.resolution.as_ref()?.target_symbol.target_occurrence;
+    let OccDef::Definition(Definition::SourceDef(source)) = resolved.definition else {
+        return None;
     };
     if schema.is_unknown
         || state.reason != ProjectRelationRowSchemaReason::DirectSourceConcrete
@@ -4911,7 +5090,7 @@ pub fn _unique_collect_order(
             )
         })
     {
-        return false;
+        return None;
     }
     let from = ast.get(clauses.from_clause);
     let qualifier = from
@@ -4950,23 +5129,23 @@ pub fn _unique_collect_order(
             .and_then(|field| field.field_def)
             .and_then(|field_def| shapes.get(&field_def.raw()).copied());
         let (Some(field), Some(owner)) = (field, owner) else {
-            return false;
+            return None;
         };
         if shape.is_some_and(|shape| shape != owner)
             || field.nullability != ProjectRowFieldNullability::NonNull
         {
-            return false;
+            return None;
         }
         shape = Some(owner);
         names.insert(field.name.as_str());
-        if ast.get(owner).items.iter().any(|unique| {
-            matches!(unique, ShapeItem::UniqueDef(id)
-                if ast.get(*id).field_names.iter().all(|name| names.contains(name.as_str())))
-        }) {
-            return true;
+        let covered = (ast.get(owner).uniques().into_iter()).find(|unique| {
+            (ast.get(*unique).field_names.iter()).all(|name| names.contains(name.as_str()))
+        });
+        if let Some(unique) = covered {
+            return Some((source, unique));
         }
     }
-    false
+    None
 }
 
 /// py: `_project/module_semantic_fact_preservation.py:4598`
@@ -5097,6 +5276,12 @@ pub fn _read_block_schema(ast: &Ast, target: &Arc<Facts>) -> Option<Arc<ProjectR
         OccDef::ValuesRelationDef(definition) => ProjectValuesRelation::new(ast, definition).schema,
         _ => None,
     }
+}
+
+/// [`_read_block_schema`], or the row that an earlier completion found.
+fn _read_row(ast: &Ast, target: &Arc<Facts>) -> Option<Arc<ProjectRowSchema>> {
+    let completed = target.completed_row.as_ref();
+    _read_block_schema(ast, target).or_else(|| Some(Arc::clone(&completed?.schema)))
 }
 
 /// py: `_project/module_semantic_fact_preservation.py:4742`
@@ -5344,6 +5529,7 @@ pub fn _build_derived_relation_facts(
         let built = clause_facts::with_single_file_grouping_diagnostics(
             ast,
             &ready,
+            &base_row_fact.state,
             &input_schema,
             Some(&let_scope),
         );
@@ -5473,6 +5659,13 @@ pub fn _build_derived_relation_facts(
         &let_scope,
     );
     let named_window_namespace = named_window_namespace(ast, &definition)?;
+    let refused = _named_window_diagnostics(ast, &definition, named_window_namespace.as_ref());
+    if !refused.is_empty() {
+        helper_diagnostics.extend(refused);
+        if base_state.status == ProjectRelationRowSchemaStatus::Concrete {
+            base_state = _unknown_window_state(ProjectRelationRowSchemaReason::InvalidWindowOutput);
+        }
+    }
     let (window_state, window_outputs) = _window_output_facts(
         ast,
         owner,
@@ -5639,6 +5832,11 @@ pub fn _nonconcrete_relation_facts(
         false,
     );
     helper_diagnostics.extend(_no_group_satisfying_diagnostics(ast, &definition));
+    helper_diagnostics.extend(_named_window_diagnostics(
+        ast,
+        &definition,
+        named_window_namespace.as_ref(),
+    ));
     Ok(Arc::new(Facts {
         resolution: resolution.cloned(),
         input_state: input_state.cloned(),
@@ -5664,6 +5862,29 @@ pub fn _nonconcrete_relation_facts(
         captured_value_types: captures.clone(),
         ..Facts::base(owner, base_row_fact, helper_diagnostics)
     }))
+}
+
+/// The errors of the named windows of a relation, whose window outputs then have no value. One with
+/// a JOIN or a QUALIFY reports them there.
+fn _named_window_diagnostics(
+    ast: &Ast,
+    definition: &_DerivedRelation,
+    namespace: Option<&crate::py::ResolvedNamedWindowNamespaceOrNamedWindowResolutionFailure>,
+) -> Vec<Arc<Diagnostic>> {
+    use crate::py::ResolvedNamedWindowNamespaceOrNamedWindowResolutionFailure as Namespace;
+    use pietto_semantic::py::NamedWindowResolutionFailureOrNamedWindowUseResolutionFailure as Failure;
+    let clauses = clauses(ast, definition);
+    match namespace {
+        Some(Namespace::NamedWindowResolutionFailure(failure))
+            if clauses.join_clauses.is_empty() && clauses.qualify_clause.is_none() =>
+        {
+            pietto_semantic::semantic::window_analysis::named_window_resolution_diagnostics(
+                ast,
+                &Failure::NamedWindowResolutionFailure(Arc::clone(failure)),
+            )
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// py: `_project/module_semantic_fact_preservation.py:5182`
@@ -5820,7 +6041,7 @@ pub fn _select_facts(
 ) {
     use crate::_project::row_expression_type_facts::{
         add_shape_typed_diagnostics, build_project_row_expression_value_types,
-        project_row_schema_to_semantic_row_schema, scalar_read_types_within,
+        project_row_schema_to_semantic_row_schema, scalar_read_types_within, type_unread_none,
     };
     use pietto_semantic::semantic::aggregates::{child_expressions, contains_semantic_aggregate};
     use pietto_semantic::semantic::expressions::{TypeMap, infer_row_expression_lets};
@@ -6103,15 +6324,18 @@ pub fn _select_facts(
             }
         }
         let retained = failed.as_ref().unwrap_or(&expression_types);
+        let mut selected: TypeMap = (retained.iter())
+            .filter(|(node, _)| selected_nodes.contains(&node.raw()))
+            .map(|(node, value)| (*node, Arc::clone(value)))
+            .collect();
+        if (fact.field.as_ref()).is_some_and(|field| field.is_untyped_none()) {
+            type_unread_none(&mut selected);
+        }
         contexts.push(Arc::new(ProjectModuleSelectExpressionFact {
             selection: Arc::clone(&fact),
             input_schema: input_schema.cloned(),
             let_scope: Arc::clone(let_scope),
-            expression_value_types: retained
-                .iter()
-                .filter(|(node, _)| selected_nodes.contains(&node.raw()))
-                .map(|(node, value)| (*node, Arc::clone(value)))
-                .collect(),
+            expression_value_types: selected,
             diagnostics: expression_diagnostics,
         }));
         facts.push(fact);
@@ -6203,7 +6427,7 @@ pub fn nested_reference_facts(
                         None
                     };
                     if let Some(place) = place
-                        && !nested.unique_order
+                        && nested.unique_order.is_none()
                     {
                         seen.insert(leaf.raw());
                         found.push(nested_order_diagnostic(ast, leaf, place));
@@ -6619,13 +6843,18 @@ pub fn _order_expression_reference_facts(
     relation_qualifier: &str,
     input_schema: &Arc<ProjectRowSchema>,
     let_scope: &Arc<crate::_project::let_scope_facts::ProjectRelationLetScopeFacts>,
-) -> Vec<Arc<ProjectModuleOrderReferenceFact>> {
+) -> Vec<Arc<ProjectModuleExpressionReferenceFact>> {
     #[cfg(feature = "forge-counters")]
     pietto_semantic::forge_counters::hit(
         "module_semantic_fact_preservation._order_expression_reference_facts",
     );
-    _expression_reference_candidates(
+    _expression_reference_facts(
         ast,
+        owner,
+        &crate::py::Role::ProjectModuleOrderReferenceRole(
+            ProjectModuleOrderReferenceRole::OrderValue,
+        ),
+        container_ordinal,
         ast.get(item).expression,
         relation_qualifier,
         Some(input_schema),
@@ -6634,23 +6863,6 @@ pub fn _order_expression_reference_facts(
         &let_scope.bindings,
         &[],
     )
-    .into_iter()
-    .zip(0..)
-    .map(|(candidate, ordinal)| {
-        Arc::new(ProjectModuleOrderReferenceFact {
-            owner: Arc::clone(owner),
-            item,
-            container_ordinal,
-            dependency_ordinal: ordinal,
-            expression: candidate.leaf,
-            local_name: candidate.local_name,
-            input_field: candidate.input_field,
-            let_candidates: candidate.matching_lets,
-            status: candidate.status,
-            role: ProjectModuleOrderReferenceRole::OrderValue,
-        })
-    })
-    .collect()
 }
 
 /// One reference candidate bucket of `_expression_reference_candidates` (Python yields it as a

@@ -18,7 +18,6 @@ use pietto_emit::_project::project_sql_emission::{
 };
 use pietto_emit::_project::project_sql_emission_contract::{Blocker, PreparedEmission};
 use pietto_emit::_project::project_sql_emission_paired::closed;
-use pietto_emit::_project::project_sql_emission_sum_forms::Lv;
 use pietto_emit::_project::project_sql_emission_verification::verify_project_sql_emission;
 use pietto_exec::_project::project_execution_template::{
     bind_values, prepare_compiled_template, prepare_live_template,
@@ -89,25 +88,6 @@ fn document(outcome: &Arc<EmissionOutcome>) -> Value {
 
 fn status(document: &Value) -> String {
     s(get(document, "status").expect("status"))
-}
-
-/// `_s03_blockers(outcome)`.
-fn s03_blockers(outcome: &Arc<EmissionOutcome>) -> Vec<(String, String, i64, i64)> {
-    let document = document(outcome);
-    let Some(Value::Array(blockers)) = get(&document, "blockers") else {
-        panic!("blockers")
-    };
-    (blockers.iter())
-        .map(|blocker| {
-            let location = get(blocker, "location").expect("location");
-            (
-                s(get(blocker, "code").expect("code")),
-                s(get(get(blocker, "subject").expect("subject"), "detail").expect("detail")),
-                int(get(location, "line").expect("line")),
-                int(get(location, "column").expect("column")),
-            )
-        })
-        .collect()
 }
 
 fn verified(outcome: &Arc<EmissionOutcome>) -> (Arc<dyn EmissionArtifact>, Vec<String>, bool) {
@@ -226,16 +206,12 @@ fn test_mysql_float_statistics_work_for_execution_only() {
 
 /// tests/test_sql_grouped.py::test_mysql_s03_forms_are_derived_once_per_aggregation
 ///
-/// Retired half: the `mysql_s03_statement` / `mysql_s03_compiled` / pure `_mysql_s03` call
-/// counts are a Python performance law (D-l5fx-pcore-2 (a)). Public half: with the shared form
-/// law open (`sum_forms.paired` answers True), C1 with one conditional sum and with forty are
-/// each accepted by every reader.
+/// Every reader accepts one conditional sum over a JOIN, and forty.
 #[test]
 fn test_mysql_s03_forms_are_derived_once_per_aggregation() {
     let all = recorded("test_mysql_s03_forms_are_derived_once_per_aggregation");
     let calls = &all[0].1;
     assert_eq!((all.len(), calls.len()), (1, 2));
-    let _paired = patch::<fn(&Lv, bool, &Lv, &Lv) -> bool>("sum_forms.paired", |_, _, _, _| true);
     for (count, call) in [1, 40].into_iter().zip(calls) {
         assert_eq!(
             call.0.matches(" for o in group if o.flag)\n").count(),
@@ -245,48 +221,14 @@ fn test_mysql_s03_forms_are_derived_once_per_aggregation() {
     }
 }
 
-/// tests/test_sql_grouped.py::test_mysql_s03_join_forms_need_the_paired_tables_whole
-///
-/// The forged bundle's emission observation (`portable.export_emission_observation`) and its
-/// pure-boundary refusal ("sum result") are the test-side readers' and retire with them.
+/// Every reader accepts a conditional sum whose joined tables have more fields than the ones of
+/// 0.2.3's list, which refused the second program.
 #[test]
-fn test_mysql_s03_join_forms_need_the_paired_tables_whole() {
+fn mysql_conditional_sums_over_joins_need_no_listed_table() {
     let all = recorded("test_mysql_s03_join_forms_need_the_paired_tables_whole");
     let ids: Vec<&str> = all.iter().map(|(id, _)| id.as_str()).collect();
     assert_eq!(ids, ["[c1_wider_orders]", "[t2_wider_orders]"]);
     for (id, calls) in &all {
-        let outcome = emit(&calls[0]);
-        if id == "[c1_wider_orders]" {
-            assert_eq!(calls.len(), 1);
-            readers_accept(&outcome, id);
-            continue;
-        }
-        assert_eq!(
-            s03_blockers(&outcome),
-            [(
-                "PIE-B1004".to_owned(),
-                "sum_range_proof_missing".to_owned(),
-                24,
-                9
-            )]
-        );
-        assert_eq!(calls[1], calls[0], "the forged world is the same program");
-        let (forged, build) = {
-            let _s03 =
-                patch::<fn(&Ast, &PreparedEmission) -> bool>("rows.mysql_s03_statement", |_, _| {
-                    true
-                });
-            let forged = emit(&calls[1]);
-            assert!(forged.artifact.is_some(), "{id}: {:?}", forged.blockers);
-            let build = built(&forged);
-            (forged, build)
-        };
-        assert!(!verified(&forged).2, "{id}");
-        assert_py_err!(
-            prepare_live_template(&artifact(&forged), None, None, &supported()),
-            ["BindingError"],
-            "^BINDING_ARTIFACT$"
-        );
-        assert_compiled_argument_refused(&build, id);
+        readers_accept(&emit(&calls[0]), id);
     }
 }

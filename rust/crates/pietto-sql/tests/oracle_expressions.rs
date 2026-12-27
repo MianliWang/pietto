@@ -54,7 +54,11 @@ fn postgres_float_windows(id: &str, sql: String) -> String {
         "inline/ad6f142aee2d72e2.pietto" => (around, &["\"score\""]),
         "edges/my_expressions.pietto" | "edges/pg_windows.pietto" => (
             by_id,
-            &["(\"price\" + 1.5)", "(\"price\" * 2.0)", "(\"qty\" + 1.5)"],
+            &[
+                "(\"price\" + CAST('1.5' AS pg_catalog.float8))",
+                "(\"price\" * CAST('2.0' AS pg_catalog.float8))",
+                "(\"qty\" + CAST('1.5' AS pg_catalog.float8))",
+            ],
         ),
         _ => return sql,
     };
@@ -100,12 +104,14 @@ fn slot<'a>(relation: &'a RelationIR, name: &str, index: usize) -> &'a Expressio
 
 #[test]
 fn expressions_match_the_oracle() {
+    let _floats = pietto_syntax::forge_float_literals::read();
     let text = dump_text();
     let quiet = crate::thread_hook::thread_panic_hook(|_| {});
     let (mut matched, mut blocked, mut total) = (0, 0, 0);
     let mut mismatches = Vec::new();
     for line in text.lines() {
-        let record = parse(line);
+        let mut record = parse(line);
+        crate::recorded_orders::ir(&mut record, false);
         let Some(exprs) = lookup(&record, "exprs") else {
             continue;
         };

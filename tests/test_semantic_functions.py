@@ -180,9 +180,9 @@ def test_calendar_parts_and_months_between_read_dates_and_timestamps() -> None:
         ("Int", "nullable"),
         ("Int", "nullable"),
         ("Int", "non_null"),
-        # Arithmetic over them is of unknown nullability, as `year(x) + 1` is.
-        ("Int", "unknown"),
-        ("Int", "unknown"),
+        # Arithmetic over them is None where they are, as `year(x) + 1` is.
+        ("Int", "non_null"),
+        ("Int", "nullable"),
     ]
 
 
@@ -197,7 +197,7 @@ def test_calendar_parts_and_months_between_read_dates_and_timestamps() -> None:
         (
             "microsecond(id)",
             "Invalid argument type for function microsecond at position 1: "
-            "expected Timestamp, got Int",
+            "expected Timestamp, got Int; write `microseconds(n)` for a Duration",
         ),
         (
             "quarter(id)",
@@ -230,11 +230,12 @@ def test_calendar_parts_and_months_between_refuse_other_arguments(
     call: str, message: str
 ) -> None:
     result = check(_CALENDAR + f"        value = {call}\n")
+    hint = message[message.index("write `") :] if "; write `" in message else None
 
     assert [
         (d.code, d.location.line, d.location.column, d.message, d.suggestion)
         for d in result.diagnostics
-    ] == [("PIE-S2104", 10, 17, message, None)]
+    ] == [("PIE-S2104", 10, 17, message, hint)]
 
 
 _WEEKDAY = "write `weekday(x)`, Monday 0 to Sunday 6"
@@ -306,24 +307,41 @@ _ROUND = (
     "Float value, or round(value, digits) with a Decimal value and digits an Int "
     "literal from -30 to 30"
 )
+_ROUND_FLOAT = (
+    "write `round({} * 100.0) / 100.0` (not on SQLite), or declare the field a Decimal"
+)
 
 
 # Every refused value or digits names the forms to write; a Float takes none.
 @pytest.mark.parametrize(
     ("call", "expected"),
     [
-        ("round(ratio, 2)", [("PIE-S2104", _ROUND)]),
-        ("round(id)", [("PIE-S2104", _ROUND)]),
+        (
+            "round(ratio, 2)",
+            [("PIE-S2104", f"{_ROUND}; {_ROUND_FLOAT.format('ratio')}")],
+        ),
+        (
+            "round(id)",
+            [
+                (
+                    "PIE-S2104",
+                    _ROUND + "; `id` is an Int, which has nothing to round",
+                )
+            ],
+        ),
         ("round(amount, 31)", [("PIE-S2104", _ROUND)]),
         ("round(amount, id)", [("PIE-S2104", _ROUND)]),
         ("round(ratio)", []),
         ("round(amount, 2)", []),
         (
             "round(avg(ratio), 2)",
-            [("PIE-S2104", _ROUND)],
+            [("PIE-S2104", f"{_ROUND}; {_ROUND_FLOAT.format('x')}")],
         ),
         # An aggregate refused by its position or its own check is the error.
-        ("round(avg(amount), 2) if True else 0", [("PIE-S2310", ANY)]),
+        (
+            "round(avg(amount), 2) if any(o.amount > 0 for o in values) else 0",
+            [("PIE-S2310", ANY)],
+        ),
         ("round(avg(avg(amount)), 2)", [("PIE-S2311", ANY)]),
         ("round(avg(name), 2)", [("PIE-S2314", ANY)]),
     ],
@@ -432,7 +450,7 @@ def test_string_agg_checks_a_known_bad_delimiter_beside_an_unknown_value() -> No
             "expected two Text arguments",
         ),
         (
-            "string_agg(email, coalesce(nothing if True else None), order by count)",
+            "string_agg(email, coalesce(nothing if True else None, None), order by count)",
             "expected two Text arguments",
         ),
         ('string_agg(email, ",")', "expected ORDER BY key"),
@@ -497,7 +515,7 @@ def test_string_agg_remains_legal_beside_an_unrelated_def() -> None:
         "def f(value: Int) -> Int:\n    return value\n" + SOURCE + "table projected:\n"
         "    from users\n"
         "    select:\n"
-        '        summary = string_agg(email, ",", order by count desc, count)\n'
+        '        summary = string_agg(email, ",", order by count desc, email)\n'
     )
 
     assert result.diagnostics == ()
@@ -525,7 +543,7 @@ def test_text_constructor_keeps_authored_def_priority_and_rejects_non_int() -> N
     assert [(item.code, item.message) for item in refused.diagnostics] == [
         (
             "PIE-S2105",
-            "Invalid cast from Text to Text: only Int-to-Text conversion is supported",
+            "Invalid cast from Text to Text: only Int-to-Text conversion is supported; `email` is a Text already",
         )
     ]
 
@@ -534,7 +552,8 @@ def test_text_constructor_keeps_authored_def_priority_and_rejects_non_int() -> N
     ("value", "source"),
     (
         ("None", "null"),
-        ("1.5", "Float"),
+        ("1.5", "Decimal"),
+        ("Float(1.5)", "Float"),
     ),
 )
 def test_text_constructor_reports_its_own_conversion_hint(
@@ -550,7 +569,13 @@ def test_text_constructor_reports_its_own_conversion_hint(
     assert [(item.code, item.message) for item in result.diagnostics] == [
         (
             "PIE-S2105",
-            f"Invalid cast from {source} to Text: only Int-to-Text conversion is supported",
+            f"Invalid cast from {source} to Text: only Int-to-Text conversion is supported"
+            + (
+                ""
+                if source == "null"
+                else "; `Text(n)` writes an Int only; select another value and let your "
+                "program write it"
+            ),
         )
     ]
 
@@ -583,43 +608,46 @@ def test_unknown_function_reports_pie_s2103() -> None:
     ] == [("PIE-S2103", "error", "Unknown function: normalize")]
 
 
-_AGGREGATES = (
-    "the available aggregates are avg, count, count_distinct, first, last, max, "
-    "median, min, pstdev, pvariance, quantile, stddev, string_agg, sum and "
-    "variance"
-)
 _QUANTILE = (
     "write `quantile(x, q)`, the interpolated quantile (pandas `Series.quantile`) "
     "with q a Float literal from 0.0 to 1.0; "
 )
-_SAMPLE = "write `stddev`, the sample standard deviation (Python `statistics.stdev`)"
+# Each takes a Float on every target that has it, and `count` is an Int.
+_SAMPLE = (
+    "write `stddev(Float(count))` (not on SQLite), the sample standard deviation (Python "
+    "`statistics.stdev`)"
+)
 # A name with a sample and a population meaning names both and picks neither.
 _VAR = (
-    "pandas `var()` is the sample variance: write `variance(x)`; numpy `var` is "
-    "the population variance: write `pvariance(x)`"
+    "pandas `var()` is the sample variance: write `variance(Float(count))` (not on SQLite); "
+    "numpy `var` is the population variance: write `pvariance(Float(count))` (not on SQLite)"
 )
 _VARIANCE = (
-    "write lowercase `variance(x)` for the sample variance (PostgreSQL "
-    "`VARIANCE`, pandas `var()`); MySQL `VARIANCE` and numpy `var` are the "
-    "population variance: write `pvariance(x)`"
+    "write lowercase `variance(Float(count))` (not on SQLite) for the sample variance "
+    "(PostgreSQL `VARIANCE`, pandas `var()`); MySQL `VARIANCE` and numpy `var` are the "
+    "population variance: write `pvariance(Float(count))` (not on SQLite)"
 )
 _STD = (
-    "pandas `std()` is the sample deviation: write `stddev(x)`; numpy `std` and "
-    "MySQL `STD` are the population deviation: write `pstdev(x)`"
+    "pandas `std()` is the sample deviation: write `stddev(Float(count))` (not on SQLite); "
+    "numpy `std` and MySQL `STD` are the population deviation: write "
+    "`pstdev(Float(count))` (not on SQLite)"
 )
 _STDDEV = (
-    "write lowercase `stddev(x)` for the sample deviation (PostgreSQL `STDDEV`, "
-    "pandas `std()`); MySQL `STDDEV` and numpy `std` are the population "
-    "deviation: write `pstdev(x)`"
+    "write lowercase `stddev(Float(count))` (not on SQLite) for the sample deviation "
+    "(PostgreSQL `STDDEV`, pandas `std()`); MySQL `STDDEV` and numpy `std` are the "
+    "population deviation: write `pstdev(Float(count))` (not on SQLite)"
 )
 _SAMPLE_VARIANCE = (
-    "write `variance(x)`, the sample variance (Python `statistics.variance`)"
+    "write `variance(Float(count))` (not on SQLite), the sample variance (Python "
+    "`statistics.variance`)"
 )
 _POPULATION_VARIANCE = (
-    "write `pvariance(x)`, the population variance (Python `statistics.pvariance`)"
+    "write `pvariance(Float(count))` (not on SQLite), the population variance (Python "
+    "`statistics.pvariance`)"
 )
 _POPULATION_DEVIATION = (
-    "write `pstdev(x)`, the population standard deviation (Python `statistics.pstdev`)"
+    "write `pstdev(Float(count))` (not on SQLite), the population standard deviation "
+    "(Python `statistics.pstdev`)"
 )
 _SPREAD_HABITS = (
     ("var(count)", _VAR),
@@ -637,14 +665,15 @@ _SPREAD_HABITS = (
     ("stddev_pop(count)", _POPULATION_DEVIATION),
     ("pstddev(count)", _POPULATION_DEVIATION),
     ("statistics.pstdev(count)", _POPULATION_DEVIATION),
-    ("PVARIANCE(count)", "write lowercase `pvariance(x)`"),
-    ("PStdev(count)", "write lowercase `pstdev(x)`"),
+    ("PVARIANCE(count)", "write lowercase `pvariance(Float(count))` (not on SQLite)"),
+    ("PStdev(count)", "write lowercase `pstdev(Float(count))` (not on SQLite)"),
 )
 _COLLECT = (
     "a Collect read is the select item `name = collect relation` in an "
     "EXPLICIT_MODULES project"
 )
-_NOW = "write `now()`, the UTC time when the query runs"
+_NOW = "write `now()` (not on SQLite), the UTC time when the query runs"
+_TODAY = "write `date_of(now())` (not on SQLite), the UTC date when the query runs"
 
 
 @pytest.mark.parametrize(
@@ -657,7 +686,7 @@ _NOW = "write `now()`, the UTC time when the query runs"
             "it is a table function, read with `from generate_series(start, stop, "
             "step) as n` in an EXPLICIT_MODULES project",
         ),
-        ("mean(count)", _AGGREGATES),
+        ("mean(count)", "write `avg(count)`"),
         # Lane F: the sample spellings name `stddev`.
         ("stdev(count)", _SAMPLE),
         ("stddev_samp(count)", _SAMPLE),
@@ -675,8 +704,8 @@ _NOW = "write `now()`, the UTC time when the query runs"
         ),
         # A name written with capitals gets the hint of its lowercase spelling.
         ("LENGTH(email)", "use `len(Text)` instead"),
-        ("Median(count)", _AGGREGATES),
-        ("QUANTILE(count, 0.5)", _AGGREGATES),
+        ("Median(count)", "did you mean `median`?"),
+        ("QUANTILE(count, 0.5)", "write `quantile(...)` in lowercase"),
         # The SQL and numpy percentile spellings name `quantile`.
         *(
             (f"{name}(count)", _QUANTILE + "`median(x)` is `quantile(x, 0.5)`")
@@ -720,9 +749,10 @@ _NOW = "write `now()`, the UTC time when the query runs"
         ("utc_now()", _NOW),
         ("datetime.now()", _NOW),
         ("datetime.utcnow()", _NOW),
-        ("today()", "write `date_of(now())`, the UTC date when the query runs"),
-        ("date.today()", "write `date_of(now())`, the UTC date when the query runs"),
-        ("NOW()", "write `now()` in lowercase"),
+        ("today()", _TODAY),
+        ("date.today()", _TODAY),
+        ("datetime.date.today()", _TODAY),
+        ("NOW()", "write `now()` in lowercase (not on SQLite)"),
     ],
 )
 def test_unknown_function_of_a_sql_or_python_habit_names_the_pietto_form(
@@ -1032,12 +1062,17 @@ def test_same_value_is_a_bool_that_is_never_none() -> None:
     assert set(_types(source)) == {("Bool", "non_null")}
 
 
-def test_same_value_in_join_on_matches_no_key() -> None:
+def test_same_value_in_join_on_matches_a_key_that_is_never_none() -> None:
     # NULL-safe equality may match many rows of a unique key that admits NULL,
-    # so it is no key match and an aggregate over the JOIN is refused.
+    # so it is no key match and an aggregate over the JOIN is refused; `==` is one.
+    source = _SAME_VALUE_SOURCE.replace(
+        "    item_id: Int | None\n",
+        "    item_id: Int | None\n    k = unique(item_id)\n",
+    )
+
     def joined(predicate: str) -> list[tuple[str, int]]:
         result = check(
-            _SAME_VALUE_SOURCE + "query joined:\n"
+            f"{source}query joined:\n"
             "    from items\n"
             "    let tag = tags\n"
             f"    left join tag on {predicate}\n"
@@ -1049,7 +1084,9 @@ def test_same_value_in_join_on_matches_no_key() -> None:
         return [(item.code, item.location.line) for item in result.diagnostics]
 
     assert joined("tag.id == items.owner_id") == []
-    assert joined("same_value(tag.id, items.owner_id)") == [("PIE-S2381", 27)]
+    assert joined("same_value(tag.id, items.owner_id)") == []
+    assert joined("tag.item_id == items.owner_id") == []
+    assert joined("same_value(tag.item_id, items.owner_id)") == [("PIE-S2381", 28)]
 
 
 def test_same_value_in_where_does_not_reject_unmatched_left_join_rows() -> None:
@@ -1113,7 +1150,7 @@ def test_same_value_in_where_does_not_reject_unmatched_left_join_rows() -> None:
             "expected comparable operands",
         ),
         (
-            "same_value(amount / 2, code)",
+            "same_value(amount * 2, code)",
             "Invalid argument types for function same_value: "
             "expected comparable operands",
         ),
@@ -1223,9 +1260,9 @@ def test_concat_joins_text_and_is_null_when_any_argument_is() -> None:
             "expected Text, got Bool",
         ),
         (
-            "concat(code, amount / 2)",
+            "concat(code, amount * 2)",
             "Invalid argument type for function concat at position 2: "
-            "expected Text, got numeric",
+            "expected Text, got Decimal",
         ),
     ],
 )
@@ -1282,8 +1319,7 @@ def test_lpad_and_add_months_keep_their_types_and_none() -> None:
 
 _FILL = 'fill must be a one-character Text literal, such as "0"'
 _RJUST = (
-    "write `lpad(s, width, fill)`, which pads like Python `str.rjust` and never "
-    "truncates"
+    'write `lpad(code, 5, "0")`, which pads like Python `str.rjust` and never truncates'
 )
 
 
@@ -1344,11 +1380,17 @@ def test_lpad_and_add_months_refuse_their_variants(
     [
         (
             "    select:\n        v = not concat(t, u)\n",
-            ("PIE-S2105", "Invalid operands for operator not: expected Bool operand"),
+            (
+                "PIE-S2105",
+                'Invalid operands for operator not: expected Bool operand; a condition is a test: write `x != ""`',
+            ),
         ),
         (
             "    where concat(t, u)\n    select:\n        t\n",
-            ("PIE-S2202", "Expected Bool expression in where clause"),
+            (
+                "PIE-S2202",
+                'Expected Bool expression in where clause; a condition is a test: write `x != ""`',
+            ),
         ),
     ],
 )
@@ -1441,7 +1483,16 @@ _NEST = (
             ("PIE-S2104", _NONE_AT.format("max", 2), 17),
         ),
         ("", "max(t, 1)", ("PIE-S2104", _NOT_ONE_TYPE.format("max"), 17)),
-        ("", "min(a, 1.5)", ("PIE-S2104", _NOT_ONE_TYPE.format("min"), 17)),
+        (
+            "",
+            'min(x, Decimal("1.5"))',
+            (
+                "PIE-S2105",
+                "Invalid operands for function min: a Decimal does not mix with a "
+                "Float, here Float and Decimal; write 1.5 for Decimal(1.5)",
+                17,
+            ),
+        ),
         ("", "max(a, max(t, a))", ("PIE-S2104", _NOT_ONE_TYPE.format("max"), 24)),
         # An argument's own error is reported once, at the argument.
         ("", "max(nosuch, 1)", ("PIE-S2102", "Unknown field: nosuch", 21)),
@@ -1581,14 +1632,16 @@ def test_abs_keeps_its_argument_type_and_nullability() -> None:
         "        d = abs(-1.5)\n"
         "        e = abs(amount)\n"
         "        f = abs(None)\n"
+        "        h = abs(Float(-1.5))\n"
     )
     assert _types(shapes + items) == [
         ("Int", "non_null"),
         ("Float", "nullable"),
         ("Int", "non_null"),
+        ("Decimal", "non_null"),
+        ("Decimal", "nullable"),
+        ("Decimal", "nullable"),
         ("Float", "non_null"),
-        ("Decimal", "nullable"),
-        ("Decimal", "nullable"),
     ]
     result = check(
         shapes + "    where abs(count)\n" + items + "        g = abs(name)\n"
@@ -1597,12 +1650,17 @@ def test_abs_keeps_its_argument_type_and_nullability() -> None:
         (d.code, d.message, d.location.line, d.location.column)
         for d in result.diagnostics
     ] == [
-        ("PIE-S2202", "Expected Bool expression in where clause", 11, 11),
+        (
+            "PIE-S2202",
+            "Expected Bool expression in where clause; a condition is a test: write `x != 0`",
+            11,
+            11,
+        ),
         (
             "PIE-S2104",
             "Invalid argument type for function abs at position 1: "
-            "expected Int, Float or Decimal, got Text",
-            19,
+            "expected Int, Float, Decimal or Duration, got Text",
+            20,
             13,
         ),
     ]
@@ -1628,7 +1686,12 @@ def test_abs_keeps_its_argument_type_and_nullability() -> None:
             1,
             1,
         ),
-        ("PIE-S2202", "Expected Bool expression in where clause", 4, 11),
+        (
+            "PIE-S2202",
+            "Expected Bool expression in where clause; a condition is a test: write `x != 0`",
+            4,
+            11,
+        ),
     ]
 
 

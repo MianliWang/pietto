@@ -21,9 +21,10 @@ use crate::execution::_errors::{
     Raised, RequestRejected, failure, request_failure, workspace_failure,
 };
 use crate::execution::_query::CompiledQuery;
+use crate::execution::_reason;
 use crate::execution::_saved::{
     _bundled, _checked_request, _limits, _named, _ran, _refuse, _registered, _request_parts,
-    _schemas, _trust, SaveReply,
+    _schemas, _trust, _verify, SaveReply,
 };
 use crate::execution::_saved_read::{_int, _text};
 use crate::execution::_workspace::_reply;
@@ -164,7 +165,7 @@ pub fn save_recoverable(
         prepare_live_refinement(&live._origin, template, live._main_emits, &binding, &inputs)
     })?;
     let named = _named(named.as_deref());
-    let (template, actual_job, generation) = match _registered(
+    let (actual_job, generation) = match _registered(
         ws,
         template,
         operation.text().unwrap_or_default(),
@@ -172,8 +173,6 @@ pub fn save_recoverable(
         isolation.text().unwrap_or_default(),
         job,
         &binding,
-        &supplied,
-        named.as_ref(),
         supported,
     )? {
         ControlFlow::Break(reply) => return Ok(Arc::new(reply)),
@@ -184,10 +183,11 @@ pub fn save_recoverable(
         &ws.identity,
         &actual_job,
         &generation,
-        Some(template),
+        Some(template.clone()),
         route.text().unwrap_or_default(),
         private_access,
         _schemas(&schemas),
+        _verify(premise),
         _limits(&private_limits),
         isolation.text().unwrap_or_default(),
         supplied,
@@ -195,8 +195,10 @@ pub fn save_recoverable(
         Some(inputs),
         Some(prepared),
         supported.to_vec(),
+        operation.text().map(str::to_owned),
+        Some(_reason::_classify),
     );
-    _ran(workspace, operation, actual_job, generation, ran)
+    _ran(workspace, operation, template, actual_job, generation, ran)
 }
 
 /// py: `execution/_r2.py:214`. The shell passes the Python defaults (`isolation="stable"`,
@@ -289,9 +291,10 @@ pub fn recover(
                 named.as_ref(),
                 supported,
             )?;
+            let operation = operation.text().unwrap_or_default();
             let previous = store::query_operation(
                 &opened,
-                operation.text().unwrap_or_default(),
+                operation,
                 Some("begin_continuation"),
                 Some(&request),
             )?;
@@ -305,6 +308,7 @@ pub fn recover(
                     terminal: "REPLY_LOST_OR_PARTIAL".to_owned(),
                     settlement: None,
                     cleanup: None,
+                    failure: _reason::_recorded(&opened, operation, template)?,
                 }));
             }
             extraction::accept_recovery(
@@ -344,6 +348,7 @@ pub fn recover(
         route.text().unwrap_or_default(),
         private_access,
         _schemas(&schemas),
+        _verify(premise),
         _limits(&private_limits),
         isolation.text().unwrap_or_default(),
         supplied,
@@ -355,10 +360,12 @@ pub fn recover(
         prepared.clone(),
         operation.text().map(str::to_owned),
         supported.to_vec(),
+        Some(_reason::_classify),
     );
     _ran(
         workspace,
         operation,
+        template,
         job.to_owned(),
         generation.to_owned(),
         ran,

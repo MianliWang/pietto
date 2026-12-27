@@ -32,16 +32,21 @@ _FAILURES = (
 )
 
 
-def _conjuncts(tokens):
-    """The parts of a condition that AND joins, by its tokens."""
-    if tokens and tokens[0][0]["role"] == "binary_open":
-        depth = 0
+def _conjuncts(tokens, negated=()):
+    """The parts of a condition that MySQL tests as conjuncts, by its tokens: it reads
+    `NOT (a OR b)` as `NOT a AND NOT b`. `negated` is the NOT around them and its end."""
+    role = tokens[0][0]["role"] if tokens else None
+    if role == "not_open":
+        return _conjuncts(tokens[1:-1], () if negated else (tokens[0], tokens[-1]))
+    if role == "binary_open":
+        depth, joins = 0, " OR " if negated else " AND "
         for at, (interval, text) in enumerate(tokens):
             if interval["kind"] == "syntax":
                 depth += text.count("(") - text.count(")")
-            if (depth, interval["role"], text) == (1, "logical_operator", " AND "):
-                return _conjuncts(tokens[1:at]) + _conjuncts(tokens[at + 1 : -1])
-    return [tokens]
+            if (depth, interval["role"], text) == (1, "logical_operator", joins):
+                left, right = tokens[1:at], tokens[at + 1 : -1]
+                return _conjuncts(left, negated) + _conjuncts(right, negated)
+    return [[negated[0], *tokens, negated[1]] if negated else tokens]
 
 
 def _meaning(tokens):
@@ -51,7 +56,11 @@ def _meaning(tokens):
         (interval["role"], text, encoded(interval["subject"]))
         for interval, text in tokens
         if not interval["role"].startswith("kept_")
-        and (interval["kind"] != "syntax" or interval["role"].endswith("_operator"))
+        and (
+            interval["kind"] != "syntax"
+            or interval["role"].endswith("_operator")
+            or interval["role"] == "not_open"
+        )
     )
 
 
@@ -115,6 +124,9 @@ class _Mysql(_State):
                 and (role.endswith("_scope") or role == "set_derived_alias")
             ):
                 before, last = tokens[at - 2]
+                if before["role"] == "shared_close":
+                    # The rows of a relation that is read more than once by name.
+                    closed = tokens[at - 3][1]
                 top["reads"][text] = (
                     closed
                     if tokens[at - 1][1].startswith(")") or last.endswith(")")
@@ -151,18 +163,24 @@ class _Mysql(_State):
         return found
 
     def without_guards(self):
-        """The tokens and ranges of the statement without what makes MySQL compute a value only
+        """The tokens and ranges of the statement without what makes the server compute a value only
         for the rows that its relation keeps: a guard around the value, and the last columns of
         a CTE or a derived table for the guards of its readers. Each test of these holds for every
         row of its body, as a conjunct of the body's own condition or a `kept` of what the body
         reads, or as the columns that a JOIN shows without a row there. As a key of groups or
         partitions, a `kept` is one more that is the same in each row. The second value of a guard
         beside an outer JOIN, and a `bare` column, read and do what the first or the output does,
-        but without the failures of Pietto and without a value of which MySQL would warn."""
+        but without the failures of Pietto and without a value of which MySQL would warn. On
+        PostgreSQL a guard can test another table than its value reads, and asks a `kept` of a
+        row that a JOIN can leave out for not being FALSE; it has no second value."""
         tokens = self.lexical
         roles = [interval["role"] for interval, _ in tokens]
+        mysql = self.family == "mysql"
+        self.guarded = "kept_open" in roles or (
+            self.family == "postgres" and "every_row" in roles
+        )
         selects, within = self.selects_read()
-        self.leaves_out = any(
+        self.leaves_out = mysql and any(
             role == "full_union"
             or role == "join_kind"
             and any(kind in tokens[at][1] for kind in ("LEFT JOIN", "RIGHT JOIN"))
@@ -190,7 +208,7 @@ class _Mysql(_State):
             in_on = select.get(" ON ", at) < at < select.get(" WHERE ", len(tokens))
             return select["reads"][alias], not in_on and alias in select["extended"]
 
-        used, headed, declared = set(), set(), {}
+        used, headed, listed, declared = set(), set(), set(), {}
         bodies: dict[Any, list[Any]] = {}
         outputs = self.outputs_of(selects, within) if "kept_item" in roles else {}
         for start, select in selects.items():
@@ -250,6 +268,8 @@ class _Mysql(_State):
                 )
             )
 
+        gone: set[int] = set()
+
         def conditions(select, kinds):
             """What the conjuncts of the WHERE or of the ONs of a SELECT mean."""
             own: list[Any] = []
@@ -273,7 +293,8 @@ class _Mysql(_State):
                     if roles[at] == "join_kind":
                         kind = None
                 # The operators of a guard's second value repeat those of the first.
-                if kind is not None and text != " * 0 + ":
+                # A guard in an earlier conjunct is none of what the conjunct means.
+                if kind is not None and at not in gone and text != " * 0 + ":
                     own[-1][1].append((interval, text))
             return {
                 _meaning(part)
@@ -282,7 +303,38 @@ class _Mysql(_State):
                 for part in _conjuncts(item)
             }
 
-        gone: set[int] = set()
+        # Match nested CASEs before removing the reader's tests, leaving the value itself.
+        branches: list[tuple[int, bool]] = []
+        for at, role in enumerate(roles):
+            if not role.startswith("branch_"):
+                continue
+            text = tokens[at][1]
+            if role == "branch_open":
+                _need(text == "CASE WHEN ", "a branch test")
+                branches.append((at, False))
+                continue
+            _need(bool(branches), "an open branch")
+            start, tested = branches[-1]
+            if role == "branch_then":
+                _need(
+                    not tested
+                    and at > start + 1
+                    and text in {" THEN ", " THEN NULL ELSE "},
+                    "a branch of a conditional",
+                )
+                gone.update(range(start, at + 1))
+                branches[-1] = start, True
+            elif role == "branch_close":
+                _need(tested and text == " END", "the end of a conditional")
+                branches.pop()
+                gone.add(at)
+            else:
+                _need(
+                    (role, text) in {("branch_or", " OR "), ("branch_true", "TRUE")},
+                    "one of several reads",
+                )
+        _need(not branches, "complete branch tests")
+
         guards: list[Any] = []
         keyed: dict[Any, set[str]] = {}
         asked: dict[Any, set[str]] = {}
@@ -290,6 +342,8 @@ class _Mysql(_State):
         for at, role in enumerate(roles):
             if role == "cte_name":
                 cte = tokens[at][1]
+            if role == "cte_columns_open":
+                listed.add(cte)
             if role == "kept_else" and tokens[at][1] == ", ":
                 guards[-1].append(at)
             if role == "kept_close":
@@ -304,7 +358,10 @@ class _Mysql(_State):
                     {tokens[p][1] for p in places if roles[p].endswith("_scope")}
                     for places in (range(start, then), value)
                 )
-                _need(tested <= read_by_value, "a guard tests what its value reads")
+                _need(
+                    not mysql or tested <= read_by_value,
+                    "a guard tests what its value reads",
+                )
                 if other:
                     second = range(other[0] + 1, at)
                     _need(
@@ -342,31 +399,60 @@ class _Mysql(_State):
                 _need(roles[end + 1] == "kept_column", "a column for guards")
                 name = tokens[end + 1][1]
                 declared.setdefault(select["start"], []).append(name)
+                if name == "row":
+                    # The constant 1, which a set reads from its derived table.
+                    if roles[at + 1] == "kept_scope":
+                        used.add((read(at, tokens[at + 1][1])[0], tokens[at + 3][1]))
+                    _need(
+                        (roles[at + 1 : end], tokens[end - 1][1]) == (["kept_row"], "1")
+                        or (roles[at + 2 : end], tokens[end - 1][1])
+                        == (["kept_qualifier", "kept_column"], "row"),
+                        "the row of a relation",
+                    )
+                    gone |= set(range(at, end + 2))
+                    continue
                 if name.startswith("bare"):
                     bare.append((select["start"], name, range(at + 1, end)))
                     gone |= set(range(at, end + 2))
                     continue
             else:
                 guards.append([at, end])
-            is_true = (roles[end - 1], tokens[end - 1][1]) == ("kept_true", " IS TRUE")
+            is_true = roles[end - 1] == "kept_true"
             tests: list[Any] = [[]]
-            for token in plain[at + 1 : end - is_true]:
-                if token[0]["role"] == "kept_and":
+            # The text after each test.
+            after: list[str] = []
+            for token in plain[at + 1 : end]:
+                if token[0]["role"] in {"kept_and", "kept_true"}:
+                    after.append(token[1])
                     _need(
-                        token[1] in {" AND ", " IS TRUE AND "}, "the AND of two tests"
+                        token[1].removesuffix(" AND ")
+                        in (
+                            {"", " IS TRUE"}
+                            if mysql
+                            else {"", " IS TRUE", " IS NOT FALSE"}
+                        ),
+                        "the AND of two tests"
+                        if token[0]["role"] == "kept_and"
+                        else "a kept column of one value",
                     )
-                    tests.append([])
+                    if token[0]["role"] == "kept_and":
+                        _need(token[1].endswith(" AND "), "the AND of two tests")
+                        tests.append([])
                 else:
                     tests[-1].append(token)
+            after += [""] * (len(tests) - len(after))
             # A row of an outer JOIN can fail its ON, but for an input that is left out then.
+            # A value in an ON that does not hold is one that no reader shows.
+            in_on = select.get(" ON ", at) < at < select.get(" WHERE ", len(tokens))
             every = (
                 {" WHERE ", " ON "}
-                if select["kind"] in {"INNER", "CROSS"}
+                if select["kind"] in {"INNER", "CROSS"} or in_on
                 else {" WHERE "}
             )
             meanings = conditions(select, every)
-            for test in tests:
+            for test, then_text in zip(tests, after, strict=True):
                 parts = [token[0]["role"] for token in test]
+                not_false = then_text.startswith(" IS NOT FALSE")
                 if parts[0] == "kept_missing":
                     # `(m.c IS NULL AND m.d IS NULL OR m.kept)`, or a conjunct of the ON of `m`
                     alias = test[1][1]
@@ -381,18 +467,31 @@ class _Mysql(_State):
                         and texts[-1] == ")",
                         "a row left out",
                     )
-                    # Those that the JOIN shows, but for one with a value for such a row.
+                    # Those that the JOIN shows, but for one with a value for such a row, or
+                    # that its ON reads.
                     shown: dict[bool, set[Any]] = {False: set(), True: set()}
+                    clause = None
                     for place in range(select["start"], select["end"]):
+                        if tokens[place][1] in {" WHERE ", " ON "}:
+                            clause = tokens[place][1]
+                        if clause == " ON " and tokens[place - 1][1] == ".":
+                            name = (tokens[place - 2][1], tokens[place][1])
+                            shown[False].add(name)
                         if roles[place] == "join_column":
                             filled = roles[place - 3] == "null_extension_then"
                             name = (tokens[place - 2][1], tokens[place][1])
                             shown[filled].add(name)
                     below, extended = read(at, alias)
+                    asks = {(alias, name) for name in columns}
+                    unread = asks - shown[False]
+                    if columns == ["row"] and below is not None:
+                        used.add((below, "row"))
+                    else:
+                        self.fields_told |= unread
                     _need(
                         extended
-                        and {(alias, name) for name in columns}
-                        <= shown[False] - shown[True],
+                        and asks.isdisjoint(shown[True])
+                        and (not unread or len(columns) == 1),
                         "a column of a row left out",
                     )
                     if parts[count] == "kept_scope":
@@ -400,6 +499,8 @@ class _Mysql(_State):
                         self.beside_kept.append((cte, below, columns))
                         used.add((below, texts[count + 2]))
                         continue
+                    # MySQL tests such a condition on a row that fails it, too.
+                    self.beside_tests.append((alias, columns))
                     own = test[count:-1]
                     scopes = {
                         text for item, text in own if item["role"].endswith("_scope")
@@ -413,7 +514,7 @@ class _Mysql(_State):
                 elif parts[0] == "kept_scope":
                     _need(len(test) == 3, "a kept column")
                     below, extended = read(at, test[0][1])
-                    _need(not extended, "a kept column of each row")
+                    _need(extended is not_false, "a kept column of each row")
                     used.add((below, test[2][1]))
                     if role == "kept_item":
                         asked.setdefault(select["start"], set()).add(test[2][1])
@@ -426,11 +527,13 @@ class _Mysql(_State):
                     _need(_meaning(test) in meanings, "a test that a body's rows pass")
                     # Any number but 0 passes as a Bool.
                     _need(
-                        role == "kept_open"
+                        not mysql
+                        or role == "kept_open"
                         or len(tests) > 1
                         or is_true != test[0][1].startswith("("),
                         "a kept column of one value",
                     )
+                    _need(not not_false, "a condition of the body holds")
             gone |= set(range(at, end + 1 + (role == "kept_item")))
         for start, name, places in bare:
             (repeated, label), *_ = output(selects[start]["body"], name)
@@ -463,7 +566,7 @@ class _Mysql(_State):
             and all(len(names) == len(set(names)) for names in declared.values())
             and used
             <= {(selects[at]["body"], name) for at in told for name in told[at]}
-            and headed == {item for item in used if isinstance(item[0], str)},
+            and headed == {item for item in used if item[0] in listed},
             "each column for guards is declared and read",
         )
         groups = {within[at][0] for at, role in enumerate(roles) if role == "group_by"}
@@ -472,11 +575,29 @@ class _Mysql(_State):
             and all(names == asked.get(start) for start, names in keyed.items()),
             "a kept column of groups is a key",
         )
+        self.row_selects = {
+            tokens[start][0]["start"]
+            for start, names in declared.items()
+            if names == ["row"]
+        }
         starts = {tokens[at][0]["start"] for at in gone}
         return (
             [token for at, token in enumerate(tokens) if at not in gone],
             [item for item in self.enclosures if item["start"] not in starts],
         )
+
+    def lost_ctes(self):
+        """The CTEs that end in HAVING TRUE for no LATERAL table: in place of a column that the
+        statement leaves out and that kept MySQL from merging them. MySQL stores them so.
+        `kept_relations` takes the LIMIT of such a one."""
+        if not self.columns_left_out:
+            return set()
+        ctes = self.row_ctes.items()
+        apart = self.laterals_apart({n for n, body in ctes if "every_row" in body})
+        lost = {n for n, body in ctes if "kept_apart" in body and n not in apart}
+        for name in lost:
+            self.row_ctes[name].update(kept_apart=None, stored=True)
+        return lost
 
     def extended_ctes(self):
         """The CTEs whose rows an outer JOIN NULL-extends once MySQL has merged each
@@ -532,6 +653,8 @@ class _Mysql(_State):
                 "limit",
             } or role.startswith(("aggregate_", "window_", "set_", "values")):
                 unit["whole"].add(unit["side"])
+        for name in self.lost:
+            units[name]["whole"].add(0)
         pending = []
         for unit in units.values():
             # A LATERAL body that stays a table of its own hides what it reads.
@@ -577,13 +700,14 @@ class _Mysql(_State):
         them, or an antijoin and a JOIN, once MySQL has merged each CTE that it can and
         that keeps no LIMIT: MySQL 8.4.12 and 8.4.13 return wrong rows there. In the order of the
         WITH list; the JOINs of one that is found run once, so they count in no later
-        one."""
+        one. `rerun` also takes those that keep a LIMIT for another cause."""
 
         def key(subject):
             return subject["kind"], subject["position"]
 
         def block(at):
-            new = {"reads": ([], []), "tests": [], "kind": None, "whole": False}
+            new = {"reads": ([], []), "tests": [], "kind": None}
+            new["whole"] = False
             return blocks.setdefault(at, new)
 
         blocks: dict[Any, dict[str, Any]] = {}
@@ -656,7 +780,8 @@ class _Mysql(_State):
                     anti.append(test)
             return parts, anti
 
-        reruns: dict[str, list[tuple[int, int, int]]] = {}
+        # The JOINs beside each read of a relation, and those of the reading query alone.
+        reruns: dict[str, list[tuple[tuple[int, int, int], tuple[int, int, int]]]] = {}
         rowless = {key(test) for test in self.rowless_tests}
         pending = [
             (at, 0) for at in blocks if isinstance(at, tuple) and at not in rowless
@@ -664,19 +789,23 @@ class _Mysql(_State):
         for at, built in pending:
             parts, anti = level(at)
             pending += [(test, 1) for test in anti]
-            for name in (name for p in parts for name in sum(blocks[p]["reads"], [])):
-                reruns.setdefault(name, []).append(
-                    (0, len(parts) - 1 + built, len(anti))
+            for part in parts:
+                own, own_anti = level(part)
+                beside = (
+                    (0, len(parts) - 1 + built, len(anti)),
+                    (0, len(own) - 1, len(own_anti)),
                 )
+                for name in sum(blocks[part]["reads"], []):
+                    reruns.setdefault(name, []).append(beside)
         for item in blocks.values():
             left, right = item["reads"]
             for name in left if item["kind"] in {"RIGHT", "FULL"} else []:
-                reruns.setdefault(name, []).append((0, 0, 0))
+                reruns.setdefault(name, []).append(((0, 0, 0), (0, 0, 0)))
             for name in right if item["kind"] in {"LEFT", "FULL"} else []:
-                reruns.setdefault(name, []).append((0, 0, 0))
-        counts, found = {}, []
+                reruns.setdefault(name, []).append(((0, 0, 0), (0, 0, 0)))
+        counts, plain, found = {}, {}, []
 
-        def joins(at):
+        def joins(at, counts):
             """The JOINs of a block's merged SQL."""
             item = blocks[at]
             if item["whole"]:
@@ -686,29 +815,61 @@ class _Mysql(_State):
             parts += [counts[name] for name in sum(item["reads"], [])]
             for test in item["tests"]:
                 if test[0] == "join_input":
-                    parts.append(joins(test))
-                elif test in joined and joined[test]:
-                    parts += [(0, 1, 0), joins(test)]
+                    parts.append(joins(test, counts))
                 elif test in joined:
-                    built = bool(misruns(*total((0, 1, 0), joins(test))))
-                    parts.append((0, int(built), 1))
+                    inside = joins(test, counts)
+                    built = bool(misruns(*total((0, 1, 0), inside)))
+                    parts += (
+                        [(0, 1, 0), inside] if joined[test] else [(0, int(built), 1)]
+                    )
             return total(*parts)
 
+        self.rerun = set()
         for name in self.row_ctes:
             # A LIMIT that another cause asks for has left its `every_row` at None.
-            blocks[name]["whole"] |= self.row_ctes[name].get("every_row", "") is None
-            counts[name] = joins(name)
-            if any(counts[name]) and any(
-                misruns(*total(counts[name], beside)) for beside in reruns.get(name, ())
+            limited = self.row_ctes[name].get("every_row", "") is None
+            own = joins(name, counts)
+            # So a relation of antijoins alone meets only the JOINs of the query that reads it. It
+            # ends in the LIMIT for the other tests too where one compares no declared key, which
+            # the document does not name: without the LIMIT its rows are right but slow.
+            alone = not own[0] and not own[1]
+            slow = alone and "every_row" in self.row_ctes[name]
+            # The LIMIT may also stand for the JOINs of one that lost a subquery, though MySQL
+            # stores that one: the document does not say which column a relation lost.
+            bare = joins(name, plain)
+            if any(
+                any(held) and misruns(*total(held, beside[alone and not slow]))
+                for held in (
+                    bare,
+                    *([own] if "every_row" in self.row_ctes[name] else []),
+                )
+                for beside in reruns.get(name, ())
             ):
-                found.append(name)
-                counts[name] = 0, 0, 0
+                self.rerun.add(name)
+                found += [] if limited else [name]
+            elif not limited:
+                counts[name] = own
+                plain[name] = (0, 0, 0) if name in self.lost else bare
+                continue
+            blocks[name]["whole"] |= limited
+            counts[name] = plain[name] = 0, 0, 0
         return found
 
     def kept_relations(self):
         """Each reason for a CTE to end in a LIMIT that keeps every row or in HAVING TRUE,
         then the reads of the CTEs that MySQL stores. With NULL in the column that a guard
         asks, a row that is not kept reads as one that a LEFT or RIGHT JOIN leaves out."""
+        valued = {alias for alias, _ in self.fields_valued}
+        _need(
+            self.fields_told <= self.fields_valued
+            and all(
+                columns == ["row"]
+                or alias not in valued
+                or any((alias, name) in self.fields_valued for name in columns)
+                for alias, columns in self.beside_tests
+            ),
+            "a column of a row left out",
+        )
         filtered = self.merged_filters() if self.beside_kept else ()
         for reader, name, columns in self.beside_kept:
             body = self.row_ctes.get(reader, {})
@@ -716,6 +877,7 @@ class _Mysql(_State):
             _need(
                 is_full
                 or name not in filtered
+                or columns == ["row"]
                 or any(
                     c["name"] in columns and self.tells(c)
                     for c in self.row_ctes[name]["outgoing"]
@@ -734,7 +896,7 @@ class _Mysql(_State):
         ctes, kept, tied = self.row_ctes.items(), set(), self.tied_ctes()
         while True:
             stored = {name for name, body in ctes if body.get("every_row", "") is None}
-            apart = self.laterals_apart(stored)
+            apart = self.laterals_apart(stored | self.lost)
             limited = {name for name in tied if self.row_ctes[name].get("every_row")}
             limited -= {name for name, limit in apart.items() if limit}
             if not limited:
@@ -749,6 +911,10 @@ class _Mysql(_State):
                 "a relation with a JOIN stays apart from a LATERAL table",
             )
             self.row_ctes[name][end] = None
+        # The document does not name the column for which such a CTE had its LIMIT.
+        for body in self.row_ctes.values() if self.columns_left_out else ():
+            if "every_row" in body:
+                body["every_row"] = None
         _need(self.reads_hold(apart, kept, tied), "a stored relation read twice")
 
     def repeated_tokens(self, tokens, ranges, *, right_join=None, join=" RIGHT JOIN "):
@@ -880,7 +1046,7 @@ class _Mysql(_State):
         """The CTEs whose own SQL picks among tied rows: an authored LIMIT, a window over the
         order of tied rows or a ROWS frame."""
         found, body = set(), None
-        for interval, text in self.lexical:
+        for interval, text in self.written:
             role = interval["role"]
             if role in {"cte_name", "with_body"}:
                 body = text if role == "cte_name" else None
@@ -920,7 +1086,7 @@ class _Mysql(_State):
         named, shared, copied, parameters = set(), set(), set(), set()
         once: set[str] = set()
         body, role = None, None
-        for interval, text in self.lexical:
+        for interval, text in self.written:
             before, role = role, interval["role"]
             if role == "cte_name":
                 body = text

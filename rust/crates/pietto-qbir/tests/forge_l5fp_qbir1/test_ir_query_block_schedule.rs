@@ -87,8 +87,7 @@ fn test_a_membership_read_binds_the_sole_column_of_its_target() {
     assert!(roots.completed.ok);
     assert!(roots.verify(&roots.snapshot).verified());
     let edges = &roots.snapshot.expression_uses;
-    // A let, a source and a two-column JOIN query, whose columns are known
-    // only after completion: only one-column targets bind.
+    // A let, a source and a JOIN query, whose column is known only after completion.
     let observed: Vec<_> = edges
         .iter()
         .map(|e| (name(&e.producer), e.column))
@@ -98,10 +97,10 @@ fn test_a_membership_read_binds_the_sole_column_of_its_target() {
         [
             ("picked".into(), Some(0)),
             ("tags".into(), Some(0)),
-            ("pairs".into(), None)
+            ("pairs".into(), Some(0))
         ]
     );
-    for (index, column) in [(0, None), (0, Some(1)), (2, Some(0))] {
+    for (index, column) in [(0, None), (0, Some(1)), (2, None)] {
         let forged: Vec<_> = (edges.iter().enumerate())
             .map(|(position, edge)| match position == index {
                 true => Arc::new(replace!(edge, column = column)),

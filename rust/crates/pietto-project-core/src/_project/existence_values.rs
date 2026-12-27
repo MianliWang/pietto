@@ -22,10 +22,11 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, LazyLock};
 
 use indexmap::IndexMap;
-use pietto_ast::ast_nodes::{AnyExpr, Ast, Definition, Expr, Id, NameExpr, NodeId};
+use pietto_ast::ast_nodes::{AnyExpr, Ast, Definition, Expr, Id, JoinClause, NameExpr, NodeId};
 use pietto_diag::errors::{Diagnostic, Severity};
 use pietto_semantic::_builtin_shadows::ShadowScope;
 use pietto_semantic::semantic::aggregates::{child_expressions, contains_semantic_aggregate};
+use pietto_semantic::semantic::existence_generators::{written_binding, written_read};
 use pietto_semantic::semantic::expressions::{
     Infer, LetValues, Lets, ValueTypes, infer_row_expression, infer_row_expression_in,
     is_unknown_function_call,
@@ -577,11 +578,25 @@ pub fn _input(
     input(None, None, None)
 }
 
-/// py: `_project/existence_values.py:554`
-pub fn _context(
+/// The generator that supplied this input, even in a private window stage.
+pub(super) fn join_binder(ast: &Ast, join: Id<JoinClause>) -> Option<&str> {
+    let any = ast.cast::<AnyExpr>(ast.written(join.raw())?)?;
+    Some(&ast.get(any).binding_name)
+}
+
+/// Only the current ON can see its hidden input.
+pub(super) fn join_binders(ast: &Ast, join: Id<JoinClause>) -> IndexMap<String, String> {
+    let Some(binder) = join_binder(ast, join) else {
+        return IndexMap::new();
+    };
+    IndexMap::from([(ast.get(join).target_binding_name.clone(), binder.to_owned())])
+}
+
+/// py: `_project/existence_values.py:554` — the context and its JOIN, if any.
+fn _context(
     ast: &pietto_ast::ast_nodes::Ast,
     binding: &std::sync::Arc<crate::_project::existence_values::ProjectAnyRowBinding>,
-) -> pietto_ast::ast_nodes::NodeId {
+) -> (NodeId, Option<Id<JoinClause>>) {
     let (where_clause, let_clause, select_items, join_clauses) = match derived(&binding.owner) {
         TableDefOrQueryDef::TableDef(id) => {
             let n = ast.get(id);
@@ -604,8 +619,10 @@ pub fn _context(
     };
     let read = &binding.resolution.read;
     let ordinal = usize::try_from(read.container_ordinal).expect("a nonnegative ordinal");
+    let mut join = None;
     let node = match read.position {
         ProjectExpressionBlockPosition::JoinOn => {
+            join = Some(join_clauses[ordinal]);
             ast.get(join_clauses[ordinal]).on_clause.map(Id::raw)
         }
         ProjectExpressionBlockPosition::Where => where_clause.map(Id::raw),
@@ -616,7 +633,7 @@ pub fn _context(
         }
         _ => panic!("ValueError: ANY value requires an admitted scalar expression context."),
     };
-    node.expect("AssertionError: an ANY context node")
+    (node.expect("AssertionError: an ANY context node"), join)
 }
 
 /// What one `analyze_any_values` call shares with its nested `analyze`.
@@ -672,15 +689,22 @@ impl Analysis<'_> {
                 })
                 .collect()
         });
+        let (root_context, join) = _context(ast, binding);
+        let binders = join.map_or_else(IndexMap::new, |join| join_binders(ast, join));
         let mut visible: Vec<Arc<ProjectAnyField>> = enclosing
             .iter()
-            .filter(|field| field.binding_name(ast) != binding_name)
+            .filter(|field| {
+                let input = field.binding_name(ast);
+                // The first nested test inherits the lowered row's scope. Deeper
+                // tests inherit their parent's already filtered inputs.
+                written_binding(&input, &binders) != binding_name
+                    && !(parent.is_none() && binders.values().any(|name| *name == input))
+            })
             .cloned()
             .collect();
         visible.extend(fields.iter().cloned());
         let mut hidden = shadows.clone();
         hidden.insert(binding_name.clone());
-        let root_context = _context(ast, binding);
         let definition = derived(self.owner);
         let let_clause = match definition {
             TableDefOrQueryDef::TableDef(id) => ast.get(id).let_clause,
@@ -765,7 +789,6 @@ impl Analysis<'_> {
             if ignored_row_arguments.contains(&leaf.raw()) {
                 continue;
             }
-            let mut generator_only = false;
             let candidates: Vec<Candidate> = match reference_leaf {
                 NameExprOrDottedNameExpr::NameExpr(id) => {
                     let name = &ast.get(id).name;
@@ -777,32 +800,12 @@ impl Analysis<'_> {
                         })
                         .map(|value| Candidate::ProjectAnyLetValue(value.clone()))
                         .collect();
-                    let named: Vec<&Arc<ProjectAnyField>> =
-                        if !values.is_empty() || hidden.contains(name) {
-                            Vec::new()
-                        } else {
-                            visible
-                                .iter()
-                                .filter(|field| field.evidence().name == *name)
-                                .collect()
-                        };
-                    let outer: Vec<&Arc<ProjectAnyField>> = named
-                        .iter()
-                        .copied()
-                        .filter(|field| {
-                            !matches!(field.binding, FieldBinding::ProjectAnyRowBinding(_))
-                        })
-                        .collect();
-                    // As in a single file, a bare name that a generator row
-                    // also has is ambiguous; a project reads a generator
-                    // field only qualified.
-                    generator_only = !named.is_empty() && outer.is_empty();
-                    if !values.is_empty() {
+                    if !values.is_empty() || hidden.contains(name) {
                         values
                     } else {
-                        let chosen = if named.len() > 1 { named } else { outer };
-                        chosen
-                            .into_iter()
+                        visible
+                            .iter()
+                            .filter(|field| field.evidence().name == *name)
                             .map(|field| Candidate::ProjectAnyField(field.clone()))
                             .collect()
                     }
@@ -883,27 +886,24 @@ impl Analysis<'_> {
                     };
                     let may_read_unknown = !unknown_rows.is_empty()
                         && head.as_ref().is_none_or(|head| unknown_rows.contains(head));
-                    if !reference.candidates.is_empty() || !(generator_only || may_read_unknown) {
-                        let spelling = match reference_leaf {
-                            NameExprOrDottedNameExpr::NameExpr(id) => ast.get(id).name.clone(),
-                            NameExprOrDottedNameExpr::DottedNameExpr(id) => {
-                                ast.get(id).parts.join(".")
-                            }
-                        };
-                        let kind = if reference.candidates.is_empty() {
-                            "Unknown or unavailable"
-                        } else {
-                            "Ambiguous"
-                        };
-                        diagnostics.push(_diagnostic(
-                            ast,
-                            leaf,
-                            &format!("{kind} field in ANY predicate: {spelling}"),
-                            "PIE-S2102",
-                        ));
-                    } else if generator_only
-                        || !(unknown_rows.contains(&binding_name)
-                            && head.as_ref().is_none_or(|head| *head == binding_name))
+                    if !reference.candidates.is_empty() || !may_read_unknown {
+                        let spelling = written_read(ast, (&reference_leaf).into(), &binders);
+                        let names: Vec<String> = (reference.candidates.iter())
+                            .filter_map(|candidate| match candidate {
+                                Candidate::ProjectAnyField(field) => Some(format!(
+                                    "{}.{}",
+                                    written_binding(&field.binding_name(ast), &binders),
+                                    field.evidence().name
+                                )),
+                                Candidate::ProjectAnyLetValue(_) => None,
+                            })
+                            .collect();
+                        let message = pietto_semantic::semantic::any_values::unread_field_message(
+                            &spelling, &names,
+                        );
+                        diagnostics.push(_diagnostic(ast, leaf, &message, "PIE-S2102"));
+                    } else if !(unknown_rows.contains(&binding_name)
+                        && head.as_ref().is_none_or(|head| *head == binding_name))
                     {
                         // A read that may name a field of this generator's
                         // row of unknown type is not reported: its
@@ -942,6 +942,7 @@ impl Analysis<'_> {
                 &let_definition,
                 &admitted,
                 &[predicate],
+                false,
             ),
         );
         let mut value_type = _UNKNOWN.clone();
@@ -1105,7 +1106,7 @@ impl Analysis<'_> {
         }
         Arc::new(ProjectAnyValue {
             input: incoming,
-            context: parent.map_or_else(|| _context(ast, binding), Id::raw),
+            context: parent.map_or(root_context, Id::raw),
             expression: node,
             fields,
             references,

@@ -154,6 +154,55 @@ impl<'a> Tokens<'a> {
             .ok_or("ValueError: SQL token")
     }
 
+    /// Opens a value that `decimal_close` ends: a `numeric` without digits (`ReadCast::Digits`).
+    pub(crate) fn decimal_open(&mut self, subject: &RenderSubject) -> Check<OpenDecimal<'a>> {
+        self.take(
+            "syntax",
+            "open_decimal_text",
+            subject,
+            Some("CASE WHEN "),
+            false,
+        )?;
+        Ok(OpenDecimal(self.events.clone()))
+    }
+
+    /// The test of the value since `opened`, and the value again wherever it stands: one that `digits`
+    /// do not hold, a NaN among them, fails and names the column `of`.
+    pub(crate) fn decimal_close(
+        &mut self,
+        opened: &OpenDecimal<'a>,
+        (precision, scale): (i64, i64),
+        (source, field): (i64, i64),
+        subject: &RenderSubject,
+    ) -> Check<()> {
+        let since = opened.0.as_slice();
+        let count = since
+            .len()
+            .checked_sub(self.events.len())
+            .ok_or("IndexError")?;
+        let value = since.get(..count).ok_or("IndexError")?;
+        let whole = precision - scale;
+        let texts = [
+            " <> round(".to_owned(),
+            format!(", {scale}) OR abs("),
+            format!(
+                ") >= 1e{whole} THEN CAST((SELECT 'Pietto Decimal misfit: {source}/{field}!') || '' AS pg_catalog.numeric({precision}, {scale})) ELSE CAST("
+            ),
+            format!(" AS pg_catalog.numeric({precision}, {scale})) END"),
+        ];
+        for (at, text) in texts.iter().enumerate() {
+            self.take("syntax", "open_decimal_text", subject, Some(text), false)?;
+            for event in value.iter().filter(|_| at + 1 < texts.len()) {
+                let range = usize::try_from(event.start).map_err(|_| "ValueError")?
+                    ..usize::try_from(event.end).map_err(|_| "ValueError")?;
+                let text = std::str::from_utf8(self.data.get(range).ok_or("ValueError")?)
+                    .map_err(|_| "UnicodeError")?;
+                self.take(&event.kind, &event.role, &event.subject, Some(text), false)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The role of the next token, if any.
     pub(crate) fn peek(&self) -> Option<&str> {
         self.events.clone().next().map(|event| event.role.as_str())
@@ -232,8 +281,9 @@ pub fn value_spaces(sql: &str) -> Option<Vec<std::ops::Range<usize>>> {
     let (mut names, mut bodies) = (HashMap::new(), Vec::new());
     let mut at = opening.len();
     loop {
-        let name = sql.get(at..find(at, b" (")?)?;
-        let open = find(at, b") AS (")? + 5;
+        // A list of names after the CTE's own stands before its ` AS (` alone.
+        let name = sql.get(at..find(at, b" ")?)?;
+        let open = find(at, b" AS (")? + 4;
         let mut depth = 0;
         let length = bare.get(open..)?.iter().position(|byte| {
             depth += i32::from(*byte == b'(') - i32::from(*byte == b')');

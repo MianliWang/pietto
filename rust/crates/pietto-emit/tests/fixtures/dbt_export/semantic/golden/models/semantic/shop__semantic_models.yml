@@ -1,0 +1,243 @@
+models:
+  - name: "shop__time_spine"
+    config:
+      contract:
+        enforced: true
+    time_spine:
+      standard_granularity_column: "date_day"
+    columns:
+      - name: "date_day"
+        data_type: "date"
+        granularity: "day"
+semantic_models:
+  - name: "shop_nation"
+    model: "ref('shop__nation')"
+    config:
+      meta:
+        pietto:
+          module: "main.pietto"
+          name: "nation"
+          omitted: []
+    entities:
+      - name: "shop_nation"
+        type: "primary"
+        expr: "\"n_nationkey\""
+    dimensions:
+      - name: "n_name"
+        type: "categorical"
+        expr: "\"n_name\""
+      - name: "country"
+        type: "categorical"
+        expr: "\"country\""
+  - name: "shop_customer"
+    model: "ref('shop__customer')"
+    config:
+      meta:
+        pietto:
+          module: "main.pietto"
+          name: "customer"
+          omitted:
+            - member: "orders"
+              reason: "MetricFlow joins no path to several rows"
+            - member: "customers"
+              reason: "MetricFlow needs a time dimension, a Date or a Timestamp, beside a measure"
+    entities:
+      - name: "shop_customer"
+        type: "primary"
+        expr: "\"c_custkey\""
+      - name: "shop_nation"
+        type: "foreign"
+        expr: "\"c_nationkey\""
+    dimensions:
+      - name: "c_mktsegment"
+        type: "categorical"
+        expr: "\"c_mktsegment\""
+  - name: "shop_orders"
+    model: "ref('shop__orders')"
+    config:
+      meta:
+        pietto:
+          module: "main.pietto"
+          name: "orders"
+          omitted:
+            - member: "lines"
+              reason: "MetricFlow joins no path to several rows"
+            - member: "year"
+              reason: "MetricFlow takes no such name"
+            - member: "avg_order"
+              reason: "MetricFlow averages and divides in other digits"
+            - member: "mean_price"
+              reason: "MetricFlow averages and divides in other digits"
+            - member: "some_urgent"
+              reason: "MetricFlow has no such aggregate with Pietto's value"
+            - member: "spread"
+              reason: "a metric adds, subtracts and multiplies measures of its model and numbers; give each aggregate a name"
+            - member: "line_total"
+              reason: "MetricFlow would count the rows that no row of this model reaches; use the metric of that model"
+            - member: "order_share"
+              reason: "MetricFlow averages and divides in other digits"
+    defaults:
+      agg_time_dimension: "o_orderdate"
+    entities:
+      - name: "shop_orders"
+        type: "primary"
+        expr: "\"o_orderkey\""
+      - name: "shop_customer"
+        type: "foreign"
+        expr: "\"o_custkey\""
+    dimensions:
+      - name: "o_totalprice"
+        type: "categorical"
+        expr: "\"o_totalprice\""
+      - name: "o_orderdate"
+        type: "time"
+        expr: "CAST(\"o_orderdate\" AS timestamp)"
+        type_params:
+          time_granularity: "day"
+      - name: "o_orderpriority"
+        type: "categorical"
+        expr: "\"o_orderpriority\""
+      - name: "order_month"
+        type: "time"
+        expr: "CAST(\"order_month\" AS timestamp)"
+        type_params:
+          time_granularity: "day"
+      - name: "segment"
+        type: "categorical"
+        expr: "\"segment\""
+    measures:
+      - name: "shop_orders_order_count"
+        agg: "count"
+        expr: "1"
+      - name: "shop_orders_order_total"
+        agg: "sum"
+        expr: "\"o_totalprice\""
+      - name: "shop_orders_latest_month"
+        agg: "max"
+        expr: "\"order_month\""
+      - name: "shop_orders_priorities"
+        agg: "count_distinct"
+        expr: "\"o_orderpriority\""
+      - name: "shop_orders_urgent_total"
+        agg: "sum"
+        expr: "\"urgent_total\""
+  - name: "shop_lineitem"
+    model: "ref('shop__lineitem')"
+    config:
+      meta:
+        pietto:
+          module: "main.pietto"
+          name: "lineitem"
+          omitted:
+            - member: "line_key"
+              reason: "MetricFlow joins on a key of one field"
+    defaults:
+      agg_time_dimension: "ordered"
+    primary_entity: "shop_lineitem"
+    entities:
+      - name: "shop_orders"
+        type: "foreign"
+        expr: "\"l_orderkey\""
+    dimensions:
+      - name: "l_linenumber"
+        type: "categorical"
+        expr: "\"l_linenumber\""
+      - name: "l_quantity"
+        type: "categorical"
+        expr: "\"l_quantity\""
+      - name: "l_extendedprice"
+        type: "categorical"
+        expr: "\"l_extendedprice\""
+      - name: "l_discount"
+        type: "categorical"
+        expr: "\"l_discount\""
+      - name: "l_shipmode"
+        type: "categorical"
+        expr: "\"l_shipmode\""
+      - name: "ordered"
+        type: "time"
+        expr: "CAST(\"ordered\" AS timestamp)"
+        type_params:
+          time_granularity: "day"
+    measures:
+      - name: "shop_lineitem_line_count"
+        agg: "count"
+        expr: "1"
+      - name: "shop_lineitem_line_quantity"
+        agg: "sum"
+        expr: "\"l_quantity\""
+      - name: "shop_lineitem_revenue"
+        agg: "sum"
+        expr: "\"revenue\""
+metrics:
+  - name: "shop_orders_order_count"
+    label: "orders.order_count"
+    type: "simple"
+    type_params:
+      measure:
+        name: "shop_orders_order_count"
+        fill_nulls_with: 0
+  - name: "shop_orders_order_total"
+    label: "orders.order_total"
+    type: "simple"
+    type_params:
+      measure:
+        name: "shop_orders_order_total"
+        fill_nulls_with: 0
+  - name: "shop_orders_latest_month"
+    label: "orders.latest_month"
+    type: "simple"
+    type_params:
+      measure:
+        name: "shop_orders_latest_month"
+  - name: "shop_orders_priorities"
+    label: "orders.priorities"
+    type: "simple"
+    type_params:
+      measure:
+        name: "shop_orders_priorities"
+        fill_nulls_with: 0
+  - name: "shop_orders_urgent_total"
+    label: "orders.urgent_total"
+    type: "simple"
+    type_params:
+      measure:
+        name: "shop_orders_urgent_total"
+        fill_nulls_with: 0
+  - name: "shop_orders_other_total"
+    label: "orders.other_total"
+    type: "derived"
+    type_params:
+      expr: "(shop_orders_order_total - shop_orders_urgent_total)"
+      metrics:
+        - name: "shop_orders_order_total"
+        - name: "shop_orders_urgent_total"
+  - name: "shop_orders_twice"
+    label: "orders.twice"
+    type: "derived"
+    type_params:
+      expr: "((2 * shop_orders_other_total) + shop_orders_order_count)"
+      metrics:
+        - name: "shop_orders_other_total"
+        - name: "shop_orders_order_count"
+  - name: "shop_lineitem_line_count"
+    label: "lineitem.line_count"
+    type: "simple"
+    type_params:
+      measure:
+        name: "shop_lineitem_line_count"
+        fill_nulls_with: 0
+  - name: "shop_lineitem_line_quantity"
+    label: "lineitem.line_quantity"
+    type: "simple"
+    type_params:
+      measure:
+        name: "shop_lineitem_line_quantity"
+        fill_nulls_with: 0
+  - name: "shop_lineitem_revenue"
+    label: "lineitem.revenue"
+    type: "simple"
+    type_params:
+      measure:
+        name: "shop_lineitem_revenue"
+        fill_nulls_with: 0

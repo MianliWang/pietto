@@ -957,20 +957,20 @@
 {"f": "value_valid", "a": ["Text", ["float", "nan"], ["str", [109, 121, 115, 113, 108]]], "r": "False"}
 {"f": "parameter_valid", "a": ["Text", ["float", "nan"], ["str", [109, 121, 115, 113, 108]], ["none"]], "r": "False"}
 {"f": "value_valid", "a": ["Text", ["str", []], ["str", [112, 111, 115, 116, 103, 114, 101, 115]]], "r": "True"}
-{"f": "scalar_token", "a": ["Text", ["str", []], ["str", [112, 111, 115, 116, 103, 114, 101, 115]]], "r": "\"E''\""}
+{"f": "scalar_token", "a": ["Text", ["str", []], ["str", [112, 111, 115, 116, 103, 114, 101, 115]]], "r": "\"''\""}
 {"f": "literal_representation", "a": ["Text", ["str", []], ["str", [112, 111, 115, 116, 103, 114, 101, 115]]], "r": "{\"storage\": {\"kind\": \"pg_text\"}, \"nullable\": false, \"domain\": {\"kind\": \"text\", \"max_characters\": 0, \"encoding\": \"UTF8\", \"collation\": \"C\", \"padding\": \"NO PAD\"}}"}
 {"f": "parameter_valid", "a": ["Text", ["str", []], ["str", [112, 111, 115, 116, 103, 114, 101, 115]], ["none"]], "r": "True"}
 {"f": "value_valid", "a": ["Text", ["str", []], ["str", [109, 121, 115, 113, 108]]], "r": "True"}
-{"f": "scalar_token", "a": ["Text", ["str", []], ["str", [109, 121, 115, 113, 108]]], "r": "\"X''\""}
+{"f": "scalar_token", "a": ["Text", ["str", []], ["str", [109, 121, 115, 113, 108]]], "r": "\"''\""}
 {"f": "literal_representation", "a": ["Text", ["str", []], ["str", [109, 121, 115, 113, 108]]], "r": "{\"storage\": {\"kind\": \"my_utf8mb4_text\"}, \"nullable\": false, \"domain\": {\"kind\": \"text\", \"max_characters\": 0, \"encoding\": \"utf8mb4\", \"collation\": \"utf8mb4_0900_bin\", \"padding\": \"NO PAD\"}}"}
 {"f": "parameter_valid", "a": ["Text", ["str", []], ["str", [109, 121, 115, 113, 108]], ["none"]], "r": "True"}
 {"f": "wire_value", "a": ["Text", ["str", []]], "r": "\"\""}
 {"f": "value_valid", "a": ["Text", ["str", [97]], ["str", [112, 111, 115, 116, 103, 114, 101, 115]]], "r": "True"}
-{"f": "scalar_token", "a": ["Text", ["str", [97]], ["str", [112, 111, 115, 116, 103, 114, 101, 115]]], "r": "\"E'\\\\141'\""}
+{"f": "scalar_token", "a": ["Text", ["str", [97]], ["str", [112, 111, 115, 116, 103, 114, 101, 115]]], "r": "\"'a'\""}
 {"f": "literal_representation", "a": ["Text", ["str", [97]], ["str", [112, 111, 115, 116, 103, 114, 101, 115]]], "r": "{\"storage\": {\"kind\": \"pg_text\"}, \"nullable\": false, \"domain\": {\"kind\": \"text\", \"max_characters\": 1, \"encoding\": \"UTF8\", \"collation\": \"C\", \"padding\": \"NO PAD\"}}"}
 {"f": "parameter_valid", "a": ["Text", ["str", [97]], ["str", [112, 111, 115, 116, 103, 114, 101, 115]], ["none"]], "r": "True"}
 {"f": "value_valid", "a": ["Text", ["str", [97]], ["str", [109, 121, 115, 113, 108]]], "r": "True"}
-{"f": "scalar_token", "a": ["Text", ["str", [97]], ["str", [109, 121, 115, 113, 108]]], "r": "\"X'61'\""}
+{"f": "scalar_token", "a": ["Text", ["str", [97]], ["str", [109, 121, 115, 113, 108]]], "r": "\"_binary'a'\""}
 {"f": "literal_representation", "a": ["Text", ["str", [97]], ["str", [109, 121, 115, 113, 108]]], "r": "{\"storage\": {\"kind\": \"my_utf8mb4_text\"}, \"nullable\": false, \"domain\": {\"kind\": \"text\", \"max_characters\": 1, \"encoding\": \"utf8mb4\", \"collation\": \"utf8mb4_0900_bin\", \"padding\": \"NO PAD\"}}"}
 {"f": "parameter_valid", "a": ["Text", ["str", [97]], ["str", [109, 121, 115, 113, 108]], ["none"]], "r": "True"}
 {"f": "wire_value", "a": ["Text", ["str", [97]]], "r": "\"a\""}
@@ -1588,7 +1588,7 @@
 {"f": "parameter_valid", "a": ["Decimal", ["dec", "0"], "mysql", [1, 0]], "r": "True"}
 {"f": "parameter_valid", "a": ["Decimal", ["dec", "0"], "mysql", [38, 38]], "r": "True"}
 {"f": "parameter_valid", "a": ["Decimal", ["dec", "0"], "mysql", [66, 66]], "r": "True"}
-{"f": "wire_value", "a": ["Decimal", ["dec", "0"]], "r": "[\"dec\", \"0\"]"}
+{"f": "wire_value", "a": ["Decimal", ["dec", "0"]], "r": "\"0\""}
 {"f": "parameter_text", "a": ["Decimal", ["dec", "0"]], "r": "\"0\""}
 {"f": "value_valid", "a": ["Decimal", ["dec", "-0"], ["str", [112, 111, 115, 116, 103, 114, 101, 115]]], "r": "True"}
 {"f": "parameter_valid", "a": ["Decimal", ["dec", "-0"], ["str", [112, 111, 115, 116, 103, 114, 101, 115]], ["none"]], "r": "False"}
@@ -1604,7 +1604,7 @@
 {"f": "parameter_valid", "a": ["Decimal", ["dec", "-0"], "mysql", [1, 0]], "r": "True"}
 {"f": "parameter_valid", "a": ["Decimal", ["dec", "-0"], "mysql", [38, 38]], "r": "True"}
 {"f": "parameter_valid", "a": ["Decimal", ["dec", "-0"], "mysql", [66, 66]], "r": "True"}
-{"f": "wire_value", "a": ["Decimal", ["dec", "-0"]], "r": "[\"dec\", \"-0\"]"}
+{"f": "wire_value", "a": ["Decimal", ["dec", "-0"]], "r": "\"-0\""}
 {"f": "parameter_text", "a": ["Decimal", ["dec", "-0"]], "r": "\"0\""}
 {"f": "value_valid", "a": ["Decimal", ["dec", "0.00"], ["str", [112, 111, 115, 116, 103, 114, 101, 115]]], "r": "True"}
 {"f": "parameter_valid", "a": ["Decimal", ["dec", "0.00"], ["str", [112, 111, 115, 116, 103, 114, 101, 115]], ["none"]], "r": "False"}
@@ -1620,7 +1620,7 @@
 {"f": "parameter_valid", "a": ["Decimal", ["dec", "0.00"], "mysql", [1, 0]], "r": "True"}
 {"f": "parameter_valid", "a": ["Decimal", ["dec", "0.00"], "mysql", [38, 38]], "r": "True"}
 {"f": "parameter_valid", "a": ["Decimal", ["dec", "0.00"], "mysql", [66, 66]], "r": "True"}
-{"f": "wire_value", "a": ["Decimal", ["dec", "0.00"]], "r": "[\"dec\", \"0.00\"]"}
+{"f": "wire_value", "a": ["Decimal", ["dec", "0.00"]], "r": "\"0.00\""}
 {"f": "parameter_text", "a": ["Decimal", ["dec", "0.00"]], "r": "\"0\""}
 {"f": "value_valid", "a": ["Decimal", ["dec", "1"], ["str", [112, 111, 115, 116, 103, 114, 101, 115]]], "r": "True"}
 {"f": "parameter_valid", "a": ["Decimal", ["dec", "1"], ["str", [112, 111, 115, 116, 103, 114, 101, 115]], ["none"]], "r": "False"}
@@ -1636,7 +1636,7 @@
 {"f": "parameter_valid", "a": ["Decimal", ["dec", "1"], "mysql", [1, 0]], "r": "True"}
 {"f": "parameter_valid", "a": ["Decimal", ["dec", "1"], "mysql", [38, 38]], "r": "False"}
 {"f": "parameter_valid", "a": ["Decimal", ["dec", "1"], "mysql", [66, 66]], "r": "False"}
-{"f": "wire_value", "a": ["Decimal", ["dec", "1"]], "r": "[\"dec\", \"1\"]"}
+{"f": "wire_value", "a": ["Decimal", ["dec", "1"]], "r": "\"1\""}
 {"f": "parameter_text", "a": ["Decimal", ["dec", "1"]], "r": "\"1\""}
 {"f": "value_valid", "a": ["Decimal", ["dec", "1.0"], ["str", [112, 111, 115, 116, 103, 114, 101, 115]]], "r": "True"}
 {"f": "parameter_valid", "a": ["Decimal", ["dec", "1.0"], ["str", [112, 111, 115, 116, 103, 114, 101, 115]], ["none"]], "r": "False"}
@@ -1652,7 +1652,7 @@
 {"f": "parameter_valid", "a": ["Decimal", ["dec", "1.0"], "mysql", [1, 0]], "r": "True"}
 {"f": "parameter_valid", "a": ["Decimal", ["dec", "1.0"], "mysql", [38, 38]], "r": "False"}
 {"f": "parameter_valid", "a": ["Decimal", ["dec", "1.0"], "mysql", [66, 66]], "r": "False"}
-{"f": "wire_value", "a": ["Decimal", ["dec", "1.0"]], "r": "[\"dec\", \"1.0\"]"}
+{"f": "wire_value", "a": ["Decimal", ["dec", "1.0"]], "r": "\"1.0\""}
 {"f": "parameter_text", "a": ["Decimal", ["dec", "1.0"]], "r": "\"1\""}
 {"f": "value_valid", "a": ["Decimal", ["dec", "1.50"], ["str", [112, 111, 115, 116, 103, 114, 101, 115]]], "r": "True"}
 {"f": "parameter_valid", "a": ["Decimal", ["dec", "1.50"], ["str", [112, 111, 115, 116, 103, 114, 101, 115]], ["none"]], "r": "False"}
@@ -1668,7 +1668,7 @@
 {"f": "parameter_valid", "a": ["Decimal", ["dec", "1.50"], "mysql", [1, 0]], "r": "False"}
 {"f": "parameter_valid", "a": ["Decimal", ["dec", "1.50"], "mysql", [38, 38]], "r": "False"}
 {"f": "parameter_valid", "a": ["Decimal", ["dec", "1.50"], "mysql", [66, 66]], "r": "False"}
-{"f": "wire_value", "a": ["Decimal", ["dec", "1.50"]], "r": "[\"dec\", \"1.50\"]"}
+{"f": "wire_value", "a": ["Decimal", ["dec", "1.50"]], "r": "\"1.50\""}
 {"f": "parameter_text", "a": ["Decimal", ["dec", "1.50"]], "r": "\"1.5\""}
 {"f": "value_valid", "a": ["Decimal", ["dec", "-12.345"], ["str", [112, 111, 115, 116, 103, 114, 101, 115]]], "r": "True"}
 {"f": "parameter_valid", "a": ["Decimal", ["dec", "-12.345"], ["str", [112, 111, 115, 116, 103, 114, 101, 115]], ["none"]], "r": "False"}
@@ -1684,7 +1684,7 @@
 {"f": "parameter_valid", "a": ["Decimal", ["dec", "-12.345"], "mysql", [1, 0]], "r": "False"}
 {"f": "parameter_valid", "a": ["Decimal", ["dec", "-12.345"], "mysql", [38, 38]], "r": "False"}
 {"f": "parameter_valid", "a": ["Decimal", ["dec", "-12.345"], "mysql", [66, 66]], "r": "False"}
-{"f": "wire_value", "a": ["Decimal", ["dec", "-12.345"]], "r": "[\"dec\", \"-12.345\"]"}
+{"f": "wire_value", "a": ["Decimal", ["dec", "-12.345"]], "r": "\"-12.345\""}
 {"f": "parameter_text", "a": ["Decimal", ["dec", "-12.345"]], "r": "\"-12.345\""}
 {"f": "value_valid", "a": ["Decimal", ["dec", "1E+3"], ["str", [112, 111, 115, 116, 103, 114, 101, 115]]], "r": "True"}
 {"f": "parameter_valid", "a": ["Decimal", ["dec", "1E+3"], ["str", [112, 111, 115, 116, 103, 114, 101, 115]], ["none"]], "r": "False"}
@@ -1700,7 +1700,7 @@
 {"f": "parameter_valid", "a": ["Decimal", ["dec", "1E+3"], "mysql", [1, 0]], "r": "False"}
 {"f": "parameter_valid", "a": ["Decimal", ["dec", "1E+3"], "mysql", [38, 38]], "r": "False"}
 {"f": "parameter_valid", "a": ["Decimal", ["dec", "1E+3"], "mysql", [66, 66]], "r": "False"}
-{"f": "wire_value", "a": ["Decimal", ["dec", "1E+3"]], "r": "[\"dec\", \"1E+3\"]"}
+{"f": "wire_value", "a": ["Decimal", ["dec", "1E+3"]], "r": "\"1000\""}
 {"f": "parameter_text", "a": ["Decimal", ["dec", "1E+3"]], "r": "\"1000\""}
 {"f": "value_valid", "a": ["Decimal", ["dec", "1E-30"], ["str", [112, 111, 115, 116, 103, 114, 101, 115]]], "r": "True"}
 {"f": "parameter_valid", "a": ["Decimal", ["dec", "1E-30"], ["str", [112, 111, 115, 116, 103, 114, 101, 115]], ["none"]], "r": "False"}
@@ -1716,7 +1716,7 @@
 {"f": "parameter_valid", "a": ["Decimal", ["dec", "1E-30"], "mysql", [1, 0]], "r": "False"}
 {"f": "parameter_valid", "a": ["Decimal", ["dec", "1E-30"], "mysql", [38, 38]], "r": "True"}
 {"f": "parameter_valid", "a": ["Decimal", ["dec", "1E-30"], "mysql", [66, 66]], "r": "True"}
-{"f": "wire_value", "a": ["Decimal", ["dec", "1E-30"]], "r": "[\"dec\", \"1E-30\"]"}
+{"f": "wire_value", "a": ["Decimal", ["dec", "1E-30"]], "r": "\"0.000000000000000000000000000001\""}
 {"f": "parameter_text", "a": ["Decimal", ["dec", "1E-30"]], "r": "\"0.000000000000000000000000000001\""}
 {"f": "value_valid", "a": ["Decimal", ["dec", "123456789012345678901234567890.123456789"], ["str", [112, 111, 115, 116, 103, 114, 101, 115]]], "r": "True"}
 {"f": "parameter_valid", "a": ["Decimal", ["dec", "123456789012345678901234567890.123456789"], ["str", [112, 111, 115, 116, 103, 114, 101, 115]], ["none"]], "r": "False"}
@@ -1732,7 +1732,7 @@
 {"f": "parameter_valid", "a": ["Decimal", ["dec", "123456789012345678901234567890.123456789"], "mysql", [1, 0]], "r": "False"}
 {"f": "parameter_valid", "a": ["Decimal", ["dec", "123456789012345678901234567890.123456789"], "mysql", [38, 38]], "r": "False"}
 {"f": "parameter_valid", "a": ["Decimal", ["dec", "123456789012345678901234567890.123456789"], "mysql", [66, 66]], "r": "False"}
-{"f": "wire_value", "a": ["Decimal", ["dec", "123456789012345678901234567890.123456789"]], "r": "[\"dec\", \"123456789012345678901234567890.123456789\"]"}
+{"f": "wire_value", "a": ["Decimal", ["dec", "123456789012345678901234567890.123456789"]], "r": "\"123456789012345678901234567890.123456789\""}
 {"f": "parameter_text", "a": ["Decimal", ["dec", "123456789012345678901234567890.123456789"]], "r": "\"123456789012345678901234567890.123456789\""}
 {"f": "value_valid", "a": ["Decimal", ["dec", "999999999999999999999999999999999999999999999999999999999999999999"], ["str", [112, 111, 115, 116, 103, 114, 101, 115]]], "r": "True"}
 {"f": "parameter_valid", "a": ["Decimal", ["dec", "999999999999999999999999999999999999999999999999999999999999999999"], ["str", [112, 111, 115, 116, 103, 114, 101, 115]], ["none"]], "r": "False"}
@@ -1748,7 +1748,7 @@
 {"f": "parameter_valid", "a": ["Decimal", ["dec", "999999999999999999999999999999999999999999999999999999999999999999"], "mysql", [1, 0]], "r": "False"}
 {"f": "parameter_valid", "a": ["Decimal", ["dec", "999999999999999999999999999999999999999999999999999999999999999999"], "mysql", [38, 38]], "r": "False"}
 {"f": "parameter_valid", "a": ["Decimal", ["dec", "999999999999999999999999999999999999999999999999999999999999999999"], "mysql", [66, 66]], "r": "False"}
-{"f": "wire_value", "a": ["Decimal", ["dec", "999999999999999999999999999999999999999999999999999999999999999999"]], "r": "[\"dec\", \"999999999999999999999999999999999999999999999999999999999999999999\"]"}
+{"f": "wire_value", "a": ["Decimal", ["dec", "999999999999999999999999999999999999999999999999999999999999999999"]], "r": "\"999999999999999999999999999999999999999999999999999999999999999999\""}
 {"f": "parameter_text", "a": ["Decimal", ["dec", "999999999999999999999999999999999999999999999999999999999999999999"]], "r": "\"999999999999999999999999999999999999999999999999999999999999999999\""}
 {"f": "value_valid", "a": ["Decimal", ["dec", "9999999999999999999999999999999999999999999999999999999999999999999"], ["str", [112, 111, 115, 116, 103, 114, 101, 115]]], "r": "True"}
 {"f": "parameter_valid", "a": ["Decimal", ["dec", "9999999999999999999999999999999999999999999999999999999999999999999"], ["str", [112, 111, 115, 116, 103, 114, 101, 115]], ["none"]], "r": "False"}
@@ -1764,7 +1764,7 @@
 {"f": "parameter_valid", "a": ["Decimal", ["dec", "9999999999999999999999999999999999999999999999999999999999999999999"], "mysql", [1, 0]], "r": "False"}
 {"f": "parameter_valid", "a": ["Decimal", ["dec", "9999999999999999999999999999999999999999999999999999999999999999999"], "mysql", [38, 38]], "r": "False"}
 {"f": "parameter_valid", "a": ["Decimal", ["dec", "9999999999999999999999999999999999999999999999999999999999999999999"], "mysql", [66, 66]], "r": "False"}
-{"f": "wire_value", "a": ["Decimal", ["dec", "9999999999999999999999999999999999999999999999999999999999999999999"]], "r": "[\"dec\", \"9999999999999999999999999999999999999999999999999999999999999999999\"]"}
+{"f": "wire_value", "a": ["Decimal", ["dec", "9999999999999999999999999999999999999999999999999999999999999999999"]], "r": "\"9999999999999999999999999999999999999999999999999999999999999999999\""}
 {"f": "parameter_text", "a": ["Decimal", ["dec", "9999999999999999999999999999999999999999999999999999999999999999999"]], "r": "\"10000000000000000000000000000000000000000000000000000000000000000000\""}
 {"f": "value_valid", "a": ["Decimal", ["dec", "NaN"], ["str", [112, 111, 115, 116, 103, 114, 101, 115]]], "r": "False"}
 {"f": "parameter_valid", "a": ["Decimal", ["dec", "NaN"], ["str", [112, 111, 115, 116, 103, 114, 101, 115]], ["none"]], "r": "False"}

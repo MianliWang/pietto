@@ -4,7 +4,7 @@ shape Account:
     active: Bool
     score: Float | None
     region: Text | None
-
+    account_key = unique(id)
 source accounts: Account = sqlite.table("accounts")
 
 table active_accounts:
@@ -23,7 +23,7 @@ query ranked_names:
         name
         flagged = active == False
         kind = "account"
-        weight = 1.5
+        weight = Float(1.5)
         rank = 9223372036854775807
     order by:
         score desc

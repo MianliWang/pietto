@@ -5,6 +5,7 @@ fixed-vocabulary text without credentials, and no exception chaining."""
 from __future__ import annotations
 
 import copy
+import dataclasses
 import hashlib
 import importlib
 from pathlib import Path
@@ -55,10 +56,21 @@ def test_detail_words_match_the_documented_table():
     registered = [
         (
             ":".join([word, *(f"<{name}>" for name in params)]),
-            ", ".join(["compile"] * bool(compiled) + ["run"] * bool(run) + reports),
-            ", ".join(f"`{code}`" for code in compiled + run) or "none",
+            ", ".join(
+                ["compile"] * bool(compiled)
+                + ["run"] * bool(run)
+                + ["import"] * bool(imported)
+                + reports
+            ),
+            ", ".join(f"`{code}`" for code in compiled + run + imported) or "none",
         )
-        for word, (compiled, run, reports, params) in _native._detail_words().items()
+        for word, (
+            compiled,
+            run,
+            imported,
+            reports,
+            params,
+        ) in _native._detail_words().items()
     ]
     assert registered == [row for row in documented if row[0] != "internal_<label>"]
 
@@ -123,17 +135,14 @@ def test_a_refusal_carries_a_word_of_the_table(tmp_path):
             "bundle_format_mismatch",
             lambda: execution.load_bundle(torn, **(records | {"expected_pin": pin})),
         ),
-        (
-            "query_type_mismatch",
-            lambda: execution.export_bundle(bundle),  # type: ignore[arg-type]
-        ),
         ("route_not_admitted", lambda: execute(route="mysql")),
         ("route_dialect_mismatch", lambda: execute(route="sqlite_file")),
+        ("query_type_mismatch", lambda: execution.export_bundle(bundle)),  # type: ignore[arg-type]
         ("slot_count_mismatch", lambda: execute(values=(1,) * 9)),
         ("access_profile_not_admitted", lambda: execute(host="a,b")),
         ("limits_type_mismatch", lambda: execute(limits={"seconds": 1})),
         (
-            "source_schema_mismatch",
+            "source_relation_missing",
             lambda: in_process(from_table, "duckdb_arrow", ()),
         ),
         (
@@ -150,7 +159,7 @@ def test_a_refusal_carries_a_word_of_the_table(tmp_path):
         with pytest.raises(execution.RequestRejected) as refused:
             call()
         assert refused.value.detail == expected
-        _, run, _, _ = words[expected]
+        _, run, _, _, _ = words[expected]
         assert refused.value.code in run, expected
 
 
@@ -200,21 +209,143 @@ def _refused_call(cls, arguments, keywords):
     return str(refused.value)
 
 
-def test_duplicate_key_names_are_structured_only_on_the_failure():
-    args = ("PIE-R2007", "SOURCE_QUALIFICATION", "source_key_duplicate")
-    plain = execution.Failure(*args)
-    assert plain.relation is None and plain.key_fields is None
-
+@pytest.mark.parametrize(
+    "detail, names, place",
+    (
+        (
+            "source_key_duplicate",
+            {"key_fields": ("item code", 'a"b'), "count": 3},
+            r'key_fields=("item code", "a\"b"), count=3',
+        ),
+        ("source_null_unproven", {"field": "item\ncode"}, r'field="item\ncode"'),
+        (
+            "source_column_type_mismatch",
+            {"field": "code", "found_type": "text", "expected_type": "bigint"},
+            'field="code", found_type="text", expected_type="bigint"',
+        ),
+        (
+            "source_null_found",
+            {"field": "code", "count": 41, "rule": "r", "rule_kind": "not_null"},
+            'field="code", count=41, rule="r"',
+        ),
+        ("view_call_not_admitted", {"function": "random"}, 'function="random"'),
+        (
+            "view_call_not_admitted",
+            {"function": 'app."Of"(integer)'},
+            r'function="app.\"Of\"(integer)"',
+        ),
+    ),
+)
+def test_the_text_of_a_failure_names_its_place_and_its_repr_does_not(
+    detail, names, place
+):
+    args = ("PIE-R2007", "SOURCE_QUALIFICATION", detail)
+    plain = execution.Failure(*args, "open")
+    fields = [
+        field.name
+        for field in dataclasses.fields(execution.Failure)
+        if field.kw_only and field.name not in ("rule", "rule_kind", "explanation")
+    ]
+    assert [getattr(plain, name) for name in fields] == [None] * 7
     relation = ("sales.eu", "order.items")
-    columns = ("item code", "order.id")
-    failure = execution.Failure(*args, relation=relation, key_fields=columns)
+    failure = execution.Failure(*args, "open", relation=relation, **names)
     raised = execution.AttemptFailed(failure)
-    assert raised.failure.relation == relation
-    assert raised.failure.key_fields == columns
-    assert (str(failure), repr(failure)) == (str(plain), repr(plain))
-    other = execution.AttemptFailed(plain)
-    assert (str(raised), repr(raised)) == (str(other), repr(other))
+    named = {"relation": relation} | names
+    assert {name: getattr(raised.failure, name) for name in named} == named
+    assert repr(failure) == repr(plain)
+    text = str(failure)
+    assert text == str(raised) and "\n" not in text
+    assert text.startswith("PIE-R2007 SOURCE_QUALIFICATION: ")
+    assert text.endswith(
+        f'(detail={detail}, relation="sales.eu"."order.items", {place}, phase=open)'
+    )
     _refused_call(execution.Failure, (*args, None, None, None, relation), {})
+
+
+@pytest.mark.parametrize(
+    "detail, said",
+    (
+        # MySQL hides a relation or column that the user has no privilege on.
+        ("source_relation_missing", "or this user may not see it"),
+        ("source_column_missing", "or this user may not see it"),
+        (
+            "source_column_type_mismatch",
+            "where no storage describes that type, leave the column out of the query",
+        ),
+        ("source_collation_mismatch", "declare the column's own collation"),
+        # PostgreSQL's routes read no column with one, whatever the contract says.
+        (
+            "source_collation_mismatch",
+            "No contract can name a nondeterministic collation, and a query that reads a "
+            "PostgreSQL column with one is refused, also where a view reads the column: "
+            "give it a collation of pg_catalog",
+        ),
+        ("source_collation_not_admitted", "give the column a collation of pg_catalog"),
+        ("source_type_not_admitted", "leave the column out of the query"),
+        ("source_view_rows_missing", "run REFRESH MATERIALIZED VIEW first"),
+        ("view_call_not_admitted", "read the tables below the view, or store its rows"),
+        ("view_expression_not_admitted", "read the tables below the view"),
+        (
+            "view_read_twice_not_admitted",
+            "read it once, in a query of its own, and read that query twice, or join it",
+        ),
+        ("source_relation_conflict", "REFRESH ... CONCURRENTLY leaves readable"),
+        ("source_resource_limit_exceeded", "128 relations, 64 levels"),
+        (
+            "source_row_security_not_admitted",
+            '{"key":"row_security","scope":"source","value":"ROLE"} to the source\'s "premises"',
+        ),
+        ("source_row_security_role_mismatch", "connect as that role"),
+        (
+            "source_row_security_policy_missing",
+            "the server shows this role no row at all",
+        ),
+        ("policy_call_not_admitted", "or write the policy with current_user"),
+        ("policy_expression_not_admitted", "a role that the policy does not bind"),
+        ("view_computed_column_not_admitted", "with a distinct or a limit, whose rows"),
+        ("view_lexical_context_mismatch", "after SET NAMES utf8mb4, or give that text"),
+    ),
+)
+def test_the_text_of_a_stale_contract_names_each_cause_and_repair(detail, said):
+    failure = execution.Failure("PIE-R2007", "SOURCE_QUALIFICATION", detail)
+    assert said in str(execution.AttemptFailed(failure))
+
+
+def test_a_type_that_no_contract_states_is_named_with_its_column():
+    failure = execution.Failure(
+        "PIE-R2007",
+        "SOURCE_QUALIFICATION",
+        "source_type_not_admitted",
+        relation=("app", "films"),
+        field="m",
+        found_type="app.mood",
+    )
+    assert failure.expected_type is None
+    assert str(failure) == (
+        "PIE-R2007 SOURCE_QUALIFICATION: column m of app.films has the type app.mood, "
+        "which this query reads and no contract storage describes: leave the column out "
+        "of the query "
+        '(detail=source_type_not_admitted, relation="app"."films", field="m", '
+        'found_type="app.mood")'
+    )
+
+
+@pytest.mark.parametrize(
+    "detail, said",
+    (
+        ("file_type_mismatch", "give the path of the database file"),
+        ("file_open_conflict", "close it there, or execute in another process"),
+        ("engine_call_failed:26", "is no SQLite database"),
+        ("engine_call_failed:14", "check the file, its permissions"),
+    ),
+)
+def test_the_text_of_a_file_that_does_not_open_speaks_of_no_server(detail, said):
+    text = str(execution.Failure("PIE-R2004", "CONNECTION_FAILED", detail))
+    assert "SQLiteFileInput names" in text and said in text
+    assert "PostgreSQL" not in text and "MySQL" not in text
+    # A lock that is held up to the deadline ends the attempt at its deadline.
+    late = execution.Failure("PIE-R3001", "DEADLINE", detail)
+    assert "limits.seconds" in str(late)
 
 
 @pytest.mark.parametrize(
@@ -368,15 +499,16 @@ def test_a_package_root_query_runs_only_on_the_direct_routes(tmp_path):
 
 
 @pytest.mark.parametrize("dialect", ("postgres", "mysql"))
-def test_saved_relay_and_r2_calls_refuse_a_premise_that_verifies_keys(
+def test_saved_relay_and_r2_calls_refuse_a_premise_that_reads_the_data(
     tmp_path, dialect
 ):
-    """Phase87: save, save_recoverable, recover and relay_live take no premise
-    with verify_keys=True, PostgreSQL's or MySQL's: PIE-R1002
+    """save, save_recoverable, recover and relay_live take no premise with
+    verify="data", PostgreSQL's or MySQL's: PIE-R1002
     premise_verify_not_admitted, unchained, at the premise's place among their
     argument checks (after the access, before the limits), before any
-    workspace or sink effect; a verify_keys that is not a bool gets the
-    premise's own word, as on execute()."""
+    workspace or sink effect; a verify that is no mode gets the premise's own
+    word, as on execute(). The other two modes pass that check: the limits
+    are refused after it."""
     if dialect == "postgres":
         project = api.write_example(tmp_path / "project")
         name = ("table", "active_items")
@@ -398,12 +530,12 @@ def test_saved_relay_and_r2_calls_refuse_a_premise_that_verifies_keys(
             HOST, 3306, "app", "reader", PASSWORD, "/ca.pem", "reader"
         )
 
-    def premise(verify_keys):
+    def premise(verify):
         if dialect == "postgres":
             return execution.PostgresDeploymentPremise(
-                ("fixture", "pg_catalog"), verify_keys=verify_keys
+                ("fixture", "pg_catalog"), verify=verify
             )
-        return execution.MySQLDeploymentPremise(("phase66",), verify_keys=verify_keys)
+        return execution.MySQLDeploymentPremise(("phase66",), verify=verify)
 
     query = execution.compile_query(
         project,
@@ -434,12 +566,12 @@ def test_saved_relay_and_r2_calls_refuse_a_premise_that_verifies_keys(
         "sink_budget_bytes": 1,
     }
 
-    def refused(verify_keys, **changes):
+    def refused(verify, **changes):
         request = {
             "operation": execution.new_operation(),
             "route": route,
             "access": access,
-            "premise": premise(verify_keys),
+            "premise": premise(verify),
         }
         if dialect == "mysql":
             request["parameters"] = {"low": 0, "label": None}
@@ -476,12 +608,15 @@ def test_saved_relay_and_r2_calls_refuse_a_premise_that_verifies_keys(
             details.append((refusal.value.code, refusal.value.detail))
         return set(details)
 
-    assert refused(True) == {("PIE-R1002", "premise_verify_not_admitted")}
-    assert refused(True, limits={"seconds": 1}) == {
+    assert refused("data") == {("PIE-R1002", "premise_verify_not_admitted")}
+    assert refused("data", limits={"seconds": 1}) == {
         ("PIE-R1002", "premise_verify_not_admitted")
     }
-    assert refused(True, access=None) == {("PIE-R1001", "access_missing")}
-    assert refused(1) == {("PIE-R1002", scope)}
+    assert refused("data", access=None) == {("PIE-R1001", "access_missing")}
+    assert refused(True) == {("PIE-R1002", scope)}
+    for verify in ("catalog", "trust"):
+        words = refused(verify, limits={"seconds": 1})
+        assert words == {("PIE-R1002", "limits_type_mismatch")}
     assert state() == stored
     assert not (tmp_path / "sink").exists()
 
@@ -492,9 +627,13 @@ def test_public_surface_is_exactly_these_names():
     assert execution.__all__ == sorted(execution.__all__)
     assert set(execution.__all__) == {
         "AttemptFailed",
+        "CheckReport",
+        "CheckResult",
         "CompileRejected",
+        "CompiledChecks",
         "CompiledQuery",
         "DuckDBArrowInput",
+        "DuckDBArrowResources",
         "ExecutionError",
         "ExecutionLimits",
         "Failure",
@@ -516,6 +655,7 @@ def test_public_surface_is_exactly_these_names():
         "RequestRejected",
         "ResultBatch",
         "ResultHandle",
+        "RowSecurity",
         "SQLiteFileInput",
         "SaveCloseHandle",
         "SaveReply",
@@ -525,6 +665,8 @@ def test_public_surface_is_exactly_these_names():
         "UnclosedHandleWarning",
         "VerifiedExport",
         "WorkspaceRef",
+        "check",
+        "compile_checks",
         "compile_query",
         "create_reference_sink",
         "create_workspace",

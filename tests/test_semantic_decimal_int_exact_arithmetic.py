@@ -33,7 +33,7 @@ def test_decimal_int_add_subtract_scalar_matrix_returns_logical_decimal() -> Non
 
     assert _error_codes(result) == []
     assert output_types(result.source) == {
-        alias: ("Decimal", "unknown")
+        alias: ("Decimal", "non_null")
         for alias in (
             "decimal_plus_int",
             "int_plus_decimal",
@@ -56,7 +56,7 @@ def test_decimal_int_aggregate_expressions_lower_and_render_sql() -> None:
             "postgres.table",
             "postgres",
             (
-                'SUM(("price" + "amount")) AS "total"',
+                'COALESCE(SUM(("price" + "amount")), 0) AS "total"',
                 'AVG(("price" - "amount")) AS "average"',
                 'COUNT(("price" + "amount")) AS "known"',
             ),
@@ -65,7 +65,7 @@ def test_decimal_int_aggregate_expressions_lower_and_render_sql() -> None:
             "mysql.table",
             "mysql",
             (
-                "SUM((`price` + `amount`)) AS `total`",
+                "COALESCE(SUM((`price` + `amount`)), 0) AS `total`",
                 "AVG((`price` - `amount`)) AS `average`",
                 "COUNT((`price` + `amount`)) AS `known`",
             ),
@@ -81,7 +81,7 @@ def test_decimal_int_aggregate_expressions_lower_and_render_sql() -> None:
         aggregate_stats = relation(source)
 
         assert output_types(source) == {
-            "total": ("Decimal", "nullable"),
+            "total": ("Decimal", "non_null"),
             "average": ("Decimal", "nullable"),
             "known": ("Int", "non_null"),
         }
@@ -108,10 +108,10 @@ def test_decimal_int_aggregate_expressions_lower_and_render_sql() -> None:
     [
         "value = score + price",
         "value = price + score",
-        "value = price % amount",
+        "value = price % score",
     ],
 )
-def test_decimal_int_modulo_and_float_decimal_remain_fail_closed(
+def test_float_decimal_arithmetic_remains_fail_closed(
     projection: str,
 ) -> None:
     result = checked(
@@ -124,7 +124,7 @@ def test_decimal_int_modulo_and_float_decimal_remain_fail_closed(
     assert _error_codes(result) == ["PIE-S2105"]
 
 
-def test_decimal_int_division_remains_unknown_without_diagnostic() -> None:
+def test_decimal_int_division_is_a_decimal() -> None:
     result = checked(
         _source(
             "postgres.table",
@@ -135,18 +135,15 @@ def test_decimal_int_division_remains_unknown_without_diagnostic() -> None:
         )
     )
 
-    assert result.diagnostics == ()
-    assert output_types(result.source) == {"value": (None, "unknown")}
+    assert [item.code for item in result.diagnostics] == ["PIE-S2114"]
+    assert output_types(result.source) == {"value": ("Decimal", "nullable")}
 
 
 @pytest.mark.parametrize(
     "projection",
     [
-        "value = sum(price + 1)",
         "value = sum(price + score)",
         "value = count_distinct(price + amount)",
-        "value = min(price + amount + 1)",
-        "value = max(price + amount + 1)",
     ],
 )
 def test_decimal_int_aggregate_boundaries_remain_fail_closed(
@@ -189,7 +186,7 @@ def test_aggregates_refuse_projection_aliases_and_read_lets_and_type_aliases() -
         )
     )
     assert _error_codes(let_name) == []
-    assert output_types(let_name.source) == {"value": ("Decimal", "nullable")}
+    assert output_types(let_name.source) == {"value": ("Decimal", "non_null")}
 
     type_alias = checked(
         "type Money = Decimal(12, 2)\n"
@@ -203,7 +200,7 @@ def test_aggregates_refuse_projection_aliases_and_read_lets_and_type_aliases() -
     )
     # A type alias argument reads as the Decimal it expands to.
     assert type_alias.diagnostics == ()
-    assert output_types(type_alias.source) == {"value": ("Decimal", "nullable")}
+    assert output_types(type_alias.source) == {"value": ("Decimal", "non_null")}
 
 
 def test_decimal_int_mvp_adds_no_public_precision_scale_fields() -> None:

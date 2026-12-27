@@ -4,6 +4,8 @@
 #![recursion_limit = "1024"] // auto-trait checks walk deep, recursive type graphs
 
 pub mod _editor_facts;
+pub mod _editor_models;
+pub mod _editor_names;
 pub mod _project;
 pub mod _project_explain;
 #[cfg(feature = "forge-counters")]

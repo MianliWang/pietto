@@ -17,17 +17,20 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 use pietto_ast::ast_nodes::{
-    Ast, CallExpr, Definition, Expr, GroupByItem, Id, NameExpr, NameOrDotted, NodeId, NodeKind,
-    Script, SelectItem, Span,
+    Ast, CallExpr, Definition, Expr, GroupByItem, Id, ModuleDeclarationKind, NameExpr,
+    NameOrDotted, NodeId, NodeKind, Script, SelectItem, Span,
 };
 use pietto_diag::errors::{Diagnostic, Severity};
 use pietto_semantic::_builtin_shadows::ShadowScope;
 use pietto_semantic::semantic::aggregates as agg;
+use pietto_semantic::semantic::catalog::{BUILTIN_FUNCTIONS, SPECIAL_BUILTIN_FUNCTION_NAMES};
 use pietto_semantic::semantic::expressions::{
-    _infer, Infer, LetValues, Lets, ValueTypes, infer_row_expression_in,
+    _infer, _is_direct_aggregate_projection, Infer, LetValues, Lets, ValueTypes,
+    infer_row_expression_in,
 };
+use pietto_semantic::semantic::group_by as semantic_group_by;
 use pietto_semantic::semantic::model::{
-    CheckMode, RowSchema, SatisfyingResultPredicateInfo, ValueType, ValueTypeKind,
+    CheckMode, RowSchema, SatisfyingResultPredicateInfo, ValueType,
 };
 
 use crate::_project::aggregate_grouped_schema::{
@@ -41,8 +44,9 @@ use crate::_project::let_scope_facts::{
     admitted_let_expressions, build_project_relation_let_scope_facts, checked_let_erroneous,
 };
 use crate::_project::model::{
-    ProjectAnyAggregateResultFact, ProjectRelationRowSchemaStatus, ProjectRowField,
-    ProjectRowResultRole, ProjectRowSchema, ProjectSymbol,
+    ProjectAnyAggregateResultFact, ProjectRelationRowSchemaReason, ProjectRelationRowSchemaState,
+    ProjectRelationRowSchemaStatus, ProjectRowField, ProjectRowResultRole, ProjectRowSchema,
+    ProjectSymbol,
 };
 use crate::_project::project_final_outputs::ProjectNoJoinScalarExpression;
 use crate::_project::row_expression_type_facts::{
@@ -170,6 +174,7 @@ fn script_of(ast: &mut Ast, definition: &_DerivedRelation) -> Id<Script> {
         relationships: Vec::new(),
         module_statements: Vec::new(),
         constants: Vec::new(),
+        models: Vec::new(),
         relationship_templates: Vec::new(),
     })
 }
@@ -751,22 +756,37 @@ pub struct _Evidence {
 }
 
 /// py: `_project/aggregate_grouped_clause_facts.py:412`: `readiness`, carrying the errors a
-/// single file reports of its relation when it is not ready.
+/// single file reports of its relation when it is not ready. `resolved` is what resolution made
+/// of the relation's row.
 pub fn with_single_file_grouping_diagnostics(
     ast: &mut Ast,
     readiness: &Readiness,
+    resolved: &ProjectRelationRowSchemaState,
     input_schema: &Arc<ProjectRowSchema>,
     let_scope_facts: Option<&Arc<ProjectRelationLetScopeFacts>>,
 ) -> Readiness {
     if readiness.status == ProjectAggregateGroupedClauseReadinessStatus::Concrete {
         return Arc::clone(readiness);
     }
-    let diagnostics = _single_file_grouping_diagnostics(
+    let mut diagnostics = _single_file_grouping_diagnostics(
         ast,
         &readiness.definition,
         input_schema,
         let_scope_facts,
     );
+    if diagnostics.is_empty() && !input_schema.is_unknown {
+        let schema = project_row_schema_to_semantic_row_schema(input_schema, false);
+        diagnostics = selected_let_errors(ast, &readiness.definition, &schema);
+    }
+    // Resolution names each unknown field that is selected, but only over a row that it knows.
+    if resolved.reason == ProjectRelationRowSchemaReason::UpstreamDeferred {
+        diagnostics.extend(unknown_selected_fields(
+            ast,
+            &readiness.definition,
+            input_schema,
+        ));
+        diagnostics.sort_by_key(_order_key);
+    }
     if diagnostics.is_empty() {
         return Arc::clone(readiness);
     }
@@ -782,17 +802,109 @@ pub fn with_single_file_grouping_diagnostics(
     Arc::new(replaced)
 }
 
+/// The error of each output that is the name of neither an input field nor a `let`.
+fn unknown_selected_fields(
+    ast: &Ast,
+    definition: &_DerivedRelation,
+    input_schema: &Arc<ProjectRowSchema>,
+) -> Diags {
+    let schema = project_row_schema_to_semantic_row_schema(input_schema, false);
+    if schema.is_unknown {
+        return Vec::new();
+    }
+    let bindings =
+        rel!(ast, definition, let_clause).map_or(&[][..], |clause| &ast.get(clause).bindings);
+    let (mut outputs, mut errors) = (HashSet::new(), Vec::new());
+    for item in rel!(ast, definition, select_items) {
+        let expression = ast.get(*item).expression;
+        let field = match expression {
+            Expr::NameExpr(id) => NameExprOrDottedNameExpr::NameExpr(id),
+            Expr::DottedNameExpr(id) => NameExprOrDottedNameExpr::DottedNameExpr(id),
+            _ => continue,
+        };
+        let is_let = name_of(ast, expression).is_some_and(|name| {
+            bindings
+                .iter()
+                .any(|binding| ast.get(*binding).name == name)
+        });
+        // A repeated output name is PIE-S2305 alone.
+        if outputs.insert(semantic_group_by::_projection_output_name(ast, *item))
+            && !is_let
+            && semantic_group_by::_resolve_input_field(
+                ast,
+                &group_by_derived(definition),
+                expression,
+                &schema,
+            )
+            .is_none()
+        {
+            errors.push(semantic_group_by::unknown_read(ast, &field, "", &schema));
+        }
+    }
+    errors
+}
+
+/// The error of each `let` that a grouped projection selects by its name and that is no key.
+fn selected_let_errors(ast: &Ast, definition: &_DerivedRelation, schema: &Arc<RowSchema>) -> Diags {
+    let mut errors = Vec::new();
+    pietto_semantic::semantic::let_bindings::_invalid_binding_names(
+        ast,
+        &let_derived(definition),
+        schema,
+        &mut errors,
+        false,
+        &BTreeSet::new(),
+    );
+    errors
+}
+
 /// The expressions' kinds a single file's root walk refuses to read alone (py 528-536).
 fn reads_otherwise(expression: Expr) -> bool {
     matches!(
         expression,
-        Expr::AnyExpr(_)
-            | Expr::CapturedFieldExpr(_)
+        Expr::CapturedFieldExpr(_)
             | Expr::CollectRelationExpr(_)
             | Expr::RelationExistsExpr(_)
             | Expr::RelationMembershipExpr(_)
             | Expr::RelationScalarExpr(_)
     )
+}
+
+/// The calls in `select_items` of a relationship that the file of `definition` declares or imports.
+fn relationship_calls(
+    ast: &Ast,
+    shadows: &ShadowScope,
+    definition: &_DerivedRelation,
+    select_items: &[Id<SelectItem>],
+) -> Vec<Expr> {
+    let mut pending: Vec<Expr> = (select_items.iter())
+        .map(|item| ast.get(*item).expression)
+        .collect();
+    let mut calls = Vec::new();
+    while let Some(node) = pending.pop() {
+        pending.extend(agg::child_expressions(ast, node));
+        if let Expr::CallExpr(call) = node {
+            let name = agg::callee_name(ast, call);
+            if !BUILTIN_FUNCTIONS.contains_key(&name)
+                && !SPECIAL_BUILTIN_FUNCTION_NAMES.contains(&name.as_str())
+                && !agg::SEMANTIC_AGGREGATE_NAMES.contains(&name.as_str())
+                && !agg::GROUP_TEST_AGGREGATE_NAMES.contains(&name.as_str())
+            {
+                calls.push((name, node));
+            }
+        }
+    }
+    if calls.is_empty() {
+        return Vec::new();
+    }
+    let path = &rel!(ast, definition, span).path;
+    let imports = shadows.imports(ast);
+    calls.retain(|(name, _)| {
+        imports.iter().any(|(file, kind, declared)| {
+            *kind == ModuleDeclarationKind::Relationship && declared == name && file == path
+        })
+    });
+    calls.into_iter().map(|(_, call)| call).collect()
 }
 
 /// py: `_project/aggregate_grouped_clause_facts.py:428`: the errors a single file reports of
@@ -807,7 +919,7 @@ pub fn _single_file_grouping_diagnostics(
     if input_schema.is_unknown {
         return Vec::new();
     }
-    let schema = project_row_schema_to_semantic_row_schema(input_schema, false);
+    let schema = project_row_schema_to_semantic_row_schema(input_schema, true);
     let lets = admitted_let_expressions(ast, let_scope_facts, definition, &schema);
     let bound: BTreeSet<String> = match *rel!(ast, definition, let_clause) {
         None => BTreeSet::new(),
@@ -826,9 +938,9 @@ pub fn _single_file_grouping_diagnostics(
         .collect();
     let select_items = rel!(ast, definition, select_items).clone();
     let group_by_clause = *rel!(ast, definition, group_by_clause);
-    let mut roots: Vec<(Expr, bool, bool)> = select_items
+    let mut roots: Vec<(Expr, bool)> = select_items
         .iter()
-        .map(|item| (ast.get(*item).expression, false, false))
+        .map(|item| (ast.get(*item).expression, false))
         .collect();
     let group_items: Vec<Id<GroupByItem>> = group_by_clause
         .map(|clause| ast.get(clause).items.clone())
@@ -836,7 +948,7 @@ pub fn _single_file_grouping_diagnostics(
     roots.extend(
         group_items
             .iter()
-            .map(|item| (key_expr(ast.get(*item).key), false, false)),
+            .map(|item| (key_expr(ast.get(*item).key), false)),
     );
     let keyed = group_by_clause.is_some()
         && group_items
@@ -844,7 +956,7 @@ pub fn _single_file_grouping_diagnostics(
             .any(|item| admits_nested_key(ast, key_expr(ast.get(*item).key), definition, false));
     let admitted: HashSet<NodeId> = roots
         .iter()
-        .filter(|(root, _, _)| {
+        .filter(|(root, _)| {
             keyed
                 && match *root {
                     Expr::NameExpr(id) => nested.contains(ast.get(id).name.as_str()),
@@ -857,22 +969,22 @@ pub fn _single_file_grouping_diagnostics(
                 }
                 && is_nested_group_key(ast, *root, definition)
         })
-        .map(|(root, _, _)| root.raw())
+        .map(|(root, _)| root.raw())
         .collect();
     if let Some(clause) = *rel!(ast, definition, order_by_clause) {
         roots.extend(
             ast.get(clause)
                 .items
                 .iter()
-                .map(|item| (ast.get(*item).expression, false, false)),
+                .map(|item| (ast.get(*item).expression, false)),
         );
     }
     if let Some(clause) = *rel!(ast, definition, satisfying_clause) {
-        roots.push((ast.get(clause).expression, false, false));
+        roots.push((ast.get(clause).expression, false));
     }
     let mut otherwise = false;
     let mut read: HashSet<String> = HashSet::new();
-    while let Some((node, in_fraction, wide)) = roots.pop() {
+    while let Some((node, in_fraction)) = roots.pop() {
         let arguments = call_arguments(ast, node).to_vec();
         let name = semantic_name(ast, node);
         if matches!(node, Expr::CallExpr(_))
@@ -886,24 +998,21 @@ pub fn _single_file_grouping_diagnostics(
         {
             continue;
         }
-        if admitted.contains(&node.raw()) {
+        // An `any(...)` is a Bool, whose body has its own check.
+        if admitted.contains(&node.raw()) || matches!(node, Expr::AnyExpr(_)) {
             continue;
         }
         if let Some(own) = name_of(ast, node)
             && lets.contains_key(own)
             && !in_fraction
-            && !wide
         {
             if read.insert(own.to_owned()) {
-                roots.push((lets[own], false, false));
+                roots.push((lets[own], false));
             }
             continue;
         }
         let refused = match node {
-            Expr::NameExpr(id) => {
-                let own = ast.get(id).name.as_str();
-                nested.contains(own) || (wide && lets.contains_key(own))
-            }
+            Expr::NameExpr(id) => nested.contains(ast.get(id).name.as_str()),
             Expr::DottedNameExpr(id) => ast
                 .get(id)
                 .parts
@@ -919,27 +1028,8 @@ pub fn _single_file_grouping_diagnostics(
             && name.as_deref() == Some("quantile")
             && arguments.len() == 2)
             .then(|| arguments[1]);
-        let mut extremum = matches!(node, Expr::CallExpr(_))
-            && matches!(
-                name.as_deref(),
-                Some(agg::MIN_AGGREGATE_NAME | agg::MAX_AGGREGATE_NAME)
-            );
-        let argument = (extremum && arguments.len() == 1).then(|| arguments[0]);
-        if let Some(argument) = argument.and_then(|argument| name_of(ast, argument))
-            && lets.contains_key(argument)
-            && let Some(facts) = let_scope_facts
-            && let Some(known) = facts.binding_value_types.get(argument)
-            && known.kind == ValueTypeKind::Known
-            && !agg::is_supported_extrema_argument(known)
-        {
-            extremum = false;
-        }
         for child in agg::child_expressions(ast, node) {
-            roots.push((
-                child,
-                in_fraction || Some(child) == fraction,
-                wide || (extremum && matches!(child, Expr::NameExpr(_))),
-            ));
+            roots.push((child, in_fraction || Some(child) == fraction));
         }
     }
     let qualifier = qualifier(ast, definition);
@@ -971,8 +1061,16 @@ pub fn _single_file_grouping_diagnostics(
             .map(|facts| facts.expression_value_types.clone())
             .unwrap_or_default(),
     );
+    // The project writes the predicate of a relationship in the place of its call elsewhere: here
+    // the call is a Bool and no unknown function.
     let shadows = ShadowScope::current();
+    for call in relationship_calls(ast, &shadows, definition, &select_items) {
+        types.insert(call, agg::BOOL_VALUE_TYPE.clone());
+    }
     let mut typed: Diags = Vec::new();
+    // The errors of these outputs that no other list below holds.
+    let mut inner: Diags = Vec::new();
+    let mut reported: BTreeSet<Arc<Diagnostic>> = BTreeSet::new();
     for &item in &select_items {
         let expression = ast.get(item).expression;
         let mut found: Diags = Vec::new();
@@ -981,6 +1079,7 @@ pub fn _single_file_grouping_diagnostics(
             bare_value_types: let_scope_facts.map(|facts| &facts.binding_value_types),
             bare_value_expressions: Some(Lets::Plain(&lets)),
             suppressed_unknown_names: Some(&bound),
+            allow_aggregate_projection: _is_direct_aggregate_projection(ast, item),
             ..Infer::new(&shadows, &schema, true)
         };
         if !agg::is_semantic_aggregate_call(ast, expression) {
@@ -995,13 +1094,19 @@ pub fn _single_file_grouping_diagnostics(
             }
         }
         infer_row_expression_in(ast, expression, &cx, &mut types, &mut found, None, &[]);
+        reported.extend(found.iter().cloned());
         if agg::contains_semantic_aggregate(ast, expression) {
+            let errors = (found.iter()).filter(|item| {
+                item.severity == Severity::Error
+                    && item.code != "PIE-S2102"
+                    && !_GROUPING_CODES.contains(&item.code.as_str())
+            });
+            inner.extend(errors.cloned());
             typed.extend(found);
         }
     }
     let lets_by_relation: IndexMap<_, _> =
         IndexMap::from([(schemas_derived(definition), lets.clone())]);
-    let reported: BTreeSet<Arc<Diagnostic>> = typed.iter().cloned().collect();
     let (output_schema, projected) = pietto_semantic::semantic::relation_schemas::_project_schema(
         ast,
         &schemas_derived(definition),
@@ -1030,7 +1135,18 @@ pub fn _single_file_grouping_diagnostics(
         .iter()
         .any(|item| item.code == "PIE-S2102" && plain_lets.contains(&location_key(item)))
     {
-        return checked_otherwise(ast);
+        let mut found = checked_otherwise(ast);
+        if found.is_empty() {
+            found = selected_let_errors(ast, definition, &schema);
+        }
+        if !found.is_empty() {
+            return found;
+        }
+        return (projected.into_iter())
+            .filter(|item| {
+                item.code == "PIE-S2102" && item.message.ends_with(" is not a GROUP BY key")
+            })
+            .collect();
     }
     let mut having: Diags = Vec::new();
     if rel!(ast, definition, satisfying_clause).is_some() {
@@ -1118,6 +1234,8 @@ pub fn _single_file_grouping_diagnostics(
             .cloned(),
     );
     retained.extend(tested.iter().cloned());
+    inner.retain(|item| !retained.contains(item));
+    retained.extend(inner);
     retained.extend(
         having
             .iter()
@@ -1187,7 +1305,11 @@ pub fn _declared_type_name(
     let Some((resolved, written)) = declared.get(&location_key(diagnostic)) else {
         return Arc::clone(diagnostic);
     };
-    let suffix = format!("got {resolved}");
+    // A hint is the end of the message.
+    let hint = (diagnostic.suggestion.as_ref())
+        .and_then(|hint| hint.as_str())
+        .map_or_else(String::new, |hint| format!("; {hint}"));
+    let suffix = format!("got {resolved}{hint}");
     let Some(head) = diagnostic.message.strip_suffix(suffix.as_str()) else {
         return Arc::clone(diagnostic);
     };
@@ -1200,7 +1322,8 @@ pub fn _declared_type_name(
             written,
             " (",
             alias_base_text(ast, written).unwrap_or_else(|| resolved.clone()),
-            ")"
+            ")",
+            hint
         ),
         ..(**diagnostic).clone()
     })
@@ -1410,6 +1533,7 @@ pub fn _order_key(diagnostic: &Arc<Diagnostic>) -> (i64, i64, String) {
 /// py: `_project/aggregate_grouped_clause_facts.py:991`
 pub const _GROUPING_CODES: &[&str] = &[
     "PIE-S2104",
+    "PIE-S2304",
     "PIE-S2310",
     "PIE-S2311",
     "PIE-S2312",
@@ -1428,7 +1552,7 @@ pub const _GROUPING_CODES: &[&str] = &[
 ];
 
 /// py: `_project/aggregate_grouped_clause_facts.py:1013`
-pub const _HAVING_CODES: &[&str] = &["PIE-S2105", "PIE-S2202", "PIE-S2308"];
+pub const _HAVING_CODES: &[&str] = &["PIE-S2105", "PIE-S2202", "PIE-S2308", "PIE-S2395"];
 
 /// py: `_project/aggregate_grouped_clause_facts.py:1016`: atomic private clause facts over
 /// exactly one schema finalization.
@@ -2890,27 +3014,30 @@ pub fn group_key_links(
             _ => None,
         })
         .collect();
+    // `known` holds the answer of each `let`, false while the walk is in it: a chain of them that
+    // each read the last twice has a path to the first for each of 2^n readings.
     fn reads_plain(
         ast: &Ast,
         expression: Expr,
-        seen: &BTreeSet<String>,
+        known: &mut HashMap<String, bool>,
         lets: &IndexMap<String, Expr>,
         plain: &dyn Fn(Expr) -> bool,
     ) -> bool {
-        let all = |items: &[Expr]| {
+        let mut all = |items: &[Expr]| {
             items
                 .iter()
-                .all(|item| reads_plain(ast, *item, seen, lets, plain))
+                .all(|item| reads_plain(ast, *item, known, lets, plain))
         };
         match expression {
             Expr::NameExpr(id) if lets.contains_key(&ast.get(id).name) => {
                 let name = &ast.get(id).name;
-                if seen.contains(name) {
-                    return false;
+                if let Some(&answer) = known.get(name) {
+                    return answer;
                 }
-                let mut seen = seen.clone();
-                seen.insert(name.clone());
-                reads_plain(ast, lets[name], &seen, lets, plain)
+                known.insert(name.clone(), false);
+                let answer = reads_plain(ast, lets[name], known, lets, plain);
+                known.insert(name.clone(), answer);
+                answer
             }
             Expr::NameExpr(_) | Expr::DottedNameExpr(_) => plain(expression),
             Expr::CallExpr(id) => {
@@ -2946,7 +3073,7 @@ pub fn group_key_links(
                 && reads_plain(
                     ast,
                     binding.expression,
-                    &BTreeSet::from([binding.name.clone()]),
+                    &mut HashMap::from([(binding.name.clone(), false)]),
                     lets,
                     &is_plain,
                 )

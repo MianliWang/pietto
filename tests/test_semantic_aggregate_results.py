@@ -70,19 +70,19 @@ NO_GROUP_ROW_SCHEMA = (
     ("unique_status", "Int", NON_NULL),
     ("unique_customer", "Int", NON_NULL),
     ("unique_normalized", "Int", NON_NULL),
-    ("total_amount", "Int", NULLABLE),
-    ("total_score", "Float", NULLABLE),
-    ("total_price", "Decimal", NULLABLE),
+    ("total_amount", "Int", NON_NULL),
+    ("total_score", "Float", NON_NULL),
+    ("total_price", "Decimal", NON_NULL),
     ("average_amount", "Float", NULLABLE),
     ("average_score", "Float", NULLABLE),
     ("average_price", "Decimal", NULLABLE),
-    ("total_expr", "Int", NULLABLE),
-    ("total_literal_expr", "Int", NULLABLE),
+    ("total_expr", "Int", NON_NULL),
+    ("total_literal_expr", "Int", NON_NULL),
     ("average_expr", "Float", NULLABLE),
     ("average_literal_expr", "Float", NULLABLE),
-    ("decimal_total_expr", "Decimal", NULLABLE),
+    ("decimal_total_expr", "Decimal", NON_NULL),
     ("decimal_average_expr", "Decimal", NULLABLE),
-    ("decimal_int_total_expr", "Decimal", NULLABLE),
+    ("decimal_int_total_expr", "Decimal", NON_NULL),
     ("decimal_int_average_expr", "Decimal", NULLABLE),
     ("smallest_amount", "Int", NULLABLE),
     ("smallest_score", "Float", NULLABLE),
@@ -119,11 +119,11 @@ GROUPED_ROW_SCHEMA = (
     ("known_amount_expr", "Int", NON_NULL),
     ("known_decimal_int_expr", "Int", NON_NULL),
     ("unique_normalized", "Int", NON_NULL),
-    ("total_amount", "Int", NULLABLE),
-    ("total_literal_expr", "Int", NULLABLE),
+    ("total_amount", "Int", NON_NULL),
+    ("total_literal_expr", "Int", NON_NULL),
     ("average_expr", "Float", NULLABLE),
     ("decimal_average_expr", "Decimal", NULLABLE),
-    ("decimal_int_total_expr", "Decimal", NULLABLE),
+    ("decimal_int_total_expr", "Decimal", NON_NULL),
     ("smallest_price", "Decimal", NULLABLE),
     ("latest_created_at", "Timestamp", NULLABLE),
 )
@@ -231,9 +231,9 @@ def test_semantic_aggregate_result_typeclass_adjacent_matrix_is_locked() -> None
         ("count_distinct", "Date", "Int", NON_NULL),
         ("count_distinct", "Timestamp", "Int", NON_NULL),
         ("count_distinct", "UUID", "Int", NON_NULL),
-        ("sum", "Int", "Int", NULLABLE),
-        ("sum", "Float", "Float", NULLABLE),
-        ("sum", "Decimal", "Decimal", NULLABLE),
+        ("sum", "Int", "Int", NON_NULL),
+        ("sum", "Float", "Float", NON_NULL),
+        ("sum", "Decimal", "Decimal", NON_NULL),
         ("avg", "Int", "Float", NULLABLE),
         ("avg", "Float", "Float", NULLABLE),
         ("avg", "Decimal", "Decimal", NULLABLE),
@@ -254,8 +254,8 @@ def test_semantic_aggregate_result_typeclass_adjacent_matrix_is_locked() -> None
             for index, (function, argument, _, _) in enumerate(accepted)
         )
     )
-    # count of a Bool warns that False counts too.
-    assert [item.code for item in check(source)] == ["PIE-S2388"]
+    # count of a Bool warns that False counts too, and avg of a bare Decimal that targets differ.
+    assert [item.code for item in check(source)] == ["PIE-S2388", "PIE-S2114"]
     assert output_types(source) == {
         f"v{index}": (name, nullability)
         for index, (_, _, name, nullability) in enumerate(accepted)
@@ -296,11 +296,11 @@ def test_no_group_aggregate_typeclass_matrix_semantic_ir_and_sql_are_locked() ->
                 'COUNT((CAST("amount" AS bigint) + "tax")) AS "known_amount_expr"',
                 'COUNT(("price" + "amount")) AS "known_decimal_int_expr"',
                 'COUNT(DISTINCT lower(trim("status"))) AS "unique_normalized"',
-                'SUM("price") AS "total_price"',
+                'COALESCE(SUM("price"), 0) AS "total_price"',
                 'AVG("price") AS "average_price"',
-                'CAST(SUM(CAST((CAST("amount" AS bigint) + 1) AS pg_catalog.int8)) AS pg_catalog.int8) AS "total_literal_expr"',
+                'COALESCE(CAST(SUM(CAST((CAST("amount" AS bigint) + 1) AS pg_catalog.int8)) AS pg_catalog.int8), 0) AS "total_literal_expr"',
                 'AVG(("price" - "discount")) AS "decimal_average_expr"',
-                'SUM(("price" + "amount")) AS "decimal_int_total_expr"',
+                'COALESCE(SUM(("price" + "amount")), 0) AS "decimal_int_total_expr"',
                 'MIN("created_at") AS "first_created_at"',
                 'MAX("order_date") AS "latest_order_date"',
             ),
@@ -314,12 +314,12 @@ def test_no_group_aggregate_typeclass_matrix_semantic_ir_and_sql_are_locked() ->
                 "COUNT(`payload`) AS `count_payload`",
                 "COUNT((`amount` + `tax`)) AS `known_amount_expr`",
                 "COUNT((`price` + `amount`)) AS `known_decimal_int_expr`",
-                f"COUNT(DISTINCT {mysql_lower('TRIM(`status`)')}) AS `unique_normalized`",
-                "SUM(`price`) AS `total_price`",
+                f"COUNT(DISTINCT {mysql_lower('TRIM(`status`)')} COLLATE utf8mb4_0900_bin) AS `unique_normalized`",
+                "COALESCE(SUM(`price`), 0) AS `total_price`",
                 "AVG(`price`) AS `average_price`",
-                "SUM((`amount` + 1)) AS `total_literal_expr`",
+                "COALESCE(SUM((`amount` + 1)), 0) AS `total_literal_expr`",
                 "AVG((`price` - `discount`)) AS `decimal_average_expr`",
-                "SUM((`price` + `amount`)) AS `decimal_int_total_expr`",
+                "COALESCE(SUM((`price` + `amount`)), 0) AS `decimal_int_total_expr`",
                 "MIN(`created_at`) AS `first_created_at`",
                 "MAX(`order_date`) AS `latest_order_date`",
             ),
@@ -388,7 +388,8 @@ def test_decimal_product_aggregate_arguments_are_semantically_admitted(
     )
 
     assert _error_codes(checked(source)) == []
-    assert output_types(source) == {"value": ("Decimal", NULLABLE)}
+    nullability = NON_NULL if function == "sum" else NULLABLE
+    assert output_types(source) == {"value": ("Decimal", nullability)}
 
 
 def test_projection_alias_type_alias_and_row_let_boundaries() -> None:
@@ -413,7 +414,7 @@ def test_projection_alias_type_alias_and_row_let_boundaries() -> None:
         + "        value = sum(gross)\n"
     )
     assert _error_codes(checked(let_source)) == []
-    assert output_types(let_source) == {"value": ("Int", NULLABLE)}
+    assert output_types(let_source) == {"value": ("Int", NON_NULL)}
 
     type_alias_source = (
         "type Money = Decimal(12, 2)\n"
@@ -428,7 +429,7 @@ def test_projection_alias_type_alias_and_row_let_boundaries() -> None:
 
     # A type alias argument aggregates as the type it expands to.
     assert check(type_alias_source) == ()
-    assert output_types(type_alias_source) == {"value": ("Decimal", NULLABLE)}
+    assert output_types(type_alias_source) == {"value": ("Decimal", NON_NULL)}
 
 
 # Every aliased field below, alias chain included, aggregates exactly as its base
@@ -528,14 +529,14 @@ def test_aggregate_alias_arguments_keep_their_base_type_boundaries() -> None:
         (
             "PIE-S2314",
             "Aggregate function count_distinct expects Bool, Int, Float, Decimal, "
-            "Text, Date, Timestamp, or UUID field argument, got Blob (Bytes)",
+            "Text, Date, Timestamp, Duration, Instant, or UUID field argument, got Blob (Bytes)",
             15,
             22,
         ),
         (
             "PIE-S2314",
-            "Aggregate function max expects Int, Float, Decimal, Date, or "
-            "Timestamp field argument, got Doc (Json)",
+            "Aggregate function max expects Int, Float, Decimal, Date, Timestamp, "
+            "Duration, or Instant field argument, got Doc (Json)",
             16,
             23,
         ),
@@ -560,7 +561,7 @@ def test_decimal_precision_scale_aggregates_remain_logical_non_public_decimal() 
     )
     assert check(source) == ()
     assert output_types(source) == {
-        "total": ("Decimal", NULLABLE),
+        "total": ("Decimal", NON_NULL),
         "average": ("Decimal", NULLABLE),
         "smallest": ("Decimal", NULLABLE),
         "largest": ("Decimal", NULLABLE),
@@ -634,9 +635,9 @@ RESULT_NO_GROUP_ROW_SCHEMA = (
     ("unique_status", "Int", NON_NULL),
     ("unique_customer", "Int", NON_NULL),
     ("unique_normalized", "Int", NON_NULL),
-    ("total_amount", "Int", NULLABLE),
-    ("total_score", "Float", NULLABLE),
-    ("total_price", "Decimal", NULLABLE),
+    ("total_amount", "Int", NON_NULL),
+    ("total_score", "Float", NON_NULL),
+    ("total_price", "Decimal", NON_NULL),
     ("average_amount", "Float", NULLABLE),
     ("average_score", "Float", NULLABLE),
     ("average_price", "Decimal", NULLABLE),
@@ -650,9 +651,9 @@ RESULT_NO_GROUP_ROW_SCHEMA = (
     ("largest_price", "Decimal", NULLABLE),
     ("latest_order_date", "Date", NULLABLE),
     ("latest_created_at", "Timestamp", NULLABLE),
-    ("total_expr", "Int", NULLABLE),
+    ("total_expr", "Int", NON_NULL),
     ("average_expr", "Float", NULLABLE),
-    ("decimal_total_expr", "Decimal", NULLABLE),
+    ("decimal_total_expr", "Decimal", NON_NULL),
     ("decimal_average_expr", "Decimal", NULLABLE),
 )
 
@@ -676,11 +677,11 @@ RESULT_GROUPED_ROW_SCHEMA = (
     ("total", "Int", NON_NULL),
     ("count_customer", "Int", NON_NULL),
     ("unique_customer", "Int", NON_NULL),
-    ("total_amount", "Int", NULLABLE),
+    ("total_amount", "Int", NON_NULL),
     ("average_score", "Float", NULLABLE),
     ("smallest_price", "Decimal", NULLABLE),
     ("latest_created_at", "Timestamp", NULLABLE),
-    ("total_expr", "Int", NULLABLE),
+    ("total_expr", "Int", NON_NULL),
     ("decimal_average_expr", "Decimal", NULLABLE),
 )
 
@@ -727,11 +728,11 @@ def test_postgres_and_private_mysql_sql_matrix_is_stable() -> None:
                 'COUNT("customer_id") AS "count_customer"',
                 'COUNT(DISTINCT "customer_id") AS "unique_customer"',
                 'COUNT(DISTINCT lower(trim("status"))) AS "unique_normalized"',
-                'SUM("price") AS "total_price"',
+                'COALESCE(SUM("price"), 0) AS "total_price"',
                 'AVG("price") AS "average_price"',
                 'MIN("price") AS "smallest_price"',
                 'MAX("price") AS "largest_price"',
-                'CAST(SUM(CAST((CAST("amount" AS bigint) + "tax") AS pg_catalog.int8)) AS pg_catalog.int8) AS "total_expr"',
+                'COALESCE(CAST(SUM(CAST((CAST("amount" AS bigint) + "tax") AS pg_catalog.int8)) AS pg_catalog.int8), 0) AS "total_expr"',
                 'AVG(("price" - "discount")) AS "decimal_average_expr"',
             ),
         ),
@@ -744,12 +745,12 @@ def test_postgres_and_private_mysql_sql_matrix_is_stable() -> None:
                 "COUNT(`payload`) AS `count_payload`",
                 "COUNT(`customer_id`) AS `count_customer`",
                 "COUNT(DISTINCT `customer_id`) AS `unique_customer`",
-                f"COUNT(DISTINCT {mysql_lower('TRIM(`status`)')}) AS `unique_normalized`",
-                "SUM(`price`) AS `total_price`",
+                f"COUNT(DISTINCT {mysql_lower('TRIM(`status`)')} COLLATE utf8mb4_0900_bin) AS `unique_normalized`",
+                "COALESCE(SUM(`price`), 0) AS `total_price`",
                 "AVG(`price`) AS `average_price`",
                 "MIN(`price`) AS `smallest_price`",
                 "MAX(`price`) AS `largest_price`",
-                "SUM((`amount` + `tax`)) AS `total_expr`",
+                "COALESCE(SUM((`amount` + `tax`)), 0) AS `total_expr`",
                 "AVG((`price` - `discount`)) AS `decimal_average_expr`",
             ),
         ),
@@ -794,7 +795,7 @@ def test_count_field_boundary_types_are_locked_with_enum_fail_closed() -> None:
         "value = sum(1)",
         "value = avg(1)",
         "value = sum(avg(amount))",
-        "value = sum(amount) if True else 1",
+        "value = sum(amount) if any(o.amount > 0 for o in orders) else 1",
         "value = sum(amount / tax)",
     ],
 )
@@ -934,10 +935,14 @@ def _error_codes(result: Checked) -> list[str]:
 @pytest.mark.parametrize(
     "expression,code",
     [
-        ("sum(amount) + tax", "PIE-S2310"),
+        ("sum(amount) + tax", "PIE-S2318"),
+        ("sum(amount) if tax > 0 else 0", "PIE-S2318"),
+        ("tax > sum(amount)", "PIE-S2318"),
         ("sum(amount) + avg(sum(tax))", "PIE-S2311"),
         ("round(avg(score), 2)", "PIE-S2104"),
-        ("sum(amount) if True else 0", "PIE-S2310"),
+        ('sum(amount) if True else "a"', "PIE-S2105"),
+        ("sum(amount) if count() else 0", "PIE-S2105"),
+        ("1 if any(o.amount > 0 for o in orders) else count()", "PIE-S2310"),
         ("lower(min(amount))", "PIE-S2104"),
     ],
 )
@@ -950,7 +955,54 @@ def test_scalar_aggregate_results_keep_their_remaining_boundaries(expression, co
 def test_aggregate_composition_rejects_a_sibling_computed_let_with_the_same_value():
     source = MATRIX_SHAPE + 'source orders: Order = postgres.table("orders")\n'
     source += "query q:\n    from orders\n    let bucket = amount + tax\n    let other = amount + tax\n    group by bucket\n    select value = other + sum(amount)\n"
-    assert "PIE-S2310" in _error_codes(checked(source))
+    assert _error_codes(checked(source)) == ["PIE-S2318"]
+
+
+_ORDERS = MATRIX_SHAPE + 'source orders: Order = postgres.table("orders")\n'
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        'region if region is not None else "(none)"',
+        '"north" if region == "n" else "south" if region == "s" else None',
+        "region is None",
+        'region in ("n", "s") and not (region == "x")',
+        'region like "n%"',
+        "1 if 1 < 2 else 2",
+        "None",
+        "None if region is None else None",
+    ],
+)
+def test_a_grouped_output_computes_over_keys_beside_an_aggregate(expression):
+    """Without an aggregate the query stays the pure grouping that it is."""
+    query = f"query q:\n    from orders\n    group by region\n    select:\n        value = {expression}\n"
+    assert _error_codes(checked(_ORDERS + query + "        n = count()\n")) == []
+    assert _error_codes(checked(_ORDERS + query)) == ["PIE-S2320"]
+
+
+@pytest.mark.parametrize(
+    "expression", ["1", '"all"', "None", "1 + 2", 'lower("A")', "1 if 1 < 2 else 2"]
+)
+def test_a_constant_stands_beside_an_aggregate_of_all_rows(expression):
+    query = f"query q:\n    from orders\n    select value = {expression}, n = count()\n"
+    assert _error_codes(checked(_ORDERS + query)) == []
+
+
+@pytest.mark.parametrize("expression", ["amount", "amount + 1", "amount is None"])
+def test_a_row_value_does_not_stand_beside_an_aggregate_of_all_rows(expression):
+    query = f"query q:\n    from orders\n    select value = {expression}, n = count()\n"
+    assert _error_codes(checked(_ORDERS + query)) == ["PIE-S2312"]
+
+
+def test_a_grouped_output_names_each_field_that_is_no_key():
+    query = "query q:\n    from orders\n    group by region\n    select:\n"
+    query += "        value = amount if tax > 0 else 0\n        n = count()\n"
+    result = checked(_ORDERS + query)
+    assert [(d.code, d.message.split(";")[0]) for d in result.diagnostics] == [
+        ("PIE-S2318", "Grouped projection is not a GROUP BY key: amount"),
+        ("PIE-S2318", "Grouped projection is not a GROUP BY key: tax"),
+    ]
 
 
 def test_composed_ordered_aggregate_keeps_its_unique_order_requirement():
@@ -964,10 +1016,10 @@ def test_composed_ordered_aggregate_keeps_its_unique_order_requirement():
 @pytest.mark.parametrize(
     "projection,code",
     [
-        ("label = amount + 1, n = count()", "PIE-S2319"),
+        ("label = amount + 1, n = count()", "PIE-S2318"),
         ("label = label + 1, n = count()", "PIE-S2102"),
         ("label = later + 1, later = count()", "PIE-S2102"),
-        ("label = 7", "PIE-S2319"),
+        ("label = 7", "PIE-S2320"),
         ("region", "PIE-S2320"),
     ],
 )
@@ -980,14 +1032,3 @@ def test_grouped_zero_leaf_outputs_keep_raw_self_forward_and_no_aggregate_refusa
         + f"query q:\n    from orders\n    group by region\n    select {projection}\n"
     )
     assert any(d.code == code for d in result.diagnostics)
-
-
-def test_global_standalone_literal_beside_aggregate_keeps_mixed_projection_refusal() -> (
-    None
-):
-    result = checked(
-        "shape Order:\n    region: Text\n    amount: Int\n"
-        'source orders: Order = postgres.table("orders")\n'
-        + "query q:\n    from orders\n    select fixed = 7, n = count()\n"
-    )
-    assert any(d.code == "PIE-S2312" for d in result.diagnostics)

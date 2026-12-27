@@ -2,6 +2,7 @@ shape Row:
     id: Int
     amount: Int
     category: Text | None
+    id_key = unique(id)
 source rows: Row = postgres.table("rows")
 query result:
     from rows

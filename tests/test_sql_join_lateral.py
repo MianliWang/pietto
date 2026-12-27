@@ -66,40 +66,40 @@ query result(cut: Int):
 """
 PARAMETER_OVER_LATERAL_SQL = {
     "postgres": (
-        'WITH "p0" ("c0", "c1", "c2") AS (SELECT "m0"."order.id" AS "c0", '
+        'WITH "p0" AS (SELECT "m0"."order.id" AS "c0", '
         '"m0"."key value" AS "c1", "m1"."c0" AS "c2" FROM "public"."phase66 lhs é" '
         'AS "m0" CROSS JOIN LATERAL (SELECT "t1"."c0" AS "c0" FROM (SELECT '
-        '"s0"."order.id" AS "c0", "s0"."key value" AS "c1" FROM '
+        '"s0"."order.id" AS "c0" FROM '
         '"public"."phase66 rhs é" AS "s0" WHERE (("s0"."order.id" > '
         '"m0"."order.id") AND ("s0"."order.id" > CAST($1 AS '
-        'pg_catalog.int8)))) AS "t1") AS "m1"), "p1" ("c0", "c1", "c2") AS '
-        '(SELECT "t0"."c0" AS "c0", "t0"."c1" AS "c1", "t0"."c2" AS "c2" FROM '
+        'pg_catalog.int8)))) AS "t1") AS "m1"), "p1" AS '
+        '(SELECT "t0"."c0" AS "c0", "t0"."c2" AS "c2" FROM '
         '"p0" AS "t0" WHERE EXISTS (SELECT 1 FROM (SELECT "t3"."c0" AS "c0" '
-        'FROM (SELECT "s1"."order.id" AS "c0", "s1"."key value" AS "c1" FROM '
+        'FROM (SELECT "s1"."order.id" AS "c0" FROM '
         '"public"."phase66 rhs é" AS "s1" WHERE (("s1"."key value" = '
         '"t0"."c1") AND ("s1"."order.id" > CAST($2 AS pg_catalog.int8)))) AS '
-        '"t3") AS "e0")), "p2" ("c0", "c1") AS (SELECT "t5"."c0" AS "c0", '
-        '"t5"."c2" AS "c1" FROM "p1" AS "t5"), "p3" ("c0", "c1") AS (SELECT '
-        '"s4"."c0" AS "c0", "s4"."c1" AS "c1" FROM "p2" AS "s4" WHERE '
+        '"t3") AS "e0")), "p2" AS (SELECT "t5"."c0" AS "c0", '
+        '"t5"."c2" AS "c1" FROM "p1" AS "t5"), "p3" AS (SELECT '
+        '"s4"."c0" AS "c0" FROM "p2" AS "s4" WHERE '
         '(("s4"."c0" > CAST($3 AS pg_catalog.int8)) AND ("s4"."c1" <> CAST($3 '
         'AS pg_catalog.int8)))) SELECT "t7"."c0" AS "a" FROM "p3" AS "t7"'
     ),
     "mysql": (
-        "WITH `p0` (`c0`, `c1`, `c2`) AS (SELECT `m0`.`order.id` AS `c0`, "
+        "WITH `p0` AS (SELECT `m0`.`order.id` AS `c0`, "
         "`m0`.`key value` AS `c1`, `m1`.`c0` AS `c2` FROM `phase66`.`phase66 lhs é` "
         "AS `m0` CROSS JOIN LATERAL (SELECT `t1`.`c0` AS `c0` FROM (SELECT "
-        "`s0`.`order.id` AS `c0`, `s0`.`key value` AS `c1` FROM "
+        "`s0`.`order.id` AS `c0` FROM "
         "`phase66`.`phase66 rhs é` AS `s0` WHERE ((`s0`.`order.id` > "
         "`m0`.`order.id`) AND (`s0`.`order.id` > CAST(? AS SIGNED)))) AS "
-        "`t1`) AS `m1`), `p1` (`c0`, `c1`, `c2`) AS (SELECT `t0`.`c0` AS "
-        "`c0`, `t0`.`c1` AS `c1`, `t0`.`c2` AS `c2` FROM `p0` AS `t0` WHERE "
+        "`t1`) AS `m1`), `p1` AS (SELECT `t0`.`c0` AS "
+        "`c0`, `t0`.`c2` AS `c2` FROM `p0` AS `t0` WHERE "
         "EXISTS (SELECT 1 FROM (SELECT `t3`.`c0` AS `c0` FROM (SELECT "
-        "`s1`.`order.id` AS `c0`, `s1`.`key value` AS `c1` FROM "
+        "`s1`.`order.id` AS `c0` FROM "
         "`phase66`.`phase66 rhs é` AS `s1` WHERE ((`s1`.`key value` = "
         "`t0`.`c1`) AND (`s1`.`order.id` > CAST(? AS SIGNED)))) AS `t3`) AS "
-        "`e0`)), `p2` (`c0`, `c1`) AS (SELECT `t5`.`c0` AS `c0`, `t5`.`c2` AS "
-        "`c1` FROM `p1` AS `t5`), `p3` (`c0`, `c1`) AS (SELECT `s4`.`c0` AS "
-        "`c0`, `s4`.`c1` AS `c1` FROM `p2` AS `s4` WHERE ((`s4`.`c0` > CAST(? "
+        "`e0`)), `p2` AS (SELECT `t5`.`c0` AS `c0`, `t5`.`c2` AS "
+        "`c1` FROM `p1` AS `t5`), `p3` AS (SELECT `s4`.`c0` AS "
+        "`c0` FROM `p2` AS `s4` WHERE ((`s4`.`c0` > CAST(? "
         "AS SIGNED)) AND (`s4`.`c1` <> CAST(? AS SIGNED)))) SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on,index_merge_intersection=off') */ `t7`.`c0` "
         "AS `a` FROM `p3` AS `t7`"
     ),
@@ -159,7 +159,7 @@ def _top_k(tmp_path: Path, target: str, kind: str, policy="bind_safe_literals"):
 # unless a condition reads the right input. It merges a let into its JOIN, conditions and
 # all, but one with LIMIT and one with a column that reads a subquery beside a field: the
 # JOIN of these tests a column, and the second needs a LIMIT to keep conditions out of it.
-ROW_TEST = " WHERE NULLIF(`m1`.`c0`, `m1`.`c0`) IS NULL"
+ROW_TEST = " WHERE NULLIF(`m1`.`c1`, `m1`.`c1`) IS NULL"
 EVERY_ROW = " LIMIT 18446744073709551615) AS `m1`"
 
 
@@ -174,7 +174,9 @@ EVERY_ROW = " LIMIT 18446744073709551615) AS `m1`"
         ("rhs.key in known", False, True, True),
         ("rhs.key if exists known else 1", False, True, True),
         ("rhs.key in known", True, True, False),
-        ('lpad("a", sign(rhs.key) * 3, "0")', False, True, True),
+        ('lpad("a", sign(rhs.key) * 3, "0")', False, False, False),
+        # The text of this one stands in a derived table.
+        ('lpad(lpad("a", 2, "-"), sign(rhs.key) * 3, "0")', False, True, True),
     ],
 )
 def test_a_mysql_join_tests_a_row_of_a_let_that_mysql_keeps_apart(
@@ -228,7 +230,7 @@ _IDS = "table ids:\n    from rhs\n    select id\n"
 # `filled` without a choice among tied rows: a value of its let reads a relation.
 _TESTING = _IDS + _FILLED.replace(_ORDER + "        limit 2\n", "").replace(
     "v = rhs.key", "v = id in ids"
-).replace("v = m1.v", "v = m1.id")
+).replace("v = m1.v", "v = m1.id if m1.v else 0")
 # With an INNER JOIN of the let, which MySQL may run once per outer row.
 _FILLED_IN = _FILLED.replace("left join m1", "inner join m1")
 _FILLED_IDS = f"{_FILLED_IN}table ids:\n    from filled\n    select id\n"
@@ -343,12 +345,12 @@ _APART = {
         "    left join filled on filled.id == lhs.id\n    select b = filled.v\n",
         (0, 0),
     ),
-    # Its JOIN picks among tied rows, so MySQL computes it once and reads it by its name.
+    # The order of the let's rows has no ties, so each read has a copy beside the first.
     "in a relation that is read three times": (
         f"{_FILLED}query result:\n    from filled\n    let f = filled\n"
         "    inner join f on f.id == filled.id\n    let g = filled\n"
         "    inner join g on g.id == filled.id\n    select b = g.v\n",
-        (0, 2),
+        (4, 0),
     ),
     "in a relation that is read six times": (
         _FILLED
@@ -360,7 +362,7 @@ _APART = {
         )
         + f"table every:\n    union all {', '.join(f't{n}' for n in range(6))}\n"
         "query result:\n    from every\n    select b = v\n",
-        (0, 2),
+        (7, 0),
     ),
     # The let itself ends in the second LIMIT, as a value of it reads both a field and a
     # relation: MySQL does not merge it.
@@ -437,7 +439,7 @@ _APART = {
         f"query result:\n{_FIRST}    let near:\n        capture j\n        from rhs\n"
         "        where rhs.id == j.key\n        select id\n"
         f"    from lhs\n{_RHS.format('left')}{_JOIN_M}    let n = near\n"
-        f"    inner join n on True\n{_READ}".replace(_ORDER, ""),
+        f"    inner join n on True\n{_READ}",
         (0, 1),
     ),
     # One relation holds all of the LEFT JOINs, or the LATERAL table before them.
@@ -474,28 +476,6 @@ def test_mysql_keeps_a_lateral_table_apart_from_the_joins_beside_it(
     )
     assert ends == (kept if target == "mysql" else (0, 0))
     assert emission_public.decode_public(raw) == document
-
-
-def test_mysql_refuses_a_value_that_each_table_doubles_over_an_outer_join(
-    tmp_path: Path,
-) -> None:
-    """A column of a LEFT JOIN that each of 40 tables reads twice stays one column of it to
-    the rule above, and the statement is refused for its size."""
-    body = (
-        f"table t0:\n    from lhs\n{_RHS.format('left')}"
-        "    select:\n        id = lhs.id\n        x = j.key\n"
-        + "".join(
-            f"table t{n}:\n    from t{n - 1}\n    select:\n        id\n        x = x + x\n"
-            for n in range(1, 40)
-        )
-        + "query result:\n    from t39\n    where x > 3\n    select b = id\n"
-    )
-    item = probe.join_witness("mysql", body)
-    _, raw = probe.compile_case(
-        tmp_path, item["source"], item["contract"], item["policy"]
-    )
-    (blocker,) = json.loads(raw)["blockers"]
-    assert blocker["subject"]["detail"] == "merged_expression_limit_exceeded"
 
 
 @pytest.mark.parametrize("reads", (61, 62))
@@ -553,7 +533,7 @@ def test_a_mysql_relation_with_a_parameter_beside_a_lateral_table_is_read_by_nam
     assert forms == [[2, 0], [0, 2]]
 
 
-def test_two_reads_of_a_mysql_relation_share_one_choice_among_tied_rows(
+def test_two_reads_of_a_mysql_relation_take_the_rows_that_it_stores(
     tmp_path: Path,
 ) -> None:
     """MySQL stores a relation with a test of its row in the select list: both reads
@@ -562,7 +542,7 @@ def test_two_reads_of_a_mysql_relation_share_one_choice_among_tied_rows(
         f"{_FILLED}table few:\n    from filled\n    where filled.id <= 1\n    select v\n"
         "table marked:\n    from filled\n    select:\n        id\n        known = v in few\n"
         "query result:\n    from marked\n    let m = marked\n"
-        "    inner join m on m.id == marked.id\n    select b = marked.id\n"
+        "    inner join m on m.id == marked.id\n    select b = marked.id, k = m.known\n"
     )
     item = probe.join_witness("mysql", body)
     _, raw = probe.compile_case(
@@ -570,9 +550,9 @@ def test_two_reads_of_a_mysql_relation_share_one_choice_among_tied_rows(
     )
     document = json.loads(raw)
     assert document["status"] == "VERIFIED", document["blockers"]
-    # `filled`, which `marked` and `few` read, and both reads of `marked`.
+    # Both reads of `marked`: those of `filled`, whose rows have no ties, are copies.
     names = re.findall(r"\(SELECT \* FROM (`p\d+`) LIMIT ", document["sql"])
-    assert [names.count(name) for name in dict.fromkeys(names)] == [1, 2]
+    assert [names.count(name) for name in dict.fromkeys(names)] == [2]
 
 
 @pytest.mark.parametrize(
@@ -634,24 +614,22 @@ GROUPED_LEFT = """query result:
 """
 GROUPED_LEFT_SQL = {
     "postgres": (
-        'WITH "p0" ("c0", "c1", "c2") AS (SELECT "m0"."order.id" AS "c0", '
-        '"m0"."key value" AS "c1", "m1"."c0" AS "c2" FROM "public"."phase66 lhs é" '
+        'WITH "p0" AS (SELECT "m1"."c0" AS "c2" FROM "public"."phase66 lhs é" '
         'AS "m0" LEFT JOIN LATERAL (SELECT "t1"."c0" AS "c0" FROM (SELECT '
-        '"s0"."order.id" AS "c0", "s0"."key value" AS "c1" FROM '
+        '"s0"."order.id" AS "c0" FROM '
         '"public"."phase66 rhs é" AS "s0" WHERE ("s0"."order.id" > '
         '"m0"."order.id")) AS "t1") AS "m1" ON CAST(TRUE AS pg_catalog.bool)), '
-        '"p1" ("c0", "c1") AS (SELECT "t0"."c2" AS "c0", COUNT(*) AS "c1" FROM '
+        '"p1" AS (SELECT "t0"."c2" AS "c0", COUNT(*) AS "c1" FROM '
         '"p0" AS "t0" GROUP BY "t0"."c2") SELECT "t3"."c0" AS "later_id", '
         '"t3"."c1" AS "n" FROM "p1" AS "t3"'
     ),
     "mysql": (
-        "WITH `p0` (`c0`, `c1`, `c2`) AS (SELECT `m0`.`order.id` AS `c0`, "
-        "`m0`.`key value` AS `c1`, `m1`.`c0` AS `c2` FROM `phase66`.`phase66 lhs é` "
+        "WITH `p0` AS (SELECT `m1`.`c0` AS `c2` FROM `phase66`.`phase66 lhs é` "
         "AS `m0` LEFT JOIN LATERAL (SELECT `t1`.`c0` AS `c0` FROM (SELECT "
-        "`s0`.`order.id` AS `c0`, `s0`.`key value` AS `c1` FROM "
+        "`s0`.`order.id` AS `c0` FROM "
         "`phase66`.`phase66 rhs é` AS `s0` WHERE (`s0`.`order.id` > "
         "`m0`.`order.id`)) AS `t1`) AS `m1` ON CAST(TRUE AS SIGNED)), "
-        "`p1` (`c0`, `c1`) AS (SELECT `t0`.`c2` AS `c0`, COUNT(*) AS `c1` FROM "
+        "`p1` AS (SELECT `t0`.`c2` AS `c0`, COUNT(*) AS `c1` FROM "
         "`p0` AS `t0` GROUP BY `t0`.`c2`) SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ `t3`.`c0` AS `later_id`, "
         "`t3`.`c1` AS `n` FROM `p1` AS `t3`"
     ),

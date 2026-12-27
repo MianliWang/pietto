@@ -34,12 +34,14 @@ DEFS = (
 # The first line of a relation written after SHAPES and DEFS.
 BODY_LINE = 10
 SCALARS = (
-    "Bool, Int, Float, Decimal, Text, Date, Timestamp or UUID, without arguments, "
-    "or an alias of one declared in this file without arguments or `ensure`"
+    "Bool, Int, Float, Decimal, Text, Date, Timestamp, Duration, Instant or UUID, without arguments, "
+    "or an alias of one declared in this file without arguments or `ensure`; "
+    "a parameter may also be a Decimal(p, s)"
 )
 NOT_PROVEN = (
-    "; a body is proven non-null when every value it reads is non-null, except "
-    "through `/`, `%`, `and`, `or`, `nullif` or `matches`"
+    "; add `| None` to the result type; a body is proven non-null when every value "
+    "it reads is non-null, except through `nullif`, `matches`, and `/` or `%` by "
+    "anything but a written number other than 0"
 )
 
 
@@ -106,7 +108,7 @@ DEFINITION_ERRORS = {
     "enum_any_and_type_arguments": (
         "type Percent = Int\n"
         "enum Status: a, b\n"
-        "def f(p: Percent, s: Status, a: Any, d: Decimal(9, 2)) -> Bool: return p is None and s is None and a is None and d is None\n",
+        "def f(p: Percent, s: Status, a: Any) -> Decimal(9, 2): return 1.5 if p is None and s is None and a is None else 2.5\n",
         [
             (
                 "PIE-S2397",
@@ -126,7 +128,7 @@ DEFINITION_ERRORS = {
                 "PIE-S2397",
                 3,
                 41,
-                f"Def f parameter d has type Decimal(...); a def "
+                f"Def f result has type Decimal(...); a def "
                 f"parameter or result type is exactly {SCALARS}",
             ),
         ],
@@ -225,10 +227,10 @@ DEFINITION_ERRORS = {
             )
         ],
     ),
-    # A body of unknown nullability, such as an `or`, is not proven non-null;
+    # A body of unknown nullability, such as a `matches`, is not proven non-null;
     # a call of a def is read as its expansion (`g(a)` is `a > 1`).
     "result_nullability_unknown_is_not_proven": (
-        "def f(a: Bool, b: Bool) -> Bool: return a or b\n"
+        'def f(a: Text, b: Bool) -> Bool: return matches(a, "x") or b\n'
         "def g(a: Int) -> Bool | None: return a > 1\n"
         "def h(a: Int) -> Bool: return g(a)\n",
         [
@@ -237,7 +239,7 @@ DEFINITION_ERRORS = {
                 1,
                 41,
                 "Def f body is not proven non-null, but its declared return type "
-                "is not null; add `| None` to the result type" + NOT_PROVEN,
+                "is not null" + NOT_PROVEN,
             ),
         ],
     ),
@@ -424,15 +426,26 @@ _CALENDAR_RENAMES = {
     "iso_week": "the built-in ISO week of a Date or Timestamp",
     "months_between": "the built-in count of whole months between two Dates or two "
     "Timestamps",
+    "microseconds": "the built-in Duration of a number of microseconds",
+    "milliseconds": "the built-in Duration of a number of milliseconds",
+    "seconds": "the built-in Duration of a number of seconds",
+    "minutes": "the built-in Duration of a number of minutes",
+    "hours": "the built-in Duration of a number of hours",
+    "days": "the built-in Duration of a number of days",
+    "weeks": "the built-in Duration of a number of weeks",
+    "total_seconds": "the built-in number of seconds of a Duration",
+    "local": "the built-in Timestamp of an Instant in a time zone",
+    "instant": "the built-in Instant of a Timestamp in a time zone",
+    "date_bin": "the built-in fixed-width bucket of a Timestamp",
 }
 
 
 def test_a_def_named_for_a_calendar_builtin_is_told_to_rename() -> None:
     """Each calendar builtin is a name a def cannot take, with the rename
-    suggestion; a def of a near name, such as `seconds`, stays a def."""
+    suggestion; a def of a near name, such as `secs`, stays a def."""
     found = diagnostics(
         "".join(f"def {name}(a: Int) -> Int: return a\n" for name in _CALENDAR_RENAMES)
-        + "def seconds(a: Int) -> Int: return a\n",
+        + "def secs(a: Int) -> Int: return a\n",
         "m.pietto",
     )
     assert [
@@ -466,10 +479,9 @@ def test_a_def_now_is_told_to_rename_for_the_new_builtin() -> None:
 
 
 def test_a_body_comparison_or_arithmetic_of_non_null_operands_is_non_null() -> None:
-    """In a body a comparison, `between` or `+`, `-`, `*` of non-null operands
-    is non-null, and so is what reads it as it reads any non-null value; `/`,
-    `%`, `and` and `or` are not, and an argument fits a call as it does
-    outside a body."""
+    """In a body, as outside one, an operator of non-null operands is non-null,
+    and so is what reads it as it reads any non-null value; `/` and `%` are by
+    a written number other than 0 alone."""
     source = (
         "def lt(a: Int, b: Int) -> Bool: return a < b\n"
         "def in_2026(t: Timestamp) -> Bool:\n"
@@ -479,9 +491,11 @@ def test_a_body_comparison_or_arithmetic_of_non_null_operands_is_non_null() -> N
         "def dist(a: Int, b: Int) -> Int: return abs(a - b)\n"
         "def pick(x: Int) -> Int: return 1 if x > 1 else -(x * 2)\n"
         "def half(x: Int) -> Int: return x / 2\n"
-        "def rest(x: Int) -> Int: return x % 2\n"
+        "def rest(x: Int) -> Int: return x % -2\n"
         "def both(x: Int) -> Bool: return x > 0 and x < 9\n"
         "def maybe(x: Int | None) -> Bool: return x > 1\n"
+        "def over(x: Int, y: Int) -> Int: return x / y\n"
+        "def by0(x: Float) -> Float: return x / 0.0\n"
         "def fit(y: Int) -> Bool: return lt(y + 1, 2)\n"
     )
     assert _errors(source) == [
@@ -489,22 +503,13 @@ def test_a_body_comparison_or_arithmetic_of_non_null_operands_is_non_null() -> N
             "PIE-S2402",
             line,
             column,
-            f"Def {name} body is not proven non-null, but its declared return type "
-            "is not null; add `| None` to the result type" + NOT_PROVEN,
+            f"Def {name} body may be null, but its declared return type is not null"
+            + NOT_PROVEN,
         )
         for line, column, name in (
-            (8, 33, "half"),
-            (9, 33, "rest"),
-            (10, 34, "both"),
             (11, 42, "maybe"),
-        )
-    ] + [
-        (
-            "PIE-S2395",
-            12,
-            33,
-            "Invalid argument for def lt at position 1 (a): "
-            "expected Int, got Int of unknown nullability",
+            (12, 41, "over"),
+            (13, 36, "by0"),
         )
     ]
 
@@ -524,23 +529,24 @@ def test_a_body_argument_fits_its_parameter_as_it_does_outside_a_body() -> None:
         "def two(a: Int, b: Int) -> Int: return g(-(a + b)) + g(a + b)\n"
         "def near(y: Int) -> Bool: return lt(abs(y + 1), 2)\n"
         "def same(a: Int, b: Int) -> Int: return idn(-(a + b))\n"
+        "def low(a: Int, b: Int | None) -> Bool: return gb(not (a < b))\n"
+        "def part(a: Int, b: Int) -> Int: return g(-(a / b)) + g(a % b)\n"
+        "def far(y: Int | None) -> Bool: return lt(abs(y + 1), 2)\n"
     )
-    unknown = "of unknown nullability"
     assert _errors(source) == [
         (
             "PIE-S2395",
             line,
             column,
             f"Invalid argument for def {name} at position 1 ({parameter}): "
-            f"expected {expected}, got {expected} {unknown}",
+            f"expected {expected}, got {expected} | None",
         )
         for line, column, name, parameter, expected in (
-            (5, 40, "g", "x", "Int"),
-            (6, 42, "gb", "x", "Bool"),
             (7, 41, "g", "x", "Int"),
-            (8, 40, "g", "x", "Int"),
-            (8, 54, "g", "x", "Int"),
-            (9, 34, "lt", "a", "Int"),
+            (11, 48, "gb", "x", "Bool"),
+            (12, 41, "g", "x", "Int"),
+            (12, 55, "g", "x", "Int"),
+            (13, 40, "lt", "a", "Int"),
         )
     ]
 
@@ -718,7 +724,7 @@ CALL_ERRORS = {
                 BODY_LINE + line,
                 column,
                 "Invalid argument for def nn at position 1 (x): "
-                "expected Int, got Int of unknown nullability",
+                "expected Int, got Int | None",
             )
             for line, column in ((9, 19), (10, 17), (17, 19))
         ],
@@ -750,14 +756,13 @@ CALL_ERRORS = {
                 BODY_LINE + 7,
                 19,
                 "Invalid argument for def nn at position 1 (x): "
-                "expected Int, got Int of unknown nullability",
+                "expected Int, got Int | None",
             ),
             (
                 "PIE-S2315",
                 BODY_LINE + 8,
                 13,
-                "Aggregate function count requires a direct field argument; "
-                "expression arguments are not supported yet",
+                aggregate_argument("count", untyped("count")),
             ),
             (
                 "PIE-S2395",
@@ -770,15 +775,14 @@ CALL_ERRORS = {
                 "PIE-S2315",
                 BODY_LINE + 9,
                 13,
-                "Aggregate function count requires a direct field argument; "
-                "expression arguments are not supported yet",
+                aggregate_argument("count", untyped("count")),
             ),
             (
                 "PIE-S2395",
                 BODY_LINE + 13,
                 17,
                 "Invalid argument for def nn at position 1 (x): "
-                "expected Int, got Int of unknown nullability",
+                "expected Int, got Int | None",
             ),
         ],
     ),
@@ -807,13 +811,13 @@ CALL_ERRORS = {
         "        c = count(nn(w))\n",
         [
             item
-            # A call that does not fit its def has no type: `sum` says so.
+            # A call that does not fit its def has no type: `sum` and `count` say so.
             for function, line, column, actual, way in (
-                ("count", 9, 19, "Text", None),
-                ("count", 10, 19, "Text", None),
-                ("sum", 11, 17, "Float", untyped("sum")),
-                ("count_distinct", 12, 28, "Int of unknown nullability", None),
-                ("count", 18, 19, "Text", None),
+                ("count", 9, 19, "Text", untyped("count")),
+                ("count", 10, 19, "Text", untyped("count")),
+                ("sum", 11, 17, "Decimal", untyped("sum")),
+                ("count_distinct", 12, 28, "Int | None", None),
+                ("count", 18, 19, "Text", untyped("count")),
             )
             for item in (
                 (
@@ -869,14 +873,13 @@ CALL_ERRORS = {
                 f"expected Int, got {actual}",
             )
             for code, line, column, name, actual in (
-                ("PIE-S2395", 5, 13, "nn", "Int of unknown nullability"),
-                ("PIE-S2395", 9, 19, "nn", "Int of unknown nullability"),
-                ("PIE-S2315", 10, 13, "min", ""),
+                ("PIE-S2395", 5, 13, "nn", "Int | None"),
+                ("PIE-S2395", 9, 19, "nn", "Int | None"),
                 ("PIE-S2395", 10, 17, "nn", "Int | None"),
                 ("PIE-S2395", 12, 19, "inc", "Int | None"),
                 ("PIE-S2315", 13, 13, "count_distinct", ""),
                 ("PIE-S2395", 13, 28, "inc", "Int | None"),
-                ("PIE-S2395", 17, 19, "nn", "Int of unknown nullability"),
+                ("PIE-S2395", 17, 19, "nn", "Int | None"),
             )
         ],
     ),
@@ -1115,6 +1118,26 @@ def test_a_def_call_can_compute_inline_and_named_window_keys() -> None:
     )
 
 
+def test_a_def_call_can_compute_a_window_value_and_a_window_over_groups() -> None:
+    assert (
+        _errors(
+            SHAPES + DEFS + "query q:\n"
+            "    from rows\n"
+            "    select:\n"
+            "        id\n"
+            "        r = max(len(up(text))) window(partition by up(text))\n"
+            "query g:\n"
+            "    from rows\n"
+            "    group by text\n"
+            "    select:\n"
+            "        text\n"
+            "        n = count()\n"
+            "        r = rank() window(order by up(text))\n"
+        )
+        == []
+    )
+
+
 REFUSED = {
     "window_call": (
         "query q:\n"
@@ -1124,15 +1147,6 @@ REFUSED = {
         "        r = pos(id) window(\n"
         "            order by id)\n",
         (BODY_LINE + 4, 13, "a window computation", "pos"),
-    ),
-    "window_argument": (
-        "query q:\n"
-        "    from rows\n"
-        "    select:\n"
-        "        id\n"
-        "        r = lag(up(text)) window(\n"
-        "            order by id)\n",
-        (BODY_LINE + 4, 17, "a window computation", "up"),
     ),
     "limit": (
         "table t:\n"
@@ -1156,16 +1170,6 @@ REFUSED = {
     "type_argument": (
         "shape S:\n    a: Decimal(abs(pos(9)), 2)\n",
         (BODY_LINE + 1, 20, "a type argument", "pos"),
-    ),
-    "grouped_window_key": (
-        "query q:\n"
-        "    from rows\n"
-        "    group by text\n"
-        "    select:\n"
-        "        text\n"
-        "        n = count()\n"
-        "        r = row_number() window(order by up(text))\n",
-        (BODY_LINE + 6, 42, "a window computation", "up"),
     ),
     "window_frame": (
         "query q:\n"
@@ -1309,12 +1313,17 @@ LOWER_OF_INT = (
 # The bindings of ILL_TYPED_LETS, ill-typed at their own positions.
 ILL_TYPED_BINDING_ERRORS = [
     ("PIE-S2105", BODY_LINE + 8, 14, TEXT_PLUS),
-    ("PIE-S2105", BODY_LINE + 9, 14, NOT_NUMERIC.format("*")),
+    (
+        "PIE-S2105",
+        BODY_LINE + 9,
+        14,
+        NOT_NUMERIC.format("*") + "; write `concat(..., ...)`",
+    ),
     (
         "PIE-S2105",
         BODY_LINE + 10,
         14,
-        "Invalid operands for operator not: expected Bool operand",
+        'Invalid operands for operator not: expected Bool operand; a condition is a test: write `x != ""`',
     ),
     (
         "PIE-S2104",
@@ -1337,12 +1346,17 @@ ILL_TYPED_BINDING_ERRORS = [
 ILL_TYPED_ERRORS = [
     ("PIE-S2105", BODY_LINE + 16, 15, TEXT_PLUS),
     ("PIE-S2104", BODY_LINE + 19, 16, LOWER_OF_INT),
-    ("PIE-S2105", BODY_LINE + 20, 17, NOT_NUMERIC.format("*")),
+    (
+        "PIE-S2105",
+        BODY_LINE + 20,
+        17,
+        NOT_NUMERIC.format("*") + "; write `concat(..., ...)`",
+    ),
     (
         "PIE-S2105",
         BODY_LINE + 21,
         16,
-        "Invalid operands for operator not: expected Bool operand",
+        'Invalid operands for operator not: expected Bool operand; a condition is a test: write `x != ""`',
     ),
     (
         "PIE-S2104",
@@ -1475,7 +1489,7 @@ NULLS = {
                 BODY_LINE + line,
                 13,
                 f"Invalid argument for def {name} at position 1 ({parameter}): "
-                f"expected Text{nullability}, got Bool of unknown nullability",
+                f"expected Text{nullability}, got Bool | None",
             )
             for line, name, parameter, nullability in (
                 (7, "same", "x", " | None"),
@@ -1553,7 +1567,7 @@ NULLS = {
                 "PIE-S2105",
                 BODY_LINE + 7,
                 13,
-                "Invalid cast from null to Float: only Int-to-Float conversion is supported",
+                "Invalid cast from null to Float: Float takes an Int or a Decimal",
             ),
         ],
     ),
@@ -1621,7 +1635,7 @@ NULLS = {
                 "PIE-S2105",
                 BODY_LINE + 11,
                 13,
-                "Invalid cast from null to Float: only Int-to-Float conversion is supported",
+                "Invalid cast from null to Float: Float takes an Int or a Decimal",
             ),
         ],
     ),
@@ -1733,7 +1747,7 @@ NULLS = {
                 "PIE-S2315",
                 BODY_LINE + 9,
                 13,
-                "Aggregate function sum takes a field, or fields joined by `+`, `-` and `*`, of an Int, Float or Decimal type; a number literal may join them only in an Int or Float result",
+                "Aggregate function sum takes a field, fields and number literals joined by `+`, `-` and `*`, `Float(...)` of these, or a conditional of these, of an Int, Float, Decimal or Duration type",
             ),
             (
                 "PIE-S2395",
@@ -1745,8 +1759,7 @@ NULLS = {
                 "PIE-S2315",
                 BODY_LINE + 10,
                 13,
-                "Aggregate function max requires a direct field argument; "
-                "expression arguments are not supported yet",
+                aggregate_argument("max", ""),
             ),
             (
                 "PIE-S2395",
@@ -1758,8 +1771,7 @@ NULLS = {
                 "PIE-S2315",
                 BODY_LINE + 11,
                 13,
-                "Aggregate function min requires a direct field argument; "
-                "expression arguments are not supported yet",
+                aggregate_argument("min", ""),
             ),
         ],
     ),
@@ -1777,7 +1789,7 @@ NULLS = {
             )
             for line, column, name, parameter, expected, actual in (
                 (12, 11, "pos", "x", "Int", "Int | None"),
-                (15, 13, "pos", "x", "Int", "Int of unknown nullability"),
+                (15, 13, "pos", "x", "Int", "Int | None"),
                 (16, 13, "pos", "x", "Int", "Int | None"),
                 (17, 13, "up", "t", "Text", "Text | None"),
                 (18, 13, "bb", "p", "Bool", "Bool | None"),
@@ -2004,7 +2016,7 @@ def test_a_deep_let_value_read_deep_in_an_expression_is_written_in() -> None:
             16,
             13,
             "Invalid argument for def nn at position 1 (x): "
-            "expected Int, got Int of unknown nullability",
+            "expected Int, got Int | None",
         )
     ]
 
@@ -2064,12 +2076,6 @@ def test_unknown_grouped_fields_in_def_arguments_do_not_add_type_cascades() -> N
     assert _errors(source) == [
         ("PIE-S2102", BODY_LINE + 6, 16, "Unknown field: unknownk"),
         ("PIE-S2102", BODY_LINE + 7, 16, "Unknown field: unknownk"),
-        (
-            "PIE-S2319",
-            BODY_LINE + 7,
-            16,
-            "Grouped scalar projection expressions are not supported yet; select the GROUP BY keys and aggregates by name here, then compute or add the column in another query that reads this one with `from` and has no `group by`",
-        ),
     ]
 
 
@@ -2175,7 +2181,7 @@ def test_a_let_value_that_reads_no_field_is_known_over_an_unknown_row() -> None:
             )
             for line, name, expected, actual in (
                 (13, "nn", "Int", "Bool"),
-                (14, "tn", "Text", "Bool of unknown nullability"),
+                (14, "tn", "Text", "Bool"),
                 (15, "nn", "Int", "Bool"),
             )
         ),
@@ -2239,20 +2245,16 @@ def test_a_global_aggregate_over_an_unknown_row_checks_its_let_argument() -> Non
         "    select:\n"
         "        c = count(tt(w))\n"
     )
-    expression_argument = (
-        "Aggregate function count requires a direct field argument; "
-        "expression arguments are not supported yet"
-    )
     assert _errors(source) == [
         ("PIE-S2303", 1, 1, "Source raw has no bound shape; row schema is unknown"),
-        ("PIE-S2315", 9, 13, expression_argument),
+        ("PIE-S2315", 9, 13, aggregate_argument("count", untyped("count"))),
         (
             "PIE-S2395",
             9,
             19,
             "Invalid argument for def nn at position 1 (x): expected Int, got Text",
         ),
-        ("PIE-S2315", 15, 13, expression_argument),
+        ("PIE-S2315", 15, 13, aggregate_argument("count")),
     ]
 
 
@@ -2326,16 +2328,16 @@ def test_a_null_aggregate_argument_reports_its_def_mismatch() -> None:
         expression_argument("sum", 20, ""),
         null_argument(20, 17),
         null_argument(21, 19),
-        expression_argument("count", 22),
+        expression_argument("count", 22, untyped("count")),
         null_argument(22, 19),
-        expression_argument("max", 23),
+        expression_argument("max", 23, ""),
         null_argument(23, 17),
         expression_argument("sum", 24, ""),
         null_argument(24, 17),
         null_argument(25, 19),
         expression_argument("sum", 26, untyped("sum")),
         null_argument(26, 17),
-        expression_argument("count", 27),
+        expression_argument("count", 27, untyped("count")),
         null_argument(28, 19),
         expression_argument("sum", 29, ""),
         expression_argument("sum", 33, ""),
@@ -2522,21 +2524,14 @@ ONCE = {
                 5,
                 17,
                 "Invalid arguments for function substr: start must be a positive "
-                "Int literal and count must be a non-negative Int literal",
+                "Int literal (the first character is at 1) and count must be a "
+                "non-negative Int literal",
             )
         ],
     ),
     "grouped_select": (
         "    group by id\n    select:\n        id\n        a = twice(id == None)\n",
-        [
-            (
-                "PIE-S2319",
-                5,
-                13,
-                "Grouped scalar projection expressions are not supported yet; select the GROUP BY keys and aggregates by name here, then compute or add the column in another query that reads this one with `from` and has no `group by`",
-            ),
-            ("PIE-S2105", 5, 19, IS_NULL),
-        ],
+        [("PIE-S2105", 5, 19, IS_NULL)],
     ),
     "aggregate_argument": (
         "    group by id\n    select:\n        id\n        s = dbl(sum(nope))\n",
@@ -2601,15 +2596,8 @@ ONCE = {
         "    select:\n"
         "        id\n"
         "        c = count()\n"
-        "    having listed(c)\n",
-        [
-            (
-                "PIE-S2327",
-                6,
-                12,
-                "Unsupported having expression form: `in` list",
-            )
-        ],
+        "    having twice(c == None)\n",
+        [("PIE-S2327", 6, 23, "Unsupported having expression form: null literal")],
     ),
 }
 
@@ -2694,14 +2682,14 @@ CHAIN_ONCE = {
     ),
     "having": (
         "table t:\n    from rows\n    group by id\n    select:\n        id\n"
-        "        c = count()\n    having 0 < count() < 3\n",
+        "        c = count()\n    having 0 < sum(text) < 3\n",
         [
             (
-                "PIE-S2308",
+                "PIE-S2314",
                 6,
                 16,
-                "Aggregate count() is not allowed in having clause; use it only as "
-                "a direct aliased select projection; `having` reads it by the name its select item gives it in a query with `group by`, such as `having total > 0` after `total = count(x)`",
+                "Aggregate function sum expects Int, Float, Decimal, or Duration field argument, "
+                "got Text",
             )
         ],
     ),
@@ -2860,7 +2848,8 @@ UNKNOWN_ROW_ONCE = {
         "same(substr(x, 0, 1))",
         "PIE-S2104",
         "Invalid arguments for function substr: start must be a positive Int "
-        "literal and count must be a non-negative Int literal",
+        "literal (the first character is at 1) and count must be a non-negative "
+        "Int literal",
     ),
 }
 
@@ -3106,7 +3095,10 @@ def test_concurrent_analyses_check_only_their_own_arguments() -> None:
     ("function", "hint"),
     [
         ("random", ""),
-        ("current_timestamp", "; write `now()`, the UTC time when the query runs"),
+        (
+            "current_timestamp",
+            "; write `now()` (not on SQLite), the UTC time when the query runs",
+        ),
         ("gen_random_uuid", ""),
     ],
 )
@@ -3292,7 +3284,12 @@ def test_float_constructor_keeps_relationship_and_qualified_calls(
         "        value = other.Float(1)\n"
     ) == [
         ("PIE-S2303", 1, 1, "Source rows has no bound shape; row schema is unknown"),
-        ("PIE-S2103", 5, 17, "Unknown function: other.Float"),
+        (
+            "PIE-S2103",
+            5,
+            17,
+            "Unknown function: other.Float; write `Float(other)`; it leaves out `1`",
+        ),
     ]
 
 

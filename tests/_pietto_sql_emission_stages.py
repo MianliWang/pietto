@@ -14,7 +14,10 @@ from _pietto_sql_emission import (
     encoded,
     FINITE_FLOAT,
     GROUPING_TAGS,
+    HIDDEN_KEYS,
     I64_MAX,
+    holds_its_row,
+    never_none,
     range_thresholds_exact,
     SPREAD_FUNCTIONS,
     TARGET_CHECKED,
@@ -116,7 +119,7 @@ class _Stages(_State):
                 "computed nullability",
             )
             # A carried computed determinant keeps its producer's own proof.
-            strict = root["strict"] if root is not None else read.get("proof", False)
+            strict = (root or read).get("proof", False) or (root or {}).get("strict")
             _need(
                 nullable is not False or strict,
                 "NON_NULL claimed over a nullable operand: " + label,
@@ -138,9 +141,10 @@ class _Stages(_State):
                 "aggregate_origin": self.aggregate_origin(published, origin),
                 "input_port": node["port"],
                 "export": export,
-                "projection": self.ref(
+                "projection": self.counted(
                     "aggregate_projection",
-                    counts["aggregate_projection"],
+                    counts,
+                    published["correspondence"].get("projection"),
                 ),
                 "sql_symbol": position + 1,
             }
@@ -186,15 +190,19 @@ class _Stages(_State):
                     "window_origin": self.window_origin(published, origin),
                     "input_port": node["port"],
                     "export": export,
-                    "projection": self.ref(
-                        "window_projection", counts["window_projection"]
+                    "projection": self.counted(
+                        "window_projection",
+                        counts,
+                        published["correspondence"].get("projection"),
                     ),
                     "sql_symbol": position + 1,
                 },
             }
             _need(encoded(published) == encoded(expected), "window output published")
             return realization
-        projection = self.ref("projection", counts["projection"])
+        projection = self.counted(
+            "projection", counts, published["correspondence"].get("projection")
+        )
         link = None
         if scan["kind"] in {"scan", "named"} and root is not None and "read" in root:
             correspondence_link = published["correspondence"]
@@ -287,12 +295,23 @@ class _Stages(_State):
         return realization
 
     def row_select(self, block, final, cte_terminals, inline=False):
+        """One stage body. On MySQL it can stand in the derived table of a SELECT that takes the
+        extremes of one window from the last of the rows that tie."""
+        start = self.cursor
+        around = self.ties_open(block) if self.peek() == "checked_select" else {}
+        around["start"] = start
+        body = self.stage_select(block, final, cte_terminals, inline, around)
+        if "outputs" in around:
+            self.ties_close(block, around)
+        return body
+
+    def stage_select(self, block, final, cte_terminals, inline, around):
         """One stage body: parse its columns, bind its scan, then realize them.
 
         An inline body (Phase70 S10) is a let with capture lines nested in its
         reading body's existence read; it is never a CTE.
         """
-        body_start = self.cursor
+        body_start = around["start"]
         self.take("syntax", "select", "SELECT ", block)
         parsed = []
         windows_seen: list[dict[str, Any]] = []
@@ -306,7 +325,12 @@ class _Stages(_State):
                 # its lateral, which follows this body's FROM.
                 collect = self.lexical[self.cursor][0]["subject"]
                 _need(collect["kind"] == "collect", "nested group subject kind")
-                group = self.carrier_group("collect_scope", collect, final, len(parsed))
+                group = self.carrier_group(
+                    "collect_scope",
+                    collect,
+                    final,
+                    len(parsed) if final else self.next_place(),
+                )
                 _need(
                     separator is None or separator["subject"] == group["export"],
                     "separator",
@@ -329,7 +353,7 @@ class _Stages(_State):
                     "result_carry_scope",
                     port,
                     final,
-                    len(parsed),
+                    len(parsed) if final else self.next_place(),
                     count_kinds=("stage_port", "export"),
                 )
                 _need(
@@ -372,11 +396,9 @@ class _Stages(_State):
                 if self.peek() != "separator":
                     break
                 continue
-            shown = (
-                self.take("syntax", "float_key_open", "ANY_VALUE(")[0]
-                if self.peek() == "float_key_open"
-                else None
-            )
+            shown, hidden = None, self.peek() == "hidden_key_open"
+            if hidden or self.peek() == "float_key_open":
+                shown, _ = self.take("syntax", self.peek(), "ANY_VALUE(")
             carrier = CARRIER_ROLES.get(self.peek() or "")
             _need(
                 shown is None or self.peek() == "group_key_scope", "a shown Float key"
@@ -398,40 +420,66 @@ class _Stages(_State):
                 }
                 if shown is not None:
                     _need(shown["subject"] == node["qualifier"], "a shown Float key")
-                    self.take("syntax", "float_key_close", ")", shown["subject"])
-                node["shown"] = shown is not None
+                    close = "hidden_key_close" if hidden else "float_key_close"
+                    self.take("syntax", close, ")", shown["subject"])
+                node["shown"], node["hidden"] = shown is not None, hidden
+                node["one_zero"] = self.one_zero(node["qualifier"])
                 self.row_stage_ports.add(encoded(port).decode())
             elif self.lexical[self.cursor][0]["subject"]["kind"] == "window" and (
                 self.peek()
                 in (
                     "window_open",
                     "window_result_cast_open",
+                    "decimal_recipe_text",
                     "total_guard_open",
+                    "decimal_guard_open",
                     "mean_open",
                     "frame_row_open",
+                    "window_zero_open",
                 )
             ):
                 node = {"kind": "window", **self.window_parse(block)}
             elif self.peek() in (
                 "aggregate_open",
+                "aggregate_quantile",
                 "aggregate_result_cast_open",
                 "aggregate_root_open",
                 "aggregate_zero_open",
+                "aggregate_least_open",
                 "aggregate_test_open",
                 "aggregate_element_open",
-                "aggregate_guard_open",
+                "aggregate_parts_open",
+                "decimal_recipe_text",
                 "total_guard_open",
                 "mean_open",
+            ) or (
+                self.peek() == "decimal_guard_open"
+                and self.lexical[self.cursor][0]["subject"]["kind"] == "aggregate"
             ):
                 node = {"kind": "aggregate", **self.aggregate_parse(block)}
             else:
+                # A hidden ORDER key keeps its literals under BIND_SAFE.
+                self.specialized[0] = (
+                    next(
+                        token["subject"]["kind"]
+                        for token, _ in self.lexical[self.cursor :]
+                        if token["role"] == "alias"
+                        and token["subject"]["kind"]
+                        in {"stage_port", "export", "result_port"}
+                    )
+                    == "result_port"
+                )
                 node = {"kind": "value", "value": self.row_parse(block)}
+                self.specialized[0] = False
             alias_token, _ = self.take("syntax", "alias", " AS ")
             export = alias_token["subject"]
             # A closed projection stage may end with hidden ORDER helpers: exact
-            # carries of pre-projection ports whose export is a projection-role
-            # result port rather than a canonical export.
-            helper = node["kind"] == "carry" and export["kind"] == "result_port"
+            # carries of pre-projection ports, and computed keys, whose export is
+            # a projection-role result port rather than a canonical export.
+            helper = export["kind"] == "result_port" and node["kind"] in (
+                "carry",
+                "value",
+            )
             _need(helper or export["kind"] in {"stage_port", "export"}, "export kind")
             _, label = self.take("identifier", "label", None, export)
             _need(separator is None or separator["subject"] == export, "separator")
@@ -446,6 +494,7 @@ class _Stages(_State):
                 windows_seen.append(node)
             if self.peek() != "separator":
                 break
+        around |= {"parsed": parsed, "items": self.ties_items(windows_seen)}
         from_token, _ = self.take("syntax", "from", " FROM ")
         reads_a_block = any(
             self.lexical[i][0]["role"] in {"exists_open", "scalar_open", "in_open"}
@@ -559,18 +608,21 @@ class _Stages(_State):
         if scan["kind"] == "join":
             _need(binding["kind"] == "join_tail", "joined tail scope binding")
             _, alias = self.take("identifier", "join_scope", None, binding)
-            _need(alias == f"t{binding['position']}", "joined tail scope spelling")
+            expected = f"t{binding['position']}"
+            _need(self.scope_named(alias, expected), "joined tail scope spelling")
         elif scan["kind"] == "stage":
             _need(binding == block, "stage scope binding")
             _, alias = self.take("identifier", "stage_scope", None, binding)
             # A stage of a let does not hide the row that its captured fields read.
             number = block["position"]
             hides = inline and self.capture_frames[-1]["alias"] == f"t{number}"
-            _need(alias == f"{'b' if hides else 't'}{number}", "stage scope spelling")
+            expected = f"{'b' if hides else 't'}{number}"
+            _need(self.scope_named(alias, expected), "stage scope spelling")
         else:
             _need(binding["kind"] == "input_use", "relation scope binding")
             _, alias = self.take("identifier", "relation_scope", None, binding)
-            _need(alias == f"s{binding['position']}", "relation scope spelling")
+            expected = f"s{binding['position']}"
+            _need(self.scope_named(alias, expected), "relation scope spelling")
             scan["use"] = binding
         if scan["kind"] != "scan" and not scan.get("inline"):
             self.copy_columns(name, copied)
@@ -643,6 +695,10 @@ class _Stages(_State):
                 if determinants:
                     self.take("syntax", "group_separator", ", ")
                 start = self.lexical[self.cursor][0]["start"]
+                opened = None
+                if self.peek() == "lookup_key_open":
+                    _need(self.family == "mysql", "a hidden key")
+                    opened, _ = self.take("syntax", "lookup_key_open", "COALESCE(")
                 port = self.lexical[self.cursor][0]["subject"]
                 _need(port["kind"] == "stage_port", "grouping input port kind")
                 self.take("identifier", "grouping_scope", alias, port)
@@ -651,6 +707,9 @@ class _Stages(_State):
                 _need(key["kind"] == "group_key", "grouping determinant kind")
                 column_token, name = self.take("identifier", "grouping_column")
                 end = column_token["end"]
+                if opened is not None:
+                    _need(opened["subject"] == key, "a hidden key")
+                    end = self.take("syntax", "lookup_key_close", ")", key)[0]["end"]
                 zero = self.peek() == "float_key_zero"
                 if zero:
                     end = self.take("syntax", "float_key_zero", " + 0e0", key)[0]["end"]
@@ -662,6 +721,7 @@ class _Stages(_State):
                         "name": name,
                         "terminal": column_token["subject"],
                         "zero": zero,
+                        "hidden": opened is not None,
                     }
                 )
                 if self.peek() != "group_separator":
@@ -717,7 +777,6 @@ class _Stages(_State):
                 column
                 for column in incoming
                 if column.get("group") is not None
-                and not column.get("withheld", False)
                 and [c["name"] for c in column["group"]["carriers"]]
                 == [c["name"] for c in node["carriers"]]
                 and [c["subject"] for c in column["group"]["carriers"][1:]]
@@ -765,32 +824,46 @@ class _Stages(_State):
             and not (result_body and carries)
             and (not result_body or set(kinds) <= {"result", "value"})
             and (not aggregate_body or set(kinds) <= {"group_key", "aggregate"})
-            and kinds.count("group_key") == len(determinants)
+            and kinds.count("group_key") <= len(determinants)
             and (aggregate_body or not determinants),
             "one aggregation stage publishes only its determinants and results",
         )
         if aggregate_body:
             _need(
-                kinds[: len(determinants)] == ["group_key"] * len(determinants)
-                and kinds.count("aggregate") > 0,
-                "determinants precede occurrences and an aggregation has one",
+                kinds == sorted(kinds, reverse=True), "determinants precede occurrences"
             )
         mode = "grouped" if determinants else "global"
         empty_input = "no_groups" if determinants else "one_global_row"
-        projection_body = carries == 0 and not aggregate_body
+        # A stage whose carried columns are all left out publishes its own ports alone.
+        stage_body = self.columns_left_out and all(
+            item["export"]["kind"] == "stage_port" for item in parsed
+        )
+        projection_body = carries == 0 and not aggregate_body and not stage_body
         window_definitions = self.window_clause_parse()
         window_declared = {
             item["symbol"]: item["specification"] for item in window_definitions
         }
+        around |= {"declared": window_declared, "alias": alias}
+        # The windows that the SQL holds: with so many a MIN or MAX can keep the query's own.
+        many = 2 < len(
+            {
+                over.get("reference") or over["text"]
+                for node in windows_seen
+                for over in (node["specification"], *node.get("whole", ()))
+            }
+        )
         referenced = {
-            node["specification"]["reference"]
+            over["reference"]
             for node in windows_seen
-            if "reference" in node["specification"]
+            for over in (node["specification"], *node.get("whole", ()))
+            if "reference" in over
         }
         # A named use may only read a definition this body actually declared, and
         # a declaration that nothing uses is never emitted.
         _need(referenced <= set(window_declared), "window reference outside its clause")
         _need(set(window_declared) <= referenced, "unused generated window definition")
+        if self.family == "mysql":
+            self.shared_windows_check(windows_seen, window_definitions)
         outgoing, columns, deferred = [], [], []
         if aggregate_body:
             self.row_generated.append(
@@ -806,18 +879,37 @@ class _Stages(_State):
                     None,
                 )
             )
-        projection_terminals = (
-            self.result_ports(block, "projection", len(parsed), cte_terminals)
-            if projection_body
-            else None
-        )
+        places = [
+            slot if final else self.place(item["label"])
+            for slot, item in enumerate(parsed)
+        ]
+        _need(places == sorted(set(places)), "stage column labels")
+        projection_terminals: list[Any] = []
+        width = 0
+        if projection_body:
+            width = self.widths.get(parsed[0]["export"]["position"] - places[0], 0)
+            width += helpers
+            _need(places[-1] < width, "stage column label")
+            projection_terminals = self.result_ports(
+                block,
+                "projection",
+                width,
+                cte_terminals
+                and [
+                    self.ref(
+                        "result_port", cte_terminals[0]["position"] + i - places[0]
+                    )
+                    for i in range(width)
+                ],
+            )
         carriers_header = {}
-        for position, item in enumerate(parsed):
+        left = -1
+        for slot, (position, item) in enumerate(zip(places, parsed, strict=True)):
             node, export, label = item["node"], item["export"], item["label"]
-            _need(final or label == f"c{position}", "stage column label")
             if projection_body:
-                assert projection_terminals is not None
                 terminal = projection_terminals[position]
+                self.row_counts["left_out"] += position - left - 1
+                left = position
             else:
                 terminal = export
             if node["kind"] == "group":
@@ -828,7 +920,7 @@ class _Stages(_State):
                     "nested stage output kind",
                 )
                 _need(
-                    cte_terminals is None or cte_terminals[position] == terminal,
+                    cte_terminals is None or cte_terminals[slot] == terminal,
                     "declared nested stage terminal",
                 )
                 self.row_generated.append(("carry_projection", export, "R05", [], None))
@@ -892,7 +984,7 @@ class _Stages(_State):
                 requirements[1] = ("collect_count", export, "R27", [], None)
                 self.row_generated.extend(requirements)
                 if cte_terminals is not None:
-                    _need(cte_terminals[position] == terminal, "declared terminal")
+                    _need(cte_terminals[slot] == terminal, "declared terminal")
                 carriers = node["group"]["carriers"]
                 if final:
                     self.collect_output(
@@ -940,10 +1032,20 @@ class _Stages(_State):
                 )
                 continue
             origin = None
+            # Whether an extreme or a row of a window hands on a value without its type.
+            handed = False
             if node["kind"] in CARRIED_KINDS:
                 if node["kind"] == "carry" and not item["helper"]:
-                    _need(position < len(incoming), "carried column beyond the scan")
-                    read = incoming[position]
+                    beside = [
+                        c
+                        for i, c in enumerate(incoming)
+                        if i == position
+                        and (final or scan["kind"] == "scan")
+                        or c["name"] == f"c{position}"
+                        and not (final or scan["kind"] == "scan")
+                    ]
+                    _need(len(beside) == 1, "carried column beyond the scan")
+                    read = beside[0]
                 else:
                     matches = [
                         c
@@ -968,6 +1070,11 @@ class _Stages(_State):
                 literal = read.get("literal")
                 origin = read.get("origin")
                 root = None
+                _need(
+                    node.get("one_zero", False)
+                    == (node["kind"] == "group_key" and _float_key(realization)),
+                    "a Float key shows one zero",
+                )
                 if node["kind"] == "carry":
                     self.row_generated.append(
                         ("carry_projection", export, "R05", [], None)
@@ -981,7 +1088,14 @@ class _Stages(_State):
                         "GROUP BY must bind this determinant's own input value",
                     )
                     _need(
-                        bound["zero"] == node["shown"] == _mysql_float_key(realization),
+                        bound["hidden"] == node["hidden"]
+                        and (not bound["hidden"] or realization["tag"] in HIDDEN_KEYS),
+                        "a statement shows a hidden key by ANY_VALUE",
+                    )
+                    _need(
+                        bound["zero"]
+                        == (node["shown"] and not node["hidden"])
+                        == _mysql_float_key(realization),
                         "a MySQL Float key has one zero",
                     )
                     _need(
@@ -1046,9 +1160,10 @@ class _Stages(_State):
                     self.row_generated.append(
                         (
                             "result_projection",
-                            self.ref(
+                            self.counted(
                                 "aggregate_projection",
-                                self.row_counts["aggregate_projection"],
+                                self.row_counts,
+                                next(self.result_projections, None),
                             ),
                             "R12",
                             [],
@@ -1093,6 +1208,11 @@ class _Stages(_State):
                         ),
                         "a Float total in its own form",
                     )
+                    _need(
+                        ("mean" in node)
+                        == (node["function"] == "avg" and argument["tag"] == "Decimal"),
+                        "a Decimal average in its own form",
+                    )
                     if node["function"] == "string_agg":
                         _need(
                             "read" in argument and argument["tag"] == "Text",
@@ -1111,10 +1231,10 @@ class _Stages(_State):
                         _need(
                             argument["tag"] == "Int"
                             or (
-                                (self.family == "postgres" or self.mysql_global_cell)
-                                and node["function"] == "sum"
+                                node["function"] == "sum"
                                 and argument["tag"] == "Decimal"
                             )
+                            or "mean" in node
                             or (
                                 node["function"]
                                 in {"sum", "avg", *SPREAD_FUNCTIONS.values()}
@@ -1160,6 +1280,15 @@ class _Stages(_State):
                                 )
                             )
                             or (
+                                node["function"] in {"median", "quantile"}
+                                and self.family == "postgres"
+                                and (
+                                    argument["tag"] == "Decimal"
+                                    or argument["tag"] == "Float"
+                                    and argument["domain"] == FINITE_FLOAT
+                                )
+                            )
+                            or (
                                 node["function"]
                                 in {"count", "count_distinct", "count_distinct_tuple"}
                                 and argument["tag"] in {"Text", "Bool"}
@@ -1182,6 +1311,11 @@ class _Stages(_State):
                     self.row_resolve(value, incoming, alias, node["aggregate"])
                     for value in node["extra_arguments"]
                 ]
+                self.counted_values.update(
+                    text
+                    for text, member in zip(node.get("texts", ()), [argument, *extras])
+                    if member is not None and member["nullable"] is False
+                )
                 if node["function"] == "count_distinct_tuple":
                     for member in [argument, *extras]:
                         _need(
@@ -1206,13 +1340,13 @@ class _Stages(_State):
                             ),
                             "count_distinct_tuple field carrier",
                         )
-                order_by = [
-                    (
-                        self.row_resolve(value, incoming, alias, node["aggregate"]),
-                        descending,
+                order_by = []
+                for value, direction, written in node["order_by"]:
+                    key = self.row_resolve(value, incoming, alias, node["aggregate"])
+                    self.null_place(
+                        written, direction, key.get("proof", key["nullable"] is False)
                     )
-                    for value, descending in node["order_by"]
-                ]
+                    order_by.append(key)
                 realization = self.aggregate_realization(
                     node["function"],
                     argument,
@@ -1221,8 +1355,40 @@ class _Stages(_State):
                     order_by,
                     node["result_cast"],
                     grouped=mode == "grouped",
+                    mean=node.get("mean"),
+                    guarded=node.get("guarded", False),
+                    or_zero=node.get("or_zero", False),
+                    never=argument is not None
+                    and never_none({**argument, "realization": argument}),
                 )
-                if node["function"] in {"sum", "avg", *SPREAD_FUNCTIONS.values()}:
+                handed = node["function"] in {"min", "max", "first", "last"}
+                handed = handed and bool((argument or {}).get("untyped"))
+                _need(
+                    node.get("one_zero", False)
+                    == (
+                        node["function"] in {"min", "max"}
+                        and realization["tag"] == "Float"
+                    ),
+                    "a Float extreme shows one zero",
+                )
+                if "checked_decimal" in realization:
+                    self.row_generated[requirement] = (
+                        *self.row_generated[requirement][:4],
+                        [{"overflow": "target_checked_decimal_overflow"}]
+                        if realization.pop("checked_decimal")
+                        else None,
+                    )
+                elif (
+                    node["function"] in {"median", "quantile"}
+                    and self.family == "postgres"
+                    and argument is not None
+                    and argument["tag"] == "Float"
+                ):
+                    self.row_generated[requirement] = (
+                        *self.row_generated[requirement][:4],
+                        [{"underflow": "target_checked_binary64_underflow"}],
+                    )
+                elif node["function"] in {"sum", "avg", *SPREAD_FUNCTIONS.values()}:
                     # Evidence follows the function and argument tag: only a
                     # Float sum, average, variance or deviation rests on the
                     # target's overflow check.
@@ -1235,9 +1401,7 @@ class _Stages(_State):
                     elif node["function"] == "sum" and argument["tag"] == "Decimal":
                         self.row_generated[requirement] = (
                             *self.row_generated[requirement][:4],
-                            None
-                            if self.family == "mysql"
-                            else [{"overflow": "target_checked_decimal_overflow"}],
+                            self.decimal_failures(argument),
                         )
                     elif node["function"] == "sum" and self.family == "mysql":
                         # S02: the guard's checked BIGINT arithmetic, uncast.
@@ -1277,7 +1441,7 @@ class _Stages(_State):
                             node["argument"],
                             node["delimiter"],
                             *node["extra_arguments"],
-                            *(item for item, _ in node["order_by"]),
+                            *(item for item, _, _ in node["order_by"]),
                         )
                         if value is not None
                         for terminal in self.parsed_terminals(value)
@@ -1300,17 +1464,23 @@ class _Stages(_State):
                     node["guard"] == self.frame_guard(function, specification["frame"]),
                     "MySQL asks for a row before a frame without the current row",
                 )
-                # MySQL answers MIN or MAX of its window's ORDER BY key from the edge of a
-                # ROWS frame, NULL included, unless the argument is an expression.
+                hidden = (
+                    "extreme" in node
+                    and not specification["orders"]
+                    and specification["frame"] is None
+                )
+                if hidden:
+                    # The SQL reads the partition alone: the requirements say how many keys
+                    # and which offsets the window has.
+                    specification = specification | self.hidden_window()
+                elif "extreme" in node:
+                    specification = self.authored_keys(node, specification)
+                _need(not node["coalesced"], "only a MySQL extreme reads a COALESCE")
+                # `aggregate_realization` checks the cast of an aggregate's argument.
                 _need(
-                    node["coalesced"]
-                    == (
-                        self.family == "mysql"
-                        and function in {"min", "max"}
-                        and bool(specification["orders"])
-                        and (specification["frame"] or {}).get("unit") == "rows"
-                    ),
-                    "a MySQL extremum over ROWS reads its argument through COALESCE",
+                    function in WINDOW_NUMERIC_AGGREGATES
+                    or all(item.get("cast") is None for item in node["arguments"]),
+                    "only an aggregate casts its window argument",
                 )
                 operators = [
                     i
@@ -1328,7 +1498,7 @@ class _Stages(_State):
                 )
                 # R15-INT-OFFSET-V1: a finite offset is an exact signed64 count or
                 # distance, and a RANGE one also owns its threshold arithmetic.
-                offsets = []
+                offsets = list(specification.get("offsets", ()))
                 frame = specification["frame"]
                 for bound in () if frame is None else (frame["start"], frame["end"]):
                     head, _, tail = bound.partition(" ")
@@ -1340,11 +1510,11 @@ class _Stages(_State):
                             "a finite frame offset stays inside signed64",
                         )
                         offsets.append((tail, int(head)))
-                if offsets and frame is not None:
+                if offsets:
                     self.row_generated.append(
                         ("window_frame_offset_domain", None, "R15", [], None)
                     )
-                    if frame["unit"] == "range":
+                    if frame is not None and frame["unit"] == "range":
                         self.row_generated.append(
                             ("window_range_arithmetic", None, "R15", operators, None)
                         )
@@ -1371,8 +1541,12 @@ class _Stages(_State):
                     )
                     return matched[0]
 
-                for binding in specification["orders"]:
-                    window_input(binding)
+                for key in () if hidden else specification["orders"]:
+                    self.null_place(
+                        key["written"], key["direction"], never_none(window_input(key))
+                    )
+                if "extreme" in node:
+                    self.extreme_check(node, specification, window_input, many)
                 for binding in specification["partitions"]:
                     _need(
                         binding["zero"]
@@ -1415,24 +1589,31 @@ class _Stages(_State):
                         # The row at offset 0 is always there.
                         missing, deciding = False, [value]
                 if function in WINDOW_NUMERIC_AGGREGATES:
+                    rows = node.get("rows", False)
                     _need(
-                        value is not None and len(node["arguments"]) == 1,
+                        (value is None and not node["arguments"])
+                        if rows
+                        else (value is not None and len(node["arguments"]) == 1),
                         "one window aggregate field",
                     )
-                    assert value is not None
-                    field_value = value["realization"]
-                    tag = field_value["tag"]
+                    field_value = None if value is None else value["realization"]
+                    tag = None if field_value is None else field_value["tag"]
                     _need(
-                        tag in {"Int", "Text", "Bool"}
-                        and function == "count"
+                        rows
+                        or function == "count"
+                        and tag in {"Int", "Text", "Bool"}
+                        or tag == "Int"
+                        and (function != "sum" or self.family == "postgres")
                         or tag in {"Decimal", "Float"}
                         and (
-                            function in {"count", "min", "max"}
+                            function in {"count", "min", "max", "sum", "avg"}
                             or tag == "Float"
-                            or self.family == "postgres"
-                            and function == "sum"
                         ),
                         "window numeric carrier",
+                    )
+                    _need(
+                        ("mean" in node) == (function == "avg" and tag == "Decimal"),
+                        "a Decimal average in its own form",
                     )
                     _need(
                         node.get("total", False)
@@ -1440,19 +1621,42 @@ class _Stages(_State):
                         "a Float total in its own form",
                     )
                     realization = self.aggregate_realization(
-                        function, field_value, None, result_cast=node["result_cast"]
+                        function,
+                        field_value,
+                        None if rows else node["arguments"][0]["cast"],
+                        result_cast=node["result_cast"],
+                        grouped=holds_its_row(specification["frame"]),
+                        mean=node.get("mean"),
+                        guarded=node.get("guarded", False),
+                        or_zero=node.get("or_zero", False),
+                        never=value is not None and never_none(value),
                     )
                     if function in {"sum", "avg"}:
+                        checked = realization.pop("checked_decimal", tag == "Decimal")
                         self.row_generated[window_requirement] = (
                             *self.row_generated[window_requirement][:4],
                             self.float_failures(function)
                             if tag == "Float"
-                            else [{"overflow": "target_checked_decimal_overflow"}],
+                            else self.decimal_failures(field_value)
+                            if function == "sum" and tag == "Decimal"
+                            else [{"overflow": "target_checked_decimal_overflow"}]
+                            if tag == "Decimal" and checked
+                            else [{"overflow": TARGET_CHECKED}]
+                            if function == "sum" and tag == "Int"
+                            else None,
                         )
                 else:
                     realization = self.window_realization(
                         function, value, literal, missing, deciding
                     )
+                handed = realization["tag"] == "Decimal"
+                handed = handed and function not in {"sum", "avg"}
+                handed = handed and any(item.get("untyped") for item in ports)
+                _need(
+                    node.get("one_zero", False)
+                    == (function in {"min", "max"} and realization["tag"] == "Float"),
+                    "a Float extreme shows one zero",
+                )
                 read, field, literal, root = None, None, None, None
                 if realization["nullable"] is None:
                     # Non-null only where the computed values it reads are proved so.
@@ -1478,9 +1682,12 @@ class _Stages(_State):
                     "window": node["window"],
                     "stage": block,
                     "definition": owner,
-                    "inputs": [
-                        item["node"]["port"] for item in parsed[: len(incoming)]
-                    ],
+                    # The port of each input column that the stage keeps, by its place.
+                    "inputs": {
+                        place: item["node"]["port"]
+                        for place, item in zip(places, parsed, strict=True)
+                        if item["node"]["kind"] in CARRIED_KINDS
+                    },
                     "result": export,
                 }
                 window_key = encoded(node["window"]).decode()
@@ -1509,7 +1716,6 @@ class _Stages(_State):
                 self.row_window_shape[window_key] = (
                     len(node["arguments"]),
                     use_count,
-                    len(incoming),
                 )
             else:
                 self.row_generated.append(
@@ -1521,6 +1727,8 @@ class _Stages(_State):
                 }
                 if "proven_int_range" in resolved:
                     realization["proven_int_range"] = resolved["proven_int_range"]
+                    if resolved.get("varies"):
+                        realization["varies"] = True
                 read = resolved.get("read")
                 field = None if read is None else read["field"]
                 origin = None if read is None else read.get("origin")
@@ -1536,8 +1744,10 @@ class _Stages(_State):
                     # stays a literal and a field read stays a field read.
                     literal = None if read is None else read.get("literal")
                 root = resolved
+            untyped = handed or bool((root or read or {}).get("untyped"))
+            _need(not (final and untyped), "a result without its type")
             if cte_terminals is not None:
-                _need(cte_terminals[position] == terminal, "declared stage terminal")
+                _need(cte_terminals[slot] == terminal, "declared stage terminal")
             if final:
                 realization = self.row_output(
                     position,
@@ -1622,6 +1832,7 @@ class _Stages(_State):
                         if read is not None
                         else {}
                     ),
+                    "untyped": untyped,
                 }
             )
             columns.append(
@@ -1637,6 +1848,10 @@ class _Stages(_State):
                     "origin": origin,
                 }
             )
+        self.row_counts["left_out"] += max(width - left - 1, 0)
+        parsed_predicate = None
+        condition_at = self.cursor
+        satisfying = False
         if self.peek() in {"where", "satisfying"}:
             satisfying = self.peek() == "satisfying"
             where_token, _ = self.take("syntax", self.peek(), " WHERE ")
@@ -1683,7 +1898,8 @@ class _Stages(_State):
                     )
                 )
             # An inline let's own filters are planned before its reader's.
-            self.row_filters.append(predicate)
+            if predicate not in self.row_filters:
+                self.row_filters.append(predicate)
             root = self.row_resolve(parsed_predicate, incoming, alias, predicate)
             self.having_context[0] = outer_having
             if not inline:
@@ -1693,7 +1909,7 @@ class _Stages(_State):
                 root["tag"] == "Bool" and root["domain"]["kind"] == "bool01",
                 "predicate root is not a Boolean value",
             )
-            _need(carries == len(incoming), "a filter body must carry every column")
+            _need(carries == len(visible_items), "a filter body carries its rows alone")
             if satisfying:
                 # Only an already-computed aggregate stage value can be filtered
                 # after grouping; a raw input or row LET value cannot reach here.
@@ -1713,6 +1929,7 @@ class _Stages(_State):
             "header": cte_terminals,
             "deferred": deferred,
             "helpers": helpers,
+            "width": width,
             "carriers": carriers_header,
             # MySQL stores the body (more than one row: True) instead of merging it.
             "stored": bool(determinants)
@@ -1721,6 +1938,36 @@ class _Stages(_State):
             if windows_seen or reads_a_block
             else None,
         }
+        if self.family == "postgres" and determinants:
+            parent = scan.get("body") or {}
+            body["filtered_groups"] = (
+                parent.get("test") is not None
+                and parent["scan"]["kind"] == "scan"
+                and all(
+                    node["kind"] == "group_key"
+                    or node["function"] in {"count", "min", "max"}
+                    and (
+                        node["argument"] is None
+                        or node["argument"]["kind"] == "reference"
+                    )
+                    for node in (item["node"] for item in visible_items)
+                )
+            )
+        if (
+            self.family == "postgres"
+            and self.guarded
+            and not (aggregate_body or windows_seen)
+        ):
+            body["test"] = parsed_predicate
+            body["having"] = satisfying
+            if parsed_predicate is not None:
+                body["tested_ctes"] = {
+                    text
+                    for token, text in self.lexical[condition_at : self.cursor]
+                    if token["role"]
+                    in {"exists_reference", "scalar_reference", "in_reference"}
+                }
+            body["passed"] = [item["node"] for item in parsed]
         self.row_bodies.append(body)
         _need(
             sum(len(c["group"]["carriers"]) if c.get("group") else 1 for c in columns)

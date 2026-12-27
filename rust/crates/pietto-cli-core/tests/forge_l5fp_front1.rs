@@ -139,6 +139,7 @@ pub fn public_documents(
         &[],
         &sql.artifacts,
         None,
+        &Default::default(),
     );
     use pietto_project_core::_project::model::{
         ProjectConfigPath, ProjectParseCheckResult, ProjectRoot,

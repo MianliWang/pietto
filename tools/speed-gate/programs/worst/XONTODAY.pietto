@@ -1,0 +1,9 @@
+from "binding.pietto" import source people, source visits
+
+query xontoday:
+    from people
+    left join visits on visits.person_id == people.person_id
+    let today = amount if day == "2026-03-31" else None
+    group by people.city
+    select people.city, n = count(today), spent = sum(today)
+    order by city

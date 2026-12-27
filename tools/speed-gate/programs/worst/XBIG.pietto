@@ -1,0 +1,15 @@
+from "binding.pietto" import source lineitem, source partsupp
+
+query low_cost:
+    from partsupp
+    group by ps_partkey
+    select ps_partkey, low = min(ps_supplycost)
+
+query xbig:
+    from lineitem
+    let c = low_cost
+    inner join c on c.ps_partkey == lineitem.l_partkey
+    where lineitem.l_returnflag == "N"
+    group by lineitem.l_shipmode
+    select lineitem.l_shipmode, cost = sum(c.low * lineitem.l_quantity)
+    order by l_shipmode

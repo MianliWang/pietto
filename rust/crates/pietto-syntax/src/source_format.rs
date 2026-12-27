@@ -272,9 +272,11 @@ pub fn _has_errors(diagnostics: &[Arc<Diagnostic>]) -> bool {
 }
 
 /// py: `source_format.py:159` — the tokens written in another spelling, by start, each with the
-/// text it takes, or "" when it goes; the starts of the binary `+` and `-`; and those of the `=`
-/// of a named type argument. A string takes double quotes; an order item loses its `asc`; an
-/// import or export list on one line loses its parentheses and trailing comma.
+/// text it takes, or "" when it goes; the starts of the binary `+` and `-`; and those of the
+/// tokens that no blank stands beside: the `=` of a named type argument and the `(` of a
+/// `rollup`, `cube` or `grouping sets`. A string takes double quotes; an order item loses its `asc`; an
+/// import or export list on one line loses its parentheses and trailing comma. A set of one key in
+/// `grouping sets` takes its parentheses.
 pub fn _respellings(
     raw: &[Tok],
     body: &str,
@@ -294,8 +296,11 @@ pub fn _respellings(
     while let Some(node) = pending.pop() {
         let rule = tree.rule_of(node);
         if rule == RULE_orderItem {
-            if let Some(asc) = tree.tok(node, ASC) {
-                edits.insert(tree.tk(asc).b0, String::new());
+            // `asc` and `nulls last` are the default order.
+            let last = tree.tok(node, LAST);
+            let nulls = last.and(tree.tok(node, NULLS));
+            for word in [tree.tok(node, ASC), nulls, last].into_iter().flatten() {
+                edits.insert(tree.tk(word).b0, String::new());
             }
         } else if (rule == RULE_importStatement || rule == RULE_exportStatement)
             && let Some(opening) = tree.tok(node, LPAREN)
@@ -309,6 +314,20 @@ pub fn _respellings(
                 if let Ch::T(last) = kids[kids.len() - 3] {
                     edits.insert(tree.tk(last).b0, String::new());
                 }
+            }
+        } else if rule == RULE_groupingSets
+            && let Some(opening) = tree.tok(node, LPAREN)
+        {
+            named.insert(tree.tk(opening).b0);
+        } else if rule == RULE_groupingSet && tree.tok(node, LPAREN).is_none() {
+            // `grouping sets(a, ...)`: a set of one key takes its parentheses.
+            let set = tree.n(node);
+            let (first, last) = (tree.tk(set.start), tree.tk(set.end - 1));
+            if first.b0 == last.b0 {
+                edits.insert(first.b0, format!("({})", first.text(body)));
+            } else {
+                edits.insert(first.b0, format!("({}", first.text(body)));
+                edits.insert(last.b0, format!("{})", last.text(body)));
             }
         } else if rule == RULE_additiveExpression || rule == RULE_qualifyAdditiveExpression {
             binary.extend(tree.n(node).kids.iter().filter_map(|child| match child {
@@ -406,8 +425,20 @@ pub fn _effective_tokens<'a>(
             let text = edits
                 .get(&token.b0)
                 .map_or_else(|| token.text(src), String::as_str);
+            // Only a respelled name holds parentheses beside its text.
+            let name = !matches!(token.ty, LPAREN | RPAREN);
+            let opened = text.strip_prefix('(').filter(|_| name);
+            if opened.is_some() {
+                effective.push((LPAREN, Some("(")));
+            }
+            let text = opened.unwrap_or(text);
+            let closed = text.strip_suffix(')').filter(|_| name);
+            let text = closed.unwrap_or(text);
             if !text.is_empty() {
                 effective.push((token.ty, Some(text)));
+            }
+            if closed.is_some() {
+                effective.push((RPAREN, Some(")")));
             }
         } else if token.ty != NEWLINE || previous.is_some_and(|ty| ty != NEWLINE) {
             effective.push((token.ty, None));
@@ -549,6 +580,42 @@ pub fn _gap(
         return " ";
     }
     written
+}
+
+/// The argument list of a type, `tokens` of `body`, on one line with the blanks of
+/// [`format_source`], and without a parse: an `=` there names an argument, and a sign after a value
+/// is binary.
+/// shortcut: a keyword that is a name there counts as no value, so `row - 1` gives `row -1`; read
+/// the tree when an argument can be more than a constant.
+#[must_use]
+pub fn type_arguments_text(body: &str, tokens: &[Tok]) -> String {
+    let (mut binary, mut named) = (HashSet::new(), HashSet::new());
+    let mut text = String::new();
+    let mut before: Option<&Tok> = None;
+    for token in tokens.iter().filter(|token| token.ty != NEWLINE) {
+        if let Some(before) = before {
+            let value = matches!(
+                before.ty,
+                IDENTIFIER | NUMBER | STRING | TRUE | FALSE | NULL | NONE | RPAREN
+            );
+            if token.ty == ASSIGN {
+                named.insert(token.b0);
+            } else if value && matches!(token.ty, PLUS | MINUS) {
+                binary.insert(token.b0);
+            }
+            let touches = token.ty == LPAREN && called(before.ty);
+            let gap = if touches { "" } else { " " };
+            text.push_str(_gap(before, token, gap, &binary, &named));
+        }
+        let written = token.text(body);
+        if token.ty == STRING {
+            text.push_str(&_double_quoted(written));
+        } else {
+            text.push_str(written);
+        }
+        before = Some(token);
+    }
+    text
 }
 
 /// py: `indentation.py:227` — the indentation after the final line break of a NEWLINE token.
@@ -819,6 +886,28 @@ mod tests {
         let refused = format_source_with("shape A:\n  id: Int\n", None, _render, &|l| l, &|_| None)
             .unwrap_err();
         assert!(refused.0.contains(NOT_KEPT_MESSAGE), "{refused:?}");
+    }
+
+    /// Without a parse, a type's arguments have the text that [`canonical_source`] gives them.
+    #[test]
+    fn the_arguments_of_a_type_need_no_parse() {
+        for written in [
+            "Timestamp( tz = 'UTC' )",
+            "Text(\n    max=20,  # most\n    note = 'it is \"q\"'\n)",
+            "Text(note=\"a (b)\", 1 ,)",
+            "Text(-1, + 1, - -1, --1)",
+            "Text(max=2*3-1, least = (1+2)-3)",
+            "Text(max=1 if True else -2)",
+            "Text(max=a.b >= -1 and not (c), at=f (x, order by y desc))",
+            "Text()",
+        ] {
+            let tokens = _tokens(written).0;
+            let last = tokens.iter().rposition(|token| token.ty == RPAREN);
+            let text = type_arguments_text(written, &tokens[1..=last.expect("a closed list")]);
+            let whole = canonical_source(&format!("type T = {written}\n"));
+            let name = tokens[0].text(written);
+            assert_eq!(whole, Ok(format!("type T = {name}{text}\n")));
+        }
     }
 
     /// tests/test_cli_format.py::test_fmt_fails_closed_when_the_result_would_not_keep_the_source

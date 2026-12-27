@@ -4,7 +4,11 @@
 //! `e3f103ee935d2415.pietto` now diagnoses the two missing `rows` inputs on
 //! open and change, after admission of closed local relations.
 //! `PIETTO_LSP_SESSIONS=<file>` runs another dump instead.
-//! One session over a schema-4 root, which the oracle refused, states its own expectations.
+//! Two sessions state their own expectations: one over a schema-4 root, which the oracle refused,
+//! and one that asks for the contract help of `[contract.FAMILY]`, which the oracle has not. The
+//! stored `initialize` answers hold `referencesProvider` and `codeActionProvider`, which the
+//! oracle does not advertise. The hovers, definitions and completions of the names that the oracle
+//! could not tell, and the trigger character of completion, are written as this server answers.
 
 use std::collections::VecDeque;
 
@@ -110,6 +114,18 @@ fn deep_sessions_match_the_oracle() {
         .join()
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
     assert_eq!(cells, 24);
+}
+
+/// The messages of a server's standard output.
+fn messages(stdout: &[u8]) -> Vec<serde_json::Value> {
+    let (mut messages, mut rest) = (Vec::new(), std::str::from_utf8(stdout).expect("UTF-8"));
+    while let Some((header, body)) = rest.split_once("\r\n\r\n") {
+        let length: usize = header.strip_prefix("Content-Length: ").and_then(|n| n.parse().ok()).expect("a header");
+        messages.push(serde_json::from_str(&body[..length]).expect("a message"));
+        rest = &body[length..];
+    }
+    assert_eq!(rest, "");
+    messages
 }
 
 /// Run each session of `text`, assert each matches, and count them.
@@ -242,14 +258,7 @@ fn a_package_root_session_checks_its_package_tree() {
     let mut server = _Server::new(script, Vec::new(), Vec::new(), "test");
     assert_eq!(server.run(), 0);
     assert_eq!(String::from_utf8(server.stderr).expect("UTF-8"), "");
-    let stdout = String::from_utf8(server.stdout).expect("UTF-8");
-    let (mut messages, mut rest): (Vec<J>, &str) = (Vec::new(), &stdout);
-    while let Some((header, body)) = rest.split_once("\r\n\r\n") {
-        let length: usize = header.strip_prefix("Content-Length: ").and_then(|n| n.parse().ok()).expect("a header");
-        messages.push(serde_json::from_str(&body[..length]).expect("a message"));
-        rest = &body[length..];
-    }
-    assert_eq!(rest, "");
+    let messages = messages(&server.stdout);
     let publishes = |uri: &str| -> Vec<J> {
         (messages.iter())
             .filter(|m| m["method"] == "textDocument/publishDiagnostics" && m["params"]["uri"] == uri)
@@ -276,14 +285,103 @@ fn a_package_root_session_checks_its_package_tree() {
     // The unsaved dependency buffer is not: no parse error of its text is shown.
     let dependency_sets = publishes(&model_uri);
     assert!(!dependency_sets.is_empty() && dependency_sets.iter().all(|p| p["diagnostics"] == json!([])));
-    // Hover (at its `from` clause), definition and documentLink follow the `package:` import to
+    // Hover (at the relation of its `from` clause), definition and documentLink follow the `package:` import to
     // the dependency.
     let range = |line: i64, start: i64, end: i64| json!({"start": {"line": line, "character": start}, "end": {"line": line, "character": end}});
     assert_eq!(
         response(1),
-        json!({"contents": {"language": "pietto", "value": "source rows"}, "range": range(5, 4, 13)})
+        json!({"contents": {"language": "pietto", "value": "source rows\n  id: Int"}, "range": range(5, 9, 13)})
     );
     assert_eq!(response(2)["uri"], json!(model_uri));
     assert_eq!(response(2)["range"]["start"]["line"], json!(3));
     assert_eq!(response(3), json!([{"range": range(0, 5, 41), "target": model_uri}]));
+}
+
+/// At a source of a root with `[contract.sqlite]`: a hover that shows the snapshot's columns and
+/// a code action whose edit creates the contract file; and neither for a client without code
+/// action literals or at a `[contract]`-less source.
+#[test]
+fn a_source_offers_its_contract_entry_and_shows_the_snapshots_columns() {
+    use pyvalue::PyStr;
+    use pyvalue::path::PurePath;
+    use serde_json::{Value as J, json};
+
+    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("contract-session");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("a scratch directory");
+    let main = "shape Row:\n    id: Int\n    note: Text | None\n\n\
+                source rows: Row = sqlite.table(\"rows\")\nsource other: Row = mysql.table(\"rows\")\n";
+    let column = |ordinal: i64, name: &str, of: &str, not_null: i64, key: i64| {
+        json!({"ordinal": ordinal, "name": name, "type": of, "not_null": not_null, "primary_key_position": key,
+            "hidden": 0})
+    };
+    let snapshot = json!({"format": "pietto.catalog-snapshot.v1", "dialect": "sqlite",
+        "server": {"version": "3.53.1", "encoding": "UTF-8"},
+        "relations": [{"namespace": "main", "name": "rows", "kind": "table", "strict": 1, "without_rowid": 0,
+            "columns": [column(1, "id", "INTEGER", 1, 1), column(2, "note", "TEXT", 0, 0)],
+            "indexes": [], "foreign_keys": []}]});
+    let config = "schema_version = 2\n[sources]\ninclude = [\"*.pietto\"]\n[contract.sqlite]\n\
+                  emission_contract = \"contracts/sqlite.json\"\nsnapshot = \"catalog.json\"\n";
+    for (name, text) in
+        [("main.pietto", main), ("catalog.json", snapshot.to_string().as_str()), ("pietto.toml", config)]
+    {
+        std::fs::write(root.join(name), text).expect("a project file");
+    }
+    let uri = |path: &str| {
+        let path = PurePath::new(&PyStr::from(root.join(path).to_str().expect("UTF-8")));
+        path.as_uri().expect("an absolute path").as_str().expect("UTF-8").to_owned()
+    };
+    let session = |capabilities: J| {
+        let at = |line: i64| json!({"line": line, "character": 8});
+        let request = |id: i64, method: &str, extra: (&str, J)| {
+            let mut params = json!({"textDocument": {"uri": uri("main.pietto")}});
+            params[extra.0] = extra.1;
+            json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+        };
+        let batch = vec![
+            json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"capabilities": capabilities,
+                "initializationOptions": {"projectRoots": [root.to_str().expect("UTF-8")]}}}),
+            json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument":
+                {"uri": uri("main.pietto"), "languageId": "pietto", "version": 1, "text": main}}}),
+            request(1, "textDocument/hover", ("position", at(4))),
+            request(2, "textDocument/codeAction", ("range", json!({"start": at(4), "end": at(4)}))),
+            request(3, "textDocument/hover", ("position", at(5))),
+            request(4, "textDocument/codeAction", ("range", json!({"start": at(5), "end": at(5)}))),
+        ];
+        let end =
+            vec![json!({"jsonrpc": "2.0", "id": 9, "method": "shutdown"}), json!({"jsonrpc": "2.0", "method": "exit"})];
+        let message = |value: J| {
+            Inbound::Message(loads(&value.to_string().as_str().into(), &mut Hooks::default()).expect("JSON"))
+        };
+        let script = Script([batch, end].into_iter().map(|batch| batch.into_iter().map(message).collect()).collect());
+        let mut server = _Server::new(script, Vec::new(), Vec::new(), "test");
+        assert_eq!(server.run(), 0);
+        assert_eq!(String::from_utf8(server.stderr).expect("UTF-8"), "");
+        let messages = messages(&server.stdout);
+        [1, 2, 3, 4].map(|id| messages.iter().find(|m| m["id"] == id).expect("a response")["result"].clone())
+    };
+    let range = json!({"start": {"line": 4, "character": 7}, "end": {"line": 4, "character": 11}});
+    let hover = json!({"contents": {"language": "pietto", "value": "source rows\n  id: Int\n  note: Text | None\n\
+        table main.rows in catalog.json\n  \
+        id: INTEGER, not null\n  note: TEXT, nullable\n  primary key (id)"}, "range": range});
+    let range = json!({"start": {"line": 5, "character": 7}, "end": {"line": 5, "character": 12}});
+    let other = json!({"contents": {"language": "pietto", "value": "source other\n  id: Int\n  note: Text | None"},
+        "range": range});
+    assert_eq!(session(json!({})), [hover.clone(), json!([]), other.clone(), json!([])]);
+    let [shown, actions, beside, nothing] = session(json!({
+        "textDocument": {"codeAction": {"codeActionLiteralSupport": {"codeActionKind": {"valueSet": ["quickfix"]}}}},
+        "workspace": {"workspaceEdit": {"documentChanges": true, "resourceOperations": ["create", "rename"]}}}));
+    assert_eq!((shown, beside, nothing), (hover, other, json!([])));
+    let [action] = &actions.as_array().expect("actions")[..] else { panic!("{actions}") };
+    assert_eq!(
+        (&action["title"], &action["kind"]),
+        (&json!("Draft the contract entry from catalog.json"), &json!("quickfix"))
+    );
+    let changes = &action["edit"]["documentChanges"];
+    assert_eq!(changes[0], json!({"kind": "create", "uri": uri("contracts/sqlite.json")}));
+    assert_eq!(changes[1]["textDocument"], json!({"uri": uri("contracts/sqlite.json"), "version": null}));
+    let contract: J = serde_json::from_str(changes[1]["edits"][0]["newText"].as_str().expect("text")).expect("JSON");
+    assert_eq!(contract["target"], json!({"family": "sqlite", "release": "3.53.1"}));
+    assert_eq!(contract["sources"].as_array().map(Vec::len), Some(1));
+    assert_eq!(contract["sources"][0]["fields"][1]["representation"]["nullable"], json!(true));
 }

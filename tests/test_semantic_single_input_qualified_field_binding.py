@@ -80,7 +80,7 @@ def test_qualified_fields_bind_in_where_and_input_scope_ordering(
         'FROM "public"."users" AS "users"\n'
         'WHERE "users"."active" = TRUE\n'
         "ORDER BY\n"
-        '    "users"."email" DESC'
+        '    "users"."email" DESC NULLS LAST'
     )
 
 
@@ -242,7 +242,7 @@ def test_relationship_metadata_does_not_participate_in_qualified_lookup(
             'FROM "public"."users" AS "users"\n'
             'WHERE "users"."active" = TRUE\n'
             "ORDER BY\n"
-            '    "users"."email" DESC',
+            '    "users"."email" DESC NULLS LAST',
         ),
         (
             "mysql.table",
@@ -252,7 +252,7 @@ def test_relationship_metadata_does_not_participate_in_qualified_lookup(
             "FROM `app_users` AS `users`\n"
             "WHERE `users`.`active` = TRUE\n"
             "ORDER BY\n"
-            "    `users`.`email` DESC",
+            "    `users`.`email` COLLATE utf8mb4_0900_bin DESC",
         ),
     ],
     ids=["postgres", "mysql"],

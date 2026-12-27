@@ -49,6 +49,11 @@ def public(data: bytes) -> dict[str, Any]:
     return emission_public.decode_public(data)
 
 
+def quantiles(data: bytes, target: str) -> dict[str, Any]:
+    """The document with quantiles; the independent consumer reads no ranked rows of MySQL."""
+    return public(data) if target == "postgres" else document(data)
+
+
 def column(data, label):
     found = [item for item in data["columns"] if item["label"] == label]
     assert len(found) == 1
@@ -197,6 +202,7 @@ def test_a_joined_computed_key_output_filters_and_orders_the_result(tmp_path, ta
         f", {q}t4{q}.{q}c0{q} AS {q}c4{q} FROM {q}p4{q} AS {q}t4{q})",
     ):
         assert fragment in data["sql"]
+    # The key compares two fields that the JOIN proves, so it is never None.
     assert data["sql"].endswith(
         f" FROM {q}p5{q} AS {q}t0{q} ORDER BY {q}t0{q}.{q}c4{q} DESC"
     )
@@ -257,43 +263,51 @@ def test_a_composition_of_two_aggregates_passes_through_a_qualify(tmp_path, wind
     assert '("t3"."c1" + "t3"."c2") AS "total"' in data["sql"]
 
 
+_OVER_GROUPS = {
+    "conditional_label": 'label if label != "" else "(empty)"',
+    "conditional_none": "key if key == 1 else None",
+    "conditional_aggregate": "sum(value) if count(value) > 1 else 0",
+    "conditional_decimal": "sum(amount) if count() > 1 else None",
+    "comparison": "count(value) > 1",
+    "null_test": "max(value) is not None",
+    "membership": "key in (1, 2)",
+    "logic": "key == 1 and count() > 1 or not (key is None)",
+    "nested": "count() + (1 if key is None else 2)",
+    "group_test": "1 if any(o.value > 1 for o in group) else 0",
+    "group_tests": "any(o.value > key for o in group) and not all(o.amount > 1 for o in group)",
+    "group_sum": "sum(o.value for o in group if o.value > 1) + count()",
+}
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("form", _OVER_GROUPS)
+def test_a_project_computes_any_value_over_its_groups(tmp_path, form, target):
+    """The public consumer reads the bytes of what the emission and the live route verified."""
+    body = "query result:\n    from agg\n    group by key, label\n    select:\n        key\n        label\n"
+    body += f"        value_of = {_OVER_GROUPS[form]}\n        n = count()\n"
+    data = public(emit_source(tmp_path, target, body))
+    assert data["status"] == "VERIFIED", data
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_a_project_puts_a_constant_beside_an_aggregate_of_all_rows(tmp_path, target):
+    body = (
+        'query result:\n    from agg\n    select level = 2, name = "all", n = count()\n'
+    )
+    data = public(emit_source(tmp_path, target, body))
+    assert data["status"] == "VERIFIED", data
+
+
 def _query(source, *lines):
     return f"query result:\n    from {source}\n" + "".join(f"    {x}\n" for x in lines)
 
 
-# H3 (4) beside MySQL's enumerated cells: (world, source, the `let` form, its
-# field-spelled twin, the cell's blocker of the `let` form on MySQL).
-RENAMED_KEY_BESIDE_MYSQL_CELLS = {
-    "g1_sum": (
-        "numeric_world",
-        "rows",
-        ("let g = k", "group by k", "select:", "    g", "    s = sum(c)"),
-        ("group by k", "select:", "    g = k", "    s = sum(c)"),
-        ("PIE-B1004", "sum_range_proof_missing"),
-    ),
-}
-
-
-@pytest.mark.parametrize("cell", sorted(RENAMED_KEY_BESIDE_MYSQL_CELLS))
-def test_a_let_that_renames_a_key_keeps_a_mysql_cell_blocker(tmp_path, cell):
-    """H3 (4) on MySQL: the plan keeps a `let` that renames a key field as a
-    column of the row stage, so a MySQL cell that admits no other `let`, MC
-    G1's guarded `sum` of an `Int`, keeps its blocker beside it, where the
-    field-spelled twin emits; PostgreSQL emits each form and its twin."""
-    world, source, form, twin, blocker = RENAMED_KEY_BESIDE_MYSQL_CELLS[cell]
-    build = getattr(emission_worlds, world)
-    _, outcome = build(tmp_path / "mysql", "mysql", _query(source, *form))
-    assert document(outcome)["status"] == "BLOCKED"
-    assert [
-        (item["code"], item["subject"]["detail"])
-        for item in document(outcome)["blockers"]
-    ] == [blocker]
-    _, control = build(tmp_path / "twin", "mysql", _query(source, *twin))
-    assert document(control)["status"] == "VERIFIED"
-    _, postgres = build(tmp_path / "postgres", "postgres", _query(source, *form))
-    assert document(postgres)["status"] == "VERIFIED"
-    _, postgres = build(tmp_path / "postgres-twin", "postgres", _query(source, *twin))
-    assert document(postgres)["status"] == "VERIFIED"
+def test_mysql_sums_an_int_beside_a_let_that_renames_the_key(tmp_path):
+    lines = ("let g = k", "group by k", "select:", "    g", "    s = sum(c)")
+    _, outcome = emission_worlds.numeric_world(
+        tmp_path, "mysql", _query("rows", *lines)
+    )
+    assert public(outcome)["status"] == "VERIFIED"
 
 
 # --------------------------------------------------------------------------
@@ -401,6 +415,224 @@ def test_percentiles_of_renamed_fields_read_the_same_value(tmp_path, grouping):
     assert [p["kind"] for p in inputs[0]] == ["stage_port"]
 
 
+@pytest.mark.parametrize("grouping", ["", "    group by key\n"])
+def test_a_float_quantile_never_subtracts_its_two_values(tmp_path, grouping):
+    """PERCENTILE_CONT adds a part of the difference of two values, which passes
+    binary64 where the value between them does not."""
+    data = emit_source(
+        tmp_path,
+        "postgres",
+        "query result:\n    from agg\n"
+        + grouping
+        + "    select middle = median(ratio), high = quantile(ratio, 0.9)\n",
+    )
+    assert document(data)["status"] == "VERIFIED", document(data)["blockers"]
+    decoded = public(data)
+    assert "PERCENTILE_CONT" not in decoded["sql"]
+    assert decoded["sql"].count("GREATEST(") == 2
+    assert [
+        item["evidence"]
+        for item in decoded["requirements"]
+        if item["kind"] == "aggregate"
+    ] == [[UNDERFLOW], [UNDERFLOW]]
+    for item in decoded["columns"]:
+        assert item["logical_type"]["name"] == "Float" and item["nullable"]
+
+
+@pytest.mark.parametrize("grouping", ["", "    group by key\n"])
+def test_a_conversion_to_float_composes_with_aggregates(tmp_path, grouping):
+    data = emit_source(
+        tmp_path,
+        "postgres",
+        "query result:\n    from agg\n"
+        + grouping
+        + "    select total = Float(count(value)), more = Float(count(value)) + 0.5\n",
+    )
+    assert document(data)["status"] == "VERIFIED", document(data)["blockers"]
+    for item in public(data)["columns"]:
+        assert item["logical_type"]["name"] == "Float"
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    "call",
+    (
+        "sum(Float(amount) * 2.0)",
+        "avg(Float(amount))",
+        "stddev(Float(amount))",
+        "pvariance(Float(amount))",
+        "median(Float(amount))",
+        "quantile(Float(value), 0.9)",
+        "Float(sum(amount)) / Float(count())",
+    ),
+)
+def test_an_aggregate_reads_and_becomes_a_conversion_to_float(tmp_path, target, call):
+    data = emit_source(
+        tmp_path,
+        target,
+        f"query result:\n    from agg\n    group by key\n    select key, x = {call}\n",
+    )
+    assert document(data)["status"] == "VERIFIED", document(data)["blockers"]
+    ranked = call.startswith(("median", "quantile"))
+    decoded = quantiles(data, target) if ranked else public(data)
+    assert column(decoded, "x")["logical_type"]["name"] == "Float"
+
+
+DECIMAL_QUANTILES = {"middle": (10, 3), "high": (11, 4), "fine": (14, 7), "top": (9, 2)}
+
+
+@pytest.mark.parametrize("grouping", ["", "    group by key\n"])
+@pytest.mark.parametrize("target", TARGETS)
+def test_a_decimal_quantile_is_exact(tmp_path, target, grouping):
+    data = emit_source(
+        tmp_path,
+        target,
+        "query result:\n    from agg\n" + grouping + "    select:\n"
+        "        middle = median(amount)\n"
+        "        high = quantile(amount, 0.99)\n"
+        "        fine = quantile(amount, 0.33333)\n"
+        "        top = quantile(amount, 1.0)\n",
+    )
+    assert document(data)["status"] == "VERIFIED", document(data)["blockers"]
+    columns = quantiles(data, target)["columns"]
+    assert {
+        item["label"]: tuple(
+            item["logical_type"]["parameters"][name] for name in ("precision", "scale")
+        )
+        for item in columns
+    } == DECIMAL_QUANTILES
+    assert all(item["nullable"] for item in columns)
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_a_decimal_quantile_whose_type_may_be_too_small_is_checked(tmp_path, target):
+    """The value can need more digits than its type has: the statement fails there."""
+    data = emit_source(
+        tmp_path,
+        target,
+        "table wide:\n    from agg\n    select w = Decimal(amount, 38, 2)\n"
+        "query result:\n    from wide\n    select x = median(w)\n",
+    )
+    assert document(data)["status"] == "VERIFIED", document(data)["blockers"]
+    decoded = quantiles(data, target)
+    assert column(decoded, "x")["logical_type"]["parameters"] == {
+        "precision": 38,
+        "scale": 3,
+    }
+    assert "target_checked_decimal_overflow" in json.dumps(decoded["requirements"])
+
+
+ROUNDED = "table result_rows:\n    from agg\n    select r = round(amount, 1)\n"
+
+
+@pytest.mark.parametrize(
+    ("target", "fraction"),
+    [
+        ("mysql", "0.12345678901234567890123456789"),
+        # MySQL has no such literal, and no target a result of so many places.
+        ("mysql", "0.1234567890123456789012345678901234567"),
+        ("postgres", "0.1234567890123456789012345678901234567"),
+    ],
+)
+def test_a_quantile_of_more_decimal_places_than_a_decimal_is_refused(
+    tmp_path, target, fraction
+):
+    """At the fraction, with ways that the target takes."""
+
+    def emit(name, call, before=""):
+        source = "result_rows" if before else "agg"
+        line = f"    select x = {call}"
+        body = f"{before}query result:\n    from {source}\n{line}\n"
+        (tmp_path / name).mkdir()
+        return document(emit_source(tmp_path / name, target, body)), line
+
+    data, line = emit("refused", f"quantile(amount, {fraction})")
+    [blocker] = data["blockers"]
+    assert (blocker["code"], blocker["subject"]["detail"]) == (
+        "PIE-B1002",
+        "decimal_scale_limit_exceeded",
+    )
+    assert blocker["location"]["column"] == line.index(fraction) + 1
+    unheld = target == "mysql" and len(fraction) > 32
+    assert blocker["suggestion"] == (
+        "Write the number with fewer digits: MySQL holds at most 30 decimal places in a "
+        "Decimal."
+        if unheld
+        else "Write fewer digits in q, convert the argument with Float(...), or select "
+        "round(x, n) with fewer decimal places in an earlier query."
+    )
+    for name, call, before in (
+        ("fewer", f"quantile(amount, {fraction[:20]})", ""),
+        ("float", f"quantile(Float(amount), {fraction[:20]})", ""),
+        ("rounded", f"quantile(r, {fraction[:28]})", ROUNDED),
+    ):
+        assert emit(name, call, before)[0]["status"] == "VERIFIED", name
+
+
+@pytest.mark.parametrize("sign", ["", "-"])
+@pytest.mark.parametrize("beside", ["", ", b = amount * 2"])
+def test_a_selected_number_of_more_places_than_mysql_holds_is_refused_at_it(
+    tmp_path, sign, beside
+):
+    number = f"0.{'1' * 37}"
+    line = f"    select a = {sign}{number}{beside}"
+    data = document(
+        emit_source(tmp_path, "mysql", f"query result:\n    from agg\n{line}\n")
+    )
+    [blocker] = data["blockers"]
+    assert blocker["subject"]["detail"] == "decimal_scale_limit_exceeded"
+    assert blocker["location"]["column"] == line.index(number) + 1
+    assert blocker["suggestion"].startswith("Write the number with fewer digits: MySQL")
+
+
+def test_mysql_ranks_the_rows_of_two_quantiles_of_one_argument_once(tmp_path):
+    decoded = document(
+        emit_source(
+            tmp_path,
+            "mysql",
+            "query result:\n    from agg\n    group by key\n    select key,"
+            " m = median(amount), h = quantile(amount, 0.9), n = median(ratio)\n",
+        )
+    )
+    assert decoded["sql"].count("ROW_NUMBER() OVER (") == 2
+    assert decoded["sql"].count("COUNT(*) OVER (") == 2
+
+
+@pytest.mark.parametrize("argument", ["value", "ratio"])
+def test_mysql_reads_a_quantile_from_ranked_rows(tmp_path, argument):
+    data = emit_source(
+        tmp_path,
+        "mysql",
+        "query result:\n    from agg\n    group by key\n"
+        f"    select key, m = median({argument}), n = count({argument})\n",
+    )
+    decoded = document(data)
+    assert decoded["status"] == "VERIFIED", decoded["blockers"]
+    assert "ROW_NUMBER() OVER (PARTITION BY " in decoded["sql"]
+    assert column(decoded, "m")["logical_type"]["name"] == "Float"
+    assert column(decoded, "m")["nullable"]
+
+
+def test_mysql_carries_the_test_of_a_row_through_the_ranked_rows(tmp_path):
+    """The groups read `kept`, which the quotient above asks, from the table of the ranks."""
+    data = emit_source(
+        tmp_path,
+        "mysql",
+        "query chosen:\n    from agg\n    where value > 3\n"
+        "    select key, value, ratio\n"
+        "query middles:\n    from chosen\n    group by key, ratio\n"
+        "    select key, ratio, m = median(value)\n"
+        "query result:\n    from middles\n    where 100.0 / ratio > 1.0\n"
+        "    select key, m\n",
+    )
+    decoded = document(data)
+    assert decoded["status"] == "VERIFIED", decoded["blockers"]
+    ranked = (
+        decoded["sql"].partition("ROW_NUMBER() OVER (")[0].rpartition("(SELECT ")[2]
+    )
+    assert ranked.endswith(".`kept`, "), decoded["sql"]
+
+
 # Phase77 S05: MySQL emits a Float statistic only in the one cell whose
 # primitive the raw qualification ran: one nullable DOUBLE field of one source,
 # the only item of a global aggregate with no other clause.
@@ -421,53 +653,34 @@ def test_percentiles_of_renamed_fields_read_the_same_value(tmp_path, grouping):
 
 
 def _unguarded_sum(data):
-    """``data`` with its one guarded SUM cut down to a bare SUM(x): the
-    first read of x kept, the guard's other tokens and reads gone and
-    every later range moved."""
-    guard = {
-        item["role"]: item
-        for item in data["ranges"]
-        if item["role"].startswith("aggregate_guard")
-    }
-    opened, high, closed = (
-        guard["aggregate_guard_" + name] for name in ("open", "high", "close")
-    )
-    start, cut, end = opened["start"], high["start"], closed["end"]
+    """``data`` with its one Int total cut down to a bare SUM(x), the DIV that
+    fails for a total outside signed 64 bits gone and every later range moved."""
+    (closed,) = (r for r in data["ranges"] if r["role"] == "aggregate_guard_close")
+    end = closed["end"]
     raw = data["sql"].encode("utf-8")
-    data["sql"] = (
-        raw[:start] + b"SUM(" + raw[opened["end"] : cut] + b")" + raw[end:]
-    ).decode("utf-8")
-    inner = len(b"SUM(") - (opened["end"] - start)
-    later = inner + len(b")") + cut - end
-    kept = []
+    data["sql"] = (raw[: closed["start"] + 1] + raw[end:]).decode("utf-8")
+    closed.update(role="aggregate_close")
     for item in data["ranges"]:
-        if item is opened:
-            item.update(role="aggregate_open", end=start + len(b"SUM("))
-        elif item is closed:
-            item.update(role="aggregate_close", start=cut + inner, end=cut + inner + 1)
-        elif cut <= item["start"] and item["end"] <= end:
-            continue
-        elif opened["end"] <= item["start"] and item["end"] <= cut:
-            item.update(start=item["start"] + inner, end=item["end"] + inner)
-        else:
-            for name in ("start", "end"):
-                item[name] += later if item[name] >= end else 0
-        kept.append(item)
-    data["ranges"] = kept
+        for name in ("start", "end"):
+            item[name] -= len(b" DIV 1") if item[name] >= end else 0
     return data
 
 
 @pytest.mark.parametrize("precision, scale", [(1, 1), (16, 0), (17, 2), (43, 30)])
-def test_mysql_decimal_sum_keeps_native_precision_and_scale(tmp_path, precision, scale):
+def test_mysql_decimal_sum_publishes_its_cast_precision_and_scale(
+    tmp_path, precision, scale
+):
     source, contract = probe.mysql_decimal_sum(precision, scale)
     _, data = probe.compile_case(tmp_path, source, probe.encoded(contract))
     assert public(data)["status"] == "VERIFIED"
     result = document(data)
-    assert "SUM(" in result["sql"] and "CAST(" not in result["sql"]
+    digits = min(precision + 19, max(38, precision))
+    end = " ERROR ON ERROR)" if precision > 19 else ")"
+    assert f" DECIMAL({digits},{scale}){end}" in result["sql"]
     assert column(result, "total")["representation"] == {
-        "storage": dict(kind="my_decimal", precision=precision + 22, scale=scale),
-        "nullable": True,
-        "domain": dict(kind="decimal", precision=precision + 22, scale=scale),
+        "storage": dict(kind="my_decimal", precision=digits, scale=scale),
+        "nullable": False,
+        "domain": dict(kind="decimal", precision=digits, scale=scale),
     }
     result["columns"][0]["representation"]["storage"]["precision"] -= 1
     with pytest.raises(ValueError):
@@ -496,13 +709,15 @@ def test_mysql_decimal_sum_takes_a_header_that_nothing_reads(tmp_path, header):
         "grouped",
         "filtered",
         "mixed",
-        "avg",
         "44",
         "46",
         "47",
     ],
 )
-def test_mysql_decimal_sum_requires_a_bounded_global_input(tmp_path, case):
+def test_mysql_decimal_sum_needs_no_key_and_no_global_query(tmp_path, case):
+    """The number of rows is below 2**63 and a total has 65 digits, so an
+    argument of at most 46 digits needs no other proof; an average keeps its
+    refusal."""
     precision = int(case) if case.isdigit() else 12
     source, contract = probe.mysql_decimal_sum(precision, 2, nullable=False)
     if case == "no_key":
@@ -520,172 +735,103 @@ def test_mysql_decimal_sum_requires_a_bounded_global_input(tmp_path, case):
         source = source.replace("from rows", "from rows\n    where id > 0")
     elif case == "mixed":
         source = source.replace("sum(money)", "sum(money), n = count()")
-    elif case == "avg":
-        source = source.replace("sum(money)", "avg(money)")
     _, data = probe.compile_case(tmp_path, source, probe.encoded(contract))
-    assert public(data)["status"] == "BLOCKED"
-    blockers = document(data)["blockers"]
-    assert [(b["code"], b["subject"]["detail"]) for b in blockers] == [
-        ("PIE-B1004", "decimal_aggregate_range_proof_missing")
-    ]
-    # The single file that the hint names emits the source within the digits it names.
-    assert (
-        f"; otherwise, {probe.SINGLE_FILE}. A MySQL single file takes a `sum` or a grouped"
-        " `avg` of values of at most 46 digits, and another `avg` of at most 61."
-    ) in blockers[0]["suggestion"]
-    assert probe.file_emits(source, "mysql") == (precision <= 46)
+    refused = "decimal_sum_limit_exceeded" if case == "47" else None
+    assert public(data)["status"] == ("BLOCKED" if refused else "VERIFIED")
+    blockers = document(data).get("blockers", [])
+    assert [(b["code"], b["subject"]["detail"]) for b in blockers] == (
+        [("PIE-B1004", refused)] if refused else []
+    )
 
 
-def test_a_postgres_decimal_total_without_a_proof_emits_by_each_named_way(tmp_path):
-    """A computed argument as a column of an earlier query of precision 46 at most, or the
-    single file."""
-    body = "query result:\n    from {}\n    group by key\n    select key, total = {}\n"
-    staged = "table priced:\n    from agg\n    select key, both = amount * amount\n"
-
-    def emitted(name, text, precision):
-        item = probe.aggregate_fixture("postgres", "X_aggregate_grouped", "hidden")
-        contract = json.loads(item["contract"])
-        for field in contract["sources"][0]["fields"]:
-            if field["name"] == "amount":
-                for part in ("storage", "domain"):
-                    field["representation"][part]["precision"] = precision
-        source = probe.AGGREGATE_HEADER.format(target="postgres") + text
-        source = source.replace("Decimal(9, 2)", f"Decimal({precision}, 2)")
-        _, data = probe.compile_case(tmp_path / name, source, probe.encoded(contract))
-        return source, public(data)
-
-    for name, text, precision in (
-        ("sum", body.format("agg", "sum(amount * amount)"), 23),
-        ("avg", body.format("agg", "avg(amount)"), 23),
-        ("wide", body.format("agg", "sum(amount)"), 47),
+@pytest.mark.parametrize("target", TARGETS)
+def test_a_decimal_average_takes_each_argument_that_a_sum_takes(tmp_path, target):
+    """A computed value over a group, and over a JOIN whose rows a key does not repeat."""
+    joined = "    let a = agg\n    inner join a on a.rid == agg.rid\n"
+    for name, rows, value, mean, total in (
+        ("group", "", "amount * (1 - amount)", (27, 12), (38, 4)),
+        ("join", joined, "agg.amount * a.amount", (26, 12), (37, 4)),
     ):
-        source, outcome = emitted(name, text, precision)
-        (blocker,) = outcome["blockers"]
-        assert blocker["subject"]["detail"] == "decimal_aggregate_range_proof_missing"
-        assert (
-            "Select a computed argument as a column of an earlier query (a `let` block for a"
-            " header parameter) and sum that column where its precision is at most 46; otherwise,"
-            f" {probe.SINGLE_FILE}."
-        ) in blocker["suggestion"]
-        assert probe.file_emits(source, "postgres"), name
-    # A computed Decimal has at most 38 digits, whatever its operands declare.
-    _, outcome = emitted("staged", staged + body.format("priced", "sum(both)"), 24)
-    assert outcome["status"] == "VERIFIED", outcome["blockers"]
-
-
-@pytest.mark.parametrize("parameter", (False, True), ids=("tables", "let blocks"))
-def test_a_mysql_int_total_without_a_proof_emits_by_each_named_way(tmp_path, parameter):
-    """Over an earlier query, the sum that MySQL checks at run time and a conditional sum in
-    three queries; no single file emits a conditional sum on MySQL."""
-
-    def emitted(name, *queries, first=""):
-        *before, last = queries
-        if parameter:
-            before = [
-                f"    let {helper}:\n" + body.replace("    ", "        ")
-                for helper, body in before
-            ]
-            text = f"query result(low: Int):\n{''.join(before)}{last}"
-        else:
-            before = [f"table {helper}:\n{body}" for helper, body in before]
-            text = f"{''.join(before)}query result:\n{last}"
-        policy = "bind_safe_literals" if parameter else "preserve_literals"
-        return document(
-            emit_source(tmp_path / name, "mysql", first + text, policy=policy)
+        body = (
+            f"query result:\n    from agg\n{rows}    group by agg.key\n"
+            f"    select key = agg.key, mean = avg({value}), total = sum({value})\n"
         )
-
-    where = "    where rid > low\n" if parameter else ""
-    refused = emitted(
-        "refused",
-        ("picked", f"    from agg\n{where}    select key, value, flag\n"),
-        "    from picked\n    group by key\n    select:\n        key\n"
-        "        total = sum(value)\n        paid = sum(x.value for x in group if x.flag)\n",
-    )
-    assert [b["subject"]["detail"] for b in refused["blockers"]] == [
-        "sum_range_proof_missing"
-    ] * 2
-    hint = (
-        "The compiler cannot prove that this Int total fits a signed 64-bit result. Write"
-        " `sum(qty)` as `sum(qty * 1)`, which MySQL checks at run time, and `sum(x.qty for x in"
-        " group if test)` in three queries (`let` blocks for a header parameter): select `v ="
-        " qty if test else None`, then `total = sum(v * 1)`, then `coalesce(total, 0)`. The test"
-        " may read a header parameter; a summed value such as `qty + low` may not. Do not invent"
-        " a range in the contract. On MySQL, the project sum(Int) forms that emit are listed in"
-        " docs/language.md#mysql-project-sumint-forms."
-    )
-    assert {b["suggestion"] for b in refused["blockers"]} == {hint}
-    ways = {"agg": ""}
-    if parameter:
-        # No `let` block stands beside `any(...)`, which then goes into an earlier query.
-        seen = "any(o.rid == agg.rid for o in s)"
-        beside = emitted(
-            "beside any",
-            f"    from agg\n    let s = agg\n    where rid > low and {seen}\n"
-            "    group by key\n"
-            "    select key, paid = sum(x.value for x in group if x.flag)\n",
-        )
-        assert [b["suggestion"] for b in beside["blockers"]] == [
-            hint + probe.BESIDE_BLOCKS
+        result = document(emit_source(tmp_path / name, target, body))
+        assert result["status"] == "VERIFIED", result["blockers"]
+        assert [c["logical_type"].get("parameters") for c in result["columns"][1:]] == [
+            {"precision": precision, "scale": scale}
+            for precision, scale in (mean, total)
         ]
-        ways["seen"] = (
-            f"table seen:\n    from agg\n    let s = agg\n    where {seen}\n"
-            "    select rid, key, value, flag\n"
+
+
+@pytest.mark.parametrize("smallint", (False, True), ids=("int", "smallint"))
+@pytest.mark.parametrize(
+    "lines",
+    (
+        ("where k > 3", "select:", "    s = sum(c)"),
+        ("group by k", "select:", "    k", "    n = count(c)", "    s = sum(c)"),
+        (
+            "group by k",
+            "select:",
+            "    k",
+            "    s = sum(c)",
+            "having s > 3",
+            "order by k",
+            "limit 2",
+        ),
+    ),
+    ids=("global", "group", "having"),
+)
+def test_mysql_sums_a_small_int_in_any_query_shape(tmp_path, lines, smallint):
+    _, outcome = emission_worlds.numeric_world(
+        tmp_path, "mysql", _query("rows", *lines), smallint=smallint
+    )
+    result = public(outcome)
+    assert result["status"] == "VERIFIED"
+    assert re.search(r"\) DIV 1(?:, 0\))? AS ", result["sql"])
+
+
+def test_mysql_sums_an_int_in_any_query_shape(tmp_path):
+    """The total of an earlier query that only an `any(...)` reads: 0.2.3's list had none."""
+    item = probe.aggregate_fixture("mysql", "V_aggregate_blocked", "sum_hidden_right")
+    _, data = probe.compile_case(tmp_path, item["source"], item["contract"].encode())
+    result = public(data)
+    assert result["status"] == "VERIFIED"
+    assert result["sql"].count(") DIV 1, 0) AS ") == 1
+
+
+def test_mysql_sums_a_column_that_a_parameter_reached(tmp_path):
+    """A total and a conditional total over columns that a `?` computes."""
+    result = document(
+        emit_source(
+            tmp_path,
+            "mysql",
+            "query result(low: Int):\n    let part:\n        from agg\n        select:\n"
+            "            key\n            value\n            moved = value + low\n"
+            "            high = value > low\n    from part\n    group by key\n    select:\n"
+            "        key\n        total = sum(moved)\n"
+            "        paid = sum(x.value for x in group if x.high)\n",
+            policy="bind_safe_literals",
         )
-    test = "flag and rid > low" if parameter else "flag"
-    for source, first in ways.items():
-        way = emitted(
-            f"way from {source}",
-            (
-                "picked",
-                f"    from {source}\n{where}"
-                f"    select key, value, v = value if {test} else None\n",
-            ),
-            (
-                "totals",
-                "    from picked\n    group by key\n"
-                "    select key, total = sum(value * 1), paid = sum(v * 1)\n",
-            ),
-            "    from totals\n    select key, total, paid = coalesce(paid, 0)\n",
-            first=first,
-        )
-        assert way["status"] == "VERIFIED", (source, way["blockers"])
+    )
+    assert result["status"] == "VERIFIED", result["blockers"]
+    assert result["sql"].count("?") == 2
 
 
 @pytest.mark.parametrize("form", ("I1", "N2"))
 def test_the_public_decoder_refuses_an_unguarded_mysql_sum(tmp_path, form):
     """S02, MC G1: the public decoder takes a MySQL Int SUM only as S02's
-    guarded one. A form's public document with its guard cut down to a
-    bare SUM(x) and its ranges moved, which no emitter writes and which
-    returns MySQL's DECIMAL, is refused for that alone."""
+    `SUM(x) DIV 1`. A form's public document with a bare SUM(x) in its place
+    and its ranges moved, which no emitter writes and which returns MySQL's
+    DECIMAL, is refused for that alone."""
     _, outcome = emission_worlds.numeric_world(
         tmp_path, "mysql", emission_worlds.G1_FORMS[form]
     )
     assert public(outcome)["status"] == "VERIFIED"
     forged = _unguarded_sum(document(outcome))
-    assert "CASE" not in forged["sql"] and "SUM(" in forged["sql"]
+    assert " DIV 1" not in forged["sql"] and "SUM(" in forged["sql"]
     with pytest.raises(ValueError, match="^unguarded MySQL SUM$"):
         emission_public.decode_public(probe.encoded(forged))
-
-
-def test_the_public_decoder_refuses_a_guarded_mysql_sum_of_a_smallint(tmp_path):
-    """MC G1: the public decoder takes S02's guarded SUM over a BIGINT or INT
-    field only. I1's public document with its nullable INT field `c`
-    retexted as a SMALLINT, its declared range with it, which no emitter
-    writes, is refused for that alone."""
-    _, outcome = emission_worlds.numeric_world(
-        tmp_path, "mysql", emission_worlds.G1_FORMS["I1"]
-    )
-    published = outcome
-    assert emission_public.decode_public(published)["status"] == "VERIFIED"
-    field = b'"max":"2147483647","min":"-2147483648"},"nullable":true,"storage":'
-    assert published.count(field + b'{"kind":"my_int"}') == 1
-    forged = published.replace(
-        field + b'{"kind":"my_int"}',
-        field.replace(b"2147483647", b"32767").replace(b"2147483648", b"32768")
-        + b'{"kind":"my_smallint"}',
-    )
-    with pytest.raises(ValueError, match="^guarded SUM argument$"):
-        emission_public.decode_public(forged)
 
 
 # MC G2 (Aggregates and grouping): the public nullability of each form's
@@ -707,36 +853,26 @@ def test_the_public_decoder_refuses_a_guarded_mysql_sum_of_a_smallint(tmp_path):
 
 
 # Phase77 S03: MySQL conditional, JOIN and two-level sums in their forms.
-def _s03_blockers(outcome):
-    return [
-        (
-            blocker["code"],
-            blocker["subject"]["detail"],
-            blocker["location"]["line"],
-            blocker["location"]["column"],
-        )
-        for blocker in json.loads(outcome)["blockers"]
-    ]
-
-
 @pytest.mark.parametrize("policy", ("preserve_literals", "bind_safe_literals"))
-@pytest.mark.parametrize("shape", sorted(emission_worlds.S03_REFUSALS))
-def test_mysql_sums_outside_the_s03_forms_keep_main_refusal(tmp_path, shape, policy):
-    """D77.24: every MySQL statement that is not, names aside, one of the
-    nine paired forms, nor in the cells that MC G6 (G6_S03_CELLS) and MC G7
-    (G7_CELLS) open, nor one of MC s03n's forms and spellings, keeps main's
-    blockers, object for object, under both policies (rule two, D77.37): a
-    test outside G7's atoms. A form beside a composed aggregate reports each
-    sum's own refusal, since MySQL opened compositions (D77.29 R09).
-    PostgreSQL emits each as main does."""
-    body = emission_worlds.S03_REFUSALS[shape]
-    _, outcome = emission_worlds.s03_world(tmp_path / "mysql", "mysql", body, policy)
-    assert document(outcome)["status"] == "BLOCKED"
-    assert _s03_blockers(outcome) == emission_worlds.S03_REFUSAL_BLOCKERS[shape]
-    _, postgres = emission_worlds.s03_world(
-        tmp_path / "postgres", "postgres", body, policy
-    )
-    assert document(postgres)["status"] == "VERIFIED"
+@pytest.mark.parametrize("shape", sorted(emission_worlds.S03_OTHER_TESTS))
+def test_a_mysql_conditional_sum_takes_any_test_of_fields(tmp_path, shape, policy):
+    """The check of the total needs no list of tests, and a literal of one stays in the SQL."""
+    body = emission_worlds.S03_OTHER_TESTS[shape]
+    _, outcome = emission_worlds.s03_world(tmp_path, "mysql", body, policy)
+    data = public(outcome)
+    assert data["status"] == "VERIFIED", data
+    assert data["sql"].count("COALESCE(SUM(CASE WHEN ") == body.count("sum(")
+    assert "?" not in data["sql"]
+
+
+@pytest.mark.parametrize("target", ("mysql", "postgres"))
+def test_a_conditional_sum_stands_beside_a_computed_aggregate(tmp_path, target):
+    body = emission_worlds.C1_BESIDE_COMPOSED
+    data = public(emission_worlds.s03_world(tmp_path, target, body)[1])
+    assert data["status"] == "VERIFIED", data
+    # MySQL checks both totals.
+    checks = data["sql"].count(") DIV 1")
+    assert checks == (2 if target == "mysql" else 0)
 
 
 @pytest.mark.parametrize("spelling", sorted(emission_worlds.S03_SPELLINGS))
@@ -748,7 +884,7 @@ def test_mysql_s03_forms_are_paired_names_aliases_and_item_order_aside(
     every reader accepts them."""
     form, body = emission_worlds.S03_SPELLINGS[spelling]
     _, outcome = emission_worlds.s03_world(tmp_path, "mysql", body)
-    assert "CASE WHEN SUM(" in public(outcome)["sql"]
+    assert ") DIV 1" in public(outcome)["sql"]
 
 
 @pytest.mark.parametrize("form", sorted(emission_worlds.S03_FORMS))
@@ -768,31 +904,7 @@ def test_mysql_s03_forms_are_paired_under_other_names(tmp_path, form):
 
 
 # MC s03n: S03's neighbours that MC G7 and G8 hand on (the s03n list's Law C
-# and Law T). The result columns each form declares non-null on both
-# targets: the INT key and, in Law C's forms, the conditional sum (the
-# list's non_null).
-_S03N_LAW_C = (
-    "ctl_c_order_by",
-    "r3_order_by",
-    "ctl_c_upstream",
-    "r7_upstream",
-    "c1_having",
-)
-_S03N_NON_NULL = {
-    **{form: {"customer", "paid"} for form in _S03N_LAW_C},
-    **{
-        form: {"customer"}
-        for form in (
-            "ctl_t_second_where",
-            "t1_upstream_subset",
-            "t1_wider_orders",
-            "t2_upstream_subset",
-            "t2_extra_upstream_count",
-        )
-    },
-    "ctl_t_third_level": set(),
-    "t1_third_level": set(),
-}
+# and Law T).
 
 
 @pytest.mark.parametrize("policy", ("preserve_literals", "bind_safe_literals"))
@@ -813,7 +925,7 @@ def test_mysql_s03n_forms_emit_the_guarded_sum(tmp_path, form, target, policy):
     pairwise distinct per target, every reader accepts each (on PostgreSQL
     under preserve_literals, as the G6 to G8 form tests), the INT key's
     column is my_int (pg_int4) and every sum's my_signed_int (pg_int8), and
-    only the key and Law C's sum are non-null (the list's Interface)."""
+    no column is ever None: a sum over no rows is 0 since 0.2.9."""
     bound = form in emission_worlds.S03N_BOUND_SQL and policy == "bind_safe_literals"
     if bound and target == "mysql":
         pytest.skip("the list's control: rule two pins its refusal")
@@ -828,9 +940,8 @@ def test_mysql_s03n_forms_emit_the_guarded_sum(tmp_path, form, target, policy):
         else emission_worlds.S03N_FORM_SQL[form, target]
     )
     document = json.loads(outcome)
-    assert {
-        column["label"] for column in document["columns"] if not column["nullable"]
-    } == _S03N_NON_NULL[form]
+    # The INT key, the sums and the counts.
+    assert not any(column["nullable"] for column in document["columns"])
     key, total = (
         ("my_int", "my_signed_int") if target == "mysql" else ("pg_int4", "pg_int8")
     )
@@ -867,7 +978,7 @@ def test_mysql_counts_and_narrow_window_results(tmp_path, variant):
         ]
         assert all(c["nullable"] is False for c in result["columns"])
     else:
-        assert "CAST(MIN(" in sql and "CAST(MAX(" in sql
+        assert "CAST(MIN(" in sql and "CAST(LAST_VALUE(" in sql
         assert sql.count(" AS SIGNED)") == 2
         assert column(result, "id")["representation"]["storage"] == {"kind": "my_int"}
         for label in ("least_qty", "last_id"):
@@ -971,7 +1082,7 @@ def test_a_float_sum_and_avg_fail_instead_of_being_wrong(tmp_path, target, body)
     for label in ("total", "mean"):
         assert column(result, label)["representation"] == {
             "storage": {"kind": "pg_float8" if target == "postgres" else "my_double"},
-            "nullable": True,
+            "nullable": label == "mean",
             "domain": {"kind": "finite_float", "format": "binary64"},
         }
     evidence = [
@@ -1098,27 +1209,110 @@ def test_numeric_window_extrema_and_counts_preserve_the_field(tmp_path, target):
     }
 
 
+@pytest.mark.parametrize("target", TARGETS)
+def test_the_public_decoder_reads_a_window_aggregate_of_an_int(tmp_path, target):
+    postgres = target == "postgres"
+    body = (
+        """query result:
+    from agg
+    select:
+        mean = avg(rid) window(partition by label)
+        moving = avg(rid) window(order by rid rows between 2 preceding and current row)
+        lo = min(rid) window(order by rid)
+        hi = max(rid) window(partition by label order by rid rows 1 preceding)
+"""
+        + "        total = sum(rid) window(order by rid)\n" * postgres
+    )
+    result = public(emit_source(tmp_path, target, body))
+    assert result["status"] == "VERIFIED", result
+    storage = {"kind": "pg_float8" if postgres else "my_double"}
+    for name in ("mean", "moving"):
+        assert column(result, name)["representation"]["storage"] == storage
+        assert column(result, name)["nullable"] is True
+    cast, other = (
+        ("pg_catalog.float8", "pg_catalog.float4")
+        if postgres
+        else (" AS DOUBLE)", " AS SIGNED)")
+    )
+    assert result["sql"].count(cast) == 2
+    result["sql"] = result["sql"].replace(cast, other, 1)
+    with pytest.raises(ValueError, match="AVG input cast"):
+        public(probe.encoded(result))
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+@pytest.mark.parametrize(
+    "call", ("lag(rid)", "lead(rid, 1, 0)", "first_value(rid)", "nth_value(rid, 2)")
+)
+def test_the_public_decoder_refuses_a_cast_that_only_an_aggregate_has(
+    tmp_path, target, call
+):
+    body = f"""query result:
+    from agg
+    select:
+        rid
+        near = {call} window(order by rid)
+"""
+    result = public(emit_source(tmp_path, target, body))
+    assert result["status"] == "VERIFIED", result
+    ranges = result["ranges"]
+    at = [item["role"] for item in ranges].index("window_argument_scope")
+    column = next(r for r in ranges if r["role"] == "window_argument_column")
+    token = next(r for r in ranges if r["role"] == "window_argument_qualifier")
+    cast = " AS pg_catalog.int2)" if target == "postgres" else " AS CHAR(1))"
+    start, end = ranges[at]["start"], column["end"]
+    sql = result["sql"].encode()
+    sql = sql[:start] + b"CAST(" + sql[start:end] + cast.encode() + sql[end:]
+    moved = [
+        item
+        | {
+            "start": item["start"]
+            + 5 * (item["start"] >= start)
+            + len(cast) * (item["start"] >= end),
+            "end": item["end"]
+            + 5 * (item["end"] > start)
+            + len(cast) * (item["end"] > end),
+        }
+        for item in ranges
+    ]
+    opened = token | {
+        "role": "window_argument_cast_open",
+        "start": start,
+        "end": start + 5,
+    }
+    closed = token | {
+        "role": "window_argument_cast_close",
+        "start": end + 5,
+        "end": end + 5 + len(cast),
+    }
+    moved.insert(ranges.index(column) + 1, closed)
+    moved.insert(at, opened)
+    tampered = result | {"sql": sql.decode(), "ranges": moved}
+    with pytest.raises(ValueError, match="only an aggregate casts its window argument"):
+        public(probe.encoded(tampered))
+
+
 def test_mysql_reads_the_argument_of_an_ordered_extremum_through_coalesce(tmp_path):
     """MySQL takes MIN and MAX of their window's own ORDER BY key from the edge of a
-    ROWS frame, NULL included. The replay wants COALESCE exactly where the window has
-    an order key, its own or inherited, and a ROWS frame, and refuses another function
-    in its place."""
+    ROWS frame, NULL included, and one value for both from the current row. The replay
+    wants COALESCE exactly where that can be wrong, for a value that is never None from
+    the current row alone, and refuses another function in its place."""
     body = """query result:
     from agg
     let whole = window(partition by label)
-    let ordered = window whole(order by amount desc)
+    let ordered = window whole(order by amount desc, rid)
     select:
-        least = min(amount) window(order by amount rows unbounded preceding)
+        least = min(amount) window(order by amount, rid rows between 2 preceding and 1 preceding)
         most = max(ratio) window ordered
         framed = min(ratio) window ordered(rows current row)
         keyless = max(amount) window whole
-        present = count(amount) window ordered
+        present = count(amount) window whole
 """
     result = public(emit_source(tmp_path / "mysql", "mysql", body))
     assert result["status"] == "VERIFIED", result
     calls = re.findall(r"(\w+\(\w*\(?)`s0`", result["sql"].partition(" FROM ")[0])
     assert calls == [
-        "MIN(COALESCE(",
+        "FIRST_VALUE(",
         "MAX(",
         "MIN(COALESCE(",
         "MAX(",
@@ -1157,6 +1351,8 @@ def test_mysql_reads_the_argument_of_an_ordered_extremum_through_coalesce(tmp_pa
         ("amount not in (1, 2) and amount != 3", False),
         ("not (amount == 5) and amount is not None", False),
         ("not (amount not in (1, 2)) and amount < 2", True),
+        # Two tests, of which one reads the column in a CAST.
+        ("9007199254740993 <= value <= Float(9007199254740999)", True),
         pytest.param(
             " and ".join(f"value != {k}" for k in range(32)), True, id="a long chain"
         ),
@@ -1178,7 +1374,7 @@ def test_mysql_reads_a_group_from_the_rows_where_an_index_can_lose_it(
     group = "    group by key\n    select:\n        key\n"
     group += "        value = max(value)\n        amount = min(amount)\n        ratio = max(ratio)\n"
     counts = "        n = count_distinct(key)\n        m = count_distinct(key, value)\n"
-    distinct = "    select distinct value, key\n    order by key\n    limit 5\n"
+    distinct = "    select distinct value, key\n    order by key, value\n    limit 5\n"
     coalesce = "aggregate_argument_coalesce_open"
     for name, body, role, form, count in (
         ("extremes", group, coalesce, r"M(?:AX|IN)\(COALESCE\(`\w+`\)\)", 3),
@@ -1193,7 +1389,7 @@ def test_mysql_reads_a_group_from_the_rows_where_an_index_can_lose_it(
             "distinct",
             distinct,
             "distinct_having",
-            r"GROUP BY `\w+`, `\w+` HAVING COUNT\(\*\) > 0 ORDER BY `\w+` ASC LIMIT 5",
+            r"GROUP BY `\w+`, `\w+` HAVING COUNT\(\*\) > 0 ORDER BY .+ LIMIT 5",
             1,
         ),
     ):
@@ -1208,6 +1404,178 @@ def test_mysql_reads_a_group_from_the_rows_where_an_index_can_lose_it(
         postgres = emit_source(tmp_path / f"postgres-{name}", "postgres", kept + body)
         roles = [item["role"] for item in public(postgres)["ranges"]]
         assert not {role, "distinct_group_by"} & set(roles)
+
+
+@pytest.mark.parametrize(
+    ("condition", "rounded", "policy"),
+    [
+        ("value <= 4.5", True, "preserve_literals"),
+        ("value <= 4.5", True, "bind_safe_literals"),
+        ("4.5 < value and key == 1", True, "preserve_literals"),
+        ("not (value < 4.4) and flag", True, "preserve_literals"),
+        ("value <= 4.5000000000000000001 <= Float(9)", True, "preserve_literals"),
+        ("Float(0) <= 0.4999999999999999999 <= value", True, "preserve_literals"),
+        # MySQL works a relation that reads no row of this one out first.
+        ("value <= scalar one.v", True, "preserve_literals"),
+        ("value > coalesce(scalar mean.v, 3.5)", True, "bind_safe_literals"),
+        ("value <= (4.5 if exists one else 0.5)", True, "preserve_literals"),
+        ("value <= scalar one.whole", False, "preserve_literals"),
+        (
+            "value <= (4.5 if any(o.rid == agg.rid for o in agg) else 0.5)",
+            False,
+            "preserve_literals",
+        ),
+        # MySQL knows a column that a condition makes equal to a constant.
+        ("key == 1 and value <= key + 3.5", True, "preserve_literals"),
+        ("amount in (4.5) and value <= amount", True, "bind_safe_literals"),
+        ("key > 1 and value <= key + 3.5", False, "preserve_literals"),
+        # A column of a row that the test reads is none of this SELECT.
+        ("any(o.value <= 4.5 for o in agg)", False, "preserve_literals"),
+        (
+            "any(o.value <= 4.5 and o.rid == agg.rid for o in agg)",
+            False,
+            "bind_safe_literals",
+        ),
+        ("ratio <= scalar one.v", False, "preserve_literals"),
+        ("value <= 4", False, "preserve_literals"),
+        ("value <= 4", False, "bind_safe_literals"),
+        ("value <= 9223372036854775807", False, "preserve_literals"),
+        ("amount <= 0.045", False, "preserve_literals"),
+        ("ratio <= 4.5", False, "preserve_literals"),
+        ('label < "b"', False, "preserve_literals"),
+    ],
+)
+def test_mysql_reads_an_extreme_without_groups_from_the_rows_where_it_rounds_a_key(
+    tmp_path, condition, rounded, policy
+):
+    """MySQL looks a MIN or MAX without GROUP BY up in an index and tests no condition on the row
+    that it finds, so `MAX(value)` where `value <= 4.5` was 5. It does so beside other aggregates
+    and over an outer or a cross JOIN too, and in each relation that it merges."""
+    kept = (
+        "table one:\n    from agg\n    where rid == 1\n    select v = amount, whole = value\n"
+        "table mean:\n    from agg\n    select v = avg(amount)\n"
+        "table kept:\n    from agg\n    where {}\n    select:\n"
+        "        rid\n        value\n        amount\nquery result:\n    from kept\n{}"
+        "    select:\n        low = min(kept.value)\n        high = max(kept.amount)\n"
+    )
+    counts = "        total = sum(kept.rid)\n        n = count_distinct(kept.rid)\n"
+    joined = "    left join agg on agg.rid == kept.rid\n"
+    for name, join, more in (
+        ("alone", "", counts),
+        ("left", joined, counts),
+        ("cross", "    cross join agg\n", ""),
+    ):
+        body = kept.format(condition, join) + more
+        result = public(emit_source(tmp_path / name, "mysql", body, policy=policy))
+        assert result["status"] == "VERIFIED", result
+        sql = re.sub(r"`\w+`\.", "", result["sql"])
+        assert len(re.findall(r"M(?:AX|IN)\(COALESCE\(`\w+`\)\)", sql)) == 2 * rounded
+        assert len(re.findall(r"M(?:AX|IN)\(`\w+`\)", sql)) == 2 * (not rounded)
+        assert "COUNT(DISTINCT COALESCE(" not in sql
+    postgres = emit_source(tmp_path / "postgres", "postgres", body, policy=policy)
+    assert not re.search(r"M(?:AX|IN)\(COALESCE", public(postgres)["sql"])
+
+
+@pytest.mark.parametrize(
+    ("join", "condition", "rounded"),
+    [
+        ("inner join one on agg.value <= abs(one.v)", "agg.rid > 0", True),
+        ("inner join one on one.v + 0.1 > agg.value", "agg.rid > 0", True),
+        ("inner join one on agg.value <= one.whole", "agg.rid > 0", False),
+        ("inner join one on agg.value <= abs(one.amount)", "agg.rid > 0", False),
+        ("inner join one on agg.value <= abs(one.amount)", "one.amount == 4.5", True),
+    ],
+)
+def test_mysql_reads_an_extreme_from_the_rows_beside_a_constant_of_another_relation(
+    tmp_path, join, condition, rounded
+):
+    """MySQL merges the relation, whose column it then knows as the constant."""
+    body = (
+        "table one:\n    from agg\n    where rid == 1\n    select v = 4.5, whole = 4, amount\n"
+        f"query result:\n    from agg\n    {join}\n    where {condition}\n"
+        "    select high = max(agg.value)\n"
+    )
+    result = public(emit_source(tmp_path, "mysql", body))
+    assert result["status"] == "VERIFIED", result
+    assert ("MAX(COALESCE(" in result["sql"]) == rounded
+
+
+@pytest.mark.parametrize(
+    ("rest", "written"),
+    [
+        pytest.param(
+            "    select distinct value, rid\n    order by rid desc, value\n",
+            "SELECT #c0 AS value, #c1 AS rid FROM p# AS t# GROUP BY #c1, #c0"
+            " ORDER BY #c1 DESC, #c0 IS NULL, #c0 ASC",
+            id="rows with a key, as groups",
+        ),
+        pytest.param(
+            "    select distinct value, key\n    order by key desc, value\n",
+            "SELECT z.c0 AS value, z.c1 AS key FROM (SELECT DISTINCT #c0 AS c0, #c1 AS c1"
+            " FROM p# AS t# ORDER BY #c1 DESC, #c0 IS NULL, #c0 ASC) AS z"
+            " ORDER BY z.c1 DESC, z.c0 IS NULL, z.c0 ASC",
+            id="outside the table",
+        ),
+        pytest.param(
+            "    let other = agg\n    inner join other on other.key == agg.rid\n"
+            "    select distinct:\n        one = agg.rid\n        name = agg.label\n"
+            "    order by one\n",
+            "SELECT z.c0 AS one, z.c1 AS name FROM (SELECT DISTINCT #c0 AS c0, #c1 AS c1"
+            " FROM p# AS t# ORDER BY #c0 ASC) AS z ORDER BY z.c0 ASC",
+            id="a key beside many rows",
+        ),
+        pytest.param(
+            "    select distinct value, key\n    order by key desc, value\n    limit 5\n",
+            "SELECT z.c0 AS value, z.c1 AS key FROM (SELECT DISTINCT #c0 AS c0, #c1 AS c1"
+            " FROM p# AS t# ORDER BY #c1 DESC, #c0 IS NULL, #c0 ASC LIMIT 5) AS z"
+            " ORDER BY z.c1 DESC, z.c0 IS NULL, z.c0 ASC",
+            id="outside the table with the limit",
+        ),
+        pytest.param(
+            "    select distinct:\n        first = value\n        First = key\n"
+            "    order by First, first desc\n    limit 5\n",
+            "SELECT z.c0 AS first, z.c1 AS First FROM (SELECT DISTINCT #c0 AS c0, #c1 AS c1"
+            " FROM p# AS t# ORDER BY #c1 IS NULL, #c1 ASC, #c0 DESC LIMIT 5) AS z"
+            " ORDER BY z.c1 IS NULL, z.c1 ASC, z.c0 DESC",
+            id="names that differ in case",
+        ),
+        pytest.param(
+            "    select distinct value\n",
+            "SELECT DISTINCT #c0 AS value FROM p# AS t#",
+            id="no order",
+        ),
+        pytest.param(
+            "    select rid, key\n    order by key, rid\n    limit 5\n",
+            "SELECT #c0 AS rid, #c1 AS key FROM p# AS t#"
+            " ORDER BY #c2 IS NULL, #c2 ASC, #c3 ASC LIMIT 5",
+            id="no distinct",
+        ),
+    ],
+)
+def test_mysql_sorts_distinct_rows_after_it_has_them(tmp_path, rest, written):
+    """MySQL can read DISTINCT rows in the order of an index and drop the equal ones in a
+    temporary table, whose own order it returns once that table is on disk. The last SELECT
+    sorts them after, outside a derived table: MySQL then still skips the rows that a DISTINCT
+    does not need, of the other table of a JOIN or between the keys of an index. Rows with a
+    key are its groups, which need no table. A relation that another one reads stays as it is."""
+
+    def shape(sql):
+        sql = sql.replace("`__pietto_order`", "z").replace("`", "")
+        return re.sub(r"t\d\.", "#", re.sub(r"\b([pt])\d\b(?!\.)", r"\1#", sql))
+
+    query = "query result:\n    from agg\n" + rest
+    result = public(emit_source(tmp_path / "mysql", "mysql", query))
+    assert result["status"] == "VERIFIED", result
+    sql = re.sub(r"/\*.*?\*/ ", "", result["sql"])
+    assert shape(sql).endswith(written)
+    relation = query.replace("query result", "table below")
+    reader = "query result:\n    from below\n    select n = count()\n"
+    result = public(emit_source(tmp_path / "below", "mysql", relation + reader))
+    assert "__pietto_order" not in result["sql"]
+    assert "GROUP BY" not in result["sql"]
+    result = public(emit_source(tmp_path / "postgres", "postgres", query))
+    assert "__pietto_order" not in result["sql"]
+    assert "GROUP BY" not in result["sql"]
 
 
 @pytest.mark.parametrize("target", TARGETS)
@@ -1262,32 +1630,53 @@ def test_mysql_counts_a_double_as_it_is(tmp_path):
     assert "0e0" not in result["sql"]
 
 
-# Each program with the number of keys that MySQL compares with one zero.
-MYSQL_FLOAT_KEYS = {
+# Each program with the number of Float keys that MySQL compares with one zero, and of the
+# values that every target shows with one.
+FLOAT_KEYS = {
     "group": (
         "    group by label, ratio\n"
         "    select ratio, label, n = count(), top = max(amount)\n"
         "    having ratio > 0.5\n    order by ratio desc, label\n",
         1,
+        1,
     ),
-    "hidden group": ("    group by ratio, key\n    select key, n = count()\n", 1),
+    # Nothing reads the key, so no column shows it.
+    "hidden group": ("    group by ratio, key\n    select key, n = count()\n", 1, 0),
     "distinct": (
         "    select distinct ratio, label\n    order by ratio, label\n    limit 5\n",
         1,
+        1,
+    ),
+    "extremes": (
+        "    group by label\n"
+        "    select label, low = min(ratio), top = max(ratio), n = count(ratio)\n",
+        0,
+        2,
+    ),
+    "window extremes": (
+        "    select:\n        rid\n"
+        "        low = min(ratio) window(partition by label)\n"
+        "        top = max(ratio) window(partition by label order by rid)\n"
+        "        last = lag(ratio) window(order by rid)\n",
+        0,
+        2,
     ),
     "partition": (
         "    select:\n        rid\n"
         "        n = row_number() window(partition by ratio, key order by rid)\n",
         1,
+        0,
     ),
     "named partition": (
         "    let by_ratio = window(partition by ratio)\n"
         "    select:\n        rid\n        n = row_number() window by_ratio(order by rid)\n",
         1,
+        0,
     ),
     "window order": (
         "    select:\n        rid\n"
         "        n = rank() window(partition by key order by ratio desc)\n",
+        0,
         0,
     ),
     "window result": (
@@ -1295,34 +1684,40 @@ MYSQL_FLOAT_KEYS = {
         "query result:\n    from shares\n    group by share\n"
         "    select share, n = count()\n",
         1,
+        1,
     ),
 }
 
 
-@pytest.mark.parametrize("form", MYSQL_FLOAT_KEYS)
-def test_a_mysql_float_key_has_one_zero(tmp_path, form):
-    body, zeros = MYSQL_FLOAT_KEYS[form]
+@pytest.mark.parametrize("form", FLOAT_KEYS)
+def test_a_float_that_stands_for_equal_rows_has_one_zero(tmp_path, form):
+    body, keys, shown = FLOAT_KEYS[form]
     first = "shares" if "query result:" in body else "result"
     body = f"query {first}:\n    from agg\n{body}"
-    postgres = public(emit_source(tmp_path / "postgres", "postgres", body))
-    assert postgres["status"] == "VERIFIED"
-    assert "0e0" not in postgres["sql"] and "ANY_VALUE" not in postgres["sql"]
-    result = public(emit_source(tmp_path / "mysql", "mysql", body))
-    assert result["status"] == "VERIFIED", result["blockers"]
-    sql = result["sql"]
-    assert sql.count(" + 0e0") == zeros
-    assert "SELECT DISTINCT" not in sql
-    roles = [item["role"] for item in result["ranges"]]
-    assert roles.count("float_key_zero") == zeros
-    assert roles.count("float_key_open") == sql.count("ANY_VALUE(")
-    # The independent reader takes no other sum for the key, nor a key without one.
-    for wrong in (" + 1e0", " - 0e0") if zeros else ():
-        with pytest.raises(ValueError):
-            public(probe.encoded(result | {"sql": sql.replace(" + 0e0", wrong)}))
+    for target in ("postgres", "mysql"):
+        result = public(emit_source(tmp_path / target, target, body))
+        assert result["status"] == "VERIFIED", result["blockers"]
+        sql = result["sql"]
+        roles = [item["role"] for item in result["ranges"]]
+        if target == "mysql":
+            assert "SELECT DISTINCT" not in sql
+            assert roles.count("float_key_zero") == keys
+            assert roles.count("one_zero") == shown
+        else:
+            # Its ORDER BY repeats the column of a DISTINCT.
+            assert roles.count("one_zero") == shown + (form == "distinct")
+            assert "float_key_zero" not in roles and "ANY_VALUE" not in sql
+        zeros = sum(role in ("float_key_zero", "one_zero") for role in roles)
+        assert sql.count(" + 0e0") == zeros
+        assert roles.count("float_key_open") == sql.count("ANY_VALUE(")
+        # The independent reader takes no other sum for the value, nor one without it.
+        for wrong in (" + 1e0", " - 0e0") if zeros else ():
+            with pytest.raises(ValueError):
+                public(probe.encoded(result | {"sql": sql.replace(" + 0e0", wrong)}))
 
 
 @pytest.mark.parametrize(
-    "lines, floats",
+    "lines, shown, keys",
     (
         # Beside keys of other types, in any order, with keys that no output shows.
         (
@@ -1331,6 +1726,7 @@ def test_a_mysql_float_key_has_one_zero(tmp_path, form):
                 "group by flag, amount, twice, key",
                 "select n = count(), twice",
             ),
+            1,
             1,
         ),
         # Two operations over one field, beside the field itself.
@@ -1342,6 +1738,7 @@ def test_a_mysql_float_key_has_one_zero(tmp_path, form):
                 "select less, ratio, more, n = count()",
             ),
             3,
+            3,
         ),
         # No key among the outputs.
         (
@@ -1350,16 +1747,21 @@ def test_a_mysql_float_key_has_one_zero(tmp_path, form):
                 "group by less",
                 "select n = count(), m = count()",
             ),
+            0,
             1,
         ),
     ),
 )
-def test_mysql_groups_computed_float_keys_beside_any_field(tmp_path, lines, floats):
+def test_mysql_groups_computed_float_keys_beside_any_field(
+    tmp_path, lines, shown, keys
+):
     body = _query("agg", *lines)
-    for target, zeros in (("postgres", 0), ("mysql", floats)):
+    for target in ("postgres", "mysql"):
         result = public(emit_source(tmp_path / target, target, body))
         assert result["status"] == "VERIFIED", result["blockers"]
-        assert result["sql"].count(" + 0e0") == zeros
+        # MySQL groups by the sum as well, PostgreSQL by the value.
+        written = shown + (keys if target == "mysql" else 0)
+        assert result["sql"].count(" + 0e0") == written
 
 
 SPREADS = """table spreads:
@@ -1385,7 +1787,7 @@ SPREAD_KEYS = {
         "w",
     ),
     "test": (
-        "    from spreads\n    let w = 1.0 if v > 0.5 else 0.0\n    group by w\n"
+        "    from spreads\n    let w = Float(1.0) if v > 0.5 else Float(0.0)\n    group by w\n"
         "    select w, n = count()\n",
         "w",
     ),
@@ -1397,13 +1799,13 @@ SPREAD_KEYS = {
     ),
     "in a relation": (
         "    from spreads\n    select v\n"
-        "table all_rows:\n    from agg\n    select rid, m = 1.0 if ratio in inner else 0.0\n"
+        "table all_rows:\n    from agg\n    select rid, m = Float(1.0) if ratio in inner else Float(0.0)\n"
         "query result:\n    from all_rows\n    group by m\n    select m, n = count()\n",
         "m",
     ),
     "any": (
         "    from agg\n    select:\n        rid\n"
-        "        m = 1.0 if any(s.v > 0.5 for s in spreads) else 0.0\n"
+        "        m = Float(1.0) if any(s.v > 0.5 for s in spreads) else Float(0.0)\n"
         "query result:\n    from inner\n    group by m\n    select m, n = count()\n",
         "m",
     ),
@@ -1420,7 +1822,7 @@ SPREAD_KEYS = {
         "m",
     ),
     "earlier row": (
-        "    from spreads\n    select:\n        low\n        m = lag(v) window(order by low)\n"
+        "    from spreads\n    select:\n        low\n        m = lag(v) window(order by low, key)\n"
         "query result:\n    from inner\n    group by m\n    select m, n = count()\n",
         "m",
     ),
@@ -1531,7 +1933,7 @@ def test_a_deviation_is_no_mysql_key(tmp_path, form):
         "    from spreads\n    let wide = 1 if v > 0.5 else 0\n    group by wide\n"
         "    select wide, n = count()\n",
         "    from spreads\n    select key, v\n    order by v, key\n",
-        "    from spreads\n    select:\n        low\n        m = lag(v) window(order by low)\n",
+        "    from spreads\n    select:\n        low\n        m = lag(v) window(order by low, key)\n",
         # Each emitted before the other keys did, and does still.
         "    from spreads\n    select distinct v\n",
         "    from spreads\n    select n = count_distinct(v)\n",
@@ -1544,7 +1946,7 @@ def test_mysql_reads_a_deviation_elsewhere(tmp_path, body):
     assert result["status"] == "VERIFIED", result["blockers"]
 
 
-def test_mysql_sum_checks_the_same_expression_as_the_result(tmp_path):
+def test_a_mysql_int_total_reads_the_written_sum_once(tmp_path):
     source, contract = probe.mysql_analytics("numeric_sums_bound")
     _, data = probe.compile_case(
         tmp_path, source, probe.encoded(contract), "bind_safe_literals"
@@ -1553,13 +1955,12 @@ def test_mysql_sum_checks_the_same_expression_as_the_result(tmp_path):
     assert result["status"] == "VERIFIED"
     assert [use["server_index"] for use in result["parameter_uses"]] == [1, 2]
     sql = result["sql"]
-    assert sql.count("SUM(") == 6
-    # Keep the SQL offsets and operation width unchanged. Only the second
-    # check now adds instead of subtracting the same field.
-    op = sql.index(" - ", sql.index("SUM(", sql.index("SUM(") + 1))
-    result["sql"] = sql[:op] + " + " + sql[op + 3 :]
-    with pytest.raises(ValueError):
-        public(probe.encoded(result))
+    assert sql.count("SUM(") == len(re.findall(r"\) DIV 1(?:, 0\))? AS ", sql)) == 2
+    # Keep the SQL offsets and operation width unchanged.
+    for written, other in ((" - ", " + "), (" DIV 1", " DIV 2"), (" DIV 1", " MOD 1")):
+        changed = {**result, "sql": sql.replace(written, other, 1)}
+        with pytest.raises(ValueError):
+            public(probe.encoded(changed))
 
 
 @pytest.mark.parametrize("variant", ["frame_bound", "wide_limits", "spread_grouped"])

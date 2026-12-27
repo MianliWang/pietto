@@ -59,7 +59,7 @@ fn retained_any(
          source lhs: Row = {target}.table(\"lhs\")\nsource rhs: Row = {target}.table(\"rhs\")\n\
          relationship Same(left: Row, right: Row):\n    left.id == right.id\n\
          table ranked:\n    from rhs\n    where any(Same(local_row, local_row) for local_row in rhs)\n\
-         \x20   select:\n        id = rhs.id\n        key = rhs.key\n    limit 1\n"
+         \x20   select distinct:\n        id = rhs.id\n        key = rhs.key\n    order by id, key\n    limit 1\n"
     );
     let source = header
         + &["result", "unused_a", "unused_b"]
@@ -106,9 +106,7 @@ const ANY_VALUE_BODY: &str = "    from lhs
 
 /// The description's records by address (`built.records`).
 fn records(description: &Description) -> Records {
-    (description.records())
-        .map(|r| (r.address.clone(), r.clone()))
-        .collect()
+    description.by_address()
 }
 
 fn field<'a>(record: &'a Record, name: &str) -> &'a Value {
@@ -136,6 +134,7 @@ fn text(value: &str) -> Value {
 fn of_kind<'a>(records: &'a Records, kind: &str) -> Vec<&'a Record> {
     records
         .values()
+        .map(Arc::as_ref)
         .filter(|r| r.address.kind == kind)
         .collect()
 }
@@ -159,7 +158,10 @@ fn set(record: &Record, name: &str, value: Value) -> Record {
 fn forged(description: &Description, change: impl Fn(&Record) -> Option<Record>) -> Description {
     Description {
         members: (description.members.iter())
-            .map(|(name, members)| (name.clone(), members.iter().filter_map(&change).collect()))
+            .map(|(name, members)| {
+                let kept = members.iter().filter_map(|r| change(r).map(Arc::new));
+                (name.clone(), kept.collect())
+            })
             .collect(),
         ..description.clone()
     }
@@ -346,6 +348,7 @@ fn test_compiled_any_export_refuses_omitted_authored_inventory() {
         let (built, original) = retained_any(target, ANY_BODY);
         let omitted: Records = (records(&built.description).into_iter())
             .filter(|(address, _)| address.kind != "any_filter")
+            .map(|(address, record)| (address.clone(), record.clone()))
             .collect();
         let pietto_exec::py::ArtifactFields::Project(base) = original.fields() else {
             panic!("a live artifact")
@@ -788,7 +791,7 @@ fn test_a_parameterized_root_keeps_its_header() {
                     .map(|(name, records)| {
                         let mut records = records.clone();
                         if name == "parameters" {
-                            records.extend(extra.iter().cloned());
+                            records.extend(extra.iter().cloned().map(Arc::new));
                         }
                         (name.clone(), records)
                     })
@@ -875,8 +878,7 @@ fn test_a_parameterized_root_with_valid_looking_swaps_never_loads() {
         for (name, changed) in forgeries {
             let word = match name {
                 "not_null_label" => "COMPILED_PORT_TYPE",
-                "float_low" => "COMPILED_PHYSICAL_DOMAIN",
-                "read_of_label" => "COMPILED_OPERATOR_TYPE",
+                "float_low" | "read_of_label" => "COMPILED_OPERATOR_TYPE",
                 "server_index" => "COMPILED_PLAN_USES",
                 "swapped_occurrences" if target == "postgres" => "COMPILED_PLAN_USES",
                 "swapped_occurrences" => "COMPILED_EMISSION_PARAMETER_INVENTORY",
@@ -906,7 +908,7 @@ fn test_a_forged_mysql_qualify_relabelled_where_fails_every_reader() {
     for target in TARGETS {
         let (contract, policy) = join_contract(target);
         let source = format!(
-            "shape Row:\n    id: Int\n    key: Int | None\n\
+            "shape Row:\n    id: Int\n    key: Int | None\n    id_key = unique(id)\n\
              source lhs: Row = {target}.table(\"lhs\")\nsource rhs: Row = {target}.table(\"rhs\")\n\
              query result:\n    from lhs\n    inner join rhs on lhs.id == rhs.id\n    select:\n\
              \x20       id = lhs.id\n        r = row_number() window(order by lhs.id)\n\
@@ -1085,22 +1087,22 @@ fn test_only_the_entry_query_and_its_lets_read_the_header() {
         let moved = Description {
             members: (ordered.members.iter())
                 .map(|(member, records)| {
-                    let mut kept: Vec<Record> = (records.iter())
+                    let mut kept: Vec<Arc<Record>> = (records.iter())
                         .filter(|r| r.address != aggregate.address)
                         .map(|r| {
                             if r.address == value.address {
-                                set(
+                                Arc::new(set(
                                     r,
                                     "arguments",
                                     Value::Tuple(vec![Value::Address(shared.address.clone())]),
-                                )
+                                ))
                             } else {
                                 r.clone()
                             }
                         })
                         .collect();
                     if member == "structure" {
-                        kept.push((*aggregate).clone());
+                        kept.push(Arc::new((*aggregate).clone()));
                     }
                     (member.clone(), kept)
                 })
@@ -1310,7 +1312,8 @@ fn test_a_window_parameter_argument_is_tied_to_its_own_read() {
     // with this body; the contract is every default PostgreSQL parameterized fixture's.
     let doc = document();
     let published = s(get(get(&doc, "fixture/postgres"), "source"));
-    let header = published.split("table result:").next().expect("header");
+    let header = (published.split("table result:").next().expect("header"))
+        .replace("source rows", "    id_key = unique(id)\nsource rows");
     let contract = s(get(get(&doc, "windows/postgres"), "contract"));
     let outcome = emission(
         &format!("{header}{WINDOW_COUNTS}"),
@@ -1463,7 +1466,6 @@ mod cells {
     use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression as X;
     use pietto_project_base::_project::project_compiled_schema::SchemaError;
     use pietto_project_core::_project::model::CompiledProjectInput;
-    use pietto_project_core::_project::project_completed_semantics::_CompiledRecords;
 
     use super::super::common::{build, document, get, policy, s};
     use crate::forge::{artifact, emission, int, supported, try_bind};
@@ -1631,12 +1633,10 @@ mod cells {
                 "{shape}"
             );
             let description = &root.description;
-            let records: _CompiledRecords = (description.records())
-                .map(|record| (Arc::new(record.address.clone()), Arc::new(record.clone())))
-                .collect();
+            let records = description.by_address();
             let entry = &records[&description.query];
             let cells = mysql_compiled_cells(&records, entry).expect("mysql_compiled_cells");
-            assert!(cells.2.is_empty(), "{shape}: {:?}", cells.2);
+            assert!(cells.1.is_empty(), "{shape}: {:?}", cells.1);
             let physical = (
                 "CompiledError".to_owned(),
                 "COMPILED_PHYSICAL_DOMAIN".to_owned(),
@@ -1725,12 +1725,9 @@ mod cells {
     /// replay renders its SQL; the ones that stay refused name another rule.
     #[test]
     fn test_every_mysql_float_shape_passes_every_reader() {
+        let _floats = pietto_syntax::forge_float_literals::read();
         let long = ("PIE-B1002", "output_label_unrepresentable");
         let refused = [
-            (
-                "e4b/int_literal",
-                ("PIE-B1003", "arithmetic_operand_not_admitted"),
-            ),
             ("e4b/p1_long_label", long),
             ("e4b/p2_long_label", long),
             ("e4b/p3_long_label", long),
@@ -1768,6 +1765,7 @@ mod cells {
     /// statement's `?` each refuse it alone.
     #[test]
     fn test_a_mysql_guard_over_one_read_is_refused_by_each_law() {
+        let _floats = pietto_syntax::forge_float_literals::read();
         const PARAMETER: &str = "float_operand_parameter_not_admitted";
         const RELATION: &str = "float_operand_relation_not_admitted";
         for (operation, detail) in [

@@ -16,14 +16,14 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use indexmap::IndexMap;
-use pietto_ast::ast_nodes::{Ast, Span};
+use pietto_ast::ast_nodes::{Ast, NullOrder, Span};
 use pietto_plan::_project::project_sql_plan::{
     ProjectSQLDefinition, ProjectSQLPlan, ProjectSQLPlanRef as Ref, ProjectSQLPort,
     ProjectSQLSelectBlock, entry_owner,
 };
 use pietto_plan::_project::project_sql_plan_aggregation::{
-    self as plan_aggregation, Aggregate, ProjectSQLAggregate, ProjectSQLAggregateProjection,
-    ProjectSQLAggregation, ProjectSQLGroupKey,
+    self as plan_aggregation, Aggregate, ProjectSQLAggregate, ProjectSQLAggregateEmptyInput,
+    ProjectSQLAggregateProjection, ProjectSQLAggregation, ProjectSQLGroupKey,
 };
 use pietto_plan::py::ProjectIRLogicalOperatorOccurrenceOrProjectIRQueryBlockOperatorOccurrenceEtcacc49c as OperatorOccurrence;
 use pietto_project_core::py::DefinitionOrValuesRelationDefEtcab6652 as OwnerDefinition;
@@ -33,14 +33,25 @@ use pietto_plan::_project::project_sql_plan_expressions::{
 };
 
 use crate::_project::project_sql_emission_ast::{OrCompiled, SQLSymbol};
+use crate::_project::project_sql_emission_durations as durations;
+use crate::_project::project_sql_emission_enums as enums;
+use crate::_project::project_sql_emission_grouping_sets as grouping_sets;
 use crate::_project::project_sql_emission_rows::{self as rows, Realization};
 use crate::_project::project_sql_emission_scopes as scopes;
 use crate::_project::project_sql_emission_sets as sets;
 use crate::py::BoolOrStr;
 use pietto_plan::_project::project_sql_plan::CompiledSQLPort;
-use pietto_project_base::_project::project_compiled_schema::{Address, Record, SchemaError, Value};
+use pietto_project_base::_project::project_compiled_schema::{
+    AVERAGE_PARTS, Address, Record, SchemaError, Value, aggregate_function, compiled_flag_keys,
+    compiled_grouping_sets,
+};
 use pietto_project_core::_project::project_completed_semantics::{_Compiled, _CompiledRecords};
 use pietto_project_core::moved::_project::project_query_block_ir::CompiledIRReference;
+use pietto_semantic::semantic::aggregates::fewer_digits;
+use pietto_semantic::semantic::decimal_types::{Computed, DecimalType};
+use pietto_semantic::semantic::grouping_sets::{Chain, flag_places};
+use pietto_sql::sql::quantiles::{self, Between};
+use pietto_sql::sql::render::ONE_ZERO;
 
 /// py: `_project/project_sql_emission_aggregation.py:29`
 pub const SPELLING: &[(&str, &str)] = &[
@@ -64,7 +75,15 @@ pub const SPELLING: &[(&str, &str)] = &[
     ("group_all", "COUNT"),
     ("first", "ARRAY_AGG"),
     ("last", "ARRAY_AGG"),
+    ("grouping", "GROUPING"),
+    ("grouping_id", "GROUPING"),
 ];
+
+/// The most that the flags of 31 keys are as one number: PostgreSQL's GROUPING is an int4.
+pub const FLAGS_MAX: i64 = i32::MAX as i64;
+
+/// The flags of the keys that a grouping set totals.
+pub const FLAG_FUNCTIONS: &[&str] = &["grouping", "grouping_id"];
 
 /// py: `_project/project_sql_emission_aggregation.py:79`
 pub const RANKED_SPELLING: &str = "MAX";
@@ -130,6 +149,9 @@ pub const GROUPING_TAGS: &[&str] = &[
     "Timestamp",
     "Date",
     "UUID",
+    "Duration",
+    "Instant",
+    enums::TAG,
 ];
 
 /// py: `_project/project_sql_emission_aggregation.py:126`
@@ -319,6 +341,7 @@ impl AggregateKeyColumn {
 
 /// py: `_project/project_sql_emission_aggregation.py:250`
 /// One aggregate occurrence, its exact argument and its own result port.
+#[derive(Clone)]
 pub struct AggregateValueColumn {
     pub ordinal: i64,
     pub export: StagePortObject,
@@ -335,15 +358,46 @@ pub struct AggregateValueColumn {
     pub order_by: Vec<Arc<AggregateOrderItem>>,
     pub result_cast: Option<String>,
     pub extra_arguments: Vec<rows::RowValue>,
-    /// The argument and the test of each further SUM or COUNT of MySQL's guarded sum or of a Float
-    /// total, where they hold a placeholder: each writing binds its own.
+    /// The argument and the test of each further SUM or COUNT of a Float total or a Decimal average,
+    /// where they hold a placeholder: each writing binds its own.
     pub repeats: Vec<SumOperands>,
+    /// The keys of the stage that a flag reads, by position; none for another aggregate.
+    pub flags: Vec<usize>,
+    /// The writing in each further SELECT that MySQL's grouping sets need, where one holds a
+    /// placeholder: each binds its own.
+    pub again: Vec<Arc<AggregateValueColumn>>,
+    /// Whether a `sum` can find nothing to add: its SQL gives 0 there.
+    pub or_zero: bool,
 }
 
 /// What one writing of a sum reads: its argument and, of a conditional sum, its test.
 pub type SumOperands = (rows::RowValue, Option<rows::RowValue>);
 
 impl AggregateValueColumn {
+    /// How a compiled description names this aggregate.
+    pub fn recorded_function(&self) -> &str {
+        if self.column.mean.is_some() {
+            AVERAGE_PARTS
+        } else {
+            &self.function
+        }
+    }
+}
+impl AggregateValueColumn {
+    /// This aggregate as the SELECT number `at` of a stage's grouping sets writes it.
+    pub fn written(self: &Arc<Self>, at: usize) -> Arc<Self> {
+        let again = at.checked_sub(1).and_then(|at| self.again.get(at));
+        again.unwrap_or(self).clone()
+    }
+
+    /// Whether a value that it reads holds a placeholder.
+    pub fn holds_placeholder(&self) -> bool {
+        (self.argument.iter().chain(&self.delimiter))
+            .chain(&self.extra_arguments)
+            .chain(self.order_by.iter().map(|item| &item.value))
+            .any(rows::holds_placeholder)
+    }
+
     /// The argument and the test of the writing number `writing`, from 0.
     pub fn summed(&self, writing: usize) -> (Option<&rows::RowValue>, Option<&rows::RowValue>) {
         let again = writing.checked_sub(1).and_then(|at| self.repeats.get(at));
@@ -377,6 +431,13 @@ impl AggregateValueColumn {
 pub struct AggregateOrderItem {
     pub value: rows::RowValue,
     pub direction: String,
+    pub nulls: NullOrder,
+}
+impl AggregateOrderItem {
+    /// Whether None sorts first in the SQL of `function`: `last` reads the reversed order.
+    pub(super) fn nulls_first(&self, function: &str) -> bool {
+        self.nulls.is_first() != (function == "last")
+    }
 }
 
 /// py: `_project/project_sql_emission_aggregation.py:292`
@@ -412,14 +473,27 @@ pub enum StageKey {
 
 /// py: `_project/project_sql_emission_aggregation.py:315`
 /// One realized GROUPED/GLOBAL aggregation over its exact input terminal.
+#[derive(Clone)]
 pub struct AggregateStage {
     pub aggregation: AggregationObject,
     pub keys: Vec<StageKey>,
     pub values: Vec<Arc<AggregateValueColumn>>,
     pub mode: String,
     pub empty_input: String,
+    /// Each grouping set as positions in `keys`; none for a plain GROUP BY.
+    pub sets: Vec<Vec<usize>>,
 }
 impl AggregateStage {
+    /// The SELECTs of MySQL for the grouping sets.
+    pub(super) fn selects(&self) -> Vec<Chain> {
+        grouping_sets::set_selects(&self.sets, ranked_body("mysql", Some(self)))
+    }
+
+    /// Whether some set totals the key at `position`.
+    pub fn totals(&self, position: usize) -> bool {
+        self.sets.iter().any(|set| !set.contains(&position))
+    }
+
     /// py: line 324
     pub fn __repr__(&self) -> String {
         format!(
@@ -563,6 +637,12 @@ pub fn grouping_problem(realization: &Realization) -> Problem {
     {
         return problem("PIE-B1002", "group_key_storage_mismatch");
     }
+    if tag == "Duration" && !durations::carried(realization)
+        || tag == "Instant" && !durations::instant_carried(realization)
+        || tag == enums::TAG && !enums::carried(realization)
+    {
+        return problem("PIE-B1002", "group_key_storage_mismatch");
+    }
     if tag == "UUID"
         && (!storage_in(&[
             rows::dict(&[("kind", "pg_uuid")]),
@@ -589,16 +669,32 @@ pub fn group_key_problem(realization: &Realization, distribution: bool) -> Probl
     problem("PIE-B1003", "group_key_type_not_admitted")
 }
 
+/// The flag of a key, or the flags of several as one number: never None.
+pub(super) fn flag_realization(family: &str, function: &str) -> Option<Arc<Realization>> {
+    if function == "grouping" {
+        return Some(rows::_bool(family, &BoolOrStr::Bool(false)));
+    }
+    let kind = COUNT_STORAGE.iter().find(|(name, _)| *name == family)?.1;
+    let storage = rows::dict(&[("kind", kind)]);
+    rows::_checked_int(Some(&storage), 0, FLAGS_MAX, BoolOrStr::Bool(false))
+}
+
 /// Where a GROUP BY key stands.
 fn group_key_span(ast: &Ast, key: &ProjectSQLGroupKey) -> Span {
+    ast.get(group_key_item(&key.source)).span.clone()
+}
+
+/// The item of GROUP BY that writes a key.
+pub fn group_key_item(
+    source: &pietto_plan::_project::project_sql_plan_aggregation::GroupKey,
+) -> pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::GroupByItem> {
     use pietto_plan::_project::project_sql_plan_aggregation::GroupKey as K;
-    let item = match &key.source {
+    match source {
         K::ProjectGroupKeyFact(f) => f.item,
         K::ProjectComputedGroupKeyFact(f) => f.item,
         K::ProjectJoinedGroupKeyOccurrence(f) => f.item,
         K::ProjectJoinedComputedGroupKeyOccurrence(f) => f.item,
-    };
-    ast.get(item).span.clone()
+    }
 }
 
 /// Whether a GROUP BY key is a Float.
@@ -780,7 +876,18 @@ pub fn mysql_variance_keys<'p>(ast: &Ast, plan: &'p ProjectSQLPlan) -> Vec<(&'p 
 }
 
 /// py: `_project/project_sql_emission_aggregation.py:455`
-pub fn spelling(family: &str, function: &str) -> String {
+/// `argument` is the argument's realization, or None.
+pub fn spelling(family: &str, function: &str, argument: Option<&Realization>) -> String {
+    if QUANTILE_FUNCTIONS.contains(&function) {
+        // The calls that read the two values around the position (`quantile_recipe`).
+        return match (family, argument.map(|value| value.tag.as_str())) {
+            ("mysql", Some("Decimal")) => "SUM",
+            ("mysql", _) => RANKED_SPELLING,
+            (_, Some("Float" | "Decimal")) => "ARRAY_AGG",
+            _ => "PERCENTILE_CONT",
+        }
+        .to_owned();
+    }
     if family == "mysql" && SPREAD_FUNCTIONS.contains(&function) {
         return lookup(MYSQL_SPREAD_SPELLING, function).to_owned();
     }
@@ -792,6 +899,59 @@ pub fn spelling(family: &str, function: &str) -> String {
 
 /// py: `_project/project_sql_emission_aggregation.py:466`
 pub const RANKED_VARCHAR_LENGTHS: &[i64] = &[32, 64];
+
+/// The decimal places that the fraction of a quantile adds to a Decimal: 1 for a `median`, which
+/// writes none, else those of the written literal, whose realization is `fraction`.
+fn fraction_places(family: &str, fraction: Option<&Realization>) -> Option<i64> {
+    fraction.map_or(Some(1), |fraction| {
+        rows::_decimal_parameters(family, fraction).map(|(_, scale)| scale)
+    })
+}
+
+/// The type of the exact quantile of a Decimal (`rows::decimal_quantile`).
+pub(super) fn decimal_quantile(
+    family: &str,
+    argument: Option<&Realization>,
+    fraction: Option<&Realization>,
+) -> Option<Computed> {
+    let argument = argument.filter(|argument| argument.tag == "Decimal")?;
+    rows::decimal_quantile(family, argument, fraction_places(family, fraction)?).ok()
+}
+
+/// The SQL of a quantile that no aggregate of its target computes, the values around the position
+/// `fraction * (count - 1)` and the interpolation between them: the mark 0 stands for its value
+/// and the mark 1 for its fraction; the marks 2 and 3 for the rank and the count of the value among
+/// those of its group, which MySQL's ranked rows hold. None for an Int on PostgreSQL, which takes
+/// PERCENTILE_CONT.
+pub fn quantile_recipe(
+    family: &str,
+    argument: &Realization,
+    fraction: Option<&Realization>,
+) -> Option<String> {
+    let mark = |at| rows::leaf_mark(at).map(String::from);
+    let (value, q, rank, count) = (mark(0)?, mark(1)?, mark(2)?, mark(3)?);
+    let between = match argument.tag.as_str() {
+        "Decimal" => Between::Exact(fraction_places(family, fraction)?),
+        "Float" => Between::Mean,
+        _ if family == "mysql" => Between::Images,
+        _ => return None,
+    };
+    Some(if family == "mysql" {
+        quantiles::mysql(between, &value, &q, (&rank, &count), false, ONE_ZERO)
+    } else {
+        quantiles::postgres(between, &value, &q, ONE_ZERO)
+    })
+}
+
+/// The fraction of a `median`, which writes no argument for it, in the type of its position.
+pub fn median_fraction(family: &str, argument: &Realization) -> &'static str {
+    match (argument.tag.as_str(), family) {
+        ("Decimal", _) => "0.5",
+        (_, "mysql") => "0.5e0",
+        ("Float", _) => "CAST('0.5' AS pg_catalog.float8)",
+        _ => "0.5",
+    }
+}
 
 /// py: `_project/project_sql_emission_aggregation.py:467`
 pub static RANKED_DECIMAL: std::sync::LazyLock<rows::Dict> = std::sync::LazyLock::new(|| {
@@ -818,10 +978,7 @@ pub fn _binary_varchar(realization: &Realization) -> bool {
             .get("length")
             .and_then(rows::int_of)
             .is_some_and(|length| RANKED_VARCHAR_LENGTHS.contains(&length))
-        && TEXT_DOMAIN_KEYS
-            .iter()
-            .zip(["utf8mb4", "utf8mb4_0900_bin", "NO PAD"])
-            .all(|(key, want)| domain.get(*key).is_some_and(|v| rows::str_is(v, want)))
+        && rows::declared_text("mysql", domain)
 }
 
 /// py: `_project/project_sql_emission_aggregation.py:482`
@@ -861,15 +1018,49 @@ pub fn ranked_key(realization: Option<&Realization>, group: bool) -> bool {
             && _binary_varchar(realization))
 }
 
+/// The column of the ranked derived table that an aggregate reads.
+pub(super) type RankedNames = Vec<(Arc<AggregateValueColumn>, String)>;
+
 pub(super) struct RankedLayout {
     pub listed: Vec<Arc<rows::StageColumn>>,
-    pub ranks: Vec<(Arc<AggregateValueColumn>, String)>,
+    /// The ROW_NUMBER of each `first`, `last` and quantile.
+    pub ranks: RankedNames,
+    /// The number of rows of each quantile's group with a value, or without one.
+    pub counts: RankedNames,
 }
 
-/// MySQL's ranked derived table: the columns its outer SELECT and GROUP BY read (each once,
-/// keys first) and one ROW_NUMBER name per `first`/`last`, lengthened by `_` past every
-/// non-ASCII read name, then while it case-folds to an ASCII read name.
-pub(super) fn ranked_layout(stage: &AggregateStage) -> Option<RankedLayout> {
+/// The columns of the rows of `scope` that a value reads: its own, and those that a relation that
+/// it reads takes from the row.
+fn scope_columns(value: &rows::RowValue, scope: &str) -> Vec<Arc<rows::StageColumn>> {
+    use crate::_project::project_sql_emission_ast::spliced_value_nodes;
+    let own = rows::value_nodes(value);
+    let own = own.iter().filter_map(|node| match node {
+        rows::RowValue::SQLStageReference(read)
+            if read
+                .scope
+                .as_ref()
+                .is_none_or(|symbol| symbol.name == scope) =>
+        {
+            Some(read.column.clone())
+        }
+        _ => None,
+    });
+    let captured = spliced_value_nodes(std::slice::from_ref(value));
+    let captured = captured.iter().filter_map(|node| match node {
+        rows::RowValue::SQLCapturedReference(read) if read.scope.name == scope => {
+            Some(read.column.clone())
+        }
+        _ => None,
+    });
+    own.chain(captured).collect()
+}
+
+/// MySQL's ranked derived table over the rows `scope`: the columns its outer SELECT and GROUP BY
+/// read (each once, keys first), the ROW_NUMBER name of each `first`, `last` and quantile, one for
+/// those of one order, and the name of each quantile's count, one for those of one value,
+/// lengthened by `_` past every non-ASCII read name, then while it case-folds to an ASCII read
+/// name. MySQL computes each OVER clause that repeats a window's text apart.
+pub(super) fn ranked_layout(stage: &AggregateStage, scope: &str) -> Option<RankedLayout> {
     let mut listed: IndexMap<String, Arc<rows::StageColumn>> = IndexMap::new();
     for column in &stage.keys {
         let read = match column {
@@ -881,17 +1072,29 @@ pub(super) fn ranked_layout(stage: &AggregateStage) -> Option<RankedLayout> {
             .entry(read.name.clone())
             .or_insert_with(|| read.clone());
     }
-    let ordered: Vec<&Arc<AggregateValueColumn>> = stage
-        .values
-        .iter()
-        .filter(|column| ORDERED_VALUE_FUNCTIONS.contains(&column.function.as_str()))
-        .collect();
-    for column in &ordered {
-        let read = match &column.argument {
-            Some(rows::RowValue::SQLStageReference(reference)) => reference.column.clone(),
-            _ => return None,
-        };
-        listed.entry(read.name.clone()).or_insert(read);
+    let holds = |column: &AggregateValueColumn, functions: &[&str]| {
+        functions.contains(&column.function.as_str())
+    };
+    let elements = (stage.values.iter()).any(|column| holds(column, ORDERED_VALUE_FUNCTIONS));
+    let quantiles = (stage.values.iter()).any(|column| holds(column, QUANTILE_FUNCTIONS));
+    if elements && quantiles {
+        return None;
+    }
+    for column in &stage.values {
+        if quantiles {
+            let read = (column.argument.iter().chain(&column.delimiter))
+                .chain(&column.extra_arguments)
+                .chain(column.order_by.iter().map(|item| &item.value));
+            for read in read.flat_map(|value| scope_columns(value, scope)) {
+                listed.entry(read.name.clone()).or_insert(read);
+            }
+        } else if holds(column, ORDERED_VALUE_FUNCTIONS) {
+            let read = match &column.argument {
+                Some(rows::RowValue::SQLStageReference(reference)) => reference.column.clone(),
+                _ => return None,
+            };
+            listed.entry(read.name.clone()).or_insert(read);
+        }
     }
     // `str.casefold()` of an ASCII name is its ASCII lower case.
     let folded: HashSet<String> = listed
@@ -905,31 +1108,93 @@ pub(super) fn ranked_layout(stage: &AggregateStage) -> Option<RankedLayout> {
         .map(|name| name.chars().count())
         .max()
         .unwrap_or(0);
-    let mut ranks = Vec::new();
-    for column in ordered {
-        let mut name = format!("r{}", column.ordinal);
+    let unread = |letter: char, ordinal: i64| {
+        let mut name = format!("{letter}{ordinal}");
         let pad = (longest + 1).saturating_sub(name.chars().count());
         name.push_str(&"_".repeat(pad));
         while folded.contains(&name.to_ascii_lowercase()) {
             name.push('_');
         }
-        ranks.push((column.clone(), name));
+        name
+    };
+    let (mut ranks, mut counts) = (Vec::new(), Vec::new());
+    let mut orders: HashMap<_, String> = HashMap::new();
+    let mut values: HashMap<_, [String; 2]> = HashMap::new();
+    for column in &stage.values {
+        if holds(column, QUANTILE_FUNCTIONS) {
+            let value = ranked_argument(column);
+            let known = value.and_then(|value| values.get(&value)).cloned();
+            let names = known.unwrap_or_else(|| ['r', 'n'].map(|at| unread(at, column.ordinal)));
+            if let Some(value) = value {
+                values.entry(value).or_insert_with(|| names.clone());
+            }
+            let [rank, count] = names;
+            ranks.push((column.clone(), rank));
+            counts.push((column.clone(), count));
+        } else if holds(column, ORDERED_VALUE_FUNCTIONS) {
+            let order = rank_order(column);
+            let known = order.as_ref().and_then(|order| orders.get(order)).cloned();
+            let name = known.unwrap_or_else(|| unread('r', column.ordinal));
+            if let Some(order) = order {
+                orders.entry(order).or_insert_with(|| name.clone());
+            }
+            ranks.push((column.clone(), name));
+        }
     }
     Some(RankedLayout {
         listed: listed.into_values().collect(),
         ranks,
+        counts,
     })
+}
+
+/// The value of a quantile that others may share the rank of: a column, or the conversion of one,
+/// with the type that it has. None for any other value, which has a rank of its own.
+fn ranked_argument(column: &AggregateValueColumn) -> Option<(&str, &str)> {
+    let (value, tag) = match column.argument.as_ref()? {
+        rows::RowValue::SQLOperation(operation) if operation.kind == "cast" => {
+            (operation.operands.first()?, &*operation.realization.tag)
+        }
+        value => (value, ""),
+    };
+    match value {
+        rows::RowValue::SQLStageReference(read) => Some((read.column.name.as_str(), tag)),
+        _ => None,
+    }
+}
+
+/// The ORDER BY of a `first` or `last` as its ROW_NUMBER writes it: each key's column, whether it
+/// descends and whether None sorts first. None where a key is no column.
+fn rank_order(column: &AggregateValueColumn) -> Option<Vec<(&str, bool, bool)>> {
+    let last = column.function == "last";
+    (column.order_by.iter())
+        .map(|item| {
+            let rows::RowValue::SQLStageReference(read) = &item.value else {
+                return None;
+            };
+            let descends = match item.direction.as_str() {
+                "asc" => last,
+                "desc" => !last,
+                _ => return None,
+            };
+            let first = item.nulls_first(&column.function);
+            Some((read.column.name.as_str(), descends, first))
+        })
+        .collect()
 }
 
 /// py: `_project/project_sql_emission_aggregation.py:798`
 pub fn ranked_body(family: &str, stage: Option<&AggregateStage>) -> bool {
     family == "mysql"
-        && stage.is_some_and(|stage| {
-            stage
-                .values
-                .iter()
-                .any(|column| ORDERED_VALUE_FUNCTIONS.contains(&column.function.as_str()))
-        })
+        && stage.is_some_and(|stage| ranks(stage.values.iter().map(|column| &column.function)))
+}
+
+/// Whether MySQL ranks the rows of a group for one of `functions`.
+pub(super) fn ranks(functions: impl IntoIterator<Item = impl AsRef<str>>) -> bool {
+    functions.into_iter().any(|function| {
+        ORDERED_VALUE_FUNCTIONS.contains(&function.as_ref())
+            || QUANTILE_FUNCTIONS.contains(&function.as_ref())
+    })
 }
 
 /// py: `_project/project_sql_emission_aggregation.py:822`
@@ -951,23 +1216,43 @@ pub fn mysql_widened_extremum(
 
 /// py: `_project/project_sql_emission_aggregation.py:839`
 /// `argument` is the argument node's realization (`argument.realization`), or None; `retained`
-/// is the `(tag, nullable)` the plan retained.
+/// is the `(tag, nullable)` the plan retained, and `fraction` the realization of that of a
+/// `quantile`.
 pub fn result_realization(
     family: &str,
     function: &str,
     argument: Option<&Realization>,
+    fraction: Option<&Realization>,
     retained: &(String, BoolOrStr),
-    window: bool,
 ) -> (Option<Arc<Realization>>, Problem) {
     let (tag, nullable) = (retained.0.as_str(), &retained.1);
     let is_true = matches!(nullable, BoolOrStr::Bool(true));
     let is_false = matches!(nullable, BoolOrStr::Bool(false));
     let refuse = |code: &str, detail: String| (None, problem(code, detail));
+    if FLAG_FUNCTIONS.contains(&function) {
+        return if is_false
+            && tag
+                == if function == "grouping" {
+                    "Bool"
+                } else {
+                    "Int"
+                }
+        {
+            (flag_realization(family, function), None)
+        } else {
+            refuse(
+                "PIE-B1002",
+                "internal_flag_result_logical_type_drift".into(),
+            )
+        };
+    }
+    // A sum over no rows is 0, and an average, a spread or a quantile of none is None.
+    let total = if function == "sum" { is_false } else { is_true };
     let float8 = |kind: &str| {
         Some(Arc::new(Realization::new(
             "Float",
             rows::dict(&[("kind", kind)]),
-            BoolOrStr::Bool(true),
+            nullable.clone(),
             rows::dict(rows::FINITE_FLOAT),
             None,
         )))
@@ -988,7 +1273,8 @@ pub fn result_realization(
                     nullable.clone(),
                     carrier.domain.clone(),
                     carrier.proven_int_range,
-                );
+                )
+                .from_texts([carrier]);
                 result.binding = carrier.binding;
                 return (Some(Arc::new(result)), None);
             }
@@ -1001,7 +1287,7 @@ pub fn result_realization(
         }
     }
     if function == "string_agg" {
-        if family != "postgres" || argument.is_none() || tag != "Text" || !is_true {
+        if family != "postgres" || tag != "Text" || !is_true {
             return refuse(
                 "PIE-B1002",
                 "internal_string_agg_result_logical_type_drift".into(),
@@ -1065,7 +1351,7 @@ pub fn result_realization(
         if family != "postgres"
             && !(family == "mysql"
                 && function == "filtered_sum"
-                && argument.is_some_and(rows::mysql_s03_operand))
+                && argument.is_some_and(mysql_summed_int))
         {
             return refuse(
                 "PIE-B1002",
@@ -1089,7 +1375,7 @@ pub fn result_realization(
         );
     }
     if matches!(function, "sum" | "avg") && float_argument(argument) {
-        if !float_total_argument(family, argument) || tag != "Float" || !is_true {
+        if !float_total_argument(family, argument) || tag != "Float" || !total {
             return refuse(
                 "PIE-B1002",
                 format!("internal_{function}_result_logical_type_or_argument_drift"),
@@ -1104,31 +1390,50 @@ pub fn result_realization(
             None,
         );
     }
+    if let Some(argument) = argument.filter(|a| function == "avg" && a.tag == "Decimal") {
+        if tag != "Decimal" || !is_true {
+            return refuse(
+                "PIE-B1002",
+                "internal_avg_result_logical_type_or_argument_drift".into(),
+            );
+        }
+        return match rows::decimal_mean_realization(family, argument) {
+            Ok(mean) => (Some(mean), None),
+            Err((code, detail)) => refuse(code, detail.into()),
+        };
+    }
+    if let Some(value) = argument.filter(|a| function == "avg" && durations::carried(a)) {
+        if tag != value.tag || !is_true {
+            return refuse(
+                "PIE-B1002",
+                "internal_avg_result_logical_type_or_argument_drift".into(),
+            );
+        }
+        // It is within the range of the values.
+        let mean = rows::with_nullable(value, BoolOrStr::Bool(true));
+        return (Some(mean), None);
+    }
     if function == "sum" {
-        if (family == "postgres" || family == "mysql" && !window)
-            && argument.is_some_and(|a| a.tag == "Decimal")
+        if let Some(sum) = argument.and_then(|argument| rows::decimal_sum(family, argument))
             && tag == "Decimal"
-            && is_true
+            && total
         {
-            let argument = argument.expect("checked above");
-            if let Some(result) =
-                rows::decimal_sum_realization(family, argument, &BoolOrStr::Bool(true))
-            {
-                return (Some(result), None);
-            }
-            if family == "postgres" {
-                return refuse("PIE-B1004", "decimal_aggregate_range_proof_missing".into());
-            }
+            return (
+                Some(rows::decimal_realization(family, sum.digits, nullable)),
+                None,
+            );
+        }
+        if let Some(value) = argument.filter(|a| durations::carried(a) && tag == a.tag && total) {
+            // The guard around SUM holds it to the longest Duration.
+            let mut sum = (*rows::with_nullable(value, nullable.clone())).clone();
+            sum.proven_int_range = None;
+            return (Some(Arc::new(sum)), None);
         }
         let admitted = argument.is_some_and(|a| {
             a.tag == "Int"
                 && tag == "Int"
-                && is_true
-                && (family == "postgres"
-                    || family == "mysql"
-                        && (rows::mysql_s03_operand(a)
-                            || mysql_bound_int(a)
-                            || window && mysql_summed_int(a)))
+                && total
+                && (family == "postgres" || family == "mysql" && mysql_summed_int(a))
         });
         if !admitted {
             return refuse(
@@ -1138,7 +1443,7 @@ pub fn result_realization(
         }
         let (low, high) = rows::SIGNED64;
         return (
-            rows::_checked_int(Some(&checked_storage()), low, high, BoolOrStr::Bool(true)),
+            rows::_checked_int(Some(&checked_storage()), low, high, nullable.clone()),
             None,
         );
     }
@@ -1165,17 +1470,42 @@ pub fn result_realization(
         );
     }
     if QUANTILE_FUNCTIONS.contains(&function) {
-        if family != "postgres"
-            || !argument.is_some_and(|a| a.tag == "Int")
+        let drift = || {
+            let detail = "internal_quantile_result_logical_type_or_argument_drift";
+            refuse("PIE-B1002", detail.into())
+        };
+        if let Some(value) = argument.filter(|a| a.tag == "Decimal") {
+            let Some(places) =
+                fraction_places(family, fraction).filter(|_| tag == "Decimal" && is_true)
+            else {
+                return drift();
+            };
+            return match rows::decimal_quantile(family, value, places) {
+                Ok(quantile) => {
+                    let nullable = BoolOrStr::Bool(true);
+                    let digits = quantile.digits;
+                    (
+                        Some(rows::decimal_realization(family, digits, &nullable)),
+                        None,
+                    )
+                }
+                Err((code, detail)) => refuse(code, detail.into()),
+            };
+        }
+        if !argument.is_some_and(|a| a.tag == "Int" || rows::float_carrier(a, Some(family), false))
             || tag != "Float"
             || !is_true
         {
-            return refuse(
-                "PIE-B1002",
-                "internal_quantile_result_logical_type_or_argument_drift".into(),
-            );
+            return drift();
         }
-        return (float8("pg_float8"), None);
+        return (
+            float8(if family == "postgres" {
+                "pg_float8"
+            } else {
+                "my_double"
+            }),
+            None,
+        );
     }
     if function == "avg" {
         if !argument.is_some_and(|a| a.tag == "Int") || tag != "Float" || !is_true {
@@ -1217,7 +1547,8 @@ pub fn result_realization(
         BoolOrStr::Bool(true),
         carrier.domain.clone(),
         carrier.proven_int_range,
-    );
+    )
+    .from_texts([carrier]);
     result.binding = carrier.binding;
     (Some(Arc::new(result)), None)
 }
@@ -1254,22 +1585,6 @@ fn float_total_argument(family: &str, argument: Option<&Realization>) -> bool {
 pub fn rooted(family: &str, function: &str) -> bool {
     family == "postgres" && ROOT_FUNCTIONS.contains(&function)
 }
-
-/// py: `_project/project_sql_emission_aggregation.py:1136`
-pub const _SPREAD_CELL_CLAUSES: &[&str] = &[
-    "where_clause",
-    "group_by_clause",
-    "order_by_clause",
-    "limit_clause",
-    "satisfying_clause",
-    "qualify_clause",
-    "let_clause",
-    "named_windows",
-    "join_clauses",
-    "distinct_clause",
-    "naming_declarations",
-    "join_filters",
-];
 
 /// py: `_project/project_sql_emission_aggregation.py:1151`
 pub const _SPREAD_CELL_EMPTY: &[&str] = &[
@@ -1400,117 +1715,6 @@ pub(crate) fn _py_at<'a>(
         .ok_or(SchemaError::Python("KeyError"))
 }
 
-/// The same bound as `mysql_decimal_sum_key`, using only verified source records.
-fn mysql_compiled_decimal_sum_key(records: &_CompiledRecords, source: &Value) -> _Compiled<bool> {
-    for (address, key) in records {
-        if address.kind != "source_unique" || key.get("source")? != source {
-            continue;
-        }
-        let Some([field]) = key.get("fields")?.tuple() else {
-            continue;
-        };
-        let port = _py_at(records, field)?;
-        if port.get("owner")? == source
-            && matches!(port.get("logical")?.tuple(), Some([Value::Str(tag), Value::Str(nullability)])
-                if tag == "Int" && nullability == "non_null")
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// Compiled replay's single direct global aggregate over a source. MySQL
-/// Decimal SUM additionally needs the key proof on that exact source.
-pub fn mysql_compiled_spread_cell(
-    records: &_CompiledRecords,
-    entry: &Record,
-) -> _Compiled<Option<Address>> {
-    #[cfg(feature = "forge-hooks")]
-    if let Some(replaced) = crate::_project::forge_hooks::hook::<
-        fn(&_CompiledRecords, &Record) -> _Compiled<Option<Address>>,
-    >("aggregation.mysql_compiled_spread_cell")
-    {
-        return replaced(records, entry);
-    }
-    let empty = |value: &Value| matches!(value, Value::Tuple(items) if items.is_empty());
-    let text =
-        |value: &Value, expected: &str| matches!(value, Value::Str(item) if item == expected);
-    let owner = entry.get("declaration")?;
-    let terminal = entry
-        .get("terminal")?
-        .address()
-        .and_then(|address| records.get(address));
-    if !empty(entry.get("requests")?) || !empty(entry.get("retained")?) {
-        return Ok(None);
-    }
-    let Some(terminal) = terminal else {
-        return Ok(None);
-    };
-    if terminal.address.kind != "row"
-        || entry.get("exports")? != terminal.get("outputs")?
-        || _py_len(terminal.get("outputs")?)? != 1
-        || !text(terminal.get("stage")?, "projection")
-        || terminal.get("owner")? != owner
-        || !matches!(terminal.get("predicate")?, Value::None)
-        || _py_len(terminal.get("values")?)? != 1
-        || _py_kind(terminal.get("input")?)? != "aggregate"
-    {
-        return Ok(None);
-    }
-    let stage = _py_at(records, terminal.get("input")?)?;
-    let selected = _py_first(terminal.get("values")?)?;
-    let source = stage.get("input")?;
-    let stage_address = Value::Address(stage.address.clone());
-    if stage.get("owner")? != owner
-        || !text(stage.get("mode")?, "global")
-        || !empty(stage.get("keys")?)
-        || _py_len(stage.get("values")?)? != 1
-        || _py_len(stage.get("outputs")?)? != 1
-        || _py_kind(source)? != "source"
-        || _py_kind(&selected)? != "read"
-        || *_py_at(records, &selected)?.get("port")? != _py_first(stage.get("outputs")?)?
-        || _py_at(records, &selected)?.get("use")? != terminal.get("use")?
-        || *_py_at(records, terminal.get("use")?)?.get("producer")? != stage_address
-        || _py_at(records, stage.get("use")?)?.get("producer")? != source
-    {
-        return Ok(None);
-    }
-    let value = _py_at(records, &_py_first(stage.get("values")?)?)?;
-    if value.address.kind != "aggregate_value" {
-        return Ok(None);
-    }
-    let function = value.get("function")?;
-    let sum = text(function, "sum");
-    if !(matches!(function, Value::Str(f) if SPREAD_FUNCTIONS.contains(&f.as_str()))
-        || sum && value.get("logical")?.is_pair("Decimal", "nullable"))
-    {
-        return Ok(None);
-    }
-    let arguments = value.get("arguments")?;
-    if !empty(value.get("order_by")?)
-        || _py_len(arguments)? != 1
-        || _py_kind(&_py_first(arguments)?)? != "read"
-    {
-        return Ok(None);
-    }
-    let read = _py_at(records, &_py_first(arguments)?)?;
-    if read.get("use")? != stage.get("use")?
-        || !text(read.get("role")?, "value")
-        || _py_at(records, read.get("port")?)?.get("owner")? != source
-    {
-        return Ok(None);
-    }
-    if sum
-        && (!matches!(_py_at(records, read.get("port")?)?.get("logical")?.tuple(),
-                Some([Value::Str(tag), ..]) if tag == "Decimal")
-            || !mysql_compiled_decimal_sum_key(records, source)?)
-    {
-        return Ok(None);
-    }
-    Ok(Some(value.address.clone()))
-}
-
 /// py: `_project/project_sql_emission_aggregation.py:1379`
 pub fn _target_detail(function: &str) -> String {
     if GROUP_TEST_FUNCTIONS.contains(&function) {
@@ -1535,8 +1739,6 @@ pub fn resolved_filtered_problem(
     function: &str,
     inputs: &[(String, Option<Arc<Realization>>)],
     family: &str,
-    mysql_s03: bool,
-    mysql_sum: bool,
 ) -> Problem {
     let arity = if function == "filtered_sum" { 2 } else { 1 };
     if inputs.len() != arity
@@ -1551,16 +1753,7 @@ pub fn resolved_filtered_problem(
         if kind != "read" {
             return problem("PIE-B1003", "aggregate_argument_not_admitted");
         }
-        let found = resolved_argument_problem(
-            "sum",
-            true,
-            realization.as_deref(),
-            family,
-            mysql_sum,
-            false,
-            false,
-            mysql_s03,
-        );
+        let found = resolved_argument_problem("sum", true, realization.as_deref(), family, false);
         if found.is_some() {
             return found;
         }
@@ -1590,6 +1783,8 @@ pub fn signature_arity(function: &str, count: i64) -> bool {
         "count_distinct_tuple" => count > 1,
         "string_agg" | "quantile" | "filtered_sum" => count == 2,
         "filtered_count" | "group_any" | "group_all" => count == 1,
+        // The keys that a flag names are no values.
+        "grouping" | "grouping_id" => count == 0,
         _ => count <= 1,
     }
 }
@@ -1600,15 +1795,7 @@ pub fn string_agg_argument_problem(argument: &Realization) -> Problem {
     let realization = argument;
     if realization.tag != "Text"
         || realization.storage != rows::dict(&[("kind", "pg_text")])
-        || !TEXT_DOMAIN_KEYS
-            .iter()
-            .zip(["UTF8", "C", "NO PAD"])
-            .all(|(key, want)| {
-                realization
-                    .domain
-                    .get(*key)
-                    .is_some_and(|v| rows::str_is(v, want))
-            })
+        || !rows::declared_text("postgres", &realization.domain)
     {
         return problem("PIE-B1003", "string_agg_argument_not_admitted");
     }
@@ -1619,14 +1806,6 @@ pub fn string_agg_argument_problem(argument: &Realization) -> Problem {
 /// participates, never a narrower assertion in a source contract.
 pub(super) fn mysql_signed_int(value: &Realization) -> bool {
     !value.binding && mysql_summed_int(value)
-}
-
-/// The Int result of an operation that reads a header parameter: every value fits a signed Int
-/// once the binding has passed its range check.
-pub(super) fn mysql_bound_int(value: &Realization) -> bool {
-    value.binding
-        && value.storage == rows::dict(&[("kind", "my_signed_int")])
-        && mysql_summed_int(value)
 }
 
 /// An Int that a sum of rows or of a window reads, also one that a binding computes: such a
@@ -1655,20 +1834,13 @@ pub(super) fn mysql_distinct_member(value: &Realization) -> bool {
                 && rows::proven_int_bounds(value).is_some()
         }
         "Bool" => rows::bool_carrier("mysql", value),
+        "Duration" => durations::carried(value),
         "Text" => {
             value
                 .storage
                 .get("kind")
                 .is_some_and(|k| rows::str_is(k, "my_varchar"))
-                && TEXT_DOMAIN_KEYS
-                    .iter()
-                    .zip(["utf8mb4", "utf8mb4_0900_bin", "NO PAD"])
-                    .all(|(key, want)| {
-                        value
-                            .domain
-                            .get(*key)
-                            .is_some_and(|v| rows::str_is(v, want))
-                    })
+                && rows::declared_text("mysql", &value.domain)
         }
         _ => false,
     }
@@ -1680,10 +1852,7 @@ pub fn resolved_argument_problem(
     direct_reference: bool,
     realization: Option<&Realization>,
     family: &str,
-    mysql_sum: bool,
-    cell: bool,
     ranked: bool,
-    mysql_s03: bool,
 ) -> Problem {
     // Test seam: Python's `lambda function, *args: None if ... else law(...)`; a replacement
     // answers `Some(problem)` for the functions it takes and `None` for the law's own.
@@ -1694,6 +1863,9 @@ pub fn resolved_argument_problem(
     .and_then(|replaced| replaced(function))
     {
         return answer;
+    }
+    if FLAG_FUNCTIONS.contains(&function) {
+        return None;
     }
     let mut function = function;
     if function == "count_distinct_tuple" {
@@ -1748,7 +1920,6 @@ pub fn resolved_argument_problem(
             }
             if family == "mysql"
                 && rows::extended_expressions(family)
-                && direct_reference
                 && rows::float_carrier(realization, Some(family), false)
                 && !realization.binding
             {
@@ -1762,14 +1933,14 @@ pub fn resolved_argument_problem(
         );
     }
     if QUANTILE_FUNCTIONS.contains(&function) {
-        if family != "postgres" {
-            return problem("PIE-B1003", "quantile_not_admitted");
-        }
-        if tag == "Int" && int_kind(&["pg_int2", "pg_int4", "pg_int8"]) {
+        let admitted = match tag {
+            "Int" => family == "mysql" || int_kind(&["pg_int2", "pg_int4", "pg_int8"]),
+            "Float" => rows::float_carrier(realization, Some(family), false),
+            "Decimal" => rows::_decimal_parameters(family, realization).is_some(),
+            _ => false,
+        };
+        if admitted {
             return None;
-        }
-        if tag == "Float" {
-            return problem("PIE-B1004", "float_aggregate_range_proof_missing");
         }
         return problem(
             "PIE-B1003",
@@ -1780,26 +1951,29 @@ pub fn resolved_argument_problem(
         if family == "postgres"
             || family == "mysql"
                 && rows::extended_expressions(family)
-                && !direct_reference
                 && mysql_summed_int(realization)
-            || mysql_sum && direct_reference && rows::mysql_sum_operand(realization)
-            || mysql_s03 && direct_reference && rows::mysql_s03_operand(realization)
         {
             return None;
         }
         return problem("PIE-B1004", "sum_range_proof_missing");
     }
+    if matches!(function, "sum" | "avg") && tag == "Decimal" && rows::recovers(family) {
+        return problem(
+            "PIE-B1003",
+            format!("{function}_argument_type_not_admitted"),
+        );
+    }
     if function == "sum" && tag == "Decimal" {
-        if direct_reference
-            && (family == "postgres" || family == "mysql" && cell)
-            && rows::decimal_sum_parameters(family, realization).is_some()
-        {
+        if rows::decimal_sum(family, realization).is_some() {
             return None;
         }
-        return problem("PIE-B1004", "decimal_aggregate_range_proof_missing");
+        return problem("PIE-B1004", "decimal_sum_limit_exceeded");
     }
-    if matches!(function, "sum" | "avg") && tag == "Decimal" {
-        return problem("PIE-B1004", "decimal_aggregate_range_proof_missing");
+    if function == "avg" && tag == "Decimal" {
+        return match rows::decimal_mean(family, realization) {
+            Ok(_) => None,
+            Err((code, detail)) => problem(code, detail),
+        };
     }
     if matches!(function, "sum" | "avg") && tag == "Float" {
         if rows::extended_expressions(family)
@@ -1819,10 +1993,15 @@ pub fn resolved_argument_problem(
         }
         return group_key_problem(realization, false);
     }
-    if COUNTING_FUNCTIONS.contains(&function) && matches!(tag, "Timestamp" | "Date" | "UUID") {
+    if COUNTING_FUNCTIONS.contains(&function)
+        && matches!(tag, "Timestamp" | "Date" | "UUID" | "Duration" | "Instant")
+    {
         return grouping_problem(realization);
     }
-    if EXTREMA_FUNCTIONS.contains(&function) && matches!(tag, "Timestamp" | "Date") {
+    if EXTREMA_FUNCTIONS.contains(&function)
+        && matches!(tag, "Timestamp" | "Date" | "Duration" | "Instant")
+        || matches!(function, "sum" | "avg") && tag == "Duration"
+    {
         return grouping_problem(realization);
     }
     if tag != "Int" {
@@ -1862,10 +2041,14 @@ pub fn argument_cast(
     argument: Option<&Realization>,
 ) -> Option<String> {
     if QUANTILE_FUNCTIONS.contains(&function) {
-        if family != "postgres" || argument.is_none() {
-            panic!("PERCENTILE_CONT input cast requires a PostgreSQL argument");
-        }
-        return Some("pg_catalog.float8".to_owned());
+        let image = if family == "postgres" {
+            "pg_catalog.float8"
+        } else {
+            "DOUBLE"
+        };
+        return argument
+            .is_some_and(|argument| argument.tag == "Int")
+            .then(|| image.to_owned());
     }
     let function = if function == "filtered_sum" {
         "sum"
@@ -1881,14 +2064,14 @@ pub fn argument_cast(
     let Some(realization) = argument else {
         panic!("AVG or SUM input cast requires its proven Int argument");
     };
-    if realization.tag == "Decimal" && function == "sum" {
+    if matches!(realization.tag.as_str(), "Decimal" | "Duration") {
         return None;
     }
     if realization.tag != "Int" {
         panic!("AVG or SUM input cast requires its proven Int argument");
     }
     if function == "sum" {
-        return result_cast(family, function, argument, false);
+        return result_cast(family, function, argument, None);
     }
     Some(
         (if family == "postgres" {
@@ -1901,13 +2084,17 @@ pub fn argument_cast(
 }
 
 /// py: `_project/project_sql_emission_aggregation.py:1651`
-/// `argument` is the argument node's realization, or None.
+/// `argument` is the argument node's realization, or None, and `fraction` that of a `quantile`.
 pub fn result_cast(
     family: &str,
     function: &str,
     argument: Option<&Realization>,
-    window: bool,
+    fraction: Option<&Realization>,
 ) -> Option<String> {
+    if QUANTILE_FUNCTIONS.contains(&function) {
+        return decimal_quantile(family, argument, fraction)
+            .map(|quantile| rows::decimal_spelling(family, quantile.digits));
+    }
     if mysql_widened_extremum(family, function, argument) {
         return Some("SIGNED".to_owned());
     }
@@ -1920,13 +2107,6 @@ pub fn result_cast(
         }
         panic!("variance result cast requires its admitted argument");
     }
-    if family == "mysql"
-        && function == "sum"
-        && !window
-        && argument.is_some_and(|a| rows::decimal_sum_parameters(family, a).is_some())
-    {
-        return None;
-    }
     let function = if function == "filtered_sum" {
         "sum"
     } else {
@@ -1935,52 +2115,44 @@ pub fn result_cast(
     if function != "sum" || float_total_argument(family, argument) {
         return None;
     }
-    if family == "mysql"
-        && argument.is_some_and(|a| rows::mysql_s03_operand(a) || mysql_bound_int(a))
-    {
+    if let Some(sum) = argument.and_then(|argument| rows::decimal_sum(family, argument)) {
+        return Some(rows::decimal_spelling(family, sum.digits));
+    }
+    let summed = |argument: &Realization| argument.tag == "Duration" || mysql_summed_int(argument);
+    if family == "mysql" && argument.is_some_and(summed) {
         return None;
     }
     let (true, Some(realization)) = (family == "postgres", argument) else {
         panic!("SUM result cast requires a PostgreSQL Int argument");
     };
-    if realization.tag == "Decimal" {
-        let Some(result) =
-            rows::decimal_sum_realization(family, realization, &BoolOrStr::Bool(true))
-        else {
-            panic!("SUM result cast requires a qualified PostgreSQL Decimal");
-        };
-        let number = |key: &str| {
-            result
-                .storage
-                .get(key)
-                .and_then(rows::int_of)
-                .expect("storage[key]")
-        };
-        return Some(format!(
-            "pg_catalog.numeric({}, {})",
-            number("precision"),
-            number("scale")
-        ));
-    }
-    if realization.tag != "Int" {
+    if !matches!(realization.tag.as_str(), "Int" | "Duration") {
         panic!("SUM result cast requires a PostgreSQL Int argument");
     }
     Some("pg_catalog.int8".to_owned())
 }
 
-/// py: `_project/project_sql_emission_aggregation.py:1698`
-pub const MYSQL_SUM_GUARD: &[&[&str]] = &[
-    &["aggregate_guard_open", "CASE WHEN SUM("],
-    &[
-        "aggregate_guard_high",
-        ") > 9223372036854775807 THEN CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED) WHEN SUM(",
-    ],
-    &[
-        "aggregate_guard_low",
-        ") < -9223372036854775808 THEN CAST(-9223372036854775808 AS SIGNED) - CAST(1 AS SIGNED) ELSE CAST(SUM(",
-    ],
-    &["aggregate_guard_close", ") AS SIGNED) END"],
-];
+/// Whether the SQL of the aggregate `function` over `argument` gives 0 where there is nothing to add:
+/// `has_row` says that each of its groups or frames has a row.
+pub fn or_zero(function: &str, argument: Option<&Realization>, has_row: bool) -> bool {
+    use pietto_semantic::semantic::aggregates::{SumOverNothing, sum_over_nothing};
+    let never_none = argument.is_some_and(Realization::nullable_false);
+    function == "sum" && sum_over_nothing(never_none, has_row) == SumOverNothing::OrZero
+}
+
+/// The zero of a sum whose COALESCE stands around the whole of its SQL. PostgreSQL writes it around
+/// the call instead where a cast around it gives a Decimal its places.
+pub fn zero_around(family: &str, sum: &Realization) -> Option<&'static str> {
+    match (family, sum.tag == "Float") {
+        ("postgres", true) => Some(", 0.0)"),
+        ("postgres", false) => None,
+        (_, true) => Some(", 0e0)"),
+        (_, false) => Some(", 0)"),
+    }
+}
+
+/// What closes the MySQL `SUM(` of an Int: a DIV of the DECIMAL that it gives is a BIGINT, or error
+/// 1690 outside signed 64 bits.
+pub const MYSQL_INT_TOTAL: &str = ") DIV 1";
 
 /// How many further writings of an aggregate's operands bind placeholders of their own.
 pub fn operand_repeats(
@@ -2000,19 +2172,19 @@ pub fn operand_repeats(
     sum_repeats(family, function, tag.map(|value| value.tag.as_str()))
 }
 
-/// How often MySQL's guard or a Float total writes the operands of a sum or a mean again (`tag`:
-/// the argument's type).
+/// How often a Float total or the SUM and the COUNT of a Decimal or `Duration` average write the operands of a
+/// sum or a mean again (`tag`: the argument's type), and MySQL's COUNT that stands before a
+/// COUNT(DISTINCT ..) those of a `count_distinct`.
 pub fn sum_repeats(family: &str, function: &str, tag: Option<&str>) -> usize {
-    let guarded = function == "filtered_sum" || function == "sum" && tag == Some("Int");
-    if family == "mysql" && guarded {
-        MYSQL_SUM_GUARD.len() - 2
+    if function == "count_distinct" {
+        usize::from(family == "mysql")
     } else if matches!(function, "sum" | "avg") && tag == Some("Float") {
         (float_total(family, function).iter())
             .filter(|part| !matches!(part, TotalPart::Syntax(..)))
             .count()
             - 1
     } else {
-        0
+        usize::from(function == "avg" && matches!(tag, Some("Decimal" | "Duration")))
     }
 }
 
@@ -2043,6 +2215,7 @@ pub enum TotalPart {
 /// DOUBLE. The sum of the halves is in range when the sum is; doubled, it is that sum, or error
 /// 1690 past the largest DOUBLE, whatever stored it. A half loses the last bit of a subnormal
 /// value, so a sum below 1e300, which no overflow gives, is read as it is.
+// server fault: float-sum-past-the-largest, average-fails-by-its-squares
 pub fn float_total(family: &str, function: &str) -> &'static [TotalPart] {
     use TotalPart::{Count, Halves, Sum, Syntax};
     match (family, function) {
@@ -2087,13 +2260,60 @@ pub fn totals_float(ast: &Ast, family: &str, column: &AggregateValueColumn) -> b
             .is_some_and(|argument| rows::realization_of(ast, argument, family).tag == "Float")
 }
 
+/// `rows::exact_mean_recipe` of a value column that is the average of a Decimal or a `Duration`.
+pub fn exact_mean(
+    ast: &Ast,
+    family: &str,
+    column: &AggregateValueColumn,
+    site: Option<(i64, i64)>,
+) -> Option<String> {
+    let argument = column
+        .argument
+        .as_ref()
+        .filter(|_| column.function == "avg")?;
+    let value = rows::realization_of(ast, argument, family);
+    rows::exact_mean_recipe(family, &value, site)
+}
+
+/// The averaged values that the column of an aggregate carries (`StageColumn::mean`): those of a
+/// Decimal `avg` inside an expression, not of one that is a select item of its own.
+pub fn carried_mean(
+    ast: &Ast,
+    source: &plan_aggregation::Aggregate,
+    function: &str,
+    argument: Option<&Realization>,
+) -> Option<Arc<Realization>> {
+    let inside = matches!(
+        plan_aggregation::aggregate_key(ast, source),
+        pietto_plan::py::SelectItemOrCallExpr::CallExpr(_)
+    );
+    let argument = argument.filter(|value| function == "avg" && value.tag == "Decimal");
+    argument.filter(|_| inside).cloned().map(Arc::new)
+}
+
 /// py: `_project/project_sql_emission_aggregation.py:1725`
-pub fn aggregate_evidence(family: &str, function: &str, argument_tag: Option<&str>) -> Vec<String> {
-    if matches!(function, "sum" | "filtered_sum") && argument_tag == Some("Int") {
+/// `fraction` is the realization of that of a `quantile`.
+pub fn aggregate_evidence(
+    family: &str,
+    function: &str,
+    argument: Option<&Realization>,
+    fraction: Option<&Realization>,
+) -> Vec<String> {
+    let argument_tag = argument.map(|argument| argument.tag.as_str());
+    if matches!(function, "sum" | "filtered_sum")
+        && matches!(argument_tag, Some("Int" | "Duration"))
+    {
         return vec![rows::TARGET_CHECKED_SIGNED64.to_owned()];
     }
-    if function == "sum" && argument_tag == Some("Decimal") {
-        return vec![rows::TARGET_CHECKED_DECIMAL.to_owned()];
+    if let Some(argument) = argument.filter(|argument| argument.tag == "Decimal") {
+        let checked = match function {
+            "sum" => rows::decimal_sum(family, argument).is_some_and(|sum| sum.checked),
+            "avg" => rows::decimal_mean(family, argument).is_ok_and(|mean| mean.checked),
+            "median" | "quantile" => decimal_quantile(family, Some(argument), fraction)
+                .is_some_and(|quantile| quantile.checked),
+            _ => false,
+        };
+        return Vec::from_iter(checked.then(|| rows::TARGET_CHECKED_DECIMAL.to_owned()));
     }
     if family == "postgres" && function == "avg" && argument_tag == Some("Float") {
         // Its `/` fails too when a mean that is not zero rounds to zero.
@@ -2101,6 +2321,13 @@ pub fn aggregate_evidence(family: &str, function: &str, argument_tag: Option<&st
             rows::TARGET_CHECKED_BINARY64.to_owned(),
             rows::TARGET_CHECKED_BINARY64_UNDERFLOW.to_owned(),
         ];
+    }
+    if family == "postgres"
+        && QUANTILE_FUNCTIONS.contains(&function)
+        && argument_tag == Some("Float")
+    {
+        // Its `*` fails when a value that is not zero times its weight rounds to zero.
+        return vec![rows::TARGET_CHECKED_BINARY64_UNDERFLOW.to_owned()];
     }
     if (matches!(function, "sum" | "avg") || SPREAD_FUNCTIONS.contains(&function))
         && argument_tag == Some("Float")
@@ -2343,7 +2570,7 @@ pub fn _stage_bound(
         || grouped != !ordered_keys.is_empty()
         || ordered_values.is_empty()
         || stage.empty_input.value()
-            != (if grouped {
+            != (if grouped && !stage.sets.iter().any(Vec::is_empty) {
                 "no_groups"
             } else {
                 "one_global_row"
@@ -2807,7 +3034,11 @@ pub fn ranked_records(
         let mut fields = Vec::new();
         for item in _py_iter(_py_at(records, &value)?.get("order_by")?)? {
             let item = _py_at(records, &item)?;
-            fields.push((origin(item.get("value")?)?, item.get("direction")?.clone()));
+            let order = Value::Tuple(vec![
+                item.get("direction")?.clone(),
+                item.get("nulls")?.clone(),
+            ]);
+            fields.push((origin(item.get("value")?)?, order));
         }
         if !lists.contains(&fields) {
             lists.push(fields);
@@ -2863,7 +3094,7 @@ pub enum CompiledArgument {
 pub type CompiledAggregateArgument = (
     Option<CompiledArgument>,
     Vec<rows::RowValue>,
-    Vec<(rows::RowValue, String)>,
+    Vec<(rows::RowValue, String, NullOrder)>,
     Vec<SumOperands>,
 );
 
@@ -2899,12 +3130,24 @@ pub fn _ranked_compiled_stage(
     }))
 }
 
+fn compiled_order(items: &[(rows::RowValue, String, NullOrder)]) -> Vec<Arc<AggregateOrderItem>> {
+    let item = |(value, direction, nulls): &(rows::RowValue, String, NullOrder)| {
+        Arc::new(AggregateOrderItem {
+            value: value.clone(),
+            direction: direction.clone(),
+            nulls: *nulls,
+        })
+    };
+    items.iter().map(item).collect()
+}
+
 /// py: `_project/project_sql_emission_aggregation.py:2672`
 /// Realize resolved aggregate inputs with the same R12/R13 laws.
 pub fn build_compiled_stage(
     plan: &pietto_plan::_project::project_sql_plan::CompiledSQLPlan,
     record: &Record,
     arguments: &[CompiledAggregateArgument],
+    again: &[Vec<CompiledAggregateArgument>],
 ) -> _Compiled<(
     Vec<crate::_project::project_sql_emission_ast::RowColumn>,
     Arc<AggregateStage>,
@@ -2919,13 +3162,14 @@ pub fn build_compiled_stage(
             &pietto_plan::_project::project_sql_plan::CompiledSQLPlan,
             &Record,
             &[CompiledAggregateArgument],
+            &[Vec<CompiledAggregateArgument>],
         ) -> _Compiled<(
             Vec<crate::_project::project_sql_emission_ast::RowColumn>,
             Arc<AggregateStage>,
         )>,
     >("aggregation.build_compiled_stage")
     {
-        return replaced(plan, record, arguments);
+        return replaced(plan, record, arguments, again);
     }
     use crate::_project::project_sql_emission_ast::RowColumn;
     use crate::_project::project_sql_emission_results::PortObject;
@@ -2952,40 +3196,10 @@ pub fn build_compiled_stage(
             .get(&plan.ir.completed.root.description.query)
             .ok_or_else(key_error)
     };
-    let cell = if family == "mysql" {
-        mysql_compiled_spread_cell(records, query()?)?
-    } else {
-        None
-    };
     let stage: AggregationObject = OrCompiled::Compiled(Arc::new(CompiledAggregateSubject {
         r#ref: reference(&record.address)?,
     }));
     let outputs = _py_iter(record.get("outputs")?)?;
-    // S02/S03: the stage's MySQL sum and conditional sum cells, derived once and only beside one.
-    let mut summed = false;
-    if family == "mysql" {
-        for address in &outputs {
-            if _py_at(records, address)?
-                .get("source")?
-                .address()
-                .map(|a| a.kind.as_str())
-                == Some("aggregate_value")
-                && matches!(_output_source(records, address)?.get("function")?,
-                    Value::Str(f) if f == "sum" || f == "filtered_sum")
-            {
-                summed = true;
-                break;
-            }
-        }
-    }
-    let (mysql_sums, mysql_s03) = if summed {
-        (
-            rows::mysql_compiled_cells(records, query()?)?.1,
-            rows::mysql_s03_compiled(records, query()?)?,
-        )
-    } else {
-        Default::default()
-    };
     let mut keys: Vec<StageKey> = Vec::new();
     let mut values: Vec<Arc<AggregateValueColumn>> = Vec::new();
     let mut columns: Vec<RowColumn> = Vec::new();
@@ -3038,6 +3252,10 @@ pub fn build_compiled_stage(
             let read = key.column.clone();
             let subject: KeyObject = OrCompiled::Compiled(subject);
             let mut column = (*read).clone();
+            column.realization = (facts.get(address.address().ok_or_else(key_error)?))
+                .ok_or_else(key_error)?
+                .realization
+                .clone();
             column.position = position;
             column.name = name.clone();
             column.terminal = port.r#ref.clone().into();
@@ -3065,29 +3283,23 @@ pub fn build_compiled_stage(
             columns.push(RowColumn::AggregateKey(column));
             continue;
         }
-        let order_by: Vec<Arc<AggregateOrderItem>> = order_by_values
-            .iter()
-            .map(|(value, direction)| {
-                Arc::new(AggregateOrderItem {
-                    value: value.clone(),
-                    direction: direction.clone(),
-                })
-            })
-            .collect();
-        let function = match expression.get("function")? {
-            Value::Str(function) if SPELLING.iter().any(|(name, _)| name == function) => {
-                function.as_str()
-            }
+        let order_by = compiled_order(order_by_values);
+        let (function, carried) = match expression.get("function")? {
+            Value::Str(function) => aggregate_function(function),
             _ => return fail("COMPILED_AGGREGATE_SIGNATURE"),
         };
-        if argument.is_none() && function != "count" {
+        if !SPELLING.iter().any(|(name, _)| *name == function) {
+            return fail("COMPILED_AGGREGATE_SIGNATURE");
+        }
+        let flags = compiled_flag_keys(records, &expression.address)?;
+        let flag = FLAG_FUNCTIONS.contains(&function);
+        if flag == flags.is_empty() || argument.is_none() && function != "count" && !flag {
             return fail("COMPILED_AGGREGATE_SIGNATURE");
         }
         let realized =
             |value: &rows::RowValue, family: &str| rows::realization_of(&ast, value, family);
         let directed =
             |order: &AggregateOrderItem| matches!(order.direction.as_str(), "asc" | "desc");
-        let at = &expression.address;
         let refused = if function == "string_agg" {
             let argument = argument.expect("checked above");
             delimiters.len() != 1
@@ -3110,8 +3322,6 @@ pub fn build_compiled_stage(
                             argument,
                             delimiters.first().unwrap_or(argument),
                             family,
-                            mysql_s03.contains(at),
-                            mysql_sums.contains(at),
                         )
                         .is_some()
                 }
@@ -3120,9 +3330,10 @@ pub fn build_compiled_stage(
             // Every field of a distinct-tuple count, the first included.
             delimiters.is_empty()
                 || !order_by.is_empty()
-                || argument.into_iter().chain(delimiters).any(|member| {
-                    argument_problem(function, member, family, false, false, false, false).is_some()
-                })
+                || argument
+                    .into_iter()
+                    .chain(delimiters)
+                    .any(|member| argument_problem(function, member, family, false).is_some())
         } else if ORDERED_VALUE_FUNCTIONS.contains(&function) {
             // A MySQL `first` or `last` is ranked only in the statement `ranked_records`
             // names, by a non-null BIGINT key at most.
@@ -3138,8 +3349,7 @@ pub fn build_compiled_stage(
             !delimiters.is_empty()
                 || order_by.is_empty()
                 || argument.is_some_and(|argument| {
-                    argument_problem(function, argument, family, false, false, ranked, false)
-                        .is_some()
+                    argument_problem(function, argument, family, ranked).is_some()
                 })
                 || order_by.iter().any(|order| {
                     order_key_problem(function, family, &realized(&order.value, family)).is_some()
@@ -3147,23 +3357,17 @@ pub fn build_compiled_stage(
                 })
         } else if delimiters.len() != usize::from(function == "quantile")
             || delimiters.iter().any(|fraction| {
-                !_input_terminals(fraction).is_empty() || realized(fraction, family).tag != "Float"
+                !_input_terminals(fraction).is_empty()
+                    || !admitted_fraction(family, argument.and_then(node_realization), fraction)
+                    || realized(fraction, family).tag
+                        != fraction_type(argument.and_then(node_realization))
             })
         {
             // Only a `quantile` has a second argument value: its fraction.
             true
         } else {
             argument.is_some_and(|argument| {
-                argument_problem(
-                    function,
-                    argument,
-                    family,
-                    mysql_sums.contains(at),
-                    cell.as_ref() == Some(at),
-                    false,
-                    mysql_s03.contains(at),
-                )
-                .is_some()
+                argument_problem(function, argument, family, false).is_some()
             })
         };
         if refused {
@@ -3177,8 +3381,11 @@ pub fn build_compiled_stage(
             fact.value_type.resolved_type.name.clone(),
             rows::nullability(fact.value_type.nullability),
         );
+        let fraction = (delimiters.first().filter(|_| function == "quantile"))
+            .map(|fraction| realized(fraction, family));
+        let fraction = fraction.as_deref();
         let (expected, problem) =
-            result_realization(family, function, argument_realization, &retained, false);
+            result_realization(family, function, argument_realization, fraction, &retained);
         let realization = match (problem, expected) {
             (None, Some(expected)) => {
                 let realization = fact
@@ -3233,13 +3440,24 @@ pub fn build_compiled_stage(
             aggregate: Some(subject.clone()),
             function: Some(function.to_owned()),
         }));
+        if carried {
+            let Some(averaged) = argument_realization.filter(|value| value.tag == "Decimal") else {
+                return fail("COMPILED_AGGREGATE_SIGNATURE");
+            };
+            terminal.mean = Some(Arc::new(averaged.clone()));
+        }
         let tuple = function == "count_distinct_tuple";
+        let has_row = !keys.is_empty()
+            && (function != "sum"
+                || !compiled_grouping_sets(records, &record.address)?
+                    .iter()
+                    .any(Vec::is_empty));
         let column = Arc::new(AggregateValueColumn {
             ordinal: position,
             export: OrCompiled::Compiled(port.clone()),
             aggregate: subject,
             function: function.to_owned(),
-            spelling: spelling(family, function),
+            spelling: spelling(family, function, argument_realization),
             distinct: DISTINCT_FUNCTIONS.contains(&function),
             argument_cast: argument_cast(family, function, argument_realization),
             argument: argument.cloned(),
@@ -3252,17 +3470,49 @@ pub fn build_compiled_stage(
                 delimiters.first().cloned()
             },
             order_by,
-            result_cast: result_cast(family, function, argument_realization, false),
+            result_cast: result_cast(family, function, argument_realization, fraction),
+            flags,
+            again: Vec::new(),
             extra_arguments: if tuple {
                 delimiters.clone()
             } else {
                 Vec::new()
             },
             repeats: repeats.clone(),
+            or_zero: or_zero(function, argument_realization, has_row),
         });
-        values.push(column.clone());
-        columns.push(RowColumn::AggregateValue(column));
+        values.push(column);
     }
+    // The writings of the further SELECTs of grouping sets, where one holds a placeholder.
+    for (place, column) in values.iter_mut().enumerate() {
+        if !column.holds_placeholder() {
+            continue;
+        }
+        let own = AggregateValueColumn::clone(column);
+        let mut writings = Vec::new();
+        for operands in again {
+            let (argument, rest, order_by, repeats) = operands.get(place).ok_or_else(key_error)?;
+            let argument = match argument {
+                Some(CompiledArgument::Value(value)) => Some(value.clone()),
+                None => None,
+                Some(CompiledArgument::Nested(_)) => return Err(SchemaError::Python("TypeError")),
+            };
+            let tuple = own.function == "count_distinct_tuple";
+            writings.push(Arc::new(AggregateValueColumn {
+                argument,
+                delimiter: rest.first().filter(|_| !tuple).cloned(),
+                extra_arguments: if tuple { rest.clone() } else { Vec::new() },
+                order_by: compiled_order(order_by),
+                repeats: repeats.clone(),
+                ..own.clone()
+            }));
+        }
+        *column = Arc::new(AggregateValueColumn {
+            again: writings,
+            ..own
+        });
+    }
+    columns.extend(values.iter().cloned().map(RowColumn::AggregateValue));
     if outputs.len() != arguments.len() {
         return Err(SchemaError::Python("ValueError"));
     }
@@ -3273,7 +3523,8 @@ pub fn build_compiled_stage(
     if keys.is_empty() == (mode == "grouped") {
         return fail("COMPILED_AGGREGATE_MODE");
     }
-    let empty_input = if mode == "grouped" {
+    let sets = compiled_grouping_sets(records, &record.address)?;
+    let empty_input = if mode == "grouped" && !sets.iter().any(Vec::is_empty) {
         "no_groups"
     } else {
         "one_global_row"
@@ -3286,6 +3537,7 @@ pub fn build_compiled_stage(
             values,
             mode,
             empty_input: empty_input.to_owned(),
+            sets,
         }),
     ))
 }
@@ -3314,19 +3566,15 @@ fn absent(dict: &rows::Dict, key: &str) -> bool {
 /// One group determinant's retained logical tag and nullability.
 pub fn key_logical(key: &plan_aggregation::GroupKey) -> Option<(String, BoolOrStr)> {
     use pietto_plan::_project::project_sql_plan_aggregation::GroupKey as K;
-    use pietto_project_core::_project::model::ProjectResolvedTypeKind;
     let field = match key {
         K::ProjectGroupKeyFact(fact) => Some(fact.key_field()),
         K::ProjectComputedGroupKeyFact(fact) => Some(fact.key_field.clone()),
         _ => None,
     };
     if let Some(field) = field {
-        if field.resolved_type.kind != ProjectResolvedTypeKind::Builtin {
-            return None;
-        }
         // `FIELD_NULLABILITY.get` covers every field nullability member.
         return Some((
-            field.resolved_type.name.clone(),
+            enums::field_tag(&field.resolved_type)?.to_owned(),
             crate::_project::project_sql_emission_sets::NULLABILITY(field.nullability),
         ));
     }
@@ -3335,20 +3583,19 @@ pub fn key_logical(key: &plan_aggregation::GroupKey) -> Option<(String, BoolOrSt
         K::ProjectJoinedComputedGroupKeyOccurrence(o) => &o.value_type,
         _ => unreachable!("matched above"),
     };
-    known_builtin(value_type)
+    known_type(value_type)
 }
 
-/// `(value_type.resolved_type.name, VALUE_NULLABILITY[...])` of a KNOWN builtin value type.
-fn known_builtin(
+/// The tag and `VALUE_NULLABILITY[...]` of a KNOWN value type, a builtin or an `enum`.
+pub(super) fn known_type(
     value_type: &pietto_semantic::semantic::model::ValueType,
 ) -> Option<(String, BoolOrStr)> {
-    use pietto_semantic::semantic::model::{TypeKind, ValueTypeKind};
-    if value_type.kind != ValueTypeKind::Known || value_type.resolved_type.kind != TypeKind::Builtin
-    {
+    use pietto_semantic::semantic::model::ValueTypeKind;
+    if value_type.kind != ValueTypeKind::Known {
         return None;
     }
     Some((
-        value_type.resolved_type.name.clone(),
+        enums::value_tag(&value_type.resolved_type)?.to_owned(),
         VALUE_NULLABILITY(value_type.nullability),
     ))
 }
@@ -3356,7 +3603,7 @@ fn known_builtin(
 /// py: `_project/project_sql_emission_aggregation.py:810`
 /// The aggregate result's own retained logical tag and nullability.
 pub fn result_value(source: &Aggregate) -> Option<(String, BoolOrStr)> {
-    known_builtin(&plan_aggregation::result_type(source))
+    known_type(&plan_aggregation::result_type(source))
 }
 
 /// py: `_project/project_sql_emission_aggregation.py:1066`
@@ -3395,8 +3642,27 @@ fn reads_field(value: &rows::RowValue) -> bool {
     }
 }
 
+/// The type of the fraction of a quantile: that of its position, which is exact among Decimals.
+pub fn fraction_type(argument: Option<&Realization>) -> &'static str {
+    match argument {
+        Some(argument) if argument.tag == "Decimal" => "Decimal",
+        _ => "Float",
+    }
+}
+
+/// Whether a quantile of `argument` takes this fraction. A header parameter can bring one outside
+/// 0.0 to 1.0, which only `PERCENTILE_CONT` refuses, PostgreSQL's SQL of an Int.
+fn admitted_fraction(
+    family: &str,
+    argument: Option<&Realization>,
+    fraction: &rows::RowValue,
+) -> bool {
+    !rows::mysql_reads_slot(fraction)
+        || family == "postgres" && argument.is_some_and(|argument| argument.tag == "Int")
+}
+
 /// `argument.realization` of a node that has one (a constant chain has none).
-fn node_realization(value: &rows::RowValue) -> Option<&Realization> {
+pub fn node_realization(value: &rows::RowValue) -> Option<&Realization> {
     match value {
         rows::RowValue::SQLStageReference(v) => Some(&v.realization),
         rows::RowValue::SQLOperation(v) => Some(&v.realization),
@@ -3408,6 +3674,14 @@ fn node_realization(value: &rows::RowValue) -> Option<&Realization> {
     }
 }
 
+/// Whether MySQL's SQL may write a value once only: it reads a `?`, which is one read, or another
+/// relation.
+fn reads_once(value: &rows::RowValue) -> bool {
+    rows::mysql_reads_slot(value)
+        || (rows::value_nodes(value).iter())
+            .any(|node| matches!(node, rows::RowValue::SQLBlockRead(_)))
+}
+
 /// py: `_project/project_sql_emission_aggregation.py:1089`
 /// R13 admits one established field per aggregate argument, or one admitted row expression
 /// (see the Python docstring).
@@ -3415,24 +3689,20 @@ pub fn argument_problem(
     function: &str,
     argument: &rows::RowValue,
     family: &str,
-    mysql_sum: bool,
-    cell: bool,
     ranked: bool,
-    mysql_s03: bool,
 ) -> Problem {
     if !reads_field(argument) {
         return Some(problem_of("PIE-B1003", "aggregate_argument_not_admitted"));
     }
-    resolved_argument_problem(
-        function,
-        matches!(argument, rows::RowValue::SQLStageReference(_)),
-        node_realization(argument),
-        family,
-        mysql_sum,
-        cell,
-        ranked,
-        mysql_s03,
-    )
+    // MySQL took a quantile and a computed argument after 0.1.11.
+    let direct = matches!(argument, rows::RowValue::SQLStageReference(_));
+    if rows::recovers(family) && (QUANTILE_FUNCTIONS.contains(&function) || !direct) {
+        return Some(problem_of("PIE-B1003", "aggregate_argument_not_admitted"));
+    }
+    if family == "mysql" && QUANTILE_FUNCTIONS.contains(&function) && reads_once(argument) {
+        return Some(problem_of("PIE-B1003", "aggregate_argument_not_admitted"));
+    }
+    resolved_argument_problem(function, direct, node_realization(argument), family, ranked)
 }
 
 /// py: `_project/project_sql_emission_aggregation.py:1325`
@@ -3444,8 +3714,6 @@ pub fn filtered_problem(
     argument: &rows::RowValue,
     test: &rows::RowValue,
     family: &str,
-    mysql_s03: bool,
-    mysql_sum: bool,
 ) -> Problem {
     // `value is not test`: the argument of a `filtered_count` or a group test IS its test.
     let same = std::ptr::eq(node_address(argument), node_address(test));
@@ -3465,16 +3733,8 @@ pub fn filtered_problem(
         let rows::RowValue::SQLStageReference(reference) = argument else {
             return Some(problem_of("PIE-B1003", "aggregate_argument_not_admitted"));
         };
-        let problem = resolved_argument_problem(
-            "sum",
-            true,
-            Some(&reference.realization),
-            family,
-            mysql_sum,
-            false,
-            false,
-            mysql_s03,
-        );
+        let problem =
+            resolved_argument_problem("sum", true, Some(&reference.realization), family, false);
         if problem.is_some() {
             return problem;
         }
@@ -3552,7 +3812,6 @@ pub fn build_stage(
         .unwrap_or_else(|raised| panic!("{}: {}", raised.class, raised.message));
     let family = request.family.as_str();
     let ranked = ranked && ranked_inputs(ast, &plan, available, keys, values, reference_type);
-    let scalar = crate::_project::project_sql_emission_ast::scalar_columns(available);
     let scope: rows::RowScope = available
         .iter()
         .map(|(port, read)| {
@@ -3571,20 +3830,6 @@ pub fn build_stage(
         };
     let mut columns: Vec<RowColumn> = Vec::new();
     let mut key_columns: Vec<StageKey> = Vec::new();
-    // S02: whether this stage can hold a MySQL sum(Int) cell, asked once.
-    let key_reads: Vec<Option<Arc<rows::StageColumn>>> = keys
-        .iter()
-        .map(|key| match available.get(&key.input) {
-            Some(Read::StageColumn(c)) => Some(c.clone()),
-            _ => None,
-        })
-        .collect();
-    let mysql_sums =
-        family == "mysql" && rows::mysql_sum_query(ast, &plan, stage, &key_reads, &scalar);
-    // S03: whether the statement is a paired sum form, whose every sum and conditional sum is
-    // in its cell, or (MC G8) a chain of levels, whose every sum is, asked once.
-    let mysql_s03 = family == "mysql"
-        && (rows::mysql_s03_statement(ast, request) || rows::mysql_g8_statement(ast, request));
     for (index, key) in keys.iter().enumerate() {
         let export = &exports[index];
         let Some(read) = available.get(&key.input) else {
@@ -3606,8 +3851,9 @@ pub fn build_stage(
         let read = match read {
             Read::NestedRead(read) => {
                 // A nested key (D73.05) groups by its count and every child array: PostgreSQL
-                // compares array elements by their decoded values.
-                if family != "postgres" {
+                // compares array elements by their decoded values. A total over the key would need
+                // carriers that say None.
+                if family != "postgres" || stage.totals(index) {
                     return refuse(
                         "PIE-B1003",
                         "group_key_type_not_admitted",
@@ -3647,10 +3893,18 @@ pub fn build_stage(
         }
         let label = format!("c{index}");
         let mut column = (*read).clone();
+        column.realization = Some(rows::binary_realization(read.realization()));
         column.position = index as i64;
         column.name = label.clone();
         column.terminal = export.r#ref.clone().into();
         column.scope = None;
+        if stage.totals(index) {
+            // None in the rows that total the key: neither the constant nor the never-None value
+            // that its input column holds.
+            column.literal = None;
+            column.realization = (column.realization)
+                .map(|shown| rows::with_nullable(&shown, BoolOrStr::Bool(true)));
+        }
         column.aggregate = Some(Arc::new(AggregateOrigin {
             kind: "group_key".to_owned(),
             aggregation: stage.clone().into(),
@@ -3753,16 +4007,24 @@ pub fn build_stage(
         let mut argument = None;
         let mut delimiter = None;
         let mut extra_arguments = Vec::new();
-        if function == "count_distinct_tuple" {
+        let mut flags = Vec::new();
+        if FLAG_FUNCTIONS.contains(&function) {
+            let call = plan_aggregation::aggregate_call(ast, &value.source);
+            let items: Vec<_> = keys.iter().map(|key| group_key_item(&key.source)).collect();
+            // MySQL has no GROUPING without ROLLUP: a flag of a plain GROUP BY is a constant by now.
+            let places = flag_places(ast, &items, call).filter(|_| !stage.sets.is_empty());
+            let Some(places) = places else {
+                return fail("PIE-B1001", "internal_flag_of_no_key");
+            };
+            flags = places;
+        } else if function == "count_distinct_tuple" {
             if !rows::extended_expressions(family) {
                 return fail("PIE-B1003", "count_distinct_tuple_not_admitted");
             }
             let mut realized = Vec::new();
             for argument_ref in &value.arguments {
                 let current = build(argument_ref, uses).map_err(refused)?;
-                if let Some((code, detail)) =
-                    argument_problem(function, &current, family, false, false, false, false)
-                {
+                if let Some((code, detail)) = argument_problem(function, &current, family, false) {
                     return fail(&code, &detail);
                 }
                 realized.push(current);
@@ -3796,32 +4058,25 @@ pub fn build_stage(
                     test = build(&value.arguments[1], uses).map_err(refused)?;
                     delimiter = Some(test.clone());
                 }
-                let mysql_sum = mysql_sums
-                    && function == "filtered_sum"
-                    && rows::mysql_filtered_sum_cell(ast, value, &current, &test);
-                if !rows::extended_expressions(family)
-                    && !(function == "filtered_sum" && (mysql_s03 || mysql_sum))
-                {
+                if !rows::extended_expressions(family) {
                     return fail("PIE-B1003", &_target_detail(function));
                 }
-                filtered_problem(ast, function, &current, &test, family, mysql_s03, mysql_sum)
+                filtered_problem(ast, function, &current, &test, family)
             } else {
-                let mysql_sum =
-                    mysql_sums && function == "sum" && rows::mysql_sum_cell(ast, value, &current);
-                let cell =
-                    family == "mysql" && mysql_global_cell(ast, &plan, value, function, &current);
-                argument_problem(
-                    function, &current, family, mysql_sum, cell, ranked, mysql_s03,
-                )
+                argument_problem(function, &current, family, ranked)
             };
             if let Some((code, detail)) = problem {
                 return fail(&code, &detail);
             }
             if function == "quantile" {
-                // Its fraction, a Float literal from 0.0 to 1.0, reads no row.
+                // Its fraction, a literal from 0.0 to 1.0 or a header parameter, reads no row.
                 let fraction = build(&value.arguments[1], uses).map_err(refused)?;
+                if !admitted_fraction(family, node_realization(&current), &fraction) {
+                    return fail("PIE-B1003", "aggregate_argument_not_admitted");
+                }
                 if !_input_terminals(&fraction).is_empty()
-                    || rows::realization_of(ast, &fraction, family).tag != "Float"
+                    || rows::realization_of(ast, &fraction, family).tag
+                        != fraction_type(node_realization(&current))
                 {
                     return fail("PIE-B1003", "aggregate_signature_not_admitted");
                 }
@@ -3846,16 +4101,37 @@ pub fn build_stage(
             order_by.push(Arc::new(AggregateOrderItem {
                 value: current,
                 direction,
+                nulls: ast.get(*item).null_order(),
             }));
         }
         let Some(retained) = result_value(&value.source) else {
             return fail("PIE-B1004", "aggregate_result_type_missing");
         };
         let argument_realization = argument.as_ref().and_then(node_realization);
+        let fraction = (delimiter.as_ref().filter(|_| function == "quantile"))
+            .map(|fraction| rows::realization_of(ast, fraction, family));
+        let fraction = fraction.as_deref();
         let (realization, refusal) =
-            result_realization(family, function, argument_realization, &retained, false);
+            result_realization(family, function, argument_realization, fraction, &retained);
         let Some(realization) = realization else {
             let (code, detail) = refusal.expect("AssertionError: a refusal has its problem");
+            if QUANTILE_FUNCTIONS.contains(&function) && !detail.starts_with("internal_") {
+                // Too many digits for the target, at the fraction that adds them.
+                let at = arguments.get(1);
+                let place = at.map_or(location.clone(), |at| ast.node(at.raw()).span().cloned());
+                let refused = argument_realization
+                    .and_then(|value| rows::_decimal_parameters(family, value))
+                    .zip(fraction_places(family, fraction));
+                let way = refused.map(|((precision, scale), places)| {
+                    let value = DecimalType { precision, scale };
+                    let holds =
+                        |value, places| rows::quantile_digits(family, value, places).is_ok();
+                    let mut way = fewer_digits(value, places, at.is_some(), holds) + ".";
+                    way[..1].make_ascii_uppercase();
+                    way
+                });
+                return Err(hinted_problem(&code, &detail, &value.r#ref, place, way));
+            }
             return fail(&code, &detail);
         };
         let mut repeats = Vec::new();
@@ -3906,15 +4182,18 @@ pub fn build_stage(
             aggregate: Some(value.clone().into()),
             function: Some(function.to_owned()),
         }));
+        column.mean = carried_mean(ast, &value.source, function, argument_realization);
+        let has_row = stage.empty_input == ProjectSQLAggregateEmptyInput::NoGroups;
+        let or_zero = or_zero(function, argument_realization, has_row);
         Ok(Arc::new(AggregateValueColumn {
             ordinal: index as i64,
             export: export.clone().into(),
             aggregate: value.clone().into(),
             function: function.to_owned(),
-            spelling: spelling(family, function),
+            spelling: spelling(family, function, argument_realization),
             distinct: DISTINCT_FUNCTIONS.contains(&function),
             argument_cast: argument_cast(family, function, argument_realization),
-            result_cast: result_cast(family, function, argument_realization, false),
+            result_cast: result_cast(family, function, argument_realization, fraction),
             argument,
             symbol: SQLSymbol::new(index as i64 + 1, export.r#ref.clone(), label.clone()),
             label,
@@ -3923,23 +4202,52 @@ pub fn build_stage(
             order_by,
             extra_arguments,
             repeats,
+            flags,
+            again: Vec::new(),
+            or_zero,
         }))
     };
     let mut problems = Vec::new();
     let mut value_columns = Vec::new();
     for (offset, value) in values.iter().enumerate() {
         match value_column(offset, value) {
-            Ok(column) => {
-                columns.push(RowColumn::AggregateValue(column.clone()));
-                value_columns.push(column);
-            }
+            Ok(column) => value_columns.push(column),
             Err(blocker) => problems.push(blocker),
+        }
+    }
+    let mut realized = AggregateStage {
+        aggregation: stage.clone().into(),
+        keys: key_columns,
+        values: value_columns,
+        mode: stage.mode.value().to_owned(),
+        empty_input: stage.empty_input.value().to_owned(),
+        sets: stage.sets.clone(),
+    };
+    if problems.is_empty() && family == "mysql" && !stage.sets.is_empty() {
+        let mut again: Vec<Vec<_>> = vec![Vec::new(); values.len()];
+        for _ in 1..realized.selects().len() {
+            for (offset, value) in values.iter().enumerate() {
+                if realized.values[offset].holds_placeholder() {
+                    match value_column(offset, value) {
+                        Ok(column) => again[offset].push(column),
+                        Err(blocker) => problems.push(blocker),
+                    }
+                }
+            }
+        }
+        for (column, again) in realized.values.iter_mut().zip(again) {
+            if !again.is_empty() {
+                let own = AggregateValueColumn::clone(column);
+                *column = Arc::new(AggregateValueColumn { again, ..own });
+            }
         }
     }
     if !problems.is_empty() {
         // Each occurrence is refused at its own place, in select order.
         return Err(problems);
     }
+    columns
+        .extend((realized.values.iter()).map(|column| RowColumn::AggregateValue(column.clone())));
     if columns.len() != exports.len() {
         return refuse(
             "PIE-B1001",
@@ -3948,16 +4256,7 @@ pub fn build_stage(
             None,
         );
     }
-    Ok((
-        columns,
-        Arc::new(AggregateStage {
-            aggregation: stage.clone().into(),
-            keys: key_columns,
-            values: value_columns,
-            mode: stage.mode.value().to_owned(),
-            empty_input: stage.empty_input.value().to_owned(),
-        }),
-    ))
+    Ok((columns, Arc::new(realized)))
 }
 
 /// py: `_project/project_sql_emission_aggregation.py:517`
@@ -4247,8 +4546,8 @@ pub fn ranked_statement(ast: &Ast, plan: &ProjectSQLPlan) -> bool {
     {
         return false;
     }
-    // Each call's authored key list: (input port, else its own ref, direction).
-    let mut lists: Vec<Vec<(Option<Arc<Ref>>, String)>> = Vec::new();
+    // Each call's authored key list: (input port, else its own ref, direction, place of None).
+    let mut lists: Vec<Vec<(Option<Arc<Ref>>, String, NullOrder)>> = Vec::new();
     for aggregate in &plan.aggregates {
         let call = plan_aggregation::aggregate_call(ast, &aggregate.source);
         let authored = &ast.get(call).aggregate_order_by;
@@ -4256,7 +4555,7 @@ pub fn ranked_statement(ast: &Ast, plan: &ProjectSQLPlan) -> bool {
             authored.len() == aggregate.order_by.len(),
             "ValueError: zip() arguments differ in length"
         );
-        let list: Vec<(Option<Arc<Ref>>, String)> = aggregate
+        let list: Vec<(Option<Arc<Ref>>, String, NullOrder)> = aggregate
             .order_by
             .iter()
             .zip(authored)
@@ -4272,14 +4571,15 @@ pub fn ranked_statement(ast: &Ast, plan: &ProjectSQLPlan) -> bool {
                     .direction
                     .clone()
                     .unwrap_or_else(|| "asc".to_owned());
-                (field, direction)
+                (field, direction, ast.get(*item).null_order())
             })
             .collect();
         if !lists.contains(&list) {
             lists.push(list);
         }
     }
-    let keys: HashSet<&Option<Arc<Ref>>> = lists.iter().flatten().map(|(field, _)| field).collect();
+    let keys: HashSet<&Option<Arc<Ref>>> =
+        lists.iter().flatten().map(|(field, ..)| field).collect();
     let distinct_tested: HashSet<&Option<Arc<Ref>>> = tested.iter().collect();
     if lists.len() != 1
         || distinct_tested.len() != tested.len()
@@ -4355,159 +4655,4 @@ pub fn ranked_statement(ast: &Ast, plan: &ProjectSQLPlan) -> bool {
             (None, None) => true,
             _ => false,
         })
-}
-
-/// A non-null single-field Int key bounds the source (including a view)
-/// by 2^64 rows. Each partial sum then has fewer than 10^(p+20) scale
-/// units, inside the native p+22 carrier for every accumulation order.
-fn mysql_decimal_sum_key(plan: &ProjectSQLPlan) -> bool {
-    use pietto_project_core::_project::model::ProjectResolvedTypeKind;
-    use pietto_project_core::_project::project_row_keys::ProjectRowUniquenessStrength;
-    let [source] = plan.sources.as_slice() else {
-        return false;
-    };
-    source
-        .source
-        .active_properties
-        .relational
-        .keys
-        .iter()
-        .any(|key| {
-            let [class] = key.determinants.as_slice() else {
-                return false;
-            };
-            let [field] = class.members.as_slice() else {
-                return false;
-            };
-            key.strength == ProjectRowUniquenessStrength::Strict
-                && field.evidence.resolved_type.kind == ProjectResolvedTypeKind::Builtin
-                && field.evidence.resolved_type.name == "Int"
-        })
-}
-
-pub fn mysql_global_cell(
-    ast: &Ast,
-    plan: &ProjectSQLPlan,
-    aggregate: &Arc<ProjectSQLAggregate>,
-    function: &str,
-    argument: &rows::RowValue,
-) -> bool {
-    function == "sum"
-        && node_realization(argument).is_some_and(|a| a.tag == "Decimal")
-        && mysql_decimal_sum_key(plan)
-        && mysql_spread_cell(ast, plan, aggregate, argument)
-}
-
-/// py: `_project/project_sql_emission_aggregation.py:1175`
-/// Phase77 S05: whether one MySQL `stddev`, `variance`, `pvariance` or `pstdev` is in the one
-/// qualified cell, from the plan (see the Python docstring).
-pub fn mysql_spread_cell(
-    ast: &Ast,
-    plan: &ProjectSQLPlan,
-    aggregate: &Arc<ProjectSQLAggregate>,
-    argument: &rows::RowValue,
-) -> bool {
-    use pietto_ast::ast_nodes::Definition as D;
-    use pietto_plan::_project::project_sql_plan::{
-        ProjectSQLBoundaryReason, ProjectSQLPlanRefKind,
-    };
-    use pietto_plan::py::ProjectSQLBoundaryOrProjectSQLJoinTail as Boundary;
-    use pietto_project_core::_project::project_joined_aggregation::ProjectJoinedAggregationMode;
-    #[cfg(feature = "forge-hooks")]
-    if let Some(replaced) = crate::_project::forge_hooks::hook::<
-        fn(&Ast, &ProjectSQLPlan, &Arc<ProjectSQLAggregate>, &rows::RowValue) -> bool,
-    >("grouping.mysql_spread_cell")
-    {
-        return replaced(ast, plan, aggregate, argument);
-    }
-    if rows::AS_MAIN.get() {
-        return false;
-    }
-    let owner = &plan.scope.selected_owner;
-    let body = match &owner.definition {
-        OwnerDefinition::Definition(D::QueryDef(id)) => id.raw(),
-        OwnerDefinition::Definition(D::TableDef(id)) => id.raw(),
-        _ => return false,
-    };
-    let module = &plan.scope.completed.semantic_result.modules[owner.module_position as usize];
-    // Normalization drops each relation `let` from the definition; only the authored one keeps
-    // it. An authored block form (`let x:`) has no such field: it leaves too.
-    let authored = pietto_project_core::_project::module_catalog::authored_definitions(ast, module)
-        [owner.declaration_position as usize];
-    let authored_kept = rows::authored_body(ast, authored)
-        .is_some_and(|authored| authored.naming_declarations.is_empty());
-    let body_set = rows::authored_body(ast, body).expect("a query or table body");
-    let select_items = match ast.node(body) {
-        pietto_ast::ast_nodes::Node::QueryDef(d) => d.select_items.len(),
-        pietto_ast::ast_nodes::Node::TableDef(d) => d.select_items.len(),
-        _ => unreachable!("matched above"),
-    };
-    let rows::RowValue::SQLStageReference(reference) = argument else {
-        return false;
-    };
-    if !authored_kept
-        || !plan.literal_slots.is_empty()
-        || !plan.bind_uses.is_empty()
-        || !plan.projections.is_empty()
-        || !plan.expression_block_uses.is_empty()
-        || !plan.captures.is_empty()
-        || !plan.let_values.is_empty()
-        || !plan.filters.is_empty()
-        || !plan.joins.is_empty()
-        || !plan.group_keys.is_empty()
-        || !plan.aggregate_risks.is_empty()
-        || !plan.windows.is_empty()
-        || !plan.result_boundaries.is_empty()
-        || !plan.distincts.is_empty()
-        || !plan.orders.is_empty()
-        || !plan.result_limits.is_empty()
-        || !plan.set_bodies.is_empty()
-        || !plan.values_bodies.is_empty()
-        || !plan.collects.is_empty()
-        || !plan.unnests.is_empty()
-        || body_set
-            .set
-            .iter()
-            .any(|name| _SPREAD_CELL_CLAUSES.contains(name))
-        || select_items != 1
-        || plan.blocks.len() != 2
-        || plan.input_uses.len() != 1
-        || plan.exports.len() != 1
-        || plan.aggregations.len() != 1
-        || plan.aggregates.len() != 1
-        || !Arc::ptr_eq(&plan.aggregates[0], aggregate)
-        || plan.aggregate_projections.len() != 1
-    {
-        return false;
-    }
-    let (first, last) = (&plan.blocks[0], &plan.blocks[1]);
-    let stage = &plan.aggregations[0];
-    let definitions: Vec<_> = plan
-        .bindings
-        .definitions
-        .iter()
-        .filter(|item| !is_source_definition(item))
-        .collect();
-    let column = &reference.column;
-    definitions.len() == 1
-        && Arc::ptr_eq(&entry_owner(&definitions[0].entry), owner)
-        && Arc::ptr_eq(&first.definition, &last.definition)
-        && Arc::ptr_eq(&last.definition, &stage.definition)
-        && Arc::ptr_eq(&first.definition, &definitions[0].r#ref)
-        && first.kind.value() == "aggregate"
-        && last.kind.value() == "projection"
-        && Arc::ptr_eq(&stage.block, &first.r#ref)
-        && matches!(&first.boundary, Boundary::ProjectSQLBoundary(b)
-            if b.reason == ProjectSQLBoundaryReason::SourceInput
-                && Arc::ptr_eq(&b.r#use, &plan.input_uses[0]))
-        && stage.mode == ProjectJoinedAggregationMode::Global
-        && stage.aggregates.len() == 1
-        && Arc::ptr_eq(&stage.aggregates[0], &aggregate.r#ref)
-        && stage.keys.is_empty()
-        && matches!(&column.terminal, rows::PlanRef::Project(r) if r.kind == ProjectSQLPlanRefKind::SourcePort)
-        && column.field.is_some()
-        && column.source_port.is_some()
-        && column.literal.is_none()
-        && column.aggregate.is_none()
-        && column.window.is_none()
 }

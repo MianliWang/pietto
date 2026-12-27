@@ -12,6 +12,7 @@ use std::fmt;
 
 use pyvalue::codec::{Errors, decode_utf8};
 use pyvalue::datetime::{Date, Datetime, Timespec};
+use pyvalue::decimal::PyDecimal;
 use pyvalue::json::{DumpsOptions, Key, Value, dumps, dumps_canonical};
 use pyvalue::json_read::{HookCost, Hooks, loads};
 use pyvalue::{PyError, PyErrorKind, PyInt, PyStr, float};
@@ -21,8 +22,24 @@ pub const FORMAT_V2: &str = "pietto.result-contract.v2";
 /// `NULLABILITY` (a set).
 pub const NULLABILITY: &[&str] = &["non_null", "nullable", "unknown"];
 /// `BUILTINS` (a set).
-pub const BUILTINS: &[&str] =
-    &["Int", "Float", "Bool", "Text", "Decimal", "Date", "Timestamp", "UUID", "Bytes", "Any", "Json"];
+pub const BUILTINS: &[&str] = &[
+    "Int",
+    "Float",
+    "Bool",
+    "Text",
+    "Decimal",
+    "Date",
+    "Timestamp",
+    "Instant",
+    "Duration",
+    "UUID",
+    "Bytes",
+    "Any",
+    "Json",
+];
+
+/// The members that hold the law of a Timestamp that a query computes: of `now()`, and of `local`.
+const COMPUTED: [&str; 2] = ["statement_clock", "zone_conversion"];
 
 const DOCUMENT: &str = "DOCUMENT";
 const LIMIT: &str = "LIMIT";
@@ -439,7 +456,7 @@ fn int_text(text: &PyStr) -> bool {
 
 fn literal(value: &Value) -> Checked {
     let (kind, item) = (at(value, "kind")?, at(value, "value")?);
-    let kinds = &["Int", "Float", "Bool", "Text", "Null", "Date", "Timestamp"];
+    let kinds = &["Int", "Float", "Decimal", "Bool", "Text", "Null", "Date", "Timestamp"];
     require(in_set(kind, kinds)?, "TAG")?;
     if is_str(kind, "Int") {
         require(matches!(item, Value::Str(s) if int_text(s)), "NUMBER")
@@ -447,6 +464,14 @@ fn literal(value: &Value) -> Checked {
         let Value::Str(hex) = item else { return fail("NUMBER") };
         let number = float::fromhex(hex).map_err(|_| ContractDocumentError { category: "NUMBER" })?;
         require(number.is_finite() && hex.as_str() == Some(float::hex(number).as_str()), "NUMBER")
+    } else if is_str(kind, "Decimal") {
+        // A number written with a dot: every digit after it, and no other spelling.
+        let digits = match item {
+            Value::Str(digits) => digits.as_str().unwrap_or(""),
+            _ => "",
+        };
+        let canonical = PyDecimal::from_literal(digits).is_some_and(|value| value.format_f() == digits);
+        require(canonical && !digits.starts_with('-'), "NUMBER")
     } else if is_str(kind, "Bool") {
         require(matches!(item, Value::Bool(_)), "NUMBER")
     } else if is_str(kind, "Null") {
@@ -710,7 +735,7 @@ struct Walk<'a> {
     types: &'a [Value],
     budget: Budget,
     meanings: Option<&'a [Value]>,
-    clock_reached: bool,
+    computed_reached: [bool; 2],
     reached: Vec<i64>,
     ports: HashSet<i64>,
     leaves: i64,
@@ -782,7 +807,7 @@ fn prepared_order(walk: &mut Walk<'_>, value: &Value) -> Checked {
     coordinate(at(value, "order")?, &["relation_order"])?;
     coordinate(at(value, "item")?, &["order_item"])?;
     coordinate(at(value, "expression")?, &["order_expression"])?;
-    coordinate(at(value, "value")?, &["order_expression", "hidden_order_requirement"])?;
+    coordinate(at(value, "value")?, &["order_expression", "hidden_order_requirement", "result_port"])?;
     for (position, entry) in need_list(at(value, "uses")?)?.iter().enumerate() {
         record(entry, &["position", "expression", "value_type", "scope", "ports", "requirement"])?;
         require(int_of(at(entry, "position")?) == i64::try_from(position).ok(), "INDEX")?;
@@ -976,9 +1001,9 @@ fn scalar_leaf<'a>(
     if builtin {
         require(in_tuple(name, BUILTINS), "TAG")?;
     }
-    if meaning.is_some_and(|m| is_str(m, "statement_clock")) {
+    if let Some(computed) = COMPUTED.iter().position(|law| meaning.is_some_and(|m| is_str(m, law))) {
         require(builtin && is_str(name, "Timestamp") && is_none(canonical_symbol), REFERENCE)?;
-        walk.clock_reached = true;
+        walk.computed_reached[computed] = true;
         walk.budget.reference()?;
     } else if let Some(meanings) = walk.meanings.filter(|_| builtin && in_tuple(name, &["Timestamp", "UUID"])) {
         let entry = meaning.and_then(int_of).and_then(|m| usize::try_from(m).ok()).and_then(|m| meanings.get(m));
@@ -1045,7 +1070,7 @@ fn ordering<'a>(
         need(is_none(authored) || in_set(authored, &["asc", "desc"])?)?;
         let direction = if is_str(authored, "desc") { "desc" } else { "asc" };
         need(is_str(at(key, "direction")?, direction))?;
-        need(is_str(at(key, "nulls")?, "unspecified"))?;
+        need(in_set(at(key, "nulls")?, &["last", "first"])?)?;
         let prepared = at(key, "prepared")?;
         prepared_order(walk, prepared)?;
         require(py_eq(at(prepared, "order")?, at(at(&keys[0], "prepared")?, "order")?), REFERENCE)?;
@@ -1105,15 +1130,14 @@ fn nested_leaf<'a>(walk: &mut Walk<'a>, leaf: &'a Value, position: usize, doc: &
 
 fn validate(doc: &Value, limits: DocumentLimits) -> Checked {
     let budget = bounded(doc, limits)?;
-    let (meaning, clock) = (get(doc, "scalar_meaning"), get(doc, "statement_clock"));
+    let meaning = get(doc, "scalar_meaning");
+    let computed = COMPUTED.map(|name| get(doc, name));
     let mut names = vec!["format", "owner", "output", "field_count", "fields", "types", "multiplicity", "ordering"];
     names.extend(meaning.map(|_| "scalar_meaning"));
-    names.extend(clock.map(|_| "statement_clock"));
+    names.extend(COMPUTED.iter().zip(computed).filter_map(|(name, law)| law.map(|_| *name)));
     record(doc, &names)?;
     let meanings = meaning.map(|meaning| scalar_meaning_description(meaning, &budget)).transpose()?;
-    if let Some(law) = clock {
-        timestamp_law(law)?;
-    }
+    computed.into_iter().flatten().try_for_each(timestamp_law)?;
     let format = at(doc, "format")?;
     require(in_tuple(format, &[FORMAT, FORMAT_V2]), "VERSION")?;
     let doc_owner = at(doc, "owner")?;
@@ -1158,7 +1182,7 @@ fn validate(doc: &Value, limits: DocumentLimits) -> Checked {
         types,
         budget,
         meanings,
-        clock_reached: false,
+        computed_reached: [false; 2],
         reached: Vec::new(),
         ports: HashSet::new(),
         leaves,
@@ -1177,9 +1201,9 @@ fn validate(doc: &Value, limits: DocumentLimits) -> Checked {
         }
     }
     // One meaning, one encoding: a contract without a collection is only v1,
-    // and the clock is described only while a leaf reads it.
+    // and a computed time's law is described only while a leaf reads it.
     require(nested == v2, "VERSION")?;
-    require(walk.clock_reached == clock.is_some(), REFERENCE)?;
+    require(walk.computed_reached == computed.map(|law| law.is_some()), REFERENCE)?;
     let doc_ordering = at(doc, "ordering")?;
     if !is_none(doc_ordering) {
         ordering(&mut walk, doc_ordering, doc_owner, owner)?;

@@ -1,13 +1,14 @@
 //! PostgreSQL project export to a Cube YAML document on stdout.
-//! The only Cube expressions we introduce are qualified dimension columns.
+//! Model expressions use the same PostgreSQL rendering as the project.
 
 use std::sync::Arc;
 
 use super::project_sql_emission_ast::{field_premise_problems, resolved_representation_problem};
 use super::project_sql_emission_sets::NULLABILITY;
 use pietto_argparse::Version;
-use pietto_ast::ast_nodes::{Definition, Expr};
+use pietto_ast::ast_nodes::{Definition, Expr, NullOrder};
 use pietto_project::_project::constants::ConstantSetting;
+use pietto_project::_project_explain::lineage::Premise;
 use pietto_project_core::_project::model::ProjectResolvedTypeKind;
 use pietto_project_core::_project::module_package_compilation::_dependency_package;
 use pietto_project_core::_project::project_ir_relational_properties::ProjectIROutputFieldOccurrence;
@@ -16,20 +17,26 @@ use pietto_semantic::semantic::source_connectors::identifier_valid;
 use pyvalue::PyStr;
 use pyvalue::json::Value;
 
+use super::project_cube_models::{
+    ALIAS_BYTES, CubeFacts, CubeModel, Includes, Member, View, cube_models, quoted, short,
+};
 use super::project_export::{
-    Emitted, Report, Selected, collision, control, has, matches, member, model_description, select,
-    snake_case, string, unmatched,
+    ColumnLineage, Emitted, NO_LINEAGE, Report, Selected, collision, control, has,
+    lineage_module_refusals, matches, member, model_description, model_lineage, select, snake_case,
+    string, unmatched, write_grouping_sets, write_premises,
 };
 use super::project_sql_emission_cli::{
     _EmissionContext, _emission_failure, _prepared, ProjectEmitResult, module_path, owner_name,
 };
 use super::project_sql_emission_contract as contract;
+use super::project_sql_emission_enums as enums;
 
 pub const INPUT: &str = "cube_input";
 pub const STATEMENT: &str = "cube_statement";
 
 pub struct ExportRequest<'a> {
     pub time_dimensions: bool,
+    pub lineage: bool,
     pub project: &'a PyStr,
     pub contract: &'a PyStr,
     pub settings: &'a [ConstantSetting],
@@ -42,6 +49,7 @@ struct Dimension {
     name: String,
     column: String,
     storage: Option<String>,
+    lineage: Option<ColumnLineage>,
 }
 
 struct Cube {
@@ -51,10 +59,14 @@ struct Cube {
     name: String,
     sql: String,
     dimensions: Vec<Dimension>,
-    source_issues: Vec<String>,
+    issues: Vec<String>,
     parameters: bool,
     description: Option<String>,
-    order: Option<Vec<(String, String)>>,
+    order: Option<Vec<(String, String, NullOrder)>>,
+    /// Of a statement whose GROUP BY has several.
+    grouping_sets: Option<Value>,
+    /// Of a statement under `--lineage`.
+    premises: Option<Vec<Premise>>,
 }
 
 fn storage(representation: &Value) -> String {
@@ -65,18 +77,29 @@ fn dimension_type(storage: &str) -> Option<&'static str> {
     match storage {
         "pg_int2" | "pg_int4" | "pg_int8" | "pg_numeric" | "pg_float8" => Some("number"),
         "pg_bool" => Some("boolean"),
-        "pg_text" | "pg_varchar" | "pg_char" | "pg_uuid" | "pg_date" | "pg_timestamp" => {
-            Some("string")
-        }
+        "pg_text" | "pg_varchar" | "pg_char" | "pg_enum" | "pg_uuid" | "pg_date"
+        | "pg_timestamp" | "pg_timestamptz" => Some("string"),
         _ => None,
     }
 }
 
-fn statement(selected: Selected) -> Result<Cube, (String, String)> {
+/// The cube of one selected statement; with `lineage`, what it relies on and each of its dimensions
+/// reads.
+fn statement(
+    context: &_EmissionContext,
+    selected: Selected,
+    lineage: bool,
+) -> Result<Cube, (String, String)> {
     let model = match selected.emitted {
         Emitted::Verified(model) => model,
         Emitted::Failed { status, text } => return Err((status, text)),
     };
+    let read = lineage.then(|| model_lineage(context, &selected.owner, &model));
+    let issues = matches!(read, Some(None)).then(|| NO_LINEAGE.to_owned());
+    let (premises, read) = (read.flatten()).map_or((None, Vec::new()), |read| {
+        (Some(read.premises), read.columns)
+    });
+    let mut read = read.into_iter();
     let description = model_description(&model);
     Ok(Cube {
         position: selected.position,
@@ -91,17 +114,16 @@ fn statement(selected: Selected) -> Result<Cube, (String, String)> {
                 column: name.clone(),
                 name,
                 storage: (!has(&representation, "carrier")).then(|| storage(&representation)),
+                lineage: read.next(),
             })
             .collect(),
-        source_issues: Vec::new(),
+        issues: issues.into_iter().collect(),
         parameters: model.parameters,
         description,
         order: model.order,
+        grouping_sets: model.grouping_sets,
+        premises,
     })
-}
-
-fn identifier(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
 }
 
 /// A source-only export has no SQL plan or ports. Read the same type evidence
@@ -118,13 +140,15 @@ fn represented(
         .semantic_result
         .module_type_source_resolutions
         .as_ref();
-    let (resolution, _, decimal) = contract::_logical_evidence(ast, field, types);
+    let (resolution, _, decimal, enumeration) = contract::_logical_evidence(ast, field, types);
     let (Some(resolution), Some(declaration)) = (resolution, field.evidence.field_def) else {
         return false;
     };
     let declared = ast.get(declaration).type_expr;
-    if logical.kind != ProjectResolvedTypeKind::Builtin
-        || resolution.reference.type_expr != declared
+    let Some(tag) = enums::field_tag(logical) else {
+        return false;
+    };
+    if resolution.reference.type_expr != declared
         || resolution.canonical_kind != logical.kind
         || resolution.canonical_name != logical.name
     {
@@ -139,13 +163,14 @@ fn represented(
         return false;
     }
     resolved_representation_problem(
-        &logical.name,
+        tag,
         &NULLABILITY(field.effective_nullability),
         value,
         "postgres",
         decimal.as_ref().map(|d| (d.precision, d.scale)),
     )
     .is_none()
+        && enums::states(ast, enumeration, value)
 }
 
 /// Bind to the verified root even for a source-only project.
@@ -209,6 +234,7 @@ fn sources(
                     name: string(contract::member(field, "name")).to_owned(),
                     column: string(contract::member(field, "column")).to_owned(),
                     storage: Some(storage(value)),
+                    lineage: None,
                 },
                 represented(context, original, value),
                 value,
@@ -258,7 +284,7 @@ fn sources(
         // Keep even an unmapped source in its collision bucket. A refusal
         // prevents the entire selection from reaching the YAML writer.
         let mut cube = Cube {
-            source_issues: Vec::new(),
+            issues: Vec::new(),
             position: (owner.module_position, owner.declaration_position),
             module: module.clone(),
             kind: "source".to_owned(),
@@ -268,8 +294,10 @@ fn sources(
             parameters: false,
             description: None,
             order: Some(Vec::new()),
+            grouping_sets: None,
+            premises: None,
         };
-        let mut refuse = |reason: &str| cube.source_issues.push(reason.to_owned());
+        let mut refuse = |reason: &str| cube.issues.push(reason.to_owned());
         if !matches!(context.ast.get(*def).connector, Expr::CallExpr(call)
             if contract::connector_family(&context.ast, call) == Some("postgres"))
         {
@@ -326,22 +354,23 @@ fn sources(
                 ));
             }
         }
-        cube.sql = format!(
-            "{}.{}",
-            identifier(&source.namespace),
-            identifier(&source.name)
-        );
+        cube.sql = format!("{}.{}", quoted(&source.namespace), quoted(&source.name));
         cube.dimensions = source
             .fields
             .into_iter()
-            .map(|(_, field, _, _)| field)
+            .map(|(_, field, _, _)| Dimension {
+                lineage: request
+                    .lineage
+                    .then(|| ColumnLineage::field(module, &cube.name, &field.name)),
+                ..field
+            })
             .collect();
         cubes.push(cube);
     }
     cubes
 }
 
-fn forbidden(value: &PyStr) -> Option<String> {
+pub(super) fn forbidden(value: &PyStr) -> Option<String> {
     value
         .code_points()
         .find(|&p| control(p) || matches!(p, 0x7b | 0x7d | 0x5c | 0x60 | 0x24))
@@ -371,7 +400,16 @@ impl Cube {
         text
     }
 
-    fn refusals(&self, cubes: &[&Cube], report: &mut Report) {
+    fn premises(&self, model: &CubeModel) -> Vec<Premise> {
+        Premise::merged(
+            self.premises
+                .iter()
+                .flatten()
+                .chain(model.reads().flat_map(|read| &read.premises)),
+        )
+    }
+
+    fn refusals(&self, cubes: &[&Cube], model: Option<&CubeModel>, report: &mut Report) {
         let origin = if self.kind == "source" {
             INPUT
         } else {
@@ -382,7 +420,7 @@ impl Cube {
             text.push_str(rest);
             report.refuse(origin, &text);
         };
-        for issue in &self.source_issues {
+        for issue in &self.issues {
             refuse(issue);
         }
         if self.parameters {
@@ -399,7 +437,7 @@ impl Cube {
                     " has collect column {}, whose carrier only Pietto reassembles.",
                     field.name
                 )),
-                Some(kind) if dimension_type(kind).is_none() && self.source_issues.is_empty() => {
+                Some(kind) if dimension_type(kind).is_none() && self.issues.is_empty() => {
                     refuse(&format!(
                         " has column {} of storage {kind}, which export-cube does not qualify.",
                         field.name
@@ -452,12 +490,29 @@ impl Cube {
             } else if reserved(name, dimension) {
                 refuse(&format!(" has reserved {role} name {name}."));
             }
-            if dimension && self.name.len() + 2 + name.len() > 63 {
+            if dimension && self.name.len() + 2 + name.len() > ALIAS_BYTES {
                 refuse(&format!(
                     " has alias {}__{name}, which is longer than 63 bytes.",
                     self.name
                 ));
             }
+        }
+        let Some(model) = model else {
+            refuse(NO_LINEAGE);
+            return;
+        };
+        for line in lineage_module_refusals(
+            &self.phrase(),
+            &self.module,
+            self.dimensions
+                .iter()
+                .filter_map(|field| field.lineage.as_ref())
+                .chain(model.reads().flat_map(|read| &read.columns)),
+            &self.premises(model),
+            forbidden,
+            "export-cube",
+        ) {
+            report.refuse(origin, &line);
         }
         let same = |other: &Cube| other.name == self.name;
         if let Some(mut line) = collision(cubes.iter().copied(), self, same, Cube::phrase) {
@@ -469,8 +524,7 @@ impl Cube {
         }
     }
 
-    fn write(&self, yaml: &mut String, time_dimensions: bool) {
-        let quote = |s: &str| format!("'{}'", s.replace('\'', "''"));
+    fn write(&self, yaml: &mut String, time_dimensions: bool, model: &CubeModel, lineage: bool) {
         let key = if self.kind == "source" {
             "sql_table"
         } else {
@@ -497,13 +551,35 @@ impl Cube {
         } else {
             "        order_by:\n"
         });
-        for (label, direction) in order {
-            let nulls = if direction == "desc" { "first" } else { "last" };
+        for (label, direction, nulls) in order {
             yaml.push_str(&format!(
                 "          - column: {}\n            direction: {}\n            nulls: {}\n",
                 quote(label),
                 quote(direction),
-                quote(nulls)
+                quote(nulls.value())
+            ));
+        }
+        if let Some(found) = &self.grouping_sets {
+            write_grouping_sets(found, yaml, 8, quote);
+        }
+        if lineage {
+            let premises = self.premises(model);
+            if self.premises.is_some() || !premises.is_empty() {
+                write_premises(&premises, yaml, 8, quote);
+            }
+        }
+        if let Some(omitted) = &model.omitted {
+            write_omitted(&self.name, omitted, yaml);
+        }
+        if !model.joins.is_empty() {
+            yaml.push_str("    joins:\n");
+        }
+        for join in &model.joins {
+            yaml.push_str(&format!(
+                "      - name: {}\n        sql: {}\n        relationship: {}\n",
+                quote(&join.cube),
+                quote(&join.sql),
+                quote(join.relationship)
             ));
         }
         yaml.push_str(if self.dimensions.is_empty() {
@@ -513,24 +589,162 @@ impl Cube {
         });
         for field in &self.dimensions {
             let kind = match field.storage.as_deref() {
-                Some("pg_date" | "pg_timestamp") if time_dimensions => "time",
+                Some("pg_date" | "pg_timestamp" | "pg_timestamptz") if time_dimensions => "time",
                 storage => storage
                     .and_then(dimension_type)
                     .expect("unmapped storage refused"),
             };
-            let mut sql = format!("{{CUBE}}.{}", identifier(&field.column));
-            if field.storage.as_deref() == Some("pg_char") {
-                // The same read as in Pietto's own SQL: text without the padding of `char(n)`.
+            let mut sql = format!("{{CUBE}}.{}", quoted(&field.column));
+            if matches!(field.storage.as_deref(), Some("pg_char" | "pg_enum")) {
+                // The same read as in Pietto's own SQL: text without the padding of `char(n)`, and
+                // the label of an `enum`.
                 sql = format!("CAST({sql} AS pg_catalog.text)");
             }
             yaml.push_str(&format!(
                 "      - name: {}\n        sql: {}\n        type: {}\n",
                 quote(&field.name),
-                quote(&sql),
+                quote(&model.display(sql, field.storage.as_deref())),
                 quote(kind)
             ));
+            if model.keys.contains(&field.name) {
+                // Cube hides a key that does not say that it is public.
+                yaml.push_str("        primary_key: true\n        public: true\n");
+            }
+            if let Some(lineage) = &field.lineage {
+                lineage.write(yaml, 8, quote);
+            }
+        }
+        for dimension in &model.dimensions {
+            write_member(dimension, yaml, model, lineage);
+        }
+        if !model.measures.is_empty() {
+            yaml.push_str("    measures:\n");
+        }
+        for measure in &model.measures {
+            write_member(measure, yaml, model, lineage);
         }
     }
+}
+
+fn quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
+fn write_omitted(root: &str, omitted: &[(String, String)], yaml: &mut String) {
+    let empty = if omitted.is_empty() { " []" } else { "" };
+    yaml.push_str(&format!("        omitted:{empty}\n"));
+    for (name, reason) in omitted {
+        yaml.push_str(&omission(root, name, reason));
+    }
+}
+
+pub(super) fn omission(root: &str, name: &str, reason: &str) -> String {
+    format!(
+        "          - name: {}\n            reason: {}\n",
+        if short(name) {
+            quote(&format!("{root}.{name}"))
+        } else {
+            quote(name)
+        },
+        quote(reason)
+    )
+}
+
+fn write_member(member: &Member, yaml: &mut String, model: &CubeModel, lineage: bool) {
+    yaml.push_str(&format!("      - name: {}\n", quote(&member.name)));
+    if let Some(sql) = &member.sql {
+        yaml.push_str(&format!("        sql: {}\n", quote(sql)));
+    }
+    yaml.push_str(&format!("        type: {}\n", quote(member.kind)));
+    if let Some(filter) = &member.filter {
+        yaml.push_str(&format!(
+            "        filters:\n          - sql: {}\n",
+            quote(filter)
+        ));
+    }
+    if member.hidden {
+        yaml.push_str("        public: false\n");
+    } else if lineage
+        && let Some(column) = model
+            .lineage
+            .get(&member.name)
+            .and_then(|read| read.columns.first())
+    {
+        column.write(yaml, 8, quote);
+    }
+}
+
+fn write_view(view: &View, yaml: &mut String) {
+    yaml.push_str(&format!(
+        "  - name: {}\n    meta:\n      pietto:\n        module: {}\n        model: {}\n",
+        quote(&view.name),
+        quote(&view.module),
+        quote(&view.model)
+    ));
+    write_omitted(&view.model, &view.omitted, yaml);
+    yaml.push_str("    cubes:\n");
+    for cube in &view.cubes {
+        yaml.push_str(&format!("      - join_path: {}\n", quote(&cube.join_path)));
+        if let Some(prefix) = &cube.prefix {
+            yaml.push_str(&format!(
+                "        prefix: true\n        alias: {}\n",
+                quote(prefix)
+            ));
+        }
+        let names = match &cube.members {
+            Includes::Only(names) => {
+                yaml.push_str("        includes:\n");
+                names
+            }
+            Includes::AllExcept(excluded) => {
+                yaml.push_str("        includes: '*'\n");
+                if !excluded.is_empty() {
+                    yaml.push_str("        excludes:\n");
+                }
+                excluded
+            }
+        };
+        for member in names {
+            yaml.push_str(&format!("          - {}\n", quote(member)));
+        }
+    }
+}
+
+/// What the models add to `cubes`, by their places, and their views.
+fn with_models(
+    context: &_EmissionContext,
+    cubes: &[&Cube],
+    request: &ExportRequest<'_>,
+) -> Result<(Vec<CubeModel>, Vec<View>), &'static str> {
+    let facts: Vec<CubeFacts<'_>> = (cubes.iter())
+        .map(|cube| CubeFacts {
+            module: &cube.module,
+            name: &cube.name,
+            source: cube.kind == "source",
+            dimensions: (cube.dimensions.iter())
+                .map(|field| (field.name.as_str(), field.column.as_str()))
+                .collect(),
+        })
+        .collect();
+    let refused = |text: &str| forbidden(&PyStr::from(text));
+    let named = |cube: &str, name: &str| {
+        if !snake_case(name) {
+            Some("its name is not a lowercase snake-case name".to_owned())
+        } else if reserved(name, true) {
+            Some("its name is reserved".to_owned())
+        } else if cube.len() + 2 + name.len() > ALIAS_BYTES {
+            Some(format!(
+                "the alias {cube}__{name} is longer than {ALIAS_BYTES} bytes"
+            ))
+        } else {
+            None
+        }
+    };
+    let kind = |storage: &str| match storage {
+        "pg_date" | "pg_timestamp" | "pg_timestamptz" if request.time_dimensions => Some("time"),
+        storage => dimension_type(storage),
+    };
+    cube_models(context, &facts, &refused, &named, &kind, request.lineage)
 }
 
 /// Validate the entire selection before creating any stdout bytes.
@@ -560,26 +774,43 @@ pub fn run_export_cube(request: &ExportRequest<'_>, _python: Version) -> Arc<Pro
     }
     // Contract-origin refusals precede statement outcomes. Each refused
     // statement keeps its place among its neighbours, including BLOCKED ones.
-    let statements: Vec<_> = selected.into_iter().map(statement).collect();
-    let mut cubes: Vec<_> = sources
-        .iter()
-        .chain(statements.iter().filter_map(|item| item.as_ref().ok()))
+    let statements: Vec<_> = selected
+        .into_iter()
+        .map(|selected| statement(&context, selected, request.lineage))
         .collect();
-    for source in &sources {
-        source.refusals(&cubes, &mut report);
-    }
-    for current in &statements {
-        match current {
-            Ok(cube) => cube.refusals(&cubes, &mut report),
+    let outcomes = sources
+        .iter()
+        .map(Ok)
+        .chain(statements.iter().map(Result::as_ref));
+    let cubes: Vec<_> = outcomes.clone().filter_map(Result::ok).collect();
+    let (models, views) = match with_models(&context, &cubes, request) {
+        Ok(models) => models,
+        Err(message) => {
+            report.refuse("batch_output_limit", &PyStr::from(message));
+            return report.result(Vec::new());
+        }
+    };
+    // One model per cube in refusal order. Failed statements have no cube.
+    let mut additions = models.iter();
+    for outcome in outcomes {
+        match outcome {
+            Ok(cube) => cube.refusals(&cubes, additions.next(), &mut report),
             Err((status, text)) => report.failed(status, text),
         }
     }
     let mut stdout = String::new();
     if report.exit == 0 {
-        cubes.sort_by_key(|cube| cube.position);
+        let mut ordered: Vec<_> = cubes.into_iter().zip(&models).collect();
+        ordered.sort_by_key(|(cube, _)| cube.position);
         stdout.push_str("cubes:\n");
-        for cube in &cubes {
-            cube.write(&mut stdout, request.time_dimensions);
+        for (cube, model) in ordered {
+            cube.write(&mut stdout, request.time_dimensions, model, request.lineage);
+        }
+        if !views.is_empty() {
+            stdout.push_str("views:\n");
+        }
+        for view in &views {
+            write_view(view, &mut stdout);
         }
     }
     report.result(stdout.into_bytes())

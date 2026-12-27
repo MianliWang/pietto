@@ -128,7 +128,7 @@ impl ProjectTableFunctionRelation {
     pub fn new(ast: &Ast, definition: Id<TableFunctionRelationDef>) -> Self {
         let (signature, arguments, rows, diagnostics) = _analyze(ast, definition);
         let columns = vec![Arc::new(
-            ProjectValuesColumn::new(0, &ast.get(definition).name, "Int", false)
+            ProjectValuesColumn::new(0, &ast.get(definition).name, "Int", None, false)
                 .expect("a parsed binding name is not empty"),
         )];
         let complete = diagnostics.is_empty();

@@ -146,11 +146,13 @@ impl std::hash::Hash for ProjectSQLResultBoundary {
 }
 
 /// `ProjectSQLResultPort.key` (Python `object`, matched by identity): a carried export, the
-/// stage key an ORDER reads, or a VALUES or SET output field.
+/// stage key an ORDER reads, the computed ORDER BY key the projection holds for it, or a
+/// VALUES or SET output field.
 #[derive(Clone)]
 pub enum ProjectSQLResultPortKey {
     Port(std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPort>),
     Stage(crate::py::ProjectRowFieldOrLetBindingEtc4210bf),
+    OrderKey(pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::OrderItem>),
     ValuesField(
         std::sync::Arc<
             pietto_project_core::_project::project_final_outputs::ProjectCompletedValuesOutputField,
@@ -301,6 +303,13 @@ pub struct ProjectSQLOrderItem {
     pub value: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
     pub determination:
         Option<pietto_project_core::_project::project_final_outputs::ProjectDistinctOrderProof>,
+}
+impl ProjectSQLOrderItem {
+    /// Whether the item reads a computed key that its relation's projection holds.
+    #[must_use]
+    pub fn projected(&self) -> bool {
+        self.value.kind == crate::_project::project_sql_plan::ProjectSQLPlanRefKind::ResultPort
+    }
 }
 impl PartialEq for ProjectSQLOrderItem {
     /// Python identity (`eq=False` or a plain class).
@@ -637,6 +646,266 @@ pub fn order_types(
     }
 }
 
+/// Match one authored computed ORDER key to one visible projection value. `Err` is the raised
+/// `ValueError` for an expression outside `_KNOWN_EXPRESSIONS`: a projection may hold one,
+/// such as `any(...)`, so every caller refuses instead of unwinding.
+pub fn _same_order_expression(
+    ast: &pietto_ast::ast_nodes::Ast,
+    left: pietto_ast::ast_nodes::Expr,
+    right: pietto_ast::ast_nodes::Expr,
+) -> Result<bool, &'static str> {
+    use pietto_ast::ast_nodes::Expr as X;
+    let known = |e: &X| {
+        matches!(
+            e,
+            X::LiteralExpr(_)
+                | X::ParameterRefExpr(_)
+                | X::NameExpr(_)
+                | X::DottedNameExpr(_)
+                | X::CallExpr(_)
+                | X::UnaryExpr(_)
+                | X::ConditionalExpr(_)
+                | X::MembershipExpr(_)
+                | X::RelationExistsExpr(_)
+                | X::RelationScalarExpr(_)
+                | X::RelationMembershipExpr(_)
+                | X::CastExpr(_)
+                | X::BinaryExpr(_)
+                | X::ComparisonExpr(_)
+                | X::BetweenExpr(_)
+                | X::IsNullExpr(_)
+                | X::WindowExpr(_)
+        )
+    };
+    if !known(&left) || !known(&right) {
+        return Err("Unknown ORDER expression");
+    }
+    let same = |a: X, b: X| _same_order_expression(ast, a, b);
+    let all = |a: &[X], b: &[X]| -> Result<bool, &'static str> {
+        if a.len() != b.len() {
+            return Ok(false);
+        }
+        for (a, b) in a.iter().zip(b) {
+            if !same(*a, *b)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    Ok(match (left, right) {
+        (X::NameExpr(l), X::NameExpr(r)) => ast.get(l).name == ast.get(r).name,
+        (X::DottedNameExpr(l), X::DottedNameExpr(r)) => ast.get(l).parts == ast.get(r).parts,
+        (X::LiteralExpr(l), X::LiteralExpr(r)) => {
+            use pietto_ast::ast_nodes::LiteralValue as V;
+            // `type(l.value) is type(r.value) and l.value == r.value`.
+            match (&ast.get(l).value, &ast.get(r).value) {
+                (V::None, V::None) => true,
+                (V::Bool(a), V::Bool(b)) => a == b,
+                (V::Int(a), V::Int(b)) => a == b,
+                (V::Str(a), V::Str(b)) => a == b,
+                (V::Date(a), V::Date(b)) => a == b,
+                (V::DateTime(a), V::DateTime(b)) => a == b,
+                (V::Decimal(a), V::Decimal(b)) => a.as_tuple() == b.as_tuple(),
+                (V::Float(a), V::Float(b)) => a == b,
+                _ => false,
+            }
+        }
+        (X::ParameterRefExpr(l), X::ParameterRefExpr(r)) => {
+            // Matching only: one header parameter is one value, never a new use.
+            let (l, r) = (ast.get(l), ast.get(r));
+            l.name == r.name && l.ordinal == r.ordinal
+        }
+        (X::UnaryExpr(l), X::UnaryExpr(r)) => {
+            let (l, r) = (ast.get(l), ast.get(r));
+            l.operator == r.operator && same(l.operand, r.operand)?
+        }
+        (X::BinaryExpr(l), X::BinaryExpr(r)) => {
+            let (l, r) = (ast.get(l), ast.get(r));
+            l.operator == r.operator && same(l.left, r.left)? && same(l.right, r.right)?
+        }
+        (X::ComparisonExpr(l), X::ComparisonExpr(r)) => {
+            let (l, r) = (ast.get(l), ast.get(r));
+            l.operator == r.operator && same(l.left, r.left)? && same(l.right, r.right)?
+        }
+        (X::IsNullExpr(l), X::IsNullExpr(r)) => {
+            let (l, r) = (ast.get(l), ast.get(r));
+            l.negated == r.negated && same(l.value, r.value)?
+        }
+        (X::BetweenExpr(l), X::BetweenExpr(r)) => {
+            let (l, r) = (ast.get(l), ast.get(r));
+            same(l.value, r.value)? && same(l.lower, r.lower)? && same(l.upper, r.upper)?
+        }
+        (X::CallExpr(l), X::CallExpr(r)) => {
+            let (l, r) = (ast.get(l), ast.get(r));
+            let callee = |c: pietto_ast::ast_nodes::NameOrDotted| match c {
+                pietto_ast::ast_nodes::NameOrDotted::NameExpr(i) => X::NameExpr(i),
+                pietto_ast::ast_nodes::NameOrDotted::DottedNameExpr(i) => X::DottedNameExpr(i),
+            };
+            same(callee(l.callee), callee(r.callee))? && all(&l.arguments, &r.arguments)?
+        }
+        (X::ConditionalExpr(l), X::ConditionalExpr(r)) => {
+            let (l, r) = (ast.get(l), ast.get(r));
+            same(l.when_true, r.when_true)?
+                && same(l.condition, r.condition)?
+                && same(l.when_false, r.when_false)?
+        }
+        (X::MembershipExpr(l), X::MembershipExpr(r)) => {
+            let (l, r) = (ast.get(l), ast.get(r));
+            l.negated == r.negated && same(l.value, r.value)? && all(&l.options, &r.options)?
+        }
+        (X::CastExpr(l), X::CastExpr(r)) => {
+            let (l, r) = (ast.get(l), ast.get(r));
+            l.target == r.target && same(l.value, r.value)?
+        }
+        _ => false,
+    })
+}
+
+/// Where ORDER BY reads a computed key or the SELECT output that a key names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyPlace {
+    /// The SELECT item at this position, which the key names or repeats.
+    Selected(usize),
+    /// The relation's projection computes the key as a hidden value, like a SELECT item.
+    Projected,
+}
+
+/// The place of an ORDER BY key that its projection holds; None for the name of an input, which
+/// reads the port it names, and for a computed key that SELECT DISTINCT does not select, which
+/// has no value once the rows are merged.
+pub fn key_place(
+    ast: &pietto_ast::ast_nodes::Ast,
+    item: &pietto_project_core::_project::project_final_outputs::ProjectRelationOrderItem,
+    distinct: bool,
+) -> Option<KeyPlace> {
+    use pietto_ast::ast_nodes::Expr;
+    use pietto_project_core::_project::project_final_outputs::ProjectRelationOrderSource as O;
+    use pietto_project_core::py::TableDefOrQueryDef as R;
+    if let O::ProjectModuleSelectFact(output) = &item.source {
+        return usize::try_from(output.selected_output_ordinal)
+            .ok()
+            .map(KeyPlace::Selected);
+    }
+    if !matches!(
+        item.source,
+        O::ProjectNoJoinScalarExpression(_) | O::ProjectConcreteJoinedNamespaceExpression(_)
+    ) || matches!(item.expression, Expr::NameExpr(_) | Expr::DottedNameExpr(_))
+    {
+        return None;
+    }
+    let selected = match crate::_project::project_sql_plan_windows::relation_definition(
+        &item.owner.definition,
+    )? {
+        R::TableDef(id) => &ast.get(id).select_items,
+        R::QueryDef(id) => &ast.get(id).select_items,
+    };
+    // A SELECT item outside the kinds a key holds, such as `any(...)`, is no key.
+    selected
+        .iter()
+        .position(|selected| {
+            _same_order_expression(ast, ast.get(*selected).expression, item.expression) == Ok(true)
+        })
+        .map(KeyPlace::Selected)
+        .or((!distinct).then_some(KeyPlace::Projected))
+}
+
+/// What a projected key's site reads: its row evidence and references, or its joined evidence.
+pub enum KeyEvidence {
+    Row(
+        crate::_project::project_sql_plan_expressions::ProjectSQLScalarEvidence,
+        Vec<std::sync::Arc<pietto_project_core::_project::module_semantic_fact_preservation::ProjectModuleExpressionReferenceFact>>,
+    ),
+    Joined(std::sync::Arc<pietto_project_core::_project::project_scalar_namespaces::ProjectConcreteJoinedNamespaceExpression>),
+}
+
+/// The relation's projected keys, each with its position in ORDER BY.
+pub fn projected_keys(
+    ast: &pietto_ast::ast_nodes::Ast,
+    entry: &pietto_qbir::_project::project_query_block_ir::ProjectIRConcreteQueryBlockEntry,
+    orderings: &OrderIndex,
+) -> Result<
+    Vec<(
+        usize,
+        std::sync::Arc<
+            pietto_project_core::_project::project_final_outputs::ProjectRelationOrderItem,
+        >,
+        KeyEvidence,
+    )>,
+    crate::_project::project_sql_plan::Raised,
+> {
+    use crate::_project::project_sql_plan::Raised;
+    use crate::_project::project_sql_plan_expressions::{
+        ProjectSQLOrdinaryEvidence, ProjectSQLScalarEvidence,
+    };
+    use pietto_project_core::_project::project_final_outputs::{
+        ProjectRelationOrderSource as O, ProjectRelationOrderingResult as Ordering,
+    };
+    use pietto_project_core::py::ProjectModuleExpressionReferenceFactOrProjectScalarReferenceResolutionEtc47d45b as Resolution;
+    let Some(Ordering::ProjectRelationOrdering(order)) = ordering(entry, orderings) else {
+        return Ok(Vec::new());
+    };
+    let lost = || Raised::value_error("A computed ORDER BY key lost its exact evidence");
+    let distinct = distinct(entry).is_some();
+    let mut keys = Vec::new();
+    for (index, item) in order.items.iter().enumerate() {
+        if key_place(ast, item, distinct) != Some(KeyPlace::Projected) {
+            continue;
+        }
+        let evidence = match &item.source {
+            O::ProjectNoJoinScalarExpression(source) => KeyEvidence::Row(
+                ProjectSQLScalarEvidence::ProjectSQLOrdinaryEvidence(
+                    ProjectSQLOrdinaryEvidence::ProjectNoJoinScalarExpression(source.clone()),
+                ),
+                order
+                    .inputs
+                    .as_ref()
+                    .and_then(|inputs| inputs.get(index))
+                    .ok_or_else(lost)?
+                    .iter()
+                    .map(|input| match &input.resolution {
+                        Resolution::ProjectModuleExpressionReferenceFact(fact) => Ok(fact.clone()),
+                        _ => Err(lost()),
+                    })
+                    .collect::<Result<_, _>>()?,
+            ),
+            O::ProjectConcreteJoinedNamespaceExpression(source) => {
+                KeyEvidence::Joined(source.clone())
+            }
+            _ => return Err(lost()),
+        };
+        keys.push((index, item.clone(), evidence));
+    }
+    Ok(keys)
+}
+
+/// The value of each projected key: the root of its site's expression.
+pub fn projected_key_values(
+    plan: &crate::_project::project_sql_plan::ProjectSQLPlan,
+) -> std::collections::HashMap<
+    pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::OrderItem>,
+    std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
+> {
+    use crate::_project::project_sql_plan_expressions::{
+        ProjectSQLExpressionRole as Role, ProjectSQLSite as S,
+    };
+    use crate::py::LetBindingOrWhereClauseOrSelectItemOrOrderItem as Occurrence;
+    let mut values = std::collections::HashMap::new();
+    for expression in &plan.expressions {
+        let site = expression.site();
+        let (role, occurrence) = match &site {
+            S::ProjectSQLExpressionSite(s) => (s.role, &s.occurrence),
+            S::ProjectSQLJoinedSite(s) => (s.role, &s.occurrence),
+            _ => continue,
+        };
+        if let (Role::Order, Occurrence::OrderItem(item)) = (role, occurrence) {
+            values
+                .entry(*item)
+                .or_insert_with(|| expression.r#ref().clone());
+        }
+    }
+    values
+}
+
 /// py: `_project/project_sql_plan_results.py:340`
 /// `None` is a retained target no stage key is (Python's identity lookups of it miss).
 pub fn order_key(
@@ -741,10 +1010,7 @@ pub fn composition_order(
     use crate::_project::project_sql_plan_aggregation::composition_fact;
     use crate::_project::project_sql_plan_windows::StageKey as K;
     let Some(aggregate) = aggregate else {
-        return Ok(matches!(
-            r#use.item.source,
-            pietto_project_core::_project::project_final_outputs::ProjectRelationOrderSource::ProjectModuleSelectFact(_)
-        ));
+        return Ok(false);
     };
     let key = order_key(r#use, Some(aggregate))?;
     crate::_project::project_sql_plan::strict_zip(&[
@@ -793,7 +1059,6 @@ pub fn selected_targets(
                 Some(AnyFact::ProjectAggregateCompositionResultFact(_)) => {
                     vec![T::SelectItem(selection.item)]
                 }
-                None => vec![T::SelectItem(selection.item)],
                 _ => Vec::new(),
             })
             .collect());
@@ -1525,6 +1790,7 @@ pub fn build(
         ports: Vec::new(),
     };
     let orderings = order_index(&plan.scope.completed)?;
+    let key_values = projected_key_values(plan);
     let mut class_indexes: HashMap<usize, ClassTargetIndex> = HashMap::new();
     let mut terminals: HashMap<Ref, Terminal> = HashMap::new();
     let binding_uses: HashMap<*const ProjectIRSetOperandInput, _> = plan
@@ -1686,9 +1952,29 @@ pub fn build(
             ));
         }
         if order.is_some() && quotient.is_none() {
-            let inputs = concrete_order()?.inputs.clone().ok_or_else(assertion)?;
+            let order = concrete_order()?;
+            let inputs = order.inputs.clone().ok_or_else(assertion)?;
+            // The computed keys follow the exports, and the carried inputs follow them.
+            for item in &order.items {
+                if key_place(ast, item, false) != Some(KeyPlace::Projected) {
+                    continue;
+                }
+                carried.push(alloc.port(
+                    &definition.r#ref,
+                    &projection.r#ref,
+                    ProjectSQLResultPortRole::Projection,
+                    carried.len() as i64,
+                    key_values.get(&item.item).ok_or_else(key_error)?,
+                    None,
+                    ProjectSQLResultPortKey::OrderKey(item.item),
+                    Evidence::ValueType(item.value_type.clone()),
+                ));
+            }
             let mut seen: Vec<StageKey> = Vec::new();
-            for uses in &inputs {
+            for (item, uses) in order.items.iter().zip(&inputs) {
+                if key_place(ast, item, false).is_some() {
+                    continue;
+                }
                 for r#use in uses {
                     let key = order_key(r#use, aggregate)?;
                     if composition_order(r#use, aggregate)? {
@@ -1910,6 +2196,31 @@ pub fn build(
                                 },
                             ));
                         }
+                        let place = match pending_ref {
+                            Some(_) => None,
+                            None => key_place(ast, item, quotient.is_some()),
+                        };
+                        let key_port = match place {
+                            Some(KeyPlace::Selected(position)) => {
+                                Some(inputs.get(position).ok_or_else(key_error)?.r#ref.clone())
+                            }
+                            Some(KeyPlace::Projected) => Some(
+                                inputs
+                                    .iter()
+                                    .find(|p| {
+                                        matches!(p.key, ProjectSQLResultPortKey::OrderKey(key) if key == item.item)
+                                    })
+                                    .ok_or_else(key_error)?
+                                    .r#ref
+                                    .clone(),
+                            ),
+                            None => None,
+                        };
+                        // The projection has read the inputs of a key that it holds.
+                        let original_uses: &[_] = match key_port {
+                            Some(_) => &[],
+                            None => original_uses,
+                        };
                         let mut uses = Vec::new();
                         for (j, original) in original_uses.iter().enumerate() {
                             let source_ports = if pending_ref.is_some() {
@@ -1940,10 +2251,13 @@ pub fn build(
                             .iter()
                             .map(|u| (u.source.expression, u.clone()))
                             .collect();
-                        let leaves: Vec<Expr> = original_uses
-                            .iter()
-                            .map(|original| original.expression)
-                            .collect();
+                        let leaves: Vec<Expr> = match key_port {
+                            Some(_) => vec![item.expression],
+                            None => original_uses
+                                .iter()
+                                .map(|original| original.expression)
+                                .collect(),
+                        };
                         let nodes = scalar_nodes(ast, item.expression, &leaves, &no_nested)?;
                         let node_refs: HashMap<Expr, Ref> = nodes
                             .iter()
@@ -1954,6 +2268,7 @@ pub fn build(
                             let r#use = use_by_expression.get(node);
                             let operands = match r#use {
                                 Some(_) => Vec::new(),
+                                None if key_port.is_some() => Vec::new(),
                                 None => scalar_children(ast, *node, &no_nested)?
                                     .iter()
                                     .map(|child| {
@@ -1982,7 +2297,10 @@ pub fn build(
                             position: i as i64,
                             source: item.clone(),
                             uses: uses.iter().map(|u| u.r#ref.clone()).collect(),
-                            value: pending_ref.clone().unwrap_or_else(|| expression.clone()),
+                            value: pending_ref
+                                .clone()
+                                .or(key_port)
+                                .unwrap_or_else(|| expression.clone()),
                             expression,
                             determination: proof,
                         }));

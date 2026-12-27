@@ -73,6 +73,8 @@ fn diagnostic(code: &str, message: &str, path: &str, line: i64, column: i64) -> 
             end_column: None,
         }),
         suggestion: None,
+        fixes: Vec::new(),
+        related: Vec::new(),
     })
 }
 

@@ -61,7 +61,15 @@ def test_a_bool_condition_completes_the_project_relation(
 @pytest.mark.parametrize(
     ("predicate", "expected"),
     (
-        ("1", ("PIE-S2202", "Expected Bool expression in JOIN ON", 12, 21)),
+        (
+            "1",
+            (
+                "PIE-S2202",
+                "Expected Bool expression in JOIN ON; a condition is a test: write `x != 0`",
+                12,
+                21,
+            ),
+        ),
         ("missing.id == r.id", _unknown("missing.id")),
         ("sum(r.id) > 0", _AGGREGATE),
     ),
@@ -77,8 +85,7 @@ def test_invalid_conditions_retain_exact_additive_diagnostics(
 
 _NO_ON = (
     "PIE-S2333",
-    "Project relation semantic completion is unavailable: result "
-    "(JOIN r: write `on` with the condition that matches lhs to rhs)",
+    "JOIN r: write `on` with the condition that matches lhs to rhs",
     12,
     5,
 )
@@ -480,7 +487,10 @@ def test_single_file_join_on_reads_are_typed_from_their_own_row() -> None:
         ),
         pytest.param(
             "orders.amount + 1",
-            ("PIE-S2202", "Expected Bool expression in JOIN ON"),
+            (
+                "PIE-S2202",
+                "Expected Bool expression in JOIN ON; a condition is a test: write `x != 0`",
+            ),
             id="not_bool",
         ),
         pytest.param(
@@ -528,7 +538,14 @@ _UNAVAILABLE = (
         pytest.param("inc(o.v) == orders.id", [_UNAVAILABLE], id="def_argument"),
         pytest.param(
             "upper(o.v)",
-            [("PIE-S2202", "Expected Bool expression in JOIN ON", 21, 21)],
+            [
+                (
+                    "PIE-S2202",
+                    'Expected Bool expression in JOIN ON; a condition is a test: write `x != ""`',
+                    21,
+                    21,
+                )
+            ],
             id="known_not_bool",
         ),
         pytest.param(

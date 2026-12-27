@@ -1,0 +1,8 @@
+from "binding.pietto" import source events
+
+query xone:
+    from events
+    where any(e.user_id == events.user_id and e.ingest_id == 4711 for e in events)
+    group by kind
+    select kind, n = count(), total = sum(amount_cents)
+    order by kind

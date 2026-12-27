@@ -26,14 +26,21 @@ use std::sync::Arc;
 
 use indexmap::IndexSet;
 use pietto_ast::ast_nodes::{
-    Ast, AuthoredJoinKind, CallExpr, Definition, Expr, FieldValue, Id, JoinClause, LetRelationDef,
-    NameOrDotted, NamedWindowDeclaration, Node, NodeId, NodeKind, RelationBody, SelectFrom,
+    Ast, AuthoredJoinKind, CallExpr, CheckRuleDef, Definition, Expr, FieldValue, GroupByClause, Id,
+    JoinClause, LetRelationDef, ModelDef, ModelItem, ModelPathDef, NameOrDotted,
+    NamedWindowDeclaration, NamedWindowReference, Node, NodeId, NodeKind, RelationBody, SelectFrom,
     SelectItem, SetOperationBody, SetOperationKind, Span, ValuesBody, WindowSpec,
 };
 use pietto_diag::errors::SourceLocation;
 use pietto_semantic::semantic::aggregates::{GROUP_TEST_AGGREGATE_NAMES, SEMANTIC_AGGREGATE_NAMES};
+use pietto_semantic::semantic::data_rules::RuleKind;
+use pietto_semantic::semantic::grouping_sets::{is_flag, written_name, written_sets};
+use pietto_semantic::semantic::member_reads::{ModelReads, RowField};
 use pietto_semantic::semantic::relation_schemas::_projection_output_name;
 use pyvalue::PyStr;
+
+use crate::_metadata::lineage_premises::{Premise, PremiseFacts, Premises, Preservation};
+use crate::_metadata::lineage_words::{At, Mark, Names, Word};
 
 /// The document's format marker.
 pub const FORMAT: &str = "pietto.lineage.v1";
@@ -205,6 +212,15 @@ pub struct Value {
     pub location: Arc<SourceLocation>,
 }
 
+/// A key of a GROUP BY with several grouping sets.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct KeySets {
+    /// As the clause writes it first.
+    pub key: String,
+    /// All sets of the clause, each by the names of its keys: one without `key` totals it.
+    pub sets: Arc<Vec<Vec<String>>>,
+}
+
 /// One leaf a row role reads.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Row {
@@ -215,6 +231,10 @@ pub struct Row {
     pub location: Arc<SourceLocation>,
     /// For `join`: the authored kind and the relationship whose body holds the read.
     pub join: Option<(String, Option<Arc<Relationship>>)>,
+    /// For an INNER JOIN: the input whose rows it keeps, where checks say so.
+    pub preserved: Option<Arc<Preservation>>,
+    /// For a `group` whose clause has several grouping sets: those that have the key.
+    pub sets: Option<Arc<KeySets>>,
     /// Which read of a relationship's body this is, from 1 (0 for any other row): the body's
     /// reads all sit at the call, and each is a read of its own.
     occurrence: u32,
@@ -284,12 +304,27 @@ impl FieldSets {
     }
 }
 
+/// What gives an output its name.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Introduced {
+    /// The text that holds the name: an alias, a read or a VALUES column.
+    At(Arc<SourceLocation>),
+    Field(Arc<Leaf>),
+}
+
 /// One output column, in select order.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Output {
     /// `None` for a computed item without an alias (PIE-S2304), which no reader can name.
     pub name: Option<String>,
     pub location: Arc<SourceLocation>,
+    /// Where a select item writes the name: its alias, or the read that names the output.
+    pub name_location: Option<Arc<SourceLocation>>,
+    /// What gives the name where no select item writes it: a VALUES column, or what names the
+    /// first operand's column in a set operation.
+    pub introduced: Option<Introduced>,
+    /// The expression of a select item.
+    pub value: Option<NodeId>,
     pub values: Vec<Value>,
     pub rows: Vec<Row>,
     /// In a builder of field sets, which names no field in `values` and `rows`: the fields of the
@@ -307,16 +342,29 @@ pub struct Relation {
     pub reads: Vec<Read>,
     pub outputs: Vec<Output>,
     pub rows: Vec<Row>,
+    /// The rules of the stored data that it relies on; none without [`LineageBuilder::premised`].
+    pub premises: Vec<Premise>,
     /// Whether the check does not know its row: it reads a source without a shape (or such a
     /// relation), so a reader may name a column none of its outputs names.
     pub open: bool,
+    /// The source fields that it, or a table or query it reads, reads and no value or row names:
+    /// those in the collections that it unnests ([`COLLECTION_FIELD_UNREPRESENTABLE`]) and those of
+    /// the keys by which a query of several SELECTs finds the rows of its measures again.
+    unnamed: HashSet<Arc<Leaf>>,
     /// Each named output's position.
     names: HashMap<String, usize>,
 }
 
 impl Relation {
+    /// What gives the output at `position` its name.
+    pub fn introduced(&self, position: usize) -> Option<Introduced> {
+        let output = self.outputs.get(position)?;
+        let written = output.name_location.clone().map(Introduced::At);
+        written.or_else(|| output.introduced.clone())
+    }
+
     /// The output `name`; a checked relation names each output once.
-    fn output(&self, name: &str) -> Option<&Output> {
+    pub fn output(&self, name: &str) -> Option<&Output> {
         self.outputs.get(*self.names.get(name)?)
     }
 }
@@ -351,6 +399,9 @@ pub enum Namespace {
     Function,
     Enum,
     Constant,
+    Model,
+    /// A type alias, enum or shape.
+    Type,
 }
 
 /// A declaration a name resolves to, and where it is written.
@@ -367,6 +418,10 @@ pub trait LineageFacts {
     /// The fields of the source declared at `source`, in declaration order; `None` for a source
     /// without a shape.
     fn source_fields(&self, source: &Found) -> Option<Arc<IndexSet<String>>>;
+    /// The model of `relation` that `module` sees.
+    fn model(&self, module: &Place, relation: &Found) -> Option<Found>;
+    /// What the check says of the member read at `at` in `module`.
+    fn member(&self, module: &Place, at: (u32, u32)) -> Option<&MemberFields>;
 }
 
 fn span_of(ast: &Ast, node: NodeId) -> Option<&Span> {
@@ -391,6 +446,46 @@ fn location_of(ast: &Ast, node: NodeId, place: &Place) -> Arc<SourceLocation> {
 
 fn start(ast: &Ast, node: NodeId) -> (u32, u32) {
     span_of(ast, node).map_or((0, 0), |span| (span.line, span.column))
+}
+
+fn end(ast: &Ast, node: NodeId) -> Mark {
+    span_of(ast, node).map_or((0, 0), |span| (span.end_line, span.end_column))
+}
+
+/// The word `text` at or after `from` in `node`.
+fn word_at(ast: &Ast, node: NodeId, text: &str, from: Mark) -> At {
+    At {
+        text: text.to_owned(),
+        from,
+        to: end(ast, node),
+    }
+}
+
+/// The word `text` that `written` holds.
+pub fn written_at(text: &str, written: &SourceLocation) -> At {
+    let mark = |line: i64, column: i64| {
+        let whole = |number: i64| u32::try_from(number).unwrap_or(u32::MAX);
+        (whole(line), whole(column))
+    };
+    let (line, column) = (written.line, written.column);
+    At {
+        text: text.to_owned(),
+        from: mark(line, column),
+        to: mark(
+            written.end_line.unwrap_or(line),
+            written.end_column.unwrap_or(column),
+        ),
+    }
+}
+
+/// The place `width` characters after `from` in its line.
+fn past(from: Mark, width: &str) -> Mark {
+    let width = u32::try_from(width.chars().count()).unwrap_or(u32::MAX);
+    (from.0, from.1.saturating_add(width))
+}
+
+fn begin(span: &Span) -> Mark {
+    (span.line, span.column)
 }
 
 fn authored(ast: &Ast, node: NodeId) -> bool {
@@ -440,11 +535,13 @@ fn census(ast: &Ast, root: NodeId) -> Vec<NodeId> {
 enum Origin {
     /// `fields` is `None` for a source without a shape, whose every field name is accepted.
     Source {
+        node: NodeId,
         leaf: Place,
         source: String,
         fields: Option<Arc<IndexSet<String>>>,
     },
     Relation {
+        node: NodeId,
         hop: HopKind,
         name: String,
         place: Place,
@@ -478,6 +575,30 @@ impl Origin {
         }
     }
 
+    /// The source, table or query whose every row the input reads, by its module and its name there.
+    fn declared(&self) -> Option<(&Place, &str)> {
+        match self {
+            Self::Source { leaf, source, .. } => Some((leaf, source)),
+            Self::Relation {
+                hop, name, place, ..
+            } if *hop != HopKind::RelationLet => Some((place, name)),
+            Self::Relation { .. } | Self::Unknown { .. } => None,
+        }
+    }
+
+    /// The declaration whose rows the input reads.
+    fn found(&self) -> Option<Found> {
+        let (node, place) = match self {
+            Self::Source { node, leaf, .. } => (node, leaf),
+            Self::Relation { node, place, .. } => (node, place),
+            Self::Unknown { .. } => return None,
+        };
+        Some(Found {
+            node: *node,
+            place: place.clone(),
+        })
+    }
+
     /// Whether the check knows no row of the input ([`Relation::open`]).
     fn open(&self) -> bool {
         match self {
@@ -495,6 +616,11 @@ struct Input {
     origin: Arc<Origin>,
     /// Where the input is introduced; a read before it cannot see it.
     from: (u32, u32),
+    /// Where a clause gives its rows a name of their own; none where they go by the relation's.
+    named: Option<At>,
+    /// The input that a query names, and each path of a model from there, for the row of a group those of
+    /// the first; nothing for the row of an `any(...)` over a relation or of a list.
+    way: Vec<String>,
 }
 
 /// A name a read resolved to.
@@ -531,6 +657,12 @@ impl Eval {
         self.fields.extend(&other.fields);
     }
 
+    /// The source fields that its flows reach.
+    fn leaves(self) -> impl Iterator<Item = Arc<Leaf>> {
+        let flows = self.values.into_iter().chain(self.rows);
+        flows.filter_map(|flow| flow.leaf)
+    }
+
     /// Each flow once ([`merged`]).
     fn merged(mut self) -> Self {
         self.values = merged(self.values);
@@ -550,6 +682,7 @@ struct Flow {
     hops: Vec<Hop>,
     location: Arc<SourceLocation>,
     role: Option<Role>,
+    sets: Option<Arc<KeySets>>,
     relationship: Option<Arc<Relationship>>,
     /// [`Row::occurrence`].
     occurrence: u32,
@@ -611,7 +744,7 @@ fn united<T, K: Eq + std::hash::Hash>(
 }
 
 /// The flows that reach one read from elsewhere (a let, an output, another relation, a def's
-/// body): one per leaf, transform, function and role ([`united`]).
+/// body): one per leaf, transform, function and role, including its grouping sets ([`united`]).
 fn merged(flows: Vec<Flow>) -> Vec<Flow> {
     united(
         flows,
@@ -622,6 +755,7 @@ fn merged(flows: Vec<Flow>) -> Vec<Flow> {
                 flow.function.clone(),
                 Arc::clone(&flow.location),
                 flow.role,
+                flow.sets.clone(),
                 flow.relationship.clone(),
                 flow.occurrence,
             )
@@ -630,7 +764,7 @@ fn merged(flows: Vec<Flow>) -> Vec<Flow> {
     )
 }
 
-/// One row per role, leaf, place, JOIN, body read and first hop (the clause that introduces
+/// One row per role, leaf, place, JOIN, grouping sets, body read and first hop (the clause that introduces
 /// the input, whichever of its outputs the row reads) ([`united`]).
 fn rows_united(rows: impl IntoIterator<Item = Row>) -> Vec<Row> {
     united(
@@ -641,6 +775,8 @@ fn rows_united(rows: impl IntoIterator<Item = Row>) -> Vec<Row> {
                 Arc::clone(&row.leaf),
                 Arc::clone(&row.location),
                 row.join.clone(),
+                row.preserved.clone(),
+                row.sets.clone(),
                 row.hops.first().map(|hop| Hop {
                     output: None,
                     ..hop.clone()
@@ -663,15 +799,30 @@ struct Let {
     name: String,
     from: (u32, u32),
     eval: Eval,
+    value: NodeId,
+}
+
+/// What a GROUP BY key names before following a column to its source leaves.
+#[derive(Clone, PartialEq, Eq)]
+enum GroupKey {
+    Field(RowField),
+    Dimension(Vec<String>, NodeId),
+    Name(String),
 }
 
 /// The reads of one relation text (a top-level relation with its relation lets).
 #[derive(Default)]
 struct Registry {
     resolved: HashMap<NodeId, Res>,
+    /// Model reads are resolved in their own scope, outside `resolved`.
+    member_keys: HashMap<NodeId, GroupKey>,
     reads: Vec<Read>,
     skipped: HashSet<NodeId>,
     locals: HashMap<NodeId, Arc<Relation>>,
+    /// The tables and queries it reads, one for each read.
+    upstream: Vec<Arc<Relation>>,
+    /// [`Relation::unnamed`], of its own text.
+    unnamed: HashSet<Arc<Leaf>>,
 }
 
 /// The lineage builder: one per check, shared by the relations of one document.
@@ -682,9 +833,27 @@ pub struct LineageBuilder<'a> {
     active: Vec<NodeId>,
     /// Every built read's id within its relation.
     ids: HashMap<NodeId, i64>,
+    /// The relations that could not be built, so that each reader of one fails at once.
+    failed: HashMap<NodeId, Incomplete>,
     /// In a builder of field sets: the number of each source field read so far.
     numbers: Option<HashMap<Field, usize>>,
+    premises: Option<&'a PremiseFacts>,
+    /// The words of the relations built so far, where a reader asked for them.
+    words: Option<Vec<Word>>,
+    /// How many members of models stand around the text that is read.
+    depth: usize,
 }
+
+/// An `any(...)` over rows, at `at`: its test, the name of a row and what stands after its `in`.
+struct TestOfRows<'t> {
+    at: NodeId,
+    predicate: Expr,
+    binding: (&'t str, &'t Span),
+    relation: (&'t str, &'t Span),
+}
+
+/// More members than any that the check accepts read one another.
+const DEEPEST_MEMBER: usize = 100;
 
 /// A relation body's view of the select clauses of a TableDef, QueryDef or SelectBody.
 struct Select<'s> {
@@ -702,6 +871,8 @@ struct Select<'s> {
     order_by: Option<Id<pietto_ast::ast_nodes::OrderByClause>>,
     limit: Option<Id<pietto_ast::ast_nodes::LimitClause>>,
     distinct: Option<Id<pietto_ast::ast_nodes::DistinctClause>>,
+    /// The condition of a check block.
+    ensure: Option<Expr>,
 }
 
 macro_rules! select_of {
@@ -721,6 +892,7 @@ macro_rules! select_of {
             order_by: $node.order_by_clause,
             limit: $node.limit_clause,
             distinct: $node.distinct_clause,
+            ensure: None,
         }
     };
 }
@@ -740,13 +912,102 @@ struct Enclosing {
 
 impl<'a> LineageBuilder<'a> {
     pub fn new(ast: &'a Ast, facts: &'a dyn LineageFacts) -> Self {
+        Self::resumed(ast, facts, HashMap::new())
+    }
+
+    /// A builder that keeps the relations an earlier one built over the same text
+    /// ([`Self::into_built`]).
+    pub fn resumed(
+        ast: &'a Ast,
+        facts: &'a dyn LineageFacts,
+        memo: HashMap<NodeId, Arc<Relation>>,
+    ) -> Self {
         Self {
             ast,
             facts,
-            memo: HashMap::new(),
+            memo,
             active: Vec::new(),
             ids: HashMap::new(),
+            failed: HashMap::new(),
             numbers: None,
+            premises: None,
+            words: None,
+            depth: 0,
+        }
+    }
+
+    /// This builder, which also keeps the words of each relation it builds ([`Self::into_words`]).
+    pub fn worded(self) -> Self {
+        Self {
+            words: Some(Vec::new()),
+            ..self
+        }
+    }
+
+    /// The words, and each relation built for them, the relation `let`s among them.
+    pub fn into_words(self) -> (Vec<Word>, HashMap<NodeId, Arc<Relation>>) {
+        (self.words.unwrap_or_default(), self.memo)
+    }
+
+    /// The word `text` at or after `from` in `node`, which the author wrote, names `names`.
+    fn word(
+        &mut self,
+        place: &Place,
+        node: NodeId,
+        text: &str,
+        from: Mark,
+        names: impl FnOnce(&At) -> Names,
+    ) {
+        if self.words.is_none() || !authored(self.ast, node) {
+            return;
+        }
+        let at = word_at(self.ast, node, text, from);
+        let names = names(&at);
+        let place = place.clone();
+        if let Some(words) = &mut self.words {
+            words.push(Word {
+                place,
+                node,
+                at,
+                names,
+            });
+        }
+    }
+
+    /// The word `text` that names the rows of `input`: by a name of their own, or by the relation's.
+    fn row_word(&mut self, cx: &Cx, node: NodeId, text: &str, from: Mark, input: &Input) {
+        let (named, relation) = (input.named.clone(), input.origin.found());
+        let names = match (named, relation) {
+            (Some(introduced), relation) => Names::Row {
+                introduced,
+                relation,
+            },
+            (None, Some(relation)) => Names::Relation(relation),
+            (None, None) => return,
+        };
+        self.word(&cx.place, node, text, from, |_| names);
+    }
+
+    /// A clause that gives the rows of `relation` the name `text`.
+    fn names_rows(
+        &mut self,
+        cx: &Cx,
+        node: NodeId,
+        text: &str,
+        from: Mark,
+        relation: Option<Found>,
+    ) {
+        self.word(&cx.place, node, text, from, |at| Names::Row {
+            introduced: at.clone(),
+            relation,
+        });
+    }
+
+    /// This builder, with the premises of each relation, which `facts` names.
+    pub fn premised(self, facts: &'a PremiseFacts) -> Self {
+        Self {
+            premises: Some(facts),
+            ..self
         }
     }
 
@@ -767,6 +1028,10 @@ impl<'a> LineageBuilder<'a> {
         }
     }
 
+    pub fn into_built(self) -> HashMap<NodeId, Arc<Relation>> {
+        self.memo
+    }
+
     /// Each built read's id within its relation.
     pub fn ids(&self) -> HashMap<NodeId, i64> {
         self.ids.clone()
@@ -780,15 +1045,108 @@ impl<'a> LineageBuilder<'a> {
         if let Some(found) = self.memo.get(&definition) {
             return Ok(Arc::clone(found));
         }
+        if let Some(failed) = self.failed.get(&definition) {
+            return Err(failed.clone());
+        }
         if self.active.contains(&definition) {
             return incomplete(self.ast, definition, "a relation that reads itself");
         }
         self.active.push(definition);
         let built = self.top_level(definition, place);
         self.active.pop();
-        let relation = Arc::new(built?);
+        let relation = match built {
+            Ok(relation) => Arc::new(relation),
+            Err(failed) => {
+                self.failed.insert(definition, failed.clone());
+                return Err(failed);
+            }
+        };
         self.memo.insert(definition, Arc::clone(&relation));
         Ok(relation)
+    }
+
+    /// The words of a check block, which no relation reads.
+    ///
+    /// # Errors
+    /// [`Incomplete`] when a read cannot be placed.
+    pub fn check(&mut self, check: Id<CheckRuleDef>, place: &Place) -> Built<()> {
+        let node = self.ast.get(check);
+        let body = self.ast.get(node.body);
+        let mut select = select_of!(body, body.from_clause);
+        select.ensure = Some(node.ensure);
+        let enclosing = Enclosing::default();
+        self.select(
+            &select,
+            place,
+            &node.name,
+            &enclosing,
+            &mut Registry::default(),
+        )?;
+        Ok(())
+    }
+
+    /// Walk the items of the model `model`, declared in `place`, for their words alone. A read that
+    /// the walk cannot place leaves the item's other words.
+    pub fn model(&mut self, model: Id<ModelDef>, place: &Place) {
+        let ast = self.ast;
+        let node = ast.get(model);
+        let found = Found {
+            node: model.raw(),
+            place: place.clone(),
+        };
+        let relation = |builder: &mut Self, name: &str, named: Option<At>| {
+            let (none, registry) = (Enclosing::default(), &mut Registry::default());
+            let origin = builder.origin(name, model.raw(), place, &none, &[], registry);
+            let origin = origin.ok()?;
+            Some(Input {
+                binding: name.to_owned(),
+                origin,
+                from: (0, 0),
+                named,
+                way: vec![name.to_owned()],
+            })
+        };
+        let row = relation(self, &node.name, None);
+        for &item in &node.items {
+            let (raw, name, span) = match item {
+                ModelItem::ModelPathDef(id) => {
+                    (id.raw(), &ast.get(id).name, &ast.get(id).name_span)
+                }
+                ModelItem::ModelMemberDef(id) => {
+                    (id.raw(), &ast.get(id).name, &ast.get(id).name_span)
+                }
+            };
+            let names = Names::Item {
+                model: found.clone(),
+                item,
+            };
+            self.word(place, raw, name, begin(span), |_| names);
+            if let ModelItem::ModelPathDef(id) = item {
+                let (target, at) = (&ast.get(id).relation_name, &ast.get(id).relation_span);
+                if let Some(found) = self.facts.lookup(place, Namespace::Relation, target) {
+                    self.word(place, raw, target, begin(at), |_| Names::Relation(found));
+                }
+            }
+            let Some(row) = &row else { continue };
+            let mut cx = Cx::of_model(ast, &found, row);
+            let registry = &mut Registry::default();
+            let _ = match item {
+                ModelItem::ModelPathDef(id) => {
+                    let node = ast.get(id);
+                    let named = word_at(ast, raw, name, begin(span));
+                    if let Some(target) = relation(self, &node.relation_name, Some(named)) {
+                        cx.inputs.push(Arc::new(Input {
+                            binding: name.clone(),
+                            ..target
+                        }));
+                    }
+                    self.clause(&mut cx, node.predicate, registry)
+                }
+                ModelItem::ModelMemberDef(id) => {
+                    self.eval(&mut cx, ast.get(id).expression, &CONTEXT, registry)
+                }
+            };
+        }
     }
 
     fn top_level(&mut self, definition: NodeId, place: &Place) -> Built<Relation> {
@@ -847,11 +1205,17 @@ impl<'a> LineageBuilder<'a> {
             names: named(&outputs),
             outputs,
             rows,
+            premises: Vec::new(),
             open,
+            unnamed: registry.unnamed,
         };
         if self.numbers.is_some() {
             return Ok(relation);
         }
+        for read in &registry.upstream {
+            relation.unnamed.extend(read.unnamed.iter().cloned());
+        }
+        relation.premises = self.relied(definition, &relation, &registry.upstream);
         // The census: every authored name-like node of the text is a read the walk placed
         // exactly once, or a name the walk saw that reads no value.
         let mut placed: HashMap<NodeId, &Read> = HashMap::new();
@@ -874,6 +1238,41 @@ impl<'a> LineageBuilder<'a> {
             self.ids.insert(read.node, id as i64);
         }
         Ok(relation)
+    }
+
+    /// What the check of `relation` relies on: that the fields it reads are never None, the keys
+    /// of its own proofs and of those of the relations it reads, `upstream`, and, by its rows, the
+    /// checks by which an INNER JOIN keeps rows.
+    fn relied(
+        &self,
+        definition: NodeId,
+        relation: &Relation,
+        upstream: &[Arc<Relation>],
+    ) -> Vec<Premise> {
+        let Some(facts) = self.premises else {
+            return Vec::new();
+        };
+        let mut premises = Premises::default();
+        let outputs = relation.outputs.iter();
+        let values = outputs.clone().flat_map(|output| &output.values);
+        let rows = outputs
+            .flat_map(|output| &output.rows)
+            .chain(&relation.rows);
+        let leaves = (values.filter_map(|value| value.leaf.as_ref()))
+            .chain(rows.clone().map(|row| &row.leaf))
+            .chain(&relation.unnamed);
+        (leaves.filter_map(|leaf| facts.non_null(leaf)))
+            .chain(facts.keys(definition))
+            .chain(
+                (upstream.iter().flat_map(|read| &read.premises))
+                    .filter(|premise| premise.rule.kind == RuleKind::Unique),
+            )
+            .chain(
+                rows.flat_map(|row| &row.preserved)
+                    .flat_map(|kept| &kept.checks),
+            )
+            .for_each(|premise| premises.add(premise));
+        premises.listed()
     }
 
     fn body(
@@ -925,6 +1324,9 @@ impl<'a> LineageBuilder<'a> {
                 let location = location_of(ast, column.raw(), place);
                 Output {
                     name: Some(ast.get(*column).name.clone()),
+                    name_location: None,
+                    introduced: Some(Introduced::At(Arc::clone(&location))),
+                    value: None,
                     values: vec![Value {
                         leaf: None,
                         transform: Transform::Literal,
@@ -955,6 +1357,7 @@ impl<'a> LineageBuilder<'a> {
             let local = *local;
             if let Some(built) = registry.locals.get(&local.raw()) {
                 return Ok(Arc::new(Origin::Relation {
+                    node: local.raw(),
                     hop: HopKind::RelationLet,
                     name: name.to_owned(),
                     place: place.clone(),
@@ -972,6 +1375,14 @@ impl<'a> LineageBuilder<'a> {
                 captures: reader.to_vec(),
                 defs_first: enclosing.defs_first,
             };
+            for capture in &node.captures {
+                let name = &ast.get(*capture).name;
+                if let Some(input) = reader.iter().rev().find(|input| input.binding == *name) {
+                    let cx = Cx::new(place, &node.name, &inner);
+                    let input = Arc::clone(input);
+                    self.row_word(&cx, capture.raw(), name, start(ast, capture.raw()), &input);
+                }
+            }
             let built = self.body(node.body, place, &node.name, &inner, registry);
             self.active.pop();
             let (outputs, rows, open) = built?;
@@ -984,10 +1395,16 @@ impl<'a> LineageBuilder<'a> {
                 names: named(&outputs),
                 outputs,
                 rows,
+                premises: Vec::new(),
                 open,
+                unnamed: HashSet::new(),
             });
             registry.locals.insert(local.raw(), Arc::clone(&relation));
+            if self.words.is_some() {
+                self.memo.insert(local.raw(), Arc::clone(&relation));
+            }
             return Ok(Arc::new(Origin::Relation {
+                node: local.raw(),
                 hop: HopKind::RelationLet,
                 name: name.to_owned(),
                 place: place.clone(),
@@ -999,6 +1416,7 @@ impl<'a> LineageBuilder<'a> {
         };
         if let Node::SourceDef(source) = ast.node(found.node) {
             return Ok(Arc::new(Origin::Source {
+                node: found.node,
                 leaf: found.place.clone(),
                 source: source.name.clone(),
                 fields: self.facts.source_fields(&found),
@@ -1010,6 +1428,7 @@ impl<'a> LineageBuilder<'a> {
             .unwrap_or(name)
             .to_owned();
         let relation = self.relation(found.node, &found.place)?;
+        registry.upstream.push(Arc::clone(&relation));
         let hop = if found.place.package != place.package {
             HopKind::Package
         } else if found.place.module != place.module {
@@ -1018,6 +1437,7 @@ impl<'a> LineageBuilder<'a> {
             HopKind::Upstream
         };
         Ok(Arc::new(Origin::Relation {
+            node: found.node,
             hop,
             name: declared,
             place: found.place,
@@ -1042,6 +1462,12 @@ impl<'a> LineageBuilder<'a> {
             let flows = !except || branch == 0;
             let name = ast.get(*operand).relation_name.clone();
             let origin = self.origin(&name, operand.raw(), place, enclosing, &[], registry)?;
+            if let Some(found) = origin.found() {
+                let from = start(ast, operand.raw());
+                self.word(place, operand.raw(), &name, from, |_| {
+                    Names::Relation(found)
+                });
+            }
             let clause = location_of(ast, operand.raw(), place);
             if let Origin::Source { fields: None, .. } = &*origin {
                 // A source without a shape: its columns, and so the operation's row, are unknown.
@@ -1055,6 +1481,9 @@ impl<'a> LineageBuilder<'a> {
                         outputs.push(Output {
                             name,
                             location: Arc::clone(&clause),
+                            name_location: None,
+                            introduced: None,
+                            value: None,
                             values: Vec::new(),
                             rows: Vec::new(),
                             fields: FieldSet::default(),
@@ -1070,6 +1499,7 @@ impl<'a> LineageBuilder<'a> {
                 leaf,
                 source,
                 fields: Some(fields),
+                ..
             } = &*origin
             {
                 for (position, field) in fields.iter().enumerate() {
@@ -1082,6 +1512,9 @@ impl<'a> LineageBuilder<'a> {
                         outputs.push(Output {
                             name: Some(field.clone()),
                             location: Arc::clone(&clause),
+                            name_location: None,
+                            introduced: Some(Introduced::Field(Arc::clone(&leaf))),
+                            value: None,
                             values: Vec::new(),
                             rows: Vec::new(),
                             fields: FieldSet::default(),
@@ -1093,6 +1526,8 @@ impl<'a> LineageBuilder<'a> {
                         hops: Vec::new(),
                         location: Arc::clone(&clause),
                         join: None,
+                        preserved: None,
+                        sets: None,
                         occurrence: 0,
                     });
                     if flows && let Some(merged) = outputs.get_mut(position) {
@@ -1116,6 +1551,7 @@ impl<'a> LineageBuilder<'a> {
                 name,
                 place: target,
                 relation,
+                ..
             } = &*origin
             else {
                 return incomplete(ast, operand.raw(), "a set operand of unknown columns");
@@ -1135,6 +1571,9 @@ impl<'a> LineageBuilder<'a> {
                     outputs.push(Output {
                         name: output.name.clone(),
                         location: Arc::clone(&clause),
+                        name_location: None,
+                        introduced: relation.introduced(position),
+                        value: None,
                         values: Vec::new(),
                         rows: Vec::new(),
                         fields: FieldSet::default(),
@@ -1149,6 +1588,8 @@ impl<'a> LineageBuilder<'a> {
                         hops: prepend(&reading, &value.hops),
                         location: Arc::clone(&clause),
                         join: None,
+                        preserved: None,
+                        sets: None,
                         occurrence: 0,
                     });
                 }
@@ -1199,6 +1640,10 @@ impl<'a> LineageBuilder<'a> {
         let mut cx = Cx::new(place, name, enclosing);
         cx.grouped = select.group_by.is_some();
         let mut rows: Vec<Row> = Vec::new();
+        // The inputs whose rows an outer JOIN may have left out of a joined row, and whether the
+        // rows are still each row of FROM.
+        let mut optional: HashSet<String> = HashSet::new();
+        let mut whole = true;
         // A name for a relation (`let o = orders`) reads nothing and may precede FROM; then
         // FROM; then the value lets, JOINs and the WHEREs between them, in source order (the
         // generated layers of a recursive let carry no source order of their own).
@@ -1210,14 +1655,22 @@ impl<'a> LineageBuilder<'a> {
             {
                 registry.skipped.insert(target.raw());
                 let relation = ast.get(target).name.clone();
+                let from = begin(&node.name_span);
+                let named = word_at(ast, id.raw(), &node.name, from);
+                let (found, read) = self.relation_named(&cx, &relation);
+                if let Some(read) = read {
+                    let from = start(ast, target.raw());
+                    self.word(&cx.place, target.raw(), &relation, from, |_| read);
+                }
+                self.names_rows(&cx, id.raw(), &node.name, from, found);
                 // `let buyer = c` over `let c = customers` names the input `c` names.
                 let naming = cx
                     .naming
                     .iter()
                     .rev()
-                    .find(|(local, _)| *local == relation)
-                    .map_or(Naming::Relation(relation), |(_, naming)| naming.clone());
-                cx.naming.push((node.name.clone(), naming));
+                    .find(|(local, ..)| *local == relation)
+                    .map_or(Naming::Relation(relation), |(_, naming, _)| naming.clone());
+                cx.naming.push((node.name.clone(), naming, named));
             } else {
                 steps.push((id.raw(), Step::Naming(*id)));
             }
@@ -1241,11 +1694,13 @@ impl<'a> LineageBuilder<'a> {
                         .binding_name
                         .clone()
                         .unwrap_or_else(|| source.clone());
-                    let origin = self.input_origin(&mut cx, &source, from.raw(), registry)?;
+                    let at = start(ast, from.raw());
+                    let origin = self.input_origin(&mut cx, &source, from.raw(), at, registry)?;
+                    let named = cx.named(&source);
                     self.add_input(
                         &mut cx,
                         &mut rows,
-                        binding,
+                        (binding, named),
                         origin,
                         from.raw(),
                         (0, 0),
@@ -1257,11 +1712,14 @@ impl<'a> LineageBuilder<'a> {
                     // The call's arguments are read in the outer scope (constants, parameters).
                     let call = node.call;
                     self.skip_callee(call, registry);
+                    self.callee_word(&cx, call, Names::Function(None));
                     for argument in ast.get(call).arguments.clone() {
                         self.eval(&mut cx, argument, &(Transform::Computed, None), registry)?;
                     }
                     // Its one column is named as its binding.
                     let binding = node.binding_name.clone();
+                    let named = word_at(ast, from.raw(), &binding, end(ast, call.raw()));
+                    self.names_rows(&cx, from.raw(), &binding, named.from, None);
                     let origin = Arc::new(Origin::Unknown {
                         reason: TABLE_FUNCTION_FIELD_UNREPRESENTABLE,
                         fields: Some(Arc::new(IndexSet::from([binding.clone()]))),
@@ -1269,7 +1727,7 @@ impl<'a> LineageBuilder<'a> {
                     self.add_input(
                         &mut cx,
                         &mut rows,
-                        binding,
+                        (binding, Some(named)),
                         origin,
                         from.raw(),
                         (0, 0),
@@ -1278,17 +1736,26 @@ impl<'a> LineageBuilder<'a> {
                 }
                 Step::Naming(id) => {
                     let node = ast.get(id);
+                    let from = begin(&node.name_span);
+                    let introduced = word_at(ast, id.raw(), &node.name, from);
                     let at = start(ast, id.raw());
                     if let Expr::CallExpr(call) = node.expression
                         && matches!(ast.get(call).callee, NameOrDotted::NameExpr(name) if ast.get(name).name == "unnest")
+                        && (self.facts)
+                            .lookup(&cx.place, Namespace::Function, "unnest")
+                            .is_none()
                     {
                         // The argument reads a collected field; the elements' fields are
-                        // not source rows.
+                        // not source rows, but the relation reads what they were collected from.
                         self.skip_callee(call, registry);
+                        self.callee_word(&cx, call, Names::Function(None));
+                        self.names_rows(&cx, id.raw(), &node.name, from, None);
                         for argument in ast.get(call).arguments.clone() {
-                            self.eval(&mut cx, argument, &CONTEXT, registry)?;
+                            let read = self.eval(&mut cx, argument, &CONTEXT, registry)?;
+                            registry.unnamed.extend(read.leaves());
                         }
-                        cx.naming.push((node.name.clone(), Naming::Unnest));
+                        cx.naming
+                            .push((node.name.clone(), Naming::Unnest, introduced));
                         continue;
                     }
                     // A single file's check moves value lets into the `let:` block before it
@@ -1298,26 +1765,33 @@ impl<'a> LineageBuilder<'a> {
                     } else {
                         self.eval(&mut cx, node.expression, &CONTEXT, registry)?
                     };
+                    self.let_word(&cx, id.raw(), &node.name, from, node.expression);
                     cx.lets.push(Let {
                         name: node.name.clone(),
                         from: at,
                         eval,
+                        value: node.expression.raw(),
                     });
                 }
                 Step::Join(id) => {
                     let node = ast.get(id);
                     let at = start(ast, id.raw());
-                    let named = cx
-                        .naming
-                        .iter()
-                        .any(|(local, _)| *local == node.target_relation_name);
-                    let binding = if named {
-                        node.target_relation_name.clone()
+                    let target = node.target_relation_name.clone();
+                    let mut named = cx.named(&target);
+                    let binding = if named.is_some() {
+                        target.clone()
                     } else {
                         node.target_binding_name.clone()
                     };
-                    let target = node.target_relation_name.clone();
-                    let origin = self.input_origin(&mut cx, &target, id.raw(), registry)?;
+                    let origin = self.input_origin(&mut cx, &target, id.raw(), at, registry)?;
+                    if named.is_none()
+                        && !node.uses_named_input
+                        && let Some(span) = &node.target_binding_span
+                    {
+                        let from = begin(span);
+                        self.names_rows(&cx, id.raw(), &binding, from, origin.found());
+                        named = Some(word_at(ast, id.raw(), &binding, from));
+                    }
                     // A semi or anti JOIN only tests whether a row matches.
                     let exists =
                         matches!(node.kind, AuthoredJoinKind::Semi | AuthoredJoinKind::Anti);
@@ -1327,7 +1801,7 @@ impl<'a> LineageBuilder<'a> {
                     self.add_input(
                         &mut cx,
                         &mut found,
-                        binding,
+                        (binding, named),
                         origin,
                         id.raw(),
                         at,
@@ -1337,13 +1811,34 @@ impl<'a> LineageBuilder<'a> {
                         if exists {
                             row.role = Role::Exists;
                             row.join = None;
+                            row.preserved = None;
+                            row.sets = None;
                         }
                         row
                     }));
                     if let Some(on) = node.on_clause {
                         let expression = ast.get(on).expression;
                         let eval = self.clause(&mut cx, expression, registry)?;
-                        rows.extend(row_entries(eval, role, Some(&kind)));
+                        let mut entries = row_entries(eval, role, Some(&kind));
+                        if node.kind == AuthoredJoinKind::Inner && !node.asof {
+                            let preserved = self.preserved(&cx, expression, &optional, whole);
+                            for row in &mut entries {
+                                row.preserved.clone_from(&preserved);
+                            }
+                        }
+                        rows.extend(entries);
+                    }
+                    whole = false;
+                    for (position, input) in (1..).zip(&cx.inputs) {
+                        let target = position == cx.inputs.len();
+                        let left_out = match node.kind {
+                            AuthoredJoinKind::Left => target,
+                            AuthoredJoinKind::Right => !target,
+                            kind => kind == AuthoredJoinKind::Full,
+                        };
+                        if left_out {
+                            optional.insert(input.binding.clone());
+                        }
                     }
                     if exists {
                         // The tested rows add no input to the rows after the test.
@@ -1351,6 +1846,7 @@ impl<'a> LineageBuilder<'a> {
                     }
                 }
                 Step::Filter(expression) => {
+                    whole = false;
                     let eval = self.clause(&mut cx, expression, registry)?;
                     rows.extend(row_entries(eval, Role::Filter, None));
                 }
@@ -1363,10 +1859,12 @@ impl<'a> LineageBuilder<'a> {
                 let node = ast.get(binding);
                 let at = start(ast, binding.raw());
                 let eval = self.clause(&mut cx, node.expression, registry)?;
+                self.let_word(&cx, binding.raw(), &node.name, at, node.expression);
                 cx.lets.push(Let {
                     name: node.name.clone(),
                     from: at,
                     eval,
+                    value: node.expression.raw(),
                 });
             }
         }
@@ -1376,14 +1874,7 @@ impl<'a> LineageBuilder<'a> {
             rows.extend(row_entries(eval, Role::Filter, None));
         }
         if let Some(clause) = select.group_by {
-            for item in ast.get(clause).items.clone() {
-                let key = match ast.get(item).key {
-                    NameOrDotted::NameExpr(id) => Expr::NameExpr(id),
-                    NameOrDotted::DottedNameExpr(id) => Expr::DottedNameExpr(id),
-                };
-                let eval = self.eval(&mut cx, key, &CONTEXT, registry)?;
-                rows.extend(row_entries(eval, Role::Group, None));
-            }
+            rows.extend(self.group_rows(&mut cx, clause, registry)?);
         }
         // A named window's reads are placed where a SELECT item first uses it, in that item's
         // scope (a window over groups reads the grouped outputs), or after the SELECT.
@@ -1392,8 +1883,16 @@ impl<'a> LineageBuilder<'a> {
             .iter()
             .map(|id| (ast.get(*id).name.clone(), *id))
             .collect();
+        for (name, id) in cx.windows.clone() {
+            let from = start(ast, id.raw());
+            self.word(&cx.place, id.raw(), &name, from, |at| {
+                Names::Window(at.clone())
+            });
+            if let Some(base) = ast.get(id).base {
+                self.window_word(&cx, base);
+            }
+        }
         // A window over groups reads the grouped outputs: its items come after the others.
-        cx.outputs_visible = cx.grouped;
         let mut items: Vec<(usize, Id<SelectItem>)> =
             select.select_items.iter().copied().enumerate().collect();
         if cx.grouped {
@@ -1407,9 +1906,22 @@ impl<'a> LineageBuilder<'a> {
             let eval = self.clause(&mut cx, expression, registry);
             cx.select_item = false;
             let location = location_of(ast, item.raw(), place);
-            cx.outputs.push(output_of(output, location, eval?));
+            let name_location = output_name_location(ast, item, place);
+            if let Some(alias) = &ast.get(item).alias {
+                let from = start(ast, item.raw());
+                self.word(&cx.place, item.raw(), alias, from, |at| Names::Output {
+                    introduced: at.clone(),
+                    value: expression.raw(),
+                });
+            }
+            cx.outputs.push(Output {
+                name_location,
+                value: Some(expression.raw()),
+                ..output_of(output, location, eval?)
+            });
             positions.push(position);
         }
+        cx.outputs_visible = cx.grouped;
         for window in select.named_windows {
             // The check takes any name in a window that no call uses, where it reads nothing; a
             // call that uses the window fails on such a name by itself.
@@ -1437,6 +1949,8 @@ impl<'a> LineageBuilder<'a> {
                         hops: value.hops.clone(),
                         location: Arc::clone(&location),
                         join: None,
+                        preserved: None,
+                        sets: None,
                         occurrence: 0,
                     });
                 }
@@ -1448,6 +1962,9 @@ impl<'a> LineageBuilder<'a> {
             let expression = ast.get(clause).expression;
             let eval = self.clause(&mut cx, expression, registry)?;
             rows.extend(row_entries(eval, Role::Having, None));
+        }
+        if let Some(expression) = select.ensure {
+            self.clause(&mut cx, expression, registry)?;
         }
         if let Some(clause) = select.qualify {
             let expression = ast.get(clause).expression;
@@ -1472,6 +1989,7 @@ impl<'a> LineageBuilder<'a> {
         }
         let mut outputs: Vec<(usize, Output)> = positions.into_iter().zip(cx.outputs).collect();
         outputs.sort_by_key(|(position, _)| *position);
+        rows.append(&mut cx.path_rows);
         Ok((
             outputs.into_iter().map(|(_, output)| output).collect(),
             rows,
@@ -1495,15 +2013,19 @@ impl<'a> LineageBuilder<'a> {
         cx: &mut Cx,
         relation: &str,
         at: NodeId,
+        from: Mark,
         registry: &mut Registry,
     ) -> Built<Arc<Origin>> {
+        if let (_, Some(names)) = self.relation_named(cx, relation) {
+            self.word(&cx.place, at, relation, from, |_| names);
+        }
         // `let o = orders` names an input that FROM, a JOIN or a relation read introduces.
         let named = cx
             .naming
             .iter()
             .rev()
-            .find(|(local, _)| local == relation)
-            .map(|(_, naming)| naming.clone());
+            .find(|(local, ..)| local == relation)
+            .map(|(_, naming, _)| naming.clone());
         let relation = match named {
             Some(Naming::Unnest) => {
                 return Ok(Arc::new(Origin::Unknown {
@@ -1525,7 +2047,7 @@ impl<'a> LineageBuilder<'a> {
         &self,
         cx: &mut Cx,
         rows: &mut Vec<Row>,
-        binding: String,
+        (binding, named): (String, Option<At>),
         origin: Arc<Origin>,
         clause: NodeId,
         from: (u32, u32),
@@ -1537,6 +2059,7 @@ impl<'a> LineageBuilder<'a> {
             name,
             place,
             relation,
+            ..
         } = &*origin
         {
             let entry = Hop {
@@ -1559,9 +2082,11 @@ impl<'a> LineageBuilder<'a> {
             );
         }
         cx.inputs.push(Arc::new(Input {
+            way: vec![binding.clone()],
             binding,
             origin,
             from,
+            named,
         }));
     }
 
@@ -1575,11 +2100,69 @@ impl<'a> LineageBuilder<'a> {
                 .any(|input| input.from <= at && input.origin.has_field(name) == Some(true));
         !value
             && (cx.enclosing.lets.iter().any(|(local, _)| local == name)
-                || cx.naming.iter().any(|(local, _)| local == name)
+                || cx.naming.iter().any(|(local, ..)| local == name)
                 || self
                     .facts
                     .lookup(&cx.place, Namespace::Relation, name)
                     .is_some())
+    }
+
+    /// The relation whose rows the clause name `relation` reads, and what the name itself is.
+    fn relation_named(&self, cx: &Cx, relation: &str) -> (Option<Found>, Option<Names>) {
+        let declared = |name: &str| {
+            let local = cx.enclosing.lets.iter().find(|(local, _)| local == name);
+            let local = local.map(|(_, id)| Found {
+                node: id.raw(),
+                place: cx.place.clone(),
+            });
+            local.or_else(|| self.facts.lookup(&cx.place, Namespace::Relation, name))
+        };
+        let naming = (cx.naming.iter().rev()).find(|(local, ..)| local == relation);
+        let found = match naming {
+            Some((_, Naming::Relation(named), _)) => declared(named),
+            Some((_, Naming::Unnest, _)) => None,
+            None => declared(relation),
+        };
+        let names = match naming {
+            Some((.., introduced)) => Some(Names::Row {
+                introduced: introduced.clone(),
+                relation: found.clone(),
+            }),
+            None => found.clone().map(Names::Relation),
+        };
+        (found, names)
+    }
+
+    fn let_word(&mut self, cx: &Cx, node: NodeId, name: &str, from: Mark, value: Expr) {
+        self.word(&cx.place, node, name, from, |at| Names::Let {
+            introduced: at.clone(),
+            value: value.raw(),
+        });
+    }
+
+    fn window_word(&mut self, cx: &Cx, base: Id<NamedWindowReference>) {
+        let ast = self.ast;
+        let name = &ast.get(base).name;
+        if let Some((_, id)) = cx.windows.iter().find(|(window, _)| window == name) {
+            let declared = word_at(ast, id.raw(), name, start(ast, id.raw()));
+            let from = start(ast, base.raw());
+            self.word(&cx.place, base.raw(), name, from, |_| {
+                Names::Window(declared)
+            });
+        }
+    }
+
+    fn any_word(&mut self, cx: &Cx, node: NodeId) {
+        let from = start(self.ast, node);
+        self.word(&cx.place, node, "any", from, |_| Names::Function(None));
+    }
+
+    fn callee_word(&mut self, cx: &Cx, call: Id<CallExpr>, names: Names) {
+        if let NameOrDotted::NameExpr(callee) = self.ast.get(call).callee {
+            let from = start(self.ast, callee.raw());
+            let name = &self.ast.get(callee).name;
+            self.word(&cx.place, callee.raw(), name, from, |_| names);
+        }
     }
 
     fn window_spec_reads(
@@ -1598,6 +2181,46 @@ impl<'a> LineageBuilder<'a> {
             self.eval(cx, ast.get(item).expression, &CONTEXT, registry)?;
         }
         frame_reads(self, cx, spec, registry)
+    }
+
+    /// The rows of `group by`: those of each key, once where several sets write it.
+    fn group_rows(
+        &mut self,
+        cx: &mut Cx,
+        clause: Id<GroupByClause>,
+        registry: &mut Registry,
+    ) -> Built<Vec<Row>> {
+        let ast = self.ast;
+        let several = !ast.get(clause).grouping_sets.is_empty();
+        let mut keys: Vec<(GroupKey, String, Vec<Row>)> = Vec::new();
+        let mut places = Vec::new();
+        for item in &ast.get(clause).items {
+            let key = match ast.get(*item).key {
+                NameOrDotted::NameExpr(id) => Expr::NameExpr(id),
+                NameOrDotted::DottedNameExpr(id) => Expr::DottedNameExpr(id),
+            };
+            let eval = self.eval(cx, key, &CONTEXT, registry)?;
+            let name = written_name(ast, key);
+            let field =
+                key_field(cx, key.raw(), registry).unwrap_or_else(|| GroupKey::Name(name.clone()));
+            let known = keys.iter().position(|(own, ..)| several && *own == field);
+            places.push(known.unwrap_or(keys.len()));
+            if known.is_none() {
+                keys.push((field, name, row_entries(eval, Role::Group, None)));
+            }
+        }
+        let sets = written_sets(ast, clause, &places);
+        let named = |set: &Vec<usize>| set.iter().map(|key| keys[*key].1.clone()).collect();
+        let sets: Arc<Vec<Vec<String>>> = Arc::new(sets.iter().map(named).collect());
+        let rows = keys.into_iter().flat_map(|(_, key, rows)| {
+            let sets = Arc::clone(&sets);
+            let own = (!sets.is_empty()).then(|| Arc::new(KeySets { key, sets }));
+            rows.into_iter().map(move |row| Row {
+                sets: own.clone().filter(|_| row.role == Role::Group),
+                ..row
+            })
+        });
+        Ok(rows.collect())
     }
 
     fn skip_callee(&self, call: Id<CallExpr>, registry: &mut Registry) {
@@ -1670,16 +2293,21 @@ impl<'a> LineageBuilder<'a> {
             Expr::AnyExpr(id)
                 if ast.get(id).relation_name == "group" && cx.select_item && !cx.in_any =>
             {
+                self.any_word(cx, id.raw());
                 // A test of the group: an aggregate over the input's rows.
                 let node = ast.get(id);
                 let Some(input) = cx.inputs.first() else {
                     return incomplete(ast, id.raw(), "a group test without an input");
                 };
                 let origin = Arc::clone(&input.origin);
+                let from = begin(&node.binding_span);
+                self.names_rows(cx, id.raw(), &node.binding_name, from, origin.found());
                 cx.binders.push(Arc::new(Input {
                     binding: node.binding_name.clone(),
                     origin,
                     from: (0, 0),
+                    named: Some(word_at(ast, id.raw(), &node.binding_name, from)),
+                    way: cx.group_way(),
                 }));
                 let tested = compose(context, &(Transform::Aggregate, Some("any".to_owned())));
                 cx.in_any = true;
@@ -1699,46 +2327,15 @@ impl<'a> LineageBuilder<'a> {
                 eval
             }
             Expr::AnyExpr(id) => {
+                self.any_word(cx, id.raw());
                 let node = ast.get(id);
-                let origin = self.input_origin(cx, &node.relation_name, id.raw(), registry)?;
-                let clause = location_of(ast, id.raw(), &cx.place);
-                let mut eval = Eval::default();
-                if let Origin::Relation {
-                    hop,
-                    name,
-                    place,
-                    relation,
-                } = &*origin
-                {
-                    let entry = Hop {
-                        kind: *hop,
-                        name: name.clone(),
-                        place: place.clone(),
-                        location: Arc::clone(&clause),
-                        read: None,
-                        output: None,
-                    };
-                    eval.rows.extend(
-                        carried(&relation.rows, &entry, Some(Role::Exists), true)
-                            .into_iter()
-                            .map(flow_of),
-                    );
-                }
-                cx.binders.push(Arc::new(Input {
-                    binding: node.binding_name.clone(),
-                    origin,
-                    from: (0, 0),
-                }));
-                let outer = std::mem::replace(&mut cx.in_any, true);
-                let predicate = self.eval(cx, node.predicate, &computed, registry);
-                cx.in_any = outer;
-                cx.binders.pop();
-                let mut predicate = predicate?;
-                for flow in predicate.values.iter_mut().chain(predicate.rows.iter_mut()) {
-                    flow.role = Some(Role::Exists);
-                }
-                eval.extend(predicate);
-                eval
+                let test = TestOfRows {
+                    at: id.raw(),
+                    predicate: node.predicate,
+                    binding: (&node.binding_name, &node.binding_span),
+                    relation: (&node.relation_name, &node.relation_span),
+                };
+                self.test_of_rows(cx, &test, &computed, registry)?
             }
             Expr::GeneratorExpr(id) => {
                 // Reached only as a call's one argument; see `call`.
@@ -1746,7 +2343,9 @@ impl<'a> LineageBuilder<'a> {
             }
             Expr::RelationScalarExpr(id) => {
                 let node = ast.get(id);
-                let origin = self.input_origin(cx, &node.relation_name, id.raw(), registry)?;
+                let from = start(ast, id.raw());
+                let origin =
+                    self.input_origin(cx, &node.relation_name, id.raw(), from, registry)?;
                 let mut eval = self.relation_read(
                     cx,
                     expression,
@@ -1762,6 +2361,7 @@ impl<'a> LineageBuilder<'a> {
                     name,
                     place,
                     relation,
+                    ..
                 } = &*origin
                 {
                     let entry = Hop {
@@ -1783,7 +2383,9 @@ impl<'a> LineageBuilder<'a> {
             Expr::RelationMembershipExpr(id) => {
                 let node = ast.get(id);
                 let mut eval = self.eval(cx, node.value, &computed, registry)?;
-                let origin = self.input_origin(cx, &node.relation_name, id.raw(), registry)?;
+                let from = end(ast, node.value.raw());
+                let origin =
+                    self.input_origin(cx, &node.relation_name, id.raw(), from, registry)?;
                 // The relation's one column; emission refuses a test of another width.
                 let column = match &*origin {
                     Origin::Relation { relation, .. } if relation.outputs.len() == 1 => relation
@@ -1809,6 +2411,7 @@ impl<'a> LineageBuilder<'a> {
                     name,
                     place,
                     relation,
+                    ..
                 } = &*origin
                 {
                     let entry = Hop {
@@ -1832,13 +2435,16 @@ impl<'a> LineageBuilder<'a> {
             }
             Expr::RelationExistsExpr(id) => {
                 let node = ast.get(id);
-                let origin = self.input_origin(cx, &node.relation_name, id.raw(), registry)?;
+                let from = start(ast, id.raw());
+                let origin =
+                    self.input_origin(cx, &node.relation_name, id.raw(), from, registry)?;
                 let mut eval = Eval::default();
                 if let Origin::Relation {
                     hop,
                     name,
                     place,
                     relation,
+                    ..
                 } = &*origin
                 {
                     let entry = Hop {
@@ -1859,7 +2465,9 @@ impl<'a> LineageBuilder<'a> {
             }
             Expr::CollectRelationExpr(id) => {
                 let node = ast.get(id);
-                let origin = self.input_origin(cx, &node.relation_name, id.raw(), registry)?;
+                let from = start(ast, id.raw());
+                let origin =
+                    self.input_origin(cx, &node.relation_name, id.raw(), from, registry)?;
                 let collect = compose(context, &(Transform::Aggregate, Some("collect".to_owned())));
                 // No authored read: the values start at the collect, which introduces the rows.
                 let clause = location_of(ast, id.raw(), &cx.place);
@@ -1869,6 +2477,7 @@ impl<'a> LineageBuilder<'a> {
                     name,
                     place,
                     relation,
+                    ..
                 } = &*origin
                 {
                     let entry = Hop {
@@ -1932,6 +2541,8 @@ impl<'a> LineageBuilder<'a> {
                     binding: String::new(),
                     origin: Arc::clone(origin),
                     from: (0, 0),
+                    named: None,
+                    way: Vec::new(),
                 }),
                 field: column.to_owned(),
             },
@@ -1939,9 +2550,94 @@ impl<'a> LineageBuilder<'a> {
         };
         if !registry.resolved.contains_key(&expression.raw()) {
             self.place_read(cx, expression.raw(), &res, registry);
+            if let Expr::RelationScalarExpr(id) = expression {
+                let node = self.ast.get(id);
+                let from = past(start(self.ast, id.raw()), "scalar");
+                let from = past(from, &node.relation_name);
+                self.read_word(cx, id.raw(), &node.column_name, from, &res);
+            }
         }
         registry.resolved.insert(expression.raw(), res.clone());
         Ok(self.flows(cx, expression, &res, context))
+    }
+
+    /// The relationship that a call of `callee` names, where the clause `binds` such calls.
+    fn relationship_called(
+        &self,
+        cx: &Cx,
+        node: &CallExpr,
+        callee: &str,
+        binds: bool,
+    ) -> Option<Found> {
+        let ast = self.ast;
+        let found = (self.facts).lookup(&cx.place, Namespace::Relationship, callee)?;
+        // A def of the same name takes the call unless an argument names a row the check gives
+        // the call (`relationship_predicates.rs` `deferred_row_calls`): an `any` test's binder in
+        // every clause, an input in a clause that binds relationship calls ([`Self::clause`]);
+        // in a project module's block form, none ([`Enclosing::defs_first`]; a captured row is
+        // only there).
+        let names_row = !cx.enclosing.defs_first
+            && node.arguments.iter().any(|argument| match argument {
+                Expr::NameExpr(name) => {
+                    let name = &ast.get(*name).name;
+                    cx.binders.iter().any(|binder| binder.binding == *name)
+                        || (binds && cx.inputs.iter().any(|input| input.binding == *name))
+                }
+                _ => false,
+            });
+        let def = || (self.facts).lookup(&cx.place, Namespace::Function, callee);
+        (names_row || def().is_none()).then_some(found)
+    }
+
+    /// The input whose every row that reaches an INNER JOIN `on` it keeps, and the checks that say
+    /// so: `on` is the relationship of the check alone, over the check's own relations, and the
+    /// parent's rows are all there. They are where the parent is the JOIN's target, whose child an
+    /// earlier outer JOIN did not leave out (such a row has no match), and where the child is the
+    /// target of a JOIN whose earlier rows are those of the parent alone, `whole`.
+    fn preserved(
+        &self,
+        cx: &Cx,
+        on: Expr,
+        optional: &HashSet<String>,
+        whole: bool,
+    ) -> Option<Arc<Preservation>> {
+        let ast = self.ast;
+        let facts = self.premises?;
+        let Expr::CallExpr(call) = on else {
+            return None;
+        };
+        let call = ast.get(call);
+        let NameOrDotted::NameExpr(callee) = call.callee else {
+            return None;
+        };
+        let input = |argument: &Expr| match argument {
+            Expr::NameExpr(row) => {
+                let name = &ast.get(*row).name;
+                cx.inputs.iter().find(|input| input.binding == *name)
+            }
+            _ => None,
+        };
+        let [child, parent] = call.arguments.as_slice() else {
+            return None;
+        };
+        let (target, child, parent) = (cx.inputs.last()?, input(child)?, input(parent)?);
+        let relationship = self.relationship_called(cx, call, &ast.get(callee).name, true)?;
+        let kept = if Arc::ptr_eq(parent, target) {
+            !Arc::ptr_eq(child, target) && !optional.contains(&child.binding)
+        } else {
+            Arc::ptr_eq(child, target) && whole
+        };
+        if !kept {
+            return None;
+        }
+        let (subject, whole) = (child.origin.declared()?, parent.origin.declared()?);
+        let checks = facts.covering(ast, relationship.node, subject, whole);
+        (!checks.is_empty()).then(|| {
+            Arc::new(Preservation {
+                input: child.binding.clone(),
+                checks,
+            })
+        })
     }
 
     fn call(
@@ -1958,33 +2654,14 @@ impl<'a> LineageBuilder<'a> {
             NameOrDotted::NameExpr(name) => ast.get(name).name.clone(),
             NameOrDotted::DottedNameExpr(name) => ast.get(name).parts.join("."),
         };
-        let place = cx.place.clone();
-        let relationship = self.facts.lookup(&place, Namespace::Relationship, &callee);
-        let def = self.facts.lookup(&place, Namespace::Function, &callee);
-        // A def of the same name takes the call unless an argument names a row the check gives
-        // the call (`relationship_predicates.rs` `deferred_row_calls`): an `any` test's binder in
-        // every clause, an input in a clause that binds relationship calls ([`Self::clause`]);
-        // in a project module's block form, none ([`Enclosing::defs_first`]; a captured row is
-        // only there).
-        let names_row = !cx.enclosing.defs_first
-            && node.arguments.iter().any(|argument| match argument {
-                Expr::NameExpr(name) => {
-                    let name = &ast.get(*name).name;
-                    cx.binders.iter().any(|binder| binder.binding == *name)
-                        || (cx.relationships
-                            && cx.inputs.iter().any(|input| input.binding == *name))
-                }
-                _ => false,
-            });
-        match (relationship, def) {
-            (Some(found), None) => {
-                return self.relationship_call(cx, id, &callee, &found, context, registry);
-            }
-            (Some(found), Some(_)) if names_row => {
-                return self.relationship_call(cx, id, &callee, &found, context, registry);
-            }
-            (_, Some(found)) => return self.def_call(cx, id, &found, context, registry),
-            (None, None) => {}
+        if let Some(found) = self.relationship_called(cx, node, &callee, cx.relationships) {
+            self.callee_word(cx, id, Names::Relationship(found.clone()));
+            return self.relationship_call(cx, id, &callee, &found, context, registry);
+        }
+        let declared = (self.facts).lookup(&cx.place, Namespace::Function, &callee);
+        self.callee_word(cx, id, Names::Function(declared.clone()));
+        if let Some(found) = declared {
+            return self.def_call(cx, id, &found, context, registry);
         }
         let aggregate = (SEMANTIC_AGGREGATE_NAMES.contains(&callee.as_str())
             || GROUP_TEST_AGGREGATE_NAMES.contains(&callee.as_str()))
@@ -1995,8 +2672,36 @@ impl<'a> LineageBuilder<'a> {
             compose(context, &(Transform::Computed, None))
         };
         let mut eval = Eval::default();
+        if is_flag(ast, Expr::CallExpr(id)) {
+            // It names keys, and says of a row which of them it totals: no value of theirs.
+            for key in node.arguments.clone() {
+                self.eval(cx, key, &CONTEXT, registry)?;
+            }
+            let flag = leafless(Transform::Aggregate, &callee, ast, id.raw(), &cx.place);
+            eval.values.push(flag);
+            return Ok(eval);
+        }
         for argument in node.arguments.clone() {
             if let Expr::GeneratorExpr(generator) = argument {
+                let test = ast.get(generator);
+                let read = test.source.join(".");
+                let source_read = test.source_read.map(|read| read.raw());
+                // `any(TEST for x in INPUT.PATH)`; a list of a row has no name of a path.
+                if callee == "any"
+                    && test.source.len() > 1
+                    && (self.path_after_in(cx, &read, begin(&test.source_span))).is_some()
+                {
+                    let test = TestOfRows {
+                        at: id.raw(),
+                        predicate: test.body,
+                        binding: (&test.binding_name, &test.binding_span),
+                        relation: (&read, &test.source_span),
+                    };
+                    let computed = compose(context, &(Transform::Computed, None));
+                    // The way after `in` is no value.
+                    registry.skipped.extend(source_read);
+                    return self.test_of_rows(cx, &test, &computed, registry);
+                }
                 eval.extend(self.generator(cx, generator, &inner, registry)?);
             } else {
                 eval.extend(self.eval(cx, argument, &inner, registry)?);
@@ -2012,6 +2717,17 @@ impl<'a> LineageBuilder<'a> {
             );
             eval.rows.extend(ordered.rows);
         }
+        // Those of the groups that a total is over.
+        for key in node
+            .by
+            .map_or_else(Vec::new, |keys| ast.get(keys).keys.clone())
+        {
+            let read = self.eval(cx, key, &CONTEXT, registry)?;
+            let keys = read.values.into_iter();
+            eval.rows
+                .extend(keys.map(|flow| with_role(flow, Role::Group)));
+            eval.rows.extend(read.rows);
+        }
         if aggregate && eval.values.is_empty() {
             eval.values.push(leafless(
                 Transform::Aggregate,
@@ -2020,6 +2736,81 @@ impl<'a> LineageBuilder<'a> {
                 id.raw(),
                 &cx.place,
             ));
+        }
+        Ok(eval)
+    }
+
+    /// What `any(...)` over the rows of a relation, or of a path of a model, reads.
+    fn test_of_rows(
+        &mut self,
+        cx: &mut Cx,
+        test: &TestOfRows<'_>,
+        context: &Context,
+        registry: &mut Registry,
+    ) -> Built<Eval> {
+        let (ast, at) = (self.ast, test.at);
+        let (read, from) = (test.relation.0, begin(test.relation.1));
+        let (origin, mut eval) = match self.path_after_in(cx, read, from) {
+            Some((input, model, path)) => {
+                let (name, mut from) = (&ast.get(path).name, from);
+                if let Some((row, _)) = read.split_once('.') {
+                    self.row_word(cx, at, row, from, &input);
+                    from = past(from, row);
+                }
+                let names = Names::Item {
+                    model: model.clone(),
+                    item: ModelItem::ModelPathDef(path),
+                };
+                self.word(&cx.place, at, name, from, |_| names);
+                let mut way = input.way.clone();
+                way.push(name.clone());
+                let (target, on) = self.path_match(&input, &model, path, way, registry)?;
+                (Arc::clone(&target.origin), on)
+            }
+            None => {
+                let origin = self.input_origin(cx, read, at, from, registry)?;
+                (origin, Eval::default())
+            }
+        };
+        if let Origin::Relation {
+            hop,
+            name,
+            place,
+            relation,
+            ..
+        } = &*origin
+        {
+            let entry = Hop {
+                kind: *hop,
+                name: name.clone(),
+                place: place.clone(),
+                location: location_of(ast, at, &cx.place),
+                read: None,
+                output: None,
+            };
+            eval.rows.extend(
+                carried(&relation.rows, &entry, Some(Role::Exists), true)
+                    .into_iter()
+                    .map(flow_of),
+            );
+        }
+        let (binding, from) = (test.binding.0, begin(test.binding.1));
+        self.names_rows(cx, at, binding, from, origin.found());
+        cx.binders.push(Arc::new(Input {
+            binding: binding.to_owned(),
+            origin,
+            from: (0, 0),
+            named: Some(word_at(ast, at, binding, from)),
+            way: Vec::new(),
+        }));
+        let outer = std::mem::replace(&mut cx.in_any, true);
+        let predicate = self.eval(cx, test.predicate, context, registry);
+        cx.in_any = outer;
+        cx.binders.pop();
+        eval.extend(predicate?);
+        for flow in eval.values.iter_mut().chain(eval.rows.iter_mut()) {
+            flow.role = Some(Role::Exists);
+            flow.sets = None;
         }
         Ok(eval)
     }
@@ -2040,7 +2831,10 @@ impl<'a> LineageBuilder<'a> {
                 Some(input) => Arc::clone(&input.origin),
                 None => return incomplete(ast, id.raw(), "a group generator without an input"),
             },
-            [relation] => self.input_origin(cx, relation, id.raw(), registry)?,
+            [relation] => {
+                let from = begin(&node.source_span);
+                self.input_origin(cx, relation, id.raw(), from, registry)?
+            }
             _ => {
                 // A row's collected list, which the operation reads whole, as `len` does; its
                 // elements are no source rows.
@@ -2053,10 +2847,19 @@ impl<'a> LineageBuilder<'a> {
                 })
             }
         };
+        let from = begin(&node.binding_span);
+        self.names_rows(cx, id.raw(), &node.binding_name, from, origin.found());
+        let way = if node.source == ["group"] {
+            cx.group_way()
+        } else {
+            Vec::new()
+        };
         cx.binders.push(Arc::new(Input {
             binding: node.binding_name.clone(),
             origin,
             from: (0, 0),
+            named: Some(word_at(ast, id.raw(), &node.binding_name, from)),
+            way,
         }));
         let body = self.eval(cx, node.body, context, registry);
         let condition = node.condition.map(|condition| {
@@ -2104,6 +2907,7 @@ impl<'a> LineageBuilder<'a> {
             let Some(input) = cx.row(binding) else {
                 return incomplete(ast, row.raw(), "a relationship argument that names no row");
             };
+            self.row_word(cx, row.raw(), binding, start(ast, row.raw()), &input);
             bound.push((ast.get(*parameter).name.clone(), input));
         }
         let relationship = Arc::new(Relationship {
@@ -2277,12 +3081,15 @@ impl<'a> LineageBuilder<'a> {
         let ast = self.ast;
         let node = ast.get(id).clone();
         self.skip_callee(node.call, registry);
+        self.callee_word(cx, node.call, Names::Function(None));
         let call = ast.get(node.call).clone();
         let function = match call.callee {
             NameOrDotted::NameExpr(name) => ast.get(name).name.clone(),
             NameOrDotted::DottedNameExpr(name) => ast.get(name).parts.join("."),
         };
         let inner = compose(context, &(Transform::Window, Some(function.clone())));
+        let outside = cx.outputs_visible;
+        cx.outputs_visible |= cx.grouped;
         let mut eval = Eval::default();
         for argument in call.arguments {
             eval.extend(self.eval(cx, argument, &inner, registry)?);
@@ -2301,6 +3108,7 @@ impl<'a> LineageBuilder<'a> {
         let mut base = node.base.map(|base| ast.get(base).name.clone());
         if let Some(reference) = node.base {
             registry.skipped.insert(reference.raw());
+            self.window_word(cx, reference);
         }
         let mut seen = HashSet::new();
         while let Some(name) = base.take() {
@@ -2325,6 +3133,7 @@ impl<'a> LineageBuilder<'a> {
         for spec in specs {
             eval.rows.extend(self.spec_flows(cx, spec, registry)?);
         }
+        cx.outputs_visible = outside;
         Ok(eval)
     }
 
@@ -2366,8 +3175,342 @@ impl<'a> LineageBuilder<'a> {
         context: &Context,
         registry: &mut Registry,
     ) -> Built<Eval> {
+        if let Some(eval) = self.member_read(cx, expression, context, registry)? {
+            return Ok(eval);
+        }
         let res = self.resolve(cx, expression, context.0 == Transform::Aggregate, registry)?;
         Ok(self.flows(cx, expression, &res, context))
+    }
+
+    /// What a read of a member of a model, or of a field over its paths, yields; `None` for any other
+    /// name.
+    fn member_read(
+        &mut self,
+        cx: &mut Cx,
+        expression: Expr,
+        context: &Context,
+        registry: &mut Registry,
+    ) -> Built<Option<Eval>> {
+        let ast = self.ast;
+        let raw = expression.raw();
+        let parts = match expression {
+            Expr::NameExpr(id) => vec![ast.get(id).name.clone()],
+            Expr::DottedNameExpr(id) => ast.get(id).parts.clone(),
+            _ => return Ok(None),
+        };
+        let at = start(ast, raw);
+        let Some((input, rest)) = self.member_start(cx, &parts, at, true) else {
+            return Ok(None);
+        };
+        let (mut from, before) = (at, parts.len() - rest.len());
+        let (row, mut named) = (Arc::clone(&input), Vec::new());
+        let Some(mut eval) = self.member(cx, input, rest, (raw, &mut named), context, registry)?
+        else {
+            return Ok(None);
+        };
+        for name in parts.iter().take(before) {
+            self.row_word(cx, raw, name, from, &row);
+            from = past(from, name);
+        }
+        for (name, names) in rest.iter().zip(named) {
+            if let Some(names) = names {
+                self.word(&cx.place, raw, name, from, |_| names);
+            }
+            from = past(from, name);
+        }
+        if let Some(fields) = self.facts.member(&cx.place, at) {
+            let of = |(way, field): &RowField| {
+                let input = (cx.inputs.iter().chain(&cx.paths)).find(|input| input.way == *way);
+                let (input, field) = (Arc::clone(input?), field.clone());
+                Some(Res::Field { input, field })
+            };
+            let decides = compose(context, &(Transform::Conditional, None));
+            for res in fields.present.iter().filter_map(of) {
+                eval.extend(self.flows(cx, expression, &res, &decides));
+            }
+            for key in &fields.keys {
+                let Some(res) = of(key) else {
+                    return incomplete(ast, raw, "a key of the rows of a measure");
+                };
+                let read = self.flows(cx, expression, &res, &CONTEXT);
+                registry.unnamed.extend(read.leaves());
+            }
+        }
+        if self.numbers.is_none() && authored(ast, raw) && !cx.member {
+            registry.reads.push(Read {
+                node: raw,
+                location: location_of(ast, raw, &cx.place),
+                target: Target::Let(parts.join(".")),
+            });
+        }
+        Ok(Some(eval.merged()))
+    }
+
+    /// The input from which `parts` lead to a member or over a path, and what they name there. Where a
+    /// `value` stands, a `let`, a field and an output hide a member of their name; none has a dot.
+    fn member_start<'p>(
+        &self,
+        cx: &Cx,
+        parts: &'p [String],
+        at: (u32, u32),
+        value: bool,
+    ) -> Option<(Arc<Input>, &'p [String])> {
+        let (first, rest) = parts.split_first()?;
+        // A source after `in` starts at a query input, even under a row of that name.
+        let binder = cx
+            .binders
+            .iter()
+            .rev()
+            .find(|input| value && input.binding == *first);
+        // The row of an `any(...)` over a relation has fields alone.
+        if binder.is_some_and(|input| input.way.is_empty()) {
+            return None;
+        }
+        let visible = || cx.visible_inputs(at, value && rest.is_empty());
+        if let Some(input) = binder.or_else(|| visible().find(|input| input.binding == *first))
+            && let Some(next) = rest.first()
+        {
+            let input = match binder {
+                Some(row) => self.row_with(cx, row, next),
+                None => Arc::clone(input),
+            };
+            let field = rest.len() == 1 && input.origin.has_field(next) != Some(false);
+            return (!field && self.has_item(cx, &input, next)).then_some((input, rest));
+        }
+        let field = || {
+            (cx.visible_binders().chain(visible()))
+                .any(|input| input.origin.has_field(first) == Some(true))
+        };
+        let output = cx.outputs_visible
+            && (cx.outputs.iter()).any(|output| output.name.as_ref() == Some(first));
+        let bound = || cx.lets.iter().any(|item| item.name == *first);
+        if value && rest.is_empty() && (bound() || output || field()) {
+            return None;
+        }
+        let input = visible().find(|input| self.has_item(cx, input, first))?;
+        Some((Arc::clone(input), parts))
+    }
+
+    /// `row`, a binder, as the row that has `name`: a row of a group of JOIN rows is one of each input.
+    fn row_with(&self, cx: &Cx, row: &Arc<Input>, name: &str) -> Arc<Input> {
+        let has = |input: &&Arc<Input>| {
+            input.origin.has_field(name) == Some(true) || self.has_item(cx, input, name)
+        };
+        match cx.inputs.iter().find(has) {
+            Some(input) if !row.way.is_empty() => Arc::new(Input {
+                origin: Arc::clone(&input.origin),
+                way: input.way.clone(),
+                ..(**row).clone()
+            }),
+            _ => Arc::clone(row),
+        }
+    }
+
+    fn has_item(&self, cx: &Cx, input: &Input, name: &str) -> bool {
+        let model = input.origin.found();
+        let model = model.and_then(|found| self.facts.model(&cx.place, &found));
+        model.is_some_and(|model| self.item(&model, name).is_some())
+    }
+
+    /// The item `name` of `model`.
+    fn item(&self, model: &Found, name: &str) -> Option<ModelItem> {
+        let Node::ModelDef(node) = self.ast.node(model.node) else {
+            return None;
+        };
+        (node.items.iter().copied()).find(|item| match *item {
+            ModelItem::ModelPathDef(id) => self.ast.get(id).name == name,
+            ModelItem::ModelMemberDef(id) => self.ast.get(id).name == name,
+        })
+    }
+
+    /// What `rest`, a member or a field over paths, yields from the row of `input`; `named` gains what
+    /// each of its names is.
+    fn member(
+        &mut self,
+        cx: &mut Cx,
+        mut input: Arc<Input>,
+        rest: &[String],
+        (read, named): (NodeId, &mut Vec<Option<Names>>),
+        context: &Context,
+        registry: &mut Registry,
+    ) -> Built<Option<Eval>> {
+        let ast = self.ast;
+        let mut place = cx.place.clone();
+        let grouping = self.numbers.is_none() && (cx.grouped || cx.member);
+        for (position, name) in rest.iter().enumerate() {
+            let last = position + 1 == rest.len();
+            if last && input.origin.has_field(name) == Some(true) {
+                let location = location_of(ast, read, &cx.place);
+                let field = name.clone();
+                if grouping {
+                    registry
+                        .member_keys
+                        .insert(read, GroupKey::Field((input.way.clone(), field.clone())));
+                }
+                let res = Res::Field { input, field };
+                named.push(self.names_of(cx, name, &res));
+                return Ok(Some(self.flows_at(cx, &res, context, &location, None)));
+            }
+            let model = (input.origin.found()).and_then(|found| self.facts.model(&place, &found));
+            let Some(model) = model else {
+                return Ok(None);
+            };
+            let item = self.item(&model, name);
+            named.push(item.map(|item| Names::Item {
+                model: model.clone(),
+                item,
+            }));
+            match item {
+                Some(ModelItem::ModelPathDef(id)) => {
+                    input = self.path(cx, &input, &model, id, registry)?;
+                    place = model.place;
+                }
+                Some(ModelItem::ModelMemberDef(id)) if last => {
+                    if self.depth >= DEEPEST_MEMBER {
+                        return incomplete(ast, read, "a member that reads itself");
+                    }
+                    let mut inner = Cx::of_model(ast, &model, &input);
+                    std::mem::swap(&mut inner.paths, &mut cx.paths);
+                    std::mem::swap(&mut inner.path_rows, &mut cx.path_rows);
+                    let words = self.words.take();
+                    self.depth += 1;
+                    let mut own = Registry::default();
+                    let value = ast.get(id).expression;
+                    let eval = self.eval(&mut inner, value, context, &mut own);
+                    self.depth -= 1;
+                    self.words = words;
+                    std::mem::swap(&mut inner.paths, &mut cx.paths);
+                    std::mem::swap(&mut inner.path_rows, &mut cx.path_rows);
+                    registry.upstream.append(&mut own.upstream);
+                    // Only a field rename keeps the underlying key. A calculation belongs to
+                    // this member of this row, even when another one reads the same leaves.
+                    if grouping {
+                        let key = match key_field(&inner, value.raw(), &own) {
+                            Some(field @ GroupKey::Field(_)) => field,
+                            _ => GroupKey::Dimension(input.way.clone(), id.raw()),
+                        };
+                        registry.member_keys.insert(read, key);
+                    }
+                    return eval.map(Some);
+                }
+                _ => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
+    /// The rows that the path `id` of `model` reaches from the row of `input`: one LEFT JOIN, however
+    /// often it is read.
+    fn path(
+        &mut self,
+        cx: &mut Cx,
+        input: &Arc<Input>,
+        model: &Found,
+        id: Id<ModelPathDef>,
+        registry: &mut Registry,
+    ) -> Built<Arc<Input>> {
+        let mut way = input.way.clone();
+        way.push(self.ast.get(id).name.clone());
+        if let Some(known) = cx.paths.iter().find(|known| known.way == way) {
+            return Ok(Arc::clone(known));
+        }
+        let kind = join_kind(AuthoredJoinKind::Left, false);
+        let (target, on) = self.path_match(input, model, id, way, registry)?;
+        let mut rows = Vec::new();
+        if let Origin::Relation {
+            hop,
+            name,
+            place,
+            relation,
+            ..
+        } = &*target.origin
+        {
+            let entry = Hop {
+                kind: *hop,
+                name: name.clone(),
+                place: place.clone(),
+                location: location_of(self.ast, id.raw(), &model.place),
+                read: None,
+                output: None,
+            };
+            rows.extend(
+                carried(&relation.rows, &entry, None, true)
+                    .into_iter()
+                    .map(|mut row| {
+                        if row.role == Role::Join && row.join.is_none() {
+                            row.join = Some((kind.clone(), None));
+                        }
+                        row
+                    }),
+            );
+        }
+        rows.extend(row_entries(on, Role::Join, Some(&kind)));
+        cx.path_rows.append(&mut rows);
+        cx.paths.push(Arc::clone(&target));
+        Ok(target)
+    }
+
+    /// The rows of the relation that the path `id` of `model` leads to, and what its condition reads.
+    fn path_match(
+        &mut self,
+        input: &Arc<Input>,
+        model: &Found,
+        id: Id<ModelPathDef>,
+        way: Vec<String>,
+        registry: &mut Registry,
+    ) -> Built<(Arc<Input>, Eval)> {
+        let ast = self.ast;
+        let node = ast.get(id);
+        // The words of a model are walked before anything refuses a path whose `on` reads the path.
+        if self.depth >= DEEPEST_MEMBER {
+            return incomplete(ast, id.raw(), "a path that reads itself");
+        }
+        let none = Enclosing::default();
+        let origin = self.origin(
+            &node.relation_name,
+            id.raw(),
+            &model.place,
+            &none,
+            &[],
+            registry,
+        )?;
+        let target = Arc::new(Input {
+            binding: node.name.clone(),
+            origin,
+            from: (0, 0),
+            named: None,
+            way,
+        });
+        let mut inner = Cx::of_model(ast, model, input);
+        inner.inputs.push(Arc::clone(&target));
+        let words = self.words.take();
+        self.depth += 1;
+        let on = self.clause(&mut inner, node.predicate, &mut Registry::default());
+        self.depth -= 1;
+        self.words = words;
+        Ok((target, on?))
+    }
+
+    /// The path of a model that `name` stands for after an `in`, with the input whose row it starts at
+    /// and the model; `None` where it is a relation.
+    fn path_after_in(
+        &self,
+        cx: &Cx,
+        name: &str,
+        at: (u32, u32),
+    ) -> Option<(Arc<Input>, Found, Id<ModelPathDef>)> {
+        if self.relation_named(cx, name).0.is_some() {
+            return None;
+        }
+        let parts: Vec<String> = name.split('.').map(str::to_owned).collect();
+        let Some((input, [path])) = self.member_start(cx, &parts, at, false) else {
+            return None;
+        };
+        let model = self.facts.model(&cx.place, &input.origin.found()?)?;
+        match self.item(&model, path)? {
+            ModelItem::ModelPathDef(id) => Some((input, model, id)),
+            ModelItem::ModelMemberDef(_) => None,
+        }
     }
 
     fn resolve(
@@ -2409,6 +3552,7 @@ impl<'a> LineageBuilder<'a> {
             }
             _ => return incomplete(ast, raw, "a read of an unknown class"),
         };
+        self.read_words(cx, expression, &res);
         if matches!(res, Res::NotRead) {
             registry.skipped.insert(raw);
         } else {
@@ -2416,6 +3560,97 @@ impl<'a> LineageBuilder<'a> {
         }
         registry.resolved.insert(raw, res.clone());
         Ok(res)
+    }
+
+    /// The words of a read: the name it reads and what stands before the dot.
+    fn read_words(&mut self, cx: &Cx, expression: Expr, res: &Res) {
+        let ast = self.ast;
+        let raw = expression.raw();
+        let from = start(ast, raw);
+        let (qualifier, name) = match expression {
+            Expr::NameExpr(id) => (None, &ast.get(id).name),
+            Expr::ParameterRefExpr(id) => (None, &ast.get(id).name),
+            Expr::CapturedFieldExpr(id) => (Some(&ast.get(id).capture), &ast.get(id).field),
+            Expr::DottedNameExpr(id) => match ast.get(id).parts.as_slice() {
+                [qualifier, name] => (Some(qualifier), name),
+                _ => return,
+            },
+            _ => return,
+        };
+        if let Some(qualifier) = qualifier {
+            match res {
+                Res::Field { input, .. } => self.row_word(cx, raw, qualifier, from, input),
+                Res::NotRead => {
+                    let Some(found) = (self.facts).lookup(&cx.place, Namespace::Enum, qualifier)
+                    else {
+                        return;
+                    };
+                    let member = Names::Member(found.clone());
+                    self.word(&cx.place, raw, qualifier, from, |_| Names::Enum(found));
+                    let from = past(from, qualifier);
+                    self.word(&cx.place, raw, name, from, |_| member);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let from = qualifier.map_or(from, |qualifier| past(from, qualifier));
+        self.read_word(cx, raw, name, from, res);
+    }
+
+    fn read_word(&mut self, cx: &Cx, node: NodeId, name: &str, from: Mark, res: &Res) {
+        if let Some(names) = self.names_of(cx, name, res) {
+            self.word(&cx.place, node, name, from, |_| names);
+        }
+    }
+
+    /// What the name `name` of a read that `res` answers is.
+    fn names_of(&self, cx: &Cx, name: &str, res: &Res) -> Option<Names> {
+        let ast = self.ast;
+        Some(match res {
+            Res::Field { input, field } => match &*input.origin {
+                Origin::Source { leaf, source, .. } => Names::Field(Arc::new(Leaf {
+                    place: leaf.clone(),
+                    source: source.clone(),
+                    field: field.clone(),
+                })),
+                Origin::Relation { relation, .. } => Names::Column {
+                    relation: Arc::clone(relation),
+                    output: *relation.names.get(field)?,
+                },
+                // A table function's one column goes by its binding.
+                Origin::Unknown { .. } => match &input.named {
+                    Some(introduced) if input.binding == *field => Names::Row {
+                        introduced: introduced.clone(),
+                        relation: None,
+                    },
+                    named => Names::Element(named.clone()),
+                },
+            },
+            Res::Let(index) => {
+                let item = cx.lets.get(*index)?;
+                Names::Let {
+                    introduced: At {
+                        text: item.name.clone(),
+                        from: item.from,
+                        to: start(ast, item.value),
+                    },
+                    value: item.value,
+                }
+            }
+            Res::Output(index) => {
+                let output = cx.outputs.get(*index)?;
+                Names::Output {
+                    introduced: written_at(name, output.name_location.as_ref()?),
+                    value: output.value?,
+                }
+            }
+            Res::Parameter(name) => Names::Parameter(name.clone()),
+            Res::NotRead => {
+                Names::Constant((self.facts).lookup(&cx.place, Namespace::Constant, name)?)
+            }
+            Res::Unknown(_) => return None,
+        })
     }
 
     /// The read at `node`, when the author wrote it, for the relation's `reads`.
@@ -2489,21 +3724,17 @@ impl<'a> LineageBuilder<'a> {
         // binder ranges over the input itself, so the two are one candidate.
         let field = |known: bool| -> Vec<Res> {
             let mut found: Vec<&Arc<Input>> = Vec::new();
-            let visible = cx
-                .binders
-                .iter()
-                .rev()
-                .chain(cx.inputs.iter().filter(|input| input.from <= at));
+            let visible = cx.visible_binders().chain(cx.visible_inputs(at, true));
             for input in visible {
                 let has = match input.origin.has_field(name) {
                     Some(has) => known && has,
                     None => !known,
                 };
-                if has
-                    && !found
-                        .iter()
-                        .any(|seen| Arc::ptr_eq(&seen.origin, &input.origin))
-                {
+                // A binder hides an input of its name.
+                let known = |seen: &&Arc<Input>| {
+                    Arc::ptr_eq(&seen.origin, &input.origin) || seen.binding == input.binding
+                };
+                if has && !found.iter().any(known) {
                     found.push(input);
                 }
             }
@@ -2569,7 +3800,7 @@ impl<'a> LineageBuilder<'a> {
             .find(|input| input.binding == *qualifier)
         {
             return Ok(Res::Field {
-                input: Arc::clone(binder),
+                input: self.row_with(cx, binder, field),
                 field: field.clone(),
             });
         }
@@ -2645,6 +3876,7 @@ impl<'a> LineageBuilder<'a> {
                     hops: Vec::new(),
                     location: Arc::clone(location),
                     role: None,
+                    sets: None,
                     relationship: None,
                     occurrence: 0,
                 }),
@@ -2653,6 +3885,7 @@ impl<'a> LineageBuilder<'a> {
                     name,
                     place,
                     relation,
+                    ..
                 } => {
                     let entry = Hop {
                         kind: *hop,
@@ -2663,8 +3896,16 @@ impl<'a> LineageBuilder<'a> {
                         output: None,
                     };
                     if let Some(output) = relation.output(field) {
+                        eval.unknown |= output.values.is_empty();
                         let reading = at_output(&entry, output.name.as_ref());
-                        eval.values.extend(output.values.iter().map(|value| Flow {
+                        // A path ends at its hop into a table or query, so the reads there of
+                        // one leaf are one flow here: an output of many reads stays cheap to read.
+                        let last = enters(&entry);
+                        let mut seen = HashSet::new();
+                        let values = output.values.iter().filter(|value| {
+                            !last || seen.insert((&value.leaf, value.transform, &value.function))
+                        });
+                        eval.values.extend(values.map(|value| Flow {
                             location: Arc::clone(location),
                             ..flow_from_value(value, &reading, context)
                         }));
@@ -2714,6 +3955,7 @@ impl<'a> LineageBuilder<'a> {
             }
             Res::Output(index) => {
                 if let Some(output) = cx.outputs.get(*index) {
+                    eval.unknown |= output.values.is_empty();
                     eval.values.extend(output.values.iter().map(|value| Flow {
                         location: Arc::clone(location),
                         ..flow_of_value(value, value.hops.clone(), context)
@@ -2765,6 +4007,7 @@ impl<'a> LineageBuilder<'a> {
                 leaf,
                 source,
                 fields: Some(fields),
+                ..
             } => (fields.iter())
                 .map(|field| {
                     let mut own = FieldSet::default();
@@ -2801,8 +4044,9 @@ struct Cx {
     after_select: bool,
     windows: Vec<(String, Id<NamedWindowDeclaration>)>,
     binders: Vec<Arc<Input>>,
-    /// `let o = orders` and `let o = unnest(...)`: a name for a row input a JOIN introduces.
-    naming: Vec<(String, Naming)>,
+    /// `let o = orders` and `let o = unnest(...)`: a name for a row input a JOIN introduces, and
+    /// where it is written.
+    naming: Vec<(String, Naming, At)>,
     captures: Vec<Arc<Input>>,
     enclosing: Enclosing,
     /// A SELECT item is walked, where `any(... for o in group)` tests the group.
@@ -2811,9 +4055,21 @@ struct Cx {
     in_any: bool,
     /// The clause binds relationship calls ([`LineageBuilder::clause`]).
     relationships: bool,
+    /// The text is that of a member of a model, where a row of a group reads members too.
+    member: bool,
+    /// The rows of each path that the text reads, and what they read.
+    paths: Vec<Arc<Input>>,
+    path_rows: Vec<Row>,
 }
 
 impl Cx {
+    /// The way to the first input, whose rows a group has.
+    fn group_way(&self) -> Vec<String> {
+        self.inputs
+            .first()
+            .map_or_else(Vec::new, |input| input.way.clone())
+    }
+
     fn new(place: &Place, name: &str, enclosing: &Enclosing) -> Self {
         Self {
             place: place.clone(),
@@ -2832,7 +4088,56 @@ impl Cx {
             select_item: false,
             in_any: false,
             relationships: false,
+            member: false,
+            paths: Vec::new(),
+            path_rows: Vec::new(),
         }
+    }
+
+    /// The scope of the text of a member of `model`, over the row of `input` by the model's name.
+    fn of_model(ast: &Ast, model: &Found, input: &Input) -> Self {
+        let name = ast.node(model.node).text_field("name").unwrap_or_default();
+        let mut cx = Self::new(&model.place, name, &Enclosing::default());
+        cx.inputs.push(Arc::new(Input {
+            binding: name.to_owned(),
+            from: (0, 0),
+            named: None,
+            ..input.clone()
+        }));
+        (cx.member, cx.select_item) = (true, true);
+        cx
+    }
+
+    /// Where the name `relation` of an input is written, unless it is the relation's own.
+    fn named(&self, relation: &str) -> Option<At> {
+        let naming = (self.naming.iter().rev()).find(|(local, ..)| local == relation);
+        naming.map(|(.., at)| at.clone())
+    }
+
+    /// Only the innermost row of each name can supply a bare field.
+    fn visible_binders(&self) -> impl Iterator<Item = &Arc<Input>> {
+        let mut seen = HashSet::new();
+        self.binders
+            .iter()
+            .rev()
+            .filter(move |row| seen.insert(&row.binding))
+    }
+
+    /// For a bare value, a row of ANY hides its namesake input even if it lacks the field.
+    /// A path after `in` still starts at the query input.
+    fn visible_inputs(
+        &self,
+        at: (u32, u32),
+        bare_value: bool,
+    ) -> impl Iterator<Item = &Arc<Input>> {
+        self.inputs.iter().filter(move |input| {
+            input.from <= at
+                && (!bare_value
+                    || !self
+                        .binders
+                        .iter()
+                        .any(|row| row.way.is_empty() && row.binding == input.binding))
+        })
     }
 
     /// The row a relationship argument names: a binder, an input or a capture.
@@ -2918,16 +4223,20 @@ fn prepend(entry: &Hop, hops: &[Hop]) -> Vec<Hop> {
     }
 }
 
+/// Whether `entry` is a hop into a table or query, whose own object continues the path.
+fn enters(entry: &Hop) -> bool {
+    matches!(
+        entry.kind,
+        HopKind::Upstream | HopKind::Import | HopKind::Package
+    )
+}
+
 /// `entry` as the hop of a path that reads `output` of the relation it enters: a hop into a
 /// table or query names that output, whose own object continues the path; a let's path
 /// continues in the same list.
 fn at_output(entry: &Hop, output: Option<&String>) -> Hop {
-    let enters = matches!(
-        entry.kind,
-        HopKind::Upstream | HopKind::Import | HopKind::Package
-    );
     Hop {
-        output: output.filter(|_| enters).cloned(),
+        output: output.filter(|_| enters(entry)).cloned(),
         ..entry.clone()
     }
 }
@@ -2957,6 +4266,8 @@ fn propagated<'r>(
             } else {
                 row.join.clone()
             },
+            preserved: row.preserved.clone().filter(|_| role.is_none()),
+            sets: row.sets.clone().filter(|_| role.is_none()),
             location: if other {
                 Arc::clone(&entry.location)
             } else {
@@ -2979,6 +4290,7 @@ fn flow_of(row: Row) -> Flow {
         hops: row.hops,
         location: row.location,
         role: Some(row.role),
+        sets: row.sets,
         relationship,
         occurrence: row.occurrence,
     }
@@ -2994,6 +4306,7 @@ fn flow_of_value(value: &Value, hops: Vec<Hop>, context: &Context) -> Flow {
         hops,
         location: Arc::clone(&value.location),
         role: None,
+        sets: None,
         relationship: None,
         occurrence: 0,
     };
@@ -3018,6 +4331,7 @@ fn leafless(transform: Transform, function: &str, ast: &Ast, call: NodeId, place
         hops: Vec::new(),
         location: location_of(ast, call, place),
         role: None,
+        sets: None,
         relationship: None,
         occurrence: 0,
     }
@@ -3026,6 +4340,25 @@ fn leafless(transform: Transform, function: &str, ast: &Ast, call: NodeId, place
 fn with_role(mut flow: Flow, role: Role) -> Flow {
     flow.role = Some(role);
     flow
+}
+
+/// Follow renames through each `let` and model. In a model the input's local name changes,
+/// but its way from the query's own row binding stays the same.
+fn key_field(cx: &Cx, node: NodeId, registry: &Registry) -> Option<GroupKey> {
+    if let Some(key) = registry.member_keys.get(&node) {
+        return Some(key.clone());
+    }
+    match registry.resolved.get(&node)? {
+        Res::Field { input, field } => Some(GroupKey::Field((input.way.clone(), field.clone()))),
+        Res::Let(at) => {
+            let own = cx.lets.get(*at)?;
+            Some(
+                key_field(cx, own.value, registry)
+                    .unwrap_or_else(|| GroupKey::Name(own.name.clone())),
+            )
+        }
+        _ => None,
+    }
 }
 
 /// Every leaf of a clause, in its role; a read inside `any` or `in` keeps that role. A value
@@ -3044,6 +4377,8 @@ fn row_entries(eval: Eval, role: Role, join_kind: Option<&str>) -> Vec<Row> {
                     flow.relationship.clone(),
                 )
             }),
+            preserved: None,
+            sets: None,
             role,
             leaf: flow.leaf?,
             hops: flow.hops,
@@ -3051,6 +4386,28 @@ fn row_entries(eval: Eval, role: Role, join_kind: Option<&str>) -> Vec<Row> {
             occurrence: flow.occurrence,
         })
     }))
+}
+
+/// Where `item` writes its output's name: the alias it starts with, or the read that names it.
+fn output_name_location(
+    ast: &Ast,
+    item: Id<SelectItem>,
+    place: &Place,
+) -> Option<Arc<SourceLocation>> {
+    let node = ast.get(item);
+    let Some(alias) = &node.alias else {
+        return matches!(node.expression, Expr::NameExpr(_) | Expr::DottedNameExpr(_))
+            .then(|| location_of(ast, node.expression.raw(), place));
+    };
+    let start = location_of(ast, item.raw(), place);
+    let width = i64::try_from(alias.chars().count()).ok()?;
+    Some(Arc::new(SourceLocation::new(
+        start.path.clone(),
+        start.line,
+        start.column,
+        Some(start.line),
+        Some(start.column + width),
+    )))
 }
 
 /// An output's values: those that read a field; or else, unless a read is `unknown`, those that
@@ -3099,12 +4456,17 @@ fn output_of(name: Option<String>, location: Arc<SourceLocation>, eval: Eval) ->
             hops: flow.hops,
             location: flow.location,
             join: None,
+            preserved: None,
+            sets: flow.sets,
             occurrence: flow.occurrence,
         })
     }));
     Output {
         name,
         location,
+        name_location: None,
+        introduced: None,
+        value: None,
         values,
         rows,
         fields: eval.fields,
@@ -3185,6 +4547,67 @@ fn collect_exprs(ast: &Ast, value: &FieldValue, out: &mut Vec<Expr>) {
 pub struct FileFacts<'a> {
     pub ast: &'a Ast,
     pub script: Id<pietto_ast::ast_nodes::Script>,
+    /// What its check found that its queries read of models; empty where nothing asks for it.
+    pub members: MemberReads,
+}
+
+/// The fields of rows that the SQL of a member read has beside those that its text reads
+/// ([`pietto_semantic::semantic::member_reads`]).
+#[derive(Clone, Default)]
+pub struct MemberFields {
+    /// Those that say whether the row that it reads is there.
+    present: Vec<RowField>,
+    /// Those of the keys by which a query of several SELECTs finds the rows of the measure again.
+    keys: Vec<RowField>,
+}
+
+/// [`LineageFacts::member`] of one module, by the places of the reads.
+pub type MemberReads = HashMap<(u32, u32), MemberFields>;
+
+/// Of `reads`, those of a module's queries.
+#[must_use]
+pub fn member_fields(reads: &ModelReads) -> MemberReads {
+    let mut found = MemberReads::new();
+    let place = |site: &Span| (site.line, site.column);
+    for query in &reads.queries {
+        for (site, fields) in &query.present {
+            found
+                .entry(place(site))
+                .or_default()
+                .present
+                .extend(fields.iter().cloned());
+        }
+        for read in &query.measures {
+            let keys = query.key_fields(read);
+            if !keys.is_empty() {
+                // One read of a share is one of the groups and one of a total.
+                let own = &mut found.entry(place(&read.site)).or_default().keys;
+                own.extend(keys);
+            }
+        }
+    }
+    for (read, held) in reads.totals.iter().flat_map(|query| &query.shared) {
+        if let Some(MemberFields { present, keys }) = found.get(held).cloned() {
+            let own = found.entry(*read).or_default();
+            own.present.extend(present);
+            own.keys.extend(keys);
+        }
+    }
+    found
+}
+
+/// The model that `facts` finds in `module` by one of `names`, those that `relation` can have there.
+pub fn model_of(
+    facts: &dyn LineageFacts,
+    module: &Place,
+    relation: &Found,
+    names: impl Iterator<Item = String>,
+) -> Option<Found> {
+    let mut own = names.filter(|name| {
+        let found = facts.lookup(module, Namespace::Relation, name);
+        found.is_some_and(|found| found.node == relation.node)
+    });
+    own.find_map(|name| facts.lookup(module, Namespace::Model, &name))
 }
 
 /// The declaration `name` names in `namespace` among the authored declarations of `script`.
@@ -3224,15 +4647,31 @@ pub fn script_lookup(
             declared(|definition| matches!(definition, Definition::FunctionDef(_)))
         }
         Namespace::Enum => declared(|definition| matches!(definition, Definition::EnumDef(_))),
+        Namespace::Type => declared(|definition| {
+            matches!(
+                definition,
+                Definition::TypeDef(_) | Definition::EnumDef(_) | Definition::ShapeDef(_)
+            )
+        }),
         Namespace::Constant => script
             .constants
             .iter()
             .map(|id| id.raw())
             .find(|raw| named(*raw)),
+        Namespace::Model => (script.models.iter().map(|id| id.raw())).find(|raw| named(*raw)),
     }
 }
 
 impl LineageFacts for FileFacts<'_> {
+    fn model(&self, module: &Place, relation: &Found) -> Option<Found> {
+        let name = self.ast.node(relation.node).text_field("name")?;
+        model_of(self, module, relation, std::iter::once(name.to_owned()))
+    }
+
+    fn member(&self, _module: &Place, at: (u32, u32)) -> Option<&MemberFields> {
+        self.members.get(&at)
+    }
+
     fn lookup(&self, _module: &Place, namespace: Namespace, name: &str) -> Option<Found> {
         Some(Found {
             node: script_lookup(self.ast, self.script, namespace, name)?,

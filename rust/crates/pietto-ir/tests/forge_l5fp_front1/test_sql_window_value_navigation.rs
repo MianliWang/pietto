@@ -12,7 +12,7 @@ use crate::forge_l5fp_front1::{last_relation, projections};
 fn compile(call: &str, frame: Option<&str>) -> Arc<WindowCallIR> {
     let frame = frame.map(|frame| format!(" {frame}")).unwrap_or_default();
     let file = build(&format!(
-        "shape Row:\n    id: Int\n    value: Int | None\n    category: Text | None\n\
+        "shape Row:\n    id: Int\n    value: Int | None\n    category: Text | None\n    id_key = unique(id)\n\
          source rows: Row = postgres.table(\"rows\")\nquery result:\n    from rows\n    select:\n\
          \x20       result = {call} window(order by id{frame})\n"
     ));

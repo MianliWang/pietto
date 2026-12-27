@@ -22,6 +22,7 @@ from typing import Any
 
 import pytest
 
+import _pietto_sql_check_project as checked
 import _pietto_sql_duckdb as duckdb
 import _pietto_sql_emission as probe
 import _pietto_sql_sqlite as sqlite
@@ -164,14 +165,10 @@ def test_recursive_let_preserves_rows_and_source_checks(
     )
     assert compile_report(walk)["status"] != "VERIFIED"
     result = compile_report(walk, physical=True)
-    if dialect == "sqlite":
-        assert result["status"] == "BLOCKED"
-        assert any(b["code"] == "PIE-B1003" for b in result["blockers"])
-    else:
-        assert result["status"] == "VERIFIED"
-        assert result["sql"].count("UNION ALL") == 2
-        assert result["sql"].count("INNER JOIN") == 2
-        assert [c["label"] for c in result["columns"]] == ["vertex", "depth"]
+    assert result["status"] == "VERIFIED"
+    assert result["sql"].count("UNION ALL") == 2
+    assert result["sql"].count("INNER JOIN") == 2
+    assert [c["label"] for c in result["columns"]] == ["vertex", "depth"]
 
 
 @pytest.mark.parametrize("dialect", ("postgres", "mysql", "duckdb", "sqlite"))
@@ -261,8 +258,9 @@ def test_project_left_join_warning_preserves_verified_sql(
         (root / "contract.json").write_text(json.dumps(contract), encoding="utf-8")
         return compile_sql(root, **values)
 
-    # Setting a limit adds a premise to the document itself.
+    # Setting a limit adds a premise to the document itself, with the limit's digits.
     size = len(limited(len(emission.document) * 2).document)
+    size = len(limited(size).document)
     exact = limited(size)
     assert exact.status == "VERIFIED" and len(exact.document) == size
     assert json.loads(exact.document)["sql"] == sql
@@ -455,7 +453,7 @@ def test_both_literal_policies_and_a_path_object_root(
         ({"dialect": "oracle"}, "usage"),
         ({"kind": "view"}, "usage"),
         ({"literal_policy": "bind_safe"}, "usage"),
-        ({"rewrite_rules": "v2"}, "usage"),
+        ({"rewrite_rules": "v3"}, "usage"),
         ({"dialect": "oracle", "kind": "view"}, "usage"),
         ({"name": "missing"}, "emission_selector"),
         ({"module": "other.pietto"}, "emission_selector"),
@@ -601,27 +599,34 @@ def test_constants_are_the_set_values_of_the_command(tmp_path: Path) -> None:
 
 
 def test_the_frozen_names_signatures_and_fields_are_exact() -> None:
-    # The freeze inventory of 0.2.3, the alpha lineage() and `constants` of the two
-    # calls: a later compatible addition updates it.
+    # The freeze inventory of 0.2.3, the alpha lineage() and compile_request() and
+    # `constants` of the calls: a later compatible addition updates it.
     assert compiler.__all__ == (
         "SqlEmission",
         "compile_all_sql",
+        "compile_request",
         "compile_sql",
         "lineage",
     )
     assert [
         str(inspect.signature(call, eval_str=True))
-        for call in (compile_sql, compile_all_sql)
+        for call in (compile_sql, compile_all_sql, compiler.compile_request)
     ] == [
         "(project: str | os.PathLike[str], *, module: str, kind: str, name: str,"
         " dialect: str, emission_contract: str, literal_policy: str = 'preserve',"
-        " rewrite_rules: str = 'off',"
+        " rewrite_rules: str = 'v2',"
         " constants: collections.abc.Mapping[str, str] | None = None)"
         " -> pietto.compiler.SqlEmission",
         "(project: str | os.PathLike[str], *, dialect: str, emission_contract: str,"
         " module: str | None = None, kind: str | None = None,"
         " name: str | None = None, literal_policy: str = 'preserve',"
-        " rewrite_rules: str = 'off',"
+        " rewrite_rules: str = 'v2',"
+        " constants: collections.abc.Mapping[str, str] | None = None)"
+        " -> pietto.compiler.SqlEmission",
+        "(project: str | os.PathLike[str], *,"
+        " request: str | os.PathLike[str] | bytes,"
+        " dialect: str, emission_contract: str, literal_policy: str = 'preserve',"
+        " rewrite_rules: str = 'v2',"
         " constants: collections.abc.Mapping[str, str] | None = None)"
         " -> pietto.compiler.SqlEmission",
     ]
@@ -724,8 +729,37 @@ def test_compile_query_reads_back_a_form_that_the_sql_writes_more_than_once(
     """A compiled query is replayed from its own records before it is returned."""
     root = selected_value(tmp_path, target, value)
     query = execution.compile_query(root, **single(target, kind="query"))
-    assert query.emission is not None
-    assert json.loads(query.emission)["status"] == "VERIFIED"
+    assert json.loads(query.emission or b"")["status"] == "VERIFIED"
+
+
+@pytest.mark.parametrize(
+    "name,role", [("latest", "asof"), ("first_amount", "ordered_value")]
+)
+def test_compile_query_takes_a_proof_by_a_key_that_holds_another_key(
+    tmp_path: Path, name: str, role: str
+) -> None:
+    """A proof takes the first declared key that fits, here not the narrowest one."""
+    root = checked.relied(tmp_path, "postgres")
+    data = (root / "data.pietto").read_text("utf-8")
+    for key, field in (("price_key", "since"), ("placed_key", "placed")):
+        wide = f"    {key} = unique(customer_id, {field})\n"
+        assert data.count(wide) == 1
+        data = data.replace(wide, f"{wide}    by_{field} = unique({field})\n")
+    (root / "data.pietto").write_text(data, "utf-8")
+    where: dict[str, Any] = {
+        "dialect": "postgres",
+        "emission_contract": "contract.json",
+    }
+    query = execution.compile_query(
+        root, module="main.pietto", kind="query", name=name, **where
+    )
+    assert json.loads(query.emission or b"")["status"] == "VERIFIED"
+    rules = compile_sql(root, module="main.pietto", kind="check", name=name, **where)
+    assert [
+        check["name"]
+        for check in json.loads(rules.document)["checks"]
+        if role in check["roles"]
+    ] == ["prices.price_key" if role == "asof" else "orders.placed_key"]
 
 
 @pytest.mark.parametrize("target,value,detail", FLOAT_REFUSALS)
@@ -741,11 +775,11 @@ def test_compile_query_raises_the_typed_refusal_of_an_unrealized_float_operation
     assert f"blocker PIE-B1003 UNSUPPORTED_RULE: {detail} " in str(refused.value)
 
 
-def test_compile_query_locates_the_refusal_of_a_cross_join_and_names_a_way(
+def test_compile_query_locates_the_refusal_of_a_filter_before_a_join_and_names_a_way(
     tmp_path: Path,
 ) -> None:
-    """RG-MSGS-2: a CROSS JOIN that carries a Timestamp, which 0.2.3 refused as `older`,
-    under a word that Q12 renamed."""
+    """RG-MSGS-2: a filter before a JOIN that carries a Timestamp, which 0.2.3 refused as
+    `older`, under a word that Q12 renamed."""
     old, word = "scalar_meaning_requires_field_projection", "field_meaning_not_admitted"
     older = (
         f"pietto.sql-emission.v1 BLOCKED\nblocker PIE-B1003 UNSUPPORTED_RULE: {old}",
@@ -753,7 +787,7 @@ def test_compile_query_locates_the_refusal_of_a_cross_join_and_names_a_way(
         "carriers, or keep this declaration in check/plan; do not widen equality or "
         "coerce operands to force emission.",
     )
-    join = "    cross join r\n"
+    join = "    where any(o.id == rows.id for o in r)\n    inner join r on True\n"
     body = f"    from rows\n    let r = rows\n{join}    select:\n        b = r.ts\n"
     files, _ = probe.temporal_project(tmp_path, "postgres", body, entry="query result:")
     line = files["main.pietto"].partition(join)[0].count("\n") + 1
@@ -761,9 +795,8 @@ def test_compile_query_locates_the_refusal_of_a_cross_join_and_names_a_way(
         execution.compile_query(tmp_path, **single("postgres", kind="query"))
     assert refused.value.status == "BLOCKED"
     head, hint = str(refused.value).split("\n  hint: ")
-    assert head == f"{older[0].replace(old, word)} (main.pietto:{line}:5)"
-    assert hint != older[1] and "CROSS JOIN" in hint
-    assert "`inner join r on True`" in hint
+    assert head == f"{older[0].replace(old, word)} (main.pietto:{line}:11)"
+    assert hint != older[1] and "after the last JOIN" in hint
 
 
 def test_calls_are_independent_and_write_nothing(tmp_path: Path) -> None:
@@ -823,6 +856,24 @@ CARRIERS: dict[str, tuple[tuple[str, ...], dict[str, Any]]] = {
         ("pg_numeric", "my_decimal"),
         {"kind": "decimal", "precision": 9, "scale": 2},
     ),
+    "Timestamp": (
+        (
+            "pg_timestamp",
+            "my_datetime",
+            "arrow_timestamp_us",
+            "sqlite_timestamp_text_us",
+        ),
+        {"kind": "timestamp"},
+    ),
+    "UUID": (
+        (
+            "pg_uuid",
+            "my_uuid_bytes",
+            "arrow_uuid_fixed_size_binary_16",
+            "sqlite_uuid_blob",
+        ),
+        {"kind": "uuid", "encoding": "standard_bytes"},
+    ),
     # An enum has no admitted storage: any that the contract's reader takes serves.
     "Mood": (("pg_json", "my_json", "arrow_json_utf8"), {"kind": "json"}),
 }
@@ -843,10 +894,15 @@ def refused(
         fields |= {"fee": "Decimal(9, 2)", "doc": "Json"}
     if "mood" in relations:
         fields["mood"] = "Mood"
+    if "asof" in relations:
+        fields |= {"seen": "Timestamp", "code": "UUID"}
     table = "duckdb.arrow" if target == "duckdb" else f"{target}.table"
     schema = ("app", "app", "arrow", "main")[at]
     text = "enum Mood:\n    up\n    down\n\nshape Row:\n"
     text += "".join(f"    {n}: {t}\n" for n, t in fields.items())
+    text += "    row_key = unique(id)\n"
+    if "asof" in relations:
+        text += "    seen_key = unique(code, seen)\n"
     sources = []
     for name in ("rows", "others"):
         relation = name if at > 1 else f"{schema}.{name}"
@@ -930,7 +986,6 @@ RUNNING = "sum(part) window(order by id)"
 FIRST = "first_value(1) window(order by id)"
 SPREAD = "table spread:\n    from rows\n    group by cid\n    select cid, dev = stddev(price)\n\n"
 LAG = "lag(rows.price, 1, rows.price) window(order by rows.id)"
-READ = "query a:\n    from rows\n    inner join others on others.id is None\n"
 SIDES = "".join(
     f"table {name}:\n    from rows\n    select id, mood\n\n" for name in "ab"
 )
@@ -977,13 +1032,6 @@ PLACES: tuple[tuple[tuple[str, ...], str, str, str, str | None], ...] = (
         f"n = {RUNNING}",
     ),
     (
-        ("mysql",),
-        f"{JOINED}\n    select n = sum(rows.fee) window(order by rows.id)\n",
-        "decimal_aggregate_range_proof_missing",
-        UNPLACED,
-        None,
-    ),
-    (
         ("sqlite",),
         f"{JOINED}\n    select n = {LAG}\n",
         "window_not_admitted",
@@ -999,24 +1047,26 @@ PLACES: tuple[tuple[tuple[str, ...], str, str, str, str | None], ...] = (
     ),
     (
         ("sqlite",),
-        f"{ROWS}    select id\n    qualify sum(price) window(order by id) > 1.0\n",
+        f"{ROWS}    select id\n    qualify avg(price) window(order by id rows between 1 preceding and current row) > 1.0\n",
         "window_not_admitted",
         IN_QUALIFY,
         "query result:",
     ),
     (
         ("sqlite",),
-        f"{READ}    select rows.id\n\nquery result:\n    from a\n    select id\n",
+        f"{ROWS}    asof left join others"
+        " on others.code == rows.code and others.seen <= rows.seen\n"
+        "    select id = others.id\n",
         "join_condition_not_admitted",
-        "the JOIN, or the declaration of the selected query",
-        "query result:",
+        "asof join",
+        "asof left join others on others.code == rows.code and others.seen <= rows.seen",
     ),
     (
         ("sqlite",),
-        f"{ROWS}    where id > 1 and price > 1\n    select id\n",
+        f"{ROWS}    where id > 1 and price % price > id\n    select id\n",
         "expression_not_admitted",
         "right after a `-` | the expression |",
-        "price > 1",
+        "price % price",
     ),
     (
         ("duckdb",),
@@ -1034,17 +1084,17 @@ PLACES: tuple[tuple[tuple[str, ...], str, str, str, str | None], ...] = (
     ),
     (
         ("duckdb",),
-        f"{ROWS}{ITEMS}cume_dist() window(order by cid)\n    qualify n < 1\n",
+        f"{ROWS}{ITEMS}cume_dist() window(order by cid)\n    qualify n % 2.0 < cid\n",
         "filter_predicate_not_admitted",
         "the `where`, `having` or `qualify`, or the refused part of one",
-        "n < 1",
+        "n % 2.0",
     ),
     (
         BOTH,
-        f"{ROWS}    where fee / 2 > 1\n    select id\n",
+        f"{ROWS}    where nullif(None, None) is None\n    select id\n",
         "expression_evidence_missing",
         "the clause that holds the part",
-        "where fee / 2 > 1",
+        "where nullif(None, None) is None",
     ),
     (
         BOTH,
@@ -1100,10 +1150,9 @@ def test_a_blocker_stands_where_the_detail_words_table_says(
 def test_a_contract_mistake_is_named_beside_the_check_that_it_breaks(
     tmp_path: Path, target: str
 ) -> None:
-    """A wrong `nullable` makes a check of Pietto's own records fail first; its
-    suggestion and the page's row send to the blocker beside it. A missing
-    source has a first blocker without a location, and a missing field one
-    related location."""
+    """A check of Pietto's own records that a contract mistake breaks is not
+    reported beside the mistake: a wrong `nullable`, a missing source and a
+    missing field, with one related location, are each one blocker."""
     relations = f"{ROWS}    where id > 1\n    select id\n"
     found = refused(
         tmp_path / "null",
@@ -1112,28 +1161,171 @@ def test_a_contract_mistake_is_named_beside_the_check_that_it_breaks(
         lambda s: s[0]["fields"][0]["representation"].update(nullable=True),
     )
     assert [(b["subject"]["detail"], at) for b, at in found] == [
-        ("internal_reference_logical_type_or_null_drift", "where id > 1"),
         ("contract_nullability_mismatch", "id: Int"),
     ]
-    assert found[0][0]["suggestion"].startswith("Repair each blocker beside this one")
     assert "| repair each blocker with a public word" in detail_row("internal_<label>")
 
     declared = f'source rows: Row = {target}.table("app.rows")'
     found = refused(tmp_path / "source", target, relations, lambda s: s.pop(0))
     assert [(b["subject"]["detail"], at) for b, at in found] == [
-        ("source_mapping_missing", None),
         ("source_mapping_missing", declared),
     ]
-    assert "without a location" in detail_row("source_mapping_missing")
+    assert "| the source declaration |" in detail_row("source_mapping_missing")
 
     found = refused(
         tmp_path / "field", target, relations, lambda s: s[0]["fields"].pop()
     )
     assert [(b["subject"]["detail"], at, len(b["related"])) for b, at in found] == [
-        ("internal_stage_input_not_bound", None, 0),
         ("contract_fields_mismatch", declared, 1),
     ]
     assert "the contract leaves out |" in detail_row("contract_fields_mismatch")
+
+    decimal = {"kind": CARRIERS["Decimal(9, 2)"][0][FAMILIES.index(target)]}
+    found = refused(
+        tmp_path / "storage",
+        target,
+        f"{ROWS}    select distinct price, id\n",
+        lambda s: s[0]["fields"][2]["representation"].update(
+            storage=decimal | {"precision": 9, "scale": 2}
+        ),
+    )
+    assert [(b["subject"]["detail"], at) for b, at in found] == [
+        ("distinct_field_not_admitted", "price"),
+        ("contract_storage_mismatch", "price: Float"),
+    ]
+    assert "does not fit stands beside it | the SELECT item |" in (
+        detail_row("distinct_field_not_admitted")
+    )
+
+
+# The program compiles, on the default path and for execution, in a child process
+# that ends at the timeout. The result is the most memory the process held, in MiB.
+def compiles_in_seconds(tmp_path: Path, item: dict[str, Any]) -> int:
+    (tmp_path / "pietto.toml").write_text(probe.CONFIG)
+    for file, content in probe.source_files(item["source"]).items():
+        (tmp_path / file).write_text(content, encoding="utf-8")
+    (tmp_path / "contract.json").write_text(item["contract"], encoding="utf-8")
+    call = f"('.', **{single('postgres', kind='query')!r})"
+    child = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            "from pietto import compiler, execution\n"
+            f"print(compiler.compile_sql{call}.status)\n"
+            f"execution.compile_query{call}\n"
+            "try: status = open('/proc/self/status').read()\n"
+            "except OSError: status = 'VmHWM: 0'\n"
+            "print(status.split('VmHWM:')[1].split()[0])",
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=60,
+    )
+    assert (child.returncode, child.stderr) == (0, "")
+    status, peak = child.stdout.split()
+    assert status == "VERIFIED"
+    return int(peak) >> 10
+
+
+# Each relation reads the one before it twice, so the paths to `rows` double with
+# each of the 18 levels. When the compiler followed each path, one program took
+# minutes and gigabytes; it takes a second.
+@pytest.mark.parametrize("grouped", (False, True))
+def test_relations_that_read_the_one_before_twice_compile_in_seconds(
+    tmp_path: Path, grouped: bool
+) -> None:
+    group, count = (
+        ("    group by {0}.id\n", "        n = count()\n") if grouped else ("", "")
+    )
+    levels = "".join(
+        f"query t{n}:\n    from {read}\n    let x = {read}\n"
+        f"    inner join x on {read}.id == x.id\n{group.format(read)}"
+        f"    select:\n        id = {read}.id\n{count}"
+        for n, read in enumerate(["rows", *(f"t{n}" for n in range(17))])
+    )
+    compiles_in_seconds(
+        tmp_path,
+        probe.parameterized_fixture(
+            "postgres",
+            f"{levels}query result:\n    from t17\n    select:\n        id\n",
+        ),
+    )
+
+
+# Only `x7` is matched on one of the two keys, so each other JOIN pairs both of `x`
+# with every key of the rows before it: 2 to the 20th pairs. The compiler keeps a
+# bounded number. The JOIN after `x7` ends 256 keys, each of which leads to `x7`.
+def test_joins_that_match_no_key_of_rows_with_two_compile_in_seconds(
+    tmp_path: Path,
+) -> None:
+    joins = "".join(f"    let x{n} = rows\n" for n in range(20)) + "".join(
+        f"    inner join x{n} on rows.{field} == x{n}.{field}\n"
+        for n in range(20)
+        for field in ["id" if n == 7 else "money"]
+    )
+    item = probe.parameterized_fixture(
+        "postgres",
+        f"query result:\n    from rows\n{joins}    select:\n        id = rows.id\n",
+    )
+    keys = "    by_id = unique(id)\n    by_text = unique(text)\nsource rows"
+    item["source"] = item["source"].replace("source rows", keys, 1)
+    compiles_in_seconds(tmp_path, item)
+
+
+# Nine JOINs that match no key give `t0` 1,024 keys, and each of 14 tables keeps them all.
+# While each key that may be None stated its dependency again at each level this program
+# took 570 MiB; it takes 260.
+@pytest.mark.skipif(sys.platform != "linux", reason="reads VmHWM of /proc")
+@pytest.mark.parametrize(
+    ("kind", "nullable"), (("inner", True), ("right", False), ("full", False))
+)
+def test_tables_that_keep_many_keys_compile_in_little_memory(
+    tmp_path: Path, kind: str, nullable: bool
+) -> None:
+    joined = [f"x{n}" for n in range(9)]
+    keys = {
+        f"{key}_{row}": f"{row}.{key}"
+        for row in ["rows", *joined]
+        for key in ("id", "text")
+    }
+    tables = (
+        "table t0:\n    from rows\n"
+        + "".join(f"    let {x} = rows\n" for x in joined)
+        + "".join(f"    inner join {x} on rows.money == {x}.money\n" for x in joined)
+        + "    select:\n        link = rows.id\n"
+        + "".join(f"        {name} = {value}\n" for name, value in keys.items())
+    )
+    for n in range(1, 15):
+        tables += (
+            f"table t{n}:\n    from t{n - 1}\n"
+            f"    {kind} join rows on t{n - 1}.link == rows.id\n"
+            f"    select:\n        link = rows.id\n        ratio{n} = rows.ratio\n"
+            + "".join(f"        {name} = t{n - 1}.{name}\n" for name in keys)
+        )
+        keys[f"ratio{n}"] = ""
+    item = probe.parameterized_fixture(
+        "postgres", f"{tables}query result:\n    from t14\n    select:\n        link\n"
+    )
+    item["source"] = item["source"].replace(
+        "source rows", "    by_text = unique(text)\nsource rows", 1
+    )
+    if nullable:
+        contract = json.loads(item["contract"])
+        for name, type_ in (("id", "Int"), ("text", "Text")):
+            item["source"] = item["source"].replace(
+                f"    {name}: {type_}\n", f"    {name}: {type_} | None\n", 1
+            )
+            field = next(
+                field
+                for field in contract["sources"][0]["fields"]
+                if field["name"] == name
+            )
+            field["representation"]["nullable"] = True
+        item["contract"] = json.dumps(contract)
+    assert compiles_in_seconds(tmp_path, item) < 400
 
 
 def test_a_real_child_process_prints_the_same_bytes(tmp_path: Path) -> None:

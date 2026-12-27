@@ -195,6 +195,12 @@ execution behavior, or database connection behavior.
 `input.kind` is one of `source`, `table`, `query`, or `unknown`. Artifact v1 is
 single-file only and does not define multi-file relation ordering.
 
+A table or query that Pietto writes in
+[stages](../language.md#windows-over-computed-values) has each stage before it as a relation of
+kind `table`, also in `$.metadata.definitions`, and reads the last one. A stage has a name that no declaration can have:
+`$rows$N`, `$groups$N` or `$windows$N`, where `N` is the name of the table or query, or its
+place in the file. Which queries have stages can change between releases.
+
 ### Schema And Field Objects
 
 Schema objects contain `fields`, an array in existing row-field order.
@@ -256,7 +262,8 @@ are not added to v1. Existing direct-field summaries retain their bytes.
 
 Order posture objects contain `scope`, `direction`, `expression_kind`, and
 `field_leaves`. `scope` is `input` or `grouped_result`. `direction` is `ASC` or
-`DESC`.
+`DESC`. The object does not say where the key puts `None`: v1 has no member for
+`nulls first`.
 
 ### Projection Object
 

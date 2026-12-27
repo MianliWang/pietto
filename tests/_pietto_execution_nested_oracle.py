@@ -11,8 +11,8 @@ Semantics kept here, independently of the compiler:
   child matches, even when ON is False; a later WHERE may remove it; any
   Unnest other than CROSS, or INNER/LEFT ON True, False or ``o.v > 10``,
   raises ValueError;
-- NULL order follows PostgreSQL (``NULL_POSTURE = "target_defined"``): last
-  ascending, first descending; only Int, Bool and Decimal keys are admitted;
+- NULL sorts last in both directions; only Int, Bool and Decimal keys are
+  admitted;
 - rows that tie on every order key form a group whose internal order is not
   compared; at a LIMIT boundary any subset of the right size is accepted;
 - parents compare by position, by tie group, or as a bag (bipartite matching);
@@ -328,6 +328,9 @@ def _header(tables: dict[str, Table]) -> str:
     for table in tables.values():
         lines.append(f"shape {table.shape}:")
         lines += [f"    {column.name}: {column.spelling()}" for column in table.columns]
+        # Customers repeat: two rows of one id and name are two parents.
+        if table.name != "customers":
+            lines.append("    row_key = unique(id)")
     for table in tables.values():
         lines.append(
             f'source {table.name}: {table.shape} = postgres.table("{table.name}")'
@@ -339,6 +342,13 @@ def _order_text(order: tuple[tuple[str, bool], ...]) -> str:
     return ", ".join(
         name + (" desc" if descending else "") for name, descending in order
     )
+
+
+def _stated_order(let: Let) -> tuple[tuple[str, bool], ...]:
+    """The let's order, ended in one row: `collect` and a `limit` read no other."""
+    ends = (let.group,) if let.group else let.select if let.distinct else ("id",)
+    named = [name for name, _ in let.order]
+    return let.order + tuple((name, False) for name in ends if name not in named)
 
 
 def _render_let(let: Let) -> list[str]:
@@ -355,7 +365,7 @@ def _render_let(let: Let) -> list[str]:
     if let.group is not None:
         lines.append("            n = count()")
     if let.order:
-        lines.append(f"        order by {_order_text(let.order)}")
+        lines.append(f"        order by {_order_text(_stated_order(let))}")
     if let.limit is not None:
         lines.append(f"        limit {let.limit}")
     return lines
@@ -404,9 +414,9 @@ def _compare(order: tuple[tuple[str, bool], ...]):
             if a is None and b is None:
                 continue
             if a is None:
-                return -1 if descending else 1
+                return 1
             if b is None:
-                return 1 if descending else -1
+                return -1
             result = (a > b) - (a < b)
             if result:
                 return -result if descending else result

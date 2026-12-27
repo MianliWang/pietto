@@ -1,4 +1,5 @@
-//! native: how much of its parser's stack SQLite takes for one emitted statement.
+//! native: how much of its parser's stack SQLite takes for one emitted statement, and how often it
+//! reads a table.
 //!
 //! SQLite 3.53 refuses a statement (`Recursion limit`) for which its parser holds more than 2,500
 //! symbols at once: those written before the open part of each parenthesis, call, `CASE` and
@@ -7,8 +8,13 @@
 //! which holds only the words that `sqlite_relations` writes.
 #![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
+use std::collections::HashMap;
+
 /// The most symbols that SQLite's parser holds (`SQLITE_LIMIT_PARSER_DEPTH`).
 pub const MAX_PARSER_DEPTH: usize = 2500;
+
+/// The most reads of one table in a statement, which SQLite counts in 16 bits with one of its own.
+pub const MAX_TABLE_READS: u64 = 65_534;
 
 /// The words that no `(` makes a function.
 const WORDS: &[&[u8]] = &[
@@ -172,6 +178,57 @@ fn token_end(sql: &[u8], at: usize) -> usize {
     end
 }
 
+/// The reads of the table that `sql` reads most often. SQLite reads the tables of a CTE again for
+/// each read of the CTE, also of one that it computes once.
+pub fn table_reads(sql: &[u8]) -> u64 {
+    // Each CTE and what it reads, and last what the statement itself does.
+    let mut selects = vec![(Vec::new(), Vec::new())];
+    let (mut at, mut depth, mut before) = (0, 0_usize, [&b""[..]; 2]);
+    let mut defines = false;
+    while at < sql.len() {
+        if sql[at].is_ascii_whitespace() {
+            at += 1;
+            continue;
+        }
+        let mut end = token_end(sql, at);
+        // Not the operand of an `IS NOT DISTINCT FROM`.
+        let reads =
+            matches!(before, [b"JOIN", _]) || before[0] == b"FROM" && before[1] != b"DISTINCT";
+        if sql[at] == b'`' && reads {
+            while sql.get(end..end + 2) == Some(b".`") {
+                end = token_end(sql, end + 1);
+            }
+            if let Some((_, reads)) = selects.last_mut() {
+                reads.push(sql[at..end].to_ascii_lowercase());
+            }
+        }
+        match &sql[at..end] {
+            b"(" => depth += 1,
+            b")" => depth = depth.saturating_sub(1),
+            b"WITH" if depth == 0 => defines = true,
+            b"SELECT" if depth == 0 => {
+                defines = false;
+                selects.push((Vec::new(), Vec::new()));
+            }
+            name if depth == 0 && defines && name[0] == b'`' => {
+                selects.push((name.to_ascii_lowercase(), Vec::new()));
+            }
+            _ => {}
+        }
+        before = [&sql[at..end], before[0]];
+        at = end;
+    }
+    let mut times = HashMap::from([(Vec::new(), 1_u64)]);
+    for (name, reads) in selects.into_iter().rev() {
+        let each = times.remove(&name).unwrap_or(0);
+        for read in reads {
+            let count = times.entry(read).or_default();
+            *count = count.saturating_add(each);
+        }
+    }
+    times.into_values().max().unwrap_or(0)
+}
+
 /// The symbols that SQLite's parser holds for `sql` at most, or a few more.
 pub fn parser_depth(sql: &[u8]) -> usize {
     let mut parser = Parser {
@@ -196,6 +253,8 @@ pub fn parser_depth(sql: &[u8]) -> usize {
         ended = false;
         match token {
             b"(" if before == b"CAST" => parser.open(2),
+            // The call before it, and the words of PARTITION BY.
+            b"(" if before == b"OVER" => parser.open(10),
             b"(" if after && name && !WORDS.contains(&before) => parser.open(3),
             b"(" => parser.open(1),
             b")" | b"END" => {

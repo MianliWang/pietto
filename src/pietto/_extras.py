@@ -43,18 +43,17 @@ def _record_paths(record):
     return tuple(entry(*row) for row in csv.reader(record.splitlines()))
 
 
-def _files(candidate, records):
-    if records is not None and type(candidate) is importlib.metadata.PathDistribution:
+def _files(candidate, name, records):
+    if type(candidate) is importlib.metadata.PathDistribution:
         record = candidate.read_text("RECORD")
         if record:
-            # Repeat Distribution.files' existence filter against this installation.
-            return [
-                path for path in records(record) if candidate.locate_file(path).exists()
-            ]
+            # Distribution.files looks whether each of its files exists: the caller asks that of
+            # the few of this name, and PyArrow has 750 files.
+            return [path for path in records(record) if path.name == name]
     return candidate.files or ()
 
 
-def owner_versions(distribution, module, *, records=None) -> frozenset:
+def owner_versions(distribution, module, *, records=_record_paths) -> frozenset:
     """Versions of the installed distributions named `distribution` whose
     recorded files include the file `module` was imported from.
 
@@ -71,7 +70,7 @@ def owner_versions(distribution, module, *, records=None) -> frozenset:
     name = os.path.basename(target)
     owners = set()
     for candidate in distributions(name=distribution):
-        for recorded in _files(candidate, records):
+        for recorded in _files(candidate, name, records):
             if recorded.name != name:
                 continue
             path = str(candidate.locate_file(recorded))
@@ -80,7 +79,7 @@ def owner_versions(distribution, module, *, records=None) -> frozenset:
     return frozenset(owners)
 
 
-def pinned_modules(pins, version_error, *, required_origins=(), records=None):
+def pinned_modules(pins, version_error, *, required_origins=(), records=_record_paths):
     """Import one selected route's own pinned (distribution, version, module or
     None) drivers, without I/O and never another route's. Every distribution is
     checked before any import: an absent one, or an absent module, is
@@ -120,7 +119,7 @@ def pinned_modules(pins, version_error, *, required_origins=(), records=None):
     return modules
 
 
-PYARROW = ("pyarrow", "26.0.1", "pyarrow")
+PYARROW = ("pyarrow", "27.0.0", "pyarrow")
 # Check 12 (the owner's choice of 2026-11-11): the codes of the other Arrow
 # routes, with this route's own details, raised from execute() as
 # RequestRejected. A PyArrow whose distribution is not installed is
@@ -168,7 +167,7 @@ def pyarrow():
 # adbc-driver-manager, whose part pietto-adbc plays), and PyArrow.
 ADBC_DRIVERS = (
     ("adbc-driver-postgresql", "1.13.0", None),
-    ("pyarrow", "26.0.1", "pyarrow"),
+    PYARROW,
 )
 ADBC_ORIGINS = (("adbc-driver-postgresql", "1.13.0", "adbc_driver_postgresql"),)
 

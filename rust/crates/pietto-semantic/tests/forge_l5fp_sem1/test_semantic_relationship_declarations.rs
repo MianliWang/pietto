@@ -16,7 +16,7 @@ use pietto_ast::ast_nodes::{
 use pietto_diag::errors::Diagnostic;
 use pietto_semantic::_builtin_shadows::ShadowScope;
 use pietto_semantic::py::{ShapeDefOrRowSchema, SourceDefOrTableDefOrQueryDef, TableDefOrQueryDef};
-use pietto_semantic::semantic::join_fanout::join_fanout_diagnostics;
+use pietto_semantic::semantic::join_fanout::join_fanout_proofs;
 use pietto_semantic::semantic::model::{RelationshipCallInfo, RelationshipTemplateInfo};
 use pietto_semantic::semantic::modern_inputs::normalize_query_names;
 use pietto_semantic::semantic::relationship_predicates::{
@@ -339,6 +339,7 @@ fn test_row_predicate_stays_inside_coalesce_and_conditional() {
         callee: NameOrDotted::NameExpr(callee),
         arguments: vec![Expr::CallExpr(call), falsy],
         aggregate_order_by: Vec::new(),
+        by: None,
     });
     let expression = Expr::ConditionalExpr(ex.ast.push(ConditionalExpr {
         span,
@@ -588,7 +589,7 @@ fn test_row_predicate_refuses_an_ambiguous_scalar_interpretation() {
 
 const MODERN_INPUTS: &str = "shape Item:\n    id: Int\n    owner_id: Int\n    item_key = unique(id)\nshape Owner:\n    id: Int\n    status: Text | None\n    owner_key = unique(id)\nsource items: Item = postgres.table(\"shop.items\")\nsource owners: Owner = postgres.table(\"shop.owners\")\nrelationship ActiveOwner(item: Item, owner: Owner):\n    item.owner_id == owner.id and owner.status == \"active\"\n";
 
-/// `join_fanout_diagnostics(query, model.relation_joins[query], ..., let_expressions={},
+/// The refusals of `join_fanout_proofs(query, model.relation_joins[query], ..., let_expressions={},
 /// relationship_calls=(call,))` of the analyzed `result` query.
 fn fanout_codes(
     ast: &Ast,
@@ -596,7 +597,7 @@ fn fanout_codes(
     query: &TableDefOrQueryDef,
     call: Arc<RelationshipCallInfo>,
 ) -> Vec<String> {
-    codes(&join_fanout_diagnostics(
+    let proofs = join_fanout_proofs(
         ast,
         query,
         &model.relation_joins[query],
@@ -606,7 +607,13 @@ fn fanout_codes(
         &indexmap::IndexMap::new(),
         &model.type_expansions,
         &[call],
-    ))
+        |proofs, _| proofs,
+    );
+    let refusals: Vec<_> = proofs
+        .into_iter()
+        .filter_map(|(_, proof)| proof.err())
+        .collect();
+    codes(&refusals)
 }
 
 /// `_modern_predicate_result(_MODERN_PREDICATE_INPUTS + query)` and its `result` query.
@@ -655,12 +662,12 @@ fn test_predicate_key_proof_rejects_same_bytes_foreign_input_occurrence() {
 fn test_predicate_key_proof_requires_its_own_exact_context_and_expansion() {
     for foreign in ["context", "handwritten_equality"] {
         let (mut ast, result, query) = modern(
-            "relationship Accept(item: Item, owner: Owner):\n    True\nquery result:\n    from items\n    let buyer = owners\n    cross join buyer\n    where Accept(items, buyer) and items.owner_id == buyer.id\n    select:\n        n = count(items.id)\n",
+            "relationship Accept(item: Item, owner: Owner):\n    True\nquery result:\n    from items\n    let buyer = owners\n    cross join buyer\n    where Accept(items, buyer) and (items.owner_id == buyer.id or items.id > 0)\n    select:\n        n = count(items.id)\n",
         );
         assert_eq!(codes(&result.diagnostics), ["PIE-S2381"]);
         let where_ = ast.get(query).where_clause.expect("a WHERE");
         let and = binary(&ast, ast.get(where_).expression);
-        let Expr::ComparisonExpr(equality) = and.right else {
+        let Expr::ComparisonExpr(equality) = binary(&ast, and.right).left else {
             panic!("a comparison")
         };
         let [call] = result.model.relationship_calls.as_slice() else {

@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use indexmap::IndexMap;
 use pietto_plan::_project::project_sql_emission_parameters::{
-    PARAMETER_VALUE_TYPES, PyValue, parameter_valid, parameter_value, value_valid,
+    DecimalValue, PARAMETER_VALUE_TYPES, PyValue, parameter_valid, parameter_value, value_valid,
 };
 use pietto_project_base::_project::project_compiled_schema as schema;
 use pyvalue::json::{DumpsOptions, Key, Value as Json};
@@ -624,9 +624,16 @@ pub fn verify_store(workspace: &Workspace) -> JobResult<BTreeMap<&'static str, i
             ) {
                 return fail("TERMINAL_EPOCH");
             }
+            // Only an outcome with notes, or with rows that depend on the role, has the field.
+            let held = |field: &str| {
+                ["notes", "row_security"].contains(&field)
+                    && matches!(get(&outcome, field), Json::Array(items) if !items.is_empty())
+            };
             if terminal_kind == "OUTCOME"
-                && (sorted_keys(&outcome).is_none_or(|k| k != OUTCOME_FIELDS)
-                    || !eq(&get(&outcome, "route"), &generations[text(&row[1])][3]))
+                && (sorted_keys(&outcome).is_none_or(|mut keys| {
+                    keys.retain(|key| !held(key));
+                    keys != OUTCOME_FIELDS
+                }) || !eq(&get(&outcome, "route"), &generations[text(&row[1])][3]))
             {
                 return fail("TERMINAL_OUTCOME");
             }
@@ -982,6 +989,7 @@ fn py_value(value: &schema::ScalarValue) -> PyValue {
         schema::ScalarValue::Bool(b) => PyValue::Bool(*b),
         schema::ScalarValue::Int(i) => PyValue::Int(pyvalue::PyInt::from(*i)),
         schema::ScalarValue::Float(f) => PyValue::Float(*f),
+        schema::ScalarValue::Decimal(d) => PyValue::Decimal(DecimalValue::Finite(d.clone())),
         schema::ScalarValue::Str(t) => PyValue::Str(pyvalue::PyStr::from(t.as_str())),
     }
 }

@@ -9,14 +9,17 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use pietto_ast::ast_nodes::{Ast, Expr};
+use pietto_emit::_project::project_premises::{Premise, relied_evidence, request_premises};
 use pietto_emit::_project::project_sql_emission::EmissionArtifactBase;
 use pietto_emit::_project::project_sql_emission_ast::{self as sql, Producer, RowColumn, Unit};
 use pietto_emit::_project::project_sql_emission_contract::PremiseScope;
+use pietto_emit::_project::project_sql_emission_enums as enums;
 use pietto_emit::_project::project_sql_emission_joins::JoinOutput;
 use pietto_emit::_project::project_sql_emission_nested::CollectColumn;
+use pietto_emit::_project::project_sql_emission_rendering::declared_access;
 use pietto_emit::_project::project_sql_emission_results::LimitValue;
 use pietto_emit::_project::project_sql_emission_rows::{
-    RowOriginal, RowValue, SQLParameterRead, StageColumn,
+    RowOriginal, RowValue, SQLParameterRead, StageColumn, realization_of,
 };
 use pietto_emit::_project::project_sql_emission_windows::WindowSpecification;
 use pietto_emit::py::{
@@ -36,13 +39,14 @@ use pietto_plan::_project::project_sql_plan_literals::{
 use pietto_plan::_project::project_sql_plan_windows::ProjectSQLWindowPolicy;
 use pietto_project_base::_project::project_compiled_schema::{
     Address, BLOCK_READ_OPERATORS, COLLECT_OPERATOR, Description, FIELDS, Record, Records, Scalar,
-    ScalarValue, SchemaError, Value, declaration_values, row_bindings,
+    ScalarValue, SchemaError, Value, compiled_flag_keys, compiled_grouping_sets,
+    declaration_values, row_bindings,
 };
 use pietto_project_core::_project::module_catalog::ProjectDeclarationOccurrence;
 use pietto_project_core::_project::project_completed_semantics::_scalar_value;
 use pietto_project_core::ports::PyValue;
 
-use super::{RELATIONS, at, items, length, need, nth, raise, verify_description};
+use super::{RELATIONS, at, items, length, need, nth, raise, slot_decimal, verify_description};
 use crate::_project::project_compiled_build::{
     _Export, Body, ColumnRef, Source, join_law, key, literal_column_value, node_identity,
     operation_token, original_key, plan_ref_key, row_original, site_ordinal,
@@ -548,7 +552,7 @@ impl<'a> Check<'a> {
                     "EXPORT_LIST_READ",
                 )?;
                 let target = &group.lateral.target;
-                let blocks: Vec<&Record> = (self.records.values())
+                let blocks: Vec<&Record> = (self.records.values().map(Arc::as_ref))
                     .filter(|r| {
                         r.address.kind == "expression_block_use"
                             && r.address.position == target.r#use.r#ref.position
@@ -746,7 +750,16 @@ impl<'a> Check<'a> {
                         };
                         (
                             role,
-                            operation_token(self.ast, role, original)?,
+                            {
+                                let source = match o.operands.first() {
+                                    Some(first) => {
+                                        let family = self.artifact.request.family.as_str();
+                                        realization_of(self.ast, first, family).tag.clone()
+                                    }
+                                    None => String::new(),
+                                };
+                                operation_token(self.ast, role, original, &source)?
+                            },
                             o.operands.clone(),
                         )
                     }
@@ -907,19 +920,18 @@ impl<'a> Check<'a> {
         Ok(())
     }
 
-    // One named definition supplies exactly one frame. Its repeated uses
-    // each have a site, in policy order, even though the emitted frame reads
-    // the defining use's bound only once.
+    // One written frame supplies every window that takes it, through any
+    // chain of names. Its repeated uses each have a site, in policy order,
+    // even though each emitted frame reads the bound of the first. The
+    // written frame tells them: a short one gets a new end at each use.
     fn shared_frame_sites(&self, policy: &ProjectSQLWindowPolicy, positions: &[usize]) -> bool {
         let Some(named) = &policy.named_use else {
             return false;
         };
         let first = &self.plan.literal_sites[positions[0]];
         let mut uses = self.plan.window_policies.iter().filter(|other| {
-            other.named_use.as_ref().is_some_and(|other| {
-                other.composed.base.target_declaration == named.composed.base.target_declaration
-                    && other.resolved.frame == named.resolved.frame
-            })
+            (other.named_use.as_ref())
+                .is_some_and(|other| other.resolved.frame.authored == named.resolved.frame.authored)
         });
         positions.iter().all(|index| {
             let site = &self.plan.literal_sites[*index];
@@ -968,11 +980,7 @@ impl<'a> Check<'a> {
             .zip(&actual.orders)
         {
             need(
-                slice(child, 1, None)?
-                    == vec![
-                        s(&item.direction),
-                        item.nulls.as_deref().map_or(Value::None, s),
-                    ],
+                slice(child, 1, None)? == vec![s(&item.direction), s(item.nulls.value())],
                 "EXPORT_WINDOW_ORDER",
             )?;
             self.check_read(&nth(child, 0)?, &item.read, producer, r#use, "value")?;
@@ -1114,7 +1122,7 @@ impl<'a> Check<'a> {
                 && length(record.get("equalities")?)? == unit.equalities.len(),
             "EXPORT_JOIN",
         )?;
-        let (law, positions) = join_law(&unit.join)?;
+        let (law, positions) = join_law(self.ast, &unit.join)?;
         need(
             *record.get("law")? == s(law)
                 && *record.get("source_positions")?
@@ -1526,7 +1534,7 @@ impl<'a> Check<'a> {
             let label = if collected {
                 actual.export_name()?
             } else {
-                actual.label().to_owned()
+                actual.port_label().to_owned()
             };
             need(*port.get("label")? == s(&label), "EXPORT_COLUMN_LABEL")?;
             self.check_column(
@@ -1563,8 +1571,9 @@ impl<'a> Check<'a> {
                     .all(|(c, v)| matches!(c, RowColumn::AggregateValue(c) if Arc::ptr_eq(c, v)));
             need(
                 *record.get("mode")? == s(&stage.mode)
+                    && stage.sets == compiled_grouping_sets(self.records, &record.address)?
                     && stage.empty_input
-                        == if stage.mode == "grouped" {
+                        == if stage.mode == "grouped" && !stage.sets.iter().any(Vec::is_empty) {
                             "no_groups"
                         } else {
                             "one_global_row"
@@ -1624,11 +1633,9 @@ impl<'a> Check<'a> {
             need(ordering.len() == expected.len(), "EXPORT_ORDER")?;
             for (described, item) in ordering.iter().zip(&expected) {
                 need(
-                    nth(described, 1)? == s(&item.direction)
-                        && item.nulls.is_none()
-                        && pietto_emit::_project::project_sql_emission_results::compiled_order_key(
-                            described,
-                        )? == item.integer_key,
+                    length(described)? == 3
+                        && nth(described, 1)? == s(&item.direction)
+                        && nth(described, 2)? == s(item.nulls.value()),
                     "EXPORT_ORDER_ITEM",
                 )?;
                 self.check_read(
@@ -1871,9 +1878,10 @@ impl<'a> Check<'a> {
                 let order_by = items(value.get("order_by")?)?.to_vec();
                 need(
                     value.address.kind == "aggregate_value"
-                        && *value.get("function")? == s(&c.function)
+                        && *value.get("function")? == s(c.recorded_function())
                         && arguments.len() == expected
-                        && order_by.len() == c.order_by.len(),
+                        && order_by.len() == c.order_by.len()
+                        && c.flags == compiled_flag_keys(self.records, &value.address)?,
                     "EXPORT_AGGREGATE",
                 )?;
                 if let Some(argument) = &c.argument {
@@ -1894,7 +1902,8 @@ impl<'a> Check<'a> {
                 for (order, address) in c.order_by.iter().zip(&order_by) {
                     let item = at(self.records, address)?;
                     need(
-                        *item.get("direction")? == s(&order.direction),
+                        *item.get("direction")? == s(&order.direction)
+                            && *item.get("nulls")? == s(order.nulls.value()),
                         "EXPORT_AGGREGATE_ORDER",
                     )?;
                     let child = item.get("value")?.clone();
@@ -1980,33 +1989,55 @@ pub fn verify_export<E: ExecArtifactPort>(
     refinement: Option<&E::RefinedQuery>,
     exec: &E,
 ) -> R<()> {
-    use pietto_emit::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery as Q;
     let view = exec
         .inspect(artifact, guarded)
         .map_err(|_| SchemaError::Python("BindingError"))?;
     verify_description(description, exec)?;
-    let records: Records = (description.records())
-        .map(|r| (r.address.clone(), r.clone()))
-        .collect();
+    let records = description.by_address();
+    verify_view_export(
+        description,
+        &records,
+        &view,
+        ast,
+        artifact,
+        guarded,
+        refinement,
+        exec,
+    )
+}
+
+/// `verify_export` of a description that its own check accepted, with its records and with the
+/// view of `artifact` that `exec` inspected.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_view_export<E: ExecArtifactPort>(
+    description: &Description,
+    records: &Records,
+    view: &[String],
+    ast: &Ast,
+    artifact: &EmissionArtifactBase,
+    guarded: Option<&E::GuardedPreparation>,
+    refinement: Option<&E::RefinedQuery>,
+    exec: &E,
+) -> R<()> {
+    use pietto_emit::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery as Q;
     let original = &artifact.request;
     let plan = original
         .plan()
         .map_err(|_| SchemaError::Python("ValueError"))?;
     let mut grouped: HashMap<&'static str, Vec<&Record>> = HashMap::new();
     for (kind, _) in FIELDS.iter() {
-        grouped.insert(
-            kind,
-            records
-                .values()
-                .filter(|r| r.address.kind == *kind)
-                .collect(),
-        );
+        grouped.insert(kind, Vec::new());
+    }
+    for record in records.values() {
+        if let Some(group) = grouped.get_mut(record.address.kind.as_str()) {
+            group.push(record);
+        }
     }
     let mut check = Check {
         ast,
         artifact,
         plan: plan.clone(),
-        records: &records,
+        records,
         grouped,
         expected_declarations: HashMap::new(),
         source_map: HashMap::new(),
@@ -2044,7 +2075,7 @@ pub fn verify_export<E: ExecArtifactPort>(
         let fields = items(record.get("fields")?)?.to_vec();
         need(fields.len() == source.fields.len(), "EXPORT_FIELDS")?;
         for (address, actual) in fields.iter().zip(&source.fields) {
-            let described = at(&records, address)?;
+            let described = at(records, address)?;
             let representation = String::from_utf8(actual.representation.clone())
                 .map_err(|_| SchemaError::Python("UnicodeDecodeError"))?;
             let meaning = if actual.scalar_meaning.is_some() {
@@ -2060,7 +2091,7 @@ pub fn verify_export<E: ExecArtifactPort>(
                         s(&actual.name),
                         s(&actual.column),
                         Value::Tuple(vec![
-                            s(&actual.field.evidence.resolved_type.name),
+                            s(enums::recorded_field(&actual.field.evidence.resolved_type)),
                             s(actual.field.effective_nullability.value()),
                         ]),
                         s(&representation),
@@ -2093,8 +2124,8 @@ pub fn verify_export<E: ExecArtifactPort>(
                     scope.tuple().is_some_and(|t| t.len() == 2),
                     "EXPORT_PREMISE_SCOPE",
                 )?;
-                let described_owner = at(&records, &nth(scope, 0)?)?;
-                let described_context = at(&records, &nth(scope, 1)?)?;
+                let described_owner = at(records, &nth(scope, 0)?)?;
+                let described_context = at(records, &nth(scope, 1)?)?;
                 need(
                     described_owner.values == owner_values(owner),
                     "EXPORT_PREMISE_OWNER",
@@ -2121,7 +2152,7 @@ pub fn verify_export<E: ExecArtifactPort>(
                 let fields = items(described_context.get("fields")?)?.to_vec();
                 need(fields.len() == expected.len(), "EXPORT_CONTEXT_FIELDS")?;
                 for (address, field) in fields.iter().zip(&expected) {
-                    let described = at(&records, address)?;
+                    let described = at(records, address)?;
                     let source = (original.sources)
                         .get(py_index(
                             original.sources.len(),
@@ -2138,7 +2169,7 @@ pub fn verify_export<E: ExecArtifactPort>(
             }
             PremiseScope::Source(owner) => {
                 need(
-                    at(&records, scope)?.values == owner_values(owner),
+                    at(records, scope)?.values == owner_values(owner),
                     "EXPORT_PREMISE_OWNER",
                 )?;
             }
@@ -2152,6 +2183,9 @@ pub fn verify_export<E: ExecArtifactPort>(
     for (record, source) in sources.iter().zip(&original.sources) {
         check.check_declaration(record.get("declaration")?, &source.owner)?;
     }
+    let premises = request_premises(original).and_then(Result::ok);
+    need(premises.is_some(), "EXPORT_RELIANCE_INVENTORY")?;
+    let premises = premises.unwrap_or_default();
     let mut original_keys = Vec::new();
     let mut key_seen = HashSet::new();
     for source in &original.sources {
@@ -2172,6 +2206,11 @@ pub fn verify_export<E: ExecArtifactPort>(
                 }
             }
         }
+        for support in relied_evidence(&plan, &premises, &source.owner) {
+            if key_seen.insert(key(&support)) {
+                original_keys.push((source.clone(), support));
+            }
+        }
     }
     let uniques = check.group("source_unique").to_vec();
     need(
@@ -2186,7 +2225,7 @@ pub fn verify_export<E: ExecArtifactPort>(
             && {
                 let mut ordinals = Vec::new();
                 for a in items(record.get("fields")?)?.iter() {
-                    ordinals.push(at(&records, a)?.get("ordinal")?.clone());
+                    ordinals.push(at(records, a)?.get("ordinal")?.clone());
                 }
                 ordinals
                     == (support.determinants.iter())
@@ -2202,6 +2241,64 @@ pub fn verify_export<E: ExecArtifactPort>(
                     s(support.enforcement.value()),
                 ];
         need(ok, "EXPORT_SOURCE_KEY")?;
+    }
+    let mut relied = Vec::new();
+    for (source, facts) in plan.sources.iter().zip(premises) {
+        relied.extend(facts.into_iter().map(|fact| (source.clone(), fact)));
+    }
+    let reliances = check.group("reliance").to_vec();
+    need(reliances.len() == relied.len(), "EXPORT_RELIANCE_INVENTORY")?;
+    for (record, (source, fact)) in reliances.iter().zip(&relied) {
+        let owner = at(records, record.get("source")?)?;
+        check.check_declaration(owner.get("declaration")?, &source.source.owner())?;
+        let subject = at(records, record.get("subject")?)?;
+        let ok = *record.get("roles")?
+            == Value::Tuple(fact.roles.iter().map(|role| s(role.value())).collect())
+            && match &fact.subject {
+                Premise::NonNull(port) | Premise::Collation(port) => {
+                    let kind = match &fact.subject {
+                        Premise::Collation(_) => "collation",
+                        _ => "non_null",
+                    };
+                    *record.get("kind")? == s(kind)
+                        && subject.address.kind == "field"
+                        && *subject.get("ordinal")? == Value::Int(port.identity.field_position)
+                }
+                Premise::Unique(item) => {
+                    let position = (original_keys.iter())
+                        .find(|(_, support)| support.declaration.unique == *item)
+                        .map(|(_, support)| support.identity.declaration.shape_item_position);
+                    *record.get("kind")? == s("unique")
+                        && subject.address.kind == "source_unique"
+                        && position.is_some_and(|at| subject.get("position") == Ok(&Value::Int(at)))
+                }
+            };
+        need(ok, "EXPORT_RELIANCE")?;
+    }
+    let declared = declared_access(original);
+    let access = check.group("access").to_vec();
+    need(access.len() == declared.len(), "EXPORT_ACCESS")?;
+    for (record, fact) in access.iter().zip(declared) {
+        let same = |of: &Value, source: usize, fields: &Value, positions: Vec<i64>| -> R<bool> {
+            let mut ordinals = Vec::new();
+            for field in items(fields)?.iter() {
+                ordinals.push(at(records, field)?.get("ordinal")?.clone());
+            }
+            let source = check.source_map.get(&key(&original.sources[source]));
+            let positions: Vec<_> = positions.into_iter().map(Value::Int).collect();
+            Ok(of.address() == source && ordinals == positions)
+        };
+        let (parent, matches) = (record.get("parent")?, record.get("matches")?);
+        let ok = same(
+            record.get("source")?,
+            fact.source,
+            record.get("fields")?,
+            fact.fields,
+        )? && match fact.parent {
+            Some((source, fields)) => same(parent, source, matches, fields)?,
+            None => parent.is_none(),
+        };
+        need(ok, "EXPORT_ACCESS")?;
     }
     let all_literals: Vec<&Record> = (check.group("literal").iter())
         .chain(check.group("null_literal"))
@@ -2256,7 +2353,7 @@ pub fn verify_export<E: ExecArtifactPort>(
         }
         need(literals.len() == 1, "EXPORT_SITE_LITERAL")?;
         let literal = literals[0];
-        let value = PyValue::from(&ast.get(p.literal).value);
+        let value = PyValue::from(&p.value(ast));
         let ok = (literal.address.kind == "null_literal" && matches!(value, PyValue::None))
             || (literal.address.kind == "literal"
                 && scalar_value_same(literal.get("value")?, &value)?);
@@ -2269,14 +2366,15 @@ pub fn verify_export<E: ExecArtifactPort>(
             .filter(|(_, site)| Arc::ptr_eq(site, &slot.site))
             .map(|(i, _)| i)
             .collect();
+        let literal = at(records, record.get("literal")?)?;
         need(
             positions.len() == 1
                 && *record.get("site")? == addr("site", positions[0])
-                && *record.get("tag")? == s(slot.tag.value()),
+                && *record.get("tag")? == s(slot.tag.value())
+                && slot.decimal == slot_decimal(at(records, record.get("site")?)?, literal)?,
             "EXPORT_SLOT",
         )?;
-        let literal = at(&records, record.get("literal")?)?;
-        let value = PyValue::from(&ast.get(slot.site.position.literal).value);
+        let value = PyValue::from(&slot.site.position.value(ast));
         need(
             same_scalar(literal.get("value")?, &value)?,
             "EXPORT_LITERAL",
@@ -2417,9 +2515,9 @@ pub fn verify_export<E: ExecArtifactPort>(
         check.inline_seen == check.inline_units && check.capture_seen == captures,
         "EXPORT_INLINE_INVENTORY",
     )?;
-    let entry = at(&records, &Value::Address(description.query.clone()))?;
+    let entry = at(records, &Value::Address(description.query.clone()))?;
     check_requests(&mut check, entry, &units)?;
-    let policy = at(&records, &addr("policy", 0))?;
+    let policy = at(records, &addr("policy", 0))?;
     need(
         *policy.get("guarded")? == Value::Bool(guarded.is_some()),
         "EXPORT_GUARD_POLICY",
@@ -2433,7 +2531,7 @@ pub fn verify_export<E: ExecArtifactPort>(
         need(root, "EXPORT_REFINEMENT_ROOT")?;
         let addresses = items(policy.get("sources")?)?;
         for (address, (source, values)) in addresses.iter().zip(&refined.sources) {
-            let record = at(&records, address)?;
+            let record = at(records, address)?;
             let source =
                 (check.source_map.get(&key(source))).ok_or(SchemaError::Python("KeyError"))?;
             let mut expected = vec![Value::Address(source.clone())];
@@ -2448,8 +2546,8 @@ pub fn verify_export<E: ExecArtifactPort>(
         )?;
     }
     let values = std::mem::take(&mut check.predicate_values);
-    verify_any_export(&records, ast, &plan, Some(&values))?;
-    verify_predicate_export(&records, ast, &plan, &values)?;
+    verify_any_export(records, ast, &plan, Some(&values))?;
+    verify_predicate_export(records, ast, &plan, &values)?;
     verify_requirement_export(&mut check, artifact)?;
     check.check_declaration(
         entry.get("declaration")?,
@@ -2580,6 +2678,7 @@ fn check_requests(check: &mut Check<'_>, entry: &Record, units: &[Body]) -> R<()
 fn kind_records<'r>(records: &'r Records, kind: &str) -> Vec<&'r Record> {
     records
         .values()
+        .map(Arc::as_ref)
         .filter(|r| r.address.kind == kind)
         .collect()
 }
@@ -2725,8 +2824,12 @@ pub fn verify_predicate_export(
                 let ok = parent.parent.is_none()
                     && Arc::ptr_eq(&parent.owner, &predicate.owner)
                     && parent.context == predicate.context
-                    && (parent.calls.iter().zip(&parent.argument_bindings))
-                        .any(|(c, b)| Arc::ptr_eq(c, call) && std::ptr::eq(b, bindings_here));
+                    && parent.calls.len() == parent.argument_bindings.len()
+                    && (parent.calls.iter().zip(&parent.argument_bindings)).any(|(c, b)| {
+                        Arc::ptr_eq(c, call)
+                            && b.len() == bindings_here.len()
+                            && b.iter().zip(bindings_here).all(|(a, b)| same(a, b))
+                    });
                 need(ok, "EXPORT_PREDICATE_PARENT")?;
             }
             need(expected < actual.len(), "EXPORT_PREDICATE_INVENTORY")?;
@@ -3003,7 +3106,7 @@ fn verify_requirement_export(check: &mut Check<'_>, artifact: &EmissionArtifactB
                 _ => {
                     let value_type = expression.value_type();
                     (
-                        s(&value_type.resolved_type.name),
+                        s(enums::recorded(&value_type.resolved_type)),
                         s(value_type.nullability.value()),
                     )
                 }

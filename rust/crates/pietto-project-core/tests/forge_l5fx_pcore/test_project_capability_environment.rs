@@ -38,6 +38,7 @@ pub(crate) fn config(
         compilation_mode,
         root_package: root_package.cloned(),
         capability_environment: capability_environment.cloned(),
+        contracts: Default::default(),
     };
     config.__post_init__().map(|()| config)
 }

@@ -32,6 +32,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import Counter
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
@@ -553,7 +554,15 @@ def c15(ctx: Context, sub: str) -> dict:
         spec = cases.B2_FORMS[form]
         query = ctx.query(spec["project"], cases.body(spec))
     if sub == "bundle":
-        return {"raised": _refusal(lambda: x.export_bundle(query))}
+        bundle = x.export_bundle(query)
+        loaded = x.load_bundle(
+            bundle.payload,
+            expected_pin=bundle.pin,
+            accepted_producer=bundle.producer,
+            accepted_compatibility=bundle.compatibility,
+        )
+        again = x.export_bundle(loaded) == bundle
+        return {"bundle": [loaded.origin, loaded.emission is None, again]}
     absent, sink = ctx.work / "absent", ctx.work / "sink"
     workspace = x.WorkspaceRef(str(absent), "ws-" + "0" * 32)
     common = {
@@ -1027,48 +1036,61 @@ def _identity() -> dict[str, Any]:
 def decimal_cases(expected: dict) -> None:
     """v11. Keep the historical oracle intact and replace only the named facts."""
     complete = importlib.import_module(ORACLE).complete
-    # TT.cost, in cents: the extremes cancel, NULL is ignored, 12+13-1+12+0=36.
+    # TT.cost, in cents: the extremes cancel, NULL is ignored, 12+13-1+12+0=36. Its 12
+    # digits give a total of 12 + 19 (v19).
     expected["cells"]["C23"]["sum decimal forward"] = complete(
-        {"$bag": [[["Decimal", "0.36"]]]}, [["total", "decimal128(38, 2)", True]], 1
+        {"$bag": [[["Decimal", "0.36"]]]}, [["total", "decimal128(31, 2)", False]], 1
     )
     joins = expected["cells"]["C26"]
     # Only visits.n=1 matches a stay (1.00). The two NULLs do not match.
     joins["decimal key forward"] = complete(
         {"$bag": [[["Int", "1"]]]}, [["a", "int64", False]], 1
     )
-    for sub in (
-        "right join forward",
-        "right join parameter forward",
-        "right join nul forward",
-    ):
-        blocker = joins[sub]["blockers"][0]
-        blocker[-1] = blocker[-1].replace(
-            "Decimal join keys,", "Decimal join keys of different precision or scale,"
-        )
 
 
 def current_cases(expected: dict) -> None:
-    """Apply the current integer, RIGHT JOIN, field and stage rules."""
+    """Apply the current integer, RIGHT JOIN, field, stage and capture rules."""
+    # v21 updates U2 without mutating the historical oracle's shared identity.
+    identity = expected["identity"]
+    expected["identity"] = {
+        **identity,
+        "pyarrow": {**identity["pyarrow"], "version": "27.0.0"},
+    }
     decimal_cases(expected)
+    read_fields(expected)
     cells = expected["cells"]
     blocker = cells["C23"]["field beyond 38 digits forward"]["blockers"][0]
     blocker[-1] = blocker[-1].replace(
-        "Date and Timestamp fields", "Date, Timestamp, UUID, Bytes and Json fields"
+        "Date and Timestamp fields",
+        "Date, Timestamp, Instant, UUID, Bytes and Json fields",
     )
-    # The refusal of a literal with too many places stands at the literal's side.
-    cells["C23"]["wide decimal forward"]["blockers"][0][3]["column"] = 11
     # TA.a is nullable with symmetric bounds of ±2**62.
     rows = [
         [["Int", str(identifier)], None if a is None else ["Int", str(-a)]]
         for identifier, a, *_ in cases.T2_TABLES["TA"][1]
     ]
     oracle = importlib.import_module(ORACLE)
+    # An aggregate stands inside arithmetic.
+    notes = Counter(note for _id, _amount, note, *_ in cases.TB)
+    cells["C22"]["A1"] = oracle.complete(
+        {"$bag": [cases.encode_row((note, n, n + 1)) for note, n in notes.items()]},
+        [["note", "string", True], ["n", "int64", False], ["more", "int64", False]],
+        1,
+    )
     # A3's nested integer expression compiles. Its frozen input TB has
     # NULLs in amount, ok and price, all required by project P0.
     cells["C22"]["A3"] = {"raised": oracle.rejected("PIE-R1002", "source_null_found")}
-    # A4 and B1 read header parameters beside it. They compile too, and their
-    # frozen calls bind no value.
-    for sub in ("A4", "B1"):
+    # These limits cut an order in which rows can tie: PIE-S2389 of the check,
+    # so no emission blocker.
+    for sub in (
+        "tie boundary forward",
+        "tie boundary reversed",
+        "no order limit forward",
+    ):
+        cells["C19"][sub] = {"compile": "BLOCKED", "blockers": []}
+    # A2, A4 and B1 read header parameters beside a nested expression. They
+    # compile, and their frozen calls bind no value.
+    for sub in ("A2", "A4", "B1"):
         cells["C22"][sub] = {
             "raised": oracle.rejected("PIE-R1006", "parameter_names_mismatch")
         }
@@ -1113,23 +1135,16 @@ def current_cases(expected: dict) -> None:
         cases.C26["right join forward"], right["O"], 1, len(joined)
     )
     cells["C26"]["right join forward"] = right
-    for sub in ("right join parameter forward", "right join nul forward"):
-        blocker = cells["C26"][sub]["blockers"][0]
-        blocker[-1] = (
-            blocker[-1]
-            .replace(
-                "by inner or left joins on",
-                "by cross joins or by inner, left, right or full joins on",
-            )
-            .replace(
-                "right, full and cross joins, other on conditions, Decimal join keys of "
-                "different precision or scale, windows, qualify, distinct, set operations, "
-                "relation lets and derived sources are not available on DuckDB",
-                "asof joins take a backward time test and optional equality keys, "
-                "of matching Decimal precision and scale. Try simple "
-                "projections in each block of a window, set operation or derived relation",
-            )
-        )
+    # `customers.id == m` with m = 5 leaves only customer 5's matches.
+    joined = [
+        cases.encode_row(row)
+        for row in ((1, "a"), (5, "a"), (None, "p"), (None, "x"), (None, "c"))
+    ]
+    cells["C26"]["right join parameter forward"] = right | {
+        "rows": {"$bag": [*joined, cases.encode_row((None, "a"))]}
+    }
+    # The JOIN takes any test: only the NUL refuses it.
+    del cells["C26"]["right join nul forward"]["blockers"][0]
     # Statements in stages compute these forms. TT's rows 2 and 7 are on or
     # after 2024-01-01 with big above 0.5.
     cells["C22"]["T1"] = oracle.complete(
@@ -1159,6 +1174,20 @@ def current_cases(expected: dict) -> None:
             ["more", "int64", True],
         ],
     }
+    # JO.amount matches JC.id at 5 (twice), 10 and 15, and only customer 5 has
+    # a rate above 0.
+    cells["C22"]["T3"] = oracle.complete(
+        {
+            "$bag": [
+                cases.encode_row((i, "a", i + amount + 1))
+                for i, amount, *_ in cases.T2_TABLES["JO"][1]
+                if amount == 5
+            ]
+        },
+        # The JOIN proves `orders.amount`, and with it the sum.
+        [["id", "int64", False], ["name", "string", False], ["more", "int64", False]],
+        1,
+    )
     # No sum x + y of TA is infinite: inf - inf never arises.
     cells["C24"]["inf minus inf forward"] = oracle.complete(
         {
@@ -1182,16 +1211,58 @@ def current_cases(expected: dict) -> None:
         "rows": [],
         "schema": [["id", "int64", False], ["t", "double", True]],
     }
-    for group, subs in (
-        ("C22", ("A1", "A2", "T3")),
-        ("C24", ("mixed forward",)),
-    ):
-        for sub in subs:
-            blocker = cells[group][sub]["blockers"][0]
-            blocker[-1] = blocker[-1].replace(
-                "other computed values are not available on DuckDB",
-                "for a scalar projection use a supported call such as year(day) or len(note)",
-            )
+    # An Int beside a Decimal literal is an exact Decimal.
+    cells["C24"]["mixed forward"] = oracle.complete(
+        {
+            "$bag": [
+                cases.encode_row((i, None if a is None else a + Decimal("1.5")))
+                for i, a, *_ in cases.T2_TABLES["TA"][1]
+            ]
+        },
+        [["id", "int64", False], ["t", "decimal128(21, 1)", True]],
+        1,
+    )
+    # The route fills DuckDB's buffer before the first batch and keeps the
+    # engine's class.
+    for sub in ("overflow later forward", "overflow after batches forward"):
+        cells["C24"][sub] = cells["C24"]["overflow + forward"] | {
+            "schema": cells["C24"][sub]["later"]["schema"]
+        }
+
+
+def read_fields(expected: dict) -> None:
+    """The capture holds and checks only what a statement reads, without a
+    limit of rows, and the attempt checks the keys that it relies on. P0's filter
+    reads id, amount and price; C27's JOIN neither orders.note nor
+    customers.rate."""
+    oracle = importlib.import_module(ORACLE)
+    cells = expected["cells"]
+    cells["C02b"][""]["seen"][6] = None  # the input without `ok`
+    admitted = {"raised": None, "calls": [], "modules": []}
+    unread = [sub for sub in cells["C06"] if sub.startswith("note:")]
+    cells["C06"].update({sub: admitted for sub in unread})
+    admitted = {**admitted, "end": "NOT_STARTED"}
+    cells["C05"].update({sub: admitted for sub in ("b", "d", "g")})
+    for sub in ("rows:one input beyond", "bytes:over all inputs"):
+        cells["C27"][sub] = admitted
+    # `total` relies on the key of customers, and a repeated one ends the attempt.
+    cells["C26"]["key repeated forward"] = {
+        "raised": oracle.failed(
+            "PIE-R2007", "source_key_duplicate", "source", "ExecutionError"
+        ),
+        "O": oracle.outcome("FAILED", "NOT_STARTED"),
+        "rows": [],
+        "schema": cells["C26"]["grouped forward"]["schema"],
+    }
+    # count() counts the joined rows themselves and relies on no key.
+    for name in ("key zeros", "self join key repeated", "key shared input"):
+        spec = cases.C26[f"{name} forward"]
+        rows, _overflowed = oracle._evaluated(
+            spec, oracle._joined_rows(spec, "forward")
+        )
+        done = oracle._t2_completed(spec, rows)
+        done["O"] = oracle._joined_outcome(spec, done["O"], done["O"][7], len(rows))
+        cells["C26"][f"{name} forward"] = done
 
 
 def write_expected(path: str) -> None:

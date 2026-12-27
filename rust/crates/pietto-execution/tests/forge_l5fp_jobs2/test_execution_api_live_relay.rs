@@ -102,7 +102,10 @@ pub(super) fn temporal_example(kind: &str, name: &str, extra: &str) -> Value {
 #[test]
 fn test_relay_runs_a_now_read_as_one_statement() {
     let snap = |item: &str| {
-        format!("table snap:\n    from items\n    select:\n        id\n        {item}\n")
+        format!(
+            "start: Timestamp = \"2024-01-01 00:00:00\"\n\
+             table snap:\n    from items\n    select:\n        id\n        {item}\n"
+        )
     };
     let r1001 = ("PIE-R1001", "sink_root_missing");
     let cases = [
@@ -111,7 +114,14 @@ fn test_relay_runs_a_now_read_as_one_statement() {
         (
             "computed",
             false,
-            "c = coalesce(now(), now())",
+            "c = coalesce(now(), start)",
+            r1001,
+            "PIE-R1009",
+        ),
+        (
+            "constant",
+            false,
+            "c = start",
             ("PIE-R1004", "parameter_output_not_admitted"),
             "PIE-R1004",
         ),
@@ -180,7 +190,30 @@ fn test_relay_runs_a_now_read_as_one_statement() {
 /// `relay_live(..., route=route, access=access, premise=premise, sink=...)`'s
 /// `RequestRejected` (a `Raised` fails the test).
 #[allow(clippy::too_many_arguments)]
-fn relay(
+pub(super) fn relay(
+    workspace: &Value,
+    query: &Value,
+    route: &str,
+    access: &Value,
+    premise: &Value,
+    sink: [&Value; 7],
+    limits: &Value,
+) -> Result<Arc<pietto_execution::execution::_relay::RelayReply>, super::RequestRejected> {
+    relay_as(
+        &op(),
+        workspace,
+        query,
+        route,
+        access,
+        premise,
+        sink,
+        limits,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn relay_as(
+    operation: &Value,
     workspace: &Value,
     query: &Value,
     route: &str,
@@ -193,7 +226,7 @@ fn relay(
     relay_live(
         workspace,
         query,
-        &op(),
+        operation,
         &s(route),
         access,
         premise,
@@ -219,8 +252,19 @@ fn relay(
 /// A fresh public workspace (`DEFAULT_BUDGET`) and reference sink (`namespace="relay"`,
 /// `epoch=1`, `retention_seconds=60`) under one scratch dir, or None where the host's storage
 /// is not qualified.
-fn workspace_and_sink(
+pub(super) fn workspace_and_sink(
     tag: &str,
+) -> Option<(
+    Value,
+    Arc<pietto_execution::execution::_reference_sink::ReferenceSinkDescriptor>,
+)> {
+    workspace_and_sink_of(tag, DEFAULT_BUDGET)
+}
+
+/// `workspace_and_sink` with a sink of `budget` bytes.
+fn workspace_and_sink_of(
+    tag: &str,
+    budget: i64,
 ) -> Option<(
     Value,
     Arc<pietto_execution::execution::_reference_sink::ReferenceSinkDescriptor>,
@@ -239,7 +283,7 @@ fn workspace_and_sink(
         &s("relay"),
         &int(1),
         &int(60),
-        &int(DEFAULT_BUDGET),
+        &int(budget),
         &Value::Float(5.0),
     )
     .expect("create_reference_sink");
@@ -247,7 +291,7 @@ fn workspace_and_sink(
 }
 
 /// The descriptor's seven sink arguments, in `relay_live`'s order.
-fn sink_arguments(
+pub(super) fn sink_arguments(
     sink: &pietto_execution::execution::_reference_sink::ReferenceSinkDescriptor,
 ) -> [Value; 7] {
     [
@@ -262,7 +306,7 @@ fn sink_arguments(
 }
 
 /// `_access()` over a database of its own (the forge seam controls or forbids owners by it).
-fn access_to(database: &str) -> Value {
+pub(super) fn access_to(database: &str) -> Value {
     Value::Object(Instance::PostgresAccess(Arc::new(PostgresAccess {
         host: s("127.0.0.1"),
         port: int(9),
@@ -394,6 +438,7 @@ fn test_live_relay_captures_and_delivers_real_checked_arrow_rows() {
         ),
         (Some("COMPLETED"), Some("RELEASED"), true)
     );
+    assert_eq!(reply.failure, None);
     let opened = open_sink(&sink.root, &sink.identity, Number::Float(5.0)).expect("open_sink");
     let rows: Vec<i64> = {
         let connection = opened.r#use().expect("use");
@@ -418,7 +463,7 @@ fn test_pending_relay_keeps_its_runtime_until_explicit_cleanup() {
         return;
     };
     let database = format!("l5fp_jobs2_relay_pending_{}", std::process::id());
-    control(&database, &[&[(2, "two")]]);
+    control(&database, &[&[(2, "two"), (3, "three"), (4, "four")]]);
     let path = format!("{}/sink.sqlite", sink.root);
     let held = pietto_drivers::in_process::admit(std::path::Path::new(&path)).expect("admit");
     let lock = rusqlite::Connection::open(&path).expect("connect");
@@ -436,7 +481,7 @@ fn test_pending_relay_keeps_its_runtime_until_explicit_cleanup() {
         &access_to(&database),
         &premise(),
         [a, b, c, d, e, f, g],
-        &limits_of(1),
+        &limits_of(3),
     );
     lock.execute_batch("ROLLBACK").expect("ROLLBACK");
     drop(lock);
@@ -444,8 +489,57 @@ fn test_pending_relay_keeps_its_runtime_until_explicit_cleanup() {
     let reply = reply.expect("relay_live");
     let cleanup = reply.cleanup.clone().expect("a pending cleanup");
     assert!(reply.terminal.is_none() && !cleanup.closed());
+    // It waits for the sink, and says for what.
+    let failure = reply.failure.clone().expect("a failure");
+    assert_eq!(
+        (failure.code.as_str(), failure.detail.as_deref()),
+        ("PIE-R1002", Some("sink_in_use_conflict"))
+    );
     cleanup.close().expect("cleanup.close");
     assert!(cleanup.closed());
+}
+
+/// A relay into a sink without room for a row ends with that, and says so again from the workspace.
+#[test]
+fn a_relay_into_a_full_sink_says_so() {
+    use pietto_jobs::_project::project_job_workspace::{CONTROL_RESERVE, MIN_BUDGET};
+    let query = example("table", "active_items", "");
+    let Some((workspace, sink)) = workspace_and_sink_of("relay-full", MIN_BUDGET) else {
+        return;
+    };
+    let path = format!("{}/sink.sqlite", sink.root);
+    let held = pietto_drivers::in_process::admit(std::path::Path::new(&path)).expect("admit");
+    let other = rusqlite::Connection::open(&path).expect("connect");
+    let filler = "x".repeat(usize::try_from(MIN_BUDGET - CONTROL_RESERVE).expect("size"));
+    let insert = "INSERT INTO effect VALUES ('filler', '', 0, '', ?, '', 'filler', 1, 0)";
+    other.execute(insert, [filler]).expect("filler");
+    drop((other, held));
+    let database = format!("l5fp_jobs2_relay_full_{}", std::process::id());
+    control(&database, &[&[(1, "one")]]);
+    let (operation, arguments) = (op(), sink_arguments(&sink));
+    let call = || {
+        relay_as(
+            &operation,
+            &workspace,
+            &query,
+            "postgres_rows",
+            &access_to(&database),
+            &premise(),
+            arguments.each_ref(),
+            &limits_of(1),
+        )
+        .expect("relay_live")
+    };
+    for terminal in ["FAILED", "REPLY_LOST_OR_PARTIAL"] {
+        let reply = call();
+        assert_eq!(reply.terminal.as_deref(), Some(terminal));
+        assert!(reply.cleanup.is_none());
+        let failure = reply.failure.as_ref().expect("a failure");
+        assert_eq!(
+            (failure.code.as_str(), failure.detail.as_deref()),
+            ("PIE-R1002", Some("sink_budget_limit_exceeded"))
+        );
+    }
 }
 
 /// tests/test_execution_api_live_relay.py::test_live_relay_pairs_each_public_route_with_its_private_profile_before_source
@@ -475,7 +569,7 @@ fn test_live_relay_pairs_each_public_route_with_its_private_profile_before_sourc
     let mysql_premise = Value::Object(Instance::MySQLDeploymentPremise(Arc::new(
         MySQLDeploymentPremise {
             schemas: Value::Tuple(vec![s("phase66")]),
-            verify_keys: pietto_execution::py::Value::Bool(false),
+            verify: pietto_execution::py::Value::Str("trust".into()),
         },
     )));
     let database = format!("l5fp_jobs2_relay_pairs_{}", std::process::id());
@@ -545,4 +639,34 @@ fn test_live_relay_pairs_each_public_route_with_its_private_profile_before_sourc
         0,
         "sink refusal opened a source owner"
     );
+}
+
+/// A relay that fails says in its reply what `execute()` raises for the same cause, and the same
+/// call says it again from the workspace.
+#[test]
+fn a_failed_relay_says_what_execute_raises() {
+    use super::test_execution_api_save::{raised_by_execute, unreachable_access};
+    let query = example("table", "active_items", "");
+    let Some((workspace, sink)) = workspace_and_sink("relay-reason") else {
+        return;
+    };
+    let access = unreachable_access();
+    let expected = raised_by_execute(&query, &access);
+    let arguments = sink_arguments(&sink);
+    let operation = op();
+    for terminal in ["FAILED", "REPLY_LOST_OR_PARTIAL"] {
+        let reply = relay_as(
+            &operation,
+            &workspace,
+            &query,
+            "postgres_rows",
+            &access,
+            &premise(),
+            arguments.each_ref(),
+            &limits_of(1),
+        )
+        .expect("relay_live");
+        assert_eq!(reply.terminal.as_deref(), Some(terminal));
+        assert_eq!(reply.failure.as_ref(), Some(&expected));
+    }
 }

@@ -90,7 +90,7 @@ at that isolated environment even when a local editor environment exists.
 The Python tests cover compiled query replay, the conformance register
 and CI sample, synthetic PostgreSQL and MySQL receipts, scalar SQL, grouping,
 examples, capability claims, links, release notes, dependency inventories,
-static rules and native packaging. Add focused
+static rules, the time zone list and native packaging. Add focused
 coverage for the affected rows above, including real database checks where
 needed. Record what was exercised, any unaffected surfaces and the reason,
 and remaining limits in the review. Avoid duplicating the full validation
@@ -174,7 +174,7 @@ back. Review each feature and its supporting evidence by hand. Neither
 the link check nor the publication script verifies that mapping.
 
 After publication, use the
-[0.2.7 record](releases/0.2.7.md) as a template for the exact commit, tree,
+[0.2.8 record](releases/0.2.8.md) as a template for the exact commit, tree,
 tag, validation counts and skips, interpreter, times, workflow links,
 artifact digests, rebuilds, channel readback and dispositions of failures.
 Keep credentials and raw process logs out of public records.
@@ -485,6 +485,24 @@ must agree. Check the exact manifest pins, both resolutions, upstream
 notices and the [support matrix](spec/support-matrix-v1.md) before merging.
 A dependency proposal grants no permission to change a target version.
 
+## Speed gate
+
+[The speed gate](../tools/speed-gate/README.md) compiles its programs with two
+wheels, for the four targets, as files and as projects, runs the pairs whose
+SQL differs, and shows both plans of each program that became more than 1.1
+times slower. Run it for a change that touches emitted SQL, on the wheel of the
+change and the wheel of the commit that it stands on:
+
+```bash
+uv sync --locked --no-install-project --group engine-oracle --extra execute-duckdb
+.venv/bin/python tools/speed-gate/gate.py OLD.whl NEW.whl --out /tmp/speed
+```
+
+It needs Docker with the pinned server images, no credential and no network; on
+one computer it takes about ten minutes for each engine at most, and `--runner`
+takes it to other machines. A slower program is a finding for the change, not a
+gate of Gate 2 or of CI, and its times are development evidence only.
+
 ## Native validation
 
 From the `0.2.4` switch, Pietto is the Rust workspace `rust/` under the glue
@@ -545,6 +563,22 @@ that both build entries ship; `--check` compares both and writes nothing, and
 `tests/test_parser_vocabulary_export.py` checks that the installed package's
 copy equals the tree's.
 
+`scripts/gen_time_zones.py` writes the time zone names that Pietto knows and
+their IANA version,
+`rust/crates/pietto-semantic/src/generated/time_zones.rs`, from the `tzdata`
+distribution that the `dev` dependency group pins. It refuses a release in
+which a zone changes its offset twice within 48 hours, because `instant`
+reads a zone's offset one day before and one day after a time.
+`tests/test_repo_time_zones.py` runs its `--check`, which compares and writes
+nothing, in `make precommit` and in each Python leg of `ci.yml`. A change
+of the pin, also one that Dependabot proposes, runs the generator again, and
+its release notes name the new version. So does a change of a database image's or
+DuckDB's pin run `tools/time_zones/campaign.py`: it converts in each listed zone on one
+target through `execute()`, around each change of offset from 1800 to 2100, and compares with
+Python. A rule that differs from 1970 on fails it. On a server it holds that engine's
+slot, as `engine-slot mysql -- uv run python tools/time_zones/campaign.py mysql` does. The sentences
+on the servers' rules in [Time zones](language.md#time-zone-sql) state what it found.
+
 Three generators wrote Rust tables from Python sources that the switch to the
 native implementation removed: `scripts/gen_capability_tables.py` and
 `scripts/gen_portable_records.py`, from L2,
@@ -559,9 +593,10 @@ other Rust (PL.144 (9)).
 
 One more tool lands with L3: `scripts/vendor_duckdb.py` rebuilds
 `rust/vendor/duckdb`, the crates.io `duckdb` crate plus
-`rust/vendor/patches/duckdb-<version>-pending.patch`. With `--check` it
-compares and writes nothing; Gate 2 and natural CI's `Native / Rust lint`
-run it before the crate graph.
+`rust/vendor/patches/duckdb-<version>-pending.patch`, which adds DuckDB's
+pending result and a scan whose strings stay in the captured batch. With
+`--check` it compares and writes nothing; Gate 2 and natural CI's
+`Native / Rust lint` run it before the crate graph.
 
 The validation on the wheel runs in every Gate 2, and so does the wheel's
 build, but for a Gate 2 whose candidate differs from the commit of the
@@ -636,6 +671,40 @@ unregistered difference fails the Gate 2. The comparison's tool and the stored
 bytes come from the sandbox at a commit that the Gate 2 records, and a local
 change to them there fails the comparison.
 
+A row holds its cells whatever their difference becomes, so a later change can
+give a cell another outcome than the one that the row's reason speaks of. The
+tree's own comparison (`tests/_pietto_harness_conformance_ab.py`) refuses that:
+`tests/_pietto_harness_conformance_shows.py` gives for each row with cells a
+regular expression, taken from the row's reason, that today's outcome of each of
+its cells has to match, such as a diagnostic code, a word or a piece of SQL.
+Where the reason allows it, `0.2.3`'s outcome does not match; where it does, the
+entry shows only that the cell is still of the row's kind. An entry for a text
+that is gone also says what stands there now: the cell passes, or reports one of
+the codes or messages that the row's cells have left. An entry for a warning asks
+that the cell still passes, or is refused for a code that it had already. An
+entry for a detail word names each word that the row's cells show. So no entry
+matches an empty failure or an outcome that is only a refusal which the row does
+not know. A crash fails whatever the cell printed before it and whatever its rows
+name: an exit status other than 0 to 3, a traceback, an internal exception such as
+`AttributeError` out of a public call, or the internal error that `pietto lsp`
+reports on stderr and survives. A cell that no longer matches is printed with its row
+and with what it shows now; it leaves the row, for the one that names what it
+shows. A new row needs its entry, and an entry goes with its row. The rows of an
+order with ties (`EVERY`) must hold each registered cell that shows their
+refusal. The comparison checks every row that names a cell, even if another
+row already explains a difference in that cell.
+
+An entry does not see each change: a cell can keep the words of its row and get
+other SQL, or a further refusal beside them. To see what a change did to the cells that rows already held, compare
+the `--outcomes` of a run before it with those of a run after it:
+
+    python -I tests/_pietto_harness_conformance_ab.py changed BEFORE AFTER
+
+It prints each such cell with its rows, what it showed and shows or the parts
+whose bytes changed, and how many of the cells that a row holds only one of the
+two runs has. A bundle in which only the build's identity is another counts as
+unchanged.
+
 Where Pietto accepts another server release than `0.2.3` did, the two change
 places in each contract that a cell reads, and back again wherever the cell
 prints a release, so that every other byte still compares
@@ -689,7 +758,7 @@ but for RG-SW-23's registered cell; the MySQL witness
 port `tests/_pietto_execution_rows_public.py`; the Phase70 joint
 acceptance on both engines; and the DuckDB matrix's public producer
 `tests/_pietto_execution_duckdb_native_public.py`, whose public sub-cases
-pass but RD-R-W9-51's and RD-PL150-5's, the one whose shadowing
+pass but RD-PL150-5's, whose shadowing
 `_duckdb` module the route no longer checks. The probes cell runs after
 the other cells and before the server cells, and each starts with the host's load below 8 and
 the sandbox pools paused; the server cells read the oracle's bytes from a
@@ -990,6 +1059,19 @@ changed entries run again under a reviewed preregistration delta and
 D78.08's conditions, and a reviewed edit replaces only those entries and
 the source block; every unchanged entry keeps its saved rows.
 
+`tests/fixtures/checks/check_replay_v1.json` keeps the rows that the
+PostgreSQL 18.6 and MySQL 8.4.12 images returned for the fixed statements of the
+[data rules of a project](language.md#data-rules-of-a-project): for each rule of
+the two projects of `tests/_pietto_sql_check_project.py` the sha256 of its two
+statements, the count and the violating rows, with the seed and the rows of the
+tables; `keys` holds the same of the one `references` rule of that file's `keys`
+project, whose `Decimal` keys have other digits. On every runner, with no database,
+`test_the_saved_server_rows_are_those_of_the_oracle` emits the statements again,
+compares each sha256 and judges the saved rows by the Python oracle
+`tests/_pietto_sql_check_oracle.py`. No command writes the file: when a
+statement changes, the test fails, the statements run again on both images, where
+none may give a warning, and a reviewed edit replaces the entries.
+
 `tests/fixtures/sqlite/postgres_replay_r1.json` keeps SQLite B2's replay
 (R1) by the same rules for what the first file does not hold: the
 single-file T2 cells and every project cell that the PostgreSQL project
@@ -1025,6 +1107,20 @@ sources, none with an argument; the cells that pipeline refuses at a
 verify. `test_each_r3_postgres_replay_binds_the_bytes_it_ran` binds it as
 R2's test binds its cells, each fixture table by table, and requires each
 refused cell to keep its blockers.
+
+`tests/fixtures/time/engine_replay_v1.json` keeps what a server returned for
+the calendar calls, one entry in `targets` for each server that ran them,
+today PostgreSQL 18.6 and MySQL 8.4.12 images: the values and the type of every form
+of `tests/_pietto_sql_time.py` over its rows, in a single file and a project,
+and the failure of each row whose result leaves the calendar. Its `filtered`
+keeps what PostgreSQL 18.7 did with an `add_months` beside a condition that excludes
+the row, and with a test inside the call. `duration_replay_v1.json` beside it keeps the
+same of PostgreSQL 18.7 and MySQL 8.4.13 for the forms of
+`tests/_pietto_sql_durations.py`, and `instant_replay_v1.json` for those of
+`tests/_pietto_sql_instants.py`, for each storage of an `Instant`.
+`tests/test_sql_time_engine_replay.py` emits both statements of a form, compares
+their sha256 and judges the values by Python's `datetime`. No command regenerates
+these files, by the same rules.
 
 ## DuckDB native qualification
 
@@ -1062,7 +1158,8 @@ of one run, or compares two runs, with the frozen checker's own matchers
 against the regenerated oracle. Preregistration v10 froze the four helpers
 with v8's `expected.json`, unchanged, and ran `run` and `judge` once on
 `0.2.4`'s native wheel on CPython 3.13.13, beside `pietto-execution`'s
-session witness `the_session_reads_back_what_0_2_3_sets`, which reads
+session witness `the_session_reads_back_what_0_2_3_sets` (now
+`the_session_reads_back_what_it_sets`, over several `resources`), which reads
 the extensions, settings and catalogs on the route's own connection:
 every public sub-case passed but C24's `overflow after batches forward`
 (RD-R-W9-51) and C03 c, whose shadowing `_duckdb` module the route no
@@ -1114,9 +1211,57 @@ domains and SQL spans. Retain the other expectations and both recorded
 divergences. Check table-free VALUES and the arithmetic combinations
 outside the matrix in the route and emission tests.
 
+Preregistration v17 retains the 633 cases, their fixtures and the matcher,
+and applies one rule in `read_fields`: the capture holds and checks the
+fields that a statement reads, an input has no limit of rows, and the
+attempt checks declared keys. P0's filter reads `id`, `amount` and
+`price`, so the input without `ok` in C02b, the eight forged `note`
+columns of C06 and the inputs of C05 b, d and g are now admitted, and so
+are the two inputs of C27 that were beyond a limit. The four C26 inputs
+that repeat a key end the attempt with `PIE-R2007`
+`source_key_duplicate` in the phase `source`, before the statement.
+Neither matrix nor fixtures then reach the byte limit; the route tests
+check it, and the refusal of each forged column, on a query that reads
+the column. Retain the other expectations and both recorded divergences.
+
+Preregistration v18 retains the 633 cases, their fixtures and the matcher,
+and applies one rule in `read_fields`: the attempt checks only the keys on
+which the statement relies. `count()` counts the joined rows themselves, so
+three of the four C26 inputs that repeat a key return the rows that the
+oracle computes: `key zeros`, `self join key repeated` and `key shared input`.
+`key repeated` also sums a field of `orders`, relies on the key of
+`customers`, and is still refused. Retain the other expectations and both
+recorded divergences.
+
+Preregistration v19 retains the 633 cases, their fixtures and the matcher, and
+changes one column type: the `sum` of a `Decimal(12, 2)` in C23 `sum decimal
+forward` is a `decimal128(31, 2)`, as on PostgreSQL and MySQL, where it was a
+`decimal128(38, 2)`. Its value is the same. Retain the other expectations and
+both recorded divergences.
+
+Preregistration v20 retains the names of the 633 cases and the matcher, and follows
+the rules that changed since v19. A `limit` needs an order in which no rows
+tie (`PIE-S2389`): four statements order by one more column, and C19's `tie
+boundary` and `no order limit` are refused. A Float key, `min` and `max` show 0.0
+for either zero. C22's A1 and T3, C23's `wide decimal` and `having timestamp`, C24's
+`mixed` and C26's `right join parameter` compile and return the rows that the
+oracle computes, C22's A2 stops at its unbound parameter, and the NUL alone refuses
+C26's `right join nul`. C24's two
+overflows after the first rows end the attempt before its first batch, under the
+engine's class (`InvalidInputException`), because the route fills DuckDB's buffer
+first. Of the two recorded divergences only C03 c's (RD-PL150-5) is left.
+
+Preregistration v21 changes the installed U2 PyArrow identity from 26.0.1 to
+27.0.0. It keeps DuckDB 2.0.1, v20's 633 public cases, fixtures, expected
+results and matcher, including the single C03 c divergence (RD-PL150-5).
+Both public cancellation and deadline checks must pass.
+
 On every runner, `tests/test_harness_execution_api.py` regenerates the
 oracle in a fresh interpreter with no DuckDB and requires the checker to
-accept each unit's honest report and refuse every fabricated shape. The
+accept each unit's honest report and refuse every fabricated shape. Where
+PyArrow is installed it also runs the statements of C15, C17 to C24 and C26 on
+the candidate wheel and judges them, so that a change of a rule changes its
+expectation in the same commit. The
 four helpers are the bytes that a preregistration freezes and its run
 runs: a change to one of them, to the specification or to a pin needs a new
 preregistration and a new run. The route's pytest owner
@@ -1128,11 +1273,11 @@ with `limit`, predicate arguments, `Int` arithmetic, `Date` and `Decimal`
 fields filtered by a `Date` parameter, and an inner JOIN over two inputs.
 The generated forms' engine owner
 `tests/test_harness_generated_forms_engines.py` also needs the Python
-`duckdb` oracle from the `engine-oracle` dependency group. The integration
-host installs that group alongside `execute-duckdb` and uses
-`--pietto-sqlite-class=qualified` with no skips. The `Qualified 3.13` job
-admits only the skips for the three DuckDB functions in that file,
-each with its reason.
+`duckdb` oracle from the `engine-oracle` dependency group, included in
+`dev`. The integration host installs that group alongside `execute-duckdb`
+and uses `--pietto-sqlite-class=qualified` with no skips. The `Qualified 3.13`
+job requires all cases to pass, at least one case for each of the four
+DuckDB functions and at least one other case per file.
 [Validation runner acceptance](spec/validation-runner-acceptance-v1.md)
 row 10 states where the premise holds.
 
@@ -1388,16 +1533,50 @@ and 3 INPUT_REJECTED. MySQL had 201 VERIFIED, 73 BLOCKED and 3 INPUT_REJECTED.
 
 The execution-API native family additionally exercises all eight child types,
 source-free retained siblings, and a grouped child producer expanded and filtered
-by an actual bound header parameter. Its structural preflight bounds are checked
-independently from actual output rows; the parameter does not reduce those bounds.
+by an actual bound header parameter. The server's log shows that an attempt with a list asks
+for its encoding alone before the statement.
 
 The S13 final-flat Unnest domain is additionally exercised by the existing
 PostgreSQL execution-API native family: CROSS, INNER, LEFT, a source-free LEFT
-bundle, and conservative preflight refusal before main SQL. Those cases use
+bundle, and a refusal of `max_rows`. Those cases use
 the independent basic-leaf literal oracle and scalar PostgreSQL metadata;
 they do not stand in for this complete target manifest or for the Collect
 carrier/IPC consumers. A synthetic receipt-checker unit result is never native
 execution evidence.
+
+## Faults of the servers
+
+[`scripts/server_faults.toml`](../scripts/server_faults.toml) has one row for each fault of PostgreSQL
+and MySQL that the emitted SQL or a route works around; its head says what a row holds. A comment
+`// server fault: NAME` stands at each place of the Rust code that decides or writes the repair, and
+`tests/test_repo_server_faults.py` holds the tags to be exactly the faults that the accepted releases have.
+Single files and projects often write the same repair by two pieces of code, and each has a tag; where one
+mode has none, `one_mode` in the row says why. A verifier states the rule by itself and has no tag.
+
+```text
+python3 scripts/server_faults.py mysql
+python3 scripts/server_faults.py postgres --image postgres@sha256:... NAME ...
+```
+
+This runs the rows on the accepted release, or on the image named, and prints `there`, `gone`,
+`REPAIR FAILS` or `WITHHOLD` for each. It needs Docker, the image on this computer and nothing else,
+starts one container without a network, and takes two to three minutes; on the integration host start it
+under `engine-slot`. The exit code is 1 where Pietto's own form gives other rows than the table expects or
+where a row must be withheld, and 2 where a row's setup fails or no server runs, such as without the image.
+
+- **A new repair** brings its row and its tags in the same commit: the smallest statement that
+  you found, run on the accepted release, and the repaired text with the form that `pietto emit-sql`
+  writes for a program over the same tables. Write that program and look: a repair that covers some
+  values and not others says so in its row. `FORMS` in the test holds such programs.
+- **A new release** is run before it is accepted. Add it to `wrong` or `right` of each row. The
+  test then fails for a fault that is gone until its repair is deleted, with the verifier's rule and the
+  sentences of the pages. One statement shows that a fault is there, and not that all of it is gone:
+  before you delete a repair, run the campaign that its entry in [the decisions](decisions.md) names.
+- **A row without SQL** says `withheld`: its statement can lose the connection, by itself or under a
+  setting that any session may make, and the vendor has published no repair. The script also runs each
+  public statement with `big_tables` and with a small `tmp_table_size`, and prints `WITHHOLD` where one
+  loses its connection: take its SQL out of the row before you commit it. Give the script a table of your
+  own with `--withheld FILE`; without one it prints `not run`.
 
 ## Preregistered plans for a MySQL form
 
@@ -1422,6 +1601,18 @@ them. The one-row tables run only for the form alone, and only in the default
 session and in the one with MEMORY tables. `clauses`, `edge`, `pool`,
 `programs`, `data` and `settings` narrow or extend that. A `Program` may also
 hold the two statements themselves, for a shape that no program emits yet.
+
+A test between fields of two kinds, as `{a} == {m}` over an `Int64` and a
+`Decimal(12, 2)`, can go wrong in MySQL where one side is looked up in a key of
+the other. For such an expression the tool draws values that a key of the other
+kind, or the one type that MySQL compares both in, takes for equal: 2 beside 1.5,
+0 beside -0.01, 25,000,000,000 beside 9,999,999,999.99, a day beside the half second
+before it. It writes the test in one row and across two, against a source and against
+a relation that MySQL stores. It writes each of them again with either side pinned to
+each of these values, as `m == 1.5`, because MySQL hands the constant on to the other
+side and looks it up there. The report names a pin as a neighbour. `pool` replaces
+the values, and with them the pins. A `Timestamp(n)` field has n digits of a second;
+only a single file reads it.
 
 Install the wheel that emits the form, then:
 
@@ -1450,32 +1641,42 @@ containers; the report names what failed.
 The MySQL sessions are those of `SETTINGS`: the semijoin strategies with
 TempTable and with MEMORY tables, temporary tables that must go to disk, small
 buffers, other join orders, and each `optimizer_switch` turned but those of
-`UNTURNED`. Each session reads its values back before its results count. The
-switches of `PINS` are turned off only for a statement that fixes them itself.
+`UNTURNED`. Each connects with `utf8mb4_0900_ai_ci`, an ordinary client's
+collation, which must not decide about a text; the columns have
+`utf8mb4_0900_bin`. Each session reads its values back before its results
+count. The switches of `PINS` are turned off only for a statement that fixes
+them itself.
 
 Rows are compared in order only where the program promises it, with NULL where
 the target puts it, and otherwise as a multiset; a Float by its bits; a failure
-by its kind. A merged column, a group key say, may show either zero where the
-members of that row's class hold both ([Float values](language.md#float-values)).
-A sum or an average of Floats may differ by as much as another order of adding
-the members of its class can round, and the cell then counts as `same within
-rounding`; the number of rows and every other column are compared as always.
+by its kind. A merged column, a group key say, shows `0.0` for either zero ([one
+zero](language.md#one-zero)), so a `-0.0` there is a difference. A sum or an
+average of Floats may differ by as much as another order of adding the members
+of its class can round, and the cell then counts as `same within rounding`; the
+number of rows and every other column are compared as always.
 
-The template asks PostgreSQL for the members of each class: the rows that a group
-read, or the partition of a window, also where its frame is smaller. All rows are
-one class where a key of the partition is computed, and for a group over the
-window. A form that computes with a `min`, `max`, `sum` or `avg` of Floats, as
-`max({x}) * 2.0` does, gets no class: each sign of a zero and each rounding counts
-as a difference, the report says so, and the plan then needs programs of its own.
-A `Program` of your own names such columns in `merged` and `sums`, counted from 0,
-and may give the query in `members`; without it, all the values of the fields that
-the program names are one class, which is right for a sum of plain fields alone. A
-column that the statement does not have leaves that program unjudged.
+The template asks PostgreSQL for the members of each summed class: the rows that
+a group read, or the partition of a window, also where its frame is smaller. All
+rows are one class where a key of the partition is computed, and for a group
+over the window. A form that computes with a `min`, `max`, `sum` or `avg` of
+Floats, as `max({x}) * 2.0` does, gets no class: each sign of a zero and each
+rounding counts as a difference, the report says so, and the plan then needs
+programs of its own. A `Program` of your own names such columns in `merged` and
+`sums`, counted from 0,
+and may give the query of the summed values in `members`; without it, all
+the values of the fields that the program names are one class, which is right
+for a sum of plain fields alone.
+A
+column of `sums` that the statement does not have leaves that program unjudged;
+`merged` may name more columns than there are.
 
-Three outcomes judge nothing: `left to the plan`, where one engine fails to
+Four outcomes judge nothing: `left to the plan`, where one engine fails to
 compute a value that a plan may leave uncomputed; `left to the row order`, where
-one engine fails because its order of adding Floats leaves the range; and a
-timeout. A statement that MySQL cannot run is always a difference.
+one engine fails because its order of adding Floats leaves the range; a
+timeout; and `no room`, where the disk or the memory of the server was full
+(MySQL's errors 1021, 1030 and 1114, PostgreSQL's 53100 and 53200). A statement
+that MySQL cannot run is always a difference. `report.json` keeps the failure
+behind each difference beside its outcome.
 
 The report counts the cells by clause, neighbour, mode and setting, and shows
 each kind of difference as one program with few rows, or says that it has no
@@ -1620,6 +1821,23 @@ the shared request and environment checks in `project_execution` (including
 `report.json` records the probe, docs and wheel digests and is archived with
 the checker's verdict. Production edits change the semantic build identity, so
 installed witnesses use the final code.
+
+What a server's catalog proves for `verify="catalog"` is judged on real servers
+by two ignored tests of `pietto-exec`, one for each engine:
+
+```bash
+cargo test --locked -p pietto-exec --test premise_verification -- \
+  --ignored --exact live_postgres_cells live_mysql_cells
+```
+
+They hold unvalidated constraints, partial, expression, invalid, invisible,
+wider and `INCLUDE` indexes, views and inheritance against what `"data"` finds
+in the same rows, on each route and under both isolation levels. The server and
+the ADBC driver come from the environment variables that their comments name.
+They run before the Gate 2 seal whenever
+`project_premise_verification.rs`, `project_premise_proof.rs`, or the statements
+`NOT_NULL_SQL` and `UNIQUE_INDEXES_SQL` change. Natural CI runs only the cases
+of the scripted servers and the pinned conditions of those statements.
 
 The Phase70 joint acceptance (S17) runs explicitly through
 `tests/_pietto_execution_joint_acceptance.py run --directory NEW --wheel WHEEL

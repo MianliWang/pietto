@@ -13,16 +13,18 @@
 
 use std::sync::Arc;
 
+use pietto_drivers::postgres::conn::Row;
 use pietto_emit::_project::project_sql_emission_contract::BoundField;
 use pietto_emit::_project::project_sql_emission_inspection::InspectionArtifact;
 use pietto_emit::_project::project_sql_emission_rows::{
-    Dict, Realization, declared_storage, field_realization, str_is,
+    Dict, Realization, declared_storage, field_realization, narrow_int, str_is,
 };
 use pietto_plan::_project::project_sql_plan::Raised;
-use pietto_results::_project::project_arrow_result::{_value, Value};
+use pietto_results::_project::project_arrow_interop::{ManagedBatch, build_managed_batch};
+use pietto_results::_project::project_arrow_result::{_value, BatchLimits, Value};
 use pietto_results::_project::project_result_binding::{
-    _columns, Bound, DecimalObservation, MAX_CHILD_ROWS, Observed, ProducerObservation,
-    ProducerResultBinding, TextObservation, bind_producer, law_of,
+    _columns, Bound, DecimalObservation, Leaf, MAX_CHILD_ROWS, Observed, ProducerObservation,
+    ProducerResultBinding, TextObservation, bind_producer, law_of, text_labels,
 };
 use pietto_results::_project::project_result_contract::{Raise, fail};
 use pietto_results::_project::project_result_output::{
@@ -30,6 +32,7 @@ use pietto_results::_project::project_result_output::{
 };
 
 use pietto_plan::_project::project_sql_emission_parameters::DecimalValue;
+use pietto_semantic::semantic::times::MAX_DURATION;
 use pyvalue::PyStr;
 
 use crate::_project::project_execution::ExecutionRequest;
@@ -138,7 +141,7 @@ fn family_of(artifact: &InspectionArtifact) -> String {
     }
 }
 
-/// Whether a source of this output's statement has a Text column of this declared storage kind.
+/// Whether a source of this output's statement has a column of this declared storage kind.
 pub(crate) fn declares(output: &GeneralOutput, kind: &str) -> bool {
     let sources = match &output.artifact {
         InspectionArtifact::Project(a) => a.fields().map(|base| &base.request.sources),
@@ -147,6 +150,19 @@ pub(crate) fn declares(output: &GeneralOutput, kind: &str) -> bool {
     (sources.into_iter().flatten())
         .flat_map(|source| &source.fields)
         .any(|field| declared_storage(field).as_deref() == Some(kind))
+}
+
+/// Whether the SQL of an output shows a group key that it hides from every index. A temporary table
+/// holds the ANY_VALUE of an integer column as it holds a computed integer.
+fn shows_hidden_key(output: &GeneralOutput) -> bool {
+    let rendered = match &output.artifact {
+        InspectionArtifact::Project(a) => a.fields().map(|base| &base.rendered),
+        InspectionArtifact::Compiled(a) => Some(&a.rendered),
+    };
+    let events = rendered.into_iter().flat_map(|sql| &sql.events);
+    events
+        .into_iter()
+        .any(|event| event.role == "hidden_key_open")
 }
 
 /// py: `_project/project_execution_reader.py:38`
@@ -219,10 +235,19 @@ pub const CODES: &[(&str, i64)] = &[
     ("pg_numeric", 1700),
     ("pg_date", 1082),
     ("pg_timestamp", 1114),
+    ("pg_timestamptz", 1184),
     ("pg_uuid", 2950),
     ("my_smallint", 2),
     ("my_int", 3),
     ("my_bigint", 8),
+    ("my_tinyint", 1),
+    ("my_mediumint", 9),
+    ("my_utinyint", 1),
+    ("my_usmallint", 2),
+    ("my_umediumint", 9),
+    ("my_uint", 3),
+    ("my_ubigint", 8),
+    ("my_year", 13),
     ("my_signed_int", 8),
     ("my_bool01", 1),
     ("my_signed_bool", 8),
@@ -230,10 +255,12 @@ pub const CODES: &[(&str, i64)] = &[
     ("my_varchar", 253),
     ("my_utf8mb4_text", 253),
     ("my_char", 254),
+    ("my_enum", 254),
     ("my_text", 252),
     ("my_decimal", 246),
     ("my_date", 10),
     ("my_datetime", 12),
+    ("my_timestamp", 7),
     ("my_uuid_bytes", 254),
     ("my_blob", 252),
     ("my_varbinary", 253),
@@ -273,6 +300,7 @@ const ARROW_TYPES: &[(&str, &str)] = &[
     ),
     ("pg_date", "date32[day]"),
     ("pg_timestamp", "timestamp[us]"),
+    ("pg_timestamptz", "timestamp[us, tz=UTC]"),
     ("pg_uuid", "extension<arrow.uuid>"),
 ];
 
@@ -288,7 +316,7 @@ pub struct VerifiedResultColumn<'a> {
 }
 
 fn uuid_variable_result(output: &GeneralOutput, column: &OutputColumn) -> bool {
-    use pietto_emit::_project::project_scalar_meaning::{Meaning, compiled_output_origin};
+    use pietto_emit::_project::project_scalar_meaning::compiled_output_origin;
     use pietto_emit::py::ProjectSQLPlanVerificationOrCompiledSQLPlanVerification as Verification;
     use pietto_results::_project::project_result_contract::Port;
 
@@ -301,8 +329,7 @@ fn uuid_variable_result(output: &GeneralOutput, column: &OutputColumn) -> bool {
     };
     matches!(
         compiled_output_origin(checked, output.contract.scalar_meaning.as_deref(), port),
-        Ok((Some(source), window)) if source.same(meaning)
-            && matches!((&source, window), (Meaning::Entry(_), true) | (Meaning::UuidParameter(_), false))
+        Ok((Some(source), true)) if source.same(meaning)
     )
 }
 
@@ -322,11 +349,14 @@ pub fn check_native_column(
         return fail("EXECUTION_METADATA_ROUTE");
     }
     let mut storage = str_of(&real.storage, "kind")?;
-    // A Text column of a source has the type that its contract declares, except that Pietto's SQL
-    // reads `char(n)` of PostgreSQL as text.
-    let declared = (source_field.filter(|_| real.tag == "Text"))
-        .and_then(|field| declared_storage(field))
-        .filter(|kind| kind != "pg_char" || result.is_none());
+    // An Int, Text or Instant column of a source has the type that its contract declares, except that
+    // Pietto's SQL reads `char(n)` of PostgreSQL as text and a TIMESTAMP of MySQL as a DATETIME,
+    // and gives each `enum` as a text.
+    let read_otherwise = ["pg_char", "my_timestamp", "pg_enum", "my_enum"];
+    let declared = (source_field
+        .filter(|_| matches!(&*real.tag, "Int" | "Text" | "Instant" | "Enum")))
+    .and_then(|field| declared_storage(field))
+    .filter(|kind| !read_otherwise.contains(&&**kind) || result.is_none());
     // PostgreSQL gives varchar for some values computed from varchar columns alone.
     let computed_varchar = source_field.is_none()
         && storage == "pg_text"
@@ -372,7 +402,10 @@ pub fn check_native_column(
                 real.tag == "UUID" && storage == "my_uuid_bytes" && meta.type_code == 253;
             let bytes_blob =
                 real.tag == "Bytes" && storage == "my_varbinary" && meta.type_code == 252;
-            let computed = source_field.is_none()
+            let key = |result: &VerifiedResultColumn<'_>| {
+                real.tag == "Int" && shows_hidden_key(result.output)
+            };
+            let computed = (source_field.is_none() || result.as_ref().is_some_and(key))
                 && MYSQL_COMPUTED_CODES.contains(&(storage.as_str(), meta.type_code));
             // A TEXT, BLOB or JSON column has the BLOB flag. An expression of the type has 31
             // decimals, MySQL's mark of no fixed scale, and no such flag.
@@ -387,7 +420,12 @@ pub fn check_native_column(
                 let limit = 1i64 << (bits - 1);
                 Ok(-limit <= low && low <= high && high < limit)
             };
-            if text_blob || uuid_variable || bytes_blob || computed {
+            // An integer column that no BIGINT is: a temporary table and ANY_VALUE give its values
+            // another integer type.
+            let narrow_column = narrow_int(&storage).is_some();
+            let other_int = narrow_column && [1, 2, 3, 8, 9, 13].contains(&meta.type_code);
+            if text_blob || uuid_variable || bytes_blob || computed || result.is_some() && other_int
+            {
                 // Each exception belongs to a particular verified result column. Source
                 // admission, intermediate checks and unrelated output slots stay exact.
                 let Some(VerifiedResultColumn { output, column }) = result else {
@@ -420,12 +458,14 @@ pub fn check_native_column(
                         return metadata_error();
                     }
                 } else if uuid_variable {
-                    // MySQL 8.4 reports UUID_TO_BIN and a value window over
-                    // BINARY(16) as binary VAR_STRING, adds its group flag
-                    // under DISTINCT and its part-key flag where a later join
+                    // MySQL 8.4 reports UUID_TO_BIN, a value that reads one, a value window
+                    // over BINARY(16), a scalar read and a computed key of GROUP BY or
+                    // DISTINCT as binary VAR_STRING, says where it is never NULL, adds its
+                    // group flag under DISTINCT and its part-key flag where a later join
                     // or `in` reads it through an index.
                     // Keep the observed type. The reader still checks each non-NULL UUID.
-                    if meta.flags & !(32768 | 16384) != 128 || !uuid_variable_result(output, column)
+                    if meta.flags & !(32768 | 16384 | 1) != 128
+                        || !uuid_variable_result(output, column)
                     {
                         return metadata_error();
                     }
@@ -445,11 +485,12 @@ pub fn check_native_column(
             let narrow = || -> Result<bool, Raise> {
                 Ok(storage == "my_signed_bool"
                     || (storage == "my_signed_int"
-                        && real
-                            .domain
-                            .get("kind")
-                            .is_some_and(|k| str_is(k, "int_range"))
-                        && fits(32)?))
+                        && (real.tag == "Duration"
+                            || real
+                                .domain
+                                .get("kind")
+                                .is_some_and(|k| str_is(k, "int_range"))
+                                && fits(32)?)))
             };
             if source_field.is_none() && meta.type_code == 3 && narrow()? {
                 // MySQL materializes a computed signed value below ten display characters as
@@ -464,7 +505,12 @@ pub fn check_native_column(
             {
                 return metadata_error();
             }
-            if real.tag == "Int" && meta.flags & 32 != 0 {
+            if narrow_column && result.is_none() {
+                let unsigned = storage.starts_with("my_u") || storage == "my_year";
+                if unsigned != (meta.flags & 32 != 0) {
+                    return metadata_error();
+                }
+            } else if real.tag == "Int" && meta.flags & 32 != 0 && !narrow_column {
                 // MySQL sends a rank as UNSIGNED BIGINT, but project SQL and R2 cast every rank
                 // to SIGNED, so no known result carries this flag. Any computed one whose
                 // independently verified domain is within signed64's nonnegative half is still
@@ -483,6 +529,8 @@ pub fn check_native_column(
             // ENUM and SET have CHAR's type code and a flag of their own.
             if (real.tag == "Text" && (meta.charset != 309 || meta.flags & (256 | 2048) != 0))
                 || (real.tag == "UUID" && (meta.charset != 63 || meta.column_length != 16))
+                || (storage == "my_enum"
+                    && (meta.charset != 309 || meta.flags & (256 | 2048) != 256))
             {
                 return metadata_error();
             }
@@ -605,9 +653,6 @@ pub fn bind_duckdb_result(
     batch: &arrow_array::RecordBatch,
     facts: &pietto_emit::_project::project_duckdb_emission::DuckDBExecutionFacts,
 ) -> Result<arrow_array::RecordBatch, Raise> {
-    use arrow_array::Array;
-    use arrow_array::cast::AsArray;
-
     let schema =
         crate::_project::project_duckdb_result::result_schema(facts).map_err(Raise::Other)?;
     let names = |s: &arrow_schema::Schema| {
@@ -619,58 +664,101 @@ pub fn bind_duckdb_result(
     if names(&batch.schema()) != names(&schema) {
         return fail("DUCKDB_RESULT_CHECK");
     }
-    let mut columns = batch.columns().to_vec();
-    for ((column, field), (_, tag, _, _)) in
-        columns.iter_mut().zip(schema.fields()).zip(&facts.result)
-    {
-        if (!field.is_nullable() && column.null_count() != 0)
-            || column.to_data().validate_full().is_err()
-        {
-            return fail("DUCKDB_RESULT_CHECK");
+    let columns = (batch
+        .columns()
+        .iter()
+        .zip(schema.fields())
+        .zip(&facts.result))
+    .map(|((column, field), (_, tag, _, _))| {
+        let valid = column.to_data().validate_full().is_ok();
+        match (restored(column, field, tag == "Json")).filter(|_| valid) {
+            Some(column) => Ok(column),
+            None => fail("DUCKDB_RESULT_CHECK").map_err(|e: Raise| e.of_column(field.name())),
         }
+    })
+    .collect::<Result<Vec<_>, Raise>>()?;
+    arrow_array::RecordBatch::try_new(schema, columns)
+        .map_err(|error| Raise::Other(Raised::new("ArrowInvalid", &error.to_string())))
+}
+
+/// The values of `column`, whose arrays are valid, as `field` declares them, or `None` where one
+/// does not fit. DuckDB marks every field nullable and calls the row of a list `l`.
+fn restored(
+    column: &arrow_array::ArrayRef,
+    field: &arrow_schema::Field,
+    json: bool,
+) -> Option<arrow_array::ArrayRef> {
+    use arrow_array::cast::AsArray;
+    use arrow_array::{Array, ListArray, StructArray};
+    use arrow_schema::DataType;
+
+    if !field.is_nullable() && column.null_count() != 0 {
+        return None;
+    }
+    let mut column = column.clone();
+    match field.data_type() {
         // DuckDB returns the fixed-width input and the binary parameter as BLOB.
         // Only an output verified as UUID can regain its logical Arrow type.
-        if tag == "UUID" {
-            let Some(blobs) = column.as_binary_opt::<i32>() else {
-                return fail("DUCKDB_RESULT_CHECK");
-            };
+        DataType::FixedSizeBinary(16) => {
+            let blobs = column.as_binary_opt::<i32>()?;
             let mut ids =
                 arrow_array::builder::FixedSizeBinaryBuilder::with_capacity(blobs.len(), 16);
             for blob in blobs {
                 match blob {
-                    Some(bytes) => {
-                        if ids.append_value(bytes).is_err() {
-                            return fail("DUCKDB_RESULT_CHECK");
-                        }
-                    }
+                    Some(bytes) => ids.append_value(bytes).ok()?,
                     None => ids.append_null(),
                 }
             }
-            *column = Arc::new(ids.finish());
+            column = Arc::new(ids.finish());
         }
-        if column.data_type() != field.data_type() {
-            return fail("DUCKDB_RESULT_CHECK");
+        // DuckDB returns the BIGINT that it computes with.
+        DataType::Duration(arrow_schema::TimeUnit::Microsecond) => {
+            use arrow_array::types::{DurationMicrosecondType, Int64Type};
+            let counts = column.as_primitive_opt::<Int64Type>()?;
+            if (counts.iter().flatten()).any(|count| i128::from(count).abs() > MAX_DURATION) {
+                return None;
+            }
+            column = Arc::new(counts.reinterpret_cast::<DurationMicrosecondType>());
         }
-        if tag == "Json"
+        DataType::List(item) => {
+            let list = column.as_list_opt::<i32>()?;
+            let DataType::Struct(fields) = item.data_type() else {
+                return None;
+            };
+            let rows = list.values().as_struct_opt()?;
+            if rows.null_count() != 0 || rows.num_columns() != fields.len() {
+                return None;
+            }
+            let columns = (rows.columns().iter().zip(fields))
+                .map(|(column, field)| restored(column, field, false))
+                .collect::<Option<Vec<_>>>()?;
+            let rows = StructArray::try_new(fields.clone(), columns, None).ok()?;
+            let offsets = list.offsets().clone();
+            let nulls = list.nulls().filter(|n| n.null_count() != 0).cloned();
+            let list = ListArray::try_new(item.clone(), offsets, Arc::new(rows), nulls).ok()?;
+            column = Arc::new(list);
+        }
+        _ => {}
+    }
+    if column.data_type() != field.data_type()
+        || json
             && !column
                 .as_string::<i32>()
                 .iter()
                 .flatten()
                 .all(pyvalue::json_read::is_json_text)
-        {
-            return fail("DUCKDB_RESULT_CHECK");
-        }
-        // Arrow C++ full validation also checks each decimal against its precision.
-        if let arrow_schema::DataType::Decimal128(precision, _) = field.data_type() {
-            let bound = 10i128.pow(u32::from(*precision));
-            let values = column.as_primitive::<arrow_array::types::Decimal128Type>();
-            if values.iter().flatten().any(|v| v <= -bound || v >= bound) {
-                return fail("DUCKDB_RESULT_CHECK");
-            }
+    {
+        return None;
+    }
+    // Arrow C++ full validation also checks each decimal against its precision.
+    if let DataType::Decimal128(precision, _) = field.data_type() {
+        let bound = 10i128.pow(u32::from(*precision));
+        let values = column.as_primitive::<arrow_array::types::Decimal128Type>();
+        if values.iter().flatten().any(|v| v <= -bound || v >= bound) {
+            return None;
         }
     }
-    arrow_array::RecordBatch::try_new(schema, columns)
-        .map_err(|error| Raise::Other(Raised::new("ArrowInvalid", &error.to_string())))
+    Some(column)
 }
 
 /// py: `_project/project_execution_reader.py:310`
@@ -830,7 +918,7 @@ pub fn _observation(
     let storage = str_of(&real.storage, "kind")?;
     let mut domain = str_of(&real.domain, "kind")?;
     let carrier = match (real.tag.as_str(), family) {
-        ("Int", _) => "int",
+        ("Int" | "Duration", _) => "int",
         ("Bool", "postgres") => "bool",
         ("Bool", _) => "int01",
         ("Float", _) => "float",
@@ -838,7 +926,7 @@ pub fn _observation(
         ("Bytes", _) => "bytes",
         ("Decimal", _) => "decimal",
         ("Date", _) => "date",
-        ("Timestamp", _) => "datetime",
+        ("Timestamp" | "Instant", _) => "datetime",
         ("UUID", "postgres") => "uuid",
         ("UUID", _) => "bytes16",
         (tag, _) => return Err(Raise::Other(Raised::new("KeyError", tag))),
@@ -864,6 +952,7 @@ pub fn _observation(
                 collation: str_of(&real.domain, "collation").unwrap_or_default(),
                 padding: str_of(&real.domain, "padding").unwrap_or_default(),
                 storage_length: (real.storage.get("length")).and_then(|v| int_of(Some(v)).ok()),
+                labels: text_labels(&real.domain),
             });
         }
         "Decimal" => {
@@ -888,8 +977,10 @@ pub fn _observation(
                     .as_ref()
                     .and_then(|a| a.function.as_deref())
                     == Some("sum")
+                // Its SQL says NOT NULL only where a COALESCE gives the 0 of a sum over no rows.
                 && (meta.flags & 32 != 0
-                    || nullable != Some(true)
+                    || !(nullable == Some(true)
+                        || nullable == Some(false) && real.nullable_false())
                     || i64::from(meta.decimals) != scale
                     || i64::from(meta.column_length) != precision + 1 + i64::from(scale > 0))
             {
@@ -906,6 +997,7 @@ pub fn _observation(
                 observation.fractional_seconds = Some(6);
             }
         }
+        "Instant" => observation.fractional_seconds = Some(6),
         // Verified native window ratios have the original float64 law. Their consumer retains
         // finite binary64 and rejects NaN/Inf.
         "Float" => domain = "finite_float".to_owned(),
@@ -930,6 +1022,43 @@ fn plain_decimal(value: &PyStr) -> bool {
     }
 }
 
+/// One driver value as its column's logical value, checked.
+fn _native_value(route: &str, leaf: &Leaf<'_>, value: &Value) -> Result<Value, Raise> {
+    use pyvalue::decimal::DecimalValue as Parsed;
+    let carrier = || fail("EXECUTION_CARRIER");
+    let value = match (route, leaf.kind, value) {
+        ("postgres_adbc", "Decimal", Value::Str(text)) => {
+            let plain = plain_decimal(text);
+            // More digits before the point than any declaration admits, zeros too: the
+            // driver writes zeros for a number of 131,072 digits.
+            let whole = |text: &str| text.find('.').unwrap_or(text.len());
+            if plain && text.as_str().map_or(0, whole) > 256 {
+                return fail("VALUE_DOMAIN");
+            }
+            match Parsed::parse(text) {
+                Ok(Parsed::Finite(decimal)) if plain => {
+                    Value::Decimal(DecimalValue::Finite(decimal))
+                }
+                // NaN and the infinities, which a numeric column can hold and no declared
+                // one admits.
+                Ok(number) if !number.is_finite() => return fail("VALUE_DOMAIN"),
+                _ => return carrier(),
+            }
+        }
+        ("postgres_adbc", "Decimal", value) if !matches!(value, Value::None) => {
+            return carrier();
+        }
+        ("mysql_rows", "Text" | "Json", Value::Bytes(bytes)) => match std::str::from_utf8(bytes) {
+            Ok(text) => Value::Str(PyStr::from(text)),
+            Err(_) => return carrier(),
+        },
+        _ => value.clone(),
+    };
+    // The original scalar validator owns meaning, precision and range.
+    _value(&value, leaf, false)?;
+    Ok(value)
+}
+
 /// py: `_project/project_execution_reader.py:469`
 /// Closed lossless transport conversions, never inferred from result labels: the producer and
 /// each row's values (MySQL Text or Json bytes as UTF-8, ADBC Decimal text as a Decimal).
@@ -939,7 +1068,6 @@ pub fn decode_native_rows(
     metadata: Option<&[NativeMeta]>,
     rows: &[Vec<Value>],
 ) -> Result<(Arc<ProducerResultBinding>, Vec<Vec<Value>>), Raise> {
-    let carrier = || fail("EXECUTION_CARRIER");
     let producer = bind_native_output(output, route, metadata)?;
     let mut result = Vec::with_capacity(rows.len());
     for row in rows {
@@ -952,134 +1080,13 @@ pub fn decode_native_rows(
             let Bound::Field(bound) = bound else {
                 return fail("NESTED_UNAVAILABLE");
             };
-            let leaf = bound.leaf();
-            let value = match (route, leaf.kind, value) {
-                ("postgres_adbc", "Decimal", Value::Str(text)) => {
-                    use pyvalue::decimal::DecimalValue as Parsed;
-                    let plain = plain_decimal(text);
-                    // More digits before the point than any declaration admits, zeros too: the
-                    // driver writes zeros for a number of 131,072 digits.
-                    let whole = |text: &str| text.find('.').unwrap_or(text.len());
-                    if plain && text.as_str().map_or(0, whole) > 256 {
-                        return fail("VALUE_DOMAIN");
-                    }
-                    match Parsed::parse(text) {
-                        Ok(Parsed::Finite(decimal)) if plain => {
-                            Value::Decimal(DecimalValue::Finite(decimal))
-                        }
-                        // NaN and the infinities, which a numeric column can hold and no declared
-                        // one admits.
-                        Ok(number) if !number.is_finite() => return fail("VALUE_DOMAIN"),
-                        _ => return carrier(),
-                    }
-                }
-                ("postgres_adbc", "Decimal", value) if !matches!(value, Value::None) => {
-                    return carrier();
-                }
-                ("mysql_rows", "Text" | "Json", Value::Bytes(bytes)) => {
-                    match std::str::from_utf8(bytes) {
-                        Ok(text) => Value::Str(PyStr::from(text)),
-                        Err(_) => return carrier(),
-                    }
-                }
-                _ => value.clone(),
-            };
-            // The original scalar validator owns meaning, precision and range.
-            _value(&value, &leaf, false)?;
+            let value = _native_value(route, &bound.leaf(), value)
+                .map_err(|e| e.of_column(&bound.field.label))?;
             values.push(value);
         }
         result.push(values);
     }
     Ok((producer, result))
-}
-
-/// py: `_project/project_execution_reader.py:509`
-/// Strict `pg_column_arrays_v1` rows: each collected field's count and child arrays become one
-/// logical nested value (a tuple of the child arrays, or None), before any Arrow allocation.
-/// `children` is what is left of the execution's child-row budget; returns the logical rows and
-/// the child rows they reference. Every element is checked by the scalar validator here.
-pub fn decode_carrier_rows(
-    producer: &ProducerResultBinding,
-    rows: &[Value],
-    children: i64,
-) -> Result<(Vec<Vec<Value>>, i64), Raise> {
-    let carrier = || fail("EXECUTION_CARRIER");
-    let width: usize = (producer.fields.iter())
-        .map(|bound| match bound {
-            Bound::Nested(nested) => 1 + nested.children.len(),
-            Bound::Field(_) => 1,
-        })
-        .sum();
-    let mut referenced = 0;
-    let mut result = Vec::with_capacity(rows.len());
-    for row in rows {
-        let row = match row {
-            Value::Tuple(row) | Value::List(row) if row.len() == width => row,
-            _ => return fail("EXECUTION_METADATA"),
-        };
-        let mut values = Vec::with_capacity(producer.fields.len());
-        let mut position = 0;
-        for bound in &producer.fields {
-            let Bound::Nested(bound) = bound else {
-                values.push(row[position].clone());
-                position += 1;
-                continue;
-            };
-            let count = &row[position];
-            let arrays = &row[position + 1..position + 1 + bound.children.len()];
-            position += 1 + bound.children.len();
-            let count = match count {
-                Value::None => {
-                    // An absent container (S16): every array is NULL with it.
-                    if !bound.nullable {
-                        return fail("NULL");
-                    }
-                    if arrays.iter().any(|array| !matches!(array, Value::None)) {
-                        return carrier();
-                    }
-                    values.push(Value::None);
-                    continue;
-                }
-                Value::Int(count) => match count.decimal_unlimited().parse::<i64>() {
-                    Ok(count) if (0..=MAX_CHILD_ROWS).contains(&count) => count,
-                    _ => return carrier(),
-                },
-                _ => return carrier(),
-            };
-            if count == 0 {
-                // The canonical empty collection has NULL arrays, never '{}'.
-                if arrays.iter().any(|array| !matches!(array, Value::None)) {
-                    return carrier();
-                }
-            } else if (arrays.iter())
-                .any(|array| !matches!(array, Value::List(items) if items.len() as i64 == count))
-            {
-                return carrier();
-            }
-            referenced += count;
-            if referenced > children {
-                return fail("COLLECTION_RESOURCE_LIMIT");
-            }
-            for (array, child) in arrays.iter().zip(&bound.children) {
-                if let Value::List(items) = array {
-                    for element in items {
-                        _value(element, &child.leaf(), false)?;
-                    }
-                }
-            }
-            // `tuple(array or () for array in arrays)`: the lists themselves, or empty tuples.
-            values.push(Value::Tuple(
-                (arrays.iter())
-                    .map(|array| match array {
-                        Value::None => Value::Tuple(Vec::new()),
-                        array => array.clone(),
-                    })
-                    .collect(),
-            ));
-        }
-        result.push(values);
-    }
-    Ok((result, referenced))
 }
 
 /// py: `_project/project_execution_reader.py:564`
@@ -1088,11 +1095,13 @@ pub struct ExecutionPayloads {
     pub request: Arc<ExecutionRequest>,
     pub producer: Arc<ProducerResultBinding>,
     pub binding: Arc<pietto_results::_project::project_arrow_result::ArrowResultBinding>,
-    pub nested: bool,
     pub rows: i64,
     pub batches: i64,
     pub bytes: i64,
+    /// The elements of the collections of the delivered rows.
     pub children: i64,
+    /// A row that did not go into the last batch any more.
+    pub next: Option<Row>,
 }
 impl PartialEq for ExecutionPayloads {
     /// Python identity (`eq=False` or a plain class).
@@ -1139,16 +1148,15 @@ impl ExecutionPayloads {
         let binding = pietto_results::_project::project_arrow_result::bind_arrow(
             &producer, None, None, None, None, None,
         )?;
-        let nested = (producer.fields.iter()).any(|bound| matches!(bound, Bound::Nested(_)));
         Ok(Self {
             request: request.clone(),
             producer,
             binding,
-            nested,
             rows: 0,
             batches: 0,
             bytes: 0,
             children: 0,
+            next: None,
         })
     }
     /// py: line 584
@@ -1156,46 +1164,45 @@ impl ExecutionPayloads {
     ///
     /// # Errors
     /// EXECUTION_RESOURCE_LIMIT; the carrier's and the batch builder's refusals.
-    pub fn accept(
-        &mut self,
-        rows: &[Value],
-    ) -> Result<pietto_results::_project::project_arrow_interop::ManagedBatch, Raise> {
-        let limits = &self.request.limits;
-        if self.rows + rows.len() as i64 > limits.max_rows {
+    pub fn accept(&mut self, rows: &[Value]) -> Result<ManagedBatch, Raise> {
+        if self.rows + rows.len() as i64 > self.request.limits.max_rows {
             return fail("EXECUTION_RESOURCE_LIMIT");
         }
-        let (rows, children) = if self.nested {
-            // Parents stay the only row unit; child rows have their own per-execution cap
-            // (D71.07), checked before any allocation.
-            let (decoded, children) =
-                decode_carrier_rows(&self.producer, rows, MAX_CHILD_ROWS - self.children)?;
-            (
-                Value::List(decoded.into_iter().map(Value::Tuple).collect()),
-                children,
-            )
-        } else {
-            (Value::List(rows.to_vec()), 0)
-        };
-        let count = match &rows {
-            Value::List(rows) => rows.len() as i64,
-            _ => 0,
-        };
-        let batch_limits = pietto_results::_project::project_arrow_result::BatchLimits {
-            rows: limits.batch_rows,
-            bytes: limits.batch_bytes,
-            ..Default::default()
-        };
-        let mut managed = pietto_results::_project::project_arrow_interop::build_managed_batch(
+        let managed = build_managed_batch(
             &self.binding,
-            &rows,
-            &batch_limits,
+            &Value::List(rows.to_vec()),
+            &self.batch_limits(),
         )?;
+        self.deliver(managed, rows.len() as i64, 0)
+    }
+
+    /// The request's limits of one batch.
+    #[must_use]
+    pub fn batch_limits(&self) -> BatchLimits {
+        BatchLimits {
+            rows: self.request.limits.batch_rows,
+            bytes: self.request.limits.batch_bytes,
+            ..Default::default()
+        }
+    }
+
+    /// Charges a checked batch of `rows` rows, whose collections hold `children` elements, to the
+    /// request's limits.
+    ///
+    /// # Errors
+    /// `EXECUTION_RESOURCE_LIMIT` past `max_bytes`; the batch is closed then.
+    pub fn deliver(
+        &mut self,
+        mut managed: ManagedBatch,
+        rows: i64,
+        children: i64,
+    ) -> Result<ManagedBatch, Raise> {
         let charge = managed.usage.0.max(managed.usage.1);
-        if self.bytes + charge > limits.max_bytes {
+        if self.bytes + charge > self.request.limits.max_bytes {
             managed.close();
             return fail("EXECUTION_RESOURCE_LIMIT");
         }
-        self.rows += count;
+        self.rows += rows;
         self.batches += 1;
         self.bytes += charge;
         self.children += children;

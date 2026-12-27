@@ -31,7 +31,7 @@ use pietto_project_core::_project::project_ir_relational_properties::{
 };
 use pietto_project_core::moved::_project::project_query_block_ir::CompiledIRReference;
 use pietto_project_core::ports::DescriptionCheck;
-use pietto_project_core::ports::PyValue;
+use pietto_project_core::ports::{DecimalValue, PyValue};
 use pietto_qbir::_project::project_query_block_ir::{
     CompiledIROperator, build_compiled_query_block_ir,
 };
@@ -279,7 +279,8 @@ fn nullability(text: &str) -> EffectiveNullability {
 /// The completed semantics the oracle derived, rebuilt over a freshly loaded root.
 fn completed(record: &Value) -> Arc<CompiledCompletedSemanticResult> {
     let raw = text(get(record, "payload").expect("payload"));
-    let (description, _) = decode(raw.as_bytes()).expect("golden payload decodes");
+    let (description, _) =
+        decode(crate::recorded_orders::placed(&raw).as_bytes()).expect("golden payload decodes");
     // The unbound template's fact of a literal holds the literal's own value.
     let literals: std::collections::HashMap<Address, PyValue> = description
         .records()
@@ -291,6 +292,9 @@ fn completed(record: &Value) -> Arc<CompiledCompletedSemanticResult> {
                     ScalarValue::Bool(flag) => PyValue::Bool(*flag),
                     ScalarValue::Int(number) => PyValue::Int(pyvalue::PyInt::from(*number)),
                     ScalarValue::Float(number) => PyValue::Float(*number),
+                    ScalarValue::Decimal(number) => {
+                        PyValue::Decimal(DecimalValue::Finite(number.clone()))
+                    }
                     ScalarValue::Str(text) => PyValue::Str(PyStr::from(text.as_str())),
                 },
             )),
@@ -435,7 +439,11 @@ fn compiled_ir_matches_the_oracle() {
         for operator in &ir.operators {
             check_provenance(operator);
         }
-        let actual: Vec<String> = ir.operators.iter().map(|o| operator_line(o)).collect();
+        // 0.2.3 left the place of None in an order to the target.
+        let unplaced = |line: String| line.replace(",'last')", ")").replace(",'first')", ")");
+        let actual: Vec<String> = (ir.operators.iter())
+            .map(|o| unplaced(operator_line(o)))
+            .collect();
         if actual != expected {
             let first = actual
                 .iter()

@@ -559,6 +559,139 @@ def test_emit_sql_json_semantic_error_stops_ir_and_backend(
     assert _read_json_document(capsys)["ok"] is False
 
 
+CHECKED = (
+    "enum State: open, shut\n"
+    "shape Item:\n"
+    "    id: Int | None\n"
+    "    state: State | None\n"
+    "    item_key = unique(id)\n"
+    "    known = check(id > 0)\n"
+    'source items: Item = {connector}("items")\n'
+    "relationship Same(a: Item, b: Item):\n"
+    "    a.id == b.id\n"
+    "check paired:\n"
+    "    from items\n"
+    "    ensure any(Same(items, i) for i in items)\n"
+    "check some:\n"
+    "    from items\n"
+    "    ensure count() > 0\n"
+)
+
+
+def _checks(path: Path, *options: str) -> int:
+    return cli.main(
+        ["emit-sql", str(path), "--kind", "check", "--format", "json", *options]
+    )
+
+
+def test_kind_check_returns_the_check_emission_document(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A document of its own: each rule with what it is about and its two statements."""
+    path = _write(tmp_path, "items.pietto", CHECKED.format(connector="postgres.table"))
+
+    assert _checks(path, "--dialect", "postgres") == 0
+    document = _read_json_document(capsys)
+    assert list(document) == [
+        "format",
+        "mode",
+        "dialect",
+        "owner",
+        "checks",
+        "diagnostics",
+        "output",
+    ]
+    checks = cast(list[dict[str, object]], document.pop("checks"))
+    assert document == {
+        "format": "pietto.check-emission.v1",
+        "mode": "file",
+        "dialect": "postgres",
+        "owner": {"module": str(path), "kind": "check", "name": None},
+        "diagnostics": [],
+        "output": None,
+    }
+    items = {"namespace": None, "name": "items"}
+    facts = [
+        ("items.state.enum.State", "enum", None, ["state"]),
+        ("items.item_key", "unique", None, ["id"]),
+        ("items.known", "shape_check", None, []),
+        ("paired", "check", "references", ["id"]),
+        ("some", "check", "query", []),
+    ]
+    assert [
+        {key: value for key, value in check.items() if "sql" not in key}
+        for check in checks
+    ] == [
+        {
+            "name": name,
+            "kind": kind,
+            "form": form,
+            "source": "items",
+            "relation": items,
+            "fields": fields,
+            "roles": [],
+        }
+        for name, kind, form, fields in facts
+    ]
+    # The text output holds the same statements.
+    assert (
+        cli.main(["emit-sql", str(path), "--kind", "check", "--dialect", "postgres"])
+        == 0
+    )
+    text = "\n".join(
+        f"-- {check['kind']} {check['name']}\n{check['sql']};\n\n"
+        f"-- {check['kind']} {check['name']} rows\n{check['rows_sql']};\n"
+        for check in checks
+    )
+    assert capsys.readouterr() == (text, "")
+
+    output = tmp_path / "items.sql"
+    selected = ["--name", "items.known", "--output", str(output)]
+    assert _checks(path, "--dialect", "postgres", *selected) == 0
+    document = _read_json_document(capsys)
+    assert document["owner"] == {
+        "module": str(path),
+        "kind": "check",
+        "name": "items.known",
+    }
+    assert document["checks"] == [checks[2]]
+    assert document["output"] == {"path": str(output), "written": True}
+    assert output.read_text(encoding="utf-8") in text
+
+
+def test_a_failed_check_emission_returns_the_emit_sql_result(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The envelope of every failure, with the statements of the rules that the target states."""
+    path = _write(tmp_path, "items.pietto", CHECKED.format(connector="mysql.table"))
+
+    assert _checks(path, "--dialect", "postgres") == 1
+    result = _read_json_document(capsys)
+    assert set(result) == _EMIT_KEYS
+    assert (result["ok"], result["artifacts"]) == (False, [])
+
+    path.write_text(
+        CHECKED.format(connector="sqlite.table") + "check typical:\n    from items\n"
+        "    ensure median(id) == 1\n",
+        encoding="utf-8",
+    )
+    assert _checks(path, "--dialect", "sqlite") == 1
+    result = _read_json_document(capsys)
+    assert set(result) == _EMIT_KEYS
+    artifacts = cast(list[dict[str, object]], result["artifacts"])
+    assert [(item["name"], item["kind"]) for item in artifacts][-2:] == [
+        ("some", "check"),
+        ("some", "check_rows"),
+    ]
+    messages = [
+        item["message"] for item in cast(list[dict[str, object]], result["diagnostics"])
+    ]
+    assert messages == [
+        "SQLite SQL emission refuses check rule typical. "
+        "SQLite single-file SQL has no aggregate median yet"
+    ]
+
+
 def _emit_json(path: Path) -> int:
     return cli.main(
         [
@@ -662,7 +795,7 @@ def test_emit_sql_refuses_sql_past_the_output_limit(
 
 def _rows(target: str) -> str:
     return (
-        "shape Row:\n    id: Int\n    name: Text\n    size: Float\n\n"
+        "shape Row:\n    id: Int\n    name: Text\n    size: Float\n    by_id = unique(id)\n\n"
         f'source rows: Row = {target}.table("rows")\n\n'
     )
 
@@ -680,7 +813,6 @@ def _many(count: int, text: str, between: str = "") -> str:
 
 
 _LPAD = 'lpad({}, 9, "x")'
-_CONTAINS = '("x" if contains("ab", {}) else name)'
 _STARTS = '("x" if starts_with("ab", {}) else name)'
 _TWICE = "{0} / {0}"
 _REPEATED = (
@@ -701,7 +833,6 @@ _WHOLE = (
     ("target", "first", "call", "levels", "reason"),
     [
         ("postgres", "name", _LPAD, 16, _REPEATED),
-        ("mysql", "name", _CONTAINS, 22, _REPEATED),
         ("mysql", "name", _STARTS, 22, _REPEATED),
         ("sqlite", "Float(id)", _TWICE, 15, _CHECKED),
     ],
@@ -728,7 +859,7 @@ def test_emit_sql_stops_at_an_expression_past_the_output_limit(
 # The lets of a value of some MiB of SQL, its name, and how many of them take 700 MiB.
 _LONG = {
     "postgres": (_nested("name", _LPAD, 10), "v10", 400),
-    "mysql": (_nested("name", _CONTAINS, 14), "v14", 400),
+    "mysql": (_nested("name", _STARTS, 14), "v14", 400),
     "sqlite": (_nested("Float(id)", "{} * v0", 150), "v150", 200),
 }
 
@@ -821,7 +952,7 @@ def test_emit_sql_stops_at_mysql_relations_written_again_past_the_output_limit(
     if shape == "full joins":
         value = "rows.name"
         for _ in range(14):
-            value = _CONTAINS.format(value).replace("else name", "else rows.name")
+            value = _STARTS.format(value).replace("else name", "else rows.name")
         query = (
             f"    from rows\n    let a = rows\n    left join a on a.name != {value}\n"
             + _many(
@@ -830,7 +961,7 @@ def test_emit_sql_stops_at_mysql_relations_written_again_past_the_output_limit(
             + "    select id = rows.id\n"
         )
     else:
-        lets = _nested("name", _CONTAINS, 12)
+        lets = _nested("name", _STARTS, 12)
         query = (
             "    from p1\n    let b = p1\n    inner join b on b.id == p1.id\n"
             "    select id = b.id\n\n"
@@ -878,6 +1009,122 @@ def _refused_in_little_memory(
     assert int(held.stdout) < most  # MiB; the whole relation takes more than that
 
 
+# Runs the command and prints its exit code and the most memory it held, in KiB.
+_PEAK = """import sys
+from pietto import cli
+code = cli.main(sys.argv[1:])
+with open("/proc/self/status") as status:
+    print(code, *[line.split()[1] for line in status if line.startswith("VmHWM")])
+"""
+
+
+def _parts(count: int, item: str, joint: str = "") -> str:
+    return joint.join(item.replace("#", str(n)) for n in range(count))
+
+
+def _long_parts(target: str, form: str) -> str:
+    """The body of a query with many parts of 1 to 20 MiB of SQL each."""
+    count, levels, call = {
+        "postgres": (60, 11, 'lpad({}, 9, "x")'),
+        "mysql": (30, 16, '("x" if starts_with("ab", {}) else t.s)'),
+        "sqlite": (60, 1, "{}" + " * t.f" * 300),
+    }[target]
+    field = "t.f" if target == "sqlite" else "t.s"
+    lets = f"    let v0 = {field}\n" + "".join(
+        f"    let v{n + 1} = {call.format(f'v{n}')}\n" for n in range(levels)
+    )
+    value = f"v{levels}"
+    values = _parts(count, value, ", ")
+    read = f"    from t\n{lets}"
+    if form == "outputs":
+        return read + "    select:\n" + _parts(count, f"        x# = {value}\n")
+    if form == "options":
+        return read + f"    where {field} in ({values})\n    select t.id\n"
+    if form == "arguments":
+        return read + f"    select x = coalesce({values})\n"
+    if form in ("partition by", "order by"):
+        # A computed Text key has no MySQL SQL.
+        key = _parts(count, f"len({value})", ", ") if target == "mysql" else values
+        return read + f"    select x = sum(t.f) window({form} {key})\n"
+    if form == "named windows":
+        read += "    let w = window(partition by v1 order by t.id)\n"
+        return (
+            read + "    select:\n" + _parts(count, "        x# = sum(t.f) window w\n")
+        )
+    if form == "declared windows":
+        read += _parts(count, f"    let w# = window(partition by len({value}) + #)\n")
+        return (
+            read + "    select:\n" + _parts(count, "        x# = count() window w#\n")
+        )
+    if form == "distinct windows":
+        window = f"window(partition by len({value}) + #)"
+        return read + "    select:\n" + _parts(60, f"        x# = sum(t.f) {window}\n")
+    if form == "outputs of a join":
+        read = f"    let j = t\n    from t\n    left join j on j.id == t.id\n{lets}"
+        return read + "    select:\n" + _parts(60, f"        x# = len({value}) + #\n")
+    if form == "order of rows":
+        return read + f"    select t.id\n    order by {values}\n"
+    if form == "joins":
+        nested = "t.s"
+        for _ in range(levels):
+            nested = call.format(nested)
+        return (
+            _parts(count, "    let j# = t\n")
+            + "    from t\n"
+            + _parts(count, f'    left join j# on j#.id == t.id and {nested} != "q"\n')
+            + "    select t.id\n"
+        )
+    assert form == "tables"
+    tables = "".join(
+        f"\ntable a{n}:\n    from {f'a{n - 1}' if n else 't'}\n"
+        + lets.replace("t.s", "s")
+        + f"    select id, s, x = {value}\n"
+        for n in range(count)
+    )
+    return f"    from a{count - 1}\n    select id\n{tables}"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="/proc/self/status is Linux's")
+@pytest.mark.parametrize(
+    ("target", "form"),
+    [
+        *(
+            (target, form)
+            for target in ("postgres", "mysql", "sqlite")
+            for form in ("outputs", "options", "arguments", "partition by", "order by")
+        ),
+        ("sqlite", "named windows"),
+        *(
+            (target, form)
+            for target in ("postgres", "mysql")
+            for form in ("declared windows", "order of rows", "joins", "tables")
+        ),
+        ("mysql", "distinct windows"),
+        ("mysql", "outputs of a join"),
+    ],
+)
+def test_emit_sql_stops_at_parts_that_pass_the_output_limit_together(
+    tmp_path: Path, target: str, form: str
+) -> None:
+    """Each part of these statements is within the limit alone. Thirty to sixty of them
+    took 0.5 to 4 GiB, and more of them all the memory, before their file was refused."""
+    path = _write(
+        tmp_path,
+        "parts.pietto",
+        "shape Row:\n    id: Int\n    s: Text\n    f: Float\n\n"
+        f'source t: Row = {target}.table("t")\n\n'
+        f"query q:\n{_long_parts(target, form)}",
+    )
+    command = ["emit-sql", str(path), "--dialect", target]
+    done = subprocess.run(
+        [sys.executable, "-c", _PEAK, *command], capture_output=True, text=True
+    )
+    assert "exceeds the 64 MiB output limit" in done.stderr
+    code, peak = map(int, done.stdout.split())
+    assert code == 1
+    assert peak < 384 * 1024
+
+
 @pytest.mark.parametrize(
     ("target", "first", "call", "levels", "count", "last"),
     [
@@ -920,7 +1167,7 @@ def test_emit_sql_writes_a_rounded_float_up_to_the_output_limit(
         "shape Row:\n    id: Int\n    name: Text\n\n"
         f'source rows: Row = {target}.table("rows")\n\n'
         f'query q:\n    from rows\n    let long = name == "{text}"\n'
-        f"    select r = round(1.5 if {reads} else 0.5)\n",
+        f"    select r = round(Float(1.5) if {reads} else 0.5)\n",
     )
     output = tmp_path / "out.sql"
     argv = ["emit-sql", str(path), "--dialect", target, "--output", str(output)]
@@ -942,7 +1189,7 @@ def test_emit_sql_refuses_a_rounded_float_before_it_is_written(
         "shape Row:\n    id: Int\n    name: Text\n\n"
         f'source rows: Row = {target}.table("rows")\n\n'
         f'query q:\n    from rows\n    let long = name == "{"z" * 1_000_000}"\n'
-        f"    select r = round(1.5 if {reads} else 0.5)\n",
+        f"    select r = round(Float(1.5) if {reads} else 0.5)\n",
     )
     code = (
         "import sys\n"

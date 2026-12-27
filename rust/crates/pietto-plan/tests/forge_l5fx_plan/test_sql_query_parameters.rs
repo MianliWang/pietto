@@ -12,7 +12,7 @@ use pietto_plan::py::ProjectSQLPlanOrProjectSQLPlanUnavailable as Plan;
 
 use crate::forge::{self, PRESERVE};
 
-const SHAPE: &str = "shape Row:\n    id: Int\n    flag: Bool | None\n    text: Text\n    money: Decimal(9, 2)\n    ratio: Float\n";
+const SHAPE: &str = "shape Row:\n    id: Int\n    flag: Bool | None\n    text: Text\n    money: Decimal(9, 2)\n    ratio: Float\n    id_key = unique(id)\n";
 
 /// `probe.parameterized_fixture(target, body)["source"]` (`G_emission_table_bag`'s header).
 pub fn parameterized(target: &str, body: &str) -> String {

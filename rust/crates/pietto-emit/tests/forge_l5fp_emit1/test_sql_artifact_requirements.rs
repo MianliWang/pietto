@@ -117,6 +117,8 @@ fn refused(changed: EmissionArtifactBase, request: &Arc<PreparedEmission>, id: &
         blockers: vec![],
         cli_errors: vec![],
         family: None,
+        written: Default::default(),
+        changed: Default::default(),
     });
     let document = public(&outcome);
     assert_eq!(text(field(&document, "status")), "BLOCKED", "{id}");
@@ -407,6 +409,8 @@ fn graft_request(
         input_blockers: request.input_blockers.clone(),
         scalar_meaning: request.scalar_meaning.clone(),
         rewrite: request.rewrite.clone(),
+        early: request.early,
+        proven: Default::default(),
     };
     change(&mut copy);
     Arc::new(copy)
@@ -519,6 +523,52 @@ fn retained_contract_requires_exact_premises_and_field_descriptions() {
                 after,
             );
         }
+    }
+}
+
+#[test]
+fn ordinal_errors_follow_field_order_for_known_and_missing_sources() {
+    use pietto_emit::_project::project_sql_emission_contract::{
+        Preparation, prepare_project_sql_emission,
+    };
+
+    let case = built("postgres", "G_emission_table_bag");
+    let request = &case.artifact().request;
+    let contract = std::str::from_utf8(&request.normalized_bytes)
+        .unwrap()
+        .replace(r#""ordinal":1"#, r#""ordinal":18446744073709551616"#)
+        .replace(r#""ordinal":2"#, r#""ordinal":18446744073709551616"#)
+        .replace(r#""ordinal":3"#, r#""ordinal":-1"#)
+        .replace(r#""ordinal":4"#, r#""ordinal":0"#);
+    let missing = contract.replace(r#""name":"rows""#, r#""name":"missing""#);
+    for (doc, first) in [
+        (contract, "sources/0/fields/1/ordinal"),
+        (missing, "sources/0/selector"),
+    ] {
+        let Preparation::Failure(failure) = prepare_project_sql_emission(
+            &request.arena,
+            &request.verification,
+            doc.as_bytes(),
+            Some(request.target_request.clone()),
+            request.scalar_meaning.clone(),
+            false,
+        ) else {
+            panic!("invalid field ordinals")
+        };
+        let paths: Vec<_> = failure
+            .errors
+            .iter()
+            .map(|error| error.path.as_ref().unwrap().as_str().unwrap())
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                first,
+                "sources/0/fields/2/ordinal",
+                "sources/0/fields/3/ordinal",
+                "sources/0/fields/4/ordinal",
+            ]
+        );
     }
 }
 
@@ -974,6 +1024,8 @@ fn test_membership_enforcement_and_ordinary_risk_keep_their_meanings() {
             blockers: outcome.blockers.clone(),
             cli_errors: outcome.cli_errors.clone(),
             family: outcome.family.clone(),
+            written: Default::default(),
+            changed: Default::default(),
         }));
         assert_eq!(text(field(&lost, "status")), "BLOCKED");
         let blocker = first(field(&lost, "blockers"));
@@ -1278,6 +1330,7 @@ fn test_forward_and_reverse_queries_preserve_every_occurrence() {
 /// tests/test_sql_artifact_requirements.py::test_parameter_and_result_chains_through_the_view
 #[test]
 fn test_parameter_and_result_chains_through_the_view() {
+    let _floats = pietto_syntax::forge_float_literals::read();
     for target in TARGETS {
         let case = built(target, "R_fixed_direct");
         let view = view_of(&case);

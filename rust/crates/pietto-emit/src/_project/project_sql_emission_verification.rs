@@ -11,10 +11,12 @@
     clippy::enum_variant_names
 )] // Python names kept (RS-6)
 
-use pyvalue::PyInt;
 use pyvalue::json::Value;
+use pyvalue::{PyInt, PyStr};
 
-use pietto_ast::ast_nodes::{Ast, Expr, NodeKind, SetOperationKind, SetOperationQuantifier};
+use pietto_ast::ast_nodes::{
+    Ast, Expr, NodeId, NodeKind, SetOperationKind, SetOperationQuantifier,
+};
 use pietto_plan::_project::project_sql_emission_parameters::{
     self as parameters, PyValue, ValueNode,
 };
@@ -30,10 +32,12 @@ use crate::_project::project_sql_emission_ast::{
 use crate::_project::project_sql_emission_contract::{
     BoundSource, PreparedEmission, ResourceLimits,
 };
+use crate::_project::project_sql_emission_enums as enums;
 use crate::_project::project_sql_emission_joins::{JoinBody, JoinInput, JoinOutput};
 use crate::_project::project_sql_emission_nested::{self as nested, CollectColumn, GroupColumn};
 use crate::_project::project_sql_emission_rendering::{RenderedSQL, Subject as RenderSubject};
 use crate::_project::project_sql_emission_results::PortObject;
+use crate::_project::project_sql_emission_rows::ReadCast;
 use crate::_project::project_sql_emission_rows::StageColumn;
 use crate::_project::project_sql_emission_rows::{
     self as rows, Realization, RowValue, dict, dict_eq,
@@ -70,15 +74,22 @@ use pietto_plan::_project::project_sql_plan_values::{
     ProjectSQLValuesBody, ProjectSQLValuesColumn,
 };
 use pietto_plan::_project::project_sql_plan_windows::ProjectSQLWindowPolicy;
+use pietto_project_core::_project::query_parameters::declared_decimal;
 use pietto_sql::sql::mysql_zeros::{Kept, Operand, ZeroTest, range_test, zero_test};
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 mod aggregates;
 mod collect;
 pub(super) mod decimals;
+mod durations;
+mod fractions;
 mod joins;
+mod left_out;
 mod literals;
+mod names;
+mod quantiles;
 mod reads;
 mod requirements;
 mod results;
@@ -90,8 +101,10 @@ mod select;
 mod sets;
 mod stages;
 mod tokens;
+mod types;
 mod values;
 mod windows;
+mod zones;
 
 use aggregates::readables_of;
 pub use aggregates::{
@@ -115,8 +128,7 @@ pub use literals::{
 pub use reads::{_block_scope_column, _block_scopes, _verify_block_membership};
 pub use requirements::{verify_row_generated_requirements, verify_row_requirements};
 pub use results::{
-    _KNOWN_EXPRESSIONS, _computed_order_inputs_visible, _result_carrier, _result_ports,
-    _same_order_expression, _verify_result_body,
+    _KNOWN_EXPRESSIONS, _result_carrier, _result_ports, _same_order_expression, _verify_result_body,
 };
 pub use row_query::{_row_reads, verify_row_query};
 use row_query::{ByJoin, DefinitionBlocks, Produced, ensure, listed, origin_port_is, ports_are};
@@ -193,15 +205,26 @@ pub fn bound(ast: &Ast, request: &PreparedEmission) -> bool {
 /// arena.
 #[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 pub fn prepared_current(ast: &Ast, request: &PreparedEmission) -> Result<bool, Raised> {
+    if !bound(ast, request) {
+        return Ok(false);
+    }
+    let check = || match _prepared_current(ast, request) {
+        Ok(true) => Ok(()),
+        found => Err(found),
+    };
+    (request.proven)
+        .once("project_sql_emission_verification.prepared_current", check)
+        .map_or_else(|found| found, |()| Ok(true))
+}
+
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+fn _prepared_current(ast: &Ast, request: &PreparedEmission) -> Result<bool, Raised> {
     use pietto_plan::_project::project_sql_plan_requirements::verify_project_sql_requirement_report;
     use pietto_plan::_project::project_sql_plan_source_maps::verify_project_sql_source_map;
     use pietto_plan::_project::project_sql_plan_target_assessment::verify_project_sql_target_assessment;
     use pietto_plan::_project::project_sql_plan_verification::verify_project_sql_plan;
     use pietto_plan::py::ProjectSQLPlanOrProjectSQLPlanUnavailable as Plan;
     let checked = &request.verification;
-    if !bound(ast, request) {
-        return Ok(false);
-    }
     if !matches!(checked.plan, Plan::ProjectSQLPlan(_))
         || !verify_project_sql_plan(
             ast,
@@ -474,6 +497,12 @@ pub fn _structural_blockers(
 /// The byte verifiers' token reader (Python's `take` closure over `events`, `offset`, `data`,
 /// `subjects` and `quote`): each event must own exactly the next bytes, with its source-map
 /// origins and, for an identifier, the quoted spelling of `expected`.
+/// The tokens from the first one of a value on.
+#[derive(Clone)]
+pub(crate) struct OpenDecimal<'a>(
+    std::slice::Iter<'a, Arc<crate::_project::project_sql_emission_rendering::RenderingEvent>>,
+);
+
 pub(crate) struct Tokens<'a> {
     data: &'a [u8],
     events:
@@ -570,12 +599,40 @@ pub fn _verify_base_structure(
     request: &Arc<PreparedEmission>,
     guarded: Option<&dyn crate::ports::GuardPort>,
 ) -> Vec<&'static str> {
-    use crate::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery as Q;
-    let mut issues = Vec::new();
     let Some(base) = base else {
         // Not accepted: Python's AttributeError on a foreign object's fields ends the same.
         return vec!["plan_ast_correspondence", "artifact_structure"];
     };
+    // The mark is of the ordinary profile: the recovery profile refuses more of the same artifact.
+    let whole = guarded.is_some()
+        || !Arc::ptr_eq(&base.request, request)
+        || super::project_sql_emission_rows::another_profile();
+    // Test seam: what a replaced function lets through says nothing of the artifact.
+    #[cfg(feature = "forge-hooks")]
+    let whole = whole || crate::_project::forge_hooks::patched();
+    if whole {
+        return _base_issues(base, request, guarded);
+    }
+    let check = || match _base_issues(base, request, None) {
+        issues if issues.is_empty() => Ok(()),
+        issues => Err(issues),
+    };
+    (base.proven)
+        .once(
+            "project_sql_emission_verification._verify_base_structure",
+            check,
+        )
+        .err()
+        .unwrap_or_default()
+}
+
+fn _base_issues(
+    base: &crate::_project::project_sql_emission::EmissionArtifactBase,
+    request: &Arc<PreparedEmission>,
+    guarded: Option<&dyn crate::ports::GuardPort>,
+) -> Vec<&'static str> {
+    use crate::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery as Q;
+    let mut issues = Vec::new();
     let ast = &*base.arena;
     let rows_query = matches!(base.ast, Q::SQLRowQuery(_) | Q::SQLJoinQuery(_));
     let checked = (|| -> Check<()> {
@@ -667,6 +724,10 @@ pub fn _same_column_image(actual: &StageColumn, expected: &StageColumn) -> bool 
         && is(&actual.literal, &expected.literal)
         && scope
         && is(&actual.window, &expected.window)
+        && match (&actual.mean, &expected.mean) {
+            (Some(actual), Some(expected)) => _same_realization(actual, expected),
+            (actual, expected) => actual.is_none() && expected.is_none(),
+        }
         && _same_origin(actual.aggregate.as_deref(), expected.aggregate.as_deref())
 }
 
@@ -679,6 +740,27 @@ pub fn _same_read(actual: &StageColumn, expected: &StageColumn) -> bool {
             (Some(a), Some(b)) => _same_realization(a, b),
             _ => false,
         }
+}
+
+/// A key of GROUP BY or DISTINCT as the statement shows it: with the binary COLLATE, which a Text
+/// takes where its own collation orders in another way.
+fn _shown_key(family: &str, realization: &Arc<Realization>) -> Arc<Realization> {
+    let (binary, target): (&[&str], _) = match family {
+        "postgres" => (&["C", "POSIX", "ucs_basic", "pg_c_utf8"], "C"),
+        "mysql" => (&["utf8mb4_0900_bin"], "utf8mb4_0900_bin"),
+        _ => return realization.clone(),
+    };
+    let own = match realization.domain.get("collation") {
+        Some(Value::Str(name)) => !name.as_str().is_some_and(|name| binary.contains(&name)),
+        _ => false,
+    };
+    let mut shown = (**realization).clone();
+    if realization.tag == "Text" && own {
+        for (key, value) in [("collation", target), ("padding", "NO PAD")] {
+            (shown.domain).insert(key.to_owned(), Value::Str(PyStr::from(value)));
+        }
+    }
+    Arc::new(shown)
 }
 
 /// py: `_project/project_sql_emission_verification.py:2304`
@@ -777,6 +859,7 @@ pub fn _same_realization(actual: &Realization, expected: &Realization) -> bool {
         && dict_eq(&actual.storage, &expected.storage)
         && dict_eq(&actual.domain, &expected.domain)
         && actual.proven_int_range == expected.proven_int_range
+        && actual.origins == expected.origins
         && actual.binding == expected.binding
         && actual.obligation == expected.obligation
 }
@@ -824,6 +907,7 @@ pub struct State {
     pub nodes: i64,
     pub symbols: Vec<Arc<SQLSymbol>>,
     pub block_reads: Vec<Arc<ProjectSQLExpressionBlockUse>>,
+    pub repeated: OnceCell<HashSet<NodeId>>,
 }
 impl State {
     /// `check` of what the SQL writes again: the inventory counts the first writing alone.

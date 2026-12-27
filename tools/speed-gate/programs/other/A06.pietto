@@ -1,0 +1,12 @@
+from "binding.pietto" import source events
+
+query firsts:
+    from events
+    select kind, amount_cents
+    qualify row_number() window(partition by event_id order by ingest_id) == 1
+
+query a06:
+    from firsts
+    group by kind
+    select kind, events = count(), amount_cents = sum(amount_cents)
+    order by kind

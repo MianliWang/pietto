@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import pytest
 
-from pietto.parser_api import parse_source
+from _pietto_semantic_check import diagnostics
 
 IDENTITIES = (
     "row_number",
@@ -49,6 +49,4 @@ def test_every_selected_window_output_still_requires_an_explicit_alias(
         "    select:\n"
         f"        {call} window(order by id)\n"
     )
-    parsed = parse_source(source)
-    assert parsed.diagnostics
-    assert {item.code for item in parsed.diagnostics} == {"PIE-P1000"}
+    assert "PIE-S2103" in {item.code for item in diagnostics(source)}

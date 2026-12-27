@@ -9,7 +9,7 @@
 //! before the parse are not counted: they matter only below about 100 frames.
 #![allow(non_snake_case)] // Python's module constants that became functions keep their names
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
@@ -22,8 +22,8 @@ use pietto_project_core::_project::model::{
     _is_valid_project_root_package_path, ProjectCapabilityEnvironmentConfig,
     ProjectCapabilityProfileDeclaration, ProjectCapabilityProfileFactDeclaration,
     ProjectCapabilityTargetSelection, ProjectConfig, ProjectConfigLoadResult, ProjectConfigPath,
-    ProjectDiscoveryError, ProjectDiscoveryErrorKind, ProjectRoot, ProjectRootPackageActivation,
-    ProjectSourceConfig,
+    ProjectContractFiles, ProjectDiscoveryError, ProjectDiscoveryErrorKind, ProjectRoot,
+    ProjectRootPackageActivation, ProjectSourceConfig,
 };
 use pietto_project_core::_project::module_carrier::ProjectCompilationMode;
 use pietto_semantic::semantic::capability_facts::{
@@ -65,7 +65,11 @@ pub const _TOP_LEVEL_KEYS: &[&str] = &[
     "sources",
     "package",
     "capability_environment",
+    "contract",
 ];
+
+/// Native only: the database families that `[contract.FAMILY]` names.
+const _CONTRACT_FAMILIES: &[&str] = &["postgres", "mysql", "duckdb", "sqlite"];
 
 /// py: `_project/config.py:65`
 pub const _SOURCE_KEYS: &[&str] = &["include", "exclude"];
@@ -557,7 +561,13 @@ pub fn _validate_config(
 
     let allowed_keys: &[&str] = match schema_version {
         3 => &["schema_version", "package"],
-        4 => &["schema_version", "package", "capability_environment"],
+        4 => &[
+            "schema_version",
+            "package",
+            "capability_environment",
+            "contract",
+        ],
+        2 => &["schema_version", "sources", "contract"],
         _ => &["schema_version", "sources"],
     };
     if let Some(key) = first_unknown(document, allowed_keys) {
@@ -565,6 +575,24 @@ pub fn _validate_config(
             "Project configuration contains unsupported top-level key: {key}."
         )));
     }
+
+    let contracts = match contract_files(document.get("contract")) {
+        Ok(contracts) => contracts,
+        Err((message, None)) => return Ok(schema_error(&message)),
+        Err((message, Some(path))) => {
+            return Ok(Arc::new(ProjectConfigLoadResult {
+                root: Some(Arc::clone(root)),
+                config_path: Some(Arc::clone(config_path)),
+                config: None,
+                errors: vec![Arc::new(ProjectDiscoveryError {
+                    kind: ProjectDiscoveryErrorKind::ProjectPath,
+                    message,
+                    path: Some(pyvalue::PyStr::from(path)),
+                })],
+                pinned_root: Some(Arc::clone(pinned_root)),
+            }));
+        }
+    };
 
     let frames = frames.saturating_sub(1);
     if matches!(schema_version, 3 | 4) {
@@ -600,6 +628,7 @@ pub fn _validate_config(
             pinned_root,
             schema_version,
             capability_environment.as_ref(),
+            contracts,
         ));
     }
 
@@ -676,6 +705,7 @@ pub fn _validate_config(
         compilation_mode: mode,
         root_package: None,
         capability_environment: None,
+        contracts,
     };
     config.__post_init__().expect("schema-v1/v2 sources config");
     Ok(Arc::new(ProjectConfigLoadResult {
@@ -685,6 +715,80 @@ pub fn _validate_config(
         errors: Vec::new(),
         pinned_root: Some(Arc::clone(pinned_root)),
     }))
+}
+
+/// `[contract]`: the emission contract and the catalog snapshot of each database family, or the
+/// error's message with the path at fault when the message is about one.
+fn contract_files(
+    contract: Option<&Value>,
+) -> Result<BTreeMap<String, ProjectContractFiles>, (String, Option<&str>)> {
+    let mut files = BTreeMap::new();
+    let families = match contract {
+        None => return Ok(files),
+        Some(Value::Table(families)) => families,
+        Some(_) => {
+            return Err((
+                "Project configuration [contract] must be a table.".to_owned(),
+                None,
+            ));
+        }
+    };
+    if let Some(key) = first_unknown(families, _CONTRACT_FAMILIES) {
+        return Err((
+            format!(
+                "Project [contract] contains unsupported key: {key}. It holds one table for each \
+                 database family: [contract.postgres], [contract.mysql], [contract.duckdb] or \
+                 [contract.sqlite]."
+            ),
+            None,
+        ));
+    }
+    for family in _CONTRACT_FAMILIES {
+        let table = match families.get(*family) {
+            None => continue,
+            Some(Value::Table(table)) => table,
+            Some(_) => {
+                return Err((
+                    format!("Project [contract.{family}] must be a table."),
+                    None,
+                ));
+            }
+        };
+        if let Some(key) = first_unknown(table, &["emission_contract", "snapshot"]) {
+            return Err((
+                format!("Project [contract.{family}] contains unsupported key: {key}."),
+                None,
+            ));
+        }
+        let path = |key: &str| match table.get(key) {
+            None => Ok(None),
+            Some(Value::Str(path)) if !path.is_empty() => {
+                if path != "." && _is_valid_project_root_package_path(path) {
+                    Ok(Some(path.clone()))
+                } else {
+                    Err((
+                        format!(
+                            "Project [contract.{family}].{key} must be a normalized \
+                             project-relative file path."
+                        ),
+                        Some(path.as_str()),
+                    ))
+                }
+            }
+            Some(_) => Err((
+                format!("Project [contract.{family}].{key} must be a non-empty string."),
+                None,
+            )),
+        };
+        files.insert(
+            (*family).to_owned(),
+            ProjectContractFiles {
+                emission_contract: path("emission_contract")?,
+                snapshot: path("snapshot")?,
+            },
+        );
+    }
+    Ok(files)
 }
 
 /// The items of a `list` when all are `str`.
@@ -1569,6 +1673,7 @@ pub fn _validate_root_package_config(
     pinned_root: &Arc<ProjectPinnedRoot>,
     schema_version: i64,
     capability_environment: Option<&Arc<ProjectCapabilityEnvironmentConfig>>,
+    contracts: BTreeMap<String, ProjectContractFiles>,
 ) -> Arc<ProjectConfigLoadResult> {
     let schema_error = |message: &str| _schema_error(root, config_path, message, pinned_root);
     let Some(Value::Table(package)) = package else {
@@ -1623,6 +1728,7 @@ pub fn _validate_root_package_config(
         compilation_mode: ProjectCompilationMode::PackageRoot,
         root_package: Some(Arc::new(activation)),
         capability_environment: capability_environment.cloned(),
+        contracts,
     };
     config.__post_init__().expect("schema-v3/v4 package config");
     Arc::new(ProjectConfigLoadResult {

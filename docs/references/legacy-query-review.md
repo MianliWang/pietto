@@ -6,6 +6,10 @@ parameter types, schema and privileges. Keep the source query, its
 downstream interface and a rollback path. Compilation alone cannot show
 that an existing reader will see the same data.
 
+[`pietto import`](../import.md) lists the SQL files of a directory and converts
+the forms that it knows. It names the place of each construct that it refuses, and
+compares no rows.
+
 ## Compare behavior
 
 On a controlled copy with the same inputs, compare column labels in order,

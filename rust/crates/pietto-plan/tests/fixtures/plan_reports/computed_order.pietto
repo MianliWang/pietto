@@ -1,0 +1,18 @@
+shape Row:
+    id: Int
+    value: Int | None
+    id_key = unique(id)
+source rows: Row = postgres.table("rows")
+query result:
+    from rows
+    let double = value + value
+    select:
+        id
+        next = value + 1
+        named = double
+    order by:
+        value * 2 desc
+        value + 1
+        named nulls first
+        id
+    limit 5

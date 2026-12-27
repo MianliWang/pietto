@@ -5,7 +5,7 @@
 //! `CallerTable` (the caller's PyArrow table as the shell hands it over).
 //!
 //! Python's `monkeypatch` of the route's names is `forge_hooks::patch` under the same name
-//! (`_duckdb.MAX_ROWS`, ...); its recording driver `_recorded` and the hooks on an attempt's
+//! (`_duckdb.READ_BACK`, ...); its recording driver `_recorded` and the hooks on an attempt's
 //! connection, reader and checkpoint are the attempt's `forge` seam (feature `forge-hooks`,
 //! dev-dependency only). The attempt is `_duckdb::prepare`'s, wrapped by `_handle` as
 //! `execute()` wraps it, so a test holds `handle._owner`. The cells that open a session need
@@ -26,8 +26,9 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field, Schema};
 use pietto_emit::_project::forge_hooks::patch;
+use pietto_exec::_project::project_duckdb_result::arrow_name;
 use pietto_execution::execution::_access::{
-    ArrowTable, CallerTable, DuckDBArrowInput, ExecutionLimits,
+    ArrowTable, CallerTable, DuckDBArrowInput, DuckDBArrowResources, ExecutionLimits,
 };
 use pietto_execution::execution::_duckdb::{self as route, DuckDBAttempt};
 use pietto_execution::execution::_handle::{_handle, ResultHandle, execute};
@@ -88,6 +89,9 @@ impl CallerTable for Table {
         (self.read().schema().fields().iter())
             .map(|f| (Some(f.name().clone()), Some(f.data_type().clone())))
             .collect()
+    }
+    fn type_name(&self, index: usize) -> String {
+        arrow_name(self.read().column(index).data_type())
     }
     fn nbytes(&self, index: usize) -> i64 {
         nbytes(self.read().column(index))
@@ -241,6 +245,17 @@ fn run(
     parameters: &Value,
     supported: &[CompiledValue],
 ) -> Result<Arc<ResultHandle>, pietto_execution::execution::_errors::RequestRejected> {
+    run_with(query, access, parameters, &Value::None, supported)
+}
+
+/// [`run`] with `resources=...`.
+fn run_with(
+    query: &Arc<CompiledQuery>,
+    access: &Value,
+    parameters: &Value,
+    resources: &Value,
+    supported: &[CompiledValue],
+) -> Result<Arc<ResultHandle>, pietto_execution::execution::_errors::RequestRejected> {
     pins();
     execute(
         &object(Instance::CompiledQuery(query.clone())),
@@ -253,8 +268,20 @@ fn run(
         &s("stable"),
         &Value::None,
         parameters,
+        resources,
         supported,
     )
+}
+
+/// `DuckDBArrowResources(input_bytes=...)`.
+fn input_bytes(bytes: i64) -> Value {
+    object(Instance::DuckDBArrowResources(Arc::new(
+        DuckDBArrowResources {
+            input_bytes: int(bytes),
+            memory_bytes: Value::None,
+            threads: Value::None,
+        },
+    )))
 }
 
 /// `_refusal(query, access=..., parameters=...)`: the (code, detail) of the request's refusal.
@@ -293,24 +320,10 @@ fn attempt(
         &s("stable"),
         &Value::None,
         pairs,
+        None,
         &supported(),
     )
     .unwrap_or_else(|failure| panic!("prepared: {failure:?}"))
-}
-
-thread_local! {
-    /// The patched `MAX_BYTES` and `MAX_ROWS` of this test's thread (the capture runs on it).
-    static MAX_BYTES: Cell<i64> = const { Cell::new(0) };
-    static MAX_ROWS: Cell<i64> = const { Cell::new(0) };
-}
-
-fn max_bytes() -> i64 {
-    MAX_BYTES.get()
-}
-
-#[cfg_attr(not(feature = "duckdb"), allow(dead_code))]
-fn max_rows() -> i64 {
-    MAX_ROWS.get()
 }
 
 /// tests/test_execution_api_duckdb_arrow.py::test_check_seven_refuses_a_forged_template_and_another_code_identity
@@ -339,6 +352,7 @@ fn test_check_seven_refuses_a_forged_template_and_another_code_identity() {
         sql: text.replace(">=", "<=").into_bytes(),
         tokens: e.tokens.clone(),
         document: e.document.clone(),
+        proven: Default::default(),
     };
     assert_ne!(forged.sql, e.sql);
     let p = &*query;
@@ -364,6 +378,7 @@ fn test_check_seven_refuses_a_forged_template_and_another_code_identity() {
         _package_root: p._package_root,
         _inputs: None,
         _bundled: Default::default(),
+        _bundle: Default::default(),
     };
     let (code, detail, _) = refusal(run(&Arc::new(copy), &access, &arguments, &supported()));
     assert_eq!(
@@ -433,9 +448,10 @@ fn test_the_capture_refuses_a_copy_that_shares_the_callers_buffers() {
     );
 }
 
-/// tests/test_execution_api_duckdb_arrow.py::test_the_capture_limits_count_rows_per_input_and_bytes_once_in_all
+/// The byte limit counts each column that the statement reads once, whichever sources read it;
+/// the caller's rows have no limit of their own.
 #[test]
-fn test_the_capture_limits_count_rows_per_input_and_bytes_once_in_all() {
+fn the_capture_limit_counts_the_bytes_of_the_read_columns_once() {
     let query = query("joined");
     let arguments = parameters(&[("least", 0)]);
     let both = || {
@@ -444,29 +460,24 @@ fn test_the_capture_limits_count_rows_per_input_and_bytes_once_in_all() {
             input("customers", customers(&CUSTOMERS)),
         ]
     };
-    let total = |t: &Table| {
-        (0..t.batch.num_columns())
-            .map(|i| nbytes(t.batch.column(i)))
-            .sum::<i64>()
+    // `orders`' id, amount and note, and all of `customers`.
+    let first = |t: &Table| (0..3).map(|i| nbytes(t.batch.column(i))).sum::<i64>();
+    let selected = first(&orders(&ROWS)) + first(&customers(&CUSTOMERS));
+    let within = |bytes: i64| {
+        let inputs = access(&both());
+        run_with(
+            &query,
+            &inputs,
+            &arguments,
+            &input_bytes(bytes),
+            &supported(),
+        )
     };
-    let selected = total(&orders(&ROWS)) + total(&customers(&CUSTOMERS));
-    let _rows = patch::<fn() -> i64>("_duckdb.MAX_ROWS", || ROWS.len() as i64);
-    let _bytes = patch::<fn() -> i64>("_duckdb.MAX_BYTES", max_bytes);
-    MAX_BYTES.set(selected);
-    // Both inputs are read in all, `customers` by two sources: its bytes count once.
-    let handle =
-        run(&query, &access(&both()), &arguments, &supported()).expect("within the limits");
+    // `customers` is read by two sources: its bytes count once.
+    let handle = within(selected).expect("within the limits");
     handle.close();
-    MAX_BYTES.set(selected - 1);
-    assert_eq!(refused(&query, &both(), &arguments), limit());
-    MAX_BYTES.set(1 << 40);
-    let mut six = CUSTOMERS.to_vec();
-    six.extend([(20, "y", Some(1.0)), (25, "z", Some(1.0))]);
-    let inputs = [
-        input("orders", orders(&ROWS)),
-        input("customers", customers(&six)),
-    ];
-    assert_eq!(refused(&query, &inputs, &arguments), limit());
+    let (code, detail, _) = refusal(within(selected - 1));
+    assert_eq!((code, detail), limit());
 }
 
 /// tests/test_execution_api_duckdb_arrow.py::test_a_shadowed_or_unowned_duckdb_module_is_refused_before_any_session
@@ -789,15 +800,12 @@ mod engine {
                 let owned = owned.as_ref().expect("captured");
                 assert_eq!(
                     owned.iter().map(names).collect::<Vec<_>>(),
-                    [
-                        vec!["c0", "c1", "c2", "c3", "c4"],
-                        vec!["c5", "c6", "c7"],
-                        vec!["c8", "c9", "c10"]
-                    ]
+                    // Only what the statement reads, by the numbers of all declared fields.
+                    [vec!["c0", "c1", "c2"], vec!["c5", "c6"], vec!["c8", "c10"]]
                 );
-                for (left, right) in owned[1].columns().iter().zip(owned[2].columns()) {
-                    assert_eq!(value_buffer(left), value_buffer(right));
-                }
+                // `customers.id` and `buyers.id` are one column of one input.
+                let ids = [1, 2].map(|source| value_buffer(owned[source].column(0)));
+                assert_eq!(ids[0], ids[1]);
             }
             let batches = read(&handle).expect("rows");
             assert_eq!(bag(&batches), expected);
@@ -833,10 +841,7 @@ mod engine {
             let owned = owned.as_ref().expect("captured");
             assert_eq!(
                 owned.iter().map(names).collect::<Vec<_>>(),
-                [
-                    vec!["c0", "c1", "c2", "c3", "c4"],
-                    vec!["c5", "c6", "c7", "c8", "c9"]
-                ]
+                [vec!["c0", "c1", "c4"], vec!["c5", "c6", "c9"]]
             );
             for (left, right) in owned[0].columns().iter().zip(owned[1].columns()) {
                 assert_eq!(value_buffer(left), value_buffer(right));
@@ -868,21 +873,23 @@ mod engine {
         want.push(call(&["close"]));
         assert_eq!(calls(&attempt), want);
         let table = orders(&PARENTED);
-        let total: i64 = (0..table.batch.num_columns())
+        let total: i64 = [0, 1, 4]
             .map(|i| nbytes(table.batch.column(i)))
+            .iter()
             .sum();
-        let _rows = patch::<fn() -> i64>("_duckdb.MAX_ROWS", max_rows);
-        let _bytes = patch::<fn() -> i64>("_duckdb.MAX_BYTES", max_bytes);
-        MAX_ROWS.set(PARENTED.len() as i64);
-        MAX_BYTES.set(total);
-        run(&query, &access(&one()), &Value::None, &supported())
-            .expect("within")
-            .close();
-        MAX_BYTES.set(total - 1);
-        assert_eq!(refused(&query, &one(), &Value::None), limit());
-        MAX_BYTES.set(total);
-        MAX_ROWS.set(PARENTED.len() as i64 - 1);
-        assert_eq!(refused(&query, &one(), &Value::None), limit());
+        let within = |bytes: i64| {
+            let inputs = access(&one());
+            run_with(
+                &query,
+                &inputs,
+                &Value::None,
+                &input_bytes(bytes),
+                &supported(),
+            )
+        };
+        within(total).expect("within").close();
+        let (code, detail, _) = refusal(within(total - 1));
+        assert_eq!((code, detail), limit());
     }
 
     /// tests/test_execution_api_duckdb_arrow.py::test_batches_have_the_compiled_schema_and_follow_the_limits
@@ -1322,8 +1329,8 @@ mod engine {
     /// tests/test_execution_api_duckdb_arrow.py::test_a_cancel_during_a_batch_read_is_observed_through_its_oserror
     ///
     /// The cancel ends the attempt `CANCELLED` with the transaction `UNKNOWN`, the interrupt sent,
-    /// after the second read. That the second read itself raises the interrupt (`OSError`,
-    /// observed, one batch) is the test below.
+    /// after the second read. That the second read itself raises the interrupt
+    /// (`InterruptException`, observed, one batch) is the test below.
     #[test]
     fn test_a_cancel_during_a_batch_read_is_observed_through_its_oserror() {
         let (_, _, reads) = cancelled_during_a_read();
@@ -1332,29 +1339,23 @@ mod engine {
 
     /// tests/test_execution_api_duckdb_arrow.py::test_a_cancel_during_a_batch_read_is_observed_through_its_oserror
     ///
-    /// The read after the interrupt raises it as `OSError` (primary `("query", "OSError")`,
-    /// observed, one batch), as the 0.2.3 package's one engine task per batch does: pietto-drivers'
-    /// reader raises a recorded interrupt before it hands out rows it already holds
-    /// (DV-l5fp-exec3-2, fixed by lane drvddcancel).
+    /// The read after the interrupt raises it with the engine's class (primary
+    /// `("query", "InterruptException")`, observed, one batch): pietto-drivers' reader raises a
+    /// recorded interrupt before it hands out rows it already holds.
     #[test]
-    fn test_a_read_after_an_interrupt_raises_it_as_oserror() {
+    fn test_a_read_after_an_interrupt_raises_it() {
         let (attempt, failure, reads) = cancelled_during_a_read();
         let o = outcome(&failure);
         assert_eq!(
             primary(&attempt),
-            ("query".to_owned(), "OSError".to_owned())
+            ("query".to_owned(), "InterruptException".to_owned())
         );
         assert!(o.cancel_observed);
         assert_eq!((o.batches, reads), (1, 2));
     }
 
     static ENGINE: [&[&str]; 1] = [&["v2.0.1", "0000000000"]];
-    static SETTINGS: std::sync::LazyLock<Vec<&'static [&'static str]>> =
-        std::sync::LazyLock::new(|| {
-            let mut settings = route::SETTINGS[..route::SETTINGS.len() - 1].to_vec();
-            settings.push(&["pietto_no_such_setting", "1", "1"]);
-            settings
-        });
+    static SET_FIRST: Mutex<&'static [&'static str]> = Mutex::new(&[]);
     type Row = (&'static str, Option<&'static str>);
     static EXTRA: Mutex<Option<Row>> = Mutex::new(None);
 
@@ -1372,7 +1373,7 @@ mod engine {
     ) -> Result<(), pietto_plan::_project::project_sql_plan::Raised> {
         use pietto_exec::_project::project_execution::ExecutionError as E;
         for (distribution, version, _) in pins {
-            match [("pyarrow", "26.0.1")]
+            match [("pyarrow", "27.0.0")]
                 .iter()
                 .find(|(name, _)| name == distribution)
             {
@@ -1398,7 +1399,8 @@ mod engine {
             &ENGINE
         }
         fn settings() -> &'static [&'static [&'static str]] {
-            &SETTINGS
+            let first = *SET_FIRST.lock().expect("a setting");
+            Vec::leak([first].iter().chain(route::SETTINGS).copied().collect())
         }
         let closed = vec![call(&["connect", ":memory:"]), call(&["close"])];
         let case = |patched: Option<pietto_emit::_project::forge_hooks::Patch>,
@@ -1464,12 +1466,17 @@ mod engine {
             closed.clone(),
         );
         let context = ("PIE-R2006", "session_setting_mismatch");
-        case(
-            Some(patch::<Table>("_duckdb.SETTINGS", settings)),
-            false,
-            context,
-            closed.clone(),
-        );
+        // A `SET` that fails, then each of the attempt's own limits changed after the route set it,
+        // which only its own check of the read-back sees.
+        for first in [
+            &["pietto_no_such_setting", "1", "1"],
+            &["threads", "3", "3"],
+            &["memory_limit", "'3GiB'", "3.0 GiB"],
+        ] {
+            *SET_FIRST.lock().expect("a setting") = first;
+            let hook = patch::<Table>("_duckdb.SETTINGS", settings);
+            case(Some(hook), false, context, closed.clone());
+        }
         // A row the engine does not have is refused, never skipped: 2.0.0's name of
         // logging_sink, and an absent row whose stated value is NULL, as enable_profiling's is.
         for extra in [
@@ -1521,15 +1528,19 @@ mod engine {
                 "result",
             ),
         ];
-        // The first batch of 2,048 rows reads, the next overflows while read.
-        cases.push((
-            "SELECT CAST(9223372036854775807 AS BIGINT) - 2048 + CAST(range AS BIGINT) AS \"id\", \
-             NULL AS \"note\" FROM range(4096)"
-                .to_owned(),
-            "PIE-R3003",
-            "OSError",
-            "query",
-        ));
+        // Rows before the overflow: within DuckDB's first buffer it is raised as the statement
+        // opens, after it as a batch is read. The failure is the same.
+        for (before, rows) in [(2048, 4096), (500_000, 1_000_000)] {
+            cases.push((
+                format!(
+                    "SELECT CAST(9223372036854775807 AS BIGINT) - {before} + CAST(range AS BIGINT) \
+                     AS \"id\", NULL AS \"note\" FROM range({rows})"
+                ),
+                "PIE-R3003",
+                "OutOfRangeException",
+                "query",
+            ));
+        }
         for (sql, code_, cause, phase) in cases {
             let (attempt, handle) = projection_sql(&ExecutionLimits::default(), &sql);
             let failure = failed(&handle);
@@ -1546,6 +1557,48 @@ mod engine {
             );
             assert_eq!(o.transaction, "UNKNOWN");
             assert_eq!(calls(&attempt), both(opened(), ended()));
+            // The column of a refused value is named; another label belongs to none.
+            let value = code_ == "PIE-R3005" && !sql.contains("\"ID\"");
+            assert_eq!(f.column.as_deref(), value.then_some("id"), "{sql}");
+        }
+    }
+
+    /// A statement that needs more than its `memory_limit` says which limit ended it, whether
+    /// DuckDB raises it before the first batch or while one is read.
+    #[test]
+    fn a_statement_beyond_the_memory_limit_names_the_limit() {
+        const GIB: i64 = 1 << 30;
+        let list = "SELECT CAST(length(list(range)) AS BIGINT) AS \"id\", NULL AS \"note\" \
+                    FROM range(200000000)";
+        for sql in [
+            list.to_owned(),
+            format!(
+                "SELECT CAST(range AS BIGINT) AS \"id\", NULL AS \"note\" FROM range(4096) \
+                 UNION ALL {list}"
+            ),
+        ] {
+            let mut owner = attempt(
+                &query("projection"),
+                &[input("orders", orders(&ROWS))],
+                &ExecutionLimits::default(),
+                &Value::None,
+            );
+            assert_eq!(owner.resources.memory_bytes, 2 * GIB);
+            owner.resources.memory_bytes = GIB;
+            owner._sql = sql.clone();
+            let (_, handle) = prepared(owner);
+            let failure = failed(&handle);
+            let f = &failure.failure;
+            assert_eq!(
+                (f.code.as_str(), f.detail.as_deref(), f.phase.as_deref()),
+                ("PIE-R3003", Some("memory_limit_exceeded"), Some("query")),
+                "{sql}"
+            );
+            let text = f.__str__().expect("a text");
+            assert!(
+                text.contains("resources=DuckDBArrowResources(memory_bytes=...)"),
+                "{text}"
+            );
         }
     }
 

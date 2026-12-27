@@ -11,7 +11,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use indexmap::IndexMap;
 use pietto_exec::_project::project_execution_template::{bind_values, named_values};
 use pietto_exec::_project::project_public_r2_proposal::{R2SourceInput, retained_requirements};
-use pietto_exec::_project::project_refinement::{_prepare_refinement, RefinedQuery, TieRefinement};
+use pietto_exec::_project::project_refinement::{
+    _prepare_refinement, _readable_first_page, RefinedQuery, TieRefinement,
+};
 use pietto_exec::_project::project_refinement_rendering::{UseOwnerValue, render};
 use pietto_exec::_project::project_refinement_verification::{
     _page_coordinates, _placeholders, page_syntax, verify_native,
@@ -29,7 +31,7 @@ use pyvalue::{PyInt, PyStr};
 const CLOCK: &str = "2026-11-13 10:00:00.123456";
 
 /// `write_temporal_example(directory)`'s `main.pietto`.
-const MAIN: &str = "shape Item:\n    id: Int\n    label: Text\n    stamp: Timestamp\n    \
+const MAIN: &str = "shape Item:\n    id: Int\n    label: Text\n    id_key = unique(id)\n    stamp: Timestamp\n    \
 opt: Timestamp | None\n\nsource items: Item = postgres.table(\"fixture.items\")\n\n\
 table active_items:\n    from items\n    where id > 1\n    select:\n        id\n        label\n";
 /// Its `contract.json`.
@@ -108,20 +110,21 @@ fn supported() -> Vec<CompiledValue> {
         .collect()
 }
 
-/// `live_refinement(project, name, kind=, parameters=)` on PostgreSQL.
+/// `live_refinement(project, name, kind=, parameters=)`, for the target of its contract.
 fn live_refinement(
     project: &Path,
     name: &str,
     kind: &str,
     parameters: &[(&str, i64)],
 ) -> Result<Arc<RefinedQuery>, Raised> {
+    let contract = std::fs::read_to_string(project.join("contract.json")).expect("contract.json");
+    let family = if contract.contains(r#""family": "mysql""#) {
+        "mysql"
+    } else {
+        "postgres"
+    };
     let values = (parameters.iter()).map(|(k, v)| (*k, PyValue::Int(PyInt::from(*v))));
-    refinement(
-        project,
-        name,
-        (kind, "postgres", "preserve"),
-        values.collect(),
-    )
+    refinement(project, name, (kind, family, "preserve"), values.collect())
 }
 
 /// The R2 refinement of the compiled live query, a (kind, dialect, literal policy), bound to its
@@ -289,12 +292,14 @@ fn test_r2_pages_bind_one_statement_clock_for_every_now_read() {
     }
 }
 
-/// tests/test_execution_refinement.py::test_a_statement_clock_needs_a_now_read_that_r2_reads
+/// tests/test_execution_refinement.py::test_a_statement_clock_needs_a_now_read_that_r2_reads,
+/// which stands in any value of the query.
 #[test]
-fn test_a_statement_clock_needs_a_now_read_that_r2_reads() {
+fn test_a_statement_clock_needs_a_now_read() {
     let project = now_project(
         "table plain:\n    from items\n    select:\n        id\n\
-         table day:\n    from items\n    select:\n        id\n        day = date_of(now())\n",
+         table day:\n    from items\n    select:\n        id\n        day = date_of(now())\n\
+         table unread:\n    from day\n    select:\n        id\n",
         CONTRACT,
     );
     let plain = live_refinement(&project, "plain", "table", &[]).expect("plain");
@@ -319,9 +324,118 @@ fn test_a_statement_clock_needs_a_now_read_that_r2_reads() {
         Some(&clock()),
     )
     .expect("render");
-    check(
-        verify_native(&native, &day, None, Some(2), Some(&clock())),
-        "REFINEMENT_NATIVE_SQL",
+    let read = verify_native(&native, &day, None, Some(2), Some(&clock()));
+    assert!(read.is_ok(), "{read:?}");
+    // No SQL holds the `now()` of a column that nothing reads.
+    let unread = live_refinement(&project, "unread", "table", &[]).expect("unread");
+    _readable_first_page(&unread).expect("a page without a clock");
+}
+
+/// A page writes a header parameter as the emitted SQL does wherever it stands, and binds its
+/// value there: in a list, as the LIMIT and as an argument of a window function.
+#[test]
+fn a_page_takes_a_header_parameter_at_every_place() {
+    let project = now_project(
+        "query first(low: Int, shift: Int, most: Int):\n    from items\n    \
+         where id in (low, 7) or id > low\n    select:\n        id\n        \
+         before = lag(id, shift) window(order by id)\n    order by id\n    limit most\n",
+        CONTRACT,
+    );
+    let values = [("low", 3), ("shift", 2), ("most", 5)];
+    let query = live_refinement(&project, "first", "query", &values).expect("first");
+    let (statement, controls) = page_syntax(&query, None, 9).expect("page");
+    let native = render(&Arc::new(statement), &query.original, &controls, None, None);
+    let native = native.expect("render");
+    let read = verify_native(&native, &query, None, Some(9), None);
+    assert!(read.is_ok(), "{read:?}");
+    let sql = String::from_utf8(native.sql.clone()).expect("UTF-8");
+    let emitted = match query.original.fields() {
+        ArtifactFields::Project(a) => &a.rendered.sql,
+        ArtifactFields::Compiled(a) => &a.rendered.sql,
+    };
+    let emitted = String::from_utf8(emitted.clone()).expect("UTF-8");
+    let limit = &emitted[emitted.rfind(" LIMIT ").expect("a LIMIT")..];
+    assert!(sql.contains(limit), "{limit}: {sql}");
+    assert!(sql.contains(" AS pg_catalog.int4)) OVER ("), "{sql}");
+    let sent: Vec<i64> = (native.arguments.iter())
+        .map(|value| match value {
+            PyValue::Int(n) => n.decimal_unlimited().parse().expect("an i64"),
+            _ => panic!("an Int"),
+        })
+        .collect();
+    assert_eq!(sent, [3, 2, 5, 9], "{sql}");
+    _readable_first_page(&query).expect("the form of the emitted SQL");
+}
+
+/// A page binds the header parameter that gives the offset of a frame, which can be 0.
+#[test]
+fn a_page_takes_a_header_parameter_as_a_frame_offset() {
+    for frame in [
+        "rows reach preceding",
+        "rows between reach following and unbounded following",
+        "groups between reach preceding and reach following",
+    ] {
+        let project = now_project(
+            &format!(
+                "query framed(reach: Int):\n    from items\n    select:\n        id\n        \
+                 near = first_value(id) window(order by id {frame})\n"
+            ),
+            CONTRACT,
+        );
+        for reach in [0, 2] {
+            let values = [("reach", reach)];
+            let query = live_refinement(&project, "framed", "query", &values).expect(frame);
+            let (statement, controls) = page_syntax(&query, None, 9).expect("page");
+            let native = render(&Arc::new(statement), &query.original, &controls, None, None);
+            let mut native = native.expect(frame);
+            let read = verify_native(&native, &query, None, Some(9), None);
+            assert!(read.is_ok(), "{frame}: {read:?}");
+            let sent: Vec<_> = native.arguments.iter().map(debug).collect();
+            let expected = [reach, 9].map(|n| debug(&PyValue::Int(PyInt::from(n))));
+            assert_eq!(sent, expected, "{frame}");
+            _readable_first_page(&query).expect(frame);
+            let sql = String::from_utf8(native.sql.clone()).expect("UTF-8");
+            native.sql = sql.replacen("$1", "$2", 1).into_bytes();
+            assert_ne!(native.sql, sql.into_bytes(), "{frame}");
+            let read = verify_native(&native, &query, None, Some(9), None);
+            assert!(read.is_err(), "{frame}");
+        }
+    }
+}
+
+/// A page costs as much for each bound value however many there are, so a list of bound values takes
+/// about as long as one of literals.
+#[test]
+fn a_page_of_many_bound_values_takes_as_long_as_one_of_literals() {
+    let list: Vec<String> = (0..2000).map(|n| n.to_string()).collect();
+    let text = format!(
+        "query listed:\n    from items\n    where id in ({})\n    select:\n        id\n",
+        list.join(", ")
+    );
+    let project = now_project(&text, CONTRACT);
+    let query = |policy| {
+        let listed = ("query", "postgres", policy);
+        refinement(&project, "listed", listed, Vec::new()).expect(policy)
+    };
+    let page = |query: &RefinedQuery, uses| {
+        let started = std::time::Instant::now();
+        let (statement, controls) = page_syntax(query, None, 9).expect("page");
+        let native = render(&Arc::new(statement), &query.original, &controls, None, None);
+        let native = native.expect("render");
+        verify_native(&native, query, None, Some(9), None).expect("read");
+        assert_eq!(native.uses.len(), uses);
+        started.elapsed()
+    };
+    let (literals, bound) = (query("preserve"), query("bind-safe"));
+    // In turns, so that other tests slow both alike.
+    let times: Vec<_> = (0..5)
+        .map(|_| (page(&literals, 1), page(&bound, 2001)))
+        .collect();
+    let literals = times.iter().map(|time| time.0).min().expect("a time");
+    let bound = times.iter().map(|time| time.1).min().expect("a time");
+    assert!(
+        bound < 5 * literals,
+        "{bound:?} bound, {literals:?} as literals"
     );
 }
 
@@ -390,6 +504,65 @@ fn a_page_of_float_totals_is_read() {
         verify_native(&native, &query, None, Some(2), None),
         "REFINEMENT_NATIVE_SQL",
     );
+}
+
+/// R2 reads the SQL of a grouped Float `min` and `max` on both targets, each with the ` + 0e0`
+/// that gives it one zero, and no page without it. An extreme of another type has none.
+#[test]
+fn a_page_of_float_extremes_is_read() {
+    let contract = CONTRACT.replace(
+        r#""storage": {"kind": "pg_timestamp", "fractional_seconds": 6}, "nullable": true, "domain": {"kind": "timestamp"}"#,
+        r#""storage": {"kind": "pg_float8"}, "nullable": true, "domain": {"kind": "finite_float", "format": "binary64"}"#,
+    );
+    let mysql = [
+        (
+            r#""family": "postgres", "release": "18.6""#,
+            r#""family": "mysql", "release": "8.4.12""#,
+        ),
+        ("pg_int8", "my_bigint"),
+        ("pg_float8", "my_double"),
+        (
+            r#""kind": "pg_text"}"#,
+            r#""kind": "my_varchar", "length": 64}"#,
+        ),
+        (
+            r#""encoding": "UTF8", "collation": "C""#,
+            r#""encoding": "utf8mb4", "collation": "utf8mb4_0900_bin""#,
+        ),
+        ("pg_timestamp", "my_datetime"),
+        (r#""value": "UTF8""#, r#""value": "utf8mb4""#),
+        ("quoted_exact", "lower_case_table_names=0"),
+        ("postgres_extended", "mysql_prepared"),
+    ]
+    .iter()
+    .fold(contract.clone(), |text, (from, to)| text.replace(from, to));
+    for (contract, source) in [(contract, "postgres"), (mysql, "mysql")] {
+        let project = now_project(
+            "table ends:\n    from items\n    group by id\n    select:\n        id\n        \
+             low = min(opt)\n        high = max(opt)\n        first = min(stamp)\n",
+            &contract,
+        );
+        let main = project.join("main.pietto");
+        let text = std::fs::read_to_string(&main).expect("main.pietto");
+        let text = text.replace("opt: Timestamp", "opt: Float");
+        std::fs::write(
+            &main,
+            text.replace("postgres.table", &format!("{source}.table")),
+        )
+        .expect("main.pietto");
+        let query = live_refinement(&project, "ends", "table", &[]).expect("ends");
+        let (statement, controls) = page_syntax(&query, None, 2).expect("page");
+        let mut native =
+            render(&Arc::new(statement), &query.original, &controls, None, None).expect("render");
+        verify_native(&native, &query, None, Some(2), None).expect("a page of extremes");
+        let sql = String::from_utf8(native.sql.clone()).expect("UTF-8");
+        assert_eq!(sql.matches(") + 0e0").count(), 2, "{sql}");
+        native.sql = sql.replacen(") + 0e0", ")", 1).into_bytes();
+        check(
+            verify_native(&native, &query, None, Some(2), None),
+            "REFINEMENT_NATIVE_SQL",
+        );
+    }
 }
 
 /// A page reads an index in order, for its MAX or for the order of its keys, and MySQL then looks

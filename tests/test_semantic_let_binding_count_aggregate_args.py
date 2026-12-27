@@ -130,7 +130,7 @@ def test_grouped_count_family_row_let_arguments_are_semantically_accepted() -> N
             "mysql",
             (
                 "COUNT(((`amount` + `tax`) - `discount`)) AS `known_net`",
-                f"COUNT(DISTINCT {mysql_lower('TRIM(`status`)')}) AS `unique_normalized`",
+                f"COUNT(DISTINCT {mysql_lower('TRIM(`status`)')} COLLATE utf8mb4_0900_bin) AS `unique_normalized`",
             ),
             ("`gross`", "`net`", "`normalized`", "WITH ", "FROM (SELECT"),
         ),

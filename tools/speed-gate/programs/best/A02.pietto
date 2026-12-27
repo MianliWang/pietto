@@ -1,0 +1,11 @@
+from "binding.pietto" import source orders
+
+query a02:
+    from orders
+    select:
+        o_custkey
+        o_orderdate
+        o_orderkey
+        o_totalprice
+        running_total = sum(o_totalprice) window(partition by o_custkey order by o_orderdate, o_orderkey)
+    order by o_custkey, o_orderdate, o_orderkey

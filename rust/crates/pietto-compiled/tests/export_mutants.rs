@@ -77,7 +77,7 @@ fn export_refusals_match_the_oracle() {
         })
         .collect();
     std::panic::set_hook(Box::new(|_| {}));
-    let (mut equal, mut cells) = (0, 0);
+    let (mut equal, mut moved, mut cells) = (0, 0, 0);
     let mut pending: BTreeMap<String, usize> = BTreeMap::new();
     let mut failures = Vec::new();
     for raw in data.lines() {
@@ -124,7 +124,11 @@ fn export_refusals_match_the_oracle() {
             *pending.entry(format!("{id}: export")).or_default() += verdicts.len();
             continue;
         };
-        let records: Vec<_> = description.records().cloned().collect();
+        // 0.2.3 had no `reliance` records.
+        let records: Vec<_> = (description.records())
+            .filter(|record| record.address.kind != "reliance")
+            .cloned()
+            .collect();
         for verdict in verdicts {
             let Json::Array(parts) = verdict else {
                 panic!("verdict")
@@ -138,7 +142,7 @@ fn export_refusals_match_the_oracle() {
                 for (_, group) in &mut mutated.members {
                     for record in group.iter_mut() {
                         if &record.address == target {
-                            record.values[j as usize] = value.clone();
+                            std::sync::Arc::make_mut(record).values[j as usize] = value.clone();
                         }
                     }
                 }
@@ -156,6 +160,17 @@ fn export_refusals_match_the_oracle() {
             match found {
                 Err(_) => *pending.entry(format!("{id}: panic")).or_default() += 1,
                 Ok(found) if found == expected => equal += 1,
+                // 0.2.3 took another field of the source for the one that a port names, or
+                // noticed later: today's records say which fields the statement reads.
+                Ok(found)
+                    if found == "CompiledError:COMPILED_RELIANCE_FIELDS"
+                        && ["port", "read"]
+                            .contains(&records[a as usize].address.kind.as_str())
+                        && ["ok", "CompiledError:COMPILED_EXPORT_READ_SOURCE"]
+                            .contains(&expected.as_str()) =>
+                {
+                    moved += 1;
+                }
                 Ok(found) => failures.push(format!(
                     "{id} [{a},{b},{j}]: rust {found} oracle {expected}"
                 )),
@@ -164,7 +179,8 @@ fn export_refusals_match_the_oracle() {
     }
     let pending_total: usize = pending.values().sum();
     eprintln!(
-        "verify_export: {cells} cells, {equal} verdicts equal, {} different, {pending_total} pending",
+        "verify_export: {cells} cells, {equal} verdicts equal, {moved} moved reads refused, {} \
+         different, {pending_total} pending",
         failures.len()
     );
     for (site, count) in pending.iter().take(10) {

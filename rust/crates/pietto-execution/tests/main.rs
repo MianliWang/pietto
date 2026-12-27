@@ -17,6 +17,9 @@ mod common;
 #[path = "../../pietto-jobs/tests/forge/mod.rs"]
 mod forge;
 
+#[path = "../../pietto-emit/tests/forge/recorded_orders.rs"]
+mod recorded_orders;
+
 /// Python's `clean` fixture: a test reruns without the ambient `PG*` names.
 #[path = "../../pietto-exec/tests/forge/clean.rs"]
 mod clean;
@@ -42,10 +45,10 @@ mod forge_l5fp_qbir1;
 mod forge_l5fx_jobs;
 #[path = "identity.rs"]
 mod identity;
-#[path = "key_verification.rs"]
-mod key_verification;
 #[path = "recovery_rules.rs"]
 mod recovery_rules;
+#[path = "relied_premises.rs"]
+mod relied_premises;
 
 /// Every `tests/*.rs` file is a module here or a `[[test]]` target of its own, so a file added
 /// later cannot silently stop running.

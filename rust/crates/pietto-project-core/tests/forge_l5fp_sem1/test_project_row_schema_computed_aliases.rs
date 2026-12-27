@@ -100,7 +100,7 @@ fn test_computed_alias_over_concrete_source_schema_becomes_private_row_field() {
     let total = &row_schema.fields["total"];
     assert_eq!(total.name, "total");
     assert_eq!(total.resolved_type.name, "Int");
-    assert_eq!(total.nullability, ProjectRowFieldNullability::Unknown);
+    assert_eq!(total.nullability, ProjectRowFieldNullability::Nullable);
     assert_eq!(total.field_def, None);
     let provenance = total.provenance.as_ref().expect("a provenance");
     assert_eq!(

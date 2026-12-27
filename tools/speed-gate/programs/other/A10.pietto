@@ -1,0 +1,13 @@
+from "binding.pietto" import source orders, source lineitem
+
+query sizes:
+    from lineitem
+    group by l_orderkey
+    select l_orderkey, quantity = sum(l_quantity)
+
+query a10:
+    from orders
+    left join sizes on l_orderkey == o_orderkey
+    group by o_custkey
+    select c_custkey = o_custkey, orders = count(), order_total = sum(o_totalprice), line_quantity = sum(quantity)
+    order by c_custkey

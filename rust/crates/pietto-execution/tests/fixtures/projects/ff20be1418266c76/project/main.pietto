@@ -4,6 +4,7 @@ shape Kid:
     i: Int
     b: Bool | None
     t: Text | None
+    seq_key = unique(seq)
 shape Row:
     id: Int
 source rows: Row = postgres.table("opaque.result.fixture")

@@ -94,6 +94,7 @@ fn malformed(relation: &RelationIR, case: &str) -> RelationIR {
             order_by = vec![Arc::new(OrderItemIR {
                 expression: field("customer_id"),
                 direction: OrderDirectionIR::Asc,
+                nulls_first: false,
                 span: span(),
             })]
         ),
@@ -118,6 +119,7 @@ fn malformed(relation: &RelationIR, case: &str) -> RelationIR {
                 panic!("an aggregate projection")
             };
             let call = AggregateCallIR {
+                or_zero: false,
                 function: "kurtosis".into(),
                 value_type: builtin("Float", NullabilityIR::Nullable),
                 ..AggregateCallIR::clone(call)

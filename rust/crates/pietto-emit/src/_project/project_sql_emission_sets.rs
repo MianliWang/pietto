@@ -18,6 +18,7 @@ use std::sync::Arc;
 use indexmap::IndexMap;
 use pietto_ast::ast_nodes::{Ast, Span};
 use pietto_ast::ast_nodes::{SetOperationKind, SetOperationQuantifier};
+use pietto_plan::_project::project_sql_emission_parameters::{anchor_suffix, enum_type};
 use pietto_plan::_project::project_sql_plan::ProjectSQLSourceBinding;
 use pietto_plan::_project::project_sql_plan::{ProjectSQLPlan, ProjectSQLPlanRef as Ref};
 use pietto_plan::_project::project_sql_plan_sets::{
@@ -25,12 +26,14 @@ use pietto_plan::_project::project_sql_plan_sets::{
 };
 use pietto_project_core::_project::model::ProjectRowFieldNullability;
 use pietto_project_core::_project::project_row_equivalence::ProjectRowEquivalenceReason;
+use pietto_semantic::semantic::decimal_types::{self, DecimalType};
 use pyvalue::json::Value;
 
 use crate::_project::project_sql_emission_ast::{
     OrCompiled, Producer, SQLSymbol, Unit, canonical_is, problem, terminal_ref, unit_column,
 };
 use crate::_project::project_sql_emission_contract::{Blocker, BoundSource};
+use crate::_project::project_sql_emission_enums as enums;
 use crate::_project::project_sql_emission_rows::{self as rows, Realization, StageColumn};
 use crate::_project::project_sql_emission_scopes::PortOrCompiled;
 use crate::_project::project_sql_emission_scopes::{
@@ -65,7 +68,20 @@ pub fn QUANTIFIER_SPELLING(quantifier: SetOperationQuantifier) -> &'static str {
 }
 
 /// py: `_project/project_sql_emission_sets.py:39`
-pub const EQUIVALENCE_TAGS: &[&str] = &["Int", "Bool", "Text", "Decimal", "Float"];
+/// The types whose rows every set operation compares.
+pub const EQUIVALENCE_TAGS: &[&str] = &[
+    "Int",
+    "Bool",
+    "Text",
+    "Decimal",
+    "Float",
+    "Date",
+    "Timestamp",
+    "Instant",
+    "Duration",
+    "UUID",
+    enums::TAG,
+];
 
 /// py: `_project/project_sql_emission_sets.py:43`
 pub const MYSQL_SIGNED_SET_KINDS: &[&str] = &["my_smallint", "my_int", "my_bigint"];
@@ -96,6 +112,7 @@ pub fn _count<T>(value: &[T]) -> usize {
 }
 
 /// py: `_project/project_sql_emission_sets.py:61`
+#[derive(Clone)]
 pub struct SetOperandBody {
     pub position: i64,
     pub operand: OrCompiled<ProjectSQLSetOperand, CompiledSetSubject>,
@@ -168,6 +185,7 @@ impl SetColumn {
 }
 
 /// py: `_project/project_sql_emission_sets.py:103`
+#[derive(Clone)]
 pub struct SetBody {
     pub definition: Arc<ScopeDefinition>,
     pub body: OrCompiled<ProjectSQLSetBody, CompiledSetBodySubject>,
@@ -332,6 +350,115 @@ fn py_int(value: &Value) -> pyvalue::PyInt {
     }
 }
 
+/// The target and the digits of a Decimal column whose operands have other places, or an `Int`
+/// among them (T4); None for any other column.
+fn decimal_column(inputs: &[&Realization]) -> Option<(&'static str, DecimalType)> {
+    let family = |item: &&&Realization| match item.storage.get("kind")? {
+        kind if rows::str_is(kind, "pg_numeric") => Some("postgres"),
+        kind if rows::str_is(kind, "my_decimal") => Some("mysql"),
+        _ => None,
+    };
+    let family = inputs.iter().find_map(|item| family(&item))?;
+    let digits: Vec<_> = (inputs.iter())
+        .map(|item| operand_digits(family, item))
+        .collect::<Option<_>>()?;
+    let differ = digits.iter().any(|own| own.scale != digits[0].scale);
+    let int = inputs.iter().any(|item| item.tag == "Int");
+    (differ || int).then(|| (family, decimal_types::branches(&digits).digits))
+}
+
+/// What MySQL stores the texts or bytes of a set column in: a TEXT or a BLOB where an operand has
+/// one, else the longest VARCHAR or VARBINARY.
+fn mysql_text(inputs: &[&Realization]) -> Option<rows::Dict> {
+    let mut widest: Option<(i128, &rows::Dict)> = None;
+    for item in inputs {
+        let kind = item.storage.get("kind")?;
+        let is = |names: [&str; 2]| names.iter().any(|name| rows::str_is(kind, name));
+        let length = if is(["my_utf8mb4_text", "my_blob"]) {
+            i128::MAX
+        } else {
+            let length = item.storage.get("length").and_then(rows::int_wide);
+            length.filter(|_| is(["my_varchar", "my_varbinary"]))?
+        };
+        if widest.is_none_or(|(most, _)| length > most) {
+            widest = Some((length, &item.storage));
+        }
+    }
+    widest.map(|(_, storage)| storage.clone())
+}
+
+fn operand_digits(family: &str, item: &Realization) -> Option<DecimalType> {
+    if item.tag == "Int" {
+        return Some(decimal_types::INT);
+    }
+    let (precision, scale) = rows::_decimal_parameters(family, item)?;
+    Some(DecimalType { precision, scale })
+}
+
+/// Whether the SQL converts a value of an operand that may not fit its column. A server tests a
+/// reader's condition in each operand, at times before those of the operand itself, and so converts
+/// a value that they remove: such a set ends in a LIMIT on MySQL and is MATERIALIZED on PostgreSQL.
+pub fn converts_checked(family: &str, unit: &SetBody) -> bool {
+    let checked = |column: &SetColumn, read: &StageColumn| {
+        let own = operand_digits(family, read.realization.as_deref()?)?;
+        Some(may_not_fit(
+            own,
+            operand_digits(family, &column.realization)?,
+        ))
+    };
+    (unit.columns.iter())
+        .any(|column| (column.inputs.iter()).any(|read| checked(column, read) == Some(true)))
+}
+
+fn may_not_fit(own: DecimalType, column: DecimalType) -> bool {
+    own.scale != column.scale && own.precision - own.scale > column.precision - column.scale
+}
+
+/// The SQL around an operand's value whose digits are not those of its column. A value that may
+/// not fit fails: PostgreSQL's CAST does, and MySQL's gives the largest value instead.
+pub fn operand_conversion(
+    family: &str,
+    input: Option<&Realization>,
+    column: &Realization,
+) -> Option<[String; 2]> {
+    let input = input?;
+    let own = operand_digits(family, input)?;
+    let (precision, scale) = rows::_decimal_parameters(family, column)?;
+    if input.tag == "Decimal" && own.scale == scale {
+        return None;
+    }
+    let digits = DecimalType { precision, scale };
+    Some(if family == "mysql" && may_not_fit(own, digits) {
+        rows::decimal_guard(digits)
+    } else {
+        ["CAST(".to_owned(), rows::decimal_cast(family, digits)]
+    })
+}
+
+/// The NULL that an operand gives for a column in which it is only None. PostgreSQL types the
+/// first two operands of a set before it reads the third, so its NULL names the type. The statement's
+/// last SELECT, a `shown` one, gives the labels of an `enum`.
+pub fn untyped_null(family: &str, column: &Realization, shown: bool) -> Option<String> {
+    if family != "postgres" {
+        return Some("NULL".to_owned());
+    }
+    let Some(Value::Str(kind)) = column.storage.get("kind") else {
+        return None;
+    };
+    let close = match rows::text_carrier(kind.as_str()?) {
+        "pg_enum" if shown => enums::label_close(family).to_owned(),
+        "pg_enum" => format!(" AS {})", enum_type(&column.storage)?),
+        "pg_int2" => " AS pg_catalog.int2)".to_owned(),
+        "pg_int4" => " AS pg_catalog.int4)".to_owned(),
+        "pg_bytea" => " AS pg_catalog.bytea)".to_owned(),
+        "pg_json" => " AS pg_catalog.json)".to_owned(),
+        "pg_jsonb" => " AS pg_catalog.jsonb)".to_owned(),
+        "pg_numeric" => rows::decimal_cast(family, operand_digits(family, column)?),
+        kind => anchor_suffix(kind, None).ok()?,
+    };
+    Some(format!("CAST(NULL{close}"))
+}
+
 /// py: `_project/project_sql_emission_sets.py:220`
 /// Original R22 representation rule over complete resolved operand facts (`inputs`: each
 /// operand's `.realization` at this position).
@@ -342,21 +469,45 @@ pub fn resolved_column_realization(
     inputs: &[&Realization],
     equivalence_reasons: &[Option<ProjectRowEquivalenceReason>],
 ) -> Result<Arc<Realization>, (&'static str, &'static str)> {
-    let first = inputs[0];
-    let tag = first.tag.as_str();
-    if inputs.iter().any(|item| item.tag != tag) {
+    let states: Vec<BoolOrStr> = inputs.iter().map(|item| item.nullable.clone()).collect();
+    // An operand that is only None there takes the type of the others.
+    let typed = |item: &&Realization| !rows::_typed_null(item);
+    let left: Vec<&Realization> = inputs.iter().take(1).copied().filter(typed).collect();
+    let all = inputs.len();
+    let unequal = (inputs.iter().zip(equivalence_reasons))
+        .any(|(item, reason)| typed(item) && reason.is_some());
+    let inputs: Vec<&Realization> = inputs.iter().copied().filter(typed).collect();
+    let inputs = inputs.as_slice();
+    let Some(first) = inputs.first().copied() else {
+        return Err(("PIE-B1002", "internal_set_column_logical_type_drift"));
+    };
+    if inputs.len() < all && rows::recovers("mysql") {
+        return Err(("PIE-B1002", "set_column_storage_mismatch"));
+    }
+    let digits = decimal_column(inputs);
+    let tag = if digits.is_some() {
+        "Decimal"
+    } else {
+        first.tag.as_str()
+    };
+    if digits.is_none() && inputs.iter().any(|item| item.tag != tag) {
         return Err(("PIE-B1002", "internal_set_column_logical_type_drift"));
     }
-    if !EQUIVALENCE_TAGS.contains(&tag) && !(kind == SetOperationKind::Union && tag == "Timestamp")
-    {
+    let union_all = (kind, quantifier) == (SetOperationKind::Union, SetOperationQuantifier::All);
+    let admitted = match tag {
+        // 0.1.11 took these in a UNION alone, or in no set.
+        "Timestamp" if rows::recovers("mysql") => kind == SetOperationKind::Union,
+        "Date" | "Instant" | "UUID" | "Bytes" | "Json" if rows::recovers("mysql") => false,
+        // They compare no rows.
+        "Bytes" | "Json" => union_all,
+        _ => EQUIVALENCE_TAGS.contains(&tag),
+    };
+    if !admitted {
         return Err(("PIE-B1003", "set_row_types_not_admitted"));
     }
     // R2 has its own statement of a set, which nothing has qualified over MySQL's Float.
     let family = (!rows::extended_expressions("mysql")).then_some("postgres");
-    if tag == "Float"
-        && (kind, quantifier) != (SetOperationKind::Union, SetOperationQuantifier::All)
-        && !rows::float_carrier(first, family, true)
-    {
+    if tag == "Float" && !union_all && !rows::float_carrier(first, family, true) {
         return Err(("PIE-B1003", "set_row_types_not_admitted"));
     }
     let mut storage = first.storage.clone();
@@ -401,11 +552,15 @@ pub fn resolved_column_realization(
             .iter()
             .map(|item| rows::proven_int_bounds(item))
             .collect();
-        let mut distinct = widths.clone();
-        distinct.sort();
-        distinct.dedup();
-        if widths.contains(&None) || distinct.len() > 1 || declared.contains(&None) {
+        let differ = widths.iter().any(|width| *width != widths[0]);
+        // MySQL joined Ints of two widths after 0.2.8.
+        if widths.contains(&None) || declared.contains(&None) || differ && rows::recovers("mysql") {
             return Err(("PIE-B1002", "set_column_storage_mismatch"));
+        }
+        if differ && storage.get("kind") != Some(&signed) {
+            // The widest type is the one that each target gives the column.
+            let widest = |item: &&&Realization| item.storage.get("kind").and_then(rows::int_width);
+            storage = (inputs.iter().max_by_key(widest).expect("operands").storage).clone();
         }
         let low = declared
             .iter()
@@ -423,6 +578,32 @@ pub fn resolved_column_realization(
         domain.insert("kind".to_owned(), rows::str_value("int_range"));
         domain.insert("min".to_owned(), rows::str_value(&low.to_string()));
         domain.insert("max".to_owned(), rows::str_value(&high.to_string()));
+    } else if let Some((family, digits)) = digits {
+        if rows::recovers("mysql") {
+            return Err(("PIE-B1002", "set_column_storage_mismatch"));
+        }
+        let column = rows::decimal_realization(family, digits, &BoolOrStr::Bool(true));
+        (storage, domain) = (column.storage.clone(), column.domain.clone());
+    } else if tag == "Decimal" {
+        // Decimals of one scale take the size of the widest, in which every value is exact.
+        let widen = |common: &mut rows::Dict, own: &rows::Dict| {
+            let size = |values: &rows::Dict| values.get("precision").and_then(rows::int_wide);
+            let mut sized = own.clone();
+            if let (Some(_), Some(size)) = (own.get("precision"), common.get("precision")) {
+                sized.insert("precision".to_owned(), size.clone());
+            }
+            let alike = sized == *common;
+            if alike && size(own) > size(common) {
+                common.clone_from(own);
+            }
+            alike
+        };
+        if !(inputs.iter()).all(|item| widen(&mut storage, &item.storage)) {
+            return Err(("PIE-B1002", "set_column_storage_mismatch"));
+        }
+        if !(inputs.iter()).all(|item| widen(&mut domain, &item.domain)) {
+            return Err(("PIE-B1005", "set_column_decimal_parameters_mismatch"));
+        }
     } else {
         // MySQL compares the lengths, which a binding can still make different.
         if inputs
@@ -431,27 +612,50 @@ pub fn resolved_column_realization(
         {
             return Err(("PIE-B1003", "set_column_parameter_width_not_admitted"));
         }
-        if inputs.iter().any(|item| item.storage != storage) {
-            return Err(("PIE-B1002", "set_column_storage_mismatch"));
+        if let Some(widest) = mysql_text(inputs).filter(|_| !rows::recovers("mysql")) {
+            storage = widest;
+        } else if inputs.iter().any(|item| item.storage != storage) {
+            // A BOOLEAN column of MySQL beside a test.
+            let bools = ["my_bool01", "my_signed_bool"].map(rows::str_value);
+            let bool01 =
+                |item: &&Realization| (item.storage.get("kind")).is_some_and(|k| bools.contains(k));
+            if !inputs.iter().all(bool01) || rows::recovers("mysql") {
+                return Err(("PIE-B1002", "set_column_storage_mismatch"));
+            }
+            storage = rows::dict(&[("kind", "my_signed_bool")]);
         }
         if tag == "Text" {
-            let keys = ["encoding", "collation", "padding"];
-            if inputs.iter().any(|item| {
-                keys.iter()
-                    .any(|k| item.domain.get(*k) != first.domain.get(*k))
-            }) {
+            use crate::_project::project_sql_emission_rows as rows;
+            let profile = rows::_text_domain(first);
+            if inputs
+                .iter()
+                .any(|item| rows::_text_domain(item) != profile)
+            {
                 return Err(("PIE-B1005", "set_column_collation_mismatch"));
             }
-            // With a TEXT in the row, MySQL's hash table for INTERSECT and EXCEPT can end the
-            // statement with error 1037 where its buffer is just full.
-            if kind != SetOperationKind::Union
+            // The operands' one collation, or the one that the SQL of each writes.
+            let compares =
+                kind != SetOperationKind::Union || quantifier == SetOperationQuantifier::Distinct;
+            if compares
+                || (inputs.iter())
+                    .any(|item| rows::text_collation(item) != rows::text_collation(first))
+            {
+                for (key, value) in ["encoding", "collation", "padding"].iter().zip(profile) {
+                    if let Some(value) = value {
+                        domain.insert((*key).to_owned(), value.clone());
+                    }
+                }
+            }
+            // MySQL compares such texts in INTERSECT and EXCEPT after 0.2.8.
+            if rows::recovers("mysql")
+                && kind != SetOperationKind::Union
                 && storage.get("kind") == Some(&rows::str_value("my_utf8mb4_text"))
                 && inputs.iter().any(|item| {
                     let width = item.domain.get("max_characters").and_then(rows::int_wide);
                     !item.binding && width.is_some_and(|w| w > rows::MYSQL_VARCHAR_CHARACTERS)
                 })
             {
-                return Err(("PIE-B1003", "set_text_width_limit_exceeded"));
+                return Err(("PIE-B1002", "set_column_storage_mismatch"));
             }
             let zero = Value::Int(pyvalue::PyInt::from(0i64));
             let widths =
@@ -463,27 +667,15 @@ pub fn resolved_column_realization(
                 Value::Int(widths().map(py_int).max().expect("operands"))
             };
             domain.insert("max_characters".to_owned(), widest);
-        } else if tag == "Decimal" {
-            let parameters =
-                |d: &rows::Dict| (d.get("precision").cloned(), d.get("scale").cloned());
-            if inputs
-                .iter()
-                .any(|item| parameters(&item.domain) != parameters(&first.domain))
-            {
-                return Err(("PIE-B1005", "set_column_decimal_parameters_mismatch"));
-            }
         } else if inputs.iter().any(|item| item.domain != first.domain) {
             return Err(("PIE-B1002", "set_column_storage_mismatch"));
         }
     }
-    let states: Vec<BoolOrStr> = inputs.iter().map(|item| item.nullable.clone()).collect();
     let physical = nullability(kind, &states);
     if physical != *expected_nullability {
         return Err(("PIE-B1002", "internal_set_column_nullability_drift"));
     }
-    if (quantifier == SetOperationQuantifier::Distinct || kind != SetOperationKind::Union)
-        && equivalence_reasons.iter().any(Option::is_some)
-    {
+    if !union_all && unequal {
         return Err(("PIE-B1003", "set_row_types_not_admitted"));
     }
     let proof = if tag != "Int" || proofs.contains(&None) {
@@ -504,9 +696,16 @@ pub fn resolved_column_realization(
                 .expect("operands"),
         ))
     };
-    Ok(Arc::new(Realization::new(
-        tag, storage, physical, domain, proof,
-    )))
+    // INTERSECT and EXCEPT take Text origins from the first operand, but
+    // the Int proof above can vary with a binding in any operand.
+    let given = if kind == SetOperationKind::Union || tag == "Int" {
+        inputs
+    } else {
+        left.as_slice()
+    };
+    Ok(Arc::new(
+        Realization::new(tag, storage, physical, domain, proof).from_texts(given.iter().copied()),
+    ))
 }
 
 /// `getattr(body.operation.owner.definition.body, "span", None)`: the SET body's span.

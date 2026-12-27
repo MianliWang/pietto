@@ -28,9 +28,11 @@ use pietto_emit::_project::project_sql_emission::{
 };
 use pietto_emit::_project::project_sql_emission_aggregation::StageKey;
 use pietto_emit::_project::project_sql_emission_ast::{
-    Producer, RowColumn, SQLSelect, SQLSymbol, Scan, Unit, query_units,
+    Producer, RowColumn, SQLSelect, SQLSymbol, Scan, Unit, inline_body, inline_chain,
+    statement_units,
 };
 use pietto_emit::_project::project_sql_emission_contract::{BoundField, BoundSource};
+use pietto_emit::_project::project_sql_emission_enums as enums;
 use pietto_emit::_project::project_sql_emission_inspection::{
     EmissionInspection, InspectionArtifact, InspectionColumn, InspectionRequest,
     inspect_project_sql_emission,
@@ -48,7 +50,7 @@ use pietto_emit::py::{
 };
 use pietto_plan::_project::project_sql_plan::Raised;
 use pietto_plan::py::SQLNullOrSQLAnchorOrSQLUnary as Constant;
-use pietto_project_base::_project::project_verification_scope::entry;
+use pietto_project_base::_project::project_verification_scope::{Proven, entry};
 
 use crate::_project::project_result_binding::py_dict_eq;
 use crate::_project::project_result_contract::{
@@ -141,6 +143,8 @@ pub struct GeneralOutput {
     /// An `OutputColumn` per field, a `NestedOutputColumn` for a collected one.
     pub columns: Vec<Column>,
     pub guarded: Option<Upward>,
+    /// It passed the complete check beside its own artifact, contract and binding.
+    pub proven: Proven,
 }
 
 macro_rules! identity_debug {
@@ -284,15 +288,16 @@ pub(crate) fn request_facts(
 }
 
 /// The statement's units: a SELECT's CTE bodies then itself, or the generated bodies.
-fn units_of(ast: &Q) -> Vec<OutputUnit> {
+fn units_of(arena: &Ast, ast: &Q) -> Vec<OutputUnit> {
     match ast {
-        Q::SQLSelect(select) => select
-            .ctes
-            .iter()
-            .map(|cte| OutputUnit::Select(cte.body.clone()))
-            .chain([OutputUnit::Select(select.clone())])
-            .collect(),
-        other => query_units(other)
+        Q::SQLSelect(select) => {
+            let select = SQLSelect::written(select);
+            (select.ctes.iter().map(|cte| &cte.body))
+                .chain([select])
+                .map(|body| OutputUnit::Select(body.clone()))
+                .collect()
+        }
+        other => statement_units(arena, other)
             .iter()
             .cloned()
             .map(OutputUnit::Unit)
@@ -324,7 +329,7 @@ pub fn _prepare_output(
     let ast: &Ast = base.arena();
     let (checked, meaning) = request_facts(&request);
     let contract = build_result_contract(ast, &checked, meaning.as_ref())?;
-    let units = units_of(&base.query());
+    let units = units_of(ast, &base.query());
     if guarded.is_some() {
         scalar_fields(&contract)?;
     }
@@ -366,7 +371,7 @@ pub fn _prepare_output(
             label: label_of(original)?.to_owned(),
             export: export_of(original)?,
             terminal: terminal.clone(),
-            realization: realized,
+            realization: realized.map(|realized| enums::shown(&realized, family)),
             source_field: source,
         })));
     }
@@ -397,6 +402,7 @@ pub fn _prepare_output(
         units,
         columns,
         guarded,
+        proven: Default::default(),
     });
     verify_output(&output, artifact, &contract, binding.as_ref())?;
     Ok(output)
@@ -702,7 +708,16 @@ pub fn verify_output(
     contract: &Arc<PiettoResultContract>,
     binding: Option<&Upward>,
 ) -> Result<Vec<Column>, Raise> {
-    entry(|| _verify_output(output, artifact, contract, binding))
+    if !same_artifact(&output.artifact, artifact)
+        || !Arc::ptr_eq(&output.contract, contract)
+        || !same_upward(output.binding.as_ref(), binding)
+    {
+        return fail("OUTPUT_ROOT");
+    }
+    (output.proven).once("project_result_output._verify_output", || {
+        entry(|| _verify_output(output))
+    })?;
+    Ok(output.columns.clone())
 }
 
 /// Python `a is b` on two runtime artifacts.
@@ -716,23 +731,13 @@ pub(crate) fn same_artifact(a: &InspectionArtifact, b: &InspectionArtifact) -> b
     }
 }
 
-fn _verify_output(
-    output: &GeneralOutput,
-    artifact: &InspectionArtifact,
-    contract: &Arc<PiettoResultContract>,
-    binding: Option<&Upward>,
-) -> Result<Vec<Column>, Raise> {
-    if !same_artifact(&output.artifact, artifact)
-        || !Arc::ptr_eq(&output.contract, contract)
-        || !same_upward(output.binding.as_ref(), binding)
-    {
-        return fail("OUTPUT_ROOT");
-    }
+fn _verify_output(output: &GeneralOutput) -> Result<(), Raise> {
+    let (artifact, contract) = (&output.artifact, &output.contract);
     if output.guarded.is_some() {
         // A guarded program reads scalar leaves only until S12/S20 open it.
         scalar_fields(contract)?;
     }
-    if let Some(binding) = binding {
+    if let Some(binding) = &output.binding {
         let own = (binding.checks())
             .verify_binding(binding, artifact, output.guarded.as_ref())
             .map_err(Raise::Other)?;
@@ -751,7 +756,7 @@ fn _verify_output(
         return fail("OUTPUT_MEANING");
     }
     let leaves = &contract.shape.fields;
-    let expected_units = units_of(&base.query());
+    let expected_units = units_of(ast, &base.query());
     if output.units.len() != expected_units.len()
         || output
             .units
@@ -835,16 +840,19 @@ fn _verify_output(
             | I::Set(_)
             | I::Values(_) => {
                 let column = column_of(original)?;
-                if !same_option(&supplied.realization, &column.realization) {
+                let real = &column.realization;
+                let label = real.as_deref().is_some_and(|real| real.tag == enums::TAG);
+                if !label && !same_option(&supplied.realization, real) {
                     return fail("OUTPUT_REALIZATION");
                 }
-                (column.realization.clone(), column.field.clone())
+                (real.clone(), column.field.clone())
             }
             _ => return fail("OUTPUT_COLUMNS"),
         };
         let (Some(real), Some(expected)) = (&supplied.realization, &expected) else {
             return fail("OUTPUT_REALIZATION");
         };
+        let expected = enums::shown(expected, family);
         if real.tag != expected.tag
             || !py_dict_eq(&real.storage, &expected.storage)
             || !py_dict_eq(&real.domain, &expected.domain)
@@ -854,7 +862,7 @@ fn _verify_output(
             return fail("OUTPUT_REALIZATION");
         }
     }
-    Ok(output.columns.clone())
+    Ok(())
 }
 
 /// py: `_project/project_result_output.py:321`
@@ -934,25 +942,45 @@ pub fn _verify_nested(
 /// refinement must not acquire unused source-column privileges by projecting every declared
 /// field into its private source relation.
 pub fn source_read_columns(output: &GeneralOutput) -> Result<Vec<Vec<String>>, Raise> {
+    // R2 and guard source closures read scalar outputs only (S12/S20).
+    scalar_fields(&output.contract)?;
+    let read = statement_read_columns(output)?;
+    let collects = |unit: &OutputUnit| match unit {
+        OutputUnit::Unit(Unit::Row(body)) => (body.columns.iter())
+            .any(|column| matches!(column, RowColumn::Collect(_) | RowColumn::ResultGroup(_))),
+        _ => false,
+    };
+    if output.units.iter().any(collects) {
+        return fail("OUTPUT_SOURCE_READ_COLUMN");
+    }
+    Ok(read)
+}
+
+/// [`source_read_columns`] of any output, a collected one too.
+pub fn statement_read_columns(output: &GeneralOutput) -> Result<Vec<Vec<String>>, Raise> {
     verify_output(
         output,
         &output.artifact,
         &output.contract,
         output.binding.as_ref(),
     )?;
-    // R2 and guard source closures read scalar outputs only (S12/S20).
-    scalar_fields(&output.contract)?;
     let sources = base_of(&output.artifact)?.sources();
     // `needed` is keyed by source identity: a repeated source shares its first entry.
     let key = |source: &Arc<BoundSource>| sources.iter().position(|s| Arc::ptr_eq(s, source));
     let mut needed: Vec<IndexSet<String>> = vec![IndexSet::new(); sources.len()];
-    for unit in &output.units {
+    // A body with the scopes that are open around it: the ones that an inlined body may name.
+    let mut pending: Vec<_> = (output.units.iter())
+        .map(|unit| (unit.clone(), HashMap::new()))
+        .collect();
+    while let Some((unit, scopes)) = pending.pop() {
         // alias -> the source it reads (None: a scanned relation that is not a request source)
         let mut reads = Reads {
-            scopes: HashMap::new(),
+            scopes,
             needed: &mut needed,
             key: &key,
+            inlined: &mut pending,
         };
+        let unit = &unit;
         match unit {
             OutputUnit::Unit(Unit::Join(u)) => {
                 for item in [&u.inputs.0, &u.inputs.1] {
@@ -961,6 +989,9 @@ pub fn source_read_columns(output: &GeneralOutput) -> Result<Vec<Vec<String>>, R
                     {
                         reads.scopes.insert(item.symbol.name.clone(), Some(k));
                     }
+                }
+                for item in [&u.inputs.0, &u.inputs.1] {
+                    reads.inline(&item.producer);
                 }
             }
             OutputUnit::Unit(Unit::Set(u)) => {
@@ -973,7 +1004,8 @@ pub fn source_read_columns(output: &GeneralOutput) -> Result<Vec<Vec<String>>, R
                 }
                 continue;
             }
-            OutputUnit::Unit(Unit::Values(_)) => continue, // VALUES reads no physical column.
+            // VALUES reads no physical column, and a result body those of the body it scans.
+            OutputUnit::Unit(Unit::Values(_) | Unit::Result(_)) => continue,
             OutputUnit::Select(select) => {
                 if let SQLScanOrSQLNamedUse::SQLScan(scan) = &select.scan {
                     reads
@@ -988,7 +1020,6 @@ pub fn source_read_columns(output: &GeneralOutput) -> Result<Vec<Vec<String>>, R
                         .insert(scan.symbol.name.clone(), key(&scan.realization));
                 }
             }
-            OutputUnit::Unit(Unit::Result(_)) => {}
         }
         // A row body over a relation still reads a source through a block read.
         if reads.scopes.is_empty() && !matches!(unit, OutputUnit::Unit(Unit::Row(_))) {
@@ -1000,11 +1031,8 @@ pub fn source_read_columns(output: &GeneralOutput) -> Result<Vec<Vec<String>>, R
                     let (scope, read) = match column {
                         JoinOutput::Column(c) => (c.scope.as_ref(), &c.read),
                         JoinOutput::Group(c) => (c.scope(), &c.read),
-                        JoinOutput::Withheld(_) => {
-                            return Err(attribute(
-                                "'WithheldPort' object has no attribute 'scope'",
-                            ));
-                        }
+                        // The SQL of the join leaves the column out.
+                        JoinOutput::Withheld(_) => continue,
                     };
                     reads.read(&symbol_name(scope)?, &read.name)?;
                 }
@@ -1066,9 +1094,18 @@ pub fn source_read_columns(output: &GeneralOutput) -> Result<Vec<Vec<String>>, R
                         reads.read(&alias, &order.read.name)?;
                     }
                 }
-                RowColumn::Collect(_) | RowColumn::ResultGroup(_) => {
-                    return fail("OUTPUT_SOURCE_READ_COLUMN");
-                }
+                RowColumn::Collect(c) => reads.inline(&c.lateral.target.producer),
+                RowColumn::ResultGroup(_) => {}
+            }
+        }
+        // The WINDOW clause names its columns, whether or not a window that stays uses them.
+        for definition in body.window.iter().flat_map(|stage| &stage.definitions) {
+            let specification = &definition.specification;
+            for (_, part) in &specification.partitions {
+                reads.read(&alias, &part.name)?;
+            }
+            for order in &specification.orders {
+                reads.read(&alias, &order.read.name)?;
             }
         }
         if let Some(predicate) = &body.predicate {
@@ -1108,11 +1145,15 @@ fn symbol_name(scope: Option<&Arc<SQLSymbol>>) -> Result<String, Raise> {
         .ok_or_else(|| attribute("'NoneType' object has no attribute 'name'"))
 }
 
-/// One unit's source reads: its scopes and the shared per-source column sets.
+type Scopes = HashMap<String, Option<usize>>;
+
+/// One unit's source reads: its scopes, the shared per-source column sets and the bodies still to
+/// read.
 struct Reads<'a, K: Fn(&Arc<BoundSource>) -> Option<usize>> {
-    scopes: HashMap<String, Option<usize>>,
+    scopes: Scopes,
     needed: &'a mut Vec<IndexSet<String>>,
     key: &'a K,
+    inlined: &'a mut Vec<(OutputUnit, Scopes)>,
 }
 impl<K: Fn(&Arc<BoundSource>) -> Option<usize>> Reads<'_, K> {
     /// `read(scope, name)`: a column of a scoped source (KeyError for a scanned relation that is
@@ -1125,6 +1166,16 @@ impl<K: Fn(&Arc<BoundSource>) -> Option<usize>> Reads<'_, K> {
                 Ok(())
             }
             Some(None) => Err(Raise::Other(Raised::new("KeyError", "a scanned relation"))),
+        }
+    }
+
+    /// The bodies of `producer` that the unit holds inline, which the statement does not list.
+    fn inline(&mut self, producer: &Producer) {
+        if let Producer::Unit(unit) = producer
+            && inline_body(unit)
+        {
+            let bodies = inline_chain(unit).into_iter().map(OutputUnit::Unit);
+            (self.inlined).extend(bodies.map(|body| (body, self.scopes.clone())));
         }
     }
 
@@ -1149,6 +1200,7 @@ impl<K: Fn(&Arc<BoundSource>) -> Option<usize>> Reads<'_, K> {
                     self.scopes
                         .insert(value.target.symbol.name.clone(), Some(k));
                 }
+                self.inline(&value.target.producer);
                 for operand in &value.operands {
                     self.expression(operand, alias)?;
                 }
@@ -1157,7 +1209,20 @@ impl<K: Fn(&Arc<BoundSource>) -> Option<usize>> Reads<'_, K> {
                 }
                 Ok(())
             }
-            _ => Ok(()),
+            // An inlined body reads a column of a body around it.
+            RowValue::SQLCapturedReference(value) => {
+                self.read(&value.scope.name, &value.column.name)
+            }
+            RowValue::SQLListOperation(value) => {
+                for operand in &value.operands {
+                    self.expression(operand, alias)?;
+                }
+                Ok(())
+            }
+            RowValue::SQLNull(_)
+            | RowValue::SQLAnchor(_)
+            | RowValue::SQLUnary(_)
+            | RowValue::SQLParameterRead(_) => Ok(()),
         }
     }
 }

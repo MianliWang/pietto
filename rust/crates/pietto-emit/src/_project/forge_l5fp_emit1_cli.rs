@@ -212,6 +212,8 @@ fn test_invalid_runtime_outcome_cannot_publish_a_success_file() {
             blockers: vec![],
             cli_errors: vec![],
             family: None,
+            written: Default::default(),
+            changed: Default::default(),
         }));
         let result = _finish(
             &forged,
@@ -220,6 +222,7 @@ fn test_invalid_runtime_outcome_cannot_publish_a_success_file() {
             false,
             Some("postgres"),
             "off",
+            None,
         );
         let document = decoded(&result.stdout);
         assert_eq!(
@@ -238,6 +241,16 @@ fn test_invalid_runtime_outcome_cannot_publish_a_success_file() {
             [("PIE-B1008".to_owned(), "ARTIFACT_INTEGRITY".to_owned())]
         );
         assert!(!destination.exists());
+        let stdout = _finish(
+            &forged,
+            &protected,
+            None,
+            false,
+            Some("postgres"),
+            "off",
+            None,
+        );
+        assert_eq!(stdout, result);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -274,8 +287,10 @@ fn test_a_diagnostic_without_a_path_has_no_location_in_text() {
         blockers: real.blockers.clone(),
         cli_errors: real.cli_errors.clone(),
         family: real.family.clone(),
+        written: Default::default(),
+        changed: Default::default(),
     }));
-    let json = _finish(&forged, &[], None, false, Some("postgres"), "off");
+    let json = _finish(&forged, &[], None, false, Some("postgres"), "off", None);
     let document = decoded(&json.stdout);
     let located: Vec<_> = (list(get(&document, "diagnostics")).iter())
         .map(|d| get(d, "location").clone())
@@ -286,7 +301,7 @@ fn test_a_diagnostic_without_a_path_has_no_location_in_text() {
         .collect();
     assert_eq!(json.exit_code, 1);
     assert_eq!(paths, ["main.pietto", "None"]);
-    let presented = _finish(&forged, &[], None, true, Some("postgres"), "off");
+    let presented = _finish(&forged, &[], None, true, Some("postgres"), "off", None);
     let stderr = presented.stderr.as_str().expect("UTF-8");
     let lines: Vec<&str> = stderr.lines().collect();
     let [head, first, rest @ ..] = &lines[..] else {

@@ -1,0 +1,57 @@
+from "models.pietto" import model orders, model lineitem
+
+query m03:
+    from orders
+    let n_name = customer.nation.n_name
+    group by n_name
+    select:
+        n_name
+        orders = order_count
+        order_total
+        line_quantity = lines.line_quantity
+    order by n_name
+
+query by_ship_mode:
+    from orders
+    let mode = lines.l_shipmode
+    group by mode
+    select:
+        mode
+        order_total
+        line_quantity = lines.line_quantity
+    order by mode
+
+query air_orders:
+    from orders
+    let n_name = customer.nation.n_name
+    where any(l.l_shipmode == "AIR" for l in lines)
+    group by n_name
+    select:
+        n_name
+        orders = order_count
+        line_quantity = lines.line_quantity
+    order by n_name
+
+query shares:
+    from orders
+    let n_name = customer.nation.n_name
+    group by n_name
+    select:
+        n_name
+        order_total
+        share = order_share
+    order by n_name
+
+query m09:
+    from lineitem
+    let month = date_trunc("month", order.o_orderdate)
+    let segment = order.customer.c_mktsegment
+    where:
+        order.customer.nation.n_name == "FRANCE"
+        year(order.o_orderdate) == 1995
+    group by month, segment
+    select:
+        month
+        segment
+        revenue
+    order by month, segment

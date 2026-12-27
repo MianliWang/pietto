@@ -23,7 +23,7 @@ use pietto_project_core::_project::module_package_compilation::{
 };
 use pietto_project_core::_project::trusted_source::ProjectSource;
 use pietto_semantic::semantic::constants::{
-    _admitted_type, _declared_names, _error, _source_value, CONSTANT_CODE, constant_diagnostics,
+    _declared_names, _error, CONSTANT_CODE, constant_diagnostics, declared_value,
     override_constants, value_text,
 };
 use pietto_semantic::semantic::generators::definition_name;
@@ -165,8 +165,7 @@ pub(super) fn set_constants(
             if values
                 .iter()
                 .any(|(name, _)| *name == constant.name.as_str())
-                && let Some(type_name) = _admitted_type(ast, constant.r#type)
-                && let Some(value) = _source_value(ast, &type_name, constant.value)
+                && let Some((_, value, _)) = declared_value(ast, constant)
             {
                 set.push((constant.name.clone(), value_text(&value)));
             }
@@ -198,6 +197,9 @@ pub(super) fn set_constants(
     Ok(())
 }
 
+/// What an import may bring, a column or a member, and the text of the import.
+type Import = (&'static str, String);
+
 /// The constants one module imports.
 #[derive(Debug, Default)]
 pub struct ImportedConstants {
@@ -206,8 +208,9 @@ pub struct ImportedConstants {
     /// Whether one has no value here: its import, its module or its declaration has an error.
     pub(super) blocked: bool,
     /// Which of these and of the module's own constants have the name of a column that a type or
-    /// relation import may bring, each with the local name of the first such import.
-    columns: HashMap<String, String>,
+    /// relation import may bring, or of a member that a model import brings, each with the first
+    /// such import.
+    columns: HashMap<String, Import>,
 }
 
 /// A type or relation by the module, the namespace and the name that declare it.
@@ -309,8 +312,8 @@ impl ConstantModules {
         modules
     }
 
-    /// The columns among `names` that a type or relation import of `path` may bring, each with
-    /// the local name of the first such import. A bare name reads an output of an imported
+    /// The columns among `names` that a type or relation import of `path` may bring, and the members
+    /// that a model import brings, each with the first such import. A bare name reads an output of an imported
     /// relation, a field of an imported shape, or a column of the rows that an imported relation,
     /// or one that it reads, collects.
     fn imported_columns(
@@ -319,7 +322,7 @@ impl ConstantModules {
         imports: &_DefImports,
         path: &PyStr,
         names: &HashSet<String>,
-    ) -> HashMap<String, String> {
+    ) -> HashMap<String, Import> {
         let declarations = &self.declarations;
         let mut columns_of = |node| {
             let found = self.columns.entry(node);
@@ -328,7 +331,7 @@ impl ConstantModules {
         let mut columns = HashMap::new();
         // Each with its declaration, which holds its lets, and whether its columns are read.
         let mut seen: HashSet<(NodeId, bool)> = HashSet::new();
-        for ((_, local), declared) in imports.declared.get(path).into_iter().flatten() {
+        for ((_, local), declared) in imports.names.declared.get(path).into_iter().flatten() {
             let mut pending = Vec::new();
             if let Some(node) = declarations.get(declared) {
                 pending.push((&declared.0, *node, *node, true));
@@ -341,7 +344,8 @@ impl ConstantModules {
                 let lets = columns_of(declaration);
                 if read {
                     for name in found.names.iter().filter(|name| names.contains(*name)) {
-                        columns.entry(name.clone()).or_insert_with(|| local.clone());
+                        let import = || ("column", local.clone());
+                        columns.entry(name.clone()).or_insert_with(import);
                     }
                 }
                 let relation = |name: &String| (ProjectSymbolNamespace::Relation, name.clone());
@@ -353,7 +357,7 @@ impl ConstantModules {
                         pending.push((module, declaration, *node, read));
                         continue;
                     }
-                    let imported = (imports.declared.get(module))
+                    let imported = (imports.names.declared.get(module))
                         .and_then(|found| found.get(&(namespace, name.clone())));
                     let own = (module.clone(), namespace, name);
                     if let Some(((module, ..), node)) = imported
@@ -363,6 +367,12 @@ impl ConstantModules {
                         pending.push((module, *node, *node, read));
                     }
                 }
+            }
+        }
+        for model in imports.names.models.get(path).into_iter().flatten() {
+            for name in model.members.iter().filter(|name| names.contains(*name)) {
+                let import = || ("member", format!("model {}", model.local));
+                columns.entry(name.clone()).or_insert_with(import);
             }
         }
         columns
@@ -413,9 +423,7 @@ pub(super) fn imported_constants(
         let (Some(constant), None) = (found.next(), found.next()) else {
             continue;
         };
-        let valid = _admitted_type(ast, constant.r#type)
-            .is_some_and(|type_name| _source_value(ast, &type_name, constant.value).is_some());
-        if valid {
+        if declared_value(ast, constant).is_some() {
             let constant = ConstantDef {
                 span: ast.get(*source_item).span.clone(),
                 name: local.clone(),
@@ -459,8 +467,8 @@ pub(super) fn with_imported_constants(
 }
 
 /// Every error of the constants of `script`, the constants that it imports included, in source
-/// order: those of a single file, and a constant named as a column that an import may bring,
-/// which a read could mean too.
+/// order: those of a single file, and a constant named as a column or member that an import may
+/// bring, which a read could mean too.
 pub(super) fn module_constant_diagnostics(
     ast: &Ast,
     script: Id<Script>,
@@ -474,13 +482,13 @@ pub(super) fn module_constant_diagnostics(
     let declared = _declared_names(ast, script);
     for constant in constants {
         let constant = ast.get(*constant);
-        if let Some(import) = imported.columns.get(&constant.name)
+        if let Some((what, import)) = imported.columns.get(&constant.name)
             && !declared.contains(&constant.name)
         {
             found.push(_error(
                 CONSTANT_CODE,
                 &format!(
-                    "Constant `{}` is also a column that the import of `{import}` may bring into \
+                    "Constant `{}` is also a {what} that the import of `{import}` may bring into \
                      this module; give the constant a name of its own.",
                     constant.name
                 ),

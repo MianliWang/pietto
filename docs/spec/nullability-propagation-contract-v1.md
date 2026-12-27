@@ -140,10 +140,11 @@ The current v0.2 nullability rules are:
 | Int literal | `Int NON_NULL` |
 | Float literal | `Float NON_NULL` |
 | Unary numeric `+` / `-` | Preserves operand type and operand nullability |
-| Binary arithmetic `+`, `-`, `*`, `%` | Uses the current result type rules and returns conservative `EffectiveNullability.UNKNOWN` |
-| Bool `and` / `or` expression | Requires known Bool operands and returns `Bool UNKNOWN` |
-| Comparison expression | Types children and returns `Bool UNKNOWN` when children are known, except that known operands rejected by the comparison family check (see `operator-comparison-matrix-contract-v1.md`) report `PIE-S2105` and produce unknown value type |
-| Inclusive chain `lower <= value <= upper` | Types children and returns `Bool UNKNOWN` when children are known, except that a known bound rejected by the comparison family check reports `PIE-S2105` and produces unknown value type |
+| Binary arithmetic `+`, `-`, `*` | Uses the current result type rules and joins the operand nullabilities: `NULLABLE` when one operand is `NULLABLE`, else `UNKNOWN` when one is `UNKNOWN`, else `NON_NULL` |
+| `/`, `%` | Joins the operand nullabilities in the same way, except that `NON_NULL` becomes `NULLABLE` unless the right operand is a number other than 0 that the source writes in this place, a sign allowed; the name of a constant or of a `let` is no such number |
+| Bool `and` / `or` expression | Requires known Bool operands and joins their nullabilities |
+| Comparison expression | Types children and, when they are known, returns `Bool` with their nullabilities joined, except that known operands rejected by the comparison family check (see `operator-comparison-matrix-contract-v1.md`) report `PIE-S2105` and produce unknown value type |
+| Inclusive chain `lower <= value <= upper` | Types children and, when they are known, returns `Bool` with the nullabilities of all three joined, a null bound being `NULLABLE`, except that a known bound rejected by the comparison family check reports `PIE-S2105` and produces unknown value type |
 | `is None` / `is not None` expression | Returns `Bool NON_NULL` |
 | Scalar function call | Uses the current exact built-in signature, under which `abs` picks its `Int`, `Float` or `Decimal` line by its argument's type, and joins the argument nullabilities: `NULLABLE` when one argument is `NULLABLE`, else `UNKNOWN` when one is `UNKNOWN`, else `NON_NULL`; `matches` returns `Bool UNKNOWN`, `coalesce` is `NON_NULL` when one argument is `NON_NULL`, else `UNKNOWN` when one is `UNKNOWN`, else `NULLABLE`, and `nullif` is `NULLABLE` when its first argument is `NON_NULL` and otherwise has that argument's nullability |
 | Computed projection alias | Preserves known expression `ValueType` nullability or publishes unknown output field facts |
@@ -151,17 +152,10 @@ The current v0.2 nullability rules are:
 | Direct aggregate projection output | Preserves the aggregate helper result nullability |
 | Unknown schema, unknown field, unsupported expression, or unsupported output | Publishes unknown type facts and `EffectiveNullability.UNKNOWN` where a row field is still exposed |
 
-These rules describe current behavior only. Slice 3 does not add a broader
-nullability solver and does not infer non-null results from operators,
-predicates, functions, aggregate inputs, `where`, or `having`.
-
-A later change proves more in one place: when typing does not prove a `def`
-body whose result has no `| None` non-null, the body check types it again, and
-there binary `+`, `-` and `*`, a comparison and an inclusive chain whose operands are
-all `NON_NULL` record `NON_NULL`, while `/`, `%`, `and` and `or` keep their
-results (see the
-[operator and comparison matrix](operator-comparison-matrix-contract-v1.md)).
-Every other typing, a def call's arguments included, records the rows above.
+These rules describe current behavior only. Slice 3 did not infer non-null
+results from operators; the rows of the operators above came later and hold in
+every place, a `def` body, an argument, a `let` and a later query alike. No rule
+infers a non-null result from a predicate, `where` or `having`.
 
 ## Aggregate Result Nullability Matrix
 
@@ -175,9 +169,9 @@ and remains aligned with the Phase 29 aggregate surface freeze.
 | `count(source.field)` | `Int NON_NULL` |
 | `count_distinct(field)` | `Int NON_NULL` |
 | `count_distinct(source.field)` | `Int NON_NULL` |
-| `sum(Int)` | `Int NULLABLE` |
-| `sum(Float)` | `Float NULLABLE` |
-| `sum(Decimal)` | `Decimal NULLABLE` |
+| `sum(Int)` | `Int NON_NULL` |
+| `sum(Float)` | `Float NON_NULL` |
+| `sum(Decimal)` | `Decimal NON_NULL` |
 | `avg(Int)` | `Float NULLABLE` |
 | `avg(Float)` | `Float NULLABLE` |
 | `avg(Decimal)` | `Decimal NULLABLE` |

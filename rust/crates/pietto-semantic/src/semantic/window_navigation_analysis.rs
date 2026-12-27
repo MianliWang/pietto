@@ -27,7 +27,10 @@ use crate::py::{
 };
 use crate::semantic::capability_facts::value_error;
 use crate::semantic::decimal_types::{self, Digits};
-use crate::semantic::expressions::{_canonical_value_type, infer_row_expression};
+use crate::semantic::expressions::{
+    _builtin_value_type, _canonical_value_type, _is_canonical_builtin, _operand_digits,
+    _with_digits, constants_follow, infer_row_expression,
+};
 use crate::semantic::generic_compatibility::{
     ConcreteTypeExpression, GenericSignature, LogicalTypeIdentity, ParameterDefault,
     SignatureBindingResult, SignatureParameter, TypeExpression, TypeVariable,
@@ -462,7 +465,7 @@ pub fn analyze_navigation_computation_arguments(
             "navigation value must be a direct field or scalar literal",
             &format!(
                 "Invalid arguments for function {name}: value must be a direct field or Bool, \
-                 Text, Int, Float, or NULL literal{}",
+                 Text, Int, Float, Decimal, or NULL literal{}",
                 _computed_let_suffix(ast, value_expression, computed_let_names)
             ),
         );
@@ -558,7 +561,7 @@ pub fn analyze_navigation_computation_arguments(
                 "navigation default must be a direct field or scalar literal",
                 &format!(
                     "Invalid arguments for function {name}: default must be a direct field or \
-                     Bool, Text, Int, Float, or NULL literal{}",
+                     Bool, Text, Int, Float, Decimal, or NULL literal{}",
                     _computed_let_suffix(ast, default_expression, computed_let_names)
                 ),
             );
@@ -573,7 +576,25 @@ pub fn analyze_navigation_computation_arguments(
             bare_value_types,
             allow_qualified_fields,
         );
-        let canonical = _canonical_value_type(ast, &inferred, type_expansions, false);
+        let mut types = [inferred, value_type.clone()];
+        constants_follow(
+            ast,
+            &[default_expression],
+            &mut types,
+            value_types,
+            type_expansions,
+        );
+        // Beside a Decimal an `Int` number is one, as in `coalesce`.
+        if matches!(default_expression, Expr::LiteralExpr(_))
+            && _is_canonical_builtin(ast, &types[0], "Int", type_expansions)
+            && _is_canonical_builtin(ast, &types[1], "Decimal", type_expansions)
+        {
+            let digits = _operand_digits(ast, &types[0], type_expansions);
+            let decimal = _builtin_value_type("Decimal", types[0].nullability);
+            types[0] = _with_digits(decimal, Digits(digits, false));
+            value_types.insert(default_expression, Arc::clone(&types[0]));
+        }
+        let canonical = _canonical_value_type(ast, &types[0], type_expansions, false);
         default_always_null = _is_null_literal(ast, default_expression);
         if !default_always_null && !_has_concrete_type(&canonical) {
             return after_inference(
@@ -679,10 +700,12 @@ pub fn analyze_navigation_computation_arguments(
         kind: ValueTypeKind::Known,
         // The value or its default.
         digits: match &default_type {
-            Some(default) if !(value_always_null || default_always_null) => Digits(
+            Some(default) if !(value_always_null || default_always_null) => Digits::of(
                 (value_type.digits.0)
                     .zip(default.digits.0)
                     .map(|(value, default)| decimal_types::branches(&[value, default]).digits),
+                &[value_type.digits, default.digits],
+                false,
             ),
             _ => bound_type.digits,
         },
@@ -868,7 +891,7 @@ pub fn analyze_frame_value_computation_arguments(
             diagnostics,
             &format!(
                 "Invalid arguments for function {name}: value must be a direct field or Bool, \
-                 Text, Int, Float, or NULL literal{}",
+                 Text, Int, Float, Decimal, or NULL literal{}",
                 _computed_let_suffix(ast, value_expression, computed_let_names)
             ),
         ));

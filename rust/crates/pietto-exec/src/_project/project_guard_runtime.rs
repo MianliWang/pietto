@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use pietto_emit::_project::project_sql_emission_rows::{Realization, dict};
 use pietto_plan::_project::project_sql_plan::Raised;
+use pietto_project_base::_project::project_verification_scope::Proven;
 use pietto_project_core::py::BoolOrStr;
 use pietto_results::_project::project_arrow_result::Value;
 use pyvalue::PyInt;
@@ -52,6 +53,8 @@ pub struct GuardedExecutionRequest {
     /// The live R2 witness (`prepare_live_r2_refinement`'s) the owner's refined request carries
     /// (jobs' runtime `_owner` passes its source's); None otherwise.
     pub live_r2: Option<Arc<crate::_project::project_refinement::LiveR2Witness>>,
+    /// It passed the complete check.
+    pub proven: Proven,
 }
 impl PartialEq for GuardedExecutionRequest {
     /// Python identity (`eq=False` or a plain class).
@@ -177,12 +180,14 @@ pub fn prepare_guarded_execution(
         route: route.to_owned(),
         postgres_adbc_deployment,
         postgres_deployment: None,
+        proven: Default::default(),
     });
     let request = Arc::new(GuardedExecutionRequest {
         execution: base,
         program,
         allow_guard_sql,
         live_r2: None,
+        proven: Default::default(),
     });
     verify_guarded_execution(&GuardRequest::Guarded(request.clone()))?;
     Ok(request)
@@ -205,14 +210,17 @@ pub fn verify_guarded_execution(request: &GuardRequest) -> Result<(), Raised> {
             Ok(())
         }
         GuardRequest::Guarded(request) => {
-            verify_program(&request.program)?;
-            let p = &request.program;
-            if !request.execution.artifact.same(&p.preparation.artifact)
-                || !(request.execution.output.as_ref()).is_some_and(|o| Arc::ptr_eq(o, &p.output))
-            {
-                return Err(value_error("GUARD_EXECUTION_ROOT"));
-            }
-            _verify_execution_structure(&request.execution, Some(&p.preparation))
+            (request.proven).once("project_guard_runtime.verify_guarded_execution", || {
+                verify_program(&request.program)?;
+                let p = &request.program;
+                if !request.execution.artifact.same(&p.preparation.artifact)
+                    || !(request.execution.output.as_ref())
+                        .is_some_and(|o| Arc::ptr_eq(o, &p.output))
+                {
+                    return Err(value_error("GUARD_EXECUTION_ROOT"));
+                }
+                _verify_execution_structure(&request.execution, Some(&p.preparation))
+            })
         }
     }
 }
@@ -684,7 +692,7 @@ impl GuardRun {
             for value in head.iter().chain(tail) {
                 // As in `_capture_submission`: `charge_guard` refuses a value longer than the
                 // whole budget with `GUARD_RESOURCE_LIMIT`.
-                charge += value_size(value, i64::MAX)? + 8;
+                charge += value_size(value)? + 8;
             }
             charge_guard(owner, charge)?;
             if Some(row.len()) != row_width

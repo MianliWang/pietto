@@ -1,0 +1,13 @@
+from "binding.pietto" import source events
+
+table bounds:
+    values(low: Int):
+        5
+
+query xbound:
+    from events
+    cross join bounds
+    where any(e.user_id == events.user_id and e.ingest_id > bounds.low and e.ingest_id < events.ingest_id for e in events)
+    group by kind
+    select kind, later = count()
+    order by kind

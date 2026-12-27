@@ -82,7 +82,7 @@ fn read_contract_matches_the_oracle() {
     for line in data.lines() {
         let record = loads(&PyStr::from(line), &mut Hooks::default()).expect("record");
         let argument = s(get(&record, "argument").expect("argument")).expect("argument");
-        let found = _read_contract(&pinned, &PyStr::from(&argument));
+        let found = _read_contract(&pinned, &PyStr::from(&argument), None);
         match get(&record, "error") {
             Some(Value::Array(error)) => {
                 let error: Vec<Option<String>> = error.iter().map(s).collect();

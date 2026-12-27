@@ -234,16 +234,24 @@ pub fn to_python(data: &[u8], field: &Field) -> Result<Value, MyError> {
     }
 }
 
-/// `row_to_python` over one row (`None` cells stay `None`).
+/// `row_to_python` over one row (`None` cells stay `None`); with `lost_dates` a date that no
+/// calendar has, for which the driver gives `None`, is its text.
 ///
 /// # Errors
 /// As [`to_python`].
-pub fn row_to_python(row: &[Option<Vec<u8>>], fields: &[Field]) -> Result<Vec<Value>, MyError> {
+pub fn row_to_python(
+    row: &[Option<Vec<u8>>],
+    fields: &[Field],
+    lost_dates: bool,
+) -> Result<Vec<Value>, MyError> {
     row.iter()
         .zip(fields)
         .map(|(cell, field)| match cell {
             None => Ok(Value::None),
-            Some(data) => to_python(data, field),
+            Some(data) => match to_python(data, field)? {
+                Value::None if lost_dates => Ok(decode_or_bytes(data)),
+                value => Ok(value),
+            },
         })
         .collect()
 }

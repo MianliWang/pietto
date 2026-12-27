@@ -10,9 +10,7 @@ use std::sync::Arc;
 
 use pietto_ast::ast_nodes::{Ast, Definition, Expr, Id, LiteralValue, OrderItem, Span, TypeExpr};
 use pietto_diag::errors::SourceLocation;
-use pietto_emit::_project::project_scalar_meaning::{
-    Meaning, STATEMENT_CLOCK, ScalarMeaningBundle,
-};
+use pietto_emit::_project::project_scalar_meaning::{Meaning, ScalarMeaningBundle};
 use pietto_emit::py::ProjectSQLPlanVerificationOrCompiledSQLPlanVerification as Verification;
 use pietto_emit::py::TimestampMeaningOrUUIDMeaning as Law;
 use pietto_observe::_project::project_result_contract_pure_boundary::{
@@ -39,6 +37,7 @@ use pietto_semantic::semantic::model::ValueType;
 use pyvalue::json::{Key, Value};
 use pyvalue::{PyInt, PyStr};
 
+use crate::_project::project_result_binding::law_of;
 use crate::_project::project_result_contract::{
     PiettoResultContract, Raise, ResultError, ResultField, Shape, plan_of, project_checked,
     verify_result_contract,
@@ -311,10 +310,6 @@ impl<'a> _Projection<'a> {
         let next = depth + 1;
         match value {
             Expr::LiteralExpr(id) => {
-                let float = |raw: f64| {
-                    doc(pure::require(raw.is_finite(), "NUMBER"))?;
-                    Ok::<_, Raise>(("Float", text(pyvalue::float::hex(raw))))
-                };
                 let (kind, item) = match &ast.get(id).value {
                     LiteralValue::Int(raw) => {
                         // `str(raw)`: past 4300 digits a plain ValueError, never a category.
@@ -323,8 +318,11 @@ impl<'a> _Projection<'a> {
                         })?;
                         ("Int", text(&digits))
                     }
-                    LiteralValue::Float(raw) => float(*raw)?,
-                    LiteralValue::Decimal(raw) => float(raw.to_f64())?,
+                    LiteralValue::Float(raw) => {
+                        doc(pure::require(raw.is_finite(), "NUMBER"))?;
+                        ("Float", text(pyvalue::float::hex(*raw)))
+                    }
+                    LiteralValue::Decimal(raw) => ("Decimal", text(raw.format_f())),
                     LiteralValue::Bool(raw) => ("Bool", Value::Bool(*raw)),
                     LiteralValue::Str(raw) => ("Text", text(&**raw)),
                     LiteralValue::None => ("Null", Value::Null),
@@ -866,12 +864,15 @@ impl<'a> _Projection<'a> {
         // Keep a header ordinal distinct from a source entry ordinal.
         match &leaf.meaning {
             Some(Meaning::Clock) => assign(&mut described, "meaning", text("statement_clock")),
+            Some(Meaning::Converted) => assign(&mut described, "meaning", text("zone_conversion")),
             Some(Meaning::UuidParameter(n)) => assign(
                 &mut described,
                 "meaning",
                 text(format!("uuid_parameter:{n}")),
             ),
             Some(Meaning::Entry(entry)) => assign(&mut described, "meaning", int(entry.ordinal)),
+            // Only a compiled plan has it, and this document describes the other kind.
+            Some(Meaning::Computed(_)) => return reject("REFERENCE"),
             None => {}
         }
         Ok(described)
@@ -967,7 +968,7 @@ impl<'a> _Projection<'a> {
                 "expression" => self.expression(node.expression, 0)?,
                 "authored_direction" => or_none(node.direction.as_deref(), text),
                 "direction" => text(source.direction.value()),
-                "nulls" => text("unspecified"),
+                "nulls" => text(node.null_order().value()),
                 "prepared" => self.prepared_order(source)?,
             )?);
         }
@@ -1061,15 +1062,21 @@ impl<'a> _Projection<'a> {
             let meaning = self.scalar_meaning(bundle)?;
             assign(&mut document, "scalar_meaning", meaning);
         }
-        // One meaning, one encoding: the clock only while a leaf reads it.
-        let clock = |leaf: &ResultField| matches!(leaf.meaning, Some(Meaning::Clock));
-        let reads_clock = fields.iter().any(|f| match &f.shape {
-            Shape::Nested(shape) => shape.fields.iter().any(|leaf| clock(leaf)),
-            Shape::Scalar(_) => clock(f),
-        });
-        if reads_clock {
-            let law = self.law(&Law::TimestampMeaning(STATEMENT_CLOCK.law.clone()))?;
-            assign(&mut document, "statement_clock", law);
+        // One meaning, one encoding: each law only while a leaf reads it.
+        for (name, meaning) in [
+            ("statement_clock", Meaning::Clock),
+            ("zone_conversion", Meaning::Converted),
+        ] {
+            let reads =
+                |leaf: &ResultField| leaf.meaning.as_ref().is_some_and(|m| m.same(&meaning));
+            let read = fields.iter().any(|f| match &f.shape {
+                Shape::Nested(shape) => shape.fields.iter().any(|leaf| reads(leaf)),
+                Shape::Scalar(_) => reads(f),
+            });
+            if read {
+                let law = self.law(&law_of(&meaning))?;
+                assign(&mut document, name, law);
+            }
         }
         assign(
             &mut document,

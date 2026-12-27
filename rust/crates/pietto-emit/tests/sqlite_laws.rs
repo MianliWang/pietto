@@ -151,7 +151,7 @@ fn sqlite_laws_match_the_oracle() {
             let case = arr(case);
             let name = s(&case[0]);
             let expected = matches!(case[2], Value::Bool(true));
-            assert_eq!(_fits(name.as_deref(), &case[1]), expected, "{line}");
+            assert_eq!(_fits(name.as_deref(), &case[1], None), expected, "{line}");
             fits += 1;
         } else if let Some(case) = get(&record, "domain") {
             let case = arr(case);

@@ -192,7 +192,7 @@ fn compare_refined_structure(reference: &RefinedQuery, observed: &RefinedQuery, 
                 (
                     unit,
                     u.order_coordinates.clone(),
-                    u.directions.clone(),
+                    u.orders.clone(),
                     u.capacity.clone(),
                 )
             })

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use indexmap::IndexMap;
 use pietto_ast::ast_nodes::{
     Ast, AuthoredJoinKind, Definition, DottedNameExpr, Expr, Id, JoinClause, NameOrDotted, NodeId,
-    Script, ShapeDef, ShapeItem, Span,
+    Script, ShapeDef, ShapeItem, SourceDef, Span,
 };
 use pietto_diag::errors::{Diagnostic, Severity, SourceLocation};
 
@@ -27,8 +27,12 @@ use crate::semantic::model::{
     RowSchema, TypeKind, ValueType, ValueTypeKind,
 };
 use crate::semantic::predicate_checks::_check_bool_expression_in;
+use crate::semantic::premises::{PremiseRole, Reliance, SourceKey, rely};
 use crate::semantic::relations::{_HIDING_KINDS, RelationDefinition, join_target};
 use crate::semantic::relationship_predicates::RelationshipCallFailure;
+use crate::semantic::set_operations::operand_names;
+use crate::semantic::source_connectors::is_set;
+use crate::semantic::window_stages::is_window_stage;
 
 /// py: `semantic/joins.py:84`
 pub type DerivedRelation = crate::py::TableDefOrQueryDef;
@@ -63,6 +67,8 @@ pub struct JoinChecks {
     pub reads: Vec<Arc<Diagnostic>>,
     pub unanalysed: Vec<Span>,
     pub unexplained: Vec<(Arc<Diagnostic>, Vec<Span>)>,
+    /// The keys by which each asof JOIN keeps one row.
+    pub reliances: IndexMap<DerivedRelation, Vec<Reliance<SourceKey>>>,
 }
 
 /// The fields `TableDef` and `QueryDef` share that the JOIN checks read.
@@ -111,7 +117,7 @@ fn from_name(ast: &Ast, definition: DerivedRelation) -> String {
         .unwrap_or_else(|| from.source_name.clone())
 }
 
-fn relation_of(definition: Definition) -> Option<SourceDefOrTableDefOrQueryDef> {
+pub(crate) fn relation_of(definition: Definition) -> Option<SourceDefOrTableDefOrQueryDef> {
     match definition {
         Definition::SourceDef(id) => Some(SourceDefOrTableDefOrQueryDef::SourceDef(id)),
         Definition::TableDef(id) => Some(SourceDefOrTableDefOrQueryDef::TableDef(id)),
@@ -347,6 +353,24 @@ pub fn _without_on_diagnostic(
     _diagnostic(&node.span, "PIE-S2335", &message)
 }
 
+/// The first source without a shape that `relation` reads: the fields of `relation` are not known.
+pub(crate) fn source_without_shape(
+    ast: &Ast,
+    relation: &SourceDefOrTableDefOrQueryDef,
+    relation_symbols: &IndexMap<String, Definition>,
+) -> Option<Id<SourceDef>> {
+    _reads(ast, relation, relation_symbols)
+        .into_iter()
+        .find_map(|item| match item {
+            SourceDefOrTableDefOrQueryDef::SourceDef(id)
+                if ast.get(id).shape_name.is_none() && !is_set(ast, id) =>
+            {
+                Some(id)
+            }
+            _ => None,
+        })
+}
+
 /// py: `semantic/joins.py:288`
 #[must_use]
 pub fn _unknown_fields_diagnostic(
@@ -356,14 +380,7 @@ pub fn _unknown_fields_diagnostic(
     name: &str,
     relation_symbols: &IndexMap<String, Definition>,
 ) -> Option<Arc<Diagnostic>> {
-    let root = _reads(ast, relation, relation_symbols)
-        .into_iter()
-        .find_map(|item| match item {
-            SourceDefOrTableDefOrQueryDef::SourceDef(id) if ast.get(id).shape_name.is_none() => {
-                Some(id)
-            }
-            _ => None,
-        })?;
+    let root = source_without_shape(ast, relation, relation_symbols)?;
     Some(availability_diagnostic(
         &ast.get(clause).span,
         format!(
@@ -389,17 +406,22 @@ pub fn _reads(
             continue;
         }
         out.push(current.clone());
-        let Some(definition) = derived_of(&current) else {
-            continue;
+        let names: Vec<&str> = match (&current, derived_of(&current)) {
+            (_, Some(definition)) => {
+                let rel = rel(ast, definition);
+                std::iter::once(&*ast.get(rel.from_clause).source_name)
+                    .chain(
+                        rel.join_clauses
+                            .iter()
+                            .map(|&clause| &*ast.get(clause).target_relation_name),
+                    )
+                    .collect()
+            }
+            (SourceDefOrTableDefOrQueryDef::SourceDef(source), None) => {
+                operand_names(ast, *source).map(|(_, name)| name).collect()
+            }
+            _ => continue,
         };
-        let rel = rel(ast, definition);
-        let names: Vec<&String> = std::iter::once(&ast.get(rel.from_clause).source_name)
-            .chain(
-                rel.join_clauses
-                    .iter()
-                    .map(|&clause| &ast.get(clause).target_relation_name),
-            )
-            .collect();
         pending.extend(names.into_iter().rev().filter_map(|name| {
             relation_symbols
                 .get(name)
@@ -706,7 +728,7 @@ pub fn _null_proofs(ast: &Ast, join: &StructuredJoin, inputs: &_Inputs) -> HashS
             };
             for operand in operands {
                 if let Some(leaf) = leaf_of(operand)
-                    && let Read::One(read) = _read(ast, leaf, inputs, Some(join.ordinal))
+                    && let Read::One(read) = _read(ast, leaf, inputs, Some(join.ordinal), None)
                 {
                     proven.insert((read.input, read.field.clone()));
                 }
@@ -758,16 +780,28 @@ pub enum Read {
 
 /// py: `semantic/joins.py:620`
 #[must_use]
-pub fn _read(ast: &Ast, leaf: NameOrDotted, inputs: &_Inputs, join: Option<i64>) -> Read {
+pub fn _read(
+    ast: &Ast,
+    leaf: NameOrDotted,
+    inputs: &_Inputs,
+    join: Option<i64>,
+    binder: Option<&str>,
+) -> Read {
     match leaf {
         NameOrDotted::NameExpr(id) => {
             let name = &ast.get(id).name;
+            // A missing field cannot fall back to the row hidden by the generator.
+            // A field on both rows keeps the prefix condition's ambiguity.
+            let hidden = binder.filter(|_| {
+                join.is_some_and(|target| !inputs.schemas[index(target)].fields.contains_key(name))
+            });
             let candidates: Vec<Arc<JoinFieldRef>> = inputs
                 .owners
                 .get(name)
                 .into_iter()
                 .flatten()
                 .filter(|&&ordinal| inputs.readable(ordinal, join))
+                .filter(|&&ordinal| Some(inputs.infos[index(ordinal)].binding.as_str()) != hidden)
                 .map(|&ordinal| {
                     Arc::new(JoinFieldRef {
                         input: ordinal,
@@ -822,6 +856,7 @@ pub fn check_join_semantics(
     let mut reads: IndexMap<Arc<SourceLocation>, Arc<Diagnostic>> = IndexMap::new();
     let mut unanalysed: Vec<Span> = Vec::new();
     let mut unexplained: Vec<(Arc<Diagnostic>, Vec<Span>)> = Vec::new();
+    let mut reliances: IndexMap<DerivedRelation, Vec<Reliance<SourceKey>>> = IndexMap::new();
     let empty_binders = IndexMap::new();
     let empty_symbols = IndexMap::new();
     for item in ast.get(script).definitions.clone() {
@@ -834,7 +869,12 @@ pub fn check_join_semantics(
         let structure = structures.get(&definition);
         let joined = rows.get(&definition).cloned().flatten();
         let (Some(structure), Some(joined)) = (structure, joined) else {
-            unanalysed.push(rel(ast, definition).span.clone());
+            // The private relations of a query have its place, and their errors say why.
+            let clauses = rel(ast, definition).join_clauses.iter();
+            let mut names = clauses.map(|join| &ast.get(*join).target_relation_name);
+            if !names.any(|name| is_window_stage(name)) {
+                unanalysed.push(rel(ast, definition).span.clone());
+            }
             if let Some(structure) = structure {
                 let relation = match definition {
                     DerivedRelation::TableDef(id) => SourceDefOrTableDefOrQueryDef::TableDef(id),
@@ -878,6 +918,7 @@ pub fn check_join_semantics(
             failed_relationship_calls,
             any_binders.unwrap_or(&empty_binders),
             type_symbols.unwrap_or(&empty_symbols),
+            reliances.entry(definition).or_default(),
         );
         if let Some(info) = info {
             facts.insert(definition, Arc::new(info));
@@ -889,6 +930,7 @@ pub fn check_join_semantics(
         reads: reads.into_values().collect(),
         unanalysed,
         unexplained,
+        reliances,
     }
 }
 
@@ -914,6 +956,26 @@ fn fail(
     });
 }
 
+/// The refusal of `leaf`, which several inputs have as `fields`.
+#[must_use]
+pub fn ambiguous_field(ast: &Ast, leaf: impl Into<NameOrDotted>, fields: &str) -> String {
+    let leaf = leaf.into();
+    let name = _text(ast, leaf);
+    let of_a_row = matches!(leaf, NameOrDotted::NameExpr(id) if {
+        // `o.f` of a generator over the group stands as `f` at its place.
+        let at = &ast.get(id).span;
+        at.line == at.end_line && at.column as usize + name.chars().count() < at.end_column as usize
+    });
+    if of_a_row {
+        format!(
+            "Ambiguous field: {name}; a generator over the group names no input, so read {fields} \
+             in a conditional, as `sum(VALUE if TEST else None)`"
+        )
+    } else {
+        format!("Ambiguous field: {name}; write {fields}")
+    }
+}
+
 /// py: `semantic/joins.py:735`
 pub fn _relation_joins(
     ast: &mut Ast,
@@ -929,6 +991,7 @@ pub fn _relation_joins(
     failed_relationship_calls: &[Arc<RelationshipCallFailure>],
     any_binders: &IndexMap<String, String>,
     type_symbols: &IndexMap<String, Definition>,
+    reliances: &mut Vec<Reliance<SourceKey>>,
 ) -> Option<RelationJoinsInfo> {
     let inputs = &structure.inputs;
     let schemas: Vec<Arc<RowSchema>> = inputs
@@ -943,16 +1006,12 @@ pub fn _relation_joins(
         .map(|failure| failure.expression.raw())
         .collect();
     for leaf in _leaves(ast, &_tail_expressions(ast, definition), &failed_ids) {
-        match _read(ast, leaf, &found_inputs, None) {
+        match _read(ast, leaf, &found_inputs, None, None) {
             Read::One(read) => {
                 field_reads.insert(leaf_expr(leaf), read);
             }
             Read::Many(candidates) if !candidates.is_empty() => {
-                let message = format!(
-                    "Ambiguous field: {}; write {}",
-                    _text(ast, leaf),
-                    _or_list(&candidates, inputs)
-                );
+                let message = ambiguous_field(ast, leaf, &_or_list(&candidates, inputs));
                 fail(ast, reads, &mut clean, leaf, "PIE-S2335", message, None);
             }
             _ => {
@@ -968,52 +1027,72 @@ pub fn _relation_joins(
                 };
                 let mut suggestion = None;
                 let bound = inputs.iter().position(|item| item.binding == qualifier);
-                match bound.map(|position| (position, &inputs[position])) {
-                    Some((_, bound)) if !bound.visible => {
-                        let clause = bound
-                            .clause
-                            .expect("AssertionError: a hidden input is a JOIN target");
-                        message.push_str(&format!(
+                // Python's `o.placed_at.year`, and `placed_at.year` of one input's field.
+                let way = crate::semantic::expressions::read_way(parts, |receiver| {
+                    let (binding, name) = match receiver {
+                        [name] => (None, name),
+                        [binding, name] => (Some(binding), name),
+                        _ => return None,
+                    };
+                    let mut fields = (inputs.iter().zip(&schemas))
+                        .filter(|(item, _)| {
+                            item.visible && binding.is_none_or(|binding| item.binding == *binding)
+                        })
+                        .filter_map(|(_, schema)| schema.fields.get(name));
+                    let field = fields.next().filter(|_| fields.next().is_none())?;
+                    Some(field.resolved_type.name.clone())
+                });
+                if let Some(way) = way {
+                    message.push_str(&format!("; {way}"));
+                    suggestion = Some(way);
+                } else {
+                    match bound.map(|position| (position, &inputs[position])) {
+                        Some((_, bound)) if !bound.visible => {
+                            let clause = bound
+                                .clause
+                                .expect("AssertionError: a hidden input is a JOIN target");
+                            message.push_str(&format!(
                             "; {qualifier} is a {} JOIN binding, which only its own `on` can read",
                             ast.get(clause).kind.value().to_ascii_uppercase()
                         ));
-                    }
-                    None => {
-                        let candidates: Vec<Arc<JoinFieldRef>> = inputs
-                            .iter()
-                            .filter(|item| {
-                                item.visible && relation_name(ast, &item.relation) == qualifier
-                            })
-                            .map(|item| {
-                                Arc::new(JoinFieldRef {
-                                    input: item.ordinal,
-                                    field: field.clone(),
-                                })
-                            })
-                            .collect();
-                        if !candidates.is_empty() {
-                            message.push_str(&format!(
-                                "; {qualifier} names a relation, not a binding: write {}",
-                                _or_list(&candidates, inputs)
-                            ));
                         }
-                    }
-                    Some((position, _)) => {
-                        let near = schemas
-                            .get(position)
-                            .filter(|schema| !schema.is_unknown)
-                            .and_then(|schema| {
-                                crate::semantic::expressions::near_name(
-                                    &field,
-                                    schema.fields.keys().map(String::as_str),
-                                )
-                            });
-                        if let Some(near) = near {
-                            let hint = crate::semantic::expressions::near_name_hint(&format!(
-                                "{qualifier}.{near}"
-                            ));
-                            message.push_str(&format!("; {hint}"));
-                            suggestion = Some(hint);
+                        None => {
+                            let candidates: Vec<Arc<JoinFieldRef>> = inputs
+                                .iter()
+                                .filter(|item| {
+                                    item.visible && relation_name(ast, &item.relation) == qualifier
+                                })
+                                .map(|item| {
+                                    Arc::new(JoinFieldRef {
+                                        input: item.ordinal,
+                                        field: field.clone(),
+                                    })
+                                })
+                                .collect();
+                            if !candidates.is_empty() {
+                                message.push_str(&format!(
+                                    "; {qualifier} names a relation, not a binding: write {}",
+                                    _or_list(&candidates, inputs)
+                                ));
+                            }
+                        }
+                        Some((position, _)) => {
+                            let near = schemas
+                                .get(position)
+                                .filter(|schema| !schema.is_unknown)
+                                .and_then(|schema| {
+                                    crate::semantic::expressions::near_name(
+                                        &field,
+                                        schema.fields.keys().map(String::as_str),
+                                    )
+                                });
+                            if let Some(near) = near {
+                                let hint = crate::semantic::expressions::near_name_hint(&format!(
+                                    "{qualifier}.{near}"
+                                ));
+                                message.push_str(&format!("; {hint}"));
+                                suggestion = Some(hint);
+                            }
                         }
                     }
                 }
@@ -1050,8 +1129,11 @@ pub fn _relation_joins(
             }
             let row_arguments =
                 _unknown_call_rows(ast, shadows, on_expression, &found_inputs, join.ordinal);
+            let binder = any_binders
+                .get(&clause.target_binding_name)
+                .map(String::as_str);
             for leaf in _leaves(ast, &[on_expression], &failed_ids) {
-                let read = _read(ast, leaf, &found_inputs, Some(join.ordinal));
+                let read = _read(ast, leaf, &found_inputs, Some(join.ordinal), binder);
                 if let Read::One(read) = &read {
                     field_reads.insert(leaf_expr(leaf), read.clone());
                     on_reads.insert(leaf_expr(leaf), _key(inputs, read));
@@ -1106,6 +1188,7 @@ pub fn _relation_joins(
                 ast,
                 shadows,
                 on_expression,
+                _HIDING_KINDS.contains(&clause.kind),
                 on_row,
                 &on_reads,
                 failed,
@@ -1135,8 +1218,9 @@ pub fn _relation_joins(
                         diagnostics.push(diagnostic);
                         clean = false;
                     }
-                    AsofChecked::Latest(read) => {
+                    AsofChecked::Latest(read, key) => {
                         latest.insert(join.ordinal, read);
+                        rely(reliances, key, PremiseRole::Asof);
                     }
                 }
             }
@@ -1164,6 +1248,7 @@ pub fn _type_join_on(
     ast: &mut Ast,
     shadows: &ShadowScope,
     expression: Expr,
+    tested: bool,
     on_row: &RowSchema,
     read_keys: &IndexMap<Expr, String>,
     failed: bool,
@@ -1174,10 +1259,11 @@ pub fn _type_join_on(
 ) -> Vec<Arc<Diagnostic>> {
     let span = crate::py::span(ast, expression.raw()).clone();
     if contains_semantic_aggregate(ast, expression) {
+        let place = if tested { "ANY predicates" } else { "JOIN ON" };
         return vec![_diagnostic(
             &span,
             "PIE-S2335",
-            "Aggregate expressions are unavailable in JOIN ON.",
+            &format!("Aggregate expressions are unavailable in {place}."),
         )];
     }
     // Each read is typed as the binding field it resolved to.
@@ -1238,7 +1324,7 @@ pub fn _type_join_on(
         ast,
         shadows,
         expression,
-        "JOIN ON",
+        if tested { "ANY" } else { "JOIN ON" },
         &expression_value_types.items,
         Some(type_expansions),
         explained,
@@ -1251,20 +1337,17 @@ pub fn _type_join_on(
         && found.is_empty()
         && !failed
     {
-        found.push(_diagnostic(
-            &span,
-            "PIE-S2202",
-            "JOIN ON expression type is unavailable; the fields it reads need known types.",
-        ));
+        found.push(_diagnostic(&span, "PIE-S2202", UNTYPED_ON));
     }
     found
 }
 
-/// What `_asof_diagnostic` returns: the refusal, or the joined time field.
+/// What `_asof_diagnostic` returns: the refusal, or the joined time field and the key that
+/// leaves one latest row.
 #[derive(Debug, Clone)]
 pub enum AsofChecked {
     Refused(Arc<Diagnostic>),
-    Latest(Arc<JoinFieldRef>),
+    Latest(Arc<JoinFieldRef>, SourceKey),
 }
 
 /// py: `semantic/joins.py:976`
@@ -1327,12 +1410,12 @@ pub fn _asof_diagnostic(
             .as_ref()
             .and_then(|name| type_symbols.get(name))
             .and_then(|item| match item {
-                Definition::ShapeDef(shape) => Some(*shape),
+                Definition::ShapeDef(shape) => Some((*id, *shape)),
                 _ => None,
             }),
         _ => None,
     };
-    let Some(shape) = shape else {
+    let Some((source, shape)) = shape else {
         return AsofChecked::Refused(_diagnostic(
             &clause.span,
             "PIE-S2386",
@@ -1369,7 +1452,7 @@ pub fn _asof_diagnostic(
             ShapeItem::IndexDef(id) => ast.get(id).name.clone(),
         })
         .collect();
-    let message = crate::_asof_join::unique_message(
+    let key = crate::_asof_join::unique_key(
         ast,
         &form,
         &names[0],
@@ -1379,13 +1462,16 @@ pub fn _asof_diagnostic(
         &earlier_fields,
         &items,
     );
-    if let Some(message) = message {
-        return AsofChecked::Refused(_diagnostic(&clause.span, "PIE-S2386", &message));
+    match key {
+        Err(message) => AsofChecked::Refused(_diagnostic(&clause.span, "PIE-S2386", &message)),
+        Ok(key) => AsofChecked::Latest(
+            Arc::new(JoinFieldRef {
+                input: join.ordinal,
+                field: ast.get(right).parts[1].clone(),
+            }),
+            (source, shape_node.uniques()[key]),
+        ),
     }
-    AsofChecked::Latest(Arc::new(JoinFieldRef {
-        input: join.ordinal,
-        field: ast.get(right).parts[1].clone(),
-    }))
 }
 
 /// py: `semantic/joins.py:1038`
@@ -1570,6 +1656,14 @@ pub fn _leaves(ast: &Ast, roots: &[Expr], failed_ids: &HashSet<NodeId>) -> Vec<N
     out
 }
 
+/// What a JOIN says whose condition reads a field that has no type.
+pub(crate) const UNTYPED_ON: &str =
+    "JOIN ON expression type is unavailable; the fields it reads need known types.";
+
+/// The end of [`_unknown_row_diagnostic`]'s message.
+pub(crate) const UNKNOWN_ROW: &str =
+    "whose fields are not known, is not available in single files yet.";
+
 /// py: `semantic/joins.py:1180`
 #[must_use]
 pub fn _unknown_row_diagnostic(
@@ -1590,12 +1684,7 @@ pub fn _unknown_row_diagnostic(
     } else {
         &item.binding
     };
-    availability_diagnostic(
-        &clause.span,
-        format!(
-            "A JOIN over {name}, whose fields are not known, is not available in single files yet."
-        ),
-    )
+    availability_diagnostic(&clause.span, format!("A JOIN over {name}, {UNKNOWN_ROW}"))
 }
 
 /// py: `semantic/joins.py:1200`

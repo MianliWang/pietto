@@ -689,6 +689,11 @@ class PiettoVisitor(ParseTreeVisitor):
         return self.visitChildren(ctx)
 
 
+    # Visit a parse tree produced by PiettoParser#expressionWindow.
+    def visitExpressionWindow(self, ctx:PiettoParser.ExpressionWindowContext):
+        return self.visitChildren(ctx)
+
+
     # Visit a parse tree produced by PiettoParser#anyExpression.
     def visitAnyExpression(self, ctx:PiettoParser.AnyExpressionContext):
         return self.visitChildren(ctx)
@@ -801,6 +806,31 @@ class PiettoVisitor(ParseTreeVisitor):
 
     # Visit a parse tree produced by PiettoParser#checkBody.
     def visitCheckBody(self, ctx:PiettoParser.CheckBodyContext):
+        return self.visitChildren(ctx)
+
+
+    # Visit a parse tree produced by PiettoParser#modelDefinition.
+    def visitModelDefinition(self, ctx:PiettoParser.ModelDefinitionContext):
+        return self.visitChildren(ctx)
+
+
+    # Visit a parse tree produced by PiettoParser#modelBody.
+    def visitModelBody(self, ctx:PiettoParser.ModelBodyContext):
+        return self.visitChildren(ctx)
+
+
+    # Visit a parse tree produced by PiettoParser#modelItem.
+    def visitModelItem(self, ctx:PiettoParser.ModelItemContext):
+        return self.visitChildren(ctx)
+
+
+    # Visit a parse tree produced by PiettoParser#groupingSets.
+    def visitGroupingSets(self, ctx:PiettoParser.GroupingSetsContext):
+        return self.visitChildren(ctx)
+
+
+    # Visit a parse tree produced by PiettoParser#groupingSet.
+    def visitGroupingSet(self, ctx:PiettoParser.GroupingSetContext):
         return self.visitChildren(ctx)
 
 

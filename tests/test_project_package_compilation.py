@@ -104,7 +104,7 @@ def test_a_root_away_from_dot_emits_its_package_relative_import(
 
     (item,) = json.loads(out)["items"]
     assert (code, err, item["document"]["status"]) == (0, "", "VERIFIED")
-    assert "SIGNED) END, 0)" in item["document"]["sql"]
+    assert " END) DIV 1, 0)" in item["document"]["sql"]
 
 
 @pytest.mark.parametrize("case", sorted(packages.CASES))
@@ -236,15 +236,7 @@ def test_m1_each_root_owner_reading_a_dependencys_table_and_query_equals_its_twi
         code, out, err = packages.emit(package_root, dialect, *selectors)
         twin_code, twin_out, twin_err = packages.emit(twin_root, dialect, *selectors)
         result = json.loads(out)
-        if dialect == "sqlite" and name == "big_customers":
-            # SQLite can inline a chain of projections, but not a JOIN of it.
-            assert (code, err, result["status"]) == (1, "", "BLOCKED")
-            assert [b["subject"]["detail"] for b in result["blockers"]] == [
-                "query_shape_not_admitted",
-                "join_condition_not_admitted",
-            ]
-        else:
-            assert (code, err, result["status"]) == (0, "", "VERIFIED"), name
+        assert (code, err, result["status"]) == (0, "", "VERIFIED"), name
         assert (twin_code, twin_err) == (code, err), name
         assert packages.normalized(out, tree) == packages.canonical(twin_out), name
 

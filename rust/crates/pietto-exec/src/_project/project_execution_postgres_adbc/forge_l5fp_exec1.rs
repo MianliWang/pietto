@@ -6,6 +6,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 
+use pietto_drivers::postgres::errors::PgError;
 use pietto_emit::_project::project_sql_emission_cli::{_emit_owner, _prepare_emission_context};
 use pietto_emit::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome;
 use pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralPolicy;
@@ -13,7 +14,7 @@ use pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralPolicy;
 use super::{PostgresADBCExecution, Timer};
 use crate::_project::project_execution::{
     CompiledExecution, ExecutionFailure, ExecutionFailureBase, ExecutionLimits,
-    PostgresADBCDeploymentPremise, PostgresAccess, prepare_execution,
+    PostgresADBCDeploymentPremise, PostgresAccess, Verify, prepare_execution,
 };
 use crate::_project::project_execution_postgres::OwnerError;
 use crate::py::{
@@ -53,39 +54,7 @@ fn bag() -> Artifact {
 /// handles (`PIETTO_ADBC_LIBRARY`); `_finish` closes the connection, then the database.
 #[test]
 fn test_adbc_cleanup_timeout_is_publicly_terminal_until_explicit_retry() {
-    let access = Arc::new(PostgresAccess {
-        host: "127.0.0.1".to_owned(),
-        port: 9,
-        database: "db".to_owned(),
-        user: "reader".to_owned(),
-        password: "not-a-live-secret".to_owned(),
-        sslmode: "disable".to_owned(),
-        ca_file: None,
-    });
-    let artifact = bag();
-    let premise = Arc::new(PostgresADBCDeploymentPremise {
-        access: access.clone(),
-        sources: artifact.fields().sources().to_vec(),
-        schemas: vec!["public".to_owned(), "pg_catalog".to_owned()],
-        route: "postgres_adbc".to_owned(),
-        basis: "EXPLICIT_MANAGED_DEPLOYMENT_PREMISE".to_owned(),
-        verify_keys: false,
-    });
-    let request = prepare_execution(
-        &artifact,
-        Access::PostgresAccess(access),
-        Arc::new(ExecutionLimits::default()),
-        "stable",
-        None,
-        None,
-        None,
-        None,
-        "postgres_adbc",
-        Some(premise),
-        None,
-    )
-    .expect("a request");
-    let mut owner = PostgresADBCExecution::new(CompiledExecution::Plain(request)).expect("owner");
+    let mut owner = unopened();
     // `is_alive=lambda: live[0]`: the thread ends only when `release` is dropped.
     let (release, held) = mpsc::channel::<()>();
     let (stop, _) = mpsc::channel::<()>();
@@ -131,4 +100,65 @@ fn test_adbc_cleanup_timeout_is_publicly_terminal_until_explicit_retry() {
     let outcome = owner.outcome();
     assert_eq!(outcome.transaction, "UNKNOWN");
     assert_eq!(outcome.primary, Some(original));
+}
+
+/// The owner of `execute(query, route="postgres_adbc", access=ACCESS, premise=PREMISE)`, unopened.
+fn unopened() -> PostgresADBCExecution {
+    let access = Arc::new(PostgresAccess {
+        host: "127.0.0.1".to_owned(),
+        port: 9,
+        database: "db".to_owned(),
+        user: "reader".to_owned(),
+        password: "not-a-live-secret".to_owned(),
+        sslmode: "disable".to_owned(),
+        ca_file: None,
+    });
+    let artifact = bag();
+    let premise = Arc::new(PostgresADBCDeploymentPremise {
+        access: access.clone(),
+        sources: artifact.fields().sources().to_vec(),
+        schemas: vec!["public".to_owned(), "pg_catalog".to_owned()],
+        route: "postgres_adbc".to_owned(),
+        basis: "EXPLICIT_MANAGED_DEPLOYMENT_PREMISE".to_owned(),
+        verify: Verify::Trust,
+    });
+    let request = prepare_execution(
+        &artifact,
+        Access::PostgresAccess(access),
+        Arc::new(ExecutionLimits::default()),
+        "stable",
+        None,
+        None,
+        None,
+        None,
+        "postgres_adbc",
+        Some(premise),
+        None,
+    )
+    .expect("a request");
+    PostgresADBCExecution::new(CompiledExecution::Plain(request)).expect("owner")
+}
+
+/// As on `postgres_rows`: a server's 57014 is the deadline's when the attempt's time is up.
+#[test]
+fn a_statement_that_the_time_left_ended_ended_at_the_deadline() {
+    use crate::_project::project_public_execution::AttemptOwner;
+    for (past, expected) in [
+        (true, (true, Some("DEADLINE"))),
+        (false, (false, Some("FAILED"))),
+    ] {
+        let mut owner = unopened();
+        let taken = owner.request.limits.seconds + if past { 1.0 } else { -5.0 };
+        owner._started =
+            std::time::Instant::now().checked_sub(std::time::Duration::from_secs_f64(taken));
+        assert!(owner._started.is_some());
+        let error = OwnerError::Driver(PgError {
+            class: "OperationalError",
+            sqlstate: Some("57014".to_owned()),
+            message: "canceling statement due to statement timeout".to_owned(),
+        });
+        owner._failed(&error, "query");
+        let (deadline, _, terminal) = owner.attempt_state();
+        assert_eq!((deadline, terminal), expected);
+    }
 }

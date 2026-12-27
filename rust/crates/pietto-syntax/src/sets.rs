@@ -129,6 +129,10 @@ pub const SOFT: TS = TS::of(&[
     WHERE, SELECT, QUERY, LIMIT, ENSURE, IS,
 ]);
 pub const NAME: TS = IDENT.union(SOFT);
+/// FIRST(groupingSets).
+pub const GROUPING_SETS: TS = TS::of(&[ROLLUP, CUBE, GROUPING]);
+/// FIRST(groupByItem).
+pub const GROUP_KEY: TS = NAME.union(GROUPING_SETS).union(TS::of(&[NUMBER]));
 pub const LITERALS: TS = TS::of(&[NUMBER, STRING, TRUE, FALSE, NULL, NONE]);
 /// FIRST(primaryExpression) (also of qualifyPrimaryExpression).
 pub const PRIMARY: TS = NAME.union(LITERALS).union(TS::of(&[LPAREN]));
@@ -148,6 +152,7 @@ pub const DECL_KINDS: TS = TS::of(&[
     DEF,
     RELATIONSHIP,
     CONSTANT,
+    MODEL,
 ]);
 pub const LAYOUT: TS = TS::of(&[EOF, NEWLINE, INDENT, DEDENT]);
 /// FIRST(definition | relationshipDefinition | moduleStatement), errors.py _DECLARATION_FIRST.

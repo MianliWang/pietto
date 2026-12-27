@@ -24,7 +24,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use indexmap::{IndexMap, IndexSet};
-use pietto_ast::ast_nodes::{Ast, Definition, Id, TypeDef, TypeExpr};
+use pietto_ast::ast_nodes::{Ast, Definition, FieldDef, Id, ShapeDef, TypeDef, TypeExpr};
 use pietto_diag::errors::{Diagnostic, Severity, SourceLocation};
 use pyvalue::{PyError, PyErrorKind};
 
@@ -419,9 +419,35 @@ impl ProjectResolvedNominalSymbol {
     }
 }
 
+/// Member positions count fields only, even with interleaved shape constraints.
+pub(super) fn shape_fields(ast: &Ast, definition: &OccDef) -> Vec<Id<FieldDef>> {
+    match definition {
+        OccDef::Definition(Definition::ShapeDef(id)) => ast.get(*id).fields(),
+        _ => Vec::new(),
+    }
+}
+
+/// A standalone check has no field list from the enclosing occurrence walk.
+pub(super) fn shape_type_at(
+    ast: &Ast,
+    shape: Id<ShapeDef>,
+    fields: Option<&[Id<FieldDef>]>,
+    position: usize,
+) -> Option<Id<TypeExpr>> {
+    let field = match fields {
+        Some(fields) => *fields.get(position)?,
+        None => *ast.get(shape).fields().get(position)?,
+    };
+    Some(ast.get(field).type_expr)
+}
+
 impl ProjectModuleTypeReference {
     /// py: line 165
     pub fn __post_init__(&self, ast: &Ast) -> Result<(), PyError> {
+        self.validate(ast, None)
+    }
+
+    fn validate(&self, ast: &Ast, fields: Option<&[Id<FieldDef>]>) -> Result<(), PyError> {
         check(
             self.member_position >= 0,
             "Module type reference position must be non-negative.",
@@ -440,12 +466,11 @@ impl ProjectModuleTypeReference {
                 ProjectModuleTypeReferenceRole::ShapeFieldType,
                 OccDef::Definition(Definition::ShapeDef(id)),
             ) => {
-                let fields = ast.get(*id).fields();
                 kind == ProjectSymbolKind::Shape
                     && usize::try_from(self.member_position)
                         .ok()
-                        .and_then(|position| fields.get(position))
-                        .is_some_and(|field| ast.get(*field).type_expr == self.type_expr)
+                        .and_then(|position| shape_type_at(ast, *id, fields, position))
+                        == Some(self.type_expr)
             }
             _ => false,
         };
@@ -1472,37 +1497,31 @@ pub fn _collect_type_references(
 > {
     let mut references = Vec::new();
     for occurrence in &catalog.occurrences {
-        let sites: Vec<(ProjectModuleTypeReferenceRole, i64, Id<TypeExpr>)> =
-            match occurrence.definition {
-                OccDef::Definition(Definition::TypeDef(id)) => vec![(
-                    ProjectModuleTypeReferenceRole::TypeAliasBase,
-                    0,
-                    ast.get(id).base,
-                )],
-                OccDef::Definition(Definition::ShapeDef(id)) => ast
-                    .get(id)
-                    .fields()
-                    .iter()
-                    .enumerate()
-                    .map(|(position, field)| {
-                        (
-                            ProjectModuleTypeReferenceRole::ShapeFieldType,
-                            position as i64,
-                            ast.get(*field).type_expr,
-                        )
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            };
-        for (role, member_position, type_expr) in sites {
+        let fields = shape_fields(ast, &occurrence.definition);
+        let mut push = |role, member_position, type_expr| -> Result<(), PyError> {
             let reference = ProjectModuleTypeReference {
                 owner: occurrence.clone(),
                 role,
                 member_position,
                 type_expr,
             };
-            reference.__post_init__(ast)?;
+            reference.validate(ast, Some(&fields))?;
             references.push(Arc::new(reference));
+            Ok(())
+        };
+        if let OccDef::Definition(Definition::TypeDef(id)) = occurrence.definition {
+            push(
+                ProjectModuleTypeReferenceRole::TypeAliasBase,
+                0,
+                ast.get(id).base,
+            )?;
+        }
+        for (position, field) in fields.iter().enumerate() {
+            push(
+                ProjectModuleTypeReferenceRole::ShapeFieldType,
+                position as i64,
+                ast.get(*field).type_expr,
+            )?;
         }
     }
     Ok(references)
@@ -1532,6 +1551,17 @@ pub fn _collect_source_references(
     Ok(references)
 }
 
+/// Whether the module declares or imports a type under the built-in `name`, which then means it.
+fn replaced(draft: &_ModuleResolutionDraft, name: &str) -> bool {
+    pietto_semantic::semantic::catalog::REPLACEABLE_TYPE_NAMES.contains(&name)
+        && (draft.blocked_type_names.contains(name)
+            || draft.ambiguous_type_names.contains(name)
+            || draft
+                .symbols
+                .iter()
+                .any(|symbol| is_type_kind(symbol.declaration_kind()) && symbol.local_name == name))
+}
+
 /// py: `_project/module_resolution.py:1159`
 pub fn _resolve_direct_type(
     ast: &Ast,
@@ -1547,7 +1577,7 @@ pub fn _resolve_direct_type(
     };
     let type_expr = ast.get(reference.type_expr);
     let name = type_expr.name.as_str();
-    if _PROJECT_BUILTIN_TYPE_NAMES.contains(&name) {
+    if _PROJECT_BUILTIN_TYPE_NAMES.contains(&name) && !replaced(draft, name) {
         return direct(ProjectResolvedTypeKind::Builtin, None);
     }
     if draft.blocked_type_names.contains(name) || draft.ambiguous_type_names.contains(name) {
@@ -1790,7 +1820,7 @@ pub fn _resolve_source_shapes(
         if draft.blocked_type_names.contains(name) || draft.ambiguous_type_names.contains(name) {
             continue;
         }
-        if _PROJECT_BUILTIN_TYPE_NAMES.contains(&name) {
+        if _PROJECT_BUILTIN_TYPE_NAMES.contains(&name) && !replaced(draft, name) {
             _append_source_issue(ast, draft, &reference, true)?;
             continue;
         }

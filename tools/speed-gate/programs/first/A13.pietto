@@ -1,0 +1,33 @@
+from "binding.pietto" import source nation, source customer, source orders
+
+query a13_all:
+    from customer
+    group by c_nationkey
+    select c_nationkey, n = count()
+
+query a13_no97:
+    from customer
+    where not any(o.o_custkey == customer.c_custkey and "1997-01-01" <= o.o_orderdate < "1998-01-01" for o in orders)
+    group by c_nationkey
+    select c_nationkey, n = count()
+
+query a13_never:
+    from customer
+    where not any(o.o_custkey == customer.c_custkey for o in orders)
+    group by c_nationkey
+    select c_nationkey, n = count()
+
+query a13:
+    from nation
+    let a = a13_all
+    left join a on a.c_nationkey == nation.n_nationkey
+    let b = a13_no97
+    left join b on b.c_nationkey == nation.n_nationkey
+    let c = a13_never
+    left join c on c.c_nationkey == nation.n_nationkey
+    select:
+        n_name = nation.n_name
+        customers = coalesce(a.n, 0)
+        no_order_1997 = coalesce(b.n, 0)
+        no_order_ever = coalesce(c.n, 0)
+    order by n_name

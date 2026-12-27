@@ -1,0 +1,27 @@
+from "binding.pietto" import source supplier, source nation, source partsupp, source part, source lineitem
+from "types.pietto" import relationship SupplierNation
+
+query t20_qty:
+    from lineitem
+    where "1994-01-01" <= l_shipdate < "1995-01-01"
+    group by l_partkey, l_suppkey
+    select l_partkey, l_suppkey, qty = sum(l_quantity)
+
+query t20_ps:
+    from partsupp
+    let q = t20_qty
+    inner join q on q.l_partkey == partsupp.ps_partkey and q.l_suppkey == partsupp.ps_suppkey
+    where:
+        any(p.p_partkey == partsupp.ps_partkey and p.p_name like "forest%" for p in part)
+        partsupp.ps_availqty * 2 > q.qty
+    select ps_suppkey = partsupp.ps_suppkey
+
+query t20:
+    from supplier
+    let n = nation
+    inner join n on SupplierNation(supplier, n)
+    where:
+        n.n_name == "CANADA"
+        any(x.ps_suppkey == supplier.s_suppkey for x in t20_ps)
+    select s_name = supplier.s_name, s_address = supplier.s_address
+    order by s_name

@@ -7,7 +7,6 @@ from datetime import datetime
 from decimal import Decimal
 import json
 import hashlib
-import math
 from typing import Any
 from uuid import UUID
 import _pietto_sql_emission as emission
@@ -95,7 +94,7 @@ def legacy_sql(target: str) -> str:
             'INNER JOIN "phase66_digits" AS "digits" ON "digits"."id" = "source_rows"."id"\n'
             'LEFT JOIN "phase66_digits" AS "wholes" ON "wholes"."whole" = COALESCE("digits"."fine", 5)\n'
             """WHERE ((((((((((("pairs"."tenth" = 1.5) AND ("pairs"."instant" = '2024-01-31 23:59:59.5'))"""
-            ' AND ("pairs"."ratio" = 9007199254740992.0))'
+            ' AND ("pairs"."ratio" = CAST(\'9007199254740992.0\' AS pg_catalog.float8)))'
             ' AND (NOT EXISTS (SELECT 1 FROM "phase66_pairs" AS "_pietto_value_1"'
             ' WHERE "_pietto_value_1"."whole" = "pairs"."tenth")))'
             ' AND (NOT EXISTS (SELECT 1 FROM "phase66_pairs" AS "_pietto_value_2"'
@@ -116,7 +115,7 @@ def legacy_sql(target: str) -> str:
     most = "(CASE WHEN (`digits`.`fine` < 5) THEN 5 ELSE `digits`.`fine` END)"
     return (
         "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on,"
-        "index_merge_intersection=off') */\n"
+        "index_merge_intersection=off,duplicateweedout=off') SET_VAR(optimizer_search_depth=62) */\n"
         "    `source_rows`.`id` AS `id`\nFROM `phase66_rows` AS `source_rows`\n"
         "INNER JOIN `phase66_pairs` AS `pairs` ON `pairs`.`id` = `source_rows`.`id`\n"
         "INNER JOIN `phase66_digits` AS `digits` ON `digits`.`id` = `source_rows`.`id`\n"
@@ -126,7 +125,7 @@ def legacy_sql(target: str) -> str:
         "WHERE (((((((((((`pairs`.`tenth` = 1.5)"
         " AND (`pairs`.`instant` = TIMESTAMP '2024-01-31 23:59:59.500000'"
         " AND CAST(`pairs`.`instant` AS DATETIME(6)) = TIMESTAMP '2024-01-31 23:59:59.500000'))"
-        " AND (`pairs`.`ratio` = 9007199254740992.0))"
+        " AND (`pairs`.`ratio` = 9007199254740992.0e0))"
         " AND (NOT EXISTS (SELECT 1 FROM `phase66_pairs` AS `_pietto_value_1`"
         " WHERE `_pietto_value_1`.`whole` = `pairs`.`tenth`"
         " AND `_pietto_value_1`.`whole` <= `pairs`.`tenth`"
@@ -138,9 +137,9 @@ def legacy_sql(target: str) -> str:
         " WHERE `_pietto_value_3`.`stamp` = `pairs`.`instant`"
         " AND CAST(`_pietto_value_3`.`stamp` AS DATETIME(6)) = CAST(`pairs`.`instant` AS DATETIME(6)))))"
         " AND EXISTS (SELECT 1 FROM `phase66_pairs` AS `_pietto_value_4`"
-        " WHERE CAST(`_pietto_value_4`.`whole` AS DOUBLE) = (`pairs`.`ratio` + 0.0)))"
+        " WHERE CAST(`_pietto_value_4`.`whole` AS DOUBLE) = (`pairs`.`ratio` + 0)))"
         " AND (NOT EXISTS (SELECT 1 FROM `phase66_pairs` AS `_pietto_value_5`"
-        " WHERE `_pietto_value_5`.`code` = `pairs`.`tenth`"
+        " WHERE `_pietto_value_5`.`code` = (`pairs`.`tenth` + 0)"
         " AND ((`_pietto_value_5`.`code` = `pairs`.`tenth`) + 0))))"
         " AND (`wholes`.`id` IS NULL))"
         " AND (NOT EXISTS (SELECT 1 FROM `phase66_digits` AS `_pietto_value_6`"
@@ -554,7 +553,16 @@ def collect_specs():
         "captured": Collect((Let("kids", "orders", ("v",), (("v", desc),)),)),
         "topk": Collect((Let("top", "orders", ("v",), (("v", desc),), limit=2),)),
         "ties": Collect(
-            (Let("tied", "orders", ("id", "k"), (("k", asc),), False, limit=3),)
+            (
+                Let(
+                    "tied",
+                    "orders",
+                    ("id", "k"),
+                    (("k", asc), ("id", asc)),
+                    False,
+                    limit=3,
+                ),
+            )
         ),
         "hidden_nullable_key": Collect(
             (
@@ -1975,12 +1983,9 @@ def result_expectation(target, case, variant):
         if variant == "ordinary_desc":
             return [[big], [big], [one], [zero]], ["record_id"], [i], ["Int"], True
         if variant == "nullable_key":
-            # Each target's own native NULL posture for an ascending key:
-            # PostgreSQL sorts NULL last, MySQL sorts NULL first.
+            # None sorts last on every target.
             true, false = _bool(target, True), _bool(target, False)
-            body = [[zero, false], [big, true], [big, true]]
-            null_row = [one, dict(NULL)]
-            rows = body + [null_row] if target == "postgres" else [null_row] + body
+            rows = [[zero, false], [big, true], [big, true], [one, dict(NULL)]]
             bool_type = 16 if target == "postgres" else 1
             return rows, ["record_id", "active"], [i, bool_type], ["Int", "Bool"], True
         if variant == "constant_key":
@@ -2097,6 +2102,14 @@ def set_expectation(target, case, variant):
         return rows, [label], [i], ["Int"], False
     if case == "S_set_positions":
         a, b, c = _text("a"), _text("b"), _text("c")
+        if variant == "sizes_and_none":
+            # A None takes the Text of the other operand, and an Int its two places.
+            sizes = [(one, _decimal("1.00")), (one, _decimal("2.00")), (null, null)]
+            rows = [[k, m, null] for k, m in sizes] + [
+                [k, m, t] for (k, m), t in zip(sizes, (a, b, c), strict=True)
+            ]
+            codes = [i, 1700 if target == "postgres" else 246, text_type]
+            return rows, ["k", "m", "t"], codes, ["Int", "Decimal", "Text"], False
         if variant == "two_column_intersect_distinct":
             rows = [[null, c]]
         elif variant == "two_column_except_all":
@@ -2273,18 +2286,9 @@ class FloatWithin:
 
 
 def _float_class(value: Any) -> Any:
-    """F2's class of one cell: -0.0 and 0.0 are one value; NULL is its own."""
+    """F2's class of one cell, as the value that a merged row shows for it: -0.0 and
+    0.0 are one value, 0.0; NULL is its own."""
     return 0.0 if type(value) is float and value == 0 else value
-
-
-def _signs(values) -> frozenset[str]:
-    return frozenset("-" if math.copysign(1.0, v) < 0 else "+" for v in values)
-
-
-def _merged(rows, members):
-    """Merged rows over class representatives, with each zero class's member
-    signs taken across every input of the merging operation."""
-    return ("merged", tuple(rows), _signs(v for v in members if v == 0))
 
 
 def _percent_rank(ids, value):
@@ -2417,10 +2421,7 @@ def _float_expected() -> dict[tuple[str, str], tuple[Any, ...]]:
         (case, "fh_key"): (
             ("ratio", "n"),
             ("Float", "Int"),
-            _merged(
-                [(v, n) for v, n in counted(ratios) if v == 0.0],
-                ratios,
-            ),
+            bag(*[(v, n) for v, n in counted(ratios) if v == 0.0]),
         ),
         (case, "fj_inner"): (
             ("left_ratio", "right_ratio"),
@@ -2456,91 +2457,85 @@ def _float_expected() -> dict[tuple[str, str], tuple[Any, ...]]:
         (case, "fd_rows"): (
             ("r",),
             ("Float",),
-            _merged([(v,) for v in classes(*ratios)], ratios),
+            bag(*[(v,) for v in classes(*ratios)]),
         ),
         (case, "fd_negative"): (
             ("r",),
             ("Float",),
-            _merged([(v,) for v in classes(*negatives)], negatives),
+            bag(*[(v,) for v in classes(*negatives)]),
         ),
         (case, "fd_positive"): (
             ("r",),
             ("Float",),
-            _merged([(v,) for v in classes(*zeros)], zeros),
+            bag(*[(v,) for v in classes(*zeros)]),
         ),
         **{
             (case, name): (
                 ("r",),
                 ("Float",),
-                _merged([(v,) for v in classes(*sa, *sb)], (*sa, *sb)),
+                bag(*[(v,) for v in classes(*sa, *sb)]),
             )
             for name in ("fu_left_right",)
         },
         (case, "fu_negative"): (
             ("r",),
             ("Float",),
-            _merged([(v,) for v in classes(*negatives)], negatives),
+            bag(*[(v,) for v in classes(*negatives)]),
         ),
         (case, "fi_distinct"): (
             ("r",),
             ("Float",),
-            _merged([(v,) for v in dict.fromkeys(bag_meet(sa, sb))], (*sa, *sb)),
+            bag(*[(v,) for v in dict.fromkeys(bag_meet(sa, sb))]),
         ),
         (case, "fi_all"): (
             ("r",),
             ("Float",),
-            _merged([(v,) for v in bag_meet(sa, sb)], (*sa, *sb)),
+            bag(*[(v,) for v in bag_meet(sa, sb)]),
         ),
         (case, "fi_negative"): (
             ("r",),
             ("Float",),
-            _merged([(v,) for v in classes(*negatives)], negatives),
+            bag(*[(v,) for v in classes(*negatives)]),
         ),
         (case, "fe_distinct"): (
             ("r",),
             ("Float",),
-            _merged(
-                [(v,) for v in classes(*sa) if v not in map(_float_class, sb)],
-                (*sa, *sb),
-            ),
+            bag(*[(v,) for v in classes(*sa) if v not in map(_float_class, sb)]),
         ),
         (case, "fe_all"): (
             ("r",),
             ("Float",),
-            _merged([(v,) for v in bag_minus(sa, sb)], (*sa, *sb)),
+            bag(*[(v,) for v in bag_minus(sa, sb)]),
         ),
         (case, "fe_rows_all"): (
             ("r",),
             ("Float",),
-            _merged([(v,) for v in bag_minus(ratios, sa)], (*ratios, *sa)),
+            bag(*[(v,) for v in bag_minus(ratios, sa)]),
         ),
         (case, "fv_distinct"): (
             ("r",),
             ("Float",),
-            _merged([(v,) for v in classes(0.0, -0.0)], (0.0, -0.0)),
+            bag(*[(v,) for v in classes(0.0, -0.0)]),
         ),
         (case, "fv_union"): (
             ("r",),
             ("Float",),
-            _merged([(v,) for v in classes(-0.0, 0.0)], (-0.0, 0.0)),
+            bag(*[(v,) for v in classes(-0.0, 0.0)]),
         ),
         (case, "fg_ratio"): (
             ("ratio", "n"),
             ("Float", "Int"),
-            _merged(counted(ratios), ratios),
+            bag(*counted(ratios)),
         ),
         (case, "fg_signed_let"): (
             ("k", "n"),
             ("Float", "Int"),
-            _merged(
-                counted(-0.0 if i > 1 else 0.0 for i in ids),
-                tuple(-0.0 if i > 1 else 0.0 for i in ids),
-            ),
+            bag(*counted(-0.0 if i > 1 else 0.0 for i in ids)),
         ),
         (case, "fg_widened"): (
             ("k", "n"),
             ("Float", "Int"),
-            _merged(counted(float(i) for i in ids), tuple(float(i) for i in ids)),
+            bag(*counted(float(i) for i in ids)),
         ),
         # The Float witnesses that now emit on PostgreSQL.
         ("V_row_blocked", "float_comparison"): (
@@ -2557,17 +2552,17 @@ def _float_expected() -> dict[tuple[str, str], tuple[Any, ...]]:
         ("V_aggregate_blocked", "float_key"): (
             ("r", "total"),
             ("Float", "Int"),
-            _merged(counted(FLOAT_AGG), FLOAT_AGG),
+            bag(*counted(FLOAT_AGG)),
         ),
         ("V_result_blocked", "float_distinct"): (
             ("r",),
             ("Float",),
-            _merged([(v,) for v in classes(*ratios)], ratios),
+            bag(*[(v,) for v in classes(*ratios)]),
         ),
         ("V_set_blocked", "float_intersect_all"): (
             ("r",),
             ("Float",),
-            _merged([(v,) for v in bag_meet(ratios, ratios)], ratios),
+            bag(*[(v,) for v in bag_meet(ratios, ratios)]),
         ),
     }
     return expected
@@ -2618,17 +2613,6 @@ def check_float_rows(observed, expected) -> None:
         if remaining:
             raise ValueError("Float transport bag mismatch")
         return
-    if kind == "merged":
-        rows, signs = expected[1], expected[2]
-        if Counter(tuple(map(_float_class, row)) for row in observed) != Counter(
-            tuple(map(_float_class, row)) for row in rows
-        ):
-            raise ValueError("Float merged class multiplicity mismatch")
-        for row in observed:
-            for value in row:
-                if type(value) is float and value == 0 and _signs((value,)) - signs:
-                    raise ValueError("Float merged zero shows a sign no member has")
-        return
     groups, limit = expected[1], expected[2]
     total = sum(len(group) for group in groups)
     if len(observed) != (total if limit is None else min(limit, total)):
@@ -2647,21 +2631,13 @@ def check_float_rows(observed, expected) -> None:
 
 def float_witness(expected) -> list[tuple[Any, ...]]:
     """One observation the oracle must accept, stated from the seeds alone: a
-    merged zero shows a member's sign and a window quotient a value inside."""
+    window quotient shows a value inside."""
     kind = expected[0]
     if kind == "ordered":
         rows = [row for group in expected[1] for row in group]
         return rows if expected[2] is None else rows[: expected[2]]
-    zero = -0.0 if kind == "merged" and expected[2] == {"-"} else 0.0
     return [
-        tuple(
-            (v.low + v.high) / 2
-            if isinstance(v, FloatWithin)
-            else zero
-            if kind == "merged" and type(v) is float and v == 0
-            else v
-            for v in row
-        )
+        tuple((v.low + v.high) / 2 if isinstance(v, FloatWithin) else v for v in row)
         for row in expected[1]
     ]
 
@@ -2944,7 +2920,7 @@ def check_emission_variant(observation, document, target, case_id, variant_name)
             raise ValueError("JOIN positional logical metadata mismatch")
         if variant_name == "left_scalar_projections" and [
             c["nullable"] for c in document["columns"]
-        ] != [False, True, False, True, False, False, "unknown"]:
+        ] != [False, True, False, True, False, False, False]:
             raise ValueError("JOIN scalar projection nullability mismatch")
         # `same_value` narrows no output, also under INNER (D77.52).
         if case_id == "V_join_nullsafe" and [

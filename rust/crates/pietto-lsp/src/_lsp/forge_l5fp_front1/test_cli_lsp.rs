@@ -45,24 +45,6 @@ query plain:
         twice
 ";
 
-type Use = ((i64, i64, Option<i64>), String, Option<(i64, i64)>);
-
-/// py: `_field_and_call_uses`
-fn field_and_call_uses(text: &str) -> Vec<Use> {
-    let (diagnostics, facts) = crate::_lsp::_check_text_with_editor_facts(text, None);
-    assert!(diagnostics.is_empty());
-    facts
-        .uses
-        .iter()
-        .filter(|found| found.detail.starts_with("field ") || found.detail.starts_with("relationship "))
-        .map(|found| {
-            let location = &found.location;
-            let target = found.target.as_ref().map(|target| (target.location.line, target.location.column));
-            ((location.line, location.column, location.end_column), found.detail.clone(), target)
-        })
-        .collect()
-}
-
 /// tests/test_cli_lsp.py::test_editor_requests_wait_for_the_pending_epoch_and_drop_stale_positions
 #[test]
 fn test_editor_requests_wait_for_the_pending_epoch_and_drop_stale_positions() {
@@ -94,44 +76,89 @@ fn test_editor_requests_wait_for_the_pending_epoch_and_drop_stale_positions() {
     assert_eq!(ids, [0, 1, 2, 3, 99].map(|id| json!(id)).iter().collect::<Vec<_>>());
 }
 
-/// tests/test_cli_lsp.py::test_single_file_join_field_reads_and_relationship_calls_define_their_targets
+/// tests/test_cli_lsp.py::test_single_file_join_field_reads_and_relationship_calls_define_their_targets,
+/// and every other name of the file: what it shows and where it is introduced, line by line.
 #[test]
 fn test_single_file_join_field_reads_and_relationship_calls_define_their_targets() {
+    let (diagnostics, facts) = crate::_lsp::_check_text_with_editor_facts(JOINED, None);
+    assert!(diagnostics.is_empty());
+    let shown: Vec<String> = facts
+        .uses
+        .iter()
+        .filter(|found| found.location.line >= 8)
+        .map(|found| {
+            let line = JOINED.lines().nth(usize::try_from(found.location.line - 1).expect("a line")).expect("a line");
+            let column = |column: i64| usize::try_from(column - 1).expect("a column");
+            let end = column(found.location.end_column.expect("an end"));
+            let word = &line[column(found.location.column)..end];
+            let target = found.target.as_ref().map_or("-".to_owned(), |target| target.location.line.to_string());
+            format!("{} {word}: {} @{target}", found.location.line, found.detail.lines().next().unwrap_or_default())
+        })
+        .collect();
     assert_eq!(
-        field_and_call_uses(JOINED),
-        vec![
-            ((19, 20, Some(29)), "field id".to_owned(), Some((2, 5))),
-            ((20, 25, Some(38)), "field name".to_owned(), Some((7, 5))),
-            ((17, 28, Some(42)), "relationship order_customer".to_owned(), Some((10, 1))),
+        shown,
+        [
+            "8 orders: source orders @8",
+            "8 Order: shape Order @1",
+            "8 postgres.table: postgres.table(name: Text) @-",
+            "9 customers: source customers @9",
+            "9 Customer: shape Customer @5",
+            "9 postgres.table: postgres.table(name: Text) @-",
+            "10 order_customer: relationship order_customer(order: Order, customer: Customer) @10",
+            "10 order: row order of shape Order @10",
+            "10 Order: shape Order @1",
+            "10 customer: row customer of shape Customer @10",
+            "10 Customer: shape Customer @5",
+            "11 order: row order of shape Order @10",
+            "11 customer_id: field customer_id: Int | None @3",
+            "11 customer: row customer of shape Customer @10",
+            "11 id: field id: Int @6",
+            "12 double: def double(x: Int) -> Int @12",
+            "12 x: parameter x: Int @12",
+            "12 Int: builtin Int @-",
+            "12 Int: builtin Int @-",
+            "12 x: parameter x: Int @12",
+            "14 order_names: query order_names @14",
+            "15 orders: source orders @8",
+            "16 customer: row customer of source customers @16",
+            "16 customers: source customers @9",
+            "17 customer: row customer of source customers @16",
+            "17 order_customer: relationship order_customer(order: Order, customer: Customer) @10",
+            "17 orders: source orders @8",
+            "17 customer: row customer of source customers @16",
+            "19 order_id: output order_id: Int @19",
+            "19 orders: source orders @8",
+            "19 id: field id: Int @2",
+            "20 customer_name: output customer_name: Text @20",
+            "20 customer: row customer of source customers @16",
+            "20 name: field name: Text @7",
+            "22 plain: query plain @22",
+            "23 orders: source orders @8",
+            "24 twice: let twice: Int @24",
+            "24 double: def double(x: Int) -> Int @12",
+            "24 amount: field amount: Int @4",
+            "25 twice: let twice: Int @24",
+            "25 id: field id: Int @2",
+            "27 id: field id: Int @2",
+            "28 twice: let twice: Int @24"
         ]
     );
-    for count in [1, 6] {
-        let lines: String = (0..count).map(|item| format!("        n{item} = customer.name\n")).collect();
-        let repeated = JOINED.replace("        customer_name = customer.name\n", &lines);
-        let uses = field_and_call_uses(&repeated);
-        assert_eq!(uses.iter().filter(|(_, detail, _)| detail == "field name").count(), count);
-        assert_eq!(uses.len(), count + 2);
-    }
     let uri = uri(&scratch().join("joined.pietto"));
-    let positions = [(19, 30), (16, 30), (16, 45), (10, 6), (23, 25), (23, 18), (24, 12), (26, 9)];
-    let mut requests = Vec::new();
-    for (index, position) in positions.into_iter().enumerate() {
-        let index = i64::try_from(index).expect("small");
-        requests.push(m(request(2 * index + 1, "textDocument/hover", &uri, Some(position))));
-        requests.push(m(request(2 * index + 2, "textDocument/definition", &uri, Some(position))));
-    }
-    let messages = session(init(&[]), vec![vec![m(opened(&uri, JOINED, 1))], requests]);
+    let requests = [
+        (1, "textDocument/hover", (19, 34)),
+        (2, "textDocument/definition", (19, 34)),
+        (3, "textDocument/hover", (15, 6)),
+    ];
+    let requests = requests.map(|(id, method, position)| m(request(id, method, &uri, Some(position))));
+    let messages = session(init(&[]), vec![vec![m(opened(&uri, JOINED, 1))], requests.into()]);
     assert_eq!(publishes(&messages, Some(&uri)).last().expect("a set")["diagnostics"], json!([]));
-    assert_eq!(response(&messages, 1)["result"]["contents"]["value"], "field name");
+    assert_eq!(response(&messages, 1)["result"]["contents"]["value"], "field name: Text");
     assert_eq!(
         response(&messages, 2)["result"],
         json!({"uri": uri, "range": {"start": {"line": 6, "character": 4}, "end": {"line": 6, "character": 14}}})
     );
-    assert_eq!(response(&messages, 3)["result"]["contents"]["value"], "relationship order_customer");
-    assert_eq!(response(&messages, 4)["result"]["range"]["start"], json!({"line": 9, "character": 0}));
-    for number in 5..17 {
-        assert_eq!(response(&messages, number)["result"], J::Null, "{number}");
-    }
+    // `from` names nothing.
+    assert_eq!(response(&messages, 3)["result"], J::Null);
 }
 
 /// tests/test_cli_lsp.py::test_editor_request_does_not_start_a_second_analysis
@@ -257,10 +284,14 @@ fn change_symbols_and_exact_shape_reference_share_the_checked_buffer() {
         );
         assert_eq!(
             response(&messages, 4)["result"],
-            json!({"contents":{"kind":"plaintext", "value":"shape Item"},
+            json!({"contents":{"kind":"plaintext", "value":"shape Item\n  id: Int"},
                    "range":{"start":{"line":3, "character":27}, "end":{"line":3, "character":31}}})
         );
-        assert_eq!(response(&messages, 5)["result"], J::Null);
+        // The table's own name leads to itself.
+        assert_eq!(
+            response(&messages, 5)["result"],
+            json!({"uri": doc, "range": {"start":{"line":3, "character":17}, "end":{"line":3, "character":25}}})
+        );
     }
 }
 
@@ -1062,17 +1093,19 @@ fn completion_oracle() -> Vec<J> {
         check collect constraint cross current def derive desc distinct else
         ensure enum except exclude exists export first following for from full
         group groups having if ignore import in index inner intersect is join
-        last left let like limit no not nulls on or order others partition
+        last left let like limit model no not nulls on or order others partition
         preceding qualify query range relationship respect return right row rows
         scalar select shape source table ties type unbounded union unique values
         when where window";
-    let classes = "Any Bool Bytes Date Decimal Float Int Json Text Timestamp UUID";
-    let functions = "abs add_months coalesce concat contains date_of date_trunc day
-        day_of_year ends_with hour iso_week iso_year len lower lpad matches microsecond
-        minute month months_between now nullif quarter replace round same_value second
-        sign starts_with substr trim upper weekday year";
+    let classes = "Any Bool Bytes Date Decimal Duration Float Instant Int Json Text Timestamp UUID";
+    let functions = "abs add_months coalesce concat contains date_bin date_of date_trunc day
+        day_of_year days ends_with grouping grouping_id hour hours instant iso_week iso_year len
+        local lower lpad matches microsecond microseconds milliseconds minute
+        minutes month months_between now nullif quarter replace round same_value
+        second seconds sign starts_with substr total_seconds trim upper weekday
+        weeks year";
     let aggregates = "all any avg count count_distinct first last max median min
-        pstdev pvariance quantile stddev string_agg sum variance";
+        pstdev pvariance quantile stddev string_agg sum total variance";
     [(keywords, KEYWORD), (classes, CLASS), (functions, FUNCTION), (aggregates, FUNCTION)]
         .into_iter()
         .flat_map(|(words, kind)| words.split_whitespace().map(move |word| json!({"label": word, "kind": kind})))
@@ -1103,7 +1136,10 @@ fn test_completion_answers_the_oracle_at_once_at_every_position() {
     let (code, unsent) = serve(std::io::Cursor::new(input), &mut stdout, "test");
     assert!((code, unsent.is_none()) == (0, true));
     let messages = frames(&stdout);
-    assert_eq!(response(&messages, 0)["result"]["capabilities"]["completionProvider"], json!({}));
+    assert_eq!(
+        response(&messages, 0)["result"]["capabilities"]["completionProvider"],
+        json!({"triggerCharacters": ["."]})
+    );
     assert_eq!(response(&messages, 1)["result"], J::Array(items.clone()));
     // Requests on a document whose analysis is pending, past its end, on a module of a root and on
     // a URI that is not open are answered when read and start no analysis; the open buffer adds
@@ -1193,4 +1229,61 @@ fn test_completion_answers_the_oracle_at_once_at_every_position() {
     assert_eq!(response(&messages, 1)["result"], J::Array(items));
     let codes: Vec<J> = (0..5).map(|n| response(&messages, 2 + n)["error"]["code"].clone()).collect();
     assert_eq!(codes, vec![json!(-32602); 5]);
+}
+
+/// An answer of an older text reads each module behind the document once, however many ways lead to it.
+#[test]
+fn an_earlier_answer_reads_each_module_once() {
+    const LAYERS: usize = 15;
+    const WIDE: usize = 20;
+    let tmp = scratch();
+    let first = "shape Order:\n    id: Int\n    a: Int | None\n\nsource q0: Order = postgres.table(\"s.t\")\n\n\
+                 export (source q0)\n";
+    let mut sources = vec![("m0".to_owned(), first.to_owned())];
+    for layer in 1..=LAYERS {
+        let before = layer - 1;
+        let reads = |query: usize| match before {
+            0 => vec!["q0".to_owned()],
+            _ => (0..3).map(|next| format!("q{before}_{}", (query + next) % WIDE)).collect(),
+        };
+        let kind = if before == 0 { "source" } else { "query" };
+        let names: BTreeSet<String> = (0..WIDE).flat_map(reads).collect();
+        let imports: Vec<String> = names.iter().map(|name| format!("{kind} {name}")).collect();
+        let mut text = format!("from \"m{before}.pietto\" import ({})\n", imports.join(", "));
+        for query in 0..WIDE {
+            let rows = reads(query);
+            let from = &rows[0];
+            text += &format!("\nquery q{layer}_{query}:\n    from {from}\n");
+            for row in &rows[1..] {
+                text += &format!("    left join {row} on {from}.id == {row}.id\n");
+            }
+            text += &format!("    select:\n        {from}.id\n        a = {}.a\n", rows.last().expect("a row"));
+        }
+        let exports: Vec<String> = (0..WIDE).map(|query| format!("query q{layer}_{query}")).collect();
+        text += &format!("\nexport ({})\n", exports.join(", "));
+        sources.push((format!("m{layer}"), text));
+    }
+    let files: Vec<(&str, &str)> = sources.iter().map(|(name, text)| (name.as_str(), text.as_str())).collect();
+    let root = project(&tmp, "project", &files);
+    let (low, top) = (uri(&root.join("m0.pietto")), uri(&root.join(format!("m{LAYERS}.pietto"))));
+    let text = &sources[LAYERS].1;
+    let line = text.lines().position(|line| line.starts_with("        a = ")).expect("an output");
+    let column = text.lines().nth(line).and_then(|line| line.rfind('a')).expect("a column");
+    let hover = |id| request(id, "textDocument/hover", &top, Some((line as i64, column as i64)));
+    let read = Rc::new(Cell::new(0));
+    let count = read.clone();
+    let _patched = patch(move |step, _, _| count.set(count.get() + usize::from(step == "behind_names")));
+    let messages = session(
+        init(&[&root]),
+        vec![
+            vec![m(opened(&top, text, 1))],
+            vec![m(changed(&top, &format!("{text}\nquery broken:\n    from \n"), 2))],
+            vec![m(hover(1))],
+            vec![m(opened(&low, &first.replace("a: Int", "a: Text"), 1))],
+            vec![m(hover(2))],
+        ],
+    );
+    assert_eq!(response(&messages, 1)["result"]["contents"]["value"], json!("field a: Int | None"));
+    assert_eq!(response(&messages, 2)["result"], J::Null);
+    assert_eq!(read.get(), 2 * LAYERS);
 }

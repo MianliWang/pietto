@@ -10,11 +10,15 @@ tooling. It covers `check` and `emit-sql`; it does not add compiler stages or
 change their behavior.
 
 Only single-file `check` and `emit-sql` return this `schema_version: 1`
-envelope. Choose a decoder by command and mode. Other reports that have
+envelope, and a successful `emit-sql --kind check` returns a document of its
+own. Choose a decoder by command and mode. Other reports that have
 `v1` in their `format` use separate schemas.
 
 | Request | JSON contract |
 | --- | --- |
+| `emit-sql FILE --kind check` | [Check emission document](#check-emission-document); this envelope for a failure |
+| `describe` for a file or a project | [Semantic catalog](semantic-catalog-v1.md) |
+| `emit-sql --project --request` | [SQL emission with a request owner](request-v1.md#the-result) |
 | `check --project` | [Project check v2](project-cli-json-v2.md#check-result) |
 | `explain --project` | [Project relation columns](project-relation-columns-v1.md) |
 | `emit-sql --project` | [SQL emission](project-cli-json-v2.md#emit-sql-result) or [batch](project-cli-json-v2.md#project-invocation) with `--all` |
@@ -61,7 +65,10 @@ mode: success writes one complete migrated UTF-8 source to stdout, while a
 refusal emits diagnostics without partial source. It never edits the input.
 The migration-specific PIE-P1011 and modern parser rewrite suggestions are
 specified in [Diagnostics](diagnostics.md) and
-[Source migration](../language.md#migrating-old-source).
+[Source migration](../language.md#migrating-old-source). The places that
+`pietto migrate --since RELEASE` lists, on stderr or with `--list` on stdout, are text
+too: `PATH:LINE:COLUMN`, two spaces and a sentence
+([Keeping an older meaning](../language.md#keeping-an-older-meaning)).
 
 `pietto fmt [--check | --write] PATH` is outside this JSON contract too and
 has no `--format json` mode. It writes the complete formatted source to stdout,
@@ -88,6 +95,8 @@ pietto emit-sql file.pietto --dialect mysql --format json --output out.sql
 pietto emit-sql file.pietto --dialect sqlite --format json
 pietto emit-sql file.pietto --dialect sqlite --format=json
 pietto emit-sql file.pietto --dialect sqlite --format json --output out.sql
+pietto emit-sql file.pietto --dialect postgres --kind check --format json
+pietto emit-sql file.pietto --dialect postgres --kind check --name orders.order_key --format json
 ```
 
 `--format` is command-local. Text remains the default format. When single-file
@@ -97,6 +106,22 @@ Project `emit-sql` is the exception: it rejects a repeated `--format` as a
 usage error, as its
 [Slice13 contract](phase66-slice13-project-emit-sql-cli-explicit-contract-atomic-output-v1.md)
 specifies.
+
+`--rewrite-rules {off,v2}`, on single-file `emit-sql`, chooses between the statement
+as authored (`off`) and the default, which [computes only what the result
+needs](../language.md#computes-only-what-the-result-needs); no document gains a
+member.
+
+`--kind check`, on single-file `emit-sql`, emits the file's
+[data rules](../language.md#the-sql-of-data-rules) in place of its tables and
+queries, on each of the three dialects and with every other option; `check` is
+its one value. `--name NAME` selects one rule by its name, or, where no rule has
+it, the [rules that the table or query of that name relies
+on](../language.md#the-rules-that-a-query-relies-on). Without `--kind`
+the output is unchanged. Each of these is a `usage` error with exit `2`:
+`--name` without `--kind check` (`--name needs --kind check`), reported before
+the file is read, and, once the file checks, a name that no rule, table or query
+has (`--name NAME: the file has no data rule, table or query of this name`).
 
 `--check-mode {loose,checked,strict}` is also command-local and available in
 both formats; it selects the check mode described in the
@@ -293,6 +318,12 @@ the selected backend (`PIE-B1000`) can still refuse it.
 Backend artifacts remain in their original order, including artifacts returned
 alongside backend diagnostics.
 
+An artifact of a query that reads a measure of a [model](../language.md#models-paths-and-measures)
+has a member `measures` beside `sql`; every other artifact has none. It is that of a
+[project's document](project-cli-json-v2.md#measures), where each `module` is null.
+An artifact of a query with [subtotals](../language.md#subtotals-and-totals) has the member
+[`grouping_sets`](project-cli-json-v2.md#grouping-sets) in the same way.
+
 MySQL support, and the SQLite single-file SQL of
 [SQLite single files](../language.md#sqlite-single-files), each change only the
 allowed values of the existing `dialect` field. Neither adds a field or
@@ -417,6 +448,12 @@ The fields `kind`, `name`, and `sql` are always present strings. `sql` is the
 raw generated artifact text represented as a JSON string. It is not passed
 through plain-text presentation escaping.
 
+`kind` is `"relation"` for a table or query. With `--kind check` it is `"check"`
+for the statement that counts a rule's violations and `"check_rows"` for the one
+that selects them, both with the rule's name. These two appear only in the result
+of a failure, which holds the statements of the rules that the target can state;
+a success returns the [check emission document](#check-emission-document).
+
 ## Output Status Object
 
 Without `--output`, `emit-sql` returns:
@@ -501,7 +538,9 @@ Text mode (without `--format json`) writes the same SQL text to stdout or to
 the `--output` file: for each artifact in backend order, a `-- <name>` line
 with the artifact `name`, then its SQL followed by `;`, the artifacts separated
 by one blank line, followed by one final newline. A JSON artifact's `sql` is
-the SQL alone, without the name line or `;`. When the backend reports errors,
+the SQL alone, without the name line or `;`. With `--kind check` the name line
+is `-- <rule kind> <name>` for the count statement of a rule and
+`-- <rule kind> <name> rows` for the statement after it. When the backend reports errors,
 text stdout may contain only the artifacts the backend still returned, and the
 command exits `1`.
 
@@ -589,6 +628,70 @@ The implemented outcomes are:
   `--output` is given, including an output in the same uninspectable
   directory. An output path that normalizes to the input path itself still
   reports `output_path` first.
+
+## Check Emission Document
+
+A successful `pietto emit-sql FILE --kind check --format json` writes one
+`pietto.check-emission.v1` document under the same
+[stream and encoding rules](#stream-and-encoding-contract). `--project ROOT
+--kind check` writes one for a rule of a project, or for the rules that a table or
+query of it relies on, whose status is VERIFIED, and `--all` one for each selected
+rule, or for each table or query that `--name` names, as an item of its batch
+([project CLI JSON v2](project-cli-json-v2.md#project-invocation)):
+
+```json
+{
+  "format": "pietto.check-emission.v1",
+  "mode": "file",
+  "dialect": "postgres",
+  "owner": {"module": "example.pietto", "kind": "check", "name": null},
+  "checks": [
+    {
+      "name": "orders.order_key",
+      "kind": "unique",
+      "form": null,
+      "source": "orders",
+      "relation": {"namespace": null, "name": "orders"},
+      "fields": ["o_orderkey"],
+      "roles": [],
+      "sql": "SELECT COUNT(*) AS \"violations\" ...",
+      "rows_sql": "SELECT ..."
+    }
+  ],
+  "diagnostics": [],
+  "output": null
+}
+```
+
+| Field | Type | Rules |
+|---|---|---|
+| `format` | string | Always `"pietto.check-emission.v1"` |
+| `mode` | string | `"file"` or `"project"` |
+| `status` | string | In a project only: always `"VERIFIED"` |
+| `dialect` | string | `"postgres"`, `"mysql"` or `"sqlite"`, and in a project also `"duckdb"` |
+| `owner` | object | `module` is the input path, `kind` is `"check"`, and `name` is the value of `--name`, or `null` when every rule of the file is selected. In a project `module` is the project-relative path of the module that declares the rule, and `name` its name. Where `--name` is a table or query, `kind` is `"table"` or `"query"`, and `module` and `name` are its own |
+| `checks` | array | The rules, in the [order of their declarations](../language.md#data-rules), and after them the collations; one for a rule of a project, and none for a table or query that relies on no rule |
+| `diagnostics` | array | The warnings of the file, as [Diagnostic objects](#diagnostic-object), or those of the project that [an emission document lists](project-cli-json-v2.md#emit-sql-result), in the form of its other emission documents |
+| `output` | object or null | As in the [emit-sql result](#output-status-object); a file only |
+
+| Field of a check | Type | Rules |
+|---|---|---|
+| `name` | string | The rule's name; `SOURCE.FIELD.collation` for a collation |
+| `kind` | string | `"check"`, `"not_null"`, `"unique"`, `"shape_check"`, `"type_ensure"`, `"enum"` or, in a project, `"domain"` and `"collation"`, a check that no rule states: the collation of a `Text` field that the table or query of `owner` relies on |
+| `form` | string or null | `"references"` or `"query"` for a `check`, else `null` |
+| `source` | string | The relation whose rows the rule is about: a source, or the relation that the `from` of a `check` reads, also where a `let` names it |
+| `relation` | object or null | The database table of a source: `name`, and `namespace`, the schema that its connector names or `null`; `null` where `source` is a table or query. A project's are those of the emission contract |
+| `fields` | array | The fields the rule names: the field, the key fields, or the child fields of a `references` check; empty otherwise |
+| `roles` | array | Why the table or query of `owner` [relies on the rule](../language.md#the-rules-that-a-query-relies-on): one or more of `"read"`, `"fan_out"`, `"measure"`, `"ordered_value"`, `"total_order"`, `"collect_order"`, `"asof"`, `"sum_bound"`, `"compare"`, `"order"` and `"group"`, in this order; empty when `owner.kind` is `"check"` |
+| `sql` | string | The statement that counts the violations in one row and one column, `violations`; 0 means that the rule holds |
+| `rows_sql` | string | The statement that selects the violating rows |
+| `sources` | array | In a project only: the sources that `sql` reads, each with the `module` and `name` that declare it and its `relation`, and each once, however often `sql` reads it. On DuckDB the entry at N, counted from 0, is the relation `pietto_arrow_N`, and the columns `c0`, `c1` and so on are the fields of the entries in turn |
+| `rows_sources` | array | In a project only: those that `rows_sql` reads |
+
+Pietto runs neither statement. A failure, a rule that the target refuses
+included, returns the [emit-sql result](#emit-sql-result) instead, with its exit
+code; in a project it is the failure document of
+[project emission](project-cli-json-v2.md#emit-sql-result).
 
 ## Security And Presentation
 

@@ -1,0 +1,29 @@
+from "binding.pietto" import source orders, source lineitem
+from "types.pietto" import relationship LineOrder
+
+query a03_lines:
+    from lineitem
+    let o = orders
+    inner join o on LineOrder(lineitem, o)
+    select:
+        year = year(o.o_orderdate)
+        o_orderpriority = o.o_orderpriority
+        rev = lineitem.l_extendedprice * (1 - lineitem.l_discount)
+
+query a03_rev:
+    from a03_lines
+    group by year, o_orderpriority
+    select year, o_orderpriority, revenue = sum(rev)
+
+query a03_years:
+    from a03_rev
+    select:
+        year
+        o_orderpriority
+        revenue
+        year_revenue = sum(revenue) window(partition by year)
+
+query a03:
+    from a03_years
+    select year, o_orderpriority, revenue, share = revenue / year_revenue
+    order by year, o_orderpriority

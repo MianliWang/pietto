@@ -47,7 +47,9 @@ use crate::texts::{
     bad_name, bad_stream, changed, left_behind, location_url, needs_sources, no_location,
     not_created, not_regular, outside, over_limit, transport, unreadable, unusable_ca_file,
 };
-use crate::{REFUSED, Refusal, print_refusal};
+use crate::{FETCH, REFUSED, Refusal, print_refusal};
+
+pub(crate) mod update;
 
 /// `check --project`'s frames at `load_project_config` (pietto-project's `_CHECK_FRAMES`), so
 /// the run-end load is `check`'s own and a stream decodes under the TOML limits it loads with.
@@ -118,6 +120,8 @@ enum Made {
 }
 
 struct Walk<'a> {
+    /// The command that runs, as its refusals name it.
+    command: &'static str,
     locations: Vec<Location>,
     /// The CA file's client configuration, when `--ca-file` is given.
     tls: Option<Arc<ClientConfig>>,
@@ -126,8 +130,8 @@ struct Walk<'a> {
     resolve: &'a Resolve,
     /// The run's deadline.
     deadline: Instant,
-    /// The pinned root, held from the walk's start. Besides it and the `--from` directories, a
-    /// run holds no descriptor between packages, so their number does not grow with the
+    /// The pinned root, held from the walk's start. Besides it, the `--from` directories and
+    /// `watches`, a run holds no descriptor between packages, so their number does not grow with the
     /// packages (cleanup reopens each parent from here).
     root: Option<OwnedFd>,
     interrupted: &'a dyn Fn() -> bool,
@@ -135,15 +139,17 @@ struct Walk<'a> {
     /// In creation order.
     created: Vec<Created>,
     /// Indexes in `created` for directories made on the way to a mount, including
-    /// the mount itself, but never an asset directory or a pre-existing directory.
+    /// the mount itself, but never an asset directory or a pre-existing directory,
+    /// nor one on the way whose creation could not be watched.
     mount_dirs: HashMap<String, usize>,
+    /// What proves those directories, from the first one on.
+    #[cfg(target_os = "linux")]
+    watches: Option<OwnedFd>,
     /// Each mount this run placed, to the location its stream came from.
     placed: HashMap<String, PyStr>,
     packages: usize,
     bytes: usize,
 }
-
-type RootMounts = HashMap<String, Arc<PackageDependencyOccurrence>>;
 
 struct Frame {
     occurrences: Vec<Arc<PackageDependencyOccurrence>>,
@@ -157,13 +163,13 @@ struct Frame {
 /// an https location, or a directory held open for the run, else TL2; so a mistyped or
 /// unmounted directory stops the run. Then the CA file (TT7).
 fn open_locations(
-    request: &FetchRequest,
+    locations: &[PyStr],
+    ca_file: Option<&PyStr>,
 ) -> Result<(Vec<Location>, Option<Arc<ClientConfig>>), Refusal> {
-    let locations = request
-        .locations
+    let locations = locations
         .iter()
         .map(|text| {
-            if let Some(url) = location_url(text, request.ca_file.is_some())? {
+            if let Some(url) = location_url(text, ca_file.is_some())? {
                 return Ok(Location::Https {
                     text: text.clone(),
                     url,
@@ -182,9 +188,7 @@ fn open_locations(
             .map_err(|_| unreadable(text))
         })
         .collect::<Result<_, _>>()?;
-    let tls = request
-        .ca_file
-        .as_ref()
+    let tls = ca_file
         .map(|file| {
             let path = pyvalue::os::fsencode(file)
                 .map_err(|_| unusable_ca_file(file, &crate::https::CaFileProblem::Read))?;
@@ -201,10 +205,10 @@ pub(crate) fn run(
     limits: Limits,
 ) -> i64 {
     let deadline = Instant::now() + limits.run;
-    let (locations, tls) = match open_locations(request) {
+    let (locations, tls) = match open_locations(&request.locations, request.ca_file.as_ref()) {
         Ok(opened) => opened,
         Err(refusal) => {
-            print_refusal(&refusal);
+            print_refusal(FETCH, &refusal);
             return REFUSED;
         }
     };
@@ -217,6 +221,7 @@ pub(crate) fn run(
         return 0;
     }
     let mut walk = Walk {
+        command: FETCH,
         locations,
         tls,
         sources: request.sources,
@@ -227,12 +232,14 @@ pub(crate) fn run(
         limits,
         created: Vec::new(),
         mount_dirs: HashMap::new(),
+        #[cfg(target_os = "linux")]
+        watches: None,
         placed: HashMap::new(),
         packages: 0,
         bytes: 0,
     };
     match walk.walk(&config) {
-        Err(Stop::Refused(refusal)) => print_refusal(&refusal),
+        Err(Stop::Refused(refusal)) => print_refusal(FETCH, &refusal),
         Err(Stop::Loader(errors)) => errors.iter().for_each(|e| cli::_print_project_error(e)),
         Err(Stop::Interrupted) => {}
         Ok(()) | Err(Stop::Judge) => match load_package_compilation(&config, FRAMES) {
@@ -240,8 +247,8 @@ pub(crate) fn run(
             Ok(_) if interrupted() => {}
             Ok((compilation, _)) => {
                 if let Some(refusal) = walk.misplaced(&compilation) {
-                    print_refusal(&refusal);
-                    walk.cleanup();
+                    print_refusal(FETCH, &refusal);
+                    walk.cleanup(0);
                     return REFUSED;
                 }
                 for package in compilation.packages.iter().filter(|package| !package.root) {
@@ -268,7 +275,7 @@ pub(crate) fn run(
             Err(errors) => errors.iter().for_each(|e| cli::_print_project_error(e)),
         },
     }
-    walk.cleanup();
+    walk.cleanup(0);
     REFUSED
 }
 
@@ -417,12 +424,7 @@ impl Walk<'_> {
                 return Err(Stop::Refused(over_limit("packages")));
             }
             let occurrence = own.unwrap_or(&occurrence);
-            self.place_if_absent(
-                pinned_root,
-                occurrence,
-                own.is_none().then_some(&anchor),
-                &direct,
-            )?;
+            self.place_if_absent(pinned_root, occurrence, own.is_none().then_some(&anchor))?;
             let location = _locate_dependency_package(occurrence).map_err(|_| Stop::Judge)?;
             let (loaded, _, _) = _load_dependency_package(&location, FRAMES - 2);
             let child = LoadedPackage::LoadedDependencyPackage(loaded.ok_or(Stop::Judge)?);
@@ -443,36 +445,26 @@ impl Walk<'_> {
         pinned_root: &ProjectPinnedRoot,
         occurrence: &PackageDependencyOccurrence,
         anchor: Option<&String>,
-        direct: &RootMounts,
     ) -> Result<(), Stop> {
         let mount = &occurrence.resolved_project_path;
         let parts: Vec<&str> = mount
             .split('/')
             .filter(|part| !part.is_empty() && *part != ".")
             .collect();
-        let mut directory = _open_pinned_directory(pinned_root, &pinned_root.canonical_path)
+        let root = _open_pinned_directory(pinned_root, &pinned_root.canonical_path)
             .map_err(|_| Stop::Judge)?;
-        let mut existing = 0;
-        while existing < parts.len() {
-            match open_directory(&directory, parts[existing]) {
-                Ok(next) => directory = next,
-                Err(Errno::NOENT) => break,
-                // A link, a file or no access: the loader names it.
-                Err(_) => return Err(Stop::Judge),
-            }
-            existing += 1;
-        }
-        // A nested dependency may already have needed this root-declared directory
-        // as a parent. It then has no manifest yet. Never adopt a pre-existing mount.
+        // A link, a file or no access: the loader names it.
+        let (mut directory, existing) = deepest(root, &parts).map_err(|_| Stop::Judge)?;
+        // A package inside this directory may already have needed it as a parent.
+        // It then has no manifest yet. Never adopt a pre-existing mount.
         let parent_only = cfg!(target_os = "linux")
-            && anchor.is_none()
             && self.mount_dirs.contains_key(mount)
             && !self.placed.contains_key(mount);
         if parent_only {
             if existing != parts.len() {
                 return Err(Stop::Refused(changed(mount)));
             }
-            self.check_parent(mount, &directory, &[])?;
+            self.check_parent(mount, &directory)?;
         } else if existing == parts.len() {
             return Ok(());
         }
@@ -482,77 +474,33 @@ impl Walk<'_> {
         {
             return Err(Stop::Refused(outside(mount, &coordinate, anchor)));
         }
-        let mut path = parts[..existing].join("/");
-        for part in &parts[existing..] {
-            path = join(&path, part);
-            if let Some(reason) = name_refusal(part, anchor.is_some()) {
-                return Err(Stop::Refused(bad_name(&path, &coordinate, reason)));
-            }
-        }
+        // A parent has the package's own name still to judge.
+        let made = existing - usize::from(parent_only);
+        named(&parts, made, &coordinate, anchor.is_some())?;
         let (location, stream) = self.read_stream(occurrence, &coordinate)?;
-        let decoded = match _decode_package_stream(occurrence, &stream, FRAMES - 2) {
-            Ok(decoded) => decoded,
-            Err(PackageStreamError::TooLarge) => {
-                let problem = " exceeds the stream size limit.";
-                return Err(Stop::Refused(bad_stream(&coordinate, &location, problem)));
-            }
-            Err(PackageStreamError::PinMismatch) => {
-                let problem = " does not match its pin.";
-                return Err(Stop::Refused(bad_stream(&coordinate, &location, problem)));
-            }
-            Err(PackageStreamError::Malformed(stage)) => {
-                let problem = format!(" is malformed: {}.", stage.text());
-                return Err(Stop::Refused(bad_stream(&coordinate, &location, &problem)));
-            }
-            Err(PackageStreamError::Rejected(errors)) => {
-                return Err(Stop::Loader(
-                    errors.iter().map(|error| rebased(error, mount)).collect(),
-                ));
-            }
-        };
-        let assets = &decoded.catalog().assets;
-        for asset in assets {
-            let mut path = mount.clone();
-            for part in asset.path.split('/') {
-                path = join(&path, part);
-                if let Some(reason) = name_refusal(part, true) {
-                    return Err(Stop::Refused(bad_name(&path, &coordinate, reason)));
-                }
-            }
-        }
-        let paths: Vec<&str> = assets.iter().map(|asset| asset.path.as_str()).collect();
-        if let Some(path) = clashing(&paths) {
-            return Err(Stop::Refused(not_created(&join(mount, path))));
-        }
+        let decoded = decode(occurrence, &stream, &coordinate, &location)?;
         if parent_only {
             // A stream read may wait on the network. Hold the original descriptor across
             // that wait and re-open from the pinned root immediately before creating files.
             let reopened = open_beneath(self.root.as_ref().expect("held root"), mount)
                 .map_err(|_| Stop::Refused(changed(mount)))?;
-            self.check_parent(mount, &reopened, &paths)?;
+            self.check_parent(mount, &reopened)?;
             directory = reopened;
         }
-        if self.create(directory, &parts, existing, &decoded, direct)? {
+        if self.create(directory, &parts, existing, &decoded)? {
             self.placed.insert(mount.clone(), location);
         }
         Ok(())
     }
 
-    /// Only this run's unchanged mount directories may already be here. Each new
-    /// top-level name must be disjoint from them, including the manifest. In
-    /// particular this does not let a parent place assets inside another package.
-    fn check_parent(&self, mount: &str, directory: &OwnedFd, assets: &[&str]) -> Result<(), Stop> {
+    /// Only this run's unchanged mount directories may already be here.
+    fn check_parent(&self, mount: &str, directory: &OwnedFd) -> Result<(), Stop> {
         let refusal = || Stop::Refused(changed(mount));
-        let ours = |path: &str, now: &Stat| {
-            self.mount_dirs
-                .get(path)
-                .and_then(|&index| self.created[index].stat.as_ref())
-                .is_some_and(|then| same(now, then))
-        };
+        let ours = |path: &str, now: &Stat| self.made(path).is_some_and(|then| same(now, &then));
         if !ours(mount, &rustix::fs::fstat(directory).map_err(|_| refusal())?) {
             return Err(refusal());
         }
-        let mut children = HashSet::new();
+        let mut children = 0;
         for entry in rustix::fs::Dir::read_from(directory.as_fd()).map_err(|_| refusal())? {
             let entry = entry.map_err(|_| refusal())?;
             let name = entry.file_name().to_str().map_err(|_| refusal())?;
@@ -561,24 +509,22 @@ impl Walk<'_> {
             }
             let now = rustix::fs::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)
                 .map_err(|_| refusal())?;
-            if !ours(&join(mount, name), &now) || !children.insert(fold(name)) {
+            if !ours(&join(mount, name), &now) {
                 return Err(refusal());
             }
+            children += 1;
         }
-        if children.len()
-            != self
-                .mount_dirs
-                .keys()
-                .filter(|path| parent(path) == mount)
-                .count()
-            || children.contains(&fold(_PACKAGE_MANIFEST_FILENAME))
-            || assets
-                .iter()
-                .any(|path| children.contains(&fold(path.split('/').next().expect("asset"))))
-        {
+        let made = self.mount_dirs.keys().filter(|path| parent(path) == mount);
+        if children != made.count() {
             return Err(refusal());
         }
         Ok(())
+    }
+
+    /// The identity of the directory `path` when this run made it on the way to a mount.
+    fn made(&self, path: &str) -> Option<Stat> {
+        let index = *self.mount_dirs.get(path)?;
+        self.created[index].stat
     }
 
     /// The stream of `occurrence` and the location it came from: from the first `--from` that
@@ -591,6 +537,37 @@ impl Walk<'_> {
         coordinate: &str,
     ) -> Result<(PyStr, Vec<u8>), Stop> {
         let pin = occurrence.content_digest_pin.as_str();
+        let found = self.stream_at(pin, coordinate)?;
+        let found = match (found, &occurrence.declaration.source) {
+            (Some(found), _) => found,
+            (None, None) => return Err(Stop::Refused(no_location(coordinate))),
+            (None, Some(source)) if !self.sources => {
+                return Err(Stop::Refused(needs_sources(coordinate, source)));
+            }
+            (None, Some(source)) => {
+                if (self.interrupted)() {
+                    return Err(Stop::Interrupted);
+                }
+                let stream = self.get(&Url::parse(source), source, pin, coordinate)?;
+                let stream = stream.ok_or_else(|| Stop::Refused(no_location(coordinate)))?;
+                (PyStr::from(source.as_str()), stream)
+            }
+        };
+        self.count(&found.1)?;
+        Ok(found)
+    }
+
+    /// Counts `stream` toward the run's limit on bytes.
+    fn count(&mut self, stream: &[u8]) -> Result<(), Stop> {
+        self.bytes += stream.len();
+        if self.bytes > self.limits.bytes {
+            return Err(Stop::Refused(over_limit("bytes")));
+        }
+        Ok(())
+    }
+
+    /// The stream `<pin>` from the first `--from` that holds it, and that location.
+    fn stream_at(&self, pin: &str, coordinate: &str) -> Result<Option<(PyStr, Vec<u8>)>, Stop> {
         let mut found = None;
         for location in &self.locations {
             if (self.interrupted)() {
@@ -610,25 +587,6 @@ impl Walk<'_> {
             if found.is_some() {
                 break;
             }
-        }
-        let found = match (found, &occurrence.declaration.source) {
-            (Some(found), _) => found,
-            (None, None) => return Err(Stop::Refused(no_location(coordinate))),
-            (None, Some(source)) if !self.sources => {
-                return Err(Stop::Refused(needs_sources(coordinate, source)));
-            }
-            (None, Some(source)) => {
-                if (self.interrupted)() {
-                    return Err(Stop::Interrupted);
-                }
-                let stream = self.get(&Url::parse(source), source, pin, coordinate)?;
-                let stream = stream.ok_or_else(|| Stop::Refused(no_location(coordinate)))?;
-                (PyStr::from(source.as_str()), stream)
-            }
-        };
-        self.bytes += found.1.len();
-        if self.bytes > self.limits.bytes {
-            return Err(Stop::Refused(over_limit("bytes")));
         }
         Ok(found)
     }
@@ -673,31 +631,32 @@ impl Walk<'_> {
         parts: &[&str],
         existing: usize,
         decoded: &DecodedPackageStream<'_>,
-        direct: &RootMounts,
     ) -> Result<bool, Stop> {
-        #[cfg(not(target_os = "linux"))]
-        let _ = direct;
         let mut path = parts[..existing].join("/");
         for (index, part) in parts.iter().enumerate().skip(existing) {
             path = join(&path, part);
-            // Only Linux can prove that the directory about to serve a second
-            // package was not substituted between mkdirat and the first open.
+            // Only Linux can prove that a directory which may have to serve a second
+            // package was not substituted between mkdirat and the first open. One made
+            // without a watch serves only this package.
             #[cfg(target_os = "linux")]
-            let watch = (index + 1 < parts.len() && direct.contains_key(&path))
-                .then(|| pietto_cli_core::_creation_watch(directory.as_fd()))
-                .transpose()
-                .map_err(|_| Stop::Refused(not_created(&path)))?;
+            let watch = (index + 1 < parts.len()).then(|| self.watch(&directory));
             match self.make_directory(&directory, part, &path) {
                 Ok((next, _)) => {
                     #[cfg(target_os = "linux")]
-                    if let Some(watch) = watch
-                        && pietto_cli_core::_verify_creation(watch.as_fd(), part.as_ref()).is_err()
+                    if let Some(Some(watch)) = watch
+                        && !self.watches.as_ref().is_some_and(|watches| {
+                            let part = part.as_ref();
+                            pietto_cli_core::_verify_creation(watches.as_fd(), watch, part).is_ok()
+                        })
                     {
                         // Cleanup must never remove a substituted directory.
                         self.created.last_mut().expect("new directory").stat = None;
                         return Err(Stop::Refused(changed(&path)));
                     }
-                    self.mount_dirs.insert(path.clone(), self.created.len() - 1);
+                    #[cfg(target_os = "linux")]
+                    if !matches!(watch, Some(None)) {
+                        self.mount_dirs.insert(path.clone(), self.created.len() - 1);
+                    }
                     directory = next;
                 }
                 Err(Made::Exists) if index + 1 == parts.len() => return Ok(false),
@@ -720,7 +679,8 @@ impl Walk<'_> {
         // This package's own directories, by project-relative path, with the identity each had
         // when made: each made once, then reopened (no-follow) for each later asset and used only
         // while it is still that directory (TD3 otherwise). So one asset's folders are held at a
-        // time, and every module goes into a directory this run made.
+        // time, and every module goes into a directory this run made: here, or before on the way
+        // to a package inside this one, whose own directory takes no module of another.
         let mut made: HashMap<String, Stat> = HashMap::new();
         for (asset, bytes) in decoded.catalog().assets.iter().zip(decoded.assets()) {
             let (folders, name) = asset.path.rsplit_once('/').unwrap_or(("", &asset.path));
@@ -729,10 +689,14 @@ impl Walk<'_> {
             for folder in folders.split('/').filter(|folder| !folder.is_empty()) {
                 path = join(&path, folder);
                 let base = parent.as_ref().unwrap_or(&directory);
-                let next = match made.get(&path) {
+                let shared = || {
+                    self.made(&path)
+                        .filter(|_| !self.placed.contains_key(&path))
+                };
+                let next = match made.get(&path).copied().or_else(shared) {
                     Some(then) => open_directory(base, folder)
                         .ok()
-                        .filter(|next| rustix::fs::fstat(next).is_ok_and(|now| same(&now, then)))
+                        .filter(|next| rustix::fs::fstat(next).is_ok_and(|now| same(&now, &then)))
                         .ok_or_else(|| Stop::Refused(changed(&path)))?,
                     None => {
                         let (next, stat) =
@@ -751,6 +715,16 @@ impl Walk<'_> {
             self.write_file(parent, name, bytes, &join(&path, name))?;
         }
         Ok(true)
+    }
+
+    /// A watch on what is created in `parent`, or `None` where the system gives none.
+    #[cfg(target_os = "linux")]
+    fn watch(&mut self, parent: &OwnedFd) -> Option<i32> {
+        if self.watches.is_none() {
+            self.watches = pietto_cli_core::_creation_watches().ok();
+        }
+        let watches = self.watches.as_ref()?.as_fd();
+        pietto_cli_core::_creation_watch(watches, parent.as_fd()).ok()
     }
 
     /// `mkdirat` then a no-follow open of the new directory, recorded as this run's own with the
@@ -807,14 +781,16 @@ impl Walk<'_> {
             .map_err(|_| Stop::Refused(not_created(path)))
     }
 
-    /// Removes what this run created, newest first, each only while it is provably its own:
-    /// the same device and inode at its path, reached again from the held root without
-    /// following links. TD6 names each entry left at a path that still holds something or that
+    /// Removes what this run created after its first `kept` entries, newest first, each only
+    /// while it is provably its own: the same device and inode at its path, reached again from
+    /// the held root without following links. TD6 names each entry left at a path that still holds something or that
     /// cannot be reached (a link, a file or no access on the way); a path that is gone is passed
     /// over. So entries that another writer moves during a run stay where they went, and TD6
     /// names them, if at all, by the paths the run created them at.
-    fn cleanup(&mut self) {
-        while let Some(created) = self.created.pop() {
+    fn cleanup(&mut self, kept: usize) {
+        while self.created.len() > kept
+            && let Some(created) = self.created.pop()
+        {
             let (parent, name) = created
                 .path
                 .rsplit_once('/')
@@ -846,7 +822,7 @@ impl Walk<'_> {
             let removed =
                 parent.is_some_and(|parent| rustix::fs::unlinkat(&parent, name, flags).is_ok());
             if !removed {
-                print_refusal(&left_behind(&created.path));
+                print_refusal(self.command, &left_behind(&created.path));
             }
         }
     }
@@ -870,6 +846,69 @@ fn at(_path: &str) {
             action(_path);
         }
     });
+}
+
+/// The package in `stream`, which `location` gave for `occurrence`: decoded, with only names that
+/// a package placed anywhere can have.
+fn decode<'a>(
+    occurrence: &PackageDependencyOccurrence,
+    stream: &'a [u8],
+    coordinate: &str,
+    location: &PyStr,
+) -> Result<DecodedPackageStream<'a>, Stop> {
+    let mount = &occurrence.resolved_project_path;
+    let decoded = match _decode_package_stream(occurrence, stream, FRAMES - 2) {
+        Ok(decoded) => decoded,
+        Err(PackageStreamError::TooLarge) => {
+            let problem = " exceeds the stream size limit.";
+            return Err(Stop::Refused(bad_stream(coordinate, location, problem)));
+        }
+        Err(PackageStreamError::PinMismatch) => {
+            let problem = " does not match its pin.";
+            return Err(Stop::Refused(bad_stream(coordinate, location, problem)));
+        }
+        Err(PackageStreamError::Malformed(stage)) => {
+            let problem = format!(" is malformed: {}.", stage.text());
+            return Err(Stop::Refused(bad_stream(coordinate, location, &problem)));
+        }
+        Err(PackageStreamError::Rejected(errors)) => {
+            return Err(Stop::Loader(
+                errors.iter().map(|error| rebased(error, mount)).collect(),
+            ));
+        }
+    };
+    let assets = &decoded.catalog().assets;
+    for asset in assets {
+        let mut path = mount.clone();
+        for part in asset.path.split('/') {
+            path = join(&path, part);
+            if let Some(reason) = name_refusal(part, true) {
+                return Err(Stop::Refused(bad_name(&path, coordinate, reason)));
+            }
+        }
+    }
+    if let Some(path) = clashing(&asset_paths(&decoded)) {
+        return Err(Stop::Refused(not_created(&join(mount, path))));
+    }
+    Ok(decoded)
+}
+
+/// The missing components `parts[existing..]` of the mount of `coordinate` have names that fetch
+/// creates; `transitive`: another package than the root declares it.
+fn named(parts: &[&str], existing: usize, coordinate: &str, transitive: bool) -> Result<(), Stop> {
+    let mut path = parts[..existing].join("/");
+    for part in &parts[existing..] {
+        path = join(&path, part);
+        if let Some(reason) = name_refusal(part, transitive) {
+            return Err(Stop::Refused(bad_name(&path, coordinate, reason)));
+        }
+    }
+    Ok(())
+}
+
+fn asset_paths<'a>(decoded: &'a DecodedPackageStream<'_>) -> Vec<&'a str> {
+    let assets = decoded.catalog().assets.iter();
+    assets.map(|asset| asset.path.as_str()).collect()
 }
 
 fn fold(path: &str) -> String {
@@ -912,6 +951,21 @@ fn open_beneath(root: &OwnedFd, path: &str) -> Result<OwnedFd, Errno> {
         .try_fold(open_directory(root, ".")?, |directory, part| {
             open_directory(&directory, part)
         })
+}
+
+/// The deepest directory on the way `parts` from `root`, held open, and how many components lead
+/// to it: all of them, or those before the first that is not there. The error is the index of one
+/// that is there and cannot be opened as a directory.
+fn deepest(root: OwnedFd, parts: &[&str]) -> Result<(OwnedFd, usize), usize> {
+    let mut directory = root;
+    for (index, part) in parts.iter().enumerate() {
+        match open_directory(&directory, part) {
+            Ok(next) => directory = next,
+            Err(Errno::NOENT) => return Ok((directory, index)),
+            Err(_) => return Err(index),
+        }
+    }
+    Ok((directory, parts.len()))
 }
 
 /// Whether `now` and `then` describe one entry: the same device and inode.

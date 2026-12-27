@@ -25,7 +25,7 @@ def report():
             "server": "8.4.13",
             "wheel_sha256": origin,
             "origins": {"pietto": origin},
-            "drivers": {"pyarrow": "26.0.1"},
+            "drivers": {"pyarrow": "27.0.0"},
         },
         "telemetry": {
             "versions": {

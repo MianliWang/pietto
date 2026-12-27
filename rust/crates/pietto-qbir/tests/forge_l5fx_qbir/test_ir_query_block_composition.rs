@@ -7,8 +7,13 @@ use std::sync::Arc;
 use pietto_project_core::_project::project_grain::{
     ProjectBaseGrainFactorIdentity as Base, ProjectGrainDomainFactor,
     ProjectGrainFactorIdentity as Identity, ProjectJoinGrainFactorIdentity,
+    ProjectRelationGrainFactorIdentity,
 };
+use pietto_project_core::_project::project_ir::_declaration_identity;
 use pietto_project_core::_project::project_ir_operators::ProjectIRLogicalOperatorKind as Logical;
+use pietto_project_core::_project::project_ir_relational_properties::{
+    ProjectIROutputRelationalProperties as Properties, ProjectIROutputValueFD, ProjectIRSupport,
+};
 use pietto_qbir::_project::project_query_block_ir::{
     ProjectIRActiveRowOutput, ProjectIRCompletedQueryBlockOutput,
     ProjectIRQueryBlockEntry as Entry, ProjectIRQueryBlockOperatorKind as OperatorKind,
@@ -17,7 +22,7 @@ use pietto_qbir::_project::project_query_block_ir::{
 use pietto_qbir::_project::project_query_block_ir_verification::ProjectIRQueryBlockVerificationIssueKind as Kind;
 use pietto_qbir::_project::project_query_block_ir_verification::ProjectIRQueryBlockVerificationStatus as Status;
 
-use crate::forge::{Forge, Roots, reversed, roots_of, substituted};
+use crate::forge::{Forge, Roots, reversed, roots_main, roots_of, substituted};
 use crate::{assert_py_err, replace};
 
 /// `_completed(built, name)`.
@@ -251,7 +256,9 @@ fn join_factors(
         .collect()
 }
 
-/// tests/test_ir_query_block_composition.py::test_a_grouped_input_two_join_hops_back_keeps_its_exact_image
+/// Python name: test_a_grouped_input_two_join_hops_back_keeps_its_exact_image. A JOIN reads a
+/// grouped relation as its group and a joined relation as the one factor that names it, and
+/// neither reader holds what the relation it reads has read.
 #[test]
 fn test_a_grouped_input_two_join_hops_back_keeps_its_exact_image() {
     let roots = roots_of("grouped_join_chain");
@@ -259,70 +266,63 @@ fn test_a_grouped_input_two_join_hops_back_keeps_its_exact_image() {
     assert_eq!(result.status, Status::Verified);
     assert!(result.issues.is_empty());
     let [up, mid, last] = ["up", "mid", "last"].map(|name| completed(&roots, name));
-    let grouped: Vec<_> = (up.active_properties.relational.grain.factors.iter())
-        .filter_map(|factor| match &factor.identity {
-            Identity::ProjectGroupedGrainFactorIdentity(identity) => Some(identity.clone()),
-            _ => None,
-        })
-        .collect();
-    let [grouped] = &grouped[..] else {
+    let [Identity::ProjectGroupedGrainFactorIdentity(grouped)] =
+        &up.active_properties.relational.grain.active[..]
+    else {
         panic!("one grouped factor")
     };
-    let is_grouped = |base: &Base| matches!(base, Base::ProjectGroupedGrainFactorIdentity(b) if Arc::ptr_eq(b, grouped));
-    let through: Vec<_> = join_factors(&mid.active_properties.relational.grain)
-        .into_iter()
-        .filter(|factor| is_grouped(&factor.base))
-        .collect();
-    let [through_mid] = &through[..] else {
-        panic!("one factor through mid")
+    let through = join_factors(&mid.join_properties[0].relational.grain);
+    // The group and the row of `s` that it groups, and the row of `m`.
+    assert_eq!(through.len(), 3);
+    assert!(through.iter().all(|factor| factor.source_factor.is_none()));
+    assert!(through.iter().any(|factor| matches!(&factor.base,
+        Base::ProjectGroupedGrainFactorIdentity(base) if Arc::ptr_eq(base, grouped))));
+    let finished = &mid.active_properties.relational.grain;
+    let [Identity::ProjectRelationGrainFactorIdentity(relation)] = &finished.active[..] else {
+        panic!("one factor for the joined rows")
     };
+    assert!(finished.factors.len() == 1 && finished.dependencies.is_empty());
+    let is_relation = |base: &Base| matches!(base, Base::ProjectRelationGrainFactorIdentity(b) if Arc::ptr_eq(b, relation));
     let joined = &last.join_properties[0].relational;
-    let factors: Vec<_> = join_factors(&joined.grain)
-        .into_iter()
-        .filter(|factor| is_grouped(&factor.base))
-        .collect();
-    let [factor] = &factors[..] else {
+    let factors = join_factors(&joined.grain);
+    assert_eq!(factors.len(), 2);
+    let [factor] = &(factors.iter())
+        .filter(|factor| is_relation(&factor.base))
+        .collect::<Vec<_>>()[..]
+    else {
         panic!("one factor through last")
     };
-    assert!(matches!(&factor.source_factor, Some(source) if Arc::ptr_eq(source, through_mid)));
+    assert!(factor.source_factor.is_none());
     let prefix = last.join_prefix.as_ref().expect("join prefix");
-    let semantic: Vec<_> = join_factors(&prefix.joins[0].source_properties.grain)
-        .into_iter()
-        .filter(|factor| matches!(factor.base, Base::ProjectGroupedGrainFactorIdentity(_)))
-        .collect();
-    let [semantic] = &semantic[..] else {
+    let semantic = join_factors(&prefix.joins[0].source_properties.grain);
+    let copied_base = Base::ProjectRelationGrainFactorIdentity(Arc::new(relation.forge_copy()));
+    let [semantic] = &(semantic.iter())
+        .filter(|factor| factor.base == copied_base)
+        .collect::<Vec<_>>()[..]
+    else {
         panic!("one semantic factor")
     };
-    assert!(!is_grouped(&semantic.base));
-    assert!(semantic.base != Base::ProjectGroupedGrainFactorIdentity(grouped.clone()));
-    // An equal-looking copy of the grouped factor is not its image.
-    let copied_base = Base::ProjectGroupedGrainFactorIdentity(Arc::new(grouped.forge_copy()));
-    let copied = Arc::new(replace!(
-        factor,
-        base = copied_base.clone(),
-        source_factor = Some(Arc::new(replace!(through_mid, base = copied_base.clone())))
-    ));
-    assert!(*copied == **factor, "an equal-looking copy");
+    assert!(!is_relation(&semantic.base));
+    // An equal-looking copy of the relation's factor is not its image.
+    let copied = Arc::new(replace!(factor, base = copied_base.clone()));
+    assert!(copied == **factor, "an equal-looking copy");
     let copied_identity = Identity::ProjectJoinGrainFactorIdentity(copied.clone());
     let is_factor = |identity: &Identity| matches!(identity, Identity::ProjectJoinGrainFactorIdentity(f) if Arc::ptr_eq(f, factor));
+    let copy_of = |identity: &Identity| {
+        if is_factor(identity) {
+            copied_identity.clone()
+        } else {
+            identity.clone()
+        }
+    };
     let grain = replace!(
         joined.grain,
         factors = (joined.grain.factors.iter())
-            .map(|f| if is_factor(&f.identity) {
-                Arc::new(ProjectGrainDomainFactor {
-                    identity: copied_identity.clone(),
-                })
-            } else {
-                f.clone()
-            })
+            .map(|f| Arc::new(ProjectGrainDomainFactor {
+                identity: copy_of(&f.identity),
+            }))
             .collect(),
-        active = (joined.grain.active.iter())
-            .map(|f| if is_factor(f) {
-                copied_identity.clone()
-            } else {
-                f.clone()
-            })
-            .collect()
+        active = joined.grain.active.iter().map(copy_of).collect()
     );
     let properties = replace!(
         last.join_properties[0],
@@ -331,6 +331,189 @@ fn test_a_grouped_input_two_join_hops_back_keeps_its_exact_image() {
     let grafted = replace!(last, join_properties = vec![Arc::new(properties)]);
     let snapshot = with_completed(&roots, &last, grafted);
     assert_eq!(roots.kinds(&snapshot), [Kind::JoinReuse]);
+}
+
+/// The builder's one factor for a finished relation is checked, not trusted: a factor that
+/// names another relation, one that is absent, a second one, the relation's own JOIN factors
+/// or their dependencies at its output are each refused, and so is a relation in place of a
+/// group.
+#[test]
+fn test_a_finished_relation_leaves_exactly_its_one_factor() {
+    let source = |body: &str| {
+        format!(
+            "shape Row:\n    id: Int\n    row_key = unique(id)\nsource s: Row = postgres.table(\"s\")\n\
+             query other:\n    from s\n    let m = s\n    cross join m\n    select:\n        id = s.id\n\
+             query out:\n    from s\n    let m = s\n    inner join m on s.id == m.id\n{body}"
+        )
+    };
+    for (body, grouped) in [
+        ("    select:\n        id = s.id\n", false),
+        (
+            "    group by:\n        s.id\n    select:\n        id = s.id\n        n = count()\n",
+            true,
+        ),
+    ] {
+        let roots = roots_main("finished", &source(body));
+        assert!(roots.kinds(&roots.snapshot).is_empty());
+        let out = completed(&roots, "out");
+        let inside = &out.join_properties[0].relational.grain;
+        let finished = &out.active_properties.relational.grain;
+        assert!(!inside.dependencies.is_empty() && inside.factors.len() == 2);
+        assert_eq!(finished.active.len(), 1);
+        assert_eq!(
+            matches!(
+                finished.active[0],
+                Identity::ProjectRelationGrainFactorIdentity(_)
+            ),
+            !grouped
+        );
+        let names = |name: &str| {
+            Identity::ProjectRelationGrainFactorIdentity(ProjectRelationGrainFactorIdentity::new(
+                _declaration_identity(&completed(&roots, name).semantic_entry.owner),
+            ))
+        };
+        let own = finished.active[0].clone();
+        let below = inside.active[0].clone();
+        // (universe, active factors, dependencies)
+        let none = Vec::new;
+        let mut forged = vec![
+            (vec![names("other")], vec![names("other")], none()),
+            (Vec::new(), Vec::new(), none()),
+            (vec![own.clone(), below.clone()], vec![own.clone()], none()),
+            (
+                vec![own.clone(), below.clone()],
+                vec![own.clone(), below.clone()],
+                none(),
+            ),
+            (
+                (inside.factors.iter())
+                    .map(|f| f.identity.clone())
+                    .collect(),
+                inside.active.clone(),
+                none(),
+            ),
+            (
+                vec![own.clone()],
+                vec![own.clone()],
+                inside.dependencies.clone(),
+            ),
+        ];
+        if grouped {
+            forged.push((vec![names("out")], vec![names("out")], none()));
+        }
+        for (position, (universe, active, dependencies)) in forged.into_iter().enumerate() {
+            let grain = replace!(
+                finished,
+                factors = (universe.into_iter())
+                    .map(|identity| Arc::new(ProjectGrainDomainFactor { identity }))
+                    .collect(),
+                active = active,
+                dependencies = dependencies
+            );
+            let properties = Arc::new(replace!(
+                out.active_properties,
+                relational = Arc::new(replace!(
+                    out.active_properties.relational,
+                    grain = Arc::new(grain)
+                ))
+            ));
+            let grafted = replace!(
+                out,
+                row_properties =
+                    substituted(&out.row_properties, &out.active_properties, &properties),
+                active_properties = properties.clone()
+            );
+            let snapshot = with_completed(&roots, &out, grafted);
+            assert_eq!(
+                roots.kinds(&snapshot),
+                [Kind::Properties],
+                "grouped {grouped}, mutant {position}"
+            );
+        }
+    }
+}
+
+/// A JOIN that matches no key keeps a key for each two keys of its sides, and no such key states
+/// a dependency, since those of the two sides give it. Both are checked at the JOIN and at the
+/// relation's output: a key left out, a stated dependency and one left out are each refused.
+#[test]
+fn test_a_join_that_matches_no_key_keeps_each_pair_of_keys_and_states_no_fact_of_one() {
+    let roots = roots_main(
+        "pairs",
+        "shape Row:\n    id: Int\n    code: Int\n    amount: Int\n    \
+         id_key = unique(id)\n    code_key = unique(code)\n\
+         source s: Row = postgres.table(\"s\")\n\
+         query out:\n    from s\n    let m = s\n    inner join m on s.amount == m.amount\n    \
+         select:\n        id = s.id\n        code = s.code\n        mid = m.id\n        \
+         mcode = m.code\n        amount = s.amount\n",
+    );
+    assert!(roots.kinds(&roots.snapshot).is_empty());
+    let out = completed(&roots, "out");
+    let forged = |honest: &Properties| {
+        assert_eq!((honest.keys.len(), honest.fds.len()), (4, 4));
+        let key = &honest.keys[0];
+        assert!(honest.fds.iter().all(|fact| fact.determinants.len() == 1));
+        let stated = Arc::new(ProjectIROutputValueFD {
+            determinants: key.determinants.clone(),
+            dependents: (honest.value_classes.iter())
+                .filter(|item| !key.determinants.contains(item))
+                .cloned()
+                .collect(),
+            supports: vec![ProjectIRSupport::Key(key.clone())],
+            ..(*honest.fds[0]).clone()
+        });
+        let make = |keys: &[_], fds: &[_]| {
+            Properties::make(
+                &honest.output,
+                honest.fields.clone(),
+                honest.value_classes.clone(),
+                keys.to_vec(),
+                fds.to_vec(),
+                honest.grain.clone(),
+            )
+        };
+        let more = [honest.fds.clone(), vec![stated]].concat();
+        [
+            make(&honest.keys[..3], &honest.fds),
+            make(&honest.keys, &more),
+            make(&honest.keys, &honest.fds[..3]),
+        ]
+    };
+    let joined = &out.join_properties[0];
+    for relational in forged(&joined.relational) {
+        let properties = Arc::new(replace!(joined, relational = relational));
+        let grafted = replace!(out, join_properties = vec![properties]);
+        let snapshot = with_completed(&roots, &out, grafted);
+        assert_eq!(roots.kinds(&snapshot), [Kind::JoinReuse]);
+    }
+    for relational in forged(&out.active_properties.relational) {
+        let properties = Arc::new(replace!(out.active_properties, relational = relational));
+        let grafted = replace!(
+            out,
+            row_properties = substituted(&out.row_properties, &out.active_properties, &properties),
+            active_properties = properties.clone()
+        );
+        let snapshot = with_completed(&roots, &out, grafted);
+        assert_eq!(roots.kinds(&snapshot), [Kind::Properties]);
+    }
+}
+
+/// Two inputs of one row each: the pair of their keys, which hold no field, states no dependency
+/// that the inputs' own give, in the builder as in the verifier.
+#[test]
+fn test_a_join_of_one_row_relations_states_each_dependency_once() {
+    let roots = roots_main(
+        "one_row",
+        "shape Row:\n    id: Int\n    amount: Int\nsource s: Row = postgres.table(\"s\")\n\
+         query one:\n    from s\n    select:\n        id\n        amount\n    \
+         order by id, amount\n    limit 1\n\
+         query out:\n    from one\n    let m = one\n    cross join m\n    \
+         select:\n        id = one.id\n        amount = m.amount\n",
+    );
+    assert!(roots.kinds(&roots.snapshot).is_empty());
+    let joined = &completed(&roots, "out").join_properties[0].relational;
+    assert_eq!((joined.keys.len(), joined.fds.len()), (1, 2));
+    assert!(joined.keys[0].determinants.is_empty());
 }
 
 /// tests/test_ir_query_block_composition.py::test_a_table_function_keeps_its_effects_on_its_own_occurrence

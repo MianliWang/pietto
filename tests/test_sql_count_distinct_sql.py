@@ -9,6 +9,8 @@ from typing import cast
 import pytest
 
 import _pietto_cli_public as cli_public
+import _pietto_sql_emission as probe
+import _pietto_sql_emission_public as emission_public
 from _pietto_sql_emission_document import MYSQL_HINT
 
 
@@ -82,8 +84,10 @@ def test_direct_renderers_support_count_distinct_field_types(
             f"        n = count_distinct({field_name})\n"
         )
         select = f"SELECT {MYSQL_HINT}" if dialect == "mysql" else "SELECT"
+        text = dialect == "mysql" and field_type == "Text"
+        binary = " COLLATE utf8mb4_0900_bin" if text else ""
         assert _tuple_sql(tmp_path, source, dialect) == [
-            f"{select} COUNT(DISTINCT {quote}{field_name}{quote}) AS {quote}n{quote}"
+            f"{select} COUNT(DISTINCT {quote}{field_name}{quote}{binary}) AS {quote}n{quote}"
             f" FROM {quote}orders{quote}"
         ]
 
@@ -120,7 +124,7 @@ def test_direct_backend_count_distinct_sql_matches_reviewed_golden(
             MYSQL_GOLDEN,
             (
                 "COUNT(DISTINCT `customer_id`) AS `unique_customers`",
-                "COUNT(DISTINCT `orders`.`status`) AS `unique_statuses`",
+                "COUNT(DISTINCT `orders`.`status` COLLATE utf8mb4_0900_bin) AS `unique_statuses`",
                 "FROM `orders` AS `orders`",
             ),
         ),
@@ -137,7 +141,7 @@ def test_direct_backend_count_distinct_sql_matches_reviewed_golden(
             MYSQL_GROUPED_GOLDEN,
             (
                 "COUNT(DISTINCT `customer_id`) AS `unique_customers`",
-                "COUNT(DISTINCT `orders`.`status`) AS `unique_statuses`",
+                "COUNT(DISTINCT `orders`.`status` COLLATE utf8mb4_0900_bin) AS `unique_statuses`",
                 "GROUP BY",
                 "    `status`",
             ),
@@ -274,7 +278,7 @@ def test_count_distinct_of_several_fields_is_native_on_mysql(tmp_path: Path) -> 
         + "    select:\n        n = count_distinct(status, customer_id)\n",
         "mysql",
     ) == [
-        "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ COUNT(DISTINCT `status`, `customer_id`) AS `n` FROM `shop`.`orders`"
+        "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ COUNT(DISTINCT `status` COLLATE utf8mb4_0900_bin, `customer_id`) AS `n` FROM `shop`.`orders`"
     ]
     _tuple_sql(
         tmp_path,
@@ -282,6 +286,186 @@ def test_count_distinct_of_several_fields_is_native_on_mysql(tmp_path: Path) -> 
         + "    select:\n        n = count_distinct(status, price)\n",
         "mysql",
     )
+
+
+_LATE = """shape Row:
+    id: Int
+    n: Int | None
+    code: Text | None
+    row_id = unique(id)
+source r: Row = mysql.table("r")
+source u: Row = mysql.table("u")
+"""
+
+
+@pytest.mark.parametrize(
+    ("value", "counted", "expected"),
+    [
+        # MySQL computes each of these once, before it knows that it is NULL.
+        ("1 if any(z.id == 3 for z in u) else None", "k", "LEAST(COUNT({k}), {all})"),
+        (
+            "code if not any(z.id == 3 for z in u) else None",
+            "k",
+            "{all}",
+        ),
+        (
+            "1 if any(z.id == 3 for z in u) else None",
+            "k if k > 0 else None",
+            "LEAST(COUNT({k}), {all})",
+        ),
+        (
+            "1 if any(z.id == 3 for z in u) else None",
+            "n, k",
+            "LEAST(COUNT(`k`), COUNT(DISTINCT `n`, `k`))",
+        ),
+        (
+            '1 if now() < "2020-01-01 00:00:00" else None',
+            "k",
+            "LEAST(COUNT({k}), {all})",
+        ),
+        # It folds the null test of a NOT NULL column.
+        (
+            "None if id is None else (1 if any(z.id == 3 for z in u) else None)",
+            "k",
+            "LEAST(COUNT({k}), {all})",
+        ),
+        # It knows a constant when it reads the statement, computes a value of a row for each,
+        # and a value that is never None counts.
+        ("nullif(1, 1)", "k", "{all}"),
+        ("1 if any(z.id == r.id for z in u) else None", "k", "{all}"),
+        ("1 if any(z.id == 3 for z in u) else 0", "k", "{all}"),
+        (
+            "1 if any(z.id == 3 for z in u) else None",
+            "k if id > 2 else None",
+            "{all}",
+        ),
+    ],
+)
+@pytest.mark.parametrize("through", [False, True], ids=["read", "read twice"])
+def test_count_distinct_on_mysql_counts_no_null_of_a_value_computed_once(
+    value: str, counted: str, expected: str, through: bool, tmp_path: Path
+) -> None:
+    """COUNT(DISTINCT x) of a NULL that no row changes is 1 on MySQL 8.4.12 and 8.4.13.1."""
+    source = _LATE + (
+        "table low:\n    from r\n    select:\n        id\n        n\n"
+        f"        k = {value}\n"
+    )
+    if through:
+        source += (
+            "table mid:\n    from low\n    where id > 1\n"
+            "    select:\n        id\n        n\n        k\n"
+        )
+    source += (
+        f"query q:\n    from {'mid' if through else 'low'}\n"
+        f"    select:\n        c = count_distinct({counted})\n"
+    )
+    sql = _tuple_sql(tmp_path, source, "mysql")[-1]
+    argument = {
+        "k": "`k`",
+        "k if k > 0 else None": "(CASE WHEN (`k` > 0) THEN `k` ELSE NULL END)",
+        "k if id > 2 else None": "(CASE WHEN (`id` > 2) THEN `k` ELSE NULL END)",
+    }.get(counted, "")
+    whole = f"COUNT(DISTINCT {argument})"
+    if value.startswith("code"):
+        whole = "COUNT(DISTINCT `k` COLLATE utf8mb4_0900_bin)"
+    assert f" {expected.format(k=argument, all=whole)} AS `c`" in sql
+
+
+@pytest.mark.parametrize(
+    ("entry", "body", "arguments", "expected"),
+    [
+        (
+            "table low:\n    from rows\n    select:\n        id\n"
+            "        k = 1 if any(z.id == 3 for z in rows) else None\n"
+            "query result:",
+            "    from low\n    select:\n        c = count_distinct(k)\n",
+            [],
+            "LEAST(COUNT(`s1`.`c1`), COUNT(DISTINCT `s1`.`c1`))",
+        ),
+        (
+            "table low:\n    from rows\n    select:\n        id\n"
+            "        k = 1 if any(z.id == rows.id for z in rows) else None\n"
+            "query result:",
+            "    from low\n    select:\n        c = count_distinct(k)\n",
+            [],
+            "SELECT COUNT(DISTINCT `s1`.`c1`)",
+        ),
+        (
+            "query result(given: Int | None):",
+            "    let low:\n        from rows\n        select:\n            id\n"
+            "            k = given\n"
+            "    from low\n    select:\n        c = count_distinct(k, id)\n",
+            ["given"],
+            "LEAST(COUNT(`s1`.`c1`), COUNT(DISTINCT `s1`.`c1`, `s1`.`c0`))",
+        ),
+        (
+            "table low:\n    from rows\n    select:\n        id\n"
+            '        k = 1 if now() < "2020-01-01 00:00:00" else None\n'
+            "query result:",
+            "    from low\n    select:\n        c = count_distinct(k)\n",
+            [],
+            "LEAST(COUNT(`s1`.`c1`), COUNT(DISTINCT `s1`.`c1`))",
+        ),
+        (
+            "table low:\n    from rows\n    select:\n        id\n"
+            "        k = (1 if any(z.id == 3 for z in rows) else None) if id is not None else None\n"
+            "query result:",
+            "    from low\n    select:\n        c = count_distinct(k)\n",
+            [],
+            "LEAST(COUNT(`s1`.`c1`), COUNT(DISTINCT `s1`.`c1`))",
+        ),
+        # The `let` reads the row outside by the one value that it captures.
+        (
+            "table low:\n    from rows\n    select:\n        id\n        one = 400\n"
+            "table kept:\n    let q:\n        capture low\n        from rows\n"
+            "        where rows.id == low.one\n        select:\n            found = id\n"
+            "    from low\n    select:\n        id\n        k = 1 if exists q else None\n"
+            "query result:",
+            "    from kept\n    select:\n        c = count_distinct(k)\n",
+            [],
+            "LEAST(COUNT(",
+        ),
+        # Each writing of a bound value is one of its own.
+        (
+            "query result(given: Int | None):",
+            "    from rows\n    select:\n"
+            "        c = count_distinct(id if id > given else None)\n",
+            ["given", "given"],
+            "LEAST(COUNT((CASE WHEN (`s0`.`id` > CAST(? AS SIGNED)) THEN `s0`.`id` "
+            "ELSE NULL END)), COUNT(DISTINCT (CASE WHEN (`s0`.`id` > CAST(? AS SIGNED)) "
+            "THEN `s0`.`id` ELSE NULL END)))",
+        ),
+    ],
+    ids=[
+        "any",
+        "correlated any",
+        "parameter",
+        "now",
+        "null test",
+        "let",
+        "argument with a parameter",
+    ],
+)
+def test_a_mysql_project_counts_no_null_of_a_value_computed_once(
+    entry: str, body: str, arguments: list[str], expected: str, tmp_path: Path
+) -> None:
+    """The replay reads from the SQL alone which arguments need the COUNT before."""
+    protocol = {
+        "key": "parameter_protocol",
+        "scope": "statement",
+        "value": "mysql_prepared",
+    }
+    _, data = probe.temporal_case(
+        tmp_path, "mysql", body, entry=entry, environment=[protocol]
+    )
+    document = emission_public.decode_public(data)
+    assert document["status"] == "VERIFIED", document["blockers"]
+    assert expected in document["sql"]
+    assert [
+        document["parameters"][use["owner"]["parameter"]]["name"]
+        for use in document["parameter_uses"]
+        if use.get("owner", {}).get("kind") == "parameter"
+    ] == arguments
 
 
 def _tuple_sql(directory: Path, source: str, dialect: str) -> list[str]:

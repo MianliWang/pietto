@@ -75,7 +75,13 @@ pub fn literal_token(value: &Fixed, family: &str) -> Result<String, PyError> {
         }
         Fixed::Text(text) => {
             let bytes = encode_utf8(text, Errors::Strict)?;
-            if postgres {
+            let plain = |b: &u8| b.is_ascii_alphanumeric() || b" _-.,/+()&#=".contains(b);
+            if bytes.iter().all(plain) {
+                // Two such texts are one under some collation of a MySQL connection.
+                let twins = bytes.iter().any(u8::is_ascii_alphabetic) || bytes.ends_with(b" ");
+                let introducer = if twins && family == "mysql" { "_binary" } else { "" };
+                format!("{introducer}'{}'", String::from_utf8_lossy(&bytes))
+            } else if postgres {
                 let octal: String = bytes.iter().map(|b| format!("\\{b:03o}")).collect();
                 format!("E'{octal}'")
             } else {

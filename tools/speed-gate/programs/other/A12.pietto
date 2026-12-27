@@ -1,0 +1,28 @@
+from "binding.pietto" import source orders, source lineitem, source customer, source nation
+
+query a12_years:
+    from lineitem
+    inner join orders on l_orderkey == o_orderkey
+    inner join customer on o_custkey == c_custkey
+    inner join nation on c_nationkey == n_nationkey
+    let y = year(o_orderdate)
+    group by n_name, y
+    select n_name, y, rev = sum(l_extendedprice * (1 - l_discount))
+
+query a12_cells:
+    from a12_years
+    select:
+        n_name
+        r1992 = rev if y == 1992 else None
+        r1993 = rev if y == 1993 else None
+        r1994 = rev if y == 1994 else None
+        r1995 = rev if y == 1995 else None
+        r1996 = rev if y == 1996 else None
+        r1997 = rev if y == 1997 else None
+        r1998 = rev if y == 1998 else None
+
+query a12:
+    from a12_cells
+    group by n_name
+    select n_name, y1992 = max(r1992), y1993 = max(r1993), y1994 = max(r1994), y1995 = max(r1995), y1996 = max(r1996), y1997 = max(r1997), y1998 = max(r1998)
+    order by n_name

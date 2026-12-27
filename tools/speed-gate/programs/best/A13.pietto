@@ -1,0 +1,16 @@
+from "binding.pietto" import source nation, source customer, source orders
+
+query a13_customers:
+    from customer
+    select:
+        c_custkey
+        c_nationkey
+        idle_1997 = c_custkey if not any(o.o_custkey == customer.c_custkey and year(o.o_orderdate) == 1997 for o in orders) else None
+        idle = c_custkey if not any(o.o_custkey == customer.c_custkey for o in orders) else None
+
+query a13:
+    from nation
+    left join a13_customers on c_nationkey == n_nationkey
+    group by n_name
+    select n_name, customers = count(c_custkey), no_order_1997 = count(idle_1997), no_order_ever = count(idle)
+    order by n_name

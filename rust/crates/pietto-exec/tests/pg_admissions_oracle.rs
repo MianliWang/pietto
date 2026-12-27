@@ -28,7 +28,7 @@ use pyvalue::json::{Key, Value};
 use pyvalue::json_read::{Hooks, loads};
 use pyvalue::{PyInt, PyStr};
 
-const OPTIONS: &str = "-c statement_timeout=10000 -c client_encoding=UTF8 -c search_path=pg_catalog -c extra_float_digits=1 -c DateStyle=ISO,MDY -c timezone=UTC -c standard_conforming_strings=on";
+const OPTIONS: &str = "-c statement_timeout=10000 -c client_encoding=UTF8 -c search_path=pg_catalog -c extra_float_digits=1 -c timezone=UTC -c standard_conforming_strings=on";
 const DEFINITION: &str = "SELECT pg_catalog.pg_get_viewdef($1::regclass,true)";
 const PROJECTS: [&str; 5] = [
     "../pietto-emit/tests/fixtures/verification_mutants.jsonl",

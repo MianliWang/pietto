@@ -1,0 +1,14 @@
+from "binding.pietto" import source part, source partsupp, source supplier
+
+table offers:
+    from part
+    full join partsupp on partsupp.ps_partkey == part.p_partkey
+    where part.p_size > 10
+    select ps_suppkey = partsupp.ps_suppkey, ps_availqty = partsupp.ps_availqty
+
+query xfull:
+    from supplier
+    left join offers on offers.ps_suppkey == supplier.s_suppkey
+    group by supplier.s_nationkey
+    select supplier.s_nationkey, available = sum(offers.ps_availqty)
+    order by s_nationkey

@@ -5,12 +5,13 @@
 //! helpers; then the server (`serve`, `_Server`), which checks each open buffer as its own file
 //! and each project root with its open buffers as overlays.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{self, ErrorKind, Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, mpsc};
 
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use pietto_package::py::StrOrPath as PackageStrOrPath;
 use pietto_project::_editor_facts::{
     EditorDeclaration, EditorFacts, EditorLink, EditorUse, lower_file_relations, single_file_editor_facts,
@@ -18,14 +19,18 @@ use pietto_project::_editor_facts::{
 use pietto_project::_project::check::{
     ProjectDiagnosticsReport, ProjectEditorDiagnostics, check_project_editor_diagnostics, selected_project_paths,
 };
+use pietto_project::_project_explain::lineage::Leaf;
 use pietto_project::py::StrOrPath as ProjectStrOrPath;
 use pietto_semantic::semantic::analyzer::analyze;
 use pietto_semantic::semantic::type_aliases::with_caller_frames;
+use pietto_semantic::semantic::typed_places::keeping_types;
 use pietto_syntax::parser_api::parse_source;
 use pietto_syntax::source_format::format_source;
 use pyvalue::PyInt;
 
 use crate::_editor_completion::completion_items;
+use earlier::{Earlier, Scopes};
+use fixes::{Fixes, quick_fixes, touches};
 
 use pietto_diag::errors::{Diagnostic, Severity, SourceLocation};
 use pietto_project_base::_project::project_compiled_schema::nests_within;
@@ -324,6 +329,19 @@ impl _Lines {
         Self { lines, shift: i64::from(bom && open_buffer) }
     }
 
+    /// The text, without what ended each line.
+    fn text(&self) -> Vec<char> {
+        let line = |line: &PyStr| line.code_points().filter_map(char::from_u32).chain(['\n']).collect::<Vec<_>>();
+        self.lines.iter().flat_map(line).collect()
+    }
+
+    /// The whole lines from `first` to `last`, each with its end.
+    fn copied(&self, first: i64, last: i64) -> String {
+        let count = usize::try_from(last - first + 1).unwrap_or_default();
+        let lines = self.lines.iter().skip(usize::try_from(first - 1).unwrap_or_default()).take(count);
+        lines.flat_map(|line| line.code_points().filter_map(char::from_u32).chain(['\n'])).collect()
+    }
+
     /// py: `_Lines.range`
     ///
     /// # Errors
@@ -352,6 +370,69 @@ impl _Lines {
         };
         let index = i64::try_from(index).unwrap_or(i64::MAX);
         Ok(Position { line: index, character: character + if index == 0 { self.shift } else { 0 } })
+    }
+
+    /// `location` with each `)` that follows it; None where the line has nothing after them.
+    fn closed(&self, location: &SourceLocation) -> Option<SourceLocation> {
+        let line = self.lines.get(usize::try_from(location.line - 1).ok()?)?;
+        let mut end = location.end_column?;
+        for (column, point) in (1..).zip(line.code_points()).skip(usize::try_from(end - 1).ok()?) {
+            match char::from_u32(point) {
+                Some(')') => end = column + 1,
+                Some(' ') => {}
+                _ => return Some(SourceLocation { end_column: Some(end), ..location.clone() }),
+            }
+        }
+        None
+    }
+
+    /// Whether `location`, on one line, holds `read`: spaces do not count, nor do the quotes of
+    /// `Decimal("0.5")` and parentheses that close where they open.
+    fn holds(&self, location: &SourceLocation, read: &str) -> bool {
+        let index = |number: i64| usize::try_from(number - 1).ok();
+        let (Some(line), Some(start), Some(end)) =
+            (index(location.line), index(location.column), location.end_column.and_then(index))
+        else {
+            return false;
+        };
+        let Some(line) = self.lines.get(line) else {
+            return false;
+        };
+        let mut read = read.chars().filter(|character| !matches!(character, ' ' | '"' | '(' | ')'));
+        let mut depth = 0_usize;
+        for point in line.code_points().take(end).skip(start) {
+            match char::from_u32(point) {
+                Some(' ' | '"') => {}
+                Some('(') => depth += 1,
+                Some(')') if depth > 0 => depth -= 1,
+                Some(character) if character != ')' && read.next() == Some(character) => {}
+                _ => return false,
+            }
+        }
+        depth == 0 && read.next().is_none()
+    }
+
+    /// `location` of this text in `new`, where its first line stands in the part that the two
+    /// texts start or end with alike.
+    fn moved(&self, new: &Self, location: &SourceLocation) -> Option<SourceLocation> {
+        let start = self.lines.iter().zip(&new.lines).take_while(|(a, b)| a == b).count();
+        let most = self.lines.len().min(new.lines.len()) - start;
+        let end = self.lines.iter().rev().zip(new.lines.iter().rev()).take(most).take_while(|(a, b)| a == b).count();
+        let whole = |number: usize| i64::try_from(number).ok();
+        let shift = whole(new.lines.len())? - whole(self.lines.len())?;
+        let (above, below) = (whole(start)?, whole(self.lines.len() - end)?);
+        let now = |line: i64| match line {
+            line if line <= above => Some(line),
+            line if line > below => Some(line + shift),
+            _ => None,
+        };
+        let line = now(location.line)?;
+        let last = location.end_line.and_then(now);
+        let (end_line, end_column) = match last {
+            Some(last) => (Some(last), location.end_column),
+            None => (Some(line), Some(i64::MAX)),
+        };
+        Some(SourceLocation { line, end_line, end_column, ..location.clone() })
     }
 }
 
@@ -668,10 +749,20 @@ fn non_negative(value: Option<&Value>) -> Option<i64> {
 /// py: `_position`: the request's `position`, or `None` unless both parts are ints `>= 0`.
 #[must_use]
 pub fn _position(params: &Value) -> Option<Position> {
-    let position = _field(params, &["position"]);
+    position_of(_field(params, &["position"]))
+}
+
+fn position_of(position: &Value) -> Option<Position> {
     let line = non_negative(_get(position, "line"));
     let character = non_negative(_get(position, "character"));
     Some(Position { line: line?, character: character? })
+}
+
+/// The request's `range`, or `None` unless both its ends are positions.
+#[must_use]
+pub fn _range(params: &Value) -> Option<Range> {
+    let end = |name: &str| position_of(_field(params, &["range", name]));
+    Some(Range { start: end("start")?, end: end("end")? })
 }
 
 /// py: `_contains`
@@ -775,6 +866,9 @@ pub const _ROOTS_ERROR: &str = "projectRoots must be a list of distinct absolute
 pub const _WHOLE_CHANGES: &str = "Pietto needs whole-document changes; reopen this file.";
 /// py: `_CONFIG`
 pub const _CONFIG: &str = "pietto.toml";
+/// The document events for which a change of a document that is not open is kept: as many files as
+/// one edit can open and change at once.
+const _EARLY: usize = 100;
 /// The Python frames `selected_project_paths`'s `load_project_config` may still push: the
 /// console script, `main`, `_main`, `serve`, `_Server.run`, `_analyse`, `_check_root`, `_entries`
 /// and `selected_project_paths` are on the stack.
@@ -863,9 +957,19 @@ pub struct _Document {
     pub refused: bool,
     /// `replaced`: the client's text had unpaired surrogates, so `text` is not its buffer.
     pub replaced: bool,
+    /// `pietto.toml` of a root names the file as a contract or a snapshot, or a pattern that the
+    /// server registered for a contract matches it: it is no Pietto source.
+    pub contract: bool,
 }
 
-type Tables = HashMap<Option<PurePath>, _Lines>;
+impl _Document {
+    /// The path at which a root can select the document.
+    fn source_path(&self) -> Option<&PurePath> {
+        self.path.as_ref().filter(|_| !self.contract)
+    }
+}
+
+type Tables = HashMap<Option<PurePath>, Arc<_Lines>>;
 
 /// py: `_EditorSnapshot`: facts for exactly one LSP unit and analysis epoch.
 #[derive(Clone, Debug)]
@@ -875,17 +979,20 @@ pub struct _EditorSnapshot {
     /// `facts`, in order.
     pub facts: IndexMap<Option<PurePath>, Arc<EditorFacts>>,
     /// `tables`
-    pub tables: Tables,
+    pub tables: Arc<Tables>,
+    fixes: Fixes,
 }
 
 /// A request held while an analysis it waits for is pending: id, method, document URI (or the
-/// workspace symbol query), position and the document's epoch.
+/// workspace symbol query), position (a code action's range), whether references include the
+/// declaration, and the document's epoch.
 #[derive(Clone, Debug)]
 struct Held {
     id: Value,
     method: String,
     uri: PyStr,
-    position: Option<Position>,
+    at: Option<Range>,
+    declaration: bool,
     epoch: i64,
 }
 
@@ -957,10 +1064,27 @@ pub struct _Server<I: _Inbox, W: Write, E: Write> {
     related: bool,
     hover_plaintext: bool,
     hierarchical_symbols: bool,
+    /// The client takes `CodeAction` literals.
+    code_actions: bool,
+    /// The client applies a `WorkspaceEdit` that creates a file.
+    creates_files: bool,
+    /// The client registers more documents to send the events of.
+    registers: bool,
+    /// The contract files, relative to a root, whose events the client was asked to send, and the
+    /// id of the request that it has not answered yet, with whether that is the last one: code
+    /// actions wait for it.
+    registered: Vec<String>,
+    registering: Option<(Value, bool)>,
     documents: IndexMap<PyStr, _Document>,
+    /// The last change of each document that is not open, with the document events since. The
+    /// standard client can let the first change overtake the open when it maps paths, and one edit
+    /// of several files lets each of them.
+    early: IndexMap<PyStr, (usize, Value)>,
     dirty: BTreeSet<_Key>,
     epochs: HashMap<_Key, i64>,
     snapshots: BTreeMap<_Key, _EditorSnapshot>,
+    /// The last facts of each open document, by the unit that checked it and its path.
+    earlier: HashMap<(_Key, Option<PurePath>), Earlier>,
     held: Vec<Held>,
     selections: Vec<HashSet<PurePath>>,
     extras: Vec<HashSet<PurePath>>,
@@ -1095,10 +1219,17 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
             related: false,
             hover_plaintext: false,
             hierarchical_symbols: false,
+            code_actions: false,
+            creates_files: false,
+            registers: false,
+            registered: Vec::new(),
+            registering: None,
             documents: IndexMap::new(),
+            early: IndexMap::new(),
             dirty: BTreeSet::new(),
             epochs: HashMap::new(),
             snapshots: BTreeMap::new(),
+            earlier: HashMap::new(),
             held: Vec::new(),
             selections: Vec::new(),
             extras: Vec::new(),
@@ -1185,7 +1316,7 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
         let params = _field(message, &["params"]);
         let Some(request_id) = _get(message, "id") else {
             match method {
-                Some(Value::Str(method)) => self._notification(method, params)?,
+                Some(Value::Str(method)) => self._notification(method, params, false)?,
                 _ => self._error(None, -32600, "Invalid request")?,
             }
             return Ok(());
@@ -1193,6 +1324,10 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
         let Some(Value::Str(method)) = method else {
             if _get(message, "result").is_none() && _get(message, "error").is_none() {
                 self._error(None, -32600, "Invalid request")?;
+            } else if let Some(&(ref id, last)) = self.registering.as_ref()
+                && id == request_id
+            {
+                self._registration_answered(last, _get(message, "error").is_none())?;
             }
             return Ok(());
         };
@@ -1210,6 +1345,7 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
             self._error(Some(id), -32600, "Server is shut down")
         } else if name == "shutdown" {
             self.state = State::Shutdown;
+            self.registering = None;
             self.dirty.clear();
             // Shutdown stops the analyses that a waiting request waits for.
             for held in std::mem::take(&mut self.held) {
@@ -1218,20 +1354,13 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
             }
             self._send(&reply(id, Value::Null))
         } else if name == "textDocument/completion" {
-            // Answered at once: the static vocabulary and the identifiers of the open buffer
-            // but the one being typed. A refused document's text is no longer the editor's
-            // buffer.
+            // Answered at once: what the last good analysis of the document knows of the place,
+            // the static vocabulary and the identifiers of the open buffer but the one being
+            // typed. A refused document's text is no longer the editor's buffer.
             let uri = _get(_field(params, &["textDocument"]), "uri");
             match (uri, _position(params)) {
                 (Some(Value::Str(uri)), Some(position)) => {
-                    let text = self
-                        .documents
-                        .get(uri)
-                        .filter(|document| !document.refused)
-                        .map(|document| document.text.as_str());
-                    #[cfg(test)]
-                    seam::step("completion_items", true, "");
-                    let result = completion_items(text, position.line, position.character);
+                    let result = self._completion(uri, &position)?;
                     self._send(&reply(id, Value::Array(result)))
                 }
                 _ => self._error(Some(id), -32602, "Invalid params"),
@@ -1251,8 +1380,10 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
             name,
             "textDocument/hover"
                 | "textDocument/definition"
+                | "textDocument/references"
                 | "textDocument/documentSymbol"
                 | "textDocument/documentLink"
+                | "textDocument/codeAction"
         ) {
             self._editor_request(id, name, params)
         } else {
@@ -1312,17 +1443,33 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
             capability(&["capabilities", "textDocument", "documentSymbol"], "hierarchicalDocumentSymbolSupport"),
             Some(Value::Bool(true))
         );
+        self.code_actions = matches!(
+            capability(&["capabilities", "textDocument", "codeAction"], "codeActionLiteralSupport"),
+            Some(Value::Object(_))
+        );
+        let edits = ["capabilities", "workspace", "workspaceEdit"];
+        self.creates_files = matches!(capability(&edits, "documentChanges"), Some(Value::Bool(true)))
+            && matches!(
+                capability(&edits, "resourceOperations"),
+                Some(Value::Array(operations)) if operations.contains(&text("create"))
+            );
+        self.registers = matches!(
+            capability(&["capabilities", "textDocument", "synchronization"], "dynamicRegistration"),
+            Some(Value::Bool(true))
+        );
         self.state = State::Running;
         let capabilities = _object(vec![
             ("positionEncoding", text("utf-16")),
             ("textDocumentSync", _object(vec![("openClose", Value::Bool(true)), ("change", int(1))])),
-            ("completionProvider", _object(vec![])),
+            ("completionProvider", _object(vec![("triggerCharacters", Value::Array(vec![text(".")]))])),
             ("hoverProvider", Value::Bool(true)),
             ("definitionProvider", Value::Bool(true)),
+            ("referencesProvider", Value::Bool(true)),
             ("documentSymbolProvider", Value::Bool(true)),
             ("documentFormattingProvider", Value::Bool(true)),
             ("workspaceSymbolProvider", Value::Bool(true)),
             ("documentLinkProvider", _object(vec![("resolveProvider", Value::Bool(false))])),
+            ("codeActionProvider", Value::Bool(true)),
         ]);
         let server_info = _object(vec![("name", text("pietto")), ("version", text(&self.version))]);
         self._send(&reply(request_id, _object(vec![("capabilities", capabilities), ("serverInfo", server_info)])))?;
@@ -1330,7 +1477,9 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
         Ok(())
     }
 
-    fn _notification(&mut self, method: &PyStr, params: &Value) -> Done {
+    /// Takes one notification, or a `replayed` change, which came before the open of its document
+    /// and is no event of its own.
+    fn _notification(&mut self, method: &PyStr, params: &Value, replayed: bool) -> Done {
         let method = method.as_str().unwrap_or_default();
         if method == "exit" {
             self.exit_code = Some(if self.state == State::Shutdown { 0 } else { 1 });
@@ -1345,11 +1494,19 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
             Some(Value::Int(version)) => Some(version.clone()),
             _ => None,
         };
+        if !replayed {
+            self.early.retain(|_, (events, _)| {
+                *events += 1;
+                *events <= _EARLY
+            });
+        }
         match method {
             "textDocument/didOpen" => {
                 if let Some(Value::Str(text)) = _get(item, "text") {
                     self.documents.shift_remove(uri);
                     let path = _absolute_uri_path(uri).map(|path| self._root_spelling(path));
+                    self._forget(uri, path.as_ref());
+                    let contract = path.as_ref().is_some_and(|path| self._is_contract_file(path));
                     let document = _Document {
                         uri: uri.clone(),
                         path,
@@ -1357,10 +1514,17 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
                         version,
                         refused: false,
                         replaced: text.has_surrogates(),
+                        contract,
                     };
                     self.documents.insert(uri.clone(), document);
                     self._touch(uri);
+                    if let Some((_, early)) = self.early.shift_remove(uri) {
+                        self._notification(&PyStr::from("textDocument/didChange"), &early, true)?;
+                    }
                 }
+            }
+            "textDocument/didChange" if !self.documents.contains_key(uri) => {
+                self.early.insert(uri.clone(), (0, params.clone()));
             }
             "textDocument/didChange" => {
                 let Some(document) = self.documents.get_mut(uri).filter(|document| !document.refused) else {
@@ -1385,19 +1549,26 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
                     _ => None,
                 };
                 if let Some(text) = change {
-                    document.text = _replace_lone_surrogates(text).as_str().expect("replaced").to_owned();
+                    let new = _replace_lone_surrogates(text).as_str().expect("replaced").to_owned();
+                    let old = std::mem::replace(&mut document.text, new.clone());
                     document.replaced = text.has_surrogates();
+                    let path = document.path.clone();
+                    self._edited(uri, path.as_ref(), &old, &new);
                 } else {
                     document.refused = true;
-                    let path = document.path.clone();
-                    let diagnostics = vec![_editor_diagnostic(PyStr::from(_WHOLE_CHANGES))];
-                    self._publish(uri, _Key::Refused(uri.clone()), path, diagnostics, version)?;
+                    if !document.contract {
+                        let path = document.path.clone();
+                        let diagnostics = vec![_editor_diagnostic(PyStr::from(_WHOLE_CHANGES))];
+                        self._publish(uri, _Key::Refused(uri.clone()), path, diagnostics, version)?;
+                    }
                 }
                 self._touch(uri);
             }
             "textDocument/didClose" => {
+                self.early.shift_remove(uri);
                 if let Some(document) = self.documents.shift_remove(uri) {
-                    self._touch_document(&document.uri, document.path.as_ref());
+                    self._forget(uri, document.path.as_ref());
+                    self._touch_document(&document.uri, document.source_path());
                 }
             }
             _ => {}
@@ -1425,7 +1596,7 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
 
     /// py: `_touch` of the open document at `uri`.
     fn _touch(&mut self, uri: &PyStr) {
-        let path = self.documents.get(uri).and_then(|document| document.path.clone());
+        let path = self.documents.get(uri).and_then(|document| document.source_path().cloned());
         self._touch_document(uri, path.as_ref());
     }
 
@@ -1491,21 +1662,33 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
                 self._drain()?;
                 if self._current(unit, epoch) {
                     let buffer = PyStr::from(document.text.as_str());
-                    let table = _Lines::new(Some(&buffer), true);
+                    let table = Arc::new(_Lines::new(Some(&buffer), true));
+                    let tables = Arc::new(Tables::from([(document.path.clone(), table.clone())]));
                     #[cfg(test)]
                     seam::step("_EditorSnapshot", true, "");
-                    self.snapshots.insert(
-                        unit.clone(),
-                        _EditorSnapshot {
-                            epoch,
-                            facts: IndexMap::from([(document.path.clone(), facts)]),
-                            tables: HashMap::from([(document.path.clone(), table.clone())]),
-                        },
-                    );
+                    if !diagnostics.iter().any(|diagnostic| diagnostic.severity == Severity::Error) {
+                        self._keep((unit, uri), (&facts, true), &tables, &Arc::default());
+                    }
+                    let mut fixes = Vec::new();
                     let diagnostics = diagnostics
                         .iter()
-                        .map(|diagnostic| Ok(_lsp_diagnostic(diagnostic, &table.range(&diagnostic.location)?, &[])))
+                        .map(|diagnostic| {
+                            let range = table.range(&diagnostic.location)?;
+                            let related = diagnostic.related.iter().filter(|_| self.related).map(|location| {
+                                Ok(_object(vec![
+                                    ("location", _location_at(uri, &table.range(location)?)),
+                                    ("message", text("Related location")),
+                                ]))
+                            });
+                            let related: Vec<Value> = related.collect::<Result<_, PyError>>()?;
+                            let shown = _lsp_diagnostic(diagnostic, &range, &related);
+                            fixes.extend(quick_fixes(diagnostic, range, &shown, &table)?);
+                            Ok(shown)
+                        })
                         .collect::<Result<_, PyError>>()?;
+                    let facts = IndexMap::from([(document.path.clone(), facts)]);
+                    let fixes = Fixes::from([(document.path.clone(), fixes)]);
+                    self.snapshots.insert(unit.clone(), _EditorSnapshot { epoch, facts, tables, fixes });
                     self._publish(uri, unit.clone(), document.path.clone(), diagnostics, document.version.clone())?;
                     self._sweep()?;
                 }
@@ -1522,6 +1705,7 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
         self._internal_error(None)?;
         self.dirty.remove(unit);
         self.snapshots.remove(unit);
+        self.earlier.retain(|(key, _), _| key != unit);
         for (uri, (key, path)) in self.published.clone() {
             if key == *unit {
                 let version = self.documents.get(&uri).and_then(|document| document.version.clone());
@@ -1556,17 +1740,7 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
     /// names error.
     fn _check_root(&self, index: usize) -> (Option<Arc<ProjectEditorDiagnostics>>, Vec<HashSet<PurePath>>) {
         let root = &self.roots[index];
-        let entries = _entries(root);
-        let mut overlays: IndexMap<PyStr, String> = IndexMap::new();
-        for document in self.documents.values() {
-            if let Some(path) = &document.path
-                && !document.refused
-                && let Some(Some(entry)) = entries.get(path)
-                && self._uris(path).len() == 1
-            {
-                overlays.insert(entry.clone(), document.text.clone());
-            }
-        }
+        let overlays = self._overlays(index);
         // shortcut: Python's `except OSError` (no result) waits for lane pbase's signature of
         // `check_project_editor_diagnostics`; its `ValueError` is a root the codec cannot encode.
         let checked = os_path(root).ok().map(|root| {
@@ -1588,6 +1762,22 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
         (checked, selections)
     }
 
+    /// The open buffers that stand in for the selected files of one root.
+    fn _overlays(&self, index: usize) -> IndexMap<PyStr, String> {
+        let entries = _entries(&self.roots[index]);
+        let mut overlays: IndexMap<PyStr, String> = IndexMap::new();
+        for document in self.documents.values() {
+            if let Some(path) = &document.path
+                && !document.refused
+                && let Some(Some(entry)) = entries.get(path)
+                && self._uris(path).len() == 1
+            {
+                overlays.insert(entry.clone(), document.text.clone());
+            }
+        }
+        overlays
+    }
+
     fn _set_root_snapshot(
         &mut self,
         unit: &_Key,
@@ -1607,21 +1797,54 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
         for relative in &report.paths {
             *path_counts.entry(_join(root, relative)).or_insert(0) += 1;
         }
-        for (relative, item) in &checked.facts {
+        let mut scopes = Scopes::new();
+        let mut open = Vec::new();
+        for (relative, text) in &report.texts {
             let path = _join(root, relative);
             if path_counts.get(&path) != Some(&1) {
                 continue;
             }
             let uris = self._uris(&path);
             let document = if let [uri] = &uris[..] { self.documents.get(uri) } else { None };
-            let text = report.texts.get(relative).map(|text| PyStr::from(text.as_str()));
-            tables.insert(
-                Some(path.clone()),
-                _Lines::new(text.as_ref(), document.is_some_and(|document| !document.refused)),
-            );
-            facts.insert(Some(path), Arc::new(_root_editor_facts(item, root, &path_counts)));
+            let shown = document.filter(|document| !document.refused);
+            let table = _Lines::new(Some(&PyStr::from(text.as_str())), shown.is_some());
+            tables.insert(Some(path.clone()), Arc::new(table));
+            // A module with an error has no facts, but another's can still lead into its text.
+            let Some(item) = checked.facts.get(relative) else { continue };
+            let item = Arc::new(_root_editor_facts(item, root, &path_counts));
+            scopes.insert(path.clone(), Arc::clone(&item.scope));
+            if let Some(document) = shown {
+                open.push((document.uri.clone(), Arc::clone(&item)));
+            }
+            facts.insert(Some(path), item);
         }
-        self.snapshots.insert(unit.clone(), _EditorSnapshot { epoch, facts, tables });
+        let (tables, scopes) = (Arc::new(tables), Arc::new(scopes));
+        // Whether every module that the document's facts can lead to has facts of its own.
+        let whole = |found: &EditorFacts| {
+            let mut seen: HashSet<PurePath> = HashSet::new();
+            let mut left: Vec<&Arc<EditorLink>> = found.links.iter().collect();
+            while let Some(link) = left.pop() {
+                let path = path_of(&link.target);
+                if seen.contains(&path) {
+                    continue;
+                }
+                match facts.get(&Some(path.clone())) {
+                    Some(facts) => left.extend(&facts.links),
+                    None => return false,
+                }
+                seen.insert(path);
+            }
+            true
+        };
+        for (uri, found) in &open {
+            let whole = whole(found);
+            self._keep((unit, uri), (found, whole), &tables, &scopes);
+        }
+        self.earlier.retain(|(key, path), _| {
+            key != unit || path.as_ref().is_some_and(|path| path_counts.get(path) == Some(&1))
+        });
+        // `_publish_root` adds the quick fixes with the ranges of the diagnostics that it shows.
+        self.snapshots.insert(unit.clone(), _EditorSnapshot { epoch, facts, tables, fixes: Fixes::new() });
     }
 
     fn _publish_root(
@@ -1636,6 +1859,7 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
         let mut found: IndexMap<PurePath, Vec<Value>> =
             report.iter().flat_map(|report| &report.paths).map(|path| (_join(&root, path), Vec::new())).collect();
         let mut root_errors: Vec<String> = Vec::new();
+        let mut fixes = Fixes::new();
         match report {
             None => root_errors.push("project error: project_root: Project root could not be pinned.".to_owned()),
             Some(report) => {
@@ -1654,7 +1878,7 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
                         diagnostic.location.path.as_ref().map_or_else(|| config.clone(), |path| _join(&root, path));
                     let mut related = Vec::new();
                     if self.related {
-                        for location in report.related_locations.get(diagnostic).into_iter().flatten() {
+                        for location in report.related_locations.get(diagnostic).unwrap_or(&diagnostic.related) {
                             if location.path.is_some() {
                                 related.push(_object(vec![
                                     ("location", self._location(&root, report, location)?),
@@ -1663,8 +1887,12 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
                             }
                         }
                     }
-                    let range = self._table(&root, report, &target, &mut tables).range(&diagnostic.location)?;
-                    found.entry(target).or_default().push(_lsp_diagnostic(diagnostic, &range, &related));
+                    let table = self._table(&root, report, &target, &mut tables);
+                    let range = table.range(&diagnostic.location)?;
+                    let shown = _lsp_diagnostic(diagnostic, &range, &related);
+                    let offered = quick_fixes(diagnostic, range, &shown, table)?;
+                    fixes.entry(Some(target.clone())).or_default().extend(offered);
+                    found.entry(target).or_default().push(shown);
                 }
                 // A module that partial analysis left out says why, at its import.
                 for (location, message) in &report.not_checked {
@@ -1695,6 +1923,9 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
                     }
                 }
             }
+        }
+        if let Some(snapshot) = self.snapshots.get_mut(&_Key::Root(index)) {
+            snapshot.fixes = fixes;
         }
         let mut message = root_errors.join("\n");
         if !root_errors.is_empty() && is_file(&config) {
@@ -1789,7 +2020,7 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
     }
 
     fn _owner(&self, uri: &PyStr, path: Option<&PurePath>) -> Result<Option<_Key>, PyError> {
-        let document = self.documents.get(uri);
+        let document = self.documents.get(uri).filter(|document| !document.contract);
         if document.is_some_and(|document| document.refused) {
             return Ok(Some(_Key::Refused(uri.clone())));
         }
@@ -1889,13 +2120,28 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
         let Some(Value::Str(uri)) = _get(_field(params, &["textDocument"]), "uri") else {
             return self._error(Some(request_id), -32602, "Invalid params");
         };
-        let positioned = matches!(method, "textDocument/hover" | "textDocument/definition");
-        let position = if positioned { _position(params) } else { None };
-        if positioned && position.is_none() {
+        let at = match method {
+            "textDocument/hover" | "textDocument/definition" | "textDocument/references" => {
+                _position(params).map(|position| Some(Range { start: position, end: position }))
+            }
+            "textDocument/codeAction" => _range(params).map(Some),
+            _ => Some(None),
+        };
+        let declaration = match _get(_field(params, &["context"]), "includeDeclaration") {
+            Some(Value::Bool(declaration)) => Some(*declaration),
+            _ => (method != "textDocument/references").then_some(false),
+        };
+        let (Some(at), Some(declaration)) = (at, declaration) else {
             return self._error(Some(request_id), -32602, "Invalid params");
+        };
+        if method == "textDocument/codeAction" {
+            if !self._wants_quick_fixes(params) {
+                return self._send(&reply(request_id, Value::Array(Vec::new())));
+            }
+            self._register_contracts()?;
         }
         let epoch = self.epoch(&_Key::File(uri.clone()));
-        self._answer(Held { id: request_id, method: method.to_owned(), uri: uri.clone(), position, epoch })
+        self._answer(Held { id: request_id, method: method.to_owned(), uri: uri.clone(), at, declaration, epoch })
     }
 
     /// py: `_answer`: answer from the current snapshot, or hold the request while an analysis
@@ -1928,14 +2174,30 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
             Some(document) => document.path.clone(),
             None => _absolute_uri_path(uri),
         };
-        if self._units(uri, path.as_ref()).iter().any(|unit| self.dirty.contains(unit)) {
+        if self._units(uri, path.as_ref()).iter().any(|unit| self.dirty.contains(unit))
+            || (method == "textDocument/codeAction" && self.registering.is_some())
+        {
             return Ok(None);
         }
         let Some(owner @ (_Key::File(_) | _Key::Root(_))) = self._owner(uri, path.as_ref())? else { return none() };
-        let Some(snapshot) = self.snapshots.get(&owner).filter(|snapshot| snapshot.epoch == self.epoch(&owner)) else {
-            return none();
+        let snapshot = self.snapshots.get(&owner).filter(|snapshot| snapshot.epoch == self.epoch(&owner));
+        if method == "textDocument/codeAction" {
+            let (Some(snapshot), Some(range)) = (snapshot, &request.at) else { return none() };
+            return self._code_actions(&owner, snapshot, (&path, uri), range).map(Some);
+        }
+        let facts = snapshot.and_then(|snapshot| snapshot.facts.get(&path));
+        // A word that the current analysis cannot name, as every one of a document with an error,
+        // answers from the last analysis that could.
+        let earlier = |at: &Position| {
+            let found = self._earlier_answer(method, &owner, uri, at)?;
+            Ok(Some(found.unwrap_or(Value::Null)))
         };
-        let Some(facts) = snapshot.facts.get(&path) else { return none() };
+        let (Some(snapshot), Some(facts)) = (snapshot, facts) else {
+            return match &request.at {
+                Some(at) if matches!(method, "textDocument/hover" | "textDocument/definition") => earlier(&at.start),
+                _ => none(),
+            };
+        };
         if method == "textDocument/documentSymbol" {
             return self
                 ._editor_result(method, &EditorValue::Facts(facts.clone()), Some(&snapshot.tables), Some(uri))
@@ -1952,18 +2214,43 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
             }
             return Ok(Some(Value::Array(links)));
         }
-        let position = request.position.expect("a positioned request has a position");
+        let position = request.at.expect("a positioned request has a position").start;
         let Some(table) = snapshot.tables.get(&path) else { return none() };
-        let mut found = _editor_use_at(facts, table, &position)?;
+        if method == "textDocument/references" {
+            let fields = _fields_at(facts, table, &position)?;
+            return self._references(&fields, request.declaration, &owner, snapshot).map(Some);
+        }
+        let mut found = self._use_at(&owner, facts, table, &position)?;
+        if found.is_none() {
+            return earlier(&position);
+        }
         let mut target_uri = None;
         if let Some(target) = found.as_ref().and_then(|found| found.target.as_ref()) {
-            target_uri = self._target_uri(target, &owner, snapshot)?;
+            target_uri = self._target_uri(target.location.path.as_ref().map(path_of), &owner, snapshot)?;
             if target_uri.is_none() {
                 found = None;
             }
         }
+        if method == "textDocument/hover" {
+            found = self._with_columns(found, &owner)?;
+        }
         let value = found.map_or(EditorValue::None, EditorValue::Use);
         self._editor_result(method, &value, Some(&snapshot.tables), target_uri.as_ref()).map(Some)
+    }
+
+    /// The use at `position` of a document of `owner`, with the paths of the root.
+    fn _use_at(
+        &self,
+        owner: &_Key,
+        facts: &EditorFacts,
+        lines: &_Lines,
+        position: &Position,
+    ) -> Result<Option<Arc<EditorUse>>, PyError> {
+        let found = _editor_use_at(facts, lines, position)?;
+        Ok(found.map(|found| match owner {
+            _Key::Root(index) => _root_editor_use(&found, &self.roots[*index]),
+            _ => found,
+        }))
     }
 
     fn _workspace_symbol(&mut self, request_id: Value, params: &Value) -> Done {
@@ -1984,7 +2271,7 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
         let _step = seam::Step::enter("_answer_symbols", "");
         if !self.dirty.is_empty() {
             let method = "workspace/symbol".to_owned();
-            self.held.push(Held { id: request_id, method, uri: query, position: None, epoch: 0 });
+            self.held.push(Held { id: request_id, method, uri: query, at: None, declaration: false, epoch: 0 });
             return Ok(());
         }
         let wanted = _ascii_lower(&query);
@@ -2056,15 +2343,47 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
         Ok(())
     }
 
-    /// py: `_target_uri`: the URI of a target that `owner`'s snapshot holds, or `None`. A file
-    /// unit is one open document under one URI, and so is its target.
+    /// Each place of `owner`'s snapshot that reads one of `fields`, once: modules in snapshot
+    /// order, each in source order. With `declaration`, the shape fields that declare one come
+    /// before their module's reads. A module shown under no URI of its own lists none.
+    fn _references(
+        &self,
+        fields: &HashSet<&Leaf>,
+        declaration: bool,
+        owner: &_Key,
+        snapshot: &_EditorSnapshot,
+    ) -> Result<Value, PyError> {
+        let mut found = Vec::new();
+        for (path, facts) in &snapshot.facts {
+            let declared = facts
+                .fields
+                .iter()
+                .filter(|item| declaration && item.declaration)
+                .filter(|item| item.fields.iter().any(|field| fields.contains(&**field)))
+                .map(|item| &item.location);
+            let readers = facts.readers.iter().filter(|item| fields.contains(&*item.field)).map(|item| &item.location);
+            let locations: IndexSet<&Arc<SourceLocation>> = declared.chain(readers).collect();
+            if locations.is_empty() {
+                continue;
+            }
+            let Some(uri) = self._target_uri(path.clone(), owner, snapshot)? else { continue };
+            let Some(table) = snapshot.tables.get(path) else { continue };
+            for location in locations {
+                let range = table.range(location)?.to_value();
+                found.push(_object(vec![("uri", Value::Str(uri.clone())), ("range", range)]));
+            }
+        }
+        Ok(Value::Array(found))
+    }
+
+    /// py: `_target_uri`: the URI of the target document `path` that `owner`'s snapshot holds, or
+    /// `None`. A file unit is one open document under one URI, and so is its target.
     fn _target_uri(
         &self,
-        target: &EditorDeclaration,
+        path: Option<PurePath>,
         owner: &_Key,
         snapshot: &_EditorSnapshot,
     ) -> Result<Option<PyStr>, PyError> {
-        let path = target.location.path.as_ref().map(path_of);
         if !snapshot.facts.contains_key(&path) {
             return Ok(None);
         }
@@ -2105,7 +2424,7 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
             ("textDocument/hover", EditorValue::Use(found)) => _hover(found, self.hover_plaintext, tables)?,
             ("textDocument/definition", EditorValue::Use(found)) => _definition(found, tables, uri)?,
             ("textDocument/hover" | "textDocument/definition", _) => Value::Null,
-            // A document link or workspace symbol request without a snapshot.
+            // A document link, references, code action or workspace symbol request without a snapshot.
             _ => Value::Array(Vec::new()),
         })
     }
@@ -2239,14 +2558,14 @@ pub fn _check_text_with_editor_facts(text: &str, path: Option<&PyStr>) -> (Vec<A
             return (diagnostics, Arc::default());
         }
     };
-    let semantic = with_caller_frames(ANALYZE_FRAMES, || analyze(&mut nodes, file.script, None));
+    let (semantic, types) =
+        keeping_types(|| with_caller_frames(ANALYZE_FRAMES, || analyze(&mut nodes, file.script, None)));
     diagnostics.extend(semantic.diagnostics.iter().cloned());
     file.semantic_diagnostics(&mut diagnostics);
     if has_error(&diagnostics) {
         return (diagnostics, Arc::default());
     }
-    let mut facts = single_file_editor_facts(&nodes, script, &semantic.model, path);
-    EditorFacts::add_changes(&mut facts, EditorFacts::changes(&parsed.changes, path));
+    let facts = single_file_editor_facts(&nodes, (script, &parsed.changes, text), (&*semantic, &types), path);
     (diagnostics, facts)
 }
 
@@ -2255,7 +2574,11 @@ fn _editor_use_at(facts: &EditorFacts, lines: &_Lines, position: &Position) -> R
     #[cfg(test)]
     seam::step("_editor_use_at", true, "");
     let mut matches = Vec::new();
-    for found in &facts.uses {
+    // Each use is a word of one line, and they stand in source order.
+    let line = position.line.saturating_add(1);
+    let first = facts.uses.partition_point(|found| found.location.line < line);
+    let here = facts.uses.iter().skip(first).take_while(|found| found.location.line == line);
+    for found in here {
         if _contains(&lines.range(&found.location)?, position) {
             matches.push(found.clone());
         }
@@ -2263,15 +2586,35 @@ fn _editor_use_at(facts: &EditorFacts, lines: &_Lines, position: &Position) -> R
     Ok(if matches.len() == 1 { matches.pop() } else { None })
 }
 
+/// The source fields that the innermost place at `position` names, none where none does.
+fn _fields_at<'f>(facts: &'f EditorFacts, lines: &_Lines, position: &Position) -> Result<HashSet<&'f Leaf>, PyError> {
+    let mut holding = Vec::new();
+    for item in &facts.fields {
+        if _contains(&lines.range(&item.location)?, position) {
+            holding.push(item);
+        }
+    }
+    let innermost = holding
+        .iter()
+        .map(|item| &item.location)
+        .max_by_key(|at| (at.line, at.column, Reverse((at.end_line, at.end_column))));
+    let innermost = holding.iter().filter(|item| Some(&item.location) == innermost);
+    Ok(innermost.flat_map(|item| item.fields.iter().map(|field| &**field)).collect())
+}
+
 /// py: `_hover`
 fn _hover(found: &EditorUse, plaintext: bool, tables: &Tables) -> Result<Value, PyError> {
     let Some(range) = _fact_range(&found.location, tables)? else { return Ok(Value::Null) };
+    Ok(_hover_at(&found.text(), plaintext, &range))
+}
+
+fn _hover_at(detail: &str, plaintext: bool, range: &Range) -> Value {
     let contents = if plaintext {
-        _object(vec![("kind", text("plaintext")), ("value", text(&found.detail))])
+        _object(vec![("kind", text("plaintext")), ("value", text(detail))])
     } else {
-        _object(vec![("language", text("pietto")), ("value", text(&found.detail))])
+        _object(vec![("language", text("pietto")), ("value", text(detail))])
     };
-    Ok(_object(vec![("contents", contents), ("range", range.to_value())]))
+    _object(vec![("contents", contents), ("range", range.to_value())])
 }
 
 /// py: `_definition`
@@ -2279,7 +2622,11 @@ fn _definition(found: &EditorUse, tables: &Tables, target_uri: Option<&PyStr>) -
     let Some(target) = &found.target else { return Ok(Value::Null) };
     let Some(range) = _fact_range(&target.location, tables)? else { return Ok(Value::Null) };
     let Some(target_uri) = target_uri else { return Ok(Value::Null) };
-    Ok(_object(vec![("uri", Value::Str(target_uri.clone())), ("range", range.to_value())]))
+    Ok(_location_at(target_uri, &range))
+}
+
+fn _location_at(uri: &PyStr, range: &Range) -> Value {
+    _object(vec![("uri", Value::Str(uri.clone())), ("range", range.to_value())])
 }
 
 /// py: `_document_symbols`
@@ -2320,24 +2667,18 @@ fn _fact_range(location: &SourceLocation, tables: &Tables) -> Result<Option<Rang
 }
 
 /// py: `_root_editor_facts`: attach one selected root while retaining each exact relative
-/// occurrence. A link to a path that two selected names share leads to no one module, so it is
-/// left out.
+/// occurrence. The places of source fields are their own document's, so they keep no root, and a use
+/// gets it when a request asks for it ([`_root_editor_use`]). A link
+/// to a path that two selected names share leads to no one module, so it is left out.
 fn _root_editor_facts(facts: &EditorFacts, root: &PurePath, path_counts: &HashMap<PurePath, usize>) -> EditorFacts {
     #[cfg(test)]
     seam::step("_root_editor_facts", true, "");
     EditorFacts {
         declarations: facts.declarations.iter().map(|item| Arc::new(_root_editor_declaration(item, root))).collect(),
-        uses: facts
-            .uses
-            .iter()
-            .map(|item| {
-                Arc::new(EditorUse {
-                    location: Arc::new(_root_location(&item.location, root)),
-                    detail: item.detail.clone(),
-                    target: item.target.as_ref().map(|target| Arc::new(_root_editor_declaration(target, root))),
-                })
-            })
-            .collect(),
+        uses: facts.uses.clone(),
+        fields: facts.fields.clone(),
+        readers: facts.readers.clone(),
+        scope: Arc::clone(&facts.scope),
         links: facts
             .links
             .iter()
@@ -2347,11 +2688,21 @@ fn _root_editor_facts(facts: &EditorFacts, root: &PurePath, path_counts: &HashMa
                     Arc::new(EditorLink {
                         location: Arc::new(_root_location(&item.location, root)),
                         target: target.to_pystr(),
+                        written: item.written.clone(),
                     })
                 })
             })
             .collect(),
     }
+}
+
+fn _root_editor_use(item: &EditorUse, root: &PurePath) -> Arc<EditorUse> {
+    Arc::new(EditorUse {
+        location: Arc::new(_root_location(&item.location, root)),
+        detail: Arc::clone(&item.detail),
+        lines: item.lines.clone(),
+        target: item.target.as_ref().map(|target| Arc::new(_root_editor_declaration(target, root))),
+    })
 }
 
 fn _root_editor_declaration(item: &EditorDeclaration, root: &PurePath) -> EditorDeclaration {
@@ -2360,6 +2711,7 @@ fn _root_editor_declaration(item: &EditorDeclaration, root: &PurePath) -> Editor
         name: item.name.clone(),
         kind: item.kind,
         detail: item.detail.clone(),
+        connector: item.connector.clone(),
     }
 }
 
@@ -2618,6 +2970,10 @@ pub(crate) mod seam {
     }
 }
 
+mod contract;
+mod earlier;
+mod fixes;
+
 #[cfg(test)]
 mod forge_l5fp_front1;
 
@@ -2723,11 +3079,51 @@ mod tests {
         assert_eq!(out, b"Content-Length: 11\r\n\r\n{\"id\":null}");
     }
 
-    /// tests/test_cli_lsp.py::test_single_file_types_that_inlining_copies_have_no_facts: a conversion
-    /// in a relationship template keeps its type fact where it is written; the copies that expanding
-    /// the call or inlining a def call adds neither cover the call nor its arguments.
+    /// The definition of a member is one text for all its readers, and so are the plan of a measure and
+    /// the fields that an output reads: a file can read a long one often.
     #[test]
-    fn single_file_types_that_inlining_copies_have_no_facts() {
+    fn the_readers_of_a_member_share_its_text() {
+        let text = "shape Order:
+    id: Int
+    code: Text
+    order_key = unique(id)
+source orders: Order = postgres.table(\"shop.orders\")
+model orders:
+    same = orders on same.id == orders.id
+    marked = code == \"a long text\"
+    marks = sum(1 if code == \"a long text\" else 0)
+query q:
+    from orders
+    where marked and same.marked and orders.marked
+    group by id
+    select:
+        id
+        n = marks
+        m = marks + orders.marks
+    having n > 0
+    order by n
+";
+        let (diagnostics, facts) = _check_text_with_editor_facts(text, None);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let shown = |kind: &str| facts.uses.iter().filter(|found| found.detail.starts_with(kind)).collect::<Vec<_>>();
+        // The name in the model, two reads of one type and the one over the path.
+        let [_, first, over, last] = shown("dimension marked: ")[..] else { panic!("{:?}", shown("dimension")) };
+        assert!(Arc::ptr_eq(&first.detail, &last.detail) && over.detail.contains("marked: Bool | None = "));
+        let [_, reads @ ..] = &shown("measure marks: ")[..] else { panic!("no measure") };
+        assert_eq!(reads.len(), 3);
+        for read in reads {
+            assert!(Arc::ptr_eq(&read.detail, &reads[0].detail));
+            assert!(read.lines.len() == 1 && Arc::ptr_eq(&read.lines[0], &reads[0].lines[0]), "{:?}", read.lines);
+        }
+        let outputs = shown("output n: ");
+        assert!(outputs.len() == 3 && outputs.iter().all(|read| Arc::ptr_eq(&read.lines[0], &outputs[0].lines[0])));
+        assert!(outputs[0].text().ends_with("\nreads: orders.code"), "{}", outputs[0].text());
+    }
+
+    /// Each name of a relationship, of a def and of the query that calls them has its use where it is
+    /// written; the copies that expanding the relationship or inlining the def adds have none.
+    #[test]
+    fn single_file_copies_that_inlining_adds_have_no_use() {
         let text = "shape Order:
     id: Int
     customer_id: Int
@@ -2753,20 +3149,43 @@ query labels:
         let uses: Vec<_> = facts
             .uses
             .iter()
-            .map(|u| ((u.location.line, u.location.column, u.location.end_column), u.detail.as_str()))
+            .filter(|found| found.location.line >= 9)
+            .map(|found| (found.location.line, found.location.column, found.detail.lines().next().unwrap_or_default()))
             .collect();
         assert_eq!(
             uses,
             [
-                ((14, 5, Some(16)), "source orders"),
-                ((2, 9, Some(12)), "builtin Int"),
-                ((3, 18, Some(21)), "builtin Int"),
-                ((5, 9, Some(12)), "builtin Int"),
-                ((6, 11, Some(15)), "builtin Text"),
-                ((10, 5, Some(9)), "builtin Text"),
-                ((18, 20, Some(29)), "field id"),
-                ((19, 21, Some(39)), "field customer_id"),
-                ((16, 25, Some(39)), "relationship order_customer"),
+                (9, 14, "relationship order_customer(order: Order, customer: Customer)"),
+                (9, 29, "row order of shape Order"),
+                (9, 36, "shape Order"),
+                (9, 43, "row customer of shape Customer"),
+                (9, 53, "shape Customer"),
+                (10, 5, "Text(x: Int) -> Text"),
+                (10, 10, "row order of shape Order"),
+                (10, 16, "field customer_id: Int"),
+                (10, 32, "row customer of shape Customer"),
+                (10, 41, "field code: Text"),
+                (11, 5, "def label(n: Int) -> Text"),
+                (11, 11, "parameter n: Int"),
+                (11, 14, "builtin Int"),
+                (11, 22, "builtin Text"),
+                (11, 35, "Text(x: Int) -> Text"),
+                (11, 40, "parameter n: Int"),
+                (13, 7, "query labels"),
+                (14, 10, "source orders"),
+                (15, 9, "row buyer of source customers"),
+                (15, 17, "source customers"),
+                (16, 16, "row buyer of source customers"),
+                (16, 25, "relationship order_customer(order: Order, customer: Customer)"),
+                (16, 40, "source orders"),
+                (16, 48, "row buyer of source customers"),
+                (18, 9, "output order_id: Int"),
+                (18, 20, "source orders"),
+                (18, 27, "field id: Int"),
+                (19, 9, "output tag: Text"),
+                (19, 15, "def label(n: Int) -> Text"),
+                (19, 21, "source orders"),
+                (19, 28, "field customer_id: Int")
             ]
         );
     }

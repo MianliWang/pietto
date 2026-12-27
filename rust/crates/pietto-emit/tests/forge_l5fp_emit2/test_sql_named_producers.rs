@@ -165,6 +165,7 @@ fn select_with(
         columns: columns.unwrap_or_else(|| ast.columns.clone()),
         definition: ast.definition.clone(),
         ctes: ctes.unwrap_or_else(|| ast.ctes.clone()),
+        written: Default::default(),
     })
 }
 
@@ -218,6 +219,8 @@ fn request_with_bytes(
         input_blockers: request.input_blockers.clone(),
         scalar_meaning: request.scalar_meaning.clone(),
         rewrite: request.rewrite.clone(),
+        early: request.early,
+        proven: Default::default(),
     })
 }
 
@@ -395,6 +398,8 @@ fn test_complete_artifact_rejects_coherent_and_local_grafts() {
             blockers: case.outcome.blockers.clone(),
             cli_errors: case.outcome.cli_errors.clone(),
             family: case.outcome.family.clone(),
+            written: Default::default(),
+            changed: Default::default(),
         };
         let bytes = serialize_project_sql_emission(&Arc::new(outcome)).expect("serialized");
         let text = std::str::from_utf8(&bytes).expect("UTF-8");

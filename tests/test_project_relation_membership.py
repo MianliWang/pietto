@@ -117,6 +117,52 @@ def test_reads_outside_where_and_ungrouped_select_are_refused(
     assert _check(tmp_path, body) == (1, diagnostics)
 
 
+_MATCHED = "any(r.key == lhs.key for r in rhs)"
+_LONGER = (
+    "an aggregate's argument: select the value under a name in one query and aggregate "
+    "that name in another that reads it with `from`"
+)
+
+
+@pytest.mark.parametrize(
+    ("test", "code", "read", "at"),
+    (
+        ("lhs.key in ids", "PIE-S2350", "IN relation reference", 0),
+        # `not any(...)` is True for a None key, and this None.
+        ("lhs.key not in ids", "PIE-S2350", "IN relation reference", 0),
+        ("not exists ids", "PIE-S2349", "EXISTS relation reference", 4),
+        ("lhs.key > scalar ids.id", "PIE-S2348", "Scalar relation read", 10),
+        # The argument is computed before the groups where it holds an `any(...)`.
+        (f"lhs.key in ids and {_MATCHED}", "PIE-S2350", "IN relation reference", 0),
+        (f"{_MATCHED} and exists ids", "PIE-S2349", "EXISTS relation reference", 39),
+        ("any(r.key in ids for r in rhs)", "PIE-S2350", "IN relation reference", 4),
+    ),
+)
+def test_a_relation_read_in_an_aggregate_names_the_text_of_two_queries(
+    tmp_path: Path, test: str, code: str, read: str, at: int
+) -> None:
+    where = (
+        " is available only in WHERE and in the SELECT of an ungrouped query, not in "
+    )
+    query = "query result:\n    from lhs\n    group by lhs.key\n    select:\n        key = lhs.key\n"
+    aggregate = f"sum(1 if {test} else 0)"
+    places = (
+        ("select", f"        n = {aggregate}\n", 15, 22),
+        ("having", f"        n = count()\n    having {aggregate} > 1\n", 16, 21),
+    )
+    # A `having` with an `any(...)` is refused as a whole.
+    for name, text, line, column in places[: 1 if "any(" in test else 2]:
+        assert _check(tmp_path / name, IDS + query + text) == (
+            1,
+            [(code, f"{read}{where}{_LONGER}.", line, column + at)],
+        )
+    longer = (
+        f"query first:\n    from lhs\n    select:\n        key = lhs.key\n        v = 1 if {test} else 0\n"
+        "query result:\n    from first\n    group by key\n    select:\n        key\n        n = sum(v)\n"
+    )
+    assert _check(tmp_path / "longer", IDS + longer) == (0, [])
+
+
 def _check(tmp_path: Path, text: str, *, schema_version: int = 2):
     tmp_path.mkdir(parents=True, exist_ok=True)
     (tmp_path / "pietto.toml").write_text(
@@ -205,8 +251,7 @@ def test_a_left_value_must_pair_with_the_read_column_like_a_literal_list(
     tmp_path: Path,
 ) -> None:
     """The read block's one known column types the test like a literal-list
-    option, wherever the read is written; a block whose columns are known only
-    after completion is paired at emission instead."""
+    option, wherever the read is written and whatever the block reads."""
     labels = 'query labels:\n    from rhs\n    select:\n        t = "x"\n'
     let = "    let picked:\n        from rhs\n        select:\n            id\n"
     union = "query u:\n    union all:\n        from ids\n        from ids\n"
@@ -235,8 +280,7 @@ def test_a_left_value_must_pair_with_the_read_column_like_a_literal_list(
         tmp_path / "set",
         union + IDS + 'query result:\n    from lhs\n    where "a" in u\n'
         "    select:\n        id\n",
-    ) == (0, [])
-    # A typed VALUES header declares its column before completion.
+    ) == (1, [("PIE-S2105", PAIR.format("in"), 16, 11)])
     assert _check(
         tmp_path / "values",
         "query result:\n    let v:\n        values(t: Text):\n"
@@ -281,9 +325,8 @@ WIDTH = "Invalid operands for operator {}: expected a relation with one output c
 def test_a_block_with_known_columns_is_read_only_with_exactly_one(
     tmp_path: Path,
 ) -> None:
-    """The width of a block whose columns are known before completion is
-    checked at the test, and a bare NULL takes the type of its one column like
-    a NULL in a literal list; a set is checked at emission instead."""
+    """The width of a block is checked at the test, and a bare NULL takes the
+    type of its one column like a NULL in a literal list."""
     where = "query result:\n    from lhs\n    where {} in {}\n    select:\n        a = lhs.id\n"
     pairs = "query pairs:\n    from rhs\n    select:\n        id\n        key\n"
     let = (
@@ -323,7 +366,10 @@ def test_a_block_with_known_columns_is_read_only_with_exactly_one(
         IDS + "query result:\n    from lhs\n    select:\n        a = lhs.id\n"
         "        f = None not in ids\n",
     ) == (0, [])
-    assert _check(tmp_path / "set", union + where.format("id", "u")) == (0, [])
+    assert _check(tmp_path / "set", union + where.format("id", "u")) == (
+        1,
+        [("PIE-S2105", WIDTH.format("in"), 12, 11)],
+    )
     values = "query v:\n    values(a: Int, b: Int | None):\n        1, 2\n"
     assert _check(tmp_path / "values", values + where.format("id", "v")) == (
         1,

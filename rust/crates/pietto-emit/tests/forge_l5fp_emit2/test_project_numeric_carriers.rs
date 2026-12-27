@@ -496,6 +496,7 @@ fn test_decimal_product_rejects_forged_integer_physical_bounds() {
         (SIGNED64.0, SIGNED64.0),
         (SIGNED64.1, SIGNED64.1),
         (1, -1),
+        (1, 2),
     ];
     for bounds in all_bounds {
         for origin in ["int", "int_literal", "int_parameter"] {
@@ -517,8 +518,9 @@ fn test_decimal_product_rejects_forged_integer_physical_bounds() {
                 &[&left, &integer],
                 &options,
             );
-            // An Int value counts 19 digits whatever its range; a literal is one value.
-            let accepted = origin != "int_literal" || bounds.0 == bounds.1;
+            // An Int value counts 19 digits whatever its range; a literal is one value, and an Int
+            // constant is any value.
+            let accepted = origin != "int_literal" || bounds.0 == bounds.1 || bounds == SIGNED64;
             if !accepted {
                 assert_eq!(
                     refused(realized),

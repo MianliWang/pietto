@@ -2,7 +2,11 @@
 //! rewriter reads (Phase88 88A S2): GROUP BY, DISTINCT and LIMIT 1 keys hold in every state,
 //! an authored unique(...) and its images are declared, and a JOIN pairs keys at the weaker.
 
-use pietto_project_core::_project::project_ir_relational_properties::ProjectIRFactProvenance as M;
+use pietto_project_core::_project::project_ir_relational_properties::{
+    CHAINED_KEYS, ProjectIRFactProvenance as M,
+};
+use pietto_project_core::_project::project_row_keys::ProjectRowUniquenessStrength::{Lax, Strict};
+use pietto_qbir::_project::project_query_block_ir_verification::_with_key_fd_signatures;
 
 use crate::forge::{Roots, roots_main};
 
@@ -112,4 +116,53 @@ fn result_keys_carry_where_they_come_from() {
     assert_eq!(keys(&roots, "matched"), [(vec![0], M::Unknown)]);
     // A violation of unique(id) can repeat g.name, even though by_name groups on it.
     assert_eq!(keys(&roots, "reverse"), [(vec![1], M::Unknown)]);
+}
+
+#[test]
+fn the_verifier_compares_key_sets_and_keeps_the_first_spelling() {
+    use pietto_qbir::_project::project_query_block_ir_verification::_frontier_key_signatures;
+
+    let first = (vec![64, 0, 64], Lax);
+    let second = (vec![1, 64], Lax);
+    assert_eq!(
+        _frontier_key_signatures(&[first.clone(), (vec![0, 64], Lax), second.clone()]),
+        [first, second]
+    );
+    // Equal vector lengths can hide a proper subset. Equal sets can differ in strength.
+    assert_eq!(
+        _frontier_key_signatures(&[(vec![64, 64], Strict), (vec![0, 64], Strict)]),
+        [(vec![64, 64], Strict)]
+    );
+    assert_eq!(
+        _frontier_key_signatures(&[(vec![64], Lax), (vec![64], Strict)]),
+        [(vec![64], Strict)]
+    );
+}
+
+/// The verifier's own law of a key's fact: past `CHAINED_KEYS` keys, LAX facts that lead from
+/// `{0}` over `{1}` to every class lead a LAX key on, which then states none. They say nothing
+/// of a None, so a STRICT key states its own.
+#[test]
+fn a_strict_key_is_not_led_on_by_lax_facts() {
+    let width = CHAINED_KEYS as i64 + 2;
+    let led = vec![
+        (vec![0], vec![1], Lax),
+        (vec![1], (2..width).collect(), Lax),
+    ];
+    for (strength, own) in [(Lax, None), (Strict, Some((1..width).collect()))] {
+        let mut keys = vec![(vec![0], strength)];
+        keys.extend((2..width).map(|class| (vec![class], Lax)));
+        let stated = _with_key_fd_signatures(led.clone(), &keys, width as usize);
+        let of_first = |fact: &&(Vec<i64>, Vec<i64>, _)| fact.0 == [0] && fact != &&led[0];
+        let found = stated.iter().find(of_first);
+        assert_eq!(found.cloned(), own.map(|own| (vec![0], own, strength)));
+    }
+}
+
+/// The same where one LAX fact over the key's own fields gives every class in one step.
+#[test]
+fn a_strict_key_is_not_covered_by_one_lax_fact() {
+    let led = vec![(vec![0], vec![1, 2], Lax)];
+    let stated = _with_key_fd_signatures(led.clone(), &[(vec![0], Strict)], 3);
+    assert_eq!(stated, [led[0].clone(), (vec![0], vec![1, 2], Strict)]);
 }

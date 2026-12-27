@@ -30,6 +30,9 @@ use pyvalue::json_read::{Hooks, loads};
 
 use super::{get, int, s};
 
+#[path = "../../../pietto-emit/tests/forge/recorded_orders.rs"]
+pub(super) mod recorded_orders;
+
 fn planned(
     record: &Value,
     root: &Path,
@@ -38,11 +41,12 @@ fn planned(
     let Some(Value::Object(files)) = get(record, "files") else {
         panic!("files")
     };
+    let mysql = s(get(record, "target").expect("target")) == "mysql";
     for (file, text) in files {
         let Key::Str(file) = file else { panic!("name") };
         let path = root.join(file.as_str().expect("UTF-8"));
         std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
-        std::fs::write(&path, s(text)).expect("file");
+        std::fs::write(&path, recorded_orders::source(&s(text), mysql)).expect("file");
     }
     let contract = s(get(record, "contract").expect("contract"));
     std::fs::write(root.join("contract.json"), &contract).expect("contract");

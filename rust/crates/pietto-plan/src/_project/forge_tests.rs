@@ -187,7 +187,7 @@ fn roots(
 #[test]
 fn test_verifier_and_inspection_never_call_construction() {
     verify_without_construction(
-        "shape Row:\n    id: Int\n    name: Text | None\nsource rows: Row = postgres.table(\"public.users\")\nquery result:\n    from rows\n    select:\n        label = name\n        id\n",
+        "shape Row:\n    id: Int\n    name: Text | None\n    id_key = unique(id)\nsource rows: Row = postgres.table(\"public.users\")\nquery result:\n    from rows\n    select:\n        label = name\n        id\n",
         false,
         &[],
         &[
@@ -201,7 +201,7 @@ fn test_verifier_and_inspection_never_call_construction() {
 #[test]
 fn test_binding_verifier_and_context_do_not_call_allocators() {
     verify_without_construction(
-        "shape Row:\n    id: Int\n    name: Text | None\nsource rows: Row = postgres.table(\"public.users\")\ntable first:\n    from rows\n    select:\n        a = name\n        b = name\n        key = id\ntable second:\n    from first\n    select:\n        renamed = b\n        id = key\nquery result:\n    from second\n    select:\n        id\n        value = renamed\n",
+        "shape Row:\n    id: Int\n    name: Text | None\n    id_key = unique(id)\nsource rows: Row = postgres.table(\"public.users\")\ntable first:\n    from rows\n    select:\n        a = name\n        b = name\n        key = id\ntable second:\n    from first\n    select:\n        renamed = b\n        id = key\nquery result:\n    from second\n    select:\n        id\n        value = renamed\n",
         false,
         &[],
         &[],

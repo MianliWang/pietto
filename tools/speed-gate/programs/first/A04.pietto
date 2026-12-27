@@ -1,0 +1,34 @@
+from "binding.pietto" import source orders, source lineitem, source customer
+from "types.pietto" import relationship LineOrder, relationship OrderCustomer
+
+query a04_lines:
+    from lineitem
+    let o = orders
+    inner join o on LineOrder(lineitem, o)
+    let c = customer
+    inner join c on OrderCustomer(o, c)
+    select:
+        c_mktsegment = c.c_mktsegment
+        year = year(o.o_orderdate)
+        rev = lineitem.l_extendedprice * (1 - lineitem.l_discount)
+
+query a04_rev:
+    from a04_lines
+    group by c_mktsegment, year
+    select c_mktsegment, year, revenue = sum(rev)
+
+query a04_next:
+    from a04_rev
+    select c_mktsegment, next_year = year + 1, revenue
+
+query a04:
+    from a04_rev
+    let p = a04_next
+    left join p on p.c_mktsegment == a04_rev.c_mktsegment and p.next_year == a04_rev.year
+    select:
+        c_mktsegment = a04_rev.c_mktsegment
+        year = a04_rev.year
+        revenue = a04_rev.revenue
+        prev_revenue = p.revenue
+        change = (a04_rev.revenue - p.revenue) / p.revenue
+    order by a04_rev.c_mktsegment, a04_rev.year

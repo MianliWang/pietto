@@ -7,7 +7,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use indexmap::IndexMap;
-use pietto_ast::ast_nodes::{Ast, LiteralValue};
+use pietto_ast::ast_nodes::{Ast, Expr, LiteralValue};
+use pietto_emit::_project::project_sql_emission_aggregation::group_key_item;
+use pietto_emit::_project::project_sql_emission_enums as enums;
 use pietto_plan::_project::project_sql_plan::{
     ProjectSQLCapture, ProjectSQLDefinition, ProjectSQLExpressionBlockUse, ProjectSQLPlan,
     ProjectSQLPlanRef, ProjectSQLSelectBlock,
@@ -17,12 +19,14 @@ use pietto_plan::_project::project_sql_plan_verification::ProjectSQLPlanVerifica
 use pietto_plan::py::ProjectIROutputFieldOccurrenceOrProjectIRJoinedRowField as JoinedField;
 use pietto_project_base::_project::project_compiled_schema::{
     Address, Description, Record, Records, Scalar, ScalarValue, SchemaError, Value,
-    declaration_values, scalar_wire, unit_position,
+    compiled_flag_keys, compiled_grouping_sets, declaration_values, scalar_wire, unit_position,
 };
 use pietto_project_core::_project::module_catalog::ProjectDeclarationOccurrence;
+use pietto_semantic::semantic::grouping_sets::{flag_places, is_flag};
 
 use super::export::{verify_any_export, verify_predicate_export};
 use super::{_hidden_unnest_port, RELATIONS, at, items, length, need, nth, raise};
+use crate::_project::project_compiled_build::cast_token;
 
 type R<T> = Result<T, SchemaError>;
 type Ref = ProjectSQLPlanRef;
@@ -64,11 +68,11 @@ fn owner_values(owner: &ProjectDeclarationOccurrence) -> Vec<Value> {
 fn joined_logical(field: &JoinedField) -> Value {
     match field {
         JoinedField::ProjectIROutputFieldOccurrence(f) => Value::Tuple(vec![
-            s(&f.evidence.resolved_type.name),
+            s(enums::recorded_field(&f.evidence.resolved_type)),
             s(f.effective_nullability.value()),
         ]),
         JoinedField::ProjectIRJoinedRowField(f) => Value::Tuple(vec![
-            s(&f.evidence.resolved_type.name),
+            s(enums::recorded_field(&f.evidence.resolved_type)),
             s(f.effective_nullability.value()),
         ]),
     }
@@ -78,7 +82,7 @@ fn field_logical(
     field: &pietto_project_core::_project::project_ir_relational_properties::ProjectIROutputFieldOccurrence,
 ) -> Value {
     Value::Tuple(vec![
-        s(&field.evidence.resolved_type.name),
+        s(enums::recorded_field(&field.evidence.resolved_type)),
         s(field.effective_nullability.value()),
     ])
 }
@@ -97,7 +101,7 @@ fn literal_matches(record: &Record, raw: &LiteralValue) -> R<Option<bool>> {
             ),
         ),
         LiteralValue::Float(f) => ("Float", ScalarValue::Float(*f)),
-        LiteralValue::Decimal(d) => ("Float", ScalarValue::Float(d.to_f64())),
+        LiteralValue::Decimal(d) => ("Decimal", ScalarValue::Decimal((**d).clone())),
         LiteralValue::Str(t) => ("Text", ScalarValue::Str(t.to_string())),
         LiteralValue::Date(d) => ("Date", ScalarValue::Str(d.isoformat())),
         LiteralValue::DateTime(t) => ("Timestamp", ScalarValue::Str(t.isoformat())),
@@ -159,13 +163,8 @@ impl<'a> Logical<'a> {
 
     /// The port records `p.get("owner") == producer`, in record order.
     fn owned_ports(&self, producer: &Value) -> R<Vec<&'a Record>> {
-        let mut found = Vec::new();
-        for record in self.records.values() {
-            if record.address.kind == "port" && record.get("owner")? == producer {
-                found.push(record);
-            }
-        }
-        Ok(found)
+        let ports = self.records.with("port", "owner", producer)?;
+        Ok(ports.into_iter().map(Arc::as_ref).collect())
     }
 
     /// py: line 8204
@@ -281,12 +280,7 @@ impl<'a> Logical<'a> {
                 let reference =
                     (capture.ports.get(index).cloned()).ok_or(SchemaError::Python("IndexError"))?;
                 let consumer = (self.references.get(&k(&capture.block))).map_or(Value::None, a);
-                let mut outer_uses = Vec::new();
-                for r in records.values() {
-                    if r.address.kind == "use" && *r.get("consumer")? == consumer {
-                        outer_uses.push(r);
-                    }
-                }
+                let outer_uses = records.with("use", "consumer", &consumer)?;
                 let position = (outer.inputs.iter()).position(|i| Arc::ptr_eq(i, &reference));
                 let ok = outer_uses.len() == 1
                     && position.is_some()
@@ -299,7 +293,8 @@ impl<'a> Logical<'a> {
                 return Ok(());
             }
             X::ProjectSQLLiteral(o) => {
-                let ok = match literal_matches(record, &ast.get(o.expression).value)? {
+                let tag = &o.value_type.resolved_type.name;
+                let ok = match literal_matches(record, &ast.get(o.expression).value.typed(tag))? {
                     None => record.address.kind == "null_literal",
                     Some(ok) => ok,
                 };
@@ -307,7 +302,8 @@ impl<'a> Logical<'a> {
                 return Ok(());
             }
             X::ProjectSQLBoundLiteral(o) => {
-                let ok = match literal_matches(record, &ast.get(o.expression).value)? {
+                let tag = &o.value_type.resolved_type.name;
+                let ok = match literal_matches(record, &ast.get(o.expression).value.typed(tag))? {
                     None => record.address.kind == "null_literal",
                     Some(ok) => ok,
                 };
@@ -380,13 +376,11 @@ impl<'a> Logical<'a> {
                     .collect(),
             ),
             X::ProjectSQLCast(o) => (
-                (
-                    "cast",
-                    format!(
-                        "int_to_{}",
-                        ast.get(ast.get(o.expression).target).name.to_lowercase()
-                    ),
-                ),
+                ("cast", {
+                    let value = (self.expressions.get(&k(&o.value)))
+                        .ok_or(SchemaError::Python("KeyError"))?;
+                    cast_token(ast, o, &value.value_type().resolved_type.name)?
+                }),
                 vec![o.value.clone()],
             ),
             X::ProjectSQLRelationExists(_) => (("exists", "exists".to_owned()), vec![]),
@@ -422,12 +416,7 @@ impl<'a> Logical<'a> {
             // The one block use of this read names the actual plan edge's consumer, producer
             // terminal and read column.
             let edge = self.block_uses.get(&k(read)).cloned();
-            let mut described = Vec::new();
-            for r in records.values() {
-                if r.address.kind == "expression_block_use" && r.get("operation")? == address {
-                    described.push(r);
-                }
-            }
+            let described = records.with("expression_block_use", "operation", address)?;
             let ok = match &edge {
                 Some(edge) if !self.read_edges.contains(&k(read)) && described.len() == 1 => {
                     let mut consumers: Vec<&Value> = Vec::new();
@@ -454,12 +443,9 @@ impl<'a> Logical<'a> {
             // A capturing let's records name the reading body's ports of each captured input,
             // in line order.
             let block = a(&described[0].address);
-            let mut actual = Vec::new();
-            for r in records.values() {
-                if r.address.kind == "capture_use" && *r.get("read")? == block {
-                    actual.push(r.values.clone());
-                }
-            }
+            let actual: Vec<_> = (records.with("capture_use", "read", &block)?.iter())
+                .map(|r| r.values.clone())
+                .collect();
             let mut expected = Vec::new();
             for capture in
                 (self.plan.captures.iter()).filter(|c| Arc::ptr_eq(&c.read, original_ref))
@@ -516,12 +502,7 @@ impl<'a> Logical<'a> {
 
     /// py: line 8478
     fn uses(&self, record: &Record, producers: &[Value]) -> R<Vec<Value>> {
-        let mut actual = Vec::new();
-        for r in self.records.values() {
-            if r.address.kind == "use" && *r.get("consumer")? == a(&record.address) {
-                actual.push(r);
-            }
-        }
+        let actual = (self.records).with("use", "consumer", &a(&record.address))?;
         need(actual.len() == producers.len(), "RETAINED_USES")?;
         for (i, (r#use, producer)) in actual.iter().zip(producers).enumerate() {
             let expected: Vec<Value> = (self.owned_ports(producer)?.iter())
@@ -599,12 +580,8 @@ impl<'a> Logical<'a> {
                     }
                 }
             }
-            let mut actual_keys = Vec::new();
-            for r in self.records.values() {
-                if r.address.kind == "source_unique" && *r.get("source")? == a(&record.address) {
-                    actual_keys.push(r);
-                }
-            }
+            let actual_keys =
+                (self.records).with("source_unique", "source", &a(&record.address))?;
             need(
                 actual_keys.len() == original_keys.len(),
                 "RETAINED_KEY_INVENTORY",
@@ -656,9 +633,8 @@ impl<'a> Logical<'a> {
             need(unnests.len() == 1, "RETAINED_UNNEST")?;
             let original = unnests[0];
             let mut matches = Vec::new();
-            for r in self.records.values() {
-                if r.address.kind == "unnest"
-                    && nth(r.get("layout")?, 2)? == a(self.reference(&original.join)?)
+            for r in self.records.of("unnest") {
+                if nth(r.get("layout")?, 2)? == a(self.reference(&original.join)?)
                     && *r.get("position")? == Value::Int(original.r#ref.position)
                 {
                     matches.push(r);
@@ -894,7 +870,8 @@ impl<'a> Logical<'a> {
                     .find(|g| in_block(&g.block))
                     .ok_or(SchemaError::Python("StopIteration"))?;
                 let ok = record.address.kind == "aggregate"
-                    && *record.get("mode")? == s(original.mode.value());
+                    && *record.get("mode")? == s(original.mode.value())
+                    && original.sets == compiled_grouping_sets(self.records, &record.address)?;
                 need(ok, "RETAINED_AGGREGATE")?;
                 let keys: Vec<_> = (plan.group_keys.iter())
                     .filter(|g| Arc::ptr_eq(&g.aggregation, &original.r#ref))
@@ -909,11 +886,19 @@ impl<'a> Logical<'a> {
                 for (group, address) in keys.iter().zip(&record_keys) {
                     self.read(address, Some(&group.input), &input_uses)?;
                 }
+                let places: Vec<_> = (keys.iter().map(|key| group_key_item(&key.source))).collect();
                 let values = items(record.get("values")?)?.into_owned();
                 for (item, address) in aggregates.iter().zip(&values) {
                     let value = at(self.records, address)?;
                     let function = function_name(ast, &item.source).map_or(Value::None, |f| s(&f));
+                    let call = aggregate_call(ast, &item.source);
+                    let flags = if is_flag(ast, Expr::CallExpr(call)) {
+                        flag_places(ast, &places, call)
+                    } else {
+                        Some(Vec::new())
+                    };
                     let ok = value.address.kind == "aggregate_value"
+                        && flags == Some(compiled_flag_keys(self.records, &value.address)?)
                         && *value.get("function")? == function
                         && length(value.get("arguments")?)? == item.arguments.len()
                         && length(value.get("order_by")?)? == item.order_by.len();
@@ -931,9 +916,11 @@ impl<'a> Logical<'a> {
                         let call = aggregate_call(ast, &item.source);
                         let authored = (ast.get(call).aggregate_order_by.get(position))
                             .ok_or(SchemaError::Python("IndexError"))?;
-                        let direction = ast.get(*authored).direction.clone();
+                        let authored = ast.get(*authored);
+                        let direction = authored.direction.as_deref().unwrap_or("asc");
                         need(
-                            *order.get("direction")? == s(direction.as_deref().unwrap_or("asc")),
+                            *order.get("direction")? == s(direction)
+                                && *order.get("nulls")? == s(authored.null_order().value()),
                             "RETAINED_AGGREGATE_ORDER",
                         )?;
                         self.expression(order.get("value")?, reference, &input_uses)?;
@@ -1070,7 +1057,8 @@ impl<'a> Logical<'a> {
                 .and_then(|p| policy.orders.get(p))
                 .ok_or(SchemaError::Python("IndexError"))?;
             need(
-                *direction == s(&expected.effective_direction) && *nulls == Value::None,
+                *direction == s(&expected.effective_direction)
+                    && *nulls == s(ast.get(expected.order_item).null_order().value()),
                 "RETAINED_WINDOW_ORDER",
             )?;
         }
@@ -1193,7 +1181,6 @@ impl<'a> Logical<'a> {
         >],
         previous: &Value,
     ) -> R<Value> {
-        use pietto_emit::_project::project_sql_emission_results::_same_order_expression;
         let plan = self.plan;
         let ast = self.ast;
         let record = self.unit(&boundaries[0].r#ref)?;
@@ -1240,34 +1227,19 @@ impl<'a> Logical<'a> {
             "RETAINED_ORDER_INVENTORY",
         )?;
         for (pair, item) in ordering.iter().zip(&order_items) {
-            use pietto_emit::_project::project_sql_emission_results::{
-                bound_int_key, compiled_order_key,
-            };
-            let operation = compiled_order_key(pair)?;
-            let [address, direction, ..] = &*items(pair)? else {
+            let [address, direction, nulls] = &*items(pair)? else {
                 return raise("ValueError");
             };
+            need(
+                *nulls == s(ast.get(item.source.item).null_order().value()),
+                "RETAINED_ORDER",
+            )?;
             let ordered = (plan.order_expressions.iter())
                 .find(|e| Arc::ptr_eq(&e.r#ref, &item.expression))
                 .cloned()
                 .ok_or(SchemaError::Python("StopIteration"))?;
-            let order = (plan.orders.iter())
-                .find(|o| Arc::ptr_eq(&o.r#ref, &item.ordering))
-                .cloned()
-                .ok_or(SchemaError::Python("StopIteration"))?;
             let authored = s(item.source.direction.value());
-            if let Some(operation) = operation {
-                let Some((expected, usage)) = bound_int_key(ast, plan, item) else {
-                    return super::fail("COMPILED_RETAINED_ORDER");
-                };
-                need(
-                    expected == operation
-                        && *direction == authored
-                        && Arc::ptr_eq(&usage.scope, &order.boundary),
-                    "RETAINED_ORDER",
-                )?;
-                self.read(address, Some(&usage.ports[0]), &input_uses)?;
-            } else if let Some(input) = &ordered.r#use {
+            if let Some(input) = &ordered.r#use {
                 let original_use = (plan.order_uses.iter())
                     .find(|u| Arc::ptr_eq(&u.r#ref, input))
                     .cloned()
@@ -1280,40 +1252,8 @@ impl<'a> Logical<'a> {
                 )?;
                 self.read(address, Some(&original_use.ports[0]), &input_uses)?;
             } else {
-                let mut matches = Vec::new();
-                for projection in &plan.projections {
-                    let value = (self.expressions.get(&k(&projection.expression)))
-                        .ok_or(SchemaError::Python("KeyError"))?;
-                    match _same_order_expression(ast, value.expression(), ordered.expression) {
-                        Ok(false) => (),
-                        Ok(true) => matches.push(projection.clone()),
-                        Err(_) => need(false, "RETAINED_ORDER")?,
-                    }
-                }
-                let boundary: Vec<_> = (plan.result_boundaries.iter())
-                    .filter(|b| Arc::ptr_eq(&b.r#ref, &order.boundary))
-                    .collect();
-                let result_ports: HashMap<usize, _> = (plan.result_ports.iter())
-                    .map(|p| (k(&p.r#ref), p.clone()))
-                    .collect();
-                let terminal_source = |mut reference: Arc<Ref>| {
-                    while let Some(port) = result_ports.get(&k(&reference)) {
-                        reference = port.source.clone();
-                    }
-                    reference
-                };
-                let inputs: Vec<_> = match (boundary.as_slice(), matches.as_slice()) {
-                    ([boundary], [projection]) => (boundary.inputs.iter())
-                        .filter(|v| Arc::ptr_eq(&terminal_source((*v).clone()), &projection.r#ref))
-                        .cloned()
-                        .collect(),
-                    _ => Vec::new(),
-                };
-                need(
-                    !ordered.operands.is_empty() && inputs.len() == 1 && *direction == authored,
-                    "RETAINED_ORDER",
-                )?;
-                self.read(address, Some(&inputs[0]), &input_uses)?;
+                need(item.projected() && *direction == authored, "RETAINED_ORDER")?;
+                self.read(address, Some(&item.value), &input_uses)?;
             }
         }
         strict(ordering.len(), order_items.len())?;
@@ -1389,10 +1329,7 @@ pub fn verify_logical_export(
         _ => return super::fail("COMPILED_RETAINED_PLAN"),
     };
     let all: Vec<&Record> = description.records().collect();
-    let records: Records = all
-        .iter()
-        .map(|r| (r.address.clone(), (*r).clone()))
-        .collect();
+    let records = description.by_address();
     need(records.len() == all.len(), "RETAINED_RECORD_INVENTORY")?;
     let expected_refs: Vec<Arc<Ref>> = (plan.sources.iter().map(|v| v.r#ref.clone()))
         .chain(plan.joins.iter().map(|v| v.r#ref.clone()))
@@ -1403,7 +1340,7 @@ pub fn verify_logical_export(
     let expected_keys: HashSet<usize> = expected_refs.iter().map(k).collect();
     let actual_keys: HashSet<usize> = references.keys().copied().collect();
     need(expected_keys == actual_keys, "RETAINED_PLAN_INVENTORY")?;
-    let units: HashSet<&Address> = (records.keys())
+    let units: HashSet<&Address> = (records.keys().map(Arc::as_ref))
         .filter(|a| RELATIONS.contains(&a.kind.as_str()))
         .collect();
     let result_owners: HashSet<usize> = (plan.result_boundaries.iter())
@@ -1459,9 +1396,10 @@ pub fn verify_logical_export(
     };
     let sites: Vec<&Record> = records
         .values()
+        .map(Arc::as_ref)
         .filter(|r| r.address.kind == "site")
         .collect();
-    let literal_records: Vec<&Record> = (records.values())
+    let literal_records: Vec<&Record> = (records.values().map(Arc::as_ref))
         .filter(|r| matches!(r.address.kind.as_str(), "literal" | "null_literal"))
         .collect();
     need(
@@ -1511,7 +1449,7 @@ pub fn verify_logical_export(
                         .as_ref()
                         .map_or(Value::None, |r| s(r.value()));
             need(ok, "RETAINED_LITERAL_ANCESTRY")?;
-            let ok = match literal_matches(literal, &ast.get(position.literal).value)? {
+            let ok = match literal_matches(literal, &position.value(ast))? {
                 None => literal.address.kind == "null_literal",
                 Some(ok) => ok,
             };

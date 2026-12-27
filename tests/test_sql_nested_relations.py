@@ -47,20 +47,20 @@ pytestmark = pytest.mark.ci_workload("general-runtime")
 
 # Each shape's Collect reads, where `collect` is written, in source order.
 READS = {
-    "closed": [("main.pietto", 20, 18)],
-    "top_k": [("main.pietto", 24, 25)],
-    "joined_capture": [("main.pietto", 25, 26)],
-    "joined_parent": [("main.pietto", 21, 18)],
-    "parallel": [("main.pietto", 23, 14), ("main.pietto", 24, 14)],
-    "ordered_parent": [("main.pietto", 19, 18)],
-    "windowed": [("main.pietto", 22, 18)],
-    "staged_capture": [("main.pietto", 24, 25)],
-    "distinct_producer": [("main.pietto", 20, 18)],
-    "qualify_producer": [("main.pietto", 23, 18)],
-    "reader": [("main.pietto", 19, 18)],
-    "exists_reader": [("main.pietto", 19, 18)],
-    "scalar_reader": [("main.pietto", 19, 18)],
-    "imported": [("parent.pietto", 19, 18)],
+    "closed": [("main.pietto", 22, 18)],
+    "top_k": [("main.pietto", 26, 25)],
+    "joined_capture": [("main.pietto", 27, 26)],
+    "joined_parent": [("main.pietto", 23, 18)],
+    "parallel": [("main.pietto", 25, 14), ("main.pietto", 26, 14)],
+    "ordered_parent": [("main.pietto", 21, 18)],
+    "windowed": [("main.pietto", 24, 18)],
+    "staged_capture": [("main.pietto", 26, 25)],
+    "distinct_producer": [("main.pietto", 22, 18)],
+    "qualify_producer": [("main.pietto", 25, 18)],
+    "reader": [("main.pietto", 21, 18)],
+    "exists_reader": [("main.pietto", 21, 18)],
+    "scalar_reader": [("main.pietto", 21, 18)],
+    "imported": [("parent.pietto", 21, 18)],
 }
 SENTINELS = ("nested_relation", "<nested relation>")
 
@@ -268,11 +268,11 @@ def test_outer_join_public_collection_keeps_container_nullability(tmp_path, caps
 # field). A NULL count is a missing container; `sum` and `any` read the arrays'
 # element rows in one scalar subquery each.
 LISTED_SQL_SELECT = (
-    'WITH "p0" ("c0", "c1", "c2") AS (SELECT "s0"."id" AS "c0", "s0"."total" AS '
-    '"c1", "s0"."id" AS "c2" FROM "public"."orders" AS "s0"), "p1" ("c0", "c1", '
-    '"c2") AS (SELECT "t0"."c0" AS "c0", "t0"."c1" AS "c1", ROW_NUMBER() OVER '
+    'WITH "p0" AS (SELECT "s0"."id" AS "c0", "s0"."total" AS '
+    '"c1", "s0"."id" AS "c2" FROM "public"."orders" AS "s0"), "p1" AS '
+    '(SELECT "t0"."c0" AS "c0", "t0"."c1" AS "c1", ROW_NUMBER() OVER '
     '(ORDER BY "t0"."c2" ASC) AS "c2" FROM "p0" AS "t0" ORDER BY "t0"."c2" ASC), '
-    '"p2" ("c0", "c1", "c1_0", "c1_1") AS (SELECT "s1"."id" AS "c0", "g0"."n" AS '
+    '"p2" AS (SELECT "s1"."id" AS "c0", "g0"."n" AS '
     '"c1", "g0"."a0" AS "c1_0", "g0"."a1" AS "c1_1" FROM "public"."rows" AS "s1" '
     'LEFT JOIN LATERAL (SELECT COUNT(*) AS "n", ARRAY_AGG("e0"."c0" ORDER BY '
     '"e0"."c2") AS "a0", ARRAY_AGG("e0"."c1" ORDER BY "e0"."c2") AS "a1" FROM "p1" '
@@ -295,19 +295,19 @@ LISTED_SQL_SELECT = (
     '"p2" AS "s2"'
 )
 LISTED_SQL_KEPT = (
-    'WITH "p0" ("c0", "c1", "c2") AS (SELECT "s0"."id" AS "c0", "s0"."total" AS '
-    '"c1", "s0"."id" AS "c2" FROM "public"."orders" AS "s0"), "p1" ("c0", "c1", '
-    '"c2") AS (SELECT "t0"."c0" AS "c0", "t0"."c1" AS "c1", ROW_NUMBER() OVER '
+    'WITH "p0" AS (SELECT "s0"."id" AS "c0", "s0"."total" AS '
+    '"c1", "s0"."id" AS "c2" FROM "public"."orders" AS "s0"), "p1" AS '
+    '(SELECT "t0"."c0" AS "c0", "t0"."c1" AS "c1", ROW_NUMBER() OVER '
     '(ORDER BY "t0"."c2" ASC) AS "c2" FROM "p0" AS "t0" ORDER BY "t0"."c2" ASC), '
-    '"p2" ("c0", "c1", "c1_0", "c1_1") AS (SELECT "s1"."id" AS "c0", "g0"."n" AS '
+    '"p2" AS (SELECT "s1"."id" AS "c0", "g0"."n" AS '
     '"c1", "g0"."a0" AS "c1_0", "g0"."a1" AS "c1_1" FROM "public"."rows" AS "s1" '
     'LEFT JOIN LATERAL (SELECT COUNT(*) AS "n", ARRAY_AGG("e0"."c0" ORDER BY '
     '"e0"."c2") AS "a0", ARRAY_AGG("e0"."c1" ORDER BY "e0"."c2") AS "a1" FROM "p1" '
-    'AS "e0") AS "g0" ON TRUE), "p3" ("c0", "c1", "c2", "c3", "c3_0", "c3_1") AS '
-    '(SELECT "m0"."id" AS "c0", "m0"."other" AS "c1", "m1"."c0" AS "c2", "m1"."c1" '
+    'AS "e0") AS "g0" ON TRUE), "p3" AS '
+    '(SELECT "m0"."id" AS "c0", "m1"."c1" '
     'AS "c3", "m1"."c1_0" AS "c3_0", "m1"."c1_1" AS "c3_1" FROM "public"."rows" AS '
-    '"m0" LEFT JOIN "p2" AS "m1" ON ("m0"."id" = "m1"."c0")), "p4" ("c0", "c1", '
-    '"c1_0", "c1_1") AS (SELECT "t0"."c0" AS "c0", "t0"."c3" AS "c1", "t0"."c3_0" '
+    '"m0" LEFT JOIN "p2" AS "m1" ON ("m0"."id" = "m1"."c0")), "p4" AS '
+    '(SELECT "t0"."c0" AS "c0", "t0"."c3" AS "c1", "t0"."c3_0" '
     'AS "c1_0", "t0"."c3_1" AS "c1_1" FROM "p3" AS "t0") SELECT "s4"."c0" AS "id", '
     '"s4"."c1" AS "n", CASE WHEN "s4"."c1" IS NULL THEN NULL ELSE COALESCE((SELECT '
     'CAST(SUM(CAST("l"."c1" AS pg_catalog.int8)) AS pg_catalog.int8) FROM ROWS '
@@ -319,23 +319,22 @@ LISTED_SQL_KEPT = (
     'FROM "p4" AS "s4"'
 )
 LISTED_SQL_WHERE = (
-    'WITH "p0" ("c0", "c1", "c2") AS (SELECT "s0"."id" AS "c0", "s0"."total" AS '
-    '"c1", "s0"."id" AS "c2" FROM "public"."orders" AS "s0"), "p1" ("c0", "c1", '
-    '"c2") AS (SELECT "t0"."c0" AS "c0", "t0"."c1" AS "c1", ROW_NUMBER() OVER '
+    'WITH "p0" AS (SELECT "s0"."id" AS "c0", "s0"."total" AS '
+    '"c1", "s0"."id" AS "c2" FROM "public"."orders" AS "s0"), "p1" AS '
+    '(SELECT "t0"."c0" AS "c0", "t0"."c1" AS "c1", ROW_NUMBER() OVER '
     '(ORDER BY "t0"."c2" ASC) AS "c2" FROM "p0" AS "t0" ORDER BY "t0"."c2" ASC), '
-    '"p2" ("c0", "c1", "c1_0", "c1_1") AS (SELECT "s1"."id" AS "c0", "g0"."n" AS '
+    '"p2" AS (SELECT "s1"."id" AS "c0", "g0"."n" AS '
     '"c1", "g0"."a0" AS "c1_0", "g0"."a1" AS "c1_1" FROM "public"."rows" AS "s1" '
     'LEFT JOIN LATERAL (SELECT COUNT(*) AS "n", ARRAY_AGG("e0"."c0" ORDER BY '
     '"e0"."c2") AS "a0", ARRAY_AGG("e0"."c1" ORDER BY "e0"."c2") AS "a1" FROM "p1" '
-    'AS "e0") AS "g0" ON TRUE), "p3" ("c0", "c1", "c1_0", "c1_1", "c2") AS (SELECT '
+    'AS "e0") AS "g0" ON TRUE), "p3" AS (SELECT '
     '"s2"."c0" AS "c0", "s2"."c1" AS "c1", "s2"."c1_0" AS "c1_0", "s2"."c1_1" AS '
     '"c1_1", CASE WHEN "s2"."c1" IS NULL THEN NULL ELSE COALESCE((SELECT '
     "CAST(SUM(CAST(CAST(1 AS pg_catalog.int8) AS pg_catalog.int8)) AS "
     'pg_catalog.int8) FROM ROWS FROM (pg_catalog.unnest("s2"."c1_0"), '
     'pg_catalog.unnest("s2"."c1_1")) AS "l" ("c0", "c1") WHERE ("l"."c1" > CAST(3 '
-    'AS pg_catalog.int8))), 0) END AS "c2" FROM "p2" AS "s2"), "p4" ("c0", "c1", '
-    '"c1_0", "c1_1", "c2") AS (SELECT "t3"."c0" AS "c0", "t3"."c1" AS "c1", '
-    '"t3"."c1_0" AS "c1_0", "t3"."c1_1" AS "c1_1", "t3"."c2" AS "c2" FROM "p3" AS '
+    'AS pg_catalog.int8))), 0) END AS "c2" FROM "p2" AS "s2"), "p4" AS '
+    '(SELECT "t3"."c0" AS "c0", "t3"."c2" AS "c2" FROM "p3" AS '
     '"t3" WHERE (CASE WHEN "t3"."c1" IS NULL THEN NULL ELSE EXISTS (SELECT 1 FROM '
     'ROWS FROM (pg_catalog.unnest("t3"."c1_0"), pg_catalog.unnest("t3"."c1_1")) AS '
     '"l" ("c0", "c1") WHERE ("l"."c1" > CAST(10 AS pg_catalog.int8))) END AND '
@@ -405,7 +404,7 @@ def test_mysql_refuses_the_collect_that_a_list_operation_reads(tmp_path, capsys)
             (item["location"]["line"], item["location"]["column"]),
         )
         for item in document["blockers"]
-    ] == [("PIE-B1003", "collect_not_admitted", (21, 18))]
+    ] == [("PIE-B1003", "collect_not_admitted", (23, 18))]
     with pytest.raises(execution.CompileRejected) as error:
         execution.compile_query(
             root,
@@ -467,7 +466,7 @@ def test_a_table_function_refusal_precedes_the_collect_refusal(
     ]
 
 
-_COLLECT = ("collect_not_admitted", "collect", "main.pietto", 21, 18)
+_COLLECT = ("collect_not_admitted", "collect", "main.pietto", 23, 18)
 # Each Unnest shape's refusals, in source order: the parent's Collect read,
 # then each Unnest let.
 REFUSALS = {
@@ -477,37 +476,37 @@ REFUSALS = {
             ("unnest_not_admitted", "unnest", "main.pietto", line, 5),
         ]
         for shape, line in (
-            ("unnest_cross", 24),
-            ("unnest_inner", 24),
-            ("unnest_left", 24),
-            ("unnest_left_where", 24),
-            ("unnest_left_on_parent", 24),
-            ("unnest_left_on_match", 24),
-            ("unnest_ordered", 24),
-            ("unnest_alias", 25),
-            ("unnest_left_joined_parent", 26),
-            ("unnest_join_binding", 26),
-            ("unnest_cross_joined_parent", 26),
-            ("unnest_beside_series", 25),
-            ("unnest_captured_exists", 30),
+            ("unnest_cross", 26),
+            ("unnest_inner", 26),
+            ("unnest_left", 26),
+            ("unnest_left_where", 26),
+            ("unnest_left_on_parent", 26),
+            ("unnest_left_on_match", 26),
+            ("unnest_ordered", 26),
+            ("unnest_alias", 27),
+            ("unnest_left_joined_parent", 28),
+            ("unnest_join_binding", 28),
+            ("unnest_cross_joined_parent", 28),
+            ("unnest_beside_series", 27),
+            ("unnest_captured_exists", 32),
         )
     },
     "unnest_two_bodies": [
         _COLLECT,
-        ("unnest_not_admitted", "unnest", "main.pietto", 24, 5),
-        ("unnest_not_admitted", "unnest", "main.pietto", 30, 5),
+        ("unnest_not_admitted", "unnest", "main.pietto", 26, 5),
+        ("unnest_not_admitted", "unnest", "main.pietto", 32, 5),
     ],
     "unnest_imported": [
         ("unnest_not_admitted", "unnest", "main.pietto", 6, 5),
-        ("collect_not_admitted", "collect", "parent.pietto", 21, 18),
+        ("collect_not_admitted", "collect", "parent.pietto", 23, 18),
     ],
     "unnest_language": [
-        ("collect_not_admitted", "collect", "main.pietto", 20, 25),
-        ("unnest_not_admitted", "unnest", "main.pietto", 23, 5),
+        ("collect_not_admitted", "collect", "main.pietto", 22, 25),
+        ("unnest_not_admitted", "unnest", "main.pietto", 25, 5),
     ],
     "unnest_inner_nullable": [
-        ("collect_not_admitted", "collect", "main.pietto", 19, 18),
-        ("unnest_not_admitted", "unnest", "main.pietto", 22, 5),
+        ("collect_not_admitted", "collect", "main.pietto", 21, 18),
+        ("unnest_not_admitted", "unnest", "main.pietto", 24, 5),
     ],
 }
 
@@ -534,13 +533,17 @@ def test_a_checked_unnest_program_is_blocked_at_each_let(
     monkeypatch.chdir(root)
     assert cli_main(["check", "--project", ".", "--format", "json"]) == 0
     checked = json.loads(capsys.readouterr().out)
-    assert checked["ok"] is True and checked["diagnostics"] == []
+    # A WHERE that asks for a match of the left join is a warning.
+    warned = ["PIE-S2383"] if shape == "unnest_left_where" else []
+    assert checked["ok"] is True
+    assert [item["code"] for item in checked["diagnostics"]] == warned
 
     code, out, _ = _emit(root, dialect, capsys, "--format", "json")
     document = json.loads(out)
     assert code == 1
     assert (document["status"], document["artifact"]) == ("BLOCKED", None)
-    assert document["cli_errors"] == [] and document["diagnostics"] == []
+    assert document["cli_errors"] == []
+    assert [item["code"] for item in document["diagnostics"]] == warned
     expected = [
         item
         for item in REFUSALS[shape]
@@ -614,7 +617,13 @@ def test_compile_query_refuses_an_unnest_program_with_the_command_document(
 
 
 @pytest.mark.parametrize(
-    "shape", (*POSTGRES_UNNEST_ADMITTED, "parent_order_limit", "reader_first")
+    "shape",
+    (
+        *POSTGRES_UNNEST_ADMITTED,
+        "parent_order_limit",
+        "reader_first",
+        "table_unnests",
+    ),
 )
 def test_a_direct_unnest_cli_and_public_compile_share_the_verified_artifact(
     tmp_path, capsys, shape
@@ -627,6 +636,13 @@ def test_a_direct_unnest_cli_and_public_compile_share_the_verified_artifact(
         head, rest = path.read_text().split("query parent:\n")
         parent, reader = rest.split("query result:\n")
         path.write_text(f"{head}query result:\n{reader}\nquery parent:\n{parent}")
+    if shape == "table_unnests":
+        # A named table expands the field, and the selected query reads that table.
+        path = root / "main.pietto"
+        text = path.read_text().replace("query result:\n", "table expanded:\n")
+        path.write_text(
+            text + "query result:\n    from expanded\n    select:\n        id\n"
+        )
     if shape == "parent_order_limit":
         path = root / "main.pietto"
         path.write_text(
@@ -747,8 +763,63 @@ def test_every_unnest_that_emits_compiles(tmp_path, capsys, body, array):
     assert query.emission == out.encode()
 
 
-# A Timestamp JOIN port beside a CROSS JOIN fails the scalar meaning admission;
-# the nested refusals still come first, each at its own read or let.
+_PLACE = "row_number() window(partition by id order by id)"
+
+
+@pytest.mark.parametrize(
+    "body",
+    (
+        f"    select:\n        id\n        place = {_PLACE}\n",
+        "    let more = id + 1\n    where id > 0\n    select:\n        more\n"
+        "        total = 1 + sum(id) window(partition by id)\n",
+        f"    select id\n    qualify {_PLACE} <= 1\n    order by id\n    limit 2\n",
+        "    left join orders on orders.id == parent.id\n    select:\n        id = parent.id\n"
+        f"        place = {_PLACE.replace('id', 'parent.id', 2).replace('by id', 'by orders.id')}\n",
+        "    group by nested\n    select nested, n = count()\n    having n > 1\n",
+    ),
+    ids=("window", "let", "qualify", "join", "having"),
+)
+def test_a_list_that_a_query_leaves_unread_compiles_beside_a_window(
+    tmp_path, capsys, body
+):
+    """A stage hands on each column of its input: compile_query refused the list there."""
+    root = project(
+        tmp_path / "project",
+        {
+            "main.pietto": HEAD.format(target="postgres")
+            + UNNEST_PARENT
+            + "query result:\n    from parent\n"
+            + body
+        },
+    )
+    contract = json.loads(emission_contract("postgres"))
+    contract["environment"].append(
+        {"key": "identifier_case", "scope": "statement", "value": "quoted_exact"}
+    )
+    (root / "contract.json").write_text(json.dumps(contract), encoding="utf-8")
+    code, out, _ = _emit(root, "postgres", capsys, "--format", "json")
+    assert code == 0, out
+    query = execution.compile_query(
+        root,
+        module="main.pietto",
+        kind="query",
+        name="result",
+        dialect="postgres",
+        emission_contract="contract.json",
+    )
+    assert query.emission == out.encode()
+    bundle = execution.export_bundle(query)
+    loaded = execution.load_bundle(
+        bundle.payload,
+        expected_pin=bundle.pin,
+        accepted_producer=bundle.producer,
+        accepted_compatibility=bundle.compatibility,
+    )
+    assert loaded.slots == query.slots == ()
+
+
+# A CROSS JOIN carries a Timestamp column beside the nested reads that PostgreSQL takes;
+# MySQL refuses each of those at its own read or let.
 TIMESTAMP_CROSS = {
     "unnest": (
         UNNEST_PARENT.replace(
@@ -758,8 +829,8 @@ TIMESTAMP_CROSS = {
         + "    cross join o\n    select:\n        id = parent.id\n"
         + "        total = o.total\n",
         [
-            ("collect_not_admitted", "collect", 22, 18),
-            ("unnest_not_admitted", "unnest", 25, 5),
+            ("collect_not_admitted", "collect", 24, 18),
+            ("unnest_not_admitted", "unnest", 27, 5),
         ],
     ),
     "collect": (
@@ -767,17 +838,14 @@ TIMESTAMP_CROSS = {
         + "        order by id\n    from rows\n    cross join orders\n    select:\n"
         + "        id = rows.id\n        at = orders.created_at\n"
         + "        nested = collect children\n",
-        [("collect_not_admitted", "collect", 21, 18)],
+        [("collect_not_admitted", "collect", 23, 18)],
     ),
 }
-# On PostgreSQL the selected query's Collect read is admitted, so the flat
-# scalar-meaning refusal of the Timestamp JOIN port is the statement's one.
-TIMESTAMP_FLAT = ("PIE-B1003", "field_meaning_not_admitted")
 
 
 @pytest.mark.parametrize("dialect", ("postgres", "mysql"))
 @pytest.mark.parametrize("shape", TIMESTAMP_CROSS)
-def test_a_timestamp_beside_a_cross_join_keeps_the_nested_refusals(
+def test_a_timestamp_beside_a_cross_join_and_a_nested_read(
     tmp_path, capsys, shape, dialect
 ):
     target = "postgres" if dialect == "postgres" else "mysql"
@@ -810,28 +878,11 @@ def test_a_timestamp_beside_a_cross_join_keeps_the_nested_refusals(
 
     code, out, _ = _emit(root, dialect, capsys, "--format", "json")
     document = json.loads(out)
-    if (shape, dialect) == ("unnest", "postgres"):
+    if dialect == "postgres":
         assert code == 0 and document["status"] == "VERIFIED"
         assert emission_public.decode_public(out.encode()) == document
         return
     assert code == 1 and document["status"] == "BLOCKED"
-    if (shape, dialect) == ("collect", "postgres"):
-        assert [
-            (item["code"], item["subject"]["detail"], item["location"])
-            for item in document["blockers"]
-        ] == [
-            (
-                *TIMESTAMP_FLAT,
-                {
-                    "column": 5,
-                    "end_column": 22,
-                    "end_line": 17,
-                    "line": 17,
-                    "path": "main.pietto",
-                },
-            )
-        ]
-        return
     assert [
         (
             item["code"],
@@ -1056,6 +1107,92 @@ BIND_SAFE = """query result:
         recent_orders = collect recent
         z = 4
 """
+# A relation over JOINs, whose captured fields its inputs have: `other` may be None in `rows`,
+# not in the rows that the INNER JOIN keeps, and `last` is None where the LEFT JOIN has no row.
+OVER_JOINS = """table paired:
+    from rows
+    let up = rows
+    inner join up on rows.other == up.id
+    left join orders on orders.id == up.other
+    select id = rows.id, rows.other, last = orders.id
+table kept:
+    from paired
+    select id, other, last
+query result:
+    let lines:
+        capture kept
+        from orders
+        where orders.customer_id == {test}
+        select id, total
+        order by id
+    from kept
+    select id, lines = collect lines
+"""
+
+
+@pytest.mark.parametrize("field", ("id", "other", "last"))
+def test_a_let_collects_beside_each_row_of_a_relation_over_joins(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], field: str
+) -> None:
+    body = OVER_JOINS.format(test=f"kept.{field}")
+    root = _listed_root(tmp_path / field, body, "postgres")
+    code, out, _ = _emit(root, "postgres", capsys, "--format", "json")
+    emitted = json.loads(out)
+    assert (code, emitted["status"]) == (0, "VERIFIED"), emitted
+    assert emission_public.decode_public(out.encode()) == emitted
+    column = {"id": "c0", "other": "c1", "last": "c2"}[field]
+    sql = emitted["sql"]
+    assert re.search(rf'WHERE \("s\d+"\."customer_id" = "s\d+"\."{column}"\)', sql), sql
+
+
+# The rows of a JOIN: a field of either input, a computed value and a field that the LEFT JOIN
+# may leave out, for each row of a relation that computes the captured key.
+JOINED_ROWS = """query named:
+    from orders
+    left join rows on rows.id == orders.customer_id
+    select:
+        id = orders.id
+        customer_id = orders.customer_id
+        name = rows.id
+        twice = orders.total * 2
+query keyed:
+    from rows
+    let up = rows
+    inner join up on rows.other == up.id
+    select id = rows.id, k = up.id + 1
+query result:
+    let lines:
+        capture keyed
+        from named
+        where named.customer_id == keyed.k
+        select id, name, twice
+        order by id
+    from keyed
+    select id, lines = collect lines
+"""
+
+
+def test_a_let_collects_the_rows_of_a_join(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = _listed_root(tmp_path / "pg", JOINED_ROWS, "postgres")
+    code, out, _ = _emit(root, "postgres", capsys, "--format", "json")
+    emitted = json.loads(out)
+    assert (code, emitted["status"]) == (0, "VERIFIED"), emitted
+    assert emission_public.decode_public(out.encode()) == emitted
+    sql = emitted["sql"]
+    # The JOIN stands in a CTE of its own; the let reads its columns beside each row.
+    assert re.search(r'^WITH "p0" AS \(SELECT .* LEFT JOIN ', sql), sql
+    assert sql.count("ARRAY_AGG(") == 3, sql
+    assert re.search(r'WHERE \("s\d+"\."c1" = "s\d+"\."c1"\)', sql), sql
+    root = _listed_root(tmp_path / "my", JOINED_ROWS, "mysql")
+    code, out, _ = _emit(root, "mysql", capsys, "--format", "json")
+    assert (code, json.loads(out)["status"]) == (1, "BLOCKED")
+    assert {item["subject"]["detail"] for item in json.loads(out)["blockers"]} == {
+        "collect_not_admitted"
+    }
+
+
 # Header parameters read by the parent's WHERE and column and by the let.
 HEADER = """query result(cutoff: Int, floor: Int):
     let recent:
@@ -1195,28 +1332,27 @@ def test_every_literal_oracle_collect_program_emits_on_postgres(
 # groups and deduplicates by the count and every array carrier, so equal
 # decoded children are one group; MySQL keeps its Collect refusal.
 KEYED_LATERAL = (
-    'WITH "p0" ("c0", "c1", "c1_0") AS (SELECT "s1"."id" AS "c0", '
+    'WITH "p0" AS (SELECT '
     '"g0"."n" AS "c1", "g0"."a0" AS "c1_0" FROM "public"."rows" AS "s1" '
     'LEFT JOIN LATERAL (SELECT COUNT(*) AS "n", ARRAY_AGG("e0"."c0" '
     'ORDER BY "e0"."c1") AS "a0" FROM (SELECT "t0"."c0" AS "c0", '
     'ROW_NUMBER() OVER (ORDER BY "t0"."c1" ASC) AS "c1" FROM (SELECT '
     '"t1"."c2" AS "c0", "t1"."c0" AS "c1" FROM (SELECT "s0"."id" AS '
-    '"c0", "s0"."customer_id" AS "c1", "s0"."total" AS "c2", '
-    '"s0"."created_at" AS "c3" FROM "public"."orders" AS "s0" WHERE '
+    '"c0", "s0"."total" AS "c2" FROM "public"."orders" AS "s0" WHERE '
     '("s0"."customer_id" = "s1"."id")) AS "t1") AS "t0" ORDER BY '
     '"t0"."c1" ASC) AS "e0") AS "g0" ON TRUE), '
 )
 NESTED_KEYS = {
     "group": KEYED_LATERAL
     + (
-        '"p1" ("c0", "c0_0", "c1") AS (SELECT "s2"."c1" AS "c0", "s2"."c1_0" '
+        '"p1" AS (SELECT "s2"."c1" AS "c0", "s2"."c1_0" '
         'AS "c0_0", COUNT(*) AS "c1" FROM "p0" AS "s2" GROUP BY "s2"."c1", '
         '"s2"."c1_0") SELECT "t4"."c0" AS "totals", "t4"."c0_0" AS "total", '
         '"t4"."c1" AS "n" FROM "p1" AS "t4"'
     ),
     "distinct": KEYED_LATERAL
     + (
-        '"p1" ("c0", "c0_0") AS (SELECT "s2"."c1" AS "c0", "s2"."c1_0" AS '
+        '"p1" AS (SELECT "s2"."c1" AS "c0", "s2"."c1_0" AS '
         '"c0_0" FROM "p0" AS "s2") SELECT DISTINCT "t1"."c0" AS "totals", '
         '"t1"."c0_0" AS "total" FROM "p1" AS "t1"'
     ),
@@ -1257,7 +1393,29 @@ def test_a_nested_key_is_compared_by_each_carrier_on_postgres_only(
     assert [
         (b["code"], b["subject"]["detail"], b["location"]["line"])
         for b in mysql["blockers"]
-    ] == [("PIE-B1003", "collect_not_admitted", 23)]
+    ] == [("PIE-B1003", "collect_not_admitted", 25)]
+
+
+@pytest.mark.parametrize("keys", ("totals, id", "id, totals"))
+def test_a_nested_key_beside_a_unique_key_compiles(tmp_path: Path, keys: str) -> None:
+    # Only `id` names the groups: a nested field is in no class of equal values.
+    files = keyed_sources("group")
+    files["main.pietto"] = files["main.pietto"].replace(
+        "group by totals", f"group by {keys}"
+    )
+    root = project(tmp_path / "p", files)
+    (root / "contract.json").write_text(
+        collecting.contract("postgres"), encoding="utf-8"
+    )
+    query = execution.compile_query(
+        root,
+        module="main.pietto",
+        kind="query",
+        name="result",
+        dialect="postgres",
+        emission_contract="contract.json",
+    )
+    assert json.loads(query.emission or "")["status"] == "VERIFIED"
 
 
 # A carried nested field beside a scalar after `where`, without JOIN inputs or

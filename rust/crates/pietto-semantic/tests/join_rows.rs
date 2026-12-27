@@ -4,8 +4,9 @@
 use std::collections::{BTreeSet, HashSet};
 
 use pietto_semantic::semantic::join_rows::{
-    JoinSide, KeyMatch, RegionJoin, UseSet, needs_key_matches, orphan_free_dependencies,
+    JoinSide, KeyMatch, OrphanRows, RegionJoin, UseSet, needs_key_matches, orphan_free_dependencies,
 };
+use pietto_semantic::semantic::premises::Relied;
 
 /// JOIN number `target` of a chain whose FROM input is 0, with the keys that its `on` matches:
 /// (the input whose key it is, the input that gives its one field).
@@ -15,20 +16,21 @@ fn join(kind: &'static str, target: usize, matches: &[(usize, usize)]) -> Region
     let read: UseSet = matches.iter().flat_map(|(a, b)| [*a, *b]).collect();
     RegionJoin {
         kind,
-        forward_one: matches.iter().any(|(input, _)| *input == target),
+        forward_one: (matches.iter().any(|(input, _)| *input == target)).then(Relied::default),
         left_inputs: (0..target).collect(),
         target,
         rejects: Box::new(move |nulls, _| Ok(!nulls.is_disjoint(&read))),
         pins: (matches.iter())
             .filter(|(input, by)| *input != target && *by == target)
-            .map(|(input, _)| *input)
+            .map(|(input, _)| (*input, Relied::default()))
             .collect(),
         source_match: None,
-        holds_one: Box::new(|_| false),
+        holds_one: Box::new(|_| None),
         key_matches: (matches.iter())
             .map(|(input, by)| KeyMatch {
                 input: *input,
                 fields: vec![vec![*by]],
+                relied: Relied::default(),
             })
             .collect(),
     }
@@ -40,6 +42,7 @@ fn determined(joins: &[RegionJoin<'_>], argument: usize, none: &[usize]) -> Vec<
     let joins: Vec<_> = joins.iter().collect();
     let own = orphan_free_dependencies(
         &joins,
+        &OrphanRows::default(),
         &mut |nulls, maybe| {
             Ok(nulls.contains(&argument) || none.iter().any(|input| !maybe.contains(input)))
         },

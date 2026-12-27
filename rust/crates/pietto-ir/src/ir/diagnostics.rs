@@ -26,11 +26,16 @@ pub fn missing_semantic_fact_diagnostic(
     )
 }
 
+/// Its `group_keys` have no place for the sets.
+const SETS_EXPLAIN_MESSAGE: &str = "Semantic Metadata Artifact v1 does not say which keys a \
+                                    grouping set has; use `explain --lineage` or `emit-sql` for \
+                                    a query with subtotals.";
+
 /// py: `ir/diagnostics.py:23`
 pub fn join_explain_diagnostics(
     script: &std::sync::Arc<crate::ir::model::ScriptIR>,
 ) -> Vec<std::sync::Arc<pietto_diag::errors::Diagnostic>> {
-    script
+    let mut found: Vec<_> = script
         .definitions
         .iter()
         .filter_map(|definition| match definition {
@@ -40,9 +45,20 @@ pub fn join_explain_diagnostics(
                     &crate::py::SpanOrSourceSpan::SourceSpan(relation.span.clone()),
                 ))
             }
+            crate::ir::model::DefinitionIR::RelationIR(relation)
+                if !relation.grouping_sets.is_empty() =>
+            {
+                Some(_diagnostic(
+                    SETS_EXPLAIN_MESSAGE,
+                    &crate::py::SpanOrSourceSpan::SourceSpan(relation.span.clone()),
+                ))
+            }
             _ => None,
         })
-        .collect()
+        .collect();
+    // The private relations of a measure plan stand at their query.
+    found.dedup();
+    found
 }
 
 /// py: `ir/diagnostics.py:34`

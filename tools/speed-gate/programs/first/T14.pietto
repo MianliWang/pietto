@@ -1,0 +1,20 @@
+from "binding.pietto" import source lineitem, source part
+from "types.pietto" import relationship LinePart
+
+query t14_lines:
+    from lineitem
+    let p = part
+    inner join p on LinePart(lineitem, p)
+    let rev = lineitem.l_extendedprice * (1 - lineitem.l_discount)
+    where "1995-09-01" <= lineitem.l_shipdate < "1995-10-01"
+    select:
+        promo_rev = rev if p.p_type like "PROMO%" else rev * 0
+        rev
+
+query t14_sums:
+    from t14_lines
+    select promo = sum(promo_rev), total = sum(rev)
+
+query t14:
+    from t14_sums
+    select promo_revenue = 100 * promo / total

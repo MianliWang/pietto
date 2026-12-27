@@ -1,12 +1,16 @@
 //! `tests/test_execution_postgres_source_assurance.py` (base `c32efdd`): the native catalog
 //! replies `verify_catalog` binds, forged after capture, and the zero-root qualification.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use pietto_drivers::Value as Native;
+use pietto_emit::_project::project_catalog_storage::{ColumnType, EnumType};
+use pietto_emit::_project::project_premise_proof::{RelationFacts, RelationPremises};
+use pietto_exec::_project::project_check_execution::{ROLLBACK_TO_SAVEPOINT, SAVEPOINT};
 use pietto_exec::_project::project_execution::{
     _description_context, CompiledOwner, ExecutionOutcome, ExecutionRequest,
-    PostgresADBCDeploymentPremise, verify_postgres_adbc_deployment,
+    PostgresADBCDeploymentPremise, Verify, verify_postgres_adbc_deployment,
 };
 use pietto_exec::_project::project_execution_binding_verification::State;
 use pietto_exec::_project::project_execution_binding_verification::atoms_eq;
@@ -15,12 +19,17 @@ use pietto_exec::_project::project_execution_postgres_adbc_native::{CONTEXT_SQL,
 use pietto_exec::_project::project_execution_source::RetainedSourceRequirement;
 use pietto_exec::_project::project_postgres_source_assurance::{
     _relation_catalog, _relation_roots, CatalogNative, CatalogReply, QualifiedOwner,
-    SourceQualification, qualify_sources, sql_of,
+    SourceQualification, lock_sources, qualify_sources, reads_once, scans_once, sql_of,
 };
 use pietto_exec::_project::project_postgres_source_assurance_verification::{
-    CatalogPath, VerifyError, verify_catalog,
+    CatalogPath, Closure, Fault, RootReads, VerifyError, verify_catalog,
+};
+use pietto_exec::_project::project_postgres_view_admission::{Choice, Holder, Named, Unsteady};
+use pietto_exec::_project::project_premise_verification::{
+    FailedPremise, PremiseOwner, PremiseSubject, stale_column,
 };
 use pietto_plan::_project::project_sql_emission_parameters::PyValue;
+use pietto_plan::_project::project_sql_plan::Raised;
 use pyvalue::{PyInt, PyStr};
 
 use super::common::{catalog, values_artifact};
@@ -40,7 +49,7 @@ fn verify(
     context: &[PyValue],
     raw: &CatalogNative,
 ) -> Result<Vec<CatalogPath>, VerifyError> {
-    verify_catalog(
+    let closure = verify_catalog(
         &[("public".to_owned(), "items".to_owned())],
         &[int(50000)],
         replies,
@@ -48,7 +57,11 @@ fn verify(
         &strings(&["public", "pg_catalog"]),
         Some(raw),
         &[],
-    )
+        &[],
+        &|| Ok(()),
+        &mut None,
+    );
+    closure.map(|closure| closure.paths)
 }
 
 /// `CatalogReply(kind, arguments, rows, NativeReply(SQL[kind].encode(), arguments, rows,
@@ -86,7 +99,8 @@ fn test_complete_source_checker_is_native_reply_bound() {
     let (context, raw, replies) = catalog();
     let paths = verify(&replies, &context, &raw).expect("qualified");
     assert_eq!(paths.len(), 1);
-    let (path, oid, inherited, a, b, c) = &paths[0];
+    let (path, oid, inherited, a, b, c, checked) = &paths[0];
+    assert_eq!(checked, &["id"]);
     assert!(matches!(&path[..], [PyValue::Str(root), PyValue::Int(zero)]
         if root.as_str() == Some("root") && zero == &pyvalue::PyInt::from(0)));
     assert!(atoms_eq(
@@ -113,14 +127,61 @@ fn test_complete_source_checker_is_native_reply_bound() {
     );
 }
 
+/// The routes set the style of dates and leave the order of day and month as the server has it.
+#[test]
+fn each_order_of_day_and_month_is_a_context_of_the_route() {
+    let (context, raw, replies) = catalog();
+    for (style, admitted) in [
+        ("ISO, MDY", true),
+        ("ISO, DMY", true),
+        ("ISO, YMD", true),
+        ("German, DMY", false),
+    ] {
+        let mut context = context.clone();
+        context[14] = text(style);
+        let raw = native_rows(&raw, vec![context.clone()]);
+        assert_eq!(
+            verify(&replies, &context, &raw).is_ok(),
+            admitted,
+            "{style}"
+        );
+    }
+}
+
+/// The deadline and `cancel()` hold inside the check too: it asks before each relation.
+#[test]
+fn the_check_ends_with_the_attempt() {
+    let (context, raw, replies) = catalog();
+    let ended = Raised::new("ExecutionError", "EXECUTION_DEADLINE");
+    let found = verify_catalog(
+        &[("public".to_owned(), "items".to_owned())],
+        &[int(50000)],
+        &replies,
+        &context,
+        &strings(&["public", "pg_catalog"]),
+        Some(&raw),
+        &[],
+        &[],
+        &|| Err(ended.clone()),
+        &mut None,
+    );
+    assert_eq!(found.err(), Some(VerifyError::Ended(ended)));
+}
+
 /// tests/test_execution_postgres_source_assurance.py::test_temporal_catalog_reply_cannot_be_an_unconsumed_native_extra
 #[test]
-fn test_temporal_catalog_reply_cannot_be_an_unconsumed_native_extra() {
+fn test_column_types_reply_cannot_be_an_unconsumed_native_extra() {
     let (context, raw, mut replies) = catalog();
     replies.push(reply(
-        "temporal_attributes",
+        "column_types",
         vec![int(50000)],
-        vec![vec![text("id"), int(20), int(-1)]],
+        vec![vec![
+            text("id"),
+            int(20),
+            int(-1),
+            text("bigint"),
+            PyValue::None,
+        ]],
     ));
     assert_py_err!(
         verify(&replies, &context, &raw),
@@ -139,6 +200,7 @@ fn test_unqualified_read_paths_and_copied_native_forgeries() {
         "custom_io",
         "extension_io",
         "virtual",
+        "nondeterministic",
         "rls",
         "scope",
     ] {
@@ -156,6 +218,9 @@ fn test_unqualified_read_paths_and_copied_native_forgeries() {
                     &strings(&["public"]),
                     Some(&raw),
                     &[],
+                    &[],
+                    &|| Ok(()),
+                    &mut None,
                 ),
                 ["ExecutionError"]
             );
@@ -163,7 +228,7 @@ fn test_unqualified_read_paths_and_copied_native_forgeries() {
         } else {
             let kind = match change {
                 "custom_io" | "extension_io" => "function",
-                "virtual" => "attributes",
+                "virtual" | "nondeterministic" => "attributes",
                 _ => "relation",
             };
             let i = (replies.iter())
@@ -182,6 +247,13 @@ fn test_unqualified_read_paths_and_copied_native_forgeries() {
                     row.truncate(4);
                     row.extend([text("v"), text("{FUNCEXPR :funcid 999}")]);
                 }
+                "nondeterministic" => {
+                    row[3] = int(60000);
+                    let no = PyValue::Bool(false);
+                    let mut collation = vec![int(60000), text("public"), text("ci"), text("i")];
+                    collation.extend([no.clone(), int(-1), no]);
+                    replies.push(reply("collation", vec![int(60000)], vec![collation]));
+                }
                 "rls" => row[6] = PyValue::Bool(true),
                 _ => unreachable!(),
             }
@@ -197,8 +269,31 @@ fn test_unqualified_read_paths_and_copied_native_forgeries() {
                 ..old
             };
         }
-        let raised = crate::forge::raised(verify(&replies, &context, &raw));
+        let mut at = None;
+        let raised = crate::forge::raised(verify_catalog(
+            &[("public".to_owned(), "items".to_owned())],
+            &[int(50000)],
+            &replies,
+            &context,
+            &strings(&["public", "pg_catalog"]),
+            Some(&raw),
+            &[],
+            &[],
+            &|| Ok(()),
+            &mut at,
+        ));
         assert_eq!(raised.class, "ExecutionError", "{change}: {raised:?}");
+        // The relation at fault, and its column where one is.
+        let column = match change {
+            "extra" | "native_reply" => None,
+            "foreign_root" | "rls" => Some(None),
+            _ => Some(Some("id".to_owned())),
+        };
+        let at = at.map(|at: Fault| (at.root, at.column));
+        assert_eq!(at, column.map(|column| (0, column)), "{change}");
+        if change == "nondeterministic" {
+            assert!(format!("{raised:?}").contains("POSTGRES_SOURCE_COLLATION_MISMATCH"));
+        }
     }
 }
 
@@ -281,9 +376,11 @@ fn test_date_source_requires_exact_builtin_io_even_beside_other_columns() {
             ("date_send", "1082", 17, "i"),
         ],
     );
+    let mut with_date = verify(&replies, &context, &raw).expect("with a date column");
+    assert_eq!(with_date[0].6.pop().as_deref(), Some("day"));
     let tagged = |paths: Vec<CatalogPath>| format!("{paths:?}");
     assert_eq!(
-        tagged(verify(&replies, &context, &raw).expect("with a date column")),
+        tagged(with_date),
         tagged(verify(&original, &context, &raw).expect("original"))
     );
     let index = (replies.iter())
@@ -304,79 +401,156 @@ fn test_date_source_requires_exact_builtin_io_even_beside_other_columns() {
     }
 }
 
-/// A field is a `pg_char` exactly where its column is a `char(n)`: the statement casts such a
-/// column to text, so neither its result nor a filter shows the type.
+/// Under every `verify` a `pg_char` field and a `char(n)` column need each other and a Timestamp or
+/// an Instant its own type, where the statement reads the column: neither its result nor a filter shows
+/// that the type is another one. A column that it does not read is not compared.
 #[test]
-fn a_char_field_needs_a_char_column() {
-    let (context, raw, original) = catalog();
-    let (source, contract, policy) = fixture("bag/postgres");
-    let columns = [
+fn a_char_or_timestamp_field_that_is_read_needs_its_column() {
+    let (text_source, contract, policy) = fixture("bag/postgres");
+    let text_domain = r#"{"collation":"C","encoding":"UTF8","kind":"text","max_characters":64,"padding":"NO PAD"}"#;
+    assert!(contract.contains(text_domain), "{contract}");
+    for (storage, own) in [
+        (r#"{"kind":"pg_text"}"#, None),
+        (r#"{"kind":"pg_varchar","length":64}"#, None),
+        (r#"{"kind":"pg_char","length":64}"#, Some(1042)),
         (
-            (25, "text"),
-            [
-                ("textin", "2275", 25, "i"),
-                ("textout", "25", 2275, "i"),
-                ("textrecv", "2281", 25, "s"),
-                ("textsend", "25", 17, "s"),
-            ],
+            r#"{"kind":"pg_timestamp","fractional_seconds":6}"#,
+            Some(1114),
         ),
         (
-            (1043, "varchar"),
-            [
-                ("varcharin", "2275 26 23", 1043, "i"),
-                ("varcharout", "1043", 2275, "i"),
-                ("varcharrecv", "2281 26 23", 1043, "s"),
-                ("varcharsend", "1043", 17, "s"),
-            ],
+            r#"{"kind":"pg_timestamptz","fractional_seconds":6}"#,
+            Some(1184),
         ),
-        (
-            (1042, "bpchar"),
-            [
-                ("bpcharin", "2275 26 23", 1042, "i"),
-                ("bpcharout", "1042", 2275, "i"),
-                ("bpcharrecv", "2281 26 23", 1042, "s"),
-                ("bpcharsend", "1042", 17, "s"),
-            ],
-        ),
-    ];
-    for storage in [
-        r#"{"kind":"pg_text"}"#,
-        r#"{"kind":"pg_varchar","length":64}"#,
-        r#"{"kind":"pg_char","length":64}"#,
     ] {
-        let contract = contract.replace(r#"{"kind":"pg_text"}"#, storage);
-        let contract = contract.replace("phase66 source é", "items");
-        let sources = artifact(&emission(&source, &contract, policy))
-            .fields()
-            .sources()
-            .to_vec();
-        let column = &sources[0].fields[2].column;
-        let qualify = |replies: &[CatalogReply]| {
-            verify_catalog(
-                &[("public".to_owned(), "items".to_owned())],
-                &[int(50000)],
-                replies,
-                &context,
-                &strings(&["public", "pg_catalog"]),
-                Some(&raw),
-                &sources,
-            )
-        };
-        let char = storage.contains("pg_char");
-        for (typ, functions) in columns {
-            let qualified = qualify(&with_column(&original, column, typ, functions));
-            if char == (typ.1 == "bpchar") {
-                qualified.unwrap_or_else(|e| panic!("{storage} {typ:?}: {e:?}"));
-            } else {
-                assert_py_err!(
-                    qualified,
-                    ["ExecutionError"],
-                    "^POSTGRES_SOURCE_COLUMN_TYPE$"
-                );
-            }
+        let (mut source, mut contract) = (
+            text_source.clone(),
+            contract.replace(r#"{"kind":"pg_text"}"#, storage),
+        );
+        if let Some((name, domain)) = match own {
+            Some(1114) => Some(("Timestamp", r#"{"kind":"timestamp"}"#)),
+            Some(1184) => Some(("Instant", r#"{"kind":"instant"}"#)),
+            _ => None,
+        } {
+            source = source.replace("text: Text", &format!("text: {name}"));
+            contract = contract.replace(text_domain, domain);
         }
-        // A missing column is the server's refusal, but nothing shows it for a cast.
-        assert_eq!(qualify(&original).is_err(), char, "{storage}");
+        let artifact = artifact(&emission(&source, &contract, policy));
+        let source = &artifact.fields().sources()[0];
+        let column = &source.fields[2].column;
+        let stale = |read: &[&String], columns: &[(String, ColumnType, String)]| {
+            let read = read.iter().map(|column| (*column).clone()).collect();
+            stale_column(source, &read, Verify::Trust, columns)
+        };
+        let of_column = |types: Option<(&str, &str)>| {
+            let subject = PremiseSubject::Field(column.clone());
+            let mut premise = FailedPremise::new(&source.namespace, &source.name, subject);
+            premise.types =
+                types.map(|(found, stated)| (found.to_owned(), Some(stated.to_owned())));
+            premise
+        };
+        let stated = match storage {
+            r#"{"kind":"pg_text"}"# => "pg_text",
+            r#"{"kind":"pg_varchar","length":64}"# => "pg_varchar(64)",
+            r#"{"kind":"pg_char","length":64}"# => "pg_char(64)",
+            _ if own == Some(1184) => "pg_timestamptz(6)",
+            _ => "pg_timestamp(6)",
+        };
+        for (oid, typmod) in [
+            (25, -1),
+            (1043, 68),
+            (1042, 68),
+            (1114, 6),
+            (1114, 3),
+            (1184, 6),
+            (1184, 3),
+        ] {
+            let sql_type = ColumnType::Postgres {
+                oid,
+                typmod,
+                namespace: "pg_catalog".to_owned(),
+                enumeration: None,
+            };
+            let columns = [(column.clone(), sql_type, "the column's".to_owned())];
+            let fits = match own {
+                Some(time @ (1114 | 1184)) => (oid, typmod) == (time, 6),
+                Some(own) => own == oid,
+                None => oid != 1042,
+            };
+            let expected =
+                (!fits).then(|| (of_column(Some(("the column's", stated))), "COLUMN_TYPE"));
+            assert_eq!(stale(&[column], &columns), expected, "{storage} {oid}");
+            assert_eq!(stale(&[], &columns), None, "{storage} {oid}");
+        }
+        let missing = Some((of_column(None), "COLUMN_MISSING"));
+        assert_eq!(stale(&[column], &[]), missing, "{storage}");
+        assert_eq!(stale(&[], &[]), None, "{storage}");
+    }
+}
+
+/// Under every `verify` an `enum` that the statement reads has the labels of the contract, in the
+/// order of the server: no row shows that `<` and an ORDER BY go by another one.
+#[test]
+fn an_enum_that_is_read_has_the_labels_of_the_contract() {
+    let (source, contract, policy) = fixture("bag/postgres");
+    let source = source.replace("text: Text", "text: Mood") + "\nenum Mood: sad, ok, happy\n";
+    let text_domain = r#"{"collation":"C","encoding":"UTF8","kind":"text","max_characters":64,"padding":"NO PAD"}"#;
+    let contract = contract
+        .replace(
+            text_domain,
+            r#"{"kind":"enum","labels":["sad","ok","happy"]}"#,
+        )
+        .replace(
+            r#"{"kind":"pg_text"}"#,
+            r#"{"kind":"pg_enum","schema":"app","name":"mood"}"#,
+        );
+    let artifact = artifact(&emission(&source, &contract, policy));
+    let source = &artifact.fields().sources()[0];
+    let column = &source.fields[2].column;
+    let stated = "sad, ok, happy";
+    for (name, labels, expected) in [
+        ("mood", stated, None),
+        ("mood", "sad, happy, ok", Some(("ENUM_LABELS", stated))),
+        (
+            "mood",
+            "sad, ok, happy, glad",
+            Some(("ENUM_LABELS", stated)),
+        ),
+        ("mood", "sad, ok", Some(("ENUM_LABELS", stated))),
+        (
+            "feeling",
+            stated,
+            Some(("COLUMN_TYPE", "pg_enum(app.mood)")),
+        ),
+    ] {
+        let sql_type = ColumnType::Postgres {
+            oid: 60000,
+            typmod: -1,
+            namespace: "app".to_owned(),
+            enumeration: Some(EnumType {
+                schema: "app".to_owned(),
+                name: name.to_owned(),
+                labels: labels.split(", ").map(str::to_owned).collect(),
+            }),
+        };
+        let columns = [(column.clone(), sql_type, "the column's".to_owned())];
+        for verify in [Verify::Catalog, Verify::Data, Verify::Trust] {
+            let expected = expected.map(|(label, stated)| {
+                let subject = PremiseSubject::Field(column.clone());
+                let mut premise = FailedPremise::new(&source.namespace, &source.name, subject);
+                let found = match label {
+                    "ENUM_LABELS" => labels,
+                    _ => "the column's",
+                };
+                premise.types = Some((found.to_owned(), Some(stated.to_owned())));
+                (premise, label)
+            });
+            let read = BTreeSet::from([column.clone()]);
+            assert_eq!(stale_column(source, &read, verify, &columns), expected);
+            assert_eq!(
+                stale_column(source, &BTreeSet::new(), verify, &columns),
+                None
+            );
+        }
     }
 }
 
@@ -389,6 +563,12 @@ struct Owner {
     qualification: Option<Arc<SourceQualification>>,
     /// The session context's native reply (`_native_context`), when the owner holds one.
     native: Option<CatalogNative>,
+    /// The sources of a recoverable save; none for any other attempt.
+    requirements: Vec<Arc<RetainedSourceRequirement>>,
+    failed: Option<FailedPremise>,
+    /// What the owner ran of [`QualifiedOwner::admits`], which refuses a text with `refuses` in it.
+    ran: Vec<String>,
+    refuses: Option<&'static str>,
 }
 impl CompiledOwner for Owner {
     fn owner_route(&self) -> &'static str {
@@ -443,7 +623,7 @@ impl QualifiedOwner for Owner {
         &self.request
     }
     fn owner_requirements(&self) -> &[Arc<RetainedSourceRequirement>] {
-        &[]
+        &self.requirements
     }
     fn owner_qualification(&self) -> Option<&Arc<SourceQualification>> {
         self.qualification.as_ref()
@@ -473,11 +653,36 @@ impl QualifiedOwner for Owner {
             .unwrap_or_else(|| panic!("KeyError: {sql} {arguments:?}"));
         Ok(found.native.clone())
     }
+    fn admits(&mut self, sql: &str, undo: &[&str]) -> Result<bool, OwnerError> {
+        self.ran.push(sql.to_owned());
+        let refused = self.refuses.is_some_and(|name| sql.contains(name));
+        if refused {
+            self.ran.extend(undo.iter().map(|sql| (*sql).to_owned()));
+        }
+        Ok(!refused)
+    }
     fn context_native(&self) -> Option<CatalogNative> {
         self.native.clone()
     }
     fn native_owned(&self, _native: &CatalogNative) -> bool {
         true
+    }
+}
+
+impl PremiseOwner for Owner {
+    type Error = OwnerError;
+    const FAMILY: &'static str = "postgres";
+    fn facts(&mut self, _: &RelationPremises) -> Result<RelationFacts, OwnerError> {
+        unreachable!("never read by qualify_sources")
+    }
+    fn scan(
+        &mut self,
+        _: &dyn Fn(f64) -> Result<String, Raised>,
+    ) -> Result<Vec<Vec<pietto_drivers::Value>>, OwnerError> {
+        unreachable!("never read by qualify_sources")
+    }
+    fn fail(&mut self, premise: FailedPremise) {
+        self.failed = Some(premise);
     }
 }
 
@@ -517,7 +722,7 @@ fn zero_source_request(schemas: &[&str]) -> Arc<ExecutionRequest> {
             schemas: strings(schemas),
             route: "postgres_adbc".to_owned(),
             basis: "EXPLICIT_MANAGED_DEPLOYMENT_PREMISE".to_owned(),
-            verify_keys: false,
+            verify: Verify::Trust,
         }))
     ))
 }
@@ -570,6 +775,10 @@ fn test_role_depth_exhaustion_is_explicit_in_both_traversals() {
         replies,
         qualification: None,
         native: None,
+        requirements: vec![],
+        failed: None,
+        ran: vec![],
+        refuses: None,
     };
     assert_py_err!(
         qualify_sources(&mut owner),
@@ -592,8 +801,19 @@ fn test_a_zero_root_statement_is_qualified_by_its_session_context_alone() {
         .filter(|r| r.kind == "role" || r.kind == "members")
         .collect();
     let catalog_only = strings(&["pg_catalog"]);
-    let found = verify_catalog(&[], &[], &roles, &context, &catalog_only, Some(&raw), &[]);
-    assert!(found.expect("qualified").is_empty());
+    let found = verify_catalog(
+        &[],
+        &[],
+        &roles,
+        &context,
+        &catalog_only,
+        Some(&raw),
+        &[],
+        &[],
+        &|| Ok(()),
+        &mut None,
+    );
+    assert!(found.expect("qualified").paths.is_empty());
     for (index, value) in [
         (0, int(180005)),
         (8, text("read committed")),
@@ -611,7 +831,18 @@ fn test_a_zero_root_statement_is_qualified_by_its_session_context_alone() {
             terminal: "NORMAL".to_owned(),
         }));
         assert_py_err!(
-            verify_catalog(&[], &[], &roles, &other, &catalog_only, Some(&native), &[]),
+            verify_catalog(
+                &[],
+                &[],
+                &roles,
+                &other,
+                &catalog_only,
+                Some(&native),
+                &[],
+                &[],
+                &|| Ok(()),
+                &mut None
+            ),
             ["ExecutionError"],
             "NATIVE_CONTEXT"
         );
@@ -631,6 +862,10 @@ fn test_a_zero_root_statement_is_qualified_by_its_session_context_alone() {
         replies: roles,
         qualification: None,
         native: None,
+        requirements: vec![],
+        failed: None,
+        ran: vec![],
+        refuses: None,
     };
     assert_py_err!(
         qualify_sources(&mut owner),
@@ -639,24 +874,283 @@ fn test_a_zero_root_statement_is_qualified_by_its_session_context_alone() {
     );
 }
 
-/// A view that divides can fail a statement with the SQLSTATE of the statement's own division, so
-/// the qualification says it; one that only widens an `Int` cannot.
+/// A view that may choose its rows is read once in a statement, wherever the statement names it, and
+/// never by the pages of a recoverable save, which also refuse one whose calls another transaction
+/// may answer otherwise.
 #[test]
-fn a_qualification_says_whether_a_source_computes_an_int_that_can_fail() {
-    let (_, _, replies) = catalog();
-    let mut row = (replies.iter())
-        .find(|reply| reply.kind == "function")
-        .expect("a function")
-        .rows[0]
+fn a_view_that_may_choose_its_rows_is_read_once() {
+    let view = |name: &str| ("app".to_owned(), name.to_owned());
+    let holder = |name: &str| Holder {
+        relation: view(name),
+        ..Holder::default()
+    };
+    let limit = (holder("inner"), Named::Word("LIMIT".to_owned()));
+    let number = (holder("v"), Named::Function(3100));
+    let now = (holder("v"), Named::Function(1299));
+    let request = zero_source_request(&["pg_catalog"]);
+    let (text_source, contract, policy) = fixture("bag/postgres");
+    let source = artifact(&emission(&text_source, &contract, policy))
+        .fields()
+        .sources()[0]
         .clone();
-    for (name, expected) in [("int8div", true), ("int48", false)] {
-        row[2] = text(name);
-        let mut called = replies.clone();
-        called.push(reply("function", vec![int(9)], vec![row.clone()]));
-        let request = zero_source_request(&["pg_catalog"]);
-        let record = SourceQualification::new(0, request, vec![], vec![], called, vec![]);
-        assert_eq!(record.computes_int(), expected, "{name}");
+    let name =
+        |oid: i64, name: &str| reply("function_name", vec![int(oid)], vec![vec![text(name)]]);
+    let serial = std::cell::Cell::new("0");
+    let choice = |relation, unsteady: &Unsteady, copied| Choice {
+        relation,
+        unsteady: unsteady.clone(),
+        copied,
+        twice: false,
+        split: false,
+        shared: false,
+    };
+    let owner_of = |reads: Vec<(&str, RootReads)>, pages: bool| {
+        let (roots, reads): (Vec<_>, Vec<_>) =
+            reads.into_iter().map(|(root, r)| (view(root), r)).unzip();
+        let closure = Closure {
+            roots: reads,
+            ..Closure::default()
+        };
+        let record = SourceQualification::new(1, request.clone(), vec![], roots, vec![], closure);
+        let requirement = Arc::new(RetainedSourceRequirement {
+            source: source.clone(),
+            provider: "p".to_owned(),
+            version: "v".to_owned(),
+            revision: "r".to_owned(),
+            registry_namespace: "app".to_owned(),
+            registry_name: "registry".to_owned(),
+            definition: "view".to_owned(),
+            token_columns: vec!["id".to_owned()],
+            role: "reader".to_owned(),
+            provider_guarantee: "VERSION_CHANGES_WITH_CONTENT".to_owned(),
+        });
+        Owner {
+            request: request.clone(),
+            context: vec![],
+            replies: vec![
+                name(3100, "row_number()"),
+                name(1299, "now()"),
+                reply("serial", vec![], vec![vec![text(serial.get())]]),
+            ],
+            qualification: Some(Arc::new(record)),
+            native: None,
+            requirements: vec![requirement; usize::from(pages)],
+            failed: None,
+            ran: vec![],
+            refuses: None,
+        }
+    };
+    let owner = |unsteady: Option<Unsteady>, later: Option<Unsteady>, pages: bool| {
+        let unsteady = unsteady.iter().map(|of| choice(1, of, false)).collect();
+        let reads = RootReads {
+            unsteady,
+            later,
+            parted: false,
+        };
+        owner_of(vec![("v", reads)], pages)
+    };
+    let twice = "SELECT 1 FROM \"app\".\"v\" AS \"a\" INNER JOIN \"app\".\"v\" AS \"b\" ON TRUE";
+    // An alias and a column of the view's names, another view, and the name in a text.
+    let once = "SELECT \"app\".\"v\" FROM \"app\".\"v\" AS \"app\" INNER JOIN \"app\".\"v2\" AS \"w\" ON TRUE";
+    let said = |mut owner: Owner, sql: &str| {
+        let read = reads_once(&mut owner, sql.as_bytes());
+        let label = read
+            .err()
+            .map(|error| crate::forge::raised(Err::<(), _>(error)).message);
+        let view = owner.failed.and_then(|premise| premise.view);
+        let (function, text) = view.map_or((None, None), |v| (v.function, v.explanation));
+        (label, function, text.unwrap_or_default())
+    };
+    let refused = Some("POSTGRES_SOURCE_VIEW_READ_TWICE".to_owned());
+    let none = (None, None, String::new());
+    assert_eq!(said(owner(None, None, false), twice), none);
+    assert_eq!(said(owner(None, Some(now.clone()), false), twice), none);
+    assert_eq!(said(owner(Some(limit.clone()), None, false), once), none);
+    let (label, _, text) = said(owner(Some(limit.clone()), None, false), twice);
+    assert_eq!(label, refused);
+    assert!(text.contains("reads app.v twice, and the LIMIT of view app.inner may choose"));
+    let (label, _, text) = said(owner(Some(number.clone()), None, false), twice);
+    assert_eq!(label, refused);
+    assert!(text.contains("its row_number() may give other values each time"));
+    // PostgreSQL copies a subquery of an expression, or plans it in two ways, unless it stores what
+    // the subquery reads.
+    let inside = |of: &str| format!("SELECT 1 FROM \"app\".\"w\" AS \"s0\" WHERE EXISTS ({of})");
+    let (label, _, text) = said(
+        owner(Some(limit.clone()), None, false),
+        &inside("SELECT 1 FROM \"app\".\"v\" AS \"e0\""),
+    );
+    assert_eq!(label, refused);
+    assert!(text.starts_with("the statement reads app.v in a subquery (`any`"));
+    let stored = "WITH \"p0\" AS (SELECT 1 FROM \"app\".\"v\" AS \"s0\") SELECT 1 FROM \"p0\" AS \"t0\" WHERE EXISTS (SELECT 1 FROM \"p0\" AS \"e0\")";
+    assert_eq!(said(owner(Some(limit.clone()), None, false), stored), none);
+    // It computes an output that is a subquery wherever the output is named.
+    let output = vec![choice(1, &limit, false), choice(2, &number, true)];
+    let output = RootReads {
+        unsteady: output,
+        ..RootReads::default()
+    };
+    let (label, _, text) = said(owner_of(vec![("v", output)], false), once);
+    assert_eq!(label, refused);
+    assert!(text.starts_with("PostgreSQL may run a subquery of view app.v more than once"));
+    assert!(
+        text.contains("and its row_number() may give other values each time"),
+        "{text}"
+    );
+    // Two sources over one view, and not over two.
+    let over = |relation| RootReads {
+        unsteady: vec![choice(relation, &limit, false)],
+        ..RootReads::default()
+    };
+    let both = "SELECT 1 FROM \"app\".\"v\" AS \"a\" CROSS JOIN \"app\".\"inner\" AS \"b\"";
+    let (label, _, text) = said(
+        owner_of(vec![("v", over(1)), ("inner", over(1))], false),
+        both,
+    );
+    assert_eq!(label, refused);
+    assert_eq!(
+        text,
+        "the statement reads app.inner through app.v and itself, and its LIMIT may choose other rows each time: store the rows of app.inner in a table or a materialized view, and read that"
+    );
+    for reads in [
+        vec![("v", over(1)), ("inner", over(2))],
+        vec![("v", over(1)), ("u", over(1))],
+    ] {
+        assert_eq!(said(owner_of(reads, false), both), none);
     }
+    // Beside another relation the statement runs without parallel workers, and not where the
+    // setting does not hold. The view alone needs none.
+    serial.set("2");
+    let (label, ..) = said(owner(Some(limit.clone()), None, false), once);
+    assert_eq!(label.as_deref(), Some("EXECUTION_CONTEXT"));
+    let view_of = |tail: &str| format!("SELECT 1 FROM \"app\".\"v\" AS \"s0\"{tail}");
+    let chain = format!(
+        "WITH \"p0\" AS ({}) SELECT 1 FROM (SELECT 1 FROM \"p0\") AS \"t0\"",
+        view_of("")
+    );
+    for alone in [view_of(""), view_of(" WHERE (\"s0\".\"id\" > 1)"), chain] {
+        assert_eq!(
+            said(owner(Some(limit.clone()), None, false), &alone),
+            none,
+            "{alone}"
+        );
+    }
+    for beside in [
+        " WHERE EXISTS (SELECT 1 FROM \"app\".\"w\" AS \"e0\")",
+        " WHERE (\"s0\".\"id\" IN (SELECT 1 FROM \"app\".\"w\" AS \"e0\"))",
+        " CROSS JOIN \"app\".\"w\" AS \"m1\"",
+    ] {
+        let (label, ..) = said(owner(Some(limit.clone()), None, false), &view_of(beside));
+        assert_eq!(label.as_deref(), Some("EXECUTION_CONTEXT"), "{beside}");
+        assert_eq!(
+            said(owner(None, None, false), &view_of(beside)),
+            none,
+            "{beside}"
+        );
+    }
+    // Alone too, where the view or the policy computes the choice in a subquery of its own.
+    let shared = |split, parted| {
+        let choice = Choice {
+            split,
+            shared: true,
+            ..choice(1, &limit, false)
+        };
+        let reads = RootReads {
+            unsteady: vec![choice],
+            parted,
+            ..RootReads::default()
+        };
+        said(owner_of(vec![("v", reads)], false), &view_of(""))
+    };
+    let (label, ..) = shared(false, true);
+    assert_eq!(label.as_deref(), Some("EXECUTION_CONTEXT"));
+    serial.set("0");
+    assert_eq!(shared(false, true), none);
+    // The partitions of one table take one plan each of an EXISTS.
+    assert_eq!(shared(true, false), none);
+    let (label, _, text) = shared(true, true);
+    assert_eq!(label, refused);
+    assert!(text.contains("by two plans, and the LIMIT of view app.inner may choose"));
+    // The scan of a premise before the statement.
+    let mut scanned = owner(Some(limit.clone()), Some(now.clone()), false);
+    assert_eq!(scans_once(&mut scanned, &view("w")), Ok(()));
+    let error = scans_once(&mut scanned, &view("v")).expect_err("another read");
+    assert_eq!(
+        Some(crate::forge::raised(Err::<(), _>(error)).message),
+        refused
+    );
+    let text = scanned.failed.and_then(|premise| premise.view?.explanation);
+    assert!(text.is_some_and(|text| text.starts_with("verify=\"data\" reads app.v before")));
+    let mut steady = owner(None, Some(now.clone()), false);
+    assert_eq!(scans_once(&mut steady, &view("v")), Ok(()));
+    // A recoverable save.
+    let (label, _, text) = said(owner(Some(limit), None, true), once);
+    assert_eq!(label, refused);
+    assert!(text.starts_with("each page of a recoverable save reads app.v again"));
+    let (label, function, text) = said(owner(None, Some(now), true), once);
+    assert_eq!(
+        label.as_deref(),
+        Some("POSTGRES_SOURCE_CALLABLE_NOT_QUALIFIED")
+    );
+    assert_eq!(function.as_deref(), Some("now()"));
+    assert!(text.contains("when recover() reads the view again"));
+    assert_eq!(said(owner(None, None, true), once), none);
+}
+
+/// PostgreSQL refuses LOCK TABLE over all of the sources where one is a materialized view or a table
+/// that the role reads in part. The others keep their locks, which come before the snapshot.
+#[test]
+fn each_source_that_can_be_locked_is_locked_before_the_snapshot() {
+    let (text_source, contract, policy) = fixture("bag/postgres");
+    let source = artifact(&emission(&text_source, &contract, policy))
+        .fields()
+        .sources()[0]
+        .clone();
+    let requirement = |name: &str| {
+        Arc::new(RetainedSourceRequirement {
+            source: source.clone(),
+            provider: "p".to_owned(),
+            version: "v".to_owned(),
+            revision: "r".to_owned(),
+            registry_namespace: "app".to_owned(),
+            registry_name: name.to_owned(),
+            definition: "view".to_owned(),
+            token_columns: vec!["id".to_owned()],
+            role: "reader".to_owned(),
+            provider_guarantee: "VERSION_CHANGES_WITH_CONTENT".to_owned(),
+        })
+    };
+    let ran = |names: &[&str], refuses| {
+        let mut owner = Owner {
+            request: zero_source_request(&["pg_catalog"]),
+            context: vec![],
+            replies: vec![],
+            qualification: None,
+            native: None,
+            requirements: names.iter().map(|name| requirement(name)).collect(),
+            failed: None,
+            ran: vec![],
+            refuses,
+        };
+        (lock_sources(&mut owner, "BEGIN"), owner.ran)
+    };
+    let lock = |names: &str| format!("LOCK TABLE {names} IN ACCESS SHARE MODE");
+    let (v, mv) = ("\"app\".\"v\"", "\"app\".\"mv\"");
+    let both = lock(&format!("{v}, {mv}"));
+    assert_eq!(ran(&["v", "mv"], None), (Ok(true), vec![both.clone()]));
+    let sent = vec![
+        both,
+        "ROLLBACK".to_owned(),
+        "BEGIN".to_owned(),
+        SAVEPOINT.to_owned(),
+        lock(v),
+        SAVEPOINT.to_owned(),
+        lock(mv),
+        ROLLBACK_TO_SAVEPOINT.to_owned(),
+    ];
+    assert_eq!(ran(&["v", "mv"], Some("\"mv\"")), (Ok(false), sent));
+    // One source alone has nothing to lock beside it.
+    let sent = vec![lock(mv), "ROLLBACK".to_owned(), "BEGIN".to_owned()];
+    assert_eq!(ran(&["mv"], Some("\"mv\"")), (Ok(false), sent));
 }
 
 /// tests/test_execution_postgres_source_assurance.py::test_an_adbc_premise_for_a_zero_source_statement_names_pg_catalog
@@ -766,6 +1260,10 @@ fn test_a_catalog_of_exactly_the_byte_limit_qualifies() {
             replies: roles.clone(),
             qualification: None,
             native: Some(raw.clone()),
+            requirements: vec![],
+            failed: None,
+            ran: vec![],
+            refuses: None,
         }
     };
     let mut unlimited = owner(None);

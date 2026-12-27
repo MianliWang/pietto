@@ -1,0 +1,25 @@
+from "binding.pietto" import source orders, source lineitem, source customer
+
+query yearly:
+    from lineitem
+    inner join orders on l_orderkey == o_orderkey
+    inner join customer on o_custkey == c_custkey
+    let y = year(o_orderdate)
+    group by c_mktsegment, y
+    select c_mktsegment, year = y, revenue = sum(l_extendedprice * (1 - l_discount))
+
+query steps:
+    from yearly
+    let w = window(partition by c_mktsegment order by year)
+    select:
+        c_mktsegment
+        year
+        revenue
+        last_year = lag(year) window w
+        last = lag(revenue) window w
+
+query a04:
+    from steps
+    let prev = last if last_year == year - 1 else None
+    select c_mktsegment, year, revenue, prev_revenue = prev, change = round((revenue - prev) / prev, 15)
+    order by c_mktsegment, year

@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use pietto_ast::ast_nodes::{Ast, CapturedFieldExpr, Expr, NameExpr, Span};
 use pietto_emit::_project::project_sql_emission_ast::{Producer, Unit};
-use pietto_emit::_project::project_sql_emission_results as resulting;
 use pietto_emit::_project::project_sql_emission_verification as verification;
+use pietto_plan::_project::project_sql_plan_results as resulting;
 
 use crate::forge::{block_reads, build_case, cases, map_query, read_with, target_with_producer};
 use crate::forge_l5fx_emit::FIXTURE;

@@ -10,16 +10,18 @@ import pytest
 
 from pietto.cli import main as cli_main
 
-# Twenty lines, as in the Gate-1 probes: the Collect read is 20:18, so a
-# body's first line is 22, its Unnest let usually 23 (argument 23:20) and its
-# JOIN 24.
+# Twenty-two lines: the Collect read is 22:18, so a
+# body's first line is 24, its Unnest let usually 25 (argument 25:20) and its
+# JOIN 26.
 HEAD = """shape Customer:
     id: Int
     name: Text
+    id_key = unique(id)
 shape Order:
     id: Int
     customer_id: Int
     total: Int
+    id_key = unique(id)
 source customers: Customer = postgres.table("customers")
 source orders: Order = postgres.table("orders")
 query parent:
@@ -70,7 +72,9 @@ def _checked(
     root = _root(tmp_path, sources)
     code = cli_main(["check", "--project", str(root), "--format", "json"])
     document = json.loads(capsys.readouterr().out)
-    assert code == (1 if document["diagnostics"] else 0)
+    assert code == int(
+        any(item["severity"] == "error" for item in document["diagnostics"])
+    )
     return [
         (
             item["code"],
@@ -106,7 +110,7 @@ def test_an_unnest_name_that_a_relation_also_has_stays_ambiguous(
             + "    select:\n        id = parent.id\n"
             + _query("from orders", "select:", "    id", name="o")
         },
-    ) == [("PIE-S2604", 24, 5, "Ambiguous JOIN input: o", None)]
+    ) == [("PIE-S2604", 26, 5, "Ambiguous JOIN input: o", None)]
 
 
 # --- AC-03: an admitted Unnest checks like any other JOIN (D-S06-1) ---
@@ -135,10 +139,14 @@ def test_an_admitted_unnest_checks(
         "select:",
         "    id = parent.id",
         "    total = o.total",
-        "order by total desc",
+        "order by total desc, parent.id",
         "limit 3",
     )
-    assert _checked(capsys, tmp_path, {"main.pietto": source}) == []
+    # A WHERE that asks for a match of the left join is a warning, not an error.
+    warned = ["PIE-S2383"] if "where o.total > 10" in join else []
+    assert [
+        code for code, *_ in _checked(capsys, tmp_path, {"main.pietto": source})
+    ] == warned
 
 
 @pytest.mark.parametrize(
@@ -302,15 +310,15 @@ def test_the_language_example_checks(
     [
         (
             ("cross join o", "where o.missing > 1", "select:", "    id = parent.id"),
-            [("PIE-S2102", 25, 11, "Unknown field: o.missing")],
+            [("PIE-S2102", 27, 11, "Unknown field: o.missing")],
         ),
         (
             ("cross join o", "select:", "    id = parent.id", "    m = o.missing"),
-            [("PIE-S2102", 27, 13, "Unknown field: o.missing")],
+            [("PIE-S2102", 29, 13, "Unknown field: o.missing")],
         ),
         (
             ("left join o on o.missing == 1", "select:", "    id = parent.id"),
-            [("PIE-S2335", 24, 20, "JOIN ON reference is unknown: o.missing")],
+            [("PIE-S2335", 26, 20, "JOIN ON reference is unknown: o.missing")],
         ),
         (
             (
@@ -322,7 +330,7 @@ def test_the_language_example_checks(
             [
                 (
                     "PIE-S2805",
-                    25,
+                    27,
                     column,
                     "Nested relation field parent.nested cannot be read in WHERE: "
                     "a collected relation has no comparison, ordering, grouping or "
@@ -334,7 +342,7 @@ def test_the_language_example_checks(
         (
             # `o` has an `id` too, so a bare `id` names no one input.
             ("cross join o", "select:", "    id", "    total = o.total"),
-            [("PIE-S2335", 26, 9, "Ambiguous field: id; write parent.id or o.id")],
+            [("PIE-S2335", 28, 9, "Ambiguous field: id; write parent.id or o.id")],
         ),
     ],
     ids=[
@@ -438,7 +446,7 @@ REFUSED = {
         (*STD, "right join o on True", "select:", "    total = o.total"),
         [
             (
-                24,
+                26,
                 5,
                 "Unnest o can be joined only by cross, inner or left join.",
                 "Write `cross join o`, `inner join o on ...` or `left join o on True`.",
@@ -449,7 +457,7 @@ REFUSED = {
         (*STD, "full join o on True", "select:", "    total = o.total"),
         [
             (
-                24,
+                26,
                 5,
                 "Unnest o can be joined only by cross, inner or left join.",
                 "Write `cross join o`, `inner join o on ...` or `left join o on True`.",
@@ -458,7 +466,7 @@ REFUSED = {
     ),
     "two-joins": (
         (*STD, "cross join o", "cross join o", "select:", "    id = parent.id"),
-        [(25, 5, "Unnest o is joined more than once: one JOIN reads an Unnest.", None)],
+        [(27, 5, "Unnest o is joined more than once: one JOIN reads an Unnest.", None)],
     ),
     "group-by": (
         (
@@ -469,15 +477,15 @@ REFUSED = {
             "    id = parent.id",
             "    n = count()",
         ),
-        [(23, 5, _beside("GROUP BY"), None)],
+        [(25, 5, _beside("GROUP BY"), None)],
     ),
     "aggregate": (
         (*STD, "cross join o", "select:", "    n = count()"),
-        [(23, 5, _beside("an aggregate"), None)],
+        [(25, 5, _beside("an aggregate"), None)],
     ),
     "having": (
         (*STD, "cross join o", "select:", "    id = parent.id", "having count() > 1"),
-        [(23, 5, _beside("HAVING"), None)],
+        [(25, 5, _beside("HAVING"), None)],
     ),
     "window": (
         (
@@ -487,7 +495,7 @@ REFUSED = {
             "    id = parent.id",
             "    r = row_number() window(order by o.total)",
         ),
-        [(23, 5, _beside("a window"), None)],
+        [(25, 5, _beside("a window"), None)],
     ),
     "qualify": (
         (
@@ -497,11 +505,11 @@ REFUSED = {
             "    id = parent.id",
             "qualify row_number() window(order by parent.id) == 1",
         ),
-        [(23, 5, _beside("QUALIFY"), None)],
+        [(25, 5, _beside("QUALIFY"), None)],
     ),
     "distinct": (
         (*STD, "cross join o", "select distinct:", "    id = parent.id"),
-        [(23, 5, _beside("SELECT DISTINCT"), None)],
+        [(25, 5, _beside("SELECT DISTINCT"), None)],
     ),
     "any": (
         (
@@ -511,7 +519,7 @@ REFUSED = {
             "select:",
             "    id = parent.id",
         ),
-        [(23, 5, _beside("any(...)"), None)],
+        [(25, 5, _beside("any(...)"), None)],
     ),
     "collect-other": (
         (
@@ -526,7 +534,7 @@ REFUSED = {
             "    id = parent.id",
             "    ks = collect k",
         ),
-        [(28, 5, _beside("a Collect read"), None)],
+        [(30, 5, _beside("a Collect read"), None)],
     ),
     "two-unnests": (
         (
@@ -538,8 +546,8 @@ REFUSED = {
             "    id = parent.id",
         ),
         [
-            (23, 5, _beside("another Unnest"), None),
-            (24, 5, _beside("another Unnest", "o2"), None),
+            (25, 5, _beside("another Unnest"), None),
+            (26, 5, _beside("another Unnest", "o2"), None),
         ],
     ),
     "unnest-of-unnest": (
@@ -552,8 +560,8 @@ REFUSED = {
             "    id = parent.id",
         ),
         [
-            (23, 5, _beside("another Unnest"), None),
-            (25, 5, _beside("another Unnest", "o2"), None),
+            (25, 5, _beside("another Unnest"), None),
+            (27, 5, _beside("another Unnest", "o2"), None),
         ],
     ),
     "right-before": (
@@ -568,7 +576,7 @@ REFUSED = {
         ),
         [
             (
-                25,
+                27,
                 5,
                 _beside("a RIGHT or FULL JOIN that may null-extend parent"),
                 None,
@@ -587,7 +595,7 @@ REFUSED = {
             "select:",
             "    total = o.total",
         ),
-        [(25, 5, _beside("a RIGHT or FULL JOIN that may null-extend p"), None)],
+        [(27, 5, _beside("a RIGHT or FULL JOIN that may null-extend p"), None)],
     ),
     "relation-let": (
         (
@@ -603,7 +611,7 @@ REFUSED = {
         ),
         [
             (
-                24,
+                26,
                 9,
                 "Unnest o is not yet available in a relation let: unnest in the "
                 "table or query itself.",
@@ -619,7 +627,7 @@ REFUSED = {
             "select:",
             "    t = o.total",
         ),
-        [(23, 5, _read("from"), _REFUSED_USE)],
+        [(25, 5, _read("from"), _REFUSED_USE)],
     ),
     "join-before-let": (
         (
@@ -630,19 +638,19 @@ REFUSED = {
             "select:",
             "    id = parent.id",
         ),
-        [(23, 5, _read("a JOIN written before the let"), _REFUSED_USE)],
+        [(25, 5, _read("a JOIN written before the let"), _REFUSED_USE)],
     ),
     "exists": (
         (*STD, "cross join o", "where exists o", "select:", "    id = parent.id"),
-        [(25, 11, _read("exists"), _REFUSED_USE)],
+        [(27, 11, _read("exists"), _REFUSED_USE)],
     ),
     "scalar": (
         (*STD, "cross join o", "select:", "    x = scalar o.total"),
-        [(26, 13, _read("scalar"), _REFUSED_USE)],
+        [(28, 13, _read("scalar"), _REFUSED_USE)],
     ),
     "in": (
         (*STD, "cross join o", "where parent.id in o", "select:", "    x = parent.id"),
-        [(25, 11, _read("in"), _REFUSED_USE)],
+        [(27, 11, _read("in"), _REFUSED_USE)],
     ),
     "not-in": (
         (
@@ -652,11 +660,11 @@ REFUSED = {
             "select:",
             "    x = parent.id",
         ),
-        [(25, 11, _read("not in"), _REFUSED_USE)],
+        [(27, 11, _read("not in"), _REFUSED_USE)],
     ),
     "collect": (
         (*STD, "cross join o", "select:", "    x = parent.id", "    again = collect o"),
-        [(27, 17, _read("collect"), _REFUSED_USE)],
+        [(29, 17, _read("collect"), _REFUSED_USE)],
     ),
     "set-operation": (
         (
@@ -671,7 +679,7 @@ REFUSED = {
             "select:",
             "    id = parent.id",
         ),
-        [(27, 22, _read("a set operation"), _REFUSED_USE)],
+        [(29, 22, _read("a set operation"), _REFUSED_USE)],
     ),
     "let": (
         (
@@ -682,7 +690,7 @@ REFUSED = {
             "select:",
             "    id = parent.id",
         ),
-        [(24, 5, _read("a let"), _REFUSED_USE)],
+        [(26, 5, _read("a let"), _REFUSED_USE)],
     ),
 }
 
@@ -719,7 +727,7 @@ def test_a_capture_line_of_an_unnest_is_one_pie_s2807(
         "        total = o.total\n"
     )
     assert _checked(capsys, tmp_path, {"main.pietto": source}) == [
-        ("PIE-S2807", 23, 9, _read("a capture line"), _REFUSED_USE)
+        ("PIE-S2807", 25, 9, _read("a capture line"), _REFUSED_USE)
     ]
 
 
@@ -773,7 +781,7 @@ def _not_visible(argument: str, binding: str) -> str:
 ARGUMENTS = {
     "unknown-binding": (
         ("from parent", "let o = unnest(nobody.nested)", "cross join o"),
-        [(23, 20, _not_visible("nobody.nested", "nobody"), _NOT_BEFORE)],
+        [(25, 20, _not_visible("nobody.nested", "nobody"), _NOT_BEFORE)],
     ),
     "later-binding": (
         (
@@ -783,11 +791,11 @@ ARGUMENTS = {
             "inner join pp on customers.id == pp.id",
             "cross join o",
         ),
-        [(23, 20, _not_visible("pp.nested", "pp"), _NOT_BEFORE)],
+        [(25, 20, _not_visible("pp.nested", "pp"), _NOT_BEFORE)],
     ),
     "let-before-from": (
         ("let o = unnest(parent.nested)", "from parent", "cross join o"),
-        [(22, 20, _not_visible("parent.nested", "parent"), _NOT_BEFORE)],
+        [(24, 20, _not_visible("parent.nested", "parent"), _NOT_BEFORE)],
     ),
     "right-join-target": (
         (
@@ -797,13 +805,13 @@ ARGUMENTS = {
             "let o = unnest(p.nested)",
             "cross join o",
         ),
-        [(25, 20, _not_visible("p.nested", "p"), _NOT_BEFORE)],
+        [(27, 20, _not_visible("p.nested", "p"), _NOT_BEFORE)],
     ),
     "from-alias-name": (
         ("let p = parent", "from p", "let o = unnest(parent.nested)", "cross join o"),
         [
             (
-                24,
+                26,
                 20,
                 "Unnest argument parent.nested is not available: FROM reads parent "
                 "as p; write `unnest(p.nested)`.",
@@ -819,7 +827,7 @@ ARGUMENTS = {
         ),
         [
             (
-                23,
+                25,
                 20,
                 "Unnest argument n.nested is not available: n is a table function, "
                 "which has no nested fields.",
@@ -863,33 +871,33 @@ SERIES = (
 FIELDS = {
     "unknown-field": (
         HEAD + _query("from parent", "let o = unnest(parent.missing)", "cross join o"),
-        [("PIE-S2102", 23, 20, "Unknown field: parent.missing")],
+        [("PIE-S2102", 25, 20, "Unknown field: parent.missing")],
     ),
     "scalar-field": (
         HEAD + _query("from parent", "let o = unnest(parent.id)", "cross join o"),
-        [("PIE-S2806", 23, 20, _field_type("parent.id", "id", "parent", "Int"))],
+        [("PIE-S2806", 25, 20, _field_type("parent.id", "id", "parent", "Int"))],
     ),
     "joined-producer-unknown-field": (
         JOINED_HEAD
         + _query("from parent", "let o = unnest(parent.missing)", "cross join o"),
-        [("PIE-S2102", 25, 20, "Unknown field: parent.missing")],
+        [("PIE-S2102", 27, 20, "Unknown field: parent.missing")],
     ),
     "joined-producer-scalar-field": (
         JOINED_HEAD
         + _query("from parent", "let o = unnest(parent.id)", "cross join o"),
-        [("PIE-S2806", 25, 20, _field_type("parent.id", "id", "parent", "Int"))],
+        [("PIE-S2806", 27, 20, _field_type("parent.id", "id", "parent", "Int"))],
     ),
     "set-producer-unknown-field": (
         SET_HEAD + _query("from both", "let o = unnest(both.missing)", "cross join o"),
-        [("PIE-S2102", 25, 20, "Unknown field: both.missing")],
+        [("PIE-S2102", 27, 20, "Unknown field: both.missing")],
     ),
     "series-let-scalar-field": (
         HEAD + _query(*SERIES, "let o = unnest(v.n)", "cross join o"),
-        [("PIE-S2806", 27, 20, _field_type("v.n", "n", "v", "Int"))],
+        [("PIE-S2806", 29, 20, _field_type("v.n", "n", "v", "Int"))],
     ),
     "series-let-unknown-field": (
         HEAD + _query(*SERIES, "let o = unnest(v.missing)", "cross join o"),
-        [("PIE-S2102", 27, 20, "Unknown field: v.missing")],
+        [("PIE-S2102", 29, 20, "Unknown field: v.missing")],
     ),
 }
 
@@ -925,7 +933,7 @@ def test_an_unnest_field_that_is_no_typed_collect_output_reports_once(
                 *(
                     (
                         "PIE-S2805",
-                        22,
+                        24,
                         column,
                         "Set operand parent outputs nested relation field nested: a "
                         "set operation over a collected relation is not available.",
@@ -943,9 +951,9 @@ def test_an_unnest_field_that_is_no_typed_collect_output_reports_once(
             [
                 (
                     "PIE-S2333",
-                    10,
-                    1,
-                    "Project relation semantic completion is unavailable: parent; a None output has no type in a project: select a typed value that may be None instead, such as `x if test else None` with a typed `x`, or a field of a typed VALUES let",
+                    23,
+                    13,
+                    "A None output has no type in a project: select a typed value that may be None instead, such as `x if test else None` with a typed `x`, or a field of a typed VALUES let",
                 )
             ],
         ),
@@ -970,11 +978,15 @@ def test_an_unnest_field_whose_producer_reports_its_own_error_reports_nothing(
     )
 
 
+@pytest.mark.parametrize("output", ["", "        z = None\n"], ids=["", "none-output"])
 def test_an_unnest_of_a_refused_collect_reports_only_the_producer_error(
     tmp_path: Path,
+    output: str,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    source = HEAD.replace("        order by id\n", "") + _query(
+    # The None output of the relation is no proven cause, so its fallback stays out too.
+    source = HEAD.replace("        order by id\n", "") + output
+    source += _query(
         "from parent",
         "let o = unnest(parent.nested)",
         "cross join o",
@@ -986,7 +998,124 @@ def test_an_unnest_of_a_refused_collect_reports_only_the_producer_error(
         for code, line, column, _, _ in _checked(
             capsys, tmp_path, {"main.pietto": source}
         )
-    ] == [("PIE-S2804", 19, 18)]
+    ] == [("PIE-S2804", 21, 18)]
+
+
+@pytest.mark.parametrize(
+    ("where", "order", "ends"),
+    [
+        ("where lines.order_id == orders.id", "seq", None),
+        ("where lines.order_id == orders.id", "amount", "`seq`"),
+        # Without the test, a list holds the lines of every order.
+        ("", "seq", "`order_id`"),
+        ("", "order_id, seq", None),
+        ("", "amount", None),
+    ],
+)
+def test_a_collect_needs_an_order_whose_ties_change_no_list(
+    tmp_path: Path,
+    where: str,
+    order: str,
+    ends: str | None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    selected = "amount" if (where, order) == ("", "amount") else "seq, amount"
+    source = (
+        "shape Order:\n    id: Int\n    order_key = unique(id)\n\n"
+        "shape Line:\n    order_id: Int\n    seq: Int\n    amount: Int\n"
+        "    line_key = unique(order_id, seq)\n\n"
+        'source orders: Order = postgres.table("orders")\n'
+        'source lines: Line = postgres.table("lines")\n\n'
+        "query result:\n    let own:\n        capture orders\n"
+        "        from lines\n"
+        + (f"        {where}\n" if where else "")
+        + f"        select {selected}\n        order by {order}\n"
+        "    from orders\n    select orders.id, own = collect own\n"
+    )
+    found = _checked(capsys, tmp_path, {"main.pietto": source})
+    assert [code for code, *_ in found] == ([] if ends is None else ["PIE-S2804"])
+    if ends is not None:
+        assert f"in let own, end it with {ends}" in str(found[0][-1])
+
+
+@pytest.mark.parametrize(
+    ("let", "expected"),
+    [
+        (
+            "    let own:\n        union all:\n            from orders\n"
+            "            from orders\n",
+            "Relation let own read by `collect` has no ORDER BY, and a set operation and "
+            "a VALUES body take none: read own with `from` in another let that ends in "
+            "`order by`, and collect that let.",
+        ),
+        (
+            "    let own:\n        values(id: Int):\n            1\n            2\n",
+            "Relation let own read by `collect` has no ORDER BY, and a set operation and "
+            "a VALUES body take none: read own with `from` in another let that ends in "
+            "`order by`, and collect that let.",
+        ),
+        (
+            "    let own:\n        from orders\n        let c = customers\n"
+            "        inner join c on c.id == orders.customer_id\n"
+            "        select orders.id, c.name\n",
+            "Relation let own read by `collect` has no ORDER BY: add `order by` to own and "
+            "end it with a unique field, such as a key, because rows that tie on every key "
+            "have no promised order.",
+        ),
+    ],
+    ids=["set", "values", "join"],
+)
+def test_a_collected_let_without_an_order_names_its_way(
+    tmp_path: Path, let: str, expected: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    source = f"{HEAD}query result:\n{let}    from customers\n"
+    source += "    select id, own = collect own\n"
+    line = source.count("\n")
+    assert _located(_checked(capsys, tmp_path, {"main.pietto": source})) == [
+        ("PIE-S2804", line, 22, expected)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("joined", "expected"),
+    [
+        ("on c.nope == orders.customer_id", ("PIE-S2335", 26, 21)),
+        ("on c.id == orders.customer_id", None),
+    ],
+    ids=["fails", "completes"],
+)
+def test_a_list_of_joined_rows_reports_only_what_its_relation_reports(
+    tmp_path: Path,
+    joined: str,
+    expected: tuple[str, int, int] | None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source = HEAD + _query(
+        "from orders",
+        "let c = customers",
+        f"inner join c {joined}",
+        "select orders.id, orders.customer_id, c.name, twice = orders.total * 2",
+        name="named",
+    )
+    source += _query(
+        "let own:",
+        "    capture customers",
+        "    from named",
+        "    where named.customer_id == customers.id",
+        "    select id, name, twice",
+        "    order by id",
+        "from customers",
+        "select id, own = collect own",
+        name="listed",
+    )
+    source += _query(
+        "from listed",
+        "let o = unnest(listed.own)",
+        "left join o on o.twice > 1",
+        "select listed.id, o.name",
+    )
+    found = _located(_checked(capsys, tmp_path, {"main.pietto": source}))
+    assert [item[:3] for item in found] == ([] if expected is None else [expected])
 
 
 @pytest.mark.parametrize(
@@ -995,22 +1124,22 @@ def test_an_unnest_of_a_refused_collect_reports_only_the_producer_error(
         (
             "parent.id",
             "cross join o on True",
-            [("PIE-S2806", 23, 20), ("PIE-S2336", 24, 5)],
+            [("PIE-S2806", 25, 20), ("PIE-S2336", 26, 5)],
         ),
         (
             "parent.zzz",
             "cross join o on True",
-            [("PIE-S2102", 23, 20), ("PIE-S2336", 24, 5)],
+            [("PIE-S2102", 25, 20), ("PIE-S2336", 26, 5)],
         ),
         (
             "parent.id",
             "inner join o on parent.id",
-            [("PIE-S2806", 23, 20), ("PIE-S2202", 24, 21)],
+            [("PIE-S2806", 25, 20), ("PIE-S2202", 26, 21)],
         ),
         (
             "parent.id",
             'inner join o on parent.id + "x"',
-            [("PIE-S2806", 23, 20), ("PIE-S2105", 24, 21)],
+            [("PIE-S2806", 25, 20), ("PIE-S2105", 26, 21)],
         ),
     ],
 )
@@ -1070,7 +1199,7 @@ def test_an_unnest_of_a_binding_that_is_not_one_relation_keeps_its_join_diagnost
     assert unnest == alias
     # The JOIN follows the reported failure of an earlier input or JOIN, as
     # any JOIN does, so it reports nothing of its own.
-    assert 23 + len(before) not in {item[1] for item in alias}
+    assert 25 + len(before) not in {item[1] for item in alias}
 
 
 def test_a_header_parameter_named_like_an_unnest_field_collides_as_after_an_alias_let(
@@ -1097,7 +1226,7 @@ def test_a_header_parameter_named_like_an_unnest_field_collides_as_after_an_alia
     )
     collision = (
         "PIE-S2354",
-        21,
+        23,
         16,
         "Query parameter name is also a field, let, relation, output or window name.",
     )
@@ -1138,13 +1267,12 @@ def test_a_right_join_after_an_unnest_reports_what_it_reports_after_an_alias_let
     )
     assert unnest == alias
     assert alias == [
-        ("PIE-S2335", 26, 5, "JOIN source binding is unknown.", unnest[0][4]),
+        ("PIE-S2335", 28, 5, "JOIN source binding is unknown.", unnest[0][4]),
         (
             "PIE-S2333",
-            26,
+            28,
             5,
-            "Project relation semantic completion is unavailable: expanded (JOIN r: "
-            "write `on` with the condition that matches parent or o to orders)",
+            "JOIN r: write `on` with the condition that matches parent or o to orders",
             unnest[1][4],
         ),
     ]
@@ -1162,7 +1290,7 @@ def test_an_unnest_let_without_its_join_keeps_its_ordinary_call(
         for code, line, column, _, _ in _checked(
             capsys, tmp_path, {"main.pietto": source}
         )
-    ] == [("PIE-S2103", 23, 13), ("PIE-S2805", 23, 20)]
+    ] == [("PIE-S2103", 25, 13), ("PIE-S2805", 25, 20)]
 
 
 # --- AC-12, AC-13: one authority, one visibility rule, determinism ---
@@ -1196,10 +1324,10 @@ def test_unnest_checks_are_independent_of_their_order(
 @pytest.mark.parametrize(
     ("lines", "name", "line"),
     [
-        (("group by nested", "select nested, n = count()"), "nested", 26),
-        (("group by id, nested", "select id, y = nested, n = count()"), "y", 26),
-        (("group by nested", "select id = nested, n = count()"), "id", 26),
-        (("select y = nested, id",), "y", 25),
+        (("group by nested", "select nested, n = count()"), "nested", 28),
+        (("group by id, nested", "select id, y = nested, n = count()"), "y", 28),
+        (("group by nested", "select id = nested, n = count()"), "id", 28),
+        (("select y = nested, id",), "y", 27),
     ],
     ids=["key", "renamed-key", "key-named-as-a-field", "renamed-field"],
 )

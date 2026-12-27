@@ -1,0 +1,30 @@
+from "binding.pietto" import source orders, source customer, source nation, source lineitem
+from "types.pietto" import relationship OrderCustomer, relationship CustomerNation
+
+query a11_orders:
+    from orders
+    let c = customer
+    inner join c on OrderCustomer(orders, c)
+    let n = nation
+    inner join n on CustomerNation(c, n)
+    where n.n_name == "GERMANY"
+    select:
+        c_custkey = c.c_custkey
+        o_orderkey = orders.o_orderkey
+        o_orderdate = orders.o_orderdate
+        order_rank = row_number() window(partition by c.c_custkey order by orders.o_orderdate desc, orders.o_orderkey desc)
+    qualify order_rank <= 3
+
+query a11:
+    from a11_orders
+    let l = lineitem
+    inner join l on l.l_orderkey == a11_orders.o_orderkey
+    select:
+        c_custkey = a11_orders.c_custkey
+        order_rank = a11_orders.order_rank
+        o_orderkey = a11_orders.o_orderkey
+        o_orderdate = a11_orders.o_orderdate
+        l_linenumber = l.l_linenumber
+        l_quantity = l.l_quantity
+        l_extendedprice = l.l_extendedprice
+    order by c_custkey, order_rank, l_linenumber

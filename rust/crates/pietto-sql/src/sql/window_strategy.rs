@@ -16,11 +16,13 @@ use std::sync::Arc;
 
 use pietto_ir::ir::model::{
     ExpressionIR, NamedWindowDeclarationIR, NamedWindowLocalSpecIR, NamedWindowOccurrenceIR,
-    RelationIR, WindowUseKindIR,
+    NullabilityIR, RelationIR, WindowFrameBoundIR, WindowFrameBoundKindIR, WindowFrameIR,
+    WindowFrameUnitIR, WindowSpecIR, WindowUseKindIR,
 };
 use pietto_semantic::semantic::window_semantics::{FrameSide, frame_side, postgres_misreads_ties};
 
 use crate::sql::expressions::int_value;
+use crate::sql::mysql_expressions::is_builtin;
 use crate::sql::render::{SqlResultOf, value_error};
 
 /// py: `sql/window_strategy.py:37`
@@ -561,13 +563,8 @@ pub fn _shape_evidence(
 }
 
 /// py: `sql/window_strategy.py:443`
-pub fn _offset_bounds(
-    call: &std::sync::Arc<pietto_ir::ir::model::WindowCallIR>,
-) -> Vec<std::sync::Arc<pietto_ir::ir::model::WindowFrameBoundIR>> {
-    use pietto_ir::ir::model::WindowFrameBoundKindIR as Kind;
-    let Some(frame) = &call.spec.frame else {
-        return Vec::new();
-    };
+pub fn _offset_bounds(frame: &WindowFrameIR) -> Vec<Arc<WindowFrameBoundIR>> {
+    use WindowFrameBoundKindIR as Kind;
     [&frame.start, &frame.end]
         .into_iter()
         .filter(|bound| matches!(bound.kind, Kind::OffsetPreceding | Kind::OffsetFollowing))
@@ -581,14 +578,39 @@ pub const MYSQL_GROUPS_OFFSET_REFUSAL: &str = "MySQL does not support GROUPS fra
 /// py: `sql/window_strategy.py:459`
 pub const MYSQL_EXCLUDE_REFUSAL: &str = "MySQL does not support EXCLUDE CURRENT ROW, GROUP or TIES";
 
-/// py: `sql/window_strategy.py:462`
-pub fn range_offset_refusal(target_name: &str) -> String {
-    format!(
-        "{target_name} RANGE offsets are not supported in single-file emit-sql; \
-         use ROWS, RANGE without an offset, or emit-sql --project with a \
-         nonnegative Int literal offset and one non-null Int ORDER key stored in \
-         at most 32 bits"
-    )
+fn target_name(dialect: WindowTargetDialect) -> &'static str {
+    match dialect {
+        WindowTargetDialect::Postgresql => "PostgreSQL",
+        WindowTargetDialect::Mysql => "MySQL",
+    }
+}
+
+/// Why `dialect` does not take the RANGE offset of the window `spec`, if it has one: the offset is
+/// counted from one Int key, and MySQL has no place for the second key that puts `None` last.
+pub(crate) fn range_offset_refusal(
+    spec: &WindowSpecIR,
+    dialect: WindowTargetDialect,
+) -> Option<String> {
+    let frame = spec.frame.as_ref()?;
+    if frame.unit != WindowFrameUnitIR::Range || _offset_bounds(frame).is_empty() {
+        return None;
+    }
+    let target = target_name(dialect);
+    let [key] = &spec.order_by[..] else {
+        return Some(format!(
+            "{target} RANGE offsets need exactly one `order by` key"
+        ));
+    };
+    if !is_builtin(&key.expression, "Int") {
+        return Some(format!("{target} RANGE offsets need an Int `order by` key"));
+    }
+    (dialect == WindowTargetDialect::Mysql
+        && key.expression.value_type().nullability != NullabilityIR::NonNull)
+        .then(|| {
+            "MySQL RANGE offsets need an `order by` key that is never None: MySQL places None by \
+             a second key, which such a frame does not take"
+                .to_owned()
+        })
 }
 
 /// py: `sql/window_strategy.py:473`
@@ -600,14 +622,10 @@ pub fn _frame_is_supported(
     let Some(frame) = &call.spec.frame else {
         return (true, "function has no applicable frame".to_owned());
     };
-    let offsets = _offset_bounds(call);
-    let target_name = if dialect == WindowTargetDialect::Postgresql {
-        "PostgreSQL"
-    } else {
-        "MySQL"
-    };
-    if frame.unit == WindowFrameUnitIR::Range && !offsets.is_empty() {
-        return (false, range_offset_refusal(target_name));
+    let offsets = _offset_bounds(frame);
+    let target_name = target_name(dialect);
+    if let Some(refusal) = range_offset_refusal(&call.spec, dialect) {
+        return (false, refusal);
     }
     if dialect == WindowTargetDialect::Mysql
         && frame.unit == WindowFrameUnitIR::Groups
@@ -631,7 +649,7 @@ pub fn _frame_is_supported(
 }
 
 /// A bound's distance from the current row, None where it is unbounded.
-fn bound_distance(bound: &pietto_ir::ir::model::WindowFrameBoundIR) -> Option<i128> {
+pub(crate) fn bound_distance(bound: &pietto_ir::ir::model::WindowFrameBoundIR) -> Option<i128> {
     use pietto_ir::ir::model::WindowFrameBoundKindIR as Kind;
     let offset = bound.offset.as_ref().and_then(int_value);
     match bound.kind {
@@ -712,7 +730,7 @@ pub fn named_use_of(
     }
 }
 
-pub(super) fn window_spec_of(
+pub(crate) fn window_spec_of(
     expression: &ExpressionIR,
 ) -> &std::sync::Arc<pietto_ir::ir::model::WindowSpecIR> {
     match expression {
@@ -933,6 +951,7 @@ pub fn _runtime_semantic_value(
             expression: _runtime_semantic_value(&item.expression),
             direction: item.direction,
             direction_is_explicit: false,
+            nulls_first: item.nulls_first,
             span: span(),
         })
     };
@@ -981,6 +1000,7 @@ pub fn _runtime_semantic_value(
                 arguments: all(&node.arguments),
                 spec: spec(&node.spec),
                 named_use: None,
+                or_zero: node.or_zero,
             }))
         }
         ExpressionIR::AggregateCallIR(node) => {
@@ -996,10 +1016,12 @@ pub fn _runtime_semantic_value(
                         Arc::new(OrderItemIR {
                             expression: _runtime_semantic_value(&item.expression),
                             direction: item.direction,
+                            nulls_first: item.nulls_first,
                             span: span(),
                         })
                     })
                     .collect(),
+                or_zero: node.or_zero,
             }))
         }
         ExpressionIR::LiteralIR(node) => ExpressionIR::LiteralIR(Arc::new(LiteralIR {

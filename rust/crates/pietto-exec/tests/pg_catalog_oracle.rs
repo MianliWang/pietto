@@ -207,15 +207,18 @@ fn verify_catalog_matches_the_oracle() {
             &schemas,
             Some(&raw),
             &[],
+            &[],
+            &|| Ok(()),
+            &mut None,
         );
         let expected = get(&record, "out");
         let label = || line.chars().take(300).collect::<String>();
         match found {
-            Ok(paths) => {
+            Ok(closure) => {
                 let paths = Value::Array(
-                    paths
+                    (closure.paths)
                         .iter()
-                        .map(|(path, oid, inh, a, b, c)| {
+                        .map(|(path, oid, inh, a, b, c, _)| {
                             Value::Array(vec![
                                 Value::Array(path.iter().map(tagged).collect()),
                                 tagged(oid),
@@ -227,7 +230,14 @@ fn verify_catalog_matches_the_oracle() {
                         })
                         .collect(),
                 );
-                assert_eq!(&paths, expected, "{}", label());
+                // The oracle walked every path to a relation; one read of its definition is enough.
+                let mut first: Vec<Value> = Vec::new();
+                for path in arr(expected) {
+                    if !first.iter().any(|known| arr(known)[1..] == arr(path)[1..]) {
+                        first.push(path.clone());
+                    }
+                }
+                assert_eq!(paths, Value::Array(first), "{}", label());
                 accepted += 1;
             }
             Err(error) => {
@@ -235,6 +245,7 @@ fn verify_catalog_matches_the_oracle() {
                     VerifyError::Execution(e) => ("err", e.0),
                     VerifyError::Value(e) => ("value", e.0),
                     VerifyError::Python(class) => ("exc", class.to_owned()),
+                    VerifyError::Ended(raised) => panic!("nothing ends it: {raised:?}"),
                 };
                 assert!(has(expected, got.0), "{got:?}: {}", label());
                 assert_eq!(s(get(expected, got.0)), got.1, "{}", label());

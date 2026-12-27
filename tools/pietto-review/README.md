@@ -6,9 +6,9 @@ and do not ship in the Python wheel or extend the installed `pietto` CLI.
 
 | Task | Guide |
 | --- | --- |
-| Inventory SQL and dbt or convert one supported query for a selected dialect | [pietto-import](IMPORT.md) |
+| List SQL files, convert one supported query or compare two emission contracts | `pietto import` of the installed CLI ([import](../../docs/import.md)) |
+| Check a converted directory for edits | [pietto-import](IMPORT.md) |
 | Draft a contract from a catalog snapshot, a schema dump, dbt artifacts, an Arrow IPC file or a Parquet file | `pietto contract draft` of the installed CLI ([offline contracts](../../docs/spec/contract-snapshot-v1.md)) |
-| Compare two emission contracts and inspect affected keys | [Contract comparison](IMPORT.md#compare-two-contracts) |
 | Inspect the locked dependencies and Apache notice | [Dependency inventory](DEPENDENCIES.md) |
 | Locate data changes, schema changes, locks and transaction boundaries | [Script review](EFFECTS.md) |
 | Compare providers, transfer evidence and reader policies | [Review plans](PLAN.md) |

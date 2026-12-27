@@ -15,12 +15,17 @@
 use std::sync::Arc;
 
 use pietto_ast::ast_nodes::{
-    Ast, Definition, Expr, Id, LiteralValue, NameOrDotted, NodeId, NodeKind, QueryParameter,
+    Ast, Definition, Expr, Id, LiteralOrigin, LiteralValue, NameOrDotted, NodeId, NodeKind,
+    QueryParameter,
 };
 use pietto_diag::errors::Severity;
+use pietto_project_core::_project::model::ProjectResolvedTypeKind;
 use pietto_project_core::_project::module_catalog::{ProjectDeclarationOccurrence, occ_def_raw};
 use pietto_project_core::_project::project_completed_semantics::ProjectConcreteCompletedSemanticResult;
 use pietto_project_core::_project::project_completion::ProjectCompletionDependency;
+use pietto_project_core::_project::project_row_equivalence::{
+    ProjectRowEquivalenceField, column_type, selected_field, untyped_none,
+};
 use pietto_project_core::_project::row_expression_type_facts::project_row_field_to_semantic_value_type;
 use pietto_project_core::py::DefinitionOrValuesRelationDefEtcab6652 as OccDef;
 use pietto_qbir::_project::project_query_block_ir::{
@@ -44,7 +49,7 @@ use crate::_project::project_sql_plan::{
     entry_owner, operator_kind, select_def,
 };
 use crate::_project::project_sql_plan_literals::{
-    ProjectSQLFixedEnvelope, ProjectSQLLiteralPolicy,
+    ProjectSQLFixedEnvelope, ProjectSQLLiteralPolicy, ProjectSQLLiteralPosition,
 };
 use crate::_project::project_sql_plan_requirements::demand_ref;
 use crate::py::{
@@ -151,7 +156,7 @@ pub fn cause_raw(cause: &ProjectSQLCause) -> NodeId {
         TableFunctionRelationDef, UnnestRelationDef, DistinctClause, OrderByClause, LimitClause,
         JoinOnClause, SourceDef, TableDef, QueryDef, SetRelationDef, FromClause, JoinClause,
         SetOperand, SelectItem, LetBinding, WhereClause, Expression, SatisfyingClause, GroupByItem,
-        CaptureClause, QualifyClause,
+        CaptureClause, QualifyClause, OrderItem,
     })
 }
 
@@ -1910,13 +1915,15 @@ fn joined_resolution_ident(
 /// `site.occurrence` of any site, as its node.
 fn site_occurrence(site: &crate::_project::project_sql_plan_expressions::ProjectSQLSite) -> NodeId {
     use crate::_project::project_sql_plan_expressions::ProjectSQLSite as S;
-    use crate::py::{LetBindingOrWhereClauseOrSelectItem as R, SelectItemOrSatisfyingClause as A};
+    use crate::py::{
+        LetBindingOrWhereClauseOrSelectItemOrOrderItem as R, SelectItemOrSatisfyingClause as A,
+    };
     match site {
         S::ProjectSQLExpressionSite(s) => {
-            union_raw!(&s.occurrence; R { LetBinding, WhereClause, SelectItem })
+            union_raw!(&s.occurrence; R { LetBinding, WhereClause, SelectItem, OrderItem })
         }
         S::ProjectSQLJoinedSite(s) => {
-            union_raw!(&s.occurrence; R { LetBinding, WhereClause, SelectItem })
+            union_raw!(&s.occurrence; R { LetBinding, WhereClause, SelectItem, OrderItem })
         }
         S::ProjectSQLMatchSite(s) => s.occurrence.raw(),
         S::ProjectSQLAggregateSite(s) => {
@@ -1971,14 +1978,14 @@ pub fn _row_site(
             &s.block,
             s.role,
             s.ordinal,
-            union_raw!(&s.occurrence; crate::py::LetBindingOrWhereClauseOrSelectItem { LetBinding, WhereClause, SelectItem }),
+            union_raw!(&s.occurrence; crate::py::LetBindingOrWhereClauseOrSelectItemOrOrderItem { LetBinding, WhereClause, SelectItem, OrderItem }),
         ),
         S::ProjectSQLJoinedSite(s) => (
             &s.owner,
             &s.block,
             s.role,
             s.ordinal,
-            union_raw!(&s.occurrence; crate::py::LetBindingOrWhereClauseOrSelectItem { LetBinding, WhereClause, SelectItem }),
+            union_raw!(&s.occurrence; crate::py::LetBindingOrWhereClauseOrSelectItemOrOrderItem { LetBinding, WhereClause, SelectItem, OrderItem }),
         ),
         S::ProjectSQLMatchSite(s) => (&s.owner, &s.block, s.role, s.ordinal, s.occurrence.raw()),
         S::ProjectSQLAggregateSite(s) => (
@@ -2526,12 +2533,17 @@ pub fn _aggregate_structure(ast: &Ast, plan: &ProjectSQLPlan) -> Result<bool, Ra
         {
             return Ok(false);
         }
-        let empty = if original.mode == ProjectJoinedAggregationMode::Global {
+        let clause = crate::_project::project_sql_plan::select_def(ast, &owner.definition)
+            .and_then(|definition| definition.group_by_clause);
+        let sets = pietto_semantic::semantic::grouping_sets::sets_of(ast, clause);
+        let empty = if original.mode == ProjectJoinedAggregationMode::Global
+            || sets.iter().any(Vec::is_empty)
+        {
             ProjectSQLAggregateEmptyInput::OneGlobalRow
         } else {
             ProjectSQLAggregateEmptyInput::NoGroups
         };
-        if stage.empty_input != empty {
+        if stage.empty_input != empty || stage.sets != sets {
             return Ok(false);
         }
         let keys = window_of(&plan.group_keys, key_count, original.keys.len());
@@ -3568,6 +3580,7 @@ pub fn _whole_plan(
         ProjectSQLStagePortKind,
     };
     use crate::_project::project_sql_plan_joins::ProjectSQLJoinPortKind;
+    use crate::_project::project_sql_plan_results as results;
     use crate::_project::project_sql_plan_windows as windows;
     use crate::py::ProjectIRLogicalOperatorOccurrenceOrProjectIRQueryBlockOperatorOccurrenceEtcacc49c as Op;
     use crate::py::ProjectJoinedNamespaceReferenceResolutionOrProjectScalarReferenceResolutionEtc63aa29 as JR;
@@ -3738,6 +3751,16 @@ pub fn _whole_plan(
         (0_usize, 0_usize, 0_usize);
     let mut site_specs: Vec<(S, _SiteInputs)> = Vec::new();
     let mut root_by_site: HashMap<Ref, Option<Ref>> = HashMap::new();
+    let orderings = results::order_index(&plan.scope.completed)?;
+    let key_sources: HashMap<NodeId, Ref> = plan
+        .result_ports
+        .iter()
+        .filter(|p| p.role == results::ProjectSQLResultPortRole::Projection)
+        .filter_map(|p| match p.key {
+            results::ProjectSQLResultPortKey::OrderKey(key) => Some((key.raw(), p.source.clone())),
+            _ => None,
+        })
+        .collect();
     for definition in &definitions {
         let entry = &definition.entry;
         let owner = entry.owner();
@@ -4328,6 +4351,28 @@ pub fn _whole_plan(
                             });
                         }
                     }
+                    for (i, item, evidence) in results::projected_keys(ast, entry, &orderings)? {
+                        let (evidence, references) = match evidence {
+                            results::KeyEvidence::Row(evidence, references) => {
+                                (evidence, shared(&references))
+                            }
+                            results::KeyEvidence::Joined(evidence) => (
+                                Ev::ProjectConcreteJoinedNamespaceExpression(evidence.clone()),
+                                evidence
+                                    .resolutions
+                                    .iter()
+                                    .map(joined_resolution_ident)
+                                    .collect(),
+                            ),
+                        };
+                        specs.push(_RowSiteSpec {
+                            role: Role::Order,
+                            ordinal: i as i64,
+                            occurrence: Some(item.item.raw()),
+                            evidence: Some(evidence),
+                            references,
+                        });
+                    }
                 }
             }
             let mut local_sites: Vec<S> = Vec::new();
@@ -4366,6 +4411,13 @@ pub fn _whole_plan(
                         return ports_and_projections();
                     }
                     for site in &local_sites {
+                        // A projected ORDER BY key is the source of its hidden port.
+                        let key = site_occurrence(site);
+                        if ast.kind(key) == NodeKind::OrderItem {
+                            root_by_site
+                                .insert(site.r#ref().clone(), key_sources.get(&key).cloned());
+                            continue;
+                        }
                         let i = match site {
                             S::ProjectSQLExpressionSite(s) => s.ordinal,
                             S::ProjectSQLJoinedSite(s) => s.ordinal,
@@ -4382,7 +4434,7 @@ pub fn _whole_plan(
                         if let S::ProjectSQLExpressionSite(s) = site
                             && s.references.len() == 1
                         {
-                            let occurrence = union_raw!(&s.occurrence; crate::py::LetBindingOrWhereClauseOrSelectItem { LetBinding, WhereClause, SelectItem });
+                            let occurrence = union_raw!(&s.occurrence; crate::py::LetBindingOrWhereClauseOrSelectItemOrOrderItem { LetBinding, WhereClause, SelectItem, OrderItem });
                             let expression = child_node(ast, occurrence, "expression")?;
                             if matches!(
                                 ast.kind(expression),
@@ -4820,7 +4872,7 @@ pub fn _row_expressions(
     use crate::_project::project_sql_plan_windows::Reference as W;
     use pietto_project_core::_project::module_semantic_fact_preservation::{
         ProjectModuleCandidateBucketStatus as Status, ProjectModuleFactOccurrenceRole as FactRole,
-        ProjectModuleWhereReferenceRole as WhereRole,
+        ProjectModuleOrderReferenceRole as OrderRole, ProjectModuleWhereReferenceRole as WhereRole,
     };
     use pietto_project_core::_project::project_join_conditions::ProjectJoinReferenceState;
     use pietto_project_core::_project::project_scalar_namespaces::ProjectJoinedNamespaceReferenceResolution as N;
@@ -4835,6 +4887,7 @@ pub fn _row_expressions(
             Role::Let => ReferenceRole::ProjectModuleFactOccurrenceRole(FactRole::LetValue),
             Role::Select => ReferenceRole::ProjectModuleFactOccurrenceRole(FactRole::SelectValue),
             Role::Where => ReferenceRole::ProjectModuleWhereReferenceRole(WhereRole::WhereValue),
+            Role::Order => ReferenceRole::ProjectModuleOrderReferenceRole(OrderRole::OrderValue),
             _ => return Err(key_error()),
         })
     };
@@ -4852,6 +4905,29 @@ pub fn _row_expressions(
     let mut read_uses: Vec<Arc<crate::_project::project_sql_plan::ProjectSQLExpressionBlockUse>> =
         Vec::new();
     let mut read_captures: Vec<Arc<ProjectSQLCapture>> = Vec::new();
+    // All aggregates of one selection use the same reference ordinals, even when
+    // only one argument expands a relationship. Require its exact parent record.
+    let mut selections = HashMap::new();
+    for (site, _) in site_specs {
+        if let S::ProjectSQLAggregateSite(site) = site
+            && let A::ProjectAggregateExpressionAnalysis(analysis) = &site.evidence
+            && let Some(predicate) = &analysis.predicate_expression
+            && ast.get(analysis.item).expression != Expr::CallExpr(analysis.call(ast))
+        {
+            let Some(parent) = &predicate.parent else {
+                return Ok(false);
+            };
+            if !Arc::ptr_eq(&parent.owner, &site.owner)
+                || parent.context != analysis.item.raw()
+                || parent.authored != ast.get(analysis.item).expression
+                || selections
+                    .insert((id(&site.owner), analysis.item), parent)
+                    .is_some_and(|prior| !Arc::ptr_eq(prior, parent))
+            {
+                return Ok(false);
+            }
+        }
+    }
     for (site, incoming) in site_specs {
         let aggregate_site = match site {
             S::ProjectSQLAggregateSite(s) => Some(s),
@@ -5319,6 +5395,9 @@ pub fn _row_expressions(
                         }
                         let item_expression = ast.get(analysis.item).expression;
                         if Expr::CallExpr(call) != item_expression {
+                            let item_expression = selections
+                                .get(&(id(&s.owner), analysis.item))
+                                .map_or(item_expression, |record| record.expression);
                             let leaves = pietto_project_core::_project::row_expression_type_facts::scalar_field_reference_leaves(
                                 ast,
                                 item_expression,
@@ -5715,7 +5794,11 @@ pub fn _row_expressions(
                         .is_some_and(|p| Arc::ptr_eq(&v.parameter, p))
                         || ast.get(v.parameter.declaration).name != read.name
                         || *v.value_type
-                            != *query_parameter_value_type(ast, &read.type_name, read.nullability)
+                            != *query_parameter_value_type(
+                                &read.type_name,
+                                read.nullability,
+                                read.decimal,
+                            )
                         || *v.value_type != *v.parameter.value_type
                     {
                         return Ok(false);
@@ -6099,7 +6182,7 @@ fn occurrence_expression(
     site: &crate::_project::project_sql_plan_expressions::ProjectSQLSite,
 ) -> Result<Expr, Raised> {
     use crate::_project::project_sql_plan_expressions::ProjectSQLSite as S;
-    use crate::py::LetBindingOrWhereClauseOrSelectItem as Occ;
+    use crate::py::LetBindingOrWhereClauseOrSelectItemOrOrderItem as Occ;
     let occurrence = match site {
         S::ProjectSQLExpressionSite(s) => &s.occurrence,
         S::ProjectSQLJoinedSite(s) => &s.occurrence,
@@ -6111,6 +6194,7 @@ fn occurrence_expression(
         Occ::LetBinding(id) => ast.get(*id).expression,
         Occ::WhereClause(id) => ast.get(*id).expression,
         Occ::SelectItem(id) => ast.get(*id).expression,
+        Occ::OrderItem(id) => ast.get(*id).expression,
     })
 }
 
@@ -7403,13 +7487,13 @@ pub fn _order_input_linkage(
         ProjectModuleCandidateBucketStatus as Status, ProjectModuleOrderReferenceRole,
     };
     use pietto_project_core::_project::project_final_outputs::{
-        ProjectFinalOutputRoot as FinalRoot, ProjectNoJoinScalarStatus,
-        ProjectRelationOrderSource as S, ProjectRelationOrderingResult as Ordering,
-        ProjectRetainedTarget as T,
+        ProjectCompletedOutputSource as Output, ProjectFinalOutputRoot as FinalRoot,
+        ProjectNoJoinScalarStatus, ProjectRelationOrderSource as S,
+        ProjectRelationOrderingResult as Ordering, ProjectRetainedTarget as T,
     };
     use pietto_project_core::_project::project_scalar_namespaces::ProjectJoinedNamespaceReferenceResolution as J;
     use pietto_project_core::_project::project_scalar_references::_source_field_parts;
-    use pietto_project_core::py::ProjectModuleOrderReferenceFactOrProjectScalarReferenceResolutionEtc47d45b as Res;
+    use pietto_project_core::py::ProjectModuleExpressionReferenceFactOrProjectScalarReferenceResolutionEtc47d45b as Res;
     let name_raw = |e: &pietto_project_core::py::NameExprOrDottedNameExpr| union_raw!(e; pietto_project_core::py::NameExprOrDottedNameExpr { NameExpr, DottedNameExpr });
     let Some(Ordering::ProjectRelationOrdering(order)) = order else {
         return Ok(false);
@@ -7543,37 +7627,58 @@ pub fn _order_input_linkage(
                 vec![item.expression.raw()]
             }
             S::ProjectModuleSelectFact(s) => {
-                let Root::ProjectModuleRelationSemanticFacts(facts) = &source_root else {
-                    return Ok(false);
-                };
-                let Some(Rows::ProjectSQLRowAuthority(rows)) = rows else {
-                    return Ok(false);
-                };
                 let Expr::NameExpr(name) = item.expression else {
                     return Ok(false);
                 };
-                let name = &ast.get(name).name;
-                use pietto_project_core::_project::project_final_outputs::ProjectIntKey;
-                let Some(ty) = ProjectIntKey::projected_type(ast, s) else {
-                    return Ok(false);
+                let name = ast.get(name).name.as_str();
+                let index = usize::try_from(s.selected_output_ordinal).ok();
+                // The output at that position of the relation's own SELECT, with its type.
+                let output = match entry {
+                    E::ProjectIRCompletedQueryBlockOutput(e) => index
+                        .and_then(|i| e.semantic_entry.fields.get(i))
+                        .filter(|f| {
+                            matches!(
+                                f.source,
+                                Output::ProjectNoJoinScalarExpression(_)
+                                    | Output::ProjectConcreteJoinedNamespaceExpression(_)
+                            )
+                        })
+                        .map(|f| (&f.select_fact, &f.field)),
+                    _ => match &source_root {
+                        Root::ProjectModuleRelationSemanticFacts(facts) => index
+                            .and_then(|i| facts.select_facts.get(i))
+                            .filter(|f| f.aggregate_result_fact.is_none())
+                            .and_then(|f| Some((f, f.field.as_ref()?))),
+                        _ => None,
+                    },
                 };
-                let Some(index) = usize::try_from(s.selected_output_ordinal).ok() else {
-                    return Ok(false);
+                // An input field or a `let` name of the relation comes before its outputs.
+                let input = match rows {
+                    Some(Rows::ProjectSQLRowAuthority(rows)) => {
+                        rows.input_schema.fields.contains_key(name)
+                            || rows.let_scope.value_types.contains_key(name)
+                    }
+                    Some(Rows::ProjectSQLJoinedRowAuthority(rows)) => {
+                        let scope = &rows.namespaces.post_let;
+                        (scope.binding_environment.bindings.iter())
+                            .flat_map(|binding| &binding.fields)
+                            .any(|field| field.evidence.name == name)
+                            || (scope.let_values.iter())
+                                .any(|value| ast.get(value.occurrence.binding).name == name)
+                    }
+                    None => return Ok(false),
                 };
-                if !Arc::ptr_eq(&s.owner, &owner)
-                    || s.output_name.as_ref() != Some(name)
-                    || !rows
-                        .selections
-                        .get(index)
-                        .is_some_and(|x| Arc::ptr_eq(x, s))
-                    || !facts
-                        .select_facts
-                        .get(index)
-                        .is_some_and(|x| Arc::ptr_eq(x, s))
-                    || rows.input_schema.fields.contains_key(name)
-                    || !rows.let_scope.bindings.is_empty()
-                    || rows.let_scope.value_types.contains_key(name)
-                    || *ty != *item.value_type
+                if input
+                    || !Arc::ptr_eq(&s.owner, &owner)
+                    || s.output_name.as_deref() != Some(name)
+                    || !output.is_some_and(|(fact, field)| {
+                        Arc::ptr_eq(fact, s)
+                            && *project_row_field_to_semantic_value_type(
+                                field,
+                                field.nullability,
+                                false,
+                            ) == *item.value_type
+                    })
                 {
                     return Ok(false);
                 }
@@ -7634,13 +7739,15 @@ pub fn _order_input_linkage(
                     }
                 }
                 S::ProjectNoJoinScalarExpression(s) => {
-                    let Res::ProjectModuleOrderReferenceFact(resolution) = resolution else {
+                    let Res::ProjectModuleExpressionReferenceFact(resolution) = resolution else {
                         return Ok(false);
                     };
                     if !Arc::ptr_eq(&resolution.owner, &owner)
-                        || resolution.item != item.item
                         || name_raw(&resolution.expression) != r#use.expression.raw()
-                        || resolution.role != ProjectModuleOrderReferenceRole::OrderValue
+                        || resolution.role
+                            != pietto_project_core::py::Role::ProjectModuleOrderReferenceRole(
+                                ProjectModuleOrderReferenceRole::OrderValue,
+                            )
                         || resolution.container_ordinal != ordinal
                         || resolution.dependency_ordinal != position
                         || resolution.status != Status::Concrete
@@ -8065,7 +8172,7 @@ pub fn _equivalence_links(
         // shortcut: `value.parents is selected.type_sources` is compared element-wise.
         if parts(&value.selected).0 != selected_id
             || !Arc::ptr_eq(&value.types, &source.types)
-            || value.reason.is_some()
+            || value.reason.is_some() && !untyped_none(&value)
             || !_same(&value.parents, &type_sources)
         {
             return Ok(false);
@@ -8084,14 +8191,8 @@ pub fn _equivalence_links(
                 _ => return Ok(false),
             }
         }
-        if value.decimal.is_some() {
-            if let Some(parent) = value.parents.first() {
-                if !same_option(&value.decimal, &parent.decimal) {
-                    return Ok(false);
-                }
-            } else if value.decimal_type_expr.is_none() {
-                return Ok(false);
-            }
+        if !_decimal_follows(&value, &field) {
+            return Ok(false);
         }
         pending.extend(
             value
@@ -8108,6 +8209,7 @@ pub fn _result_structure(ast: &Ast, plan: &ProjectSQLPlan) -> Result<bool, Raise
     use crate::_project::project_sql_plan::{_operators, as_entry, strict_zip};
     use crate::_project::project_sql_plan_aggregation as aggregation;
     use crate::_project::project_sql_plan_expressions::{self as row, ProjectSQLStageKind};
+    use crate::_project::project_sql_plan_results::KeyPlace as Place;
     use crate::_project::project_sql_plan_results::{
         self as results, ProjectSQLResultKind as Kind, ProjectSQLResultPort as Port,
         ProjectSQLResultPortKey as PortKey, ProjectSQLResultPortRole as Role,
@@ -8117,8 +8219,8 @@ pub fn _result_structure(ast: &Ast, plan: &ProjectSQLPlan) -> Result<bool, Raise
     use ProjectSQLPlanRefKind as K;
     use pietto_ast::ast_nodes::Definition as D;
     use pietto_project_core::_project::project_final_outputs::{
-        ProjectDistinctOrderProof as Proof, ProjectRelationOrderingResult as Ordering,
-        ProjectRetainedTarget as Target,
+        ProjectDistinctOrderProof as Proof, ProjectRelationOrderSource as OrderSource,
+        ProjectRelationOrderingResult as Ordering, ProjectRetainedTarget as Target,
     };
     use pietto_qbir::_project::project_query_block_ir::{
         ProjectIRConcreteQueryBlockEntry as E, ProjectIRQueryBlockCardinality as Cardinality,
@@ -8142,6 +8244,7 @@ pub fn _result_structure(ast: &Ast, plan: &ProjectSQLPlan) -> Result<bool, Raise
     let port_key = |key: &PortKey| match key {
         PortKey::Port(p) => Ident::Shared(id(p)),
         PortKey::Stage(k) => stage_key_ident(k),
+        PortKey::OrderKey(item) => Ident::Node(item.raw()),
         PortKey::ValuesField(f) => Ident::Shared(id(f)),
         PortKey::SetField(f) => Ident::Shared(id(f)),
     };
@@ -8186,6 +8289,7 @@ pub fn _result_structure(ast: &Ast, plan: &ProjectSQLPlan) -> Result<bool, Raise
         };
     let scope = &plan.scope;
     let orderings = results::order_index(&scope.completed)?;
+    let key_values = results::projected_key_values(plan);
     let mut class_indexes: HashMap<usize, results::ClassTargetIndex> = HashMap::new();
     if !(_inventory(
         &plan.result_boundaries,
@@ -8459,24 +8563,40 @@ pub fn _result_structure(ast: &Ast, plan: &ProjectSQLPlan) -> Result<bool, Raise
                 .inputs
                 .as_ref()
                 .ok_or_else(|| Raised::new("TypeError", "'NoneType' object is not iterable"))?;
-            let mut seen: HashSet<Option<Ident>> = HashSet::new();
-            for r#use in inputs.iter().flatten() {
-                let key = results::order_key(r#use, aggregate)?
-                    .as_ref()
-                    .map(stage_key_ident);
-                if results::composition_order(r#use, aggregate)? || !seen.insert(key) {
+            for item in &order.items {
+                if results::key_place(ast, item, false) != Some(Place::Projected) {
                     continue;
                 }
-                let (Some(key), Some(source)) = (key, key.and_then(|k| pre_projection.get(&k)))
-                else {
-                    return Err(key_error());
-                };
                 specs.push((
-                    source.r#ref.clone(),
+                    key_values.get(&item.item).ok_or_else(key_error)?.clone(),
                     None,
-                    key,
-                    type_evidence_id(&source.type_evidence),
+                    Ident::Node(item.item.raw()),
+                    id(&item.value_type),
                 ));
+            }
+            let mut seen: HashSet<Option<Ident>> = HashSet::new();
+            for (item, uses) in order.items.iter().zip(inputs) {
+                if results::key_place(ast, item, false).is_some() {
+                    continue;
+                }
+                for r#use in uses {
+                    let key = results::order_key(r#use, aggregate)?
+                        .as_ref()
+                        .map(stage_key_ident);
+                    if results::composition_order(r#use, aggregate)? || !seen.insert(key) {
+                        continue;
+                    }
+                    let (Some(key), Some(source)) = (key, key.and_then(|k| pre_projection.get(&k)))
+                    else {
+                        return Err(key_error());
+                    };
+                    specs.push((
+                        source.r#ref.clone(),
+                        None,
+                        key,
+                        type_evidence_id(&source.type_evidence),
+                    ));
+                }
             }
         }
         let mut carried = take(&plan.result_ports, &mut c_ports, specs.len())?;
@@ -8674,8 +8794,15 @@ pub fn _result_structure(ast: &Ast, plan: &ProjectSQLPlan) -> Result<bool, Raise
                             if !Arc::ptr_eq(proof.item(), source) {
                                 return Ok(false);
                             }
-                            let visible_sources: Vec<Target> =
+                            let mut visible_sources: Vec<Target> =
                                 targets.iter().flatten().cloned().collect();
+                            // An output that the key names is a value of the merged row.
+                            if let OrderSource::ProjectModuleSelectFact(output) = &source.source {
+                                let output = Target::SelectItem(output.item);
+                                if !visible_targets.contains_key(&target_ident(&output)) {
+                                    visible_sources.push(output);
+                                }
+                            }
                             let requested_sources: Vec<Target> = original_uses
                                 .iter()
                                 .map(|u| u.determination_target.clone())
@@ -8685,7 +8812,8 @@ pub fn _result_structure(ast: &Ast, plan: &ProjectSQLPlan) -> Result<bool, Raise
                                     if !same_targets(shown, &visible_sources)
                                         || !same_targets(requested, &requested_sources)
                                         || requested_sources.iter().any(|t| {
-                                            !visible_targets.contains_key(&target_ident(t))
+                                            (visible_sources.iter())
+                                                .all(|v| target_ident(v) != target_ident(t))
                                         })
                                     {
                                         return Ok(false);
@@ -8781,6 +8909,23 @@ pub fn _result_structure(ast: &Ast, plan: &ProjectSQLPlan) -> Result<bool, Raise
                                 }
                             }
                         }
+                        let place = match requirement {
+                            Some(_) => None,
+                            None => results::key_place(ast, source, quotient.is_some()),
+                        };
+                        let key_port = match place {
+                            Some(Place::Selected(position)) => Some(at(inputs, position)?),
+                            Some(Place::Projected) => Some(
+                                *helpers
+                                    .get(&Ident::Node(source.item.raw()))
+                                    .ok_or_else(key_error)?,
+                            ),
+                            None => None,
+                        };
+                        let original_uses: &[_] = match key_port {
+                            Some(_) => &[],
+                            None => original_uses,
+                        };
                         let uses = take(&plan.order_uses, &mut c_uses, original_uses.len())?;
                         if !_same(
                             &item.uses,
@@ -8823,8 +8968,10 @@ pub fn _result_structure(ast: &Ast, plan: &ProjectSQLPlan) -> Result<bool, Raise
                                 return Ok(false);
                             }
                         }
-                        let leaves: Vec<Expr> =
-                            original_uses.iter().map(|u| u.expression).collect();
+                        let leaves: Vec<Expr> = match key_port {
+                            Some(_) => vec![source.expression],
+                            None => original_uses.iter().map(|u| u.expression).collect(),
+                        };
                         let nodes = row::scalar_nodes(ast, source.expression, &leaves, &|_| false)?;
                         let expressions =
                             take(&plan.order_expressions, &mut c_expressions, nodes.len())?;
@@ -8836,7 +8983,11 @@ pub fn _result_structure(ast: &Ast, plan: &ProjectSQLPlan) -> Result<bool, Raise
                             .iter()
                             .map(|u| (u.source.expression.raw(), u))
                             .collect();
-                        let value_ref = requirement.map_or(&item.expression, |r| &r.r#ref);
+                        let value_ref = match (requirement, key_port) {
+                            (Some(requirement), _) => &requirement.r#ref,
+                            (None, Some(port)) => &port.r#ref,
+                            (None, None) => &item.expression,
+                        };
                         if by_expression.len() != nodes.len()
                             || !Arc::ptr_eq(&item.expression, &at(expressions, 0)?.r#ref)
                             || !Arc::ptr_eq(&item.value, value_ref)
@@ -8848,6 +8999,7 @@ pub fn _result_structure(ast: &Ast, plan: &ProjectSQLPlan) -> Result<bool, Raise
                             let r#use = by_use.get(&node.raw());
                             let children: Vec<Ref> = match r#use {
                                 Some(_) => Vec::new(),
+                                None if key_port.is_some() => Vec::new(),
                                 None => row::scalar_children(ast, *node, &|_| false)?
                                     .iter()
                                     .map(|child| {
@@ -9183,7 +9335,9 @@ pub fn _set_type_evidence(
         if checked.contains(&id(&value)) {
             continue;
         }
-        if !types.as_ref().is_some_and(|t| Arc::ptr_eq(&value.types, t)) || !value.type_concrete() {
+        if !types.as_ref().is_some_and(|t| Arc::ptr_eq(&value.types, t))
+            || !(value.type_concrete() || untyped_none(&value))
+        {
             return Ok(false);
         }
         let (selected_type_sources, selected_field) = match &value.selected {
@@ -9269,14 +9423,8 @@ pub fn _set_type_evidence(
                 _ => return Ok(false),
             }
         }
-        if value.decimal.is_some() {
-            if let Some(parent) = value.parents.first() {
-                if !same_option(&value.decimal, &parent.decimal) {
-                    return Ok(false);
-                }
-            } else if value.decimal_type_expr.is_none() {
-                return Ok(false);
-            }
+        if !_decimal_follows(&value, selected_field) {
+            return Ok(false);
         }
         active.insert(id(&value));
         pending.push((value.clone(), true));
@@ -9291,6 +9439,43 @@ pub fn _set_type_evidence(
     Ok(true)
 }
 
+/// Whether the size of a Decimal is that of its declaration, the computed one of `field`, or one
+/// that holds each parent's values.
+fn _decimal_follows(
+    value: &pietto_project_core::_project::project_row_equivalence::ProjectRowEquivalenceField,
+    field: &pietto_project_core::_project::model::ProjectRowField,
+) -> bool {
+    let Some(decimal) = &value.decimal else {
+        return true;
+    };
+    if value.parents.is_empty() {
+        return value.decimal_type_expr.is_some()
+            || (field.resolved_type.digits.0).is_some_and(|digits| {
+                (digits.precision, digits.scale) == (decimal.precision, decimal.scale)
+            });
+    }
+    // The digits of each parent, 19 for an Int; one that is only None has none.
+    let int = |parent: &ProjectRowEquivalenceField| {
+        let own = &selected_field(&parent.selected).resolved_type;
+        own.name == "Int" && own.kind == ProjectResolvedTypeKind::Builtin
+    };
+    let parents: Option<Vec<_>> = (value.parents.iter())
+        .filter(|parent| !untyped_none(parent))
+        .map(|parent| match &parent.decimal {
+            Some(own) => Some((own.precision - own.scale, own.scale, own.precision)),
+            None => int(parent).then_some((19, 0, 19)),
+        })
+        .collect();
+    parents.is_some_and(|parents| {
+        let most = |part: fn(&(i64, i64, i64)) -> i64| parents.iter().map(part).max();
+        let (whole, places, widest) = (most(|own| own.0), most(|own| own.1), most(|own| own.2));
+        let (Some(whole), Some(places), Some(widest)) = (whole, places, widest) else {
+            return false;
+        };
+        decimal.scale == places && decimal.precision == (whole + places).min(widest.max(38))
+    })
+}
+
 /// py: `_project/project_sql_plan_verification.py:5765`
 pub fn _set_structure(ast: &Ast, plan: &ProjectSQLPlan) -> Result<bool, Raised> {
     use crate::_project::project_sql_plan_results::ProjectSQLResultPortKey as Key;
@@ -9298,7 +9483,6 @@ pub fn _set_structure(ast: &Ast, plan: &ProjectSQLPlan) -> Result<bool, Raised> 
     use pietto_ast::ast_nodes::{SetOperationKind, SetOperationQuantifier};
     use pietto_project_core::_project::model::ProjectRowResultRole;
     use pietto_project_core::_project::project_final_outputs::ProjectEffectiveOutputCompletionEntry as Entry;
-    use pietto_project_core::_project::project_row_equivalence::compatible_row_types;
     use pietto_project_core::py::ProjectCompletedOutputFieldOrProjectRowEquivalenceInput as Selected;
     use pietto_project_core::py::ProjectResolvedModuleRelationReferenceOrProjectRelationBindingOccurrenceEtc16094c as Evidence;
     use pietto_qbir::_project::project_query_block_ir::{
@@ -9593,7 +9777,9 @@ pub fn _set_structure(ast: &Ast, plan: &ProjectSQLPlan) -> Result<bool, Raised> 
                     || selected.field_position != j as i64
                     || !Arc::ptr_eq(&selected.identity, &canonical.identity)
                     || !Arc::ptr_eq(&selected.field, &canonical.field.evidence)
-                    || (body.requires_equivalence && evidence.reason.is_some())
+                    || (body.requires_equivalence
+                        && evidence.reason.is_some()
+                        && !untyped_none(evidence))
                     || !_set_type_evidence(
                         ast,
                         evidence,
@@ -9693,7 +9879,7 @@ pub fn _set_structure(ast: &Ast, plan: &ProjectSQLPlan) -> Result<bool, Raised> 
                 || !matches!(&ir_field.semantic_source, FieldSource::ProjectCompletedSetOutputField(f) if Arc::ptr_eq(f, field_image))
                 || !ir_field.final_identity.as_ref().is_some_and(|f| Arc::ptr_eq(f, &field_image.identity))
                 || !Arc::ptr_eq(&ir_field.evidence, &field_image.field)
-                || evidence.iter().any(|item| !compatible_row_types(first, item))
+                || column_type(&evidence).ok().as_ref() != Some(&*source.resolved_type)
             {
                 return Ok(false);
             }
@@ -10833,7 +11019,7 @@ pub fn _literal_schema(
     use crate::_project::project_sql_plan_expressions::ProjectSQLExpression as X;
     use crate::_project::project_sql_plan_literals::{
         ProjectSQLLiteralDisposition as Disposition, ProjectSQLLiteralReason as Why,
-        ProjectSQLLiteralRole as R, ProjectSQLLiteralTag, positions, same_value,
+        ProjectSQLLiteralRole as R, ProjectSQLLiteralTag, positions, same_value, text_places,
     };
     use ProjectSQLPlanRefKind as K;
     let scope = &plan.scope;
@@ -10879,8 +11065,22 @@ pub fn _literal_schema(
         .filter(|p| specialized_role(p.role))
         .map(|p| p.literal)
         .collect();
-    let mut bound = Vec::new();
-    let mut transports = indexmap::IndexMap::new();
+    // The literals of the source that the query reads once.
+    let mut once = std::collections::BTreeSet::new();
+    let mut written = std::collections::BTreeSet::new();
+    if policy != ProjectSQLLiteralPolicy::PreserveLiterals {
+        for position in &expected {
+            let literal = ast.written_literal(position.literal);
+            if written.insert(literal.clone()) {
+                once.insert(literal);
+            } else {
+                once.remove(&literal);
+            }
+        }
+    }
+    let mut reasons = Vec::with_capacity(expected.len());
+    // Where the constants and the `def` literals stand that some read has in the text.
+    let mut kept: std::collections::BTreeSet<_> = text_places(ast, plan).collect();
     for (site, position) in plan.literal_sites.iter().zip(&expected) {
         let actual = &site.position;
         // shortcut: the span is compared by value (a Rust span is a copied value, not an
@@ -10917,14 +11117,20 @@ pub fn _literal_schema(
         let mut reason = if position.role == R::WindowArgument {
             Some(Why::Specialized)
         } else if matches!(value, LiteralValue::None) {
-            Some(if builtin.is_some() {
+            let label = known.is_some_and(|t| t.resolved_type.kind == TypeKind::Enum);
+            Some(if builtin.is_some() || label {
                 Why::TypedNull
             } else {
                 Why::Null
             })
+        } else if position.counts_as_any_int(ast) {
+            Some(Why::DeclaredType)
         } else if policy == ProjectSQLLiteralPolicy::PreserveLiterals {
             Some(Why::Policy)
         } else if specialized_role(position.role)
+            || ast
+                .literal_origin(position.literal.raw())
+                .is_some_and(LiteralOrigin::is_fixed)
             || (matches!(value, LiteralValue::Int(n) if n.digit_count() == 19 && *n == i64::MIN.into())
                 && ast.replaced_literal(position.literal.raw()).is_none())
         {
@@ -10965,13 +11171,28 @@ pub fn _literal_schema(
             } else if !same_value(tag, value, value) {
                 Some(Why::ValueRepresentation)
             } else {
-                None
+                _numeric_reason(ast, position, tag)
             }
         } else {
             Some(Why::NonBuiltin)
         };
         if reason.is_none() && specialized.contains(&position.literal) {
             reason = Some(Why::Specialized);
+        }
+        if reason.is_none() && !once.contains(&ast.written_literal(position.literal)) {
+            reason = Some(Why::RepeatedOperand);
+        }
+        if reason.is_some() {
+            kept.extend(ast.declared_places(position.literal));
+        }
+        reasons.push(reason);
+    }
+    let mut bound = Vec::new();
+    let mut transports = indexmap::IndexMap::new();
+    for ((site, position), mut reason) in plan.literal_sites.iter().zip(&expected).zip(reasons) {
+        let declared = ast.declared_places(position.literal);
+        if reason.is_none() && declared.iter().any(|place| kept.contains(place)) {
+            reason = Some(Why::RepeatedOperand);
         }
         let disposition = if reason.is_none() {
             Disposition::Bound
@@ -11003,6 +11224,7 @@ pub fn _literal_schema(
                 .as_ref()
                 .is_some_and(|t| Arc::ptr_eq(&slot.value_type, t))
             || slot.tag.value() != slot.value_type.resolved_type.name
+            || slot.decimal != _slot_decimal(position, slot.tag)
             || !Arc::ptr_eq(&r#use.slot, slot)
             || !position
                 .expression
@@ -11041,6 +11263,151 @@ pub fn _literal_schema(
     }
     // `seen` is a subset of the transports, so equal sizes are set equality.
     Ok(seen.len() == transports.len())
+}
+
+/// The expression that reads a literal through its signs, and the operand that the literal is.
+fn _literal_reader(position: &ProjectSQLLiteralPosition) -> Option<(Expr, i64)> {
+    let mut reader = None;
+    for (around, operand) in &position.ancestry {
+        if !matches!(around, Expr::UnaryExpr(_)) {
+            reader = Some((*around, *operand));
+        }
+    }
+    reader
+}
+
+/// Whether a comparison reads a literal.
+fn _literal_compared(position: &ProjectSQLLiteralPosition) -> bool {
+    use pietto_ast::ast_nodes::NodeKind as K;
+    let comparisons = [K::ComparisonExpr, K::BetweenExpr, K::MembershipExpr];
+    _literal_reader(position).is_some_and(|(reader, _)| comparisons.contains(&reader.kind()))
+}
+
+/// The digits (before the point, after it) that an expression around a literal has beside a
+/// Decimal.
+fn _exact_digits(position: &ProjectSQLLiteralPosition, node: Expr) -> Option<(i64, i64)> {
+    let typed = position.types.get(&node)?;
+    match typed.digits.0 {
+        Some(digits) => Some((digits.precision - digits.scale, digits.scale)),
+        None => (typed.resolved_type.name == "Int").then_some((19, 0)),
+    }
+}
+
+/// The type of a slot: that of a Decimal's digits, but none where a comparison reads it.
+fn _slot_decimal(
+    position: &ProjectSQLLiteralPosition,
+    tag: crate::_project::project_sql_plan_literals::ProjectSQLLiteralTag,
+) -> Option<(i64, i64)> {
+    use crate::_project::project_sql_plan_literals::ProjectSQLLiteralTag as T;
+    let typed = tag == T::Decimal && !_literal_compared(position);
+    let (whole, places) = _exact_digits(position, Expr::LiteralExpr(position.literal))?;
+    typed.then_some((whole + places, places))
+}
+
+/// Why a number stays in the text beside other numbers: independently of the builder, from the
+/// expressions around it.
+#[must_use]
+pub fn _numeric_reason(
+    ast: &Ast,
+    position: &ProjectSQLLiteralPosition,
+    tag: crate::_project::project_sql_plan_literals::ProjectSQLLiteralTag,
+) -> Option<crate::_project::project_sql_plan_literals::ProjectSQLLiteralReason> {
+    use crate::_project::project_sql_plan_literals::{
+        ProjectSQLLiteralReason as Why, ProjectSQLLiteralTag as T,
+    };
+    let is = |node: Expr, name: &str| {
+        (position.types.get(&node)).is_some_and(|typed| {
+            typed.kind == ValueTypeKind::Known
+                && typed.resolved_type.kind == TypeKind::Builtin
+                && typed.resolved_type.name == name
+        })
+    };
+    if tag == T::Decimal && _literal_compared(position) {
+        let digits = _exact_digits(position, Expr::LiteralExpr(position.literal));
+        if digits.is_none_or(|(whole, places)| whole > 35 || places > 30) {
+            return Some(Why::ValueRepresentation);
+        }
+    }
+    if tag == T::Int
+        && let Some((reader, operand)) = _literal_reader(position)
+        && is(reader, "Decimal")
+        && (operand != 1 || !matches!(reader, Expr::ConditionalExpr(_)))
+    {
+        return Some(Why::CountedDigits);
+    }
+    // More digits than 38 and than each operand has: the exact value may not fit.
+    let too_many = |whole: i64, places: i64, operands: [(i64, i64); 2]| {
+        let widest = operands.iter().map(|(whole, places)| whole + places).max();
+        whole + places > widest.unwrap_or(0).max(38)
+    };
+    // Floats keep numbers of 15 digits apart, and one of these from each whole number.
+    let few_digits = |left: (i64, i64), right: (i64, i64)| {
+        let few = |side: (i64, i64)| side.0 + side.1 <= 15;
+        few((left.0.max(right.0), left.1.max(right.1)))
+            || left.1 == 0 && few(right)
+            || right.1 == 0 && few(left)
+    };
+    for &(around, operand) in &position.ancestry {
+        let twice = match around {
+            // A test for each bound, so that an exact one beside a Float stays exact.
+            Expr::BetweenExpr(id) if operand == 0 => {
+                let node = ast.get(id);
+                let number = |node: Expr| match node {
+                    Expr::LiteralExpr(id) => Some(&ast.get(id).value),
+                    _ => None,
+                };
+                // A bound that is None has no value to keep exact.
+                let exact = |node: Expr| {
+                    !matches!(number(node), Some(LiteralValue::None))
+                        && (is(node, "Int") || is(node, "Decimal"))
+                };
+                let bounds = [node.lower, node.upper];
+                exact(node.value)
+                    && bounds.iter().any(|bound| is(*bound, "Float"))
+                    && (bounds.iter().filter(|bound| exact(**bound))).any(|bound| {
+                        // The digits of a whole number are its own.
+                        let digits = |node: Expr| match number(node) {
+                            Some(LiteralValue::Int(value)) if is(node, "Int") => {
+                                Some((i64::try_from(value.digit_count()).ok()?, 0))
+                            }
+                            _ => _exact_digits(position, node),
+                        };
+                        (digits(node.value).zip(digits(*bound)))
+                            .is_none_or(|(value, bound)| !few_digits(value, bound))
+                    })
+            }
+            Expr::BinaryExpr(id) => {
+                let node = ast.get(id);
+                match (node.operator.as_str(), is(around, "Decimal")) {
+                    ("/" | "%", decimal) => decimal || tag == T::Decimal,
+                    ("*", false) => tag == T::Decimal && is(around, "Float"),
+                    (operator, true) => {
+                        let left = _exact_digits(position, node.left);
+                        let right = _exact_digits(position, node.right);
+                        left.zip(right).is_none_or(|(l, r)| match operator {
+                            "*" => too_many(l.0 + r.0, l.1 + r.1, [l, r]),
+                            _ => too_many(l.0.max(r.0) + 1, l.1.max(r.1), [l, r]),
+                        })
+                    }
+                    _ => false,
+                }
+            }
+            Expr::ConditionalExpr(id) if is(around, "Decimal") => {
+                let node = ast.get(id);
+                let branches = [node.when_true, node.when_false];
+                match branches.map(|branch| _exact_digits(position, branch)) {
+                    [Some(a), Some(b)] => too_many(a.0.max(b.0), a.1.max(b.1), [a, b]),
+                    _ => true,
+                }
+            }
+            Expr::CastExpr(_) => is(around, "Decimal"),
+            _ => false,
+        };
+        if twice {
+            return Some(Why::RepeatedOperand);
+        }
+    }
+    None
 }
 
 /// `a is b` for two optional shared objects.
@@ -11257,7 +11624,7 @@ pub fn _query_parameters(
             || actual.declaration != *parameter
             || actual.tag != r#type.name
             || *actual.value_type
-                != *query_parameter_value_type(ast, &r#type.name, r#type.nullability)
+                != *query_parameter_value_type(&r#type.name, r#type.nullability, actual.decimal)
         {
             return Ok(false);
         }
@@ -11563,16 +11930,6 @@ fn compiled_items(
     value.tuple().ok_or(SchemaError::Python("TypeError"))
 }
 
-/// The schema helpers read records by value: one plain copy of the compiled root's map.
-pub(crate) fn plain_records(
-    records: &crate::_project::project_sql_plan::CompiledRecords,
-) -> pietto_project_base::_project::project_compiled_schema::Records {
-    records
-        .iter()
-        .map(|(address, record)| ((**address).clone(), (**record).clone()))
-        .collect()
-}
-
 /// `a is b` over two reference tuples, length first.
 fn same_references(
     actual: &[Arc<
@@ -11624,9 +11981,8 @@ pub fn _verify_compiled_sql_plan(
     let ir = &plan.ir;
     let root = &ir.completed.root;
     let records = &root.records;
-    let plain = plain_records(records);
     let query = Value::Address(root.description.query.clone());
-    let active = selected_relations(&plain, compiled_record(records, &query)?)?;
+    let active = selected_relations(records, compiled_record(records, &query)?)?;
     // `plan.scope is ir.scope` holds by type; `plan.references is ir.references` compares the
     // plan's copy of the map entry by entry.
     need(
@@ -11910,14 +12266,11 @@ pub fn _verify_compiled_sql_plan(
             "PLAN_SITE",
         )?;
         let site_address = Value::Address(record.address.clone());
-        let mut originals = Vec::new();
-        for r in records.values() {
-            if matches!(r.address.kind.as_str(), "literal" | "null_literal")
-                && *r.get("site")? == site_address
-            {
-                originals.push(r);
-            }
-        }
+        let originals = [
+            records.with("literal", "site", &site_address)?,
+            records.with("null_literal", "site", &site_address)?,
+        ]
+        .concat();
         need(originals.len() == 1, "PLAN_SITE_LITERAL")?;
         let original = originals[0];
         let literal = &site.position.literal;
@@ -11966,7 +12319,11 @@ pub fn _verify_compiled_sql_plan(
                     &slot.r#ref,
                     compiled_reference(&plan.references, &Value::Address(record.address.clone()))?,
                 )
-                && value_is(record.get("tag")?, slot.tag.value()),
+                && value_is(record.get("tag")?, slot.tag.value())
+                && slot.decimal
+                    == pietto_project_core::_project::project_completed_semantics::compiled_slot_digits(
+                        records, record,
+                    )?,
             "PLAN_SLOT",
         )?;
         let expression = record
@@ -12212,9 +12569,14 @@ fn references_of<'a>(
 pub fn _verify_compiled_collects(
     plan: &crate::_project::project_sql_plan::CompiledSQLPlan,
 ) -> CompiledResult<()> {
-    use pietto_project_base::_project::project_compiled_schema::{COLLECT_OPERATOR, Value};
+    use pietto_project_base::_project::project_compiled_schema::{COLLECT_OPERATOR, Record, Value};
     use pietto_project_base::moved::_project::project_compiled_verification::need;
     let (records, refs) = (&plan.ir.completed.root.records, &plan.references);
+    let addresses = |found: Vec<&Arc<Record>>| -> Vec<Value> {
+        (found.iter())
+            .map(|r| Value::Address(r.address.clone()))
+            .collect()
+    };
     let mut operations = Vec::new();
     for r in records.values() {
         if r.address.kind == "operation"
@@ -12230,32 +12592,14 @@ pub fn _verify_compiled_collects(
     )?;
     for (collect, operation) in plan.collects.iter().zip(&operations) {
         let address = Value::Address(operation.address.clone());
-        let (mut uses, mut ports) = (Vec::new(), Vec::new());
-        for r in records.values() {
-            if r.address.kind == "expression_block_use" && *r.get("operation")? == address {
-                uses.push(r);
-            }
-        }
-        for r in records.values() {
-            if r.address.kind == "port" && *r.get("source")? == address {
-                ports.push(Value::Address(r.address.clone()));
-            }
-        }
+        let uses = records.with("expression_block_use", "operation", &address)?;
+        let ports = addresses(records.with("port", "source", &address)?);
         need(uses.len() == 1 && ports.len() == 1, "PLAN_COLLECT")?;
         let r#use = uses[0];
         let use_address = Value::Address(r#use.address.clone());
         let producer = r#use.get("producer")?;
-        let (mut children, mut captures) = (Vec::new(), Vec::new());
-        for r in records.values() {
-            if r.address.kind == "port" && r.get("owner")? == producer {
-                children.push(Value::Address(r.address.clone()));
-            }
-        }
-        for r in records.values() {
-            if r.address.kind == "capture_use" && *r.get("read")? == use_address {
-                captures.push(Value::Address(r.address.clone()));
-            }
-        }
+        let children = addresses(records.with("port", "owner", producer)?);
+        let captures = addresses(records.with("capture_use", "read", &use_address)?);
         need(
             Arc::ptr_eq(&collect.r#ref, compiled_reference(refs, &address)?)
                 && Arc::ptr_eq(
@@ -12287,7 +12631,6 @@ pub fn _verify_compiled_unnests(
     };
     use pietto_project_base::moved::_project::project_compiled_verification::need;
     let (records, refs) = (&plan.ir.completed.root.records, &plan.references);
-    let plain = plain_records(records);
     let described: Vec<_> = records
         .values()
         .filter(|r| r.address.kind == "unnest")
@@ -12320,14 +12663,11 @@ pub fn _verify_compiled_unnests(
             )?),
         };
         let source_record = source.address().and_then(|a| records.get(a));
-        let source_operation = collection_source(&plain, source)?;
+        let source_operation = collection_source(records, source)?;
         let mut internal = Vec::new();
         if let Some(join) = joins.first() {
             let join_address = Value::Address(join.address.clone());
-            for r in records.values() {
-                if r.address.kind != "port" || *r.get("owner")? != join_address {
-                    continue;
-                }
+            for r in records.with("port", "owner", &join_address)? {
                 let found = r.get("source")? == source || {
                     let value = compiled_record(records, r.get("source")?)?;
                     value.address.kind == "join_value"
@@ -12436,8 +12776,7 @@ pub fn _verify_compiled_unnests(
 }
 
 /// py: `_project/project_sql_plan_verification.py:7787`
-/// The complete plan check; repeated checks of these exact objects inside one top-level call rely
-/// on the completed one.
+/// The complete plan check, once for a plan.
 ///
 /// # Errors
 /// As [`_verify_compiled_sql_plan`].
@@ -12445,10 +12784,8 @@ pub fn verify_compiled_sql_plan(
     port: &dyn pietto_project_core::ports::CompletionPort,
     plan: &Arc<crate::_project::project_sql_plan::CompiledSQLPlan>,
 ) -> CompiledResult<Arc<CompiledSQLPlanVerification>> {
-    let subject: pietto_project_base::_project::project_verification_scope::Subject = plan.clone();
-    pietto_project_base::_project::project_verification_scope::once(
+    (plan.proven).once(
         "project_sql_plan_verification._verify_compiled_sql_plan",
-        &[subject],
         || _verify_compiled_sql_plan(port, plan).map(|_| ()),
     )?;
     Ok(Arc::new(CompiledSQLPlanVerification {
@@ -12488,7 +12825,6 @@ pub fn _verify_compiled_match_inventory(
 
     let (ir, refs) = (&plan.ir, &plan.references);
     let records = &ir.completed.root.records;
-    let plain = plain_records(records);
     let shared = |record: &pietto_project_base::_project::project_compiled_schema::Record| {
         records
             .get(&record.address)
@@ -12576,12 +12912,12 @@ pub fn _verify_compiled_match_inventory(
                 });
             }
         }
-        let equalities = predicate_equalities(&plain, record)?
+        let equalities = predicate_equalities(records, record)?
             .into_iter()
             .map(&shared)
             .collect::<CompiledResult<Vec<_>>>()?;
         let mut calls = Vec::new();
-        for call in predicate_calls(&plain, record)? {
+        for call in predicate_calls(records, record)? {
             if value_is(call.get("role")?, "on") {
                 calls.push(shared(call)?);
             }
@@ -12844,7 +13180,7 @@ pub fn _verify_compiled_match_inventory(
         )?;
     }
     let query = Value::Address(ir.completed.root.description.query.clone());
-    let active = selected_relations(&plain, compiled_record(records, &query)?)?;
+    let active = selected_relations(records, compiled_record(records, &query)?)?;
     let selected_by = |joins: &[Arc<
         pietto_project_core::moved::_project::project_query_block_ir::CompiledIRReference,
     >]| {

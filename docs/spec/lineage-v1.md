@@ -1,9 +1,10 @@
 # Column lineage v1
 
 `pietto explain --lineage` reports, for every table and query, what each
-output column's value reads, which reads decide the rows, and the path from
+output column's value reads, which reads decide the rows, the path from
 each read to the source fields it reaches, through JOINs, lets, relation
-lets, upstream tables and queries, imported modules and packages. It reads
+lets, upstream tables and queries, imported modules and packages, and the
+declared rules of the data that the relation [relies on](#premises). It reads
 the text as the author wrote it, in a project module as in a single file,
 and only the names `check` resolved: it needs no dialect, no emission
 contract and no database, and a query that a target refuses still has
@@ -25,8 +26,8 @@ module=None, uses=None, emission_contract=None)` returns the bytes that
 
 The format, its text form, the OpenLineage form and `pietto.compiler.lineage`
 are kept alpha ([alpha surfaces](compatibility-policy-v1.md#alpha-surfaces)):
-a `0.2.x` release may add members, roles, transforms, hop kinds and `unknown`
-reasons, and each change is listed in the release notes. The
+a `0.2.x` release may add members, roles, transforms, hop kinds, `unknown`
+reasons and proofs, and each change is listed in the release notes. The
 [Semantic Metadata Artifact v1](semantic-metadata-artifact-v1.md) of
 `explain` without `--lineage` stays frozen; single-file `explain` still
 refuses JOIN relations there (`PIE-I1000`) and points here.
@@ -54,9 +55,13 @@ Exit 0 when the check passes, 1 when the source has errors (the document then
 holds the diagnostics and `relations: null`), 2 for a usage or input error:
 an unreadable file, a project configuration error, a `--module` that names no
 module, an emission contract that cannot be read or bound, a `--uses` that is
-not `SOURCE.FIELD` or names no source field. A
-`--uses` source declared by more than one module is refused with every
-candidate module listed; `--module` chooses one.
+not `SOURCE.FIELD` or names no source field.
+
+`--uses` takes a source identifier and one field name separated by a dot.
+Even for a source without a shape, `raw.select` is valid (`select` is a soft
+keyword), while `raw.` and `raw.id.more` are invalid. If several modules
+declare the source, Pietto lists every candidate and requires `--module`
+before checking the field, even if only one shape declares it.
 
 ## Document
 
@@ -86,6 +91,8 @@ escapes), one final newline.
 | `reads` | every authored read of the relation's own text, its relation lets included, exactly once, in source order |
 | `outputs` | output objects in select order |
 | `rows` | the relation's row roles, in source order |
+| `premises` | the rules of the stored data that the relation relies on ([premises](#premises)) |
+| `measures` | only where the relation reads a measure: how each is computed ([measures](#measures)) |
 
 A location is `{path, line, column, end_line, end_column}`, as in a
 diagnostic; in project mode `path` is the project-relative module path.
@@ -124,6 +131,21 @@ a read out.
 
 ### Output object
 
+For the type and nullability of an output, run `pietto explain` without
+`--lineage`. Match the relation and select position. In a project, match
+the module too. Read `columns[].nullability` in the
+[project relation columns](project-relation-columns-v1.md) or
+`output_schema.fields[].nullability` in a single file's
+[semantic metadata](semantic-metadata-artifact-v1.md). Use project mode for
+JOINs. Single-file lineage can trace a JOIN even when single-file metadata
+cannot describe it.
+
+For example, `net = sum(amount)` and a measure defined as `sum(amount)`
+both read `amount`. Their sums are non-null, even if all the amounts are
+missing. A later `left join` that finds no matching group can yield
+`None` for `totals.net`. All three values trace back to the same field.
+See [a sum over no rows](../language.md#a-sum-over-no-rows).
+
 | Field | Value |
 | --- | --- |
 | `name` | output column name; `null` for a computed item without an alias (PIE-S2304) |
@@ -140,11 +162,12 @@ the relation's `rows`. An operation on a collected list, `len(c.xs)` as well as
 `sum(o.total for o in c.xs)`, reads the whole list: it has the leaves of
 `c.xs`. An output that reaches no source field has values with `leaf: null`:
 one for each aggregate or window call that reads no field (`count()`,
-`row_number()`, at the call), with its `function`, and one for each output
-without a leaf of another table, query or relation let that it reads, with that
+`row_number()`, or `grouping(k)`, which names a key and has no value of it, at
+the call), with its `function`, and one for each output without a leaf of another table, query or relation let that it reads, with that
 output's transform and function and the hop into it; with none of these (a
 literal, a parameter) it has one `literal` value at the output. An output with
-an `unknown` read and no leaf has no value.
+an `unknown` read and no leaf has no value, and neither has one that reads
+only such outputs.
 
 | `transform` | The leaf's value |
 | --- | --- |
@@ -195,15 +218,35 @@ text: the read it passes
 row role that an input carries in, the FROM, JOIN, set operand or test that
 introduces the input (`read: null`).
 
+A read of a [member or a path](../language.md#reading-members-in-queries) of a model has the
+target `let` with the name that the query writes, such as `order_total` or
+`customer.nation.n_name`. The values are those of the member's expression, whose `location` is in
+the model, without a hop. The JOIN of each path is a `join` role at the path's `on`,
+and the key that makes a path reach one row is a premise with the proof `measure`.
+
 ### Row roles
 
 A row is `{role, leaf, hops, location}`, `location` where the role is
 authored or, for a role that another table or query carries in, the FROM,
 JOIN, set operand or test that introduces it; a `join` row also has `join_kind`
-(`inner`, `left`, `right`, `full`, `cross`, or `asof_` and the kind) and
+(`inner`, `left`, `right`, `full`, `cross`, or `asof_` and the kind),
 `relationship`, `{module, name}` of the relationship whose body holds the
-read, or `null` for a read of the ON predicate itself. Each read of a
-relationship's body is a row of its own, at the call.
+read, or `null` for a read of the ON predicate itself, and `row_preservation`,
+the input [whose rows the JOIN keeps](#rows-that-an-inner-join-keeps), or
+`null`. Each read of a relationship's body is a row of its own, at the call. A
+`group` row of a query with [subtotals](../language.md#subtotals-and-totals) also has
+`grouping_sets`, whose `key` uses the first spelling in the GROUP BY.
+`groups` lists the sets that group by that key and `totals` the sets that
+leave it out. Each set lists its keys in the same spelling.
+
+For example, if the model defines `zone = city`, then
+`group by grouping sets((city, area), (zone))` reports one `city` key
+with `groups` of `[["city","area"],["city"]]` and no totals for that key.
+Both occurrences remain in `reads`. Qualifying a dimension or renaming
+a field with a `let` also preserves the key. Different row bindings, model
+paths, upstream columns and calculations can give distinct keys even when
+they read the same source field. With only one grouping set, the key still
+appears once and the `group` row has no `grouping_sets` member.
 
 | `role` | The read decides |
 | --- | --- |
@@ -223,22 +266,125 @@ relationship's body is a row of its own, at the call.
 A relation's rows include the row roles of the tables, queries and relation
 lets it reads, each with a hop to it, so that a query over a joined and
 filtered query reports those JOINs and filters; those of another table or
-query come as one row per role, leaf and clause that introduces it. A
+query come as one row per role, leaf and clause that introduces it, a `join`
+row also per `join_kind`, `relationship` and `row_preservation`, a `group` row also per
+`grouping_sets`. A
 relation's plain ORDER BY reaches no reader but a `collect` of it, whose
 value keeps that order; an output's window and the order of an ordered
 aggregate do, in the `rows` of each output that reads it. The rows of a
 relation that an `any`, `exists` or `in` test reads come in as `exists` or
 `in`, and those of a relation that a `scalar` read or a `collect` reads come
 into that output's `rows` in their own roles, each at the test, read or
-`collect` (`read: null`). The outputs' own rows of an `except` operand after
-the first come into the relation's rows in their own roles, at the operand. A
-read of a value, a let or an output in a clause
-has that clause's role for each leaf it reaches. Rows of one role, leaf and
-location whose paths start with the same hop, whichever output it names, or
-with no hop, are one row with the hops of each: a read that reaches a leaf
+`collect` (`read: null`). A `group` row keeps its `grouping_sets` there and
+in later reads of that output. Two keys that read the same field each give
+it a row when their `grouping_sets` differ. The outputs' own rows of an
+`except` operand after the first come into the relation's rows in their own
+roles, at the operand. A read of a value, a let or an output in a clause
+has that clause's role for each leaf it reaches. Rows with the same role
+and role details, leaf and location whose paths start with the same hop,
+whichever output it names, or with no hop, are one row with the hops of
+each. A read that reaches a leaf
 both as a value and through a row of its own (a collected value and the
 order it keeps, a window's value and its order) gives one row, and so do
 outputs of `select distinct` that read one leaf alike.
+
+### Premises
+
+A premise is a [rule of the stored data](../language.md#data-rules) that the
+relation relies on, by the name that `emit-sql --kind check` gives the rule.
+The list has each rule once, as
+`{kind, rule, module, package, subject, fields, proofs}`:
+
+| Field | Value |
+| --- | --- |
+| `kind` | `"not_null"`, `"unique"` or `"check"` |
+| `rule` | `SOURCE.FIELD.not_null`, `SOURCE.KEY` or the check's name. `emit-sql --kind check --name RULE` writes the SQL that tests it, in a project with `--module` |
+| `module`, `package` | where the rule is declared, as for a relation |
+| `subject` | the relation whose rows the rule constrains, by its name in that module |
+| `fields` | the field, the key's fields, or the fields of `subject` that the check's relationship equates |
+| `proofs` | what the relation relies on the rule for, one or more words of the next table, in its order |
+
+| Proof | The relation relies on the rule because |
+| --- | --- |
+| `read` | a value or a row role of it, or a collection that it or a relation that it reads unnests, reads the field, whose NULLs are not looked for, or the field is one of a key by which a [plan of several SELECTs](../language.md#measures-of-several-relations-in-one-query) finds the rows of a measure again |
+| `fan_out` | an aggregate would count a row twice if the key had duplicates, by a JOIN of the relation or by one of [a table or query that it reads](../language.md#each-stored-row-once). Over its own JOIN, `check` refuses an aggregate without such a key (`PIE-S2333`) |
+| `measure` | a path of a [model](../language.md#models-paths-and-measures) would reach more than one row, or a measure count a row twice, if the key had duplicates |
+| `ordered_value` | the order of a `first` or `last` would have ties |
+| `total_order` | the order of a `limit`, a window or a `string_agg` would have [ties](../language.md#rows-that-tie-in-an-order) |
+| `collect_order` | the order in which `collect` lists the rows of a relation let would have ties |
+| `asof` | an `asof join` would have several latest rows |
+| `row_preservation` | of a check alone: by it an INNER JOIN [keeps rows](#rows-that-an-inner-join-keeps) |
+
+The keys are those that the proofs of `check` used, so the document has no
+second opinion on them. A key that no proof uses is no premise, even where the
+relation reads its fields, and a fact that holds for any data, such as one row
+for each value of a `group by`, is none either. The rules of the sources come
+first, in the order of [their declarations](../language.md#data-rules) and of
+the project's modules, then the checks in that order, whichever module imports
+another.
+
+The premises are those of the whole relation and of no target: the fields that
+its `values` and `rows` reach, those behind each collection that it, or a
+relation that it reads, unnests, those of the keys by which it, or a relation
+that it reads, finds the rows of a measure again, and the keys of its own proofs
+and of those of each table, query and relation let that it reads, also of an
+aggregate there whose output it does not use. A field of an unnested element is an `unknown`
+read, which names no source field, so the fields behind it stand in the premises
+alone. `emit-sql --kind check --name NAME` selects
+[the rules that a query relies on](../language.md#the-rules-that-a-query-relies-on)
+from the same proofs. In a single file they are the premises without the
+checks. In a project they are those of one statement's SQL, which may leave out
+a part that the relation does not use. On SQLite they add the keys that bound a
+sum (`sum_bound`), and on PostgreSQL and MySQL the collation of each `Text`
+field that the SQL compares, orders or groups, or whose letters it reads.
+
+#### Rows that an INNER JOIN keeps
+
+An INNER JOIN drops each row that has no match. Where a declared check says
+that no row of one side is without a match, the JOIN's rows have
+`row_preservation: {"input": NAME, "checks": [{module, name}, ...]}`: the JOIN
+keeps each row of `input` that reaches it. `input` is an input of the JOIN, by
+its name in the text that holds the JOIN: this relation's, or for a row with a
+hop whose `output` is null the text that the last such hop enters, followed from
+relation to relation. `checks` has every check that says so, in the order
+of the premises. Such a check has the
+[form](../language.md#data-rules) `from S` and
+`ensure any(R(S, p) for p in P)`, and all of this holds of the JOIN:
+
+- it is an `inner join`, not `asof`, and its ON condition is a call of `R` alone;
+- its first argument is `input`, which reads the relation `S` that the check
+  names, and its second reads `P`: each by the relation's name or by a relation
+  `let` that is only another name for it, not through a table or query that
+  reads it;
+- a field of `S` for which the check admits None, as in
+  `ensure S.f is None or any(...)`, is of a type without None, in a source, a
+  table or a query;
+- the JOIN adds the input that reads `P`, and no outer JOIN before it can leave
+  `input` without a row; or the JOIN adds `input`, and only `from P` stands
+  before it.
+
+This says nothing of the other input: an order without a line is dropped by the
+JOIN from its lines. So it is where both read one relation: with
+`relationship Reports(e: Emp, m: Emp)` and a check that each employee has a
+manager, `from emps` and `inner join r on Reports(r, emps)` keep each row of
+`r`, and drop each row of `emps` to whom nobody reports. `null` says that these
+conditions do not all hold, not that the JOIN drops a row. No SQL and no result
+depends on a check, so test it before you rely on it.
+
+### Measures
+
+A table or query that itself reads a measure of a
+[model](../language.md#models-paths-and-measures) has the member `measures`, the one that
+`emit-sql` gives its SQL, with the members listed [there](project-cli-json-v2.md#measures): the
+SELECTs that compute its measures, whose rows each reads, the paths and the keys that it relies on,
+and which measures add up over the groups. In a file each `module` is null. Any other relation has
+no such member: a query over a table that reads a measure finds the plan at that table, and a
+measure that a relation `let` reads is in none.
+
+The plan is chosen by `check` from the text and the declared keys, and is the same for every target.
+The plan remains visible even if emission fails. For example, a MySQL
+plan can require [a second read](../language.md#mysql-relations-that-a-statement-reads-twice)
+of an `intersect` or `except` without a `Float`.
 
 ## Readers (`--uses`)
 
@@ -251,17 +397,26 @@ names its `output` and `transform`, an output's row its `output` and
 the reader's own text: the read where a value's path starts, where a row
 role is authored, or, for a role an input carries in, the clause that
 introduces the input (for a `scalar` or `in` read, the read).
+[`pietto package update`](../project-package.md#what-a-new-version-changes)
+lists the same objects for each field that a new version of a package changes.
 
 ## Text form
 
 One block per relation: `[module] kind name`, then one line per output,
 `name <- transform[(function)]: source.field via hop name, ...; ...` (a
-value without a leaf is `transform[(function)] via ...`), and one
+value without a leaf is `transform[(function)] via ...`), one
 `rows:` line, `role: source.field via ...; ...` (`join kind relationship:`
-for a JOIN); an empty list is `none`. The text names no hop's `output`: hops
-of one list that differ only in it are written once. A leaf of another module
-is written `module/source.field`, and one that the emission contract maps
-`source.field [namespace.relation.column]`. With `--uses`: the line
+for a JOIN, with `(keeps input by check, ...)` before the colon where checks
+say that it keeps rows, and `group key in 2 of 3 sets:` for a key of subtotals), and one
+`premises:` line,
+`rule (proof, ...); ...`; an empty list is `none`. A relation that reads a measure
+has one line more, `measures:` and the [member](#measures) as canonical JSON (in the form of
+`--format json` where the file name of a module is not UTF-8), as in the text form of
+`emit-sql --project`. The text names no hop's
+`output`: hops of one list that differ only in it are written once. A leaf of
+another module is written `module/source.field`, a rule `module/rule`, and a
+leaf that the emission contract maps `source.field [namespace.relation.column]`.
+With `--uses`: the line
 `uses source.field`, then one line per reader,
 `[module] kind name[.output] transform-or-role line:column`.
 A control character in a name, a line break included, is written as an escape
@@ -280,7 +435,7 @@ relation rows' fields; an input field is `{namespace: "pietto", name:
 transformation once (in file mode without the `<module>/`). A field that the
 emission contract maps is its physical column instead: `namespace` is the
 contract's target family, `name` `<namespace>.<relation>` and `field` the
-column.
+column. The facet has no place for the premises and the measures, so this form leaves them out.
 
 | Lineage | OpenLineage `type`/`subtype` |
 | --- | --- |
@@ -330,11 +485,30 @@ batch, so that its work grows with the length of the project's text and of the
 plan. Pietto's own tests hold those fields equal to the leaves in the document's
 `values`.
 
+## In the editor and in exports
+
+The same lineage serves three more places, each alpha under its own page.
+
+- [`pietto lsp`](../editor-lsp.md) shows on an output's name the source fields
+  its `values` read, on the first line of a table or query its premises, and
+  answers references of a source field with the readers' locations that
+  `--uses` lists.
+- [`export-dbt --lineage`](dbt-export-v1.md#column-lineage) writes each output's
+  `values` and `rows`, without hops and locations, into the model column's
+  `config.meta.pietto.lineage`, and the relation's `premises` into the model's
+  `config.meta.pietto.premises`.
+- [`export-cube --lineage`](cube-export-v1.md#mapping) writes the same into each
+  dimension's `meta.pietto.lineage` and the cube's `meta.pietto.premises`.
+
 ## Example
 
 ```pietto
 relationship OrderCustomer(order: Order, customer: Customer):
     order.customer_id == customer.id
+
+check has_buyer:
+    from orders
+    ensure any(OrderCustomer(orders, c) for c in customers)
 
 query region_sales:
     from orders
@@ -352,8 +526,12 @@ query region_sales:
 query region_sales
   region <- identity: customers.region
   sales <- aggregate(sum): orders.amount
-  rows: join inner OrderCustomer: orders.customer_id; join inner OrderCustomer: customers.id; filter: orders.amount; group: customers.region; order: orders.amount
+  rows: join inner OrderCustomer (keeps orders by has_buyer): orders.customer_id; join inner OrderCustomer (keeps orders by has_buyer): customers.id; filter: orders.amount; group: customers.region; order: orders.amount
+  premises: orders.customer_id.not_null (read); orders.amount.not_null (read); customers.id.not_null (read); customers.region.not_null (read); customers.customer_key (fan_out); has_buyer (row_preservation)
 ```
+
+The shape of `customers` declares `customer_key = unique(id)`: without it an
+order could match two buyers, and `check` refuses the sum.
 
 `--uses orders.amount` lists three readers: the filter, the `sales` value
 (`aggregate`) and the ORDER BY key that reads `sales`.

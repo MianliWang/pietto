@@ -1,6 +1,7 @@
 //! Only resolve names we can place in one FROM scope. Losing a predicate,
 //! a lock or a nested read forces the whole statement back to manual analysis.
-use super::super::frontend::{plain_table, preserve_tokens, select_only, value_function};
+use pietto_import::convert::{plain_table, select_only, value_function};
+use pietto_import::parse::preserve_tokens;
 use sqlparser::ast::{
     Expr, GroupByExpr, Ident, JoinConstraint, JoinOperator, Query, SelectItem, TableFactor, Value,
 };

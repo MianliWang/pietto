@@ -3,17 +3,20 @@
 #![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::{HashMap, HashSet};
+use std::io;
 use std::sync::Arc;
 
 use pietto_ast::ast_nodes::NodeId;
 use pietto_cli_text::cli_json::_location_to_json_dict;
 use pietto_diag::errors::SourceLocation;
 use pyvalue::PyStr;
-use pyvalue::json::{DumpsOptions, Key, Value, dumps};
+use pyvalue::json::{DumpsOptions, Key, Value, dumps, dumps_canonical};
 
 use crate::_metadata::lineage::{
-    FORMAT, Hop, Incomplete, Leaf, Place, Read, Relation, Role, Row, Target, Transform,
+    FORMAT, Hop, Incomplete, KeySets, Leaf, Output, Place, Read, Relation, Role, Row, Target,
+    Transform,
 };
+use crate::_metadata::lineage_premises::Premise;
 
 /// One output or relation-level role that reaches a field (`--uses`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,6 +56,10 @@ impl Physical {
     }
 }
 
+/// The member `measures` of the emission document of each table and query that reads a measure of a
+/// model, by its module and name.
+pub type Measures = HashMap<(Option<PyStr>, String), Value>;
+
 /// One `pietto.lineage.v1` document.
 #[derive(Clone, Debug)]
 pub struct LineageDocument {
@@ -68,6 +75,7 @@ pub struct LineageDocument {
     pub ids: HashMap<NodeId, i64>,
     /// With `--emission-contract`: the physical columns of the source fields.
     pub physical: Option<Physical>,
+    pub measures: Measures,
 }
 
 impl LineageDocument {
@@ -125,7 +133,8 @@ fn package(place: &Place) -> Value {
     })
 }
 
-fn leaf(leaf: &Leaf, physical: Option<&Physical>) -> Value {
+/// The JSON object of a source field.
+pub fn leaf(leaf: &Leaf, physical: Option<&Physical>) -> Value {
     let column = physical.and_then(|physical| physical.of(leaf));
     object(vec![
         ("module", optional(leaf.place.module.as_ref())),
@@ -186,8 +195,35 @@ fn row(row: &Row, document: &LineageDocument) -> Value {
                 ])
             }),
         ));
+        let preserved = row.preserved.as_ref().map(|kept| {
+            let checks = kept.checks.iter().map(|check| {
+                object(vec![
+                    ("module", optional(check.rule.place.module.as_ref())),
+                    ("name", text(&check.rule.name)),
+                ])
+            });
+            object(vec![
+                ("input", text(&kept.input)),
+                ("checks", Value::Array(checks.collect())),
+            ])
+        });
+        pairs.push(("row_preservation", preserved.unwrap_or(Value::Null)));
     }
     object(pairs)
+}
+
+fn premise(premise: &Premise) -> Value {
+    let rule = &premise.rule;
+    let texts = |found: &mut dyn Iterator<Item = &str>| Value::Array(found.map(text).collect());
+    object(vec![
+        ("kind", text(rule.kind.value())),
+        ("rule", text(&rule.name)),
+        ("module", optional(rule.place.module.as_ref())),
+        ("package", package(&rule.place)),
+        ("subject", text(&rule.subject)),
+        ("fields", texts(&mut rule.fields.iter().map(String::as_str))),
+        ("proofs", texts(&mut premise.proofs().into_iter())),
+    ])
 }
 
 fn target(target: &Target) -> Value {
@@ -226,83 +262,194 @@ fn read(id: usize, read: &Read) -> Value {
     ])
 }
 
-fn relation(relation: &Relation, document: &LineageDocument) -> Value {
-    let physical = document.physical.as_ref();
-    let outputs = relation
-        .outputs
-        .iter()
-        .enumerate()
-        .map(|(position, output)| {
-            object(vec![
-                ("name", output.name.as_deref().map_or(Value::Null, text)),
-                ("position", Value::Int((position as i64).into())),
-                ("location", location(&output.location)),
-                (
-                    "values",
-                    Value::Array(
-                        output
-                            .values
-                            .iter()
-                            .map(|value| {
-                                object(vec![
-                                    (
-                                        "leaf",
-                                        value
-                                            .leaf
-                                            .as_deref()
-                                            .map_or(Value::Null, |found| leaf(found, physical)),
-                                    ),
-                                    ("transform", text(value.transform.value())),
-                                    (
-                                        "function",
-                                        value.function.as_deref().map_or(Value::Null, text),
-                                    ),
-                                    ("hops", hops(&value.hops, &document.ids)),
-                                    ("location", location(&value.location)),
-                                ])
-                            })
-                            .collect(),
-                    ),
-                ),
-                (
-                    "rows",
-                    Value::Array(output.rows.iter().map(|item| row(item, document)).collect()),
-                ),
-            ])
-        })
-        .collect();
-    object(vec![
-        ("module", optional(relation.place.module.as_ref())),
-        ("package", package(&relation.place)),
-        ("kind", text(&relation.kind)),
-        ("name", text(&relation.name)),
-        ("location", location(&relation.location)),
-        (
-            "reads",
-            Value::Array(
-                relation
-                    .reads
-                    .iter()
-                    .enumerate()
-                    .map(|(id, item)| read(id, item))
-                    .collect(),
-            ),
-        ),
-        ("outputs", Value::Array(outputs)),
-        (
-            "rows",
-            Value::Array(
-                relation
-                    .rows
-                    .iter()
-                    .map(|item| row(item, document))
-                    .collect(),
-            ),
-        ),
-    ])
+/// Only the grouping lists repeat a whole clause per row. Encode the ordinary
+/// fields once, recording where each list belongs in the sorted object.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LineageJson {
+    bytes: Vec<u8>,
+    lists: Vec<(usize, Arc<KeySets>, bool)>,
+    // Each clause stays alive through the list entries. Keying by its address
+    // avoids hashing every name on every row.
+    clauses: HashMap<usize, Vec<PyStr>>,
 }
 
-fn reader(reader: &Reader) -> Value {
+impl LineageJson {
+    fn value(&mut self, value: &Value) -> io::Result<()> {
+        let encoded = encode(value)?;
+        self.bytes
+            .extend_from_slice(encoded.as_surrogatepass_bytes());
+        Ok(())
+    }
+
+    fn rows(&mut self, rows: &[Row], document: &LineageDocument) -> io::Result<()> {
+        self.bytes.push(b'[');
+        for (i, item) in rows.iter().enumerate() {
+            if i != 0 {
+                self.bytes.push(b',');
+            }
+            let fields = encode(&row(item, document))?;
+            let fields = fields.as_surrogatepass_bytes();
+            if let Some(own) = &item.sets {
+                let clause = Arc::as_ptr(&own.sets).addr();
+                if let std::collections::hash_map::Entry::Vacant(slot) = self.clauses.entry(clause)
+                {
+                    let sets = own.sets.iter().map(|set| {
+                        encode(&Value::Array(set.iter().map(|name| text(name)).collect()))
+                    });
+                    slot.insert(sets.collect::<io::Result<Vec<_>>>()?);
+                }
+                // grouping_sets sorts before every other row field.
+                self.bytes
+                    .extend_from_slice(br#"{"grouping_sets":{"groups":["#);
+                self.lists.push((self.bytes.len(), Arc::clone(own), true));
+                self.bytes.extend_from_slice(br#"],"key":"#);
+                self.value(&text(&own.key))?;
+                self.bytes.extend_from_slice(br#","totals":["#);
+                self.lists.push((self.bytes.len(), Arc::clone(own), false));
+                self.bytes.extend_from_slice(b"]},");
+                self.bytes.extend_from_slice(&fields[1..]);
+            } else {
+                self.bytes.extend_from_slice(fields);
+            }
+        }
+        self.bytes.push(b']');
+        Ok(())
+    }
+
+    fn relation(&mut self, relation: &Relation, document: &LineageDocument) -> io::Result<()> {
+        let physical = document.physical.as_ref();
+        self.bytes.extend_from_slice(br#"{"kind":"#);
+        self.value(&text(&relation.kind))?;
+        self.bytes.extend_from_slice(br#","location":"#);
+        self.value(&location(&relation.location))?;
+        if let Some(measures) = measures_of(relation, &document.measures) {
+            self.bytes.extend_from_slice(br#","measures":"#);
+            self.value(measures)?;
+        }
+        self.bytes.extend_from_slice(br#","module":"#);
+        self.value(&optional(relation.place.module.as_ref()))?;
+        self.bytes.extend_from_slice(br#","name":"#);
+        self.value(&text(&relation.name))?;
+        self.bytes.extend_from_slice(br#","outputs":["#);
+        for (position, output) in relation.outputs.iter().enumerate() {
+            if position != 0 {
+                self.bytes.push(b',');
+            }
+            self.bytes.extend_from_slice(br#"{"location":"#);
+            self.value(&location(&output.location))?;
+            self.bytes.extend_from_slice(br#","name":"#);
+            self.value(&output.name.as_deref().map_or(Value::Null, text))?;
+            self.bytes.extend_from_slice(br#","position":"#);
+            self.value(&Value::Int((position as i64).into()))?;
+            self.bytes.extend_from_slice(br#","rows":"#);
+            self.rows(&output.rows, document)?;
+            self.bytes.extend_from_slice(br#","values":"#);
+            self.value(&Value::Array(
+                output
+                    .values
+                    .iter()
+                    .map(|value| {
+                        object(vec![
+                            (
+                                "leaf",
+                                value
+                                    .leaf
+                                    .as_deref()
+                                    .map_or(Value::Null, |found| leaf(found, physical)),
+                            ),
+                            ("transform", text(value.transform.value())),
+                            (
+                                "function",
+                                value.function.as_deref().map_or(Value::Null, text),
+                            ),
+                            ("hops", hops(&value.hops, &document.ids)),
+                            ("location", location(&value.location)),
+                        ])
+                    })
+                    .collect(),
+            ))?;
+            self.bytes.push(b'}');
+        }
+        self.bytes.extend_from_slice(br#"],"package":"#);
+        self.value(&package(&relation.place))?;
+        self.bytes.extend_from_slice(br#","premises":"#);
+        self.value(&Value::Array(
+            relation.premises.iter().map(premise).collect(),
+        ))?;
+        self.bytes.extend_from_slice(br#","reads":"#);
+        self.value(&Value::Array(
+            relation
+                .reads
+                .iter()
+                .enumerate()
+                .map(|(id, item)| read(id, item))
+                .collect(),
+        ))?;
+        self.bytes.extend_from_slice(br#","rows":"#);
+        self.rows(&relation.rows, document)?;
+        self.bytes.push(b'}');
+        Ok(())
+    }
+
+    // Count and write exactly the same pieces, without building any expanded strings.
+    fn visit(&self, mut emit: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
+        let mut start = 0;
+        for &(end, ref own, included) in &self.lists {
+            emit(&self.bytes[start..end])?;
+            start = end;
+            let bytes = &self.clauses[&Arc::as_ptr(&own.sets).addr()];
+            let mut first = true;
+            for (set, json) in own.sets.iter().zip(bytes) {
+                if set.contains(&own.key) == included {
+                    if !first {
+                        emit(b",")?;
+                    }
+                    first = false;
+                    emit(json.as_surrogatepass_bytes())?;
+                }
+            }
+        }
+        emit(&self.bytes[start..])
+    }
+
+    /// Exact final size, before asking the output owner for a buffer.
+    pub fn byte_len(&self) -> io::Result<usize> {
+        let mut size = 0usize;
+        self.visit(|part| {
+            size = size
+                .checked_add(part.len())
+                .filter(|&n| n <= isize::MAX as usize)
+                .ok_or(io::ErrorKind::OutOfMemory)?;
+            Ok(())
+        })?;
+        Ok(size)
+    }
+
+    /// Write into the output owner's buffer. A short buffer is an error.
+    pub fn write_to(&self, mut out: impl io::Write) -> io::Result<()> {
+        self.visit(|part| out.write_all(part))
+    }
+
+    /// A Rust caller can own the bytes directly.
+    pub fn into_bytes(self) -> io::Result<Vec<u8>> {
+        if self.lists.is_empty() {
+            return Ok(self.bytes);
+        }
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(self.byte_len()?)
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        self.write_to(&mut bytes)?;
+        Ok(bytes)
+    }
+}
+
+fn measures_of<'m>(relation: &Relation, measures: &'m Measures) -> Option<&'m Value> {
+    measures.get(&(relation.place.module.clone(), relation.name.clone()))
+}
+
+/// The JSON object of a reader.
+pub fn reader(reader: &Reader) -> Value {
     let (key, how) = match reader.how {
         Ok(transform) => ("transform", transform.value()),
         Err(role) => ("role", role.value()),
@@ -319,7 +466,7 @@ fn reader(reader: &Reader) -> Value {
 }
 
 /// The canonical bytes of a document: sorted keys, no spaces, ASCII, one final newline.
-pub fn lineage_json(document: &LineageDocument) -> Vec<u8> {
+pub fn lineage_json(document: &LineageDocument) -> io::Result<LineageJson> {
     let mut pairs = vec![
         ("format", text(FORMAT)),
         ("ok", Value::Bool(document.ok())),
@@ -331,15 +478,21 @@ pub fn lineage_json(document: &LineageDocument) -> Vec<u8> {
         pairs.push(("path", optional(document.path.as_ref())));
     }
     match &document.body {
-        Body::Relations(relations) => pairs.push((
-            "relations",
-            Value::Array(
-                relations
-                    .iter()
-                    .map(|item| relation(item, document))
-                    .collect(),
-            ),
-        )),
+        Body::Relations(relations) => {
+            let mut out = LineageJson::default();
+            out.value(&object(pairs))?;
+            // relations sorts last in either mode.
+            out.bytes.pop();
+            out.bytes.extend_from_slice(br#","relations":["#);
+            for (i, relation) in relations.iter().enumerate() {
+                if i != 0 {
+                    out.bytes.push(b',');
+                }
+                out.relation(relation, document)?;
+            }
+            out.bytes.extend_from_slice(b"]}\n");
+            return Ok(out);
+        }
         Body::Uses(field, readers) => {
             pairs.push(("uses", self::leaf(field, document.physical.as_ref())));
             pairs.push((
@@ -349,18 +502,27 @@ pub fn lineage_json(document: &LineageDocument) -> Vec<u8> {
         }
         Body::Failed => pairs.push(("relations", Value::Null)),
     }
-    canonical(&object(pairs))
+    let mut bytes = encode(&object(pairs))?.as_surrogatepass_bytes().to_vec();
+    bytes.push(b'\n');
+    Ok(LineageJson {
+        bytes,
+        ..LineageJson::default()
+    })
 }
 
-fn canonical(document: &Value) -> Vec<u8> {
+fn encode(document: &Value) -> io::Result<PyStr> {
     let options = DumpsOptions {
         ensure_ascii: true,
         sort_keys: true,
         allow_nan: false,
         compact: true,
     };
+    dumps(document, &options).map_err(|_| io::ErrorKind::InvalidData.into())
+}
+
+fn canonical(document: &Value) -> Vec<u8> {
     // A document holds only str, int, bool and null values, which always serialize.
-    let text = dumps(document, &options)
+    let text = encode(document)
         .ok()
         .and_then(|text| text.as_str().map(str::to_owned))
         .unwrap_or_default();
@@ -378,41 +540,45 @@ fn at(row: &Row) -> &Arc<SourceLocation> {
     }
 }
 
+/// One read of a source field: the output whose value or rows it reaches (`None` for the
+/// relation's own rows), how, the field and where.
+pub type FieldRead<'r> = (
+    Option<&'r Output>,
+    Result<Transform, Role>,
+    &'r Arc<Leaf>,
+    &'r Arc<SourceLocation>,
+);
+
+/// Every read of a source field among a relation's values and row roles.
+pub fn field_reads(relation: &Relation) -> impl Iterator<Item = FieldRead<'_>> {
+    fn row<'r>(output: Option<&'r Output>, row: &'r Row) -> FieldRead<'r> {
+        (output, Err(row.role), &row.leaf, at(row))
+    }
+    let outputs = relation.outputs.iter().flat_map(|output| {
+        let values = output.values.iter().filter_map(move |value| {
+            let leaf = value.leaf.as_ref()?;
+            Some((Some(output), Ok(value.transform), leaf, &value.location))
+        });
+        values.chain(output.rows.iter().map(move |item| row(Some(output), item)))
+    });
+    outputs.chain(relation.rows.iter().map(|item| row(None, item)))
+}
+
 /// Every reader of `field` among `relations`, in their order and then in source order.
 pub fn readers(relations: &[Arc<Relation>], field: &Leaf) -> Vec<Reader> {
     let mut readers = Vec::new();
     for relation in relations {
-        let mut found: Vec<Reader> = Vec::new();
-        let reader = |output: Option<&str>, how, location: &Arc<SourceLocation>| Reader {
-            place: relation.place.clone(),
-            kind: relation.kind.clone(),
-            name: relation.name.clone(),
-            output: output.map(str::to_owned),
-            how,
-            location: Arc::clone(location),
-        };
-        for output in &relation.outputs {
-            for value in &output.values {
-                if value.leaf.as_deref() == Some(field) {
-                    let location = &value.location;
-                    found.push(reader(
-                        output.name.as_deref(),
-                        Ok(value.transform),
-                        location,
-                    ));
-                }
-            }
-            for item in &output.rows {
-                if *item.leaf == *field {
-                    found.push(reader(output.name.as_deref(), Err(item.role), at(item)));
-                }
-            }
-        }
-        for item in &relation.rows {
-            if *item.leaf == *field {
-                found.push(reader(None, Err(item.role), at(item)));
-            }
-        }
+        let mut found: Vec<Reader> = field_reads(relation)
+            .filter(|(_, _, leaf, _)| ***leaf == *field)
+            .map(|(output, how, _, location)| Reader {
+                place: relation.place.clone(),
+                kind: relation.kind.clone(),
+                name: relation.name.clone(),
+                output: output.and_then(|output| output.name.clone()),
+                how,
+                location: Arc::clone(location),
+            })
+            .collect();
         found.sort_by_key(|item| (item.location.line, item.location.column));
         readers.extend(found);
     }
@@ -423,19 +589,42 @@ fn lossy(text: &PyStr) -> String {
     String::from_utf8_lossy(text.as_surrogatepass_bytes()).into_owned()
 }
 
-fn leaf_text(leaf: &Leaf, place: &Place, physical: Option<&Physical>) -> String {
-    let field = match &leaf.place.module {
-        Some(module) if leaf.place.module != place.module => {
-            format!("{}/{}.{}", lossy(module), leaf.source, leaf.field)
-        }
-        _ => format!("{}.{}", leaf.source, leaf.field),
-    };
+/// `name`, with its module, that of `declared`, before it where `place` is another.
+fn placed(name: String, declared: &Place, place: &Place) -> String {
+    match &declared.module {
+        Some(module) if declared.module != place.module => format!("{}/{name}", lossy(module)),
+        _ => name,
+    }
+}
+
+/// `SOURCE.FIELD`, with its module before it where `place` is another.
+pub fn leaf_text(leaf: &Leaf, place: &Place, physical: Option<&Physical>) -> String {
+    let field = placed(
+        format!("{}.{}", leaf.source, leaf.field),
+        &leaf.place,
+        place,
+    );
     match physical.and_then(|physical| physical.of(leaf)) {
         Some((namespace, relation, column)) => {
             format!("{field} [{namespace}.{relation}.{column}]")
         }
         None => field,
     }
+}
+
+/// The premises of a relation: `RULE (PROOF, ...); ...`, or `none`.
+pub fn premises_text(relation: &Relation) -> String {
+    let premises: Vec<String> = (relation.premises.iter())
+        .map(|premise| {
+            let rule = placed(
+                premise.rule.name.clone(),
+                &premise.rule.place,
+                &relation.place,
+            );
+            format!("{rule} ({})", premise.proofs().join(", "))
+        })
+        .collect();
+    listed(&premises)
 }
 
 /// Entries joined by `; `, or `none`.
@@ -466,11 +655,22 @@ fn via(hops: &[Hop]) -> String {
 }
 
 fn row_text(row: &Row, place: &Place, physical: Option<&Physical>) -> String {
-    let role = match &row.join {
+    let mut role = match &row.join {
         Some((kind, Some(relationship))) => format!("join {kind} {}", relationship.name),
         Some((kind, None)) => format!("join {kind}"),
         None => row.role.value().to_owned(),
     };
+    if let Some(kept) = &row.preserved {
+        let checks = (kept.checks.iter())
+            .map(|Premise { rule, .. }| placed(rule.name.clone(), &rule.place, place));
+        let checks = checks.collect::<Vec<_>>().join(", ");
+        role = format!("{role} (keeps {} by {checks})", kept.input);
+    }
+    if let Some(own) = &row.sets {
+        let has = own.sets.iter().filter(|set| set.contains(&own.key));
+        let (count, all) = (has.count(), own.sets.len());
+        role = format!("{role} {} in {count} of {all} sets", own.key);
+    }
     format!(
         "{role}: {}{}",
         leaf_text(&row.leaf, place, physical),
@@ -478,9 +678,14 @@ fn row_text(row: &Row, place: &Place, physical: Option<&Physical>) -> String {
     )
 }
 
-/// The lines of the text form: one block per relation, one line per output, one `rows:` line. A
-/// name may hold a line break, which the command escapes in its line.
-pub fn lineage_text(relations: &[Arc<Relation>], physical: Option<&Physical>) -> Vec<String> {
+/// The lines of the text form: one block per relation, one line per output, one `rows:` line, one
+/// `premises:` line and, where it reads a measure, the `measures:` line of the emission's text form.
+/// A name may hold a line break, which the command escapes in its line.
+pub fn lineage_text(
+    relations: &[Arc<Relation>],
+    physical: Option<&Physical>,
+    measures: &Measures,
+) -> Vec<String> {
     let mut out = Vec::new();
     for relation in relations {
         out.push(match &relation.place.module {
@@ -524,6 +729,14 @@ pub fn lineage_text(relations: &[Arc<Relation>], physical: Option<&Physical>) ->
             .map(|row| row_text(row, &relation.place, physical))
             .collect();
         out.push(format!("  rows: {}", listed(&rows)));
+        out.push(format!("  premises: {}", premises_text(relation)));
+        // The file name of a module may not be UTF-8: then all of it is escaped, as in JSON.
+        let found = measures_of(relation, measures)
+            .map(|found| dumps_canonical(found).unwrap_or_else(|_| canonical(found)));
+        if let Some(found) = found {
+            let found = String::from_utf8_lossy(&found);
+            out.push(format!("  measures: {}", found.trim_end()));
+        }
     }
     out
 }

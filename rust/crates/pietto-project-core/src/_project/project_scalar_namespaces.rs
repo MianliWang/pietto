@@ -25,13 +25,12 @@ use pietto_ast::ast_nodes::{Ast, Definition, Expr, Id, LetBinding, NameExpr, Nod
 use pietto_diag::errors::{Diagnostic, Severity};
 use pietto_semantic::_builtin_shadows::ShadowScope;
 use pietto_semantic::py::LetBindingOrSelectItem;
-use pietto_semantic::semantic::aggregates::{
-    contains_semantic_aggregate, invalid_context_diagnostic,
-};
+use pietto_semantic::semantic::aggregates::contains_semantic_aggregate;
 use pietto_semantic::semantic::expressions::{
-    _unknown_field_diagnostic, Diags, Infer, LetValues, Lets, NameTypes, TypeMap, ValueTypes,
-    infer_row_expression_in,
+    _reads_only_null, _unknown_field_diagnostic, Diags, Infer, LetValues, Lets, NameTypes, TypeMap,
+    ValueTypes, infer_row_expression_in, read_way, with_way,
 };
+use pietto_semantic::semantic::generators::aggregate_in_let;
 use pietto_semantic::semantic::joins as semantic_joins;
 use pietto_semantic::semantic::let_bindings::{self as semantic_lets, DerivedRelation};
 use pietto_semantic::semantic::model::{RowSchema, ValueType, ValueTypeKind};
@@ -58,9 +57,10 @@ use crate::_project::project_scalar_references::{
     ProjectScalarTypeNonConcreteReason,
 };
 use crate::_project::row_expression_type_facts::{
-    admits_nested_carry, is_nested_relation_field, merge_shape_typed_diagnostics,
-    nested_reference_diagnostic, project_row_field_to_semantic_value_type,
-    scalar_field_reference_leaves, scalar_read_types_within,
+    admits_nested_carry, each_diagnostic_once, is_nested_relation_field,
+    merge_shape_typed_diagnostics, nested_reference_diagnostic,
+    project_row_field_to_semantic_value_type, scalar_field_reference_leaves,
+    scalar_read_types_within, type_unread_none,
 };
 use crate::py::{
     DefinitionOrValuesRelationDefEtcab6652 as OccDef, FromClauseOrJoinClause,
@@ -408,6 +408,25 @@ impl ProjectJoinedScalarNamespace {
         .cloned()
         .collect()
     }
+    /// A receiver in a callee is not a reference leaf. Resolve it against the same visible
+    /// bindings, without picking a side for a bare name shared by two inputs.
+    fn receiver(&self, read: &str) -> Option<&ProjectScalarEnvironmentField> {
+        let (binding, name) = read
+            .split_once('.')
+            .map_or((None, read), |(b, n)| (Some(b), n));
+        let mut fields = self
+            .binding_environment
+            .bindings
+            .iter()
+            .filter(|item| binding.is_none_or(|binding| item.binding.name == binding))
+            .flat_map(|item| &item.fields)
+            .filter(|field| field.evidence.name == name);
+        fields
+            .next()
+            .filter(|_| fields.next().is_none())
+            .map(AsRef::as_ref)
+    }
+
     /// py: line 220
     pub fn bindings(&self) -> Vec<Arc<ProjectVisibleJoinedBinding>> {
         self.binding_environment.bindings.clone()
@@ -730,6 +749,58 @@ pub fn near_joined_read(
     }
 }
 
+/// `diagnostic` of a joined read that resolves to no field, with what it may mean: Python's
+/// `o.placed_at.year`, and `placed_at.year` of one input's field, or a near name.
+pub fn with_joined_read_hint(
+    ast: &Ast,
+    namespace: &ProjectJoinedScalarNamespace,
+    leaf: &NameExprOrDottedNameExpr,
+    diagnostic: Arc<Diagnostic>,
+) -> Arc<Diagnostic> {
+    let parts = match *leaf {
+        NameExprOrDottedNameExpr::NameExpr(id) => std::slice::from_ref(&ast.get(id).name),
+        NameExprOrDottedNameExpr::DottedNameExpr(id) => ast.get(id).parts.as_slice(),
+    };
+    let way = read_way(parts, |receiver| {
+        let field = namespace.receiver(&receiver.join("."))?;
+        Some(field.evidence.resolved_type.name.clone())
+    });
+    if way.is_some() {
+        return with_way(diagnostic, way);
+    }
+    match near_joined_read(ast, namespace, leaf) {
+        Some(read) => {
+            pietto_semantic::semantic::expressions::with_near_name_hint(&diagnostic, &read)
+        }
+        None => diagnostic,
+    }
+}
+
+/// Each unknown field of `diagnostics` that is a read among `reads` with what it may mean, as a
+/// single file names it.
+pub fn hint_joined_reads<'a>(
+    ast: &Ast,
+    namespace: &ProjectJoinedScalarNamespace,
+    reads: impl Iterator<Item = &'a NameExprOrDottedNameExpr> + Clone,
+    diagnostics: &mut [Arc<Diagnostic>],
+) {
+    for diagnostic in diagnostics {
+        if diagnostic.code != "PIE-S2102" || diagnostic.suggestion.is_some() {
+            continue;
+        }
+        let read = reads.clone().find(|leaf| {
+            let span = match **leaf {
+                NameExprOrDottedNameExpr::NameExpr(id) => &ast.get(id).span,
+                NameExprOrDottedNameExpr::DottedNameExpr(id) => &ast.get(id).span,
+            };
+            pietto_semantic::py::location(span) == diagnostic.location
+        });
+        if let Some(leaf) = read {
+            *diagnostic = with_joined_read_hint(ast, namespace, leaf, diagnostic.clone());
+        }
+    }
+}
+
 /// py: `_project/project_scalar_namespaces.py:404`
 ///
 /// A joined read that resolves to no one field, as a single file reports it:
@@ -744,12 +815,7 @@ pub fn joined_read_diagnostic(
     let expression = _name_expr(leaf);
     if resolution.status != ProjectModuleCandidateBucketStatus::Ambiguous {
         let diagnostic = _unknown_field_diagnostic(ast, expression);
-        return match near_joined_read(ast, namespace, leaf) {
-            Some(read) => {
-                pietto_semantic::semantic::expressions::with_near_name_hint(&diagnostic, &read)
-            }
-            None => diagnostic,
-        };
+        return with_joined_read_hint(ast, namespace, leaf, diagnostic);
     }
     let mut names: Vec<String> = Vec::new();
     for candidate in &resolution.candidates {
@@ -776,11 +842,7 @@ pub fn joined_read_diagnostic(
     semantic_joins::_diagnostic(
         &span,
         "PIE-S2335",
-        &format!(
-            "Ambiguous field: {}; write {}",
-            semantic_joins::_text(ast, leaf),
-            semantic_joins::_or_names(&names)
-        ),
+        &semantic_joins::ambiguous_field(ast, leaf, &semantic_joins::_or_names(&names)),
     )
 }
 
@@ -942,6 +1004,31 @@ impl std::hash::Hash for ProjectNonConcreteJoinedNamespaceExpression {
     }
 }
 impl ProjectNonConcreteJoinedNamespaceExpression {
+    /// The analysis of a SELECT item that is only None, with the types of `type_unread_none`.
+    #[must_use]
+    pub fn unread_none(&self, ast: &Ast) -> Option<Arc<ProjectConcreteJoinedNamespaceExpression>> {
+        if self.reason != ProjectScalarTypeNonConcreteReason::TypeKernelNonConcrete
+            || _has_error(&self.diagnostics)
+            || !_reads_only_null(ast, self.expression, &IndexMap::new())
+        {
+            return None;
+        }
+        let mut value_types = self.value_types.clone();
+        type_unread_none(&mut value_types);
+        let result = ProjectConcreteJoinedNamespaceExpression {
+            namespace: Arc::clone(&self.namespace),
+            expression: self.expression,
+            resolutions: self.resolutions.clone(),
+            value_type: Arc::clone(value_types.get(&self.expression)?),
+            value_types,
+            diagnostics: self.diagnostics.clone(),
+            existence_values: self.existence_values.clone(),
+            predicate_expression: self.predicate_expression.clone(),
+        };
+        result.__post_init__(ast);
+        Some(Arc::new(result))
+    }
+
     /// py: line 599
     pub fn normalized_expression(&self) -> Expr {
         _joined_normalized(
@@ -1054,6 +1141,7 @@ impl ProjectJoinedNamespaceExpressionResult {
 /// `_builtin_shadows` scope, as `project_scalar_references` does.
 fn _infer(
     ast: &Ast,
+    namespace: &ProjectJoinedScalarNamespace,
     expression: Expr,
     types: &mut TypeMap,
     found: &mut Diags,
@@ -1073,6 +1161,10 @@ fn _infer(
         joined: false,
     };
     let cx = Infer {
+        method_field: Some(&|name| {
+            let value = &namespace.receiver(name)?.value_type;
+            (value.kind == ValueTypeKind::Known).then(|| Arc::clone(&value.resolved_type))
+        }),
         field_qualifier,
         bare_value_types: Some(bare_value_types),
         bare_value_expressions: bare_value_expressions.map(Lets::Values),
@@ -1249,6 +1341,7 @@ pub fn analyze_project_joined_namespace_expression(
     let infer = |types: &mut TypeMap, found: &mut Diags| {
         _infer(
             ast,
+            namespace,
             normalized,
             types,
             found,
@@ -1260,28 +1353,14 @@ pub fn analyze_project_joined_namespace_expression(
             _failed(record),
         )
     };
-    let start = diagnostics.len();
+    let start = each_diagnostic_once(&mut diagnostics);
     let root_value_type = infer(&mut value_types, &mut diagnostics);
-    // A read that resolves to no field gets the field it may mean, as a single file names it.
-    for diagnostic in &mut diagnostics[start..] {
-        if diagnostic.code != "PIE-S2102" || diagnostic.suggestion.is_some() {
-            continue;
-        }
-        let near = blockers.iter().find_map(|item| {
-            let leaf = &item.reference.expression;
-            let span = match *leaf {
-                NameExprOrDottedNameExpr::NameExpr(id) => &ast.get(id).span,
-                NameExprOrDottedNameExpr::DottedNameExpr(id) => &ast.get(id).span,
-            };
-            (pietto_semantic::py::location(span) == diagnostic.location)
-                .then(|| near_joined_read(ast, namespace, leaf))
-                .flatten()
-        });
-        if let Some(read) = near {
-            *diagnostic =
-                pietto_semantic::semantic::expressions::with_near_name_hint(diagnostic, &read);
-        }
-    }
+    hint_joined_reads(
+        ast,
+        namespace,
+        blockers.iter().map(|item| &item.reference.expression),
+        &mut diagnostics[start..],
+    );
     if !shaped.is_empty() {
         let mut found: Diags = Vec::new();
         infer(&mut seed_types, &mut found);
@@ -1784,11 +1863,7 @@ pub fn build_project_joined_let_namespaces(
             .map(|record| record.diagnostics.clone())
             .unwrap_or_default();
         if contains_semantic_aggregate(ast, occurrence.expression) {
-            local_diagnostics.push(invalid_context_diagnostic(
-                ast,
-                occurrence.expression,
-                "let binding",
-            ));
+            local_diagnostics.push(aggregate_in_let(ast, occurrence.binding));
         }
         let ignored: BTreeSet<NodeId> = _failed(record)
             .iter()
@@ -1878,10 +1953,6 @@ pub fn build_project_joined_let_namespaces(
 
         let any_values =
             _joined_any_values(ast, &namespace, occurrence.expression, normalized, record);
-        // A typed ANY restates its rejected calls' errors, which the record owns.
-        let restated: HashSet<*const Diagnostic> = record
-            .map(|record| record.diagnostics.iter().map(Arc::as_ptr).collect())
-            .unwrap_or_default();
         for value in &any_values {
             value_types.extend(
                 value
@@ -1889,14 +1960,9 @@ pub fn build_project_joined_let_namespaces(
                     .iter()
                     .map(|(key, item)| (*key, item.clone())),
             );
-            local_diagnostics.extend(
-                value
-                    .diagnostics
-                    .iter()
-                    .filter(|item| !restated.contains(&Arc::as_ptr(item)))
-                    .cloned(),
-            );
+            local_diagnostics.extend(value.diagnostics.iter().cloned());
         }
+        let start = each_diagnostic_once(&mut local_diagnostics);
         let mut root_type: Option<Arc<ValueType>> = None;
         // A read that resolves to no field is an unknown field, as in
         // `analyze_project_joined_namespace_expression`; the binding then has
@@ -1929,6 +1995,7 @@ pub fn build_project_joined_let_namespaces(
             let infer = |types: &mut TypeMap, found: &mut Diags| {
                 _infer(
                     ast,
+                    &namespace,
                     normalized,
                     types,
                     found,
@@ -1940,8 +2007,13 @@ pub fn build_project_joined_let_namespaces(
                     _failed(record),
                 )
             };
-            let start = local_diagnostics.len();
             root_type = Some(infer(&mut value_types, &mut local_diagnostics));
+            hint_joined_reads(
+                ast,
+                &namespace,
+                local_blockers.iter().map(|item| &item.reference.expression),
+                &mut local_diagnostics[start..],
+            );
             if !shaped.is_empty() {
                 let mut found: Diags = Vec::new();
                 infer(&mut seed_types, &mut found);

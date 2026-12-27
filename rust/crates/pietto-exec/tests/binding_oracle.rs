@@ -11,7 +11,8 @@
 //! The MySQL statements of eight input projects that read a relation that MySQL stores twice, which
 //! round 4 of lane marker refused, are dropped from the fixtures by hand; five of them now read a
 //! copy of the relation for each read, which these oracle facts do not hold.
-//! The fixtures' MySQL texts carry the statement's optimizer hint, added by hand.
+//! The fixtures' MySQL texts carry the statement's optimizer hint and the names of equal windows, added
+//! by hand.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -226,6 +227,7 @@ fn binding_matches_the_oracle() {
             .find(|p| s(get(p, "project")) == project)
             .expect("project");
         let root = base.join(number.to_string());
+        let family = s(get(source, "family"));
         let Value::Object(files) = get(source, "files") else {
             panic!("files")
         };
@@ -233,9 +235,9 @@ fn binding_matches_the_oracle() {
             let Key::Str(name) = name else { panic!("name") };
             let file = root.join(name.as_str().expect("UTF-8"));
             std::fs::create_dir_all(file.parent().expect("parent")).expect("dir");
-            std::fs::write(&file, s(text)).expect("file");
+            let text = crate::recorded_orders::source(&s(text), family == "mysql");
+            std::fs::write(&file, text).expect("file");
         }
-        let family = s(get(source, "family"));
         let policy = match s(get(source, "policy")).as_str() {
             "preserve" => ProjectSQLLiteralPolicy::PreserveLiterals,
             _ => ProjectSQLLiteralPolicy::BindSafeLiterals,

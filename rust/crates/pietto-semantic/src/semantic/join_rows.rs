@@ -3,13 +3,15 @@
 //! determine which on the rows one aggregate reads ([`orphan_free_dependencies`]).
 #![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use pietto_ast::ast_nodes::{Ast, Expr, LiteralValue, NameOrDotted};
 use pyvalue::{PyError, PyErrorKind};
 
 use crate::py::NameExprOrDottedNameExpr;
 use crate::semantic::catalog::{BUILTIN_FUNCTIONS, CIVIL_DATE_PART_NAMES};
+use crate::semantic::premises::Relied;
 
 type Checked<T> = Result<T, PyError>;
 
@@ -24,7 +26,10 @@ fn value_error(message: &str) -> PyError {
 pub fn _null_propagating_call(name: &str) -> bool {
     BUILTIN_FUNCTIONS.contains_key(name)
         || CIVIL_DATE_PART_NAMES.contains(&name)
-        || matches!(name, "sign" | "months_between" | "concat")
+        || matches!(
+            name,
+            "sign" | "months_between" | "concat" | "instant" | "date_bin" | "round" | "date_trunc"
+        )
 }
 
 /// An Int constant of `expression_values` (Python's unbounded `int`): sign and canonical
@@ -504,6 +509,8 @@ pub fn expression_values<K: Clone + Eq + std::hash::Hash>(
         if !ready && !active.insert(node.clone()) {
             return Err(value_error("Cyclic aggregate expression evidence."));
         }
+        #[cfg(feature = "forge-counters")]
+        crate::forge_counters::hit("join_rows.expression_values");
         let shape = match expanded {
             Some(shape) => shape,
             None => describe(&node)?,
@@ -716,6 +723,7 @@ pub type SourceMatch = (UseKey, usize, usize, Vec<(i64, i64)>, bool);
 pub struct KeyMatch {
     pub input: UseKey,
     pub fields: Vec<Vec<UseKey>>,
+    pub relied: Relied,
 }
 
 /// py: `_project/project_joined_aggregation.py:2724`
@@ -726,32 +734,35 @@ pub struct KeyMatch {
 /// TRUE where some inputs are all NULL-extended (given the inputs an earlier JOIN may
 /// NULL-extend), and the earlier inputs it pins: its relationship or its `on` equalities match
 /// a key of each one, so a right row matches at most one row of it. `holds_one(held)` is
-/// whether fields held to one value each cover a key of its right input.
+/// whether fields held to one value each cover a key of its right input. Each proof by a key is
+/// the declared keys behind it.
 #[allow(clippy::type_complexity)] // two closures over the caller's own rows
 pub struct RegionJoin<'a> {
     pub kind: &'static str,
-    pub forward_one: bool,
+    pub forward_one: Option<Relied>,
     pub left_inputs: UseSet,
     pub target: UseKey,
     pub rejects: Box<dyn Fn(&UseSet, &UseSet) -> Checked<bool> + 'a>,
-    pub pins: UseSet,
+    pub pins: BTreeMap<UseKey, Relied>,
     pub source_match: Option<SourceMatch>,
-    pub holds_one: Box<dyn Fn(&HashSet<LeafKey>) -> bool + 'a>,
+    pub holds_one: Box<dyn Fn(&HashSet<LeafKey>) -> Option<Relied> + 'a>,
     pub key_matches: Vec<KeyMatch>,
 }
 
 /// What determines an input: the whole left row of the JOIN at a position, or one input.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum JoinSide {
     Left(usize),
     Input(UseKey),
 }
 
-/// One row of a side out of each entry of `determinants` determines the row of `dependent`.
+/// One row of a side out of each entry of `determinants` determines the row of `dependent`,
+/// by the declared keys `relied`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JoinDependency {
     pub determinants: Vec<Vec<JoinSide>>,
     pub dependent: UseKey,
+    pub relied: Relied,
 }
 
 /// What [`orphan_free_dependencies`] proves for one aggregate: `matched` has the position of
@@ -799,29 +810,58 @@ pub fn needs_key_matches(joins: &[&RegionJoin<'_>]) -> bool {
         related.len() > 1
             || joins[..position]
                 .iter()
-                .any(|item| item.kind == "full" && join.pins.contains(&item.target))
+                .any(|item| item.kind == "full" && join.pins.contains_key(&item.target))
     })
 }
 
-/// Whether one row of each of `held`, none of them NULL-extended, determines the whole row that
-/// `joins` give, read from the last JOIN back.
-fn determines_row(joins: &[&RegionJoin<'_>], held: &UseSet) -> bool {
-    let mut held = held.clone();
+/// The declared keys by which a row that pins `pins`, none of them NULL-extended, determines the
+/// whole row that `joins` give, read from the last JOIN back; None where it does not.
+fn determines_row(joins: &[&RegionJoin<'_>], pins: &BTreeMap<UseKey, Relied>) -> Option<Relied> {
+    let mut held: UseSet = pins.keys().copied().collect();
+    let mut relied = (pins.values()).fold(Relied::default(), |relied, by| relied.and(by));
     for join in joins.iter().rev() {
         if held.remove(&join.target) {
             // Its row matched these, or no left row at all.
-            held.extend(&join.pins);
-        } else if !matches!(join.kind, "semi" | "anti")
-            && !join.forward_one
-            && !join
-                .key_matches
-                .iter()
-                .any(|item| item.input == join.target)
-        {
-            return false;
+            for (pin, by) in &join.pins {
+                if held.insert(*pin) {
+                    relied = relied.and(by);
+                }
+            }
+        } else if !matches!(join.kind, "semi" | "anti") {
+            let one = (join.forward_one.as_ref()).or_else(|| {
+                (join.key_matches.iter())
+                    .find(|item| item.input == join.target)
+                    .map(|item| &item.relied)
+            })?;
+            relied = relied.and(one);
         }
     }
-    !held.is_empty()
+    (!held.is_empty()).then_some(relied)
+}
+
+/// The inputs that are NULL-extended beside a row that a JOIN of one region keeps without a match,
+/// by the JOIN and by a later one whose input is NULL there too; None where no such row is left. The
+/// conditions of the JOINs alone say it, so all aggregates over a region share one of these.
+#[derive(Debug, Default)]
+pub struct OrphanRows(Mutex<HashMap<OrphanRow, Option<Arc<UseSet>>>>);
+
+/// The JOIN that keeps the row, and the later one.
+type OrphanRow = (usize, Option<usize>);
+
+impl OrphanRows {
+    fn known(
+        &self,
+        row: OrphanRow,
+        find: impl FnOnce() -> Checked<Option<UseSet>>,
+    ) -> Checked<Option<Arc<UseSet>>> {
+        let known = || self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(nulls) = known().get(&row) {
+            return Ok(nulls.clone());
+        }
+        let nulls = find()?.map(Arc::new);
+        known().insert(row, nulls.clone());
+        Ok(nulls)
+    }
 }
 
 /// py: `_project/project_joined_aggregation.py:2750`
@@ -834,9 +874,11 @@ fn determines_row(joins: &[&RegionJoin<'_>], held: &UseSet) -> bool {
 /// `nulls` only for a LEFT JOIN whose input is NULL-extended in every row read; `held(nulls,
 /// maybe)` gives the fields that WHERE holds to one constant there; `grouped_holder(input)`
 /// whether GROUP BY fixes one row of an input; `key_matches` whether to add what the key
-/// matches give by themselves (a project adds it where [`needs_key_matches`]).
+/// matches give by themselves (a project adds it where [`needs_key_matches`]). `orphans` belongs to
+/// these JOINs.
 pub fn orphan_free_dependencies(
     joins: &[&RegionJoin<'_>],
+    orphans: &OrphanRows,
     unread: &mut dyn FnMut(&UseSet, &UseSet) -> Checked<bool>,
     grouped_holder: &mut dyn FnMut(UseKey) -> Checked<bool>,
     held: &mut dyn FnMut(&UseSet, &UseSet) -> Checked<HashSet<LeafKey>>,
@@ -848,54 +890,65 @@ pub fn orphan_free_dependencies(
         .ok_or_else(|| value_error("Missing final null-extension state."))?
         .clone();
     // Orphans of JOIN `position`, those with JOIN `holder`'s input NULL; `bounded` also
-    // accepts orphans of one right row (RIGHT and FULL).
+    // accepts orphans of one right row (RIGHT and FULL). The declared keys behind that one row.
     let mut unread_orphans = |unread: &mut dyn FnMut(&UseSet, &UseSet) -> Checked<bool>,
                               position: usize,
                               nulls: &UseSet,
                               holder: Option<usize>,
                               bounded: bool|
-     -> Checked<bool> {
-        let mut nulls = nulls.clone();
-        for (index, join) in joins.iter().enumerate().skip(position + 1) {
-            let (first_match, later_match) = (&joins[position].source_match, &join.source_match);
-            if let (0, true, Some(first), Some(later)) = (
-                position,
-                matches!(join.kind, "inner" | "semi"),
-                first_match,
-                later_match,
-            ) {
-                let mut reversed: Vec<_> = first.3.iter().map(|(a, b)| (*b, *a)).collect();
-                let mut pairs = later.3.clone();
-                reversed.sort_unstable();
-                pairs.sort_unstable();
-                if first.4
-                    && later.0 == joins[position].target
-                    && (later.1, later.2) == (first.2, first.1)
-                    && pairs == reversed
-                {
-                    // A reversed match in the same source cannot exist on its orphan.
-                    return Ok(true);
+     -> Checked<Option<Relied>> {
+        let every_state = Some(Relied::default());
+        let extended = || -> Checked<Option<UseSet>> {
+            let mut nulls = nulls.clone();
+            for (index, join) in joins.iter().enumerate().skip(position + 1) {
+                let (first_match, later_match) =
+                    (&joins[position].source_match, &join.source_match);
+                if let (0, true, Some(first), Some(later)) = (
+                    position,
+                    matches!(join.kind, "inner" | "semi"),
+                    first_match,
+                    later_match,
+                ) {
+                    let mut reversed: Vec<_> = first.3.iter().map(|(a, b)| (*b, *a)).collect();
+                    let mut pairs = later.3.clone();
+                    reversed.sort_unstable();
+                    pairs.sort_unstable();
+                    if first.4
+                        && later.0 == joins[position].target
+                        && (later.1, later.2) == (first.2, first.1)
+                        && pairs == reversed
+                    {
+                        // A reversed match in the same source cannot exist on its orphan.
+                        return Ok(None);
+                    }
                 }
-            }
-            if Some(index) == holder {
-                if matches!(join.kind, "inner" | "right") {
-                    return Ok(true);
-                }
-                nulls.insert(join.target);
-            } else if (join.rejects)(&nulls, &extensible[index])? {
-                if matches!(join.kind, "inner" | "semi" | "right") {
-                    return Ok(true);
-                }
-                if matches!(join.kind, "left" | "full") {
+                if Some(index) == holder {
+                    if matches!(join.kind, "inner" | "right") {
+                        return Ok(None);
+                    }
                     nulls.insert(join.target);
+                } else if (join.rejects)(&nulls, &extensible[index])? {
+                    if matches!(join.kind, "inner" | "semi" | "right") {
+                        return Ok(None);
+                    }
+                    if matches!(join.kind, "left" | "full") {
+                        nulls.insert(join.target);
+                    }
                 }
             }
-        }
+            Ok(Some(nulls))
+        };
+        let Some(nulls) = orphans.known((position, holder), extended)? else {
+            return Ok(every_state);
+        };
         if unread(&nulls, &last)? {
-            return Ok(true);
+            return Ok(every_state);
         }
         // WHERE holds a key of the right input to one value: one orphan at most.
-        Ok(bounded && (joins[position].holds_one)(&held(&nulls, &last)?))
+        if !bounded {
+            return Ok(None);
+        }
+        Ok((joins[position].holds_one)(&held(&nulls, &last)?))
     };
     // The inputs of the joined rows, to which a SEMI or ANTI JOIN adds none.
     let inputs: UseSet = joins
@@ -907,26 +960,32 @@ pub fn orphan_free_dependencies(
         .collect();
     let mut dependencies = Vec::new();
     let mut matched = BTreeSet::new();
-    let mut add = |determinants: Vec<Vec<JoinSide>>, dependent: UseKey| {
+    let mut add = |determinants: Vec<Vec<JoinSide>>, dependent: UseKey, relied: Relied| {
         dependencies.push(JoinDependency {
             determinants,
             dependent,
+            relied,
         });
     };
     for (position, join) in joins.iter().enumerate() {
         let target = join.target;
-        if matches!(join.kind, "inner" | "left") && join.forward_one {
-            add(vec![vec![JoinSide::Left(position)]], target);
+        if let ("inner" | "left", Some(forward)) = (join.kind, &join.forward_one) {
+            add(
+                vec![vec![JoinSide::Left(position)]],
+                target,
+                forward.clone(),
+            );
         }
         // The aggregate reads no left row, no right row that this JOIN keeps without a match.
         let mut left_matched = matches!(join.kind, "inner" | "right");
         let mut right_matched = matches!(join.kind, "inner" | "left");
         if join.kind == "left" {
-            left_matched = unread_orphans(unread, position, &UseSet::from([target]), None, false)?;
+            left_matched =
+                unread_orphans(unread, position, &UseSet::from([target]), None, false)?.is_some();
             if left_matched {
                 matched.insert(position);
-                for pin in &join.pins {
-                    add(vec![vec![JoinSide::Input(target)]], *pin);
+                for (pin, relied) in &join.pins {
+                    add(vec![vec![JoinSide::Input(target)]], *pin, relied.clone());
                 }
             }
             let mut maybe = last.clone();
@@ -942,29 +1001,38 @@ pub fn orphan_free_dependencies(
                             .collect(),
                     ],
                     target,
+                    Relied::default(),
                 );
             }
         }
-        if matches!(join.kind, "right" | "full") && join.forward_one {
-            right_matched = unread_orphans(unread, position, &join.left_inputs, None, true)?;
-            if right_matched {
+        if let ("right" | "full", Some(forward)) = (join.kind, &join.forward_one) {
+            let one = unread_orphans(unread, position, &join.left_inputs, None, true)?;
+            right_matched = one.is_some();
+            if let Some(held) = one {
                 matched.insert(position);
-                add(vec![vec![JoinSide::Left(position)]], target);
+                add(
+                    vec![vec![JoinSide::Left(position)]],
+                    target,
+                    forward.and(&held),
+                );
             } else {
-                let mut reached = UseSet::from([target]);
+                let mut reached = BTreeMap::from([(target, Relied::default())]);
                 for (index, later) in joins.iter().enumerate().skip(position + 1) {
-                    if !matches!(later.kind, "inner" | "left" | "right" | "full")
-                        || later.pins.is_disjoint(&reached)
-                    {
+                    let pinned = (later.pins.iter())
+                        .find_map(|(pin, relied)| Some(reached.get(pin)?.and(relied)))
+                        .filter(|_| matches!(later.kind, "inner" | "left" | "right" | "full"));
+                    let Some(pinned) = pinned else {
                         continue;
-                    }
-                    reached.insert(later.target);
-                    if unread_orphans(unread, position, &join.left_inputs, Some(index), true)? {
+                    };
+                    reached.insert(later.target, pinned.clone());
+                    if let Some(held) =
+                        unread_orphans(unread, position, &join.left_inputs, Some(index), true)?
+                    {
                         let mut determinants = vec![vec![JoinSide::Left(position)]];
                         if !grouped_holder(later.target)? {
                             determinants.push(vec![JoinSide::Input(later.target)]);
                         }
-                        add(determinants, target);
+                        add(determinants, target, forward.and(&held).and(&pinned));
                     }
                 }
             }
@@ -974,10 +1042,11 @@ pub fn orphan_free_dependencies(
         }
         // A key that an INNER or RIGHT JOIN matches is not NULL in the rows it matched, so the
         // match of an earlier FULL JOIN holds there too: a JOIN on a key of its whole left side.
-        if matches!(join.kind, "inner" | "right") && determines_row(&joins[..position], &join.pins)
+        if matches!(join.kind, "inner" | "right")
+            && let Some(relied) = determines_row(&joins[..position], &join.pins)
         {
             for input in &join.left_inputs {
-                add(vec![vec![JoinSide::Input(target)]], *input);
+                add(vec![vec![JoinSide::Input(target)]], *input, relied.clone());
             }
         }
         // In a matched row, the inputs that give a key its fields determine its input.
@@ -989,6 +1058,7 @@ pub fn orphan_free_dependencies(
                         .map(|inputs| inputs.iter().copied().map(JoinSide::Input).collect())
                         .collect(),
                     item.input,
+                    item.relied.clone(),
                 );
             }
         }

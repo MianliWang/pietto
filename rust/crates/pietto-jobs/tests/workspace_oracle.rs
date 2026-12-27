@@ -20,6 +20,9 @@ use std::sync::PoisonError;
 use pietto_jobs::_project::project_job_workspace as w;
 use pyvalue::json::{Key, Value};
 
+#[path = "../../pietto-compiled/tests/common/recorded_reliances.rs"]
+mod recorded_reliances;
+
 fn parse(text: &str) -> Value {
     pyvalue::json_read::loads(&pyvalue::PyStr::from(text), &mut Default::default()).expect("json")
 }
@@ -405,7 +408,11 @@ fn spawned(command: &mut Command) -> std::process::ExitStatus {
 /// The dump directory of the tests whose records name the oracle's workspaces: `$PIETTO_JOBS_WORK`,
 /// else `tests/fixtures/jobs-work.tar.xz` (those dumps whole and every workspace they name;
 /// `tools/l3tests/jobs_subsets.py`) unpacked once under `CARGO_TARGET_TMPDIR`, `@WORK@` in each
-/// dump replaced by that directory.
+/// dump replaced by that directory. Jobs whose query states an order are not in it: 0.2.3 recorded
+/// no place of None there, so the loader refuses their bundles (`pietto-compiled`,
+/// `an_order_without_the_place_of_none_is_refused`). The recorded extraction schemes hold `nulls`,
+/// added by hand. The bundles hold the nullability that operators have today, and every pin,
+/// contract, frame and effect digest follows from them.
 fn jobs_work() -> String {
     static WORK: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     if let Ok(work) = std::env::var("PIETTO_JOBS_WORK") {
@@ -614,7 +621,11 @@ fn cross(base: &Path, tally: &mut Tally<'_>) {
         theirs == ours && get(&ours, "ok") != &Value::Null,
         &|| format!("oracle {theirs:?} rust {ours:?}"),
     );
-    for (index, (format, _)) in w::VERSIONS.iter().enumerate() {
+    // The oracle is older than v8.
+    let known = w::VERSIONS
+        .iter()
+        .filter(|(format, _)| *format != w::FORMAT_V8);
+    for (index, (format, _)) in known.enumerate() {
         // Rust creates, the oracle opens.
         let root = base
             .join(format!("rs-{index}"))
@@ -1608,6 +1619,7 @@ fn store_scenario(ws: &Arc<w::Workspace>) -> Vec<(String, Value)> {
                 ("failure", Value::Null),
                 ("rows", int_value(3)),
             ])),
+            None,
         )),
     );
     let r = generate(&p2, &op(), &b1);
@@ -1625,6 +1637,7 @@ fn store_scenario(ws: &Arc<w::Workspace>) -> Vec<(String, Value)> {
             &reference("ref-2"),
             &op(),
             None,
+            None,
         )),
     );
     step(
@@ -1635,6 +1648,7 @@ fn store_scenario(ws: &Arc<w::Workspace>) -> Vec<(String, Value)> {
             "OUTCOME",
             &st::object(vec![("x", int_value(1))]),
             &op(),
+            None,
             None,
         )),
     );
@@ -1650,6 +1664,7 @@ fn store_scenario(ws: &Arc<w::Workspace>) -> Vec<(String, Value)> {
             ]),
             &op(),
             None,
+            None,
         )),
     );
     step(
@@ -1661,6 +1676,7 @@ fn store_scenario(ws: &Arc<w::Workspace>) -> Vec<(String, Value)> {
             &reference("ref-1"),
             &op(),
             None,
+            None,
         )),
     );
     step(
@@ -1671,6 +1687,7 @@ fn store_scenario(ws: &Arc<w::Workspace>) -> Vec<(String, Value)> {
             "OUTCOME",
             &reference("ref-1"),
             &op(),
+            None,
             None,
         )),
     );
@@ -1699,6 +1716,7 @@ fn store_scenario(ws: &Arc<w::Workspace>) -> Vec<(String, Value)> {
                 ("failure", Value::Array(vec![str_value("f"), int_value(1)])),
                 ("rows", int_value(0)),
             ])),
+            None,
         )),
     );
     step("close 2", unit(p2.close()));
@@ -3004,6 +3022,7 @@ fn capture_scenario(ws: &Arc<w::Workspace>, fixture: &Value, version: i64) -> Ve
             route: "postgres_rows".into(),
             isolation: "stable".into(),
             binding: bound.clone(),
+            reason: Default::default(),
         };
         step(
             &format!("claimant A{a}"),
@@ -4221,6 +4240,7 @@ fn runtime_scenario(root: &str, identity: &str, fixture: &Value) -> Vec<(String,
         Some(Arc::new(rt::NativeSource {
             route: route.to_owned(),
             access: no_access(),
+            verify: pietto_exec::_project::project_execution::Verify::Trust,
             schemas: Vec::new(),
             limits: ExecutionLimits {
                 batch_bytes: batch,
@@ -4954,6 +4974,7 @@ fn recorded_template(
 ) -> Option<Result<Arc<ExecutionTemplate>, pietto_plan::_project::project_sql_plan::Raised>> {
     let (description, _) = decode(&bundle.payload).ok()?;
     let check = Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl));
+    let description = recorded_reliances::relied(description);
     let root = CompiledProjectInput::new(Arc::new(description), check).ok()?;
     root.bundle.get_or_init(|| Arc::new(bundle.clone()));
     Some(prepare_compiled_template(&root, supported))
@@ -7408,6 +7429,7 @@ impl pietto_exec::_project::project_execution::CompiledOwner for FakeOwner {
             cancel_requested: true,
             cancel_sent: false,
             cancel_observed: false,
+            notes: Vec::new(),
         }
     }
     fn qualified(&self) -> bool {
@@ -7575,6 +7597,7 @@ fn attempt_matches_the_oracle() {
                 route: route.clone(),
                 postgres_adbc_deployment: None,
                 postgres_deployment: None,
+                proven: Default::default(),
             })
         };
         let kind: &'static str = match route.as_str() {
@@ -8098,6 +8121,7 @@ fn continuation_steps(
     let native = Arc::new(rt::NativeSource {
         route: route.to_owned(),
         access: no_access(),
+        verify: pietto_exec::_project::project_execution::Verify::Trust,
         schemas: Vec::new(),
         limits: ExecutionLimits::default(),
         isolation: "stable".to_owned(),
@@ -8614,6 +8638,7 @@ impl pietto_exec::_project::project_execution::CompiledOwner for LiveOwner {
             cancel_requested: self.cancel,
             cancel_sent: false,
             cancel_observed: false,
+            notes: Vec::new(),
         }
     }
     fn qualified(&self) -> bool {
@@ -8750,6 +8775,7 @@ fn fake_request(
         route: route.to_owned(),
         postgres_adbc_deployment: None,
         postgres_deployment: None,
+        proven: Default::default(),
     })
 }
 
@@ -8883,6 +8909,7 @@ fn session_matches_the_oracle() {
         let native = Arc::new(rt::NativeSource {
             route: route.clone(),
             access: no_access(),
+            verify: pietto_exec::_project::project_execution::Verify::Trust,
             schemas: Vec::new(),
             limits: ExecutionLimits::default(),
             isolation: "stable".to_owned(),

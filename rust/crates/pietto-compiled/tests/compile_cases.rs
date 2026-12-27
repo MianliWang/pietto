@@ -115,6 +115,7 @@ fn compile(dir: &std::path::Path, bundle: &Json) -> Result<(Vec<u8>, Vec<u8>), S
                     ScalarValue::Bool(b) => PyValue::Bool(*b),
                     ScalarValue::Int(i) => PyValue::Int(pyvalue::PyInt::from(*i)),
                     ScalarValue::Float(f) => PyValue::Float(*f),
+                    ScalarValue::Decimal(_) => unreachable!("no slot holds a Decimal"),
                     ScalarValue::Str(t) => PyValue::Str(PyStr::from(t.as_str())),
                 },
                 other => panic!("slot value {other:?}"),
@@ -124,6 +125,8 @@ fn compile(dir: &std::path::Path, bundle: &Json) -> Result<(Vec<u8>, Vec<u8>), S
     let (artifact, _) = emit_compiled(root, &values, None, &common::Exec).map_err(rendered)?;
     let producer = text(get(bundle, "producer").expect("producer"));
     let payload = encode(&built.description, &producer).map_err(|error| rendered(error.into()))?;
+    let payload = std::str::from_utf8(&payload).expect("UTF-8");
+    let payload = crate::recorded_orders::unplaced(payload).into_bytes();
     Ok((payload, artifact.rendered.sql.clone()))
 }
 

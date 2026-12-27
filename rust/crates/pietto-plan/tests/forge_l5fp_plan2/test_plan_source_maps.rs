@@ -579,7 +579,7 @@ fn test_partial_legacy_position_cannot_reverse_a_known_end_line() {
 /// `_pietto_plan_row._source(body)`.
 fn row_source(body: &str) -> String {
     format!(
-        "shape Row:\n    id: Int\n    key: Int | None\n    flag: Bool | None\nsource rows: Row = postgres.table(\"rows\")\nquery result:\n    from rows\n{body}"
+        "shape Row:\n    id: Int\n    key: Int | None\n    id_key = unique(id)\n    flag: Bool | None\nsource rows: Row = postgres.table(\"rows\")\nquery result:\n    from rows\n{body}"
     )
 }
 
@@ -1440,6 +1440,86 @@ fn test_predicate_expansions_map_to_exact_calls_bodies_and_arguments() {
         .collect();
     let damaged = Arc::new(graft!(value, associations = kept));
     let result = verify_project_sql_source_map(ast, &damaged, &product.source).expect("verify");
+    assert!(!result.verified());
+}
+
+#[test]
+fn test_aggregate_predicate_subtrees_keep_their_authored_sources() {
+    let source = "shape Row:\n    id: Int\nsource rows: Row = postgres.table(\"rows\")\nrelationship Active(r: Row):\n    r.id < 3\nquery result:\n    from rows\n    select:\n        n = sum(1 if Active(rows) else 0) + sum(1 if Active(rows) else 0) + 1\n";
+    let product = mapped(forge::roots("aggregate_predicate", source), BIND);
+    let observation = build_project_sql_plan_portable(
+        &product.roots.ast,
+        &product.source,
+        None,
+        Some(&product.checked),
+        None,
+    )
+    .expect("portable");
+    assert_eq!(
+        evaluate_project_sql_plan_document(&observation.document).status,
+        Status::Ok
+    );
+    let value = &product.value;
+    let view = product
+        .plan
+        .expression_sites
+        .iter()
+        .filter_map(|site| predicate_expression(site).expect("record"))
+        .find(|record| record.parent.is_some())
+        .expect("aggregate argument");
+    let parent = view.parent.as_ref().expect("context");
+    // The result literal belongs to the authored composition. Neither that
+    // site nor the expanded predicate can substitute the other's root.
+    let authored = identity(&observation.bindings, ObjectId::Node(parent.authored.raw()));
+    let expanded = identity(
+        &observation.bindings,
+        ObjectId::Node(parent.expression.raw()),
+    );
+    let predicate = identity(
+        &observation.bindings,
+        ObjectId::Shared(Arc::as_ptr(parent) as usize),
+    );
+    let site = observation
+        .document
+        .records
+        .iter()
+        .find(|r| {
+            r.kind == "project_sql_aggregate_site"
+                && field(r, "expression").data == Data::Ref(authored.clone())
+        })
+        .expect("composition result");
+    for (target, replacement) in [(&site.r#ref, expanded), (&predicate, authored)] {
+        let replacement = Value {
+            tag: Tag::Ref,
+            data: Data::Ref(replacement),
+        };
+        let forged = with_records(&observation.document, |r| {
+            if &r.r#ref == target {
+                with_field(r, "expression", &replacement)
+            } else {
+                r.clone()
+            }
+        });
+        assert_eq!(
+            evaluate_project_sql_plan_document(&forged).status,
+            Status::InvalidRelation
+        );
+    }
+    let route = value.associations.iter().find(|a| {
+        a.kind == K::NormalizedExpression
+            && a.observed == view.expression.raw()
+            && a.site.occurrence == view.authored.raw()
+            && matches!(&a.evidence, SourceEvidence::PredicateExpression(p) if Arc::ptr_eq(p, parent))
+    }).expect("the argument keeps its original context");
+    let kept = value
+        .associations
+        .iter()
+        .filter(|a| !Arc::ptr_eq(a, route))
+        .cloned()
+        .collect();
+    let damaged = Arc::new(graft!(value, associations = kept));
+    let result = verify_project_sql_source_map(&product.roots.ast, &damaged, &product.source)
+        .expect("verify");
     assert!(!result.verified());
 }
 

@@ -3,16 +3,22 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use pietto_ast::ast_nodes::NullOrder;
 use pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralPolicy;
+use pietto_project::_project_explain::lineage::{AuthoredLineage, Leaf, Place, Premise, Transform};
 use pietto_project_base::_project::project_verification_scope::{entry, item};
 use pietto_project_core::_project::module_catalog::ProjectDeclarationOccurrence;
+use pietto_sql::sql::null_order::{NullOrderDialect, null_order_sql};
 use pyvalue::PyStr;
 use pyvalue::json::{Key, Value};
 
+use crate::_project::project_premises::{Premise as DataPremise, request_premises};
 use crate::_project::project_sql_emission::{
     _public_document, EmissionArtifactBase, EmissionOutcome,
 };
-use crate::_project::project_sql_emission_ast::{RowBody, RowColumn, Unit, query_units};
+use crate::_project::project_sql_emission_ast::{
+    RowBody, RowColumn, Unit, query_units, statement_units,
+};
 use crate::_project::project_sql_emission_cli::{
     _EmissionContext, _dependency_module, _emission_failure, _emit_owner_at, _escape,
     _failure_document, _render_failure, EMIT_OWNER_FRAMES, ProjectEmitResult, module_path,
@@ -20,7 +26,11 @@ use crate::_project::project_sql_emission_cli::{
 };
 use crate::_project::project_sql_emission_contract::InputError;
 use crate::_project::project_sql_emission_rows::{RowValue, StageColumn};
-use crate::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome;
+use crate::_project::project_sql_emission_unread::relations;
+use crate::py::{
+    EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome,
+    SQLSelectOrSQLRowQueryOrSQLJoinQuery as Query,
+};
 
 /// The facts of one VERIFIED PostgreSQL emission that its model needs.
 pub struct Model {
@@ -39,11 +49,16 @@ pub struct Model {
     pub read_columns: Vec<((String, String), Vec<String>)>,
     /// Every relation of the emission contract, read or not (R10).
     pub relations: Vec<(String, String)>,
-    /// The final ORDER BY keys as `(label, direction)`; None when a key is identified with no
+    /// The module and the name of each source that the statement reads.
+    pub sources: Vec<(PyStr, String)>,
+    /// The module, the source and the name of each field whose declared collation the statement
+    /// relies on; None where its premises are not found.
+    pub(super) collations: Option<Vec<(PyStr, String, String)>>,
+    /// The final ORDER BY keys as `(label, direction, nulls)`; None when a key is identified with no
     /// output column or with several (R2).
-    pub order: Option<Vec<(String, String)>>,
-    /// Whether the final result has a LIMIT.
-    pub limit: bool,
+    pub order: Option<Vec<OrderKey>>,
+    /// The document's member `grouping_sets`.
+    pub(super) grouping_sets: Option<Value>,
 }
 
 /// The facts of a VERIFIED outcome: its SQL, columns, reads, contract relations and order.
@@ -86,8 +101,17 @@ pub fn model(emission: &EmissionOutcome) -> Model {
             (label, member(column, "representation").clone())
         })
         .collect();
+    // The statement leaves out a table that only a column without a reader reads.
+    let written = match &artifact.ast {
+        Query::SQLSelect(_) => None,
+        query => Some(relations(statement_units(&artifact.arena, query)).1),
+    };
+    let is_read = |owner: &_| {
+        (written.iter().flatten()).any(|table| Arc::as_ptr(table.owner.project()) == *owner)
+    };
     let read_owners: HashSet<_> = (plan.sources.iter())
         .map(|binding| Arc::as_ptr(&binding.source.owner()))
+        .filter(|owner| written.is_none() || is_read(owner))
         .collect();
     // R6 follows the plan's bindings. R8b and R11b cover every contract mapping
     // of those physical tables, including aliases earlier in contract order.
@@ -121,7 +145,30 @@ pub fn model(emission: &EmissionOutcome) -> Model {
         expected.sort();
         named == expected
     });
-    let (order, limit) = order_keys(artifact);
+    let sources: Vec<_> = (plan.sources.iter())
+        .map(|binding| {
+            let source = artifact.request.arena.get(binding.declaration);
+            (binding.module.path.clone(), source.name.clone())
+        })
+        .collect();
+    let premises = request_premises(&artifact.request).and_then(Result::ok);
+    let collations = premises.map(|premises| {
+        let facts = (sources.iter().zip(&premises))
+            .flat_map(|(source, facts)| facts.iter().map(move |fact| (source, &fact.subject)));
+        facts
+            .filter_map(|((module, source), subject)| match subject {
+                DataPremise::Collation(port) => {
+                    Some((module.clone(), source.clone(), port.identity.name.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    });
+    let sources = (sources.into_iter().zip(&plan.sources))
+        .filter(|(_, binding)| read_owners.contains(&Arc::as_ptr(&binding.source.owner())))
+        .map(|(source, _)| source)
+        .collect();
+    let order = order_keys(artifact);
     Model {
         sql: artifact.rendered.sql.clone(),
         parameters: !plan.parameters.is_empty(),
@@ -130,8 +177,10 @@ pub fn model(emission: &EmissionOutcome) -> Model {
         reads,
         read_columns,
         relations,
+        sources,
+        collations,
         order,
-        limit,
+        grouping_sets: optional_member(&document, "grouping_sets").cloned(),
     }
 }
 
@@ -161,6 +210,7 @@ const RELATION_ROLES: &[(&str, &str)] = &[
     ("in_namespace", "in_relation"),
     ("scalar_namespace", "scalar_relation"),
     ("exists_namespace", "exists_relation"),
+    ("asof_namespace", "asof_relation"),
 ];
 
 /// The distinct `(namespace, relation)` pairs the SQL's identifier ranges name, in order of
@@ -197,31 +247,28 @@ fn named_relations(artifact: &EmissionArtifactBase) -> Option<Vec<(String, Strin
     Some(named)
 }
 
-/// EQ3 B′'s order-key mapping: the final ORDER BY keys as `(label, direction)` and whether the
-/// final result has a LIMIT. A key is identified with output column L when it reads L's own
-/// column, or when its column and L's pass on one column of the projection's input unchanged;
+/// A final ORDER BY key as `(label, direction, nulls)`.
+type OrderKey = (String, String, NullOrder);
+
+/// EQ3 B′'s order-key mapping: the final ORDER BY keys, each an [`OrderKey`]. A key is identified
+/// with output column L when it reads L's own column, or when its column and L's pass on one column of the projection's input unchanged;
 /// a key identified with no output column, or with several, gives None (R2).
-pub fn order_keys(artifact: &EmissionArtifactBase) -> (Option<Vec<(String, String)>>, bool) {
+pub fn order_keys(artifact: &EmissionArtifactBase) -> Option<Vec<OrderKey>> {
     use crate::py::{
         ResultColumnOrResultGroupColumn as R, SQLSelectOrSQLRowQueryOrSQLJoinQuery as Q,
     };
     if matches!(artifact.ast, Q::SQLSelect(_)) {
-        return (Some(Vec::new()), false);
+        return Some(Vec::new());
     }
     let Some(Unit::Result(body)) = query_units(&artifact.ast).last() else {
-        return (Some(Vec::new()), false);
+        return Some(Vec::new());
     };
-    let limit = body.limit.is_some();
     let Some(order) = &body.order else {
-        return (Some(Vec::new()), limit);
+        return Some(Vec::new());
     };
     let stage = &body.scan.body;
     let mut keys = Vec::new();
     for key in &order.items {
-        // A computed key's read names the operand, not the value used to sort.
-        if key.integer_key.is_some() {
-            return (None, limit);
-        }
         let found: Vec<&str> = (body.columns.iter())
             .filter_map(|column| match column {
                 R::ResultColumn(c) => same_value(stage, &c.read, &key.read).then_some(&*c.label),
@@ -229,11 +276,11 @@ pub fn order_keys(artifact: &EmissionArtifactBase) -> (Option<Vec<(String, Strin
             })
             .collect();
         let [label] = found[..] else {
-            return (None, limit);
+            return None;
         };
-        keys.push((label.to_owned(), key.direction.clone()));
+        keys.push((label.to_owned(), key.direction.clone(), key.nulls));
     }
-    (Some(keys), limit)
+    Some(keys)
 }
 
 /// Whether two columns of the projection stage hold one value.
@@ -301,32 +348,21 @@ pub fn snake_case(name: &str) -> bool {
         })
 }
 
-/// The model description of a final ORDER BY or LIMIT (EQ3 B′), None for neither; `text`
-/// says a key is a text column, which PostgreSQL orders in the contract's C collation.
-pub fn description(order: &[(String, String)], limit: bool, text: bool) -> Option<String> {
-    const ROWS: &str = "Rows of the Pietto-verified SQL.";
-    if order.is_empty() {
-        return limit.then(|| {
-            format!("{ROWS} Which rows the LIMIT keeps is PostgreSQL's choice at each build.")
-        });
+/// The model description of the final ORDER BY `keys` (EQ3 B′), None without one; `text` says a key is a
+/// text column, which the SQL orders in the C collation.
+pub fn description(keys: &[String], text: bool) -> Option<String> {
+    if keys.is_empty() {
+        return None;
     }
-    let keys: Vec<String> = (order.iter())
-        .map(|(label, direction)| format!("{label} {direction}"))
-        .collect();
-    let mut sentence = format!(
-        "{ROWS} Order by {} to read them in its order{}; rows equal on every key have no promised order",
+    Some(format!(
+        "Rows of the Pietto-verified SQL. Order by {} to read them in its order{}; rows equal on every key have no promised order.",
         keys.join(", then "),
         if text {
             ", comparing text keys in the C collation"
         } else {
             ""
         }
-    );
-    if limit {
-        sentence.push_str(", and which tied rows the LIMIT keeps is PostgreSQL's choice");
-    }
-    sentence.push('.');
-    Some(sentence)
+    ))
 }
 
 /// What one selected owner gave: its existing failure presentation, or its model.
@@ -347,12 +383,16 @@ pub(super) struct Selected {
     pub(super) emitted: Emitted,
 }
 
+/// `<kind> <name> in <module>`.
+pub(super) fn phrase(kind: &str, name: &str, module: &PyStr) -> PyStr {
+    let mut text = PyStr::from(format!("{kind} {name} in "));
+    text.push_pystr(module);
+    text
+}
+
 impl Selected {
-    /// `<kind> <name> in <module>`.
     pub(super) fn phrase(&self) -> PyStr {
-        let mut text = PyStr::from(format!("{} {} in ", self.kind, self.name));
-        text.push_pystr(&self.module);
-        text
+        phrase(&self.kind, &self.name, &self.module)
     }
 
     pub(super) fn verified(&self) -> Option<&Model> {
@@ -362,6 +402,249 @@ impl Selected {
         }
     }
 }
+
+/// What a statement reads and relies on, for its `meta.pietto` under `--lineage`.
+pub(super) struct ModelLineage {
+    pub(super) premises: Vec<Premise>,
+    /// In ordinal order.
+    pub(super) columns: Vec<ColumnLineage>,
+}
+
+/// Write the `premises:` of a statement's own `meta.pietto`, `indent` spaces in; `quote` is the
+/// exporter's YAML scalar.
+pub(super) fn write_premises(
+    premises: &[Premise],
+    yaml: &mut String,
+    indent: usize,
+    quote: impl Fn(&str) -> String,
+) {
+    let pad = " ".repeat(indent);
+    let empty = if premises.is_empty() { " []" } else { "" };
+    yaml.push_str(&format!("{pad}premises:{empty}\n"));
+    for premise in premises {
+        let rule = &premise.rule;
+        let listed = |words: Vec<&str>| {
+            let words: Vec<String> = words.into_iter().map(&quote).collect();
+            format!("[{}]", words.join(", "))
+        };
+        for (at, (key, value)) in [
+            ("kind", quote(rule.kind.value())),
+            ("rule", quote(&rule.name)),
+            ("module", quote(written_module(&rule.place))),
+            ("subject", quote(&rule.subject)),
+            (
+                "fields",
+                listed(rule.fields.iter().map(String::as_str).collect()),
+            ),
+            ("proofs", listed(premise.proofs())),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mark = if at == 0 { "- " } else { "  " };
+            yaml.push_str(&format!("{pad}  {mark}{key}: {value}\n"));
+        }
+    }
+}
+
+/// Write the `grouping_sets:` of a statement's own `meta.pietto`, `indent` spaces in: the document's
+/// member with an entry for each flag; `quote` is the exporter's YAML scalar.
+pub(super) fn write_grouping_sets(
+    found: &Value,
+    yaml: &mut String,
+    indent: usize,
+    quote: impl Fn(&str) -> String,
+) {
+    let pad = " ".repeat(indent);
+    let names = |value: &Value| {
+        let names: Vec<String> = list(value).iter().map(|name| quote(string(name))).collect();
+        format!("[{}]", names.join(", "))
+    };
+    let sets: Vec<String> = list(member(found, "sets")).iter().map(names).collect();
+    yaml.push_str(&format!(
+        "{pad}grouping_sets:\n{pad}  keys: {}\n{pad}  sets: [{}]\n",
+        names(member(found, "keys")),
+        sets.join(", ")
+    ));
+    let flags: Vec<&Value> = (list(member(found, "outputs")).iter())
+        .filter(|output| !matches!(member(output, "function"), Value::Null))
+        .collect();
+    let empty = if flags.is_empty() { " []" } else { "" };
+    yaml.push_str(&format!("{pad}  flags:{empty}\n"));
+    for flag in flags {
+        yaml.push_str(&format!(
+            "{pad}    - column: {}\n{pad}      function: {}\n{pad}      keys: {}\n",
+            quote(string(member(flag, "output"))),
+            quote(string(member(flag, "function"))),
+            names(member(flag, "keys"))
+        ));
+    }
+}
+
+/// The module of a place that [`lineage_module_refusals`] has let through.
+fn written_module(place: &Place) -> &str {
+    let module = place.module.as_ref().and_then(|module| module.as_str());
+    module.expect("refused characters are not written")
+}
+
+/// What one output column reads, for its `meta.pietto.lineage`: its values with their transforms
+/// and its own rows with their roles, each once, in read order.
+pub(super) struct ColumnLineage {
+    values: Vec<ColumnRead>,
+    rows: Vec<ColumnRead>,
+}
+
+/// One read of a column; a value that reads no field has no leaf.
+#[derive(PartialEq)]
+struct ColumnRead {
+    leaf: Option<Arc<Leaf>>,
+    how: &'static str,
+    function: Option<String>,
+}
+
+impl ColumnLineage {
+    /// A source's own field.
+    pub(super) fn field(module: &PyStr, source: &str, field: &str) -> Self {
+        let leaf = Leaf {
+            place: Place {
+                module: Some(module.clone()),
+                package: None,
+            },
+            source: source.to_owned(),
+            field: field.to_owned(),
+        };
+        Self {
+            values: vec![ColumnRead {
+                leaf: Some(Arc::new(leaf)),
+                how: Transform::Identity.value(),
+                function: None,
+            }],
+            rows: Vec::new(),
+        }
+    }
+
+    /// Write `meta:` with its `pietto.lineage`, `indent` spaces in; `quote` is the exporter's
+    /// YAML scalar.
+    pub(super) fn write(&self, yaml: &mut String, indent: usize, quote: impl Fn(&str) -> String) {
+        let pad = " ".repeat(indent);
+        yaml.push_str(&format!("{pad}meta:\n{pad}  pietto:\n{pad}    lineage:\n"));
+        for (list, how, reads) in [
+            ("values", "transform", &self.values),
+            ("rows", "role", &self.rows),
+        ] {
+            let empty = if reads.is_empty() { " []" } else { "" };
+            yaml.push_str(&format!("{pad}      {list}:{empty}\n"));
+            for read in reads {
+                let mut keys = Vec::new();
+                if let Some(leaf) = &read.leaf {
+                    keys.push(("module", written_module(&leaf.place)));
+                    keys.push(("source", &leaf.source));
+                    keys.push(("field", &leaf.field));
+                }
+                keys.push((how, read.how));
+                keys.extend(
+                    read.function
+                        .as_deref()
+                        .map(|function| ("function", function)),
+                );
+                for (at, (key, value)) in keys.into_iter().enumerate() {
+                    let mark = if at == 0 { "- " } else { "  " };
+                    yaml.push_str(&format!("{pad}        {mark}{key}: {}\n", quote(value)));
+                }
+            }
+        }
+    }
+}
+
+/// The premises of a VERIFIED statement and the lineage of each of its output columns; None when
+/// they cannot be built or it has other columns, a defect.
+pub(super) fn model_lineage(
+    context: &_EmissionContext,
+    owner: &ProjectDeclarationOccurrence,
+    model: &Model,
+) -> Option<ModelLineage> {
+    let lineage = context
+        .lineage
+        .get_or_init(|| AuthoredLineage::new(&context.parsed, &context.completed).ok());
+    let owner = &owner.identity;
+    let relation = lineage
+        .as_ref()?
+        .valued(
+            &owner.module_path,
+            &owner.declared_name,
+            &context.ast,
+            &context.completed,
+        )
+        .ok()?;
+    let labels = model.columns.iter().map(|(label, _)| Some(label));
+    if !(relation.outputs.iter().map(|output| output.name.as_ref())).eq(labels) {
+        return None;
+    }
+    let columns = relation.outputs.iter().map(|output| {
+        let mut column = ColumnLineage {
+            values: Vec::new(),
+            rows: Vec::new(),
+        };
+        for value in &output.values {
+            let read = ColumnRead {
+                leaf: value.leaf.clone(),
+                how: value.transform.value(),
+                function: value.function.clone(),
+            };
+            push_new(&mut column.values, read);
+        }
+        for row in &output.rows {
+            let read = ColumnRead {
+                leaf: Some(Arc::clone(&row.leaf)),
+                how: row.role.value(),
+                function: None,
+            };
+            push_new(&mut column.rows, read);
+        }
+        column
+    });
+    Some(ModelLineage {
+        columns: columns.collect(),
+        premises: relation.premises.clone(),
+    })
+}
+
+/// The refusals of the modules that `columns` and `premises` name, but for the statement's own
+/// `module`, which its exporter judges by itself: one line per path in which `refused` finds a
+/// character.
+pub(super) fn lineage_module_refusals<'l>(
+    phrase: &PyStr,
+    module: &PyStr,
+    columns: impl IntoIterator<Item = &'l ColumnLineage>,
+    premises: &'l [Premise],
+    refused: impl Fn(&PyStr) -> Option<String>,
+    command: &str,
+) -> Vec<PyStr> {
+    let mut lines = Vec::new();
+    let places = (columns.into_iter())
+        .flat_map(|column| column.values.iter().chain(&column.rows))
+        .filter_map(|read| read.leaf.as_ref().map(|leaf| &leaf.place))
+        .chain(premises.iter().map(|premise| &premise.rule.place));
+    for place in places {
+        if let Some(path) = &place.module
+            && path != module
+            && let Some(point) = refused(path)
+        {
+            let mut line = phrase.clone();
+            line.push_str(": module path ");
+            line.push_pystr(path);
+            line.push_str(&format!(
+                " contains {point}, which {command} does not write."
+            ));
+            push_new(&mut lines, line);
+        }
+    }
+    lines
+}
+
+/// The refusal of a statement whose lineage [`model_lineage`] cannot give.
+pub(super) const NO_LINEAGE: &str =
+    " has no complete column lineage, a defect in Pietto; please report it.";
 
 /// The stderr text and the exit class of an export so far.
 pub(super) struct Report {
@@ -421,7 +704,7 @@ impl Report {
 }
 
 /// The existing text presentation of a non-VERIFIED outcome.
-fn presentation(outcome: &Arc<EmissionOutcome>) -> String {
+pub(super) fn presentation(outcome: &Arc<EmissionOutcome>) -> String {
     _render_failure(&_failure_document(outcome), Some("postgres"))
 }
 
@@ -540,11 +823,28 @@ pub(super) fn select(
     })
 }
 pub(super) fn model_description(model: &Model) -> Option<String> {
-    let order = model.order.as_deref()?;
-    let text = (order.iter()).any(|(key, _)| {
-        (model.columns.iter()).any(|(label, representation)| {
-            label == key && string(member(member(representation, "storage"), "kind")) == "pg_text"
-        })
+    let mut text = false;
+    let mut keys = Vec::new();
+    for (key, direction, nulls) in model.order.as_deref()? {
+        let (_, column) = (model.columns.iter())
+            .find(|(label, _)| label == key)
+            .expect("an order key names an output column");
+        text |= string(member(member(column, "storage"), "kind")) == "pg_text";
+        let place = null_order_sql(
+            NullOrderDialect::PostgreSql,
+            direction == "desc",
+            nulls.is_first(),
+            !matches!(member(column, "nullable"), Value::Bool(false)),
+        );
+        keys.push(format!("{key} {direction}{}", place.place.to_lowercase()));
+    }
+    let order = description(&keys, text);
+    let sets = model.grouping_sets.as_ref().map(|found| {
+        format!(
+            "At grouping time each input row contributes once to each of {} grouping sets. HAVING, QUALIFY, DISTINCT and LIMIT can remove rows from the result.",
+            list(member(found, "sets")).len()
+        )
     });
-    description(order, model.limit, text)
+    let sentences: Vec<String> = order.into_iter().chain(sets).collect();
+    (!sentences.is_empty()).then(|| sentences.join(" "))
 }

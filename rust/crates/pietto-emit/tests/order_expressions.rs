@@ -65,13 +65,13 @@ fn same_order_expression_matches_the_oracle() {
     assert_eq!(equal, cells);
 }
 
-/// Numbers that differ only in their written digits have one value, so they are one expression.
+/// The places of a number are part of its type, so numbers with other digits are other expressions.
 #[test]
-fn numbers_of_one_value_are_one_order_expression() {
-    use pietto_emit::_project::project_sql_emission_results as builder;
+fn numbers_with_other_digits_are_other_order_expressions() {
+    use pietto_plan::_project::project_sql_plan_results as builder;
 
     let parsed = parse_source(
-        "query q:\n    from t\n    select:\n        a = x + 0.1\n        b = x + 0.10\n        c = x + 0.11\n",
+        "query q:\n    from t\n    select:\n        a = x + 0.10\n        b = x + 0.10\n        c = x + 0.1\n",
         None,
     );
     let ast = &parsed.nodes;

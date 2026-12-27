@@ -11,7 +11,6 @@ const FIXTURE: &str = "forge_l5fx_qbir";
 
 /// The ports, `tests/forge_l5fx_qbir/<python stem>.rs` (a crate root reads its own directory).
 mod forge_l5fx_qbir {
-    mod test_sql_conditional_aggregates;
     mod test_sql_joins;
     mod test_sql_table_function;
 }

@@ -233,11 +233,11 @@ pub fn single_file_distinct(
         let item = ast.get(item);
         let field = _resolve_input_field(ast, &owner, item.expression, schema)?;
         let comparable = match field.resolved_type.name.as_str() {
-            "Bool" | "Int" | "Text" | "Float" => matches!(
+            "Bool" | "Int" | "Text" | "Float" | "Date" | "Timestamp" => matches!(
                 connector.as_str(),
                 _POSTGRES_TABLE | _MYSQL_TABLE | _SQLITE_TABLE
             ),
-            "Decimal" | "Date" | "Timestamp" | "UUID" => {
+            "Decimal" | "UUID" | "Instant" => {
                 matches!(connector.as_str(), _POSTGRES_TABLE | _MYSQL_TABLE)
             }
             _ => false,

@@ -98,9 +98,7 @@ _WINDOW_CALL_ROWS = (
 )
 
 
-def test_a_window_call_read_inside_a_window_calls_arguments_keeps_its_error() -> None:
-    # The arguments of a window call hold no window call, so the outer call is
-    # a plain call, and no window may follow it.
+def test_a_window_call_inside_a_window_calls_arguments_names_the_two_queries() -> None:
     result = parse_source(
         _WINDOW_CALL_ROWS
         + "    qualify:\n        f(lag(a) window(order by a)) window(order by a) > 1\n"
@@ -109,4 +107,12 @@ def test_a_window_call_read_inside_a_window_calls_arguments_keeps_its_error() ->
     assert [
         (item.code, item.location.line, item.location.column, item.message)
         for item in result.diagnostics
-    ] == [("PIE-P1000", 10, 38, "Unexpected 'window'; expected end of line.")]
+    ] == [
+        (
+            "PIE-P1000",
+            10,
+            18,
+            "A window call cannot stand in another window call: name the inner one in a "
+            "query, and use that name in a query that reads the first with `from`.",
+        )
+    ]

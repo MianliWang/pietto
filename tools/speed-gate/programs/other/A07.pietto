@@ -1,0 +1,24 @@
+from "binding.pietto" import source users, source events
+
+query k:
+    values(month_offset: Int):
+        0
+        1
+        2
+        3
+
+query steps:
+    from users
+    cross join k
+    left join events on events.user_id == users.user_id and kind == "buy" and event_time >= signup_time and months_between(date_trunc("month", signup_time), date_trunc("month", event_time)) == month_offset
+    select users.user_id, cohort_month = date_of(date_trunc("month", signup_time)), month_offset, buyer = events.user_id
+
+query cohorts:
+    from steps
+    group by cohort_month, month_offset
+    select cohort_month, month_offset, cohort_users = count_distinct(user_id), buyers = count_distinct(buyer)
+
+query a07:
+    from cohorts
+    select cohort_month, month_offset, cohort_users, buyers, share = Float(buyers) / Float(cohort_users)
+    order by cohort_month, month_offset

@@ -3,7 +3,9 @@
 
 use std::sync::Arc;
 
-use pietto_ast::ast_nodes::{Ast, CollectRelationExpr, Expr, LiteralValue, UnaryExpr};
+use pietto_ast::ast_nodes::{
+    Ast, CollectRelationExpr, Expr, Id, LiteralExpr, LiteralValue, UnaryExpr,
+};
 use pietto_plan::_project::project_sql_plan::{
     ProjectSQLDemand, ProjectSQLOriginEvidence, ProjectSQLPlan, ProjectSQLPlanRefKind,
 };
@@ -266,6 +268,7 @@ fn test_fixed_envelope_independently_rejects_malformed_or_rebound_values() {
 /// `("Text", b"text")` is type-enforced: `LiteralValue` has no bytes.
 #[test]
 fn test_exact_numeric_tags_and_finite_float() {
+    let _floats = pietto_syntax::forge_float_literals::read();
     let products = products();
     let Product { roots, plan, .. } = &products[0];
     let cases = [
@@ -294,6 +297,7 @@ fn test_exact_numeric_tags_and_finite_float() {
 /// tests/test_plan_fixed_literals.py::test_signed_zero_payload_corruption_does_not_fold_unary_minus
 #[test]
 fn test_signed_zero_payload_corruption_does_not_fold_unary_minus() {
+    let _floats = pietto_syntax::forge_float_literals::read();
     let products = products();
     let product = &products[0];
     let plan = &product.plan;
@@ -830,5 +834,226 @@ fn test_verification_and_inspection_never_allocate_classify_or_infer() {
         "project_sql_plan_expressions.scalar_children",
     ] {
         assert_eq!(after.get(name), before.get(name), "{name}");
+    }
+}
+
+/// A Decimal slot has the type of its digits where it is part of a value and none where a
+/// comparison reads it, and a number that a Decimal type counts, or whose operation SQL can write
+/// twice, has no slot; the verifier refuses each other answer.
+#[test]
+fn test_decimal_slots_have_the_type_of_their_place() {
+    let body = "    where key + 0.25 > 1.50 and id * 0.5 in (0.125, 7)\n    select:\n        id\n        a = -2.50\n        b = 1 - 0.5 * id\n        c = id / 1.5\n        d = (id if flag else 3) + 0.75\n";
+    let products = common::products("decimal_literals", &[&common::row_source(body)], BIND);
+    let product = &products[0];
+    let plan = &product.plan;
+    let written = |value: &LiteralValue| match value {
+        LiteralValue::Int(value) => Some(value.decimal_unlimited()),
+        LiteralValue::Decimal(value) => Some(value.format_f()),
+        _ => None,
+    };
+    let slots: Vec<_> = (plan.fixed_envelope.values.iter())
+        .filter_map(|value| Some((written(&value.value)?, value.slot.decimal)))
+        .collect();
+    let expected = [
+        ("0.25", Some((2, 2))),
+        ("1.50", None),
+        ("0.5", Some((1, 1))),
+        ("0.125", None),
+        ("7", None),
+        ("2.50", Some((3, 2))),
+        ("0.5", Some((1, 1))),
+        ("3", None),
+        ("0.75", Some((2, 2))),
+    ];
+    assert_eq!(
+        slots,
+        expected.map(|(value, digits)| (value.to_owned(), digits))
+    );
+    let reasons: Vec<_> = (plan.literal_sites.iter())
+        .filter_map(|site| {
+            let value = written(&product.roots.ast.get(site.position.literal).value)?;
+            site.reason.map(|reason| (value, reason))
+        })
+        .collect();
+    let expected = [("1", Why::CountedDigits), ("1.5", Why::RepeatedOperand)];
+    assert_eq!(
+        reasons,
+        expected.map(|(value, why)| (value.to_owned(), why))
+    );
+
+    for (at, forged) in [
+        (0, None),
+        (0, Some((3, 2))),
+        (1, Some((3, 2))),
+        (1, Some((65, 30))),
+        (4, Some((1, 0))),
+    ] {
+        let slot = &plan.literal_slots[at];
+        let changed = forge::with_entry(&plan.literal_slots, at, |_| {
+            graft_arc!(slot, decimal = forged)
+        });
+        rejected(product, graft!(plan, literal_slots = changed), "decimal");
+    }
+    for (why, other) in [
+        (Why::CountedDigits, Why::RepeatedOperand),
+        (Why::RepeatedOperand, Why::CountedDigits),
+        (Why::RepeatedOperand, Why::NonBuiltin),
+    ] {
+        let site = (plan.literal_sites.iter())
+            .find(|site| site.reason == Some(why))
+            .expect("site");
+        let bad = graft_arc!(site, reason = Some(other));
+        let sites = replaced(&plan.literal_sites, site, &bad);
+        rejected(product, graft!(plan, literal_sites = sites), "reason");
+    }
+}
+
+/// PostgreSQL and MySQL SQL tests each bound of a chain by itself where one of them is a Float and
+/// the other is exact, so its value stands twice and holds no slot.
+#[test]
+fn test_a_literal_in_the_value_of_two_tests_has_no_slot() {
+    let body = "    where 0.25 <= (3.5 if flag else id) <= Float(id) and 0.75 <= (4.5 if flag else id) <= 9\n    select id\n";
+    let products = common::products("two_tests", &[&common::row_source(body)], BIND);
+    let product = &products[0];
+    // The first is the name of the table.
+    let sites = &product.plan.literal_sites;
+    let reasons: Vec<_> = (sites.iter().skip(1))
+        .map(|site| {
+            let value = match &product.roots.ast.get(site.position.literal).value {
+                LiteralValue::Int(value) => value.decimal_unlimited(),
+                LiteralValue::Decimal(value) => value.format_f(),
+                _ => String::new(),
+            };
+            (value, site.reason)
+        })
+        .collect();
+    let expected = [
+        ("3.5", Some(Why::RepeatedOperand)),
+        ("0.25", None),
+        ("4.5", None),
+        ("0.75", None),
+        ("9", None),
+    ];
+    assert_eq!(
+        reasons,
+        expected.map(|(value, why)| (value.to_owned(), why))
+    );
+    let bad = graft_arc!(&sites[1], reason = None, disposition = Disposition::Bound);
+    let sites = replaced(sites, &sites[1], &bad);
+    rejected(product, graft!(product.plan, literal_sites = sites), "slot");
+}
+
+/// A literal that the query reads more than once, or whose number an operator reads through a
+/// constant `let` or Pietto computes with, has no slot, and the verifier refuses a slot or another
+/// reason for it.
+#[test]
+fn test_a_literal_that_is_read_twice_has_no_slot() {
+    let body = "    let k = 2\n    where key > k and 1 < 5 < id\n    select:\n        id\n        a = max(id, 3)\n        b = k\n        c = id + 7\n        d = id * (4 + 6)\n        e = max(id, 8 + 9)\n";
+    let products = common::products("repeated_literals", &[&common::row_source(body)], BIND);
+    let product = &products[0];
+    let plan = &product.plan;
+    let written = |literal: Id<LiteralExpr>| match &product.roots.ast.get(literal).value {
+        LiteralValue::Int(value) => Some(value.decimal_unlimited()),
+        _ => None,
+    };
+    let reasons: Vec<_> = (plan.literal_sites.iter())
+        .filter_map(|site| Some((written(site.position.literal)?, site.reason)))
+        .collect();
+    let expected = [
+        ("2", Some(Why::Specialized)),
+        ("2", Some(Why::Specialized)),
+        ("1", None),
+        ("5", Some(Why::RepeatedOperand)),
+        ("5", Some(Why::RepeatedOperand)),
+        ("3", Some(Why::RepeatedOperand)),
+        ("3", Some(Why::RepeatedOperand)),
+        ("7", None),
+        ("10", Some(Why::Specialized)),
+        ("17", Some(Why::Specialized)),
+        ("17", Some(Why::Specialized)),
+        ("17", Some(Why::Specialized)),
+        ("17", Some(Why::Specialized)),
+    ];
+    assert_eq!(
+        reasons,
+        expected.map(|(value, why)| (value.to_owned(), why))
+    );
+    for (why, other) in [
+        (Why::Specialized, Why::RepeatedOperand),
+        (Why::RepeatedOperand, Why::Specialized),
+        (Why::RepeatedOperand, Why::CallArgument),
+    ] {
+        for site in (plan.literal_sites.iter()).filter(|site| site.reason == Some(why)) {
+            let bad = graft_arc!(site, reason = Some(other));
+            let sites = replaced(&plan.literal_sites, site, &bad);
+            rejected(product, graft!(plan, literal_sites = sites), "reason");
+            let bad = graft_arc!(site, reason = None, disposition = Disposition::Bound);
+            let sites = replaced(&plan.literal_sites, site, &bad);
+            rejected(product, graft!(plan, literal_sites = sites), "slot");
+        }
+    }
+}
+
+/// Each call of a `def` has a slot for a literal of the body, but none has where one read of the
+/// literal stays in the text, and the verifier refuses a slot or another reason for it.
+#[test]
+fn test_a_def_literal_has_no_slot_where_one_read_has_none() {
+    let body = "    where add(id) > 9\n    select:\n        id\n        a = max(add(id), 5)\n        b = less(id)\n        c = less(id)\n";
+    let defs = "def add(v: Int) -> Int: return v + 3\n\ndef less(v: Int) -> Int: return v - 4\n\n";
+    let source = format!("{defs}{}", common::row_source(body));
+    let products = common::products("def_literals", &[&source], BIND);
+    let product = &products[0];
+    let plan = &product.plan;
+    let sites = |number: i64| {
+        let found = plan.literal_sites.iter().filter(move |site| {
+            let value = &product.roots.ast.get(site.position.literal).value;
+            matches!(value, LiteralValue::Int(value) if *value == number.into())
+        });
+        found.collect::<Vec<_>>()
+    };
+    for (number, count, why) in [
+        (3, 3, Some(Why::RepeatedOperand)),
+        (4, 2, None),
+        (5, 2, Some(Why::RepeatedOperand)),
+        (9, 1, None),
+    ] {
+        let sites = sites(number);
+        assert_eq!(sites.len(), count, "{number}");
+        assert!(sites.iter().all(|site| site.reason == why), "{number}");
+    }
+    for site in sites(3) {
+        let bad = graft_arc!(site, reason = None, disposition = Disposition::Bound);
+        let sites = replaced(&plan.literal_sites, site, &bad);
+        rejected(product, graft!(plan, literal_sites = sites), "slot");
+    }
+    for site in sites(4) {
+        let (reason, disposition) = (Some(Why::RepeatedOperand), Disposition::PreservedWithReason);
+        let bad = graft_arc!(site, reason = reason, disposition = disposition);
+        let sites = replaced(&plan.literal_sites, site, &bad);
+        rejected(product, graft!(plan, literal_sites = sites), "reason");
+    }
+}
+
+/// A window writes its default as one number, with the sign or the `Float` around it, so the
+/// constant has no slot in another read. No target writes a `Float` default yet.
+#[test]
+fn test_a_constant_of_a_window_default_has_no_slot() {
+    for (edge, field, default) in [
+        ("Float = 0.5", "ratio", "-edge"),
+        ("Int = 7", "id", "Float(edge)"),
+    ] {
+        let body = format!(
+            "    where {field} > edge\n    select:\n        id\n        \
+             a = lag(ratio, 1, {default}) window(order by id)\n"
+        );
+        let rows = common::row_source(&body).replace("flag: Bool | None", "ratio: Float");
+        let source = format!("edge: {edge}\n\n{rows}");
+        let products = common::products("window_default", &[&source], BIND);
+        let sites = products[0].plan.literal_sites.iter();
+        let reasons: Vec<_> = sites.map(|site| site.reason).collect();
+        let kept = Some(Why::Specialized);
+        // The name of the source, the comparison, and the offset and the default of `lag`.
+        let expected = [kept, Some(Why::RepeatedOperand), kept, kept];
+        assert_eq!(reasons, expected, "{default}");
     }
 }

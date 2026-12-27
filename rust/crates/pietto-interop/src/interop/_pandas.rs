@@ -15,6 +15,8 @@ pub const ADMITS: &[Kind] = &[
     Kind::Decimal256,
     Kind::Date,
     Kind::Timestamp,
+    Kind::Instant,
+    Kind::Duration,
     Kind::UUID,
     Kind::Nested,
 ];

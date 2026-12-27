@@ -19,7 +19,9 @@ uses the sandbox's corpus tool.
 from __future__ import annotations
 
 import concurrent.futures
+import gzip
 import json
+import re
 import subprocess
 import sys
 
@@ -51,10 +53,25 @@ def register() -> dict:
     return compare.load_register(corpus.REGISTER)
 
 
+def _masked_ident(register) -> str:
+    """A cell that differs from the reference in its masked identity only."""
+    (row,) = [r for r in register["row"] if r["id"] == "RG-0001"]
+    return row["cells"][0]
+
+
+def _equal_ident(all_ids, register) -> str:
+    """A PostgreSQL cell in the text form that no row of the register names."""
+    ids = [i for i in all_ids if i.startswith("project.emit.postgres::text::")]
+    named = {i for row in register["row"] for i in compare.matched(row, ids)}
+    return next(i for i in ids if i not in named)
+
+
 @pytest.fixture(scope="module")
 def cells(members, all_ids, register, tmp_path_factory) -> corpus.Corpus:
-    # The exec CI subset and the registered exec cells only for the self-checks.
+    # The masked cell, an equal one, the exec CI subset and the registered exec cells only for the self-checks.
     keep = {
+        _masked_ident(register),
+        _equal_ident(all_ids, register),
         *corpus.ci_subset(all_ids),
         *corpus.ci_subset(all_ids, exec_cells=True),
         *(c for row in register["row"] for c in row["cells"] if corpus.is_exec(c)),
@@ -132,6 +149,251 @@ def test_the_linux_only_cells_run_only_on_linux(members, all_ids, tmp_path) -> N
 
 def test_the_register_is_well_formed_and_pinned(register, all_ids) -> None:
     assert compare.stale(register, all_ids) == []
+    # Each row with cells has its entry, and no entry outlives its row.
+    assert set(compare.SHOWS) == {r["id"] for r in register["row"] if r["cells"]}
+    outcomes = compare.sum_outcomes()
+    assert outcomes.keys() == compare.SUM_ROWS
+    for row in register["row"]:
+        if row["id"] in outcomes:
+            assert outcomes[row["id"]].keys() == set(row["cells"])
+    assert set(compare.EVERY) <= set(compare.SHOWS)
+    # Whatever a row names, a crash, also of an editor session that showed it before, a refusal
+    # that no row knows, by its code beside a warning or by its detail word, and an empty output
+    # are not it.
+    refusal = "one.pietto:4:5 PIE-S9999 error: A refusal of a later landing\n"
+    for damage in (
+        "exit 1\n\nTraceback (most recent call last):\n"
+        '  File "/venv/bin/pietto", line 8, in <module>\n    sys.exit(main())\n'
+        "pyo3_runtime.PanicException: index out of bounds: the len is 0\n",
+        "exit 101\n\nthread 'main' panicked at crates/pietto-cli/src/main.rs:1:1:\n",
+        *(
+            f"exit 1\n\none.pietto:3:5 {code} warning: A row names it, "
+            f"except on SQLite, for a fractional result\n{refusal}"
+            for code in (
+                "PIE-S2106",
+                "PIE-S2107",
+                "PIE-S2114",
+                "PIE-S2115",
+                "PIE-S2303",
+                "PIE-S2383",
+                "PIE-S2385",
+                "PIE-S2388",
+            )
+        ),
+        'exit 101\n{"result":{"contents":{"value":"field id: Int\nreads: users.id\n'
+        'premises: Q5 (proved)"}}}{"label":"months_between","kind":3}\n',
+        *(
+            f"exit 3\nblocker PIE-S9999 UNSUPPORTED_RULE: {word}\n"
+            for word in (
+                "brand_new_not_admitted",
+                "source_brand_new_mismatch",
+                "bundle_brand_new_mismatch",
+            )
+        ),
+        "exit 3\ncall.0.error.type 15\nRequestRejected\ncall.0.error.text 63\n"
+        "PIE-R9999 VALUE_REFUSED: no reason (detail=brand_new_mismatch)\n",
+        f"exit 1\n\n{refusal}",
+        "exit 1\n\n",
+        "exit 2\n\n",
+    ):
+        assert [r for r, p in compare.SHOWS.items() if re.search(p, damage, re.S)] == []
+    # Only a formatted project, and a package without relations in text, pass and print nothing.
+    assert [
+        row for row, p in compare.SHOWS.items() if re.search(p, "exit 0\n\n", re.S)
+    ] == ["RG-PC2-1", "RG-PC2-3"]
+
+
+ONE, TWO = (f"file.check::text::{name}.pietto::E0" for name in ("one", "two"))
+SAID = {
+    ONE: b"one.pietto:4:5 PIE-S2389 error: Rows that tie\n",
+    TWO: b'{"sql": "SELECT\\n    \\"id\\" + 0e0"}\n',
+}
+
+
+def _row_failures(
+    rows: dict[str, list[str]], findings=None, status: int | None = None, err=b""
+) -> list[str]:
+    """The judge's failures for a register of ``rows`` over ONE and TWO, which print SAID and
+    ``err`` and exit 1 and 0, or both ``status``."""
+    register = {
+        "row": [
+            {
+                "id": name,
+                "category": "KNOWN_DIFFERENCE",
+                "between": "anchor~current",
+                "cells": cells,
+                "match": {"count": len(cells), "ids_sha256": corpus.ids_digest(cells)},
+            }
+            for name, cells in rows.items()
+        ]
+    }
+    held = compare.holders(register["row"], [ONE, TWO])
+    records = {}
+    for ident, stdout in SAID.items():
+        record = {
+            "exit": int(ident == ONE) if status is None else status,
+            "stdout": {"sha256": "out"},
+            "stderr": {"sha256": "err"},
+            "files": {},
+        }
+        blobs = {"out": stdout, "err": err}
+        records[ident] = record | compare.evidence(held[ident], record, blobs)
+    differ = [{"part": "stdout", "class": "differ", "summary": "stdout"}]
+    findings = {ONE: differ, TWO: differ} | (findings or {})
+    return compare.judge(register, "anchor~current", [ONE, TWO], findings, records)[
+        "failures"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("row", "ident", "status", "output"),
+    [
+        (
+            "RG-F14-1",
+            "file.explain::text::docs/9340c3b17cf6d70d.pietto::E0",
+            0,
+            b"orders_count: Int non_null\nspent_cents: Int nullable\n",
+        ),
+        (
+            "RG-F14-2",
+            "file.emit-sql.postgres::text::generated/broad-13/postgres.pietto::E0",
+            0,
+            b"SELECT COALESCE(SUM(f2), 5) AS a1\n",
+        ),
+        (
+            "RG-F14-3",
+            "exec.session::local::exec/duckdb_arrow/grouped-empty-p0::E0",
+            3,
+            compare.frame("call.0.handle", b"<Handle>")
+            + compare.frame("call.0.schema", b"schema")
+            + compare.frame("call.0.error", b"failed to fetch batch after schema"),
+        ),
+    ],
+)
+def test_sum_differences_require_the_result_for_that_cell(row, ident, status, output):
+    record = {
+        "id": ident,
+        "exit": status,
+        "stdout": {"sha256": compare.sha(output)},
+        "stderr": {"sha256": compare.sha(b"")},
+        "files": {},
+        "outcome": compare.outcome(status, output, b"", {}),
+    }
+    blobs = {compare.sha(s): s for s in (output, b"")}
+    assert row in compare.evidence([row], record, blobs)["misfits"]
+
+
+def test_each_cell_of_a_row_shows_what_the_row_names(monkeypatch) -> None:
+    shows = {"RG-TIE": r"PIE-S2389", "RG-ZERO": r'\n    "id" \+ 0e0'}
+    monkeypatch.setattr(compare, "SHOWS", shows)
+    monkeypatch.setattr(compare, "EVERY", ("RG-TIE",))
+    fitting = {"RG-TIE": [ONE], "RG-ZERO": [TWO]}
+    assert _row_failures(fitting) == []
+    # Each cell moved to the other row.
+    zero, tie = 'exit 0, {"sql": "SELECT', "exit 1, PIE-S2389"
+    lost, lacks = (
+        "does not show what the row names",
+        "shows what the row names, and the row does not hold it",
+    )
+    assert _row_failures({"RG-TIE": [TWO], "RG-ZERO": [ONE]}) == [
+        f"RG-TIE: {ONE} {lacks}: {tie}",
+        f"RG-TIE: {TWO} {lost}: {zero}",
+        f"RG-ZERO: {ONE} {lost}: {tie}",
+    ]
+    # A tie is in its row whatever other row names something that the cell shows too.
+    monkeypatch.setitem(shows, "RG-OTHER", r"\Aexit 1\n")
+    assert _row_failures({"RG-OTHER": [ONE], "RG-TIE": [], "RG-ZERO": [TWO]}) == [
+        f"RG-TIE: {ONE} {lacks}: {tie}"
+    ]
+    # A matching row cannot excuse an extra, mismatched row for the same cell.
+    both = {"RG-TIE": [ONE], "RG-ZERO": [ONE, TWO]}
+    assert _row_failures({"RG-TIE": [ONE, TWO], "RG-ZERO": [TWO]}) == [
+        f"RG-TIE: {TWO} {lost}: {zero}"
+    ]
+    assert _row_failures(both) == [f"RG-ZERO: {ONE} {lost}: {tie}"]
+    # A crash after a whole output, even for matching rows: a panic, `pietto lsp`'s, which
+    # goes on and exits 0, an exception out of a public call, and a signal.
+    traceback = "Traceback (most recent call last)"
+    panic = f"{traceback}:\npyo3_runtime.PanicException: explicit panic\n".encode()
+    fault = "pietto lsp: internal error"
+    for crash, status, err in (
+        (traceback, None, panic),
+        (fault, None, f"{fault}; continuing\n".encode()),
+        ("AttributeError", 3, b"call.0.error.type 14\nAttributeError\n"),
+        ("ZeroDivisionError", 3, b"call.0.error.type 17\nZeroDivisionError\n"),
+        ("exit -11", -11, b""),
+    ):
+        assert _row_failures(fitting, None, status, err) == [
+            f"crash {ident}: {crash}" for ident in (ONE, TWO)
+        ]
+    # A row whose cell no longer differs, and a new row without its entry.
+    assert _row_failures(fitting, {TWO: []}) == [
+        f"RG-ZERO: unused, {TWO} does not differ as the row says"
+    ]
+    assert _row_failures({"RG-NEW": [TWO], "RG-TIE": [ONE]}) == [
+        "RG-NEW: no entry in SHOWS says what its cells show"
+    ]
+
+
+def test_a_changed_cell_of_a_row_is_printed_for_two_runs(tmp_path, capsys) -> None:
+    def cell(stdout: str, **more) -> dict:
+        out, none = ({"bytes": len(s), "sha256": s} for s in (stdout, ""))
+        record = {"exit": 0, "stdout": out, "stderr": none, "files": {}, **more}
+        return {**record, "outcome": corpus.sha(repr(record).encode())}
+
+    def run(name: str, cells: dict, masks: dict) -> str:
+        data = json.dumps({"cells": cells, "masks": masks}).encode()
+        path = tmp_path / name
+        path.write_bytes(gzip.compress(data) if name.endswith(".gz") else data)
+        return str(path)
+
+    row = {"rows": ["RG-A"], "shows": "exit 0, SELECT"}
+    file = {"out.sql": {"op": "new", "bytes": 9, "sha256": "f"}}
+    before = {
+        ONE: cell("a", rows=["RG-A", "RG-B"], shows="exit 0, SELECT"),
+        TWO: cell("a", **row),
+        "bundle, other identity": cell("a", **row),
+        "bundle, other SQL": cell("a", **row),
+        "no bundle": cell("a", **row),
+        "not in a row": cell("a"),
+        "other files": cell("a", **row),
+        "same": cell("a", **row),
+    }
+    after = {
+        **before,
+        ONE: cell("b", exit=1, rows=["RG-A"], shows="exit 1, PIE-S2389"),
+        TWO: cell("b"),
+        "bundle, other identity": cell("b", **row),
+        "bundle, other SQL": cell("bcd", **row),
+        "no bundle": cell("bc", **row),
+        "not in a row": cell("b"),
+        "other files": cell("a", files=file, **row),
+    }
+    masks = {name: "m" if name.startswith("bundle") else None for name in before}
+    old = run("before.json.gz", before, masks)
+    new = run("after.json", after, {**masks, "bundle, other SQL": "n"})
+    assert ab.main(["changed", old, new]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "RG-A: bundle, other SQL: exit 0, SELECT; stdout 1 bytes -> 3 bytes",
+        f"RG-A RG-B -> RG-A: {ONE}: exit 0, SELECT -> exit 1, PIE-S2389",
+        f"RG-A -> no row: {TWO}: exit 0, SELECT -> exit 0",
+        "RG-A: no bundle: exit 0, SELECT; stdout 1 bytes -> 2 bytes",
+        "RG-A: other files: exit 0, SELECT; file out.sql none -> 9 bytes",
+        "5 cells of a row changed their outcome",
+    ]
+    # A run of fewer cells, on either side, says how many it did not compare.
+    few = run("few.json", {ONE: before[ONE]}, {})
+    for pair in ((old, few), (few, old)):
+        assert ab.main(["changed", *pair]) == 0
+        assert capsys.readouterr().out.splitlines() == [
+            "0 cells of a row changed their outcome",
+            f"not compared: 6 such cells of {old} are not in {few}",
+        ]
+    # A run compared with another platform's says of no cell which rows hold it.
+    plain = run("plain.json", {ONE: cell("a")}, {})
+    for pair in ((plain, old), (old, plain)):
+        with pytest.raises(SystemExit, match="plain.json does not say which cells"):
+            ab.main(["changed", *pair])
 
 
 def test_a_row_without_cells_names_its_reproducer(tmp_path, monkeypatch) -> None:
@@ -156,7 +418,7 @@ def test_a_row_without_cells_names_its_reproducer(tmp_path, monkeypatch) -> None
     assert compare._in_tree("scripts/privacy_scan.py")
     rust = "rust/crates/pietto-drivers/tests/duckdb_pending.rs::"
     assert compare._in_tree(
-        rust + "an_error_in_a_later_chunk_is_the_first_read_s_oserror"
+        rust + "an_error_before_the_buffer_is_full_is_raised_at_open"
     )
     for wrong in (rust + "no_such_test", rust + "x[1]", "rust/crates/x/build.rs::main"):
         assert not compare._in_tree(wrong), wrong
@@ -294,21 +556,21 @@ def test_the_two_releases_of_a_server_change_places_and_nothing_else(server) -> 
 
 
 def test_a_cell_equals_its_stored_outcome_through_the_exchange_alone(
-    cells, tmp_path
+    cells, all_ids, register, tmp_path
 ) -> None:
-    """A PostgreSQL cell; every MySQL cell with SQL has a row of the register."""
+    """A PostgreSQL cell without a row of the register; every MySQL cell with SQL has one."""
 
     (old, new), *_ = compare._MOVED
-    ident = next(i for i in cells.ids if i.startswith("project.emit.postgres::text::"))
+    ident = _equal_ident(all_ids, register)
     want = cells.index[ident]["stdout"]["sha256"]
     current, blobs = run.run_cell(cells, sys.executable, ident, tmp_path / "w")
     assert current["stdout"]["sha256"] == want
     printed = compare.printed_release(blobs[want])  # as Pietto printed it
     assert printed.count(new) > blobs[want].count(new)
-    named = b"target: postgres " + new
-    assert named in printed
+    target = b"target: postgres " + new
+    assert target in printed
     for wrong in (old, b"18.8", b"18.77", b"17.7"):
-        damaged = printed.replace(named, b"target: postgres " + wrong)
+        damaged = printed.replace(target, b"target: postgres " + wrong)
         assert compare.sha(compare.printed_release(damaged)) != want, wrong
 
 
@@ -346,9 +608,12 @@ def test_a_known_difference_row_holds_its_cell_against_the_reference(
     verdict = _one_finding(cells, register, all_ids, ident)
     assert verdict["counts"]["registered"] == 1
     assert verdict["failures"] == []
-    # A cell that no longer differs leaves its row unused.
+    # A cell that no longer differs leaves each row that names it unused.
     equal = compare.judge(register, "anchor~current", all_ids, {ident: []})
-    assert [f.split(",")[0] for f in equal["failures"]] == [f"{row['id']}: unused"]
+    named = [r["id"] for r in register["row"] if ident in r["cells"]]
+    assert [f.split(",")[0] for f in equal["failures"]] == [
+        f"{name}: unused" for name in named
+    ]
 
 
 def test_another_platform_is_compared_with_the_anchor_run_s_records(
@@ -639,6 +904,42 @@ def test_the_producer_version_is_masked_only_where_the_build_prints_it(
     assert compare.version_mask(b"pietto 0.3.0\n", "0.2.3") == b"pietto 0.2.3\n"
     for printed in (_frames(other), b"pietto 0.3.0 x\n", b"pietto 0.3.0\n\n"):
         assert compare.version_mask(printed, "0.2.3") is None
+    # The capabilities that the same answer adds are a second masked field; anything else that
+    # differs, another capability or a later answer, stays a difference.
+    answer = (
+        b'{"id":1,"result":{"capabilities":{"hoverProvider":true%b},"serverInfo"'
+        b':{"name":"pietto","version":"%b"}}}'
+    )
+    added = b"".join(compare.ADDED_CAPABILITIES)
+    left = _frames(answer % (b"", b"0.2.3"), other)
+    masked_fields = [compare.VERSION, compare.CAPABILITIES]
+    for stdout, fields in (
+        (_frames(answer % (b"", b"0.3.0"), other), [compare.VERSION]),
+        (_frames(answer % (added, b"0.3.0"), other), masked_fields),
+        (_frames(answer % (added * 2, b"0.3.0"), other), None),
+        (_frames(answer % (added.replace(b"true", b"{}"), b"0.3.0"), other), None),
+        (_frames(answer % (added, b"0.3.0"), other.replace(b"0.2.3", added)), None),
+    ):
+        sides = [
+            {
+                "id": "lsp.session::one",
+                "exit": 0,
+                "stdout": {"bytes": len(data), "sha256": corpus.sha(data)},
+                "stderr": {"bytes": 0, "sha256": corpus.sha(b"")},
+                "files": {},
+                "home": {},
+            }
+            for data in (left, stdout)
+        ]
+        [item] = compare.diff(
+            sides[0],
+            sides[1],
+            NOTHING,
+            {corpus.sha(stdout): stdout}.get,
+            None,
+            "0.2.3",
+        )
+        assert item.get("fields") == fields, stdout
     # The --version cell printed by another version: masked, and passing only under a MASKED
     # row that names producer.version.
     ident = "api.cli::version::cli/none::E0"

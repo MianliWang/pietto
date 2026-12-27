@@ -27,6 +27,7 @@ use crate::py::{ArtifactFields, EmissionArtifactOrCompiledEmissionArtifact as Ar
 ///   refuse a session that has them (`CONTEXT_SQL`);
 /// - an equality over the side that an outer JOIN fills with NULL takes a COALESCE as each statement
 ///   has such a JOIN beside it (`page_equalities`);
+/// - a page takes the first rows, so it hides no key from an index (`mysql_lookups`);
 /// - the spaces between the bound values are those of each statement (`value_spaces`).
 const KEPT_OTHERWISE: &[&str] = &[
     "char_text_open",
@@ -37,6 +38,12 @@ const KEPT_OTHERWISE: &[&str] = &[
     "aggregate_argument_coalesce_close",
     "equality_coalesce_open",
     "equality_coalesce_close",
+    "constant_coalesce_open",
+    "constant_coalesce_close",
+    "lookup_key_open",
+    "lookup_key_close",
+    "hidden_key_open",
+    "hidden_key_close",
     "float_comparison_zero",
     "value_space",
 ];
@@ -92,14 +99,33 @@ const RULES: &[(&str, &str)] = &[
     ("statement_hint", ""),
     // A relation that MySQL computes once, or once for each read (`mysql_reads`).
     ("every_row", " LIMIT 18446744073709551615"),
+    // One with the test of another relation that a guard of PostgreSQL needs first (`GUARDS`).
+    ("every_row", " OFFSET 0"),
     ("shared_open", "(SELECT * FROM "),
     ("shared_close", " LIMIT 18446744073709551615)"),
+    // A relation that MySQL stores where it would search it again for each row: that of a page ends
+    // in a LIMIT (`RowBody::apart`). One beside a LATERAL table is refused.
+    ("kept_apart", " HAVING TRUE"),
+    // Each CTE of a page opens as the emitted one does (`body_open`).
+    ("cte_body_open", ""),
+    // A page collates a Text where it reads its source (`collated_column`), so its keys are binary.
+    ("collate_binary", ""),
+    ("text_key_open", "ANY_VALUE("),
+    // The one zero of a MIN or MAX of Floats; no Float is a key of a page.
+    ("one_zero", " + 0e0"),
+    // The place of NULL among the keys of a page (`KeyOrder`).
+    ("order_null_prefix", ""),
+    ("order_nulls", ""),
     // `DISTINCT` over the side that an outer JOIN fills with NULL, so that MySQL stores it.
     ("null_extension_open", "IF("),
     ("null_extension_then", " IS NULL, NULL, "),
     // `DISTINCT` where MySQL may miss rows among the keys of an index: the first column of the
     // page's own is a CASE then (`make_distinct`).
     ("distinct_having", " HAVING COUNT(*) > 0"),
+    // The `DISTINCT` rows that MySQL sorts once more: those of a page are a relation of its own, which
+    // it reads in order.
+    ("sorted_open", " FROM ("),
+    ("sorted_close", ") AS "),
     // The page's own set operations: `DISTINCT` over a UNION ALL, operands whose columns can all
     // be NULL, and the k-th copy of a row beside the k-th of the other operand.
     ("distinct", "DISTINCT "),
@@ -109,6 +135,9 @@ const RULES: &[(&str, &str)] = &[
     ("set_nullable_open", "IF(TRUE, "),
     ("set_nullable_close", ", NULL)"),
     ("set_number_open", ", ROW_NUMBER() OVER (PARTITION BY "),
+    // The digits of a set whose first operand has others, which the page's set does not take.
+    ("set_type_open", "CAST("),
+    ("set_type_close", ""),
     // A semi or anti JOIN.
     ("membership_open", " WHERE EXISTS ("),
     ("membership_open", " WHERE NOT EXISTS ("),
@@ -121,10 +150,19 @@ const RULES: &[(&str, &str)] = &[
     ("window_open", ""),
     ("window_result_cast_open", "CAST("),
     ("window_result_cast_close", ""),
+    // A header parameter by which it counts, as a page writes it too (`window_parameter`).
+    ("window_count_open", "CAST("),
+    ("window_count_close", " AS pg_catalog.int4)"),
     ("window_frame_unit", ""),
     ("window_frame_start", ""),
     ("window_frame_end", ""),
     ("window_frame_exclusion", ""),
+    // The test for a frame without the current row that MySQL answers from another row: a page
+    // finds the rows of a frame by their keys.
+    ("frame_row_open", "CASE WHEN "),
+    ("frame_row_call", ""),
+    ("frame_row_then", ""),
+    ("frame_row_close", " END"),
 ];
 
 /// The parts of a guard of MySQL's emitted SQL, each with what ends it: the tests before the value,
@@ -132,6 +170,8 @@ const RULES: &[(&str, &str)] = &[
 /// readers, and a key for that column. A guard gives the value for each row that a relation keeps, so
 /// a page without it holds the same rows; it fails where MySQL computes the value for another row.
 const GUARDS: &[(&str, &str)] = &[
+    ("branch_open", "branch_then"),
+    ("branch_close", "branch_close"),
     ("kept_open", "kept_then"),
     ("kept_else", "kept_close"),
     ("kept_close", "kept_close"),
@@ -169,6 +209,23 @@ fn outermost<'a>(values: impl Iterator<Item = &'a RenderingEvent>) -> Vec<&'a Re
     found
 }
 
+/// `Written` with what it reads.
+pub(crate) struct Text {
+    pub(crate) sql: Vec<u8>,
+    pub(crate) events: Vec<Arc<RenderingEvent>>,
+    pub(crate) values: Vec<Arc<RenderingEvent>>,
+}
+
+impl Text {
+    fn written(&self) -> Written<'_> {
+        Written {
+            sql: &self.sql,
+            events: &self.events,
+            values: &self.values,
+        }
+    }
+}
+
 impl<'a> Written<'a> {
     /// The tokens and the values without the guards.
     fn unguarded(&self) -> [Vec<Arc<RenderingEvent>>; 2] {
@@ -182,9 +239,18 @@ impl<'a> Written<'a> {
             };
             // The column that a relation tells is its own, or an expression with its name after it.
             let (mut end, mut named) = (event, true);
-            while end.role != *close || !named {
+            // With several conditional reads, the outer test contains a CASE for each read.
+            let mut nested = 0;
+            while end.role != *close || !named || nested != 0 {
                 let Some(next) = tokens.next() else { break };
                 named = *role != "kept_item" || matches!(&*end.role, "kept_item" | "kept_alias");
+                if *role == "branch_open" {
+                    match next.role.as_str() {
+                        "branch_open" => nested += 1,
+                        "branch_close" => nested -= 1,
+                        _ => {}
+                    }
+                }
                 end = next;
             }
             guards.push((event.start, end.end));
@@ -245,16 +311,21 @@ impl<'a> Written<'a> {
         found
     }
 
-    /// Whether a page, written in the two ways of a test of a Float for zero, has each of its values
-    /// in one of them as `emitted` does and knows the other parts of `emitted`.
-    fn keeps(pages: [&Self; 2], emitted: &Written<'a>) -> bool {
-        let pages = pages.map(|page| page.forms(outermost(page.ranges()).into_iter()));
-        let compared = || (emitted.ranges()).filter(|range| pages[0].contains_key(&value(range)));
+    /// Whether a page, written in each of some ways, has each of its values in one of them as
+    /// `emitted` does and knows the other parts of `emitted`.
+    fn keeps(pages: &[Self], emitted: &Written<'a>) -> bool {
+        let pages: Vec<Forms<'a>> = (pages.iter())
+            .map(|page| page.forms(outermost(page.ranges()).into_iter()))
+            .collect();
+        let Some(first) = pages.first() else {
+            return false;
+        };
+        let compared = || (emitted.ranges()).filter(|range| first.contains_key(&value(range)));
         let found = emitted.forms(compared());
-        // `None` never: both pages have the same values.
+        // `None` never: the pages have the same values.
         let written = |value| pages.iter().filter_map(move |page| page.get(value));
         emitted.known(compared())
-            && found.len() == pages[0].len()
+            && found.len() == first.len()
             && (found.iter()).all(|(value, forms)| {
                 written(value).any(|page| page.is_subset(forms))
                     && (forms.iter()).all(|form| written(value).any(|page| page.contains(form)))
@@ -290,16 +361,21 @@ pub fn same_forms(
         values: &values,
         ..emitted
     };
-    // MySQL stores some rows whose test of a Float for zero then has no form for an index.
-    as_emitted(page, artifact, page_values, clock, true, |ordered| {
-        as_emitted(page, artifact, page_values, clock, false, |plain| {
-            if Written::keeps([plain, ordered], &emitted) {
-                Ok(())
-            } else {
-                Err(Raised::value_error("REFINEMENT_EMITTED_FORM"))
-            }
-        })
-    })
+    // MySQL stores some rows whose test of a Float for zero then has no form for an index, and
+    // `written_operator` finds the first rank otherwise in a SELECT over one relation.
+    let ways: &[_] = match artifact.fields().family() {
+        "mysql" => &[(false, false), (true, false), (false, true), (true, true)],
+        _ => &[(false, false)],
+    };
+    let pages: Vec<Text> = (ways.iter())
+        .map(|&(in_order, alone)| as_emitted(page, artifact, page_values, clock, in_order, alone))
+        .collect::<Result<_, _>>()?;
+    let pages: Vec<Written<'_>> = pages.iter().map(Text::written).collect();
+    if Written::keeps(&pages, &emitted) {
+        Ok(())
+    } else {
+        Err(Raised::value_error("REFINEMENT_EMITTED_FORM"))
+    }
 }
 
 #[cfg(test)]
@@ -374,7 +450,7 @@ mod tests {
                 values: &emitted.2,
             };
             let sql = String::from_utf8_lossy(emitted.sql);
-            assert_eq!(Written::keeps([&page, &page], &emitted), kept, "{sql}");
+            assert_eq!(Written::keeps(&[page], &emitted), kept, "{sql}");
         }
     }
     #[test]
@@ -386,7 +462,21 @@ mod tests {
             ("kept_qualifier", "."),
             ("kept_column", "`kept`"),
             ("kept_then", ", "),
+            ("branch_open", "CASE WHEN "),
+            ("branch_open", "CASE WHEN "),
+            ("value", "`b` = 0"),
+            ("branch_then", " THEN NULL ELSE "),
+            ("branch_true", "TRUE"),
+            ("branch_close", " END"),
+            ("branch_or", " OR "),
+            ("branch_open", "CASE WHEN "),
+            ("value", "`b` > 0"),
+            ("branch_then", " THEN "),
+            ("branch_true", "TRUE"),
+            ("branch_close", " END"),
+            ("branch_then", " THEN "),
             ("value", "`a` / `b`"),
+            ("branch_close", " END"),
             ("kept_else", ", "),
             ("value", "`a` / `b`"),
             ("kept_else", "NULL"),

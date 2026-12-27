@@ -18,10 +18,12 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from fractions import Fraction
 import hashlib
+import itertools
 import json
 import math
 import os
 import random
+import re
 import signal
 import subprocess
 import sys
@@ -46,6 +48,14 @@ RUNNING = Plan(
     type="Int",
 )
 ACROSS = Plan(form="two fields", expression="{a} != {b}", type="Bool")
+WIDTHS = Plan(form="two widths of Int", expression="{n} == {a}", type="Bool")
+PAIR = Plan(form="an Int beside a Decimal", expression="{a} == {m}", type="Bool")
+BELOW = Plan(
+    form="an order of two Decimals",
+    expression="{m} < {c}",
+    type="Bool",
+    fields=(*plans.FIELDS, ("c", "Decimal(20, 4)", True)),
+)
 FLOAT = Plan(form="a Float field", expression="{x}")
 EXTREME = Plan(form="a Float max", expression="max({x})", kind="aggregate")
 AVERAGE = Plan(form="an average", expression="avg({x})", kind="aggregate")
@@ -65,12 +75,15 @@ ADDED_ALONE = replace(
 )
 
 
-@pytest.mark.parametrize("plan", (INT, SUM, RUNNING, ACROSS), ids=lambda p: p.form)
+@pytest.mark.parametrize(
+    "plan", (INT, SUM, RUNNING, ACROSS, WIDTHS), ids=lambda p: p.form
+)
 def test_every_clause_of_the_template_is_a_program(plan: Plan) -> None:
     """PostgreSQL admits an admitted expression at each clause in one of the
     modes, or the clause would silently cover nothing."""
     alone = [program for program in plans.programs(plan) if not program.beside]
-    assert {p.clause for p in alone} == set(plans.CLAUSES[plan.kind](plan, "", ()))
+    clauses = {*plans.CLAUSES[plan.kind](plan, "", ()), *plans._paired(plan)}
+    assert {p.clause for p in alone} == clauses
     refused = {}
     for program in alone:
         tried = [
@@ -79,7 +92,8 @@ def test_every_clause_of_the_template_is_a_program(plan: Plan) -> None:
         if not any("sql" in one for one in tried):
             refused[program.clause] = tried
     # A computed Bool pair is no equality of a FULL JOIN.
-    assert set(refused) <= ({"FULL JOIN on"} if plan is ACROSS else set()), refused
+    computed = {"FULL JOIN on"} if plan in (ACROSS, WIDTHS) else set()
+    assert set(refused) <= computed, refused
 
 
 def test_every_admitted_neighbour_stands_beside_the_form() -> None:
@@ -134,6 +148,23 @@ def test_a_group_is_ordered_by_its_output_beside_a_left_join() -> None:
     assert "sql" in plans.compiled(SUM, order, "single file", "mysql")
     window = held["window over groups", "LEFT JOIN"]
     assert "sql" in plans.compiled(SUM, window, "single file", "mysql")
+
+
+def test_a_test_between_two_kinds_is_written_with_either_side_pinned() -> None:
+    pins = plans._pins(PAIR)
+    held = {(p.clause, p.beside): p.text for p in plans.programs(PAIR)}
+    assert {"a == 2", "m == 1.5", "m == 9999999999.99"} <= set(pins)
+    clauses = set(plans._paired(PAIR, "a pin"))
+    assert set(itertools.product(clauses, pins)) <= set(held)
+    text = held["JOIN on, alone, turned", "m == 1.5"]
+    assert "let r = u\n    inner join r on (r.a == t.m) and t.m == 1.5\n" in text
+    text = held["LEFT JOIN on, then where, stored", "a == 2"]
+    assert "table held:\n    from u\n" in text and "limit 1000000\n" in text
+    assert "left join r on (t.a == r.m)\n    where (t.a == 2)\n" in text
+    for plan in (INT, ACROSS, SUM):  # no test between two kinds
+        assert plans._pins(plan) == [] and plans._paired(plan) == {}
+    chosen = plans.programs(replace(PAIR, clauses=("LEFT JOIN on, then where",)))
+    assert [p.beside for p in chosen] == ["", *plans.BESIDE, *pins][-len(chosen) :]
 
 
 def test_the_order_is_compared_wherever_the_program_promises_it() -> None:
@@ -233,52 +264,51 @@ def test_every_clause_shows_the_form() -> None:
         assert True in shows[clause], clause
 
 
-@pytest.mark.parametrize(
-    "plan", (FLOAT, EXTREME, AVERAGE, HIGHEST), ids=lambda p: p.form
-)
-def test_the_query_of_the_members_holds_what_a_class_shows(plan: Plan) -> None:
-    """Each class of a result is one of the members' classes, and the zero that
-    it shows is one of theirs."""
+@pytest.mark.parametrize("plan", (FLOAT, EXTREME, HIGHEST), ids=lambda p: p.form)
+def test_a_merged_column_shows_one_zero(plan: Plan) -> None:
     duck = _Duck(plan, {"zeros", "negative zeros", "mixed"})
     checked = Counter()
     for program in plans.programs(plan):
+        assert not program.members or program.sums
+        if not program.merged or program.beside not in ("", plans.WIDE, "WHERE"):
+            continue
+        sql = _compiled(plan, program)
+        for index in range(len(duck.data)):
+            rows = duck.seen(sql, index)["rows"]
+            shown = [plans.normal(row[i]) for row in rows for i in program.merged]
+            assert "float -0x0.0p+0" not in shown, program
+            checked[program.clause] += shown.count("float 0x0.0p+0")
+    # A filter of an extreme keeps what is above 0.437.
+    expected = {
+        p.clause
+        for p in plans.programs(plan)
+        if p.merged and not p.beside and "0.437" not in p.text
+    }
+    assert set(+checked) == expected and len(expected) >= 5
+
+
+def test_the_query_of_the_members_holds_what_a_class_averages() -> None:
+    """Each class of a result is one of the members' classes."""
+    duck = _Duck(AVERAGE, {"zeros", "negative zeros", "mixed"})
+    checked = set()
+    for program in plans.programs(AVERAGE):
         if program.beside not in ("", plans.WIDE, "WHERE", "LEFT JOIN"):
             continue
-        assert bool(program.members) == bool(program.merged or program.sums)
+        assert bool(program.members) == bool(program.sums)
         if not program.members:
             continue
         query = replace(program, text=program.members)
-        sql, members = _compiled(plan, program), _compiled(plan, query)
+        sql, members = _compiled(AVERAGE, program), _compiled(AVERAGE, query)
         for index in range(len(duck.data)):
             result, held = duck.seen(sql, index), duck.seen(members, index)
             told, classes = plans.classes(result["names"], held)
-            assert not set(told) & set(program.merged), program
+            assert not set(told) & set(program.sums), program
             for row in result["rows"]:
                 key = tuple(plans._unsigned(plans.normal(row[i])) for i in told)
                 assert key in classes, (program.clause, program.beside, row)
-                shown = {plans.normal(row[i]) for i in program.merged if row[i] == 0}
-                assert shown <= set(map(plans.normal, classes[key])), program
-                checked[program.clause] += 1
-    expected = {
-        p.clause for p in plans.programs(plan) if (p.merged or p.sums) and not p.beside
-    }
-    assert set(checked) == expected and len(expected) >= 7
-
-
-def test_the_members_of_a_set_operation_are_the_rows_of_both_sides() -> None:
-    """The operation itself shows one zero of them, whichever the engine takes."""
-    x = plan_index("x")
-    row = plans.data(FLOAT)[-1].t[0]
-    one, two = [((*row[:x], zero, *row[x + 1 :]),) for zero in (-0.0, 0.0)]
-    names = tuple(f"{one} distinct" for one in ("union", "intersect", "except"))
-    plan = replace(FLOAT, data=(Data("sides", one, two),), clauses=names)
-    duck, held = _Duck(plan, {"sides"}), plans.programs(plan)
-    held = [program for program in held if not program.beside]
-    assert {program.clause for program in held} == set(names)
-    for program in held:
-        members = _compiled(plan, replace(program, text=program.members))
-        _, classes = plans.classes(["v"], duck.seen(members, 0))
-        assert all(map(plans.both_zeros, classes.values())) and classes, program
+                checked.add(program.clause)
+    expected = {p.clause for p in plans.programs(AVERAGE) if p.sums and not p.beside}
+    assert checked == expected and len(expected) >= 7
 
 
 def test_the_template_names_the_columns_that_show_a_sum_or_an_average() -> None:
@@ -314,7 +344,7 @@ def test_the_members_of_a_sum_are_the_rows_that_it_added(plan: Plan) -> None:
             told, classes = plans.classes(result["names"], held)
             for row in result["rows"]:
                 key = tuple(plans._unsigned(plans.normal(row[i])) for i in told)
-                added = sum(classes[key]) if classes[key] else None
+                added = sum(classes[key])
                 shown = [row[i] for i in program.sums]
                 assert shown == [added] * len(shown), (program, row, classes[key])
                 checked[program.clause, program.beside] += 1
@@ -323,20 +353,17 @@ def test_the_members_of_a_sum_are_the_rows_that_it_added(plan: Plan) -> None:
 
 
 def test_the_members_are_asked_in_the_mode_that_has_their_query() -> None:
-    """A program that both modes have, and members of both tables, which take a
-    set operation: only projects have one."""
-    sides = _side("m1", "t") + _side("m2", "u") + "table m:\n    union all m1, m2\n"
-    members = sides + "query q:\n    from m\n    select:\n        member = x\n"
+    """A program that both modes have, and members that a DISTINCT over a table
+    gives: only projects have one."""
+    side = "table m1:\n    from t\n    select:\n        x\n"
+    side += "table m:\n    from m1\n    select distinct:\n        x\n"
+    members = side + "query q:\n    from m\n    select:\n        member = x\n"
     own = Program("own", "query q:\n    from t\n    select:\n        x\n")
-    own = replace(own, merged=(0,), members=members)
+    own = replace(own, sums=(0,), members=members)
     alone = replace(own, text=members)
     asked = [plans.compiled(FLOAT, own, mode, "members") for mode in plans.MODES]
     assert "refused" in plans.compiled(FLOAT, alone, "single file", "postgres")
     assert "sql" in asked[0] and asked[0] == asked[1]
-
-
-def _side(name: str, source: str) -> str:
-    return f"table {name}:\n    from {source}\n    select:\n        x\n"
 
 
 def test_a_window_tells_its_classes_by_the_fields_of_its_partition() -> None:
@@ -373,6 +400,27 @@ def test_a_refusal_keeps_its_codes_and_reasons() -> None:
         assert plans.compiled(INT, program, mode, "mysql")["refused"][0].startswith(
             "PIE-S2102 "
         )
+
+
+def test_a_program_that_compile_query_alone_refuses_is_a_refusal(monkeypatch) -> None:
+    from pietto import execution
+
+    failure = execution.Failure("PIE-R1004", "QUERY_NOT_EXECUTABLE", "none")
+    refuse = MagicMock(side_effect=execution.RequestRejected(failure))
+    monkeypatch.setattr(execution, "compile_query", refuse)
+    (program, *_) = plans.programs(INT)
+    (reason,) = plans.compiled(INT, program, "project", "mysql")["refused"]
+    assert reason.startswith("compile_query: ") and "PIE-R1004" in reason
+    assert "sql" in plans.compiled(INT, program, "single file", "mysql")
+
+
+def test_a_contract_that_the_compiler_refuses_is_named() -> None:
+    plan = replace(INT, fields=(*plans.FIELDS, ("v", "Timestamp(7)", True)))
+    refused = plans.compiled(plan, plans.programs(plan)[0], "project", "mysql")
+    at = len(plans.FIELDS)
+    assert refused["refused"][0].startswith(
+        f"emission_contract_schema sources/0/fields/{at}/representation/storage: "
+    )
 
 
 # ---- the tables ----
@@ -452,6 +500,98 @@ def test_a_text_field_gets_values_of_its_own_length() -> None:
     assert "INDEX (c1), INDEX (c2(99)), INDEX (c3(99))" in sql
 
 
+def test_a_folded_field_is_a_text_whose_mysql_column_folds_letter_case() -> None:
+    fields = (("id", "Int64", False), ("k", "Folded(64)", True))
+    plan = Plan(form="folded", expression="{k}", type="Text", fields=fields)
+    texts = replace(plan, fields=(fields[0], ("k", "Text(64)", True)))
+    assert plans.data(plan) == plans.data(texts)
+    program = plans.checked(plan)[0]
+    assert "    k: Text | None\n" in plans.module_text(plan, program, "mysql")
+    row: Any = SimpleNamespace(fields=fields)
+    for target, collation in (("mysql", "utf8mb4_0900_ai_ci"), ("postgres", "C")):
+        assert f'"collation":"{collation}"' in plans.forms.contract(row, target)
+        tables = " ".join(diff._tables(fields, {"t": ()}, target))
+        assert re.findall(r'k .* COLLATE "?(\w+)"?', tables) == [collation]
+
+
+HALF = datetime(2024, 1, 31, 23, 59, 59, 500_000)
+
+
+@pytest.mark.parametrize(
+    ("one", "other", "beside"),
+    (
+        ("Int64", "Decimal(12, 2)", (2, Decimal("1.5"))),
+        ("Decimal(12, 0)", "Decimal(12, 2)", (Decimal(0), Decimal("-0.5"))),
+        ("Decimal(12, 2)", "Decimal(20, 4)", (Decimal(0), Decimal("-0.0001"))),
+        ("Int32", "Int64", (2**31 - 1, 2**31)),
+        ("Int64", "Decimal(20, 4)", (25 * 10**15, Decimal("9999999999999999.9999"))),
+        (
+            "Decimal(12, 0)",
+            "Decimal(12, 2)",
+            (Decimal("25e9"), Decimal("9999999999.99")),
+        ),
+        ("Int64", "Float", (2**53 + 1, 2.0**53)),
+        ("IntU8", "Int64", (0, -1)),
+        ("IntYear", "Int64", (2024, 24)),
+        ("Decimal(30, 20)", "Float", (Decimal("9" * 10 + "." + "9" * 20), 1e10)),
+        ("Date", "Timestamp", (date(2024, 2, 1), HALF)),
+        ("Timestamp(0)", "Timestamp", (datetime(2024, 2, 1), HALF)),
+        (
+            "Timestamp(3)",
+            "Timestamp",
+            (HALF.replace(microsecond=1000), HALF.replace(microsecond=500)),
+        ),
+        ("Text(64)", "Text(1000)", ("é" * 64, "é" * 64 + "a")),
+    ),
+)
+def test_two_kinds_get_values_that_a_key_takes_for_equal(one, other, beside) -> None:
+    """Both columns have an index, and each of the two values stands in either
+    table and is a constant that a program pins its side to."""
+    fields = (*plans.FIELDS, ("v", one, True), ("o", other, True))
+    plan = Plan(form="a pair", expression="{v} == {o}", type="Bool", fields=fields)
+    plans.checked(plan)
+    (table,) = [each for each in plans.data(plan) if each.name == "pairs, keyed"]
+    for name, value in zip("vo", beside):
+        assert f"{name} == {plans._constant(value)}" in plans._pins(plan)
+    for rows, others in ((table.t, table.u), (table.u, table.t)):
+        ids = _column(plan, rows, "id")  # the hold reads the rows back in this order
+        assert ids == sorted(set(ids))
+        found = itertools.product(_column(plan, rows, "v"), _column(plan, others, "o"))
+        assert beside in found
+    sql = " ".join(diff._held(fields, table, "mysql", 0))
+    assert sql.count("INDEX (v") == sql.count("INDEX (o") == 2
+    assert f" v {diff._column(one, 'mysql')}, " in sql
+
+
+@pytest.mark.parametrize(
+    ("plan", "pin", "test", "planted"),
+    (
+        (PAIR, "m == 1.5", '"a" = ({})"m"', r'"a" = CAST(\1"m" AS BIGINT)'),
+        (BELOW, "c == -0.0001", '"m" < ({})"c"', r'"m" <= round(\1"c", 2)'),
+    ),
+    ids=("1.5 is looked up in the key of an Int as 2", "-0.0001 is cut to zero"),
+)
+def test_a_planted_error_shows_at_every_clause_of_a_pair(
+    plan: Plan, pin: str, test: str, planted: str
+) -> None:
+    """MySQL makes the one of a key that rounds, the other of a constant. A single
+    file writes the fields by their names."""
+    tables = {d.name for d in plans.data(plan) if d.name == "pairs" or d.values}
+    duck, shown = _Duck(plan, tables), set()
+    clauses = {c for c in plans._paired(plan, "a pin") if not c.startswith("FULL")}
+    for program in plans.programs(plan):
+        if program.beside == pin and program.clause in clauses:
+            right = plans.compiled(plan, program, "single file", "postgres")["sql"]
+            wrong, count = re.subn(test.format(r'(?:"\w+"\.)?'), planted, right)
+            assert count == 1, right
+            for index in reversed(range(len(duck.data))):  # "pairs" is the last
+                seen = [duck.seen(text, index) for text in (right, wrong)]
+                if plans.difference(program, *seen) == "rows":
+                    shown.add(program.clause)
+                    break  # else a table of one row: any row of many meets a `<`
+    assert shown == clauses
+
+
 def _flagged(name: str) -> Program:
     wrong: Any = {name: True}  # `sums` was a flag once
     return Program("own", "query q:\n", **wrong)
@@ -485,6 +625,8 @@ def test_a_value_that_its_column_would_not_give_back_is_refused() -> None:
         "s": (date(2024, 1, 1), datetime(2024, 1, 1, tzinfo=timezone.utc)),
         "m": (1, 0.5, Decimal("0.001"), Decimal("1e10"), Decimal("NaN")),
     }
+    assert plans._holds("Timestamp(3)", datetime(2024, 1, 1, 0, 0, 0, 5000))
+    assert not plans._holds("Timestamp(3)", datetime(2024, 1, 1, 0, 0, 0, 500))
     for name, values in bad.items():
         for value in values:
             for which in ("edge", "pool"):
@@ -507,6 +649,15 @@ def test_a_value_that_its_column_would_not_give_back_is_refused() -> None:
     plan = Plan(form="own", expression="{x}", data=(own,), fields=(FIELD_ID, FIELD_X))
     with pytest.raises(ValueError, match="own: x, Float, cannot hold 0"):
         plans.checked(plan)
+    # More digits than the default Decimal context keeps.
+    nines = Decimal("9" * 34 + "." + "9" * 4)
+    fields = (FIELD_ID, ("x", "Decimal(38, 4)", True))
+    own = Program("own", "query q:\n    from t\n    select x\n")
+    wide = replace(plan, data=(Data("own", ((1, nines),), ()),), fields=fields)
+    wide = replace(wide, expression="", programs=(own,))
+    assert plans.checked(wide)
+    with pytest.raises(ValueError, match="own: x, .*, cannot hold"):
+        plans.checked(replace(wide, data=(Data("own", ((1, nines * 10),), ()),)))
 
 
 FIELD_ID, FIELD_X = ("id", "Int64", False), ("x", "Float", True)
@@ -617,23 +768,17 @@ def test_which_results_are_the_same() -> None:
     assert _words([(None,)], [("",)]) == "rows"
 
 
-def test_the_sign_of_a_zero_is_free_only_where_its_class_holds_both() -> None:
-    zeros, one = (["member"], [(-0.0,), (0.0,)]), (["member"], [(-0.0,), (1.5,)])
+def test_the_zero_of_a_merged_column_has_no_sign_on_either_side() -> None:
     assert _words([(-0.0,)], [(0.0,)]) == "zero sign"
-    assert _words([(-0.0,)], [(0.0,)], members=zeros) == "zero sign"
     assert _words([(-0.0,)], [(0.0,)], merged=(0,)) == "zero sign"
-    assert _words([(-0.0,)], [(0.0,)], members=one, merged=(0,)) == "zero sign"
-    assert _words([(-0.0,)], [(0.0,)], members=zeros, merged=(0,)) == ""
+    assert _words([(-0.0,)], [(-0.0,)]) == ""
+    assert _words([(-0.0,)], [(-0.0,)], merged=(0,)) == "zero sign"
+    assert _words([(0.0,)], [(0.0,)], merged=(0,)) == ""
     split = [(-0.0, 2)], [(0.0, 1), (-0.0, 1)]
-    assert _words(*split, members=zeros, merged=(0,)) == "rows"
-    second = [(0.0, -0.0)], [(0.0, 0.0)]
-    assert _words(*second, members=zeros, merged=(0,)) == "zero sign"
-    # Class by class: only that of "a" holds both.
-    told = (["w", "member"], [("a", -0.0), ("a", 0.0), ("b", -0.0)])
-    rows = [(-0.0, "a"), (-0.0, "b")]
-    free, held = [(0.0, "a"), (-0.0, "b")], [(-0.0, "a"), (0.0, "b")]
-    assert _words(rows, free, members=told, merged=(0,)) == ""
-    assert _words(rows, held, members=told, merged=(0,)) == "zero sign"
+    assert _words(*split, merged=(0,)) == "rows"
+    # Another column keeps its zeros.
+    assert _words([(0.0, -0.0)], [(0.0, -0.0)], merged=(0,)) == ""
+    assert _words([(0.0, -0.0)], [(0.0, 0.0)], merged=(0,)) == "zero sign"
 
 
 def test_a_zero_sign_is_named_so_beside_rows_that_sort_between() -> None:
@@ -649,8 +794,9 @@ def test_a_program_without_a_query_of_its_members_reads_the_fields_it_names() ->
     held = plans.values_named(program, fields, data)
     assert repr(held["rows"]) == "[(-0.0,), (None,)]"
     both = Program("own", sql=(("postgres", 'SELECT "x" + "y"'), ("mysql", "")))
-    values = [value for (value,) in plans.values_named(both, fields, data)["rows"]]
-    assert plans.both_zeros(values) and not plans.both_zeros([-0.0, None, 1.5])
+    assert repr(plans.values_named(both, fields, data)["rows"]) == (
+        "[(-0.0,), (0.0,), (None,), (2.0,)]"
+    )
 
 
 def test_another_order_of_adding_stays_within_the_rounding() -> None:
@@ -739,10 +885,10 @@ def test_the_rounding_of_a_sum_hides_nothing_else() -> None:
     assert _words([(0.6, 4)], [(0.6000000000000001, 4)], **beside) == near
     assert _words([(0.6, 4)], [(0.6000000000000001, 5)], **beside) == "rows"
     assert _words([(0.6, 0.6)], [(0.6, 0.6000000000000001)], **beside) == "rows"
-    # A column that also shows a member may show either zero of the class.
-    both = (["member"], [(-0.0,), (0.0,), (0.1,), (0.2,), (0.3,)])
-    free = {**beside, "members": both, "merged": (1,)}
-    assert _words([(0.6, -0.0)], [(0.6000000000000001, 0.0)], **free) == near
+    # A merged column beside it shows one zero.
+    zeros = {**beside, "merged": (1,)}
+    assert _words([(0.6, 0.0)], [(0.6000000000000001, 0.0)], **zeros) == near
+    assert _words([(0.6, -0.0)], [(0.6000000000000001, 0.0)], **zeros) == "zero sign"
 
 
 def test_sums_that_round_alike_may_change_places_in_their_order() -> None:
@@ -803,6 +949,9 @@ def test_failures_are_compared_by_kind() -> None:
     for own in ("error 1062", "error 1064", "a value that its type does not have"):
         assert _words([(1,)], own, lazy=True, sums=True) == "MySQL alone fails"
     assert _words([(1,)], "timeout") == "not judged: timeout"
+    # Nor does a server without the disk or the memory say anything about it.
+    assert _words([(1,)], "no room") == _words("no room", [(1,)])
+    assert _words([(1,)], "no room") == "not judged: no room" in plans.UNJUDGED
     assert set(plans.UNJUDGED) < set(plans.ALIKE) and "same" not in plans.UNJUDGED
 
 
@@ -818,9 +967,49 @@ def test_failures_are_compared_by_kind() -> None:
             "out of range",
         ),
         (1690, "... '(9223372036854775807 + 2)'", "division by zero"),
-        (1690, "... '(9223372036854775807 + 6)'", "too long"),
+        (1690, "... '(9223372036854775807 + 4)'", "division by zero"),
+        (1690, "... '(9223372036854775807 + 5)'", "division by zero"),
+        (1690, "... '(9223372036854775807 + 6)'", "datetime out of range"),
+        (1690, "... '(9223372036854775807 + 7)'", "datetime out of range"),
+        (1690, "... '(9223372036854775807 + 8)'", "too long"),
+        (
+            1690,
+            "BIGINT value is out of range in '(9223372036854775801 + ((to_days(...",
+            "datetime out of range",
+        ),
+        (
+            "22007",
+            'invalid input syntax for type date: "Pietto Date out of range: ..."',
+            "datetime out of range",
+        ),
+        (
+            "22P02",
+            'invalid input syntax for type bigint: "Pietto Timestamp out of range"',
+            "datetime out of range",
+        ),
+        (
+            "22P02",
+            'invalid input syntax for type integer: "Pietto lpad result limit ..."',
+            "too long",
+        ),
+        (
+            "22P02",
+            'invalid input syntax for type bigint: "Pietto Duration division by zero: ..."',
+            "division by zero",
+        ),
+        (1690, "BIGINT UNSIGNED ... '(1 + ~(`t`.`n`))'", "division by zero"),
+        (1690, "BIGINT UNSIGNED ... '(1 + <cache>(~(0)))'", "division by zero"),
+        ("22007", 'invalid input syntax for type date: "x"', "error 22007"),
         (1690, "... '(9223372036854775807 + `d2`.`t`.`a`)'", "out of range"),
         (1690, "... '(9223372036854775807 + 25)'", "out of range"),
+        # The guard passed, and the product round it left 64 bits.
+        (
+            1690,
+            "BIGINT value is out of range in '((if((`t`.`b` = 0),"
+            "(cast(9223372036854775807 as signed) + cast(5 as signed)),1)"
+            " * (`t`.`a` DIV `t`.`b`)) * 2)'",
+            "out of range",
+        ),
         (1242, "Subquery returns more than 1 row", "more than one row"),
         (1064, "You have an error in your SQL syntax", "error 1064"),
     ),
@@ -993,7 +1182,7 @@ def engines(monkeypatch):
             return {"rows": [["-> Table scan on t  (cost=1 rows=1)"]]}
         data = held[target, index]
         if sql.startswith("SELECT * FROM"):
-            return {"rows": data.u if ".u " in sql else data.t}
+            return {"rows": data.u if sql.endswith(".u") else data.t}
         rows = [row[:2] for row in data.t[:9]]
         if state.fails(target, sql, data):
             return {"fails": state.fails(target, sql, data)}
@@ -1084,12 +1273,20 @@ def test_a_table_that_the_server_holds_otherwise_ends_the_hold(monkeypatch) -> N
     monkeypatch.setattr(diff, "_session", MagicMock())
     monkeypatch.setattr(diff, "_run", MagicMock())
     monkeypatch.setattr(
-        diff, "_asked", lambda target, at, sql: {"rows": held[sql.split()[3][3:]]}
+        diff,
+        "_asked",
+        lambda target, at, sql, most: {"rows": held[sql.split()[3][3:]][: most + 1]},
     )
     diff._load(("mysql", 0))
     held["t"] = [[1, 0.0]]
     with pytest.raises(ValueError, match="mysql does not hold the rows of two.t"):
         diff._load(("mysql", 0))
+    held["t"] = [[key, 0.5] for key in range(plans.MAX_ROWS + 9)]  # read back whole
+    many = replace(data, t=tuple(map(tuple, held["t"])))
+    monkeypatch.setitem(diff._HOLD, "data", [(plan.fields, many)])
+    diff._load(("mysql", 0))
+    held["t"].reverse()  # a plan may give its rows in any order
+    diff._load(("mysql", 0))
 
 
 def test_the_examples_go_on_and_the_report_names_the_missing(
@@ -1203,9 +1400,30 @@ def test_what_postgresql_does_not_finish_is_not_judged(
     monkeypatch.setattr(plans, "MAX_ROWS", 8)
     held = plans.load(prepared.parent / "plan.py")
     program = plans.programs(held)[0]
-    diff._HOLD["statements"] = [(program, {"postgres": 'SELECT 1 FROM "app"."t"'})]
+    sql = {"postgres": 'SELECT 1 FROM "app"."t"', "mysql": "SELECT 1 FROM `app`.`t`"}
+    diff._HOLD["statements"] = [(program, sql)]
     index = [data.name for _, data in diff._HOLD["data"]].index("spill")
     assert diff._reference((0, [index])) == [{"fails": "more rows than are read"}]
+    # It failed at first for a value that no result needs, and its next plan leaves
+    # that value out; or MySQL fails after the rows that are read. A cut answer
+    # beside a failure says nothing.
+    engines.wrong = lambda sql: True
+    job = "default", 0, [(index, {"fails": "division by zero"})]
+    assert diff._observed(job)[1] == [("left to the plan", None, "")]
+    engines.wrong = lambda sql: False
+    engines.fails = lambda target, sql, data: (
+        "division by zero" if target == "postgres" else None
+    )
+    assert diff._observed(job)[1] == [("left to the plan", None, "division by zero")]
+    monkeypatch.setattr(plans, "MAX_ROWS", 5_000)
+    returns = "MySQL alone returns", None, "division by zero"
+    assert diff._observed(job)[1] == [returns]
+    # That next plan gives what MySQL gives, whose rows no later setting reads again.
+    engines.fails = lambda target, sql, data: None
+    ((words, key, _),) = diff._observed(job)[1]
+    assert words == "same" and key
+    known = {"fails": "division by zero", "known": {key}}
+    assert diff._observed(("MEMORY", 0, [(index, known)]))[1] == [("same", key, "")]
 
 
 def test_a_column_that_a_program_does_not_have_leaves_that_program_unjudged(
@@ -1220,9 +1438,93 @@ def test_a_column_that_a_program_does_not_have_leaves_that_program_unjudged(
     (record,) = diff.hold(directory)["plans"]
     assert {cell[4] for cell in record["cells"]} == {"same"}
     text, good = plans.summary(directory)
-    fewer = "PostgreSQL, fewer columns than `merged` and `sums` name: "
+    fewer = "PostgreSQL, fewer columns than `sums` names: "
     assert fewer + "past, " in text and fewer + "own" not in text
     assert "NOTHING WAS JUDGED: past" in text and not good
+
+
+def test_plans_that_share_a_table_keep_their_own_names_for_it(
+    tmp_path, engines
+) -> None:
+    """The hold loads such a table once. Every plan reported it by the first one's
+    name, and an example that was asked again read another table."""
+    engines.wrong = lambda sql: "0" in sql
+    own = ROWS.format(name="own", mysql="SELECT 0 FROM `app`.`t`")
+    for name in ("mine", "theirs"):
+        rows = f'data=(Data("{name}", ((1, *[None] * 12),), ()),), programs='
+        text = OWN.format(programs=own).replace("programs=", rows, 1)
+        text = text.replace("import Plan", "import Data, Plan")
+        (tmp_path / f"{name}.py").write_text(text)
+    files = [tmp_path / "mine.py", tmp_path / "theirs.py"]
+    plans.prepare(files, tmp_path / "held")
+    mine, theirs = diff.hold(tmp_path / "held")["plans"]
+    names = [{found[2] for found in one["differences"]} for one in (mine, theirs)]
+    assert names[0] - names[1] == {"mine"} and names[1] - names[0] == {"theirs"}
+    assert [one["examples"][0]["data"] for one in (mine, theirs)] == ["mine", "theirs"]
+
+
+def test_a_table_of_values_does_not_stand_for_a_table_of_plans(
+    tmp_path, engines
+) -> None:
+    """Two plans have the same rows: for one they are values, which two settings
+    judge, for the other a table like any, which every setting judges."""
+    engines.wrong = lambda sql: "0" in sql
+    own = ROWS.format(name="own", mysql="SELECT 0 FROM `app`.`t`")
+    for name, values in (("mine", True), ("theirs", False)):
+        rows = f'data=(Data("{name}", ((7, *[None] * 12),), (), values={values}),)'
+        text = OWN.format(programs=own).replace("programs=", f"{rows}, programs=", 1)
+        text = text.replace("import Plan", "import Data, Plan")
+        (tmp_path / f"{name}.py").write_text(text)
+    files = [tmp_path / "mine.py", tmp_path / "theirs.py"]
+    plans.prepare(files, tmp_path / "held")
+    mine, theirs = (
+        {found[3] for found in one["differences"] if found[2] == name}
+        for one, name in zip(diff.hold(tmp_path / "held")["plans"], ("mine", "theirs"))
+    )
+    assert mine == set(plans.VALUE_SETTINGS) < theirs
+
+
+def test_a_program_whose_merged_columns_are_more_than_it_has_is_judged(
+    tmp_path, engines
+) -> None:
+    """A plan of many programs names them once, as `merged=range(14)`; 967 such
+    statements stood without a judged cell for it."""
+    engines.wrong = lambda sql: "0" in sql
+    wrong = "SELECT 0 FROM `app`.`t`"
+    own = ROWS.format(name="own", mysql=wrong)[:-1] + ", merged=tuple(range(14)))"
+    (record,) = diff.hold(_prepared(tmp_path, own))["plans"]
+    assert record["not judged"] == [] and record["judged"] == [0]
+    assert {found[4] for found in record["differences"]} == {"rows"}
+    assert _words([(-0.0,)], [(0.0,)], merged=(0, 5)) == "zero sign"
+
+
+def test_a_difference_keeps_the_failure_and_a_full_server_makes_none(
+    tmp_path, engines
+) -> None:
+    own = ROWS.format(name="own", mysql="SELECT 1 FROM `app`.`t`")
+    own = own.replace("lazy=True", "")
+    for mine, code, words in (
+        ("mysql", 1038, "MySQL alone fails"),
+        ("postgres", "22012", "MySQL alone returns"),
+        ("mysql", 1114, "not judged: no room"),
+        ("mysql", 1030, "not judged: no room"),
+        ("mysql", 1021, "not judged: no room"),
+        ("postgres", "53100", None),
+        ("postgres", "53200", None),
+    ):
+        failed = plans.failure(code, "")
+        engines.fails = lambda target, sql, data: (
+            failed if (target, len(data.t) > 1000) == (mine, True) else None
+        )
+        (place := tmp_path / str(code)).mkdir()
+        (record,) = diff.hold(_prepared(place, own))["plans"]
+        told = {cell[4] for cell in record["cells"]} - {"same", "warning 1292"}
+        assert told == ({words} if words else set()), code
+        found = {(found[4], found[5]) for found in record["differences"]}
+        assert found == (set() if "no room" in failed else {(words, failed)})
+        assert {why for *_, why in record["not judged"]} == (
+            set() if words else {"no room"}
+        )
 
 
 def test_a_plan_without_a_judged_cell_is_no_good_result(tmp_path, engines) -> None:
@@ -1285,8 +1587,8 @@ def test_a_setting_names_the_statements_that_it_leaves_out(tmp_path, engines) ->
 def test_a_wrong_zero_sign_shows_beside_programs_with_other_zeros(
     tmp_path, engines, monkeypatch
 ) -> None:
-    """GROUP BY that shows ``x + 0e0``: the classes of its own members decide,
-    not the zeros of another program or another field."""
+    """GROUP BY that shows ``x`` as it is: a merged column is wrong even where both
+    targets show one zero, and no other program is."""
     x, y = plan_index("x"), plan_index("y")
     asked = diff._asked
 
@@ -1294,29 +1596,24 @@ def test_a_wrong_zero_sign_shows_beside_programs_with_other_zeros(
         if "SHOWN" not in sql or sql.startswith("EXPLAIN"):
             return asked(target, connection, sql, known, most)
         held = engines.held[target, sql.replace('"', "`").split("`d")[1].split("`")[0]]
-        if "MEMBERS" in sql:
-            return {"names": ["member"], "rows": [(row[x],) for row in held.t]}
         rows = [(row[x],) for row in held.t if row[x] == 0][:1]
-        if target == "mysql":
-            rows = [(value + 0.0,) for (value,) in rows]
         return {"key": diff._hash(rows), "rows": rows, "names": ["x"]}
 
     monkeypatch.setattr(diff, "_asked", zeros)
     shown = 'SELECT SHOWN x FROM "app"."t"'
-    members = 'SELECT MEMBERS SHOWN x FROM "app"."t"'
-    own = f"merged=(0,), sql=pair({shown!r}, {shown.replace(chr(34), '`')!r})"
+    own = f"sql=pair({shown!r}, {shown.replace(chr(34), '`')!r})"
     directory = _prepared(
         tmp_path,
-        f"Program('with a query', members={members!r}, {own})",
-        f"Program('without', {own})",
+        f"Program('merged', merged=(0,), {own})",
+        f"Program('as stored', {own})",
         ROWS.format(name="other zeros", mysql="SELECT y FROM `app`.`t`"),
     )
     (record,) = diff.hold(directory)["plans"]
     held = {each.name: each for each in plans.data(plans.load(tmp_path / "own.py"))}
     assert _signs([row[y] for row in held["zeros"].t]) == {-1, 1}
     found = {(found[0], found[2], found[4]) for found in record["differences"]}
-    assert {(n, "negative zeros", "zero sign") for n in (0, 1)} <= found
-    assert not any(name == "zeros" for _, name, _ in found)
+    assert (0, "negative zeros", "zero sign") in found
+    assert {(number, words) for number, _, words in found} == {(0, "zero sign")}
 
 
 def test_a_sum_that_rounds_is_judged_and_a_lost_group_is_a_difference(
@@ -1473,14 +1770,14 @@ def test_a_setting_begins_at_the_defaults_of_the_others(monkeypatch) -> None:
 
 
 def test_the_members_of_a_class_are_read_whole(monkeypatch) -> None:
-    """Or the zeros and the sums of a large class would be those of a part."""
+    """Or the sums of a large class would be those of a part."""
 
     def asked(target, connection, sql, known=(), most=plans.MAX_ROWS) -> dict:
         return {"rows": [(1.0,)] * min(9000, most + 1), "names": ["member"]}
 
     monkeypatch.setattr(diff, "_asked", asked)
     monkeypatch.setattr(diff, "_session", _session)
-    program = Program("own", merged=(0,))
+    program = Program("own", sums=(0,))
     one = diff._postgres(program, {"postgres": "", "members": ""}, 0, ())
     assert len(one["members"]["rows"]) == 9000
 
@@ -1514,6 +1811,29 @@ def test_the_question_for_the_status_is_no_table_on_disk(monkeypatch) -> None:
     for server.writes, wrote in ((0, [0, 1]), (1, [1, 1])):
         *_, seen = diff._observed(("big_tables", 0, [(0, key)]))
         assert seen == wrote
+
+
+def test_a_question_about_the_session_is_asked_again(monkeypatch) -> None:
+    """A server that is full for a moment fails even these reads."""
+    late = {"fails": "too long"}
+    answers = [
+        late,
+        {"rows": [["Created_tmp_disk_tables", "7"]]},
+        late,
+        {"rows": ["1"]},
+    ]
+    monkeypatch.setattr(diff, "_asked", lambda *_: answers.pop(0))
+    monkeypatch.setattr(diff.time, "sleep", lambda _: None)
+    assert diff._status(None, "big_tables") == 7
+    monkeypatch.setattr(diff, "_SESSION", {})
+    monkeypatch.setitem(diff._HOLD, "settings", {"one": {"big_tables": "ON"}})
+    monkeypatch.setitem(diff._HOLD, "fixed", [])
+    monkeypatch.setattr(diff, "_open", lambda target, manager: MagicMock())
+    diff._session("mysql", "one")
+    assert not answers
+    monkeypatch.setattr(diff, "_asked", lambda *_: {"fails": "timeout"})
+    with pytest.raises(ValueError, match="not answer SHOW .*tmp_disk_tables': timeout"):
+        diff._status(None, "big_tables")
 
 
 def test_a_setting_that_the_server_does_not_hold_is_not_counted(

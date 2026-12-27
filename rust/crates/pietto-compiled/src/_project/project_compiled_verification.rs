@@ -24,20 +24,27 @@ use std::sync::LazyLock;
 
 use indexmap::{IndexMap, IndexSet};
 use pietto_emit::_project::project_sql_emission_ast as emission_ast;
-use pietto_emit::_project::project_sql_emission_contract::{Premise, PremiseScope};
+use pietto_emit::_project::project_sql_emission_contract::{
+    self as emission_contract, Premise, PremiseScope,
+};
 use pietto_emit::_project::project_sql_emission_rows as rows;
 use pietto_emit::_project::project_sql_emission_verification::_values_column_realization;
 use pietto_emit::_project::project_sql_emission_windows as windows;
+use pietto_emit::frames::RECURSION_LIMIT;
+use pietto_plan::_project::project_sql_plan::MAX_EXPRESSIONS;
 use pietto_project_base::_project::project_compiled_schema::{
-    Address, BLOCK_READ_OPERATORS, COLLECT_OPERATOR, CompiledError, Description, FIELDS, MAX_EDGES,
-    MAX_EXPRESSION_DEPTH, MAX_FIELDS, MAX_RECORDS, MEMBERS, Record, Records, ScalarValue,
-    SchemaError, VERSIONS, Value, captured_reads, collection_source, executed_operations,
-    fields_of, json_value, positive_equalities, predicate_binding_position, row_bindings,
+    AVERAGE_PARTS, Address, BLOCK_READ_OPERATORS, COLLECT_OPERATOR, CompiledError, Conversion,
+    Description, FIELDS, MAX_EDGES, MAX_EXPRESSION_DEPTH, MAX_FIELDS, MAX_RECORDS, MEMBERS,
+    READ_ONCE, Record, Records, ScalarValue, SchemaError, VERSIONS, Value, captured_reads,
+    collection_source, compiled_flag_keys, compiled_grouping_sets, executed_operations, fields_of,
+    is_join_law, json_value, positive_equalities, predicate_binding_position, row_bindings,
     scalar_read_port, scalar_wire, selected_relations, unit_captured_reads, unit_position,
     unnest_child_ports,
 };
-use pietto_project_core::ports::{PyValue, RealizationDict};
+use pietto_project_core::ports::{DecimalValue, PyValue, RealizationDict};
 use pietto_project_core::py::BoolOrStr;
+use pietto_semantic::generated::time_zones::TIME_ZONES;
+use pietto_semantic::semantic::grouping_sets::MOST_FLAGS;
 use pyvalue::json::{Key, Value as Json};
 use pyvalue::{PyInt, PyStr};
 use std::sync::Arc;
@@ -49,11 +56,14 @@ pub use pietto_project_base::moved::_project::project_compiled_verification::{RE
 mod emission;
 mod export;
 mod logical;
+mod reliances;
 mod units;
 
 pub use emission::{_verify_compiled_emission, EmissionContext, Guard, verify_compiled_emission};
+pub(crate) use export::verify_view_export;
 pub use export::{verify_any_export, verify_export, verify_predicate_export};
 pub use logical::verify_logical_export;
+pub use reliances::{read_collations, read_fields};
 pub use units::{
     parameters_same, verify_compiled_function_unit, verify_compiled_join_unit,
     verify_compiled_result_unit, verify_compiled_set_unit, verify_compiled_values_unit,
@@ -94,6 +104,15 @@ pub static MEMBER_KINDS: LazyLock<IndexMap<&'static str, HashSet<&'static str>>>
         ])
     });
 
+// Emission refuses a statement by name before it passes one of these limits, which have none. An
+// expression has six records or so.
+const _: () = assert!(
+    MAX_EXPRESSION_DEPTH as i64 >= RECURSION_LIMIT
+        && MAX_FIELDS as i64 >= emission_contract::MAX_FIELDS
+        && MAX_RECORDS >= 8 * MAX_EXPRESSIONS
+        && MAX_EDGES >= 4 * MAX_RECORDS
+);
+
 /// py: `_project/project_compiled_verification.py:91`
 pub const SERIES_IDENTITY: &str =
     "pg_catalog.generate_series(pg_catalog.int8,pg_catalog.int8,pg_catalog.int8)";
@@ -102,13 +121,15 @@ pub const SERIES_IDENTITY: &str =
 pub const SERIES_MAX_ROWS: i64 = 1048576;
 
 /// py: `_project/project_compiled_verification.py:95`
-pub const VALUES_LOGICAL: [(&str, &str); 8] = [
+pub const VALUES_LOGICAL: [(&str, &str); 10] = [
     ("Int", "non_null"),
     ("Int", "nullable"),
     ("Bool", "non_null"),
     ("Bool", "nullable"),
     ("Float", "non_null"),
     ("Float", "nullable"),
+    ("Decimal", "non_null"),
+    ("Decimal", "nullable"),
     ("Text", "non_null"),
     ("Text", "nullable"),
 ];
@@ -236,6 +257,33 @@ fn is_in(value: &Value, texts: &[&str]) -> bool {
     matches!(value, Value::Str(s) if texts.contains(&s.as_str()))
 }
 
+/// The type of the slot of `literal` at `site`: that of the digits of a Decimal that is part of a
+/// value, and None for one that a comparison reads and for another tag.
+fn slot_decimal(site: &Record, literal: &Record) -> R<Option<(i64, i64)>> {
+    use pietto_plan::_project::project_sql_emission_parameters::{
+        DecimalValue, PyValue, decimal_fits, literal_digits,
+    };
+    let number = match literal.get("value")? {
+        Value::Scalar(scalar) => match &scalar.value {
+            ScalarValue::Decimal(number) => PyValue::Decimal(DecimalValue::Finite(number.clone())),
+            _ => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    let ancestry = site.get("ancestry")?.tuple().unwrap_or_default();
+    let reader = (ancestry.iter().rev())
+        .filter_map(|around| around.tuple()?.first())
+        .find(|kind| !is(kind, "unary"));
+    let comparisons = ["comparison", "between", "membership"];
+    if reader.is_some_and(|kind| is_in(kind, &comparisons)) {
+        need(decimal_fits(&number, 65, 30), "SLOT_DECIMAL")?;
+        return Ok(None);
+    }
+    let digits = literal_digits(&number);
+    need(digits.is_some(), "SLOT_DECIMAL")?;
+    Ok(digits)
+}
+
 /// `type(value) is int`: the value, when it is one.
 fn int(value: &Value) -> Option<i64> {
     match value {
@@ -353,7 +401,10 @@ fn _collection(logical: &Value) -> bool {
 
 /// `records.get(value)`.
 fn lookup<'a>(records: &'a Records, value: &Value) -> Option<&'a Record> {
-    value.address().and_then(|a| records.get(a))
+    value
+        .address()
+        .and_then(|a| records.get(a))
+        .map(Arc::as_ref)
 }
 
 /// `records[value]`.
@@ -372,66 +423,12 @@ struct Refs<'a> {
 }
 
 impl<'a> Refs<'a> {
-    /// Projection and ORDER can carry separate copies of one field. Compare
-    /// the input port of the same row use, never the generated column label.
-    fn order_input(&self, row: &Record, read: &Record) -> R<Option<&'a Address>> {
-        let port = self.one(read.get("port")?, &["port"])?;
-        let value = at(self.records, port.get("source")?)?;
-        if value.address.kind != "read" || value.get("use")? != row.get("use")? {
-            return Ok(None);
-        }
-        Ok(value.get("port")?.address())
-    }
-
-    fn integer_order_inputs(
-        &self,
-        row: &Record,
-        projection: &[&Record],
-    ) -> R<HashSet<&'a Address>> {
-        let mut sources = 0;
-        for record in self.records.values() {
-            match record.address.kind.as_str() {
-                "source" => sources += 1,
-                "result" if truthy(record.get("distinct")?) => {
-                    return fail("COMPILED_RESULT_ORDER");
-                }
-                "row" if is(record.get("stage")?, "let") => return fail("COMPILED_RESULT_ORDER"),
-                "join"
-                | "aggregate"
-                | "window"
-                | "values"
-                | "set"
-                | "expression_block_use"
-                | "capture_use"
-                | "table_function"
-                | "unnest" => return fail("COMPILED_RESULT_ORDER"),
-                "operation"
-                    if record
-                        .get("operator")?
-                        .is_pair(COLLECT_OPERATOR.0, COLLECT_OPERATOR.1) =>
-                {
-                    return fail("COMPILED_RESULT_ORDER");
-                }
-                _ => {}
-            }
-        }
-        let mut inputs = HashSet::new();
-        if sources == 1 {
-            for read in projection {
-                if let Some(input) = self.order_input(row, read)? {
-                    inputs.insert(input);
-                }
-            }
-        }
-        Ok(inputs)
-    }
-
     fn one(&self, item: &Value, kinds: &[&str]) -> R<&'a Record> {
         match item.address() {
             Some(a) if kinds.contains(&a.kind.as_str()) => self
                 .records
                 .get(a)
-                .map_or_else(|| fail("COMPILED_REFERENCE"), Ok),
+                .map_or_else(|| fail("COMPILED_REFERENCE"), |r| Ok(&**r)),
             _ => fail("COMPILED_REFERENCE"),
         }
     }
@@ -578,11 +575,13 @@ pub trait DescriptionLaws {
         family: &str,
         decimal: &Value,
     ) -> R<Option<(String, String)>>;
-    /// `project_sql_emission_verification._values_column_realization(tag, nullable, cells,
-    /// family)`, as the canonical text of `{"storage", "nullable", "domain"}` of its realization.
+    /// `project_sql_emission_verification._values_column_realization(tag, decimal, nullable,
+    /// cells, family)`, as the canonical text of `{"storage", "nullable", "domain"}` of its
+    /// realization; `decimal` is the precision and scale of a Decimal column.
     fn values_column_physical(
         &self,
         tag: &str,
+        decimal: Option<(i64, i64)>,
         nullable: bool,
         cells: &[Option<ScalarValue>],
         family: &str,
@@ -645,6 +644,19 @@ pub(crate) fn dict_json(dict: &RealizationDict) -> Json {
     )
 }
 
+/// The representation of a collected PERCENT_RANK or CUME_DIST, whose domain no contract names.
+fn distribution(family: &str, nullable: Json) -> Json {
+    let storage = (windows::FLOAT_STORAGE.iter())
+        .find(|(name, _)| *name == family)
+        .map_or("", |(_, storage)| storage);
+    let member = |name: &str, value: Json| (Key::Str(PyStr::from(name)), value);
+    Json::Object(vec![
+        member("storage", dict_json(&rows::dict(&[("kind", storage)]))),
+        member("nullable", nullable),
+        member("domain", dict_json(&rows::dict(rows::DISTRIBUTION_FLOAT))),
+    ])
+}
+
 pub(crate) fn bool_or_str_json(value: &BoolOrStr) -> Json {
     match value {
         BoolOrStr::Bool(b) => Json::Bool(*b),
@@ -681,6 +693,7 @@ impl<E: ExecArtifactPort> DescriptionLaws for Laws<'_, E> {
     fn values_column_physical(
         &self,
         tag: &str,
+        decimal: Option<(i64, i64)>,
         nullable: bool,
         cells: &[Option<ScalarValue>],
         family: &str,
@@ -691,19 +704,19 @@ impl<E: ExecArtifactPort> DescriptionLaws for Laws<'_, E> {
                 Some(ScalarValue::Bool(b)) => PyValue::Bool(*b),
                 Some(ScalarValue::Int(i)) => PyValue::Int(PyInt::from(*i)),
                 Some(ScalarValue::Float(f)) => PyValue::Float(*f),
+                Some(ScalarValue::Decimal(d)) => PyValue::Decimal(DecimalValue::Finite(d.clone())),
                 Some(ScalarValue::Str(s)) => PyValue::Str(PyStr::from(s.as_str())),
             })
             .collect();
         let (_, derived) =
-            _values_column_realization(tag, &BoolOrStr::Bool(nullable), &cells, family).map_err(
-                |error| {
+            _values_column_realization(tag, decimal, &BoolOrStr::Bool(nullable), &cells, family)
+                .map_err(|error| {
                     SchemaError::Python(if error == "KeyError" {
                         error
                     } else {
                         "ValueError"
                     })
-                },
-            )?;
+                })?;
         let physical = Json::Object(vec![
             (
                 Key::Str(PyStr::from("storage")),
@@ -731,12 +744,7 @@ impl<E: ExecArtifactPort> DescriptionLaws for Laws<'_, E> {
                 "COMPILED_WINDOW_ARITY",
             )));
         };
-        // shortcut: copies the record map per call (emission reads `Arc` records); move the
-        // description to `Arc` records if this shows in profiles.
-        let records = (records.iter())
-            .map(|(a, r)| (Arc::new(a.clone()), Arc::new(r.clone())))
-            .collect();
-        windows::resolved_arguments(function, arguments, &records, family).map(|_| ())
+        windows::resolved_arguments(function, arguments, records, family).map(|_| ())
     }
     fn verify_compiled_requirement_inputs(&self, records: &Records) -> R<()> {
         pietto_plan::_project::project_sql_plan_requirements::verify_compiled_requirement_inputs(
@@ -811,12 +819,45 @@ pub fn _declares(records: &Records, parent: &Record, r#let: &Record) -> R<bool> 
             return Ok(false);
         }
     }
-    for r in records.values() {
-        if r.address.kind == "table_function" && points(r.get("owner")?, &parent.address) {
-            return Ok(false);
-        }
+    Ok((records.with("table_function", "owner", &addressed(&parent.address))?).is_empty())
+}
+
+/// The several grouping sets of an aggregate over `keys` keys: two or more, each once and with places
+/// of keys in rising order, and each key in one of them; and a flag of `values` with places of keys.
+fn verify_grouping_sets(
+    records: &Records,
+    aggregate: &Record,
+    keys: usize,
+    values: &[&Record],
+) -> R<()> {
+    let own = Value::Address(aggregate.address.clone());
+    let sets = compiled_grouping_sets(records, &aggregate.address)?;
+    let mut ok = sets.is_empty() || sets.len() > 1;
+    for (position, set) in (0..).zip(records.with("grouping_set", "aggregate", &own)?) {
+        ok = ok && *set.get("position")? == Value::Int(position);
     }
-    Ok(true)
+    let mut held: HashSet<&usize> = HashSet::new();
+    let distinct: HashSet<&Vec<usize>> = sets.iter().collect();
+    for set in &sets {
+        ok =
+            ok && set.windows(2).all(|pair| pair[0] < pair[1]) && set.iter().all(|key| *key < keys);
+        held.extend(set);
+    }
+    need(
+        ok && distinct.len() == sets.len() && (sets.is_empty() || held.len() == keys),
+        "GROUPING_SETS",
+    )?;
+    for value in values {
+        let flag = is_in(value.get("function")?, &["grouping", "grouping_id"]);
+        let named = compiled_flag_keys(records, &value.address)?;
+        let own = Value::Address(value.address.clone());
+        need(
+            records.with("grouping_flag", "value", &own)?.len() == usize::from(flag)
+                && named.iter().all(|key| *key < keys),
+            "GROUPING_FLAG",
+        )?;
+    }
+    Ok(())
 }
 
 /// py: `_project/project_compiled_verification.py:174`
@@ -899,11 +940,8 @@ pub fn _verify_collections(records: &Records) -> R<()> {
             return Ok(false);
         }
         let mut uses = Vec::new();
-        for r in records.values() {
-            if r.address.kind == "use"
-                && r.get("consumer")? == read.get("consumer")?
-                && (read.address.kind != "use" || *r.get("ordinal")? == Value::Int(0))
-            {
+        for r in records.with("use", "consumer", read.get("consumer")?)? {
+            if read.address.kind != "use" || *r.get("ordinal")? == Value::Int(0) {
                 uses.push(&r.address);
             }
         }
@@ -914,6 +952,17 @@ pub fn _verify_collections(records: &Records) -> R<()> {
         Ok(row_bindings(records, uses[0])?
             .iter()
             .any(|binding| same_addresses(ports, binding)))
+    };
+
+    // Whether a window value, whose inputs are all ports of its window's input, stands over a port
+    // of `owner`.
+    let window_input = |value: &Record, port: &Value, owner: &Value| -> R<bool> {
+        let here = addressed(&value.address);
+        let mut holds = false;
+        for window in records.with("window", "input", owner)? {
+            holds |= contains(window.get("values")?, &here)?;
+        }
+        Ok(holds && contains(value.get("inputs")?, port)?)
     };
 
     for record in records.values() {
@@ -978,7 +1027,7 @@ pub fn _verify_collections(records: &Records) -> R<()> {
             let owner = kind_of(record.get("owner")?)?.to_owned();
             // A nested GROUP BY key (D73.05) is also an aggregate's output.
             need(
-                ["row", "result", "aggregate"].contains(&owner.as_str()),
+                ["row", "result", "aggregate", "window"].contains(&owner.as_str()),
                 "COLLECTION_PORT",
             )?;
             unit = Some(owner);
@@ -1040,10 +1089,10 @@ pub fn _verify_collections(records: &Records) -> R<()> {
                     && nth(operation.get("operands")?, 0)? == here
                     && is(read.get("role")?, "value");
                 need(ok, "COLLECTION_READ")?;
-            } else if kinds == ["port", "result"] || kinds == ["port", "row"] {
+            } else if let ["port", "result" | "row" | "window"] = kinds[..] {
                 let result = referrers
                     .iter()
-                    .find(|r| ["result", "row"].contains(&r.address.kind.as_str()))
+                    .find(|r| r.address.kind != "port")
                     .copied()
                     .map_or_else(|| raise("ValueError"), Ok)?;
                 let is_result = result.address.kind == "result";
@@ -1052,19 +1101,13 @@ pub fn _verify_collections(records: &Records) -> R<()> {
                         result.get(if is_result { "projection" } else { "values" })?,
                         &here,
                     )?;
-                if ok {
-                    ok = if is_result {
-                        // A carried nested DISTINCT field (D73.05) on PostgreSQL, never a
-                        // Collect read of the same body.
-                        !truthy(result.get("distinct")?) || {
-                            let port = at(records, read.get("port")?)?;
-                            is(target.clone()?.get("family")?, "postgres")
-                                && !in_collects(port.get("source")?)
-                                && at(records, port.get("source")?)?.address.kind == "read"
-                        }
-                    } else {
-                        is_in(result.get("stage")?, &["projection", "where", "let"])
-                    };
+                if ok && is_result && truthy(result.get("distinct")?) {
+                    // A carried nested DISTINCT field (D73.05) on PostgreSQL, never a
+                    // Collect read of the same body.
+                    let port = at(records, read.get("port")?)?;
+                    ok = is(target.clone()?.get("family")?, "postgres")
+                        && !in_collects(port.get("source")?)
+                        && at(records, port.get("source")?)?.address.kind == "read";
                 }
                 ok =
                     ok && points(
@@ -1120,6 +1163,7 @@ pub fn _verify_collections(records: &Records) -> R<()> {
                     || captured_port(r, address)?
                     || ["entry", "output", "read"].contains(&k)
                     || (k == "use" && r.get("producer")? == owner)
+                    || (k == "window_value" && window_input(r, &here, owner)?)
                     || (k == "unnest" && *r.get("source")? == here)
                     || (k == "port"
                         && *r.get("source")? == here
@@ -1232,6 +1276,7 @@ pub fn _verify_lists(records: &Records, family: &Value) -> R<()> {
 pub fn _verify_unnests(records: &Records, _entry: &Record, family: &Value) -> R<()> {
     let unnests: Vec<&Record> = records
         .values()
+        .map(Arc::as_ref)
         .filter(|r| r.address.kind == "unnest")
         .collect();
     if unnests.is_empty() {
@@ -1280,19 +1325,11 @@ pub fn _verify_unnests(records: &Records, _entry: &Record, family: &Value) -> R<
     need(shaped, "UNNEST_LAYOUT")?;
     let layout = layout.tuple().unwrap_or_default();
     let join = at(records, &layout[2])?;
-    let uses: Vec<&Record> = {
-        let mut found = Vec::new();
-        for r in records.values() {
-            if r.address.kind == "use" && points(r.get("producer")?, &unnest.address) {
-                found.push(r);
-            }
-        }
-        found
-    };
+    let uses = records.with("use", "producer", &addressed(&unnest.address))?;
     let mut ok = join.address.kind == "join";
     if ok {
+        // The Unnest let is a query of its own at the place of its reader, a table or a query.
         let join_owner = at(records, join.get("owner")?)?;
-        // Not `kind`: an Unnest is recorded as a query, and its JOIN's owner may be a table.
         for key in ["module", "module_position", "position", "namespace", "let"] {
             if join_owner.get(key)? != owner.get(key)? {
                 ok = false;
@@ -1314,7 +1351,7 @@ pub fn _verify_unnests(records: &Records, _entry: &Record, family: &Value) -> R<
         && contains(left.get("ports")?, &addressed(&source.address))?
         && source.get("owner")? == left.get("producer")?
         && uses.len() == 1
-        && uses[0] == right
+        && uses[0].as_ref() == right
         && same_addresses(
             right.get("ports")?,
             &outputs
@@ -1341,7 +1378,7 @@ pub fn _verify_unnests(records: &Records, _entry: &Record, family: &Value) -> R<
             && r.get("operator")?
                 .is_pair(COLLECT_OPERATOR.0, COLLECT_OPERATOR.1)
         {
-            collections.push(r);
+            collections.push(r.as_ref());
         }
     }
     let Some(collect) = collect else {
@@ -1352,30 +1389,16 @@ pub fn _verify_unnests(records: &Records, _entry: &Record, family: &Value) -> R<
         "UNNEST_COLLECT",
     )?;
     let join_owner = at(records, join.get("owner")?)?;
-    let mut collect_uses = 0;
-    for r in records.values() {
-        if r.address.kind == "expression_block_use" && points(r.get("operation")?, &collect.address)
-        {
-            collect_uses += 1;
-        }
-    }
-    let mut ok = collect_uses == 1;
+    let collect = addressed(&collect.address);
+    let mut ok = (records.with("expression_block_use", "operation", &collect)?).len() == 1;
     if ok {
-        for r in records.values() {
-            if ["aggregate", "window"].contains(&r.address.kind.as_str())
-                && points(r.get("owner")?, &join_owner.address)
-            {
-                ok = false;
-                break;
-            }
-        }
+        let join_owner = addressed(&join_owner.address);
+        ok = (records.with("aggregate", "owner", &join_owner)?).is_empty()
+            && (records.with("window", "owner", &join_owner)?).is_empty();
     }
     if ok {
-        for r in records.values() {
-            if r.address.kind == "result"
-                && points(r.get("owner")?, &join_owner.address)
-                && truthy(r.get("distinct")?)
-            {
+        for r in records.with("result", "owner", &addressed(&join_owner.address))? {
+            if truthy(r.get("distinct")?) {
                 ok = false;
                 break;
             }
@@ -1499,6 +1522,9 @@ fn _let_values(records: &Records) -> HashMap<&Address, Vec<&Address>> {
     result
 }
 
+/// How often the SQL of an `instant` in a named zone reads its time again at most.
+const ZONE_READS: usize = 24;
+
 /// Whether a frame offset of `spec` reads a header parameter.
 fn _reads_a_count(spec: &Record) -> R<bool> {
     let bounds = spec.get("frame")?.tuple().unwrap_or_default().iter();
@@ -1535,6 +1561,7 @@ pub fn _verify_parameter_owners(records: &Records, entry: &Record) -> R<()> {
                     if [
                         "operation",
                         "aggregate_value",
+                        "aggregate_order",
                         "window_value",
                         "window_spec",
                     ]
@@ -1550,6 +1577,7 @@ pub fn _verify_parameter_owners(records: &Records, entry: &Record) -> R<()> {
     }
     let reads: HashSet<Address> = records
         .keys()
+        .map(Arc::as_ref)
         .filter(|a| a.kind == "parameter_read")
         .cloned()
         .collect();
@@ -1580,7 +1608,7 @@ pub fn verify_description_with(value: &Description, laws: &dyn DescriptionLaws) 
         "COMPATIBILITY",
     )?;
     need(value.members.len() == MEMBERS.len(), "MEMBERS")?;
-    let mut records: Records = IndexMap::new();
+    let mut records = Records::new();
     let mut counts: HashMap<String, i64> = HashMap::new();
     let mut edges = 0usize;
     for (expected, (name, group)) in MEMBERS.iter().zip(&value.members) {
@@ -1601,7 +1629,7 @@ pub fn verify_description_with(value: &Description, laws: &dyn DescriptionLaws) 
                 fields_of(&address.kind).is_some_and(|f| f.len() == record.values.len()),
                 "FIELDS",
             )?;
-            records.insert(address.clone(), record.clone());
+            records.insert(Arc::new(address.clone()), Arc::clone(record));
             *counts.entry(address.kind.clone()).or_default() += 1;
             _references(&record.values, &mut |_| {
                 edges += 1;
@@ -1642,7 +1670,7 @@ pub fn verify_description_with(value: &Description, laws: &dyn DescriptionLaws) 
         .unwrap_or_default();
     let mut parameterized: HashSet<&Address> = HashSet::new();
     let mut active_values: HashSet<&Address> = HashSet::new();
-    for address in records.keys() {
+    for address in records.keys().map(Arc::as_ref) {
         if !AGGREGATE_ROW_VALUES.contains(&address.kind.as_str()) {
             continue;
         }
@@ -1702,17 +1730,27 @@ pub fn verify_description_with(value: &Description, laws: &dyn DescriptionLaws) 
             {
                 let tag = record.get("logical")?.tuple().and_then(<[Value]>::first);
                 let tag = tag.and_then(text).unwrap_or_default();
-                let constant = (children.get(1))
-                    .is_some_and(|width| matches!(width.kind.as_str(), "literal" | "null_literal"));
+                let form = match (callee.as_str(), &children[..]) {
+                    ("date_trunc", [unit, _]) if unit.kind == "literal" => {
+                        usize::from(matches!(records[*unit].get("value")?,
+                            Value::Scalar(unit) if matches!(&unit.value, ScalarValue::Str(unit) if unit == "week")))
+                    }
+                    ("lpad", [_, width, _]) => {
+                        usize::from(matches!(width.kind.as_str(), "literal" | "null_literal"))
+                    }
+                    // A policy may stand behind a `let`, so the longest form counts.
+                    ("instant", [_, zone, ..]) => match records[*zone].get("value") {
+                        Ok(Value::Scalar(zone)) if matches!(&zone.value, ScalarValue::Str(zone) if zone == "UTC") => {
+                            0
+                        }
+                        _ => ZONE_READS,
+                    },
+                    _ => 0,
+                };
                 let count = children.len();
-                for (at, again) in rows::written_operand_order(
-                    written_for,
-                    role,
-                    Some(callee),
-                    tag,
-                    count,
-                    constant,
-                ) {
+                for (at, again) in
+                    rows::written_operand_order(written_for, role, Some(callee), tag, count, form)
+                {
                     if again && parameterized.contains(children[at]) {
                         cost += costs[children[at]] + let_costs[children[at]];
                     }
@@ -1809,6 +1847,7 @@ pub fn verify_description_with(value: &Description, laws: &dyn DescriptionLaws) 
     let request_set: HashSet<&Value> = request_values.iter().collect();
     let request_records: HashSet<Value> = records
         .keys()
+        .map(Arc::as_ref)
         .filter(|a| a.kind == "request")
         .map(addressed)
         .collect();
@@ -1967,6 +2006,12 @@ pub fn verify_description_with(value: &Description, laws: &dyn DescriptionLaws) 
                     && is(get("enforcement")?, "model_contract");
                 need(ok, "SOURCE_UNIQUE")?;
             }
+            "reliance" => reliances::verify_reliance_record(&refs, record)?,
+            "access" => reliances::verify_access_record(&refs, record)?,
+            "time_zone" => {
+                let zone = get("name")?;
+                need(!is(zone, "UTC") && is_in(zone, TIME_ZONES), "TIME_ZONE")?;
+            }
             "field" => {
                 let holder = refs.one(
                     get("source")?,
@@ -1986,7 +2031,8 @@ pub fn verify_description_with(value: &Description, laws: &dyn DescriptionLaws) 
                 let logical = get("logical")?;
                 let parts = logical.tuple().filter(|l| {
                     l.len() == 2
-                        && (is_in(&l[0], CHILD_TAGS) || is_in(&l[0], &["Bytes", "Json"]))
+                        && (is_in(&l[0], CHILD_TAGS)
+                            || is_in(&l[0], &["Bytes", "Json", "Instant", "Enum"]))
                         && is_in(&l[1], &["non_null", "nullable", "unknown"])
                 });
                 let Some([tag, nullability]) = parts else {
@@ -2028,15 +2074,21 @@ pub fn verify_description_with(value: &Description, laws: &dyn DescriptionLaws) 
                     continue;
                 }
                 let physical = json_of(text(get("physical")?).unwrap_or_default())?;
-                need(
-                    _representation(&physical, "compiled/field", &mut Vec::new()),
-                    "FIELD_REPRESENTATION",
-                )?;
                 let nullable = match text(nullability).unwrap_or_default() {
                     "non_null" => Json::Bool(false),
                     "nullable" => Json::Bool(true),
                     _ => Json::Str(PyStr::from("unknown")),
                 };
+                if holder.address.kind == "unnest"
+                    && tag == "Float"
+                    && canonical(&physical)? == canonical(&distribution(family, nullable.clone()))?
+                {
+                    continue;
+                }
+                need(
+                    _representation(&physical, "compiled/field", &mut Vec::new()),
+                    "FIELD_REPRESENTATION",
+                )?;
                 need(
                     laws.resolved_representation_problem(
                         tag, &nullable, &physical, family, decimal,
@@ -2090,15 +2142,11 @@ pub fn verify_description_with(value: &Description, laws: &dyn DescriptionLaws) 
                             refs.one(producer.get("owner")?, &["declaration"])?,
                         )?
                         && (!unit_position(producer)?.is_none() || {
-                            let mut readers = 0;
-                            for r in records.values() {
-                                if ["use", "expression_block_use"]
-                                    .contains(&r.address.kind.as_str())
-                                    && points(r.get("producer")?, &producer.address)
-                                {
-                                    readers += 1;
-                                }
-                            }
+                            let producer = addressed(&producer.address);
+                            let readers = records.with("use", "producer", &producer)?.len()
+                                + records
+                                    .with("expression_block_use", "producer", &producer)?
+                                    .len();
                             readers == 1
                         })
                 } else {
@@ -2114,15 +2162,8 @@ pub fn verify_description_with(value: &Description, laws: &dyn DescriptionLaws) 
                             scalar_read_port(records, &addressed(&operation.address))?.is_some()
                         } else {
                             *get("column")? == Value::Int(0) && int(get("column")?).is_some() && {
-                                let mut columns = 0;
-                                for r in records.values() {
-                                    if r.address.kind == "port"
-                                        && points(r.get("owner")?, &producer.address)
-                                    {
-                                        columns += 1;
-                                    }
-                                }
-                                columns == 1
+                                let producer = addressed(&producer.address);
+                                records.with("port", "owner", &producer)?.len() == 1
                             }
                         }
                 };
@@ -2135,12 +2176,7 @@ pub fn verify_description_with(value: &Description, laws: &dyn DescriptionLaws) 
             "capture_use" => {
                 let block = refs.one(get("read")?, &["expression_block_use", "use"])?;
                 let ports = refs.all(get("ports")?, &["port"])?;
-                let mut uses: Vec<&Record> = Vec::new();
-                for r in records.values() {
-                    if r.address.kind == "use" && r.get("consumer")? == block.get("consumer")? {
-                        uses.push(r);
-                    }
-                }
+                let mut uses = records.with("use", "consumer", block.get("consumer")?)?;
                 if block.address.kind == "use" {
                     // LATERAL: the JOIN's right input executes the let and its captured fields
                     // read the same JOIN's left input.
@@ -2304,9 +2340,10 @@ pub fn verify_description_with(value: &Description, laws: &dyn DescriptionLaws) 
                 )?;
                 need(
                     get("tag")? == literal.get("tag")?
-                        && is_in(get("tag")?, &["Bool", "Int", "Float", "Text"]),
+                        && is_in(get("tag")?, &["Bool", "Int", "Float", "Text", "Decimal"]),
                     "SLOT_TAG",
                 )?;
+                slot_decimal(site, literal)?;
                 need(
                     !slot_sites.contains(&site.address)
                         && !slot_literals.contains(&literal.address),
@@ -2366,7 +2403,7 @@ pub fn verify_description_with(value: &Description, laws: &dyn DescriptionLaws) 
                         && producer.get("owner")? == get("owner")?,
                     "RESULT_PROJECTION",
                 )?;
-                let projection = refs.all(get("projection")?, &["read"])?;
+                refs.all(get("projection")?, &["read"])?;
                 let outputs = refs.all(get("outputs")?, &["port"])?;
                 let mut sources = Vec::new();
                 for p in &outputs {
@@ -2378,30 +2415,15 @@ pub fn verify_description_with(value: &Description, laws: &dyn DescriptionLaws) 
                         && get("ordering")?.tuple().is_some(),
                     "RESULT_COLUMNS",
                 )?;
-                let mut visible = None;
                 for item in get("ordering")?.tuple().unwrap_or_default() {
-                    let Some([read, direction, ..]) = item.tuple() else {
+                    let Some([read, direction, nulls]) = item.tuple() else {
                         return fail("COMPILED_RESULT_ORDER");
                     };
-                    need(is_in(direction, &["asc", "desc"]), "RESULT_ORDER")?;
-                    let key =
-                        pietto_emit::_project::project_sql_emission_results::compiled_order_key(
-                            item,
-                        )?;
-                    let read = refs.one(read, &["read"])?;
-                    if key.is_some() {
-                        let inputs = match &visible {
-                            Some(inputs) => inputs,
-                            None => {
-                                visible.insert(refs.integer_order_inputs(producer, &projection)?)
-                            }
-                        };
-                        need(
-                            refs.order_input(producer, read)?
-                                .is_some_and(|input| inputs.contains(input)),
-                            "RESULT_ORDER",
-                        )?;
-                    }
+                    need(
+                        is_in(direction, &["asc", "desc"]) && is_in(nulls, &["last", "first"]),
+                        "RESULT_ORDER",
+                    )?;
+                    refs.one(read, &["read"])?;
                 }
                 let limit = get("limit")?;
                 let operand = get("limit_literal")?;
@@ -2438,24 +2460,15 @@ pub fn verify_description_with(value: &Description, laws: &dyn DescriptionLaws) 
             "aggregate" => {
                 // Every JOIN is a current JOIN; no relationship law is compiled.
                 need(
-                    get("risk_law")?.is_none() || is(get("risk_law")?, "current"),
+                    get("risk_law")?.is_none()
+                        || is(get("risk_law")?, "current")
+                        || is(get("risk_law")?, READ_ONCE),
                     "AGGREGATE_RISK_LAW",
                 )?;
-                let mut joins_here = false;
-                for r in records.values() {
-                    if r.address.kind == "join" && r.get("owner")? == get("owner")? {
-                        joins_here = true;
-                    }
-                }
+                let joins_here = !records.with("join", "owner", get("owner")?)?.is_empty();
                 need(
                     get("risk_law")?.is_none() == !joins_here,
                     "AGGREGATE_RISK_CLOSURE",
-                )?;
-                let n = length(get("values")?)? as u64;
-                let keys_len = length(get("keys")?)? as u64;
-                need(
-                    n * n.saturating_sub(1) / 2 + 3 * n + keys_len <= MAX_RECORDS as u64,
-                    "AGGREGATE_EVIDENCE_EXPANSION",
                 )?;
                 refs.one(get("owner")?, &["declaration"])?;
                 let producer = refs.one(get("input")?, RELATIONS)?;
@@ -2488,6 +2501,7 @@ pub fn verify_description_with(value: &Description, laws: &dyn DescriptionLaws) 
                         && *p.get("ordinal")? == Value::Int(i as i64);
                 }
                 need(ok, "AGGREGATE_PORTS")?;
+                verify_grouping_sets(records, record, keys.len(), &values)?;
                 // A value listed twice or an operand read twice is checked once.
                 let mut unique: IndexMap<&Address, &Record> = IndexMap::new();
                 for v in &values {
@@ -2512,6 +2526,19 @@ pub fn verify_description_with(value: &Description, laws: &dyn DescriptionLaws) 
                 }
                 need(ok, "AGGREGATE_SCOPE")?;
             }
+            "grouping_set" => {
+                refs.one(get("aggregate")?, &["aggregate"])?;
+            }
+            "grouping_flag" => {
+                let value = refs.one(get("value")?, &["aggregate_value"])?;
+                let count = compiled_flag_keys(records, &value.address)?.len();
+                need(
+                    is(value.get("function")?, "grouping") && count == 1
+                        || is(value.get("function")?, "grouping_id")
+                            && (1..=MOST_FLAGS).contains(&count),
+                    "GROUPING_FLAG",
+                )?;
+            }
             "aggregate_value" => {
                 // An argument may be a row expression; the aggregate's own pre-aggregate scope
                 // check covers each of its reads.
@@ -2529,6 +2556,7 @@ pub fn verify_description_with(value: &Description, laws: &dyn DescriptionLaws) 
                 let mut ordered = true;
                 for item in &order_by {
                     ordered = is_in(item.get("direction")?, &["asc", "desc"])
+                        && is_in(item.get("nulls")?, &["last", "first"])
                         && aggregate_row_value(
                             &refs,
                             refs.one(item.get("value")?, AGGREGATE_ROW_VALUES)?,
@@ -2561,6 +2589,10 @@ pub fn verify_description_with(value: &Description, laws: &dyn DescriptionLaws) 
                         && argument_count == 2
                         && arguments[0].address.kind == "read"
                         && order_by.is_empty())
+                    // A flag reads no value: a record of its own has the keys that it names.
+                    || (is_in(function, &["grouping", "grouping_id"])
+                        && argument_count == 0
+                        && order_by.is_empty())
                     // The distinct tuples of two or more fields.
                     || (f("count_distinct_tuple") && argument_count > 1 && order_by.is_empty())
                     || (is_in(
@@ -2570,6 +2602,7 @@ pub fn verify_description_with(value: &Description, laws: &dyn DescriptionLaws) 
                             "count_distinct",
                             "sum",
                             "avg",
+                            AVERAGE_PARTS,
                             "min",
                             "max",
                             "stddev",
@@ -2591,7 +2624,7 @@ pub fn verify_description_with(value: &Description, laws: &dyn DescriptionLaws) 
                 refs.one(get("read")?, &["expression_block_use"])?;
             }
             "predicate_call" => {
-                refs.one(get("owner")?, &["row", "join"])?;
+                refs.one(get("owner")?, &["row", "join", "aggregate"])?;
                 refs.all(get("arguments")?, &["predicate_argument"])?;
                 refs.all(get("equalities")?, &["operation"])?;
                 for name in ["root", "expression"] {
@@ -2666,7 +2699,7 @@ pub fn verify_description_with(value: &Description, laws: &dyn DescriptionLaws) 
                         return fail("COMPILED_WINDOW_ORDER_ITEM");
                     };
                     need(
-                        is_in(direction, &["asc", "desc"]) && nulls.is_none(),
+                        is_in(direction, &["asc", "desc"]) && is_in(nulls, &["last", "first"]),
                         "WINDOW_ORDER_ITEM",
                     )?;
                     refs.one(read, &["read"])?;
@@ -2829,7 +2862,7 @@ pub fn verify_description_with(value: &Description, laws: &dyn DescriptionLaws) 
     let scopes = _verify_any_scopes(records)?;
     _verify_predicate_records(records, &scopes)?;
     _verify_compiled_contract(records, entry, &contract_data, family, laws)?;
-    Ok(())
+    reliances::verify_reliances(records, entry)
 }
 
 /// `scalar.value == value` (Python's numeric equality).
@@ -2924,9 +2957,9 @@ fn verify_join_record(refs: &Refs<'_>, record: &Record) -> R<()> {
         "JOIN_KIND",
     )?;
     let uses = refs.all(get("inputs")?, &["use"])?;
-    // Every JOIN is a current JOIN; no relationship law is compiled.
+    // No relationship law is compiled.
     need(
-        is(get("law")?, "current") && get("source_positions")?.tuple().is_some(),
+        is_join_law(get("law")?) && get("source_positions")?.tuple().is_some(),
         "JOIN_LAW",
     )?;
     let mut ok = uses.len() == 2;
@@ -3072,9 +3105,9 @@ fn verify_values_record(
             && *f.get("ordinal")? == Value::Int(i as i64)
             && is(f.get("column")?, &format!("c{i}"))
             && text(f.get("physical")?).is_some()
-            && f.get("decimal")?.is_none()
             && f.get("meaning")?.is_none()
             && VALUES_LOGICAL.iter().any(|(t, n)| logical.is_pair(t, n))
+            && f.get("decimal")?.is_none() != is(&nth(logical, 0)?, "Decimal")
             && points(p.get("owner")?, &record.address)
             && *p.get("ordinal")? == Value::Int(i as i64)
             && points(p.get("source")?, &f.address)
@@ -3118,6 +3151,10 @@ fn verify_values_record(
         }
         let derived = match laws.values_column_physical(
             text(&tag).unwrap_or_default(),
+            match f.get("decimal")?.tuple() {
+                Some([Value::Int(precision), Value::Int(scale)]) => Some((*precision, *scale)),
+                _ => None,
+            },
             is(&nullability, "nullable"),
             &cells,
             family,
@@ -3290,7 +3327,7 @@ fn verify_operation_record(refs: &Refs<'_>, record: &Record) -> R<()> {
         "between" => Some((&["between"], Some(3))),
         "conditional" => Some((&["if_else"], Some(3))),
         "membership" => Some((&["in", "not_in"], None)),
-        "cast" => Some((&["int_to_float", "int_to_text"], Some(1))),
+        "cast" => Some((&[], Some(1))),
         "exists" => Some((&["exists"], None)),
         "scalar" => Some((&["scalar"], Some(0))),
         "relation_membership" => Some((&["in", "not_in"], Some(1))),
@@ -3318,6 +3355,14 @@ fn verify_operation_record(refs: &Refs<'_>, record: &Record) -> R<()> {
                 "day",
                 "hour",
                 "minute",
+                "second",
+                "microsecond",
+                "quarter",
+                "weekday",
+                "day_of_year",
+                "iso_year",
+                "iso_week",
+                "months_between",
                 "round",
                 "date_trunc",
                 "concat",
@@ -3325,12 +3370,27 @@ fn verify_operation_record(refs: &Refs<'_>, record: &Record) -> R<()> {
                 "lpad",
                 "add_months",
                 "now",
+                "microseconds",
+                "milliseconds",
+                "seconds",
+                "minutes",
+                "hours",
+                "days",
+                "weeks",
+                "total_seconds",
+                "date_bin",
+                "local",
+                "instant",
             ],
             None,
         )),
         _ => None,
     };
-    let Some((_, arity)) = allowed.filter(|(tokens, _)| tokens.contains(&token)) else {
+    let known = |tokens: &[&str]| match role {
+        "cast" => Conversion::read(token).is_some(),
+        _ => tokens.contains(&token),
+    };
+    let Some((_, arity)) = allowed.filter(|(tokens, _)| known(tokens)) else {
         return fail("COMPILED_OPERATOR");
     };
     let operands = record.get("operands")?;
@@ -3356,15 +3416,12 @@ fn verify_operation_record(refs: &Refs<'_>, record: &Record) -> R<()> {
     let collect = (role, token) == COLLECT_OPERATOR;
     if collect || BLOCK_READ_OPERATORS.contains(&(role, token)) {
         // Exactly one expression block use names each block read.
-        let mut uses = 0;
-        for r in records.values() {
-            if r.address.kind == "expression_block_use"
-                && points(r.get("operation")?, &record.address)
-            {
-                uses += 1;
-            }
-        }
-        need(uses == 1, "EXPRESSION_BLOCK_USE_INVENTORY")?;
+        let uses = records.with(
+            "expression_block_use",
+            "operation",
+            &addressed(&record.address),
+        )?;
+        need(uses.len() == 1, "EXPRESSION_BLOCK_USE_INVENTORY")?;
     }
     // Only a Collect has a collection value; its container is never null (an empty child
     // relation is an empty collection, D71.06).
@@ -3433,7 +3490,6 @@ fn verify_description_closure(
         for composition_root in composition_roots {
             let mut composition_values = vec![composition_root];
             let mut composition_seen: HashSet<Value> = HashSet::new();
-            let mut reads_aggregate = false;
             while let Some(composition_value) = composition_values.pop() {
                 if composition_seen.contains(&composition_value) {
                     continue;
@@ -3442,11 +3498,9 @@ fn verify_description_closure(
                 let value_kind = kind_of(&composition_value)?;
                 if value_kind == "operation" {
                     let operation = at(records, &composition_value)?;
-                    let (role, token) = pair(operation.get("operator")?)?;
+                    let (role, _) = pair(operation.get("operator")?)?;
                     need(
-                        is(&role, "scalar_call")
-                            || (is(&role, "unary") && is_in(&token, &["+", "-"]))
-                            || (is(&role, "binary") && is_in(&token, &["+", "-", "*", "/", "%"])),
+                        is_in(&role, PREAGGREGATE_ROLES),
                         "AGGREGATE_COMPOSITION_EXPRESSION",
                     )?;
                     composition_values.extend(items(operation.get("operands")?)?.iter().cloned());
@@ -3466,17 +3520,12 @@ fn verify_description_closure(
                                     || contains(stage.get("values")?, source)?,
                                 "AGGREGATE_COMPOSITION_SCOPE",
                             )?;
-                            reads_aggregate |= contains(stage.get("values")?, source)?;
                             break;
                         }
                         read = port.get("source")?.clone();
                     }
                 }
             }
-            need(
-                is(stage.get("mode")?, "grouped") || reads_aggregate,
-                "GLOBAL_AGGREGATE_COMPOSITION_LEAF",
-            )?;
         }
     }
     for relation in records.values() {
@@ -3551,7 +3600,11 @@ fn verify_description_closure(
         "POLICY",
     )?;
     let providers = refs.all(policy.get("sources")?, &["provider"])?;
-    let provider_records: Vec<&Address> = records.keys().filter(|a| a.kind == "provider").collect();
+    let provider_records: Vec<&Address> = records
+        .keys()
+        .map(Arc::as_ref)
+        .filter(|a| a.kind == "provider")
+        .collect();
     need(
         providers.len() == provider_records.len()
             && providers
@@ -3570,6 +3623,7 @@ fn verify_description_closure(
         let selected = selected_relations(records, entry)?;
         let expected: Vec<Value> = records
             .keys()
+            .map(Arc::as_ref)
             .filter(|a| a.kind == "source")
             .map(addressed)
             .filter(|a| selected.contains(a))
@@ -3583,6 +3637,7 @@ fn verify_description_closure(
     // scheduling; caller-provided traversal order is not proof.
     let mut incoming: IndexMap<Address, Vec<Address>> = records
         .keys()
+        .map(Arc::as_ref)
         .filter(|a| RELATIONS.contains(&a.kind.as_str()))
         .map(|a| (a.clone(), Vec::new()))
         .collect();
@@ -3786,10 +3841,13 @@ fn verify_description_closure(
     // LIMIT wrapper of the let, holding no reference: it names the derived table every reference
     // lies inside, never in scope there. Its t<n> counts ORDER BY and LIMIT clauses where that of
     // another unit counts blocks, so it repeats the alias of a unit inside it after a relation
-    // with such clauses, and in a `scalar` or `in` read that of a JOIN reader. Any other unit is
-    // another scope, where an alias may repeat, and a retained unit is never rendered.
+    // with such clauses, and in a `scalar` or `in` read that of a JOIN reader. The units inside
+    // it never name it, so it may repeat one of theirs also where it reads a captured row. Any
+    // other unit is another scope, where an alias may repeat, and a retained unit is never
+    // rendered.
     let executed_in_order: Vec<&Address> = records
         .keys()
+        .map(Arc::as_ref)
         .filter(|a| execution.contains(&addressed(a)))
         .collect();
     for address in &executed_in_order {
@@ -3833,10 +3891,8 @@ fn verify_description_closure(
             Value::Tuple(names) => names.iter().cloned().collect(),
             other => HashSet::from([other.clone()]),
         };
-        for r in records.values() {
-            if r.address.kind == "expression_block_use" && r.get("consumer")? == consumer {
-                visible.insert(Value::Str(format!("e{}", r.address.position)));
-            }
+        for r in records.with("expression_block_use", "consumer", consumer)? {
+            visible.insert(Value::Str(format!("e{}", r.address.position)));
         }
         let mut chain: Vec<&Address> = Vec::new();
         let mut current = at(records, read)?.get("producer")?.address().cloned();
@@ -3851,14 +3907,12 @@ fn verify_description_closure(
         for unit in &chain {
             names.push(nth(records[*unit].get("layout")?, 2)?);
         }
-        let wrapper = !chain.is_empty()
-            && chain[0].kind == "result"
+        let ordered = chain.first().is_some_and(|unit| unit.kind == "result");
+        let wrapper = ordered
+            && kind_of(read)? == "expression_block_use"
             && unit_captured_reads(records, &addressed(chain[0]))?.is_empty();
-        let inner = if wrapper { &names[1..] } else { &names[..] };
-        let checked = match kind_of(read)? {
-            "expression_block_use" => inner,
-            _ => &names[..],
-        };
+        let inner = &names[usize::from(ordered)..];
+        let checked = if wrapper { inner } else { &names[..] };
         need(
             names.iter().all(|n| text(n).is_some())
                 && inner.iter().collect::<HashSet<_>>().len() == inner.len()
@@ -4119,6 +4173,7 @@ pub fn _verify_any_records(records: &Records) -> R<()> {
     }
     let filters: Vec<&Record> = records
         .values()
+        .map(Arc::as_ref)
         .filter(|r| r.address.kind == "any_filter")
         .collect();
     let mut counts: HashMap<Value, i64> = HashMap::new();
@@ -4257,6 +4312,7 @@ pub fn _verify_any_scopes(records: &Records) -> R<AnyScopes> {
     need(ok, "ANY_READ_INVENTORY")?;
     let values: Vec<&Record> = records
         .values()
+        .map(Arc::as_ref)
         .filter(|r| r.address.kind == "any_value")
         .collect();
     let mut described: IndexMap<Value, &Record> = IndexMap::new();
@@ -4292,27 +4348,19 @@ pub fn _verify_any_scopes(records: &Records) -> R<AnyScopes> {
                 _ => return raise("TypeError"),
             }
         } else {
-            let mut n = 0;
-            for r in records.values() {
-                if r.address.kind == "join" && r.get("owner")? == owner {
-                    n += 1;
-                }
-            }
-            n
+            records.with("join", "owner", owner)?.len() as i64
         };
         let mut skipped = 0;
-        for r in records.values() {
-            if r.address.kind == "any_filter" {
-                let join = at(records, r.get("join")?)?;
-                if join.get("owner")? == owner {
-                    let below = match join.get("ordinal")? {
-                        Value::Int(i) => *i < prefix,
-                        Value::Bool(b) => i64::from(*b) < prefix,
-                        _ => return raise("TypeError"),
-                    };
-                    if below {
-                        skipped += 1;
-                    }
+        for r in records.of("any_filter") {
+            let join = at(records, r.get("join")?)?;
+            if join.get("owner")? == owner {
+                let below = match join.get("ordinal")? {
+                    Value::Int(i) => *i < prefix,
+                    Value::Bool(b) => i64::from(*b) < prefix,
+                    _ => return raise("TypeError"),
+                };
+                if below {
+                    skipped += 1;
                 }
             }
         }
@@ -4352,13 +4400,13 @@ pub fn _verify_any_scopes(records: &Records) -> R<AnyScopes> {
                     );
                 }
                 if parents.is_empty() && joined {
-                    for r in records.values() {
-                        if r.address.kind == "any_filter"
-                            && points(r.get("join")?, &consumer.address)
-                        {
-                            parents.push(r);
-                        }
-                    }
+                    let join = addressed(&consumer.address);
+                    parents.extend(
+                        records
+                            .with("any_filter", "join", &join)?
+                            .into_iter()
+                            .map(Arc::as_ref),
+                    );
                 }
                 need(
                     parents.len() == 1 && parents[0].get("location")? == context,
@@ -4366,17 +4414,18 @@ pub fn _verify_any_scopes(records: &Records) -> R<AnyScopes> {
                 )?;
             }
         } else {
-            let stage = match text(role).unwrap_or_default() {
-                "where" => Some("where"),
-                "select" => Some("projection"),
-                "let" => Some("let"),
-                _ => None,
+            // The argument of a selected aggregate is computed before the rows are grouped.
+            let stages: &[&str] = match text(role).unwrap_or_default() {
+                "where" => &["where"],
+                "select" => &["projection", "let"],
+                "let" => &["let"],
+                _ => &[],
             };
             let ok = (joined && is(role, "on"))
                 || (consumer.address.kind == "row"
-                    && match stage {
-                        Some(stage) => is(consumer.get("stage")?, stage),
-                        None => consumer.get("stage")?.is_none(),
+                    && match stages {
+                        [] => consumer.get("stage")?.is_none(),
+                        _ => is_in(consumer.get("stage")?, stages),
                     });
             need(ok, "ANY_VALUE_CONTEXT")?;
         }
@@ -4389,15 +4438,18 @@ pub fn _verify_any_scopes(records: &Records) -> R<AnyScopes> {
 pub fn _verify_predicate_records(records: &Records, scopes: &AnyScopes) -> R<()> {
     let calls: Vec<&Record> = records
         .values()
+        .map(Arc::as_ref)
         .filter(|r| r.address.kind == "predicate_call")
         .collect();
     let arguments: Vec<&Address> = records
         .keys()
+        .map(Arc::as_ref)
         .filter(|a| a.kind == "predicate_argument")
         .collect();
     let mut seen_arguments: Vec<Value> = Vec::new();
     let mut identities: HashSet<(Address, Value, Value, Value)> = HashSet::new();
     let mut templates: HashMap<Value, Vec<(Value, Value)>> = HashMap::new();
+    let mut aggregate_roots = HashMap::new();
     let identity = |value: &Value| need(_source_identity(value), "PREDICATE_IDENTITY");
     let subtree = |root: &Value| -> R<IndexSet<Value>> {
         let mut found = IndexSet::new();
@@ -4421,11 +4473,15 @@ pub fn _verify_predicate_records(records: &Records, scopes: &AnyScopes) -> R<()>
         let owner = at(records, call.get("owner")?)?;
         let role = call.get("role")?;
         need(
-            ["row", "join"].contains(&owner.address.kind.as_str()),
+            ["row", "join", "aggregate"].contains(&owner.address.kind.as_str()),
             "PREDICATE_OWNER",
         )?;
         need(
-            is_in(role, &["on", "where", "select", "let"]),
+            if owner.address.kind == "aggregate" {
+                is(role, "aggregate_argument")
+            } else {
+                is_in(role, &["on", "where", "select", "let"])
+            },
             "PREDICATE_ROLE",
         )?;
         need(
@@ -4443,7 +4499,29 @@ pub fn _verify_predicate_records(records: &Records, scopes: &AnyScopes) -> R<()>
         identity(call.get("template")?)?;
         identity(call.get("location")?)?;
         let root = call.get("root")?;
-        if is(role, "on") {
+        if is(role, "aggregate_argument") {
+            // Sites count each value's arguments and then its ordering expressions.
+            // A sibling aggregate can read the same row but cannot own this call.
+            let roots = match aggregate_roots.entry(&owner.address) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let mut roots = Vec::new();
+                    for address in items(owner.get("values")?)?.iter() {
+                        let value = at(records, address)?;
+                        roots.extend(items(value.get("arguments")?)?.iter().cloned());
+                        for order in items(value.get("order_by")?)?.iter() {
+                            roots.push(at(records, order)?.get("value")?.clone());
+                        }
+                    }
+                    entry.insert(roots)
+                }
+            };
+            let site = int(call.get("site")?).and_then(|i| usize::try_from(i).ok());
+            need(
+                site.and_then(|i| roots.get(i)) == Some(root),
+                "PREDICATE_ROOT",
+            )?;
+        } else if is(role, "on") {
             need(
                 owner.address.kind == "join" && root == owner.get("predicate")?,
                 "PREDICATE_ROOT",
@@ -4462,22 +4540,18 @@ pub fn _verify_predicate_records(records: &Records, scopes: &AnyScopes) -> R<()>
         let expression = call.get("expression")?;
         need(subtree(root)?.contains(expression), "PREDICATE_EXPANSION")?;
         let mut uses: Vec<Address> = Vec::new();
-        for r in records.values() {
-            if r.address.kind == "use" && points(r.get("consumer")?, &owner.address) {
-                uses.push(r.address.clone());
-            }
+        let here = addressed(&owner.address);
+        for r in records.with("use", "consumer", &here)? {
+            uses.push(r.address.clone());
         }
         let paths = expression.address().and_then(|a| scopes.get(a));
-        for r in records.values() {
-            if r.address.kind == "expression_block_use"
-                && points(r.get("consumer")?, &owner.address)
-                && paths.is_some_and(|ps| {
-                    !ps.is_empty()
-                        && ps.iter().all(|(consumer, active)| {
-                            *consumer == owner.address && active.contains(&r.address)
-                        })
-                })
-            {
+        for r in records.with("expression_block_use", "consumer", &here)? {
+            if paths.is_some_and(|ps| {
+                !ps.is_empty()
+                    && ps.iter().all(|(consumer, active)| {
+                        *consumer == owner.address && active.contains(&r.address)
+                    })
+            }) {
                 uses.push(r.address.clone());
             }
         }
@@ -4607,10 +4681,12 @@ pub fn _verify_compiled_contract(
     let active = selected_relations(records, entry)?;
     let active_in_order: Vec<&Address> = records
         .keys()
+        .map(Arc::as_ref)
         .filter(|a| active.contains(&addressed(a)))
         .collect();
     let sources: Vec<&Record> = records
         .values()
+        .map(Arc::as_ref)
         .filter(|r| r.address.kind == "source" && active.contains(&addressed(&r.address)))
         .collect();
     let Json::Array(described_sources) = member(document, "sources")? else {
@@ -4700,6 +4776,7 @@ pub fn _verify_compiled_contract(
     }
     let described_premises: Vec<&Record> = records
         .values()
+        .map(Arc::as_ref)
         .filter(|r| r.address.kind == "premise")
         .collect();
     need(
@@ -4919,7 +4996,7 @@ fn _verify_table_function_record(
             && _series_rows(values[0], values[1], values[2]) <= i128::from(SERIES_MAX_ROWS),
         "TABLE_FUNCTION_ROWS",
     )?;
-    let derived = laws.values_column_physical("Int", false, &[], family)?;
+    let derived = laws.values_column_physical("Int", None, false, &[], family)?;
     let layout = get("layout")?;
     let ok = fields.len() == 1
         && outputs.len() == 1
@@ -4959,9 +5036,7 @@ pub fn verify_retained_export(
     use pietto_project_base::_project::project_compiled_schema::{
         declaration_values, selected_relations,
     };
-    let records: Records = (description.records())
-        .map(|r| (r.address.clone(), r.clone()))
-        .collect();
+    let records = description.by_address();
     for record in selected.records() {
         let Some(actual) = records.get(&record.address) else {
             return fail("COMPILED_RETAINED_SELECTED_INVENTORY");
@@ -4972,7 +5047,7 @@ pub fn verify_retained_export(
                 "RETAINED_SELECTED_ENTRY",
             )?;
         } else {
-            need(actual == record, "RETAINED_SELECTED_INPUT")?;
+            need(**actual == *record, "RETAINED_SELECTED_INPUT")?;
         }
     }
     let entry = at(&records, &Value::Address(description.query.clone()))?;
@@ -5008,9 +5083,7 @@ pub fn verify_retained_export(
     let distinct: HashSet<&Value> = identities.values().collect();
     need(distinct.len() == identities.len(), "RETAINED_REQUEST_MERGE")?;
     let active = selected_relations(&records, entry)?;
-    let original_records: Records = (selected.records())
-        .map(|r| (r.address.clone(), r.clone()))
-        .collect();
+    let original_records = selected.by_address();
     let original_entry = at(&original_records, &Value::Address(selected.query.clone()))?;
     need(
         active == selected_relations(&original_records, original_entry)?,

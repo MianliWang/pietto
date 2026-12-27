@@ -305,4 +305,19 @@ impl Batch {
     pub fn row(&self, j: usize) -> Result<Vec<Value>, &'static str> {
         self.columns.iter().map(|c| c.as_py(j)).collect()
     }
+
+    /// [`Self::row`], with the stored count of days or microseconds for a date or a timestamp
+    /// outside Python's range.
+    ///
+    /// # Errors
+    /// As [`Self::row`]'s, but for such a value.
+    pub fn stored_row(&self, j: usize) -> Result<Vec<Value>, &'static str> {
+        (self.columns.iter())
+            .map(|column| match (column.as_py(j), &column.data) {
+                (Err("OverflowError"), Data::I32(v)) => Ok(Value::Int(i64::from(v[j]).into())),
+                (Err("OverflowError"), Data::I64(v)) => Ok(Value::Int(v[j].into())),
+                (value, _) => value,
+            })
+            .collect()
+    }
 }

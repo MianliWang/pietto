@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import pytest
 
+from _pietto_semantic_messages import aggregate_argument
 from _pietto_semantic_public import Checked, checked, output_types
 
 
@@ -35,6 +36,15 @@ SOURCE_PREFIX = (
         ("known_values = count(+amount)", "Int", "non_null"),
         ("known_values = count(amount % tax)", "Int", "unknown"),
         ("known_values = count(score * weight)", "Float", "unknown"),
+        ("known_values = count(Float(amount))", "Float", "non_null"),
+        ("known_values = count(-Float(amount + tax) * weight)", "Float", "unknown"),
+        ("known_values = count(Float(len(status)))", "Float", "non_null"),
+        ('known_values = count(Decimal("0.5", 3, 2) * amount)', "Decimal", "unknown"),
+        (
+            "known_values = count(Float(amount) if active else weight)",
+            "Float",
+            "unknown",
+        ),
         ("known_values = count(lower(status))", "Text", "non_null"),
         ("known_values = count(trim(status))", "Text", "non_null"),
         ("known_values = count(len(status))", "Int", "non_null"),
@@ -127,6 +137,8 @@ def test_qualified_field_leaves_count_as_resolved_direct_input_leaves() -> None:
         'known_values = count("x")',
         "known_values = count(True)",
         "known_values = count(1 + 2)",
+        "known_values = count(Float(1))",
+        "known_values = count(Text(amount))",
         "known_values = count(amount > 1)",
         "known_values = count(1 <= amount <= 10)",
         "known_values = count(amount is None)",
@@ -148,8 +160,7 @@ def test_literal_only_and_leaf_policy_risks_remain_deferred(
     assert _errors(result) == [
         (
             "PIE-S2315",
-            "Aggregate function count requires a direct field argument; "
-            "expression arguments are not supported yet",
+            aggregate_argument("count"),
         )
     ]
 
@@ -195,10 +206,10 @@ def test_direct_any_and_enum_count_field_rejections_remain_unchanged() -> None:
             ("PIE-S2311", "Nested aggregate count() is not supported"),
         ),
         (
-            "known_values = count(amount) if True else 1",
+            "known_values = count(amount) if any(o.amount > 0 for o in orders) else 1",
             (
                 "PIE-S2310",
-                "Aggregate composition requires scalar calls or arithmetic over direct aggregates, group keys and literals; invalid composition around count(); select the count() under a name in one query, then compute with that name in another that reads it with `from`",
+                "An output that computes over count() cannot hold `any(...)` over a relation; select the count() under a name in one query, then compute with that name in another that reads it with `from`",
             ),
         ),
     ],
@@ -217,7 +228,7 @@ def test_nested_aggregate_and_composition_diagnostics_are_preserved(
     assert _errors(result) == [expected]
 
 
-def test_count_expression_inside_satisfying_remains_invalid_context() -> None:
+def test_having_takes_a_count_of_an_expression() -> None:
     result = checked(
         SOURCE_PREFIX + "table grouped_order_counts:\n"
         "    from orders\n"
@@ -230,13 +241,7 @@ def test_count_expression_inside_satisfying_remains_invalid_context() -> None:
         "        count(amount + tax) > 0\n"
     )
 
-    assert _errors(result) == [
-        (
-            "PIE-S2308",
-            "Aggregate count() is not allowed in having clause; "
-            "use it only as a direct aliased select projection; `having` reads it by the name its select item gives it in a query with `group by`, such as `having total > 0` after `total = count(x)`",
-        )
-    ]
+    assert _errors(result) == []
 
 
 def _relation(result: Checked) -> dict[str, tuple[str | None, str]]:

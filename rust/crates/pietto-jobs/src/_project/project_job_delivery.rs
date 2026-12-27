@@ -16,8 +16,8 @@ use std::collections::{BTreeSet, HashMap};
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
-    Date32Type, Decimal128Type, Decimal256Type, Float64Type, Int8Type, Int16Type, Int32Type,
-    Int64Type, TimestampMicrosecondType,
+    Date32Type, Decimal128Type, Decimal256Type, DurationMicrosecondType, Float64Type, Int8Type,
+    Int16Type, Int32Type, Int64Type, TimestampMicrosecondType,
 };
 use arrow_array::{Array, RecordBatch};
 use arrow_schema::{DataType, Field, SchemaRef, TimeUnit};
@@ -53,7 +53,7 @@ use crate::_project::project_job_replay::{
     result_int, result_str, text,
 };
 use crate::_project::project_job_sink::{
-    LAYOUT, Sink, SinkEffect, SinkReply, check_effect, effect_digest,
+    LAYOUT, SINK_BUSY, Sink, SinkEffect, SinkReply, check_effect, effect_digest,
 };
 use crate::_project::project_job_store::{
     _FENCE, _FENCE_CONTROL, _advance, _fence, _identity_request, _json, _operate, OperationResult,
@@ -259,7 +259,8 @@ pub fn _payloads(
 /// `column.to_pylist()` of one managed column, each value as the `atom` carrier it is, or None
 /// for a value `atom` refuses (a nested field's list).
 // shortcut: only the managed Arrow types (`_arrow_type`'s int16/32/64, string, large_string,
-// decimal128/256, date32, timestamp[us], uuid, binary(16), bool, float64) convert (any other
+// decimal128/256, date32, timestamp[us], timestamp[us, tz=UTC], duration[us], uuid, binary, binary(16),
+// bool, float64) convert (any other
 // non-null value is refused), and a date past Python's years 1..=9999 is refused where PyArrow
 // raises; a checked batch has neither.
 pub(crate) fn _pylist(field: &Field, column: &dyn Array) -> Vec<Option<Coordinate>> {
@@ -287,6 +288,7 @@ pub(crate) fn _pylist(field: &Field, column: &dyn Array) -> Vec<Option<Coordinat
                 DataType::Float64 => {
                     Coordinate::Float(column.as_primitive::<Float64Type>().value(i))
                 }
+                DataType::Binary => Coordinate::Bytes(column.as_binary::<i32>().value(i).to_vec()),
                 DataType::Utf8 => Coordinate::Str(PyStr::from(column.as_string::<i32>().value(i))),
                 DataType::LargeUtf8 => {
                     Coordinate::Str(PyStr::from(column.as_string::<i64>().value(i)))
@@ -294,20 +296,26 @@ pub(crate) fn _pylist(field: &Field, column: &dyn Array) -> Vec<Option<Coordinat
                 DataType::Date32 => Coordinate::Date(epoch_date(i64::from(
                     column.as_primitive::<Date32Type>().value(i),
                 ))?),
-                DataType::Timestamp(TimeUnit::Microsecond, None) => {
+                DataType::Duration(TimeUnit::Microsecond) => {
+                    Coordinate::Duration(column.as_primitive::<DurationMicrosecondType>().value(i))
+                }
+                DataType::Timestamp(TimeUnit::Microsecond, zone)
+                    if matches!(zone.as_deref(), None | Some("UTC")) =>
+                {
                     let micros = column.as_primitive::<TimestampMicrosecondType>().value(i);
                     let (days, rest) = (micros.div_euclid(DAY), micros.rem_euclid(DAY));
                     let seconds = rest / 1_000_000;
-                    Coordinate::Datetime {
-                        value: Datetime {
-                            date: epoch_date(days)?,
-                            hour: (seconds / 3600) as u32,
-                            minute: (seconds / 60 % 60) as u32,
-                            second: (seconds % 60) as u32,
-                            microsecond: (rest % 1_000_000) as u32,
-                            utcoffset: None,
-                        },
-                        fold: 0,
+                    let value = Datetime {
+                        date: epoch_date(days)?,
+                        hour: (seconds / 3600) as u32,
+                        minute: (seconds / 60 % 60) as u32,
+                        second: (seconds % 60) as u32,
+                        microsecond: (rest % 1_000_000) as u32,
+                        utcoffset: None,
+                    };
+                    match zone {
+                        None => Coordinate::Datetime { value, fold: 0 },
+                        Some(_) => Coordinate::Instant(value),
                     }
                 }
                 // PyArrow's Decimal is the unscaled integer's digits at exponent `-scale`.
@@ -1105,6 +1113,28 @@ impl Issued {
     /// py: line 703
     pub fn outcome(&self, position: i64) -> Option<(String, Detail)> {
         self._outcomes.borrow().get(&position).cloned()
+    }
+    /// Whether a position without a durable local observation is confirmed here.
+    pub fn confirmable(&self) -> bool {
+        let done = self._done.borrow();
+        (self._outcomes.borrow().iter())
+            .any(|(p, (status, _))| CONFIRMED.contains(&status.as_str()) && !done.contains(p))
+    }
+    /// Why the first position that is not confirmed is not: the refusal of the sink or of the
+    /// store, or what the sink's reply says of it.
+    pub fn refusal(&self) -> Option<JobError> {
+        (self._outcomes.borrow().values()).find_map(|(status, detail)| match detail {
+            _ if CONFIRMED.contains(&status.as_str()) => None,
+            Detail::Text(text) => Some(JobError::store(text)),
+            Detail::Reply(reply) => Some(JobError::store(&format!("SINK_{}", reply.status))),
+        })
+    }
+    /// Keep a position's outcome. False when no later one is to be tried now: a busy sink made
+    /// this one wait for `busy_seconds`, and would make each of them.
+    fn _record(&self, position: i64, outcome: (String, Detail)) -> bool {
+        let busy = matches!(&outcome.1, Detail::Text(text) if text == SINK_BUSY);
+        self._outcomes.borrow_mut().insert(position, outcome);
+        !busy
     }
     fn statuses(&self) -> IndexMap<i64, String> {
         (self._outcomes.borrow().iter())
@@ -1973,7 +2003,7 @@ impl StreamSession {
     /// py: line 1366
     /// One action per unconfirmed occurrence, outside any job-store transaction and after a
     /// live recheck each: an original submission, or for an occurrence issued before with an
-    /// unknown outcome, reconciliation.
+    /// unknown outcome, reconciliation. A busy sink ends the call at the occurrence it refused.
     pub fn send(&self, issued: &Issued) -> JobResult<IndexMap<i64, String>> {
         self._use()?;
         self._own(issued)?;
@@ -1994,13 +2024,15 @@ impl StreamSession {
             } else {
                 self._submit(issued, effect)?
             };
-            issued._outcomes.borrow_mut().insert(position, outcome);
+            if !issued._record(position, outcome) {
+                break;
+            }
         }
         Ok(issued.statuses())
     }
     /// py: line 1387
     /// For each occurrence whose outcome is unknown here: one query and at most one
-    /// same-identity resubmission. Still unknown stays unresolved.
+    /// same-identity resubmission. Still unknown stays unresolved; a busy sink ends the call.
     pub fn reconcile(&self, issued: &Issued) -> JobResult<IndexMap<i64, String>> {
         self._use()?;
         self._own(issued)?;
@@ -2022,7 +2054,9 @@ impl StreamSession {
                 break;
             }
             let outcome = self._reconcile(issued, effect)?;
-            issued._outcomes.borrow_mut().insert(position, outcome);
+            if !issued._record(position, outcome) {
+                break;
+            }
         }
         Ok(issued.statuses())
     }
@@ -2508,7 +2542,8 @@ pub fn relay(
             return Err(JobError::store("STREAM_READ_REQUIRED"));
         }
         if let IssuedOrWaiting::Issued(item) = session.next(rows, &new_operation())? {
-            if (session.send(&item)?.values()).any(|s| CONFIRMED.contains(&s.as_str())) {
+            session.send(&item)?;
+            if item.confirmable() {
                 session.confirm(&item, &new_operation())?;
             }
             return Ok(if item.resolved() {
@@ -2553,7 +2588,10 @@ pub fn relay(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_array::{Decimal256Array, Int32Array, LargeStringArray};
+    use arrow_array::{
+        Decimal256Array, DurationMicrosecondArray, Int32Array, LargeStringArray,
+        TimestampMicrosecondArray,
+    };
     use arrow_buffer::i256;
 
     /// An R2 source's int4 column (int32), a large_string and a decimal256 convert as
@@ -2584,5 +2622,35 @@ mod tests {
             ),
             [Some(Coordinate::Decimal(DecimalValue::Finite(expected)))]
         );
+        // Both types in microseconds; the times of an Instant are in UTC.
+        let times = [Some(-1), Some(1_706_659_200_000_000), None];
+        let wires = |kind: DataType, column: &dyn Array| -> Vec<String> {
+            (_pylist(&Field::new("m", kind, true), column).iter())
+                .map(|value| coordinate_wire(value.as_ref().expect("a value")))
+                .map(|wire| utf8(&_json(&wire).expect("JSON")).expect("UTF-8"))
+                .collect()
+        };
+        let instants = TimestampMicrosecondArray::from(times.to_vec()).with_timezone("UTC");
+        assert_eq!(
+            wires(instants.data_type().clone(), &instants),
+            [
+                r#"["datetime_utc","1969-12-31T23:59:59.999999+00:00"]"#,
+                r#"["datetime_utc","2024-01-31T00:00:00+00:00"]"#,
+                r#"["NoneType",null]"#,
+            ]
+        );
+        let durations = DurationMicrosecondArray::from(times.to_vec());
+        assert_eq!(
+            wires(durations.data_type().clone(), &durations),
+            [
+                r#"["timedelta",-1]"#,
+                r#"["timedelta",1706659200000000]"#,
+                r#"["NoneType",null]"#,
+            ]
+        );
+        // The offset of another zone would be lost.
+        let paris = TimestampMicrosecondArray::from(times.to_vec()).with_timezone("Europe/Paris");
+        let field = Field::new("m", paris.data_type().clone(), true);
+        assert_eq!(_pylist(&field, &paris)[0], None);
     }
 }

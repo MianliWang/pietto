@@ -9,11 +9,13 @@ from pathlib import Path
 HEAD = """shape Row:
     id: Int
     other: Int | None
+    id_key = unique(id)
 shape Order:
     id: Int
     customer_id: Int
     total: Int
     created_at: Int
+    id_key = unique(id)
 source rows: Row = {target}.table("rows")
 source orders: Order = {target}.table("orders")
 """
@@ -304,7 +306,7 @@ UNNEST_SHAPES = {
     ),
     "unnest_left_on_match": _expanded(*_STD, "left join o on o.total > 10", *_OUT),
     "unnest_ordered": _expanded(
-        *_STD, "cross join o", *_OUT, "order by total desc", "limit 3"
+        *_STD, "cross join o", *_OUT, "order by total desc, parent.id", "limit 3"
     ),
     # The Unnest let reads a FROM alias, at line 25.
     "unnest_alias": _expanded(

@@ -18,6 +18,7 @@ from _pietto_sql_emission_document import (
     _identifier_token,
     _keys,
     _location,
+    _measures,
     _ordinal,
     _pairs,
     _public_premises,
@@ -247,8 +248,11 @@ def _validated_public(data: bytes) -> dict[str, Any]:
                 "requirements",
                 "diagnostics",
                 *(("parameters", "binding_obligations") if parameterized else ()),
+                *(key for key in ("measures", "grouping_sets") if key in document),
             ),
         )
+        if "measures" in document:
+            _measures(document["measures"])
         _need(
             type(document["fixed_values"]) is list
             and type(document["parameter_uses"]) is list

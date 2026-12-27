@@ -17,6 +17,8 @@
 pub struct Raised {
     pub class: &'static str,
     pub message: String,
+    /// The label of the result column whose value was refused.
+    pub column: Option<String>,
 }
 
 impl Raised {
@@ -24,6 +26,7 @@ impl Raised {
         Self {
             class,
             message: message.to_owned(),
+            column: None,
         }
     }
 
@@ -61,6 +64,7 @@ impl From<pyvalue::PyError> for Raised {
         Self {
             class: error.kind.name(),
             message: error.message,
+            column: None,
         }
     }
 }
@@ -93,6 +97,7 @@ pub fn owner_definition(
         D::UnnestRelationDef(node) => node.raw(),
         D::RelationshipTemplate(node) => node.raw(),
         D::ConstantDef(node) => node.raw(),
+        D::ModelDef(node) => node.raw(),
     }
 }
 
@@ -374,6 +379,77 @@ pub fn _closure(
         .filter(|e| reached.contains(&_owner_key(&e.owner())))
         .cloned()
         .collect())
+}
+
+/// Where each table or query among `owners` stands.
+#[must_use]
+pub fn relation_spans(
+    ast: &pietto_ast::ast_nodes::Ast,
+    owners: impl IntoIterator<
+        Item = std::sync::Arc<
+            pietto_project_core::_project::module_catalog::ProjectDeclarationOccurrence,
+        >,
+    >,
+) -> std::collections::HashSet<pietto_ast::ast_nodes::Span> {
+    (owners.into_iter().filter(|owner| !owner.block_local()))
+        .map(|owner| pietto_semantic::py::span(ast, owner.authored()).clone())
+        .collect()
+}
+
+/// The [`relation_spans`] that the plan of a statement of `selected` holds, before it is built.
+#[must_use]
+pub fn planned_relations(
+    ast: &pietto_ast::ast_nodes::Ast,
+    bundle: &std::sync::Arc<pietto_qbir::_project::project_query_block_ir_verification::ProjectIRQueryBlockAnalysisBundle>,
+    selected: &std::sync::Arc<
+        pietto_project_core::_project::module_catalog::ProjectDeclarationOccurrence,
+    >,
+) -> Option<std::collections::HashSet<pietto_ast::ast_nodes::Span>> {
+    let entries = _closure(bundle, selected).ok()?;
+    Some(relation_spans(
+        ast,
+        entries.iter().map(|entry| entry.owner()),
+    ))
+}
+
+/// `diagnostics` of the project of `bundle` as the document of one statement lists them: without
+/// the warnings inside a table or query whose SQL the statement does not hold, or inside the text
+/// of another data rule. `read` says where the relations of its plan stand, and its own rule.
+#[must_use]
+pub fn statement_diagnostics(
+    ast: &pietto_ast::ast_nodes::Ast,
+    bundle: &std::sync::Arc<pietto_qbir::_project::project_query_block_ir_verification::ProjectIRQueryBlockAnalysisBundle>,
+    read: &std::collections::HashSet<pietto_ast::ast_nodes::Span>,
+    diagnostics: &[std::sync::Arc<pietto_diag::errors::Diagnostic>],
+) -> Vec<std::sync::Arc<pietto_diag::errors::Diagnostic>> {
+    use pietto_diag::errors::Severity;
+    use std::collections::{BTreeMap, HashMap};
+    if (diagnostics.iter()).all(|item| item.severity == Severity::Error) {
+        return diagnostics.to_vec();
+    }
+    // Where each other table, query or rule of a module starts, with its end.
+    let mut others: HashMap<_, BTreeMap<(i64, i64), (i64, i64)>> = HashMap::new();
+    let root = bundle.root();
+    let relations = relation_spans(ast, root.owners.iter().cloned());
+    let rules = (root.completed.semantic_result.modules.iter())
+        .filter_map(|module| module.parsed_input.as_ref())
+        .flat_map(|parsed| &parsed.rule_texts);
+    for span in (relations.iter().chain(rules)).filter(|span| !read.contains(*span)) {
+        others.entry(span.path.as_deref()).or_default().insert(
+            (span.line.into(), span.column.into()),
+            (span.end_line.into(), span.end_column.into()),
+        );
+    }
+    let inside = |item: &pietto_diag::errors::Diagnostic| {
+        let at = (item.location.line, item.location.column);
+        (others.get(&item.location.path.as_ref()))
+            .and_then(|others| others.range(..=at).next_back())
+            .is_some_and(|(_, end)| at < *end)
+    };
+    (diagnostics.iter())
+        .filter(|item| item.severity == Severity::Error || !inside(item))
+        .cloned()
+        .collect()
 }
 
 /// py: `_project/project_sql_plan.py:317`
@@ -665,7 +741,26 @@ pub fn _blockers(
             .or_default()
             .insert(captured.expression.raw());
     }
-    for entry in _closure(bundle, selected)? {
+    let closure = _closure(bundle, selected)?;
+    // The relations of the statement whose rows something else than a set operation reads.
+    let within: BTreeSet<_OwnerKey> = closure.iter().map(|e| _owner_key(&e.owner())).collect();
+    let mut read: BTreeSet<_OwnerKey> = (root.dependencies.iter())
+        .filter(|edge| {
+            !matches!(
+                edge.consumer.definition,
+                O::Definition(D::SetRelationDef(_))
+            )
+        })
+        .filter(|edge| within.contains(&_owner_key(&edge.consumer)))
+        .map(|edge| _owner_key(&edge.target))
+        .collect();
+    read.extend(
+        (root.expression_uses.iter())
+            .filter(|edge| within.contains(&_owner_key(&edge.r#use.consumer)))
+            .map(|edge| _owner_key(&edge.r#use.target)),
+    );
+    read.insert(_owner_key(selected));
+    for entry in closure {
         let owner = entry.owner();
         let definition = &owner.definition;
         let evidence = || Evidence::ProjectIRQueryBlockEntry(entry.clone());
@@ -883,6 +978,22 @@ pub fn _blockers(
                     }
                 }
                 if let Some(concrete) = &concrete {
+                    // Only a set operation gives an output that is only None a type.
+                    if read.contains(&_owner_key(&owner)) {
+                        let fields = entry_active_output(concrete).field_evidence();
+                        for (field, item) in fields.iter().zip(&select.select_items) {
+                            if field.is_untyped_none() {
+                                let site = Some(S::SelectItem(*item));
+                                push_blocker(
+                                    &mut result,
+                                    K::ExpressionEvidence,
+                                    &owner,
+                                    evidence(),
+                                    site,
+                                );
+                            }
+                        }
+                    }
                     let key = std::sync::Arc::as_ptr(&owner) as usize;
                     for (kind, site) in _row_blockers(
                         ast,
@@ -1843,7 +1954,7 @@ pub fn predicate_expression(
     use crate::_project::project_sql_plan_expressions::{
         ProjectSQLOrdinaryEvidence as O, ProjectSQLScalarEvidence as E, ProjectSQLSite,
     };
-    use crate::py::LetBindingOrWhereClauseOrSelectItem as Occurrence;
+    use crate::py::LetBindingOrWhereClauseOrSelectItemOrOrderItem as Occurrence;
     if let ProjectSQLSite::ProjectSQLMatchSite(site) = site {
         return Ok(site.evidence.environment.predicate_expression.clone());
     }
@@ -1856,6 +1967,7 @@ pub fn predicate_expression(
                     Occurrence::LetBinding(id) => id.raw(),
                     Occurrence::WhereClause(id) => id.raw(),
                     Occurrence::SelectItem(id) => id.raw(),
+                    Occurrence::OrderItem(id) => id.raw(),
                 },
                 _ => return Err(Raised::new("AttributeError", "occurrence")),
             };
@@ -2239,6 +2351,22 @@ pub fn _aggregate_blockers(
     if keys_differ {
         return Ok(vec![(K::ExpressionEvidence, clause.map(S::GroupByClause))]);
     }
+    // A None inside an output that nothing around it types (PIE-S2385).
+    let untyped: Vec<_> = (aggregate.outputs.iter())
+        .filter_map(aggregation::composition_fact)
+        .filter(|fact| {
+            !fact
+                .expression_value_types
+                .values()
+                .all(|value| known(value))
+        })
+        .map(|fact| fact.expression.raw())
+        .collect();
+    let untyped = (select.select_items.iter())
+        .find(|item| untyped.contains(&ast.get(**item).expression.raw()));
+    if let Some(item) = untyped {
+        return Ok(vec![(K::ExpressionEvidence, Some(S::SelectItem(*item)))]);
+    }
     for (source, references) in aggregate
         .aggregates
         .iter()
@@ -2259,7 +2387,7 @@ pub fn _aggregate_blockers(
         let ordered = !node.aggregate_order_by.is_empty();
         if node.arguments.len() > 1
             // The distinct tuples of several fields (`count_distinct_tuple`).
-            && !(name == Some("count_distinct") && !ordered)
+            && !(matches!(name, Some("count_distinct" | "grouping_id")) && !ordered)
             && (!matches!(name, Some("string_agg" | "quantile"))
                 || node.arguments.len() != 2
                 || ordered != (name == Some("string_agg")))
@@ -3651,6 +3779,8 @@ pub enum ProjectSQLCause {
     CaptureClause(pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::CaptureClause>),
     /// Not in Python's annotated union, but a QUALIFY site's origin stores its clause.
     QualifyClause(pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::QualifyClause>),
+    /// A computed ORDER BY key that the projection holds.
+    OrderItem(pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::OrderItem>),
 }
 impl From<crate::py::FromClauseOrJoinClauseOrSetOperand> for ProjectSQLCause {
     fn from(site: crate::py::FromClauseOrJoinClauseOrSetOperand) -> Self {
@@ -3719,6 +3849,7 @@ impl ProjectSQLCause {
             GroupByItem,
             CaptureClause,
             QualifyClause,
+            OrderItem,
         );
         Err(Raised::new(
             "TypeError",
@@ -3927,6 +4058,7 @@ impl std::hash::Hash for ProjectSQLBindings {
     }
 }
 /// py: `_project/project_sql_plan.py:1939`
+#[derive(Clone)]
 pub struct ProjectSQLPlan {
     pub literal_policy: crate::_project::project_sql_plan_literals::ProjectSQLLiteralPolicy,
     pub parameters: Vec<
@@ -5327,6 +5459,10 @@ pub fn _query_parameters(
         .enumerate()
         .map(|(ordinal, &parameter)| {
             let declared = ast.get(ast.get(parameter).r#type);
+            let decimal = pietto_project_core::_project::query_parameters::declared_decimal(
+                ast,
+                ast.get(parameter).r#type,
+            );
             Arc::new(
                 crate::_project::project_sql_plan_expressions::ProjectSQLQueryParameter {
                     owner: selected_owner.clone(),
@@ -5334,14 +5470,11 @@ pub fn _query_parameters(
                     declaration: parameter,
                     tag: declared.name.clone(),
                     value_type: pietto_semantic::semantic::expressions::query_parameter_value_type(
-                        ast,
                         &declared.name,
                         declared.nullability,
+                        decimal,
                     ),
-                    decimal: pietto_project_core::_project::query_parameters::declared_decimal(
-                        ast,
-                        ast.get(parameter).r#type,
-                    ),
+                    decimal,
                 },
             )
         })
@@ -6005,7 +6138,7 @@ mod builder {
                 }
                 nodes
             };
-            let elements = row::element_reads(ast, source_expression, &nested)?;
+            let elements = row::element_reads(ast, source_expression, &terminals, &nested)?;
             let mut node_refs: HashMap<NodeId, Ref> = HashMap::new();
             for node in &nodes {
                 let r#ref = self.refs.next(K::Expression);
@@ -7053,7 +7186,7 @@ mod builder {
     /// `site.occurrence.expression` of a row or QUALIFY site (a let's value, a WHERE predicate,
     /// a selected item's expression or the QUALIFY predicate).
     fn site_occurrence_expression(ast: &Ast, site: &row::ProjectSQLSite) -> Result<Expr, Raised> {
-        use crate::py::LetBindingOrWhereClauseOrSelectItem as O;
+        use crate::py::LetBindingOrWhereClauseOrSelectItemOrOrderItem as O;
         use row::ProjectSQLSite as S;
         let occurrence = match site {
             S::ProjectSQLExpressionSite(s) => &s.occurrence,
@@ -7065,6 +7198,7 @@ mod builder {
             O::LetBinding(id) => ast.get(*id).expression,
             O::WhereClause(id) => ast.get(*id).expression,
             O::SelectItem(id) => ast.get(*id).expression,
+            O::OrderItem(id) => ast.get(*id).expression,
         })
     }
 
@@ -7173,7 +7307,7 @@ mod builder {
             block: &Ref,
             role: row::ProjectSQLExpressionRole,
             index: i64,
-            occurrence: crate::py::LetBindingOrWhereClauseOrSelectItem,
+            occurrence: crate::py::LetBindingOrWhereClauseOrSelectItemOrOrderItem,
             evidence: RowEvidence,
         ) -> Result<row::ProjectSQLSite, Raised> {
             use crate::py::ProjectJoinedLetValueOrProjectConcreteJoinedNamespaceExpressionEtcf43155 as J;
@@ -7234,8 +7368,10 @@ mod builder {
         pub(super) fn definition_body(
             &mut self,
             definition: &Arc<ProjectSQLDefinition>,
+            orderings: &crate::_project::project_sql_plan_results::OrderIndex,
         ) -> Result<(), Raised> {
-            use crate::py::LetBindingOrWhereClauseOrSelectItem as O;
+            use crate::_project::project_sql_plan_results as results;
+            use crate::py::LetBindingOrWhereClauseOrSelectItemOrOrderItem as O;
             use crate::py::ProjectRowFieldOrValueType as Evidence;
             use crate::py::ProjectSQLRowAuthorityOrProjectSQLJoinedRowAuthority as A;
             use ProjectSQLPlanRefKind as K;
@@ -7661,24 +7797,25 @@ mod builder {
                         crate::_project::project_sql_plan_requirements::calls::hit(
                             "plan.aggregate_records",
                         );
-                        self.aggregate_stages.push(Arc::new(aggregation::ProjectSQLAggregation {
-                            r#ref: this_ref.clone(),
-                            block: block_ref.clone(),
-                            definition: definition.r#ref.clone(),
-                            authority: aggregate.clone(),
-                            mode: aggregate.mode,
-                            keys: local_keys,
-                            aggregates: local_aggregates,
-                            inputs: local_inputs.iter().map(|p| p.r#ref.clone()).collect(),
-                            results: aggregate_outgoing.iter().map(|p| p.r#ref.clone()).collect(),
-                            empty_input: if aggregate.mode
-                                == pietto_project_core::_project::project_joined_aggregation::ProjectJoinedAggregationMode::Global
-                            {
-                                aggregation::ProjectSQLAggregateEmptyInput::OneGlobalRow
-                            } else {
-                                aggregation::ProjectSQLAggregateEmptyInput::NoGroups
-                            },
-                        }));
+                        let (sets, empty_input) =
+                            aggregation::sets_and_empty_input(ast, authored.group_by_clause);
+                        self.aggregate_stages
+                            .push(Arc::new(aggregation::ProjectSQLAggregation {
+                                r#ref: this_ref.clone(),
+                                block: block_ref.clone(),
+                                definition: definition.r#ref.clone(),
+                                authority: aggregate.clone(),
+                                mode: aggregate.mode,
+                                keys: local_keys,
+                                aggregates: local_aggregates,
+                                inputs: local_inputs.iter().map(|p| p.r#ref.clone()).collect(),
+                                results: aggregate_outgoing
+                                    .iter()
+                                    .map(|p| p.r#ref.clone())
+                                    .collect(),
+                                empty_input,
+                                sets,
+                            }));
                         for source in &aggregate.risks {
                             #[cfg(test)]
                             crate::_project::project_sql_plan_requirements::calls::hit(
@@ -8084,6 +8221,35 @@ mod builder {
                                 )?;
                                 current_site = Some(site);
                             }
+                        }
+                        for (index, item, evidence) in
+                            results::projected_keys(ast, entry, orderings)?
+                        {
+                            let site = self.row_site(
+                                &authority,
+                                &owner,
+                                &block_ref,
+                                Role::Order,
+                                index as i64,
+                                O::OrderItem(item.item),
+                                match evidence {
+                                    results::KeyEvidence::Row(evidence, references) => {
+                                        RowEvidence::Row(evidence, references)
+                                    }
+                                    results::KeyEvidence::Joined(evidence) => RowEvidence::Joined(
+                                        crate::py::ProjectJoinedLetValueOrProjectConcreteJoinedNamespaceExpressionEtcf43155::ProjectConcreteJoinedNamespaceExpression(evidence.clone()),
+                                        joined_resolutions(&evidence.resolutions),
+                                    ),
+                                },
+                            )?;
+                            self.expression(
+                                &site,
+                                &Scope::Stage {
+                                    ports: &local_ports,
+                                    symbols: &local_symbols,
+                                    context: &stage_context,
+                                },
+                            )?;
                         }
                     }
                 }
@@ -8630,13 +8796,14 @@ mod builder {
 
     /// `site.occurrence` as an origin cause.
     fn site_cause(site: &row::ProjectSQLSite) -> ProjectSQLCause {
-        use crate::py::LetBindingOrWhereClauseOrSelectItem as O;
+        use crate::py::LetBindingOrWhereClauseOrSelectItemOrOrderItem as O;
         use crate::py::SelectItemOrSatisfyingClause as A;
         use row::ProjectSQLSite as S;
         let row_occurrence = |occurrence: &O| match occurrence {
             O::LetBinding(id) => ProjectSQLCause::LetBinding(*id),
             O::WhereClause(id) => ProjectSQLCause::WhereClause(*id),
             O::SelectItem(id) => ProjectSQLCause::SelectItem(*id),
+            O::OrderItem(id) => ProjectSQLCause::OrderItem(*id),
         };
         match site {
             S::ProjectSQLExpressionSite(s) => row_occurrence(&s.occurrence),
@@ -10316,8 +10483,9 @@ pub fn build_project_sql_plan(
         bindings.clone(),
         query_parameters,
     );
+    let orderings = crate::_project::project_sql_plan_results::order_index(completed)?;
     for definition in &bindings.definitions {
-        state.definition_body(definition)?;
+        state.definition_body(definition, &orderings)?;
     }
     state.obligations(analysis_bundle)?;
     state.origins()?;
@@ -10479,6 +10647,8 @@ pub struct CompiledLiteralSlot {
     >,
     pub site: std::sync::Arc<crate::_project::project_sql_plan::CompiledLiteralSite>,
     pub tag: crate::_project::project_sql_plan_literals::ProjectSQLLiteralTag,
+    /// As `ProjectSQLLiteralSlot::decimal`.
+    pub decimal: Option<(i64, i64)>,
 }
 impl PartialEq for CompiledLiteralSlot {
     /// Python identity (`eq=False` or a plain class).
@@ -10839,33 +11009,21 @@ pub fn compiled_collects(
             continue;
         }
         let address = Value::Address(record.address.clone());
-        let mut uses = Vec::new();
-        let mut ports = Vec::new();
-        for r in records.values() {
-            if r.address.kind == "expression_block_use" && *r.get("operation")? == address {
-                uses.push(r);
-            }
-            if r.address.kind == "port" && *r.get("source")? == address {
-                ports.push(Value::Address(r.address.clone()));
-            }
-        }
+        let uses = records.with("expression_block_use", "operation", &address)?;
+        let ports: Vec<_> = (records.with("port", "source", &address)?.iter())
+            .map(|r| Value::Address(r.address.clone()))
+            .collect();
         let ([r#use], [port]) = (uses.as_slice(), ports.as_slice()) else {
             return Err(CompiledError::new("COMPILED_PLAN_COLLECT").into());
         };
         let use_address = Value::Address(r#use.address.clone());
         let producer = r#use.get("producer")?;
-        let mut children = Vec::new();
-        let mut captures = Vec::new();
-        for r in records.values() {
-            if r.address.kind == "port" && r.get("owner")? == producer {
-                children.push(compiled_ref(refs, &Value::Address(r.address.clone()))?);
-            }
-        }
-        for r in records.values() {
-            if r.address.kind == "capture_use" && *r.get("read")? == use_address {
-                captures.push(compiled_ref(refs, &Value::Address(r.address.clone()))?);
-            }
-        }
+        let children = (records.with("port", "owner", producer)?.iter())
+            .map(|r| compiled_ref(refs, &Value::Address(r.address.clone())))
+            .collect::<Result<_, _>>()?;
+        let captures = (records.with("capture_use", "read", &use_address)?.iter())
+            .map(|r| compiled_ref(refs, &Value::Address(r.address.clone())))
+            .collect::<Result<_, _>>()?;
         result.push(std::sync::Arc::new(CompiledSQLCollect {
             r#ref: compiled_ref(refs, &address)?,
             block: compiled_ref(refs, r#use.get("consumer")?)?,
@@ -10932,6 +11090,8 @@ pub fn compiled_unnests(
 
 /// py: `_project/project_sql_plan.py:5718`
 pub struct CompiledSQLPlan {
+    /// It passed the complete check.
+    pub proven: pietto_project_base::_project::project_verification_scope::Proven,
     pub ir: std::sync::Arc<pietto_qbir::_project::project_query_block_ir::CompiledQueryBlockIR>,
     pub scope: crate::py::Object,
     pub references: indexmap::IndexMap<
@@ -11053,9 +11213,8 @@ pub fn build_compiled_sql_plan(
     let (completed, refs) = (&ir.completed, &ir.references);
     let records = &completed.root.records;
     let reference = |address: &Address| refs.get(address).cloned().ok_or_else(key_error);
-    let plain = crate::_project::project_sql_plan_verification::plain_records(records);
     let query = &completed.root.description.query;
-    let active = selected_relations(&plain, records.get(query).ok_or_else(key_error)?)?;
+    let active = selected_relations(records, records.get(query).ok_or_else(key_error)?)?;
     let is_active = |r: &CompiledIRReference| {
         active.contains(&Value::Address(Address::new(&r.kind, r.position)))
     };
@@ -11196,14 +11355,11 @@ pub fn build_compiled_sql_plan(
     let mut sites: Map<Address, Arc<CompiledLiteralSite>> = Map::new();
     for record in records.values().filter(|r| r.address.kind == "site") {
         let site = Value::Address(record.address.clone());
-        let mut literals_here = Vec::new();
-        for r in records.values() {
-            if matches!(r.address.kind.as_str(), "literal" | "null_literal")
-                && *r.get("site")? == site
-            {
-                literals_here.push(r);
-            }
-        }
+        let literals_here = [
+            records.with("literal", "site", &site)?,
+            records.with("null_literal", "site", &site)?,
+        ]
+        .concat();
         let [literal] = literals_here.as_slice() else {
             return Err(CompiledError::new("COMPILED_PLAN_SITE").into());
         };
@@ -11264,6 +11420,10 @@ pub fn build_compiled_sql_plan(
                 ProjectSQLLiteralTag::ALL,
                 ProjectSQLLiteralTag::value,
             )?,
+            decimal:
+                pietto_project_core::_project::project_completed_semantics::compiled_slot_digits(
+                    records, record,
+                )?,
         });
         slots.insert(record.address.clone(), slot.clone());
         literal_slots.insert(record.get("literal")?.clone(), slot);
@@ -11523,9 +11683,10 @@ pub fn build_compiled_sql_plan(
             &crate::py::Object,
             records,
         )?;
-    let collects = compiled_collects(&plain, refs)?;
-    let unnests = compiled_unnests(&plain, refs)?;
+    let collects = compiled_collects(records, refs)?;
+    let unnests = compiled_unnests(records, refs)?;
     Ok(Arc::new(CompiledSQLPlan {
+        proven: Default::default(),
         ir: ir.clone(),
         scope: crate::py::Object,
         references: refs.clone(),

@@ -173,8 +173,8 @@ def test_computed_let_and_alias_refs_keep_their_logical_types() -> None:
 
     assert output_types(source) == {
         "let_value": ("Decimal", "non_null"),
-        "decimal_total": ("Decimal", "unknown"),
-        "decimal_int": ("Decimal", "unknown"),
+        "decimal_total": ("Decimal", "non_null"),
+        "decimal_int": ("Decimal", "non_null"),
         "alias_money": ("Money", "non_null"),
     }
 
@@ -188,8 +188,8 @@ def test_direct_and_computed_decimal_outputs_keep_the_decimal_type() -> None:
         )
     ) == {
         "price": ("Decimal", "non_null"),
-        "decimal_total": ("Decimal", "unknown"),
-        "decimal_int": ("Decimal", "unknown"),
+        "decimal_total": ("Decimal", "non_null"),
+        "decimal_int": ("Decimal", "non_null"),
     }
 
 
@@ -205,7 +205,7 @@ def test_decimal_int_and_decimal_decimal_expressions_stay_logical() -> None:
         )
     ) == dict.fromkeys(
         ("decimal_total", "decimal_int", "int_decimal", "decimal_minus_int"),
-        ("Decimal", "unknown"),
+        ("Decimal", "non_null"),
     )
 
 
@@ -213,7 +213,7 @@ def test_decimal_int_and_decimal_decimal_expressions_stay_logical() -> None:
     ("projection", "expected_codes"),
     [
         ("value = price * score", ["PIE-S2105"]),
-        ("value = price % amount", ["PIE-S2105"]),
+        ("value = price % score", ["PIE-S2105"]),
         ("value = price + score", ["PIE-S2105"]),
         ("value = score + price", ["PIE-S2105"]),
     ],
@@ -225,11 +225,12 @@ def test_deferred_decimal_operator_boundaries_stay_fail_closed(
     assert codes(_table(_select(projection))) == expected_codes
 
 
-def test_decimal_division_remains_unknown_without_precision_fact() -> None:
-    source = _table(_select("value = price / amount"))
+@pytest.mark.parametrize("operator", ["/", "%"])
+def test_decimal_quotients_and_remainders_are_decimals(operator: str) -> None:
+    source = _table(_select(f"value = price {operator} amount"))
 
     assert check(source) == ()
-    assert output_types(source) == {"value": (None, "unknown")}
+    assert output_types(source) == {"value": ("Decimal", "nullable")}
 
 
 @pytest.mark.parametrize("connector", ["postgres.table", "mysql.table"])
@@ -244,8 +245,8 @@ def test_decimal_int_products_and_signs_keep_logical_types(connector: str) -> No
     )
 
     assert output_types(source) == {
-        "product": ("Decimal", "unknown"),
-        "reverse": ("Decimal", "unknown"),
+        "product": ("Decimal", "non_null"),
+        "reverse": ("Decimal", "non_null"),
         "positive": ("Decimal", "non_null"),
         "negative": ("Decimal", "non_null"),
     }

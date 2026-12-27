@@ -12,6 +12,7 @@ const SOURCE: &str = "shape T:
     id: Int
     u: Text | None
     v: Int | None
+    t_key = unique(id)
 source t: T = mysql.table(\"t\")
 
 table w:

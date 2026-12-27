@@ -5,11 +5,12 @@ use std::cell::RefCell;
 use std::time::Duration;
 
 use pyvalue::PyStr;
+use rusqlite::backup::{Backup, StepResult};
 use rusqlite::config::DbConfig;
 use rusqlite::ffi;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
 use rusqlite::limits::Limit;
-use rusqlite::types::{Null, ValueRef};
+use rusqlite::types::{Null, ToSqlOutput, ValueRef};
 use rusqlite::{OpenFlags, Rows, Statement};
 
 pub use rusqlite::InterruptHandle;
@@ -285,6 +286,58 @@ impl Connection {
         })
     }
 
+    /// `sqlite3.connect(":memory:")` after `self.backup(...)` into it: the main database as this
+    /// connection's transaction sees it.
+    pub fn copy(&self) -> Result<Self, SqliteError> {
+        let mut copy = Self::connect("file::memory:")?;
+        if let Some(db) = &mut copy.db {
+            let step = Backup::new(self.db()?, db).and_then(|backup| backup.step(-1));
+            if step.map_err(seterror)? != StepResult::Done {
+                return Err(SqliteError::plain("OperationalError", "backup is not done"));
+            }
+        }
+        Ok(copy)
+    }
+
+    /// `setlimit(SQLITE_LIMIT_LENGTH, bytes)`: the longest text or BLOB of a statement.
+    pub fn limit_length(&self, bytes: i32) -> Result<(), SqliteError> {
+        (self.db()?.set_limit(Limit::SQLITE_LIMIT_LENGTH, bytes))
+            .map(drop)
+            .map_err(seterror)
+    }
+
+    /// Each row of `select`, with its values as they stand, also a text that is no UTF-8, given to
+    /// `insert` on `into`, as long as `more` says so before the row. With `one_zero` the REAL -0.0
+    /// becomes 0.0, as in a REAL column.
+    pub fn rows_into(
+        &self,
+        select: &str,
+        into: &Self,
+        insert: &str,
+        one_zero: bool,
+        mut more: impl FnMut() -> bool,
+    ) -> Result<(), SqliteError> {
+        let mut read = self.db()?.prepare(select).map_err(seterror)?;
+        let mut write = into.db()?.prepare(insert).map_err(seterror)?;
+        let columns = read.column_count();
+        let mut rows = read.raw_query();
+        while let Some(row) = rows.next().map_err(seterror)? {
+            if !more() {
+                break;
+            }
+            for at in 0..columns {
+                let value = match row.get_ref(at).map_err(seterror)? {
+                    ValueRef::Real(real) if one_zero => ValueRef::Real(real + 0.0),
+                    other => other,
+                };
+                (write.raw_bind_parameter(at + 1, ToSqlOutput::Borrowed(value)))
+                    .map_err(seterror)?;
+            }
+            write.raw_execute().map_err(seterror)?;
+        }
+        Ok(())
+    }
+
     fn db(&self) -> Result<&rusqlite::Connection, SqliteError> {
         self.db.as_ref().ok_or_else(SqliteError::closed)
     }
@@ -463,6 +516,12 @@ pub struct Session<'c> {
 }
 
 impl<'c> Session<'c> {
+    /// `connection.in_transaction`.
+    #[must_use]
+    pub fn in_transaction(&self) -> bool {
+        !self.db.is_autocommit()
+    }
+
     /// `connection.execute(sql, args)` with the cursor handed to `body` (as
     /// `with closing(...) as cursor`); the statement is reset after it.
     pub fn execute<R>(
@@ -741,6 +800,43 @@ mod tests {
             (error.class, error.sqlite_errorcode, error.message.as_str()),
             ("OperationalError", Some(9), "interrupted")
         );
+    }
+
+    #[test]
+    fn a_copy_keeps_the_snapshot_and_rows_keep_their_bytes() {
+        let source = Connection::connect("file::memory:").expect("open");
+        let session = source.session().expect("session");
+        let run = |sql: &str| session.fetchall(sql, &[]).expect("statement");
+        run("CREATE TABLE t (x)");
+        run("INSERT INTO t VALUES (1), (1.0), (CAST(X'FF' AS TEXT)), (X'00'), (NULL)");
+        run("CREATE VIEW v AS SELECT x FROM t");
+        run("BEGIN");
+        let copy = source.copy().expect("copy");
+        run("INSERT INTO t VALUES (2)");
+        let kept = copy.session().expect("session");
+        assert_eq!(
+            kept.fetchall("SELECT x FROM t LIMIT 2", &[])
+                .expect("rows")
+                .len(),
+            2
+        );
+        kept.fetchall("CREATE TABLE r (x)", &[]).expect("table");
+        let mut rows = 0;
+        let insert = "INSERT INTO r VALUES (?)";
+        copy.rows_into("SELECT x FROM v", &copy, insert, true, || {
+            rows += 1;
+            rows < 6
+        })
+        .expect("rows");
+        assert_eq!(rows, 5);
+        let same = "SELECT COUNT(*) FROM r JOIN t ON r.rowid = t.rowid
+                    AND typeof(r.x) = typeof(t.x) AND r.x IS t.x";
+        let counted = kept.fetchall(same, &[]).expect("count");
+        assert_eq!(counted, [vec![crate::Value::Int(5.into())]]);
+        copy.rows_into("SELECT x FROM v", &copy, insert, true, || false)
+            .expect("no row");
+        let counted = kept.fetchall("SELECT COUNT(*) FROM r", &[]).expect("count");
+        assert_eq!(counted, [vec![crate::Value::Int(5.into())]]);
     }
 
     #[test]

@@ -72,9 +72,6 @@ fn _declared(kind: ProjectResolvedTypeKind) -> Option<ProjectSymbolKind> {
     }
 }
 
-/// py: `_project_explain/relation_columns.py:66`: internal type names that no public output shows.
-pub const _SENTINELS: &[&str] = &[NESTED_RELATION_TYPE_NAME, "<unknown>"];
-
 /// py: `_project_explain/relation_columns.py:67`
 fn _unavailable() -> Arc<ProjectDiscoveryError> {
     Arc::new(ProjectDiscoveryError {
@@ -155,6 +152,18 @@ pub fn checked_project(
     root: &Path,
     settings: &[ConstantSetting],
 ) -> Result<CheckedProject, Arc<ProjectRelationColumnsResult>> {
+    checked_project_but(root, settings, &BTreeSet::new())
+}
+
+/// [`checked_project`] without the modules in `excluded`.
+///
+/// # Errors
+/// As [`checked_project`].
+pub fn checked_project_but(
+    root: &Path,
+    settings: &[ConstantSetting],
+    excluded: &BTreeSet<PyStr>,
+) -> Result<CheckedProject, Arc<ProjectRelationColumnsResult>> {
     let mut ast = Ast::new();
     // 0.2.3's Python frames at `load_project_config` on the `explain --project` path, kept as the
     // depth threshold: the console script, `main`, `_main`, `_run_explain_command`,
@@ -163,6 +172,7 @@ pub fn checked_project(
     let (parsed, checks) = parse_with_checks(
         &mut ast,
         &crate::py::StrOrPath::Path(root.to_path_buf()),
+        excluded,
         1000 - 9,
         ProjectAdmission::RelationColumns,
         settings,
@@ -233,7 +243,7 @@ pub fn checked_project(
     let completed = catch_type_or_value_error(|| {
         build_project_completed_semantic_result_at(&mut ast, &semantic, 8)
     });
-    let (completed, ok, found) = match completed {
+    let (completed, ok, mut found) = match completed {
         Err(error) if error.kind == PyErrorKind::RecursionError => {
             return Err(recursion(&ast, &related));
         }
@@ -256,7 +266,9 @@ pub fn checked_project(
         )) => (None, completed.ok, completed.diagnostics.clone()),
     };
     // A project's check blocks are checked with it, as check --project checks them.
-    let checked = checks.map_or_else(Vec::new, |checks| checks.diagnostics(&mut ast, &found));
+    let checked = checks.map_or_else(Vec::new, |checks| {
+        checks.diagnostics(&mut ast, &mut found).0
+    });
     let ok = ok && !_has_errors(&checked);
     // As check --project reports them: a diagnostic equal to an earlier one once, at its first
     // position.
@@ -300,25 +312,7 @@ pub fn _relations(
         {
             continue;
         }
-        let fields: Vec<Arc<ProjectRowField>> = match entry {
-            Entry::ProjectExistingEffectiveOutput(entry) => match &entry.output.row_shape {
-                ProjectIRCurrentRowShape::ProjectIRRowShape(shape) => shape
-                    .fields
-                    .iter()
-                    .map(|item| Arc::clone(&item.evidence))
-                    .collect(),
-                ProjectIRCurrentRowShape::ProjectIRStageRowShape(shape) => shape
-                    .fields
-                    .iter()
-                    .map(|item| Arc::clone(&item.evidence))
-                    .collect(),
-            },
-            Entry::ProjectCompletedEffectiveOutput(entry) => schema_fields(&entry.schema)?,
-            Entry::ProjectCompletedSetOutput(entry) => schema_fields(&entry.schema)?,
-            Entry::ProjectCompletedValuesOutput(entry) => schema_fields(&entry.schema)?,
-            // A terminal entry under an ok completion.
-            _ => return Err(_Unavailable),
-        };
+        let fields = row_fields(entry)?;
         relations.push(Arc::new(RelationColumns {
             module: modules[module].path.clone(),
             kind: kind.to_owned(),
@@ -332,6 +326,32 @@ pub fn _relations(
         }));
     }
     Ok(relations)
+}
+
+/// The columns of a completed table or query, in order.
+///
+/// # Errors
+/// [`_Unavailable`] for one without a known row.
+pub(crate) fn row_fields(entry: &Entry) -> Result<Vec<Arc<ProjectRowField>>, _Unavailable> {
+    Ok(match entry {
+        Entry::ProjectExistingEffectiveOutput(entry) => match &entry.output.row_shape {
+            ProjectIRCurrentRowShape::ProjectIRRowShape(shape) => shape
+                .fields
+                .iter()
+                .map(|item| Arc::clone(&item.evidence))
+                .collect(),
+            ProjectIRCurrentRowShape::ProjectIRStageRowShape(shape) => shape
+                .fields
+                .iter()
+                .map(|item| Arc::clone(&item.evidence))
+                .collect(),
+        },
+        Entry::ProjectCompletedEffectiveOutput(entry) => schema_fields(&entry.schema)?,
+        Entry::ProjectCompletedSetOutput(entry) => schema_fields(&entry.schema)?,
+        Entry::ProjectCompletedValuesOutput(entry) => schema_fields(&entry.schema)?,
+        // A terminal entry under an ok completion.
+        _ => return Err(_Unavailable),
+    })
 }
 
 fn schema_fields(
@@ -372,8 +392,12 @@ pub fn _column(
             type_module: None,
         }));
     }
-    let Some(kind) =
-        _type_kind(resolved.kind).filter(|_| !_SENTINELS.contains(&resolved.name.as_str()))
+    let type_name = match resolved.kind {
+        // An output that is None in every row, or reads one.
+        ProjectResolvedTypeKind::Unknown => "None",
+        _ => resolved.name.as_str(),
+    };
+    let Some(kind) = _type_kind(resolved.kind).filter(|_| type_name != NESTED_RELATION_TYPE_NAME)
     else {
         return Err(_Unavailable);
     };
@@ -390,7 +414,7 @@ pub fn _column(
     Ok(Arc::new(RelationColumn {
         name: field.name.clone(),
         kind: kind.to_owned(),
-        type_name: Some(resolved.name.clone()),
+        type_name: Some(type_name.to_owned()),
         nullability: field.nullability.value().to_owned(),
         element: None,
         type_module: module,

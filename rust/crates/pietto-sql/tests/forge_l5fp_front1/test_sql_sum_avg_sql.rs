@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use pietto_ir::ir::model::{
-    AggregateCallIR, BinaryIR, ExpressionIR, FieldId, FieldRefIR, LiteralIR, NullabilityIR,
-    SourceSpan, StaticValue, SymbolId, SymbolNamespace, TypeKindIR, TypeRefIR,
+    AggregateCallIR, BinaryIR, ExpressionIR, FieldId, FieldRefIR, FileRelationsIR, LiteralIR,
+    NullabilityIR, SourceSpan, StaticValue, SymbolId, SymbolNamespace, TypeKindIR, TypeRefIR,
 };
 use pietto_sql::sql::expressions::render_expression_sql;
 use pietto_sql::sql::mysql_expressions::render_mysql_expression;
@@ -96,6 +96,7 @@ fn aggregate(
     arguments: Vec<ExpressionIR>,
 ) -> ExpressionIR {
     ExpressionIR::AggregateCallIR(Arc::new(AggregateCallIR {
+        or_zero: false,
         span: span(),
         value_type,
         function: function.into(),
@@ -317,14 +318,13 @@ fn mysql_refuses_a_decimal_total_of_a_value_whose_digits_it_does_not_count() {
             })
             .collect()
     };
-    let refused = emit_mysql_file(&script_ir, &digits(&[])).expect("a MySQL result");
+    let refused = emit_mysql_file(&script_ir, &digits(&[]), &[], &FileRelationsIR::default())
+        .expect("a MySQL result");
     let values = "values whose digits Pietto does not count";
     let sum = format!(
-        "MySQL stores a Decimal sum in at most 65 digits and clamps a larger total without an error: a SUM in its SQL adds {values}, and only values of at most 46 digits keep every total within 65; no MySQL form of such a sum exists yet"
+        "MySQL stores a Decimal sum in at most 65 digits and clamps a larger total without an error: a SUM in its SQL adds {values}, and only values of at most 46 digits keep every total within 65; declare the digits of each field that a value reads, Decimal(p, s)"
     );
-    let average = format!(
-        "MySQL stores a Decimal average in at most 65 digits with 4 more decimal places than its values and clamps a larger one without an error: an AVG in its SQL averages {values}, and only values of at most 61 digits keep every average within 65; no MySQL form of such an average exists yet"
-    );
+    let average = sum.replace("a SUM in", "an AVG in");
     let messages: Vec<_> = (refused.diagnostics.iter())
         .map(|diagnostic| diagnostic.message.as_str().expect("UTF-8"))
         .collect();
@@ -334,7 +334,13 @@ fn mysql_refuses_a_decimal_total_of_a_value_whose_digits_it_does_not_count() {
             format!("MySQL SQL emission is not implemented for RelationIR: {name}. {reason}")
         })
     );
-    let kept = emit_mysql_file(&script_ir, &digits(&[("k", 19, 0)])).expect("a MySQL result");
+    let kept = emit_mysql_file(
+        &script_ir,
+        &digits(&[("k", 19, 0)]),
+        &[],
+        &FileRelationsIR::default(),
+    )
+    .expect("a MySQL result");
     assert!(kept.diagnostics.is_empty(), "{:?}", kept.diagnostics);
     let names: Vec<_> = kept.artifacts.iter().map(|a| a.name.as_str()).collect();
     assert_eq!(names, ["t", "product", "either", "mean"]);

@@ -244,6 +244,10 @@ _GROUP_BY = (
     "`group by` lists names: select the value under a name in one query, then "
     "group by that name in another that reads it with `from`."
 )
+_SUBTOTALS = (
+    "Subtotals are items of `group by` in lower case that hold names: `rollup(a, b)`, "
+    "`cube(a, b)` or `grouping sets((a, b), (a), ())`."
+)
 _FROM = (
     "A FROM reads a named relation: declare a subquery as a relation let `let x:` "
     "at the start of the body and write `from x` (EXPLICIT_MODULES projects)."
@@ -499,17 +503,70 @@ PRESENTATION_CASES = {
             (23, 14, "Unexpected '-'. " + _GROUP_BY),
         ],
     ),
-    # ROLLUP, CUBE and GROUPING SETS are no GROUP BY form: each breaks there.
-    "group_by_extensions": (
+    # rollup, cube and grouping sets list names, as a plain GROUP BY does.
+    "group_by_forms_of_no_name": (
         _query(
-            "    group by rollup(a)\n    select a\n"
-            "query q2:\n    from r\n    group by cube(a)\n    select a\n"
-            "query q3:\n    from r\n    group by grouping sets ((a))\n    select a\n"
+            "    group by rollup(lower(a))\n    select a\n"
+            "query q2:\n    from r\n    group by cube()\n    select a\n"
+            "query q3:\n    from r\n    group by grouping sets\n    select a\n"
+            "query q4:\n    from r\n    group by a.rollup(a)\n    select a\n"
         ),
         [
-            (6, 20, "Unexpected '('; expected ',' or end of line. " + _GROUP_BY),
-            (10, 18, "Unexpected '('; expected ',' or end of line. " + _GROUP_BY),
+            (6, 26, "Unexpected '('; expected ')' or ','. " + _GROUP_BY),
+            (10, 19, "Unexpected ')'; expected a name."),
             (14, 23, "Unexpected 'sets'; expected ',' or end of line."),
+            (18, 22, "Unexpected '('; expected ',' or end of line. " + _GROUP_BY),
+        ],
+    ),
+    # Subtotals in another case, inside a form or under a name are told their spelling: no query
+    # can select them under a name.
+    "subtotals_in_another_case_or_place": (
+        _query(
+            "    group by ROLLUP(a)\n    select a\n"
+            "query q2:\n    from r\n    group by:\n        a\n        Cube (a)\n    select a\n"
+            "query q3:\n    from r\n    group by GROUPING SETS((a))\n    select a\n"
+            "query q4:\n    from r\n    group by rollup(a, cube(a))\n    select a\n"
+            "query q5:\n    from r\n    group by grouping sets((a), ROLLUP(a))\n    select a\n"
+            "query q6:\n    from r\n    group by grouping sets(grouping sets((a)))\n    select a\n"
+            "query q7:\n    from r\n    group by (rollup(a))\n    select a\n"
+            "query q8:\n    from r\n    group by k = grouping sets((a))\n    select a\n"
+            "query q9:\n    from r\n    group by rollup(a, (b, c))\n    select a\n"
+            "query q10:\n    from r\n    group by cube((a, b), c)\n    select a\n"
+        ),
+        [
+            (6, 20, "Unexpected '('; expected ',' or end of line. " + _SUBTOTALS),
+            (12, 14, "Unexpected '('; expected ',' or end of line. " + _SUBTOTALS),
+            (16, 23, "Unexpected 'SETS'; expected ',' or end of line. " + _SUBTOTALS),
+            (20, 28, "Unexpected '('; expected ')' or ','. " + _SUBTOTALS),
+            (24, 39, "Unexpected '('; expected ')' or ','. " + _SUBTOTALS),
+            (28, 37, "Unexpected 'sets'; expected ')' or ','. " + _SUBTOTALS),
+            (32, 14, "Unexpected '('. " + _SUBTOTALS),
+            (36, 16, "Unexpected '='; expected ',' or end of line. " + _SUBTOTALS),
+            (40, 24, "Unexpected '('. " + _SUBTOTALS),
+            (44, 19, "Unexpected '('; expected a name. " + _SUBTOTALS),
+        ],
+    ),
+    # A def of the file with such a name is a function: its value is a computed key.
+    "group_by_a_def_named_like_subtotals": (
+        "def cube(x: Int) -> Int: return x * x * x\n"
+        + _query(
+            "    group by k = cube(a)\n    select k\n"
+            "query q2:\n    from r\n    group by k = rollup(a)\n    select k\n"
+        ),
+        [
+            (7, 16, "Unexpected '='; expected ',' or end of line. " + _GROUP_BY),
+            (11, 16, "Unexpected '='; expected ',' or end of line. " + _SUBTOTALS),
+        ],
+    ),
+    "group_by_an_imported_def_named_like_subtotals": (
+        'from "./m.pietto" import def cube, def f as Rollup\n'
+        + _query(
+            "    group by a, -cube(a)\n    select a\n"
+            "query q2:\n    from r\n    group by Rollup(a)\n    select a\n"
+        ),
+        [
+            (7, 17, "Unexpected '-'. " + _GROUP_BY),
+            (11, 20, "Unexpected '('; expected ',' or end of line. " + _GROUP_BY),
         ],
     ),
     "qualify_header_without_colon": (
@@ -1001,13 +1058,13 @@ def test_recursion_exhaustion_is_reported_at_its_declaration() -> None:
 
 # Retired spellings named by a word: modern source keeps `nullable`, `is null`,
 # `null`, `true`, `false`, `satisfying`, `let:` blocks, `window:` blocks,
-# `between`, `cast` and `semi`/`anti` JOINs only for refusal and migration. A
+# `between` but in a frame, `cast` and `semi`/`anti` JOINs only for refusal and migration. A
 # complete form is also fed through the modern spelling admission below, so a
 # retirement that the admission learns (such as a later one of `not null`) is
 # caught without a word.
 _RETIRED = (
     r"\bnullable\b|\bis (?:not )?null\b|^null$|\b(?:true|false)\b"
-    r"|\bsatisfying\b|\blet:|\bwindow:|\bbetween\b|\bcast\b|\bsemi\b|\banti\b"
+    r"|\bsatisfying\b|\blet:|\bwindow:|(?<!rows )\bbetween\b|\bcast\b|\bsemi\b|\banti\b"
 )
 # Where a fragment can stand: a condition, a clause line, a select item, a
 # clause after select, a type, a type modifier and a declaration.
@@ -1029,7 +1086,7 @@ def _teaches_retired_spelling(fragment: str) -> bool:
     ``\\0`` stands for a value filled in when the message is made, so such a
     fragment is checked by its words only. A complete form that one position
     accepts is modern; otherwise a refusal by the modern spelling admission
-    (PIE-P1000 with a suggestion) says it is retired.
+    says it is retired.
     """
 
     import re
@@ -1042,7 +1099,7 @@ def _teaches_retired_spelling(fragment: str) -> bool:
     if any(result.diagnostics == () for result in results):
         return False
     return any(
-        item.code == "PIE-P1000" and item.suggestion is not None
+        item.message.startswith("This spelling is not accepted by the modern syntax.")
         for result in results
         for item in result.diagnostics
     )
@@ -1304,7 +1361,12 @@ def test_an_invalid_line_that_names_asof_keeps_the_message_of_any_other_name(
     other = found("tick")
     assert other
     assert found("asof") == [
-        (code, line, column, message.replace("'tick'", "'asof'"))
+        (
+            code,
+            line,
+            column,
+            message.replace("'tick'", "'asof'").replace("let tick", "let asof"),
+        )
         for code, line, column, message in other
     ]
 
@@ -1333,7 +1395,7 @@ def test_a_capitalized_asof_line_gets_the_keyword_case_hint_as_left_does(
                 code,
                 line_number,
                 column,
-                message.replace("'Tick'", f"'{name}'")
+                message.replace("'Tick'", f"'{name}'").split(" A value gets")[0]
                 + f" Keywords are lowercase: write `{name.lower()}`.",
             )
             for code, line_number, column, message in other

@@ -20,7 +20,7 @@ SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */
     `score` % 2 AS `modulo`,
     `active` AND TRUE AS `conjunction`,
     `active` OR FALSE AS `disjunction`,
-    `score` + (2 * 3) AS `precedence`,
+    `score` + 6 AS `precedence`,
     (`score` + 2) * 3 AS `grouped`
 FROM `analytics`.`metrics`
 WHERE ((`age` >= 18) AND (`deleted_at` IS NULL)) OR (`email` IS NOT NULL);

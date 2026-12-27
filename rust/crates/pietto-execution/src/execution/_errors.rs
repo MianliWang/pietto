@@ -12,7 +12,8 @@
 )] // Python names kept (RS-6)
 
 use pietto_diag::details;
-use pietto_exec::_project::project_key_verification::RelationKey;
+use pietto_exec::_project::project_execution_mysql_native::own_temporary_table;
+use pietto_exec::_project::project_premise_verification::{FailedPremise, PremiseSubject};
 
 /// py: `execution/_errors.py:40`
 pub const CODES: &[(&str, &[&str])] = &[
@@ -76,7 +77,7 @@ pub const CODES: &[(&str, &[&str])] = &[
         "PIE-R1009",
         &[
             "WORKSPACE_REFUSED",
-            "the saved-result workspace is absent, invalid, unqualified or not v7",
+            "the saved-result workspace is absent, invalid, unqualified or not v7 or v8",
         ],
     ),
     (
@@ -159,7 +160,7 @@ pub const CODES: &[(&str, &[&str])] = &[
         "PIE-R3002",
         &[
             "STATEMENT_TIMEOUT",
-            "the server canceled a statement at the 10 second statement limit",
+            "the server canceled a statement at the 10 second statement limit, or another session canceled it",
         ],
     ),
     (
@@ -313,14 +314,33 @@ pub const _ATTEMPT: &[(&str, &str)] = &[
     ("EXECUTION_AMBIENT_CONNECTION_PROFILE", "PIE-R2003"),
     ("EXECUTION_TARGET_VERSION", "PIE-R2005"),
     ("EXECUTION_CONTEXT", "PIE-R2006"),
+    ("EXECUTION_TIME_ZONE", "PIE-R2006"),
     ("EXECUTION_CONNECTION", "PIE-R2006"),
     ("POSTGRES_SOURCE_NATIVE_CONTEXT", "PIE-R2006"),
     ("DUCKDB_SESSION_CONTEXT", "PIE-R2006"),
     ("SQLITE_SESSION_CONTEXT", "PIE-R2006"),
     ("SQLITE_FILE_ENCODING", "PIE-R2007"),
     ("POSTGRES_ADBC_DEPLOYMENT_PREMISE_SCOPE", "PIE-R2007"),
-    ("MYSQL_SOURCE_TEMPORAL_UUID_QUALIFICATION", "PIE-R2007"),
+    ("MYSQL_SOURCE_COLLATION_MISMATCH", "PIE-R2007"),
+    ("GUARD_SOURCE_COLLATION", "PIE-R2007"),
+    ("MYSQL_SOURCE_COLUMN_MISSING", "PIE-R2007"),
+    ("MYSQL_SOURCE_COLUMN_TYPE", "PIE-R2007"),
+    ("MYSQL_SOURCE_ENUM_LABELS", "PIE-R2007"),
+    ("MYSQL_SOURCE_RELATION_MISSING", "PIE-R2007"),
+    ("MYSQL_SOURCE_NULL_UNPROVEN", "PIE-R2007"),
+    ("MYSQL_SOURCE_NULL_FOUND", "PIE-R2007"),
+    ("MYSQL_SOURCE_KEY_UNPROVEN", "PIE-R2007"),
     ("MYSQL_SOURCE_UNIQUE", "PIE-R2007"),
+    ("MYSQL_SOURCE_VIEW_CALL", "PIE-R2007"),
+    ("MYSQL_SOURCE_VIEW_COMPUTED_COLUMN", "PIE-R2007"),
+    ("MYSQL_SOURCE_VIEW_EXPRESSION", "PIE-R2007"),
+    ("MYSQL_SOURCE_VIEW_READ_TWICE", "PIE-R2007"),
+    ("DUCKDB_SOURCE_NULL", "PIE-R2007"),
+    ("DUCKDB_SOURCE_UNIQUE", "PIE-R2007"),
+    ("DUCKDB_SOURCE_VALUES", "PIE-R2007"),
+    ("MYSQL_SCAN_WARNING", "PIE-R3003"),
+    ("MYSQL_SESSION_MISSING", "PIE-R3003"),
+    ("POSTGRES_SOURCE_VIEW_NOT_POPULATED", "PIE-R3003"),
     ("EXECUTION_DEADLINE", "PIE-R3001"),
     ("EXECUTION_RESOURCE_LIMIT", "PIE-R3004"),
     ("POSTGRES_SOURCE_RESOURCE_LIMIT", "PIE-R3004"),
@@ -333,8 +353,21 @@ pub const _ATTEMPT: &[(&str, &str)] = &[
     ("MYSQL_VIEW_TOKEN_LIMIT", "PIE-R3004"),
     ("GUARD_RESOURCE_LIMIT", "PIE-R3004"),
     ("LIMIT", "PIE-R3004"),
+    // What PostgreSQL's recovery refuses when it prepares the query, MySQL's refuses at its page.
+    ("REFINEMENT_COMPARISON_DOMAIN", "PIE-R1004"),
+    ("REFINEMENT_EXPRESSION_BLOCK_READ", "PIE-R1004"),
+    ("REFINEMENT_LATERAL_JOIN", "PIE-R1004"),
+    ("REFINEMENT_NATIVE_SQL", "PIE-R1004"),
+    ("REFINEMENT_WINDOW_FUNCTION", "PIE-R1004"),
+    ("REFINEMENT_BATCH_LIMIT", "PIE-R3004"),
+    ("REFINEMENT_RESOURCE_LIMIT", "PIE-R3004"),
     ("SQLITE_FILE_LIMIT", "PIE-R3004"),
     ("SQLITE_SOURCE_LIMIT", "PIE-R3004"),
+    ("SQLITE_SOURCE_VIEW_BYTES", "PIE-R3004"),
+    ("REFINEMENT_CARRIER", "PIE-R3005"),
+    ("REFINEMENT_COORDINATE_DOMAIN", "PIE-R3005"),
+    ("REFINEMENT_METADATA", "PIE-R3005"),
+    ("REFINEMENT_NULL_COORDINATE", "PIE-R3005"),
     ("EXECUTION_FINALIZATION", "PIE-R3006"),
 ];
 
@@ -353,6 +386,11 @@ pub const _ATTEMPT_PREFIXES: &[&[&str]] = &[
 pub const _PUBLIC_WORDS_BY_CODE: &[(&str, &str, &str)] = &[
     ("EXECUTION_CANCELED", "PIE-R3001", "deadline_limit_exceeded"),
     ("LIMIT", "PIE-R1004", "result_width_limit_exceeded"),
+    (
+        "REFINEMENT_RESOURCE_LIMIT",
+        "PIE-R3004",
+        "resource_limit_exceeded",
+    ),
     (
         "PUBLIC_COMPILE_ARGUMENT",
         "PIE-R1001",
@@ -412,20 +450,25 @@ pub const _PUBLIC_WORDS: &[(&str, &str)] = &[
     ("COLLECTION_LEAF", "collection_child_not_admitted"),
     ("COLLECTION_RESOURCE_LIMIT", "collection_limit_exceeded"),
     ("COLLECTION_ROUTE", "collection_route_not_admitted"),
+    ("CONTINUATION_PREDECESSOR", "checkpoint_mismatch"),
     ("COMPILED_CODE_ORIGIN", "code_origin_unproven"),
     ("COMPILED_COMPATIBILITY", "code_identity_mismatch"),
     ("COMPILED_EXECUTION_ROUTE", "query_route_mismatch"),
     ("COMPILED_FRESH_PROFILE_REQUIRED", "fresh_profile_missing"),
     ("DUCKDB_ARROW_CAPTURE_COPY", "capture_copy_failed"),
     ("DUCKDB_ARROW_CAPTURE_LIMIT", "capture_limit_exceeded"),
+    ("DUCKDB_ARROW_COLUMN_MISSING", "source_column_missing"),
+    ("DUCKDB_ARROW_COLUMN_TYPE", "source_column_type_mismatch"),
     ("DUCKDB_ARROW_NULL", "source_null_found"),
+    ("DUCKDB_ARROW_RELATION_MISSING", "source_relation_missing"),
     ("DUCKDB_ARROW_SCHEMA", "source_schema_mismatch"),
-    ("DUCKDB_ARROW_UNIQUE", "source_key_duplicate"),
     ("DUCKDB_ARROW_VALUES", "source_value_out_of_range"),
-    ("DUCKDB_BUNDLE_ENTRY", "bundle_dialect_not_admitted"),
     ("DUCKDB_DRIVER_PROFILE", "driver_profile_mismatch"),
     ("DUCKDB_RESULT_CHECK", "result_value_mismatch"),
     ("DUCKDB_SESSION_CONTEXT", "session_setting_mismatch"),
+    ("DUCKDB_SOURCE_NULL", "source_null_found"),
+    ("DUCKDB_SOURCE_UNIQUE", "source_key_duplicate"),
+    ("DUCKDB_SOURCE_VALUES", "source_value_out_of_range"),
     ("EXECUTION_ACCESS", "access_not_admitted"),
     ("EXECUTION_ACCESS_PROFILE", "access_profile_not_admitted"),
     (
@@ -435,6 +478,7 @@ pub const _PUBLIC_WORDS: &[(&str, &str)] = &[
     ("EXECUTION_ARTIFACT", "query_artifact_mismatch"),
     ("EXECUTION_CONNECTION", "session_connection_mismatch"),
     ("EXECUTION_CONTEXT", "session_context_mismatch"),
+    ("EXECUTION_TIME_ZONE", "time_zone_missing"),
     ("EXECUTION_DEADLINE", "deadline_limit_exceeded"),
     ("EXECUTION_DEPENDENCY_MISSING", "dependency_missing"),
     ("EXECUTION_FINALIZATION", "finalization_failed"),
@@ -447,7 +491,15 @@ pub const _PUBLIC_WORDS: &[(&str, &str)] = &[
     ("EXECUTION_REUSE", "handle_reuse_not_admitted"),
     ("EXECUTION_TARGET", "route_dialect_mismatch"),
     ("EXECUTION_TARGET_VERSION", "server_version_mismatch"),
+    (
+        "EXTRACTION_QUALIFICATION_CHANGED",
+        "recovery_source_mismatch",
+    ),
+    ("EXTRACTION_UNKNOWN", "saved_page_missing"),
+    ("GENERATION_ATTEMPT_LIMIT", "saved_attempt_limit_exceeded"),
+    ("GENERATION_CHUNK_LIMIT", "saved_batch_limit_exceeded"),
     ("GUARD_RESOURCE_LIMIT", "guard_resource_limit_exceeded"),
+    ("GUARD_SOURCE_COLLATION", "source_collation_mismatch"),
     ("INTEROP_CLOSED", "closed_batch_not_admitted"),
     ("IPC_FRAME", "ipc_frame_mismatch"),
     ("JOB_COMPATIBILITY", "job_code_mismatch"),
@@ -461,6 +513,8 @@ pub const _PUBLIC_WORDS: &[(&str, &str)] = &[
     ("MYSQL_DEPLOYMENT_PREMISE_REQUIRED", "premise_missing"),
     ("MYSQL_DEPLOYMENT_PREMISE_SCOPE", "premise_scope_mismatch"),
     ("MYSQL_NATIVE_CONTEXT", "session_context_mismatch"),
+    ("MYSQL_SESSION_MISSING", "session_missing"),
+    ("MYSQL_SCAN_WARNING", "statement_warning_found"),
     ("MYSQL_SERVER_VERSION", "server_version_mismatch"),
     ("MYSQL_SESSION_ACCOUNT", "session_account_mismatch"),
     ("MYSQL_SOURCE_ENGINE", "source_engine_not_admitted"),
@@ -470,15 +524,46 @@ pub const _PUBLIC_WORDS: &[(&str, &str)] = &[
         "source_generated_column_not_admitted",
     ),
     (
-        "MYSQL_SOURCE_TEMPORAL_UUID_QUALIFICATION",
-        "source_temporal_storage_mismatch",
+        "MYSQL_SOURCE_COLLATION_MISMATCH",
+        "source_collation_mismatch",
     ),
+    ("MYSQL_SOURCE_COLUMN_MISSING", "source_column_missing"),
+    ("MYSQL_SOURCE_COLUMN_TYPE", "source_column_type_mismatch"),
+    ("MYSQL_SOURCE_ENUM_LABELS", "source_enum_labels_mismatch"),
+    ("MYSQL_SOURCE_KEY_UNPROVEN", "source_key_unproven"),
+    ("MYSQL_SOURCE_NULL_FOUND", "source_null_found"),
+    ("MYSQL_SOURCE_NULL_UNPROVEN", "source_null_unproven"),
+    ("MYSQL_SOURCE_RELATION_MISSING", "source_relation_missing"),
     ("MYSQL_SOURCE_UNIQUE", "source_key_duplicate"),
     ("MYSQL_TABLE_FUNCTION_ROUTE", "table_function_not_admitted"),
+    ("MYSQL_SOURCE_VIEW_CALL", "view_call_not_admitted"),
+    (
+        "MYSQL_SOURCE_VIEW_COMPUTED_COLUMN",
+        "view_computed_column_not_admitted",
+    ),
+    (
+        "MYSQL_SOURCE_VIEW_EXPRESSION",
+        "view_expression_not_admitted",
+    ),
+    (
+        "MYSQL_SOURCE_VIEW_READ_TWICE",
+        "view_read_twice_not_admitted",
+    ),
+    (
+        "MYSQL_VIEW_COMMENT_OR_CONTROL",
+        "view_expression_not_admitted",
+    ),
     (
         "MYSQL_VIEW_COMPUTED_COLUMN",
         "view_computed_column_not_admitted",
     ),
+    ("MYSQL_VIEW_DERIVED_ALIAS", "view_expression_not_admitted"),
+    ("MYSQL_VIEW_IDENTIFIER", "view_expression_not_admitted"),
+    ("MYSQL_VIEW_NUMERIC_TOKEN", "view_expression_not_admitted"),
+    ("MYSQL_VIEW_QUALIFICATION", "view_expression_not_admitted"),
+    ("MYSQL_VIEW_SYNTAX", "view_expression_not_admitted"),
+    ("MYSQL_VIEW_TOKEN", "view_expression_not_admitted"),
+    ("MYSQL_VIEW_TRAILING_SYNTAX", "view_expression_not_admitted"),
     (
         "MYSQL_VIEW_DEFINITION_SIZE",
         "view_definition_limit_exceeded",
@@ -538,10 +623,13 @@ pub const _PUBLIC_WORDS: &[(&str, &str)] = &[
     ),
     ("POSTGRES_SOURCE_CATALOG_REQUIRED", "source_catalog_missing"),
     (
+        "POSTGRES_SOURCE_COLLATION_MISMATCH",
+        "source_collation_mismatch",
+    ),
+    (
         "POSTGRES_SOURCE_COLLATION_NOT_QUALIFIED",
         "source_collation_not_admitted",
     ),
-    ("POSTGRES_SOURCE_COLUMN_TYPE", "source_column_type_mismatch"),
     ("POSTGRES_SOURCE_CONTEXT_REQUIRED", "source_context_missing"),
     ("POSTGRES_SOURCE_CYCLE_OR_DEPTH", "view_cycle_found"),
     ("POSTGRES_SOURCE_ENCODING", "source_encoding_mismatch"),
@@ -561,12 +649,24 @@ pub const _PUBLIC_WORDS: &[(&str, &str)] = &[
         "source_resource_limit_exceeded",
     ),
     (
+        "POSTGRES_SOURCE_POLICY_CALL_NOT_QUALIFIED",
+        "policy_call_not_admitted",
+    ),
+    (
+        "POSTGRES_SOURCE_POLICY_NODE_NOT_QUALIFIED",
+        "policy_expression_not_admitted",
+    ),
+    (
         "POSTGRES_SOURCE_RLS_NOT_QUALIFIED",
         "source_row_security_not_admitted",
     ),
     (
-        "POSTGRES_SOURCE_TEMPORAL_UUID_QUALIFICATION",
-        "source_temporal_storage_mismatch",
+        "POSTGRES_SOURCE_RLS_NO_POLICY",
+        "source_row_security_policy_missing",
+    ),
+    (
+        "POSTGRES_SOURCE_RLS_ROLE",
+        "source_row_security_role_mismatch",
     ),
     (
         "POSTGRES_SOURCE_TYPE_IO_NOT_QUALIFIED",
@@ -576,14 +676,36 @@ pub const _PUBLIC_WORDS: &[(&str, &str)] = &[
         "POSTGRES_SOURCE_TYPE_NOT_QUALIFIED",
         "source_type_not_admitted",
     ),
+    ("POSTGRES_SOURCE_COLUMN_MISSING", "source_column_missing"),
+    ("POSTGRES_SOURCE_COLUMN_TYPE", "source_column_type_mismatch"),
+    ("POSTGRES_SOURCE_ENUM_LABELS", "source_enum_labels_mismatch"),
+    ("POSTGRES_SOURCE_KEY_UNPROVEN", "source_key_unproven"),
+    ("POSTGRES_SOURCE_NULL_FOUND", "source_null_found"),
+    ("POSTGRES_SOURCE_NULL_UNPROVEN", "source_null_unproven"),
+    (
+        "POSTGRES_SOURCE_RELATION_CHANGED",
+        "source_relation_conflict",
+    ),
+    (
+        "POSTGRES_SOURCE_RELATION_MISSING",
+        "source_relation_missing",
+    ),
     ("POSTGRES_SOURCE_UNIQUE", "source_key_duplicate"),
+    (
+        "POSTGRES_SOURCE_VIEW_NOT_POPULATED",
+        "source_view_rows_missing",
+    ),
+    (
+        "POSTGRES_SOURCE_VIEW_READ_TWICE",
+        "view_read_twice_not_admitted",
+    ),
     ("POSTGRES_TRANSACTION_CHANGED", "transaction_mismatch"),
     (
         "POSTGRES_TRANSACTION_NOT_ESTABLISHED",
         "transaction_missing",
     ),
     ("POSTGRES_TRANSACTION_STATUS", "transaction_status_mismatch"),
-    ("PREMISE_VERIFY_KEYS", "premise_verify_not_admitted"),
+    ("PREMISE_VERIFY", "premise_verify_not_admitted"),
     ("PUBLIC_ACCESS_REQUIRED", "access_missing"),
     ("PUBLIC_ACCESS_TYPE", "access_type_mismatch"),
     ("PUBLIC_BATCH_CLOSED", "closed_batch_not_admitted"),
@@ -624,6 +746,7 @@ pub const _PUBLIC_WORDS: &[(&str, &str)] = &[
         "PUBLIC_R2_COMPUTED_GROUP_KEY",
         "recovery_group_key_not_admitted",
     ),
+    ("PUBLIC_R2_MEASURE_PLAN", "measure_plan_not_admitted"),
     ("PUBLIC_R2_ORDER_KEY", "recovery_order_key_not_admitted"),
     ("PUBLIC_R2_PAIRED_FORM", "recovery_paired_form_not_admitted"),
     (
@@ -659,6 +782,9 @@ pub const _PUBLIC_WORDS: &[(&str, &str)] = &[
     ("PUBLIC_WORKSPACE_IDENTITY", "workspace_identity_mismatch"),
     ("PUBLIC_WORKSPACE_REFERENCE", "workspace_reference_mismatch"),
     ("PUBLIC_WORKSPACE_ROOT", "workspace_root_mismatch"),
+    ("RECONCILIATION_EXTENT", "recovery_source_mismatch"),
+    ("RECONCILIATION_MISMATCH", "recovery_source_mismatch"),
+    ("RECONCILIATION_PREMATURE_END", "recovery_source_mismatch"),
     ("REFERENCE_SINK_BUDGET", "sink_budget_mismatch"),
     ("REFERENCE_SINK_BUSY", "busy_seconds_type_mismatch"),
     ("REFERENCE_SINK_EPOCH", "sink_epoch_mismatch"),
@@ -666,10 +792,12 @@ pub const _PUBLIC_WORDS: &[(&str, &str)] = &[
     ("REFERENCE_SINK_NAMESPACE", "sink_namespace_mismatch"),
     ("REFERENCE_SINK_RETENTION", "sink_retention_mismatch"),
     ("REFERENCE_SINK_ROOT", "sink_root_mismatch"),
+    ("REFINEMENT_BATCH_LIMIT", "batch_limit_exceeded"),
     (
         "REFINEMENT_COMPARISON_DOMAIN",
         "refinement_comparison_not_admitted",
     ),
+    ("REFINEMENT_COORDINATE_DOMAIN", "result_value_out_of_range"),
     (
         "REFINEMENT_EXPRESSION_BLOCK_READ",
         "refinement_relation_read_not_admitted",
@@ -678,18 +806,24 @@ pub const _PUBLIC_WORDS: &[(&str, &str)] = &[
         "REFINEMENT_LATERAL_JOIN",
         "refinement_lateral_join_not_admitted",
     ),
+    ("REFINEMENT_METADATA", "result_metadata_mismatch"),
     ("REFINEMENT_NATIVE_SQL", "refinement_sql_not_admitted"),
+    ("REFINEMENT_NULL_COORDINATE", "result_null_found"),
     (
         "REFINEMENT_RESOURCE_LIMIT",
         "refinement_resource_limit_exceeded",
     ),
+    ("REFINEMENT_WINDOW_FUNCTION", "refinement_sql_not_admitted"),
     ("SINK_BUDGET", "sink_budget_limit_exceeded"),
+    ("SINK_BUDGET_BOUND", "sink_budget_out_of_range"),
+    ("SINK_BUSY", "sink_in_use_conflict"),
     ("SINK_CONTRACT", "sink_contract_mismatch"),
     ("SINK_IDENTITY", "sink_identity_mismatch"),
     ("SINK_IN_PROCESS", "sink_open_conflict"),
     ("SINK_SETTINGS", "sink_settings_mismatch"),
+    ("SINK_SPACE", "local_disk_limit_exceeded"),
+    ("SOURCE_COLLATION", "source_collation_mismatch"),
     ("SQLITE_BUILD", "engine_build_mismatch"),
-    ("SQLITE_BUNDLE_ENTRY", "bundle_dialect_not_admitted"),
     ("SQLITE_FILE_ENCODING", "file_encoding_mismatch"),
     ("SQLITE_FILE_IN_PROCESS", "file_open_conflict"),
     ("SQLITE_FILE_LIMIT", "file_size_limit_exceeded"),
@@ -697,18 +831,32 @@ pub const _PUBLIC_WORDS: &[(&str, &str)] = &[
     ("SQLITE_INTEGER_OVERFLOW", "int_overflow"),
     ("SQLITE_RESULT_CHECK", "result_value_mismatch"),
     ("SQLITE_SESSION_CONTEXT", "session_setting_mismatch"),
+    ("SQLITE_SOURCE_COLUMN_MISSING", "source_column_missing"),
+    ("SQLITE_SOURCE_COLUMN_TYPE", "source_column_type_mismatch"),
     ("SQLITE_SOURCE_COLUMNS", "source_columns_mismatch"),
     ("SQLITE_SOURCE_INTEGRITY", "source_integrity_failed"),
     ("SQLITE_SOURCE_LIMIT", "source_row_limit_exceeded"),
     ("SQLITE_SOURCE_NULL", "source_null_found"),
     ("SQLITE_SOURCE_OBJECT", "source_object_mismatch"),
+    ("SQLITE_SOURCE_RELATION_MISSING", "source_relation_missing"),
     ("SQLITE_SOURCE_UNIQUE", "source_key_duplicate"),
     ("SQLITE_SOURCE_VALUES", "source_value_out_of_range"),
+    ("SQLITE_SOURCE_VIEW_BYTES", "view_resource_limit_exceeded"),
+    ("SQLITE_SOURCE_VIEW_CALL", "view_call_not_admitted"),
+    (
+        "SQLITE_SOURCE_VIEW_EXPRESSION",
+        "view_expression_not_admitted",
+    ),
+    ("STORE_FULL", "local_disk_limit_exceeded"),
+    ("STORE_LIMIT", "workspace_record_limit_exceeded"),
     ("VALUE_DOMAIN", "result_value_out_of_range"),
+    ("WORKSPACE_BUDGET", "workspace_budget_limit_exceeded"),
+    ("WORKSPACE_BUDGET_BOUND", "workspace_budget_out_of_range"),
     ("WORKSPACE_BUSY_BOUND", "busy_seconds_out_of_range"),
     ("WORKSPACE_IN_PROCESS", "workspace_open_conflict"),
     ("WORKSPACE_PROFILE_PLATFORM", "workspace_platform_mismatch"),
     ("WORKSPACE_PROFILE_SQLITE", "workspace_engine_mismatch"),
+    ("WORKSPACE_SPACE", "local_disk_limit_exceeded"),
 ];
 
 /// The classes of `_OWNER_ERRORS` (py 179), as `(type.__module__, type.__name__)`: the private owner
@@ -770,47 +918,78 @@ const VIEW_SOURCE_ERROR: (&str, &str) = (
     "ViewSourceError",
 );
 
-/// `_DUCKDB_GUARDS` (py 204): the detail word of a checked DuckDB `Float` operation's error, or of
-/// DuckDB's own error for a `Decimal` past its type, keyed by its exception class name and `args`
-/// (a batch read raises it as `OSError`).
+/// `_DUCKDB_GUARDS` (py 204): the detail word of a checked DuckDB operation's error, of
+/// DuckDB's own error for a `Decimal` past its type or of an exceeded `memory_limit`, keyed by its
+/// exception class name and `args`.
 fn _duckdb_guard(name: &str, args: &[Option<String>]) -> Option<&'static str> {
     use pietto_emit::_project::project_duckdb_sql::{
-        FLOAT_OVERFLOW, FLOAT_QUOTIENT_UNDERFLOW, FLOAT_UNDERFLOW, FLOAT_ZERO_DIVISOR,
+        DECIMAL_OVERFLOW, FLOAT_OVERFLOW, FLOAT_QUOTIENT_UNDERFLOW, FLOAT_UNDERFLOW,
+        FLOAT_ZERO_DIVISOR,
     };
-    use pietto_sql::sql::failures::DATE_OUT_OF_RANGE;
-    let raised = |class: &str| name == class || name == "OSError";
+    use pietto_sql::sql::failures::{
+        DATE_OUT_OF_RANGE, DUCKDB_DECIMAL_DIVISION_BY_ZERO, DURATION_DIVISION_BY_ZERO,
+        DURATION_OVERFLOW, INSTANT_OUT_OF_RANGE, LOCAL_TIME_DUPLICATE, LOCAL_TIME_MISSING,
+        TIMESTAMP_OUT_OF_RANGE,
+    };
     let [Some(text)] = args else { return None };
-    let out_of_range =
-        |text: &str| text.starts_with("Overflow in ") && text.contains(" of DECIMAL(");
+    if name == "OutOfMemoryException" {
+        return Some("memory_limit_exceeded");
+    }
+    // A sum of Decimals runs in HUGEINT and then has to fit in DECIMAL(38), and a quotient is
+    // computed in the 128 bits that hold a DECIMAL.
+    let out_of_range = |text: &str| {
+        text == "Overflow in repeated aggregate state combine"
+            || text.starts_with("Overflow in ")
+                && (text.contains(" of DECIMAL(") || text.contains(" of INT128 ("))
+            || text.starts_with("Overflow in SUM of DECIMAL: ")
+            || text.starts_with("Overflow in HUGEINT ")
+    };
     let conversion = |text: &str| {
         text.starts_with("Casting value \"")
             && text.contains(" to type DECIMAL(")
             && text.contains(") failed: value is out of range!")
             || text.starts_with("Could not cast value ") && text.contains(" to DECIMAL(")
+            || text.ends_with(" is out of range for type INT128")
     };
-    if raised("OutOfRangeException")
+    if name == "OutOfRangeException"
         && text
             .strip_prefix("Out of Range Error: ")
             .is_some_and(out_of_range)
-        || raised("ConversionException")
+        || name == "ConversionException"
             && text
                 .strip_prefix("Conversion Error: ")
                 .is_some_and(conversion)
     {
         return Some("decimal_overflow");
     }
-    if !raised("InvalidInputException") {
+    if name != "InvalidInputException" {
         return None;
     }
     let text = text.strip_prefix("Invalid Input Error: ")?;
-    if text == FLOAT_OVERFLOW {
+    if text == DECIMAL_OVERFLOW {
+        Some("decimal_overflow")
+    } else if text == FLOAT_OVERFLOW {
         Some("float_overflow")
     } else if text == FLOAT_UNDERFLOW || text == FLOAT_QUOTIENT_UNDERFLOW {
         Some("float_underflow")
     } else if text == FLOAT_ZERO_DIVISOR {
         Some("float_division_by_zero")
+    } else if text == DUCKDB_DECIMAL_DIVISION_BY_ZERO {
+        Some("decimal_division_by_zero")
     } else if text == DATE_OUT_OF_RANGE {
         Some("date_out_of_range")
+    } else if text == TIMESTAMP_OUT_OF_RANGE {
+        Some("timestamp_out_of_range")
+    } else if text == INSTANT_OUT_OF_RANGE {
+        Some("instant_out_of_range")
+    } else if text == DURATION_OVERFLOW {
+        Some("duration_overflow")
+    } else if text == DURATION_DIVISION_BY_ZERO {
+        Some("duration_division_by_zero")
+    } else if text == LOCAL_TIME_MISSING {
+        Some("local_time_missing")
+    } else if text == LOCAL_TIME_DUPLICATE {
+        Some("local_time_duplicate")
     } else if text.starts_with("Division by zero in expression (") {
         // DuckDB's own error, which only the `//` and `%` of an `Int` raise.
         Some("int_division_by_zero")
@@ -880,6 +1059,12 @@ fn _registered(word: &str, code: Option<&str>) -> bool {
         })
 }
 
+/// Whether a failure with `code` can have `word`: a failure past the deadline keeps the word of
+/// its own cause.
+pub(crate) fn registered(word: &str, code: &str) -> bool {
+    _registered(word, Some(code).filter(|code| *code != "PIE-R3001"))
+}
+
 fn _word_of(code: &str, label: &str) -> String {
     let (head, params) = label.split_at(label.find(':').unwrap_or(label.len()));
     if head.starts_with(|c: char| c.is_ascii_lowercase()) {
@@ -946,6 +1131,8 @@ pub struct Raised {
     pub text: String,
     /// `isinstance(error, ImportError)`.
     pub import_error: bool,
+    /// The label of the result column whose value was refused.
+    pub column: Option<String>,
 }
 
 impl Raised {
@@ -960,6 +1147,7 @@ impl Raised {
             sqlite_errorcode: None,
             text: word.to_owned(),
             import_error: false,
+            column: None,
         }
     }
 
@@ -983,9 +1171,17 @@ impl From<&pietto_plan::_project::project_sql_plan::Raised> for Raised {
         .find(|(_, name)| *name == error.class)
         .map_or("builtins", |(module, _)| module);
         let mut raised = Self::new((module, error.class), &error.message);
+        // A binding's label, or that of a bound of a collection, can have a sentence behind it,
+        // which explains the refusal.
+        if let Some((label, text)) = error.message.split_once(": ")
+            && (error.class == "BindingError" || label == "COLLECTION_RESOURCE_LIMIT")
+        {
+            raised.args = Some(vec![Some(label.to_owned()), Some(text.to_owned())]);
+        }
         // shortcut: the builtin ImportError classes only (a driver's own ImportError subclass is
         // propagated by `pinned_modules` under its class name). Upgrade if a cell raises one.
         raised.import_error = matches!(error.class, "ImportError" | "ModuleNotFoundError");
+        raised.column.clone_from(&error.column);
         raised
     }
 }
@@ -994,14 +1190,9 @@ impl From<pietto_results::_project::project_result_contract::Raise> for Box<Rais
     /// What a result owner raises: `ResultError`, `ScalarMeaningError`, PyArrow's `ArrowInvalid`,
     /// or a builtin.
     fn from(error: pietto_results::_project::project_result_contract::Raise) -> Self {
-        use pietto_plan::_project::project_sql_plan::Raised as PlanRaised;
-        use pietto_results::_project::project_result_contract::Raise;
-        let plan = match error {
-            Raise::Result(error) => PlanRaised::new("ResultError", &error.category),
-            Raise::Meaning(error) => PlanRaised::new("ScalarMeaningError", &error.category),
-            Raise::Other(error) => error,
-        };
-        Box::new(Raised::from(&plan))
+        Box::new(Raised::from(
+            &pietto_exec::_project::project_execution::results_raised(error),
+        ))
     }
 }
 
@@ -1026,6 +1217,15 @@ impl From<&pietto_jobs::_project::project_job_workspace::JobError> for Raised {
             ),
             JobError::Py(error) => Self::new(("builtins", error.kind.name()), &error.message),
             JobError::Raised(error) => Self::from(error),
+            JobError::Driver {
+                module,
+                sqlstate,
+                error,
+            } => {
+                let mut raised = Self::new((module, error.class), &error.message);
+                raised.sqlstate = sqlstate.clone();
+                raised
+            }
             JobError::Os(error) => {
                 let mut raised = Self::new(("builtins", os_error_class(error)), &error.to_string());
                 // shortcut: `str(e)` has no file name and `args` no errno item; only the class is
@@ -1138,8 +1338,15 @@ pub struct Failure {
     pub phase: Option<String>,
     pub sqlstate: Option<String>,
     pub cause: Option<String>,
-    /// Verified identifiers only. Never interpolate them into the error text.
-    pub duplicate_key: Option<std::sync::Arc<RelationKey>>,
+    /// The relation and column at fault, by names of the query and its schema; never a value.
+    pub premise: Option<std::sync::Arc<FailedPremise>>,
+    /// Of a PIE-R3005 that a value of one result column caused, the column's label, and of a
+    /// `time_zone_missing` that a route found before the statement, the time zone.
+    pub column: Option<String>,
+    /// The name and the kind of the data rule that `check()` was running.
+    pub rule: Option<(String, String)>,
+    /// What the error text says in place of its code's explanation.
+    pub explanation: Option<String>,
 }
 impl Failure {
     /// The failure that a public call raises. A debug build stops at a word that its row in the
@@ -1147,8 +1354,7 @@ impl Failure {
     /// cause under PIE-R3001.
     pub fn raised(self) -> Box<Self> {
         debug_assert!(
-            self.code == "PIE-R3001"
-                || (self.detail.as_deref()).is_none_or(|word| _registered(word, Some(&self.code))),
+            (self.detail.as_deref()).is_none_or(|word| registered(word, &self.code)),
             "{self:?} is not registered with its code in pietto_diag::details"
         );
         Box::new(self)
@@ -1158,24 +1364,54 @@ impl Failure {
     /// (only a caller-built `Failure` can hold one).
     pub fn __str__(&self) -> Option<String> {
         let explanation = code_entry(&self.code)?[1];
-        let sqlite_build;
-        let explanation = if self.code == "PIE-R2002"
-            && self.detail.as_deref() == Some("engine_build_mismatch")
-        {
-            sqlite_build = sqlite_build_explanation();
-            sqlite_build.as_str()
-        } else {
-            explanation
+        let own = match (&*self.code, self.detail.as_deref()) {
+            ("PIE-R2002", Some("engine_build_mismatch")) => Some(sqlite_build_explanation()),
+            ("PIE-R1002", Some(detail)) if input_explanation(detail).is_some() => {
+                input_explanation(detail).map(str::to_owned)
+            }
+            ("PIE-R2004", Some(detail)) => sqlite_open_explanation(detail).map(str::to_owned),
+            ("PIE-R2007", Some("source_value_out_of_range")) if self.in_sqlite() => {
+                Some(self.sqlite_value_explanation().to_owned())
+            }
+            ("PIE-R3003", Some("collection_limit_exceeded")) => Some(
+                "the statement makes a value that is longer than PostgreSQL holds, 1 GB: collect \
+                 fewer rows, or read the elements as rows of a query of their own"
+                    .to_owned(),
+            ),
+            ("PIE-R3003", Some("decimal_overflow")) if self.premise.is_some() => Some(
+                "a value of the column, or a total of its values, has more decimal places or digits \
+                 than its field, or is NaN or infinite: declare the field with more digits, or round \
+                 the values in a view"
+                    .to_owned(),
+            ),
+            (_, Some("source_type_not_admitted")) => {
+                Some(type_explanation(self.premise.as_deref()))
+            }
+            (_, Some(detail)) => premise_explanation(detail)
+                .or_else(|| workspace_explanation(detail))
+                .map(str::to_owned)
+                .or_else(|| sqlite_explanation(detail))
+                .or_else(|| resources_explanation(detail)),
+            _ => None,
         };
-        let context: Vec<String> = [
-            ("detail", &self.detail),
-            ("phase", &self.phase),
-            ("sqlstate", &self.sqlstate),
-            ("cause", &self.cause),
-        ]
-        .into_iter()
-        .filter_map(|(name, value)| value.as_ref().map(|value| format!("{name}={value}")))
-        .collect();
+        let explanation = (self.explanation.as_deref())
+            .or_else(|| self.premise.as_ref()?.view.as_ref()?.explanation.as_deref())
+            .or(own.as_deref())
+            .unwrap_or(explanation);
+        let word = |(name, value): (&str, &Option<String>)| {
+            value.as_ref().map(|value| format!("{name}={value}"))
+        };
+        let mut context: Vec<String> = word(("detail", &self.detail)).into_iter().collect();
+        context.extend(self.place());
+        context.extend(
+            [
+                ("phase", &self.phase),
+                ("sqlstate", &self.sqlstate),
+                ("cause", &self.cause),
+            ]
+            .into_iter()
+            .filter_map(word),
+        );
         let text = format!("{} {}: {explanation}", self.code, self.category);
         Some(if context.is_empty() {
             text
@@ -1183,6 +1419,65 @@ impl Failure {
             format!("{text} ({})", context.join(", "))
         })
     }
+
+    /// Whether the source at fault is a table of the `sqlite_file` route, whose namespace is always
+    /// `main`; a source of the DuckDB route has `arrow`.
+    fn in_sqlite(&self) -> bool {
+        (self.premise.as_ref()).is_some_and(|premise| premise.namespace == "main")
+    }
+
+    /// What to change where rows of a SQLite table hold what the field of their column does not
+    /// read: values of another type, or of its own and outside its domain.
+    fn sqlite_value_explanation(&self) -> &'static str {
+        if (self.premise.as_ref()).is_some_and(|premise| premise.types.is_some()) {
+            "rows of the column hold a value of another type than its field reads, which SQLite \
+             admits in a view and in a table that is not STRICT: find them with typeof() and repair \
+             them, or leave the field out of the query"
+        } else {
+            "a value of the column is not one that the contract admits: correct the data, or the \
+             contract's domain or length; sqlite_file reads a Date as the text YYYY-MM-DD, and a \
+             Timestamp or an Instant as YYYY-MM-DD HH:MM:SS.ffffff, always with six decimal places"
+        }
+    }
+
+    /// The names of the data at fault, each under its attribute of the package's `Failure`.
+    fn place(&self) -> Vec<String> {
+        let mut place = Vec::new();
+        if let Some(premise) = &self.premise {
+            place.push(format!(
+                "relation={:?}.{:?}",
+                premise.namespace, premise.name
+            ));
+            match &premise.subject {
+                PremiseSubject::Relation => {}
+                PremiseSubject::Field(field) => place.push(format!("field={field:?}")),
+                PremiseSubject::Key(key) => {
+                    let key: Vec<_> = key.iter().map(|field| format!("{field:?}")).collect();
+                    place.push(format!("key_fields=({})", key.join(", ")));
+                }
+            }
+            place.extend(premise.count.map(|count| format!("count={count}")));
+            if let Some((found, expected)) = &premise.types {
+                place.push(format!("found_type={found:?}"));
+                place.extend((expected.iter()).map(|stated| format!("expected_type={stated:?}")));
+            }
+            let function = premise.view.as_ref().and_then(|v| v.function.as_ref());
+            place.extend(function.map(|name| format!("function={name:?}")));
+        } else if let Some(column) = &self.column {
+            place.push(format!("field={column:?}"));
+        }
+        place.extend(self.rule.as_ref().map(|(rule, _)| format!("rule={rule:?}")));
+        place
+    }
+}
+
+/// The explanation of `source_type_not_admitted`, where the failure has no longer one of its own.
+fn type_explanation(premise: Option<&FailedPremise>) -> String {
+    premise.and_then(|premise| premise.type_explanation(false)).unwrap_or_else(|| {
+        "a column that this query reads has a type that no contract storage describes: leave the column \
+         out of the query"
+            .to_owned()
+    })
 }
 
 /// PIE-R2002's explanation for `engine_build_mismatch`: the SQLite built into the wheel, which no driver
@@ -1201,7 +1496,322 @@ fn sqlite_build_explanation() -> String {
     )
 }
 
-fn code_entry(code: &str) -> Option<&'static [&'static str]> {
+/// Whether `detail` is the word of a failure about one relation, which its owner then names, or can
+/// be one about a column of it.
+pub fn names_source(detail: &str) -> bool {
+    detail.starts_with("source_")
+        || detail.starts_with("view_")
+        || detail.starts_with("policy_")
+        || matches!(detail, "premise_scope_mismatch" | "decimal_overflow")
+}
+
+/// The explanation of a caller's table that does not fit the query: what to change.
+fn input_explanation(detail: &str) -> Option<&'static str> {
+    Some(match detail {
+        "source_relation_missing" => {
+            "no input has the name of this relation, which the query reads: give a DuckDBArrowInput \
+             with this name"
+        }
+        "source_column_missing" => {
+            "the input's table has no such column, which the query reads: add it to the table, or \
+             correct the contract's column"
+        }
+        "source_column_type_mismatch" => {
+            "the column has another Arrow type than the contract's storage: cast the column, or \
+             correct the contract"
+        }
+        "source_schema_mismatch" => {
+            "the query reads no relation of this name, two inputs have it, or two columns of the \
+             table have the name of this field"
+        }
+        _ => return None,
+    })
+}
+
+/// The explanation of a relation, column or declared fact of the data that the database does not
+/// have, or does not prove, as the contract states it: what to change. The failure's fields name
+/// the relation and the field or key.
+fn premise_explanation(detail: &str) -> Option<&'static str> {
+    Some(match detail {
+        "time_zone_missing" => {
+            "the server has no rules for a time zone that the query names: load MySQL's time zone \
+             tables with mysql_tzinfo_to_sql, update the server's time zone data, or name another \
+             zone"
+        }
+        "source_relation_missing" => {
+            "the database has no such relation, or this user may not see it: correct the binding's \
+             name, or restore the relation"
+        }
+        "source_relation_conflict" => {
+            "another session truncated, rewrote or replaced the relation, changed its row security, or \
+             did so to a relation below it, while the attempt opened: run it again; with SELECT on the \
+             whole table the attempt locks it first, but no materialized view, which REFRESH ... \
+             CONCURRENTLY leaves readable"
+        }
+        "source_column_missing" => {
+            "a column that the query reads is not in the relation, or this user may not see it: \
+             correct the binding's column, or restore the column or the user's privilege; `pietto \
+             contract check` lists each difference"
+        }
+        "source_column_type_mismatch" => {
+            "a column's type is not the one that the contract states: state the column's own type, \
+             in the contract's storage and the shape's field; where no storage describes that type, \
+             leave the column out of the query, or give it another type; `pietto contract check` lists \
+             each difference"
+        }
+        "source_generated_column_not_admitted" => {
+            "the query, or a view that it reads, names a VIRTUAL generated column of a MySQL table, \
+             or each column of the expression of an indexed generated column that does not hold \
+             the expression's values: store the VIRTUAL column or leave it out; give the indexed \
+             one, and each CAST in it, a type that holds the value, or drop its index"
+        }
+        "source_enum_labels_mismatch" => {
+            "an enum column has other labels than the contract states, or sorts them in another \
+             order: write the contract's `labels` and the enum of the module in the order of the \
+             database, which `pietto contract draft --replace NAME` reads"
+        }
+        "source_null_unproven" => {
+            "the database's catalog does not prove that a field declared without None holds no \
+             NULL: add a NOT NULL constraint and validate it, declare the field with None, or, with \
+             execute() or check(), pass verify=\"data\" to check the data"
+        }
+        "source_null_found" => {
+            "a field declared without None holds NULL: declare it with None, or remove those rows"
+        }
+        "source_key_unproven" => {
+            "the database's catalog does not prove a unique key that the query relies on: add the \
+             key to the table, take it out of the shape, or, with execute() or check(), pass \
+             verify=\"data\" to check the data"
+        }
+        "source_key_duplicate" => {
+            "rows are equal in a unique key that the query relies on: remove the duplicates, or \
+             take the key out of the shape"
+        }
+        "source_value_out_of_range" => {
+            "a value of the column is not one that the contract admits: correct the data, or the \
+             contract's domain or length"
+        }
+        "source_collation_mismatch" => {
+            "a Text column has another collation than the emission contract declares: declare the \
+             column's own collation in the contract. No contract can name a nondeterministic \
+             collation, and a query that reads a PostgreSQL column with one is refused, also where a \
+             view reads the column: give it a collation of pg_catalog"
+        }
+        "source_resource_limit_exceeded" => {
+            "the relations that the query reads, with those below their views, pass a bound of the \
+             check: 128 relations, 64 levels, 262,144 values in the stored query of a view that nest \
+             256 deep, or 8 MiB of catalog rows and limits.max_bytes: read smaller views, or the \
+             tables themselves"
+        }
+        "source_view_rows_missing" => {
+            "a materialized view that the query reads holds no rows yet: run REFRESH MATERIALIZED VIEW \
+             first"
+        }
+        "view_call_not_admitted" => {
+            "a view, or a generated column, that the query reads calls a function or an operator \
+             that the route does not admit: read the tables below the view, or store its rows in a \
+             table"
+        }
+        "view_expression_not_admitted" => {
+            "a view, or a generated column, that the query reads holds a form that this release does \
+             not read: read the tables below the view"
+        }
+        "view_read_twice_not_admitted" => {
+            "the server may read a view, or a table with a row security policy, more than once for \
+             the attempt, and the view or the policy may choose other rows each time: read it once, in \
+             a query of its own, and read that query twice, or join it instead of reading it in an \
+             `any`, an `in`, an `exists` or a `scalar`; on MySQL, which reads a view once for each \
+             query that names it, that query needs a limit or a distinct; for verify=\"data\" and a recoverable save, \
+             store its rows in a table"
+        }
+        "view_computed_column_not_admitted" => {
+            "MySQL may compute a column of a view for a row that an outer JOIN did not find, where it \
+             is None: JOIN a query that reads the view with a distinct or a limit, whose rows MySQL \
+             stores, or create the view with ALGORITHM=TEMPTABLE"
+        }
+        "statement_warning_found" => {
+            "MySQL gave a warning, as it does where it clamps a number, or cuts or converts a value, also in \
+             a view that the query reads, such as the CAST of a text that is no number: correct the \
+             values or the view"
+        }
+        "view_lexical_context_mismatch" => {
+            "a view was made in a session of another character set, holds a CAST AS CHAR and was made \
+             under utf8mb4_0900_bin, or compares the text of a function with another spelling of it, \
+             which the collation of the reader decides: create or replace it after SET NAMES utf8mb4, \
+             or give that text a COLLATE"
+        }
+        "source_row_security_not_admitted" => {
+            "a table that the query reads has row security, so its rows depend on the role: add \
+             {\"key\":\"row_security\",\"scope\":\"source\",\"value\":\"ROLE\"} to the source's \
+             \"premises\", with the role that reads it for ROLE"
+        }
+        "source_row_security_role_mismatch" => {
+            "the contract names another role that reads the source than the connection's: connect as \
+             that role, or write another contract"
+        }
+        "source_row_security_policy_missing" => {
+            "a table that the query reads has row security and no permissive policy for SELECT that \
+             holds for the role that reads it, so the server shows this role no row at all: write a \
+             policy for the role, or read the table as a role that has one"
+        }
+        "policy_call_not_admitted" => {
+            "a row security policy of a table that the query reads calls a function or an operator \
+             that the route does not admit: read the table as a role that the policy does not bind, \
+             or write the policy with current_user"
+        }
+        "policy_expression_not_admitted" => {
+            "a row security policy of a table that the query reads holds a form that this release \
+             does not read: read the table as a role that the policy does not bind, or write the \
+             policy with current_user"
+        }
+        "source_collation_not_admitted" => {
+            "a Text column that the query, or a view below it, reads has a collation outside the \
+             schema pg_catalog: give the column a collation of pg_catalog"
+        }
+        _ => return None,
+    })
+}
+
+/// The explanation of a failure of the store of a run, or of its sink, that the code's own text
+/// would lay on the workspace or on an argument.
+fn workspace_explanation(detail: &str) -> Option<&'static str> {
+    Some(match detail {
+        "checkpoint_mismatch" => {
+            "the checkpoint is not the latest one of the generation, which recover() goes on from: \
+             pass the checkpoint of the last reply, or the one that inspect_job() shows"
+        }
+        "internal_generation_unknown" | "internal_job_unknown" => {
+            "the workspace holds no such generation of such a job: pass the job and the generation \
+             of the reply"
+        }
+        "internal_runtime_close_unjoined" => {
+            "a step of the call has not ended, such as the wait for a cleanup or for a sink: where the \
+             reply has a cleanup, call its close() again"
+        }
+        "local_disk_limit_exceeded" => {
+            "the disk that holds the workspace or the reference sink has no room left: free some, or \
+             use another disk"
+        }
+        "recovery_source_mismatch" => {
+            "the source no longer gives the rows that the generation holds: start a new job with \
+             save_recoverable()"
+        }
+        "saved_attempt_limit_exceeded" => {
+            "the generation has 1024 attempts, the most that one can have: start again with a new save"
+        }
+        "saved_batch_limit_exceeded" => {
+            "the result has more batches than the 256 that one generation can hold: start again with \
+             a larger batch_rows in ExecutionLimits, up to 4096"
+        }
+        "saved_page_missing" => {
+            "the generation has no saved page to go on from: save() made it, or its \
+             save_recoverable() failed before the first page. Repair what that failure names and \
+             call save_recoverable() again"
+        }
+        "sink_budget_limit_exceeded" => {
+            "the reference sink has no room left, and keeps every row: relay into a new sink with a \
+             larger budget"
+        }
+        "sink_in_use_conflict" => {
+            "another connection held the reference sink's write lock for longer than the call waits: \
+             let it finish, or raise sink_busy_seconds"
+        }
+        sink if sink == "sink_open_conflict" || sink.starts_with("internal_sink_") => {
+            "the reference sink, not the workspace, is the cause: it could not be opened, read or \
+             written as the call asks"
+        }
+        "workspace_budget_limit_exceeded" => {
+            "the workspace has no room left: use a new workspace with a larger budget"
+        }
+        "workspace_budget_out_of_range" => {
+            "budget_bytes is not from 8 MiB to 4 GiB; no workspace was created"
+        }
+        "workspace_record_limit_exceeded" => {
+            "the workspace holds as many jobs, operations or other records as it can: use a new one"
+        }
+        _ => return None,
+    })
+}
+
+/// The explanation of a file that the `sqlite_file` route cannot open, where no server has a part.
+fn sqlite_open_explanation(detail: &str) -> Option<&'static str> {
+    Some(match detail {
+        "file_type_mismatch" => {
+            "the path that SQLiteFileInput names is no regular file with content, or a file beside it \
+             (-wal, -journal, -shm) is no regular file of its own: give the path of the database file"
+        }
+        "file_open_conflict" => {
+            "another copy of SQLite in this process, such as Python's sqlite3, may hold the file that \
+             SQLiteFileInput names open: close it there, or execute in another process"
+        }
+        "engine_call_failed:26" => {
+            "the file that SQLiteFileInput names is no SQLite database, or an encrypted or damaged \
+             one: give the path of the database file"
+        }
+        _ if detail.starts_with("engine_call_failed:") => {
+            "SQLite could not open the file that SQLiteFileInput names, and the detail has its \
+             extended result code: check the file, its permissions, its directory's and its locks"
+        }
+        _ => return None,
+    })
+}
+
+/// The explanation of a file or table that the `sqlite_file` route does not read.
+pub(crate) fn sqlite_explanation(detail: &str) -> Option<String> {
+    use crate::execution::_sqlite::{MAX_FILE_BYTES, MAX_SOURCE_ROWS};
+    Some(match detail {
+        "file_size_limit_exceeded" => format!(
+            "the file that SQLiteFileInput names, with its -wal file, has more than {MAX_FILE_BYTES} bytes (128 MiB), \
+             the most that sqlite_file reads: give a smaller file, or run the \
+             SQL of `pietto emit-sql` with a driver of your own"
+        ),
+        "source_row_limit_exceeded" => {
+            format!(
+                "the table or view has more than {MAX_SOURCE_ROWS} rows, the most that sqlite_file reads"
+            )
+        }
+        "source_object_mismatch" => {
+            "sqlite_file reads a table or a view of the file's main schema in the letter case of the \
+             contract's name, but no virtual table and no table one of whose indexes has an \
+             expression or a WHERE clause"
+                .to_owned()
+        }
+        "source_columns_mismatch" => {
+            "sqlite_file reads a table without generated or hidden columns".to_owned()
+        }
+        "source_integrity_failed" => {
+            "SQLite's PRAGMA integrity_check finds a fault in the table: repair or restore the file"
+                .to_owned()
+        }
+        _ => return None,
+    })
+}
+
+/// The explanation of a failure that the caller's `DuckDBArrowResources` decides: its figures and
+/// what to change.
+fn resources_explanation(detail: &str) -> Option<String> {
+    use pietto_emit::_project::project_duckdb_contract::{
+        INPUT_BYTES_CEILING, INPUT_BYTES_DEFAULT, MEMORY_BYTES_CEILING, MEMORY_BYTES_DEFAULT,
+        THREADS_CEILING,
+    };
+    Some(match detail {
+        "capture_limit_exceeded" => format!(
+            "the Arrow columns that the query reads measure more than input_bytes, {INPUT_BYTES_DEFAULT} by default; \
+             give smaller tables or raise it with resources=DuckDBArrowResources(input_bytes=...), up to {INPUT_BYTES_CEILING}"
+        ),
+        "memory_limit_exceeded" => format!(
+            "DuckDB needs more than memory_bytes, {MEMORY_BYTES_DEFAULT} by default, and writes nothing to disk; \
+             raise it with resources=DuckDBArrowResources(memory_bytes=...), up to {MEMORY_BYTES_CEILING}, or read fewer rows"
+        ),
+        "resources_out_of_range" => format!(
+            "in DuckDBArrowResources input_bytes is an int from 1 to {INPUT_BYTES_CEILING}, memory_bytes a multiple of 1073741824 \
+             up to {MEMORY_BYTES_CEILING} and threads an int from 1 to {THREADS_CEILING}"
+        ),
+        _ => return None,
+    })
+}
+
+pub(crate) fn code_entry(code: &str) -> Option<&'static [&'static str]> {
     CODES
         .iter()
         .find(|(key, _)| *key == code)
@@ -1226,7 +1836,10 @@ pub fn failure(
         phase: phase.map(str::to_owned),
         sqlstate: sqlstate.map(str::to_owned),
         cause: cause.map(str::to_owned),
-        duplicate_key: None,
+        premise: None,
+        column: None,
+        rule: None,
+        explanation: None,
     }
 }
 
@@ -1342,6 +1955,13 @@ impl CompileRejected {
 pub fn category_word(error: &Raised) -> Option<String> {
     match error.args.as_deref() {
         Some([Some(word)]) if error.is_in(_OWNER_ERRORS) && _word(word) => Some(word.clone()),
+        // The explanation of a refused value or of a bound stands behind this one.
+        Some([Some(word), Some(_)])
+            if error.name == "BindingError" && word == "BINDING_INVALID"
+                || word == "COLLECTION_RESOURCE_LIMIT" =>
+        {
+            Some(word.clone())
+        }
         _ => None,
     }
 }
@@ -1370,7 +1990,11 @@ pub fn request_failure(error: &Raised, preparing: bool) -> Failure {
         _ if preparing && error.is(("builtins", "RecursionError")) => "PIE-R1004",
         _ => "PIE-R1999",
     };
-    failure(code, word.as_deref(), None, None, Some(&error.name))
+    let mut failed = failure(code, word.as_deref(), None, None, Some(&error.name));
+    if let (Some(_), Some([_, explanation])) = (&word, error.args.as_deref()) {
+        failed.explanation.clone_from(explanation);
+    }
+    failed
 }
 
 /// `str.isupper()`. shortcut: cased letters by general category only (Lu cased; Ll, Lt not upper),
@@ -1426,6 +2050,7 @@ pub fn sink_failure(error: &Raised) -> Failure {
     let code = if matches!(
         text,
         "SINK_BUDGET"
+            | "SINK_BUDGET_BOUND"
             | "SINK_BUSY"
             | "SINK_CONTRACT"
             | "SINK_IDENTITY"
@@ -1471,14 +2096,11 @@ fn _raised_word(text: &str) -> Option<String> {
 /// py: `execution/_errors.py:489`
 pub fn native_word(error: &Raised) -> Option<String> {
     let root = error.module.split('.').next().unwrap_or_default();
-    // MySQL names a temporary table of its own by its file, `Table './tmp/#sql1_d_1fc3'`, and a
-    // table that a query reads by its database, `Table 'app.orders'`.
     if root == "mysql"
         && let Some(missing) = error.text.strip_prefix("1146 (42S02): ")
-        && ["/#sql", "\\#sql"]
-            .iter()
-            .any(|file| missing.contains(file))
+        && own_temporary_table(missing)
     {
+        // server fault: second-read-without-memory
         return Some("temporary_table_memory_limit_exceeded".to_owned());
     }
     if error.is(("builtins", "OSError")) || matches!(root, "duckdb" | "_duckdb") {
@@ -1501,13 +2123,80 @@ pub fn native_word(error: &Raised) -> Option<String> {
     Some(format!("SQLITE_ERRORCODE_{code}"))
 }
 
+/// The detail word of a limit of the database server that ended a statement, by MySQL's error
+/// number or PostgreSQL's SQLSTATE. A number enters only where the word is true of each of its
+/// causes, whatever the statement does, and the word's row on the page names them all: 53100 is a
+/// full disk or a full `/dev/shm`. PostgreSQL's 54000 (any fixed limit) and MySQL's 3 (any error of
+/// a file) have none here; where the statement makes a collection, 54000 has the collection's
+/// (`_handle::server_word`).
+pub const _SERVER_LIMITS: &[(&str, &str)] = &[
+    ("1037", "server_memory_limit_exceeded"),
+    ("53200", "server_memory_limit_exceeded"),
+    ("4082", "connection_memory_limit_exceeded"),
+    ("4081", "global_connection_memory_limit_exceeded"),
+    ("1038", "sort_memory_limit_exceeded"),
+    ("1114", "temporary_space_limit_exceeded"),
+    ("53400", "temporary_space_limit_exceeded"),
+    ("53100", "disk_space_limit_exceeded"),
+    ("1104", "join_size_limit_exceeded"),
+    ("1205", "lock_wait_limit_exceeded"),
+    ("55P03", "lock_wait_limit_exceeded"),
+    ("3024", "statement_time_limit_exceeded"),
+    ("25P04", "transaction_time_limit_exceeded"),
+    ("25P03", "transaction_idle_limit_exceeded"),
+    ("1153", "packet_size_limit_exceeded"),
+    ("1461", "prepared_statement_limit_exceeded"),
+    ("1226", "account_limit_exceeded"),
+    ("1436", "stack_depth_limit_exceeded"),
+    ("54001", "stack_depth_limit_exceeded"),
+    ("3699", "matches_time_limit_exceeded"),
+    ("3698", "matches_stack_limit_exceeded"),
+];
+
+/// The numbers and SQLSTATEs by which a server says that it ends the session: a shutdown, an
+/// inactive or killed session of MySQL; an administrator, a crash of another session, a dropped
+/// database or an idle session of PostgreSQL.
+const _ENDED_SESSIONS: &[&str] = &["1053", "3169", "4031", "57P01", "57P02", "57P04", "57P05"];
+
+/// The word of a server's error: that of [`_SERVER_LIMITS`], that of a session which the server
+/// ended or whose connection broke, or that of the read wait of `mysql_rows`, which its driver
+/// reports with MySQL's number 3024 or, for the attempt's second connection, by the class alone.
+/// No error of a driver of its own has a SQLSTATE.
+fn server_word(error: &Raised) -> Option<&'static str> {
+    let own = error.sqlstate.is_none();
+    let (number, broken) = match error.module.as_str() {
+        "mysql.connector.errors"
+            if matches!(&*error.name, "ReadTimeoutError" | "ConnectionTimeoutError") =>
+        {
+            return Some("read_wait_limit_exceeded");
+        }
+        "mysql.connector.errors" => {
+            let number = error.text.split([' ', ':']).next();
+            let lost = matches!(number, Some("2006" | "2013" | "2055"))
+                || error.text.trim_end_matches('.') == "MySQL Connection not available";
+            (number.filter(|_| !own), lost)
+        }
+        "psycopg" => {
+            let lost = ["consuming input failed: ", "sending query failed: "];
+            let lost = lost.iter().any(|text| error.text.starts_with(text));
+            (None, lost || error.text == "the connection is closed")
+        }
+        _ => (error.sqlstate.as_deref(), false),
+    };
+    if own && broken || number.is_some_and(|number| _ENDED_SESSIONS.contains(&number)) {
+        return Some("session_missing");
+    }
+    lookup(_SERVER_LIMITS, number?)
+}
+
 /// The detail word of a server's numeric error: the only kind of failure that can raise it, among
 /// those that the evidence of the statement's requirements records, else `None`. PostgreSQL gives
 /// one SQLSTATE and a translated message to several kinds, and `computing` says that a source of
 /// the statement can raise them too. MySQL's error 1690 quotes what failed: one of Pietto's
-/// guards, the first shared by an `Int` sum and an underflow, or a DOUBLE or DECIMAL value; any
-/// other `Int` operation quotes itself. A Date outside its range fails by a guard on both servers,
-/// and an `lpad` past the server's limit by another; PostgreSQL's error quotes its text.
+/// guards, the first shared by a window's `Int` sum and an underflow, or a DOUBLE or DECIMAL value;
+/// any other `Int` operation quotes itself. A Date or Timestamp outside its range fails by a guard,
+/// and an `lpad` past the server's limit by another; PostgreSQL's error quotes its text, and a time
+/// zone that the server lacks, of those that the evidence names.
 pub fn numeric_word(
     error: &Raised,
     evidence: &[(&str, &str)],
@@ -1516,26 +2205,57 @@ pub fn numeric_word(
     use pietto_emit::_project::project_sql_emission_rows::{
         TARGET_CHECKED_BINARY64 as OVERFLOW, TARGET_CHECKED_BINARY64_DIVISION as DIVISION,
         TARGET_CHECKED_BINARY64_UNDERFLOW as UNDERFLOW, TARGET_CHECKED_DECIMAL as DECIMAL,
-        TARGET_CHECKED_SIGNED64 as INT, TARGET_CHECKED_SIGNED64_DIVISION as INT_DIVISION,
-        TARGET_CHECKED_TEXT_PACKET as PACKET,
+        TARGET_CHECKED_DECIMAL_DIVISION as DECIMAL_DIVISION, TARGET_CHECKED_SIGNED64 as INT,
+        TARGET_CHECKED_SIGNED64_DIVISION as INT_DIVISION, TARGET_CHECKED_TEXT_PACKET as PACKET,
     };
     use pietto_sql::sql::failures::{
-        DATE_OUT_OF_RANGE, LPAD_RESULT_LIMIT, MYSQL_FLOAT_DIVISION_BY_ZERO, MYSQL_FLOAT_UNDERFLOW,
-        MYSQL_INT_DIVISION_BY_ZERO, MYSQL_LPAD_RESULT_LIMIT, mysql_date_raised, mysql_raised,
+        DATE_OUT_OF_RANGE, DECIMAL_MISFIT, DURATION_DIVISION_BY_ZERO, DURATION_OVERFLOW,
+        INSTANT_OUT_OF_RANGE, LOCAL_TIME_DUPLICATE, LOCAL_TIME_MISSING, LPAD_RESULT_LIMIT,
+        MYSQL_DATE_OUT_OF_RANGE, MYSQL_DECIMAL_DIVISION_BY_ZERO, MYSQL_DECIMAL_OVERFLOW,
+        MYSQL_FLOAT_DIVISION_BY_ZERO, MYSQL_FLOAT_UNDERFLOW, MYSQL_INT_DIVISION_BY_ZERO,
+        MYSQL_LOCAL_TIME_DUPLICATE, MYSQL_LOCAL_TIME_MISSING, MYSQL_LPAD_RESULT_LIMIT,
+        MYSQL_TIME_ZONE_MISSING, MYSQL_TIMESTAMP_OUT_OF_RANGE, MYSQL_UNSIGNED_RAISED,
+        TIMESTAMP_OUT_OF_RANGE, mysql_date_raised, mysql_raised, mysql_time_raised,
     };
+    use pietto_sql::sql::time_zones::postgres_zone;
     let mysql = error.module == "mysql.connector.errors";
+    let mut zones =
+        (evidence.iter()).filter_map(|(of, zone)| (*of == "time_zone").then_some(*zone));
     let kinds: &[&str] = if mysql {
         let failed = error.text.strip_prefix("1690 (22003): ")?;
-        if mysql_date_raised(failed) {
+        if let Some(word) = mysql_time_raised(failed) {
+            return Some(word);
+        }
+        let zone_failures = [
+            (MYSQL_TIME_ZONE_MISSING, "time_zone_missing"),
+            (MYSQL_LOCAL_TIME_MISSING, "local_time_missing"),
+            (MYSQL_LOCAL_TIME_DUPLICATE, "local_time_duplicate"),
+        ];
+        if let Some((_, word)) =
+            (zone_failures.iter()).find(|(number, _)| failed == mysql_raised(*number))
+        {
+            return Some(word);
+        }
+        if failed.starts_with(MYSQL_UNSIGNED_RAISED) {
+            return Some("int_overflow");
+        }
+        if failed == mysql_raised(MYSQL_TIMESTAMP_OUT_OF_RANGE) {
+            return Some("timestamp_out_of_range");
+        }
+        if mysql_date_raised(failed) || failed == mysql_raised(MYSQL_DATE_OUT_OF_RANGE) {
             return Some("date_out_of_range");
         } else if failed == mysql_raised(MYSQL_INT_DIVISION_BY_ZERO) {
             &[INT_DIVISION]
         } else if failed == mysql_raised(MYSQL_FLOAT_DIVISION_BY_ZERO) {
             &[DIVISION]
+        } else if failed == mysql_raised(MYSQL_DECIMAL_DIVISION_BY_ZERO) {
+            &[DECIMAL_DIVISION]
+        } else if failed == mysql_raised(MYSQL_DECIMAL_OVERFLOW)
+            || failed.starts_with("DECIMAL value is out of range in '")
+        {
+            &[DECIMAL]
         } else if failed == mysql_raised(MYSQL_LPAD_RESULT_LIMIT) {
             &[PACKET]
-        } else if failed.starts_with("DECIMAL value is out of range in '") {
-            &[DECIMAL]
         } else if failed == mysql_raised(MYSQL_FLOAT_UNDERFLOW) {
             &[INT, UNDERFLOW]
         } else if failed.starts_with("DOUBLE value is out of range in '") {
@@ -1545,15 +2265,42 @@ pub fn numeric_word(
         }
     } else {
         match error.sqlstate.as_deref() {
-            Some("22007") if error.text.contains(DATE_OUT_OF_RANGE) => {
+            // 22P02 of a cast to numeric.
+            Some("22P02" | "22007") if error.text.contains(DATE_OUT_OF_RANGE) => {
                 return Some("date_out_of_range");
+            }
+            // 22P02 of a cast to integer, 22007 of one to timestamp.
+            Some("22P02" | "22007") if error.text.contains(TIMESTAMP_OUT_OF_RANGE) => {
+                return Some("timestamp_out_of_range");
+            }
+            Some("22P02" | "22007") if error.text.contains(INSTANT_OUT_OF_RANGE) => {
+                return Some("instant_out_of_range");
+            }
+            Some("22P02") if error.text.contains(DECIMAL_MISFIT) => {
+                return Some("decimal_overflow");
+            }
+            Some("22P02") if error.text.contains(DURATION_OVERFLOW) => {
+                return Some("duration_overflow");
+            }
+            Some("22P02") if error.text.contains(DURATION_DIVISION_BY_ZERO) => {
+                return Some("duration_division_by_zero");
+            }
+            Some("22007") if error.text.contains(LOCAL_TIME_MISSING) => {
+                return Some("local_time_missing");
+            }
+            Some("22007") if error.text.contains(LOCAL_TIME_DUPLICATE) => {
+                return Some("local_time_duplicate");
+            }
+            // The words are those of the server's `lc_messages`, and the zone stands in all of them.
+            Some("22023") if zones.any(|zone| error.text.contains(postgres_zone(zone))) => {
+                return Some("time_zone_missing");
             }
             Some("22P02") if error.text.contains(LPAD_RESULT_LIMIT) => {
                 return Some("lpad_result_limit_exceeded");
             }
             _ if computing => return None,
             Some("22003") => &[INT, INT_DIVISION, DECIMAL, OVERFLOW, UNDERFLOW],
-            Some("22012") => &[INT_DIVISION, DIVISION],
+            Some("22012") => &[INT_DIVISION, DIVISION, DECIMAL_DIVISION],
             _ => return None,
         }
     };
@@ -1575,6 +2322,7 @@ pub fn numeric_word(
         INT_DIVISION if !kinds.contains(&INT) => Some("int_division_by_zero"),
         PACKET => Some("lpad_result_limit_exceeded"),
         DECIMAL => Some("decimal_overflow"),
+        DECIMAL_DIVISION => Some("decimal_division_by_zero"),
         _ => None,
     }
 }
@@ -1619,14 +2367,26 @@ pub fn attempt_failure(
         None if bound || state.as_deref() == Some("57014") => "PIE-R3002",
         None => "PIE-R3003",
     };
-    let detail = word.or_else(|| native_word(error));
-    failure(
+    // Under any other code something else ended the attempt, such as its deadline.
+    let server = || (code == "PIE-R3003").then(|| server_word(error))?;
+    let detail =
+        (word.clone().or_else(|| native_word(error))).or_else(|| server().map(str::to_owned));
+    let mut failed = failure(
         code,
         detail.as_deref(),
         phase,
         state.as_deref(),
         Some(&error.name),
-    )
+    );
+    if code == "PIE-R3005" {
+        failed.column.clone_from(&error.column);
+    }
+    if let (Some(_), Some([_, explanation])) = (&word, error.args.as_deref())
+        && code != "PIE-R3001"
+    {
+        failed.explanation.clone_from(explanation);
+    }
+    failed
 }
 
 /// py: `execution/_errors.py:550`: a failure the owner recorded (`record.phase`,

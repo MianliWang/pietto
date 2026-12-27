@@ -36,6 +36,7 @@ fn parsed(ast: &mut Ast, source: &str, path: &str) -> Id<Script> {
 
 /// `_module(source, path=path, position=position)` (explicit modules, parsed).
 fn module(ast: &mut Ast, source: &str, path: &str, position: i64) -> Arc<ProjectLogicalModule> {
+    let script = parsed(ast, source, path);
     Arc::new(ProjectLogicalModule {
         compilation_mode: ProjectCompilationMode::ExplicitModules,
         path: PyStr::from(path),
@@ -46,13 +47,20 @@ fn module(ast: &mut Ast, source: &str, path: &str, position: i64) -> Arc<Project
         }),
         parsed_input: Some(Arc::new(ProjectParsedInput {
             path: PyStr::from(path),
-            script: parsed(ast, source, path),
+            script,
+            written: script,
             scalar_callables: Vec::new(),
             exported_defs: Vec::new(),
             exported_relationships: Vec::new(),
             constants: Vec::new(),
+            models: Vec::new(),
             imported_relationships: Vec::new(),
+            imported_models: Vec::new(),
+            model_reads: Default::default(),
             imported_nodes: BTreeSet::new(),
+            def_calls: BTreeSet::new(),
+            def_bodies: Vec::new(),
+            rule_texts: BTreeSet::new(),
             existence_generators: Vec::new(),
             existence_values: Vec::new(),
             authored_script: None,

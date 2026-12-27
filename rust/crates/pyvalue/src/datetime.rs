@@ -75,6 +75,20 @@ impl Date {
         Ok(Self { year: year as i32, month: month as u32, day: day as u32 })
     }
 
+    /// `date.toordinal()`.
+    #[must_use]
+    pub fn to_ordinal(&self) -> i64 {
+        ymd_to_ord(self.year.into(), self.month.into(), self.day.into())
+    }
+
+    /// `date.fromordinal(ordinal)`; `None` where Python raises.
+    #[must_use]
+    pub fn from_ordinal(ordinal: i64) -> Option<Self> {
+        // `date.max.toordinal()`
+        let (year, month, day) = (1..=3_652_059).contains(&ordinal).then(|| ord_to_ymd(ordinal))?;
+        Self::new(year, month, day).ok()
+    }
+
     /// `d.isoformat()`.
     #[must_use]
     pub fn isoformat(&self) -> String {

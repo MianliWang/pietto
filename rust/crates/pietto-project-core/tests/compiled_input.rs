@@ -39,10 +39,10 @@ fn description() -> Arc<Description> {
         query: Address::new("query", 0),
         members: vec![(
             "queries".to_owned(),
-            vec![Record {
+            vec![Arc::new(Record {
                 address: Address::new("query", 0),
                 values: vec![Value::Int(1)],
-            }],
+            })],
         )],
     })
 }
@@ -55,20 +55,26 @@ fn category(result: Result<impl std::fmt::Debug, SchemaError>) -> String {
 }
 
 #[test]
-fn a_root_repeats_its_check_once_in_a_scope_and_notices_changed_records() {
+fn a_root_is_checked_once_and_notices_changed_records() {
     let counting = check(false);
     let root = CompiledProjectInput::new(description(), counting.clone()).expect("accepted");
     assert_eq!(root.records.len(), 1);
     assert_eq!(counting.calls.load(Ordering::SeqCst), 1);
-    // Outside a scope every `verify()` runs the complete check; inside one, once per root.
+    // The root keeps the mark of its complete check; a copy starts without it.
     root.verify().expect("verifies");
-    root.verify().expect("verifies");
-    assert_eq!(counting.calls.load(Ordering::SeqCst), 3);
-    entry(|| {
-        root.verify().expect("verifies");
-        root.verify().expect("verifies");
-    });
-    assert_eq!(counting.calls.load(Ordering::SeqCst), 4);
+    entry(|| root.verify().expect("verifies"));
+    assert_eq!(counting.calls.load(Ordering::SeqCst), 1);
+    let copy = CompiledProjectInput {
+        proven: Default::default(),
+        description: root.description.clone(),
+        bundle: root.bundle.clone(),
+        changed: Default::default(),
+        texts: Default::default(),
+        check: counting.clone(),
+        records: root.records.clone(),
+    };
+    Arc::new(copy).verify().expect("verifies");
+    assert_eq!(counting.calls.load(Ordering::SeqCst), 2);
 
     assert_eq!(
         category(CompiledProjectInput::new(description(), check(true))),
@@ -76,8 +82,11 @@ fn a_root_repeats_its_check_once_in_a_scope_and_notices_changed_records() {
     );
 
     let changed = Arc::new(CompiledProjectInput {
+        proven: Default::default(),
         description: root.description.clone(),
         bundle: root.bundle.clone(),
+        changed: Default::default(),
+        texts: Default::default(),
         check: counting.clone(),
         records: Default::default(),
     });

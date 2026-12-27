@@ -18,6 +18,7 @@
     clippy::enum_variant_names
 )] // Python names kept (RS-6)
 
+use std::cell::LazyCell;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::{Arc, Weak};
 
@@ -30,6 +31,7 @@ use pietto_semantic::_asof_join as asof;
 use pietto_semantic::_flat_relational_admission::availability_diagnostic;
 use pietto_semantic::py::AsofFormOrAsofRefusal;
 use pietto_semantic::semantic::aggregates::{child_expressions, contains_semantic_aggregate};
+use pietto_semantic::semantic::existence_generators::{written_binding, written_read};
 use pietto_semantic::semantic::expressions::{
     _UNKNOWN_VALUE_TYPE, infer_row_expression, is_unknown_function_call,
 };
@@ -38,9 +40,10 @@ use pietto_semantic::semantic::model::{
     RelationshipCallInfo, RowSchema, TypeKind, ValueType, ValueTypeKind,
 };
 use pietto_semantic::semantic::predicate_checks::_check_bool_expression;
+use pietto_semantic::semantic::premises::SourceKey;
 
 use crate::_project::existence_values::{
-    ProjectAnyField, ProjectAnyValue, analyze_any_values, existence_uses_for_owner,
+    ProjectAnyField, ProjectAnyValue, analyze_any_values, join_binder, join_binders,
     validate_any_values,
 };
 use crate::_project::model::ProjectRowFieldNullability;
@@ -596,7 +599,7 @@ impl ProjectJoinConditionReference {
             .filter(|binding| !qualified || (parts.len() == 2 && binding.name == parts[0]))
             .cloned()
             .collect();
-        let candidates: Vec<Arc<ProjectJoinConditionField>> = env
+        let mut candidates: Vec<Arc<ProjectJoinConditionField>> = env
             .fields
             .iter()
             .filter(|item| {
@@ -604,6 +607,16 @@ impl ProjectJoinConditionReference {
             })
             .cloned()
             .collect();
+        // As in a single file, keep collisions with the generator's own field,
+        // but never read a missing field from the row that its name hides.
+        if !qualified
+            && let Some(binder) = join_binder(ast, env.r#use.clause)
+            && !candidates
+                .iter()
+                .any(|item| Arc::ptr_eq(&item.binding, &env.r#use.target_binding))
+        {
+            candidates.retain(|item| item.binding.name != binder);
+        }
         let later: Vec<Arc<ProjectRelationBindingOccurrence>> = env.ledger.bindings
             [env.bindings.len().min(env.ledger.bindings.len())..]
             .iter()
@@ -648,21 +661,35 @@ impl ProjectJoinConditionReference {
 pub fn _reference_diagnostic(
     ast: &Ast,
     reference: &Arc<ProjectJoinConditionReference>,
+    binders: &IndexMap<String, String>,
 ) -> Arc<Diagnostic> {
     let state = reference.state;
     let span = node_span(ast, leaf_raw(&reference.expression));
     if state == ProjectJoinReferenceState::Unavailable {
-        return _diagnostic(span, "JOIN ON reference is unavailable.", PIE_S2335);
+        // Of the reads without a type, only one of an output that is None in every row has a
+        // binding whose relation reports no error.
+        let none = reference.candidates.first().and_then(|item| {
+            let binding = written_binding(&item.binding.name, binders);
+            item.input_field.evidence().none_read(binding)
+        });
+        let message = none.map_or_else(
+            || "JOIN ON reference is unavailable.".to_owned(),
+            |none| format!("JOIN ON reference is unavailable: {none}"),
+        );
+        return _diagnostic(span, &message, PIE_S2335);
     }
     let mut message = format!(
         "JOIN ON reference is {}: {}",
         state.value(),
-        semantic_joins::_text(ast, &reference.expression)
+        written_read(ast, (&reference.expression).into(), binders)
     );
     let names: Vec<String> = reference
         .candidates
         .iter()
-        .map(|item| format!("{}.{}", item.binding.name, item.input_field.evidence().name))
+        .map(|item| {
+            let binding = written_binding(&item.binding.name, binders);
+            format!("{binding}.{}", item.input_field.evidence().name)
+        })
         .collect();
     let distinct: HashSet<&String> = names.iter().collect();
     if state == ProjectJoinReferenceState::Ambiguous
@@ -847,6 +874,7 @@ impl ProjectJoinCondition {
         for row in &env.unknown_call_rows {
             value_types.insert(Expr::NameExpr(*row), _UNKNOWN_VALUE_TYPE.clone());
         }
+        let binders = LazyCell::new(|| join_binders(ast, clause_id));
         for reference in &references {
             if reference.candidates.len() == 1
                 && is_nested_relation_field(Some(&reference.candidates[0].input_field.evidence()))
@@ -854,7 +882,7 @@ impl ProjectJoinCondition {
                 // A collected relation has no value to compare (PIE-S2805).
                 diagnostics.push(_nested_reference_diagnostic(
                     ast,
-                    root,
+                    &binders,
                     &ledger,
                     &r#use,
                     &reference.expression,
@@ -862,7 +890,7 @@ impl ProjectJoinCondition {
             } else if let Some(target) = &reference.target {
                 value_types.insert(_name_expr(&reference.expression), target.value_type.clone());
             } else {
-                diagnostics.push(_reference_diagnostic(ast, reference));
+                diagnostics.push(_reference_diagnostic(ast, reference, &binders));
                 if reference.state == ProjectJoinReferenceState::Unavailable {
                     unavailable_diagnostics.push(diagnostics.last().expect("pushed").clone());
                 }
@@ -870,10 +898,13 @@ impl ProjectJoinCondition {
         }
         let mut value_type = None;
         if let Some(expression) = expression {
+            // The author wrote no such JOIN, but a test in `where`.
+            let tested = matches!(clause.kind, AuthoredJoinKind::Semi | AuthoredJoinKind::Anti);
             if contains_semantic_aggregate(ast, expression) {
+                let place = if tested { "ANY predicates" } else { "JOIN ON" };
                 diagnostics.push(_diagnostic(
                     node_span(ast, expression.raw()),
-                    "Aggregate expressions are unavailable in JOIN ON.",
+                    format!("Aggregate expressions are unavailable in {place}."),
                     PIE_S2335,
                 ));
             } else if references
@@ -911,7 +942,7 @@ impl ProjectJoinCondition {
                 if let Some(predicate_diagnostic) = _check_bool_expression(
                     ast,
                     expression,
-                    "JOIN ON",
+                    if tested { "ANY" } else { "JOIN ON" },
                     &value_types,
                     None,
                     true,
@@ -946,8 +977,8 @@ impl ProjectJoinCondition {
         };
         if clause.asof && expression.is_some() && !unavailable && !has_error(&diagnostics) {
             // A conjunct with its own error gets no form message.
-            if let Some(checked) = _asof_diagnostic(ast, &r#use, &env, &references) {
-                diagnostics.push(checked);
+            if let Err(refused) = asof_key(ast, &r#use, &env, &references) {
+                diagnostics.push(refused);
             }
         }
         let state = if has_error(&diagnostics) {
@@ -1065,14 +1096,17 @@ impl ProjectJoinCondition {
 
 /// py: `_project/project_join_conditions.py:742`
 ///
-/// An asof JOIN's form, flat inputs, time and key types and uniqueness
-/// (PIE-S2336, PIE-S2386), as a single file checks them.
-pub fn _asof_diagnostic(
+/// An asof JOIN's form, flat inputs, time and key types and uniqueness,
+/// as a single file checks them: the declared key that leaves one latest row.
+///
+/// # Errors
+/// PIE-S2336 or PIE-S2386.
+pub fn asof_key(
     ast: &Ast,
     r#use: &Arc<ProjectNonConcreteJoinUse>,
     env: &Arc<ProjectJoinConditionEnvironment>,
     references: &[Arc<ProjectJoinConditionReference>],
-) -> Option<Arc<Diagnostic>> {
+) -> Result<SourceKey, Arc<Diagnostic>> {
     let clause_id = r#use.clause;
     let clause = ast.get(clause_id);
     let target = &r#use.target_binding;
@@ -1088,7 +1122,7 @@ pub fn _asof_diagnostic(
         .unwrap_or_else(|| target.name.clone());
     let form = match asof::asof_form(ast, clause_id, &earlier, &first) {
         AsofFormOrAsofRefusal::AsofRefusal(refusal) => {
-            return Some(_diagnostic(&refusal.span, &refusal.message, "PIE-S2336"));
+            return Err(_diagnostic(&refusal.span, &refusal.message, "PIE-S2336"));
         }
         AsofFormOrAsofRefusal::AsofForm(form) => form,
     };
@@ -1098,7 +1132,7 @@ pub fn _asof_diagnostic(
                 && is_nested_relation_field(Some(&item.input_field.evidence()))
         })
     {
-        return Some(_diagnostic(
+        return Err(_diagnostic(
             &clause.span,
             "Do the asof JOIN in a query with only flat fields first.",
             "PIE-S2336",
@@ -1123,7 +1157,7 @@ pub fn _asof_diagnostic(
         let message = asof::key_type_message(canonical(left.raw()).as_deref())
             .or_else(|| asof::key_type_message(canonical(right.raw()).as_deref()));
         if let Some(message) = message {
-            return Some(_diagnostic(
+            return Err(_diagnostic(
                 &asof::conjunct_span(ast, &(*left, *right)),
                 &message,
                 "PIE-S2336",
@@ -1134,7 +1168,7 @@ pub fn _asof_diagnostic(
         canonical(form.time.0.raw()).as_deref(),
         canonical(form.time.1.raw()).as_deref(),
     ) {
-        return Some(_diagnostic(
+        return Err(_diagnostic(
             &asof::conjunct_span(ast, &form.time),
             &message,
             "PIE-S2336",
@@ -1148,8 +1182,10 @@ pub fn _asof_diagnostic(
                 OccDef::Definition(Definition::SourceDef(id)) => Some(id),
                 _ => None,
             });
-    let Some(shape_name) = source.and_then(|source| ast.get(source).shape_name.clone()) else {
-        return Some(_diagnostic(
+    let Some((source, shape_name)) =
+        source.and_then(|source| Some((source, ast.get(source).shape_name.clone()?)))
+    else {
+        return Err(_diagnostic(
             &clause.span,
             asof::ASOF_SOURCE_MESSAGE,
             "PIE-S2386",
@@ -1206,7 +1242,7 @@ pub fn _asof_diagnostic(
         }
     };
     let shape_label = shape.map_or(shape_name, |shape| ast.get(shape).name.clone());
-    if let Some(message) = asof::unique_message(
+    let key = asof::unique_key(
         ast,
         &form,
         &first,
@@ -1215,12 +1251,11 @@ pub fn _asof_diagnostic(
         &uniques,
         &earlier_fields,
         &items,
-    ) {
-        return Some(_diagnostic(&clause.span, &message, "PIE-S2386"));
-    }
+    )
+    .map_err(|message| _diagnostic(&clause.span, &message, "PIE-S2386"))?;
     if !asof::lowered(ast, clause_id) {
         // Only the latest-row test keeps one joined row; fail closed without it.
-        return Some(_diagnostic(
+        return Err(_diagnostic(
             &clause.span,
             "A project takes an asof JOIN only in a table or query without a `let NAME:` block \
              whose FROM is not a table function: do the asof JOIN in one first, and read it \
@@ -1228,7 +1263,9 @@ pub fn _asof_diagnostic(
             "PIE-S2336",
         ));
     }
-    None
+    let key = shape.and_then(|shape| ast.get(shape).uniques().get(key).copied());
+    key.map(|key| (source, key))
+        .ok_or_else(|| _diagnostic(&clause.span, asof::ASOF_SOURCE_MESSAGE, "PIE-S2386"))
 }
 
 fn shape_item_name(ast: &Ast, item: ShapeItem) -> String {
@@ -1287,7 +1324,7 @@ pub fn _key_shape(keys: &[Arc<ProjectIROutputCandidateKey>]) -> Option<Id<ShapeD
 /// row is named as written.
 fn _nested_reference_diagnostic(
     ast: &Ast,
-    root: &ConditionRoot<'_>,
+    binders: &IndexMap<String, String>,
     ledger: &Arc<ProjectRelationJoinUseLedger>,
     r#use: &Arc<ProjectNonConcreteJoinUse>,
     leaf: &NameExprOrDottedNameExpr,
@@ -1302,25 +1339,15 @@ fn _nested_reference_diagnostic(
         on_clause.map(|on| ast.get(on).expression),
         owner.let_position.is_some(),
     );
-    for existence in existence_uses_for_owner(&root.uses.semantic_result, owner) {
-        if existence.clause == r#use.clause {
-            let mut reference = None;
-            if let NameExprOrDottedNameExpr::DottedNameExpr(id) = *leaf {
-                let parts = &ast.get(id).parts;
-                if parts[0] == ast.get(existence.clause).target_binding_name {
-                    let mut written = vec![ast.get(existence.expression).binding_name.clone()];
-                    written.extend(parts[1..].iter().cloned());
-                    reference = Some(written.join("."));
-                }
-            }
-            return nested_value_diagnostic(
-                ast,
-                leaf_expression,
-                "an ANY test",
-                reference.as_deref(),
-                suggestion.as_deref(),
-            );
-        }
+    if !binders.is_empty() {
+        let reference = written_read(ast, leaf.into(), binders);
+        return nested_value_diagnostic(
+            ast,
+            leaf_expression,
+            "an ANY test",
+            Some(&reference),
+            suggestion.as_deref(),
+        );
     }
     nested_value_diagnostic(ast, leaf_expression, "JOIN ON", None, suggestion.as_deref())
 }
@@ -1770,6 +1797,12 @@ impl ProjectJoinConditionEnvironment {
 }
 
 impl ProjectJoinCondition {
+    /// Whether this is an asof JOIN: `asof_key` held for it, so each earlier row has one latest
+    /// row at most.
+    pub fn latest_one(&self, ast: &Ast) -> bool {
+        self.ready && self.expression.is_some() && ast.get(self.r#use.clause).asof
+    }
+
     /// `dataclasses.replace(condition, use=use)`: Python's `__post_init__` over this condition's
     /// root set, ledger and inputs with another use (its environment refuses a use outside the
     /// ledger). Lane l5fp-pcore3 (Q3: the refusal was not reachable from outside the module).

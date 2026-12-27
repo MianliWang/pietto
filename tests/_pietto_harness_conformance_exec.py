@@ -31,7 +31,8 @@ without being entered). A value ``{"$": KIND, "v": TEXT}`` is a ``decimal``, ``d
 
 stdout is frames ``NAME LEN\\nBYTES\\n`` (as api_driver.py): per call N ``call.N.handle`` (its repr),
 ``call.N.schema`` (the serialized Arrow schema), ``call.N.batch.K`` (an Arrow IPC stream of batch K;
-each flat fixed-width column's null slots zeroed first, as Arrow leaves their bytes undefined)
+each flat fixed-width column's null slots zeroed first, as Arrow leaves their bytes undefined;
+a ``duckdb_arrow`` call runs on one thread, as rows without ``order by`` come in any order on more)
 and ``call.N.batch.K.repr``, ``call.N.outcome`` (the Outcome fields as JSON), and ``*.error.*``
 frames for a raised exception (type, text, code, detail, failure and outcome fields). Exit 0, or 3
 when any exception was rendered. An attempt id is random (``uuid4().hex``): each one that has that
@@ -460,6 +461,8 @@ def run_call(
         )
     if "isolation" in call:
         keywords["isolation"] = call["isolation"]
+    if call["route"] == "duckdb_arrow":
+        keywords["resources"] = execution.DuckDBArrowResources(threads=1)
     try:
         handle = execution.execute(query, **keywords)
     except Exception as caught:  # rendered, never swallowed silently
@@ -974,7 +977,7 @@ def main(argv: list[str]) -> int:
         names = {} if query is None else {"query": query}
         try:
             names["bundle"] = execution.export_bundle(query)  # pyright: ignore[reportArgumentType]
-        except Exception:  # an in-process query (or none) has no bundle: a step naming it fails with KeyError('bundle')
+        except Exception:  # a package root's query (or none) has no bundle: a step naming it fails with KeyError('bundle')
             pass
         for n, step in enumerate(spec["steps"]):
             errors = session.errors

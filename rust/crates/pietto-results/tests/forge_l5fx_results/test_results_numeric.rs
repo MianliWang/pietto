@@ -9,6 +9,7 @@ use pietto_results::_project::project_arrow_result::{
 use pietto_results::_project::project_result_binding::{
     ProducerObservation, verify_producer_binding,
 };
+use pietto_results::_project::project_result_contract::Raise;
 
 use crate::forge::{
     Fixture, Policy, TARGETS, decimal, int, s, scalar_fixture, width_fixture, width_storage,
@@ -227,9 +228,23 @@ fn test_nullability_is_logical_and_no_sample_is_required() {
         }
         let expected = [Some(64), Some(64), None, None, None, None];
         assert_eq!(_widths(&f.producer, &None).expect("w"), expected);
-        Policy::default()
+        let binding = Policy::default()
             .bind(&f.producer)
             .expect("arrow-rs is linked");
+        // The batch's refusal names the first such column, whatever is wrong with its value.
+        for (value, category) in [(Value::None, "NULL"), (s("0.5"), "VALUE_DOMAIN")] {
+            let rows = Value::List(vec![Value::List(vec![value; f.producer.fields.len()])]);
+            let Err(Raise::Result(error)) =
+                build_owned_batch(&binding, &rows, &BatchLimits::default())
+            else {
+                panic!("the row was admitted")
+            };
+            let label = f.field(0).field.label.as_str();
+            assert_eq!(
+                (error.category.as_str(), error.column.as_deref()),
+                (category, Some(label))
+            );
+        }
     }
 }
 

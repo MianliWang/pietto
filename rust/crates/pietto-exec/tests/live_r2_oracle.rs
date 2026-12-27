@@ -24,7 +24,7 @@
 //! The fixtures' MySQL texts carry the statement's optimizer hint, added by hand.
 #![recursion_limit = "1024"]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use pietto_compiled::_project::project_compiled_build::build_compiled;
@@ -64,7 +64,7 @@ use pietto_plan::_project::project_sql_emission_parameters::{
 };
 use pietto_plan::_project::project_sql_plan::Raised;
 use pietto_project_base::_project::project_compiled_schema::{
-    QueryBundle, SchemaError, Value as CompiledValue, content_pin,
+    Description, QueryBundle, SchemaError, Value as CompiledValue, content_pin,
 };
 use pietto_project_base::_project::recorded_payload::{self, encode};
 use pietto_project_core::_project::model::CompiledProjectInput;
@@ -72,6 +72,11 @@ use pietto_results::_project::project_result_output::{GeneralOutput, Upward, pre
 use pyvalue::json::{Key, Value};
 use pyvalue::json_read::{Hooks, loads};
 use pyvalue::{PyInt, PyStr};
+
+#[path = "../../pietto-emit/tests/forge/recorded_orders.rs"]
+mod recorded_orders;
+#[path = "../../pietto-compiled/tests/common/recorded_reliances.rs"]
+mod recorded_reliances;
 
 fn get<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
     let Value::Object(pairs) = value else {
@@ -226,7 +231,9 @@ const TOKENS: [&[&str]; 2] = [&["tok"], &["t1", "t2"]];
 
 fn facts(value: &RefinedQuery, witness: bool) -> Vec<(&'static str, Value)> {
     let sql = match render(&value.statement, &value.original, &[], None, None) {
-        Ok(native) => text(&String::from_utf8_lossy(&native.sql)),
+        Ok(native) => text(&recorded_orders::plain(&String::from_utf8_lossy(
+            &native.sql,
+        ))),
         Err(raised) => failure("render", &raised),
     };
     vec![
@@ -250,6 +257,7 @@ fn request(
         refinement: refinement.clone(),
         live_r2: None,
         clock: None,
+        proven: Default::default(),
     }
 }
 
@@ -298,6 +306,7 @@ fn execution(
         route: route.to_owned(),
         postgres_adbc_deployment: None,
         postgres_deployment: None,
+        proven: Default::default(),
     })
 }
 
@@ -502,8 +511,10 @@ fn policy(line: &Value, want: &Value) -> Value {
         return object(vec![("error", error.clone())]);
     }
     let compatibility = compatibility(get(want, "compatibility").expect("compatibility"));
-    let (description, _) =
-        recorded_payload::decode(&unhex(&s(get(want, "raw").expect("raw")))).expect("recorded");
+    let raw = String::from_utf8(unhex(&s(get(want, "raw").expect("raw")))).expect("UTF-8");
+    let raw = recorded_orders::placed(&raw);
+    let (description, _) = recorded_payload::decode(raw.as_bytes()).expect("recorded");
+    let description = recorded_reliances::relied(description);
     let root = CompiledProjectInput::new(
         Arc::new(description),
         Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl)),
@@ -658,6 +669,12 @@ fn refused(error: &SchemaError, want: &Value, exact: bool) -> bool {
         && (message.is_some() || !exact)
 }
 
+/// `description` as 0.2.3 wrote it, without the place of None in an order.
+fn recorded(description: &Description, producer: &str) -> Vec<u8> {
+    let raw = encode(description, producer).expect("the recorded text");
+    recorded_orders::unplaced(std::str::from_utf8(&raw).expect("UTF-8")).into_bytes()
+}
+
 /// The policy refinement's `build_compiled` description against the dump's payload, and
 /// `prepare_live_template`'s refined branch against the oracle's template stage.
 fn refined_build(
@@ -674,7 +691,7 @@ fn refined_build(
         Err(error) => return Some(format!("build {error:?}")),
     };
     let producer = s(get(want, "producer").expect("producer"));
-    let raw = encode(&built.description, &producer).expect("the recorded text");
+    let raw = recorded(&built.description, &producer);
     if raw != unhex(&s(get(want, "raw").expect("raw"))) {
         return Some(format!("payload {}", content_pin(&raw)));
     }
@@ -702,17 +719,29 @@ fn run<T>(fact: impl FnOnce() -> T) -> Result<T, ()> {
     })
 }
 
+/// Enters the one copy of the inputs that every test reads: the tests of this file share the
+/// process's current directory.
+fn enter_inputs() {
+    static ENTERED: std::sync::Once = std::sync::Once::new();
+    ENTERED.call_once(|| {
+        let inputs = std::env::var("PIETTO_CORPUS_INPUTS").map_or_else(
+            |_| Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/corpus"),
+            PathBuf::from,
+        );
+        std::env::set_current_dir(recorded_orders::tree(&inputs)).expect("inputs");
+    });
+}
+
 #[test]
 fn live_r2_refinements_match_the_oracle() {
+    let _floats = pietto_syntax::forge_float_literals::read();
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let path = std::env::var("PIETTO_LIVE_R2").map_or_else(
         |_| manifest.join("tests/fixtures/live_r2.jsonl"),
         PathBuf::from,
     );
     let data = std::fs::read_to_string(&path).expect("fixture");
-    let inputs = std::env::var("PIETTO_CORPUS_INPUTS")
-        .map_or_else(|_| manifest.join("tests/fixtures/corpus"), PathBuf::from);
-    std::env::set_current_dir(&inputs).expect("inputs");
+    enter_inputs();
     let (mut lines, mut facts, mut pending, mut failures) = (0, 0, 0, Vec::new());
     for raw in data.lines() {
         let line = loads(&PyStr::from(raw), &mut Hooks::default()).expect("line");
@@ -794,7 +823,7 @@ fn a_stored_attempt_takes_only_its_own_bundle() {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let data =
         std::fs::read_to_string(manifest.join("tests/fixtures/live_r2.jsonl")).expect("data");
-    std::env::set_current_dir(manifest.join("tests/fixtures/corpus")).expect("inputs");
+    enter_inputs();
     let mut checked = 0;
     for raw in data.lines() {
         let line = loads(&PyStr::from(raw), &mut Hooks::default()).expect("line");
@@ -890,7 +919,7 @@ fn compiled_owner_facts() {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let data =
         std::fs::read_to_string(manifest.join("tests/fixtures/live_r2.jsonl")).expect("fixture");
-    std::env::set_current_dir(manifest.join("tests/fixtures/corpus")).expect("inputs");
+    enter_inputs();
     // The first input whose live R2 refinement prepares (a compiled window's lowering is
     // pending: exec2's shortcut).
     let (binding, refinement) = (data.lines())
@@ -935,6 +964,7 @@ fn compiled_owner_facts() {
         cancel_requested: true,
         cancel_sent: false,
         cancel_observed: false,
+        notes: Vec::new(),
     };
     let owner = |request: Arc<ExecutionRequest>, route, refined| Owner {
         route,
@@ -991,6 +1021,7 @@ fn compiled_owner_facts() {
         refinement,
         live_r2: None,
         clock: None,
+        proven: Default::default(),
     };
     assert_eq!(
         message(verify_compiled_owner(&owner(
@@ -1024,15 +1055,14 @@ fn with_prefix(v: &RefinedQuery) -> RefinedQuery {
 /// The dump's `wrong_type` (`refinement=object()`) has no Rust value: the parameter is typed.
 #[test]
 fn refined_builds_refuse_as_the_oracle() {
+    let _floats = pietto_syntax::forge_float_literals::read();
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let path = std::env::var("PIETTO_COMPILED_REFINED").map_or_else(
         |_| manifest.join("tests/fixtures/compiled_refined.jsonl"),
         PathBuf::from,
     );
     let data = std::fs::read_to_string(&path).expect("fixture");
-    let inputs = std::env::var("PIETTO_CORPUS_INPUTS")
-        .map_or_else(|_| manifest.join("tests/fixtures/corpus"), PathBuf::from);
-    std::env::set_current_dir(&inputs).expect("inputs");
+    enter_inputs();
     let (mut facts, mut pending, mut failures) = (0, 0, Vec::new());
     let mut previous: Option<Arc<RefinedQuery>> = None;
     for raw in data.lines() {
@@ -1086,7 +1116,7 @@ fn refined_builds_refuse_as_the_oracle() {
                 panic!("own")
             };
             let producer = s(get(&own[1], "producer").expect("producer"));
-            let raw = encode(&root.description, &producer).expect("the recorded text");
+            let raw = recorded(&root.description, &producer);
             (content_pin(&raw), s(get(&own[1], "pin").expect("pin")))
         });
         check(

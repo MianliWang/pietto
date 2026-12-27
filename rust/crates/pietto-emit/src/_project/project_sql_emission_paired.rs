@@ -561,6 +561,271 @@ pub fn closed<T>(body: impl FnOnce() -> T) -> T {
     body()
 }
 
+/// Whether a statement of this profile holds a form that `0.1.11` refused and that no law of the
+/// profile does (D77.67): numbers of two types beside each other, a query that `window_stages`
+/// splits, a computed Decimal that DISTINCT or a set compares, and a Duration or an Instant. R2
+/// takes the first three alone, as docs/execution.md says (the R2 boundary), but none beside a call,
+/// a conditional, a list, a range or a `not`. It never takes a Duration, an Instant or a set of
+/// Decimals of two sizes, nor a number with a point, a Float in `0.1.11`, where that refused a
+/// Float: in an equality of two reads or as a key.
+pub fn refused_since(
+    artifact: &crate::_project::project_sql_emission::EmissionArtifactBase,
+) -> bool {
+    use crate::_project::project_sql_emission_ast::{
+        RowColumn, Unit, ValueRoot, row_value_roots, statement_units,
+    };
+    use crate::_project::project_sql_emission_joins::JoinOutput;
+    use crate::_project::project_sql_emission_rows::{
+        self as rows, PlanRef, RowValue, StageColumn,
+    };
+    use crate::py::ResultColumnOrResultGroupColumn as ResultColumn;
+    use crate::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery as Query;
+    use pietto_ast::ast_nodes::{LiteralValue, SetOperationKind, SetOperationQuantifier};
+    use pietto_plan::_project::project_sql_emission_parameters::{Original, value_nodes};
+    use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression as PlanExpr;
+    use pietto_plan::_project::project_sql_plan_reads::edges;
+    use pietto_semantic::semantic::window_stages::is_window_stage;
+    use std::{collections::HashMap, sync::Arc};
+
+    let Ok(plan) = artifact.request.plan() else {
+        return true;
+    };
+    let timed = |tag: &str| matches!(tag, "Duration" | "Instant");
+    // No expression names the field of a source that a window or a set reads.
+    let relations = plan.bindings.definitions.iter().map(|d| &d.r#ref);
+    let outputs = plan.all_exports.iter().map(|port| &port.r#ref);
+    let read = edges(&plan, None).read(relations.chain(outputs), |_| false);
+    if (plan.expressions.iter()).any(|value| rows::value_tag(value).as_deref().is_some_and(timed))
+        || (plan.source_ports.iter()).any(|port| {
+            read.contains(&port.r#ref) && timed(&port.field.evidence.resolved_type.name)
+        })
+    {
+        return true;
+    }
+    if matches!(artifact.ast, Query::SQLSelect(_)) {
+        return false;
+    }
+    let ast = &*artifact.arena;
+    let units = statement_units(ast, &artifact.ast);
+    let nodes: Vec<RowValue> = (row_value_roots(units).iter())
+        .flat_map(|root| match root {
+            ValueRoot::Value(value) | ValueRoot::Again(value) => rows::value_nodes(value),
+            ValueRoot::Window(_) => Vec::new(),
+        })
+        .collect();
+    let beside = |node: &RowValue| match node {
+        RowValue::SQLOperation(item) => match item.kind.as_str() {
+            "arithmetic" | "logical" | "null_test" | "sign" => false,
+            "comparison" => (item.operands.iter())
+                .any(|operand| rows::read_as_float(ast, "mysql", item, operand)),
+            // A page has the JOIN that a `not any(...)` stands for.
+            "not" => !matches!(item.operands[..], [RowValue::SQLBlockRead(_)]),
+            _ => true,
+        },
+        RowValue::SQLListOperation(_) => true,
+        _ => false,
+    };
+    // What a Decimal column holds: a number with a point, which was a Float in `0.1.11`, or a
+    // computed Decimal; no entry for one that a field, an aggregate or a window gives.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Holds {
+        Point,
+        Computed,
+    }
+    let is_decimal = |value: &RowValue| rows::realization_of(ast, value, "mysql").tag == "Decimal";
+    // The value and each Decimal that gives it its digits: none that only a condition reads.
+    let given = |value: &RowValue| {
+        let mut nodes = vec![value.clone()];
+        let mut at = 0;
+        while let Some(node) = nodes.get(at) {
+            if let RowValue::SQLOperation(item) = node {
+                let operands = item.operands.clone();
+                nodes.extend(operands.into_iter().filter(is_decimal));
+            }
+            at += 1;
+        }
+        nodes
+    };
+    // Whether a value takes a Decimal other than a number with a point. Each Decimal of a `scalar`
+    // read counts as one: R2 refuses its query in any case.
+    let reads = |held: &HashMap<PlanRef, Holds>, value: &RowValue| {
+        given(value).iter().any(|node| {
+            let own = match node {
+                RowValue::SQLStageReference(read) => {
+                    held.get(&read.column.terminal) != Some(&Holds::Point)
+                }
+                RowValue::SQLBlockRead(_) => true,
+                _ => false,
+            };
+            own && is_decimal(node)
+        })
+    };
+    // Of each unit after what it reads, and whether DISTINCT or a set compares a computed Decimal.
+    let (mut held, mut compared): (HashMap<PlanRef, Holds>, _) = (HashMap::new(), false);
+    for unit in units {
+        let of = |read: &StageColumn| held.get(&read.terminal).copied();
+        let point = |read: &StageColumn| of(read) == Some(Holds::Point);
+        let holds = |value: &RowValue| {
+            if is_decimal(value) && !reads(&held, value) {
+                return Some(Holds::Point);
+            }
+            let computed = given(value).iter().any(|node| match node {
+                RowValue::SQLStageReference(read) => of(&read.column) == Some(Holds::Computed),
+                RowValue::SQLOperation(_) => is_decimal(node) && reads(&held, node),
+                _ => false,
+            });
+            computed.then_some(Holds::Computed)
+        };
+        let found: Vec<(&Arc<StageColumn>, Option<Holds>)> = match unit {
+            Unit::Row(body) => (body.columns.iter())
+                .map(|column| {
+                    let holds = match column {
+                        RowColumn::Value(c) => holds(&c.value),
+                        RowColumn::AggregateValue(c) => (c.argument.as_ref().and_then(holds))
+                            .filter(|holds| *holds == Holds::Point),
+                        RowColumn::Window(c) => (c.arguments.iter())
+                            .find_map(|argument| argument.read.as_ref())
+                            .and_then(|read| point(read).then_some(Holds::Point)),
+                        column => column.copied().and_then(of),
+                    };
+                    (column.column(), holds)
+                })
+                .collect(),
+            Unit::Result(body) => (body.columns.iter())
+                .filter_map(|column| match column {
+                    ResultColumn::ResultColumn(c) => Some((&c.column, of(&c.read))),
+                    ResultColumn::ResultGroupColumn(_) => None,
+                })
+                .collect(),
+            Unit::Join(body) => (body.columns.iter())
+                .filter_map(|column| match column {
+                    JoinOutput::Column(c) => Some((&c.column, of(&c.read))),
+                    _ => None,
+                })
+                .collect(),
+            // Its operands all hold a number with a point, or none does: see below.
+            Unit::Set(body) => (body.columns.iter())
+                .map(|c| (&c.column, c.inputs.iter().find_map(|read| of(read))))
+                .collect(),
+            Unit::Values(_) => Vec::new(),
+        };
+        // MySQL's SQL can name a column that no relation reads (`written_units`).
+        let own = (found.iter()).filter_map(|(column, _)| column.realization.as_ref());
+        if own.into_iter().any(|own| timed(&own.tag)) {
+            return true;
+        }
+        let found: Vec<(PlanRef, Holds)> = (found.into_iter())
+            .filter(|(column, _)| (column.realization.as_ref()).is_some_and(|r| r.tag == "Decimal"))
+            .filter_map(|(column, holds)| Some((column.terminal.clone(), holds?)))
+            .collect();
+        let any = |kind| found.iter().any(|(_, holds)| *holds == kind);
+        let compares = match unit {
+            Unit::Set(_) => true,
+            Unit::Result(body) => body.distinct.is_some(),
+            _ => false,
+        };
+        // 0.1.11 refused a Float as a key and a set of Decimals of two sizes.
+        let refused = match unit {
+            Unit::Row(body) => body.columns.iter().any(|column| match column {
+                RowColumn::AggregateKey(c) => point(&c.read),
+                RowColumn::AggregateValue(c) => {
+                    c.distinct
+                        && (c.argument.iter().chain(&c.extra_arguments))
+                            .any(|value| holds(value) == Some(Holds::Point))
+                }
+                RowColumn::Window(c) => {
+                    (c.specification.partitions.iter()).any(|(_, read)| point(read))
+                        || (c.specification.orders.iter()).any(|order| point(&order.read))
+                }
+                _ => false,
+            }),
+            Unit::Set(body) => {
+                let all = (body.kind, body.quantifier)
+                    == (SetOperationKind::Union, SetOperationQuantifier::All);
+                !all && any(Holds::Point)
+                    || body.columns.iter().any(|column| {
+                        let sizes: Vec<_> = (column.inputs.iter())
+                            .filter_map(|read| Some((read, read.realization.as_ref()?)))
+                            .filter(|(_, own)| own.tag == "Decimal")
+                            .map(|(read, own)| {
+                                (!point(read)).then_some((&own.storage, &own.domain))
+                            })
+                            .collect();
+                        sizes.windows(2).any(|pair| pair[0] != pair[1])
+                    })
+            }
+            _ => compares && any(Holds::Point),
+        };
+        if refused {
+            return true;
+        }
+        compared |= compares && any(Holds::Computed);
+        held.extend(found);
+    }
+    let number = |value: &RowValue| {
+        // A literal has the type that it is written in.
+        let constant = rows::constant_of(value);
+        if let Some(leaf) = constant
+            .as_ref()
+            .and_then(|value| value_nodes(value).last().cloned())
+            && let Original::Expression(PlanExpr::ProjectSQLLiteral(literal)) = leaf.original()
+        {
+            let tag = match ast.get(literal.expression).value {
+                LiteralValue::Int(_) => "Int",
+                LiteralValue::Float(_) | LiteralValue::Decimal(_) => "Float",
+                _ => "",
+            };
+            return (tag.to_owned(), None);
+        }
+        let own = rows::realization_of(ast, value, "mysql");
+        if own.tag == "Decimal" && !reads(&held, value) {
+            return ("Float".to_owned(), None);
+        }
+        (own.tag.clone(), rows::_decimal_parameters("mysql", &own))
+    };
+    let two_types = |operands: &[RowValue]| {
+        let numbers: Vec<_> = (operands.iter().map(number))
+            .filter(|(tag, _)| ["Int", "Decimal", "Float"].contains(&tag.as_str()))
+            .collect();
+        numbers.windows(2).any(|pair| pair[0] != pair[1])
+    };
+    let later = |node: &RowValue| match node {
+        RowValue::SQLOperation(item) => match item.kind.as_str() {
+            "arithmetic" | "cast" => false,
+            "scalar_call" => {
+                let one = ["coalesce", "max", "min", "nullif", "same_value"];
+                (item.original.callee_name()).is_some_and(|name| one.contains(&name))
+                    && two_types(&item.operands)
+            }
+            _ => two_types(&item.operands),
+        },
+        RowValue::SQLListOperation(list) => two_types(&list.operands),
+        _ => false,
+    };
+    // Such as one with a `not` in `having`.
+    let split = (plan.blocks.iter())
+        .any(|block| is_window_stage(&block.selected.owner().identity.declared_name));
+    // 0.1.11 refused an equality of two Floats that each read a row.
+    let floats = |operands: &[RowValue]| {
+        rows::compares_rows(operands) && operands.iter().all(|value| number(value).0 == "Float")
+    };
+    let equal = |node: &RowValue| match node {
+        RowValue::SQLOperation(item) => {
+            (match item.kind.as_str() {
+                "comparison" => matches!(item.original.operator(ast), Some("==" | "!=")),
+                "membership" => true,
+                "scalar_call" => item.original.callee_name() == Some("same_value"),
+                _ => false,
+            }) && floats(&item.operands)
+        }
+        _ => false,
+    };
+    if nodes.iter().any(equal) {
+        return true;
+    }
+    nodes.iter().any(beside) && (split || nodes.iter().any(later) || compared)
+}
+
 /// py: `_project/project_sql_emission_paired.py:410`
 /// Names by kind in order of first use; `valid` once every one is a name.
 #[derive(Debug)]

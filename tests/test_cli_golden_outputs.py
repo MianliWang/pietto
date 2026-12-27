@@ -79,7 +79,7 @@ def test_emit_sql_matches_byte_exact_golden(
         if division is None
         else f"{Path(example)}:{division[0]}:{division[1]} PIE-S2106 warning: `/` of two "
         "Int values truncates in SQL (`7 / 2` is 3, not 3.5); write "
-        "`Float(x) / y` for a fractional result\n"
+        "`Float(x) / y`, or `Decimal(x) / y` except on SQLite, for a fractional result\n"
     )
     assert captured.out.encode("utf-8") == (GOLDEN_ROOT / fixture).read_bytes()
 

@@ -117,11 +117,11 @@ graftable! {
     ResultShape { fields }
     ResultField { ordinal, label, port, shape, nullability, provenance, meaning }
     ScalarShape { declared, canonical }
-    ProducerResultBinding { contract, artifact, fields, projection, output }
+    ProducerResultBinding { contract, artifact, fields, projection, output, proven }
     ProducerFieldBinding { field, column, observation, nullable }
     ArrowResultBinding {
         producer, schema, integer_widths, text_offset_widths, decimal_widths,
-        uuid_representations, field_labels
+        uuid_representations, field_labels, proven
     }
 }
 
@@ -292,6 +292,7 @@ pub fn text_observation(target: &str, maximum: i64, length: i64) -> TextObservat
         collation: (if pg(target) { "C" } else { "utf8mb4_0900_bin" }).to_owned(),
         padding: "NO PAD".to_owned(),
         storage_length: (!pg(target)).then_some(length),
+        labels: None,
     }
 }
 
@@ -791,6 +792,7 @@ impl Policy {
             decimal_widths: self.decimal_widths,
             uuid_representations: self.uuid_representations,
             field_labels: self.field_labels,
+            proven: Default::default(),
         }
     }
 }

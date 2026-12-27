@@ -1,6 +1,8 @@
 //! `tests/test_execution_compiled_families.py`: the rows that observe pietto-exec's templates or
 //! the public query of pietto-execution over a compiled replay.
 
+use std::sync::Arc;
+
 use pietto_project_base::_project::project_compiled_schema::Value as CompiledValue;
 use pyvalue::PyStr;
 
@@ -352,6 +354,7 @@ fn unmapped_spy(
         let record: &mut Record = (candidate.members.iter_mut())
             .flat_map(|(_, records)| records.iter_mut())
             .find(|r| r.address.kind == kind)
+            .map(Arc::make_mut)
             .unwrap_or_else(|| panic!("a {kind} record"));
         let at = (fields_of(kind).expect("a kind").iter())
             .position(|f| *f == name)
@@ -659,7 +662,7 @@ fn relation_spy(
         for (_, group) in &mut candidate.members {
             for record in group.iter_mut() {
                 if record.address == forged.address {
-                    *record = forged.clone();
+                    *record = Arc::new(forged.clone());
                 }
             }
         }
@@ -867,8 +870,8 @@ fn test_aggregate_composition_preserves_leaf_ports_and_closes_readers() {
             if column.function == "sum" {
                 let realization = column.column.realization.as_ref().expect("a realization");
                 assert!(
-                    matches!(realization.nullable, BoolOrStr::Bool(true)),
-                    "{params:?}: sum is nullable"
+                    matches!(realization.nullable, BoolOrStr::Bool(false)),
+                    "{params:?}: a sum is never None"
                 );
             }
         }

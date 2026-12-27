@@ -11,40 +11,52 @@
     clippy::enum_variant_names
 )] // Python names kept (RS-6)
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 
 use crate::execution::_duckdb::counts_hold;
-use crate::execution::_errors::{Failure, RESULT_ERROR, Raised, failure, request_failure};
+use crate::execution::_errors::{
+    Failure, RESULT_ERROR, Raised, failure, project, request_failure, sqlite_explanation,
+};
+use crate::execution::_handle::{Asked, Facts, once, rule_failure};
 use crate::execution::_query::Template;
 use crate::py::Value;
+use pietto_emit::_project::project_catalog_storage::{
+    Affinity, ColumnType, affinity, keeps_decimal, storages, view_column,
+};
 use pietto_emit::_project::project_duckdb_emission::{CountBounds, TemplateFacts};
+use pietto_emit::_project::project_premises::sqlite_relied_keys;
 use pietto_emit::_project::project_sqlite_contract::FAMILY;
 use pietto_emit::_project::project_sqlite_contract::SQLiteSource;
+use pietto_emit::_project::project_sqlite_decimals as decimals;
+use pietto_emit::_project::project_sqlite_emission::EPOCH;
 use pietto_emit::_project::project_sqlite_emission::{
-    SQLiteArtifact, counts, sum_proof_keys, verify_artifact,
+    SQLiteArtifact, counts, declared_units, verify_artifact,
 };
 use pietto_emit::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome;
+use pietto_exec::_project::project_check_execution::{CheckRun, CheckedRule, sample};
 use pietto_exec::_project::project_duckdb_result::{
     self as duckdb_result, DuckDBBatch, DuckDBBatches, Table,
 };
 use pietto_exec::_project::project_execution::{
     ExecutionError, ExecutionFailure, ExecutionFailureBase, ExecutionOutcome, pinned,
 };
+use pietto_exec::_project::project_premise_verification::{
+    FailedPremise, PremiseSubject, RefusedView,
+};
 use pietto_exec::_project::project_sqlite_result as sqlite_result;
 use pietto_plan::_project::project_sql_emission_parameters::parameter_valid;
-use pietto_plan::_project::project_sql_plan::{ProjectSQLSourceBinding, Raised as PlanRaised};
+use pietto_plan::_project::project_sql_plan::Raised as PlanRaised;
+use pietto_plan::_project::project_sql_plan_reads::read_values;
 use pietto_project_base::_project::project_compiled_schema::Value as CompiledValue;
 use pietto_project_core::_project::module_catalog::occ_def_name;
-use pietto_project_core::_project::project_ir_relational_properties::{
-    ProjectIROutputFieldOccurrence, ProjectIRSupport,
-};
-use pietto_project_core::_project::project_row_keys::ProjectUniqueNullPolicy;
 use pietto_project_core::ports::PyValue;
+use pietto_semantic::semantic::decimal_types::DecimalType;
 use pietto_semantic::semantic::model::EffectiveNullability;
+use pietto_sql::sql::sqlite_calendar::{FIRST_TIME, LAST_TIME};
 use pyvalue::PyStr;
 use pyvalue::json::{Key, Value as Json};
 
@@ -68,20 +80,32 @@ pub const MAX_SOURCE_ROWS: i64 = 1048576;
 /// py: `execution/_sqlite.py:49`
 pub const PROGRESS_STEPS: i64 = 10000;
 
+/// The same while the rows of a view are read, whose steps the file's author wrote: a call of a
+/// function is one of them, and can take many milliseconds.
+const VIEW_PROGRESS_STEPS: i64 = 100;
+
+/// What the values that the program of one view holds at once can take: SQLite bounds the length of
+/// one value and not their number, so each may have an equal part of this.
+const VIEW_VALUES_BYTES: i64 = 512 * 1024 * 1024;
+
+/// The steps of a program, as EXPLAIN names them, each of which makes or copies one value or row.
+const VALUE_STEPS: [&str; 12] = [
+    "AggFinal",
+    "AggInverse",
+    "AggStep",
+    "AggValue",
+    "Column",
+    "Concat",
+    "Copy",
+    "Function",
+    "MakeRecord",
+    "PureFunc",
+    "RowData",
+    "SorterData",
+];
+
 /// py: `execution/_sqlite.py:51`
 pub const FETCH_ROWS: i64 = 4096;
-
-/// py: `execution/_sqlite.py:53`
-pub const DECLARED: &[(&str, &[&str])] = &[
-    ("Int", &["INT", "INTEGER"]),
-    ("Bool", &["INT", "INTEGER"]),
-    ("Float", &["REAL"]),
-    ("Text", &["TEXT"]),
-    ("Date", &["TEXT"]),
-    ("Timestamp", &["TEXT"]),
-    ("Bytes", &["BLOB"]),
-    ("UUID", &["BLOB"]),
-];
 
 /// py: `execution/_sqlite.py:61`: the functions the compiled statement and the value check call;
 /// a window function arrives under its lower-case name too.
@@ -90,17 +114,178 @@ pub static CALLS: std::sync::LazyLock<std::collections::BTreeSet<String>> =
         use pietto_emit::_project::project_sqlite_sql::{
             FLOAT_FAILURE, FUNCTIONS, SCALARS, WINDOWS,
         };
+        use pietto_sql::sql::sqlite_calendar::CALENDAR_FUNCTIONS;
         FUNCTIONS
             .iter()
             .chain(WINDOWS)
             .chain(SCALARS)
-            .map(|(_, name)| name.to_lowercase())
-            .chain(["typeof", "abs", FLOAT_FAILURE].map(str::to_owned))
+            .map(|(_, name)| name)
+            .chain(CALENDAR_FUNCTIONS)
+            .map(|name| name.to_lowercase())
+            .chain(["typeof", "abs", "round", FLOAT_FAILURE].map(str::to_owned))
             .collect()
     });
 
+/// The functions that the fixed statement of a `domain` rule calls beside [`CALLS`]; each reads
+/// its arguments and no clock, for `now` is a time only as a value of the column.
+const CHECK_CALLS: [&str; 3] = ["char", "date", "datetime"];
+
+/// The date and time functions, each of which takes `now`, or an argument left out, as the time of
+/// the call. `PRAGMA function_list` calls them deterministic.
+const DATES: [&str; 7] = [
+    "date",
+    "datetime",
+    "julianday",
+    "strftime",
+    "time",
+    "timediff",
+    "unixepoch",
+];
+
+/// The flag of `PRAGMA function_list` for a function whose value follows from its arguments.
+const DETERMINISTIC: i64 = 0x800;
+
+/// Why the route does not read a view: what the error text says.
+const VIEW_FOREIGN: &str = "the view, or a view below it, calls a function that is not SQLite's \
+    own, or that SQLite lets no view call, so Pietto cannot tell what it does: read the tables \
+    below the view, or write the calculation in Pietto";
+const VIEW_OWN_VALUE: &str = "the view, or a view below it, calls a function whose value does not \
+    follow from the rows, as that of random() does not: read the tables below the view, or store \
+    its rows in a table";
+const VIEW_CLOCK: &str = "the view, or a view below it, calls a date function without a time, \
+    with 'now', 'subsec' or 'subsecond' as the time, or with 'localtime' or 'utc', so its value \
+    follows the computer's clock or time zone. Compare with a parameter in Pietto, or store the \
+    rows of the view in a table";
+const VIEW_TABLE: &str = "the view, or a view below it, reads a table function or one of SQLite's \
+    own tables: read the tables below the view";
+const VIEW_BROKEN: &str = "SQLite cannot compile the view, or a view below it. Check its tables, \
+    columns and functions. A table function that only the sqlite3 shell adds, such as \
+    generate_series, is unavailable on sqlite_file";
+const VIEW_BYTES: &str = "the rows of the statement's views, and of the views below them that several \
+    of them read, take more than 128 MiB, the most that sqlite_file keeps: read the tables below \
+    the view, or a view with fewer columns or rows";
+const VIEW_FAILED: &str = "a calculation in the view, or in a view below it, failed while its rows \
+    were read: read it in the sqlite3 shell, which says why, and correct the data or the view";
+
+/// The tokens of a view's text: the first character of a quoted one, `a` of a name, a keyword or a
+/// number, else the character itself; and the text of the first two kinds in lower case.
+fn tokens(sql: &str) -> Vec<(char, String)> {
+    let name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '$') || !c.is_ascii();
+    let mut tokens = vec![];
+    let mut rest = sql;
+    while let Some(first) = rest.chars().next() {
+        let after = &rest[first.len_utf8()..];
+        let past = |from: usize, end: &str| {
+            let after = &rest[from..];
+            after.find(end).map_or("", |at| &after[at + end.len()..])
+        };
+        if rest.starts_with("--") {
+            rest = past(2, "\n");
+        } else if rest.starts_with("/*") {
+            rest = past(2, "*/");
+        } else if let '\'' | '"' | '`' | '[' = first {
+            let close = if first == '[' { "]" } else { &rest[..1] };
+            rest = past(1, close);
+            let inner = &after[..(after.len() - rest.len()).saturating_sub(1)];
+            tokens.push((first, inner.to_ascii_lowercase()));
+        } else if first == '\u{feff}' {
+            // SQLite treats a byte order mark at the start of a token as a space.
+            rest = after;
+        } else if name(first) {
+            let end = rest.find(|c| !name(c)).unwrap_or(rest.len());
+            tokens.push(('a', rest[..end].to_ascii_lowercase()));
+            rest = &rest[end..];
+        } else {
+            if !first.is_whitespace() {
+                tokens.push((first, String::new()));
+            }
+            rest = after;
+        }
+    }
+    tokens
+}
+
+/// The date function that reads the clock or the computer's time zone. SQLite also takes
+/// double quotes for a text where no column has that name. A time the view computes or the
+/// file holds is not seen here.
+fn reads_clock<'a>(tokens: &'a [(char, String)], date: &'a str) -> Option<&'a str> {
+    let last_time = |function: &str| match function {
+        "strftime" | "timediff" => 2,
+        _ => 1,
+    };
+    // The function, if any, and the current argument at each open parenthesis.
+    let mut open: Vec<(&str, usize)> = vec![];
+    for (at, (first, text)) in tokens.iter().enumerate() {
+        match (first, text.as_str()) {
+            ('(', _) => {
+                let function = at.checked_sub(1).map_or("", |i| &tokens[i].1);
+                let empty = tokens.get(at + 1).is_some_and(|token| token.0 == ')');
+                open.push((function, usize::from(!empty)));
+            }
+            (')', _) => {
+                if let Some((function, arguments)) = open.pop()
+                    && DATES.contains(&function)
+                    && arguments < last_time(function)
+                {
+                    return Some(function);
+                }
+            }
+            (',', _) => {
+                if let Some((_, arguments)) = open.last_mut() {
+                    *arguments += 1;
+                }
+            }
+            ('\'' | '"', "now" | "localtime" | "utc" | "subsec" | "subsecond") => {
+                let call = open.iter().rev().find(|(name, _)| DATES.contains(name));
+                // As a format or a modifier it does not supply the time.
+                if matches!(text.as_str(), "subsec" | "subsecond")
+                    && let Some(&(name, arg)) = call
+                    && (arg > last_time(name) || (name == "strftime" && arg == 1))
+                {
+                    continue;
+                }
+                // A literal can reach a date function through a WITH or another view.
+                return Some(call.map_or(date, |(name, _)| *name));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether a WITH in this text has a part of the name `name`, in lower case.
+fn names_part(tokens: &[(char, String)], name: &str) -> bool {
+    let word = |at: usize, words: &[&str]| {
+        (tokens.get(at)).is_some_and(|(kind, text)| *kind == 'a' && words.contains(&&**text))
+    };
+    let is = |at: usize, kind: char| tokens.get(at).is_some_and(|token| token.0 == kind);
+    (1..tokens.len()).any(|at| {
+        (tokens[at].1 == name)
+            && (is(at - 1, ',') || word(at - 1, &["with", "recursive"]))
+            && (is(at + 1, '(')
+                || word(at + 1, &["as"])
+                    && (is(at + 2, '(') || word(at + 2, &["not", "materialized"])))
+    })
+}
+
+/// Whether SQLite may give two readers of a view of this text other rows, by the columns that each
+/// names: not where one SELECT takes each row of its tables that passes its tests. An aggregate, which
+/// this does not see, may too.
+fn may_choose(tokens: &[(char, String)]) -> bool {
+    let words = || tokens.iter().filter(|token| token.0 == 'a');
+    words().filter(|token| token.1 == "select").count() > 1
+        || words().any(|(_, word)| {
+            let word = word.as_str();
+            matches!(
+                word,
+                "distinct" | "except" | "group" | "intersect" | "limit" | "union"
+            )
+        })
+}
+
 /// py: `execution/_sqlite.py:70`
 pub const PRAGMAS: &[(&str, bool)] = &[
+    ("function_list", false),
     ("schema_version", false),
     ("encoding", false),
     ("table_list", true),
@@ -115,6 +300,9 @@ pub static _TAGS: std::sync::LazyLock<std::collections::BTreeMap<&'static str, &
         pietto_emit::_project::project_sqlite_emission::STORAGES
             .iter()
             .map(|(tag, kind)| (*kind, *tag))
+            .chain((decimals::STORAGES.iter()).map(|(kind, _)| (*kind, "Decimal")))
+            // The time in UTC, as text or as a number.
+            .chain([("sqlite_instant_text_us", "Timestamp"), (EPOCH, "Int")])
             .collect()
     });
 
@@ -216,16 +404,21 @@ pub struct SQLiteSourceField {
     pub column: String,
     pub tag: String,
     pub nullable: bool,
+    /// The least and the greatest `Int`, or units of a `Decimal`.
     pub bounds: Option<(i64, i64)>,
     pub max_characters: Option<i64>,
+    /// How the file keeps a `Decimal`, and its decimal places.
+    pub decimal: Option<(decimals::Storage, u32)>,
 }
 
 /// py: `execution/_sqlite.py:142`
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SQLiteSourceTable {
     pub name: String,
+    /// The fields that the statement reads (`read_values`) and those of `keys`, in shape order.
     pub fields: Vec<std::sync::Arc<crate::execution::_sqlite::SQLiteSourceField>>,
-    pub keys: Vec<(Vec<i64>, bool)>,
+    /// The keys on which the statement relies, each as positions in `fields`.
+    pub keys: Vec<Vec<usize>>,
 }
 
 /// py: `execution/_sqlite.py:153`
@@ -240,8 +433,8 @@ pub struct SQLiteExecutionFacts {
     /// that its place admits: SQLite reads a negative LIMIT as none.
     pub counts: Vec<CountBounds>,
     pub joined: bool,
-    pub aggregated: bool,
-    pub sum_keys: BTreeSet<usize>,
+    /// How many relations the statement's `WITH` holds.
+    pub relations: usize,
 }
 
 fn get<'v>(value: &'v Json, key: &str) -> Result<&'v Json, PlanRaised> {
@@ -282,33 +475,59 @@ fn boolean(value: &Json) -> Result<bool, PlanRaised> {
     }
 }
 
-/// py: `execution/_sqlite.py:169`
+/// py: `execution/_sqlite.py:169`: `keys` as positions of the source's declared fields, and `reads`
+/// for each of these whether the statement reads it.
 ///
 /// # Errors
 /// `KeyError` for a representation without the read key.
 pub fn _source_table(
-    source: &ProjectSQLSourceBinding,
     entry: &SQLiteSource,
+    reads: &[bool],
+    keys: &[Vec<usize>],
 ) -> Result<Arc<SQLiteSourceTable>, PlanRaised> {
     let mut declared = entry.fields.clone();
     declared.sort_by_key(|f| f.ordinal);
     let mut fields = Vec::new();
-    for field in declared {
+    let mut places = std::collections::HashMap::new();
+    for (position, field) in declared.iter().enumerate() {
+        let read = *(reads.get(position))
+            .ok_or_else(|| PlanRaised::new("IndexError", "list index out of range"))?;
+        if !read && !keys.iter().any(|key| key.contains(&position)) {
+            continue;
+        }
+        places.insert(position, fields.len());
         let representation = &field.representation;
         let kind = text(get(get(representation, "storage")?, "kind")?)?;
         let tag = *_TAGS
             .get(kind.as_str())
             .ok_or_else(|| PlanRaised::new("KeyError", &format!("'{kind}'")))?;
         let domain = get(representation, "domain")?;
+        let decimal = decimals::Storage::of(&kind)
+            .map(|storage| {
+                let scale = u32::try_from(int(get(domain, "scale")?)?);
+                let scale = scale.map_err(|_| PlanRaised::value_error("BINDING_ARTIFACT"))?;
+                Ok::<_, PlanRaised>((storage, scale))
+            })
+            .transpose()?;
         fields.push(Arc::new(SQLiteSourceField {
             column: field.column.clone(),
             tag: tag.to_owned(),
             nullable: boolean(get(representation, "nullable")?)?,
-            bounds: if tag == "Int" {
-                Some((int(get(domain, "min")?)?, int(get(domain, "max")?)?))
-            } else {
-                None
+            bounds: match decimal {
+                Some((_, scale)) => {
+                    let (precision, scale) = (int(get(domain, "precision")?)?, scale.into());
+                    let units = declared_units(domain, DecimalType { precision, scale })
+                        .and_then(|(low, high)| Some((low.try_into().ok()?, high.try_into().ok()?)))
+                        .ok_or_else(|| PlanRaised::value_error("BINDING_ARTIFACT"))?;
+                    Some(units)
+                }
+                None if kind == EPOCH => Some((FIRST_TIME, LAST_TIME)),
+                None if tag == "Int" => {
+                    Some((int(get(domain, "min")?)?, int(get(domain, "max")?)?))
+                }
+                None => None,
             },
+            decimal,
             max_characters: if tag == "Text" {
                 Some(int(get(domain, "max_characters")?)?)
             } else {
@@ -316,39 +535,14 @@ pub fn _source_table(
             },
         }));
     }
-    // Q3c (b): the keys of the verified plan's source, each the minimal one of the declarations
-    // that support it.
-    let relational = &source.source.active_properties.relational;
-    let position = |member: &Arc<ProjectIROutputFieldOccurrence>| {
-        (relational.fields.iter())
-            .position(|f| Arc::ptr_eq(f, member))
-            .map(|k| k as i64)
-            .ok_or_else(|| PlanRaised::new("KeyError", "id"))
-    };
-    let mut keys = Vec::new();
-    for key in &relational.keys {
-        let positions = (key.determinants.iter())
-            .map(|value| {
-                let first = value
-                    .members
-                    .first()
-                    .ok_or_else(|| PlanRaised::new("IndexError", "tuple index out of range"))?;
-                position(first)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut distinct = true;
-        for fact in &key.supports {
-            let ProjectIRSupport::CandidateKeyFact(fact) = fact else {
-                return Err(PlanRaised::new(
-                    "AttributeError",
-                    "object has no attribute 'null_policy'",
-                ));
-            };
-            distinct &= (fact.supports.iter())
-                .all(|evidence| evidence.null_policy == ProjectUniqueNullPolicy::NullsDistinct);
-        }
-        keys.push((positions, distinct));
-    }
+    let keys = (keys.iter())
+        .map(|key| {
+            (key.iter())
+                .map(|position| places.get(position).copied())
+                .collect::<Option<Vec<_>>>()
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| PlanRaised::new("IndexError", "list index out of range"))?;
     Ok(Arc::new(SQLiteSourceTable {
         name: entry.name.clone(),
         fields,
@@ -373,8 +567,10 @@ pub fn execution_facts(template: &Template) -> Result<Arc<SQLiteExecutionFacts>,
     let document = pyvalue::json_read::loads_bytes(&artifact.document, &mut Default::default())?;
     let plan = artifact.plan().ok_or_else(binding)?;
     let tables = artifact.ast.tables();
+    let statement = read_values(plan);
+    let relied = sqlite_relied_keys(artifact)?;
     let mut sources = Vec::new();
-    for source in &plan.sources {
+    for (source, keys) in plan.sources.iter().zip(&relied) {
         let owner = source.source.owner();
         let entries: Vec<_> = (artifact.contract.sources.iter())
             .filter(|s| Arc::ptr_eq(&s.owner, &owner))
@@ -386,11 +582,15 @@ pub fn execution_facts(template: &Template) -> Result<Arc<SQLiteExecutionFacts>,
                 "too many values to unpack (expected 1)"
             }));
         };
-        let table = _source_table(source, entry)?;
-        let index = (tables.iter())
-            .position(|name| *name == table.name)
-            .ok_or_else(|| PlanRaised::value_error("tuple.index(x): x not in tuple"))?;
-        sources.push((index, table));
+        // A source that only a value which nothing reads names is not in the SQL.
+        let Some(index) = tables.iter().position(|name| *name == entry.name) else {
+            continue;
+        };
+        let reads: Vec<bool> = (plan.source_ports.iter())
+            .filter(|port| Arc::ptr_eq(&port.owner, &source.r#ref))
+            .map(|port| statement.contains(&port.r#ref))
+            .collect();
+        sources.push((index, _source_table(entry, &reads, keys)?));
     }
     sources.sort_by_key(|(index, _)| *index);
     let mut servers: Vec<(i64, i64)> = Vec::new();
@@ -417,10 +617,18 @@ pub fn execution_facts(template: &Template) -> Result<Arc<SQLiteExecutionFacts>,
     };
     let result = (columns.iter())
         .map(|c| {
-            let storage = get(get(get(c, "representation")?, "storage")?, "kind")?;
+            let representation = get(c, "representation")?;
+            let mut storage = text(get(get(representation, "storage")?, "kind")?)?;
+            if storage == decimals::RESULT {
+                let domain = get(representation, "domain")?;
+                let digits = |key| int(get(domain, key)?);
+                storage = format!("{storage}({}, {})", digits("precision")?, digits("scale")?);
+            } else if text(get(get(representation, "domain")?, "kind")?)? == "duration" {
+                storage = sqlite_result::DURATION.to_owned();
+            }
             Ok((
                 text(get(c, "label")?)?,
-                text(storage)?,
+                storage,
                 boolean(get(c, "nullable")?)?,
             ))
         })
@@ -439,8 +647,7 @@ pub fn execution_facts(template: &Template) -> Result<Arc<SQLiteExecutionFacts>,
             .map(|(node, least)| (node.parameter, (least, i64::MAX)))
             .collect(),
         joined: !plan.joins.is_empty(),
-        aggregated: !plan.aggregations.is_empty(),
-        sum_keys: sum_proof_keys(artifact).ok_or_else(binding)?,
+        relations: artifact.ast.relations.len(),
     }))
 }
 
@@ -588,6 +795,64 @@ pub fn prepare(
     Ok(SQLiteAttempt::new(facts, path, arguments, limits))
 }
 
+/// A statement of a rule, and whether it is a query, which relies on its sources' declarations.
+#[derive(Debug, Clone)]
+pub(crate) struct RuleStatement {
+    pub facts: Arc<SQLiteExecutionFacts>,
+    pub query: bool,
+}
+
+/// The rules of an attempt of `check()`.
+pub(crate) type Rules = CheckRun<RuleStatement, Failure>;
+
+/// An unopened attempt of `check()`, or the first refusal's `Failure`, in [`prepare`]'s order. Its
+/// facts are of no statement: they hold the columns that the rules read, of each table once.
+pub(crate) fn prepare_checks(
+    rules: Vec<CheckedRule<RuleStatement>>,
+    access: &crate::execution::_access::SQLiteFileInput,
+    limits: &crate::execution::_access::ExecutionLimits,
+    samples: usize,
+) -> Result<SQLiteAttempt, Box<Failure>> {
+    let refuse = |code: &str, detail: &str| Box::new(failure(code, Some(detail), None, None, None));
+    let path = _path(&access.path).ok_or_else(|| refuse("PIE-R1002", "EXECUTION_ACCESS"))?;
+    let limits = (limits.verified()).map_err(|e| Box::new(request_failure(&e, true)))?;
+    if !qualified_build() {
+        return Err(refuse("PIE-R2002", "SQLITE_BUILD"));
+    }
+    let mut sources: Vec<SQLiteSourceTable> = Vec::new();
+    let statements = rules.iter().flat_map(|rule| {
+        let rows = (samples > 0).then_some(&*rule.rows.facts);
+        [Some(&*rule.count.facts), rows].into_iter().flatten()
+    });
+    let relations = statements.clone().map(|facts| facts.relations).max();
+    let mut seen = HashSet::new();
+    for source in statements.flat_map(|facts| &facts.sources) {
+        // Another source can declare the column otherwise.
+        let other: Vec<_> = (source.fields.iter())
+            .filter(|field| seen.insert((&source.name, *field)))
+            .cloned()
+            .collect();
+        match sources.iter_mut().find(|known| known.name == source.name) {
+            Some(known) => known.fields.extend(other),
+            None => sources.push(SQLiteSourceTable::clone(source)),
+        }
+    }
+    let facts = Arc::new(SQLiteExecutionFacts {
+        sources: sources.into_iter().map(Arc::new).collect(),
+        sql: String::new(),
+        result: Vec::new(),
+        uses: Vec::new(),
+        parameters: Vec::new(),
+        counts: Vec::new(),
+        joined: false,
+        relations: relations.unwrap_or_default(),
+    });
+    let mut attempt = SQLiteAttempt::new(facts, path, Vec::new(), limits);
+    attempt.checks = Some(Arc::new(CheckRun::new(rules, samples)));
+    lock(&attempt.state).checks = true;
+    Ok(attempt)
+}
+
 /// py: `execution/_sqlite.py:330`
 /// Defences 1, 6 and the file limit of 8: the resolved path of a non-empty regular file whose
 /// -wal, -journal and -shm files, where they exist, are regular files too, and that holds at most
@@ -651,7 +916,17 @@ pub struct AttemptState {
     /// `self._connection is not None`: its `interrupt()`.
     pub interrupt: Option<rusqlite::InterruptHandle>,
     pub checking: bool,
+    /// Whether the attempt runs the rules of `check()`.
+    pub checks: bool,
     pub indexes: Vec<String>,
+    /// What the view that is being read names; None while no view is.
+    pub view: Option<ViewReads>,
+    /// The tables below the views, and those views, which the checks look at as they do at a source.
+    pub below: BTreeSet<String>,
+    /// The sources that are views, once tables of the copy hold their rows.
+    pub views: BTreeSet<String>,
+    /// The tables of the copy that hold the rows of the views which several of them read.
+    pub shared: BTreeSet<String>,
     pub started: Option<std::time::Instant>,
     pub closed: bool,
     pub finalizing: bool,
@@ -667,6 +942,34 @@ pub struct AttemptState {
     pub cancel_sent: bool,
     pub cancel_observed: bool,
     pub session_id: Option<String>,
+    /// The declared fact that the data broke, when a check ended the attempt.
+    pub failed_premise: Option<FailedPremise>,
+}
+
+/// The tables, views and functions that a view and those below it name, in lower case. The walk that
+/// compiles the view fills it, and the authorizer holds the read of its rows to it.
+#[derive(Default)]
+pub struct ViewReads {
+    pub walked: bool,
+    pub tables: BTreeSet<String>,
+    pub functions: BTreeSet<String>,
+    /// The views, and the parts of a WITH, in which these stand: a view of which only the number of
+    /// rows is read is named here alone.
+    pub within: BTreeSet<String>,
+}
+
+/// A view that the attempt reads with one SELECT.
+struct ReadView {
+    name: String,
+    /// The source that a failure names: the view, or one that reads it.
+    source: String,
+    reads: ViewReads,
+    /// The bytes that one of its values can have.
+    longest: i64,
+    columns: Vec<String>,
+    /// Of a view that several others read and that stays one for them, the type and the collation by
+    /// which SQLite compares each column.
+    compared: Option<Vec<(&'static str, &'static str)>>,
 }
 
 type Shared = Arc<std::sync::Mutex<AttemptState>>;
@@ -702,6 +1005,14 @@ fn sqlite_raised(error: pietto_drivers::sqlite::SqliteError) -> Box<Raised> {
     let mut raised = Raised::new((module, error.class), &error.message);
     raised.sqlite_errorcode = error.sqlite_errorcode.map(i64::from);
     Box::new(raised)
+}
+
+/// An `INTEGER` that SQLite returned.
+fn whole(value: &pietto_drivers::Value) -> Option<i64> {
+    match value {
+        pietto_drivers::Value::Int(n) => n.decimal_unlimited().parse().ok(),
+        _ => None,
+    }
 }
 
 /// `cancel(deadline=...)` over the shared state (the progress handler calls it too).
@@ -787,6 +1098,9 @@ pub struct SQLiteAttempt {
     pub state: Shared,
     _connection: std::sync::Mutex<Option<pietto_drivers::sqlite::Connection>>,
     pub _batches: std::sync::Mutex<Option<DuckDBBatches>>,
+    /// The rules that an attempt of `check()` runs in place of the statement of `facts`, whose
+    /// sources are then those of every rule.
+    pub(crate) checks: Option<Arc<Rules>>,
 }
 impl std::fmt::Debug for SQLiteAttempt {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -825,7 +1139,12 @@ impl SQLiteAttempt {
             state: Arc::new(std::sync::Mutex::new(AttemptState {
                 interrupt: None,
                 checking: true,
+                checks: false,
                 indexes: vec![],
+                view: None,
+                below: BTreeSet::new(),
+                views: BTreeSet::new(),
+                shared: BTreeSet::new(),
                 started: None,
                 closed: false,
                 finalizing: false,
@@ -841,9 +1160,11 @@ impl SQLiteAttempt {
                 cancel_sent: false,
                 cancel_observed: false,
                 session_id: None,
+                failed_premise: None,
             })),
             _connection: std::sync::Mutex::new(None),
             _batches: std::sync::Mutex::new(None),
+            checks: None,
         }
     }
     fn batches(&self) -> std::sync::MutexGuard<'_, Option<DuckDBBatches>> {
@@ -917,10 +1238,52 @@ impl SQLiteAttempt {
         use rusqlite::ffi;
         let sources = &facts.sources;
         let (first, second, database) = (call.arg1, call.arg2, call.database);
-        if call.inner.is_some() {
+        let mut guard = lock(state);
+        let s = &mut *guard;
+        if let Some(view) = &mut s.view {
+            (view.within).extend(call.inner.map(str::to_ascii_lowercase));
+            let (names, name) = match call.action {
+                ffi::SQLITE_SELECT | ffi::SQLITE_RECURSIVE => return true,
+                // A WITH or a subquery of the view: a name of the file comes with its database.
+                ffi::SQLITE_READ if database.is_none() => return second == Some(""),
+                ffi::SQLITE_READ => (&mut view.tables, first),
+                ffi::SQLITE_FUNCTION => (&mut view.functions, second),
+                _ => return false,
+            };
+            // SQLite gives a table's own name, or the one that the view writes in another case.
+            let Some(name) = name.map(str::to_ascii_lowercase) else {
+                return false;
+            };
+            if view.walked {
+                return names.contains(&name)
+                    || (call.action == ffi::SQLITE_READ && s.shared.contains(&name));
+            }
+            names.insert(name);
+            return true;
+        }
+        drop(guard); // the rest locks the state again
+        // SQLite names a relation of the statement where it compiles one and where it reads only
+        // the rows of one. In the statement such a name hides a view's.
+        let relation = |name: &str| (0..facts.relations).any(|n| name == format!("q{n}"));
+        if call.inner.is_some_and(|name| !relation(name)) {
             return false;
         }
+        let below = |name: Option<&str>| {
+            let s = lock(state);
+            s.checking && name.is_some_and(|name| s.below.contains(name))
+        };
         match call.action {
+            ffi::SQLITE_READ
+                if second == Some("") && database.is_none() && first.is_some_and(relation) =>
+            {
+                true
+            }
+            // The number of rows of a table below a view, and the texts of the views.
+            ffi::SQLITE_READ if second == Some("") && below(first) => true,
+            ffi::SQLITE_READ if first == Some("sqlite_master") => {
+                let s = lock(state);
+                s.checking && !s.below.is_empty()
+            }
             ffi::SQLITE_READ => sources.iter().any(|source| {
                 first == Some(source.name.as_str())
                     && ((second == Some("") && matches!(database, Some("main") | None))
@@ -931,7 +1294,13 @@ impl SQLiteAttempt {
                                 .any(|f| second == Some(f.column.as_str()))))
             }),
             ffi::SQLITE_SELECT => first.is_none() && second.is_none(),
-            ffi::SQLITE_FUNCTION => first.is_none() && second.is_some_and(|s| CALLS.contains(s)),
+            ffi::SQLITE_FUNCTION => {
+                let checks = lock(state).checks;
+                first.is_none()
+                    && second.is_some_and(|name| {
+                        CALLS.contains(name) || (checks && CHECK_CALLS.contains(&name))
+                    })
+            }
             ffi::SQLITE_PRAGMA => {
                 let s = lock(state);
                 s.checking
@@ -942,6 +1311,7 @@ impl SQLiteAttempt {
                             None => false,
                             Some((_, true)) => {
                                 sources.iter().any(|t| second == Some(t.name.as_str()))
+                                    || second.is_some_and(|name| s.below.contains(name))
                             }
                             Some((_, false)) => second.is_none(),
                         }
@@ -957,10 +1327,9 @@ impl SQLiteAttempt {
         path: &std::path::Path,
         held: pietto_drivers::in_process::Held,
     ) -> Result<(), Box<Raised>> {
-        use pietto_drivers::Value as Sql;
-        use pietto_drivers::sqlite::{Config, Connection};
         let mut connection =
-            Connection::connect(&(as_uri(path) + "?mode=ro")).map_err(sqlite_raised)?;
+            pietto_drivers::sqlite::Connection::connect(&(as_uri(path) + "?mode=ro"))
+                .map_err(sqlite_raised)?;
         connection.hold(held);
         let interrupt = connection.interrupt_handle().map_err(sqlite_raised)?;
         let mut slot = self
@@ -968,7 +1337,33 @@ impl SQLiteAttempt {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         lock(&self.state).interrupt = Some(interrupt);
-        let connection = &*slot.insert(connection);
+        self._settle(slot.insert(connection), false)?;
+        lock(&self.state).session_id = Some(self.attempt.clone());
+        Ok(())
+    }
+    /// Has SQLite look at the deadline and at `cancel()` after so many `steps` of a statement.
+    fn _look(
+        &self,
+        connection: &pietto_drivers::sqlite::Connection,
+        steps: i64,
+    ) -> Result<(), Box<Raised>> {
+        let (state, seconds) = (self.state.clone(), self.limits.seconds);
+        connection
+            .set_progress_handler(
+                Some(Box::new(move || Self::_progress(&state, seconds))),
+                i32::try_from(steps).unwrap_or(i32::MAX),
+            )
+            .map_err(sqlite_raised)
+    }
+    /// The settings of a connection to the file, or to its `copy` in memory, each read back, then
+    /// the limits, the authorizer and the snapshot.
+    fn _settle(
+        &self,
+        connection: &pietto_drivers::sqlite::Connection,
+        copy: bool,
+    ) -> Result<(), Box<Raised>> {
+        use pietto_drivers::Value as Sql;
+        use pietto_drivers::sqlite::Config;
         let options = [
             (Config::Defensive, true),
             (Config::TrustedSchema, false),
@@ -978,8 +1373,11 @@ impl SQLiteAttempt {
             connection.setconfig(option, value).map_err(sqlite_raised)?;
         }
         let session = connection.session().map_err(sqlite_raised)?;
-        let pragmas = [("cell_size_check", 1), ("mmap_size", 0), ("query_only", 1)];
-        for (pragma, value) in pragmas {
+        let mut pragmas = vec![("cell_size_check", 1), ("query_only", 1)];
+        if !copy {
+            pragmas.push(("mmap_size", 0)); // memory has no such setting
+        }
+        for &(pragma, value) in &pragmas {
             session
                 .execute(&format!("PRAGMA {pragma} = {value}"), &[], |_| ())
                 .map_err(sqlite_raised)?;
@@ -987,8 +1385,9 @@ impl SQLiteAttempt {
         // Test seam: Python's tests connect through a `sqlite3.connect` factory whose connection
         // ignores a setting or records the session; the spy sees the session before the read-back.
         #[cfg(feature = "forge-hooks")]
-        if let Some(spy) =
-            pietto_emit::_project::forge_hooks::hook::<fn(&Connection)>("_sqlite.sqlite3.connect")
+        if let Some(spy) = pietto_emit::_project::forge_hooks::hook::<
+            fn(&pietto_drivers::sqlite::Connection),
+        >("_sqlite.sqlite3.connect")
         {
             spy(connection);
         }
@@ -1005,23 +1404,13 @@ impl SQLiteAttempt {
                 return Err(execution_error("SQLITE_SESSION_CONTEXT"));
             }
         }
-        let (state, seconds) = (self.state.clone(), self.limits.seconds);
-        connection
-            .set_progress_handler(
-                Some(Box::new(move || Self::_progress(&state, seconds))),
-                i32::try_from(patched("_sqlite.PROGRESS_STEPS", PROGRESS_STEPS))
-                    .unwrap_or(i32::MAX),
-            )
-            .map_err(sqlite_raised)?;
+        self._look(
+            connection,
+            patched("_sqlite.PROGRESS_STEPS", PROGRESS_STEPS),
+        )?;
         self._checkpoint()?;
-        let started = lock(&self.state).started.expect("open() set it");
-        let remaining = self.limits.seconds - started.elapsed().as_secs_f64();
-        // `min(2**31 - 1, max(1, int(remaining * 1000) + 1))`; the cast saturates like the min.
-        let waited = ((remaining * 1000.0).trunc() as i64)
-            .saturating_add(1)
-            .clamp(1, (1 << 31) - 1);
         session
-            .execute(&format!("PRAGMA busy_timeout = {waited}"), &[], |_| ())
+            .execute("PRAGMA busy_timeout = 100", &[], |_| ())
             .map_err(sqlite_raised)?;
         let (state, facts) = (self.state.clone(), self.facts.clone());
         connection
@@ -1034,16 +1423,533 @@ impl SQLiteAttempt {
             .map_err(sqlite_raised)?;
         lock(&self.state).transaction = "UNKNOWN";
         // The first read opens the read transaction, so the checks and the statement below see
-        // one snapshot of schema and data.
-        session
-            .fetchall("PRAGMA schema_version", &[])
-            .map_err(sqlite_raised)?;
-        lock(&self.state).session_id = Some(self.attempt.clone());
+        // one snapshot of schema and data. It alone can meet another process's lock, and waits for
+        // it in steps of the busy timeout, in which SQLite looks at no cancel.
+        while let Err(error) = session.fetchall("PRAGMA schema_version", &[]) {
+            if error.sqlite_errorcode.is_none_or(|code| code & 0xFF != 5) || self._expired() {
+                return Err(sqlite_raised(error));
+            }
+            if lock(&self.state).cancel_requested {
+                return Err(execution_error("EXECUTION_CANCELED"));
+            }
+        }
         Ok(())
     }
-    /// py: line 524: the file's encoding, then each source in turn; a statement that joins
-    /// sources and aggregates checks each source's unique keys last (Q3c (b)).
-    /// For one source, check exactly the keys used to bound a mixed-sign sum.
+    /// Reads each source that is a view, once, and puts its rows under its name into a copy of the
+    /// file in memory, where the checks and the statement then find a table. Each of them would
+    /// read the view again, and SQLite can give another reader other rows of a LIMIT, a window or
+    /// a column beside GROUP BY: the checks would prove rows that the statement does not read. For
+    /// the same reason a view that several of them read is read once, before them.
+    fn _views(&self) -> Result<(), Box<Raised>> {
+        let (mut shared, mut views) = (vec![], Vec::<ReadView>::new());
+        {
+            let slot = (self._connection.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
+            let connection =
+                (slot.as_ref()).ok_or_else(|| execution_error("EXECUTION_CANCELED"))?;
+            let session = connection.session().map_err(sqlite_raised)?;
+            // The tables below the views, each with the first view that reads it, and the views
+            // with all that read them, themselves among these.
+            let mut below = std::collections::BTreeMap::new();
+            let mut readers = std::collections::BTreeMap::<String, Vec<&str>>::new();
+            for source in &self.facts.sources {
+                if self._listed(&session, &source.name)? != Some((source.name.clone(), "view")) {
+                    continue;
+                }
+                let columns = source.fields.iter().map(|field| field.column.clone());
+                // Two sources over one view are one read, of the columns of both.
+                if let Some(view) = views.iter_mut().find(|view| view.name == source.name) {
+                    let read = &mut view.columns;
+                    let columns: Vec<_> = columns.filter(|name| !read.contains(name)).collect();
+                    read.extend(columns);
+                } else {
+                    let (mut view, _, names, tables) =
+                        self._check_view(connection, &source.name, &source.name)?;
+                    for table in tables {
+                        below.entry(table).or_insert(source.name.as_str());
+                    }
+                    for name in names {
+                        readers.entry(name).or_default().push(&source.name);
+                    }
+                    view.columns = columns.collect();
+                    views.push(view);
+                }
+                self._check_columns(&session, source, true)?;
+            }
+            if views.is_empty() {
+                return Ok(());
+            }
+            // A source that is a table has its own turn.
+            below.retain(|name, _| self.facts.sources.iter().all(|source| source.name != *name));
+            for (name, view) in below {
+                let (fields, keys) = (vec![], vec![]);
+                let table = SQLiteSourceTable { name, fields, keys };
+                self._check_source(&session, &table).inspect_err(|error| {
+                    // The failure names the source, and its text the table.
+                    if let Some(why) = sqlite_explanation(&project("PIE-R2007", &error.text)) {
+                        let why = format!("the view reads the table {:?}: {why}", table.name);
+                        self._name_view(view, None, &why);
+                    }
+                })?;
+            }
+            for (name, readers) in &readers {
+                if let [reader, _, ..] = readers[..] {
+                    shared.extend(self._shared(connection, name, reader)?);
+                }
+            }
+        }
+        let mut full = None;
+        // A view that reads another reads all that this one does, and it.
+        shared.sort_by_key(|view: &ReadView| view.reads.tables.len());
+        for view in shared {
+            self._keep(vec![view], &mut full)?;
+        }
+        self._keep(views, &mut full)
+    }
+    /// The view `name`, which several sources read, `source` among them, if SQLite may give them
+    /// other rows of it.
+    fn _shared(
+        &self,
+        connection: &pietto_drivers::sqlite::Connection,
+        name: &str,
+        source: &str,
+    ) -> Result<Option<ReadView>, Box<Raised>> {
+        use pietto_drivers::Value as Sql;
+        use pietto_emit::_project::project_sqlite_sql::quoted;
+        let session = connection.session().map_err(sqlite_raised)?;
+        let (mut view, chooses, ..) = self._check_view(connection, name, source)?;
+        if !chooses {
+            return Ok(None);
+        }
+        let fetch = |sql: &str| session.fetchall(sql, &[]).map_err(sqlite_raised);
+        let mut types = vec![];
+        for row in fetch(&format!("PRAGMA table_xinfo({})", quoted(name)))? {
+            let [_, Sql::Str(column), Sql::Str(declared), ..] = &row[..] else {
+                return Err(execution_error("SQLITE_SESSION_CONTEXT"));
+            };
+            view.columns.push(
+                column
+                    .as_str()
+                    .ok_or_else(|| execution_error("SQLITE_SESSION_CONTEXT"))?
+                    .to_owned(),
+            );
+            // SQLite compares by the kind of the type, gives a whole number in a column of type REAL
+            // as a REAL, and has no type for a computed column.
+            types.push(match declared.as_str() {
+                None => return Err(execution_error("SQLITE_SESSION_CONTEXT")),
+                Some("") => "",
+                Some(declared) => match affinity(declared) {
+                    Affinity::Integer => "INTEGER",
+                    Affinity::Text => "TEXT",
+                    Affinity::Blob => "BLOB",
+                    Affinity::Real => "REAL",
+                    Affinity::Numeric => "NUM",
+                },
+            });
+        }
+        // SQLite names no collation of a view's column, so each compares a text of this statement,
+        // which reads no row of the view.
+        let equal: Vec<_> = (view.columns.iter().map(|column| quoted(column)))
+            .map(|column| format!("({column} = 'A') + 2 * ({column} = 'a ')"))
+            .collect();
+        let sql = format!(
+            "SELECT {} FROM (SELECT * FROM `main`.{} WHERE 0 UNION ALL SELECT {})",
+            equal.join(", "),
+            quoted(name),
+            vec!["'a'"; types.len()].join(", ")
+        );
+        view.reads.walked = true;
+        lock(&self.state).view = Some(view.reads);
+        let equal = fetch(&sql);
+        view.reads = lock(&self.state)
+            .view
+            .take()
+            .ok_or_else(|| execution_error("SQLITE_SESSION_CONTEXT"))?;
+        let compared: Vec<_> = (types.into_iter())
+            .zip(equal?.first().into_iter().flatten())
+            .map(|(kind, equal)| {
+                Some(match whole(equal) {
+                    Some(1) => (kind, "NOCASE"),
+                    Some(2) => (kind, "RTRIM"),
+                    Some(0) => (kind, "BINARY"),
+                    _ => return None,
+                })
+            })
+            .collect::<Option<_>>()
+            .ok_or_else(|| execution_error("SQLITE_SESSION_CONTEXT"))?;
+        if compared.len() != view.columns.len() {
+            return Err(execution_error("SQLITE_SESSION_CONTEXT"));
+        }
+        view.compared = Some(compared);
+        Ok(Some(view))
+    }
+    /// Puts the rows of each of the `views` into a copy of the database, which then takes the place
+    /// of the connection. All copies together have at most `full` pages.
+    fn _keep(&self, views: Vec<ReadView>, full: &mut Option<i64>) -> Result<(), Box<Raised>> {
+        let slot = || (self._connection.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
+        let copy = {
+            let slot = slot();
+            let connection =
+                (slot.as_ref()).ok_or_else(|| execution_error("EXECUTION_CANCELED"))?;
+            let copy = connection.copy().map_err(sqlite_raised)?;
+            self._rows(connection, &copy, views, full)?;
+            copy
+        };
+        self._disconnect();
+        if !lock(&self.state).cleanup_errors.is_empty() {
+            return Err(execution_error("EXECUTION_FINALIZATION"));
+        }
+        let interrupt = copy.interrupt_handle().map_err(sqlite_raised)?;
+        let mut slot = slot();
+        lock(&self.state).interrupt = Some(interrupt);
+        self._settle(slot.insert(copy), true)
+    }
+    /// The rows of each view of `connection`, in tables of `copy` that have no types, since SQLite
+    /// would convert a value to the type of its column. A table has the view's name; for one that
+    /// others still read, a view of the name stands over it, whose columns compare as before.
+    fn _rows(
+        &self,
+        connection: &pietto_drivers::sqlite::Connection,
+        copy: &pietto_drivers::sqlite::Connection,
+        views: Vec<ReadView>,
+        full: &mut Option<i64>,
+    ) -> Result<(), Box<Raised>> {
+        use pietto_drivers::Value as Sql;
+        use pietto_emit::_project::project_sqlite_sql::quoted;
+        let session = copy.session().map_err(sqlite_raised)?;
+        let run = |sql: &str| session.fetchall(sql, &[]).map_err(sqlite_raised);
+        let number = |sql: &str| -> Result<Option<i64>, Box<Raised>> {
+            Ok(run(sql)?.first().and_then(|row| whole(row.first()?)))
+        };
+        // As many bytes again as a file may have, which SQLITE_FULL ends.
+        let most = patched("_sqlite.MAX_FILE_BYTES", MAX_FILE_BYTES);
+        if full.is_none() {
+            let (pages, size) = (number("PRAGMA page_count")?, number("PRAGMA page_size")?);
+            *full = pages
+                .zip(size)
+                .and_then(|(n, size)| Some(n + most.checked_div(size)?));
+        }
+        let Some(pages) = full else {
+            return Err(execution_error("SQLITE_SESSION_CONTEXT"));
+        };
+        run(&format!("PRAGMA max_page_count = {pages}"))?;
+        self._look(connection, VIEW_PROGRESS_STEPS)?;
+        run("BEGIN")?;
+        let mut taken: BTreeSet<String> = (run("SELECT lower(name) FROM `main`.sqlite_master")?)
+            .iter()
+            .flatten()
+            .filter_map(|name| match name {
+                Sql::Str(name) => name.as_str().map(str::to_owned),
+                _ => None,
+            })
+            .collect();
+        if views.iter().all(|view| view.compared.is_none()) {
+            // The last views are read from `connection`, which keeps these.
+            let shared = lock(&self.state).shared.clone();
+            for table in &shared {
+                run(&format!("DROP TABLE `main`.{}", quoted(table)))?;
+            }
+        }
+        for view in views {
+            let name = quoted(&view.name);
+            let listed = |columns: &[String]| columns.join(", ");
+            let columns: Vec<_> = view.columns.iter().map(|name| quoted(name)).collect();
+            run(&format!("DROP VIEW `main`.{name}"))?;
+            let (table, kept) = match &view.compared {
+                None => (view.name.clone(), columns.clone()),
+                Some(_) => {
+                    let mut free = (0..).map(|at| format!("pietto_{at}"));
+                    let table = free
+                        .find(|name| !taken.contains(name))
+                        .ok_or_else(|| execution_error("SQLITE_SESSION_CONTEXT"))?;
+                    taken.insert(table.clone());
+                    (
+                        table,
+                        (0..columns.len()).map(|at| format!("c{at}")).collect(),
+                    )
+                }
+            };
+            let into = quoted(&table);
+            // A statement that only counts rows reads no column.
+            let (read, kept) = if columns.is_empty() {
+                ("1".to_owned(), vec!["x".to_owned()])
+            } else {
+                (listed(&columns), kept)
+            };
+            run(&format!("CREATE TABLE `main`.{into} ({})", listed(&kept)))?;
+            let select = format!("SELECT {read} FROM `main`.{name}");
+            let marks = vec!["?"; kept.len()].join(", ");
+            let insert = format!("INSERT INTO `main`.{into} VALUES ({marks})");
+            let longest = i32::try_from(view.longest).unwrap_or(i32::MAX);
+            connection.limit_length(longest).map_err(sqlite_raised)?;
+            let source = view.compared.is_none();
+            lock(&self.state).view = Some(ViewReads {
+                walked: true,
+                ..view.reads
+            });
+            let (mut rows, mut ended) = (0_i64, None);
+            let read = connection.rows_into(&select, copy, &insert, source, || {
+                rows += 1;
+                if source && rows > patched("_sqlite.MAX_SOURCE_ROWS", MAX_SOURCE_ROWS) {
+                    let subject = PremiseSubject::Relation;
+                    ended = Some(self._fail("SQLITE_SOURCE_LIMIT", &view.source, subject, None));
+                } else if rows % FETCH_ROWS == 0 {
+                    ended = self._checkpoint().err();
+                }
+                ended.is_none()
+            });
+            lock(&self.state).view = None;
+            read.map_err(|error| match error.sqlite_errorcode.map(|code| code & 0xFF) {
+                // SQLITE_FULL and SQLITE_TOOBIG
+                Some(13) => {
+                    self._view_error("SQLITE_SOURCE_VIEW_BYTES", &view.source, None, VIEW_BYTES)
+                }
+                Some(18) => {
+                    let why = format!(
+                        "the view, or a view below it, reads or computes a value, or a row that it \
+                         sorts, of more than {} bytes, the most for a view with so many columns \
+                         and calls: read the tables below the view, or a view without the long \
+                         values",
+                        view.longest
+                    );
+                    self._view_error("SQLITE_SOURCE_VIEW_BYTES", &view.source, None, &why)
+                }
+                code => {
+                    // Not the end that the deadline or a cancel makes.
+                    if code != Some(9) {
+                        self._name_view(&view.source, None, VIEW_FAILED);
+                    }
+                    sqlite_raised(error)
+                }
+            })?;
+            if let Some(error) = ended {
+                return Err(error);
+            }
+            let Some(compared) = view.compared else {
+                lock(&self.state).views.insert(view.name);
+                continue;
+            };
+            // The values stay as they are: SQLite converts one only when it writes it.
+            let typed: Vec<_> = (kept.iter().zip(&compared))
+                .map(|(column, (kind, collation))| format!("{column} {kind} COLLATE {collation}"))
+                .collect();
+            let made = format!("CREATE TABLE {into} ({})", listed(&typed));
+            // Only the private copy. This gives the stored columns their comparison affinities
+            // after inserting, without converting a single value. The SQL uses only our own names.
+            run("PRAGMA writable_schema = ON")?;
+            let change = "UPDATE `main`.sqlite_master SET sql = ? WHERE name = ?";
+            (session.fetchall(change, &[Sql::Str(made.into()), Sql::Str((&*table).into())]))
+                .map_err(sqlite_raised)?;
+            run("PRAGMA writable_schema = RESET")?;
+            // `+` takes the type from a column, which is what a computed one has.
+            let shown: Vec<_> = (kept.iter().zip(&compared))
+                .map(|(column, (kind, _))| match *kind {
+                    "" => format!("+{column}"),
+                    _ => column.clone(),
+                })
+                .collect();
+            let (names, shown) = (listed(&columns), listed(&shown));
+            run(&format!(
+                "CREATE VIEW `main`.{name} ({names}) AS SELECT {shown} FROM {into}"
+            ))?;
+            lock(&self.state).shared.insert(table);
+        }
+        run("COMMIT").map(drop)
+    }
+    /// The name and the type that the main schema lists for `name`, in whatever letter case.
+    fn _listed(
+        &self,
+        session: &pietto_drivers::sqlite::Session<'_>,
+        name: &str,
+    ) -> Result<Option<(String, &'static str)>, Box<Raised>> {
+        use pietto_drivers::Value as Sql;
+        use pietto_emit::_project::project_sqlite_sql::quoted;
+        let sql = format!("PRAGMA table_list({})", quoted(name));
+        let listed = session.fetchall(&sql, &[]).map_err(sqlite_raised)?;
+        let text = |value: &Sql| match value {
+            Sql::Str(text) => text.as_str().map(str::to_owned),
+            _ => None,
+        };
+        Ok(listed.first().and_then(|row| {
+            let kind = match text(row.get(2)?)?.as_str() {
+                "table" => "table",
+                "view" => "view",
+                _ => "other",
+            };
+            Some((text(row.get(1)?)?, kind))
+        }))
+    }
+    /// Names the source `view` as the one at fault, or one below it: `why` stands in the error text.
+    fn _name_view(&self, view: &str, function: Option<&str>, why: &str) {
+        lock(&self.state).failed_premise = Some(FailedPremise {
+            view: Some(Box::new(RefusedView {
+                function: function.map(str::to_owned),
+                explanation: Some(why.to_owned()),
+            })),
+            ..FailedPremise::new("main", view, PremiseSubject::Relation)
+        });
+    }
+    /// The refusal `label` of the source `view`, or of one below it.
+    fn _view_error(
+        &self,
+        label: &str,
+        view: &str,
+        function: Option<&str>,
+        why: &str,
+    ) -> Box<Raised> {
+        self._name_view(view, function, why);
+        execution_error(label)
+    }
+    /// The [`tokens`] of the text of the view `name`.
+    fn _text(
+        &self,
+        session: &pietto_drivers::sqlite::Session<'_>,
+        name: &str,
+    ) -> Result<Vec<(char, String)>, Box<Raised>> {
+        use pietto_drivers::Value as Sql;
+        let sql = "SELECT sql FROM `main`.sqlite_master WHERE type = 'view' AND name = ?";
+        let rows = session.fetchall(sql, &[Sql::Str(name.into())]);
+        match rows
+            .map_err(sqlite_raised)?
+            .first()
+            .and_then(|row| row.first())
+        {
+            Some(Sql::Str(text)) if text.as_str().is_some() => {
+                Ok(tokens(text.as_str().unwrap_or_default()))
+            }
+            _ => Err(execution_error("SQLITE_SESSION_CONTEXT")),
+        }
+    }
+    /// Compiles the view `name` without a read of a row. Each function that it calls must be
+    /// SQLite's own and follow from the rows alone, and each table that it reads pass the checks of
+    /// a source, which the caller sees to. SQLite's authorizer gives the names of each view below it
+    /// with its own. Beside the view: whether SQLite may give two readers other rows of it, the names
+    /// of the views, with its own, and those of the tables. A failure names `source`.
+    fn _check_view(
+        &self,
+        connection: &pietto_drivers::sqlite::Connection,
+        name: &str,
+        source: &str,
+    ) -> Result<(ReadView, bool, BTreeSet<String>, BTreeSet<String>), Box<Raised>> {
+        use pietto_drivers::Value as Sql;
+        use pietto_emit::_project::project_sqlite_sql::quoted;
+        let call = |function: &str, why| {
+            self._view_error("SQLITE_SOURCE_VIEW_CALL", source, Some(function), why)
+        };
+        let form = |function: Option<&str>, why: &str| {
+            self._view_error("SQLITE_SOURCE_VIEW_EXPRESSION", source, function, why)
+        };
+        // A session of its own: SQLite asks the authorizer when it compiles the view, not when a
+        // session has kept the statement.
+        let session = &connection.session().map_err(sqlite_raised)?;
+        let functions = session
+            .fetchall("PRAGMA function_list", &[])
+            .map_err(sqlite_raised)?;
+        lock(&self.state).view = Some(ViewReads::default());
+        let sql = format!("EXPLAIN SELECT * FROM `main`.{}", quoted(name));
+        let walked = session.fetchall(&sql, &[]);
+        let mut reads = lock(&self.state)
+            .view
+            .take()
+            .ok_or_else(|| execution_error("SQLITE_SESSION_CONTEXT"))?;
+        let steps = walked.map_err(|error| {
+            if error.sqlite_errorcode != Some(1) {
+                return sqlite_raised(error);
+            }
+            let text = error.message.as_str();
+            let unsafe_use = text.strip_prefix("unsafe use of ");
+            let called = (text.strip_prefix("no such function: "))
+                .or_else(|| unsafe_use?.strip_suffix("()"));
+            let table = unsafe_use
+                .and_then(|text| text.strip_prefix("virtual table \"")?.strip_suffix('"'));
+            match (called, table) {
+                (Some(function), _) => call(function, VIEW_FOREIGN),
+                (_, Some(table)) => form(Some(table), VIEW_TABLE),
+                _ => form(None, VIEW_BROKEN),
+            }
+        })?;
+        // name, builtin, type, enc, narg, flags
+        let is = |value: &Sql, want: &str| matches!(value, Sql::Str(s) if s.as_str() == Some(want));
+        let mut aggregates = false;
+        for function in &reads.functions {
+            let mut forms = functions
+                .iter()
+                .filter(|row| is(&row[0], function))
+                .peekable();
+            if forms.peek().is_none() || forms.clone().any(|row| whole(&row[1]) != Some(1)) {
+                return Err(call(function, VIEW_FOREIGN));
+            }
+            // An aggregate or a window function reads rows, and SQLite does not flag it.
+            let mut follows = |row: &Vec<Sql>| {
+                aggregates |= !is(&row[2], "s");
+                !is(&row[2], "s") || whole(&row[5]).is_some_and(|flags| flags & DETERMINISTIC != 0)
+            };
+            if !forms.all(&mut follows) {
+                return Err(call(function, VIEW_OWN_VALUE));
+            }
+        }
+        let (mut views, mut tables) = (BTreeSet::from([name.to_owned()]), BTreeSet::new());
+        {
+            let below = &mut lock(&self.state).below;
+            let names = reads.tables.iter().chain(&reads.within).chain(&views);
+            below.extend(names.cloned());
+        }
+        for table in &reads.tables {
+            let listed = self._listed(session, table)?;
+            match listed.filter(|(name, _)| !name.starts_with("sqlite_")) {
+                None => return Err(form(Some(table), VIEW_TABLE)),
+                Some((name, "view")) => views.insert(name),
+                Some((name, _)) => tables.insert(name),
+            };
+        }
+        lock(&self.state).below.extend(tables.iter().cloned());
+        let mut texts = vec![self._text(session, name)?];
+        let chooses = aggregates || may_choose(&texts[0]);
+        for view in views.iter().filter(|view| *view != name) {
+            texts.push(self._text(session, view)?);
+        }
+        // For a count or EXISTS the authorizer can give just the enclosing name, which can
+        // also be a part of a WITH. Look at all the enclosing texts before resolving any of them.
+        let mut counted = vec![];
+        for name in reads.within.difference(&reads.tables) {
+            if let Some((view, "view")) = self._listed(session, name)? {
+                counted.push((name.clone(), self._text(session, &view)?, view));
+            }
+        }
+        let known = texts.len();
+        for (name, text, view) in &counted {
+            let others = counted.iter().filter(|other| other.0 != *name);
+            let mut above = texts[..known].iter().chain(others.map(|other| &other.1));
+            let qualified = |sql: &Vec<(char, String)>| {
+                sql.windows(3)
+                    .any(|t| t[0].1 == "main" && t[1].0 == '.' && t[2].1 == *name)
+            };
+            if above.clone().any(qualified) || !above.any(|sql| names_part(sql, name)) {
+                texts.push(text.clone());
+                views.insert(view.clone());
+                reads.tables.insert(name.clone());
+            }
+        }
+        if let Some(date) = DATES.iter().find(|date| reads.functions.contains(**date))
+            && let Some(function) = texts.iter().find_map(|text| reads_clock(text, date))
+        {
+            return Err(call(function, VIEW_CLOCK));
+        }
+        let values = (steps.iter())
+            .filter(|step| VALUE_STEPS.iter().any(|name| is(&step[1], name)))
+            .count();
+        let part = VIEW_VALUES_BYTES / i64::try_from(values).unwrap_or(i64::MAX).max(1);
+        let view = ReadView {
+            name: name.to_owned(),
+            source: source.to_owned(),
+            reads,
+            longest: part.min(patched("_sqlite.MAX_FILE_BYTES", MAX_FILE_BYTES)),
+            columns: vec![],
+            compared: None,
+        };
+        Ok((view, chooses, views, tables))
+    }
+    /// py: line 524: the file's encoding, then each source in turn, and the keys that the
+    /// statement relies on last.
     fn _check(&self, session: &pietto_drivers::sqlite::Session<'_>) -> Result<(), Box<Raised>> {
         use pietto_drivers::Value as Sql;
         let encoding = session
@@ -1054,36 +1960,207 @@ impl SQLiteAttempt {
         }
         for source in &self.facts.sources {
             self._check_source(session, source)?;
+            if self.checks.is_none() {
+                self._check_values(session, source)?;
+                self._check_texts(session, source, true)?;
+            }
         }
-        if (self.facts.joined && self.facts.aggregated) || !self.facts.sum_keys.is_empty() {
-            // Without a JOIN the proof keys are the FROM table's; a table that only EXISTS
-            // reads gives no proof.
-            let checked = if self.facts.joined {
-                self.facts.sources.len()
-            } else {
-                1
+        if self.checks.is_some() {
+            return Ok(()); // the data is what the rules are about
+        }
+        for source in &self.facts.sources {
+            self._check_keys(session, source)?;
+        }
+        Ok(())
+    }
+    /// The rules of `check()` in turn, in the attempt's one read transaction, which this ends.
+    fn _checks(
+        &self,
+        session: &pietto_drivers::sqlite::Session<'_>,
+        run: &Rules,
+    ) -> Result<(), Box<Raised>> {
+        lock(&self.state).checking = false;
+        let (mut facts, mut bytes) = (Facts::new(), 0);
+        run.run(
+            &mut (),
+            |(), _, statement, most| {
+                self._checkpoint()?;
+                self._check_facts(session, statement, &mut facts)?;
+                let facts = &statement.facts;
+                let rows = session
+                    .execute(&facts.sql, &[], |cursor| cursor.fetchmany(most))
+                    .map_err(sqlite_raised)?
+                    .map_err(|error| match (error.sqlite_errorcode, &facts.sources[..]) {
+                        // A text that is no UTF-8, in a sample of a field that is no text.
+                        (None, [source]) => {
+                            let table = PremiseSubject::Relation;
+                            self._fail("SQLITE_SOURCE_VALUES", &source.name, table, None)
+                        }
+                        _ => sqlite_raised(error),
+                    })?;
+                self._checkpoint()?;
+                bytes += rows.iter().flatten().map(held).sum::<i64>();
+                if bytes > self.limits.max_bytes {
+                    return Err(execution_error("EXECUTION_RESOURCE_LIMIT"));
+                }
+                let cell = |value, kind: &str| {
+                    let storage = kind.split_once('(').map_or(kind, |(storage, _)| storage);
+                    let tag = match storage {
+                        sqlite_result::DURATION => "Duration",
+                        "sqlite_instant_text_us" | EPOCH => "Instant",
+                        _ => _TAGS.get(storage).copied().unwrap_or_default(),
+                    };
+                    match tag {
+                        "Decimal" => sqlite_result::stored_decimal(kind, &value).unwrap_or(value),
+                        _ => sample(tag, value),
+                    }
+                };
+                Ok((rows.into_iter())
+                    .map(|row| {
+                        (row.into_iter().zip(&facts.result))
+                            .map(|(value, (_, kind, _))| cell(value, kind))
+                            .collect()
+                    })
+                    .collect())
+            },
+            || Box::new(Raised::new(RESULT_ERROR, "SQLITE_RESULT_CHECK")),
+            |(), rule, _, error| {
+                // An error that ends the transaction ends its snapshot.
+                let resumed = session.in_transaction() && self._checkpoint().is_ok();
+                match rule_failure(&error, false, rule) {
+                    Some(mut failure) if resumed => {
+                        failure.premise = lock(&self.state).failed_premise.take().map(Arc::new);
+                        Ok(failure)
+                    }
+                    _ => Err(error),
+                }
+            },
+        )?;
+        session
+            .execute("COMMIT", &[], |_| ())
+            .map_err(sqlite_raised)?;
+        lock(&self.state).transaction = "COMMIT_ACK";
+        Ok(())
+    }
+    /// The error `label` about the `subject` of `table`, which `count` rows or key values break.
+    fn _fail(
+        &self,
+        label: &str,
+        table: &str,
+        subject: PremiseSubject,
+        count: Option<i64>,
+    ) -> Box<Raised> {
+        lock(&self.state).failed_premise = Some(FailedPremise {
+            count,
+            ..FailedPremise::new("main", table, subject)
+        });
+        execution_error(label)
+    }
+    /// What the statement of a rule asks of its sources, each fact once: text that decodes, and for
+    /// a query the values, the domains and the keys on which it relies. A fact that is known not to
+    /// hold ends it before a scan.
+    fn _check_facts(
+        &self,
+        session: &pietto_drivers::sqlite::Session<'_>,
+        statement: &RuleStatement,
+        facts: &mut Facts<Arc<SQLiteSourceField>>,
+    ) -> Result<(), Box<Raised>> {
+        let query = statement.query;
+        let premise = |failed| std::mem::replace(&mut lock(&self.state).failed_premise, failed);
+        let mut asked = Vec::new();
+        for source in &statement.facts.sources {
+            let fields = source.fields.iter().filter_map(|field| {
+                let mut fact = (source.name.clone(), Asked::Values(field.clone()));
+                // A value in its domain, whichever source declares it, decodes.
+                let decodes = facts.iter().any(|((table, asked), held)| {
+                    held.is_ok()
+                        && *table == source.name
+                        && matches!(asked, Asked::Values(known)
+                            if (&known.column, &known.tag) == (&field.column, &field.tag))
+                });
+                if !(query || decodes) {
+                    // Nothing of a field that no text gives, such as a Decimal kept as text, is
+                    // decoded, which says nothing of a Text field over the same column.
+                    if !decoded(field) {
+                        return None;
+                    }
+                    fact.1 = Asked::Texts(field.column.clone());
+                }
+                Some((fact, field.clone()))
+            });
+            let keys = source.keys.iter().filter(|_| query).map(|key| {
+                let columns = key.iter().map(|&at| source.fields[at].column.clone());
+                (
+                    (source.name.clone(), Asked::Key(columns.collect())),
+                    key.clone(),
+                )
+            });
+            asked.push((source, fields.collect::<Vec<_>>(), keys.collect::<Vec<_>>()));
+        }
+        for (_, fields, keys) in &asked {
+            let fields = fields.iter().map(|(fact, _)| fact);
+            for fact in fields.chain(keys.iter().map(|(fact, _)| fact)) {
+                if facts.contains_key(fact) {
+                    once(facts, fact.clone(), premise, || Ok(()))?;
+                }
+            }
+        }
+        for (source, fields, _) in &asked {
+            let measure = |fields: Vec<Arc<SQLiteSourceField>>| {
+                let part = SQLiteSourceTable {
+                    name: source.name.clone(),
+                    fields,
+                    keys: Vec::new(),
+                };
+                if query {
+                    self._check_values(session, &part)?;
+                }
+                self._check_texts(session, &part, query)
             };
-            for source in self.facts.sources.iter().take(checked) {
-                self._check_keys(session, source)?;
+            let mut fresh = fields.clone();
+            fresh.retain(|(fact, _)| !facts.contains_key(fact));
+            // One scan for all of them; only where it fails, one for each, which finds the field.
+            if fresh.len() > 1 {
+                match measure(fresh.iter().map(|(_, field)| field.clone()).collect()) {
+                    Ok(()) => facts.extend(fresh.into_iter().map(|(fact, _)| (fact, Ok(())))),
+                    Err(error) => {
+                        self._checkpoint()?;
+                        if !session.in_transaction() {
+                            return Err(error);
+                        }
+                        lock(&self.state).failed_premise = None;
+                    }
+                }
+            }
+            for (fact, field) in fields {
+                once(facts, fact.clone(), premise, || {
+                    measure(vec![field.clone()])
+                })?;
+            }
+        }
+        for (source, _, keys) in &asked {
+            for (fact, key) in keys {
+                let part = SQLiteSourceTable {
+                    keys: vec![key.clone()],
+                    ..SQLiteSourceTable::clone(source)
+                };
+                once(facts, fact.clone(), premise, || {
+                    self._check_keys(session, &part)
+                })?;
             }
         }
         Ok(())
     }
-    /// py: line 537: one bounded scan per key.
+    /// py: line 537: one scan per key, which counts the values that more than one row holds.
     fn _check_keys(
         &self,
         session: &pietto_drivers::sqlite::Session<'_>,
         source: &SQLiteSourceTable,
     ) -> Result<(), Box<Raised>> {
         use pietto_emit::_project::project_sqlite_sql::quoted;
-        for (position, (positions, distinct)) in source.keys.iter().enumerate() {
-            if !self.facts.joined && !self.facts.sum_keys.contains(&position) {
-                continue;
-            }
+        for key in &source.keys {
             self._checkpoint()?;
-            let fields: Vec<&SQLiteSourceField> = (positions.iter())
-                .map(|&k| &*source.fields[usize::try_from(k).expect("a field position")])
-                .collect();
+            let fields: Vec<&SQLiteSourceField> = key.iter().map(|&k| &*source.fields[k]).collect();
             let columns: Vec<String> = fields.iter().map(|f| quoted(&f.column)).collect();
             let tests: Vec<String> = columns
                 .iter()
@@ -1102,26 +2179,25 @@ impl SQLiteAttempt {
                 })
                 .collect();
             let sql = format!(
-                "SELECT 1 FROM `main`.{}{} GROUP BY {} HAVING (COUNT(*) > 1) LIMIT 1",
+                "SELECT COUNT(*) FROM (SELECT 1 FROM `main`.{} WHERE {} GROUP BY {} \
+                 HAVING (COUNT(*) > 1))",
                 quoted(&source.name),
-                if *distinct {
-                    format!(" WHERE {}", tests.join(" AND "))
-                } else {
-                    String::new()
-                },
+                tests.join(" AND "),
                 keys.join(", ")
             );
-            if !session
-                .fetchall(&sql, &[])
-                .map_err(sqlite_raised)?
-                .is_empty()
-            {
-                return Err(execution_error("SQLITE_SOURCE_UNIQUE"));
+            let repeated = session.fetchall(&sql, &[]).map_err(sqlite_raised)?;
+            let count = (repeated.first())
+                .and_then(|row| row.first())
+                .and_then(whole);
+            if count != Some(0) {
+                let columns = fields.iter().map(|f| f.column.clone()).collect();
+                let key = PremiseSubject::Key(columns);
+                return Err(self._fail("SQLITE_SOURCE_UNIQUE", &source.name, key, count));
             }
         }
         Ok(())
     }
-    /// py: line 560: Defences 4 and 5, the row limit of 8 and the value check of Q6b (i).
+    /// py: line 560: Defences 4 and 5 and the row limit of 8.
     fn _check_source(
         &self,
         session: &pietto_drivers::sqlite::Session<'_>,
@@ -1131,20 +2207,19 @@ impl SQLiteAttempt {
         use pietto_emit::_project::project_sqlite_sql::quoted;
         let fetch = |sql: &str, args: &[Sql]| session.fetchall(sql, args).map_err(sqlite_raised);
         let text = |v: &Sql, want: &str| matches!(v, Sql::Str(s) if s.as_str() == Some(want));
-        let int = |v: &Sql| match v {
-            Sql::Int(n) => n.decimal_unlimited().parse::<i64>().ok(),
-            _ => None,
-        };
-        let (name, fields) = (&source.name, &source.fields);
+        let name = &source.name;
         let table = quoted(name);
+        let refused = |label| self._fail(label, name, PremiseSubject::Relation, None);
         let listed = fetch(&format!("PRAGMA table_list({table})"), &[])?;
+        if listed.is_empty() {
+            return Err(refused("SQLITE_SOURCE_RELATION_MISSING"));
+        }
         if listed.len() != 1
             || !(text(&listed[0][0], "main")
                 && text(&listed[0][1], name)
-                && text(&listed[0][2], "table")
-                && int(&listed[0][5]) == Some(1))
+                && text(&listed[0][2], "table"))
         {
-            return Err(execution_error("SQLITE_SOURCE_OBJECT"));
+            return Err(refused("SQLITE_SOURCE_OBJECT"));
         }
         // The integrity check computes an index's expression keys and WHERE clause and a
         // generated column's value: the file's own code, which the authorizer never sees.
@@ -1158,42 +2233,23 @@ impl SQLiteAttempt {
         lock(&self.state).indexes.extend(names.iter().cloned());
         if indexes
             .iter()
-            .any(|row| int(&row[4]).is_none_or(|v| v != 0))
+            .any(|row| whole(&row[4]).is_none_or(|v| v != 0))
         {
-            return Err(execution_error("SQLITE_SOURCE_OBJECT"));
+            return Err(refused("SQLITE_SOURCE_OBJECT"));
         }
         for index in &names {
             let keys = fetch(&format!("PRAGMA index_xinfo({})", quoted(index)), &[])?;
-            if keys.iter().any(|key| int(&key[1]) == Some(-2)) {
-                return Err(execution_error("SQLITE_SOURCE_OBJECT"));
+            if keys.iter().any(|key| whole(&key[1]) == Some(-2)) {
+                return Err(refused("SQLITE_SOURCE_OBJECT"));
             }
         }
-        let columns = fetch(&format!("PRAGMA table_xinfo({table})"), &[])?;
-        if columns.iter().any(|row| int(&row[6]) != Some(0)) {
-            return Err(execution_error("SQLITE_SOURCE_COLUMNS"));
-        }
-        for field in fields {
-            // `{row[1]: row[2] for row in columns}`: the last row of a name wins.
-            let kind = (columns.iter().rev())
-                .find(|row| text(&row[1], &field.column))
-                .map(|row| &row[2]);
-            let allowed = DECLARED
-                .iter()
-                .find(|(tag, _)| *tag == field.tag)
-                .map_or(&[][..], |(_, kinds)| *kinds);
-            let holds = match kind {
-                Some(Sql::Str(kind)) => kind.as_str().is_some_and(|kind| {
-                    kind.is_ascii() && allowed.contains(&kind.to_ascii_uppercase().as_str())
-                }),
-                _ => false,
-            };
-            if !holds {
-                return Err(execution_error("SQLITE_SOURCE_COLUMNS"));
-            }
+        // The columns of the table that holds a view's rows have no types; the view's had.
+        if !lock(&self.state).views.contains(name) {
+            self._check_columns(session, source, false)?;
         }
         let integrity = fetch(&format!("PRAGMA integrity_check({table})"), &[])?;
         if integrity != [vec![Sql::Str(PyStr::from("ok"))]] {
-            return Err(execution_error("SQLITE_SOURCE_INTEGRITY"));
+            return Err(refused("SQLITE_SOURCE_INTEGRITY"));
         }
         self._checkpoint()?;
         let source = format!("`main`.{table}");
@@ -1201,31 +2257,110 @@ impl SQLiteAttempt {
         if count
             .first()
             .and_then(|row| row.first())
-            .and_then(int)
+            .and_then(whole)
             .unwrap_or(0)
             > patched("_sqlite.MAX_SOURCE_ROWS", MAX_SOURCE_ROWS)
         {
-            return Err(execution_error("SQLITE_SOURCE_LIMIT"));
+            return Err(refused("SQLITE_SOURCE_LIMIT"));
         }
+        Ok(())
+    }
+    /// The columns of a table, or of a `view`, against the fields that a statement reads.
+    fn _check_columns(
+        &self,
+        session: &pietto_drivers::sqlite::Session<'_>,
+        source: &SQLiteSourceTable,
+        view: bool,
+    ) -> Result<(), Box<Raised>> {
+        use pietto_drivers::Value as Sql;
+        use pietto_emit::_project::project_sqlite_sql::quoted;
+        let text = |v: &Sql, want: &str| matches!(v, Sql::Str(s) if s.as_str() == Some(want));
+        let name = &source.name;
+        let of_column = |label, column: &str| {
+            self._fail(label, name, PremiseSubject::Field(column.to_owned()), None)
+        };
+        let sql = format!("PRAGMA table_xinfo({})", quoted(name));
+        let columns = session.fetchall(&sql, &[]).map_err(sqlite_raised)?;
+        if let Some(row) = columns.iter().find(|row| whole(&row[6]) != Some(0)) {
+            return Err(match &row[1] {
+                Sql::Str(column) => {
+                    of_column("SQLITE_SOURCE_COLUMNS", column.as_str().unwrap_or_default())
+                }
+                _ => {
+                    let table = PremiseSubject::Relation;
+                    self._fail("SQLITE_SOURCE_COLUMNS", name, table, None)
+                }
+            });
+        }
+        for field in &source.fields {
+            // `{row[1]: row[2] for row in columns}`: the last row of a name wins.
+            let kind = (columns.iter().rev())
+                .find(|row| text(&row[1], &field.column))
+                .map(|row| &row[2]);
+            let kind = match kind {
+                None => return Err(of_column("SQLITE_SOURCE_COLUMN_MISSING", &field.column)),
+                Some(Sql::Str(kind)) => kind.as_str().unwrap_or("another type"),
+                Some(_) => "another type",
+            };
+            let declared = || kind.to_owned();
+            let column = if view {
+                view_column(kind)
+            } else {
+                ColumnType::Sqlite {
+                    declared: declared(),
+                }
+            };
+            let admitted = match field.decimal {
+                Some((storage, _)) => keeps_decimal(&column, storage),
+                None => (storages(&column).iter()).any(|(_, tag)| tag.text() == field.tag),
+            };
+            if !admitted {
+                let error = of_column("SQLITE_SOURCE_COLUMN_TYPE", &field.column);
+                if let Some(premise) = &mut lock(&self.state).failed_premise {
+                    premise.types = Some((declared(), Some(class(field).to_uppercase())));
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+    /// The value check of Q6b (i): each value has the storage class and the domain that the
+    /// contract gives its field.
+    fn _check_values(
+        &self,
+        session: &pietto_drivers::sqlite::Session<'_>,
+        source: &SQLiteSourceTable,
+    ) -> Result<(), Box<Raised>> {
+        use pietto_drivers::Value as Sql;
+        use pietto_emit::_project::project_sqlite_sql::quoted;
+        let (name, fields) = (&source.name, &source.fields);
+        let source = format!("`main`.{}", quoted(name));
         let (mut tests, mut nulls, mut arguments) = (vec![], vec!["0".to_owned()], vec![]);
         for field in fields {
             let column = quoted(&field.column);
-            let mut test = match field.tag.as_str() {
+            let mut test = format!("typeof({column}) = '{}'", class(field));
+            test += &match field.tag.as_str() {
+                // Also a decimal text that is not canonical, or a REAL that no decimal rounds to.
+                "Decimal" => {
+                    let ((storage, scale), units) = (field.decimal.zip(field.bounds))
+                        .ok_or_else(|| execution_error("SQLITE_SOURCE_VALUES"))?;
+                    let outside = storage.outside(&column, scale, units).join(" OR ");
+                    format!(" AND NOT ({outside})")
+                }
                 "Int" => {
                     if let Some((low, high)) = field.bounds {
                         arguments.push(Sql::Int(pyvalue::PyInt::from(low)));
                         arguments.push(Sql::Int(pyvalue::PyInt::from(high)));
                     }
-                    format!("typeof({column}) = 'integer' AND {column} BETWEEN ? AND ?")
+                    format!(" AND {column} BETWEEN ? AND ?")
                 }
-                "Bool" => format!("typeof({column}) = 'integer' AND {column} IN (0, 1)"),
+                "Bool" => format!(" AND {column} IN (0, 1)"),
                 "Float" => {
                     arguments.push(Sql::Float(f64::MAX));
-                    format!("typeof({column}) = 'real' AND abs({column}) <= ?")
+                    format!(" AND abs({column}) <= ?")
                 }
-                "Bytes" => format!("typeof({column}) = 'blob'"),
-                "UUID" => format!("typeof({column}) = 'blob' AND length({column}) = 16"),
-                _ => format!("typeof({column}) = 'text'"),
+                "UUID" => format!(" AND length({column}) = 16"),
+                _ => String::new(),
             };
             if field.nullable {
                 test = format!("typeof({column}) = 'null' OR ({test})");
@@ -1241,26 +2376,77 @@ impl SQLiteAttempt {
         } else {
             tests.join(" AND ")
         };
-        let broken = fetch(
-            &format!(
-                "SELECT {} FROM {source} WHERE ({all}) IS NOT 1 LIMIT 1",
-                nulls.join(" OR ")
-            ),
-            &arguments,
-        )?;
-        if let Some(row) = broken.first() {
-            let null = row.first().and_then(int) == Some(1);
-            return Err(execution_error(if null {
-                "SQLITE_SOURCE_NULL"
-            } else {
-                "SQLITE_SOURCE_VALUES"
-            }));
-        }
-        let texts: Vec<&SQLiteSourceField> = fields
-            .iter()
-            .map(|f| &**f)
-            .filter(|f| matches!(f.tag.as_str(), "Text" | "Date" | "Timestamp"))
+        let broken = session
+            .fetchall(
+                &format!(
+                    "SELECT {} FROM {source} WHERE ({all}) IS NOT 1 LIMIT 1",
+                    nulls.join(" OR ")
+                ),
+                &arguments,
+            )
+            .map_err(sqlite_raised)?;
+        let Some(row) = broken.first() else {
+            return Ok(());
+        };
+        // Which field it is: the first with such a row.
+        let null = row.first().and_then(whole) == Some(1);
+        let counts: Vec<String> = (fields.iter().zip(&tests))
+            .map(|(field, test)| {
+                let column = quoted(&field.column);
+                let broken = if !null {
+                    format!("{column} IS NOT NULL AND {test} IS NOT 1")
+                } else if field.nullable {
+                    "0".to_owned()
+                } else {
+                    format!("{column} IS NULL")
+                };
+                format!("COUNT(CASE WHEN {broken} THEN 1 END)")
+            })
             .collect();
+        let counts = session
+            .fetchall(
+                &format!("SELECT {} FROM {source}", counts.join(", ")),
+                if null { &[] } else { &arguments },
+            )
+            .map_err(sqlite_raised)?;
+        let label = if null {
+            "SQLITE_SOURCE_NULL"
+        } else {
+            "SQLITE_SOURCE_VALUES"
+        };
+        let mut counted = fields.iter().zip(counts.iter().flatten());
+        let Some((field, count)) = counted.find(|(_, count)| whole(count) != Some(0)) else {
+            return Err(execution_error(label));
+        };
+        // A class that some of these values have and the field does not read.
+        let (own, found) = (class(field), format!("typeof({})", quoted(&field.column)));
+        let sql =
+            format!("SELECT MIN({found}) FROM {source} WHERE {found} NOT IN ('null', '{own}')");
+        let other = session.fetchall(&sql, &[]).map_err(sqlite_raised)?;
+        let subject = PremiseSubject::Field(field.column.clone());
+        let error = self._fail(label, name, subject, whole(count));
+        if let (false, Some(Sql::Str(other))) = (null, other.first().and_then(|row| row.first()))
+            && let Some(premise) = &mut lock(&self.state).failed_premise
+        {
+            let other = other.as_str().unwrap_or_default().to_owned();
+            premise.types = Some((other, Some(own.to_owned())));
+        }
+        Err(error)
+    }
+    /// The texts of the Text, Date and Timestamp fields decode, and where a statement `relies` on
+    /// their domains each lies in its own.
+    fn _check_texts(
+        &self,
+        session: &pietto_drivers::sqlite::Session<'_>,
+        source: &SQLiteSourceTable,
+        relies: bool,
+    ) -> Result<(), Box<Raised>> {
+        use pietto_drivers::Value as Sql;
+        use pietto_emit::_project::project_sqlite_sql::quoted;
+        let (name, fields) = (&source.name, &source.fields);
+        let source = format!("`main`.{}", quoted(name));
+        let texts: Vec<&SQLiteSourceField> =
+            fields.iter().map(|f| &**f).filter(|f| decoded(f)).collect();
         if texts.is_empty() {
             return Ok(());
         }
@@ -1269,10 +2455,20 @@ impl SQLiteAttempt {
             "SELECT {} FROM {source}",
             texts
                 .iter()
-                .map(|f| format!("CAST({} AS BLOB)", quoted(&f.column)))
+                .map(|f| {
+                    let column = quoted(&f.column);
+                    let bytes = format!("CAST({column} AS BLOB)");
+                    // The rules themselves count a value of another type, such as a BLOB.
+                    match relies {
+                        true => bytes,
+                        false => format!("CASE WHEN typeof({column}) = 'text' THEN {bytes} END"),
+                    }
+                })
                 .collect::<Vec<_>>()
                 .join(", ")
         );
+        // The first field found with such a value, and how many rows hold one in it.
+        let mut broken: Option<(&SQLiteSourceField, i64)> = None;
         session
             .execute(&sql, &[], |cursor| -> Result<(), Box<Raised>> {
                 loop {
@@ -1290,6 +2486,7 @@ impl SQLiteAttempt {
                         for (field, raw) in texts.iter().zip(row) {
                             let holds = match raw {
                                 Sql::None => true,
+                                Sql::Bytes(raw) if !relies => std::str::from_utf8(raw).is_ok(),
                                 Sql::Bytes(raw) if field.tag == "Text" => {
                                     _text_holds(raw, field.max_characters)
                                 }
@@ -1300,13 +2497,18 @@ impl SQLiteAttempt {
                                 _ => false,
                             };
                             if !holds {
-                                return Err(execution_error("SQLITE_SOURCE_VALUES"));
+                                let (first, count) = broken.get_or_insert((*field, 0));
+                                *count += i64::from(std::ptr::eq(*first, *field));
                             }
                         }
                     }
                 }
             })
-            .map_err(sqlite_raised)?
+            .map_err(sqlite_raised)??;
+        broken.map_or(Ok(()), |(field, count)| {
+            let field = PremiseSubject::Field(field.column.clone());
+            Err(self._fail("SQLITE_SOURCE_VALUES", name, field, Some(count)))
+        })
     }
     /// py: line 648: the compiled statement once, read to its end as checked rows; a joined
     /// statement's in batches as delivery cuts and measures them, up to the first that crosses
@@ -1397,6 +2599,7 @@ impl SQLiteAttempt {
             phase = "session";
             self._session(&path, held)?;
             phase = "source";
+            self._views()?;
             let read = {
                 let slot = self
                     ._connection
@@ -1408,7 +2611,13 @@ impl SQLiteAttempt {
                 let session = connection.session().map_err(sqlite_raised)?;
                 self._check(&session)?;
                 phase = "query";
-                self._query(&session)?
+                match &self.checks {
+                    None => Some(self._query(&session)?),
+                    Some(run) => {
+                        self._checks(&session, run)?;
+                        None
+                    }
+                }
             };
             phase = "finalization";
             self._disconnect();
@@ -1416,6 +2625,9 @@ impl SQLiteAttempt {
                 return Err(execution_error("EXECUTION_FINALIZATION"));
             }
             self._checkpoint()?;
+            let Some(read) = read else {
+                return self._complete(&mut phase);
+            };
             phase = "result";
             let table = match read {
                 Read::Table(table) => table,
@@ -1432,7 +2644,7 @@ impl SQLiteAttempt {
             Ok(())
         })();
         result.inspect_err(|error| {
-            // The busy timeout ends at the deadline, which caused its error.
+            // The wait for a lock ends at the deadline, which caused its error.
             if error.sqlite_errorcode.is_some_and(|code| code & 0xFF == 5) && self._expired() {
                 cancel_state(&self.state, true);
             }
@@ -1461,7 +2673,7 @@ impl SQLiteAttempt {
             self.open()?;
         }
         let mut phase = "delivery";
-        let result = (|| {
+        let result = (|| -> Result<_, Box<Raised>> {
             self._checkpoint()?;
             let batch = {
                 let mut batches = self.batches();
@@ -1476,23 +2688,28 @@ impl SQLiteAttempt {
             if let Some(batch) = batch {
                 return Ok(Some(Arc::new(batch)));
             }
-            if !self._claim_terminal("COMPLETE") {
-                return Err(execution_error("EXECUTION_CANCELED"));
-            }
-            {
-                let mut s = lock(&self.state);
-                s.source = "EOF";
-                s.delivery = "COMPLETE";
-            }
-            phase = "finalization";
-            self._finish();
-            let s = lock(&self.state);
-            if s.primary.is_some() || !s.cleanup_errors.is_empty() {
-                return Err(execution_error("EXECUTION_FINALIZATION"));
-            }
+            self._complete(&mut phase)?;
             Ok(None)
         })();
         result.inspect_err(|error| self._failed(error, phase))
+    }
+    /// The end of an attempt whose result was read to its end.
+    fn _complete(&self, phase: &mut &'static str) -> Result<(), Box<Raised>> {
+        if !self._claim_terminal("COMPLETE") {
+            return Err(execution_error("EXECUTION_CANCELED"));
+        }
+        {
+            let mut s = lock(&self.state);
+            s.source = "EOF";
+            s.delivery = "COMPLETE";
+        }
+        *phase = "finalization";
+        self._finish();
+        let s = lock(&self.state);
+        if s.primary.is_some() || !s.cleanup_errors.is_empty() {
+            return Err(execution_error("EXECUTION_FINALIZATION"));
+        }
+        Ok(())
     }
     /// py: line 755
     pub fn _failed(&self, error: &Raised, phase: &str) {
@@ -1620,6 +2837,7 @@ impl SQLiteAttempt {
             cancel_requested: s.cancel_requested,
             cancel_sent: s.cancel_sent,
             cancel_observed: s.cancel_observed,
+            notes: Vec::new(),
         }
     }
 }
@@ -1628,6 +2846,17 @@ impl SQLiteAttempt {
 enum Read {
     Rows(Vec<Vec<pietto_drivers::Value>>),
     Table(Table),
+}
+
+/// The bytes that a value of a sample holds.
+fn held(value: &pietto_drivers::Value) -> i64 {
+    use pietto_drivers::Value as Sql;
+    let bytes = match value {
+        Sql::Str(text) => text.len(),
+        Sql::Bytes(bytes) => bytes.len(),
+        _ => 8,
+    };
+    i64::try_from(bytes).unwrap_or(i64::MAX)
 }
 
 /// Bind UUIDs in network byte order and civil values as canonical text.
@@ -1670,6 +2899,22 @@ fn bind_result(
         spy(rows.len());
     }
     sqlite_result::bind_result(rows, columns).map_err(|error| Box::new(Raised::from(&error)))
+}
+
+/// What `typeof` says of a value of `field`; in capitals, a type that its column can have.
+fn class(field: &SQLiteSourceField) -> &'static str {
+    match (field.decimal, field.tag.as_str()) {
+        (Some((storage, _)), _) => storage.class(),
+        (None, "Int" | "Bool") => "integer",
+        (None, "Float") => "real",
+        (None, "Bytes" | "UUID") => "blob",
+        _ => "text",
+    }
+}
+
+/// Whether a value of `field` is a text that the route decodes.
+fn decoded(field: &SQLiteSourceField) -> bool {
+    matches!(field.tag.as_str(), "Text" | "Date" | "Timestamp")
 }
 
 /// py: `execution/_sqlite.py:874`

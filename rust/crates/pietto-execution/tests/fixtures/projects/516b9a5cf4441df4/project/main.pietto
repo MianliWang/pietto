@@ -4,7 +4,7 @@ shape Order:
     note: Text | None
     ok: Bool | None
     price: Float | None
-
+    id_key = unique(id)
 source orders: Order = duckdb.arrow("orders")
 
 table result:
@@ -14,4 +14,5 @@ table result:
         price
     order by:
         price
+        id
     limit 4

@@ -112,7 +112,7 @@ fn payload(
         Arc::new(DescriptionCheckImpl(common::Exec)),
     )
     .and_then(|built| Ok(encode(&built.description, producer)?))
-    .map(|raw| String::from_utf8(raw).expect("utf-8"))
+    .map(|raw| crate::recorded_orders::unplaced(std::str::from_utf8(&raw).expect("utf-8")))
     .map_err(|error| rendered(&error))
 }
 

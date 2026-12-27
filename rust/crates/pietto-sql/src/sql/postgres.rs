@@ -1,5 +1,6 @@
 //! Mirror of `pietto.sql.postgres` (`src/pietto/sql/postgres.py`, 118 lines; Pietto 191f0eed).
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
@@ -7,12 +8,23 @@ use pietto_diag::errors::{Diagnostic, Severity, SourceLocation};
 use pietto_ir::ir::model::{
     DefinitionIR, FileRelationsIR, RelationIR, ScriptIR, SourceIR, SourceSpan, SymbolId,
 };
+use pietto_semantic::semantic::window_stages::is_window_stage;
 
+use crate::sql::branch_guards::for_reader;
+use crate::sql::early_tests::{Certain, for_statement, simple};
 use crate::sql::failures::{MYSQL_FLOAT_UNDERFLOW, mysql_raise};
+use crate::sql::filter_guards::for_postgres;
+use crate::sql::latest_rows::limit_first;
 use crate::sql::model::{SqlArtifact, SqlArtifactKind, SqlResult};
-use crate::sql::relations::render_file_relation;
-use crate::sql::render::{SqlErrorKind, statement};
-use crate::sql::server_limits::{Excess, MAX_COPIES, MAX_NESTING, MAX_NODES, MAX_WINDOWS, excess};
+use crate::sql::mysql_ctes::declared;
+use crate::sql::mysql_expressions::fails_on_postgres;
+use crate::sql::relations::{
+    Relations, measure_apart, refuse_time_types, render_file_relation, time_relations,
+};
+use crate::sql::render::{OUTPUT_OVER_LIMIT, SqlErrorKind, SqlResultOf, statement};
+use crate::sql::server_limits::{
+    Excess, MAX_COPIES, MAX_NESTING, MAX_NODES, MAX_PARSED, MAX_WINDOWS, file_limits,
+};
 
 /// The class name, `name` and `span` of a definition, which every IR definition carries.
 pub fn definition_facts(definition: &DefinitionIR) -> (&'static str, &str, &Arc<SourceSpan>) {
@@ -49,6 +61,8 @@ fn refusal(backend: &str, definition: &DefinitionIR, reason: &str) -> Arc<Diagno
             end_column: Some(span.end_column),
         }),
         suggestion: None,
+        fixes: Vec::new(),
+        related: Vec::new(),
     })
 }
 
@@ -59,11 +73,7 @@ pub fn over_output_limit(
     definition: &DefinitionIR,
     mut diagnostics: Vec<Arc<Diagnostic>>,
 ) -> SqlResult {
-    diagnostics.push(refusal(
-        backend,
-        definition,
-        "Emitted SQL exceeds the 64 MiB output limit; split the file so that it emits less SQL",
-    ));
+    diagnostics.push(refusal(backend, definition, OUTPUT_OVER_LIMIT));
     SqlResult {
         artifacts: Vec::new(),
         diagnostics,
@@ -76,9 +86,25 @@ pub fn over_server_limit(
     definition: &DefinitionIR,
     sql: &str,
 ) -> Option<Arc<Diagnostic>> {
-    let reason = match excess(sql.as_bytes(), backend == "MySQL")? {
+    let reason = server_limit_reason(backend, sql)?;
+    Some(refusal(backend, definition, &reason))
+}
+
+/// Why PostgreSQL or MySQL, the `backend`, cannot take `sql`; no limit is known for SQLite.
+pub(crate) fn server_limit_reason(backend: &str, sql: &str) -> Option<String> {
+    if backend == "SQLite" {
+        return None;
+    }
+    let (excess, too_many_tables) = file_limits(sql.as_bytes(), backend == "MySQL");
+    if too_many_tables && excess.is_none() {
+        return Some(format!(
+            "Its SQL joins more than {} tables in one SELECT, the most that MySQL takes; use fewer inputs or split the query",
+            super::mysql_nested::MOST_TABLES
+        ));
+    }
+    Some(match excess? {
         Excess::Nodes => format!(
-            "Its SQL has more than {MAX_NODES} expression nodes in one SELECT once {backend} merges the relations that it reads, as a value read twice at each step doubles; read the repeated value once, aggregate between the steps, or split the query{}",
+            "Its SQL has more than {MAX_NODES} expression nodes in one SELECT once {backend} merges what Pietto cannot have it store, as a value read twice at each step doubles; read the repeated value once, move some of the lets into another table, or store a step in a database table{}",
             // What only the guard of a Float operation writes.
             if [" <> 0 THEN ", " <> 0, "].iter().any(|test| {
                 sql.contains(&format!("{test}{}", mysql_raise(MYSQL_FLOAT_UNDERFLOW)))
@@ -95,10 +121,12 @@ pub fn over_server_limit(
             "Its SQL has more than {MAX_WINDOWS} windows in one SELECT, the most that {backend} takes; share a named window, or compute some of them in another table"
         ),
         Excess::Copies => format!(
-            "{backend} writes a relation again for each read of it, which makes more than {MAX_COPIES} SELECTs of its SQL, a JOIN counting as ten; read each relation once at each step, or split the query"
+            "{backend} writes a relation, and a `let` with an `any(...)`, again for each read of it, which makes more than {MAX_COPIES} SELECTs of its SQL, a JOIN counting as ten; read each once at each step, compute a step in another table, or split the query"
         ),
-    };
-    Some(refusal(backend, definition, &reason))
+        Excess::Reads => format!(
+            "{backend} parses a relation again for each read of it but the first, also one that it stores, and here more than {MAX_PARSED} times, the most that it takes, as two reads at each step double; read each once at each step, or store a step in a database table"
+        ),
+    })
 }
 
 /// py: `sql/postgres.py:37`: emit relation SELECTs, skip metadata, diagnose unsupported targets.
@@ -130,6 +158,10 @@ pub fn emit_postgres_file_within(
             _ => {}
         }
     }
+    limit_first(&mut relations, &sources, true);
+    let declared = declared(script_ir, &[]);
+    let timed = time_relations(&relations, &sources, &[]);
+    let certain = Certain::new(&relations, simple);
     let mut artifacts = Vec::new();
     let mut diagnostics = Vec::new();
     let mut emitted = 0_usize;
@@ -138,12 +170,44 @@ pub fn emit_postgres_file_within(
         let DefinitionIR::RelationIR(relation) = definition else {
             continue;
         };
-        if blocks.locals.contains(&relation.name) {
+        if blocks.locals.contains(&relation.name) || is_window_stage(&relation.name) {
             continue;
         }
-        match statement(emitted, limit, || {
-            render_file_relation(relation, &sources, &relations, true, blocks)
-        }) {
+        if let Some(refusal) = measure_apart("PostgreSQL", relation, &relations, blocks) {
+            diagnostics.push(refusal);
+            continue;
+        }
+        let relation = relations.get(&relation.symbol).unwrap_or(relation);
+        let fits = |sql: &SqlResultOf<String>| {
+            (sql.as_ref()).is_ok_and(|sql| server_limit_reason("PostgreSQL", sql).is_none())
+        };
+        let write = |relation: &Arc<RelationIR>, all: &Relations, fenced: BTreeSet<String>| {
+            let blocks = &FileRelationsIR {
+                fenced,
+                ..blocks.clone()
+            };
+            statement(emitted, limit, || {
+                render_file_relation(relation, &sources, all, true, blocks, None)
+            })
+        };
+        // A statement that is too large with its guards has none.
+        let render = |relation: &Arc<RelationIR>, all: &Relations| {
+            let filters = |all: &Relations| {
+                for_postgres(relation, all, &declared.valued)
+                    .map(|(own, all, fenced)| write(&own, &all, fenced))
+            };
+            let guarded = for_reader(relation, all, fails_on_postgres).map(|guarded| {
+                filters(&guarded).unwrap_or_else(|| write(relation, &guarded, BTreeSet::new()))
+            });
+            guarded
+                .filter(fits)
+                .or_else(|| filters(all).filter(fits))
+                .unwrap_or_else(|| write(relation, all, BTreeSet::new()))
+        };
+        let early =
+            for_statement(relation, &certain, |_| true).map(|(own, all)| render(&own, &all));
+        let sql = (early.filter(fits)).unwrap_or_else(|| render(relation, &relations));
+        match sql.and_then(|sql| refuse_time_types(relation, &relations, &timed).map(|()| sql)) {
             Ok(sql) => {
                 emitted = emitted.saturating_add(sql.len());
                 if emitted > limit {
@@ -205,5 +269,7 @@ pub fn _unsupported_definition_diagnostic(
             end_column: Some(span.end_column),
         }),
         suggestion: None,
+        fixes: Vec::new(),
+        related: Vec::new(),
     })
 }

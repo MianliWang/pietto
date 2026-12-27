@@ -1643,10 +1643,10 @@ def _b2_shapes() -> list[tuple[str, str, Any, Any]]:
             3,
         ),
         (
-            "a B2 bundle exported",
+            "a B2 bundle whose query exports another",
             "U0",
-            _set("C15", "grouped bundle", "raised", None),
-            3,
+            _set("C15", "grouped bundle", "bundle", ["bundle", True, False]),
+            5,
         ),
         (
             "a B2 query's workspace created",

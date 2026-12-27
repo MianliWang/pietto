@@ -58,7 +58,7 @@ models:
         quote: true
         data_type: "numeric(31,2)"
   - name: "shop_recent_orders"
-    description: "Rows of the Pietto-verified SQL. Order by placed_at desc, then customer_name asc, then order_id asc to read them in its order, comparing text keys in the C collation; rows equal on every key have no promised order, and which tied rows the LIMIT keeps is PostgreSQL's choice."
+    description: "Rows of the Pietto-verified SQL. Order by placed_at desc, then customer_name asc, then order_id asc to read them in its order, comparing text keys in the C collation; rows equal on every key have no promised order."
     config:
       contract:
         enforced: true
@@ -70,7 +70,7 @@ models:
           order_by:
             - column: "placed_at"
               direction: "desc"
-              nulls: "first"
+              nulls: "last"
             - column: "customer_name"
               direction: "asc"
               nulls: "last"

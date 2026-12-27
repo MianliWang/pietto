@@ -138,7 +138,7 @@ fn copy_unit(u: &UnitRefinement) -> UnitRefinement {
         coordinates: u.coordinates.clone(),
         order_names: u.order_names.clone(),
         order_coordinates: u.order_coordinates.clone(),
-        directions: u.directions.clone(),
+        orders: u.orders.clone(),
         capacity: u.capacity.clone(),
     }
 }
@@ -214,7 +214,6 @@ fn mutants(value: &RefinedQuery) -> Vec<(&'static str, RefinedQuery)> {
                 st.ctes[0] = Arc::new(first);
             }),
         ),
-        ("recursive", statement(&|st| st.recursive = !st.recursive)),
         (
             "query_orders",
             statement(&|st| {

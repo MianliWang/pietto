@@ -1,0 +1,17 @@
+from "binding.pietto" import source lineitem
+
+query by_order:
+    from lineitem
+    group by l_orderkey
+    select l_orderkey, value = sum(l_extendedprice)
+
+query all_orders:
+    from by_order
+    select total = sum(value)
+
+query xtotal:
+    from by_order
+    cross join all_orders
+    where by_order.value * 100000 > all_orders.total
+    select by_order.l_orderkey, share = by_order.value / all_orders.total
+    order by by_order.l_orderkey

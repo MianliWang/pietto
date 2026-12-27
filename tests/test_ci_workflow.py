@@ -280,6 +280,8 @@ def test_native_checks_lint_test_duckdb_and_run_the_parse_oracle() -> None:
             "cargo test --locked -p pietto-drivers --features duckdb --lib --test duckdb_pending\n",
             "cargo test --locked -p pietto-execution --features duckdb --test duckdb_oracle\n",
             "cargo test --locked -p pietto-execution --features duckdb --lib\n",
+            "cargo test --locked -p pietto-execution --features duckdb --test integration "
+            "forge_l5fp_exec3::test_execution_api_duckdb_arrow\n",
         ),
         "native_oracle": (
             "run: cargo test --locked -p pietto-cli-core --test portable_paths\n",
@@ -2163,8 +2165,8 @@ def test_qualified_job_runs_every_test_file_that_applies_a_class() -> None:
     }
     assert {stem for stem, gates in helpers.items() if gates} == GATE_HELPERS
     assert all(gates == {STORAGE_GATE} for gates in helpers.values() if gates)
-    # Each admitted skip names a test function of a listed file.
-    for module, function in ci.QUALIFIED_SKIPS:
+    # Each required DuckDB function belongs to a listed file.
+    for module, function in ci.QUALIFIED_DUCKDB:
         path = module.replace(".", "/") + ".py"
         assert path in listed
         assert f"\ndef {function}(" in (REPO_ROOT / path).read_text(encoding="utf-8")
@@ -2223,28 +2225,25 @@ def _check_qualified(*options: str) -> int:
 
 
 def _admitted() -> list[tuple[str, str, str | None]]:
-    """The listed skips, one cell each, then one case that ran per file."""
+    """One pass per DuckDB function and one additional pass per file."""
     files = ci.qualified_files(WORKFLOW_PATH.read_text(encoding="utf-8"))
     return [
-        *(
-            (module, function + "[0]", reason)
-            for (module, function), reason in ci.QUALIFIED_SKIPS.items()
-        ),
+        *((module, function + "[0]", None) for module, function in ci.QUALIFIED_DUCKDB),
         *((file[:-3].replace("/", "."), "test_ran", None) for file in files),
     ]
 
 
-def test_qualified_skip_check_admits_every_listed_cell_only(tmp_path, capsys):
+def test_qualified_counts_every_duckdb_cell(tmp_path, capsys):
     engines = "tests.test_harness_generated_forms_engines"
-    reason = ci.QUALIFIED_SKIPS[engines, "test_generated_case_on_duckdb"]
-    cases = [*_admitted(), (engines, "test_generated_case_on_duckdb[1]", reason)]
+    cases = [*_admitted(), (engines, "test_generated_case_on_duckdb[1]", None)]
     assert _check_qualified("--junit", str(_junit(tmp_path / "r.xml", cases))) == 0
     output = capsys.readouterr().out.strip()
-    assert output.startswith("[ci-validation] qualified skips ")
-    counts = json.loads(output.removeprefix("[ci-validation] qualified skips "))
+    counts = json.loads(output.removeprefix("[ci-validation] qualified DuckDB "))
     assert counts == {
-        "::".join(key): 2 if key[1] == "test_generated_case_on_duckdb" else 1
-        for key in ci.QUALIFIED_SKIPS
+        f"{engines}::test_generated_case_on_duckdb": 2,
+        f"{engines}::test_generated_measures_on_duckdb": 1,
+        f"{engines}::test_null_order_case_on_duckdb": 1,
+        f"{engines}::test_left_join_case_on_duckdb": 1,
     }
 
 
@@ -2258,18 +2257,19 @@ def test_qualified_skip_check_admits_every_listed_cell_only(tmp_path, capsys):
         "plain_skip",
         "listed_elsewhere",
         "listed_reason",
-        "listed_ran",
+        "formerly_admitted_skip",
+        "measures_absent",
         "listed_absent",
         "route_absent",
         "listed_only",
         "malformed",
     ),
 )
-def test_qualified_skip_check_refuses_any_other_outcome(tmp_path, capsys, damage):
+def test_qualified_refuses_missing_or_unsuccessful_cases(tmp_path, capsys, damage):
     # Past an empty or malformed report, each damage breaks one rule only, so
     # each rule has its own witness.
     cases = _admitted()
-    module, name, reason = cases[0]
+    module, name, _ = cases[0]
     storage, other = "tests.test_jobs_store", name.replace("[0]", "[1]")
     if damage == "no_case":
         cases = []
@@ -2283,12 +2283,13 @@ def test_qualified_skip_check_refuses_any_other_outcome(tmp_path, capsys, damage
         # A storage cell that needs PyArrow must run in the job's environment.
         cases.append((storage, "test_skipped", "R1 delivery consumes pinned PyArrow"))
     elif damage == "listed_elsewhere":
-        # A listed cell's name and reason count only in its listed module.
-        cases.append((storage, name, reason))
+        cases[0] = (storage, name, None)
     elif damage == "listed_reason":
         cases.append((module, other, "the route needs PyArrow"))
-    elif damage == "listed_ran":
-        cases.append((module, other, None))
+    elif damage == "formerly_admitted_skip":
+        cases.append((module, other, "the oracle needs the pinned duckdb"))
+    elif damage == "measures_absent":
+        cases.remove((module, "test_generated_measures_on_duckdb[0]", None))
     elif damage == "listed_absent":
         cases.pop(0)
     elif damage == "route_absent":
@@ -2296,8 +2297,7 @@ def test_qualified_skip_check_refuses_any_other_outcome(tmp_path, capsys, damage
         route = "tests.test_execution_api_sqlite_file"
         cases = [case for case in cases if case[0] != route]
     elif damage == "listed_only":
-        # The engine file holds only its listed skips, which are not cases
-        # that ran.
+        # The engine file must exercise its other cases too.
         cases.remove((module, "test_ran", None))
     path = _junit(tmp_path / "report.xml", cases)
     if damage == "malformed":

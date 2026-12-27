@@ -790,7 +790,9 @@ C19 = {
     **_orders(
         {
             "limit 0": stmt(reads("id"), order=(("id", False),), limit=0),
-            "limit over": stmt(reads("id", "note"), order=(("id", False),), limit=100),
+            "limit over": stmt(
+                reads("id", "note"), order=(("id", False), ("note", False)), limit=100
+            ),
             "no order limit": stmt(reads("id", "note"), limit=3),
         },
         ("forward",),
@@ -968,7 +970,7 @@ RULE_TWO = {
     "A3": stmt(
         [*reads("id", "note"), ("more", ("raw", COMPUTED))],
         project="P0",
-        order=(("note", True), ("id", False)),
+        order=(("note", True), ("id", False), ("more", False)),
         limit=3,
     ),
     "A4": stmt(
@@ -992,7 +994,9 @@ B2_FORMS = {
     "grouped": _having(
         cmp(">=", F("total"), P("t")), params=(("t", "Int"),), values={"t": 0}
     ),
-    "ordered": stmt(reads("id", "note"), order=(("note", True),), limit=3),
+    "ordered": stmt(
+        reads("id", "note"), order=(("note", True), ("id", False)), limit=3
+    ),
     "filtered": _where(MANY_WHERE, params=MANY, values=MANY_VALUES["s2"]),
 }
 
@@ -1441,7 +1445,7 @@ C23 = {
     **_orders(
         {
             "bad date": _typed(
-                reads("id"), where=cmp("==", F("day"), L(None, '"2024-02-30"'))
+                reads("id"), where=cmp("==", F("day"), L(None, '"2024-2-30"'))
             ),
             "T separator": _typed(
                 reads("id"), where=cmp("==", F("at"), L(None, '"2024-01-01T10:00:00"'))
@@ -1657,7 +1661,11 @@ C26 = {
                 joins=(("left", "customers", ON_AMOUNT),),
             ),
             "ordered limit": _joined(
-                NAMED, OC, joins=(INNER,), order=(("orders.id", True),), limit=2
+                NAMED,
+                OC,
+                joins=(INNER,),
+                order=(("orders.id", True), ("customers.name", False)),
+                limit=2,
             ),
             # One source read twice through a row-input alias (D79.29).
             "self join": _self(
@@ -1840,8 +1848,6 @@ T2_REFUSED = {
             (
                 "bad date",
                 "T separator",
-                "wide decimal",
-                "having timestamp",
                 "sum decimal",
                 "parameter unread",
                 "field beyond 38 digits",
@@ -1902,7 +1908,7 @@ B2_FORMS.update(
             where=cmp(">=", F("day"), P("on")),
             params=(("on", "Date"),),
             values={"on": date(2024, 1, 1)},
-            order=(("day", False),),
+            order=(("day", False), ("id", False)),
             limit=3,
         ),
         "arithmetic": _pair(ARITH_ALL),

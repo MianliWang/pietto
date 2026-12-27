@@ -15,23 +15,30 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 use pietto_ast::ast_nodes::{
-    Ast, Definition, Expr, Id, NameOrDotted, NodeId, ShapeDef, ShapeItem, Span,
+    Ast, CallExpr, Definition, Expr, Id, NameOrDotted, NodeId, ShapeDef, Span,
 };
 use pietto_diag::errors::Diagnostic;
 use pietto_semantic::semantic::aggregates::{
     ORDERED_VALUE_AGGREGATE_NAMES, aggregate_composition_leaves, semantic_aggregate_call_name,
 };
+use pietto_semantic::semantic::grouping_sets::{keys_of_groups, sets_of};
+use pietto_semantic::semantic::member_reads::call_key;
 use pietto_semantic::semantic::model::ValueTypeKind;
 use pietto_semantic::semantic::ordered_values::{
     ordered_value_join_diagnostic, ordered_value_order_diagnostic, ordered_value_reported,
 };
+use pietto_semantic::semantic::premises::SourceKey;
+use pietto_semantic::semantic::window_stages::rows::holds_tested_rows;
 
 use crate::_project::let_scope_facts::{
     _DerivedRelation, _RelationDefinition, admitted_let_expressions,
     build_project_relation_let_scope_facts,
 };
 use crate::_project::model::{ProjectRowFieldNullability, ProjectSemanticResult};
+use crate::_project::module_catalog::ProjectDeclarationOccurrence;
+use crate::_project::module_semantic_fact_preservation::ProjectModuleRelationSemanticFacts;
 use crate::_project::project_final_outputs::{_entry_schema, ProjectEffectiveOutputCompletion};
+use crate::_project::project_once::model_reads;
 use crate::_project::row_expression_type_facts::project_row_schema_to_semantic_row_schema;
 use crate::py::DefinitionOrValuesRelationDefEtcab6652;
 
@@ -83,6 +90,29 @@ pub fn ordered_value_project_diagnostics(
     effective_outputs: &ProjectEffectiveOutputCompletion,
     reported: &[Arc<Diagnostic>],
 ) -> Vec<(Span, Arc<Diagnostic>)> {
+    ordered_value_proofs(ast, semantic_result, effective_outputs, reported)
+        .into_iter()
+        .filter_map(|proof| Some((proof.span, proof.key.err()?)))
+        .collect()
+}
+
+/// The order proof of one `first` or `last` in the groups of one grouping set.
+pub struct OrderedValueProof {
+    /// The table or query that selects it.
+    pub owner: Arc<ProjectDeclarationOccurrence>,
+    pub call: Id<CallExpr>,
+    pub span: Span,
+    /// The declared key that the order covers, or why it covers none.
+    pub key: Result<SourceKey, Arc<Diagnostic>>,
+}
+
+/// The order proof of each `first` and `last` without an error in `reported`.
+pub fn ordered_value_proofs(
+    ast: &Ast,
+    semantic_result: &ProjectSemanticResult,
+    effective_outputs: &ProjectEffectiveOutputCompletion,
+    reported: &[Arc<Diagnostic>],
+) -> Vec<OrderedValueProof> {
     let Some(facts) = &semantic_result.module_semantic_facts else {
         return Vec::new();
     };
@@ -124,56 +154,72 @@ pub fn ordered_value_project_diagnostics(
                 })
                 .collect();
             if definition.joined {
-                found.extend(calls.iter().map(|call| {
-                    (
-                        definition.span.clone(),
-                        ordered_value_join_diagnostic(ast, *call),
-                    )
+                // The analysis with the plan of its query proves one that waits for it.
+                let models = model_reads(&effective_outputs.base, &relation.owner);
+                let waits = |call: &&Id<CallExpr>| models.joinless(call_key(&ast.get(**call).span));
+                let calls = calls.iter().filter(|call| !waits(call));
+                found.extend(calls.map(|call| OrderedValueProof {
+                    owner: Arc::clone(&relation.owner),
+                    call: *call,
+                    span: definition.span.clone(),
+                    key: Err(ordered_value_join_diagnostic(ast, *call)),
                 }));
                 continue;
             }
             if calls.is_empty() {
                 continue;
             }
-            let Some(input) = relation
-                .resolution
-                .as_ref()
-                .map(|resolution| &resolution.target_symbol.target_occurrence)
-            else {
+            let target = |relation: &ProjectModuleRelationSemanticFacts| {
+                let resolution = relation.resolution.as_ref()?;
+                Some(Arc::clone(&resolution.target_symbol.target_occurrence))
+            };
+            // The rows of the query's own input that the tests of its WHERE keep.
+            let tested = target(relation).and_then(|input| {
+                holds_tested_rows(&input.identity.declared_name).then_some(())?;
+                let mut facts = environment.relation_facts.iter();
+                facts.find(|facts| Arc::ptr_eq(&facts.owner, &input))
+            });
+            let read = tested.unwrap_or(relation);
+            let Some(input) = target(read) else {
                 continue;
             };
-            let known = relation
+            let input = &input;
+            let known = read
                 .input_state
                 .as_ref()
                 .and_then(|state| state.schema.clone())
                 .filter(|schema| !schema.is_unknown);
-            let (schema, let_scope) = if let Some(schema) = known {
-                (schema, relation.let_scope_facts.clone())
-            } else {
-                let Some(completed) = effective_outputs
-                    .entries
-                    .iter()
-                    .find(|entry| Arc::ptr_eq(&entry.owner(), input))
-                    .and_then(|entry| entry.concrete())
-                else {
-                    continue;
-                };
-                let schema = _entry_schema(&completed);
-                let let_scope = build_project_relation_let_scope_facts(
-                    ast,
-                    &definition.relation,
-                    Some(&schema),
-                    _RelationDefinition::of(&input.definition).as_ref(),
-                    None,
-                    None,
-                    &[],
-                );
-                (schema, Some(let_scope))
+            let (schema, let_scope) = match known {
+                Some(schema) if tested.is_none() => (schema, relation.let_scope_facts.clone()),
+                known => {
+                    let completed = || {
+                        let mut entries = effective_outputs.entries.iter();
+                        let entry = entries.find(|entry| Arc::ptr_eq(&entry.owner(), input))?;
+                        Some(_entry_schema(&entry.concrete()?))
+                    };
+                    let Some(schema) = known.or_else(completed) else {
+                        continue;
+                    };
+                    let let_scope = build_project_relation_let_scope_facts(
+                        ast,
+                        &definition.relation,
+                        Some(&schema),
+                        _RelationDefinition::of(&input.definition).as_ref(),
+                        None,
+                        None,
+                        &[],
+                    );
+                    (schema, Some(let_scope))
+                }
             };
-            let source = matches!(
-                input.definition,
-                DefinitionOrValuesRelationDefEtcab6652::Definition(Definition::SourceDef(_))
-            );
+            let tests = (tested.and_then(|rows| derived(ast, &rows.owner.definition)))
+                .map_or(definition.r#where, |rows| rows.r#where);
+            let source = match input.definition {
+                DefinitionOrValuesRelationDefEtcab6652::Definition(Definition::SourceDef(
+                    source,
+                )) => Some(source),
+                _ => None,
+            };
             let mut owners: IndexMap<Id<ShapeDef>, ()> = IndexMap::new();
             for row_field in schema.fields.values() {
                 if let Some(shape) = row_field
@@ -183,18 +229,17 @@ pub fn ordered_value_project_diagnostics(
                     owners.insert(*shape, ());
                 }
             }
-            let uniques: Vec<Vec<String>> = match owners.first() {
-                Some((shape, ())) if source && owners.len() == 1 => ast
-                    .get(*shape)
-                    .items
-                    .iter()
-                    .filter_map(|item| match item {
-                        ShapeItem::UniqueDef(unique) => Some(ast.get(*unique).field_names.clone()),
-                        _ => None,
-                    })
+            let keys: Vec<SourceKey> = match (source, owners.first()) {
+                (Some(source), Some((shape, ()))) if owners.len() == 1 => (ast.get(*shape))
+                    .uniques()
+                    .into_iter()
+                    .map(|unique| (source, unique))
                     .collect(),
                 _ => Vec::new(),
             };
+            let uniques: Vec<Vec<String>> = (keys.iter())
+                .map(|(_, unique)| ast.get(*unique).field_names.clone())
+                .collect();
             let let_scope = let_scope.as_ref();
             let lets: IndexMap<String, Expr> = let_scope
                 .map(|scope| scope.binding_expressions.clone())
@@ -243,6 +288,8 @@ pub fn ordered_value_project_diagnostics(
                         .collect()
                 })
                 .unwrap_or_default();
+            let sets = sets_of(ast, definition.group_by_clause);
+            let groups = keys_of_groups(ast, &group_keys, &sets);
             for call in &calls {
                 if let Some(Expr::NameExpr(value)) = ast.get(*call).arguments.first() {
                     let name = &ast.get(*value).name;
@@ -253,18 +300,30 @@ pub fn ordered_value_project_diagnostics(
                         continue;
                     }
                 }
-                if let Some(problem) = ordered_value_order_diagnostic(
-                    ast,
-                    *call,
-                    &fields,
-                    &qualifier,
-                    &admitted,
-                    &definition.r#where,
-                    &group_keys,
-                    &uniques,
-                    source,
-                ) {
-                    found.push((definition.span.clone(), problem));
+                // The rows of the groups of each grouping set are other ones.
+                for group in &groups {
+                    let covering = ordered_value_order_diagnostic(
+                        ast,
+                        *call,
+                        &fields,
+                        &qualifier,
+                        &admitted,
+                        &tests,
+                        &group.keys,
+                        &uniques,
+                        source.is_some(),
+                    );
+                    let refused = covering.is_err();
+                    found.push(OrderedValueProof {
+                        owner: Arc::clone(&relation.owner),
+                        call: *call,
+                        span: definition.span.clone(),
+                        key: (covering.map(|position| keys[position]))
+                            .map_err(|problem| group.named(problem)),
+                    });
+                    if refused {
+                        break;
+                    }
                 }
             }
         }

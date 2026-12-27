@@ -1,0 +1,41 @@
+from "binding.pietto" import source part, source supplier, source lineitem, source orders, source customer, source nation, source region
+from "types.pietto" import relationship LinePart, relationship LineSupplier, relationship LineOrder, relationship OrderCustomer, relationship CustomerNation, relationship NationRegion, relationship SupplierNation
+
+query t08_volumes:
+    from lineitem
+    let p = part
+    inner join p on LinePart(lineitem, p)
+    let s = supplier
+    inner join s on LineSupplier(lineitem, s)
+    let o = orders
+    inner join o on LineOrder(lineitem, o)
+    let c = customer
+    inner join c on OrderCustomer(o, c)
+    let n1 = nation
+    inner join n1 on CustomerNation(c, n1)
+    let r = region
+    inner join r on NationRegion(n1, r)
+    let n2 = nation
+    inner join n2 on SupplierNation(s, n2)
+    let volume = lineitem.l_extendedprice * (1 - lineitem.l_discount)
+    where:
+        r.r_name == "AMERICA"
+        "1995-01-01" <= o.o_orderdate <= "1996-12-31"
+        p.p_type == "ECONOMY ANODIZED STEEL"
+    select:
+        o_year = year(o.o_orderdate)
+        volume
+        brazil_volume = volume if n2.n_name == "BRAZIL" else volume * 0
+
+query t08_sums:
+    from t08_volumes
+    group by o_year
+    select:
+        o_year
+        brazil = sum(brazil_volume)
+        total = sum(volume)
+
+query t08:
+    from t08_sums
+    select o_year, mkt_share = brazil / total
+    order by o_year

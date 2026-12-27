@@ -11,7 +11,7 @@ use std::sync::{Arc, LazyLock};
 use indexmap::IndexMap;
 use pietto_ast::ast_nodes::{
     Ast, CallExpr, Expr, FromClause, GroupByItem, Id, LiteralExpr, LiteralValue, NameExpr,
-    NameOrDotted, Script, SelectItem, SourceDef, Span,
+    NameOrDotted, SatisfyingClause, Script, SelectItem, SourceDef, Span,
 };
 use pietto_ast::codec::encode_document;
 use pietto_diag::errors::{Diagnostic, Severity};
@@ -23,9 +23,10 @@ use crate::semantic::aggregates::{
     invalid_context_diagnostic, is_semantic_aggregate_call, semantic_aggregate_call_name,
 };
 use crate::semantic::expressions::{
-    _check_inlined_argument, _is_canonical_builtin, Diags, NameExprs, NameTypes, TypeExpansions,
-    TypeMap, ValueTypes, checks_inlined_arguments, comparison_literals, query_parameter_value_type,
-    resolved_comparison_value_type,
+    _check_inlined_argument, _is_canonical_builtin, _join_nullability, Diags, NameExprs, NameTypes,
+    TypeExpansions, TypeMap, ValueTypes, checks_inlined_arguments, comparison_diagnostic,
+    comparison_literals, condition_way, constants_follow, decimal_constant_type, junction_way,
+    query_parameter_value_type, resolved_comparison_value_type, with_way,
 };
 use crate::semantic::group_by::{
     _effective_group_key_expression, composed_aggregate_output_field, open_input_schema,
@@ -35,6 +36,7 @@ use crate::semantic::model::{
     TypeKind, ValueType, ValueTypeKind,
 };
 use crate::semantic::row_lookup::{bare_field, has_bare_field, qualified_field};
+use crate::semantic::typed_places;
 
 /// py: `semantic/satisfying.py:62`
 pub type DerivedRelation = crate::py::TableDefOrQueryDef;
@@ -58,10 +60,6 @@ pub static _UNKNOWN_VALUE_TYPE: LazyLock<Arc<ValueType>> = LazyLock::new(|| {
         digits: Default::default(),
     })
 });
-
-/// py: `semantic/satisfying.py:71`
-pub static _BOOL_VALUE_TYPE: LazyLock<Arc<ValueType>> =
-    LazyLock::new(|| _builtin_value_type("Bool", EffectiveNullability::Unknown));
 
 /// py: `semantic/satisfying.py:76`
 pub const _ALLOWED_COMPARISON_OPERATORS: &[&str] = &["==", "!=", "<", "<=", ">", ">="];
@@ -419,7 +417,7 @@ pub fn _typed_outputs(
                         nullability: value_type.nullability,
                         definition: None,
                         elements: None,
-                        digits: value_type.digits,
+                        digits: value_type.column_digits(),
                     })),
                     ..(**output).clone()
                 }),
@@ -596,6 +594,7 @@ fn predicate_body(
         Expr::NameExpr(_)
         | Expr::LiteralExpr(_)
         | Expr::ParameterRefExpr(_)
+        | Expr::CastExpr(_)
         | Expr::CallExpr(_) => infer_value(ast, expression, scope, diagnostics, value_types),
         Expr::ComparisonExpr(id) => {
             let node = ast.get(id).clone();
@@ -607,8 +606,24 @@ fn predicate_body(
                 ));
                 return unknown();
             }
-            let left_type = infer_value(ast, node.left, scope, diagnostics, value_types);
-            let right_type = infer_value(ast, node.right, scope, diagnostics, value_types);
+            let mut operand_types = [node.left, node.right]
+                .map(|operand| infer_value(ast, operand, scope, diagnostics, value_types));
+            constants_follow(
+                ast,
+                &[node.left, node.right],
+                &mut operand_types,
+                value_types,
+                scope.type_expansions,
+            );
+            let [left_type, right_type] = operand_types;
+            // HAVING resolves output names without going through the row expression typer.
+            let around = typed_places::Around {
+                types: value_types,
+                expansions: scope.type_expansions,
+                lets: Some(scope.let_expansions),
+            };
+            typed_places::keep(ast, node.left, &left_type, &around);
+            typed_places::keep(ast, node.right, &right_type, &around);
             if left_type.kind == ValueTypeKind::Unknown || right_type.kind == ValueTypeKind::Unknown
             {
                 return unknown();
@@ -623,10 +638,9 @@ fn predicate_body(
                 Some(&literals),
             );
             if let Some(expected) = expected {
-                diagnostics.push(comparison_operands_diagnostic(
+                diagnostics.push(comparison_diagnostic(
                     ast,
                     expression,
-                    &node.operator,
                     expected,
                     [&left_type, &right_type],
                     &literals,
@@ -657,11 +671,19 @@ fn predicate_body(
                             && !_is_bool(ast, value_type, scope.type_expansions)
                     })
                 {
-                    diagnostics.push(_invalid_operands_diagnostic(
-                        ast,
-                        expression,
-                        &node.operator,
-                        "Bool operands",
+                    diagnostics.push(with_way(
+                        _invalid_operands_diagnostic(
+                            ast,
+                            expression,
+                            &node.operator,
+                            "Bool operands",
+                        ),
+                        junction_way(
+                            ast,
+                            &node.operator,
+                            [(node.left, &left_type), (node.right, &right_type)],
+                            scope.type_expansions,
+                        ),
                     ));
                 }
                 return unknown();
@@ -669,13 +691,19 @@ fn predicate_body(
             if _is_bool(ast, &left_type, scope.type_expansions)
                 && _is_bool(ast, &right_type, scope.type_expansions)
             {
-                return Arc::clone(&_BOOL_VALUE_TYPE);
+                return _builtin_value_type(
+                    "Bool",
+                    _join_nullability(&[left_type.nullability, right_type.nullability]),
+                );
             }
-            diagnostics.push(_invalid_operands_diagnostic(
-                ast,
-                expression,
-                &node.operator,
-                "Bool operands",
+            diagnostics.push(with_way(
+                _invalid_operands_diagnostic(ast, expression, &node.operator, "Bool operands"),
+                junction_way(
+                    ast,
+                    &node.operator,
+                    [(node.left, &left_type), (node.right, &right_type)],
+                    scope.type_expansions,
+                ),
             ));
             unknown()
         }
@@ -735,11 +763,16 @@ fn value_body(
         Expr::LiteralExpr(id) => _literal_value_type(ast, id),
         Expr::ParameterRefExpr(id) => {
             let parameter = ast.get(id);
-            query_parameter_value_type(ast, &parameter.type_name, parameter.nullability)
+            query_parameter_value_type(
+                &parameter.type_name,
+                parameter.nullability,
+                parameter.decimal,
+            )
         }
         Expr::NameExpr(id) => {
             _name_value_type(ast, id, scope.output_scope, scope.input_schema, diagnostics)
         }
+        Expr::CastExpr(id) if let Some(value_type) = decimal_constant_type(ast, id) => value_type,
         Expr::CallExpr(id) => {
             if is_semantic_aggregate_call(ast, expression) {
                 return _aggregate_let_call_value_type(
@@ -855,7 +888,7 @@ pub fn _matching_aggregate_let_output(
 
 /// py: `semantic/satisfying.py:690`
 pub fn _literal_value_type(ast: &Ast, expression: Id<LiteralExpr>) -> Arc<ValueType> {
-    crate::semantic::expressions::resolved_literal_value_type(&ast.get(expression).value)
+    crate::semantic::expressions::_literal_value_type(ast, expression)
 }
 
 /// py: `semantic/satisfying.py:703`
@@ -928,16 +961,24 @@ pub fn no_group_satisfying_diagnostic(
     if relation_field!(ast, definition, group_by_clause).is_some() {
         return None;
     }
+    Some(without_group(ast, clause))
+}
+
+pub(crate) fn without_group(ast: &Ast, clause: Id<SatisfyingClause>) -> Arc<Diagnostic> {
     let expression = ast.get(clause).expression;
     if contains_semantic_aggregate(ast, expression) {
-        return Some(invalid_context_diagnostic(ast, expression, "having clause"));
+        return invalid_context_diagnostic(ast, expression, "having clause");
     }
-    Some(_no_group_diagnostic(ast, definition))
+    missing_group(ast, clause)
 }
 
 /// py: `semantic/satisfying.py:766`
 pub fn _no_group_diagnostic(ast: &Ast, definition: DerivedRelation) -> Arc<Diagnostic> {
     let clause = relation_field!(ast, definition, satisfying_clause).expect("a satisfying clause");
+    missing_group(ast, clause)
+}
+
+fn missing_group(ast: &Ast, clause: Id<SatisfyingClause>) -> Arc<Diagnostic> {
     _diagnostic(
         &ast.get(clause).span,
         "PIE-S2323",
@@ -1041,17 +1082,19 @@ pub fn _form_name(ast: &Ast, expression: Expr) -> String {
 pub fn _bool_predicate_diagnostic(
     ast: &Ast,
     expression: Expr,
-    value_type: &ValueType,
+    value_type: &Arc<ValueType>,
     type_expansions: Option<&TypeExpansions>,
 ) -> Option<Arc<Diagnostic>> {
     if value_type.kind == ValueTypeKind::Unknown || _is_bool(ast, value_type, type_expansions) {
         return None;
     }
-    Some(_diagnostic(
+    let refusal = _diagnostic(
         crate::py::span(ast, expression.raw()),
         "PIE-S2202",
         "Expected Bool expression in having clause".to_owned(),
-    ))
+    );
+    let way = condition_way(ast, expression, value_type, type_expansions);
+    Some(with_way(refusal, way))
 }
 
 /// py: `semantic/satisfying.py:861`
@@ -1066,33 +1109,6 @@ pub fn _invalid_operands_diagnostic(
         "PIE-S2105",
         format!("Invalid operands for operator {operator}: expected {expected}"),
     )
-}
-
-/// PIE-S2105 for two operands that do not compare, with both types and the way
-/// (`comparison_refusal`), also as its suggestion.
-pub fn comparison_operands_diagnostic(
-    ast: &Ast,
-    expression: Expr,
-    operator: &str,
-    problem: &str,
-    operands: [&Arc<ValueType>; 2],
-    literals: &[Option<LiteralValue>; 2],
-    type_expansions: Option<&TypeExpansions>,
-) -> Arc<Diagnostic> {
-    let (rule, hint) = crate::semantic::expressions::comparison_refusal(
-        ast,
-        problem,
-        operands,
-        literals,
-        type_expansions,
-    );
-    Arc::new(crate::py::diagnostic(
-        crate::py::span(ast, expression.raw()),
-        "PIE-S2105",
-        Severity::Error,
-        format!("Invalid operands for operator {operator}: {rule}; {hint}"),
-        Some(hint.to_owned()),
-    ))
 }
 
 /// py: `semantic/satisfying.py:871`

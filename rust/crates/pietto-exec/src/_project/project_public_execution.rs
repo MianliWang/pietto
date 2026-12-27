@@ -21,6 +21,7 @@ use pietto_emit::_project::project_duckdb_emission::TemplateFacts;
 use pietto_emit::_project::project_sql_emission_cli::{
     POLICIES, emit_inputs_as_main, emit_project_with_inputs,
 };
+use pietto_emit::_project::project_sql_emission_contract::BoundSource;
 use pietto_emit::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome;
 use pietto_plan::_project::project_sql_plan::Raised;
 use pietto_project_base::_project::project_compiled_schema::{
@@ -33,7 +34,8 @@ use pietto_project_core::_project::model::CompiledProjectInput;
 use crate::_project::project_execution::{
     CompiledOwner, ExecutionLimits, ExecutionOutcome, ExecutionRequest, MySQLAccess,
     MySQLDeploymentPremise, PostgresADBCDeploymentPremise, PostgresAccess,
-    PostgresDeploymentPremise, pinned, prepare_compiled_execution, refuse_ambient, results_raised,
+    PostgresDeploymentPremise, Verify, pinned, prepare_compiled_execution, refuse_ambient,
+    results_raised,
 };
 use crate::_project::project_execution_binding_verification::{
     atoms_eq, binding_error, verify_template,
@@ -46,6 +48,7 @@ use crate::_project::project_execution_reader::bind_stored_output;
 use crate::_project::project_execution_template::{
     ExecutionTemplate, bind_values, named_values, prepare_live_template, schema_raised,
 };
+use crate::_project::project_premise_verification::FailedPremise;
 use crate::py::{
     ArtifactFields, EmissionArtifactOrCompiledEmissionArtifact as Artifact,
     PostgresAccessOrMySQLAccess,
@@ -120,12 +123,21 @@ pub fn emit_live(
     contract: &PyStr,
     settings: &[(PyStr, PyStr)],
     policy: &str,
+    rewrite_rules: &str,
 ) -> Result<(Outcome, Option<bool>, bool, Option<CompileInputs>), Raised> {
     let policy = (POLICIES.iter().find(|(key, _)| *key == policy))
         .ok_or_else(|| Raised::new("KeyError", &format!("'{policy}'")))?
         .1;
     Ok(emit_project_with_inputs(
-        project, module, kind, name, dialect, contract, settings, policy,
+        project,
+        module,
+        kind,
+        name,
+        dialect,
+        contract,
+        settings,
+        policy,
+        rewrite_rules,
     ))
 }
 
@@ -157,19 +169,27 @@ pub fn live_template(
         // build_compiled reads a project request these targets' artifacts do not have.
         _ => return Err(Raised::new("AttributeError", "plan")),
     };
-    prepare_live_template(&artifact, None, None, supported).map(Some)
+    let template = prepare_live_template(&artifact, None, None, supported)?;
+    if matches!(outcome, Outcome::EmissionOutcome(outcome) if outcome.changed.get().is_some()) {
+        compiled_root(&template)?.0.changed.get_or_init(|| ());
+    }
+    Ok(Some(template))
 }
 
-/// Q17: the template of a query bundle that the caller's three records accept. The compile and the
+/// Q17: the template of a job's query bundle that the caller's three records accept. The compile and the
 /// preparation share one verification scope, as `compile_query`'s do. The outer error refuses the
 /// bundle ([`accept_bundle`]'s, or `bundle_inputs_failed`), the inner one its template
 /// (`prepare_live_template`'s).
+///
+/// A job runs the statement as authored, whatever rule set the bundle names: a page of a
+/// recoverable save takes the first rows in the order of a key, for which rule K computes too
+/// much, and refines no `in` of a relation, by which it asks.
 pub fn load_template(
     bundle: Arc<QueryBundle>,
     supported: &[CompiledValue],
 ) -> Result<Result<Arc<ExecutionTemplate>, Raised>, Raised> {
     entry(|| {
-        let outcome = accept_bundle(&bundle, supported, false)?;
+        let outcome = accept_compiled(&bundle, supported, false, true)?;
         (bundle_template(bundle, &outcome, supported).transpose())
             .ok_or_else(|| compiled_error("bundle_inputs_failed"))
     })
@@ -184,10 +204,20 @@ pub fn load_template(
 /// `bundle_format_mismatch`, `bundle_compatibility_mismatch` or `bundle_producer_mismatch`, in that
 /// order; then `bundle_format_mismatch` when the inputs compile but are not what an export of the
 /// query writes. An export's own bundle is `canonical`: it has just written those module texts.
-fn accept_bundle(
+pub fn accept_bundle(
     bundle: &QueryBundle,
     supported: &[CompiledValue],
     canonical: bool,
+) -> Result<Outcome, Raised> {
+    accept_compiled(bundle, supported, canonical, false)
+}
+
+/// [`accept_bundle`], whose outcome is that of the statement as `authored` if asked.
+fn accept_compiled(
+    bundle: &QueryBundle,
+    supported: &[CompiledValue],
+    canonical: bool,
+    authored: bool,
 ) -> Result<Outcome, Raised> {
     if code_identity(supported) != Some(&bundle.compatibility) {
         return Err(compiled_error("accepted_compatibility_mismatch"));
@@ -199,13 +229,16 @@ fn accept_bundle(
     if content_pin(payload) != bundle.pin {
         return Err(compiled_error("bundle_pin_mismatch"));
     }
-    let (inputs, compatibility) =
+    let (mut inputs, compatibility) =
         CompileInputs::decode(payload).map_err(|error| compiled_error(&error.0))?;
     if compatibility != bundle.compatibility {
         return Err(compiled_error("bundle_compatibility_mismatch"));
     }
     if producer(payload) != bundle.producer {
         return Err(compiled_error("bundle_producer_mismatch"));
+    }
+    if authored {
+        inputs.rewrite_rules = AUTHORED.to_owned();
     }
     let (outcome, _, read) = emit_inputs_as_main(&inputs);
     // One query has one bundle: the canonical texts of the imported modules and the trimmed contract.
@@ -217,10 +250,31 @@ fn accept_bundle(
     Ok(outcome)
 }
 
+/// The versions and the code identity that compiled `template`.
+///
+/// # Errors
+/// `AttributeError` for a live, uncompiled artifact.
+pub fn supported_of(template: &ExecutionTemplate) -> Result<&[CompiledValue], Raised> {
+    Ok(&compiled_root(template)?.0.description.compatibility)
+}
+
+/// The rule set of a statement as authored.
+const AUTHORED: &str = "off";
+
+/// Whether the statement of `template` is another one than the authored.
+#[must_use]
+pub fn is_changed(template: &ExecutionTemplate) -> bool {
+    compiled_root(template).is_ok_and(|(root, ..)| root.changed.get().is_some())
+}
+
 /// Whether the statement was refused for a size limit (TARGET_RESOURCE).
 fn over_a_limit(outcome: &Outcome) -> bool {
-    matches!(outcome, Outcome::EmissionOutcome(outcome)
-        if outcome.blockers.iter().any(|blocker| blocker.code == "PIE-B1007"))
+    let blockers = match outcome {
+        Outcome::EmissionOutcome(outcome) => &outcome.blockers,
+        Outcome::DuckDBEmission(outcome, _) => &outcome.blockers,
+        Outcome::SQLiteEmission(outcome) => &outcome.blockers,
+    };
+    blockers.iter().any(|blocker| blocker.code == "PIE-B1007")
 }
 
 /// The installed code identity: the text at the end of `supported_compatibility()`.
@@ -235,56 +289,73 @@ fn code_identity(supported: &[CompiledValue]) -> Option<&String> {
     }
 }
 
-/// The template of an accepted bundle, from its [`accept_bundle`] outcome; None for an outcome that
-/// is not VERIFIED.
+/// The template of an accepted PostgreSQL or MySQL bundle, from its [`accept_bundle`] outcome; None
+/// for an outcome that is not VERIFIED or of another target, whose queries no job holds.
 ///
 /// # Errors
 /// `prepare_live_template`'s.
-fn bundle_template(
+pub fn bundle_template(
     bundle: Arc<QueryBundle>,
     outcome: &Outcome,
     supported: &[CompiledValue],
 ) -> Result<Option<Arc<ExecutionTemplate>>, Raised> {
-    let template = live_template(outcome, supported)?;
+    let template = match outcome {
+        Outcome::EmissionOutcome(_) => live_template(outcome, supported)?,
+        _ => None,
+    };
     if let Some(template) = &template {
         compiled_root(template)?.0.bundle.get_or_init(|| bundle);
     }
     Ok(template)
 }
 
-/// Q17: the template that the bundle of a live query's `inputs` gives, which is what an export,
-/// a saved job and its replay all hold: the inputs in canonical form, compiled again from the
-/// bundle's own bytes in one verification scope and compared with the query's `template`.
+/// Q17: the bundle of a live query's `inputs`, in canonical form, and the outcome that the
+/// bundle's own bytes compile to, which the caller compares with the query's, under the caller's
+/// verification scope. `supported` is the query's own: the code that compiled the query compiles
+/// its bundle.
 ///
 /// # Errors
 /// As `CompiledError`: `bundle_inputs_unrepresentable` when a module or the whole has no
 /// canonical form within its limits, or when that form's emission document is over its limit (the
-/// source positions in it follow the layout); `internal_bundle_mismatch` when the bytes give
-/// another query.
+/// source positions in it follow the layout); `internal_bundle_mismatch` when the bytes are refused.
+pub fn canonical_bundle(
+    inputs: &CompileInputs,
+    supported: &[CompiledValue],
+) -> Result<(Arc<QueryBundle>, Outcome), Raised> {
+    let unrepresentable = || compiled_error("bundle_inputs_unrepresentable");
+    let modules = (inputs.modules.iter())
+        .map(|(path, source)| Some((path.clone(), canonical_source(source).ok()?)))
+        .collect::<Option<_>>();
+    let inputs = CompileInputs {
+        modules: modules.ok_or_else(unrepresentable)?,
+        ..inputs.clone()
+    };
+    let code = code_identity(supported)
+        .ok_or_else(|| Raised::new("BindingError", "COMPILED_COMPATIBILITY"))?;
+    let bundle =
+        Arc::new(QueryBundle::new(&inputs, code).map_err(|error| compiled_error(&error.0))?);
+    let outcome = accept_bundle(&bundle, supported, true)
+        .map_err(|_| compiled_error("internal_bundle_mismatch"))?;
+    if over_a_limit(&outcome) {
+        return Err(unrepresentable());
+    }
+    Ok((bundle, outcome))
+}
+
+/// Q17: the template that a saved job and its replay hold, with the bundle that an export of the
+/// query gives, whose own statement is compared with the query's `template`; one verification
+/// scope.
+///
+/// # Errors
+/// [`canonical_bundle`]'s; `internal_bundle_mismatch` when the bytes give another query.
 pub fn bundled_template(
     template: &ExecutionTemplate,
     inputs: &CompileInputs,
 ) -> Result<Arc<ExecutionTemplate>, Raised> {
     entry(|| {
-        let unrepresentable = || compiled_error("bundle_inputs_unrepresentable");
         let another = || compiled_error("internal_bundle_mismatch");
-        let modules = (inputs.modules.iter())
-            .map(|(path, source)| Some((path.clone(), canonical_source(source).ok()?)))
-            .collect::<Option<_>>();
-        let inputs = CompileInputs {
-            modules: modules.ok_or_else(unrepresentable)?,
-            ..inputs.clone()
-        };
-        // The code that compiled the query compiles its bundle.
         let supported = &compiled_root(template)?.0.description.compatibility;
-        let code = code_identity(supported)
-            .ok_or_else(|| Raised::new("BindingError", "COMPILED_COMPATIBILITY"))?;
-        let bundle =
-            Arc::new(QueryBundle::new(&inputs, code).map_err(|error| compiled_error(&error.0))?);
-        let outcome = accept_bundle(&bundle, supported, true).map_err(|_| another())?;
-        if over_a_limit(&outcome) {
-            return Err(unrepresentable());
-        }
+        let (bundle, outcome) = canonical_bundle(inputs, supported)?;
         let statement = |template: &ExecutionTemplate| {
             Ok::<_, Raised>((
                 query_facts(template)?,
@@ -301,7 +372,12 @@ pub fn bundled_template(
                     && atoms_eq(&literals, &again_literals)
                     && sql == again_sql =>
             {
-                Ok(again)
+                match bundle_of(&again).filter(|_| is_changed(&again)) {
+                    None => Ok(again),
+                    Some(bundle) => {
+                        load_template(Arc::clone(bundle), supported)?.map_err(|_| another())
+                    }
+                }
             }
             _ => Err(another()),
         }
@@ -363,12 +439,18 @@ fn literal_values(template: &ExecutionTemplate) -> Result<Vec<PyValue>, Raised> 
         .collect()
 }
 
+/// What the premise of an attempt covers.
+fn attempt_sources(template: &ExecutionTemplate, artifact: &Artifact) -> Vec<Arc<BoundSource>> {
+    let own = artifact.fields().sources().iter();
+    own.chain(&template.also_read).cloned().collect()
+}
+
 /// py: `_project/project_public_execution.py:124`
 /// One fresh, unopened PostgreSQL rows owner; no I/O. One scope verifies the template's compiled
 /// root once for the binding and the request. `values` None binds the template's own literals; a
 /// vector of another length is refused as the binder refuses it. `parameters` names a value for
 /// every header parameter (None: no header); every route binds them the same way. `supported` is
-/// `supported_compatibility()`. `schemas` and `verify_keys` are the caller's premise.
+/// `supported_compatibility()`. `schemas` and `verify` are the caller's premise.
 ///
 /// # Errors
 /// `named_values`', `bind_values`', `prepare_compiled_execution`'s, the owner's construction.
@@ -377,7 +459,7 @@ pub fn prepare_attempt(
     access: Arc<PostgresAccess>,
     route: &str,
     schemas: Vec<String>,
-    verify_keys: bool,
+    verify: Verify,
     limits: Arc<ExecutionLimits>,
     isolation: &str,
     values: Option<Vec<PyValue>>,
@@ -399,12 +481,12 @@ pub fn prepare_attempt(
         let binding = bind_values(template, &supplied, Some(&named))?;
         let premise = Arc::new(PostgresDeploymentPremise {
             access: access.clone(),
-            sources: binding.artifact.fields().sources().to_vec(),
+            sources: attempt_sources(template, &binding.artifact),
             schemas,
             route: route.to_owned(),
             profile: "finite_pg_v1".to_owned(),
             basis: "EXPLICIT_MANAGED_DEPLOYMENT_PREMISE".to_owned(),
-            verify_keys,
+            verify,
         });
         let request = prepare_compiled_execution(
             &binding,
@@ -425,7 +507,7 @@ pub fn prepare_attempt(
 /// py: `_project/project_public_execution.py:171`
 /// One fresh, unopened MySQL rows owner; no I/O. The ambient TLS refusal precedes the owner; the
 /// public access shape is the private one here. `values`, `parameters`, `supported`, `schemas`
-/// and `verify_keys` are as `prepare_attempt`'s.
+/// and `verify` are as `prepare_attempt`'s.
 ///
 /// # Errors
 /// `refuse_ambient`'s, `named_values`', `bind_values`', `prepare_compiled_execution`'s, the
@@ -434,7 +516,7 @@ pub fn prepare_mysql_attempt(
     template: &Arc<ExecutionTemplate>,
     access: Arc<MySQLAccess>,
     schemas: Vec<String>,
-    verify_keys: bool,
+    verify: Verify,
     limits: Arc<ExecutionLimits>,
     isolation: &str,
     values: Option<Vec<PyValue>>,
@@ -457,10 +539,10 @@ pub fn prepare_mysql_attempt(
         let binding = bind_values(template, &supplied, Some(&named))?;
         let premise = Arc::new(MySQLDeploymentPremise {
             access: access.clone(),
-            sources: binding.artifact.fields().sources().to_vec(),
+            sources: attempt_sources(template, &binding.artifact),
             schemas,
             basis: "EXPLICIT_MANAGED_DEPLOYMENT_PREMISE".to_owned(),
-            verify_keys,
+            verify,
         });
         let request = prepare_compiled_execution(
             &binding,
@@ -490,7 +572,7 @@ pub fn prepare_postgres_adbc_attempt(
     template: &Arc<ExecutionTemplate>,
     access: Arc<PostgresAccess>,
     schemas: Vec<String>,
-    verify_keys: bool,
+    verify: Verify,
     limits: Arc<ExecutionLimits>,
     isolation: &str,
     values: Option<Vec<PyValue>>,
@@ -513,11 +595,11 @@ pub fn prepare_postgres_adbc_attempt(
         let binding = bind_values(template, &supplied, Some(&named))?;
         let premise = Arc::new(PostgresADBCDeploymentPremise {
             access: access.clone(),
-            sources: binding.artifact.fields().sources().to_vec(),
+            sources: attempt_sources(template, &binding.artifact),
             schemas,
             route: "postgres_adbc".to_owned(),
             basis: "EXPLICIT_MANAGED_DEPLOYMENT_PREMISE".to_owned(),
-            verify_keys,
+            verify,
         });
         let request = prepare_compiled_execution(
             &binding,
@@ -538,8 +620,18 @@ pub fn prepare_postgres_adbc_attempt(
 /// The owner state `attempt_facts` reads beyond `CompiledOwner`'s (Python reads the same
 /// attributes of any route owner).
 pub trait AttemptOwner: CompiledOwner {
-    /// `owner.deadline_expired`, `owner.session_id is not None`, `owner._terminal`.
+    /// `owner.deadline_expired`, whether the attempt's connection was made, `owner._terminal`.
     fn attempt_state(&self) -> (bool, bool, Option<&'static str>);
+    /// The premise that ended the attempt.
+    fn failed_premise(&self) -> Option<&FailedPremise>;
+    /// Whether the owner's own statement bound ended the failing statement.
+    fn statement_bound(&self) -> bool {
+        false
+    }
+    /// Whether a source of the statement computes an Int that can fail as its own operations do.
+    fn sources_compute(&self) -> bool {
+        false
+    }
 }
 
 impl AttemptOwner for PostgresExecution {
@@ -552,6 +644,12 @@ impl AttemptOwner for PostgresExecution {
             state.terminal,
         )
     }
+    fn failed_premise(&self) -> Option<&FailedPremise> {
+        PostgresExecution::failed_premise(self)
+    }
+    fn sources_compute(&self) -> bool {
+        (self.qualification()).is_none_or(|qualification| qualification.computes)
+    }
 }
 
 impl AttemptOwner for PostgresADBCExecution {
@@ -560,9 +658,16 @@ impl AttemptOwner for PostgresADBCExecution {
         let state = control.lock();
         (
             state.deadline_expired,
-            self.session_id.is_some(),
+            // The session's id is known only from a read that waits behind the sources' locks.
+            self.identity().is_some(),
             state.terminal,
         )
+    }
+    fn failed_premise(&self) -> Option<&FailedPremise> {
+        PostgresADBCExecution::failed_premise(self)
+    }
+    fn sources_compute(&self) -> bool {
+        (self.qualification()).is_none_or(|qualification| qualification.computes)
     }
 }
 
@@ -573,6 +678,12 @@ impl AttemptOwner for MySQLExecution {
             self.session_id.is_some(),
             self.terminal(),
         )
+    }
+    fn failed_premise(&self) -> Option<&FailedPremise> {
+        MySQLExecution::failed_premise(self)
+    }
+    fn statement_bound(&self) -> bool {
+        self.premise_scan_bound
     }
 }
 

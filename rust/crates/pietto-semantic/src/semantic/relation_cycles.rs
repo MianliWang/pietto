@@ -5,11 +5,9 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 use pietto_ast::ast_nodes::{
-    AnyExpr, Ast, Definition, FromClause, Id, JoinClause, QueryDef, Script, SourceDef, TableDef,
+    Ast, Definition, FromClause, Id, JoinClause, NodeId, QueryDef, Script, SourceDef, TableDef,
 };
 use pietto_diag::errors::{Diagnostic, Severity, SourceLocation};
-
-use crate::py::FromClauseOrJoinClauseOrAnyExpr as Edge;
 
 /// py: `semantic/relation_cycles.py:18`
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -62,7 +60,8 @@ fn derived(target: Option<RelationDefinition>) -> Option<DerivedRelation> {
 /// in deterministic source order.
 ///
 /// A relation reads its FROM input and, with `join_resolutions` (single
-/// files), each JOIN target in JOIN order. The walk follows those reads depth
+/// files), each JOIN target in JOIN order, then `other_dependencies`: the
+/// relation of each `any` and each operand of a set operation. The walk follows those reads depth
 /// first from each relation in source order, and each FROM or JOIN clause
 /// that closes a cycle on its path reports that cycle. Every relation on a
 /// cycle is returned, also one that no reported cycle names.
@@ -71,14 +70,14 @@ pub fn check_relation_cycles(
     script: Id<Script>,
     from_resolutions: &IndexMap<Id<FromClause>, RelationDefinition>,
     join_resolutions: Option<&IndexMap<Id<JoinClause>, RelationDefinition>>,
-    any_dependencies: &[(DerivedRelation, Id<AnyExpr>, Option<RelationDefinition>)],
+    other_dependencies: &[(DerivedRelation, NodeId, Option<RelationDefinition>)],
 ) -> (BTreeSet<DerivedRelation>, Vec<Arc<Diagnostic>>) {
     let definitions = &ast.get(script).definitions;
     let mut walk = Walk {
         ast,
         from_resolutions,
         join_resolutions,
-        any_dependencies,
+        other_dependencies,
         // Tarjan's strongly connected components over the same walk: a
         // relation's discovery index becomes `closed`, above every index,
         // once its component is complete.
@@ -107,7 +106,7 @@ struct Walk<'a> {
     ast: &'a Ast,
     from_resolutions: &'a IndexMap<Id<FromClause>, RelationDefinition>,
     join_resolutions: Option<&'a IndexMap<Id<JoinClause>, RelationDefinition>>,
-    any_dependencies: &'a [(DerivedRelation, Id<AnyExpr>, Option<RelationDefinition>)],
+    other_dependencies: &'a [(DerivedRelation, NodeId, Option<RelationDefinition>)],
     closed: usize,
     discovery: HashMap<DerivedRelation, usize>,
     stack: Vec<DerivedRelation>,
@@ -130,23 +129,23 @@ impl Walk<'_> {
         self.component_stack.push(definition);
 
         let from_clause = definition.input_clause(ast);
-        let mut edges: Vec<(Edge, Option<RelationDefinition>)> = vec![(
-            Edge::FromClause(from_clause),
+        let mut edges: Vec<(NodeId, Option<RelationDefinition>)> = vec![(
+            from_clause.raw(),
             self.from_resolutions.get(&from_clause).copied(),
         )];
         if let Some(join_resolutions) = self.join_resolutions {
-            edges.extend(definition.join_clauses(ast).iter().map(|clause| {
-                (
-                    Edge::JoinClause(*clause),
-                    join_resolutions.get(clause).copied(),
-                )
-            }));
+            edges.extend(
+                definition
+                    .join_clauses(ast)
+                    .iter()
+                    .map(|clause| (clause.raw(), join_resolutions.get(clause).copied())),
+            );
         }
         edges.extend(
-            self.any_dependencies
+            self.other_dependencies
                 .iter()
                 .filter(|(owner, _, _)| *owner == definition)
-                .map(|(_, expression, target)| (Edge::AnyExpr(*expression), *target)),
+                .map(|(_, read, target)| (*read, *target)),
         );
         for (edge, target) in edges {
             let Some(target) = derived(target) else {
@@ -159,7 +158,7 @@ impl Walk<'_> {
             if let Some(&start) = self.stack_indexes.get(&target) {
                 let cycle = self.stack[start..].to_vec();
                 self.cyclic_relations.extend(cycle.iter().copied());
-                self.diagnostics.push(_cycle_diagnostic(ast, &edge, &cycle));
+                self.diagnostics.push(_cycle_diagnostic(ast, edge, &cycle));
             }
             low = low.min(found);
         }
@@ -183,14 +182,10 @@ impl Walk<'_> {
 /// edge that closes it.
 pub fn _cycle_diagnostic(
     ast: &Ast,
-    closing_edge: &Edge,
+    closing_edge: NodeId,
     cycle: &[DerivedRelation],
 ) -> Arc<Diagnostic> {
-    let span = match *closing_edge {
-        Edge::FromClause(id) => &ast.get(id).span,
-        Edge::JoinClause(id) => &ast.get(id).span,
-        Edge::AnyExpr(id) => &ast.get(id).span,
-    };
+    let span = crate::py::span(ast, closing_edge);
     let mut names: Vec<&str> = cycle
         .iter()
         .map(|definition| definition.name(ast))

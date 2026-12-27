@@ -4,6 +4,7 @@ shape Row:
     text: Text
     money: Decimal(9, 2)
     ratio: Float
+    id_key = unique(id)
 source rows: Row = mysql.table("opaque.locator.not.sql")
 query result:
     from rows
@@ -12,4 +13,5 @@ query result:
         ratio
     order by:
         ratio
+        record_id
     limit 2

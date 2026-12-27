@@ -9,7 +9,7 @@ use crate::forge::{PRESERVE, roots};
 
 /// `probe.join_witness("postgres", WHERE)["source"]` of `tests/test_sql_table_function.py`
 /// (recorded with the emit ports, `pietto-emit/tests/fixtures/forge_l5fx_qbir.jsonl`).
-const WHERE: &str = "shape Row:\n    id: Int\n    key: Int | None\nsource lhs: Row = postgres.table(\"lhs\")\nsource rhs: Row = postgres.table(\"rhs\")\nquery result:\n    from generate_series(1, 10, 2) as n\n    where n > 3\n    select:\n        m = n.n\n";
+const WHERE: &str = "shape Row:\n    id: Int\n    key: Int | None\n    id_key = unique(id)\nsource lhs: Row = postgres.table(\"lhs\")\nsource rhs: Row = postgres.table(\"rhs\")\nquery result:\n    from generate_series(1, 10, 2) as n\n    where n > 3\n    select:\n        m = n.n\n";
 
 /// A change of the stubbed `build_body`: `replace(body, **change(body))`.
 type Change = fn(&ProjectSQLValuesBody) -> ProjectSQLValuesBody;

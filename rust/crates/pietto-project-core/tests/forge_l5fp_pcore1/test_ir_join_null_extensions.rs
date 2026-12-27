@@ -6,10 +6,9 @@ use std::sync::Arc;
 
 use pietto_ast::ast_nodes::Ast;
 use pietto_project_core::_project::project_completed_semantics::ProjectConcreteCompletedSemanticResult;
+use pietto_project_core::_project::project_current_join_inputs::ProjectCurrentSourceField;
 use pietto_project_core::_project::project_current_joins::ProjectCurrentBinaryJoin;
-use pietto_project_core::_project::project_grain::{
-    ProjectGrainBasisState, ProjectGrainFactorIdentity,
-};
+use pietto_project_core::_project::project_grain::ProjectGrainBasisState;
 use pietto_project_core::_project::project_joined_aggregation::{
     ProjectJoinedAggregationNonConcreteReason, ProjectJoinedAggregationResult,
     ProjectNonConcreteJoinedAggregation,
@@ -57,19 +56,24 @@ fn test_full_of_two_global_inputs_keeps_explicit_unknown_grain() {
     let grain = &step.relational.grain;
     assert_eq!(grain.state, ProjectGrainBasisState::Unknown);
     assert!(grain.active.is_empty());
-    assert!(!grain.factors.is_empty());
-    assert!((grain.factors.iter()).all(|factor| matches!(
-        factor.identity,
-        ProjectGrainFactorIdentity::ProjectJoinGrainFactorIdentity(_)
-    )));
+    // Neither global row names the JOIN below its aggregate.
+    assert!(grain.factors.is_empty() && grain.dependencies.is_empty());
     assert!(step.relational.keys.is_empty());
 }
 
 /// tests/test_ir_join_null_extensions.py::test_unknown_full_grain_reaches_a_typed_aggregate_safety_terminal
 #[test]
 fn test_unknown_full_grain_reaches_a_typed_aggregate_safety_terminal() {
-    let source = sm::two_current_globals_full("        combined = count()\n");
     let mut ast = Ast::new();
+    // A count of JOIN rows asks for no key.
+    let counted = sm::two_current_globals_full("        combined = count()\n");
+    let (_c, counted) = sm::completed_in(&mut ast, "null_ext_unknown_count", &counted, &[]);
+    assert!(counted.ok, "{:?}", counted.diagnostics);
+    let source = sm::two_current_globals_full("        combined = sum(left_global.total)\n")
+        .replace(
+            "    select:\n        combined",
+            "    cross join lhs\n    select:\n        combined",
+        );
     let (_l, local) = sm::completed_in(&mut ast, "null_ext_unknown_local", &source, &[]);
     assert!(!local.ok);
     let aggregation = tail_aggregation(&local);
@@ -102,7 +106,7 @@ fn test_unknown_full_grain_reaches_a_typed_aggregate_safety_terminal() {
         diagnostics: a.diagnostics.clone(),
         post_aggregate: (),
     };
-    assert_py_err!(forged.__post_init__(), ValueError, "exact");
+    assert_py_err!(forged.__post_init__(&ast), ValueError, "exact");
 }
 
 /// tests/test_ir_join_null_extensions.py::test_outer_current_binary_rejects_foreign_side_condition_and_allocation_roots
@@ -156,6 +160,19 @@ fn test_outer_current_binary_rejects_foreign_side_condition_and_allocation_roots
         forge(&|f| f.left_fields = other.left_fields.clone()),
         ValueError,
         pattern
+    );
+    // Keep the binding, ordinal and evidence but replace the field occurrence.
+    assert_py_err!(
+        forge(&|f| {
+            let ProjectCurrentSourceField::ProjectIROutputFieldOccurrence(field) =
+                &mut f.left_fields[0].1
+            else {
+                panic!("an existing source field")
+            };
+            *field = Arc::new((**field).clone());
+        }),
+        ValueError,
+        "binding/input authority"
     );
     assert_py_err!(
         forge(&|f| f.starting_allocation = other.starting_allocation.clone()),

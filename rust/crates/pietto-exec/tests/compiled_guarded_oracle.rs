@@ -95,7 +95,10 @@ fn got(line: &Value) -> String {
         .map_err(SchemaError::from)
         .and_then(|(description, _)| {
             let check = Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl));
-            CompiledProjectInput::new(Arc::new(description), check)
+            CompiledProjectInput::new(
+                Arc::new(crate::recorded_reliances::relied(description)),
+                check,
+            )
         }) {
         Ok(root) => root,
         Err(error) => return format!("load {error:?}"),

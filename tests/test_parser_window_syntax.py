@@ -99,6 +99,14 @@ RAW_POSITIVE_CASES = (
     ),
     ("empty_window", _window_query(""), 1),
     (
+        "nulls_first_and_last",
+        _window_query(
+            "order by a nulls first, b desc nulls last, nulls nulls first\n"
+            "rows between 1 preceding and current row"
+        ),
+        1,
+    ),
+    (
         "continuation_at_select_indentation",
         "query ranked:\n    from rows\n    select:\n"
         "        rn = row_number() window(\n"
@@ -152,8 +160,10 @@ RAW_NEGATIVE_CASES = (
         _window_query("order by observed_at partition by account_id"),
     ),
     ("unknown_subclause", _window_query("cluster by account_id")),
-    ("nulls_first", _window_query("order by observed_at nulls first")),
-    ("nulls_last", _window_query("order by observed_at nulls last")),
+    ("nulls_without_a_place", _window_query("order by observed_at nulls")),
+    ("nulls_before_the_direction", _window_query("order by a nulls first desc")),
+    ("two_places", _window_query("order by a nulls first nulls last")),
+    ("place_without_nulls", _window_query("order by observed_at first")),
     (
         "multiple_window_suffixes",
         _window_query("order by observed_at")
@@ -307,45 +317,80 @@ def test_historical_unsupported_window_samples_remain_negative(
     assert any(diagnostic.code == "PIE-P1000" for diagnostic in result.diagnostics)
 
 
-# A window value is a whole `select:` item: as an operand of an expression it
-# stays a syntax error (PIE-P1000), whatever operator or form surrounds it.
-WINDOW_OPERAND_CASES = (
-    (
-        "arithmetic",
-        "        bumped = row_number() window(order by id) + 1\n",
-        51,
-        "Unexpected '+'; expected end of line.",
-    ),
-    (
-        "comparison",
-        "        first = row_number() window(order by id) == 1\n",
-        50,
-        "Unexpected '=='; expected end of line.",
-    ),
-    (
-        "conditional",
-        "        slot = 1 if id <= 2 else dense_rank() window(order by id)\n",
-        47,
-        "Unexpected 'window'; expected ',' or end of line. A window call is a "
-        "whole `select:` item on a line of its own.",
-    ),
+@pytest.mark.parametrize(
+    "item",
+    [
+        "bumped = row_number() window(order by id) + 1",
+        "first = row_number() window(order by id) == 1",
+        "slot = 1 if id <= 2 else dense_rank() window(order by id)",
+        "known = coalesce(lag(x) window(order by id), 0) - x",
+        "share = x / sum(x) window by_id * 100",
+    ],
+)
+def test_a_window_value_is_an_operand_of_a_select_item(item: str) -> None:
+    source = f"query q:\n    from rows\n    select:\n        id\n        {item}\n"
+    assert parse_source(source).diagnostics == ()
+
+
+def test_a_window_value_is_an_operand_in_qualify_and_on_the_select_line() -> None:
+    source = (
+        "query q:\n    from rows\n    select id, n = row_number() window(order by id)\n"
+        "    qualify x > avg(x) window() * 1.5\n"
+    )
+    assert parse_source(source).diagnostics == ()
+
+
+OUTSIDE = (
+    "A window call stands in `select:` or `qualify`: name it in `select:`, and use "
+    "that name in a query that reads this one with `from`."
 )
 
 
 @pytest.mark.parametrize(
-    ("name", "item", "column", "message"),
-    WINDOW_OPERAND_CASES,
-    ids=[case[0] for case in WINDOW_OPERAND_CASES],
+    ("clauses", "line", "column", "message"),
+    [
+        (
+            "    where rank() window(order by id) == 1\n    select id\n",
+            3,
+            18,
+            f"Unexpected 'window'; expected end of line. {OUTSIDE}",
+        ),
+        (
+            "    let r = rank() window(order by id) + 1\n    select r\n",
+            3,
+            20,
+            f"Unexpected 'window'; expected end of line. {OUTSIDE}",
+        ),
+        (
+            "    group by id\n    select id\n    having rank() window(order by id) == 1\n",
+            5,
+            19,
+            f"Unexpected 'window'; expected end of line. {OUTSIDE}",
+        ),
+        (
+            "    select id\n    order by rank() window(order by id)\n",
+            4,
+            21,
+            f"Unexpected 'window'; expected ',' or end of line. {OUTSIDE}",
+        ),
+        (
+            "    select r = sum(lag(x) window(order by id)) window(order by id)\n",
+            3,
+            27,
+            "A window call cannot stand in another window call: name the inner one in a "
+            "query, and use that name in a query that reads the first with `from`.",
+        ),
+    ],
+    ids=["where", "let", "having", "order by", "a window call"],
 )
-def test_a_window_value_as_an_expression_operand_stays_a_syntax_error(
-    name: str, item: str, column: int, message: str
+def test_a_window_value_elsewhere_names_where_it_stands(
+    clauses: str, line: int, column: int, message: str
 ) -> None:
-    source = "query q:\n    from rows\n    select:\n        id\n" + item
-    result = parse_source(source, path="operand.pietto")
+    parsed = parse_source("query q:\n    from rows\n" + clauses)
     assert [
         (d.code, d.location.line, d.location.column, d.message)
-        for d in result.diagnostics
-    ] == [("PIE-P1000", 5, column, message)]
+        for d in parsed.diagnostics
+    ] == [("PIE-P1000", line, column, message)]
 
 
 # Phase 53 Slice 13 reader migration.

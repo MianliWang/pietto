@@ -753,6 +753,8 @@ pub fn _aggregate_field_dependencies(
         upstream_symbol: &'a ProjectSymbol,
         fallback_path: &'a pyvalue::PyStr,
         seen: HashSet<String>,
+        /// The `let` values written in place share their nodes: each is read once.
+        visited: HashSet<Expr>,
         dependencies: Vec<(Node, Arc<SourceLocation>)>,
     }
     impl Visit<'_> {
@@ -788,6 +790,9 @@ pub fn _aggregate_field_dependencies(
                     Ok(())
                 }
                 _ => {
+                    if !self.visited.insert(current) {
+                        return Ok(());
+                    }
                     let children = agg::child_expressions(self.ast, current);
                     if children.is_empty() {
                         return Err(_invalid_failure());
@@ -804,6 +809,7 @@ pub fn _aggregate_field_dependencies(
         upstream_symbol,
         fallback_path,
         seen: HashSet::new(),
+        visited: HashSet::new(),
         dependencies: Vec::new(),
     };
     visit.visit(expression)?;

@@ -393,7 +393,7 @@ fn test_verified_export_survives_an_exhausted_operation_quota_without_writes() {
     OPERATIONS.with(|quota| quota.set(None));
     assert_eq!(
         forge::category(&refused),
-        Some("RUNTIME_UNIT_BOUND"),
+        Some("STORE_LIMIT"),
         "{refused:?}"
     );
     let exported = export(&case);

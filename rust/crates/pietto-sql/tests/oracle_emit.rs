@@ -2,7 +2,8 @@
 //! (`tools/irsql/ir_dump.py`), artifacts and diagnostics, or the exception raised, byte for byte. The dump is
 //! `IRSQL_DUMP`, or else the subset `tests/fixtures/ir.jsonl` (`tools/l2tests/pick_subsets.py`) and
 //! the edge cases of `tests/fixtures/ir_edges.jsonl` (`dump_text`). The fixtures' MySQL texts carry the
-//! statement's optimizer hint, which the oracle did not write.
+//! statement's optimizer hint, the names of shared windows and the window of a running MIN or MAX,
+//! which the oracle did not write.
 
 use pietto_ir::oracle_codec::{dec_ScriptIR, get, int, list, lookup, opt, parse, py_s, s, s_ref};
 use pietto_sql::sql::model::SqlResult;
@@ -92,17 +93,19 @@ fn oracle_text(result: &pyvalue::json::Value) -> String {
 fn float_windows(id: &str, old: String) -> String {
     let around = "ORDER BY `id` ASC ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING";
     let by_id = "ORDER BY `id` ASC";
-    // The relation, the FROM that its WINDOW clause follows, that window, and its totals.
+    // The relation, the text that the first window of its WINDOW clause follows, that window, and its
+    // totals.
     type Change<'a> = (&'a str, &'a str, &'a str, &'a [(&'a str, &'a str)]);
     let changes: &[Change] = match id {
         "inline/ad6f142aee2d72e2.pietto" => &[(
             "moving",
-            "\nFROM `rows`\n",
+            "\nFROM `rows`\nWINDOW\n",
             around,
             &[("AVG", "`score`"), ("SUM", "`score`")],
         )],
         "inline/f080ba69eff5fc41.pietto" => &[
             ("k", "", "", &[]),
+            ("exact", "", "", &[]),
             ("double", "", "", &[]),
             ("full", "", "", &[]),
         ],
@@ -111,13 +114,13 @@ fn float_windows(id: &str, old: String) -> String {
                 "windows",
                 "\nFROM `items`\n",
                 by_id,
-                &[("SUM", "(`price` + 1.5)"), ("AVG", "(`price` * 2.0)")],
+                &[("SUM", "(`price` + 1.5e0)"), ("AVG", "(`price` * 2.0e0)")],
             ),
             (
                 "int_windows",
                 "\nFROM `items`\n",
                 by_id,
-                &[("SUM", "(`qty` + 1.5)")],
+                &[("SUM", "(`qty` + 1.5e0)")],
             ),
         ],
         // MySQL plans the inner side of an asof JOIN again for each row.
@@ -157,40 +160,41 @@ fn float_windows(id: &str, old: String) -> String {
             sql = sql.replace(&call, &total);
         }
         if !totals.is_empty() {
+            // The other calls over that window read its name too.
+            sql = sql.replace(&format!("OVER ({window})"), "OVER `__pietto_window`");
             assert_eq!(sql.matches(from).count(), 1, "{id} {name}");
-            sql = sql.replace(
-                from,
-                &format!("{from}WINDOW\n    `__pietto_window` AS ({window})\n"),
-            );
+            let clause = if from.ends_with("WINDOW\n") {
+                format!("{from}    `__pietto_window` AS ({window}),\n")
+            } else {
+                format!("{from}WINDOW\n    `__pietto_window` AS ({window})\n")
+            };
+            sql = sql.replace(from, &clause);
         }
         text.replace_range(start..end, &sql);
     }
     text
 }
 
-/// SQLite writes JOINs now. Each JOIN of these 0.2.3 dumps stays refused for another reason,
-/// most of them for a source of another connector.
-fn refused_joins(old: &str) -> String {
-    const JOIN: &str = "SQLite single-file SQL has no JOIN yet";
-    const ANY: &str = "SQLite single-file SQL has no `any(...)` read yet";
-    let mut text = old.to_owned();
-    for (name, reason) in [
-        (
-            "order_prices",
-            "SQLite single-file SQL has no asof JOIN yet",
-        ),
-        ("kinds", ANY),
-        ("semi_reader", ANY),
-        ("anti_reader", ANY),
-        ("regions_and_ordering_customers", ANY),
-        (
-            "c_t",
+/// SQLite writes JOINs and reads tables and queries now. What these 0.2.3 dumps refuse for that
+/// stays refused for a source of another connector, or for two outputs of one name.
+fn refused_sources(id: &str, old: &str) -> String {
+    const SOURCE: &str = "SQLite relation emission requires sqlite.table(Text)";
+    let mut text = old
+        .replace("SQLite single-file SQL has no JOIN yet", SOURCE)
+        .replace(
             "SQLite single-file SQL reads a sqlite.table source directly; a table or query that reads another is not supported yet",
-        ),
-    ] {
-        text = text.replace(&format!(": {name}. {JOIN}"), &format!(": {name}. {reason}"));
+            SOURCE,
+        );
+    for name in ["reader", "q_case", "q_reader"]
+        .iter()
+        .filter(|_| id == "inline/0cfc7063b54ce2ba.pietto")
+    {
+        text = text.replace(
+            &format!(": {name}. {SOURCE}"),
+            &format!(": {name}. SQLite reads the outputs a and A of a derived table as one name; rename one of them"),
+        );
     }
-    text.replace(JOIN, "SQLite relation emission requires sqlite.table(Text)")
+    text
 }
 
 /// MySQL's LOWER and UPPER return the whole text now, where these dumps have the bare functions:
@@ -236,6 +240,75 @@ fn whole_letter_case(old: &str) -> String {
     text + rest
 }
 
+/// 0.2.3's `LATERAL` latest row of these dumps' one asof JOIN, as the window and the JOIN that read
+/// every tied latest row.
+fn latest_rows(old: String) -> String {
+    let Some((before, rest)) = old.split_once("LEFT JOIN LATERAL (SELECT * FROM ") else {
+        return old;
+    };
+    let quote = &rest[..1];
+    let name = |text: &str| text.replace('"', quote);
+    let (joined, rest) = rest.split_once(" WHERE ").expect("the latest row");
+    let on = name(
+        r#"("orders"."product_id" = "price"."product_id") AND ("orders"."ordered_at" >= "price"."valid_from") ORDER BY "price"."valid_from" DESC LIMIT 1) AS "price" ON TRUE"#,
+    );
+    let rest = rest.strip_prefix(on.as_str()).expect("the keys and time");
+    let start = before.rfind("FROM ").expect("a FROM line");
+    let (select, from) = before.split_at(start);
+    let select = select.replace(
+        &name(r#""orders"."id""#),
+        &name(r#""__pietto_asof"."__pietto_asof_0""#),
+    );
+    let reach = r#"FROM {joined}
+INNER JOIN (
+SELECT "orders"."product_id" AS "__pietto_reach_1", MAX("orders"."ordered_at") AS "__pietto_reach_t"
+{from}GROUP BY "orders"."product_id"
+) AS "__pietto_reach" ON ("price"."product_id" = "__pietto_reach"."__pietto_reach_1") AND ("price"."valid_from" <= "__pietto_reach"."__pietto_reach_t")"#;
+    let own = r#"SELECT "orders"."id" AS "__pietto_asof_0", "orders"."product_id" AS "__pietto_asof_1", "orders"."ordered_at" AS "__pietto_asof_2", "orders"."product_id" AS "k1", "orders"."ordered_at" AS "t""#;
+    // The rows of the window: PostgreSQL has a FULL JOIN on a condition that no two rows pass.
+    // Only there the JOIN has the written test of the time beside the latest one.
+    let (rows, same) = if quote == "`" {
+        (
+            format!(
+                r#"{own}, CAST(NULL AS DATETIME(6)) AS "latest_t", 1 AS "side"
+{{from}}UNION ALL
+SELECT NULL, NULL, NULL, "price"."product_id", "price"."valid_from", "price"."valid_from", 0
+{reach}"#
+            ),
+            r#"("__pietto_asof"."__pietto_asof_1" = "price"."product_id") AND ("price"."valid_from" = "__pietto_asof"."latest_t" AND CAST("price"."valid_from" AS DATETIME(6)) = CAST("__pietto_asof"."latest_t" AS DATETIME(6)))"#,
+        )
+    } else {
+        (
+            format!(
+                r#"SELECT "__pietto_asof_0", "__pietto_asof_1", "__pietto_asof_2", COALESCE("__pietto_earlier"."k1", "__pietto_later"."k1") AS "k1", COALESCE("__pietto_earlier"."t", "__pietto_later"."t") AS "t", "__pietto_later"."t" AS "latest_t", COALESCE("__pietto_later"."side", 1) AS "side"
+FROM (
+{own}
+{{from}}) AS "__pietto_earlier"
+FULL JOIN (
+SELECT "price"."product_id" AS "k1", "price"."valid_from" AS "t", CASE WHEN "price"."valid_from" = "price"."valid_from" THEN 0 ELSE 1 END AS "side"
+{reach}
+) AS "__pietto_later" ON "__pietto_earlier"."k1" = "__pietto_later"."k1" AND "__pietto_earlier"."t" = "__pietto_later"."t" AND CASE WHEN "__pietto_earlier"."t" = "__pietto_earlier"."t" THEN 1 ELSE 0 END = "__pietto_later"."side""#
+            ),
+            r#"(("__pietto_asof"."__pietto_asof_1" = "price"."product_id") AND ("__pietto_asof"."__pietto_asof_2" >= "price"."valid_from")) AND ("price"."valid_from" = "__pietto_asof"."latest_t")"#,
+        )
+    };
+    let form = r#"FROM (
+SELECT "__pietto_asof_0", "__pietto_asof_1", "__pietto_asof_2", "latest_t"
+FROM (
+SELECT "__pietto_asof_0", "__pietto_asof_1", "__pietto_asof_2", "side", MAX("latest_t") OVER (PARTITION BY "k1" ORDER BY "t", "side" ROWS UNBOUNDED PRECEDING) AS "latest_t"
+FROM (
+{rows}
+) AS "__pietto_times"
+) AS "__pietto_rows"
+WHERE "side" <> 0
+) AS "__pietto_asof"
+LEFT JOIN {joined} ON {same}"#;
+    let form = name(&form.replace("{same}", same).replace("{rows}", &rows))
+        .replace("{from}", from)
+        .replace("{joined}", joined);
+    format!("{select}{form}{rest}")
+}
+
 /// `str(error)` with its class, as the dump records an exception a backend raised.
 fn raised(error: &pietto_sql::sql::render::SqlError) -> String {
     format!("{:?}: {}", error.kind, error.message)
@@ -252,7 +325,8 @@ fn compare(
     let (mut matched, mut blocked, mut total) = (0, 0, 0);
     let mut mismatches = Vec::new();
     for line in text.lines() {
-        let record = parse(line);
+        let mut record = parse(line);
+        crate::recorded_orders::ir(&mut record, label.starts_with("mysql"));
         let Some(sql) = lookup(&record, "sql") else {
             continue;
         };
@@ -285,6 +359,24 @@ fn compare(
                 )
             }
             None if label.starts_with("mysql")
+                && s_ref(get(&record, "id")) == "inline/778495010709df3f.pietto" =>
+            {
+                // The dump lacks the source's Decimal(12, 2) digits. `amount` and `m` may store
+                // integers. Only the WHERE options are small nonnegative literals. The typed
+                // Decimal NULL stays NULL after adding 0.0.
+                let mut old = oracle_text(expected);
+                assert_eq!(old.matches("WHERE `amount` IN (1, 2)").count(), 1);
+                for (test, a, b) in [
+                    ("`n` NOT IN", "`amount`", "(-3)"),
+                    ("`m` IN", "`n`", "NULL"),
+                ] {
+                    let plain = format!("{test} ({a}, {b})");
+                    assert_eq!(old.matches(&plain).count(), 1);
+                    old = old.replace(&plain, &format!("{test} (({a} + 0.0), ({b} + 0.0))"));
+                }
+                old
+            }
+            None if label.starts_with("mysql")
                 && s_ref(get(&record, "id")) == "inline/f080ba69eff5fc41.pietto" =>
             {
                 // Both branches of `full`'s FULL JOIN read `k`, which MySQL keeps for its window in
@@ -306,17 +398,49 @@ fn compare(
                 let old = oracle_text(expected);
                 let test = "AND (EXISTS (SELECT 1 FROM `shop`.`orders` AS `_pietto_any_1` WHERE `customers`.`id` = `_pietto_any_1`.`customer_id`)";
                 assert_eq!(old.matches(test).count(), 1);
+                // Peer inequality does not select a strictly earlier row.
+                let peers = "(`peer`.`region_id` = `customers`.`region_id`) AND (`peer`.`id` <> `customers`.`id`)";
+                assert_eq!(old.matches(peers).count(), 1);
                 old.replace(test, &format!("{test} <> 0"))
+            }
+            None if label.starts_with("mysql")
+                && s_ref(get(&record, "id")) == "edges/my_ctes.pietto" =>
+            {
+                // The two reads of `pts` have no strict order test.
+                let old = oracle_text(expected);
+                let keys = "ON `bb`.`id` = `a_t`.`id`";
+                assert_eq!(old.matches(keys).count(), 2);
+                whole_letter_case(&old)
             }
             None if label.starts_with("mysql") => whole_letter_case(&float_windows(
                 s_ref(get(&record, "id")),
                 oracle_text(expected),
             )),
-            None if label == "sqlite" => refused_joins(&oracle_text(expected)),
+            None if label == "sqlite" => {
+                refused_sources(s_ref(get(&record, "id")), &oracle_text(expected))
+            }
             None => oracle_text(expected),
         };
+        let expected = latest_rows(expected);
+        // 0.2.3 sorted by the output where `people` is a view over a table that it calls `people`.
+        let expected = [("people", "email"), ("items", "qty")]
+            .iter()
+            .fold(expected, |text, (from, key)| {
+                text.replace(
+                    &format!("FROM `{from}`\nORDER BY\n    `{from}`.`{key}` ASC\n"),
+                    &format!("FROM `{from}` AS `__pietto_input`\nORDER BY\n    `__pietto_input`.`{key}` ASC\n"),
+                )
+            });
         let actual = match actual {
-            Ok(result) => rust_text(&result),
+            Ok(result) => {
+                let text = rust_text(&result);
+                // Of the digest in the alias, only that it is there.
+                let mut parts = text.split("`__pietto_input1_");
+                let first = parts.next().unwrap_or_default().to_owned();
+                parts.fold(first, |text, part| {
+                    format!("{text}`__pietto_input{}", &part[8..])
+                })
+            }
             Err(error) => format!("raise {}\n", raised(&error)),
         };
         if actual == expected {
@@ -348,6 +472,7 @@ fn compare(
 
 #[test]
 fn postgres_matches_the_oracle() {
+    let _floats = pietto_syntax::forge_float_literals::read();
     compare(
         "postgres",
         |sql| get(sql, "postgres"),
@@ -358,6 +483,7 @@ fn postgres_matches_the_oracle() {
 /// The plain MySQL backend (`mysql_raw` when the CLI's paired fallback changed the result).
 #[test]
 fn mysql_matches_the_oracle() {
+    let _floats = pietto_syntax::forge_float_literals::read();
     compare(
         "mysql",
         |sql| lookup(sql, "mysql_raw").unwrap_or_else(|| get(sql, "mysql")),
@@ -370,6 +496,7 @@ fn mysql_matches_the_oracle() {
 /// or `IRSQL_INPUTS` for another dump, such as `tools/irsql/s25_corpus.py`'s).
 #[test]
 fn mysql_cli_matches_the_oracle() {
+    let _floats = pietto_syntax::forge_float_literals::read();
     compare(
         "mysql cli",
         |sql| get(sql, "mysql"),
@@ -466,12 +593,14 @@ fn handbuilt_calls_match_the_oracle() {
     let (mut total, mut blocked, mut unrepresentable, mut mismatches) =
         (0, Vec::new(), 0, Vec::new());
     for line in std::fs::read_to_string(path).unwrap().lines() {
-        let record = parse(line);
+        let mut record = parse(line);
         if lookup(&record, "rust").is_some() {
             // A Python-only malformation (a value of the wrong Python type) that Rust's typed IR cannot hold.
             unrepresentable += 1;
             continue;
         }
+        let mysql = s_ref(get(&record, "fn")).contains("mysql");
+        crate::recorded_orders::ir(&mut record, mysql);
         let (arg, out) = (get(&record, "arg"), get(&record, "out"));
         let expected = match (lookup(out, "raise"), lookup(out, "ok")) {
             (Some(raise), _) => format!("raise {}\n", s_ref(raise)),
@@ -500,7 +629,7 @@ fn handbuilt_calls_match_the_oracle() {
                 // NULL past the server's packet.
                 .replace(
                     " ELSE LPAD(`code`, `width`, '0') END",
-                    " ELSE COALESCE(LPAD(`code`, `width`, '0'), CASE WHEN `code` IS NOT NULL AND `width` IS NOT NULL THEN CAST(9223372036854775807 AS SIGNED) + CAST(6 AS SIGNED) END) END",
+                    " ELSE COALESCE(LPAD(`code`, `width`, '0'), CASE WHEN `code` IS NOT NULL AND `width` IS NOT NULL THEN CAST(9223372036854775807 AS SIGNED) + CAST(8 AS SIGNED) END) END",
                 )
             }
             (None, Some(sql)) => format!("{}\n", s_ref(sql)),

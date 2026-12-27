@@ -12,6 +12,7 @@
 )] // Python names kept (RS-6)
 
 use crate::_project::project_sql_emission_contract::{get_member as object_get, retained_json};
+use crate::_project::project_sql_emission_enums as enums;
 
 /// py: `_project/project_sql_emission_rows.py:28`
 pub const ARITHMETIC: &[&str] = &["+", "-", "*", "/", "%"];
@@ -32,10 +33,20 @@ pub const COMPARISONS: &[(&str, &str)] = &[
 ];
 
 /// py: `_project/project_sql_emission_rows.py:40`
-pub const COMPARABLE: &[&str] = &["Int", "Text", "Decimal", "Timestamp", "Date", "Float"];
+pub const COMPARABLE: &[&str] = &[
+    "Int",
+    "Text",
+    "Decimal",
+    "Timestamp",
+    "Date",
+    "Float",
+    "Duration",
+    "Instant",
+    enums::TAG,
+];
 
 /// py: `_project/project_sql_emission_rows.py:42`
-pub const TEMPORAL: &[&str] = &["Timestamp", "Date"];
+pub const TEMPORAL: &[&str] = &["Timestamp", "Date", "Instant"];
 
 // py: `_project/project_sql_emission_rows.py:49`
 thread_local! {
@@ -83,8 +94,18 @@ thread_local! {
     pub(super) static RECOVERY_PROFILE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Whether statements are read as main or by the recovery profile now (`paired::closed`).
+pub(super) fn another_profile() -> bool {
+    AS_MAIN.get() || RECOVERY_PROFILE.get()
+}
+
 pub(super) fn extended_expressions(family: &str) -> bool {
     family == "postgres" || family == "mysql" && !RECOVERY_PROFILE.get()
+}
+
+/// Whether a MySQL statement is derived again as 0.1.11 wrote it, which R2's recovery takes alone.
+pub(super) fn recovers(family: &str) -> bool {
+    family == "mysql" && RECOVERY_PROFILE.get()
 }
 
 /// py: `_project/project_sql_emission_rows.py:77`
@@ -93,14 +114,41 @@ pub const FINITE_FLOAT: &[(&str, &str)] = &[("kind", "finite_float"), ("format",
 /// py: `_project/project_sql_emission_rows.py:79`
 pub const DISTRIBUTION_FLOAT: &[(&str, &str)] = &[("kind", "float64")];
 
-/// What a MySQL key adds to a Float. MySQL 8.4 keeps `-0.0` apart from `0.0` in some temporary
-/// tables, beside a wide key and in the MEMORY engine; the sum is `0.0` for both.
-pub const MYSQL_KEY_ZERO: &str = " + 0e0";
+/// Whether this column is a Float.
+pub fn float_column(column: &StageColumn) -> bool {
+    (column.realization.as_ref()).is_some_and(|value| value.tag == "Float")
+}
 
-/// Whether a key of GROUP BY, DISTINCT or PARTITION BY is a Float that MySQL compares with
-/// `MYSQL_KEY_ZERO`, and shows by ANY_VALUE.
-pub fn mysql_float_key(family: &str, column: &StageColumn) -> bool {
-    family == "mysql" && (column.realization.as_ref()).is_some_and(|value| value.tag == "Float")
+/// The roles of the ANY_VALUE that shows a key of GROUP BY or DISTINCT on MySQL, where the key
+/// is compared by another value than its column's: a Float with `ONE_ZERO`, a Text of a
+/// collation of its own with the binary COLLATE.
+pub fn mysql_shown_key(family: &str, column: &StageColumn) -> Option<[&'static str; 2]> {
+    let realization = column.realization.as_ref().filter(|_| family == "mysql")?;
+    if realization.tag == "Float" {
+        Some(["float_key_open", "float_key_close"])
+    } else {
+        own_collation(realization).then_some(["text_key_open", "text_key_close"])
+    }
+}
+
+/// A value whose SQL has the binary COLLATE, if it is a Text of a collation of its own. A key of GROUP BY
+/// or DISTINCT has it from where the statement shows it.
+pub fn binary_realization(
+    realization: &std::sync::Arc<Realization>,
+) -> std::sync::Arc<Realization> {
+    if !own_collation(realization) {
+        return realization.clone();
+    }
+    let mut binary = (**realization).clone();
+    for (key, value) in crate::_project::project_sql_emission_aggregation::TEXT_DOMAIN_KEYS
+        .iter()
+        .zip(_text_domain(realization))
+    {
+        if let Some(value) = value {
+            binary.domain.insert((*key).to_owned(), value.clone());
+        }
+    }
+    std::sync::Arc::new(binary)
 }
 
 /// py: `_project/project_sql_emission_rows.py:82`
@@ -138,6 +186,9 @@ pub const MEMBERSHIP_TYPES: &[&str] = &[
     "Text",
     "Timestamp",
     "UUID",
+    "Duration",
+    "Instant",
+    enums::TAG,
 ];
 
 /// py: `_project/project_sql_emission_rows.py:106`
@@ -205,9 +256,6 @@ pub const _MYSQL_CELL_PLAN_TABLES: &[&str] = &[
     "symbols",
 ];
 
-/// py: `_project/project_sql_emission_rows.py:181`
-pub const _MYSQL_SLOT_PLAN_TABLES: &[&str] = &["literal_slots", "bind_uses"];
-
 /// py: `_project/project_sql_emission_rows.py:187`
 pub const _MYSQL_CELL_AUTHORED: &[&str] = &[
     "span",
@@ -216,54 +264,6 @@ pub const _MYSQL_CELL_AUTHORED: &[&str] = &[
     "where_clause",
     "group_by_clause",
     "select_items",
-];
-
-/// py: `_project/project_sql_emission_rows.py:192`
-pub const MYSQL_SUM_STAGE_FUNCTIONS: &[&str] = &["sum", "filtered_sum", "count", "min"];
-
-/// py: `_project/project_sql_emission_rows.py:194`
-pub const MYSQL_SUM_CARRIERS: &[&[(&str, &str)]] =
-    &[&[("kind", "my_bigint")], &[("kind", "my_int")]];
-
-/// py: `_project/project_sql_emission_rows.py:197`
-pub const MYSQL_SUM_KEY_KINDS: &[&str] = &["my_bigint", "my_int", "my_varchar"];
-
-/// py: `_project/project_sql_emission_rows.py:198`
-pub const MYSQL_SUM_BESIDE: &[(&str, &[&str])] = &[
-    ("count_distinct", MYSQL_SUM_KEY_KINDS),
-    ("max", &["my_bigint", "my_int"]),
-    ("avg", &["my_bigint", "my_int"]),
-];
-
-/// py: `_project/project_sql_emission_rows.py:206`
-pub const _MYSQL_CLAUSE_PLAN_TABLES: &[&str] = &[
-    "distincts",
-    "order_expressions",
-    "order_items",
-    "order_uses",
-    "orders",
-    "quotient_fields",
-    "result_boundaries",
-    "result_limits",
-];
-
-/// py: `_project/project_sql_emission_rows.py:218`
-pub const _MYSQL_CLAUSE_AUTHORED: &[&str] = &[
-    "satisfying_clause",
-    "order_by_clause",
-    "limit_clause",
-    "distinct_clause",
-];
-
-/// py: `_project/project_sql_emission_rows.py:221`
-pub const MYSQL_SUM_HAVING_KEY_KINDS: &[&str] = &["my_bigint", "my_int"];
-
-/// py: `_project/project_sql_emission_rows.py:230`
-pub const _MYSQL_UPSTREAM_CARRIERS: &[(&str, &str)] = &[
-    ("sum", "my_signed_int"),
-    ("count", "my_bigint"),
-    ("count_distinct", "my_bigint"),
-    ("avg", "my_double"),
 ];
 
 /// py: `_project/project_sql_emission_rows.py:238`
@@ -277,41 +277,19 @@ pub fn mysql_checked_operands(values: &[std::sync::Arc<Realization>]) -> bool {
         })
 }
 
-/// py: `_project/project_sql_emission_rows.py:251`
-pub fn mysql_sum_operand(value: &Realization) -> bool {
-    mysql_s03_operand(value)
-}
-
-/// py: `_project/project_sql_emission_rows.py:263`
-pub fn mysql_s03_operand(value: &Realization) -> bool {
-    value.tag == "Int"
-        && (MYSQL_SUM_CARRIERS
-            .iter()
-            .any(|carrier| value.storage == dict(carrier))
-            || value.storage == dict(&[("kind", "my_signed_int")]))
-        && !value.binding
-}
-
-use crate::_project::project_sql_emission_contract::{BoundSource, PreparedEmission};
-use pietto_ast::ast_nodes::{
-    Ast, Expr, FromClause, Id, JoinClause, LiteralValue, Node, NodeId, QueryLetDeclaration, Span,
-};
+use crate::_project::project_sql_emission_contract::PreparedEmission;
+use pietto_ast::ast_nodes::{Ast, Expr, Id, Node, NodeId, QueryLetDeclaration, Span};
 use pietto_plan::_project::project_sql_emission_parameters::Uses;
 use pietto_plan::_project::project_sql_plan::{
     ProjectSQLBoundaryReason, ProjectSQLCapture, ProjectSQLExpressionBlockUse, ProjectSQLPlan,
-    ProjectSQLPlanRef, ProjectSQLPlanRefKind, ProjectSQLSelectBlock, ProjectSQLSourceBinding,
-};
-use pietto_plan::_project::project_sql_plan_aggregation::{
-    ProjectSQLAggregate, ProjectSQLAggregation, ProjectSQLGroupKey,
+    ProjectSQLPlanRef, ProjectSQLPlanRefKind, ProjectSQLSourceBinding,
 };
 use pietto_plan::_project::project_sql_plan_expressions::{
     ProjectSQLExpression as PlanExpr, ProjectSQLExpressionRole as Role, ProjectSQLSite,
-    ProjectSQLStageKind as Stage, ProjectSQLStagePort,
+    ProjectSQLStageKind as Stage,
 };
 use pietto_project_core::_project::module_carrier::ProjectLogicalModule;
-use pietto_project_core::_project::module_catalog::{
-    ProjectDeclarationOccurrence, authored_definitions,
-};
+use pietto_project_core::_project::module_catalog::authored_definitions;
 
 /// The realized input columns of a stage, by the port they realize (`available`).
 pub type StageColumns = indexmap::IndexMap<PlanRef, std::sync::Arc<StageColumn>>;
@@ -325,156 +303,38 @@ fn column_at<'a>(
 }
 
 /// py: `_project/project_sql_emission_rows.py:275`
-/// A cell's query, from the plan and its authored `query` or `table` (MC G1-G6; see the Python
-/// docstring). No query is one while emission derives as main (AS_MAIN).
-pub fn mysql_checked_query(
-    ast: &Ast,
-    plan: &ProjectSQLPlan,
-    aggregate: bool,
-    slots: bool,
-    lets: bool,
-    clauses: bool,
-    organized: bool,
-    joins: bool,
-) -> bool {
+/// A cell's query, from the plan and its authored `query` or `table`: the projection of one
+/// source declared here, its WHERE below it. No query is one while emission derives as main
+/// (AS_MAIN).
+pub fn mysql_checked_query(ast: &Ast, plan: &ProjectSQLPlan) -> bool {
     use pietto_plan::py::ProjectSQLBoundaryOrProjectSQLJoinTail as Boundary;
-    let middle: &[Stage] = if aggregate { &[Stage::Aggregate] } else { &[] };
-    // MC G6: JOIN rows take no G3 clause, G4 organization or bind-safe slot.
-    let joined = joins && !plan.joins.is_empty();
-    let (slots, clauses, organized) = if joined {
-        (false, false, false)
-    } else {
-        (slots, clauses, organized)
-    };
-    let levels = if AS_MAIN.get() || plan.blocks.len() > plan.let_values.len() + 7 {
-        None
-    } else {
-        _mysql_levels(plan)
-    };
     let selected = &plan.scope.selected_owner;
-    let modules = &plan.scope.completed.semantic_result.modules;
-    let module = &modules[selected.module_position as usize];
-    if joined
-        && (levels.is_none()
-            || !mysql_join_law(
-                ast,
-                plan,
-                authored_definitions(ast, module)[selected.declaration_position as usize],
-                module,
-            ))
-    {
-        return false;
-    }
-    let Some(levels) = levels else {
-        return false;
-    };
-    // One definition's blocks and authored body: the selected query's last, an upstream's
-    // (MC G4) first.
-    let level = |position: usize,
-                 blocks: &[&std::sync::Arc<ProjectSQLSelectBlock>],
-                 owner: &ProjectDeclarationOccurrence|
-     -> bool {
-        let upstream = position + 1 < levels.len();
-        let inners: Vec<Vec<Stage>> = if upstream {
-            vec![vec![], vec![Stage::Aggregate]]
-        } else if clauses {
-            vec![middle.to_vec(), [middle, &[Stage::Satisfying][..]].concat()]
-        } else {
-            vec![middle.to_vec()]
-        };
-        let refs: std::collections::HashSet<At> =
-            blocks.iter().map(|block| _at(&block.r#ref)).collect();
-        let named = if lets {
-            plan.let_values
-                .iter()
-                .filter(|value| refs.contains(&_at(let_block(&value.site))))
-                .count()
-        } else {
-            0
-        };
-        let reason = if position > 0 {
-            ProjectSQLBoundaryReason::NamedInput
-        } else {
-            ProjectSQLBoundaryReason::SourceInput
-        };
-        let owner_module = &modules[owner.module_position as usize];
-        let authored = authored_definitions(ast, owner_module)[owner.declaration_position as usize];
-        let kinds: Vec<Stage> = blocks.iter().map(|block| block.kind).collect();
-        let shaped = inners.iter().any(|inner| {
-            let lets = vec![Stage::Let; named];
-            kinds == [&lets[..], inner.as_slice(), &[Stage::Projection]].concat()
-                || kinds
-                    == [
-                        &lets[..],
-                        &[Stage::Where],
-                        inner.as_slice(),
-                        &[Stage::Projection],
-                    ]
-                    .concat()
-        });
-        // D77.24: the project folds a relation alias into the plan's FROM and drops an unread
-        // alias or window, so only the authored body still shows them.
-        let closed = match authored_body(ast, authored) {
-            None => true,
-            Some(body) => body.set.iter().any(|name| {
-                !_MYSQL_CELL_AUTHORED.contains(name)
-                    && !(clauses && !upstream && _MYSQL_CLAUSE_AUTHORED.contains(name))
-                    && !(!upstream && *name == "parameters")
-                    && !(organized && *name == "named_windows")
-                    // MC G6: each JOIN's binding `let x = S` is a naming declaration beside the
-                    // value `let`s.
-                    && !(joined && *name == "join_clauses")
-                    && !(lets
-                        && *name == "naming_declarations"
-                        && if organized {
-                            _mysql_aliases(ast, plan, &body, &refs)
-                        } else {
-                            body.naming_declarations.len() == named + body.join_clauses.len()
-                        })
-            }),
-        };
-        !(upstream && owner.block_local()
-            || !shaped
-            || blocks.iter().any(|block| {
-                if joined {
-                    // MC G6: every block reads the JOIN chain's one tail.
-                    !matches!(&block.boundary, Boundary::ProjectSQLJoinTail(tail) if std::sync::Arc::ptr_eq(tail, &plan.join_tails[0]))
-                } else {
-                    match &block.boundary {
-                        Boundary::ProjectSQLBoundary(boundary) => {
-                            boundary.reason != reason
-                                || position > 0 && !_same(&boundary.r#use.producer, levels[0].0)
-                        }
-                        Boundary::ProjectSQLJoinTail(_) => true,
-                    }
-                }
-            })
-            || closed)
-    };
-    let last = levels
-        .last()
-        .expect("_mysql_levels keeps one level at least");
-    !(levels.len() > if organized { 2 } else { 1 }
-        || !std::sync::Arc::ptr_eq(&last.1, selected)
-        || plan_tables(plan).iter().any(|(name, held)| {
-            *held
-                && !_MYSQL_CELL_PLAN_TABLES.contains(name)
-                && !(slots && _MYSQL_SLOT_PLAN_TABLES.contains(name))
-                && !(lets && *name == "let_values")
-                && !(clauses && _MYSQL_CLAUSE_PLAN_TABLES.contains(name))
-                && !(joined && _MYSQL_JOIN_PLAN_TABLES.contains(name))
+    let module = &plan.scope.completed.semantic_result.modules[selected.module_position as usize];
+    let authored = authored_definitions(ast, module)[selected.declaration_position as usize];
+    let kinds: Vec<Stage> = plan.blocks.iter().map(|block| block.kind).collect();
+    !AS_MAIN.get()
+        && (kinds == [Stage::Projection] || kinds == [Stage::Where, Stage::Projection])
+        && plan.blocks.iter().all(|block| {
+            matches!(&block.boundary, Boundary::ProjectSQLBoundary(boundary)
+                if boundary.reason == ProjectSQLBoundaryReason::SourceInput)
+                && plan.bindings.definitions.iter().any(|item| {
+                    _same(&item.r#ref, &block.definition)
+                        && std::sync::Arc::ptr_eq(&item.entry.owner(), selected)
+                })
         })
+        && plan_tables(plan)
+            .iter()
+            .all(|(name, held)| !held || _MYSQL_CELL_PLAN_TABLES.contains(name))
         // A source imported, under its own name or another, reads as the same records as one
         // declared here.
-        || !organized
-            && plan
-                .sources
-                .iter()
-                .any(|binding| !std::sync::Arc::ptr_eq(&binding.module, module))
-        || !levels
+        && plan
+            .sources
             .iter()
-            .enumerate()
-            .all(|(position, (_, owner, blocks))| level(position, blocks, owner)))
+            .all(|binding| std::sync::Arc::ptr_eq(&binding.module, module))
+        // D77.24: the project folds a relation alias into the plan's FROM and drops an unread
+        // alias or window, so only the authored body still shows them.
+        && authored_body(ast, authored)
+            .is_some_and(|body| body.set.iter().all(|name| _MYSQL_CELL_AUTHORED.contains(name)))
 }
 
 /// `plan.__dataclass_fields__` whose value is a tuple, as (name, non-empty), in field order.
@@ -548,9 +408,7 @@ pub fn plan_tables(plan: &ProjectSQLPlan) -> [(&'static str, bool); 60] {
 
 /// The fields of an authored `query` or `table` the MySQL cell laws read.
 pub struct AuthoredBody<'a> {
-    pub from_clause: &'a FromClause,
     pub naming_declarations: &'a [Id<QueryLetDeclaration>],
-    pub join_clauses: &'a [Id<JoinClause>],
     /// Its set fields (`getattr(authored, name) not in (None, ())`) but `span`, `name` and
     /// `from_clause`, which are always set and which every law excuses.
     pub set: Vec<&'static str>,
@@ -579,9 +437,7 @@ pub fn authored_body(ast: &Ast, authored: NodeId) -> Option<AuthoredBody<'_>> {
                 $($extra,)*
             ];
             AuthoredBody {
-                from_clause: ast.get(d.from_clause),
                 naming_declarations: &d.naming_declarations,
-                join_clauses: &d.join_clauses,
                 set: fields.into_iter().filter(|(_, set)| *set).map(|(name, _)| name).collect(),
             }
         }};
@@ -593,42 +449,6 @@ pub fn authored_body(ast: &Ast, authored: NodeId) -> Option<AuthoredBody<'_>> {
     }
 }
 
-/// py: `_project/project_sql_emission_rows.py:510`
-pub const _MYSQL_JOIN_PLAN_TABLES: &[&str] = &[
-    "aggregate_risks",
-    "join_inputs",
-    "join_ports",
-    "join_tails",
-    "joins",
-];
-
-/// py: `_project/project_sql_emission_rows.py:513`
-pub const MYSQL_JOIN_KINDS: &[&str] = &["inner", "left", "right"];
-
-/// `value.site.block` of a let value.
-fn let_block(
-    site: &pietto_plan::py::ProjectSQLExpressionSiteOrProjectSQLJoinedSite,
-) -> &std::sync::Arc<ProjectSQLPlanRef> {
-    use pietto_plan::py::ProjectSQLExpressionSiteOrProjectSQLJoinedSite as S;
-    match site {
-        S::ProjectSQLExpressionSite(site) => &site.block,
-        S::ProjectSQLJoinedSite(site) => &site.block,
-    }
-}
-
-/// `item.site.role` of a plan filter.
-fn filter_role(
-    filter: &pietto_plan::_project::project_sql_plan_expressions::ProjectSQLFilter,
-) -> Role {
-    use pietto_plan::py::ProjectSQLExpressionSiteOrProjectSQLJoinedSiteEtceee0e2 as S;
-    match &filter.site {
-        S::ProjectSQLExpressionSite(site) => site.role,
-        S::ProjectSQLJoinedSite(site) => site.role,
-        S::ProjectSQLAggregateSite(site) => site.role,
-        S::ProjectSQLQualifySite(site) => site.role,
-    }
-}
-
 /// `_at(ref)`: a plan reference's identity, its kind and position.
 pub type At = (ProjectSQLPlanRefKind, i64);
 
@@ -637,132 +457,22 @@ pub fn _at(r#ref: &ProjectSQLPlanRef) -> At {
     (r#ref.kind, r#ref.position)
 }
 
-/// `_at` of a realized column's port: a compiled reference (compiled replay's) has no plan
-/// identity here, as no plan-reading law meets one.
-fn port_at(port: &PlanRef) -> Option<At> {
-    port.project().map(|r| _at(r))
-}
-
 /// py: `_project/project_sql_emission_rows.py:456`
 pub fn _same(left: &ProjectSQLPlanRef, right: &ProjectSQLPlanRef) -> bool {
     _at(left) == _at(right)
 }
 
-/// The `forge-hooks` spy type of `mysql_sum_query` (its arguments).
-#[cfg(feature = "forge-hooks")]
-pub type MysqlSumQuery = fn(
-    &Ast,
-    &ProjectSQLPlan,
-    &ProjectSQLAggregation,
-    &[Option<std::sync::Arc<StageColumn>>],
-    &StageColumns,
-);
-
-/// One of `_mysql_levels`: (definition, its declaration, blocks).
-pub type Level<'a> = (
-    &'a std::sync::Arc<ProjectSQLPlanRef>,
-    std::sync::Arc<ProjectDeclarationOccurrence>,
-    Vec<&'a std::sync::Arc<ProjectSQLSelectBlock>>,
-);
-
-/// py: `_project/project_sql_emission_rows.py:462`
-/// MC G4, item 5: the plan's blocks by the definition that holds them, in plan order; None
-/// when a definition's blocks are not contiguous. Linear in the blocks.
-pub fn _mysql_levels(plan: &ProjectSQLPlan) -> Option<Vec<Level<'_>>> {
-    let owners: std::collections::HashMap<At, std::sync::Arc<ProjectDeclarationOccurrence>> = plan
-        .bindings
-        .definitions
-        .iter()
-        .map(|item| (_at(&item.r#ref), item.entry.owner()))
-        .collect();
-    let mut levels: Vec<(_, Option<_>, Vec<_>)> = Vec::new();
-    for block in &plan.blocks {
-        if levels
-            .last()
-            .is_none_or(|last: &(&std::sync::Arc<ProjectSQLPlanRef>, _, _)| {
-                !_same(last.0, &block.definition)
-            })
-        {
-            if levels.iter().any(|item| _same(item.0, &block.definition)) {
-                return None;
-            }
-            levels.push((
-                &block.definition,
-                owners.get(&_at(&block.definition)).cloned(),
-                Vec::new(),
-            ));
-        }
-        levels.last_mut().expect("pushed").2.push(block);
-    }
-    if levels.is_empty() || levels.iter().any(|(_, owner, _)| owner.is_none()) {
-        return None;
-    }
-    Some(
-        levels
-            .into_iter()
-            .map(|(definition, owner, blocks)| (definition, owner.expect("checked"), blocks))
-            .collect(),
-    )
-}
-
-/// py: `_project/project_sql_emission_rows.py:480`
-/// MC G4, item 1: each naming declaration that no value `let` of the definition's blocks
-/// (`refs`) names is a relation alias of the relation FROM reads; no alias names another one.
-pub fn _mysql_aliases(
-    ast: &Ast,
-    plan: &ProjectSQLPlan,
-    authored: &AuthoredBody<'_>,
-    refs: &std::collections::HashSet<At>,
-) -> bool {
-    use pietto_plan::py::ProjectRowFieldOrLetBindingEtc4210bf as Key;
-    let ports: std::collections::HashMap<
-        &std::sync::Arc<ProjectSQLPlanRef>,
-        &std::sync::Arc<ProjectSQLStagePort>,
-    > = plan
-        .stage_ports
-        .iter()
-        .map(|port| (&port.r#ref, port))
-        .collect();
-    // `getattr(port.key, "name", None)`: a let port's key is its `LetBinding`.
-    let values: std::collections::HashSet<Option<&str>> = plan
-        .let_values
-        .iter()
-        .filter(|value| refs.contains(&_at(let_block(&value.site))))
-        .map(|value| match ports.get(&value.port).map(|port| &port.key) {
-            Some(&Key::LetBinding(id)) => Some(ast.get(id).name.as_str()),
-            Some(Key::ProjectRowField(field)) => Some(field.name.as_str()),
-            _ => None,
-        })
-        .collect();
-    let mut aliases: indexmap::IndexMap<&str, Expr> = indexmap::IndexMap::new();
-    for item in authored.naming_declarations {
-        let item = ast.get(*item);
-        if !values.contains(&Some(item.name.as_str())) {
-            aliases.insert(item.name.as_str(), item.expression);
-        }
-    }
-    let read = authored.from_clause.source_name.as_str();
-    let base = match aliases.get(read) {
-        Some(Expr::NameExpr(name)) => ast.get(*name).name.as_str(),
-        _ => read,
-    };
-    authored.naming_declarations.len() - aliases.len() == values.len()
-        && !aliases.contains_key(base)
-        && aliases
-            .values()
-            .all(|value| matches!(value, Expr::NameExpr(name) if ast.get(*name).name == base))
-}
-
 /// `site.occurrence.expression` of a plan expression's site.
 fn occurrence_expression(
     ast: &Ast,
-    occurrence: &pietto_plan::py::LetBindingOrWhereClauseOrSelectItem,
+    occurrence: &pietto_plan::py::LetBindingOrWhereClauseOrSelectItemOrOrderItem,
 ) -> Expr {
-    use pietto_plan::py::LetBindingOrWhereClauseOrSelectItem as O;
+    use pietto_plan::py::LetBindingOrWhereClauseOrSelectItemOrOrderItem as O;
     match *occurrence {
         O::LetBinding(id) => ast.get(id).expression,
         O::WhereClause(id) => ast.get(id).expression,
         O::SelectItem(id) => ast.get(id).expression,
+        O::OrderItem(id) => ast.get(id).expression,
     }
 }
 
@@ -773,190 +483,6 @@ fn name_node(expression: &pietto_plan::py::NameExprOrDottedNameExpr) -> Expr {
         N::NameExpr(id) => Expr::NameExpr(id),
         N::DottedNameExpr(id) => Expr::DottedNameExpr(id),
     }
-}
-
-/// The port a read of a stage port as written reads: of one input or (MC G6) of a JOIN's
-/// (`type(expression) in _MYSQL_READS`).
-pub fn _mysql_reads(expression: &PlanExpr) -> Option<&std::sync::Arc<ProjectSQLPlanRef>> {
-    match expression {
-        PlanExpr::ProjectSQLReference(e) => Some(&e.port),
-        PlanExpr::ProjectSQLJoinedReference(e) => Some(&e.port),
-        _ => None,
-    }
-}
-
-/// py: `_project/project_sql_emission_rows.py:518`
-/// MC G6: the selected `query` or `table` reads a source of its own module, then one or more
-/// JOINs in source order under the laws of the Python docstring. Linear in the JOINs and their
-/// `on` operations.
-pub fn mysql_join_law(
-    ast: &Ast,
-    plan: &ProjectSQLPlan,
-    authored: NodeId,
-    module: &ProjectLogicalModule,
-) -> bool {
-    use crate::_project::project_sql_emission_joins::{EXPECTED_ROWS, joined_definitions};
-    let Some(authored) = authored_body(ast, authored) else {
-        return false;
-    };
-    let sources: std::collections::HashSet<&str> = authored_definitions(ast, module)
-        .into_iter()
-        .filter_map(|definition| match ast.node(definition) {
-            Node::SourceDef(source) => Some(source.name.as_str()),
-            _ => None,
-        })
-        .collect();
-    let lets: std::collections::HashMap<&str, &QueryLetDeclaration> = authored
-        .naming_declarations
-        .iter()
-        .map(|id| {
-            let item = ast.get(*id);
-            (item.name.as_str(), item)
-        })
-        .collect();
-    let clauses: Vec<&JoinClause> = authored
-        .join_clauses
-        .iter()
-        .map(|id| ast.get(*id))
-        .collect();
-    if authored.from_clause.binding_name.is_some()
-        || !sources.contains(authored.from_clause.source_name.as_str())
-        || plan.bindings.definitions.len() != plan.sources.len() + 1
-        || plan.join_tails.len() != 1
-        || clauses.iter().any(|clause| {
-            !MYSQL_JOIN_KINDS.contains(&clause.kind.value())
-                || !clause.uses_named_input
-                || clause.asof
-                || !clause.traversal_steps.is_empty()
-                || clause.source_binding_name.is_some()
-                || clause.target_relation_name != clause.target_binding_name
-                || !matches!(
-                    lets.get(clause.target_binding_name.as_str()).map(|item| item.expression),
-                    Some(Expr::NameExpr(name)) if sources.contains(ast.get(name).name.as_str())
-                )
-        })
-    {
-        return false;
-    }
-    let grouped = joined_definitions(plan);
-    let joins = match grouped.values().next() {
-        Some(joins) if grouped.len() == 1 => joins.as_slice(),
-        _ => &[],
-    };
-    if joins.is_empty()
-        || joins.len() != clauses.len()
-        || !std::sync::Arc::ptr_eq(&plan.join_tails[0].join, &joins[joins.len() - 1].r#ref)
-    {
-        return false;
-    }
-    let inputs: std::collections::HashMap<&std::sync::Arc<ProjectSQLPlanRef>, _> = plan
-        .join_inputs
-        .iter()
-        .map(|item| (&item.r#ref, item))
-        .collect();
-    let ports: std::collections::HashMap<&std::sync::Arc<ProjectSQLPlanRef>, _> = plan
-        .join_ports
-        .iter()
-        .map(|port| (&port.r#ref, port))
-        .collect();
-    let written = _mysql_number_token(plan);
-    let same =
-        |left: Option<&std::sync::Arc<ProjectSQLPlanRef>>,
-         right: Option<&std::sync::Arc<ProjectSQLPlanRef>>| match (left, right) {
-            (None, None) => true,
-            (Some(left), Some(right)) => std::sync::Arc::ptr_eq(left, right),
-            _ => false,
-        };
-    for (index, join) in joins.iter().enumerate() {
-        let pair: Vec<_> = [&join.inputs.0, &join.inputs.1]
-            .into_iter()
-            .filter_map(|r| inputs.get(r))
-            .collect();
-        if !MYSQL_JOIN_KINDS.contains(&join.kind.value())
-            || join.rows != EXPECTED_ROWS(join.kind)
-            || !join.equalities.is_empty()
-            || join.on.is_none()
-            || pair.len() != 2
-            || (pair[0].ordinal, pair[1].ordinal) != (0, 1)
-            || !same(
-                pair[0].predecessor.as_ref(),
-                (index > 0).then(|| &joins[index - 1].r#ref),
-            )
-            || pair[0].producer.is_none() != (index > 0)
-            || pair[1].producer.is_none()
-            || pair[1].predecessor.is_some()
-        {
-            return false;
-        }
-        // (side, nullable) of an Int field read of one input as written, side 1 the joined
-        // input; or None.
-        let read = |reference: &std::sync::Arc<ProjectSQLPlanRef>| -> Option<(usize, Option<crate::py::BoolOrStr>)> {
-            let expression = _planned(plan, reference)?;
-            let PlanExpr::ProjectSQLMatchReference(matched) = expression else {
-                return None;
-            };
-            let input = ports.get(&matched.port)?.input.as_ref()?;
-            let side = if std::sync::Arc::ptr_eq(input, &join.inputs.0) {
-                0
-            } else if std::sync::Arc::ptr_eq(input, &join.inputs.1) {
-                1
-            } else {
-                return None;
-            };
-            if !ast.inlined_arguments(name_node(&matched.expression)).is_empty()
-                || value_tag(expression).as_deref() != Some("Int")
-            {
-                return None;
-            }
-            Some((side, value_nullable(expression)))
-        };
-        let on = join.on.as_ref().expect("checked");
-        let (mut linked, mut pending) = (false, vec![on]);
-        while let Some(reference) = pending.pop() {
-            let expression = _planned(plan, reference);
-            if let Some(PlanExpr::ProjectSQLBinary(binary)) = expression
-                && ast.get(binary.expression).operator == "and"
-            {
-                pending.push(&binary.left);
-                pending.push(&binary.right);
-                continue;
-            }
-            let Some(PlanExpr::ProjectSQLComparison(comparison)) = expression else {
-                return false;
-            };
-            let operator = ast.get(comparison.expression).operator.as_str();
-            let (left, right) = (read(&comparison.left), read(&comparison.right));
-            let literal = _planned(plan, &comparison.right);
-            if operator == "=="
-                && let (Some(left), Some(right)) = (&left, &right)
-                && (left.0, right.0) != (0, 0)
-                && (left.0, right.0) != (1, 1)
-            {
-                linked = true;
-            } else if !((operator == ">" || operator == ">=")
-                && join.kind.value() != "right"
-                && matches!(&left, Some((1, Some(crate::py::BoolOrStr::Bool(false)))))
-                && match literal {
-                    Some(literal @ PlanExpr::ProjectSQLLiteral(l)) => {
-                        value_tag(literal).as_deref() == Some("Int")
-                            && unsigned_literal(&ast.get(l.expression).value)
-                            && ast
-                                .inlined_arguments(Expr::LiteralExpr(l.expression))
-                                .is_empty()
-                            && written(&ast.get(l.expression).span)
-                    }
-                    Some(PlanExpr::ProjectSQLParameterRead(read)) => read.parameter.tag == "Int",
-                    _ => false,
-                })
-            {
-                return false;
-            }
-        }
-        if !linked {
-            return false;
-        }
-    }
-    true
 }
 
 /// py: `_project/project_sql_emission_rows.py:647`
@@ -1003,682 +529,7 @@ pub fn mysql_checked_cell(
         && occurrence.raw() == expression.node()
         && !values.is_empty()
         && crate::frames::genexpr(|| values.iter().all(mysql_field))
-        && mysql_checked_query(ast, plan, false, false, false, false, false, false)
-}
-
-/// py: `_project/project_sql_emission_rows.py:684`
-/// MC G4, item 5: a mysql_field_column, or a key or aggregate result of an upstream's
-/// aggregation read through it.
-pub fn mysql_carried_column(column: &StageColumn) -> bool {
-    mysql_field_column(column)
-        || column.literal.is_none()
-            && column.window.is_none()
-            && column
-                .aggregate
-                .as_ref()
-                .is_some_and(|a| a.kind == "group_key" || a.kind == "aggregate_result")
-}
-
-/// py: `_project/project_sql_emission_rows.py:698`
-/// G4's witnessed two-level reads of an upstream extreme or average (`storage` the read
-/// column's storage, whose `kind` is compared).
-pub fn _mysql_upstream_read(function: Option<&str>, origin: Option<&str>, storage: &Dict) -> bool {
-    if matches!(origin, Some("min" | "max")) {
-        return !matches!(function, Some("count" | "count_distinct"))
-            && (function != Some("min") || kind_is(storage, "my_bigint"));
-    }
-    origin != Some("avg") || !matches!(function, Some("min" | "count"))
-}
-
-/// The realized column that an aggregate's one argument reads (a read as written, MC G6
-/// included), or None.
-fn argument_column<'a>(
-    plan: &ProjectSQLPlan,
-    columns: &'a StageColumns,
-    value: &ProjectSQLAggregate,
-) -> Option<&'a std::sync::Arc<StageColumn>> {
-    let [argument] = value.arguments.as_slice() else {
-        return None;
-    };
-    column_at(columns, _mysql_reads(_planned(plan, argument)?)?)
-}
-
-/// py: `_project/project_sql_emission_rows.py:707`
-/// S02: an aggregation that can hold a MySQL sum(Int) cell, asked once per aggregation
-/// `stage` (S02, MC G1-G7; see the Python docstring). `keys` are the stage's key columns
-/// (`available.get(key.input)`), `columns` its realized inputs.
-pub fn mysql_sum_query(
-    ast: &Ast,
-    plan: &ProjectSQLPlan,
-    stage: &ProjectSQLAggregation,
-    keys: &[Option<std::sync::Arc<StageColumn>>],
-    columns: &StageColumns,
-) -> bool {
-    use crate::_project::project_sql_emission_aggregation::function_name;
-    use pietto_plan::py::ProjectRowFieldOrLetBindingEtc4210bf as Key;
-    let name = |value: &ProjectSQLAggregate| function_name(ast, &value.source);
-    #[cfg(feature = "forge-hooks")]
-    if let Some(spy) = crate::_project::forge_hooks::hook::<MysqlSumQuery>("rows.mysql_sum_query") {
-        spy(ast, plan, stage, keys, columns);
-    }
-    if !mysql_checked_query(ast, plan, true, true, true, true, true, true) {
-        return false;
-    }
-    // MC G7: a statement with a conditional sum takes none of G3's clauses, G4's organization,
-    // G5's bind-safe slots or G6's JOINs.
-    if plan
-        .aggregates
-        .iter()
-        .any(|value| name(value).as_deref() == Some("filtered_sum"))
-        && !mysql_checked_query(ast, plan, true, false, true, false, false, false)
-    {
-        return false;
-    }
-    let levels = _mysql_levels(plan).expect("mysql_checked_query found the levels");
-    if !mysql_sum_placeholders(plan, &levels) {
-        return false;
-    }
-    let Some(position) = levels
-        .iter()
-        .position(|(definition, _, _)| _same(definition, &stage.definition))
-    else {
-        return false;
-    };
-    let refs: Vec<std::collections::HashSet<At>> = levels
-        .iter()
-        .map(|(_, _, blocks)| blocks.iter().map(|block| _at(&block.r#ref)).collect())
-        .collect();
-    let aggregations: Vec<Option<&std::sync::Arc<ProjectSQLAggregation>>> = refs
-        .iter()
-        .map(|mine| {
-            plan.aggregations
-                .iter()
-                .find(|item| mine.contains(&_at(&item.block)))
-        })
-        .collect();
-    let has_sum = |aggregation: Option<&ProjectSQLAggregation>| {
-        aggregation.is_some_and(|aggregation| {
-            plan.aggregates.iter().any(|value| {
-                _same(&value.aggregation, &aggregation.r#ref)
-                    && name(value).as_deref() == Some("sum")
-            })
-        })
-    };
-    let beside = |value: &ProjectSQLAggregate| {
-        let function = name(value);
-        let kinds = MYSQL_SUM_BESIDE
-            .iter()
-            .find(|(f, _)| *f == function.as_deref().unwrap_or(""))
-            .map_or(&[][..], |(_, kinds)| *kinds);
-        argument_column(plan, columns, value).is_some_and(|column| {
-            mysql_carried_column(column)
-                && !column.realization().binding
-                && kinds
-                    .iter()
-                    .any(|kind| kind_is(&column.realization().storage, kind))
-        })
-    };
-    let own: Vec<&std::sync::Arc<ProjectSQLAggregate>> = plan
-        .aggregates
-        .iter()
-        .filter(|value| _same(&value.aggregation, &stage.r#ref))
-        .collect();
-    let stage_function = |value: &ProjectSQLAggregate| {
-        name(value).is_some_and(|f| MYSQL_SUM_STAGE_FUNCTIONS.contains(&f.as_str()))
-    };
-    let s02 = || {
-        keys.len() <= 1
-            && keys.iter().all(|key| {
-                key.as_ref().is_some_and(|key| {
-                    mysql_carried_column(key)
-                        && key.realization().tag == "Int"
-                        && matches!(
-                            key.realization().nullable,
-                            crate::py::BoolOrStr::Bool(false)
-                        )
-                })
-            })
-            && own.iter().all(|value| stage_function(value))
-    };
-    let g2 = || {
-        keys.iter().all(|key| {
-            key.as_ref().is_some_and(|key| {
-                mysql_carried_column(key)
-                    && !key.realization().binding
-                    && MYSQL_SUM_KEY_KINDS
-                        .iter()
-                        .any(|kind| kind_is(&key.realization().storage, kind))
-            })
-        }) && own
-            .iter()
-            .all(|value| stage_function(value) || beside(value))
-    };
-    // MC G4, item 5, at this stage of a two-level query.
-    let upstream = || {
-        if levels.len() == 1 {
-            return true;
-        }
-        if position == 0 {
-            return !keys.is_empty()
-                && has_sum(Some(stage))
-                && has_sum(aggregations[1].map(|a| &**a));
-        }
-        let ports: std::collections::HashMap<
-            &std::sync::Arc<ProjectSQLPlanRef>,
-            &std::sync::Arc<ProjectSQLStagePort>,
-        > = plan
-            .stage_ports
-            .iter()
-            .map(|port| (&port.r#ref, port))
-            .collect();
-        if !columns.iter().all(|(port, column)| {
-            mysql_carried_column(column)
-                || matches!(
-                    port.project()
-                        .and_then(|port| ports.get(port))
-                        .map(|port| &port.key),
-                    Some(Key::LetBinding(_))
-                )
-        }) {
-            return false;
-        }
-        let Some(upper) = aggregations[0] else {
-            return true;
-        };
-        if own.iter().any(|value| {
-            argument_column(plan, columns, value).is_some_and(|operand| {
-                !_mysql_upstream_read(
-                    name(value).as_deref(),
-                    operand
-                        .aggregate
-                        .as_ref()
-                        .and_then(|a| a.function.as_deref()),
-                    &operand.realization().storage,
-                )
-            })
-        }) {
-            return false;
-        }
-        let expressions: std::collections::HashMap<At, &PlanExpr> = plan
-            .expressions
-            .iter()
-            .map(|item| (_at(item.r#ref()), item))
-            .collect();
-        let carries: std::collections::HashMap<At, &std::sync::Arc<ProjectSQLPlanRef>> = plan
-            .stage_ports
-            .iter()
-            .map(|port| (_at(&port.r#ref), &port.source))
-            .collect();
-        // The query's first port that `port` carries, down its `let` blocks (each block
-        // carries a port at most twice).
-        let first = |mut port: Option<At>| -> Option<At> {
-            for _ in 0..2 * levels[1].2.len() {
-                let source = port.and_then(|p| carries.get(&p)).map(|s| _at(s));
-                if !source.is_some_and(|s| carries.contains_key(&s)) {
-                    break;
-                }
-                port = source;
-            }
-            port
-        };
-        let references = own.iter().flat_map(|value| value.arguments.iter()).chain(
-            plan.let_values
-                .iter()
-                .filter(|value| refs[1].contains(&_at(let_block(&value.site))))
-                .map(|value| &value.expression),
-        );
-        let read: std::collections::HashSet<Option<At>> = references
-            .map(|reference| {
-                first(
-                    expressions
-                        .get(&_at(reference))
-                        .and_then(|expression| {
-                            crate::_project::project_sql_emission_scopes::expression_port(
-                                expression,
-                            )
-                        })
-                        .map(|port| _at(port)),
-                )
-            })
-            .collect();
-        !upper.keys.is_empty()
-            && has_sum(Some(&**upper))
-            && columns.iter().all(|(port, column)| {
-                column
-                    .aggregate
-                    .as_ref()
-                    .and_then(|a| a.function.as_deref())
-                    != Some("sum")
-                    || read.contains(&first(port_at(port)))
-            })
-            && !levels[1]
-                .2
-                .iter()
-                .any(|block| matches!(block.kind, Stage::Where | Stage::Satisfying))
-            && plan.orders.is_empty()
-            && plan.result_limits.is_empty()
-            && plan.distincts.is_empty()
-    };
-    mysql_sum_lets(ast, plan)
-        && {
-            // MC G6: over JOINs, G2's law alone.
-            let s02_law = plan.joins.is_empty() && s02();
-            (s02_law || g2()) && mysql_sum_smallint(ast, plan, keys, columns, s02_law)
-        }
-        && upstream()
-        && (position < levels.len() - 1 || mysql_sum_clauses(ast, plan, columns))
-        && !plan.expressions.iter().any(|item| {
-            let site = item.site();
-            site.role() == Role::Select
-                && refs[position].contains(&_at(
-                    &crate::_project::project_sql_emission_contract::site_block(&site),
-                ))
-        })
-}
-
-/// py: `_project/project_sql_emission_rows.py:921`
-/// MC G1-G3 (S02-SMALLINT): an aggregation with a `my_smallint` key, or a `count` or `min` of
-/// a field read of that storage, stays in S02's own cell as main takes it (`own`).
-pub fn mysql_sum_smallint(
-    ast: &Ast,
-    plan: &ProjectSQLPlan,
-    keys: &[Option<std::sync::Arc<StageColumn>>],
-    columns: &StageColumns,
-    own: bool,
-) -> bool {
-    use crate::_project::project_sql_emission_aggregation::function_name;
-    let smallint = |column: Option<&std::sync::Arc<StageColumn>>| {
-        column.is_some_and(|column| kind_is(&column.realization().storage, "my_smallint"))
-    };
-    if !(keys.iter().any(|key| smallint(key.as_ref()))
-        || plan.aggregates.iter().any(|value| {
-            matches!(
-                function_name(ast, &value.source).as_deref(),
-                Some("count" | "min")
-            ) && smallint(argument_column(plan, columns, value))
-        }))
-    {
-        return true;
-    }
-    own && mysql_checked_query(ast, plan, true, false, false, false, false, false)
-        && plan.aggregates.iter().all(|value| {
-            !matches!(
-                function_name(ast, &value.source).as_deref(),
-                Some("sum" | "filtered_sum")
-            ) || argument_column(plan, columns, value).is_some_and(|column| {
-                mysql_field_column(column)
-                    && mysql_checked_operands(std::slice::from_ref(column.realization()))
-            })
-        })
-}
-
-/// py: `_project/project_sql_emission_rows.py:974`
-/// MC G5: each bind-safe slot of an S02 query stands in a WHERE. A header parameter stands
-/// wherever a literal of its type does (Q38). Linear in the plan.
-pub fn mysql_sum_placeholders(plan: &ProjectSQLPlan, levels: &[Level<'_>]) -> bool {
-    #[cfg(feature = "forge-hooks")]
-    if let Some(spy) = crate::_project::forge_hooks::hook::<fn(&ProjectSQLPlan, &[Level<'_>])>(
-        "rows.mysql_sum_placeholders",
-    ) {
-        spy(plan, levels);
-    }
-    if plan.literal_slots.is_empty() {
-        return true;
-    }
-    let blocks_of = |level: &Level<'_>| -> std::collections::HashSet<At> {
-        level.2.iter().map(|block| _at(&block.r#ref)).collect()
-    };
-    let selected = blocks_of(levels.last().expect("levels"));
-    let plain = if levels.len() == 2
-        && !levels[0]
-            .2
-            .iter()
-            .any(|block| block.kind == Stage::Aggregate)
-    {
-        blocks_of(&levels[0])
-    } else {
-        std::collections::HashSet::new()
-    };
-    let placed = |expression: &PlanExpr, blocks: &std::collections::HashSet<At>| {
-        matches!(expression.site(), ProjectSQLSite::ProjectSQLExpressionSite(site)
-            if site.role == Role::Where && blocks.contains(&_at(&site.block)))
-    };
-    let uses: std::collections::HashSet<At> = plan
-        .bind_uses
-        .iter()
-        .map(|item| _at(&item.slot.r#ref))
-        .collect();
-    let both: std::collections::HashSet<At> = selected.union(&plain).copied().collect();
-    uses == plan.literal_slots.iter().map(|slot| _at(&slot.r#ref)).collect()
-        && plan.bind_uses.iter().all(|item| {
-            matches!(_planned(plan, &item.expression), Some(expression @ PlanExpr::ProjectSQLBoundLiteral(_))
-                if placed(expression, &both))
-        })
-}
-
-/// What a HAVING or ORDER BY output carries in mysql_sum_clauses: a key or an aggregate.
-#[derive(Clone, Copy)]
-enum SumTarget<'a> {
-    Key(&'a ProjectSQLGroupKey),
-    Aggregate(&'a ProjectSQLAggregate),
-}
-
-/// py: `_project/project_sql_emission_rows.py:1051`
-/// MC G3: the HAVING, ORDER BY, LIMIT and DISTINCT of an S02 query, which need a GROUP BY key
-/// (see the Python docstring).
-pub fn mysql_sum_clauses(ast: &Ast, plan: &ProjectSQLPlan, columns: &StageColumns) -> bool {
-    use crate::_project::project_sql_emission_aggregation::function_name;
-    let satisfying: Vec<_> = plan
-        .filters
-        .iter()
-        .filter(|item| filter_role(item) == Role::Satisfying)
-        .collect();
-    if satisfying.is_empty()
-        && plan.orders.is_empty()
-        && plan.result_limits.is_empty()
-        && plan.distincts.is_empty()
-    {
-        return true;
-    }
-    let is = |value: &ProjectSQLAggregate, function: &str| {
-        function_name(ast, &value.source).as_deref() == Some(function)
-    };
-    let mut steps: std::collections::HashMap<At, &std::sync::Arc<ProjectSQLPlanRef>> = plan
-        .stage_ports
-        .iter()
-        .map(|item| (_at(&item.r#ref), &item.source))
-        .chain(
-            plan.result_ports
-                .iter()
-                .map(|item| (_at(&item.r#ref), &item.source)),
-        )
-        .collect();
-    steps.extend(
-        plan.aggregate_projections
-            .iter()
-            .map(|item| (_at(&item.r#ref), &item.input)),
-    );
-    let mut targets: std::collections::HashMap<At, SumTarget<'_>> =
-        std::collections::HashMap::new();
-    targets.extend(
-        plan.group_keys
-            .iter()
-            .map(|item| (_at(&item.result), SumTarget::Key(item))),
-    );
-    targets.extend(
-        plan.aggregates
-            .iter()
-            .map(|item| (_at(&item.result), SumTarget::Aggregate(item))),
-    );
-    // The key of `kinds` storage or the aggregate other than `avg` that a read of `ref`
-    // carries, or None.
-    let value = |r#ref: &ProjectSQLPlanRef, kinds: &[&str]| {
-        let mut at = _at(r#ref);
-        for _ in 0..=steps.len() {
-            if let Some(target) = targets.get(&at) {
-                return match *target {
-                    SumTarget::Aggregate(aggregate) => (!is(aggregate, "avg")).then_some(*target),
-                    SumTarget::Key(key) => column_at(columns, &key.input)
-                        .filter(|column| {
-                            kinds
-                                .iter()
-                                .any(|kind| kind_is(&column.realization().storage, kind))
-                        })
-                        .map(|_| *target),
-                };
-            }
-            at = _at(steps.get(&at)?);
-        }
-        None
-    };
-    let mut pending: Vec<Option<&PlanExpr>> = satisfying
-        .iter()
-        .map(|item| _planned(plan, &item.predicate))
-        .collect();
-    let mut read = Vec::new();
-    while let Some(line) = pending.pop() {
-        if let Some(PlanExpr::ProjectSQLBinary(binary)) = line
-            && ast.get(binary.expression).operator == "and"
-        {
-            pending.push(_planned(plan, &binary.left));
-            pending.push(_planned(plan, &binary.right));
-            continue;
-        }
-        let Some(PlanExpr::ProjectSQLComparison(comparison)) = line else {
-            return false;
-        };
-        let operator = ast.get(comparison.expression).operator.as_str();
-        let left = _planned(plan, &comparison.left);
-        let right = _planned(plan, &comparison.right);
-        let Some(PlanExpr::ProjectSQLResultReference(left)) = left else {
-            return false;
-        };
-        let held = match right {
-            Some(PlanExpr::ProjectSQLLiteral(literal)) => matches!(
-                &ast.get(literal.expression).value,
-                LiteralValue::Int(value) if !value.decimal_unlimited().starts_with('-')
-            ),
-            Some(PlanExpr::ProjectSQLParameterRead(read)) => read.parameter.tag == "Int",
-            _ => false,
-        };
-        if !(MYSQL_TYPED_COMPARISONS.contains(&operator)
-            && matches!(left.expression, Expr::NameExpr(_))
-            && held)
-        {
-            return false;
-        }
-        read.push(value(&left.port, MYSQL_SUM_HAVING_KEY_KINDS));
-    }
-    let expressions: std::collections::HashMap<At, _> = plan
-        .order_expressions
-        .iter()
-        .map(|item| (_at(&item.r#ref), item))
-        .collect();
-    let uses: std::collections::HashMap<At, _> = plan
-        .order_uses
-        .iter()
-        .map(|item| (_at(&item.r#ref), item))
-        .collect();
-    let mut items: Vec<_> = plan.order_items.iter().collect();
-    items.sort_by_key(|item| item.position);
-    let mut keys = Vec::new();
-    for item in items {
-        let expression = expressions.get(&_at(&item.expression));
-        let r#use = expression
-            .and_then(|expression| expression.r#use.as_ref())
-            .and_then(|r#use| uses.get(&_at(r#use)));
-        let (Some(expression), Some(r#use)) = (expression, r#use) else {
-            return false;
-        };
-        if _at(&item.value) != _at(&item.expression)
-            || !matches!(expression.expression, Expr::NameExpr(_))
-            || !expression.operands.is_empty()
-            || r#use.ports.len() != 1
-        {
-            return false;
-        }
-        keys.push(value(&r#use.ports[0], MYSQL_SUM_KEY_KINDS));
-    }
-    let sums = read
-        .iter()
-        .filter(|target| matches!(target, Some(SumTarget::Aggregate(a)) if is(a, "sum")))
-        .count();
-    !plan.group_keys.is_empty()
-        && satisfying.len() <= 1
-        && read.iter().all(Option::is_some)
-        && (sums == 0 || read.len() == 1)
-        // MC G5: beside a bind-safe slot, HAVING's one line reads a sum.
-        && (read.is_empty() || sums > 0 || plan.literal_slots.is_empty())
-        && plan.orders.len() <= 1
-        && keys.iter().all(Option::is_some)
-        && plan.result_limits.len() <= 1
-        && plan.result_limits.iter().all(|limit| {
-            // A header parameter's LIMIT has no value here.
-            limit.value.is_none_or(|value| value >= 1)
-                && matches!(keys.first(), Some(Some(SumTarget::Aggregate(_))))
-        })
-        && !(!plan.distincts.is_empty() && plan.aggregates.iter().any(|item| is(item, "avg")))
-}
-
-/// py: `_project/project_sql_emission_rows.py:1192`
-/// MC G1: each value `let` of an S02 query is read at least once, and every read of its name
-/// is the whole argument of a `sum` of the query. Linear in the plan.
-pub fn mysql_sum_lets(ast: &Ast, plan: &ProjectSQLPlan) -> bool {
-    use crate::_project::project_sql_emission_aggregation::function_name;
-    use pietto_plan::py::ProjectRowFieldOrLetBindingEtc4210bf as Key;
-    /// `id(key)` of a `let` port's key; over JOINs (MC G6) its joined occurrence.
-    #[derive(PartialEq, Eq, Hash)]
-    enum Named {
-        Binding(NodeId),
-        Joined(usize),
-    }
-    if plan.let_values.is_empty() {
-        return true;
-    }
-    let ports: std::collections::HashMap<
-        &std::sync::Arc<ProjectSQLPlanRef>,
-        &std::sync::Arc<ProjectSQLStagePort>,
-    > = plan
-        .stage_ports
-        .iter()
-        .map(|port| (&port.r#ref, port))
-        .collect();
-    let named = |port: Option<&std::sync::Arc<ProjectSQLPlanRef>>| match port
-        .and_then(|port| ports.get(port))
-        .map(|port| &port.key)
-    {
-        Some(Key::LetBinding(id)) => Some(Named::Binding(id.raw())),
-        Some(Key::ProjectJoinedLetOccurrence(o)) => {
-            Some(Named::Joined(std::sync::Arc::as_ptr(&o.clone()) as usize))
-        }
-        _ => None,
-    };
-    if plan
-        .group_keys
-        .iter()
-        .any(|key| named(Some(&key.input)).is_some())
-    {
-        return false;
-    }
-    let summed: std::collections::HashSet<*const ProjectSQLPlanRef> = plan
-        .aggregates
-        .iter()
-        .filter(|value| function_name(ast, &value.source).as_deref() == Some("sum"))
-        .flat_map(|value| value.arguments.iter().map(std::sync::Arc::as_ptr))
-        .collect();
-    let mut read = std::collections::HashSet::new();
-    for expression in &plan.expressions {
-        if let Some(port) = _mysql_reads(expression)
-            && let Some(key) = named(Some(port))
-        {
-            if !summed.contains(&std::sync::Arc::as_ptr(expression.r#ref())) {
-                return false;
-            }
-            read.insert(key);
-        }
-    }
-    plan.let_values
-        .iter()
-        .all(|value| named(Some(&value.port)).is_some_and(|key| read.contains(&key)))
-}
-
-/// py: `_project/project_sql_emission_rows.py:1233`
-/// S02: a sum(Int) of a mysql_sum_query stage is in its cell when it is the whole value of a
-/// SELECT item over a source field or, MC G4, a column read from an upstream.
-pub fn mysql_sum_cell(ast: &Ast, aggregate: &ProjectSQLAggregate, argument: &RowValue) -> bool {
-    use pietto_plan::_project::project_sql_plan_aggregation::Aggregate;
-    use pietto_project_core::py::ProjectAggregateResultFactOrProjectAggregateLeafFact as Fact;
-    #[cfg(feature = "forge-hooks")]
-    if let Some(spy) = crate::_project::forge_hooks::hook::<fn(&Ast, &ProjectSQLAggregate, &RowValue)>(
-        "rows.mysql_sum_cell",
-    ) {
-        spy(ast, aggregate, argument);
-    }
-    match &aggregate.source {
-        Aggregate::ProjectJoinedAggregateOccurrence(source) => {
-            ast.get(source.item).expression.raw() == source.call.raw() && mysql_field(argument)
-        }
-        Aggregate::ProjectAggregateExpressionAnalysis(source) => {
-            matches!(source.fact, Fact::ProjectAggregateResultFact(_))
-                && matches!(argument, RowValue::SQLStageReference(r) if mysql_carried_column(&r.column))
-        }
-    }
-}
-
-/// py: `_project/project_sql_emission_rows.py:1256`
-pub fn mysql_filtered_sum_cell(
-    ast: &Ast,
-    aggregate: &ProjectSQLAggregate,
-    argument: &RowValue,
-    test: &RowValue,
-) -> bool {
-    mysql_sum_cell(ast, aggregate, argument) && mysql_sum_test(ast, test)
-}
-
-/// py: `_project/project_sql_emission_rows.py:1263`
-/// MC G7: a conditional sum's test as realized: `not`, `and` and `or` over source-field Bool
-/// reads, their `is None`, and BIGINT or INT field reads `>` an Int literal (`N` or `-N`) or an
-/// Int header parameter.
-pub fn mysql_sum_test(ast: &Ast, value: &RowValue) -> bool {
-    let operation = match value {
-        RowValue::SQLStageReference(r) => {
-            return mysql_field(value)
-                && dict_eq(&r.realization.storage, &dict(&[("kind", "my_bool01")]));
-        }
-        RowValue::SQLOperation(operation) => operation,
-        _ => return false,
-    };
-    let operands = &operation.operands;
-    match operation.kind.as_str() {
-        "logical" => {
-            return operation
-                .original
-                .operator(ast)
-                .is_some_and(|o| LOGICAL.contains(&o))
-                && operands.iter().all(|operand| mysql_sum_test(ast, operand));
-        }
-        "not" => return mysql_sum_test(ast, &operands[0]),
-        "null_test" => {
-            let PlanExpr::ProjectSQLIsNull(test) = &*operation.original else {
-                panic!("a null test's original is a ProjectSQLIsNull");
-            };
-            return !ast.get(test.expression).negated
-                && matches!(operands[0], RowValue::SQLStageReference(_))
-                && mysql_sum_test(ast, &operands[0]);
-        }
-        _ => {}
-    }
-    let PlanExpr::ProjectSQLComparison(comparison) = &*operation.original else {
-        return false;
-    };
-    if operation.kind != "comparison" || ast.get(comparison.expression).operator != ">" {
-        return false;
-    }
-    let [left, right] = operands.as_slice() else {
-        panic!("a comparison has two operands");
-    };
-    use pietto_plan::_project::project_sql_emission_parameters::PyValue;
-    use pietto_plan::py::{SQLAnchorOrSQLUnary, SQLLiteralOrSQLParameter as Leaf};
-    // `if type(right) is SQLUnary and right.original.expression.operator == "-": right =
-    // right.operand`, then `type(right) is SQLAnchor`.
-    let anchor = match right {
-        RowValue::SQLAnchor(anchor) => Some(anchor),
-        RowValue::SQLUnary(unary) if unary.original.operator(ast) == Some("-") => {
-            match &unary.operand {
-                SQLAnchorOrSQLUnary::SQLAnchor(anchor) => Some(anchor),
-                SQLAnchorOrSQLUnary::SQLUnary(_) => None,
-            }
-        }
-        _ => None,
-    };
-    mysql_field(left)
-        && matches!(left, RowValue::SQLStageReference(r)
-            if MYSQL_SUM_CARRIERS.iter().any(|carrier| dict_eq(&r.realization.storage, &dict(carrier))))
-        && (matches!(right, RowValue::SQLParameterRead(read) if read.realization.tag == "Int")
-            || anchor.is_some_and(|anchor| {
-                matches!(&anchor.operand, Leaf::SQLLiteral(literal)
-                    if matches!(&literal.value, PyValue::Int(v) if !v.decimal_unlimited().starts_with('-')))
-            }))
+        && mysql_checked_query(ast, plan)
 }
 
 /// py: `_project/project_sql_emission_rows.py:1322`
@@ -1691,90 +542,6 @@ pub fn _planned<'a>(
         .ok()
         .and_then(|position| plan.expressions.get(position))?;
     std::sync::Arc::ptr_eq(expression.r#ref(), reference).then_some(expression)
-}
-
-/// py: `_project/project_sql_emission_rows.py:1477`
-/// Whether a span covers, in the trusted source text of the selected definition's module, one
-/// number token on one line, or the name of the top-level constant that an Int literal is a
-/// read of: a read is that literal. The text is split once, at the first question, into the lines
-/// the parser reads: after a leading BOM, each ended by LF, CRLF or a lone CR.
-pub fn _mysql_number_token(plan: &ProjectSQLPlan) -> impl Fn(&Span) -> bool + '_ {
-    use pietto_project_core::_project::trusted_source::ProjectSource;
-    let result = &plan.scope.completed.semantic_result;
-    let path = &result.modules[plan.scope.selected_owner.module_position as usize].path;
-    let lines: std::cell::OnceCell<Vec<Vec<char>>> = std::cell::OnceCell::new();
-    move |span: &Span| {
-        let text = lines.get_or_init(|| {
-            for snapshot in &result.trusted_source_snapshots {
-                let (snapshot_path, source) = match snapshot {
-                    ProjectSource::ProjectTrustedSourceSnapshot(s) => (s.path(), &s.source_text),
-                    ProjectSource::ProjectOverlaySource(s) => (s.path(), &s.source_text),
-                };
-                if snapshot_path == *path {
-                    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
-                    return split_lines(source)
-                        .into_iter()
-                        .map(|line| line.chars().collect())
-                        .collect();
-                }
-            }
-            Vec::new()
-        });
-        let line = span.line as usize;
-        if span.path.as_deref() != Some(path)
-            || span.line != span.end_line
-            || line == 0
-            || line > text.len()
-        {
-            return false;
-        }
-        // `text[line - 1][column - 1 : end_column - 1]`; a parsed span's columns are 1 at least.
-        let chars = &text[line - 1];
-        let start = (span.column as usize).saturating_sub(1).min(chars.len());
-        let end = (span.end_column as usize)
-            .saturating_sub(1)
-            .min(chars.len());
-        let token = if start < end { &chars[start..end] } else { &[] };
-        number_token(token)
-            || token
-                .first()
-                .is_some_and(|c| *c == '_' || c.is_alphabetic())
-    }
-}
-
-/// An Int literal without a sign: only a read of a constant that holds the least Int has one.
-fn unsigned_literal(value: &LiteralValue) -> bool {
-    matches!(value, LiteralValue::Int(n) if !n.decimal_unlimited().starts_with('-'))
-}
-
-/// `re.split(r"\r\n|\r|\n", text)`.
-fn split_lines(text: &str) -> Vec<&str> {
-    let bytes = text.as_bytes();
-    let (mut lines, mut start, mut i) = (Vec::new(), 0, 0);
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\r' | b'\n' => {
-                lines.push(&text[start..i]);
-                i += if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
-                    2
-                } else {
-                    1
-                };
-                start = i;
-            }
-            _ => i += 1,
-        }
-    }
-    lines.push(&text[start..]);
-    lines
-}
-
-/// `re.fullmatch("[0-9](?:_?[0-9])*", text)`.
-fn number_token(chars: &[char]) -> bool {
-    chars.first().is_some_and(char::is_ascii_digit)
-        && chars.last().is_some_and(char::is_ascii_digit)
-        && chars.iter().all(|c| c.is_ascii_digit() || *c == '_')
-        && !chars.windows(2).any(|pair| pair == ['_', '_'])
 }
 
 /// py: `_project/project_sql_emission_rows.py:1304`
@@ -1885,9 +652,7 @@ pub fn mysql_remainder_cells(
         return replaced(ast, plan, items, columns);
     }
     let mut cells = PlanCells::new();
-    if !mysql_checked_query(ast, plan, false, false, false, false, false, false)
-        || plan.blocks[0].kind != Stage::Projection
-    {
+    if !mysql_checked_query(ast, plan) || plan.blocks[0].kind != Stage::Projection {
         return cells;
     }
     for item in items {
@@ -2628,10 +1393,11 @@ fn computed_round(operation: &SQLOperation) -> bool {
         && matches!(operation.operands[..], [RowValue::SQLOperation(_)])
 }
 
-/// Whether a MySQL Float `round` may repeat these operands: they read no parameter, whose `?` is
-/// one read, and no other relation, and no computed `round` of theirs holds another, which would
+/// Whether a MySQL Float `round`, a Decimal `round` that names its mode or the guard of a Decimal's
+/// zero divisor may repeat these operands: they read no parameter, whose `?` is one read, and no
+/// other relation, and no computed `round` and no such Decimal of theirs holds another, which would
 /// multiply the SQL at each level.
-fn mysql_round_operands(values: &[RowValue], rounds: usize) -> bool {
+fn mysql_round_operands(ast: &Ast, values: &[RowValue], rounds: usize) -> bool {
     use pietto_plan::_project::project_sql_emission_parameters::{ValueNode, value_nodes};
     values.iter().all(|value| match value {
         RowValue::SQLStageReference(_) | RowValue::SQLCapturedReference(_) => true,
@@ -2643,8 +1409,14 @@ fn mysql_round_operands(values: &[RowValue], rounds: usize) -> bool {
                 )
             }),
         RowValue::SQLOperation(operation) => {
-            let rounds = rounds + usize::from(computed_round(operation));
-            rounds < 2 && mysql_round_operands(&operation.operands, rounds)
+            let repeats = computed_round(operation)
+                || decimal_zero_divisor(ast, "mysql", operation)
+                || remainder_mode(ast, "mysql", operation);
+            let rounds = rounds + usize::from(repeats);
+            // A `round` that takes a quotient is one recipe over the quotient's operands.
+            let values = decimal_rounding(ast, "mysql", operation)
+                .map_or_else(|| operation.operands.clone(), |rounded| rounded.values());
+            rounds < 2 && mysql_round_operands(ast, &values, rounds)
         }
         _ => false,
     })
@@ -2871,6 +1643,9 @@ pub const _MYSQL_CELL_RECORDS: &[&str] = &[
     "site",
     "source",
     "source_unique",
+    "reliance",
+    "access",
+    "time_zone",
     "target",
     "use",
 ];
@@ -2893,15 +1668,13 @@ pub const _MYSQL_CHECKED_OPERATORS: &[&[&str]] = &[
     &["scalar_call", "abs"],
 ];
 
-use crate::_project::project_sql_emission_sum_forms::{self as sum_forms, Lv};
-use pietto_project_base::_project::project_compiled_schema::{
-    Address, Record, Scalar, ScalarValue, SchemaError, Value,
-};
+use pietto_project_base::_project::project_compiled_schema::{Address, Record, SchemaError, Value};
 use pietto_project_core::_project::project_completed_semantics::{_Compiled, _CompiledRecords};
+use pietto_project_core::_project::query_parameters::declared_decimal;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-/// The three cell sets of [`mysql_compiled_cells`]: checked, sums, remainders.
-pub type CompiledCells = (BTreeSet<Address>, BTreeSet<Address>, BTreeSet<Address>);
+/// The two cell sets of [`mysql_compiled_cells`]: checked, remainders.
+pub type CompiledCells = (BTreeSet<Address>, BTreeSet<Address>);
 
 /// `records[value]`: a `KeyError` unless `value` is the address of a record.
 pub(crate) fn rec<'a>(records: &'a _CompiledRecords, value: &Value) -> _Compiled<&'a Record> {
@@ -2910,11 +1683,6 @@ pub(crate) fn rec<'a>(records: &'a _CompiledRecords, value: &Value) -> _Compiled
         .and_then(|address| records.get(address))
         .map(|record| &**record)
         .ok_or(SchemaError::Python("KeyError"))
-}
-
-/// `getattr(value, "kind", None) == kind`.
-fn kind_is_of(value: &Value, kind: &str) -> bool {
-    value.address().is_some_and(|address| address.kind == kind)
 }
 
 /// `value.kind == kind` (an `AttributeError` unless `value` is an address).
@@ -2970,11 +1738,6 @@ fn among(value: &Value, addresses: &HashSet<&Address>) -> bool {
 /// `value == address`.
 fn names(value: &Value, address: &Address) -> bool {
     value.address() == Some(address)
-}
-
-/// `type(n := getattr(value, "value", None)) is int and n >= 0` of a literal's value.
-fn unsigned_int(value: &Value) -> bool {
-    matches!(value, Value::Scalar(Scalar { value: ScalarValue::Int(n), .. }) if *n >= 0)
 }
 
 /// `json.loads(record.get("physical"))["storage"]` and `record.get("logical")[0]` of a field
@@ -3034,535 +1797,16 @@ fn address_set<'a>(values: impl IntoIterator<Item = &'a Value>) -> BTreeSet<Addr
 /// The state that `mysql_compiled_cells`'s nested functions close over.
 struct CellWalk<'a> {
     records: &'a _CompiledRecords,
-    terminal: &'a Record,
-    satisfying: Option<&'a Record>,
-    result: Option<&'a Record>,
-    r#where: Option<&'a Address>,
-    lets: Vec<&'a Address>,
-    upper: Vec<&'a Record>,
-    inner: Option<&'a Record>,
-    clauses: Vec<&'a Record>,
-    units: usize,
     marked: HashSet<&'a Address>,
-    slotted: HashSet<&'a Value>,
-    held: HashMap<&'a Address, Vec<&'a Address>>,
 }
-
-type Read<'a> = fn(&CellWalk<'a>, &Value) -> _Compiled<bool>;
 
 impl<'a> CellWalk<'a> {
     fn at(&self, value: &Value) -> _Compiled<&'a Record> {
         rec(self.records, value)
     }
 
-    fn at_address(&self, address: &Address) -> _Compiled<&'a Record> {
-        self.records
-            .get(address)
-            .map(|record| &**record)
-            .ok_or(SchemaError::Python("KeyError"))
-    }
-
-    fn function(&self, value: &Value) -> _Compiled<&'a Value> {
-        self.at(value)?.get("function")
-    }
-
     fn field(&self, address: &Value) -> _Compiled<bool> {
         Ok(kind_eq(address, "read")? && among(self.at(address)?.get("port")?, &self.marked))
-    }
-
-    /// MC G4, item 5: a field read, or a read of an aggregating upstream's projected key or
-    /// value, directly or through the query's `let` rows.
-    fn carried(&self, address: &Value) -> _Compiled<bool> {
-        if self.field(address)? {
-            return Ok(true);
-        }
-        let Some(inner) = self.inner else {
-            return Ok(false);
-        };
-        if !kind_eq(address, "read")? {
-            return Ok(false);
-        }
-        let mut port = self.at(self.at(address)?.get("port")?)?;
-        for _ in 0..=self.lets.len() {
-            let source = port.get("source")?;
-            let owner = port.get("owner")?;
-            if !owner.address().is_some_and(|a| self.lets.contains(&a))
-                || !kind_is_of(source, "read")
-            {
-                break;
-            }
-            port = self.at(self.at(source)?.get("port")?)?;
-        }
-        let source = port.get("source")?;
-        Ok(names(port.get("owner")?, &self.upper[0].address)
-            && kind_is_of(source, "read")
-            && names(
-                self.at(self.at(source)?.get("port")?)?.get("owner")?,
-                &inner.address,
-            ))
-    }
-
-    /// The physical storage kind of the source field that a read of a marked port reads
-    /// through the chain's carries, or an upstream value's carrier (MC G4, item 5).
-    fn storage_kind(&self, address: &Value) -> _Compiled<Option<String>> {
-        let mut port = self.at(address)?.get("port")?;
-        let mut reached = false;
-        for _ in 0..=self.units {
-            if kind_eq(self.at(port)?.get("owner")?, "source")? {
-                reached = true;
-                break;
-            }
-            let mut source = self.at(port)?.get("source")?;
-            // MC G6: a JOIN's port carries its input's through its value.
-            if kind_is_of(source, "join_value") {
-                source = self.at(source)?.get("input")?;
-            }
-            if kind_is_of(source, "aggregate_value") {
-                let value = self.at(source)?;
-                let (function, arguments) = (value.get("function")?, value.get("arguments")?);
-                if matches!(text_of(function), Some("min" | "max")) {
-                    let kind = if items(arguments)?.len() == 1 && self.field(item(arguments, 0)?)? {
-                        self.storage_kind(item(arguments, 0)?)?
-                    } else {
-                        None
-                    };
-                    return Ok(match kind.as_deref() {
-                        Some("my_smallint" | "my_int") => Some("my_signed_int".to_owned()),
-                        _ => kind,
-                    });
-                }
-                return Ok(text_of(function).and_then(|function| {
-                    _MYSQL_UPSTREAM_CARRIERS
-                        .iter()
-                        .find(|(name, _)| *name == function)
-                        .map(|(_, carrier)| (*carrier).to_owned())
-                }));
-            }
-            if !kind_is_of(source, "read") {
-                return Ok(None);
-            }
-            port = self.at(source)?.get("port")?;
-        }
-        if !reached {
-            return Ok(None);
-        }
-        // shortcut: a storage kind that is not a str is None here; Python keeps it, and it
-        // equals no kind either way (a list or dict kind would raise there).
-        Ok((|| {
-            let source = rec(self.records, self.at(port).ok()?.get("source").ok()?).ok()?;
-            let Value::Str(physical) = source.get("physical").ok()? else {
-                return None;
-            };
-            let loaded = json_value(physical)?;
-            match object_get(object_get(&loaded, "storage")?, "kind")? {
-                pyvalue::json::Value::Str(kind) => {
-                    kind.as_str().map(|kind| text_carrier(kind).to_owned())
-                }
-                _ => None,
-            }
-        })())
-    }
-
-    /// Follow a read's carries to the upstream aggregate it reads: its function.
-    fn upstream_function(&self, address: &Value) -> _Compiled<Option<&'a Value>> {
-        let mut port = if kind_eq(address, "read")? {
-            Some(self.at(address)?.get("port")?)
-        } else {
-            None
-        };
-        for _ in 0..=self.units {
-            let Some(at) = port.filter(|value| !value.is_none()) else {
-                break;
-            };
-            let source = self.at(at)?.get("source")?;
-            if kind_is_of(source, "aggregate_value") {
-                let function = self.function(source)?;
-                return Ok((!function.is_none()).then_some(function));
-            }
-            if !kind_is_of(source, "read") {
-                break;
-            }
-            port = Some(self.at(source)?.get("port")?);
-        }
-        Ok(None)
-    }
-
-    fn smallint(&self, address: &Value) -> _Compiled<bool> {
-        Ok(self.field(address)? && self.storage_kind(address)?.as_deref() == Some("my_smallint"))
-    }
-
-    fn nullable_bigint(&self, address: &Value) -> _Compiled<bool> {
-        Ok(self.field(address)?
-            && self.storage_kind(address)?.as_deref() == Some("my_bigint")
-            && self
-                .at(self.at(address)?.get("port")?)?
-                .get("logical")?
-                .is_pair("Int", "nullable"))
-    }
-
-    /// S02's own law: one key at most, a non-null Int read, and sums, counts and mins only.
-    fn own_law(&self, aggregate: &Record, read: Read<'a>) -> _Compiled<bool> {
-        let (keys, values) = (aggregate.get("keys")?, aggregate.get("values")?);
-        Ok(items(keys)?.len() <= 1
-            && try_all(items(keys)?, |key| {
-                Ok(read(self, key)?
-                    && self
-                        .at(self.at(key)?.get("port")?)?
-                        .get("logical")?
-                        .is_pair("Int", "non_null"))
-            })?
-            && try_all(items(values)?, |value| {
-                Ok(text_of(self.function(value)?)
-                    .is_some_and(|f| MYSQL_SUM_STAGE_FUNCTIONS.contains(&f)))
-            })?)
-    }
-
-    /// S02's own law or MC G2's (G2's alone when `g2_only`, MC G6 over JOINs).
-    fn law(&self, aggregate: &Record, read: Read<'a>, g2_only: bool) -> _Compiled<bool> {
-        if !g2_only && self.own_law(aggregate, read)? {
-            return Ok(true);
-        }
-        let (keys, values) = (aggregate.get("keys")?, aggregate.get("values")?);
-        Ok(try_all(items(keys)?, |key| {
-            Ok(read(self, key)?
-                && self
-                    .storage_kind(key)?
-                    .is_some_and(|kind| MYSQL_SUM_KEY_KINDS.contains(&kind.as_str())))
-        })? && try_all(items(values)?, |value| {
-            let function = text_of(self.function(value)?);
-            if function.is_some_and(|f| MYSQL_SUM_STAGE_FUNCTIONS.contains(&f)) {
-                return Ok(true);
-            }
-            let arguments = self.at(value)?.get("arguments")?;
-            Ok(items(arguments)?.len() == 1
-                && read(self, item(arguments, 0)?)?
-                && self.storage_kind(item(arguments, 0)?)?.is_some_and(|kind| {
-                    MYSQL_SUM_BESIDE
-                        .iter()
-                        .find(|(name, _)| Some(*name) == function)
-                        .is_some_and(|(_, kinds)| kinds.contains(&kind.as_str()))
-                }))
-        })?)
-    }
-
-    /// The sums of `aggregate` over one `read` each.
-    fn summed(&self, aggregate: &'a Record, read: Read<'a>) -> _Compiled<Vec<&'a Value>> {
-        let mut found = vec![];
-        for value in items(aggregate.get("values")?)? {
-            let arguments = self.at(value)?.get("arguments")?;
-            if text_is(self.function(value)?, "sum")
-                && items(arguments)?.len() == 1
-                && read(self, item(arguments, 0)?)?
-            {
-                found.push(value);
-            }
-        }
-        Ok(found)
-    }
-
-    /// MC G4, item 5, below the query's `aggregate` (see the Python docstring).
-    fn upstream_law(&self, aggregate: &Record) -> _Compiled<bool> {
-        if self.upper.is_empty() {
-            return Ok(true);
-        }
-        let lower: Vec<&Record> = self.upper[1..]
-            .iter()
-            .filter(|unit| unit.address.kind == "row")
-            .copied()
-            .collect();
-        if !try_any(items(aggregate.get("values")?)?, |value| {
-            Ok(text_is(self.function(value)?, "sum"))
-        })? {
-            return Ok(false);
-        }
-        let Some(inner) = self.inner else {
-            return Ok(
-                !try_any(&lower, |unit| Ok(text_is(unit.get("stage")?, "let")))?
-                    && try_all(items(self.upper[0].get("values")?)?, |value| {
-                        self.field(value)
-                    })?,
-            );
-        };
-        let holds = self.law(inner, Self::field, false)?
-            && value_truthy(inner.get("keys")?)
-            && !self.summed(inner, Self::field)?.is_empty()
-            && _mysql_compiled_lets(self.records, &lower, inner)?
-            && try_all(items(self.upper[0].get("values")?)?, |value| {
-                Ok(kind_eq(value, "read")?
-                    && names(
-                        self.at(self.at(value)?.get("port")?)?.get("owner")?,
-                        &inner.address,
-                    ))
-            })?
-            && self.r#where.is_none()
-            && self.clauses.is_empty()
-            && try_all(items(aggregate.get("values")?)?, |value| {
-                let arguments = self.at(value)?.get("arguments")?;
-                if items(arguments)?.len() != 1 {
-                    return Ok(true);
-                }
-                let Some(origin) = self.upstream_function(item(arguments, 0)?)? else {
-                    return Ok(true);
-                };
-                let kind = self.storage_kind(item(arguments, 0)?)?;
-                let storage = kind.map_or_else(Dict::new, |kind| dict(&[("kind", &kind)]));
-                Ok(_mysql_upstream_read(
-                    text_of(self.function(value)?),
-                    text_of(origin),
-                    &storage,
-                ))
-            })?;
-        if !holds {
-            return Ok(false);
-        }
-        let mut reads: Vec<&Value> = vec![];
-        for value in items(aggregate.get("values")?)? {
-            reads.extend(items(self.at(value)?.get("arguments")?)?);
-        }
-        for unit in &self.lets {
-            let outputs = items(self.at_address(unit)?.get("outputs")?)?;
-            let last = outputs.last().ok_or(SchemaError::Python("IndexError"))?;
-            reads.push(self.at(last)?.get("source")?);
-        }
-        let mut ports: HashSet<Option<&Value>> = HashSet::new();
-        for read in reads {
-            let mut port = if kind_eq(read, "read")? {
-                Some(self.at(read)?.get("port")?).filter(|value| !value.is_none())
-            } else {
-                None
-            };
-            // Down the query's `let` rows' carries to the upstream's port.
-            while let Some(at) = port {
-                if !self
-                    .at(at)?
-                    .get("owner")?
-                    .address()
-                    .is_some_and(|owner| self.lets.contains(&owner))
-                {
-                    break;
-                }
-                let source = self.at(at)?.get("source")?;
-                port = if kind_eq(source, "read")? {
-                    Some(self.at(source)?.get("port")?).filter(|value| !value.is_none())
-                } else {
-                    None
-                };
-            }
-            ports.insert(port);
-        }
-        let (outputs, values) = (
-            items(self.upper[0].get("outputs")?)?,
-            items(self.upper[0].get("values")?)?,
-        );
-        if outputs.len() != values.len() {
-            return Ok(false);
-        }
-        let mut reached: HashSet<&Value> = HashSet::new();
-        for (port, value) in outputs.iter().zip(values) {
-            let source = self.at(self.at(value)?.get("port")?)?.get("source")?;
-            if kind_is_of(source, "aggregate_value") && text_is(self.function(source)?, "sum") {
-                if !ports.contains(&Some(port)) {
-                    return Ok(false);
-                }
-                reached.insert(source);
-            }
-        }
-        try_all(items(inner.get("values")?)?, |value| {
-            Ok(!text_is(self.function(value)?, "sum") || reached.contains(value))
-        })
-    }
-
-    /// `value(address, kinds)` of clauses_law: what a read carries at the aggregate.
-    fn clause_value(
-        &self,
-        aggregate: &'a Record,
-        address: &'a Value,
-        kinds: &[&str],
-    ) -> _Compiled<Option<&'a Value>> {
-        let mut address = address;
-        let mut reached = false;
-        for _ in 0..4 {
-            if !kind_is_of(address, "read") {
-                return Ok(None);
-            }
-            let port = self.at(self.at(address)?.get("port")?)?;
-            address = port.get("source")?;
-            if names(port.get("owner")?, &aggregate.address) {
-                reached = true;
-                break;
-            }
-        }
-        if !reached {
-            return Ok(None);
-        }
-        if items(aggregate.get("keys")?)?.contains(address) {
-            return Ok(self
-                .storage_kind(address)?
-                .is_some_and(|kind| kinds.contains(&kind.as_str()))
-                .then_some(address));
-        }
-        if items(aggregate.get("values")?)?.contains(address) {
-            return Ok((!text_is(self.function(address)?, "avg")).then_some(address));
-        }
-        Ok(None)
-    }
-
-    /// MC G3, from the records (see the Python docstring).
-    fn clauses_law(&self, aggregate: &'a Record) -> _Compiled<bool> {
-        if self.clauses.is_empty() {
-            return Ok(true);
-        }
-        let outputs = items(aggregate.get("outputs")?)?;
-        let mut read: Vec<Option<&Value>> = vec![];
-        let mut pending: Vec<&Value> = vec![];
-        if let Some(satisfying) = self.satisfying {
-            let values = items(satisfying.get("values")?)?;
-            if values.len() != outputs.len()
-                || !try_all(values.iter().zip(outputs), |(item, port)| {
-                    Ok(kind_eq(item, "read")? && self.at(item)?.get("port")? == port)
-                })?
-            {
-                return Ok(false);
-            }
-            pending.push(satisfying.get("predicate")?);
-        }
-        while let Some(address) = pending.pop() {
-            if !kind_is_of(address, "operation") {
-                return Ok(false);
-            }
-            let operation = self.at(address)?;
-            let pair = operation.get("operands")?;
-            let operator = operation.get("operator")?;
-            if operator.is_pair("binary", "and") {
-                pending.extend(items(pair)?);
-                continue;
-            }
-            if !(_MYSQL_TYPED_OPERATORS(operator)
-                && items(pair)?.len() == 2
-                && _mysql_compiled_bound(self.records, item(pair, 1)?)?)
-            {
-                return Ok(false);
-            }
-            read.push(self.clause_value(aggregate, item(pair, 0)?, MYSQL_SUM_HAVING_KEY_KINDS)?);
-        }
-        let ordering: &[Value] = match self.result {
-            None => &[],
-            Some(result) => items(result.get("ordering")?)?,
-        };
-        let mut keys: Vec<Option<&Value>> = vec![];
-        for entry in ordering {
-            if super::project_sql_emission_results::compiled_order_key(entry)?.is_some() {
-                return Ok(false);
-            }
-            let [item, _] = items(entry)? else {
-                return Err(SchemaError::Python("ValueError"));
-            };
-            keys.push(self.clause_value(aggregate, item, MYSQL_SUM_KEY_KINDS)?);
-        }
-        // A header parameter's LIMIT, which may be 0, has no value.
-        let (limit, limited) = match self.result {
-            None => (&Value::None, false),
-            Some(result) => (
-                result.get("limit")?,
-                !result.get("limit_literal")?.is_none(),
-            ),
-        };
-        let values = items(aggregate.get("values")?)?;
-        if !value_truthy(aggregate.get("keys")?) || read.contains(&None) {
-            return Ok(false);
-        }
-        let read: Vec<&Value> = read.into_iter().flatten().collect();
-        if read.len() > 1
-            && !try_all(read.iter().filter(|item| values.contains(item)), |item| {
-                Ok(!text_is(self.function(item)?, "sum"))
-            })?
-        {
-            return Ok(false);
-        }
-        // MC G5: beside a bind-safe slot, HAVING's one line reads a sum.
-        if !self.slotted.is_empty()
-            && !read.is_empty()
-            && !try_any(&read, |item| {
-                Ok(values.contains(item) && text_is(self.function(item)?, "sum"))
-            })?
-        {
-            return Ok(false);
-        }
-        if keys.contains(&None) {
-            return Ok(false);
-        }
-        let projection: &[Value] = match self.result {
-            None => &[],
-            Some(result) => items(result.get("projection")?)?,
-        };
-        if !try_all(projection, |item| {
-            Ok(kind_eq(item, "read")?
-                && names(
-                    self.at(self.at(item)?.get("port")?)?.get("owner")?,
-                    &self.terminal.address,
-                ))
-        })? {
-            return Ok(false);
-        }
-        if !(!limited
-            || matches!(limit, Value::None | Value::Int(1..))
-                && keys
-                    .first()
-                    .is_some_and(|key| key.is_some_and(|key| values.contains(key))))
-        {
-            return Ok(false);
-        }
-        Ok(!(self
-            .result
-            .is_some_and(|result| matches!(result.get("distinct"), Ok(Value::Bool(true))))
-            && try_any(values, |item| Ok(text_is(self.function(item)?, "avg")))?))
-    }
-
-    /// `tree(row)` of placeholders_law: `row` and the operations under its predicate.
-    fn tree(&self, row: Option<&'a Record>) -> _Compiled<HashSet<&'a Address>> {
-        let mut found = HashSet::new();
-        let Some(row) = row else {
-            return Ok(found);
-        };
-        found.insert(&row.address);
-        let mut pending = vec![row.get("predicate")?];
-        while let Some(node) = pending.pop() {
-            let Some(address) = node.address().filter(|a| a.kind == "operation") else {
-                continue;
-            };
-            if found.contains(address) {
-                continue;
-            }
-            found.insert(address);
-            pending.extend(items(self.at(node)?.get("operands")?)?);
-        }
-        Ok(found)
-    }
-
-    /// MC G5 (see the Python docstring).
-    fn placeholders_law(&self) -> _Compiled<bool> {
-        if self.slotted.is_empty() {
-            return Ok(true);
-        }
-        let selected = match self.r#where {
-            Some(address) => Some(self.at_address(address)?),
-            None => None,
-        };
-        let mut plain = None;
-        if self.inner.is_none() {
-            for unit in &self.upper {
-                if unit.address.kind == "row" && text_is(unit.get("stage")?, "where") {
-                    plain = Some(*unit);
-                    break;
-                }
-            }
-        }
-        let mut bound = self.tree(selected)?;
-        bound.extend(self.tree(plain)?);
-        Ok(self.slotted.iter().all(|slot| {
-            (slot.address().and_then(|a| self.held.get(a)))
-                .is_some_and(|held| !held.is_empty() && held.iter().all(|a| bound.contains(a)))
-        }))
     }
 
     /// The tag and physical storage of the field a read of a marked port reads.
@@ -3591,8 +1835,8 @@ impl<'a> CellWalk<'a> {
 }
 
 /// py: `_project/project_sql_emission_rows.py:2138`
-/// Compiled replay's S01 operations, S02 aggregate values and S15 `%`
-/// in their cells, from the records alone (see the Python docstring). A malformed
+/// Compiled replay's S01 operations and S15 `%` in their cells, from the records alone (see
+/// the Python docstring). A malformed
 /// record graph raises as Python does (`Err`).
 pub fn mysql_compiled_cells(
     records: &_CompiledRecords,
@@ -3600,126 +1844,36 @@ pub fn mysql_compiled_cells(
 ) -> _Compiled<CompiledCells> {
     let empty = || -> _Compiled<CompiledCells> { Ok(CompiledCells::default()) };
     let owner = entry.get("declaration")?;
-    let mut terminal = rec(records, entry.get("terminal")?)?;
-    // MC G3: ORDER BY, LIMIT and DISTINCT are one result record over the projection row,
-    // HAVING a row between it and its aggregate.
-    let (mut result, mut satisfying) = (None, None);
-    if terminal.address.kind == "result" {
-        result = Some(terminal);
-        terminal = rec(records, terminal.get("input")?)?;
-    }
-    if terminal.address.kind != "row" || !text_is(terminal.get("stage")?, "projection") {
-        return empty();
-    }
-    let mut chain = vec![terminal];
-    let mut current = rec(records, terminal.get("input")?)?;
+    let terminal = rec(records, entry.get("terminal")?)?;
     let row_of = |record: &Record, stage: &str| -> _Compiled<bool> {
         Ok(record.address.kind == "row" && text_is(record.get("stage")?, stage))
     };
-    if row_of(current, "satisfying")? {
-        satisfying = Some(current);
-        current = rec(records, current.get("input")?)?;
+    if !row_of(terminal, "projection")? {
+        return empty();
     }
-    if current.address.kind == "aggregate" {
-        chain.push(current);
-        current = rec(records, current.get("input")?)?;
-    }
+    let mut units = vec![terminal];
+    let mut current = rec(records, terminal.get("input")?)?;
+    // A row that carries a field: the WHERE row.
     let mut r#where = None;
     if row_of(current, "where")? {
-        chain.push(current);
+        units.push(current);
         r#where = Some(&current.address);
         current = rec(records, current.get("input")?)?;
     }
-    let aggregated = chain
-        .get(1)
-        .is_some_and(|unit| unit.address.kind == "aggregate");
-    let mut lets: Vec<&Address> = vec![];
-    while aggregated && row_of(current, "let")? {
-        chain.push(current);
-        lets.push(&current.address);
-        current = rec(records, current.get("input")?)?;
-    }
-    // MC G4, item 5: below the query's aggregate, the projection row of one upstream
-    // declaration may stand over its own aggregate, WHERE row and `let` rows, over the source.
-    let mut upper: Vec<&Record> = vec![];
-    if aggregated && row_of(current, "projection")? && current.get("owner")? != owner {
-        upper.push(current);
-        current = rec(records, current.get("input")?)?;
-        if current.address.kind == "aggregate" {
-            upper.push(current);
-            current = rec(records, current.get("input")?)?;
-        }
-        if row_of(current, "where")? {
-            upper.push(current);
-            current = rec(records, current.get("input")?)?;
-        }
-        while row_of(current, "let")? {
-            upper.push(current);
-            current = rec(records, current.get("input")?)?;
-        }
-    }
-    // MC G6: or, in place of an upstream, a chain of the declaration's JOINs.
-    let mut joins: Vec<&Record> = vec![];
-    while upper.is_empty() && aggregated && current.address.kind == "join" {
-        let uses = current.get("inputs")?;
-        if !value_truthy(uses) || joins.contains(&current) {
-            return empty();
-        }
-        joins.push(current);
-        current = rec(records, rec(records, item(uses, 0)?)?.get("producer")?)?;
-    }
-    let clauses: Vec<&Record> = [satisfying, result].into_iter().flatten().collect();
-    if current.address.kind != "source"
-        || try_any(chain.iter().chain(&clauses).chain(&joins), |unit| {
-            Ok(unit.get("owner")? != owner)
-        })?
-        || try_any(&upper, |unit| Ok(unit.get("owner")? != upper[0].get("owner")?))?
-        || !clauses.is_empty() && !aggregated
-        // MC G6: no G3 clause over JOIN rows.
-        || !joins.is_empty() && (!clauses.is_empty() || !_mysql_compiled_joins(records, &joins)?)
+    if current.address.kind != "source" || try_any(&units, |unit| Ok(unit.get("owner")? != owner))?
     {
         return empty();
     }
-    let units: HashSet<&Address> = chain
-        .iter()
-        .chain(&upper)
-        .chain(&clauses)
-        .chain(&joins)
-        .map(|unit| &unit.address)
-        .collect();
-    // MC G6: the JOINs whose ports carry their inputs' fields.
-    let joined: HashSet<&Address> = joins.iter().map(|unit| &unit.address).collect();
-    // A row that carries a field: a WHERE or `let` row, or a plain upstream's projection.
-    let carriers: HashSet<&Address> = chain
-        .iter()
-        .chain(&upper)
-        .filter(|unit| unit.address.kind == "row" && unit.address != terminal.address)
-        .map(|unit| &unit.address)
-        .collect();
-    let inner = upper
-        .get(1)
-        .filter(|unit| unit.address.kind == "aggregate")
-        .copied();
     let mut marked: HashSet<&Address> = HashSet::new();
     let mut named: HashMap<&Address, Vec<&Address>> = HashMap::new();
-    let mut slotted: HashSet<&Value> = HashSet::new();
-    let mut held: HashMap<&Address, Vec<&Address>> = HashMap::new();
     for (address, record) in records {
         let (address, record) = (&**address, &**record);
         let kind = address.kind.as_str();
-        match kind {
-            "slot" => {
-                slotted.insert(record.get("literal")?);
-                continue;
-            }
-            // A header parameter stands wherever a literal of its type does (Q38).
-            "native_use" | "parameter" | "parameter_read" => continue,
-            _ => {}
+        if matches!(kind, "native_use" | "parameter" | "parameter_read") {
+            continue;
         }
         if !_MYSQL_CELL_RECORDS.contains(&kind)
-            && kind != "result"
-            && !(!joined.is_empty() && matches!(kind, "join" | "join_value"))
-            || matches!(kind, "row" | "aggregate" | "result" | "join") && !units.contains(address)
+            || matches!(kind, "row" | "aggregate") && !units.iter().any(|u| u.address == *address)
         {
             return empty();
         }
@@ -3731,9 +1885,6 @@ pub fn mysql_compiled_cells(
                     Value::Address(item) if item.kind == "operation" => {
                         named.entry(item).or_default().push(address);
                     }
-                    Value::Address(item) if item.kind == "literal" => {
-                        held.entry(item).or_default().push(address);
-                    }
                     _ => {}
                 }
             }
@@ -3741,38 +1892,16 @@ pub fn mysql_compiled_cells(
         if kind == "port" {
             let (port_owner, port_source) = (record.get("owner")?, record.get("source")?);
             if kind_eq(port_owner, "source")?
-                || among(port_owner, &carriers)
+                || r#where.is_some_and(|carrier| names(port_owner, carrier))
                     && !port_source.is_none()
                     && kind_eq(port_source, "read")?
                     && among(rec(records, port_source)?.get("port")?, &marked)
-                // MC G6: a JOIN's port carries its input's through its value.
-                || among(port_owner, &joined)
-                    && !port_source.is_none()
-                    && kind_eq(port_source, "join_value")?
-                    && among(
-                        rec(records, rec(records, port_source)?.get("input")?)?.get("port")?,
-                        &marked,
-                    )
             {
                 marked.insert(address);
             }
         }
     }
-    let walk = CellWalk {
-        records,
-        terminal,
-        satisfying,
-        result,
-        r#where,
-        lets,
-        upper,
-        inner,
-        clauses,
-        units: units.len(),
-        marked,
-        slotted,
-        held,
-    };
+    let walk = CellWalk { records, marked };
     let terminal_values = items(terminal.get("values")?)?;
     let alone = |value: &Value| {
         value
@@ -3780,107 +1909,11 @@ pub fn mysql_compiled_cells(
             .and_then(|address| named.get(address))
             .is_some_and(|users| users.len() == 1 && *users[0] == terminal.address)
     };
-    if aggregated {
-        let aggregate = chain[1];
-        let both = || [Some(aggregate), walk.inner].into_iter().flatten();
-        if !walk.lets.is_empty() && !_mysql_compiled_lets(records, &chain[2..], aggregate)?
-            || !walk.placeholders_law()?
-            // MC G6: no bind-safe slot over JOIN rows.
-            || !joins.is_empty() && !walk.slotted.is_empty()
-            // MC G7: beside a conditional sum, at either level, G2's cell alone.
-            || try_any(both(), |unit| {
-                try_any(items(unit.get("values")?)?, |value| {
-                    Ok(text_is(walk.function(value)?, "filtered_sum"))
-                })
-            })? && (!walk.clauses.is_empty()
-                || !walk.upper.is_empty()
-                || !joins.is_empty()
-                || !walk.slotted.is_empty())
-        {
-            return empty();
-        }
-        let below = walk.satisfying.unwrap_or(aggregate);
-        if !walk.law(aggregate, CellWalk::carried, !joins.is_empty())?
-            || !walk.upstream_law(aggregate)?
-            || !try_all(terminal_values, |value| {
-                Ok(kind_eq(value, "read")?
-                    && names(
-                        walk.at(walk.at(value)?.get("port")?)?.get("owner")?,
-                        &below.address,
-                    ))
-            })?
-            || !walk.clauses_law(aggregate)?
-        {
-            return empty();
-        }
-        // mysql_sum_smallint, from the records (see the Python comment).
-        let mut values: Vec<&Record> = vec![];
-        for unit in both() {
-            for value in items(unit.get("values")?)? {
-                values.push(walk.at(value)?);
-            }
-        }
-        if (try_any(both(), |unit| {
-            try_any(items(unit.get("keys")?)?, |key| walk.smallint(key))
-        })? || try_any(&values, |value| {
-            Ok(
-                matches!(text_of(value.get("function")?), Some("count" | "min"))
-                    && match one_argument(value)? {
-                        Some(argument) => walk.smallint(argument)?,
-                        None => false,
-                    },
-            )
-        })?) && (!walk.upper.is_empty()
-            || !joins.is_empty()
-            || !walk.lets.is_empty()
-            || !walk.clauses.is_empty()
-            || !walk.slotted.is_empty()
-            || !walk.own_law(aggregate, CellWalk::field)?
-            || !try_all(&values, |value| {
-                let function = value.get("function")?;
-                Ok(!matches!(text_of(function), Some("sum" | "filtered_sum"))
-                    || text_is(function, "sum")
-                        && match one_argument(value)? {
-                            Some(argument) => walk.nullable_bigint(argument)?,
-                            None => false,
-                        })
-            })?)
-        {
-            return empty();
-        }
-        let mut sums = address_set(walk.summed(aggregate, CellWalk::carried)?);
-        if let Some(inner) = walk.inner {
-            sums.extend(address_set(walk.summed(inner, CellWalk::field)?));
-        }
-        // MC G7: a conditional sum of a field under a G7 test.
-        let mut tested = HashMap::new();
-        let kind = |address: &Value| -> _Compiled<Option<String>> {
-            if walk.field(address)? {
-                walk.storage_kind(address)
-            } else {
-                Ok(None)
-            }
-        };
-        for value in items(aggregate.get("values")?)? {
-            let arguments = walk.at(value)?.get("arguments")?;
-            if text_is(walk.function(value)?, "filtered_sum")
-                && items(arguments)?.len() == 2
-                && walk.field(item(arguments, 0)?)?
-                && _mysql_compiled_test(records, item(arguments, 1)?, &kind, &mut tested)?
-            {
-                sums.extend(address_set([value]));
-            }
-        }
-        return Ok((BTreeSet::new(), sums, BTreeSet::new()));
-    }
-    let selected: &[Value] = if walk.r#where.is_none() {
+    let selected: &[Value] = if r#where.is_none() {
         terminal_values
     } else {
         &[]
     };
-    if !walk.slotted.is_empty() {
-        return empty();
-    }
     let mut remainders: Vec<&Value> = vec![];
     for value in selected {
         let operation = if kind_eq(value, "operation")? {
@@ -3937,244 +1970,7 @@ pub fn mysql_compiled_cells(
             checked.push(value);
         }
     }
-    Ok((
-        address_set(checked),
-        BTreeSet::new(),
-        address_set(remainders),
-    ))
-}
-
-/// py: `_project/project_sql_emission_rows.py:3006`
-/// MC G6, from the records: `joins`, from the last down, each `inner`, `left` or `right` with
-/// no relationship equality, its inputs ordinals 0 and 1 (the joined one a source), and its
-/// predicate a conjunction of one linking Int `==` at least and, unless `right`, `>`/`>=`
-/// tests of a non-null Int port of the joined input with a non-negative Int literal.
-pub fn _mysql_compiled_joins(records: &_CompiledRecords, joins: &[&Record]) -> _Compiled<bool> {
-    for join in joins {
-        let inputs = join.get("inputs")?;
-        let mut uses = vec![];
-        for r#use in items(inputs)? {
-            uses.push(rec(records, r#use)?);
-        }
-        let kind = join.get("kind")?;
-        if !text_of(kind).is_some_and(|kind| MYSQL_JOIN_KINDS.contains(&kind))
-            || value_truthy(join.get("equalities")?)
-            || join.get("predicate")?.is_none()
-            || uses.len() != 2
-            || *uses[0].get("ordinal")? != Value::Int(0)
-            || *uses[1].get("ordinal")? != Value::Int(1)
-            || !kind_eq(uses[1].get("producer")?, "source")?
-        {
-            return Ok(false);
-        }
-        let read = |address| _mysql_compiled_join_read(records, inputs, address);
-        let mut linked = false;
-        let mut pending = vec![join.get("predicate")?];
-        while let Some(address) = pending.pop() {
-            if !kind_eq(address, "operation")? {
-                return Ok(false);
-            }
-            let operation = rec(records, address)?;
-            let (operator, operands) = (operation.get("operator")?, operation.get("operands")?);
-            if operator.is_pair("binary", "and") && items(operands)?.len() == 2 {
-                pending.extend(items(operands)?);
-                continue;
-            }
-            if !text_is(item(operator, 0)?, "comparison") || items(operands)?.len() != 2 {
-                return Ok(false);
-            }
-            let (left, right) = (read(item(operands, 0)?)?, read(item(operands, 1)?)?);
-            let comparison = item(operator, 1)?;
-            if text_is(comparison, "==")
-                && let (Some(left), Some(right)) = (left, right)
-                && left.0 != right.0
-            {
-                linked = true;
-                continue;
-            }
-            let holds = matches!(text_of(comparison), Some(">" | ">="))
-                && !text_is(kind, "right")
-                && left.is_some_and(|(side, nullable)| side == 1 && text_is(nullable, "non_null"))
-                && _mysql_compiled_bound(records, item(operands, 1)?)?;
-            if !holds {
-                return Ok(false);
-            }
-        }
-        if !linked {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-/// An unsigned Int literal, or a read of an Int header parameter.
-fn _mysql_compiled_bound(records: &_CompiledRecords, address: &Value) -> _Compiled<bool> {
-    let record = match address.kind()? {
-        "literal" => rec(records, address)?,
-        "parameter_read" => {
-            let parameter = rec(records, rec(records, address)?.get("parameter")?)?;
-            return Ok(text_is(parameter.get("tag")?, "Int"));
-        }
-        _ => return Ok(false),
-    };
-    Ok(text_is(record.get("tag")?, "Int") && unsigned_int(record.get("value")?))
-}
-
-/// `read(address)` of _mysql_compiled_joins: (side, nullability) of a read of an Int port of
-/// one input, side 1 the joined input; or None.
-fn _mysql_compiled_join_read<'a>(
-    records: &'a _CompiledRecords,
-    inputs: &Value,
-    address: &Value,
-) -> _Compiled<Option<(usize, &'a Value)>> {
-    if !kind_eq(address, "read")? {
-        return Ok(None);
-    }
-    let record = rec(records, address)?;
-    let (r#use, port) = (record.get("use")?, record.get("port")?);
-    let logical = rec(records, port)?.get("logical")?;
-    let inputs = items(inputs)?;
-    if !inputs.contains(r#use) || !items(rec(records, r#use)?.get("ports")?)?.contains(port) {
-        return Ok(None);
-    }
-    let side = inputs
-        .iter()
-        .position(|input| input == r#use)
-        .expect("a member");
-    if !text_is(item(logical, 0)?, "Int") {
-        return Ok(None);
-    }
-    Ok(Some((side, item(logical, 1)?)))
-}
-
-/// An aggregate value's one argument, when it has exactly one.
-fn one_argument(value: &Record) -> _Compiled<Option<&Value>> {
-    let arguments = items(value.get("arguments")?)?;
-    Ok((arguments.len() == 1).then(|| &arguments[0]))
-}
-
-/// py: `_project/project_sql_emission_rows.py:3078`
-/// MC G7, from the records: a conditional sum's test as mysql_sum_test reads it, `kind` the
-/// physical storage kind of the field that a read of a marked port reads. `tested` remembers
-/// each operation's verdict, False while it is being read.
-pub fn _mysql_compiled_test(
-    records: &_CompiledRecords,
-    address: &Value,
-    kind: &dyn Fn(&Value) -> _Compiled<Option<String>>,
-    tested: &mut HashMap<Address, bool>,
-) -> _Compiled<bool> {
-    if !kind_eq(address, "operation")? {
-        return Ok(kind(address)?.as_deref() == Some("my_bool01"));
-    }
-    let key = address.address().expect("an operation address").clone();
-    if let Some(verdict) = tested.get(&key) {
-        return Ok(*verdict);
-    }
-    tested.insert(key.clone(), false);
-    let operation = rec(records, address)?;
-    let (operator, operands) = (operation.get("operator")?, operation.get("operands")?);
-    let verdict = if operator.is_pair("binary", "and") || operator.is_pair("binary", "or") {
-        items(operands)?.len() == 2
-            && try_all(items(operands)?, |item| {
-                _mysql_compiled_test(records, item, kind, tested)
-            })?
-    } else if operator.is_pair("not", "not") || operator.is_pair("null_test", "is_null") {
-        items(operands)?.len() == 1
-            && (operator.is_pair("not", "not") || kind_eq(item(operands, 0)?, "read")?)
-            && _mysql_compiled_test(records, item(operands, 0)?, kind, tested)?
-    } else if operator.is_pair("comparison", ">") && items(operands)?.len() == 2 {
-        let left = item(operands, 0)?;
-        let mut right = item(operands, 1)?;
-        if kind_eq(right, "operation")? {
-            let negated = rec(records, right)?;
-            if negated.get("operator")?.is_pair("unary", "-")
-                && items(negated.get("operands")?)?.len() == 1
-                && kind_eq(item(negated.get("operands")?, 0)?, "literal")?
-            {
-                right = item(negated.get("operands")?, 0)?;
-            }
-        }
-        matches!(kind(left)?.as_deref(), Some("my_bigint" | "my_int"))
-            && _mysql_compiled_bound(records, right)?
-    } else {
-        false
-    };
-    tested.insert(key, verdict);
-    Ok(verdict)
-}
-
-/// py: `_project/project_sql_emission_rows.py:3123`
-/// MC G1, from the records: below `aggregate` (`rows`, from it down), the last port of each
-/// `let` row is its value and every other port of a row carries its input's; every reference
-/// to a read of a derived port is a carry's source or a sum argument of `aggregate`, and each
-/// value is read at least once so.
-pub fn _mysql_compiled_lets(
-    records: &_CompiledRecords,
-    rows: &[&Record],
-    aggregate: &Record,
-) -> _Compiled<bool> {
-    let mut derived: HashMap<&Value, &Value> = HashMap::new();
-    let mut carries: HashSet<&Address> = HashSet::new();
-    let mut values: HashSet<&Value> = HashSet::new();
-    for unit in rows.iter().rev() {
-        let mut outputs = items(unit.get("outputs")?)?;
-        if text_is(unit.get("stage")?, "let")
-            && let Some((last, rest)) = outputs.split_last()
-        {
-            values.insert(last);
-            derived.insert(last, last);
-            outputs = rest;
-        }
-        for port in outputs {
-            let source = rec(records, port)?.get("source")?;
-            let origin = if kind_is_of(source, "read") {
-                derived.get(rec(records, source)?.get("port")?).copied()
-            } else {
-                None
-            };
-            if let Some(origin) = origin {
-                derived.insert(port, origin);
-                carries.extend(port.address());
-            }
-        }
-    }
-    let mut sums: HashSet<&Address> = HashSet::new();
-    for value in items(aggregate.get("values")?)? {
-        if text_is(rec(records, value)?.get("function")?, "sum") {
-            sums.extend(value.address());
-        }
-    }
-    let chain: HashSet<&Address> = rows.iter().map(|unit| &unit.address).collect();
-    let mut used: HashSet<&Value> = HashSet::new();
-    for (address, record) in records {
-        if matches!(address.kind.as_str(), "read" | "requirement") {
-            continue;
-        }
-        let mut pending: Vec<&Value> = if chain.contains(&**address) {
-            vec![record.get("predicate")?]
-        } else {
-            record.values.iter().collect()
-        };
-        while let Some(item) = pending.pop() {
-            match item {
-                Value::Tuple(inner) => pending.extend(inner),
-                Value::Address(read) if read.kind == "read" => {
-                    let port = rec(records, item)?.get("port")?;
-                    let Some(origin) = derived.get(port) else {
-                        continue;
-                    };
-                    if sums.contains(&**address) && items(record.get("arguments")?)?.contains(item)
-                    {
-                        used.insert(origin);
-                    } else if !(carries.contains(&**address) && record.get("source")? == item) {
-                        return Ok(false);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    Ok(used == values)
+    Ok((address_set(checked), address_set(remainders)))
 }
 
 /// py: `_project/project_sql_emission_rows.py:3184`
@@ -4920,10 +2716,7 @@ pub fn mysql_compiled_float_statement(
         }
     }
     for entry in order {
-        if super::project_sql_emission_results::compiled_order_key(entry)?.is_some() {
-            return empty();
-        }
-        let [key, _] = items(entry)? else {
+        let [key, _, _] = items(entry)? else {
             return Err(SchemaError::Python("ValueError"));
         };
         let Some(carry) = walk.value(key)?.filter(|carry| carried.contains(carry)) else {
@@ -5252,2373 +3045,6 @@ pub fn mysql_compiled_float_join_statement(
     Ok(address_set(cells))
 }
 
-/// py: `_project/project_sql_emission_rows.py:4298`
-pub const MYSQL_TYPED_COMPARISONS: &[&str] = &["==", "!=", "<", "<=", ">", ">="];
-
-/// py: `_project/project_sql_emission_rows.py:4299`
-/// `frozenset(("comparison", o) for o in MYSQL_TYPED_COMPARISONS)`, as its membership test of
-/// a record's operator.
-#[allow(non_snake_case)] // the Python set, as its membership test
-pub fn _MYSQL_TYPED_OPERATORS(operator: &Value) -> bool {
-    MYSQL_TYPED_COMPARISONS
-        .iter()
-        .any(|comparison| operator.is_pair("comparison", comparison))
-}
-
-/// py: `_project/project_sql_emission_rows.py:4607`
-/// `(_MYSQL_CELL_PLAN_TABLES - {"filters"}) | {...}`, as its membership test.
-#[allow(non_snake_case)] // the Python set, as its membership test
-pub fn _MYSQL_S03_PLAN_TABLES(name: &str) -> bool {
-    name != "filters" && _MYSQL_CELL_PLAN_TABLES.contains(&name)
-        || [
-            "aggregate_risks",
-            "join_inputs",
-            "join_ports",
-            "join_tails",
-            "joins",
-        ]
-        .contains(&name)
-}
-
-/// py: `_project/project_sql_emission_rows.py:4614`
-pub const _MYSQL_S03_CLAUSE_PLAN_TABLES: &[&str] = &[
-    "filters",
-    "order_expressions",
-    "order_items",
-    "order_uses",
-    "orders",
-    "result_boundaries",
-];
-
-/// py: `_project/project_sql_emission_rows.py:4624`
-pub const _MYSQL_S03_AUTHORED: &[&str] = &[
-    "span",
-    "name",
-    "from_clause",
-    "group_by_clause",
-    "select_items",
-    "join_clauses",
-    "naming_declarations",
-];
-
-/// The span of an expression node.
-fn expr_span(ast: &Ast, expression: Expr) -> &Span {
-    ast.node(expression.raw())
-        .span()
-        .expect("an expression has a span")
-}
-
-/// A relation definition's name (`SourceDef`, `QueryDef`, `TableDef`, `SetRelationDef`,
-/// `BlockRelationDef`), None for another definition.
-fn relation_definition_name(ast: &Ast, definition: NodeId) -> Option<&str> {
-    Some(match ast.node(definition) {
-        Node::SourceDef(d) => &d.name,
-        Node::QueryDef(d) => &d.name,
-        Node::TableDef(d) => &d.name,
-        Node::SetRelationDef(d) => &d.name,
-        Node::BlockRelationDef(d) => &d.name,
-        _ => return None,
-    })
-}
-
-/// The fields of an authored `QueryDef` or `TableDef` the S03 and G8 readers walk.
-struct S03Def<'a> {
-    name: &'a str,
-    from_clause: &'a FromClause,
-    join_clauses: &'a [Id<JoinClause>],
-    naming_declarations: &'a [Id<QueryLetDeclaration>],
-    group_by_clause: Option<Id<pietto_ast::ast_nodes::GroupByClause>>,
-    select_items: &'a [Id<pietto_ast::ast_nodes::SelectItem>],
-    where_clause: Option<Id<pietto_ast::ast_nodes::WhereClause>>,
-    order_by_clause: Option<Id<pietto_ast::ast_nodes::OrderByClause>>,
-    satisfying_clause: Option<Id<pietto_ast::ast_nodes::SatisfyingClause>>,
-}
-
-fn s03_def(ast: &Ast, definition: NodeId) -> Option<S03Def<'_>> {
-    macro_rules! def {
-        ($d:expr) => {{
-            let d = $d;
-            S03Def {
-                name: &d.name,
-                from_clause: ast.get(d.from_clause),
-                join_clauses: &d.join_clauses,
-                naming_declarations: &d.naming_declarations,
-                group_by_clause: d.group_by_clause,
-                select_items: &d.select_items,
-                where_clause: d.where_clause,
-                order_by_clause: d.order_by_clause,
-                satisfying_clause: d.satisfying_clause,
-            }
-        }};
-    }
-    match ast.node(definition) {
-        Node::QueryDef(d) => Some(def!(d)),
-        Node::TableDef(d) => Some(def!(d)),
-        _ => None,
-    }
-}
-
-/// The name and the contract source of each source that the statement reads. The contract can
-/// describe a source of the same name in a module that it does not read.
-fn read_sources<'a>(
-    ast: &Ast,
-    plan: &ProjectSQLPlan,
-    request: &'a PreparedEmission,
-) -> Vec<(String, &'a std::sync::Arc<BoundSource>)> {
-    use pyvalue::json::Value::Str;
-    (request.sources.iter())
-        .filter_map(|source| {
-            let selector = std::str::from_utf8(&source.selector).expect("UTF-8");
-            let selector = json_value(selector).expect("a contract selector is JSON");
-            let [Some(Str(module)), Some(Str(name))] =
-                ["module", "name"].map(|key| object_get(&selector, key))
-            else {
-                panic!("KeyError: 'name'");
-            };
-            let name = name.as_str().expect("a str");
-            (plan.sources.iter())
-                .any(|read| read.module.path == *module && ast.get(read.declaration).name == name)
-                .then(|| (name.to_owned(), source))
-        })
-        .collect()
-}
-
-/// py: `_project/project_sql_emission_rows.py:4638`
-/// S03: whether this MySQL statement, as written over its bound contract, is one of the paired
-/// sum forms or (MC s03n) one of the neighbours that `sum_forms.paired` opens (see the Python
-/// docstring). No statement is one while emission derives as main (AS_MAIN).
-pub fn mysql_s03_statement(ast: &Ast, request: &PreparedEmission) -> bool {
-    #[cfg(feature = "forge-hooks")]
-    if let Some(replaced) = crate::_project::forge_hooks::hook::<fn(&Ast, &PreparedEmission) -> bool>(
-        "rows.mysql_s03_statement",
-    ) {
-        return replaced(ast, request);
-    }
-    use crate::_project::project_sql_emission_aggregation::function_name;
-    use crate::_project::project_sql_emission_sum_forms::{self as forms, Lv};
-    use pietto_ast::ast_nodes::{AuthoredJoinKind, ModuleDeclarationKind};
-    use pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralPolicy;
-    let plan = request.plan().unwrap_or_else(|error| raise(error));
-    let plan = &*plan;
-    if AS_MAIN.get()
-        || request.family != "mysql"
-        || plan_tables(plan).iter().any(|(name, held)| {
-            *held && !_MYSQL_S03_PLAN_TABLES(name) && !_MYSQL_S03_CLAUSE_PLAN_TABLES.contains(name)
-        })
-    {
-        return false;
-    }
-    let owner = &plan.scope.selected_owner;
-    let module = &plan.scope.completed.semantic_result.modules[owner.module_position as usize];
-    let definitions = authored_definitions(ast, module);
-    let mut named: std::collections::HashMap<&str, Option<NodeId>> =
-        std::collections::HashMap::new();
-    for definition in &definitions {
-        if let Some(name) = relation_definition_name(ast, *definition) {
-            let value = if named.contains_key(name) {
-                None
-            } else {
-                Some(*definition)
-            };
-            named.insert(name, value);
-        }
-    }
-    let is_source = |name: &str| matches!(named.get(name), Some(Some(id)) if matches!(ast.node(*id), Node::SourceDef(_)));
-    let Some(selected) = s03_def(ast, definitions[owner.declaration_position as usize]) else {
-        return false;
-    };
-    // MC s03n: HAVING's and WHERE's filters and ORDER BY's tables are the selected
-    // definition's alone.
-    let ordered = selected.order_by_clause.is_some();
-    let tables = plan_tables(plan);
-    if plan.filters.len()
-        != usize::from(selected.satisfying_clause.is_some())
-            + usize::from(selected.where_clause.is_some())
-        || tables.iter().any(|(name, held)| {
-            *name != "filters" && _MYSQL_S03_CLAUSE_PLAN_TABLES.contains(name) && *held != ordered
-        })
-    {
-        return false;
-    }
-    // MC s03n: a source imported under its own name from the module that declares it, which
-    // the selected definition alone may read, and the module's one import.
-    let mut imported: Option<&str> = None;
-    let foreign: Vec<_> = plan
-        .sources
-        .iter()
-        .filter(|binding| !std::ptr::eq(&*binding.module, &**module))
-        .collect();
-    if let Some(first) = foreign.first() {
-        let parsed = module.parsed_input.as_ref().expect("AssertionError");
-        if !parsed.imported_relationships.is_empty() {
-            return false;
-        }
-        // PC3: each import's resolved module, never its authored target, is compared with
-        // the declaring module.
-        let Some(environment) = plan
-            .scope
-            .completed
-            .semantic_result
-            .module_bindings
-            .as_ref()
-            .and_then(|bindings| bindings.find_module_path(&module.path).into_iter().next())
-        else {
-            return false;
-        };
-        let imports: Vec<(&str, ModuleDeclarationKind, &str, bool)> = environment
-            .requests
-            .iter()
-            .map(|request| {
-                let item = ast.get(request.source_item);
-                (
-                    request.target_module_path.as_str(),
-                    item.declaration_kind,
-                    item.exported_name.as_str(),
-                    item.local_name
-                        .as_ref()
-                        .is_none_or(|local| *local == item.exported_name),
-                )
-            })
-            .collect();
-        let name = ast.get(first.declaration).name.as_str();
-        // A source spells its import target, so a path that is not UTF-8 matches none.
-        if plan.sources.len() != 1
-            || first
-                .module
-                .path
-                .as_str()
-                .is_none_or(|path| imports != [(path, ModuleDeclarationKind::Source, name, true)])
-        {
-            return false;
-        }
-        imported = Some(name);
-    }
-    let mut carriers: std::collections::HashMap<
-        String,
-        std::collections::HashMap<String, Option<String>>,
-    > = std::collections::HashMap::new();
-    let mut layouts: std::collections::HashMap<String, Lv> = std::collections::HashMap::new();
-    let mut tokens: std::collections::HashMap<String, Lv> = std::collections::HashMap::new();
-    let text = |bytes: &[u8]| std::str::from_utf8(bytes).expect("UTF-8").to_owned();
-    let lv = |value: Option<String>| value.map_or(Lv::None, Lv::Str);
-    for (name, source) in read_sources(ast, plan, request) {
-        let value = if carriers.contains_key(&name) {
-            std::collections::HashMap::new()
-        } else {
-            source
-                .fields
-                .iter()
-                .map(|field| {
-                    (
-                        field.name.clone(),
-                        forms::carrier(Some(&text(&field.representation))),
-                    )
-                })
-                .collect()
-        };
-        carriers.insert(name.clone(), value);
-        let mut ordered: Vec<_> = source.fields.iter().collect();
-        ordered.sort_by_key(|field| field.ordinal);
-        layouts.insert(
-            name.clone(),
-            Lv::Tuple(
-                ordered
-                    .iter()
-                    .map(|f| lv(forms::carrier(Some(&text(&f.representation)))))
-                    .collect(),
-            ),
-        );
-        tokens.insert(
-            name,
-            Lv::Tuple(ordered.iter().map(|f| Lv::s(&f.name)).collect()),
-        );
-    }
-    let read_sources = std::cell::RefCell::new(std::collections::HashSet::<String>::new());
-    let mut organized = Lv::None;
-    let column = |side: &str, source: &str, field: &str| -> Option<Lv> {
-        read_sources.borrow_mut().insert(source.to_owned());
-        let carrier = carriers.get(source)?.get(field)?.clone()?;
-        Some(Lv::t([Lv::s(side), Lv::s(field), Lv::Str(carrier)]))
-    };
-    type Outputs = indexmap::IndexMap<String, Lv>;
-    // One definition's level, its items by output name, and (`top`, the selected one) its
-    // clauses; None outside the forms' shapes.
-    let mut level = |definition: &S03Def,
-                     id: NodeId,
-                     upstream: Option<&(String, Outputs)>,
-                     top: bool|
-     -> Option<(Lv, Outputs, Lv)> {
-        let allowed = [
-            "group_by_clause",
-            "select_items",
-            "join_clauses",
-            "naming_declarations",
-        ];
-        let clauses_allowed = [
-            "order_by_clause",
-            "satisfying_clause",
-            "where_clause",
-            "parameters",
-        ];
-        let body = authored_body(ast, id)?;
-        if body
-            .set
-            .iter()
-            .any(|name| !allowed.contains(name) && !(top && clauses_allowed.contains(name)))
-        {
-            return None;
-        }
-        let origin = definition.from_clause;
-        if origin.binding_name.is_some() {
-            return None;
-        }
-        let mut source = origin.source_name.clone();
-        let mut join = Lv::None;
-        let mut sides: Option<Vec<(String, (&str, String))>> = None;
-        if let Some(upstream) = upstream {
-            if source != upstream.0
-                || !definition.join_clauses.is_empty()
-                || !definition.naming_declarations.is_empty()
-            {
-                return None;
-            }
-        } else if top
-            && definition.join_clauses.is_empty()
-            && definition.naming_declarations.len() == 1
-            && imported.is_none()
-        {
-            // MC s03n: `let x = S`, `from x`, S a source of the module, not in parentheses.
-            let declaration = ast.get(definition.naming_declarations[0]);
-            let Expr::NameExpr(target) = declaration.expression else {
-                return None;
-            };
-            let target = &ast.get(target).name;
-            if !(declaration.name == source
-                && *target != source
-                && is_source(target)
-                && !named.contains_key(source.as_str())
-                && _ends(&declaration.span, expr_span(ast, declaration.expression)))
-            {
-                return None;
-            }
-            (source, organized) = (target.clone(), Lv::s("alias"));
-        } else if Some(source.as_str()) == imported && top {
-            if !definition.join_clauses.is_empty() || !definition.naming_declarations.is_empty() {
-                return None;
-            }
-            organized = Lv::s("import");
-        } else if !is_source(&source) {
-            return None;
-        } else if !definition.join_clauses.is_empty() || !definition.naming_declarations.is_empty()
-        {
-            let (clause, declaration, on) = _written_join(
-                ast,
-                definition,
-                &is_source,
-                &[AuthoredJoinKind::Inner, AuthoredJoinKind::Left],
-            )?;
-            let Expr::NameExpr(other) = declaration.expression else {
-                unreachable!("_written_join checked it")
-            };
-            let other = ast.get(other).name.clone();
-            sides = Some(vec![
-                (source.clone(), ("A", source.clone())),
-                (declaration.name.clone(), ("B", other.clone())),
-            ]);
-            let on_clause = clause.on_clause.expect("AssertionError");
-            let read_side = |expression: Expr| -> Option<Lv> {
-                let Expr::DottedNameExpr(dotted) = expression else {
-                    return None;
-                };
-                let parts = &ast.get(dotted).parts;
-                let (side, read_source) = &sides
-                    .as_ref()?
-                    .iter()
-                    .rfind(|(name, _)| parts.len() == 2 && *name == parts[0])?
-                    .1;
-                column(side, read_source, &parts[1])
-            };
-            let (left, right) = (read_side(on.left), read_side(on.right));
-            let (Some(left), Some(right)) = (left, right) else {
-                return None;
-            };
-            if !_ends(&ast.get(on_clause).span, &on.span)
-                || !_starts(&on.span, expr_span(ast, on.left))
-                || !_ends(&on.span, expr_span(ast, on.right))
-            {
-                return None;
-            }
-            let opt = |value: Option<&Lv>| value.cloned().unwrap_or(Lv::None);
-            join = Lv::t([
-                Lv::s(clause.kind.value()),
-                left,
-                right,
-                opt(layouts.get(&source)),
-                opt(layouts.get(&other)),
-                opt(tokens.get(&source)),
-            ]);
-        }
-        // A column of this level: a bare name of the upstream's items or of the FROM source,
-        // or `binding.field` of a JOIN's input.
-        let mut read = |expression: Expr| -> Option<Lv> {
-            if let Some(sides) = &sides {
-                let Expr::DottedNameExpr(dotted) = expression else {
-                    return None;
-                };
-                let parts = &ast.get(dotted).parts;
-                if parts.len() != 2 {
-                    return None;
-                }
-                // `dict` keeps the last value of a repeated key.
-                let (side, read_source) = &sides.iter().rfind(|(name, _)| *name == parts[0])?.1;
-                return column(side, read_source, &parts[1]);
-            }
-            let Expr::NameExpr(name) = expression else {
-                return None;
-            };
-            let name = &ast.get(name).name;
-            match upstream {
-                None => column("A", &source, name),
-                Some((_, outputs)) => outputs
-                    .get(name)
-                    .map(|item| Lv::t([Lv::s("U"), item.clone(), Lv::None])),
-            }
-        };
-        let mut keys = Vec::new();
-        if let Some(group) = definition.group_by_clause {
-            for key in &ast.get(group).items {
-                let key = ast.get(*key);
-                let expression = match key.key {
-                    pietto_ast::ast_nodes::NameOrDotted::NameExpr(i) => Expr::NameExpr(i),
-                    pietto_ast::ast_nodes::NameOrDotted::DottedNameExpr(i) => {
-                        Expr::DottedNameExpr(i)
-                    }
-                };
-                let value = read(expression);
-                let span = expr_span(ast, expression);
-                if value.is_none() || !_starts(&key.span, span) || !_ends(&key.span, span) {
-                    return None;
-                }
-                keys.push(value.expect("checked"));
-            }
-        }
-        let (mut items, mut outputs) = (Vec::new(), Outputs::new());
-        for chosen in definition.select_items {
-            let chosen = ast.get(*chosen);
-            let expression = chosen.expression;
-            let mut item = _mysql_s03_item(ast, expression, &mut read, matches!(join, Lv::None));
-            let span = expr_span(ast, expression);
-            if !_ends(&chosen.span, span) || chosen.alias.is_none() && !_starts(&chosen.span, span)
-            {
-                item = None;
-            }
-            let name = chosen.alias.clone().or_else(|| match expression {
-                Expr::NameExpr(n) => Some(ast.get(n).name.clone()),
-                Expr::DottedNameExpr(d) => ast.get(d).parts.last().cloned(),
-                _ => None,
-            });
-            let (Some(item), Some(name)) = (item, name) else {
-                return None;
-            };
-            if outputs.contains_key(&name) {
-                return None;
-            }
-            items.push(item.clone());
-            outputs.insert(name, item);
-        }
-        let plain = definition.group_by_clause.is_none()
-            && items
-                .iter()
-                .all(|item| matches!(&item.items()[0], Lv::Str(s) if s == "key"));
-        if plain {
-            // MC s03n: a plain level selects each field by its own name.
-            if outputs
-                .iter()
-                .any(|(name, item)| !matches!(&item.items()[1].items()[1], Lv::Str(s) if s == name))
-            {
-                return None;
-            }
-            let read_of = |item: &Lv| Lv::t([Lv::s("read"), item.items()[1].clone()]);
-            items = items.iter().map(read_of).collect();
-            outputs = outputs
-                .iter()
-                .map(|(name, item)| (name.clone(), read_of(item)))
-                .collect();
-        }
-        let mut clauses = Vec::new();
-        if let Some(clause) = definition.where_clause.filter(|_| top) {
-            // MC s03n's T-1: a WHERE whose one test reads this level's input.
-            let clause = ast.get(clause);
-            let test = _mysql_s03_test(ast, clause.expression, &mut read)?;
-            if !_ends(&clause.span, expr_span(ast, clause.expression)) {
-                return None;
-            }
-            clauses.push(Lv::t([Lv::s("where"), test]));
-        }
-        if let Some(order) = definition.order_by_clause.filter(|_| top) {
-            // MC s03n: an ORDER BY key reads a selected output named alone.
-            for entry in &ast.get(order).items {
-                let entry = ast.get(*entry);
-                let Expr::NameExpr(name) = entry.expression else {
-                    return None;
-                };
-                let name = &ast.get(name).name;
-                let span = expr_span(ast, entry.expression);
-                if entry.direction.is_some()
-                    || !_starts(&entry.span, span)
-                    || !_ends(&entry.span, span)
-                {
-                    return None;
-                }
-                let output = outputs.get(name)?;
-                clauses.push(Lv::t([Lv::s("order"), output.clone(), Lv::s("asc")]));
-            }
-        }
-        if let Some(having) = definition.satisfying_clause.filter(|_| top) {
-            // MC s03n: one HAVING line comparing a selected output named alone with an Int
-            // literal, as written.
-            let having = ast.get(having);
-            let Expr::ComparisonExpr(line) = having.expression else {
-                return None;
-            };
-            let line_node = ast.get(line);
-            let (Expr::NameExpr(name), Expr::LiteralExpr(literal)) =
-                (line_node.left, line_node.right)
-            else {
-                return None;
-            };
-            let LiteralValue::Int(value) = &ast.get(literal).value else {
-                return None;
-            };
-            if !_ends(&having.span, &line_node.span)
-                || !_starts(&line_node.span, expr_span(ast, line_node.left))
-                || !_ends(&line_node.span, expr_span(ast, line_node.right))
-            {
-                return None;
-            }
-            let output = outputs.get(&ast.get(name).name)?;
-            clauses.push(Lv::t([
-                Lv::s(&line_node.operator),
-                output.clone(),
-                int_lv(value)?,
-            ]));
-        }
-        let level = Lv::t([
-            join,
-            if plain { Lv::None } else { Lv::Tuple(keys) },
-            Lv::Tuple(items),
-        ]);
-        Some((level, outputs, Lv::Tuple(clauses)))
-    };
-    // The chain by FROM, the selected definition last.
-    let mut chain = vec![definitions[owner.declaration_position as usize]];
-    while chain.len() <= 3 {
-        let last = s03_def(ast, *chain.last().expect("one")).expect("a query or table");
-        match named.get(last.from_clause.source_name.as_str()) {
-            Some(Some(below)) if s03_def(ast, *below).is_some() => chain.push(*below),
-            _ => break,
-        }
-    }
-    if chain.len() > 3 {
-        return false;
-    }
-    chain.reverse();
-    let (mut levels, mut clauses, mut upstream) = (Vec::new(), Lv::Tuple(Vec::new()), None);
-    for (position, id) in chain.iter().enumerate() {
-        let definition = s03_def(ast, *id).expect("a query or table");
-        let Some((found, outputs, found_clauses)) = level(
-            &definition,
-            *id,
-            upstream.as_ref(),
-            position + 1 == chain.len(),
-        ) else {
-            return false;
-        };
-        levels.push(found);
-        clauses = found_clauses;
-        upstream = Some((definition.name.to_owned(), outputs));
-    }
-    let mut functions: Vec<String> = levels
-        .iter()
-        .flat_map(|current| current.items()[2].items().to_vec())
-        .filter_map(|item| match &item.items()[0] {
-            Lv::Str(s) if s != "key" && s != "read" => Some(if s == "fsum" {
-                "filtered_sum".to_owned()
-            } else {
-                s.clone()
-            }),
-            _ => None,
-        })
-        .collect();
-    functions.sort();
-    let mut aggregates: Vec<String> = plan
-        .aggregates
-        .iter()
-        .map(|value| function_name(ast, &value.source).unwrap_or_else(|| "None".to_owned()))
-        .collect();
-    aggregates.sort();
-    let read_sources = read_sources.into_inner().len();
-    plan.bindings.definitions.len() == read_sources + chain.len()
-        && plan.sources.len() == read_sources
-        && aggregates == functions
-        && forms::paired(
-            &Lv::Tuple(levels),
-            plan.literal_policy == ProjectSQLLiteralPolicy::PreserveLiterals,
-            &clauses,
-            &organized,
-        )
-}
-
-/// An authored int literal as a level value; None for one past i64, which no paired form reads.
-fn int_lv(value: &pyvalue::PyInt) -> Option<crate::_project::project_sql_emission_sum_forms::Lv> {
-    let value = value.decimal_unlimited().parse().ok()?;
-    Some(crate::_project::project_sql_emission_sum_forms::Lv::Int(
-        value,
-    ))
-}
-
-/// py: `_project/project_sql_emission_rows.py:4985`
-/// S03 and MC G8: `definition`'s one JOIN as written, `let i = S` and `KIND join i on X == Y`
-/// over its FROM source and another source S (`is_source` names the module's sources), KIND
-/// among `kinds`, as (clause, let, on); None for any other JOIN, `let` or relation alias.
-fn _written_join<'a>(
-    ast: &'a Ast,
-    definition: &S03Def<'a>,
-    is_source: &dyn Fn(&str) -> bool,
-    kinds: &[pietto_ast::ast_nodes::AuthoredJoinKind],
-) -> Option<(
-    &'a pietto_ast::ast_nodes::JoinClause,
-    &'a QueryLetDeclaration,
-    &'a pietto_ast::ast_nodes::ComparisonExpr,
-)> {
-    let ([clause], [declaration]) = (definition.join_clauses, definition.naming_declarations)
-    else {
-        return None;
-    };
-    let (clause, declaration) = (ast.get(*clause), ast.get(*declaration));
-    let origin = definition.from_clause;
-    let on = clause.on_clause.map(|on| ast.get(on).expression);
-    let Expr::NameExpr(target) = declaration.expression else {
-        return None;
-    };
-    let target = &ast.get(target).name;
-    let Some(Expr::ComparisonExpr(on)) = on else {
-        return None;
-    };
-    let on = ast.get(on);
-    (is_source(target)
-        && *target != origin.source_name
-        && declaration.name != origin.source_name
-        && kinds.contains(&clause.kind)
-        && clause.target_relation_name == declaration.name
-        && clause.target_binding_name == declaration.name
-        && clause.source_binding_name.is_none()
-        && clause.traversal_steps.is_empty()
-        && clause.uses_named_input
-        && !clause.asof
-        && on.operator == "==")
-        .then_some((clause, declaration, on))
-}
-
-/// py: `_project/project_sql_emission_rows.py:5018`
-/// `inner` starts where `outer` does: no parenthesis opens between them.
-pub fn _starts(outer: &Span, inner: &Span) -> bool {
-    (outer.line, outer.column) == (inner.line, inner.column)
-}
-
-/// py: `_project/project_sql_emission_rows.py:5028`
-/// `inner` ends where `outer` does: no parenthesis closes between.
-pub fn _ends(outer: &Span, inner: &Span) -> bool {
-    (outer.end_line, outer.end_column) == (inner.end_line, inner.end_column)
-}
-
-/// py: `_project/project_sql_emission_rows.py:5037`
-/// One SELECT item as an S03 item (sum_forms), or None; a parenthesized argument, test or
-/// operand is none, nor a call over two lines or with a space at its parentheses.
-pub fn _mysql_s03_item(
-    ast: &Ast,
-    expression: Expr,
-    read: &mut dyn FnMut(Expr) -> Option<crate::_project::project_sql_emission_sum_forms::Lv>,
-    conditional: bool,
-) -> Option<crate::_project::project_sql_emission_sum_forms::Lv> {
-    use crate::_project::project_sql_emission_sum_forms::Lv;
-    if matches!(expression, Expr::NameExpr(_) | Expr::DottedNameExpr(_)) {
-        return read(expression).map(|value| Lv::t([Lv::s("key"), value]));
-    }
-    let Expr::CallExpr(call) = expression else {
-        return None;
-    };
-    let call_node = ast.get(call);
-    let span = &call_node.span;
-    let pietto_ast::ast_nodes::NameOrDotted::NameExpr(callee) = call_node.callee else {
-        return None;
-    };
-    if !call_node.aggregate_order_by.is_empty()
-        || call_node.arguments.len() > 1
-        || span.line != span.end_line
-    {
-        return None;
-    }
-    let function = ast.get(callee).name.as_str();
-    let Some(argument) = call_node.arguments.first().copied() else {
-        // MC s03n: `count()` as written, no space in it.
-        return (function == "count"
-            && (span.end_line, span.end_column) == (span.line, span.column + 7))
-            .then(|| Lv::t([Lv::s("count"), Lv::None]));
-    };
-    let inner = expr_span(ast, argument);
-    // `name(` then the argument, then `)`, on one line.
-    let width = function.chars().count() as u32;
-    if (inner.line, inner.column) != (span.line, span.column + width + 1)
-        || (inner.end_line, inner.end_column + 1) != (span.end_line, span.end_column)
-    {
-        return None;
-    }
-    if let (Expr::GeneratorExpr(generator), "sum") = (argument, function) {
-        let generator = ast.get(generator);
-        let test = generator.condition?;
-        if !conditional
-            || generator.source != ["group"]
-            || generator.source_read.is_some()
-            || !_starts(inner, expr_span(ast, generator.body))
-            || !_ends(inner, expr_span(ast, test))
-        {
-            return None;
-        }
-        let parts = _mysql_s03_test(ast, test, read);
-        let value = read(generator.body);
-        return Some(Lv::t([Lv::s("fsum"), value?, parts?]));
-    }
-    if matches!(function, "sum" | "count") {
-        return read(argument).map(|value| Lv::t([Lv::s(function), value]));
-    }
-    None
-}
-
-/// py: `_project/project_sql_emission_rows.py:5095`
-/// A conditional sum's test as an S03 test (sum_forms): a read, `not` or `is None` of one, a
-/// read `>` an Int literal, or (MC s03n) an `and` or `or` of two such tests, each written
-/// plainly; None for any other.
-pub fn _mysql_s03_test(
-    ast: &Ast,
-    test: Expr,
-    read: &mut dyn FnMut(Expr) -> Option<crate::_project::project_sql_emission_sum_forms::Lv>,
-) -> Option<crate::_project::project_sql_emission_sum_forms::Lv> {
-    use crate::_project::project_sql_emission_sum_forms::Lv;
-    let span = expr_span(ast, test);
-    let parts: Vec<Option<Lv>> = match test {
-        Expr::NameExpr(_) => vec![Some(Lv::s("is")), read(test)],
-        Expr::UnaryExpr(u)
-            if ast.get(u).operator == "not" && _ends(span, expr_span(ast, ast.get(u).operand)) =>
-        {
-            vec![Some(Lv::s("not")), read(ast.get(u).operand)]
-        }
-        Expr::IsNullExpr(n)
-            if !ast.get(n).negated && _starts(span, expr_span(ast, ast.get(n).value)) =>
-        {
-            vec![Some(Lv::s("none")), read(ast.get(n).value)]
-        }
-        Expr::ComparisonExpr(c) => {
-            let c = ast.get(c);
-            let Expr::LiteralExpr(literal) = c.right else {
-                return None;
-            };
-            let LiteralValue::Int(value) = &ast.get(literal).value else {
-                return None;
-            };
-            if c.operator != ">"
-                || !_starts(span, expr_span(ast, c.left))
-                || !_ends(span, expr_span(ast, c.right))
-            {
-                return None;
-            }
-            vec![Some(Lv::s(">")), read(c.left), int_lv(value)]
-        }
-        Expr::BinaryExpr(b)
-            if matches!(ast.get(b).operator.as_str(), "and" | "or")
-                && _starts(span, expr_span(ast, ast.get(b).left))
-                && _ends(span, expr_span(ast, ast.get(b).right)) =>
-        {
-            let b = ast.get(b);
-            let left = _mysql_s03_test(ast, b.left, read);
-            let right = _mysql_s03_test(ast, b.right, read);
-            vec![Some(Lv::s(&b.operator)), left, right]
-        }
-        _ => return None,
-    };
-    parts
-        .into_iter()
-        .collect::<Option<Vec<Lv>>>()
-        .map(Lv::Tuple)
-}
-
-/// py: `_project/project_sql_emission_rows.py:5141`
-/// Compiled replay's S03 sums and conditional sums, or else MC G8's sums (mysql_g8_compiled):
-/// their aggregate_value addresses.
-pub fn mysql_s03_compiled(
-    records: &_CompiledRecords,
-    entry: &Record,
-) -> _Compiled<BTreeSet<Address>> {
-    let sums = _mysql_s03_compiled(records, entry)?;
-    if !sums.is_empty() {
-        return Ok(sums);
-    }
-    mysql_g8_compiled(records, entry)
-}
-
-/// A record value as a level value; an address as `(kind, position)` (levels compare fields
-/// only with each other).
-fn level_value(value: &Value) -> Lv {
-    match value {
-        Value::None => Lv::None,
-        Value::Bool(flag) => Lv::Bool(*flag),
-        Value::Int(number) => Lv::Int(*number),
-        Value::Str(text) => Lv::s(text),
-        // A level reads operators, kinds, ordinals and fields, never a module or span path.
-        Value::Path(_) => unreachable!("a level reads no path"),
-        Value::Address(address) => Lv::t([Lv::s(&address.kind), Lv::Int(address.position)]),
-        Value::Scalar(scalar) => match &scalar.value {
-            ScalarValue::Bool(flag) => Lv::Bool(*flag),
-            ScalarValue::Int(number) => Lv::Int(*number),
-            ScalarValue::Float(number) => Lv::Float(*number),
-            ScalarValue::Str(text) => Lv::s(text),
-        },
-        Value::Tuple(items) => Lv::Tuple(items.iter().map(level_value).collect()),
-    }
-}
-
-/// One S03 level of the records: the level, its row's output ports to their items, and the
-/// level below.
-struct S03Level {
-    level: Lv,
-    ports: HashMap<Address, Lv>,
-    below: Option<Box<S03Level>>,
-}
-
-/// The state `_mysql_s03_compiled`'s nested functions share.
-struct S03Walk<'a> {
-    records: &'a _CompiledRecords,
-    units: HashSet<Address>,
-    sums: Vec<Address>,
-    clauses: Vec<Lv>,
-}
-
-/// A level's input, as `column` reads it.
-enum S03Input<'a> {
-    Source(&'a Record),
-    Join(&'a Record, Vec<&'a Record>),
-    Upstream(&'a HashMap<Address, Lv>),
-}
-
-impl<'a> S03Walk<'a> {
-    fn at(&self, value: &Value) -> _Compiled<&'a Record> {
-        rec(self.records, value)
-    }
-
-    /// `field(port)`: the port's source field and its canonical carrier.
-    fn field(&self, port: &Record) -> _Compiled<(Lv, Lv)> {
-        let source = port.get("source")?;
-        let carrier = sum_forms::carrier(text_of(self.at(source)?.get("physical")?));
-        Ok((level_value(source), carrier.map_or(Lv::None, Lv::Str)))
-    }
-
-    /// `side(read)`: a read of a JOIN input's source port, its side and field.
-    fn side(&self, read: &Value, uses: &[&Record]) -> _Compiled<Option<Lv>> {
-        if !kind_eq(read, "read")? {
-            return Ok(None);
-        }
-        let record = self.at(read)?;
-        let r#use = self.at(record.get("use")?)?;
-        let port = self.at(record.get("port")?)?;
-        if !uses.contains(&r#use) || port.get("owner")? != r#use.get("producer")? {
-            return Ok(None);
-        }
-        let side = match r#use.get("ordinal")? {
-            Value::Int(0) | Value::Bool(false) => "A",
-            Value::Int(1) | Value::Bool(true) => "B",
-            _ => return Err(SchemaError::Python("IndexError")),
-        };
-        let (field, carrier) = self.field(port)?;
-        Ok(Some(Lv::t([Lv::s(side), field, carrier])))
-    }
-
-    /// `column(read)`: a read of this level's input (a source, JOIN or upstream port).
-    fn column(&self, read: &Value, input: &S03Input<'_>) -> _Compiled<Option<Lv>> {
-        if !kind_eq(read, "read")? {
-            return Ok(None);
-        }
-        let port = self.at(self.at(read)?.get("port")?)?;
-        match input {
-            S03Input::Source(below) => {
-                if !names(port.get("owner")?, &below.address) {
-                    return Ok(None);
-                }
-                let (field, carrier) = self.field(port)?;
-                Ok(Some(Lv::t([Lv::s("A"), field, carrier])))
-            }
-            S03Input::Join(below, uses) => {
-                let value = port.get("source")?;
-                if !names(port.get("owner")?, &below.address) || !kind_eq(value, "join_value")? {
-                    return Ok(None);
-                }
-                self.side(self.at(value)?.get("input")?, uses)
-            }
-            S03Input::Upstream(ports) => Ok(ports
-                .get(&port.address)
-                .map(|item| Lv::t([Lv::s("U"), item.clone(), Lv::None]))),
-        }
-    }
-
-    /// A conditional sum's test: a read, `not`, `is None` or `>` literal, or (MC s03n) an
-    /// `and` or `or` of two of them.
-    fn operand(
-        &self,
-        address: &Value,
-        input: &S03Input<'_>,
-        compound: bool,
-    ) -> _Compiled<Option<Lv>> {
-        if kind_eq(address, "read")? {
-            return Ok(self
-                .column(address, input)?
-                .map(|value| Lv::t([Lv::s("is"), value])));
-        }
-        let operation = self.at(address)?;
-        if !kind_eq(address, "operation")? {
-            return Ok(None);
-        }
-        let (operator, operands) = (
-            operation.get("operator")?,
-            items(operation.get("operands")?)?,
-        );
-        if compound
-            && (operator.is_pair("binary", "and") || operator.is_pair("binary", "or"))
-            && operands.len() == 2
-        {
-            let left = self.operand(&operands[0], input, false)?;
-            let right = self.operand(&operands[1], input, false)?;
-            return Ok(match (left, right) {
-                (Some(left), Some(right)) => {
-                    Some(Lv::t([level_value(item(operator, 1)?), left, right]))
-                }
-                _ => None,
-            });
-        }
-        if (operator.is_pair("not", "not") || operator.is_pair("null_test", "is_null"))
-            && operands.len() == 1
-            && kind_eq(&operands[0], "read")?
-        {
-            let kind = if operator.is_pair("not", "not") {
-                "not"
-            } else {
-                "none"
-            };
-            return Ok(self
-                .column(&operands[0], input)?
-                .map(|value| Lv::t([Lv::s(kind), value])));
-        }
-        if operator.is_pair("comparison", ">")
-            && operands.len() == 2
-            && kind_eq(&operands[0], "read")?
-            && kind_eq(&operands[1], "literal")?
-            && text_is(self.at(&operands[1])?.get("tag")?, "Int")
-        {
-            let value = self.column(&operands[0], input)?;
-            let Value::Scalar(literal) = self.at(&operands[1])?.get("value")? else {
-                return Err(SchemaError::Python("AttributeError"));
-            };
-            let literal = level_value(&Value::Scalar(literal.clone()));
-            return Ok(value.map(|value| Lv::t([Lv::s(">"), value, literal])));
-        }
-        Ok(None)
-    }
-
-    /// `level(row, owner, depth)` (see the Python docstring).
-    fn level(
-        &mut self,
-        row: &'a Record,
-        owner: &Value,
-        depth: usize,
-    ) -> _Compiled<Option<S03Level>> {
-        if row.address.kind != "row"
-            || !text_is(row.get("stage")?, "projection")
-            || !row.get("predicate")?.is_none()
-            || row.get("owner")? != owner
-            || items(row.get("values")?)?.len() != items(row.get("outputs")?)?.len()
-        {
-            return Ok(None);
-        }
-        self.units.insert(row.address.clone());
-        let mut aggregate = self.at(row.get("input")?)?;
-        let mut satisfying = None;
-        if depth == 0
-            && aggregate.address.kind == "row"
-            && text_is(aggregate.get("stage")?, "satisfying")
-            && aggregate.get("owner")? == owner
-        {
-            satisfying = Some(aggregate);
-            aggregate = self.at(aggregate.get("input")?)?;
-            self.units.insert(satisfying.expect("set").address.clone());
-        }
-        let (values, outputs) = (items(row.get("values")?)?, items(row.get("outputs")?)?);
-        if aggregate.address.kind == "source" && satisfying.is_none() {
-            // MC s03n: a plain level, which reads the source's fields.
-            let (mut found_items, mut ports) = (vec![], HashMap::new());
-            for (read, port) in values.iter().zip(outputs) {
-                let found = if kind_eq(read, "read")? {
-                    Some(self.at(self.at(read)?.get("port")?)?)
-                } else {
-                    None
-                };
-                let Some(found) = found.filter(|found| {
-                    found
-                        .get("owner")
-                        .is_ok_and(|holder| names(holder, &aggregate.address))
-                }) else {
-                    return Ok(None);
-                };
-                let (field, carrier) = self.field(found)?;
-                let item = Lv::t([Lv::s("read"), Lv::t([Lv::s("A"), field, carrier])]);
-                found_items.push(item.clone());
-                ports.insert(
-                    port.address()
-                        .ok_or(SchemaError::Python("TypeError"))?
-                        .clone(),
-                    item,
-                );
-            }
-            return Ok(Some(S03Level {
-                level: Lv::t([Lv::None, Lv::None, Lv::Tuple(found_items)]),
-                ports,
-                below: None,
-            }));
-        }
-        if aggregate.address.kind != "aggregate" || aggregate.get("owner")? != owner {
-            return Ok(None);
-        }
-        let mut below = self.at(aggregate.get("input")?)?;
-        let mut r#where = None;
-        self.units.insert(aggregate.address.clone());
-        if depth == 0
-            && below.address.kind == "row"
-            && text_is(below.get("stage")?, "where")
-            && below.get("owner")? == owner
-        {
-            r#where = Some(below);
-            below = self.at(below.get("input")?)?;
-            self.units.insert(r#where.expect("set").address.clone());
-        }
-        let mut join = Lv::None;
-        let mut upstream: Option<S03Level> = None;
-        let mut uses: Vec<&Record> = vec![];
-        if below.address.kind == "join" {
-            for r#use in items(below.get("inputs")?)? {
-                uses.push(self.at(r#use)?);
-            }
-            let predicate = below.get("predicate")?;
-            let operands: &[Value] = if !predicate.is_none() && kind_eq(predicate, "operation")? {
-                items(self.at(predicate)?.get("operands")?)?
-            } else {
-                &[]
-            };
-            if below.get("owner")? != owner
-                || !matches!(below.get("equalities")?, Value::Tuple(items) if items.is_empty())
-                || uses.len() != 2
-                || *uses[0].get("ordinal")? != Value::Int(0)
-                || *uses[1].get("ordinal")? != Value::Int(1)
-                || try_any(&uses, |r#use| {
-                    Ok(!kind_eq(r#use.get("producer")?, "source")?)
-                })?
-                || uses[0].get("producer")? == uses[1].get("producer")?
-                || operands.len() != 2
-                || !self
-                    .at(predicate)?
-                    .get("operator")?
-                    .is_pair("comparison", "==")
-                || try_any(operands, |item| Ok(!kind_eq(item, "read")?))?
-            {
-                return Ok(None);
-            }
-            self.units.insert(below.address.clone());
-            let left = self.side(&operands[0], &uses)?;
-            let right = self.side(&operands[1], &uses)?;
-            let mut carriers = vec![];
-            for r#use in &uses {
-                let mut fields = vec![];
-                for field in items(self.at(r#use.get("producer")?)?.get("fields")?)? {
-                    let physical = self.at(field)?.get("physical")?;
-                    fields.push(sum_forms::carrier(text_of(physical)).map_or(Lv::None, Lv::Str));
-                }
-                carriers.push(Lv::Tuple(fields));
-            }
-            let fields = level_value(self.at(uses[0].get("producer")?)?.get("fields")?);
-            let kind = level_value(below.get("kind")?);
-            let (Some(left), Some(right)) = (left, right) else {
-                return Ok(None);
-            };
-            if kind.is_none() {
-                return Ok(None);
-            }
-            let [first, second] = <[Lv; 2]>::try_from(carriers).expect("two uses");
-            join = Lv::t([kind, left, right, first, second, fields]);
-        } else if below.address.kind == "row" && below.get("owner")? != owner && depth < 2 {
-            let below_owner = below.get("owner")?;
-            match self.level(below, below_owner, depth + 1)? {
-                Some(level) => upstream = Some(level),
-                None => return Ok(None),
-            }
-        } else if below.address.kind != "source" {
-            return Ok(None);
-        }
-        if let Some(r#where) = r#where {
-            // MC s03n's T-1: the WHERE row carries the ports of the level below in order and
-            // tests them as a conditional sum's test.
-            let Some(mut lower) = upstream.take() else {
-                return Ok(None);
-            };
-            let (inputs, passed) = (
-                items(below.get("outputs")?)?,
-                items(r#where.get("values")?)?,
-            );
-            let where_outputs = items(r#where.get("outputs")?)?;
-            if r#where.get("predicate")?.is_none()
-                || passed.len() != inputs.len()
-                || where_outputs.len() != passed.len()
-                || !try_all(passed.iter().zip(inputs), |(read, port)| {
-                    Ok(kind_eq(read, "read")? && self.at(read)?.get("port")? == port)
-                })?
-            {
-                return Ok(None);
-            }
-            let test = self.operand(
-                r#where.get("predicate")?,
-                &S03Input::Upstream(&lower.ports),
-                true,
-            )?;
-            let Some(test) = test else {
-                return Ok(None);
-            };
-            self.clauses.push(Lv::t([Lv::s("where"), test]));
-            // The aggregate reads the WHERE row's ports, each an item below.
-            let mut ports = HashMap::new();
-            for (port, source) in where_outputs.iter().zip(inputs) {
-                let item = source
-                    .address()
-                    .and_then(|source| lower.ports.get(source))
-                    .ok_or(SchemaError::Python("KeyError"))?
-                    .clone();
-                ports.insert(
-                    port.address()
-                        .ok_or(SchemaError::Python("TypeError"))?
-                        .clone(),
-                    item,
-                );
-            }
-            lower.ports = ports;
-            upstream = Some(lower);
-        }
-        let input = if below.address.kind == "join" {
-            S03Input::Join(below, uses.clone())
-        } else if let Some(lower) = &upstream {
-            S03Input::Upstream(&lower.ports)
-        } else {
-            S03Input::Source(below)
-        };
-        let aggregate_keys = items(aggregate.get("keys")?)?;
-        let mut keys = vec![];
-        for key in aggregate_keys {
-            keys.push(self.column(key, &input)?);
-        }
-        if keys.iter().any(Option::is_none) {
-            return Ok(None);
-        }
-        let keys: Vec<Lv> = keys.into_iter().flatten().collect();
-        let mut found: HashMap<&Value, Lv> = HashMap::new();
-        for address in items(aggregate.get("values")?)? {
-            let value = self.at(address)?;
-            let (function, arguments) = (value.get("function")?, items(value.get("arguments")?)?);
-            let mut item = None;
-            if text_is(function, "count") && arguments.is_empty() {
-                // MC s03n: `count()`.
-                item = Some(Lv::t([Lv::s("count"), Lv::None]));
-            } else if matches!(text_of(function), Some("sum" | "count"))
-                && arguments.len() == 1
-                && kind_eq(&arguments[0], "read")?
-            {
-                item = self
-                    .column(&arguments[0], &input)?
-                    .map(|column| Lv::t([level_value(function), column]));
-            } else if text_is(function, "filtered_sum")
-                && arguments.len() == 2
-                && kind_eq(&arguments[0], "read")?
-            {
-                let x = self.column(&arguments[0], &input)?;
-                let test = self.operand(&arguments[1], &input, true)?;
-                if let (Some(x), Some(test)) = (x, test) {
-                    item = Some(Lv::t([Lv::s("fsum"), x, test]));
-                }
-            }
-            let Some(item) = item else {
-                return Ok(None);
-            };
-            found.insert(address, item);
-            if !text_is(function, "count") {
-                self.sums.push(
-                    address
-                        .address()
-                        .ok_or(SchemaError::Python("TypeError"))?
-                        .clone(),
-                );
-            }
-        }
-        let mut carried: HashMap<&Value, Lv> = HashMap::new();
-        let aggregate_outputs = items(aggregate.get("outputs")?)?;
-        for address in aggregate_outputs {
-            let source = self.at(address)?.get("source")?;
-            if let Some(item) = found.get(source) {
-                carried.insert(address, item.clone());
-            } else if let Some(index) = aggregate_keys.iter().position(|key| key == source) {
-                carried.insert(address, Lv::t([Lv::s("key"), keys[index].clone()]));
-            } else {
-                return Ok(None);
-            }
-        }
-        if let Some(satisfying) = satisfying {
-            // MC s03n: the HAVING row carries the aggregate's ports in order and compares one
-            // of them with an Int literal.
-            let (passed, predicate) = (
-                items(satisfying.get("values")?)?,
-                satisfying.get("predicate")?,
-            );
-            let operation = if kind_is_of(predicate, "operation") {
-                Some(self.at(predicate)?)
-            } else {
-                None
-            };
-            let pair: &[Value] = match operation {
-                Some(operation) => items(operation.get("operands")?)?,
-                None => &[],
-            };
-            let satisfying_outputs = items(satisfying.get("outputs")?)?;
-            let number = || -> _Compiled<Option<i64>> {
-                let Some(operation) = operation else {
-                    return Ok(None);
-                };
-                if !text_is(item(operation.get("operator")?, 0)?, "comparison")
-                    || pair.len() != 2
-                    || !kind_eq(&pair[0], "read")?
-                    || !kind_eq(&pair[1], "literal")?
-                    || !text_is(self.at(&pair[1])?.get("tag")?, "Int")
-                {
-                    return Ok(None);
-                }
-                Ok(match self.at(&pair[1])?.get("value")? {
-                    Value::Scalar(Scalar {
-                        value: ScalarValue::Int(number),
-                        ..
-                    }) => Some(*number),
-                    _ => None,
-                })
-            };
-            if passed.len() != aggregate_outputs.len()
-                || satisfying_outputs.len() != passed.len()
-                || !try_all(passed.iter().zip(aggregate_outputs), |(read, port)| {
-                    Ok(kind_eq(read, "read")? && self.at(read)?.get("port")? == port)
-                })?
-            {
-                return Ok(None);
-            }
-            let Some(number) = number()? else {
-                return Ok(None);
-            };
-            let operation = operation.expect("an operation");
-            // Its predicate reads the aggregate's port, its row the carries.
-            let read = self.at(&pair[0])?.get("port")?;
-            let Some(carry) = carried.get(read) else {
-                return Ok(None);
-            };
-            self.clauses.push(Lv::t([
-                level_value(item(operation.get("operator")?, 1)?),
-                carry.clone(),
-                Lv::Int(number),
-            ]));
-            let mut relabelled = HashMap::new();
-            for (port, source) in satisfying_outputs.iter().zip(aggregate_outputs) {
-                relabelled.insert(
-                    port,
-                    carried
-                        .get(source)
-                        .ok_or(SchemaError::Python("KeyError"))?
-                        .clone(),
-                );
-            }
-            carried = relabelled;
-        }
-        let (mut level_items, mut ports) = (vec![], HashMap::new());
-        for (read, port) in values.iter().zip(outputs) {
-            let item = if kind_eq(read, "read")? {
-                carried.get(self.at(read)?.get("port")?).cloned()
-            } else {
-                None
-            };
-            let Some(item) = item else {
-                return Ok(None);
-            };
-            level_items.push(item.clone());
-            ports.insert(
-                port.address()
-                    .ok_or(SchemaError::Python("TypeError"))?
-                    .clone(),
-                item,
-            );
-        }
-        Ok(Some(S03Level {
-            level: Lv::t([join, Lv::Tuple(keys), Lv::Tuple(level_items)]),
-            ports,
-            below: upstream.map(Box::new),
-        }))
-    }
-}
-
-/// py: `_project/project_sql_emission_rows.py:4635`
-/// `_MYSQL_CELL_RECORDS | {"join", "join_value"}` and a header parameter's records, as its
-/// membership test.
-#[allow(non_snake_case)] // the Python set, as its membership test
-pub fn _MYSQL_S03_RECORDS(kind: &str) -> bool {
-    _MYSQL_CELL_RECORDS.contains(&kind)
-        || matches!(
-            kind,
-            "join" | "join_value" | "native_use" | "parameter" | "parameter_read"
-        )
-}
-
-/// py: `_project/project_sql_emission_rows.py:5148`
-/// Compiled replay's S03 sums and conditional sums (their aggregate_value addresses), from the
-/// records alone, as emission derives the statement (mysql_s03_statement; see the Python
-/// docstring).
-pub fn _mysql_s03_compiled(
-    records: &_CompiledRecords,
-    entry: &Record,
-) -> _Compiled<BTreeSet<Address>> {
-    let empty = || -> _Compiled<BTreeSet<Address>> { Ok(BTreeSet::new()) };
-    if records
-        .keys()
-        .any(|address| !_MYSQL_S03_RECORDS(&address.kind) && address.kind != "result")
-    {
-        return empty();
-    }
-    let mut walk = S03Walk {
-        records,
-        units: HashSet::new(),
-        sums: vec![],
-        clauses: vec![],
-    };
-    let mut terminal = rec(records, entry.get("terminal")?)?;
-    let mut result = None;
-    if terminal.address.kind == "result" {
-        // MC s03n: the selected declaration's ORDER BY, with no DISTINCT or LIMIT, over its
-        // projection row.
-        result = Some(terminal);
-        terminal = rec(records, terminal.get("input")?)?;
-        let result = result.expect("set");
-        if result.get("owner")? != entry.get("declaration")?
-            || !matches!(result.get("distinct")?, Value::Bool(false))
-            || !result.get("limit")?.is_none()
-            || !result.get("limit_literal")?.is_none()
-        {
-            return empty();
-        }
-        walk.units.insert(result.address.clone());
-    }
-    let top = walk.level(terminal, entry.get("declaration")?, 0)?;
-    let Some(top) = top else {
-        return empty();
-    };
-    if records.keys().any(|address| {
-        matches!(
-            address.kind.as_str(),
-            "row" | "aggregate" | "join" | "result"
-        ) && !walk.units.contains(&**address)
-    }) {
-        return empty();
-    }
-    let mut levels = vec![];
-    let mut current = Some(&top);
-    while let Some(level) = current {
-        levels.push(level.level.clone());
-        current = level.below.as_deref();
-    }
-    levels.reverse();
-    if let Some(result) = result {
-        let ports = &top.ports;
-        let reader = |item: &Value| -> _Compiled<Option<Lv>> {
-            if !kind_eq(item, "read")? {
-                return Ok(None);
-            }
-            Ok(rec(records, item)?
-                .get("port")?
-                .address()
-                .and_then(|port| ports.get(port))
-                .cloned())
-        };
-        let projection = items(result.get("projection")?)?;
-        let mut read = vec![];
-        for item in projection {
-            read.push(reader(item)?);
-        }
-        let mut order = vec![];
-        let mut ordered = vec![];
-        for entry in items(result.get("ordering")?)? {
-            if super::project_sql_emission_results::compiled_order_key(entry)?.is_some() {
-                return empty();
-            }
-            let [item, way] = items(entry)? else {
-                return Err(SchemaError::Python("ValueError"));
-            };
-            order.push((reader(item)?, way));
-            ordered.push(item);
-        }
-        if read.iter().any(Option::is_none) || order.iter().any(|(item, _)| item.is_none()) {
-            return empty();
-        }
-        let mut read_ports: HashSet<&Value> = HashSet::new();
-        for item in projection.iter().chain(ordered.iter().copied()) {
-            read_ports.insert(rec(records, item)?.get("port")?);
-        }
-        let outputs: HashSet<&Value> = items(terminal.get("outputs")?)?.iter().collect();
-        if read_ports != outputs {
-            return empty();
-        }
-        let last = levels.last_mut().expect("a level");
-        let Lv::Tuple(parts) = last else {
-            unreachable!("a level is a tuple")
-        };
-        parts[2] = Lv::Tuple(read.into_iter().flatten().collect());
-        for (item, way) in order {
-            walk.clauses.push(Lv::t([
-                Lv::s("order"),
-                item.expect("checked"),
-                level_value(way),
-            ]));
-        }
-    }
-    let preserve = text_is(
-        records
-            .get(&Address::new("policy", 0))
-            .ok_or(SchemaError::Python("KeyError"))?
-            .get("literal_policy")?,
-        "preserve_literals",
-    );
-    Ok(
-        if sum_forms::paired(
-            &Lv::Tuple(levels),
-            preserve,
-            &Lv::Tuple(walk.clauses),
-            &Lv::None,
-        ) {
-            walk.sums.into_iter().collect()
-        } else {
-            BTreeSet::new()
-        },
-    )
-}
-
-/// py: `_project/project_sql_emission_rows.py:5515`
-/// MC G8: the per-order level's shapes as written: the FROM source's three fields and one key,
-/// `unique` of its first field, and the joined source's two fields and nothing else.
-pub fn _mysql_g8_shapes(ast: &Ast, order: Option<NodeId>, item: Option<NodeId>) -> bool {
-    let shape = |id: Option<NodeId>| match id.map(|id| ast.node(id)) {
-        Some(Node::ShapeDef(d)) => Some(d),
-        _ => None,
-    };
-    let (Some(order), Some(item)) = (shape(order), shape(item)) else {
-        return false;
-    };
-    let (fields, uniques) = (order.fields(), order.uniques());
-    order.items.len() == 4
-        && fields.len() == 3
-        && uniques.len() == 1
-        && ast.get(uniques[0]).field_names == [ast.get(fields[0]).name.clone()]
-        && item.items.len() == 2
-        && item.fields().len() == 2
-}
-
-/// py: `_project/project_sql_emission_rows.py:5534`
-/// Compiled replay's MC G8 sums (their aggregate_value addresses), from the records alone, as
-/// emission derives the statement (mysql_g8_statement; see the Python docstring).
-pub fn mysql_g8_compiled(
-    records: &_CompiledRecords,
-    entry: &Record,
-) -> _Compiled<BTreeSet<Address>> {
-    use crate::_project::project_sql_emission_levels as levels_law;
-    let empty = || -> _Compiled<BTreeSet<Address>> { Ok(BTreeSet::new()) };
-    if records
-        .keys()
-        .any(|address| !_MYSQL_S03_RECORDS(&address.kind))
-    {
-        return empty();
-    }
-    let mut chain: Vec<&Record> = vec![];
-    let mut current = rec(records, entry.get("terminal")?)?;
-    while matches!(current.address.kind.as_str(), "row" | "aggregate")
-        && chain.len() < records.len()
-    {
-        chain.push(current);
-        current = rec(records, current.get("input")?)?;
-    }
-    chain.reverse();
-    let mut units: HashSet<&Address> = chain.iter().map(|unit| &unit.address).collect();
-    if current.address.kind == "join" {
-        units.insert(&current.address);
-    } else if current.address.kind != "source" {
-        return empty();
-    }
-    if records.keys().any(|address| {
-        matches!(address.kind.as_str(), "row" | "aggregate" | "join") && !units.contains(&**address)
-    }) {
-        return empty();
-    }
-    let mut groups: Vec<Vec<&Record>> = vec![];
-    for unit in &chain {
-        match groups.last_mut() {
-            Some(group) if group[0].get("owner")? == unit.get("owner")? => group.push(unit),
-            _ => groups.push(vec![unit]),
-        }
-    }
-    let field = |port: &Record, side: &str| -> _Compiled<Lv> {
-        let source = rec(records, port.get("source")?)?;
-        Ok(Lv::t([
-            Lv::s(side),
-            level_value(source.get("ordinal")?),
-            sum_forms::carrier(text_of(source.get("physical")?)).map_or(Lv::None, Lv::Str),
-        ]))
-    };
-    let tagged = |tag: &str, index: usize| Lv::t([Lv::s(tag), Lv::Int(index as i64)]);
-    let mut levels: Vec<Lv> = vec![];
-    let mut sums: Vec<Address> = vec![];
-    let mut lower: Option<(&Address, &[Value])> = None;
-    for (index, group) in groups.iter().enumerate() {
-        let mut kinds: Vec<&str> = vec![];
-        for unit in group {
-            kinds.push(if unit.address.kind == "aggregate" {
-                "aggregate"
-            } else {
-                // A stage that is not a str matches no shape.
-                text_of(unit.get("stage")?).unwrap_or("\0")
-            });
-        }
-        let lets = kinds.iter().filter(|kind| **kind == "let").count();
-        let shape = kinds.get(lets..).unwrap_or(&[]);
-        if !matches!(
-            shape,
-            ["projection"]
-                | ["where", "projection"]
-                | ["aggregate", "projection"]
-                | ["where", "aggregate", "projection"]
-        ) || try_any(group.iter().zip(&kinds), |(unit, kind)| {
-            Ok(
-                unit.address.kind == "row"
-                    && unit.get("predicate")?.is_none() == (*kind == "where"),
-            )
-        })? {
-            return empty();
-        }
-        let below = rec(records, group[0].get("input")?)?;
-        let mut meaning: HashMap<&Address, Lv> = HashMap::new();
-        let mut join = Lv::None;
-        if index > 0 {
-            let (address, outputs) = lower.expect("a level below");
-            if below.address != *address {
-                return empty();
-            }
-            for (position, port) in outputs.iter().enumerate() {
-                if let Some(port) = port.address() {
-                    meaning.insert(port, tagged("U", position));
-                }
-            }
-        } else if below.address.kind == "source" {
-            for (port, record) in records {
-                if port.kind == "port" && names(record.get("owner")?, &below.address) {
-                    meaning.insert(port, field(record, "A")?);
-                }
-            }
-        } else {
-            let mut uses: Vec<&Record> = vec![];
-            for r#use in items(below.get("inputs")?)? {
-                uses.push(rec(records, r#use)?);
-            }
-            let predicate = below.get("predicate")?;
-            let operands: &[Value] = if !predicate.is_none() && kind_eq(predicate, "operation")? {
-                items(rec(records, predicate)?.get("operands")?)?
-            } else {
-                &[]
-            };
-            if !matches!(below.get("equalities")?, Value::Tuple(items) if items.is_empty())
-                || uses.len() != 2
-                || *uses[0].get("ordinal")? != Value::Int(0)
-                || *uses[1].get("ordinal")? != Value::Int(1)
-                || try_any(&uses, |r#use| {
-                    Ok(!kind_eq(r#use.get("producer")?, "source")?)
-                })?
-                || uses[0].get("producer")? == uses[1].get("producer")?
-                || operands.len() != 2
-                || !rec(records, predicate)?
-                    .get("operator")?
-                    .is_pair("comparison", "==")
-                || try_any(operands, |item| Ok(!kind_eq(item, "read")?))?
-            {
-                return empty();
-            }
-            // A read of a JOIN input's source port: its side and field.
-            let side = |read: &Value| -> _Compiled<Option<Lv>> {
-                let record = rec(records, read)?;
-                let r#use = rec(records, record.get("use")?)?;
-                let port = rec(records, record.get("port")?)?;
-                if !uses.contains(&r#use) || port.get("owner")? != r#use.get("producer")? {
-                    return Ok(None);
-                }
-                let side = match r#use.get("ordinal")? {
-                    Value::Int(0) | Value::Bool(false) => "A",
-                    Value::Int(1) | Value::Bool(true) => "B",
-                    _ => return Err(SchemaError::Python("IndexError")),
-                };
-                Ok(Some(field(port, side)?))
-            };
-            for (port, record) in records {
-                if port.kind != "port" {
-                    continue;
-                }
-                let value = record.get("source")?;
-                if !value.is_none()
-                    && names(record.get("owner")?, &below.address)
-                    && kind_eq(value, "join_value")?
-                    && let Some(found) = side(rec(records, value)?.get("input")?)?
-                {
-                    meaning.insert(port, found);
-                }
-            }
-            // The style page's keys: `unique` of the FROM source's first field, and none of
-            // the joined source.
-            let mut uniques = vec![];
-            for (address, record) in records {
-                if address.kind == "source_unique" {
-                    let mut ordinals = vec![];
-                    for port in items(record.get("fields")?)? {
-                        ordinals.push(rec(records, port)?.get("ordinal")?);
-                    }
-                    uniques.push((record.get("source")?, ordinals));
-                }
-            }
-            if uniques.len() != 1
-                || uniques[0].0 != uses[0].get("producer")?
-                || uniques[0].1.len() != 1
-                || *uniques[0].1[0] != Value::Int(0)
-            {
-                return empty();
-            }
-            let left = side(&operands[0])?.unwrap_or(Lv::None);
-            let right = side(&operands[1])?.unwrap_or(Lv::None);
-            let mut carriers = vec![];
-            for r#use in &uses {
-                let mut fields = vec![];
-                for item in items(rec(records, r#use.get("producer")?)?.get("fields")?)? {
-                    let physical = rec(records, item)?.get("physical")?;
-                    fields.push(sum_forms::carrier(text_of(physical)).map_or(Lv::None, Lv::Str));
-                }
-                carriers.push(Lv::Tuple(fields));
-            }
-            let [first, second] = <[Lv; 2]>::try_from(carriers).expect("two uses");
-            join = Lv::t([level_value(below.get("kind")?), left, right, first, second]);
-        }
-        let read = |address: &Value, meaning: &HashMap<&Address, Lv>| -> _Compiled<Option<Lv>> {
-            if !kind_is_of(address, "read") {
-                return Ok(None);
-            }
-            Ok(rec(records, address)?
-                .get("port")?
-                .address()
-                .and_then(|port| meaning.get(port))
-                .cloned())
-        };
-        let mut level_lets: Vec<Lv> = vec![];
-        let mut keys: Vec<Option<Lv>> = vec![];
-        let mut values: Vec<Lv> = vec![];
-        let mut level_items: Vec<Lv> = vec![];
-        let mut projected: HashSet<i64> = HashSet::new();
-        let aggregated = kinds.contains(&"aggregate");
-        for unit in group {
-            let outputs = items(unit.get("outputs")?)?;
-            if unit.address.kind == "aggregate" {
-                let unit_keys = items(unit.get("keys")?)?;
-                let unit_values = items(unit.get("values")?)?;
-                keys = vec![];
-                for key in unit_keys {
-                    keys.push(read(key, &meaning)?);
-                }
-                for address in unit_values {
-                    let value = rec(records, address)?;
-                    let arguments = items(value.get("arguments")?)?;
-                    if value_truthy(value.get("order_by")?) || arguments.len() > 1 {
-                        return empty();
-                    }
-                    let argument = match arguments.first() {
-                        Some(argument) => match read(argument, &meaning)? {
-                            Some(found) => found,
-                            None => return empty(),
-                        },
-                        None => Lv::None,
-                    };
-                    let function = value.get("function")?;
-                    values.push(Lv::t([level_value(function), argument]));
-                    if text_is(function, "sum") {
-                        sums.push(
-                            address
-                                .address()
-                                .ok_or(SchemaError::Python("TypeError"))?
-                                .clone(),
-                        );
-                    }
-                }
-                for port in outputs {
-                    let source = rec(records, port)?.get("source")?;
-                    let Some(port) = port.address() else {
-                        return Err(SchemaError::Python("TypeError"));
-                    };
-                    if let Some(position) = unit_keys.iter().position(|key| key == source) {
-                        meaning.insert(port, tagged("K", position));
-                    } else if let Some(position) =
-                        unit_values.iter().position(|value| value == source)
-                    {
-                        meaning.insert(port, tagged("V", position));
-                    } else {
-                        return empty();
-                    }
-                }
-                continue;
-            }
-            let unit_values = items(unit.get("values")?)?;
-            if unit_values.len() != outputs.len() {
-                return empty();
-            }
-            let stage = unit.get("stage")?;
-            for (position, (address, port)) in unit_values.iter().zip(outputs).enumerate() {
-                let Some(found) = read(address, &meaning)? else {
-                    return empty();
-                };
-                let port = port.address().ok_or(SchemaError::Python("TypeError"))?;
-                if text_is(stage, "let") && position == outputs.len() - 1 {
-                    if found.at(0).is("L") {
-                        return empty();
-                    }
-                    meaning.insert(port, tagged("L", level_lets.len()));
-                    level_lets.push(found);
-                } else if !text_is(stage, "projection") {
-                    meaning.insert(port, found);
-                } else if aggregated {
-                    let at = match found.at(1) {
-                        Lv::Int(at) => at,
-                        _ => return empty(),
-                    };
-                    if found.at(0).is("V") {
-                        projected.insert(at);
-                    } else if !found.at(0).is("K") {
-                        return empty();
-                    }
-                    let slot = |all: &[Lv]| all.get(at as usize).cloned();
-                    level_items.push(if found.at(0).is("K") {
-                        let key = keys
-                            .get(at as usize)
-                            .ok_or(SchemaError::Python("IndexError"))?
-                            .clone()
-                            .unwrap_or(Lv::None);
-                        Lv::t([Lv::s("read"), key])
-                    } else {
-                        slot(&values).ok_or(SchemaError::Python("IndexError"))?
-                    });
-                } else {
-                    level_items.push(Lv::t([Lv::s("read"), found]));
-                }
-            }
-        }
-        // MC G1: each `let` of an aggregate level read only by its sums, in its WHERE as
-        // anywhere else; each sum read by its level's projection, so that the law sees it.
-        let count_none = Lv::t([Lv::s("count"), Lv::None]);
-        if keys.iter().any(Option::is_none)
-            || values.iter().enumerate().any(|(position, item)| {
-                item.at(0).is("sum") && !projected.contains(&(position as i64))
-            })
-            || level_items
-                .iter()
-                .any(|item| item.at(1).is_none() && *item != count_none)
-            || !level_lets.is_empty()
-                && (!aggregated || {
-                    let at = kinds
-                        .iter()
-                        .position(|kind| *kind == "aggregate")
-                        .expect("aggregated");
-                    let below: Vec<&Record> = if at == 0 {
-                        group.iter().rev().copied().collect()
-                    } else {
-                        group[..at].iter().rev().copied().collect()
-                    };
-                    !_mysql_compiled_lets(records, &below, group[at])?
-                })
-        {
-            return empty();
-        }
-        let last = group.last().expect("a unit");
-        lower = Some((&last.address, items(last.get("outputs")?)?));
-        levels.push(Lv::t([
-            join,
-            Lv::Bool(kinds.contains(&"where")),
-            Lv::Tuple(level_lets),
-            Lv::Tuple(
-                keys.into_iter()
-                    .map(|key| key.unwrap_or(Lv::None))
-                    .collect(),
-            ),
-            Lv::Tuple(level_items),
-        ]));
-    }
-    Ok(if levels_law::chain(&Lv::Tuple(levels)) {
-        sums.into_iter().collect()
-    } else {
-        BTreeSet::new()
-    })
-}
-
-/// py: `_project/project_sql_emission_rows.py:5773`
-/// `_MYSQL_S03_PLAN_TABLES | {"filters", "let_values"}`, as its membership test.
-#[allow(non_snake_case)] // the Python set, as its membership test
-pub fn _MYSQL_G8_PLAN_TABLES(name: &str) -> bool {
-    _MYSQL_S03_PLAN_TABLES(name) || matches!(name, "filters" | "let_values")
-}
-
-/// py: `_project/project_sql_emission_rows.py:5774`
-pub const _MYSQL_G8_AUTHORED: &[&str] = &[
-    "span",
-    "name",
-    "from_clause",
-    "group_by_clause",
-    "select_items",
-    "join_clauses",
-    "naming_declarations",
-    "where_clause",
-];
-
-/// `getattr(definition, "name", None)` of an authored definition.
-fn any_definition_name(ast: &Ast, definition: NodeId) -> Option<&str> {
-    Some(match ast.node(definition) {
-        Node::TypeDef(d) => &d.name,
-        Node::EnumDef(d) => &d.name,
-        Node::ConstraintDef(d) => &d.name,
-        Node::DeriveDef(d) => &d.name,
-        Node::ShapeDef(d) => &d.name,
-        Node::FunctionDef(d) => &d.name,
-        Node::RelationshipTemplate(d) => &d.name,
-        _ => return relation_definition_name(ast, definition),
-    })
-}
-
-/// py: `_project/project_sql_emission_rows.py:5777`
-/// MC G8: whether this MySQL statement is a chain of levels (levels.chain), from its plan and
-/// bound contract (see the Python docstring). No statement is one while emission derives as
-/// main (AS_MAIN).
-pub fn mysql_g8_statement(ast: &Ast, request: &PreparedEmission) -> bool {
-    use crate::_project::project_sql_emission_aggregation::function_name;
-    use crate::_project::project_sql_emission_levels as levels_law;
-    use crate::_project::project_sql_emission_sum_forms::{self as forms, Lv};
-    use pietto_ast::ast_nodes::AuthoredJoinKind;
-    use pietto_plan::_project::project_sql_plan::ProjectSQLBoundaryReason as Reason;
-    use pietto_plan::py::ProjectSQLBoundaryOrProjectSQLJoinTail as Boundary;
-    use std::collections::{HashMap, HashSet};
-    use std::sync::Arc;
-    type R = *const ProjectSQLPlanRef;
-    let key = |r: &Arc<ProjectSQLPlanRef>| Arc::as_ptr(r);
-    let plan = request.plan().unwrap_or_else(|error| raise(error));
-    let plan = &*plan;
-    if AS_MAIN.get()
-        || request.family != "mysql"
-        || plan.blocks.is_empty()
-        || plan_tables(plan)
-            .iter()
-            .any(|(name, held)| *held && !_MYSQL_G8_PLAN_TABLES(name))
-        || !mysql_sum_lets(ast, plan)
-    {
-        return false;
-    }
-    let owner = &plan.scope.selected_owner;
-    let module = &plan.scope.completed.semantic_result.modules[owner.module_position as usize];
-    if plan
-        .sources
-        .iter()
-        .any(|binding| !std::ptr::eq(&*binding.module, &**module))
-    {
-        return false;
-    }
-    let mut groups: Vec<Vec<&Arc<pietto_plan::_project::project_sql_plan::ProjectSQLSelectBlock>>> =
-        Vec::new();
-    for block in &plan.blocks {
-        match groups.last_mut() {
-            Some(group) if Arc::ptr_eq(&group[0].definition, &block.definition) => {
-                group.push(block)
-            }
-            _ => groups.push(vec![block]),
-        }
-    }
-    // The chain as written, top first, by name in the selected module.
-    let definitions = authored_definitions(ast, module);
-    let mut named: HashMap<Option<&str>, Option<NodeId>> = HashMap::new();
-    for definition in &definitions {
-        let name = any_definition_name(ast, *definition);
-        let value = if named.contains_key(&name) {
-            None
-        } else {
-            Some(*definition)
-        };
-        named.insert(name, value);
-    }
-    let get = |name: Option<&str>| named.get(&name).copied().flatten();
-    let is_source = |name: &str| {
-        matches!(
-            get(Some(name)).map(|id| ast.node(id)),
-            Some(Node::SourceDef(_))
-        )
-    };
-    let mut written: Vec<S03Def> = Vec::new();
-    let mut current = Some(definitions[owner.declaration_position as usize]);
-    while let Some(id) = current
-        && written.len() < groups.len()
-        && let Some(definition) = s03_def(ast, id)
-    {
-        let allowed = [
-            "group_by_clause",
-            "select_items",
-            "join_clauses",
-            "naming_declarations",
-            "where_clause",
-            "parameters",
-        ];
-        let body = authored_body(ast, id).expect("a query or table");
-        if definition.from_clause.binding_name.is_some()
-            || body.set.iter().any(|name| !allowed.contains(name))
-        {
-            return false;
-        }
-        current = get(Some(definition.from_clause.source_name.as_str()));
-        written.push(definition);
-    }
-    let route = written
-        .last()
-        .is_some_and(|last| !last.join_clauses.is_empty());
-    let joined = if route {
-        _written_join(
-            ast,
-            written.last().expect("route"),
-            &is_source,
-            &[AuthoredJoinKind::Left],
-        )
-    } else {
-        None
-    };
-    let Some(Node::SourceDef(bottom_source)) = current.map(|id| ast.node(id)) else {
-        return false;
-    };
-    let shapes_hold = || {
-        let Some((_, declaration, _)) = joined else {
-            return false;
-        };
-        let Expr::NameExpr(target) = declaration.expression else {
-            return false;
-        };
-        let joined_shape = match get(Some(ast.get(target).name.as_str())).map(|id| ast.node(id)) {
-            Some(Node::SourceDef(s)) => s.shape_name.as_deref(),
-            _ => None,
-        };
-        _mysql_g8_shapes(
-            ast,
-            get(bottom_source.shape_name.as_deref()),
-            get(joined_shape),
-        )
-    };
-    if written.len() != groups.len()
-        || written[..written.len().saturating_sub(1)]
-            .iter()
-            .any(|d| !d.join_clauses.is_empty())
-        || route && !shapes_hold()
-        || written
-            .iter()
-            .map(|d| d.naming_declarations.len())
-            .sum::<usize>()
-            != plan.let_values.len() + usize::from(route)
-    {
-        return false;
-    }
-    let text = |bytes: &[u8]| std::str::from_utf8(bytes).expect("UTF-8").to_owned();
-    let mut carriers: HashMap<String, HashMap<String, (i64, Option<String>)>> = HashMap::new();
-    for (name, source) in read_sources(ast, plan, request) {
-        let value = if carriers.contains_key(&name) {
-            HashMap::new()
-        } else {
-            source
-                .fields
-                .iter()
-                .map(|f| {
-                    (
-                        f.name.clone(),
-                        (f.ordinal, forms::carrier(Some(&text(&f.representation)))),
-                    )
-                })
-                .collect()
-        };
-        carriers.insert(name, value);
-    }
-    fn by_ref<T>(
-        items: &[Arc<T>],
-        r: impl Fn(&T) -> &Arc<ProjectSQLPlanRef>,
-    ) -> HashMap<R, &Arc<T>> {
-        items
-            .iter()
-            .map(|item| (Arc::as_ptr(r(item)), item))
-            .collect()
-    }
-    let bindings = by_ref(&plan.sources, |b| &b.r#ref);
-    let stages = by_ref(&plan.stage_ports, |p| &p.r#ref);
-    let inputs = by_ref(&plan.input_ports, |p| &p.r#ref);
-    let sources = by_ref(&plan.source_ports, |p| &p.r#ref);
-    let joins = by_ref(&plan.join_ports, |p| &p.r#ref);
-    let join_inputs = by_ref(&plan.join_inputs, |i| &i.r#ref);
-    let lets = by_ref(&plan.let_values, |v| &v.port);
-    let keys = by_ref(&plan.group_keys, |k| &k.r#ref);
-    let aggregates = by_ref(&plan.aggregates, |v| &v.r#ref);
-    let stage_block = |r: &Arc<ProjectSQLPlanRef>| stages.get(&key(r)).map(|s| key(&s.block));
-    // A read qualified by a definition's name above the bottom level is G4's (D77.24).
-    let bottom: HashSet<R> = groups[0].iter().map(|block| key(&block.r#ref)).collect();
-    let outside = |r: &Arc<ProjectSQLPlanRef>| !stage_block(r).is_some_and(|b| bottom.contains(&b));
-    if plan.expressions.iter().any(|expression| {
-        matches!(expression, PlanExpr::ProjectSQLReference(e)
-            if matches!(e.expression, pietto_plan::py::NameExprOrDottedNameExpr::DottedNameExpr(_)) && outside(&e.port))
-    }) || plan.group_keys.iter().any(|k| {
-        use pietto_plan::_project::project_sql_plan_aggregation::GroupKey as G;
-        let item = match &k.source {
-            G::ProjectGroupKeyFact(f) => f.item,
-            G::ProjectComputedGroupKeyFact(f) => f.item,
-            G::ProjectJoinedGroupKeyOccurrence(f) => f.item,
-            G::ProjectJoinedComputedGroupKeyOccurrence(f) => f.item,
-        };
-        matches!(ast.get(item).key, pietto_ast::ast_nodes::NameOrDotted::DottedNameExpr(_)) && outside(&k.input)
-    }) {
-        return false;
-    }
-    // A source port as a column of `side`.
-    let field = |port: Option<&&Arc<pietto_plan::_project::project_sql_plan::ProjectSQLPort>>,
-                 side: &str|
-     -> Lv {
-        let Some(binding) = port.and_then(|port| bindings.get(&key(&port.owner))) else {
-            return Lv::None;
-        };
-        let port = port.expect("bound");
-        match carriers
-            .get(ast.get(binding.declaration).name.as_str())
-            .and_then(|fields| fields.get(port.identity.name.as_str()))
-        {
-            Some((ordinal, Some(carrier))) => {
-                Lv::t([Lv::s(side), Lv::Int(*ordinal), Lv::s(carrier)])
-            }
-            _ => Lv::None,
-        }
-    };
-    // The input port, `let` value, key or aggregate a stage port carries.
-    let origin = |r: Option<&Arc<ProjectSQLPlanRef>>| -> Option<Arc<ProjectSQLPlanRef>> {
-        let mut r = r?.clone();
-        while let Some(stage) = stages
-            .get(&key(&r))
-            .filter(|_| !lets.contains_key(&key(&r)))
-        {
-            r = stage.source.clone();
-        }
-        Some(r)
-    };
-    let side_of = |ordinal: i64| match ordinal {
-        0 => "A",
-        1 => "B",
-        _ => panic!("IndexError: string index out of range"),
-    };
-    let mut chain = Vec::new();
-    let mut exports: HashMap<R, Lv> = HashMap::new();
-    for (index, blocks) in groups.iter().enumerate() {
-        let boundary = &blocks[0].boundary;
-        let kinds: Vec<Stage> = blocks.iter().map(|block| block.kind).collect();
-        let lowest = index == 0;
-        let same_boundary = |b: &Boundary| match (b, boundary) {
-            (Boundary::ProjectSQLBoundary(a), Boundary::ProjectSQLBoundary(b)) => Arc::ptr_eq(a, b),
-            (Boundary::ProjectSQLJoinTail(a), Boundary::ProjectSQLJoinTail(b)) => Arc::ptr_eq(a, b),
-            _ => false,
-        };
-        if blocks.iter().any(|block| !same_boundary(&block.boundary)) {
-            return false;
-        }
-        if route && lowest {
-            if kinds != [Stage::Aggregate, Stage::Projection] || plan.joins.len() != 1 {
-                return false;
-            }
-        } else {
-            let Boundary::ProjectSQLBoundary(b) = boundary else {
-                return false;
-            };
-            let lets_count = kinds.iter().filter(|k| **k == Stage::Let).count();
-            let shaped = [
-                &[][..],
-                &[Stage::Where],
-                &[Stage::Aggregate],
-                &[Stage::Where, Stage::Aggregate],
-            ]
-            .iter()
-            .any(|middle| {
-                let expected: Vec<Stage> = std::iter::repeat_n(Stage::Let, lets_count)
-                    .chain(middle.iter().copied())
-                    .chain([Stage::Projection])
-                    .collect();
-                kinds == expected
-            });
-            if b.reason
-                != if lowest {
-                    Reason::SourceInput
-                } else {
-                    Reason::NamedInput
-                }
-                || if lowest {
-                    !bindings.contains_key(&key(&b.r#use.producer))
-                } else {
-                    !Arc::ptr_eq(&b.r#use.producer, &groups[index - 1][0].definition)
-                }
-                || !shaped
-            {
-                return false;
-            }
-        }
-        let names: Vec<
-            &Arc<pietto_plan::_project::project_sql_plan_expressions::ProjectSQLLetValue>,
-        > = blocks
-            .iter()
-            .filter(|block| block.kind == Stage::Let)
-            .flat_map(|block| {
-                let stages = &stages;
-                plan.let_values.iter().filter(move |value| {
-                    stages
-                        .get(&key(&value.port))
-                        .is_some_and(|s| Arc::ptr_eq(&s.block, &block.r#ref))
-                })
-            })
-            .collect();
-        // A column this level reads: an input, JOIN or `let` port.
-        let owned = |r: Option<Arc<ProjectSQLPlanRef>>| -> Lv {
-            let Some(r) = r else { return Lv::None };
-            if let Some(value) = lets.get(&key(&r)) {
-                return names
-                    .iter()
-                    .position(|n| Arc::ptr_eq(n, value))
-                    .map_or(Lv::None, |position| {
-                        Lv::t([Lv::s("L"), Lv::Int(position as i64)])
-                    });
-            }
-            if let Some(port) = joins.get(&key(&r)).filter(|_| route && lowest) {
-                let port = if port.input.is_none() {
-                    joins.get(&key(&port.source))
-                } else {
-                    Some(port)
-                };
-                let Some(port) = port else { return Lv::None };
-                let Some(item) = port.input.as_ref().and_then(|i| join_inputs.get(&key(i))) else {
-                    return Lv::None;
-                };
-                return field(sources.get(&key(&port.source)), side_of(item.ordinal));
-            }
-            let ports = match boundary {
-                Boundary::ProjectSQLBoundary(b) => &b.r#use.ports[..],
-                Boundary::ProjectSQLJoinTail(_) => &[],
-            };
-            let Some(port) = inputs
-                .get(&key(&r))
-                .filter(|port| ports.iter().any(|p| Arc::ptr_eq(p, port)))
-            else {
-                return Lv::None;
-            };
-            let producer = port.producer_port.as_ref();
-            if lowest {
-                return field(producer.and_then(|p| sources.get(&key(p))), "A");
-            }
-            producer
-                .and_then(|p| exports.get(&key(p)))
-                .cloned()
-                .unwrap_or(Lv::None)
-        };
-        // The expression `r` as a read of a column, or None.
-        let operand = |r: &Arc<ProjectSQLPlanRef>| -> Lv {
-            match _planned(plan, r) {
-                Some(PlanExpr::ProjectSQLReference(e)) => owned(origin(Some(&e.port))),
-                Some(PlanExpr::ProjectSQLJoinedReference(e)) => owned(origin(Some(&e.port))),
-                _ => Lv::None,
-            }
-        };
-        let mut level_lets = Vec::new();
-        for value in &names {
-            let column = operand(&value.expression);
-            if matches!(&column, Lv::None)
-                || matches!(column.items()[0], Lv::Str(ref s) if s == "L")
-            {
-                return false;
-            }
-            level_lets.push(column);
-        }
-        let projection = blocks.last().expect("a group");
-        let mut items = Vec::new();
-        let mut level_keys = Vec::new();
-        let mut join = Lv::None;
-        if let Some(at) = kinds.iter().position(|k| *k == Stage::Aggregate) {
-            let Some(aggregation) = plan
-                .aggregations
-                .iter()
-                .find(|a| Arc::ptr_eq(&a.block, &blocks[at].r#ref))
-            else {
-                return false;
-            };
-            level_keys = aggregation
-                .keys
-                .iter()
-                .map(|k| {
-                    keys.get(&key(k))
-                        .map_or(Lv::None, |k| owned(origin(Some(&k.input))))
-                })
-                .collect();
-            let mut values: HashMap<R, Lv> = HashMap::new();
-            for r in &aggregation.aggregates {
-                let Some(value) = aggregates.get(&key(r)) else {
-                    return false;
-                };
-                if !value.order_by.is_empty() || value.arguments.len() > 1 {
-                    return false;
-                }
-                let function = function_name(ast, &value.source).map_or(Lv::None, Lv::Str);
-                let read = value.arguments.first().map_or(Lv::None, operand);
-                if !value.arguments.is_empty() && matches!(read, Lv::None) {
-                    return false;
-                }
-                values.insert(key(&value.r#ref), Lv::t([function, read]));
-            }
-            let projections: HashMap<R, &Arc<ProjectSQLPlanRef>> = plan
-                .aggregate_projections
-                .iter()
-                .filter(|item| Arc::ptr_eq(&item.block, &projection.r#ref))
-                .map(|item| (key(&item.export), &item.input))
-                .collect();
-            for export in &projection.exports {
-                let found = origin(projections.get(&key(export)).copied());
-                let found = found.as_ref().map(key);
-                if let Some(found) = found.filter(|f| keys.contains_key(f)) {
-                    let position = aggregation
-                        .keys
-                        .iter()
-                        .position(|k| key(k) == found)
-                        .expect("ValueError: tuple.index(x): x not in tuple");
-                    items.push(Lv::t([Lv::s("read"), level_keys[position].clone()]));
-                } else if let Some(value) = found.and_then(|f| values.get(&f)) {
-                    items.push(value.clone());
-                } else {
-                    return false;
-                }
-            }
-        } else {
-            let projections: HashMap<R, &Arc<ProjectSQLPlanRef>> = plan
-                .projections
-                .iter()
-                .filter(|item| Arc::ptr_eq(&item.block, &projection.r#ref))
-                .map(|item| (key(&item.export), &item.expression))
-                .collect();
-            for export in &projection.exports {
-                let column = projections
-                    .get(&key(export))
-                    .map_or(Lv::None, |e| operand(e));
-                if matches!(column, Lv::None) {
-                    return false;
-                }
-                items.push(Lv::t([Lv::s("read"), column]));
-            }
-        }
-        if route && lowest {
-            let the_join = &plan.joins[0];
-            let on = the_join.on.as_ref().and_then(|on| _planned(plan, on));
-            let join_item = join_inputs.get(&key(&the_join.inputs.0));
-            let joined_item = join_inputs.get(&key(&the_join.inputs.1));
-            let Some(PlanExpr::ProjectSQLComparison(on)) = on else {
-                return false;
-            };
-            let (Some(join_item), Some(joined_item)) = (join_item, joined_item) else {
-                return false;
-            };
-            if !the_join.equalities.is_empty() || ast.get(on.expression).operator != "==" {
-                return false;
-            }
-            let end = |side: &Arc<ProjectSQLPlanRef>| -> Lv {
-                let port = _planned(plan, side)
-                    .and_then(crate::_project::project_sql_emission_scopes::expression_port)
-                    .and_then(|p| joins.get(&key(p)));
-                let Some(port) = port else { return Lv::None };
-                match port.input.as_ref().and_then(|i| join_inputs.get(&key(i))) {
-                    Some(item) => field(sources.get(&key(&port.source)), side_of(item.ordinal)),
-                    None => Lv::None,
-                }
-            };
-            let layout = |item: &Arc<
-                pietto_plan::_project::project_sql_plan_joins::ProjectSQLJoinInput,
-            >| {
-                let fields = item
-                    .producer
-                    .as_ref()
-                    .and_then(|p| bindings.get(&key(p)))
-                    .and_then(|binding| carriers.get(ast.get(binding.declaration).name.as_str()));
-                let mut values: Vec<&(i64, Option<String>)> =
-                    fields.map(|f| f.values().collect()).unwrap_or_default();
-                values.sort();
-                Lv::Tuple(
-                    values
-                        .into_iter()
-                        .map(|(_, carrier)| carrier.clone().map_or(Lv::None, Lv::Str))
-                        .collect(),
-                )
-            };
-            join = Lv::t([
-                Lv::s(the_join.kind.value()),
-                end(&on.left),
-                end(&on.right),
-                layout(join_item),
-                layout(joined_item),
-            ]);
-        }
-        let count = |item: &Lv| matches!(item.items(), [Lv::Str(s), Lv::None] if s == "count");
-        if level_keys.iter().any(|k| matches!(k, Lv::None))
-            || items
-                .iter()
-                .any(|item| matches!(item.items()[1], Lv::None) && !count(item))
-        {
-            return false;
-        }
-        exports = projection
-            .exports
-            .iter()
-            .enumerate()
-            .map(|(position, export)| (key(export), Lv::t([Lv::s("U"), Lv::Int(position as i64)])))
-            .collect();
-        chain.push(Lv::t([
-            join,
-            Lv::Bool(kinds.contains(&Stage::Where)),
-            Lv::Tuple(level_lets),
-            Lv::Tuple(level_keys),
-            Lv::Tuple(items),
-        ]));
-    }
-    levels_law::chain(&Lv::Tuple(chain))
-}
-
 /// py: `_project/project_sql_emission_rows.py:6113`
 pub const TEXT_WIDTH_OBLIGATION: &str = "text_result_width";
 
@@ -7690,6 +3116,8 @@ pub fn parameter_realization(
     let made = |storage: Dict, domain: Dict, proven: Option<(i64, i64)>, binding: bool| {
         let mut realization = Realization::new(tag, storage, nullable_.clone(), domain, proven);
         realization.binding = binding;
+        realization.varies = matches!(tag, "Int" | "Text");
+        realization.absent = bound && matches!(value, PyValue::None);
         Ok(std::sync::Arc::new(realization))
     };
     let Some(kind) = parameters::parameter_physical(family, tag) else {
@@ -7986,6 +3414,10 @@ pub struct StageColumn {
         Option<std::sync::Arc<crate::_project::project_sql_emission_aggregation::AggregateOrigin>>,
     /// One window occurrence result this value ultimately is.
     pub window: Option<std::sync::Arc<crate::_project::project_sql_emission_windows::WindowOrigin>>,
+    /// The averaged values of the Decimal `avg` inside an expression: the column carries their
+    /// SUM and their COUNT, so that a `round` around it rounds once. `realization` is the type of
+    /// the average.
+    pub mean: Option<std::sync::Arc<Realization>>,
 }
 impl std::fmt::Debug for StageColumn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -8011,12 +3443,41 @@ impl StageColumn {
             scope: None,
             aggregate: None,
             window: None,
+            mean: None,
         }
     }
-    /// Whether this is a `char(n)` column of PostgreSQL itself, not a later stage's copy of it.
-    pub fn char_source(&self) -> bool {
-        self.source_port.as_ref() == Some(&self.terminal)
-            && self.field.as_deref().is_some_and(char_field)
+    /// The cast of a read of this column (`char_field`): of a column of a source itself, and of a
+    /// later stage's copy of a DATETIME, an ENUM, an integer or a `numeric` without digits, which the
+    /// stages hand on as it is (`handed_on`).
+    pub fn char_source(&self) -> Option<ReadCast<'_>> {
+        let source = self.source_port.as_ref() == Some(&self.terminal);
+        let field = self.field.as_deref()?;
+        char_field(field).filter(|cast| {
+            source
+                || *cast == ReadCast::Label
+                || cast.whole()
+                || cast.digits()
+                || matches!(narrow_time(field), Some((_, false)))
+        })
+    }
+    /// Whether the column is a `numeric` that states no digits (`ReadCast::Digits`).
+    pub fn open_digits(&self) -> bool {
+        self.char_source().is_some_and(ReadCast::digits)
+    }
+    /// `narrow_time` of a column that a read casts.
+    fn time(&self) -> Option<(i64, bool)> {
+        let field = (self.field.as_deref()).filter(|_| self.char_source() == Some(ReadCast::Time));
+        field.and_then(narrow_time)
+    }
+    /// The cast of this column as a key of a window. An ENUM and a number make the same groups and
+    /// sort alike without theirs.
+    pub fn partition_cast(&self) -> Option<ReadCast<'_>> {
+        (self.char_source())
+            .filter(|cast| *cast != ReadCast::Label && !cast.whole() && !cast.digits())
+    }
+    /// `narrow_int` of the column.
+    fn whole(&self) -> Option<(&'static str, (i64, i64))> {
+        narrow_int(&declared_storage(self.field.as_deref()?)?)
     }
     /// `column.realization`; a nested group's column has none, where Python's attribute read
     /// of None fails (AttributeError).
@@ -8062,6 +3523,7 @@ impl std::hash::Hash for SQLStageReference {
 }
 
 /// py: `_project/project_sql_emission_rows.py:6275`
+#[derive(Clone)]
 pub struct SQLOperation {
     pub original: RowOriginal,
     pub kind: String,
@@ -8095,13 +3557,21 @@ impl SQLOperation {
         let mysql = (self.realization.storage.get("kind")).is_some_and(
             |kind| matches!(kind, pyvalue::json::Value::Str(kind) if kind.starts_with("my_")),
         );
+        let callee = self.original.callee_name();
+        // `written_form` finds a week by its unit and a policy by its text; here the repeats show
+        // both (`_verify_repeat`).
+        let form = match callee {
+            Some("date_trunc") => usize::from(!self.repeats.is_empty()),
+            Some("instant") => self.repeats.len(),
+            _ => usize::from(constant_width(&self.operands)),
+        };
         written_operand_order(
             if mysql { "mysql" } else { "postgres" },
             &self.kind,
-            self.original.callee_name(),
+            callee,
             &self.realization.tag,
             self.operands.len(),
-            constant_width(&self.operands),
+            form,
         )
     }
 }
@@ -8121,6 +3591,7 @@ impl std::hash::Hash for SQLOperation {
 /// py: `_project/project_sql_emission_rows.py:6283`
 /// `use` is the plan's expression block use (lane compiled widens it to its subject);
 /// `source` is the producer's plan binding when the producer is a bound source.
+#[derive(Clone)]
 pub struct SQLBlockTarget {
     pub r#use: crate::_project::project_sql_emission_ast::OrCompiled<ProjectSQLExpressionBlockUse>,
     pub producer: crate::_project::project_sql_emission_ast::Producer,
@@ -8240,6 +3711,7 @@ impl std::hash::Hash for SQLCapturedReference {
 }
 
 /// py: `_project/project_sql_emission_rows.py:6321`
+#[derive(Clone)]
 pub struct SQLBlockRead {
     pub original: RowOriginal,
     pub target: std::sync::Arc<crate::_project::project_sql_emission_rows::SQLBlockTarget>,
@@ -8276,6 +3748,7 @@ impl std::hash::Hash for SQLBlockRead {
 }
 
 /// py: `_project/project_sql_emission_rows.py:6340`
+#[derive(Clone)]
 pub struct SQLListOperation {
     pub original: RowOriginal,
     pub operation: String,
@@ -8569,7 +4042,7 @@ fn target_unit(target: &SQLBlockTarget) -> &crate::_project::project_sql_emissio
 
 /// `(column.label, column.column)` of every column of a named producer (a JOIN unit is never
 /// one).
-fn unit_outputs(
+pub(super) fn unit_outputs(
     unit: &crate::_project::project_sql_emission_ast::Unit,
 ) -> Vec<(&str, &std::sync::Arc<StageColumn>)> {
     use crate::_project::project_sql_emission_ast::{RowColumn as C, Unit};
@@ -8695,23 +4168,105 @@ pub fn block_column(
     Some((cte.get(at)?.name.clone(), realization))
 }
 
-/// Whether `block_column` reads a source's `char_field`.
-pub fn block_char_source(target: &SQLBlockTarget, column: i64) -> bool {
-    target.source.is_some()
-        && source_fields(target).is_some_and(|fields| {
-            (fields.iter()).any(|field| field.ordinal == column && char_field(field))
-        })
+/// The cast of a read of `block_column` (`StageColumn::char_source`).
+pub fn block_char_source(target: &SQLBlockTarget, column: i64) -> Option<ReadCast<'_>> {
+    if target.source.is_none() {
+        let outputs = unit_outputs(target_unit(target));
+        let (_, read) = outputs.get(usize::try_from(column).ok()?)?;
+        return read.char_source();
+    }
+    let fields = source_fields(target)?;
+    (fields.iter().filter(|field| field.ordinal == column)).find_map(|field| char_field(field))
+}
+
+/// Whether an output of `unit` is the column `read` as it is, a DATETIME of fewer than six decimal
+/// places, an ENUM or an integer: an ORDER BY, a GROUP BY and a test of a later stage then read its
+/// index, since MySQL merges the relation. Each other read of `shown`, the output, casts it. A result
+/// gives an integer in the type of its column. A `numeric` without digits goes on likewise on
+/// PostgreSQL.
+pub fn handed_on(
+    unit: &crate::_project::project_sql_emission_ast::Unit,
+    read: &StageColumn,
+    shown: &StageColumn,
+) -> bool {
+    let kept = |column: &StageColumn| {
+        column.char_source() == Some(ReadCast::Label)
+            || column.open_digits()
+            || matches!(column.time(), Some((_, false)))
+    };
+    !unit.r#final() && kept(read) && kept(shown)
+        || read.whole().is_some() && shown.whole().is_some()
+}
+
+/// The cast of `shown`, an output of `unit` that is the column `read`.
+pub fn shown_cast<'a>(
+    unit: &crate::_project::project_sql_emission_ast::Unit,
+    read: &'a StageColumn,
+    shown: &StageColumn,
+) -> Option<ReadCast<'a>> {
+    if unit.r#final() && enums::native(read.realization.as_deref()) {
+        return Some(ReadCast::Label);
+    }
+    read.char_source().filter(|_| !handed_on(unit, read, shown))
+}
+
+/// The cast around a `min` or `max` that takes such a column as it is: MySQL reads it from the end of
+/// an index. A `sum` of a `numeric` without digits has one too (`total_cast`).
+pub fn extreme_cast(
+    column: &crate::_project::project_sql_emission_aggregation::AggregateValueColumn,
+) -> Option<ReadCast<'_>> {
+    let argument = column.argument.as_ref()?;
+    let read = read_column(argument)?;
+    if column.function == "sum" {
+        let total = decimal_sum("postgres", read.realization())?;
+        return total_cast(argument, Some(total.digits));
+    }
+    let extreme = matches!(&*column.function, "min" | "max");
+    let kept = |cast: &ReadCast<'_>| {
+        cast.whole() || cast.digits() || matches!(read.time(), Some((_, false)))
+    };
+    read.char_source().filter(|cast| extreme && kept(cast))
+}
+
+/// The cast around the SUM of a `numeric` without digits: the total is what has to fit, not each
+/// value. The SUM in an average has no type of its own (`total`): fewer than 2^64 values add 19
+/// digits to theirs.
+pub fn total_cast(argument: &RowValue, total: Option<DecimalType>) -> Option<ReadCast<'_>> {
+    let Some(ReadCast::Digits(field, own)) = read_column(argument)?.char_source() else {
+        return None;
+    };
+    let longest = DecimalType {
+        precision: own.precision + decimal_types::INT.precision,
+        scale: own.scale,
+    };
+    Some(ReadCast::Digits(field, total.unwrap_or(longest)))
+}
+
+/// Whether a `count` takes an integer or a `numeric` without digits, or a DATETIME of fewer than six
+/// places, as it is: it counts the same values, and for a `count_distinct` MySQL skips along an index
+/// from one to the next.
+pub fn counts_bare(
+    column: &crate::_project::project_sql_emission_aggregation::AggregateValueColumn,
+) -> bool {
+    let read = column.argument.as_ref().and_then(read_column);
+    let bare = |c: &StageColumn| {
+        c.whole().is_some() || c.open_digits() || matches!(c.time(), Some((_, false)))
+    };
+    matches!(&*column.function, "count" | "count_distinct") && read.is_some_and(bare)
 }
 
 /// py: `_project/project_sql_emission_rows.py:6555`
 pub fn scalar_read_realization(read: &Realization) -> std::sync::Arc<Realization> {
-    std::sync::Arc::new(Realization::new(
-        &read.tag,
-        read.storage.clone(),
-        crate::py::BoolOrStr::Bool(true),
-        read.domain.clone(),
-        read.proven_int_range,
-    ))
+    std::sync::Arc::new(
+        Realization::new(
+            &read.tag,
+            read.storage.clone(),
+            crate::py::BoolOrStr::Bool(true),
+            read.domain.clone(),
+            read.proven_int_range,
+        )
+        .from_texts([read]),
+    )
 }
 
 /// py: `_project/project_sql_emission_rows.py:6560`
@@ -8788,8 +4343,19 @@ pub fn source_realization(
     if realization.tag == "Text" {
         let kind = realization.storage.get("kind").and_then(str_of)?;
         let carrier = text_carrier(kind);
+        let mut value = (**realization).clone();
+        value.origins = (text_collation(realization).into_iter())
+            .map(|name| {
+                if ASCII_CASE.contains(&name) {
+                    "C"
+                } else {
+                    name
+                }
+                .to_owned()
+            })
+            .collect();
         if carrier == kind {
-            return Some(realization.clone());
+            return Some(std::sync::Arc::new(value));
         }
         let mut storage = dict(&[("kind", carrier)]);
         if carrier == "my_varchar" {
@@ -8798,21 +4364,44 @@ pub fn source_realization(
                 realization.storage.get("length")?.clone(),
             );
         }
-        return Some(std::sync::Arc::new(Realization::new(
-            &realization.tag,
-            storage,
-            realization.nullable.clone(),
-            realization.domain.clone(),
-            realization.proven_int_range,
-        )));
+        value.storage = storage;
+        return Some(std::sync::Arc::new(value));
+    }
+    if realization.tag == enums::TAG {
+        return Some(enums::read(realization));
+    }
+    if matches!(&*realization.tag, "Timestamp" | "Instant") {
+        // Each place more is a zero.
+        let mut value = (**realization).clone();
+        value.storage = match realization.storage.get("kind").and_then(str_of)? {
+            "my_timestamp" => microseconds("my_datetime"),
+            kind => microseconds(kind),
+        };
+        return Some(std::sync::Arc::new(value));
+    }
+    if realization.tag == "Decimal" && open_digits(&realization.storage) {
+        // A read is checked against the digits that the shape promises.
+        let mut value = (**realization).clone();
+        for key in ["precision", "scale"] {
+            (value.storage).insert(key.to_owned(), realization.domain.get(key)?.clone());
+        }
+        return Some(std::sync::Arc::new(value));
     }
     if realization.tag != "Int" {
         return Some(realization.clone());
     }
-    let bounds = signed_range(&realization.storage)?;
+    // A read of a narrow integer is a BIGINT (`char_field`).
+    let kind = realization.storage.get("kind").and_then(str_of);
+    let (storage, bounds) = match kind.and_then(narrow_int) {
+        Some((_, bounds)) => (dict(&[("kind", "my_bigint")]), bounds),
+        None => (
+            realization.storage.clone(),
+            signed_range(&realization.storage)?,
+        ),
+    };
     Some(std::sync::Arc::new(Realization::new(
         &realization.tag,
-        realization.storage.clone(),
+        storage,
         realization.nullable.clone(),
         realization.domain.clone(),
         Some(bounds),
@@ -8820,14 +4409,15 @@ pub fn source_realization(
 }
 
 /// py: `_project/project_sql_emission_rows.py:6609`
-/// Read the retained logical builtin name; never infer one.
+/// Read the retained logical builtin name, `Enum` of an `enum`; never infer one.
 pub fn value_tag(
     expression: &pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression,
 ) -> Option<String> {
-    use pietto_semantic::semantic::model::{TypeKind, ValueTypeKind};
+    use pietto_semantic::semantic::model::ValueTypeKind;
     let value_type = expression.value_type();
-    (value_type.kind == ValueTypeKind::Known && value_type.resolved_type.kind == TypeKind::Builtin)
-        .then(|| value_type.resolved_type.name.clone())
+    (value_type.kind == ValueTypeKind::Known)
+        .then(|| enums::value_tag(&value_type.resolved_type))?
+        .map(str::to_owned)
 }
 
 /// The text of a direct `Text` literal of the plan.
@@ -8861,7 +4451,6 @@ pub fn value_nullable(
 pub fn field_realization(
     field: &crate::_project::project_sql_emission_contract::BoundField,
 ) -> Option<std::sync::Arc<Realization>> {
-    use pietto_project_core::_project::model::ProjectResolvedTypeKind;
     // Both paths' fields carry their row-field evidence (`CompiledIRField.evidence`).
     let logical = match &field.field {
         crate::_project::project_sql_emission_ast::OrCompiled::Project(f) => {
@@ -8871,24 +4460,395 @@ pub fn field_realization(
             &f.evidence.resolved_type
         }
     };
-    if logical.kind != ProjectResolvedTypeKind::Builtin {
-        return None;
-    }
+    let tag = enums::field_tag(logical)?;
     let value = retained_json(&field.representation)?;
     let (storage, nullable, domain) = representation_parts(&value)?;
     source_realization(&std::sync::Arc::new(Realization::new(
-        &logical.name,
-        storage,
-        nullable,
-        domain,
-        None,
+        tag, storage, nullable, domain, None,
     )))
 }
 
-/// Whether the contract stores one field in PostgreSQL's `char(n)`. That type ignores its trailing
-/// spaces in a comparison and keeps them in a result. Each read casts it to `text`, which has none.
-pub fn char_field(field: &crate::_project::project_sql_emission_contract::BoundField) -> bool {
-    declared_storage(field).as_deref() == Some("pg_char")
+/// The cast in which a statement reads a column of a source.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ReadCast<'a> {
+    /// A `char(n)` of PostgreSQL as a `text`.
+    Text,
+    /// A time of MySQL with six decimal places.
+    Time,
+    /// An `enum` as the text of its label.
+    Label,
+    /// A MySQL integer or `YEAR` as a `BIGINT`. An unsigned one fails in `x - 6` where the result is
+    /// below 0, and a YEAR reads 24 beside it as 2024.
+    Signed,
+    /// The same of a `BIGINT UNSIGNED`, which fails for a value above 2^63 - 1, where CAST gives a
+    /// negative number.
+    Checked,
+    /// PostgreSQL's `numeric` that states no digits as the Decimal of the field, or its total: one that
+    /// these digits do not hold fails (`open_decimal_texts`), where CAST rounds it and keeps a NaN.
+    Digits(
+        &'a crate::_project::project_sql_emission_contract::BoundField,
+        DecimalType,
+    ),
+}
+
+impl ReadCast<'_> {
+    /// Whether it is that of a `numeric` without digits.
+    pub fn digits(self) -> bool {
+        matches!(self, Self::Digits(..))
+    }
+
+    /// Whether it is that of an integer.
+    pub fn whole(self) -> bool {
+        matches!(self, Self::Signed | Self::Checked)
+    }
+    /// The cast in a guard's second value (`bare`), which never fails.
+    pub fn under(self, bare: bool) -> Self {
+        match self {
+            Self::Checked if bare => Self::Signed,
+            cast => cast,
+        }
+    }
+}
+
+/// MySQL's integer types, but for SMALLINT, INT and BIGINT, whose arithmetic is that of a BIGINT and
+/// whose values each cast gives; with the least and the greatest value that a contract can state of a
+/// column. Each read casts them (`char_field`).
+pub const NARROW_INTS: &[(&str, (i64, i64))] = &[
+    ("my_tinyint", (-128, 127)),
+    ("my_mediumint", (-8_388_608, 8_388_607)),
+    ("my_utinyint", (0, 255)),
+    ("my_usmallint", (0, 65_535)),
+    ("my_umediumint", (0, 16_777_215)),
+    ("my_uint", (0, 4_294_967_295)),
+    ("my_ubigint", (0, i64::MAX)),
+    ("my_year", (0, 2155)),
+];
+
+/// The entry of a storage kind in `NARROW_INTS`.
+pub fn narrow_int(kind: &str) -> Option<(&'static str, (i64, i64))> {
+    NARROW_INTS.iter().find(|(name, _)| *name == kind).copied()
+}
+
+/// The least and the greatest value of a source column of an Int storage.
+pub fn stored_range(storage: &Dict) -> Option<(i64, i64)> {
+    let kind = crate::_project::project_sql_emission_contract::str_of(storage.get("kind")?)?;
+    (narrow_int(kind).map(|(_, range)| range)).or_else(|| signed_range(storage))
+}
+
+/// The cast of each read of one field, if it has one. PostgreSQL's `char(n)` ignores its trailing spaces in a
+/// comparison and keeps them in a result; `text` has none. MySQL looks an index up by the other side
+/// of a comparison, which it rounds to the type of the column: a `DATETIME` of fewer than six places
+/// would find another second, and a `TIMESTAMP` holds 1970 to 2038 alone. A `DATETIME(6)` holds each
+/// value. It compares an ENUM by the letters of its own collation.
+// server fault: rounded-index-key
+pub fn char_field(
+    field: &crate::_project::project_sql_emission_contract::BoundField,
+) -> Option<ReadCast<'_>> {
+    match declared_storage(field)?.as_str() {
+        "pg_char" => Some(ReadCast::Text),
+        "pg_numeric" => {
+            let (storage, _, domain) =
+                representation_parts(&retained_json(&field.representation)?)?;
+            let [precision, scale] = ["precision", "scale"].map(|k| domain.get(k).and_then(int_of));
+            let digits = DecimalType {
+                precision: precision?,
+                scale: scale?,
+            };
+            open_digits(&storage).then_some(ReadCast::Digits(field, digits))
+        }
+        "my_enum" => Some(ReadCast::Label),
+        "my_ubigint" => Some(ReadCast::Checked),
+        kind if narrow_int(kind).is_some() => Some(ReadCast::Signed),
+        _ => narrow_time(field).map(|_| ReadCast::Time),
+    }
+}
+
+/// The decimal places of the seconds of a MySQL column that does not hold each time, and whether it
+/// is a `TIMESTAMP`; None for any other column.
+fn narrow_time(
+    field: &crate::_project::project_sql_emission_contract::BoundField,
+) -> Option<(i64, bool)> {
+    let (storage, _, _) = representation_parts(&retained_json(&field.representation)?)?;
+    let kind = |kind| storage.get("kind").is_some_and(|k| str_is(k, kind));
+    let places = storage.get("fractional_seconds").and_then(int_of)?;
+    (kind("my_timestamp") || kind("my_datetime") && places < 6)
+        .then(|| (places, kind("my_timestamp")))
+}
+
+/// The column that a value is.
+fn read_column(value: &RowValue) -> Option<&StageColumn> {
+    match value {
+        RowValue::SQLStageReference(read) => Some(&*read.column),
+        RowValue::SQLCapturedReference(read) => Some(&*read.column),
+        _ => None,
+    }
+}
+
+/// Whether a value is a column that `is None` reads as it is (`StageColumn::open_digits`).
+pub fn open_column(value: &RowValue) -> bool {
+    read_column(value).is_some_and(StageColumn::open_digits)
+}
+
+/// Whether a `numeric` without digits stands as it is beside `other` in a test: PostgreSQL compares
+/// exact numbers by their values. A Float takes the value of the field.
+fn beside_digits(other: &Realization) -> bool {
+    matches!(&*other.tag, "Int" | "Decimal")
+}
+
+/// Whether an operation reads a `numeric` without digits as the Decimal of its field, which fails the
+/// statement for a value that has other digits.
+pub fn checks_digits(ast: &Ast, operation: &SQLOperation) -> bool {
+    (operation.operands.iter().enumerate())
+        .any(|(at, operand)| open_column(operand) && !whole_time(ast, operation, at, false))
+}
+
+/// The column of `narrow_time` that a value is.
+fn time_column(value: &RowValue) -> Option<(i64, bool)> {
+    read_column(value)?.time()
+}
+
+/// The least and the greatest value of the narrow integer column that a value is.
+pub fn whole_range(value: &RowValue) -> Option<(i64, i64)> {
+    Some(read_column(value)?.whole()?.1)
+}
+
+/// `holds_time` of a column and a value beside it; any other column holds what it is compared with.
+pub fn time_held(ast: &Ast, column: &RowValue, value: &RowValue) -> bool {
+    time_column(column).is_none_or(|of| holds_time(ast, of, value))
+}
+
+/// Whether the type of a column of `narrow_time` holds `value`: a time that the query writes, the
+/// midnight of a `Date`, or a column of no more places.
+fn holds_time(ast: &Ast, (places, stamp): (i64, bool), value: &RowValue) -> bool {
+    use pietto_plan::_project::project_sql_emission_parameters::PyValue;
+    use pietto_plan::py::SQLLiteralOrSQLParameter;
+    use pietto_semantic::semantic::constants::_temporal;
+    if let Some((others, other_stamp)) = time_column(value) {
+        return others <= places && !stamp && !other_stamp;
+    }
+    if !stamp && realization_of(ast, value, "mysql").tag == "Date" {
+        return true;
+    }
+    let time = match value {
+        RowValue::SQLOperation(call) if call.original.callee_name() == Some("instant") => {
+            call.operands.first()
+        }
+        value => Some(value),
+    };
+    let Some(RowValue::SQLAnchor(anchor)) = time else {
+        return false;
+    };
+    let SQLLiteralOrSQLParameter::SQLLiteral(literal) = &anchor.operand else {
+        return false;
+    };
+    let time = match &literal.value {
+        PyValue::Datetime(time) => Some(*time),
+        PyValue::Str(_) => (literal_text(ast, &RowValue::SQLAnchor(anchor.clone())))
+            .and_then(|text| _temporal("Timestamp", &text))
+            .and_then(|time| match PyValue::from(&time) {
+                PyValue::Datetime(time) => Some(time),
+                _ => None,
+            }),
+        _ => None,
+    };
+    let unit = 10_u32.pow(u32::try_from(6 - places).unwrap_or(6));
+    time.is_some_and(|time| {
+        time.microsecond % unit == 0 && (!stamp || (1971..2038).contains(&time.date.year))
+    })
+}
+
+/// Whether a narrow integer column, of the storage `kind`, stands without its cast beside an Int:
+/// MySQL compares every two integers by their values, but turns a constant beside a YEAR into a
+/// year: 24 into 2024.
+fn beside_whole(kind: &str, beside: Option<&str>, other: &Realization) -> bool {
+    other.tag == "Int" && (kind != "my_year" || beside == Some(kind))
+}
+
+/// Whether the SQL holds the number `value`, one of the years that a YEAR has. A bound literal can be
+/// another number when the statement runs.
+fn written_year(value: &RowValue) -> bool {
+    use pietto_plan::_project::project_sql_emission_parameters::PyValue;
+    use pietto_plan::py::SQLLiteralOrSQLParameter;
+    let RowValue::SQLAnchor(anchor) = value else {
+        return false;
+    };
+    let SQLLiteralOrSQLParameter::SQLLiteral(literal) = &anchor.operand else {
+        return false;
+    };
+    let years = pyvalue::PyInt::from(1901)..=pyvalue::PyInt::from(2155);
+    matches!(&literal.value, PyValue::Int(year) if years.contains(year))
+}
+
+/// Which of the value and the column of `x in relation` stand without their casts (`beside_whole`,
+/// `beside_digits`).
+pub fn whole_members(ast: &Ast, operand: &RowValue, target: &SQLBlockTarget) -> [bool; 2] {
+    let Some((_, column)) = block_read_column(target) else {
+        return [false; 2];
+    };
+    let open = [
+        open_column(operand),
+        block_char_source(target, 0).is_some_and(ReadCast::digits),
+    ];
+    if open.contains(&true) {
+        let value = realization_of(ast, operand, "postgres");
+        return [
+            open[0] && beside_digits(&column),
+            open[1] && beside_digits(&value),
+        ];
+    }
+    let value = realization_of(ast, operand, "mysql");
+    let kinds = [
+        (read_column(operand).and_then(StageColumn::whole)).map(|(kind, _)| kind),
+        block_whole(target),
+    ];
+    let bare = |at: usize, other| {
+        kinds[at].is_some_and(|kind: &str| beside_whole(kind, kinds[1 - at], other))
+    };
+    [bare(0, &column), bare(1, &value)]
+}
+
+/// The storage of the narrow integer that is the one column of `target`.
+fn block_whole(target: &SQLBlockTarget) -> Option<&'static str> {
+    if target.source.is_none() {
+        let (_, read) = *unit_outputs(target_unit(target)).first()?;
+        return Some(read.whole()?.0);
+    }
+    let [field] = source_fields(target)? else {
+        return None;
+    };
+    Some(narrow_int(&declared_storage(field)?)?.0)
+}
+
+/// Whether each side of an equality of two columns stands without its cast (`beside_whole`,
+/// `beside_digits`).
+pub fn whole_sides(left: &StageColumn, right: &StageColumn) -> [bool; 2] {
+    let bare = |column: &StageColumn, other: &StageColumn| {
+        let beside = other.whole().map(|(kind, _)| kind);
+        column.open_digits() && beside_digits(other.realization())
+            || (column.whole())
+                .is_some_and(|(kind, _)| beside_whole(kind, beside, other.realization()))
+    };
+    [bare(left, right), bare(right, left)]
+}
+
+/// Whether a test reads the column at `position` without the cast of `char_field`, so that an index
+/// serves it: in a null test, an integer beside Ints (`beside_whole`), a `numeric` without digits
+/// beside exact numbers (`beside_digits`), a time beside values that the
+/// column's type holds, and a DATETIME also in a comparison by order, as a bound of a range, in an `in` of several options and in the forms of
+/// `time_test`, whose operands are `keyed`. MySQL rounds the bounds of an index range too, but tests
+/// the rows again; no `Timestamp` is so late that it would leave the year 9999. An ENUM stands so
+/// beside labels (`enums::beside_labels`).
+pub fn whole_time(ast: &Ast, value: &SQLOperation, position: usize, keyed: bool) -> bool {
+    let operands = &value.operands;
+    let mut others = (operands.iter().enumerate()).filter(|(at, _)| *at != position);
+    let column = operands.get(position).and_then(read_column);
+    let test = matches!(
+        &*value.kind,
+        "comparison" | "membership" | "between" | "null_test"
+    );
+    if column.is_some_and(StageColumn::open_digits) {
+        return test
+            && others.all(|(_, other)| beside_digits(&realization_of(ast, other, "postgres")));
+    }
+    if let Some((kind, _)) = column.and_then(StageColumn::whole) {
+        // Of an `in` of several options, one of them a column, MySQL compares the 64 bits, so -1 is
+        // 2^64 - 1. No other unsigned type has a value with the bits of a negative one.
+        // server fault: in-list-without-signs
+        let bits = kind == "my_ubigint" && value.kind == "membership" && operands.len() > 2;
+        if bits && (position > 0 || operands.iter().skip(1).any(_reads_row)) {
+            return false;
+        }
+        return test
+            && others.all(|(_, other)| {
+                let beside = read_column(other).and_then(StageColumn::whole);
+                let value = realization_of(ast, other, "mysql");
+                beside_whole(kind, beside.map(|(kind, _)| kind), &value)
+                    || kind == "my_year" && written_year(other)
+            });
+    }
+    let Some(of) = operands.get(position).and_then(time_column) else {
+        return enums::beside_labels(value, position);
+    };
+    let tested_again = match value.kind.as_str() {
+        "comparison" => matches!(value.original.operator(ast), Some("<" | "<=" | ">" | ">=")),
+        "membership" => operands.len() > 2,
+        "between" => position > 0,
+        _ => false,
+    };
+    !of.1 && (keyed || tested_again) || others.all(|(_, other)| holds_time(ast, of, other))
+}
+
+/// Whether an operation checks the column at `position` (`checked`).
+pub fn checks_column(ast: &Ast, value: &SQLOperation, position: usize) -> bool {
+    let read = value.operands.get(position).and_then(read_column);
+    read.is_some_and(checked) && !whole_time(ast, value, position, false)
+}
+
+/// Whether a read checks the range of an Int or the digits of a Decimal.
+pub fn checked(column: &StageColumn) -> bool {
+    matches!(
+        column.char_source(),
+        Some(ReadCast::Checked | ReadCast::Digits(..))
+    )
+}
+
+/// The form of an equality or a range that compares a DATETIME column with a time that its type may
+/// not hold, for a place where rows are `kept`; `Plain` for any other test. MySQL rounds that time to
+/// look it up in an index over the column, and drops the test of an equality, as it reads a BETWEEN
+/// of two equal constants.
+// server fault: rounded-index-key
+pub fn time_test(ast: &Ast, value: &SQLOperation, kept: Kept) -> ZeroTest {
+    let operands = value.operands.as_slice();
+    let negated = match (value.kind.as_str(), value.original.operator(ast)) {
+        ("comparison", Some("==")) => false,
+        ("comparison", Some("!=")) => true,
+        ("membership", _) if operands.len() == 2 => value.original.negated(ast),
+        ("between", _) => false,
+        _ => return ZeroTest::Plain,
+    };
+    let rounds = |at: usize| {
+        (operands.get(at).and_then(time_column)).is_some_and(|(_, stamp)| !stamp)
+            && !whole_time(ast, value, at, false)
+    };
+    if kept != if negated { Kept::False } else { Kept::True } {
+        return ZeroTest::Plain;
+    }
+    match (value.kind.as_str(), operands) {
+        ("between", _) if rounds(0) => ZeroTest::Bounds,
+        ("between", _) => ZeroTest::Plain,
+        (_, [_, other]) if rounds(0) && !_reads_row(other) => ZeroTest::Listed { reversed: false },
+        (_, [other, _]) if rounds(1) && !_reads_row(other) => ZeroTest::Listed { reversed: true },
+        ("comparison", _)
+            if !negated && (rounds(0) || rounds(1)) && operand_places(operands).is_some() =>
+        {
+            ZeroTest::Twice
+        }
+        _ => ZeroTest::Plain,
+    }
+}
+
+/// The decimal places of the seconds of two DATETIME columns, of which one is of `narrow_time`; None
+/// beside a TIMESTAMP, which each read casts.
+pub fn time_places(left: &StageColumn, right: &StageColumn) -> Option<[i64; 2]> {
+    let of = [left.time(), right.time()];
+    (of.iter().any(Option::is_some) && !of.iter().flatten().any(|(_, stamp)| *stamp))
+        .then(|| of.map(|of| of.map_or(6, |(places, _)| places)))
+}
+
+/// Whether the column `side` of two of these `time_places` holds each value of the other one.
+pub fn holds_other(places: Option<[i64; 2]>, side: usize) -> bool {
+    places.is_some_and(|places| places[side] >= places[1 - side])
+}
+
+/// `time_places` of the operands of `ZeroTest::Twice`.
+pub fn operand_places(operands: &[RowValue]) -> Option<[i64; 2]> {
+    let [left, right] = operands else { return None };
+    let column = |value: &RowValue| match value {
+        RowValue::SQLStageReference(read) => Some(read.column.clone()),
+        RowValue::SQLCapturedReference(read) => Some(read.column.clone()),
+        _ => None,
+    };
+    time_places(&*column(left)?, &*column(right)?)
 }
 
 /// Whether a source column is a `char(n)`. A statement that reads its sources in CTEs of their own
@@ -8903,6 +4863,27 @@ pub fn char_column(
             Some("pg_char" | "my_char")
         )
     })
+}
+
+/// Whether a source column needs a COLLATE to compare or order by code points. A statement that
+/// reads its sources in CTEs of their own writes it there; MySQL's cast of a `char_column` ends in
+/// one.
+pub fn collated_column(
+    source: &crate::_project::project_sql_emission_contract::BoundSource,
+    column: &str,
+) -> bool {
+    (source.fields.iter().filter(|field| field.column == column)).any(|field| {
+        declared_storage(field).as_deref() != Some("my_char")
+            && field_realization(field).is_some_and(|real| own_collation(&real))
+    })
+}
+
+/// Whether a storage is that of a `numeric` which states no digits.
+pub fn open_digits(storage: &Dict) -> bool {
+    storage
+        .get("kind")
+        .is_some_and(|kind| str_is(kind, "pg_numeric"))
+        && matches!(storage.get("precision"), Some(pyvalue::json::Value::Null))
 }
 
 /// The storage kind that the contract gives one field.
@@ -8923,6 +4904,7 @@ pub fn declared_storage(
 /// again, but a range up to `ab ` ends at `ab` and loses the rows that hold `ab` and a tab, and a
 /// MIN or MAX without GROUP BY takes the row that the lookup finds. Other columns can stand for
 /// such a column in a lookup: those of a set or of an equality.
+// server fault: char-key-without-its-end
 pub fn char_sources(
     family: &str,
     sources: &[std::sync::Arc<crate::_project::project_sql_emission_contract::BoundSource>],
@@ -8930,6 +4912,16 @@ pub fn char_sources(
     family == "mysql"
         && (sources.iter().flat_map(|source| &source.fields))
             .any(|field| declared_storage(field).as_deref() == Some("my_char"))
+}
+
+/// Whether each Text column of the sources of a PostgreSQL statement has the very collation that
+/// `binary_collate` names, so that an index over it serves a comparison with such a value.
+pub fn binary_sources(
+    sources: &[std::sync::Arc<crate::_project::project_sql_emission_contract::BoundSource>],
+) -> bool {
+    (sources.iter().flat_map(|source| &source.fields))
+        .filter_map(|field| field_realization(field))
+        .all(|real| text_collation(&real).is_none_or(|name| name == "C"))
 }
 
 /// Whether an ordered comparison of `operands` must keep MySQL from an index lookup for the Text
@@ -8960,6 +4952,7 @@ pub fn char_range(char_sources: bool, operands: &[RowValue], position: usize) ->
 
 /// Whether MySQL could take a MIN or MAX of this body from an index lookup for a `char(n)` column:
 /// it has no GROUP BY, and it or a stage below has a condition.
+// server fault: char-key-without-its-end
 pub fn char_extreme(
     char_sources: bool,
     body: &crate::_project::project_sql_emission_ast::RowBody,
@@ -9043,7 +5036,7 @@ pub fn constant_realization(
     };
     use pietto_plan::_project::project_sql_plan::Raised;
     use pietto_plan::py::SQLNullOrSQLAnchorOrSQLUnary as C;
-    use pietto_semantic::semantic::model::{EffectiveNullability, TypeKind, ValueTypeKind};
+    use pietto_semantic::semantic::model::{EffectiveNullability, ValueTypeKind};
     let constant =
         constant_of(value).ok_or_else(|| Raised::value_error("expected a constant row value"))?;
     let original = match &constant {
@@ -9054,18 +5047,19 @@ pub fn constant_realization(
                     "'NoneType' object has no attribute 'kind'",
                 )
             })?;
-            if value_type.kind != ValueTypeKind::Known
-                || value_type.resolved_type.kind != TypeKind::Builtin
-                || value_type.nullability != EffectiveNullability::Nullable
-            {
+            let tag = enums::value_tag(&value_type.resolved_type).filter(|_| {
+                value_type.kind == ValueTypeKind::Known
+                    && value_type.nullability == EffectiveNullability::Nullable
+            });
+            let Some(tag) = tag else {
                 return Err(Raised::new(
                     "ValueError",
                     "compiled typed NULL requires a known nullable builtin",
                 ));
-            }
+            };
             let typed_null = || dict(&[("kind", "typed_null")]);
             return Ok(realized(
-                &value_type.resolved_type.name,
+                tag,
                 typed_null(),
                 &crate::py::BoolOrStr::Bool(true),
                 typed_null(),
@@ -9075,6 +5069,15 @@ pub fn constant_realization(
             // A Text literal that `_civil_operands` casts to the type it spells.
             if let Some(tag) = parameters::civil_tag(&anchor.physical_type) {
                 return parameter_realization(family, tag, false, false, &PyValue::None, None);
+            }
+            if let Some(of) = &anchor.label {
+                let never = crate::py::BoolOrStr::Bool(false);
+                return Ok(realized(
+                    enums::TAG,
+                    of.storage.clone(),
+                    &never,
+                    of.domain.clone(),
+                ));
             }
             &anchor.original
         }
@@ -9088,17 +5091,21 @@ pub fn constant_realization(
         .ok_or_else(|| Raised::value_error("invalid literal representation"))?;
     let proven = match (tag, &result) {
         ("Int", PyValue::Int(n)) => {
-            let n: i64 = n
-                .decimal_unlimited()
-                .parse()
+            let written = n.decimal_unlimited();
+            let n: i64 = (written.parse())
                 .map_err(|_| Raised::value_error("integer literal outside its storage"))?;
-            Some((n, n))
+            let any = (original.value_type())
+                .is_some_and(|value_type| counts_as_any_int(value_type, &written));
+            Some(if any { (i64::MIN, i64::MAX) } else { (n, n) })
         }
         _ => None,
     };
-    Ok(std::sync::Arc::new(Realization::new(
-        tag, storage, nullable, domain, proven,
-    )))
+    let mut realization = Realization::new(tag, storage, nullable, domain, proven);
+    realization.varies = matches!(
+        parameters::value_nodes(&constant).last(),
+        Some(parameters::ValueNode::SQLParameter(_))
+    );
+    Ok(std::sync::Arc::new(realization))
 }
 
 /// py: `_project/project_sql_emission_rows.py:6663`
@@ -9140,9 +5147,243 @@ pub fn _interval(operator: &str, left: &(i64, i64), right: &(i64, i64)) -> (i128
 }
 
 /// py: `_project/project_sql_emission_rows.py:6685`
-/// `domain.get(key)` for encoding, collation and padding (`None` for a missing key or None).
+/// `domain.get(key)` for encoding, collation and padding (`None` for a missing key or None):
+/// the profile that SQL compares the value in. For a column whose contract declares another
+/// collation of its character set that is the binary one, which `text_collates` writes.
 pub fn _text_domain(realization: &Realization) -> [Option<&pyvalue::json::Value>; 3] {
-    ["encoding", "collation", "padding"].map(|key| get(&realization.domain, key))
+    static PROFILES: std::sync::LazyLock<Vec<[pyvalue::json::Value; 3]>> =
+        std::sync::LazyLock::new(|| {
+            let profile = |(_, p): &(&str, &[&str])| [p[0], p[1], p[2]].map(str_value);
+            TEXT_PROFILE.iter().map(profile).collect()
+        });
+    let declared = ["encoding", "collation", "padding"].map(|key| get(&realization.domain, key));
+    match text_family(&realization.domain) {
+        Some(family) => PROFILES[family].each_ref().map(Some),
+        None => declared,
+    }
+}
+
+/// The collations of PostgreSQL and of MySQL that compare and order Text by its code points
+/// (`docs/project-package.md`).
+pub const BINARY_COLLATIONS: [&[&str]; 2] = [
+    &["C", "POSIX", "ucs_basic", "pg_c_utf8"],
+    &["utf8mb4_0900_bin"],
+];
+
+/// Those of them under which PostgreSQL's `lower` and `upper` change ASCII letters alone.
+const ASCII_CASE: &[&str] = &["C", "POSIX", "ucs_basic"];
+
+/// The collation that PostgreSQL's `lower` and `upper` of this Text have to name: the one of the
+/// column that it comes from, where its own SQL no longer has it.
+pub fn case_collation<'a>(family: &str, value: &'a Realization) -> Option<&'a str> {
+    let origin = value.origins.first().filter(|_| family == "postgres")?;
+    (origin != "C" && text_collation(value) != Some(origin)).then_some(origin)
+}
+
+/// The position in `TEXT_PROFILE` of the family whose Text column this domain describes.
+fn text_family(domain: &Dict) -> Option<usize> {
+    let [encoding, collation, padding] =
+        ["encoding", "collation", "padding"].map(|key| get(domain, key));
+    let (encoding, collation, padding) = (encoding?, collation?, padding?);
+    let family = (TEXT_PROFILE.iter()).position(|(_, p)| str_is(encoding, p[0]))?;
+    let pyvalue::json::Value::Str(name) = collation else {
+        return None;
+    };
+    let name = name.as_str()?;
+    let binary = BINARY_COLLATIONS[family].contains(&name);
+    // As the catalog spells it: the check statement compares it without letter case and trailing
+    // blanks on MySQL, the execution route byte for byte.
+    let known = if family == 0 {
+        !name.is_empty()
+    } else {
+        name.starts_with("utf8mb4_")
+            && (name.bytes()).all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_'))
+    };
+    // Only a MySQL collation pads.
+    let padded =
+        str_is(padding, "NO PAD") || family == 1 && !binary && str_is(padding, "PAD SPACE");
+    (known && padded).then_some(family)
+}
+
+/// Whether a contract's Text domain names a collation of the family's character set.
+pub fn declared_text(family: &str, domain: &Dict) -> bool {
+    text_family(domain).is_some_and(|position| TEXT_PROFILE[position].0 == family)
+}
+
+/// The collation that a Text value's own SQL has.
+pub fn text_collation(realization: &Realization) -> Option<&str> {
+    match get(&realization.domain, "collation") {
+        Some(pyvalue::json::Value::Str(name)) if realization.tag == "Text" => name.as_str(),
+        _ => None,
+    }
+}
+
+/// Whether a key of this value needs a COLLATE to compare or order by code points.
+pub fn own_collation(realization: &Realization) -> bool {
+    text_collation(realization)
+        .zip(text_family(&realization.domain))
+        .is_some_and(|(name, family)| !BINARY_COLLATIONS[family].contains(&name))
+}
+
+/// The COLLATE that makes a target compare Text by its code points.
+pub fn binary_collate(family: &str) -> &'static str {
+    if family == "mysql" {
+        " COLLATE utf8mb4_0900_bin"
+    } else {
+        " COLLATE \"C\""
+    }
+}
+
+/// What an operation does with its Text operands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextUse {
+    /// `==`, `!=`, `in`, JOIN keys and what tests a part of a Text for equality.
+    Equal,
+    /// `<`, `<=`, `>`, `>=`, `between`, `like` and `matches`.
+    Order,
+    /// One result of several values, such as `concat` or a conditional.
+    Mix,
+    /// The result of `string_agg`, which has the binary collation.
+    Join,
+}
+
+/// Which Text operands take `binary_collate`. `None` is an operand that has one in its SQL
+/// already, a literal or a parameter, or is no Text; where only one operand has none, the
+/// others' decides. A MySQL equality compares by the collation of its operands, as an order does,
+/// and one that both have needs no COLLATE: under it a column joins no key of a relation that MySQL
+/// stores, and no other equality of the same value. PostgreSQL's deterministic collations agree
+/// about equality, but it refuses (42P22) to choose between two.
+pub fn text_collates(family: &str, r#use: TextUse, operands: &[Option<&Realization>]) -> Vec<bool> {
+    let own = |r: &&Realization| text_collation(r).is_some();
+    let columns: Vec<_> = operands.iter().flatten().copied().filter(own).collect();
+    let name = |r: &Realization| text_collation(r).map(str::to_owned);
+    let mixed = columns
+        .windows(2)
+        .any(|pair| name(pair[0]) != name(pair[1]));
+    let canonical = if family == "mysql" {
+        "utf8mb4_0900_bin"
+    } else {
+        "C"
+    };
+    let takes = |r: &Realization| match (family, r#use) {
+        ("mysql", TextUse::Equal) | (_, TextUse::Order) if own_collation(r) => true,
+        (_, TextUse::Join) => text_collation(r) != Some(canonical),
+        _ => mixed && text_collation(r) != Some(canonical),
+    };
+    operands
+        .iter()
+        .map(|operand| {
+            columns.len() > 1 && operand.is_some_and(|r| text_collation(r).is_some() && takes(r))
+        })
+        .collect()
+}
+
+/// Whether the column of one operand of a set takes `binary_collate`: where the set compares its
+/// rows (`compares`), a column of another collation, and one that differs from the other `inputs`.
+pub fn set_collates(
+    family: &str,
+    compares: bool,
+    column: Option<&Realization>,
+    inputs: &[Option<&Realization>],
+) -> bool {
+    let canonical = if family == "mysql" {
+        "utf8mb4_0900_bin"
+    } else {
+        "C"
+    };
+    column.is_some_and(|column| {
+        let name = text_collation(column);
+        compares && own_collation(column)
+            || name.is_some_and(|name| name != canonical)
+                && inputs
+                    .iter()
+                    .flatten()
+                    .any(|input| text_collation(input) != name)
+    })
+}
+
+/// The operands of one operation, as `text_collates` reads them.
+pub fn text_operands(
+    ast: &Ast,
+    family: &str,
+    operands: &[RowValue],
+) -> Vec<Option<std::sync::Arc<Realization>>> {
+    let written = |value: &RowValue| {
+        matches!(
+            value,
+            RowValue::SQLNull(_)
+                | RowValue::SQLAnchor(_)
+                | RowValue::SQLUnary(_)
+                | RowValue::SQLParameterRead(_)
+        )
+    };
+    operands
+        .iter()
+        .map(|value| (!written(value)).then(|| realization_of(ast, value, family)))
+        .collect()
+}
+
+/// Whether the literal or parameter at `position` stands without the binary COLLATE on PostgreSQL,
+/// which would shut out an index of the column beside it: every other value of the comparison has a
+/// collation of its own SQL, and an order is by code points under it. Equality is so under each.
+pub fn plain_text(ast: &Ast, family: &str, operation: &SQLOperation, position: usize) -> bool {
+    let ordered = match (operation.kind.as_str(), operation.original.operator(ast)) {
+        ("membership", _) | ("comparison", Some("==" | "!=")) => false,
+        ("between", _) | ("comparison", Some("<" | "<=" | ">" | ">=")) => true,
+        _ => return false,
+    };
+    if family != "postgres" {
+        return false;
+    }
+    let operands = text_operands(ast, family, &operation.operands);
+    let gives = |value: &std::sync::Arc<Realization>| {
+        text_collation(value).is_some() && !(ordered && own_collation(value))
+    };
+    operands.get(position).is_some_and(Option::is_none)
+        && operands.iter().any(Option::is_some)
+        && operands.iter().flatten().all(gives)
+}
+
+/// The close of a constant, without its COLLATE where it is a `plain_text`.
+pub fn uncollated(suffix: &str, plain: bool) -> &str {
+    let bare = suffix.strip_suffix(binary_collate("postgres"));
+    bare.filter(|_| plain).unwrap_or(suffix)
+}
+
+/// `text_collates` of the operands of one operation.
+pub fn operand_collates(
+    ast: &Ast,
+    family: &str,
+    r#use: TextUse,
+    operands: &[RowValue],
+) -> Vec<bool> {
+    let realizations = text_operands(ast, family, operands);
+    let realizations: Vec<_> = realizations.iter().map(Option::as_deref).collect();
+    text_collates(family, r#use, &realizations)
+}
+
+/// A Text result of these values with the collation that its SQL has: the one of the values that
+/// have a collation, or the binary one where they differ or a literal decides.
+fn collated_result(
+    result: std::sync::Arc<Realization>,
+    values: &[std::sync::Arc<Realization>],
+) -> std::sync::Arc<Realization> {
+    let origins = values.iter().map(|value| &**value);
+    let result = std::sync::Arc::new((*result).clone().from_texts(origins));
+    let mut texts = (values.iter()).filter(|value| text_collation(value).is_some());
+    let Some(first) = texts.next() else {
+        return result;
+    };
+    if texts.any(|value| text_collation(value) != text_collation(first)) {
+        return result;
+    }
+    let mut collated = (*result).clone();
+    for key in ["collation", "padding"] {
+        if let Some(value) = get(&first.domain, key) {
+            collated.domain.insert(key.to_owned(), value.clone());
+        }
+    }
+    std::sync::Arc::new(collated)
 }
 
 /// py: `_project/project_sql_emission_rows.py:6691`
@@ -9318,16 +5559,37 @@ pub fn _binding_text_result(
     {
         return None;
     }
-    let storage = if family == "postgres" {
-        dict(&[("kind", "pg_text")])
-    } else {
-        storages[1].clone()
-    };
-    let mut realization = Realization::new("Text", storage, nullable.clone(), domain.clone(), None);
+    let mut domain = domain.clone();
+    for (key, text) in ["collation", "padding"]
+        .iter()
+        .zip(&expected.unwrap_or_default()[1..])
+    {
+        domain.insert((*key).to_owned(), str_value(text));
+    }
+    let storage = storages.into_iter().next_back()?;
+    let mut realization = Realization::new("Text", storage, nullable.clone(), domain, None);
     realization.binding = true;
     realization.obligation = Some(TEXT_WIDTH_OBLIGATION.to_owned());
-    realization.proven_characters = value.proven_characters;
-    Some(std::sync::Arc::new(realization))
+    Some(waiting(realization, value.proven_most))
+}
+
+/// `text`, whose width waits for a binding and is at least `most`: past a `VARCHAR` it is a `TEXT`.
+fn waiting(mut text: Realization, most: Option<i128>) -> std::sync::Arc<Realization> {
+    text.proven_most = most;
+    if most > Some(MYSQL_VARCHAR_CHARACTERS) && text.storage.contains_key("length") {
+        text.storage = dict(&[("kind", "my_utf8mb4_text")]);
+    }
+    std::sync::Arc::new(text)
+}
+
+/// The most characters of a Text or the greatest number of an Int in the query itself, where a
+/// header parameter has no characters and is no number.
+pub fn written_most(value: &Realization) -> Option<i128> {
+    value.proven_most.or_else(|| match value.tag.as_str() {
+        _ if value.binding => Some(0),
+        "Int" => proven_int_bounds(value).map(|(_, most)| most.into()),
+        _ => get(&value.domain, "max_characters").and_then(int_wide),
+    })
 }
 
 /// `result`, one of the Texts `branches`: while its width waits for a binding, it can still be as
@@ -9340,24 +5602,21 @@ fn _of_branches(
     if !result.binding {
         return Some(result);
     }
-    let mut waiting = (*result).clone();
-    waiting.proven_characters = (branches.iter())
-        .filter_map(|branch| {
-            let proven = get(&branch.domain, "max_characters").and_then(int_wide);
-            proven.max(branch.proven_characters)
-        })
-        .max();
-    Some(std::sync::Arc::new(waiting))
+    let most = (branches.iter()).filter_map(|branch| written_most(branch));
+    Some(waiting((*result).clone(), most.max()))
 }
 
-/// The Text result of a call whose width the binding of a header parameter fixes.
+/// The Text result of a call whose width the binding of a header parameter fixes: at least `most`
+/// characters.
 pub(super) fn deferred_text(
     family: &str,
     value: &Realization,
     nullable: &crate::py::BoolOrStr,
+    most: Option<i128>,
 ) -> Option<std::sync::Arc<Realization>> {
     let mut open = value.clone();
     open.binding = true;
+    open.proven_most = most;
     for map in [&mut open.domain, &mut open.storage] {
         for key in ["max_characters", "length"] {
             if let Some(width) = map.get_mut(key) {
@@ -9492,7 +5751,8 @@ pub fn _int_carrier_result(
             value.proven_int_range,
         );
         realization.binding = binding;
-        return Some(std::sync::Arc::new(realization));
+        realization.proven_most = binding.then(|| written_most(value)).flatten();
+        return Some(std::sync::Arc::new(realization).varying(values));
     }
     let low = bounds.iter().map(|(_, c)| c.0).min().expect("bounds");
     let high = bounds.iter().map(|(_, c)| c.1).max().expect("bounds");
@@ -9510,7 +5770,11 @@ pub fn _int_carrier_result(
         )])
     };
     let checked = _checked_int(Some(&storage), low, high, nullable.clone())?;
-    Some(with_binding(&checked, binding))
+    let mut checked = (*checked).clone();
+    checked.binding = binding;
+    let most = (bounds.iter()).filter_map(|(value, _)| written_most(value));
+    checked.proven_most = most.max().filter(|_| binding);
+    Some(std::sync::Arc::new(checked).varying(values))
 }
 
 /// Opaque values are identified by both their physical storage and
@@ -9628,29 +5892,52 @@ pub fn rendered_operand_order(kind: &str, count: usize) -> Vec<usize> {
 
 /// The operand positions in the order that the SQL writes them, and whether it wrote each before:
 /// the SQL of these calls repeats one. The order holds for an operand that holds a placeholder,
-/// which MySQL's `lpad` reads once, from its derived table; `constant_width` is whether a
-/// constant gives the width of a `lpad`, which PostgreSQL then casts without a guard.
+/// which MySQL's `lpad` reads once, from its derived table; `form` is 1 where a constant gives
+/// the width of a `lpad`, which PostgreSQL then casts without a guard, or the week as the unit of a
+/// `date_trunc` of a value that holds a placeholder, the one unit with a guard, and how often an
+/// `instant` in a named zone reads its time again.
 pub fn written_operand_order(
     family: &str,
     kind: &str,
     callee: Option<&str>,
     tag: &str,
     count: usize,
-    constant_width: bool,
+    form: usize,
 ) -> Vec<(usize, bool)> {
     let mysql = family == "mysql";
+    let constant = form == 1;
     let order = match (callee, count) {
         (Some("starts_with" | "ends_with"), 2) => vec![0, 1, 1],
         (Some("lpad"), 3) if mysql => vec![2, 0, 1],
-        (Some("lpad"), 3) if constant_width => vec![0, 1, 0, 0, 1, 2],
+        (Some("lpad"), 3) if constant => vec![0, 1, 0, 0, 1, 2],
         (Some("lpad"), 3) => vec![0, 1, 0, 0, 1, 1, 0, 1, 0, 1, 2],
+        (Some("date_trunc"), 2) if constant && mysql => vec![0, 1, 1],
+        (Some("date_trunc"), 2) if constant => vec![1, 1, 0, 1],
+        (Some("months_between"), 2) if mysql => vec![1, 0, 0, 1, 0, 1],
+        (Some("months_between"), 2) => vec![1, 0, 1, 0, 0, 1, 0, 1, 0, 1],
+        (Some("add_months"), 2) if mysql && tag == "Timestamp" => vec![0, 1, 0, 0, 1],
+        (Some("add_months"), 2) if tag == "Timestamp" => vec![0, 1, 0, 1, 1, 0, 1, 1],
         (Some("add_months"), 2) if mysql => vec![1, 1, 1, 0, 1, 1],
         (Some("add_months"), 2) => vec![0, 1, 1],
         (Some("round"), 1) if tag == "Float" => vec![0; 5],
+        (Some("instant"), _) => (0..count).chain(std::iter::repeat_n(0, form)).collect(),
         _ => rendered_operand_order(kind, count),
     };
     let again = |at: usize| order[..at].contains(&order[at]);
     (0..order.len()).map(|at| (order[at], again(at))).collect()
+}
+
+/// The `form` of `written_operand_order` for the operands of a call.
+pub fn written_form(ast: &Ast, callee: Option<&str>, operands: &[RowValue]) -> usize {
+    match (callee, operands) {
+        (Some("date_trunc"), [unit, value]) => {
+            usize::from(holds_placeholder(value) && week_unit(&_static_literal_value(ast, unit)))
+        }
+        (Some(name @ "instant"), _) => {
+            durations::zoned(ast, name, operands).map_or(0, |zoned| zoned.reads() - 1)
+        }
+        _ => usize::from(constant_width(operands)),
+    }
 }
 
 /// Whether a constant is the width among the operands of a `lpad`.
@@ -9661,18 +5948,61 @@ pub fn constant_width(operands: &[RowValue]) -> bool {
 }
 
 /// The characters that the cast around MySQL's CONCAT or REPLACE keeps: its operands' widths, or,
-/// where a placeholder gives one that the statement does not know, the widest VARCHAR; the binding
-/// checks the result.
-pub fn mysql_cast_width(value: &SQLOperation) -> Option<i128> {
-    if value.operands.iter().any(reads_placeholder) {
-        return Some(MYSQL_VARCHAR_CHARACTERS);
+/// where a placeholder or a slot can `vary` one of them, the widest of the storage that the query
+/// itself needs. A binding, whose statement is the query's, has that cast too (`cast_text`).
+pub fn mysql_cast_width(value: &SQLOperation, vary: bool) -> Option<i128> {
+    let written = written_most(&value.realization)
+        .filter(|width| (0..=MYSQL_PACKET_CHARACTERS).contains(width))?;
+    let vary = vary
+        || value.realization.proven_most.is_some()
+        || value.operands.iter().any(reads_placeholder);
+    Some(if vary { widest_cast(written) } else { written })
+}
+
+/// The characters of the widest storage of a Text of `width` characters.
+fn widest_cast(width: i128) -> i128 {
+    if width <= MYSQL_VARCHAR_CHARACTERS {
+        MYSQL_VARCHAR_CHARACTERS
+    } else {
+        MYSQL_PACKET_CHARACTERS
     }
-    (value
-        .realization
-        .domain
-        .get("max_characters")
-        .and_then(int_wide))
-    .filter(|width| (0..=MYSQL_PACKET_CHARACTERS).contains(width))
+}
+
+/// The Text of a MySQL `concat` or `replace` in a binding, where the query itself has `written`
+/// characters: None for one that the cast of the query cuts, and a `TEXT` where that cast gives one.
+pub fn cast_text(
+    text: &std::sync::Arc<Realization>,
+    written: i128,
+) -> Option<std::sync::Arc<Realization>> {
+    let width = get(&text.domain, "max_characters").and_then(int_wide)?;
+    if width == written {
+        return Some(text.clone());
+    }
+    let most = if written > MYSQL_VARCHAR_CHARACTERS {
+        width.max(written)
+    } else {
+        width
+    };
+    let cast = _text_result("mysql", text, &text.nullable, Some(&wide_value(most)))
+        .filter(|_| width <= widest_cast(written))?;
+    let mut cast = (*cast).clone().from_texts([&**text]);
+    cast.proven_most = Some(written);
+    Some(std::sync::Arc::new(cast))
+}
+
+/// Whether `value` reads a column that an earlier stage computes, so that a slot there can change
+/// its width or its range: any column but a source's and a literal of the SQL.
+pub fn reads_computed_column(ast: &Ast, value: &RowValue) -> bool {
+    value_nodes(value).iter().any(|node| match node {
+        RowValue::SQLStageReference(read) => {
+            let source = read.column.field.is_some() && read.column.source_port.is_some();
+            !source && written_literal_value(ast, node).is_none()
+        }
+        RowValue::SQLCapturedReference(_)
+        | RowValue::SQLBlockRead(_)
+        | RowValue::SQLListOperation(_) => true,
+        _ => false,
+    })
 }
 
 /// Whether the SQL of `value` holds a placeholder, which each writing of it binds again: one of
@@ -9709,12 +6039,13 @@ pub fn tree_nodes(
     Vec<pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression>,
     pietto_plan::_project::project_sql_plan::Raised,
 > {
-    _tree_nodes(plan, "", reference, None)
+    _tree_nodes(plan, reference, None)
 }
 
 /// py: `_project/project_sql_emission_rows.py:7017`
 /// Preorder original nodes in the order the SQL renderer visits them.
 pub fn rendered_tree_nodes(
+    ast: &Ast,
     plan: &pietto_plan::_project::project_sql_plan::ProjectSQLPlan,
     family: &str,
     reference: &std::sync::Arc<pietto_plan::_project::project_sql_plan::ProjectSQLPlanRef>,
@@ -9723,7 +6054,7 @@ pub fn rendered_tree_nodes(
     Vec<pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression>,
     pietto_plan::_project::project_sql_plan::Raised,
 > {
-    _tree_nodes(plan, family, reference, Some(let_size))
+    _tree_nodes(plan, reference, Some((ast, family, let_size)))
 }
 
 /// The callee and the arguments of a call, in a row expression or in an aggregate's argument.
@@ -9747,24 +6078,101 @@ fn plan_constant(plan: &ProjectSQLPlan, reference: &std::sync::Arc<ProjectSQLPla
     }
 }
 
+/// Whether a plan node is the literal that names the week.
+fn plan_week(
+    ast: &Ast,
+    plan: &ProjectSQLPlan,
+    reference: &std::sync::Arc<ProjectSQLPlanRef>,
+) -> bool {
+    let literal = match _planned(plan, reference) {
+        Some(PlanExpr::ProjectSQLLiteral(literal)) => &literal.expression,
+        Some(PlanExpr::ProjectSQLBoundLiteral(literal)) => &literal.expression,
+        _ => return false,
+    };
+    matches!(&ast.get(*literal).value, pietto_ast::ast_nodes::LiteralValue::Str(unit) if &**unit == "week")
+}
+
+/// The text of a literal, also of one that a `let` names.
+fn plan_text<'a>(
+    ast: &'a Ast,
+    plan: &ProjectSQLPlan,
+    reference: &std::sync::Arc<ProjectSQLPlanRef>,
+) -> Option<&'a str> {
+    let node = _planned(plan, reference)?;
+    let literal = match node {
+        PlanExpr::ProjectSQLLiteral(literal) => &literal.expression,
+        PlanExpr::ProjectSQLBoundLiteral(literal) => &literal.expression,
+        _ => {
+            let mut port = node.port()?;
+            for _ in 0..=plan.stage_ports.len() {
+                if let Some(value) = plan.let_values.iter().find(|value| value.port == *port) {
+                    return plan_text(ast, plan, &value.expression);
+                }
+                port = &(plan.stage_ports.iter())
+                    .find(|stage| stage.r#ref == *port)?
+                    .source;
+            }
+            return None;
+        }
+    };
+    match &ast.get(*literal).value {
+        pietto_ast::ast_nodes::LiteralValue::Str(text) => Some(text),
+        _ => None,
+    }
+}
+
+/// The named zones but `"UTC"` in which the statement of `plan` converts, each once.
+pub fn converted_zones<'a>(ast: &'a Ast, plan: &ProjectSQLPlan) -> Vec<&'a str> {
+    let read = pietto_plan::_project::project_sql_plan_reads::read_values(plan);
+    let mut zones = Vec::new();
+    for expression in (plan.expressions.iter()).filter(|e| read.contains(e.r#ref())) {
+        if let Some(("local" | "instant", [_, zone, ..])) = call_of(expression)
+            && let Some(zone) = plan_text(ast, plan, zone).filter(|zone| *zone != "UTC")
+            && !zones.contains(&zone)
+        {
+            zones.push(zone);
+        }
+    }
+    zones
+}
+
 /// The operands of one plan node in the order that the SQL writes them, and whether it wrote
 /// each before.
 fn written_children(
+    ast: &Ast,
     plan: &ProjectSQLPlan,
     family: &str,
     expression: &pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression,
 ) -> Vec<(std::sync::Arc<ProjectSQLPlanRef>, bool)> {
-    use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression as E;
     if let Some((callee, arguments)) = call_of(expression) {
         let tag = value_tag(expression).unwrap_or_default();
-        let constant =
-            callee == "lpad" && (arguments.get(1)).is_some_and(|w| plan_constant(plan, w));
+        let form = match (callee, arguments) {
+            ("lpad", [_, width, _]) => usize::from(plan_constant(plan, width)),
+            ("date_trunc", [unit, _]) => usize::from(plan_week(ast, plan, unit)),
+            ("instant", [_, zone, policy @ ..]) => {
+                let policy = policy
+                    .first()
+                    .and_then(|policy| plan_text(ast, plan, policy));
+                (plan_text(ast, plan, zone))
+                    .and_then(|zone| Zoned::new(callee, zone, policy))
+                    .map_or(0, |zoned| zoned.reads() - 1)
+            }
+            _ => 0,
+        };
         let count = arguments.len();
-        return written_operand_order(family, "scalar_call", Some(callee), &tag, count, constant)
+        return written_operand_order(family, "scalar_call", Some(callee), &tag, count, form)
             .into_iter()
             .map(|(position, again)| (arguments[position].clone(), again))
             .collect();
     }
+    read_children(expression)
+}
+
+/// `written_children` of a node that is no call: its SQL writes each operand once.
+fn read_children(
+    expression: &pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression,
+) -> Vec<(std::sync::Arc<ProjectSQLPlanRef>, bool)> {
+    use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression as E;
     let fields = match expression {
         E::ProjectSQLListOperation(e) => e.body.iter().chain(&e.condition).cloned().collect(),
         _ => child_fields(expression),
@@ -9804,6 +6212,7 @@ pub type LetSize<'a> =
 type WrittenSizes = std::collections::HashMap<*const ProjectSQLPlanRef, WrittenSize>;
 
 fn written_sizes(
+    ast: &Ast,
     plan: &pietto_plan::_project::project_sql_plan::ProjectSQLPlan,
     family: &str,
     reference: &std::sync::Arc<ProjectSQLPlanRef>,
@@ -9823,7 +6232,7 @@ fn written_sizes(
             nodes: 1,
         };
         size.add(let_size(node)?);
-        for (child, again) in written_children(plan, family, node) {
+        for (child, again) in written_children(ast, plan, family, node) {
             let mut child = sizes[&std::sync::Arc::as_ptr(&child)];
             // A second writing matters only for the placeholders that it binds again.
             if again && child.placeholders == 0 {
@@ -9844,27 +6253,27 @@ fn written_sizes(
 /// # Errors
 /// As `tree_nodes`.
 pub fn written_size(
+    ast: &Ast,
     plan: &pietto_plan::_project::project_sql_plan::ProjectSQLPlan,
     family: &str,
     reference: &std::sync::Arc<ProjectSQLPlanRef>,
     let_size: LetSize,
 ) -> Result<WrittenSize, pietto_plan::_project::project_sql_plan::Raised> {
-    Ok(written_sizes(plan, family, reference, let_size)?[&std::sync::Arc::as_ptr(reference)])
+    Ok(written_sizes(ast, plan, family, reference, let_size)?[&std::sync::Arc::as_ptr(reference)])
 }
 
 /// py: `_project/project_sql_emission_rows.py:7022`
 pub fn _tree_nodes(
     plan: &pietto_plan::_project::project_sql_plan::ProjectSQLPlan,
-    family: &str,
     reference: &std::sync::Arc<pietto_plan::_project::project_sql_plan::ProjectSQLPlanRef>,
-    render_order: Option<LetSize>,
+    render_order: Option<(&Ast, &str, LetSize)>,
 ) -> Result<
     Vec<pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression>,
     pietto_plan::_project::project_sql_plan::Raised,
 > {
     use pietto_plan::_project::project_sql_plan::Raised;
     let sizes = match render_order {
-        Some(let_size) => written_sizes(plan, family, reference, let_size)?,
+        Some((ast, family, let_size)) => written_sizes(ast, plan, family, reference, let_size)?,
         None => WrittenSizes::new(),
     };
     let mut result = Vec::new();
@@ -9893,12 +6302,14 @@ pub fn _tree_nodes(
             .is_some_and(|size| size.placeholders > 0);
         pending.push((current, true));
         result.push(expression.clone());
-        let written = match call_of(expression) {
-            Some((_, arguments)) if !bound => arguments
-                .iter()
-                .map(|child| (child.clone(), false))
-                .collect(),
-            _ => written_children(plan, family, expression),
+        let written = match (call_of(expression), render_order) {
+            (Some(_), Some((ast, family, _))) if bound => {
+                written_children(ast, plan, family, expression)
+            }
+            (Some((_, arguments)), _) => {
+                (arguments.iter().map(|child| (child.clone(), false))).collect()
+            }
+            (None, _) => read_children(expression),
         };
         pending.extend(
             written
@@ -9927,7 +6338,7 @@ pub fn rendered_constant_chains(
 ) -> Result<Vec<ConstantChain>, pietto_plan::_project::project_sql_plan::Raised> {
     Ok(_constant_chains(
         ast,
-        &rendered_tree_nodes(plan, family, reference, let_size)?,
+        &rendered_tree_nodes(ast, plan, family, reference, let_size)?,
         plan,
     ))
 }
@@ -10164,6 +6575,10 @@ pub fn build_row_value(
                     .ok_or(("PIE-B1003", "sign_operand_type_mismatch"))?;
                 return Ok(operation(expression, "sign", vec![operand], checked));
             }
+            if tag == "Duration" {
+                let signed = durations::resolved_sign(operator, &nullable, &inner)?;
+                return Ok(operation(expression, "sign", vec![operand], signed));
+            }
             if tag != "Int" || inner.tag != "Int" {
                 return Err(("PIE-B1003", "sign_operand_type_mismatch"));
             }
@@ -10272,8 +6687,8 @@ pub fn build_row_value(
         ),
         PlanExpr::ProjectSQLCapturedField(field) => {
             // An inline let's scope carries each capture record's outer row; a captured field
-            // may be typed wider (nullable or unknown) than the outer column, which a JOIN
-            // condition narrowed.
+            // keeps its input's nullability, nullable or unknown, where a JOIN proves the outer
+            // column non-null.
             const OUTSIDE: Problem = ("PIE-B1001", "internal_captured_field_outside_scope");
             let Some(Scoped::Capture(scope)) = scoped(columns, &field.capture) else {
                 return Err(OUTSIDE);
@@ -10521,6 +6936,9 @@ pub const TARGET_CHECKED_DECIMAL: &str = "target_checked_decimal_overflow";
 /// py: `_project/project_sql_emission_rows.py:7431`
 pub const TARGET_CHECKED_BINARY64: &str = "target_checked_binary64_overflow";
 
+/// A Decimal `/` or `%`, or a `round` of a quotient, whose zero divisor fails the statement.
+pub const TARGET_CHECKED_DECIMAL_DIVISION: &str = "target_checked_decimal_division";
+
 /// A Float `*` or `/` whose non-zero result rounds to zero, which fails the statement.
 pub const TARGET_CHECKED_BINARY64_UNDERFLOW: &str = "target_checked_binary64_underflow";
 
@@ -10534,10 +6952,23 @@ pub const TARGET_CHECKED_TEXT_PACKET: &str = "target_checked_text_packet";
 /// PostgreSQL MIN / -1 also fails, with an overflow's SQLSTATE. Kept from the project JSON.
 pub const TARGET_CHECKED_SIGNED64_DIVISION: &str = "target_checked_signed64_division";
 
+use pietto_semantic::semantic::decimal_quotients::{
+    self, Core, Fraction, Part, Step, default_places, round_places,
+};
+use pietto_semantic::semantic::decimal_rounding::Rounding;
 use pietto_semantic::semantic::decimal_types::{self, Computed, DecimalType, TooFine};
+use pietto_semantic::semantic::expressions::counts_as_any_int;
+use pietto_sql::sql::decimal_recipes::{self, Engine, Leaf, MySqlLimit, Recipe};
+use pietto_sql::sql::failures::DECIMAL_MISFIT;
 use pietto_sql::sql::mysql_pairs::{Operand, quiet_casts};
+use pietto_sql::sql::mysql_zeros::{Kept, ZeroTest};
+use pietto_sql::sql::postgres_durations::Form;
+use pietto_sql::sql::quantiles;
+use pietto_sql::sql::sqlite_calendar::calendar_range;
+use pietto_sql::sql::time_zones::Zoned;
 
 use super::project_sql_emission_aggregation::{mysql_signed_int, mysql_summed_int};
+use super::project_sql_emission_durations as durations;
 
 /// py: `_project/project_sql_emission_rows.py:7434`
 /// The exact interval and physical operands must support a checked operation.
@@ -10602,6 +7033,9 @@ pub fn target_checked(
     operation: &SQLOperation,
 ) -> bool {
     let result = &operation.realization;
+    if result.tag == "Duration" {
+        return durations::guarded(operation);
+    }
     let checked = CHECKED_INT_STORAGE.iter().find(|(f, _)| *f == family);
     if result.tag != "Int"
         || result.binding
@@ -10660,11 +7094,14 @@ pub fn checked_evidence(ast: &Ast, family: &str, operation: &SQLOperation) -> Ve
     if target_checked(ast, family, operation) {
         return vec![TARGET_CHECKED_SIGNED64];
     }
+    if let Some(computed) = decimal_computed(ast, family, operation) {
+        let overflow = computed.checked.then_some(TARGET_CHECKED_DECIMAL);
+        let division =
+            decimal_zero_divisor(ast, family, operation).then_some(TARGET_CHECKED_DECIMAL_DIVISION);
+        return overflow.into_iter().chain(division).collect();
+    }
     if mysql_guarded_pad(ast, family, operation) {
         return vec![TARGET_CHECKED_TEXT_PACKET];
-    }
-    if decimal_computed(ast, family, operation).is_some_and(|computed| computed.checked) {
-        return vec![TARGET_CHECKED_DECIMAL];
     }
     if operation.kind != "arithmetic" {
         return Vec::new();
@@ -10692,6 +7129,21 @@ pub fn checked_evidence(ast: &Ast, family: &str, operation: &SQLOperation) -> Ve
         }
         _ => Vec::new(),
     }
+}
+
+/// Whether an operation can fail its statement for a value that a row or a binding of the query
+/// gives it: `checked_evidence`, which knows the values of one binding, and Int arithmetic whose
+/// range `varies`.
+pub fn can_fail(ast: &Ast, family: &str, operation: &SQLOperation) -> bool {
+    let result = &operation.realization;
+    let overflows = || match operation.kind.as_str() {
+        "arithmetic" => matches!(operation.original.operator(ast), Some("+" | "-" | "*")),
+        "sign" => operation.original.operator(ast) == Some("-"),
+        "scalar_call" => operation.original.callee_name() == Some("abs"),
+        _ => false,
+    };
+    result.tag == "Int" && result.varies && overflows()
+        || !checked_evidence(ast, family, operation).is_empty()
 }
 
 /// py: `_project/project_sql_emission_rows.py:7514`
@@ -10773,6 +7225,18 @@ pub fn float_sign(
     )))
 }
 
+/// The Int `result` of an operator over `values`: it varies where one of them does, and is None
+/// where a binding makes one of them None.
+fn operated(
+    result: &Realization,
+    values: &[std::sync::Arc<Realization>],
+) -> std::sync::Arc<Realization> {
+    let mut result = result.clone();
+    result.varies = values.iter().any(|value| value.varies);
+    result.absent = values.iter().any(|value| value.absent);
+    std::sync::Arc::new(result)
+}
+
 /// py: `_project/project_sql_emission_rows.py:7567`
 pub fn _unary_int(
     family: &str,
@@ -10811,6 +7275,7 @@ pub fn _unary_int(
             std::slice::from_ref(inner),
         ),
     }
+    .map(|checked| operated(&checked, std::slice::from_ref(inner)))
 }
 
 /// A row carrier must fit the selected server without rounding.
@@ -10847,7 +7312,8 @@ pub fn _decimal_parameters(family: &str, value: &Realization) -> Option<(i64, i6
 }
 
 /// The digits of one operand of a Decimal operation (T1): a Decimal's own, an Int literal's
-/// written ones, and 19 for every other Int, whatever its storage or range.
+/// written ones, and 19 for every other Int, a constant's read included, whatever its storage or
+/// range.
 pub fn decimal_operand_parameters(
     family: &str,
     value: &Realization,
@@ -10859,14 +7325,75 @@ pub fn decimal_operand_parameters(
         }
         ("int_literal", "Int") => {
             let (low, high) = proven_int_bounds(value)?;
-            let digits = decimal_types::int_literal(&low.to_string());
-            (low == high).then_some((digits.precision, digits.scale))
+            let digits = match (low, high) {
+                (i64::MIN, i64::MAX) => decimal_types::INT,
+                _ if low == high => decimal_types::int_literal(&low.to_string()),
+                _ => return None,
+            };
+            Some((digits.precision, digits.scale))
         }
         ("int" | "int_parameter", "Int") => {
             Some((decimal_types::INT.precision, decimal_types::INT.scale))
         }
         _ => None,
     }
+}
+
+/// Rule D7: an exact number beside a Float, a Decimal in a comparison or an Int in a comparison or
+/// in arithmetic, stands there as `Float(value)`.
+pub fn read_as_float(
+    ast: &Ast,
+    family: &str,
+    operation: &SQLOperation,
+    operand: &RowValue,
+) -> bool {
+    let is = |value: &RowValue, tag: &str| realization_of(ast, value, family).tag == tag;
+    let compares = matches!(operation.kind.as_str(), "comparison" | "between")
+        || operation.kind == "scalar_call"
+            && operation.original.callee_name() == Some("same_value");
+    (is(operand, "Int") && (compares || operation.kind == "arithmetic")
+        || is(operand, "Decimal") && compares)
+        && operation.operands.iter().any(|value| is(value, "Float"))
+}
+
+/// A number beside a Float as its target reads it (`read_as_float`); None for a value that is no
+/// number, or that R2's recovery, which emits what 0.1.11 did, refuses there.
+fn beside_float(
+    family: &str,
+    value: &std::sync::Arc<Realization>,
+) -> Option<std::sync::Arc<Realization>> {
+    match value.tag.as_str() {
+        "Float" => Some(value.clone()),
+        "Int" if !extended_expressions(family) || _typed_null(value) => None,
+        "Int" | "Decimal" => {
+            resolved_cast_realization(family, "Float", None, &value.nullable, value, None).ok()
+        }
+        _ => None,
+    }
+}
+
+/// The end of a CAST to a target's binary64.
+pub fn float_cast(family: &str) -> &'static str {
+    if family == "postgres" {
+        " AS pg_catalog.float8)"
+    } else {
+        " AS DOUBLE)"
+    }
+}
+
+/// `Float(value)` of an Int or a Decimal.
+fn float_of(family: &str, nullable: &crate::py::BoolOrStr) -> std::sync::Arc<Realization> {
+    let kind = if family == "postgres" {
+        "pg_float8"
+    } else {
+        "my_double"
+    };
+    realized(
+        "Float",
+        dict(&[("kind", kind)]),
+        nullable,
+        dict(FINITE_FLOAT),
+    )
 }
 
 /// The digits of one value of a conditional, `coalesce` or `nullif` whose type is Decimal; None
@@ -10906,11 +7433,12 @@ fn decimal_branches(
 }
 
 /// The conversion that one Decimal operation writes around its own SQL: None for a sign, `abs`
-/// and a branch whose values all have its type, which their SQL already gives.
+/// and a branch or a `Decimal(...)` whose values all have its type, which their SQL already gives.
 pub fn decimal_conversion(ast: &Ast, family: &str, operation: &SQLOperation) -> Option<Computed> {
     let computed = decimal_computed(ast, family, operation)?;
     let values = match operation.kind.as_str() {
         "conditional" => vec![&operation.operands[0], &operation.operands[2]],
+        "cast" => vec![&operation.operands[0]],
         "scalar_call" if operation.original.callee_name() != Some("round") => {
             operation.operands.iter().collect()
         }
@@ -10926,11 +7454,374 @@ pub fn decimal_conversion(ast: &Ast, family: &str, operation: &SQLOperation) -> 
 
 /// Whether an operand of a Decimal `+`, `-` or `*` is one of these too, which stands in it
 /// without its own conversion: the arithmetic of the target is exact.
-pub fn nested_decimal(operation: &SQLOperation, operand: &RowValue) -> bool {
+pub fn nested_decimal(ast: &Ast, operation: &SQLOperation, operand: &RowValue) -> bool {
     let arithmetic = |operation: &SQLOperation| {
-        operation.kind == "arithmetic" && operation.realization.tag == "Decimal"
+        operation.kind == "arithmetic"
+            && operation.realization.tag == "Decimal"
+            && !matches!(operation.original.operator(ast), Some("/" | "%"))
     };
     arithmetic(operation) && matches!(operand, RowValue::SQLOperation(inner) if arithmetic(inner))
+}
+
+/// A target's CAST to a Decimal type, after its value.
+pub fn decimal_cast(family: &str, digits: DecimalType) -> String {
+    format!(" AS {})", decimal_spelling(family, digits))
+}
+
+/// A target's name of a Decimal type.
+pub fn decimal_spelling(family: &str, digits: DecimalType) -> String {
+    let DecimalType { precision, scale } = digits;
+    if family == "postgres" {
+        format!("pg_catalog.numeric({precision}, {scale})")
+    } else {
+        format!("DECIMAL({precision},{scale})")
+    }
+}
+
+/// An operation, refused where the SQL would repeat operands that it may not: in a `round` that
+/// names its mode those with a placeholder, and in MySQL's SQL, which also guards a zero divisor, of
+/// a quotient the divisor and each value that can be NULL.
+fn guarded_operands(ast: &Ast, family: &str, value: RowValue) -> Result<RowValue, Problem> {
+    let RowValue::SQLOperation(operation) = &value else {
+        return Ok(value);
+    };
+    if !matches!(family, "mysql" | "postgres") || operation.realization.tag != "Decimal" {
+        return Ok(value);
+    }
+    let modes = |rounding: &RowRounding| rounding.repeats();
+    if family == "postgres" {
+        let rounding = decimal_rounding(ast, family, operation).filter(modes);
+        if rounding.is_some_and(|rounding| rounding.values().iter().any(holds_placeholder)) {
+            return Err(("PIE-B1003", "decimal_operand_not_admitted"));
+        }
+        return Ok(value);
+    }
+    let repeated = if let Some(rounding) = decimal_rounding(ast, family, operation).filter(modes) {
+        rounding.values()
+    } else if decimal_zero_divisor(ast, family, operation) {
+        let (values, divisor) = decimal_divided(ast, family, operation).unwrap_or_default();
+        let absent = |value: &RowValue| !realization_of(ast, value, family).nullable_false();
+        (values.into_iter().filter(absent).chain(divisor)).collect()
+    } else {
+        Vec::new()
+    };
+    if !mysql_round_operands(ast, &repeated, 0) {
+        return Err(("PIE-B1003", "decimal_operand_not_admitted"));
+    }
+    Ok(value)
+}
+
+/// Whether a `round` has a mode that adds a unit by the remainder, whose recipe reads its value
+/// several times.
+fn remainder_mode(ast: &Ast, family: &str, operation: &SQLOperation) -> bool {
+    decimal_rounding(ast, family, operation).is_some_and(|rounded| rounded.repeats())
+}
+
+/// A Decimal `/`, average or `round`, which rounds one exact fraction (rules T7, T9, T10 and R).
+pub struct RowRounding {
+    pub fraction: Fraction<RowValue>,
+    pub places: i64,
+    pub rounding: Rounding,
+}
+
+impl RowRounding {
+    /// Whether the mode repeats the fraction's values.
+    fn repeats(&self) -> bool {
+        !matches!(
+            self.rounding,
+            Rounding::HalfAwayFromZero | Rounding::TowardZero
+        )
+    }
+
+    /// The values that the SQL reads, the places and the mode of a `round` not among them.
+    fn values(&self) -> Vec<RowValue> {
+        let steps = self.fraction.steps.iter().filter_map(Step::value);
+        let core = match &self.fraction.core {
+            Core::Quotient(dividend, divisor) => vec![dividend, divisor],
+            Core::Average(value) | Core::Value(value) => vec![value],
+        };
+        core.into_iter().chain(steps).cloned().collect()
+    }
+}
+
+/// The averaged values of a read of a `StageColumn` with a `mean`: the same column, as the SUM and
+/// the COUNT that it carries.
+pub fn averaged_values(value: &RowValue) -> Option<RowValue> {
+    let RowValue::SQLStageReference(read) = value else {
+        return None;
+    };
+    let realization = read.column.mean.as_ref()?;
+    let column = StageColumn {
+        realization: Some(realization.clone()),
+        mean: None,
+        ..(*read.column).clone()
+    };
+    Some(RowValue::SQLStageReference(std::sync::Arc::new(
+        SQLStageReference {
+            original: read.original.clone(),
+            port: read.port.clone(),
+            column: std::sync::Arc::new(column),
+            realization: realization.clone(),
+            scope: read.scope.clone(),
+        },
+    )))
+}
+
+/// The SQL of an average that no `round` takes, over its `averaged_values`.
+pub fn averaged_recipe(family: &str, averaged: &RowValue) -> Option<String> {
+    let RowValue::SQLStageReference(read) = averaged else {
+        return None;
+    };
+    let mark = leaf_mark(0)?;
+    let (precision, scale) = _decimal_parameters(family, &read.realization)?;
+    let [sum, count] = carried_parts(family, mark, DecimalType { precision, scale });
+    let recipe = decimal_mean_recipe(family, &read.realization, None)?;
+    Some(recipe.replace(mark, &sum).replace(leaf_mark(1)?, &count))
+}
+
+/// The SUM and the COUNT of averaged values of these digits in the one column that carries both:
+/// `ARRAY[SUM(x), COUNT(x)]`, and in MySQL `JSON_ARRAY(SUM(x), COUNT(x))`, which keeps a DECIMAL
+/// as it is and whose null reads as NULL. Fewer than 2^64 values add 19 digits to their sum.
+fn carried_parts(family: &str, column: char, value: DecimalType) -> [String; 2] {
+    if family == "postgres" {
+        return [1, 2].map(|at| format!("{column}[{at}]"));
+    }
+    let precision = value.precision + decimal_types::INT.precision;
+    let sum = format!("DECIMAL({precision},{})", value.scale);
+    [(0, sum.as_str()), (1, "SIGNED")].map(|(at, carrier)| {
+        format!("JSON_VALUE({column}, _utf8mb4'$[{at}]' RETURNING {carrier} ERROR ON ERROR)")
+    })
+}
+
+/// What one value is to the search for the quotient that a `round` takes.
+fn decimal_part(ast: &Ast, value: &RowValue) -> Part<RowValue> {
+    if let Some(averaged) = averaged_values(value) {
+        return Part::Average(averaged);
+    }
+    let RowValue::SQLOperation(operation) = value else {
+        return Part::Whole;
+    };
+    if operation.realization.tag != "Decimal" {
+        return Part::Whole;
+    }
+    match (operation.kind.as_str(), operation.operands.as_slice()) {
+        ("arithmetic", [left, right]) => {
+            let (left, right) = (left.clone(), right.clone());
+            match operation.original.operator(ast) {
+                Some("/") => Part::Quotient(left, right),
+                Some("*") => Part::Times(left, right),
+                Some("+") => Part::Plus(left, right),
+                Some("-") => Part::Minus(left, right),
+                _ => Part::Of(vec![left, right]),
+            }
+        }
+        ("sign", [value]) if operation.original.operator(ast) == Some("-") => {
+            Part::Negated(value.clone())
+        }
+        ("sign", [value]) => Part::Signed(value.clone()),
+        ("conditional", [when_true, _, when_false]) => {
+            Part::Of(vec![when_true.clone(), when_false.clone()])
+        }
+        ("scalar_call", _) if operation.original.callee_name() == Some("round") => Part::Whole,
+        (_, values) => Part::Of(values.to_vec()),
+    }
+}
+
+/// The rounding that a Decimal `/` or `round` writes; None for any other operation.
+pub fn decimal_rounding(ast: &Ast, family: &str, operation: &SQLOperation) -> Option<RowRounding> {
+    if operation.realization.tag != "Decimal" {
+        return None;
+    }
+    match (operation.kind.as_str(), operation.operands.as_slice()) {
+        ("arithmetic", [left, right]) if operation.original.operator(ast) == Some("/") => {
+            let digits = |value: &RowValue| decimal_digits(ast, family, value);
+            let core = Core::Quotient(digits(left)?, digits(right)?);
+            Some(RowRounding {
+                fraction: Fraction {
+                    core: Core::Quotient(left.clone(), right.clone()),
+                    steps: Vec::new(),
+                },
+                places: default_places(&core),
+                rounding: Rounding::HalfAwayFromZero,
+            })
+        }
+        ("scalar_call", [value, rest @ ..])
+            if operation.original.callee_name() == Some("round") =>
+        {
+            let statics: Vec<_> = (rest.iter())
+                .map(|value| _static_literal_value(ast, value))
+                .collect();
+            let (places, rounding) = round_arguments(&statics)?;
+            Some(RowRounding {
+                fraction: decimal_quotients::fraction(value.clone(), &|value| {
+                    decimal_part(ast, value)
+                }),
+                places,
+                rounding,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// The places and the mode that the arguments of a Decimal `round` after its value write.
+pub fn round_arguments(arguments: &[StaticValue]) -> Option<(i64, Rounding)> {
+    let places = match arguments.first() {
+        None => 0,
+        Some(places) => round_places(static_int(places, "Int")??)?,
+    };
+    let rounding = match arguments.get(1) {
+        None => Rounding::HalfAwayFromZero,
+        Some(mode) => Rounding::named(static_str(mode, "Text")?.as_str()?)?,
+    };
+    (arguments.len() <= 2).then_some((places, rounding))
+}
+
+/// The values of a Decimal quotient or remainder that its zero divisor needs, with that divisor.
+fn decimal_divided(
+    ast: &Ast,
+    family: &str,
+    operation: &SQLOperation,
+) -> Option<(Vec<RowValue>, Option<RowValue>)> {
+    if let (Some("%"), [dividend, divisor]) = (
+        operation.original.operator(ast),
+        operation.operands.as_slice(),
+    ) {
+        return Some((vec![dividend.clone()], Some(divisor.clone())));
+    }
+    let fraction = decimal_rounding(ast, family, operation)?.fraction;
+    let Core::Quotient(dividend, divisor) = fraction.core else {
+        return None;
+    };
+    let steps = fraction
+        .steps
+        .iter()
+        .filter_map(|step| step.value().cloned());
+    let values = std::iter::once(dividend).chain(steps).collect();
+    Some((values, Some(divisor)))
+}
+
+/// Whether a Decimal operation divides by a value that can be zero: a literal shows that it is
+/// not.
+pub fn decimal_zero_divisor(ast: &Ast, family: &str, operation: &SQLOperation) -> bool {
+    operation.realization.tag == "Decimal"
+        && decimal_divided(ast, family, operation).is_some_and(|(_, divisor)| {
+            divisor.is_some_and(|divisor| !nonzero(&written_literal_value(ast, &divisor)))
+        })
+}
+
+/// Whether a value is an `Int` or Decimal literal other than zero.
+pub(super) fn nonzero(literal: &StaticValue) -> bool {
+    use pietto_plan::_project::project_sql_emission_parameters::{DecimalValue, PyValue};
+    let digits = match literal {
+        Some((tag, PyValue::Int(number))) if tag == "Int" => number.decimal_unlimited(),
+        Some((tag, PyValue::Decimal(DecimalValue::Finite(number)))) if tag == "Decimal" => {
+            number.format_f()
+        }
+        _ => return false,
+    };
+    digits.bytes().any(|digit| (b'1'..=b'9').contains(&digit))
+}
+
+/// The SQL of a Decimal `/`, `%` or `round` whose exact value the target's own operator does not
+/// give, with the values that it reads: `leaf_mark(i)` stands for the i-th of them.
+pub fn decimal_recipe(
+    ast: &Ast,
+    family: &str,
+    operation: &SQLOperation,
+) -> Option<(String, Vec<RowValue>)> {
+    let engine = if family == "postgres" {
+        Engine::Postgres
+    } else {
+        Engine::MySql
+    };
+    let values = std::cell::RefCell::new(Vec::new());
+    let mark = |value: &RowValue| {
+        let mut values = values.borrow_mut();
+        let mark = leaf_mark(values.len())?;
+        values.push(value.clone());
+        Some(mark)
+    };
+    let leaf = |value: &RowValue| {
+        let realization = realization_of(ast, value, family);
+        Some(Leaf {
+            sql: mark(value)?.to_string(),
+            digits: decimal_digits(ast, family, value)?,
+            int: realization.tag == "Int",
+            nullable: !realization_of(ast, value, family).nullable_false(),
+        })
+    };
+    let total = |averaged: &RowValue| {
+        let value = decimal_digits(ast, family, averaged)?;
+        let [sum, count] = carried_parts(family, mark(averaged)?, value);
+        Some([
+            Leaf {
+                sql: sum,
+                digits: decimal_types::sum(value).digits,
+                int: false,
+                nullable: true,
+            },
+            Leaf {
+                sql: count,
+                digits: decimal_types::INT,
+                // PostgreSQL carries both in one array of numerics.
+                int: family == "mysql",
+                nullable: false,
+            },
+        ])
+    };
+    let guarded = decimal_zero_divisor(ast, family, operation);
+    if operation.realization.tag == "Decimal"
+        && operation.kind == "arithmetic"
+        && operation.original.operator(ast) == Some("%")
+    {
+        let [dividend, divisor] = operation.operands.as_slice() else {
+            return None;
+        };
+        let (dividend, divisor) = (leaf(dividend)?, leaf(divisor)?);
+        let digits = decimal_computed(ast, family, operation)?.digits;
+        let sql = decimal_recipes::remainder(engine, &dividend, &divisor, digits, guarded);
+        return Some((sql, values.take()));
+    }
+    let rounded = decimal_rounding(ast, family, operation)?;
+    // A `round` that names its mode has an argument that no target's `round` takes.
+    if !rounded.fraction.divides() && operation.operands.len() <= 2 {
+        return None;
+    }
+    let recipe = Recipe::of(
+        &rounded.fraction,
+        |value| leaf(value).ok_or(()),
+        |averaged| total(averaged).ok_or(()),
+    );
+    let recipe = Recipe {
+        guarded,
+        ..recipe.ok()?
+    };
+    let sql = recipe.rounded(engine, rounded.places, rounded.rounding);
+    Some((sql, values.take()))
+}
+
+/// A character that no SQL text of a recipe has.
+pub fn leaf_mark(index: usize) -> Option<char> {
+    char::from_u32(0xE000 + u32::try_from(index).ok()?)
+}
+
+/// The type of the average of a Decimal (T9), refused where its target cannot compute it exactly.
+pub fn decimal_mean(family: &str, value: &Realization) -> Result<Computed, Problem> {
+    let (precision, scale) =
+        summed_digits(family, value).ok_or(("PIE-B1004", "decimal_sum_limit_exceeded"))?;
+    let core = Core::Average(DecimalType { precision, scale });
+    let mean = decimal_scale_fits(family, decimal_quotients::unrounded(core.clone()))?;
+    if family == "mysql" {
+        let places = default_places(&core);
+        let steps = Vec::new();
+        mysql_exact(decimal_recipes::mysql_limit(
+            &Fraction { core, steps },
+            places,
+            Rounding::HalfAwayFromZero,
+        ))?;
+    }
+    Ok(mean)
 }
 
 /// MySQL's conversion of a Decimal value that may not fit its type: its CAST gives the largest
@@ -10939,18 +7830,173 @@ pub fn decimal_guard(digits: DecimalType) -> [String; 2] {
     let DecimalType { precision, scale } = digits;
     [
         "JSON_VALUE(CAST(".to_owned(),
-        format!(" AS JSON), '$' RETURNING DECIMAL({precision},{scale}) ERROR ON ERROR)"),
+        format!(" AS JSON), _utf8mb4'$' RETURNING DECIMAL({precision},{scale}) ERROR ON ERROR)"),
     ]
 }
 
-/// A target's CAST to a Decimal type, after its value.
-pub fn decimal_cast(family: &str, digits: DecimalType) -> String {
-    let DecimalType { precision, scale } = digits;
-    if family == "postgres" {
-        format!(" AS pg_catalog.numeric({precision}, {scale}))")
-    } else {
-        format!(" AS DECIMAL({precision},{scale}))")
+/// A failure identifies its column by contract positions. Dots and quotes in names, including
+/// a quote that PostgreSQL adds to the message, cannot change which column it was.
+pub fn decimal_site(
+    sources: &[std::sync::Arc<crate::_project::project_sql_emission_contract::BoundSource>],
+    field: &crate::_project::project_sql_emission_contract::BoundField,
+) -> Option<(i64, i64)> {
+    let source = sources
+        .iter()
+        .find(|s| s.fields.iter().any(|own| **own == *field))?;
+    Some((source.position, field.ordinal))
+}
+
+/// PostgreSQL's read of a `numeric` that states no digits as a Decimal of `digits`, which is never
+/// rounded: the texts behind `CASE WHEN ` and each of the value's four places. A value of more places
+/// or digits, a NaN or an infinity, both above every number, fails the statement and names the column; NULL
+/// stays NULL. The subquery and `|| ''` keep the planner from failing at once, and both arms have one
+/// type, so the column of a result keeps its digits.
+pub fn open_decimal_texts(
+    DecimalType { precision, scale }: DecimalType,
+    (source, field): (i64, i64),
+) -> [String; 4] {
+    let cast = format!(" AS pg_catalog.numeric({precision}, {scale}))");
+    [
+        " <> round(".to_owned(),
+        format!(", {scale}) OR abs("),
+        format!(
+            ") >= 1e{} THEN CAST((SELECT '{DECIMAL_MISFIT}{source}/{field}!') || ''{cast} ELSE CAST(",
+            precision - scale
+        ),
+        format!("{cast} END"),
+    ]
+}
+
+/// The type of the exact quantile of a Decimal (Q4) at a fraction of `places` decimal places,
+/// refused where its target cannot compute it.
+pub fn decimal_quantile(
+    family: &str,
+    value: &Realization,
+    places: i64,
+) -> Result<Computed, Problem> {
+    let (precision, scale) = _decimal_parameters(family, value)
+        .ok_or(("PIE-B1003", "quantile_argument_type_not_admitted"))?;
+    quantile_digits(family, DecimalType { precision, scale }, places)
+}
+
+/// The type of the exact quantile of a Decimal `value`, as `decimal_quantile`.
+pub(super) fn quantile_digits(
+    family: &str,
+    value: DecimalType,
+    places: i64,
+) -> Result<Computed, Problem> {
+    let quantile = decimal_scale_fits(family, decimal_types::quantile(value, places))?;
+    if family == "mysql" {
+        mysql_exact(quantiles::mysql_limit(value, places))?;
     }
+    Ok(quantile)
+}
+
+/// The realization of `decimal_mean`; an empty group or frame has none.
+pub(super) fn decimal_mean_realization(family: &str, value: &Realization) -> Resolved {
+    let mean = decimal_mean(family, value)?;
+    let nullable = crate::py::BoolOrStr::Bool(true);
+    Ok(decimal_realization(family, mean.digits, &nullable))
+}
+
+/// The SQL of `decimal_mean`: the mark 0 stands for its SUM and the mark 1 for its COUNT, which
+/// is zero only where the SUM is NULL.
+fn decimal_mean_recipe(
+    family: &str,
+    value: &Realization,
+    site: Option<(i64, i64)>,
+) -> Option<String> {
+    let mean = decimal_mean(family, value).ok()?;
+    let (precision, scale) = _decimal_parameters(family, value)?;
+    let leaf = |mark: usize, digits: DecimalType, nullable: bool| {
+        Some(Leaf {
+            sql: leaf_mark(mark)?.to_string(),
+            digits,
+            int: false,
+            nullable,
+        })
+    };
+    let value = DecimalType { precision, scale };
+    let recipe = Recipe {
+        dividend: leaf(0, decimal_types::sum(value).digits, true)?,
+        divisor: Some(leaf(1, decimal_types::INT, false)?),
+        steps: Vec::new(),
+        guarded: false,
+        counts: false,
+    };
+    let engine = if family == "postgres" {
+        Engine::Postgres
+    } else {
+        Engine::MySql
+    };
+    let places = default_places(&Core::Average(value));
+    let exact = recipe.rounded(engine, places, Rounding::HalfAwayFromZero);
+    // The total may fit even though its rounded average is too wide for the result.
+    if let Some((source, field)) = site {
+        let cast = decimal_cast(family, mean.digits);
+        let whole = mean.digits.precision - mean.digits.scale;
+        return Some(format!(
+            "CASE WHEN abs({exact}) >= 1e{whole} THEN CAST((SELECT '{DECIMAL_MISFIT}{source}/{field}!') || ''{cast} ELSE CAST({exact}{cast} END"
+        ));
+    }
+    let [open, close] = if family == "mysql" && mean.checked {
+        decimal_guard(mean.digits)
+    } else {
+        ["CAST(".to_owned(), decimal_cast(family, mean.digits)]
+    };
+    Some(format!("{open}{exact}{close}"))
+}
+
+/// The SQL of the average of a Decimal or a `Duration`, as `decimal_mean_recipe`; None for that of
+/// any other value.
+pub fn exact_mean_recipe(
+    family: &str,
+    value: &Realization,
+    site: Option<(i64, i64)>,
+) -> Option<String> {
+    match value.tag.as_str() {
+        "Decimal" => decimal_mean_recipe(family, value, site),
+        "Duration" => {
+            let (texts, close) = durations::texts(family, Form::Mean, false);
+            let marks = (0..texts.len()).filter_map(leaf_mark);
+            let parts = texts
+                .into_iter()
+                .zip(marks)
+                .map(|(text, mark)| text + mark.encode_utf8(&mut [0; 4]));
+            Some(parts.collect::<String>() + &close)
+        }
+        _ => None,
+    }
+}
+
+/// The recipe of `values` operands in a guard's second value: NULL without one of them, and never a
+/// failure.
+pub fn bare_recipe(values: usize) -> String {
+    let zeros = (0..values).filter_map(leaf_mark);
+    let zeros: Vec<String> = zeros.map(|mark| format!("{mark} * 0")).collect();
+    format!("({})", zeros.join(" + "))
+}
+
+/// The text of a recipe, each part with the index of the value that stands after it.
+pub fn recipe_parts(recipe: &str) -> impl Iterator<Item = (&str, Option<usize>)> {
+    let value = |mark: char| {
+        (mark as usize)
+            .checked_sub(0xE000)
+            .filter(|at| *at < 0x1900)
+    };
+    recipe
+        .split_inclusive(move |mark| value(mark).is_some())
+        .map(move |part| match part.char_indices().next_back() {
+            Some((end, mark)) if value(mark).is_some() => (&part[..end], value(mark)),
+            _ => (part, None),
+        })
+}
+
+/// The digits of a value beside a Decimal: those that a literal writes, but for a `?`, which holds
+/// another number in another binding, those of its type.
+fn decimal_digits(ast: &Ast, family: &str, value: &RowValue) -> Option<DecimalType> {
+    let literal = _written_literal_value(ast, value).filter(|_| !mysql_reads_slot(value));
+    decimal_branch_type(family, &realization_of(ast, value, family), &literal)
 }
 
 /// The type to which MySQL converts each operand of an equality or a BETWEEN of exact numbers,
@@ -10976,8 +8022,9 @@ pub fn equality_types(
 }
 
 /// `equality_types` of an operation that MySQL may read as an equality: a comparison, IN of one
-/// option, BETWEEN, whose bounds may be equal, or `same_value`. MySQL compares a literal as a
-/// constant, in no hash join.
+/// option, BETWEEN, whose bounds may be equal, or `same_value`. MySQL compares a constant in no hash
+/// join, but looks an index of an `Int` up by one with decimal places, which it rounds.
+// server fault: rounded-index-key, clamped-hash-join-key
 pub fn equality_operands(
     ast: &Ast,
     family: &str,
@@ -10992,11 +8039,18 @@ pub fn equality_operands(
         "scalar_call" => operation.original.callee_name() == Some("same_value"),
         _ => false,
     };
-    if !equality {
+    let is = |operand: &RowValue, tag: &str| realization_of(ast, operand, family).tag == tag;
+    // A Decimal beside a Float is compared as one (`read_as_float`).
+    if !equality || operands.iter().any(|operand| is(operand, "Float")) {
         return plain;
     }
+    let int = (operands.iter()).any(|operand| !constant(operand) && is(operand, "Int"));
+    let fraction = |operand: &RowValue| {
+        is(operand, "Decimal")
+            && decimal_digits(ast, family, operand).is_some_and(|digits| digits.scale > 0)
+    };
     let read: Vec<usize> = (0..operands.len())
-        .filter(|at| constant_of(&operands[*at]).is_none())
+        .filter(|at| !constant(&operands[*at]) || int && fraction(&operands[*at]))
         .collect();
     let realized: Vec<_> = (read.iter())
         .map(|at| realization_of(ast, &operands[*at], family))
@@ -11006,13 +8060,29 @@ pub fn equality_operands(
     for (at, digits) in
         (read.into_iter()).zip(equality_types(family, &realized).unwrap_or_default())
     {
-        types[at] = digits;
+        types[at] = digits.filter(|_| !constant(&operands[at]));
     }
     types
 }
 
+/// Whether an equality of a column and another value finds the column's rows by an index on MySQL,
+/// `cast` where the statement casts the column. It can compare a Text under a COLLATE and a Float
+/// as a sum, or the column as a Float, and an index serves none of these.
+pub fn indexed_equality(column: &Realization, value: &Realization, cast: bool) -> bool {
+    const INDEXED: [&str; 7] = [
+        "Int",
+        "Decimal",
+        "Date",
+        "Timestamp",
+        "Instant",
+        "Bool",
+        "Bytes",
+    ];
+    !cast && ([column, value].iter()).all(|item| INDEXED.contains(&item.tag.as_str()))
+}
+
 /// A Decimal value of `digits` on its target.
-fn decimal_realization(
+pub fn decimal_realization(
     family: &str,
     digits: DecimalType,
     nullable: &crate::py::BoolOrStr,
@@ -11037,10 +8107,12 @@ pub fn decimal_computed(ast: &Ast, family: &str, operation: &SQLOperation) -> Op
     if operation.realization.tag != "Decimal" {
         return None;
     }
-    let digits = |value: &RowValue| {
-        let literal = _written_literal_value(ast, value);
-        decimal_branch_type(family, &realization_of(ast, value, family), &literal)
-    };
+    if let Some(rounded) = decimal_rounding(ast, family, operation) {
+        let digits = |value: &RowValue| decimal_digits(ast, family, value).ok_or(());
+        let fraction = rounded.fraction.read(digits).ok()?;
+        return fraction.at(rounded.places, rounded.rounding).ok();
+    }
+    let digits = |value: &RowValue| decimal_digits(ast, family, value);
     let branches = |values: &[&RowValue]| {
         let digits: Vec<_> = values
             .iter()
@@ -11051,62 +8123,54 @@ pub fn decimal_computed(ast: &Ast, family: &str, operation: &SQLOperation) -> Op
     match (operation.kind.as_str(), operation.operands.as_slice()) {
         ("arithmetic", [left, right]) => {
             let operator = operation.original.operator(ast)?;
-            decimal_types::arithmetic(operator, digits(left)?, digits(right)?)?.ok()
+            decimal_quotients::arithmetic(operator, digits(left)?, digits(right)?)?.ok()
         }
         ("conditional", [when_true, _, when_false]) => branches(&[when_true, when_false]),
-        ("scalar_call", [value, rest @ ..]) => match operation.original.callee_name()? {
-            "coalesce" | "nullif" => {
-                branches(&std::iter::once(value).chain(rest).collect::<Vec<_>>())
-            }
-            "round" => {
-                let places = match rest {
-                    [] => 0,
-                    [places] => static_int(&_static_literal_value(ast, places), "Int")??,
-                    _ => return None,
-                };
-                decimal_types::rounded(digits(value)?, places)?.ok()
-            }
-            _ => None,
-        },
+        ("cast", [value]) => {
+            let (precision, scale) = _decimal_parameters(family, &operation.realization)?;
+            decimal_types::converted(digits(value)?, Some(DecimalType { precision, scale })).ok()
+        }
+        ("scalar_call", values)
+            if matches!(
+                operation.original.callee_name(),
+                Some("coalesce" | "nullif")
+            ) =>
+        {
+            branches(&values.iter().collect::<Vec<_>>())
+        }
         _ => None,
     }
 }
 
-pub(super) fn decimal_sum_parameters(
-    family: &str,
-    value: &Realization,
-) -> Option<(&'static str, i64, i64)> {
-    let (precision, scale) = _decimal_parameters(family, value)?;
-    let (kind, result_precision) = match family {
-        "postgres" => ("pg_numeric", precision + 19),
-        // The MySQL 8.4 SUM of a signed DECIMAL exposes 22 extra digits.
-        // The global aggregate's source key separately bounds every partial sum.
-        "mysql" if precision > 0 && value.storage.len() == 3 => ("my_decimal", precision + 22),
-        _ => return None,
-    };
-    decimal_fits_target(family, result_precision, scale).then_some((kind, result_precision, scale))
+/// The most digits of the values that MySQL's SUM adds exactly: it keeps 65 digits of a total
+/// and clamps a larger one without an error.
+// server fault: decimal-total-cut-at-65-digits
+const MYSQL_SUM_DIGITS: i64 = 46;
+
+/// The type of the exact `sum` of a Decimal value (T6); None for any other value and for one of
+/// more digits than MySQL adds exactly.
+pub fn decimal_sum(family: &str, value: &Realization) -> Option<Computed> {
+    let (precision, scale) = summed_digits(family, value)?;
+    Some(decimal_types::sum(DecimalType { precision, scale }))
 }
 
-/// py: `_project/project_sql_emission_rows.py:7633`
-pub fn decimal_sum_realization(
-    family: &str,
-    value: &Realization,
-    nullable: &crate::py::BoolOrStr,
-) -> Option<std::sync::Arc<Realization>> {
-    let (kind, result_precision, scale) = decimal_sum_parameters(family, value)?;
-    let mut storage = dict(&[("kind", kind)]);
-    storage.insert("precision".to_owned(), int_value(result_precision));
-    storage.insert("scale".to_owned(), int_value(scale));
-    let mut domain = dict(&[("kind", "decimal")]);
-    domain.insert("precision".to_owned(), int_value(result_precision));
-    domain.insert("scale".to_owned(), int_value(scale));
-    Some(std::sync::Arc::new(Realization::new(
-        "Decimal",
-        storage,
-        nullable.clone(),
-        domain,
-        None,
-    )))
+/// The digits of a Decimal that the target adds up exactly.
+fn summed_digits(family: &str, value: &Realization) -> Option<(i64, i64)> {
+    _decimal_parameters(family, value)
+        .filter(|(precision, _)| family != "mysql" || *precision <= MYSQL_SUM_DIGITS)
+}
+
+/// What stands around MySQL's SUM of values whose total may pass its type: of Decimals, which a
+/// CAST would clamp, or of `Duration`s; None for any other.
+pub fn mysql_sum_guard(family: &str, value: &Realization) -> Option<[String; 2]> {
+    if family != "mysql" {
+        return None;
+    }
+    if value.tag == "Duration" {
+        return Some(durations::mysql_total());
+    }
+    let sum = decimal_sum(family, value).filter(|sum| sum.checked)?;
+    Some(decimal_guard(sum.digits))
 }
 
 /// py: `_project/project_sql_emission_rows.py:7653`
@@ -11143,10 +8207,11 @@ pub fn decimal_operand_origin(ast: &Ast, value: &RowValue, family: &str) -> Opti
     let source_field = matches!(value, RowValue::SQLStageReference(r)
         if r.column.field.is_some() && r.column.source_port.is_some());
     let computed = extended_expressions(family)
-        && matches!(
-            value,
-            RowValue::SQLStageReference(_) | RowValue::SQLOperation(_)
-        );
+        && match value {
+            RowValue::SQLStageReference(_) | RowValue::SQLOperation(_) => true,
+            RowValue::SQLAnchor(_) | RowValue::SQLUnary(_) => realization.tag == "Decimal",
+            _ => false,
+        };
     if realization.tag == "Decimal" {
         if let RowValue::SQLParameterRead(_) = value {
             return Some("decimal_parameter");
@@ -11223,11 +8288,9 @@ pub fn civil_operands(ast: &Ast, family: &str, mut values: Vec<RowValue>) -> Vec
         .iter()
         .map(|value| match value {
             RowValue::SQLNull(null) => {
-                let tag = null.original.value_type();
-                (
-                    tag.map_or(String::new(), |t| t.resolved_type.name.clone()),
-                    None,
-                )
+                let of = null.original.value_type();
+                let tag = of.and_then(|of| enums::value_tag(&of.resolved_type).map(str::to_owned));
+                (tag.unwrap_or_default(), None)
             }
             _ => (
                 realization_of(ast, value, family).tag.clone(),
@@ -11239,7 +8302,19 @@ pub fn civil_operands(ast: &Ast, family: &str, mut values: Vec<RowValue>) -> Vec
         .map(|(tag, text)| (tag.as_str(), text.as_deref()))
         .collect();
     let civil = pietto_semantic::semantic::constants::civil_literals(&operands);
+    let label = (values.iter()).find_map(|value| enums::carrier(ast, value, family));
     for (value, civil) in values.iter_mut().zip(civil) {
+        if let (RowValue::SQLAnchor(anchor), Some(enums::TAG)) = (&*value, civil) {
+            // Beside a bare NULL alone the literal stays a `Text`, which the laws refuse.
+            let Some(of) = &label else { continue };
+            *value = RowValue::SQLAnchor(std::sync::Arc::new(parameters::SQLAnchor {
+                original: anchor.original.clone(),
+                physical_type: enums::physical(&of.storage, &anchor.physical_type),
+                operand: anchor.operand.clone(),
+                label: Some(of.clone()),
+            }));
+            continue;
+        }
         if let (RowValue::SQLAnchor(anchor), Some(physical)) = (
             &*value,
             civil.and_then(|civil| parameters::parameter_physical(family, civil)),
@@ -11248,10 +8323,27 @@ pub fn civil_operands(ast: &Ast, family: &str, mut values: Vec<RowValue>) -> Vec
                 original: anchor.original.clone(),
                 physical_type: physical.to_owned(),
                 operand: anchor.operand.clone(),
+                label: None,
             }));
         }
     }
     values
+}
+
+/// A `Text` literal as the Timestamp that it spells, which `instant` reads; any other value as it is.
+pub fn timestamp_text(ast: &Ast, family: &str, value: &RowValue) -> RowValue {
+    use pietto_plan::_project::project_sql_emission_parameters as parameters;
+    match (value, parameters::parameter_physical(family, "Timestamp")) {
+        (RowValue::SQLAnchor(anchor), Some(physical)) if literal_text(ast, value).is_some() => {
+            RowValue::SQLAnchor(std::sync::Arc::new(parameters::SQLAnchor {
+                original: anchor.original.clone(),
+                physical_type: physical.to_owned(),
+                operand: anchor.operand.clone(),
+                label: None,
+            }))
+        }
+        _ => value.clone(),
+    }
 }
 
 /// The text of a direct `Text` literal, or of the value bound to its slot.
@@ -11355,7 +8447,7 @@ pub fn _binary(
     } else {
         "arithmetic"
     };
-    Ok(operation(expression, kind, values, checked))
+    guarded_operands(ast, family, operation(expression, kind, values, checked))
 }
 
 /// A Decimal operation's type, refused where its exact value has more decimal places than a
@@ -11368,6 +8460,39 @@ fn decimal_scale_fits(
         .ok()
         .filter(|computed| family == "postgres" || computed.digits.scale <= 30)
         .ok_or(("PIE-B1002", "decimal_scale_limit_exceeded"))
+}
+
+/// Refuses what MySQL would compute with fewer decimal places than it has, without an error.
+fn mysql_exact(limit: Option<MySqlLimit>) -> Result<(), Problem> {
+    match limit {
+        None => Ok(()),
+        Some(MySqlLimit::Places(_)) => Err(("PIE-B1002", "decimal_scale_limit_exceeded")),
+        Some(MySqlLimit::Words(_)) => Err(("PIE-B1004", "decimal_digits_limit_exceeded")),
+    }
+}
+
+/// The type of a Decimal `round` of this fraction, whose values each have their literal;
+/// `arguments` are the literals after its value.
+pub fn resolved_decimal_rounding(
+    family: &str,
+    nullable: &crate::py::BoolOrStr,
+    fraction: &Fraction<(std::sync::Arc<Realization>, StaticValue)>,
+    arguments: &[StaticValue],
+) -> Resolved {
+    if !extended_expressions(family) || !matches!(family, "postgres" | "mysql") {
+        return Err(("PIE-B1003", "call_signature_not_admitted"));
+    }
+    let (places, rounding) =
+        round_arguments(arguments).ok_or(("PIE-B1003", "round_digits_not_admitted"))?;
+    let fraction = fraction.read(|(value, literal)| {
+        decimal_branch_type(family, value, literal)
+            .ok_or(("PIE-B1004", "decimal_field_storage_missing"))
+    })?;
+    let computed = decimal_scale_fits(family, fraction.at(places, rounding))?;
+    if family == "mysql" {
+        mysql_exact(decimal_recipes::mysql_limit(&fraction, places, rounding))?;
+    }
+    Ok(decimal_realization(family, computed.digits, nullable))
 }
 
 /// The words of nine digits that MySQL needs to keep every decimal place of a Decimal operation
@@ -11421,11 +8546,17 @@ pub fn resolved_binary_realization(
             Some(_) => float_values.and(Some(&(1.0, 1.0))),
             None => float_values,
         };
-    let pair = [left.clone(), right.clone()];
-    let not_false = !matches!(nullable, crate::py::BoolOrStr::Bool(false));
+    let mut pair = [left.clone(), right.clone()];
+    if tag == "Float"
+        && let ("Int", "Float") | ("Float", "Int") = (left.tag.as_str(), right.tag.as_str())
+        && let [Some(left), Some(right)] = pair.each_ref().map(|value| beside_float(family, value))
+    {
+        pair = [left, right];
+    }
+    let [left, right] = &pair;
     let remainder = family == "mysql"
         && operator == "%"
-        && not_false
+        && !matches!(nullable, crate::py::BoolOrStr::Bool(false))
         && mysql_remainder
         && mysql_remainder_operands(tag, &pair);
     if LOGICAL.contains(&operator) {
@@ -11439,6 +8570,11 @@ pub fn resolved_binary_realization(
     }
     if !ARITHMETIC.contains(&operator) {
         return Err(("PIE-B1003", "binary_operator_not_admitted"));
+    }
+    if let Some(resolved) =
+        durations::resolved_arithmetic(family, operator, tag, nullable, left, right)
+    {
+        return resolved;
     }
     let decimal_or_int = |t: &str| t == "Decimal" || t == "Int";
     if tag == "Decimal" && decimal_or_int(&left.tag) && decimal_or_int(&right.tag) {
@@ -11464,22 +8600,41 @@ pub fn resolved_binary_realization(
         if other && (left.tag == "Int" || right.tag == "Int") {
             return Err(("PIE-B1003", "arithmetic_operand_not_admitted"));
         }
+        if recovers(family) && matches!(operator, "/" | "%") {
+            return Err(("PIE-B1003", "binary_operator_not_admitted"));
+        }
         if other && operator != "*" && left_parameters.1 != right_parameters.1 {
             return Err(("PIE-B1003", "decimal_scale_mismatch"));
         }
         let digits = |(precision, scale)| DecimalType { precision, scale };
-        let computed =
-            decimal_types::arithmetic(operator, digits(left_parameters), digits(right_parameters))
-                .ok_or(("PIE-B1003", "binary_operator_not_admitted"))?;
+        let computed = decimal_quotients::arithmetic(
+            operator,
+            digits(left_parameters),
+            digits(right_parameters),
+        )
+        .ok_or(("PIE-B1003", "binary_operator_not_admitted"))?;
         let computed = decimal_scale_fits(family, computed)?;
         if family == "mysql" {
+            let (first, second) = (digits(left_parameters), digits(right_parameters));
+            mysql_exact(match operator {
+                "/" => {
+                    let fraction = Fraction {
+                        core: Core::Quotient(first, second),
+                        steps: Vec::new(),
+                    };
+                    let places = default_places(&fraction.core);
+                    decimal_recipes::mysql_limit(&fraction, places, Rounding::HalfAwayFromZero)
+                }
+                "%" => decimal_recipes::mysql_remainder_limit(first, second),
+                _ => None,
+            })?;
             let column = |index: usize| origins[index].as_deref() == Some("decimal_column");
             let words = mysql_words(
                 operator,
                 (left_parameters, left.tag == "Int", column(0)),
                 (right_parameters, right.tag == "Int", column(1)),
             );
-            if words > 9 {
+            if words > 9 && !matches!(operator, "/" | "%") {
                 return Err(("PIE-B1004", "decimal_digits_limit_exceeded"));
             }
         }
@@ -11555,8 +8710,7 @@ pub fn resolved_binary_realization(
         return Err(("PIE-B1003", "arithmetic_operand_not_admitted"));
     }
     if operator == "/" || operator == "%" {
-        let division = not_false
-            && family == "mysql"
+        let division = family == "mysql"
             && extended_expressions(family)
             && (pair.iter()).all(|value| _typed_null(value) || mysql_summed_int(value));
         let kind = if remainder || division {
@@ -11584,9 +8738,10 @@ pub fn resolved_binary_realization(
         let other = if _typed_null(left) { right } else { left };
         return _null_int_arithmetic(family, other, nullable);
     }
-    let (Some(left_bounds), Some(right_bounds)) =
-        (proven_int_bounds(left), proven_int_bounds(right))
-    else {
+    // None beside any value is None, which 0 stands for.
+    let absent = left.absent || right.absent;
+    let bounds = |value| proven_int_bounds(value).map(|own| if absent { (0, 0) } else { own });
+    let (Some(left_bounds), Some(right_bounds)) = (bounds(left), bounds(right)) else {
         return Err(("PIE-B1004", "int_range_proof_missing"));
     };
     let (low, high) = _interval(operator, &left_bounds, &right_bounds);
@@ -11610,7 +8765,9 @@ pub fn resolved_binary_realization(
             },
         ),
     };
-    checked.ok_or(("PIE-B1002", "arithmetic_result_out_of_range"))
+    checked
+        .map(|checked| operated(&checked, &pair))
+        .ok_or(("PIE-B1002", "arithmetic_result_out_of_range"))
 }
 
 /// py: `_project/project_sql_emission_rows.py:8037`
@@ -11632,27 +8789,95 @@ pub fn _null_int_arithmetic(
 }
 
 /// py: `_project/project_sql_emission_rows.py:8050`
-/// Whether operand `position` is the typed NULL of Int arithmetic, which renders CAST.
-pub fn null_cast(operation: &SQLOperation, position: usize) -> bool {
-    operation.kind == "arithmetic"
-        && operation.realization.tag == "Int"
-        && matches!(operation.operands[position], RowValue::SQLNull(_))
+/// Whether operand `position` is the typed NULL of Int arithmetic, of `abs` or, on MySQL, the first
+/// of a `nullif`, which renders CAST: a database computes the `abs` of a bare NULL in binary64.
+/// MySQL so computes with a NULLIF, which has the type of its first value, and gives it no
+/// collation. The text of a `Date` or a `Timestamp` one is cast.
+/// A bare NULL in a MySQL BETWEEN would compare the other two operands in binary64.
+pub fn null_cast(ast: &Ast, family: &str, operation: &SQLOperation, position: usize) -> bool {
+    if !matches!(operation.operands.get(position), Some(RowValue::SQLNull(_))) {
+        return false;
+    }
+    let tag = operation.realization.tag.as_str();
+    match operation.kind.as_str() {
+        "between" if family == "mysql" => {
+            let [value, lower, upper] = &operation.operands[..] else {
+                return false;
+            };
+            let bound = if position == 1 { upper } else { lower };
+            // No other integer rounds to one strictly inside ±2^53. At either end
+            // its outer neighbour does. Only a proof independent of bindings counts.
+            let narrow = |operand| {
+                let item = realization_of(ast, operand, family);
+                let limit = 1_i64 << f64::MANTISSA_DIGITS;
+                !item.varies
+                    && proven_int_bounds(&item)
+                        .is_some_and(|(low, high)| low > -limit && high < limit)
+            };
+            decimal_digits(ast, family, value)
+                .zip(decimal_digits(ast, family, bound))
+                .is_some_and(|(a, b)| {
+                    !(decimal_types::compare_as_floats(a, b)
+                        || a.scale == 0 && b.scale == 0 && (narrow(value) || narrow(bound)))
+                })
+        }
+        "arithmetic" => tag == "Int",
+        _ => match operation.original.callee_name() {
+            Some("nullif") => {
+                family == "mysql"
+                    && position == 0
+                    && matches!(
+                        tag,
+                        "Bool" | "Int" | "Float" | "Decimal" | "Text" | "Duration"
+                    )
+            }
+            callee => callee == Some("abs"),
+        },
+    }
 }
 
-/// Whether MySQL compares operand `position`, a `Date` beside a `Timestamp`, as a DATETIME(6).
-/// MySQL looks an index on a DATE up by a DATETIME that it rounds to a day, and drops the test:
-/// 23:59:59.5 finds the next day.
-pub fn civil_cast(ast: &Ast, family: &str, operation: &SQLOperation, position: usize) -> bool {
+/// The end of the CAST under which MySQL compares operand `position` of a test. MySQL looks an
+/// index up by the other side, which it rounds to the type of the index, and drops the test: on a
+/// DATE 23:59:59.5 finds the next day. So a `Date` beside a `Timestamp` is a DATETIME(6).
+// server fault: rounded-index-key
+pub fn test_cast(
+    ast: &Ast,
+    family: &str,
+    operation: &SQLOperation,
+    position: usize,
+) -> Option<&'static str> {
+    if family != "mysql" {
+        return None;
+    }
     let is = |operand: &RowValue, tag: &str| realization_of(ast, operand, family).tag == tag;
-    family == "mysql"
-        && is(&operation.operands[position], "Date")
-        && (operation.operands.iter()).any(|operand| is(operand, "Timestamp"))
+    let (operand, operands) = (&operation.operands[position], &operation.operands);
+    let civil = is(operand, "Date") && operands.iter().any(|other| is(other, "Timestamp"));
+    civil.then_some(" AS DATETIME(6))")
+}
+
+/// Whether a value reads no column and no parameter.
+fn constant(value: &RowValue) -> bool {
+    match value {
+        RowValue::SQLOperation(operation) => operation.operands.iter().all(constant),
+        _ => constant_of(value).is_some(),
+    }
 }
 
 /// py: `_project/project_sql_emission_rows.py:8062`
-pub fn null_cast_close(family: &str) -> String {
+pub fn null_cast_close(family: &str, tag: &str) -> String {
+    if tag == "Decimal" {
+        return match family {
+            "postgres" => " AS pg_catalog.numeric)",
+            _ => " AS DECIMAL)",
+        }
+        .to_owned();
+    }
     use pietto_plan::_project::project_sql_emission_parameters as parameters;
-    let physical = parameters::physical(family, "Int").expect("PHYSICAL[family][\"Int\"]");
+    let tag = match tag {
+        "Bool" | "Duration" => "Int",
+        _ => tag,
+    };
+    let physical = parameters::parameter_physical(family, tag).expect("PHYSICAL[family][tag]");
     parameters::anchor_suffix(physical, None).expect("anchor_suffix")
 }
 
@@ -11721,7 +8946,72 @@ pub fn _between(
         .map(|value| realization_of(ast, value, family))
         .collect();
     let checked = resolved_between_realization(family, tag, nullable, &realized)?;
+    if two_tests(ast, family, &values) && !written_twice(ast, family, &values[0]) {
+        return Err(("PIE-B1003", "between_types_not_admitted"));
+    }
     Ok(operation(expression, "between", values, checked))
+}
+
+/// Whether a chain is a test for each of its bounds: one BETWEEN would read its value and an exact
+/// bound beside a Float as Floats, and binary64 does not keep all their values apart.
+pub fn two_tests(ast: &Ast, family: &str, operands: &[RowValue]) -> bool {
+    let is = |value: &RowValue, tags: &[&str]| {
+        let realization = realization_of(ast, value, family);
+        tags.contains(&&*realization.tag) && !_typed_null(&realization)
+    };
+    let [value, bounds @ ..] = operands else {
+        return false;
+    };
+    let apart = |bound: &RowValue| {
+        let digits = [value, bound].map(|value| decimal_digits(ast, family, value));
+        !matches!(digits, [Some(value), Some(bound)] if decimal_types::compare_as_floats(value, bound))
+    };
+    is(value, &["Int", "Decimal"])
+        && bounds.iter().any(|bound| is(bound, &["Float"]))
+        && (bounds.iter()).any(|bound| is(bound, &["Int", "Decimal"]) && apart(bound))
+}
+
+/// `two_tests` of an operation.
+pub fn split_range(ast: &Ast, family: &str, operation: &SQLOperation) -> bool {
+    operation.kind == "between" && two_tests(ast, family, &operation.operands)
+}
+
+/// Two comparisons of a local expression need no derived table. Keep slots
+/// and reads single, and do not double each level of a nested range.
+pub(super) fn paired_middle(value: &RowValue) -> bool {
+    if reads_placeholder(value) {
+        return false;
+    }
+    let mut nested = false;
+    for part in value_nodes(value) {
+        match part {
+            RowValue::SQLBlockRead(_) | RowValue::SQLListOperation(_) => return false,
+            RowValue::SQLOperation(op) if op.original.callee_name() == Some("lpad") => {
+                return false;
+            }
+            RowValue::SQLOperation(op) if op.kind == "between" => {
+                if nested {
+                    return false;
+                }
+                nested = true;
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Whether the SQL may hold `value` twice: a bound value stands once, the statements of R2's recovery
+/// are those of 0.1.11, the server reads a relation for each copy, and a chain inside such a chain
+/// would double at each level.
+fn written_twice(ast: &Ast, family: &str, value: &RowValue) -> bool {
+    extended_expressions(family)
+        && !mysql_reads_slot(value)
+        && !(value_nodes(value).iter()).any(|node| match node {
+            RowValue::SQLOperation(inner) => split_range(ast, family, inner),
+            RowValue::SQLBlockRead(_) | RowValue::SQLListOperation(_) => true,
+            _ => false,
+        })
 }
 
 /// py: `_project/project_sql_emission_rows.py:8129`
@@ -11775,6 +9065,20 @@ pub fn resolved_comparison_realization(
     if tag != "Bool" {
         return Err(("PIE-B1002", "internal_comparison_result_not_bool"));
     }
+    if let ("Decimal" | "Int", "Float") | ("Float", "Decimal" | "Int") =
+        (left.tag.as_str(), right.tag.as_str())
+    {
+        let [left, right] =
+            [left, right].map(|value| beside_float(family, &std::sync::Arc::new(value.clone())));
+        return resolved_comparison_realization(
+            family,
+            tag,
+            nullable,
+            &*left.ok_or(PAIR)?,
+            &*right.ok_or(PAIR)?,
+            operator,
+        );
+    }
     if left.tag == "Decimal" || right.tag == "Decimal" {
         // Exact on every target, whatever the digits of the two.
         if ![left, right]
@@ -11826,7 +9130,7 @@ pub fn resolved_comparison_realization(
         };
     }
     if !COMPARABLE.contains(&left.tag.as_str())
-        || TEMPORAL.contains(&left.tag.as_str()) && !same_carrier
+        || (TEMPORAL.contains(&left.tag.as_str()) || left.tag == enums::TAG) && !same_carrier
     {
         return Err(PAIR);
     }
@@ -11841,13 +9145,27 @@ pub fn resolved_comparison_realization(
     Ok(_bool(family, nullable))
 }
 
+/// The one carrier of an `Instant` on `family`.
+pub(super) fn instant(
+    family: &str,
+    nullable: &crate::py::BoolOrStr,
+) -> std::sync::Arc<Realization> {
+    let kind = if family == "postgres" {
+        "pg_timestamptz"
+    } else {
+        "my_datetime"
+    };
+    let domain = dict(&[("kind", "instant")]);
+    realized("Instant", microseconds(kind), nullable, domain)
+}
+
 /// Two values that are each a `Date` or a `Timestamp` in the one carrier of its type on `family`,
 /// which no typed NULL has.
 pub(super) fn civil_pair(family: &str, left: &Realization, right: &Realization) -> bool {
     use pietto_plan::_project::project_sql_emission_parameters::PyValue;
     extended_expressions(family)
         && [left, right].iter().all(|value| {
-            TEMPORAL.contains(&value.tag.as_str())
+            matches!(value.tag.as_str(), "Date" | "Timestamp")
                 && parameter_realization(family, &value.tag, false, false, &PyValue::None, None)
                     .is_ok_and(|own| {
                         dict_eq(&own.storage, &value.storage) && dict_eq(&own.domain, &value.domain)
@@ -11884,12 +9202,12 @@ pub fn resolved_between_realization(
     let [first, lower, upper] = values else {
         return Err(("PIE-B1008", "internal_between_operand_arity"));
     };
-    let exact = |value: &Realization| matches!(value.tag.as_str(), "Decimal" | "Int");
-    let decimal = values.iter().any(|value| value.tag == "Decimal");
+    // Numbers beside a Float are compared as Floats (D7), else Decimals beside Ints exactly.
+    let number = |value: &Realization| matches!(value.tag.as_str(), "Int" | "Decimal" | "Float");
     if !COMPARABLE.contains(&first.tag.as_str()) && !matches!(first.tag.as_str(), "UUID" | "Bool")
         || [lower, upper].iter().any(|value| {
             value.tag != first.tag
-                && !(decimal && exact(value) && exact(first))
+                && !(number(value) && number(first))
                 && !civil_pair(family, first, value)
         })
     {
@@ -11919,6 +9237,18 @@ pub fn resolved_between_realization(
     Ok(_bool(family, nullable))
 }
 
+/// The calls that MySQL took after 0.1.11 and that its other laws admit to R2's recovery.
+const LATER_CALLS: &[&str] = &[
+    "day_of_year",
+    "iso_week",
+    "iso_year",
+    "microsecond",
+    "months_between",
+    "quarter",
+    "second",
+    "weekday",
+];
+
 /// py: `_project/project_sql_emission_rows.py:9268`
 /// `expression` is a scalar call or an aggregate argument call.
 pub fn _scalar_call(
@@ -11940,8 +9270,21 @@ pub fn _scalar_call(
     let refs: Vec<_> = arguments.iter().collect();
     let mut values = _operands(ast, request, columns, &refs, uses, reference_type)?;
     let family = request.family.as_str();
+    if recovers(family) && LATER_CALLS.contains(&symbol.name.as_str()) {
+        return Err(("PIE-B1003", "call_signature_not_admitted"));
+    }
     if symbol.name == "same_value" {
         values = civil_operands(ast, family, values);
+    }
+    if symbol.name == "instant"
+        && let Some(time) = values.first_mut()
+    {
+        *time = timestamp_text(ast, family, time);
+        // The SQL reads the text of a `let` as a time, so no other text may take its place.
+        let text = realization_of(ast, time, family).tag == "Text";
+        if text && written_literal_value(ast, time).is_none() {
+            return Err(("PIE-B1003", "call_signature_not_admitted"));
+        }
     }
     let plan = request.plan().unwrap_or_else(|error| raise(error));
     let realized: Vec<_> = crate::frames::genexpr(|| {
@@ -11954,17 +9297,27 @@ pub fn _scalar_call(
     if symbol.name == "same_value" && unrecovered_float_rows(&realized[0], &values) {
         return Err(("PIE-B1003", "comparison_types_not_admitted"));
     }
-    let checked = resolved_scalar_call_realization(
-        family,
-        symbol,
-        tag,
-        nullable,
-        &realized,
-        Some(&statics),
-        repeatable_scalar_operands(ast, &values)
-            || symbol.name == "round" && mysql_round_operands(&values, 0),
-        family == "mysql" && mysql_checked_cell(ast, &plan, expression, &values),
-    )?;
+    let checked = if symbol.name == "round" && tag == "Decimal" {
+        let fraction =
+            decimal_quotients::fraction(values[0].clone(), &|value| decimal_part(ast, value));
+        let value = |value: &RowValue| {
+            let realization = realization_of(ast, value, family);
+            Ok::<_, Problem>((realization, _written_literal_value(ast, value)))
+        };
+        resolved_decimal_rounding(family, nullable, &fraction.read(value)?, &statics[1..])
+    } else {
+        resolved_scalar_call_realization(
+            family,
+            symbol,
+            tag,
+            nullable,
+            &realized,
+            Some(&statics),
+            repeatable_scalar_operands(ast, &values)
+                || symbol.name == "round" && mysql_round_operands(ast, &values, 0),
+            family == "mysql" && mysql_checked_cell(ast, &plan, expression, &values),
+        )
+    }?;
     if family == "mysql"
         && symbol.name == "concat"
         && (values.iter().zip(&realized))
@@ -11998,7 +9351,7 @@ pub fn _scalar_call(
         Some(&symbol.name),
         tag,
         values.len(),
-        constant_width(&values),
+        written_form(ast, Some(&symbol.name), &values),
     ) {
         if again && holds_placeholder(&values[position]) {
             let operand = [refs[position]];
@@ -12012,13 +9365,17 @@ pub fn _scalar_call(
             )?);
         }
     }
-    Ok(RowValue::SQLOperation(std::sync::Arc::new(SQLOperation {
-        original: expression.clone().into(),
-        kind: "scalar_call".to_owned(),
-        operands: values,
-        repeats,
-        realization: checked,
-    })))
+    guarded_operands(
+        ast,
+        family,
+        RowValue::SQLOperation(std::sync::Arc::new(SQLOperation {
+            original: expression.clone().into(),
+            kind: "scalar_call".to_owned(),
+            operands: values,
+            repeats,
+            realization: checked,
+        })),
+    )
 }
 
 /// How far apart the ends of an Int's range are at least, whatever its header parameters are
@@ -12109,11 +9466,13 @@ pub fn resolved_conditional_realization(
     match tag {
         "Text" => {
             let result = _text_carrier_result(family, &branches, nullable, None);
-            return _of_branches(result, &branches).ok_or(REFUSED);
+            return _of_branches(result, &branches)
+                .map(|result| collated_result(result, &branches))
+                .ok_or(REFUSED);
         }
         "Int" => return _int_carrier_result(family, &branches, nullable, false).ok_or(REFUSED),
         "Bool" => return _bool_carrier_result(family, &branches, nullable, false).ok_or(REFUSED),
-        "Float" | "Timestamp" | "UUID" => {}
+        "Float" | "Timestamp" | "UUID" | "Duration" | "Instant" | enums::TAG => {}
         "Date" if extended_expressions(family) => {}
         _ => return Err(REFUSED),
     }
@@ -12311,19 +9670,51 @@ pub fn _cast(
         &PlanCells::new(),
     )?;
     let family = request.family.as_str();
-    let checked =
-        resolved_cast_realization(family, tag, nullable, &realization_of(ast, &value, family))?;
-    Ok(operation(expression, "cast", vec![value], checked))
+    let read = realization_of(ast, &value, family);
+    if recovers(family) && tag == "Float" && read.tag == "Decimal" {
+        return Err(("PIE-B1003", "cast_not_admitted"));
+    }
+    let checked = resolved_cast_realization(
+        family,
+        tag,
+        declared_decimal(ast, ast.get(cast.expression).target),
+        nullable,
+        &read,
+        decimal_operand_origin(ast, &value, family),
+    )?;
+    guarded_operands(
+        ast,
+        family,
+        operation(expression, "cast", vec![value], checked),
+    )
 }
 
 /// py: `_project/project_sql_emission_rows.py:9500`
+/// `decimal`: the digits that `Decimal(value, precision, scale)` writes; `origin`: the class of
+/// the value (`decimal_operand_origin`).
 pub fn resolved_cast_realization(
     family: &str,
     tag: &str,
+    decimal: Option<(i64, i64)>,
     nullable: &crate::py::BoolOrStr,
-    value: &Realization,
+    value: &std::sync::Arc<Realization>,
+    origin: Option<&str>,
 ) -> Resolved {
     const REFUSED: Problem = ("PIE-B1003", "cast_not_admitted");
+    if tag == "Decimal" && extended_expressions(family) {
+        let digits = |(precision, scale)| DecimalType { precision, scale };
+        let from = if _typed_null(value) {
+            decimal_types::NULL
+        } else {
+            digits(decimal_operand_parameters(family, value, origin).ok_or(REFUSED)?)
+        };
+        let converted = decimal_types::converted(from, decimal.map(digits));
+        let digits = decimal_scale_fits(family, converted)?.digits;
+        return Ok(decimal_realization(family, digits, nullable));
+    }
+    if tag == "Float" && _decimal_parameters(family, value).is_some() {
+        return Ok(float_of(family, nullable));
+    }
     if value.tag != "Int" || proven_int_bounds(value).is_none() {
         return Err(REFUSED);
     }
@@ -12351,17 +9742,7 @@ pub fn resolved_cast_realization(
     if tag != "Float" {
         return Err(REFUSED);
     }
-    let kind = if family == "postgres" {
-        "pg_float8"
-    } else {
-        "my_double"
-    };
-    Ok(realized(
-        "Float",
-        dict(&[("kind", kind)]),
-        nullable,
-        dict(FINITE_FLOAT),
-    ))
+    Ok(float_of(family, nullable))
 }
 
 /// py: `_project/project_sql_emission_rows.py:9531`
@@ -12392,6 +9773,52 @@ pub fn _static_literal_value(ast: &Ast, value: &RowValue) -> StaticValue {
         Err(raised) => return caught(raised),
     };
     Some((tag, result))
+}
+
+/// `_static_literal_value` of a value that the SQL holds. A `?` has none: another binding gives it
+/// another value, and the text that a decision by its value writes must fit each of them.
+pub fn written_literal_value(ast: &Ast, value: &RowValue) -> StaticValue {
+    use pietto_plan::_project::project_sql_emission_parameters::{ValueNode, value_nodes};
+    let constant = match value {
+        RowValue::SQLStageReference(r) => r.column.literal.as_ref().map(|l| l.value.clone()),
+        other => constant_of(other),
+    }?;
+    let bound = matches!(
+        value_nodes(&constant).last(),
+        Some(ValueNode::SQLParameter(_))
+    );
+    (!bound).then(|| _static_literal_value(ast, value))?
+}
+
+/// The operator that the SQL of a comparison has. No rank is below 1, and for `= 1` MySQL would
+/// build an index over the whole relation that stores the ranks, which only a JOIN needs: `alone`,
+/// in one of `alone_units`, `rank == 1` is `<= 1`.
+pub fn written_operator<'a>(
+    ast: &Ast,
+    alone: bool,
+    comparison: &SQLOperation,
+    operator: &'a str,
+) -> &'a str {
+    use crate::_project::project_sql_emission_windows::RANKING;
+    use pietto_plan::_project::project_sql_emission_parameters::PyValue;
+    let rank = |value: &RowValue| {
+        matches!(value, RowValue::SQLStageReference(read)
+            if read.column.window.as_ref().and_then(|window| window.function.as_deref())
+                .is_some_and(|function| RANKING.contains(&function)))
+    };
+    let first = |value: &RowValue| matches!(written_literal_value(ast, value), Some((tag, PyValue::Int(number))) if tag == "Int" && number == 1_i64.into());
+    match comparison.operands.as_slice() {
+        [left, right] if alone && operator == "==" => {
+            if rank(left) && first(right) {
+                "<="
+            } else if first(left) && rank(right) {
+                ">="
+            } else {
+                operator
+            }
+        }
+        _ => operator,
+    }
 }
 
 /// A literal that is written in the operation that reads it, also under signs: beside a Decimal it
@@ -12431,17 +9858,25 @@ pub(super) fn repeatable_scalar_operands(ast: &Ast, values: &[RowValue]) -> bool
     })
 }
 
-/// Whether MySQL's `lpad` writes this operand again at each use: a column or a constant without a
-/// placeholder. It computes any other once, as a column of a derived table.
+/// The most parts of a text or a width that MySQL's `lpad` writes again at each use.
+pub(super) const PAD_PARTS: usize = 8;
+
+/// Whether MySQL's `lpad` writes this operand again at each use: one with few parts, and among them
+/// no placeholder, no read of a relation and no other `lpad`, whose text would grow with each. It
+/// computes any other once, as a column of a derived table, and then MySQL merges no relation that
+/// has the value.
 pub(super) fn repeated_in_place(value: &RowValue) -> bool {
-    !reads_placeholder(value)
-        && !matches!(
-            value,
+    let nodes = value_nodes(value);
+    let is_plain = |node: &RowValue| match node {
+        RowValue::SQLOperation(operation) => operation.original.callee_name() != Some("lpad"),
+        _ => !matches!(
+            node,
             RowValue::SQLParameterRead(_)
-                | RowValue::SQLOperation(_)
                 | RowValue::SQLBlockRead(_)
                 | RowValue::SQLListOperation(_)
-        )
+        ),
+    };
+    nodes.len() <= PAD_PARTS && nodes.iter().all(is_plain) && !reads_placeholder(value)
 }
 
 /// Whether MySQL reads this value from a subquery: a read of another relation, or a `lpad` that
@@ -12477,7 +9912,7 @@ pub type StaticValue = Option<(
 )>;
 
 /// `type(x) is int` for a static value, within i128 (wider reads as out of every range).
-fn static_int(value: &StaticValue, tag: &str) -> Option<Option<i128>> {
+pub(super) fn static_int(value: &StaticValue, tag: &str) -> Option<Option<i128>> {
     use pietto_plan::_project::project_sql_emission_parameters::PyValue;
     match value {
         Some((t, PyValue::Int(n))) if t == tag => Some(n.decimal_unlimited().parse().ok()),
@@ -12531,6 +9966,7 @@ pub(super) enum MysqlCase {
     Replaced,
 }
 
+// server fault: text-cut-at-a-longer-letter
 pub(super) fn mysql_longer_letters(name: &str) -> &'static [(char, char)] {
     if name == "lower" {
         MYSQL_LONGER_LOWER
@@ -12544,7 +9980,7 @@ pub(super) fn mysql_case(ast: &Ast, name: &str, value: &RowValue) -> MysqlCase {
     if matches!(value, RowValue::SQLNull(_)) || realization_of(ast, value, "mysql").tag != "Text" {
         return MysqlCase::Bare;
     }
-    if let Some(text) = static_str(&_static_literal_value(ast, value), "Text") {
+    if let Some(text) = static_str(&written_literal_value(ast, value), "Text") {
         let held = |text: &str| {
             let mut letters = mysql_longer_letters(name).iter();
             letters.any(|(letter, _)| text.contains(*letter))
@@ -12589,6 +10025,54 @@ pub(super) fn mysql_truncation_format(value: &StaticValue) -> Option<(&'static s
     }
 }
 
+/// The argument types of a calendar call with this result, and the units of `date_trunc`.
+pub(super) fn calendar_types(
+    operator: &str,
+    result: &str,
+    tags: &[&str],
+    unit: Option<&str>,
+) -> bool {
+    let civil = |tag: &str| matches!(tag, "Date" | "Timestamp");
+    match (operator, tags) {
+        ("add_months", [value, "Int"]) => civil(value) && *value == result,
+        ("months_between", [first, second]) => civil(first) && first == second,
+        ("hour" | "minute" | "second" | "microsecond" | "date_of", [value]) => {
+            *value == "Timestamp"
+        }
+        (
+            "year" | "month" | "day" | "quarter" | "weekday" | "day_of_year" | "iso_year"
+            | "iso_week",
+            [value],
+        ) => civil(value),
+        ("date_trunc", [_, value]) => {
+            *value == result
+                && match unit {
+                    Some("year" | "quarter" | "month" | "week" | "day") => true,
+                    Some("hour" | "minute" | "second") => result == "Timestamp",
+                    _ => false,
+                }
+        }
+        _ => false,
+    }
+}
+
+/// The MySQL name of a static `date_trunc` unit that no format keeps the parts of: its SQL counts
+/// the units from 0001-01-01, a Monday, to the value.
+pub(super) fn mysql_counted_unit(value: &StaticValue) -> Option<&'static str> {
+    match static_str(value, "Text")?.as_str()? {
+        "quarter" => Some("QUARTER"),
+        "week" => Some("WEEK"),
+        "second" => Some("SECOND"),
+        _ => None,
+    }
+}
+
+/// Whether a static `date_trunc` unit is the week, the one unit whose result can leave the
+/// civil range.
+pub(super) fn week_unit(value: &StaticValue) -> bool {
+    static_str(value, "Text").and_then(|unit| unit.as_str()) == Some("week")
+}
+
 /// An int dict value of any width.
 fn wide_value(value: i128) -> pyvalue::json::Value {
     pyvalue::json::Value::Int(pyvalue::PyInt::from(value))
@@ -12611,6 +10095,29 @@ fn int4_bounds(bounds: &[i64]) -> bool {
 /// Admit only a canonical builtin identity with its proved physical result. `static_values`
 /// None is one None per operand; Python's default is `mysql_checked=False`.
 pub fn resolved_scalar_call_realization(
+    family: &str,
+    symbol: &pietto_ir::ir::model::SymbolId,
+    tag: &str,
+    nullable: &crate::py::BoolOrStr,
+    values: &[std::sync::Arc<Realization>],
+    static_values: Option<&[StaticValue]>,
+    leaf_operands: bool,
+    mysql_checked: bool,
+) -> Resolved {
+    let resolved = scalar_call_realization(
+        family,
+        symbol,
+        tag,
+        nullable,
+        values,
+        static_values,
+        leaf_operands,
+        mysql_checked,
+    );
+    resolved.map(|result| result.varying(values))
+}
+
+fn scalar_call_realization(
     family: &str,
     symbol: &pietto_ir::ir::model::SymbolId,
     tag: &str,
@@ -12687,33 +10194,8 @@ pub fn resolved_scalar_call_realization(
                 SIGNATURE
             });
         }
-        if tag != "Decimal" || !(1..=2).contains(&values.len()) {
-            return Err(SIGNATURE);
-        }
-        let Some((precision, scale)) = _decimal_parameters(family, value) else {
-            return Err(if postgres {
-                ("PIE-B1004", "decimal_field_storage_missing")
-            } else {
-                SIGNATURE
-            });
-        };
-        let mut result_digits = 0i128;
-        if values.len() == 2 {
-            if !postgres && !kind_is(&values[1].storage, "my_signed_int") {
-                return Err(SIGNATURE);
-            }
-            let scale_literal = static_values.get(1).and_then(|v| static_int(v, "Int"));
-            match scale_literal {
-                Some(Some(digits)) if values[1].tag == "Int" && (-30..=30).contains(&digits) => {
-                    result_digits = digits;
-                }
-                _ => return Err(("PIE-B1003", "round_digits_not_admitted")),
-            }
-        }
-        let computed = decimal_types::rounded(DecimalType { precision, scale }, result_digits)
-            .ok_or(("PIE-B1003", "round_digits_not_admitted"))?;
-        let computed = decimal_scale_fits(family, computed)?;
-        return Ok(decimal_realization(family, computed.digits, nullable));
+        // resolved_decimal_rounding types the `round` of a Decimal.
+        return Err(SIGNATURE);
     }
     if name == "date_trunc" {
         if !matches!(family, "postgres" | "mysql") || values.len() != 2 || values[0].tag != "Text" {
@@ -12727,9 +10209,11 @@ pub fn resolved_scalar_call_realization(
             return Err(SIGNATURE);
         }
         let units: &[&str] = if tag == "Date" {
-            &["year", "month", "day"]
+            &["year", "quarter", "month", "week", "day"]
         } else {
-            &["year", "month", "day", "hour", "minute"]
+            &[
+                "year", "quarter", "month", "week", "day", "hour", "minute", "second",
+            ]
         };
         let unit = static_values.first().and_then(|v| static_str(v, "Text"));
         if !unit.is_some_and(|unit| unit.as_str().is_some_and(|u| units.contains(&u))) {
@@ -12755,11 +10239,12 @@ pub fn resolved_scalar_call_realization(
     }
     let text_result = |r: &Realization, maximum: Option<i128>| {
         _text_result(family, r, nullable, maximum.map(wide_value).as_ref())
+            .map(|result| collated_result(result, values))
     };
     if name == "trim" && values.len() == 1 && tag == "Text" {
         let result = _text_result(family, value, nullable, value.domain.get("max_characters"));
         if let Some(result) = result {
-            return Ok(result);
+            return Ok(collated_result(result, values));
         }
     }
     // A route compares the bound of each of these with the server's packet.
@@ -12771,8 +10256,19 @@ pub fn resolved_scalar_call_realization(
     let checked_text =
         |maximum: Option<i128>| postgres || maximum.is_none_or(|maximum| maximum <= packet);
     if (name == "lower" || name == "upper") && values.len() == 1 && tag == "Text" {
+        if postgres && value.origins.len() > 1 {
+            return Err(("PIE-B1005", "text_case_collation_conflict"));
+        }
         return _text_result(family, value, nullable, value.domain.get("max_characters"))
-            .filter(|_| checked_text(max_characters(value).or(value.proven_characters)))
+            .filter(|_| checked_text(max_characters(value).or(value.proven_most)))
+            // MySQL's LOWER and UPPER read their argument under the binary COLLATE.
+            .map(|result| {
+                if postgres {
+                    collated_result(result, values)
+                } else {
+                    std::sync::Arc::new((*result).clone().from_texts([&**value]))
+                }
+            })
             .ok_or(("PIE-B1004", "text_case_result_bound_missing"));
     }
     if name == "len" && values.len() == 1 && value.tag == "Text" && tag == "Int" {
@@ -12805,8 +10301,9 @@ pub fn resolved_scalar_call_realization(
         {
             return Err(SIGNATURE);
         }
-        if deferred && let Some(result) = deferred_text(family, value, nullable) {
-            return Ok(result);
+        let most = || Some(written_most(value)?.min(written_most(&values[2])?));
+        if deferred && let Some(result) = deferred_text(family, value, nullable, most()) {
+            return Ok(collated_result(result, values));
         }
         let (start, count) = (proven_int_bounds(&values[1]), proven_int_bounds(&values[2]));
         let (Some(start), Some(count), Some(maximum)) = (start, count, max_characters(value))
@@ -12834,11 +10331,24 @@ pub fn resolved_scalar_call_realization(
         {
             return Err(SIGNATURE);
         }
+        // The text that it searches for gives no letter.
+        let given = |result| {
+            let result = (*collated_result(result, values)).clone();
+            std::sync::Arc::new(result.from_texts([&**text, &**replacement]))
+        };
         let (Some(input_maximum), Some(replacement_maximum)) =
             (max_characters(text), max_characters(replacement))
         else {
-            if deferred && let Some(result) = deferred_text(family, text, nullable) {
-                return Ok(result);
+            let most = written_most(text).zip(written_most(replacement));
+            let most =
+                |least: i128| most.map(|(text, new)| text.max(least).saturating_mul(new.max(1)));
+            if !checked_text(most(0)) {
+                return Err(("PIE-B1002", "text_replace_result_out_of_range"));
+            }
+            // Of one character in the text that a parameter gives, the replacement is the result.
+            let most = most(1).map(|most| most.min(packet));
+            if deferred && let Some(result) = deferred_text(family, text, nullable, most) {
+                return Ok(if postgres { given(result) } else { result });
             }
             return Err(("PIE-B1004", "text_replace_result_bound_missing"));
         };
@@ -12847,8 +10357,13 @@ pub fn resolved_scalar_call_realization(
         if !checked_text(Some(maximum)) {
             return Err(("PIE-B1002", "text_replace_result_out_of_range"));
         }
-        if let Some(result) = text_result(text, Some(maximum)) {
-            return Ok(result);
+        if let Some(result) = _text_result(family, text, nullable, Some(&wide_value(maximum))) {
+            // MySQL's REPLACE that adds characters ends in the binary COLLATE.
+            return Ok(if postgres || maximum == input_maximum {
+                given(result)
+            } else {
+                result
+            });
         }
     }
     if name == "lpad" {
@@ -12871,17 +10386,17 @@ pub fn resolved_scalar_call_realization(
         {
             return Err(SIGNATURE);
         }
-        if deferred && let Some(result) = deferred_text(family, text, nullable) {
-            return Ok(result);
-        }
-        let (Some(bounds), Some(maximum)) = (proven_int_bounds(width), max_characters(text)) else {
-            return Err(("PIE-B1004", "lpad_result_bound_missing"));
-        };
+        let bounds = proven_int_bounds(width).ok_or(("PIE-B1004", "lpad_result_bound_missing"))?;
         let wide = !int4_bounds(&[bounds.0, bounds.1]);
         let some = bounds.0 <= i32::MAX.into() && bounds.1 >= i32::MIN.into();
-        if wide && !(postgres && some) {
+        if wide && !(postgres && some) && !width.binding {
             return Err(("PIE-B1002", "lpad_width_out_of_range"));
         }
+        let most = || Some(written_most(text)?.max(written_most(width)?));
+        if deferred && let Some(result) = deferred_text(family, text, nullable, most()) {
+            return Ok(collated_result(result, values));
+        }
+        let maximum = max_characters(text).ok_or(("PIE-B1004", "lpad_result_bound_missing"))?;
         let padded = if wide {
             bounds.1.min(POSTGRES_PAD_CHARACTERS)
         } else {
@@ -12890,27 +10405,6 @@ pub fn resolved_scalar_call_realization(
         if let Some(result) = text_result(text, Some(maximum.max(padded.into()))) {
             return Ok(result);
         }
-    }
-    if name == "add_months"
-        && matches!(family, "postgres" | "mysql")
-        && values.len() == 2
-        && tag == "Date"
-        && value.tag == "Date"
-        && dict_eq(
-            &value.storage,
-            &dict(&[("kind", if postgres { "pg_date" } else { "my_date" })]),
-        )
-        && dict_eq(&value.domain, &dict(&[("kind", "date")]))
-        && values[1].tag == "Int"
-        && !_typed_null(&values[1])
-    {
-        // Both engines clamp the day to the end of a shorter month.
-        return Ok(realized(
-            "Date",
-            value.storage.clone(),
-            nullable,
-            value.domain.clone(),
-        ));
     }
     if name == "concat" {
         // NULL when any argument is NULL. On MySQL the result cast uses
@@ -12927,10 +10421,29 @@ pub fn resolved_scalar_call_realization(
         {
             return Err(SIGNATURE);
         }
+        // MySQL's CONCAT ends in the binary COLLATE.
+        let joined = |result| {
+            if postgres {
+                collated_result(result, values)
+            } else {
+                result
+            }
+        };
         let widths: Option<Vec<i128>> = concrete.iter().map(|item| max_characters(item)).collect();
         let Some(widths) = widths else {
-            if deferred && let Some(result) = deferred_text(family, concrete[0], nullable) {
-                return Ok(result);
+            let most = |least: i128| {
+                (concrete.iter()).try_fold(0_i128, |sum, item| {
+                    let least = if item.binding { least } else { 0 };
+                    Some(sum.saturating_add(written_most(item)?.max(least)))
+                })
+            };
+            if !checked_text(most(0)) {
+                return Err(SIGNATURE);
+            }
+            // The cast has room for one character of each text that a parameter gives.
+            let most = most(1).map(|most| most.min(packet));
+            if deferred && let Some(result) = deferred_text(family, concrete[0], nullable, most) {
+                return Ok(joined(result));
             }
             return Err(("PIE-B1004", "text_concat_result_bound_missing"));
         };
@@ -12939,7 +10452,7 @@ pub fn resolved_scalar_call_realization(
             && let Some(result) =
                 _text_carrier_result(family, values, nullable, Some(&wide_value(total)))
         {
-            return Ok(result);
+            return Ok(joined(result));
         }
     }
     if name == "same_value" && values.len() == 2 {
@@ -12981,7 +10494,13 @@ pub fn resolved_scalar_call_realization(
             let result = _text_carrier_result(family, values, nullable, maximum);
             // `nullif` gives its first value only.
             let branches = if preserve_input { &values[..1] } else { values };
-            return _of_branches(result, branches).ok_or(SIGNATURE);
+            return _of_branches(result, branches)
+                .map(|result| collated_result(result, values))
+                .map(|result| {
+                    let given = branches.iter().map(|value| &**value);
+                    std::sync::Arc::new((*result).clone().from_texts(given))
+                })
+                .ok_or(SIGNATURE);
         }
         if carrier_tag == Some(tag) && tag == "Int" {
             return _int_carrier_result(family, values, nullable, preserve_input).ok_or(SIGNATURE);
@@ -12990,7 +10509,15 @@ pub fn resolved_scalar_call_realization(
             return _bool_carrier_result(family, values, nullable, preserve_input).ok_or(SIGNATURE);
         }
         if let Some(carrier) = carrier
-            && (["Float", "Timestamp", "UUID"].contains(&tag)
+            && ([
+                "Float",
+                "Timestamp",
+                "UUID",
+                "Duration",
+                "Instant",
+                enums::TAG,
+            ]
+            .contains(&tag)
                 || tag == "Date" && extended_expressions(family))
             && values[1..].iter().all(|item| {
                 item.tag == carrier.tag
@@ -13003,6 +10530,11 @@ pub fn resolved_scalar_call_realization(
         {
             return Ok(same(&carrier));
         }
+    }
+    if let Some(resolved) =
+        durations::resolved_call(family, name, tag, nullable, values, static_values)
+    {
+        return resolved;
     }
     if name == "abs" && values.len() == 1 && value.tag == tag && tag == "Int" {
         let Some((low, high)) = proven_int_bounds(value) else {
@@ -13039,6 +10571,22 @@ pub fn resolved_scalar_call_realization(
             && dict_eq(&r.domain, &dict(&[("kind", "timestamp")]))
     };
     let date_kind = if postgres { "pg_date" } else { "my_date" };
+    let date = |r: &Realization| {
+        r.tag == "Date"
+            && dict_eq(&r.storage, &dict(&[("kind", date_kind)]))
+            && dict_eq(&r.domain, &dict(&[("kind", "date")]))
+    };
+    if name == "add_months"
+        && matches!(family, "postgres" | "mysql")
+        && values.len() == 2
+        && tag == value.tag
+        && (date(value) || timestamp(value))
+        && values[1].tag == "Int"
+        && !_typed_null(&values[1])
+    {
+        // Both engines clamp the day to the end of a shorter month.
+        return Ok(same(value));
+    }
     if name == "date_of"
         && values.len() == 1
         && value.tag == "Timestamp"
@@ -13061,22 +10609,11 @@ pub fn resolved_scalar_call_realization(
     {
         return Ok(checked);
     }
-    let part = match name {
-        "year" => Some((1000, 9999)),
-        "month" => Some((1, 12)),
-        "day" => Some((1, 31)),
-        "hour" => Some((0, 23)),
-        "minute" => Some((0, 59)),
-        _ => None,
-    };
-    if let Some((low, high)) = part
-        && values.len() == 1
-        && (timestamp(value)
-            || ["year", "month", "day"].contains(&name)
-                && value.tag == "Date"
-                && dict_eq(&value.storage, &dict(&[("kind", date_kind)]))
-                && dict_eq(&value.domain, &dict(&[("kind", "date")])))
-        && tag == "Int"
+    let tags: Vec<&str> = values.iter().map(|value| value.tag.as_str()).collect();
+    if tag == "Int"
+        && values.iter().all(|value| date(value) || timestamp(value))
+        && calendar_types(name, tag, &tags, None)
+        && let Some((low, high)) = calendar_range(name)
         && let Some(checked) = _checked_int(Some(&int_kind), low, high, nullable.clone())
     {
         return Ok(checked);
@@ -13695,72 +11232,3 @@ opaque_debug!(
     SQLBlockRead,
     SQLListOperation
 );
-
-#[cfg(test)]
-mod mysql_plan_law_tests {
-    use super::*;
-
-    /// Oracle `_mysql_upstream_read` over every (function, origin, storage kind) below.
-    #[test]
-    fn upstream_reads_match_the_oracle() {
-        let names = [
-            None,
-            Some("sum"),
-            Some("count"),
-            Some("count_distinct"),
-            Some("min"),
-            Some("max"),
-            Some("avg"),
-            Some("filtered_sum"),
-        ];
-        let kinds = [None, Some("my_bigint"), Some("my_int")];
-        let expected = "111111111111111111111111111111111111111111111111111111111111000000000111111111111111000000111111111111111111010010000111111111111111111111111111111111111111111111111111111111111111111111111111";
-        let mut got = String::new();
-        for function in names {
-            for origin in names {
-                for kind in kinds {
-                    let storage = kind.map_or_else(Dict::new, |kind| dict(&[("kind", kind)]));
-                    got.push(if _mysql_upstream_read(function, origin, &storage) {
-                        '1'
-                    } else {
-                        '0'
-                    });
-                }
-            }
-        }
-        assert_eq!(got, expected);
-    }
-
-    /// Oracle `re.fullmatch("[0-9](?:_?[0-9])*", t)` and `re.split(r"\r\n|\r|\n", t)`.
-    #[test]
-    fn number_tokens_and_lines_match_the_oracle() {
-        for (text, expected) in [
-            ("", false),
-            ("0", true),
-            ("12", true),
-            ("1_2", true),
-            ("1__2", false),
-            ("_1", false),
-            ("1_", false),
-            ("١٢", false),
-            ("0x1", false),
-            ("12a", false),
-            ("007", true),
-        ] {
-            assert_eq!(
-                number_token(&text.chars().collect::<Vec<_>>()),
-                expected,
-                "{text:?}"
-            );
-        }
-        for (text, expected) in [
-            ("a\r\nb\rc\nd", &["a", "b", "c", "d"][..]),
-            ("", &[""]),
-            ("\n", &["", ""]),
-            ("\r\r\n", &["", "", ""]),
-            ("x\n\ny\r", &["x", "", "y", ""]),
-        ] {
-            assert_eq!(split_lines(text), expected, "{text:?}");
-        }
-    }
-}

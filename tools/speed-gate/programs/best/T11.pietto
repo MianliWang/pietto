@@ -1,0 +1,11 @@
+from "binding.pietto" import source partsupp, source supplier, source nation
+
+query t11:
+    from partsupp
+    inner join supplier on ps_suppkey == s_suppkey
+    inner join nation on s_nationkey == n_nationkey
+    where n_name == "GERMANY"
+    group by ps_partkey
+    select ps_partkey, value = sum(ps_supplycost * ps_availqty)
+    qualify value * 10000 > sum(value) window()
+    order by value desc

@@ -50,6 +50,7 @@ def _program(
         "    observed_at: Timestamp\n"
         "    label: Text | None\n"
         "    nullable_id: Int | None\n"
+        "    observed_at_key = unique(observed_at)\n"
         'source rows: Row = postgres.table("rows")\n'
     )
     input_name = "rows"

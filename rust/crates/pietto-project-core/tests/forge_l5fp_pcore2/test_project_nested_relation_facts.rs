@@ -127,6 +127,7 @@ fn test_a_collect_value_is_a_nested_relation_type_of_its_let_occurrence() {
         kind,
         symbol: None,
         nested,
+        digits: Default::default(),
     };
     assert_py_err!(
         typed(
@@ -203,6 +204,8 @@ fn test_collect_read_facts_are_the_one_authority_of_each_read() {
             end_column: None,
         }),
         suggestion: None,
+        fixes: Vec::new(),
+        related: Vec::new(),
     });
     let with_diagnostic = collect_read(first, first.nested_type.clone(), Some(refusal));
     assert_py_err!(
@@ -378,6 +381,8 @@ fn test_semantic_result_requires_the_nested_relation_sidecar() {
             end_column: None,
         }),
         suggestion: None,
+        fixes: Vec::new(),
+        related: Vec::new(),
     });
     let mut diagnostics = semantic.diagnostics.clone();
     diagnostics.push(extra);

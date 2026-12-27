@@ -283,6 +283,48 @@ fn a_failure_at_each_step_before_the_completion_file_leaves_nothing() {
 }
 
 #[test]
+fn a_file_at_the_top_or_two_levels_down_is_written_and_left_by_no_failure() {
+    let base = scratch("top");
+    let files: [(String, &[u8]); 3] = [
+        ("main.pietto".to_owned(), b"query q:\n"),
+        ("models/a.sql".to_owned(), b"SELECT 1\n"),
+        ("models/marts/a.sql".to_owned(), b"SELECT 2\n"),
+    ];
+    let tree = Tree {
+        directories: &["models", "models/marts"],
+        files: &files,
+        completion: ("pietto.toml", b"schema_version = 2\n"),
+    };
+    let by_path = |output: &Path, current: &dyn Fn() -> bool| {
+        _publish_by_path(output, &tree, current, &pin, &rename, &remove)
+    };
+    type Writer<'a> = &'a dyn Fn(&Path, &dyn Fn() -> bool) -> io::Result<()>;
+    let writers: [Writer<'_>; 2] = [&|output, current| publish(output, &tree, current), &by_path];
+    for (index, write) in writers.iter().enumerate() {
+        let output = base.join(format!("out{index}"));
+        write(&output, &|| false).unwrap_err();
+        assert_eq!(listing(&base).len(), index * 7, "a failure leaves nothing");
+        write(&output, &|| true).unwrap();
+        assert_eq!(
+            listing(&output),
+            [
+                "main.pietto",
+                "models",
+                "models/a.sql",
+                "models/marts",
+                "models/marts/a.sql",
+                "pietto.toml"
+            ]
+        );
+        assert_eq!(
+            std::fs::read(output.join("main.pietto")).unwrap(),
+            files[0].1
+        );
+    }
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
 fn a_path_the_tree_does_not_admit_is_refused_before_anything_is_made() {
     let base = scratch("refused");
     let output = base.join("out");
@@ -317,8 +359,15 @@ fn a_path_the_tree_does_not_admit_is_refused_before_anything_is_made() {
             completion: (name, data),
         });
     }
+    // A directory stands after the one above it.
+    refused(Tree {
+        directories: &["models/marts", "models"],
+        files: &[],
+        completion: ("c", data),
+    });
     for path in [
-        "a.sql",
+        // The name of the completion file.
+        "c",
         "unlisted/a.sql",
         "models/",
         "models//a.sql",

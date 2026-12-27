@@ -920,12 +920,13 @@ jobs:
             --pietto-storage-class=qualified --pietto-sqlite-class=qualified \
             --junitxml "$RUNNER_TEMP/qualified.xml" \
             tests/test_execution_api_errors.py \
+            tests/test_execution_api_save.py \
             tests/test_execution_api_sqlite_file.py \
             tests/test_execution_api_verified_export.py \
             tests/test_harness_generated_forms_engines.py \
             tests/test_jobs_workspace.py \
             tests/test_sql_sqlite_native.py
-      - name: Admit only the listed skips
+      - name: Require all qualified cases to pass
         run: |
           uv run python scripts/ci_validation.py check-qualified --python 3.13 \
             --junit "$RUNNER_TEMP/qualified.xml"
@@ -1064,6 +1065,7 @@ jobs:
           cargo test --locked -p pietto-drivers --features duckdb --lib --test duckdb_pending
           cargo test --locked -p pietto-execution --features duckdb --test duckdb_oracle
           cargo test --locked -p pietto-execution --features duckdb --lib
+          cargo test --locked -p pietto-execution --features duckdb --test integration forge_l5fp_exec3::test_execution_api_duckdb_arrow
       - name: Save the build cache
         uses: ./.github/actions/rust-cache/save
 

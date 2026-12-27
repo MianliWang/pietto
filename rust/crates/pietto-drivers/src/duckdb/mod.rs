@@ -33,7 +33,9 @@ use pyvalue::decimal::DecimalValue;
 use pyvalue::{PyInt, PyStr};
 
 use crate::value::{Tz, Value, from_ordinal};
-pub use parquet::{confined, parquet_columns};
+pub use parquet::{
+    ParquetColumn, ParquetRows, ParquetValues, confined, parquet_columns, parquet_rows,
+};
 use session::{Reply, Request};
 
 /// An error as the Python package raises it: `type(error).__name__` and its
@@ -202,7 +204,8 @@ impl Connection {
         self.done(Request::Execute(sql.to_owned()))
     }
 
-    /// `connection.register(name, table)` for a table of one record batch:
+    /// `connection.register(name, table)` for a table of one record batch,
+    /// which may have rows and no column:
     /// a temporary view `name` over a scan of the batch, which the session
     /// keeps until `unregister(name)` or `close()`.
     pub fn register(&self, name: &str, batch: RecordBatch) -> Result<(), DuckError> {
@@ -233,8 +236,7 @@ impl Connection {
         ))
     }
 
-    /// `reader.read_next_batch()`: `None` where it raises `StopIteration`;
-    /// an engine error here is `OSError`, as PyArrow raises it.
+    /// `reader.read_next_batch()`: `None` where it raises `StopIteration`.
     pub fn read_next_batch(&self) -> Result<Option<RecordBatch>, DuckError> {
         match self.call(Request::ReadNext) {
             Reply::Batch(result) => result,

@@ -113,13 +113,13 @@ Future aggregate typing should start from this logical contract:
 | Aggregate | Pietto result |
 |---|---|
 | `count()` | `Int not null` |
-| `sum(Int)` | `Int nullable` |
-| `sum(Float)` | `Float nullable` |
+| `sum(Int)` | `Int not null` |
+| `sum(Float)` | `Float not null` |
 | `avg(Int)` | `Float nullable` |
 | `avg(Float)` | `Float nullable` |
 
-`count()` over empty input returns `0`, so it is non-null. `sum` and `avg`
-over empty input are conservatively nullable.
+`count()` over empty input returns `0`, so it is non-null, and so is
+[`sum`](../language.md#a-sum-over-no-rows). `avg` over empty input is None.
 
 PostgreSQL single-file and project SQL emit `sum(Int)` as
 `CAST(SUM(CAST(x AS pg_catalog.int8)) AS pg_catalog.int8)`. This preserves

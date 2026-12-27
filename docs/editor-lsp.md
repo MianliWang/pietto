@@ -1,44 +1,135 @@
 # Editor support: `pietto lsp` (frozen protocol, alpha editor features)
 
 `pietto lsp` checks files and configured projects for diagnostics, supplies
-hover, go-to-definition, document and workspace symbols, and links on import
-paths from the same analysis, formats the open buffer as `pietto fmt`
-formats a file, and completes Pietto keywords, builtin names and the names
-the file writes. Backend
-refusals (`PIE-B...`) still appear only in
+hover, go-to-definition, the references of a source field, document and
+workspace symbols, and links on import paths from the same analysis, formats
+the open buffer as `pietto fmt` formats a file, completes the names that a
+place can read, Pietto keywords and builtin names, repairs a refused number with
+a [quick fix](#quick-fixes), and drafts a source's
+[emission contract entry](#contract-entries-for-a-source) from a catalog
+snapshot. Backend refusals (`PIE-B...`) still appear only in
 `pietto emit-sql`.
 
 The protocol, lifecycle, full-document synchronization, UTF-16 position,
 project-overlay, conflict, diagnostic, resource, and trust rules are the
 [LSP diagnostics v1](spec/lsp-diagnostics-v1.md) contract. In
-particular, it has no context-aware completion, SQL preview or execution
+particular, it has no signature help, rename, SQL preview or execution
 feature. From the freeze release `0.2.3` that protocol is frozen, while the
 editor features below, partial project analysis and the editor-only messages
 stay alpha, as its [stability section](spec/lsp-diagnostics-v1.md#stability)
 states.
 
-Hover describes resolved type and `from` references, field and `let` reads
-and relationship calls. Go-to-definition follows their exact declaration,
-including supported imports and re-exports inside a configured schema-v2
-project or schema-v4 package root, where a `package:` import leads to the
-dependency's module. Builtin types have a hover description but no authored definition.
-The type references with these facts are the base of a type alias and the type
-of a shape field and, in a single file, also the parameter and return types of
-a `constraint` or `derive` and the type that a conversion such as `Text(n)`
-names outside a `def` body. A field read defines the shape field when its
-relation reads a source; a field of another relation, such as a relation let,
-has a hover but no definition. In a single file these are the field reads of a
-JOIN relation and relationship calls; in a project, the field and `let` reads
-of `let` values, `select` items and `where` of a relation without JOIN, and a
-`from` that reads a relation let. The outline lists named top-level
-declarations in source order, including `def` functions, relationship templates
-and constants. A read of a constant has no hover or definition, as a `def` call
-has none. Other reads, `def` calls and parameters,
-relationship parameters, and a `from` that reads a table-function input have no
-hover or definition, and neither does any other type reference: the shape a
-source declares, a query header parameter's type, the type of a constant, of a
-`def` or relationship parameter, of a `def` result or of a VALUES column, and
-the type that a conversion in a `def` body names.
+Hover and go-to-definition answer for every name that the analysis resolves, in
+every clause of every table and query, in a single file and across the modules
+of a project: columns, outputs, `let` names, parameters, constants, sources,
+tables, queries, the row names of JOINs, relationships, `def` functions,
+shapes, types, enums, imports, the paths, dimensions and measures of a
+[model](language.md#models-paths-and-measures), and the tables and columns of a
+`change` block.
+
+- A column, an output, a `let` and a parameter show their type, with `| None`
+  when the value can be missing at that place, as after a `left join`, and with
+  `(nullability unknown)` when the check does not tell, as for `matches(name, "a")`:
+
+  ```text
+  field name: Text | None
+  ```
+
+- A source, table, query, shape or row name shows its columns:
+
+  ```text
+  row c of source customers
+    id: Int
+    name: Text
+  ```
+
+- A model shows its relation with the keys and each member with its type, a path
+  how many rows it reaches and the key that says so, and a dimension or a measure
+  its type and its definition:
+
+  ```text
+  path customer: source customer, at most one per orders row (customer_key(c_custkey)); optional, its fields may be None
+  path lines: source lineitem, many per orders row (no key of lineitem matched); each lineitem row has at most one orders row (order_key(o_orderkey))
+  ```
+
+  Where a query reads a measure, the hover also says
+  [how the query computes it](spec/lsp-editor-facts-v1.md#models):
+
+  ```text
+  measure line_quantity: Decimal(34, 2) = sum(l_quantity)
+  counted once per lineitem row reached from orders through lines
+  computed from the rows of the query that reach lineitem, grouped by n_name (grain, branch 1)
+  additive
+  ```
+
+- A `def` shows its signature. A built-in function shows its signatures and one
+  sentence, the ones of the [function table](language.md#function-table):
+
+  ```text
+  round(x: Float) -> Float
+  round(x: Decimal, digits: Int = 0, mode: Text = "half_away_from_zero") -> Decimal
+  The nearest value with digits decimal places; a tie rounds away from zero.
+  ```
+
+- A built-in call that gives a `Decimal`, and a `+`, `-`, `*`, `/` or `%` with a
+  `Decimal` result, show [its digits](spec/lsp-editor-facts-v1.md#digits-of-decimal-results),
+  whether a value can need more of them, and where and how a quotient is rounded.
+  A field of a project that is only `Decimal` takes its digits from the contract, so an
+  operation on it shows the rounding alone:
+
+  ```text
+  operator /: Decimal(22, 12) | None
+  rounded here, half away from zero
+  ```
+
+Go-to-definition leads to the place that introduced the name: the shape field
+of a source's column, the output of the table or query that is read, the `let`,
+the parameter, the item of a model for each step of `customer.nation.n_name`, or
+the declaration in another module, through imports and re-exports. In a schema-v4 package root a `package:` import leads to the
+dependency's module. Built-in types and functions have a hover and no
+definition. Keywords, literals and the options of a type have neither. The
+outline lists named top-level declarations in source order, including `def`
+functions, relationship templates, constants and models.
+
+A file that does not check, such as one that you are typing in, keeps the
+answers of its last good analysis: hover and go-to-definition still work at
+each word that you did not change, and lead to where the declaration stands
+now. A changed word has no answer until the file checks again, and neither has
+a word that is read through something you changed: after an edit of `from orders`,
+the columns of that query wait for the next good analysis, as those of a
+source do after an edit of its shape's field.
+
+Hover on the name of an output column of a table or query, its alias or, without
+one, the field it selects, also shows the source fields that its value reads,
+through lets, upstream tables and queries, imports and packages:
+
+```text
+output spent: Decimal
+reads: orders.amount, models/rates.pietto/rates.factor
+```
+
+A field of another module is written with that module's path, each field
+appears once, in read order, and an output that reads no source field has no
+such line. Hover on the name of a table or query in its declaration also shows
+the declared rules of the data that it relies on and
+[what for](spec/lineage-v1.md#premises):
+
+```text
+query first_amount
+  customer_id: Int
+  amount: Decimal | None
+premises: orders.customer_id.not_null (read); orders.placed.not_null (read); orders.placed_key (ordered_value)
+```
+
+"Find all references" on a source field, at its shape field or at
+any read of it, lists every place where the value or a row role (a JOIN, WHERE,
+GROUP BY, ORDER BY and the others) of a table or query reaches that field, in
+every module of the project: the locations that
+[`pietto explain --lineage --uses`](spec/lineage-v1.md#readers---uses) reports.
+A shape field stands for that field of every source of the shape; the editor
+decides whether the shape field itself is in the list. So a place that reads
+the field only through an upstream column is a reader too, while the read
+inside a `let` is listed as the place that reads the `let`.
 
 Workspace symbols list the outline's declarations of every module of the
 configured roots and of every other open document: the roots in `projectRoots` order, each
@@ -55,7 +146,8 @@ that the check left out, whose file shows a root, URI or file-name conflict
 diagnostic, or whose open document had a change refused, until that document
 is reopened.
 
-These requests return no facts for stale or failed analyses, omitted modules,
+Apart from the hover and go-to-definition of a file that you are editing,
+these requests return no facts for stale or failed analyses, omitted modules,
 modules with errors of their own, modules of a legacy-flat
 (`schema_version = 1`) root, unknown types, ambiguous ranges, or a file that
 shows a root, URI or file-name conflict diagnostic. A file that no root selects
@@ -66,7 +158,8 @@ A request waits while an analysis
 of its document, or of a project root that contains it, is pending, and has no
 result if the document changes first or the server shuts down. A workspace
 symbol request waits while any analysis is pending. Requests query
-the current snapshot without rechecking or reading files. The server does not
+the current snapshot without rechecking or reading files, except for the
+[contract entries](#contract-entries-for-a-source) below. The server does not
 watch external disk changes; project facts refresh when its existing document
 notifications cause a new analysis. The
 [editor facts contract](spec/lsp-editor-facts-v1.md) defines the exact
@@ -83,20 +176,43 @@ schedule, although one that is already running ends first. It writes no file
 and ignores the editor's tab and whitespace options, because `fmt` has one
 layout.
 
-Completion offers one list everywhere in a file: the keywords that current
-Pietto source writes, `True`, `False` and `None` included, the builtin types,
-the builtin scalar functions and aggregates, and then every name that the
-open file writes outside comments and strings, such as its fields, `let`
-names, relations and parameters, except the word you are typing. The editor
-filters it as you type. The names
-come from the file's current text alone, read as words: the server does not
-check them, tell a field from a relation, or read other files, and a name that
-is spelled like a keyword, such as a field named `order`, is not among them.
+Completion offers first the names that the place can read, each with its type or
+what it is:
+
+- in a table or query, the columns of the relations that it reads, written
+  `row.name` where two of them have the name, then its row names, `let` names
+  and parameters, and the functions, relationships and constants in
+  scope; in `having`, `qualify`, `order by` and `ensure` the outputs of its
+  `select` too;
+- with the columns of a relation that has a model, the paths and dimensions of the
+  model, and in `select` and `having` its measures: `path to source customer`,
+  `dimension Date`, `measure Decimal(34, 2)`. In a model, the columns and members
+  of its relation;
+- after `from`, `join`, `in` and the other words before a relation, the tables,
+  queries, sources and relation `let`s in scope;
+- after a dot, only the columns and members of the input or the path before it, as
+  after `orders.` and `orders.customer.`, and nothing where neither stands before it; behind a
+  path to many rows, as after `orders.lines.`, a column only where the query can read one;
+- after `for l in`, the paths too, whose rows an `any(...)` tests;
+- after `from "module" import`, what that module exports.
+
+They come from the last good analysis of the file and from the text around the
+cursor, so a half-typed line or a misspelled word does not hide them, nor does
+a misspelled relation after `from` or `join` hide its columns. A file
+that never checked since you opened it has none. A comment and a string are
+offered nothing. In every other place than
+after a dot or in an import, the keywords that current
+Pietto source writes follow, `True`, `False` and `None` included, the builtin types,
+the builtin scalar functions and aggregates, `total` among them, and then every other name that the
+open file writes outside comments and strings, except the word you are typing. The editor
+filters the list as you type. The words of the file are read without a check,
+and one that is spelled like a keyword, such as a field named `order`, is
+offered only as a name that the place can read.
 The fixed part offers nothing that `pietto check` refuses, such as
 `satisfying`, `semi join` or the PostgreSQL extension functions,
-and no window function. It never waits for a pending analysis: the server
+and no window function. Completion never waits for a pending analysis: the server
 answers it as soon as it reads the request, which can be after an analysis
-that is already running ends. It has no trigger characters. A word that is
+that is already running ends. The dot is its trigger character. A word that is
 both a keyword and an aggregate, such as `first`, appears once as each.
 
 On a development host of VS Code 1.145.2 with default settings and the Pietto
@@ -107,6 +223,151 @@ The names of the file are in the list so that they are still suggested. Words
 of other open files, which VS Code's word-based suggestions can offer, are
 not.
 
+## Quick fixes
+
+A diagnostic about a number, a time zone, a word of Python or a subtotal whose repair needs no
+decision offers it as a quick fix, and PIE-S2106 one for each of its two ways:
+
+| Diagnostic | Quick fix |
+| --- | --- |
+| PIE-S2105, a `Decimal` beside a `Float`, as in `qty * 0.5 + f` | `Write Float(qty) * 0.5 + f` |
+| PIE-S2106, `qty / 2` of two `Int` values | `Write Float(qty) for qty`, or `Write Decimal(qty) for qty` |
+| PIE-S2104, `Decimal(price, 12, 2)` of a value with more decimal places | `Write Decimal(round(price, 2), 12, 2)` |
+| PIE-S2104, `Decimal("1e-4")` and the mode `"half_up"` | `Write Decimal("0.0001")`, `Write "half_away_from_zero"` |
+| PIE-S2391, PIE-S2364 and PIE-S2395, a number that the `Decimal(p, s)` of a constant, a VALUES column or a `def` parameter does not hold | `Declare Decimal(5, 2)` |
+| PIE-P1000, `1e-4`, `.5` and `5.` | `Write 0.0001`, `Write 0.5`, `Write 5.0` |
+| PIE-S2103, a word of Python that has the same value in Pietto, as in `email.lower()`, `code.rjust(5, "0")` and `fee.fillna(0)` | `Write lower(email)`, `Write lpad(code, 5, "0")`, `Write coalesce(fee, 0)` |
+| PIE-P1000 and PIE-P1005, `kind in ["a", "b"]`, `kind in {"a", "b"}`, `paid is True`, `n // 2`, `n ** 2`, `0x10` and `"a" "b"` | `Write ("a", "b")`, `Write coalesce(paid, False)`, `Write (n - (n % 2 + 2) % 2) / 2`, `Write n * n`, `Write 16`, `Write "ab"` |
+| PIE-S2104, a time zone that is misspelled, as in `local(i, "america/new_york")` | `Write "America/New_York"` |
+| PIE-S2393, a key of [subtotals](language.md#subtotals-and-totals) that is selected without its flag, as in `select nation, n = count()` | `Select all_nation`, which writes `, all_nation = grouping(nation)` after the key |
+
+The edit replaces that text alone, in your editor; the server writes no file.
+`pietto check` states the same repair in its message.
+
+A total that adds a row more than once (PIE-S2381, PIE-S2333) can mean two things, and has a
+quick fix for each where the text of the query can be moved for both:
+`To read each row of orders once` and `To read it once for each row of lines`. The fix puts
+a table with the first query above yours and changes your query to read it, or writes another
+aggregate, such as `count_distinct(order_id)`, in the place of yours. [Through a
+table](language.md#through-a-table) says what each means. The editor offers both and picks
+neither: where one of the two cannot be an edit, the message alone has the texts. That is so
+for a query with `distinct`, `qualify`, a named window, a relation `let`, a parameter in its
+`where`, more than 32 aggregates or one that has no part in the first query, for a window whose query shows a
+field of the line, and where a table has to select a key first.
+
+Where a [model](language.md#aggregates-beside-a-model) has a measure for the refused aggregate,
+the fix `Read orders.order_total` writes that measure in its place. It is
+there where exactly one measure has the same aggregate and argument, and for a `count()` beside
+a path to many rows where the model has a measure `count()`.
+
+There is no quick fix:
+
+- for `m.clip(None, cap)` when `cap` can be None. Pandas keeps `m` on that row, whereas
+  `min(m, cap)` returns None. The same applies to a lower bound and `max`.
+
+- for `code.zfill(5)` or `code.zfill(width)`. With a leading sign, `lpad` would give `00-12`
+  where Python gives `-0012`. For `code.casefold()`, `lower` would keep a `ß` that Python
+  turns into `ss`. A call whose message leaves out an argument also has no edit.
+
+- for PIE-S2393, where the proposed name could clash with a binding, output or bare
+  read in the file or project, including a reader's `let`, JOIN or `any(...)`. The name must
+  fit in 63 bytes and stay distinct even on a target that ignores case. There is no edit
+  for a query with `select distinct` (a flag can split rows that would count as one),
+  with `limit` (its order may need the flag too), or read by a set operation (its columns
+  would no longer pair). This includes every operand of `except` and `intersect`,
+  even though only the first supplies the result values.
+  In a project, `nation in places` and `nation not in places` require `places`
+  to have exactly one column. The editor keeps the warning on `places` and
+  offers no edit, even if the test imports it under another name.
+  If you need the flag, have the test read a separate table that selects only
+  `nation` from `places`. The quick fix can then add the flag to `places`.
+- where it would replace text of several lines;
+- where the text at that place is not what the message names: a constant that Pietto
+  computes, as the `60 * 60` of `60 * 60 / qty`, a name of a constant, a `let` name that
+  stands for a text, a number written `1_000`, a conditional, and a window;
+- with `Decimal(...)`, for PIE-S2106 where a source is a `sqlite.table`, since SQLite SQL
+  divides no `Decimal`;
+- with `Float(...)`, for `qty / id` in a project, which converts both values.
+
+The fixes of PIE-S2106 give a fraction. Where an `Int` must stand, as in the body of a
+`def` that returns `Int`, `check` then refuses the fraction: change that type too, or
+keep the warning.
+
+## Contract entries for a source
+
+SQL for an existing database needs an [emission
+contract](project-package.md#emission-contract-values), which says how each
+source field is stored. Take a [catalog
+snapshot](spec/contract-snapshot-v1.md#the-catalog-query) of the database
+with your own client, and name both files in `pietto.toml`, in the table of
+the database family:
+
+```toml
+[contract.postgres]
+emission_contract = "contracts/postgres.json"
+snapshot = "snapshots/postgres.json"
+```
+
+Then, on a `source` whose connector belongs to that family:
+
+- hover on the source's name adds the columns of its database table with their
+  types, whether each can hold NULL, and the keys;
+- a quick fix `Draft the contract entry from snapshots/postgres.json` writes
+  the entry that is missing. It creates the contract file when there is none;
+- after the database or the shape changed, or on DuckDB and SQLite the
+  connector, a quick fix `Update the contract entry` drafts the entry again. It
+  replaces the whole entry, a narrower range that you wrote in it included, and
+  keeps the [column of each field](spec/contract-snapshot-v1.md#the-column-of-a-field).
+
+A quick fix writes the entry of its own source alone. If other entries do not
+read either, as when two sources share the shape that changed, the title names
+them: use the quick fix at each of those sources. No quick fix removes an
+entry. When you remove or rename a source, delete its old entry from the
+contract by hand, because the whole contract does not read while it is there.
+
+A PostgreSQL or MySQL entry names the table that the SQL reads, and that can
+be another one than the connector names. So after you change such a connector,
+the SQL still reads the old table, and no quick fix changes that while the
+snapshot still has the old table. `pietto contract draft --replace NAME` drafts
+the entry of the source `NAME` again, from the table that the connector names.
+If the connector still names the original table but the snapshot has only
+a namesake, the editor offers no update and the command reports
+[`draft_relation_conflict`](spec/contract-snapshot-v1.md#draft). On MySQL a
+change in ASCII letter case alone in the schema or table name can still
+name the old table on a server that ignores case. To switch tables,
+qualify the connector with a different schema, edit the entry's
+`relation` or remove the entry before drafting again.
+If several entries do not read, add a `--replace NAME` for each of them, as one
+that still does not read refuses the draft. If the table lost a field's column,
+write the new column into the entry by hand or take the field out of the shape.
+
+When two fields share a column, the editor offers no update that would move
+either field to another column of the same table. This protection also holds
+when the old entry lacks the table name or namespace, or either is invalid
+for the target. For example, a MySQL table or database name ending in a tab
+cannot establish that the connector changed tables. On DuckDB and SQLite,
+changing the connector to a different table can give you an update that
+maps each field to its own column there.
+If the contract names two different columns for one field on the same table,
+correct the entry by hand.
+
+Most editors leave the contract unsaved after a quick fix. An editor that
+accepts [new registrations](spec/lsp-editor-facts-v1.md#contract-help), as VS
+Code does through its standard client, tells the server of that text, and you
+can use the next quick fix at once, also where the editor runs on Windows and
+the server through `wsl.exe`. With any other editor, save the contract before
+the next quick fix: the server knows only the saved file, and an edit made for
+it would damage the unsaved text.
+
+The entry is the one that `pietto contract draft` writes, and the server
+checks it as `pietto contract check` does. If the shape and the database still
+disagree, for example on a column's type, the title says what the check finds.
+Your editor applies the edit; the server writes no file and connects to no
+database. Take a new snapshot after each change of the database: the server
+sees only what the snapshot holds. [Contract
+help](spec/lsp-editor-facts-v1.md#contract-help) has the exact rules and the
+cases without a quick fix.
+
 ## The Pietto extension for VS Code
 
 For Pietto `0.2.7`, the [extension source](https://github.com/MianliWang/pietto-vscode-extension/commit/15404eac982ddf322accf3d34acde1469e43fdd7)
@@ -115,7 +376,10 @@ against a trusted compiler checkout. It includes snippets for change
 blocks and recursive queries. The [extension CI](https://github.com/MianliWang/pietto-vscode-extension/actions/runs/49889649582)
 tested this revision, including the Windows host. The Marketplace
 package `0.4.0` predates this work. The server still comes from the
-Pietto installation selected by the user.
+Pietto installation selected by the user. The answers in every relation, the
+types in hovers, the completion of columns and the dot as its trigger all come
+from the server through the standard protocol, so any version of the
+extension shows them with a Pietto that has them; its settings do not change.
 
 ### Earlier extension checks
 
@@ -210,7 +474,8 @@ semantic catalogs. The file is a JSON object:
   tokens of one literal, so from `TRUE` on its index is not a token type.
 - `builtins` holds, each sorted, the built-in `functions`, the
   `specialFunctions`, the built-in `types`, the `aggregates`, the
-  `groupTestAggregates` and the `windowFunctions`.
+  `groupTestAggregates`, the `windowFunctions` and the `measureFunctions`, which take a
+  measure of a model.
 - `schema` is `pietto.vocabulary.v1`.
 
 From `0.2.4` read names from the vocabulary. It carries no lexer or

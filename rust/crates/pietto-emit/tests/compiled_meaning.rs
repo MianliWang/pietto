@@ -5,7 +5,8 @@
 //! `tests/fixtures/compiled_meaning.jsonl` (`tools/emit2/dump_compiled_meaning.py`) holds the
 //! golden compiled payloads whose bundle has an entry or whose ports reach a meaning or a
 //! refusal, and the 25 shortest others: the bundle the compiled sources give, then each port's
-//! output entry without a bundle and, when one was acquired, with it.
+//! output entry without a bundle and, when one was acquired, with it. A port of `union all` has
+//! the meaning of its operands since the decision of 2026-12-24, where the oracle refused it.
 
 use std::sync::Arc;
 
@@ -69,14 +70,18 @@ fn meaning(item: Option<&Meaning>) -> String {
     match item {
         None => "None".to_owned(),
         Some(Meaning::Clock) => "clock".to_owned(),
+        Some(Meaning::Converted) => "converted".to_owned(),
         Some(Meaning::UuidParameter(n)) => format!("uuid_parameter:{n}"),
         Some(Meaning::Entry(entry)) => format!("entry:{}", entry.ordinal),
+        Some(Meaning::Computed(Law::TimestampMeaning(_))) => "computed:Timestamp".to_owned(),
+        Some(Meaning::Computed(Law::UUIDMeaning(_))) => "computed:UUID".to_owned(),
     }
 }
 
 fn plan_of(raw: &str) -> Arc<CompiledSQLPlan> {
     let port = CompletionPortImpl;
-    let (description, _) = decode(raw.as_bytes()).expect("golden payload decodes");
+    let (description, _) =
+        decode(crate::recorded_orders::placed(raw).as_bytes()).expect("golden payload decodes");
     let root = CompiledProjectInput::new(Arc::new(description), Arc::new(Accepted)).expect("root");
     let completed = derive_compiled_semantics(&port, &root, &[], None).expect("derive");
     let ir = build_compiled_query_block_ir(&completed).expect("ir");

@@ -1,5 +1,10 @@
 """Rebuild rust/vendor/duckdb: the crates.io duckdb crate plus Pietto's pending patch.
 
+The patch adds two things: ``stream_arrow_pending``, DuckDB's pending result,
+and ``write_bound_rows``, a table function's output whose strings point into
+the bound batch, so that the scan never copies them into an engine heap that
+throws beyond ``memory_limit``.
+
     python3 -I scripts/vendor_duckdb.py [--check]
 
 Takes ``duckdb-VERSION.crate`` from cargo's registry cache (when it is not

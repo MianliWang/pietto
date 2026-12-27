@@ -80,7 +80,7 @@ pub const SITE_LIST: u16 = 1;
 
 /// What may follow a declaration of `script` without a sync: a declaration, a NEWLINE or
 /// the end.
-const SCRIPT_NEXT: TS = DECLARATION.union(TS::of(&[CONSTANT_NAME, CHANGE, NEWLINE, EOF]));
+const SCRIPT_NEXT: TS = DECLARATION.union(TS::of(&[CONSTANT_NAME, CHANGE, MODEL, NEWLINE, EOF]));
 
 pub struct P<'a> {
     pub t: &'a [Tok],
@@ -101,8 +101,8 @@ pub struct P<'a> {
     pub fail: Option<Fail>,
     /// Fast pass: ordered choice, no error records; a failing source is parsed again slowly.
     pub fast: bool,
-    /// Token index where the expression of an orderItem starts: there `exists asc`
-    /// is the name `exists` sorted ascending (ANTLR's lowest ambiguous alternative).
+    /// Token index where the expression of the innermost open orderItem starts: there `exists
+    /// asc` is the name `exists` sorted ascending (ANTLR's lowest ambiguous alternative).
     order_item_start: usize,
     /// Depth of slow-pass prediction (speculation that stands for ANTLR's adaptivePredict).
     predicting: u32,
@@ -1330,6 +1330,7 @@ impl<'a> P<'a> {
                 })?,
                 IMPORT | FROM | EXPORT => self.declaration(|p| p.module_statement())?,
                 CHANGE => self.declaration(|p| p.change_definition())?,
+                MODEL => self.declaration(|p| p.model_definition())?,
                 CONSTANT_NAME => self.declaration(|p| p.constant_definition())?,
                 _ => {
                     let expecting = SCRIPT_NEXT;
@@ -1471,6 +1472,56 @@ impl<'a> P<'a> {
         Ok(())
     }
 
+    // modelDefinition
+    fn model_definition(&mut self) -> R {
+        self.rule(move |p: &mut P<'a>| p.model_definition_hb())
+    }
+    fn model_definition_hb(&mut self) -> R {
+        self.enter(RULE_modelDefinition);
+        self.tok();
+        self.identifier()?;
+        self.expect(COLON)?;
+        self.block_open()?;
+        self.rule(move |p: &mut P<'a>| p.model_body_hb())?;
+        self.expect(DEDENT)?;
+        self.exit()?;
+        Ok(())
+    }
+    /// modelBody: `NEWLINE* modelItem (modelItem | NEWLINE)*`.
+    fn model_body_hb(&mut self) -> R {
+        self.enter(RULE_modelBody);
+        self.body_newlines(NAME)?;
+        self.model_item()?;
+        loop {
+            if self.is(NEWLINE) {
+                self.tok();
+            } else if self.is_in(NAME) {
+                self.model_item()?;
+            } else {
+                break;
+            }
+        }
+        self.exit()?;
+        Ok(())
+    }
+    fn model_item(&mut self) -> R {
+        self.rule(move |p: &mut P<'a>| p.model_item_hb())
+    }
+    fn model_item_hb(&mut self) -> R {
+        self.enter(RULE_modelItem);
+        self.choose(2, |p, k| {
+            p.field_name()?;
+            p.expect(ASSIGN)?;
+            if k == 0 {
+                p.identifier()?;
+                p.expect(ON)?;
+            }
+            p.expression()?;
+            p.expect(NEWLINE)
+        })?;
+        self.exit()?;
+        Ok(())
+    }
     // relationshipDefinition
     fn relationship_definition(&mut self) -> R {
         self.rule(move |p: &mut P<'a>| p.relationship_definition_hb())
@@ -3098,7 +3149,7 @@ impl<'a> P<'a> {
                 false,
                 RULE_groupByBody,
                 P::group_by_line,
-                NAME.union(TS::of(&[NUMBER])),
+                GROUP_KEY,
             )
         })?;
         self.exit()?;
@@ -3111,7 +3162,7 @@ impl<'a> P<'a> {
         self.enter(RULE_groupByLine);
         self.group_by_item()?;
         self.list_rest(
-            |p| p.list_next(NAME.union(TS::of(&[NUMBER])), NEWLINE),
+            |p| p.list_next(GROUP_KEY, NEWLINE),
             |p| p.group_by_item(),
             |p| p.comma_end(NEWLINE),
         )?;
@@ -3127,11 +3178,59 @@ impl<'a> P<'a> {
             self.tok();
         } else if self.is_in(NAME) {
             self.dotted_name()?;
+        } else if self.is_in(GROUPING_SETS) {
+            self.grouping_sets()?;
         } else {
-            return self.no_viable_here(NAME.union(TS::of(&[NUMBER])));
+            return self.no_viable_here(GROUP_KEY);
         }
         self.exit()?;
         Ok(())
+    }
+    fn grouping_sets(&mut self) -> R {
+        self.rule(move |p: &mut P<'a>| p.grouping_sets_hb())
+    }
+    fn grouping_sets_hb(&mut self) -> R {
+        self.enter(RULE_groupingSets);
+        let sets = self.is(GROUPING);
+        self.tok();
+        if sets {
+            self.expect(SETS)?;
+        }
+        self.expect(LPAREN)?;
+        if sets {
+            self.name_list(NAME.union(TS::of(&[LPAREN])), P::grouping_set)?;
+        } else {
+            self.name_list(NAME, P::dotted_name)?;
+        }
+        self.exit()?;
+        Ok(())
+    }
+    fn grouping_set(&mut self) -> R {
+        self.rule(move |p: &mut P<'a>| p.grouping_set_hb())
+    }
+    fn grouping_set_hb(&mut self) -> R {
+        self.enter(RULE_groupingSet);
+        if self.is(LPAREN) {
+            self.tok();
+            if self.is(RPAREN) {
+                self.tok();
+            } else {
+                self.name_list(NAME, P::dotted_name)?;
+            }
+        } else {
+            self.dotted_name()?;
+        }
+        self.exit()?;
+        Ok(())
+    }
+    /// `item (COMMA item)* COMMA? RPAREN`, where a token of `first` starts each item.
+    fn name_list(&mut self, first: TS, item: fn(&mut P<'a>) -> R) -> R {
+        item(self)?;
+        self.list_rest(
+            |p| p.list_next(first, RPAREN),
+            item,
+            |p| p.comma_end(RPAREN),
+        )
     }
     fn select_clause(&mut self) -> R {
         self.rule(move |p: &mut P<'a>| p.select_clause_hb())
@@ -3152,32 +3251,44 @@ impl<'a> P<'a> {
         self.exit()?;
         Ok(())
     }
-    /// After `name =` at `at`: a dotted call whose `)` a window part follows.
-    fn window_call_at(&self, mut i: usize) -> bool {
+    /// The token after the `)` of the dotted call that starts at `i` and ends on its line.
+    fn after_call(&self, mut i: usize) -> Option<usize> {
         let ty = |i: usize| if i < self.t.len() { self.t[i].ty } else { EOF };
         if !NAME.has(ty(i)) {
-            return false;
+            return None;
         }
         i += 1;
         while ty(i) == DOT && NAME.has(ty(i + 1)) {
             i += 2;
         }
         if ty(i) != LPAREN {
-            return false;
+            return None;
         }
         let mut depth = 0i64;
         while i < self.t.len() {
             let k = ty(i);
             depth += (k == LPAREN) as i64 - (k == RPAREN) as i64;
             if depth == 0 {
-                return WINDOW_TAIL.has(ty(i + 1));
+                return Some(i + 1);
             }
             if is_layout_ty(k) {
-                return false;
+                return None;
             }
             i += 1;
         }
-        false
+        None
+    }
+    /// Whether a window part follows the dotted call at `i`.
+    fn window_call_at(&self, i: usize) -> bool {
+        (self.after_call(i))
+            .is_some_and(|end| self.t.get(end).is_some_and(|t| WINDOW_TAIL.has(t.ty)))
+    }
+    /// Whether a window that is a block follows the dotted call at `i`.
+    fn window_block_at(&self, i: usize) -> bool {
+        let ty = |i: usize| self.t.get(i).map_or(EOF, |token| token.ty);
+        (self.after_call(i))
+            .and_then(|end| self.window_part_at(end))
+            .is_some_and(|window| ty(window + 1 + usize::from(IDENT.has(ty(window + 1)))) == COLON)
     }
     fn select_line(&mut self) -> R {
         self.rule(move |p: &mut P<'a>| p.select_line_hb())
@@ -3186,7 +3297,7 @@ impl<'a> P<'a> {
         self.enter(RULE_selectLine);
         self.choose(2, |p, k| {
             if k == 0 {
-                if p.fast && !p.window_call_at(p.pos + 2) {
+                if p.fast && !p.window_block_at(p.pos + 2) {
                     return p.mismatch();
                 }
                 p.enter(RULE_selectWindowItem);
@@ -3264,6 +3375,46 @@ impl<'a> P<'a> {
         self.exit()?;
         Ok(())
     }
+    /// The `window` of a call's window part that starts at `i`: its direction and NULL treatment,
+    /// if any, and `window`. A clause word after a call, such as `from`, starts none by itself.
+    fn window_part_at(&self, mut i: usize) -> Option<usize> {
+        let ty = |i: usize| self.t.get(i).map_or(EOF, |token| token.ty);
+        if ty(i) == FROM && matches!(ty(i + 1), FIRST | LAST) {
+            i += 2;
+        }
+        if matches!(ty(i), RESPECT | IGNORE) && ty(i + 1) == NULLS {
+            i += 2;
+        }
+        (ty(i) == WINDOW).then_some(i)
+    }
+    /// Whether an expression here may hold a window call: one in a select item, and one in a
+    /// window call, where the builder refuses it by name.
+    fn takes_window(&self) -> bool {
+        self.stack.iter().any(|&node| {
+            matches!(
+                self.nodes[node as usize].rule,
+                RULE_selectLine | RULE_qualifyWindowExpression
+            )
+        })
+    }
+    fn expression_window(&mut self) -> R {
+        self.rule(move |p: &mut P<'a>| p.expression_window_hb())
+    }
+    fn expression_window_hb(&mut self) -> R {
+        self.enter(RULE_expressionWindow);
+        self.window_modifiers()?;
+        self.expect(WINDOW)?;
+        if self.is_in(IDENT) {
+            self.identifier()?;
+            if self.is(LPAREN) {
+                self.compact_parens()?;
+            }
+        } else {
+            self.compact_parens()?;
+        }
+        self.exit()?;
+        Ok(())
+    }
     fn window_modifiers(&mut self) -> R {
         self.rule(move |p: &mut P<'a>| p.window_modifiers_hb())
     }
@@ -3290,7 +3441,7 @@ impl<'a> P<'a> {
     }
     fn window_spec_hb(&mut self) -> R {
         self.enter(RULE_windowSpec);
-        self.choose(5, |p, k| {
+        self.choose(3, |p, k| {
             p.expect(WINDOW)?;
             match k {
                 0 => {
@@ -3301,28 +3452,17 @@ impl<'a> P<'a> {
                 }
                 1 => {
                     p.identifier()?;
-                    p.expect(NEWLINE)
-                }
-                2 => {
-                    p.identifier()?;
                     p.expect(COLON)?;
                     p.block_open()?;
                     p.window_spec_body()?;
                     p.expect(DEDENT)
                 }
-                3 => {
+                _ => {
                     if p.is_in(IDENT) {
                         p.identifier()?;
                     }
                     p.expect(COLON)?;
                     p.window_inline_clause()
-                }
-                _ => {
-                    if p.is_in(IDENT) {
-                        p.identifier()?;
-                    }
-                    p.compact_parens()?;
-                    p.expect(NEWLINE)
                 }
             }
         })?;
@@ -3697,7 +3837,25 @@ impl<'a> P<'a> {
         Ok(())
     }
     fn order_item(&mut self) -> R {
-        self.rule(move |p: &mut P<'a>| p.order_item_hb())
+        let outer = self.order_item_start;
+        let result = self.rule(move |p: &mut P<'a>| p.order_item_hb());
+        self.order_item_start = outer;
+        result
+    }
+    /// Whether the token at `pos` belongs to the key of an order item and not to brackets in it:
+    /// `nulls first` may follow there.
+    fn in_order_key(&self) -> bool {
+        let mut open = 0_i32;
+        self.order_item_start <= self.pos
+            && (self.order_item_start..self.pos).all(|at| {
+                match self.t[at].ty {
+                    LPAREN => open += 1,
+                    RPAREN => open -= 1,
+                    _ => {}
+                }
+                open >= 0
+            })
+            && open == 0
     }
     fn order_item_hb(&mut self) -> R {
         self.enter(RULE_orderItem);
@@ -3705,6 +3863,10 @@ impl<'a> P<'a> {
         self.expression()?;
         if self.is_in(TS::of(&[ASC, DESC])) {
             self.tok();
+        }
+        if self.is(NULLS) {
+            self.tok();
+            self.expect_in(TS::of(&[FIRST, LAST]))?;
         }
         self.exit()?;
         Ok(())
@@ -3990,9 +4152,14 @@ impl<'a> P<'a> {
             self.expect(RPAREN)?;
         } else if a == EXISTS
             && IDENT.has(b)
-            && !(self.order_item_start == self.pos
-                && matches!(b, ASC | DESC)
-                && matches!(c, NEWLINE | COMMA | RPAREN | ROWS | RANGE | GROUPS))
+            && !match b {
+                ASC | DESC => {
+                    self.order_item_start == self.pos
+                        && matches!(c, NEWLINE | COMMA | RPAREN | ROWS | RANGE | GROUPS | NULLS)
+                }
+                NULLS => matches!(c, FIRST | LAST) && self.in_order_key(),
+                _ => false,
+            }
         {
             self.tok();
             self.identifier()?;
@@ -4044,6 +4211,9 @@ impl<'a> P<'a> {
                     self.qualify_call_suffix()?;
                 } else {
                     self.call_arguments()?;
+                    if self.window_part_at(self.pos).is_some() && self.takes_window() {
+                        self.expression_window()?;
+                    }
                 }
             }
         } else {
@@ -4171,6 +4341,21 @@ impl<'a> P<'a> {
         self.rule(move |p: &mut P<'a>| p.call_argument_tail_hb())
     }
     fn call_argument_tail_hb(&mut self) -> R {
+        if self.is(BY) {
+            // `by` is also a name: `by - 1` stays an expression, as ANTLR's first alternative.
+            return self
+                .choose(2, |p, k| {
+                    if k == 1 {
+                        p.tok();
+                    }
+                    p.expression()?;
+                    if (p.fast || p.predicting > 0) && !p.is_in(TS::of(&[COMMA, RPAREN])) {
+                        return p.mismatch();
+                    }
+                    Ok(())
+                })
+                .map(|_| ());
+        }
         if self.la(1) != ORDER || self.fast {
             return if self.la(1) == ORDER && self.la(2) == BY {
                 self.argument_order_by()
@@ -4196,7 +4381,10 @@ impl<'a> P<'a> {
         self.expect(ORDER)?;
         self.expect(BY)?;
         self.order_item()?;
-        while self.is(COMMA) && self.la(2) != RPAREN {
+        // shortcut: `by` before a name that can also go on after a name (`by if`, `by desc`)
+        // reads as an order item; predict as ANTLR does if a mutant needs it.
+        let key = NAME.minus(TS::of(&[ASC, DESC, NULLS, IF, IN, IS]));
+        while self.is(COMMA) && self.la(2) != RPAREN && !(self.la(2) == BY && key.has(self.la(3))) {
             self.tok();
             self.order_item()?;
         }

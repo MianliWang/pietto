@@ -93,8 +93,9 @@ def collected_input(
         f"    {name}: {leaf(key)[0]}{' | None' if nullable else ''}\n"
         for name, key, nullable in columns
     )
+    text += "    kid_key = unique(parent, seq)\n"
     text += (
-        "shape Row:\n    id: Int\n"
+        "shape Row:\n    id: Int\n    row_key = unique(id)\n"
         'source rows: Row = postgres.table("opaque.result.fixture")\n'
         'source kids: Kid = postgres.table("opaque.result.kids")\n'
         "query result:\n    let members:\n"
@@ -114,7 +115,9 @@ def collected_input(
             else f"            {label}\n"
             for label, key, _ in children
         )
-        + "        order by:\n            seq\n"
+        + "        order by:\n"
+        + ("            parent\n" if closed else "")
+        + "            seq\n"
         + "    from rows\n"
         + (f"    where {where}\n" if where else "")
         + "    select:\n"

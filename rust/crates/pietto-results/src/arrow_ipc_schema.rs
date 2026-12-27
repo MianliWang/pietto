@@ -51,8 +51,12 @@ fn type_text(field: &Field<'_>) -> String {
             .map(|_| "DATE".to_owned()),
         Type::Timestamp => field
             .type_as_timestamp()
-            .filter(|t| t.unit() == TimeUnit::MICROSECOND && t.timezone().is_none())
-            .map(|_| "TIMESTAMP".to_owned()),
+            .filter(|t| t.unit() == TimeUnit::MICROSECOND)
+            .and_then(|t| match t.timezone() {
+                None => Some("TIMESTAMP".to_owned()),
+                Some("UTC") => Some("TIMESTAMP WITH TIME ZONE".to_owned()),
+                Some(_) => None,
+            }),
         Type::Decimal => field
             .type_as_decimal()
             .filter(|t| t.bitWidth() == 128 && t.scale() >= 0)
@@ -65,7 +69,7 @@ fn type_text(field: &Field<'_>) -> String {
             Type::Int => "integer of another width",
             Type::FloatingPoint => "float of another width",
             Type::Date => "date64",
-            Type::Timestamp => "timestamp with another unit or a time zone",
+            Type::Timestamp => "timestamp with another unit or time zone",
             Type::Decimal => "decimal of another width or scale",
             named => named.variant_name().unwrap_or("type"),
         })

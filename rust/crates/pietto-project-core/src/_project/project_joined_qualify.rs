@@ -14,12 +14,14 @@
 use std::sync::Arc;
 
 use indexmap::IndexMap;
-use pietto_ast::ast_nodes::{Ast, Expr, Id, QualifyClause};
+use pietto_ast::ast_nodes::{Ast, Expr, Id, NameExpr, NodeKind, QualifyClause, SelectItem};
 use pietto_diag::errors::{Diagnostic, Severity, SourceLocation};
 use pietto_semantic::semantic::aggregates::{
     child_expressions, contains_semantic_aggregate, invalid_context_diagnostic,
 };
 use pietto_semantic::semantic::expressions::infer_row_expression;
+use pietto_semantic::semantic::group_by::no_key_hint;
+use pietto_semantic::semantic::inline_functions::_tree_nodes;
 use pietto_semantic::semantic::model::{RowSchema, ValueType, ValueTypeKind};
 use pietto_semantic::semantic::predicate_checks as semantic_predicates;
 
@@ -39,6 +41,7 @@ use crate::_project::project_joined_windows::{
     analyze_hidden_project_window_computation, build_project_joined_window_stages,
     window_reference_bucket,
 };
+use crate::_project::query_parameters::parameter_ordinals;
 use crate::_project::row_expression_type_facts::{
     is_nested_relation_field, nested_reference_diagnostic,
 };
@@ -143,6 +146,8 @@ pub enum ProjectQualifyReferenceCandidate {
     ProjectSelectedWindowResultBinding(
         std::sync::Arc<crate::_project::project_joined_windows::ProjectSelectedWindowResultBinding>,
     ),
+    /// A computed SELECT output, which has no value before the projection.
+    SelectItem(Id<SelectItem>),
     /// A computed LET of the rows, which a window beside a JOIN does not read.
     ProjectJoinedLetValue(
         std::sync::Arc<crate::_project::project_scalar_namespaces::ProjectJoinedLetValue>,
@@ -153,6 +158,71 @@ impl WindowReferenceCandidate for ProjectQualifyReferenceCandidate {
         match self {
             Self::ProjectJoinedWindowInputBinding(binding) => binding.computed_group_key_output(),
             Self::ProjectSelectedWindowResultBinding(_) | Self::ProjectJoinedLetValue(_) => false,
+            Self::SelectItem(_) => true,
+        }
+    }
+}
+
+/// Add to `candidates`, the values that `key` names already, the SELECT outputs of an ungrouped
+/// relation that it names: the input that a plain one reads through `inputs`, or the `computed`
+/// one. An output of the input that `key` reads itself, also through `let` names, adds nothing. A
+/// window result, and an output of a grouped relation, which its windows already read, have their
+/// own candidates.
+pub(crate) fn add_row_outputs<C: PartialEq>(
+    ast: &Ast,
+    definition: &TableDefOrQueryDef,
+    key: Id<NameExpr>,
+    inputs: impl Fn(&NameExprOrDottedNameExpr) -> Vec<C>,
+    computed: impl Fn(Id<SelectItem>) -> C,
+    candidates: &mut Vec<C>,
+) {
+    if crate::_project::project_joined_aggregation::_mode(ast, definition)
+        != crate::_project::project_joined_aggregation::ProjectJoinedAggregationMode::Absent
+    {
+        return;
+    }
+    let (items, lets) = match *definition {
+        TableDefOrQueryDef::TableDef(id) => {
+            let relation = ast.get(id);
+            (&relation.select_items, &relation.let_clause)
+        }
+        TableDefOrQueryDef::QueryDef(id) => {
+            let relation = ast.get(id);
+            (&relation.select_items, &relation.let_clause)
+        }
+    };
+    let plain = |expression| match expression {
+        Expr::NameExpr(id) => Some(NameExprOrDottedNameExpr::NameExpr(id)),
+        Expr::DottedNameExpr(id) => Some(NameExprOrDottedNameExpr::DottedNameExpr(id)),
+        _ => None,
+    };
+    let input = |mut leaf: NameExprOrDottedNameExpr| {
+        let mut unread: Vec<_> = (lets.iter()).flat_map(|c| &ast.get(*c).bindings).collect();
+        while let NameExprOrDottedNameExpr::NameExpr(id) = leaf
+            && let Some(at) = (unread.iter()).position(|b| ast.get(**b).name == ast.get(id).name)
+            && let Some(value) = plain(ast.get(*unread.swap_remove(at)).expression)
+        {
+            leaf = value;
+        }
+        inputs(&leaf)
+    };
+    let name = &ast.get(key).name;
+    let read = input(NameExprOrDottedNameExpr::NameExpr(key));
+    for &item in items {
+        if crate::_project::model::_projection_output_name(ast, item).as_ref() != Some(name) {
+            continue;
+        }
+        let expression = ast.get(item).expression;
+        let added = match plain(expression) {
+            Some(leaf) if input(leaf.clone()) == read => continue,
+            Some(leaf) => inputs(&leaf),
+            None if matches!(expression, Expr::WindowExpr(_)) => continue,
+            None => vec![computed(item)],
+        };
+        for candidate in added {
+            if !candidates.contains(&candidate) {
+                candidates.push(candidate);
+            }
         }
     }
 }
@@ -166,15 +236,15 @@ pub fn _reference_candidates(
     expression: &crate::py::NameExprOrDottedNameExpr,
 ) -> Vec<crate::_project::project_joined_qualify::ProjectQualifyReferenceCandidate> {
     let pre_window = &stage.post_window.pre_window;
-    let mut candidates: Vec<ProjectQualifyReferenceCandidate> = pre_window
-        .candidates(ast, expression)
-        .into_iter()
-        .map(ProjectQualifyReferenceCandidate::ProjectJoinedWindowInputBinding)
-        .collect();
-    if let NameExprOrDottedNameExpr::NameExpr(id) = *expression {
-        let name = &ast.get(id).name;
-        let aggregation = &pre_window.aggregation;
-        if aggregation.mode == ProjectJoinedAggregationMode::Absent {
+    let aggregation = &pre_window.aggregation;
+    let inputs = |leaf: &NameExprOrDottedNameExpr| {
+        let mut found: Vec<_> = (pre_window.candidates(ast, leaf).into_iter())
+            .map(ProjectQualifyReferenceCandidate::ProjectJoinedWindowInputBinding)
+            .collect();
+        if let NameExprOrDottedNameExpr::NameExpr(id) = *leaf
+            && aggregation.mode == ProjectJoinedAggregationMode::Absent
+        {
+            let name = &ast.get(id).name;
             let lets = &aggregation.input_filter.namespace.let_values;
             let computed = lets.iter().filter(|value| {
                 ast.get(value.occurrence.binding).name == *name
@@ -182,18 +252,30 @@ pub fn _reference_candidates(
                         .filter_map(|binding| binding.let_value.as_ref())
                         .any(|field| Arc::ptr_eq(field, value))
             });
-            candidates.extend(
+            found.extend(
                 computed
                     .cloned()
                     .map(ProjectQualifyReferenceCandidate::ProjectJoinedLetValue),
             );
         }
+        found
+    };
+    let mut candidates = inputs(expression);
+    if let NameExprOrDottedNameExpr::NameExpr(id) = *expression {
         candidates.extend(
             stage
                 .post_window
-                .selected_candidates(name)
+                .selected_candidates(&ast.get(id).name)
                 .into_iter()
                 .map(ProjectQualifyReferenceCandidate::ProjectSelectedWindowResultBinding),
+        );
+        add_row_outputs(
+            ast,
+            &_definition(&concrete_stage(stage)),
+            id,
+            inputs,
+            ProjectQualifyReferenceCandidate::SelectItem,
+            &mut candidates,
         );
     }
     candidates
@@ -277,13 +359,15 @@ pub fn _reference_diagnostic(
         crate::_project::project_joined_qualify::ProjectQualifyReferenceResolution,
     >,
 ) -> std::sync::Arc<pietto_diag::errors::Diagnostic> {
-    _qualify_reference_diagnostic(ast, &resolution.expression, resolution.status)
+    let owner = &(resolution.stage.input_aggregation.input_filter.entry).owner;
+    _qualify_reference_diagnostic(ast, owner, &resolution.expression, resolution.status)
 }
 
 /// py: `_project/project_joined_qualify.py:155` — the shared exact 0/1/N QUALIFY reference
 /// diagnostic.
 pub fn _qualify_reference_diagnostic(
     ast: &Ast,
+    owner: &std::sync::Arc<crate::_project::module_catalog::ProjectDeclarationOccurrence>,
     expression: &crate::py::NameExprOrDottedNameExpr,
     status: crate::_project::module_semantic_fact_preservation::ProjectModuleCandidateBucketStatus,
 ) -> std::sync::Arc<pietto_diag::errors::Diagnostic> {
@@ -298,16 +382,100 @@ pub fn _qualify_reference_diagnostic(
             (ast.get(id).parts.join("."), &ast.get(id).span)
         }
     };
+    let definition = crate::_project::project_relationship_uses::_derived_definition(owner);
+    let (relation, lets, items, filter) = match definition {
+        TableDefOrQueryDef::TableDef(id) => {
+            let body = ast.get(id);
+            (
+                id.raw(),
+                body.let_clause,
+                &body.select_items,
+                body.where_clause,
+            )
+        }
+        TableDefOrQueryDef::QueryDef(id) => {
+            let body = ast.get(id);
+            (
+                id.raw(),
+                body.let_clause,
+                &body.select_items,
+                body.where_clause,
+            )
+        }
+    };
+    let is_let = |name: &str| {
+        lets.is_some_and(|id| {
+            (ast.get(id).bindings.iter()).any(|binding| ast.get(*binding).name == name)
+        })
+    };
+    // Also an output that only names a `let`.
+    let output = items.iter().map(|item| ast.get(*item)).find(|item| {
+        item.alias.as_ref() == Some(&name)
+            && matches!(item.expression, Expr::NameExpr(id) if is_let(&ast.get(id).name))
+    });
     // A blocked computed determinant keeps its former unknown-name refusal.
     let adjective = if status == Status::Ambiguous {
         "Ambiguous"
     } else {
         "Unknown"
     };
+    let way = if status == Status::Ambiguous {
+        "; write the input before a field, or give the output a name that no field has".to_owned()
+    } else if is_let(&name) || output.is_some() {
+        match crate::_project::project_joined_aggregation::_mode(ast, &definition) {
+            ProjectJoinedAggregationMode::Grouped => format!("; {}", no_key_hint(&name)),
+            // No window stands beside its one row.
+            ProjectJoinedAggregationMode::Global => String::new(),
+            ProjectJoinedAggregationMode::Absent => {
+                // A `let` block reads a header parameter, which no other relation does, but
+                // stands in no query with an `any(...)`.
+                let nodes = _tree_nodes(ast, relation);
+                let tests = nodes
+                    .iter()
+                    .any(|node| ast.kind(*node) == NodeKind::AnyExpr);
+                let reads = |root| match definition {
+                    TableDefOrQueryDef::QueryDef(id) => {
+                        !parameter_ordinals(ast, id, root).is_empty()
+                    }
+                    TableDefOrQueryDef::TableDef(_) => false,
+                };
+                let windows = nodes.into_iter().filter(|node| {
+                    matches!(
+                        ast.kind(*node),
+                        NodeKind::WindowExpr | NodeKind::NamedWindowDeclaration
+                    )
+                });
+                // An earlier query cannot hold windows over a parameter, or a `where` before them.
+                let held = tests && windows.chain(filter.map(|id| id.raw())).any(reads);
+                let value = output.map_or(leaf_expr(expression), |item| item.expression);
+                if held {
+                    let way = "; select the value of this `let` in an earlier query, and read its \
+                               column";
+                    if reads(value.raw()) {
+                        String::new()
+                    } else {
+                        way.to_owned()
+                    }
+                } else {
+                    let place = if tests {
+                        "an earlier query"
+                    } else {
+                        "a `let` block"
+                    };
+                    format!(
+                        "; select the windows in {place}, and write this test in the `where` of \
+                         the query that reads it"
+                    )
+                }
+            }
+        }
+    } else {
+        String::new()
+    };
     Arc::new(Diagnostic::new(
         "PIE-S2332",
         Severity::Error,
-        format!("{adjective} QUALIFY reference: {name}"),
+        format!("{adjective} QUALIFY reference: {name}{way}"),
         location(span),
         None,
     ))
@@ -337,6 +505,9 @@ pub fn _candidate_value_type(
         }
         ProjectQualifyReferenceCandidate::ProjectSelectedWindowResultBinding(binding) => {
             Arc::clone(&binding.value_type)
+        }
+        ProjectQualifyReferenceCandidate::SelectItem(_) => {
+            panic!("AssertionError: A computed output is no QUALIFY target.")
         }
         ProjectQualifyReferenceCandidate::ProjectJoinedLetValue(value) => {
             Arc::clone(&value.value_type)

@@ -14,15 +14,16 @@
 use std::ops::ControlFlow;
 use std::sync::{Arc, PoisonError};
 
-use crate::execution::_access::private_text;
+use crate::execution::_access::{private_text, verify_value};
 use crate::execution::_errors::{
-    Raised, RequestRejected, failure, request_failure, workspace_failure,
+    Failure, Raised, RequestRejected, failure, request_failure, workspace_failure,
 };
 use crate::execution::_query::{CompiledQuery, Template};
+use crate::execution::_reason;
 use crate::execution::_workspace::{_reply, WorkspaceRef};
 use crate::py::{Instance, Value};
 use pietto_exec::_project::project_execution as ex;
-use pietto_exec::_project::project_execution::ExecutionLimits as JobLimits;
+use pietto_exec::_project::project_execution::{ExecutionLimits as JobLimits, Verify};
 use pietto_exec::_project::project_execution_binding_verification::{
     binding_error, verify_template,
 };
@@ -105,6 +106,8 @@ pub struct SaveReply {
     pub terminal: String,
     pub settlement: Option<String>,
     pub cleanup: Option<std::sync::Arc<crate::execution::_saved::SaveCloseHandle>>,
+    /// What `execute()` gives for the same cause; `None` where nothing failed.
+    pub failure: Option<Failure>,
 }
 
 /// py: `execution/_saved.py:81`
@@ -249,20 +252,19 @@ pub fn _checked_request(
         }
         _ => return Err(_refuse("PIE-R1002", "PUBLIC_ACCESS_TYPE")),
     };
-    let (schemas, verify_keys) = match premise {
+    let (schemas, verify) = match premise {
         Value::None => return Err(_refuse("PIE-R1001", "PUBLIC_PREMISE_REQUIRED")),
         Value::Object(Instance::PostgresDeploymentPremise(p)) if postgres => {
-            (&p.schemas, &p.verify_keys)
+            (&p.schemas, &p.verify)
         }
-        Value::Object(Instance::MySQLDeploymentPremise(p)) if !postgres => {
-            (&p.schemas, &p.verify_keys)
-        }
+        Value::Object(Instance::MySQLDeploymentPremise(p)) if !postgres => (&p.schemas, &p.verify),
         _ => return Err(_refuse("PIE-R1002", "PUBLIC_PREMISE_TYPE")),
     };
-    // Phase87: no saved, relay or R2 record carries a key check, so these calls take no premise
-    // that asks for one.
-    if *verify_keys == Value::Bool(true) {
-        return Err(_refuse("PIE-R1002", "PREMISE_VERIFY_KEYS"));
+    // PL.161 (5): no saved, relay or R2 record carries a scan of the data, so these calls take no
+    // premise that asks for one. The catalog is read again in each attempt.
+    let verify = verify_value(verify);
+    if verify == Some(Verify::Data) {
+        return Err(_refuse("PIE-R1002", "PREMISE_VERIFY"));
     }
     let limits = match limits {
         Value::None => return Err(_refuse("PIE-R1001", "PUBLIC_LIMITS_REQUIRED")),
@@ -325,10 +327,11 @@ pub fn _checked_request(
             .to_vec();
         let schemas = crate::execution::_access::_tuple(schemas)?;
         let mut names: Vec<String> = schemas.iter().map(private_text).collect();
-        if !matches!(verify_keys, Value::Bool(_)) {
+        if verify.is_none() {
             // Refused as on execute(): see `premise_private`.
             names.clear();
         }
+        let verify = verify.unwrap_or(Verify::Catalog);
         let basis = "EXPLICIT_MANAGED_DEPLOYMENT_PREMISE".to_owned();
         let (postgres_deployment, postgres_adbc_deployment, mysql_deployment) =
             match &private_access {
@@ -340,7 +343,7 @@ pub fn _checked_request(
                         sources,
                         schemas: names,
                         basis,
-                        verify_keys: false,
+                        verify,
                     })),
                 ),
                 Access::PostgresAccess(a) if route == "postgres_adbc" => (
@@ -351,7 +354,7 @@ pub fn _checked_request(
                         schemas: names,
                         route: route.to_owned(),
                         basis,
-                        verify_keys: false,
+                        verify,
                     })),
                     None,
                 ),
@@ -363,7 +366,7 @@ pub fn _checked_request(
                         route: route.to_owned(),
                         profile: "finite_pg_v1".to_owned(),
                         basis,
-                        verify_keys: false,
+                        verify,
                     })),
                     None,
                     None,
@@ -428,7 +431,7 @@ pub fn _collection_entry(query: &Value) -> Result<(), RequestRejected> {
         return Ok(());
     };
     let records = &artifact.request.verification.completed.root.records;
-    if collection_operations(records.iter().map(|(a, r)| (&**a, &**r))).is_empty() {
+    if collection_operations(records).is_empty() {
         Ok(())
     } else {
         Err(_refuse("PIE-R1004", "COLLECTION_ENTRY"))
@@ -458,7 +461,7 @@ pub fn save(
     )?;
     let binding = binding.expect("a request that is not restated binds");
     let (ws, template, job) = _request_parts(workspace, query, job);
-    let (template, actual_job, generation) = match _registered(
+    let (actual_job, generation) = match _registered(
         ws,
         template,
         operation.text().unwrap_or_default(),
@@ -466,8 +469,6 @@ pub fn save(
         isolation.text().unwrap_or_default(),
         job,
         &binding,
-        &supplied,
-        _named(named.as_deref()).as_ref(),
         supported,
     )? {
         ControlFlow::Break(reply) => return Ok(Arc::new(reply)),
@@ -478,22 +479,35 @@ pub fn save(
         &ws.identity,
         &actual_job,
         &generation,
-        Some(template),
+        Some(template.clone()),
         route.text().unwrap_or_default(),
         private_access,
         _schemas(&schemas),
+        _verify(premise),
         _limits(&private_limits),
         isolation.text().unwrap_or_default(),
         supplied,
         _named(named.as_deref()),
         supported.to_vec(),
+        operation.text().map(str::to_owned),
+        Some(_reason::_classify),
     );
-    _ran(workspace, operation, actual_job, generation, ran)
+    _ran(workspace, operation, template, actual_job, generation, ran)
 }
 
 /// `tuple(premise.schemas)` as the job unit's `NativeSource` holds it.
 pub fn _schemas(schemas: &[Value]) -> Vec<String> {
     schemas.iter().map(private_text).collect()
+}
+
+/// A checked premise's `verify` as the job unit's `NativeSource` holds it.
+pub fn _verify(premise: &Value) -> Verify {
+    let verify = match premise {
+        Value::Object(Instance::PostgresDeploymentPremise(p)) => verify_value(&p.verify),
+        Value::Object(Instance::MySQLDeploymentPremise(p)) => verify_value(&p.verify),
+        _ => None,
+    };
+    verify.unwrap_or(Verify::Catalog)
 }
 
 /// The private limits as pietto-jobs' copy of `ExecutionLimits`.
@@ -504,6 +518,7 @@ pub fn _limits(limits: &ex::ExecutionLimits) -> JobLimits {
         max_rows: limits.max_rows,
         max_bytes: limits.max_bytes,
         seconds: limits.seconds,
+        second_run: limits.second_run,
     }
 }
 
@@ -512,6 +527,7 @@ pub fn _limits(limits: &ex::ExecutionLimits) -> JobLimits {
 pub fn _ran(
     workspace: &Value,
     operation: &Value,
+    template: &ExecutionTemplate,
     job: String,
     generation: String,
     ran: JobResult<(UnitState, Option<PendingClose>)>,
@@ -532,6 +548,7 @@ pub fn _ran(
             .unwrap_or_else(|| "FAILED_REMOTE_UNOBSERVED".to_owned()),
         settlement: Some(state.settlement),
         cleanup: pending.map(|pending| Arc::new(SaveCloseHandle::new(pending))),
+        failure: (state.reason).and_then(|record| _reason::_read(&record, template)),
     }))
 }
 
@@ -585,9 +602,9 @@ pub fn _request_parts<'a>(
 
 /// py: `execution/_saved.py:337-392`, the workspace half `save` and `save_recoverable` share
 /// (`_r2._generation` is `register_generation`): a replayed first step answers with its
-/// recorded reply (Break); otherwise the job is registered, or the named job is loaded and the
-/// values rebound to it, then its binding and a new generation, and the capture runs on the
-/// template, job and generation returned (Continue). Every refusal is `workspace_failure`'s.
+/// recorded reply (Break); otherwise the job is registered, or the named job is checked to be the
+/// caller's query, then its binding and a new generation, and the capture runs on the job and
+/// generation returned (Continue). Every refusal is `workspace_failure`'s.
 pub fn _registered(
     workspace: &WorkspaceRef,
     template: &Arc<ExecutionTemplate>,
@@ -596,21 +613,24 @@ pub fn _registered(
     isolation: &str,
     job: Option<&str>,
     binding: &Arc<ExecutionBinding>,
-    supplied: &[PyValue],
-    named: Option<&indexmap::IndexMap<String, PyValue>>,
     supported: &[CompiledValue],
-) -> Result<ControlFlow<SaveReply, (Arc<ExecutionTemplate>, String, String)>, RequestRejected> {
-    let lost = |recorded: &store::OperationResult, job: String| SaveReply {
-        workspace: workspace.identity.clone(),
-        operation: Some(Arc::new(_reply(recorded))),
-        job: Some(job),
-        generation: None,
-        admission: None,
-        terminal: "REPLY_LOST_OR_PARTIAL".to_owned(),
-        settlement: None,
-        cleanup: None,
+) -> Result<ControlFlow<SaveReply, (String, String)>, RequestRejected> {
+    let lost = |opened: &private_workspace::Workspace,
+                recorded: &store::OperationResult,
+                job: String|
+     -> Result<_, Box<Raised>> {
+        Ok(ControlFlow::Break(SaveReply {
+            workspace: workspace.identity.clone(),
+            operation: Some(Arc::new(_reply(recorded))),
+            job: Some(job),
+            generation: None,
+            admission: None,
+            terminal: "REPLY_LOST_OR_PARTIAL".to_owned(),
+            settlement: None,
+            cleanup: None,
+            failure: _reason::_recorded(opened, operation, template)?,
+        }))
     };
-    let raised = |error: PlanRaised| Box::new(Raised::from(&error));
     let registered = || -> Result<_, Box<Raised>> {
         let opened = Arc::new(private_workspace::open_workspace(
             &workspace.root,
@@ -627,31 +647,28 @@ pub fn _registered(
             };
             let previous = store::query_operation(&opened, operation, Some(kind), Some(&request))?;
             if let Some(previous) = previous {
-                return Ok(ControlFlow::Break(lost(&previous, previous.job.clone())));
+                return lost(&opened, &previous, previous.job.clone());
             }
-            let (template, binding) = match job {
-                None => (template.clone(), binding.clone()),
-                Some(job) => {
-                    let trust = _trust(template, supported);
-                    let loaded = store::load_job(
-                        &opened,
-                        job,
-                        &trust.pin,
-                        &trust.producer,
-                        &trust.compatibility,
-                        supported,
-                    )?;
-                    let binding = _bind(&loaded, supplied, named).map_err(raised)?;
-                    (loaded, binding)
-                }
-            };
+            if let Some(job) = job {
+                // The job's query is the caller's own by its pin. The run takes the caller's
+                // template: a recoverable run is prepared for that one.
+                let trust = _trust(template, supported);
+                store::load_job(
+                    &opened,
+                    job,
+                    &trust.pin,
+                    &trust.producer,
+                    &trust.compatibility,
+                    supported,
+                )?;
+            }
             let (registered, actual_job, generation) = jobs::register_generation(
-                &opened, &template, &binding, route, isolation, operation, job,
+                &opened, template, binding, route, isolation, operation, job,
             )?;
             if registered.observation != "COMMITTED_THIS_CALL" {
-                return Ok(ControlFlow::Break(lost(&registered, actual_job)));
+                return lost(&opened, &registered, actual_job);
             }
-            Ok(ControlFlow::Continue((template, actual_job, generation)))
+            Ok(ControlFlow::Continue((actual_job, generation)))
         };
         let result = body();
         // `finally: opened.close()`: its failure replaces the body's outcome.

@@ -71,6 +71,7 @@ pub struct CollectOrdinal {
 /// One Collect read's single-row aggregate over its collected terminal. `arrays` are
 /// `(child port, column read, ordering column, alias)` in child order; `wrapper` names the
 /// DISTINCT terminal's ordinal wrapper; `sources` are the terminal's visible column names.
+#[derive(Clone)]
 pub struct CollectLateral {
     pub collect: CollectRef,
     pub target: Arc<SQLBlockTarget>,
@@ -81,9 +82,24 @@ pub struct CollectLateral {
     pub sources: Vec<String>,
 }
 
+/// The cast of the element at `position` of a list, whose terminal hands a `numeric` without digits on
+/// as it is.
+pub fn element_cast(
+    terminal: &crate::_project::project_sql_emission_results::RowResultBody,
+    position: usize,
+) -> Option<crate::_project::project_sql_emission_rows::ReadCast<'_>> {
+    match terminal.columns.get(position)? {
+        crate::py::ResultColumnOrResultGroupColumn::ResultColumn(c) => {
+            c.column.char_source().filter(|cast| cast.digits())
+        }
+        _ => None,
+    }
+}
+
 /// py: `_project/project_sql_emission_nested.py:76`
 /// One nested export of a parent body: 1+F physical columns of its lateral. `carriers` are
 /// `(lateral column, label, subject)`; `column` has no scalar realization.
+#[derive(Clone)]
 pub struct CollectColumn {
     pub ordinal: i64,
     pub export: PortObject,
@@ -454,6 +470,7 @@ pub fn realize_collect(
         scope: None,
         aggregate: None,
         window: None,
+        mean: None,
     };
     Ok(Arc::new(CollectColumn {
         ordinal: position,

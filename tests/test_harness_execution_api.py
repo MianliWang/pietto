@@ -16,6 +16,7 @@ from decimal import Decimal
 from dataclasses import replace
 import inspect
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -32,6 +33,7 @@ import _pietto_execution_duckdb_native_check as duckdb_native_check
 import _pietto_execution_duckdb_native_public as duckdb_public
 import _pietto_execution_joint_acceptance as joint
 import _pietto_execution_joint_acceptance_check as joint_check
+import _pietto_execution_row_security as row_security
 import _pietto_execution_rows_public as rows_public
 import _pietto_sql_sqlite as sqlite_files
 
@@ -111,7 +113,7 @@ def test_the_duckdb_public_port_judges_public_facts_with_the_frozen_matchers(
     first = next(r for r in report["records"] if r["cell"] == "C08")
     first["facts"]["O"][0] = "CANCELLED"
     refused = next(
-        r for r in report["records"] if r["cell"] == "C22" and r["sub"] == "A1"
+        r for r in report["records"] if r["sub"] == "field beyond 38 digits forward"
     )
     refused["facts"]["blockers"][0][-1] = "unrelated suggestion"
     sign = next(r for r in report["records"] if r["sub"] == "int sign forward")
@@ -132,13 +134,64 @@ def test_the_duckdb_public_port_judges_public_facts_with_the_frozen_matchers(
         1,
         {
             f"C08 {first['sub']}": ["FAIL", ["O"]],
-            "C22 A1": ["FAIL", ["blockers"]],
+            "C23 field beyond 38 digits forward": ["FAIL", ["blockers"]],
             "C23 sum decimal forward": ["FAIL", ["schema"]],
             "C24 int sign forward": ["FAIL", ["rows"]],
             "C26 decimal key forward": ["FAIL", ["rows"]],
             "C26 right join forward": ["FAIL", ["O", "rows"]],
         },
     )
+
+
+@pytest.mark.parametrize(
+    "cell", ["C15", *duckdb_public.cases.B2, *duckdb_public.cases.T2]
+)
+def test_the_duckdb_public_port_gives_what_its_oracle_expects(
+    tmp_path: Path, duckdb_expected: str, cell: str
+):
+    """Every statement of the DuckDB matrix on this wheel, so that a rule which changes one
+    of them changes its expectation too; the other cells need processes of their own."""
+    pytest.importorskip("pyarrow", reason="the capture needs PyArrow")
+    expected = json.loads(duckdb_expected)
+    duckdb_public.current_cases(expected)
+    identity = {"python": {"prefix": sys.prefix}, "unit_root": sys.prefix}
+    ctx = duckdb_public.Context(tmp_path)
+    failed = {}
+    for sub, want in expected["cells"][cell].items():
+        if duckdb_public.python_only(cell, sub) is None:
+            facts = duckdb_public._facts(duckdb_public.CELLS[cell], ctx, sub)
+            facts = json.loads(json.dumps(facts))
+            verdict = duckdb_public._judge_one(
+                duckdb_native_check, want, facts, identity
+            )
+            if verdict[0] != "PASS":
+                failed[sub] = (verdict, facts)
+    assert failed == {}
+
+
+@pytest.mark.parametrize("target", ["postgres", "mysql"])
+def test_every_case_of_the_rows_public_port_compiles(tmp_path: Path, target: str):
+    """The live run reports a refused case only when somebody runs it on the servers."""
+    from pietto.execution import CompileRejected, compile_query
+
+    refused = {}
+    cases = rows_public.write_cases(tmp_path, target, rows_public.case_names(target))
+    for cell in cases:
+        try:
+            compile_query(
+                cell["root"],
+                module="main.pietto",
+                kind=cell["kind"],
+                name="result",
+                dialect=target,
+                emission_contract="contract.json",
+                literal_policy=cell["policy"],
+            )
+        except CompileRejected as error:
+            refused[cell["key"]] = error.emission
+    # MySQL has no GROUPS frame.
+    groups = {"A_window_groups-exclude"} if target == "mysql" else set()
+    assert refused.keys() == groups, refused
 
 
 def test_the_rows_public_port_judges_public_facts_with_the_s05_s06_oracles(tmp_path):
@@ -156,6 +209,7 @@ def test_the_rows_public_port_judges_public_facts_with_the_s05_s06_oracles(tmp_p
         ("R2_seven", "65_values"),
         ("limited_shift", "top"),
         *(("lost_tests", variant) for variant in rows_public.LOST_TESTS),
+        ("open_numerics", "values"),
     )
     picked = [case + "-" + variant for case, variant in names]
     facts = {}
@@ -173,7 +227,7 @@ def test_the_rows_public_port_judges_public_facts_with_the_s05_s06_oracles(tmp_p
         )
         document = json.loads(query.emission)  # pyright: ignore[reportArgumentType]
         want, _ = rows_public.expected(target, case, variant, document["columns"])
-        schema = rows_public.expected_schema(case, variant, document["columns"])
+        schema = rows_public.expected_schema(target, case, variant, document["columns"])
         route = {
             "schema": schema,
             "raised": None,
@@ -226,8 +280,20 @@ def test_the_rows_campaign_judges_the_word_of_each_float_failure(tmp_path, targe
 
     failures = rows_public.FLOAT_FAILURES[target]
     names = tuple(("float_division", variant) for variant in ("tested", *failures))
+    misfits = {}
+    if (
+        target == "postgres"
+    ):  # A value that a `numeric` without digits holds and its field does not.
+        place = {"relation": ["public", "open_numerics"], "field": "amount"}
+        misfits = {
+            variant: {"detail": "decimal_overflow", "sqlstate": "22P02", **place}
+            for variant, (_, rows) in rows_public.OPEN_NUMERICS.items()
+            if rows is None and variant != "float"
+        }
+        misfits["float"] = {"detail": "float_overflow", "sqlstate": "22003"}
+    names += tuple(("open_numerics", variant) for variant in misfits)
     facts = {}
-    for cell, (_, variant) in zip(
+    for cell, (case, variant) in zip(
         rows_public.write_cases(tmp_path, target, names), names, strict=True
     ):
         compile_query(
@@ -241,8 +307,11 @@ def test_the_rows_campaign_judges_the_word_of_each_float_failure(tmp_path, targe
         )
         if variant == "tested":
             continue
-        _, sqlstate, word = failures[variant]
-        raised = {"code": "PIE-R3003", "detail": word, "sqlstate": sqlstate}
+        if case == "open_numerics":
+            raised = {"code": "PIE-R3003", **misfits[variant]}
+        else:
+            _, sqlstate, word = failures[variant]
+            raised = {"code": "PIE-R3003", "detail": word, "sqlstate": sqlstate}
         facts[cell["key"]] = {
             "compile": {"status": "compiled"},
             "routes": {
@@ -261,15 +330,74 @@ def test_the_rows_campaign_judges_the_word_of_each_float_failure(tmp_path, targe
             named = route["raised"]["detail"] is not None
             route["raised"]["detail"] = None if named else "float_overflow"
     assert verdicts() == dict.fromkeys(
-        facts, [f"{route}: Float failure" for route in rows_public.ROUTES[target]]
+        facts, [f"{route}: numeric failure" for route in rows_public.ROUTES[target]]
     )
+
+
+def test_the_rows_campaign_judges_whose_rows_a_secured_table_gives():
+    """The rows, `Outcome.row_security` and the word and text of a refusal each count on both routes;
+    `test_every_case_of_the_rows_public_port_compiles` compiles the cases."""
+    facts = {}
+    for variant, (_, _, want) in row_security.CASES.items():
+        schema = rows_public.expected_schema("postgres", "row_security", variant, [])
+        route: dict[str, Any] = dict(
+            schema=schema, raised=None, rows=[], batch_schemas=[]
+        )
+        outcome: dict[str, Any] = dict(end="FAILED", rows=0, batches=0)
+        if row_security.refused(variant):
+            word, text = want
+            route["raised"] = dict(
+                code="PIE-R2007", detail=word, text=f"... {text} ..."
+            )
+        else:
+            rows = row_security.expected(variant)
+            route["rows"] = [[rows_public.encode(v) for v in row] for row in rows]
+            outcome.update(
+                zip(("source", "transaction", "delivery"), rows_public.TERMINAL),
+                end="COMPLETE",
+                rows=len(rows),
+                primary=None,
+                cleanup_failures=[],
+                row_security=want[1],
+            )
+        routes = {
+            name: copy.deepcopy(route | {"outcome": outcome | {"cleanup": clean}})
+            for name, clean in rows_public.CLEAN.items()
+            if name in rows_public.ROUTES["postgres"]
+        }
+        compiled = {"status": "compiled", "columns": []}
+        facts["row_security-" + variant] = {"compile": compiled, "routes": routes}
+
+    def verdicts():
+        found = rows_public.judge_target("postgres", facts)
+        return {key.partition("-")[2]: found[key] for key in facts if found[key]}
+
+    assert verdicts() == {}
+    routes = {
+        variant: facts["row_security-" + variant]["routes"]
+        for variant in row_security.CASES
+    }
+    routes["owner"]["postgres_rows"]["outcome"]["row_security"][0][3] = True
+    routes["reader"]["postgres_adbc"]["rows"].append([["int", "2"]])
+    routes["called"]["postgres_rows"]["raised"]["detail"] = "view_call_not_admitted"
+    routes["away"]["postgres_adbc"]["raised"]["text"] = (
+        "a source relation does not qualify"
+    )
+    routes["loop"]["postgres_rows"]["outcome"]["end"] = "COMPLETE"
+    assert verdicts() == {
+        "owner": ["postgres_rows: row security"],
+        "reader": ["postgres_adbc: values"],
+        "called": ["postgres_rows: refusal"],
+        "away": ["postgres_adbc: refusal"],
+        "loop": ["postgres_rows: refusal"],
+    }
 
 
 def test_mysql_uuid_window_requires_source_refusal_before_delivery():
     key = "uuid_window-varbinary"
     error = {
         "code": "PIE-R2007",
-        "detail": "source_temporal_storage_mismatch",
+        "detail": "source_column_type_mismatch",
         "phase": "admission",
     }
     outcome = {
@@ -996,12 +1124,7 @@ def _witness(statements=(), descriptions=(), cancels=0):
         lines.append(["LOG", "execute <unnamed>: " + sql])
         if parameters is not None:
             lines.append(["DETAIL", "Parameters: " + parameters])
-    replies = [
-        [reply]
-        for sql, _ in statements
-        for prefix, reply in check.PREFLIGHT_REPLY.items()
-        if sql.startswith(prefix)
-    ]
+    replies = [[["current_setting", 25]] for _ in statements]
     connection = {
         "first": [["ssl", "S"], ["startup", 3, 0, [["user", "pietto_reader"]]]],
         "tls": ["TLSv1.3", "TLS_AES_256_GCM_SHA384"],
@@ -1015,15 +1138,6 @@ def _witness(statements=(), descriptions=(), cancels=0):
         "log": [["pietto_reader", lines]],
         "wire": [connection] + [copy.deepcopy(cancel) for _ in range(cancels)],
     }
-
-
-def _preflight(relation, cap_relation="customers", text=None):
-    return [
-        list(check.SERVER_ENCODING),
-        check.bound(cap_relation, 65),
-        check.bound(relation, 17),
-        *([check.text_bound(relation, text)] if text else []),
-    ]
 
 
 def _failure(
@@ -1082,7 +1196,6 @@ def _step(name, attempt, *, rows=None, code=None, sqlstate=None, end="COMPLETE")
 def _nested_rows(closed):
     children = copy.deepcopy(check.NESTED_CHILDREN)
     if closed:
-        children = [children[index] for index in (0, 2, 3, 7, 1, 4, 5, 6)]
         return [
             {"renamed": value, "c": copy.deepcopy(children)}
             for value in (0, 2, 5, 5, 7)
@@ -1113,7 +1226,7 @@ def _nested_record(*, closed, bundle=False):
             "outcome": _outcome("COMPLETE", "COMMIT_ACK", rows=5),
             **_effects(),
         }
-    ) | {"witness": _witness(_preflight("kids", "rows", "t"))}
+    ) | {"witness": _witness([check.SERVER_ENCODING])}
 
 
 def _unnest_record(name, *, bundle=False):
@@ -1144,7 +1257,7 @@ def _unnest_record(name, *, bundle=False):
         }
     ) | {
         "witness": _witness(
-            _preflight("orders", text="note"),
+            [check.SERVER_ENCODING],
             [
                 [
                     (label, check.NATIVE_OIDS[label])
@@ -1212,10 +1325,7 @@ def _oracle_unnest_record(name, leaves, *, bundle=False, decimal256=False):
         }
     ) | {
         "witness": _witness(
-            _preflight(
-                "orders_decimal256" if decimal256 else "orders",
-                text="note" if "Text" in leaves else None,
-            ),
+            [check.SERVER_ENCODING],
             [[(label, check.NATIVE_OIDS[label]) for label in labels]],
         )
     }
@@ -1240,23 +1350,7 @@ def _composed_record(*, outer, grouped=False):
             "outcome": _outcome("COMPLETE", "COMMIT_ACK", rows=len(rows)),
             **_effects(),
         }
-    ) | {
-        "witness": _witness(
-            [
-                list(check.SERVER_ENCODING),
-                *(
-                    check.bound(
-                        ("pietto_s16_outer_" if outer else "pietto_s16_") + n, cap
-                    )
-                    for n, cap in (
-                        (("tags", 65), ("rows", 17), ("orders", 17))
-                        if outer
-                        else (("rows", 17), ("tags", 65), ("orders", 17))
-                    )
-                ),
-            ]
-        )
-    }
+    ) | {"witness": _witness([check.SERVER_ENCODING])}
 
 
 def _saved_native_record(name):
@@ -1384,11 +1478,7 @@ def _oracle_nested_record(name, leaves, *, bundle=False):
             "outcome": _outcome("COMPLETE", "COMMIT_ACK", rows=len(rows)),
             **_effects(),
         }
-    ) | {
-        "witness": _witness(
-            _preflight("orders", text="note" if "Text" in leaves else None)
-        )
-    }
+    ) | {"witness": _witness([check.SERVER_ENCODING])}
 
 
 def _native_law_records():
@@ -1566,11 +1656,10 @@ def _postgres_facts():
         ),
         "unnest_limit": _failure(
             "PIE-R3004",
-            "collection_limit_exceeded",
-            "ExecutionError",
+            "resource_limit_exceeded",
+            "ResultError",
             "ROLLBACK_ACK",
             batches=0,
-            phase="admission",
         ),
         "unnest_cross": _unnest_record("U1_cross"),
         "unnest_inner": _unnest_record("U2_inner_true"),
@@ -1613,6 +1702,18 @@ def _postgres_facts():
             ("Int", "Bool", "Text", "Float", "Decimal", "Date", "Timestamp", "UUID"),
             bundle=True,
         ),
+        "nested_long": _ok(
+            {
+                "rows": [[n, True] for n in range(1, 71)],
+                "outcome": _outcome("COMPLETE", "COMMIT_ACK", rows=70, batches=6),
+            }
+        ),
+        "nested_behind": _ok(
+            {
+                "rows": [{"id": n} for n in range(1, 71)],
+                "outcome": _outcome("COMPLETE", "COMMIT_ACK", rows=70),
+            }
+        ),
         "nested_stopped": _ok(
             {
                 "schema": copy.deepcopy(check.NESTED_SCHEMA),
@@ -1653,6 +1754,8 @@ def _postgres_facts():
                 batches=0,
             )["result"]
             | {
+                "opened": True,
+                "explained": True,
                 "schema": copy.deepcopy(check.NESTED_SCHEMA),
                 "schema_preopen": {
                     "closed": False,
@@ -1788,6 +1891,11 @@ def _postgres_facts():
     }
 
 
+def _swap_children(report, key, row, at):
+    children = report[key]["result"]["rows"][row]["c"]
+    children[at], children[at + 1] = children[at + 1], children[at]
+
+
 def _swap_captured_children(report):
     rows = report["nested_captured"]["result"]["rows"]
     rows[0]["c"], rows[1]["c"] = rows[1]["c"], rows[0]["c"]
@@ -1883,6 +1991,9 @@ def test_the_checker_accepts_the_postgres_oracle_facts():
             lambda r: r["nested_closed"]["result"]["rows"][0]["c"].pop(),
             "NESTED_CLOSED",
         ),
+        # The two kids of (5, 2), which the key tells apart.
+        (lambda r: _swap_children(r, "nested_closed", 0, 4), "NESTED_CLOSED"),
+        (lambda r: _swap_children(r, "nested_captured", 2, 1), "NESTED_CAPTURED"),
         (
             lambda r: r["nested_bundle"]["result"].update(origin="live"),
             "NESTED_ORIGIN",
@@ -2262,18 +2373,22 @@ def test_the_checker_accepts_the_postgres_oracle_facts():
         (lambda r: r["bundle_example"].update(shown=True), "CREDENTIAL"),
         (lambda r: r["consume_example"].update(returncode=1), "CONSUME_EXAMPLE"),
         (
-            lambda r: r["nested_captured"]["witness"]["log"][0][1].__setitem__(
-                5, ["DETAIL", "Parameters: $1 = '66'"]
+            lambda r: r["nested_captured"]["witness"]["log"][0][1].append(
+                [
+                    "LOG",
+                    'execute <unnamed>: SELECT COUNT(*) FROM (SELECT 1 FROM "rows"'
+                    ' LIMIT $1) AS "__pietto_nested_bound"',
+                ]
             ),
-            "NESTED_PREFLIGHT_REPLIES",
+            "NESTED_ENCODING",
         ),
         (
             lambda r: r["nested_full_bundle"]["witness"]["log"][0][1].pop(),
-            "NESTED_PREFLIGHT_REPLIES",
+            "NESTED_ENCODING",
         ),
         (
             lambda r: r["unnest_cross"]["witness"]["log"][0][1].pop(1),
-            "UNNEST_PREFLIGHT_REPLIES",
+            "UNNEST_ENCODING",
         ),
         (
             lambda r: r["unnest_cross"]["witness"]["wire"][0]["back"][-1][1][
@@ -2283,9 +2398,18 @@ def test_the_checker_accepts_the_postgres_oracle_facts():
         ),
         (lambda r: r["unnest_temporal"].pop("witness"), "WITNESS_WIRE"),
         (
-            lambda r: r["nested_outer_null"]["witness"]["log"][0][1].reverse(),
-            "COMPOSED_PREFLIGHT",
+            lambda r: r["nested_outer_null"]["witness"]["log"][0][1].pop(),
+            "COMPOSED_ENCODING",
         ),
+        (
+            lambda r: r["nested_long"]["result"]["rows"].__setitem__(4, [5, False]),
+            "NESTED_LONG_ROWS",
+        ),
+        (
+            lambda r: r["nested_long"]["result"]["outcome"].update(batches=1),
+            "NESTED_LONG_BATCHES",
+        ),
+        (lambda r: r["nested_behind"]["result"]["rows"].pop(), "NESTED_BEHIND"),
         (lambda r: r["nested_closed"]["witness"].update(log=None), "WITNESS_LOG"),
         (lambda r: r["manual_cancel"].update(tls=[[False, None]]), "CANCEL_TLS"),
         (lambda r: r["manual_cancel"].pop("tls"), "CANCEL_TLS"),
@@ -2340,8 +2464,8 @@ def test_the_checker_accepts_the_postgres_oracle_facts():
             "MANUAL_CANCEL_WIRE",
         ),
         (
-            lambda r: r["nested_captured"]["witness"]["wire"][0]["back"].pop(3),
-            "NESTED_PREFLIGHT_REPLIES",
+            lambda r: r["nested_captured"]["witness"]["wire"][0]["back"].pop(0),
+            "NESTED_ENCODING",
         ),
         (lambda r: r["install"].pop("execute-postgres-adbc"), "INSTALL"),
         (
@@ -2874,6 +2998,84 @@ def test_the_checker_refuses_each_damaged_tls_fact(damage, reason):
         check.check(report)
 
 
+def test_the_fixture_holds_every_key_that_its_programs_declare(tmp_path):
+    """Each program compiles, and the route asks the catalog for a key that an
+    order relies on (PIE-R2007), so each `unique` is one of its table. Only the
+    rows that repeat an id have none: no order of their programs reads it."""
+    import _pietto_harness_nested_metamorphic as metamorphic
+
+    projects = [
+        api.write_nested_collect(tmp_path, closed=False),
+        api.write_nested_collect(tmp_path, closed=True),
+        api.write_nested_long(tmp_path / "long"),
+        api.write_nested_unnest(tmp_path / "unnest", "U1_cross"),
+        api.write_nested_unnest(tmp_path / "decimal", "U1_cross", decimal256=True),
+        api.write_composed_nested(tmp_path / "composed"),
+        api.write_composed_nested(tmp_path / "outer", outer=True),
+        api.write_grouped_composed_nested(tmp_path / "grouped"),
+    ]
+    projects += [
+        api.write_nested_program(
+            tmp_path / dataset / profile / member.name,
+            member.files,
+            leaves,
+            relation_prefix=f"pietto_s21_{dataset.lower()}_",
+        )
+        for profile, leaves in metamorphic.NATIVE_LEAVES.items()
+        for dataset in metamorphic.NATIVE_DATASETS
+        for member in metamorphic.corpus(leaves)
+        if member.name in metamorphic.NATIVE_PROGRAMS[profile]
+    ]
+    asked = set()
+    for project in projects:
+        _compiled(project)
+        text = "".join(p.read_text() for p in sorted(project.glob("*.pietto")))
+        shape = r"(?m)^shape (\w+):\n(?:    .+\n)*?    \w+ = unique\((.+)\)$"
+        keys = dict(re.findall(shape, text))
+        shapes = dict(re.findall(r"(?m)^source (\w+): (\w+) = ", text))
+        for source in json.loads((project / "contract.json").read_text())["sources"]:
+            if key := keys.get(shapes[source["selector"]["name"]]):
+                asked.add(f"public.{source['relation']['name']} ADD UNIQUE ({key})")
+    asked.remove("public.rows ADD UNIQUE (id)")
+    statements = probe.statements(dict.fromkeys(probe.ROLES, "x"))
+    held = {s.removeprefix("ALTER TABLE ") for s in statements if "ADD UNIQUE" in s}
+    assert held == asked
+    # What lets a query wait is an index of the fixture, and never the table.
+    index = probe.HOLD.removeprefix("REINDEX INDEX fixture.")
+    assert any(s.startswith(f"CREATE INDEX {index} ON ") for s in statements)
+
+
+def _compiled(project, *, kind="query", name="result", literal_policy="preserve"):
+    """The SQL of one export, compiled as the probes compile it."""
+    import pietto.execution as execution
+
+    query = execution.compile_query(
+        project,
+        module="main.pietto",
+        kind=kind,
+        name=name,
+        dialect="postgres",
+        emission_contract="contract.json",
+        literal_policy=literal_policy,
+    )
+    assert query.emission is not None
+    return json.loads(query.emission)["sql"]
+
+
+def test_the_adbc_probe_waits_for_the_statement_that_the_compiler_writes(tmp_path):
+    sql = {
+        tail: _compiled(
+            api.write_example(tmp_path / str(n), tail=tail),
+            kind="table",
+            name="active_items",
+            literal_policy="bind-safe",
+        )
+        for n, tail in enumerate(("", probe.ORDERED, probe.LIMITED))
+    }
+    assert sql[probe.ORDERED] == check.ADBC_ACTIVE_STATEMENT
+    assert len(set(sql.values())) == 3
+
+
 def test_the_fixture_is_the_documented_setup_and_hides_every_password():
     """The fixture runs the documented relation and role statements (database
     `app` replaced), its rows are the oracle's, the reader's password reaches
@@ -2987,6 +3189,13 @@ def test_the_reader_password_is_set_as_the_documented_password_command():
 # owner, and the independent checker's laws.
 
 
+def _standing(value):
+    """A value of the type and the text that an oracle names, or the oracle's own."""
+    if not isinstance(value, dict):
+        return value
+    return type(value["type"], (), {"__str__": lambda _: value["text"]})()
+
+
 class _JointBatch:
     """A stand-in result batch; the stand-in `pyarrow.record_batch` returns it."""
 
@@ -3000,7 +3209,7 @@ class _JointBatch:
         return None
 
     def to_pylist(self):
-        return [dict(enumerate(row)) for row in self.rows]
+        return [dict(enumerate(map(_standing, row))) for row in self.rows]
 
 
 class _JointResults(_JointBatch):

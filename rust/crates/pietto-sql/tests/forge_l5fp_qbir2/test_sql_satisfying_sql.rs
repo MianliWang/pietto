@@ -39,6 +39,7 @@ fn test_result_predicate_without_group_keys_fails_closed_without_artifact() {
         let (script, revenue) = grouped(connector);
         let bad = RelationIR {
             group_keys: Vec::new(),
+            grouping_sets: Vec::new(),
             ..(*revenue).clone()
         };
         let message = fails_closed(&emitter(&replace_relation(&script, bad)), connector);
@@ -62,6 +63,7 @@ fn test_malformed_grouped_order_by_remains_fail_closed_with_result_predicate() {
             order_by: vec![Arc::new(OrderItemIR {
                 expression: total.arguments[0].clone(),
                 direction: OrderDirectionIR::Asc,
+                nulls_first: false,
                 span: revenue.span.clone(),
             })],
             ..(*revenue).clone()

@@ -3,16 +3,15 @@
 
 use std::sync::Arc;
 
-use indexmap::IndexMap;
 use pietto_project_base::_project::project_compiled_schema::{
-    Address, CompiledError, Record, SchemaError, Value,
+    Address, CompiledError, Record, Records, SchemaError, Value,
 };
 use pietto_qbir::_project::project_query_block_ir::compiled_operator_records;
 
-fn records(items: Vec<Record>) -> IndexMap<Arc<Address>, Arc<Record>> {
+fn records(items: Vec<Record>) -> Records {
     items
         .into_iter()
-        .map(|record| (Arc::new(record.address.clone()), Arc::new(record)))
+        .map(|record| (record.address.clone(), record))
         .collect()
 }
 

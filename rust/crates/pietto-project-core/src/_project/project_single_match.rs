@@ -916,7 +916,7 @@ impl CompiledSingleMatchAssessment {
 
 /// `records[value]`: the record a field's address names (`KeyError` if none).
 fn _record<'a>(
-    records: &'a IndexMap<Arc<Address>, Arc<Record>>,
+    records: &'a pietto_project_base::_project::project_compiled_schema::Records,
     value: &Value,
 ) -> Result<&'a Arc<Record>, SchemaError> {
     value
@@ -1103,11 +1103,6 @@ pub fn compiled_boundary_proofs(
         .find(|operator| operator.record().address == *producer)
         .ok_or(SchemaError::Python("KeyError"))?
         .relational();
-    // The schema helpers read the records by value and name records of the same map.
-    let schema: pietto_project_base::_project::project_compiled_schema::Records = records
-        .iter()
-        .map(|(address, record)| ((**address).clone(), (**record).clone()))
-        .collect();
     // The keys of the right input, as `key_matches` reaches them (PL.61 (1)).
     let right_keys = right.keys.clone();
     let proof = |kind, roots: Vec<CompiledSingleMatchRoot>| {
@@ -1170,15 +1165,15 @@ pub fn compiled_boundary_proofs(
     };
     let predicate_matches =
         crate::_project::project_current_joins::_compiled_predicate_matched_classes(
-            &schema, join, right, 1,
+            records, join, right, 1,
         )?;
     let mut calls = Vec::new();
-    for call in predicate_calls(&schema, join)? {
+    for call in predicate_calls(records, join)? {
         if matches!(call.get("role")?, Value::Str(role) if role == "on") {
             calls.push(CompiledSingleMatchRoot::Record(shared(call)?));
         }
     }
-    let equalities = predicate_equalities(&schema, join)?
+    let equalities = predicate_equalities(records, join)?
         .into_iter()
         .map(|equality| shared(equality).map(CompiledSingleMatchRoot::Record))
         .collect::<Result<Vec<_>, _>>()?;
@@ -1217,6 +1212,9 @@ pub fn assess_compiled_requests(
         })
         .collect::<Result<Vec<_>, SchemaError>>()?;
     ordered.sort_by_key(|(key, position, _)| (*key, *position));
+    if ordered.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut assessments: IndexMap<Address, Arc<CompiledSingleMatchAssessment>> = IndexMap::new();
     for (_, _, request) in &ordered {
         if assessments.contains_key(&request.address) {

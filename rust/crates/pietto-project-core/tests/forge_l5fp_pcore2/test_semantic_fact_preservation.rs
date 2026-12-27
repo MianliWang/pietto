@@ -948,7 +948,7 @@ fn test_local_computed_output_preserves_expression_type_nullability_origin_and_r
     let schema = selected.expression_schema.as_ref().expect("a schema");
     let field = selected.field.as_ref().expect("a field");
     assert_eq!(schema.resolved_type.as_ref(), Some(&field.resolved_type));
-    assert_eq!(field.nullability, ProjectRowFieldNullability::Unknown);
+    assert_eq!(field.nullability, ProjectRowFieldNullability::NonNull);
     assert_eq!(field.result_role, ProjectRowResultRole::OrdinaryRowValue);
     assert_eq!(
         field.provenance.as_ref().expect("provenance").kind,
@@ -1000,14 +1000,14 @@ fn test_local_computed_output_preserves_expression_type_nullability_origin_and_r
     );
     assert_eq!(
         expression_schema.nullability,
-        Some(ProjectRowFieldNullability::Unknown)
+        Some(ProjectRowFieldNullability::Nullable)
     );
     let nested_field = nested_selected.field.as_ref().expect("a field");
     assert!(Arc::ptr_eq(nested_field, &nested_schema.fields["adjusted"]));
     assert_eq!(nested_field.resolved_type.name, "Int");
     assert_eq!(
         nested_field.nullability,
-        ProjectRowFieldNullability::Unknown
+        ProjectRowFieldNullability::Nullable
     );
     assert_eq!(
         nested_field.provenance.as_ref().expect("provenance").kind,

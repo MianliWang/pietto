@@ -24,11 +24,13 @@ fn test_named_window_ir_stays_private_and_target_neutral() {
             order_by: _,
             limit: _,
             group_keys: _,
+            grouping_sets: _,
             result_predicate: _,
             qualify: _,
             named_windows: _,
             inputs: _,
             joins: _,
+            set: _,
         } = relation;
     }
     fn window_call_fields(call: &WindowCallIR) {

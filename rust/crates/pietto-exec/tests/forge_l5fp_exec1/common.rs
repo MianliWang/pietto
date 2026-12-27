@@ -90,7 +90,7 @@ pub fn join_source(target: &str, body: &str, link: bool) -> String {
         ""
     };
     format!(
-        "shape Row:\n    id: Int\n    key: Int | None\nsource lhs: Row = {target}.table(\"lhs\")\nsource rhs: Row = {target}.table(\"rhs\")\n{relationship}{body}"
+        "shape Row:\n    id: Int\n    key: Int | None\n    id_key = unique(id)\nsource lhs: Row = {target}.table(\"lhs\")\nsource rhs: Row = {target}.table(\"rhs\")\n{relationship}{body}"
     )
 }
 

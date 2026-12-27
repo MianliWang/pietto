@@ -13,10 +13,12 @@ shape Order:
     ship_day: Date | None
     seen_at: Timestamp | None
     token: UUID | None
+    id_key = unique(id)
 shape Payment:
     id: Int
     customer_id: Int | None
     v: Int | None
+    id_key = unique(id)
 source customers: Customer = postgres.table("customers")
 source orders: Order = postgres.table("orders")
 source payments: Payment = postgres.table("payments")
@@ -36,7 +38,7 @@ query result:
             ship_day
             seen_at
             token
-        order by k
+        order by k, id
     from customers
     select:
         id

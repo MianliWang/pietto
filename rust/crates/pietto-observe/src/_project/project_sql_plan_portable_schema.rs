@@ -27,6 +27,7 @@ pub enum Tag {
     Boolean,
     Integer,
     Float,
+    Decimal,
     Text,
     Enum,
     Ref,
@@ -35,11 +36,12 @@ pub enum Tag {
 }
 
 impl Tag {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Absent,
         Self::Boolean,
         Self::Integer,
         Self::Float,
+        Self::Decimal,
         Self::Text,
         Self::Enum,
         Self::Ref,
@@ -55,6 +57,7 @@ impl Tag {
             Self::Boolean => "boolean",
             Self::Integer => "integer",
             Self::Float => "float_hex",
+            Self::Decimal => "decimal_text",
             Self::Text => "text",
             Self::Enum => "enum",
             Self::Ref => "ref",

@@ -3,6 +3,7 @@
     python -I tests/_pietto_harness_conformance_ab.py --python PY --work DIR
         [--shard K/N | --ci-subset] [--no-lsp] [--exec] [--jobs N] [--report FILE]
         [--outcomes FILE | --against FILE [--reference PY023]]
+    python -I tests/_pietto_harness_conformance_ab.py changed BEFORE AFTER
 
 PY is the interpreter of the wheel's clean install; the comparison and the register are
 those of tests/test_harness_conformance.py: the install against the reference release's
@@ -26,13 +27,18 @@ execute-duckdb extra), with the server releases that the corpus names, against t
 is then compared with PY023's records, and its exec cells with the ``--against`` outcomes. A difference from PY023 in a cell that an
 ``anchor~current`` row names is that row's approved change from the reference release:
 held, not failed (``anchor_registered``), unless the row masks only the bundle frames,
-which this comparison masks without a row.
+which this comparison masks without a row. ``changed`` runs nothing: BEFORE and AFTER are
+the ``--outcomes`` of two runs (or their gzip files), and it prints each cell that a row
+held in the first and whose outcome is another in the second, so that a landing sees the
+cells that need another row or another reason, and how many of the cells that a row holds
+only one of the two runs has.
 Exit 0 when the install passes its checks and is equal outside the register; 1 otherwise.
 A pack, corpus or register defect raises, as does an install on another interpreter or
 platform.
 """
 
 import argparse
+import gzip
 import json
 from pathlib import Path
 import subprocess
@@ -87,16 +93,20 @@ def hold_anchor_rows(
     the reference release on the same runner, the install differs there as the register
     approves it to differ from the stored outcomes."""
 
-    rows: dict[str, list[str]] = {}
-    for row in register.get("row", []):
-        # compare_cells masks the bundle frames here without a row, so a row that
-        # masks only those holds no other difference of its cells.
-        bundle = row["category"] == "MASKED" and set(row["masked"]) <= set(
-            compare.BUNDLE_FRAMES
-        )
-        if row["between"] == "anchor~current" and not bundle:
-            for ident in compare.matched(row, ids):
-                rows.setdefault(ident, []).append(row["id"])
+    # compare_cells masks the bundle frames here without a row, so a row that masks only
+    # those holds no other difference of its cells.
+    rows = compare.holders(
+        [
+            row
+            for row in register.get("row", [])
+            if row["between"] == "anchor~current"
+            and not (
+                row["category"] == "MASKED"
+                and set(row["masked"]) <= set(compare.BUNDLE_FRAMES)
+            )
+        ],
+        ids,
+    )
     held, failures = {}, []
     for line in verdict["failures"]:
         ident = line.removeprefix("unregistered ").split(": ", 1)[0]
@@ -108,7 +118,36 @@ def hold_anchor_rows(
     return held
 
 
+def stored_run(path: Path) -> dict:
+    data = path.read_bytes()
+    return json.loads(gzip.decompress(data) if data[:2] == b"\x1f\x8b" else data)
+
+
+def changed_cells(before: Path, after: Path) -> int:
+    runs = {before: stored_run(before), after: stored_run(after)}
+    held = {
+        path: {ident for ident, record in run["cells"].items() if "rows" in record}
+        for path, run in runs.items()
+    }
+    for path, cells in held.items():
+        if not cells:
+            raise SystemExit(f"{path} does not say which cells a row held")
+    lines = compare.changed(runs[before], runs[after])
+    print(
+        "\n".join(
+            [*lines.values(), f"{len(lines)} cells of a row changed their outcome"]
+        )
+    )
+    for path, other in ((before, after), (after, before)):
+        if lone := held[path] - set(runs[other]["cells"]):
+            print(f"not compared: {len(lone)} such cells of {path} are not in {other}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["changed"] and len(argv) == 3:
+        return changed_cells(Path(argv[1]), Path(argv[2]))
     parser = argparse.ArgumentParser(prog="_pietto_harness_conformance_ab.py")
     parser.add_argument("--python", required=True)
     parser.add_argument("--work", required=True, type=Path)

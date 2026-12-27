@@ -141,6 +141,10 @@ fn binary_values_match_connector() {
                 }
             })
             .collect();
+        // The connector takes the two bytes of a YEAR for a text and its length.
+        if fields.iter().any(|field| field.type_code == 13) {
+            continue;
+        }
         let payload = hex(&text(field(case, "payload").expect("payload")));
         let got = match parse_binary_values(&fields, &payload) {
             Ok(values) => format!(
@@ -150,6 +154,17 @@ fn binary_values_match_connector() {
             Err(e) => format!("error {}", e.class),
         };
         let want = match (field(case, "reprs"), field(case, "error")) {
+            // Connector reports a zero date as None, even with the NULL bit clear.
+            // Pietto requires a calendar date in each non-NULL cell.
+            (Some(r), _)
+                if fields.iter().zip(list(r)).enumerate().any(|(i, (f, v))| {
+                    matches!(f.type_code, 7 | 10 | 12)
+                        && text(v) == "None"
+                        && payload[(i + 2) / 8] & (1 << ((i + 2) % 8)) == 0
+                }) =>
+            {
+                "error ValueError".to_owned()
+            }
             (Some(r), _) => format!("reprs {:?}", list(r).iter().map(text).collect::<Vec<_>>()),
             (_, Some(e)) => format!("error {}", text(e)),
             _ => panic!("case"),
@@ -166,4 +181,61 @@ fn binary_values_match_connector() {
         bad.join("\n")
     );
     eprintln!("binary: {}/{} equal", cases.len(), cases.len());
+}
+
+#[test]
+fn binary_zero_dates_are_not_nulls() {
+    use pietto_drivers::mysql::protocol::parse_binary_values;
+
+    for type_code in [7, 10, 12] {
+        let field = Field {
+            name: "day".to_owned(),
+            type_code,
+            null_ok: 1,
+            flags: 0,
+            column_length: 0,
+            decimals: 0,
+            charset: 63,
+        };
+        let columns = std::slice::from_ref(&field);
+        let null = parse_binary_values(columns, &[4]).expect("NULL bit set");
+        assert_eq!(null[0].repr(), "None");
+        for packet in [&[0, 0][..], &[0, 4, 0xe8, 7, 0, 1]] {
+            let error = parse_binary_values(columns, packet).expect_err("no calendar date");
+            assert_eq!(error.class, "ValueError", "{type_code}");
+        }
+    }
+}
+
+/// MySQL sends a YEAR in two bytes, as it sends a SMALLINT; an unsigned column fills the width of its
+/// type.
+#[test]
+fn binary_integers_of_each_width_and_sign() {
+    use pietto_drivers::mysql::protocol::parse_binary_values;
+    let unsigned = 32;
+    for (type_code, flags, bytes, value) in [
+        (13, unsigned, &[0xe8, 0x07][..], "2024"),
+        (13, unsigned, &[0, 0], "0"),
+        (1, unsigned, &[0xff], "255"),
+        (1, 0, &[0xff], "-1"),
+        (2, unsigned, &[0xff, 0xff], "65535"),
+        (9, unsigned, &[0xff, 0xff, 0xff, 0], "16777215"),
+        (9, 0, &[0, 0, 0x80, 0xff], "-8388608"),
+        (3, unsigned, &[0xff; 4], "4294967295"),
+        (8, unsigned, &[0xff; 8], "18446744073709551615"),
+    ] {
+        let field = Field {
+            name: "c".to_owned(),
+            type_code,
+            null_ok: 1,
+            flags,
+            column_length: 0,
+            decimals: 0,
+            charset: 63,
+        };
+        // The byte before it holds no NULL.
+        let payload = [&[0][..], bytes].concat();
+        let values = parse_binary_values(&[field], &payload).expect("a value");
+        assert_eq!(values[0].repr(), value, "{type_code}");
+    }
 }

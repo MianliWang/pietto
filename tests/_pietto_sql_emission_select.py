@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 
 from _pietto_sql_emission import _need, encoded
@@ -14,6 +15,56 @@ from _pietto_sql_emission_document import (
     _records,
 )
 from _pietto_sql_emission_state import _State
+
+
+def column_place(label):
+    """The place of a column among those of its relation."""
+    match = re.fullmatch(r"c(0|[1-9][0-9]*)", label)
+    _need(match is not None, "stage column label")
+    assert match is not None
+    return int(match[1])
+
+
+def projection_widths(document, tokens):
+    """The number of columns of each projection, by the position of its first export.
+
+    A column that nothing reads is left out. The place of a column stands in its label, and that
+    of the next projection says how many there are.
+    """
+    count = sum(
+        r["denominator"] == "original"
+        and r["subject"]["kind"] == "export"
+        and r["kind"] in {"export_representation", "collection"}
+        for r in document["requirements"]
+    )
+    tokens = list(tokens)
+    firsts, depth, collects, seen, array = {count}, 0, 0, 0, False
+    final = not tokens or tokens[0][0] != "with"
+    for role, text, subject in tokens:
+        depth += (role == "inline_open") - (role == "inline_close")
+        collects += (role == "collect_lateral_open") - (role == "collect_lateral_close")
+        final |= role == "with_body"
+        if role.endswith("column"):
+            array = role == "collect_carrier_column" and not re.fullmatch(
+                r"n|c[0-9]+", text
+            )
+        # The arrays of a collected column stand after its count and have no place of their own.
+        if role != "label" or array or collects and not re.match(r"c[0-9]", text):
+            continue
+        # The ports of a JOIN are no exports, and in a stage of first tests have other labels.
+        if subject["kind"] == "join_port":
+            continue
+        if final and not depth and not collects:
+            # Each operand of a set has the labels of the first again.
+            place, seen = seen, seen + 1
+            if place:
+                continue
+        else:
+            place = column_place(text)
+        if subject["kind"] == "export":
+            firsts.add(subject["position"] - place)
+    ordered = sorted(firsts)
+    return {a: b - a for a, b in zip(ordered, ordered[1:])}
 
 
 def _decode_named_sql(document, fields, limits):
@@ -84,6 +135,9 @@ def _decode_named_sql(document, fields, limits):
     def peek():
         return tokens[cursor][1] if cursor < len(tokens) else None
 
+    widths = projection_widths(
+        document, ((role, text, subject) for _, role, text, subject in tokens)
+    )
     ctes = {}
     bodies = []
     field_uses = []
@@ -97,12 +151,23 @@ def _decode_named_sql(document, fields, limits):
         nonlocal projection_base, input_base, physical_count
         take("syntax", "select", "SELECT ", owner)
         selected = []
+        width = widths.get(projection_base, 0)
+        last = -1
         while True:
-            i = len(selected)
+            # A column that nothing reads is left out, and its place stays free.
+            i = (
+                last + 1
+                if final
+                else column_place(
+                    next(t[2] for t in tokens[cursor:] if t[1] == "label")
+                )
+            )
+            _need(last < i < width, "projection place")
             projection = reference("projection", projection_base + i)
             export = reference("export", projection_base + i)
-            if i:
+            if last >= 0:
                 take("syntax", "separator", ", ", projection)
+            last = i
             alias, input_ref = take("identifier", "column_scope")
             _need(input_ref["kind"] == "input_port")
             take("syntax", "qualifier", ".", projection)
@@ -110,7 +175,7 @@ def _decode_named_sql(document, fields, limits):
             take("syntax", "alias", " AS ", projection)
             label, _ = take("identifier", "label", None if final else f"c{i}", export)
             selected.append(
-                (alias, input_ref, name, terminal, label, projection, export)
+                (i, alias, input_ref, name, terminal, label, projection, export)
             )
             if peek() != "separator":
                 break
@@ -131,18 +196,21 @@ def _decode_named_sql(document, fields, limits):
             )
             producer_columns = [
                 {
+                    "place": i,
                     "name": f["column"],
                     "terminal": reference("source_port", f["ordinal"]),
                     "field": f,
                 }
-                for f in description["fields"]
+                for i, f in enumerate(description["fields"])
             ]
+            producer_width = len(producer_columns)
             physical_count += 1
         else:
             producer_name, _ = take("identifier", "cte_reference", subject=producer_ref)
             _need(producer_name in ctes, "forward or captured CTE reference")
             _need(ctes[producer_name]["definition"] == producer_ref)
             producer_columns = ctes[producer_name]["columns"]
+            producer_width = ctes[producer_name]["width"]
         use = reference("input_use", len(bodies))
         take("syntax", "alias", " AS ", use)
         alias, _ = take("identifier", "relation_scope", f"s{len(bodies)}", use)
@@ -174,11 +242,12 @@ def _decode_named_sql(document, fields, limits):
             module = exported["path"]
         _need(module == producer_cause["path"], "missing import provenance trail")
         names = {
-            column["name"]: (i, column) for i, column in enumerate(producer_columns)
+            column["name"]: (column["place"], column) for column in producer_columns
         }
         _need(len(names) == len(producer_columns))
         output = []
-        for i, (
+        for (
+            i,
             qualifier,
             input_ref,
             name,
@@ -186,7 +255,7 @@ def _decode_named_sql(document, fields, limits):
             label,
             projection,
             export,
-        ) in enumerate(selected):
+        ) in selected:
             _need(qualifier == alias and name in names)
             index, producer_column = names[name]
             _need(input_ref == reference("input_port", input_base + index))
@@ -219,20 +288,20 @@ def _decode_named_sql(document, fields, limits):
             field_uses.append((field["ordinal"], projection["position"], len(bodies)))
             output.append(
                 {
+                    "place": i,
                     "name": label,
                     "terminal": reference("result_port", projection_base + i),
                     "field": field,
                 }
             )
-        _need(not final or len(output) == len(fields))
-        n = len(output)
+        _need(not final or len(output) == len(fields) == width)
         originals.update(
             {
-                "export_representation": n,
-                "expression": n,
-                "stage_value": len(producer_columns),
+                "export_representation": width,
+                "expression": width,
+                "stage_value": producer_width,
                 "scope": 1,
-                "result": 2 * n,
+                "result": 2 * width,
             }
         )
         bodies.append(
@@ -241,10 +310,11 @@ def _decode_named_sql(document, fields, limits):
                 "producer_columns": producer_columns,
                 "use": use,
                 "columns": output,
+                "width": width,
             }
         )
-        projection_base += n
-        input_base += len(producer_columns)
+        projection_base += width
+        input_base += producer_width
         return output
 
     take("syntax", "with", "WITH ", reference("selected_plan", 0))
@@ -261,28 +331,25 @@ def _decode_named_sql(document, fields, limits):
         if index:
             take("syntax", "cte_separator", ", ", definition)
         name, _ = take("identifier", "cte_name", f"p{index}", definition)
-        take("syntax", "cte_columns_open", " (", definition)
-        header = []
-        while True:
-            position = len(header)
-            terminal = reference("result_port", projection_base + position)
-            if position:
-                take("syntax", "terminal_separator", ", ", terminal)
-            take("identifier", "terminal_column", f"c{position}", terminal)
-            _need(
-                cause(terminal) == cause(definition),
-                "CTE header outside defining source",
-            )
-            header.append(terminal)
-            if peek() != "terminal_separator":
-                break
-        take("syntax", "cte_body_open", ") AS (", definition)
+        take("syntax", "cte_body_open", " AS (", definition)
+        first = projection_base
         output = select(definition)
-        _need(header == [c["terminal"] for c in output])
+        _need(
+            [c["terminal"] for c in output]
+            == [reference("result_port", first + c["place"]) for c in output]
+            # A column that nothing reads stands in no range, and so has no origins.
+            and all(
+                cause(terminal) == cause(definition)
+                for terminal in (c["terminal"] for c in output)
+                if (terminal["kind"], terminal["position"]) in provenance
+            ),
+            "CTE columns outside defining source",
+        )
         take("syntax", "cte_body_close", ")", definition)
         ctes[name] = {
             "definition": definition,
             "columns": output,
+            "width": bodies[-1]["width"],
             "producer": bodies[-1]["producer"],
         }
         if peek() != "cte_separator":
@@ -339,15 +406,50 @@ def _decode_named_sql(document, fields, limits):
 
 
 class _Select(_State):
+    left_columns = 0
+
+    def skip_expressions(self, position):
+        """Go on to this expression. A literal that nothing reads has more than its column's one."""
+        _need(
+            position == self.expression_count
+            or self.left_columns > 0
+            and position > self.expression_count,
+            "a skipped expression",
+        )
+        self.expression_count = position
+
     def select(self, owner, final=False):
         self.take("syntax", "select", "SELECT ", owner)
         selected = []
+        width = self.widths.get(self.projection_count, 0)
+        if final:
+            # Every column of the result stands in the text, so the last expressions are its own.
+            rest = Counter(token["role"] for token, _ in self.lexical[self.cursor :])
+            first = (
+                sum(
+                    r["denominator"] == "original" and r["kind"] == "expression"
+                    for r in self.document["requirements"]
+                )
+                - rest["label"]
+                - rest["unary_open"]
+            )
+            self.skip_expressions(first)
+        last = -1
         while True:
-            i = len(selected)
+            # A column that nothing reads is left out, and its place stays free.
+            i = last + 1 if final else self.next_place()
+            _need(last < i < width, "projection place")
             projection = self.ref("projection", self.projection_count + i)
             export = self.ref("export", self.projection_count + i)
-            if i:
+            if last >= 0:
                 self.take("syntax", "separator", ", ", projection)
+            self.left_columns += i - last - 1
+            self.expression_count += i - last - 1
+            last = i
+            if self.peek() in {"unary_open", "anchor_open"}:
+                self.skip_expressions(
+                    self.lexical[self.cursor][0]["subject"]["position"]
+                )
             expression = self.ref("expression", self.expression_count)
             if self.peek() == "column_scope":
                 scope, alias = self.take("identifier", "column_scope")
@@ -365,9 +467,11 @@ class _Select(_State):
                 self.cause(export) == self.cause(projection)
                 and self.within(self.cause(projection), self.cause(owner))
             )
-            selected.append((value, label, projection, export, expression))
+            selected.append((i, value, label, projection, export, expression))
             if self.peek() != "separator":
                 break
+        self.left_columns += width - last - 1
+        self.expression_count += width - last - 1
         token, _ = self.take("syntax", "from", " FROM ")
         producer_ref = token["subject"]
         producer_name = None
@@ -392,14 +496,16 @@ class _Select(_State):
             )
             incoming = [
                 {
+                    "place": i,
                     "name": f["column"],
                     "terminal": self.ref("source_port", f["ordinal"]),
                     "canonical": self.ref("source_port", f["ordinal"]),
                     "field": f,
                     "literal": None,
                 }
-                for f in self.description["fields"]
+                for i, f in enumerate(self.description["fields"])
             ]
+            incoming_width = len(incoming)
             for f in self.description["fields"]:
                 self.source_type(f)
         else:
@@ -411,6 +517,7 @@ class _Select(_State):
                 and self.ctes[producer_name]["definition"] == producer_ref
             )
             incoming = self.ctes[producer_name]["columns"]
+            incoming_width = self.ctes[producer_name]["width"]
         use = self.ref("input_use", len(self.bodies))
         self.take("syntax", "alias", " AS ", use)
         _, alias = self.take(
@@ -436,10 +543,10 @@ class _Select(_State):
             )
             module = exported["path"]
         _need(module == self.cause(producer_ref)["path"])
-        names = {c["name"]: (i, c) for i, c in enumerate(incoming)}
+        names = {c["name"]: (c["place"], c) for c in incoming}
         _need(len(names) == len(incoming))
         output = []
-        for i, (item, label, projection, export, expression) in enumerate(selected):
+        for i, item, label, projection, export, expression in selected:
             terminal = self.ref("result_port", self.projection_count + i)
             link, input_ref = None, None
             if "reference" in item:
@@ -465,6 +572,7 @@ class _Select(_State):
                 }
                 value["origin"].update(export=export, terminal=terminal)
             entry = {
+                "place": i,
                 "name": label,
                 "terminal": terminal,
                 "canonical": export,
@@ -489,7 +597,7 @@ class _Select(_State):
                     logical = {
                         "kind": "builtin",
                         "name": value["tag"],
-                        "parameters": None,
+                        "parameters": value.get("digits"),
                     }
                     representation = self.value_representation(value)
                 else:
@@ -527,8 +635,9 @@ class _Select(_State):
                 "use": use,
                 "incoming": incoming,
                 "columns": output,
+                "width": width,
             }
         )
-        self.projection_count += len(output)
-        self.input_count += len(incoming)
+        self.projection_count += width
+        self.input_count += incoming_width
         return output

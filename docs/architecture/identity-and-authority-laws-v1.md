@@ -184,11 +184,11 @@ and a later cancellation or publisher change never withdraws a publication.
 ## Bounded-runtime and collection identity
 
 Phase68 [S17](https://github.com/MianliWang/pietto/blob/8e7c43f1852b2c26318b3217268a1f7416f44965/docs/phases/phase-68/slice-17.md) adds three identity classes to the
-explicit v7 workspace only: a runtime incarnation (`run`, with a monotone epoch),
+explicit workspace, from format v7 on: a runtime incarnation (`run`, with a monotone epoch),
 an admission (`adm`) and a collection decision (`gcd`). None is authority by
 itself: a runtime incarnation proves only that its process held the workspace's
 runtime lock when it claimed the epoch; an admission is the process-local
-allowance a v7 capture needs to claim files, settled exactly once by its own
+allowance that a capture there needs to claim files, settled exactly once by its own
 epoch or reconciled by a later one; a collection decision authorizes deleting
 only the exact objects it pinned, after the roots were recomputed under the
 generation's exclusive lease. A chunk claim names one future file before it can

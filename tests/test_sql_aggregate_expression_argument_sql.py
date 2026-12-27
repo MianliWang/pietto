@@ -35,23 +35,34 @@ BASE_SHAPE = (
     [
         (
             "total = sum(amount + tax)",
-            'CAST(SUM(CAST((CAST("amount" AS bigint) + "tax") AS pg_catalog.int8)) AS pg_catalog.int8)',
-            "SUM((`amount` + `tax`))",
+            'COALESCE(CAST(SUM(CAST((CAST("amount" AS bigint) + "tax") AS pg_catalog.int8)) AS pg_catalog.int8), 0)',
+            "COALESCE(SUM((`amount` + `tax`)), 0)",
         ),
         (
             "weighted = avg(score * weight)",
             'SUM(("score" * "weight") + 0.0) / COUNT(("score" * "weight"))',
             f"CASE WHEN ABS(SUM({WEIGHTED})) < 1e300 THEN SUM({WEIGHTED}) + 0e0 ELSE SUM({WEIGHTED} * 0.5e0) * 2e0 END / COUNT({WEIGHTED})",
         ),
+        # `count` takes what `sum` does.
+        (
+            "floats = count(-Float(amount))",
+            'COUNT((-(CAST("amount" AS double precision))))',
+            "COUNT((-(CAST(`amount` AS DOUBLE))))",
+        ),
+        (
+            'halves = count(price * Decimal("0.5", 2, 1))',
+            'COUNT(("price" * 0.5))',
+            "COUNT((`price` * 0.5))",
+        ),
         (
             "decimal_total = sum(price + price)",
-            'SUM(("price" + "price"))',
-            "SUM((`price` + `price`))",
+            'COALESCE(SUM(("price" + "price")), 0)',
+            "COALESCE(SUM((`price` + `price`)), 0)",
         ),
         (
             "mixed_decimal_total = sum(price + amount)",
-            'SUM(("price" + "amount"))',
-            "SUM((`price` + `amount`))",
+            'COALESCE(SUM(("price" + "amount")), 0)',
+            "COALESCE(SUM((`price` + `amount`)), 0)",
         ),
         (
             "decimal_average = avg(price - price)",
@@ -65,8 +76,8 @@ BASE_SHAPE = (
         ),
         (
             "decimal_product_total = sum(price * price)",
-            'SUM(("price" * "price"))',
-            "SUM((`price` * `price`))",
+            'COALESCE(SUM(("price" * "price")), 0)',
+            "COALESCE(SUM((`price` * `price`)), 0)",
         ),
         (
             "decimal_product_average = avg(price * price + amount)",
@@ -76,17 +87,17 @@ BASE_SHAPE = (
         (
             "normalized = count_distinct(lower(status))",
             'COUNT(DISTINCT lower("status"))',
-            f"COUNT(DISTINCT {mysql_lower('`status`')})",
+            f"COUNT(DISTINCT {mysql_lower('`status`')} COLLATE utf8mb4_0900_bin)",
         ),
         (
             "trimmed = count_distinct(trim(status))",
             'COUNT(DISTINCT trim("status"))',
-            "COUNT(DISTINCT TRIM(`status`))",
+            "COUNT(DISTINCT TRIM(`status`) COLLATE utf8mb4_0900_bin)",
         ),
         (
             "normalized_trimmed = count_distinct(lower(trim(status)))",
             'COUNT(DISTINCT lower(trim("status")))',
-            f"COUNT(DISTINCT {mysql_lower('TRIM(`status`)')})",
+            f"COUNT(DISTINCT {mysql_lower('TRIM(`status`)')} COLLATE utf8mb4_0900_bin)",
         ),
     ],
 )
@@ -113,9 +124,9 @@ def test_direct_renderers_render_supported_expression_argument_aggregates(
             "postgres.table",
             "postgres",
             "SELECT\n"
-            '    CAST(SUM(CAST((CAST("amount" AS bigint) + "tax") AS pg_catalog.int8)) AS pg_catalog.int8) AS "total",\n'
+            '    COALESCE(CAST(SUM(CAST((CAST("amount" AS bigint) + "tax") AS pg_catalog.int8)) AS pg_catalog.int8), 0) AS "total",\n'
             '    SUM(("score" * "weight") + 0.0) / COUNT(("score" * "weight")) AS "weighted",\n'
-            '    SUM(("price" + "price")) AS "decimal_total",\n'
+            '    COALESCE(SUM(("price" + "price")), 0) AS "decimal_total",\n'
             '    AVG(("price" - "price")) AS "decimal_average",\n'
             '    COUNT(DISTINCT lower("status")) AS "normalized"\n'
             'FROM "orders"',
@@ -124,11 +135,11 @@ def test_direct_renderers_render_supported_expression_argument_aggregates(
             "mysql.table",
             "mysql",
             "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
-            "    SUM((`amount` + `tax`)) AS `total`,\n"
+            "    COALESCE(SUM((`amount` + `tax`)), 0) AS `total`,\n"
             f"    CASE WHEN ABS(SUM({WEIGHTED})) < 1e300 THEN SUM({WEIGHTED}) + 0e0 ELSE SUM({WEIGHTED} * 0.5e0) * 2e0 END / COUNT({WEIGHTED}) AS `weighted`,\n"
-            "    SUM((`price` + `price`)) AS `decimal_total`,\n"
+            "    COALESCE(SUM((`price` + `price`)), 0) AS `decimal_total`,\n"
             "    AVG((`price` - `price`)) AS `decimal_average`,\n"
-            f"    COUNT(DISTINCT {mysql_lower('`status`')}) AS `normalized`\n"
+            f"    COUNT(DISTINCT {mysql_lower('`status`')} COLLATE utf8mb4_0900_bin) AS `normalized`\n"
             "FROM `orders`",
         ),
     ],
@@ -169,12 +180,12 @@ def test_backends_emit_no_group_aggregate_expression_argument_sql(
             "mysql.table",
             "mysql",
             "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
-            "    `region` AS `region`,\n"
+            "    ANY_VALUE(`region`) AS `region`,\n"
             "    SUM((`amount` + `tax`)) AS `total`,\n"
-            f"    COUNT(DISTINCT {mysql_lower('TRIM(`status`)')}) AS `normalized`\n"
+            f"    COUNT(DISTINCT {mysql_lower('TRIM(`status`)')} COLLATE utf8mb4_0900_bin) AS `normalized`\n"
             "FROM `orders`\n"
             "GROUP BY\n"
-            "    `region`",
+            "    `region` COLLATE utf8mb4_0900_bin",
         ),
     ],
 )
@@ -215,11 +226,11 @@ def test_backends_emit_grouped_aggregate_expression_argument_sql(
             "mysql.table",
             "mysql",
             "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
-            "    `region` AS `region`,\n"
+            "    ANY_VALUE(`region`) AS `region`,\n"
             "    SUM((`amount` + `tax`)) AS `total`\n"
             "FROM `orders`\n"
             "GROUP BY\n"
-            "    `region`\n"
+            "    `region` COLLATE utf8mb4_0900_bin\n"
             "HAVING\n"
             "    SUM((`amount` + `tax`)) > 1000",
             "`total` > 1000",
@@ -253,7 +264,7 @@ def test_grouped_satisfying_uses_underlying_aggregate_expression_not_alias(
             "postgres.table",
             "postgres",
             "SELECT\n"
-            '    CAST(SUM(CAST((CAST("orders"."amount" AS bigint) + "orders"."tax") AS pg_catalog.int8)) AS pg_catalog.int8) AS "total",\n'
+            '    COALESCE(CAST(SUM(CAST((CAST("orders"."amount" AS bigint) + "orders"."tax") AS pg_catalog.int8)) AS pg_catalog.int8), 0) AS "total",\n'
             '    COUNT(DISTINCT lower("orders"."status")) AS "normalized"\n'
             'FROM "physical_orders" AS "orders"',
         ),
@@ -261,8 +272,8 @@ def test_grouped_satisfying_uses_underlying_aggregate_expression_not_alias(
             "mysql.table",
             "mysql",
             "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
-            "    SUM((`orders`.`amount` + `orders`.`tax`)) AS `total`,\n"
-            f"    COUNT(DISTINCT {mysql_lower('`orders`.`status`')}) AS `normalized`\n"
+            "    COALESCE(SUM((`orders`.`amount` + `orders`.`tax`)), 0) AS `total`,\n"
+            f"    COUNT(DISTINCT {mysql_lower('`orders`.`status`')} COLLATE utf8mb4_0900_bin) AS `normalized`\n"
             "FROM `physical_orders` AS `orders`",
         ),
     ],
@@ -290,7 +301,7 @@ def test_backends_preserve_source_aliases_for_qualified_expression_leaves(
             "postgres",
             "postgres.table",
             "total = sum(amount + tax)",
-            'SELECT\n    CAST(SUM(CAST((CAST("amount" AS bigint) + "tax") AS pg_catalog.int8)) AS pg_catalog.int8) AS "total"\nFROM "orders"',
+            'SELECT\n    COALESCE(CAST(SUM(CAST((CAST("amount" AS bigint) + "tax") AS pg_catalog.int8)) AS pg_catalog.int8), 0) AS "total"\nFROM "orders"',
         ),
         (
             "postgres",
@@ -304,14 +315,14 @@ def test_backends_preserve_source_aliases_for_qualified_expression_leaves(
             "mysql",
             "mysql.table",
             "total = sum(amount + tax)",
-            "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    SUM((`amount` + `tax`)) AS `total`\nFROM `orders`",
+            "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    COALESCE(SUM((`amount` + `tax`)), 0) AS `total`\nFROM `orders`",
         ),
         (
             "mysql",
             "mysql.table",
             "normalized = count_distinct(lower(status))",
             "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
-            f"    COUNT(DISTINCT {mysql_lower('`status`')}) AS `normalized`\n"
+            f"    COUNT(DISTINCT {mysql_lower('`status`')} COLLATE utf8mb4_0900_bin) AS `normalized`\n"
             "FROM `orders`",
         ),
     ],
@@ -344,7 +355,7 @@ def test_cli_text_emits_supported_expression_argument_sql(
             "postgres",
             "postgres.table",
             "total = sum(amount + tax)",
-            'SELECT\n    CAST(SUM(CAST((CAST("amount" AS bigint) + "tax") AS pg_catalog.int8)) AS pg_catalog.int8) AS "total"\nFROM "orders"',
+            'SELECT\n    COALESCE(CAST(SUM(CAST((CAST("amount" AS bigint) + "tax") AS pg_catalog.int8)) AS pg_catalog.int8), 0) AS "total"\nFROM "orders"',
         ),
         (
             "postgres",
@@ -358,14 +369,14 @@ def test_cli_text_emits_supported_expression_argument_sql(
             "mysql",
             "mysql.table",
             "total = sum(amount + tax)",
-            "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    SUM((`amount` + `tax`)) AS `total`\nFROM `orders`",
+            "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    COALESCE(SUM((`amount` + `tax`)), 0) AS `total`\nFROM `orders`",
         ),
         (
             "mysql",
             "mysql.table",
             "normalized = count_distinct(lower(status))",
             "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
-            f"    COUNT(DISTINCT {mysql_lower('`status`')}) AS `normalized`\n"
+            f"    COUNT(DISTINCT {mysql_lower('`status`')} COLLATE utf8mb4_0900_bin) AS `normalized`\n"
             "FROM `orders`",
         ),
     ],
@@ -454,7 +465,7 @@ DECIMAL_PRODUCT_SOURCE = (
 def _checked_total(total: str, scale: int) -> str:
     """A MySQL total that may need more than 38 digits, which a CAST would clamp."""
     returning = f"RETURNING DECIMAL(38, {scale}) ERROR ON ERROR"
-    return f"JSON_VALUE(CAST({total} AS JSON), '$' {returning})"
+    return f"JSON_VALUE(CAST({total} AS JSON), _utf8mb4'$' {returning})"
 
 
 @pytest.mark.parametrize(
@@ -465,37 +476,45 @@ def _checked_total(total: str, scale: int) -> str:
             "postgres.table",
             "SELECT\n"
             '    "region" AS "region",\n'
-            '    CAST(SUM(("price" * "rate")) AS pg_catalog.numeric(38, 6)) AS "direct",\n'
-            '    AVG(("price" * "price")) AS "average",\n'
+            '    CAST(COALESCE(SUM(("price" * "rate")), 0) AS pg_catalog.numeric(38, 6)) AS "direct",\n'
+            '    CAST(round(div((SUM(("price" * "price")) * 10000000000000), '
+            'COUNT(("price" * "price"))) * 0.0000000000001, 12) '
+            'AS pg_catalog.numeric(32, 12)) AS "average",\n'
             '    CAST(SUM(("fee" * "cash")) AS pg_catalog.numeric(38, 4)) AS "aliased",\n'
-            '    AVG((("price" * "rate") + "qty")) AS "nested",\n'
-            '    CAST(SUM(("price" * "rate")) AS pg_catalog.numeric(38, 6)) AS "bound",\n'
-            '    AVG(("price" * "rate")) AS "chained"\n'
+            '    CAST(round(div((SUM((("price" * "rate") + "qty")) * 10000000000000), '
+            'COUNT((("price" * "rate") + "qty"))) * 0.0000000000001, 12)'
+            ' AS pg_catalog.numeric(32, 12)) AS "nested",\n'
+            '    CAST(COALESCE(SUM(("price" * "rate")), 0) AS pg_catalog.numeric(38, 6)) AS "bound",\n'
+            '    CAST(round(div((SUM(("price" * "rate")) * 10000000000000), '
+            'COUNT(("price" * "rate"))) * 0.0000000000001, 12)'
+            ' AS pg_catalog.numeric(28, 12)) AS "chained"\n'
             'FROM "lines"\n'
             "GROUP BY\n"
             '    "region"\n'
             "HAVING\n"
-            '    CAST(SUM(("price" * "rate")) AS pg_catalog.numeric(38, 6)) > 0',
+            '    CAST(COALESCE(SUM(("price" * "rate")), 0) AS pg_catalog.numeric(38, 6)) > 0',
         ),
         (
             "mysql",
             "mysql.table",
             "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
-            "    `region` AS `region`,\n"
-            f"    {_checked_total('SUM((`price` * `rate`))', 6)}"
-            " AS `direct`,\n"
-            "    AVG((`price` * `price`)) AS `average`,\n"
-            f"    {_checked_total('SUM((`fee` * `cash`))', 4)}"
-            " AS `aliased`,\n"
-            "    AVG(((`price` * `rate`) + `qty`)) AS `nested`,\n"
-            f"    {_checked_total('SUM((`price` * `rate`))', 6)}"
-            " AS `bound`,\n"
-            "    AVG((`price` * `rate`)) AS `chained`\n"
+            "    ANY_VALUE(`region`) AS `region`,\n"
+            f"    {_checked_total('COALESCE(SUM((`price` * `rate`)), 0)', 6)} AS `direct`,\n"
+            "    CAST(ROUND((SUM((`price` * `price`)) + 0.0000000000000) / "
+            "COUNT((`price` * `price`)), 12) AS DECIMAL(32, 12)) AS `average`,\n"
+            f"    {_checked_total('SUM((`fee` * `cash`))', 4)} AS `aliased`,\n"
+            "    CAST(ROUND((SUM(((`price` * `rate`) + `qty`)) + 0.0000000000000) / "
+            "COUNT(((`price` * `rate`) + `qty`)), 12)"
+            " AS DECIMAL(32, 12)) AS `nested`,\n"
+            f"    {_checked_total('COALESCE(SUM((`price` * `rate`)), 0)', 6)} AS `bound`,\n"
+            "    CAST(ROUND((SUM((`price` * `rate`)) + 0.0000000000000) / "
+            "COUNT((`price` * `rate`)), 12)"
+            " AS DECIMAL(28, 12)) AS `chained`\n"
             "FROM `lines`\n"
             "GROUP BY\n"
-            "    `region`\n"
+            "    `region` COLLATE utf8mb4_0900_bin\n"
             "HAVING\n"
-            f"    {_checked_total('SUM((`price` * `rate`))', 6)} > 0",
+            f"    {_checked_total('COALESCE(SUM((`price` * `rate`)), 0)', 6)} > 0",
         ),
     ],
 )
@@ -531,7 +550,10 @@ def test_cli_emits_decimal_product_sum_and_avg_arguments(
         ("value = min(amount % tax)", "PIE-S2315"),
         ("value = max(abs(score))", "PIE-S2315"),
         ("value = sum(avg(amount))", "PIE-S2311"),
-        ("value = sum(amount) if True else 1", "PIE-S2310"),
+        (
+            "value = sum(amount) if any(o.amount > 0 for o in orders) else 1",
+            "PIE-S2310",
+        ),
     ],
 )
 def test_unsupported_semantic_shapes_stop_before_sql_without_artifacts(
@@ -621,6 +643,7 @@ def test_string_agg_preserves_all_internal_order_keys_and_refuses_mysql(
             "    status: Text\n"
             "    period_end: Int\n"
             "    sequence: Int\n"
+            "    order_key = unique(period_end, sequence)\n"
             f'source orders: Order = {connector}("orders")\n'
             "table aggregate_stats:\n"
             "    from orders\n"
@@ -698,7 +721,7 @@ def test_mysql_source_preserves_proven_artifact_and_refuses_string_agg(
         + "table refused:\n"
         + "    from orders\n"
         + "    select:\n"
-        + '        summary = string_agg(status, ",", order by amount)\n'
+        + '        summary = string_agg(status, ",", order by status)\n'
     )
 
     run = cli_public.emit_sql(tmp_path, source, "mysql", "--format", "json")

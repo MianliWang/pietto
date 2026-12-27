@@ -99,6 +99,24 @@ fn normalizes_the_gaps_inside_a_line() {
         result.source.as_deref(),
         Some(format!("{rows}    select id\n    order by id, name desc\n").as_str())
     );
+    // `nulls last` is the default place of `None`, as `asc` is the default direction.
+    for (written, kept) in [
+        ("id asc nulls last, name desc  nulls last", "id, name desc"),
+        (
+            "id asc  nulls first,nulls nulls last",
+            "id nulls first, nulls",
+        ),
+    ] {
+        let result = format_source(
+            &format!("{rows}    select id\n    order by {written}\n"),
+            None,
+        )
+        .expect("not refused");
+        assert_eq!(
+            result.source.as_deref(),
+            Some(format!("{rows}    select id\n    order by {kept}\n").as_str())
+        );
+    }
     let warned = "query q:\n  from a\n  where 1 -- 2 > 0\n  select x = 1\n";
     let result = format_source(warned, None).expect("not refused");
     let formatted = result.source.expect("formatted");

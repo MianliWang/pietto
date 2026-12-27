@@ -150,6 +150,7 @@ fn fd(
     supports: Vec<ProjectIRSupport>,
 ) -> Arc<ProjectIROutputValueFD> {
     let value = ProjectIROutputValueFD {
+        relied: Default::default(),
         output: output.output.clone(),
         determinants: determinants.iter().map(|item| (*item).clone()).collect(),
         dependents: dependents.iter().map(|item| (*item).clone()).collect(),
@@ -378,6 +379,7 @@ fn test_comparison_witness_is_indexed_replayable_and_normative_ordered() {
     .concat();
     let dependency = |determinants: Vec<_>, dependents: Vec<_>| {
         let fact = ProjectGrainDependencyFact {
+            relied: Default::default(),
             determinants,
             dependents,
         };
@@ -532,6 +534,72 @@ fn test_output_fd_index_strict_closure_lax_boundary_and_witness_order() {
         Mask::bit(output.value_classes.len())
     );
     assert_eq!(shared.incidents, vec![vec![0, 2], vec![1, 2], vec![]]);
+    let constant_c = fd(&output, &[], &[&c], Strength::Strict, vec![opaque()]);
+    let index = _compile_output_fd_index(
+        &output.output,
+        &output.value_classes,
+        &[shared.strict_rules[3].fact.clone(), constant_c.clone()],
+    );
+    let closure =
+        strict_output_fd_closure(&index, &ProjectIROutputValueClassSet::new(&index, vec![]));
+    assert_eq!(closure.classes.mask, Mask::bit(2));
+    assert_eq!(closure.witness.len(), 1);
+    assert!(Arc::ptr_eq(&closure.witness[0].fact, &constant_c));
+}
+
+#[test]
+fn key_facts_follow_class_identity_and_chain_only_while_keys_survive() {
+    use pietto_project_core::_project::project_ir_relational_properties::{
+        _add_key_facts, CHAINED_KEYS,
+    };
+
+    let stage = roots("keytransfer_closure", SOURCE).stage();
+    let row = &outputs(&stage, "rows")[0];
+    let (a, b, c) = classes3(row);
+    let from_a = |to: &[&Class]| fd(row, &[&a], to, Strength::Strict, vec![opaque()]);
+    let remaining = |classes: &[Class], mut facts: Vec<_>| {
+        let inherited = facts.len();
+        _add_key_facts(&row.output, classes, &row.keys, &mut facts, true);
+        facts[inherited..]
+            .iter()
+            .flat_map(|fact| fact.dependents.iter().cloned())
+            .collect::<Vec<_>>()
+    };
+
+    let ordered = [b.clone(), c.clone(), a.clone()];
+    assert!(remaining(&ordered, vec![from_a(&[&b, &c])]).is_empty());
+    assert!(remaining(&ordered, vec![from_a(&[&c, &b])]).is_empty());
+    same!(remaining(&ordered, vec![from_a(&[&c, &c])]), [b.clone()]);
+    // A repeated class in the universe keeps its last position in the index.
+    let repeated = [b.clone(), c.clone(), b.clone(), a.clone()];
+    same!(
+        remaining(&repeated, vec![from_a(&[&b])]),
+        [b.clone(), c.clone()]
+    );
+
+    let classes = &row.value_classes;
+    let ab = from_a(&[&b]);
+    let bc = fd(row, &[&b], &[&c], Strength::Strict, vec![opaque()]);
+    let lax = fd(row, &[&a], &[&c], Strength::Lax, vec![opaque()]);
+    let constant = fd(row, &[], &[&c], Strength::Strict, vec![opaque()]);
+    same!(
+        remaining(classes, vec![ab.clone(), bc.clone(), lax, constant]),
+        [c.clone()]
+    );
+
+    // The reverse order needs another pass. A small key set retains its own fact.
+    let mut chain = vec![bc, ab];
+    let direct = _key_fds(&row.output, classes, &row.keys, chain.clone());
+    same!(direct[chain.len()].dependents, [b, c]);
+    let many = vec![row.keys[0].clone(); CHAINED_KEYS + 1];
+    same!(_key_fds(&row.output, classes, &many, chain.clone()), chain);
+
+    // An empty key needs the constant rule before it can follow either link.
+    let mut empty = row.keys[0].clone();
+    Arc::make_mut(&mut empty).determinants.clear();
+    chain.push(fd(row, &[], &[&a], Strength::Strict, vec![opaque()]));
+    let many = vec![empty; CHAINED_KEYS + 1];
+    same!(_key_fds(&row.output, classes, &many, chain.clone()), chain);
 }
 
 /// tests/test_semantic_key_transfer.py::test_output_fd_merge_keeps_first_position_and_support_order
@@ -557,6 +625,7 @@ fn test_output_fd_merge_keeps_first_position_and_support_order() {
         replace!(&*a_bc; strength = Strength::Lax, supports = vec![loose]).expect("an FD"),
     );
     let key = ProjectIROutputCandidateKey {
+        relied: Default::default(),
         output: output.output.clone(),
         determinants: vec![a.clone()],
         strength: Strength::Strict,
@@ -740,6 +809,7 @@ fn test_output_fd_masks_support_more_than_seventy_value_classes() {
     let factors: Vec<_> = grains.iter().map(|item| item.active[0].clone()).collect();
     let domain_factors: Vec<_> = grains.iter().map(|item| item.factors[0].clone()).collect();
     let dependency = ProjectGrainDependencyFact {
+        relied: Default::default(),
         determinants: vec![factors[0].clone()],
         dependents: vec![factors[71].clone()],
     };

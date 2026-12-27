@@ -6,12 +6,18 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 use pietto_diag::errors::{Diagnostic, Severity, SourceLocation};
-use pietto_ir::ir::model::{DefinitionIR, ScriptIR};
+use pietto_ir::ir::model::{DefinitionIR, FileRelationsIR, RelationIR, ScriptIR};
+use pietto_semantic::semantic::window_stages::is_window_stage;
 
+use crate::sql::branch_guards::for_reader;
+use crate::sql::early_tests::{Certain, for_statement, split_ors};
+use crate::sql::latest_rows::finds_few;
 use crate::sql::model::{SqlArtifact, SqlArtifactKind, SqlResult};
+use crate::sql::mysql_ctes::declared;
 use crate::sql::postgres::{OUTPUT_LIMIT_BYTES, definition_facts, over_output_limit};
+use crate::sql::relations::{Relations, measure_apart, refuse_time_types, time_relations};
 use crate::sql::render::{SqlErrorKind, statement};
-use crate::sql::sqlite_relations::render_sqlite_relation;
+use crate::sql::sqlite_relations::{File, fails, holds, render_sqlite_relation};
 use crate::sql::sqlite_render::sqlite_error;
 
 /// py: `sql/sqlite.py:27`
@@ -90,21 +96,43 @@ pub const QUALIFIED_SQLITE_BUILD: SQLiteBuild = SQLiteBuild {
 /// relation (SQLite single-file SQL reads none yet, D78.01). Every refusal is a
 /// `SqliteRenderError`, so the emission raises nothing.
 pub fn emit_sqlite_sql(script_ir: &ScriptIR, constant: Option<&str>) -> SqlResult {
-    emit_sqlite_sql_within(script_ir, constant, OUTPUT_LIMIT_BYTES)
+    emit_sqlite_file(script_ir, &FileRelationsIR::default(), constant)
 }
 
-/// `emit_sqlite_sql` with the output limit `limit` in place of [`OUTPUT_LIMIT_BYTES`].
-pub fn emit_sqlite_sql_within(
+/// Local bindings participate in dependency resolution but never own an artifact.
+pub fn emit_sqlite_file(
     script_ir: &ScriptIR,
+    blocks: &FileRelationsIR,
+    constant: Option<&str>,
+) -> SqlResult {
+    emit_sqlite_file_within(script_ir, blocks, constant, OUTPUT_LIMIT_BYTES)
+}
+
+/// `emit_sqlite_file` with the output limit `limit` in place of [`OUTPUT_LIMIT_BYTES`].
+pub fn emit_sqlite_file_within(
+    script_ir: &ScriptIR,
+    blocks: &FileRelationsIR,
     constant: Option<&str>,
     limit: usize,
 ) -> SqlResult {
     let mut sources = IndexMap::new();
+    let mut relations = IndexMap::new();
     for definition in &script_ir.definitions {
-        if let DefinitionIR::SourceIR(source) = definition {
-            sources.insert(source.symbol.clone(), source.clone());
+        match definition {
+            DefinitionIR::SourceIR(source) => {
+                sources.insert(source.symbol.clone(), source.clone());
+            }
+            DefinitionIR::RelationIR(relation) => {
+                relations.insert(relation.symbol.clone(), relation.clone());
+            }
+            _ => {}
         }
     }
+    split_ors(&mut relations, true, holds);
+    let certain = Certain::new(&relations, holds);
+    let unique = declared(script_ir, &[]).unique;
+    let asof = (relations.values().flat_map(|item| &item.joins)).any(|join| join.latest.is_some());
+    let timed = time_relations(&relations, &sources, &["Instant"]);
     let mut artifacts = Vec::new();
     let mut diagnostics = Vec::new();
     let mut emitted = 0_usize;
@@ -112,13 +140,45 @@ pub fn emit_sqlite_sql_within(
         let DefinitionIR::RelationIR(relation) = definition else {
             continue;
         };
+        if blocks.locals.contains(&relation.name) || is_window_stage(&relation.name) {
+            continue;
+        }
+        if let Some(refusal) = measure_apart("SQLite", relation, &relations, blocks) {
+            diagnostics.push(refusal);
+            continue;
+        }
         let sql = match constant {
             Some(constant) => Err(sqlite_error(format!(
                 "SQLite single-file SQL reads no top-level constant yet, and this file declares constant {constant}"
             ))),
-            None => statement(emitted, limit, || {
-                render_sqlite_relation(relation, &sources)
-            }),
+            None => {
+                let relation = relations.get(&relation.symbol).unwrap_or(relation);
+                let write = |relation: &Arc<RelationIR>, relations: &Relations, early| {
+                    let file = File {
+                        sources: &sources,
+                        relations,
+                        blocks,
+                        unique: &unique,
+                        early,
+                    };
+                    statement(emitted, limit, || render_sqlite_relation(relation, file))
+                };
+                let render = |relation: &Arc<RelationIR>, all: &Relations, early| {
+                    for_reader(relation, all, fails)
+                        .and_then(|guarded| write(relation, &guarded, early).ok())
+                        .map_or_else(|| write(relation, all, early), Ok)
+                };
+                // The tests that stand earlier can take a statement past one of SQLite's limits.
+                let moved = for_statement(relation, &certain, finds_few);
+                let first = moved.and_then(|(own, all)| render(&own, &all, true).ok());
+                let own = || {
+                    let own = asof && certain.statement(relation);
+                    own.then(|| render(relation, &relations, true).ok())?
+                };
+                (first.or_else(own))
+                    .map_or_else(|| render(relation, &relations, false), Ok)
+                    .and_then(|sql| refuse_time_types(relation, &relations, &timed).map(|()| sql))
+            }
         };
         match sql {
             Ok(sql) => {
@@ -169,5 +229,7 @@ pub fn _unsupported_definition_diagnostic(
             end_column: Some(span.end_column),
         }),
         suggestion: None,
+        fixes: Vec::new(),
+        related: Vec::new(),
     })
 }

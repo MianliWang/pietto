@@ -86,6 +86,7 @@ fn request(artifact: &Artifact, route: &str) -> ExecutionRequest {
         route: route.to_owned(),
         postgres_adbc_deployment: None,
         postgres_deployment: None,
+        proven: Default::default(),
     }
 }
 

@@ -1,6 +1,7 @@
 shape Row:
     id: Int
     name: Text | None
+    id_key = unique(id)
 source rows: Row = postgres.table("public.users")
 query parent:
     let named:

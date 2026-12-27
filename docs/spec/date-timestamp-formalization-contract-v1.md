@@ -133,9 +133,9 @@ known and accepted.
 
 `Bool UNKNOWN` is Pietto `EffectiveNullability.UNKNOWN`: the value type is
 known to be `Bool`, but compile-time nullability is not proven. It is not SQL
-three-valued logic `UNKNOWN`. A `def` body check proves a comparison or
-an inclusive chain of `NON_NULL` operands `Bool NON_NULL`, as the operator and
-comparison matrix states.
+three-valued logic `UNKNOWN`. A comparison and an inclusive chain now join the
+nullabilities of their operands, in every place: see the
+[propagation rules](nullability-propagation-contract-v1.md#propagation-rules).
 
 Slice 5 does not define a Date/Timestamp-specific comparison compatibility
 matrix, does not add temporal comparison rules, does not add casts, does not

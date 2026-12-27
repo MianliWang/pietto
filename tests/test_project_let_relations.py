@@ -229,31 +229,22 @@ def _chain(depth: int) -> str:
     return "query q:\n" + lets + "    from l0\n    select:\n        id\n"
 
 
-OUTPUT_ORDER = (
-    "Unknown field: out; this project relation cannot order by a SELECT output "
-    "yet (compute it in an earlier query, or in a `let` block where it reads a header "
-    "parameter, and order by it in a query that reads that one with `from`)"
-)
 # Every let read error in full: one diagnostic per problem and no cascade.
 READ_ERRORS = {
-    # A JOIN reads a let as a relation the project completes, which cannot
-    # order by a SELECT output yet; a let that another let reads first can.
-    "joined_output_order": (
-        "query q:\n    let m:\n        from rhs\n        select:\n"
-        "            out = id\n        order by:\n            out desc\n"
-        "    from lhs\n    cross join m\n    select:\n        a = lhs.id\n",
-        [("PIE-S2102", OUTPUT_ORDER, 12, 13)],
-    ),
-    # The JOIN keeps its own errors beside the let's.
-    "joined_output_order_on_error": (
+    # The JOIN keeps its own errors beside the let's, whose order by names its
+    # SELECT output.
+    "joined_error_after_output_order": (
         "query q:\n    let m:\n        from rhs\n        select:\n"
         "            out = id\n        order by:\n            out desc\n"
         "    from lhs\n    inner join m on lhs.id == m.nosuch\n"
         "    select:\n        a = lhs.id\n",
-        [
-            ("PIE-S2102", OUTPUT_ORDER, 12, 13),
-            ("PIE-S2335", "JOIN ON reference is unknown: m.nosuch", 14, 31),
-        ],
+        [("PIE-S2335", "JOIN ON reference is unknown: m.nosuch", 14, 31)],
+    ),
+    "joined_order_unknown": (
+        "query q:\n    let m:\n        from rhs\n        select:\n"
+        "            out = id\n        order by:\n            out + 1\n"
+        "    from lhs\n    cross join m\n    select:\n        a = lhs.id\n",
+        [("PIE-S2102", "Unknown field: out", 12, 13)],
     ),
     "joined_where_error_on_error": (
         "query q:\n    let m:\n        from rhs\n        where id + 'a' > 0\n"
@@ -352,14 +343,16 @@ def test_let_read_errors(tmp_path: Path, case: str) -> None:
     assert _check(tmp_path, body) == (1, expected)
 
 
-def test_a_let_that_another_let_reads_may_order_by_its_output(
-    tmp_path: Path,
-) -> None:
-    body = READ_ERRORS["joined_output_order"][0].replace(
-        "    from lhs\n    cross join m\n",
-        "    let n:\n        from m\n        select:\n            out\n"
-        "    from lhs\n    cross join n\n",
+@pytest.mark.parametrize("reader", ("join", "let"))
+def test_a_let_may_order_by_its_output(tmp_path: Path, reader: str) -> None:
+    body = (
+        "query q:\n    let m:\n        from rhs\n        select:\n"
+        "            out = id\n        order by:\n            out desc\n"
     )
+    if reader == "let":
+        body += "    let n:\n        from m\n        select:\n            out\n"
+    joined = "m" if reader == "join" else "n"
+    body += f"    from lhs\n    cross join {joined}\n    select:\n        a = lhs.id\n"
     assert _check(tmp_path, body) == (0, [])
 
 
@@ -447,7 +440,7 @@ def test_a_let_is_neither_exported_nor_imported(tmp_path: Path) -> None:
     first = json.loads(out.getvalue())["diagnostics"][0]
     assert (first["code"], first["message"]) == (
         "PIE-S2705",
-        'Unknown imported declaration: query a from "base.pietto"',
+        'Unknown imported declaration: query a from "base.pietto"; did you mean `q`?',
     )
 
 
@@ -546,22 +539,23 @@ def test_an_existence_read_is_a_scoped_relation_read(tmp_path: Path, case: str) 
 
 # Phase70 S10: a let starting with capture lines reads the current row of one
 # FROM or JOIN input of its declaration body, by qualified names only.
-KNOWN_COLUMNS = (
-    " Read a source there, or a relation over sources without an authored JOIN, set "
-    "operation, typed VALUES body or table function, whose columns are known before "
-    "completion; a JOIN that only filters such a relation's rows can become `any(...)` "
-    "in its WHERE."
-)
 ROUTE = (
     "; two-level route: group a first query by a unique key of each input the "
     "aggregate reads and by every other field that query selects, select an "
     "aggregate such as `count()` in it too, then aggregate in a second query that "
-    "reads `from` it"
+    "reads `from` it; to add a value once for "
+    "each joined row instead, select `lines = count()` in that first query and sum "
+    "the value times `lines`"
 )
 CAPTURE = (
     "query q:\n    let m:\n        capture lhs\n        from rhs\n"
     "        where rhs.key == lhs.key\n        select:\n            id\n"
     "    from lhs\n    where exists m\n    select:\n        a = lhs.id\n"
+)
+PAIRS = (
+    "table pairs:\n    from lhs\n    let r = rhs\n"
+    "    inner join r on lhs.id == r.id\n    select:\n"
+    "        id = lhs.id\n        key = r.key\n"
 )
 READ_ONLY_BY_EXISTS = (
     "Let m with capture lines can be read only once, by exists, scalar, in, "
@@ -569,6 +563,10 @@ READ_ONLY_BY_EXISTS = (
 )
 BODY_SHAPE = (
     "Let m with capture lines may use only FROM, WHERE and an ungrouped SELECT."
+)
+OWN_QUERY = (
+    " Write the rest, such as a JOIN, a GROUP BY or a window, as a query of its own, "
+    "and read that query here with `from`."
 )
 # The body rule's message when ORDER BY or LIMIT is all that breaks it (D71.01).
 ORDERED_BODY_SHAPE = (
@@ -701,7 +699,7 @@ CAPTURE_DIAGNOSTICS = {
     ),
     "where_aggregate": (
         CAPTURE.replace("where rhs.key == lhs.key", "where count() > lhs.id"),
-        [("PIE-S2370", BODY_SHAPE, 7, 5)],
+        [("PIE-S2370", BODY_SHAPE + OWN_QUERY, 7, 5)],
     ),
     # Capture refusals take one source order with the file's pre-admission
     # diagnostics (here the header of a set-operation body); the query header
@@ -756,21 +754,21 @@ CAPTURE_DIAGNOSTICS = {
                 "        where"
             ),
         ),
-        [("PIE-S2370", BODY_SHAPE, 7, 5)],
+        [("PIE-S2370", BODY_SHAPE + OWN_QUERY, 7, 5)],
     ),
     "row_let_body": (
         CAPTURE.replace(
             "        from rhs\n        where",
             ("        from rhs\n        let k = key\n        where"),
         ),
-        [("PIE-S2370", BODY_SHAPE, 7, 5)],
+        [("PIE-S2370", BODY_SHAPE + OWN_QUERY, 7, 5)],
     ),
     # A typed VALUES body is admitted (S06), but never as a correlated body.
     "values_body": (
         "query q:\n    let m:\n        capture lhs\n"
         "        values(id: Int):\n            1\n"
         "    from lhs\n    where exists m\n    select:\n        a = lhs.id\n",
-        [("PIE-S2370", BODY_SHAPE, 7, 5)],
+        [("PIE-S2370", BODY_SHAPE + OWN_QUERY, 7, 5)],
     ),
     # A let with capture lines reads the entry query's header like any other
     # let of it (Phase70 S11); the read renders inside the EXISTS subquery.
@@ -785,7 +783,7 @@ CAPTURE_DIAGNOSTICS = {
             "        select:\n            id\n    from lhs",
             "        select distinct:\n            id\n    from lhs",
         ),
-        [("PIE-S2370", BODY_SHAPE, 7, 5)],
+        [("PIE-S2370", BODY_SHAPE + OWN_QUERY, 7, 5)],
     ),
     # Only FROM and JOIN row fields are captured: never an outer row let value
     # or SELECT output.
@@ -806,7 +804,7 @@ CAPTURE_DIAGNOSTICS = {
             "        group by:\n            id\n        select:\n            id\n"
             "    from lhs",
         ),
-        [("PIE-S2370", BODY_SHAPE, 7, 5)],
+        [("PIE-S2370", BODY_SHAPE + OWN_QUERY, 7, 5)],
     ),
     "read_by_from": (
         CAPTURE.replace("    from lhs\n    where exists m\n", "    from m\n"),
@@ -881,10 +879,7 @@ CAPTURE_DIAGNOSTICS = {
             ("PIE-S2369", "Captured input lhs has no row field a2.", 10, 48),
         ],
     ),
-    # The columns of a set, an authored JOIN or a relation reading one are not
-    # known before completion: each field read of such a captured input is
-    # refused, whatever field it names; a capture whose fields are not read is
-    # accepted.
+    # The fields of a captured set are its columns.
     "set_let_input": (
         "query q:\n    let codes:\n        union all:\n            from lhs\n"
         "            from rhs\n"
@@ -892,20 +887,7 @@ CAPTURE_DIAGNOSTICS = {
         .replace("lhs", "codes")
         .replace("rhs.key == codes.key", "codes.nope == rhs.key and codes.id > 1"),
         [
-            (
-                "PIE-S2369",
-                "Captured field codes.nope is not yet available: the columns of "
-                "codes are not known before completion." + KNOWN_COLUMNS,
-                14,
-                15,
-            ),
-            (
-                "PIE-S2369",
-                "Captured field codes.id is not yet available: the columns of "
-                "codes are not known before completion." + KNOWN_COLUMNS,
-                14,
-                41,
-            ),
+            ("PIE-S2369", "Captured input codes has no row field nope.", 14, 15),
         ],
     ),
     "values_let_input": (
@@ -916,30 +898,15 @@ CAPTURE_DIAGNOSTICS = {
             "            1, 2\n"
         )
         + CAPTURE.removeprefix("query q:\n").replace("lhs", "codes"),
-        [
-            (
-                "PIE-S2369",
-                "Captured field codes.key is not yet available: the columns of "
-                "codes are not known before completion." + KNOWN_COLUMNS,
-                13,
-                26,
-            ),
-        ],
+        [],
     ),
     "erroneous_table_input": (
         "table e:\n    from lhs\n    select:\n        id\n        key = nosuch\n"
         + CAPTURE.replace("lhs", "e"),
         [
-            # The relation facts restate it; it is reported once, and `q`,
-            # which reads `e`, adds no fallback.
+            # The relation facts restate it; it is reported once, and neither the
+            # captured field nor `q`, which reads `e`, adds one.
             ("PIE-S2102", "Unknown field: nosuch", 10, 15),
-            (
-                "PIE-S2369",
-                "Captured field e.key is not yet available: the columns of e are "
-                "not known before completion. Read a source there, or a relation over sources without an authored JOIN, set operation, typed VALUES body or table function, whose columns are known before completion; a JOIN that only filters such a relation's rows can become `any(...)` in its WHERE.",
-                15,
-                26,
-            ),
         ],
     ),
     # A grouped declaration body reads the let in its WHERE, before grouping.
@@ -958,24 +925,41 @@ CAPTURE_DIAGNOSTICS = {
         .replace("rhs.key == codes.key", "rhs.key > 1"),
         [],
     ),
-    "join_table_input": (
-        (
-            "table pairs:\n"
-            "    from lhs\n"
-            "    let r = rhs\n"
-            "    inner join r on lhs.id == r.id\n"
-            "    select:\n"
-            "        id = lhs.id\n"
-            "        key = r.key\n"
-        )
+    # A relation over a JOIN passes on the fields that it selects from its inputs, by
+    # bare or qualified names, through any relations in between.
+    "join_table_input": (PAIRS + CAPTURE.replace("lhs", "pairs"), []),
+    "over_join_table_input": (
+        PAIRS + "table kept:\n    from pairs\n    left join rhs on pairs.id == rhs.id\n"
+        "    select id = rhs.id, pairs.key\n" + CAPTURE.replace("lhs", "kept"),
+        [],
+    ),
+    # So does a value that it computes; a name that it does not have is refused.
+    "join_table_computed": (
+        PAIRS.replace("key = r.key", "key = r.key + 1")
         + CAPTURE.replace("lhs", "pairs"),
+        [],
+    ),
+    "join_table_missing": (
+        PAIRS.replace("key = r.key", "k = r.key") + CAPTURE.replace("lhs", "pairs"),
+        [("PIE-S2369", "Captured input pairs has no row field key.", 17, 26)],
+    ),
+    # Relations that read each other have no row, and end the search.
+    "join_table_cycle": (
+        PAIRS.replace("lhs", "ring")
+        + "table ring:\n    from pairs\n    inner join rhs on pairs.id == rhs.id\n"
+        "    select id = pairs.id, key = pairs.key\n" + CAPTURE.replace("lhs", "ring"),
         [
             (
-                "PIE-S2369",
-                "Captured field pairs.key is not yet available: the columns of "
-                "pairs are not known before completion." + KNOWN_COLUMNS,
-                17,
-                26,
+                "PIE-S2302",
+                "Relation cycle detected: pairs -> ring -> pairs",
+                14,
+                5,
+            ),
+            (
+                "PIE-S2333",
+                "Project relation semantic completion is unavailable: m",
+                18,
+                5,
             ),
         ],
     ),
@@ -983,39 +967,15 @@ CAPTURE_DIAGNOSTICS = {
         "table codes:\n    union all:\n        from lhs\n        from rhs\n"
         "table keyed:\n    from codes\n    select:\n        id\n        key\n"
         + CAPTURE.replace("lhs", "keyed"),
-        [
-            (
-                "PIE-S2369",
-                "Captured field keyed.key is not yet available: the columns of "
-                "keyed are not known before completion. Read a source there, or a relation over sources without an authored JOIN, set operation, typed VALUES body or table function, whose columns are known before completion; a JOIN that only filters such a relation's rows can become `any(...)` in its WHERE.",
-                19,
-                26,
-            ),
-        ],
+        [],
     ),
     "lateral_join_table_input": (
-        (
-            "table pairs:\n"
-            "    from lhs\n"
-            "    let r = rhs\n"
-            "    inner join r on lhs.id == r.id\n"
-            "    select:\n"
-            "        id = lhs.id\n"
-            "        key = r.key\n"
-        )
+        PAIRS
         + CAPTURE.replace("lhs", "pairs").replace(
             "    where exists m\n",
             ("    let x = m\n    cross join x\n"),
         ),
-        [
-            (
-                "PIE-S2369",
-                "Captured field pairs.key is not yet available: the columns of "
-                "pairs are not known before completion." + KNOWN_COLUMNS,
-                17,
-                26,
-            ),
-        ],
+        [],
     ),
 }
 # The let's own FROM relation may have columns known only after completion (a
@@ -1071,22 +1031,7 @@ CAPTURE_DIAGNOSTICS |= {
         "query q:\n" + SERIES_LET + "    let m:\n        capture s\n        from rhs\n"
         "        where rhs.key == s.key and rhs.id > s.id\n        select:\n"
         "            id\n    from s\n    where exists m\n    select:\n        id\n",
-        [
-            (
-                "PIE-S2369",
-                "Captured field s.key is not yet available: the columns of s are "
-                "not known before completion." + KNOWN_COLUMNS,
-                15,
-                26,
-            ),
-            (
-                "PIE-S2369",
-                "Captured field s.id is not yet available: the columns of s are "
-                "not known before completion." + KNOWN_COLUMNS,
-                15,
-                45,
-            ),
-        ],
+        [],
     ),
     "series_join_binding": (
         CAPTURE.replace("capture lhs", "capture l")
@@ -1324,7 +1269,10 @@ CORRELATED_READS = {
     # program is valid on both targets.
     "ordered_read_by_in": (_ordered("lhs.id in m"), []),
     "ordered_read_by_scalar": (
-        _ordered("lhs.id == scalar m.id", "        limit 1\n"),
+        _ordered(
+            "lhs.id == scalar m.id",
+            "        order by:\n            id\n        limit 1\n",
+        ),
         [],
     ),
     # ORDER BY alone, by a field the let does not select.
@@ -1416,21 +1364,12 @@ CORRELATED_READS = {
             ("PIE-S2370", READ_ONLY_BY_EXISTS, 18, 25),
         ],
     ),
-    # A let over a relation whose columns are known only after completion has
-    # such columns too: `scalar` cannot read it yet, `in` and `not in` can.
+    # A let over a relation that only completion types is read like any other.
     "own_from_values_scalar": (
         OWN_FROM_INPUTS["values"]
         + OWN_FROM.replace("    where exists m\n", "")
         + "        v = scalar m.id\n",
-        [
-            (
-                "PIE-S2348",
-                "Scalar relation read m.id is not yet available: the columns of m "
-                "are not known before completion.",
-                21,
-                13,
-            )
-        ],
+        [],
     ),
     "own_from_set_not_in": (
         OWN_FROM_INPUTS["set"]
@@ -1702,7 +1641,20 @@ LATERAL_DIAGNOSTICS = {
     "top_k_cross": (_top_k("cross"), []),
     "top_k_inner": (_top_k("inner"), []),
     "top_k_left": (_top_k("left", on="        on x.id > lhs.id\n"), []),
-    "top_k_limit_only": (_top_k("cross", order=""), []),
+    "top_k_limit_only": (
+        _top_k("cross", order=""),
+        [
+            (
+                "PIE-S2389",
+                "No `order by` says which 2 rows `limit 2` keeps, so two runs may keep "
+                "other rows; add an `order by`: end it with the fields of a "
+                "`unique(...)` key of each source that it reads, which each table or query "
+                "between them must select, or name every selected column in it",
+                13,
+                9,
+            )
+        ],
+    ),
     "top_k_order_only": (_top_k("cross", limit=""), []),
     "top_k_limit_maximum": (_top_k("cross", limit=f"        limit {2**63 - 1}\n"), []),
     "top_k_limit_over_maximum": (
@@ -1724,14 +1676,14 @@ LATERAL_DIAGNOSTICS = {
         _top_k("cross", order="        order by:\n            count()\n"),
         [("PIE-S2370", LATERAL_BODY_SHAPE, 7, 5)],
     ),
-    # A key that is no field of the let's input, its own output or an unknown
-    # name, is reported at the key, as at any let a JOIN reads (READ_ERRORS).
+    # A key names a field of the let's input or its own output; an unknown name
+    # is reported at the key, as at any let a JOIN reads (READ_ERRORS).
     "top_k_output_order": (
         _top_k("cross", order="        order by:\n            out desc\n").replace(
             "            id\n        order by:",
             "            out = id\n        order by:",
         ),
-        [("PIE-S2102", OUTPUT_ORDER, 14, 13)],
+        [],
     ),
     "top_k_unknown_order": (
         _top_k("cross", order="        order by:\n            nope desc\n"),
@@ -1739,13 +1691,13 @@ LATERAL_DIAGNOSTICS = {
     ),
     "top_k_right": (_top_k("right"), [("PIE-S2372", JOIN_KIND, 18, 5)]),
     # LIMIT 1 over an ORDER BY whose key may tie (`id` is no declared key) is
-    # accepted without a warning; the database picks one of the tied rows. It
+    # accepted: the rows that tie agree on `id`, all that the JOIN reads. It
     # is no proof of at most one row either: an aggregate of the left rows
     # over that JOIN stays the declaration's fan-out PIE-S2333.
     "top_1_left": (_top_k("left", limit="        limit 1\n"), []),
     **{
-        f"top_1_aggregate{suffix}": (
-            _top_k("left", on=on, limit="        limit 1\n").replace(
+        f"top_{limit}_aggregate{suffix}": (
+            _top_k("left", on=on, limit=f"        limit {limit}\n").replace(
                 "    select:\n        a = lhs.id\n",
                 "    group by lhs.key\n    select:\n        k = lhs.key\n"
                 "        ids = sum(lhs.id)\n",
@@ -1753,15 +1705,17 @@ LATERAL_DIAGNOSTICS = {
             [
                 (
                     "PIE-S2333",
-                    "Project relation semantic completion is unavailable: q (an "
-                    "aggregate may read rows repeated by JOIN x" + ROUTE + ")",
-                    6,
-                    1,
+                    "An aggregate may read rows repeated by JOIN x" + ROUTE,
+                    22,
+                    15,
                 )
-            ],
+            ]
+            if limit > 1
+            else [],
         )
-        # Over `on True` and over an `on` equality: the let keeps at most one
-        # row for each lhs row, which is no key of its rows.
+        # Over `on True` and over an `on` equality: one row of the let for each
+        # lhs row repeats none, two may.
+        for limit in (1, 2)
         for suffix, on in (
             ("", "        on True\n"),
             ("_matched", "        on x.id == lhs.id\n"),
@@ -1780,10 +1734,9 @@ LATERAL_DIAGNOSTICS = {
         [
             (
                 "PIE-S2333",
-                "Project relation semantic completion is unavailable: q (an "
-                "aggregate may read rows repeated by JOIN x" + ROUTE + ")",
-                6,
-                1,
+                "An aggregate may read rows repeated by JOIN x" + ROUTE,
+                19,
+                15,
             )
         ],
     ),
@@ -1803,7 +1756,10 @@ LATERAL_DIAGNOSTICS = {
                 "PIE-P1000",
                 "Unknown clause 'offset'; a relation body lists from, joins, let, "
                 "where, group by, select, having, qualify, order by and limit in "
-                "that order.",
+                "that order. Pietto has no OFFSET: start after the last row of the page "
+                "before, as `where key > last` with `order by key` and `limit`, or number "
+                "the rows in one query, `n = row_number() window(order by key)`, and test "
+                "`n` in another that reads it.",
                 16,
                 9,
             ),
@@ -1899,13 +1855,6 @@ def test_refused_reads_of_values_lets_report_one_ordered_list(tmp_path: Path) ->
             ("PIE-S2349", f"EXISTS {POSITION}ungrouped query, not in JOIN ON.", 28, 40),
             ("PIE-S2350", f"IN {POSITION}ungrouped query, not in QUALIFY.", 34, 9),
             (
-                "PIE-S2348",
-                "Scalar relation read over.rid is not yet available: the columns "
-                "of over are not known before completion.",
-                29,
-                21,
-            ),
-            (
                 "PIE-S2356",
                 "A query with parameters cannot be the input of another relation.",
                 29,
@@ -1941,7 +1890,8 @@ def test_refused_reads_of_values_lets_report_one_ordered_list(tmp_path: Path) ->
             [
                 (
                     "PIE-S2705",
-                    'Unknown imported declaration: source rhz from "base.pietto"',
+                    'Unknown imported declaration: source rhz from "base.pietto"; '
+                    "did you mean `rhs`?",
                     "main.pietto",
                     4,
                     12,

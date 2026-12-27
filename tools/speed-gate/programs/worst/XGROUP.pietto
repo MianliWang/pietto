@@ -1,0 +1,12 @@
+from "binding.pietto" import source customer, source orders
+
+query customer_total:
+    from orders
+    group by o_custkey
+    select o_custkey, total = sum(o_totalprice), n = count()
+
+query xgroup:
+    from customer_total
+    inner join customer on customer.c_custkey == customer_total.o_custkey
+    where customer_total.o_custkey == 17 and customer.c_mktsegment in ("BUILDING", "MACHINERY", "FURNITURE", "HOUSEHOLD", "AUTOMOBILE")
+    select customer.c_custkey, customer_total.total, customer_total.n

@@ -10,7 +10,7 @@ SHAPE = """shape Event:
     note: Text
     paid: Bool
     amount: Float
-
+    id_key = unique(id)
 source events: Event = {dialect}.table("events")
 
 """

@@ -1,6 +1,7 @@
 shape Row:
     id: Int
     key: Int | None
+    id_key = unique(id)
 source lhs: Row = postgres.table("lhs")
 source rhs: Row = postgres.table("rhs")
 query result:

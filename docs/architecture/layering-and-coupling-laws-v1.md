@@ -193,7 +193,7 @@ workspace; it adds no daemon, scheduler service, second store or cross-database
 transaction. Each worker owns its workspace handle, publisher and native owner;
 the coordinator mutex is a leaf held only for bookkeeping, and the lock order is
 job publisher, generation lease, SQLite writer. Capture, readers, publication
-and the collector meet only through v7 claims, per-generation leases and
+and the collector meet only through the claims of format v7 and later, per-generation leases and
 tombstones in the original owners, so a direct caller of an original API joins
 the same admission and exclusion protocol as the runtime. Sinks keep their own
 store and retention and are never collected by the workspace.

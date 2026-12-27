@@ -77,7 +77,7 @@ pietto check examples/sources/users.pietto
 SELECT
     "customers"."id" AS "customer_id",
     COUNT("orders"."id") AS "order_count",
-    CAST(SUM(CAST("orders"."amount" AS pg_catalog.int8)) AS pg_catalog.int8) AS "total_amount"
+    COALESCE(CAST(SUM(CAST("orders"."amount" AS pg_catalog.int8)) AS pg_catalog.int8), 0) AS "total_amount"
 FROM "shop"."customers" AS "customers"
 LEFT JOIN "shop"."orders" AS "orders" ON "orders"."customer_id" = "customers"."id"
 GROUP BY
@@ -92,7 +92,7 @@ of the condition determines who appears in the report.
 
 | Business question | Edit | Customer with no positive order |
 | --- | --- | --- |
-| Show every customer | Add `and orders.amount > 0` to the join condition | Count 0 and total NULL |
+| Show every customer | Add `and orders.amount > 0` to the join condition | Count 0 and total 0 |
 | List customers with positive orders | Use `inner join` and add `where orders.amount > 0` | Omitted |
 | Why did a customer disappear? | Keep `left join` and add the same `where` | Omitted, with warning `PIE-S2383` |
 
@@ -130,6 +130,21 @@ not run the query or record results from earlier tests.
 ```bash
 pietto capabilities --project examples/projects/postgres --module main.pietto \
     --kind query --name order_totals --dialect postgres --emission-contract contract.json
+```
+
+## Orders and their lines
+
+[Count each order once](../docs/models.md) while summing the quantities of
+all its lines. The project includes a [model](models/models.pietto), five
+[queries](models/main.pietto) and a [JSON request](models/request.json).
+Start with the totals by nation on PostgreSQL, then use the
+[other bindings](../docs/models.md#run-the-five-reports) to run the same
+reports on MySQL, DuckDB and SQLite.
+
+```bash
+pietto describe --project examples/models --model orders
+pietto emit-sql --project examples/models --module main.pietto \
+    --kind query --name m03 --dialect postgres --emission-contract contract.json
 ```
 
 ## MySQL

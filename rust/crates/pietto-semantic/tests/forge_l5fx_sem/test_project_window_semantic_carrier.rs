@@ -50,6 +50,7 @@ fn window_expression(
         callee: NameOrDotted::NameExpr(callee),
         arguments,
         aggregate_order_by: vec![],
+        by: None,
     });
     let partition = Expr::NameExpr(forge::name(ast, span.clone(), "account_id"));
     let frame = forge::omitted_frame(ast);

@@ -73,7 +73,8 @@ pietto capabilities --project demo --module main.pietto --kind query \
 
 The project checks, but MySQL emission needs a direct equality here.
 Changing `<` to `==` allows emission for these keys.
-The command exits 1. All fields in the report below are required. The
+The command exits 1. All fields in the report below are required; one more,
+`sql_emission.grouping_sets`, is described after it. The
 object is indented here for readability.
 
 ```json
@@ -122,8 +123,11 @@ cases give `INPUT_REJECTED`.
 `sql_emission.limitation` is `null` for `VERIFIED`. It is `unsupported` if any
 blocker pairs `PIE-B1003` with `full_join_not_admitted`.
 Every other refusal gives `unknown`, including the same code with
-`target_release_mismatch`. This distinction keeps a lack of evidence,
-such as a missing source mapping, separate from an explicit target exclusion.
+`target_release_mismatch` or `measure_plan_not_admitted`. On MySQL the
+latter can mean that several parts of a measure plan would need a second
+read of an [input that permits only one](../language.md#mysql-relations-that-a-statement-reads-twice).
+A missing source mapping also gives `unknown`. For a VERIFIED query,
+read the [measure plan](project-cli-json-v2.md#measures) in `emit-sql` output.
 
 Each array preserves order and repeated occurrences, including when several
 blockers contribute to one verdict. Empty arrays are present.
@@ -132,6 +136,8 @@ blockers contribute to one verdict. Empty arrays are present.
   `subject.detail` as `detail`, `location` and `related` as `related_locations`.
   Locations keep their original paths and spans. An absent location remains
   `null`.
+- `sql_emission.grouping_sets` stands only with `VERIFIED` and only for a query with subtotals. It is the
+  member [`grouping_sets`](project-cli-json-v2.md#grouping-sets) of the document.
 - `diagnostics` retains each emission diagnostic's `code`, `severity` and
   `location`. For example, a WHERE test that drops unmatched LEFT JOIN rows
   can give [PIE-S2383](diagnostics.md#semantic-diagnostics) alongside

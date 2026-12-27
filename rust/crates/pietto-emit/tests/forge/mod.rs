@@ -41,6 +41,8 @@ use pyvalue::PyStr;
 use pyvalue::json::{Key, Value};
 use pyvalue::json_read::{Hooks, loads};
 
+pub mod recorded_orders;
+
 /// `_pietto_sql_emission.CONFIG`.
 const CONFIG: &str = "schema_version = 2\n[sources]\ninclude = [\"*.pietto\"]\n";
 
@@ -75,7 +77,8 @@ pub fn text(value: &Value) -> String {
     text.as_str().expect("UTF-8").to_owned()
 }
 
-/// Every record of `tests/fixtures/<fixture>.jsonl`, in file order.
+/// Every record of `tests/fixtures/<fixture>.jsonl`, in file order, with 0.2.3's place of None
+/// spelled in its orders.
 pub fn records(fixture: &str) -> Vec<Record> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures")
@@ -94,6 +97,8 @@ pub fn records(fixture: &str) -> Vec<Record> {
                 matches!(field(&record, "target"), Value::Null),
                 "a recorded target_request is not rebuilt here"
             );
+            let contract = text(field(&record, "contract"));
+            let mysql = (contract.replace(' ', "")).contains(r#""family":"mysql""#);
             Record {
                 test: text(field(&record, "test")),
                 call: call.decimal_unlimited().parse().expect("call"),
@@ -101,10 +106,11 @@ pub fn records(fixture: &str) -> Vec<Record> {
                     .iter()
                     .map(|(name, body)| {
                         let Key::Str(name) = name else { panic!("name") };
-                        (name.as_str().expect("UTF-8").to_owned(), text(body))
+                        let name = name.as_str().expect("UTF-8").to_owned();
+                        (name, recorded_orders::source(&text(body), mysql))
                     })
                     .collect(),
-                contract: text(field(&record, "contract")),
+                contract,
                 policy: text(field(&record, "policy")),
             }
         })
@@ -243,11 +249,13 @@ pub fn with_units(query: &Query, units: Vec<Unit>) -> Query {
             request: q.request.clone(),
             bodies: units,
             nodes: q.nodes,
+            written: Default::default(),
         })),
         Query::SQLJoinQuery(q) => Query::SQLJoinQuery(Arc::new(SQLJoinQuery {
             request: q.request.clone(),
             units,
             nodes: q.nodes,
+            written: Default::default(),
         })),
         _ => panic!("not a row or JOIN query"),
     }
@@ -440,7 +448,7 @@ pub fn scan_body(unit: &Unit) -> Producer {
         Scan::Named(s) => s.body.clone(),
         Scan::Result(s) => Unit::Row(s.body.clone()),
         Scan::Join(s) => Unit::Join(s.body.clone()),
-        Scan::Source(_) => panic!("a source scan has no body"),
+        Scan::Source(_) | Scan::Input(_) => panic!("a source scan has no body"),
     })
 }
 
@@ -528,16 +536,19 @@ pub fn copy_input(input: &JoinInput) -> JoinInput {
         columns: input.columns.clone(),
         ports: input.ports.clone(),
         source: input.source.clone(),
+        lost_field: input.lost_field,
     }
 }
 
 pub fn copy_join(join: &JoinBody) -> JoinBody {
     JoinBody {
+        narrowed: join.narrowed,
         join: join.join.clone(),
         index: join.index,
         inputs: join.inputs.clone(),
         equalities: join.equalities.clone(),
         predicate: join.predicate.clone(),
+        latest: join.latest.clone(),
         columns: join.columns.clone(),
         symbol: join.symbol.clone(),
         cte_columns: join.cte_columns.clone(),
@@ -594,7 +605,6 @@ pub fn order_with_first_direction(order: &ResultOrder, direction: &str) -> Arc<R
     let mut items = order.items.clone();
     let first = &items[0];
     items[0] = Arc::new(ResultOrderItem {
-        integer_key: first.integer_key,
         position: first.position,
         item: first.item.clone(),
         expression: first.expression.clone(),
@@ -602,7 +612,7 @@ pub fn order_with_first_direction(order: &ResultOrder, direction: &str) -> Arc<R
         port: first.port.clone(),
         read: first.read.clone(),
         direction: direction.to_owned(),
-        nulls: first.nulls.clone(),
+        nulls: first.nulls,
         carrier: first.carrier.clone(),
     });
     Arc::new(ResultOrder {
@@ -628,6 +638,7 @@ pub fn copy_body(body: &RowBody) -> RowBody {
         aggregation: body.aggregation.clone(),
         window: body.window.clone(),
         laterals: body.laterals.clone(),
+        apart: body.apart,
     }
 }
 
@@ -757,7 +768,23 @@ impl<'a> Rewrite<'a> {
                 .any(|(a, b)| unit_key(a) != unit_key(b)),
             "the forge reached no node"
         );
-        with_units(query, new)
+        let written = match query {
+            Query::SQLRowQuery(q) => q.written.get().cloned(),
+            Query::SQLJoinQuery(q) => q.written.get().cloned(),
+            _ => None,
+        };
+        let forged = with_units(query, new);
+        // The statement's own copies of the units, whose nodes the requirements name, too.
+        if let Some(written) = written {
+            let written = written.iter().map(|unit| self.unit(unit)).collect();
+            let set = match &forged {
+                Query::SQLRowQuery(q) => q.written.set(written),
+                Query::SQLJoinQuery(q) => q.written.set(written),
+                _ => Ok(()),
+            };
+            assert!(set.is_ok(), "a new query");
+        }
+        forged
     }
 
     pub fn unit(&mut self, unit: &Unit) -> Unit {
@@ -889,7 +916,7 @@ impl<'a> Rewrite<'a> {
                     symbol: s.symbol.clone(),
                 }))
             }
-            Scan::Source(_) => scan.clone(),
+            Scan::Source(_) | Scan::Input(_) => scan.clone(),
         }
     }
 
@@ -1162,6 +1189,7 @@ pub fn artifact_with(
             .collect(),
         fixed_values: base.fixed_values.clone(),
         parameter_uses: base.parameter_uses.clone(),
+        proven: Default::default(),
     }
 }
 
@@ -1244,10 +1272,10 @@ graftable! {
     pietto_emit::_project::project_sql_emission_ast::RowCarryColumn { ordinal, export, input_port, read, symbol, label, column }
     pietto_emit::_project::project_sql_emission_ast::RowValueColumn { ordinal, export, projection, site, expression, value, symbol, label, column, link }
     pietto_emit::_project::project_sql_emission_aggregation::AggregateProjectionColumn { ordinal, export, projection, input_port, read, symbol, label, column }
-    pietto_emit::_project::project_sql_emission_ast::RowBody { definition, block, index, scan, columns, terminals, predicate, r#final, symbol, cte_columns, aggregation, window, laterals }
+    pietto_emit::_project::project_sql_emission_ast::RowBody { definition, block, index, scan, columns, terminals, predicate, r#final, symbol, cte_columns, aggregation, window, laterals, apart }
     pietto_emit::_project::project_sql_emission_results::ResultDistinct { distinct, boundary, fields }
     pietto_emit::_project::project_sql_emission_results::ResultOrder { order, boundary, carrier, items }
-    pietto_emit::_project::project_sql_emission_results::ResultOrderItem { position, item, expression, r#use, port, read, direction, nulls, carrier, integer_key }
+    pietto_emit::_project::project_sql_emission_results::ResultOrderItem { position, item, expression, r#use, port, read, direction, nulls, carrier }
     pietto_emit::_project::project_sql_emission_results::ResultLimit { limit, boundary, value }
     pietto_emit::_project::project_sql_emission_results::RowResultUse { body, boundary, symbol }
     pietto_emit::_project::project_sql_emission_results::RowResultBody { definition, boundaries, index, scan, columns, terminals, distinct, order, limit, r#final, symbol, cte_columns, predicate, aggregation, window, ordinal }
@@ -1257,19 +1285,32 @@ graftable! {
     pietto_emit::_project::project_sql_emission_ast::SQLColumn { ordinal, scan, source_field, source_port, input_port, export, projection, symbol, label, producer, origin }
     pietto_emit::_project::project_sql_emission_rendering::RenderedSQL { ast, sql, events, expression_ranges }
     pietto_emit::_project::project_sql_emission_rendering::RenderingEvent { kind, role, subject, start, end, origins }
-    pietto_emit::_project::project_sql_emission_contract::BoundSource { owner, selector, namespace, name, fields, position }
-    pietto_emit::_project::project_sql_emission_contract::PreparedEmission { arena, verification, accepted_bytes, normalized_bytes, family, release, sources, premises, target_request, report, source_map, assessment, layout, input_blockers, scalar_meaning, rewrite }
+    pietto_emit::_project::project_sql_emission_contract::BoundSource { owner, selector, namespace, name, fields, position, row_security }
+    pietto_emit::_project::project_sql_emission_contract::PreparedEmission { arena, verification, accepted_bytes, normalized_bytes, family, release, sources, premises, target_request, report, source_map, assessment, layout, input_blockers, scalar_meaning, rewrite, early, proven }
     pietto_plan::_project::project_sql_plan_verification::ProjectSQLPlanVerification { plan, completed, analysis_bundle, selected_owner, literal_policy, envelope, issues }
-    pietto_emit::_project::project_sql_emission_ast::SQLSelect { request, scan, columns, definition, ctes }
     pietto_emit::_project::project_sql_emission_ast::SQLLiteralColumn { ordinal, scan, export, projection, symbol, label, origin, value, producer }
-    pietto_plan::_project::project_sql_emission_parameters::SQLAnchor { original, physical_type, operand }
+    pietto_plan::_project::project_sql_emission_parameters::SQLAnchor { original, physical_type, operand, label }
     pietto_plan::_project::project_sql_emission_parameters::SQLParameter { original, site, fixed, r#use }
     pietto_plan::_project::project_sql_emission_parameters::LiteralOrigin { value, export, terminal }
     pietto_plan::_project::project_sql_plan_literals::ProjectSQLFixedLiteralValue { r#ref, slot, tag, value }
-    pietto_emit::_project::project_sql_emission_rows::StageColumn { position, name, terminal, realization, field, source_port, literal, scope, aggregate, window }
-    pietto_emit::_project::project_sql_emission_rows::Realization { tag, storage, nullable, domain, proven_int_range, binding, obligation, proven_characters }
+    pietto_emit::_project::project_sql_emission_rows::StageColumn { position, name, terminal, realization, field, source_port, literal, scope, aggregate, window, mean }
+    pietto_emit::_project::project_sql_emission_rows::Realization { tag, storage, nullable, domain, proven_int_range, binding, varies, absent, obligation, proven_most, origins }
     pietto_plan::_project::project_sql_plan::ProjectSQLPlan { literal_policy, parameters, literal_sites, literal_slots, bind_uses, fixed_envelope, scope, bindings, sources, blocks, input_uses, source_ports, input_ports, all_exports, exports, projections, boundaries, expression_block_uses, captures, symbols, origins, demands, expression_sites, expressions, operands, stage_ports, let_values, filters, joins, join_inputs, join_ports, relationship_matches, join_tails, single_matches, single_match_proofs, aggregations, group_keys, aggregates, aggregate_projections, aggregate_risks, windows, window_uses, window_arguments, window_policies, window_projections, result_boundaries, result_ports, distincts, quotient_fields, orders, order_items, order_expressions, order_uses, hidden_order_requirements, result_limits, result_exports, set_bodies, set_operands, set_inputs, set_columns, values_bodies, values_columns, collects, unnests }
     pietto_plan::_project::project_sql_plan_expressions::ProjectSQLParameterRead { r#ref, site, value_type, expression, parameter }
+}
+
+impl Graft for pietto_emit::_project::project_sql_emission_ast::SQLSelect {
+    /// The copy writes its own columns.
+    fn forge_copy(&self) -> Self {
+        Self {
+            request: self.request.clone(),
+            scan: self.scan.clone(),
+            columns: self.columns.clone(),
+            definition: self.definition.clone(),
+            ctes: self.ctes.clone(),
+            written: Default::default(),
+        }
+    }
 }
 
 /// `_with_final(query, body)`: the query with its last unit replaced (a copy).

@@ -1,0 +1,12 @@
+from "binding.pietto" import source events, source rates
+
+query a15_buys:
+    from events
+    where kind == "buy" and amount_cents is not None and not any(e.event_id == events.event_id and e.ingest_id < events.ingest_id for e in events)
+    select event_id, event_time, currency, amount_cents
+
+query a15:
+    from a15_buys
+    asof left join rates on a15_buys.currency == rates.currency and a15_buys.event_time >= rates.rate_time
+    select event_id, event_time, a15_buys.currency, amount_cents, rate_time, usd_cents = amount_cents * usd_per_unit
+    order by event_id

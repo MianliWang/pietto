@@ -1,6 +1,7 @@
 //! `window_runtime_semantically_equal` over every oracle window call of the dump
 //! (`tools/irsql/ir_dump.py`): a call equals a copy moved elsewhere in the source (spans) and
-//! stripped of its named use, and differs from a copy over another argument list. The dump is
+//! stripped of its named use, and differs from a copy over another
+//! argument list or with None at the other end of its order. The dump is
 //! `IRSQL_DUMP`, or else the subset `tests/fixtures/ir.jsonl`.
 
 use std::sync::Arc;
@@ -67,6 +68,14 @@ fn runtime_equality_ignores_provenance_only() {
             ..(**call).clone()
         });
         assert!(!window_runtime_semantically_equal(call, &other));
+        let mut spec = (*call.spec).clone();
+        let first = Arc::make_mut(&mut spec.order_by[0]);
+        first.nulls_first = !first.nulls_first;
+        let placed = Arc::new(WindowCallIR {
+            spec: Arc::new(spec),
+            ..(**call).clone()
+        });
+        assert!(!window_runtime_semantically_equal(call, &placed));
     }
     eprintln!(
         "window runtime equality: {} oracle window calls",

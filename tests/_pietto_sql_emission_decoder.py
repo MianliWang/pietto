@@ -7,8 +7,9 @@ import json
 import re
 from typing import Any, cast
 
-from _pietto_sql_emission import _need, encoded, MYSQL_GLOBAL_CELL_ROLES
+from _pietto_sql_emission import _need, encoded
 from _pietto_sql_emission_aggregates import _Aggregates
+from _pietto_sql_emission_asof import MYSQL_COLLATE, _Asof
 from _pietto_sql_emission_collect import _Collect
 from _pietto_sql_emission_document import (
     _cause_location,
@@ -18,19 +19,31 @@ from _pietto_sql_emission_document import (
     _ordinal,
     _public_premises,
     _range_provenance,
+    _records,
     _reference,
     _scan_definitions,
     _scan_occurrences,
 )
+from _pietto_sql_emission_first import _First
+from _pietto_sql_emission_fractions import _Fractions
 from _pietto_sql_emission_joins import _Joins
+from _pietto_sql_emission_late import miscounted, single_columns, single_position
 from _pietto_sql_emission_laterals import _Laterals
 from _pietto_sql_emission_mysql import _Mysql
-from _pietto_sql_emission_parameters import _fixed_payload, decoded_arguments
-from _pietto_sql_emission_pushed import misread_equalities
+from _pietto_sql_emission_parameters import (
+    _fixed_payload,
+    _fixed_value,
+    decoded_arguments,
+)
+from _pietto_sql_emission_pushed import TWICE_EQUAL, misread_equalities
 from _pietto_sql_emission_requirements import _decode_row_denominators
 from _pietto_sql_emission_results import _Results
 from _pietto_sql_emission_scalars import _Scalars
-from _pietto_sql_emission_select import _Select
+from _pietto_sql_emission_select import (
+    _Select,
+    column_place,
+    projection_widths,
+)
 from _pietto_sql_emission_sets import _Sets
 from _pietto_sql_emission_stages import _Stages
 from _pietto_sql_emission_values import _Values
@@ -45,11 +58,14 @@ class _FixedDecoder(
     _Laterals,
     _Windows,
     _Aggregates,
+    _Fractions,
     _Stages,
     _Results,
     _Sets,
     _Values,
     _Joins,
+    _Asof,
+    _First,
 ):
     def __init__(self, document, limits):
         self.document = document
@@ -58,17 +74,6 @@ class _FixedDecoder(
     def run(self):
         """Independent finite SELECT/WITH/leaf/sign grammar, including unused values."""
         self.family = self.document["target"]["family"]
-        self.mysql_global_cell = (
-            self.family == "mysql"
-            and not self.document["parameter_uses"]
-            and not self.document["fixed_values"]
-            and tuple(
-                item["role"]
-                for item in self.document["ranges"]
-                if item["role"] not in {"namespace", "qualifier"}
-            )
-            == MYSQL_GLOBAL_CELL_ROLES
-        )
         self.contract = self.document["request"]["contract"]
         self.premises = _public_premises(self.contract)
         self.joined = any(
@@ -80,6 +85,12 @@ class _FixedDecoder(
         )
         # The columns that a guard asks beside a `kept`, with its CTE and that of the guard.
         self.beside_kept: list[tuple[Any, Any, list[str]]] = []
+        # The columns that a guard asks beside a test of an ON, by the alias of its input.
+        self.beside_tests: list[tuple[str, list[str]]] = []
+        # The fields of an input that a guard asks and that its JOIN does not read, by their
+        # aliases, and those of all inputs that are None in no row.
+        self.fields_told: set[tuple[str, str]] = set()
+        self.fields_valued: set[tuple[str, str]] = set()
         self.setted = any(
             r.get("denominator") == "generated" and r.get("kind") == "set_operation"
             for r in self.document["requirements"]
@@ -99,6 +110,23 @@ class _FixedDecoder(
             and r.get("kind") in {"exists", "relation_membership", "scalar"}
             for r in self.document["requirements"]
         )
+        # The statement leaves out a column, or a window, that nothing reads: its text has no
+        # token of it, and the demands still name it.
+        written = {
+            encoded(token["subject"])
+            for token in _records(self.document["ranges"])
+            if token["kind"] != "expression_range"
+        }
+        left_out = {
+            item["subject"]["kind"]
+            for item in self.document["requirements"]
+            if item["denominator"] == "original"
+            and encoded(item["subject"]) not in written
+        }
+        self.windows_left_out = "window" in left_out
+        self.columns_left_out = not left_out.isdisjoint(
+            {"export", "stage_port", "window"}
+        )
         # Phase71 S08: a Collect read scans its collected let beside its parent.
         self.collected = any(
             r.get("denominator") == "generated" and r.get("kind") == "collect_lateral"
@@ -110,6 +138,8 @@ class _FixedDecoder(
             or self.captured
             or self.existence
             or self.collected
+            # What reads the other relation may be left out itself.
+            or self.columns_left_out
         ):
             _need(
                 len(self.scan_occurrences) == 1
@@ -137,6 +167,13 @@ class _FixedDecoder(
 
         self.provenance = _range_provenance(self.document)
         self.literal_evidence, self.unary_evidence = {}, {}
+        # The operators of arithmetic, some of which a rounded quotient takes with it.
+        self.operator_evidence = {
+            item["subject"]["position"]: item["evidence"][0]["operator"]
+            for item in self.document["requirements"]
+            if item.get("denominator") == "generated"
+            and item.get("kind") == "arithmetic"
+        }
         for self.requirement in self.document["requirements"]:
             if self.requirement.get("denominator") != "generated":
                 continue
@@ -243,18 +280,19 @@ class _FixedDecoder(
             self.lexical.append((self.interval, self.text))
             self.offset = self.interval["end"]
         _need(self.offset == len(self.sql))
+        self.settle_source_ports()
+        self.written = [*self.lexical]
         self.lexical, self.enclosures = self.without_guards()
+        # A `Decimal(...)` of a value that has its type is a range without a token.
+        subjects = {encoded(item["subject"]) for item, _ in self.lexical}
+        self.bare_casts = {}
+        for item in self.enclosures:
+            if item["role"] == "cast" and encoded(item["subject"]) not in subjects:
+                span = (item["start"], item["end"])
+                self.bare_casts.setdefault(span, []).append(item["subject"])
         self.fixed = self.document["fixed_values"]
         for self.i, self.value in enumerate(self.fixed):
-            _keys(self.value, ("slot", "reference", "site", "tag", "value"))
-            _need(type(self.value["slot"]) is int and self.value["slot"] == self.i)
-            _reference(self.value["reference"])
-            _reference(self.value["site"])
-            _need(
-                self.value["reference"] == self.ref("literal_slot", self.i)
-                and self.value["site"]["kind"] == "literal_site"
-            )
-            _fixed_payload(self.value["tag"], self.value["value"])
+            _fixed_value(self.value, self.i)
         _need(
             len({(v["site"]["kind"], v["site"]["position"]) for v in self.fixed})
             == len(self.fixed)
@@ -335,6 +373,7 @@ class _FixedDecoder(
         # Phase70 S10: the reading body row each inline let's captured fields read,
         # and the definitions of the inline lets a reading body renders.
         self.capture_frames: list[dict[str, Any]] = []
+        self.inputs_apart: set[str] = set()
         self.inline_owners: list[Any] = []
         # Phase71 S08: each parsed Collect lateral, in emission order, and the
         # nested carrier and ordinal columns the CTE header being parsed declared.
@@ -380,6 +419,15 @@ class _FixedDecoder(
         # Those over a let that reads the tested row and that MySQL does not merge.
         self.stored_tests: list[dict[str, Any]] = []
         self.equality_coalesces = 0
+        # In the relation of an `in` on MySQL: the equalities whose second column stands first,
+        # those that stand twice, and the columns of each `same_value` that is written as the
+        # equality beside it.
+        self.turned: list[Any] = []
+        self.twice: list[Any] = []
+        self.restated: list[tuple[str, str]] = []
+        # The texts of the counted arguments that no row has as None.
+        self.counted_values: set[str] = set()
+        self.decimal_tests: list[list[Any]] = []
         self.inline_depth = [0]
         self.conditions: list[tuple[Any, Any, str | None, bool, str]] = []
         # The types of two columns that `=` or `<>` compares, one of which can be NULL, and
@@ -406,6 +454,11 @@ class _FixedDecoder(
         # (-1), or neither alone.
         self.kept = 0
 
+        # The number of the last CTE, and whether no port has told yet how many the left-out
+        # relations before it have.
+        self.cte_last = -1
+        self.ports_skipped = False
+
         self.row_counts = {
             "projection": 0,
             "result": 0,
@@ -414,6 +467,8 @@ class _FixedDecoder(
             "quotient_field": 0,
             "set_column": 0,
             "values_column": 0,
+            # The left-out columns of closed projections that no count above has passed.
+            "left_out": 0,
         }
         self.result_nodes = [0]
 
@@ -421,6 +476,25 @@ class _FixedDecoder(
 
         self.result_allocations: dict[tuple[str, str], list[dict[str, Any]]] = {}
         self.result_owners: dict[int, tuple[str, str]] = {}
+
+        self.join_outputs = {
+            encoded(item["subject"])
+            for item in self.generated_requirements
+            if item["kind"] == "join_output"
+        }
+        self.result_projections = iter(
+            [
+                item["subject"]
+                for item in self.generated_requirements
+                if item["kind"] == "result_projection"
+            ]
+        )
+        # The columns that nothing reads are left out. The place of a column stands in its label,
+        # and that of the next projection says how many there are.
+        self.widths = projection_widths(
+            self.document,
+            ((token["role"], text, token["subject"]) for token, text in self.lexical),
+        )
 
         self.row_definition_count = [0]
         self.source_definition_positions = {
@@ -432,7 +506,7 @@ class _FixedDecoder(
         self.row_window_arguments: dict[str, list[dict[str, Any]]] = {}
         self.row_window_uses: dict[str, list[dict[str, Any]]] = {}
         self.row_window_projection_count = [0]
-        self.row_window_shape: dict[str, tuple[int, int, int]] = {}
+        self.row_window_shape: dict[str, tuple[int, int]] = {}
 
         self.values_evidence = {
             encoded(r["subject"]): r["evidence"]
@@ -447,8 +521,17 @@ class _FixedDecoder(
         }
 
         self.row_ctes: dict[str, Any] = {}
-        # Each CTE's block, name, body tokens and ranges, and column-list tokens, which a copy of
-        # its SQL repeats.
+        # The columns that each CTE is said to have, which its SELECT must label.
+        self.cte_terminals: dict[bytes, list[Any]] = {}
+        terminals: list[Any] = []
+        for item in self.generated_requirements:
+            if item["kind"] == "cte_definition":
+                terminals = self.cte_terminals.setdefault(encoded(item["subject"]), [])
+            elif item["kind"] == "terminal_column":
+                terminals.append(item["subject"])
+        self.skipped = self.skipped_columns()
+        # Each CTE's block, name, body tokens and ranges, and column-list tokens (none but for
+        # VALUES and a table function), which a copy of its SQL repeats.
         self.cte_copies: list[Any] = []
         self.row_scopes: list[Any] = []
         self.row_source_definitions: list[Any] = []
@@ -483,6 +566,7 @@ class _FixedDecoder(
         )
         if self.row_grammar:
             self.row_driver()
+            self.verify_postgres_guards()
             self.verify_having_bridges()
         elif self.peek() == "with":
             self.expected_case = (
@@ -505,31 +589,28 @@ class _FixedDecoder(
                 self._, self.name = self.take(
                     "identifier", "cte_name", f"p{self.index}", self.definition
                 )
-                self.take("syntax", "cte_columns_open", " (", self.definition)
-                self.header = []
-                while True:
-                    self.term = self.ref(
-                        "result_port", self.projection_count + len(self.header)
-                    )
-                    if self.header:
-                        self.take("syntax", "terminal_separator", ", ", self.term)
-                    self.take(
-                        "identifier",
-                        "terminal_column",
-                        f"c{len(self.header)}",
-                        self.term,
-                    )
-                    _need(self.cause(self.term) == self.cause(self.definition))
-                    self.header.append(self.term)
-                    if self.peek() != "terminal_separator":
-                        break
-                self.take("syntax", "cte_body_open", ") AS (", self.definition)
+                self.take("syntax", "cte_body_open", " AS (", self.definition)
+                first = self.projection_count
                 self.columns = self.select(self.definition)
-                _need(self.header == [c["terminal"] for c in self.columns])
+                terminals = [c["terminal"] for c in self.columns]
+                _need(
+                    terminals
+                    == [
+                        self.ref("result_port", first + column["place"])
+                        for column in self.columns
+                    ]
+                    # A column that nothing reads stands in no range: it has no origins.
+                    and all(
+                        self.cause(term) == self.cause(self.definition)
+                        for term in terminals
+                        if (term["kind"], term["position"]) in self.provenance
+                    )
+                )
                 self.take("syntax", "cte_body_close", ")", self.definition)
                 self.ctes[self.name] = {
                     "definition": self.definition,
                     "columns": self.columns,
+                    "width": self.bodies[-1]["width"],
                     "producer": self.bodies[-1]["producer"],
                 }
                 if self.peek() != "cte_separator":
@@ -557,6 +638,7 @@ class _FixedDecoder(
             "MySQL reads a same_value of two columns through COALESCE beside their =",
         )
         _need(not self.compared_tests, "a compared test outside a condition")
+        self.lost = self.lost_ctes()
         self.extended = self.extended_ctes() if self.family == "mysql" else set()
         for (
             self.tests,
@@ -573,16 +655,43 @@ class _FixedDecoder(
                 "tests compare with 0 exactly inside a MySQL outer JOIN, beside a semijoin "
                 "or over rows that MySQL stores for each tested row",
             )
-        misread = (
-            misread_equalities(self.document["sql"]) if self.family == "mysql" else []
-        )
+        sql, misread = self.document["sql"], []
+        if self.family == "mysql":
+            single = single_columns(sql)
+            once, twice = TWICE_EQUAL.subn(r"(\1 \2 \3)", sql)
+            _need(twice == len(self.twice), "each column of an equality in a COALESCE")
+            misread = misread_equalities(once, single)
+            _need(
+                all(
+                    [has for *_, has in sides]
+                    == [at == single_position(sides, same, single) for at in (0, 1)]
+                    for sides, same in self.decimal_tests
+                ),
+                "a column of one value beside a Decimal stands in a COALESCE",
+            )
         _need(
             len(misread) == self.equality_coalesces
             and all(needed == held for needed, held in misread),
             "a COALESCE stands exactly in an equality that MySQL would misread",
         )
+        _need(
+            not (self.turned or self.twice or self.restated) or "IN (SELECT " in sql,
+            "only the relation of an `in` has another order of its columns",
+        )
+        for one, other in self.restated:
+            pairs = [f"{one} = {other}", f"{other} = {one}", f"{one} <> {other}"]
+            pairs += [f"{other} <> {one}", f"{one} IN ({other})", f"{other} IN ({one})"]
+            _need(
+                sum(sql.count(pair) for pair in pairs) > 1,
+                "a same_value is an equality only beside that equality",
+            )
         if self.family == "mysql":
             self.kept_relations()
+            _need(
+                not miscounted(self.document["sql"], self.counted_values),
+                "a COUNT stands before a COUNT(DISTINCT ..) exactly for an argument that "
+                "MySQL computes once",
+            )
         _need(
             not any(body.get("every_row") for body in self.row_bodies),
             "a relation keeps every row by a LIMIT only for an outer JOIN, a LATERAL table or two "
@@ -590,7 +699,7 @@ class _FixedDecoder(
         )
         _need(
             not any(body.get("kept_apart") for body in self.row_bodies),
-            "a relation ends in HAVING TRUE only for a LATERAL table",
+            "a relation ends in HAVING TRUE only for a LATERAL table or a column left out",
         )
         # A single stage body emits no WITH, so the selected plan is not a range
         # subject there; the selected definition's own last body carries the owner.
@@ -636,9 +745,15 @@ class _FixedDecoder(
                     self.window_demands.setdefault(self.subject["kind"], []).append(
                         self.subject
                     )
+            # A window or a window's column that nothing reads keeps its demands.
             self.expected_windows = [json.loads(key) for key in self.row_window_shape]
             _need(
-                self.window_demands.get("window", []) == self.expected_windows,
+                [
+                    window
+                    for window in self.window_demands.get("window", [])
+                    if not self.windows_left_out or window in self.expected_windows
+                ]
+                == self.expected_windows,
                 "statement window inventory",
             )
             for self.kind, self.count in (
@@ -653,9 +768,14 @@ class _FixedDecoder(
                     sum(len(items) for items in self.row_window_uses.values()),
                 ),
             ):
+                demands = self.window_demands.get(self.kind, [])
                 _need(
-                    self.window_demands.get(self.kind, [])
-                    == [self.ref(self.kind, i) for i in range(self.count)],
+                    demands == [self.ref(self.kind, i) for i in range(len(demands))]
+                    and (
+                        len(demands) == self.count
+                        or len(demands) > self.count
+                        and (self.columns_left_out or self.windows_left_out)
+                    ),
                     "statement window component inventory",
                 )
             _decode_row_denominators(
@@ -671,6 +791,7 @@ class _FixedDecoder(
                     "scopes": self.row_scopes,
                     "generated": self.row_generated,
                     "rules": self.row_rules,
+                    "left_out": self.columns_left_out,
                     "filters": self.row_filters,
                     "ports": self.row_stage_ports,
                     "expressions": self.seen_expressions,
@@ -769,6 +890,10 @@ class _FixedDecoder(
             self.generated.append(("read_only_select_bytes", "R23", None, []))
         if self.ctes:
             self.generated.append(("nonrecursive_with_bytes", "R23", None, []))
+        # A value that nothing reads is left out with its literal, which has a rule of its own.
+        self.unread_left_out = any(
+            len(body["columns"]) < body["width"] for body in self.bodies
+        )
         self.originals, self.actual_generated = [], []
         for self.requirement in self.document["requirements"]:
             _keys(
@@ -825,7 +950,16 @@ class _FixedDecoder(
                     if self.kind in {"source_realization", "expression", "scope"}
                     else "R02"
                 )
-                _need(self.r["rule"] == self.rule and self.r["premises"] == [])
+                _need(
+                    self.r["premises"] == []
+                    and self.r["rule"]
+                    in {
+                        self.rule,
+                        "R04"
+                        if self.kind == "expression" and self.unread_left_out
+                        else self.rule,
+                    }
+                )
         _need(
             len(self.originals) == sum(len(s) for s in self.original_subjects.values())
         )
@@ -1074,12 +1208,79 @@ class _FixedDecoder(
         _need(subject is None or subject == interval["subject"])
         return interval, actual
 
+    def collate(self, subject):
+        """Whether the binary COLLATE ends the operand that was just read."""
+        if self.peek() != "collate_binary":
+            return False
+        text = MYSQL_COLLATE if self.family == "mysql" else ' COLLATE "C"'
+        self.take("syntax", "collate_binary", text, subject)
+        return True
+
+    def text_equality(self, realizations, collated):
+        """MySQL compares two Text values that are no literal by a COLLATE on each whose
+        collation is not the binary one; PostgreSQL's columns here have one collation,
+        which decides."""
+        marked = [False, False]
+        if self.family == "mysql" and all(
+            item is not None and item["tag"] == "Text" for item in realizations
+        ):
+            marked = [
+                item["domain"]["collation"] != "utf8mb4_0900_bin"
+                for item in realizations
+            ]
+        _need(collated == marked, "text equality collation")
+
     def peek(self):
         return (
             self.lexical[self.cursor][0]["role"]
             if self.cursor < len(self.lexical)
             else None
         )
+
+    def one_zero(self, subject):
+        """Whether the value just read, a Float that stands for rows that compare equal,
+        ends in the sum that is 0.0 for both zeros."""
+        if self.peek() != "one_zero":
+            return False
+        self.take("syntax", "one_zero", " + 0e0", subject)
+        return True
+
+    def order_key(self, key, role, subject=None):
+        """One ORDER BY item: what ``key`` reads, its direction under ``role`` and the
+        end at which the item itself puts None: "first", "last" or None where the
+        family's own order stands. MySQL writes the key twice for it."""
+        value, written = key(), None
+        subject = subject or value["item"]
+        if self.peek() == "order_null_prefix":
+            _, test = self.take("syntax", "order_null_prefix", subject=subject)
+            _need(
+                self.family == "mysql" and test in {" IS NULL, ", " IS NULL DESC, "},
+                "a MySQL key's NULL test",
+            )
+            written = "first" if test == " IS NULL DESC, " else "last"
+            _need(key() == value, "the NULL test and the sort read one key")
+        _, spelled = self.take("syntax", role, subject=subject)
+        _need(spelled in {" ASC", " DESC"}, "ORDER direction spelling")
+        if self.peek() == "order_nulls":
+            _, place = self.take("syntax", "order_nulls", subject=subject)
+            _need(
+                self.family == "postgres" and place in {" NULLS FIRST", " NULLS LAST"},
+                "a PostgreSQL key's NULLS words",
+            )
+            written = place.removeprefix(" NULLS ").lower()
+        return value, spelled.strip().lower(), written
+
+    def null_place(self, written, direction, never_none):
+        """Where None sorts under a key. The item says it exactly where the key may
+        be None and the family's own order puts it at the other end; a key that is
+        never None says nothing, and its place is the default."""
+        own_first = (direction == "desc") == (self.family == "postgres")
+        own = "first" if own_first else "last"
+        _need(
+            written is None or not never_none and written != own,
+            "a key places None only where the family's own order does not",
+        )
+        return written or ("last" if never_none else own)
 
     def following(self, *roles):
         """Whether the next tokens have exactly these roles."""
@@ -1114,10 +1315,24 @@ class _FixedDecoder(
         self.take("syntax", "copy_close", ")", block)
         return name, True
 
+    def scope_named(self, alias, expected):
+        """Whether a FROM alias is the plan's, or a MySQL one of its own.
+
+        MySQL would take a key of that SELECT for another output of the same name."""
+        if alias == expected:
+            return True
+        own = self.family == "mysql" and re.fullmatch(
+            r"__pietto_input[1-9]\d*_[0-9a-f]{8}", alias
+        )
+        if not own or alias in self.inputs_apart:
+            return False
+        self.inputs_apart.add(alias)
+        return True
+
     def copy_columns(self, name, copied):
-        """A copy's column list after its alias: its CTE's own."""
-        if copied:
-            block, _, _, _, header = next(c for c in self.cte_copies if c[1] == name)
+        """A copy's column list after its alias: its CTE's own, if that has one."""
+        block, _, _, _, header = next(c for c in self.cte_copies if c[1] == name)
+        if copied and header:
             self.take("syntax", "copy_columns_open", " (", block)
             self.repeated_tokens(header, [])
             self.take("syntax", "copy_columns_close", ")", block)
@@ -1181,6 +1396,156 @@ class _FixedDecoder(
         while self.row_counts["result"] in self.result_owners:
             self.row_counts["result"] += 1
         return anchor
+
+    place = staticmethod(column_place)
+
+    def settle_source_ports(self):
+        """The ports of a source that only left-out columns read stand between those of the others,
+        and no scan says how many it has. A read of a column says where those of its own begin."""
+        demanded = {
+            item["subject"]["position"]
+            for item in self.document["requirements"]
+            if item["denominator"] == "original"
+            and item["kind"] == "source_realization"
+        }
+        if demanded <= set(self.source_port_base):
+            return
+        _need(self.columns_left_out, "source realization demand")
+        scans: dict[str, int] = {}
+        reads: list[tuple[str, str, int]] = []
+        alias, scope = None, ""
+        for token, text in self.lexical:
+            kind = token["subject"]["kind"]
+            if token["role"].endswith("namespace"):
+                alias = token["subject"]
+            elif token["kind"] == "identifier" and alias is not None:
+                if not token["role"].endswith("relation"):
+                    scans[text], alias = alias["position"], None
+            elif token["kind"] == "identifier" and kind == "source_port":
+                reads.append((scope, text, token["subject"]["position"]))
+            if token["kind"] == "identifier":
+                scope = text
+        owners = dict(self.scan_definitions)
+        for scope, column, position in reads:
+            fields = [field["column"] for field in owners[scans[scope]]["fields"]]
+            self.source_port_base[scans[scope]] = position - fields.index(column)
+        self.running = 0
+        for position in sorted(self.source_port_base):
+            base = max(self.running, self.source_port_base[position])
+            self.source_port_base[position] = base
+            self.running = base + len(owners[position]["fields"])
+        self.source_port_owner = [
+            (base, owners[position])
+            for position, base in sorted(self.source_port_base.items())
+        ]
+
+    @staticmethod
+    def cte_number(name):
+        match = re.fullmatch(r"p(0|[1-9][0-9]*)", name)
+        _need(match is not None, "stage CTE name")
+        assert match is not None
+        return int(match[1])
+
+    def skipped_columns(self):
+        """How many columns the relations have that stand before each CTE in the query alone, as
+        only left-out columns read them.
+
+        Their columns follow those of the last projection before them, whose own number then
+        follows from the ports of the result that reads it."""
+        bodies: list[tuple[str, Any, list[tuple[Any, str]]]] = []
+        first = False
+        for token, text in self.lexical:
+            if token["role"] == "with_body":
+                break
+            if token["role"] == "cte_name":
+                first = self.is_first(text)
+                if not first:
+                    bodies.append((text, token["subject"], []))
+            elif first:
+                continue
+            elif bodies:
+                bodies[-1][2].append((token, text))
+        # No projection stands before the columns of the first of them. An operand that MySQL's
+        # guard writes again has a label of its first place, so a place can be negative.
+        first = min((base for base in self.widths if base >= 0), default=0)
+        skipped = {bodies[0][0]: first} if bodies else {}
+        last: int | None = None
+        for at, (name, _, _) in enumerate(bodies):
+            exports, _ = self.cte_places(bodies[at])
+            ahead = self.cte_number(name) - (at and self.cte_number(bodies[at - 1][0]))
+            if last is not None and ahead > 1:
+                places, base = self.cte_places(bodies[last])
+                own = self.own_width(bodies, last, places, base)
+                skipped[name] = self.widths[base] - own
+                self.widths[base] = own
+            if exports:
+                last = at
+        return skipped
+
+    def cte_places(self, body):
+        """The places of the exports among the labels of a CTE's own SELECT, and the position
+        that the first of its columns has."""
+        depth, places, base = 0, [], 0
+        for token, text in body[2]:
+            depth += token["role"] in {"inline_open", "collect_lateral_open"}
+            depth -= token["role"] in {"inline_close", "collect_lateral_close"}
+            if (
+                not depth
+                and token["role"] == "label"
+                and token["subject"]["kind"] == "export"
+                and re.fullmatch(r"c[0-9]+", text)
+            ):
+                places.append(self.place(text))
+                base = token["subject"]["position"] - places[-1]
+        return places, base
+
+    def own_width(self, bodies, at, places, base):
+        following = bodies[at + 1 : at + 2]
+        if not following or following[0][1]["kind"] != "result_boundary":
+            return max(places) + 1
+        # A projection has a port for each column and each hidden ORDER helper, and so have the
+        # inputs of the first boundary over it. Each boundary's outputs, and the inputs of each
+        # later one, are the columns alone.
+        ports = [self.cte_terminals[encoded(b[1])] for b in bodies[at : at + 2]]
+        names = [
+            [text for token, text in b[2] if token["role"] == "label"]
+            for b in bodies[at : at + 2]
+        ]
+        first, outputs = (
+            port[0]["position"] - self.place(name[0])
+            for port, name in zip(ports, names, strict=True)
+        )
+        roles = {token["role"] for token, _ in following[0][2]}
+        stages = sum(
+            not roles.isdisjoint(kind)
+            for kind in ({"distinct", "distinct_group_by"}, {"order_by"}, {"limit"})
+        )
+        hidden = len(ports[0]) - len(places)
+        own, rest = divmod((outputs - first) // 2 - hidden, stages)
+        _need(rest == 0 and own > max(places), "the columns of a projection")
+        return own
+
+    def next_place(self):
+        """The place that the next label says."""
+        return self.place(
+            next(
+                text
+                for token, text in self.lexical[self.cursor :]
+                if token["role"] == "label"
+            )
+        )
+
+    def counted(self, kind, counts, reference):
+        """The next `kind`, past the left-out columns before it."""
+        _reference(reference)
+        gap = reference["position"] - counts[kind]
+        _need(
+            reference["kind"] == kind and 0 <= gap <= counts["left_out"],
+            "a counted column",
+        )
+        counts[kind] += gap
+        counts["left_out"] -= gap
+        return reference
 
     def next_row_definition(self):
         while self.row_definition_count[0] in self.source_definition_positions:
@@ -1338,9 +1703,8 @@ class _FixedDecoder(
         self.row_case_premise()
         self.take("syntax", "with", "WITH ", self.ref("selected_plan", 0))
         while True:
-            index = len(self.row_ctes)
             separator = None
-            if index:
+            if self.row_ctes:
                 separator, _ = self.take("syntax", "cte_separator", ", ")
             name_token, name = self.take("identifier", "cte_name")
             self.condition_cte[0] = name
@@ -1353,92 +1717,68 @@ class _FixedDecoder(
                     "result_boundary",
                     "set_body",
                     "values_body",
-                },
+                }
+                or self.is_first(name),
                 "a generated CTE binds a select block, one JOIN, a result, SET or VALUES",
             )
-            _need(name == f"p{index}" and name not in self.row_ctes, "stage CTE name")
+            if self.is_first(name):
+                _need(
+                    separator is None or separator["subject"] == block, "CTE separator"
+                )
+                self.row_ctes[name] = self.first_select(name, block)
+                if self.peek() != "cte_separator":
+                    break
+                continue
+            ahead = self.cte_number(name) - self.cte_last
+            _need(ahead == 1 or ahead > 1 and self.columns_left_out, "stage CTE name")
+            self.cte_last += ahead
+            self.ports_skipped |= ahead > 1
+            self.row_counts["left_out"] += self.skipped.get(name, 0)
             _need(separator is None or separator["subject"] == block, "CTE separator")
-            self.take("syntax", "cte_columns_open", " (", block)
-            header_start = self.cursor
-            header = []
-            header_names = []
-            header_carriers: dict[int, list[Any]] = {}
-            header_ordinal = None
-            while True:
-                terminal_separator = None
-                if header:
-                    terminal_separator, _ = self.take(
-                        "syntax", "terminal_separator", ", "
-                    )
-                token, text = self.take("identifier", "terminal_column")
-                _need(
-                    text == f"c{len(header)}"
-                    if block["kind"] != "join"
-                    else re.fullmatch(r"c[0-9]+", text) is not None,
-                    "declared terminal name",
+            _need(encoded(block) in self.cte_terminals, "an undeclared CTE")
+            header = self.cte_terminals[encoded(block)]
+            _need(
+                bool(header)
+                and all(
+                    token["kind"] in {"stage_port", "result_port", "join_port"}
+                    for token in header
                 )
-                header_names.append(text)
-                _need(
-                    token["subject"]["kind"]
-                    in {"stage_port", "result_port", "join_port"},
-                    "declared terminal kind",
-                )
-                _need(
-                    terminal_separator is None
-                    or terminal_separator["subject"] == token["subject"],
-                    "terminal separator",
-                )
-                _need(token["subject"] not in header, "duplicate declared terminal")
-                header.append(token["subject"])
-                # Phase71 S08: a nested group's array columns follow its count,
-                # and a collected terminal's ordinal closes the header.
-                carriers = []
-                while self.following("terminal_separator", "collect_carrier_column"):
-                    carrier_separator, _ = self.take(
-                        "syntax", "terminal_separator", ", "
-                    )
-                    carrier, carrier_name = self.take(
-                        "identifier", "collect_carrier_column"
-                    )
-                    _need(
-                        carrier_name
-                        == (
-                            f"{text}_{len(carriers)}"
-                            if block["kind"] == "join"
-                            else f"c{len(header) - 1}_{len(carriers)}"
-                        )
-                        and carrier_separator["subject"] == carrier["subject"]
-                        and carrier["subject"]["kind"] == "export",
-                        "declared nested carrier column",
-                    )
-                    carriers.append(carrier["subject"])
-                if carriers:
-                    header_carriers[len(header) - 1] = carriers
-                if self.following("terminal_separator", "ordinal_column"):
-                    ordinal_separator, _ = self.take(
-                        "syntax", "terminal_separator", ", "
-                    )
-                    ordinal, ordinal_name = self.take("identifier", "ordinal_column")
-                    _need(
-                        ordinal_name == f"c{len(header)}"
-                        and ordinal_separator["subject"] == ordinal["subject"]
-                        and ordinal["subject"]["kind"] == "relation_order",
-                        "declared collect ordinal column",
-                    )
-                    header_ordinal = ordinal["subject"]
-                    break
-                if self.peek() != "terminal_separator":
-                    break
-            header_tokens = self.lexical[header_start : self.cursor]
-            self.take("syntax", "cte_body_open", ") AS (", block)
+                and len({encoded(token) for token in header}) == len(header),
+                "declared terminals",
+            )
+            # Only the columns of VALUES and of a table function have no label of their own.
+            header_tokens: list[Any] = []
+            opening = " AS ("
+            if self.peek() == "cte_columns_open":
+                _need(block["kind"] == "values_body", "a needless CTE column list")
+                opening = ") AS ("
+                self.take("syntax", "cte_columns_open", " (", block)
+                header_start = self.cursor
+                for position, terminal in enumerate(header):
+                    if position:
+                        self.take("syntax", "terminal_separator", ", ", terminal)
+                    self.take("identifier", "terminal_column", f"c{position}", terminal)
+                header_tokens = self.lexical[header_start : self.cursor]
+            stored = self.asof_stored(block)
+            if block["kind"] == "set_body":
+                # `set_select` tells whether this set is one that is stored.
+                stored = self.lexical[self.cursor][1].endswith(" AS MATERIALIZED (")
+                self.set_stored = stored
+            if stored:
+                opening = opening.replace(" AS (", " AS MATERIALIZED (")
+            self.take("syntax", "cte_body_open", opening, block)
+            if self.ports_skipped and header[0]["kind"] == "result_port":
+                self.ports_skipped = False
+                self.row_counts["result"] = header[0]["position"] - self.next_place()
             body_start, range_start = self.cursor, len(self.expected_ranges)
+            self.body_start = body_start
             self.row_scopes.append(("cte_definition", block, "R03", "naming", None))
             self.row_scopes.extend(
                 ("terminal_column", terminal, "R03", "naming", None)
                 for terminal in header
             )
             self.row_ctes[name] = (
-                self.join_select(block, header, header_names)
+                self.join_select(block, header)
                 if block["kind"] == "join"
                 else self.result_select(block, False, header)
                 if block["kind"] == "result_boundary"
@@ -1447,11 +1787,6 @@ class _FixedDecoder(
                 else self.values_select(block, False, header)
                 if block["kind"] == "values_body"
                 else self.row_select(block, False, header)
-            )
-            _need(
-                self.row_ctes[name].get("carriers", {}) == header_carriers
-                and self.row_ctes[name].get("ordinal") == header_ordinal,
-                "a CTE header declares exactly its body's nested and ordinal columns",
             )
             self.every_row(block, self.row_ctes[name])
             self.cte_copies.append(
@@ -1468,6 +1803,9 @@ class _FixedDecoder(
                 break
         self.condition_cte[0] = None
         final_token, _ = self.take("syntax", "with_body", " ")
+        origin = self.document["columns"][0]["correspondence"].get("computed_origin")
+        if self.ports_skipped and origin is not None:
+            self.row_counts["result"] = origin["terminal"]["position"]
         final_block = final_token["subject"]
         _need(
             final_block["kind"]

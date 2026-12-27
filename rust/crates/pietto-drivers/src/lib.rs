@@ -21,6 +21,8 @@
 
 #[cfg(feature = "duckdb")]
 pub mod duckdb;
+#[cfg(any(feature = "mysql", feature = "postgres"))]
+mod handshake;
 pub mod in_process;
 #[cfg(feature = "mysql")]
 pub mod mysql;

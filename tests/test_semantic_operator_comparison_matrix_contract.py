@@ -62,20 +62,27 @@ def test_binary_numeric_decimal_modulo_and_division_matrix_preserves_behavior() 
             assert value.kind == "known"
             assert value.resolved_type.kind == "builtin"
             assert value.resolved_type.name == type_name
-            assert value.nullability == "unknown"
+            assert value.nullability == (
+                "nullable" if right in ("weight", "discount") else "non_null"
+            )
             assert diagnostics == ()
 
-    value, diagnostics = expression_facts("amount % tax")
-    assert value.kind == "known"
-    assert value.resolved_type.name == "Int"
-    assert value.nullability == "unknown"
-    assert diagnostics == ()
+    for expression, type_name in (
+        ("amount % tax", "Int"),
+        ("price % discount", "Decimal"),
+        ("price % amount", "Decimal"),
+        ("amount % price", "Decimal"),
+    ):
+        value, diagnostics = expression_facts(expression)
+        assert value.kind == "known"
+        assert value.resolved_type.name == type_name
+        assert value.nullability == "nullable"
+        assert diagnostics == ()
 
     for expression, operator, detail in (
-        # Beside a Float that is no literal, no Int rewrite exists.
-        ("score + price", "+", _DECIMAL_FLOAT_VALUE.format("Float", "Decimal")),
-        ("price - score", "-", _DECIMAL_FLOAT_VALUE.format("Decimal", "Float")),
-        ("price * score", "*", _DECIMAL_FLOAT_VALUE.format("Decimal", "Float")),
+        ("score + price", "+", f"{_FLOAT_DECIMAL}; write score + Float(price)"),
+        ("price - score", "-", f"{_DECIMAL_FLOAT}; write Float(price) - score"),
+        ("price * score", "*", f"{_DECIMAL_FLOAT}; write Float(price) * score"),
         (
             "status + status",
             "+",
@@ -93,18 +100,17 @@ def test_binary_numeric_decimal_modulo_and_division_matrix_preserves_behavior() 
             "expected numeric operands; use `concat(...)` with `Text(n)` to join "
             "Text values",
         ),
-        # A number of unknown type is no Int, which `Text(n)` alone takes.
-        (
-            "price / 2 + status",
-            "+",
-            "expected numeric operands; use `concat(...)` to join Text values",
-        ),
         # A Decimal beside a Text is not a numeric pair.
+        ("price * 2 + status", "+", "expected numeric operands"),
         ("status + price", "+", "expected numeric operands"),
         ("active * amount", "*", "expected numeric operands"),
         ("score % amount", "%", "expected Int operands"),
         ("amount % score", "%", "expected Int operands"),
-        ("price % price", "%", "expected Int operands"),
+        (
+            "price % score",
+            "%",
+            _QUOTIENT_FLOAT.format("Decimal", "Float", "Float(price) % score"),
+        ),
     ):
         value, diagnostics = expression_facts(expression)
         assert value.kind == "unknown"
@@ -115,7 +121,10 @@ def test_binary_numeric_decimal_modulo_and_division_matrix_preserves_behavior() 
     for left in ("amount", "score", "price", "status", "active"):
         for right in ("amount", "score", "price", "status", "active"):
             value, diagnostics = expression_facts(f"{left} / {right}")
-            assert value.nullability == "unknown"
+            # By a field, which can be 0.
+            assert value.nullability == (
+                "nullable" if value.kind == "known" else "unknown"
+            )
             if {left, right} <= {"amount", "score"}:
                 # SQL division: Int / Int truncates to Int; a Float gives Float.
                 assert value.kind == "known"
@@ -126,9 +135,21 @@ def test_binary_numeric_decimal_modulo_and_division_matrix_preserves_behavior() 
                     (_INT_DIVISION,) if left == right == "amount" else ()
                 )
             elif {left, right} <= {"amount", "score", "price"}:
-                # Decimal division keeps its deferred unknown result.
-                assert value.kind == "unknown"
-                assert diagnostics == ()
+                # Exact Decimal division takes no Float.
+                if "score" in (left, right):
+                    names = (
+                        ("Decimal", "Float", "Float(price) / score")
+                        if left == "price"
+                        else ("Float", "Decimal", "score / Float(price)")
+                    )
+                    detail = _QUOTIENT_FLOAT.format(*names)
+                    assert value.kind == "unknown"
+                    assert diagnostics == (
+                        ("PIE-S2105", f"Invalid operands for operator /: {detail}"),
+                    )
+                else:
+                    assert value.resolved_type.name == "Decimal"
+                    assert [code for code, _ in diagnostics] == ["PIE-S2114"]
             else:
                 assert value.kind == "unknown"
                 assert diagnostics == (
@@ -140,18 +161,18 @@ def test_binary_numeric_decimal_modulo_and_division_matrix_preserves_behavior() 
 
 
 _DECIMAL_FLOAT = (
-    "a Decimal does not mix with a Float in `+`, `-` or `*`, here {} and {}; there is "
-    "no Decimal literal: rewrite the algebra with Int numbers, such as "
-    "`x * 10000 > y` for `x > y * 0.0001`"
+    "a Decimal does not mix with a Float in `+`, `-` or `*`, here Decimal and Float"
 )
-_DECIMAL_FLOAT_VALUE = (
-    "a Decimal does not mix with a Float in `+`, `-` or `*`, here {} and {}; no form "
-    "mixes a Decimal with a Float today, and neither converts to the other"
+_FLOAT_DECIMAL = (
+    "a Decimal does not mix with a Float in `+`, `-` or `*`, here Float and Decimal"
+)
+_QUOTIENT_FLOAT = (
+    "a Decimal does not mix with a Float in `/` or `%`, here {} and {}; write {}"
 )
 _INT_DIVISION = (
     "PIE-S2106",
     "`/` of two Int values truncates in SQL (`7 / 2` is 3, not 3.5); "
-    "write `Float(x) / y` for a fractional result",
+    "write `Float(x) / y`, or `Decimal(x) / y` except on SQLite, for a fractional result",
 )
 _NONE_OPTION = (
     "PIE-S2107",
@@ -170,7 +191,7 @@ def test_bool_operator_matrix_preserves_current_behavior() -> None:
         value, diagnostics = expression_facts(f"active {operator} active")
         assert value.kind == "known"
         assert value.resolved_type.name == "Bool"
-        assert value.nullability == "unknown"
+        assert value.nullability == "non_null"
         assert diagnostics == ()
         for left, right in (("active", "amount"), ("amount", "active")):
             value, diagnostics = expression_facts(f"{left} {operator} {right}")
@@ -178,7 +199,8 @@ def test_bool_operator_matrix_preserves_current_behavior() -> None:
             assert diagnostics == (
                 (
                     "PIE-S2105",
-                    f"Invalid operands for operator {operator}: expected Bool operands",
+                    f"Invalid operands for operator {operator}: expected Bool operands; "
+                    "a condition is a test: write `amount != 0`",
                 ),
             )
         for left, right in (
@@ -204,7 +226,9 @@ def test_comparison_between_and_is_null_boundaries_preserve_behavior() -> None:
     ):
         value, diagnostics = expression_facts(expression)
         assert value.resolved_type.name == "Bool"
-        assert value.nullability == "unknown"
+        assert value.nullability == (
+            "nullable" if "order_date" in expression else "non_null"
+        )
         assert diagnostics == ()
 
     number = "compare a number with a number, such as an unquoted literal"
@@ -250,7 +274,7 @@ def test_comparison_between_and_is_null_boundaries_preserve_behavior() -> None:
     # One null bound may be FALSE: the test is a Bool the other bound decides.
     value, diagnostics = expression_facts("None <= amount <= 5")
     assert value.resolved_type.name == "Bool"
-    assert value.nullability == "unknown"
+    assert value.nullability == "nullable"
     assert diagnostics == ()
     value, diagnostics = expression_facts("created_at is None")
     assert value.resolved_type.name == "Bool"
@@ -261,8 +285,7 @@ def test_comparison_between_and_is_null_boundaries_preserve_behavior() -> None:
 def test_a_null_arithmetic_operand_takes_the_type_of_the_other_operand() -> None:
     """A null operand of `+`, `-`, `*`, `/` or `%` takes the other operand's
     type, which the operator must take, and the expression, always null, is
-    of the type the operator gives two operands of that type (a quotient with
-    a `Decimal` operand has none). Before, a null operand switched the operand
+    of the type the operator gives two operands of that type. Before, a null operand switched the operand
     check off, so `status + null` passed and emitted SQL that PostgreSQL
     rejects; and the expression stayed of unknown type, so `trim(null % f)`
     passed too."""
@@ -270,6 +293,8 @@ def test_a_null_arithmetic_operand_takes_the_type_of_the_other_operand() -> None
         ("amount + None", "Int"),
         ("None - score", "Float"),
         ("price * None", "Decimal"),
+        ("None / price", "Decimal"),
+        ("price % None", "Decimal"),
         ("amount % None", "Int"),
     ):
         value, diagnostics = expression_facts(expression)
@@ -280,7 +305,6 @@ def test_a_null_arithmetic_operand_takes_the_type_of_the_other_operand() -> None
         ), expression
         assert diagnostics == (), expression
     for expression, operator in (
-        ("None / price", None),
         ("None + None", "+"),
         ("-None", "-"),
     ):
@@ -288,17 +312,13 @@ def test_a_null_arithmetic_operand_takes_the_type_of_the_other_operand() -> None
         assert value.kind == "unknown"
         # Check passes an operator over None only; PostgreSQL cannot type it.
         assert diagnostics == (
-            ()
-            if operator is None
-            else (
-                (
-                    "PIE-S2385",
-                    "Single-file SQL emission is unavailable because PostgreSQL "
-                    f"cannot type operator {operator} when every operand is None; "
-                    "this warning does not change check's exit status, but "
-                    "emit-sql will refuse this relation.",
-                ),
-            )
+            (
+                "PIE-S2385",
+                "Single-file SQL emission is unavailable because PostgreSQL "
+                f"cannot type operator {operator} when every operand is None; "
+                "this warning does not change check's exit status, but "
+                "emit-sql will refuse this relation.",
+            ),
         ), expression
 
     for expression, operator, expected in (
@@ -311,10 +331,10 @@ def test_a_null_arithmetic_operand_takes_the_type_of_the_other_operand() -> None
         (
             "order_date * None",
             "*",
-            "a Date takes no arithmetic, and no Date interval exists; read its parts "
-            "with year, quarter, month, day, weekday, day_of_year, iso_year, iso_week or "
-            "date_trunc, move it by months with add_months, or count the whole months "
-            "between two with months_between",
+            "a Date takes only `+` and `-` of whole days, and `-` of another Date; "
+            "write `d + days(n)` to move it, add_months to move it by months, or read "
+            "its parts with year, quarter, month, day, weekday, day_of_year, iso_year, "
+            "iso_week or date_trunc",
         ),
         ("None / status", "/", "numeric operands"),
     ):
@@ -347,7 +367,11 @@ def test_membership_mixes_decimal_with_int_as_its_comparisons_do() -> None:
             "nullable",
             (_NONE_NOT_IN_OPTION,),
         ),
-        ("price in (amount + 1)", "unknown", ()),
+        ("price in (amount + 1)", "non_null", ()),
+        # A number constant takes the type of the value it is compared with.
+        ("price in (2.5)", "non_null", ()),
+        ("amount in (2.5, 1)", "non_null", ()),
+        ("score not in (1)", "non_null", ()),
     ):
         value, diagnostics = expression_facts(expression)
         assert value.kind == "known", expression
@@ -355,21 +379,20 @@ def test_membership_mixes_decimal_with_int_as_its_comparisons_do() -> None:
         assert value.nullability == nullability, expression
         assert diagnostics == warnings, expression
 
-    for expression, operator in (
-        ("price in (2.5)", "in"),
-        ("score in (price)", "in"),
-        ("amount in (2.5, 1)", "in"),
-        ('price in (1, "x")', "in"),
-        ("score not in (1)", "not in"),
-        ("price in (amount, score)", "in"),
+    one_type = "expected same canonical membership operands"
+    mixed = "a Decimal does not mix with a Float, here {}; write Float(price) for price"
+    for expression, operator, rule in (
+        ("score in (price)", "in", mixed.format("Float and Decimal")),
+        ('price in (1, "x")', "in", one_type),
+        ("score not in (amount)", "not in", one_type),
+        ("price in (amount, score)", "in", mixed.format("Decimal and Float")),
     ):
         value, diagnostics = expression_facts(expression)
         assert value.kind == "unknown"
         assert diagnostics == (
             (
                 "PIE-S2105",
-                f"Invalid operands for operator {operator}: "
-                "expected same canonical membership operands",
+                f"Invalid operands for operator {operator}: {rule}",
             ),
         ), expression
 
@@ -516,7 +539,7 @@ def test_a_division_of_two_ints_warns_that_it_truncates() -> None:
             "PIE-S2106",
             "warning",
             "`/` of two Int values truncates in SQL (`7 / 2` is 3, not 3.5); "
-            "write `Float(x) / y` for a fractional result",
+            "write `Float(x) / y`, or `Decimal(x) / y` except on SQLite, for a fractional result",
             line,
             column,
         )
@@ -626,27 +649,28 @@ def test_type_alias_operands_read_as_their_base_type() -> None:
     # Arithmetic, unary +/-, and/or and in read an alias (alias chains included)
     # as the builtin type it expands to; the result is that base type (Bool for
     # in), and every pair the base types refuse stays refused alike.
-    unknown = "unknown"
     non_null = "non_null"
     for expression, expected in (
-        ("age + 1", ("known", "Int", unknown)),
-        ("1 + age", ("known", "Int", unknown)),
-        ("age - bonus", ("known", "Int", unknown)),
-        ("age * 2", ("known", "Int", unknown)),
-        ("age % 7", ("known", "Int", unknown)),
+        ("age + 1", ("known", "Int", non_null)),
+        ("1 + age", ("known", "Int", non_null)),
+        ("age - bonus", ("known", "Int", non_null)),
+        ("age * 2", ("known", "Int", non_null)),
+        ("age % 7", ("known", "Int", non_null)),
         ("-age", ("known", "Int", non_null)),
         ("+age", ("known", "Int", non_null)),
-        ("amount + fee", ("known", "Decimal", unknown)),
-        ("amount - 1", ("known", "Decimal", unknown)),
-        ("1 + amount", ("known", "Decimal", unknown)),
-        ("amount * fee", ("known", "Decimal", unknown)),
-        ("amount * 2", ("known", "Decimal", unknown)),
+        ("amount + fee", ("known", "Decimal", non_null)),
+        ("amount - 1", ("known", "Decimal", non_null)),
+        ("1 + amount", ("known", "Decimal", non_null)),
+        ("amount * fee", ("known", "Decimal", non_null)),
+        ("amount * 2", ("known", "Decimal", non_null)),
+        ("amount / fee", ("known", "Decimal", "nullable")),
+        ("amount % 2", ("known", "Decimal", non_null)),
         ("-amount", ("known", "Decimal", non_null)),
-        ("cash + amount", ("known", "Decimal", unknown)),
-        ("ratio * 2.5", ("known", "Float", unknown)),
-        ("age + ratio", ("known", "Float", unknown)),
-        ("flag and flag", ("known", "Bool", unknown)),
-        ("flag or flag", ("known", "Bool", unknown)),
+        ("cash + amount", ("known", "Decimal", non_null)),
+        ("ratio * 2.5", ("known", "Float", non_null)),
+        ("age + ratio", ("known", "Float", non_null)),
+        ("flag and flag", ("known", "Bool", non_null)),
+        ("flag or flag", ("known", "Bool", non_null)),
         ("amount in (age, 1)", ("known", "Bool", non_null)),
         ("cash not in (bonus)", ("known", "Bool", non_null)),
         ("age in (fee, cash)", ("known", "Bool", non_null)),
@@ -657,19 +681,28 @@ def test_type_alias_operands_read_as_their_base_type() -> None:
         assert facts == (expected, warnings), expression
         assert facts == _alias_operand_facts(expression, aliased=False), expression
 
-    refused = ("unknown", "<unknown>", unknown)
+    refused = ("unknown", "<unknown>", "unknown")
     for expression, operator, detail in (
-        ("amount % 2", "%", "expected Int operands"),
-        ("1.0 + amount", "+", _DECIMAL_FLOAT.format("Float", "Decimal")),
+        (
+            "amount % ratio",
+            "%",
+            _QUOTIENT_FLOAT.format("Decimal", "Float", "Float(amount) % ratio"),
+        ),
+        ("ratio + amount", "+", f"{_FLOAT_DECIMAL}; write ratio + Float(amount)"),
         ("doc + 1", "+", "expected numeric operands"),
         ("flag + 1", "+", "expected numeric operands"),
-        ("age and flag", "and", "expected Bool operands"),
+        (
+            "age and flag",
+            "and",
+            "expected Bool operands; a condition is a test: write `age != 0`",
+        ),
         ("age % ratio", "%", "expected Int operands"),
         ("ratio in (age)", "in", "expected same canonical membership operands"),
         (
             "amount not in (ratio)",
             "not in",
-            "expected same canonical membership operands",
+            "a Decimal does not mix with a Float, here Decimal and Float; write "
+            "Float(amount) for amount",
         ),
     ):
         facts = _alias_operand_facts(expression, aliased=True)

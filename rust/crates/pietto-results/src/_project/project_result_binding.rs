@@ -16,22 +16,23 @@
 use std::sync::Arc;
 
 use pietto_emit::_project::project_scalar_meaning::{
-    _source_entry, Meaning, STATEMENT_CLOCK, ScalarMeaningBundle, ScalarMeaningEntry,
-    ScalarMeaningError, verify_law,
+    _source_entry, Meaning, ScalarMeaningBundle, ScalarMeaningEntry, ScalarMeaningError, verify_law,
 };
 use pietto_emit::_project::project_sql_emission_ast::{OrCompiled, SQLColumn};
 use pietto_emit::_project::project_sql_emission_contract::BoundField;
+use pietto_emit::_project::project_sql_emission_enums as enums;
 use pietto_emit::_project::project_sql_emission_inspection::{
     InspectionArtifact, InspectionColumn,
 };
 use pietto_emit::_project::project_sql_emission_rows::{
-    Dict, Realization, field_realization, signed_range,
+    Dict, Realization, declared_text, field_realization, signed_range,
 };
 use pietto_emit::py::{
     BoolOrStr, SQLColumnOrSQLLiteralColumn as C, SQLSelectOrSQLRowQueryOrSQLJoinQuery as Q,
     TimestampMeaningOrUUIDMeaning as Law,
 };
 use pietto_plan::_project::project_sql_plan::Raised;
+use pietto_project_base::_project::project_verification_scope::Proven;
 use pietto_project_core::_project::model::{
     ProjectResolvedType, ProjectResolvedTypeKind, ProjectRowFieldNullability,
 };
@@ -75,6 +76,8 @@ pub struct TextObservation {
     pub collation: String,
     pub padding: String,
     pub storage_length: Option<i64>,
+    /// The labels of an `enum`, whose values are no other text.
+    pub labels: Option<Vec<String>>,
 }
 
 /// py: `_project/project_result_binding.py:41`
@@ -220,7 +223,7 @@ impl ProducerFieldBinding {
             kind: self
                 .field
                 .canonical()
-                .map_or("", |canonical| canonical.name.as_str()),
+                .map_or("", |canonical| scalar_name(canonical)),
             nullable: self.nullable,
             observation: &self.observation,
         }
@@ -279,6 +282,8 @@ pub struct ProducerResultBinding {
     pub fields: Vec<Bound>,
     pub projection: Option<Upward>,
     pub output: Option<Arc<GeneralOutput>>,
+    /// It passed the complete check beside its own contract and artifact.
+    pub proven: Proven,
 }
 
 /// py: `_project/project_result_binding.py:94`
@@ -363,6 +368,7 @@ pub fn bind_producer(
         fields,
         projection,
         output,
+        proven: Default::default(),
     });
     verify_producer_binding(&binding, contract, artifact)?;
     Ok(binding)
@@ -429,6 +435,18 @@ pub fn _bound(
 /// py: `_project/project_result_binding.py:182`
 /// Recheck upstream first, including a coordinated binding/Arrow corruption.
 pub fn verify_producer_binding(
+    binding: &ProducerResultBinding,
+    contract: &Arc<PiettoResultContract>,
+    artifact: &InspectionArtifact,
+) -> Result<(), Raise> {
+    let check = || _verify_producer_binding(binding, contract, artifact);
+    if !Arc::ptr_eq(&binding.contract, contract) || !same_artifact(&binding.artifact, artifact) {
+        return check();
+    }
+    (binding.proven).once("project_result_binding.verify_producer_binding", check)
+}
+
+fn _verify_producer_binding(
     binding: &ProducerResultBinding,
     contract: &Arc<PiettoResultContract>,
     artifact: &InspectionArtifact,
@@ -514,7 +532,7 @@ pub fn _verify_nested(
                 "'NestedShape' object has no attribute 'canonical'",
             )));
         };
-        if !CHILD_KINDS.contains(&canonical.name.as_str()) {
+        if !CHILD_KINDS.contains(&scalar_name(canonical)) {
             return fail("PRODUCER_UNSUPPORTED");
         }
     }
@@ -571,13 +589,27 @@ pub fn _verify_nested(
     Ok(())
 }
 
-/// `meaning.law` of a reached meaning (the statement clock's or the source entry's).
-pub fn law_of(meaning: &Meaning) -> Law {
-    match meaning {
-        Meaning::Clock => Law::TimestampMeaning(STATEMENT_CLOCK.law.clone()),
-        Meaning::UuidParameter(_) => Law::UUIDMeaning(Arc::new(Default::default())),
-        Meaning::Entry(entry) => entry.law.clone(),
+/// The name of a leaf's type, `Text` for an `enum`: a result carries its labels.
+pub fn scalar_name(canonical: &ProjectResolvedType) -> &str {
+    match canonical.kind {
+        ProjectResolvedTypeKind::Enum => "Text",
+        _ => canonical.name.as_str(),
     }
+}
+
+/// The labels of a shown `enum`'s domain.
+pub fn text_labels(domain: &Dict) -> Option<Vec<String>> {
+    match domain.get("labels")? {
+        Value::Array(labels) => (labels.iter())
+            .map(|label| str_of(label).map(str::to_owned))
+            .collect(),
+        _ => None,
+    }
+}
+
+/// `meaning.law` of a reached meaning.
+pub fn law_of(meaning: &Meaning) -> Law {
+    meaning.law()
 }
 
 /// `_verify_leaf(contract, family, storages, general, ordinal, bound, leaf, bound.column)`: reads
@@ -601,7 +633,7 @@ fn leaf_law(
     let (realized, decimal_fact, source) = match (&bound.column, general) {
         (ProducerColumn::Output(column), true) => (column.realization.clone(), None, None),
         (column, false) if let Some(source) = column.source_field() => (
-            field_realization(source),
+            field_realization(source).map(|realized| enums::shown(&realized, family)),
             source
                 .decimal
                 .as_ref()
@@ -704,7 +736,7 @@ pub fn _verify_leaf(
         return unsupported();
     };
     let expected_keys: &[&str] = match tag {
-        "Timestamp" => &["kind", "fractional_seconds"],
+        "Timestamp" | "Instant" => &["kind", "fractional_seconds"],
         "Decimal" => &["kind", "precision", "scale"],
         "Text" if storage == "my_varchar" => &["kind", "length"],
         "Bytes" if storage == "my_varbinary" => &["kind", "length"],
@@ -714,8 +746,13 @@ pub fn _verify_leaf(
         BoolOrStr::Bool(_) => true,
         BoolOrStr::Str(text) => general && text == "unknown",
     };
-    if canonical.kind != ProjectResolvedTypeKind::Builtin
-        || canonical.name != tag
+    let known = match canonical.kind {
+        ProjectResolvedTypeKind::Builtin => true,
+        ProjectResolvedTypeKind::Enum => text_labels(&realized.domain).is_some(),
+        _ => false,
+    };
+    if !known
+        || scalar_name(canonical) != tag
         || !same_keys(&realized.storage, expected_keys)
         || !nullable_known
         || !(matches!(nullability, N::Nullable | N::NonNull)
@@ -766,28 +803,24 @@ pub fn _verify_leaf(
             );
         }
         "Text" => {
-            let expected = if family == "postgres" {
-                ("UTF8", "C", "NO PAD")
+            let profile = if family == "postgres" {
+                "postgres"
             } else {
-                ("utf8mb4", "utf8mb4_0900_bin", "NO PAD")
+                "mysql"
             };
+            let named = |key| d.get(key).and_then(str_of).unwrap_or_default().into();
             let maximum = d.get("max_characters").and_then(int_of);
             // A template's width also reads null until a binding fixes it.
             let unbounded = storage == "pg_text"
                 && !realized.binding
                 && d.get("max_characters") == Some(&Value::Null);
             let length = realized.storage.get("length");
-            if !same_keys(
-                d,
-                &["kind", "max_characters", "encoding", "collation", "padding"],
-            ) || d.get("kind").and_then(str_of) != Some("text")
+            let mut keys = vec!["kind", "max_characters", "encoding", "collation", "padding"];
+            keys.extend((canonical.kind == ProjectResolvedTypeKind::Enum).then_some("labels"));
+            if !same_keys(d, &keys) || d.get("kind").and_then(str_of) != Some("text")
                 || !(unbounded || maximum.is_some_and(|m| m >= 0))
-                || (d.get("encoding"), d.get("collation"), d.get("padding"))
-                    != (
-                        Some(&s(expected.0)),
-                        Some(&s(expected.1)),
-                        Some(&s(expected.2)),
-                    )
+                // A column's own collation decides no value: SQL that compares writes the binary one.
+                || !declared_text(profile, d)
                 || (storage == "my_varchar"
                     && !length
                         .and_then(int_of)
@@ -798,10 +831,11 @@ pub fn _verify_leaf(
             text = Some(TextObservation {
                 // No text reaches a width past an i64, so the reader observes none there.
                 max_characters: maximum.and_then(|m| i64::try_from(m).ok()),
-                encoding: expected.0.into(),
-                collation: expected.1.into(),
-                padding: expected.2.into(),
+                encoding: named("encoding"),
+                collation: named("collation"),
+                padding: named("padding"),
                 storage_length: length.and_then(int_of).map(|l| l as i64),
+                labels: text_labels(d),
             });
             (domain, carrier) = ("text", "str");
         }
@@ -872,6 +906,21 @@ pub fn _verify_leaf(
                 return domain_error();
             }
             (domain, carrier) = ("date", "date");
+        }
+        // The type itself says UTC: no source has to.
+        "Instant" => {
+            let fraction = realized.storage.get("fractional_seconds").and_then(int_of);
+            if !dict_is(d, &[("kind", s("instant"))]) || fraction != Some(6) {
+                return domain_error();
+            }
+            (domain, carrier) = ("instant", "datetime");
+            fractional_seconds = Some(6);
+        }
+        "Duration" => {
+            if !dict_is(d, &[("kind", s("duration")), ("unit", s("microsecond"))]) {
+                return domain_error();
+            }
+            (domain, carrier) = ("duration", "int");
         }
         "Timestamp" | "UUID" => {
             let Some(law) = entry_law()? else {
@@ -1025,6 +1074,8 @@ pub fn _storages(family: &str, general: bool) -> Vec<(&'static str, Vec<&'static
             ("Decimal", &["pg_numeric"]),
             ("Date", &["pg_date"]),
             ("Timestamp", &["pg_timestamp"]),
+            ("Duration", &["pg_int8"]),
+            ("Instant", &["pg_timestamptz"]),
             ("UUID", &["pg_uuid"]),
             ("Bytes", &["pg_bytea"]),
             ("Json", &["pg_json", "pg_jsonb"]),
@@ -1037,6 +1088,8 @@ pub fn _storages(family: &str, general: bool) -> Vec<(&'static str, Vec<&'static
             ("Decimal", &["my_decimal"]),
             ("Date", &["my_date"]),
             ("Timestamp", &["my_datetime"]),
+            ("Instant", &["my_datetime"]),
+            ("Duration", &[]),
             ("UUID", &["my_uuid_bytes"]),
             ("Bytes", &["my_blob", "my_varbinary"]),
             ("Json", &["my_json"]),
@@ -1053,11 +1106,13 @@ pub fn _storages(family: &str, general: bool) -> Vec<(&'static str, Vec<&'static
             ("Decimal", &["arrow_decimal128"]),
             ("Date", &["arrow_date32"]),
             ("Timestamp", &["arrow_timestamp_us"]),
+            ("Instant", &["arrow_timestamp_us_utc"]),
+            ("Duration", &["arrow_int64"]),
         ],
         _ => &[],
     };
     let widened = |tag: &str| match (general && family == "mysql", tag) {
-        (true, "Int") => Some("my_signed_int"),
+        (true, "Int" | "Duration") => Some("my_signed_int"),
         (true, "Bool") => Some("my_signed_bool"),
         (true, "Text") => Some("my_utf8mb4_text"),
         _ => None,
@@ -1087,6 +1142,7 @@ mod tests {
             )
         );
         assert_eq!(general[1], ("Bool", vec!["my_bool01", "my_signed_bool"]));
+        assert!(general.contains(&("Duration", vec!["my_signed_int"])));
         assert_eq!(general[3], ("Text", vec!["my_varchar", "my_utf8mb4_text"]));
         assert_eq!(_storages("mysql", false)[0].1.len(), 3);
         assert_eq!(

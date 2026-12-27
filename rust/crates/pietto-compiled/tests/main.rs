@@ -11,6 +11,7 @@ mod thread_hook;
 // reference (`object.__setattr__` on it in Python).
 #[path = "../../pietto-emit/tests/forge/mod.rs"]
 mod forge;
+use forge::recorded_orders;
 
 #[path = "compile_cases.rs"]
 mod compile_cases;
@@ -24,6 +25,8 @@ mod forge_l5fp_plan1;
 mod lowering;
 #[path = "nested.rs"]
 mod nested;
+#[path = "reliances.rs"]
+mod reliances;
 #[path = "retained.rs"]
 mod retained;
 

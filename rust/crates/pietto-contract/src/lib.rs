@@ -13,6 +13,7 @@ pub mod columnar;
 pub mod dbt;
 pub mod draft;
 pub mod dump;
+pub mod editor;
 pub mod inventory;
 mod lex;
 pub mod project;

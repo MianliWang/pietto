@@ -14,7 +14,7 @@ use pietto_emit::_project::project_sql_emission::EmissionOutcome;
 use pietto_emit::_project::project_sql_emission_cli::{_emit_owner, _prepare_emission_context_at};
 use pietto_emit::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome;
 use pietto_exec::_project::project_execution::{
-    ExecutionError, ExecutionLimits, ExecutionRequest, MySQLAccess, PostgresAccess,
+    ExecutionError, ExecutionLimits, ExecutionRequest, MySQLAccess, PostgresAccess, Verify,
     prepare_bound_execution, prepare_execution, results_raised,
 };
 use pietto_exec::_project::project_execution_template::{
@@ -73,7 +73,7 @@ pub fn project(files: &[(&str, &str)]) -> PathBuf {
 /// `_pietto_results_product.source(target)`.
 pub fn product_source(target: &str) -> String {
     format!(
-        "shape Row:\n    id: Int\n    other: Int | None\n\
+        "shape Row:\n    id: Int\n    other: Int | None\n    id_key = unique(id)\n\
          source rows: Row = {target}.table(\"opaque.result.fixture\")\n\
          table result:\n    from rows\n    select:\n        renamed = id\n        other\n"
     )
@@ -299,6 +299,7 @@ pub fn copy_request(r: &ExecutionRequest) -> ExecutionRequest {
         route: r.route.clone(),
         postgres_adbc_deployment: r.postgres_adbc_deployment.clone(),
         postgres_deployment: r.postgres_deployment.clone(),
+        proven: Default::default(),
     }
 }
 
@@ -504,7 +505,7 @@ pub fn pg_premise(
         route: route.to_owned(),
         profile: "finite_pg_v1".to_owned(),
         basis: "EXPLICIT_MANAGED_DEPLOYMENT_PREMISE".to_owned(),
-        verify_keys: false,
+        verify: Verify::Trust,
     }
 }
 
@@ -519,7 +520,7 @@ pub fn adbc_premise(
         schemas: schemas.iter().map(|s| (*s).to_owned()).collect(),
         route: "postgres_adbc".to_owned(),
         basis: "EXPLICIT_MANAGED_DEPLOYMENT_PREMISE".to_owned(),
-        verify_keys: false,
+        verify: Verify::Trust,
     }
 }
 
@@ -533,7 +534,7 @@ pub fn mysql_premise(
         sources: artifact.fields().sources().to_vec(),
         schemas: schemas.iter().map(|s| (*s).to_owned()).collect(),
         basis: "EXPLICIT_MANAGED_DEPLOYMENT_PREMISE".to_owned(),
-        verify_keys: false,
+        verify: Verify::Trust,
     }
 }
 
@@ -561,6 +562,7 @@ impl IntoRaised
             Self::Execution(error) => error.into(),
             Self::Value(error) => Raised::value_error(&error.0),
             Self::Python(class) => Raised::new(class, ""),
+            Self::Ended(raised) => raised,
         }
     }
 }

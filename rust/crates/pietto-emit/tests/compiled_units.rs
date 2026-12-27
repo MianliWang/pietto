@@ -107,6 +107,7 @@ fn py(item: &ProjectValuesLiteral) -> String {
         ProjectValuesLiteral::Bool(flag) => title(*flag).to_owned(),
         ProjectValuesLiteral::Int(value) => format!("int:{}", value.decimal_unlimited()),
         ProjectValuesLiteral::Float(value) => format!("float:{}", value.to_bits()),
+        ProjectValuesLiteral::Decimal(value) => format!("decimal:{}", value.format_f()),
         ProjectValuesLiteral::Str(value) => format!("str:{value}"),
     }
 }
@@ -432,7 +433,8 @@ fn dummy_producer(plan: &CompiledSQLPlan) -> Producer {
 
 fn plan_of(raw: &str) -> Arc<CompiledSQLPlan> {
     let port = CompletionPortImpl;
-    let (description, _) = decode(raw.as_bytes()).expect("golden payload decodes");
+    let (description, _) =
+        decode(crate::recorded_orders::placed(raw).as_bytes()).expect("golden payload decodes");
     let root = CompiledProjectInput::new(Arc::new(description), Arc::new(Accepted)).expect("root");
     let completed = derive_compiled_semantics(&port, &root, &[], None).expect("derive");
     let ir = build_compiled_query_block_ir(&completed).expect("ir");

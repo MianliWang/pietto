@@ -523,12 +523,12 @@ pub fn _aggregate_projection_diagnostics(
 ) -> (Vec<Arc<Diagnostic>>, BTreeSet<Id<SelectItem>>) {
     use crate::semantic::aggregates::{
         RefusedArgument, accepts_projection_argument, aggregate_alias_required_diagnostic,
-        composes_typed_aggregates, contains_semantic_aggregate,
-        deferred_argument_expression_diagnostic, extremum_refuses_let, is_count_distinct_tuple,
+        composes_typed_aggregates, contains_semantic_aggregate, deferred_argument,
+        extremum_refuses_let, is_constant_output, is_count_distinct_tuple,
         is_semantic_aggregate_call, is_supported_semantic_aggregate_argument,
         is_supported_semantic_aggregate_arity, mixed_projection_diagnostic,
         nested_aggregate_diagnostic, nested_semantic_aggregate, quantile_fraction_diagnostic,
-        semantic_aggregate_call_name, unknown_row_generator_diagnostic,
+        semantic_aggregate_call_name, unknown_places_diagnostic, unknown_row_generator_diagnostic,
         wrong_argument_type_diagnostic, wrong_arity_diagnostic,
     };
     use crate::semantic::expressions::_canonical_value_type;
@@ -543,6 +543,7 @@ pub fn _aggregate_projection_diagnostics(
     let open_schema = input_schema
         .is_unknown
         .then(|| open_input_schema(ast, definition));
+    let single = !input_schema.is_unknown && !input_schema.joined;
     let known = |value_type: Option<&Arc<ValueType>>| {
         value_type.is_some_and(|value_type| value_type.kind == ValueTypeKind::Known)
     };
@@ -714,7 +715,9 @@ pub fn _aggregate_projection_diagnostics(
                         ast,
                         call,
                         &crate::semantic::expressions::shown_type_name(ast, authored_type),
-                        true,
+                        &_canonical_value_type(ast, authored_type, type_expansions, true),
+                        let_expansions,
+                        Some(input_schema),
                     ));
                 }
                 invalid_items.insert(item);
@@ -756,12 +759,12 @@ pub fn _aggregate_projection_diagnostics(
                     reported_errors,
                     false,
                 ) {
-                    diagnostics.push(deferred_argument_expression_diagnostic(
+                    diagnostics.push(deferred_argument(input_schema.joined)(
                         ast,
                         call,
-                        true,
                         RefusedArgument::Untyped(expression_value_types, type_expansions),
                         let_expansions,
+                        single,
                     ));
                 }
                 invalid_items.insert(item);
@@ -774,14 +777,20 @@ pub fn _aggregate_projection_diagnostics(
                     ast,
                     call,
                     &crate::semantic::expressions::shown_type_name(ast, authored_type),
-                    true,
+                    &argument_type,
+                    let_expansions,
+                    Some(input_schema),
                 ));
                 invalid_items.insert(item);
                 continue;
             }
-            // shortcut: the argument-form check builds let-substituted nodes,
-            // so it runs on a copy of the arena; give propagation `&mut Ast`
-            // (and the JOIN input builder a cell) if this copy shows in profiles.
+            if let Some(refusal) = unknown_places_diagnostic(ast, call, &argument_type) {
+                diagnostics.push(refusal);
+                invalid_items.insert(item);
+                continue;
+            }
+            // The argument-form check builds let-substituted nodes, so it runs on a scratch
+            // arena, which shares the nodes of this one.
             if extremum_refuses_let(ast, &function_name, argument, let_expansions, input_schema)
                 || !accepts_projection_argument(
                     &mut ast.clone(),
@@ -789,15 +798,15 @@ pub fn _aggregate_projection_diagnostics(
                     argument,
                     &argument_type,
                     let_expansions,
-                    !input_schema.is_unknown && !input_schema.joined,
+                    single,
                 )
             {
-                diagnostics.push(deferred_argument_expression_diagnostic(
+                diagnostics.push(deferred_argument(input_schema.joined)(
                     ast,
                     call,
-                    true,
                     RefusedArgument::Typed(&argument_type),
                     let_expansions,
+                    single,
                 ));
                 invalid_items.insert(item);
                 continue;
@@ -813,9 +822,44 @@ pub fn _aggregate_projection_diagnostics(
         valid_aggregate_items.push(item);
     }
 
-    let has_non_aggregate_projection = items
-        .iter()
-        .any(|item| !contains_semantic_aggregate(ast, ast.get(*item).expression));
+    // A private total puts independent total(...) arguments side by side.
+    // An unresolved argument belongs to its own field diagnostic. It gives
+    // no evidence that the author selected a row next to an aggregate.
+    let private_total = ast
+        .node(definition.raw())
+        .text_field("name")
+        .is_some_and(crate::semantic::window_stages::is_total_stage);
+    let unresolved = |item, expression| {
+        if !private_total
+            || input_schema.is_unknown
+            || _has_known_expression_type(ast, expression, expression_value_types)
+        {
+            return false;
+        }
+        match expression {
+            Expr::NameExpr(id) => {
+                let name = &ast.get(id).name;
+                !crate::semantic::row_lookup::has_bare_field(input_schema, name)
+                    && !let_expansions.is_some_and(|lets| lets.contains_key(name))
+            }
+            Expr::DottedNameExpr(_) => {
+                _projection_input_field(ast, definition, item, input_schema).is_none()
+            }
+            _ => reported_errors.is_some_and(|errors| {
+                crate::semantic::expressions::_reads_reported_unknown_name(
+                    ast,
+                    expression,
+                    &errors.iter().cloned().collect::<Vec<_>>(),
+                )
+            }),
+        }
+    };
+    let has_non_aggregate_projection = items.iter().any(|item| {
+        let expression = ast.get(*item).expression;
+        !contains_semantic_aggregate(ast, expression)
+            && !is_constant_output(ast, expression)
+            && !unresolved(*item, expression)
+    });
     if let Some(first) = valid_aggregate_items.first()
         && has_non_aggregate_projection
     {
@@ -942,7 +986,7 @@ pub fn _computed_row_field(
             nullability: value_type.nullability,
             definition: None,
             elements: None,
-            digits: value_type.digits,
+            digits: value_type.column_digits(),
         }),
         _ => _unknown_row_field(output_name),
     }

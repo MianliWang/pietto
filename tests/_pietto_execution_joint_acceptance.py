@@ -78,6 +78,9 @@ REACHED = {
     "relay_live": ("PIE-R1002", "sink_identity_mismatch"),
 }
 RECIPE = ("execute-postgres", "execute-postgres-adbc", "execute-mysql")
+# Their orders end with a declared key that two rows of `rows` share. These two rows are equal in
+# every column, so their order changes no result, and the key is trusted.
+TRUSTED_KEYS = ("param_result", "param_window")
 LIMITS = {"batch_rows": 4, "max_rows": 64, "seconds": 60}
 BUDGET = 8 * 1024 * 1024
 WORKER_SECONDS = 3600
@@ -640,7 +643,7 @@ SHAPES = (
         bindings=({"cut": 1, "label": "a "}, {"cut": 0, "label": TEXT}),
     ),
     # The copies of each row in INTERSECT ALL and EXCEPT ALL of two JOINs, over
-    # columns without an index and with NULL: R2 pairs them by a recursion.
+    # columns without an index and with NULL: R2 numbers them by a window.
     Shape(
         "set_intersect_all",
         """query result:
@@ -686,6 +689,23 @@ SHAPES = (
     except all:
         from paired
         from part
+""",
+        other=True,
+    ),
+    # t12: Durations and Instants, computed and absent, in sixteen rows.
+    Shape(
+        "time_types",
+        """query result:
+    from rows
+    let k = other
+    cross join k
+    let start = instant("2024-02-29 23:59:59.5", "UTC")
+    select:
+        a = rows.id
+        d = microseconds(k.id) - seconds(1)
+        n = microseconds(k.id) if k.flag else None
+        i = start + microseconds(k.id)
+        m = start if k.flag else None
 """,
         other=True,
     ),
@@ -900,11 +920,14 @@ class Case:
 
     def inputs(self, access: dict[str, Any], schemas: Any) -> tuple[Any, Any]:
         e = self.execution
+        verify = "trust" if self.shape.name in TRUSTED_KEYS else "catalog"
         if self.target == "postgres":
             return e.PostgresAccess(**access), e.PostgresDeploymentPremise(
-                tuple(schemas)
+                tuple(schemas), verify=verify
             )
-        return e.MySQLAccess(**access), e.MySQLDeploymentPremise(tuple(schemas))
+        return e.MySQLAccess(**access), e.MySQLDeploymentPremise(
+            tuple(schemas), verify=verify
+        )
 
     def records(self) -> dict[str, str]:
         """The bundle's trust records (zeros for a query without a bundle)."""

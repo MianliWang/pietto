@@ -28,6 +28,7 @@ use crate::py::{
     ShapeDefOrRowSchema, SourceDefOrTableDefOrQueryDef, TableDefOrQueryDef, diagnostic, span,
 };
 use crate::semantic::existence_generators::AnyUseInfo;
+use crate::semantic::generators::arguments_with_any;
 use crate::semantic::inline_functions::{_children, _rebuild, _tree_nodes, OccurrenceObserver};
 use crate::semantic::model::{
     EffectiveNullability, RelationshipArgumentInfo, RelationshipCallInfo, RelationshipTemplateInfo,
@@ -692,7 +693,8 @@ pub fn normalize_query_names(
                 }
                 Some(previous) => {
                     let mut node = ast.get(previous).clone();
-                    node.bindings.extend(scalar_bindings);
+                    // A `let:` clause follows every `let name = value`.
+                    node.bindings.splice(0..0, scalar_bindings);
                     let next = checked(ast, node);
                     if let Some(observer) = occurrence_observer.as_mut() {
                         observer(ast, previous.raw(), next.raw());
@@ -1000,17 +1002,19 @@ pub fn bind_script_relationship_predicates(
             definitions.push(definition);
             continue;
         };
-        let (from, join_clauses, clauses, select_items, let_clause) = of_owner!(ast, owner, |b| (
-            b.from_clause,
-            b.join_clauses.clone(),
-            [
-                b.where_clause.map(Id::raw),
-                b.qualify_clause.map(Id::raw),
-                b.satisfying_clause.map(Id::raw),
-            ],
-            b.select_items.clone(),
-            b.let_clause,
-        ));
+        let (from, join_clauses, clauses, select_items, order_by, let_clause) =
+            of_owner!(ast, owner, |b| (
+                b.from_clause,
+                b.join_clauses.clone(),
+                [
+                    b.where_clause.map(Id::raw),
+                    b.qualify_clause.map(Id::raw),
+                    b.satisfying_clause.map(Id::raw),
+                ],
+                b.select_items.clone(),
+                b.order_by_clause,
+                b.let_clause,
+            ));
         let inputs: Vec<BodyInput> = std::iter::once((
             from_name(ast, from),
             from.raw(),
@@ -1239,6 +1243,32 @@ pub fn bind_script_relationship_predicates(
             observe(ast, &mut occurrence_observer, item.raw(), changed.raw());
             new_items.push(changed);
         }
+        let mut new_order_by = None;
+        if let Some(clause) = order_by {
+            let mut node = ast.get(clause).clone();
+            for item in &mut node.items {
+                // Only the argument of an aggregate holds an `any(...)` there.
+                if arguments_with_any(ast, vec![item.raw()], false).is_empty() {
+                    continue;
+                }
+                let first = ordinal(calls.len() + owner_calls.len());
+                let (expression, uses) = rewrite(
+                    ast,
+                    ast.get(*item).expression,
+                    clause.raw(),
+                    None,
+                    first,
+                    &mut replacements,
+                    &mut occurrence_observer,
+                );
+                owner_calls.extend(uses);
+                *item = with_expression!(ast, *item, expression);
+            }
+            let changed = checked(ast, node);
+            replacements.insert(clause.raw(), changed.raw());
+            observe(ast, &mut occurrence_observer, clause.raw(), changed.raw());
+            new_order_by = Some(changed);
+        }
         let mut new_let_clause = None;
         if let Some(clause) = let_clause {
             let mut bindings = Vec::new();
@@ -1286,6 +1316,9 @@ pub fn bind_script_relationship_predicates(
                 b.satisfying_clause = ast.cast(clause);
             }
             b.select_items = new_items;
+            if new_order_by.is_some() {
+                b.order_by_clause = new_order_by;
+            }
             if new_let_clause.is_some() {
                 b.let_clause = new_let_clause;
             }

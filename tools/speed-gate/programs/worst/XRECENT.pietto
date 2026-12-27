@@ -1,0 +1,14 @@
+from "binding.pietto" import source lineitem, source orders
+
+query sizes:
+    from lineitem
+    where lineitem.l_orderkey <= 1000
+    group by l_orderkey
+    select l_orderkey, qty = sum(l_quantity)
+
+query xrecent:
+    from sizes
+    inner join orders on orders.o_orderkey == sizes.l_orderkey
+    where orders.o_orderpriority == "1-URGENT"
+    select orders.o_orderkey, sizes.qty
+    order by o_orderkey

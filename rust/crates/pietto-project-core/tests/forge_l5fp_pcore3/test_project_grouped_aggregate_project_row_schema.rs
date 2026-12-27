@@ -74,6 +74,7 @@ fn unknown_type() -> Arc<ProjectResolvedType> {
         kind: ProjectResolvedTypeKind::Unknown,
         symbol: None,
         nested: None,
+        digits: Default::default(),
     })
 }
 
@@ -83,6 +84,7 @@ fn builtin(name: &str) -> Arc<ProjectResolvedType> {
         kind: ProjectResolvedTypeKind::Builtin,
         symbol: None,
         nested: None,
+        digits: Default::default(),
     })
 }
 
@@ -573,7 +575,7 @@ fn test_multiple_keys_and_direct_aggregates_preserve_exact_select_order() {
             N::NonNull,
             N::NonNull,
             N::NonNull,
-            N::Nullable,
+            N::NonNull,
             N::Nullable,
             N::Nullable,
             N::Nullable

@@ -41,7 +41,7 @@ fn premise_of(schema: &str) -> Value {
     object(Instance::MySQLDeploymentPremise(Arc::new(
         MySQLDeploymentPremise {
             schemas: Value::Tuple(vec![s(schema)]),
-            verify_keys: pietto_execution::py::Value::Bool(false),
+            verify: pietto_execution::py::Value::Str("trust".into()),
         },
     )))
 }
@@ -79,6 +79,7 @@ pub(super) fn as_mysql(postgres: &pietto_execution::execution::_query::CompiledQ
         _package_root: p._package_root,
         _inputs: None,
         _bundled: Default::default(),
+        _bundle: Default::default(),
     };
     object(Instance::CompiledQuery(Arc::new(mysql)))
 }
@@ -105,6 +106,7 @@ fn run_in(
         &s("stable"),
         &Value::None,
         parameters,
+        &Value::None,
         &supported(),
     ));
     (code, detail)
@@ -234,7 +236,7 @@ fn test_mysql_ambient_refusal_precedes_private_owner_import() {
         template,
         private,
         vec!["fixture".to_owned()],
-        false,
+        pietto_exec::_project::project_execution::Verify::Trust,
         Arc::new(ex::ExecutionLimits::default()),
         "stable",
         None,
@@ -264,6 +266,7 @@ fn test_mysql_refuses_a_relabelled_postgres_values_query_before_connect() {
             ExecutionLimits::default(),
         ))),
         &s("stable"),
+        &Value::None,
         &Value::None,
         &Value::None,
         &supported(),
@@ -433,7 +436,7 @@ fn test_mysql_route_binds_parameters_with_one_marker_per_read() {
                 transaction_observation: "performance_schema_own_transaction".to_owned(),
             }),
             vec!["phase66".to_owned()],
-            false,
+            pietto_exec::_project::project_execution::Verify::Trust,
             Arc::new(ex::ExecutionLimits::default()),
             "stable",
             None,

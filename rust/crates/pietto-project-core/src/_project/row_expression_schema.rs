@@ -33,7 +33,9 @@ pub const _PROJECT_BUILTIN_TYPE_NAMES: &[&str] = &[
     "Bytes",
     "Date",
     "Decimal",
+    "Duration",
     "Float",
+    "Instant",
     "Int",
     "Json",
     "Text",
@@ -300,6 +302,15 @@ pub fn adapt_project_row_expression_schema(
         return result;
     }
     let effective_input_schema = _effective_input_schema(input_schema, upstream_state);
+    // An output of an `enum` has the type of a field that the expression reads.
+    let symbols = effective_input_schema.as_ref().map(|schema| {
+        let fields: Vec<_> = (schema.fields.values())
+            .filter(|field| field.resolved_type.symbol.is_some())
+            .cloned()
+            .collect();
+        crate::_project::project_final_outputs::_project_type_symbols(&fields)
+    });
+    let project_type_symbols = project_type_symbols.or(symbols.as_ref());
     if let Some(result) = _direct_projection_result(
         ast,
         expression,
@@ -554,6 +565,7 @@ pub fn _project_resolved_type(
             kind: ProjectResolvedTypeKind::Builtin,
             symbol: None,
             nested: None,
+            digits: value_type.column_digits(),
         }));
     }
     let symbol = project_type_symbols?.get(&resolved_type.name)?;
@@ -563,6 +575,7 @@ pub fn _project_resolved_type(
         kind,
         symbol: Some(symbol.clone()),
         nested: None,
+        digits: value_type.digits,
     }))
 }
 

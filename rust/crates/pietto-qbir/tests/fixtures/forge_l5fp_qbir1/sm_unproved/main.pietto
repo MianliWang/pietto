@@ -12,4 +12,5 @@ query result:
     left join r on True
     select:
         id = lhs.id
+    order by lhs.id
     limit 1

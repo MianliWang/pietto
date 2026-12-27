@@ -362,7 +362,7 @@ fn test_invalid_qualifier_let_key_unknown_and_unapproved_select_return_no_candid
         "query grouped:\n    from users\n    let key = 1\n    group by:\n        key\n    select:\n        status\n        total = count()\n",
         "query grouped:\n    from users\n    let key = status\n    group by:\n        users.key\n    select:\n        status\n        total = count()\n",
         "query grouped:\n    from users\n    group by:\n        missing\n    select:\n        total = count()\n",
-        "query grouped:\n    from users\n    group by:\n        status\n    select:\n        label = status if True else status\n        total = count()\n",
+        "query grouped:\n    from users\n    group by:\n        status\n    select:\n        label = 1 if any(o.id > 0 for o in users) else 0\n        total = count()\n",
     ];
     for (n, body) in bodies.into_iter().enumerate() {
         let i = inputs(&format!("gk_invalid_{n}"), body);
@@ -468,6 +468,7 @@ fn builtin(name: &str) -> ProjectResolvedType {
         kind: ProjectResolvedTypeKind::Builtin,
         symbol: None,
         nested: None,
+        digits: Default::default(),
     }
 }
 
@@ -583,6 +584,7 @@ fn test_unknown_incomplete_and_no_group_inputs_fail_closed() {
             kind: ProjectResolvedTypeKind::Unknown,
             symbol: None,
             nested: None,
+            digits: Default::default(),
         }),
         nullability: ProjectRowFieldNullability::Unknown,
         field_def: None,

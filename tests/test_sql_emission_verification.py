@@ -27,6 +27,25 @@ from _pietto_sql_emission_document import mysql_hint
 TARGETS = ("postgres", "mysql")
 
 
+@pytest.mark.parametrize("part", ["namespace", "name", "column"])
+def test_mysql_physical_identifiers_reject_trailing_ascii_whitespace(tmp_path, part):
+    case = probe.native_fixture("mysql", "preserve")
+    contract = json.loads(case["contract"])
+    source = contract["sources"][0]
+    owner = source["fields"][0] if part == "column" else source["relation"]
+    owner[part] = "daily\tdata\xa0"
+    _, data = probe.compile_case(tmp_path, case["source"], probe.encoded(contract))
+    assert emission_public.decode_public(data)["status"] == "VERIFIED"
+
+    owner[part] += "\v"
+    _, data = probe.compile_case(tmp_path, case["source"], probe.encoded(contract))
+    refused = json.loads(data)
+    assert refused["status"] == "BLOCKED"
+    [blocker] = refused["blockers"]
+    kind = "column" if part == "column" else "source"
+    assert blocker["subject"]["detail"] == f"{kind}_identifier_unrepresentable"
+
+
 def test_mysql_materialized_narrow_remainders_keep_a_bigint_result(tmp_path):
     source, contract = probe.mysql_analytics("narrow_remainder")
     _, data = probe.compile_case(tmp_path, source, probe.encoded(contract))
@@ -59,6 +78,43 @@ def test_mysql_text_navigation_checks_physical_and_logical_widths(tmp_path, defa
     prev = result["columns"][1]["representation"]
     assert prev["storage"] == {"kind": "my_varchar", "length": len(default.encode())}
     assert prev["domain"]["max_characters"] == max(len(default), 64)
+
+
+@pytest.mark.parametrize(
+    ("call", "literal", "reader", "shown"),
+    (
+        ("lag(None, 1, 3)", "nullif(3, 3)", "lag(v, 1, 3)", "w"),
+        ("lead(3, 1, None)", "3", "lead(v, 1, None)", "w"),
+        ("first_value(3)", "3", "first_value(v)", "w"),
+        ("nth_value(3, 2)", "3", "nth_value(v, 2)", "w"),
+        ('lag("x", 1, "none")', '"x"', "lag(v, 1)", 'coalesce(w, "none")'),
+    ),
+)
+@pytest.mark.parametrize("target", TARGETS)
+def test_a_literal_window_value_is_refused_with_a_way_that_works(
+    tmp_path, target, call, literal, reader, shown
+):
+    def emitted(where, text):
+        item = probe.parameterized_fixture(target, text)
+        return json.loads(
+            probe.compile_case(where, item["source"], item["contract"].encode())[1]
+        )
+
+    window = "window(order by id)"
+    select = "    select:\n        id\n        w = "
+    refused = emitted(
+        tmp_path / "direct", f"query result:\n    from rows\n{select}{call} {window}\n"
+    )
+    (blocker,) = refused["blockers"]
+    assert blocker["code"] == "PIE-B1003"
+    assert blocker["subject"]["detail"] == "window_value_not_admitted"
+    assert "select nullif(3, 3) for a None" in blocker["suggestion"]
+    earlier = (
+        f"table named:\n    from rows\n    select id, v = {literal}\n\n"
+        f"table read:\n    from named\n{select}{reader} {window}\n\n"
+        f"query result:\n    from read\n    select id, w = {shown}\n"
+    )
+    assert emitted(tmp_path / "earlier", earlier)["status"] == "VERIFIED"
 
 
 @pytest.mark.parametrize(
@@ -147,7 +203,7 @@ def _without(document, role, text):
         (("key", "key"), "except all a, b, b", 2, 1, 0),
         (("key", "key"), "union distinct a, b", 0, 1, 1),
         (("id", "key"), "union distinct a, b, a", 0, 2, 1),
-        (("id", "id"), "union distinct a, b", 0, 0, 0),
+        (("id", "id"), "union distinct a, b", 0, 1, 1),
         (("key", "key"), "except distinct a, b", 0, 0, 0),
     ],
 )
@@ -158,8 +214,8 @@ def test_mysql_sets_number_their_copies_and_keep_none(
     that outgrows its buffer, and a view loses the hint that turns the table off, so each
     operand numbers the copies and DISTINCT compares the numbered rows; what
     the operands of EXCEPT take away adds up, so one number runs through all of them.
-    A key lookup in the table of a UNION DISTINCT finds no NULL, so such a CTE that may
-    hold one is SELECT DISTINCT over a UNION ALL."""
+    In the table of a UNION DISTINCT a key lookup finds no NULL and a semijoin takes rows
+    for one, so such a CTE is SELECT DISTINCT over a UNION ALL."""
     item = probe.join_witness(target, _SETS.format(*columns, form))
     _, data = probe.compile_case(
         tmp_path, item["source"], item["contract"], item["policy"]
@@ -233,14 +289,21 @@ _TWIN = (
         ),
         (_KEPT, "CASE WHEN (`t3`.`c0` <> ", "CASE WHEN (`t3`.`c0` >= ", "a test"),
         (_KEPT, " IS TRUE AND ", " IS NULL AND ", "the AND of two tests"),
-        # In the list of the CTE, which the reader of the hint does not look at.
-        (_KEPT, "`kept`) AS (", "`keep`) AS (", "each column for guards"),
+        # The reader of the hint finds the column by its label first.
+        (_KEPT, " AS `kept` FROM ", " AS `keep` FROM ", "statement hint"),
         # A row left out has NULL in `c0`, but in `c1` what MySQL computes for it.
         (
             _LEFT_OUT,
             "(`m1`.`c0` IS NULL OR ",
-            "(`m1`.`c0` IS NULL AND",
+            "(`m1`.`c0` <=> 123 OR ",
             "a row left out",
+        ),
+        # The hint depends on an OR beside a test for NULL.
+        (
+            _LEFT_OUT,
+            "(`m1`.`c0` IS NULL OR ",
+            "(`m1`.`c0` IS NULL AND",
+            "statement hint",
         ),
         (
             _LEFT_OUT,
@@ -382,8 +445,9 @@ def test_mysql_sets_of_float_rows_are_groups_of_all_their_rows(
 ):
     """MySQL keeps -0.0 and 0.0 apart in the table of a set operation. So a set with a
     Float column groups the rows of a UNION ALL by `x + 0e0`, one key for both zeros, and
-    shows one of the group's own values; tags say which operands have the row, and ALL
-    numbers the copies. The rows a set removes stay in no table, so no LIMIT keeps them."""
+    shows 0.0 for either; tags say which operands have the row, and ALL numbers the
+    copies. The rows a set removes stay in no table, so no LIMIT keeps them. PostgreSQL
+    adds the zero to its operands."""
     item = probe.parameterized_fixture(target, _FLOAT_SET.format(form), protocol=False)
     _, data = probe.compile_case(
         tmp_path, item["source"], item["contract"], item["policy"]
@@ -392,6 +456,13 @@ def test_mysql_sets_of_float_rows_are_groups_of_all_their_rows(
     sql = document["sql"]
     if target == "postgres":
         assert form.split(" ", 2)[1].upper() in sql and "GROUP BY" not in sql
+        operands = len(form.split(","))
+        assert (
+            len(re.findall(r'"c0" \+ 0e0 AS "\w+", "\w+"\."c1" AS ', sql)) == operands
+        )
+        changed = {**document, "sql": sql.replace(" + 0e0", "      ", 1)}
+        with pytest.raises(ValueError):
+            emission_public.decode_public(probe.encoded(changed))
         return
     assert [int(n) for n in re.findall(r", (\d+) AS `s` FROM ", sql)] == tags
     assert sql.count("ROW_NUMBER() OVER (PARTITION BY ") == numbers
@@ -399,7 +470,8 @@ def test_mysql_sets_of_float_rows_are_groups_of_all_their_rows(
     number = ", `u3`.`n`" if numbers else ""
     test = re.sub(r"\bs\b", "`u3`.`s`", having)
     assert f") AS `u3` GROUP BY `u3`.`c0` + 0e0, `u3`.`c1`{number}{test})" in sql
-    assert "(SELECT ANY_VALUE(`u3`.`c0`) AS `c0`, `u3`.`c1` AS `c1` FROM (" in sql
+    shown = "ANY_VALUE(`u3`.`c0`) + 0e0 AS `c0`, `u3`.`c1` AS `c1`"
+    assert f"(SELECT {shown} FROM (" in sql
     assert not re.search(r"INTERSECT|EXCEPT|UNION DISTINCT|LIMIT|IF\(TRUE", sql)
     changes = [(" + 0e0", "      "), ("ANY_VALUE(`u3`", "      MIN(`u3`")]
     changes += [(", 2 AS `s`", ", 1 AS `s`"), (" HAVING ", " WHERE  ")] if tags else []
@@ -768,6 +840,205 @@ def test_a_mysql_statement_that_may_plan_a_table_again_intersects_no_indexes(
         emission_public.decode_public(probe.encoded(changed))
 
 
+_STORED = {
+    "grouped": "    group by:\n        id\n    select:\n        id\n        n = count()\n",
+    "distinct": "    select distinct id, n = 1\n",
+    "limited": "    select id, n = id\n    order by id\n    limit 5\n",
+    "merged": "    where id > 1\n    select id, n = id\n",
+}
+
+
+def _joined(relation: str, joins: list[str], rest: str = "") -> str:
+    """A query over `g` and one more read of `g` for each JOIN, by these kinds."""
+    lets = "".join(f"    let g{at} = g\n" for at in range(len(joins)))
+    on = "".join(
+        f"    {kind} join g{at} on g.id == g{at}.id\n" for at, kind in enumerate(joins)
+    )
+    return (
+        f"table g:\n    from rows\n{_STORED[relation]}"
+        f"query result:\n{lets}    from g\n{on}{rest}    select k = g.id\n"
+    )
+
+
+_INNER = ["inner"] * 9
+_TOP = (
+    "    let top:\n        capture g\n        from rows\n        where rows.id < g.id\n"
+    "        select v = rows.id\n        order by v\n        limit 1\n"
+)
+_NEST = (
+    "    select id = g.id\nquery result:\n    from rows\n    left join nest on"
+    " nest.id == rows.id\n    select k = rows.id\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("body", "many"),
+    [
+        (_joined("grouped", _INNER), 7),
+        (_joined("grouped", _INNER[1:]), 0),
+        (_joined("grouped", [*_INNER, "inner"]), 6),
+        (_joined("grouped", ["inner"] * 13), 5),
+        (_joined("grouped", ["inner"] * 19), 4),
+        (_joined("distinct", _INNER), 7),
+        (_joined("limited", _INNER), 7),
+        (_joined("merged", _INNER), 0),
+        (_joined("grouped", ["left"] * 12), 0),
+        (_joined("grouped", [*_INNER[1:], "left"]), 7),
+        (_joined("grouped", [*_INNER[2:], "left", "left"]), 0),
+        (
+            _joined("grouped", _INNER).replace("query result", "table nest", 1)[
+                : -len("    select k = g.id\n")
+            ]
+            + _NEST,
+            6,
+        ),
+        (_joined("grouped", _INNER, "    where g.id in (1, 2)\n"), 7),
+        (
+            _joined("grouped", _INNER, "    where any(x.id == g.n for x in rows)\n"),
+            0,
+        ),
+        (
+            _joined("grouped", _INNER, "    where g.id not in some\n").replace(
+                "query result",
+                "table some:\n    from rows\n    select id\nquery result",
+            ),
+            0,
+        ),
+        (
+            _joined("grouped", _INNER, "    left join top on True\n")
+            .replace("query result:\n", "query result:\n" + _TOP)
+            .replace("select k = g.id", "select k = g.id, v = top.v"),
+            0,
+        ),
+    ],
+    ids=[
+        *("ten", "nine", "eleven", "fourteen", "twenty"),
+        *("distinct", "limited", "merged", "left"),
+        *("nine and a left one", "eight and two left", "a nest of ten", "in a list"),
+        *("any", "not in", "lateral"),
+    ],
+)
+def test_a_mysql_statement_that_joins_many_stored_relations_is_planned_in_time(
+    body, many
+):
+    """MySQL tries each order of the relations that it stores: ten took it more than 20
+    seconds. A statement with nine and one relation more has it try fewer, the more it
+    joins, but not beside an `any`, an `in` or a LATERAL table, where that has given wrong
+    rows; no other does. A source can be a view with such a test, which MySQL merges, so
+    the statement then makes no semijoin of it and no hash JOIN that can keep a row
+    from a previous run of the test."""
+    document = _build(_item("mysql", body))
+    assert document["status"] == "VERIFIED"
+    sql = document["sql"]
+    again = "index_merge_intersection=off" in sql
+    assert sql.count(mysql_hint(again=again, many=many)) == 1, sql
+    emission_public.decode_public(probe.encoded(document))
+    if many:
+        # A test in a source view can run a hash JOIN again for every row.
+        unsafe = mysql_hint(again=again, many=many).replace(
+            ",block_nested_loop=off", ""
+        )
+        changed = _hinted(document, f"{unsafe} ".encode())
+        with pytest.raises(ValueError):
+            emission_public.decode_public(probe.encoded(changed))
+    for other in {0, 4, 7} - {many}:
+        hint = mysql_hint(again=again, many=other)
+        changed = _hinted(document, f"{hint} ".encode())
+        with pytest.raises(ValueError):
+            emission_public.decode_public(probe.encoded(changed))
+    postgres = _build(_item("postgres", body))
+    assert postgres["status"] == "VERIFIED" and "SET_VAR" not in postgres["sql"]
+
+
+@pytest.mark.parametrize(
+    ("test", "batched"),
+    [
+        ("r.id == rows.id or r.id is None", True),
+        ("r.id == rows.id or (r.id is None and rows.id is None)", True),
+        ("not (r.id != rows.id and r.id is not None)", True),
+        ("r.id == rows.id and (r.text == rows.text or r.text is None)", True),
+        ("r.id == rows.id or r.id == 7", False),
+        ("r.id == rows.id and r.text is None", False),
+        ("r.id == rows.id or r.text is not None", False),
+    ],
+)
+@pytest.mark.parametrize("place", ["on", "any"])
+def test_a_mysql_statement_looks_no_none_up_in_batches(place, test, batched):
+    """With `batched_key_access` MySQL looks the None of `rows.id` up in an index of a column that
+    its table declares NOT NULL, whatever the program says of it, and finds a row."""
+    body = {
+        "on": _PAIR.format(f"left join r on ({test}) and r.id > 3"),
+        "any": "query result:\n    from rows\n"
+        f"    where not any(({test}) and r.id > 3 for r in rows)\n    select k = id\n",
+    }[place]
+    document = _build(_item("mysql", body))
+    assert document["status"] == "VERIFIED"
+    sql = document["sql"]
+    assert sql.count(",batched_key_access=off')") == batched
+    emission_public.decode_public(probe.encoded(document))
+    own = sql[sql.index("/*+") : sql.index("*/") + 2]
+    turn = (
+        (",batched_key_access=off", "")
+        if batched
+        else ("')", ",batched_key_access=off')")
+    )
+    changed = _hinted(document, f"{own.replace(*turn)} ".encode())
+    with pytest.raises(ValueError):
+        emission_public.decode_public(probe.encoded(changed))
+
+
+_FIRST = "not any(x.id < rows.id for x in rows)"
+_SECOND = "not any(y.id > rows.id + 3 for y in rows)"
+_OWN = "not any(y.id > z.id + 3 for y in rows)"
+_OWN_KEY = "not any(y.id > z.id for y in rows)"
+_TWICE = "not any(x.id == z.id and {} for x in rows)"
+
+
+@pytest.mark.parametrize(
+    ("tests", "stored"),
+    [
+        (f"{_FIRST} and {_SECOND}", True),
+        (f"{_FIRST} and {_OWN}", True),
+        (f"{_FIRST} and z.id + z.id == 1", True),
+        (f"{_OWN_KEY} and z.id + z.id == 1", True),
+        (f"{_OWN_KEY} and not any(x.id < z.id for x in rows)", False),
+        (f"any(w.id > z.id and {_FIRST} for w in rows) and z.id > 3", False),
+        (f"{_FIRST} and z.id < 1", False),
+        (_TWICE.format("x.id + rows.id == x.id"), True),
+        (_TWICE.format("(rows.id == x.id or x.id > 3)"), True),
+        (_TWICE.format("x.id == x.id + rows.id"), True),
+        (_TWICE.format("rows.id == x.id"), False),
+    ],
+    ids=[
+        *("two", "one", "beside an expression", "a tied one beside an expression"),
+        *("tied ones", "at two depths", "beside another comparison"),
+        *("a value of two rows first", "in an or", "the column first", "two keys"),
+    ],
+)
+@pytest.mark.parametrize("place", ["where", "select"])
+def test_a_mysql_statement_reads_no_stored_test_for_another(place, tests, stored):
+    """MySQL stores a test under the constant 1 and may read that column for another 1 of the
+    query. It is NULL where a NOT EXISTS holds. Where it stores one under a column it may lose
+    another comparison of this column. A statement for which MySQL may do that turns the
+    switch off; no other does."""
+    test = f"any(z.id == rows.id and {tests} for z in rows)"
+    body = {
+        "where": f"query result:\n    from rows\n    where {test}\n    select id\n",
+        "select": f"query result:\n    from rows\n    select id, v = 1 if {test} else 0\n",
+    }[place]
+    document = _build(_item("mysql", body))
+    assert document["status"] == "VERIFIED"
+    sql = document["sql"]
+    [own] = {mysql_hint(again=again, stored=stored) for again in (False, True)} & {
+        sql[sql.index("/*+") : sql.index("*/") + 2]
+    }
+    emission_public.decode_public(probe.encoded(document))
+    turn = (",materialization=off", "") if stored else ("')", ",materialization=off')")
+    changed = _hinted(document, f"{own.replace(*turn)} ".encode())
+    with pytest.raises(ValueError):
+        emission_public.decode_public(probe.encoded(changed))
+
+
 I64_MAX = (1 << 63) - 1
 BOUNDARY_WIDE = ("PIE-B1002", "window_range_boundary_out_of_range")
 # A frame offset that is not a nonnegative Int literal up to signed64 fails the
@@ -951,6 +1222,137 @@ def test_each_named_use_keeps_its_own_complete_window(target, extended_first):
     assert sorted(Counter(references).values()) == [1, 1, 2]
 
 
+def _names(sql: str) -> dict[str, str]:
+    """The window that each of the result's columns reads: its name, or else its text."""
+    read = re.findall(
+        r'OVER (?:["`](w\d+)["`]|\(([^()]*)\))(?: AS SIGNED\))? AS ["`](c\d+)["`]', sql
+    )
+    windows = {column: name or text for name, text, column in read}
+    labels = _column_by_label(sql).items()
+    return {label: windows[c] for label, c in labels if c in windows}
+
+
+SHARED_WINDOWS = """query result:
+    from rows
+    let named = window(order by id desc)
+    select:
+        id
+        a = row_number() window named
+        b = rank() window(order by id)
+        c = lag(id) window(order by id)
+        d = ntile(4) window(partition by flag order by id)
+        e = min(id) window(order by id rows 2 preceding)
+        f = max(id) window(order by id rows 2 preceding)
+        g = avg(money) window(order by id)
+        h = count(id) window(order by id)
+"""
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_mysql_calls_over_an_equal_window_read_one_name(tmp_path, target):
+    """MySQL computes each OVER clause apart, also two of one text; PostgreSQL computes such
+    a window once. The generated names follow the authored one, and a window that one call
+    reads stays where it is."""
+    item = _item(target, SHARED_WINDOWS)
+    _, data = probe.compile_case(
+        tmp_path, item["source"], item["contract"], item["policy"]
+    )
+    sql = _sql(emission_public.decode_public(data))
+    scope = "`s0`." if target == "mysql" else '"s0".'
+    names = _names(sql)
+    text = names["d"]
+    assert text.startswith(f"PARTITION BY {scope}") and names["a"] == "w0"
+    by_id = text.split(" ORDER BY ")[1]
+    near = f"ORDER BY {by_id} ROWS BETWEEN 2 PRECEDING AND CURRENT ROW"
+    if target == "postgres":
+        wanted = [f"ORDER BY {by_id}"] * 2 + [near] * 2
+        assert [names[label] for label in "bcef"] == wanted
+        assert "w1" not in sql
+        return
+    assert [names[label] for label in "bcefh"] == ["w1", "w1", "w2", "w2", "w3"]
+    assert f"`w1` AS (ORDER BY {by_id}), `w2` AS ({near})" in sql
+    # The sum and the count of an exact average read the name too.
+    assert sql.count("OVER `w3`") == 3
+
+
+def test_a_mysql_project_counts_its_windows_and_not_their_calls(tmp_path):
+    """MySQL takes 127 windows in one SELECT, and calls that share a window read one."""
+
+    def emit(calls: list[str], *names: str) -> dict[str, Any]:
+        columns = "".join(f"        c{n} = {call}\n" for n, call in enumerate(calls))
+        lets = "".join(f"    let {name} = window(order by id desc)\n" for name in names)
+        item = _item(
+            "mysql", f"query result:\n    from rows\n{lets}    select:\n{columns}"
+        )
+        _, data = probe.compile_case(
+            tmp_path, item["source"], item["contract"], item["policy"]
+        )
+        return json.loads(data)
+
+    frames = [f"max(id) window(order by id rows {n} preceding)" for n in range(128)]
+    named, written = "rank() window named", "rank() window(order by id)"
+    for calls in ([named] * 128, [written] * 128, frames[:127] + frames[:1]):
+        assert emit(calls, "named")["status"] == "VERIFIED"
+    # Equal windows with different names stay apart.
+    names = [f"w{n}" for n in range(128)]
+    apart = [f"rank() window {name}" for name in names]
+    for past in (emit(frames), emit(apart, *names)):
+        (blocker,) = past["blockers"]
+        assert (past["status"], blocker["code"]) == ("BLOCKED", "PIE-B1005")
+        assert blocker["subject"]["detail"] == "window_count_limit_exceeded"
+        assert "at most 127 windows in one SELECT" in blocker["suggestion"]
+        assert "calls that name one window read one" in blocker["suggestion"]
+
+
+FRAME_EDGES = """query result:
+    from rows
+    let named = window(order by id {frame})
+    select:
+        id
+        a = first_value(id) window {read}
+        b = last_value(id) window {read}
+        c = first_value(money) window {read}
+        d = nth_value(id, 1) window {read}
+        e = first_value(flag) window {read}
+"""
+
+
+@pytest.mark.parametrize("named", (True, False))
+@pytest.mark.parametrize(
+    ("frame", "apart"),
+    (
+        ("rows between current row and unbounded following", True),
+        ("rows between 0 preceding and 2 following", True),
+        ("rows between 0 following and 2 following", True),
+        ("rows between 1 preceding and 2 following", False),
+        ("range between current row and unbounded following", False),
+    ),
+)
+def test_mysql_first_value_reads_no_name_with_last_value_from_the_current_row(
+    tmp_path, frame, apart, named
+):
+    """Where both read one name over a ROWS frame that starts at the current row, MySQL
+    8.4.12 gives the frame's last row as its first one. The replay refuses that name."""
+    read = "named" if named else f"(order by id {frame})"
+    item = _item("mysql", FRAME_EDGES.format(frame=frame, read=read))
+    _, data = probe.compile_case(
+        tmp_path, item["source"], item["contract"], item["policy"]
+    )
+    document = emission_public.decode_public(data)
+    sql = _sql(document)
+    names = _names(sql)
+    assert names == dict.fromkeys("abcde", "w0") | (
+        dict.fromkeys("ace", "w1") if apart else {}
+    )
+    definitions = dict(re.findall(r"`(w\d)` AS \(([^()]*)\)", sql))
+    assert set(definitions) == set(names.values())
+    assert len(set(definitions.values())) == 1
+    if apart:
+        changed = sql.replace(" OVER `w1`", " OVER `w0`", 1)
+        with pytest.raises(ValueError, match="FIRST_VALUE reads a window"):
+            emission_public.decode_public(probe.encoded({**document, "sql": changed}))
+
+
 @pytest.mark.parametrize("target", TARGETS)
 @pytest.mark.parametrize(
     "frame,refusal",
@@ -1056,6 +1458,24 @@ def test_groups_share_the_count_domain_only_where_admitted():
         assert _refusal(mysql) == [("PIE-B1003", "window_frame_groups_not_admitted")]
 
 
+@pytest.mark.parametrize("key", ("value", "value nulls first", "value desc"))
+def test_mysql_refuses_a_range_offset_over_a_key_that_may_be_none(key):
+    """Such a frame takes one key, and MySQL places None by a second one."""
+    body = (
+        "query result:\n    from agg\n    select:\n"
+        f"        s = sum(rid) window(order by {key} range 1 preceding)\n"
+    )
+    contract = probe.aggregate_fixture("mysql", "X_aggregate_grouped", "hidden")
+    source = probe.AGGREGATE_HEADER.format(target="mysql") + body
+    for nullable, refused in ((True, True), (False, False)):
+        written = source
+        if not nullable:
+            written = source.replace(key, key.replace("value", "rid"))
+        outcome = _build(contract | {"source": written})
+        blocked = ("PIE-B1003", "range_frame_nullable_key_not_admitted")
+        assert (blocked in _refusal(outcome)) == refused, _refusal(outcome)
+
+
 @pytest.mark.parametrize(
     "bounds",
     (
@@ -1065,9 +1485,9 @@ def test_groups_share_the_count_domain_only_where_admitted():
         "unbounded preceding and unbounded following",
     ),
 )
-@pytest.mark.parametrize("call", ("first_value(id)", "max(money)", "count(text)"))
+@pytest.mark.parametrize("call", ("first_value(id)", "sum(money)", "count(text)"))
 def test_mysql_writes_a_groups_frame_without_an_offset_as_range(call, bounds):
-    window = _window(call, f"groups between {bounds}", order="flag")
+    window = _window(call, f"groups between {bounds}", order="flag, id")
     written = {t: _build(_item(t, window)) for t in TARGETS}
     ranged = _build(_item("mysql", window.replace("groups between", "range between")))
     assert all(_decodes(outcome) is None for outcome in written.values())
@@ -1080,7 +1500,17 @@ def test_mysql_writes_a_groups_frame_without_an_offset_as_range(call, bounds):
     assert _decodes(forged) is not None
 
 
-@pytest.mark.parametrize("call", ("first_value(id)", "max(money)", "count(text)"))
+@pytest.mark.parametrize(
+    "call",
+    (
+        "first_value(id)",
+        "max(money)",
+        "count(text)",
+        "count()",
+        "sum(money)",
+        "avg(money)",
+    ),
+)
 @pytest.mark.parametrize(
     "frame,test",
     (
@@ -1108,20 +1538,49 @@ def test_mysql_asks_for_a_row_beside_this_one_where_the_frame_leaves_it_out(
     assert all(_decodes(outcome) is None for outcome in written.values())
     sql = _sql(written["mysql"])
     assert "CASE" not in _sql(written["postgres"])
+    # An exact average reads its window twice, and an exact total has a cast around it.
+    mean = call.startswith("avg")
     if test is None:
-        assert "CASE" not in sql and "WINDOW" not in sql
+        assert "CASE" not in sql and ("WINDOW" in sql) == mean
         return
+    cast = r" AS DECIMAL\(\d+,\d+\)\)" if call.startswith("sum") else ""
+    cast = r", 12\) AS DECIMAL\(\d+,12\)\)" if mean else cast
     none = " ELSE 0" if call.startswith("count") else ""
+    zero = r", 0\)" if call.startswith("sum") else ""
     assert re.search(
-        rf"CASE WHEN {re.escape(test)} THEN \S+\(.*\) OVER `w0`{none} END AS `c\d+`",
+        rf"CASE WHEN {re.escape(test)} THEN \S+\(.*\) OVER `w0`{cast}{none} END{zero} AS `c\d+`",
         sql,
     )
-    assert sql.count("OVER `w0`") == 2 and sql.count(" WINDOW `w0` AS (") == 1
-    # The other side's test and a count without its zero are other statements.
+    assert sql.count("OVER `w0`") == 2 + mean and sql.count(" WINDOW `w0` AS (") == 1
+    # The other side's test, and a count or a sum without its zero, are other statements.
     other = test.replace("> 1", "= 1") if "ROW" in test else test.replace("= 1", "> 1")
-    for forged_sql in (sql.replace(test, other), sql.replace(" ELSE 0", "")):
+    bare = sql.replace("COALESCE(CASE", "CASE").replace(" END, 0)", " END")
+    assert (bare != sql) == call.startswith("sum")
+    for forged_sql in (sql.replace(test, other), sql.replace(" ELSE 0", ""), bare):
         if forged_sql != sql:
             assert _decodes({**written["mysql"], "sql": forged_sql}) is not None
+
+
+@pytest.mark.parametrize(
+    "bounds", ["2 preceding and 0 preceding", "0 following and 2 following"]
+)
+def test_a_zero_offset_keeps_the_current_row_unless_excluded(bounds):
+    frame = f"rows between {bounds}"
+    for exclusion, needs_zero in (
+        ("exclude ties", False),
+        ("exclude current row", True),
+    ):
+        window = _window("sum(money)", f"{frame} {exclusion}")
+        document = _build(_item("postgres", window))
+        sql = _sql(document)
+        assert ("COALESCE(" in sql) == needs_zero
+        assert _decodes(document) is None
+        if not needs_zero:
+            # At the partition edge the changed frame can be empty.
+            changed = sql.replace("0 PRECEDING", "1 PRECEDING").replace(
+                "0 FOLLOWING", "1 FOLLOWING"
+            )
+            assert _decodes({**document, "sql": changed}) is not None
 
 
 def test_mysql_refuses_a_groups_frame_with_an_exclusion_by_its_exclusion():
@@ -1382,6 +1841,7 @@ def test_mysql_full_reads_each_bound_input_once_and_preserves_types(variant):
 WIDTHS_HEADER = (
     "shape Wide:\n    rid: Int\n    s: Int | None\n    i: Int | None\n"
     "    b: Int | None\n"
+    "    rid_key = unique(rid)\n"
     'source rows: Wide = {target}.table("widths.locator.not.sql")\n'
 )
 WIDTH_KINDS = {
@@ -1655,10 +2115,10 @@ def test_an_arithmetic_window_value_meets_its_carrier_rules(target):
     if target == "mysql":
         return
     assert _sql(narrow) == (
-        'WITH "p0" ("c0", "c1") AS (SELECT "s0"."rid" AS "c0", '
+        'WITH "p0" AS (SELECT "s0"."rid" AS "c0", '
         '("s0"."s" + CAST(1 AS pg_catalog.int8)) AS "c1" '
         'FROM "public"."phase66 widths" AS "s0"), '
-        '"p1" ("c0", "c1", "c2") AS (SELECT "s1"."c0" AS "c0", "s1"."c1" AS "c1", '
+        '"p1" AS (SELECT "s1"."c0" AS "c0", '
         'FIRST_VALUE("s1"."c1") OVER (ORDER BY "s1"."c0" ASC '
         'RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS "c2" '
         'FROM "p0" AS "s1") '
@@ -1697,9 +2157,9 @@ def test_a_window_default_meets_a_computed_int(target, call):
     """The type of a computed column is known where its nullability is not."""
     body = COMPUTED.replace("first_value(bumped)", call)
     for value, nullable in (
-        ("rid + 1", "unknown"),
+        ("rid + 1", False),
         ("-s", True),
-        ("abs(s) * 2", "unknown"),
+        ("abs(s) * 2", True),
     ):
         item = _widths_item(target, body.replace("rid + 1", value))
         outcome = _build(item)
@@ -1725,18 +2185,18 @@ _SEEN_W = """table result:
 """
 # Each place that reads the window result `z`, and the nullability it publishes there.
 WINDOW_RESULT_READS = {
-    "select": (_WINDOWED + _FROM_W + "    select id, z\n", "unknown"),
-    "distinct": (_WINDOWED + _FROM_W + "    select distinct z\n", "unknown"),
+    "select": (_WINDOWED + _FROM_W + "    select id, z\n", False),
+    "distinct": (_WINDOWED + _FROM_W + "    select distinct z\n", False),
     "group key": (
         _WINDOWED + _FROM_W + "    group by z\n    select z, n = count()\n",
-        "unknown",
+        False,
     ),
     "set operation": (
         _WINDOWED
         + "table read:\n    from w\n    select id, z\n"
         + "table other:\n    from rows\n    select id, z = {value}\n"
         + "table result:\n    union all read, other\n",
-        "unknown",
+        False,
     ),
     "unread beside a JOIN": (
         _WINDOWED + _BESIDE_W.format("inner") + "    select id = rows.id\n",
@@ -1744,7 +2204,7 @@ WINDOW_RESULT_READS = {
     ),
     "read beside a JOIN": (
         _WINDOWED + _BESIDE_W.format("inner") + "    select z = w.z\n",
-        "unknown",
+        False,
     ),
     "null-extended": (
         _WINDOWED + _BESIDE_W.format("left") + "    select z = w.z\n",
@@ -1763,7 +2223,7 @@ WINDOW_RESULT_READS = {
     ),
     "qualify": (
         _WINDOWED.replace("table w:", "table result:") + "    qualify z is not None\n",
-        "unknown",
+        False,
     ),
     "hidden qualify": (
         "table result:\n    from base\n    select id\n"
@@ -1772,7 +2232,7 @@ WINDOW_RESULT_READS = {
     ),
     "of a relation with qualify": (
         _WINDOWED + "    qualify z is not None\n" + _FROM_W + "    select id, z\n",
-        "unknown",
+        False,
     ),
     "of a relation with a JOIN": (
         "table w:\n    from base\n    inner join rows on rows.id == base.id\n"
@@ -1780,16 +2240,16 @@ WINDOW_RESULT_READS = {
         "        z = {joined} window(order by base.id)\n"
         + _FROM_W
         + "    group by z\n    select z, n = count()\n",
-        "unknown",
+        False,
     ),
 }
 
 
 @pytest.mark.parametrize("target", TARGETS)
 @pytest.mark.parametrize("read", sorted(WINDOW_RESULT_READS))
-def test_a_window_result_of_unknown_nullability_is_one_column(tmp_path, target, read):
+def test_a_window_over_a_computed_column_has_its_nullability(tmp_path, target, read):
     """`lag(v, 0)` and `lag(v, 1, 0)` over a computed column may be null only where the
-    column is, which no relation knows: every place that reads the result agrees."""
+    column is: every place that reads the result agrees."""
     body, nullable = WINDOW_RESULT_READS[read]
     for case, (value, call) in {
         "int": ("key + 1", "lag(v, 1, 0)"),
@@ -2036,35 +2496,119 @@ def test_mixed_window_definitions_keep_their_own_origins_and_ports(target, body)
 WINDOW = {"window": object()}
 
 
+_INT = {"postgres": "pg_catalog.int8", "mysql": "SIGNED"}
+
+
 @pytest.mark.parametrize("target", TARGETS)
-@pytest.mark.parametrize("key", ["-i", "i + 1", "i - 1", "i * 2"])
-def test_visible_integer_order_key_preserves_the_projection(target, key):
-    body = f"query result:\n    from rows\n    select rid, i\n    order by {key} desc, rid\n"
-    emitted = _build(_widths_item(target, body))
-    sql = _sql(emitted)
-    assert [column["label"] for column in emitted["columns"]] == ["rid", "i"]
-    assert emitted["columns"][1]["nullable"] is True
-    assert (
-        emitted["columns"][1]["representation"]["storage"]["kind"]
-        == WIDTH_KINDS[target, 32]
+@pytest.mark.parametrize(
+    ("selection", "key", "computed"),
+    [
+        (
+            "rid, i",
+            "-i",
+            ("(-CAST(s0.i AS pg_catalog.int8))", "(CAST(0 AS {int}) - s0.i)"),
+        ),
+        ("rid, i", "i * 2", ("(s0.i * CAST(2 AS {int}))",) * 2),
+        ("rid", "i + 1", ("(s0.i + CAST(1 AS {int}))",) * 2),
+        ("rid, i", "i + rid", ("(s0.i + s0.rid)",) * 2),
+        (
+            "rid, i",
+            "i + 1 + 2",
+            ("((s0.i + CAST(1 AS {int})) + CAST(2 AS {int}))",) * 2,
+        ),
+        ("rid", "coalesce(i, 0)", ("COALESCE(s0.i, CAST(0 AS {int}))",) * 2),
+        ("rid", "i > 1", ("(s0.i > CAST(1 AS {int}))",) * 2),
+        # An `any(...)` output beside the key once unwound the compiler.
+        (
+            "rid, seen = any(r.rid == rows.rid for r in rows)",
+            "-i",
+            ("(-CAST(s0.i AS pg_catalog.int8))", "(CAST(0 AS {int}) - s0.i)"),
+        ),
+    ],
+)
+def test_computed_order_key_is_a_column_that_no_output_shows(
+    target, selection, key, computed
+):
+    body = f"query result:\n    from rows\n    select {selection}\n    order by {key} desc, rid\n"
+    document = _build(_widths_item(target, body))
+    sql = _sql(document).replace('"', "").replace("`", "")
+    labels = [part.split(" = ")[0] for part in selection.split(", ")]
+    assert [column["label"] for column in document["columns"]] == labels
+    hidden = len(labels)
+    text = computed[target == "mysql"].format(int=_INT[target])
+    assert f", {text} AS c{hidden}, s0.rid AS c{hidden + 1} FROM " in sql
+    # `i` may be None; MySQL sorts None last under DESC by itself.
+    last = " NULLS LAST" if target == "postgres" and "coalesce" not in key else ""
+    assert sql.endswith(f" ORDER BY t0.c{hidden} DESC{last}, t0.c{hidden + 1} ASC")
+    if "any(" not in selection:
+        emission_public.decode_public(probe.encoded(document))
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    ("binding", "selection", "key"),
+    [
+        ("", "rid, fee = i + 1", "fee"),
+        # The key that repeats a SELECT item reads its column.
+        ("", "rid, fee = i + 1", "i + 1"),
+        ("", "rid, fee = i", "fee"),
+        ("    let cost = i + 1\n", "rid, fee = cost + 1", "fee"),
+        ("    let cost = i + 1\n", "rid, fee = cost", "fee"),
+        (
+            "",
+            "rid, fee = i + 1, seen = any(r.rid == rows.rid for r in rows)",
+            "i + 1",
+        ),
+    ],
+)
+def test_order_key_reads_the_selected_column(target, binding, selection, key):
+    body = (
+        f"query result:\n    from rows\n{binding}"
+        f"    select {selection}\n    order by {key} desc\n"
     )
-    quote, width = ('"', "BIGINT") if target == "postgres" else ("`", "SIGNED")
-    field = f"{quote}t0{quote}.{quote}c2{quote}"
-    operand = f"CAST({field} AS {width})"
-    minus = "-" if target == "postgres" else "CAST(0 AS SIGNED) - "
-    expression = (
-        f"({minus}{operand})"
-        if key == "-i"
-        else f"({operand} {key[2]} CAST({key[-1]} AS {width}))"
+    sql = _sql(_build(_widths_item(target, body))).replace('"', "").replace("`", "")
+    last = " NULLS LAST" if target == "postgres" else ""
+    assert sql.endswith(f" ORDER BY t0.c1 DESC{last}")
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    ("bound", "value"),
+    [
+        ("", "i in big"),
+        ("", "i not in big"),
+        ("", "exists big"),
+        ("        order by rid\n        limit 1\n", "scalar big.i"),
+    ],
+    ids=("in", "not-in", "exists", "scalar"),
+)
+def test_an_output_that_reads_a_relation_is_an_order_key(target, bound, value):
+    body = (
+        "query result:\n    let big:\n        from rows\n        where i > 1\n"
+        f"        select i\n{bound}    from rows\n    select rid, v = {value}\n"
+        "    order by v desc, rid\n"
     )
-    assert sql.endswith(
-        f" ORDER BY {expression} DESC, {quote}t0{quote}.{quote}c3{quote} ASC"
+    sql = _sql(_build(_widths_item(target, body))).replace('"', "").replace("`", "")
+    last = " NULLS LAST" if target == "postgres" and "exists" not in value else ""
+    assert re.search(rf" ORDER BY (t\d)\.c1 DESC{last}, \1\.c2 ASC$", sql)
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_qualify_by_an_output_name_reads_its_field(target):
+    named, plain = (
+        _sql(
+            _build(
+                _widths_item(
+                    target,
+                    "query result:\n    from rows\n    select:\n        rid\n"
+                    "        fee = i\n        n = row_number() window(order by rid)\n"
+                    f"    qualify n > 1 and {read} <= 3\n",
+                )
+            )
+        )
+        for read in ("fee", "i")
     )
-    emission_public.decode_public(probe.encoded(emitted))
-    # A width substitution preserves the byte ranges but invalidates the proof.
-    emitted["sql"] = sql.replace(operand, f"CAST({field} AS DOUBLE)")
-    with pytest.raises(ValueError):
-        emission_public.decode_public(probe.encoded(emitted))
+    assert named == plain
 
 
 @pytest.mark.parametrize("target", TARGETS)
@@ -2082,11 +2626,12 @@ def test_projected_order_name_reuses_the_selected_literal_slot(target):
 @pytest.mark.parametrize(
     ("selection", "key", "code"),
     [
-        ("rid", "i + 1", "PIE-B1003"),
-        ("rid, i", "i + rid", "PIE-B1003"),
-        ("rid, i", "i + 1 + 2", "PIE-B1003"),
+        # The name is an input field and the output of another value.
         ("rid, i = -i", "i", "PIE-S2102"),
+        # Only a whole key names an output.
         ("rid, fee = i + 1", "-fee", "PIE-S2102"),
+        ("rid", "missing + 1", "PIE-S2102"),
+        ("rid", "any(r.rid == rows.rid for r in rows)", "PIE-S2334"),
     ],
 )
 def test_computed_order_refuses_missing_or_ambiguous_reads(
@@ -2098,32 +2643,6 @@ def test_computed_order_refuses_missing_or_ambiguous_reads(
 
 
 SEEN = "seen = any(r.rid == rows.rid for r in rows)"
-
-
-@pytest.mark.parametrize("target", TARGETS)
-@pytest.mark.parametrize(
-    ("selection", "key"),
-    [
-        (f"rid, i, {SEEN}", "-i"),
-        # The restated key has a matching output, but the any(...) beside it
-        # is of a class the matcher cannot compare.
-        (f"rid, i, fee = i + 1, {SEEN}", "i + 1"),
-        # The same class nested in a call with the key's callee.
-        (
-            "rid, i, seen = coalesce(any(r.rid == rows.rid for r in rows), False)",
-            "coalesce(i, 0)",
-        ),
-    ],
-)
-def test_computed_order_beside_an_uncomparable_projection_is_refused(
-    target, selection, key
-):
-    """The comparison of a computed key with such a projection once unwound
-    the compiler. It is a refusal with the ordinary blocker."""
-    body = f"query result:\n    from rows\n    select {selection}\n    order by {key}, rid\n"
-    document = _build(_widths_item(target, body))
-    assert "sql" not in document
-    assert _refusal(document) == [("PIE-B1003", "order_expression_not_admitted")]
 
 
 @pytest.mark.parametrize("target", TARGETS)
@@ -2139,16 +2658,6 @@ def test_plain_or_let_bound_order_beside_an_any_projection_emits(target, binding
 
 
 @pytest.mark.parametrize("target", TARGETS)
-def test_order_alias_does_not_rebind_a_computed_let(target):
-    body = (
-        "query result:\n    from rows\n    let cost = i + 1\n"
-        "    select rid, fee = cost + 1\n    order by fee\n"
-    )
-    document = _build(_widths_item(target, body))
-    assert "sql" not in document and _refusal(document)[0][0] == "PIE-B1003"
-
-
-@pytest.mark.parametrize("target", TARGETS)
 def test_structural_order_literal_does_not_claim_a_where_slot(target):
     body = (
         "query result:\n    from rows\n    where id > 5\n"
@@ -2157,6 +2666,154 @@ def test_structural_order_literal_does_not_claim_a_where_slot(target):
     document = _build(probe.parameterized_fixture(target, body, "bind_safe_literals"))
     sql = _sql(document)
     assert len(document["fixed_values"]) == len(document["parameter_uses"]) == 1
-    assert "CAST(1 AS " in sql.split(" ORDER BY ")[1]
+    # The key's own literal stays in the text of its column.
+    assert "CAST(1 AS " in sql.split(" WHERE ")[1]
     assert sql.count("$1" if target == "postgres" else "?") == 1
     emission_public.decode_public(probe.encoded(document))
+
+
+FIRST_RANK = """table ranked:
+    from rows
+    select:
+        id
+        flag
+        place = {call} window(partition by flag order by id)
+
+query result:
+    from ranked
+    {join}where {test}
+    select id = ranked.id, flag = ranked.flag
+"""
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    ("call", "join", "test", "alone"),
+    (
+        ("row_number()", "", "ranked.place == 1", "<= 1"),
+        ("rank()", "", "1 == ranked.place", "1 >="),
+        ("dense_rank()", "", "ranked.flag and ranked.place == 1", "<= 1"),
+        ("row_number()", "", "ranked.place == 2", None),
+        ("row_number()", "", "ranked.place != 1", None),
+        ("ntile(4)", "", "ranked.place == 1", None),
+        # A JOIN may read the ranked rows by an index on the place, which `=` alone uses.
+        (
+            "row_number()",
+            "inner join rows on rows.id == ranked.id\n    ",
+            "ranked.place == 1",
+            None,
+        ),
+    ),
+)
+def test_mysql_tests_a_first_rank_as_a_bound(tmp_path, target, call, join, test, alone):
+    """`place = 1` over rows that a statement stores makes MySQL build an index on them
+    first, for one reading of them. No rank is below 1."""
+    item = _item(target, FIRST_RANK.format(call=call, join=join, test=test))
+    _, data = probe.compile_case(
+        tmp_path, item["source"], item["contract"], item["policy"]
+    )
+    sql = _sql(emission_public.decode_public(data)).replace("CAST(1 AS SIGNED)", "1")
+    bounds = re.findall(r"<= 1\b|\b1 >=", sql)
+    assert bounds == ([alone] if alone and target == "mysql" else [])
+
+
+FIRSTS = """table ranked:
+    from rows
+    select:
+        id
+        flag
+        place = row_number() window(partition by flag order by id)
+
+table firsts:
+    from ranked
+    where place == 1
+    select id, flag
+
+"""
+JOINED = """    from rows
+    inner join {0} on {0}.id == rows.id
+    select id = rows.id, {1}
+"""
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    ("body", "alone"),
+    (
+        # A set runs each operand apart, and stores its rows for a JOIN.
+        ("query result:\n    union all firsts, kept\n", True),
+        (
+            "table both:\n    union all firsts, kept\n\nquery result:\n"
+            + JOINED.format("both", "flag = both.flag"),
+            True,
+        ),
+        # MySQL reads the relation of a scalar once, before the rows beside it.
+        (
+            "table size:\n    from rows\n    select n = count()\n\nquery result:\n"
+            "    from firsts\n    select id, n = scalar size.n\n",
+            True,
+        ),
+        (
+            "table size:\n    from firsts\n    select n = count()\n\nquery result:\n"
+            "    from rows\n    select id, n = scalar size.n\n",
+            True,
+        ),
+        # MySQL groups the first rows apart from the JOIN that reads the groups.
+        (
+            "table sizes:\n    from firsts\n    group by id\n    select id, n = count()\n\n"
+            "query result:\n" + JOINED.format("sizes", "n = sizes.n"),
+            True,
+        ),
+        ("query result:\n" + JOINED.format("firsts", "flag = firsts.flag"), False),
+        # MySQL reads the first rows again for each row that a let captures, also for a limit.
+        (
+            "query result:\n    let first:\n        capture rows\n        from firsts\n"
+            "        where firsts.id == rows.id\n        select low = id\n        order by id\n"
+            "        limit 1\n    from rows\n    cross join first\n"
+            "    select id = rows.id, low = first.low\n",
+            False,
+        ),
+        (
+            "query result:\n    let first:\n        from firsts\n        select low = id\n"
+            "        order by id\n        limit 1\n    from rows\n    cross join first\n"
+            "    select id = rows.id, low = first.low\n",
+            True,
+        ),
+        # One relation has one text for its two readers.
+        (
+            "table more:\n" + JOINED.format("firsts", "flag = firsts.flag") + "\n"
+            "query result:\n    union all firsts, more\n",
+            False,
+        ),
+        # An `any` is a semijoin.
+        (
+            "query result:\n    from rows\n"
+            "    where any(f.id == rows.id for f in firsts)\n    select id\n",
+            False,
+        ),
+    ),
+    ids=(
+        "union",
+        "union in a join",
+        "beside a scalar",
+        "in a scalar",
+        "groups in a join",
+        "in a join",
+        "in a limited let that captures",
+        "in a limited let",
+        "in a union and a join",
+        "in an any",
+    ),
+)
+def test_mysql_keeps_the_index_of_a_first_rank_for_a_join_alone(
+    tmp_path, target, body, alone
+):
+    kept = "table kept:\n    from rows\n    select id, flag\n\n"
+    item = _item(target, FIRSTS + (kept if "kept" in body else "") + body)
+    _, data = probe.compile_case(
+        tmp_path, item["source"], item["contract"], item["policy"]
+    )
+    sql = _sql(emission_public.decode_public(data)).replace("CAST(1 AS SIGNED)", "1")
+    assert re.findall(r"(<?=) 1\b", sql) == (
+        [] if target != "mysql" else ["<="] if alone else ["="]
+    )

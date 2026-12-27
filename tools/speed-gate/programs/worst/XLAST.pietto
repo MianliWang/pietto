@@ -1,0 +1,13 @@
+from "binding.pietto" import source events
+
+query last_event:
+    from events
+    select user_id, event_time, kind, amount_cents
+    qualify row_number() window(partition by user_id order by event_time desc, ingest_id desc) == 1
+
+query xlast:
+    from last_event
+    where kind == "buy"
+    select user_id, event_time, amount_cents
+    order by user_id
+    limit 10

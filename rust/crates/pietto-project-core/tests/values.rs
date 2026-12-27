@@ -31,6 +31,7 @@ fn literal(value: &ProjectValuesLiteral) -> String {
         ProjectValuesLiteral::Bool(value) => py_bool(*value).to_owned(),
         ProjectValuesLiteral::Int(value) => value.decimal_unlimited(),
         ProjectValuesLiteral::Float(value) => pyvalue::float::repr(*value),
+        ProjectValuesLiteral::Decimal(value) => value.format_f(),
         ProjectValuesLiteral::Str(value) => pyvalue::repr::repr_str(&PyStr::from(value.as_str())),
         ProjectValuesLiteral::None => "None".to_owned(),
     }
@@ -130,6 +131,7 @@ fn facts(ast: &mut Ast) -> Vec<String> {
 
 #[test]
 fn corpus_values_facts() {
+    let _floats = pietto_syntax::forge_float_literals::read();
     let expected = common::expected("PIETTO_VALUES_FACTS", "values.jsonl.zst");
     let needles = ["\"ValuesBody\"", "\"TableFunctionFromClause\""];
     let (mut total, mut with_facts, mut lines, mut failures) = (0, 0, 0, Vec::new());

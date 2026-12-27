@@ -43,10 +43,6 @@ fn ok_prepared() -> Outcome {
     ("ok:LiveR2Preparation".to_owned(), None)
 }
 
-fn native_sql() -> Outcome {
-    r1004("REFINEMENT_NATIVE_SQL")
-}
-
 /// tests/test_project_r2_proposal.py::test_r2_reads_now_on_postgres
 #[test]
 fn test_r2_reads_now_on_postgres() {
@@ -56,13 +52,13 @@ fn test_r2_reads_now_on_postgres() {
         ("where", None),
         ("comparison_item", None),
         ("or", None),
-        ("date_of", Some("PUBLIC_R2_STATEMENT_SNAPSHOT")),
-        ("coalesce", Some("PUBLIC_R2_STATEMENT_SNAPSHOT")),
-        ("lower_beside", Some("PUBLIC_R2_STATEMENT_SNAPSHOT")),
-        ("conditional_sum", Some("PUBLIC_R2_STATEMENT_SNAPSHOT")),
-        ("lower_alone", Some("REFINEMENT_NATIVE_SQL")),
+        ("date_of", None),
+        ("coalesce", None),
+        ("lower_beside", None),
+        ("conditional_sum", None),
+        ("lower_alone", None),
         ("computed_key", Some("PUBLIC_R2_COMPUTED_GROUP_KEY")),
-        ("computed_output", Some("MEANING_OUTPUT")),
+        ("computed_output", None),
     ];
     let nodes = replay("test_r2_reads_now_on_postgres");
     assert_eq!(nodes.len(), NOW_FORMS.len());
@@ -72,12 +68,8 @@ fn test_r2_reads_now_on_postgres() {
             .find(|(f, _)| *f == param(node))
             .expect("form");
         let prepared = calls(outcomes, "prepare");
-        if detail == Some("MEANING_OUTPUT") {
-            assert!(prepared.is_empty(), "{node}");
-        } else {
-            let want = detail.map_or_else(ok_prepared, value_error);
-            assert_eq!(prepared, [&want], "{node}");
-        }
+        let want = detail.map_or_else(ok_prepared, value_error);
+        assert_eq!(prepared, [&want], "{node}");
         let refusals = r2(outcomes);
         assert_eq!(refusals.len(), 2, "{node}");
         for refusal in refusals {
@@ -96,10 +88,7 @@ fn test_r2_checks_now_sql_only_when_restated_values_bind() {
     let [(_, outcomes, _)] = &nodes[..] else {
         panic!("one node")
     };
-    assert_eq!(
-        r2(outcomes),
-        [r1004("PUBLIC_R2_STATEMENT_SNAPSHOT"), workspace()]
-    );
+    assert_eq!(r2(outcomes), [workspace(), workspace()]);
 }
 
 /// tests/test_project_r2_proposal.py::test_r2_refuses_a_computed_group_key_before_any_workspace
@@ -313,6 +302,7 @@ fn test_mysql_r2_of_a_form_that_0111_compiled_does_not_change() {
                 &p("contract.json"),
                 &[],
                 "preserve",
+                "v2",
             )
         })
         .expect("emit_live");
@@ -324,35 +314,18 @@ fn test_mysql_r2_of_a_form_that_0111_compiled_does_not_change() {
     }
 }
 
-/// tests/test_project_r2_proposal.py::test_postgresql_r2_refuses_a_first_page_it_does_not_read
+/// tests/test_project_r2_proposal.py::test_postgresql_r2_refuses_a_first_page_it_does_not_read,
+/// whose forms a page holds since it takes each value as the emitter writes it.
 #[test]
-fn test_postgresql_r2_refuses_a_first_page_it_does_not_read() {
-    const FORMS: &[(&str, bool)] = &[
-        ("S06_nullsafe_join", false),
-        ("same_value_where", false),
-        ("upper", false),
-        ("case", false),
-        ("cast", false),
-        ("between", false),
-        ("S06_equality_join", true),
-    ];
+fn postgresql_r2_reads_the_first_page_of_each_form() {
     let nodes = replay("test_postgresql_r2_refuses_a_first_page_it_does_not_read");
-    assert_eq!(nodes.len(), FORMS.len());
+    assert_eq!(nodes.len(), 7);
+    let trust = "recovery_trust_mismatch".to_owned();
     for (node, outcomes, _) in &nodes {
-        let (_, reads) = *FORMS.iter().find(|(f, _)| *f == param(node)).expect("form");
-        let refusal = if reads { workspace() } else { native_sql() };
-        let trust = if reads {
-            (
-                "PIE-R1008".to_owned(),
-                Some("recovery_trust_mismatch".to_owned()),
-            )
-        } else {
-            refusal.clone()
-        };
         let refusals = r2(outcomes);
-        assert_eq!(refusals[..4], vec![refusal.clone(); 4][..], "{node}");
-        assert_eq!(refusals[5], trust, "{node}");
-        assert_eq!(refusals.len(), 6, "{node}");
+        assert_eq!(refusals[..5], vec![workspace(); 5][..], "{node}");
+        let restated = ("PIE-R1008".to_owned(), Some(trust.clone()));
+        assert_eq!(refusals[5..], [restated], "{node}");
     }
 }
 
@@ -423,27 +396,10 @@ fn refined(replay: &Replay, save: &pyvalue::json::Value) -> Arc<RefinedQuery> {
     prepared.refinement.clone()
 }
 
-/// tests/test_project_r2_proposal.py::test_mysql_r2_first_page_of_a_measured_form_is_as_predicted
-///
-/// Python replaces `_readable_first_page` with D77.80's check made on MySQL too (an inject
-/// stub, INDEX §4): here the replay asserts both calls reach the workspace without that check,
-/// then makes the same check (`page_syntax`, `render`, `verify_native` at sizes 1 and 1000) on the
-/// refinement R2 prepares from the same binding and asserts each prediction's stage and reason; a
-/// refused page is what the stub turns into REFINEMENT_NATIVE_SQL.
+/// tests/test_project_r2_proposal.py::test_mysql_r2_first_page_of_a_measured_form_is_as_predicted:
+/// each measured form reaches the workspace, and R2 reads its first pages of 1 and 1000 rows.
 #[test]
-fn test_mysql_r2_first_page_of_a_measured_form_is_as_predicted() {
-    let verify = ("verify", "REFINEMENT_NATIVE_SQL");
-    let render_ = ("render", "REFINEMENT_NATIVE_SQL");
-    let predicted = |form: &str| -> Option<(&str, &str)> {
-        match form {
-            "U17" => Some(("verify", "REFINEMENT_SCALAR")),
-            "P01" | "P03" | "P04" | "P05" | "P06" | "P07" | "P10" => Some(render_),
-            "P02" | "P08" | "P09" => Some(verify),
-            form if form.starts_with('U') => Some(verify),
-            form if form.starts_with('R') || form.starts_with('Q') => None,
-            other => panic!("form {other}"),
-        }
-    };
+fn mysql_r2_reads_the_first_page_of_each_measured_form() {
     let nodes = nodes("test_mysql_r2_first_page_of_a_measured_form_is_as_predicted");
     assert_eq!(nodes.len(), 48, "D19 and D19P forms");
     for (node, records) in &nodes {
@@ -452,35 +408,15 @@ fn test_mysql_r2_first_page_of_a_measured_form_is_as_predicted() {
         let query = replay.queries[0].as_ref().expect("query");
         assert_eq!(query._main_emits, Some(true), "{node}");
         assert!(query._emission.is_some(), "{node}");
-        // Without the stub: both calls go on to the workspace.
         let (save, _) = (results.iter())
             .find(|(r, _)| text(get(r, "kind")) == "save")
             .expect("a save");
-        for (record, actual) in &results[1..3] {
+        for (record, actual) in &results[1..5] {
             assert_eq!(*actual, workspace(), "{node}");
             assert_eq!(*actual, recorded(record), "{node}");
         }
-        // With it: the recorded outcomes of the second pair are the stub's verdict.
-        let unread = predicted(param(node));
-        let want = if unread.is_some() {
-            native_sql()
-        } else {
-            workspace()
-        };
-        for (record, _) in &results[3..5] {
-            assert_eq!(recorded(record), want, "{node}");
-        }
-        let (stage, reason) = first_page_on_mysql(&refined(&replay, save));
-        match unread {
-            None => assert_eq!((stage.as_str(), reason), ("read", None), "{node}"),
-            Some((want_stage, want_reason)) => {
-                assert_eq!(
-                    (stage.as_str(), reason.as_deref()),
-                    (want_stage, Some(want_reason)),
-                    "{node}"
-                )
-            }
-        }
+        let read = first_page_on_mysql(&refined(&replay, save));
+        assert_eq!(read, ("read".to_owned(), None), "{node}");
     }
 }
 
@@ -509,7 +445,7 @@ fn test_mysql_r2_keeps_each_earlier_refusal_and_checks_an_unbound_recover() {
     let earlier = [
         "PUBLIC_R2_STATEMENT_SNAPSHOT",
         "REFINEMENT_COMPARISON_DOMAIN",
-        "MEANING_OUTPUT",
+        "PUBLIC_R2_UNQUALIFIED_FORM",
     ];
     for (index, detail) in earlier.into_iter().enumerate() {
         assert_eq!(
@@ -652,6 +588,7 @@ fn test_mysql_r2_refuses_a_query_whose_main_derivation_fails() {
                 _package_root: query._package_root,
                 _inputs: query._inputs.clone(),
                 _bundled: Default::default(),
+                _bundle: Default::default(),
             })))
         };
         let r2_calls: Vec<&pyvalue::json::Value> = (records.iter())
@@ -683,7 +620,7 @@ fn test_only_a_verified_mysql_compile_derives_as_main() {
     assert_eq!(queries, [Some(false), None, None]);
     assert_eq!(
         r2(outcomes),
-        [native_sql(), native_sql(), workspace(), workspace()]
+        [workspace(), workspace(), workspace(), workspace()]
     );
 }
 

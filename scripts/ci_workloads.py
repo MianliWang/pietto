@@ -64,7 +64,7 @@ CASES = (
     "ipc",
     "device",
 )
-ARROW_VERSION = "26.0.1"
+ARROW_VERSION = "27.0.0"
 
 
 def canonical(value: object) -> bytes:

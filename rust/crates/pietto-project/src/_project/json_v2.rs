@@ -212,7 +212,7 @@ pub fn _diagnostics_to_json_list(
         .map(|diagnostic| {
             _diagnostic_to_json_dict(
                 diagnostic,
-                related_locations.get(diagnostic).map_or(&[], Vec::as_slice),
+                (related_locations.get(diagnostic)).unwrap_or(&diagnostic.related),
             )
         })
         .collect()

@@ -276,10 +276,11 @@ def test_emission_warning_keeps_the_check_command_successful(
     value: Int | None
     text: Text | None
     label: Text | None
+    id_key = unique(id)
 source rows: Row = postgres.table("rows")
 query q:
     from rows
-    select first = first_value(value) window(order by id range 2 preceding)
+    select first = first_value(value) window(order by id, value range 2 preceding)
 """,
     )
 
@@ -298,6 +299,7 @@ def test_warning_message_does_not_claim_a_check_with_an_error_succeeds(
     value: Int | None
     text: Text | None
     label: Text | None
+    id_key = unique(id)
 source rows: Row = postgres.table("rows")
 table produced:
     from rows

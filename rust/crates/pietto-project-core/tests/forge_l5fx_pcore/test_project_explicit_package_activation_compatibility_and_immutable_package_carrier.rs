@@ -97,6 +97,7 @@ fn test_root_package_carrier_and_project_config_are_exact_private_tagged_union()
             compilation_mode,
             root_package,
             capability_environment: None,
+            contracts: Default::default(),
         };
         config.__post_init__().map(|()| config)
     };

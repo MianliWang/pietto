@@ -46,6 +46,7 @@ fn an_on_equality_matches_a_key_only_where_it_keeps_distinctions() {
         for (read, tag) in operands.iter().zip(tags) {
             let port = at(&records, read).unwrap().get("port").unwrap().clone();
             let record = retagged.get_mut(port.address().unwrap()).unwrap();
+            let record = std::sync::Arc::make_mut(record);
             let Value::Tuple(old) = &record.values[logical] else {
                 panic!("logical")
             };

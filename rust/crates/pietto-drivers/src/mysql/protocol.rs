@@ -69,7 +69,7 @@ fn integer(packet: &mut &[u8], field: &Field) -> Result<Value, MyError> {
     let unsigned = field.flags & UNSIGNED_FLAG != 0;
     let width = match field.type_code {
         1 => 1,
-        2 => 2,
+        2 | 13 => 2,
         3 | 9 => 4,
         _ => 8,
     };
@@ -163,7 +163,9 @@ fn timestamp(packet: &mut &[u8], type_code: u8) -> Result<Value, MyError> {
             None,
         )
     } else {
-        Value::None
+        // A NULL has its bit set and never reaches this decoder. Length zero
+        // is MySQL's all-zero date, outside every Pietto calendar type.
+        return Err(value_error());
     };
     *packet = p.get(length + 1..).unwrap_or(&[]);
     Ok(value)
@@ -204,7 +206,8 @@ fn time(packet: &mut &[u8]) -> Result<Value, MyError> {
 /// then one value per non-NULL field.
 ///
 /// # Errors
-/// The exception the Python parser raises on a malformed payload.
+/// The exception the Python parser raises on a malformed payload, or a
+/// value error for a non-NULL date outside the calendar.
 pub fn parse_binary_values(fields: &[Field], payload: &[u8]) -> Result<Vec<Value>, MyError> {
     let bitmap_len = (fields.len() + 7 + 2) / 8;
     let bitmap = payload.get(..bitmap_len).unwrap_or(payload);
@@ -219,7 +222,7 @@ pub fn parse_binary_values(fields: &[Field], payload: &[u8]) -> Result<Vec<Value
             continue;
         }
         let value = match field.type_code {
-            1 | 2 | 3 | 8 | 9 => integer(&mut packet, field)?,
+            1 | 2 | 3 | 8 | 9 | 13 => integer(&mut packet, field)?,
             5 => Value::Float(f64::from_le_bytes(
                 take(&mut packet, 8)?
                     .try_into()

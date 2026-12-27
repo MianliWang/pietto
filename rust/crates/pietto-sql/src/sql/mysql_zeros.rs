@@ -7,6 +7,7 @@
 //! an equality, alone or under AND, OR and NOT, and it carries one through a merged relation and
 //! from one column to another that equals it. After a merge two columns can be one value: one
 //! column that a relation gives under two names, or two constants.
+// server fault: other-zero-missed-in-an-index
 
 #![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
@@ -67,6 +68,8 @@ pub enum ZeroTest {
     /// `a IN (b, NULL)`, or NOT IN, of a column and a value that stands once, the column on the
     /// right where `reversed`: a range of the index too. Where the values differ it is NULL.
     Listed { reversed: bool },
+    /// `a = b AND a = b` of two DATETIME columns, which a project's SQL writes in two ways.
+    Twice,
     /// `a + 0e0 = b + 0e0`, for which MySQL uses no index. A range is `a BETWEEN b AND c + 0e0`,
     /// which holds each value once and whose bounds MySQL takes for two values.
     Zeros,
@@ -101,6 +104,17 @@ pub fn zero_test(operator: &str, kept: Kept, left: Operand, right: Operand) -> Z
             reversed: left == Slot,
         },
         _ => ZeroTest::Zeros,
+    }
+}
+
+/// How `left == right` or `!=` of two exact numbers is written where MySQL compares them in one type
+/// only under a CAST of a column. The CAST costs the column its index, which it may look up by a
+/// key that it rounded without one; beside a value with a `?`, `a IN (b, NULL)` compares the
+/// values as they are and reads a range of the index, where a row is kept for the equality.
+pub fn digits_test(operator: &str, kept: Kept, left: Operand, right: Operand) -> ZeroTest {
+    match zero_test(operator, kept, left, right) {
+        listed @ ZeroTest::Listed { .. } => listed,
+        _ => ZeroTest::Plain,
     }
 }
 

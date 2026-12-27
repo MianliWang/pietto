@@ -1,0 +1,21 @@
+from "binding.pietto" import source supplier, source lineitem, source orders, source nation
+
+query waits:
+    from lineitem
+    inner join supplier on l_suppkey == s_suppkey
+    inner join orders on l_orderkey == o_orderkey
+    inner join nation on s_nationkey == n_nationkey
+    where:
+        o_orderstatus == "F"
+        n_name == "SAUDI ARABIA"
+        l_receiptdate > l_commitdate
+        any(x.l_orderkey == o_orderkey and x.l_suppkey != s_suppkey for x in lineitem)
+        not any(x.l_orderkey == o_orderkey and x.l_suppkey != s_suppkey and x.l_receiptdate > x.l_commitdate for x in lineitem)
+    select s_name
+
+query t21:
+    from waits
+    group by s_name
+    select s_name, numwait = count()
+    order by numwait desc, s_name
+    limit 100

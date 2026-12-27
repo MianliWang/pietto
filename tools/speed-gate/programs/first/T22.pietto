@@ -1,0 +1,25 @@
+from "binding.pietto" import source customer, source orders
+
+query t22_avg:
+    from customer
+    where:
+        c_acctbal > 0.00
+        substr(c_phone, 1, 2) in ("13", "31", "23", "29", "30", "18", "17")
+    select avg_bal = avg(c_acctbal)
+
+query t22_cust:
+    from customer
+    let a = t22_avg
+    cross join a
+    let cntrycode = substr(customer.c_phone, 1, 2)
+    where:
+        cntrycode in ("13", "31", "23", "29", "30", "18", "17")
+        customer.c_acctbal > a.avg_bal
+        not any(o.o_custkey == customer.c_custkey for o in orders)
+    select cntrycode, c_acctbal = customer.c_acctbal
+
+query t22:
+    from t22_cust
+    group by cntrycode
+    select cntrycode, numcust = count(), totacctbal = sum(c_acctbal)
+    order by cntrycode

@@ -45,7 +45,7 @@ def test_sum_avg_row_let_arguments_are_semantically_accepted() -> None:
     schema = semantic.schema()
 
     assert _errors(semantic) == []
-    _assert_field(schema["total"], "Int", "nullable")
+    _assert_field(schema["total"], "Int", "non_null")
     _assert_field(
         schema["average_net"],
         "Float",
@@ -76,7 +76,7 @@ def test_grouped_sum_avg_row_let_arguments_are_semantically_accepted() -> None:
     assert _errors(semantic) == []
     assert list(schema) == ["status", "total", "average_weighted"]
     _assert_field(schema["status"], "Text", "non_null")
-    _assert_field(schema["total"], "Int", "nullable")
+    _assert_field(schema["total"], "Int", "non_null")
     _assert_field(
         schema["average_weighted"],
         "Float",
@@ -91,7 +91,7 @@ def test_grouped_sum_avg_row_let_arguments_are_semantically_accepted() -> None:
             SOURCE_PREFIX,
             "postgres",
             (
-                'CAST(SUM(CAST((CAST("amount" AS bigint) + "tax") AS pg_catalog.int8)) AS pg_catalog.int8) AS "total"',
+                'COALESCE(CAST(SUM(CAST((CAST("amount" AS bigint) + "tax") AS pg_catalog.int8)) AS pg_catalog.int8), 0) AS "total"',
                 'AVG(CAST(((CAST("amount" AS bigint) + "tax") - "discount") AS double precision)) '
                 'AS "average_net"',
             ),
@@ -101,7 +101,7 @@ def test_grouped_sum_avg_row_let_arguments_are_semantically_accepted() -> None:
             MYSQL_SOURCE_PREFIX,
             "mysql",
             (
-                "SUM((`amount` + `tax`)) AS `total`",
+                "COALESCE(SUM((`amount` + `tax`)), 0) AS `total`",
                 "AVG(CAST(((`amount` + `tax`) - `discount`) AS DOUBLE)) "
                 "AS `average_net`",
             ),

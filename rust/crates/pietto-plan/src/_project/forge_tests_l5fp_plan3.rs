@@ -102,8 +102,8 @@ macro_rules! roots {
 
 /// `_pietto_plan_windows.SOURCES[case]` of the forbid row.
 const WINDOW_SOURCES: [&str; 2] = [
-    "shape Row:\n    id: Int\n    value: Int | None\n    flag: Bool | None\nsource rows: Row = postgres.table(\"rows\")\nquery result:\n    from rows\n    select:\n        id\n        w = row_number() window(order by id)\n    qualify:\n        row_number() window(order by id) <= 3 and w <= 2\n",
-    "shape Row:\n    id: Int\n    value: Int | None\n    flag: Bool | None\nsource rows: Row = postgres.table(\"rows\")\nquery result:\n    from rows\n    group by:\n        id\n    select:\n        total = count()\n        w = rank() window(order by total)\n    having:\n        total > 0\n    qualify:\n        w <= 3\n",
+    "shape Row:\n    id: Int\n    value: Int | None\n    flag: Bool | None\n    id_key = unique(id)\nsource rows: Row = postgres.table(\"rows\")\nquery result:\n    from rows\n    select:\n        id\n        w = row_number() window(order by id)\n    qualify:\n        row_number() window(order by id) <= 3 and w <= 2\n",
+    "shape Row:\n    id: Int\n    value: Int | None\n    flag: Bool | None\n    id_key = unique(id)\nsource rows: Row = postgres.table(\"rows\")\nquery result:\n    from rows\n    group by:\n        id\n    select:\n        total = count()\n        w = rank() window(order by total)\n    having:\n        total > 0\n    qualify:\n        w <= 3\n",
 ];
 
 /// The upstream window stages Python replaced before building the plan.
@@ -195,7 +195,7 @@ const SET_STAGES: [&str; 14] = [
 ];
 
 /// The `set_plans` fixture source (`set_source(replay=False)` with the limited/difference tail).
-const SET_SOURCE: &str = "shape Left:\n    id: Int\n    name: Text | None\nshape Right:\n    other: Int | None\n    label: Text\nsource lhs: Left = postgres.table(\"lhs\")\nsource rhs: Right = postgres.table(\"rhs\")\ntable limited:\n    from lhs\n    select distinct:\n        id\n        name\n    order by:\n        id\n    limit 1\ntable difference:\n    except distinct limited, rhs, rhs\nquery result:\n    union all difference, limited\n";
+const SET_SOURCE: &str = "shape Left:\n    id: Int\n    name: Text | None\n    id_key = unique(id)\nshape Right:\n    other: Int | None\n    label: Text\nsource lhs: Left = postgres.table(\"lhs\")\nsource rhs: Right = postgres.table(\"rhs\")\ntable limited:\n    from lhs\n    select distinct:\n        id\n        name\n    order by:\n        id\n    limit 1\ntable difference:\n    except distinct limited, rhs, rhs\nquery result:\n    union all difference, limited\n";
 
 /// tests/test_plan_set_bodies.py::test_no_downstream_semantic_set_type_or_plan_construction
 ///

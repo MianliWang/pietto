@@ -1,0 +1,23 @@
+from "binding.pietto" import source lineitem, source part
+from "types.pietto" import relationship LinePart
+
+query t19_lines:
+    from lineitem
+    let p = part
+    inner join p on LinePart(lineitem, p)
+    where:
+        lineitem.l_shipmode in ("AIR", "AIR REG")
+        lineitem.l_shipinstruct == "DELIVER IN PERSON"
+        (
+            (p.p_brand == "Brand#12" and p.p_container in ("SM CASE", "SM BOX", "SM PACK", "SM PKG")
+                and 1 <= lineitem.l_quantity <= 11 and 1 <= p.p_size <= 5)
+            or (p.p_brand == "Brand#23" and p.p_container in ("MED BAG", "MED BOX", "MED PKG", "MED PACK")
+                and 10 <= lineitem.l_quantity <= 20 and 1 <= p.p_size <= 10)
+            or (p.p_brand == "Brand#34" and p.p_container in ("LG CASE", "LG BOX", "LG PACK", "LG PKG")
+                and 20 <= lineitem.l_quantity <= 30 and 1 <= p.p_size <= 15)
+        )
+    select rev = lineitem.l_extendedprice * (1 - lineitem.l_discount)
+
+query t19:
+    from t19_lines
+    select revenue = sum(rev)

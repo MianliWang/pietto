@@ -4,23 +4,30 @@
 //! `_EmissionContext`: no document is serialized or re-read for a model, and nothing an earlier
 //! layer decided is decided again. Contract of the output: `docs/spec/dbt-export-v1.md`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
+use super::project_check_emission::{
+    COLLATION, ProjectRule, Statement, catalog, collation_name, collation_statements,
+    contract_tables, rows_statements,
+};
+use super::project_dbt_semantics::{self as semantics, Semantics};
 use super::project_export::{
-    Emitted, Report, Selected, collision, control, has, member, model_description,
-    position_or_push, push_new, select, string, unmatched,
+    Emitted, ModelLineage, NO_LINEAGE, Report, Selected, collision, control, has,
+    lineage_module_refusals, member, model_description, model_lineage, phrase, position_or_push,
+    push_new, select, string, unmatched, write_grouping_sets, write_premises,
 };
 pub use super::project_export::{Model, description, model, order_keys, snake_case};
+use crate::_project::project_sql_emission::EmissionOutcome;
 use crate::_project::project_sql_emission_cli::{
-    _emission_failure, _escape, _escaped, _prepared, _protected_current, _validate_batch_output,
-    BATCH_PLATFORM, MAX_BATCH_BYTES, ProjectEmitResult,
+    _EmissionContext, _emission_failure, _escape, _escaped, _prepared, _protected_current,
+    _validate_batch_output, DIRECTORY_PLATFORM, MAX_BATCH_BYTES, ProjectEmitResult,
 };
 use pietto_argparse::Version;
 use pietto_project::_project::constants::ConstantSetting;
+use pietto_project_core::_project::model::project_declaration_occurrence_identity;
 use pietto_project_core::_project::module_catalog::ProjectDeclarationOccurrence;
-use pietto_project_core::_project::project_completion::ProjectCompletionTopology;
 use pyvalue::PyStr;
 use pyvalue::json::Value;
 
@@ -30,6 +37,8 @@ pub const STATEMENT: &str = "dbt_statement";
 pub const INPUT: &str = "dbt_input";
 /// A model name's longest byte length: PostgreSQL's 63 less dbt's `__dbt_backup` (12).
 pub const MAX_MODEL_BYTES: usize = 51;
+/// A data test's longest file name in bytes: that of Linux file systems.
+const MAX_FILE_BYTES: usize = 255;
 /// The dbt Core bound `dbt_project.yml` requires (EQ2 A: the witnessed minor up to the major).
 pub const REQUIRE_DBT_VERSION: &str = "[\">=1.12.0\", \"<2.0.0\"]";
 /// R13's text: the batch's own names batch JSON.
@@ -39,6 +48,8 @@ pub const TREE_LIMIT: &str =
 /// One `pietto export-dbt` invocation, as the CLI parsed it.
 pub struct ExportRequest<'a> {
     pub model_checks: bool,
+    pub data_tests: bool,
+    pub lineage: bool,
     pub project: &'a PyStr,
     pub contract: &'a PyStr,
     pub settings: &'a [ConstantSetting],
@@ -60,7 +71,14 @@ pub fn run_export_dbt(request: &ExportRequest<'_>, python: Version) -> Arc<Proje
 /// and any storage outside the table. A collect carrier is R3's.
 pub fn data_type(representation: &Value) -> Result<String, String> {
     let storage = member(representation, "storage");
-    let integer = |key: &str| match member(storage, key) {
+    // The SQL gives a `numeric` that states no digits those of the field.
+    let digits = match string(member(storage, "kind")) {
+        "pg_numeric" if matches!(member(storage, "precision"), Value::Null) => {
+            member(representation, "domain")
+        }
+        _ => storage,
+    };
+    let integer = |key: &str| match member(digits, key) {
         Value::Int(number) => number.decimal_unlimited(),
         _ => panic!("not an int"),
     };
@@ -73,6 +91,7 @@ pub fn data_type(representation: &Value) -> Result<String, String> {
         "pg_float8" => "double precision".into(),
         "pg_numeric" => format!("numeric({},{})", integer("precision"), integer("scale")),
         "pg_timestamp" => "timestamp without time zone".into(),
+        "pg_timestamptz" => "timestamp with time zone".into(),
         "pg_date" => "date".into(),
         other => return Err(other.to_owned()),
     })
@@ -116,7 +135,7 @@ pub fn _export_dbt_at(
     let (shown, output) = request.output;
     let prefix = request.prefix;
     prefix_refusals(&mut report, prefix);
-    if let Some(problem) = _validate_batch_output(output, python) {
+    if let Some(problem) = _validate_batch_output(output, python, DIRECTORY_PLATFORM) {
         report.outcome(&_emission_failure("INPUT_REJECTED", &[], &[problem]));
         return report.result(Vec::new());
     }
@@ -134,34 +153,92 @@ pub fn _export_dbt_at(
             return report.result(Vec::new());
         }
     };
-    let selected = select(
+    let mut selected = select(
         &context,
         request.module,
         request.kind,
         request.name,
         Some(prefix),
     );
-    if selected.is_empty() {
+    let selectors = (request.module, request.kind, request.name);
+    let mut models = semantics::chosen(&context, selectors, &selected);
+    if selected.is_empty() && models.is_empty() {
         unmatched(&mut report, &context, request.module);
         return report.result(Vec::new());
     }
-    let sources = sources(&selected);
+    models.compile(&context, prefix, &selected, &mut report);
+    selected.append(&mut models.selected);
+    let mut sources = sources(&selected);
+    let catalog = if request.data_tests {
+        catalog(&context)
+    } else {
+        Vec::new()
+    };
+    let rules = tested_rules(&context, request, &catalog, &selected, &mut sources);
     contract_refusals(&mut report, prefix, &sources);
+    let mut lineage = Vec::new();
     for current in &selected {
         match &current.emitted {
             Emitted::Failed { status, text } => report.failed(status, text),
             Emitted::Verified(model) => {
                 statement_refusals(&mut report, &selected, &sources.contract, current, model);
+                if request.lineage {
+                    let phrase = current.phrase();
+                    let project = if current.kind == semantics::KIND {
+                        models.context.as_ref()
+                    } else {
+                        Some(&*context)
+                    };
+                    match project.and_then(|project| model_lineage(project, &current.owner, model))
+                    {
+                        Some(read) => {
+                            for line in lineage_module_refusals(
+                                &phrase,
+                                &current.module,
+                                &read.columns,
+                                &read.premises,
+                                refused_class,
+                                "export-dbt",
+                            ) {
+                                report.refuse(STATEMENT, &line);
+                            }
+                            lineage.push(read);
+                        }
+                        None => {
+                            let mut line = phrase;
+                            line.push_str(NO_LINEAGE);
+                            report.refuse(STATEMENT, &line);
+                        }
+                    }
+                }
             }
         }
     }
+    if !models.is_empty() {
+        semantic_refusals(&mut report, prefix, &models, &selected, &sources.contract);
+    }
+    let collations = if request.data_tests {
+        collation_tests(&mut report, &context, &selected)
+    } else {
+        Vec::new()
+    };
+    let tests = data_tests(&mut report, prefix, rules, collations);
     if report.exit != 0 {
         return report.result(Vec::new());
     }
-    let checks = request
-        .model_checks
-        .then_some(context.completed.completion.topology.as_ref());
-    let package = package(prefix, &selected, &sources, checks);
+    let checks = request.model_checks.then(|| {
+        let projects = std::iter::once(&*context).chain(models.context.as_ref());
+        model_references(projects, &selected)
+    });
+    let semantics = semantics::semantics(
+        &context.ast,
+        prefix.as_str().unwrap_or_default(),
+        &models,
+        &selected,
+    );
+    let package = package(
+        prefix, &selected, &sources, &tests, checks, &lineage, &semantics,
+    );
     if package.size() > limit {
         report.refuse("batch_output_limit", &PyStr::from(TREE_LIMIT));
         return report.result(Vec::new());
@@ -176,15 +253,24 @@ pub fn _export_dbt_at(
     let files: Vec<(String, &[u8])> = (package.files.iter())
         .map(|(path, data)| (path.clone(), data.as_slice()))
         .collect();
+    let mut directories = vec!["models"];
+    for directory in ["models/semantic", "tests"] {
+        if files
+            .iter()
+            .any(|(path, _)| path.starts_with(&format!("{directory}/")))
+        {
+            directories.push(directory);
+        }
+    }
     let tree = pietto_cli_text::_batch_output::Tree {
-        directories: &["models"],
+        directories: &directories,
         files: &files,
         completion: ("dbt_project.yml", &package.project),
     };
     let protected = || _protected_current(&context.protected);
     if let Err(error) = pietto_cli_text::_batch_output::publish(output, &tree, &protected) {
         if pietto_cli_text::_batch_output::is_unsupported_platform(&error) {
-            report.rejected("batch_output_platform", BATCH_PLATFORM);
+            report.rejected("batch_output_platform", DIRECTORY_PLATFORM);
         } else {
             report.rejected("output_write", "Output directory could not be written.");
         }
@@ -197,17 +283,26 @@ pub fn _export_dbt_at(
     line.push_pystr(shown);
     let models = selected.iter().filter_map(Selected::verified).count();
     line.push_str(&format!(
-        ": {}, {}.",
+        ": {}, {}",
         count(models, "model"),
         count(sources.tables(), "source table")
     ));
+    if semantics.models > 0 {
+        line.push_str(&format!(
+            ", {}, {}, {}",
+            count(semantics.models, "semantic model"),
+            count(semantics.metrics, "metric"),
+            count(semantics.omitted, "omitted member")
+        ));
+    }
+    line.push_str(".");
     // A path that is not UTF-8 shows its undecodable bytes as escapes, as error documents do.
     report.result((_escaped(&_escape(&line)) + "\n").into_bytes())
 }
 
-/// The dbt sources of the models: each namespace read, with its relations, in order of first
-/// appearance across the models' `depends_on` lines; each read relation's contract columns;
-/// every relation of the contract (R10).
+/// The dbt sources of the models and the data tests: each namespace read, with its relations, in
+/// order of first appearance across the models' `depends_on` lines and then the checks' sources;
+/// each read relation's contract columns; every relation of the contract (R10).
 #[derive(Default)]
 struct Sources {
     namespaces: Vec<(String, Vec<String>)>,
@@ -239,6 +334,171 @@ fn sources(selected: &[Selected]) -> Sources {
         }
     }
     sources
+}
+
+type Rows = Result<Statement, Arc<EmissionOutcome>>;
+
+/// The rules that `--data-tests` tests, in the order of `catalog`, each with its verified
+/// statement or its refusal: the declared checks that `emit-sql --all` takes with the same
+/// selectors, and the implied rules of each source that a model or one of these checks reads. The
+/// tables of the checks join `sources`.
+fn tested_rules<'a>(
+    context: &_EmissionContext,
+    request: &ExportRequest<'_>,
+    catalog: &'a [ProjectRule],
+    selected: &[Selected],
+    sources: &mut Sources,
+) -> BTreeMap<usize, (&'a ProjectRule, Rows)> {
+    let with_rows = |admits: &dyn Fn(&ProjectRule) -> bool| {
+        let rules = catalog.iter().enumerate().filter(|(_, rule)| admits(rule));
+        let (places, rules): (Vec<_>, Vec<_>) = rules.unzip();
+        let rows = rows_statements(context, rules.clone(), "postgres");
+        places.into_iter().zip(rules.into_iter().zip(rows))
+    };
+    let mut read: HashSet<_> = (selected.iter().filter_map(Selected::verified))
+        .flat_map(|model| model.sources.iter().cloned())
+        .collect();
+    let mut tested: BTreeMap<_, _> = with_rows(&|found| {
+        found.rule.form.is_some()
+            && !found.dependency
+            && request.kind.is_none()
+            && request.module.is_none_or(|module| *module == found.module)
+            && request.name.is_none_or(|name| *name == *found.rule.name)
+    })
+    .collect();
+    let checks = tested.values().filter_map(|(_, rows)| rows.as_ref().ok());
+    for table in checks.flat_map(|rows| &rows.sources) {
+        read.insert((table.module.clone(), table.source.clone()));
+        let relation = (table.namespace.clone(), table.name.clone());
+        let at = position_or_push(&mut sources.namespaces, table.namespace.clone());
+        push_new(&mut sources.namespaces[at].1, table.name.clone());
+        let at = position_or_push(&mut sources.columns, relation);
+        for column in &table.columns {
+            push_new(&mut sources.columns[at].1, column.column.clone());
+        }
+    }
+    tested.extend(with_rows(&|found| {
+        found.rule.form.is_none() && found.source.as_ref().is_some_and(|of| read.contains(of))
+    }));
+    tested
+}
+
+/// A dbt test: a file with the name of its rule.
+struct NamedTest {
+    kind: &'static str,
+    module: PyStr,
+    rule: String,
+    /// The VERIFIED statement that selects the violating rows.
+    rows: String,
+    /// The table whose models dbt does not build when the test fails.
+    relation: Option<(String, String)>,
+}
+
+impl NamedTest {
+    fn phrase(&self) -> PyStr {
+        phrase(self.kind, &self.rule, &self.module)
+    }
+}
+
+/// The tests of the collations that the statements of the models rely on, in the order of the
+/// models.
+fn collation_tests(
+    report: &mut Report,
+    context: &_EmissionContext,
+    selected: &[Selected],
+) -> Vec<NamedTest> {
+    let tables = contract_tables(&context.contract_bytes);
+    let mut tests = Vec::new();
+    for current in selected {
+        let Some(model) = current.verified() else {
+            continue;
+        };
+        let found = model.collations.as_ref().and_then(|collations| {
+            let test = |(module, source, field): &(PyStr, String, String)| {
+                let table = (tables.iter())
+                    .find(|table| table.module == *module && table.source == *source)?;
+                let (_, rows) = collation_statements("postgres", table, field)?;
+                Some(NamedTest {
+                    kind: COLLATION,
+                    module: module.clone(),
+                    rule: collation_name(table, field),
+                    rows,
+                    relation: Some((table.namespace.clone(), table.name.clone())),
+                })
+            };
+            collations.iter().map(test).collect::<Option<Vec<_>>>()
+        });
+        match found {
+            Some(found) => tests.extend(found),
+            None => {
+                let mut line = current.phrase();
+                line.push_str(" has no complete list of its collations, a defect in Pietto; please report it.");
+                report.refuse(STATEMENT, &line);
+            }
+        }
+    }
+    tests
+}
+
+/// The tests, each once, and the refusals of their rules and names, after those of the statements.
+fn data_tests(
+    report: &mut Report,
+    prefix: &PyStr,
+    rules: BTreeMap<usize, (&ProjectRule, Rows)>,
+    collations: Vec<NamedTest>,
+) -> Vec<NamedTest> {
+    let mut tests: Vec<NamedTest> = Vec::new();
+    // Modules that describe one relation alike share a test.
+    let mut add = |test: NamedTest| {
+        let same = |known: &NamedTest| known.rule == test.rule && known.rows == test.rows;
+        if !tests.iter().any(same) {
+            tests.push(test);
+        }
+    };
+    for (found, rows) in rules.into_values() {
+        let (rule, kind) = (&found.rule, found.rule.kind.value());
+        let rows = match rows {
+            Ok(rows) => rows,
+            Err(refused) => {
+                let mut line = phrase(kind, &rule.name, &found.module);
+                line.push_str(" has no SQL, so it cannot become a data test:");
+                report.refuse(STATEMENT, &line);
+                report.outcome(&refused);
+                continue;
+            }
+        };
+        add(NamedTest {
+            kind,
+            module: found.module.clone(),
+            rule: rule.name.clone(),
+            rows: rows.sql,
+            relation: (rows.lead.as_ref())
+                .map(|table| (table.namespace.clone(), table.name.clone())),
+        });
+    }
+    collations.into_iter().for_each(add);
+    for test in &tests {
+        let mut name = prefix.clone();
+        name.push_str(&format!("__{}", test.rule));
+        // A file system may fold case.
+        let same = |other: &NamedTest| other.rule.eq_ignore_ascii_case(&test.rule);
+        if let Some(mut line) = collision(&tests, test, same, NamedTest::phrase) {
+            line.push_str(" all become data test ");
+            line.push_pystr(&name);
+            line.push_str(".");
+            report.refuse(STATEMENT, &line);
+        }
+        if name.as_surrogatepass_bytes().len() + ".sql".len() > MAX_FILE_BYTES {
+            let mut line = test.phrase();
+            line.push_str(" becomes data test ");
+            line.push_pystr(&name);
+            line.push_str(&format!(
+                ", whose file name is longer than {MAX_FILE_BYTES} bytes."
+            ));
+            report.refuse(STATEMENT, &line);
+        }
+    }
+    tests
 }
 
 /// The refusals of `--prefix` (R7b, R11b), first of all.
@@ -374,7 +634,15 @@ fn statement_refusals(
             ": the relations its SQL names differ from the sources its plan reads.",
         );
     }
-    if !current.model.as_str().is_some_and(snake_case) {
+    // The rows of a model have a name with `__`, which no exported statement can have.
+    let name = current.model.as_str().map(|name| {
+        if current.kind == semantics::KIND {
+            name.replacen("__", "_", 1)
+        } else {
+            name.to_owned()
+        }
+    });
+    if !name.is_some_and(|name| snake_case(&name)) {
         let mut line = current.phrase();
         line.push_pystr(&becomes(", which is not a lowercase snake-case name."));
         report.refuse(STATEMENT, &line);
@@ -406,7 +674,22 @@ fn statement_refusals(
         line.push_str(".");
         report.refuse(STATEMENT, &line);
     }
-    if let Some(name) = current.model.as_str() {
+    let mut strings: Vec<(&str, PyStr)> = vec![
+        ("module path", current.module.clone()),
+        ("name", PyStr::from(current.name.as_str())),
+    ];
+    strings.extend((model.columns.iter()).map(|(label, _)| ("label", PyStr::from(label.as_str()))));
+    build_refusals(report, &current.phrase(), &current.model, contract, strings);
+}
+
+fn build_refusals(
+    report: &mut Report,
+    owner: &PyStr,
+    model: &PyStr,
+    contract: &[(String, String)],
+    strings: Vec<(&str, PyStr)>,
+) {
+    if let Some(name) = model.as_str() {
         // dbt's table and view materializations also drop these two before they build.
         let built = [
             name.to_owned(),
@@ -418,22 +701,19 @@ fn statement_refusals(
                 .iter()
                 .any(|built| built.eq_ignore_ascii_case(relation))
             {
-                let mut line = current.phrase();
-                line.push_pystr(&becomes(&format!(
+                let mut line = owner.clone();
+                line.push_str(" becomes model ");
+                line.push_pystr(model);
+                line.push_str(&format!(
                     ", which dbt would build over relation {namespace}.{relation} of the emission contract."
-                )));
+                ));
                 report.refuse(STATEMENT, &line);
             }
         }
     }
-    let mut strings: Vec<(&str, PyStr)> = vec![
-        ("module path", current.module.clone()),
-        ("name", PyStr::from(current.name.as_str())),
-    ];
-    strings.extend((model.columns.iter()).map(|(label, _)| ("label", PyStr::from(label.as_str()))));
     for (what, value) in strings {
         if let Some(class) = refused_class(&value) {
-            let mut line = current.phrase();
+            let mut line = owner.clone();
             line.push_str(&format!(": {what} "));
             line.push_pystr(&value);
             line.push_str(&format!(
@@ -442,31 +722,111 @@ fn statement_refusals(
             report.refuse(STATEMENT, &line);
         }
     }
-    if current.model.as_surrogatepass_bytes().len() > MAX_MODEL_BYTES {
-        let mut line = current.phrase();
-        line.push_pystr(&becomes(&format!(
-            ", which is longer than {MAX_MODEL_BYTES} bytes."
-        )));
+    if model.as_surrogatepass_bytes().len() > MAX_MODEL_BYTES {
+        let mut line = owner.clone();
+        line.push_str(" becomes model ");
+        line.push_pystr(model);
+        line.push_str(&format!(", which is longer than {MAX_MODEL_BYTES} bytes."));
         report.refuse(STATEMENT, &line);
     }
+}
+
+/// The spine is built by dbt too. Even a model that reuses another module's query
+/// writes its own module path to YAML and occupies a semantic model name.
+fn semantic_refusals(
+    report: &mut Report,
+    prefix: &PyStr,
+    models: &semantics::ModelRows<'_>,
+    selected: &[Selected],
+    contract: &[(String, String)],
+) {
+    let mut spine = prefix.clone();
+    spine.push_str("__time_spine");
+    let mut collision = PyStr::from("time spine");
+    for item in selected
+        .iter()
+        .filter(|item| item.model == spine && item.verified().is_some())
+    {
+        collision.push_str(", ");
+        collision.push_pystr(&item.phrase());
+    }
+    if collision != "time spine" {
+        collision.push_str(" all become model ");
+        collision.push_pystr(&spine);
+        collision.push_str(".");
+        report.refuse(STATEMENT, &collision);
+    }
+    build_refusals(
+        report,
+        &PyStr::from("time spine"),
+        &spine,
+        contract,
+        Vec::new(),
+    );
+
+    let Some(prefix) = prefix.as_str() else {
+        return;
+    };
+    let mut names = Vec::new();
+    for (module, name) in models.names() {
+        let owner = phrase(semantics::KIND, name, module);
+        let rows = selected.iter().any(|item| {
+            item.kind == semantics::KIND && item.module == *module && item.name == name
+        });
+        if !rows && let Some(class) = refused_class(module) {
+            let mut line = owner.clone();
+            line.push_str(": module path ");
+            line.push_pystr(module);
+            line.push_str(&format!(
+                " contains {class}, which export-dbt does not write."
+            ));
+            report.refuse(STATEMENT, &line);
+        }
+        let semantic = format!("{prefix}_{name}");
+        if !semantics::metric_name(&semantic) && (!rows || snake_case(&semantic)) {
+            let mut line = owner.clone();
+            line.push_str(&format!(
+                " becomes semantic model {semantic}, which MetricFlow cannot name."
+            ));
+            report.refuse(STATEMENT, &line);
+        }
+        names.push((semantic, owner, rows));
+    }
+    for current in &names {
+        let same = |other: &(String, PyStr, bool)| other.0 == current.0;
+        // R9 already reports a collision of the rows themselves.
+        if names
+            .iter()
+            .filter(|other| same(other))
+            .any(|other| !other.2)
+            && let Some(mut line) =
+                super::project_export::collision(&names, current, same, |other| other.1.clone())
+        {
+            line.push_str(&format!(" all become semantic model {}.", current.0));
+            report.refuse(STATEMENT, &line);
+        }
+    }
+}
+
+/// The comment from which dbt learns that a file reads the relation.
+fn depends_on(prefix: &str, (namespace, relation): &(String, String)) -> String {
+    format!("-- depends_on: {{{{ source('{prefix}_{namespace}', '{relation}') }}}}\n")
 }
 
 /// A model file: one `depends_on` line per relation the statement reads, its VERIFIED SQL and a
 /// final newline; None when R6 refused it.
 pub fn model_file(prefix: &str, model: &Model) -> Option<Vec<u8>> {
     let mut sql = Vec::new();
-    for (namespace, relation) in model.reads.as_deref()? {
-        let line =
-            format!("-- depends_on: {{{{ source('{prefix}_{namespace}', '{relation}') }}}}\n");
-        sql.extend_from_slice(line.as_bytes());
+    for relation in model.reads.as_deref()? {
+        sql.extend_from_slice(depends_on(prefix, relation).as_bytes());
     }
     sql.extend_from_slice(&model.sql);
     sql.push(b'\n');
     Some(sql)
 }
 
-/// The generated files: each model file and the two property files under `models/`, and
-/// `dbt_project.yml`, the completion point.
+/// The generated files: each model file and the two property files under `models/`, each singular
+/// test under `tests/`, and `dbt_project.yml`, the completion point.
 struct Package {
     files: Vec<(String, Vec<u8>)>,
     project: Vec<u8>,
@@ -479,37 +839,46 @@ impl Package {
 }
 
 /// A YAML double-quoted scalar; R11 keeps every refused character out of it.
-fn quoted(value: &str) -> String {
+pub(super) fn quoted(value: &str) -> String {
     debug_assert!(refused_class(&PyStr::from(value)).is_none(), "{value:?}");
     format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+type ModelReferences<'a> = HashMap<*const ProjectDeclarationOccurrence, Vec<&'a str>>;
+
 /// Keep the completion schedule's input order. Only a reached local let
 /// is transparent. Never cross a module-level model to reach its parents.
-fn model_references<'a>(
-    topology: &ProjectCompletionTopology,
+fn model_references<'a, 'p>(
+    projects: impl Iterator<Item = &'p _EmissionContext>,
     selected: &'a [Selected],
-) -> HashMap<*const ProjectDeclarationOccurrence, Vec<&'a str>> {
+) -> ModelReferences<'a> {
     let mut inputs = HashMap::<_, Vec<_>>::new();
-    for (consumer, target) in topology
-        .dependencies
-        .iter()
-        .map(|edge| (&edge.consumer, &edge.target))
-        .chain(
-            topology
-                .expression_uses
-                .iter()
-                .map(|edge| (&edge.consumer, &edge.target)),
-        )
-    {
-        inputs
-            .entry(Arc::as_ptr(consumer))
-            .or_default()
-            .push(target);
+    for project in projects {
+        let topology = &project.completed.completion.topology;
+        let relations = topology
+            .dependencies
+            .iter()
+            .map(|edge| (&edge.consumer, &edge.target));
+        let expressions = topology
+            .expression_uses
+            .iter()
+            .map(|edge| (&edge.consumer, &edge.target));
+        for (consumer, target) in relations.chain(expressions) {
+            inputs
+                .entry(Arc::as_ptr(consumer))
+                .or_default()
+                .push(target);
+        }
     }
+    // Generated rows have their own analysis. Only the declaration identity crosses analyses.
     let names: HashMap<_, _> = selected
         .iter()
-        .filter_map(|item| Some((Arc::as_ptr(&item.owner), item.model.as_str()?)))
+        .filter_map(|item| {
+            Some((
+                project_declaration_occurrence_identity(&item.owner),
+                item.model.as_str()?,
+            ))
+        })
         .collect();
     let mut references = HashMap::<_, Vec<_>>::new();
     for current in selected {
@@ -525,7 +894,7 @@ fn model_references<'a>(
                 if let Some(reads) = inputs.get(&id) {
                     pending.extend(reads.iter().rev().copied());
                 }
-            } else if let Some(&name) = names.get(&id) {
+            } else if let Some(&name) = names.get(&project_declaration_occurrence_identity(owner)) {
                 references.entry(root).or_default().push(name);
             }
         }
@@ -537,20 +906,22 @@ fn package(
     prefix: &PyStr,
     selected: &[Selected],
     sources: &Sources,
-    checks: Option<&ProjectCompletionTopology>,
+    tests: &[NamedTest],
+    checks: Option<ModelReferences<'_>>,
+    lineage: &[ModelLineage],
+    semantics: &Semantics,
 ) -> Package {
     let prefix = prefix.as_str().expect("R7b refused the rest");
-    let references = checks.map(|topology| model_references(topology, selected));
     let mut files = Vec::new();
     let mut yaml = String::from("models:\n");
-    for current in selected {
+    for (at, current) in selected.iter().enumerate() {
         let model = current
             .verified()
             .expect("a refused package is never written");
         let order = model.order.as_deref().expect("R2 refused the rest");
         let name = current.model.as_str().expect("R7a refused the rest");
         let mut file = Vec::new();
-        if let Some(parents) = references
+        if let Some(parents) = checks
             .as_ref()
             .and_then(|refs| refs.get(&Arc::as_ptr(&current.owner)))
         {
@@ -577,15 +948,19 @@ fn package(
         } else {
             yaml.push_str("          order_by:\n");
         }
-        for (label, direction) in order {
-            // PostgreSQL's default NULL placement, which the SQL keeps by writing none.
-            let nulls = if direction == "desc" { "first" } else { "last" };
+        for (label, direction, nulls) in order {
             yaml.push_str(&format!(
                 "            - column: {}\n              direction: {}\n              nulls: {}\n",
                 quoted(label),
                 quoted(direction),
-                quoted(nulls)
+                quoted(nulls.value())
             ));
+        }
+        if let Some(found) = &model.grouping_sets {
+            write_grouping_sets(found, &mut yaml, 10, quoted);
+        }
+        if let Some(read) = lineage.get(at) {
+            write_premises(&read.premises, &mut yaml, 10, quoted);
         }
         yaml.push_str("    columns:\n");
         for (position, (label, representation)) in model.columns.iter().enumerate() {
@@ -595,6 +970,10 @@ fn package(
                 quoted(label),
                 quoted(&data_type)
             ));
+            if let Some(read) = lineage.get(at) {
+                yaml.push_str("        config:\n");
+                read.columns[position].write(&mut yaml, 10, quoted);
+            }
             if checks.is_some() {
                 let nonnull = matches!(member(representation, "nullable"), Value::Bool(false));
                 let unique = model.group_key_outputs.contains(&position)
@@ -635,6 +1014,21 @@ fn package(
         }
     }
     files.push(("models/_pietto_sources.yml".to_owned(), yaml.into_bytes()));
+    for test in tests {
+        // With a second source here dbt would run the test after the models that read one of them.
+        let source = (test.relation.iter()).map(|relation| depends_on(prefix, relation));
+        let sql = format!("{}{}\n", source.collect::<String>(), test.rows);
+        files.push((
+            format!("tests/{prefix}__{}.sql", test.rule),
+            sql.into_bytes(),
+        ));
+    }
+    if semantics.models > 0 {
+        let path = format!("models/{prefix}__time_spine.sql");
+        files.push((path, semantics.spine.clone().into_bytes()));
+        let path = format!("models/semantic/{prefix}__semantic_models.yml");
+        files.push((path, semantics.yaml.clone().into_bytes()));
+    }
     let project = format!(
         "name: {}\nrequire-dbt-version: {REQUIRE_DBT_VERSION}\n",
         quoted(prefix)

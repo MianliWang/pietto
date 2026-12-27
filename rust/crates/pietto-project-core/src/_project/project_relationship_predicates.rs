@@ -16,15 +16,16 @@
     clippy::enum_variant_names
 )] // Python names kept (RS-6)
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use indexmap::IndexMap;
 use pietto_ast::ast_nodes::{
-    AnyExpr, Ast, AuthoredJoinKind, CallExpr, Definition, Expr, FromClause, Id, JoinClause,
-    LetBinding, LetClause, NameExpr, NameOrDotted, NamedWindowDeclaration, NodeId, NodeKind,
-    QueryLetDeclaration, QueryParameter, RelationBody, SelectFrom, SelectItem, ShapeDef, Span,
-    TypeExpr, WhereClause,
+    AnyExpr, Ast, AuthoredJoinKind, BlockRelationDef, CallExpr, Definition, Expr, FromClause, Id,
+    JoinClause, LetBinding, LetClause, LetRelationDef, ModuleDeclarationKind, NameExpr,
+    NameOrDotted, NamedWindowDeclaration, NodeId, NodeKind, QueryLetDeclaration, QueryParameter,
+    RelationBody, SelectBody, SelectFrom, SelectItem, ShapeDef, Span, TypeExpr, WhereClause,
 };
 use pietto_ast::syntax_admission::{
     Body, UNNEST_JOIN_KINDS, UnnestInput, unnest_lets, unnest_source_inputs,
@@ -32,17 +33,31 @@ use pietto_ast::syntax_admission::{
 use pietto_diag::errors::{Diagnostic, Severity};
 use pietto_semantic::py::{
     JoinFilterClauseOrWhereClause, ShapeDefOrRowSchema,
-    SourceDefOrTableDefOrQueryDef as SemRelation, TableDefOrQueryDef as SemOwner,
+    SourceDefOrTableDefOrQueryDef as SemRelation, TableDefOrQueryDef as SemOwner, diagnostic,
 };
 use pietto_semantic::semantic::existence_generators::AnyValueTrace;
-use pietto_semantic::semantic::inline_functions::{_rebuild, _tree_nodes};
+use pietto_semantic::semantic::grouping_sets::is_flag;
+use pietto_semantic::semantic::inline_functions::{
+    _children, _last_occurrence, _rebuild, _tree_nodes,
+};
+use pietto_semantic::semantic::measure_plans::{PlanRules, Plans, QueryPlan, split_measures};
+use pietto_semantic::semantic::member_reads::totals::input_names;
+use pietto_semantic::semantic::member_reads::{CallKey, ModelReads, is_total, with_reads};
 use pietto_semantic::semantic::model::{
     EffectiveNullability, RelationshipCallInfo, RelationshipTemplateInfo, ResolvedType, RowSchema,
 };
+use pietto_semantic::semantic::modern_inputs::normalize_window_keys;
 use pietto_semantic::semantic::relationship_composition::{Origins, Scope, compose};
 use pietto_semantic::semantic::relationship_predicates::{
     _scalar_contracts, RelationshipCallFailure, RowCandidate, bind_relationship_expression,
     check_relationship_templates, unchecked_relationship,
+};
+use pietto_semantic::semantic::window_stages::rows::rows_of_tests;
+use pietto_semantic::semantic::window_stages::sets::{Kinds, inputs_of, written_out};
+use pietto_semantic::semantic::window_stages::totals::QueryTotals;
+use pietto_semantic::semantic::window_stages::{
+    StageInput, StageRules, Staged, body_of, groups_of_sets, select_body, split_windows,
+    stage_table, tests_as_joins,
 };
 
 use crate::_project::existence_values::{
@@ -62,20 +77,25 @@ use crate::_project::module_catalog::{
 };
 use crate::_project::module_relation_resolution::{
     _resolved_row_type, _row_field_nullability, ProjectResolvedModuleRelationReference,
+    read_position_diagnostic, unread_let_diagnostic,
 };
 use crate::_project::project_ir_relational_properties::ProjectIRRelationalPropertyStage;
+use crate::_project::project_member_reads::{ProjectModels, Reading};
+use crate::_project::project_once::MeasurePlans;
 use crate::_project::project_relationship_uses::{
     _final_output, ProjectRelationBindingOccurrence, ProjectRelationJoinUseLedger,
     project_join_binding_visible,
 };
 use crate::_project::project_values::span_location;
+use crate::_project::relation_captures::{_FILTERING_JOINS, _READS, _read_name, _walk};
 use crate::_project::row_expression_type_facts::{
-    project_row_field_to_semantic_value_type, project_row_schema_to_semantic_row_schema,
-    scalar_field_reference_leaves,
+    nested_reference_diagnostic, project_row_field_to_semantic_value_type,
+    project_row_schema_to_semantic_row_schema, scalar_field_reference_leaves,
 };
 use crate::py::{
-    DefinitionOrValuesRelationDefEtcab6652 as OccDef, FromClauseOrJoinClause,
-    FromClauseOrJoinClauseOrAnyExpr, NameExprOrDottedNameExpr,
+    BlockRelationDefOrLetRelationDef, DefinitionOrValuesRelationDefEtcab6652 as OccDef,
+    FromClauseOrJoinClause, FromClauseOrJoinClauseOrAnyExpr, NameExprOrDottedNameExpr,
+    TableDefOrQueryDef,
 };
 
 /// Python identity (`eq=False`) for the classes below.
@@ -121,6 +141,7 @@ struct BodyView<'a> {
     group_by_clause: Option<NodeId>,
     satisfying_clause: Option<NodeId>,
     qualify_clause: Option<NodeId>,
+    order_by_clause: Option<NodeId>,
     distinct_clause: Option<NodeId>,
     let_clause: Option<Id<LetClause>>,
     select_items: &'a [Id<SelectItem>],
@@ -139,6 +160,7 @@ fn body_view(ast: &Ast, body: Body) -> BodyView<'_> {
                 group_by_clause: node.group_by_clause.map(Id::raw),
                 satisfying_clause: node.satisfying_clause.map(Id::raw),
                 qualify_clause: node.qualify_clause.map(Id::raw),
+                order_by_clause: node.order_by_clause.map(Id::raw),
                 distinct_clause: node.distinct_clause.map(Id::raw),
                 let_clause: node.let_clause,
                 select_items: &node.select_items,
@@ -1182,6 +1204,48 @@ pub fn _output_row(
     ))
 }
 
+/// A predicate argument must use the very nodes the parent mapped to source. A second
+/// rebuild would copy every ancestor of a relationship call, losing those identities.
+fn normalized_subtree(
+    ast: &Ast,
+    record: &ProjectRelationshipPredicateExpression,
+    expression: Expr,
+) -> Option<Expr> {
+    let calls: HashMap<_, _> = record
+        .calls
+        .iter()
+        .map(|call| (call.call.raw(), call.expanded.raw()))
+        .collect();
+    let mut pending = vec![(record.authored.raw(), record.expression.raw())];
+    let mut found = None;
+    while let Some((before, after)) = pending.pop() {
+        if before == expression.raw() {
+            if found.is_some_and(|image| image != after) {
+                return None;
+            }
+            found = Some(after);
+            continue;
+        }
+        // A relationship body replaces the whole call, including its row arguments.
+        if let Some(expanded) = calls.get(&before) {
+            if after != *expanded {
+                return None;
+            }
+            continue;
+        }
+        if ast.kind(before) != ast.kind(after) {
+            return None;
+        }
+        let left = _children(ast, before);
+        let right = _children(ast, after);
+        if left.len() != right.len() {
+            return None;
+        }
+        pending.extend(left.into_iter().zip(right));
+    }
+    Expr::of(ast, found?)
+}
+
 /// py: `_project/project_relationship_predicates.py:730`
 ///
 /// Return the exact normalized root, or its retained aggregate-argument subtree.
@@ -1215,10 +1279,11 @@ pub fn select_project_predicate_expression(
             .filter(|(call, _)| nodes.contains(&call.call.raw()))
             .map(|(call, bindings)| (call.clone(), bindings.clone()))
             .collect();
-        let selected_failures: Vec<&Arc<RelationshipCallFailure>> = record
+        let failed_calls: Vec<_> = record
             .failed_calls
             .iter()
             .filter(|failure| nodes.contains(&failure.call.raw()))
+            .cloned()
             .collect();
         let any_selected: Vec<Arc<ProjectAnyRowBinding>> = record
             .any_bindings
@@ -1226,60 +1291,21 @@ pub fn select_project_predicate_expression(
             .filter(|binding| nodes.contains(&binding.expression(ast).raw()))
             .cloned()
             .collect();
-        if selected.is_empty() && selected_failures.is_empty() && any_selected.is_empty() {
+        if selected.is_empty() && failed_calls.is_empty() && any_selected.is_empty() {
             return None;
         }
-        let expansions: HashMap<NodeId, Expr> = selected
+        let normalized = normalized_subtree(ast, record, expression)?;
+        let images = record
+            .any_expressions
             .iter()
-            .map(|(call, _)| (call.call.raw(), call.expanded))
-            .collect();
-        let mut images: Vec<(Id<AnyExpr>, Id<AnyExpr>)> = Vec::new();
-        let mut failure_images: HashMap<NodeId, Id<CallExpr>> = HashMap::new();
-        let contracts = !selected_failures.is_empty();
-        let normalized = _rebuild(
-            ast,
-            expression.raw(),
-            &mut |ast: &mut Ast, original: NodeId, rebuilt: NodeId| {
-                if let Some(expanded) = expansions.get(&original) {
-                    return expanded.raw();
-                }
-                if contracts {
-                    _scalar_contracts(ast, original, rebuilt)
-                } else {
-                    rebuilt
-                }
-            },
-            Some(&mut |ast: &Ast, before: NodeId, after: NodeId| {
-                if let (Some(_), Some(after)) =
-                    (ast.cast::<CallExpr>(before), ast.cast::<CallExpr>(after))
-                {
-                    failure_images.insert(before, after);
-                }
-                if let (Some(before), Some(after)) =
-                    (ast.cast::<AnyExpr>(before), ast.cast::<AnyExpr>(after))
-                {
-                    images.push((before, after));
-                }
-            }),
-        );
-        let normalized = Expr::of(ast, normalized).expect("AssertionError: an Expression");
-        let failed_calls: Vec<Arc<RelationshipCallFailure>> = selected_failures
-            .iter()
-            .map(|failure| {
-                let view = RelationshipCallFailure {
-                    call: failure.call,
-                    expression: failure_images[&failure.call.raw()],
-                    diagnostics: failure.diagnostics.clone(),
-                };
-                view.__post_init__();
-                Arc::new(view)
-            })
+            .filter(|(before, _)| nodes.contains(&before.raw()))
+            .copied()
             .collect();
         let diagnostics: Vec<Arc<Diagnostic>> = record
             .diagnostics
             .iter()
             .filter(|diagnostic| {
-                selected_failures.iter().any(|failure| {
+                failed_calls.iter().any(|failure| {
                     failure
                         .diagnostics
                         .iter()
@@ -1735,12 +1761,20 @@ pub fn _unnest_argument_diagnostic(
 
 /// The module catalogs and import environments `normalize_project_query_names`
 /// resolves names in (its `candidates`, `field_names`, `input_field_names`).
-struct Names<'a> {
-    catalogs: &'a ProjectModuleCatalogSet,
-    imports: &'a ProjectModuleBindingEnvironmentSet,
+pub(crate) struct Names<'a> {
+    pub(crate) catalogs: &'a ProjectModuleCatalogSet,
+    pub(crate) imports: &'a ProjectModuleBindingEnvironmentSet,
+    /// The relations that queries read under names that no module writes (`project_member_reads`).
+    pub(crate) hidden: RefCell<HashMap<pyvalue::PyStr, HiddenRelations>>,
 }
+
+/// The relations behind the hidden names of a module, each with the way to the model whose path
+/// leads there.
+pub(crate) type HiddenRelations =
+    IndexMap<String, (Arc<ProjectDeclarationOccurrence>, Vec<String>)>;
+
 impl Names<'_> {
-    fn candidates(
+    pub(crate) fn candidates(
         &self,
         path: &pyvalue::PyStr,
         namespace: ProjectSymbolNamespace,
@@ -1758,6 +1792,12 @@ impl Names<'_> {
             {
                 found.extend(self.catalogs.find_identity(&binding.target_identity));
             }
+        }
+        if namespace == ProjectSymbolNamespace::Relation
+            && let Some((hidden, _)) =
+                (self.hidden.borrow().get(path)).and_then(|own| own.get(name))
+        {
+            found.push(Arc::clone(hidden));
         }
         found
     }
@@ -1790,7 +1830,7 @@ impl Names<'_> {
 
     /// The fields a window name cannot take: also VALUES columns and the
     /// labels of a set, which its first operand gives.
-    fn input_field_names(
+    pub(crate) fn input_field_names(
         &self,
         ast: &Ast,
         occurrence: &Arc<ProjectDeclarationOccurrence>,
@@ -1862,6 +1902,16 @@ struct SourceScope<'a> {
     // reads of an Unnest it refused, of the declaration being normalized.
     unnest_reported: HashSet<NodeId>,
     unnest_refused: HashSet<NodeId>,
+    /// The next number that no copied node of the script has.
+    occurrences: Cell<u32>,
+    /// What the columns of the project's relations are.
+    columns: &'a ProjectModels<'a>,
+    /// The nodes that the texts of members add.
+    expanded: Cell<i64>,
+    /// The measures that have the text of an aggregate of a query.
+    remedies: RefCell<BTreeMap<CallKey, Vec<String>>>,
+    /// How many errors stood before those of the declaration being normalized.
+    reported: Cell<usize>,
 }
 
 /// One authored item of a body, sorted into source order.
@@ -1928,8 +1978,7 @@ fn normalize_body(
     parameters: &[Id<QueryParameter>],
 ) -> NodeId {
     use pietto_semantic::semantic::modern_inputs::{
-        _lexical_any_scopes, later_let_reads, normalize_window_keys, shadowed_input,
-        unknown_let_input,
+        _lexical_any_scopes, later_let_reads, shadowed_input, unknown_let_input,
     };
     use pietto_semantic::semantic::relationship_predicates::_diagnostic;
 
@@ -2229,7 +2278,9 @@ fn normalize_body(
             },
             Some(clause) => {
                 let mut node = ast.get(clause).clone();
-                node.bindings.extend(scalar_bindings);
+                // A `let:` clause follows every `let name = value`, and so do the lets of
+                // `generators::argument_lets`.
+                node.bindings.splice(0..0, scalar_bindings);
                 node
             }
         };
@@ -2315,6 +2366,731 @@ fn normalize_body(
     )
 }
 
+/// A table or query whose windows need queries of their own ([`split_windows`]) as a block that
+/// holds those as private relation lets, behind the ones of its totals, `let_relations`; any other as
+/// it is.
+fn split_declaration(
+    ast: &mut Ast,
+    names: &Names<'_>,
+    scope: &SourceScope<'_>,
+    diagnostics: &mut Vec<Arc<Diagnostic>>,
+    any_trace: &mut AnyValueTrace,
+    rewritten: NodeId,
+    mut let_relations: Vec<Id<LetRelationDef>>,
+    measures: &mut Measures<'_>,
+) -> NodeId {
+    let (span, name, kind, parameters) = match Body::of(ast, rewritten) {
+        Some(Body::TableDef(id)) => {
+            let node = ast.get(id);
+            let kind = ModuleDeclarationKind::Table;
+            (node.span.clone(), node.name.clone(), kind, Vec::new())
+        }
+        Some(Body::QueryDef(id)) => {
+            let node = ast.get(id);
+            let kind = ModuleDeclarationKind::Query;
+            let parameters = node.parameters.clone();
+            (node.span.clone(), node.name.clone(), kind, parameters)
+        }
+        _ => return rewritten,
+    };
+    let owner = split_body(
+        ast,
+        names,
+        scope,
+        diagnostics,
+        any_trace,
+        rewritten,
+        &[],
+        &name,
+        None,
+        &mut let_relations,
+        measures,
+    )
+    .unwrap_or(rewritten);
+    if let_relations.is_empty() {
+        return owner;
+    }
+    let Some(body) = select_body(ast, owner) else {
+        return rewritten;
+    };
+    replaced(
+        ast,
+        BlockRelationDef {
+            span,
+            name,
+            kind,
+            parameters,
+            let_relations,
+            body: RelationBody::SelectBody(body),
+        },
+    )
+    .raw()
+}
+
+/// The body of a block, or of its relation let `within`, over the private lets that its windows
+/// need, which `lets` gains.
+fn split_let(
+    ast: &mut Ast,
+    names: &Names<'_>,
+    scope: &SourceScope<'_>,
+    diagnostics: &mut Vec<Arc<Diagnostic>>,
+    any_trace: &mut AnyValueTrace,
+    body: RelationBody,
+    local_lets: &[Arc<ProjectDeclarationOccurrence>],
+    within: Option<Id<LetRelationDef>>,
+    declared: &str,
+    lets: &mut Vec<Id<LetRelationDef>>,
+    measures: &mut Measures<'_>,
+) -> RelationBody {
+    let RelationBody::SelectBody(select) = body else {
+        return body;
+    };
+    let unsplittable = read_by_let_alone(ast, within, select);
+    let key = within.map_or_else(|| declared.to_owned(), |r#let| ast.get(r#let).name.clone());
+    let authored = lets.len();
+    let split = split_body(
+        ast,
+        names,
+        scope,
+        diagnostics,
+        any_trace,
+        select.raw(),
+        local_lets,
+        &key,
+        unsplittable,
+        lets,
+        measures,
+    )
+    .and_then(|owner| ast.cast(owner));
+    let Some(split) = split else {
+        return body;
+    };
+    if within.is_none() {
+        let read = names_read(ast, &[select.raw()]);
+        let unread: Vec<Id<LetRelationDef>> = (lets[..authored].iter().copied())
+            .filter(|id| !ast.get(*id).captures.is_empty() && !read.contains(&ast.get(*id).name))
+            .collect();
+        if !unread.is_empty() {
+            // The capture would name an input of a stage: the block keeps the error that it has,
+            // PIE-S2370 where another `let` reads the one with `capture`.
+            lets.truncate(authored);
+            let bodies: Vec<NodeId> = lets.iter().map(|id| ast.get(*id).body.raw()).collect();
+            let read = names_read(ast, &bodies);
+            let unread = unread
+                .into_iter()
+                .filter(|id| !read.contains(&ast.get(*id).name));
+            diagnostics.extend(unread.map(|id| unread_let_diagnostic(ast, id, &scope.parsed.path)));
+            scope.reported.set(diagnostics.len());
+            return body;
+        }
+    }
+    RelationBody::SelectBody(split)
+}
+
+/// Why no other relation can read what the relation let `within`, with the body `select`, reads.
+fn read_by_let_alone(
+    ast: &Ast,
+    within: Option<Id<LetRelationDef>>,
+    select: Id<SelectBody>,
+) -> Option<&'static str> {
+    match within {
+        Some(r#let) if !ast.get(r#let).captures.is_empty() => {
+            Some("only this relation can read what it captures")
+        }
+        Some(r#let) if reads_relation(ast, select, &ast.get(r#let).name) => {
+            Some("this relation reads itself")
+        }
+        _ => None,
+    }
+}
+
+/// `rewritten`, which [`normalize_body`] made of the body `written`, without its totals, whose
+/// relations `let_relations` gains, and without what it reads of models.
+fn read_models(
+    ast: &mut Ast,
+    names: &Names<'_>,
+    scope: &SourceScope<'_>,
+    diagnostics: &mut Vec<Arc<Diagnostic>>,
+    any_trace: &mut AnyValueTrace,
+    (written, rewritten): (NodeId, NodeId),
+    (declared, name, lets, parameters): (
+        &str,
+        &str,
+        &[Arc<ProjectDeclarationOccurrence>],
+        &[Id<QueryParameter>],
+    ),
+    within: Option<Id<LetRelationDef>>,
+    let_relations: &mut Vec<Id<LetRelationDef>>,
+    measures: &mut Measures<'_>,
+) -> NodeId {
+    let models = scope.columns;
+    let totals = models.may_total(ast, rewritten, &scope.parsed.path);
+    if diagnostics.len() != scope.reported.get() || !totals && !models.any {
+        return rewritten;
+    }
+    let joins = |raw| Body::of(ast, raw).map(|body| body_view(ast, body).join_clauses);
+    let (before, after) = (joins(written), joins(rewritten));
+    let mut tests = any_trace.authored(ast, rewritten);
+    tests.extend(
+        (before
+            .into_iter()
+            .flatten()
+            .zip(after.into_iter().flatten()))
+        .filter_map(|(before, after)| {
+            let mut uses = scope.parsed.existence_generators.iter();
+            let used = uses.find(|used| used.clause == *before)?;
+            Some((after.raw(), used.expression))
+        }),
+    );
+    let parameters = parameters
+        .iter()
+        .map(|id| ast.get(*id).name.clone())
+        .collect();
+    let reading = Reading {
+        path: &scope.parsed.path,
+        name,
+        lets,
+        parameters: &parameters,
+        tests: &tests,
+        occurrences: &scope.occurrences,
+        expanded: &scope.expanded,
+        remedies: &scope.remedies,
+    };
+    let local = ast.cast::<SelectBody>(rewritten).is_some() && name != declared;
+    let read = |ast: &mut Ast,
+                any_trace: &mut AnyValueTrace,
+                diagnostics: &mut Vec<Arc<Diagnostic>>,
+                reads: &mut ModelReads,
+                body: NodeId,
+                reading: &Reading<'_>,
+                local: bool| {
+        let mut observer = |ast: &Ast, before, after| any_trace.record(ast, before, after);
+        match models.read(ast, body, reading, &mut observer) {
+            Ok(None) => body,
+            Ok(Some((next, mut found))) => {
+                found.local = local;
+                reads.push(found);
+                next
+            }
+            Err(refusals) => {
+                (reads.refused).push(pietto_semantic::py::span(ast, body).clone());
+                diagnostics.extend(refusals);
+                body
+            }
+        }
+    };
+    if !totals {
+        let reads = &mut measures.reads;
+        return read(
+            ast,
+            any_trace,
+            diagnostics,
+            reads,
+            rewritten,
+            &reading,
+            local,
+        );
+    }
+    let view = Body::of(ast, rewritten).map(|body| body_view(ast, body));
+    let inputs = view.map_or_else(Vec::new, |view| {
+        stage_inputs(ast, names, scope, lets, &view)
+    });
+    let (unread, calls) = (ModelReads::default(), RefCell::default());
+    let alone = ast
+        .cast::<SelectBody>(rewritten)
+        .and_then(|select| read_by_let_alone(ast, within, select));
+    let stages = StageRules {
+        project: true,
+        key: name,
+        inputs: &inputs,
+        occurrences: &scope.occurrences,
+        unsplittable: alone.or_else(|| read_by_query_alone(ast, rewritten, lets)),
+        reads: &unread,
+        copies: &calls,
+    };
+    let totalled = match models.totals(ast, rewritten, &reading, &stages) {
+        Ok(None) => {
+            let reads = &mut measures.reads;
+            return read(
+                ast,
+                any_trace,
+                diagnostics,
+                reads,
+                rewritten,
+                &reading,
+                local,
+            );
+        }
+        Ok(Some(totalled)) => totalled,
+        Err(refusals) => {
+            let span = pietto_semantic::py::span(ast, rewritten).clone();
+            measures.reads.refused.push(span);
+            diagnostics.extend(refusals);
+            return rewritten;
+        }
+    };
+    let mut copied = tests.clone();
+    for (before, after) in &totalled.copies {
+        any_trace.record(ast, *before, *after);
+        copied.extend(tests.get(before).map(|test| (*after, *test)));
+    }
+    let authored = let_relations.len();
+    for (part, body) in totalled.below {
+        let reading = Reading {
+            name: &part,
+            tests: &copied,
+            ..reading
+        };
+        let span = ast.get(body).span.clone();
+        let reads = &mut measures.reads;
+        let body = read(
+            ast,
+            any_trace,
+            diagnostics,
+            reads,
+            body.raw(),
+            &reading,
+            true,
+        );
+        measures.part = true;
+        let split = split_body(
+            ast,
+            names,
+            scope,
+            diagnostics,
+            any_trace,
+            body,
+            lets,
+            &part,
+            None,
+            let_relations,
+            measures,
+        );
+        measures.part = false;
+        let body = split.unwrap_or(body);
+        let Some(body) = ast
+            .cast(body)
+            .filter(|_| diagnostics.len() == scope.reported.get())
+        else {
+            let_relations.truncate(authored);
+            diagnostics.extend(totalled.totals.errors);
+            return rewritten;
+        };
+        let_relations.push(replaced(
+            ast,
+            LetRelationDef {
+                span,
+                name: part,
+                captures: Vec::new(),
+                body: RelationBody::SelectBody(body),
+            },
+        ));
+    }
+    if totalled.totals.relations.is_empty() {
+        diagnostics.extend(totalled.totals.errors);
+        return read(
+            ast,
+            any_trace,
+            diagnostics,
+            &mut measures.reads,
+            totalled.owner,
+            &reading,
+            local,
+        );
+    }
+    measures.inputs = Some(totalled.inputs);
+    measures.reads.totals.push(QueryTotals {
+        name: name.to_owned(),
+        local,
+        ..totalled.totals
+    });
+    totalled.owner
+}
+
+/// The names of the relations that `roots` read.
+fn names_read(ast: &Ast, roots: &[NodeId]) -> BTreeSet<String> {
+    let mut reads = Vec::new();
+    _walk(ast, roots, &mut reads);
+    (reads.into_iter().map(|read| _read_name(ast, read))).collect()
+}
+
+/// Why no relation `let` can read what `owner`, the body of a table or query, reads.
+fn read_by_query_alone(
+    ast: &Ast,
+    owner: NodeId,
+    local_lets: &[Arc<ProjectDeclarationOccurrence>],
+) -> Option<&'static str> {
+    let mut reads = Vec::new();
+    _walk(ast, &[owner], &mut reads);
+    reads.into_iter().find_map(|read| {
+        if ast.kind(read) == NodeKind::CollectRelationExpr {
+            return Some("only the query itself can `collect`");
+        }
+        if ast.cast::<JoinClause>(read).is_some_and(|join| ast.get(join).asof) {
+            return Some("only a table or query without relation lets takes an asof JOIN");
+        }
+        let name = _read_name(ast, read);
+        let captures = |r#let: &Arc<ProjectDeclarationOccurrence>| {
+            r#let.identity.declared_name == name
+                && matches!(&r#let.authored_block, Some(BlockRelationDefOrLetRelationDef::LetRelationDef(id))
+                    if !ast.get(*id).captures.is_empty())
+        };
+        (local_lets.iter().any(captures))
+            .then_some("only the query itself can read a relation `let` with `capture`")
+    })
+}
+
+/// Why no relation `let` holds a query with an `any(...)` that is no test of its WHERE.
+const NO_ANY: &str = "a relation of a project's own query takes no `any` value";
+
+fn reads_relation(ast: &Ast, body: Id<SelectBody>, name: &str) -> bool {
+    let body = ast.get(body);
+    matches!(body.from_clause, SelectFrom::FromClause(from) if ast.get(from).source_name == name)
+        || (body.join_clauses.iter()).any(|join| ast.get(*join).target_relation_name == name)
+}
+
+/// What the queries of a module read of models, and the plans of those whose measures need queries of
+/// their own.
+struct Measures<'a> {
+    reads: ModelReads,
+    plans: &'a Plans,
+    /// The inputs of the query to split where they are the relations of its totals.
+    inputs: Option<Vec<StageInput>>,
+    /// Whether the query to split is one of those, which no declaration can be.
+    part: bool,
+}
+
+impl Measures<'_> {
+    /// The place of the query `name`, `body`, if it has a plan.
+    fn planned(&self, name: &str, body: &SelectBody) -> Option<(usize, &QueryPlan)> {
+        let mut queries = self.reads.queries.iter();
+        let place = queries.position(|query| query.is_of(name, &body.span))?;
+        Some((place, self.plans.get(&place)?))
+    }
+}
+
+/// The inputs of a body whose fields its names can read.
+fn stage_inputs(
+    ast: &Ast,
+    names: &Names<'_>,
+    scope: &SourceScope<'_>,
+    local_lets: &[Arc<ProjectDeclarationOccurrence>],
+    view: &BodyView<'_>,
+) -> Vec<StageInput> {
+    let mut read = Vec::new();
+    let mut fields = BTreeSet::new();
+    match view.from_clause {
+        SelectFrom::FromClause(id) => {
+            let from = ast.get(id);
+            let binding = from.binding_name.as_ref().unwrap_or(&from.source_name);
+            read.push((binding.clone(), from.source_name.clone()));
+        }
+        SelectFrom::TableFunctionFromClause(id) => {
+            fields.insert(ast.get(id).binding_name.clone());
+        }
+    }
+    read.extend(
+        (view.join_clauses.iter().map(|join| ast.get(*join)))
+            .filter(|join| !_FILTERING_JOINS.contains(&join.kind))
+            .map(|join| {
+                (
+                    join.target_binding_name.clone(),
+                    join.target_relation_name.clone(),
+                )
+            }),
+    );
+    let mut inputs: Vec<StageInput> = fields
+        .into_iter()
+        .map(|name: String| StageInput {
+            fields: BTreeSet::from([name.clone()]),
+            binding: name,
+        })
+        .collect();
+    for (binding, relation) in read {
+        let targets = relations(names, scope, local_lets, &HashMap::new(), &relation);
+        if let [(_, target)] = &targets[..] {
+            let fields = names.input_field_names(ast, target, &[]);
+            inputs.push(StageInput {
+                binding,
+                fields: fields.into_iter().collect(),
+            });
+        }
+    }
+    inputs
+}
+
+/// The rewritten `owner` where its measures, grouping sets or windows need queries of their own, which
+/// `lets` gains.
+fn split_body(
+    ast: &mut Ast,
+    names: &Names<'_>,
+    scope: &SourceScope<'_>,
+    diagnostics: &mut Vec<Arc<Diagnostic>>,
+    any_trace: &mut AnyValueTrace,
+    owner: NodeId,
+    local_lets: &[Arc<ProjectDeclarationOccurrence>],
+    key: &str,
+    unsplittable: Option<&str>,
+    lets: &mut Vec<Id<LetRelationDef>>,
+    measures: &mut Measures<'_>,
+) -> Option<NodeId> {
+    // A declaration that is refused already gets no refusal of its windows.
+    if diagnostics.len() > scope.reported.get() {
+        return None;
+    }
+    let authored = owner;
+    let mut owner = owner;
+    let view = body_view(ast, Body::of(ast, owner)?);
+    let inputs = (measures.inputs.take())
+        .unwrap_or_else(|| stage_inputs(ast, names, scope, local_lets, &view));
+    let (unread, calls) = (ModelReads::default(), RefCell::default());
+    let mut rules = StageRules {
+        project: true,
+        key,
+        inputs: &inputs,
+        occurrences: &scope.occurrences,
+        unsplittable: unsplittable.or_else(|| read_by_query_alone(ast, owner, local_lets)),
+        reads: &unread,
+        copies: &calls,
+    };
+    let clauses = [
+        (view.qualify_clause, "QUALIFY"),
+        (view.order_by_clause, "ORDER BY"),
+    ];
+    let holds_any = |ast: &Ast, owner| {
+        (_tree_nodes(ast, owner).into_iter()).any(|node| ast.kind(node) == NodeKind::AnyExpr)
+    };
+    let fields_of = |ast: &Ast, relation: &str| {
+        let targets = relations(names, scope, local_lets, &HashMap::new(), relation);
+        let [(_, target)] = &targets[..] else {
+            return None;
+        };
+        Some(
+            names
+                .input_field_names(ast, target, &[])
+                .into_iter()
+                .collect(),
+        )
+    };
+    if measures.part && holds_any(ast, owner) {
+        let table = ast.cast(owner).and_then(|body| stage_table(ast, key, body));
+        let joined = table.map_or(Ok(None), |table| {
+            let table = ast.push(table).raw();
+            tests_as_joins(ast, table, &rules, &fields_of)
+        });
+        let joined = joined.map(|joined| joined.and_then(|joined| select_body(ast, joined)));
+        let refusal = match joined {
+            Ok(Some(joined)) => {
+                owner = joined.raw();
+                None
+            }
+            Ok(None) => {
+                let message = format!("A total needs relations of its own, and {NO_ANY}");
+                let nodes = _tree_nodes(ast, owner);
+                let any = (nodes.into_iter()).find(|node| ast.kind(*node) == NodeKind::AnyExpr);
+                let at = pietto_semantic::py::span(ast, any.unwrap_or(owner));
+                let (code, error) = ("PIE-S2908", Severity::Error);
+                Some(Arc::new(diagnostic(at, code, error, message, None)))
+            }
+            Err(refusal) => Some(refusal),
+        };
+        if let Some(refusal) = refusal {
+            diagnostics.push(refusal);
+            scope.reported.set(diagnostics.len());
+            return None;
+        }
+    }
+    let kinds = |ast: &Ast, body: &SelectBody| -> Kinds {
+        let read = inputs_of(ast, body).into_iter().filter_map(|(_, name)| {
+            let targets = relations(names, scope, local_lets, &HashMap::new(), &name);
+            let [(_, target)] = &targets[..] else {
+                return None;
+            };
+            Some((name, scope.columns.fields(ast, target)))
+        });
+        read.collect()
+    };
+    // Normalize flags before splitting the measures. A flag in a JOIN or an `any(...)` is an error.
+    if let Some((written, errors)) = written_out(ast, owner, &rules, &mut Vec::new()) {
+        if !errors.is_empty() {
+            diagnostics.extend(errors);
+            scope.reported.set(diagnostics.len());
+            return None;
+        }
+        owner = written;
+    }
+    let mut below = Vec::new();
+    let planned;
+    if let Some(body) = body_of(ast, owner)
+        && let Some((place, plan)) = measures.planned(key, &body)
+    {
+        let query = &measures.reads.queries[place];
+        let mut unsplittable = rules.unsplittable;
+        let mut whole = Ok(None);
+        if unsplittable.is_none() && holds_any(ast, owner) {
+            whole = tests_as_joins(ast, owner, &rules, &fields_of);
+            if matches!(whole, Ok(None)) {
+                unsplittable = Some(NO_ANY);
+            }
+        }
+        let plan_rules = PlanRules {
+            stage: &rules,
+            query,
+            plan,
+        };
+        let found = whole.and_then(|whole| {
+            if let Some(why) = unsplittable {
+                return Err(plan_rules.refused(why));
+            }
+            owner = whole.unwrap_or(owner);
+            let body = body_of(ast, owner).unwrap_or(body);
+            split_measures(ast, &body, &plan_rules)
+        });
+        match found {
+            Ok(found) => {
+                let proofs = plan.proofs().clone();
+                measures.reads.split(place, &found, &proofs);
+                for (before, after) in &found.copies {
+                    any_trace.record(ast, *before, *after);
+                }
+                owner = with_reads(ast, owner, found.body);
+                below = found.below;
+                planned = found.inputs;
+                rules.inputs = &planned;
+            }
+            Err(refusal) => {
+                diagnostics.push(refusal);
+                scope.reported.set(diagnostics.len());
+                return None;
+            }
+        }
+    }
+    rules.reads = &measures.reads;
+    let parts = below.len();
+    let known = |ast: &mut Ast, body: &SelectBody| {
+        let fields = kinds(ast, body);
+        input_names(ast, body, &|_, name, parts| match parts {
+            [field] => Some((*fields.get(name)?.get(field)?, false)),
+            _ => None,
+        })
+    };
+    let mut staged = split_windows(ast, owner, &rules, known);
+    if matches!(staged, Staged::Split { .. }) {
+        // The queries of a split would read there what the query itself may not.
+        let refused: Vec<_> = (clauses.into_iter())
+            .filter_map(|(clause, name)| Some((clause?, name)))
+            .flat_map(|(clause, name)| {
+                let nodes = _tree_nodes(ast, clause).into_iter();
+                nodes.map(move |node| (node, name))
+            })
+            .filter(|(node, _)| _READS.contains(&ast.kind(*node)))
+            .map(|(read, name)| read_position_diagnostic(ast, read, &scope.parsed.path, name))
+            .collect();
+        if !refused.is_empty() {
+            diagnostics.extend(refused);
+            scope.reported.set(diagnostics.len());
+            return None;
+        }
+    }
+    if matches!(staged, Staged::Split { .. }) && holds_any(ast, owner) {
+        // As the query without its tests has it.
+        let refused = |ast: &Ast, read: NodeId| {
+            let query = (ast.cast(owner).map(TableDefOrQueryDef::TableDef))
+                .or_else(|| ast.cast(owner).map(TableDefOrQueryDef::QueryDef))?;
+            let read = Expr::of(ast, read)?;
+            Some(nested_reference_diagnostic(ast, read, &query, None, false))
+        };
+        let joined = tests_as_joins(ast, owner, &rules, &fields_of).and_then(|joined| {
+            let rows = joined.map(|joined| rows_of_tests(ast, joined, &rules, &kinds, &refused));
+            Ok((joined, rows.transpose()?.flatten()))
+        });
+        let (joined, rows) = match joined {
+            Ok(joined) => joined,
+            Err(refusal) => {
+                diagnostics.push(refusal);
+                scope.reported.set(diagnostics.len());
+                return None;
+            }
+        };
+        let joined = match rows {
+            Some((name, rows, over)) => {
+                below.push((name, rows));
+                owner = over;
+                None
+            }
+            None => {
+                if joined.is_none() {
+                    rules.unsplittable = Some(NO_ANY);
+                }
+                joined
+            }
+        };
+        staged = split_windows(ast, joined.unwrap_or(owner), &rules, known);
+        if let (Staged::Whole, Some(joined)) = (&staged, joined) {
+            return Some(joined);
+        }
+    }
+    let mut owner = match staged {
+        Staged::Whole if owner == authored => return None,
+        Staged::Whole => owner,
+        Staged::Refused(refusals) => {
+            diagnostics.extend(refusals);
+            scope.reported.set(diagnostics.len());
+            return None;
+        }
+        Staged::Split { below: more, owner } => {
+            below.extend(more);
+            owner
+        }
+    };
+    // A measure plan already joined its groups. Only a window split needs a second pass.
+    let groups = groups_of_sets(ast, &below[parts..]);
+    if !groups.is_empty() {
+        let rules = StageRules {
+            inputs: &groups,
+            ..rules
+        };
+        match split_windows(ast, owner, &rules, known) {
+            Staged::Whole => {}
+            Staged::Refused(refusals) => {
+                diagnostics.extend(refusals);
+                scope.reported.set(diagnostics.len());
+                return None;
+            }
+            Staged::Split {
+                below: more,
+                owner: over,
+            } => {
+                below.extend(more);
+                owner = over;
+            }
+        }
+    }
+    measures.reads.copied(calls.take());
+    let mut keys = |ast: &mut Ast, body: NodeId| {
+        normalize_window_keys(
+            ast,
+            body,
+            Some(&mut |ast, before, after| any_trace.record(ast, before, after)),
+        )
+    };
+    for (name, body) in below {
+        let body = keys(ast, body.raw());
+        let body: Id<SelectBody> = ast.cast(body)?;
+        let span = ast.get(body).span.clone();
+        lets.push(replaced(
+            ast,
+            LetRelationDef {
+                span,
+                name,
+                captures: Vec::new(),
+                body: RelationBody::SelectBody(body),
+            },
+        ));
+    }
+    Some(keys(ast, owner))
+}
+
 /// `replace(node, source_name=..., binding_name=...)`.
 fn replace_from(
     ast: &mut Ast,
@@ -2332,7 +3108,11 @@ fn replace_from(
 fn replace_join(ast: &mut Ast, node: Id<JoinClause>, name: String) -> Id<JoinClause> {
     let mut join = ast.get(node).clone();
     join.target_relation_name = name;
-    replaced(ast, join)
+    let next = replaced(ast, join);
+    if let Some(written) = ast.written(node.raw()) {
+        ast.note_written(next.raw(), written);
+    }
+    next
 }
 
 /// `replace(after, relation_name=...)`.
@@ -2358,10 +3138,9 @@ pub mod forge_hooks {
 pub fn normalize_project_query_names(
     ast: &mut Ast,
     parsed: &Arc<ProjectParseCheckResult>,
+    plans: &MeasurePlans,
 ) -> Arc<ProjectParseCheckResult> {
-    use pietto_semantic::semantic::existence_generators::{
-        rebind_any_values, rebind_existence_generators,
-    };
+    use pietto_semantic::semantic::existence_generators::{rebind_any_values, rebound_use};
     #[cfg(feature = "forge-hooks")]
     (forge_hooks::NORMALIZE_INPUTS.lock())
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2371,13 +3150,22 @@ pub fn normalize_project_query_names(
         _tree_nodes(ast, source.script.raw())
             .into_iter()
             .any(|node| {
-                pietto_semantic::semantic::modern_inputs::has_computed_window_key(ast, node)
+                matches!(
+                    ast.kind(node),
+                    NodeKind::WindowExpr | NodeKind::GroupingSets
+                ) || (ast.cast(node)).is_some_and(|call| is_flag(ast, Expr::CallExpr(call)))
+                    || is_total(ast, node)
                     || Body::of(ast, node).is_some_and(|body| {
                         let view = body_view(ast, body);
-                        !view.naming_declarations.is_empty() || !view.named_windows.is_empty()
+                        !view.naming_declarations.is_empty()
+                            || !view.named_windows.is_empty()
+                            || view.satisfying_clause.is_some()
                     })
             })
-    });
+    }) || parsed
+        .parsed_inputs
+        .iter()
+        .any(|source| !source.models.is_empty());
     if !named {
         return parsed.clone();
     }
@@ -2398,7 +3186,9 @@ pub fn normalize_project_query_names(
     let names = Names {
         catalogs: &catalogs,
         imports: &imports,
+        hidden: RefCell::default(),
     };
+    let models = ProjectModels::new(ast, &names, &parsed.parsed_inputs);
     let mut diagnostics: Vec<Arc<Diagnostic>> = Vec::new();
     let mut normalized: Vec<Arc<ProjectParsedInput>> = Vec::new();
     let mut unchanged = true;
@@ -2442,11 +3232,24 @@ pub fn normalize_project_query_names(
             lowered,
             unnest_reported: HashSet::new(),
             unnest_refused: HashSet::new(),
+            occurrences: Cell::new(1 + _last_occurrence(ast, source.script.raw())),
+            columns: &models,
+            expanded: Cell::new(0),
+            remedies: RefCell::default(),
+            reported: Cell::new(0),
+        };
+        let no_plans = Plans::new();
+        let mut measures = Measures {
+            reads: ModelReads::default(),
+            plans: plans.modules.get(&source.path).unwrap_or(&no_plans),
+            inputs: None,
+            part: false,
         };
         let script_definitions = ast.get(source.script).definitions.clone();
         let mut definitions: Vec<Definition> = Vec::new();
         for (position, &definition) in script_definitions.iter().enumerate() {
             let position = i64::try_from(position).expect("under 2**63 definitions");
+            scope.reported.set(diagnostics.len());
             let declaration = match definition {
                 Definition::TableDef(id) => Some(UnnestDeclaration::Body(Body::TableDef(id))),
                 Definition::QueryDef(id) => Some(UnnestDeclaration::Body(Body::QueryDef(id))),
@@ -2491,7 +3294,31 @@ pub fn normalize_project_query_names(
                         &[],
                         &[],
                     );
-                    definitions.push(Definition::of(ast, rewritten).expect("a TableDef"));
+                    let name = ast.get(id).name.clone();
+                    let mut let_relations = Vec::new();
+                    let rewritten = read_models(
+                        ast,
+                        &names,
+                        &scope,
+                        &mut diagnostics,
+                        &mut any_trace,
+                        (id.raw(), rewritten),
+                        (&name, &name, &[], &[]),
+                        None,
+                        &mut let_relations,
+                        &mut measures,
+                    );
+                    let split = split_declaration(
+                        ast,
+                        &names,
+                        &scope,
+                        &mut diagnostics,
+                        &mut any_trace,
+                        rewritten,
+                        let_relations,
+                        &mut measures,
+                    );
+                    definitions.push(Definition::of(ast, split).expect("a table"));
                 }
                 Definition::QueryDef(id) => {
                     let parameters = ast.get(id).parameters.clone();
@@ -2505,15 +3332,44 @@ pub fn normalize_project_query_names(
                         &[],
                         &parameters,
                     );
-                    definitions.push(Definition::of(ast, rewritten).expect("a QueryDef"));
+                    let name = ast.get(id).name.clone();
+                    let mut let_relations = Vec::new();
+                    let rewritten = read_models(
+                        ast,
+                        &names,
+                        &scope,
+                        &mut diagnostics,
+                        &mut any_trace,
+                        (id.raw(), rewritten),
+                        (&name, &name, &[], &parameters),
+                        None,
+                        &mut let_relations,
+                        &mut measures,
+                    );
+                    let split = split_declaration(
+                        ast,
+                        &names,
+                        &scope,
+                        &mut diagnostics,
+                        &mut any_trace,
+                        rewritten,
+                        let_relations,
+                        &mut measures,
+                    );
+                    definitions.push(Definition::of(ast, split).expect("a query"));
                 }
                 Definition::BlockRelationDef(id) => {
                     let local_lets = catalog.find_lets(position);
                     let parameters = ast.get(id).parameters.clone();
+                    let declared = ast.get(id).name.clone();
                     let body = |ast: &mut Ast,
                                 diagnostics: &mut Vec<Arc<Diagnostic>>,
                                 any_trace: &mut AnyValueTrace,
-                                value: RelationBody|
+                                name: &str,
+                                value: RelationBody,
+                                within: Option<Id<LetRelationDef>>,
+                                let_relations: &mut Vec<Id<LetRelationDef>>,
+                                measures: &mut Measures<'_>|
                      -> RelationBody {
                         let RelationBody::SelectBody(select) = value else {
                             return value;
@@ -2528,6 +3384,18 @@ pub fn normalize_project_query_names(
                             &local_lets,
                             &parameters,
                         );
+                        let rewritten = read_models(
+                            ast,
+                            &names,
+                            &scope,
+                            diagnostics,
+                            any_trace,
+                            (select.raw(), rewritten),
+                            (&declared, name, &local_lets, &parameters),
+                            within,
+                            let_relations,
+                            measures,
+                        );
                         RelationBody::SelectBody(
                             ast.cast(rewritten)
                                 .expect("AssertionError: a rewritten SelectBody"),
@@ -2537,8 +3405,30 @@ pub fn normalize_project_query_names(
                     let mut let_relations = Vec::new();
                     for &r#let in &authored_lets {
                         let authored_body = ast.get(r#let).body;
-                        let normalized_body =
-                            body(ast, &mut diagnostics, &mut any_trace, authored_body);
+                        let name = ast.get(r#let).name.clone();
+                        let normalized_body = body(
+                            ast,
+                            &mut diagnostics,
+                            &mut any_trace,
+                            &name,
+                            authored_body,
+                            Some(r#let),
+                            &mut let_relations,
+                            &mut measures,
+                        );
+                        let normalized_body = split_let(
+                            ast,
+                            &names,
+                            &scope,
+                            &mut diagnostics,
+                            &mut any_trace,
+                            normalized_body,
+                            &local_lets,
+                            Some(r#let),
+                            "",
+                            &mut let_relations,
+                            &mut measures,
+                        );
                         let_relations.push(if normalized_body == authored_body {
                             r#let
                         } else {
@@ -2548,8 +3438,29 @@ pub fn normalize_project_query_names(
                         });
                     }
                     let authored_body = ast.get(id).body;
-                    let normalized_body =
-                        body(ast, &mut diagnostics, &mut any_trace, authored_body);
+                    let normalized_body = body(
+                        ast,
+                        &mut diagnostics,
+                        &mut any_trace,
+                        &declared,
+                        authored_body,
+                        None,
+                        &mut let_relations,
+                        &mut measures,
+                    );
+                    let normalized_body = split_let(
+                        ast,
+                        &names,
+                        &scope,
+                        &mut diagnostics,
+                        &mut any_trace,
+                        normalized_body,
+                        &local_lets,
+                        None,
+                        &declared,
+                        &mut let_relations,
+                        &mut measures,
+                    );
                     definitions.push(
                         if normalized_body == authored_body && let_relations == authored_lets {
                             definition
@@ -2564,19 +3475,33 @@ pub fn normalize_project_query_names(
                 _ => definitions.push(definition),
             }
         }
-        unchanged = unchanged && definitions == script_definitions;
+        let reads = measures.reads;
+        let remedies = scope.remedies.take();
+        unchanged = unchanged
+            && definitions == script_definitions
+            && remedies.is_empty()
+            && reads.refused.is_empty();
+        // A query that is a block now has its tests between JOINs as JOINs of a relation `let`.
+        let existence_generators = (source.existence_generators.iter())
+            .filter_map(|used| {
+                let owner = |definition: &Definition| definition.raw() == used.owner.raw();
+                let position = script_definitions.iter().position(owner)?;
+                let owner = SemOwner::of(definitions[position])?;
+                Some(rebound_use(ast, used, owner))
+            })
+            .collect();
         let mut node = ast.get(source.script).clone();
         node.definitions = definitions;
         let script = replaced(ast, node);
         let input = ProjectParsedInput {
             script,
+            model_reads: Arc::new(ModelReads {
+                remedies,
+                reported: plans.reported.clone(),
+                ..reads
+            }),
             authored_script: Some(source.authored_script.unwrap_or(source.script)),
-            existence_generators: rebind_existence_generators(
-                ast,
-                source.script,
-                script,
-                &source.existence_generators,
-            ),
+            existence_generators,
             existence_values: rebind_any_values(
                 ast,
                 source.script,
@@ -2595,6 +3520,17 @@ pub fn normalize_project_query_names(
     if unchanged && diagnostics.is_empty() {
         // Windows alone, none taking an input's name: nothing to rewrite.
         return parsed.clone();
+    }
+    let mut crossing = models.crossing(ast);
+    for input in &mut normalized {
+        if let Some(statements) = crossing.remove(&input.path) {
+            let mut node = ast.get(input.script).clone();
+            node.module_statements = statements;
+            *input = Arc::new(ProjectParsedInput {
+                script: replaced(ast, node),
+                ..(**input).clone()
+            });
+        }
     }
     let modules =
         _build_project_logical_modules(parsed.compilation_mode, &parsed.inputs, &normalized)

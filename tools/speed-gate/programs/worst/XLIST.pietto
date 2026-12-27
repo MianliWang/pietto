@@ -1,0 +1,14 @@
+from "binding.pietto" import source events
+
+table wanted:
+    values(event_id: Int):
+        815
+        4711
+
+query xlist:
+    from events
+    inner join wanted on wanted.event_id == events.event_id
+    where not any(e.event_id == events.event_id and e.ingest_id < events.ingest_id for e in events)
+    group by kind
+    select kind, firsts = count()
+    order by kind

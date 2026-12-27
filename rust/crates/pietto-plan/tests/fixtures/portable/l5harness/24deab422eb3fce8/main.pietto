@@ -15,6 +15,7 @@ table limited:
     from rhs
     select:
         id
+    order by id
     limit 1
 table joined:
     from combined

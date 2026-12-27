@@ -126,7 +126,7 @@ pub fn create_workspace(
             _store_root(&path)?,
             budget,
             Number::Float(5.0),
-            private::FORMAT_V7,
+            private::FORMAT_V8,
         )?;
         let reference = WorkspaceRef {
             root: workspace.root.clone(),
@@ -157,7 +157,7 @@ pub fn open_workspace(
             _text(expected_identity),
             Number::Float(5.0),
         )?;
-        let checked = if workspace.format == private::FORMAT_V7 {
+        let checked = if matches!(&*workspace.format, private::FORMAT_V7 | private::FORMAT_V8) {
             Ok(WorkspaceRef {
                 root: workspace.root.clone(),
                 identity: workspace.identity.clone(),

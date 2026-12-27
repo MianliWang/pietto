@@ -646,7 +646,7 @@ query q:
         (
             "PIE-S2315",
             # A failed relationship call has no type: no way, as the message says.
-            "Aggregate function sum takes a field, or fields joined by `+`, `-` and `*`, of an Int, Float or Decimal type; a number literal may join them only in an Int or Float result; the argument has no type, and no sum of it exists yet",
+            "Aggregate function sum takes a field, fields and number literals joined by `+`, `-` and `*`, `Float(...)` of these, or a conditional of these, of an Int, Float, Decimal or Duration type; the argument has no type, and no sum of it exists yet",
             9,
             17,
         ),
@@ -840,13 +840,6 @@ def test_failed_predicate_in_a_window_argument_keeps_both_errors() -> None:
     )
     assert _located(result.diagnostics) == [
         ("PIE-S2604", _TABLE_ROW_UNAVAILABLE, 20, 34),
-        (
-            "PIE-S2104",
-            "Invalid arguments for function lag: value must be a direct field "
-            "or Bool, Text, Int, Float, or NULL literal",
-            28,
-            13,
-        ),
         # `ranked` reads no `owner_rows` row at all.
         (
             "PIE-S2604",

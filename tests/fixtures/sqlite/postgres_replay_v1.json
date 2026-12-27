@@ -25,7 +25,63 @@
   "psycopg": "3.3.8 binary",
   "libpq": 180006,
   "runtime": "Docker Desktop 4.99.0 (245822), Engine 29.9.3, kernel 6.18.58.1-microsoft-standard-WSL2",
-  "container": "--pull=never --network none, removed by its label after the run"
+  "container": "--pull=never --network none, removed by its label after the run",
+  "null_order_run": {
+   "what": "One NULL order on every target (slice P6): the PostgreSQL bytes of the entries `changed` moved, since NULLS LAST or NULLS FIRST is now written where PostgreSQL's own order differs, and the cells `new` came with it. This run replaced or added those entries. Every other entry keeps the rows of the campaign above.",
+   "changed": ["order-int-desc", "order-text-desc", "order-bool-desc", "order-float-desc", "order-two-keys", "group-order-by-max", "group-order-by-key-desc", "golden-ranked_names"],
+   "new": ["order-int-nulls-first", "order-int-desc-nulls-first", "order-text-nulls-first", "order-text-desc-nulls-first", "order-bool-nulls-first", "order-bool-desc-nulls-first", "order-float-nulls-first", "order-float-desc-nulls-first", "limit-nulls-last"],
+   "started_utc": "2026-12-22T06:49:56.949772Z",
+   "finished_utc": "2026-12-22T06:50:00.332742Z",
+   "status": "PASS",
+   "preregistration_delta_sha256": "7823ecd1f6be0226898a9a0e550ca580a14c217de531442bc82c0a9111ea0359",
+   "driver_sha256": "0581a771310914c7cd067ecabb018f45cb340d140a51b5b1a9dbbfb5a012ac7e",
+   "subjects_sha256": "98cb621d6ff4721087a61affcf47197aa9dabb1be51be9fbc7908030ead7e0d0",
+   "image": "docker.io/library/postgres:18.6-bookworm@sha256:a10c981235b4f635e65df0cfb66a5598064628128505dbc6a3ed4ca303717521",
+   "server_version": "18.6 (Debian 18.6-1.pgdg12+2)",
+   "server_version_num": "180006",
+   "server_encoding": "UTF8",
+   "timezone": "UTC",
+   "psycopg": "3.3.10 binary",
+   "libpq": 180007,
+   "container": "--pull=never --network none, under PostgreSQL slot lock 1 of 3 held by engine-slot, removed after the run"
+  },
+  "file_one_zero_run": {
+   "what": "The one zero of a file (slice EN-13, round 2): the PostgreSQL bytes of the entries `changed` moved, since a group key, a min and a max now end in + 0 in the SQL of a single file, in place of + 0e0. This run replaced those entries. Every other entry keeps the rows of the campaigns above.",
+   "changed": ["min-max-extremes", "aggregate-no-rows", "aggregate-only-nulls", "group-bool", "group-float-zero", "group-order-by-max", "golden-region_counts"],
+   "started_utc": "2026-12-23T06:02:29.920398Z",
+   "finished_utc": "2026-12-23T06:02:34.299415Z",
+   "status": "PASS",
+   "preregistration_delta_sha256": "994cbfadf64baed532fdcfbe4a407a25708c60f8f3badc5caa4bd7c4f1e18514",
+   "driver_sha256": "e692f104fcb5822252e226a059bab8e1df818311afaf4ec8bc1870496ddf8533",
+   "subjects_sha256": "96648a2b4e84cf8d6ea6c829fb4d1844240e5f964472641ace83e2a523a5af2c",
+   "image": "docker.io/library/postgres:18.6-bookworm@sha256:a10c981235b4f635e65df0cfb66a5598064628128505dbc6a3ed4ca303717521",
+   "server_version": "18.6 (Debian 18.6-1.pgdg12+2)",
+   "server_version_num": "180006",
+   "server_encoding": "UTF8",
+   "timezone": "UTC",
+   "psycopg": "3.3.10 binary",
+   "libpq": 180007,
+   "container": "--pull=never --network none, under PostgreSQL slot lock 6 held by engine-slot, removed after the run"
+  },
+  "number_literal_run": {
+   "what": "A number with a dot is an exact decimal (slice n07): a literal beside a Float is written as a binary64 of a named type, and a cell that wants a Float alone writes Float(0.5). One run of every statement whose text changed on the pinned image; the rows are the same.",
+   "changed": ["select-literals", "where-float-eq-zero", "where-float-lt", "where-float-le-zero", "where-float-gt-zero", "where-float-ge", "where-float-ne", "python-select-float", "golden-ranked_names"],
+   "new": [],
+   "started_utc": "2026-12-23T02:33:07.353293Z",
+   "finished_utc": "2026-12-23T02:33:11.669975Z",
+   "status": "PASS",
+   "preregistration_delta_sha256": "895016dacdbc238c9a393bd86f92da833e2dd92a260a976c8b6d8f731767ee75",
+   "driver_sha256": "c28f8a6c396ea16a8491e1bcc1a5fabbe6eda462776a68fd8aecf644c6b737bd",
+   "subjects_sha256": "4e0048ec9692059c136dcf9a2786ae8698ddee0cff110e89b47116ade9134703",
+   "image": "docker.io/library/postgres:18.6-bookworm@sha256:a10c981235b4f635e65df0cfb66a5598064628128505dbc6a3ed4ca303717521",
+   "server_version": "18.6 (Debian 18.6-1.pgdg12+2)",
+   "server_version_num": "180006",
+   "server_encoding": "UTF8",
+   "timezone": "UTC",
+   "psycopg": "3.3.10 binary",
+   "libpq": 180007,
+   "container": "--pull=never --network none, under PostgreSQL slot lock 2 of 6 held by engine-slot, removed after the run"
+  }
  },
  "regeneration": "No command regenerates this file (golden-fixture policy). The replay driver wrote records.jsonl and result.json; each entry here copies, in manifest order, its record's sql_sha256, columns, type_oids and rows verbatim (a value is [type, text] as the replay driver wrote it: repr for int, float, str and bool, str for a decimal (OID 1700); null is NULL) and the judge's divergences; fixtures copy the manifest's tables. When an entry's PostgreSQL bytes, fixture rows, prewritten oracle or carriers change, test_each_postgres_replay_binds_the_bytes_it_ran in tests/test_sql_sqlite_native.py fails. Then the manifest is generated again from the tree, the changed or new entries run under a reviewed preregistration delta and D78.08's conditions, and a reviewed edit replaces only those entries and the source block; every unchanged entry keeps its saved rows (docs/development.md, SQLite target validation).",
  "fixtures": {
@@ -95,12 +151,12 @@
   {
    "id": "select-literals",
    "fixture": "rows",
-   "postgres_sql_sha256": "5be89c8198fc11521ce60fb3be152f732fce224a011d6331652b5ecf10727869",
+   "postgres_sql_sha256": "07b972a8d4092b7d1d2801390db7e234747ca53eaa8468d1081e1cccee5956a4",
    "columns": ["id", "big", "zero", "half", "nought", "quote", "wide", "truth", "falsity"],
-   "type_oids": [20, 20, 23, 1700, 1700, 25, 25, 16, 16],
+   "type_oids": [20, 20, 23, 701, 701, 25, 25, 16, 16],
    "divergences": [],
    "rows": [
-    [["int", "1"], ["int", "9223372036854775807"], ["int", "0"], ["decimal", "1.5"], ["decimal", "0.0"], ["str", "\"O'Neil\""], ["str", "'\u00e9\u4e2d\ud83d\ude00'"], ["bool", "True"], ["bool", "False"]]
+    [["int", "1"], ["int", "9223372036854775807"], ["int", "0"], ["float", "1.5"], ["float", "0.0"], ["str", "\"O'Neil\""], ["str", "'\u00e9\u4e2d\ud83d\ude00'"], ["bool", "True"], ["bool", "False"]]
    ]
   },
   {
@@ -590,7 +646,7 @@
   {
    "id": "where-float-eq-zero",
    "fixture": "rows",
-   "postgres_sql_sha256": "ef772d3e9d3e5cd4e52f717f99626e68681a6fb92f70c94893c77934612b262b",
+   "postgres_sql_sha256": "b04749ca8510843adaabc88ddabbc58ff0fc3d718cb9cdd7027eef1090beb2dc",
    "columns": ["id"],
    "type_oids": [20],
    "divergences": [],
@@ -602,7 +658,7 @@
   {
    "id": "where-float-lt",
    "fixture": "rows",
-   "postgres_sql_sha256": "8632e4564bc3ee2106f4cf32f1960c4a4322a7eaaa137759f46d6a82d2ca9219",
+   "postgres_sql_sha256": "3ba6c23e1d05638f28bc40dee4eb8ee4cc847b09c23a734d64bb46f72ed07b74",
    "columns": ["id"],
    "type_oids": [20],
    "divergences": [],
@@ -615,7 +671,7 @@
   {
    "id": "where-float-le-zero",
    "fixture": "rows",
-   "postgres_sql_sha256": "8e844ac8f8efdb7a5f412f88ac77e86063d76c5af568ad38a7d4a273a81a8587",
+   "postgres_sql_sha256": "d8a15127879fb61127dcb7ce4a6ee82dde8ac840e3d95698dfa0aba5a1aef843",
    "columns": ["id"],
    "type_oids": [20],
    "divergences": [],
@@ -628,7 +684,7 @@
   {
    "id": "where-float-gt-zero",
    "fixture": "rows",
-   "postgres_sql_sha256": "f3e2cf3bbd2debdca03a2297e174ec5c2d361d09858cc92a72ca484504cacab0",
+   "postgres_sql_sha256": "0fc12f700d4403129514e28eb39532c4ecb39e693b8c59da5b8d2c46485dbde6",
    "columns": ["id"],
    "type_oids": [20],
    "divergences": [],
@@ -642,7 +698,7 @@
   {
    "id": "where-float-ge",
    "fixture": "rows",
-   "postgres_sql_sha256": "124bbdaaed90c306cb3de66dff2218e968dc8bf2f5f6cf95bb15ae6443ff0c40",
+   "postgres_sql_sha256": "779f9b57ad6461b940f4c7033bdb73725b21f91d3d6016decce2bc64f5f01b65",
    "columns": ["id"],
    "type_oids": [20],
    "divergences": [],
@@ -655,7 +711,7 @@
   {
    "id": "where-float-ne",
    "fixture": "rows",
-   "postgres_sql_sha256": "bdce1502c6cc3c32bf7d4a6bb96881093b33834a79fd648efa890bb7aaeef3ab",
+   "postgres_sql_sha256": "6ddacb09cacd6dea661488e9421c2ecef6cba3bd0d76375110b6c01e913cbdf2",
    "columns": ["id"],
    "type_oids": [20],
    "divergences": [],
@@ -734,20 +790,20 @@
   {
    "id": "order-int-desc",
    "fixture": "rows",
-   "postgres_sql_sha256": "f33f2108baf5803ce562f306e59567b41b7c8c32e5f1f076a7d1a5e442399b94",
+   "postgres_sql_sha256": "8df1120162598c7b6e0670375de759c2820732576f4953ba5961ffa0ec993b06",
    "columns": ["id"],
    "type_oids": [20],
    "divergences": [],
    "rows": [
-    [["int", "4"]],
-    [["int", "8"]],
     [["int", "2"]],
     [["int", "5"]],
     [["int", "6"]],
     [["int", "7"]],
     [["int", "9"]],
     [["int", "3"]],
-    [["int", "1"]]
+    [["int", "1"]],
+    [["int", "4"]],
+    [["int", "8"]]
    ]
   },
   {
@@ -772,12 +828,11 @@
   {
    "id": "order-text-desc",
    "fixture": "rows",
-   "postgres_sql_sha256": "a716118f41c21111f83fc954ac93ddbe9d6610a97ae75aaf8a22be578db78387",
+   "postgres_sql_sha256": "02b567def4f2f419b6830ef18e621dc5c4257ff633bb9e33a053c8caf62f707e",
    "columns": ["id"],
    "type_oids": [20],
    "divergences": [],
    "rows": [
-    [["int", "5"]],
     [["int", "8"]],
     [["int", "6"]],
     [["int", "7"]],
@@ -785,7 +840,8 @@
     [["int", "4"]],
     [["int", "1"]],
     [["int", "2"]],
-    [["int", "9"]]
+    [["int", "9"]],
+    [["int", "5"]]
    ]
   },
   {
@@ -810,20 +866,20 @@
   {
    "id": "order-bool-desc",
    "fixture": "rows",
-   "postgres_sql_sha256": "8f6692351943afb25a7fc1db00c4183436582c8c27e0aaf89315904341e835ba",
+   "postgres_sql_sha256": "8d62a388aa2081d09ec91a25876fdb11f7006ed2875d199e35a10e5b4ea5eb43",
    "columns": ["id"],
    "type_oids": [20],
    "divergences": [],
    "rows": [
-    [["int", "3"]],
-    [["int", "8"]],
     [["int", "1"]],
     [["int", "4"]],
     [["int", "6"]],
     [["int", "7"]],
     [["int", "2"]],
     [["int", "5"]],
-    [["int", "9"]]
+    [["int", "9"]],
+    [["int", "3"]],
+    [["int", "8"]]
    ]
   },
   {
@@ -848,6 +904,158 @@
   {
    "id": "order-float-desc",
    "fixture": "rows",
+   "postgres_sql_sha256": "9fbb8ac3d93d7e0414781d861baa6906598cf08c3bdca8d4884d4f91916a74c5",
+   "columns": ["id"],
+   "type_oids": [20],
+   "divergences": [],
+   "rows": [
+    [["int", "2"]],
+    [["int", "6"]],
+    [["int", "7"]],
+    [["int", "9"]],
+    [["int", "3"]],
+    [["int", "4"]],
+    [["int", "1"]],
+    [["int", "5"]],
+    [["int", "8"]]
+   ]
+  },
+  {
+   "id": "order-int-nulls-first",
+   "fixture": "rows",
+   "postgres_sql_sha256": "b83db31fe44f7a884c6e65f89e108d2627280e57c5d0b878e30033be7d41514c",
+   "columns": ["id"],
+   "type_oids": [20],
+   "divergences": [],
+   "rows": [
+    [["int", "4"]],
+    [["int", "8"]],
+    [["int", "1"]],
+    [["int", "3"]],
+    [["int", "9"]],
+    [["int", "5"]],
+    [["int", "6"]],
+    [["int", "7"]],
+    [["int", "2"]]
+   ]
+  },
+  {
+   "id": "order-int-desc-nulls-first",
+   "fixture": "rows",
+   "postgres_sql_sha256": "f33f2108baf5803ce562f306e59567b41b7c8c32e5f1f076a7d1a5e442399b94",
+   "columns": ["id"],
+   "type_oids": [20],
+   "divergences": [],
+   "rows": [
+    [["int", "4"]],
+    [["int", "8"]],
+    [["int", "2"]],
+    [["int", "5"]],
+    [["int", "6"]],
+    [["int", "7"]],
+    [["int", "9"]],
+    [["int", "3"]],
+    [["int", "1"]]
+   ]
+  },
+  {
+   "id": "order-text-nulls-first",
+   "fixture": "rows",
+   "postgres_sql_sha256": "1577544889015d87fce81a04ae44547b271b8eeff0785e7ee01b3c3f875893c0",
+   "columns": ["id"],
+   "type_oids": [20],
+   "divergences": [],
+   "rows": [
+    [["int", "5"]],
+    [["int", "9"]],
+    [["int", "2"]],
+    [["int", "1"]],
+    [["int", "4"]],
+    [["int", "3"]],
+    [["int", "6"]],
+    [["int", "7"]],
+    [["int", "8"]]
+   ]
+  },
+  {
+   "id": "order-text-desc-nulls-first",
+   "fixture": "rows",
+   "postgres_sql_sha256": "a716118f41c21111f83fc954ac93ddbe9d6610a97ae75aaf8a22be578db78387",
+   "columns": ["id"],
+   "type_oids": [20],
+   "divergences": [],
+   "rows": [
+    [["int", "5"]],
+    [["int", "8"]],
+    [["int", "6"]],
+    [["int", "7"]],
+    [["int", "3"]],
+    [["int", "4"]],
+    [["int", "1"]],
+    [["int", "2"]],
+    [["int", "9"]]
+   ]
+  },
+  {
+   "id": "order-bool-nulls-first",
+   "fixture": "rows",
+   "postgres_sql_sha256": "fecb9f47d15077ee13bf18c8988bfa000340153b5605bfad977977b7067432b0",
+   "columns": ["id"],
+   "type_oids": [20],
+   "divergences": [],
+   "rows": [
+    [["int", "3"]],
+    [["int", "8"]],
+    [["int", "2"]],
+    [["int", "5"]],
+    [["int", "9"]],
+    [["int", "1"]],
+    [["int", "4"]],
+    [["int", "6"]],
+    [["int", "7"]]
+   ]
+  },
+  {
+   "id": "order-bool-desc-nulls-first",
+   "fixture": "rows",
+   "postgres_sql_sha256": "8f6692351943afb25a7fc1db00c4183436582c8c27e0aaf89315904341e835ba",
+   "columns": ["id"],
+   "type_oids": [20],
+   "divergences": [],
+   "rows": [
+    [["int", "3"]],
+    [["int", "8"]],
+    [["int", "1"]],
+    [["int", "4"]],
+    [["int", "6"]],
+    [["int", "7"]],
+    [["int", "2"]],
+    [["int", "5"]],
+    [["int", "9"]]
+   ]
+  },
+  {
+   "id": "order-float-nulls-first",
+   "fixture": "rows",
+   "postgres_sql_sha256": "746701f4d541d0c3c100192935a97413fc69bb9ed751ec15d9ee6c2d7022d574",
+   "columns": ["id"],
+   "type_oids": [20],
+   "divergences": [],
+   "rows": [
+    [["int", "5"]],
+    [["int", "8"]],
+    [["int", "1"]],
+    [["int", "3"]],
+    [["int", "4"]],
+    [["int", "9"]],
+    [["int", "6"]],
+    [["int", "7"]],
+    [["int", "2"]]
+   ]
+  },
+  {
+   "id": "order-float-desc-nulls-first",
+   "fixture": "rows",
    "postgres_sql_sha256": "ba9c5ffdb7b44c5993cbe086516eda7ac7c760ee578f8ddab77c328d74676aec",
    "columns": ["id"],
    "type_oids": [20],
@@ -867,20 +1075,20 @@
   {
    "id": "order-two-keys",
    "fixture": "rows",
-   "postgres_sql_sha256": "a32f854161810732d8504ee62c0d6ab52dff7bf649721021380c300bff9c1822",
+   "postgres_sql_sha256": "c2a7e10a249db551d6393e1fe39208e0f1dc6d7d99294c7a67ad23d36db197a8",
    "columns": ["id"],
    "type_oids": [20],
    "divergences": [],
    "rows": [
-    [["int", "5"]],
     [["int", "2"]],
     [["int", "9"]],
+    [["int", "5"]],
     [["int", "6"]],
     [["int", "7"]],
     [["int", "4"]],
     [["int", "1"]],
-    [["int", "8"]],
-    [["int", "3"]]
+    [["int", "3"]],
+    [["int", "8"]]
    ]
   },
   {
@@ -967,6 +1175,17 @@
    ]
   },
   {
+   "id": "limit-nulls-last",
+   "fixture": "rows",
+   "postgres_sql_sha256": "1fd1a930563c1204c6f63415eb9709fab8e887e42115e4df8d6aaaa037ac802d",
+   "columns": ["id"],
+   "type_oids": [20],
+   "divergences": [],
+   "rows": [
+    [["int", "2"]]
+   ]
+  },
+  {
    "id": "limit-max",
    "fixture": "rows",
    "postgres_sql_sha256": "e29596a6196d0f46000392baba4f52d897f175093b9b01cb4b792177a18f9b13",
@@ -999,7 +1218,7 @@
   {
    "id": "min-max-extremes",
    "fixture": "rows",
-   "postgres_sql_sha256": "062f21c0dc7aaf1bd29823eb88dda9f75bc421b09e53718e86638c7cd7ad9cbd",
+   "postgres_sql_sha256": "d4c6ae6dcc0f0f9e196ba83a7de2f6955eec61cd3e637d28bca7d74dc305fae4",
    "columns": ["lo", "hi", "flo", "fhi"],
    "type_oids": [20, 20, 701, 701],
    "divergences": [],
@@ -1010,7 +1229,7 @@
   {
    "id": "aggregate-no-rows",
    "fixture": "rows",
-   "postgres_sql_sha256": "48761b018334991206ebee50457f5abfb8fe2d6f6fad4ed2e0818edc3d2e9f8f",
+   "postgres_sql_sha256": "47eac14c6971d3edb21b990b63b95a3ac35623cf4f3ca671decc2eb366e5996b",
    "columns": ["rows", "seen", "lo", "hi"],
    "type_oids": [20, 20, 20, 701],
    "divergences": [],
@@ -1030,7 +1249,7 @@
   {
    "id": "aggregate-only-nulls",
    "fixture": "rows",
-   "postgres_sql_sha256": "9a7b0a852c79a102e66121b7d3ab237a2c8dcc3f23d578d8fa0ead8603399efc",
+   "postgres_sql_sha256": "f4a4d1a61bc9eedfc27d0c71ee32378182e8f52195296787a203fdfe53ebe41a",
    "columns": ["rows", "lo", "hi", "top"],
    "type_oids": [20, 701, 701, 20],
    "divergences": [],
@@ -1059,7 +1278,7 @@
   {
    "id": "group-bool",
    "fixture": "rows",
-   "postgres_sql_sha256": "6647e0fd27eb778b150a08332f106fcbfa2d29af1fce1063bf91348a1e3ee7c4",
+   "postgres_sql_sha256": "43e21e1b194a725fe8ec4d493c0a07b37085ada09e678345038160a1d94b6032",
    "columns": ["b", "rows", "lo"],
    "type_oids": [16, 20, 701],
    "divergences": [],
@@ -1072,7 +1291,7 @@
   {
    "id": "group-float-zero",
    "fixture": "rows",
-   "postgres_sql_sha256": "1ff1824ed12e5368bc86b0ae8ea732904e1b1207df9b1c9e871331f5529dde3c",
+   "postgres_sql_sha256": "ce21864181d961f64e3b4941229d8300f7001816c84d7fd1e85f2c031f92e8e3",
    "columns": ["x", "rows"],
    "type_oids": [701, 20],
    "divergences": [],
@@ -1135,32 +1354,32 @@
   {
    "id": "group-order-by-max",
    "fixture": "rows",
-   "postgres_sql_sha256": "f7f4b4cbddd2d4466fca94e1b1aa1e255401dd7af086d570e566e4bd299a1902",
+   "postgres_sql_sha256": "5cbc55d25bf092bb001e8bbb0217df97803ccb3b58cfe180d32aca4d50d26cd1",
    "columns": ["s", "hi"],
    "type_oids": [25, 701],
-   "divergences": ["ZERO_SIGN"],
+   "divergences": [],
    "rows": [
-    [["str", "'\ud83d\ude00'"], null],
-    [null, null],
     [["str", "'A'"], ["float", "1e+300"]],
     [["str", "'\u4e2d'"], ["float", "2.5"]],
     [["str", "''"], ["float", "1.0"]],
-    [["str", "'e\u0301'"], ["float", "-0.0"]],
+    [["str", "'e\u0301'"], ["float", "0.0"]],
     [["str", "'\u00e9'"], ["float", "0.0"]],
-    [["str", "'a'"], ["float", "-0.5"]]
+    [["str", "'a'"], ["float", "-0.5"]],
+    [["str", "'\ud83d\ude00'"], null],
+    [null, null]
    ]
   },
   {
    "id": "group-order-by-key-desc",
    "fixture": "rows",
-   "postgres_sql_sha256": "7381e2be511169b853142dcc2753c1463c60c249b1a7dfa77f140ec44b7b2546",
+   "postgres_sql_sha256": "883393e79446de1152b1dacdfd2b6e9b226670755e5117b072350c4cbeb1ee4c",
    "columns": ["b", "rows"],
    "type_oids": [16, 20],
    "divergences": [],
    "rows": [
-    [null, ["int", "2"]],
     [["bool", "True"], ["int", "4"]],
-    [["bool", "False"], ["int", "3"]]
+    [["bool", "False"], ["int", "3"]],
+    [null, ["int", "2"]]
    ]
   },
   {
@@ -1510,7 +1729,7 @@
   {
    "id": "python-select-float",
    "fixture": "rows",
-   "postgres_sql_sha256": "d847d93404574d6a76bd6ec103c5897041a45cfc1c917a856f85d0624222aab5",
+   "postgres_sql_sha256": "0644d7f0f9eca78e40b2821140cf18d64fcc04fbedb4e1e0d6f54e413694f067",
    "columns": ["id", "eq", "ne", "lt", "le", "gt", "ge", "missing", "present"],
    "type_oids": [20, 16, 16, 16, 16, 16, 16, 16, 16],
    "divergences": [],
@@ -1561,19 +1780,19 @@
   {
    "id": "golden-ranked_names",
    "fixture": "accounts",
-   "postgres_sql_sha256": "a1fbc3f1ee2e3ef6a24f5be712d5fc59a111c79e36ae5fd473776a8ff856ee68",
+   "postgres_sql_sha256": "ea41a1f1e3d4e5e0f8e07fb9f1b29b214935c99035b081ce584516a5eb75a01c",
    "columns": ["id", "name", "flagged", "kind", "weight", "rank"],
-   "type_oids": [20, 25, 16, 25, 1700, 20],
+   "type_oids": [20, 25, 16, 25, 701, 20],
    "divergences": [],
    "rows": [
-    [["int", "5"], ["str", "'mo'"], ["bool", "True"], ["str", "'account'"], ["decimal", "1.5"], ["int", "9223372036854775807"]],
-    [["int", "3"], ["str", "\"O'Neil `\u00e9`\""], ["bool", "False"], ["str", "'account'"], ["decimal", "1.5"], ["int", "9223372036854775807"]]
+    [["int", "5"], ["str", "'mo'"], ["bool", "True"], ["str", "'account'"], ["float", "1.5"], ["int", "9223372036854775807"]],
+    [["int", "3"], ["str", "\"O'Neil `\u00e9`\""], ["bool", "False"], ["str", "'account'"], ["float", "1.5"], ["int", "9223372036854775807"]]
    ]
   },
   {
    "id": "golden-region_counts",
    "fixture": "accounts",
-   "postgres_sql_sha256": "bbb11665ef29bf3d6550cb3c9888490df574d4bb0d52736642ce59b920b031b5",
+   "postgres_sql_sha256": "f66e9390e1b69700e14bf1c005b9e4eaba9512d50d92367cfa44b40372b9845f",
    "columns": ["region", "accounts", "scored", "low", "high"],
    "type_oids": [25, 20, 20, 20, 701],
    "divergences": [],

@@ -53,7 +53,7 @@ pub fn limited_source(right_limit: Option<i64>, post_limit: bool, where_: bool) 
     let mut text = head(&source(Some("True"), "inner")).to_owned();
     text += "table right_named:\n    from rhs\n    select:\n        id\n";
     if let Some(limit) = right_limit {
-        text += &format!("    limit {limit}\n");
+        text += &format!("    order by id\n    limit {limit}\n");
     }
     text += "query result:\n    from lhs\n    let r = right_named\n    inner join r on True\n";
     if where_ {
@@ -61,7 +61,7 @@ pub fn limited_source(right_limit: Option<i64>, post_limit: bool, where_: bool) 
     }
     text += "    select:\n        id = lhs.id\n";
     if post_limit {
-        text += "    limit 1\n";
+        text += "    order by lhs.id\n    limit 1\n";
     }
     text
 }

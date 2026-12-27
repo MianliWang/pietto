@@ -1,5 +1,6 @@
 shape One:
     id: Int
+    id_key = unique(id)
 source rows: One = postgres.table("opaque")
 table input:
     from rows

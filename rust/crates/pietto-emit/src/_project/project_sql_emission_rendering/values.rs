@@ -20,7 +20,8 @@ pub fn _values_select(w: &mut _Writer<'_>, unit: &ValuesBody) -> Raises<()> {
             if unit.rows.is_empty() {
                 w.syntax("CAST(", "anchor_open", &subject)?;
                 w.emit("NULL", "literal", &column.realization.tag, &subject)?;
-                let suffix = parameters::anchor_suffix(&column.physical, None)?;
+                let digits = rows::_decimal_parameters(family, &column.realization);
+                let suffix = parameters::anchor_suffix(&column.physical, digits)?;
                 w.syntax(&suffix, "anchor_close", &subject)?;
             } else {
                 w.identifier(&unit.scope.name, "values_scope", &subject)?;
@@ -58,7 +59,8 @@ pub fn _values_select(w: &mut _Writer<'_>, unit: &ValuesBody) -> Raises<()> {
             w.syntax("CAST(", "anchor_open", &subject)?;
             let token = valuing::cell_token(tag, &valuing::literal(value), family);
             w.emit(&token, "literal", tag, &subject)?;
-            let suffix = parameters::anchor_suffix(&column.physical, None)?;
+            let digits = rows::_decimal_parameters(family, &column.realization);
+            let suffix = parameters::anchor_suffix(&column.physical, digits)?;
             w.syntax(&suffix, "anchor_close", &subject)?;
         }
         w.syntax(")", "values_row_close", &reference)?;

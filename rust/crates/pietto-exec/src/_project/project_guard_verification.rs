@@ -11,13 +11,16 @@
     clippy::enum_variant_names
 )] // Python names kept (RS-6)
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use pietto_ast::ast_nodes::AuthoredJoinKind;
 use pietto_emit::_project::project_sql_emission_ast::{OrCompiled, Producer, Unit};
 use pietto_emit::_project::project_sql_emission_joins::{JoinBody, JoinInput};
-use pietto_emit::_project::project_sql_emission_rendering::{RenderingEvent, Subject};
-use pietto_emit::_project::project_sql_emission_rows::{PlanRef, char_column};
+use pietto_emit::_project::project_sql_emission_rendering::{
+    _join_condition, RenderingEvent, Subject,
+};
+use pietto_emit::_project::project_sql_emission_rows::{PlanRef, char_column, collated_column};
 use pietto_emit::py::ResultColumnOrResultGroupColumn as R;
 use pietto_plan::_project::project_sql_emission_parameters::{NativeUse, PyValue, same_value};
 use pietto_plan::_project::project_sql_plan::Raised;
@@ -28,18 +31,17 @@ use pietto_results::_project::project_result_output::{
 use pyvalue::PyInt;
 
 use crate::_project::project_execution::results_raised;
-use crate::_project::project_execution_binding_verification::{
-    artifact_arguments, native_value, occurrence_value, use_owner, use_tag,
-};
-use crate::_project::project_guard_lowering::original_hint;
+use crate::_project::project_execution_binding_verification::{artifact_arguments, use_owner};
+use crate::_project::project_guard_lowering::{original_hint, told};
 use crate::_project::project_guard_preparation::verify_preparation;
 use crate::_project::project_guard_program::{
     GuardControl, GuardProgram, GuardStatement, NativeGuardStatement, boundary_units, column_label,
     final_labels, obligations_of, one, producer_name, pure_static_proofs, reserved_names,
     scope_name, source_ref, unit_cte,
 };
-use crate::_project::project_refinement_rendering::UseOwnerValue;
-use crate::_project::project_refinement_verification::{_Bytes, Native};
+use crate::_project::project_refinement_order::KeyOrder;
+use crate::_project::project_refinement_rendering::{_parameters, UseOwnerValue};
+use crate::_project::project_refinement_verification::{_Bytes, Native, authored, key_sql};
 
 /// py: `_project/project_guard_verification.py:34`
 pub fn need(condition: bool, reason: &str) -> Result<(), Raised> {
@@ -219,17 +221,10 @@ impl _Bytes<'_> {
                 index
             }
         } else if postgres {
-            let indexes: Vec<i64> = (self.allocated.iter().enumerate())
-                .filter(|(_, (d, o))| d == domain && *o == owner)
-                .map(|(i, _)| i as i64 + 1)
-                .collect();
-            if indexes.is_empty() {
-                self.allocated.push((domain.to_owned(), owner.clone()));
-                self.allocated.len() as i64
-            } else {
-                need(indexes.len() == 1, "PARAMETER_IDENTITY")?;
-                indexes[0]
-            }
+            let next = self.allocated.len() as i64 + 1;
+            (self.allocated.entry((domain.to_owned(), owner.clone())))
+                .or_insert(next)
+                .to_owned()
         } else {
             self.uses.len() as i64 + 1
         };
@@ -287,7 +282,7 @@ impl<'a> _Read<'a> {
     /// The statement's own SELECT over fragments of the original, whose hint it takes.
     fn statement_select(&mut self) -> Result<(), Raised> {
         self.take("SELECT ")?;
-        self.take(original_hint(self.program)?)
+        self.take(&original_hint(self.statement)?)
     }
     fn take(&mut self, text: &str) -> Result<(), Raised> {
         self.bytes.take(text)
@@ -311,6 +306,15 @@ impl<'a> _Read<'a> {
             self.take(" AS BIGINT)")?;
         }
         Ok(())
+    }
+    fn key(&mut self, name: &str, order: KeyOrder) -> Result<(), Raised> {
+        let (test, sorted) = key_sql(order, self.bytes.family);
+        self.identifier(name)?;
+        if let Some(test) = test {
+            self.take(test)?;
+            self.identifier(name)?;
+        }
+        self.take(sorted)
     }
     /// py: line 210
     pub fn column(&mut self, alias: &str, name: &str) -> Result<(), Raised> {
@@ -361,33 +365,15 @@ impl<'a> _Read<'a> {
     }
     /// py: line 244
     pub fn r#match(&mut self, unit: &JoinBody) -> Result<(), Raised> {
-        let mut count = 0;
-        for equality in &unit.equalities {
-            if count > 0 {
-                self.take(" AND ")?;
-            }
-            self.take("(")?;
-            self.column(&scope_name(&equality.left_scope)?, &equality.left.name)?;
-            self.take(" = ")?;
-            self.column(&scope_name(&equality.right_scope)?, &equality.right.name)?;
-            self.take(")")?;
-            count += 1;
-        }
-        if let Some(predicate) = &unit.predicate {
-            if count > 0 {
-                self.take(" AND ")?;
-            }
-            self.bytes.row_scalar(predicate, "")?;
-            count += 1;
-        }
-        if count == 0 {
+        if unit.equalities.is_empty() && unit.predicate.is_none() {
             need(
                 matches!(&unit.join, OrCompiled::Project(join) if join.kind == AuthoredJoinKind::Cross),
                 "MATCH_PREDICATE",
             )?;
-            self.take("TRUE")?;
+            return self.take("TRUE");
         }
-        Ok(())
+        let leaves = unit.predicate.as_ref().map(_parameters).unwrap_or_default();
+        self.bytes.written(leaves, |w| _join_condition(w, unit))
     }
     /// py: line 264
     /// Read upstream-verified CTEs, then reconstruct exact guard boundaries.
@@ -403,11 +389,7 @@ impl<'a> _Read<'a> {
             )
         })?;
         if !q.statement.ctes.is_empty() {
-            self.take(if q.statement.recursive {
-                "WITH RECURSIVE "
-            } else {
-                "WITH "
-            })?;
+            self.take("WITH ")?;
             for (i, cte) in q.statement.ctes.iter().enumerate() {
                 if i > 0 {
                     self.take(", ")?;
@@ -523,7 +505,7 @@ impl<'a> _Read<'a> {
                     need(positions.len() == 1, "DISTINCT_ORDER")?;
                     format!("{prefix}v{}", positions[0])
                 };
-                ordering.push((name, item.direction.clone()));
+                ordering.push((name, authored(&item.direction, item.nulls, &item.read)?));
             }
         }
         let public: Vec<String> = (0..p.output.columns.len())
@@ -568,6 +550,13 @@ impl<'a> _Read<'a> {
                         " AS pg_catalog.text)"
                     })?;
                 }
+                if collated_column(source, field) {
+                    self.take(if mysql {
+                        " COLLATE utf8mb4_0900_bin"
+                    } else {
+                        " COLLATE \"C\""
+                    })?;
+                }
             }
             if mysql || reads.is_empty() {
                 if !reads.is_empty() {
@@ -606,17 +595,16 @@ impl<'a> _Read<'a> {
             original.sql.len() as i64,
         ));
         let mut parameters = fields.parameter_uses().iter();
-        let mut by_event: Vec<(*const RenderingEvent, &Arc<NativeUse>)> = Vec::new();
+        let mut by_event: HashMap<*const RenderingEvent, &Arc<NativeUse>> = HashMap::new();
         for event in &original.events {
             if event.kind == "parameter" {
                 let Some(r#use) = parameters.next() else {
                     return Err(Raised::new("StopIteration", ""));
                 };
-                by_event.push((Arc::as_ptr(event), r#use));
+                by_event.insert(Arc::as_ptr(event), r#use);
             }
         }
         need(parameters.next().is_none(), "ORIGINAL_PARAMETERS")?;
-        let artifact = &p.preparation.artifact;
         for (position, (unit, (start, end))) in units.iter().zip(ranges).enumerate() {
             self.take(", ")?;
             let last = position == units.len() - 1;
@@ -625,25 +613,7 @@ impl<'a> _Read<'a> {
             } else {
                 unit_cte(&fields.ast(), position, unit)?
             };
-            // The columns for guards stand right before the text that opens the CTE's body, each
-            // after its separator.
-            let open = original.events.iter().position(|event| event.end == start);
-            let before = open
-                .filter(|_| !last)
-                .map_or(&[][..], |open| &original.events[..open]);
-            let columns = before.rchunks(2).map_while(|pair| match pair {
-                [comma, column] if comma.role == "kept_item" => Some(column),
-                _ => None,
-            });
-            let columns = columns.map(|column| {
-                let name = original
-                    .sql
-                    .get(column.start as usize + 1..column.end as usize - 1);
-                String::from_utf8_lossy(name.unwrap_or_default()).into_owned()
-            });
-            let from = fields.len();
-            fields.extend(columns);
-            fields[from..].reverse();
+            fields.extend((opens.get(position)).map_or_else(Vec::new, |open| told(original, open)));
             let mut columns = fields.clone();
             if mysql {
                 columns.push(marker.clone());
@@ -695,15 +665,9 @@ impl<'a> _Read<'a> {
                         .map(|x| x.1.clone())
                 };
                 if event.kind == "parameter" {
-                    let (_, r#use) = by_event
-                        .iter()
-                        .find(|(e, _)| std::ptr::eq(*e, Arc::as_ptr(event)))
+                    let r#use = (by_event.get(&Arc::as_ptr(event)))
                         .expect("every parameter event is mapped");
-                    let value = native_value(
-                        use_tag(r#use),
-                        &occurrence_value(artifact, r#use)?,
-                        self.bytes.family,
-                    )?;
+                    let value = self.bytes.sent(r#use)?;
                     self.bytes.parameter(
                         "original",
                         UseOwnerValue::Original(use_owner(r#use)),
@@ -833,10 +797,9 @@ impl<'a> _Read<'a> {
             self.take(" ORDER BY ")?;
             self.identifier(&channel)?;
             self.take(" ASC")?;
-            for (name, direction) in &ordering {
+            for (name, order) in &ordering {
                 self.take(", ")?;
-                self.identifier(name)?;
-                self.take(&format!(" {}", direction.to_uppercase()))?;
+                self.key(name, *order)?;
             }
         } else {
             self.take(" ")?;
@@ -853,12 +816,11 @@ impl<'a> _Read<'a> {
             self.identifier(&format!("{prefix}data"))?;
             if !ordering.is_empty() {
                 self.take(" ORDER BY ")?;
-                for (i, (name, direction)) in ordering.iter().enumerate() {
+                for (i, (name, order)) in ordering.iter().enumerate() {
                     if i > 0 {
                         self.take(", ")?;
                     }
-                    self.identifier(name)?;
-                    self.take(&format!(" {}", direction.to_uppercase()))?;
+                    self.key(name, *order)?;
                 }
             }
         }

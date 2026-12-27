@@ -16,6 +16,7 @@ import pytest
 
 from _pietto_project_check import _check, _check_packages, _package
 from _pietto_project_package import _TreePackage
+from _pietto_semantic_messages import aggregate_argument
 
 SHAPES = (
     "shape Order:\n"
@@ -126,6 +127,43 @@ def test_an_imported_relationship_is_called_by_the_name_its_import_binds(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], files: dict[str, str]
 ) -> None:
     assert _check(tmp_path, capsys, {"a.pietto": MODELS, **files}) == []
+
+
+@pytest.mark.parametrize("imported", (True, False), ids=("imported", "local"))
+def test_an_aggregate_reads_a_call_of_a_relationship_as_a_bool(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], imported: bool
+) -> None:
+    """The refused aggregate says what it takes, not that the relationship is no function."""
+    pair = "relationship Pair(a, b: Order): a.customer_id == b.customer_id\n"
+    models = MODELS.replace(DECLARED, pair).replace(
+        "relationship OrderCustomer", "relationship Pair"
+    )
+    name = "same" if imported else "Pair"
+    head = (
+        'from "a.pietto" import source orders, relationship Pair as same\n'
+        if imported
+        else SOURCES_IMPORT.replace("\n", ", shape Order\n") + pair
+    )
+    call = f"{name}(orders, orders)"
+    line = f"    select n = count({call}), s = sum({call})"
+    text = f"{head}query q:\n    from orders\n{line}\n"
+    row = text.count("\n")
+    assert _check(tmp_path, capsys, {"a.pietto": models, "b.pietto": text}) == [
+        (
+            "PIE-S2315",
+            "b.pietto",
+            row,
+            line.index("count") + 1,
+            aggregate_argument("count"),
+        ),
+        (
+            "PIE-S2314",
+            "b.pietto",
+            row,
+            line.index("sum") + 1,
+            "Aggregate function sum expects Int, Float, Decimal, or Duration field argument, got Bool",
+        ),
+    ]
 
 
 @pytest.mark.parametrize("imported", (True, False), ids=("imported", "local"))

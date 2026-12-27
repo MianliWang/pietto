@@ -801,7 +801,7 @@ fn a_joined_count_distinct_of_a_shape_typed_field_is_refused_as_in_a_single_file
             "shape Customer:\n    id: Int\n    name: Text\nshape Order:\n    id: Int\n    customer_id: Int\n    status: Order\nsource customers: Customer = postgres.table(\"c\")\nsource orders: Order = postgres.table(\"o\")\nquery q:\n    from orders\n    inner join customers on customers.id == orders.customer_id\n    group by customers.name\n    select n = count_distinct({arguments})\n"
         )
     };
-    let wrong_type = "Aggregate function count_distinct expects Bool, Int, Float, Decimal, Text, Date, Timestamp, or UUID field argument, got Order";
+    let wrong_type = "Aggregate function count_distinct expects Bool, Int, Float, Decimal, Text, Date, Timestamp, Duration, Instant, or UUID field argument, got Order";
     for (arguments, code, message, column) in [
         ("orders.status, customers.id", "PIE-S2314", wrong_type, 31),
         ("customers.id, orders.status", "PIE-S2314", wrong_type, 45),

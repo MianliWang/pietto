@@ -103,7 +103,7 @@ fn test_legal_let_bindings_produce_private_value_facts() {
         let value_type = &facts.value_types[name];
         assert_eq!(value_type.kind, ValueTypeKind::Known);
         assert_eq!(value_type.resolved_type.name, type_name);
-        assert_eq!(value_type.nullability, EffectiveNullability::Unknown);
+        assert_eq!(value_type.nullability, EffectiveNullability::NonNull);
     }
 }
 
@@ -176,7 +176,7 @@ fn test_computed_alias_behavior_from_slice5_is_unchanged() {
         &result.model().relation_row_schemas[&TableDefOrQueryDef::QueryDef(scored)].fields["total"];
     assert_eq!(total.name, "total");
     assert_eq!(total.resolved_type.name, "Int");
-    assert_eq!(total.nullability, ProjectRowFieldNullability::Unknown);
+    assert_eq!(total.nullability, ProjectRowFieldNullability::NonNull);
     assert_eq!(total.field_def, None);
     let provenance = total.provenance.as_ref().expect("a provenance");
     assert_eq!(

@@ -7,6 +7,8 @@
 #[macro_use]
 mod forge;
 mod common;
+#[path = "../../pietto-emit/tests/forge/recorded_orders.rs"]
+mod recorded_orders;
 #[path = "../../pietto-ast/tests/thread_hook.rs"]
 mod thread_hook;
 use common::vectors; // pietto-ast's oracle vectors, as `common` mounts them
@@ -57,6 +59,8 @@ mod model_states;
 mod model_validators;
 #[path = "module_facts.rs"]
 mod module_facts;
+#[path = "once.rs"]
+mod once;
 #[path = "package_compilation.rs"]
 mod package_compilation;
 #[path = "pcore4_expression_values.rs"]
@@ -77,6 +81,8 @@ mod rexpr_facts;
 mod row_graph;
 #[path = "semantic_frames.rs"]
 mod semantic_frames;
+#[path = "total_order.rs"]
+mod total_order;
 #[path = "trusted_source.rs"]
 mod trusted_source;
 #[path = "values.rs"]

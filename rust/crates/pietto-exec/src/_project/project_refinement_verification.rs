@@ -12,32 +12,31 @@
 )] // Python names kept (RS-6)
 #![allow(clippy::mutable_key_type)] // plan objects hash by identity (their address), not by interior state
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use pietto_ast::ast_nodes::{Ast, Expr as AstExpr};
+use pietto_ast::ast_nodes::{Ast, Expr as AstExpr, NullOrder};
 use pietto_emit::_project::project_sql_emission_aggregation::StageKey;
 use pietto_emit::_project::project_sql_emission_ast::{
     Producer, ResourceLimits, RowColumn, SQLSymbol, Scan, Unit,
 };
 use pietto_emit::_project::project_sql_emission_extremes::{
-    misread_distinct, misread_extremes, misread_operand, misread_rows,
+    misread_distinct, misread_extremes, misread_rows,
 };
 use pietto_emit::_project::project_sql_emission_inspection::{
     InspectionColumn, last_columns, unit_columns,
 };
 use pietto_emit::_project::project_sql_emission_joins::{JoinBody, JoinOutput};
-use pietto_emit::_project::project_sql_emission_pushed::page_equalities;
 use pietto_emit::_project::project_sql_emission_rendering::{
-    Kept, MysqlNeeds, ZeroTest, mysql_hint, mysql_needs, plans_again, reads_in_order,
+    _Writer, _aggregate_value, Kept, MysqlNeeds, Subject, mysql_hint, mysql_needs, reads_in_order,
 };
 use pietto_emit::_project::project_sql_emission_results::RowResultUse;
 use pietto_emit::_project::project_sql_emission_rows::{
-    self as rows, Realization, RowValue, SQLBlockRead, SQLOperation, StageColumn, char_column,
-    int_of, realization_of,
+    Realization, RowValue, SQLBlockRead, SQLParameterRead, StageColumn, char_column,
+    collated_column,
 };
 use pietto_emit::_project::project_sql_emission_sets::SetBody;
-use pietto_emit::_project::project_sql_emission_verification::{_zero_test, value_spaces};
+use pietto_emit::_project::project_sql_emission_verification::value_spaces;
 use pietto_emit::_project::project_sql_emission_windows::WindowColumn;
 use pietto_emit::py::{
     BoolOrStr, ResultColumnOrResultGroupColumn as ResultCol,
@@ -45,7 +44,7 @@ use pietto_emit::py::{
     SQLSelectOrSQLRowQueryOrSQLJoinQuery as Q,
 };
 use pietto_plan::_project::project_sql_emission_parameters::{
-    NativeUse, PyValue, SQLAnchor, SQLLiteral, SQLParameter, SQLUnary, Slot, ValueNode, same_value,
+    DecimalValue, NativeUse, PyValue, same_value,
 };
 use pietto_plan::_project::project_sql_plan::Raised;
 use pietto_plan::py::SQLNullOrSQLAnchorOrSQLUnary as Constant;
@@ -54,28 +53,29 @@ use pietto_results::_project::project_result_output::{
     Column, GeneralOutput, OutputUnit, label_of, source_read_columns, verify_output,
 };
 use pietto_semantic::py::ValidatedFrameOrValidatedFrameNotApplicable as ValidatedFrame;
-use pietto_semantic::semantic::decimal_types::DecimalType;
 
 use crate::_project::project_execution::results_raised;
 use crate::_project::project_execution_binding_verification::{
-    UseOwner, native_value, occurrence_value,
+    UseOwner, native_value, occurrence_values, use_owner, use_tag,
 };
 use crate::_project::project_execution_source::requirement_state;
 use crate::_project::project_guard_program::{NativeGuardStatement, column_label};
 use crate::_project::project_refinement::{
     RefinedQuery, UnitRefinement, conjuncts, existence_reads, existence_test, same_states,
-    statement_units, verify_sources,
+    verify_sources,
 };
 use crate::_project::project_refinement_lowering::relocated;
 use crate::_project::project_refinement_order::{
-    Coordinate, CoordinateAddress as A, before, check_coordinates, equality, integer_coordinate,
-    scalar_coordinate,
+    Coordinate, CoordinateAddress as A, KeyOrder, before, check_coordinates, equality,
+    integer_coordinate, scalar_coordinate,
 };
 use crate::_project::project_refinement_reads::{mysql_reads, mysql_reads_hold};
 use crate::_project::project_refinement_rendering::{
-    _now, _parameters, Arg, CTE, Expr, Join, NativeStatement, Order, ParameterLeaf, ParameterUse,
-    Relation, Select, SetQuery, Source, Statement, Syntax, UseOwnerValue, absent_key, conjunction,
-    disjunction, integer, original_aggregate, py_str, r#ref, syntax_resources,
+    _parameters, Arg, CTE, Expr, Join, Leaves, NativeStatement, Order, ParameterLeaf, ParameterUse,
+    Relation, Select, SetQuery, Source, Statement, Syntax, UseOwnerValue, absent_key,
+    aggregate_parameters, body_open, conjunction, disjunction, integer, limit_count,
+    original_aggregate, page_writer, parameter_count, py_str, r#ref, syntax_resources,
+    value_writer, written_count,
 };
 use crate::_project::project_refinement_windows::{CHOICE, PEERS};
 use crate::ports::is_artifact;
@@ -193,10 +193,43 @@ fn join(left: Source, right: Source, kind: &str, condition: Arc<Expr>) -> Source
     }))
 }
 
-fn order(value: Arc<Expr>, direction: &str) -> Arc<Order> {
-    Arc::new(Order {
-        value,
-        direction: direction.to_owned(),
+fn order(value: Arc<Expr>, order: KeyOrder) -> Arc<Order> {
+    Arc::new(Order { value, order })
+}
+
+/// The SQL of a key: the test for NULL that MySQL sorts by before the key, and what follows
+/// the key. A server's own order already puts None where half of the keys want it.
+pub(crate) fn key_sql(order: KeyOrder, family: &str) -> (Option<&'static str>, &'static str) {
+    let (descending, first) = (order.descending, order.nulls_first);
+    match (order.nullable, family == "mysql") {
+        (true, true) if first == descending && first => (Some(" IS NULL DESC, "), " DESC"),
+        (true, true) if first == descending => (Some(" IS NULL, "), " ASC"),
+        (true, false) if first && !descending => (None, " ASC NULLS FIRST"),
+        (true, false) if !first && descending => (None, " DESC NULLS LAST"),
+        _ => (None, if descending { " DESC" } else { " ASC" }),
+    }
+}
+
+/// The added order of each key of a unit.
+fn added(coordinates: &[Arc<Coordinate>]) -> impl Iterator<Item = KeyOrder> + '_ {
+    coordinates.iter().map(|c| KeyOrder {
+        descending: false,
+        nulls_first: false,
+        nullable: c.nullable || !c.active.is_empty(),
+    })
+}
+
+pub(crate) fn authored(
+    direction: &str,
+    nulls: NullOrder,
+    read: &StageColumn,
+) -> Result<KeyOrder, Raised> {
+    _need(["asc", "desc"].contains(&direction), "ORDER")?;
+    let realization = (read.realization.as_deref()).ok_or_else(key_error)?;
+    Ok(KeyOrder {
+        descending: direction == "desc",
+        nulls_first: nulls == NullOrder::First,
+        nullable: !realization.nullable_false(),
     })
 }
 
@@ -277,7 +310,7 @@ pub struct _Input {
     pub coordinates: Vec<Arc<Coordinate>>,
     pub order_names: Vec<String>,
     pub order_coordinates: Vec<Arc<Coordinate>>,
-    pub directions: Vec<String>,
+    pub orders: Vec<KeyOrder>,
     pub dependency: i64,
 }
 impl _Input {
@@ -295,7 +328,7 @@ impl _Input {
             coordinates,
             order_names: Vec::new(),
             order_coordinates: Vec::new(),
-            directions: Vec::new(),
+            orders: Vec::new(),
             dependency,
         }
     }
@@ -316,7 +349,6 @@ pub struct _Rules<'a> {
     pub cursor: usize,
     /// Keyed by the identity of a source, a unit or a SELECT body (Python's `inputs` dict).
     pub inputs: HashMap<usize, _Input>,
-    pub recursive: bool,
     pub select_names: HashMap<usize, Vec<String>>,
     /// The project arena the originals' operators live in (empty when compiled).
     arena: Arc<Ast>,
@@ -348,7 +380,6 @@ impl<'a> _Rules<'a> {
             actual: &value.statement.ctes,
             cursor: 0,
             inputs: HashMap::new(),
-            recursive: false,
             select_names,
             arena,
         }
@@ -406,12 +437,13 @@ impl<'a> _Rules<'a> {
             let mut selected: Vec<(String, Arc<Expr>)> = names
                 .iter()
                 .map(|n| {
-                    let read = r#ref(&alias, n);
-                    let read = if char_column(source, n) {
-                        expr("cast_text", vec![read])
-                    } else {
-                        read
-                    };
+                    let mut read = r#ref(&alias, n);
+                    if char_column(source, n) {
+                        read = expr("cast_text", vec![read]);
+                    }
+                    if collated_column(source, n) {
+                        read = expr("collate_binary", vec![read]);
+                    }
                     (n.clone(), read)
                 })
                 .collect();
@@ -464,6 +496,7 @@ impl<'a> _Rules<'a> {
             UnitScan::Row(Scan::Named(scan)) => unit_key(&scan.body),
             UnitScan::Row(Scan::Stage(scan)) => ptr(&scan.body),
             UnitScan::Row(Scan::Join(scan)) => ptr(&scan.body),
+            UnitScan::Row(Scan::Input(input)) => producer_key(&input.producer),
             UnitScan::Row(Scan::Result(scan)) | &UnitScan::Result(scan) => ptr(&scan.body),
         };
         self.input_at(key)
@@ -543,8 +576,8 @@ impl<'a> _Rules<'a> {
                 .collect();
         }
         let mut orders = Self::reads(alias, &source.order_names);
-        let (mut order_types, mut directions) =
-            (source.order_coordinates.clone(), source.directions.clone());
+        let (mut order_types, mut places) =
+            (source.order_coordinates.clone(), source.orders.clone());
         let (predicate, window, grouping) = match unit {
             OutputUnit::Unit(Unit::Row(body)) => (
                 body.predicate.as_ref(),
@@ -597,7 +630,7 @@ impl<'a> _Rules<'a> {
                     &read.realization,
                 )?);
             }
-            (orders, order_types, directions) = Default::default();
+            (orders, order_types, places) = Default::default();
         }
         let mut limit = None;
         if let OutputUnit::Unit(Unit::Result(body)) = unit {
@@ -633,7 +666,7 @@ impl<'a> _Rules<'a> {
                         realization,
                     )?);
                 }
-                (orders, order_types, directions) = Default::default();
+                (orders, order_types, places) = Default::default();
             }
             if let Some(ordering) = &body.order {
                 orders = ordering
@@ -648,18 +681,11 @@ impl<'a> _Rules<'a> {
                         &item.read.realization,
                     )?);
                 }
-                directions = ordering
-                    .items
-                    .iter()
-                    .map(|item| item.direction.clone())
-                    .collect();
+                places = (ordering.items.iter())
+                    .map(|item| authored(&item.direction, item.nulls, &item.read))
+                    .collect::<Result<_, _>>()?;
             }
-            limit = (body.limit.as_ref())
-                .map(|l| {
-                    (l.count().map(IntOrExpr::Int))
-                        .ok_or_else(|| Raised::value_error("REFINEMENT_LIMIT"))
-                })
-                .transpose()?;
+            limit = body.limit.as_deref().map(limit_count).transpose()?;
         }
         let name_at = |i: usize| {
             public
@@ -694,6 +720,7 @@ impl<'a> _Rules<'a> {
                                 &relation_name,
                                 alias,
                                 &source.keys,
+                                &source.coordinates,
                                 &format!("{terminal}w{i}"),
                                 misread_rows(
                                     &self.arena,
@@ -737,12 +764,16 @@ impl<'a> _Rules<'a> {
         selected.extend(zipped(&order_names, &orders)?);
         let mut select = Select::new(selected, Some(relation(&relation_name, alias)));
         if matches!(unit, OutputUnit::Unit(Unit::Result(_))) {
-            strict(orders.len(), directions.len())?;
-            select.orders = (orders.iter().zip(&directions))
-                .map(|(v, d)| order(v.clone(), d))
-                .chain(keys.iter().map(|v| order(v.clone(), "asc")))
+            strict(orders.len(), places.len())?;
+            strict(keys.len(), coordinates.len())?;
+            select.orders = (orders.iter().zip(places.iter().copied()))
+                .chain(keys.iter().zip(added(&coordinates)))
+                .map(|(v, place)| order(v.clone(), place))
                 .collect();
             select.limit = limit;
+        }
+        if matches!(unit, OutputUnit::Unit(Unit::Row(body)) if body.apart.is_some()) {
+            select.limit = Some(IntOrExpr::Int(i64::MAX));
         }
         select.r#where = filter;
         select.groups = groups;
@@ -754,11 +785,8 @@ impl<'a> _Rules<'a> {
             coordinates,
             address,
         );
-        (
-            result.order_names,
-            result.order_coordinates,
-            result.directions,
-        ) = (order_names, order_types, directions);
+        (result.order_names, result.order_coordinates, result.orders) =
+            (order_names, order_types, places);
         Ok((rule.to_owned(), dependencies, result, capacity.to_owned()))
     }
 
@@ -959,6 +987,7 @@ impl<'a> _Rules<'a> {
         relation_name: &str,
         outer: &str,
         keys: &[String],
+        coordinates: &[Arc<Coordinate>],
         stem: &str,
         misread: bool,
     ) -> Result<Arc<Expr>, Raised> {
@@ -973,22 +1002,19 @@ impl<'a> _Rules<'a> {
             .iter()
             .map(|o| o.read.name.clone())
             .collect();
-        let peer_directions: Vec<String> = specification
-            .orders
-            .iter()
-            .map(|o| o.direction.clone())
-            .collect();
+        let peer_places = (specification.orders.iter())
+            .map(|o| authored(&o.direction, o.nulls, &o.read))
+            .collect::<Result<Vec<_>, _>>()?;
+        strict(keys.len(), coordinates.len())?;
         let ordered = |alias: &str, chosen: bool| -> Vec<Arc<Order>> {
             let mut names = peer_names.clone();
-            let mut directions = peer_directions.clone();
+            let mut places = peer_places.clone();
             if chosen {
                 names.extend(keys.iter().cloned());
-                directions.extend(keys.iter().map(|_| "asc".to_owned()));
+                places.extend(added(coordinates));
             }
-            names
-                .iter()
-                .zip(&directions)
-                .map(|(n, d)| order(r#ref(alias, n), d))
+            (names.iter().zip(places))
+                .map(|(n, place)| order(r#ref(alias, n), place))
                 .collect()
         };
         let function = original.function.as_str();
@@ -1033,22 +1059,24 @@ impl<'a> _Rules<'a> {
         }
         let rows = unit == "rows";
         let mut names = peer_names.clone();
-        let mut directions = peer_directions.clone();
+        let mut places = peer_places.clone();
         if rows {
             names.extend(keys.iter().cloned());
-            directions.extend(keys.iter().map(|_| "asc".to_owned()));
+            places.extend(added(coordinates));
         }
-        let family = self.family;
         let inclusive = |lower: &[Arc<Expr>], upper: &[Arc<Expr>]| -> Result<Arc<Expr>, Raised> {
             if names.is_empty() {
                 return Ok(conjunction([]));
             }
             Ok(disjunction(vec![
-                before(upper, lower, &directions, family).map_err(order_error)?,
+                before(upper, lower, &places).map_err(order_error)?,
                 equality(lower, upper).map_err(order_error)?,
             ]))
         };
+        let written = specification.frame.as_ref();
+        let [first, last] = written.map_or(&[None, None], |frame| &frame.parameters);
         let boundary = |(kind, distance): &(String, Option<PyValue>),
+                        parameter: &Option<Arc<SQLParameterRead>>,
                         is_start: bool|
          -> Result<Arc<Expr>, Raised> {
             if kind == "unbounded_preceding" || kind == "unbounded_following" {
@@ -1058,7 +1086,7 @@ impl<'a> _Rules<'a> {
             let zero = matches!(distance, Some(PyValue::Bool(false)))
                 || matches!(distance, Some(PyValue::Float(f)) if *f == 0.0)
                 || matches!(distance, Some(PyValue::Int(i)) if i.decimal_unlimited() == "0");
-            if kind == "current_row" || zero {
+            if kind == "current_row" || (zero && parameter.is_none()) {
                 let (m, x) = (Self::reads(&member, &names), Self::reads(outer, &names));
                 return if is_start {
                     inclusive(&m, &x)
@@ -1066,42 +1094,64 @@ impl<'a> _Rules<'a> {
                     inclusive(&x, &m)
                 };
             }
-            let distance = match distance {
-                Some(PyValue::Int(i)) => {
-                    i.decimal_unlimited().parse::<i64>().ok().filter(|n| *n > 0)
-                }
-                _ => None,
-            };
-            let (true, Some(distance)) = (
+            _need(
                 kind == "offset_preceding" || kind == "offset_following",
-                distance,
-            ) else {
-                return Err(Raised::value_error("REFINEMENT_FRAME_CAPACITY"));
+                "FRAME_CAPACITY",
+            )?;
+            // The candidates of a parameter, which can be 0, begin with the row itself.
+            let (distance, skipped) = if let Some(read) = parameter {
+                let count = parameter_count(read);
+                (count.clone(), IntOrExpr::Expr(count))
+            } else {
+                let Some(PyValue::Int(i)) = distance else {
+                    return Err(Raised::value_error("REFINEMENT_FRAME_CAPACITY"));
+                };
+                match i.decimal_unlimited().parse::<i64>() {
+                    Ok(n) if n > 0 => (integer(n), IntOrExpr::Int(n - 1)),
+                    _ => return Err(Raised::value_error("REFINEMENT_FRAME_CAPACITY")),
+                }
             };
             let preceding = kind == "offset_preceding";
             if unit == "range" {
                 _need(peer_names.len() == 1, "RANGE_KEY")?;
-                let ascending = peer_directions[0] == "asc";
+                let place = peer_places[0];
+                let ascending = !place.descending;
                 let threshold = expr(
                     if preceding != ascending { "+" } else { "-" },
-                    vec![
-                        cast_integer(r#ref(outer, &peer_names[0])),
-                        integer(distance),
-                    ],
+                    vec![cast_integer(r#ref(outer, &peer_names[0])), distance],
                 );
-                return Ok(expr(
+                let reached = expr(
                     if is_start == ascending { ">=" } else { "<=" },
                     vec![r#ref(&member, &peer_names[0]), threshold],
-                ));
+                );
+                if !place.nullable {
+                    return Ok(reached);
+                }
+                // None sorts beyond a start when it is last and beyond an end when it is
+                // first: such a member is inside. Otherwise only a row whose own key is None
+                // reaches every member on that side.
+                let beyond = if is_start {
+                    !place.nulls_first
+                } else {
+                    place.nulls_first
+                };
+                let none = if beyond {
+                    r#ref(&member, &peer_names[0])
+                } else {
+                    r#ref(outer, &peer_names[0])
+                };
+                return Ok(disjunction(vec![expr("is_null", vec![none]), reached]));
             }
             let near = Self::reads(&candidate, &names);
             let anchor = Self::reads(outer, &names);
-            let side = if preceding {
-                before(&near, &anchor, &directions, family)
-            } else {
-                before(&anchor, &near, &directions, family)
+            let mut side = match (preceding, parameter) {
+                (true, None) | (false, Some(_)) => before(&near, &anchor, &places),
+                (false, None) | (true, Some(_)) => before(&anchor, &near, &places),
             }
             .map_err(order_error)?;
+            if parameter.is_some() {
+                side = not(side);
+            }
             let eligible = conjunction([
                 equality(
                     &Self::reads(&candidate, &partitions),
@@ -1110,16 +1160,14 @@ impl<'a> _Rules<'a> {
                 .map_err(order_error)?,
                 side,
             ]);
-            let native_order: Vec<Arc<Order>> = (near.iter().zip(&directions))
-                .map(|(v, d)| {
-                    let d = if !preceding {
-                        d.as_str()
-                    } else if d == "asc" {
-                        "desc"
-                    } else {
-                        "asc"
+            let native_order: Vec<Arc<Order>> = (near.iter().zip(&places))
+                .map(|(v, place)| {
+                    let place = KeyOrder {
+                        descending: place.descending != preceding,
+                        nulls_first: place.nulls_first != preceding,
+                        nullable: place.nullable,
                     };
-                    order(v.clone(), d)
+                    order(v.clone(), place)
                 })
                 .collect();
             let endpoint = |value: Arc<Expr>| {
@@ -1130,7 +1178,7 @@ impl<'a> _Rules<'a> {
                 select.r#where = Some(eligible.clone());
                 select.orders = native_order.clone();
                 select.limit = Some(IntOrExpr::Int(1));
-                select.offset = IntOrExpr::Int(distance - 1);
+                select.offset = skipped.clone();
                 Arg::Query(SelectOrSetQuery::Select(Arc::new(select)))
             };
             let exists = expr(
@@ -1161,8 +1209,8 @@ impl<'a> _Rules<'a> {
                 &Self::reads(outer, &partitions),
             )
             .map_err(order_error)?,
-            boundary(&start, true)?,
-            boundary(&end, false)?,
+            boundary(&start, first, true)?,
+            boundary(&end, last, false)?,
         ]);
         let same_peer = equality(
             &Self::reads(&member, &peer_names),
@@ -1203,168 +1251,83 @@ impl<'a> _Rules<'a> {
         ))
     }
 
-    /// py: line 687
-    pub fn paired_copies(
+    /// The rows of a SELECT over `copies` that an INTERSECT ALL or EXCEPT ALL keeps, by the number of
+    /// a row among the equal ones of the first operand and by how many the others have.
+    pub fn numbered_copies(
         &mut self,
-        left: &_Input,
-        right: &_Input,
+        operands: &[_Input],
         public: &[String],
         operation: &str,
-        stem: &str,
-        misread: bool,
-    ) -> Result<_Input, Raised> {
-        let (a, b, between, p) = (
-            format!("{stem}a"),
-            format!("{stem}b"),
-            format!("{stem}m"),
-            format!("{stem}p"),
-        );
-        let family = self.family;
-        let before_of = |l: &[Arc<Expr>], r: &[Arc<Expr>]| {
-            let directions = vec!["asc"; l.len()];
-            before(l, r, &directions, family).map_err(order_error)
+        terminal: &str,
+    ) -> Result<(), Raised> {
+        let (first, rest) = (operands.split_first())
+            .ok_or_else(|| Raised::new("IndexError", "list index out of range"))?;
+        let intersect = operation == "INTERSECT";
+        let counts = if intersect { rest.len() } else { 1 };
+        let own = self.names("c", counts + 2);
+        let (side, number) = (own[0].clone(), own[1].clone());
+        let here = |name: &String| r#ref("s", name);
+        let kept = [public, &first.keys[..]].concat();
+        let (union, windows) = (format!("{terminal}copies"), format!("{terminal}numbered"));
+        let branch = |place: usize, input: &_Input| {
+            let absent = |key| absent_key(self.family, operands.len(), key);
+            let keys: Vec<Arc<Expr>> = match place {
+                0 => Self::reads("s", &input.keys),
+                _ => first.coordinates.iter().map(|key| absent(key)).collect(),
+            };
+            let mut columns = vec![(side.clone(), cast_integer(integer(place as i64)))];
+            columns.extend(zipped(public, &Self::reads("s", public))?);
+            columns.extend(zipped(&first.keys, &keys)?);
+            let select = Select::new(columns, Some(relation(&input.relation, "s")));
+            Ok::<_, Raised>(SelectOrSetQuery::Select(Arc::new(select)))
         };
-        let equal = |l: &[Arc<Expr>], r: &[Arc<Expr>]| equality(l, r).map_err(order_error);
-        let mut successor_names = Vec::new();
-        for (side, inp) in [left, right].into_iter().enumerate() {
-            let (now, later, middle) = (
-                Self::reads(&a, &inp.keys),
-                Self::reads(&b, &inp.keys),
-                Self::reads(&between, &inp.keys),
-            );
-            let predicate = not(self.exists(
-                &inp.relation,
-                &between,
-                conjunction([
-                    equal(&Self::reads(&a, public), &Self::reads(&between, public))?,
-                    before_of(&now, &middle)?,
-                    before_of(&middle, &later)?,
-                ]),
-            ));
-            let source = join(
-                relation(&inp.relation, &a),
-                relation(&inp.relation, &b),
-                "INNER",
-                conjunction([
-                    equal(&Self::reads(&a, public), &Self::reads(&b, public))?,
-                    before_of(&now, &later)?,
-                ]),
-            );
-            let successor = format!("{stem}successor{side}");
-            let mut columns = zipped(&self.names("c", now.len()), &now)?;
-            columns.extend(zipped(&self.names("n", now.len()), &later)?);
-            let mut select = Select::new(columns, Some(source));
-            select.r#where = Some(predicate);
-            self.select(&successor, select)?;
-            successor_names.push(successor);
-        }
-        let (lnames, rnames) = (
-            self.names("l", left.keys.len()),
-            self.names("r", right.keys.len()),
-        );
-        let mut initial = equal(&Self::reads(&a, public), &Self::reads(&b, public))?;
-        for (inp, alias) in [(left, &a), (right, &b)] {
-            let first = not(self.exists(
-                &inp.relation,
-                &between,
-                conjunction([
-                    equal(&Self::reads(&between, public), &Self::reads(alias, public))?,
-                    before_of(
-                        &Self::reads(&between, &inp.keys),
-                        &Self::reads(alias, &inp.keys),
-                    )?,
-                ]),
-            ));
-            initial = conjunction([initial, first]);
-        }
-        let pair_names = [&lnames[..], &rnames].concat();
-        let anchor = Select::new(
-            zipped(
-                &pair_names,
-                &[Self::reads(&a, &left.keys), Self::reads(&b, &right.keys)].concat(),
-            )?,
-            Some(join(
-                relation(&left.relation, &a),
-                relation(&right.relation, &b),
-                "INNER",
-                initial,
-            )),
-        );
-        let name = format!("{stem}pairs");
-        let source = join(
-            relation(&name, &p),
-            relation(&successor_names[0], &a),
-            "INNER",
-            equal(
-                &Self::reads(&p, &lnames),
-                &Self::reads(&a, &self.names("c", lnames.len())),
-            )?,
-        );
-        let source = join(
-            source,
-            relation(&successor_names[1], &b),
-            "INNER",
-            equal(
-                &Self::reads(&p, &rnames),
-                &Self::reads(&b, &self.names("c", rnames.len())),
-            )?,
-        );
-        let next_pair = Select::new(
-            zipped(
-                &pair_names,
-                &[
-                    Self::reads(&a, &self.names("n", lnames.len())),
-                    Self::reads(&b, &self.names("n", rnames.len())),
-                ]
-                .concat(),
-            )?,
-            Some(source),
-        );
-        self.cte(
-            &name,
-            pair_names.clone(),
-            SelectOrSetQuery::SetQuery(Arc::new(SetQuery {
-                left: SelectOrSetQuery::Select(Arc::new(anchor)),
-                right: SelectOrSetQuery::Select(Arc::new(next_pair)),
+        let mut rows = branch(0, first)?;
+        for (i, input) in rest.iter().enumerate() {
+            rows = SelectOrSetQuery::SetQuery(Arc::new(SetQuery {
+                left: rows,
+                right: branch(i + 1, input)?,
                 kind: "UNION".to_owned(),
                 quantifier: "ALL".to_owned(),
-            })),
+            }));
+        }
+        self.cte(
+            &union,
+            [std::slice::from_ref(&side), &kept[..]].concat(),
+            rows,
         )?;
-        let quotient = format!("{stem}classes");
-        let mut select = Select::new(
-            zipped(public, &Self::reads(&a, public))?,
-            Some(relation(&left.relation, &a)),
-        );
-        select.make_distinct(misread);
-        self.select(&quotient, select)?;
-        let matched = self.exists(
-            &name,
-            &p,
-            equal(&Self::reads(&p, &lnames), &Self::reads(&a, &left.keys))?,
-        );
-        let r#where = if operation == "INTERSECT" {
-            matched
-        } else {
-            not(matched)
+        let partition = || Arg::Exprs(Self::reads("s", public));
+        let last = KeyOrder {
+            descending: false,
+            nulls_first: false,
+            nullable: true,
         };
-        let source = join(
-            relation(&left.relation, &a),
-            relation(&quotient, &b),
-            "INNER",
-            equal(&Self::reads(&a, public), &Self::reads(&b, public))?,
-        );
-        let mut columns = zipped(public, &Self::reads(&b, public))?;
-        columns.extend(zipped(&left.keys, &Self::reads(&a, &left.keys))?);
-        let mut select = Select::new(columns, Some(source));
-        select.r#where = Some(r#where);
-        self.select(stem, select)?;
-        Ok(_Input::new(
-            stem.to_owned(),
-            public.to_vec(),
-            left.keys.clone(),
-            left.coordinates.clone(),
-            -1,
-        ))
+        let mut orders = vec![order(here(&side), last)];
+        let places = added(&first.coordinates);
+        orders.extend((first.keys.iter().zip(places)).map(|(key, place)| order(here(key), place)));
+        let from = |place: usize| expr("=", vec![here(&side), integer(place as i64)]);
+        let mut columns = zipped(&kept, &Self::reads("s", &kept))?;
+        columns.push((side.clone(), here(&side)));
+        let numbers = Expr::new("number", vec![partition(), Arg::Orders(orders)]);
+        columns.push((number.clone(), numbers));
+        let mut tests = vec![from(0)];
+        for (i, count) in own[2..].iter().enumerate() {
+            let null = expr("null", Vec::new());
+            let (counted, compared) = if intersect {
+                (vec![from(i + 1), integer(1), null], "<=")
+            } else {
+                (vec![from(0), null, integer(1)], ">")
+            };
+            let counted = Arg::Expr(expr("case", counted));
+            let counted = Expr::new("count", vec![counted, partition(), Arg::Orders(Vec::new())]);
+            columns.push((count.clone(), counted));
+            tests.push(expr(compared, vec![here(&number), here(count)]));
+        }
+        self.select(&windows, Select::new(columns, Some(relation(&union, "s"))))?;
+        let shown = zipped(&kept, &Self::reads("s", &kept))?;
+        let mut select = Select::new(shown, Some(relation(&windows, "s")));
+        select.r#where = Some(conjunction(tests));
+        self.select(terminal, select)?;
+        Ok(())
     }
 
     /// py: line 826
@@ -1402,7 +1365,6 @@ impl<'a> _Rules<'a> {
             unit.kind.value().to_uppercase(),
             unit.quantifier.value().to_uppercase(),
         );
-        let mut capacity = "structural_keys";
         let (coordinates, key_names);
         if (operation.as_str(), quantifier.as_str()) == ("UNION", "ALL") {
             let mut found = vec![_int(
@@ -1449,8 +1411,9 @@ impl<'a> _Rules<'a> {
             self.cte(terminal, [public, &key_names[..]].concat(), fold)?;
         } else if quantifier == "DISTINCT" {
             // MySQL reads a NULL as 0 or '' where another operand's column is NOT NULL, and
-            // a second reader of such a quotient sees the rows it removed. A key lookup in the
-            // table of a UNION DISTINCT finds no NULL: one that may hold one is a UNION ALL.
+            // a second reader of such a quotient sees the rows it removed. In the table of a
+            // UNION DISTINCT a key lookup finds no NULL and a semijoin takes rows for one: it is
+            // a UNION ALL.
             let removing = self.family == "mysql" && operation != "UNION";
             let may_be_null = |position: usize| {
                 unit.operands.iter().any(|o| {
@@ -1458,9 +1421,7 @@ impl<'a> _Rules<'a> {
                         .is_none_or(|r| r.nullable != BoolOrStr::Bool(false))
                 })
             };
-            let unique = self.family == "mysql"
-                && operation == "UNION"
-                && (0..public.len()).any(may_be_null);
+            let unique = self.family == "mysql" && operation == "UNION";
             let mut reads = Self::reads("s", public);
             for (position, read) in reads.iter_mut().enumerate() {
                 if removing && may_be_null(position) {
@@ -1509,33 +1470,10 @@ impl<'a> _Rules<'a> {
                 ["INTERSECT", "EXCEPT"].contains(&operation.as_str()) && quantifier == "ALL",
                 "SET_FORM",
             )?;
-            self.recursive = true;
-            capacity = "structural_successor_pairing_native_resource_terminal";
-            let mut accumulated = operands
-                .first()
-                .ok_or_else(|| Raised::new("IndexError", "list index out of range"))?
-                .clone();
-            for (i, operand) in operands[1..].iter().enumerate() {
-                accumulated = self.paired_copies(
-                    &accumulated,
-                    operand,
-                    public,
-                    &operation,
-                    &format!("{terminal}fold{i}"),
-                    // The steps before make every later left side a JOIN.
-                    i == 0 && misread_operand(&self.arena, self.family, &unit.operands[0].producer),
-                )?;
-            }
-            coordinates = accumulated.coordinates.clone();
-            key_names = accumulated.keys.clone();
-            let names = [public, &key_names[..]].concat();
-            self.select(
-                terminal,
-                Select::new(
-                    names.iter().map(|n| (n.clone(), r#ref("s", n))).collect(),
-                    Some(relation(&accumulated.relation, "s")),
-                ),
-            )?;
+            let first = (operands.first())
+                .ok_or_else(|| Raised::new("IndexError", "list index out of range"))?;
+            (key_names, coordinates) = (first.keys.clone(), first.coordinates.clone());
+            self.numbered_copies(&operands, public, &operation, terminal)?;
         }
         Ok((
             format!("set_{}_{}", unit.kind.value(), unit.quantifier.value()),
@@ -1547,7 +1485,7 @@ impl<'a> _Rules<'a> {
                 coordinates,
                 address,
             ),
-            capacity.to_owned(),
+            "structural_keys".to_owned(),
         ))
     }
 
@@ -1604,7 +1542,7 @@ impl<'a> _Rules<'a> {
                 && supplied.coordinates == result.coordinates
                 && supplied.order_names == result.order_names
                 && supplied.order_coordinates == result.order_coordinates
-                && supplied.directions == result.directions
+                && supplied.orders == result.orders
                 && supplied.capacity == capacity;
             _need(facts, "FACT_CORRESPONDENCE")?;
             let expected = &self.actual[first..self.cursor];
@@ -1631,21 +1569,17 @@ impl<'a> _Rules<'a> {
             .collect();
         let tail = [&last.order_names[..], &last.key_names].concat();
         columns.extend(tail.iter().map(|n| (n.clone(), r#ref(&alias, n))));
-        let directions: Vec<String> = (last.directions.iter().cloned())
-            .chain(last.key_names.iter().map(|_| "asc".to_owned()))
+        let places: Vec<KeyOrder> = (last.orders.iter().copied())
+            .chain(added(&last.coordinates))
             .collect();
-        strict(tail.len(), directions.len())?;
+        strict(tail.len(), places.len())?;
         let mut query = Select::new(columns, Some(relation(&last.terminal, &alias)));
         query.orders = tail
             .iter()
-            .zip(&directions)
-            .map(|(n, d)| order(r#ref(&alias, n), d))
+            .zip(places)
+            .map(|(n, place)| order(r#ref(&alias, n), place))
             .collect();
-        _need(same(&*value.statement.query, &query), "FINAL_ERASURE_ORDER")?;
-        _need(
-            value.statement.recursive == self.recursive,
-            "RECURSION_SCOPE",
-        )
+        _need(same(&*value.statement.query, &query), "FINAL_ERASURE_ORDER")
     }
 }
 
@@ -1705,9 +1639,8 @@ fn compiled_frame(
         let offset = if offset.is_none() {
             None
         } else if offset.address().is_some_and(|a| a.kind == "parameter_read") {
-            // The value that this binding proves; the binding's own check compared it.
-            let frame = original.specification.frame.as_ref();
-            (frame.and_then(|f| f.bound_offsets()[index - 1])).map(|n| PyValue::Int(n.into()))
+            // The page writes the parameter (`WindowFrameSpec::parameters`).
+            None
         } else {
             let Record::Scalar(scalar) =
                 at(offset.address())?.get("value").map_err(schema_raised)?
@@ -1718,6 +1651,7 @@ fn compiled_frame(
                 ScalarValue::Bool(b) => PyValue::Bool(*b),
                 ScalarValue::Int(i) => PyValue::Int(pyvalue::PyInt::from(*i)),
                 ScalarValue::Float(f) => PyValue::Float(*f),
+                ScalarValue::Decimal(d) => PyValue::Decimal(DecimalValue::Finite(d.clone())),
                 ScalarValue::Str(t) => PyValue::Str(pyvalue::PyStr::from(t.as_str())),
             })
         };
@@ -1866,13 +1800,11 @@ pub enum Placeholder {
 pub fn _placeholders(statement: &Statement) -> Result<Vec<Placeholder>, Raised> {
     fn expr_of(value: &Arc<Expr>, found: &mut Vec<Placeholder>) -> Result<(), Raised> {
         match (value.kind.as_str(), value.args.first()) {
-            ("original_scalar", Some(Arg::Value(v))) => {
-                found.extend(_parameters(v)?.into_iter().map(Placeholder::Leaf));
+            ("original_scalar" | "original_count", Some(Arg::Value(v))) => {
+                found.extend(_parameters(v).into_iter().map(Placeholder::Leaf));
             }
             ("original_aggregate", Some(Arg::Aggregate(c))) => {
-                if let Some(argument) = &c.argument {
-                    found.extend(_parameters(argument)?.into_iter().map(Placeholder::Leaf));
-                }
+                found.extend(aggregate_parameters(c).into_iter().map(Placeholder::Leaf));
             }
             ("page" | "page_limit" | "guard_control", _) => {
                 found.push(Placeholder::Expr(value.clone()))
@@ -1997,15 +1929,6 @@ fn same_owner(domain: &str, actual: &UseOwnerValue, owner: &UseOwnerValue) -> bo
     }
 }
 
-/// One scalar `_Bytes.scalar` recognizes: an emitted row value or an anchor's plan leaf.
-enum ScalarNode<'v> {
-    Row(&'v RowValue),
-    Anchor(&'v Arc<SQLAnchor>),
-    Unary(&'v Arc<SQLUnary>),
-    Literal(&'v Arc<SQLLiteral>),
-    Parameter(&'v Arc<SQLParameter>),
-}
-
 /// The native statement `_Bytes` reads: a refinement page's, or a guard statement's (the
 /// `_Read` subclass, whose `parameter` override `_Bytes::parameter` dispatches to).
 #[derive(Clone, Copy)]
@@ -2048,22 +1971,20 @@ pub struct _Bytes<'a> {
     pub position: usize,
     pub uses: Vec<(String, UseOwnerValue, i64, PyValue)>,
     pub base: i64,
-    /// `_Read.allocated`: a PostgreSQL guard statement's `(domain, owner)` per placeholder.
-    pub allocated: Vec<(String, UseOwnerValue)>,
+    /// `_Read.allocated`: the index of each `(domain, owner)` of a PostgreSQL guard statement.
+    pub allocated: HashMap<(String, UseOwnerValue), i64>,
     /// MySQL text that binds one value for another or has a needless space, refused once it is
     /// read, so that a text the reader cannot read is refused for that first.
     pub misspaced: bool,
     /// What the statement read so far holds that its MySQL hint tells, and what the hint told.
     needs: MysqlNeeds,
     hinted: Option<MysqlNeeds>,
-    /// The answer for which the place at hand keeps a row, and whether this is a MySQL statement
-    /// that `reads_in_order`, where a test of a Float for zero has a form of its own.
+    /// The answer for which the place at hand keeps a row.
     kept: Kept,
-    in_order: bool,
-    /// The equalities that the page writer coalesces an operand of, on MySQL.
-    pushed: HashMap<Arc<SQLOperation>, usize>,
-    /// The project arena the originals' operators and literals live in (empty when compiled).
-    arena: Arc<Ast>,
+    /// What writes the values of the query (`written`).
+    writer: _Writer<'a>,
+    /// The value of each literal and header parameter of the query (`sent`).
+    values: HashMap<UseOwner, Option<PyValue>>,
 }
 
 impl<'a> _Bytes<'a> {
@@ -2091,20 +2012,23 @@ impl<'a> _Bytes<'a> {
         if let Some(Some(spaces)) = &spaces {
             (spaces.iter().rev()).for_each(|range| text.replace_range(range.clone(), ""));
         }
-        let arena = match fields {
-            ArtifactFields::Project(a) => a.arena.clone(),
-            ArtifactFields::Compiled(_) => Arc::new(Ast::default()),
-        };
-        // A guard statement over fragments of the emitted SQL has their equalities as they are.
+        let base = (fields.parameter_uses().iter())
+            .map(|u| u.server_index)
+            .max()
+            .unwrap_or(0);
         let page = match native {
             Native::Refinement(_) => true,
             Native::Guard(guard) => guard.statement.program.refinement.is_some(),
         };
-        let pushed = if page && fields.family() == "mysql" {
-            page_equalities(&arena, statement_units(artifact))
+        let mut writer = if page {
+            page_writer(artifact, reads_in_order(native.sql()))
         } else {
-            HashMap::new()
+            // The conditions of a guard statement over fragments of the emitted SQL.
+            let mut writer = value_writer(artifact);
+            writer.read_text_sources();
+            writer
         };
+        writer.clock_index = clock.map(|_| base + controls.len() as i64 + 1);
         Ok(Self {
             native,
             artifact,
@@ -2114,20 +2038,14 @@ impl<'a> _Bytes<'a> {
             text,
             position: 0,
             uses: Vec::new(),
-            allocated: Vec::new(),
+            allocated: HashMap::new(),
             misspaced: spaces.is_some_and(|spaces| spaces.is_none()),
             needs: MysqlNeeds::default(),
             hinted: None,
             kept: Kept::Any,
-            in_order: fields.family() == "mysql" && reads_in_order(native.sql()),
-            base: fields
-                .parameter_uses()
-                .iter()
-                .map(|u| u.server_index)
-                .max()
-                .unwrap_or(0),
-            pushed,
-            arena,
+            base,
+            writer,
+            values: occurrence_values(artifact)?,
         })
     }
 
@@ -2152,14 +2070,7 @@ impl<'a> _Bytes<'a> {
 
     /// Whether the hint that `statement_select` took tells what the statement holds.
     pub(crate) fn well_hinted(&self) -> bool {
-        self.hinted.is_none_or(|hinted| {
-            let again = plans_again(self.text.as_bytes());
-            hinted
-                == MysqlNeeds {
-                    again,
-                    ..self.needs
-                }
-        })
+        (self.hinted).is_none_or(|hinted| hinted == self.needs.read_in(self.text.as_bytes()))
     }
 
     /// py: line 1155
@@ -2235,310 +2146,56 @@ impl<'a> _Bytes<'a> {
         Ok(())
     }
 
-    /// `value.original.expression.operator`: a compiled expression's may be None; a project
-    /// AST node without one is Python's AttributeError.
-    fn operator(&self, value: &SQLOperation) -> Result<Option<String>, Raised> {
-        use pietto_emit::_project::project_sql_emission_rows::RowOriginal;
-        use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression as E;
-        if let Some(operator) = value.original.operator(&self.arena) {
-            return Ok(Some(operator.to_owned()));
-        }
-        let class = match &value.original {
-            RowOriginal::Project(E::ProjectSQLBetween(_)) => "BetweenExpr",
-            RowOriginal::Project(E::ProjectSQLScalarCall(_)) => "CallExpr",
-            RowOriginal::Project(E::ProjectSQLMembership(_)) => "MembershipExpr",
-            RowOriginal::Project(E::ProjectSQLIsNull(_)) => "IsNullExpr",
-            // shortcut: another project node's class name is not mapped; add it when one shows.
-            RowOriginal::Project(_) => "object",
-            RowOriginal::Compiled(_) | RowOriginal::Identity(_) => return Ok(None),
+    /// What the placeholder of `use` sends.
+    pub(crate) fn sent(&self, r#use: &NativeUse) -> Result<PyValue, Raised> {
+        let Some(Some(value)) = self.values.get(&use_owner(r#use)) else {
+            return Err(Raised::value_error("unpacking: not exactly one owner"));
         };
-        Err(Raised::new(
-            "AttributeError",
-            &format!("'{class}' object has no attribute 'operator'"),
-        ))
+        native_value(use_tag(r#use), value, self.family)
     }
 
-    /// py: line 1211
-    /// `self.scalar(value, alias)` of an emitted row value (`_Read.match`'s JOIN predicate).
-    pub(crate) fn row_scalar(&mut self, value: &RowValue, alias: &str) -> Result<(), Raised> {
-        self.scalar(ScalarNode::Row(value), alias)
-    }
-
-    fn scalar(&mut self, value: ScalarNode<'_>, alias: &str) -> Result<(), Raised> {
-        let kept = self.kept;
-        self.kept = match &value {
-            ScalarNode::Row(RowValue::SQLOperation(operation)) if operation.kind == "logical" => {
-                kept
-            }
-            _ => Kept::Any,
-        };
-        self.kept_scalar(value, alias, kept)?;
-        self.kept = kept;
-        Ok(())
-    }
-
-    fn kept_scalar(
+    /// What `write` has the emitter's writer write for values with `leaves`: a value of a page is
+    /// read as that writer writes it there. `same_forms` compares the values of a page with those of
+    /// the emitted SQL, which the emitter's own reader has read, so that a form that the emitter
+    /// learns is one that a page can hold.
+    pub(crate) fn written(
         &mut self,
-        value: ScalarNode<'_>,
-        alias: &str,
-        kept: Kept,
+        leaves: Vec<ParameterLeaf>,
+        write: impl FnOnce(&mut _Writer<'a>) -> Result<(), Raised>,
     ) -> Result<(), Raised> {
-        use pietto_plan::_project::project_sql_emission_parameters::{
-            anchor_suffix, literal_token, sign_open, tag_of, value_nodes,
-        };
-        use pietto_plan::py::{SQLAnchorOrSQLUnary as AU, SQLLiteralOrSQLParameter as LP};
-        match value {
-            ScalarNode::Row(RowValue::SQLStageReference(reference)) => {
-                let scope = reference.scope.as_ref().map(|s| s.name.clone());
-                self.identifier(scope.as_deref().unwrap_or(alias))?;
-                self.take(".")?;
-                self.identifier(&reference.column.name)?;
-            }
-            ScalarNode::Row(row) if _now(row) => {
-                _need(
-                    self.clock.is_some() && self.family == "postgres",
-                    "STATEMENT_CLOCK",
-                )?;
+        let writer = &mut self.writer;
+        writer.expression_ranges.clear();
+        (writer.offset, writer.kept) = (0, self.kept);
+        let written = write(writer);
+        let sql = std::mem::take(&mut writer.chunks);
+        let events = std::mem::take(&mut writer.events);
+        written?;
+        let leaves = Leaves::new(leaves);
+        for event in &events {
+            let Some(leaf) = leaves.of(event) else {
+                let range = usize::try_from(event.start)
+                    .ok()
+                    .zip(usize::try_from(event.end).ok());
+                let text = (range.and_then(|(start, end)| sql.get(start..end)))
+                    .and_then(|text| std::str::from_utf8(text).ok());
+                self.take(text.ok_or_else(|| Raised::value_error("REFINEMENT_NATIVE_SQL"))?)?;
+                continue;
+            };
+            let Some(r#use) = leaf.r#use() else {
+                let Some(clock) = self.clock else {
+                    return _need(false, "STATEMENT_CLOCK");
+                };
                 self.take("CAST(")?;
                 let index = self.base + self.controls.len() as i64 + 1;
-                let clock = self.clock.expect("checked").clone();
-                self.parameter("clock", UseOwnerValue::Index(0), index, clock, None)?;
-                self.take(&anchor_suffix("pg_timestamp", None)?)?;
-            }
-            ScalarNode::Row(RowValue::SQLOperation(operation)) => {
-                let test = if self.in_order && operation.kind == "comparison" {
-                    _zero_test(&self.arena, kept, operation)
-                } else {
-                    ZeroTest::Plain
-                };
-                match rows::decimal_conversion(&self.arena, self.family, operation) {
-                    None => self.operation(operation, test, alias)?,
-                    Some(computed) => {
-                        let [open, close] = if self.family == "mysql" && computed.checked {
-                            rows::decimal_guard(computed.digits)
-                        } else {
-                            let close = rows::decimal_cast(self.family, computed.digits);
-                            ["CAST(".to_owned(), close]
-                        };
-                        self.take(&open)?;
-                        self.operation(operation, test, alias)?;
-                        self.take(&close)?;
-                    }
-                }
-            }
-            ScalarNode::Row(RowValue::SQLUnary(unary)) | ScalarNode::Unary(unary) => {
-                let operator = unary
-                    .original
-                    .operator(&self.arena)
-                    .ok_or_else(|| Raised::new("AttributeError", "the original has no operator"))?
-                    .to_owned();
-                let nodes = value_nodes(&Constant::SQLUnary(unary.clone()));
-                let tag = (nodes.last())
-                    .and_then(|leaf| tag_of(&self.arena, leaf.original()))
-                    .unwrap_or_default();
-                let literal = matches!(unary.operand, AU::SQLAnchor(_));
-                self.take(sign_open(self.family, tag, &operator, literal))?;
-                match &unary.operand {
-                    AU::SQLAnchor(anchor) => self.scalar(ScalarNode::Anchor(anchor), alias)?,
-                    AU::SQLUnary(inner) => self.scalar(ScalarNode::Unary(inner), alias)?,
-                }
-                self.take(")")?;
-            }
-            ScalarNode::Row(RowValue::SQLAnchor(anchor)) | ScalarNode::Anchor(anchor) => {
-                self.take("CAST(")?;
-                match &anchor.operand {
-                    LP::SQLLiteral(literal) => self.scalar(ScalarNode::Literal(literal), alias)?,
-                    LP::SQLParameter(parameter) => {
-                        self.scalar(ScalarNode::Parameter(parameter), alias)?
-                    }
-                }
-                self.take(&anchor_suffix(&anchor.physical_type, None)?)?;
-            }
-            ScalarNode::Row(RowValue::SQLParameterRead(read)) => {
-                let parameter = read.r#use.parameter.clone().ok_or_else(|| {
-                    Raised::new("AttributeError", "'NoneType' object has no attribute 'tag'")
-                })?;
-                let value = native_value(
-                    parameter.tag(),
-                    &occurrence_value(self.artifact, &read.r#use)?,
-                    self.family,
-                )?;
-                self.take(if read.physical_type == "my_uuid_bytes" {
-                    "UUID_TO_BIN("
-                } else {
-                    "CAST("
-                })?;
-                self.parameter(
-                    "original",
-                    UseOwnerValue::Original(UseOwner::Parameter(parameter)),
-                    read.r#use.server_index,
-                    value,
-                    Some(&read.r#use),
-                )?;
-                let storage = &read.realization.storage;
-                let decimal = storage
-                    .get("precision")
-                    .and_then(int_of)
-                    .zip(storage.get("scale").and_then(int_of));
-                self.take(&anchor_suffix(&read.physical_type, decimal)?)?;
-            }
-            ScalarNode::Parameter(parameter) => {
-                let slot = parameter.r#use.slot.clone().ok_or_else(|| {
-                    Raised::new(
-                        "AttributeError",
-                        "'NoneType' object has no attribute 'site'",
-                    )
-                })?;
-                let (mut value, tag) = match &slot {
-                    Slot::Project(s) => (
-                        PyValue::from(&self.arena.get(s.site.position.literal).value),
-                        s.tag.value(),
-                    ),
-                    Slot::Compiled(s) => (s.site.position.literal.value.clone(), s.tag.value()),
-                };
-                if self.family == "mysql"
-                    && tag == "Bool"
-                    && let PyValue::Bool(b) = value
-                {
-                    value = PyValue::Int(pyvalue::PyInt::from(i64::from(b)));
-                }
-                self.parameter(
-                    "original",
-                    UseOwnerValue::Original(UseOwner::Slot(slot)),
-                    parameter.r#use.server_index,
-                    value,
-                    Some(&parameter.r#use),
-                )?;
-            }
-            ScalarNode::Literal(literal) => {
-                let token = literal_token(
-                    &self.arena,
-                    &ValueNode::SQLLiteral(literal.clone()),
-                    self.family,
-                );
-                self.take(&token)?;
-            }
-            ScalarNode::Row(_) => return _need(false, "SCALAR"),
+                self.parameter("clock", UseOwnerValue::Index(0), index, clock.clone(), None)?;
+                continue;
+            };
+            let value = self.sent(r#use)?;
+            let owner = UseOwnerValue::Original(use_owner(r#use));
+            let index = r#use.server_index;
+            self.parameter("original", owner, index, value, Some(r#use))?;
         }
         Ok(())
-    }
-
-    /// An equality of the sides 0 and 1, which `read` reads, as `test` says.
-    fn float_equality(
-        &mut self,
-        test: ZeroTest,
-        operator: &str,
-        mut read: impl FnMut(&mut Self, usize) -> Result<(), Raised>,
-    ) -> Result<(), Raised> {
-        let (equal, low, joined, high, listed) = match operator {
-            "!=" => (" <> ", " < ", " OR ", " > ", " NOT IN ("),
-            _ => (" = ", " >= ", " AND ", " <= ", " IN ("),
-        };
-        let mut pair = |sides: [usize; 2], operator: &str, close: &str| {
-            read(self, sides[0])?;
-            self.take(operator)?;
-            read(self, sides[1])?;
-            self.take(close)
-        };
-        match test {
-            ZeroTest::Listed { reversed } => {
-                let sides = if reversed { [1, 0] } else { [0, 1] };
-                return pair(sides, listed, ", NULL)");
-            }
-            ZeroTest::Bounds => {
-                pair([0, 1], low, joined)?;
-                return pair([0, 1], high, "");
-            }
-            ZeroTest::Join => {
-                pair([0, 1], low, joined)?;
-                pair([0, 1], high, joined)?;
-            }
-            ZeroTest::Plain => return pair([0, 1], equal, ""),
-            ZeroTest::Zeros => {}
-        }
-        pair([0, 1], &format!(" + 0e0{equal}"), " + 0e0")
-    }
-
-    /// An operation without the conversion of its own Decimal type, with an equality as `test` says.
-    fn operation(
-        &mut self,
-        operation: &SQLOperation,
-        test: ZeroTest,
-        alias: &str,
-    ) -> Result<(), Raised> {
-        use pietto_plan::_project::project_sql_emission_parameters::sign_open;
-        if operation.kind == "sign" {
-            let operator = self.operator(operation)?.ok_or_else(|| {
-                Raised::new(
-                    "TypeError",
-                    "startswith first arg must be str or a tuple of str, not NoneType",
-                )
-            })?;
-            let tag = &operation.realization.tag;
-            self.take(sign_open(self.family, tag, &operator, false))?;
-            self.scalar(ScalarNode::Row(&operation.operands[0]), alias)?;
-            return self.take(")");
-        }
-        self.take("(")?;
-        if operation.kind == "null_test" {
-            self.scalar(ScalarNode::Row(&operation.operands[0]), alias)?;
-            let negated = operation.original.negated(&self.arena);
-            return self.take(if negated {
-                " IS NOT NULL)"
-            } else {
-                " IS NULL)"
-            });
-        }
-        if test != ZeroTest::Plain {
-            let operator = self.operator(operation)?.unwrap_or_default();
-            self.float_equality(test, &operator, |bytes, side| {
-                bytes.scalar(ScalarNode::Row(&operation.operands[side]), alias)
-            })?;
-            return self.take(")");
-        }
-        let casts = rows::equality_operands(&self.arena, self.family, operation);
-        self.operand(operation, 0, casts.first().copied().flatten(), alias)?;
-        let Some(operator) = self.operator(operation)? else {
-            return Err(Raised::value_error("REFINEMENT_SCALAR_OPERATOR"));
-        };
-        let operator = match operator.as_str() {
-            "==" => "=".to_owned(),
-            "!=" => "<>".to_owned(),
-            _ if operation.kind == "logical" => operator.to_uppercase(),
-            _ => operator,
-        };
-        self.take(&format!(" {operator} "))?;
-        self.operand(operation, 1, casts.get(1).copied().flatten(), alias)?;
-        self.take(")")
-    }
-
-    /// One side of an operation, under the CAST that a MySQL equality of two exact numbers needs,
-    /// or coalesced where MySQL would misread the equality.
-    fn operand(
-        &mut self,
-        operation: &SQLOperation,
-        position: usize,
-        cast: Option<DecimalType>,
-        alias: &str,
-    ) -> Result<(), Raised> {
-        let operand = (operation.operands.get(position))
-            .ok_or_else(|| Raised::new("IndexError", "tuple index out of range"))?;
-        if let Some(digits) = cast {
-            self.take("CAST(")?;
-            self.operand(operation, position, None, alias)?;
-            return self.take(&rows::decimal_cast(self.family, digits));
-        }
-        // The arithmetic of a target is exact, so an inner result that fits needs no conversion.
-        if rows::nested_decimal(operation, operand)
-            && let RowValue::SQLOperation(nested) = operand
-            && !rows::decimal_computed(&self.arena, self.family, nested).is_some_and(|c| c.checked)
-        {
-            return self.operation(nested, ZeroTest::Plain, alias);
-        }
-        let pushed = self.pushed.get(operation) == Some(&position);
-        self.take(if pushed { "COALESCE(" } else { "" })?;
-        self.scalar(ScalarNode::Row(operand), alias)?;
-        self.take(if pushed { ")" } else { "" })
     }
 
     fn list_exprs(&mut self, items: &[Arc<Expr>], separator: &str) -> Result<(), Raised> {
@@ -2671,6 +2328,14 @@ impl<'a> _Bytes<'a> {
                     " AS SIGNED)"
                 })?;
             }
+            "collate_binary" => {
+                self.expression(Self::arg(args, 0)?.as_ref())?;
+                self.take(if self.family == "postgres" {
+                    " COLLATE \"C\""
+                } else {
+                    " COLLATE utf8mb4_0900_bin"
+                })?;
+            }
             "cast_text" => {
                 self.take("CAST(")?;
                 self.expression(Self::arg(args, 0)?.as_ref())?;
@@ -2707,7 +2372,13 @@ impl<'a> _Bytes<'a> {
                 else {
                     return Err(shape());
                 };
-                self.scalar(ScalarNode::Row(original), alias)?;
+                self.written(_parameters(original), |w| w.scalar(original, alias))?;
+            }
+            "original_count" => {
+                let Some(Arg::Value(original)) = args.first() else {
+                    return Err(shape());
+                };
+                self.written(_parameters(original), |w| written_count(w, original))?;
             }
             "original_aggregate" => {
                 let [
@@ -2718,41 +2389,9 @@ impl<'a> _Bytes<'a> {
                 else {
                     return Err(shape());
                 };
-                let arena = self.arena.clone();
-                if let Some(argument) = original.argument.as_ref().filter(|argument| {
-                    self.family == "postgres"
-                        && matches!(original.function.as_str(), "sum" | "avg")
-                        && realization_of(&arena, argument, "postgres").tag == "Float"
-                }) {
-                    // A Float total: one sign of zero, and SUM / COUNT for AVG.
-                    let mean = original.function == "avg";
-                    self.take(if mean { "(SUM(" } else { "SUM(" })?;
-                    self.scalar(ScalarNode::Row(argument), alias)?;
-                    self.take(") + 0.0")?;
-                    if mean {
-                        self.take(") / COUNT(")?;
-                        self.scalar(ScalarNode::Row(argument), alias)?;
-                        self.take(")")?;
-                    }
-                    return Ok(());
-                }
-                self.take(&format!("{}(", original.spelling))?;
-                match &original.argument {
-                    None => self.take("*")?,
-                    Some(argument) => {
-                        if original.distinct {
-                            self.take("DISTINCT ")?;
-                        }
-                        if *coalesced {
-                            self.take("COALESCE(")?;
-                        }
-                        self.scalar(ScalarNode::Row(argument), alias)?;
-                        if *coalesced {
-                            self.take(")")?;
-                        }
-                    }
-                }
-                self.take(")")?;
+                self.written(aggregate_parameters(original), |w| {
+                    _aggregate_value(w, original, alias, None, *coalesced)
+                })?;
             }
             "window" => {
                 let (
@@ -2779,14 +2418,20 @@ impl<'a> _Bytes<'a> {
                     if i > 0 {
                         self.take(", ")?;
                     }
-                    match (&item.read, &item.literal) {
-                        (Some(read), _) => {
+                    match (&item.read, &item.literal, &item.parameter) {
+                        (Some(read), ..) => {
                             self.identifier(alias)?;
                             self.take(".")?;
                             self.identifier(&read.name)?;
                         }
-                        (None, Some(literal)) => self.take(literal)?,
-                        (None, None) => {
+                        (None, Some(literal), _) => self.take(literal)?,
+                        (None, None, Some(parameter)) => {
+                            let reference = Subject::from(&original.window.r#ref());
+                            self.written(vec![ParameterLeaf::Read(parameter.clone())], |w| {
+                                w.window_parameter(parameter, &item.role, &reference)
+                            })?;
+                        }
+                        (None, None, None) => {
                             return Err(Raised::new(
                                 "TypeError",
                                 "startswith first arg must be str or a tuple of str, not NoneType",
@@ -2794,30 +2439,56 @@ impl<'a> _Bytes<'a> {
                         }
                     }
                 }
-                self.take(") OVER (")?;
-                if !partitions.is_empty() {
-                    self.take("PARTITION BY ")?;
-                    self.list_exprs(partitions, ", ")?;
-                }
-                if !orders.is_empty() {
-                    if !partitions.is_empty() {
-                        self.take(" ")?;
-                    }
-                    self.take("ORDER BY ")?;
-                    self.list_orders(orders)?;
-                }
-                if *full {
-                    self.take(" ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING")?;
-                }
                 self.take(")")?;
+                self.over(partitions, orders, *full)?;
                 if let Some(cast) = &original.result_cast {
                     self.take(&format!(" AS {cast})"))?;
                 }
+            }
+            "number" | "count" => {
+                let [counted @ .., Arg::Exprs(partitions), Arg::Orders(orders)] = args else {
+                    return Err(shape());
+                };
+                self.take(if kind == "count" {
+                    "COUNT("
+                } else {
+                    "ROW_NUMBER("
+                })?;
+                _need(counted.len() == usize::from(kind == "count"), "EXPRESSION")?;
+                if let Some(Arg::Expr(counted)) = counted.first() {
+                    self.expression(Some(counted))?;
+                }
+                self.take(")")?;
+                self.over(partitions, orders, false)?;
             }
             "page" | "page_limit" => self.page(kind, args)?,
             _ => return _need(false, "EXPRESSION_KIND"),
         }
         Ok(())
+    }
+
+    fn over(
+        &mut self,
+        partitions: &[Arc<Expr>],
+        orders: &[Arc<Order>],
+        full: bool,
+    ) -> Result<(), Raised> {
+        self.take(" OVER (")?;
+        if !partitions.is_empty() {
+            self.take("PARTITION BY ")?;
+            self.list_exprs(partitions, ", ")?;
+        }
+        if !orders.is_empty() {
+            if !partitions.is_empty() {
+                self.take(" ")?;
+            }
+            self.take("ORDER BY ")?;
+            self.list_orders(orders)?;
+        }
+        if full {
+            self.take(" ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING")?;
+        }
+        self.take(")")
     }
 
     fn page(&mut self, kind: &str, args: &[Arg]) -> Result<(), Raised> {
@@ -2884,13 +2555,13 @@ impl<'a> _Bytes<'a> {
 
     /// py: line 1427
     pub fn order(&mut self, value: &Order) -> Result<(), Raised> {
-        _need(["asc", "desc"].contains(&value.direction.as_str()), "ORDER")?;
+        let (test, sorted) = key_sql(value.order, self.family);
         self.expression(Some(&value.value))?;
-        self.take(if value.direction == "asc" {
-            " ASC"
-        } else {
-            " DESC"
-        })
+        if let Some(test) = test {
+            self.take(test)?;
+            self.expression(Some(&value.value))?;
+        }
+        self.take(sorted)
     }
 
     /// py: line 1432
@@ -2979,6 +2650,8 @@ impl<'a> _Bytes<'a> {
             self.take(" OFFSET ")?;
             let offset = match &value.offset {
                 IntOrExpr::Int(n) => integer(*n),
+                // The one of a frame that a header parameter gives.
+                IntOrExpr::Expr(e) if e.kind == "original_count" => e.clone(),
                 // `integer(<an Expr>)` is no integer.
                 IntOrExpr::Expr(e) => Expr::new("integer", vec![Arg::Expr(e.clone())]),
             };
@@ -2995,11 +2668,7 @@ impl<'a> _Bytes<'a> {
         };
         let statement = native.statement.clone();
         if !statement.ctes.is_empty() {
-            self.take(if statement.recursive {
-                "WITH RECURSIVE "
-            } else {
-                "WITH "
-            })?;
+            self.take("WITH ")?;
             for (i, cte) in statement.ctes.iter().enumerate() {
                 if i > 0 {
                     self.take(", ")?;
@@ -3007,7 +2676,7 @@ impl<'a> _Bytes<'a> {
                 self.identifier(&cte.name)?;
                 self.take(" (")?;
                 self.list_identifiers(&cte.columns, ", ")?;
-                self.take(") AS (")?;
+                self.take(&body_open(self.artifact.fields().rendered(), &cte.name))?;
                 self.query(&cte.query)?;
                 self.take(")")?;
             }
@@ -3023,25 +2692,20 @@ impl<'a> _Bytes<'a> {
         let expected: Vec<PyValue> = if self.family == "mysql" {
             self.uses.iter().map(|u| u.3.clone()).collect()
         } else {
-            let mut seen: Vec<(i64, &str, &UseOwnerValue, &PyValue)> = Vec::new();
+            let mut seen = BTreeMap::new();
             for (domain, owner, index, value) in &self.uses {
-                match seen.iter().find(|s| s.0 == *index) {
-                    Some((_, old_domain, old_owner, old_value)) => _need(
-                        // `UseOwnerValue` equality: `is` for an original, `==` otherwise.
-                        domain == old_domain
-                            && owner == *old_owner
-                            && same_argument(value, old_value),
-                        "PARAMETER_REUSE",
-                    )?,
-                    None => seen.push((*index, domain, owner, value)),
-                }
+                let first = *seen.entry(*index).or_insert((domain, owner, value));
+                _need(
+                    // `UseOwnerValue` equality: `is` for an original, `==` otherwise.
+                    (domain, owner) == (first.0, first.1) && same_argument(value, first.2),
+                    "PARAMETER_REUSE",
+                )?;
             }
-            seen.sort_by_key(|s| s.0);
             _need(
-                seen.iter().enumerate().all(|(i, s)| s.0 == i as i64 + 1),
+                seen.keys().copied().eq(1..=seen.len() as i64),
                 "PARAMETER_GAP",
             )?;
-            seen.iter().map(|s| s.3.clone()).collect()
+            seen.into_values().map(|s| s.2.clone()).collect()
         };
         _need(
             native.arguments.len() == expected.len()
@@ -3121,16 +2785,8 @@ pub fn _page_statement(value: &RefinedQuery, continuation: bool) -> Result<State
             .collect();
         let orders = &value.statement.query.orders;
         let values: Vec<Arc<Expr>> = orders.iter().map(|o| o.value.clone()).collect();
-        let directions: Vec<&str> = orders.iter().map(|o| o.direction.as_str()).collect();
-        predicate = Some(
-            before(
-                &arguments,
-                &values,
-                &directions,
-                value.original.fields().family(),
-            )
-            .map_err(order_error)?,
-        );
+        let places: Vec<KeyOrder> = orders.iter().map(|o| o.order).collect();
+        predicate = Some(before(&arguments, &values, &places).map_err(order_error)?);
     }
     let count = if continuation {
         coordinates.len() as i64
@@ -3152,7 +2808,6 @@ pub fn _page_statement(value: &RefinedQuery, continuation: bool) -> Result<State
     let statement = Statement {
         ctes: value.statement.ctes.clone(),
         query: Arc::new(query),
-        recursive: value.statement.recursive,
     };
     let fields = value.original.fields();
     Ok(match fields.family() {

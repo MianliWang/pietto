@@ -13,29 +13,33 @@
     clippy::enum_variant_names
 )] // Python names kept (RS-6)
 
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, LazyLock};
 
 use pietto_ast::ast_nodes::Ast;
 use pietto_emit::_project::project_sql_emission_aggregation::AggregateValueColumn;
 use pietto_emit::_project::project_sql_emission_rendering::{
-    _Writer, _aggregate_value, Kept, MysqlNeeds, SQLSizeLimit, Subject, mysql_hint, plans_again,
-    reads_in_order, spaced,
+    _Writer, _aggregate_value, Kept, MysqlNeeds, RenderedSQL, RenderingEvent, SQLSizeLimit,
+    Subject, mysql_hint, reads_in_order, spaced,
 };
-use pietto_emit::_project::project_sql_emission_rows::{RowValue, SQLOperation, SQLParameterRead};
+use pietto_emit::_project::project_sql_emission_results::ResultLimit;
+use pietto_emit::_project::project_sql_emission_rows::{
+    RowValue, SQLOperation, SQLParameterRead, binary_collate, constant_of, value_nodes as row_nodes,
+};
 use pietto_emit::_project::project_sql_emission_windows::{SPELLING, WindowColumn};
 use pietto_plan::_project::project_sql_emission_parameters::{
     DecimalValue, NativeUse, PyValue, SQLParameter, ValueNode, value_nodes,
 };
 use pietto_plan::_project::project_sql_plan::Raised;
-use pietto_plan::py::SQLNullOrSQLAnchorOrSQLUnary;
+use pietto_sql::sql::null_order::NullPlace;
 
 use crate::_project::project_execution_binding_verification::{
     UseOwner, artifact_arguments, use_owner,
 };
 use crate::_project::project_guard_program::{GuardControl, GuardStatement};
 use crate::_project::project_refinement::statement_units;
-use crate::_project::project_refinement_forms::Written;
-use crate::_project::project_refinement_order::Coordinate;
+use crate::_project::project_refinement_forms::Text;
+use crate::_project::project_refinement_order::{Coordinate, KeyOrder};
 use crate::py::{
     ArtifactFields, EmissionArtifactOrCompiledEmissionArtifact as Artifact, IntOrExpr,
     SelectOrSetQuery, ValueError,
@@ -132,16 +136,7 @@ impl Expr {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Order {
     pub value: Arc<Expr>,
-    pub direction: String,
-}
-impl Order {
-    /// `Order(value)`: ascending.
-    pub fn new(value: Arc<Expr>) -> Self {
-        Self {
-            value,
-            direction: "asc".to_owned(),
-        }
-    }
+    pub order: KeyOrder,
 }
 
 /// py: `_project/project_refinement_rendering.py:31`
@@ -227,12 +222,11 @@ pub struct CTE {
 pub struct Statement {
     pub ctes: Vec<Arc<CTE>>,
     pub query: Arc<Select>,
-    pub recursive: bool,
 }
 
 /// `ParameterUse.owner`: an original use's slot or header parameter, the clock's `0`, a page
 /// value's index or a guard control. Equality is the collision check's `is` or `==`.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub enum UseOwnerValue {
     Original(UseOwner),
     Index(i64),
@@ -553,6 +547,24 @@ pub enum ParameterLeaf {
     Now(Arc<SQLOperation>),
 }
 impl ParameterLeaf {
+    /// The subject of the event that the emitter's writer writes for the leaf.
+    fn subject(&self) -> Subject {
+        match self {
+            Self::Read(read) => Subject::from(read.original.r#ref()),
+            Self::Parameter(parameter) => Subject::from(&parameter.site),
+            Self::Now(now) => Subject::from(now.original.original_ref()),
+        }
+    }
+
+    /// Whether `event`, one of that subject, is the leaf's: its placeholder, or the opening of a
+    /// `now()` read with its own.
+    fn wrote(&self, event: &RenderingEvent) -> bool {
+        match self {
+            Self::Now(_) => event.role == "scalar_call_open",
+            _ => event.kind == "parameter",
+        }
+    }
+
     /// `leaf.use` (a `now()` read has none).
     pub fn r#use(&self) -> Option<&Arc<NativeUse>> {
         match self {
@@ -564,37 +576,78 @@ impl ParameterLeaf {
 }
 
 /// py: `_project/project_refinement_rendering.py:178`
-/// The parameter and `now()` leaves of one original value, in text order.
-pub fn _parameters(value: &RowValue) -> Result<Vec<ParameterLeaf>, Raised> {
-    match value {
-        RowValue::SQLParameterRead(read) => return Ok(vec![ParameterLeaf::Read(read.clone())]),
-        RowValue::SQLOperation(operation) if _now(value) => {
-            return Ok(vec![ParameterLeaf::Now(operation.clone())]);
+/// The parameter and `now()` leaves of one original value.
+pub fn _parameters(value: &RowValue) -> Vec<ParameterLeaf> {
+    let leaves = |node: RowValue| match &node {
+        RowValue::SQLParameterRead(read) => vec![ParameterLeaf::Read(read.clone())],
+        RowValue::SQLOperation(operation) if _now(&node) => {
+            vec![ParameterLeaf::Now(operation.clone())]
         }
-        RowValue::SQLOperation(operation) => {
-            let mut leaves = Vec::new();
-            for child in &operation.operands {
-                leaves.extend(_parameters(child)?);
-            }
-            return Ok(leaves);
-        }
-        RowValue::SQLStageReference(_) => return Ok(Vec::new()),
-        _ => {}
-    }
-    let value = match value {
-        RowValue::SQLNull(v) => SQLNullOrSQLAnchorOrSQLUnary::SQLNull(v.clone()),
-        RowValue::SQLAnchor(v) => SQLNullOrSQLAnchorOrSQLUnary::SQLAnchor(v.clone()),
-        RowValue::SQLUnary(v) => SQLNullOrSQLAnchorOrSQLUnary::SQLUnary(v.clone()),
-        // `value_nodes` of any other structure.
-        _ => return Err(Raised::value_error("unknown literal SQL structure")),
+        _ => (constant_of(&node).iter().flat_map(value_nodes))
+            .filter_map(|leaf| match leaf {
+                ValueNode::SQLParameter(parameter) => Some(ParameterLeaf::Parameter(parameter)),
+                _ => None,
+            })
+            .collect(),
     };
-    Ok(value_nodes(&value)
-        .into_iter()
-        .filter_map(|node| match node {
-            ValueNode::SQLParameter(parameter) => Some(ParameterLeaf::Parameter(parameter)),
-            _ => None,
-        })
-        .collect())
+    row_nodes(value).into_iter().flat_map(leaves).collect()
+}
+
+/// The parameter and `now()` leaves of an original aggregate.
+pub(crate) fn aggregate_parameters(column: &AggregateValueColumn) -> Vec<ParameterLeaf> {
+    let repeats =
+        (column.repeats.iter()).flat_map(|(argument, test)| [Some(argument), test.as_ref()]);
+    (column.argument.iter())
+        .chain(&column.delimiter)
+        .chain(&column.extra_arguments)
+        .chain(repeats.flatten())
+        .chain(column.order_by.iter().map(|order| &order.value))
+        .flat_map(_parameters)
+        .collect()
+}
+
+/// The leaves of a value, each under the subject of the event that the writer writes for it.
+pub(crate) struct Leaves(HashMap<Subject, ParameterLeaf>);
+
+#[allow(clippy::mutable_key_type)] // plan references hash by identity, not by interior state
+impl Leaves {
+    pub(crate) fn new(leaves: Vec<ParameterLeaf>) -> Self {
+        let mut found = HashMap::new();
+        for leaf in leaves {
+            found.entry(leaf.subject()).or_insert(leaf);
+        }
+        Self(found)
+    }
+
+    /// The leaf that the writer wrote with `event`.
+    pub(crate) fn of(&self, event: &RenderingEvent) -> Option<&ParameterLeaf> {
+        (self.0.get(&event.subject)).filter(|leaf| leaf.wrote(event))
+    }
+}
+
+/// The LIMIT of a relation, which a header parameter can give.
+pub(crate) fn limit_count(limit: &ResultLimit) -> Result<IntOrExpr, Raised> {
+    let count = limit
+        .count()
+        .ok_or_else(|| Raised::value_error("REFINEMENT_LIMIT"))?;
+    Ok(match limit.parameter() {
+        Some(read) => IntOrExpr::Expr(parameter_count(read)),
+        None => IntOrExpr::Int(count),
+    })
+}
+
+/// A header parameter that gives a LIMIT or the offset of a frame.
+pub(crate) fn parameter_count(read: &Arc<SQLParameterRead>) -> Arc<Expr> {
+    let read = Arg::Value(RowValue::SQLParameterRead(read.clone()));
+    Expr::new("original_count", vec![read])
+}
+
+/// A header parameter as the emitter writes it for a count.
+pub(crate) fn written_count(w: &mut _Writer<'_>, value: &RowValue) -> Result<(), Raised> {
+    match value {
+        RowValue::SQLParameterRead(read) => w.count(read),
+        _ => Err(shape("original_count")),
+    }
 }
 
 /// The end of the cast that reads a `rows::char_column` as text.
@@ -668,8 +721,10 @@ impl Renderer<'_, '_> {
         self.uses.len() as i64 + 1
     }
 
-    fn original_uses(&mut self, value: &RowValue) -> Result<(), Raised> {
-        for leaf in _parameters(value)? {
+    /// The uses of `leaves` that the writer wrote from its event `from` on.
+    fn original_uses(&mut self, from: usize, leaves: Vec<ParameterLeaf>) -> Result<(), Raised> {
+        let leaves = Leaves::new(leaves);
+        for leaf in (self.w.events[from..].iter()).filter_map(|event| leaves.of(event)) {
             let Some(r#use) = leaf.r#use() else {
                 let Some(clock) = self.clock else {
                     return Err(refused("REFINEMENT_STATEMENT_CLOCK"));
@@ -725,12 +780,14 @@ impl Renderer<'_, '_> {
     }
 
     fn order(&mut self, item: &Order) -> Result<(), Raised> {
+        let NullPlace { test, place } = item.order.place(self.family == "mysql");
         self.expression(Some(&item.value))?;
-        match item.direction.as_str() {
-            "asc" => self.emit(" ASC"),
-            "desc" => self.emit(" DESC"),
-            _ => Err(refused("REFINEMENT_ORDER_DIRECTION")),
+        if let Some(test) = test {
+            self.emit(&format!("{test}, "))?;
+            self.expression(Some(&item.value))?;
         }
+        let direction = if item.order.descending { "DESC" } else { "ASC" };
+        self.emit(&format!(" {direction}{place}"))
     }
 
     fn arg_expr(a: &[Arg], i: usize, kind: &str) -> Result<Option<Arc<Expr>>, Raised> {
@@ -829,6 +886,10 @@ impl Renderer<'_, '_> {
                     " AS SIGNED)"
                 })?;
             }
+            "collate_binary" => {
+                self.expression(sub(0)?.as_ref())?;
+                self.emit(binary_collate(self.family))?;
+            }
             "cast_text" => {
                 self.emit("CAST(")?;
                 self.expression(sub(0)?.as_ref())?;
@@ -856,8 +917,17 @@ impl Renderer<'_, '_> {
                 else {
                     return Err(shape(k));
                 };
+                let from = self.w.events.len();
                 self.w.scalar(original, alias)?;
-                self.original_uses(original)?;
+                self.original_uses(from, _parameters(original))?;
+            }
+            "original_count" => {
+                let Some(Arg::Value(original)) = a.first() else {
+                    return Err(shape(k));
+                };
+                let from = self.w.events.len();
+                written_count(&mut self.w, original)?;
+                self.original_uses(from, _parameters(original))?;
             }
             "original_aggregate" => {
                 let [
@@ -868,12 +938,26 @@ impl Renderer<'_, '_> {
                 else {
                     return Err(shape(k));
                 };
-                _aggregate_value(&mut self.w, column, alias, *coalesced)?;
-                if let Some(argument) = &column.argument {
-                    self.original_uses(argument)?;
-                }
+                let from = self.w.events.len();
+                _aggregate_value(&mut self.w, column, alias, None, *coalesced)?;
+                self.original_uses(from, aggregate_parameters(column))?;
             }
             "window" => self.window(a)?,
+            "number" | "count" => {
+                let [counted @ .., Arg::Exprs(partitions), Arg::Orders(orders)] = a else {
+                    return Err(shape(k));
+                };
+                self.emit(if k == "number" {
+                    "ROW_NUMBER("
+                } else {
+                    "COUNT("
+                })?;
+                for (i, _) in counted.iter().enumerate() {
+                    self.expression(sub(i)?.as_ref())?;
+                }
+                self.emit(")")?;
+                self.over(partitions, orders, false)?;
+            }
             "guard_control" => {
                 let Some(guards) = self.guards.filter(|_| a.len() == 1) else {
                     return Err(refused("GUARD_CONTROL_CONTEXT"));
@@ -942,12 +1026,30 @@ impl Renderer<'_, '_> {
                 self.expression(Some(&r#ref(alias, &read.name)))?;
             } else if let Some(literal) = &arg.literal {
                 self.emit(literal)?;
+            } else if let Some(parameter) = &arg.parameter {
+                let from = self.w.events.len();
+                let reference = Subject::from(&original.window.r#ref());
+                (self.w).window_parameter(parameter, &arg.role, &reference)?;
+                self.original_uses(from, vec![ParameterLeaf::Read(parameter.clone())])?;
             } else {
-                // A header-parameter argument has no refined spelling yet.
                 return Err(refused("REFINEMENT_NATIVE_SQL"));
             }
         }
-        self.emit(") OVER (")?;
+        self.emit(")")?;
+        self.over(partitions, orders, *whole_frame)?;
+        if let Some(cast) = &original.result_cast {
+            self.emit(&format!(" AS {cast})"))?;
+        }
+        Ok(())
+    }
+
+    fn over(
+        &mut self,
+        partitions: &[Arc<Expr>],
+        orders: &[Arc<Order>],
+        whole_frame: bool,
+    ) -> Result<(), Raised> {
+        self.emit(" OVER (")?;
         if !partitions.is_empty() {
             self.emit("PARTITION BY ")?;
             self.exprs(partitions, ", ")?;
@@ -959,14 +1061,10 @@ impl Renderer<'_, '_> {
             self.emit("ORDER BY ")?;
             self.orders(orders)?;
         }
-        if *whole_frame {
+        if whole_frame {
             self.emit(" ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING")?;
         }
-        self.emit(")")?;
-        if let Some(cast) = &original.result_cast {
-            self.emit(&format!(" AS {cast})"))?;
-        }
-        Ok(())
+        self.emit(")")
     }
 
     fn page(&mut self, k: &str, a: &[Arg]) -> Result<(), Raised> {
@@ -1136,7 +1234,10 @@ impl Renderer<'_, '_> {
         if !matches!(value.offset, IntOrExpr::Int(0)) {
             self.emit(" OFFSET ")?;
             let offset = match &value.offset {
-                IntOrExpr::Expr(e) if self.guards.is_some() => e.clone(),
+                // The one of a frame that a header parameter gives.
+                IntOrExpr::Expr(e) if self.guards.is_some() || e.kind == "original_count" => {
+                    e.clone()
+                }
                 // `integer(<an Expr>)` is no integer.
                 IntOrExpr::Expr(e) => Expr::new("integer", vec![Arg::Expr(e.clone())]),
                 IntOrExpr::Int(n) => integer(*n),
@@ -1147,8 +1248,42 @@ impl Renderer<'_, '_> {
     }
 }
 
+/// How a page opens the body of a CTE: as the artifact's own statement opens that unit, which it may
+/// have PostgreSQL keep apart (`server_limits::cuts`), as a page reads its columns no less often.
+pub fn body_open(rendered: &RenderedSQL, name: &str) -> String {
+    let bodies = (rendered.events.iter()).filter(|event| event.role == "cte_body_open");
+    let open = (bodies.enumerate()).find(|(unit, _)| name.ends_with(&format!("_unit{unit}")));
+    let text = open.and_then(|(_, event)| {
+        let start = usize::try_from(event.start).ok()?;
+        let text = rendered.sql.get(start..usize::try_from(event.end).ok()?)?;
+        std::str::from_utf8(text).ok()
+    });
+    // A page lists the columns of every CTE, and the bracket closes that list.
+    format!("){}", text.unwrap_or(" AS (").trim_start_matches(')'))
+}
+
+/// The emitter's writer, for the values of `artifact`.
+pub(crate) fn value_writer(artifact: &Artifact) -> _Writer<'_> {
+    static NO_ARENA: LazyLock<Ast> = LazyLock::new(Ast::default);
+    match artifact.fields() {
+        ArtifactFields::Project(a) => _Writer::new(&a.arena, &a.request),
+        // The compiled renderer reads no project arena.
+        ArtifactFields::Compiled(a) => _Writer::compiled(&NO_ARENA, &a.request),
+    }
+}
+
+/// `value_writer` for the relations of a page, whose sources are read as text; `in_order` as in
+/// `write`.
+pub(crate) fn page_writer(artifact: &Artifact, in_order: bool) -> _Writer<'_> {
+    let mut w = value_writer(artifact);
+    w.read_text_sources();
+    w.in_order = in_order;
+    w.read_page(statement_units(artifact));
+    w
+}
+
 /// The writer of a whole statement and where the hint of a MySQL one goes. `as_emitted` writes
-/// each `now()` read as the emitted SQL does, `in_order` a test of a Float for zero as in a
+/// each `now()` read as the emitted SQL does, and says whether its SELECTs stand alone; `in_order` a test of a Float for zero as in a
 /// statement that reads an index in order.
 fn write<'a>(
     statement: &Statement,
@@ -1156,26 +1291,18 @@ fn write<'a>(
     page_values: &'a [PyValue],
     guards: Option<&'a GuardStatement>,
     clock: Option<&'a PyValue>,
-    as_emitted: bool,
+    as_emitted: Option<bool>,
     in_order: bool,
 ) -> Result<(Renderer<'a, 'a>, usize), Raised> {
-    static NO_ARENA: LazyLock<Ast> = LazyLock::new(Ast::default);
     let fields = artifact.fields();
     let family = fields.family();
     if clock.is_some() && (guards.is_some() || family != "postgres") {
         // A guard statement and MySQL SQL never bind a statement time.
         return Err(refused("REFINEMENT_STATEMENT_CLOCK"));
     }
-    let (mut w, subject) = match fields {
-        ArtifactFields::Project(a) => (
-            _Writer::new(&a.arena, &a.request),
-            Subject::from(&a.request.plan()?.scope),
-        ),
-        // The compiled renderer reads no project arena.
-        ArtifactFields::Compiled(a) => (
-            _Writer::compiled(&NO_ARENA, &a.request),
-            Subject::CompiledScope,
-        ),
+    let subject = match fields {
+        ArtifactFields::Project(a) => Subject::from(&a.request.plan()?.scope),
+        ArtifactFields::Compiled(_) => Subject::CompiledScope,
     };
     let original_arguments = artifact_arguments(artifact)?;
     let page_base = fields
@@ -1185,15 +1312,12 @@ fn write<'a>(
         .max()
         .unwrap_or(0);
     let clock_index = page_base + page_values.len() as i64 + 1;
-    if clock.is_some() && !as_emitted {
+    let mut w = page_writer(artifact, in_order);
+    if clock.is_some() && as_emitted.is_none() {
         w.clock_index = Some(clock_index);
     }
-    w.read_text_sources();
-    w.in_order = in_order;
-    let units = statement_units(artifact);
-    w.read_page(units);
-    if as_emitted {
-        w.read_as_emitted(units);
+    if let Some(alone) = as_emitted {
+        w.read_as_emitted(statement_units(artifact), alone);
     }
     let mut r = Renderer {
         w,
@@ -1209,11 +1333,7 @@ fn write<'a>(
         needs: MysqlNeeds::default(),
     };
     if !statement.ctes.is_empty() {
-        r.emit(if statement.recursive {
-            "WITH RECURSIVE "
-        } else {
-            "WITH "
-        })?;
+        r.emit("WITH ")?;
         for (i, cte) in statement.ctes.iter().enumerate() {
             if i > 0 {
                 r.emit(", ")?;
@@ -1226,7 +1346,7 @@ fn write<'a>(
                 }
                 r.ident(column)?;
             }
-            r.emit(") AS (")?;
+            r.emit(&body_open(fields.rendered(), &cte.name))?;
             r.query(&cte.query)?;
             r.emit(")")?;
         }
@@ -1238,29 +1358,29 @@ fn write<'a>(
     Ok((r, hint_at))
 }
 
-/// What `take` says of `statement`, written with each `now()` read as in the emitted SQL and with
-/// each test of a Float for zero as `in_order` says.
-pub(crate) fn as_emitted<T>(
+/// `statement` written with each `now()` read as in the emitted SQL, with each test of a Float for
+/// zero as `in_order` says and each comparison as in a SELECT that is `alone` or not.
+pub(crate) fn as_emitted(
     statement: &Statement,
     artifact: &Artifact,
     page_values: &[PyValue],
     clock: Option<&PyValue>,
     in_order: bool,
-    take: impl FnOnce(&Written<'_>) -> Result<T, Raised>,
-) -> Result<T, Raised> {
+    alone: bool,
+) -> Result<Text, Raised> {
     let (r, _) = write(
         statement,
         artifact,
         page_values,
         None,
         clock,
-        true,
+        Some(alone),
         in_order,
     )?;
-    take(&Written {
-        sql: &r.w.chunks,
-        events: &r.w.events,
-        values: &r.w.expression_ranges,
+    Ok(Text {
+        sql: r.w.chunks,
+        events: r.w.events,
+        values: r.w.expression_ranges,
     })
 }
 
@@ -1283,7 +1403,7 @@ pub fn render(
             page_values,
             guards,
             clock,
-            false,
+            None,
             in_order,
         )
     };
@@ -1293,8 +1413,7 @@ pub fn render(
     }
     if family == "mysql" {
         // The hint tells what the whole statement holds.
-        r.needs.again = plans_again(&r.w.chunks);
-        let hint = format!("{} ", mysql_hint(r.needs));
+        let hint = format!("{} ", mysql_hint(r.needs.read_in(&r.w.chunks)));
         r.w.chunks.splice(hint_at..hint_at, hint.into_bytes());
     }
     let clock_uses = r.uses.iter().filter(|u| u.domain == "clock").count() as i64;
@@ -1303,26 +1422,17 @@ pub fn render(
     }
     let uses: Vec<Arc<ParameterUse>> = r.uses.into_iter().map(Arc::new).collect();
     let arguments = if family == "postgres" {
-        let mut by_index: Vec<(i64, &Arc<ParameterUse>)> = Vec::new();
+        let mut by_index: BTreeMap<i64, &Arc<ParameterUse>> = BTreeMap::new();
         for r#use in &uses {
-            match by_index.iter().find(|(index, _)| *index == r#use.index) {
-                Some((_, previous)) => {
-                    if previous.domain != r#use.domain || previous.owner != r#use.owner {
-                        return Err(refused("REFINEMENT_PARAMETER_COLLISION"));
-                    }
-                }
-                None => by_index.push((r#use.index, r#use)),
+            let first = by_index.entry(r#use.index).or_insert(r#use);
+            if first.domain != r#use.domain || first.owner != r#use.owner {
+                return Err(refused("REFINEMENT_PARAMETER_COLLISION"));
             }
         }
-        by_index.sort_by_key(|(index, _)| *index);
-        if by_index
-            .iter()
-            .enumerate()
-            .any(|(i, (index, _))| *index != i as i64 + 1)
-        {
+        if !by_index.keys().copied().eq(1..=by_index.len() as i64) {
             return Err(refused("REFINEMENT_PARAMETER_GAP"));
         }
-        by_index.iter().map(|(_, u)| u.value.clone()).collect()
+        by_index.values().map(|u| u.value.clone()).collect()
     } else {
         uses.iter().map(|u| u.value.clone()).collect()
     };

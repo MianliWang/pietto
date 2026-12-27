@@ -1,0 +1,388 @@
+"""The relation of an `in` or a `not in` on MySQL, which computes it once and then reads a column within a
+value as the first column that the equalities of its class name."""
+
+import re
+
+import pytest
+
+import _pietto_sql_emission as probe
+import _pietto_sql_emission_public as emission_public
+
+READ = """table r0:
+    from lhs
+    let r = rhs
+{joins}    select:
+        v = {column}
+query result:
+    from rhs
+    where {test}
+    select:
+        a = rhs.id
+"""
+NOT_IN = "rhs.key not in r0"
+ON = "    inner join r on "
+
+
+def emit(tmp_path, target, body, link=False):
+    item = probe.join_witness(target, body, link=link)
+    _, outcome = probe.compile_case(
+        tmp_path, item["source"], item["contract"], item["policy"]
+    )
+    doc = emission_public.decode_public(outcome)
+    assert doc["status"] == "VERIFIED", (doc["blockers"], doc["diagnostics"])
+    return doc
+
+
+def plain(doc):
+    """The SQL of `doc` with the names of the source."""
+    sql = doc["sql"].replace("`m0`", "lhs").replace("`m1`", "r")
+    return sql.replace("`key value`", "key").replace("`", "")
+
+
+@pytest.mark.parametrize(
+    ("on", "ordered"),
+    [
+        ("r.key == lhs.key and r.id == lhs.key + 0", "(lhs.key = r.key)"),
+        ("lhs.key == r.key and r.id == lhs.key + 0", "(lhs.key = r.key)"),
+        ("lhs.key == r.key and lhs.id == r.key + 0", "(r.key = lhs.key)"),
+        (
+            "r.key in (lhs.key) and same_value(r.id, lhs.key + 0)",
+            "(lhs.key IN (r.key))",
+        ),
+        ("not r.key != lhs.key and r.id in (-lhs.key)", "(NOT (lhs.key <> r.key))"),
+        ("r.key == lhs.key and same_value(r.id, lhs.key)", "(lhs.key = r.key)"),
+        (
+            "r.key == lhs.key and (r.id == lhs.key + 0 or r.id is None)",
+            "(lhs.key = r.key)",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "test", (NOT_IN, "(rhs.id in r0 or rhs.key == 1)", "rhs.key in r0")
+)
+def test_mysql_names_the_column_first_that_a_value_of_the_relation_reads(
+    tmp_path, on, ordered, test
+):
+    """MySQL 8.4.13 takes the equality of the test out of the WHERE of its relation and then no
+    longer sorts the equal columns by the order of the tables: it looked `rhs` up by
+    `r.key + 0`, a column of the row that it was looking for."""
+    body = READ.format(joins=f"{ON}{on}\n", column="r.id", test=test)
+    doc = emit(tmp_path, "mysql", body)
+    assert ordered in plain(doc), doc["sql"]
+    assert "HAVING TRUE" not in doc["sql"]
+
+
+TWICE = "(COALESCE({0}) = {1} AND {0} = COALESCE({1}))"
+
+
+@pytest.mark.parametrize(
+    ("joins", "held"),
+    [
+        (
+            f"{ON}lhs.key in (r.key) and r.id == lhs.key + 0 and lhs.id == r.key + 0\n",
+            TWICE.format("lhs.key", "r.key"),
+        ),
+        (
+            f"{ON}not r.key != lhs.key and r.id == lhs.key + 0 and lhs.id == -r.key\n",
+            "(NOT (COALESCE(r.key) <> lhs.key OR r.key <> COALESCE(lhs.key)))",
+        ),
+        (
+            f"{ON}r.id == lhs.id\n    let s = rhs\n"
+            "    inner join s on s.id == r.id and s.key == lhs.id + 0\n",
+            TWICE.format("r.order.id", "lhs.order.id"),
+        ),
+    ],
+    ids=["both ways", "not unequal", "a third table"],
+)
+def test_mysql_finds_no_equality_of_two_columns_that_no_order_repairs(
+    tmp_path, joins, held
+):
+    """Where the values read a column of each table, or an equality of two others can stand first,
+    each equality of the class stands twice, and each time another column is in a COALESCE."""
+    body = READ.format(joins=joins, column="r.id", test=NOT_IN)
+    doc = emit(tmp_path, "mysql", body)
+    assert held in plain(doc), doc["sql"]
+    assert plain(doc).count("COALESCE(") == (4 if "inner join s" in joins else 2)
+    assert "HAVING" not in doc["sql"]
+    with pytest.raises(ValueError):
+        emission_public.decode_public(
+            probe.encoded({**doc, "sql": doc["sql"].replace("COALESCE", "coalesce")})
+        )
+
+
+def test_mysql_writes_same_value_beside_the_equality_of_its_columns_as_that(tmp_path):
+    """Its two COALESCEs would be values of both columns, by which MySQL looks up either table."""
+    on = "r.key == lhs.key and same_value(r.key, lhs.key)"
+    read = READ.format(joins=f"{ON}{on}\n", column="r.id", test=NOT_IN)
+    doc = emit(tmp_path, "mysql", read)
+    assert " <=> " not in doc["sql"] and "HAVING" not in doc["sql"], doc["sql"]
+    assert plain(doc).count("(r.key = lhs.key)") == 2, doc["sql"]
+    # Beside an equality of other columns, or in another condition, it stays.
+    other = read.replace("same_value(r.key, lhs.key)", "same_value(r.id, lhs.id)")
+    assert "COALESCE(" in emit(tmp_path, "mysql", other)["sql"]
+
+
+@pytest.mark.parametrize(
+    ("joins", "test"),
+    [
+        (f"{ON}r.key == lhs.key and r.id == lhs.id + 0\n", NOT_IN),
+        (f"{ON}r.key == lhs.key and r.id <= lhs.key\n", NOT_IN),
+        (
+            f"{ON}r.key == lhs.key and r.id == lhs.key + 0\n",
+            "not any(z.v == rhs.id for z in r0)",
+        ),
+        (
+            f"{ON}r.key == lhs.key and same_value(r.key, lhs.key)\n",
+            "any(z.v == rhs.id for z in r0)",
+        ),
+        (f"{ON}r.key == lhs.key and r.id + 0 == lhs.key + r.key\n", NOT_IN),
+        (f"{ON}r.key == lhs.key and r.id == lhs.key + r.key\n", NOT_IN),
+    ],
+    ids=[
+        "no equal column",
+        "a range",
+        "not any",
+        "any",
+        "two computed values",
+        "a value of both tables",
+    ],
+)
+def test_mysql_keeps_the_sql_of_other_relations(tmp_path, joins, test):
+    """MySQL looks up by no range, by no two computed values and by no value of the table itself, and
+    computes the relation of an EXISTS never once for all rows."""
+    body = READ.format(joins=joins, column="r.id", test=test)
+    doc = emit(tmp_path, "mysql", body)
+    assert "(r.key = lhs.key)" in plain(doc), doc["sql"]
+    assert "HAVING" not in doc["sql"]
+    assert ("same_value" in joins) == (" <=> " in doc["sql"])
+
+
+def test_a_limit_and_postgres_keep_the_order_of_the_author(tmp_path):
+    joins = f"{ON}r.key == lhs.key and r.id == lhs.key + 0\n"
+    body = READ.format(joins=joins, column="r.id", test=NOT_IN)
+    doc = emit(tmp_path, "postgres", body)
+    assert '("m1"."key value" = "m0"."key value")' in doc["sql"], doc["sql"]
+    limited = body.replace(
+        "query result", "        k = lhs.id\n    order by k\n    limit 9\nquery result"
+    )
+    limited = limited.replace("in r0", "in r1").replace(
+        "query result", "table r1:\n    from r0\n    select:\n        v\nquery result"
+    )
+    doc = emit(tmp_path, "mysql", limited)
+    assert "(r.key = lhs.key)" in plain(doc), doc["sql"]
+
+
+def test_mysql_turns_the_equality_of_a_relationship_too(tmp_path):
+    joins = "    inner join r on link(lhs, r)\n    where {}\n"
+    orders = []
+    for read in ("r.key == lhs.id + 0", "lhs.key == r.id + 0"):
+        body = READ.format(joins=joins.format(read), column="r.id", test=NOT_IN)
+        sql = emit(tmp_path, "mysql", body, link=True)["sql"]
+        orders.append(re.findall(r"\((`m\d`\.`[^`]+`) = (`m\d`\.`[^`]+`)\)", sql))
+    [first], [second] = orders
+    assert first == second[::-1]
+
+
+def test_a_same_value_of_a_class_without_an_order_stays_one_for_each_reader(tmp_path):
+    """The second test needs no COALESCE, but both read the one text of the equality."""
+    body = """table r0:
+    from lhs
+    let r = rhs
+    inner join r on r.key == lhs.key and same_value(r.key, lhs.key)
+    select:
+        a = lhs.key
+        b = r.key
+        i = lhs.id
+        j = r.id
+table r1:
+    from r0
+    where j == a + 0 and i == b + 0
+    select:
+        a
+table r2:
+    from r0
+    select:
+        b
+query result:
+    from rhs
+    where rhs.key not in r1 and rhs.id not in r2
+    select:
+        a = rhs.id
+"""
+    sql = plain(emit(tmp_path, "mysql", body))
+    assert TWICE.format("r.key", "lhs.key") in sql, sql
+    assert "(COALESCE(r.key) <=> lhs.key AND r.key <=> COALESCE(lhs.key))" in sql
+    assert "(r.key = lhs.key)" not in sql
+
+
+def test_a_same_value_beside_an_equality_that_mysql_pushes_down_stays_one(tmp_path):
+    """MySQL would push `a = b` into the SELECTs of the FULL JOIN and lose its condition there, so that
+    equality has a COALESCE already, and a second one without it would be pushed instead."""
+    body = """table r0:
+    from lhs
+    let r = rhs
+    full join r on r.key == lhs.key
+    select:
+        a = lhs.key
+        b = r.key
+        i = r.id
+table r1:
+    from r0
+    where a == b and same_value(a, b)
+    select:
+        i
+query result:
+    from rhs
+    where rhs.key not in r1
+    select:
+        a = rhs.id
+"""
+    sql = emit(tmp_path, "mysql", body)["sql"]
+    [where] = re.findall(r"WHERE \(\((.*?)\)\), `", sql)
+    equality, same = where.split(") AND (")
+    assert equality.count("COALESCE(") == 1, where
+    assert same.count(" <=> ") == 2 and same.count("COALESCE(") == 2, where
+
+
+def test_two_tests_that_need_two_orders_of_one_equality_have_it_twice(tmp_path):
+    body = """table r0:
+    from lhs
+    let r = rhs
+    inner join r on r.key == lhs.key
+    select:
+        a = lhs.key
+        b = r.key
+        i = lhs.id
+        j = r.id
+table r1:
+    from r0
+    where j == a + 0
+    select:
+        i
+table r2:
+    from r0
+    where i == b + 0
+    select:
+        j
+query result:
+    from rhs
+    where rhs.key not in r1 and rhs.key not in r2
+    select:
+        a = rhs.id
+"""
+    doc = emit(tmp_path, "mysql", body)
+    assert TWICE.format("r.key", "lhs.key") in plain(doc), doc["sql"]
+
+
+@pytest.mark.parametrize(
+    "test",
+    (
+        "any(z.id == r.id and z.key + 0 == lhs.key for z in rhs)",
+        "not any(z.key == lhs.key for z in rhs)",
+        "lhs.key in keys",
+    ),
+)
+def test_mysql_computes_no_relation_with_a_test_once(tmp_path, test):
+    """Such a statement has a hint under which MySQL computes the `not in` for each row, or stores the
+    relation by itself. It finds the equalities then, so they stand as the author wrote them."""
+    keys = """table keys:
+    from rhs
+    where rhs.key is not None
+    select:
+        k = rhs.key
+"""
+    joins = f"{ON}r.key == lhs.key and r.id == lhs.key + 0\n    where {test}\n"
+    body = keys + READ.format(joins=joins, column="r.id", test=NOT_IN)
+    doc = emit(tmp_path, "mysql", body)
+    apart = (
+        " LIMIT 18446744073709551615" if "not any" in test else ",materialization=off"
+    )
+    assert apart in doc["sql"]
+    assert "(r.key = lhs.key)" in plain(doc), doc["sql"]
+
+
+@pytest.mark.parametrize(
+    "on",
+    [
+        "(r.key == lhs.key and r.id == lhs.key + 0) or r.id is None",
+        "(r.key == lhs.key and r.id == lhs.key + 0) or (r.id > 0 and 1 == 2)",
+        "not ((r.key != lhs.key or r.id != lhs.key + 0) and r.id is not None)",
+    ],
+)
+def test_mysql_orders_an_equality_when_an_or_can_collapse(tmp_path, on):
+    """The other arm can be false even though it reads a column."""
+    body = READ.format(joins=f"{ON}{on}\n", column="r.id", test=NOT_IN)
+    op = "<>" if "!=" in on else "="
+    assert f"(lhs.key {op} r.key)" in plain(emit(tmp_path, "mysql", body))
+
+
+def test_mysql_keeps_the_null_match_in_another_arm(tmp_path):
+    on = "(r.key == lhs.key or r.id > 0) and same_value(r.key, lhs.key)"
+    body = READ.format(joins=f"{ON}{on}\n", column="r.id", test=NOT_IN)
+    sql = plain(emit(tmp_path, "mysql", body))
+    assert " <=> " in sql and TWICE.format("r.key", "lhs.key") in sql
+
+
+def test_mysql_can_merge_only_part_of_a_wide_membership_relation(tmp_path):
+    """Each w4 brings 32 tables. MySQL can store one and merge the join on the computed key."""
+    tables = ""
+    read = "rhs"
+    for i in range(5):
+        tables += f"""table w{i}:
+    from {read}
+    let other = {read}
+    inner join other on other.id == {read}.id
+    select id = {read}.id
+"""
+        read = f"w{i}"
+    joins = f"""{ON}r.key == lhs.key and r.id == lhs.key + 0
+    let u = w4
+    let v = w4
+    inner join u on u.id == lhs.id
+    inner join v on v.id == lhs.id
+"""
+    body = tables + READ.format(joins=joins, column="lhs.key", test=NOT_IN)
+    sql = plain(emit(tmp_path, "mysql", body))
+    names = re.search(
+        r"lhs é AS (m\d+) INNER JOIN phase66.phase66 rhs é AS (m\d+)", sql
+    )
+    assert names
+    assert TWICE.format(names[2] + ".key", names[1] + ".key") in sql, sql
+
+
+@pytest.mark.parametrize("flip", [False, True])
+def test_mysql_keeps_an_or_arm_out_of_a_shared_lookup(tmp_path, flip):
+    value = "r.id == lhs.key + 0"
+    arms = (f"(r.key == lhs.key and {value})", f"({value} and r.key > 2)")
+    on = " or ".join(reversed(arms) if flip else arms)
+    body = f"""query result:
+    from lhs
+    let r = rhs
+{ON}{on}
+    select id = lhs.id
+"""
+    sql = plain(emit(tmp_path, "mysql", body))
+    assert "(r.key = COALESCE(lhs.key))" in sql and sql.count("COALESCE(") == 1
+    for different in ("r.key > 2", "r.key == lhs.key * 100"):
+        other = body.replace(f"({value} and r.key > 2)", different)
+        assert "COALESCE(" not in emit(tmp_path, "mysql", other)["sql"]
+
+
+@pytest.mark.parametrize("flip", [False, True])
+def test_mysql_keeps_the_key_of_a_shared_lookup_out_of_one_or_arm(tmp_path, flip):
+    """The WHERE can equate the lookup key with a column of its computed value."""
+    lookup = "r.id == (lhs.id if lhs.id > 1 else 0)"
+    arms = (f"(lhs.key == r.id and {lookup})", lookup)
+    on = " or ".join(reversed(arms) if flip else arms)
+    body = f"""query result:
+    from lhs
+    let r = rhs
+{ON}{on}
+    where r.id == lhs.id
+    select id = lhs.id
+"""
+    sql = plain(emit(tmp_path, "mysql", body))
+    assert "(lhs.key = COALESCE(r.order.id))" in sql, sql
+    assert sql.count("COALESCE(") == 1
+    other = body.replace(on, f"{arms[0]} or r.key == lhs.id + 0")
+    assert "COALESCE(" not in plain(emit(tmp_path, "mysql", other))

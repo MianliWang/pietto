@@ -5,12 +5,14 @@ from __future__ import annotations
 import math
 import re
 from datetime import datetime
+from decimal import Decimal
 from typing import Any
 
 from _pietto_sql_emission import (
     _need,
     encoded,
     FINITE_FLOAT,
+    HIDDEN_COMPARISONS,
     FLOAT_FAILURES,
     I64_MAX,
     I64_MIN,
@@ -20,9 +22,11 @@ from _pietto_sql_emission_document import (
     _field_compatibility,
     _keys,
     _ordinal,
+    _text_token,
     MYSQL_FLOAT_GUARDS,
     MYSQL_ZERO_DIVISOR,
 )
+from _pietto_sql_emission_fractions import HALF_AWAY, can_be_none
 from _pietto_sql_emission_parameters import _fixed_payload, _fixed_physical
 from _pietto_sql_emission_state import _State
 
@@ -30,13 +34,22 @@ CIVIL_CLOSES = {
     "postgres": {
         " AS pg_catalog.date)": "Date",
         " AS pg_catalog.timestamp)": "Timestamp",
+        " AS pg_catalog.uuid)": "UUID",
     },
-    "mysql": {" AS DATE)": "Date", " AS DATETIME(6))": "Timestamp"},
+    "mysql": {" AS DATE)": "Date", " AS DATETIME(6))": "Timestamp", ", 0)": "UUID"},
 }
 
 
 def civil_text(tag, text):
-    """Whether `text` is the one spelling of a Date or a Timestamp literal."""
+    """Whether `text` is the one spelling of a Date or a Timestamp literal, or one of a
+    UUID, whose letters have any case."""
+    if tag == "UUID":
+        return (
+            re.fullmatch(
+                "-".join(f"[0-9A-Fa-f]{{{n}}}" for n in (8, 4, 4, 4, 12)), text
+            )
+            is not None
+        )
     pattern = r"\d{4}-\d\d-\d\d" + (
         r" ([01]\d|2[0-3]):\d\d:\d\d(\.\d{1,6})?" if tag == "Timestamp" else ""
     )
@@ -50,10 +63,57 @@ def civil_text(tag, text):
     return value <= datetime(9999, 12, 31, 23, 59, 59, 499999)
 
 
+# The rounding modes of a Decimal `round`.
+ROUNDINGS = {
+    HALF_AWAY,
+    "half_even",
+    "toward_zero",
+    "away_from_zero",
+    "floor",
+    "ceiling",
+}
+
 # A MySQL Int negation of anything but a literal: `-x` of a constant below zero is a DECIMAL.
 _ZERO_MINUS = "(CAST(0 AS SIGNED) - "
 # The largest bound of a computed text; a larger one stops here.
 _WIDEST = 2**127 - 1
+
+
+# The collations of PostgreSQL that sort Text by its code points.
+CODE_POINT_COLLATIONS = {"C", "POSIX", "ucs_basic", "pg_c_utf8"}
+
+
+def _digits(digits):
+    """The (precision,scale) that the type of an exact literal has in SQL."""
+    return "" if digits is None else f"({digits['precision']},{digits['scale']})"
+
+
+def _decimal_cast(expression, value):
+    return {
+        "kind": "cast",
+        "expression": expression,
+        "operator": "to_decimal",
+        "operands": [value],
+    }
+
+
+def _fixed(parsed):
+    """Whether one parsed value reads no column and no parameter."""
+    values = parsed.get("operands")
+    return parsed["kind"] == "constant" or bool(values) and all(map(_fixed, values))
+
+
+def _cast_digits(cast):
+    """The (precision, scale) that one CAST to a Decimal type names."""
+    found = re.fullmatch(
+        r" AS (?:JSON\), _utf8mb4'\$' RETURNING )?(?:pg_catalog\.numeric|DECIMAL)"
+        r"\((\d+), ?(\d+)\)(?: ERROR ON ERROR)?\)",
+        cast,
+        re.ASCII,
+    )
+    _need(found is not None, "Decimal cast spelling")
+    assert found is not None
+    return int(found[1]), int(found[2])
 
 
 def _unguarded(node):
@@ -73,6 +133,32 @@ def _holds(node, test):
 def _reads_slot(node):
     """Whether a parsed constant is a `?`, which the server binds."""
     return node["kind"] == "constant" and node["value"].get("slot") is not None
+
+
+def null_result(node, nulls, *, mysql_tag=None):
+    """Whether the known NULL operands make this expression NULL."""
+    kind = node["kind"]
+    if kind in {"sign", "arithmetic", "comparison", "not", "cast"}:
+        null = any(nulls)
+    elif kind == "logical":
+        null = all(nulls)
+    elif kind == "between":
+        null = nulls[0]
+    elif kind == "membership":
+        null = node.get("constant") is None and nulls[0]
+    elif kind == "conditional":
+        # MySQL takes one of a Date or a Timestamp for a value that is never NULL.
+        plain = {"Int", "Float", "Decimal", "Text", "Bool"}
+        null = (mysql_tag is None or mysql_tag in plain) and nulls[0] and nulls[2]
+    elif kind == "scalar_call" and node["name"] == "nullif":
+        null = nulls[0]
+    else:
+        null = (
+            kind == "scalar_call"
+            and node["name"] not in {"coalesce", "same_value", "now"}
+            and any(nulls)
+        )
+    return null
 
 
 def _null_tests(node):
@@ -125,7 +211,7 @@ def _read_once(node):
 
 # What COALESCE writes for a NULL key of a `same_value` that PostgreSQL joins by `=`.
 NULL_STAND_INS = {
-    **dict.fromkeys(("Int", "Float", "Decimal"), "0"),
+    **dict.fromkeys(("Int", "Float", "Decimal", "Duration"), "0"),
     "Bool": "FALSE",
     **dict.fromkeys(("Text", "Bytes"), "''"),
     **dict.fromkeys(("Date", "Timestamp"), "'1970-01-01'"),
@@ -141,6 +227,13 @@ def reads_column(node):
 
 
 RELATION_READS = {"exists", "scalar", "relation_membership"}
+
+
+def _whole(value):
+    """The number of a literal that the SQL writes, where an Int and a Float both hold it."""
+    number = value["value"]
+    written = value.get("slot", 0) is None and value["tag"] in {"Int", "Float"}
+    return number if written and abs(number) <= 2**53 else "value"
 
 
 class _Scalars(_State):
@@ -186,7 +279,8 @@ class _Scalars(_State):
             start_ref = start_ref or original
             self.expression_count += positional
         original = self.expression_ref(positional, repeated)
-        opened, _ = self.take("syntax", "anchor_open", "CAST(", original)
+        opened, opening = self.take("syntax", "anchor_open", subject=original)
+        _need(opening in {"CAST(", "UUID_TO_BIN("}, "anchor opening")
         self.scalar_ids.add(original["position"])
         self.seen_expressions.add(original["position"])
         start_ref = start_ref or original
@@ -194,7 +288,7 @@ class _Scalars(_State):
         _need(self.cursor < len(self.lexical))
         interval, token = self.lexical[self.cursor]
         cursor_kind, tag = interval["kind"], interval["role"]
-        _need(tag in {"Bool", "Int", "Float", "Text"})
+        _need(tag in {"Bool", "Int", "Float", "Text", "Decimal"})
         _need(interval["subject"]["kind"] == "literal_site")
         site = interval["subject"]
         _need(
@@ -209,7 +303,7 @@ class _Scalars(_State):
         else:
             self.seen_sites[site["position"]] = original
         self.take(cursor_kind, tag, token, site)
-        physical = _fixed_physical(self.family, tag)
+        physical, digits = _fixed_physical(self.family, tag), None
         if cursor_kind == "parameter":
             _need(self.bound and self.used < len(self.uses))
             use = self.uses[self.used]
@@ -229,23 +323,22 @@ class _Scalars(_State):
                     "$" + str(use["server_index"]) if self.family == "postgres" else "?"
                 )
             )
-            payload = _fixed_payload(tag, value["value"])
             slot = use["slot"]
+            if tag == "Decimal":
+                payload, digits = Decimal(value["value"]), value["parameters"]
+            else:
+                payload = _fixed_payload(tag, value["value"])
             self.used_slots.add(slot)
             self.used += 1
         else:
-            # Under BIND_SAFE a literal may only survive in a position the
-            # extraction rule never admits as a slot; satisfying is that
-            # position here, and every ordinary one still has to be bound.
-            _need(
-                cursor_kind == "literal"
-                and (
-                    not self.bound
-                    or self.specialized[0]
-                    or self.call_argument_depth[0]
-                    or self.shared_having_literal(site, projection)
-                ),
-            )
+            # Which literals of a bind-safe query stay in the text, the source says: one that is
+            # read twice, or that a `let` or a computed number gives, has no slot. The plan's
+            # verifier judges it; here HAVING's canonical copies are noted.
+            _need(cursor_kind == "literal")
+            if self.bound and not (
+                self.specialized[0] or self.call_argument_depth[0] or tag == "Decimal"
+            ):
+                self.shared_having_literal(site, projection)
             slot = None
             evidence = self.literal_evidence[original["position"]]
             _need(evidence["tag"] == tag)
@@ -266,7 +359,7 @@ class _Scalars(_State):
             if tag == "Bool":
                 _need(token in {"TRUE", "FALSE"})
                 payload = token == "TRUE"
-            elif tag == "Int":
+            elif tag in {"Int", "Decimal"}:
                 payload = _fixed_payload(tag, token)
             elif tag == "Float":
                 if self.family == "postgres":
@@ -277,14 +370,8 @@ class _Scalars(_State):
                     spelling = token[:-2] if token.endswith("e0") else token
                 payload = float(spelling)
                 _need(math.isfinite(payload) and repr(payload) == spelling)
-            elif self.family == "postgres":
-                _need(re.fullmatch(r"E'(?:\\[0-3][0-7]{2})*'", token) is not None)
-                payload = bytes(
-                    int(token[i + 1 : i + 4], 8) for i in range(2, len(token) - 1, 4)
-                ).decode()
             else:
-                _need(re.fullmatch(r"X'(?:[0-9a-f]{2})*'", token) is not None)
-                payload = bytes.fromhex(token[2:-1]).decode()
+                payload = _text_token(token, self.family)
             expected = _fixed_payload(tag, evidence["value"])
             _need(type(payload) is type(expected))
             if isinstance(payload, float):
@@ -293,48 +380,66 @@ class _Scalars(_State):
                 _need(payload.hex() == expected.hex())
             else:
                 _need(payload == expected)
+            if tag == "Decimal":
+                whole, _, places = token.partition(".")
+                digits = {
+                    "precision": len(whole.lstrip("0") + places),
+                    "scale": len(places),
+                }
+                payload = Decimal(token)
         if tag == "Text":
             _need(type(payload) is str)
             assert isinstance(payload, str)
             _need(self.family != "postgres" or "\0" not in payload)
+        # A Decimal slot that a test reads holds any number that both targets do.
+        compared = slot is not None and digits == {"precision": 65, "scale": 30}
         close = (
             " AS "
             + {
                 "pg_bool": "pg_catalog.bool",
                 "pg_int8": "pg_catalog.int8",
+                "pg_numeric": f"pg_catalog.numeric{_digits(None if compared else digits)}",
                 "pg_float8": "pg_catalog.float8",
                 "pg_text": "pg_catalog.text",
                 "my_signed_bool": "SIGNED",
                 "my_signed_int": "SIGNED",
+                "my_decimal": f"DECIMAL{_digits(digits)}",
                 "my_double": "DOUBLE",
                 "my_utf8mb4_text": "CHAR CHARACTER SET utf8mb4",
             }[physical]
             + ")"
         )
-        if tag == "Text":
+        plain = tag == "Text" and self.lexical[self.cursor][1] == close
+        if tag == "Text" and not plain:
             close += (
                 ' COLLATE "C"'
                 if self.family == "postgres"
                 else " COLLATE utf8mb4_0900_bin"
             )
-        # A Text literal that a test compares as the Date or Timestamp it spells
+        # A Text literal that a test compares as the Date, Timestamp or UUID it spells
         # is cast to that type; `row_resolve` admits it only there.
         ahead = self.lexical[self.cursor][1] if self.cursor < len(self.lexical) else ""
         civil = CIVIL_CLOSES[self.family].get(ahead) if tag == "Text" else None
         if civil is not None:
             _need(not signs and civil_text(civil, payload), "civil literal spelling")
             close = ahead
+        # MySQL reads the text of a UUID by a call.
+        called = self.family == "mysql" and civil == "UUID"
+        _need((opening == "UUID_TO_BIN(") is called, "anchor opening")
         closed, _ = self.take("syntax", "anchor_close", close, original)
         self.expected_ranges.append(
             ("anchor", original, opened["start"], closed["end"])
         )
         for index, (sign_ref, opening, start) in enumerate(reversed(signs)):
-            _need(tag in {"Int", "Float"})
+            _need(tag in {"Int", "Decimal", "Float"})
             sign = self.sign_of(opening, tag, literal=index == 0)
-            _need(type(payload) in {int, float})
-            assert isinstance(payload, (int, float))
+            _need(type(payload) in {int, Decimal, float})
+            assert isinstance(payload, (int, Decimal, float))
             _need(self.within(self.cause(original), self.cause(sign_ref)))
-            payload = -payload if sign == "-" else +payload
+            if isinstance(payload, Decimal):
+                payload = payload.copy_negate() if sign == "-" else payload
+            else:
+                payload = -payload if sign == "-" else +payload
             _need(
                 -(1 << 63) <= payload < 1 << 63
                 if tag == "Int"
@@ -350,6 +455,9 @@ class _Scalars(_State):
         return {
             "tag": tag,
             "civil": civil,
+            "plain": plain,
+            "digits": digits,
+            "compared": compared,
             "value": payload,
             "expression": start_ref,
             "leaf": original,
@@ -365,6 +473,15 @@ class _Scalars(_State):
 
     def value_representation(self, value):
         tag, payload = value["tag"], value["value"]
+        if tag == "Decimal":
+            return {
+                "storage": {
+                    "kind": _fixed_physical(self.family, tag),
+                    **value["digits"],
+                },
+                "nullable": False,
+                "domain": {"kind": "decimal", **value["digits"]},
+            }
         if tag == "Bool":
             domain = {"kind": "bool01"}
         elif tag == "Int":
@@ -386,7 +503,7 @@ class _Scalars(_State):
         }
 
     def civil_operands(self, node, operands):
-        """A Text literal of a test beside a Date or a Timestamp is cast to that
+        """A Text literal of a test beside a Date, a Timestamp or a UUID is cast to that
         type exactly when it spells a value of it; no other literal is."""
         texts = [
             item["value"]
@@ -409,7 +526,7 @@ class _Scalars(_State):
             (
                 item["tag"]
                 for item in operands
-                if item["tag"] in {"Date", "Timestamp"}
+                if item["tag"] in {"Date", "Timestamp", "UUID"}
                 and not any(item.get("value") is text for text in texts)
             ),
             None,
@@ -418,7 +535,91 @@ class _Scalars(_State):
             wanted = test and beside is not None and civil_text(beside, text["value"])
             _need(text["civil"] == (beside if wanted else None), "civil literal type")
 
+    def float_operands(self, node, operands):
+        """A Decimal or an Int that a test compares with a Float, and an Int that
+        arithmetic takes beside one, is cast to that Float exactly there."""
+        test = node["kind"] in {"comparison", "between"} or (
+            node["kind"] == "scalar_call" and node["name"] == "same_value"
+        )
+        exact = {"Decimal", "Int"} if test else set()
+        if node["kind"] == "arithmetic":
+            exact = {"Int"}
+        mixed = "Float" in {item["tag"] for item in operands}
+        if node["kind"] == "between":
+            split = self.two_tests(node, operands)
+            _need(node.get("split") == split, "a range of two tests")
+            mixed = mixed and split is None
+        for position, parsed in enumerate(node["operands"]):
+            item = operands[position]
+            floated = mixed and item["tag"] in exact
+            _need(parsed.get("floated", False) == floated, "number beside a Float")
+            if floated:
+                self.decimal_digits(item)
+                kept = {k: v for k, v in item.items() if k != "proven_int_range"}
+                operands[position] = {**kept, **self.float_carrier()}
+
+    def two_tests(self, node, operands):
+        """Which of the two tests of a chain reads its exact value as a Float. None for one
+        BETWEEN: no bound is exact beside a Float, or Floats keep the two exact numbers apart,
+        which need at most 15 digits together, or one has 15 and the other is whole."""
+
+        def digits(item):
+            slot = (item.get("value") or {}).get("slot") is not None
+            return (
+                (19, 0) if item["tag"] == "Int" and slot else self.decimal_digits(item)
+            )
+
+        value, *bounds = operands
+        floats = [item["tag"] == "Float" for item in bounds]
+        exact = [
+            digits(item)
+            for item in operands
+            if item["tag"] in {"Int", "Decimal"} and not item.get("null")
+        ]
+        rounded = False
+        if len(exact) == 2:
+            whole = max(precision - scale for precision, scale in exact)
+            pairs = (exact, exact[::-1])
+            rounded = whole + max(scale for _, scale in exact) > 15 and all(
+                scale or other > 15 for (_, scale), (other, _) in pairs
+            )
+
+        # A whole number strictly inside ±2**53 cannot tie another whole
+        # number. The range of one binding says nothing about the next.
+        def narrow(item):
+            proof = item.get("proven_int_range")
+            return (
+                item["tag"] == "Int"
+                and proof is not None
+                and not item.get("varies")
+                and -(2**53) < proof[0] <= proof[1] < 2**53
+            )
+
+        whole_pair = all(scale == 0 for _, scale in exact)
+        for bound, item in zip(node["operands"][1:], bounds, strict=True):
+            signed = (
+                self.family == "mysql"
+                and rounded
+                and bound["kind"] == "constant"
+                and bool(item.get("null"))
+                and not (whole_pair and any(map(narrow, operands)))
+            )
+            _need(bound.get("signed_null", False) == signed, "range NULL cast")
+        return floats if rounded and value["tag"] != "Float" and any(floats) else None
+
+    def float_carrier(self):
+        kind = "pg_float8" if self.family == "postgres" else "my_double"
+        return {
+            "tag": "Float",
+            "storage": {"kind": kind},
+            "domain": {"kind": "finite_float", "format": "binary64"},
+        }
+
     def civil_carrier(self, tag):
+        if tag == "UUID":
+            kind = "pg_uuid" if self.family == "postgres" else "my_uuid_bytes"
+            domain = {"kind": "uuid", "encoding": "standard_bytes"}
+            return {"storage": {"kind": kind}, "domain": domain}
         kind = {
             "postgres": {"Date": "pg_date", "Timestamp": "pg_timestamp"},
             "mysql": {"Date": "my_date", "Timestamp": "my_datetime"},
@@ -521,27 +722,39 @@ class _Scalars(_State):
 
     def widened_operand(self, block, port_kind, original):
         """One first operand, widened to the target's signed integer type."""
-        if self.family == "mysql":
-            if (
-                self.peek() != "cast_open"
-                or self.lexical[self.cursor][0]["subject"] != original
-            ):
-                return self.row_parse(block, port_kind), False
-            role, suffix = "cast", " AS SIGNED)"
-        elif self.peek() == "int8_widen_open":
-            role, suffix = "int8_widen", " AS pg_catalog.int8)"
-        else:
-            return self.row_parse(block, port_kind), False
-        opened, _ = self.take("syntax", role + "_open", "CAST(", original)
+        if self.peek() != "int8_widen_open":
+            operand, cast = self.float_operand(
+                original, lambda: self.row_parse(block, port_kind)
+            )
+            _need(
+                cast is None or self.family == "mysql" and cast == " AS SIGNED)",
+                "operand cast",
+            )
+            return operand, cast is not None
+        opened, _ = self.take("syntax", "int8_widen_open", "CAST(", original)
         operand = self.row_parse(block, port_kind)
-        closed, _ = self.take("syntax", role + "_close", suffix, original)
-        self.expected_ranges.append((role, original, opened["start"], closed["end"]))
+        suffix = " AS pg_catalog.int8)"
+        closed, _ = self.take("syntax", "int8_widen_close", suffix, original)
+        self.expected_ranges.append(
+            ("int8_widen", original, opened["start"], closed["end"])
+        )
         return operand, True
 
+    def float_operand(self, original, operand):
+        """One operand, and the close of its CAST but for that of a number to a Float,
+        which marks the operand."""
+        value, cast = self.equality_side(original, operand)
+        floated = (
+            " AS pg_catalog.float8)" if self.family == "postgres" else " AS DOUBLE)"
+        )
+        if cast == floated:
+            return {**value, "floated": True}, None
+        return value, cast
+
     def tested_operand(self, block, port_kind, original):
-        """One operand of a test, and the close of its CAST but for the DATETIME(6) of a
-        MySQL Date, which marks the operand."""
-        operand, cast = self.equality_side(
+        """One operand of a test, and the close of its CAST but for that of a number to a
+        Float and the DATETIME(6) of a MySQL Date, which mark the operand."""
+        operand, cast = self.float_operand(
             original, lambda: self.coalesced_operand(block, port_kind, original)
         )
         if self.family == "mysql" and cast == " AS DATETIME(6))":
@@ -574,13 +787,23 @@ class _Scalars(_State):
         So it reads the sides with fewer places in a type that holds all, or in 65 digits,
         whose largest value a narrower other side does not have. A lookup in an index of
         fewer whole digits in as many bytes does the same, so it reads that side in the
-        type too. A constant needs none."""
+        type too. A constant needs none, but an index on an Int rounds one that has decimal
+        places and drops the test, so an Int is read in a type that holds it too."""
+        whole = any(
+            item["tag"] == "Int" and not item.get("null") and at not in constants
+            for at, item in enumerate(sides)
+        )
         exact = [
             (at, *self.decimal_digits(item))
             for at, item in enumerate(sides)
-            if at not in constants
-            and not item.get("null")
+            if not item.get("null")
             and item["tag"] in {"Decimal", "Int"}
+            and (
+                at not in constants
+                or whole
+                and item["tag"] == "Decimal"
+                and self.decimal_digits(item)[1] > 0
+            )
         ]
         expected: list[str | None] = [None] * len(casts)
         tags = [sides[at]["tag"] for at, *_ in exact]
@@ -604,8 +827,9 @@ class _Scalars(_State):
                 )
                 held = min(whole + most, 65)
                 for at, precision, scale in exact:
-                    if scale < most or (
-                        sides[at]["tag"] == "Decimal"
+                    if at not in constants and (
+                        scale < most
+                        or sides[at]["tag"] == "Decimal"
                         and self.one_size(precision - scale, held - most)
                     ):
                         expected[at] = f" AS DECIMAL({held},{most}))"
@@ -620,8 +844,18 @@ class _Scalars(_State):
             self.take("syntax", "decimal_guard_open", "JSON_VALUE(CAST(", original)
         else:
             self.take("syntax", "decimal_cast_open", "CAST(", original)
-        node = self._row_parse(block, port_kind)
-        _need(node.get("expression") == original, "Decimal cast operand")
+        written, _ = self.lexical[self.cursor]
+        if self.peek() == "decimal_recipe_text" and written["subject"] == original:
+            node = self.recipe_parse(block, port_kind, original)
+            read = written["start"], self.lexical[self.cursor - 1][0]["end"]
+            self.expected_ranges.append(("decimal_recipe", original, *read))
+        else:
+            node, read = self.typed_parse(block, port_kind)
+        if node.get("expression") != original:
+            # A `Decimal(...)`, whose own range is that of its value.
+            self.expected_ranges.append(("cast", original, *read))
+            self.seen_expressions.add(original["position"])
+            node = _decimal_cast(original, node)
         role = "decimal_guard_close" if guarded else "decimal_cast_close"
         closed, cast = self.take("syntax", role, subject=original)
         self.expected_ranges.append(
@@ -629,23 +863,120 @@ class _Scalars(_State):
         )
         return {**node, "decimal_cast": (guarded, cast)}
 
+    def first_rank(self, node, operands):
+        """Whether MySQL's test is `rank <= 1` or `1 >= rank`, which `rank == 1` is too.
+
+        A `=` stays where a JOIN reads the ranked relation by an index on both."""
+
+        def first(rank, one):
+            origin = (rank.get("read") or {}).get("origin") or {}
+            literal = one.get("value") or one.get("literal") or {}
+            return (
+                origin.get("role") == "window_result"
+                and origin["function"] in {"row_number", "rank", "dense_rank"}
+                and one["tag"] == "Int"
+                and literal.get("value") == 1
+                and literal.get("slot") is None
+            )
+
+        left, right = operands
+        if self.family != "mysql" or not (first(left, right) or first(right, left)):
+            return False
+        return node["operator"] == (" <= " if first(left, right) else " >= ")
+
     def coalesced_operand(self, block, port_kind, original):
         """A value, or the column of an equality in a COALESCE of its own
-        (`misread_equalities`)."""
-        if self.peek() != "equality_coalesce_open":
+        (`misread_equalities`), or a column of one value (`single_side`), or one of a
+        comparison that MySQL answers from no index (`hidden_key`)."""
+        if self.peek() == "lookup_key_open":
+            return self.hidden_key(original, lambda: self.row_parse(block, port_kind))
+        role = (self.peek() or "").removesuffix("_open")
+        if role not in {"equality_coalesce", "constant_coalesce"}:
             return self.row_parse(block, port_kind)
-        self.equality_coalesces += 1
-        opened, _ = self.take("syntax", "equality_coalesce_open", "COALESCE(", original)
+        opened, _ = self.take("syntax", f"{role}_open", "COALESCE(", original)
         operand = self.row_parse(block, port_kind)
-        closed, _ = self.take("syntax", "equality_coalesce_close", ")", original)
-        self.expected_ranges.append(
-            ("equality_coalesce", original, opened["start"], closed["end"])
-        )
+        closed, _ = self.take("syntax", f"{role}_close", ")", original)
+        self.expected_ranges.append((role, original, opened["start"], closed["end"]))
+        if role == "constant_coalesce":
+            return {**operand, "single": True}
+        self.equality_coalesces += 1
         return operand
 
-    def null_cast_operand(self, block, port_kind, original):
-        """One typed NULL operand of Int arithmetic, CAST to the target's
-        Int carrier."""
+    def hidden_key(self, subject, read):
+        """A key, which stands in a COALESCE where MySQL is to answer it from no index. That is
+        the value of the key, so where it stands is a choice between two right texts, and
+        nothing here says which is faster."""
+        if self.peek() != "lookup_key_open":
+            return read()
+        _need(self.family == "mysql", "a hidden key")
+        self.take("syntax", "lookup_key_open", "COALESCE(", subject)
+        key = read()
+        self.take("syntax", "lookup_key_close", ")", subject)
+        return {**key, "hidden": True}
+
+    def hidden_alike(self, values, operator=None):
+        """Only a range can hide its left column alone."""
+        columns = [
+            value
+            for value in values
+            if value.get("kind", "reference") in {"reference", "capture"}
+        ]
+        _need(
+            (
+                len({column.get("hidden", False) for column in columns}) < 2
+                or operator in {" < ", " <= ", " > ", " >= "}
+                and columns[0].get("hidden")
+            )
+            and not any(v.get("hidden") for v in values if v not in columns),
+            "a comparison hides each of its columns or none",
+        )
+
+    def single_side(self, node, operands):
+        """Keep the two sides of a test of Decimals for `single_columns`: MySQL cuts the digits of a
+        column of one value beside a DECIMAL column, but not of its COALESCE."""
+
+        def side(value, realized):
+            bare = value
+            while bare["kind"] == "sign" and bare["operator"] == "+":
+                (bare,) = bare["operands"]
+            reads, pending = [], [value]
+            while pending:
+                part = pending.pop()
+                if part["kind"] == "reference":
+                    reads.append((part["alias"], part["name"]))
+                pending.extend(part.get("operands") or ())
+            near = self.decimal_digits(realized)[1] > 0
+            literal = value["kind"] == "constant"
+            if literal and value["value"]["slot"] is None:
+                near = near and -1 < value["value"]["value"] < 0
+            return bare["kind"] == "reference", near, literal, reads, "single" in value
+
+        pairs = [*zip(node["operands"], operands, strict=True)]
+        if node.get("split"):
+            # One of the two tests compares exact numbers.
+            del pairs[1 + node["split"].index(True)]
+        if (
+            self.family == "mysql"
+            and (node["kind"] != "between" or node.get("split"))
+            and len(pairs) == 2
+            and not any(node["casts"])
+            and all(
+                item["tag"] == "Decimal" and not item.get("null") for _, item in pairs
+            )
+        ):
+            sides = [side(*pair) for pair in pairs]
+            self.decimal_tests.append((sides, node["kind"] == "scalar_call"))
+        else:
+            _need(
+                not any("single" in item for item in node["operands"]),
+                "a column of one value in a COALESCE",
+            )
+
+    def null_cast_operand(
+        self, block, port_kind, original, tag: str | list[str] = "Int"
+    ):
+        """One typed NULL operand of Int arithmetic or of `abs`, CAST to the target's
+        carrier, or the first of MySQL's NULLIF, CAST to the one that ``tag`` lists."""
         if self.peek() != "null_cast_open":
             return None, False
         opened, _ = self.take("syntax", "null_cast_open", "CAST(", original)
@@ -654,7 +985,23 @@ class _Scalars(_State):
             operand["kind"] == "constant" and operand["value"]["value"] is None,
             "typed NULL cast operand",
         )
-        close = " AS pg_catalog.int8)" if self.family == "postgres" else " AS SIGNED)"
+        closes = {
+            ("postgres", "Int"): " AS pg_catalog.int8)",
+            ("mysql", "Int"): " AS SIGNED)",
+            ("postgres", "Decimal"): " AS pg_catalog.numeric)",
+            ("mysql", "Decimal"): " AS DECIMAL)",
+            ("mysql", "Float"): " AS DOUBLE)",
+            ("mysql", "Text"): " AS CHAR CHARACTER SET utf8mb4) COLLATE"
+            " utf8mb4_0900_bin",
+        }
+        if isinstance(tag, list):
+            written = self.lexical[self.cursor][1]
+            tag += [
+                t for (f, t), sql in closes.items() if (f, sql) == ("mysql", written)
+            ]
+            _need(len(tag) == 1, "typed NULL cast")
+            tag = tag[0]
+        close = closes[self.family, tag]
         closed, _ = self.take("syntax", "null_cast_close", close, original)
         self.expected_ranges.append(
             ("null_cast", original, opened["start"], closed["end"])
@@ -667,19 +1014,18 @@ class _Scalars(_State):
         operand, null = self.null_cast_operand(block, port_kind, original)
         if null:
             return operand, True, False
-        if (
-            self.family != "mysql"
-            or self.peek() != "cast_open"
-            or self.lexical[self.cursor][0]["subject"] != original
-        ):
-            return self.row_parse(block, port_kind), False, False
-        opened, _ = self.take("syntax", "cast_open", "CAST(", original)
-        operand, null = self.null_cast_operand(block, port_kind, original)
-        if not null:
-            operand = self.row_parse(block, port_kind)
-        closed, _ = self.take("syntax", "cast_close", " AS DECIMAL(19, 0))", original)
-        self.expected_ranges.append(("cast", original, opened["start"], closed["end"]))
-        return operand, null, True
+
+        def divisor():
+            nonlocal null
+            operand, null = self.null_cast_operand(block, port_kind, original)
+            return operand if null else self.row_parse(block, port_kind)
+
+        operand, cast = self.float_operand(original, divisor)
+        _need(
+            cast is None or self.family == "mysql" and cast == " AS DECIMAL(19, 0))",
+            "operand cast",
+        )
+        return operand, null, cast is not None
 
     def rereader(self):
         """A reader of values that the SQL writes again, which count once."""
@@ -708,9 +1054,8 @@ class _Scalars(_State):
         return again
 
     def compared_pair(self, original, role, read):
-        """Two values with their CASTs, each read by `read` with its side, and the operator
-        between them. MySQL
-        may answer an equality of a Float from an index by the bytes of the key, so it stands
+        """Two values with their CASTs, each read by `read` with its side, the operator
+        between them, their form and whether each ends in the binary COLLATE. MySQL may answer an equality of a Float from an index by the bytes of the key, so it stands
         there as one of these forms, which ``zero_form`` checks: as `zeros` (``a + 0e0 = b +
         0e0``), as `bounds` (``a >= b AND a <= b``), as both (`join`) or `listed`
         (``a IN (b, NULL)``)."""
@@ -720,28 +1065,52 @@ class _Scalars(_State):
             for side in (0, 1):
                 again = reread(lambda: read(side))
                 _need(
-                    encoded(again) == encoded(values[side])
-                    and self.canonical_zero(original) == zeroed,
+                    again == values[side] and self.canonical_zero(original) == zeroed,
                     "a Float equality of one pair",
                 )
                 if side == 0:
                     self.take("syntax", role, token, original)
 
         values = [read(0)]
+        collated = [self.collate(original)]
         zeroed = self.canonical_zero(original)
         _, token = self.take("syntax", role, subject=original)
         values.append(read(1))
+        collated.append(self.collate(original))
+        self.hidden_alike([value for value, _ in values], token)
+        columns = [
+            value
+            for value, _ in values
+            if value.get("kind", "reference") in {"reference", "capture"}
+        ]
+        if self.family == "mysql" and len(columns) == 2 and role != "equality_operator":
+            places = [self.node_expression(value)["position"] for value, _ in values]
+            if places[0] > places[1]:
+                # The second column of the author, which a value of the relation reads, stands
+                # first in the relation of an `in`.
+                values.reverse()
+                collated.reverse()
+                self.turned.append(original)
         _need(self.canonical_zero(original) == zeroed, "canonical zero of each value")
+        if token in {" = ", " <> "} and self.peek() == "float_comparison_bound":
+            # Two columns, each once in a COALESCE, which `twice_equal` reads in the text.
+            joined = " AND " if token == " = " else " OR "
+            self.take("syntax", "float_comparison_bound", joined, original)
+            written_again(token)
+            self.equality_coalesces -= 2
+            self.twice.append(original)
+            return values, token, None, collated
         if zeroed:
-            return values, token, "zeros"
+            return values, token, "zeros", collated
         if self.peek() == "float_comparison_null":
             self.take("syntax", "float_comparison_null", ", NULL)", original)
             _need(token in {" IN (", " NOT IN ("}, "listed Float")
             # The column stands first, whichever side of the test it is.
             values.sort(key=lambda item: self.node_expression(item[0])["position"])
-            return values, " = " if token == " IN (" else " <> ", "listed"
+            token = " = " if token == " IN (" else " <> "
+            return values, token, "listed", collated
         if self.peek() != "float_comparison_bound":
-            return values, token, None
+            return values, token, None, collated
         _need(token in {" >= ", " < "}, "bounds of a Float")
         joined, second, token = {
             " >= ": (" AND ", " <= ", " = "),
@@ -750,10 +1119,10 @@ class _Scalars(_State):
         self.take("syntax", "float_comparison_bound", joined, original)
         written_again(second)
         if self.peek() != "float_comparison_bound":
-            return values, token, "bounds"
+            return values, token, "bounds", collated
         self.take("syntax", "float_comparison_bound", joined, original)
         written_again(token, True)
-        return values, token, "join"
+        return values, token, "join", collated
 
     def zero_kind(self, node):
         """What a side of a Float equality is to MySQL's lookup of a zero."""
@@ -803,7 +1172,11 @@ class _Scalars(_State):
             if "slot" in bounds or not (value in rows or {*bounds} <= rows):
                 expected = None
             else:
-                expected = "upper" if value in {"row", "slot"} else "bounds"
+                # A paired range already compares its two bounds separately.
+                if value in {"row", "slot"}:
+                    expected = "upper"
+                else:
+                    expected = None if node.get("paired") else "bounds"
         elif not rows & {*kinds}:
             expected = None
         elif kinds == ["field"] * 2 and operator == " = ":
@@ -1067,19 +1440,36 @@ class _Scalars(_State):
             else node["value"]["expression"]
         )
 
+    def typed_parse(self, block, port_kind, repeated=False):
+        """One value and its range, with each `Decimal(...)` over it that writes no
+        SQL of its own, as the value has its type."""
+        start = self.lexical[self.cursor][0]["start"]
+        node = (
+            self.shared_tests(block, port_kind)
+            if not repeated and self.shares_tests()
+            else self._row_parse(block, port_kind, repeated=repeated)
+        )
+        end = self.lexical[self.cursor - 1][0]["end"]
+        for subject in self.bare_casts.get((start, end), ()):
+            self.expected_ranges.append(("cast", subject, start, end))
+            self.seen_expressions.add(subject["position"])
+            node = _decimal_cast(subject, node)
+        return node, (start, end)
+
     def row_parse(self, block, port_kind="stage_port", repeated=False):
         start = self.cursor
         # Whether a row is kept where the value is true (1) or false (-1), or neither alone.
         kept, role = self.kept, self.peek()
         self.kept = {"binary_open": kept, "not_open": -kept}.get(role, 0)
-        node = self._row_parse(block, port_kind, repeated=repeated)
+        node, _ = self.typed_parse(block, port_kind, repeated=repeated)
         self.kept = kept
         if "zeros" in node:
             node["kept"] = kept
         expression = node.get("expression")
         if expression is None and node["kind"] == "constant":
             expression = node["value"]["expression"]
-        if expression is not None:
+        # An `and` beside an `or` stands in a branch of it too.
+        if expression is not None and "shared" not in node:
             # A guard's later reads of an operand stand without the guards that
             # its first read holds.
             key = encoded([expression, self.in_guard_test, self.guard_repeats])
@@ -1168,6 +1558,23 @@ class _Scalars(_State):
                     "requirements": [("literal", expression, evidence["tag"])],
                 },
             }
+        if role == "decimal_recipe_text":
+            # An average that its column carries as a sum and a count.
+            _, text = self.take("syntax", "decimal_recipe_text")
+            node = self._row_parse(block, port_kind, repeated)
+            for index in range(2):
+                _, part = self.take(
+                    "syntax", "decimal_recipe_text", subject=node["expression"]
+                )
+                text += f"\0{node['expression']['position']}\0{part}"
+                if index == 0:
+                    second = self._row_parse(block, port_kind, True)
+                    _need({**second, "duplicate": repeated} == node, "average read")
+            end = self.lexical[self.cursor - 1][0]["end"]
+            self.expected_ranges.append(
+                ("decimal_recipe", node["expression"], start, end)
+            )
+            return {**node, "recipe": text}
         if role == "capture_scope":
             # A captured field: the reading body's own row, named by its alias.
             for test in self.open_tests:
@@ -1259,9 +1666,14 @@ class _Scalars(_State):
                     for site in set(self.seen_sites) - unsited:
                         del self.seen_sites[site]
                 self.guard_repeats = len(reads) > 1
-                reads.append(
-                    self.row_parse(block, port_kind, repeated=self.guard_repeats)
+                read, cast = self.float_operand(
+                    original,
+                    lambda: self.row_parse(
+                        block, port_kind, repeated=self.guard_repeats
+                    ),
                 )
+                _need(cast is None, "guarded Float operand cast")
+                reads.append(read)
                 self.guard_repeats = False
                 closed, _ = self.take("syntax", guard_role, text, original)
 
@@ -1319,28 +1731,76 @@ class _Scalars(_State):
             self.expected_ranges.append(("not", original, start, closed["end"]))
             return {"kind": "not", "expression": original, "operands": [operand]}
         if role == "between_open":
-            self.take("syntax", "between_open", "(", original)
-            reread = self.rereader()
-            value, value_cast = self.tested_operand(block, port_kind, original)
-            zeros = [self.canonical_zero(original)]
-            _, text = self.take("syntax", "between_operator", subject=original)
-            low, low_cast = self.tested_operand(block, port_kind, original)
-            if text == " >= ":
-                self.take("syntax", "float_comparison_bound", " AND ", original)
+            _, opening = self.take("syntax", "between_open", subject=original)
+            paired = opening == "(("
+            _need(opening == "(" or self.family == "mysql" and paired, "range opening")
+
+            def bound(signed=True):
+                if self.family == "mysql" and signed:
+                    operand, _ = self.null_cast_operand(block, port_kind, original)
+                    if operand is not None:
+                        return {**operand, "signed_null": True}, None
+                return self.tested_operand(block, port_kind, original)
+
+            def middle():
+                reread = self.rereader()
+                value, cast = self.tested_operand(block, port_kind, original)
+                return reread, value, cast, [self.canonical_zero(original)]
+
+            if paired:
+                low, low_cast = bound()
+                low_zero = self.canonical_zero(original)
+                _, text = self.take("syntax", "between_operator", " <= ", original)
+                reread, value, value_cast, zeros = middle()
+                _need(low_zero == zeros[0], "range lower zero")
+            else:
+                reread, value, value_cast, zeros = middle()
+                _, text = self.take("syntax", "between_operator", subject=original)
+                low, low_cast = bound(text == " BETWEEN ")
+            if paired or text == " >= ":
+                if paired:
+                    self.take("syntax", "between_separator", ") AND (", original)
+                else:
+                    self.take("syntax", "float_comparison_bound", " AND ", original)
                 again = reread(lambda: self.tested_operand(block, port_kind, original))
+                if paired:
+                    _need(
+                        zeros[0] == self.canonical_zero(original),
+                        "range canonical zero",
+                    )
+                marks = [
+                    {key for key in ("floated", "single") if item.pop(key, False)}
+                    for item in (value, again[0])
+                ]
+                floated = ["floated" in mark for mark in marks]
                 _need(
-                    encoded(again) == encoded((value, value_cast)) and not any(zeros),
+                    again == (value, value_cast) and (paired or not any(zeros)),
                     "a range of one value",
                 )
                 self.take("syntax", "between_operator", " <= ", original)
-                high, high_cast = self.tested_operand(block, port_kind, original)
-                closed, _ = self.take("syntax", "between_close", ")", original)
+                high, high_cast = bound(paired)
+                zero_form = "bounds"
+                if paired:
+                    high_zero = self.canonical_zero(original)
+                    _need(not zeros[0] or high_zero, "range upper zero")
+                    zero_form = "zeros" if zeros[0] else "upper" if high_zero else None
+                closed, _ = self.take(
+                    "syntax", "between_close", "))" if paired else ")", original
+                )
                 self.expected_ranges.append(("between", original, start, closed["end"]))
+                split = floated[0] != floated[1]
+                if paired and not split:
+                    self.hidden_alike([value, low, high])
+                # The two reads of a range of two tests are an exact one and its Float.
+                kept = marks[floated.index(False)] if split else marks[0]
+                again = marks[floated.index(True)] if split else marks[1]
+                _need(again == ({"floated"} if split else kept), "a range read twice")
                 return {
                     "kind": "between",
                     "expression": original,
-                    "zeros": "bounds",
-                    "operands": [value, low, high],
+                    **({"split": floated} if split else {"zeros": zero_form}),
+                    **({"paired": True} if paired else {}),
+                    "operands": [value | dict.fromkeys(kept, True), low, high],
                     "casts": [value_cast, low_cast, high_cast],
                 }
             # PostgreSQL's lower bound is a b_expr: no COLLATE outside parentheses.
@@ -1352,10 +1812,11 @@ class _Scalars(_State):
             zeros.append(self.canonical_zero(original))
             separator = ") AND " if collated else " AND "
             self.take("syntax", "between_separator", separator, original)
-            high, high_cast = self.tested_operand(block, port_kind, original)
+            high, high_cast = bound()
             zeros.append(self.canonical_zero(original))
             # The sum of the upper bound alone keeps MySQL from taking the two for one value.
             _need(zeros in ([zeros[0]] * 3, [False, False, True]), "range zeros")
+            self.hidden_alike([value, low, high])
             closed, _ = self.take("syntax", "between_close", ")", original)
             self.expected_ranges.append(("between", original, start, closed["end"]))
             return {
@@ -1398,17 +1859,24 @@ class _Scalars(_State):
             }
         if role == "membership_open":
             self.take("syntax", "membership_open", "(", original)
-            pair, spelled, zeros = self.compared_pair(
+            pair, spelled, zeros, _ = self.compared_pair(
                 original,
                 "membership_operator",
-                lambda _: self.equality_side(
-                    original, lambda: self.coalesced_operand(block, port_kind, original)
+                lambda side: (
+                    self.equality_side(
+                        original,
+                        lambda: self.coalesced_operand(block, port_kind, original),
+                    )
+                    if side
+                    else self.tested_operand(block, port_kind, original)
                 ),
             )
             token = spelled
             if spelled in {" = ", " <> "}:
                 # `in` of one option, written as the equality that it is.
-                _need(zeros is not None, "membership spelling")
+                _need(
+                    zeros is not None or original in self.twice, "membership spelling"
+                )
                 token = " NOT IN (" if spelled == " <> " else " IN ("
                 zeros = "equality" if zeros == "zeros" else zeros
             _need(token in {" IN (", " NOT IN ("}, "membership spelling")
@@ -1417,7 +1885,8 @@ class _Scalars(_State):
                 self.take("syntax", "membership_separator", ", ", original)
                 pair.append(
                     self.equality_side(
-                        original, lambda: self.row_parse(block, port_kind)
+                        original,
+                        lambda: self.coalesced_operand(block, port_kind, original),
                     )
                 )
                 _need(
@@ -1425,6 +1894,7 @@ class _Scalars(_State):
                     "canonical zero of each value",
                 )
             operands, casts = map(list, zip(*pair, strict=True))
+            self.hidden_alike(operands)
             closing = "))" if token == spelled else ")"
             closed, _ = self.take("syntax", "membership_close", closing, original)
             self.expected_ranges.append(("membership", original, start, closed["end"]))
@@ -1463,13 +1933,13 @@ class _Scalars(_State):
             return {
                 "kind": "cast",
                 "expression": original,
-                "operator": "int_to_text" if text_cast else "int_to_float",
+                "operator": "int_to_text" if text_cast else "to_float",
                 "operands": [operand],
             }
         if role == "scalar_call_open":
             _, opening = self.take("syntax", "scalar_call_open", subject=original)
             self.call_argument_depth[0] += 1
-            widened = False
+            widened, restated, nulls = False, False, list[str]()
             casts = None
             ordinary = {
                 "postgres": {
@@ -1698,16 +2168,25 @@ class _Scalars(_State):
                     stand_ins = [first, close]
                 name = "same_value"
             elif opening == "(" and self.family == "mysql":
-                pair, token, zeros = self.compared_pair(
+                pair, token, zeros, _ = self.compared_pair(
                     original,
                     "scalar_call_separator",
                     lambda _: self.tested_operand(block, port_kind, original),
                 )
                 operands, casts = map(list, zip(*pair, strict=True))
-                _need(
-                    token == (" = " if zeros == "bounds" else " <=> "),
-                    "same_value spelling",
-                )
+                written = self.document["sql"].encode()
+                written = written[
+                    start : self.lexical[self.cursor][0]["start"]
+                ].decode()
+                restated = token == " = " and zeros is None
+                if restated:
+                    one, other = written[1:].split(" = ")
+                    self.restated.append((one, other))
+                else:
+                    _need(
+                        token == (" = " if zeros == "bounds" else " <=> "),
+                        "same_value spelling",
+                    )
                 name, close = "same_value", ")"
             elif opening == "(":
                 # PostgreSQL concat, same_value and matches differ at the separator.
@@ -1826,11 +2305,11 @@ class _Scalars(_State):
                     "CAST(CHAR_LENGTH(": "len",
                     "CAST(sign(": "sign",
                     "CAST(SIGN(": "sign",
-                    "CAST(EXTRACT(YEAR FROM ": "year",
-                    "CAST(EXTRACT(MONTH FROM ": "month",
-                    "CAST(EXTRACT(DAY FROM ": "day",
-                    "CAST(EXTRACT(HOUR FROM ": "hour",
-                    "CAST(EXTRACT(MINUTE FROM ": "minute",
+                    "CAST(date_part('year', ": "year",
+                    "CAST(date_part('month', ": "month",
+                    "CAST(date_part('day', ": "day",
+                    "CAST(date_part('hour', ": "hour",
+                    "CAST(date_part('minute', ": "minute",
                     "CAST(YEAR(": "year",
                     "CAST(MONTH(": "month",
                     "CAST(DAY(": "day",
@@ -1845,7 +2324,7 @@ class _Scalars(_State):
                     if self.family == "postgres" and name == "len"
                     else "CAST(CHAR_LENGTH("
                     if name == "len"
-                    else "CAST(EXTRACT(" + name.upper() + " FROM "
+                    else "CAST(date_part('" + name + "', "
                     if self.family == "postgres"
                     and name in {"year", "month", "day", "hour", "minute"}
                     else "CAST(sign("
@@ -1869,7 +2348,25 @@ class _Scalars(_State):
                 else:
                     name = ordinary.get(opening)
                     _need(name is not None, "closed scalar call spelling")
-                    first, widened = self.widened_operand(block, port_kind, original)
+                    first, null = None, False
+                    if name == "abs" or name == "nullif" and self.family == "mysql":
+                        first, null = self.null_cast_operand(
+                            block,
+                            port_kind,
+                            original,
+                            nulls if name == "nullif" else "Decimal",
+                        )
+                    if not null:
+                        first, widened = self.widened_operand(
+                            block, port_kind, original
+                        )
+                        # A database takes the abs of a bare NULL for a binary64.
+                        _need(
+                            name != "abs"
+                            or first["kind"] != "constant"
+                            or first["value"]["value"] is not None,
+                            "typed NULL cast",
+                        )
                     _need(not widened or name == "abs", "int8 widening")
                     operands = [first]
                     while self.peek() == "scalar_call_separator":
@@ -1890,8 +2387,10 @@ class _Scalars(_State):
                 "operands": operands,
                 "casts": casts,
                 "widened": name == "abs" and widened,
+                "null_cast": nulls[0] if nulls else None,
                 "stand_ins": stand_ins,
                 "coalesced": coalesced,
+                "restated": restated,
                 "text_cast": close
                 if opening in {"CAST(CAST(NULLIF(", "CAST(CONCAT(", "CAST(REPLACE("}
                 else None,
@@ -2057,8 +2556,9 @@ class _Scalars(_State):
             }
             self.open_tests.append(test)
             operand, operand_cast = self.equality_side(
-                original, lambda: self.row_parse(block, port_kind)
+                original, lambda: self.coalesced_operand(block, port_kind, original)
             )
+            collated = [self.collate(original)]
             zeros = [self.canonical_zero(original)]
             _, token = self.take("syntax", "in_operator", subject=original)
             _need(token in {" IN (", " NOT IN ("}, "membership read spelling")
@@ -2075,6 +2575,7 @@ class _Scalars(_State):
             (use, scope, column_token, column), column_cast = self.equality_side(
                 original, read_column
             )
+            collated.append(self.collate(original))
             zeros.append(self.canonical_zero(original))
             self.take("syntax", "in_from", " FROM ", original)
             producer = self.lexical[self.cursor][0]["subject"]
@@ -2119,15 +2620,16 @@ class _Scalars(_State):
                 "zeros": zeros,
                 "casts": [operand_cast, column_cast],
                 "column": source_body["outgoing"][0]["realization"],
+                "collated": collated,
                 "inline": inline,
             }
         _need(role in {"binary_open", "comparison_open"}, "row expression node")
         self.take("syntax", role, "(", original)
         widened = left_cast = right_cast = decimal = False
-        zeros, casts = None, [None, None]
+        zeros, casts, collated = None, [None, None], [False]
         if role == "comparison_open":
             operator_role = "comparison_operator"
-            pair, token, zeros = self.compared_pair(
+            pair, token, zeros, collated = self.compared_pair(
                 original,
                 operator_role,
                 lambda _: self.tested_operand(block, port_kind, original),
@@ -2169,6 +2671,7 @@ class _Scalars(_State):
             else:
                 _need(token in self.COMPARISON_TOKENS, "operator")
             kind, enclosure = "comparison", "comparison"
+        _need(kind == "comparison" or not any(collated), "operand collation")
         _need(not decimal or token == " DIV ", "decimal divisor")
         _need(not widened or kind == "arithmetic", "int8 widening")
         _need(not widened or self.family != "mysql" or token == " % ", "remainder cast")
@@ -2179,6 +2682,7 @@ class _Scalars(_State):
             "expression": original,
             "operator": token,
             "operands": [left, right],
+            **({"collated": collated} if kind == "comparison" else {}),
             "widened": widened,
             "null_casts": [left_cast, right_cast],
             **({"zeros": zeros} if kind == "comparison" else {}),
@@ -2196,8 +2700,8 @@ class _Scalars(_State):
         ]
 
     def decimal_digits(self, item):
-        """The (precision, scale) of one exact number: a Decimal's own, the digits of an
-        Int literal written in the operation, and 19 for every other Int."""
+        """The (precision, scale) of one exact number: a Decimal's own, the written
+        digits of an Int literal, and 19 for every other Int, a constant's included."""
         if item.get("null"):
             return 0, 0
         if item["tag"] == "Decimal":
@@ -2213,7 +2717,9 @@ class _Scalars(_State):
             return digits["precision"], digits["scale"]
         _need(item["tag"] == "Int", "exact number")
         literal = item.get("value")
-        return (19 if literal is None else len(str(abs(literal["value"])))), 0
+        if literal is None or literal["value"] in self.declared_ints:
+            return 19, 0
+        return len(str(abs(literal["value"]))), 0
 
     def mysql_words(self, operator, operands):
         """The words of nine digits that MySQL computes in: a source column has its
@@ -2235,24 +2741,65 @@ class _Scalars(_State):
             return -(-factors // 9) + sum(-(-scale // 9) for scale in places)
         return summed - (-max(places) // 9)
 
-    def decimal_conversion(self, node, result):
+    def plain_texts(self, node, operands):
+        """PostgreSQL writes no COLLATE after a Text literal of a comparison whose
+        other values give the collation: any one for an equality, and for an order
+        one that sorts by code points.
+        """
+        operator = node.get("operator")
+        equality = node["kind"] == "membership" or operator in {" = ", " <> "}
+        order = node["kind"] == "between" or operator in {" < ", " <= ", " > ", " >= "}
+        pairs = list(zip(node.get("operands", ()), operands, strict=False))
+        beside = [
+            item["tag"] == "Text" and item["domain"]["collation"]
+            for child, item in pairs
+            if child["kind"] != "constant"
+        ]
+        given = equality or order and set(beside) <= CODE_POINT_COLLATIONS
+        plain = self.family == "postgres" and given and beside and all(beside)
+        for child, item in pairs:
+            literal = item.get("value") if child["kind"] == "constant" else None
+            if literal and literal["tag"] == "Text" and literal["value"] is not None:
+                _need(
+                    literal["civil"] or literal.get("plain", False) == bool(plain),
+                    "text literal collation",
+                )
+
+    def decimal_conversion(self, node, result, operands):
         """The conversion of one resolved operation, which fails where a value may
         not fit its type. Arithmetic that other arithmetic reads is exact without
-        one and has it only for that failure.
+        one and has it only for that failure. PostgreSQL computes every other one
+        exactly too: without its conversion it is `untyped`, and so is what hands
+        it on; no result of the statement is.
         """
+        handed = any(item.get("untyped") for item in operands)
+        if handed and result["tag"] == "Decimal":
+            result["untyped"] = node.get("decimal_cast") is None
+        else:
+            _need(
+                not handed or result["tag"] in {"Bool", "Int", "Float"},
+                "a value that shows an operand without its type",
+            )
         cast = node.get("decimal_cast")
         checked = result.get("checked_decimal")
+        if node.get("unwritten"):
+            return
         same = result.pop("decimal_same", False)
-        bare = node["kind"] == "arithmetic" and node.get("inner") and not checked
+        bare = node["kind"] == "arithmetic" and node.get("inner")
+        bare = bare and not (checked or node.get("recipe"))
         if checked is None or bare or same:
             _need(cast is None, "repeated Decimal conversion")
+            return
+        if cast is None and not checked and node["kind"] != "cast":
+            _need(self.family == "postgres", "Decimal conversion")
+            result["untyped"] = True
             return
         precision, scale = self.decimal_digits(result)
         if self.family == "postgres":
             close = f" AS pg_catalog.numeric({precision}, {scale}))"
         elif checked:
             returning = f"RETURNING DECIMAL({precision},{scale}) ERROR ON ERROR"
-            close = f" AS JSON), '$' {returning})"
+            close = f" AS JSON), _utf8mb4'$' {returning})"
         else:
             close = f" AS DECIMAL({precision},{scale}))"
         guarded = self.family == "mysql" and checked
@@ -2284,35 +2831,47 @@ class _Scalars(_State):
             return found[0] and found[2]
         return name != "nullif" and all(found)
 
+    @staticmethod
+    def known_number(node, parts, nulls):
+        """What an operation gives for the numbers among its parts, None for any other."""
+        numbers = [part for part in parts if type(part) in {int, float}]
+        if node["kind"] == "scalar_call" and node["name"] == "coalesce":
+            first = next(
+                (part for part, null in zip(parts, nulls, strict=True) if not null),
+                None,
+            )
+            return first if type(first) in {int, float} else None
+        if len(numbers) != len(parts):
+            return None
+        match node["kind"], node.get("operator"), numbers:
+            case "sign", "-", [number]:
+                return -number
+            case "sign", "+", [number]:
+                return number
+            case "arithmetic", " + ", [left, right]:
+                return left + right
+            case "arithmetic", " - ", [left, right]:
+                return left - right
+            # A product of fractions could be too small for a Float.
+            case "arithmetic", " * ", [left, right] if left % 1 == right % 1 == 0:
+                return left * right
+        return None
+
     def left_out(self, node, result, operands, limits):
-        """`left_out_column` of an operation over its resolved operands."""
+        """`left_out_column` of an operation over its resolved operands: a number where a
+        literal or `coalesce` gives one, and no `+`, `-` or `*` of such can fail."""
         parts = [item.get("left_out", (None, None))[limits] for item in operands]
         if None in parts:
             return None
         nulls = [part == "null" for part in parts]
-        kind = node["kind"]
-        if kind in {"sign", "arithmetic", "comparison", "not", "cast"}:
-            null = any(nulls)
-        elif kind == "logical":
-            null = all(nulls)
-        elif kind == "between":
-            null = nulls[0]
-        elif kind == "membership":
-            null = node.get("constant") is None and nulls[0]
-        elif kind == "conditional":
-            # MySQL takes one of a Date or a Timestamp for a value that is never NULL.
-            plain = {"Int", "Float", "Decimal", "Text", "Bool"}
-            null = result["tag"] in plain and nulls[0] and nulls[2]
-        elif kind == "scalar_call" and node["name"] == "nullif":
-            null = nulls[0]
-        else:
-            null = (
-                kind == "scalar_call"
-                and node["name"] not in {"coalesce", "same_value", "now"}
-                and any(nulls)
-            )
+        null = null_result(node, nulls, mysql_tag=result["tag"])
         if null:
             return "null"
+        number = None
+        if result["tag"] in {"Int", "Float"}:
+            number = self.known_number(node, parts, nulls)
+        if number is not None and abs(number) <= 2**53:
+            return number
         # The least Int has no quotient by -1, which a literal divisor leaves unguarded.
         least = node.get("operator") == " DIV " and all(
             low <= bound <= high
@@ -2377,9 +2936,14 @@ class _Scalars(_State):
                 else {"tag": civil, "nullable": False, **self.civil_carrier(civil)}
             )
             _need(civil is None or operand, "civil literal outside a test")
+            _need(
+                not value.get("plain") or operand, "text literal without its collation"
+            )
             if value["tag"] == "Int":
                 _need(type(value["value"]) is int, "Int literal proof")
                 realization["proven_int_range"] = (value["value"], value["value"])
+                if _reads_slot(node):
+                    realization["varies"] = True
             if not node.get("duplicate"):
                 for kind, subject, tag in value["requirements"]:
                     self.row_generated.append(
@@ -2396,7 +2960,7 @@ class _Scalars(_State):
                 **realization,
                 "root": value["expression"],
                 "value": value,
-                "left_out": ("value", "value"),
+                "left_out": (_whole(value),) * 2,
             }
         if node["kind"] == "reference" and node.get("frame") is not None:
             # S6: one column of the row an enclosing `any` read scans.
@@ -2432,6 +2996,7 @@ class _Scalars(_State):
                 **read["realization"],
                 "root": node["expression"],
                 "read": read,
+                "untyped": read.get("untyped", False),
                 "strict": read["realization"]["nullable"] is not True,
                 "proof": read["realization"]["nullable"] is False,
             }
@@ -2478,9 +3043,10 @@ class _Scalars(_State):
                 )
             self.row_rules[node["expression"]["position"]] = "R01"
             return {
-                **read["realization"],
+                **self.averaged_read(node, read["realization"]),
                 "root": node["expression"],
                 "read": read,
+                "untyped": read.get("untyped", False),
                 "literal": read.get("literal"),
                 "derived": read.get("derived"),
                 "strict": read.get("strict", False)
@@ -2599,6 +3165,7 @@ class _Scalars(_State):
                 "operands": [],
                 "kind": "scalar",
                 "strict": False,
+                "untyped": node["read"].get("untyped", False),
             }
         if node["kind"] == "relation_membership":
             # Three-valued membership is nullable; the read precedes its operand.
@@ -2611,7 +3178,8 @@ class _Scalars(_State):
                 node["operands"][0], incoming, alias, owner, scopes, context
             )
             column = node["column"]
-            self.zero_form(node, left["tag"])
+            constant = node["operands"][0]["kind"] in {"constant", "parameter"}
+            self.text_equality([None if constant else left, column], node["collated"])
 
             def text_carrier(item):
                 # The family's one admitted Text profile at any width its
@@ -2699,10 +3267,18 @@ class _Scalars(_State):
             (1, 0, 2) if node["kind"] == "conditional" else range(len(node["operands"]))
         )
         resolved_operands = {}
-        if self.having_context[0] is not None and self.within(
-            self.cause(original), self.cause(self.having_context[0][0])
+        if (
+            self.having_context[0] is not None
+            and not node.get("unwritten")
+            and self.within(self.cause(original), self.cause(self.having_context[0][0]))
         ):
-            authored = [self.node_expression(child) for child in node["operands"]]
+            # An argument that a rounded quotient takes with it has no token.
+            authored = [
+                reference
+                for child in node["operands"]
+                if (reference := self.node_expression(child)) is None
+                or (reference["kind"], reference["position"]) in self.provenance
+            ]
             siblings = tuple(
                 self.cause(reference)
                 for reference in authored
@@ -2725,7 +3301,10 @@ class _Scalars(_State):
                         )
                     )
         for position in order:
-            node["operands"][position]["inner"] = node["kind"] == "arithmetic"
+            joined = bool(node.get("recipe") or node.get("unwritten"))
+            node["operands"][position].update(
+                inner=node["kind"] == "arithmetic" and not joined, taken=joined
+            )
             resolved_operands[position] = self.row_resolve(
                 node["operands"][position],
                 incoming,
@@ -2739,9 +3318,10 @@ class _Scalars(_State):
             resolved_operands[position] for position in range(len(node["operands"]))
         ]
         self.civil_operands(node, operands)
+        self.float_operands(node, operands)
         tags = tuple(item["tag"] for item in operands)
         if "zeros" in node:
-            self.float_equality(node, tags[0])
+            self.float_equality(node, "Float" if "Float" in tags else tags[0])
         # Upstream NULL evidence is preserved, never strengthened here: an operator
         # result is not independently derivable, so it stays None and only a claim
         # of NON_NULL over a nullable operand is rejected later.
@@ -2769,13 +3349,6 @@ class _Scalars(_State):
                 )
             )
 
-        def civil_pair(left, right):
-            return {left["tag"], right["tag"]} == {"Date", "Timestamp"} and all(
-                {key: item[key] for key in ("storage", "domain")}
-                == self.civil_carrier(item["tag"])
-                for item in (left, right)
-            )
-
         def exact_numbers(values):
             """Decimals and Ints compare by their values, whatever their digits."""
             concrete = [item for item in values if not item.get("null")]
@@ -2785,6 +3358,13 @@ class _Scalars(_State):
                 or item["tag"] == "Decimal"
                 and self.decimal_digits(item)
                 for item in concrete
+            )
+
+        def civil_pair(left, right):
+            return {left["tag"], right["tag"]} == {"Date", "Timestamp"} and all(
+                {key: item[key] for key in ("storage", "domain")}
+                == self.civil_carrier(item["tag"])
+                for item in (left, right)
             )
 
         def membership_matches(first, value):
@@ -2957,33 +3537,13 @@ class _Scalars(_State):
                 )
             return self.row_bool(nullable)
 
-        def decimal_result(whole, scale, values):
-            """A Decimal of `whole` integer digits and `scale` places over the
-            digits of `values`: 38 digits, or the most that one of them has."""
-            most = max([38, *(precision for precision, _ in values)])
-            precision = max(whole + scale, 1)
-            _need(
-                scale <= most and (self.family == "postgres" or scale <= 30),
-                "Decimal result scale",
-            )
-            digits = {"precision": min(precision, most), "scale": scale}
-            return {
-                "tag": "Decimal",
-                "storage": {
-                    "kind": "pg_numeric" if self.family == "postgres" else "my_decimal",
-                    **digits,
-                },
-                "nullable": nullable,
-                "domain": {"kind": "decimal", **digits},
-                "checked_decimal": precision > most,
-            }
-
         def decimal_branches(values):
             digits = [self.decimal_digits(item) for item in values]
-            result = decimal_result(
+            result = self.decimal_result(
                 max(precision - scale for precision, scale in digits),
                 max(scale for _, scale in digits),
                 digits,
+                nullable,
             )
             own = (result["domain"]["precision"], result["domain"]["scale"])
             # A value of exactly this type needs no conversion, and no other does.
@@ -2998,6 +3558,17 @@ class _Scalars(_State):
         def static_literal(value):
             literal = value.get("value") or value.get("literal")
             return None if literal is None else literal.get("value")
+
+        def fraction_written(fraction, places, mode=HALF_AWAY):
+            """One rounded fraction: its type, and its SQL where it is written."""
+            result, places = self.fraction_result(fraction, places, mode, nullable)
+            if node.get("unwritten"):
+                result["fraction"] = fraction
+            else:
+                text = self.fraction_text(fraction, places, mode)
+                _need(node.get("recipe") == text, "Decimal fraction SQL")
+            result["checked_division"] = self.zero_divisor(fraction)
+            return result
 
         def columns(first, second):
             """The types of two operands that are columns."""
@@ -3081,6 +3652,22 @@ class _Scalars(_State):
                         "domain": {"kind": "finite_float", "format": "binary64"},
                     }
                 _need(value["tag"] == "Decimal", "Decimal round operand")
+                if node.get("recipe"):
+                    scale = 0 if len(operands) == 1 else static_literal(operands[1])
+                    mode = (
+                        HALF_AWAY if len(operands) < 3 else static_literal(operands[2])
+                    )
+                    _need(
+                        len(operands) <= 3
+                        and type(scale) is int
+                        and -30 <= scale <= 30
+                        and mode in ROUNDINGS,
+                        "Decimal round arguments",
+                    )
+                    assert type(mode) is str
+                    return fraction_written(
+                        self.fraction_of(node, operands), scale, mode
+                    )
                 precision, places = self.decimal_digits(value)
                 scale = 0 if len(operands) == 1 else static_literal(operands[1])
                 _need(
@@ -3095,7 +3682,9 @@ class _Scalars(_State):
                 assert type(scale) is int
                 # A dropped place can carry into one more integer digit.
                 whole = precision - places + (scale < places)
-                return decimal_result(whole, max(scale, 0), [(precision, places)])
+                return self.decimal_result(
+                    whole, max(scale, 0), [(precision, places)], nullable
+                )
             if name == "date_trunc":
                 _need(
                     self.family == "postgres" and len(operands) == 2,
@@ -3213,8 +3802,9 @@ class _Scalars(_State):
                         node["stand_ins"] == [f", {first}) = COALESCE(", f", {last}))"],
                         "null-safe key constants",
                     )
-                # MySQL has no column to look up by where both operands take the zero.
-                if node["zeros"] is None:
+                # MySQL has no column to look up by where both operands take the zero, and no `<=>`
+                # where the SQL has the equality of the two.
+                if node["zeros"] is None and not node["restated"]:
                     self.same_values.append((columns(0, 1), node["coalesced"]))
                 return self.row_bool(False)
             if (
@@ -3242,6 +3832,20 @@ class _Scalars(_State):
                     else None
                 ),
                 "nullif text cast",
+            )
+            # MySQL types a NULLIF as its first value, which a bare NULL is none of.
+            _need(
+                node.get("null_cast")
+                == (
+                    {"Bool": "Int"}.get(carrier["tag"], carrier["tag"])
+                    if name == "nullif"
+                    and self.family == "mysql"
+                    and operands[0].get("null")
+                    and carrier is not None
+                    and carrier["tag"] in {"Bool", "Int", "Decimal", "Float", "Text"}
+                    else None
+                ),
+                "nullif NULL cast",
             )
             if name in {"coalesce", "nullif"}:
                 _need(
@@ -3319,9 +3923,11 @@ class _Scalars(_State):
             if name == "abs" and len(operands) == 1:
                 _need(
                     operands[0]["tag"] in {"Int", "Float", "Decimal"}
-                    and not operands[0].get("null"),
+                    or operands[0].get("null"),
                     "abs operand",
                 )
+                if operands[0].get("null"):
+                    return operands[0]
                 if operands[0]["tag"] == "Int":
                     low, high = self.row_interval(operands[0])
                     return self.row_int(
@@ -3499,23 +4105,31 @@ class _Scalars(_State):
                 _need(not any(item.get("null") for item in operands), "Decimal NULL")
                 _need(
                     self.family == "postgres"
+                    or node.get("unwritten")
+                    or node["operator"] in {" / ", " % "}
                     or self.mysql_words(node["operator"], operands) <= 9,
                     "Decimal words",
                 )
                 digits = [self.decimal_digits(item) for item in operands]
                 (left, left_scale), (right, right_scale) = digits
-                if node["operator"] == " * ":
-                    result = decimal_result(
+                if node["operator"] == " / ":
+                    result = fraction_written((("quotient", *operands), []), None)
+                elif node["operator"] == " % ":
+                    result = self.remainder(node, operands, nullable)
+                elif node["operator"] == " * ":
+                    result = self.decimal_result(
                         left - left_scale + right - right_scale,
                         left_scale + right_scale,
                         digits,
+                        nullable,
                     )
                 else:
                     _need(node["operator"] in {" + ", " - "}, "Decimal operator")
-                    result = decimal_result(
+                    result = self.decimal_result(
                         max(left - left_scale, right - right_scale) + 1,
                         max(left_scale, right_scale),
                         digits,
+                        nullable,
                     )
             elif all(item["tag"] == "Float" for item in operands):
                 values = []
@@ -3728,7 +4342,11 @@ class _Scalars(_State):
                         for item in operands[1:]
                     )
                     or exact_numbers(operands)
-                    or all(compatible(operands[0], item) for item in operands[1:])
+                    or node.get("split")
+                    or all(
+                        compatible(operands[0], item) or civil_pair(operands[0], item)
+                        for item in operands[1:]
+                    )
                 )
                 and (
                     operands[0]["tag"] in self.COMPARABLE
@@ -3791,7 +4409,7 @@ class _Scalars(_State):
                 first = next((item for item in operands if not item.get("null")), None)
                 _need(
                     first is not None
-                    and first["tag"] in self.COMPARABLE
+                    and first["tag"] in {*self.COMPARABLE, "UUID"}
                     and (
                         exact_numbers(operands)
                         or all(membership_matches(first, item) for item in operands[1:])
@@ -3802,12 +4420,37 @@ class _Scalars(_State):
                 for i in range(1, len(operands)):
                     equate(0, i)
         elif node["kind"] == "cast":
+            tag = operands[0]["tag"]
             _need(
-                operands[0]["tag"] == "Int" and not operands[0].get("null"),
+                not operands[0].get("null")
+                and (
+                    tag == "Int"
+                    or tag == "Decimal"
+                    and node["operator"] != "int_to_text"
+                ),
                 "cast operand",
             )
-            self.row_interval(operands[0])
-            if node["operator"] == "int_to_text":
+            if tag == "Int":
+                self.row_interval(operands[0])
+            if node["operator"] == "to_decimal":
+                source, places = self.decimal_digits(operands[0])
+                cast = node.get("decimal_cast")
+                if cast is None:
+                    _need(tag == "Decimal", "cast of an Int without its SQL")
+                    digits = (source, places)
+                else:
+                    digits = _cast_digits(cast[1])
+                    _need(
+                        (tag, source, places) != ("Decimal", *digits), "needless cast"
+                    )
+                precision, scale = digits
+                _need(places <= scale, "cast that drops decimal places")
+                result = {
+                    **self.decimal_result(precision - scale, scale, [digits], nullable),
+                    "checked_decimal": source - places > precision - scale,
+                    "decimal_same": cast is None,
+                }
+            elif node["operator"] == "int_to_text":
                 mysql = self.family == "mysql"
                 result = {
                     "tag": "Text",
@@ -3824,26 +4467,27 @@ class _Scalars(_State):
                     },
                 }
             else:
-                _need(node["operator"] == "int_to_float", "cast operation")
-                result = {
-                    "tag": "Float",
-                    "storage": {
-                        "kind": "pg_float8"
-                        if self.family == "postgres"
-                        else "my_double"
-                    },
-                    "nullable": nullable,
-                    "domain": {"kind": "finite_float", "format": "binary64"},
-                }
+                _need(node["operator"] == "to_float", "cast operation")
+                self.decimal_digits(operands[0])
+                result = {**self.float_carrier(), "nullable": nullable}
         elif node["kind"] == "scalar_call":
             result = scalar_result(node["name"])
         else:
             comparison_pair(operands[0], operands[1], node["operator"])
+            self.text_equality(
+                [
+                    None if side["kind"] in {"constant", "parameter"} else operand
+                    for side, operand in zip(node["operands"], operands, strict=True)
+                ]
+                if node["operator"] in {" = ", " <> "}
+                else [None],
+                node["collated"],
+            )
             result = self.row_bool(nullable)
             if node["operator"] in {" = ", " <> "}:
                 equate(0, 1)
         if node.get("casts") is not None:
-            equality = node["kind"] == "between" or (
+            equality = (node["kind"] == "between" and not node.get("split")) or (
                 node["kind"] != "arithmetic"
                 and len(operands) == 2
                 and node.get("operator")
@@ -3852,11 +4496,20 @@ class _Scalars(_State):
             constants = [
                 at
                 for at, item in enumerate(node["operands"])
-                if item["kind"] == "constant" or not equality
+                if _fixed(item) or not equality
             ]
             self.equality_casts(operands, node["casts"], constants)
-        self.decimal_conversion(node, result)
-        _need(self.source_within(original, owner))
+            self.single_side(node, operands)
+            _need(
+                not any(item.get("hidden") for item in node["operands"])
+                or all(item["tag"] in HIDDEN_COMPARISONS for item in operands),
+                "a hidden key",
+            )
+        if node.get("unwritten") and "fraction" not in result:
+            result["fraction"] = self.fraction_of(node, operands)
+        self.decimal_conversion(node, result, operands)
+        self.plain_texts(node, operands)
+        _need(node.get("unwritten") or self.source_within(original, owner))
         spelling = (
             {"callable": node["name"], "namespace": "callable"}
             if node["kind"] == "scalar_call"
@@ -3868,6 +4521,7 @@ class _Scalars(_State):
             if node["kind"] in {"sign", "null_test"}
             else self.ROW_OPERATORS[node["operator"]]
         )
+        ranked = node["kind"] == "comparison" and self.first_rank(node, operands)
         generated_subject = (
             ("opaque", node["kind"])
             if node["kind"] in {"scalar_call", "conditional", "not", "cast", "between"}
@@ -3876,15 +4530,25 @@ class _Scalars(_State):
         evidence = (
             spelling
             if type(spelling) is dict or spelling is None
+            else ("either", [[{"operator": name}] for name in ("==", spelling)])
+            if ranked
             else {"operator": spelling}
         )
         if result.get("checked"):
             evidence = [evidence, {"overflow": TARGET_CHECKED}]
         elif result.get("checked_binary64"):
             evidence = [evidence, *result["checked_binary64"]]
-        elif result.get("checked_decimal"):
-            overflow = {"overflow": "target_checked_decimal_overflow"}
-            evidence = [overflow] if evidence is None else [evidence, overflow]
+        elif result.get("checked_decimal") or result.get("checked_division"):
+            evidence = [] if evidence is None else [evidence]
+            if result.get("checked_decimal"):
+                evidence.append({"overflow": "target_checked_decimal_overflow"})
+            if result.get("checked_division"):
+                evidence.append({"overflow": "target_checked_decimal_division"})
+        for item in operands:
+            read = item.get("value") or {}
+            if read.get("slot") is not None and read["tag"] == "Decimal":
+                test = node["kind"] in {"comparison", "between", "membership"}
+                _need(read["compared"] == test, "Decimal slot type")
         self.row_generated[slot] = (
             kind,
             generated_subject,
@@ -3926,9 +4590,18 @@ class _Scalars(_State):
             result_strict = False
         elif node["kind"] == "scalar_call" and node["name"] == "same_value":
             result_strict = True
+        # A `/` or `%` is never None only by a number other than 0 that the query
+        # writes in that place.
+        divides = node["kind"] == "arithmetic" and node["operator"].strip() in {
+            "/",
+            "//",
+            "DIV",
+            "%",
+        }
+        written = operands[1].get("value") if divides else None
+        by_number = not divides or bool(written and written.get("value"))
         # The semantic NON_NULL proof a carried computed value may claim mirrors
-        # the let value's own typing, not physical strictness: comparison,
-        # logical, arithmetic and BETWEEN results stay UNKNOWN there.
+        # the let value's own typing, not physical strictness.
         proofs = [item.get("proof", item["nullable"] is False) for item in operands]
         if node["kind"] == "conditional":
             result_proof = proofs[0] and proofs[2]
@@ -3943,26 +4616,28 @@ class _Scalars(_State):
         elif node["kind"] == "scalar_call" and node["name"] == "same_value":
             result_proof = True
         else:
-            result_proof = node["kind"] in {
-                "sign",
-                "not",
-                "cast",
-                "membership",
-                "scalar_call",
-            } and all(proofs)
+            result_proof = all(proofs) and by_number
         # The nullability the semantic rules give this operation, which the
         # emitter keeps but publishes only on a final column; a SET operand
-        # that is no final column reads it (set_realization). A binary
-        # operation or BETWEEN is unknown, nullable over a NULL operand; a sign,
-        # NOT or cast keeps its operand's; a conditional or membership joins
-        # its values'; a call follows pure's _operation_nullable. None: an
-        # operand's own is not known.
+        # that is no final column reads it (set_realization). An operator joins
+        # its operands', as a conditional and a membership do their values'; a
+        # call follows pure's _operation_nullable. None: an operand's own is not
+        # known.
         states = [
             item.get("derived") if item["nullable"] is None else item["nullable"]
             for item in operands
         ]
         if node["kind"] == "conditional":
             states = [states[0], states[2]]
+        # Division has the full Int range and a sum, difference or product
+        # with a typed NULL has no value, regardless of a slot in the other arm.
+        if (
+            result["tag"] == "Int"
+            and not divides
+            and not (node["kind"] == "arithmetic" and any(node["null_casts"]))
+            and any(item.get("varies") for item in operands)
+        ):
+            result["varies"] = True
         decisive = node["kind"] != "scalar_call" or node["name"] != "coalesce"
         if result.get("nullable") is not None:
             derived = result["nullable"]
@@ -3972,7 +4647,7 @@ class _Scalars(_State):
             derived = False
         elif node["kind"] == "scalar_call" and node["name"] == "nullif":
             derived = True if states[0] is False else states[0]
-        elif node["kind"] in {"conditional", "membership", "scalar_call"}:
+        else:
             derived = (
                 decisive
                 if decisive in states
@@ -3982,8 +4657,8 @@ class _Scalars(_State):
                 if "unknown" in states
                 else not decisive
             )
-        else:
-            derived = True if any(item.get("null") for item in operands) else "unknown"
+            if derived is False and not by_number:
+                derived = True
         return {
             **result,
             "root": original,
@@ -3992,6 +4667,9 @@ class _Scalars(_State):
             "strict": result_strict,
             "proof": result_proof,
             "derived": derived,
+            "certain": node["kind"] in {"arithmetic", "sign"}
+            and node["operator"].strip() in {"+", "-", "*"}
+            and not any(map(can_be_none, operands)),
             "left_out": tuple(
                 self.left_out(node, result, operands, limits) for limits in (0, 1)
             ),

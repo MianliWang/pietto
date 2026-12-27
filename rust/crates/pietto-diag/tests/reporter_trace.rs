@@ -98,6 +98,26 @@ fn with_check_blocks(mut expected: TokenSet) -> TokenSet {
     expected
 }
 
+/// A recorded diagnostic with the hint for `window` since a window call stands inside an
+/// expression: 0.2.3 took it only as a whole `select:` item.
+fn with_window_hint(recorded: &str) -> String {
+    recorded.replace(
+        "A window call is a whole `select:` item on a line of its own.",
+        "`window` follows a call, such as `sum(amount) window()`.",
+    )
+}
+
+/// A recorded diagnostic with the hint for a `window` after a call outside `select:` and `qualify`,
+/// for which 0.2.3 had none.
+fn with_clause_hint(recorded: &str) -> String {
+    recorded.replace(
+        "Unexpected 'window'; expected end of line.\"",
+        "Unexpected 'window'; expected end of line. A window call stands in `select:` or \
+         `qualify`: name it in `select:`, and use that name in a query that reads this one with \
+         `from`.\"",
+    )
+}
+
 /// Replays one trace line; returns (calls, mismatches as text).
 fn replay(line: &str) -> (usize, Vec<String>) {
     let document = loads(&PyStr::from(line), &mut Hooks::default()).expect("json");
@@ -159,10 +179,19 @@ fn replay(line: &str) -> (usize, Vec<String>) {
             .iter()
             .map(|pair| {
                 let pair = items(pair);
-                (int(&pair[0]).expect("index"), text(&pair[1]).expect("repr"))
+                (
+                    int(&pair[0]).expect("index"),
+                    with_window_hint(&text(&pair[1]).expect("repr")),
+                )
             })
             .collect();
-        if got != want || reporter.in_error_recovery_mode() != boolean(&call[8]) {
+        let hinted = got.iter().zip(&want).all(|((at, got), (index, want))| {
+            at == index && (got == want || *got == with_clause_hint(want))
+        });
+        if got.len() != want.len()
+            || !hinted
+            || reporter.in_error_recovery_mode() != boolean(&call[8])
+        {
             mismatches.push(format!(
                 "{source} [{mode}] call {number} ({method}):\n  want {want:?} mode {}\n  got  {got:?} mode {}",
                 boolean(&call[8]),

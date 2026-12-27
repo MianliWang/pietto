@@ -22,6 +22,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, Weak};
 
 use pietto_ast::ast_nodes::{Ast, AuthoredJoinKind};
+use pietto_semantic::semantic::relations::_HIDING_KINDS;
 
 use crate::_project::model::{
     ProjectModuleRowFieldIdentity, ProjectRowField, ProjectRowFieldNullability,
@@ -857,7 +858,13 @@ impl ProjectCurrentPreMatchInputs {
             })
             .map(|item| item.binding.clone())
             .collect();
+        let where_test = _HIDING_KINDS.contains(&r#use.kind(ast));
         for prior in &prefix {
+            let kind = prior.r#use.kind(ast);
+            // ANY tests share the outer row. A failed test still blocks a following JOIN.
+            if _HIDING_KINDS.contains(&kind) && (prior.ready || where_test) {
+                continue;
+            }
             if !prior.ready {
                 blocked.extend(
                     inputs[..inputs.len() - 1]
@@ -867,10 +874,6 @@ impl ProjectCurrentPreMatchInputs {
                 break;
             }
             let target = &prior.r#use.target_binding;
-            let kind = prior.r#use.kind(ast);
-            if matches!(kind, AuthoredJoinKind::Semi | AuthoredJoinKind::Anti) {
-                continue;
-            }
             if matches!(kind, AuthoredJoinKind::Right | AuthoredJoinKind::Full) {
                 let reach = (prior.r#use.identity.join_position + 1) as usize;
                 for (item, members) in inputs.iter().zip(&fields).take(reach) {

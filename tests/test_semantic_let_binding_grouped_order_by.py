@@ -85,7 +85,7 @@ def test_ir_lowers_grouped_order_row_let_to_selected_field_expression() -> None:
         "GROUP BY\n"
         '    "orders"."region"\n'
         "ORDER BY\n"
-        '    "orders"."region" DESC'
+        '    "orders"."region" DESC NULLS LAST'
     )
 
 
@@ -101,7 +101,7 @@ def test_ir_lowers_grouped_order_row_let_to_selected_field_expression() -> None:
         (
             MYSQL_SOURCE_PREFIX,
             "mysql",
-            "    `orders`.`status` DESC",
+            "    ANY_VALUE(`orders`.`status`) COLLATE utf8mb4_0900_bin DESC",
             ("`key`", "WITH ", "FROM (SELECT"),
         ),
     ],
@@ -257,7 +257,7 @@ def test_cli_json_and_explain_shapes_remain_compatible(
             "        status\n"
             "        total = count()\n"
             "    having key > 0\n",
-            "PIE-S2324",
+            "PIE-S2105",
         ),
     ],
 )

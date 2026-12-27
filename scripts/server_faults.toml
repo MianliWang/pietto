@@ -1,0 +1,2392 @@
+# The faults of PostgreSQL and MySQL that Pietto's SQL works around, a table for each. A fault is
+# an answer that contradicts the server's documentation or its own answer to an equal text, or that
+# is wrong under a setting which a session may have: wrong rows, an error, a lost connection. A
+# documented limit or conversion is none.
+#
+#   name       the tag: a comment `// server fault: NAME` stands at each place of the code that
+#              decides or writes the repair, and `code` lists the files that hold it; a call of
+#              such code needs none
+#   one_mode   why `code` names a writer of single files alone, or of projects alone
+#   wrong      the releases that were measured and have the fault
+#   right      the releases that were measured and do not
+#   repair     what Pietto writes against it, and where it leaves the fault
+#   reported   whether the vendor knows
+#   setup      makes the data in an empty database
+#   session    the setting that the fault needs; without it the server's defaults do
+#   statement  the smallest statement found that shows it
+#   repaired   the same statement with the form that `pietto emit-sql` gives its program, or an
+#              equal one where Pietto refuses it
+#   expected   the right rows, a line of the client for each, or `ERROR code`; the order of the
+#              rows does not count
+#   withheld   true where the statement can lose its connection, by itself or under a setting that
+#              any session may make, and the vendor has no repair yet: such a row has no SQL, and
+#              `--withheld FILE` gives the script one
+#
+# `python3 scripts/server_faults.py mysql` (or postgres) runs every row on a server and says
+# which faults are gone. Before a new release is accepted, add it to `wrong` or `right` of each row
+# by what that prints. tests/test_repo_server_faults.py then fails until the repair of a fault that
+# is gone is deleted, since tags stand in the code for exactly the faults of the accepted release.
+
+[[fault]]
+name = "replanned-index-intersection"
+server = "mysql"
+what = "MySQL plans the read of a table again for each row of the tables before it, and such a plan that intersects two indexes loses rows."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "`index_merge_intersection=off` in the hint of a statement that can be planned so, which files and projects write by one code, and for the session of an attempt over a view of such a shape"
+code = [
+  "rust/crates/pietto-exec/src/_project/project_mysql_view_admission.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_render.rs",
+]
+reported = "no"
+setup = '''
+CREATE TABLE t (id INT PRIMARY KEY);
+CREATE TABLE r (id INT PRIMARY KEY, a INT, b INT, KEY (a), KEY (b));
+SET SESSION cte_max_recursion_depth = 100000;
+INSERT INTO t VALUES (1), (2), (3), (4), (5);
+INSERT INTO r WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000)
+  SELECT i, i * 7 % 4, i * 11 % 5 FROM n;
+ANALYZE TABLE t, r;
+'''
+statement = "SELECT COUNT(*), SUM(t.id) FROM t JOIN r ON r.a = 1 AND r.b = 1 AND r.id > t.id;"
+repaired = '''
+SELECT /*+ SET_VAR(optimizer_switch='index_merge_intersection=off') */ COUNT(*), SUM(t.id)
+FROM t JOIN r ON r.a = 1 AND r.b = 1 AND r.id > t.id;
+'''
+expected = ["500\t1500"]
+
+[[fault]]
+name = "stored-test-read-for-another"
+server = "mysql"
+what = "MySQL stores the rows of an EXISTS under a constant and reads that column in the place of an equal constant of the same query, such as the key of a second stored EXISTS; it is NULL where a NOT EXISTS holds."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "`materialization=off` in the hint of a statement that can be planned so"
+code = ["rust/crates/pietto-sql/src/sql/mysql_render.rs"]
+one_mode = "projects write the hint by the same code"
+reported = "no"
+setup = '''
+CREATE TABLE o1 (id INT PRIMARY KEY, n INT, m INT);
+CREATE TABLE i1 (v INT);
+CREATE TABLE i2 (v INT);
+CREATE TABLE i3 (v INT);
+INSERT INTO o1 VALUES (11, NULL, 8);
+INSERT INTO i1 VALUES (12), (13), (14);
+INSERT INTO i2 VALUES (-3), (NULL), (5), (NULL), (-1), (5), (-1), (NULL), (1), (5), (2), (1), (-1);
+INSERT INTO i3 VALUES (2), (1), (NULL), (2), (NULL), (NULL), (3), (1), (NULL), (1), (NULL), (1), (2);
+ANALYZE TABLE o1, i1, i2, i3;
+'''
+statement = '''
+SELECT id, EXISTS (SELECT 1 FROM i1 WHERE NOT EXISTS (SELECT 1 FROM i2 WHERE i2.v > o1.n)
+  AND NOT EXISTS (SELECT 1 FROM i3 WHERE i3.v <> o1.m)) AS found FROM o1;
+'''
+repaired = '''
+SELECT /*+ SET_VAR(optimizer_switch='materialization=off') */ id,
+  EXISTS (SELECT 1 FROM i1 WHERE NOT EXISTS (SELECT 1 FROM i2 WHERE i2.v > o1.n)
+  AND NOT EXISTS (SELECT 1 FROM i3 WHERE i3.v <> o1.m)) AS found FROM o1;
+'''
+expected = ["11\t0"]
+
+[[fault]]
+name = "comparison-lost-in-stored-test"
+server = "mysql"
+what = "Within a subquery MySQL stores the rows of an EXISTS under a column that the EXISTS compares with a row around it, and drops a second comparison `value = column` of that column whose value reads a row further out: with a column of its own, or within an OR or another value."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "`materialization=off` in the hint of a statement that can be planned so"
+code = ["rust/crates/pietto-sql/src/sql/mysql_render.rs"]
+one_mode = "projects write the hint by the same code"
+reported = "no"
+setup = '''
+CREATE TABLE o (id INT PRIMARY KEY, k INT);
+CREATE TABLE i1 (v INT);
+CREATE TABLE i2 (n INT, k INT);
+INSERT INTO o VALUES (1, 10), (2, 20);
+INSERT INTO i1 VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8);
+INSERT INTO i2 VALUES (5, 1), (5, 2), (5, 3);
+ANALYZE TABLE o, i1, i2;
+'''
+statement = '''
+SELECT o.id FROM o WHERE EXISTS (SELECT 1 FROM i1 WHERE NOT EXISTS (SELECT 1 FROM i2
+  WHERE i2.n + o.k = i2.k AND i2.k = o.id));
+'''
+repaired = '''
+SELECT /*+ SET_VAR(optimizer_switch='materialization=off') */ o.id FROM o
+  WHERE EXISTS (SELECT 1 FROM i1 WHERE NOT EXISTS (SELECT 1 FROM i2
+  WHERE i2.n + o.k = i2.k AND i2.k = o.id));
+'''
+expected = ["1", "2"]
+
+[[fault]]
+name = "duplicates-beside-an-antijoin"
+server = "mysql"
+what = "MySQL answers an EXISTS or IN by a join whose duplicates it removes by the places of the rows, and beside a NOT EXISTS or NOT IN that joins two tables, or with two tables of its own, the plan has no such step: a row comes back once for each match."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "`duplicateweedout=off` in the hint of a statement that can be planned so, which files and projects write by one code, and for the session of an attempt over a view of such a shape"
+code = [
+  "rust/crates/pietto-exec/src/_project/project_mysql_view_admission.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_render.rs",
+]
+reported = "no"
+setup = '''
+CREATE TABLE o (id INT PRIMARY KEY, v INT, c INT, s INT);
+CREATE TABLE i1 (v INT, c INT, s INT, KEY (v));
+CREATE TABLE i3 (c INT, KEY (c));
+INSERT INTO o VALUES (1, 0, 2, NULL), (3, 2, 3, 0), (4, 3, 3, 0), (5, 1, 1, 5), (9, 0, 1, 0);
+INSERT INTO i1 VALUES (2, 1, 0), (2, 0, 1), (NULL, 0, 0), (2, 1, 5), (1, 3, 2), (NULL, NULL, 0), (2, NULL, NULL),
+  (NULL, 1, 0), (2, 1, 4), (1, 1, 3), (2, 0, 3), (2, 0, 1);
+ANALYZE TABLE o, i1, i3;
+'''
+statement = '''
+SELECT id FROM o WHERE v IN (SELECT i1.v FROM i1 WHERE i1.s < o.s AND i1.c >= o.c)
+  AND NOT EXISTS (SELECT 1 FROM i3 AS x JOIN i3 AS y WHERE x.c < o.c);
+'''
+repaired = '''
+SELECT /*+ SET_VAR(optimizer_switch='duplicateweedout=off') */ id FROM o
+  WHERE v IN (SELECT i1.v FROM i1 WHERE i1.s < o.s AND i1.c >= o.c)
+  AND NOT EXISTS (SELECT 1 FROM i3 AS x JOIN i3 AS y WHERE x.c < o.c);
+'''
+expected = ["5"]
+
+[[fault]]
+name = "duplicates-in-a-repeated-subquery"
+server = "mysql"
+what = "In a subquery that runs again for each row, MySQL finds a row that does not match, or loses one that does, where it removes the duplicates of an EXISTS or IN over two tables by the places of the rows, also beside a NOT EXISTS."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "`duplicateweedout=off` in the hint of a statement that can be planned so, which files and projects write by one code, and for the session of an attempt over a view of such a shape"
+code = [
+  "rust/crates/pietto-exec/src/_project/project_mysql_view_admission.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_render.rs",
+]
+reported = "no"
+setup = '''
+CREATE TABLE o (id INT PRIMARY KEY, c INT);
+CREATE TABLE i1 (u INT NOT NULL, c INT, t INT NOT NULL);
+CREATE TABLE i2 (t INT NOT NULL);
+INSERT INTO o VALUES (11, 0), (13, 3);
+INSERT INTO i1 VALUES (3, 3, 1), (0, 0, 2);
+INSERT INTO i2 VALUES (0);
+ANALYZE TABLE o, i1, i2;
+'''
+statement = '''
+SELECT id FROM o WHERE EXISTS (SELECT 1 FROM i1 AS z WHERE EXISTS (SELECT 1 FROM i2 AS x JOIN i1 AS y WHERE x.t <> z.t)
+  AND NOT EXISTS (SELECT 1 FROM i2 WHERE z.u <> 0) AND z.c = o.c);
+'''
+repaired = '''
+SELECT /*+ SET_VAR(optimizer_switch='duplicateweedout=off') */ id FROM o
+  WHERE EXISTS (SELECT 1 FROM i1 AS z WHERE EXISTS (SELECT 1 FROM i2 AS x JOIN i1 AS y WHERE x.t <> z.t)
+  AND NOT EXISTS (SELECT 1 FROM i2 WHERE z.u <> 0) AND z.c = o.c);
+'''
+expected = ["11"]
+
+[[fault]]
+name = "year-cut-in-a-union"
+server = "mysql"
+what = "A UNION of a YEAR and a TINYINT column has the type TINYINT, so 2155 comes as 127, without a warning."
+wrong = ["8.4.13.1"]
+right = []
+repair = "a project reads a YEAR as `CAST(y AS SIGNED)`. A file widens each Int field of a set operand with `+ 0`, which also keeps unsigned integers and wide sums exact"
+code = ["rust/crates/pietto-emit/src/_project/project_sql_emission_rendering/sets.rs", "rust/crates/pietto-sql/src/sql/mysql_relations.rs"]
+reported = "no"
+setup = '''
+CREATE TABLE t (a TINYINT, y YEAR);
+INSERT INTO t VALUES (1, 2155);
+'''
+statement = "SELECT a FROM t UNION ALL SELECT y FROM t;"
+repaired = "SELECT a + 0 FROM t UNION ALL SELECT y + 0 FROM t;"
+expected = ["1", "2155"]
+
+[[fault]]
+name = "in-list-without-signs"
+server = "mysql"
+what = "`x IN (a, b)` over an unsigned and a signed BIGINT, one of the options a column, compares their 64 bits: 18446744073709551615 is -1 there."
+wrong = ["8.4.13.1"]
+right = []
+repair = "in a project the unsigned column as `-(-x)`, which fails for a value that no BIGINT has"
+code = ["rust/crates/pietto-emit/src/_project/project_sql_emission_rows.rs"]
+one_mode = "a single file does not know that a column is unsigned"
+reported = "no"
+setup = '''
+CREATE TABLE t (id INT PRIMARY KEY, u BIGINT UNSIGNED, s BIGINT);
+INSERT INTO t VALUES (1, 18446744073709551615, -1), (2, 5, 5), (3, 5, 6);
+'''
+statement = "SELECT id FROM t WHERE u IN (s, s);"
+repaired = "SELECT id FROM t WHERE u = s OR u = s;"
+expected = ["2"]
+
+[[fault]]
+name = "rounded-index-key"
+server = "mysql"
+what = "`a = b` of two types that is answered from an index on `a` rounds `b` to the type of the key, and the test itself is dropped."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "`a <= b AND a >= b` beside the test, or `COALESCE(a = b)` where a type is not known; in a project a CAST of the side with the key, or `a IN (b, NULL)` for a DATETIME; a CAST to DATETIME(6) of a DATE"
+code = [
+  "rust/crates/pietto-emit/src/_project/project_asof_joins.rs",
+  "rust/crates/pietto-emit/src/_project/project_sql_emission_rows.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_expressions.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_pairs.rs",
+]
+reported = "no"
+setup = '''
+CREATE TABLE t (id INT PRIMARY KEY, a BIGINT, b DECIMAL(10, 2), KEY (a));
+INSERT INTO t VALUES (1, 2, 1.50), (2, 1, 1.50), (3, 5, 5.00);
+INSERT INTO t WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200)
+  SELECT i + 100, NULL, NULL FROM n;
+ANALYZE TABLE t;
+'''
+statement = "SELECT x.id, y.id FROM t AS x LEFT JOIN t AS y ON y.a = x.b WHERE x.b = 1.50;"
+repaired = "SELECT x.id, y.id FROM t AS x LEFT JOIN t AS y ON y.a = x.b AND y.a <= x.b AND y.a >= x.b WHERE x.b = 1.50;"
+expected = ["1\tNULL", "2\tNULL"]
+
+[[fault]]
+name = "clamped-hash-join-key"
+server = "mysql"
+what = "A hash JOIN compares two exact numbers in one DECIMAL type and cuts a number with more digits to the largest that the type holds."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "`a <= b AND a >= b` beside the test, or `COALESCE(a = b)` where a type is not known; in a project a CAST of both sides to a type that holds them"
+code = [
+  "rust/crates/pietto-emit/src/_project/project_sql_emission_rows.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_pairs.rs",
+]
+reported = "no"
+setup = '''
+CREATE TABLE t (a DECIMAL(12, 0));
+CREATE TABLE u (b DECIMAL(12, 2));
+INSERT INTO t VALUES (25000000000), (1);
+INSERT INTO u VALUES (9999999999.99), (1.00);
+'''
+statement = "SELECT a, b FROM t JOIN u ON a = b;"
+repaired = "SELECT a, b FROM t JOIN u ON a = b AND a <= b AND a >= b;"
+expected = ["1\t1.00"]
+
+[[fault]]
+name = "index-key-beside-a-double"
+server = "mysql"
+what = "An index on an exact number finds one row for a DOUBLE beyond 2^53, although several exact numbers equal it."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "the exact number is cast to DOUBLE"
+code = ["rust/crates/pietto-sql/src/sql/mysql_pairs.rs"]
+one_mode = "a project compares an exact number beside a Float as a Float on every target"
+reported = "no"
+setup = '''
+CREATE TABLE t (id INT, a BIGINT, KEY (a));
+INSERT INTO t VALUES (1, 9007199254740993), (2, 9007199254740992), (3, 5);
+CREATE TABLE u (x DOUBLE);
+INSERT INTO u VALUES (9007199254740992e0), (5e0);
+'''
+statement = "SELECT t.id FROM u JOIN t ON t.a = u.x;"
+repaired = "SELECT t.id FROM u JOIN t ON CAST(t.a AS DOUBLE) = u.x;"
+expected = ["1", "2", "3"]
+
+[[fault]]
+name = "equality-beside-a-null-safe-one"
+server = "mysql"
+what = "Beside `a <=> b`, which an index answers, the test `a = b` is dropped, and two NULLs are kept."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "where the statement also compares the type by `=`, the `<=>` stands twice, each time with another side in a COALESCE"
+code = [
+  "rust/crates/pietto-emit/src/_project/project_sql_emission_ast.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_ctes.rs",
+]
+reported = "no"
+setup = '''
+CREATE TABLE t (id INT PRIMARY KEY, a INT);
+CREATE TABLE u (id INT PRIMARY KEY, a INT, KEY (a));
+INSERT INTO t VALUES (1, NULL), (2, 1);
+INSERT INTO u VALUES (1, NULL), (2, 1), (3, 5), (4, 6), (5, 7), (6, 8), (7, 9), (8, 10);
+ANALYZE TABLE t, u;
+'''
+statement = "SELECT t.id, u.id FROM t JOIN u ON t.a <=> u.a AND t.a = u.a;"
+repaired = "SELECT t.id, u.id FROM t JOIN u ON COALESCE(t.a, t.a) <=> u.a AND t.a <=> COALESCE(u.a, u.a) AND t.a = u.a;"
+expected = ["2\t2"]
+
+[[fault]]
+name = "null-looked-up-in-batches"
+server = "mysql"
+what = "With `batched_key_access`, `u.a = s.a OR u.a IS NULL`, where the table declares `u.a` NOT NULL, is answered by a lookup of `s.a` in an index alone, and a NULL is looked up as another value."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "`batched_key_access=off` in the hint of a statement that may hold such a condition and in the session for a JOIN inside a view"
+code = [
+  "rust/crates/pietto-exec/src/_project/project_mysql_view_admission.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_render.rs",
+]
+reported = "no"
+setup = '''
+CREATE TABLE s (id INT PRIMARY KEY, a INT);
+CREATE TABLE u (id INT PRIMARY KEY, a INT NOT NULL, g INT NOT NULL, KEY (a));
+INSERT INTO s VALUES (1, NULL);
+INSERT INTO u VALUES (0, 0, 1), (1, 1, 1), (2, 2, 1), (3, 3, 1), (4, 4, 1), (5, 5, 1),
+  (6, 6, 1), (7, 7, 1), (8, 8, 1), (9, 9, 1), (10, 10, 1), (11, 11, 1);
+ANALYZE TABLE s, u;
+'''
+session = "SET SESSION optimizer_switch = 'mrr_cost_based=off,batched_key_access=on';"
+statement = "SELECT s.id, u.id FROM s LEFT JOIN u ON (u.a = s.a OR u.a IS NULL) AND u.g > 0;"
+repaired = '''
+SELECT /*+ SET_VAR(optimizer_switch='batched_key_access=off') */ s.id, u.id
+FROM s LEFT JOIN u ON (u.a = s.a OR u.a IS NULL) AND u.g > 0;
+'''
+expected = ["1\tNULL"]
+
+[[fault]]
+name = "lateral-rows-of-another-row"
+server = "mysql"
+what = "Where a hash JOIN before a LATERAL table with a LIMIT outgrows `join_buffer_size`, its rows come back in another order and get the LATERAL rows of another row."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "the tables before the LATERAL table are a relation of their own, which ends in `HAVING TRUE` or `LIMIT 18446744073709551615`; a test that reads such a table is compared with 0"
+code = [
+  "rust/crates/pietto-emit/src/_project/project_sql_emission_rendering/mysql.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_laterals.rs",
+]
+reported = "no"
+setup = '''
+CREATE TABLE orders (id INT, part_id INT);
+CREATE TABLE parts (id INT, kind INT);
+CREATE TABLE offers (kind INT, price INT, KEY (kind, price));
+SET SESSION cte_max_recursion_depth = 100000;
+INSERT INTO parts WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10000)
+  SELECT i, i * 7 % 60 FROM n;
+INSERT INTO orders SELECT id, id * 37 % 10000 + 1 FROM parts;
+INSERT INTO offers SELECT id % 20 * 3, id FROM parts WHERE id <= 80;
+ANALYZE TABLE orders, parts, offers;
+'''
+statement = '''
+SELECT /*+ JOIN_ORDER(o, p, l) */ COUNT(*), SUM(o.id * l.price)
+FROM orders AS o INNER JOIN parts AS p ON p.id = o.part_id
+LEFT JOIN LATERAL (SELECT f.price FROM offers AS f WHERE f.kind = p.kind ORDER BY f.price LIMIT 2) AS l ON TRUE;
+'''
+repaired = '''
+SELECT COUNT(*), SUM(j.id * l.price)
+FROM (SELECT o.id, p.kind FROM orders AS o INNER JOIN parts AS p ON p.id = o.part_id LIMIT 18446744073709551615) AS j
+LEFT JOIN LATERAL (SELECT f.price FROM offers AS f WHERE f.kind = j.kind ORDER BY f.price LIMIT 2) AS l ON TRUE;
+'''
+expected = ["13333\t682451892"]
+
+[[fault]]
+name = "duplicates-over-a-lateral-table"
+server = "mysql"
+what = "A semijoin that removes duplicates by the places of the rows keeps some where one of the tables is a LATERAL table that MySQL fills again for each row."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "the LATERAL table and its row are a relation of their own, which ends in `HAVING TRUE` or `LIMIT 18446744073709551615`"
+code = ["rust/crates/pietto-sql/src/sql/mysql_laterals.rs"]
+one_mode = "projects call this code, and a single file writes no LATERAL table"
+reported = "no"
+setup = '''
+CREATE TABLE a (id INT, k INT, KEY (k));
+CREATE TABLE b (id INT PRIMARY KEY, k INT, v INT);
+CREATE TABLE c (v INT);
+CREATE TABLE d (v INT);
+INSERT INTO a VALUES (1, NULL), (2, 1);
+INSERT INTO b VALUES (1, 1, 3), (2, 2, 2), (3, 1, 2);
+INSERT INTO c VALUES (1), (0), (1);
+INSERT INTO d VALUES (1), (NULL), (2);
+ANALYZE TABLE a, b, c, d;
+'''
+statement = '''
+SELECT a.id, l.id
+FROM a JOIN LATERAL (SELECT b.v, b.id FROM b WHERE b.k = a.k ORDER BY b.v, b.id LIMIT 3) AS l ON TRUE
+WHERE EXISTS (SELECT 1 FROM c WHERE c.v = a.k AND c.v < 9) AND EXISTS (SELECT 1 FROM d WHERE d.v = l.id AND d.v < 9);
+'''
+repaired = '''
+SELECT s.id, s.lid
+FROM (SELECT a.id, a.k, l.id AS lid FROM a
+      JOIN LATERAL (SELECT b.v, b.id FROM b WHERE b.k = a.k ORDER BY b.v, b.id LIMIT 3) AS l ON TRUE LIMIT 18446744073709551615) AS s
+WHERE EXISTS (SELECT 1 FROM c WHERE c.v = s.k AND c.v < 9) AND EXISTS (SELECT 1 FROM d WHERE d.v = s.lid AND d.v < 9);
+'''
+expected = ["2\t1"]
+
+[[fault]]
+name = "hashed-set-out-of-memory"
+server = "mysql"
+what = "INTERSECT and EXCEPT over a hash table that went to disk can fail with error 1037 or lose the connection, for some counts and widths of rows."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "`hash_set_operations=off` in the hint of a statement that holds one"
+code = [
+  "rust/crates/pietto-emit/src/_project/project_sql_emission_rendering/sets.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_render.rs",
+]
+reported = "2026-12-23"
+setup = '''
+CREATE TABLE t (id INT PRIMARY KEY, a BIGINT, b BIGINT);
+SET SESSION cte_max_recursion_depth = 100000;
+INSERT INTO t WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000)
+  SELECT i, i, i * 7 FROM n;
+ANALYZE TABLE t;
+'''
+statement = "SELECT COUNT(*) FROM (SELECT a, b FROM t WHERE id <= 15300 INTERSECT SELECT a, b FROM t WHERE id <= 15300) AS s;"
+repaired = '''
+SELECT /*+ SET_VAR(optimizer_switch='hash_set_operations=off') */ COUNT(*)
+FROM (SELECT a, b FROM t WHERE id <= 15300 INTERSECT SELECT a, b FROM t WHERE id <= 15300) AS s;
+'''
+expected = ["15300"]
+
+[[fault]]
+name = "copies-lost-in-a-spilled-set"
+server = "mysql"
+what = "INTERSECT ALL and EXCEPT ALL lose equal rows once their hash table goes to disk."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "each operand numbers its equal rows by ROW_NUMBER, and the set is DISTINCT"
+code = ["rust/crates/pietto-emit/src/_project/project_sql_emission_rendering/sets.rs"]
+one_mode = "a single file writes such a set as the groups of a UNION ALL"
+reported = "no"
+setup = '''
+CREATE TABLE t (k BIGINT NOT NULL);
+SET SESSION cte_max_recursion_depth = 100000;
+INSERT INTO t WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 4000)
+  SELECT i FROM n CROSS JOIN (SELECT 1 AS x UNION ALL SELECT 2) AS two ORDER BY i;
+ANALYZE TABLE t;
+'''
+statement = "SELECT COUNT(*) FROM (SELECT k FROM t INTERSECT ALL SELECT k FROM t) AS s;"
+repaired = '''
+SELECT COUNT(*)
+FROM (SELECT k, ROW_NUMBER() OVER (PARTITION BY k) AS i FROM t
+      INTERSECT SELECT k, ROW_NUMBER() OVER (PARTITION BY k) AS i FROM t) AS s;
+'''
+expected = ["8000"]
+
+[[fault]]
+name = "null-as-a-value-in-a-set"
+server = "mysql"
+what = "Where one operand of INTERSECT or EXCEPT has a column that is NOT NULL, a subquery reads the NULL of the other as a value."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "a column that may be NULL in the set is written `IF(TRUE, x, NULL)` in each operand"
+code = ["rust/crates/pietto-emit/src/_project/project_sql_emission_rendering/sets.rs"]
+one_mode = "a single file writes such a set as the groups of a UNION ALL"
+reported = "no"
+setup = '''
+CREATE TABLE t (a INT NOT NULL);
+CREATE TABLE u (a INT);
+INSERT INTO t VALUES (0), (2);
+INSERT INTO u VALUES (NULL);
+'''
+statement = "SELECT * FROM (SELECT a FROM t EXCEPT SELECT a FROM u) AS s;"
+repaired = "SELECT * FROM (SELECT IF(TRUE, a, NULL) FROM t EXCEPT SELECT IF(TRUE, a, NULL) FROM u) AS s;"
+expected = ["0", "2"]
+
+[[fault]]
+name = "set-read-more-than-once"
+server = "mysql"
+what = "The table of an INTERSECT or EXCEPT keeps the rows that the set removes. A second reader, a JOIN or a test sees them, or fails with error 1030."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "the set is a derived table whose reader ends in `LIMIT 18446744073709551615`; more than one read of it is refused"
+code = [
+  "rust/crates/pietto-emit/src/_project/project_sql_emission_rendering/mysql.rs",
+  "rust/crates/pietto-emit/src/_project/project_sql_emission_rendering/sets.rs",
+]
+one_mode = "a single file writes such a set as the groups of a UNION ALL"
+reported = "no"
+setup = '''
+CREATE TABLE t (id INT);
+CREATE TABLE e (n INT);
+INSERT INTO t VALUES (1), (2), (3);
+'''
+statement = '''
+WITH one AS (SELECT 3 AS id), s AS (SELECT id FROM one EXCEPT SELECT n FROM e)
+SELECT COUNT(*) FROM t WHERE EXISTS (SELECT 1 FROM s);
+'''
+repaired = '''
+WITH one AS (SELECT 3 AS id), s AS (SELECT d.id FROM (SELECT id FROM one EXCEPT SELECT n FROM e) AS d LIMIT 18446744073709551615)
+SELECT COUNT(*) FROM t WHERE EXISTS (SELECT 1 FROM s);
+'''
+expected = ["3"]
+
+[[fault]]
+name = "null-missed-in-a-distinct-union"
+server = "mysql"
+what = "A lookup in the table of a UNION DISTINCT finds no NULL."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "a `union distinct` that another relation reads is the groups of a UNION ALL in a file, and SELECT DISTINCT over one in a project. Refuse a view with UNION DISTINCT beside a membership test or an alternative that can look up a NULL"
+code = [
+  "rust/crates/pietto-emit/src/_project/project_sql_emission_rendering/sets.rs",
+  "rust/crates/pietto-exec/src/_project/project_execution_mysql_context.rs",
+  "rust/crates/pietto-exec/src/_project/project_refinement_lowering.rs",
+  "rust/crates/pietto-sql/src/sql/sets.rs",
+]
+reported = "no"
+setup = '''
+CREATE TABLE t (id INT, a INT);
+CREATE TABLE u (a INT);
+INSERT INTO t VALUES (1, NULL), (2, 5), (3, 6);
+INSERT INTO u VALUES (NULL), (5);
+'''
+statement = '''
+WITH s AS (SELECT a FROM u UNION DISTINCT SELECT a FROM u)
+SELECT t.id, s.a FROM t JOIN s ON s.a = t.a OR s.a IS NULL;
+'''
+repaired = '''
+WITH s AS (SELECT DISTINCT d.a FROM (SELECT a FROM u UNION ALL SELECT a FROM u) AS d)
+SELECT t.id, s.a FROM t JOIN s ON s.a = t.a OR s.a IS NULL;
+'''
+expected = ["1\tNULL", "2\t5", "2\tNULL", "3\tNULL"]
+
+[[fault]]
+name = "rows-of-a-distinct-union-taken-for-one"
+server = "mysql"
+what = "A semijoin that removes its repeats by the rows of the outer table takes different rows of a UNION DISTINCT for one, once that is stored on disk, as at the default settings one of more than 16 MiB is."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "a `union distinct` that another relation reads is the groups of a UNION ALL in a file, and SELECT DISTINCT over one in a project. For a source view with UNION DISTINCT, turn duplicateweedout off in the attempt's session"
+code = [
+  "rust/crates/pietto-exec/src/_project/project_mysql_view_admission.rs",
+  "rust/crates/pietto-emit/src/_project/project_sql_emission_rendering/sets.rs",
+  "rust/crates/pietto-exec/src/_project/project_refinement_lowering.rs",
+  "rust/crates/pietto-sql/src/sql/sets.rs",
+]
+reported = "no"
+setup = '''
+CREATE TABLE a (id BIGINT NOT NULL, g VARCHAR(60) NOT NULL);
+CREATE TABLE b LIKE a;
+CREATE TABLE t (k BIGINT NOT NULL, w BIGINT NOT NULL);
+INSERT INTO a VALUES (1, 'p'), (1, 'q'), (2, 'p'), (3, 'r');
+INSERT INTO b VALUES (1, 'p'), (2, 'z'), (5, 'r');
+INSERT INTO t VALUES (1, 1), (1, 2), (2, 1), (5, 1), (9, 1);
+'''
+session = "SET SESSION big_tables = ON;"
+statement = '''
+WITH s AS (SELECT id, g FROM a UNION DISTINCT SELECT id, g FROM b)
+SELECT COUNT(*) FROM s WHERE EXISTS (SELECT 1 FROM t WHERE t.k = s.id AND t.w <> s.id + 5);
+'''
+repaired = '''
+WITH s AS (SELECT id, g FROM (SELECT id, g FROM a UNION ALL SELECT id, g FROM b) AS u GROUP BY id, g),
+  p AS (SELECT DISTINCT u.id, u.g FROM (SELECT id, g FROM a UNION ALL SELECT id, g FROM b) AS u)
+SELECT LEAST(
+  (SELECT COUNT(*) FROM s WHERE EXISTS (SELECT 1 FROM t WHERE t.k = s.id AND t.w <> s.id + 5)),
+  (SELECT COUNT(*) FROM p WHERE EXISTS (SELECT 1 FROM t WHERE t.k = p.id AND t.w <> p.id + 5)));
+'''
+expected = ["5"]
+
+[[fault]]
+name = "nested-outer-join-test-lost"
+server = "mysql"
+what = "An outer JOIN inside another one compares a column with two of the rows before it, and the JOIN around compares one of these: a hash JOIN then tests the other twice and that one never."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "the column from outside in a COALESCE in the condition around"
+code = [
+  "rust/crates/pietto-emit/src/_project/project_sql_emission_pushed.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_nested.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_pushed.rs",
+]
+reported = "no"
+setup = '''
+CREATE TABLE r (id INT, author INT, approver INT);
+CREATE TABLE b (id INT, owner INT);
+CREATE TABLE c (id INT, person INT);
+INSERT INTO r VALUES (1, 10, 20), (2, 30, 30);
+INSERT INTO b VALUES (100, 10), (300, 30);
+INSERT INTO c VALUES (7, 20), (8, 30);
+'''
+statement = '''
+SELECT c.id, r.id, b.id FROM r LEFT JOIN b ON b.owner = r.author AND b.owner = r.approver
+RIGHT JOIN c ON c.person = r.approver;
+'''
+repaired = '''
+SELECT c.id, r.id, b.id FROM r LEFT JOIN b ON b.owner = r.author AND b.owner = r.approver
+RIGHT JOIN c ON COALESCE(c.person) = r.approver;
+'''
+expected = ["7\t1\tNULL", "8\t2\t300"]
+
+[[fault]]
+name = "outer-join-tested-by-another-on"
+server = "mysql"
+what = "An outer JOIN compares a column with two of the rows before it, and the ON of another outer JOIN, or a NOT EXISTS, makes a further column of its table equal to one of these: a hash JOIN then tests that column in place of the first."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "the further column in a COALESCE in the other condition"
+code = ["rust/crates/pietto-sql/src/sql/mysql_nested.rs"]
+one_mode = "projects call the same code"
+reported = "no"
+setup = '''
+CREATE TABLE a (id INT, x INT, y INT);
+CREATE TABLE b (id INT, k INT, m INT);
+CREATE TABLE c (k INT);
+CREATE TABLE d (n INT);
+INSERT INTO a VALUES (1, 1, 2), (2, 3, 3);
+INSERT INTO b VALUES (10, 1, 2), (30, 3, 0);
+INSERT INTO c VALUES (1), (2), (3);
+INSERT INTO d VALUES (9);
+'''
+statement = '''
+SELECT a.id, b.id FROM a JOIN c ON c.k = a.x LEFT JOIN b ON b.k = a.x AND b.k = a.y
+LEFT JOIN d ON d.n = a.x AND d.n = b.m;
+'''
+repaired = '''
+SELECT a.id, b.id FROM a JOIN c ON c.k = a.x LEFT JOIN b ON b.k = a.x AND b.k = a.y
+LEFT JOIN d ON d.n = a.x AND d.n = COALESCE(b.m);
+'''
+expected = ["1\tNULL", "2\t30"]
+
+[[fault]]
+name = "value-of-two-tables-read-by-another-on"
+server = "mysql"
+what = "An equality has a value of two columns, and the ON of an outer JOIN, or a NOT EXISTS, makes another column equal to one of them: a hash JOIN then computes the value with that column, which is NULL where the outer JOIN found no row."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "the column of the value, or the one that it equals, in a COALESCE in the other condition"
+code = ["rust/crates/pietto-sql/src/sql/mysql_nested.rs"]
+one_mode = "projects call the same code"
+reported = "no"
+setup = '''
+CREATE TABLE a (id INT, m INT, y INT);
+CREATE TABLE b (id INT, y INT, m INT, n INT);
+CREATE TABLE c (id INT, x INT);
+CREATE TABLE d (id INT PRIMARY KEY);
+INSERT INTO a VALUES (1, 5, 1), (2, 6, 2), (3, 7, 3);
+INSERT INTO b VALUES (1, 1, 7, 2), (2, 2, 9, 9), (3, 3, 0, 1);
+INSERT INTO c VALUES (1, 5), (2, 8), (3, 9);
+INSERT INTO d VALUES (1), (2), (7);
+'''
+statement = '''
+SELECT a.id, b.id, c.id, d.id FROM a LEFT JOIN d ON d.id = a.m JOIN b ON b.y = a.y
+JOIN c ON c.x = a.m AND b.m = c.x + b.n;
+'''
+repaired = '''
+SELECT a.id, b.id, c.id, d.id FROM a LEFT JOIN d ON d.id = COALESCE(a.m) JOIN b ON b.y = a.y
+JOIN c ON c.x = a.m AND b.m = c.x + b.n;
+'''
+expected = ["1\t1\t1\tNULL"]
+
+[[fault]]
+name = "lookup-from-one-arm-of-an-or"
+server = "mysql"
+what = "MySQL looks up b.n using c.n instead of a.x in both arms of an OR, though only the first arm requires c.n = a.x."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "wrap a column of the arm's equality in COALESCE if that column is the lookup key or contributes to the lookup value"
+code = [
+  "rust/crates/pietto-emit/src/_project/project_sql_emission_pushed.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_nested.rs",
+]
+reported = "no"
+setup = '''
+CREATE TABLE a (x INT, z INT, KEY (z));
+CREATE TABLE b (n INT, z INT, KEY (n));
+CREATE TABLE c (n INT, z INT);
+INSERT INTO c VALUES (0, 0);
+INSERT INTO a VALUES (1, 0);
+INSERT INTO b VALUES (1, 4), (2, 4);
+ANALYZE TABLE a, b, c;
+'''
+statement = '''
+SELECT COUNT(*) FROM c JOIN a ON c.z = a.z JOIN b ON
+  (c.n = a.x AND b.n = a.x + 0) OR (b.n = a.x + 0 AND b.z > 2);
+'''
+repaired = '''
+SELECT COUNT(*) FROM c JOIN a ON c.z = a.z JOIN b ON
+  (c.n = COALESCE(a.x, a.x) AND b.n = a.x + 0) OR (b.n = a.x + 0 AND b.z > 2);
+'''
+expected = ["1"]
+
+[[fault]]
+name = "table-looked-up-by-its-own-column"
+server = "mysql"
+what = "In the subquery of an IN or NOT IN that is stored, a column inside an expression is replaced by the first of the columns that its equalities name, also by one of the table that the expression looks up, before a row of that table is read."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "each equality of the column names the expression's column first, or stands twice with another side in a COALESCE each time; a COALESCE beside another JOIN is in all its equalities with a column from outside, or in none"
+code = [
+  "rust/crates/pietto-emit/src/_project/project_sql_emission_looked_up.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_nested.rs",
+]
+reported = "no"
+setup = '''
+CREATE TABLE a (x INT, y INT, z INT, KEY (y));
+CREATE TABLE c (k INT);
+CREATE TABLE d (x INT);
+INSERT INTO d WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 40) SELECT i FROM n;
+INSERT INTO c SELECT x % 5 FROM d;
+INSERT INTO a SELECT x, IF(x % 3, x % 5, x % 7), x % 5 FROM d;
+ANALYZE TABLE a, c, d;
+'''
+statement = '''
+SELECT COUNT(*) FROM d WHERE d.x NOT IN (
+  SELECT a.x FROM c LEFT JOIN a ON a.z = c.k AND a.y = COALESCE(c.k) WHERE a.x IS NOT NULL);
+'''
+repaired = '''
+SELECT COUNT(*) FROM d WHERE d.x NOT IN (
+  SELECT a.x FROM c LEFT JOIN a ON c.k = a.z AND a.y = COALESCE(c.k) WHERE a.x IS NOT NULL);
+'''
+expected = ["10"]
+
+[[fault]]
+name = "equality-pushed-into-an-outer-join"
+server = "mysql"
+what = "A condition `x = y` that is pushed into a stored relation joins the equalities of an outer JOIN there, whose own test is then lost."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "one side of the condition stands in a COALESCE"
+code = [
+  "rust/crates/pietto-emit/src/_project/project_sql_emission_pushed.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_pushed.rs",
+]
+reported = "no"
+setup = '''
+CREATE TABLE t (id INT, a INT, k INT);
+CREATE TABLE j (k INT, b INT);
+CREATE TABLE r (b INT);
+INSERT INTO t VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3);
+INSERT INTO j VALUES (1, 2), (2, 2), (3, 1);
+INSERT INTO r VALUES (1), (2), (3);
+'''
+statement = '''
+SELECT id, x, y
+FROM (SELECT DISTINCT t.id, j.b AS x, r.b AS y FROM t JOIN j ON t.k = j.k LEFT JOIN r ON t.a = r.b) AS g
+WHERE x = y;
+'''
+repaired = '''
+SELECT id, x, y
+FROM (SELECT DISTINCT t.id, j.b AS x, r.b AS y FROM t JOIN j ON t.k = j.k LEFT JOIN r ON t.a = r.b) AS g
+WHERE x = COALESCE(y);
+'''
+expected = ["2\t2\t2"]
+
+[[fault]]
+name = "other-zero-missed-in-an-index"
+server = "mysql"
+what = "`x = 0` over a DOUBLE column with an index finds the zero of one sign only where a MIN, a MAX or an ORDER BY reads the index."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "the test is the two bounds `x >= 0 AND x <= 0`, a range of the key, or compares `x + 0e0`"
+code = ["rust/crates/pietto-sql/src/sql/mysql_zeros.rs"]
+one_mode = "projects call the same code"
+reported = "no"
+setup = '''
+CREATE TABLE t (id INT PRIMARY KEY, x DOUBLE, KEY (x));
+INSERT INTO t VALUES (1, -0e0), (2, 0e0), (3, 1e0), (4, -0e0);
+'''
+statement = "SELECT MAX(id), COUNT(*) FROM t WHERE x = 0e0;"
+repaired = "SELECT MAX(id), COUNT(*) FROM t WHERE x >= 0.0e0 AND x <= 0.0e0;"
+expected = ["4\t3"]
+
+[[fault]]
+name = "two-zeros-as-keys"
+server = "mysql"
+what = "The temporary table of a GROUP BY or DISTINCT keeps 0.0 and -0.0 as two keys beside a wide key such as a VARCHAR(1000), and in the MEMORY engine beside any, or fails with error 1062."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "each Float key is `x + 0e0`, in a single file `x + 0`, and the ANY_VALUE of the key shows it"
+code = [
+  "rust/crates/pietto-emit/src/_project/project_check_emission.rs",
+  "rust/crates/pietto-sql/src/sql/render.rs",
+]
+reported = "no"
+setup = '''
+CREATE TABLE t (x DOUBLE, s VARCHAR(1000));
+INSERT INTO t VALUES (-0e0, 'a'), (0e0, 'a'), (1e0, 'a');
+'''
+statement = "SELECT COUNT(*) FROM (SELECT x, s FROM t GROUP BY x, s) AS g;"
+repaired = "SELECT COUNT(*) FROM (SELECT ANY_VALUE(x) + 0, s FROM t GROUP BY x + 0, s) AS g;"
+expected = ["2"]
+
+[[fault]]
+name = "two-zeros-in-a-lookup"
+server = "mysql"
+what = "The table that MySQL stores for an IN or EXISTS keeps 0.0 and -0.0 apart beside a wide key such as a VARCHAR(1000), and in the MEMORY engine beside any: a row comes twice or not at all."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "both sides of the equality are `x + 0e0`, in a single file `x + 0`, where MySQL can look one up in a table that it stores"
+code = [
+  "rust/crates/pietto-emit/src/_project/project_sql_emission_rendering/scalars.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_ctes.rs",
+]
+reported = "no"
+setup = '''
+CREATE TABLE o (id INT, x DOUBLE, s VARCHAR(1000));
+CREATE TABLE a (x DOUBLE, s VARCHAR(1000));
+SET SESSION cte_max_recursion_depth = 100000;
+INSERT INTO o WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000)
+  SELECT i, IF(i % 2 = 1, -0e0, i), 'k' FROM n;
+INSERT INTO a SELECT IF(id % 2 = 1, -0e0, 0e0), 'k' FROM o WHERE id <= 200;
+ANALYZE TABLE o, a;
+'''
+statement = "SELECT COUNT(*) FROM o WHERE EXISTS (SELECT 1 FROM a WHERE a.x = o.x AND a.s = o.s);"
+repaired = "SELECT COUNT(*) FROM o WHERE EXISTS (SELECT 1 FROM a WHERE a.x + 0 = o.x + 0 AND a.s = o.s);"
+expected = ["1000"]
+
+[[fault]]
+name = "second-read-loses-rows"
+server = "mysql"
+what = "The second read of a stored relation by its name gives other rows once the relation has left memory; `big_tables` shows it with a few rows."
+wrong = ["8.4.12"]
+right = ["8.4.13.1"]
+repair = "each read is `(SELECT * FROM name LIMIT 18446744073709551615)`, which another fault still needs (hash-key-read-as-an-index)"
+code = []
+reported = "repaired in 8.4.13.1"
+setup = '''
+CREATE TABLE t (id INT, k INT, a INT);
+CREATE TABLE u (id INT, k INT, a INT);
+CREATE TABLE w (id INT, a INT);
+SET SESSION cte_max_recursion_depth = 100000;
+INSERT INTO t WITH RECURSIVE n (i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 1499)
+  SELECT i, IF(i % 7 = 0, NULL, i * 37 % 400), IF(i % 6 = 0, NULL, i * 53 % 1100) FROM n;
+INSERT INTO u SELECT id, IF(id % 5 = 0, NULL, id * 41 % 400), IF(id % 8 = 0, NULL, id * 59 % 1100) FROM t WHERE id < 900;
+INSERT INTO w SELECT id, IF(id % 9 = 0, NULL, id * 10 % 400) FROM t WHERE id < 40;
+'''
+session = "SET SESSION big_tables = ON;"
+statement = '''
+WITH g AS (SELECT DISTINCT t.k, t.a, u.a AS n, u.k AS m FROM t LEFT JOIN u ON u.id = t.a)
+SELECT id, k, a, n, m
+FROM (SELECT w.id, w.a AS wa, x.k, x.a, x.n, x.m FROM w LEFT JOIN g AS x ON x.m = w.a
+      UNION ALL SELECT w.id, w.a, x.k, x.a, x.n, x.m FROM w RIGHT JOIN g AS x ON x.m = w.a WHERE w.a IS NULL) AS f
+WHERE f.k = 7;
+'''
+repaired = '''
+WITH g AS (SELECT DISTINCT t.k, t.a, u.a AS n, u.k AS m FROM t LEFT JOIN u ON u.id = t.a)
+SELECT id, k, a, n, m
+FROM (SELECT w.id, w.a AS wa, x.k, x.a, x.n, x.m FROM w LEFT JOIN (SELECT * FROM g LIMIT 18446744073709551615) AS x ON x.m = w.a
+      UNION ALL SELECT w.id, w.a, x.k, x.a, x.n, x.m FROM w RIGHT JOIN (SELECT * FROM g LIMIT 18446744073709551615) AS x ON x.m = w.a WHERE w.a IS NULL) AS f
+WHERE f.k = 7;
+'''
+expected = ["NULL\t7\t583\t297\t303", "NULL\t7\t83\t497\t203", "NULL\t7\t883\t397\t203"]
+
+[[fault]]
+name = "hash-key-read-as-an-index"
+server = "mysql"
+what = "A relation that is stored once and read twice gets hash keys. MySQL then reads a range or an order from one, which gives wrong groups, fails with error 1112 or loses the connection."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "each read is `(SELECT * FROM name LIMIT 18446744073709551615)`, so no condition reaches the stored table; a key by which a single file could sort such a relation stands in a COALESCE; the hint pins `derived_merge=on`, without which MySQL stores every relation"
+code = [
+  "rust/crates/pietto-emit/src/_project/project_sql_emission_rendering.rs",
+  "rust/crates/pietto-emit/src/_project/project_sql_emission_rendering/mysql.rs",
+  "rust/crates/pietto-exec/src/_project/project_refinement_reads.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_ctes.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_relations.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_render.rs",
+]
+reported = "no"
+withheld = true
+
+[[fault]]
+name = "second-read-without-memory"
+server = "mysql"
+what = "The second read of a stored relation fails with error 1146 once the server's memory for temporary tables is used up; a small `tmp_table_size` shows it in one session."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "none in the SQL, as a copy for each read costs more time on every server; before the first row `mysql_rows` runs the statement once more with `big_tables = ON`, and a run that fails has `temporary_table_memory_limit_exceeded`, whose text names the ways"
+code = [
+  "rust/crates/pietto-exec/src/_project/project_execution_mysql.rs",
+  "rust/crates/pietto-execution/src/execution/_errors.rs",
+]
+reported = "MySQL bug 112704"
+setup = '''
+CREATE TABLE t (a INT);
+SET SESSION cte_max_recursion_depth = 100000;
+INSERT INTO t WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200)
+  SELECT i FROM n;
+'''
+session = "SET SESSION tmp_table_size = 1024;"
+statement = '''
+WITH g AS (SELECT a FROM t UNION SELECT a + 1 FROM t)
+SELECT COUNT(*) FROM g JOIN g AS h ON h.a = g.a + 1;
+'''
+repaired = '''
+SELECT COUNT(*)
+FROM (SELECT a FROM t UNION SELECT a + 1 FROM t LIMIT 18446744073709551615) AS g
+JOIN (SELECT a FROM t UNION SELECT a + 1 FROM t LIMIT 18446744073709551615) AS h ON h.a = g.a + 1;
+'''
+expected = ["200"]
+
+[[fault]]
+name = "hash-join-run-again"
+server = "mysql"
+what = "A hash JOIN that runs again for each outer row, and whose input is an outer hash JOIN or a hash antijoin, starts with the last row of the run before."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "the relation ends in `LIMIT 18446744073709551615`, so MySQL computes it once; an antijoin beside a semijoin is compared with 0"
+code = [
+  "rust/crates/pietto-exec/src/_project/project_mysql_view_admission.rs",
+  "rust/crates/pietto-emit/src/_project/project_sql_emission_rendering/mysql.rs",
+  "rust/crates/pietto-exec/src/_project/project_refinement_reads.rs",
+  "rust/crates/pietto-sql/src/sql/joins.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_ctes.rs",
+]
+reported = "no"
+setup = '''
+CREATE TABLE p (b INT);
+CREATE TABLE r (id INT);
+INSERT INTO p VALUES (5), (1);
+INSERT INTO r VALUES (1), (5);
+'''
+statement = '''
+SELECT p.b, s.x, s.y, s.z
+FROM p LEFT JOIN (SELECT b.id AS x, a.id AS y, c.id AS z
+                  FROM r AS b LEFT JOIN r AS a ON b.id = 3 INNER JOIN r AS c ON b.id = c.id) AS s ON s.x = p.b;
+'''
+repaired = '''
+SELECT p.b, s.x, s.y, s.z
+FROM p LEFT JOIN (SELECT b.id AS x, a.id AS y, c.id AS z
+                  FROM r AS b LEFT JOIN r AS a ON b.id = 3 INNER JOIN r AS c ON b.id = c.id
+                  LIMIT 18446744073709551615) AS s ON s.x = p.b;
+'''
+expected = ["1\t1\tNULL\t1", "5\t5\tNULL\t5"]
+
+[[fault]]
+name = "output-computed-before-its-filter"
+server = "mysql"
+what = "A condition on an output of a relation is tested before the relation's own WHERE, so the output fails for a row that the WHERE removes."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "a value for which Pietto's own SQL fails, such as an Int or Decimal `/` by zero, an `add_months`, a `date_trunc` to a week, a Decimal whose result is tested or a BIGINT UNSIGNED above the largest Int, is computed under the conditions of its relation, in a CASE; a `+`, `-`, `*` or minus of an Int, an `abs`, and a Float past the largest one keep the fault"
+code = [
+  "rust/crates/pietto-emit/src/_project/project_sql_emission_guards.rs",
+  "rust/crates/pietto-sql/src/sql/filter_guards.rs",
+]
+reported = "no"
+setup = '''
+CREATE TABLE t (id INT PRIMARY KEY, a BIGINT, b BIGINT);
+INSERT INTO t VALUES (1, 7, 2), (2, 7, 0);
+'''
+statement = '''
+WITH g AS (SELECT id, CASE WHEN b = 0 AND a IS NOT NULL THEN CAST(9223372036854775807 AS SIGNED) + CAST(5 AS SIGNED) ELSE a DIV b END AS v
+           FROM t WHERE b <> 0)
+SELECT id FROM g WHERE v > 0;
+'''
+repaired = '''
+WITH g AS (SELECT id, CASE WHEN b <> 0 THEN CASE WHEN b = 0 AND a IS NOT NULL THEN CAST(9223372036854775807 AS SIGNED) + CAST(5 AS SIGNED) ELSE a DIV b END END AS v
+           FROM t WHERE b <> 0)
+SELECT id FROM g WHERE v > 0;
+'''
+expected = ["1"]
+
+[[fault]]
+name = "null-before-a-test-added-to-a-having"
+server = "mysql"
+what = "The server adds a condition on a CTE of groups to the CTE's HAVING, where a NULL no longer ends the AND: it computes the next condition for a group that is out already, and that fails."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "the CTE has all of these conditions in its own HAVING, as `IF(..., TRUE, FALSE)`, and so has the derived table of a `qualify`"
+code = ["rust/crates/pietto-sql/src/sql/mysql_filters.rs"]
+one_mode = "a project stores the keys and the aggregates of its groups alone, and tests them above"
+reported = "no"
+setup = '''
+CREATE TABLE t (id INT PRIMARY KEY, a BIGINT, b BIGINT);
+INSERT INTO t VALUES (1, 6, 1), (2, 7, NULL);
+'''
+statement = "WITH g AS (SELECT a, MAX(b) AS m, COUNT(b) AS c FROM t GROUP BY a HAVING COUNT(*) > 0) SELECT a FROM g WHERE m > 0 AND 9223372036854775807 - (c - 1) > 0;"
+repaired = "WITH g AS (SELECT a, MAX(b) AS m, COUNT(b) AS c FROM t GROUP BY a HAVING IF(COUNT(*) > 0 AND MAX(b) > 0 AND 9223372036854775807 - (COUNT(b) - 1) > 0, TRUE, FALSE)) SELECT a FROM g WHERE m > 0 AND 9223372036854775807 - (c - 1) > 0;"
+expected = ["6"]
+
+[[fault]]
+name = "groups-computed-before-the-test-of-their-reader"
+server = "mysql"
+what = "A CTE of groups computes an output of the group keys for each group before the reader's test, also where the server moves that test into its HAVING, so the output fails for a group that the test leaves out."
+wrong = ["8.4.13.1"]
+right = []
+repair = "the relation has a copy of the reader's test in its HAVING, or in its WHERE where the test reads the keys alone, and reads the keys of such an output by MIN"
+code = ["rust/crates/pietto-sql/src/sql/mysql_filters.rs"]
+one_mode = "a project stores the keys and the aggregates of its groups alone, and computes above them"
+reported = "no"
+setup = '''
+CREATE TABLE t (id INT PRIMARY KEY, a BIGINT, b BIGINT);
+INSERT INTO t VALUES (1, 6, 1), (2, 9223372036854775807, 0);
+'''
+statement = "WITH g AS (SELECT a, a + 1 AS v, MAX(b) AS m FROM t GROUP BY a) SELECT v FROM g WHERE m <> 0;"
+repaired = "WITH g AS (SELECT a, MIN(a) + 1 AS v, MAX(b) AS m FROM t GROUP BY a HAVING MAX(b) <> 0) SELECT v FROM g WHERE m <> 0;"
+expected = ["7"]
+
+[[fault]]
+name = "collation-of-a-cast-in-a-view"
+server = "mysql"
+what = "The catalog gives a column of a view that casts to CHAR the collation of the session that made the view. MySQL writes `charset utf8mb4` into the view's text and reads the column with that character set's default collation, for which 'a' and 'A' are equal."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "a route refuses such a view where the catalog's collation compares bytes, since Pietto's SQL then trusts it; under each other collation the SQL compares the bytes itself"
+code = ["rust/crates/pietto-exec/src/_project/project_mysql_view_source_verification.rs"]
+one_mode = "a route reads the view, for projects and single files alike"
+reported = "no"
+setup = '''
+CREATE TABLE t (n VARCHAR(9) COLLATE utf8mb4_0900_bin);
+SET NAMES utf8mb4 COLLATE utf8mb4_0900_bin;
+CREATE VIEW v AS SELECT CAST(n AS CHAR(9)) AS n FROM t;
+'''
+statement = '''
+SELECT COLLATION_NAME FROM information_schema.COLUMNS
+WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'v' AND COLUMN_NAME = 'n';
+'''
+repaired = "SELECT COLLATION(n) FROM (SELECT 1 AS one) AS o LEFT JOIN v ON FALSE;"
+expected = ["utf8mb4_0900_ai_ci"]
+
+[[fault]]
+name = "duplicates-over-a-join-on-a-subquery"
+server = "mysql"
+what = "An EXISTS or IN over a LEFT JOIN whose condition holds a subquery that MySQL computes once, beside a NOT EXISTS or NOT IN over the same: the plan has no step that removes the duplicates, and a row comes back once for each match, whatever strategies are off."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "a route refuses a statement with both tests over a view with such a LEFT JOIN; Pietto's own SQL has no subquery in the condition of a JOIN"
+code = ["rust/crates/pietto-exec/src/_project/project_execution_mysql_context.rs"]
+one_mode = "a route reads the view, for projects and single files alike"
+reported = "no"
+setup = '''
+CREATE TABLE a (id INT PRIMARY KEY, k INT, v INT, KEY (v));
+INSERT INTO a VALUES (1, 1, 1), (2, 2, 1), (3, 3, 2);
+CREATE VIEW w AS SELECT 2 AS id, y.k AS i FROM a AS x LEFT JOIN a AS y ON y.id = (SELECT MAX(k) FROM a);
+'''
+statement = "SELECT s.id FROM a AS s WHERE NOT EXISTS (SELECT 1 FROM w WHERE w.i = s.k) AND EXISTS (SELECT 1 FROM w WHERE w.id = s.id);"
+repaired = "SELECT /*+ SET_VAR(optimizer_switch='semijoin=off') */ s.id FROM a AS s WHERE NOT EXISTS (SELECT 1 FROM w WHERE w.i = s.k) AND EXISTS (SELECT 1 FROM w WHERE w.id = s.id);"
+expected = ["2"]
+
+[[fault]]
+name = "test-moved-below-a-grouping"
+server = "mysql"
+what = "A test of a column of a derived table or a view is moved below its GROUP BY, or its PARTITION BY or UNION, also where the test tells apart values that the grouping takes for one, such as 'a' and 'A' under a collation that ignores case: the group then counts some of its rows."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "`derived_condition_pushdown=off` for the session of an attempt that reads such a view; Pietto's own groups are over the bytes of a text"
+code = ["rust/crates/pietto-exec/src/_project/project_mysql_view_admission.rs"]
+one_mode = "a route reads the view, for projects and single files alike"
+reported = "no"
+setup = '''
+CREATE TABLE t (id INT PRIMARY KEY, n VARCHAR(9) COLLATE utf8mb4_0900_ai_ci);
+INSERT INTO t VALUES (1, 'a'), (2, 'A'), (3, 'b');
+'''
+statement = '''
+SELECT n, c FROM (SELECT n, COUNT(*) AS c FROM t GROUP BY n) AS g WHERE n = 'a' COLLATE utf8mb4_0900_bin;
+'''
+repaired = '''
+SELECT /*+ SET_VAR(optimizer_switch='derived_condition_pushdown=off') */ n, c
+FROM (SELECT n, COUNT(*) AS c FROM t GROUP BY n) AS g WHERE n = 'a' COLLATE utf8mb4_0900_bin;
+'''
+expected = ["a\t2"]
+
+[[fault]]
+name = "test-moved-to-an-equal-column"
+server = "mysql"
+what = "A test of a column that a JOIN compares with one of another table is made on that other column, also one that MySQL pushes into the relation that has the JOIN. So a value after it in the same WHERE is computed first, and a value over the column of a relation that MySQL stores is computed before a row of that relation is read: each fails for a row that a test removes."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "a value for which Pietto's own SQL fails is computed in a CASE under each earlier test on a compared column, and under each earlier test where it reads such a column; in a single file a test pushed below groups or windows keeps the CASE even for a filter on the compared key alone, and a value over such a column of a stored relation asks for its row even without a filter; a `+`, `-`, `*` or minus of an Int, an `abs`, and a Float past the largest one keep the fault"
+code = [
+  "rust/crates/pietto-emit/src/_project/project_sql_emission_guards.rs",
+  "rust/crates/pietto-sql/src/sql/filter_guards.rs",
+]
+reported = "no"
+setup = '''
+CREATE TABLE t (id INT, s BIGINT);
+CREATE TABLE u (id INT, s BIGINT, a BIGINT, b BIGINT);
+INSERT INTO t VALUES (1, 1);
+INSERT INTO u VALUES (1, 1, 7, 2), (2, 99, 7, 0);
+'''
+statement = '''
+SELECT u.id FROM u JOIN t ON t.s = u.s
+WHERE u.s < 50 AND CASE WHEN u.b = 0 AND u.a IS NOT NULL THEN CAST(9223372036854775807 AS SIGNED) + CAST(5 AS SIGNED) ELSE u.a DIV u.b END > 0;
+'''
+repaired = '''
+SELECT u.id FROM u JOIN t ON t.s = u.s
+WHERE u.s < 50 AND CASE WHEN u.s < 50 THEN CASE WHEN u.b = 0 AND u.a IS NOT NULL THEN CAST(9223372036854775807 AS SIGNED) + CAST(5 AS SIGNED) ELSE u.a DIV u.b END END > 0;
+'''
+expected = ["1"]
+
+[[fault]]
+name = "test-made-without-an-earlier-one"
+server = "mysql"
+what = "A test that can fail is made for a row that an earlier test of the same AND removes: MySQL pushes the later one into a relation that it stores, on a key of the groups or the window, and leaves the earlier one, on another column, above it; and it puts the constant of a `v = 3`, `v <=> 3` or `v BETWEEN 3 AND 3` after both, or of `v = w` and `w = 3`, in place of `v` in the earlier one, and drops that."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "a value for which Pietto's own SQL fails is computed in a CASE under the tests before it, where one of them reads a column that its test does not and MySQL pushes that into a stored relation, or reads a value that an equality after both compares, but for one of plain columns; an AND inside an OR, a `+`, `-`, `*` or minus of an Int, an `abs`, and a Float past the largest one keep the fault, as does a test before it on another table"
+code = [
+  "rust/crates/pietto-emit/src/_project/project_sql_emission_guards.rs",
+  "rust/crates/pietto-sql/src/sql/filter_guards.rs",
+]
+reported = "no"
+setup = '''
+CREATE TABLE t (id INT PRIMARY KEY, a BIGINT, b BIGINT);
+INSERT INTO t VALUES (1, 7, 2), (2, 1, 0);
+'''
+statement = '''
+WITH g AS (SELECT id, a, b, COUNT(*) OVER (PARTITION BY b) AS n FROM t)
+SELECT id FROM g
+WHERE a > 3 AND CASE WHEN b = 0 AND 100 IS NOT NULL THEN CAST(9223372036854775807 AS SIGNED) + CAST(5 AS SIGNED) ELSE 100 DIV b END > 3;
+'''
+repaired = '''
+WITH g AS (SELECT id, a, b, COUNT(*) OVER (PARTITION BY b) AS n FROM t)
+SELECT id FROM g
+WHERE a > 3 AND CASE WHEN a > 3 THEN CASE WHEN b = 0 AND 100 IS NOT NULL THEN CAST(9223372036854775807 AS SIGNED) + CAST(5 AS SIGNED) ELSE 100 DIV b END END > 3;
+'''
+expected = ["1"]
+
+[[fault]]
+name = "limit-before-a-join"
+server = "mysql"
+what = "The ORDER BY and LIMIT of a query pick rows before a JOIN with a LATERAL table drops those without a partner, so too few rows come back."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "a test of the LATERAL table that every row passes, `NULLIF(x, x) IS NULL`"
+code = ["rust/crates/pietto-emit/src/_project/project_sql_emission_rendering/joins.rs"]
+one_mode = "a single file writes no LATERAL table"
+reported = "no"
+setup = '''
+CREATE TABLE o (id INT, a INT, p INT);
+CREATE TABLE f (p INT, v INT);
+INSERT INTO o VALUES (1, 1, 9), (2, 2, 1);
+INSERT INTO f VALUES (1, 7);
+'''
+statement = '''
+SELECT o.id FROM o JOIN LATERAL (SELECT f.v FROM f WHERE f.p = o.p ORDER BY f.v LIMIT 1) AS d ON TRUE
+ORDER BY o.a LIMIT 1;
+'''
+repaired = '''
+SELECT o.id FROM o JOIN LATERAL (SELECT f.v FROM f WHERE f.p = o.p ORDER BY f.v LIMIT 1) AS d ON TRUE
+WHERE NULLIF(d.v, d.v) IS NULL ORDER BY o.a LIMIT 1;
+'''
+expected = ["2"]
+
+[[fault]]
+name = "group-read-from-one-key"
+server = "mysql"
+what = "Over an index on the group and the value, MIN, MAX, DISTINCT and COUNT(DISTINCT) read one key of each group and test a condition on that key alone, so groups are lost."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "the argument stands in a COALESCE, and a DISTINCT is a GROUP BY with a HAVING"
+code = [
+  "rust/crates/pietto-emit/src/_project/project_sql_emission_extremes.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_extremes.rs",
+]
+reported = "no"
+setup = '''
+CREATE TABLE t (a INT, b INT, KEY (a, b));
+SET SESSION cte_max_recursion_depth = 100000;
+INSERT INTO t WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000)
+  SELECT i % 5, i % 40 FROM n;
+ANALYZE TABLE t;
+'''
+statement = "SELECT a, MAX(b) FROM t WHERE COALESCE(b <= 5, FALSE) GROUP BY a;"
+repaired = "SELECT a, MAX(COALESCE(b)) FROM t WHERE COALESCE(b <= 5, FALSE) GROUP BY a;"
+expected = ["0\t5", "1\t1", "2\t2", "3\t3", "4\t4"]
+
+[[fault]]
+name = "opposite-signs-in-a-list"
+server = "mysql"
+what = "In a mixed or row-dependent IN list an integer matches one of the other sign with the same bits, such as -1 and the largest BIGINT UNSIGNED."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "compare the integer option as a DECIMAL by adding 0.0"
+code = ["rust/crates/pietto-sql/src/sql/mysql_expressions.rs"]
+one_mode = "a project refuses an unsigned column and compares a Decimal in its declared storage"
+reported = "no"
+setup = '''
+CREATE TABLE t (n BIGINT UNSIGNED);
+INSERT INTO t VALUES (18446744073709551615);
+'''
+statement = "SELECT n NOT IN (-1, 2.5) FROM t;"
+repaired = "SELECT n NOT IN ((-1 + 0.0), 2.5) FROM t;"
+expected = ["1"]
+
+[[fault]]
+name = "extreme-by-a-rounded-key"
+server = "mysql"
+what = "A MIN or MAX without groups is looked up in an index by a constant that is rounded to the type of the column, and no condition is tested on the row found: a row that fails it, or none."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "the argument stands in a COALESCE"
+code = [
+  "rust/crates/pietto-emit/src/_project/project_sql_emission_extremes.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_ctes.rs",
+]
+reported = "no"
+setup = '''
+CREATE TABLE t (n INT, KEY (n));
+INSERT INTO t VALUES (3), (4), (5), (6);
+'''
+statement = "SELECT MAX(n) FROM t WHERE n <= CAST(4.5 AS DECIMAL(2,1));"
+repaired = "SELECT MAX(COALESCE(n)) FROM t WHERE n <= CAST(4.5 AS DECIMAL(2,1));"
+expected = ["4"]
+
+[[fault]]
+name = "char-key-without-its-end"
+server = "mysql"
+what = "A range of an index on a CHAR column loses the spaces at the end of its bound, and the rows between the two; a MIN or MAX without groups takes a row that fails the test."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "the column of the range stands in a CAST, the argument of the MIN or MAX in a COALESCE; a single file does not know that a column is a CHAR. It guards MIN and MAX and widens auxiliary two-column range lookups. Literal ranges and BETWEEN can still hit the fault"
+code = [
+  "rust/crates/pietto-emit/src/_project/project_sql_emission_rows.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_ctes.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_expressions.rs",
+]
+reported = "no"
+setup = '''
+CREATE TABLE t (id INT, c CHAR(5) COLLATE utf8mb4_0900_bin, KEY (c));
+INSERT INTO t VALUES (1, 'a'), (2, 'ab'), (3, 'b'), (4, 'a\t');
+'''
+statement = "SELECT id FROM t WHERE c < 'a ';"
+repaired = "SELECT id FROM t WHERE CAST(c AS CHAR) < 'a ';"
+expected = ["1", "4"]
+
+[[fault]]
+name = "semijoin-inside-an-outer-join"
+server = "mysql"
+what = "An EXISTS or IN in the ON of an outer JOIN loses its other conditions, repeats rows, or gives its equality to the JOIN."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "the test is compared: `EXISTS (...) <> 0`"
+code = [
+  "rust/crates/pietto-emit/src/_project/project_sql_emission_rendering/mysql.rs",
+  "rust/crates/pietto-exec/src/_project/project_mysql_view_admission.rs",
+  "rust/crates/pietto-sql/src/sql/joins.rs",
+]
+reported = "no"
+setup = '''
+CREATE TABLE a (id INT, k INT);
+CREATE TABLE b (id INT, v INT);
+CREATE TABLE c (id INT);
+INSERT INTO a VALUES (1, 0), (2, 0);
+INSERT INTO b VALUES (1, 0), (2, NULL);
+INSERT INTO c VALUES (1), (2), (3), (4), (5), (6), (7), (8);
+ANALYZE TABLE a, b, c;
+'''
+statement = '''
+SELECT a.id, b.id FROM a
+LEFT JOIN b ON a.k = b.v AND EXISTS (SELECT 1 FROM c WHERE c.id = b.id AND c.id > 1);
+'''
+repaired = '''
+SELECT a.id, b.id FROM a
+LEFT JOIN b ON a.k = b.v AND EXISTS (SELECT 1 FROM c WHERE c.id = b.id AND c.id > 1) <> 0;
+'''
+expected = ["1\tNULL", "2\tNULL"]
+
+[[fault]]
+name = "test-lost-beside-a-rowless-one"
+server = "mysql"
+what = "Beside an EXISTS that reads no column of the outer row, another EXISTS or IN loses its conditions."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "the EXISTS that reads no outer row is compared: `EXISTS (...) <> 0`"
+code = [
+  "rust/crates/pietto-emit/src/_project/project_sql_emission_rendering/mysql.rs",
+  "rust/crates/pietto-exec/src/_project/project_refinement_reads.rs",
+  "rust/crates/pietto-sql/src/sql/joins.rs",
+]
+reported = "no"
+setup = '''
+CREATE TABLE a (id INT);
+CREATE TABLE b (id INT, v INT);
+CREATE TABLE c (id INT, k INT);
+CREATE TABLE d (id INT);
+INSERT INTO a WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 24) SELECT i FROM n;
+INSERT INTO b VALUES (1, 1), (2, 2);
+INSERT INTO c VALUES (1, 1), (2, 0), (3, 0), (4, 1), (5, 2), (6, 2), (7, 2), (8, 2), (9, 0), (10, 2), (11, 0), (12, 0), (13, 0),
+  (14, 1), (15, 2), (16, 1), (17, 2), (18, 0), (19, 2), (20, 1), (21, 1), (22, 2), (23, 1), (24, 1);
+INSERT INTO d VALUES (1), (2);
+ANALYZE TABLE a, b, c, d;
+'''
+statement = '''
+SELECT a.id FROM a
+WHERE EXISTS (SELECT 1 FROM b WHERE b.id = a.id AND COALESCE(b.v, 1) = 1)
+  AND EXISTS (SELECT 1 FROM c JOIN d ON d.id = c.id WHERE c.k = 1);
+'''
+repaired = '''
+SELECT a.id FROM a
+WHERE EXISTS (SELECT 1 FROM b WHERE b.id = a.id AND COALESCE(b.v, 1) = 1)
+  AND EXISTS (SELECT 1 FROM c JOIN d ON d.id = c.id WHERE c.k = 1) <> 0;
+'''
+expected = ["1"]
+
+[[fault]]
+name = "antijoin-without-firstmatch"
+server = "mysql"
+what = "With `firstmatch=off` a NOT EXISTS over a JOIN repeats rows."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "the hint pins `firstmatch=on`, the server's default"
+code = ["rust/crates/pietto-sql/src/sql/mysql_render.rs"]
+one_mode = "projects write the hint by the same code"
+reported = "no"
+setup = '''
+CREATE TABLE a (id INT, k INT);
+CREATE TABLE b (k INT, v INT, KEY (k, v));
+CREATE TABLE c (k INT);
+CREATE TABLE d (k INT, v INT, KEY (k, v));
+INSERT INTO a VALUES (1, 1), (2, 0);
+INSERT INTO b VALUES (0, NULL), (1, 0), (NULL, 0), (0, 1), (0, 1);
+INSERT INTO c VALUES (0), (2);
+INSERT INTO d VALUES (0, 0), (0, NULL), (0, 0), (1, 1), (1, 1);
+ANALYZE TABLE a, b, c, d;
+'''
+session = "SET SESSION optimizer_switch = 'firstmatch=off,materialization=off';"
+statement = '''
+SELECT a.id FROM a
+WHERE NOT EXISTS (SELECT 1 FROM b, c WHERE b.v = a.k AND c.k = b.k) AND EXISTS (SELECT 1 FROM d WHERE d.k = a.k);
+'''
+repaired = '''
+SELECT /*+ SET_VAR(optimizer_switch='firstmatch=on') */ a.id FROM a
+WHERE NOT EXISTS (SELECT 1 FROM b, c WHERE b.v = a.k AND c.k = b.k) AND EXISTS (SELECT 1 FROM d WHERE d.k = a.k);
+'''
+expected = ["2"]
+
+[[fault]]
+name = "number-tested-before-the-row"
+server = "mysql"
+what = "A column compared with a number that its type does not have is answered before the statement runs, and inside an EXISTS a test of that answer keeps rows that fail it."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "the number stands in a CAST to a DECIMAL that holds it"
+code = ["rust/crates/pietto-sql/src/sql/mysql_expressions.rs"]
+one_mode = "a project writes each number in a CAST"
+reported = "no"
+setup = '''
+CREATE TABLE a (id INT, f TINYINT);
+CREATE TABLE b (id INT PRIMARY KEY, v INT);
+INSERT INTO a VALUES (1, 1), (2, 1), (3, NULL);
+INSERT INTO b VALUES (1, 1);
+'''
+statement = "SELECT a.id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE (b.v = 0.5) = a.f);"
+repaired = "SELECT a.id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE (b.v = CAST(0.5 AS DECIMAL(1, 1))) = a.f);"
+expected = []
+
+[[fault]]
+name = "list-in-a-replanned-range"
+server = "mysql"
+what = "A grouped query whose EXISTS tests a column of the outer row by an IN of two values, beside a range of an indexed column, loses its connection."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "the column before the IN stands in a COALESCE"
+code = ["rust/crates/pietto-sql/src/sql/mysql_ctes.rs"]
+one_mode = "a project computes such a test in a relation of its own, which MySQL stores"
+reported = "2026-12-23"
+withheld = true
+
+[[fault]]
+name = "tests-in-a-grouped-output"
+server = "mysql"
+what = "A grouped query with several tests inside one another in an output can lose its connection."
+wrong = ["8.4.13.1"]
+right = ["8.4.12"]
+repair = "`semijoin=off` in the hint of a statement with such an output"
+code = ["rust/crates/pietto-sql/src/sql/mysql_render.rs"]
+one_mode = "projects write the hint by the same code"
+reported = "no"
+withheld = true
+
+[[fault]]
+name = "frame-of-one-constant-row"
+server = "mysql"
+what = "A window over a relation of one row that MySQL reads as a constant ignores its frame, and gives that row's value for an empty frame."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "the call stands in a CASE that asks ROW_NUMBER or LEAD first whether a row lies in the frame"
+code = [
+  "rust/crates/pietto-emit/src/_project/project_sql_emission_windows.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_render.rs",
+  "rust/crates/pietto-semantic/src/semantic/window_semantics.rs",
+]
+reported = "no"
+setup = '''
+CREATE TABLE t (id INT PRIMARY KEY, level INT);
+INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);
+'''
+statement = "SELECT SUM(level) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 PRECEDING) FROM t WHERE id = 3;"
+repaired = '''
+SELECT CASE WHEN ROW_NUMBER() OVER w > 1 THEN SUM(level) OVER w END FROM t WHERE id = 3
+WINDOW w AS (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 PRECEDING);
+'''
+expected = ["NULL"]
+
+[[fault]]
+name = "extreme-from-the-edge-of-a-frame"
+server = "mysql"
+what = "MIN and MAX of the first ORDER BY key of a window take the value at the edge of the frame, also where a NULL stands there."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "the argument stands in a COALESCE, unless it is never None and the frame starts before the current row and holds it, or FIRST_VALUE or LAST_VALUE reads the edge and the extreme of the partition stands for a None there"
+code = [
+  "rust/crates/pietto-emit/src/_project/project_sql_emission_rendering/windows.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_expressions.rs",
+]
+reported = "no"
+setup = '''
+CREATE TABLE t (id INT, level INT);
+INSERT INTO t VALUES (1, NULL), (2, 5), (3, 6);
+'''
+statement = "SELECT id, MIN(level) OVER (ORDER BY level ROWS UNBOUNDED PRECEDING) FROM t;"
+repaired = "SELECT id, MIN(COALESCE(level)) OVER (ORDER BY level ROWS UNBOUNDED PRECEDING) FROM t;"
+expected = ["1\tNULL", "2\t5", "3\t5"]
+
+[[fault]]
+name = "min-beside-max-from-the-current-row"
+server = "mysql"
+what = "MIN and MAX of the first ORDER BY key of one window give the last value for both where the ROWS frame starts at the current row and passes the end of the partition, also for a column without NULL."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "neither takes the short way there: the extreme at the current row is the row's own value, the other LAST_VALUE, or the argument stands in a COALESCE"
+code = [
+  "rust/crates/pietto-emit/src/_project/project_sql_emission_rendering/windows.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_expressions.rs",
+]
+reported = "no"
+setup = '''
+CREATE TABLE t (id INT PRIMARY KEY);
+INSERT INTO t VALUES (1), (2), (3), (4), (5);
+'''
+statement = '''
+SELECT id, MIN(id) OVER w, MAX(id) OVER w FROM t
+WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND 2 FOLLOWING);
+'''
+repaired = '''
+SELECT id, CASE WHEN MIN(id) OVER () IS NOT NULL THEN id END, LAST_VALUE(id) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND 2 FOLLOWING) FROM t;
+'''
+expected = ["1\t1\t3", "2\t2\t4", "3\t3\t5", "4\t4\t5", "5\t5\t5"]
+
+[[fault]]
+name = "first-value-beside-last-value"
+server = "mysql"
+what = "FIRST_VALUE gives the last row of a frame that starts at the current row where a LAST_VALUE reads the same named window."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "FIRST_VALUE has a window of its own"
+code = [
+  "rust/crates/pietto-emit/src/_project/project_sql_emission_windows.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_relations.rs",
+]
+reported = "no"
+setup = '''
+CREATE TABLE t (id INT PRIMARY KEY);
+INSERT INTO t VALUES (1), (2), (3), (4), (5);
+'''
+statement = '''
+SELECT id, FIRST_VALUE(id) OVER w, LAST_VALUE(id) OVER w FROM t
+WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND 2 FOLLOWING);
+'''
+repaired = '''
+SELECT id, FIRST_VALUE(id) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND 2 FOLLOWING), LAST_VALUE(id) OVER w FROM t
+WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND 2 FOLLOWING);
+'''
+expected = ["1\t1\t3", "2\t2\t4", "3\t3\t5", "4\t4\t5", "5\t5\t5"]
+
+[[fault]]
+name = "window-sum-by-subtraction"
+server = "mysql"
+what = "With `windowing_use_high_precision=OFF` a window moves its frame by subtracting the DOUBLEs that leave it, which loses small ones beside a large one."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "the hint of a statement with such a window sets the variable to its default, ON"
+code = ["rust/crates/pietto-sql/src/sql/mysql_render.rs"]
+one_mode = "projects write the hint by the same code"
+reported = "no"
+setup = '''
+CREATE TABLE t (id INT PRIMARY KEY, x DOUBLE);
+INSERT INTO t VALUES (1, 1e20), (2, 1), (3, 1), (4, 2);
+'''
+session = "SET SESSION windowing_use_high_precision = OFF;"
+statement = "SELECT id, SUM(x) OVER (ORDER BY id ROWS 1 PRECEDING) FROM t;"
+repaired = "SELECT /*+ SET_VAR(windowing_use_high_precision=ON) */ id, SUM(x) OVER (ORDER BY id ROWS 1 PRECEDING) FROM t;"
+expected = ["1\t1e20", "2\t1e20", "3\t2", "4\t3"]
+
+[[fault]]
+name = "float-sum-past-the-largest"
+server = "mysql"
+what = "A SUM of DOUBLEs beyond the largest DOUBLE raises no error: it is 0, or the largest DOUBLE where a temporary table holds it."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "beside a large total the SUM of the halves is doubled, which fails with error 1690"
+code = [
+  "rust/crates/pietto-emit/src/_project/project_sql_emission_aggregation.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_expressions.rs",
+]
+reported = "no"
+setup = '''
+CREATE TABLE t (x DOUBLE);
+INSERT INTO t VALUES (1.7e308), (1.7e308);
+'''
+statement = "SELECT SUM(x) FROM t;"
+repaired = "SELECT CASE WHEN ABS(SUM(x)) < 1e300 THEN SUM(x) + 0e0 ELSE SUM(x * 0.5e0) * 2e0 END FROM t;"
+expected = ["ERROR 1690"]
+
+[[fault]]
+name = "decimal-product-sort"
+server = "mysql"
+what = "An ORDER BY key past 65 digits sorts as 65 nines, so LIMIT can keep the wrong row."
+wrong = ["8.4.13.1"]
+right = []
+repair = "check the key with JSON_VALUE before sorting"
+code = ["rust/crates/pietto-sql/src/sql/mysql_expressions.rs"]
+one_mode = "a project checks the Int total and its arithmetic in signed 64 bits"
+reported = "no"
+setup = """
+CREATE TABLE t (id INT, k DECIMAL(20, 0));
+INSERT INTO t VALUES (1, 18446744073709551614), (2, 9223372036854775808);
+"""
+statement = "SELECT id FROM t ORDER BY k*k*k*k, id LIMIT 1;"
+repaired = "SELECT id FROM t ORDER BY JSON_VALUE(CAST((k*k*k*k) + CAST(0 AS DECIMAL(1, 0)) AS JSON), _utf8mb4'$' RETURNING DECIMAL(65, 0) ERROR ON ERROR), id LIMIT 1;"
+expected = ["ERROR 1690"]
+
+[[fault]]
+name = "decimal-total-cut-at-65-digits"
+server = "mysql"
+what = "A grouped or window SUM of DECIMALs beyond 65 digits is 65 nines, without an error."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "refuse Decimal inputs past 46 digits and sum wider integer inputs in two parts"
+code = [
+  "rust/crates/pietto-emit/src/_project/project_sql_emission_rows.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_relations.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_expressions.rs",
+]
+reported = "no"
+setup = '''
+CREATE TABLE t (g INT, a DECIMAL(65, 0));
+INSERT INTO t VALUES (1, 99999999999999999999999999999999999999999999999999999999999999999), (1, 1);
+'''
+statement = "SELECT SUM(a) FROM t GROUP BY g;"
+repaired = "SELECT SUM(a) FROM t;"
+expected = ["100000000000000000000000000000000000000000000000000000000000000000"]
+
+[[fault]]
+name = "number-cut-to-a-columns-places"
+server = "mysql"
+what = "A number between -1 and 0 beside a DECIMAL column is cut to the places of the column, so `m > -0.001` leaves out each 0."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "the number stands in a CAST, a column that has one value in all rows in a COALESCE"
+code = [
+  "rust/crates/pietto-emit/src/_project/project_sql_emission_late.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_pairs.rs",
+]
+reported = "no"
+setup = '''
+CREATE TABLE t (m DECIMAL(12, 2));
+INSERT INTO t VALUES (0.00), (-0.01), (1.00);
+'''
+statement = "SELECT m FROM t WHERE m > -0.001;"
+repaired = "SELECT m FROM t WHERE m > CAST(-0.001 AS DECIMAL(3, 3));"
+expected = ["0.00", "1.00"]
+
+[[fault]]
+name = "null-counted-as-distinct"
+server = "mysql"
+what = "COUNT(DISTINCT x) of a value that is computed once for all rows is 1 where the value is NULL. In a session with `big_tables=on` it counts every row."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "`LEAST(COUNT(x), COUNT(DISTINCT x))`, which keeps the count of every row under `big_tables=on`; a route refuses it over a column that a view computes in a subquery"
+code = [
+  "rust/crates/pietto-exec/src/_project/project_execution_mysql_context.rs",
+  "rust/crates/pietto-emit/src/_project/project_sql_emission_late.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_expressions.rs",
+]
+reported = "no"
+setup = '''
+CREATE TABLE t (id INT);
+CREATE TABLE e (id INT);
+INSERT INTO t VALUES (1), (2);
+'''
+statement = "SELECT COUNT(DISTINCT x) FROM (SELECT (SELECT MAX(id) FROM e) AS x FROM t) AS g;"
+repaired = "SELECT LEAST(COUNT(x), COUNT(DISTINCT x)) FROM (SELECT (SELECT MAX(id) FROM e) AS x FROM t) AS g;"
+expected = ["0"]
+
+[[fault]]
+name = "distinct-count-beside-a-window"
+server = "mysql"
+what = "Over an index on the group and the value, a COUNT(DISTINCT) beside a window is 0 for each group, and a group comes once for each of its values."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "`COALESCE(key, key)`, which is the key, is one more key of the GROUP BY"
+code = ["rust/crates/pietto-sql/src/sql/mysql_ctes.rs"]
+one_mode = "a project counts in a relation of its own, which the window reads"
+reported = "no"
+setup = '''
+CREATE TABLE t (a INT, b INT, KEY (a, b));
+INSERT INTO t VALUES (1, 1), (1, 2), (2, 3), (2, 3), (3, NULL);
+ANALYZE TABLE t;
+'''
+statement = "SELECT a, COUNT(DISTINCT b), COUNT(*) OVER (ORDER BY a) FROM t GROUP BY a;"
+repaired = "SELECT a, COUNT(DISTINCT b), COUNT(*) OVER (ORDER BY a) FROM t GROUP BY a, COALESCE(a, a);"
+expected = ["1\t2\t1", "2\t1\t2", "3\t0\t3"]
+
+[[fault]]
+name = "nullif-of-a-computed-constant"
+server = "mysql"
+what = "`NULLIF(c, x) IS NULL` is true for every row where c is a computed constant such as -1.5 and x a number of another type."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "the NULLIF stands in a COALESCE"
+code = [
+  "rust/crates/pietto-sql/src/sql/mysql_ctes.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_expressions.rs",
+]
+one_mode = "a project gives both values, or the NULLIF, one type by a CAST"
+reported = "no"
+setup = '''
+CREATE TABLE t (id INT, ratio DOUBLE);
+INSERT INTO t VALUES (1, 2e0), (2, -1.5e0);
+'''
+statement = "SELECT id FROM t WHERE NULLIF((-1.5), ratio) IS NULL;"
+repaired = "SELECT id FROM t WHERE COALESCE(NULLIF((-1.5), ratio)) IS NULL;"
+expected = ["2"]
+
+[[fault]]
+name = "unsigned-number-in-json-value"
+server = "mysql"
+what = "JSON_VALUE with RETURNING DECIMAL reads an unsigned integer past 2^63 - 1 as 2^64 less."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "`+ 0.0`, which makes a DECIMAL of the integer first"
+code = ["rust/crates/pietto-sql/src/sql/mysql_expressions.rs"]
+one_mode = "a project refuses an unsigned column, so no Int there passes 2^63 - 1"
+reported = "no"
+setup = '''
+CREATE TABLE t (id INT, qty BIGINT UNSIGNED);
+INSERT INTO t VALUES (1, 7), (2, 18446744073709551615);
+'''
+statement = "SELECT id, JSON_VALUE(CAST(qty AS JSON), '$' RETURNING DECIMAL(30, 0) ERROR ON ERROR) FROM t;"
+repaired = "SELECT id, JSON_VALUE(CAST(qty + 0.0 AS JSON), '$' RETURNING DECIMAL(30, 0) ERROR ON ERROR) FROM t;"
+expected = ["1\t7", "2\t18446744073709551615"]
+
+[[fault]]
+name = "nullif-of-a-time-loses-digits"
+server = "mysql"
+what = "NULLIF of two DATETIME(6) values is a text that MySQL reads as a time without its fraction."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "the text of the NULLIF is cast to the type"
+code = [
+  "rust/crates/pietto-emit/src/_project/project_sql_emission_rendering/calls.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_expressions.rs",
+]
+reported = "no"
+setup = '''
+CREATE TABLE t (at DATETIME(6));
+INSERT INTO t VALUES ('2024-02-01 12:34:56.123456');
+'''
+statement = "SELECT MICROSECOND(NULLIF(at, TIMESTAMP '2000-01-01 00:00:00')) FROM t;"
+repaired = "SELECT MICROSECOND(CAST(CAST(NULLIF(at, TIMESTAMP '2000-01-01 00:00:00') AS CHAR) AS DATETIME(6))) FROM t;"
+expected = ["123456"]
+
+[[fault]]
+name = "text-cut-at-a-longer-letter"
+server = "mysql"
+what = "LOWER and UPPER end a text at a letter whose pair takes more bytes in UTF-8."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "the letters are replaced by their pairs, or the call has room for them"
+code = [
+  "rust/crates/pietto-emit/src/_project/project_sql_emission_rows.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_expressions.rs",
+]
+reported = "no"
+statement = "SELECT LOWER('ȺBC');"
+repaired = "SELECT LOWER(REPLACE('ȺBC', 'Ⱥ', 'ⱥ'));"
+expected = ["ⱥbc"]
+
+[[fault]]
+name = "text-key-read-as-latin1"
+server = "mysql"
+what = "MIN of a text that is computed from a number reads the UTF-8 bytes as latin1 in a temporary table."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "MIN reads a Text key through ANY_VALUE"
+code = [
+  "rust/crates/pietto-sql/src/sql/mysql_expressions.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_relations.rs",
+]
+one_mode = "a project tests its groups in a relation of their own"
+reported = "no"
+setup = '''
+CREATE TABLE t (n INT, name VARCHAR(20));
+INSERT INTO t VALUES (1, 'é'), (2, 'ü');
+'''
+statement = "SELECT MIN(CONCAT(name, CAST(n AS CHAR))) FROM t GROUP BY CONCAT(name, CAST(n AS CHAR));"
+repaired = "SELECT MIN(ANY_VALUE(CONCAT(name, CAST(n AS CHAR)))) FROM t GROUP BY CONCAT(name, CAST(n AS CHAR));"
+expected = ["é1", "ü2"]
+
+[[fault]]
+name = "literals-one-in-the-connection-collation"
+server = "mysql"
+what = "Two expressions that differ in a text literal are one to MySQL where the collation of the connection holds the literals equal, also under a COLLATE."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = '''such texts are written `JSON_VALUE('["A", 1]', ...)` with a number of their own, and a project writes each text by its bytes, `_binary'a'`; `pietto import` names the collation as a premise of such a pair'''
+code = [
+  "rust/crates/pietto-import/src/certify.rs",
+  "rust/crates/pietto-import/src/map.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_texts.rs",
+]
+reported = "no"
+setup = '''
+CREATE TABLE t (b VARCHAR(9) COLLATE utf8mb4_0900_bin);
+INSERT INTO t VALUES ('A'), ('a'), (NULL);
+'''
+statement = "SELECT COUNT(*) FROM (SELECT 1 FROM t GROUP BY COALESCE(b, 'a'), COALESCE(b, 'A')) AS g;"
+repaired = '''
+SELECT COUNT(*)
+FROM (SELECT 1 FROM t
+      GROUP BY COALESCE(b, JSON_VALUE('["a", 1]', _utf8mb4'$[0]' RETURNING CHAR(1))),
+               COALESCE(b, JSON_VALUE('["A", 2]', _utf8mb4'$[0]' RETURNING CHAR(1)))) AS g;
+'''
+expected = ["3"]
+
+[[fault]]
+name = "time-literals-compared-as-texts"
+server = "mysql"
+what = "Two texts beside one DATE or DATETIME value are compared with each other as texts, so two spellings of one day are never equal."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "the texts are typed literals of one spelling"
+code = ["rust/crates/pietto-sql/src/sql/mysql_times.rs"]
+one_mode = "a project writes each time in a CAST"
+reported = "no"
+setup = '''
+CREATE TABLE t (id INT, day DATE, due DATE);
+INSERT INTO t VALUES (1, '2024-02-01', NULL), (2, NULL, '2024-02-02');
+'''
+statement = "SELECT id FROM t WHERE COALESCE(day, due) = '2024-02-01' AND COALESCE(day, due) = '2024-02-01 00:00:00';"
+repaired = "SELECT id FROM t WHERE COALESCE(day, due) = DATE '2024-02-01' AND COALESCE(day, due) = DATE '2024-02-01';"
+expected = ["1"]
+
+[[fault]]
+name = "bound-value-of-another-place"
+server = "mysql"
+what = "MySQL parses a relation again for its second read and finds each `?` by its byte in the text, so it can bind the value of another place."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "spaces before a `?` move it past the places of the earlier ones"
+code = ["rust/crates/pietto-sql/src/sql/server_limits.rs"]
+one_mode = "projects call the same code"
+reported = "no"
+setup = '''
+CREATE TABLE o (id INT, a INT);
+INSERT INTO o VALUES (1, 1), (2, 2), (3, 3), (4, 4);
+'''
+statement = '''
+PREPARE s FROM 'WITH `p0` (`kkkkkkkkkkkkkk`, `c1`) AS (SELECT `s`.`id` AS `kkkkkkkkkkkkkk`, (`s`.`a` IN (CAST(? AS SIGNED), CAST(? AS SIGNED), CAST(? AS SIGNED))) AS `c1` FROM `o` AS `s`), `p1` (`c0`, `c1`) AS (SELECT DISTINCT `x`.`kkkkkkkkkkkkkk` AS `c0`, `y`.`c1` AS `c1` FROM `p0` AS `x` INNER JOIN `p0` AS `y` ON (`y`.`kkkkkkkkkkkkkk` = `x`.`kkkkkkkkkkkkkk`)) SELECT `t`.`c0` AS `o0` FROM `p1` AS `t` WHERE `t`.`c1`';
+SET @a = 1, @b = 2, @c = 3;
+EXECUTE s USING @a, @b, @c;
+'''
+repaired = '''
+PREPARE s FROM 'WITH `p0` (`kkkkkkkkkkkkkk`, `c1`) AS (SELECT `s`.`id` AS `kkkkkkkkkkkkkk`, (`s`.`a` IN (CAST(? AS SIGNED), CAST(? AS SIGNED), CAST( ? AS SIGNED))) AS `c1` FROM `o` AS `s`), `p1` (`c0`, `c1`) AS (SELECT DISTINCT `x`.`kkkkkkkkkkkkkk` AS `c0`, `y`.`c1` AS `c1` FROM `p0` AS `x` INNER JOIN `p0` AS `y` ON (`y`.`kkkkkkkkkkkkkk` = `x`.`kkkkkkkkkkkkkk`)) SELECT `t`.`c0` AS `o0` FROM `p1` AS `t` WHERE `t`.`c1`';
+SET @a = 1, @b = 2, @c = 3;
+EXECUTE s USING @a, @b, @c;
+'''
+expected = ["1", "2", "3"]
+
+[[fault]]
+name = "constant-of-a-missing-row"
+server = "mysql"
+what = "A computed column of a relation that MySQL merges into the side of an outer JOIN keeps its value where the JOIN found no row."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "`IF(column IS NULL, NULL, value)` in the reader, or the relation ends in `LIMIT 18446744073709551615`"
+code = [
+  "rust/crates/pietto-emit/src/_project/project_sql_emission_rendering/mysql.rs",
+  "rust/crates/pietto-exec/src/_project/project_execution_mysql_context.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_ctes.rs",
+]
+reported = "no"
+setup = '''
+CREATE TABLE o (id INT PRIMARY KEY, c INT);
+CREATE TABLE c (id INT PRIMARY KEY);
+INSERT INTO o VALUES (1, 1), (2, 9);
+INSERT INTO c VALUES (1);
+'''
+statement = '''
+WITH k AS (SELECT id, CAST(1 AS SIGNED) AS found FROM c)
+SELECT o.id FROM o LEFT JOIN k ON k.id = o.c WHERE k.found IS NULL;
+'''
+repaired = '''
+WITH k AS (SELECT id, CAST(1 AS SIGNED) AS found FROM c)
+SELECT o.id FROM o LEFT JOIN k ON k.id = o.c WHERE IF(k.id IS NULL, NULL, k.found) IS NULL;
+'''
+expected = ["2"]
+
+[[fault]]
+name = "two-constants-as-one-key"
+server = "mysql"
+what = "MySQL takes two GROUP BY or ORDER BY keys, or both sides of a comparison in WHERE or ON, for one expression after it merges their relations, though an outer JOIN leaves out a constant on only one side. 1.5 and 1.50 are one constant, and so are two CASTs of it to DECIMAL."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "one of the relations ends in `LIMIT 18446744073709551615`"
+code = [
+  "rust/crates/pietto-sql/src/sql/mysql_ctes.rs",
+  "rust/crates/pietto-sql/src/sql/server_limits.rs",
+]
+one_mode = "a project reads each value of a missing row through an IF on a column of its own relation"
+reported = "no"
+setup = '''
+CREATE TABLE t (id INT PRIMARY KEY, a INT);
+CREATE TABLE u (id INT PRIMARY KEY);
+INSERT INTO t VALUES (1, 5), (2, 6);
+INSERT INTO u VALUES (5);
+'''
+statement = '''
+WITH m AS (SELECT id, 1.5 AS v FROM u), o AS (SELECT id, 1.50 AS v FROM u)
+SELECT COUNT(*) FROM (SELECT m.v, o.v AS w FROM t LEFT JOIN m ON m.id = t.id LEFT JOIN o ON o.id = t.a GROUP BY m.v, o.v) AS g;
+'''
+repaired = '''
+WITH m AS (SELECT id, 1.5 AS v FROM u), o AS (SELECT id, 1.50 AS v FROM u LIMIT 18446744073709551615)
+SELECT COUNT(*) FROM (SELECT m.v, o.v AS w FROM t LEFT JOIN m ON m.id = t.id LEFT JOIN o ON o.id = t.a GROUP BY m.v, o.v) AS g;
+'''
+expected = ["2"]
+
+[[fault]]
+name = "never-null-behind-an-outer-join"
+server = "mysql"
+what = "A CASE of times, or a test of NULL, over columns that are NOT NULL counts as never NULL also where an outer JOIN found no row."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "`CASE WHEN TRUE THEN value ELSE NULL END` and `(x <=> NULL)`; a project keeps its IF"
+code = [
+  "rust/crates/pietto-emit/src/_project/project_sql_emission_rendering/mysql.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_ctes.rs",
+]
+reported = "no"
+setup = '''
+CREATE TABLE o (id INT PRIMARY KEY, c INT);
+CREATE TABLE r (id INT PRIMARY KEY, a INT NOT NULL, begun DATE NOT NULL, ended DATE NOT NULL);
+INSERT INTO o VALUES (1, 1), (2, 9);
+INSERT INTO r VALUES (1, 1, '2022-01-01', '2020-01-01');
+'''
+statement = '''
+WITH k AS (SELECT id, CASE WHEN a > 1 THEN begun ELSE ended END AS v FROM r)
+SELECT o.id FROM o LEFT JOIN k ON k.id = o.c WHERE NOT (k.v > DATE '2021-01-01');
+'''
+repaired = '''
+WITH k AS (SELECT id, CASE WHEN TRUE THEN CASE WHEN a > 1 THEN begun ELSE ended END ELSE NULL END AS v FROM r)
+SELECT o.id FROM o LEFT JOIN k ON k.id = o.c WHERE NOT (k.v > DATE '2021-01-01');
+'''
+expected = ["1"]
+
+[[fault]]
+name = "pushed-null-test-computed-early"
+server = "mysql"
+what = "Where a condition makes a LEFT JOIN an inner one, or tests a union of which another operand can be NULL, as the one that stands for a FULL JOIN, and MySQL pushes it into a relation that it stores, into the WHERE or the HAVING of its groups, it takes an `x IS NULL` over a value that is never NULL there for a constant and computes x while it plans, over the row that the buffer of the open table still holds: the statement, and its EXPLAIN, fails for a row that a filter removes."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "`x <=> NULL` for a column of such a relation that MySQL can fail to compute, which it tests for each row, also in each copy of a group key in a window"
+code = [
+  "rust/crates/pietto-emit/src/_project/project_sql_emission_guards.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_ctes.rs",
+]
+reported = "no"
+setup = '''
+CREATE TABLE u (id INT);
+CREATE TABLE t (id INT, n BIGINT NOT NULL);
+INSERT INTO u VALUES (1), (2);
+INSERT INTO t VALUES (1, 1), (2, 2), (3, 4611686018427387904);
+'''
+statement = '''
+SELECT id FROM t WHERE n < 0;
+WITH a AS (SELECT id, n * 3 AS v FROM t WHERE n < 100), b AS (SELECT v, MAX(id) AS id FROM a GROUP BY v)
+SELECT u.id FROM u LEFT JOIN b ON b.id = u.id WHERE (b.v IS NULL OR b.v < 9) AND b.v > 3;
+'''
+repaired = '''
+SELECT id FROM t WHERE n < 0;
+WITH a AS (SELECT id, n * 3 AS v FROM t WHERE n < 100), b AS (SELECT v, MAX(id) AS id FROM a GROUP BY v)
+SELECT u.id FROM u LEFT JOIN b ON b.id = u.id WHERE ((b.v <=> NULL) OR b.v < 9) AND b.v > 3;
+'''
+expected = ["2"]
+
+[[fault]]
+name = "compared-time-without-its-row"
+server = "mysql"
+what = "`a < b`, `a <= b` and `a <> b` over columns that are NOT NULL are true for the row that an outer JOIN did not find, where the reader takes the value around them as a time."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "the first week's test reads `DATE(x)`, which can be NULL; a single file writes another such value as `CASE WHEN id = id THEN value ELSE NULL END`, of a column that is never NULL (`id <=> NULL` is no help), or ends its relation in a LIMIT, and a project keeps its IF"
+code = [
+  "rust/crates/pietto-emit/src/_project/project_sql_emission_rendering/calls.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_ctes.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_expressions.rs",
+]
+reported = "no"
+setup = '''
+CREATE TABLE o (id INT PRIMARY KEY, c INT);
+CREATE TABLE r (id INT PRIMARY KEY, d DATE NOT NULL);
+INSERT INTO o VALUES (1, 1), (2, 9);
+INSERT INTO r VALUES (1, '2022-01-01');
+'''
+statement = '''
+WITH k AS (SELECT id, CASE WHEN d < DATE '2020-01-01' THEN DATE '1999-01-01' ELSE d END AS v FROM r)
+SELECT o.id, COALESCE(k.v, DATE '2000-01-01') FROM o LEFT JOIN k ON k.id = o.c;
+'''
+repaired = '''
+WITH k AS (SELECT id, CASE WHEN DATE(d) < DATE '2020-01-01' THEN DATE '1999-01-01' ELSE d END AS v FROM r)
+SELECT o.id, COALESCE(k.v, DATE '2000-01-01') FROM o LEFT JOIN k ON k.id = o.c;
+'''
+expected = ["1\t2022-01-01", "2\t2000-01-01"]
+
+[[fault]]
+name = "distinct-rows-in-the-order-of-a-table"
+server = "mysql"
+what = "SELECT DISTINCT over a JOIN reads the rows in the order of an index and drops the equal ones in a temporary table; once that is on disk, by `big_tables` or past `tmp_table_size`, the ORDER BY gives the order of the table's own key."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "the DISTINCT in a derived table whose rows are sorted, or a GROUP BY of rows with a key"
+code = [
+  "rust/crates/pietto-emit/src/_project/project_sql_emission_rendering/results.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_relations.rs",
+]
+reported = "no"
+setup = '''
+CREATE TABLE r (a INT PRIMARY KEY);
+CREATE TABLE u (b INT PRIMARY KEY);
+CREATE TABLE p (place INT AUTO_INCREMENT PRIMARY KEY, a INT);
+INSERT INTO r VALUES (1), (2), (3);
+INSERT INTO u VALUES (1);
+'''
+session = "SET SESSION big_tables = ON;"
+statement = '''
+TRUNCATE p;
+INSERT INTO p (a) SELECT DISTINCT r.a FROM r LEFT JOIN u ON u.b = r.a ORDER BY r.a DESC;
+SELECT place, a FROM p;
+'''
+repaired = '''
+TRUNCATE p;
+INSERT INTO p (a) SELECT z.a FROM (SELECT DISTINCT r.a FROM r LEFT JOIN u ON u.b = r.a ORDER BY r.a DESC) z ORDER BY z.a DESC;
+SELECT place, a FROM p;
+'''
+expected = ["1\t3", "2\t2", "3\t1"]
+
+[[fault]]
+name = "key-taken-for-an-output"
+server = "mysql"
+what = "`ORDER BY t1.amount` sorts by an output named `amount` that comes from another column, where a table below the view or relation has the alias t1. So does a key of a window or of GROUP BY, a name alone under any alias, and an expression for an output that has the same text, or that a merged relation computes by it. The label of an outer column in an EXISTS counts too."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "the query reads its relation under an alias that nothing below can have, with a digest, as the view may be made of SQL that Pietto wrote; `pietto import` refuses a statement with such a key"
+code = [
+  "rust/crates/pietto-emit/src/_project/project_sql_emission_inputs.rs",
+  "rust/crates/pietto-import/src/certify.rs",
+  "rust/crates/pietto-import/src/map.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_ctes.rs",
+]
+reported = "no"
+setup = '''
+CREATE TABLE base (id INT, net INT, amount INT);
+INSERT INTO base VALUES (1, 3, 10), (2, 2, 20), (3, 1, 30);
+CREATE VIEW v AS SELECT id, net, amount FROM base AS t1;
+'''
+statement = "SELECT t1.id, t1.net AS amount FROM v AS t1 ORDER BY t1.amount LIMIT 1;"
+repaired = "SELECT i.id, i.net AS amount FROM v AS i ORDER BY i.amount LIMIT 1;"
+expected = ["1\t3"]
+
+[[fault]]
+name = "group-key-unknown-in-having"
+server = "mysql"
+what = "HAVING does not find a computed GROUP BY key of a relation that MySQL merges (error 1054), or reads it from another row."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "`MIN(key)`, which is the key, or the groups are a relation of their own"
+code = [
+  "rust/crates/pietto-sql/src/sql/mysql_ctes.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_expressions.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_relations.rs",
+]
+one_mode = "a project tests its groups in a relation of their own"
+reported = "no"
+setup = '''
+CREATE TABLE t (id INT, a INT);
+INSERT INTO t VALUES (1, 10), (2, 20), (3, 20);
+'''
+statement = "WITH g AS (SELECT id, a + 1 AS k FROM t) SELECT COUNT(*) FROM g GROUP BY g.k HAVING g.k > 15;"
+repaired = "WITH g AS (SELECT id, a + 1 AS k FROM t) SELECT COUNT(*) FROM g GROUP BY g.k HAVING MIN(g.k) > 15;"
+expected = ["2"]
+
+[[fault]]
+name = "exclude-ties-counts-the-current-row"
+server = "postgres"
+what = "`first_value`, `last_value` and `nth_value` count the current row in a ROWS frame with EXCLUDE TIES that leaves it out: they give NULL or a wrong row, or fail (XX000)."
+wrong = ["18.6", "18.7"]
+right = []
+repair = "refused, and the message names EXCLUDE GROUP, which keeps the same rows"
+code = ["rust/crates/pietto-semantic/src/semantic/window_semantics.rs"]
+reported = "no"
+setup = '''
+CREATE TABLE t (id int, k int);
+INSERT INTO t VALUES (1, 1), (2, 1), (3, 2), (4, 3);
+'''
+statement = "SELECT id, first_value(id) OVER (ORDER BY k ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING EXCLUDE TIES) FROM t;"
+repaired = "SELECT id, first_value(id) OVER (ORDER BY k ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING EXCLUDE GROUP) FROM t;"
+expected = ["1\t3", "2\t3", "3\t4", "4\tNULL"]
+
+[[fault]]
+name = "jit-compiles-for-seconds"
+server = "postgres"
+what = "JIT, on by default, compiles a statement with some thousand expressions for seconds to minutes, which neither a timeout nor a cancel ends; the server's estimate of rows alone decides it."
+wrong = ["18.6", "18.7"]
+right = []
+repair = "the routes turn `jit` off for a statement of more than 1,350 nodes"
+code = ["rust/crates/pietto-sql/src/sql/server_limits.rs"]
+one_mode = "the routes of both modes call it"
+reported = "PostgreSQL 19 turns jit off by default"
+setup = '''
+CREATE TABLE t (a int);
+INSERT INTO t SELECT generate_series(1, 200);
+ANALYZE t;
+'''
+session = '''
+SET jit_above_cost = 0;
+SET jit_inline_above_cost = 0;
+SET jit_optimize_above_cost = 0;
+SET statement_timeout = '1s';
+'''
+statement = '''
+SELECT 'SELECT count(*) FROM (SELECT ' || string_agg(format('sum(CASE WHEN a > %s THEN a * %s END) AS s%s', i, i, i), ', ')
+  || ' FROM t) AS s WHERE s1 > 0 OR ' || string_agg(format('s%s > 0', i), ' OR ')
+FROM generate_series(1, 1000) AS i \gexec
+'''
+repaired = '''
+SET jit = off;
+SELECT 'SELECT count(*) FROM (SELECT ' || string_agg(format('sum(CASE WHEN a > %s THEN a * %s END) AS s%s', i, i, i), ', ')
+  || ' FROM t) AS s WHERE s1 > 0 OR ' || string_agg(format('s%s > 0', i), ' OR ')
+FROM generate_series(1, 1000) AS i \gexec
+'''
+expected = ["1"]
+
+[[fault]]
+name = "average-fails-by-its-squares"
+server = "postgres"
+what = "`avg` of double precision values also adds the squares of their distances, which it does not return, and fails (22003) where that sum passes the largest double."
+wrong = ["18.6", "18.7"]
+right = []
+repair = "`SUM(x + 0.0) / COUNT(x)`, in a project `(SUM(x) + 0.0) / COUNT(x)`"
+code = [
+  "rust/crates/pietto-emit/src/_project/project_sql_emission_aggregation.rs",
+  "rust/crates/pietto-sql/src/sql/expressions.rs",
+]
+reported = "no"
+setup = '''
+CREATE TABLE t (x double precision);
+INSERT INTO t VALUES (1e200), (3e200);
+'''
+statement = "SELECT avg(x) FROM t;"
+repaired = "SELECT SUM(x + 0.0) / COUNT(x) FROM t;"
+expected = ["2e+200"]
+
+[[fault]]
+name = "outer-join-test-lost"
+server = "postgres"
+what = "After three LEFT JOINs of which one has a constant test, a condition of the last JOIN is dropped."
+wrong = ["18.6"]
+right = ["18.7"]
+repair = "none: Pietto accepts the first release without the fault"
+code = []
+reported = "PostgreSQL bug 19765, repaired in 18.7"
+statement = '''
+SELECT a.a, b.b, c.c, d.d
+FROM (VALUES (1), (2)) AS a (a) LEFT JOIN (VALUES (1), (2)) AS b (b) ON a.a = b.b
+LEFT JOIN (VALUES (7), (2)) AS c (c) ON b.b = c.c LEFT JOIN (VALUES (1), (2)) AS d (d) ON c.c = d.d
+WHERE a.a = 1;
+'''
+repaired = '''
+SELECT a.a, b.b, c.c, d.d
+FROM (VALUES (1), (2)) AS a (a) LEFT JOIN (VALUES (1), (2)) AS b (b) ON a.a = b.b
+LEFT JOIN (VALUES (7), (2)) AS c (c) ON b.b = c.c LEFT JOIN (VALUES (1), (2)) AS d (d) ON c.c + 0 = d.d
+WHERE a.a = 1;
+'''
+expected = ["1\t1\tNULL\tNULL"]
+
+[[fault]]
+name = "self-join-condition-lost"
+server = "postgres"
+what = "Where a table is joined with itself on its key, the removal of that JOIN drops a condition between two of its columns."
+wrong = ["18.6"]
+right = ["18.7"]
+repair = "none: Pietto accepts the first release without the fault"
+code = []
+reported = "repaired in 18.7"
+setup = '''
+CREATE TABLE p (id bigint PRIMARY KEY, a bigint, b bigint NOT NULL);
+CREATE TABLE r (id bigint PRIMARY KEY, b bigint NOT NULL);
+INSERT INTO p SELECT i, i % 7, i FROM generate_series(1, 20000) AS i;
+CREATE INDEX ON p (b);
+INSERT INTO r SELECT i, i * 100 FROM generate_series(1, 20) AS i;
+ANALYZE;
+'''
+statement = "SELECT count(*) FROM r JOIN p AS x ON r.b = x.a JOIN p AS y ON x.a = y.b AND x.id = y.id;"
+repaired = '''
+SET enable_self_join_elimination = off;
+SELECT count(*) FROM r JOIN p AS x ON r.b = x.a JOIN p AS y ON x.a = y.b AND x.id = y.id;
+'''
+expected = ["0"]
+
+[[fault]]
+name = "any-value-of-a-later-group-under-rollup"
+server = "mysql"
+what = "ANY_VALUE of a column whose value is one in each group shows the value of a later group, where the groups of a WITH ROLLUP come from the rows of a JOIN."
+wrong = ["8.4.13.1"]
+right = []
+repair = "the output is the item of the GROUP BY itself, which is NULL in a total"
+code = [
+    "rust/crates/pietto-emit/src/_project/project_sql_emission_rendering/stages.rs",
+    "rust/crates/pietto-sql/src/sql/mysql_relations.rs",
+]
+reported = "no"
+setup = '''
+CREATE TABLE t (id INT, a INT, k VARCHAR(20));
+CREATE TABLE u (id INT);
+INSERT INTO t VALUES (4, 2, 'e'), (5, 2, 'z');
+INSERT INTO u VALUES (2);
+'''
+statement = "SELECT CASE WHEN GROUPING(t.k COLLATE utf8mb4_0900_bin) = 0 THEN ANY_VALUE(t.k) END AS k, COUNT(*) AS n FROM t JOIN u ON t.a = u.id GROUP BY t.k COLLATE utf8mb4_0900_bin WITH ROLLUP;"
+repaired = "SELECT t.k COLLATE utf8mb4_0900_bin AS k, COUNT(*) AS n FROM t JOIN u ON t.a = u.id GROUP BY t.k COLLATE utf8mb4_0900_bin WITH ROLLUP;"
+expected = ["e\t1", "z\t1", "NULL\t2"]
+
+[[fault]]
+name = "rollup-of-one-row-in-a-derived-table"
+server = "mysql"
+what = "A derived table or a CTE whose SELECT groups an input of one row WITH ROLLUP, as the row of a PRIMARY KEY that equals a constant, a relation with LIMIT 1 or a total without GROUP BY, gives its first row alone: every total is lost."
+wrong = ["8.4.13.1"]
+right = []
+repair = "the WITH ROLLUP stands under UNION ALL, beside another chain or a SELECT of no row that MySQL counts as one"
+code = [
+    "rust/crates/pietto-import/src/map/groups.rs",
+    "rust/crates/pietto-emit/src/_project/project_sql_emission_rendering/stages.rs",
+    "rust/crates/pietto-sql/src/sql/mysql_relations.rs",
+]
+reported = "no"
+setup = '''
+CREATE TABLE t (id INT PRIMARY KEY, a INT, v INT);
+INSERT INTO t VALUES (1, 5, 10), (2, 6, 20);
+'''
+statement = "SELECT a, s FROM (SELECT a, SUM(v) AS s FROM t WHERE id = 2 GROUP BY a WITH ROLLUP) AS x;"
+repaired = "SELECT a, s FROM (SELECT a, SUM(v) AS s FROM t WHERE id = 2 GROUP BY a WITH ROLLUP UNION ALL SELECT NULL, NULL HAVING COUNT(*) = 0) AS x;"
+expected = ["6\t20", "NULL\t20"]
+
+[[fault]]
+name = "key-beside-a-total-under-rollup"
+server = "mysql"
+what = "An output that computes with a GROUP BY key and an aggregate, as `v + COUNT(*)`, reads the key of another row in every group and in the total of a WITH ROLLUP, where MySQL stores the rows of a JOIN before it groups them or where the query has a window function."
+wrong = ["8.4.13.1"]
+right = []
+repair = "the groups stand in a query of their own, whose outputs hold a key or an aggregate alone; `pietto import` names the premise `rollup_values` where the original has such an output"
+code = ["rust/crates/pietto-import/src/map.rs"]
+reported = "no"
+setup = '''
+CREATE TABLE p (id INT PRIMARY KEY);
+CREATE TABLE q (id INT PRIMARY KEY, v INT);
+INSERT INTO p VALUES (1), (2), (3);
+INSERT INTO q VALUES (1, 10), (2, 20), (3, 30);
+'''
+statement = "SELECT q.v + COUNT(*) AS n FROM p JOIN q ON p.id = q.id GROUP BY q.v WITH ROLLUP;"
+repaired = "SELECT v + n AS n FROM (SELECT q.v, COUNT(*) AS n FROM p JOIN q ON p.id = q.id GROUP BY q.v WITH ROLLUP) AS x;"
+expected = ["11", "21", "31", "NULL"]
+
+[[fault]]
+name = "distinct-beside-a-window-under-rollup"
+server = "mysql"
+what = "A SELECT DISTINCT that groups WITH ROLLUP and has a window function takes different rows for one where an output computes with an aggregate, as `SUM(a) + 0`: 25 rows come back as one."
+wrong = ["8.4.13.1"]
+right = []
+repair = "the groups stand in a query of their own below the window function and the DISTINCT; `pietto import` names the premise `rollup_values` where the original has them together"
+code = ["rust/crates/pietto-import/src/map.rs"]
+reported = "no"
+setup = '''
+CREATE TABLE t (a INT);
+INSERT INTO t VALUES (1), (2), (3);
+'''
+statement = "SELECT DISTINCT SUM(a) + 0 AS s, COUNT(*) OVER () AS n FROM t GROUP BY a WITH ROLLUP;"
+repaired = "SELECT DISTINCT s + 0 AS s, COUNT(*) OVER () AS n FROM (SELECT SUM(a) AS s FROM t GROUP BY a WITH ROLLUP) AS x;"
+expected = ["1\t4", "2\t4", "3\t4", "6\t4"]
+
+[[fault]]
+name = "constant-key-under-rollup"
+server = "mysql"
+what = "A GROUP BY key that is a constant of a derived table or CTE which MySQL merges is one for all rows of a WITH ROLLUP to an ORDER BY and a window function, although it is NULL in a total over it."
+wrong = ["8.4.13.1"]
+right = []
+repair = "the groups stand in a query of their own, whose key is a column to every reader; `pietto import` names the premise `rollup_values` where the original has such a key"
+code = ["rust/crates/pietto-import/src/map.rs"]
+reported = "no"
+setup = '''
+CREATE TABLE t (a INT);
+INSERT INTO t VALUES (1), (2);
+'''
+statement = "SELECT a, k, RANK() OVER (ORDER BY k) AS r FROM (SELECT a, 5 AS k FROM t) AS x GROUP BY a, k WITH ROLLUP;"
+repaired = "SELECT a, k, RANK() OVER (ORDER BY k) AS r FROM (SELECT a, k FROM (SELECT a, 5 AS k FROM t) AS x GROUP BY a, k WITH ROLLUP) AS y;"
+expected = ["1\t5\t4", "1\tNULL\t1", "2\t5\t4", "2\tNULL\t1", "NULL\tNULL\t1"]
+
+[[fault]]
+name = "computed-order-under-rollup"
+server = "mysql"
+what = "When ORDER BY compares a NOT NULL column of a WITH ROLLUP to a constant, the total can sort as if it had a value for that column, even though the key is NULL there. LIMIT can then return the wrong row. A window partitioned by such a comparison can include the total in the wrong partition."
+wrong = ["8.4.13.1"]
+right = []
+repair = "order the groups in a query above the WITH ROLLUP. The importer names the premise `rollup_values` for an order or partition expression over a key"
+code = ["rust/crates/pietto-import/src/map.rs"]
+reported = "no"
+setup = '''
+CREATE TABLE t (a INT NOT NULL);
+INSERT INTO t VALUES (0), (1), (2);
+'''
+statement = "SELECT a, COUNT(*) FROM t GROUP BY a WITH ROLLUP ORDER BY a <> 0, GROUPING(a), a LIMIT 1;"
+repaired = "SELECT a, n FROM (SELECT a, GROUPING(a) AS g, COUNT(*) AS n FROM t GROUP BY a WITH ROLLUP) AS x ORDER BY a <> 0, g, a LIMIT 1;"
+expected = ["NULL\t3"]
+
+[[fault]]
+name = "two-keys-of-one-item-under-rollup"
+server = "mysql"
+what = "Two GROUP BY keys that are one column of a table, or one value, once MySQL has merged the CTE or derived table that names them are one key under WITH ROLLUP: GROUPING of the second is 0 in a total over it alone, or the key has its value there."
+wrong = ["8.4.13.1"]
+right = []
+repair = "each further key is a COALESCE of one more argument, COALESCE(k, k) and COALESCE(k, k, k), or COALESCE(k, NULL) and COALESCE(k, NULL, NULL) in a project, another item of the same value"
+code = [
+    "rust/crates/pietto-emit/src/_project/project_sql_emission_grouping_sets.rs",
+    "rust/crates/pietto-sql/src/sql/grouping_sets.rs",
+]
+reported = "no"
+setup = '''
+CREATE TABLE t (k INT);
+INSERT INTO t VALUES (1), (2);
+'''
+statement = "WITH w AS (SELECT k AS a, k AS b FROM t) SELECT a, b, GROUPING(b) AS f, COUNT(*) AS n FROM w GROUP BY a, b WITH ROLLUP;"
+repaired = "WITH w AS (SELECT k AS a, k AS b FROM t) SELECT a, COALESCE(b, b) AS b, GROUPING(COALESCE(b, b)) AS f, COUNT(*) AS n FROM w GROUP BY a, COALESCE(b, b) WITH ROLLUP;"
+expected = ["1\t1\t0\t1", "1\tNULL\t1\t1", "2\t2\t0\t1", "2\tNULL\t1\t1", "NULL\tNULL\t1\t2"]
+
+[[fault]]
+name = "indexed-column-read-for-its-expression"
+server = "mysql"
+what = "MySQL reads an indexed generated column in the place of the same expression beside a constant or as a key of an order or a group, and does not ask whether the column's type holds the value."
+wrong = ["8.4.13.1"]
+right = []
+repair = "the route refuses the attempt where the type does not hold it; the SQL is the same, as an index over a column that does is of use"
+code = ["rust/crates/pietto-exec/src/_project/project_mysql_view_source_verification.rs"]
+one_mode = "SQL that runs elsewhere, as that of a single file does, meets no catalog that Pietto reads"
+reported = "no"
+setup = '''
+CREATE TABLE t (id INT PRIMARY KEY, a DOUBLE, b DOUBLE, c FLOAT AS (a - b), KEY (c));
+INSERT INTO t (id, a, b) VALUES (1, 0.5, 0.1), (2, 3, 1);
+'''
+statement = "SELECT id FROM t WHERE a - b = 0.4e0;"
+repaired = "SELECT id FROM t WHERE a - b + 0e0 = 0.4e0;"
+expected = ["1"]
+
+[[fault]]
+name = "cast-matched-without-its-digits"
+server = "mysql"
+what = "Where MySQL looks for an indexed generated column with the expression of a statement, two CASTs of one operand are the same to it whatever digits each has, DECIMAL(12,2) and DECIMAL(20,6), DATETIME and DATETIME(6), or FLOAT and DOUBLE."
+wrong = ["8.4.13.1"]
+right = []
+repair = "the route refuses the attempt where a CAST in the expression of such a column has fewer digits than its operand, whatever type the column has"
+code = ["rust/crates/pietto-exec/src/_project/project_mysql_view_source_verification.rs"]
+one_mode = "SQL that runs elsewhere, as that of a single file does, meets no catalog that Pietto reads"
+reported = "no"
+setup = '''
+CREATE TABLE t (id INT PRIMARY KEY, a DECIMAL(10,4), b DECIMAL(10,2),
+  c DECIMAL(20,6) AS (CAST(a * b AS DECIMAL(12,2))), KEY (c));
+INSERT INTO t (id, a, b) VALUES (1, 1.0040, 1), (2, 3, 1);
+'''
+statement = "SELECT id FROM t WHERE CAST(a * b AS DECIMAL(20,6)) = 1.0040;"
+repaired = "SELECT id FROM t WHERE CAST(a * b + 0 AS DECIMAL(20,6)) = 1.0040;"
+expected = ["1"]
+
+[[fault]]
+name = "rows-repeated-at-a-small-search-depth"
+server = "mysql"
+what = "With an `optimizer_search_depth` smaller than the number of joined tables a semijoin gives a row once for each of its matches."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "`optimizer_search_depth=62`, the default, in the hint of a statement with `duplicateweedout=off`; for another test the page tells a session to keep the default. Pietto lowers it for a large JOIN alone, never in a statement with an EXISTS, an IN over a query or a LATERAL table, and with the repair of the next row"
+code = [
+  "rust/crates/pietto-exec/src/_project/project_execution_mysql_context.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_render.rs",
+  "rust/crates/pietto-sql/src/sql/server_limits.rs",
+]
+reported = "no"
+setup = '''
+CREATE TABLE a (id INT PRIMARY KEY, k INT, v INT, KEY (k));
+CREATE TABLE b (id INT PRIMARY KEY, k INT, v INT, KEY (k));
+CREATE TABLE c (id INT PRIMARY KEY, k INT, v INT, KEY (k));
+CREATE TABLE d (id INT PRIMARY KEY, k INT, v INT);
+INSERT INTO a VALUES (1, 3, NULL), (2, NULL, 2), (3, NULL, 1), (4, 1, 2), (5, 2, NULL), (6, 2, 1);
+INSERT INTO b VALUES (6, 1, 3), (10, 3, 3);
+INSERT INTO c VALUES (4, 3, NULL), (5, 1, 1), (6, 3, 3);
+INSERT INTO d VALUES (1, 3, 2), (2, 3, 1), (3, 2, 1);
+ANALYZE TABLE a, b, c, d;
+'''
+statement = '''
+SELECT /*+ SET_VAR(optimizer_search_depth=2) */ a.id, b.id, c.id
+FROM a JOIN b ON b.v = a.id JOIN c ON c.k = b.k
+WHERE EXISTS (SELECT 1 FROM d JOIN a AS y ON y.k = d.v WHERE d.k = b.v) AND EXISTS (SELECT 1 FROM a AS x WHERE x.v = b.k AND x.v > 0);
+'''
+repaired = '''
+SELECT /*+ SET_VAR(optimizer_switch='duplicateweedout=off') SET_VAR(optimizer_search_depth=62) */ a.id, b.id, c.id
+FROM a JOIN b ON b.v = a.id JOIN c ON c.k = b.k
+WHERE EXISTS (SELECT 1 FROM d JOIN a AS y ON y.k = d.v WHERE d.k = b.v) AND EXISTS (SELECT 1 FROM a AS x WHERE x.v = b.k AND x.v > 0);
+'''
+expected = ["3\t6\t5"]
+
+[[fault]]
+name = "rows-repeated-in-a-view-at-a-small-search-depth"
+server = "mysql"
+what = "The fault of the row above in the body of a view, which MySQL merges into the statement that reads it: the statement has no EXISTS or IN of its own."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "`semijoin=off` in the hint of a large JOIN, beside its smaller `optimizer_search_depth`"
+code = ["rust/crates/pietto-sql/src/sql/mysql_render.rs"]
+one_mode = "projects write the hint by the same code"
+reported = "no"
+setup = '''
+CREATE TABLE a (k INT, v INT, KEY (v));
+CREATE TABLE b (v INT);
+CREATE TABLE c (id INT PRIMARY KEY, k INT);
+CREATE TABLE d (id INT PRIMARY KEY, k INT, v INT);
+INSERT INTO a VALUES (2, 1), (2, 1);
+INSERT INTO b VALUES (2), (1);
+INSERT INTO c VALUES (1, 1);
+INSERT INTO d VALUES (2, 1, 2), (4, 2, 1);
+ANALYZE TABLE a, b, c, d;
+CREATE VIEW w AS SELECT d.id FROM d LEFT JOIN c ON c.k = d.k
+  LEFT JOIN LATERAL (SELECT l.v FROM d AS l WHERE l.k = c.id ORDER BY l.id LIMIT 1) AS m ON TRUE
+  JOIN b ON b.v = m.v WHERE EXISTS (SELECT 1 FROM a WHERE a.v < m.v AND a.k = 2);
+'''
+statement = "SELECT /*+ SET_VAR(optimizer_search_depth=4) */ id FROM w;"
+repaired = "SELECT /*+ SET_VAR(optimizer_switch='semijoin=off,block_nested_loop=off') SET_VAR(optimizer_search_depth=4) */ id FROM w;"
+expected = ["2"]
+
+[[fault]]
+name = "hash-join-run-again-in-a-view"
+server = "mysql"
+what = "With semijoins off a view's EXISTS runs a hash JOIN over an outer hash JOIN for each row and keeps a match from the previous one."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "`block_nested_loop=off` beside `semijoin=off` at a smaller search depth"
+code = ["rust/crates/pietto-sql/src/sql/mysql_render.rs"]
+one_mode = "projects write the hint by the same code"
+reported = "no"
+setup = '''
+CREATE TABLE orders (id BIGINT PRIMARY KEY);
+CREATE TABLE order_lines (id BIGINT PRIMARY KEY, item BIGINT NOT NULL);
+CREATE TABLE items (code BIGINT NOT NULL);
+CREATE TABLE notes (code BIGINT NOT NULL);
+INSERT INTO orders VALUES (1), (2);
+INSERT INTO order_lines VALUES (1, 0), (2, -1);
+INSERT INTO items VALUES (3), (0);
+INSERT INTO notes VALUES (1);
+ANALYZE TABLE orders, order_lines, items, notes;
+CREATE VIEW w AS SELECT o.id FROM orders AS o WHERE EXISTS
+  (SELECT 1 FROM order_lines AS l JOIN items AS i ON i.code = l.item
+   LEFT JOIN notes AS n ON n.code = l.item WHERE l.id = o.id);
+'''
+statement = "SELECT /*+ SET_VAR(optimizer_switch='semijoin=off') SET_VAR(optimizer_search_depth=7) */ id FROM w;"
+repaired = "SELECT /*+ SET_VAR(optimizer_switch='semijoin=off,block_nested_loop=off') SET_VAR(optimizer_search_depth=7) */ id FROM w;"
+expected = ["1"]
+
+[[fault]]
+name = "null-test-of-a-window-over-one-row"
+server = "mysql"
+what = "Over a table that MySQL reads as one row, by a filter on its key, a `LIMIT 1` or one group, IS NULL and IS NOT NULL of a window call are computed before the window, as if the call were NULL."
+wrong = ["8.4.12", "8.4.13.1"]
+right = []
+repair = "`COALESCE(MAX(x) OVER w) IS NOT NULL`; Pietto writes the test of a program over the relation that has computed the window"
+code = ["rust/crates/pietto-sql/src/sql/mysql_edges.rs"]
+one_mode = "projects write the parts of the same code"
+reported = "no"
+setup = '''
+CREATE TABLE r (id INT PRIMARY KEY, x INT);
+INSERT INTO r VALUES (1, 7), (2, 9);
+'''
+statement = "SELECT CASE WHEN MAX(x) OVER () IS NOT NULL THEN x END FROM r WHERE id = 1;"
+repaired = "SELECT CASE WHEN COALESCE(MAX(x) OVER ()) IS NOT NULL THEN x END FROM r WHERE id = 1;"
+expected = ["7"]

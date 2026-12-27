@@ -169,25 +169,6 @@ LAYOUT_REJECTIONS = {
         4,
         9,
     ),
-    "window_item_on_header_line": (
-        _query(
-            "    let w = window(\n        order by id)\n    select n = row_number() window w\n"
-        ),
-        "A window item must be on its own line in a `select:` block.",
-        5,
-        12,
-    ),
-    "window_item_after_other_items": (
-        _query(
-            "    select:\n"
-            "        id, n = row_number() window(\n"
-            "            order by id)\n"
-        ),
-        "Unexpected 'window'; expected ',' or end of line. A window call is a "
-        "whole `select:` item on a line of its own.",
-        4,
-        30,
-    ),
     "condition_line_starts_with_and": (
         _query("    where:\n        a\n        and b\n    select id\n"),
         "A condition line cannot start with `and` or `or`; the lines of a "

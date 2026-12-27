@@ -16,7 +16,7 @@ use pietto_sql::sql::window_strategy::{
 
 use super::{compile, last_relation};
 
-const PREFIX: &str = "shape Row:\n    id: Int\n    value: Int | None\n    category: Text | None\n";
+const PREFIX: &str = "shape Row:\n    id: Int\n    value: Int | None\n    category: Text | None\n    id_key = unique(id)\n";
 const DIALECTS: [(&str, Dialect); 2] = [
     ("postgres.table", Dialect::Postgresql),
     ("mysql.table", Dialect::Mysql),
@@ -299,11 +299,19 @@ fn test_empty_extended_named_windows_keep_copy_identity_and_default_frames() {
             );
             assert!(sql.contains(&expected.replace('"', quote)), "{sql}");
         }
+        let window =
+            format!("(\"ordered\" RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW{exclusion})");
+        // MySQL computes a repeated OVER clause apart, so its two calls read one name.
+        let over = match dialect {
+            Dialect::Postgresql => window.clone(),
+            Dialect::Mysql => {
+                let shared = format!("\"__pietto_window\" AS {window}").replace('"', quote);
+                assert_eq!(sql.matches(&shared).count(), 1, "{sql}");
+                "\"__pietto_window\"".to_owned()
+            }
+        };
         for alias in ["value_direct", "value_copy"] {
-            let expected = format!(
-                "FIRST_VALUE(\"value\") OVER (\"ordered\" RANGE BETWEEN UNBOUNDED PRECEDING \
-                 AND CURRENT ROW{exclusion}) AS \"{alias}\""
-            );
+            let expected = format!("FIRST_VALUE(\"value\") OVER {over} AS \"{alias}\"");
             assert!(sql.contains(&expected.replace('"', quote)), "{sql}");
         }
     }

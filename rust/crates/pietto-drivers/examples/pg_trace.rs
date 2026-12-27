@@ -156,11 +156,11 @@ fn connect(spec: &Json, env: &Env) -> Result<Connection, PgError> {
         require_scram: true,
         connect_timeout: (seconds.ceil() as u32).clamp(2, 10),
         options: format!(
-            "-c statement_timeout={timeout_ms} -c client_encoding=UTF8 -c search_path=pg_catalog -c extra_float_digits=1 -c DateStyle=ISO,MDY{}",
+            "-c statement_timeout={timeout_ms} -c client_encoding=UTF8 -c search_path=pg_catalog -c extra_float_digits=1{}",
             if rows {
                 " -c timezone=UTC -c standard_conforming_strings=on"
             } else {
-                ""
+                " -c DateStyle=ISO,MDY"
             }
         ),
         application_name: "pietto_private_execution".to_owned(),

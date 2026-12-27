@@ -66,6 +66,20 @@ pub fn example(name: &str, extra: &str) -> PathBuf {
     root
 }
 
+/// The project at `root` with `id` as the key of its rows, which an order by `id` needs before
+/// a limit or a window.
+pub fn keyed(root: PathBuf) -> PathBuf {
+    let main = root.join("main.pietto");
+    let text = std::fs::read_to_string(&main).expect("main");
+    assert_eq!(text.matches("    label: Text\n").count(), 1);
+    let text = text.replace(
+        "    label: Text\n",
+        "    label: Text\n    id_key = unique(id)\n",
+    );
+    std::fs::write(main, text).expect("main");
+    root
+}
+
 pub fn compiled(
     root: &std::path::Path,
     kind: &str,
@@ -101,7 +115,7 @@ pub fn access(sslmode: &str, ca_file: Option<&str>) -> PostgresAccess {
 fn premise() -> PostgresDeploymentPremise {
     PostgresDeploymentPremise {
         schemas: Value::Tuple(vec![s("fixture"), s("pg_catalog")]),
-        verify_keys: Value::Bool(false),
+        verify: Value::Str("trust".into()),
     }
 }
 
@@ -123,6 +137,7 @@ fn run(
         &s("stable"),
         &values,
         &parameters,
+        &Value::None,
         &supported(),
     )
 }
@@ -196,7 +211,7 @@ fn test_adbc_route_dispatches_one_private_owner_with_fresh_public_inputs() {
         &template(&query),
         Arc::new(private),
         vec!["fixture".into(), "pg_catalog".into()],
-        false,
+        pietto_exec::_project::project_execution::Verify::Trust,
         Arc::new(limits),
         "stable",
         None,
@@ -233,7 +248,7 @@ fn test_adbc_submits_each_parameter_with_its_type_at_the_driver() {
             &template,
             Arc::new(access("require", None).private()),
             vec!["fixture".into(), "pg_catalog".into()],
-            false,
+            pietto_exec::_project::project_execution::Verify::Trust,
             Arc::new(Default::default()),
             "stable",
             None,
@@ -383,7 +398,7 @@ fn test_adbc_ambient_refusal_precedes_private_owner_import() {
         &template(&query),
         Arc::new(access("disable", Some("ca.pem")).private()),
         vec!["fixture".into()],
-        false,
+        pietto_exec::_project::project_execution::Verify::Trust,
         Arc::new(Default::default()),
         "stable",
         Some(vec![py_int(1), py_int(2)]),
@@ -497,7 +512,7 @@ fn test_adbc_submits_a_typed_parameter_as_its_canonical_text() {
             &template(&query),
             Arc::new(access("require", None).private()),
             vec!["public".into(), "pg_catalog".into()],
-            false,
+            pietto_exec::_project::project_execution::Verify::Trust,
             Arc::new(Default::default()),
             "stable",
             None,
@@ -571,6 +586,7 @@ impl pietto_execution::execution::_handle::OwnerMethods for TimedOutCleanup {
                 cancel_requested: false,
                 cancel_sent: false,
                 cancel_observed: false,
+                notes: Vec::new(),
             },
             terminal: Some("STOPPED_EARLY"),
         }

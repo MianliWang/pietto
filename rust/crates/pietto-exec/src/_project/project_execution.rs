@@ -17,6 +17,7 @@ use pietto_emit::_project::project_sql_emission_contract::BoundSource;
 use pietto_emit::py::ProjectSQLPlanVerificationOrCompiledSQLPlanVerification as Verification;
 use pietto_plan::_project::project_sql_emission_parameters::PyValue;
 use pietto_plan::_project::project_sql_plan::Raised;
+use pietto_project_base::_project::project_verification_scope::Proven;
 use pietto_results::_project::project_result_contract::{
     PiettoResultContract, Raise, verify_result_contract,
 };
@@ -34,6 +35,21 @@ use crate::py::{
     ArtifactFields, EmissionArtifactOrCompiledEmissionArtifact as Artifact,
     PreparedEmissionOrCompiledPreparedEmission as R,
 };
+
+/// The sources that an attempt of `request` assures: its premise's.
+#[must_use]
+pub fn assured_sources(request: &ExecutionRequest) -> &[Arc<BoundSource>] {
+    if let Some(premise) = &request.postgres_deployment {
+        return &premise.sources;
+    }
+    if let Some(premise) = &request.postgres_adbc_deployment {
+        return &premise.sources;
+    }
+    if let Some(premise) = &request.mysql_deployment {
+        return &premise.sources;
+    }
+    artifact_sources(&request.artifact)
+}
 
 /// `request.artifact.request.sources`.
 pub fn artifact_sources(
@@ -150,15 +166,39 @@ pub struct MySQLAccess {
     pub transaction_observation: String,
 }
 
+/// How an attempt verifies the declared facts of the data that its statement relies on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Verify {
+    /// The database's catalog proves each, or the attempt is refused.
+    Catalog,
+    /// A scan tests each that the catalog does not prove.
+    Data,
+    /// None is verified.
+    Trust,
+}
+impl Verify {
+    /// The public value's meaning; `None` for any other text.
+    #[must_use]
+    pub fn of(value: &str) -> Option<Self> {
+        Some(match value {
+            "catalog" => Self::Catalog,
+            "data" => Self::Data,
+            "trust" => Self::Trust,
+            _ => return None,
+        })
+    }
+}
+
 /// py: `_project/project_execution.py:124`
 #[derive(Debug)]
 pub struct MySQLDeploymentPremise {
     pub access: std::sync::Arc<crate::_project::project_execution::MySQLAccess>,
+    /// The statement's sources, then those that only other statements of the attempt read.
     pub sources: Vec<Arc<BoundSource>>,
     pub schemas: Vec<String>,
     pub basis: String,
-    /// The caller's `verify_keys` (Phase87): check the statement's declared keys as it opens.
-    pub verify_keys: bool,
+    /// How the statement's premises are verified as it opens.
+    pub verify: Verify,
 }
 impl PartialEq for MySQLDeploymentPremise {
     /// Python identity (`eq=False` or a plain class).
@@ -177,13 +217,14 @@ impl std::hash::Hash for MySQLDeploymentPremise {
 #[derive(Debug)]
 pub struct PostgresDeploymentPremise {
     pub access: std::sync::Arc<crate::_project::project_execution::PostgresAccess>,
+    /// The statement's sources, then those that only other statements of the attempt read.
     pub sources: Vec<Arc<BoundSource>>,
     pub schemas: Vec<String>,
     pub route: String,
     pub profile: String,
     pub basis: String,
-    /// The caller's `verify_keys` (Phase87): check the statement's declared keys as it opens.
-    pub verify_keys: bool,
+    /// How the statement's premises are verified as it opens.
+    pub verify: Verify,
 }
 impl PartialEq for PostgresDeploymentPremise {
     /// Python identity (`eq=False` or a plain class).
@@ -207,15 +248,15 @@ pub fn postgres_deployment_state(
     premise.cloned()
 }
 
-/// The checks every deployment premise shares: the same sources, in order, and 1-128 distinct
-/// non-empty schemas without NUL that cover every source namespace.
+/// The checks every deployment premise shares: the statement's sources, in order, before any other,
+/// and 1-128 distinct non-empty schemas without NUL that cover the namespace of every one.
 fn premise_scope(
     premise_sources: &[Arc<BoundSource>],
     sources: &[Arc<BoundSource>],
     schemas: &[String],
 ) -> bool {
     let distinct: std::collections::BTreeSet<&String> = schemas.iter().collect();
-    premise_sources.len() == sources.len()
+    premise_sources.len() >= sources.len()
         && premise_sources
             .iter()
             .zip(sources)
@@ -224,7 +265,7 @@ fn premise_scope(
         && schemas.len() <= 128
         && !schemas.iter().any(|s| s.is_empty() || s.contains('\0'))
         && distinct.len() == schemas.len()
-        && sources.iter().all(|s| schemas.contains(&s.namespace))
+        && (premise_sources.iter()).all(|s| schemas.contains(&s.namespace))
 }
 
 /// `s.startswith("pg_") and s != "pg_catalog" or s == "information_schema"`.
@@ -268,6 +309,16 @@ pub enum PostgresPremise {
     Adbc(Arc<PostgresADBCDeploymentPremise>),
 }
 
+/// The request's own deployment premise's `verify`; a request without one verifies nothing (its
+/// deployment check refuses it first).
+#[must_use]
+pub fn verify_mode(request: &ExecutionRequest) -> Verify {
+    (request.postgres_deployment.as_ref().map(|p| p.verify))
+        .or_else(|| request.postgres_adbc_deployment.as_ref().map(|p| p.verify))
+        .or_else(|| request.mysql_deployment.as_ref().map(|p| p.verify))
+        .unwrap_or(Verify::Trust)
+}
+
 /// py: `_project/project_execution.py:204`
 /// Return only the request's actually checked route-specific acceptance.
 pub fn postgres_source_premise(
@@ -288,12 +339,13 @@ pub fn postgres_source_premise(
 #[derive(Debug)]
 pub struct PostgresADBCDeploymentPremise {
     pub access: std::sync::Arc<crate::_project::project_execution::PostgresAccess>,
+    /// The statement's sources, then those that only other statements of the attempt read.
     pub sources: Vec<Arc<BoundSource>>,
     pub schemas: Vec<String>,
     pub route: String,
     pub basis: String,
-    /// The caller's `verify_keys` (Phase87): check the statement's declared keys as it opens.
-    pub verify_keys: bool,
+    /// How the statement's premises are verified as it opens.
+    pub verify: Verify,
 }
 impl PartialEq for PostgresADBCDeploymentPremise {
     /// Python identity (`eq=False` or a plain class).
@@ -391,6 +443,8 @@ pub struct ExecutionLimits {
     pub max_rows: i64,
     pub max_bytes: i64,
     pub seconds: f64,
+    /// Whether a `mysql_rows` attempt may run its statement once more ([`SECOND_RUN`]).
+    pub second_run: bool,
 }
 impl Default for ExecutionLimits {
     fn default() -> Self {
@@ -400,6 +454,7 @@ impl Default for ExecutionLimits {
             max_rows: 1_048_576,
             max_bytes: 64 * 1024 * 1024,
             seconds: 20.0,
+            second_run: true,
         }
     }
 }
@@ -425,6 +480,8 @@ pub struct ExecutionRequest {
         Option<std::sync::Arc<crate::_project::project_execution::PostgresADBCDeploymentPremise>>,
     pub postgres_deployment:
         Option<std::sync::Arc<crate::_project::project_execution::PostgresDeploymentPremise>>,
+    /// Its structure passed the complete check (without a guard).
+    pub proven: Proven,
 }
 impl ExecutionRequest {
     /// The result contract of a prepared request (every request but `verify_unbound_request`'s).
@@ -451,7 +508,10 @@ impl std::hash::Hash for ExecutionRequest {
 /// upstream class unchanged).
 pub fn results_raised(error: Raise) -> Raised {
     match error {
-        Raise::Result(error) => Raised::new("ResultError", &error.category),
+        Raise::Result(error) => Raised {
+            column: error.column,
+            ..Raised::new("ResultError", &error.category)
+        },
         Raise::Meaning(error) => Raised::new("ScalarMeaningError", &error.category),
         Raise::Other(raised) => raised,
     }
@@ -465,7 +525,9 @@ impl From<ExecutionError> for Raised {
 
 /// py: `_project/project_execution.py:349`
 pub fn verify_execution_request(request: &ExecutionRequest) -> Result<(), Raised> {
-    _verify_execution_structure(request, None)
+    (request.proven).once("project_execution._verify_execution_structure", || {
+        _verify_execution_structure(request, None)
+    })
 }
 
 /// py: `_project/project_execution.py:353`
@@ -747,6 +809,9 @@ pub fn _verify_caller_inputs(request: &ExecutionRequest) -> Result<(), Execution
     verify_execution_limits(&request.limits)
 }
 
+/// The most that `batch_bytes` can be.
+pub const MAX_BATCH_BYTES: i64 = 8 * 1024 * 1024;
+
 /// `threading.TIMEOUT_MAX` on CPython 3.13 (64-bit Linux).
 pub const TIMEOUT_MAX: f64 = 9_223_372_036.0;
 
@@ -760,7 +825,7 @@ pub fn verify_execution_limits(limits: &ExecutionLimits) -> Result<(), Execution
     ];
     if counts.iter().any(|&v| v <= 0)
         || limits.batch_rows > 4096
-        || limits.batch_bytes > 8 * 1024 * 1024
+        || limits.batch_bytes > MAX_BATCH_BYTES
         || !limits.seconds.is_finite()
         || limits.seconds <= 0.0
         || limits.seconds > TIMEOUT_MAX
@@ -851,6 +916,7 @@ pub fn prepare_execution(
         route: route.to_owned(),
         postgres_adbc_deployment,
         postgres_deployment,
+        proven: Default::default(),
     });
     verify_execution_request(&request)?;
     Ok(request)
@@ -984,6 +1050,10 @@ pub struct ExecutionFailureBase {
     pub detail: Option<&'static str>,
 }
 
+/// The word in [`ExecutionOutcome::notes`] of a `mysql_rows` attempt that ran its statement a second
+/// time, with `big_tables` on: its rows are those of the moment of that run.
+pub const SECOND_RUN: &str = "second_run_with_big_tables";
+
 /// py: `_project/project_execution.py:689`
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ExecutionOutcome {
@@ -1000,6 +1070,8 @@ pub struct ExecutionOutcome {
     pub cancel_requested: bool,
     pub cancel_sent: bool,
     pub cancel_observed: bool,
+    /// What a reader of the rows should know of how the attempt went, a word for each.
+    pub notes: Vec<&'static str>,
 }
 
 /// The request `prepare_compiled_execution` gives: plain, guarded or refined.
@@ -1070,6 +1142,7 @@ pub fn prepare_compiled_execution(
             route: route.to_owned(),
             postgres_adbc_deployment,
             postgres_deployment,
+            proven: Default::default(),
         });
         if let Some(program) = program {
             use crate::_project::project_guard_runtime::{
@@ -1080,6 +1153,7 @@ pub fn prepare_compiled_execution(
                 program,
                 allow_guard_sql,
                 live_r2: None,
+                proven: Default::default(),
             });
             verify_guarded_execution(&GuardRequest::Guarded(guarded.clone()))?;
             return Ok(CompiledExecution::Guarded(guarded));
@@ -1093,6 +1167,7 @@ pub fn prepare_compiled_execution(
                 refinement,
                 live_r2: None,
                 clock: None,
+                proven: Default::default(),
             });
             verify_refined_execution(&refined, None)?;
             return Ok(CompiledExecution::Refined(refined));
@@ -1141,6 +1216,7 @@ pub fn verify_unbound_request(
         route: route.to_owned(),
         postgres_adbc_deployment,
         postgres_deployment,
+        proven: Default::default(),
     };
     _verify_compiled_premise(&request)?;
     _verify_caller_inputs(&request)?;
@@ -1244,6 +1320,23 @@ pub struct CompiledAttemptOutcome {
     pub premise_compliance: String,
     pub native_definition_lifetime_exclusion: String,
     pub local_durable_result: String,
+    /// [`ExecutionOutcome::notes`].
+    pub notes: Vec<&'static str>,
+    pub row_security: Vec<RowSecurity>,
+}
+
+/// Whose rows an attempt saw of a relation whose rows depend on the role.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RowSecurity {
+    /// A table with row security, or a view that tests `current_user` itself.
+    pub relation: (String, String),
+    /// The role of the connection.
+    pub role: String,
+    /// The role whose policies the server applies to the table: the connection's, or the owner of
+    /// the view that reads the table. `None` for a view that tests `current_user`.
+    pub policies_of: Option<String>,
+    /// Whether the policies hold for that role, which may be allowed to bypass them.
+    pub active: bool,
 }
 
 /// The route owner the compiled attempt facts read (`compiled_attempt_outcome`,
@@ -1263,6 +1356,11 @@ pub trait CompiledOwner {
     fn outcome(&self) -> ExecutionOutcome;
     /// `owner._qualification is not None`.
     fn qualified(&self) -> bool;
+    /// Whose rows the attempt sees, once its sources are qualified; empty where no row depends on
+    /// the role.
+    fn row_security(&self) -> Vec<RowSecurity> {
+        Vec::new()
+    }
     /// `owner.context is not None`.
     fn context_open(&self) -> bool;
     /// `tuple(owner.guards.states)`, None when `owner.guards is None`.
@@ -1335,6 +1433,8 @@ pub fn compiled_attempt_outcome(
         premise_compliance: "NOT_INDEPENDENTLY_VERIFIED".to_owned(),
         native_definition_lifetime_exclusion: "NOT_DEMONSTRATED".to_owned(),
         local_durable_result: "NOT_IMPLEMENTED".to_owned(),
+        notes: outcome.notes,
+        row_security: owner.row_security(),
     })
 }
 

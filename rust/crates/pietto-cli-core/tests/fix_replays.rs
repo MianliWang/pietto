@@ -132,8 +132,8 @@ fn replay(set: &str, expected_runs: usize) {
         std::fs::read_to_string(root.join(format!("{set}.jsonl"))).expect("the oracle dump");
     let mut failures = Vec::new();
     let mut runs = 0;
-    for line in lines.lines() {
-        let entry = loads(&PyStr::from(line), &mut Hooks::default()).expect("json");
+    for line in lines.lines().map(crate::with_the_hint_of_today) {
+        let entry = loads(&PyStr::from(line.as_str()), &mut Hooks::default()).expect("json");
         let Value::Array(argv) = field(&entry, "argv") else {
             panic!("an argv")
         };

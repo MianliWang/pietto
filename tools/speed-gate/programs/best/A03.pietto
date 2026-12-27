@@ -1,0 +1,20 @@
+from "binding.pietto" import source orders, source lineitem
+
+query lines:
+    from lineitem
+    inner join orders on l_orderkey == o_orderkey
+    select year = year(o_orderdate), o_orderpriority, rev = l_extendedprice * (1 - l_discount)
+
+query yearly:
+    from lines
+    group by year, o_orderpriority
+    select:
+        year
+        o_orderpriority
+        revenue = sum(rev)
+        total = sum(revenue) window(partition by year)
+
+query a03:
+    from yearly
+    select year, o_orderpriority, revenue, share = round(revenue / total, 15)
+    order by year, o_orderpriority

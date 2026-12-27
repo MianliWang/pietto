@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from _pietto_sql_emission import (
     _need,
     AGGREGATE_SPELLINGS,
@@ -13,8 +15,12 @@ from _pietto_sql_emission import (
     SPREAD_FUNCTIONS,
     TARGET_CHECKED_BINARY64,
 )
-from _pietto_sql_emission_document import _reference, MYSQL_SUM_GUARD
+from _pietto_sql_emission_document import _reference
 from _pietto_sql_emission_state import _State
+
+MYSQL_INT_STORAGE = [
+    {"kind": kind} for kind in ("my_bigint", "my_int", "my_smallint", "my_signed_int")
+]
 
 
 class _Aggregates(_State):
@@ -26,9 +32,9 @@ class _Aggregates(_State):
             for interval, _ in self.lexical[self.cursor :]
         )
 
-    def total_parse(self, subject, opening, argument, rest):
-        """A Float sum or avg, its SQL restated here. `argument` and `rest` read what its first
-        call holds and what follows, up to its end; each later call repeats both."""
+    def total_calls(self, subject, opening, argument, rest):
+        """What reads one call of a total, and what its first call holds: `argument` and `rest`
+        read that and what follows, up to its end. Each later call repeats both."""
         held = []
 
         def fragment(read):
@@ -45,6 +51,27 @@ class _Aggregates(_State):
             if half:
                 self.take("syntax", "total_guard_half", " * 0.5e0", subject)
             self.repeated_tokens(*held[1][1:])
+
+        return held, call
+
+    def decimal_total_parse(self, subject, opening, argument, rest):
+        """A MySQL Decimal total that may not fit its type: MySQL's CAST gives the nearest
+        number that fits, and JSON_VALUE raises."""
+        self.take("syntax", "decimal_guard_open", "JSON_VALUE(CAST(", subject)
+        self.take("syntax", opening, "SUM(", subject)
+        held = argument(), rest()
+        _, close = self.take("syntax", "decimal_guard_close", subject=subject)
+        digits = re.fullmatch(
+            r" AS JSON\), _utf8mb4'\$' RETURNING (DECIMAL\([1-9][0-9]*,(0|[1-9][0-9]*)\))"
+            r" ERROR ON ERROR\)",
+            close,
+        )
+        assert digits is not None, "Decimal total cast"
+        return *held, digits[1]
+
+    def total_parse(self, subject, opening, argument, rest):
+        """A Float sum or avg, its SQL restated here, by `total_calls`."""
+        held, call = self.total_calls(subject, opening, argument, rest)
 
         def syntax(role, text):
             self.take("syntax", role, text, subject)
@@ -79,8 +106,38 @@ class _Aggregates(_State):
             evidence.append({"underflow": "target_checked_binary64_underflow"})
         return evidence
 
+    def decimal_failures(self, argument):
+        """The evidence of a Decimal total whose type may hold less than its values."""
+        if argument["domain"]["precision"] < 20:
+            return None
+        return [{"overflow": "target_checked_decimal_overflow"}]
+
+    def zero_parse(self, role, subject, read):
+        """What `read` gives, a sum under the COALESCE that gives 0 where it adds nothing up."""
+        start = self.lexical[self.cursor][0]["start"]
+        self.take("syntax", f"{role}_zero_open", "COALESCE(", subject)
+        floating = self.totals(subject)
+        node = read()
+        mysql = self.family == "mysql"
+        _need(mysql or floating, "the zero of a sum inside its cast")
+        zero = (", 0e0)" if mysql else ", 0.0)") if floating else ", 0)"
+        closed, _ = self.take("syntax", f"{role}_zero_close", zero, subject)
+        kind = self.expected_ranges.pop()[0]
+        self.expected_ranges.append((kind, subject, start, closed["end"]))
+        return {**node, "or_zero": True}
+
     def aggregate_parse(self, block):
-        """One aggregate occurrence: exact spelling, DISTINCT role and argument."""
+        """One aggregate occurrence, whose sum can give 0 where it adds nothing up."""
+        subject = self.lexical[self.cursor][0]["subject"]
+        roles = [item["role"] for item, _ in self.lexical[self.cursor :][:4]]
+        if roles[0] != "aggregate_zero_open" or "aggregate_filter_open" in roles:
+            return self.aggregate_calls_parse(block)
+        return self.zero_parse(
+            "aggregate", subject, lambda: self.aggregate_calls_parse(block)
+        )
+
+    def aggregate_calls_parse(self, block):
+        """The calls of one aggregate: exact spelling, DISTINCT role and argument."""
         start = self.lexical[self.cursor][0]["start"]
         subject = self.lexical[self.cursor][0]["subject"]
         _need(subject["kind"] == "aggregate", "aggregate occurrence kind")
@@ -106,82 +163,58 @@ class _Aggregates(_State):
                 "function": function,
                 "extra_arguments": [],
             }
-        if self.peek() == "aggregate_guard_open":
-            # S02: a MySQL SUM of an Int under its overflow guard, which reads
-            # the argument three times.
-            _need(self.family == "mysql", "guarded SUM family")
-            self.take("syntax", *MYSQL_SUM_GUARD[0], subject)
-            arg_start, range_start = self.cursor, len(self.expected_ranges)
-            argument = self.row_parse(block)
-            tokens = self.lexical[arg_start : self.cursor]
-            ranges = self.expected_ranges[range_start:]
-            for role, text in MYSQL_SUM_GUARD[1:-1]:
-                self.take("syntax", role, text, subject)
-                self.repeated_tokens(tokens, ranges)
-            closed, _ = self.take("syntax", *MYSQL_SUM_GUARD[-1], subject)
-            self.expected_ranges.append(("aggregate", subject, start, closed["end"]))
+        if self.peek() in {"decimal_recipe_text", "aggregate_parts_open"}:
+            text, argument, _ = self.mean_parse(
+                subject,
+                "aggregate_open",
+                lambda: self.row_parse(block),
+                lambda: self.take("syntax", "aggregate_close", ")", subject),
+            )
+            end = self.lexical[self.cursor - 1][0]["end"]
+            self.expected_ranges.append(("aggregate", subject, start, end))
             return {
                 "aggregate": subject,
                 "spelling": "SUM(",
+                "mean": text,
                 "distinct": False,
                 "argument": argument,
                 "delimiter": None,
                 "order_by": [],
                 "result_cast": None,
                 "argument_cast": None,
-                "function": "sum",
+                "function": "avg",
                 "extra_arguments": [],
             }
-        if (
-            self.family == "mysql"
-            and self.peek() == "aggregate_zero_open"
-            and self.cursor + 1 < len(self.lexical)
-            and self.lexical[self.cursor + 1][0]["role"] == "aggregate_guard_open"
-        ):
-            # S03: COALESCE(the guarded SUM of CASE WHEN test THEN x END, 0),
-            # which reads the test and the argument three times each.
-            self.take("syntax", "aggregate_zero_open", "COALESCE(", subject)
-            tests, arguments = [], []
-            unseen, unsited = set(self.seen_expressions), set(self.seen_sites)
-            for role, text in MYSQL_SUM_GUARD[:-1]:
-                self.take("syntax", role, text, subject)
-                self.take("syntax", "aggregate_filter_open", "CASE WHEN ", subject)
-                # The test's expressions and literal sites are seen again at
-                # each later read.
-                self.seen_expressions.intersection_update(unseen)
-                for site in set(self.seen_sites) - unsited:
-                    del self.seen_sites[site]
-                # A test literal stays a literal under BIND_SAFE (MC G7), an
-                # aggregate argument's specialized position as in the product.
-                held = self.specialized[0]
-                self.specialized[0] = True
-                tests.append(self.row_parse(block, repeated=bool(tests)))
-                self.specialized[0] = held
-                self.take("syntax", "aggregate_filter_then", " THEN ", subject)
-                arguments.append(self.row_parse(block, repeated=bool(arguments)))
-                self.take("syntax", "aggregate_filter_close", " END", subject)
-            self.take("syntax", *MYSQL_SUM_GUARD[-1], subject)
-            closed, _ = self.take("syntax", "aggregate_zero_close", ", 0)", subject)
-            _need(
-                all(
-                    len({encoded(dict(item, duplicate=None)) for item in group}) == 1
-                    for group in (tests, arguments)
-                ),
-                "guarded conditional sum operands",
+        if self.peek() == "decimal_guard_open":
+            _need(self.family == "mysql", "Decimal total family")
+            argument, _, result_cast = self.decimal_total_parse(
+                subject,
+                "aggregate_open",
+                lambda: self.row_parse(block),
+                lambda: self.take("syntax", "aggregate_close", ")", subject),
             )
-            self.expected_ranges.append(("aggregate", subject, start, closed["end"]))
+            end = self.lexical[self.cursor - 1][0]["end"]
+            self.expected_ranges.append(("aggregate", subject, start, end))
             return {
                 "aggregate": subject,
                 "spelling": "SUM(",
+                "native_mysql_sum": True,
+                "guarded": True,
                 "distinct": False,
-                "argument": arguments[0],
-                "delimiter": tests[0],
+                "argument": argument,
+                "delimiter": None,
                 "order_by": [],
-                "result_cast": None,
+                "result_cast": result_cast,
                 "argument_cast": None,
-                "function": "filtered_sum",
+                "function": "sum",
                 "extra_arguments": [],
             }
+        if "aggregate_quantile" in (
+            self.peek(),
+            self.peek() == "aggregate_result_cast_open"
+            and self.lexical[self.cursor + 1][0]["role"],
+        ):
+            return self.between(block, subject)
         # A test of a group is (COUNT(CASE ...) > 0) or = 0.
         tested = self.peek() == "aggregate_test_open"
         if tested:
@@ -200,16 +233,85 @@ class _Aggregates(_State):
         if self.peek() == "aggregate_result_cast_open":
             self.take("syntax", "aggregate_result_cast_open", "CAST(", subject)
             result_cast = "pending"
+        or_zero = result_cast is not None and self.peek() == "aggregate_zero_open"
+        if or_zero:
+            _need(self.family == "postgres", "the zero of a sum around its cast")
+            self.take("syntax", "aggregate_zero_open", "COALESCE(", subject)
+        # MySQL counts the NULL of an argument that it computes once: LEAST(COUNT(x),
+        # COUNT(DISTINCT x)) is 0 there (`misbefore`).
+        before = []
+        least = self.peek() == "aggregate_least_open"
+        if least:
+            _need(self.family == "mysql", "a LEAST of counts")
+            self.take("syntax", "aggregate_least_open", "LEAST(", subject)
+            while self.lexical[self.cursor + 1][0]["role"] != "aggregate_distinct":
+                self.take("syntax", "aggregate_open", "COUNT(", subject)
+                at, ranges = self.cursor, len(self.expected_ranges)
+                value = self.row_parse(block)
+                before.append(
+                    (
+                        value,
+                        self.lexical[at : self.cursor],
+                        self.expected_ranges[ranges:],
+                    )
+                )
+                self.take("syntax", "aggregate_least_separator", "), ", subject)
+
+        texts: list[str] = []
+
+        def distinct_argument():
+            """An argument, whose tokens a COUNT before may have."""
+            start, value = self.cursor, None
+            if before:
+                held, tokens, ranges = before[0]
+                here = self.lexical[self.cursor : self.cursor + len(tokens)]
+                if [text for _, text in here] == [text for _, text in tokens]:
+                    del before[0]
+                    self.repeated_tokens(tokens, ranges)
+                    value = held
+            if value is None:
+                value = self.row_parse(block)
+            texts.append("".join(text for _, text in self.lexical[start : self.cursor]))
+            return value
+
         _, spelling = self.take("syntax", "aggregate_open", subject=subject)
         mysql_spread = (
             self.family == "mysql" and not root and spelling in MYSQL_SPREAD_FUNCTIONS
         )
         _need(spelling in AGGREGATE_SPELLINGS or mysql_spread, "aggregate spelling")
-        # The only bare MySQL SUM is the direct, global Decimal aggregate.
-        _need(
-            self.family == "postgres" or spelling != "SUM(" or self.mysql_global_cell,
-            "unguarded MySQL SUM",
-        )
+        if self.family == "mysql" and spelling == "SUM(" and result_cast is None:
+            # S02: a SUM of an Int; S03: COALESCE(one of CASE WHEN test THEN x END, 0).
+            _need(not (tested or root or element), "MySQL SUM shape")
+            test = None
+            if zero:
+                self.take("syntax", "aggregate_filter_open", "CASE WHEN ", subject)
+                # A test literal stays a literal under BIND_SAFE (MC G7), an
+                # aggregate argument's specialized position as in the product.
+                held = self.specialized[0]
+                self.specialized[0] = True
+                test = self.row_parse(block)
+                self.specialized[0] = held
+                self.take("syntax", "aggregate_filter_then", " THEN ", subject)
+            argument = self.row_parse(block)
+            if zero:
+                self.take("syntax", "aggregate_filter_close", " END", subject)
+            _need(self.peek() == "aggregate_guard_close", "unguarded MySQL SUM")
+            closed, _ = self.take("syntax", "aggregate_guard_close", ") DIV 1", subject)
+            if zero:
+                closed, _ = self.take("syntax", "aggregate_zero_close", ", 0)", subject)
+            self.expected_ranges.append(("aggregate", subject, start, closed["end"]))
+            return {
+                "aggregate": subject,
+                "spelling": "SUM(",
+                "distinct": False,
+                "argument": argument,
+                "delimiter": test,
+                "order_by": [],
+                "result_cast": None,
+                "argument_cast": None,
+                "function": "filtered_sum" if zero else "sum",
+                "extra_arguments": [],
+            }
         # Only a PostgreSQL variance is CAST(VAR_SAMP(x) AS float8) or
         # VAR_POP, and only a deviation is under SQRT; a MySQL one is uncast.
         spread = self.family == "postgres" and (spelling, root) in SPREAD_FUNCTIONS
@@ -231,29 +333,24 @@ class _Aggregates(_State):
         _need(element is (spelling == "ARRAY_AGG("), "ARRAY_AGG element")
         if element:
             # (ARRAY_AGG(x ORDER BY k ...))[1]; `last` writes each authored
-            # direction reversed, under its own role.
+            # direction and place of None reversed, the direction under its own role.
             _need(self.family == "postgres", "ARRAY_AGG family")
             argument = self.row_parse(block)
             self.take("syntax", "aggregate_order", " ORDER BY ", subject)
             roles = set()
             while True:
                 value = self.row_parse(block)
-                role, direction = (
-                    self.peek(),
-                    self.take("syntax", self.peek(), subject=subject)[1],
-                )
+                role = self.peek()
                 _need(
                     role
                     in {
                         "aggregate_order_direction",
                         "aggregate_order_reversed_direction",
-                    }
-                    and direction in {" ASC", " DESC"},
+                    },
                     "ARRAY_AGG direction",
                 )
+                order_by.append(self.order_key(lambda: value, role, subject))
                 roles.add(role)
-                reversed_ = role == "aggregate_order_reversed_direction"
-                order_by.append((value, (direction == " DESC") is not reversed_))
                 if self.peek() != "aggregate_order_separator":
                     break
                 self.take("syntax", "aggregate_order_separator", ", ", subject)
@@ -362,12 +459,13 @@ class _Aggregates(_State):
                 delimiter = self.row_parse(block)
                 self.take("syntax", "aggregate_order", " ORDER BY ", subject)
                 while True:
-                    value = self.row_parse(block)
-                    _, direction = self.take(
-                        "syntax", "aggregate_order_direction", subject=subject
+                    order_by.append(
+                        self.order_key(
+                            lambda: self.row_parse(block),
+                            "aggregate_order_direction",
+                            subject,
+                        )
                     )
-                    _need(direction in {" ASC", " DESC"}, "string_agg direction")
-                    order_by.append((value, direction == " DESC"))
                     if self.peek() != "aggregate_order_separator":
                         break
                     self.take("syntax", "aggregate_order_separator", ", ", subject)
@@ -409,7 +507,7 @@ class _Aggregates(_State):
                         "COALESCE(",
                         subject,
                     )
-                argument = self.row_parse(block)
+                argument = distinct_argument()
                 if coalesced:
                     self.take(
                         "syntax", "aggregate_argument_coalesce_close", ")", subject
@@ -423,7 +521,7 @@ class _Aggregates(_State):
                     function = "count_distinct_tuple"
                     while self.peek() == "aggregate_separator":
                         self.take("syntax", "aggregate_separator", ", ", subject)
-                        extra_arguments.append(self.row_parse(block))
+                        extra_arguments.append(distinct_argument())
                 if (
                     not has_argument_cast
                     and self.peek() == "aggregate_argument_cast_close"
@@ -439,12 +537,14 @@ class _Aggregates(_State):
                     )
                     argument_cast = token[4:-1]
         closed, _ = self.take("syntax", "aggregate_close", ")", subject)
+        if or_zero:
+            self.take("syntax", "aggregate_zero_close", ", 0)", subject)
         if result_cast is not None:
             _need(
                 self.family == "postgres"
                 and spelling in {"SUM(", "VAR_SAMP(", "VAR_POP("}
                 or self.family == "mysql"
-                and spelling in {"MIN(", "MAX("},
+                and spelling in {"MIN(", "MAX(", "SUM("},
                 "sum result cast",
             )
             closed, token = self.take(
@@ -472,8 +572,15 @@ class _Aggregates(_State):
             )
         if element:
             closed, _ = self.take("syntax", "aggregate_element_close", ")[1]", subject)
-        self.expected_ranges.append(("aggregate", subject, start, closed["end"]))
+        _need(not before, "a COUNT before of an argument")
+        if least:
+            self.take("syntax", "aggregate_least_close", ")", subject)
+        one_zero = self.one_zero(subject)
+        end = self.lexical[self.cursor - 1][0]["end"]
+        self.expected_ranges.append(("aggregate", subject, start, end))
         return {
+            "one_zero": one_zero,
+            "or_zero": or_zero,
             "aggregate": subject,
             "spelling": spelling,
             "native_mysql_sum": self.family == "mysql" and spelling == "SUM(",
@@ -489,6 +596,104 @@ class _Aggregates(_State):
             if distinct
             else function,
             "extra_arguments": extra_arguments,
+            "texts": texts,
+        }
+
+    def between(self, block, subject):
+        """PostgreSQL's quantile of a Decimal or a Float: the two values around the position
+        ``q * (count - 1)`` and what is between them, a Decimal in the CAST of its digits."""
+        _need(self.family == "postgres", "quantile family")
+        start = self.lexical[self.cursor][0]["start"]
+        exact = self.peek() == "aggregate_result_cast_open"
+        if exact:
+            self.take("syntax", "aggregate_result_cast_open", "CAST(", subject)
+        place = "([q] * (COUNT([x]) - 1))"
+
+        def at(end):
+            return (
+                "(ARRAY_AGG(+[x] ORDER BY +[x]) FILTER (WHERE [x] IS NOT NULL))"
+                f"[CAST({end}({place}) AS pg_catalog.int4) + 1]"
+            )
+
+        low, high = at("floor"), at("ceil")
+        part = f"({place} - floor({place}))"
+        # Where the fraction is 0 or 1, each position is one of a value.
+        whole = exact and self.lexical[self.cursor][1] == "(ARRAY_AGG(+"
+        text = (
+            low
+            if whole
+            else f"({low} + ({high} - {low}) * {part})"
+            if exact
+            else f"(GREATEST({low}, LEAST({high}, {low} * (1 - {part}) + {high} * {part}))"
+            " + 0e0)"
+        )
+        values, fractions = [], []
+        median, closed = False, {}
+
+        first = {}
+
+        def read(piece, reads):
+            """A text of an operand: a later one reads the first one's expressions and literals again."""
+            expressions, sites = first.get(piece, (set(), set()))
+            self.seen_expressions -= expressions
+            for site in sites:
+                del self.seen_sites[site]
+            unseen, unsited = set(self.seen_expressions), set(self.seen_sites)
+            reads.append(self.row_parse(block, repeated=bool(reads)))
+            first[piece] = (
+                self.seen_expressions - unseen,
+                set(self.seen_sites) - unsited,
+            )
+
+        for piece in re.split(r"(\[[qx]\])", text):
+            if piece == "[x]":
+                read(piece, values)
+            elif piece == "[q]" and self.peek() == "aggregate_fraction":
+                median = True
+                half = "0.5" if exact else "CAST('0.5' AS pg_catalog.float8)"
+                self.take("syntax", "aggregate_fraction", half, subject)
+            elif piece == "[q]":
+                # An aggregate argument literal stays a literal under BIND_SAFE.
+                held = self.specialized[0]
+                self.specialized[0] = True
+                read(piece, fractions)
+                self.specialized[0] = held
+            else:
+                closed, _ = self.take("syntax", "aggregate_quantile", piece, subject)
+        cast = None
+        if exact:
+            closed, cast = self.take(
+                "syntax", "aggregate_result_cast_close", subject=subject
+            )
+            cast = cast.removeprefix(" AS ").removesuffix(")")
+        # Each later text of an operand is a duplicate of its first.
+        texts = [
+            {
+                repr(item).replace("'duplicate': True", "'duplicate': False")
+                for item in group
+            }
+            for group in (values, fractions)
+        ]
+        _need(
+            [len(group) for group in texts] == [1, 0 if median else 1],
+            "quantile operands",
+        )
+        if exact and not median:
+            digits = fractions[0]["value"]["digits"]
+            _need(whole == (digits["scale"] == 0), "whole quantile fraction")
+        self.expected_ranges.append(("aggregate", subject, start, closed["end"]))
+        return {
+            "aggregate": subject,
+            "spelling": "ARRAY_AGG(",
+            "native_mysql_sum": False,
+            "distinct": False,
+            "argument": values[0],
+            "delimiter": None if median else fractions[0],
+            "order_by": [],
+            "result_cast": cast,
+            "argument_cast": None,
+            "function": "median" if median else "quantile",
+            "extra_arguments": [],
         }
 
     def aggregate_realization(
@@ -500,8 +705,17 @@ class _Aggregates(_State):
         order_by=(),
         result_cast=None,
         grouped=True,
+        mean=None,
+        guarded=False,
+        or_zero=False,
+        never=False,
     ):
-        """This result's own domain: a count is not its argument's value range."""
+        """This result's own domain: a count is not its argument's value range. `grouped`: each
+        group, or each frame of a window, has a row; `never`: the argument is never None."""
+        _need(
+            or_zero is (function == "sum" and not (grouped and never)),
+            "a sum that can find nothing to add is 0 there",
+        )
         floating = argument is not None and argument["tag"] == "Float"
         decimal_sum = argument is not None and argument["tag"] == "Decimal"
         # MySQL returns a MIN or MAX of a SMALLINT or INT over a view or a
@@ -521,12 +735,17 @@ class _Aggregates(_State):
                 and self.family == "postgres"
                 or function in {"sum", "filtered_sum"}
                 and not floating
-                and self.family == "postgres"
+                and (self.family == "postgres" or function == "sum" and decimal_sum)
+                or function in {"median", "quantile"}
+                and decimal_sum
                 or widened
             )
             and (not widened or result_cast == "SIGNED"),
             "sum result cast",
         )
+        if mean is not None:
+            _need(argument_cast is None and argument is not None, "average argument")
+            return self.average(argument, mean)
         if function in {"group_any", "group_all"}:
             # A count of a Bool test compared with 0: a computed Bool, never NULL.
             _need(
@@ -543,8 +762,7 @@ class _Aggregates(_State):
             # checked bigint CAST, 0 when no row's test is True.
             counted = function == "filtered_count"
             test = argument if counted else delimiter
-            # S03: a MySQL conditional sum is a guarded SUM of a BIGINT or
-            # (MC G7) an INT, uncast.
+            # S03: a MySQL conditional sum is a guarded SUM of an Int, uncast.
             guarded = self.family == "mysql" and not counted
             _need(
                 (self.family == "postgres" or counted or guarded)
@@ -552,11 +770,7 @@ class _Aggregates(_State):
                 and test is not None
                 and test["tag"] == "Bool"
                 and (counted or argument["tag"] == "Int")
-                and (
-                    not guarded
-                    or argument["storage"]
-                    in ({"kind": "my_bigint"}, {"kind": "my_int"})
-                )
+                and (not guarded or argument["storage"] in MYSQL_INT_STORAGE)
                 and argument_cast == (None if counted or guarded else "pg_catalog.int8")
                 and not order_by,
                 "conditional aggregate arguments",
@@ -576,8 +790,7 @@ class _Aggregates(_State):
                 "proven_int_range": (low, (1 << 63) - 1),
             }
         if function in {"sum", "avg"} and floating:
-            # A total of a finite binary64 argument, uncast, NULL for an empty
-            # input.
+            # A total of a finite binary64 argument, uncast.
             assert argument is not None
             storage = {"kind": FLOAT_STORAGE[self.family]}
             _need(
@@ -590,7 +803,7 @@ class _Aggregates(_State):
             return {
                 "tag": "Float",
                 "storage": storage,
-                "nullable": True,
+                "nullable": function != "sum",
                 "domain": {"kind": "finite_float", "format": "binary64"},
             }
         if function in set(SPREAD_FUNCTIONS.values()):
@@ -622,19 +835,12 @@ class _Aggregates(_State):
                 "domain": {"kind": "finite_float", "format": "binary64"},
             }
         if function == "sum" and self.family == "mysql" and not decimal_sum:
-            # S02, S03: the guarded SUM, the only MySQL SUM aggregate_parse
-            # takes, over a BIGINT or INT (a source field, MC G1, a count or
-            # a guarded SUM), whose BIGINT arithmetic raises 1690 outside
-            # signed 64 bits, NULL for an empty input.
+            # S02, S03: the guarded SUM of an Int, whose BIGINT arithmetic
+            # raises 1690 outside signed 64 bits.
             assert argument is not None
             _need(
                 argument["tag"] == "Int"
-                and argument["storage"]
-                in (
-                    {"kind": "my_bigint"},
-                    {"kind": "my_int"},
-                    {"kind": "my_signed_int"},
-                )
+                and argument["storage"] in MYSQL_INT_STORAGE
                 and argument_cast is None
                 and result_cast is None,
                 "guarded SUM argument",
@@ -642,7 +848,7 @@ class _Aggregates(_State):
             return {
                 "tag": "Int",
                 "storage": {"kind": "my_signed_int"},
-                "nullable": True,
+                "nullable": False,
                 "domain": {
                     "kind": "int_range",
                     "min": str(-(1 << 63)),
@@ -651,27 +857,13 @@ class _Aggregates(_State):
                 "proven_int_range": (-(1 << 63), (1 << 63) - 1),
             }
         if function == "sum":
-            # Q1: an exact PostgreSQL sum narrowed to bigint by a checked CAST,
-            # NULL for an empty input.
+            # Q1: an exact PostgreSQL sum narrowed to bigint by a checked CAST.
             if decimal_sum:
                 assert argument is not None
                 storage, domain = argument["storage"], argument["domain"]
                 precision, scale = storage.get("precision"), storage.get("scale")
                 mysql = self.family == "mysql"
                 kind = "my_decimal" if mysql else "pg_numeric"
-                if mysql:
-                    # The public contract shows the carrier. The key declaration
-                    # itself is checked on compilation and replay.
-                    _need(
-                        any(
-                            field["representation"]["nullable"] is False
-                            and field["representation"]["storage"]["kind"]
-                            in {"my_bigint", "my_int", "my_smallint"}
-                            for source in self.contract["sources"]
-                            for field in source["fields"]
-                        ),
-                        "MySQL Decimal SUM key carrier",
-                    )
                 _need(
                     argument_cast is None
                     and storage
@@ -682,26 +874,32 @@ class _Aggregates(_State):
                     and type(scale) is int
                     and 0 <= scale <= precision
                     and (not mysql or scale <= 30)
-                    and 1 <= precision <= (43 if mysql else 46)
-                    and (
-                        self.mysql_global_cell and not grouped and result_cast is None
+                    and 1 <= precision <= (46 if mysql else 65),
+                    "SUM Decimal argument",
+                )
+                # 19 digits more than the values, but no more than 38 or theirs.
+                digits = min(precision + 19, max(38, precision))
+                _need(
+                    result_cast
+                    == (
+                        f"DECIMAL({digits},{scale})"
                         if mysql
-                        else result_cast
-                        == f"pg_catalog.numeric({precision + 19}, {scale})"
-                    ),
+                        else f"pg_catalog.numeric({digits}, {scale})"
+                    )
+                    and guarded == (mysql and digits < precision + 19),
                     "SUM Decimal cast",
                 )
                 return {
                     "tag": "Decimal",
                     "storage": {
                         "kind": kind,
-                        "precision": precision + (22 if mysql else 19),
+                        "precision": digits,
                         "scale": scale,
                     },
-                    "nullable": True,
+                    "nullable": False,
                     "domain": {
                         "kind": "decimal",
-                        "precision": precision + (22 if mysql else 19),
+                        "precision": digits,
                         "scale": scale,
                     },
                 }
@@ -715,7 +913,7 @@ class _Aggregates(_State):
             return {
                 "tag": "Int",
                 "storage": {"kind": "pg_int8"},
-                "nullable": True,
+                "nullable": False,
                 "domain": {
                     "kind": "int_range",
                     "min": str(-(1 << 63)),
@@ -746,7 +944,7 @@ class _Aggregates(_State):
                     value["tag"]
                     in {"Int", "Bool", "Text", "Decimal", "Timestamp"}
                     | {"Date", "Float", "UUID"}
-                    for value, _ in order_by
+                    for value in order_by
                 ),
                 "ARRAY_AGG arguments",
             )
@@ -756,12 +954,15 @@ class _Aggregates(_State):
                 if key in {"tag", "storage", "domain", "proven_int_range"}
             } | {"nullable": argument["nullable"] is not False or not grouped}
         if function in {"median", "quantile"}:
-            # The interpolated percentile of float8 images of an Int, NULL for
-            # no value; a `quantile` fraction is a Float constant.
+            # The interpolated percentile of float8 images of an Int, or between
+            # two values of a Decimal or a Float, NULL for no value.
+            if decimal_sum:
+                return self.exact_quantile(argument, delimiter, result_cast)
             _need(
                 self.family == "postgres"
-                and argument["tag"] == "Int"
-                and argument_cast == "pg_catalog.float8"
+                and argument["tag"] in {"Int", "Float"}
+                and argument_cast
+                == ("pg_catalog.float8" if argument["tag"] == "Int" else None)
                 and (delimiter is None) is (function == "median")
                 and (delimiter is None or delimiter["tag"] == "Float")
                 and not order_by,
@@ -820,7 +1021,35 @@ class _Aggregates(_State):
         }
         if argument["tag"] == "Int" and "proven_int_range" in argument:
             result["proven_int_range"] = argument["proven_int_range"]
+            if argument.get("varies"):
+                result["varies"] = True
         return result
+
+    def exact_quantile(self, argument, delimiter, cast):
+        """A Decimal with the decimal places of the fraction more, one for a median."""
+        precision, scale = (argument["domain"][key] for key in ("precision", "scale"))
+        _need(
+            argument["storage"]
+            == {"kind": "pg_numeric", "precision": precision, "scale": scale}
+            and (delimiter is None or delimiter["tag"] == "Decimal"),
+            "Decimal quantile arguments",
+        )
+        places = 1 if delimiter is None else delimiter["domain"]["scale"]
+        digits = {
+            "precision": min(precision + places, max(38, precision)),
+            "scale": scale + places,
+        }
+        _need(
+            cast == "pg_catalog.numeric({precision}, {scale})".format(**digits),
+            "Decimal quantile cast",
+        )
+        return {
+            "tag": "Decimal",
+            "storage": {"kind": "pg_numeric", **digits},
+            "nullable": True,
+            "domain": {"kind": "decimal", **digits},
+            "checked_decimal": digits["precision"] < precision + places,
+        }
 
     def aggregate_origin(self, published, origin):
         """One aggregate provenance, rebuilt from bytes with one declared owner.
@@ -841,4 +1070,16 @@ class _Aggregates(_State):
             self.row_aggregations.setdefault(key, owner) == owner,
             "one decoded aggregation stage has one owner",
         )
-        return {"aggregation": owner, **origin}
+        inputs = origin["inputs"]
+        if self.columns_left_out and not origin["arguments"]:
+            # A count of rows reads the whole row, whose unread columns are left out.
+            whole = declared["inputs"]
+            _need(type(whole) is list, "aggregate inputs")
+            for item in whole:
+                _reference(item)
+            _need(
+                [item for item in whole if item in inputs] == inputs,
+                "a count of rows reads the whole row",
+            )
+            inputs = whole
+        return {"aggregation": owner, **origin, "inputs": inputs}

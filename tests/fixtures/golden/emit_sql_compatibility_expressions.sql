@@ -19,7 +19,7 @@ SELECT
     CAST("score" AS bigint) % 2 AS "modulo",
     "active" AND TRUE AS "conjunction",
     "active" OR FALSE AS "disjunction",
-    "score" + (CAST(2 AS bigint) * 3) AS "precedence",
+    CAST("score" AS bigint) + 6 AS "precedence",
     (CAST("score" AS bigint) + 2) * 3 AS "grouped"
 FROM "analytics"."metrics"
 WHERE (("age" >= 18) AND ("deleted_at" IS NULL)) OR ("email" ~ '.+@.+');

@@ -110,6 +110,7 @@ fn test_check_json_preserves_parser_then_semantic_diagnostic_order() {
         model: Arc::clone(&real_semantic.model),
         diagnostics: vec![semantic_warning],
         script: real_semantic.script,
+        models: Vec::new(),
     });
     real_parse.diagnostics = vec![parser_warning];
     stand_in_parse(Ok(real_parse));

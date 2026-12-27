@@ -1,0 +1,9 @@
+from "binding.pietto" import source orders, source lineitem
+
+query t04:
+    from orders
+    inner join lineitem on l_orderkey == o_orderkey
+    where "1993-07-01" <= o_orderdate < "1993-10-01" and l_commitdate < l_receiptdate
+    group by o_orderpriority
+    select o_orderpriority, order_count = count_distinct(o_orderkey)
+    order by o_orderpriority

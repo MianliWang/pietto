@@ -172,7 +172,7 @@ fn nested_literals() -> (
 ) {
     let source = LITERAL_ANCESTRY_SOURCE.replace(
         "value = id + 1",
-        "first = (id + 1) * (2 + 3)\n        second = (id + 1) * (2 + 3)",
+        "first = (id + 1) * (2 * id + 3)\n        second = (id + 1) * (2 * id + 3)",
     );
     let (roots, verified, product) = relation_product("nested", &source, BIND_SAFE);
     let plan = plan_of(&verified);
@@ -185,7 +185,8 @@ fn nested_literals() -> (
         })
         .collect();
     assert_eq!(values, [1, 2, 3, 1, 2, 3].map(PyInt::from));
-    assert!(demands.iter().all(|d| d.contexts.len() == 3));
+    let depths: Vec<_> = demands.iter().map(|d| d.contexts.len()).collect();
+    assert_eq!(depths, [3, 4, 3, 3, 4, 3]);
     assert!(demands[0].contexts[0].site != demands[3].contexts[0].site);
     (roots, product, demands)
 }
@@ -193,6 +194,7 @@ fn nested_literals() -> (
 /// tests/test_harness_plan_conformance.py::test_contexts_are_complete_ordered_and_local
 #[test]
 fn test_contexts_are_complete_ordered_and_local() {
+    let _floats = pietto_syntax::forge_float_literals::read();
     let (_roots, product, demands) = nested_literals();
     let record = record(&product, &demands[0]);
     let contexts = items(field(record, "contexts"));
@@ -227,6 +229,7 @@ fn test_contexts_are_complete_ordered_and_local() {
 /// tests/test_harness_plan_conformance.py::test_ancestry_connects_its_actual_context_root_to_the_bound_leaf
 #[test]
 fn test_ancestry_connects_its_actual_context_root_to_the_bound_leaf() {
+    let _floats = pietto_syntax::forge_float_literals::read();
     let (_roots, product, demands) = nested_literals();
     let record = record(&product, &demands[0].r#use.slot.site.position);
     let ancestry = items(field(record, "ancestry"));
@@ -269,6 +272,7 @@ fn test_ancestry_connects_its_actual_context_root_to_the_bound_leaf() {
 /// tests/test_harness_plan_conformance.py::test_literal_links_use_each_reports_own_ordered_entries
 #[test]
 fn test_literal_links_use_each_reports_own_ordered_entries() {
+    let _floats = pietto_syntax::forge_float_literals::read();
     let (_roots, product, demands) = nested_literals();
     let supplied = product.context.assessment.clone().expect("assessment");
     let pair = [
@@ -296,7 +300,7 @@ fn test_literal_links_use_each_reports_own_ordered_entries() {
         assert_eq!(targets, contexts);
         let report_record = record(&product, report);
         let values = items(field(report_record, "links"));
-        assert_eq!(values.len(), 18);
+        assert_eq!(values.len(), 20);
         for mutation in [
             "missing",
             "duplicate",
@@ -427,6 +431,7 @@ fn test_zero_ancestry_shared_producers_and_empty_bound_inventories() {
 /// result, parsing the canonical bytes, is unchanged.
 #[test]
 fn test_pure_literal_repair_never_calls_runtime_helpers_or_encoding() {
+    let _floats = pietto_syntax::forge_float_literals::read();
     let (_roots, product, _) = nested_literals();
     let outcome = parse_project_sql_plan_document(&product.canonical_bytes);
     assert_eq!(outcome.status, Status::Ok);
@@ -993,6 +998,7 @@ fn test_provided_ordering_pure_check_has_no_runtime_dependency() {
 /// tests/test_harness_plan_conformance.py::test_literal_policy_rebuild_preserves_authored_ast_and_visible_semantic_fields
 #[test]
 fn test_literal_policy_rebuild_preserves_authored_ast_and_visible_semantic_fields() {
+    let _floats = pietto_syntax::forge_float_literals::read();
     let (roots, preserve) = construction("rebuild", ROW_SHARED, PRESERVE, None);
     let old = plan_of(&preserve);
     let Plan::ProjectSQLPlan(bound) = build_project_sql_plan(

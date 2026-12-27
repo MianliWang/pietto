@@ -222,6 +222,7 @@ pub fn window_project_fact(
                         kind: ProjectResolvedTypeKind::Builtin,
                         symbol: None,
                         nested: None,
+                        digits: Default::default(),
                     }),
                     nullability: if nullable {
                         ProjectRowFieldNullability::Nullable

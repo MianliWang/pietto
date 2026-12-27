@@ -161,10 +161,14 @@ fn predicate(v: &Value) -> Option<d::Predicate> {
 
 fn select(v: &Value) -> d::DuckDBSelect {
     d::DuckDBSelect {
+        early: true,
         stages: None,
         distinct: false,
         decimal_sums: Default::default(),
+        zero_sums: Default::default(),
         float_aggregates: Default::default(),
+        float_keys: Default::default(),
+        float_picks: Default::default(),
         relation: s(get(v, "relation")),
         columns: arr(get(v, "columns"))
             .iter()
@@ -195,10 +199,12 @@ fn select(v: &Value) -> d::DuckDBSelect {
             .map(|k| {
                 let k = arr(k);
                 Arc::new(d::DuckDBOrderKey {
+                    computed: None,
                     extra_fields: Vec::new(),
                     field: oi(&k[0]),
                     function: os(&k[1]),
                     descending: b(&k[2]),
+                    nulls_first: b(&k[2]),
                 })
             })
             .collect(),

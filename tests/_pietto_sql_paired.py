@@ -24,6 +24,7 @@ HEADER = (
     "    text: Text | None\n"
     "    money: Decimal(9, 2)\n"
     "    ratio: Float\n"
+    "    id_key = unique(id)\n"
     'source rows: Row = mysql.table("opaque.locator.not.sql")\n'
 )
 TEMPORAL_HEADER = (
@@ -36,6 +37,7 @@ TEMPORAL_HEADER = (
     "    d: Date\n"
     "    d2: Date | None\n"
     "    u: UUID\n"
+    "    row_key = unique(id)\n"
     'source rows: Row = mysql.table("opaque.locator.not.sql")\n'
 )
 AGG_HEADER = (
@@ -467,8 +469,7 @@ _BY_TIER = "ORDER BY `s0`.`{tier}` ASC"
 _S10_SQL = (
     "COUNT(CASE WHEN `s0`.`{flag}` THEN 1 END)",
     "(COUNT(CASE WHEN `s0`.`{flag}` THEN NULL ELSE 1 END) = 0)",
-    "`s0`.`{label}` = CAST(X'61' AS CHAR CHARACTER SET utf8mb4)"
-    " COLLATE utf8mb4_0900_bin",
+    "`s0`.`{label}` = CAST(_binary'a' AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_0900_bin",
     "THEN 1 END) > 0)",
 )
 # The JOIN tuples' aggregate, its members named by the SQL's generated names.
@@ -501,9 +502,9 @@ _S17_PARAMETER = tuple(
 # of each public column PAIRS.md pairs, a Decimal with its precision and
 # scale.
 SQL = (
-    ("X''", "X'e99baa'"),
+    ("''", "X'e99baa'"),
     ("X'e99baa'", "X'612762'"),
-    ("X''", "X'e99baa'", "X'612762'"),
+    ("''", "X'e99baa'", "X'612762'"),
     _S10_SQL,
     _S10_SQL,
     _S10_SQL,

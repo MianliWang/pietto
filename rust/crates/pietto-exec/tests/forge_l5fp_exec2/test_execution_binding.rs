@@ -11,7 +11,7 @@ use pietto_exec::_project::project_execution_template::{
     _requests, _syntax_image, bind_values, prepare_template,
 };
 use pietto_exec::py::ArtifactFields;
-use pietto_plan::_project::project_sql_emission_parameters::{PyValue, Slot};
+use pietto_plan::_project::project_sql_emission_parameters::{DecimalValue, PyValue, Slot};
 use pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralRole;
 use pietto_project_core::_project::model::build_empty_project_semantic_result;
 use pietto_project_core::_project::module_catalog::occ_def_name;
@@ -113,6 +113,7 @@ fn test_coordinated_values_arguments_and_old_artifact() {
 /// tests/test_execution_binding.py::test_signed_zero_is_not_python_equality
 #[test]
 fn test_signed_zero_is_not_python_equality() {
+    let _floats = pietto_syntax::forge_float_literals::read();
     let source = product_source("postgres").replace("renamed = id", "renamed = 1.0");
     let t = template_with(Some(&source), "postgres", None, None);
     let positive = bind_any(&t, &[PyValue::Float(0.0)]).expect("bind 0.0");
@@ -136,6 +137,60 @@ fn test_signed_zero_is_not_python_equality() {
         ["BindingError"],
         "^BINDING_LITERAL$"
     );
+}
+
+/// Each value of a Decimal slot reaches the server as the one text of its number, in the same
+/// statement, and a value outside the slot's type does not bind.
+#[test]
+fn a_decimal_slot_binds_the_text_of_its_number() {
+    let number = |text: &str| {
+        let parsed = pyvalue::decimal::PyDecimal::from_literal(text);
+        let number = parsed.unwrap_or_else(|| panic!("{text}"));
+        PyValue::Decimal(DecimalValue::Finite(number))
+    };
+    for family in ["postgres", "mysql"] {
+        let source = product_source(family).replace("renamed = id", "renamed = 0.0001");
+        let t = template_with(Some(&source), family, None, None);
+        assert_eq!(t.slots[0].original.digits(), Some((4, 4)));
+        let sql = &t.artifact.fields().rendered().sql;
+        for (value, sent) in [
+            (number("0.0001"), "0.0001"),
+            (number("-0.99990"), "-0.9999"),
+            (number("5E-1"), "0.5"),
+            (number("-0.0"), "0"),
+            (number("0E+99"), "0"),
+            (int(0), "0"),
+        ] {
+            let bound = bind_any(&t, &[value]).unwrap_or_else(|_| panic!("bind {sent}"));
+            assert_eq!(&bound.artifact.fields().rendered().sql, sql);
+            let [PyValue::Str(argument)] = &bound.arguments[..] else {
+                panic!("one text argument");
+            };
+            assert_eq!(argument.as_str(), Some(sent));
+        }
+        for (value, reason) in [
+            (
+                number("0.00015"),
+                "INVALID: slot 0 holds Decimal.4, 4.; the value needs 5 decimal places",
+            ),
+            (
+                number("1"),
+                "INVALID: slot 0 holds .*; the value needs 1 digit before the decimal point",
+            ),
+            (
+                int(12),
+                "INVALID: slot 0 holds .*; the value needs 2 digits before the decimal point",
+            ),
+            (PyValue::Bool(true), "VALUE:0:Decimal"),
+            (PyValue::Float(0.5), "VALUE:0:Decimal"),
+        ] {
+            assert_py_err!(
+                bind_any(&t, &[value]),
+                ["BindingError"],
+                &format!("^BINDING_{reason}$")
+            );
+        }
+    }
 }
 
 /// tests/test_execution_binding.py::test_structural_limit_and_original_context_are_not_slots
@@ -515,11 +570,11 @@ fn test_an_unregistered_binding_obligation_kind_never_binds() {
     let values = named(&t, &[int(1), text("x")]);
     let accepted = bind_values(&t, &[], Some(&values)).expect("accepted");
     let _empty = patch::<&'static [(&'static str, BindingCheck)]>("checking.BINDING_CHECKS", &[]);
-    // The binder reports any refusal of its own result as an invalid binding.
+    // The binder names a check of its own result that no value fails.
     assert_py_err!(
         bind_values(&t, &[], Some(&values)),
         ["BindingError"],
-        "^BINDING_INVALID$"
+        "^BINDING_OBLIGATION_KIND$"
     );
     assert_py_err!(
         verify_binding(&accepted),

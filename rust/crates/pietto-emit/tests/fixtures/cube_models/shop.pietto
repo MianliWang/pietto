@@ -1,0 +1,72 @@
+shape Nation:
+    n_nationkey: Int
+    n_name: Text
+    nation_key = unique(n_nationkey)
+
+shape Customer:
+    c_custkey: Int
+    c_nationkey: Int
+    c_mktsegment: Text
+    customer_key = unique(c_custkey)
+
+shape Order:
+    o_orderkey: Int
+    o_custkey: Int
+    o_totalprice: Decimal(15, 2)
+    o_orderdate: Date
+    o_orderpriority: Text
+    order_key = unique(o_orderkey)
+
+shape Line:
+    l_orderkey: Int
+    l_linenumber: Int
+    l_quantity: Decimal(15, 2)
+    l_extendedprice: Decimal(15, 2)
+    l_discount: Decimal(15, 2)
+    l_shipmode: Text
+    line_key = unique(l_orderkey, l_linenumber)
+
+source nation: Nation = postgres.table("nation")
+source customer: Customer = postgres.table("customer")
+source orders: Order = postgres.table("orders")
+source lineitem: Line = postgres.table("lineitem")
+
+relationship LineOrder(l: Line, o: Order):
+    l.l_orderkey == o.o_orderkey
+
+relationship OrderCustomer(o: Order, c: Customer):
+    o.o_custkey == c.c_custkey
+
+relationship CustomerNation(c: Customer, n: Nation):
+    c.c_nationkey == n.n_nationkey
+
+model customer:
+    placed = orders on OrderCustomer(placed, customer)
+    nation = nation on CustomerNation(customer, nation)
+
+model orders:
+    customer = customer on OrderCustomer(orders, customer)
+    lines = lineitem on LineOrder(lines, orders)
+    order_month = date_trunc("month", o_orderdate)
+    order_count = count()
+    order_total = sum(o_totalprice)
+    avg_order = order_total / order_count
+    latest_month = max(order_month)
+    segment = customer.c_mktsegment
+    from_auto = sum(o_totalprice if segment == "AUTO" else 0)
+    nations = count_distinct(customer.nation.n_name)
+    nation_keys = sum(customer.c_nationkey)
+    any_big = any(o.o_totalprice > 20 for o in group)
+    all_big = all(o.o_totalprice > 20 for o in group)
+    mean = avg(o_totalprice)
+    big_count = sum(1 for o in group if o.o_totalprice > 20)
+    ones = sum(1 for o in group if o.o_custkey != 10)
+    share = order_total / total(order_total)
+    per_line = lines.line_quantity / order_count
+    urgent_total = sum(o_totalprice if o_orderpriority == "1-URGENT" else 0)
+
+model lineitem:
+    order = orders on LineOrder(lineitem, order)
+    line_count = count()
+    line_quantity = sum(l_quantity)
+    revenue = sum(l_extendedprice * (1 - l_discount))

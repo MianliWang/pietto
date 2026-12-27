@@ -116,11 +116,13 @@ fn the_word_of_a_refused_expression_names_its_clause() {
     let joined = words(
         "query result:\n    from rows\n    let r = rows\n    inner join r on rows.id == r.id\n    \
          let k = rows.id\n    where rows.id > 1\n    select:\n        a = rows.id > 2\n        \
-         n = row_number() window(order by k)\n    qualify n == 1\n",
+         n = row_number() window(order by k)\n    qualify n == 1\n    \
+         order by rows.id + 1\n",
     );
     let expected = [
         ("let", "joined_let_expression_not_admitted"),
         ("match", "join_on_expression_not_admitted"),
+        ("order", "order_expression_not_admitted"),
         ("qualify", "qualify_predicate_not_admitted"),
         ("select", "select_expression_not_admitted"),
         ("where", "join_where_predicate_not_admitted"),

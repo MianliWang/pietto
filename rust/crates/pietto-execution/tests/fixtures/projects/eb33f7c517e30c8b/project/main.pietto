@@ -4,7 +4,7 @@ shape Order:
     note: Text | None
     ok: Bool | None
     price: Float | None
-
+    id_key = unique(id)
 shape Customer:
     id: Int
     name: Text

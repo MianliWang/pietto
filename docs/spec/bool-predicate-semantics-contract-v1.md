@@ -95,13 +95,9 @@ The `UNKNOWN` in `Bool UNKNOWN` is Pietto `EffectiveNullability.UNKNOWN`: the
 value type is known to be `Bool`, but compile-time nullability is not proven.
 It is not a SQL runtime truth value.
 
-A later change proves more in one place: when typing does not prove a `def`
-body with a bare (never None) result type non-null, the body check types it
-again, and there a comparison or inclusive chain whose operands are all
-`NON_NULL` returns `Bool NON_NULL`, while `and` and `or` still return
-`Bool UNKNOWN` (see the
-[operator and comparison matrix](operator-comparison-matrix-contract-v1.md)).
-Every other typing, a def call's arguments included, records the facts above.
+The table keeps the `Bool UNKNOWN` of this phase. `and`, `or`, a comparison and an
+inclusive chain now join the nullabilities of their operands, in every place: see
+the [propagation rules](nullability-propagation-contract-v1.md#propagation-rules).
 
 ## Predicate Contexts
 

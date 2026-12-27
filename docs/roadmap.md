@@ -241,7 +241,7 @@ neighbours, PL.130 (4), PL.132); the other E4B `count`s stay refused as
 a header parameter (PL.76), a `Float` operation in a JOIN `on` (PL.68) and
 every other position of PostgreSQL's E4 keep their refusal with no target,
 listed under J12 (3) (MC.10). MySQL R2's first page that ends `FAILED`
-without a public reason stays as it is, since D19 did not extend D77.80's
+stays as it is, though the outcome names its reason since `0.2.9`, since D19 did not extend D77.80's
 precheck ([MC completion audit](mysql-catchup/completion-audit.md#d19)):
 MC2, the MySQL catch-up after the freeze, measures it again with D19's
 three repairs and the corrected codes of MySQL's source refusals, and
@@ -630,7 +630,7 @@ PC and PC2 leave these to later owners:
 | Subject | Owner | Latest point |
 | --- | --- | --- |
 | Bundles, saved results, saved jobs, relay and R2 on a package-root project, which need package identity in compiled records | the owner | `0.3.0`'s Gate 1 |
-| Emitting a dependency's tables and queries; a command that computes or shows pins, or shows the package graph; a package-qualified module path in output | the owner | `0.3.0`'s Gate 1 |
+| Emitting a dependency's tables and queries; a command that shows the package graph; a package-qualified module path in output | the owner | `0.3.0`'s Gate 1 |
 | Evaluating `[capability_environment]`: the capability-portability report that PC2.09 retired, with the refusals only its evaluation made, each a `config_schema` error of `explain --project` on a `schema_version = 4` root unless named: a duplicated capability profile reference; a profile availability blocker, such as an ambiguous profile reference; a target whose base profile is unresolved, is not a `base` profile or names another database family or release; a target overlay listed twice, unresolved, not an `overlay` profile, naming another family or release, or repeating another overlay's extension identity; a blocked profile composition, such as a cycle or a base chain with no root; a target selected twice; `not_evidenced`; and `extension_catalog_target_mismatch` | the owner | the Gate 1 of the phase that restores it |
 | Version selection, starting with root overrides and then minimal version selection, when independent publishers' version or layout differences block a named project even after repinning | the owner | `0.3.0`'s Gate 1 |
 | Version ranges, a version index and constraint solving once a package index exists | the owner | the Gate 1 that opens an index |
@@ -682,9 +682,8 @@ before its owner's Gate 1 takes it.
 
 | Subject | Owner and latest point |
 | --- | --- |
-| Measure and metric definitions, dbt semantic models (MetricFlow) among them | unscheduled |
 | Grouping extensions (ROLLUP, CUBE, GROUPING SETS) | the aggregation semantic owner, at a named use case (J8); refused at the Phase82 freeze, as the [support matrix](spec/support-matrix-v1.md#refusals) lists them |
-| Automatic fan-out repair or reaggregation; a public aggregate state | the joined-aggregation and aggregation semantic owners, at the first Gate 1 that admits one or at a consumer; refused at the Phase82 freeze, as the [support matrix](spec/support-matrix-v1.md#refusals) lists them |
+| Automatic fan-out repair or reaggregation of plain aggregates, and a public aggregate state | the joined-aggregation and aggregation semantic owners, at the first Gate 1 that admits one or at a consumer; refused at the Phase82 freeze, as the [support matrix](spec/support-matrix-v1.md#refusals) lists them |
 | PostgreSQL extension functions; the function/plugin SPI and user-written table functions | a Gate 1 with a named use case (D76.11); not supported at the Phase82 freeze, as the [support matrix](spec/support-matrix-v1.md#refusals) lists them |
 | A new built-in table function | the first Gate 1 that names a case (D74.12); refused at the Phase82 freeze, as the [support matrix](spec/support-matrix-v1.md#refusals) lists it |
 | Database-native array and JSON columns; the `postgres_adbc` nested route | unscheduled; not supported at the Phase82 freeze, as the [support matrix](spec/support-matrix-v1.md#refusals) lists them (D76.11, D80.06, PL.39) |
@@ -703,9 +702,8 @@ before its owner's Gate 1 takes it.
 | Decorrelation, CSE and every other rewrite; the scalar-function effect catalog (D70.06) | Phase88; formal rewrite certification is the tentative Phase93 |
 | [Cube export](spec/cube-export-v1.md) beyond alpha, including joins, primary keys and time-zone handling | the owner at `0.3.0`'s Gate 1, requalification by the lead at Cube Core 1.9 GA |
 | Cube export to other dialects, JSON or Python on a named request | export owner at `0.3.0`'s Gate 1 |
-| Key verification in saved and relay runs, catalog shortcuts, broader data checks and a change of default | [Phase87 deferrals](phases/phase-87/route.md#deferrals) |
 | Statistics, join ordering and new rewrite premises | [Phase88 follow-up](phases/phase-88/route.md#deferrals) under separate decisions |
-| dbt export beyond its alpha ([dbt export](spec/dbt-export-v1.md)): data tests, `ref()` between models, a key outside the output, `uuid` columns, MySQL and SQLite, JSON or a Python API, a macOS writer | the export owner, each with the trigger of Phase84's deferral rows; data tests return to the owner at Phase84's completion audit (PL.161 EQ4 A) |
+| dbt export beyond its alpha ([dbt export](spec/dbt-export-v1.md)): `ref()` between models, a key outside the output, `uuid` columns, MySQL and SQLite, JSON or a Python API, a macOS writer | the export owner, each with the trigger of Phase84's deferral rows |
 | Wildcard imports, `constraint` and `derive` exports, qualified calls | the module owner, until a Gate 1 admits one (D74.12) |
 | Conversions other than `Float(value)` and `Text(value)` of an `Int` | their later owner; unscheduled |
 | SQL-to-Pietto conversion | the limited [offline trial](phases/phase-105/route.md) and proposed follow-up below |
@@ -736,7 +734,7 @@ the lead's plan for Phase81–90, which Phase82's Gate 1 records (PL.99
 | `pietto.sql.emit_postgres_sql` | frozen (`FREEZE_CURRENT`) with the names along its path, `pietto.parser_api.parse_source`, `pietto.semantic.analyze`, `pietto.ir.build_ir` and the attributes that the path reads ([compatibility policy](spec/compatibility-policy-v1.md#python-surface-and-module-boundary); PL.120 (7), PL.131 (a)) | owner, 2026-11-07 |
 | `pietto.interop`: its five adapters (six functions), the D80.03 admission table as the interop relief widened it ([Field admission](interop.md#field-admission): a `UUID` as its 16 bytes in pandas and Polars, `decimal256` in pandas only, one level of nesting in both, a nullable `Float` in `to_numpy` and nullable `Int` and `Float` fields in the plots as NaN, and `Float` values in `to_scipy_csr`), with nested fields beyond its one level refused, the D80.04 exception order, and the five `interop-*` extras with their pins | frozen (`FREEZE_CURRENT`): the six functions, their admission table and exception order as [Python interoperability](interop.md) states them, an extra's pin moving only after requalification (PL.120 (5)); nested fields beyond one level refused (`EXPLICITLY_UNSUPPORTED`) | D80.02–D80.06, D80.08, D80.09, AD80.01, PL.47, PL.53; [Phase80 audit](phases/phase-80/completion-audit.md) |
 | The header rule and its tokens retained by Phase76 | decided (PL.101 (4)): removed under the migration/hint compatibility contract, with `migrate` and the PIE-P1000 hints equal to their bytes just before the removal | D75.06, D76.12, PL.101; [Phase76 audit](phases/phase-76/completion-audit.md) |
-| The nested public format; grouping extensions, automatic fan-out repair and a public aggregate state | the nested Arrow format frozen (`FREEZE_CURRENT`); MySQL nesting, grouping extensions, automatic fan-out repair and a public aggregate state refused (`EXPLICITLY_UNSUPPORTED`), as the [support matrix](spec/support-matrix-v1.md#refusals) lists them | Phase71 route, Phase74 handoff |
+| The nested public format; grouping extensions, automatic fan-out repair and a public aggregate state | the nested Arrow format frozen (`FREEZE_CURRENT`); MySQL nesting, grouping extensions, automatic fan-out repair and a public aggregate state refused at the freeze (`EXPLICITLY_UNSUPPORTED`). Q15 subsequently opened [explicit measures](language.md#models-paths-and-measures). [Plain aggregates](spec/support-matrix-v1.md#refusals) retain their fan-out check. | Phase71 route, Phase74 handoff, [Q15](decisions.md#models-what-a-declaration-means-2026-12-21) |
 | `def` and `relationship` items in PACKAGE_ROOT modules; a built-in table function | for the `def` and `relationship` items, decided (PL.98 (2), SW-07): kept refused through the switch `0.2.4` and opened in `0.2.5` (PL.152 (1)) by [package compilation](#package-compilation-pc) (PC), a compatible opening (PL.100 (v)); for a built-in table function other than `generate_series(Int, Int, Int)`, kept refused (`EXPLICITLY_UNSUPPORTED`): PIE-S2373 in projects and PIE-S2352 in single files (Phase82 P03 refusal checks) | D74.07, D74.12, PL.98, SW-07, PC.01 |
 | PostgreSQL extension functions, the function/plugin SPI, user-written table functions, database-native array and JSON columns, the `postgres_adbc` nested route | the Phase82 support matrix lists each one no Gate 1 took as not supported | D76.11, D80.06, PL.51 |
 | SQLite `matches(...)`, `Decimal` division and `avg`, and `round` of a `Float` with digits | Target-specific refusals (`EXPLICITLY_UNSUPPORTED`) in the [support matrix](spec/support-matrix-v1.md#refusals). PostgreSQL, MySQL and DuckDB projects use their native regular expression rules. | D76.03, D76.05, D80.06 |
@@ -757,7 +755,7 @@ the lead's plan for Phase81–90, which Phase82's Gate 1 records (PL.99
 | `RequestRejected` also carries the PIE-R2xxx refusals of the checks that `execute()` runs itself (`PIE-R2003` on `mysql_rows` and `postgres_adbc`, `PIE-R2001` and `PIE-R2002` of the loaded PyArrow on `duckdb_arrow`, `PIE-R2002` `engine_build_mismatch` on `sqlite_file`), and the PIE-R1004 width refusal (`LIMIT`) covers only the PostgreSQL and MySQL routes | frozen (`FREEZE_CURRENT`) with the execution error classes ([Errors](execution.md#errors), [diagnostics](spec/diagnostics.md)) | D79.11; [Phase79 B1 audit](phases/phase-79/completion-audit.md) |
 | The MySQL project `sum(Int)` forms that the MySQL catch-up work package MC did not open, and the E4 forms that neither E4's narrow cell nor E4B opens, `Float` arithmetic in a JOIN `on` (PL.68) and a `*` beside a header parameter (PL.76) among them | the support matrix states MySQL as unsupported for each, or gives it a target after the freeze | MC.10, PL.68, PL.76; [MC completion audit](mysql-catchup/completion-audit.md#handoff) |
 | Whether PostgreSQL fails a statement over an out-of-range `Float` value that the plan may leave uncomputed, as in the shapes that E4B keeps refused because the plan fixes their computed rows (a `let` that a WHERE beside it does not read, a comparison beside another WHERE condition): the [`Float` law](language.md#float-values) does not say, while the `Int` law says that whether and when such a statement fails depends on the plan ([Aggregates and grouping](language.md#aggregates-and-grouping)) | decided (PL.101 (5)): the `Float` law's PostgreSQL side is documented as the `Int` law is written, with no change of behavior; an uncertainty of `main`, not an observed defect | PL.75 (2), PL.101; [MC completion audit](mysql-catchup/completion-audit.md#e4b) |
-| A field of the PostgreSQL and MySQL deployment premises that verifies the declared keys only, off by default | [Declared-key verification](execution.md#declared-key-verification) is opt-in. The owner decides the breaking release that turns the default on. | PL.101, PL.109, PL.117, PL.152, PL.161 (5) |
+| What the PostgreSQL and MySQL deployment premises verify, and whether they do so by default | decided and built: by default each attempt checks in the catalog the facts that its statement relies on; [`verify`](execution.md#declared-key-verification) also reads the data or trusts the declarations | PL.101, PL.109, PL.117, PL.152, PL.161 (5) |
 | Statements that the emitted SQL keeps an authored form or order, such as a correlated read never rewritten to a JOIN or decorrelated, `not in` never an ANTI JOIN, and the authored JOIN order | frozen for the default compile; an explicitly enabled compile-time optimizer option may emit a form proven equivalent to the authored one that `language.md` lists for that option, while results, diagnostics, types, nullability and the errors a statement can raise stay as promised | owner, 2026-11-26; PL.102, PL.105 |
 | The reference that the Rust stage ports to: the standing in it of diagnostic texts and JSON bytes, and its release, interpreter and environment | decided (PL.109 (5), (6)): the compatibility policy states that the reference compares every output byte for byte, diagnostic texts and JSON bytes included, while what a user may rely on stays as each contract states it; and it states the reference's anchor, interpreter and environment: the freeze release's wheel and sdist by their published SHA-256 values, CPython 3.13.13 and the corpus environment; the in-tree implementation is the daily reference, the freeze release the anchor, and each difference between them a registered repair, addition or opening; a contract clause in CPython's terms reads as byte-identical to the reference release on the reference interpreter; and refusal depths stay outside byte parity until the depth question is answered. These clauses govern only the `0.2.x` line and the stage's own parity target and promise no compatibility across versions before `1.0` (PL.100 (ix)) | PL.100, PL.109, PL.116 |
 
@@ -779,12 +777,8 @@ and implement them later:
   each form with reviewed SQL and a real-database run. The forms of D76.03
   stay refused, and MySQL FULL JOIN stays an approved non-support.
 
-These remaining costs inform the editor latency budget:
+This remaining cost informs the editor latency budget:
 
-- Bound the cost of consumers that need the complete list of JOIN paths.
-  Ordinary project checks can share input grain structure. Grouped analysis
-  and verification that require every factor can still encounter an
-  exponential number of paths. Preserve each occurrence and its evidence.
 - Measure consumers that request complete functional-dependency indexes
   for many JOIN steps. Sharing the input structure within an analysis
   still leaves each requested index responsible for its own witnesses.
@@ -834,7 +828,7 @@ depends on recursion, multiple providers, policies or side effects.
 | 98 | Recheck [MCP review](../tools/pietto-review/MCP.md) when the CLI, protocol or disclosure rules change. |
 | 99 | Recheck the [review skill](../skills/pietto-review/SKILL.md) when the CLI workflow changes. |
 | 100 | Evaluate [manual proposals](phases/phase-100/completion-audit.md) with operators. Keep publication and deployment decisions separate. |
-| 101 | Identify repeated definitions of grain, measures and joins. Require an explicit choice of grain and fan-out behavior before promoting a pattern into a shared metric. |
+| 101 | Q15 starts [models and measures](models.md) after `0.2.8` (V5-13). Require an explicit choice of grain and fan-out behavior before promoting a pattern into a shared metric. |
 | 102 | Assess nested results against reports needing more than one grain. Specify empty, NULL and ordering behavior before adding syntax. |
 | 103 | Prioritize missing expressions by blocked reports. Check source versions, target arithmetic, collation and NULL handling against native engines. |
 | 104 | Extend the [offline comparison](../tools/pietto-review/IMPORT.md#compare-two-contracts) with evidence from user model tests and reader dependencies. Verify key and nullability assumptions against permitted data. |

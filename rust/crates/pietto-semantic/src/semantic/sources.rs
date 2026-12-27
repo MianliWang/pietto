@@ -10,6 +10,7 @@ use pietto_diag::errors::{Diagnostic, Severity};
 use crate::semantic::catalog::BUILTIN_TYPE_NAMES;
 use crate::semantic::model::{CheckMode, EffectiveNullability, ResolvedType, RowField, RowSchema};
 use crate::semantic::shapes::span_location;
+use crate::semantic::source_connectors::is_set;
 
 /// py: `semantic/sources.py:19`: resolve source shape bindings and build source row schemas.
 pub fn check_sources(
@@ -52,6 +53,10 @@ pub fn _check_source(
     type_resolutions: &IndexMap<Id<TypeExpr>, Arc<ResolvedType>>,
     type_nullability: &IndexMap<Id<TypeExpr>, EffectiveNullability>,
 ) -> (Arc<RowSchema>, Option<Arc<Diagnostic>>) {
+    if is_set(ast, source) {
+        // Its rows follow from those of its operands.
+        return (_unknown_schema(), None);
+    }
     let Some(shape_name) = &ast.get(source).shape_name else {
         return (
             _unknown_schema(),

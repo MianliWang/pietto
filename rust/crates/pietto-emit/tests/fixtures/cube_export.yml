@@ -69,7 +69,7 @@ cubes:
         sql: '{CUBE}."note"'
         type: 'string'
   - name: 'paid_orders'
-    sql: 'WITH "p0" ("c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8") AS (SELECT "s0"."id" AS "c0", "s0"."customer_id" AS "c1", "s0"."amount" AS "c2", "s0"."placed_at" AS "c3", "s0"."placed_on" AS "c4", "s0"."paid" AS "c5", "s0"."weight" AS "c6", "s0"."quantity" AS "c7", "s0"."priority" AS "c8" FROM "sales"."orders" AS "s0" WHERE "s0"."paid") SELECT "t1"."c0" AS "id", "t1"."c1" AS "customer_id", "t1"."c2" AS "amount", "t1"."c3" AS "placed_at", "t1"."c4" AS "placed_on", "t1"."c5" AS "paid", "t1"."c6" AS "weight", "t1"."c7" AS "quantity", "t1"."c8" AS "priority" FROM "p0" AS "t1"'
+    sql: 'WITH "p0" AS (SELECT "s0"."id" AS "c0", "s0"."customer_id" AS "c1", "s0"."amount" AS "c2", "s0"."placed_at" AS "c3", "s0"."placed_on" AS "c4", "s0"."paid" AS "c5", "s0"."weight" AS "c6", "s0"."quantity" AS "c7", "s0"."priority" AS "c8" FROM "sales"."orders" AS "s0" WHERE "s0"."paid") SELECT "t1"."c0" AS "id", "t1"."c1" AS "customer_id", "t1"."c2" AS "amount", "t1"."c3" AS "placed_at", "t1"."c4" AS "placed_on", "t1"."c5" AS "paid", "t1"."c6" AS "weight", "t1"."c7" AS "quantity", "t1"."c8" AS "priority" FROM "p0" AS "t1"'
     meta:
       pietto:
         module: 'models/shop.pietto'
@@ -105,7 +105,7 @@ cubes:
         sql: '{CUBE}."priority"'
         type: 'number'
   - name: 'spend_by_customer'
-    sql: 'WITH "p0" ("c0", "c1", "c2") AS (SELECT "s0"."customer_id" AS "c0", COUNT(*) AS "c1", CAST(SUM("s0"."amount") AS pg_catalog.numeric(31, 2)) AS "c2" FROM "sales"."orders" AS "s0" GROUP BY "s0"."customer_id") SELECT "t1"."c0" AS "customer_id", "t1"."c1" AS "orders_count", "t1"."c2" AS "spent" FROM "p0" AS "t1"'
+    sql: 'WITH "p0" AS (SELECT "s0"."customer_id" AS "c0", COUNT(*) AS "c1", CAST(SUM("s0"."amount") AS pg_catalog.numeric(31, 2)) AS "c2" FROM "sales"."orders" AS "s0" GROUP BY "s0"."customer_id") SELECT "t1"."c0" AS "customer_id", "t1"."c1" AS "orders_count", "t1"."c2" AS "spent" FROM "p0" AS "t1"'
     meta:
       pietto:
         module: 'models/shop.pietto'
@@ -123,8 +123,8 @@ cubes:
         sql: '{CUBE}."spent"'
         type: 'number'
   - name: 'recent_orders'
-    sql: 'WITH "p0" ("c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10", "c11") AS (SELECT "m0"."id" AS "c0", "m0"."customer_id" AS "c1", "m0"."amount" AS "c2", "m0"."placed_at" AS "c3", "m0"."placed_on" AS "c4", "m0"."paid" AS "c5", "m0"."weight" AS "c6", "m0"."quantity" AS "c7", "m0"."priority" AS "c8", "m1"."id" AS "c9", "m1"."name" AS "c10", "m1"."region" AS "c11" FROM "sales"."orders" AS "m0" INNER JOIN "sales"."customers" AS "m1" ON ("m0"."customer_id" = "m1"."id")), "p1" ("c0", "c1", "c2", "c3", "c4", "c5", "c6") AS (SELECT "t0"."c0" AS "c0", "t0"."c10" AS "c1", "t0"."c11" AS "c2", "t0"."c3" AS "c3", "t0"."c3" AS "c4", "t0"."c10" AS "c5", "t0"."c0" AS "c6" FROM "p0" AS "t0") SELECT "t0"."c0" AS "order_id", "t0"."c1" AS "customer_name", "t0"."c2" AS "region", "t0"."c3" AS "placed_at" FROM "p1" AS "t0" ORDER BY "t0"."c4" DESC, "t0"."c5" ASC, "t0"."c6" ASC LIMIT 10'
-    description: 'Rows of the Pietto-verified SQL. Order by placed_at desc, then customer_name asc, then order_id asc to read them in its order, comparing text keys in the C collation; rows equal on every key have no promised order, and which tied rows the LIMIT keeps is PostgreSQL''s choice.'
+    sql: 'WITH "p0" AS (SELECT "m0"."id" AS "c0", "m0"."placed_at" AS "c3", "m1"."name" AS "c10", "m1"."region" AS "c11" FROM "sales"."orders" AS "m0" INNER JOIN "sales"."customers" AS "m1" ON ("m0"."customer_id" = "m1"."id")), "p1" AS (SELECT "t0"."c0" AS "c0", "t0"."c10" AS "c1", "t0"."c11" AS "c2", "t0"."c3" AS "c3", "t0"."c3" AS "c4", "t0"."c10" AS "c5", "t0"."c0" AS "c6" FROM "p0" AS "t0") SELECT "t0"."c0" AS "order_id", "t0"."c1" AS "customer_name", "t0"."c2" AS "region", "t0"."c3" AS "placed_at" FROM "p1" AS "t0" ORDER BY "t0"."c4" DESC, "t0"."c5" ASC, "t0"."c6" ASC LIMIT 10'
+    description: 'Rows of the Pietto-verified SQL. Order by placed_at desc, then customer_name asc, then order_id asc to read them in its order, comparing text keys in the C collation; rows equal on every key have no promised order.'
     meta:
       pietto:
         module: 'models/shop.pietto'
@@ -133,7 +133,7 @@ cubes:
         order_by:
           - column: 'placed_at'
             direction: 'desc'
-            nulls: 'first'
+            nulls: 'last'
           - column: 'customer_name'
             direction: 'asc'
             nulls: 'last'

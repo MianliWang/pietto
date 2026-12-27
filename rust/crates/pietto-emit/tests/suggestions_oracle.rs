@@ -60,13 +60,9 @@ fn blocker_suggestions_match_the_oracle() {
                     {
                         INTERNAL_CHECK
                     }
-                    // Restating a value emits only where the SELECT also lists each field that it reads.
-                    "order_by_evidence_missing" => {
-                        "without GROUP BY, order by an input field or a `let` name, of a type that orders; a value that reads a relation by `scalar`, `exists` or `in`, which no such `let` takes, is selected in an earlier query and ordered by its column"
-                    }
                     _ if code == "PIE-B1008" => &want,
                     "count_distinct_tuple_not_admitted" => {
-                        "For a MySQL distinct tuple use direct Int, Bool or binary-collated NO PAD Text fields. Check other tuples for PostgreSQL."
+                        "For a MySQL distinct tuple use direct Int and Bool fields and Text fields of VARCHAR or CHAR columns. Check other tuples for PostgreSQL."
                     }
                     "window_frame_groups_not_admitted" if family.as_deref() == Some("mysql") => {
                         "MySQL emits a GROUPS frame whose bounds are unbounded or current row. Use such bounds, or check this window for PostgreSQL."
@@ -80,6 +76,14 @@ fn blocker_suggestions_match_the_oracle() {
                     {
                         "For FULL JOIN use direct == or same_value comparisons between fields of the two inputs. Combine supported equalities with and. Check the target's comparison domains for other joins."
                     }
+                    // A set operation has given a None output its type since the dump.
+                    "expression_evidence_missing" => {
+                        "Run check --project and resolve its diagnostics. Where it warns of an output that is only None (PIE-S2385) and only a set operation reads the relation, write that relation as a `let` of the query that has the set: it has no SQL of its own. Keep any other part without a type in check/plan rather than fabricating plan evidence."
+                    }
+                    // PostgreSQL emits this frame now, so the hint is MySQL's.
+                    "range_frame_nullable_key_not_admitted" => {
+                        "Use a never-None signed-Int ORDER key for an offset RANGE frame on MySQL, or emit this frame for PostgreSQL; do not declare a nullable source non-null in the contract."
+                    }
                     "join_shape_not_admitted" => {
                         "Use an admitted JOIN shape, or keep this query in check/plan."
                     }
@@ -89,10 +93,18 @@ fn blocker_suggestions_match_the_oracle() {
                     "group_test_not_admitted" => {
                         "Check the member predicate of this group test on MySQL, or try PostgreSQL."
                     }
+                    // Every type but Json and Bytes stands in each set operation since the dump.
+                    "set_row_types_not_admitted" => {
+                        "Only `union all` takes this column: the other set operations compare rows. Write `union all`, or leave the column out of the operands."
+                    }
+                    "set_column_storage_mismatch" => {
+                        "The database keeps the columns at this place in types that it does not join, such as json beside jsonb, or two enum types. Read one of them from a view that converts it, and describe that view in the contract."
+                    }
+                    // No page lists the Int sums that MySQL emits any more: it emits them all.
                     _ => named
                         .get_or_init(|| named_way(&code, &detail, family.as_deref()))
                         .as_deref()
-                        .unwrap_or(&want),
+                        .unwrap_or(want.strip_suffix(INT_SUM_LIST).unwrap_or(&want)),
                 };
                 assert_eq!(got, expected, "{code}/{detail}/{family:?}");
                 // No hint names a single file without the forms that a file refuses.
@@ -113,7 +125,11 @@ fn blocker_suggestions_match_the_oracle() {
     assert!(cases > 4_000, "{cases}");
 }
 
-/// The dump holds no row of PIE-B1003 or PIE-B1004, whose texts `named_way` gives.
+/// The end of the dump's hints for an Int sum on MySQL.
+const INT_SUM_LIST: &str = " On MySQL, the project sum(Int) forms that emit are listed in \
+     docs/language.md#mysql-project-sumint-forms.";
+
+/// The dump holds no row of these codes, whose texts `named_way` gives.
 #[test]
 fn each_named_way_is_the_suggestion_of_its_code() {
     for (code, detail, families) in [
@@ -127,12 +143,12 @@ fn each_named_way_is_the_suggestion_of_its_code() {
             "float_operand_relation_not_admitted",
             &["mysql"],
         ),
+        ("PIE-B1003", "parameter_type_not_admitted", &["mysql"]),
         ("PIE-B1003", "comparison_types_not_admitted", BOTH),
         ("PIE-B1003", "between_types_not_admitted", BOTH),
         ("PIE-B1003", "membership_types_not_admitted", BOTH),
-        ("PIE-B1004", "decimal_aggregate_range_proof_missing", BOTH),
-        ("PIE-B1004", "sum_range_proof_missing", &["mysql"]),
         ("PIE-B1004", "text_case_result_bound_missing", &["mysql"]),
+        ("PIE-B1005", "text_case_collation_conflict", &["postgres"]),
     ] {
         for family in families {
             assert_eq!(
@@ -148,7 +164,7 @@ const BOTH: &[&str] = &["postgres", "mysql"];
 
 /// How every hint names the single file as the way past a project's refusal.
 const SINGLE_FILE: &str = "emit from a single file, unless the source uses a form that it refuses, \
-     such as an imported name, a header parameter or a set operation";
+     such as an imported name, a header parameter or `in` a relation";
 
 /// The hints that say, in user words, how a project emits these forms or that a single file emits
 /// them (lane msgs), in place of the dump's generic ones; `None` for any other detail, or a code
@@ -158,6 +174,7 @@ const SINGLE_FILE: &str = "emit from a single file, unless the source uses a for
 fn named_way(code: &str, detail: &str, family: Option<&str>) -> Option<String> {
     let owner = match detail {
         "text_case_result_bound_missing" => "PIE-B1004",
+        "text_case_collation_conflict" => "PIE-B1005",
         _ if detail.ends_with("_range_proof_missing") => "PIE-B1004",
         _ => "PIE-B1003",
     };
@@ -173,15 +190,16 @@ fn named_way(code: &str, detail: &str, family: Option<&str>) -> Option<String> {
                  JOIN `on`, a `qualify` and a relation `let` with `capture` lines read no such \
                  `let`: select it there as a column of a relation `let`, such as `let w:` with \
                  `from t` and `select id, price, r = rate`, and read `w` in place of `t`. A \
-                 literal can also be a column of a table. In a `def`, which holds no `let`, take \
-                 the literal as an argument and pass it `r`. An aggregate takes no such `let` beside \
-                 it: select it under a name in a relation `let`, such as `let w:` with `from t` \
-                 and `select s = sum(price)`, and write `s * r` where the query reads `w`."
+                 literal can also be a column of a table, as `s = Float(2.0)`. In a `def`, which \
+                 holds no `let`, take the literal as an argument and pass it `r`. An aggregate takes \
+                 no such `let` beside it: select it under a name in a relation `let`, such as \
+                 `let w:` with `from t` and `select s = sum(price)`, and write `s * r` where the \
+                 query reads `w`."
                 .to_owned(),
             "float_operand_relation_not_admitted" => "MySQL SQL writes each operand of a Float `*` \
                  or `/` several times, which this read of another relation does not allow: select \
                  the read as a column of a table first, such as `table w:` with `from t` and \
-                 `select id, price, rate = 0.5 if id in reduced else 1.0`, and compute `price * \
+                 `select id, price, rate = Float(0.5) if id in reduced else 1.0`, and compute `price * \
                  rate` over `w`. A relation `let` can hold it in place of the table, also where \
                  the other relation reads a query header parameter, but not an `any(...)` or the \
                  read of a relation with `capture` lines. Where one with `capture` lines reads \
@@ -189,52 +207,40 @@ fn named_way(code: &str, detail: &str, family: Option<&str>) -> Option<String> {
                  branch, such as `price * 0.5 if exists r else price`, or that of a `scalar` \
                  inside the relation."
                 .to_owned(),
+            "text_case_collation_conflict" => "PostgreSQL changes letters by the rules of one collation, \
+                 and this text can come from columns with two. Change them before the texts meet, such as \
+                 `coalesce(lower(a), lower(b))` in place of `lower(coalesce(a, b))`, or in each query that a \
+                 set operation reads."
+                .to_owned(),
             "text_case_result_bound_missing" if mysql => "A MySQL project takes `lower` and `upper` of a text of \
                  at most 16,777,216 characters in the target's encoding and collation. Cut a longer one first, \
                  such as `upper(substr(lpad(code, width, \"0\"), 1, 100))`, or pad the changed text: \
                  `lpad(upper(code), width, \"0\")`."
                 .to_owned(),
+            "parameter_type_not_admitted" if mysql => "MySQL has no DECIMAL of more than 30 decimal places: \
+                 declare a parameter of a type that it has, such as `Decimal(38, 30)`, or emit the query for \
+                 PostgreSQL."
+                .to_owned(),
             "comparison_types_not_admitted" => format!(
-                "Compare two values of one type and carrier, or a Decimal with an Int. A Date or Timestamp \
+                "Compare two values of one type and carrier, or two numbers: an Int, a Decimal and a \
+                 Float compare with each other. A Date or Timestamp \
                  also compares with the other of the two and with a Text literal that writes its value in \
-                 full, such as \"2024-03-01\" or \"2024-03-01 12:30:00\". In place of any other Text \
-                 literal, or a number with a decimal point, beside a Date or Decimal field, read a header \
-                 parameter of the field's type, such as `query q(since: Date):` with `where shipped >= \
-                 since`; otherwise, {SINGLE_FILE}."
+                 full, such as \"2024-03-01\" or \"2024-03-01 12:30:00\". In place of any other Text literal \
+                 beside a Date field, read a header parameter of the field's type, such as \
+                 `query q(since: Date):` with `where shipped >= since`; otherwise, {SINGLE_FILE}."
             ),
             "between_types_not_admitted" => format!(
-                "Give every value of the range one type and carrier, or mix Decimal and Int. Beside a Date or Timestamp, a Text \
+                "Give every value of the range one type and carrier, or mix Int, Decimal and Float values; for a parameter, a relation read or another such range between an exact number and a Float write two comparisons, such as `low <= n and n <= rate`. Beside a Date or Timestamp, a Text \
                  literal writes its value in full, such as \"2024-03-01\" or \"2024-03-01 12:30:00\". \
                  Otherwise, {SINGLE_FILE}."
             ),
             "membership_types_not_admitted" => format!(
                 "Give every value of a list one type and carrier, or mix Decimal and Int. Beside a Date or Timestamp, a Text \
                  literal writes its value in full, such as \"2024-03-01\" or \"2024-03-01 12:30:00\". A \
-                 relation read takes a value of its column's type: to filter by a literal write `where \
+                 relation read takes a value of its column's type: to filter by a literal or to compare a Decimal with an Int write `where \
                  any(r.day == \"2024-03-01\" for r in days)`, not `\"2024-03-01\" in days`. Otherwise, \
                  {SINGLE_FILE}."
             ),
-            "decimal_aggregate_range_proof_missing" if mysql => format!(
-                "A MySQL project emits a Decimal sum only of a field read directly, over every row of one source \
-                 with a non-null unique Int key and no `where`, `group by` or JOIN, where it can prove that the \
-                 total fits, and no Decimal avg; otherwise, {SINGLE_FILE}. A MySQL single file takes a `sum` or a \
-                 grouped `avg` of values of at most 46 digits, and another `avg` of at most 61. Do not invent a \
-                 range in the contract."
-            ),
-            "decimal_aggregate_range_proof_missing" => format!(
-                "A PostgreSQL project emits a Decimal sum only of a field read directly with a precision of at \
-                 most 46, and no Decimal avg. Select a computed argument as a column of an earlier query (a `let` \
-                 block for a header parameter) and sum that column where its precision is at most 46; otherwise, \
-                 {SINGLE_FILE}. Do not invent a range in the contract."
-            ),
-            "sum_range_proof_missing" if mysql => "The compiler cannot prove that this Int total \
-                fits a signed 64-bit result. Write `sum(qty)` as `sum(qty * 1)`, which MySQL checks at run time, \
-                and `sum(x.qty for x in group if test)` in three queries (`let` blocks for a header parameter): \
-                select `v = qty if test else None`, then `total = sum(v * 1)`, then `coalesce(total, 0)`. The \
-                test may read a header parameter; a summed value such as `qty + low` may not. Do not invent a \
-                range in the contract. On MySQL, the project sum(Int) forms that emit are listed in \
-                docs/language.md#mysql-project-sumint-forms."
-                .to_owned(),
             _ => return None,
         })
     };

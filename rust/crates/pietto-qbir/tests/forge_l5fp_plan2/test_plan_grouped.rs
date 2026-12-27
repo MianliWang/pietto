@@ -39,6 +39,7 @@ crate::forge_copy!(
     },
     ProjectIRQueryBlockGrainOriginExtension { base, origins },
     ProjectIROutputCandidateKey {
+        relied,
         output,
         determinants,
         strength,
@@ -292,6 +293,7 @@ fn test_grouped_grain_and_fd_claims_need_original_premises() {
         let forged = match mutation {
             "extra_backward" => {
                 let extra = ProjectGrainDependencyFact {
+                    relied: Default::default(),
                     determinants: grain.active.clone(),
                     dependents: entry.source_properties.grain.active.clone(),
                 };
@@ -307,6 +309,7 @@ fn test_grouped_grain_and_fd_claims_need_original_premises() {
             )),
             _ => {
                 let invented = ProjectIROutputValueFD {
+                    relied: Default::default(),
                     output: properties.output.clone(),
                     determinants: vec![properties.value_classes[1].clone()],
                     dependents: vec![properties.value_classes[2].clone()],

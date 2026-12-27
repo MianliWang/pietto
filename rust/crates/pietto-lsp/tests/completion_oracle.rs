@@ -40,8 +40,13 @@ fn completion_matches_the_oracle() {
     for line in lines {
         let case = loads(&line.into(), &mut Hooks::default()).unwrap();
         let buffer = text(get(&case, "text"));
-        let items = completion_items(buffer.as_deref(), int(get(&case, "line")), int(get(&case, "character")));
-        let words: Vec<Option<String>> = items[expected.len()..].iter().map(|item| text(get(item, "label"))).collect();
+        let items = completion_items(buffer.as_deref(), int(get(&case, "line")), int(get(&case, "character")), None);
+        // A comment, a string and a dot take no vocabulary.
+        let Value::Object(fields) = &case else { panic!() };
+        let bare =
+            fields.iter().any(|(key, _)| matches!(key, pyvalue::json::Key::Str(key) if key.as_str() == Some("rest")));
+        let vocabulary = if bare { 0 } else { expected.len() };
+        let words: Vec<Option<String>> = items[vocabulary..].iter().map(|item| text(get(item, "label"))).collect();
         let Value::Array(want) = get(&case, "words") else { panic!() };
         let want: Vec<Option<String>> = want.iter().map(text).collect();
         assert_eq!(words, want, "{buffer:?} {}", line.len());

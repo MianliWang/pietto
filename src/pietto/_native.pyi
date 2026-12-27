@@ -11,6 +11,7 @@ from matplotlib.lines import Line2D  # pyright: ignore[reportMissingImports]
 
 from .execution._access import (
     DuckDBArrowInput,
+    DuckDBArrowResources,
     ExecutionLimits,
     MySQLAccess,
     MySQLDeploymentPremise,
@@ -18,6 +19,7 @@ from .execution._access import (
     PostgresDeploymentPremise,
     SQLiteFileInput,
 )
+from .execution._errors import Failure
 from .execution._handle import ResultBatch as ResultBatch, ResultHandle as ResultHandle
 from .execution._query import CompiledQuery
 from .interop import (
@@ -66,7 +68,7 @@ def run_path(
     seam: str, path: str, output_format: str, check: bool, write: bool
 ) -> tuple[int, bytes, bytes]: ...
 def run_project_emit_sql(
-    arguments: Sequence[str], columns: int
+    arguments: Sequence[str], columns: int, request: bytes | None = None
 ) -> tuple[int, bytes, str, bool]: ...
 def parse_source(source: str, path: str | None) -> list[_Diagnostic]: ...
 def serve_lsp(
@@ -81,22 +83,33 @@ def plot_line(batch: ResultBatch, x: int, y: int, ax: Axes) -> Line2D: ...
 def plot_scatter(batch: ResultBatch, x: int, y: int, ax: Axes) -> PathCollection: ...
 def _result_batch(batch: object, closed: bool) -> ResultBatch: ...
 def _execution_error_codes() -> dict[str, tuple[str, str]]: ...
-def _detail_words() -> dict[str, tuple[list[str], list[str], list[str], list[str]]]: ...
+def _detail_words() -> dict[
+    str, tuple[list[str], list[str], list[str], list[str], list[str]]
+]: ...
 def _execution_failure_text(
     code: str,
     category: str,
-    detail: str | None = None,
-    phase: str | None = None,
-    sqlstate: str | None = None,
-    cause: str | None = None,
+    detail: str | None,
+    phase: str | None,
+    sqlstate: str | None,
+    cause: str | None,
+    place: tuple[
+        tuple[str, str] | None,
+        str | None,
+        tuple[str, ...] | None,
+        int | None,
+        str | None,
+        str | None,
+        str | None,
+        str | None,
+    ],
+    explanation: str | None,
 ) -> str: ...
 def _panic_witness() -> Never: ...
 def code_identity() -> str | None: ...
 def supported_compatibility() -> tuple[int, int, int, int, str]: ...
 
-type _Request = tuple[
-    Literal["request"], str, str, str | None, str | None, str | None, str | None
-]
+type _Request = tuple[Literal["request"], Failure]
 type _Values = tuple[object, ...]
 type _Parameters = dict[str, object] | None
 type _Server = PostgresAccess | MySQLAccess
@@ -130,6 +143,7 @@ def compile_query(
     dialect: str,
     emission_contract: str,
     literal_policy: str,
+    rewrite_rules: str,
     constants: Mapping[str, str] | None,
 ) -> _Query | _Compile: ...
 def export_bundle(
@@ -150,7 +164,46 @@ def execute(
     isolation: str,
     values: _Values | None,
     parameters: _Parameters,
+    resources: DuckDBArrowResources | None,
 ) -> tuple[Literal["ok"], ResultHandle] | _Request: ...
+
+class CompiledChecks:
+    @property
+    def dialect(self) -> str: ...
+    @property
+    def rules(self) -> tuple[tuple[str, str, str], ...]: ...
+
+type _Rule = tuple[
+    str,
+    str,
+    str,
+    tuple[str, str],
+    tuple[str, str] | None,
+    tuple[str, ...],
+    int | None,
+    float,
+    tuple[str, ...],
+    tuple[tuple[object, ...], ...],
+    Failure | None,
+]
+
+def compile_checks(
+    project: str | PathLike[str],
+    module: str | None,
+    name: str | None,
+    dialect: str,
+    emission_contract: str,
+    constants: Mapping[str, str] | None,
+) -> tuple[Literal["ok"], CompiledChecks] | _Request | _Compile: ...
+def check(
+    rules: CompiledChecks,
+    route: str,
+    access: _Server | DuckDBArrowInput | tuple[DuckDBArrowInput, ...] | SQLiteFileInput,
+    premise: _Premise | None,
+    limits: ExecutionLimits,
+    samples: int,
+    resources: DuckDBArrowResources | None,
+) -> tuple[tuple[_Rule, ...], str, float]: ...
 def create_reference_sink(
     root: str | PathLike[str],
     namespace: str,

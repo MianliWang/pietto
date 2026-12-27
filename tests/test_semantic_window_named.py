@@ -15,6 +15,7 @@ PREFIX = (
     "    id: Int\n"
     "    account_id: Int\n"
     "    value: Int\n"
+    "    id_key = unique(id)\n"
     'source rows: Row = postgres.table("rows")\n'
 )
 
@@ -268,7 +269,7 @@ def test_named_windows_share_the_let_namespace_without_a_winner(
         for item in _checked(tmp_path, script)
     ] == [
         ("PIE-S2604", "error", "Duplicate query local name: ordered", line, 5)
-        for line in (9, 16, 23)
+        for line in (10, 17, 24)
     ]
 
 
@@ -287,7 +288,7 @@ def test_a_named_window_reads_only_the_value_lets_before_it(
     assert [
         (item.code, item.message, item.location.line, item.location.column)
         for item in _checked(tmp_path, forward)
-    ] == [("PIE-S2330", "Let binding cannot reference a later binding: key", 8, 38)]
+    ] == [("PIE-S2330", "Let binding cannot reference a later binding: key", 9, 38)]
     # Windows still read each other in either direction, and a SELECT output
     # names a column, not a let, so it may repeat a window's name.
     backward = (

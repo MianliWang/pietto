@@ -1,0 +1,69 @@
+models:
+  - name: "shop_spend"
+    config:
+      contract:
+        enforced: true
+      meta:
+        pietto:
+          module: "models/reports.pietto"
+          kind: "table"
+          name: "spend"
+          order_by: []
+    columns:
+      - name: "region"
+        quote: true
+        data_type: "text"
+      - name: "spent"
+        quote: true
+        data_type: "bigint"
+  - name: "shop_first_amounts"
+    config:
+      contract:
+        enforced: true
+      meta:
+        pietto:
+          module: "models/reports.pietto"
+          kind: "query"
+          name: "first_amounts"
+          order_by: []
+    columns:
+      - name: "order_id"
+        quote: true
+        data_type: "bigint"
+      - name: "amount"
+        quote: true
+        data_type: "bigint"
+  - name: "shop_rated"
+    config:
+      contract:
+        enforced: true
+      meta:
+        pietto:
+          module: "models/reports.pietto"
+          kind: "query"
+          name: "rated"
+          order_by: []
+    columns:
+      - name: "order_id"
+        quote: true
+        data_type: "bigint"
+      - name: "line_no"
+        quote: true
+        data_type: "bigint"
+      - name: "rate"
+        quote: true
+        data_type: "bigint"
+  - name: "shop_notes"
+    config:
+      contract:
+        enforced: true
+      meta:
+        pietto:
+          module: "models/reports.pietto"
+          kind: "query"
+          name: "notes"
+          order_by: []
+    columns:
+      - name: "region"
+        quote: true
+        data_type: "text"

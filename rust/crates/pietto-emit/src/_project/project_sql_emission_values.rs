@@ -26,6 +26,7 @@ use pietto_plan::_project::project_sql_emission_parameters::{self as parameters,
 use pietto_ast::ast_nodes::Ast;
 use pietto_plan::_project::project_sql_plan::ProjectSQLPort;
 use pietto_project_core::_project::project_values::ProjectValuesLiteral;
+use pietto_semantic::semantic::decimal_types::DecimalType;
 
 use crate::_project::project_sql_emission_ast::{
     OrCompiled, SQLSymbol, Unit, canonical_is, problem, terminal_ref,
@@ -200,6 +201,7 @@ pub fn node_count(unit: &ValuesBody) -> i64 {
 /// `values`: the column's fixed cells, `PyValue::None` for a NULL cell.
 pub fn column_realization(
     tag: &str,
+    decimal: Option<(i64, i64)>,
     nullable: bool,
     values: &[PyValue],
     family: &str,
@@ -213,6 +215,12 @@ pub fn column_realization(
         .any(|value| !parameters::value_valid(tag, value, family))
     {
         return None;
+    }
+    if let Some((precision, scale)) = decimal {
+        return rows::decimal_fits_target(family, precision, scale).then(|| {
+            let digits = DecimalType { precision, scale };
+            rows::decimal_realization(family, digits, &BoolOrStr::Bool(nullable))
+        });
     }
     let physical = parameters::PHYSICAL
         .iter()
@@ -269,13 +277,12 @@ pub fn column_realization(
             domain
         }
     };
-    rows::source_realization(&Arc::new(Realization::new(
-        tag,
-        storage,
-        BoolOrStr::Bool(nullable),
-        domain,
-        None,
-    )))
+    let value = Realization::new(tag, storage, BoolOrStr::Bool(nullable), domain, None);
+    // A Text of VALUES comes from no column, as a literal elsewhere.
+    if tag == "Text" {
+        return Some(Arc::new(value));
+    }
+    rows::source_realization(&Arc::new(value))
 }
 
 /// py: `_project/project_sql_emission_values.py:165`
@@ -372,9 +379,13 @@ pub fn build_values_unit(
             ));
         }
         let cells: Vec<PyValue> = body.rows.iter().map(|row| literal(&row[ordinal])).collect();
-        let Some(realization) =
-            column_realization(&declared.logical_type, declared.nullable, &cells, family)
-        else {
+        let Some(realization) = column_realization(
+            &declared.logical_type,
+            declared.decimal,
+            declared.nullable,
+            &cells,
+            family,
+        ) else {
             return Err(problem(
                 "PIE-B1002",
                 "values_cell_unrepresentable",
@@ -427,6 +438,9 @@ pub(crate) fn literal(value: &ProjectValuesLiteral) -> PyValue {
         ProjectValuesLiteral::Bool(v) => PyValue::Bool(*v),
         ProjectValuesLiteral::Int(v) => PyValue::Int(v.clone()),
         ProjectValuesLiteral::Float(v) => PyValue::Float(*v),
+        ProjectValuesLiteral::Decimal(v) => {
+            PyValue::Decimal(parameters::DecimalValue::Finite(v.clone()))
+        }
         ProjectValuesLiteral::Str(v) => PyValue::Str(pyvalue::PyStr::from(v.as_str())),
         ProjectValuesLiteral::None => PyValue::None,
     }
@@ -515,7 +529,7 @@ pub fn _function_unit(
             None,
         ));
     }
-    let realization = column_realization("Int", false, &[], family).expect("Int realization");
+    let realization = column_realization("Int", None, false, &[], family).expect("Int realization");
     Ok(Arc::new(ValuesBody {
         definition: definition.clone(),
         body: body.clone().into(),
@@ -801,6 +815,7 @@ pub fn build_compiled_unit(
             ScalarValue::Bool(v) => ProjectValuesLiteral::Bool(*v),
             ScalarValue::Int(v) => ProjectValuesLiteral::Int((*v).into()),
             ScalarValue::Float(v) => ProjectValuesLiteral::Float(*v),
+            ScalarValue::Decimal(v) => ProjectValuesLiteral::Decimal(v.clone()),
             ScalarValue::Str(v) => ProjectValuesLiteral::Str(v.clone()),
         }),
         _ => Err(SchemaError::Python("AttributeError")),

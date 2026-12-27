@@ -91,6 +91,10 @@ def test_an_aggregate_query_without_group_by_reads_its_whole_input_as_a_group() 
 _ALL = (
     "only `sum(... for o in group if ...)`, `any(...)` and `all(...)` take a generator"
 )
+_ARGUMENT = (
+    "write the test in the argument: `{0}(x if test else None)`, which leaves the "
+    "other rows out"
+)
 _BEFORE_GROUPS = (
     "a group's rows exist only after `group by`; test a row's own fields directly"
 )
@@ -142,7 +146,21 @@ _COUNT = "count matching rows with `sum(1 for o in group if ...)`"
             "max(o.amount for o in group if o.paid)",
             "max",
             "PIE-S2334",
-            "max takes no generator; a conditional max is not available",
+            "max takes no generator",
+            _ARGUMENT.format("max"),
+        ),
+        (
+            "count_distinct(o.amount for o in group if o.paid)",
+            "count_distinct",
+            "PIE-S2334",
+            "count_distinct takes no generator",
+            _ARGUMENT.format("count_distinct"),
+        ),
+        (
+            "median(o.amount for o in group if o.paid)",
+            "median",
+            "PIE-S2334",
+            "median takes no generator",
             _ALL,
         ),
         (
@@ -241,12 +259,11 @@ _COUNT = "count matching rows with `sum(1 for o in group if ...)`"
             None,
         ),
         (
-            "sum(1 for o in group if o.paid) + 1",
-            "sum",
-            "PIE-S2310",
-            "Aggregate composition requires scalar calls or arithmetic over direct aggregates, group keys and literals; invalid composition around sum()",
-            "select the sum() under a name in one query, then compute with that "
-            "name in another that reads it with `from`",
+            "sum(1 for o in group if paid) + 1",
+            "paid)",
+            "PIE-S2334",
+            "Generator reads paid outside its member",
+            "write `o.paid`",
         ),
     ],
 )
@@ -336,11 +353,11 @@ def test_each_refused_generator_reports_its_first_broken_rule(
             "query q:\n    from orders\n"
             "    inner join customers on orders.customer_id == customers.id\n"
             "    group by orders.customer_id\n"
-            "    select customer_id, n = sum(1 for o in group if o.paid)\n",
+            "    select customer_id, n = any(o.paid for o in group)\n",
             5,
             29,
             "PIE-S2334",
-            "sum(... for o in group ...) over JOIN rows is not available yet",
+            "any(... for o in group ...) over JOIN rows is not available yet",
             "join in one query, then group it in another that reads it with `from`",
         ),
         (
@@ -381,8 +398,8 @@ def test_generators_outside_a_group_select_item_are_refused(
             "sum(o.price for o in group if o.paid)",
             "Aggregate function sum of a generator adds an Int field of o; a "
             "Float or Decimal sum is not available yet",
-            "select `price = price if <test> else None` in one query, then "
-            "`sum(price)` in another that reads it with `from`",
+            "write the test in the argument: `sum(price if test else None)`, which "
+            "leaves the other rows out",
         ),
     ],
 )
@@ -409,8 +426,9 @@ def test_member_reads_and_the_test_are_typed_as_input_row_reads() -> None:
             "error",
             LINE + 4,
             53,
-            "Expected Bool expression in generator test",
-            None,
+            "Expected Bool expression in generator test; a condition is a test: write "
+            "`amount != 0`",
+            "a condition is a test: write `amount != 0`",
         ),
     ]
 
@@ -572,43 +590,42 @@ _RENAME = "rename the relation group to read this group's rows"
             None,
         ),
         (
-            "not all(o.paid for o in group)",
-            "not",
-            "PIE-S2310",
-            "Aggregate composition requires scalar calls or arithmetic over direct aggregates, group keys and literals; invalid composition around all()",
-            "select the all() under a name in one query, then compute with that "
-            "name in another that reads it with `from`",
+            "max(sum(o.qty for o in group if o.paid))",
+            "sum",
+            "PIE-S2311",
+            "Nested aggregate sum() is not supported",
+            None,
         ),
         (
-            "any(o.paid for o in group) and True",
-            "any",
+            "count() if any(c.id > 0 for c in customers) else 0",
+            "count",
             "PIE-S2310",
-            "Aggregate composition requires scalar calls or arithmetic over direct aggregates, group keys and literals; invalid composition around any()",
-            "select the any() under a name in one query, then compute with that "
+            "An output that computes over count() cannot hold `any(...)` over a relation",
+            "select the count() under a name in one query, then compute with that "
             "name in another that reads it with `from`",
         ),
         (
             "max(paid)",
             "max",
             "PIE-S2314",
-            "Aggregate function max expects Int, Float, Decimal, Date, or "
-            "Timestamp field argument, got Bool",
+            "Aggregate function max expects Int, Float, Decimal, Date, Timestamp, "
+            "Duration, or Instant field argument, got Bool",
             "for a test of the group write `any(o.paid for o in group)`",
         ),
         (
             "min(paid)",
             "min",
             "PIE-S2314",
-            "Aggregate function min expects Int, Float, Decimal, Date, or "
-            "Timestamp field argument, got Bool",
+            "Aggregate function min expects Int, Float, Decimal, Date, Timestamp, "
+            "Duration, or Instant field argument, got Bool",
             "for a test of the group write `all(o.paid for o in group)`",
         ),
         (
             "min(orders.paid)",
             "min",
             "PIE-S2314",
-            "Aggregate function min expects Int, Float, Decimal, Date, or "
-            "Timestamp field argument, got Bool",
+            "Aggregate function min expects Int, Float, Decimal, Date, Timestamp, "
+            "Duration, or Instant field argument, got Bool",
             "for a test of the group write `all(o.paid for o in group)`",
         ),
     ],
@@ -628,7 +645,7 @@ def test_each_refused_group_test_reports_its_first_broken_rule(
         ("any(r.price for r in group)", "such as `r.price > 0`"),
         ("all(o.price for o in group)", "such as `o.price > 0`"),
         ("any(o.status for o in group)", "such as a comparison"),
-        ("all(o.amount for o in group)", "such as a comparison"),
+        ("all(o.amount for o in group)", "such as `o.amount > 0`"),
         ("all(o.price + 1 for o in group)", "such as a comparison"),
     ],
 )
@@ -652,12 +669,6 @@ def test_a_group_test_body_that_is_no_bool_suggests_a_test(
     ]
 
 
-_STAGED = (
-    "select the GROUP BY keys and aggregates by name here, then compute or add the "
-    "column in another query that reads this one with `from` and has no `group by`"
-)
-
-
 @pytest.mark.parametrize(
     ("call", "hint"),
     [
@@ -676,15 +687,7 @@ def test_a_group_test_habit_names_the_generator(call: str, hint: str) -> None:
     name = call.partition("(")[0]
 
     assert _rows(_analyze(_grouped(call))) == [
-        ("PIE-S2103", "error", LINE, 29, f"Unknown function: {name}; {hint}", hint),
-        (
-            "PIE-S2319",
-            "error",
-            LINE,
-            29,
-            f"Grouped scalar projection expressions are not supported yet; {_STAGED}",
-            _STAGED,
-        ),
+        ("PIE-S2103", "error", LINE, 29, f"Unknown function: {name}; {hint}", hint)
     ]
 
 
@@ -977,7 +980,7 @@ def test_conditional_habits_without_a_generator_name_it() -> None:
     result = _analyze(
         "query q:\n    from orders\n    group by customer_id\n    select:\n"
         "        customer_id\n"
-        "        a = sum(amount if paid else 0)\n"
+        "        a = sum(amount / 2 if paid else 0)\n"
         "        b = count(1 if paid else None)\n"
         "        c = sum(paid)\n"
         "        d = SumIf(amount)\n"
@@ -987,7 +990,6 @@ def test_conditional_habits_without_a_generator_name_it() -> None:
     hints = [
         # `else 0` stages as written: a sum of zeros is 0, not None.
         staging("sum"),
-        "write `sum(1 for o in group if ...)`",
         "count with `sum(1 for o in group if o.paid)`",
         "write `sum(1 for o in group if ...)` or `sum(o.v for o in group if ...)`",
     ]
@@ -1003,29 +1005,23 @@ def test_conditional_habits_without_a_generator_name_it() -> None:
             hints[0],
         ),
         (
-            "PIE-S2315",
-            1,
-            13,
-            "Aggregate function count requires a direct field argument; "
-            f"expression arguments are not supported yet; {hints[1]}",
-            hints[1],
+            "PIE-S2106",
+            0,
+            17,
+            "`/` of two Int values truncates in SQL (`7 / 2` is 3, not 3.5); write "
+            "`Float(x) / y`, or `Decimal(x) / y` except on SQLite, for a fractional "
+            "result",
+            None,
         ),
         (
             "PIE-S2314",
             2,
             13,
-            "Aggregate function sum expects Int, Float, or Decimal field argument, "
-            f"got Bool; {hints[2]}",
-            hints[2],
+            "Aggregate function sum expects Int, Float, Decimal, or Duration field argument, "
+            f"got Bool; {hints[1]}",
+            hints[1],
         ),
-        ("PIE-S2103", 3, 13, f"Unknown function: SumIf; {hints[3]}", hints[3]),
-        (
-            "PIE-S2319",
-            3,
-            13,
-            f"Grouped scalar projection expressions are not supported yet; {_STAGED}",
-            _STAGED,
-        ),
+        ("PIE-S2103", 3, 13, f"Unknown function: SumIf; {hints[2]}", hints[2]),
     ]
 
 
@@ -1060,3 +1056,71 @@ def test_count_of_a_bool_field_warns_that_false_counts_too() -> None:
         )
         for line, written in ((0, "paid"), (1, "orders.paid"))
     ]
+
+
+def test_a_conditional_opens_no_other_aggregate() -> None:
+    # `string_agg` keeps its own rule of an argument.
+    text = _analyze(
+        "query q:\n    from orders\n    group by customer_id\n    select:\n"
+        "        customer_id\n"
+        '        s = string_agg("paid" if paid else "due", ",", order by id)\n'
+    )
+    assert "PIE-S2315" not in [item.code for item in text.diagnostics]
+
+
+@pytest.mark.parametrize(
+    ("aggregate", "values"),
+    (
+        ("min", "fields, arithmetic of them, constants or None"),
+        ("count_distinct", "fields, constants or None"),
+    ),
+)
+def test_a_refused_conditional_says_which_values_the_aggregate_takes(
+    aggregate: str, values: str
+) -> None:
+    result = _analyze(_grouped(f"{aggregate}(amount / 2 if paid else None)"))
+    # Beside it stands the warning that `/` of two `Int` values drops the fraction.
+    (refused,) = (item for item in result.diagnostics if item.severity == "error")
+    assert refused.code == "PIE-S2315"
+    assert refused.message.startswith(
+        f"Aggregate function {aggregate} takes a conditional that reads a field and whose "
+        f"values are {values}; "
+    )
+    taken = _analyze(_grouped(f"{aggregate}(amount * 2 if paid else None)"))
+    assert (taken.diagnostics == ()) == ("arithmetic" in values)
+
+
+@pytest.mark.parametrize(
+    "argument",
+    ("amount / 2 if paid else 0", "amount / 2", "amount > 1", "coalesce(amount, 0)"),
+)
+def test_a_refused_count_says_what_it_takes(argument: str) -> None:
+    refused = _analyze(_grouped(f"count({argument})"))
+    [found] = (item for item in refused.diagnostics if item.severity == "error")
+    assert (found.code, found.message) == ("PIE-S2315", aggregate_argument("count"))
+    for taken in (
+        "amount * 2 - 1",
+        "amount % 2",
+        "paid and paid",
+        "len(trim(lower(status)))",
+        "1 if paid else None",
+        "len(status) + 1 if paid else amount",
+    ):
+        assert _analyze(_grouped(f"count({taken})")).diagnostics == (), taken
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "not all(o.paid for o in group)",
+        "any(o.paid for o in group) and True",
+        "1 if any(o.paid for o in group) else count()",
+        "sum(1 for o in group if o.paid) + 1",
+        # The larger or smaller of two values is no aggregate.
+        "max(sum(1 for o in group if o.paid), 0)",
+        "min(coalesce(sum(1 for o in group if o.paid), 0), count())",
+        "max(1 if any(o.paid for o in group) else 0, count())",
+    ],
+)
+def test_a_group_test_stands_inside_a_larger_value(value: str) -> None:
+    assert _rows(_analyze(_grouped(value))) == []

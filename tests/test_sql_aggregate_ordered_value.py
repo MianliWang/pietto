@@ -49,11 +49,11 @@ def _emit_file(tmp_path, capsys, target: str, body: str) -> dict:
             "PIE-B1000",
         ),
         (
-            "query q:\n    from sales\n    select:\n        rest = 1.0 % 0.1\n",
+            "query q:\n    from sales\n    select:\n        rest = Float(1.0) % 0.1\n",
             "PIE-B1000",
         ),
         (
-            "query q:\n    from sales\n    select:\n        rest = -0.0 % 0.1\n",
+            "query q:\n    from sales\n    select:\n        rest = -Float(0.0) % 0.1\n",
             "PIE-B1000",
         ),
         (
@@ -168,7 +168,7 @@ def test_postgres_orders_by_an_enum_key_as_a_relation_does(tmp_path, capsys) -> 
     (
         ("id", "x = first(d, order by k)", None),
         ("id", 'x = string_agg(s, ",", order by k desc)', None),
-        ("id + 1", 'x = string_agg(s, ",", order by k)', "PIE-S2333"),
+        ("id + 1", 'x = string_agg(s, ",", order by k, id)', None),
         ("id + 1", "x = first(d, order by k)", "PIE-S2104"),
     ),
     ids=("first", "string_agg", "string_agg by a value", "first by a value"),

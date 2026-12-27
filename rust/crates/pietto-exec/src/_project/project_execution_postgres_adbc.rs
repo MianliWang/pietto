@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 use pietto_drivers::Value as Native;
 use pietto_drivers::postgres_adbc::CancelHandle;
 use pietto_drivers::postgres_adbc::{Connection, Database};
+use pietto_emit::_project::project_premise_proof::{RelationFacts, RelationPremises};
 use pietto_plan::_project::project_sql_emission_parameters::PyValue;
 use pietto_plan::_project::project_sql_plan::Raised;
 use pietto_project_base::_project::project_verification_scope::boundary;
@@ -38,18 +39,21 @@ use pyvalue::PyStr;
 
 pub use crate::_project::project_execution_postgres::{CancelSignal, Fact};
 
+use crate::_project::project_check_execution::{CheckOwner, ROLLBACK_TO_SAVEPOINT, SAVEPOINT};
 use crate::_project::project_execution::{
     CompiledExecution, CompiledOwner, ExecutionError, ExecutionFailure, ExecutionFailureBase,
-    ExecutionOutcome, ExecutionRequest, execution_arguments, request_state, results_raised,
-    verify_compiled_owner, verify_execution_request,
+    ExecutionOutcome, ExecutionRequest, RowSecurity, execution_arguments, request_state,
+    results_raised, verify_compiled_owner, verify_execution_request, verify_mode,
 };
 use crate::_project::project_execution_binding_verification::{State, use_tag};
+use crate::_project::project_execution_interrupt::watch;
 use crate::_project::project_execution_postgres::{OwnerError, result_value, uuid4_hex};
 use crate::_project::project_execution_postgres_adbc_context::{
     ADBCGuardContext, GuardSources, admit_sources, guard_context, native_context,
 };
 use crate::_project::project_execution_postgres_adbc_native::{
     CONTEXT_SQL, JIT_OFF_SQL, NativeReply, NativeStatement, connect, failure, read_control,
+    read_stored,
 };
 use crate::_project::project_execution_reader::{
     AdbcColumnMeta, ExecutionPayloads, NativeMeta, decode_native_rows,
@@ -61,11 +65,11 @@ use crate::_project::project_guard_context::GuardOwner;
 use crate::_project::project_guard_runtime::{
     GuardRequest, GuardRun, GuardedExecutionRequest, verify_guarded_execution,
 };
-use crate::_project::project_key_verification::{
-    RelationKey, keys_to_verify, postgres_key_scan, verify_keys,
-};
 use crate::_project::project_postgres_source_assurance::{
-    SourceQualification, qualify_sources, verify_temporal_uuid_catalog,
+    SourceQualification, hold_qualified, lock_sources, qualify_sources, reads_once, scans_once,
+};
+use crate::_project::project_premise_verification::{
+    FailedPremise, PremiseOwner, postgres_facts, verify_premises,
 };
 use crate::_project::project_refinement_enumeration::{
     Enumeration, PageRequest, RefinedExecutionRequest, RefinementState, atom, attempt_clock,
@@ -196,6 +200,15 @@ impl AdbcControl {
             late: false,
         }
     }
+
+    /// The cancel once more, while the attempt still waits for a statement.
+    fn cancel_again(&self) {
+        let s = self.lock();
+        if let Some((_, handle)) = s.active.as_ref().filter(|_| !s.closed && !s.finalizing) {
+            // The first cancel recorded its failure.
+            let _ = handle.cancel();
+        }
+    }
 }
 
 /// The deadline timer (`threading.Timer(seconds, self._deadline)`).
@@ -238,7 +251,7 @@ pub struct PostgresADBCExecution {
     _delivery: &'static str,
     _cleanup: &'static str,
     _primary: Option<ExecutionFailure>,
-    duplicate_key: Option<RelationKey>,
+    failed_premise: Option<FailedPremise>,
     control: Arc<AdbcControl>,
     _timer: Option<Timer>,
     pub context: Option<Vec<Native>>,
@@ -316,6 +329,7 @@ impl PostgresADBCExecution {
                 refinement: refinement.clone(),
                 live_r2: guarded.live_r2.clone(),
                 clock: None,
+                proven: Default::default(),
             }));
         }
         if !matches!(base.access, Access::PostgresAccess(_))
@@ -354,7 +368,7 @@ impl PostgresADBCExecution {
             _delivery: "NOT_STARTED",
             _cleanup: "NOT_STARTED",
             _primary: None,
-            duplicate_key: None,
+            failed_premise: None,
             control: Arc::new(AdbcControl::new()),
             _timer: None,
             context: None,
@@ -564,7 +578,7 @@ impl PostgresADBCExecution {
             for v in row {
                 // No per-value ceiling: a value longer than the whole budget is this budget's
                 // `EXECUTION_RESOURCE_LIMIT` (PIE-R3004) below, not R2's `REFINEMENT_RESOURCE_LIMIT`.
-                amount += value_size(&result_value(v.clone()), i64::MAX)? + 8;
+                amount += value_size(&result_value(v.clone()))? + 8;
             }
         }
         let internal = self._internal_bytes.get() + amount.max(buffers);
@@ -699,7 +713,6 @@ impl PostgresADBCExecution {
             match opened {
                 Ok(()) => Ok(()),
                 Err(error) => {
-                    self._claim_terminal("FAILED");
                     self._failed(&error, "admission");
                     Err(error)
                 }
@@ -713,15 +726,20 @@ impl PostgresADBCExecution {
         let (stop, wait) = mpsc::channel::<()>();
         let (end, ended) = mpsc::channel::<()>();
         let control = self.control.clone();
-        let interval = Duration::try_from_secs_f64(self.request.limits.seconds.max(0.0))
-            .unwrap_or(Duration::MAX);
+        let seconds = self.request.limits.seconds;
         let handle = std::thread::Builder::new()
             .name(name.clone())
             .spawn(move || {
                 let _end = end;
-                if let Err(mpsc::RecvTimeoutError::Timeout) = wait.recv_timeout(interval) {
-                    control.cancel(true);
-                }
+                watch(
+                    &wait,
+                    seconds,
+                    || control.is_set(),
+                    || {
+                        control.cancel(true);
+                    },
+                    |_| control.cancel_again(),
+                );
             })
             .map_err(|_| Raised::new("RuntimeError", "can't start new thread"))?;
         self._timer = Some(Timer {
@@ -738,15 +756,10 @@ impl PostgresADBCExecution {
             "SERIALIZABLE"
         };
         self.set_transaction("UNKNOWN");
-        read_control(
-            self,
-            &format!("BEGIN ISOLATION LEVEL {strength} READ ONLY"),
-            &[],
-            &[],
-            0,
-            false,
-        )?;
+        let begin = format!("BEGIN ISOLATION LEVEL {strength} READ ONLY");
+        read_control(self, &begin, &[], &[], 0, false)?;
         self.set_transaction("OPEN");
+        let locked = lock_sources(self, &begin)?;
         let (context, native) = native_context(self)?;
         self._context_native = Some(native);
         self._initial_context = Some(context.clone());
@@ -762,7 +775,9 @@ impl PostgresADBCExecution {
         ]);
         self.context = Some(context);
         let qualification = qualify_sources(self)?;
-        verify_temporal_uuid_catalog(&qualification, self)?;
+        if !locked || qualification.reads_past_locks() {
+            hold_qualified(self, &qualification)?;
+        }
         if !self.requirements.is_empty() {
             let requirements = self.requirements.clone();
             self.source_admissions = Some(admit_sources(self, &requirements)?);
@@ -795,34 +810,21 @@ impl PostgresADBCExecution {
             self.enumeration = Some(Arc::new(enumeration));
         }
         self._verify()?;
-        self._verify_keys()?;
+        self._verify_premises()?;
         self._delivery = "OPEN";
         Ok(())
     }
 
-    /// The first declared key whose scan returned a row, with physical names only.
+    /// The premise that ended the attempt as it opened, with physical names only.
     #[must_use]
-    pub fn duplicate_key(&self) -> Option<&RelationKey> {
-        self.duplicate_key.as_ref()
+    pub fn failed_premise(&self) -> Option<&FailedPremise> {
+        self.failed_premise.as_ref()
     }
 
-    /// Phase87: `postgres_rows`' key scans (`PostgresExecution::_verify_keys`) on this route's
-    /// connection, each a control read of at most one row that `max_bytes` counts.
-    fn _verify_keys(&mut self) -> Result<(), OwnerError> {
-        if !verify_keys(&self.request) {
-            return Ok(());
-        }
-        for key in keys_to_verify(&self.request)? {
-            let sql = postgres_key_scan(&key)?;
-            self._checkpoint()?;
-            self._check_connection(false)?;
-            let (_, rows, _) = read_control(self, &sql, &[], &[], 1, false)?;
-            if !rows.is_empty() {
-                self.duplicate_key = Some(key);
-                return Err(exec("POSTGRES_SOURCE_UNIQUE"));
-            }
-        }
-        Ok(())
+    /// The statement's premises as the deployment premise's `verify` says ([`verify_premises`]).
+    fn _verify_premises(&mut self) -> Result<(), OwnerError> {
+        let request = self.request.clone();
+        verify_premises(self, &request, verify_mode(&request))
     }
 
     /// py: line 363
@@ -1116,7 +1118,6 @@ impl PostgresADBCExecution {
                     if let Some(mut batch) = batch {
                         batch.close();
                     }
-                    self._claim_terminal("FAILED");
                     self._failed(&error, "query");
                     Err(error)
                 }
@@ -1128,7 +1129,12 @@ impl PostgresADBCExecution {
         &mut self,
         batch: &mut Option<ManagedBatch>,
     ) -> Result<Option<ManagedBatch>, OwnerError> {
-        self._verify()?;
+        // The call that returned the batch before ended with this check, and sent nothing since.
+        if self._statement.is_none() {
+            self._verify()?;
+        } else {
+            self._checkpoint()?;
+        }
         if self.enumeration.is_some() {
             return self._next_page();
         }
@@ -1244,11 +1250,11 @@ impl PostgresADBCExecution {
     pub fn _next_page(&mut self) -> Result<Option<ManagedBatch>, OwnerError> {
         let mut batch = None;
         let result = self._page(&mut batch);
-        if result.is_err() {
+        if let Err(error) = &result {
             if let Some(mut batch) = batch {
                 batch.close();
             }
-            self._claim_terminal("FAILED");
+            self._claim_failed(error);
         }
         result
     }
@@ -1322,9 +1328,17 @@ impl PostgresADBCExecution {
         self.complete()
     }
 
+    /// The terminal of a failed step. The server's statement limit is the time left at most, so its
+    /// 57014 can come before the timer's cancel: the deadline ended that statement.
+    fn _claim_failed(&self, error: &OwnerError) {
+        if error.sqlstate() != Some("57014") || self._remaining().is_ok() {
+            self._claim_terminal("FAILED");
+        }
+    }
+
     /// py: line 611
     pub fn _failed(&mut self, error: &OwnerError, phase: &str) {
-        self._claim_terminal("FAILED");
+        self._claim_failed(error);
         let text = match error {
             OwnerError::Raised(raised) => raised.message.clone(),
             OwnerError::Driver(error) => error.message.clone(),
@@ -1548,6 +1562,7 @@ impl PostgresADBCExecution {
             cancel_requested: self.control.is_set(),
             cancel_sent: control.cancel_sent,
             cancel_observed: control.cancel_observed,
+            notes: Vec::new(),
         }
     }
 
@@ -1662,6 +1677,9 @@ impl CompiledOwner for PostgresADBCExecution {
     fn qualified(&self) -> bool {
         self._qualification.is_some()
     }
+    fn row_security(&self) -> Vec<RowSecurity> {
+        (self._qualification.as_ref()).map_or_else(Vec::new, |q| q.row_security.clone())
+    }
     fn context_open(&self) -> bool {
         self.context.is_some()
     }
@@ -1690,3 +1708,70 @@ impl CompiledOwner for PostgresADBCExecution {
 
 #[cfg(test)]
 mod forge_l5fp_exec1;
+
+impl PremiseOwner for PostgresADBCExecution {
+    type Error = OwnerError;
+    const FAMILY: &'static str = "postgres";
+    fn facts(&mut self, premises: &RelationPremises) -> Result<RelationFacts, OwnerError> {
+        postgres_facts(self, premises)
+    }
+    fn scan(
+        &mut self,
+        write: &dyn Fn(f64) -> Result<String, Raised>,
+    ) -> Result<Vec<Vec<Native>>, OwnerError> {
+        let sql = write(self._remaining()?)?;
+        self._checkpoint()?;
+        self._check_connection(false)?;
+        let (_, rows, _) = read_control(self, &sql, &[], &[], 1, false)?;
+        Ok(rows)
+    }
+    fn scans_once(&mut self, premises: &RelationPremises) -> Result<(), OwnerError> {
+        scans_once(self, &(premises.namespace.clone(), premises.name.clone()))
+    }
+    fn fail(&mut self, premise: FailedPremise) {
+        self.failed_premise = Some(premise);
+    }
+    fn lacks_zone(&self, error: &OwnerError) -> bool {
+        // invalid_parameter_value
+        error.sqlstate() == Some("22023")
+    }
+}
+
+impl CheckOwner for PostgresADBCExecution {
+    fn begin_checks(&mut self) -> Result<(), OwnerError> {
+        read_control(self, SAVEPOINT, &[], &[], 1, false)?;
+        Ok(())
+    }
+    fn check_rows(&mut self, sql: &str, most: usize) -> Result<Vec<Vec<Native>>, OwnerError> {
+        reads_once(self, sql.as_bytes())?;
+        self._checkpoint()?;
+        self._check_connection(false)?;
+        let rows = read_stored(self, sql, i64::try_from(most).unwrap_or(i64::MAX - 1))?;
+        self._copy_checkpoint = true;
+        self._refresh()?;
+        Ok(rows)
+    }
+    fn resume(&mut self) -> Result<(), OwnerError> {
+        self._checkpoint()?;
+        // The failed statement marked the protocol; an answer to this one clears it.
+        read_control(self, ROLLBACK_TO_SAVEPOINT, &[], &[], 1, false)?;
+        self._check_connection(false)?;
+        self._unsafe_protocol.set(false);
+        Ok(())
+    }
+    fn end_checks(&mut self, ran: Result<(), OwnerError>) -> Result<(), OwnerError> {
+        boundary(|| {
+            let ended = ran.and_then(|()| {
+                self._checkpoint()?;
+                self.complete()
+            });
+            match ended {
+                Ok(_) => Ok(()),
+                Err(error) => {
+                    self._failed(&error, "query");
+                    Err(error)
+                }
+            }
+        })
+    }
+}

@@ -1,7 +1,8 @@
 //! Compare two sets of explicit observations. Never obtain a credential,
 //! expand a view or infer a missing grant from an observed column.
 mod columns;
-use super::{R, digest, effects, evidence, frontend, read_json};
+use super::{R, digest, effects, evidence, read_json};
+use pietto_import::parse::parsed;
 use serde_json::{Map, Value, json};
 use sqlparser::ast::Statement;
 use std::{collections::BTreeSet, path::Path};
@@ -61,7 +62,7 @@ fn side() -> Value {
 }
 
 fn template(sql: &str, dialect: &str) -> R<Value> {
-    frontend::parsed(sql, dialect, |statements| {
+    parsed(sql, dialect, |statements| {
         let [stmt @ Statement::Query(q)] = statements else {
             return Err("plan_query");
         };

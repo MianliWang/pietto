@@ -1,0 +1,44 @@
+from "binding.pietto" import source users, source events
+
+query a08_views:
+    from events
+    where kind == "view"
+    group by user_id
+    select user_id, first_view = min(event_time)
+
+query a08_carts:
+    from events
+    let v = a08_views
+    inner join v on v.user_id == events.user_id
+    where:
+        events.kind == "cart"
+        events.event_time > v.first_view
+    group by events.user_id
+    select user_id = events.user_id, first_cart = min(events.event_time)
+
+query a08_buyers:
+    from events
+    let c = a08_carts
+    inner join c on c.user_id == events.user_id
+    where:
+        events.kind == "buy"
+        events.event_time > c.first_cart
+    group by events.user_id
+    select user_id = events.user_id, n = count()
+
+query a08:
+    from users
+    let v = a08_views
+    left join v on v.user_id == users.user_id
+    let c = a08_carts
+    left join c on c.user_id == users.user_id
+    let b = a08_buyers
+    left join b on b.user_id == users.user_id
+    group by users.country
+    select:
+        country = users.country
+        users = count()
+        viewers = count(v.user_id)
+        carters = count(c.user_id)
+        buyers = count(b.user_id)
+    order by country

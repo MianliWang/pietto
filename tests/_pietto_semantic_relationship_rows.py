@@ -109,13 +109,13 @@ ROWS: dict[str, tuple[str, Located]] = {
         "    select order_id = orders.id\n",
         [],
     ),
-    # Arithmetic keeps an unknown nullability, which fits no field without
-    # `| None`, as for a def parameter (PIE-S2395).
+    # A remainder may be None, which fits no field without `| None`, as for a def
+    # parameter (PIE-S2395). A sum of values that are never None fits.
     "computed": _reader(
         "query c:\n    from customers\n"
-        "    select id, region_id = customers.region_id + 1\n",
+        "    select id, region_id = customers.region_id % customers.id\n",
         27,
-        "column region_id is Int of unknown nullability, field region_id is Int",
+        "column region_id is Int | None, field region_id is Int",
     ),
     "missing": _reader(
         "query c:\n    from customers\n    select id\n", 27, "no column region_id"
@@ -186,7 +186,9 @@ ROWS: dict[str, tuple[str, Located]] = {
                 "route: group a first query by a unique key of each input the "
                 "aggregate reads and by every other field that query selects, "
                 "select an aggregate such as `count()` in it too, then "
-                "aggregate in a second query that reads `from` it",
+                "aggregate in a second query that reads `from` it; to add a value once for "
+                "each joined row instead, select `lines = count()` in that first query and "
+                "sum the value times `lines`",
                 36,
                 59,
             )

@@ -11,8 +11,9 @@
 //! `tests/fixtures/nonutf8_cells.jsonl` from `stage2/prep/carryfix/cells.py --dump` (lane
 //! carryfix) holds w85's cells: each run builds its own fresh tree (files, directories and
 //! symlinks), and the tree after the run is compared too, so a write to the wrong file shows.
-//! The fixtures' MySQL texts carry the statement's optimizer hint, added by hand, and their refused
-//! parameter is a `Decimal(40, 31)`, by hand too: MySQL admits the `Date` of the dump now.
+//! The fixtures' MySQL texts carry the statement's optimizer hint and the collation of a Text
+//! comparison, added by hand, and their refused parameter is a `Decimal(40, 31)`, by hand too:
+//! MySQL admits the `Date` of the dump now.
 
 #![cfg(unix)]
 
@@ -94,8 +95,8 @@ fn non_utf8_paths_match_the_oracle() {
     let home = work.join("home");
     let mut failures = Vec::new();
     let mut runs = 0;
-    for line in lines {
-        let entry = loads(&PyStr::from(line), &mut Hooks::default()).expect("json");
+    for line in lines.map(crate::with_the_hint_of_today) {
+        let entry = loads(&PyStr::from(line.as_str()), &mut Hooks::default()).expect("json");
         let Value::Array(argv) = field(&entry, "argv") else {
             panic!("an argv")
         };
@@ -228,7 +229,7 @@ fn non_utf8_cells_match_the_oracle() {
     let trees = field(&head, "trees");
     let mut failures = Vec::new();
     let mut runs = 0;
-    for line in lines {
+    for line in lines.map(crate::with_the_hint_of_today) {
         let entry = loads(&PyStr::from(line), &mut Hooks::default()).expect("json");
         let Value::Str(case) = field(&entry, "case") else {
             panic!("a case id")

@@ -178,8 +178,11 @@ fn call(f: &str, a: &[Value]) -> Option<String> {
         "scalar_token" => json_text(&Value::Str(PyStr::from(
             p::scalar_token(&s(&a[0]), &dec(&a[1]), &s(&a[2])).as_str(),
         ))),
-        "literal_representation" => p::literal_representation(&s(&a[0]), &dec(&a[1]), &s(&a[2]))
-            .map_or_else(raised, |v| json_text(&v)),
+        "literal_representation" => {
+            let value = dec(&a[1]);
+            p::literal_representation(&s(&a[0]), &value, &s(&a[2]), p::literal_digits(&value))
+                .map_or_else(raised, |v| json_text(&v))
+        }
         "parameter_valid" => py_bool(p::parameter_valid(
             &s(&a[0]),
             &dec(&a[1]),
@@ -220,6 +223,7 @@ fn call(f: &str, a: &[Value]) -> Option<String> {
 
 #[test]
 fn emission_parameters_match_the_oracle() {
+    let _floats = pietto_syntax::forge_float_literals::read();
     let text = include_str!("fixtures/emission_parameters.jsonl");
     let (mut equal, mut skipped, mut failures) = (0, 0, Vec::new());
     for line in text.lines() {
@@ -377,6 +381,7 @@ mod chains {
             original: leaf.clone(),
             physical_type: "carrier".to_owned(),
             operand,
+            label: None,
         };
         let mut node = SQLAnchorOrSQLUnary::SQLAnchor(Arc::new(anchor));
         for sign in arr(field(c, "signs")) {
@@ -419,6 +424,7 @@ mod chains {
 
     #[test]
     fn constant_chains_match_the_oracle() {
+        let _floats = pietto_syntax::forge_float_literals::read();
         let owned;
         let text_all = match std::env::var("PIETTO_PLAN_CHAINS") {
             Ok(path) => {
@@ -498,7 +504,12 @@ mod chains {
                     Value::Str(t) => t.as_str().expect("UTF-8").to_owned(),
                     other => json_text(other),
                 };
-                if have != want {
+                // The oracle had no exact literal: a leaf of that type has a tag here, and a value
+                // that is none fails with another error.
+                let exact = line.contains(r#"["Decimal", "builtin", "non_null", "known"]"#)
+                    && (key == "tag_of" && want == "None" && have == r#""Decimal""#
+                        || want.starts_with("raise:") && have.starts_with("raise:"));
+                if have != want && !exact {
                     failures.push(format!("{key}: {line}\n    got {have}"));
                 }
             };

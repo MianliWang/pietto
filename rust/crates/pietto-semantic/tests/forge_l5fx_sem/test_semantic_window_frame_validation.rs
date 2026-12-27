@@ -150,6 +150,7 @@ fn nested_window(ast: &mut Ast, column: u32) -> Id<WindowExpr> {
         callee: NameOrDotted::NameExpr(callee),
         arguments: vec![],
         aggregate_order_by: vec![],
+        by: None,
     });
     let partition = name(ast, "account_id", column + 1);
     let frame = forge::omitted_frame(ast);
@@ -532,6 +533,7 @@ fn test_nested_windows_fail_in_every_current_validation_input_role() {
                     callee: NameOrDotted::NameExpr(callee),
                     arguments: vec![Expr::WindowExpr(nested)],
                     aggregate_order_by: vec![],
+                    by: None,
                 })));
             }
             "partition" => options.partition_by = vec![Expr::WindowExpr(nested)],
@@ -594,6 +596,7 @@ fn test_legal_aggregate_before_window_input_is_not_blanket_rejected() {
         callee: NameOrDotted::NameExpr(callee),
         arguments: vec![amount],
         aggregate_order_by: vec![],
+        by: None,
     }));
     assert!(pietto_semantic::semantic::aggregates::contains_semantic_aggregate(&ast, aggregate));
     let spec = resolved(&mut ast, Resolved::default());

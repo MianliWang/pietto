@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import re
+from pathlib import Path
+
 import pytest
 
+from _pietto_cli_public import emit_sql
 from _pietto_semantic_public import checked, emission, sql
 
 
@@ -12,6 +16,7 @@ _PREFIX = """shape Row:
     value: Int | None
     text: Text | None
     label: Text | None
+    id_key = unique(id)
 source rows: Row = postgres.table("rows")
 """
 
@@ -19,7 +24,7 @@ source rows: Row = postgres.table("rows")
 @pytest.mark.parametrize(
     "body",
     [
-        "first = first_value(value) window(order by id range 2 preceding)",
+        "first = first_value(value) window(order by id, value range 2 preceding)",
         "previous = lag(value) ignore nulls window(order by id)",
         "last = nth_value(value, 1) from last window(order by id)",
     ],
@@ -30,12 +35,19 @@ def test_window_emission_blockers_warn_without_failing_check(body: str) -> None:
     assert [(item.code, item.severity) for item in result] == [("PIE-S2385", "warning")]
 
 
+@pytest.mark.parametrize("key", ["id", "id desc", "value", "value desc nulls first"])
+def test_a_range_offset_over_one_int_key_has_no_warning(key: str) -> None:
+    window = f"window(order by {key} range between 1 preceding and 2 following)"
+    body = f"query q:\n    from rows\n    select s = sum(id) {window}\n"
+    assert _analyze(_PREFIX + body) == ()
+
+
 def test_selected_aggregate_range_offset_warns() -> None:
     result = _analyze(
         _PREFIX
         + """query q:
     from rows
-    select value = sum(id) window(order by id range 1 preceding)
+    select value = sum(id) window(order by id, text range 1 preceding)
 """
     )
 
@@ -48,7 +60,7 @@ def test_hidden_qualify_aggregate_range_offset_warns() -> None:
         + """query q:
     from rows
     select id
-    qualify sum(id) window(order by id range 1 preceding) > 0
+    qualify sum(id) window(order by id, text range 1 preceding) > 0
 """
     )
 
@@ -61,9 +73,9 @@ def test_mixed_window_families_keep_every_range_warning_in_source_order() -> Non
         + """query q:
     from rows
     select:
-        old = first_value(value) window(order by id range 1 preceding)
-        first = sum(id) window(order by id range 2 preceding)
-        second = avg(id) window(order by id range 3 preceding)
+        old = first_value(value) window(order by id, text range 1 preceding)
+        first = sum(id) window(order by id, text range 2 preceding)
+        second = avg(id) window(order by id, text range 3 preceding)
 """
     )
 
@@ -192,7 +204,7 @@ def test_full_join_warns_for_each_conjunct_postgresql_cannot_join_on(
     assert [
         (item.code, item.located.line, item.located.column, item.message)
         for item in result
-    ] == [("PIE-S2385", 10, column, _message(detail)) for column, detail in expected]
+    ] == [("PIE-S2385", 11, column, _message(detail)) for column, detail in expected]
 
 
 @pytest.mark.parametrize(
@@ -360,7 +372,7 @@ _TEXT_NULL = "PostgreSQL types a CASE, coalesce or nullif of only None values as
         (
             "x = Float(id if (None or id > 0) else id)",
             13,
-            "PostgreSQL emission converts only a value known to be Int to Float or Text",
+            "PostgreSQL emission converts only a value known to be Int or Decimal to Float",
         ),
         ("x = Float(id if id > 0 else None)", None, None),
         ("x = text == coalesce(None, None)", None, None),
@@ -377,6 +389,16 @@ _TEXT_NULL = "PostgreSQL types a CASE, coalesce or nullif of only None values as
             "x = add_months(nullif(None, None), 1)",
             13,
             f"{_TEXT_NULL}, which function add_months does not take",
+        ),
+        (
+            "x = quarter(coalesce(None, None))",
+            13,
+            f"{_TEXT_NULL}, which function quarter does not take",
+        ),
+        (
+            "x = months_between(None, nullif(None, None))",
+            13,
+            f"{_TEXT_NULL}, which function months_between does not take",
         ),
         (
             'x = lpad(text, -3000000000, "0")',
@@ -643,6 +665,136 @@ def test_only_a_postgresql_file_warns_for_a_read_of_an_all_null_output(
 
     assert [(item.code, item.severity) for item in result] == (
         [("PIE-S2385", "warning")] if warned else []
+    )
+
+
+_SET = (
+    "let p:\n        from produced\n        select id, w = value is None\n"
+    "    let s:\n        from rows\n        select id, w = value > 1\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("reader", "refused"),
+    (
+        ("from produced\n    select id", False),
+        ("from produced\n    let k = value is None\n    select id", False),
+        ("from produced\n    select value = id + 1", False),
+        (
+            "from rows\n    inner join produced on rows.id == produced.id\n    select rows.value",
+            False,
+        ),
+        (
+            "let p:\n        from produced\n        select id, value\n    from p\n    select id",
+            False,
+        ),
+        # A name of another relation, and a value that nothing reads.
+        (
+            "from produced\n    where any(r.value == produced.id for r in rows)\n    select id",
+            False,
+        ),
+        (
+            "from rows\n    inner join produced on rows.id == produced.id\n"
+            "    let w = produced.value\n    let z = w\n    select rows.id",
+            False,
+        ),
+        (
+            "let p:\n        from produced\n        select id, w = value is None\n"
+            "    let s:\n        from p\n        select id, v = w\n    from s\n    select id",
+            False,
+        ),
+        (f"{_SET}    let u:\n        union all p, s\n    from u\n    select id", False),
+        (f"{_SET}    let u:\n        union all p, s\n    from u\n    select w", True),
+        (
+            f"{_SET}    let u:\n        union distinct p, s\n    from u\n    select id",
+            True,
+        ),
+        (
+            "let p:\n        from produced\n        select id, value\n    from p\n"
+            "    select id, value",
+            True,
+        ),
+        (
+            "let p:\n        from produced\n        select id, w = value is None\n"
+            "    from p\n    where w\n    select id",
+            True,
+        ),
+        (
+            "let p:\n        from produced\n        where value is None\n        select id\n"
+            "    from p\n    select id",
+            True,
+        ),
+        (
+            "let p:\n        from produced\n        select id, w = value is None\n"
+            "        order by w, id\n        limit 3\n    from p\n    select id",
+            True,
+        ),
+        (
+            "let p:\n        from produced\n"
+            "        select id, w = value, n = row_number() window(order by id)\n"
+            "        qualify n == 1 and w == 1\n    from p\n    select id",
+            True,
+        ),
+        (
+            "let p:\n        from produced\n        select id, value\n    from rows\n"
+            "    left join p on p.id == rows.id\n    let w = p.value\n    let z = w\n"
+            "    select rows.id, z",
+            True,
+        ),
+        ("from produced\n    select id, value", True),
+        ("from produced\n    select id, v = produced.value", True),
+        ("from produced\n    let k = value is None\n    select id, k", True),
+        ("from produced\n    where value is None\n    select id", True),
+        ("from produced\n    select id\n    order by value, id", True),
+        (
+            "from rows\n    inner join produced on rows.id == produced.id\n    select produced.value",
+            True,
+        ),
+    ),
+)
+def test_a_sqlite_file_warns_for_an_all_null_output_that_a_reader_uses(
+    tmp_path: Path, reader: str, refused: bool
+) -> None:
+    """SQLite types no column: `emit-sql` refuses the read of the value alone."""
+
+    source = _PREFIX.replace("postgres.table", "sqlite.table") + (
+        "table produced:\n    from rows\n    select id, value = None\n"
+        f"query read:\n    {reader}\n"
+    )
+    result = emit_sql(tmp_path, source, "sqlite")
+    codes = re.findall(rb"PIE-\w+", result.err)
+    assert (result.code, codes) == (
+        (1, [b"PIE-S2385", b"PIE-B1000"]) if refused else (0, [])
+    )
+
+
+@pytest.mark.parametrize(
+    ("test", "refused"),
+    (
+        ("none is None", False),
+        ("not (none is None) or n > 1", False),
+        ("none", False),
+        ("not (none == none) or n > 1", False),
+        ("none in (none, none) or same_value(none, none2)", False),
+        ("none in (none, 1)", True),
+        ("coalesce(none, none) is None", True),
+        ("none == none or none2 > n", True),
+        ("none == 1", True),
+        ("coalesce(none, 1) == 1", True),
+    ),
+)
+def test_a_sqlite_file_tests_an_all_null_output_in_its_qualify(
+    tmp_path: Path, test: str, refused: bool
+) -> None:
+    source = _PREFIX.replace("postgres.table", "sqlite.table") + (
+        "query read:\n    from rows\n"
+        "    select id, none = None, none2 = None, n = row_number() window(order by id)\n"
+        f"    qualify {test}\n"
+    )
+    result = emit_sql(tmp_path, source, "sqlite")
+    codes = re.findall(rb"PIE-\w+", result.err)
+    assert (result.code, codes) == (
+        (1, [b"PIE-S2385", b"PIE-B1000"]) if refused else (0, [])
     )
 
 

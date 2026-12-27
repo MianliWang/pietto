@@ -53,9 +53,10 @@ def test_int_float_binary_arithmetic_computed_projection_schema_is_locked(
     assert projection["expression_kind"] == "bounded_expression"
     assert diagnostics(source) == ()
     assert field["type"]["name"] == expected_type
-    assert field["nullability"] == "unknown"
+    nullable = "nullable" if "weight" in expression_source else "non_null"
+    assert field["nullability"] == nullable
     assert projection["type"]["name"] == expected_type
-    assert projection["type"]["nullability"] == "unknown"
+    assert projection["type"]["nullability"] == nullable
 
 
 def test_numeric_arithmetic_inside_where_comparison_is_locked() -> None:
@@ -112,10 +113,10 @@ def test_unary_numeric_semantics_remain_unchanged(
         ),
         (
             "order_date - amount",
-            "Invalid operands for operator -: a Date takes no arithmetic, and no Date "
-            "interval exists; read its parts with year, quarter, month, day, weekday, "
-            "day_of_year, iso_year, iso_week or date_trunc, move it by months with "
-            "add_months, or count the whole months between two with months_between",
+            "Invalid operands for operator -: a Date takes only `+` and `-` of whole "
+            "days, and `-` of another Date; write `d + days(n)` to move it, add_months "
+            "to move it by months, or read its parts with year, quarter, month, day, "
+            "weekday, day_of_year, iso_year, iso_week or date_trunc",
         ),
     ],
 )
@@ -149,7 +150,7 @@ def test_int_division_projects_an_int_field() -> None:
     assert [item.code for item in diagnostics(source)] == ["PIE-S2106"]
     assert field["type"]["kind"] == "builtin"
     assert field["type"]["name"] == "Int"
-    assert field["nullability"] == "unknown"
+    assert field["nullability"] == "nullable"
     assert value_facts(source, "projected", "value").kind == "known"
 
 
@@ -160,7 +161,7 @@ def test_decimal_multiplication_preserves_the_decimal_scalar_type() -> None:
     assert _errors(source) == []
     assert field["type"]["kind"] == "builtin"
     assert field["type"]["name"] == "Decimal"
-    assert field["nullability"] == "unknown"
+    assert field["nullability"] == "non_null"
 
 
 @pytest.mark.parametrize(
@@ -170,7 +171,7 @@ def test_decimal_multiplication_preserves_the_decimal_scalar_type() -> None:
             "value = sum(1 + 2)",
             (
                 "PIE-S2315",
-                "Aggregate function sum takes a field, or fields joined by `+`, `-` and `*`, of an Int, Float or Decimal type; a number literal may join them only in an Int or Float result; select the expression under a name in one query and `sum` that name in another that reads it with `from`",
+                "Aggregate function sum takes a field, fields and number literals joined by `+`, `-` and `*`, `Float(...)` of these, or a conditional of these, of an Int, Float, Decimal or Duration type; select the expression under a name in one query and `sum` that name in another that reads it with `from`",
             ),
         ),
         (
@@ -186,10 +187,10 @@ def test_decimal_multiplication_preserves_the_decimal_scalar_type() -> None:
             ("PIE-S2311", "Nested aggregate avg() is not supported"),
         ),
         (
-            "value = sum(amount) if True else 1",
+            "value = sum(amount) if any(o.amount > 0 for o in orders) else 1",
             (
                 "PIE-S2310",
-                "Aggregate composition requires scalar calls or arithmetic over direct aggregates, group keys and literals; invalid composition around sum(); select the sum() under a name in one query, then compute with that name in another that reads it with `from`",
+                "An output that computes over sum() cannot hold `any(...)` over a relation; select the sum() under a name in one query, then compute with that name in another that reads it with `from`",
             ),
         ),
     ],
@@ -208,7 +209,7 @@ def test_aggregate_expression_boundaries_remain_deferred(
     assert _errors(source) == [expected]
 
 
-def test_direct_aggregate_inside_satisfying_still_uses_s2308() -> None:
+def test_having_takes_an_aggregate_of_an_expression() -> None:
     source = (
         SOURCE_PREFIX + "table aggregate_stats:\n"
         "    from orders\n"
@@ -221,12 +222,7 @@ def test_direct_aggregate_inside_satisfying_still_uses_s2308() -> None:
         "        sum(amount + tax) > 1000\n"
     )
 
-    assert _errors(source) == [
-        (
-            "PIE-S2308",
-            "Aggregate sum() is not allowed in having clause; use it only as a direct aliased select projection; `having` reads it by the name its select item gives it in a query with `group by`, such as `having total > 0` after `total = sum(x)`",
-        )
-    ]
+    assert _errors(source) == []
 
 
 def _projected(projection: str) -> str:

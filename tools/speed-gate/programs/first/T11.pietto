@@ -1,0 +1,26 @@
+from "binding.pietto" import source partsupp, source supplier, source nation
+from "types.pietto" import relationship PartsuppSupplier, relationship SupplierNation
+
+query t11_parts:
+    from partsupp
+    let s = supplier
+    inner join s on PartsuppSupplier(partsupp, s)
+    let n = nation
+    inner join n on SupplierNation(s, n)
+    where n.n_name == "GERMANY"
+    group by partsupp.ps_partkey
+    select:
+        ps_partkey = partsupp.ps_partkey
+        value = sum(partsupp.ps_supplycost * partsupp.ps_availqty)
+
+query t11_total:
+    from t11_parts
+    select total = sum(value)
+
+query t11:
+    from t11_parts
+    let t = t11_total
+    cross join t
+    where t11_parts.value * 10000 > t.total
+    select ps_partkey = t11_parts.ps_partkey, value = t11_parts.value
+    order by value desc

@@ -48,7 +48,9 @@ use crate::_project::project_joined_row_filter::{
 };
 use crate::_project::project_joined_row_semantics::ProjectJoinedRowFieldSemantics;
 use crate::_project::project_scalar_bindings::resolve_project_joined_scalar_reference;
-use crate::_project::project_scalar_namespaces::{ProjectJoinedLetValue, joined_read_diagnostic};
+use crate::_project::project_scalar_namespaces::{
+    ProjectJoinedLetValue, hint_joined_reads, joined_read_diagnostic,
+};
 use crate::_project::project_scalar_references::ProjectScalarReferenceOccurrence;
 use crate::_project::row_expression_type_facts::{
     is_nested_relation_field, nested_reference_diagnostic, scalar_field_reference_leaves,
@@ -1614,25 +1616,19 @@ pub fn _analyze_site(
     if site.kind == ProjectWindowComputationSiteKind::SelectedOutput {
         let item = site.item.expect("a selected site has its item");
         let definition = _definition(&site.input_aggregation());
-        let failure = |reason: String| {
-            Some(Arc::new(_WindowComputationAdmissionFailure {
-                reason,
-                code: None,
-                message: None,
-            }))
-        };
         if ast.get(item).alias.is_none() {
-            admission = failure(format!(
+            admission = Some(Arc::new(_WindowComputationAdmissionFailure::new(format!(
                 "{} requires a direct selected output alias",
                 window.identity.name
-            ));
+            ))));
         } else if _relation_has_forbidden_window_placement(
             ast,
             &semantic_definition(&definition),
             item,
         ) {
-            admission =
-                failure("window expression appears outside one direct selected output".to_owned());
+            admission = Some(Arc::new(_WindowComputationAdmissionFailure::silent(
+                "window expression appears outside one direct selected output",
+            )));
         }
     }
     if admission.is_none() && site.input_aggregation().mode == ProjectJoinedAggregationMode::Global
@@ -1701,6 +1697,15 @@ pub fn _analyze_site(
         &erroneous_lets,
     );
     _report_ambiguous_reads(ast, &mut diagnostics, &resolutions);
+    if namespace.aggregation.mode != ProjectJoinedAggregationMode::Grouped {
+        let reads = resolutions.iter().filter(|item| item.target.is_none());
+        hint_joined_reads(
+            ast,
+            let_namespace,
+            reads.map(|item| &item.expression),
+            &mut diagnostics,
+        );
+    }
     let unsupported = |reason: &str| {
         Arc::new(WindowComputationUnsupported {
             expression,

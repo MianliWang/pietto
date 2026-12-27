@@ -314,6 +314,7 @@ pub fn graft_context(ast: &mut Ast, relation: Id<QueryDef>, context: Context) ->
             let clause = ast.push(GroupByClause {
                 span,
                 items: vec![item],
+                grouping_sets: Vec::new(),
             });
             replaced(ast, relation, |query| query.group_by_clause = Some(clause))
         }
@@ -329,6 +330,7 @@ pub fn graft_context(ast: &mut Ast, relation: Id<QueryDef>, context: Context) ->
                 callee: NameOrDotted::NameExpr(callee),
                 arguments,
                 aggregate_order_by: Vec::new(),
+                by: None,
             });
             let item = ast.push(SelectItem {
                 span,

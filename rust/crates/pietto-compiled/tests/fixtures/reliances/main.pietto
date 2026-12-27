@@ -1,0 +1,70 @@
+from "data.pietto" import source customers, source orders, source prices, source bills, relationship Early
+
+query plain:
+    from orders
+    select id, amount
+
+query nothing:
+    from orders
+    select amount
+
+table averages:
+    from orders
+    left join customers on orders.customer_id == customers.id
+    group by customers.region
+    select region = customers.region, mean = avg(orders.amount)
+
+query through:
+    from averages
+    where region is not None
+    select region
+
+query regions:
+    from customers
+    left join averages on customers.region == averages.region
+    select n = avg(customers.id)
+
+query latest:
+    from orders
+    asof left join prices on orders.customer_id == prices.customer_id and orders.placed >= prices.since
+    select amount = orders.amount, price = prices.price
+
+query latest_mean:
+    from orders
+    asof inner join prices on orders.customer_id == prices.customer_id and orders.placed >= prices.since
+    group by orders.customer_id
+    select customer_id = orders.customer_id, mean = avg(orders.amount)
+
+query first_amount:
+    from orders
+    group by customer_id
+    select customer_id, amount = first(amount, order by placed)
+
+query costs:
+    from bills
+    select total = sum(cost)
+
+query shown:
+    let regions_shown:
+        values(name: Text):
+            "a"
+    from customers
+    where region in regions_shown
+    select customer_id = id
+
+query zones:
+    from orders
+    let zone = "Europe/Paris"
+    let unread = instant("2024-07-01 00:00:00", "Asia/Seoul")
+    let noon = instant("2024-07-01 12:00:00", "Asia/Tokyo", "raise")
+    where noon > instant("2024-07-01 00:00:00", "UTC")
+    select id, here = local(noon, zone), there = local(noon, "Asia/Tokyo")
+
+query levels:
+    from customers
+    group by rollup(region, id)
+    select region, id, level = grouping_id(region, id), n = count()
+
+query weighted:
+    from orders
+    select n = sum(id) + sum(1 if Early(orders) else 0)

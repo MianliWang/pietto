@@ -45,10 +45,10 @@ v2/display contracts, and cast syntax/design prerequisites.
 
 Later work widened the Current Decimal Scalar Behavior below: `Decimal` with
 `Decimal` under `+`, `-` and `*`, and `Decimal` with `Int` under `+`, `-` and `*`,
-now return logical `Decimal UNKNOWN`. The
-[operator and comparison matrix](operator-comparison-matrix-contract-v1.md)
-records the current accepted, refused and deferred Decimal pairs, and the
-`def` body check that proves such a result of `NON_NULL` operands `NON_NULL`.
+now return logical `Decimal`, and join the nullabilities of their operands, in every
+place: see the [propagation rules](nullability-propagation-contract-v1.md#propagation-rules).
+The [operator and comparison matrix](operator-comparison-matrix-contract-v1.md)
+records the current accepted, refused and deferred Decimal pairs.
 
 A unary `+` or `-` now preserves the logical Decimal type and nullability.
 In a PostgreSQL project it also preserves the qualified `(p,s)` carrier.
@@ -144,7 +144,7 @@ aggregate surface:
 
 | Aggregate form | Current compile-time result fact |
 |---|---|
-| `sum(Decimal)` | `Decimal NULLABLE` |
+| `sum(Decimal)` | `Decimal NON_NULL` |
 | `avg(Decimal)` | `Decimal NULLABLE` |
 | `min(Decimal)` / `max(Decimal)` | `Decimal NULLABLE` |
 

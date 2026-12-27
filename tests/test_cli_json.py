@@ -476,6 +476,7 @@ def test_cli_subcommands_and_compiler_wrappers_are_exact(
         "check",
         "emit-sql",
         "explain",
+        "describe",
         "migrate",
         "fmt",
         "lsp",
@@ -485,6 +486,8 @@ def test_cli_subcommands_and_compiler_wrappers_are_exact(
         "capabilities",
         "emit-change",
         "contract",
+        "package",
+        "import",
     ]
 
 

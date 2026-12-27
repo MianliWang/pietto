@@ -1,8 +1,10 @@
 //! Package `_project` in `pietto-exec`.
 
+pub mod project_check_execution;
 pub mod project_duckdb_result;
 pub mod project_execution;
 pub mod project_execution_binding_verification;
+pub(crate) mod project_execution_interrupt;
 pub mod project_execution_mysql;
 pub mod project_execution_mysql_context;
 pub mod project_execution_mysql_control;
@@ -23,11 +25,14 @@ pub mod project_guard_program;
 pub mod project_guard_rendering;
 pub mod project_guard_runtime;
 pub mod project_guard_verification;
-pub mod project_key_verification;
+pub mod project_mysql_view_admission;
 pub mod project_mysql_view_source;
 pub mod project_mysql_view_source_verification;
 pub mod project_postgres_source_assurance;
 pub mod project_postgres_source_assurance_verification;
+pub mod project_postgres_statement_reads;
+pub mod project_postgres_view_admission;
+pub mod project_premise_verification;
 pub mod project_public_execution;
 pub mod project_public_r2_proposal;
 pub mod project_refinement;

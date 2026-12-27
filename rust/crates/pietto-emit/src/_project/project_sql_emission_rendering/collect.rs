@@ -32,7 +32,7 @@ pub fn _carriers(
 
 /// py: `_project/project_sql_emission_rendering.py:1758`: `ROW_NUMBER() OVER (ORDER BY <the
 /// terminal's ORDER items>) AS c<V>`.
-pub fn _ordinal(w: &mut _Writer<'_>, ordinal: &CollectOrdinal) -> Raises<()> {
+pub fn _ordinal(w: &mut _Writer<'_>, ordinal: &CollectOrdinal, rows: &RowBody) -> Raises<()> {
     let reference = Subject::from(&ordinal.order.order.r#ref());
     w.syntax("ROW_NUMBER() OVER (ORDER BY ", "ordinal_window", &reference)?;
     for (position, (item, name, item_direction)) in ordinal.keys.iter().enumerate() {
@@ -40,16 +40,22 @@ pub fn _ordinal(w: &mut _Writer<'_>, ordinal: &CollectOrdinal) -> Raises<()> {
         if position > 0 {
             w.syntax(", ", "order_separator", &item_ref)?;
         }
-        w.identifier(
-            &ordinal.scope.name,
-            "order_scope",
-            &Subject::from(&item.port.plan_ref()),
-        )?;
-        w.syntax(".", "order_qualifier", &item_ref)?;
-        w.identifier(name, "order_column", &Subject::from(&item.read.terminal))?;
-        w.syntax(
-            &format!(" {}", direction(item_direction)?),
-            "order_direction",
+        let never_none =
+            item.read.realization().nullable_false() || rows.tested_not_none(w.ast, &item.read);
+        sort_key(
+            w,
+            &mut |w| {
+                w.identifier(
+                    &ordinal.scope.name,
+                    "order_scope",
+                    &Subject::from(&item.port.plan_ref()),
+                )?;
+                w.syntax(".", "order_qualifier", &item_ref)?;
+                w.identifier(name, "order_column", &Subject::from(&item.read.terminal))
+            },
+            (Some(item.read.realization()), never_none),
+            (direction(item_direction)?, "order_direction"),
+            item.nulls.is_first(),
             &item_ref,
         )?;
     }
@@ -64,7 +70,7 @@ pub fn _ordinal(w: &mut _Writer<'_>, ordinal: &CollectOrdinal) -> Raises<()> {
 pub fn _collect_lateral(w: &mut _Writer<'_>, lateral: &CollectLateral) -> Raises<()> {
     let reference = Subject::from(&lateral.collect.r#ref());
     let target = &lateral.target;
-    let Producer::Unit(unit) = &target.producer else {
+    let Producer::Unit(unit @ Unit::Result(terminal)) = &target.producer else {
         return Err(unrenderable("collect producer"));
     };
     let use_ref = Subject::from(&target.r#use.r#ref());
@@ -74,13 +80,16 @@ pub fn _collect_lateral(w: &mut _Writer<'_>, lateral: &CollectLateral) -> Raises
     w.syntax("COUNT(*)", "collect_count", &reference)?;
     w.syntax(" AS ", "alias", &reference)?;
     w.identifier(collecting::COUNT, "label", &reference)?;
-    for (child, read, order, alias) in &lateral.arrays {
+    for (position, (child, read, order, alias)) in lateral.arrays.iter().enumerate() {
+        let cast = collecting::element_cast(terminal, position);
         let child = Subject::from(child);
         w.syntax(", ", "separator", &child)?;
         w.syntax("ARRAY_AGG(", "collect_array", &child)?;
+        w.char_open(cast, &child)?;
         w.identifier(scope, "collect_reference", &use_ref)?;
         w.syntax(".", "qualifier", &child)?;
         w.identifier(read, "collect_array", &child)?;
+        w.char_close(cast, &child)?;
         w.syntax(" ORDER BY ", "collect_array_order", &child)?;
         w.identifier(scope, "collect_reference", &use_ref)?;
         w.syntax(".", "qualifier", &child)?;
@@ -112,7 +121,7 @@ pub fn _collect_lateral(w: &mut _Writer<'_>, lateral: &CollectLateral) -> Raises
         }
         let order = Subject::from(&lateral.ordinal.order.order.r#ref());
         w.syntax(", ", "separator", &order)?;
-        _ordinal(w, &lateral.ordinal)?;
+        _ordinal(w, &lateral.ordinal, &terminal.scan.body)?;
         w.syntax(" FROM ", "from", &reference)?;
     }
     let block = unit_subject(unit)?;

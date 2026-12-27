@@ -17,9 +17,11 @@ import json
 import os
 from pathlib import Path
 import pickle
+import signal
 import socket
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 from typing import Any
 
@@ -707,6 +709,84 @@ def test_a_common_name_names_the_host_only_to_libpq(query, clean, tls):
     assert not any(e[0] == "startup" for e in stub.events)
 
 
+INTERRUPTED_CHILD = r"""
+import json, signal, sys
+src, project, sslmode, port, password = sys.argv[1:]
+sys.path.insert(0, src)
+import pietto.execution as pe
+query = pe.compile_query(project, module="main.pietto", kind="table",
+    name="active_items", dialect="postgres", emission_contract="contract.json")
+handle = pe.execute(query, route="postgres_rows",
+    access=pe.PostgresAccess("127.0.0.1", int(port), "app", "reader", password, sslmode),
+    premise=pe.PostgresDeploymentPremise(schemas=("fixture", "pg_catalog")))
+seen = []
+def late(*_):
+    raise TimeoutError("mine")
+signal.signal(signal.SIGUSR1, lambda *_: seen.append("handled"))
+signal.signal(signal.SIGUSR2, late)
+signal.signal(signal.SIGINT, signal.default_int_handler)
+raised = None
+try:
+    with handle:
+        pass
+except BaseException as error:
+    raised = type(error).__name__
+o = handle.outcome
+print(json.dumps([seen, raised, o.end, o.primary and [o.primary.code, o.primary.cause],
+    o.cancel_requested, o.cancel_sent, o.cancel_observed]))
+"""
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows refuses the route")
+@pytest.mark.parametrize(
+    ("sslmode", "sent", "raised", "code"),
+    [
+        ("disable", "SIGINT", "KeyboardInterrupt", "PIE-R3008"),
+        ("require", "SIGINT", "KeyboardInterrupt", "PIE-R3008"),
+        ("require", "SIGUSR2", "TimeoutError", "PIE-R3007"),
+    ],
+)
+def test_a_signal_handler_that_raises_cancels_the_statement_that_runs(
+    example, tls, sslmode, sent, raised, code
+):
+    """Ctrl-C while a call waits for the server ends the call at once and the
+    statement at the server; a handler that raises nothing ends neither."""
+    pytest.importorskip("pyarrow", reason="the extension needs it to connect")
+    server_tls = api.server_tls(tls, "server") if sslmode == "require" else None
+    with api.SilentPostgres(PASSWORD, tls=server_tls) as stub:
+        arguments = (LIBRARY, example, sslmode, stub.port, PASSWORD)
+        child = subprocess.Popen(
+            [sys.executable, "-c", INTERRUPTED_CHILD, *map(str, arguments)],
+            env=child_environment(),
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            until = time.monotonic() + 60
+            while not stub.events and time.monotonic() < until:
+                time.sleep(0.01)
+            child.send_signal(signal.Signals["SIGUSR1"])
+            time.sleep(0.5)
+            assert [event[0] for event in stub.events] == ["statement"]
+            child.send_signal(signal.Signals[sent])
+            since = time.monotonic()
+            out, _ = child.communicate(timeout=60)
+        finally:
+            child.kill()
+            child.wait()
+    assert time.monotonic() - since < 5
+    assert stub.events[1:] == [("cancel", 7, 11)]
+    assert json.loads(out) == [
+        ["handled"],
+        raised,
+        "CANCELLED",
+        [code, raised],
+        True,
+        True,
+        True,
+    ]
+
+
 def test_postgres_access_and_premise_refuse_field_assignment():
     """An access or premise stays as constructed: assigning or deleting a field
     is refused, so an execution reaches the server and scope the caller named."""
@@ -715,7 +795,7 @@ def test_postgres_access_and_premise_refuse_field_assignment():
     )
     premise = execution.PostgresDeploymentPremise(schemas=("public",))
     names = ("host", "port", "database", "user", "password", "sslmode", "ca_file")
-    for value, fields in ((access, names), (premise, ("schemas", "verify_keys"))):
+    for value, fields in ((access, names), (premise, ("schemas", "verify"))):
         for name in fields:
             before = getattr(value, name)
             with pytest.raises(AttributeError):
@@ -725,24 +805,27 @@ def test_postgres_access_and_premise_refuse_field_assignment():
             assert getattr(value, name) == before
 
 
-def test_verify_keys_is_a_keyword_only_bool_that_is_off_by_default(query):
-    """Phase87: `verify_keys` is keyword-only and False by default, repr()
-    names it only when it is not False, and a value that is not exactly a bool
-    is refused with the premise's own word at the premise's place among the
-    values, before the access's; True prepares an attempt as before."""
+def test_verify_is_a_keyword_only_mode_that_is_the_catalog_by_default(query):
+    """`verify` is keyword-only and "catalog" by default, repr() names it only
+    when it is not, and any other value than its three texts is refused with the
+    premise's own word at the premise's place among the values, before the
+    access's; each mode prepares an attempt. `verify_keys` is gone."""
     schemas = ("fixture", "pg_catalog")
-    off = execution.PostgresDeploymentPremise(schemas=schemas)
-    assert off.verify_keys is False
-    assert repr(off) == "PostgresDeploymentPremise(schemas=('fixture', 'pg_catalog'))"
-    on = execution.PostgresDeploymentPremise(schemas, verify_keys=True)
-    assert repr(on) == (
-        "PostgresDeploymentPremise(schemas=('fixture', 'pg_catalog'), verify_keys=True)"
-    )
+    default = execution.PostgresDeploymentPremise(schemas=schemas)
+    assert default.verify == "catalog"
+    shown = "PostgresDeploymentPremise(schemas=('fixture', 'pg_catalog')"
+    assert repr(default) == shown + ")"
+    data = execution.PostgresDeploymentPremise(schemas, verify="data")
+    assert repr(data) == shown + ", verify='data')"
+    trust = execution.PostgresDeploymentPremise(schemas, verify="trust")
+    assert repr(trust) == shown + ", verify='trust')"
     with pytest.raises(TypeError):
-        execution.PostgresDeploymentPremise(schemas, True)  # type: ignore[misc]
+        execution.PostgresDeploymentPremise(schemas, "data")  # type: ignore[misc]
+    with pytest.raises(TypeError):
+        execution.PostgresDeploymentPremise(schemas, verify_keys=True)  # type: ignore[call-arg]
     socket_host = access(host="/var/run/postgresql")
-    for value in (1, 0, None, "true"):
-        premise = execution.PostgresDeploymentPremise(schemas, verify_keys=value)  # pyright: ignore[reportArgumentType]
+    for value in (True, False, None, "", "Data", b"data"):
+        premise = execution.PostgresDeploymentPremise(schemas, verify=value)  # pyright: ignore[reportArgumentType]
         with pytest.raises(execution.RequestRejected) as refused:
             execution.execute(
                 query, route="postgres_rows", access=socket_host, premise=premise
@@ -751,8 +834,9 @@ def test_verify_keys_is_a_keyword_only_bool_that_is_off_by_default(query):
             "PIE-R1002",
             "premise_scope_mismatch",
         ), value
-    handle = execution.execute(
-        query, route="postgres_rows", access=access(), premise=on
-    )
-    assert handle.outcome.end == "NOT_STARTED"
-    handle.close()
+    for premise in (default, data, trust):
+        handle = execution.execute(
+            query, route="postgres_rows", access=access(), premise=premise
+        )
+        assert handle.outcome.end == "NOT_STARTED"
+        handle.close()

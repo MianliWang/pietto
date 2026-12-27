@@ -115,7 +115,7 @@ fn types() -> Vec<Arc<ValueType>> {
 }
 
 fn expression_facts(ast: &Ast, e: Expr) -> String {
-    let leaves = g::aggregate_composition_leaves(ast, e);
+    let leaves = leaves_of_calls_and_arithmetic(ast, e);
     let empty = IndexMap::new();
     [
         format!("E {} {}", sp(ast, e.raw()), ast.kind(e.raw()).name()),
@@ -160,6 +160,30 @@ fn expression_facts(ast: &Ast, e: Expr) -> String {
     .join(" ")
 }
 
+/// The leaves of a composition as the oracle has them: its walk took calls, arithmetic, signs and
+/// casts alone, and `max(a, b)` and `min(a, b)` for aggregates.
+fn leaves_of_calls_and_arithmetic(ast: &Ast, expression: Expr) -> Option<Vec<Expr>> {
+    let leaves = g::aggregate_composition_leaves(ast, expression)?;
+    let (mut pending, mut found) = (vec![expression], Vec::new());
+    while let Some(node) = pending.pop() {
+        if leaves.contains(&node) || g::is_semantic_aggregate_call(ast, node) {
+            found.push(node);
+            continue;
+        }
+        let walked = match node {
+            Expr::CallExpr(_) | Expr::CastExpr(_) => true,
+            Expr::BinaryExpr(id) => !matches!(ast.get(id).operator.as_str(), "and" | "or"),
+            Expr::UnaryExpr(id) => ast.get(id).operator != "not",
+            _ => false,
+        };
+        if !walked {
+            return None;
+        }
+        pending.extend(g::child_expressions(ast, node).into_iter().rev());
+    }
+    Some(found)
+}
+
 fn call_facts(ast: &mut Ast, e: Id<CallExpr>) -> Vec<String> {
     let name = g::callee_name(ast, e);
     let head = format!("C {} {name}", sp(ast, e.raw()));
@@ -180,13 +204,23 @@ fn call_facts(ast: &mut Ast, e: Id<CallExpr>) -> Vec<String> {
         format!(
             "{head} wrong_type {}",
             diag(Some(g::wrong_argument_type_diagnostic(
-                ast, e, "Bool", true
+                ast,
+                e,
+                "Bool",
+                &vt("Bool", TypeKind::Builtin),
+                None,
+                None
             )))
         ),
         format!(
             "{head} wrong_type_int {}",
             diag(Some(g::wrong_argument_type_diagnostic(
-                ast, e, "Int", false
+                ast,
+                e,
+                "Int",
+                &vt("Int", TypeKind::Builtin),
+                None,
+                None
             )))
         ),
         format!(
@@ -194,9 +228,9 @@ fn call_facts(ast: &mut Ast, e: Id<CallExpr>) -> Vec<String> {
             diag(Some(g::deferred_argument_expression_diagnostic(
                 ast,
                 e,
-                true,
                 g::RefusedArgument::Typed(&vt("Decimal", TypeKind::Builtin)),
-                None
+                None,
+                false
             )))
         ),
         format!(
@@ -204,9 +238,9 @@ fn call_facts(ast: &mut Ast, e: Id<CallExpr>) -> Vec<String> {
             diag(Some(g::deferred_argument_expression_diagnostic(
                 ast,
                 e,
-                false,
                 g::RefusedArgument::Typed(&vt("Decimal", TypeKind::Builtin)),
-                None
+                None,
+                false
             )))
         ),
         format!(
@@ -425,6 +459,7 @@ fn facts(ast: &mut Ast, root: NodeId) -> Vec<String> {
 
 #[test]
 fn corpus_aggregate_facts() {
+    let _floats = pietto_syntax::forge_float_literals::read();
     let oracle = vectors::oracle_text("PIETTO_AGGREGATE_FACTS", "aggregates.txt.zst");
     let mut expected: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     let mut current = "";
@@ -439,7 +474,9 @@ fn corpus_aggregate_facts() {
     let (mut lines, mut failures) = (0, Vec::new());
     for (dump, want) in &expected {
         let (mut ast, root) = decode_document(&vectors::ast_dump(dump)).expect("decode");
-        let got = facts(&mut ast, root.expect("an AST"));
+        let got: Vec<String> = (facts(&mut ast, root.expect("an AST")).iter())
+            .map(|line| crate::common::in_old_group_words(line))
+            .collect();
         lines += want.len();
         if got != *want {
             let first = got.iter().zip(want.iter()).find(|(g, w)| g != w);
@@ -518,7 +555,7 @@ table typed_stats:
         "min(ident)",
         "max(doc)",
         "max(anything)",
-        "median(money)",
+        "median(label)",
         "variance(money)",
         "quantile(day, 0.5)",
     ] {

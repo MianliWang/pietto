@@ -3,7 +3,7 @@
 //! `_inspection.inspect_job`, `_retirement.retire_generation`,
 //! `_reference_sink.create_reference_sink`, `_saved_read` (new_consumer_identity,
 //! release_saved_read) and `_publication.publish_saved_generation`. Each returns `("ok", *fields)` or
-//! `("request", *failure)`; the Python shell builds its own frozen dataclasses from the fields,
+//! `("request", Failure)`; the Python shell builds its own frozen dataclasses from the fields,
 //! so the public types stay the package's. Only the reference sink exists off Unix (the job
 //! store imports fcntl; pietto-execution refuses a sink root there as Python does).
 #[cfg(unix)]
@@ -187,6 +187,8 @@ pub(crate) fn inspect_job<'py>(
                     ranges(&g.holes)?,
                     g.observed_end,
                     PyTuple::new(py, &g.closings)?,
+                    PyTuple::new(py, &g.notes)?,
+                    crate::execution::py_row_security(py, &g.row_security)?,
                 )
                     .into_bound_py_any(py)
             })

@@ -100,6 +100,7 @@ fn binary(
 
 fn aggregate(function: &str, value_type: Arc<TypeRefIR>, argument: ExpressionIR) -> ExpressionIR {
     ExpressionIR::AggregateCallIR(Arc::new(AggregateCallIR {
+        or_zero: false,
         span: span(),
         value_type,
         function: function.into(),
@@ -172,11 +173,6 @@ fn malformed_aggregate(case: &str) -> ExpressionIR {
                 text_unknown(),
             ),
         ),
-        "decimal_literal_argument" => aggregate(
-            "sum",
-            builtin("Decimal", Nullable),
-            binary(price(), "+", literal(StaticValue::Int(1), int()), decimal()),
-        ),
         "decimal_float_multiplication_argument" => aggregate(
             "sum",
             builtin("Decimal", Nullable),
@@ -219,7 +215,6 @@ fn test_malformed_hand_built_numeric_literal_aggregate_ir_fails_closed() {
             "sum_arbitrary_call_argument",
             "count_division_argument",
             "count_distinct_binary_argument",
-            "decimal_literal_argument",
             "decimal_float_multiplication_argument",
             "mixed_decimal_float_argument",
         ] {

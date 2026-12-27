@@ -22,7 +22,8 @@ use crate::_project::package_load_plan::{
 };
 use crate::_project::package_loader::{_oversize_error, PACKAGE_CONTENT_DOMAIN};
 use crate::_project::package_manifest::{
-    _PACKAGE_MANIFEST_BYTE_LIMIT, _PACKAGE_MANIFEST_FILENAME, _validate_typed_root_package_assets,
+    _PACKAGE_MANIFEST_BYTE_LIMIT, _PACKAGE_MANIFEST_FILENAME, _normalize_package_manifest_at_path,
+    _validate_typed_root_package_assets, PackageCoordinate, PackageIdentity,
     TypedRootPackageAssetCatalog,
 };
 
@@ -75,6 +76,22 @@ pub enum PackageStreamError {
     Rejected(Vec<Arc<ProjectDiscoveryError>>),
 }
 
+/// The stream of one package: `manifest`, then each asset's path and bytes in manifest order.
+/// Its SHA-256 is the package's pin ([`crate::_project::package_loader::_compute_package_content_sha256`]).
+#[must_use]
+pub fn _encode_package_stream(manifest: &[u8], assets: &[(&str, &[u8])]) -> Vec<u8> {
+    let records =
+        std::iter::once((_PACKAGE_MANIFEST_FILENAME, manifest)).chain(assets.iter().copied());
+    let mut stream = PACKAGE_CONTENT_DOMAIN.to_vec();
+    for (path, content) in records {
+        for field in [path.as_bytes(), content] {
+            stream.extend_from_slice(&(field.len() as u64).to_be_bytes());
+            stream.extend_from_slice(field);
+        }
+    }
+    stream
+}
+
 /// One decoded package: its typed catalog and the stream's bytes of each file. The fields are
 /// private and read through accessors, so only `_decode_package_stream` builds one and no holder
 /// can change a file after decoding: only decoded bytes are written.
@@ -120,11 +137,7 @@ pub fn _decode_package_stream<'a>(
     if stream.len() > _PACKAGE_STREAM_BYTE_LIMIT {
         return Err(PackageStreamError::TooLarge);
     }
-    let digest: String = Sha256::digest(stream)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    if digest != occurrence.content_digest_pin {
+    if digest(stream) != occurrence.content_digest_pin {
         return Err(PackageStreamError::PinMismatch);
     }
     let malformed = |stage| Err(PackageStreamError::Malformed(stage));
@@ -208,6 +221,42 @@ pub fn _decode_package_stream<'a>(
         manifest,
         assets,
     })
+}
+
+/// The coordinate that a stream's manifest states, when the stream is within the size limit, its
+/// SHA-256 is `pin` and it starts with a valid manifest; else `None`. Not a decoder: a stream that
+/// has the coordinate may still be refused by [`_decode_package_stream`].
+#[must_use]
+pub fn _package_stream_coordinate(
+    stream: &[u8],
+    pin: &str,
+    frames: u32,
+) -> Option<PackageCoordinate> {
+    if stream.len() > _PACKAGE_STREAM_BYTE_LIMIT || digest(stream) != pin {
+        return None;
+    }
+    let mut rest = stream.strip_prefix(PACKAGE_CONTENT_DOMAIN)?;
+    let (path, bytes) = next_record(&mut rest).ok()??;
+    if path != _PACKAGE_MANIFEST_FILENAME.as_bytes() {
+        return None;
+    }
+    let manifest =
+        _normalize_package_manifest_at_path(_PACKAGE_MANIFEST_FILENAME, bytes, frames).manifest?;
+    Some(PackageCoordinate {
+        identity: Arc::new(PackageIdentity {
+            namespace: manifest.namespace.clone(),
+            name: manifest.name.clone(),
+        }),
+        exact_version: manifest.version.clone(),
+    })
+}
+
+/// The SHA-256 of `stream` in lowercase hex.
+fn digest(stream: &[u8]) -> String {
+    Sha256::digest(stream)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// One `(path, content)` record of a stream.

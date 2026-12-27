@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from pietto.execution._handle import RowSecurity
 from pietto.execution._workspace import WorkspaceRef, _native
 
 __all__ = ["GenerationObservation", "JobObservation", "inspect_job"]
@@ -11,7 +12,10 @@ __all__ = ["GenerationObservation", "JobObservation", "inspect_job"]
 
 @dataclass(frozen=True, slots=True)
 class GenerationObservation:
-    """RECORDED metadata for one generation; it is not execution authority."""
+    """RECORDED metadata for one generation; it is not execution authority.
+
+    ``notes`` holds the ``Outcome.notes`` of the attempts in ``closings``, each
+    word once, and ``row_security`` their ``Outcome.row_security``."""
 
     identity: str
     route: str
@@ -22,6 +26,8 @@ class GenerationObservation:
     holes: tuple[tuple[int, int], ...]
     observed_end: int | None
     closings: tuple[str, ...]
+    notes: tuple[str, ...] = ()
+    row_security: tuple[RowSecurity, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

@@ -6,10 +6,10 @@ graftable! {
     pietto_plan::_project::project_sql_emission_parameters::SQLLiteral { original, site, value }
     pietto_plan::_project::project_sql_emission_parameters::SQLNull { original, site }
     pietto_plan::_project::project_sql_emission_parameters::SQLParameter { original, site, fixed, r#use }
-    pietto_plan::_project::project_sql_emission_parameters::SQLAnchor { original, physical_type, operand }
+    pietto_plan::_project::project_sql_emission_parameters::SQLAnchor { original, physical_type, operand, label }
     pietto_plan::_project::project_sql_emission_parameters::SQLUnary { original, operand }
     pietto_plan::_project::project_sql_emission_parameters::LiteralOrigin { value, export, terminal }
-    pietto_plan::_project::project_sql_plan::Raised { class, message }
+    pietto_plan::_project::project_sql_plan::Raised { class, message, column }
     pietto_plan::_project::project_sql_plan::SelectDef { raw, join_clauses, where_clause, group_by_clause, satisfying_clause, qualify_clause, let_clause, select_items }
     pietto_plan::_project::project_sql_plan::ProjectSQLPlanBlocker { position, kind, owner, evidence, site }
     pietto_plan::_project::project_sql_plan::ProjectSQLPlanUnavailable { completed, analysis_bundle, selected_owner, blockers, plan }
@@ -38,7 +38,7 @@ graftable! {
     pietto_plan::_project::project_sql_plan::CompiledSQLSource { r#ref, source }
     pietto_plan::_project::project_sql_plan::CompiledLiteralPosition { owner, role, literal, expression, ancestry }
     pietto_plan::_project::project_sql_plan::CompiledLiteralSite { r#ref, position, disposition, reason }
-    pietto_plan::_project::project_sql_plan::CompiledLiteralSlot { r#ref, site, tag }
+    pietto_plan::_project::project_sql_plan::CompiledLiteralSlot { r#ref, site, tag, decimal }
     pietto_plan::_project::project_sql_plan::CompiledBindUse { slot, expression }
     pietto_plan::_project::project_sql_plan::CompiledFixedValue { slot, tag, value }
     pietto_plan::_project::project_sql_plan::CompiledFixedEnvelope { values }
@@ -49,9 +49,9 @@ graftable! {
     pietto_plan::_project::project_sql_plan::CompiledSQLAggregateRisk { r#ref, aggregation, source }
     pietto_plan::_project::project_sql_plan::CompiledSQLCollect { r#ref, block, export, r#use, producer, children, captures }
     pietto_plan::_project::project_sql_plan::CompiledSQLUnnest { r#ref, owner, position, source, fields, outputs, layout, collect }
-    pietto_plan::_project::project_sql_plan::CompiledSQLPlan { ir, scope, references, definitions, sources, ports, exports, expressions, expression_identities, literal_policy, literal_sites, literal_slots, fixed_envelope, parameter_uses, single_matches, single_match_proofs, all_single_matches, all_single_match_proofs, aggregate_evidence, aggregate_risks, window_policies, semantic_references, parameters, collects, unnests }
+    pietto_plan::_project::project_sql_plan::CompiledSQLPlan { proven, ir, scope, references, definitions, sources, ports, exports, expressions, expression_identities, literal_policy, literal_sites, literal_slots, fixed_envelope, parameter_uses, single_matches, single_match_proofs, all_single_matches, all_single_match_proofs, aggregate_evidence, aggregate_risks, window_policies, semantic_references, parameters, collects, unnests }
     pietto_plan::_project::project_sql_plan_aggregation::ProjectSQLAggregationAuthority { source, mode, context, properties, keys, aggregates, key_references, argument_references, output_keys, outputs, risks, satisfying, satisfying_references }
-    pietto_plan::_project::project_sql_plan_aggregation::ProjectSQLAggregation { r#ref, block, definition, authority, mode, keys, aggregates, inputs, results, empty_input }
+    pietto_plan::_project::project_sql_plan_aggregation::ProjectSQLAggregation { r#ref, block, definition, authority, mode, keys, aggregates, inputs, results, empty_input, sets }
     pietto_plan::_project::project_sql_plan_aggregation::ProjectSQLGroupKey { r#ref, aggregation, position, source, reference, input, result }
     pietto_plan::_project::project_sql_plan_aggregation::ProjectSQLAggregate { r#ref, aggregation, position, source, arguments, order_by, result, value_type }
     pietto_plan::_project::project_sql_plan_aggregation::ProjectSQLAggregateSite { r#ref, owner, block, role, ordinal, occurrence, expression, aggregation, authority, evidence, references }
@@ -115,9 +115,9 @@ graftable! {
     pietto_plan::_project::project_sql_plan_joins::ProjectSQLSingleMatch { r#ref, source, request, assessment, joins, input_pairs, proofs, diagnostic, downstream_enforcement_required }
     pietto_plan::_project::project_sql_plan_joins::ProjectSQLSingleMatchProof { r#ref, obligation, parent, source, joins, producers, children }
     pietto_plan::_project::project_sql_plan_joins::ProjectSQLJoinDemand { r#ref, subject, kind, witness, origin }
-    pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralPosition { definition, owner, context, context_ref, role, literal, ancestry, value_type, evidence, expression }
+    pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralPosition { definition, owner, context, context_ref, role, literal, ancestry, value_type, types, evidence, expression }
     pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralSite { r#ref, position, span, disposition, reason }
-    pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralSlot { r#ref, site, value_type, tag }
+    pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralSlot { r#ref, site, value_type, tag, decimal }
     pietto_plan::_project::project_sql_plan_literals::ProjectSQLFixedLiteralValue { r#ref, slot, tag, value }
     pietto_plan::_project::project_sql_plan_literals::ProjectSQLBindUse { r#ref, slot, expression }
     pietto_plan::_project::project_sql_plan_literals::ProjectSQLFixedEnvelope { scope, policy, slots, values }
@@ -139,7 +139,7 @@ graftable! {
     pietto_plan::_project::project_sql_plan_requirements::ProjectSQLDemandFamilyReport { family, entries }
     pietto_plan::_project::project_sql_plan_requirements::ProjectSQLRequirementSummary { demand_count, families, original_proved, enforcement_required, pending_realizations, aggregate_evidence, target }
     pietto_plan::_project::project_sql_plan_requirements::ProjectSQLRequirementIndexes { by_ref, by_subject, by_definition, by_stage, by_input_use, by_family, originals, outgoing, incoming }
-    pietto_plan::_project::project_sql_plan_requirements::ProjectSQLRequirementReport { source_verification, plan, completed, analysis_bundle, selected_owner, literal_policy, envelope, diagnostics, input_uses, entries, links, single_matches, hidden_realizations, aggregate_evidence, indexes, summary }
+    pietto_plan::_project::project_sql_plan_requirements::ProjectSQLRequirementReport { source_verification, plan, completed, analysis_bundle, selected_owner, literal_policy, envelope, diagnostics, input_uses, entries, links, single_matches, hidden_realizations, aggregate_evidence, indexes, summary, proven }
     pietto_plan::_project::project_sql_plan_requirements::SubjectKinds { stage_ports, blocks }
     pietto_plan::_project::project_sql_plan_requirements::ProjectSQLRequirementVerification { report, source_verification, issues }
     pietto_plan::_project::project_sql_plan_requirements::ProjectSQLRequirementInspection { verification, report }
@@ -181,7 +181,7 @@ graftable! {
     pietto_plan::_project::project_sql_plan_source_maps::Route { kind, node, observed, evidence, path, hop }
     pietto_plan::_project::project_sql_plan_source_maps::_SourceTables { composition_routes, predicate_routes, members_by_node, uses, sources, windows, declarations, imports, exports, references, references_by_node, provenance }
     pietto_plan::_project::project_sql_plan_source_maps::ProjectSQLSourceMapIndexes { origins, subjects, associations, by_site, by_source, occurrences, reverse, antecedents, dependents }
-    pietto_plan::_project::project_sql_plan_source_maps::ProjectSQLSourceMap { source_verification, plan, literal_policy, envelope, diagnostics, sources, sites, entries, subjects, associations, legacy_positions, links, indexes }
+    pietto_plan::_project::project_sql_plan_source_maps::ProjectSQLSourceMap { source_verification, plan, literal_policy, envelope, diagnostics, sources, sites, entries, subjects, associations, legacy_positions, links, indexes, proven }
     pietto_plan::_project::project_sql_plan_source_maps::ProjectSQLSourceMapVerification { source_map, source_verification, issues }
     pietto_plan::_project::project_sql_plan_source_maps::ProjectSQLSourceExplanation { root, transitive, visited, origins, associations, links }
     pietto_plan::_project::project_sql_plan_source_maps::ProjectSQLSourceMapInspection { verification, source_map }
@@ -191,7 +191,7 @@ graftable! {
     pietto_plan::_project::project_sql_plan_target_assessment::ProjectSQLTargetAspect { position, ordinal, entry, proposition, lookup, outcomes }
     pietto_plan::_project::project_sql_plan_target_assessment::ProjectSQLTargetDemand { position, entry, aspects, posture }
     pietto_plan::_project::project_sql_plan_target_assessment::ProjectSQLTargetSummary { demand_count, aspect_count, query_count, posture, categories, pending_realizations, original_obligations, input_issues, catalog_residuals }
-    pietto_plan::_project::project_sql_plan_target_assessment::ProjectSQLTargetAssessment { source_verification, request, report_verification, report, demands, aspects, lookups, by_demand, uses, summary }
+    pietto_plan::_project::project_sql_plan_target_assessment::ProjectSQLTargetAssessment { source_verification, request, report_verification, report, demands, aspects, lookups, by_demand, uses, summary, proven }
     pietto_plan::_project::project_sql_plan_target_assessment::ProjectSQLTargetAssessmentVerification { assessment, source_verification, request, issues }
     pietto_plan::_project::project_sql_plan_target_assessment::ProjectSQLTargetAssessmentInspection { verification, assessment }
     pietto_plan::_project::project_sql_plan_target_mapping::ProjectSQLTargetProposition { kind, witness, key, gap }
@@ -218,7 +218,7 @@ graftable! {
     pietto_plan::_project::project_sql_plan_windows::CompiledWindowSpecification { r#ref, frame }
     pietto_plan::_project::project_sql_plan_windows::CompiledWindowPolicy { r#ref, window, specification }
     pietto_project_core::_project::model::ProjectModuleRowFieldIdentity { owner, kind, field_position, name }
-    pietto_project_core::_project::model::ProjectResolvedType { name, kind, symbol, nested }
+    pietto_project_core::_project::model::ProjectResolvedType { name, kind, symbol, nested, digits }
     pietto_project_core::_project::module_catalog::ProjectDeclarationOccurrence { identity, module_position, declaration_position, definition, let_position, authored_block, table_function, unnest, unnest_position }
     pietto_project_core::_project::project_completed_semantics::ProjectConcreteCompletedSemanticResult { roots, single_match_requests, single_matches, semantic_result, verification, completion, effective_outputs, diagnostics, ok }
     pietto_project_core::_project::module_attribution::ProjectModuleOriginPath { owning_module_path, namespace, declaration_kind, local_name, target_occurrence, local_occurrence, import_occurrence, hops }

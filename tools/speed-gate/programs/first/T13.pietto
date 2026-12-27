@@ -1,0 +1,15 @@
+from "binding.pietto" import source customer, source orders
+from "types.pietto" import relationship OrderCustomer
+
+query t13_counts:
+    from customer
+    let o = orders
+    left join o on OrderCustomer(o, customer) and o.o_comment not like "%special%requests%"
+    group by customer.c_custkey
+    select c_custkey = customer.c_custkey, c_count = count(o.o_orderkey)
+
+query t13:
+    from t13_counts
+    group by c_count
+    select c_count, custdist = count()
+    order by custdist desc, c_count desc

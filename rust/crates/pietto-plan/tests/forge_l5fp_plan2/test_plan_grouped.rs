@@ -329,7 +329,7 @@ fn group_source(visible: &[(&str, &str)], keys: &[&str]) -> String {
         .collect();
     let grouped: String = keys.iter().map(|key| format!("        {key}\n")).collect();
     format!(
-        "shape Row:\n    id: Int\n    key: Int | None\nsource lhs: Row = postgres.table(\"lhs\")\nsource rhs: Row = postgres.table(\"rhs\")\nquery result:\n    from lhs\n    let r = rhs\n    left join r on lhs.id == r.id\n    group by:\n{grouped}    select:\n{selected}        total = count()\n"
+        "shape Row:\n    id: Int\n    key: Int | None\n    id_key = unique(id)\nsource lhs: Row = postgres.table(\"lhs\")\nsource rhs: Row = postgres.table(\"rhs\")\nquery result:\n    from lhs\n    let r = rhs\n    left join r on lhs.id == r.id\n    group by:\n{grouped}    select:\n{selected}        total = count()\n"
     )
 }
 
@@ -474,11 +474,13 @@ fn test_plan_grouped_composition_reads_hidden_key_and_all_aggregates() {
             // `replace(fact, grouped=False)`.
             let mut forged = (*fact).clone();
             forged.grouped = false;
-            assert_py_err!(
-                forged.__post_init__(&roots.ast),
-                ValueError,
-                "Global aggregate composition"
-            );
+            let checks = forged.__post_init__(&roots.ast);
+            if matches!(fact.expression, pietto_ast::ast_nodes::Expr::LiteralExpr(_)) {
+                // A constant stands beside an aggregate of all rows too.
+                checks.expect("a constant output");
+            } else {
+                assert_py_err!(checks, ValueError, "Global aggregate composition");
+            }
             checked += 1;
         }
     }
@@ -577,4 +579,30 @@ fn test_unknown_aggregate_group_key_fails_closed() {
         )
         .expect("structure")
     );
+}
+
+/// A RIGHT JOIN gives every factor of its left side a new one, whose source is the factor before, so
+/// after `n` of them a factor has a chain of `n` sources. The check of the composed JOINs compares
+/// each factor of the chain once: twice the JOINs are about four times the factors.
+#[test]
+fn composed_joins_compare_each_factor_once() {
+    let compared = |joins: usize| {
+        let count = || {
+            let calls = pietto_semantic::forge_counters::calls();
+            *calls.get("ComposedFactors.matches").unwrap_or(&0)
+        };
+        let lines = |line: fn(usize) -> String| (0..joins).map(line).collect::<String>();
+        let source = format!(
+            "shape Row:\n    id: Int\n    id_key = unique(id)\n\
+             source rows: Row = postgres.table(\"rows\")\n\
+             query result:\n    from rows\n{}{}    select:\n        id = rows.id\n",
+            lines(|i| format!("    let x{i} = rows\n")),
+            lines(|i| format!("    right join x{i} on rows.id == x{i}.id\n")),
+        );
+        let before = count();
+        forge::roots(&format!("composed_joins_{joins}"), &source);
+        count() - before
+    };
+    let (some, more) = (compared(6), compared(12));
+    assert!(some > 0 && more <= 5 * some, "{some} -> {more} factors");
 }

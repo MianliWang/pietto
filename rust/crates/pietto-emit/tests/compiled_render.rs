@@ -189,7 +189,8 @@ fn rendered_line(ast: &Ast, at: &str, query: Arc<CompiledSQLQuery>) -> String {
 
 fn plan_of(raw: &str) -> Arc<CompiledSQLPlan> {
     let port = CompletionPortImpl;
-    let (description, _) = decode(raw.as_bytes()).expect("golden payload decodes");
+    let (description, _) =
+        decode(crate::recorded_orders::placed(raw).as_bytes()).expect("golden payload decodes");
     let root = CompiledProjectInput::new(Arc::new(description), Arc::new(Accepted)).expect("root");
     let completed = derive_compiled_semantics(&port, &root, &[], None).expect("derive");
     let ir = build_compiled_query_block_ir(&completed).expect("ir");
@@ -233,6 +234,7 @@ fn lines(raw: &str) -> Vec<String> {
         premises: premises(&plan),
         bindings: Vec::new(),
         origin_subjects: Default::default(),
+        access: Vec::new(),
         scalar_meaning: None,
         report: None,
     });
@@ -270,12 +272,15 @@ fn lines(raw: &str) -> Vec<String> {
             request: request.clone(),
             units: vec![Unit::Values(body)],
             nodes: 0,
+            written: Default::default(),
         });
         out.push(rendered_line(&ast, &at, query));
     }
     if bodies.len() > 1 {
         let query = Arc::new(CompiledSQLQuery {
             request: request.clone(),
+            // No VALUES reads another, and a statement leaves out what nothing reads.
+            written: std::sync::OnceLock::from(bodies.clone()),
             units: bodies,
             nodes: 0,
         });

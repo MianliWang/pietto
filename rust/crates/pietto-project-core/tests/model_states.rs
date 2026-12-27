@@ -53,6 +53,7 @@ fn resolved_types() {
         kind: ProjectResolvedTypeKind::Builtin,
         symbol: None,
         nested: None,
+        digits: Default::default(),
     };
     assert_eq!(builtin.__post_init__(), Ok(()));
     let nested = ProjectResolvedType {
@@ -110,6 +111,7 @@ fn result_roles_require_facts() {
                 kind: ProjectResolvedTypeKind::Builtin,
                 symbol: None,
                 nested: None,
+                digits: Default::default(),
             }),
             nullability: ProjectRowFieldNullability::NonNull,
             field_def: None,

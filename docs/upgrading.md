@@ -94,7 +94,7 @@ These statements now fail, on MySQL where nothing else is said, instead of givin
 
 To leave such rows out, [filter them](release-notes.md#a-where-keeps-a-mysql-row-from-failing-the-statement)
 in the table that divides or before it: `where quantity != 0` is enough, also where a
-later query tests the quotient. A filter that reads another relation (`any`, `in`),
+later query tests the quotient. On MySQL a filter that reads another relation (`any`, `in`),
 a parameter or another table's column [is not](language.md#filtered-values): write the
 `nullif` there. MySQL can also compute, and fail for, a column that no later query reads. A `Decimal` `/` by 0 still gives None on MySQL, and fails on
 PostgreSQL. DuckDB has the same date limit.
@@ -297,6 +297,41 @@ On DuckDB [one `range` frame](release-notes.md#count-every-row-of-a-duckdb-range
   computes its argument. Under a tight `resource_limits.sql_bytes`, such a
   project query that verified before can be BLOCKED
   ([against 0.2.2](release-notes.md#breaking-changes-and-repairs-against-022)).
+- **Premises of the server routes (after `0.2.8`).** Replace `verify_keys` on
+  `PostgresDeploymentPremise` and `MySQLDeploymentPremise`: `verify_keys=False`
+  is `verify="trust"`, and `verify_keys=True` is `verify="data"`, which also
+  checks the fields that are never `None`. The new default, `verify="catalog"`,
+  refuses an attempt whose query relies on a NOT NULL or a unique key that the
+  database's catalog does not prove ([Premise
+  verification](execution.md#premise-verification)).
+- **Workspaces (after `0.2.8`).** `create_workspace` now creates a workspace of
+  format v8, which keeps [why a run
+  failed](execution.md#why-a-saved-or-relayed-run-failed). An earlier Pietto
+  refuses it with `PIE-R1009`, so let each environment use workspaces of its
+  own. A v7 workspace still opens.
+- **Exact numbers (after `0.2.8`).** A number with a dot is an exact `Decimal`:
+  `0.5` was a `Float`. A result of such numbers, `Int` and `Decimal` values
+  reaches Python as `decimal.Decimal`. Beside a `Float` its value is the same as
+  before. So is that of a quotient such as `5.0 / 9`, except in a MySQL file, which
+  cut it to about nine decimal places and now reads the nearest binary value; a
+  `Float` compared with such a quotient there can change sides. Where a query needs the
+  binary value itself, write `Float(0.5)`: in a SQLite single file, which has no
+  `Decimal`, and for a saved result whose column must stay a `Float` ([Number
+  literals](language.md#number-literals)).
+- **The place of `None` in an order (after `0.2.8`).** `None` sorts last in both
+  directions on every target. Review each ascending `order by` for MySQL and each
+  descending one for the other targets whose key may be `None`, in relations,
+  windows and `string_agg`, above all beside a `limit` or a `row_number()`; write
+  `nulls first` after the key to keep the old rows
+  ([The place of `None` in an order](language.md#the-place-of-none-in-an-order)).
+- **Rows that tie in an order (after `0.2.8`).** A `limit`, a `row_number`,
+  `ntile`, `lag`, `lead`, `first_value`, `last_value` or `nth_value` window, an
+  aggregate over a `rows` frame, a `string_agg` and a `collect` are refused where
+  the rows that tie in their order could change the result, with PIE-S2389,
+  PIE-S2104 or PIE-S2804. Check each project; each message names the fields that
+  end the order. The rows of a query that you change this way are among those that
+  it could return before
+  ([Rows that tie in an order](language.md#rows-that-tie-in-an-order)).
 - **DuckDB contracts (`0.2.3`).** A DuckDB emission contract names release
   `2.0.1`; one that names `2.0.0` is BLOCKED with PIE-B1003
   `target_release_mismatch`.
@@ -309,8 +344,8 @@ On DuckDB [one `range` frame](release-notes.md#count-every-row-of-a-duckdb-range
   ([project relation columns](spec/project-relation-columns-v1.md)).
   `pietto.project-explain.v1`, the evaluation of `[capability_environment]`,
   whose structure alone is still checked, and the pg_trgm and pgvector
-  catalogs are gone; to pin a package, compute its digest with the
-  [digest script](project-package.md#laying-out-a-package-root-project).
+  catalogs are gone; to pin a package, use
+  [`pietto package pack`](project-package.md#laying-out-a-package-root-project).
 - **Package-root projects (`0.2.5`).** `check --project` checks a
   `schema_version = 4` root with its whole package tree, which `0.2.4`'s
   `explain --project` parsed without checking, so run it once. A root may

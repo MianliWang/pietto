@@ -24,7 +24,7 @@ use pietto_exec::_project::project_execution_binding_verification::atoms_eq;
 use pietto_exec::_project::project_execution_template::{
     ExecutionBinding, ExecutionTemplate, bind_values, describe_compiled_binding, named_values,
 };
-use pietto_plan::_project::project_sql_emission_parameters::PyValue;
+use pietto_plan::_project::project_sql_emission_parameters::{DecimalValue, PyValue};
 use pietto_project_base::_project::project_compiled_schema::{Value as CompiledValue, content_pin};
 
 /// `dataclasses` equality of two job records (every field compared).
@@ -269,6 +269,7 @@ fn test_stale_epoch_is_rejected_at_the_write_boundary() {
         route: "postgres_rows".to_owned(),
         isolation: "stable".to_owned(),
         binding: Arc::clone(&g.binding),
+        reason: Default::default(),
     };
     raises_store(
         s::record_not_executed(&forged, &handle, &op()),
@@ -755,7 +756,7 @@ fn test_record_and_size_bounds_fail_closed() {
     let before = s::job_record(&ws, &g.job).unwrap();
     raises_store(
         s::open_attempt(&g.publisher, &g.generation, &g.binding, &op()),
-        "STORE_LIMIT",
+        "GENERATION_ATTEMPT_LIMIT",
     );
     // MAX_VECTOR_BYTES: a Text value whose stored vector passes the bound.
     let text = &built("\"seed\"").template;
@@ -1055,6 +1056,35 @@ fn test_a_binding_with_parameters_stores_typed_values_and_their_description() {
     );
     s::restated(&template, &rebound, &[], Some(&saved)).unwrap();
     verify_store(&ws).unwrap();
+}
+
+/// A saved job keeps the number of a Decimal slot: the same number, written with more digits,
+/// restates it, and another number does not.
+#[test]
+fn test_a_saved_binding_holds_the_number_of_its_decimal_slot() {
+    let decimal = |text: &str| match pyvalue::decimal::DecimalValue::parse(&text.into()) {
+        Ok(pyvalue::decimal::DecimalValue::Finite(number)) => {
+            PyValue::Decimal(DecimalValue::Finite(number))
+        }
+        other => panic!("{text}: {other:?}"),
+    };
+    let source = forge::SMALL_SOURCE.replace("id > 1", "id > 1.50");
+    let template = forge::compiled_template(&source).template;
+    let ws = workspace("decimal-slot");
+    let choice = vec![("Decimal", decimal("2.5"))];
+    let made = job_with_generation(&ws, &template, &choice, "postgres_rows");
+    verify_store(&ws).unwrap();
+    let saved = s::bind_record(&ws, &made.job, &template, &made.record).unwrap();
+    for same in ["2.5", "2.500"] {
+        s::restated(&template, &saved, &[decimal(same)], None).unwrap();
+    }
+    for other in [decimal("2.51"), int(2)] {
+        raises_store_re(
+            s::restated(&template, &saved, &[other], None),
+            // `saved_binding_mismatch` in Python.
+            "^BINDING_VECTOR$",
+        );
+    }
 }
 
 /// `json.dumps(text)[1:-1]` of an ASCII text: the text as a JSON string body.

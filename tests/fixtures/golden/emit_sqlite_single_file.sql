@@ -17,7 +17,7 @@ SELECT
 FROM `accounts`
 WHERE ((`accounts`.`name` >= 'M') OR (`accounts`.`name` = 'O''Neil `é`')) AND (NOT (`accounts`.`score` < 0.5))
 ORDER BY
-    `accounts`.`score` DESC NULLS FIRST,
+    `accounts`.`score` DESC NULLS LAST,
     `accounts`.`name` ASC NULLS LAST,
     `accounts`.`id` ASC NULLS LAST
 LIMIT 20;
@@ -28,13 +28,13 @@ SELECT
     COUNT(*) AS `accounts`,
     COUNT(`accounts`.`score`) AS `scored`,
     MIN(`accounts`.`id`) AS `low`,
-    MAX(`accounts`.`score`) AS `high`
+    MAX(`accounts`.`score`) + 0 AS `high`
 FROM `accounts`
 WHERE `accounts`.`region` IS NOT NULL
 GROUP BY
     `accounts`.`region`
 ORDER BY
-    COUNT(*) DESC NULLS FIRST,
+    COUNT(*) DESC NULLS LAST,
     `accounts`.`region` ASC NULLS LAST;
 
 -- totals

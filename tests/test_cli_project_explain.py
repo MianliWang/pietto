@@ -81,6 +81,7 @@ shape Order:
     customer_id: Int
     note: Text | None
     status: Status
+    id_key = unique(id)
 source orders: Order = postgres.table("orders")
 
 query flat:
@@ -216,6 +217,28 @@ def test_schema2_project_writes_relation_columns_in_json_and_text(
         b"    note: Text kind=builtin nullability=nullable\n"
     )
     assert text_output.err.decode() == _diagnostic_lines(document)
+
+
+def test_a_None_output_has_an_unknown_type_beside_the_set_that_types_it(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    source = (
+        "shape Row:\n    id: Int\n    name: Text\n\n"
+        'source rows: Row = postgres.table("rows")\n\n'
+        "query named:\n    from rows\n    select id, name\n\n"
+        "query rest:\n    from rows\n    select id, name = None\n\n"
+        "query both:\n    union all named, rest\n"
+    )
+    root = _schema2_project(tmp_path, source)
+    assert cli.main(["explain", "--project", str(root)]) == 0
+    assert capsys.readouterr().out.splitlines()[3:] == [
+        "main.pietto query rest",
+        "  id: Int kind=builtin nullability=non_null",
+        "  name: None kind=unknown nullability=nullable",
+        "main.pietto query both",
+        "  id: Int kind=builtin nullability=non_null",
+        "  name: Text kind=builtin nullability=nullable",
+    ]
 
 
 @pytest.mark.parametrize(

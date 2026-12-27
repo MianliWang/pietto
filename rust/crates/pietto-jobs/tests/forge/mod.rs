@@ -12,6 +12,7 @@
 
 pub mod store_verification;
 
+use pietto_exec::_project::project_execution::Verify;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -66,11 +67,19 @@ pub fn scratch(tag: &str) -> PathBuf {
         )
     };
     let base = std::env::var_os("TMPDIR").map_or_else(target, PathBuf::from);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let dir = base.join(format!("forge-jobs-{tag}-{}-{n}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("scratch dir");
-    dir
+    std::fs::create_dir_all(&base).expect("scratch base");
+    // The unit test binary holds this module twice, each with a `NEXT` of its own.
+    loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = base.join(format!("forge-jobs-{tag}-{}-{n}", std::process::id()));
+        match std::fs::create_dir(&dir) {
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            made => {
+                made.expect("scratch dir");
+                return dir;
+            }
+        }
+    }
 }
 
 /// `_pietto_results_product.source("postgres")` with `where id > 1` (the bind-safe slot), as
@@ -412,6 +421,7 @@ pub fn compiled_template_of(source: &str, contract: &str, refined: bool) -> Buil
         &"contract.json".into(),
         &[],
         "bind-safe",
+        "v2",
     )
     .expect("emit_live");
     let Outcome::EmissionOutcome(emitted) = &outcome else {
@@ -766,7 +776,7 @@ pub fn pg_owner(
         route: "postgres_rows".to_owned(),
         profile: "finite_pg_v1".to_owned(),
         basis: "EXPLICIT_MANAGED_DEPLOYMENT_PREMISE".to_owned(),
-        verify_keys: false,
+        verify: Verify::Trust,
     });
     let limits = ex::ExecutionLimits {
         batch_rows,
@@ -908,7 +918,7 @@ pub fn qualified(directory: &Path) -> bool {
 /// The database name of the runtime owners whose service read the forge seam controls.
 pub const CONTROLLED_DATABASE: &str = "pietto_forge_controlled";
 
-/// `_pietto_jobs_public_cases.SavedResultCase`: one completed v7 capture.
+/// `_pietto_jobs_public_cases.SavedResultCase`: one completed v8 capture.
 pub struct SavedResultCase {
     pub workspace: Arc<w::Workspace>,
     pub template: Arc<ExecutionTemplate>,
@@ -956,6 +966,7 @@ pub fn public_capture(
         "postgres_rows",
         controlled_access(),
         vec!["public".to_owned(), "pg_catalog".to_owned()],
+        pietto_exec::_project::project_execution::Verify::Trust,
         ex::ExecutionLimits {
             batch_rows: 2,
             seconds: 600.0,
@@ -965,6 +976,8 @@ pub fn public_capture(
         values.to_vec(),
         None,
         supported().clone(),
+        None,
+        None,
     )
 }
 
@@ -1012,7 +1025,7 @@ pub fn completed_saved_result_rows(
         &directory.join("workspace"),
         &template,
         &values,
-        w::FORMAT_V7,
+        w::FORMAT_V8,
     );
     stored.publisher.close().expect("publisher.close");
     let Store {

@@ -1,0 +1,45 @@
+# percentile_cont by hand: median and quantile refuse a Decimal (S2314), Float(Decimal) is refused
+# (only Int-to-Float), so the two neighbouring ranks are joined and interpolated:
+# position = f * (n - 1), written with f = 5/10 and 9/10 in Int arithmetic.
+from "binding.pietto" import source orders
+
+query a14_ranked:
+    from orders
+    select:
+        o_orderpriority
+        o_totalprice
+        rn = row_number() window(partition by o_orderpriority order by o_totalprice)
+
+query a14_counts:
+    from orders
+    group by o_orderpriority
+    select o_orderpriority, n = count()
+
+query a14_pos:
+    from a14_counts
+    select:
+        o_orderpriority
+        n
+        m_lo = (n - 1) * 5 / 10 + 1
+        m_hi = min((n - 1) * 5 / 10 + 2, n)
+        m_frac = (n - 1) * 5 % 10
+        p_lo = (n - 1) * 9 / 10 + 1
+        p_hi = min((n - 1) * 9 / 10 + 2, n)
+        p_frac = (n - 1) * 9 % 10
+
+query a14:
+    from a14_pos
+    let a = a14_ranked
+    inner join a on a.o_orderpriority == a14_pos.o_orderpriority and a.rn == a14_pos.m_lo
+    let b = a14_ranked
+    inner join b on b.o_orderpriority == a14_pos.o_orderpriority and b.rn == a14_pos.m_hi
+    let c = a14_ranked
+    inner join c on c.o_orderpriority == a14_pos.o_orderpriority and c.rn == a14_pos.p_lo
+    let d = a14_ranked
+    inner join d on d.o_orderpriority == a14_pos.o_orderpriority and d.rn == a14_pos.p_hi
+    select:
+        o_orderpriority = a14_pos.o_orderpriority
+        orders = a14_pos.n
+        median_totalprice = a.o_totalprice + (b.o_totalprice - a.o_totalprice) * a14_pos.m_frac / 10
+        p90_totalprice = c.o_totalprice + (d.o_totalprice - c.o_totalprice) * a14_pos.p_frac / 10
+    order by a14_pos.o_orderpriority

@@ -17,11 +17,15 @@ use crate::semantic::aggregates::{
     aggregate_composition_leaves, child_expressions, composes_typed_aggregates,
     contains_semantic_aggregate, generator_aggregate_result_value_type, is_semantic_aggregate_call,
     semantic_aggregate_call_name, semantic_projection_aggregate_result_value_type,
+    with_quantile_digits,
 };
 use crate::semantic::capability_facts::value_error;
-use crate::semantic::expressions::{_unknown_field_diagnostic, infer_row_expression};
+use crate::semantic::expressions::{
+    _unknown_field_diagnostic, infer_row_expression, type_quantile_fraction,
+};
 pub use crate::semantic::group_by::DerivedRelation;
 use crate::semantic::group_by::{composed_aggregate_output_field, project_grouped_schema};
+use crate::semantic::member_reads::is_total;
 use crate::semantic::model::{
     ResolvedType, RowField, RowSchema, TypeKind, ValueType, ValueTypeKind,
 };
@@ -577,9 +581,9 @@ pub fn _populate_aggregate_value_types(
         }
         let function_name =
             semantic_aggregate_call_name(ast, expression).expect("an aggregate call is named");
-        let call = ast.get(call);
-        let arguments = call.arguments.iter().copied().chain(
-            call.aggregate_order_by
+        let node = ast.get(call);
+        let arguments = node.arguments.iter().copied().chain(
+            node.aggregate_order_by
                 .iter()
                 .map(|order| ast.get(*order).expression),
         );
@@ -591,6 +595,12 @@ pub fn _populate_aggregate_value_types(
             // `any` and `all` test the group.
             .or_else(|| generator_aggregate_result_value_type(&function_name, argument_type?));
         if let Some(result) = result {
+            let result = with_quantile_digits(ast, call, argument_type, result);
+            if let ("quantile", [_, fraction], Some(value)) =
+                (&*function_name, &*node.arguments, argument_type)
+            {
+                type_quantile_fraction(ast, *fraction, value, value_types);
+            }
             value_types.insert(expression, result);
         }
     }
@@ -811,7 +821,12 @@ pub fn is_key_value(
         match node {
             Expr::CallExpr(id) => {
                 let call = ast.get(id);
-                if is_semantic_aggregate_call(ast, node) || !call.aggregate_order_by.is_empty() {
+                // A total of a model measure has no visible aggregate in its
+                // argument. It still cannot become a private row binding.
+                if is_semantic_aggregate_call(ast, node)
+                    || is_total(ast, id.raw())
+                    || !call.aggregate_order_by.is_empty()
+                {
                     return false;
                 }
                 pending.extend(call.arguments.iter().copied());

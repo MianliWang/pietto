@@ -10,31 +10,49 @@
 #![allow(clippy::too_many_arguments)] // Python signatures kept (RS-6)
 
 mod change;
+mod checks;
 mod contract;
+mod describe;
+mod import;
+mod migrate;
+mod needed;
+pub mod package;
 
+use std::cell::OnceCell;
+use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub use import::{CompareFailure, CompareRequest, Compared, ResultFormat, SampleRow};
 use pietto_argparse::argparse::{
     Arg, ArgumentParser, Exit, Namespace, Nargs, Type, TypeError, Value,
 };
 use pietto_ast::ast_nodes::{Ast, Id, Script};
 use pietto_cli_text::_output_file::{is_owned_by_another_user, is_read_only, open_replacement};
 use pietto_cli_text::_terminal_text::_escapes;
-use pietto_cli_text::cli_json::{self, CliError, OutputStatus};
+use pietto_cli_text::cli_json::{self, ArtifactMembers, CliError, OutputStatus};
 pub use pietto_contract::columnar::{ColumnSchema, Format};
 use pietto_diag::errors::{Diagnostic, Severity, StrOrPath, path_str};
-use pietto_emit::_project::project_sql_emission_cli::{add_set_argument, settings, settings_error};
-use pietto_ir::ir::model::{FileRelationsIR, StaticValue};
+use pietto_emit::_project::project_sql_emission_cli::{
+    DEFAULT_RULES, add_set_argument, settings, settings_error,
+};
+use pietto_ir::ir::model::{FileRelationsIR, SourceSpan, StaticValue};
 use pietto_lsp::_lsp::realpath;
 use pietto_metadata::_metadata::serializer::SemanticMetadataFailureStage;
 use pietto_project::_project::constants::ConstantSetting;
 use pietto_project_core::_project::file_relations::{FileRelations, lower_file_relations};
 use pietto_project_core::_project::project_values::ProjectValuesLiteral;
+use pietto_semantic::py::TableDefOrQueryDef;
+use pietto_semantic::semantic::analyzer::query_rows;
+use pietto_semantic::semantic::grouping_sets::grouping_sets_document;
+use pietto_semantic::semantic::member_reads::measures_document;
 pub use pietto_semantic::semantic::model::CheckMode;
+use pietto_semantic::semantic::total_order::{FileFacts, FileRows};
+use pietto_semantic::semantic::window_stages::is_window_stage;
 use pietto_sql::sql::model::{SqlArtifact, SqlResult};
 use pyvalue::codec::{Errors, encode_utf8};
+use pyvalue::json::Value as Json;
 use pyvalue::path::PurePath;
 use pyvalue::{PyStr, pycat};
 
@@ -57,7 +75,7 @@ pub const _CHECK_MODES: &[&str] = &["loose", "checked", "strict"];
 /// py: `cli.py:61`
 pub const _CHECK_MODE_HELP: &str = "check mode (default: checked)";
 /// py: `cli.py:62`
-pub const _PROJECT_EMIT_SQL_USAGE: &str = "project mode: pietto emit-sql --project PATH --module LOGICAL_MODULE --kind {table,query} --name NAME --dialect {postgres,mysql,duckdb,sqlite} --emission-contract FILE [--literal-policy {preserve,bind-safe}] [--rewrite-rules {off,v1}] [--set NAME=VALUE] [--format {text,json}] [--output FILE]. In project mode --output writes the JSON artifact in either --format. Project batch mode: pietto emit-sql --project PATH --all --dialect {postgres,mysql,duckdb,sqlite} --emission-contract FILE [--module LOGICAL_MODULE] [--kind {table,query}] [--name NAME] [--literal-policy {preserve,bind-safe}] [--rewrite-rules {off,v1}] [--set NAME=VALUE] [--format {text,json}] [--output DIR] emits every matching table and query; --output writes a new directory.";
+pub const _PROJECT_EMIT_SQL_USAGE: &str = "project mode: pietto emit-sql --project PATH (--module LOGICAL_MODULE --kind {table,query,check} --name NAME | --request FILE) --dialect {postgres,mysql,duckdb,sqlite} --emission-contract FILE [--literal-policy {preserve,bind-safe}] [--rewrite-rules {off,v1,v2}] [--set NAME=VALUE] [--format {text,json}] [--output FILE]. In project mode --output writes the JSON artifact in either --format. Project batch mode: pietto emit-sql --project PATH --all --dialect {postgres,mysql,duckdb,sqlite} --emission-contract FILE [--module LOGICAL_MODULE] [--kind {table,query,check}] [--name NAME] [--literal-policy {preserve,bind-safe}] [--rewrite-rules {off,v1,v2}] [--set NAME=VALUE] [--format {text,json}] [--output DIR] emits every matching table and query and, without --kind, the checks of the project's modules after them; --output writes a new directory.";
 
 /// py: `cli.py:74`
 fn _metadata_failure_message(stage: SemanticMetadataFailureStage) -> &'static str {
@@ -356,7 +374,7 @@ pub fn _main(arguments: &[PyStr]) -> Out<i64> {
 
     let namespace = match parser.parse_args(arguments, columns) {
         Ok(namespace) => namespace,
-        Err(exit) => return _cli_exit(exit),
+        Err(exit) => return _cli_exit(without_contract(exit, arguments)),
     };
     let command = ns_str(&namespace, "command").map(|text| choice(&text));
     match command.as_deref() {
@@ -380,15 +398,25 @@ pub fn _main(arguments: &[PyStr]) -> Out<i64> {
             let dialect =
                 choice(&ns_str(&namespace, "dialect").expect("emit-sql requires --dialect"));
             let output = ns_str(&namespace, "output").map(|text| path_of(&text));
+            let checks = match check_selection(&namespace) {
+                Ok(checks) => checks,
+                Err(message) => {
+                    _print_emit_sql_usage_error(message);
+                    return Ok(_EXIT_USAGE_ERROR);
+                }
+            };
             _run_emit_sql(
                 &path,
                 &dialect,
                 output.as_ref(),
                 _check_mode(&namespace),
                 &settings,
+                checks.as_ref(),
+                &rewrite_rules(&namespace),
             )
         }
         Some("explain") => _run_explain_command(&namespace),
+        Some("describe") => describe::run(&namespace, &parser, columns),
         Some("emit-change") => change::run(&namespace),
         Some("capabilities") => {
             let required = |name| ns_str(&namespace, name).expect("required argument");
@@ -408,9 +436,7 @@ pub fn _main(arguments: &[PyStr]) -> Out<i64> {
             _write_stdout_bytes(&report)?;
             Ok(code)
         }
-        Some("migrate") => _run_migrate(&path_of(
-            &ns_str(&namespace, "path").expect("migrate requires its path"),
-        )),
+        Some("migrate") => migrate::run(&namespace, &parser, columns),
         Some("fmt") => {
             let (check, write) = (ns_bool(&namespace, "check"), ns_bool(&namespace, "write"));
             match ns_str(&namespace, "project") {
@@ -457,6 +483,8 @@ pub fn _main(arguments: &[PyStr]) -> Out<i64> {
         Some("export-dbt") => _run_export_dbt(&namespace, &parser, columns),
         Some("export-cube") => _run_export_cube(&namespace, &parser, columns),
         Some("contract") => contract::run(&namespace, &parser, columns),
+        Some("package") => package::run(&namespace, &parser, columns),
+        Some("import") => import::run(&namespace, &parser, columns),
         _ => Ok(0),
     }
 }
@@ -476,6 +504,7 @@ fn _run_export_cube(namespace: &Namespace, parser: &ArgumentParser, columns: i64
     let result = run_export_cube(
         &ExportRequest {
             time_dimensions: ns_bool(namespace, "time_dimensions"),
+            lineage: ns_bool(namespace, "lineage"),
             project: &project,
             contract: &contract,
             settings: &ConstantSetting::of(&settings),
@@ -510,6 +539,8 @@ fn _run_export_dbt(namespace: &Namespace, parser: &ArgumentParser, columns: i64)
     let result = pietto_emit::_project::project_dbt_export::run_export_dbt(
         &pietto_emit::_project::project_dbt_export::ExportRequest {
             model_checks: ns_bool(namespace, "model_checks"),
+            data_tests: ns_bool(namespace, "data_tests"),
+            lineage: ns_bool(namespace, "lineage"),
             project: &project,
             contract: &contract,
             settings: &ConstantSetting::of(&settings),
@@ -571,6 +602,30 @@ fn _run_fetch(parser: &ArgumentParser, columns: i64, request: FetchRequest) -> O
         "fetch",
         "fetch needs the pietto package's native shell",
     )
+}
+
+/// `exit`, with how to get a contract where a command that reads one misses it. `contract draft`
+/// writes it.
+fn without_contract(mut exit: Exit, arguments: &[PyStr]) -> Exit {
+    use pietto_emit::_project::project_sql_emission_cli::{DIALECTS, drafted_by};
+    if let Exit::Error { prog, message, .. } = &mut exit
+        && let Some(text) = message.as_str()
+        && text.starts_with("the following arguments are required: ")
+        && text.contains("--emission-contract")
+        && prog != "pietto contract draft"
+    {
+        let typed = |dialect: &&str| {
+            (arguments.windows(2)).any(|pair| pair[0] == "--dialect" && pair[1] == **dialect)
+                || arguments.contains(&format!("--dialect={dialect}").into())
+        };
+        let dialect = if prog.starts_with("pietto export-") {
+            Some("postgres")
+        } else {
+            DIALECTS.iter().copied().find(typed)
+        };
+        *message = format!("{text}; {}", drafted_by(dialect, "contract.json")).into();
+    }
+    exit
 }
 
 /// `parser.error(message)` on a subparser, as argparse reports its own errors there.
@@ -678,6 +733,19 @@ fn format_argument(default: &str) -> Arg {
         .help("output format")
 }
 
+/// `--rewrite-rules` of a file, which has its default where it is not given.
+fn rewrite_rules(namespace: &Namespace) -> String {
+    ns_str(namespace, "rewrite_rules")
+        .map_or_else(|| DEFAULT_RULES.to_owned(), |text| choice(&text))
+}
+
+fn rewrite_rules_argument() -> Arg {
+    Arg::option(&["--rewrite-rules"])
+        .choices(&["off", DEFAULT_RULES])
+        .default(Some(Value::Str(DEFAULT_RULES.into())))
+        .help("v2 computes only what each result needs; off computes every part as authored")
+}
+
 fn check_mode_argument() -> Arg {
     Arg::option(&["--check-mode"])
         .choices(_CHECK_MODES)
@@ -712,17 +780,8 @@ pub fn _build_parser(columns: i64, version: &str) -> ArgumentParser {
         .add_parser("explain", Some("explain one Pietto file or project"))
         .expect("subparsers");
     _configure_explain_parser(explain);
-    let migrate = parser
-        .add_parser(
-            "migrate",
-            Some("write migrated Pietto source to stdout without changing the input"),
-        )
-        .expect("subparsers");
-    migrate.add_argument(
-        Arg::positional("path")
-            .type_(PATH)
-            .help("Pietto source file"),
-    );
+    describe::configure(&mut parser);
+    migrate::configure(&mut parser);
     let fmt = parser
         .add_parser(
             "fmt",
@@ -832,6 +891,9 @@ pub fn _build_parser(columns: i64, version: &str) -> ArgumentParser {
             export.add_argument(Arg::option(&["--model-checks"]).store_true().help(
                 "add dbt dependencies between selected models and tests for verified column facts",
             ));
+            export.add_argument(Arg::option(&["--data-tests"]).store_true().help(
+                "add dbt tests of the data rules of the source tables and of the declared checks",
+            ));
             export.add_argument(
                 Arg::option(&["--prefix"])
                     .required()
@@ -845,6 +907,11 @@ pub fn _build_parser(columns: i64, version: &str) -> ArgumentParser {
                     .help("new directory to write the package to"),
             );
         }
+        export.add_argument(Arg::option(&["--lineage"]).store_true().help(if cube {
+            "record the source fields that each dimension reads in its meta"
+        } else {
+            "record the source fields that each model column reads in its config meta"
+        }));
         export.add_argument(
             Arg::option(&["--module"])
                 .metavar("LOGICAL_MODULE")
@@ -969,6 +1036,8 @@ pub fn _build_parser(columns: i64, version: &str) -> ArgumentParser {
     );
     change.add_argument(once("--format").choices(&["json"]));
     contract::configure(&mut parser, columns);
+    package::configure(&mut parser, columns);
+    import::configure(&mut parser, columns);
     parser
 }
 
@@ -990,6 +1059,36 @@ fn _configure_check_parser(parser: &mut ArgumentParser) {
     _add_set_argument(parser);
 }
 
+/// native: the options of `emit-sql FILE` that select data rules.
+fn _add_check_selection(parser: &mut ArgumentParser) {
+    parser.add_argument(
+        Arg::option(&["--kind"])
+            .choices(&["check"])
+            .help("emit the file's data rules instead of its tables and queries"),
+    );
+    parser.add_argument(Arg::option(&["--name"]).metavar("NAME").help(
+        "with --kind check: one data rule, such as orders.order_key, or a table or \
+                 query, for the rules that it relies on",
+    ));
+}
+
+/// What `--kind check` selects.
+pub struct CheckSelection {
+    /// The one rule that `--name` names, or the table or query whose rules it selects.
+    name: Option<PyStr>,
+}
+
+/// The data rules that the options select, `None` without `--kind check`; `Err` carries the usage
+/// error.
+fn check_selection(namespace: &Namespace) -> Result<Option<CheckSelection>, &'static str> {
+    let name = ns_str(namespace, "name");
+    match (ns_str(namespace, "kind"), name) {
+        (Some(_), name) => Ok(Some(CheckSelection { name })),
+        (None, Some(_)) => Err("--name needs --kind check"),
+        (None, None) => Ok(None),
+    }
+}
+
 /// py: `cli.py:387`
 fn _configure_emit_sql_parser(parser: &mut ArgumentParser) {
     parser.add_argument(
@@ -1003,11 +1102,13 @@ fn _configure_emit_sql_parser(parser: &mut ArgumentParser) {
             .required()
             .help("SQL dialect"),
     );
+    _add_check_selection(parser);
     parser.add_argument(
         Arg::option(&["--output"])
             .type_(PATH)
             .help("write SQL artifacts to this file instead of stdout"),
     );
+    parser.add_argument(rewrite_rules_argument());
     parser.add_argument(format_argument(_FORMAT_TEXT));
     parser.add_argument(check_mode_argument());
     _add_set_argument(parser);
@@ -1082,11 +1183,13 @@ pub fn _build_emit_sql_json_parser() -> ArgumentParser {
             .help("Pietto source file"),
     );
     parser.add_argument(Arg::option(&["--dialect"]).help("SQL dialect"));
+    _add_check_selection(&mut parser);
     parser.add_argument(
         Arg::option(&["--output"])
             .type_(PATH)
             .help("write SQL artifacts to this file instead of stdout"),
     );
+    parser.add_argument(rewrite_rules_argument());
     parser.add_argument(format_argument(_FORMAT_JSON));
     parser.add_argument(check_mode_argument());
     _add_set_argument(&mut parser);
@@ -1115,6 +1218,7 @@ const _PROJECT_HINT_SCHEMAS: &[(&str, &[i64])] = &[
     ("check", &[1, 2, 4]),
     ("emit-sql", &[2, 4]),
     ("explain", &[2, 4]),
+    ("describe", &[1, 2, 4]),
 ];
 
 /// py: `cli.py:521`
@@ -1228,7 +1332,15 @@ pub fn _run_emit_sql_json_command(arguments: &[PyStr]) -> Out<i64> {
         match _build_emit_sql_json_parser().parse_known_args(arguments, columns()) {
             Ok(parsed) => parsed,
             Err(Exit::Error { message, .. }) => {
-                _print_emit_sql_json(None, None, &[], &[usage_error(message)], &[], None)?;
+                _print_emit_sql_json(
+                    None,
+                    None,
+                    &[],
+                    &[usage_error(message)],
+                    &[],
+                    None,
+                    &ArtifactMembers::new(),
+                )?;
                 return Ok(_EXIT_USAGE_ERROR);
             }
             Err(Exit::Print(text)) => {
@@ -1247,6 +1359,7 @@ pub fn _run_emit_sql_json_command(arguments: &[PyStr]) -> Out<i64> {
             &[usage_error(message)],
             &[],
             output.as_ref(),
+            &ArtifactMembers::new(),
         )?;
         return Ok(_EXIT_USAGE_ERROR);
     }
@@ -1261,17 +1374,49 @@ pub fn _run_emit_sql_json_command(arguments: &[PyStr]) -> Out<i64> {
             &[usage_error(repeated)],
             &[],
             output.as_ref(),
+            &ArtifactMembers::new(),
         )?;
         return Ok(_EXIT_USAGE_ERROR);
     }
+    let checks = match check_selection(&namespace) {
+        Ok(checks) => checks,
+        Err(message) => {
+            _print_emit_sql_json(
+                path.as_ref(),
+                dialect.as_ref(),
+                &[],
+                &[usage_error(message)],
+                &[],
+                output.as_ref(),
+                &ArtifactMembers::new(),
+            )?;
+            return Ok(_EXIT_USAGE_ERROR);
+        }
+    };
     let Some(path) = path else {
         let error = usage_error("the following arguments are required: path");
-        _print_emit_sql_json(None, dialect.as_ref(), &[], &[error], &[], output.as_ref())?;
+        _print_emit_sql_json(
+            None,
+            dialect.as_ref(),
+            &[],
+            &[error],
+            &[],
+            output.as_ref(),
+            &ArtifactMembers::new(),
+        )?;
         return Ok(_EXIT_USAGE_ERROR);
     };
     let Some(dialect) = dialect else {
         let error = usage_error("the following arguments are required: --dialect");
-        _print_emit_sql_json(Some(&path), None, &[], &[error], &[], output.as_ref())?;
+        _print_emit_sql_json(
+            Some(&path),
+            None,
+            &[],
+            &[error],
+            &[],
+            output.as_ref(),
+            &ArtifactMembers::new(),
+        )?;
         return Ok(_EXIT_USAGE_ERROR);
     };
     if !_ENABLED_SQL_DIALECTS
@@ -1293,6 +1438,7 @@ pub fn _run_emit_sql_json_command(arguments: &[PyStr]) -> Out<i64> {
             &[error],
             &[],
             output.as_ref(),
+            &ArtifactMembers::new(),
         )?;
         return Ok(_EXIT_USAGE_ERROR);
     }
@@ -1302,6 +1448,8 @@ pub fn _run_emit_sql_json_command(arguments: &[PyStr]) -> Out<i64> {
         output_path.as_ref(),
         _check_mode(&namespace),
         &settings,
+        checks.as_ref(),
+        &rewrite_rules(&namespace),
     )
 }
 
@@ -1322,29 +1470,57 @@ fn _emitted(
     if let Some(stand_in) = seam::SQL.take() {
         return stand_in;
     }
-    match dialect {
+    let file = file_with_measures(blocks, model);
+    emitted_file(
+        dialect, script_ir, &file, blocks, ast, script, source, model,
+    )
+}
+
+/// What the relation blocks of a file gave, with the measures of `model` that would read repeated rows.
+/// The analysis gives each of these a SELECT of its own, so no statement should find one.
+fn file_with_measures(
+    blocks: Option<&FileRelations>,
+    model: &pietto_semantic::semantic::model::SemanticModel,
+) -> FileRelationsIR {
+    let mut file = blocks.map(file_ir).unwrap_or_default();
+    let reads = &model.model_reads;
+    for (query, read) in reads.apart.iter().filter_map(|key| reads.reads_at(*key)) {
+        let span = pietto_ir::ir::lowering::lower_span(&read.site);
+        let own = (read.text.clone(), SourceSpan::clone(&span));
+        file.apart.entry(query.name.clone()).or_insert(own);
+    }
+    file
+}
+
+/// [`_emitted`] over what the relation blocks of the file gave, where `script` is the written one.
+fn emitted_file(
+    dialect: &str,
+    script_ir: &pietto_ir::ir::model::ScriptIR,
+    file: &FileRelationsIR,
+    blocks: Option<&FileRelations>,
+    ast: &Ast,
+    script: Id<Script>,
+    source: Option<&str>,
+    model: &pietto_semantic::semantic::model::SemanticModel,
+) -> SqlResult {
+    let mut result = match dialect {
         "sqlite" => {
             let constant = ast
                 .get(script)
                 .constants
                 .first()
                 .map(|item| ast.get(*item).name.clone());
-            pietto_sql::sql::sqlite::emit_sqlite_sql(script_ir, constant.as_deref())
+            pietto_sql::sql::sqlite::emit_sqlite_file(script_ir, file, constant.as_deref())
         }
-        "postgres" => {
-            let Some(blocks) = blocks else {
-                return pietto_sql::sql::postgres::emit_postgres_sql(script_ir);
-            };
-            let mut result =
-                pietto_sql::sql::postgres::emit_postgres_file(script_ir, &file_ir(blocks));
-            blocks.public_diagnostics(&mut result.diagnostics);
-            result
-        }
+        "postgres" => pietto_sql::sql::postgres::emit_postgres_file(script_ir, file),
         "mysql" => {
             let digits = model.declared_digits(ast);
-            let result = pietto_sql::sql::mysql::emit_mysql_file(script_ir, &digits)
-                .unwrap_or_else(|e| uncaught(e));
-            if result.diagnostics.is_empty() {
+            use pietto_semantic::semantic::data_rules::{references, relationship};
+            let references = references(ast, script, &|name| relationship(ast, script, name));
+            let result =
+                pietto_sql::sql::mysql::emit_mysql_file(script_ir, &digits, &references, file)
+                    .unwrap_or_else(|e| uncaught(e));
+            if result.diagnostics.is_empty() || !file.apart.is_empty() {
                 return result;
             }
             pietto_sql::sql::mysql_paired::emit_paired(script_ir, source)
@@ -1352,7 +1528,11 @@ fn _emitted(
                 .unwrap_or(result)
         }
         other => unreachable!("enabled SQL dialect has no emitter: {other}"),
+    };
+    if let Some(blocks) = blocks {
+        blocks.public_diagnostics(&mut result.diagnostics);
     }
+    result
 }
 
 /// py: `cli.py:719` — the explicit `--check-mode`; `None` keeps the default.
@@ -1374,10 +1554,12 @@ fn file_ir(blocks: &FileRelations) -> FileRelationsIR {
             StaticValue::Int(i128::from(cell.as_i64().expect("checked VALUES integer")))
         }
         ProjectValuesLiteral::Float(v) => StaticValue::Float(*v),
+        ProjectValuesLiteral::Decimal(v) => StaticValue::Decimal(v.clone()),
         ProjectValuesLiteral::Str(v) => StaticValue::Str(v.as_str().into()),
     };
     FileRelationsIR {
         locals: blocks.locals.keys().cloned().collect(),
+        apart: Default::default(),
         values: blocks
             .values
             .iter()
@@ -1390,6 +1572,7 @@ fn file_ir(blocks: &FileRelations) -> FileRelationsIR {
                 (name.clone(), rows)
             })
             .collect(),
+        ..FileRelationsIR::default()
     }
 }
 
@@ -1900,8 +2083,11 @@ fn _run_file_lineage(
 ) -> Out<i64> {
     use pietto_metadata::_metadata::lineage::{
         FileFacts, Leaf, LineageBuilder, LineageFacts, Namespace, Place, file_relations,
+        member_fields,
     };
     use pietto_metadata::_metadata::lineage_document::{Body, LineageDocument, readers};
+    use pietto_metadata::_metadata::lineage_premises::PremiseFacts;
+    use pietto_project::_project_explain::lineage::uses_selector;
     let document = |diagnostics: &[Arc<Diagnostic>], cli_errors, body| LineageDocument {
         mode: "file",
         path: Some(path.clone()),
@@ -1913,6 +2099,7 @@ fn _run_file_lineage(
         body,
         ids: std::collections::HashMap::new(),
         physical: None,
+        measures: std::collections::HashMap::new(),
     };
     let parse_result = match parse_file(path) {
         Ok(result) => result,
@@ -1921,9 +2108,7 @@ fn _run_file_lineage(
             if output_format == _FORMAT_JSON {
                 let error =
                     cli_json::cli_error_to_json_dict(&path_error("file_read", message, path));
-                _write_stdout_bytes(&pietto_metadata::_metadata::lineage_document::lineage_json(
-                    &document(&[], vec![error], Body::Failed),
-                ))?;
+                _write_lineage_json(&document(&[], vec![error], Body::Failed))?;
             } else {
                 _print_cli_error(path, &message);
             }
@@ -1933,9 +2118,7 @@ fn _run_file_lineage(
     let mut diagnostics = parse_result.diagnostics;
     let failed = |diagnostics: &[Arc<Diagnostic>], code: i64| -> Out<i64> {
         if output_format == _FORMAT_JSON {
-            _write_stdout_bytes(&pietto_metadata::_metadata::lineage_document::lineage_json(
-                &document(diagnostics, Vec::new(), Body::Failed),
-            ))?;
+            _write_lineage_json(&document(diagnostics, Vec::new(), Body::Failed))?;
         } else {
             _render_diagnostics(diagnostics, path);
         }
@@ -1961,24 +2144,31 @@ fn _run_file_lineage(
         return failed(&diagnostics, _EXIT_DIAGNOSTIC_ERROR);
     }
     let ast = &analysed.nodes;
-    let facts = FileFacts { ast, script };
-    let mut builder = LineageBuilder::new(ast, &facts);
-    let built: Result<Vec<_>, _> = file_relations(ast, script)
-        .into_iter()
-        .map(|node| builder.relation(node, &Place::default()))
-        .collect();
+    let facts = FileFacts {
+        ast,
+        script,
+        members: member_fields(&analysed.semantic.model.model_reads),
+    };
+    let mut ids = std::collections::HashMap::new();
+    let built = PremiseFacts::of_file(ast, script, &analysed.semantic.model).and_then(|premises| {
+        let mut builder = LineageBuilder::new(ast, &facts).premised(&premises);
+        let relations = file_relations(ast, script)
+            .into_iter()
+            .map(|node| builder.relation(node, &Place::default()))
+            .collect::<Result<Vec<_>, _>>();
+        ids = builder.ids();
+        relations
+    });
     let refused = |message: String| -> Out<i64> {
         if output_format == _FORMAT_JSON {
-            _write_stdout_bytes(&pietto_metadata::_metadata::lineage_document::lineage_json(
-                &document(
-                    &diagnostics,
-                    vec![pietto_metadata::_metadata::lineage_document::cli_error(
-                        "usage",
-                        &message.as_str().into(),
-                        None,
-                    )],
-                    Body::Failed,
-                ),
+            _write_lineage_json(&document(
+                &diagnostics,
+                vec![pietto_metadata::_metadata::lineage_document::cli_error(
+                    "usage",
+                    &message.as_str().into(),
+                    None,
+                )],
+                Body::Failed,
             ))?;
         } else {
             _render_diagnostics(&diagnostics, path);
@@ -1991,16 +2181,14 @@ fn _run_file_lineage(
             let message =
                 pietto_metadata::_metadata::lineage_document::incomplete_message(&incomplete);
             if output_format == _FORMAT_JSON {
-                _write_stdout_bytes(&pietto_metadata::_metadata::lineage_document::lineage_json(
-                    &document(
-                        &diagnostics,
-                        vec![pietto_metadata::_metadata::lineage_document::cli_error(
-                            "internal_lineage_incomplete",
-                            &message.as_str().into(),
-                            None,
-                        )],
-                        Body::Failed,
-                    ),
+                _write_lineage_json(&document(
+                    &diagnostics,
+                    vec![pietto_metadata::_metadata::lineage_document::cli_error(
+                        "internal_lineage_incomplete",
+                        &message.as_str().into(),
+                        None,
+                    )],
+                    Body::Failed,
                 ))?;
             } else {
                 _render_diagnostics(&diagnostics, path);
@@ -2015,7 +2203,7 @@ fn _run_file_lineage(
         (Ok(relations), None) => Body::Relations(relations),
         (Ok(relations), Some(spec)) => {
             let spec = spec.as_str().unwrap_or_default().to_owned();
-            let Some((source, field)) = spec.split_once('.') else {
+            let Some((source, field)) = uses_selector(&spec) else {
                 return refused(format!("--uses {spec} is not SOURCE.FIELD"));
             };
             let found = facts
@@ -2027,7 +2215,7 @@ fn _run_file_lineage(
                         pietto_ast::ast_nodes::Node::SourceDef(_)
                     ) && facts
                         .source_fields(found)
-                        .is_none_or(|fields| fields.iter().any(|name| name == field))
+                        .is_none_or(|fields| fields.contains(field))
                 });
             let Some(found) = found else {
                 return refused(format!(
@@ -2043,8 +2231,12 @@ fn _run_file_lineage(
             Body::Uses(leaf, found)
         }
     };
+    let measures = file_measures(&analysed).into_iter();
     let document = LineageDocument {
-        ids: builder.ids(),
+        ids,
+        measures: measures
+            .map(|(name, found)| ((None, name), found))
+            .collect(),
         ..document(&diagnostics, Vec::new(), body)
     };
     if output_format != _FORMAT_JSON {
@@ -2054,21 +2246,42 @@ fn _run_file_lineage(
     Ok(0)
 }
 
+fn _write_lineage_json(
+    document: &pietto_metadata::_metadata::lineage_document::LineageDocument,
+) -> Out<()> {
+    let failed = |cause| _StdoutWriteError {
+        note: Some(format!(
+            "pietto explain: error: could not encode lineage JSON: {cause}"
+        )),
+        cause: Some(cause),
+    };
+    let json =
+        pietto_metadata::_metadata::lineage_document::lineage_json(document).map_err(failed)?;
+    if CHUNKS.with_borrow(Option::is_some) {
+        _chunk(|| Chunk::Lineage(Box::new(json)));
+        Ok(())
+    } else {
+        _write_stdout(&json.into_bytes().map_err(failed)?)
+    }
+}
+
 /// A successful document in the requested format.
 fn _write_lineage(
     document: &pietto_metadata::_metadata::lineage_document::LineageDocument,
     output_format: &str,
 ) -> Out<()> {
     use pietto_metadata::_metadata::lineage_document::{
-        Body, lineage_json, lineage_openlineage, lineage_readers_text, lineage_text,
+        Body, lineage_openlineage, lineage_readers_text, lineage_text,
     };
     let physical = document.physical.as_ref();
     match (&document.body, output_format) {
-        (_, _FORMAT_JSON) => _write_stdout_bytes(&lineage_json(document)),
+        (_, _FORMAT_JSON) => _write_lineage_json(document),
         (Body::Relations(relations), _FORMAT_OPENLINEAGE) => _write_stdout_bytes(
             &lineage_openlineage(relations, &_package_version(), physical),
         ),
-        (Body::Relations(relations), _) => _write_lines(&lineage_text(relations, physical)),
+        (Body::Relations(relations), _) => {
+            _write_lines(&lineage_text(relations, physical, &document.measures))
+        }
         (Body::Uses(leaf, readers), _) => {
             _write_lines(&lineage_readers_text(leaf, readers, physical))
         }
@@ -2096,7 +2309,6 @@ fn _run_project_lineage(
     settings: &[(PyStr, PyStr)],
 ) -> Out<i64> {
     use pietto_emit::_project::project_sql_emission_lineage::physical_columns;
-    use pietto_metadata::_metadata::lineage_document::lineage_json;
     use pietto_project::_project_explain::lineage::{ContractReader, build_project_lineage};
     let uses = match uses.as_ref().map(|spec| spec.as_str()) {
         Some(None) => {
@@ -2119,7 +2331,7 @@ fn _run_project_lineage(
         &ConstantSetting::of(settings),
     );
     if output_format == _FORMAT_JSON {
-        _write_stdout_bytes(&lineage_json(&result.document))?;
+        _write_lineage_json(&result.document)?;
         return Ok(result.exit_code);
     }
     for error in &result.check.cli_errors {
@@ -2277,7 +2489,7 @@ pub fn _run_fmt(path: &PyStr, check: bool, write: bool) -> Out<i64> {
                 &os,
                 source.as_bytes(),
                 "source file",
-                Some(result.input_text.as_bytes()),
+                Some((result.input_text.as_bytes(), SOURCE_CHANGED)),
             )?;
         }
         Ok(())
@@ -2485,39 +2697,68 @@ fn filesystem_state(
 fn _replace_project_source(
     source: &pietto_project_core::_project::trusted_source::ProjectTrustedSourceSnapshot,
     data: &[u8],
-    read_directory: Option<&(
-        Arc<pietto_project_base::_project::path_trust::ProjectPinnedRoot>,
-        pietto_project_base::_project::path_trust::ProjectFilesystemState,
-    )>,
+    read_directory: Option<&ReadDirectory>,
+) -> Result<(), CliFailure> {
+    let path = &source.selected_input.canonical_path;
+    _refuse_unsafe_source(path)?;
+    let read = ReadFile {
+        path,
+        content: source.source_text.as_bytes(),
+        opened: *source.opened_target_state,
+        noun: "source file",
+        changed: SOURCE_CHANGED,
+    };
+    replace_read_file(&read, data, read_directory)
+}
+
+/// What `fmt` says of a source that is no longer the one it read.
+const SOURCE_CHANGED: &str =
+    "source file changed while it was formatted; the source file was not changed";
+
+/// A directory a project file was read from: its pinned root and its state.
+type ReadDirectory = (
+    Arc<pietto_project_base::_project::path_trust::ProjectPinnedRoot>,
+    pietto_project_base::_project::path_trust::ProjectFilesystemState,
+);
+
+/// One project file as a trusted read gave it, to be replaced only while it is still that.
+struct ReadFile<'a> {
+    path: &'a Path,
+    content: &'a [u8],
+    opened: pietto_project_base::_project::path_trust::ProjectFilesystemState,
+    noun: &'a str,
+    /// The refusal when it is no longer that.
+    changed: &'a str,
+}
+
+/// Replace `file` with `data`, relative to `read_directory` where the platform can.
+fn replace_read_file(
+    file: &ReadFile<'_>,
+    data: &[u8],
+    read_directory: Option<&ReadDirectory>,
 ) -> Result<(), CliFailure> {
     use pietto_project_base::_project::path_trust::_fstat_state;
-    let path = &source.selected_input.canonical_path;
-    let expected = source.source_text.as_bytes();
-    let opened = *source.opened_target_state;
-    _refuse_unsafe_source(path)?;
     let Some((pinned, identity)) = read_directory else {
         // Windows needs native directory handles to close the remaining path race.
-        let current = std::fs::File::open(path)?;
-        if _fstat_state(&current).map_err(trust_failure)? != opened {
-            return Err(CliFailure::Other(
-                "source file changed while it was formatted; the source file was not changed"
-                    .to_owned(),
-            ));
+        let current = std::fs::File::open(file.path)?;
+        if _fstat_state(&current).map_err(trust_failure)? != file.opened {
+            return Err(CliFailure::Other(file.changed.to_owned()));
         }
         drop(current);
-        return _replace_file(path, data, "source file", Some(expected));
+        let expected = Some((file.content, file.changed));
+        return _replace_file(file.path, data, file.noun, expected);
     };
     #[cfg(not(unix))]
     unreachable!("directory-relative writes are POSIX only: {pinned:?} {identity:?}");
     #[cfg(unix)]
-    replace_in_directory(source, data, pinned, identity)
+    replace_in_directory(file, data, pinned, identity)
 }
 
-/// The `read_directory` half of `_replace_project_source`: every step relative to the pinned
-/// directory the source was read from.
+/// The `read_directory` half of [`replace_read_file`]: every step relative to the pinned
+/// directory the file was read from.
 #[cfg(unix)]
 fn replace_in_directory(
-    source: &pietto_project_core::_project::trusted_source::ProjectTrustedSourceSnapshot,
+    file: &ReadFile<'_>,
     data: &[u8],
     pinned: &pietto_project_base::_project::path_trust::ProjectPinnedRoot,
     identity: &pietto_project_base::_project::path_trust::ProjectFilesystemState,
@@ -2525,17 +2766,10 @@ fn replace_in_directory(
     use pietto_project_base::_project::path_trust::{_fstat_state, _open_pinned_directory};
     use rustix::fs::{AtFlags, Mode, OFlags};
     use std::io::Read as _;
-    let path = &source.selected_input.canonical_path;
-    let expected = source.source_text.as_bytes();
-    let changed = || {
-        CliFailure::Other(
-            "source file changed while it was formatted; the source file was not changed"
-                .to_owned(),
-        )
-    };
-    let opened = *source.opened_target_state;
-    let parent = path.parent().expect("a source has a directory");
-    let name = path.file_name().expect("a source has a name");
+    let (path, expected, opened, noun) = (file.path, file.content, file.opened, file.noun);
+    let changed = || CliFailure::Other(file.changed.to_owned());
+    let parent = path.parent().expect("a file has a directory");
+    let name = path.file_name().expect("a file has a name");
     let directory = _open_pinned_directory(pinned, parent).map_err(trust_failure)?;
     let mut temporary_path: Option<std::path::PathBuf> = None;
     let result = (|| -> Result<(), CliFailure> {
@@ -2558,14 +2792,14 @@ fn replace_in_directory(
             return Err(changed());
         }
         if is_read_only(path, Some(std::os::fd::AsFd::as_fd(&directory)))? {
-            return Err(CliFailure::Other(
-                "source file is read-only; the source file was not changed".to_owned(),
-            ));
+            return Err(CliFailure::Other(format!(
+                "{noun} is read-only; the {noun} was not changed"
+            )));
         }
         if is_owned_by_another_user(path, Some(std::os::fd::AsFd::as_fd(&directory)))? {
-            return Err(CliFailure::Other(
-                "source file belongs to another user; the source file was not changed".to_owned(),
-            ));
+            return Err(CliFailure::Other(format!(
+                "{noun} belongs to another user; the {noun} was not changed"
+            )));
         }
         let (mut temporary, temporary_name) =
             open_replacement(path, Some(std::os::fd::AsFd::as_fd(&directory)))?;
@@ -2671,9 +2905,12 @@ pub fn _run_emit_sql_json(
     output_path: Option<&PyStr>,
     check_mode: Option<CheckMode>,
     settings: &[(PyStr, PyStr)],
+    checks: Option<&CheckSelection>,
+    rewrite_rules: &str,
 ) -> Out<i64> {
     let mut output = _unwritten_output(output_path);
     let dialect_text = PyStr::from(dialect);
+    let members = OnceCell::new();
     let print = |diagnostics: &[Arc<Diagnostic>],
                  cli_errors: &[Arc<CliError>],
                  artifacts: &[Arc<SqlArtifact>],
@@ -2685,6 +2922,7 @@ pub fn _run_emit_sql_json(
             cli_errors,
             artifacts,
             output,
+            members.get().unwrap_or(&ArtifactMembers::new()),
         )
     };
     if let Some(output_path) = output_path
@@ -2732,11 +2970,40 @@ pub fn _run_emit_sql_json(
             return Ok(_EXIT_USAGE_ERROR);
         }
     };
-    let analysed = analyse(nodes, script, check_mode, dialect == "postgres");
+    let analysed = analyse(nodes, script, check_mode, true);
     diagnostics.extend(analysed.semantic.diagnostics.iter().cloned());
     if _has_errors(&analysed.semantic.diagnostics) {
         print(&diagnostics, &[], &[], output.as_ref())?;
         return Ok(_EXIT_DIAGNOSTIC_ERROR);
+    }
+    if let Some(CheckSelection { name }) = checks {
+        let name = name.as_ref();
+        let source = parse_result.source.as_deref();
+        let emission = match checks::emit(analysed, script, source, dialect, check_mode, name) {
+            Ok(emission) => emission,
+            Err(message) => {
+                let error = usage_error(message);
+                print(&diagnostics, &[error], &[], output.as_ref())?;
+                return Ok(_EXIT_USAGE_ERROR);
+            }
+        };
+        diagnostics.extend(emission.result.diagnostics.iter().cloned());
+        let artifacts = &emission.result.artifacts;
+        if _has_errors(&emission.result.diagnostics) {
+            print(&diagnostics, &[], artifacts, output.as_ref())?;
+            return Ok(_EXIT_DIAGNOSTIC_ERROR);
+        }
+        if let Some(output_path) = output_path {
+            if let Err(error) = _write_sql_artifacts(&emission.listed(), output_path) {
+                let message = _cli_error_message(&error, Some(output_path));
+                let error = path_error("output_write", message, output_path);
+                print(&diagnostics, &[error], artifacts, output.as_ref())?;
+                return Ok(_EXIT_USAGE_ERROR);
+            }
+            output = Some(OutputStatus::new(StrOrPath::Path(output_path), true));
+        }
+        emission.print_json(path, dialect, name, &diagnostics, output.as_ref())?;
+        return Ok(0);
     }
     let ir_result = analysed.build_ir();
     diagnostics.extend(ir_result.diagnostics.iter().cloned());
@@ -2749,6 +3016,7 @@ pub fn _run_emit_sql_json(
         print(&diagnostics, &[error], &[], output.as_ref())?;
         return Ok(_EXIT_USAGE_ERROR);
     };
+    members.get_or_init(|| file_members(&analysed));
     let sql_result = _emitted(
         dialect,
         ir,
@@ -2758,6 +3026,11 @@ pub fn _run_emit_sql_json(
         parse_result.source.as_deref(),
         &analysed.semantic.model,
     );
+    let sql_result = if rewrite_rules == DEFAULT_RULES {
+        needed::needed(&analysed, script, dialect, check_mode, sql_result)
+    } else {
+        sql_result
+    };
     diagnostics.extend(sql_result.diagnostics.iter().cloned());
     if _has_errors(&sql_result.diagnostics) {
         print(&diagnostics, &[], &sql_result.artifacts, output.as_ref())?;
@@ -2792,6 +3065,7 @@ fn _print_emit_sql_json(
     cli_errors: &[Arc<CliError>],
     artifacts: &[Arc<SqlArtifact>],
     output: Option<&OutputStatus>,
+    members: &ArtifactMembers,
 ) -> Out<()> {
     _write_json(&cli_json::emit_sql_result_to_json_dict(
         path.map(StrOrPath::Path),
@@ -2800,21 +3074,77 @@ fn _print_emit_sql_json(
         cli_errors,
         artifacts,
         output,
+        members,
     ))
+}
+
+/// What the artifacts of a file read of its models, by their names.
+fn file_measures(analysed: &Analysed) -> BTreeMap<String, Json> {
+    let (ast, model) = (&analysed.nodes, &analysed.semantic.model);
+    let mut rows = FileRows::new(
+        ast,
+        FileFacts::from(&**model),
+        &analysed.semantic.diagnostics,
+    );
+    let mut found = BTreeMap::new();
+    let reads = &model.model_reads;
+    let totals = reads.totals.iter().map(|query| &query.name);
+    for name in reads.queries.iter().map(|query| &query.name).chain(totals) {
+        let document = measures_document(ast, reads, (name, false), &mut |query| {
+            query_rows(ast, model, &mut rows, query).unwrap_or_default()
+        });
+        found.extend(document.map(|document| (name.clone(), document)));
+    }
+    found
+}
+
+/// What the artifacts of a file say beside their SQL: what they read of its models, and their
+/// grouping sets.
+fn file_members(analysed: &Analysed) -> ArtifactMembers {
+    let (ast, model) = (&analysed.nodes, &analysed.semantic.model);
+    let mut members = ArtifactMembers::new();
+    if !model.model_reads.queries.is_empty() {
+        let measures = file_measures(analysed).into_iter();
+        members.extend(measures.map(|(name, found)| (name, vec![("measures", found)])));
+    }
+    let definition = |name: &str| TableDefOrQueryDef::of(*model.relation_symbols.get(name)?);
+    for name in model.relation_symbols.keys() {
+        let query = definition(name).filter(|_| !is_window_stage(name));
+        let found = query.and_then(|query| {
+            grouping_sets_document(ast, query, &|from| definition(&ast.get(from).source_name))
+        });
+        if let Some(found) = found {
+            let own = members.entry(name.clone()).or_default();
+            own.push(("grouping_sets", found));
+        }
+    }
+    members
 }
 
 /// py: `cli.py:1682` — the explicit project emit-sql mode and its exact stream bytes.
 fn _run_project_emit_sql(arguments: &[PyStr]) -> Out<i64> {
     let shell =
         SHELL.with_borrow(|shell| shell.as_ref().map(|shell| (shell.columns, shell.python)));
+    let mut waits = false;
     let result = match shell {
         Some((columns, python)) => {
-            pietto_emit::_project::project_sql_emission_cli::run_project_emit_sql_at(
-                arguments, columns, python,
+            pietto_emit::_project::project_sql_emission_cli::run_project_emit_sql_reading(
+                arguments,
+                columns,
+                python,
+                &mut || {
+                    let input = SHELL.with_borrow(|shell| shell.as_ref()?.input.clone());
+                    waits = input.is_none();
+                    input.flatten()
+                },
             )
         }
         None => pietto_emit::_project::project_sql_emission_cli::run_project_emit_sql(arguments),
     };
+    if waits {
+        INPUT.set(true);
+        return Ok(0);
+    }
     let Ok(result) = result else {
         // `main`'s `except UnicodeEncodeError`: `_print_output_encoding_error`.
         return Err(_StdoutWriteError {
@@ -2861,6 +3191,8 @@ pub fn _run_emit_sql(
     output_path: Option<&PyStr>,
     check_mode: Option<CheckMode>,
     settings: &[(PyStr, PyStr)],
+    checks: Option<&CheckSelection>,
+    rewrite_rules: &str,
 ) -> Out<i64> {
     if !_ENABLED_SQL_DIALECTS.contains(&dialect) {
         _print_cli_error(path, &format!("unsupported SQL dialect: {dialect}"));
@@ -2896,29 +3228,48 @@ pub fn _run_emit_sql(
             return Ok(_EXIT_USAGE_ERROR);
         }
     };
-    let analysed = analyse(nodes, script, check_mode, dialect == "postgres");
+    let analysed = analyse(nodes, script, check_mode, true);
     _render_diagnostics(&analysed.semantic.diagnostics, path);
     if _has_errors(&analysed.semantic.diagnostics) {
         return Ok(_EXIT_DIAGNOSTIC_ERROR);
     }
-    let ir_result = analysed.build_ir();
-    _render_diagnostics(&ir_result.diagnostics, path);
-    if _has_errors(&ir_result.diagnostics) {
-        return Ok(_EXIT_DIAGNOSTIC_ERROR);
-    }
-    let Some(ir) = &ir_result.ir else {
-        _print_cli_error(path, "IR builder produced no IR");
-        return Ok(_EXIT_DIAGNOSTIC_ERROR);
+    let sql_result = if let Some(CheckSelection { name }) = checks {
+        let source = parse_result.source.as_deref();
+        match checks::emit(analysed, script, source, dialect, check_mode, name.as_ref()) {
+            Ok(emission) => SqlResult {
+                artifacts: emission.listed(),
+                diagnostics: emission.result.diagnostics,
+            },
+            Err(message) => {
+                _print_emit_sql_usage_error(message);
+                return Ok(_EXIT_USAGE_ERROR);
+            }
+        }
+    } else {
+        let ir_result = analysed.build_ir();
+        _render_diagnostics(&ir_result.diagnostics, path);
+        if _has_errors(&ir_result.diagnostics) {
+            return Ok(_EXIT_DIAGNOSTIC_ERROR);
+        }
+        let Some(ir) = &ir_result.ir else {
+            _print_cli_error(path, "IR builder produced no IR");
+            return Ok(_EXIT_DIAGNOSTIC_ERROR);
+        };
+        let authored = _emitted(
+            dialect,
+            ir,
+            analysed.blocks.as_ref(),
+            &analysed.nodes,
+            script,
+            parse_result.source.as_deref(),
+            &analysed.semantic.model,
+        );
+        if rewrite_rules == DEFAULT_RULES {
+            needed::needed(&analysed, script, dialect, check_mode, authored)
+        } else {
+            authored
+        }
     };
-    let sql_result = _emitted(
-        dialect,
-        ir,
-        analysed.blocks.as_ref(),
-        &analysed.nodes,
-        script,
-        parse_result.source.as_deref(),
-        &analysed.semantic.model,
-    );
     _render_diagnostics(&sql_result.diagnostics, path);
     let has_backend_errors = _has_errors(&sql_result.diagnostics);
     match output_path {
@@ -2941,7 +3292,8 @@ pub fn _run_emit_sql(
 fn _print_emit_sql_usage_error(message: impl Into<PyStr>) {
     _write_stderr_py(&pycat!(
         format!(
-            "usage: pietto emit-sql [-h] --dialect {{{}}} [--output OUTPUT] [--format {{text,json}}] \
+            "usage: pietto emit-sql [-h] --dialect {{{}}} [--kind {{check}}] [--name NAME] \
+             [--output OUTPUT] [--format {{text,json}}] \
              [--check-mode {{loose,checked,strict}}] [--set NAME=VALUE] path\n\
              pietto emit-sql: error: ",
             _ENABLED_SQL_DIALECTS.join(",")
@@ -2974,28 +3326,26 @@ fn _write_sql_artifacts(
 }
 
 /// py: `cli.py:1798` — atomically replace one regular file, which is never left half written,
-/// and, given `expected`, only while it still holds those bytes.
+/// and, given `expected`, only while it still holds those bytes: the text is the refusal.
 pub fn _replace_file(
     path: &Path,
     data: &[u8],
     noun: &str,
-    expected: Option<&[u8]>,
+    expected: Option<(&[u8], &str)>,
 ) -> Result<(), CliFailure> {
     _refuse_unwritable(path, noun)?;
     let (mut temporary, temporary_path) = open_replacement(path, None)?;
     let result = (|| -> Result<(), CliFailure> {
         temporary.write_all(data)?;
         drop(temporary);
-        if let Some(expected) = expected {
+        if let Some((expected, changed)) = expected {
             use std::io::Read as _;
             let mut current = Vec::new();
             std::fs::File::open(path)?
                 .take(expected.len() as u64 + 1)
                 .read_to_end(&mut current)?;
             if current != expected {
-                return Err(CliFailure::Other(format!(
-                    "{noun} changed while it was formatted; the {noun} was not changed"
-                )));
+                return Err(CliFailure::Other(changed.to_owned()));
             }
         }
         #[cfg(test)]
@@ -3208,13 +3558,18 @@ std::thread_local! {
 /// Captured writes never fail, so a `_run_*` seam returns `Ok`; each writes stdout last, so a
 /// caller replays it as stderr, then stdout. A panic in `run` restores the previous sink.
 pub fn capture<T>(run: impl FnOnce() -> T) -> (T, Vec<u8>, Vec<u8>) {
-    struct Restore(Option<(Vec<u8>, Vec<u8>)>);
+    struct Restore(Option<(Vec<u8>, Vec<u8>)>, Option<Vec<Chunk>>);
     impl Drop for Restore {
         fn drop(&mut self) {
             CAPTURED.set(self.0.take());
+            CHUNKS.set(self.1.take());
         }
     }
-    let restore = Restore(CAPTURED.replace(Some((Vec::new(), Vec::new()))));
+    // Under `run_in_shell` too: the shell's own writes stop until the capture ends.
+    let restore = Restore(
+        CAPTURED.replace(Some((Vec::new(), Vec::new()))),
+        CHUNKS.take(),
+    );
     let value = run();
     let (stdout, stderr) = CAPTURED.take().unwrap_or_default();
     drop(restore);
@@ -3421,6 +3776,11 @@ pub struct Shell {
     pub python: pietto_argparse::Version,
     /// The files of a [`ShellEnd::Contract`], read; empty on the command's first run.
     pub schemas: Vec<FileSchema>,
+    /// What the files of a [`ShellEnd::ImportCompare`] gave; None on the command's first run.
+    pub compared: Option<Result<Compared, CompareFailure>>,
+    /// What standard input held for a [`ShellEnd::Input`], None inside where it could not be read;
+    /// None on the command's first run.
+    pub input: Option<Option<Vec<u8>>>,
 }
 
 /// The schema of an Arrow or Parquet file of `pietto contract draft --from`, or what refuses it.
@@ -3438,6 +3798,8 @@ pub struct FileSchema {
 pub enum Chunk {
     Text(Vec<u8>),
     Bytes(Vec<u8>, Option<String>),
+    /// Expand the shared grouping sets only after releasing the command stack.
+    Lineage(Box<pietto_metadata::_metadata::lineage_document::LineageJson>),
     Stderr(Vec<u8>),
 }
 
@@ -3452,10 +3814,18 @@ pub enum ShellEnd {
     Note(String),
     /// `pietto fetch`: the shell runs the request through pietto-fetch (Phase84).
     Fetch(FetchRequest),
+    /// `pietto package update`: the shell runs the request through pietto-fetch too (T12).
+    PackageUpdate(UpdateRequest),
     /// `pietto contract draft --from` Arrow or Parquet files, whose readers no compile crate
     /// reaches: the shell reads their schemas and runs the command again with them as
     /// [`Shell::schemas`].
     Contract(Vec<(String, Format)>),
+    /// `pietto import compare-results`: the shell compares the files and runs the command again
+    /// with what it found as [`Shell::compared`].
+    ImportCompare(CompareRequest),
+    /// `emit-sql --request -`: the shell reads standard input and runs the command again with it
+    /// as [`Shell::input`].
+    Input,
 }
 
 /// `pietto fetch --project DIR [--from LOCATION ...] [--ca-file FILE] [--sources]`, as
@@ -3472,6 +3842,26 @@ pub struct FetchRequest {
     pub sources: bool,
 }
 
+/// `pietto package update`, as [`ShellEnd::PackageUpdate`] carries it: the version is strict
+/// SemVer and the pin 64 lowercase hex.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateRequest {
+    /// `str(Path(--project))`.
+    pub project: PyStr,
+    /// `os.fsencode(project)`.
+    pub project_path: PathBuf,
+    /// `NS/NAME`, as given.
+    pub package: String,
+    pub version: String,
+    pub pin: Option<String>,
+    /// Each `--from`, as given, in order.
+    pub locations: Vec<PyStr>,
+    /// `--ca-file`, as given.
+    pub ca_file: Option<PyStr>,
+    /// `--format json`.
+    pub json: bool,
+}
+
 std::thread_local! {
     /// The native shell's context while [`run_in_shell`] runs on this thread.
     static SHELL: std::cell::RefCell<Option<Shell>> = const { std::cell::RefCell::new(None) };
@@ -3481,8 +3871,31 @@ std::thread_local! {
     static LSP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The `pietto fetch` request [`_main`] reached under [`run_in_shell`].
     static FETCH: std::cell::RefCell<Option<FetchRequest>> = const { std::cell::RefCell::new(None) };
+    /// The `pietto package update` request [`_main`] reached under [`run_in_shell`].
+    static UPDATE: std::cell::RefCell<Option<UpdateRequest>> = const { std::cell::RefCell::new(None) };
     /// The files whose schemas `pietto contract draft` asked for under [`run_in_shell`].
     static CONTRACT: std::cell::RefCell<Vec<(String, Format)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The `pietto import compare-results` request [`_main`] reached under [`run_in_shell`].
+    static COMPARE: std::cell::RefCell<Option<CompareRequest>> = const { std::cell::RefCell::new(None) };
+    /// Whether [`_main`] asked for standard input under [`run_in_shell`].
+    static INPUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// What the native shell found in the files of `request`; None when it must read them first and
+/// run the command again.
+fn _comparison(request: CompareRequest) -> Option<Result<Compared, CompareFailure>> {
+    let found = SHELL.with_borrow(|shell| match shell {
+        Some(shell) => shell.compared.clone(),
+        None => Some(Err(CompareFailure {
+            kind: "file_read",
+            message: "Reading a result file needs the pietto package's native shell.".to_owned(),
+            path: None,
+        })),
+    });
+    if found.is_none() {
+        COMPARE.set(Some(request));
+    }
+    found
 }
 
 /// Whether the native shell must read the schemas of `files` first and run the command again.
@@ -3491,6 +3904,15 @@ fn _await_schemas(files: Vec<(String, Format)>) -> bool {
         && SHELL.with_borrow(|shell| shell.as_ref().is_some_and(|s| s.schemas.is_empty()));
     if waits {
         CONTRACT.set(files);
+    }
+    waits
+}
+
+/// Whether the native shell runs `request` once [`run_in_shell`] returns.
+fn _await_update(request: UpdateRequest) -> bool {
+    let waits = SHELL.with_borrow(Option::is_some);
+    if waits {
+        UPDATE.set(Some(request));
     }
     waits
 }
@@ -3524,7 +3946,10 @@ pub fn run_in_shell(arguments: &[PyStr], shell: Shell) -> (ShellEnd, Vec<Chunk>)
             CHUNKS.set(None);
             LSP.set(false);
             FETCH.set(None);
+            UPDATE.set(None);
             CONTRACT.set(Vec::new());
+            COMPARE.set(None);
+            INPUT.set(false);
         }
     }
     let _restore = Restore;
@@ -3533,13 +3958,19 @@ pub fn run_in_shell(arguments: &[PyStr], shell: Shell) -> (ShellEnd, Vec<Chunk>)
     LSP.set(false);
     let end = match _main(arguments) {
         Ok(_) if LSP.get() => ShellEnd::Lsp,
+        Ok(_) if INPUT.get() => ShellEnd::Input,
+        Ok(_) if UPDATE.with_borrow(Option::is_some) => {
+            ShellEnd::PackageUpdate(UPDATE.take().expect("an update request"))
+        }
         Ok(_) if FETCH.with_borrow(Option::is_some) => {
             ShellEnd::Fetch(FETCH.take().expect("a fetch request"))
         }
         Ok(_) if CONTRACT.with_borrow(|files| !files.is_empty()) => {
             ShellEnd::Contract(CONTRACT.take())
         }
-        Ok(code) => ShellEnd::Exit(code),
+        Ok(code) => COMPARE
+            .take()
+            .map_or(ShellEnd::Exit(code), ShellEnd::ImportCompare),
         Err(error) => ShellEnd::Note(error.note.unwrap_or_else(|| ENCODE_ERROR.to_owned())),
     };
     (end, CHUNKS.take().unwrap_or_default())
@@ -3695,9 +4126,10 @@ mod tests {
         std::fs::create_dir(&base).unwrap();
         let output = base.join("out.sql");
         std::fs::write(&output, "original SQL\n").unwrap();
-        let failure = _replace_file(&output, b"new SQL\n", "output file", Some(b"other"));
+        let expected = Some((&b"other"[..], "changed"));
+        let failure = _replace_file(&output, b"new SQL\n", "output file", expected);
         assert!(matches!(failure, Err(CliFailure::Other(ref message))
-            if message == "output file changed while it was formatted; the output file was not changed"));
+            if message == "changed"));
         assert_eq!(std::fs::read_to_string(&output).unwrap(), "original SQL\n");
         let names: Vec<_> = std::fs::read_dir(&base)
             .unwrap()

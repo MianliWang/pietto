@@ -1,0 +1,52 @@
+from "binding.pietto" import source region, source nation, source customer, source orders, source lineitem
+from "types.pietto" import relationship NationRegion, relationship CustomerNation, relationship OrderCustomer, relationship LineOrder
+
+query a16_lines:
+    from lineitem
+    let o = orders
+    inner join o on LineOrder(lineitem, o)
+    let c = customer
+    inner join c on OrderCustomer(o, c)
+    let n = nation
+    inner join n on CustomerNation(c, n)
+    let r = region
+    inner join r on NationRegion(n, r)
+    select r_name = r.r_name, n_name = n.n_name, rev = lineitem.l_extendedprice * (1 - lineitem.l_discount)
+
+query a16_nations:
+    from a16_lines
+    group by r_name, n_name
+    select r_name, n_name, revenue = sum(rev)
+
+query a16_region_sums:
+    from a16_lines
+    group by r_name
+    select r_name, revenue = sum(rev)
+
+query a16_regions:
+    let blank:
+        values(n_name: Text | None):
+            None
+    from a16_region_sums
+    cross join blank
+    select r_name = a16_region_sums.r_name, n_name = blank.n_name, revenue = a16_region_sums.revenue
+
+query a16_total_sum:
+    from a16_lines
+    select revenue = sum(rev)
+
+query a16_total:
+    let blank:
+        values(r_name: Text | None, n_name: Text | None):
+            None, None
+    from a16_total_sum
+    cross join blank
+    select r_name = blank.r_name, n_name = blank.n_name, revenue = a16_total_sum.revenue
+
+query a16_all:
+    union all a16_nations, a16_regions, a16_total
+
+query a16:
+    from a16_all
+    select r_name, n_name, revenue
+    order by r_name, n_name

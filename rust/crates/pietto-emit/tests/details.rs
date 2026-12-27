@@ -89,8 +89,8 @@ fn every_compile_word_is_registered() {
     );
 }
 
-/// Every `internal_*` word has one action, for each code and target: the blockers beside it come
-/// first, and only a word that stands alone is to be reported.
+/// Every `internal_*` word has one action, for each code and target: it stands alone, and is to be
+/// reported.
 #[test]
 fn an_internal_word_has_one_action() {
     for (code, _) in CODES {
@@ -110,7 +110,7 @@ fn an_internal_word_has_one_action() {
             }
         }
     }
-    assert!(INTERNAL_CHECK.starts_with("Repair each blocker beside this one"));
+    assert!(INTERNAL_CHECK.starts_with("Report this code"));
 }
 
 /// A debug build refuses a blocker whose word is not registered for its code.

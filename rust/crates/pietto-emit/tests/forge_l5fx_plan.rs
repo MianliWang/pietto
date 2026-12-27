@@ -16,7 +16,7 @@ use pietto_emit::_project::project_sql_emission::{
 };
 use pietto_emit::_project::project_sql_emission_ast::{
     GeneratedRequirement, OriginalRequirement, RowBody, RowColumn, RowStageUse, SQLRowQuery, Scan,
-    Subject, Unit, ValueRoot, row_value_roots,
+    Subject, Unit, ValueRoot, row_value_roots, statement_units,
 };
 use pietto_emit::_project::project_sql_emission_rendering::{RenderedSQL, render_row_sql};
 use pietto_emit::_project::project_sql_emission_rows::{Realization, SQLParameterRead};
@@ -40,7 +40,7 @@ use pietto_qbir::_project::project_query_block_ir_verification::{
 };
 use pyvalue::json::Value;
 
-const SHAPE: &str = "shape Row:\n    id: Int\n    flag: Bool | None\n    text: Text\n    money: Decimal(9, 2)\n    ratio: Float\n";
+const SHAPE: &str = "shape Row:\n    id: Int\n    flag: Bool | None\n    text: Text\n    money: Decimal(9, 2)\n    ratio: Float\n    id_key = unique(id)\n";
 const REUSE: &str = "query result(low: Int, flag2: Bool | None):\n    from rows\n    let next = low + 1\n    where id > low and id != 7 and id >= low and flag2 is None\n    select:\n        display_text = text\n        again = low\n";
 const WINDOWS: &str = "query result(k: Int, d: Int, v: Int):\n    from rows\n    select:\n        id\n        a = lag(id, k, d) window(order by id)\n        b = ntile(k) window(order by id)\n        c = nth_value(id, k) window(order by id rows between unbounded preceding and unbounded following)\n        e = lag(v) window(order by id)\n";
 const LET_BIND: &str = "shape Row:\n    id: Int\n    decoy: Int\n    plain: Int\n    neighbor: Int | None\nsource rows: Row = postgres.table(\"opaque\")\nquery result(low: Int, label: Text | None):\n    let kept:\n        from rows\n        where id > low and plain != 3\n        select:\n            id\n            echo = label\n            above = low + 1\n    from kept\n    where id > low\n    select:\n        id\n        echo\n        above\n";
@@ -117,6 +117,7 @@ fn copied(artifact: &EmissionArtifactBase) -> EmissionArtifactBase {
             .collect(),
         fixed_values: artifact.fixed_values.clone(),
         parameter_uses: artifact.parameter_uses.clone(),
+        proven: Default::default(),
     }
 }
 
@@ -184,6 +185,7 @@ fn with_leaf_realization(
         (columns.entry(Arc::as_ptr(c)))
             .or_insert_with(|| {
                 Arc::new(WindowColumn {
+                    or_zero: c.or_zero,
                     ordinal: c.ordinal,
                     export: c.export.clone(),
                     window: c.window.clone(),
@@ -264,6 +266,7 @@ fn with_leaf_realization(
             aggregation: body.aggregation.clone(),
             window,
             laterals: body.laterals.clone(),
+            apart: body.apart,
         });
         bodies.insert(Arc::as_ptr(body), rebuilt.clone());
         units.push(Unit::Row(rebuilt));
@@ -273,13 +276,18 @@ fn with_leaf_realization(
         request: query.request.clone(),
         bodies: units,
         nodes: query.nodes,
+        written: Default::default(),
     });
     let mut forged = copied(base);
+    // A requirement names the unit that the statement writes.
+    let forged_query = SQLSelectOrSQLRowQueryOrSQLJoinQuery::SQLRowQuery(query.clone());
+    let before = statement_units(&base.arena, &base.ast);
+    let after = statement_units(&base.arena, &forged_query);
     for requirement in &mut forged.generated_requirements {
         match &requirement.subject {
-            Subject::Unit(Unit::Row(body)) => {
-                if let Some(rebuilt) = bodies.get(&Arc::as_ptr(body)) {
-                    requirement.subject = Subject::Unit(Unit::Row(rebuilt.clone()));
+            Subject::Unit(unit) => {
+                if let Some(at) = before.iter().position(|written| written == unit) {
+                    requirement.subject = Subject::Unit(after[at].clone());
                 }
             }
             Subject::Query(old) if *old == base.ast => {
@@ -396,8 +404,11 @@ fn test_verifiers_reject_forged_window_parameters() {
                 domain,
                 proven_int_range: proven,
                 binding: r.binding,
+                varies: r.varies,
+                absent: r.absent,
                 obligation: r.obligation.clone(),
-                proven_characters: None,
+                proven_most: None,
+                origins: std::collections::BTreeSet::new(),
             })
         };
         let (offset, value) = (&leaves["offset"].realization, &leaves["value"].realization);

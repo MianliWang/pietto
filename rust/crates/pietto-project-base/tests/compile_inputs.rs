@@ -28,6 +28,7 @@ fn inputs() -> CompileInputs {
         name: PyStr::from("totals"),
         dialect: "postgres".to_owned(),
         literal_policy: "preserve".to_owned(),
+        rewrite_rules: "v2".to_owned(),
     }
 }
 
@@ -155,6 +156,24 @@ fn the_constants_that_were_set_are_in_the_text_of_their_module() {
         assert_ne!(edited, text, "{from}");
         let error = CompileInputs::decode(edited.as_bytes()).expect_err(to);
         assert_eq!(error.0, "bundle_format_mismatch", "{from} -> {to}");
+    }
+}
+
+/// The authored form is an input too; the text without the member has the default rule set.
+#[test]
+fn a_rule_set_other_than_the_default_is_in_the_text() {
+    let authored = CompileInputs {
+        rewrite_rules: "off".to_owned(),
+        ..inputs()
+    };
+    let payload = authored.encode(COMPATIBILITY).expect("encodes");
+    let text = String::from_utf8(payload.clone()).expect("UTF-8");
+    assert_eq!(text.replace(r#","rewrite_rules":"off"}"#, "}"), TEXT);
+    let read = CompileInputs::decode(&payload);
+    assert_eq!(read, Ok((authored, COMPATIBILITY.to_owned())));
+    for other in ["v1", "v2", "none"] {
+        let edited = text.replace(r#":"off""#, &format!(r#":"{other}""#));
+        assert!(CompileInputs::decode(edited.as_bytes()).is_err(), "{other}");
     }
 }
 

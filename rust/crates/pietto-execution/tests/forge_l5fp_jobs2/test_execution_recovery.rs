@@ -5,22 +5,24 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use pietto_exec::_project::project_execution::{Verify, verify_mode};
 use pietto_exec::_project::project_execution_template::{ExecutionBinding, ExecutionTemplate};
 use pietto_exec::_project::project_public_r2_proposal::{
     LiveR2Preparation, R2SourceInput, prepare_live_refinement,
 };
 use pietto_execution::execution::_access::{
-    ExecutionLimits, PostgresAccess, PostgresDeploymentPremise,
+    ExecutionLimits, MySQLAccess, MySQLDeploymentPremise, PostgresAccess, PostgresDeploymentPremise,
 };
 use pietto_execution::execution::_query::{CompiledQuery, Template, export_bundle, load_bundle};
-use pietto_execution::execution::_r2::recover;
+use pietto_execution::execution::_r2::{recover, save_recoverable};
+use pietto_execution::execution::_saved::save;
 use pietto_execution::py::{Instance, Value};
 use pietto_jobs::_project::project_job_capture::CaptureOwner;
 use pietto_plan::_project::project_sql_emission_parameters::PyValue;
 
 use super::{
-    access, example, example_with, int, limits, not_opened, op, premise, reaches_workspace,
-    refusal, s, supported,
+    access, example, example_with, int, limits, not_opened, op, premise, premise_of,
+    reaches_workspace, refusal, s, supported,
 };
 
 /// tests/test_execution_recovery.py::test_public_recovery_rejects_invalid_bounds_before_workspace
@@ -79,6 +81,9 @@ const SINCE: &str = "\nquery since(low: Int, note: Text | None):\n    from items
 
 /// `GROUPED`: an R2 shape that is refused (D70.05): it groups by a key its let computes.
 const GROUPED: &str = "\nquery grouped(low: Int):\n    from items\n    let big = id > 5\n    group by:\n        big\n    select:\n        flag = big\n        total = count()\n";
+
+/// An R2 shape that is refused: an aggregate over a window.
+const RUNNING: &str = "\nquery running(low: Int):\n    from items\n    where id > low\n    select:\n        id\n        total = count() window(order by id)\n";
 
 /// `CAPTURING`: refused R2 shapes whose lets with capture lines read the header.
 const CAPTURING: &str = "
@@ -170,6 +175,7 @@ fn test_recover_refuses_its_other_inputs_first_whatever_the_restatement() {
     let queries = SINCE.to_owned() + GROUPED;
     let since = example("query", "since", &queries);
     let grouped = example("query", "grouped", &queries);
+    let running = example("query", "running", RUNNING);
     let (exists, lateral) = (capturing("exists_since"), capturing("lateral_since"));
     let bundle = export_bundle(&since).expect("export_bundle");
     let loaded = Value::Object(Instance::CompiledQuery(
@@ -242,7 +248,7 @@ fn test_recover_refuses_its_other_inputs_first_whatever_the_restatement() {
     let narrow = Value::Object(Instance::PostgresDeploymentPremise(Arc::new(
         PostgresDeploymentPremise {
             schemas: Value::Tuple(vec![s("pg_catalog")]),
-            verify_keys: pietto_execution::py::Value::Bool(false),
+            verify: pietto_execution::py::Value::Str("trust".into()),
         },
     )));
     let wide = Value::Object(Instance::ExecutionLimits(Arc::new(ExecutionLimits {
@@ -316,11 +322,19 @@ fn test_recover_refuses_its_other_inputs_first_whatever_the_restatement() {
             );
         }
     }
+    // The refined statement is built only for a restatement that binds.
+    assert_eq!(
+        refusal(call(&running, &[], &restatements[1])),
+        (
+            "PIE-R1004".to_owned(),
+            "refinement_sql_not_admitted".to_owned()
+        )
+    );
 }
 
 /// tests/test_execution_recovery.py::test_recovery_acceptance_refuses_invalid_caller_declaration_before_source
 ///
-/// Python passes `object()` as the workspace and stubs `_extracting`; here a real v7 workspace.
+/// Python passes `object()` as the workspace and stubs `_extracting`; here a real v8 workspace.
 /// It forbids `stored_binding`; by ruling Q2 (a) the valid declaration does reach the stored
 /// binding (an unknown job), and each refused one stops before it.
 #[test]
@@ -387,7 +401,7 @@ fn test_recover_judges_restated_parameters_by_the_saved_binding() {
     let opened = super::forge::create_workspace(
         &directory.join("workspace"),
         w::DEFAULT_BUDGET,
-        w::FORMAT_V7,
+        w::FORMAT_V8,
     )
     .expect("create_workspace");
     let job = super::forge::text(
@@ -467,10 +481,10 @@ fn test_recover_judges_restated_parameters_by_the_saved_binding() {
             "{parameters:?}"
         );
     }
-    // The saved values pass the restatement and meet the next stored fact.
+    // The saved values pass the restatement and meet the next stored fact: no page is saved.
     assert_eq!(
         recover_with(&workspace, &low(int(5)), &generation),
-        pair("PIE-R1009", "internal_extraction_unknown")
+        pair("PIE-R1009", "saved_page_missing")
     );
     // The workspace's own checks come first: no saved binding, no comparison.
     let unknown = format!("gen-{}", "0".repeat(32));
@@ -592,6 +606,7 @@ fn live_r2_owner(
     let source = rt::NativeSource {
         route: "postgres_rows".to_owned(),
         access: pietto_exec::py::PostgresAccessOrMySQLAccess::PostgresAccess(Arc::new(access)),
+        verify: pietto_exec::_project::project_execution::Verify::Trust,
         schemas: vec!["fixture".to_owned(), "pg_catalog".to_owned()],
         limits: Default::default(),
         isolation: "stable".to_owned(),
@@ -604,7 +619,7 @@ fn live_r2_owner(
     rt::_owner(binding, &source).expect("_owner").0
 }
 
-/// `since`'s job on a v7 workspace with its saved binding (`live`), one generation and the R2
+/// `since`'s job on a v8 workspace with its saved binding (`live`), one generation and the R2
 /// extraction its first attempt began (`probe.synthetic` over `live_r2_owner`); that attempt's
 /// process ends before any page. Returns (query, workspace ref, root, identity, job,
 /// generation).
@@ -622,7 +637,7 @@ fn extracted(tag: &str) -> Option<(Value, Value, String, String, String, String)
     let opened = super::forge::create_workspace(
         &directory.join("workspace"),
         w::DEFAULT_BUDGET,
-        w::FORMAT_V7,
+        w::FORMAT_V8,
     )
     .expect("create_workspace");
     let job = super::forge::text(
@@ -916,33 +931,157 @@ fn test_public_recovery_replays_before_current_predecessor_acceptance() {
     );
 }
 
-/// The recover access's database in `test_public_recover_binds_the_recorded_statement_time`:
-/// the owners `stopped` records and stops.
+/// The recover access's database in `test_public_recover_binds_the_recorded_statement_time`, and
+/// that of `test_the_saved_and_relay_calls_hand_the_premise_s_verify_to_their_attempts`: the
+/// owners `stopped` records and stops.
 const NOW_DATABASE: &str = "now-recovery";
+const VERIFY_DATABASE: &str = "verify-premise";
 
-/// Python's `seen`: `(source.clock, result.refined_request.clock)` of each owner `_owner` built
-/// for `NOW_DATABASE`.
-static SEEN: std::sync::Mutex<Vec<(Option<String>, Option<String>)>> =
-    std::sync::Mutex::new(Vec::new());
+/// What `stopped` saw: the access's database, Python's `seen` (`(source.clock,
+/// result.refined_request.clock)`), the owner's route and its premise's `verify`.
+type Seen = (String, [Option<String>; 2], &'static str, Verify);
+
+/// Each owner `_owner` built for the two databases.
+static SEEN: std::sync::Mutex<Vec<Seen>> = std::sync::Mutex::new(Vec::new());
+
+/// The owners seen for `database`.
+fn seen(database: &str) -> Vec<Seen> {
+    let mut seen = SEEN.lock().expect("seen").clone();
+    seen.retain(|(of, ..)| of == database);
+    seen
+}
 
 /// Python's `stopped` (through the `forge-seam` seam `BUILT_OWNER`, Q2 (b)): an owner built for
-/// `NOW_DATABASE` records its clocks and raises `Stopped`; every other owner passes.
+/// one of the two databases is recorded and raises `Stopped`; every other owner passes.
 fn stopped(
     source: &super::jobs::_project::project_job_runtime::NativeSource,
     owner: &dyn CaptureOwner,
 ) -> super::jobs::_project::project_job_workspace::JobResult<()> {
     use pietto_exec::py::PostgresAccessOrMySQLAccess as Access;
-    if !matches!(&source.access, Access::PostgresAccess(a) if a.database == NOW_DATABASE) {
+    let database = match &source.access {
+        Access::PostgresAccess(a) => &a.database,
+        Access::MySQLAccess(a) => &a.database,
+    };
+    if ![NOW_DATABASE, VERIFY_DATABASE].contains(&database.as_str()) {
         return Ok(());
     }
     let refined = owner.refined_request().and_then(|r| r.clock.clone());
-    (SEEN.lock().expect("seen")).push((source.clock.clone(), refined));
+    (SEEN.lock().expect("seen")).push((
+        database.clone(),
+        [source.clock.clone(), refined],
+        owner.owner_route(),
+        verify_mode(&owner.request()),
+    ));
     Err(super::jobs::_project::project_job_workspace::JobError::Py(
         pyvalue::PyError {
             kind: pyvalue::PyErrorKind::ValueError,
             message: "Stopped".to_owned(),
         },
     ))
+}
+
+/// The attempts of `save`, `save_recoverable` and `relay_live` verify as the premise says, on each
+/// route and with either mode that these calls take; `recover`'s are in
+/// `test_public_recover_binds_the_recorded_statement_time`.
+#[test]
+fn test_the_saved_and_relay_calls_hand_the_premise_s_verify_to_their_attempts() {
+    use super::jobs::_project::project_job_runtime as rt;
+    let Some((workspace, sink)) =
+        super::test_execution_api_live_relay::workspace_and_sink("verify-premise")
+    else {
+        return;
+    };
+    let _ = rt::BUILT_OWNER.set(stopped);
+    let _ = pietto_exec::_project::project_execution::PIN_CHECK.set(|_, _, _| Ok(()));
+    let _ =
+        pietto_exec::_project::project_execution_postgres_adbc_native::DRIVER_LIBRARY.set(|| {
+            Ok(std::path::PathBuf::from(
+                "/not-loaded/libadbc_driver_postgresql.so",
+            ))
+        });
+    let postgres = example("table", "active_items", "");
+    let mysql = super::test_execution_api_save::mysql_values_join();
+    let declared = declarations(&postgres).expect("a live query");
+    let sink = super::test_execution_api_live_relay::sink_arguments(&sink);
+    let to_postgres = super::test_execution_api_live_relay::access_to(VERIFY_DATABASE);
+    let to_mysql = Value::Object(Instance::MySQLAccess(Arc::new(MySQLAccess {
+        host: s("127.0.0.1"),
+        port: int(9),
+        database: s(VERIFY_DATABASE),
+        user: s("pietto_query"),
+        password: s("pw"),
+        ca_file: s("/dev/null"),
+        account: s("pietto_query@%"),
+        roles: s("NONE"),
+    })));
+    for (word, verify) in [("catalog", Verify::Catalog), ("trust", Verify::Trust)] {
+        let before = seen(VERIFY_DATABASE).len();
+        let mysql_premise = Value::Object(Instance::MySQLDeploymentPremise(Arc::new(
+            MySQLDeploymentPremise {
+                schemas: Value::Tuple(vec![s("phase66")]),
+                verify: s(word),
+            },
+        )));
+        for (query, route, access, premise) in [
+            (&postgres, "postgres_rows", &to_postgres, premise_of(word)),
+            (&postgres, "postgres_adbc", &to_postgres, premise_of(word)),
+            (&mysql, "mysql_rows", &to_mysql, mysql_premise),
+        ] {
+            let reply = save(
+                &workspace,
+                query,
+                &op(),
+                &s(route),
+                access,
+                &premise,
+                &limits(),
+                &s("stable"),
+                &Value::None,
+                &Value::None,
+                &Value::None,
+                supported(),
+            );
+            assert_eq!(reply.expect("a reply").terminal, "FAILED", "{word} {route}");
+        }
+        let reply = save_recoverable(
+            &workspace,
+            &postgres,
+            &declared,
+            &op(),
+            &s("postgres_rows"),
+            &to_postgres,
+            &premise_of(word),
+            &limits(),
+            &s("stable"),
+            &Value::None,
+            &Value::None,
+            &Value::None,
+            supported(),
+        );
+        assert_eq!(reply.expect("a reply").terminal, "FAILED", "{word}");
+        super::test_execution_api_live_relay::relay(
+            &workspace,
+            &postgres,
+            "postgres_rows",
+            &to_postgres,
+            &premise_of(word),
+            sink.each_ref(),
+            &limits(),
+        )
+        .expect("a reply");
+        let routes = [
+            "postgres_rows",
+            "postgres_adbc",
+            "mysql_rows",
+            "postgres_rows",
+            "postgres_rows",
+        ];
+        let expected = routes.map(|route| (route, verify));
+        let attempts: Vec<_> = (seen(VERIFY_DATABASE)[before..].iter())
+            .map(|(_, _, route, verify)| (*route, *verify))
+            .collect();
+        assert_eq!(attempts, expected);
+    }
 }
 
 /// tests/test_execution_recovery.py::test_public_recover_binds_the_recorded_statement_time
@@ -979,7 +1118,7 @@ fn test_public_recover_binds_the_recorded_statement_time() {
     let opened = super::forge::create_workspace(
         &directory.join("workspace"),
         super::jobs::_project::project_job_workspace::DEFAULT_BUDGET,
-        super::jobs::_project::project_job_workspace::FORMAT_V7,
+        super::jobs::_project::project_job_workspace::FORMAT_V8,
     )
     .expect("create_workspace");
     let job = super::forge::text(
@@ -1035,7 +1174,7 @@ fn test_public_recover_binds_the_recorded_statement_time() {
         sslmode: s("require"),
         ca_file: Value::None,
     })));
-    let recover_now = || {
+    let recover_now = |verify: &str| {
         recover(
             &workspace,
             &s(&job),
@@ -1046,7 +1185,7 @@ fn test_public_recover_binds_the_recorded_statement_time() {
             &op(),
             &s("postgres_rows"),
             &access,
-            &premise(),
+            &premise_of(verify),
             &limits(),
             &s(&trust.pin),
             &s(&trust.producer),
@@ -1059,12 +1198,23 @@ fn test_public_recover_binds_the_recorded_statement_time() {
             supported(),
         )
     };
-    // The runtime records the stopped attempt as failed.
-    let reply = recover_now().expect("a reply");
-    assert_eq!(reply.terminal, "FAILED");
+    // The runtime records each stopped attempt as failed.
+    for verify in ["catalog", "trust"] {
+        let reply = recover_now(verify).expect("a reply");
+        assert_eq!(reply.terminal, "FAILED");
+    }
+    let clocks = [Some(CLOCK.to_owned()), Some(CLOCK.to_owned())];
+    let attempt = |verify| {
+        (
+            NOW_DATABASE.to_owned(),
+            clocks.clone(),
+            "postgres_rows",
+            verify,
+        )
+    };
     assert_eq!(
-        *SEEN.lock().expect("seen"),
-        [(Some(CLOCK.to_owned()), Some(CLOCK.to_owned()))]
+        seen(NOW_DATABASE),
+        [attempt(Verify::Catalog), attempt(Verify::Trust)]
     );
     let store_path = std::path::Path::new(&root).join("store.sqlite");
     let connection = rusqlite::Connection::open(&store_path).expect("connect");
@@ -1089,7 +1239,7 @@ fn test_public_recover_binds_the_recorded_statement_time() {
         .expect("edit");
     drop(connection);
     assert_eq!(
-        refusal(recover_now()),
+        refusal(recover_now("trust")),
         (
             "PIE-R1009".to_owned(),
             "internal_extraction_specification".to_owned()

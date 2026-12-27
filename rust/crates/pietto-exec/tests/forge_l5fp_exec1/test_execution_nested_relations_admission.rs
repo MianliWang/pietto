@@ -1,7 +1,7 @@
-//! `tests/test_execution_nested_relations_admission.py` (base `c32efdd`): the collection preflight
-//! and its receipt checks, over real VERIFIED PostgreSQL programs the test's helpers build
+//! `tests/test_execution_nested_relations_admission.py` (base `c32efdd`): which requests
+//! hold a collection, over real VERIFIED PostgreSQL programs the test's helpers build
 //! (recorded as project files in `fixtures/forge_l5fp_exec1_nested.json` by
-//! `stage2/prep/l5fp-exec1/dump_nested.py`). The request the preflight reads is the test's own
+//! `stage2/prep/l5fp-exec1/dump_nested.py`). The request is the test's own
 //! `SimpleNamespace(artifact, output, limits)`: the other fields are never read.
 
 use std::sync::Arc;
@@ -9,20 +9,13 @@ use std::sync::Arc;
 use pietto_compiled::_project::project_compiled_build::build_compiled;
 use pietto_compiled::_project::project_compiled_lowering::emit_compiled;
 use pietto_compiled::ports::DescriptionCheckImpl;
-use pietto_drivers::Value as DriverValue;
 use pietto_emit::_project::project_sql_emission::EmissionOutcome;
 use pietto_emit::_project::project_sql_emission_cli::{_emit_owner, _prepare_emission_context};
 use pietto_emit::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome;
 use pietto_exec::_project::project_execution::{ExecutionLimits, ExecutionRequest};
 use pietto_exec::_project::project_execution_nested::{
-    _measure, CollectionPreflight, CollectionReply, admit_nested_shape,
-    request_collection_operations, run_collection_preflight, verify_collection_preflight,
+    admit_nested_shape, reads_collection, request_collection_operations, returns_collection,
 };
-use pietto_exec::_project::project_execution_reader::{
-    NativeMeta, PgColumnMeta, bind_postgres_output, decode_carrier_rows,
-};
-use pietto_exec::_project::project_execution_source::ConnectionIdentity;
-use pietto_exec::_project::project_postgres_source_assurance::SourceQualification;
 use pietto_exec::ports::ExecArtifactPortImpl;
 use pietto_exec::py::{ArtifactFields, EmissionArtifactOrCompiledEmissionArtifact as Artifact};
 use pietto_plan::_project::project_sql_plan::Raised;
@@ -32,10 +25,10 @@ use pietto_results::_project::project_result_binding::CHILD_KINDS;
 use pietto_results::_project::project_result_contract::{
     NestedShape, PiettoResultContract, ResultField, ResultShape, ScalarShape, Shape,
 };
-use pietto_results::_project::project_result_output::{Column, GeneralOutput, prepare_output};
+use pietto_results::_project::project_result_output::{GeneralOutput, prepare_output};
 use pyvalue::PyStr;
 
-use crate::forge::{IntoRaised, check_raised, pg_access, project, supported};
+use crate::forge::{pg_access, project, supported};
 
 /// The recorded project files of `key`.
 fn files(key: &str) -> Vec<(String, String)> {
@@ -73,7 +66,10 @@ fn files(key: &str) -> Vec<(String, String)> {
 
 /// The VERIFIED PostgreSQL emission of the recorded program's owner `result`.
 fn built(key: &str) -> Arc<EmissionOutcome> {
-    let files = files(key);
+    built_of(key, &files(key))
+}
+
+fn built_of(key: &str, files: &[(String, String)]) -> Arc<EmissionOutcome> {
     let files: Vec<(&str, &str)> = (files.iter())
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
@@ -146,236 +142,44 @@ fn request_of(artifact: &Artifact, output: Arc<GeneralOutput>) -> Arc<ExecutionR
         route: "postgres_rows".to_owned(),
         postgres_adbc_deployment: None,
         postgres_deployment: None,
+        proven: Default::default(),
     })
 }
 
-/// A stand-in `object()` for the qualification the preflight only compares by identity.
-fn qualification(request: &Arc<ExecutionRequest>) -> Arc<SourceQualification> {
-    Arc::new(SourceQualification {
-        owner: 0,
-        request: request.clone(),
-        context: Vec::new(),
-        roots: Vec::new(),
-        replies: Vec::new(),
-        paths: Vec::new(),
-        definition_stability: "",
-        premise_compliance: "",
-        native_lifetime_protection: "",
-        relation_roots: String::new(),
-        relation_catalog: String::new(),
-        function_identity: String::new(),
-        function_catalog: String::new(),
-    })
-}
-
-fn profile() -> Vec<DriverValue> {
-    vec![DriverValue::Str(PyStr::from("snapshot"))]
-}
-
-/// The answer `value` of one scalar read: a string for the encoding, else an int.
-#[derive(Clone, Copy)]
-enum Answer {
-    Text(&'static str),
-    Count(i64),
-}
-
-/// The test's `read`: one `CollectionReply` per call over `connection`, answering in turn (oid 25
-/// for the argument-less encoding read, 23 for a width read, 20 for a count).
-fn reader<'a>(
-    connection: &'a ConnectionIdentity,
-    answers: &'a [Answer],
-    calls: &'a std::cell::RefCell<Vec<(String, Vec<i64>)>>,
-) -> impl FnMut(&str, &[i64]) -> Result<Arc<CollectionReply>, Raised> + 'a {
-    let mut next = answers.iter();
-    move |sql, arguments| {
-        calls
-            .borrow_mut()
-            .push((sql.to_owned(), arguments.to_vec()));
-        let oid = if arguments.is_empty() {
-            25
-        } else if sql.contains("octet_length") {
-            23
-        } else {
-            20
-        };
-        let value = match next.next().expect("StopIteration") {
-            Answer::Text(text) => DriverValue::Str(PyStr::from(*text)),
-            Answer::Count(n) => DriverValue::Int((*n).into()),
-        };
-        Ok(Arc::new(CollectionReply {
-            connection: connection.clone(),
-            sql: sql.to_owned(),
-            arguments: arguments.to_vec(),
-            metadata: vec![(0, "bound".to_owned(), oid)],
-            rows: vec![vec![value]],
-            status: 2,
-        }))
-    }
-}
-
-fn utf8_then(counts: &[i64]) -> Vec<Answer> {
-    std::iter::once(Answer::Text("UTF8"))
-        .chain(counts.iter().map(|n| Answer::Count(*n)))
-        .collect()
-}
-
-/// A field-for-field copy of a receipt (`dataclasses.replace` starts from it).
-fn copy(r: &CollectionPreflight) -> CollectionPreflight {
-    CollectionPreflight {
-        request: r.request.clone(),
-        output: r.output.clone(),
-        connection: r.connection.clone(),
-        qualification: r.qualification.clone(),
-        profile: r.profile.clone(),
-        domain: r.domain.clone(),
-        source_counts: r.source_counts.clone(),
-        child_counts: r.child_counts.clone(),
-        parents: r.parents,
-        children: r.children,
-        text_bytes: r.text_bytes.clone(),
-        row_bytes: r.row_bytes,
-        batch_bytes: r.batch_bytes,
-        total_bytes: r.total_bytes,
-        replies: r.replies.clone(),
-    }
-}
-
-fn verify(
-    request: &Arc<ExecutionRequest>,
-    receipt: &CollectionPreflight,
-    connection: &ConnectionIdentity,
-    qualification: &Arc<SourceQualification>,
-) -> Result<(), Raised> {
-    verify_collection_preflight(
-        request,
-        Some(receipt),
-        Some(connection),
-        Some(qualification),
-        Some(&profile()),
-    )
-}
-
-#[track_caller]
-fn resource_limit(result: Result<(), Raised>) {
-    let raised = result.expect_err("COLLECTION_RESOURCE_LIMIT");
-    check_raised(&raised, &["ExecutionError"], "COLLECTION_RESOURCE_LIMIT");
-}
-
-/// `_bounded_receipt(output, answers)`: a preflight that verifies on its own connection.
-fn bounded_receipt(
-    artifact: &Artifact,
-    counts: &[i64],
-) -> (Arc<ExecutionRequest>, Arc<CollectionPreflight>) {
-    let request = request_of(artifact, output_of(artifact));
-    let connection = ConnectionIdentity::fresh();
-    let qualification = qualification(&request);
-    let answers = utf8_then(counts);
-    let calls = std::cell::RefCell::new(Vec::new());
-    let receipt = run_collection_preflight(
-        &request,
-        reader(&connection, &answers, &calls),
-        Some(&connection),
-        Some(&qualification),
-        Some(&profile()),
-    )
-    .unwrap_or_else(|e: Raised| panic!("run_collection_preflight: {e:?}"))
-    .expect("a receipt");
-    verify(&request, &receipt, &connection, &qualification).expect("verified");
-    (request, receipt)
-}
-
-/// tests/test_execution_nested_relations_admission.py::test_collection_preflight_uses_only_qualified_descriptor_roots
+/// A statement makes a list where its result, or an expansion, reads one. One that nothing reads is
+/// not in it, and then nothing of the attempt is a collection's.
 #[test]
-fn test_collection_preflight_uses_only_qualified_descriptor_roots() {
-    let artifact = live("collected");
-    let request = request_of(&artifact, output_of(&artifact));
-    let connection = ConnectionIdentity::fresh();
-    let qualification = qualification(&request);
-    let answers = utf8_then(&[4, 3, 12]);
-    let calls = std::cell::RefCell::new(Vec::new());
-    let receipt = run_collection_preflight(
-        &request,
-        reader(&connection, &answers, &calls),
-        Some(&connection),
-        Some(&qualification),
-        Some(&profile()),
-    )
-    .unwrap_or_else(|e: Raised| panic!("run_collection_preflight: {e:?}"))
-    .expect("a receipt");
-    assert_eq!(
-        request_collection_operations(&request),
-        ["collect".to_owned()].into()
-    );
-    verify(&request, &receipt, &connection, &qualification).expect("verified");
-    assert!(receipt.connection.same(&connection));
-    assert!(Arc::ptr_eq(&receipt.qualification, &qualification));
-    assert_eq!(receipt.profile, profile());
-    assert!(
-        receipt
-            .replies
-            .iter()
-            .all(|r| r.connection.same(&connection))
-    );
-    for damaged in [
-        replace!(copy(&receipt), connection = ConnectionIdentity::fresh()),
-        replace!(copy(&receipt), row_bytes = receipt.row_bytes + 1),
-        replace!(
-            copy(&receipt),
-            replies = receipt.replies[..receipt.replies.len() - 1].to_vec()
-        ),
+fn a_statement_that_reads_no_list_has_no_collection() {
+    let mut unread = files("retained_outer");
+    let main = (unread.iter_mut())
+        .find(|(name, _)| name == "main.pietto")
+        .expect("main.pietto");
+    main.1 = main.1.replace("retained = p.sibling", "parent_id = p.id");
+    let mut expanded = files("retained_unnest");
+    let main = (expanded.iter_mut())
+        .find(|(name, _)| name == "main.pietto")
+        .expect("main.pietto");
+    let nested: Vec<&str> = main.1.lines().filter(|l| l.contains("retained")).collect();
+    assert!(!nested.is_empty(), "{}", main.1);
+    for (name, files, reads, returns) in [
+        ("collected", files("collected"), true, true),
+        ("retained_unnest", expanded, true, true),
+        ("no list", unread, false, false),
     ] {
-        resource_limit(verify(&request, &damaged, &connection, &qualification));
-    }
-    let bound = |table: &str, n: i64| {
-        (
-            format!(
-                "SELECT COUNT(*) FROM (SELECT 1 FROM \"public\".\"{table}\" LIMIT $1) AS \"__pietto_nested_bound\""
-            ),
-            vec![n],
-        )
-    };
-    assert_eq!(
-        calls.into_inner(),
-        [
-            (
-                "SELECT current_setting('server_encoding')".to_owned(),
-                vec![]
-            ),
-            bound("rows", 65),
-            bound("kids", 17),
-            (
-                "SELECT COALESCE(MAX(LEAST(COALESCE(octet_length(\"t\"),0),$1)),0) FROM \"public\".\"kids\""
-                    .to_owned(),
-                vec![257],
-            ),
-        ]
-    );
-}
-
-/// tests/test_execution_nested_relations_admission.py::test_collection_preflight_refuses_encoding_or_bounded_sentinel
-#[test]
-fn test_collection_preflight_refuses_encoding_or_bounded_sentinel() {
-    let artifact = live("collected");
-    let request = request_of(&artifact, output_of(&artifact));
-    for (answers, expected, expected_calls) in [
-        (vec![Answer::Text("LATIN1")], "POSTGRES_SOURCE_ENCODING", 1),
-        (utf8_then(&[65]), "COLLECTION_RESOURCE_LIMIT", 2),
-        (utf8_then(&[4, 3, 257]), "COLLECTION_RESOURCE_LIMIT", 4),
-    ] {
-        let connection = ConnectionIdentity::fresh();
-        let qualification = qualification(&request);
-        let calls = std::cell::RefCell::new(Vec::new());
-        let raised = run_collection_preflight(
-            &request,
-            reader(&connection, &answers, &calls),
-            Some(&connection),
-            Some(&qualification),
-            Some(&profile()),
-        )
-        .map(|_| ())
-        .expect_err(expected);
-        check_raised(&raised, &["ExecutionError"], expected);
-        assert_eq!(calls.into_inner().len(), expected_calls, "{expected}");
+        let built = built_of(name, &files);
+        let live = Artifact::EmissionArtifact(built.artifact.clone().expect("an artifact"));
+        for artifact in [live.clone(), compiled(&live)] {
+            let request = request_of(&artifact, output_of(&artifact));
+            assert!(
+                !request_collection_operations(&request).is_empty(),
+                "{name}"
+            );
+            assert_eq!(
+                (reads_collection(&request), returns_collection(&request)),
+                (reads, returns),
+                "{name}"
+            );
+        }
     }
 }
 
@@ -465,204 +269,6 @@ fn test_all_supported_child_leaves_are_admitted_before_connection() {
     );
 }
 
-/// tests/test_execution_nested_relations_admission.py::test_preflight_bounds_actual_sibling_and_grouped_producers
-#[test]
-fn test_preflight_bounds_actual_sibling_and_grouped_producers() {
-    for (variant, counts, expected) in [
-        ("siblings", &[2, 3, 2][..], (vec![3, 2], 288, 576)),
-        ("grouped_let", &[2, 3][..], (vec![3], 326, 652)),
-    ] {
-        let (request, receipt) = bounded_receipt(&live(variant), counts);
-        assert_eq!(
-            (
-                receipt.child_counts.clone(),
-                receipt.row_bytes,
-                receipt.total_bytes
-            ),
-            expected,
-            "{variant}"
-        );
-        assert_eq!(receipt.domain.count_sources.len(), counts.len());
-        let mut rotated = receipt.source_counts[1..].to_vec();
-        rotated.push(receipt.source_counts[0]);
-        for damaged in [
-            replace!(copy(&receipt), source_counts = rotated.clone()),
-            replace!(
-                copy(&receipt),
-                child_counts = receipt.child_counts.iter().map(|n| n + 1).collect()
-            ),
-            replace!(
-                copy(&receipt),
-                replies = receipt.replies[..receipt.replies.len() - 1].to_vec()
-            ),
-        ] {
-            resource_limit(verify(
-                &request,
-                &damaged,
-                &receipt.connection,
-                &receipt.qualification,
-            ));
-        }
-    }
-}
-
-fn measured(
-    request: &ExecutionRequest,
-    receipt: &CollectionPreflight,
-    max_rows: i64,
-) -> Result<(), Raised> {
-    _measure(
-        &receipt.domain,
-        &ExecutionLimits {
-            max_rows,
-            ..(*request.limits).clone()
-        },
-        &receipt.source_counts,
-        &receipt.child_counts,
-        &receipt.text_bytes,
-    )
-    .map(|_| ())
-}
-
-/// `_pietto_results_nested.metadata(output)`: a psycopg-shaped description, each physical column
-/// under its own alias (the hand OID tables).
-fn metadata(output: &GeneralOutput) -> Vec<NativeMeta> {
-    let column = |name: &str, type_code| {
-        NativeMeta::Postgres(PgColumnMeta {
-            name: name.to_owned(),
-            type_code,
-            null_ok: None,
-            precision: None,
-            scale: None,
-            display_size: None,
-            internal_size: None,
-        })
-    };
-    let array = |kind: &str| match kind {
-        "pg_int8" => 1016,
-        "pg_int4" => 1007,
-        "pg_int2" => 1005,
-        "pg_bool" => 1000,
-        "pg_text" => 1009,
-        "pg_float8" => 1022,
-        "pg_numeric" => 1231,
-        "pg_date" => 1182,
-        "pg_timestamp" => 1115,
-        "pg_uuid" => 2951,
-        _ => 0,
-    };
-    let kind = |realization: &pietto_project_core::ports::Realization| match realization
-        .storage
-        .get("kind")
-    {
-        Some(pyvalue::json::Value::Str(kind)) => kind.as_str().expect("UTF-8").to_owned(),
-        other => panic!("a storage kind: {other:?}"),
-    };
-    let mut result = Vec::new();
-    for column_of in &output.columns {
-        match column_of {
-            Column::Output(c) => {
-                let realization = c.realization.as_ref().expect("a realization");
-                assert_eq!(kind(realization), "pg_int8");
-                result.push(column(&c.label, 20));
-            }
-            Column::Nested(c) => {
-                result.push(column(&c.aliases[0], 20));
-                assert_eq!(c.aliases.len(), c.children.len() + 1);
-                for (alias, child) in c.aliases[1..].iter().zip(&c.children) {
-                    let realization = child.realization.as_ref().expect("a realization");
-                    result.push(column(alias, array(&kind(realization))));
-                }
-            }
-        }
-    }
-    result
-}
-
-/// tests/test_execution_nested_relations_admission.py::test_real_composed_collection_graph_binds_source_and_compiled_bounds
-#[test]
-fn test_real_composed_collection_graph_binds_source_and_compiled_bounds() {
-    use pietto_results::_project::project_arrow_result::Value as V;
-    for (outer, key, answers, row_bytes, total) in [
-        (false, "retained_unnest", [2, 3, 4], 241, 5784),
-        (true, "retained_outer", [1, 0, 2], 65, 65),
-    ] {
-        let live = live(key);
-        for artifact in [live.clone(), compiled(&live)] {
-            let (request, receipt) = bounded_receipt(&artifact, &answers);
-            assert_eq!(
-                (receipt.row_bytes, receipt.total_bytes),
-                (row_bytes, total),
-                "{key}"
-            );
-            assert_eq!(receipt.source_counts.len(), 3);
-            assert_eq!(receipt.domain.groups.len(), 2);
-            assert_eq!(receipt.domain.retained.len(), 1);
-            if outer {
-                let output = request.output.clone().expect("an output");
-                let producer = bind_postgres_output(&output, Some(&metadata(&output)))
-                    .unwrap_or_else(|_| panic!("bind_postgres_output"));
-                assert!(producer.fields.last().expect("a field").nullable());
-                let row = |values: Vec<V>| V::Tuple(values);
-                let (decoded, used) = decode_carrier_rows(
-                    &producer,
-                    &[row(vec![V::Int(7.into()), V::None, V::None])],
-                    1 << 20,
-                )
-                .unwrap_or_else(|_| panic!("decoded"));
-                assert_eq!(
-                    format!("{decoded:?}"),
-                    format!("{:?}", vec![vec![V::Int(7.into()), V::None]])
-                );
-                assert_eq!(used, 0);
-                let (empty, used) = decode_carrier_rows(
-                    &producer,
-                    &[row(vec![V::Int(7.into()), V::Int(0.into()), V::None])],
-                    1 << 20,
-                )
-                .unwrap_or_else(|_| panic!("decoded"));
-                assert_eq!(
-                    format!("{empty:?}"),
-                    format!(
-                        "{:?}",
-                        vec![vec![V::Int(7.into()), V::Tuple(vec![V::Tuple(vec![])])]]
-                    )
-                );
-                assert_eq!(used, 0);
-                let refused = decode_carrier_rows(
-                    &producer,
-                    &[row(vec![V::Int(7.into()), V::None, V::List(vec![])])],
-                    1 << 20,
-                )
-                .map(|_| ())
-                .expect_err("EXECUTION_CARRIER");
-                check_raised(&refused.into_raised(), &["ValueError"], "EXECUTION_CARRIER");
-            } else {
-                assert_eq!(receipt.child_counts, [4, 2]);
-                assert_eq!(receipt.domain.expansions.len(), 1);
-                resource_limit(measured(&request, &receipt, 23));
-            }
-        }
-    }
-}
-
-/// tests/test_execution_nested_relations_admission.py::test_aliased_parent_edges_and_repeated_nested_outputs_are_not_deduplicated
-#[test]
-fn test_aliased_parent_edges_and_repeated_nested_outputs_are_not_deduplicated() {
-    let live = live("retained_alias");
-    for artifact in [live.clone(), compiled(&live)] {
-        let (request, receipt) = bounded_receipt(&artifact, &[3, 4]);
-        let names = |sources: &[Arc<
-            pietto_emit::_project::project_sql_emission_contract::BoundSource,
-        >]| { sources.iter().map(|s| s.name.clone()).collect::<Vec<_>>() };
-        assert_eq!(names(&receipt.domain.count_sources), ["rows", "orders"]);
-        assert_eq!(names(&receipt.domain.parent_sources), ["rows", "rows"]);
-        assert_eq!(receipt.domain.retained, [1, 1]);
-        assert_eq!((receipt.row_bytes, receipt.total_bytes), (377, 3393));
-        resource_limit(measured(&request, &receipt, 8));
-    }
-}
-
 /// The compiled records' collection operations of a template (`_records(value)`).
 fn template_operations(
     template: &pietto_exec::_project::project_execution_template::ExecutionTemplate,
@@ -671,9 +277,7 @@ fn template_operations(
         panic!("a compiled template")
     };
     let records = &artifact.request.verification.completed.root.records;
-    pietto_exec::_project::project_execution_nested::collection_operations(
-        records.iter().map(|(a, r)| (&**a, &**r)),
-    )
+    pietto_exec::_project::project_execution_nested::collection_operations(records)
 }
 
 /// The manifest's `bag_one` guarded preparation as a compiled template

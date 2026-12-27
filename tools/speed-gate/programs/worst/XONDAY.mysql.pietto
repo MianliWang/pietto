@@ -1,0 +1,13 @@
+from "binding.pietto" import source visits
+
+query days:
+    from visits
+    group by day
+    select day, visits = count()
+
+query xonday:
+    from days
+    left join visits on visits.day == days.day
+    group by days.day
+    select days.day, n = count(1 if status == "done" else None), spent = sum(amount if status == "done" else None)
+    order by day

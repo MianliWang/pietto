@@ -1,0 +1,18 @@
+from "binding.pietto" import source customer, source orders
+
+query plain_orders:
+    from orders
+    where o_comment not like "%special%requests%"
+    select o_orderkey, o_custkey
+
+query counts:
+    from customer
+    left join plain_orders on o_custkey == c_custkey
+    group by c_custkey
+    select c_count = count(o_orderkey)
+
+query t13:
+    from counts
+    group by c_count
+    select c_count, custdist = count()
+    order by custdist desc, c_count desc

@@ -174,6 +174,53 @@ fn membership_is_read_once_per_call() {
     }
 }
 
+/// A total beside a flag of an earlier table reads the rows of the JOIN three times for its own
+/// question; which flags show a constant is found once for all totals. The names and the windows of
+/// a SELECT are read once for all questions, also of a table that has a JOIN.
+#[test]
+fn the_flags_of_many_totals_are_read_together() {
+    use pietto_project_core::_project::file_relations::lower_file_relations;
+    use pietto_semantic::semantic::analyzer::analyze;
+    use pietto_syntax::parser_api::parse_source;
+
+    let readings = |totals: usize, joins: &str| {
+        let each =
+            |item: &dyn Fn(usize) -> String| (0..totals).map(item).collect::<Vec<_>>().join(", ");
+        let text = format!(
+            "shape Order:\n    id: Int\n    fee: Int\n    order_key = unique(id)\n\nshape Line:\n    order_id: Int\n    qty: Int\n\nsource orders: Order = postgres.table(\"orders\")\nsource lines: Line = postgres.table(\"lines\")\n\ntable flags:\n    from lines\n{joins}    select order_id, {}\n\nquery q:\n    from flags\n    inner join orders on orders.id == flags.order_id\n    select {}\n",
+            each(&|at| format!("x{at} = 1 if qty > {at} else 0, y{at} = qty + {at}")),
+            each(&|at| format!("s{at} = sum(flags.x{at} * flags.y{at} * orders.fee)")),
+        );
+        let parsed = parse_source(&text, None);
+        let mut ast = parsed.nodes;
+        let script = lower_file_relations(&mut ast, parsed.ast.expect("a script"))
+            .unwrap_or_else(|_| panic!("{text}"))
+            .script;
+        let count = || {
+            let calls = pietto_semantic::forge_counters::calls();
+            [
+                "semantic.total_order.OrderedRelation",
+                "semantic.total_order.Named",
+                "semantic.total_order.used_windows",
+            ]
+            .map(|name| calls.get(name).copied().unwrap_or(0))
+        };
+        let before = count();
+        let result = analyze(&mut ast, script, None);
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        let after = count();
+        [0, 1, 2].map(|at| after[at] - before[at])
+    };
+    for (joins, most) in [
+        ("", 3),
+        ("    inner join orders on orders.id == lines.order_id\n", 7),
+    ] {
+        let ([small, few @ ..], [big, many @ ..]) = (readings(20, joins), readings(60, joins));
+        assert!(small > 0 && big - small <= most * 40, "{small} -> {big}");
+        assert!(few == many && few[0] > 0, "{few:?} -> {many:?}");
+    }
+}
+
 #[test]
 fn only_a_successful_parse_of_the_same_opened_contract_is_shared() {
     use pietto_project_base::_project::project_verification_scope::entry;

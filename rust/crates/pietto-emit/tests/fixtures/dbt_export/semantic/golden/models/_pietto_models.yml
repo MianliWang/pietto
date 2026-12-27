@@ -1,0 +1,212 @@
+models:
+  - name: "shop_q_totals_by_nation"
+    config:
+      contract:
+        enforced: true
+      meta:
+        pietto:
+          module: "main.pietto"
+          kind: "query"
+          name: "q_totals_by_nation"
+          order_by: []
+    columns:
+      - name: "n_name"
+        quote: true
+        data_type: "text"
+      - name: "order_count"
+        quote: true
+        data_type: "bigint"
+      - name: "order_total"
+        quote: true
+        data_type: "numeric(34,2)"
+      - name: "urgent_total"
+        quote: true
+        data_type: "numeric(34,2)"
+      - name: "other_total"
+        quote: true
+        data_type: "numeric(35,2)"
+      - name: "twice"
+        quote: true
+        data_type: "numeric(37,2)"
+      - name: "latest_month"
+        quote: true
+        data_type: "date"
+      - name: "priorities"
+        quote: true
+        data_type: "bigint"
+  - name: "shop_q_totals"
+    config:
+      contract:
+        enforced: true
+      meta:
+        pietto:
+          module: "main.pietto"
+          kind: "query"
+          name: "q_totals"
+          order_by: []
+    columns:
+      - name: "order_count"
+        quote: true
+        data_type: "bigint"
+      - name: "order_total"
+        quote: true
+        data_type: "numeric(34,2)"
+      - name: "urgent_total"
+        quote: true
+        data_type: "numeric(34,2)"
+      - name: "twice"
+        quote: true
+        data_type: "numeric(37,2)"
+      - name: "priorities"
+        quote: true
+        data_type: "bigint"
+  - name: "shop_q_by_month"
+    config:
+      contract:
+        enforced: true
+      meta:
+        pietto:
+          module: "main.pietto"
+          kind: "query"
+          name: "q_by_month"
+          order_by: []
+    columns:
+      - name: "order_month"
+        quote: true
+        data_type: "date"
+      - name: "order_total"
+        quote: true
+        data_type: "numeric(34,2)"
+      - name: "urgent_total"
+        quote: true
+        data_type: "numeric(34,2)"
+  - name: "shop_q_by_segment"
+    config:
+      contract:
+        enforced: true
+      meta:
+        pietto:
+          module: "main.pietto"
+          kind: "query"
+          name: "q_by_segment"
+          order_by: []
+    columns:
+      - name: "segment"
+        quote: true
+        data_type: "text"
+      - name: "order_total"
+        quote: true
+        data_type: "numeric(34,2)"
+  - name: "shop__nation"
+    config:
+      contract:
+        enforced: true
+      meta:
+        pietto:
+          module: "main.pietto"
+          kind: "model"
+          name: "nation"
+          order_by: []
+    columns:
+      - name: "n_nationkey"
+        quote: true
+        data_type: "bigint"
+      - name: "n_name"
+        quote: true
+        data_type: "text"
+      - name: "country"
+        quote: true
+        data_type: "text"
+  - name: "shop__customer"
+    config:
+      contract:
+        enforced: true
+      meta:
+        pietto:
+          module: "main.pietto"
+          kind: "model"
+          name: "customer"
+          order_by: []
+    columns:
+      - name: "c_custkey"
+        quote: true
+        data_type: "bigint"
+      - name: "c_nationkey"
+        quote: true
+        data_type: "bigint"
+      - name: "c_mktsegment"
+        quote: true
+        data_type: "text"
+  - name: "shop__orders"
+    config:
+      contract:
+        enforced: true
+      meta:
+        pietto:
+          module: "main.pietto"
+          kind: "model"
+          name: "orders"
+          order_by: []
+    columns:
+      - name: "o_orderkey"
+        quote: true
+        data_type: "bigint"
+      - name: "o_custkey"
+        quote: true
+        data_type: "bigint"
+      - name: "o_totalprice"
+        quote: true
+        data_type: "numeric(15,2)"
+      - name: "o_orderdate"
+        quote: true
+        data_type: "date"
+      - name: "o_orderpriority"
+        quote: true
+        data_type: "text"
+      - name: "order_month"
+        quote: true
+        data_type: "date"
+      - name: "year"
+        quote: true
+        data_type: "bigint"
+      - name: "segment"
+        quote: true
+        data_type: "text"
+      - name: "urgent_total"
+        quote: true
+        data_type: "numeric(15,2)"
+  - name: "shop__lineitem"
+    config:
+      contract:
+        enforced: true
+      meta:
+        pietto:
+          module: "main.pietto"
+          kind: "model"
+          name: "lineitem"
+          order_by: []
+    columns:
+      - name: "l_orderkey"
+        quote: true
+        data_type: "bigint"
+      - name: "l_linenumber"
+        quote: true
+        data_type: "bigint"
+      - name: "l_quantity"
+        quote: true
+        data_type: "numeric(15,2)"
+      - name: "l_extendedprice"
+        quote: true
+        data_type: "numeric(15,2)"
+      - name: "l_discount"
+        quote: true
+        data_type: "numeric(15,2)"
+      - name: "l_shipmode"
+        quote: true
+        data_type: "text"
+      - name: "ordered"
+        quote: true
+        data_type: "date"
+      - name: "revenue"
+        quote: true
+        data_type: "numeric(31,4)"

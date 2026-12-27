@@ -35,9 +35,10 @@ use crate::py::{
     WindowExpressionAnalysisOrAggregateWindowAnalysisEtc25bfe4 as ExpressionOutcome,
 };
 use crate::semantic::aggregates::{
-    child_expressions, contains_semantic_aggregate, deferred_argument_expression_diagnostic,
-    has_unknown_field_reference, is_supported_semantic_aggregate_arity,
-    nested_aggregate_diagnostic, nested_semantic_aggregate, semantic_aggregate_call_name,
+    branch_values, child_expressions, contains_semantic_aggregate,
+    deferred_argument_expression_diagnostic, has_unknown_field_reference,
+    is_supported_semantic_aggregate_arity, nested_aggregate_diagnostic, nested_semantic_aggregate,
+    semantic_aggregate_call_name,
 };
 use crate::semantic::expressions::{
     _aggregate_value_type, _call_argument_types, _canonical_resolved_type, _reads_erroneous_let,
@@ -54,9 +55,10 @@ use crate::semantic::nullability_formulas::{
     NonNullFormula, NullabilityEvaluationContext, NullabilityEvaluationResult, NullabilityFormula,
     SignatureResultFormula, evaluate_signature_result_nullability,
 };
+use crate::semantic::typed_places;
 use crate::semantic::window_input_analysis::{
-    DerivedRelation, WindowInputScopeKind, build_window_input_scope, computed_key_let_names,
-    computed_let_names, is_key_value,
+    DerivedRelation, WindowInputScope, WindowInputScopeKind, build_window_input_scope,
+    computed_key_let_names, computed_let_names, is_key_value,
 };
 use crate::semantic::window_navigation_analysis::{
     _frame_value_semantic_fact_from_computation, _is_count_parameter,
@@ -82,6 +84,7 @@ use crate::semantic::window_semantics::{
     resolve_authored_window_specification, resolve_composed_named_window_use,
     resolve_named_window_namespace, validate_resolved_window_specification,
 };
+use crate::semantic::window_stages::windows_in;
 
 type TypeExpansions = IndexMap<Id<TypeExpr>, Arc<ResolvedType>>;
 type ValueTypes = IndexMap<Expr, Arc<ValueType>>;
@@ -348,65 +351,66 @@ pub fn analyze_window_expression(
         allow_aggregate_windows,
         direct_aggregate_arguments,
     );
-    explain_computed_partition_keys(ast, definition, item, &mut diagnostics[reported..]);
+    explain_output_names(ast, definition, item, &mut diagnostics[reported..]);
     outcome
 }
 
-/// A window over a grouped query's rows partitions by GROUP BY key fields: its PIE-S2102 for a
-/// key that is a computed `let` of the query says so, and how to write it.
-fn explain_computed_partition_keys(
+/// A window over a query's rows reads its fields and `let` names: the PIE-S2102 for a SELECT output
+/// there says so, and names the word that the window can read.
+fn explain_output_names(
     ast: &Ast,
     definition: &TableDefOrQueryDef,
     item: Id<SelectItem>,
     diagnostics: &mut [Arc<Diagnostic>],
 ) {
-    let (group_by, let_clause) = match definition {
-        TableDefOrQueryDef::TableDef(id) => (ast.get(*id).group_by_clause, ast.get(*id).let_clause),
-        TableDefOrQueryDef::QueryDef(id) => (ast.get(*id).group_by_clause, ast.get(*id).let_clause),
+    let (group_by, items, lets) = match definition {
+        TableDefOrQueryDef::TableDef(id) => {
+            let node = ast.get(*id);
+            (node.group_by_clause, &node.select_items, node.let_clause)
+        }
+        TableDefOrQueryDef::QueryDef(id) => {
+            let node = ast.get(*id);
+            (node.group_by_clause, &node.select_items, node.let_clause)
+        }
     };
-    let Expr::WindowExpr(window) = ast.get(item).expression else {
+    if group_by.is_some() {
         return;
-    };
-    let Some(group_by) = group_by.filter(|_| !diagnostics.is_empty()) else {
-        return;
-    };
-    // A `let` the query groups by, not one it only computes.
-    let computed = |name: &str| {
-        ast.get(group_by).items.iter().any(|key| {
-            matches!(ast.get(*key).key, NameOrDotted::NameExpr(id) if ast.get(id).name == name)
-        }) && let_clause.is_some_and(|clause| {
-            ast.get(clause).bindings.iter().any(|binding| {
-                ast.get(*binding).name == name
-                    && !matches!(
-                        ast.get(*binding).expression,
-                        Expr::NameExpr(_) | Expr::DottedNameExpr(_)
-                    )
-            })
-        })
-    };
-    for &key in &ast.get(ast.get(window).spec).partition_by {
-        let Expr::NameExpr(id) = key else {
+    }
+    for diagnostic in diagnostics {
+        let Some(name) = (diagnostic.message.as_str())
+            .filter(|_| diagnostic.code == "PIE-S2102")
+            .and_then(|message| message.strip_prefix("Unknown field: "))
+        else {
             continue;
         };
-        let name = &ast.get(id).name;
-        if !computed(name) {
+        // The window names a refused `let`, whose own error is the one to repair.
+        if (lets.iter().flat_map(|id| &ast.get(*id).bindings)).any(|id| ast.get(*id).name == name) {
             continue;
         }
-        let location = crate::py::location(crate::py::span(ast, id.raw()));
-        for diagnostic in diagnostics.iter_mut() {
-            if diagnostic.code == "PIE-S2102" && diagnostic.location == location {
-                let hint = format!(
-                    "{name} is a computed `let` GROUP BY key, and a window over the grouped rows \
-                     partitions only by GROUP BY key fields: select {name} in one query, then group and \
-                     partition by that field in another that reads it with `from`"
-                );
-                *diagnostic = Arc::new(Diagnostic {
-                    message: pyvalue::PyStr::from(format!("Unknown field: {name}; {hint}")),
-                    suggestion: Some(pyvalue::PyStr::from(hint)),
-                    ..(**diagnostic).clone()
-                });
+        let output = items
+            .iter()
+            .find(|output| **output != item && ast.get(**output).alias.as_deref() == Some(name));
+        let Some(output) = output else {
+            continue;
+        };
+        let read = match ast.get(*output).expression {
+            Expr::NameExpr(id) => format!("write `{}`", ast.get(id).name),
+            Expr::DottedNameExpr(id) => format!("write `{}`", ast.get(id).parts.join(".")),
+            // A `let` holds no window.
+            value if !windows_in(ast, value.raw()).is_empty() => {
+                format!("read `{name}` in a query that reads this one with `from`")
             }
-        }
+            _ => format!("give its value to a `let {name} = ...` and select `{name}`"),
+        };
+        let hint = format!(
+            "{name} is a SELECT output, and a window over the rows reads fields and `let` names: \
+             {read}"
+        );
+        *diagnostic = Arc::new(Diagnostic {
+            message: pyvalue::pycat!(diagnostic.message, "; ", hint),
+            suggestion: Some(pyvalue::PyStr::from(hint)),
+            ..(**diagnostic).clone()
+        });
     }
 }
 
@@ -442,6 +446,32 @@ pub fn _window_name_reads(
         }
     }
     found
+}
+
+/// The refusal of each name in the window that an output and an input field of `scope` share.
+#[must_use]
+pub fn ambiguous_reads(
+    ast: &Ast,
+    scope: &WindowInputScope,
+    expression: Id<WindowExpr>,
+    named_composition: Option<&Arc<ComposedNamedWindowUse>>,
+) -> Vec<Arc<Diagnostic>> {
+    if scope.ambiguous_names.is_empty() {
+        return Vec::new();
+    }
+    _window_name_reads(ast, expression, named_composition)
+        .into_iter()
+        .filter_map(|node| {
+            let name = &ast.get(node).name;
+            let (_, qualified) = scope
+                .ambiguous_names
+                .iter()
+                .find(|(item, _)| item == name)?;
+            Some(order_output_ambiguity_diagnostic(
+                ast, node, qualified, false,
+            ))
+        })
+        .collect()
 }
 
 /// py: `semantic/window_analysis.py:435`
@@ -692,26 +722,11 @@ pub fn _analyze_recognized_window_expression(
             admission = Some(Arc::new(_WindowComputationAdmissionFailure::silent(
                 format!("grouped context does not admit {source_name}"),
             )));
-        } else if !scope.ambiguous_names.is_empty() {
-            let ambiguous: IndexMap<&str, &str> = scope
-                .ambiguous_names
-                .iter()
-                .map(|(name, qualified)| (name.as_str(), qualified.as_str()))
-                .collect();
-            let reads: Vec<Id<NameExpr>> =
-                _window_name_reads(ast, source_expression, named_composition.as_ref())
-                    .into_iter()
-                    .filter(|node| ambiguous.contains_key(ast.get(*node).name.as_str()))
-                    .collect();
+        } else {
+            let reads = ambiguous_reads(ast, &scope, source_expression, named_composition.as_ref());
             if !reads.is_empty() {
-                for node in reads {
+                for diagnostic in reads {
                     // Windows that share a named window read its names once.
-                    let diagnostic = order_output_ambiguity_diagnostic(
-                        ast,
-                        node,
-                        ambiguous[ast.get(node).name.as_str()],
-                        false,
-                    );
                     if !diagnostics.contains(&diagnostic) {
                         diagnostics.push(diagnostic);
                     }
@@ -1139,12 +1154,12 @@ pub fn _analyze_aggregate_window_computation(
             diagnostics.push(deferred_argument_expression_diagnostic(
                 ast,
                 call,
-                false,
                 crate::semantic::aggregates::RefusedArgument::Untyped(
                     Some(&*value_types),
                     type_expansions,
                 ),
                 Some(lets),
+                false,
             ));
             return refuse(computation_unsupported(
                 ast,
@@ -1162,11 +1177,21 @@ pub fn _analyze_aggregate_window_computation(
             type_expansions,
             true,
         );
+        // A window reads no conditional, as it is or behind a `let` name.
+        let conditional = ast.get(call).arguments.iter().any(|argument| {
+            let bound = |value| match value {
+                Expr::NameExpr(id) => lets.get(&ast.get(id).name).copied(),
+                _ => None,
+            };
+            branch_values(ast, *argument, bound).is_some()
+        });
         // A window counts a value of a built-in type only, not a shape's.
-        if argument_types.iter().any(|item| {
-            _canonical_resolved_type(ast, item, type_expansions)
-                .is_some_and(|canonical| canonical.kind == TypeKind::Shape)
-        }) {
+        if conditional
+            || argument_types.iter().any(|item| {
+                _canonical_resolved_type(ast, item, type_expansions)
+                    .is_some_and(|canonical| canonical.kind == TypeKind::Shape)
+            })
+        {
             None
         } else {
             result_type
@@ -1182,6 +1207,12 @@ pub fn _analyze_aggregate_window_computation(
             Some(&format!("Invalid arguments for function {name}")),
         ));
     };
+    let around = typed_places::Around {
+        types: value_types,
+        expansions: type_expansions,
+        lets: None,
+    };
+    typed_places::keep(ast, Expr::WindowExpr(expression), &result_type, &around);
     // A project's window reads each argument as one input column, once the
     // ordinary aggregate argument rules admit it.
     if direct_arguments

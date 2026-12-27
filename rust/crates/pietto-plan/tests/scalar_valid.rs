@@ -1,7 +1,7 @@
 //! pbase's `scalar_valid` copy stays equal to `value_valid(tag, value, "mysql")` over the
 //! `bool | int | float | str` scalar payloads (queue Q2), so a twin to one cannot leave the other.
 
-use pietto_plan::_project::project_sql_emission_parameters::{PyValue, value_valid};
+use pietto_plan::_project::project_sql_emission_parameters::{DecimalValue, PyValue, value_valid};
 use pietto_project_base::_project::project_compiled_schema::{ScalarValue, scalar_valid};
 
 #[test]
@@ -38,6 +38,7 @@ fn scalar_valid_matches_value_valid_mysql() {
                 ScalarValue::Bool(b) => PyValue::Bool(*b),
                 ScalarValue::Int(i) => PyValue::Int((*i).into()),
                 ScalarValue::Float(f) => PyValue::Float(*f),
+                ScalarValue::Decimal(d) => PyValue::Decimal(DecimalValue::Finite(d.clone())),
                 ScalarValue::Str(s) => PyValue::Str(s.as_str().into()),
             };
             assert_eq!(

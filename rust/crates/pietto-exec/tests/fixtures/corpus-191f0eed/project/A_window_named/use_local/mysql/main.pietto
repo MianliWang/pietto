@@ -2,6 +2,7 @@ shape Keyed:
     key: Int | None
     value: Int | None
     rid: Int
+    rid_key = unique(rid)
 source agg: Keyed = mysql.table("aggregate.locator.not.sql")
 query result:
     from agg

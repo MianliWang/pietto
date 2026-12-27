@@ -185,6 +185,8 @@ fn test_qualified_adbc_carriers_and_coordinated_damage() {
     let long = "1".repeat(257);
     let zeros = format!("{}.{}", "0".repeat(131_069), "0".repeat(16_383));
     let tiny = format!("0.{}1", "0".repeat(500));
+    let columns = bind_native_output(&output, "postgres_adbc", Some(&meta)).expect("bound");
+    let number = columns.fields[8].field().label.as_str();
     for (value, label) in [
         ("nan", "^VALUE_DOMAIN$"),
         ("inf", "^VALUE_DOMAIN$"),
@@ -196,12 +198,25 @@ fn test_qualified_adbc_carriers_and_coordinated_damage() {
     ] {
         let mut damaged = raw.clone();
         damaged[8] = str_value(value);
-        assert_py_err!(
-            decode_native_rows(&output, "postgres_adbc", Some(&meta), &[damaged]),
-            ["ResultError"],
-            label
-        );
+        let result = decode_native_rows(&output, "postgres_adbc", Some(&meta), &[damaged]);
+        if let Err(pietto_results::_project::project_result_contract::Raise::Result(error)) =
+            &result
+        {
+            assert_eq!(error.column.as_deref(), Some(number), "{label}");
+        }
+        assert_py_err!(result, ["ResultError"], label);
     }
+
+    // A value outside its column's domain names the column.
+    let mut damaged = raw.clone();
+    damaged[6] = Value::Float(f64::INFINITY);
+    let result = decode_native_rows(&output, "postgres_adbc", Some(&meta), &[damaged]);
+    let Err(pietto_results::_project::project_result_contract::Raise::Result(error)) = result
+    else {
+        panic!("an infinite value was admitted")
+    };
+    let label = columns.fields[6].field().label.as_str();
+    assert_eq!(error.column.as_deref(), Some(label));
     // The declaration judges the number, not the length of its text: these zeros change nothing.
     let mut padded = raw.clone();
     padded[8] = Value::Str(PyStr::from(format!("{amount}{}", "0".repeat(300)).as_str()));

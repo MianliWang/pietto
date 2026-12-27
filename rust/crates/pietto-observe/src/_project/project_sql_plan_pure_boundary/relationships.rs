@@ -9,7 +9,9 @@ use indexmap::IndexMap;
 
 use super::obj::{Cx, EXC, O, P, PInt, Rec, base, counter, dict, exc, req};
 use super::{claims, ordering, sources};
-use crate::_project::project_sql_plan_portable_schema::{Tag, Value};
+use crate::_project::project_sql_plan_portable_schema::{Data, Tag, Value};
+use pyvalue::decimal::PyDecimal;
+use pyvalue::{PyStr, float};
 
 /// A source route: `(kind, node, evidence)`.
 pub(super) type Route = (O, O, O);
@@ -111,6 +113,8 @@ const AGGREGATE_NAMES: &[&str] = &[
     "last",
     "any",
     "all",
+    "grouping",
+    "grouping_id",
 ];
 
 fn role_allowed(name: &str, kind: &str) -> Option<&'static [&'static str]> {
@@ -360,11 +364,26 @@ pub(super) fn relationships(cx: &Cx<'_>) -> P<()> {
                 }
                 pending.extend(value.at("arguments")?.items()?.iter().rev().cloned());
             } else if kind == "binary_expr" {
-                req(value.at("operator")?.is_any(&["+", "-", "*", "/", "%"]))?;
+                req(value.at("operator")?.is_any(&["+", "-", "*", "/", "%", "and", "or"]))?;
                 pending.extend([value.at("right")?.clone(), value.at("left")?.clone()]);
+            } else if kind == "comparison_expr" {
+                pending.extend([value.at("right")?.clone(), value.at("left")?.clone()]);
+            } else if kind == "conditional_expr" {
+                for part in ["when_false", "condition", "when_true"] {
+                    pending.push(value.at(part)?.clone());
+                }
+            } else if kind == "between_expr" {
+                for part in ["upper", "lower", "value"] {
+                    pending.push(value.at(part)?.clone());
+                }
+            } else if kind == "membership_expr" {
+                pending.extend(value.at("options")?.items()?.iter().rev().cloned());
+                pending.push(value.at("value")?.clone());
             } else if kind == "unary_expr" {
-                req(value.at("operator")?.is_any(&["+", "-"]))?;
+                req(value.at("operator")?.is_any(&["+", "-", "not"]))?;
                 pending.push(value.at("operand")?.clone());
+            } else if kind == "cast_expr" || kind == "is_null_expr" {
+                pending.push(value.at("value")?.clone());
             } else {
                 req(["name_expr", "dotted_name_expr", "literal_expr", "parameter_ref_expr"].contains(&kind))?;
                 if kind == "name_expr" || kind == "dotted_name_expr" {
@@ -374,7 +393,7 @@ pub(super) fn relationships(cx: &Cx<'_>) -> P<()> {
         }
         composition_names.insert(r.clone(), O::tup(names.clone()));
         composition_nodes.insert(r.clone(), observed_nodes);
-        req(composition.at("grouped")?.truthy() || (!expected.is_empty() && names.is_empty()))?;
+        req(composition.at("grouped")?.truthy() || names.is_empty())?;
         let leaves = composition.at("leaves")?.items()?;
         req(expected == column(cx, &leaves, "call")?)?;
         req(all(&leaves, |leaf| Ok(values.get(cx.g(leaf, "call")?).ok_or(EXC)? == cx.g(leaf, "result_value_type")?))?)?;
@@ -781,6 +800,8 @@ pub(super) fn relationships(cx: &Cx<'_>) -> P<()> {
             Tag::Float
         } else if tag.is("Text") {
             Tag::Text
+        } else if tag.is("Decimal") {
+            Tag::Decimal
         } else {
             return exc();
         };
@@ -788,7 +809,17 @@ pub(super) fn relationships(cx: &Cx<'_>) -> P<()> {
         req(cx.g(s.at("site")?, "disposition")?.is("bound"))?;
         let position = cx.f(cx.g(s.at("site")?, "position")?)?;
         let literal = value_field(cx, position.at("literal")?)?;
-        req(value == literal)
+        // A literal written with a dot is a Float beside one, so its slot holds the nearest one.
+        let nearest = match &literal.data {
+            Data::Text(digits) if literal.tag == Tag::Decimal && expected == Tag::Float => {
+                digits.as_str().and_then(PyDecimal::from_literal).map(|number| PyStr::from(float::hex(number.to_f64())))
+            }
+            _ => None,
+        };
+        req(match nearest {
+            Some(nearest) => value.data == Data::Text(nearest),
+            None => value == literal,
+        })
     })?;
     let literal_sites = p.at("literal_sites")?.items()?;
     let mut specialized_literals: HashSet<O> = HashSet::new();
@@ -1121,7 +1152,14 @@ fn literal_context(cx: &Cx<'_>, r: &O, l: &Literals<'_, '_>) -> P<Vec<O>> {
         current = predicate_or(predicate)?;
     }
     if let Some(predicate) = predicate {
-        req(predicate.at("authored")? == authored && *predicate.at("expression")? == current)?;
+        req(predicate.at("authored")? == authored)?;
+        if context_kind == "project_sql_aggregate_site" {
+            // Relationships expand inside the arguments. Bound literals of the
+            // result composition follow its authored tree above those calls.
+            req(site.at("expression")? == authored && evidence.at("expression")? == authored)?;
+        } else {
+            req(*predicate.at("expression")? == current)?;
+        }
     }
     let mut contexts = Vec::new();
     // Follow only this recorded scalar path, never stage-port references or

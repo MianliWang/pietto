@@ -111,18 +111,30 @@ fn test_data_only_success_and_violation_are_distinct() {
     }
 }
 
-/// A guard statement reads a `char(n)` column of its source as text, and is refused without the
-/// cast: the column itself ignores or loses the spaces at its end.
+/// A guard statement reads a `char(n)` column of its source as text and a column of another
+/// collation under the binary one, and is refused without either: the column itself ignores or
+/// loses the spaces at its end, or has other keys.
 #[test]
-fn a_guard_statement_reads_a_char_column_as_text() {
-    for (index, target, stored, char, column, close) in [
+fn a_guard_statement_reads_a_char_column_as_text_and_a_collation_as_the_binary_one() {
+    let my_char = " AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_0900_bin";
+    for (index, target, stored, char, column, open, close) in [
         (
             2,
             "postgres",
             r#"\"kind\": \"pg_text\""#,
             r#"\"kind\": \"pg_char\", \"length\": 255"#,
             "\"s\".\"key value\"",
+            "CAST(",
             " AS pg_catalog.text)",
+        ),
+        (
+            2,
+            "postgres",
+            r#"\"collation\": \"C\""#,
+            r#"\"collation\": \"en_US.utf8\""#,
+            "\"s\".\"key value\"",
+            "",
+            " COLLATE \"C\"",
         ),
         (
             3,
@@ -130,7 +142,17 @@ fn a_guard_statement_reads_a_char_column_as_text() {
             r#"\"kind\": \"my_varchar\""#,
             r#"\"kind\": \"my_char\""#,
             "`s`.`key value`",
-            " AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_0900_bin",
+            "CAST(",
+            my_char,
+        ),
+        (
+            3,
+            "mysql",
+            r#"\"collation\": \"utf8mb4_0900_bin\""#,
+            r#"\"collation\": \"utf8mb4_0900_ai_ci\""#,
+            "`s`.`key value`",
+            "",
+            " COLLATE utf8mb4_0900_bin",
         ),
     ] {
         let preparation =
@@ -140,10 +162,11 @@ fn a_guard_statement_reads_a_char_column_as_text() {
         let program = prepare_program(&preparation, None, None).expect("prepare_program");
         let statement = statement_for(&program, "combined", None).expect("statement_for");
         let honest = render_guard(&statement).expect("render_guard");
-        verify_native_guard(&honest).expect("the cast verifies");
+        verify_native_guard(&honest).expect("the read verifies");
         let sql = String::from_utf8(honest.sql.clone()).expect("UTF-8");
-        let read = format!("CAST({column}{close}");
-        assert_eq!(sql.matches(&read).count(), 2, "{target}: {sql}");
+        let read = format!("{open}{column}{close}");
+        // Nothing reads that column of the left source, so the statement leaves it out.
+        assert_eq!(sql.matches(&read).count(), 1, "{target}: {sql}");
         let plain = sql.replace(&read, column);
         let forged = native(
             &honest,

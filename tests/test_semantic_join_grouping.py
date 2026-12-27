@@ -11,7 +11,7 @@ import pytest
 
 from _pietto_cli_public import emit_sql, project, run
 from _pietto_semantic_check import check
-from _pietto_semantic_messages import aggregate_argument, untyped
+from _pietto_semantic_messages import aggregate_argument, joined_staging, untyped
 
 
 PROJECT_SOURCE: str = """shape AccountRow:
@@ -163,7 +163,7 @@ query computed_fanout_key:
     from accounts
     let event = events
     inner join event on account_events(accounts, event)
-    let same_event = event.id + 0
+    let same_event = abs(event.id)
     group by:
         same_event
     select:
@@ -487,12 +487,6 @@ def by_query(
 
 
 _COMPOSED_HEADER = PROJECT_SOURCE.split("query absent_stage:")[0]
-_INVALID_COMPOSITION = (
-    "Aggregate composition requires scalar calls or arithmetic over direct "
-    "aggregates, group keys and literals; invalid composition around sum(); "
-    "select the sum() under a name in one query, then compute with that name "
-    "in another that reads it with `from`"
-)
 
 
 def _columns(tmp_path: Path, name: str) -> list[tuple[str, str, str]]:
@@ -574,22 +568,22 @@ def test_computed_key_records_both_join_sides_and_seeds_no_protection(
     # sum, so the query checks and its computed key is a Bool column.
     assert by_query["computed_both_sides_key"] == []
     assert _columns(tmp_path, "computed_both_sides_key") == [
-        ("high", "Bool", "unknown"),
+        ("high", "Bool", "nullable"),
         ("account_id", "Int", "non_null"),
-        ("total", "Int", "nullable"),
+        ("total", "Int", "non_null"),
     ]
 
 
 def test_computed_key_never_protects_against_fanout(
     by_query: dict[str, list[tuple[str, str]]],
 ) -> None:
-    """`event.id + 0` is not assumed injective, so the accounts sum fans out."""
+    """`abs(event.id)` is not assumed injective, so the accounts sum fans out."""
     assert by_query["fanout_absorbed"] == []
     assert by_query["computed_fanout_key"] == [
         (
             "PIE-S2333",
-            f"{_UNAVAILABLE}computed_fanout_key (an aggregate may read rows "
-            f"repeated by JOIN event; {_keyed('event')}{_ROUTE})",
+            f"An aggregate may read rows "
+            f"repeated by JOIN event; {_keyed('event')}{_ROUTE}",
         )
     ]
 
@@ -599,7 +593,7 @@ def test_computed_key_keeps_self_join_occurrences_distinct(
 ) -> None:
     assert by_query["computed_self_key"] == []
     assert _columns(tmp_path, "computed_self_key") == [
-        ("older", "Bool", "unknown"),
+        ("older", "Bool", "non_null"),
         ("total", "Int", "non_null"),
     ]
 
@@ -648,8 +642,7 @@ def test_extrema_over_a_field_free_joined_let_value_link_no_side(
     assert by_query["computed_extrema_blocked"] == [
         (
             "PIE-S2314",
-            "Aggregate function min expects Int, Float, Decimal, Date, or "
-            "Timestamp field argument, got Text",
+            "Aggregate function min expects Int, Float, Decimal, Date, Timestamp, Duration, or Instant field argument, got Text",
         ),
     ]
 
@@ -675,40 +668,40 @@ _JOINED_KEY_QUERY = """query computed_key_tail:
             "        position = row_number() window(\n"
             "            order by\n"
             "                high)\n",
-            [("PIE-S2102", "Unknown field: high", 14, 17)],
+            [],
         ),
         (
             "        position = row_number() window(\n"
-            "            partition by\n                high)\n",
-            [("PIE-S2102", "Unknown field: high", 14, 17)],
+            "            partition by\n                high\n"
+            "            order by\n                total)\n",
+            [],
         ),
         (
             "        position = row_number() window(\n"
             "            order by\n"
-            "                total)\n"
+            "                total, high)\n"
             "    qualify:\n"
             "        high\n",
-            [("PIE-S2332", "Unknown QUALIFY reference: high", 16, 9)],
+            [],
         ),
         (
             "        position = row_number() window(\n"
             "            order by\n"
-            "                total)\n"
+            "                total, high)\n"
             "    qualify:\n"
             "        row_number() window(\n"
             "            order by\n"
             "                high) <= 1\n",
-            [("PIE-S2102", "Unknown field: high", 18, 17)],
+            [],
         ),
         ("    having:\n        high\n    order by:\n        high desc\n", []),
     ),
     ids=("window_order", "window_partition", "qualify", "hidden_window", "ordered"),
 )
-def test_a_joined_computed_key_output_orders_but_stays_outside_windows(
+def test_every_clause_over_groups_reads_a_joined_computed_key_output(
     tmp_path: Path, tail: str, expected: list[tuple[str, str, int, int]]
 ) -> None:
-    """Grouped ORDER BY and satisfying name the selected key; windows and
-    QUALIFY keep their unknown-name refusals with every diagnostic."""
+    """Grouped ORDER BY, `having`, windows and QUALIFY name the selected key."""
     header = PROJECT_SOURCE.split("query absent_stage:")[0]
     (tmp_path / "pietto.toml").write_text(
         'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n', encoding="utf-8"
@@ -796,6 +789,37 @@ def test_a_window_over_joined_groups_reads_no_output_that_shares_an_input_name(
     assert [item[:2] for item in found] == ([expected] if expected else [])
 
 
+def test_a_generator_over_joined_groups_names_the_conditional_for_a_shared_name(
+    tmp_path: Path,
+) -> None:
+    """The row of the group has a field `b` of each input and names none of them."""
+
+    def found(value: str) -> list[tuple[str, str, int, int]]:
+        text = _NAMED_WINDOW.format(
+            join="u",
+            let="",
+            keys="t.id",
+            output=f"k = t.id\n        s = {value}",
+            tail="",
+        )
+        root = project(tmp_path / "project", {"main.pietto": text})
+        both = [
+            (d.code, d.message, d.location.line, d.location.column)
+            for d in _project_check(root).diagnostics
+        ]
+        assert both == _single_file_check(text)
+        return both
+
+    [(code, message, *_)] = found("sum(1 for o in group if o.b > 1)")
+    assert code == "PIE-S2335"
+    assert message == (
+        "Ambiguous field: b; a generator over the group names no input, so read t.b or u.b in a "
+        "conditional, as `sum(VALUE if TEST else None)`"
+    )
+    assert found("sum(1 if t.b > 1 else None)") == []
+    assert [item[1] for item in found("sum(b)")] == [_TWO]
+
+
 def test_a_shared_name_in_a_window_over_joined_groups_hides_no_other_error(
     tmp_path: Path,
 ) -> None:
@@ -846,7 +870,7 @@ def test_grouped_and_global_aggregate_inventory_types_and_stage_outputs_are_exac
     assert by_query["grouped_safe"] == by_query["global_safe"] == []
     assert _columns(tmp_path, "grouped_safe") == [
         ("account_id", "Int", "non_null"),
-        ("total", "Int", "nullable"),
+        ("total", "Int", "non_null"),
         ("average", "Float", "nullable"),
         ("counted", "Int", "non_null"),
         ("distinct_labels", "Int", "non_null"),
@@ -854,7 +878,7 @@ def test_grouped_and_global_aggregate_inventory_types_and_stage_outputs_are_exac
         ("maximum", "Int", "nullable"),
     ]
     assert _columns(tmp_path, "global_safe") == [
-        ("total", "Int", "nullable"),
+        ("total", "Int", "non_null"),
         ("average", "Float", "nullable"),
         ("counted", "Int", "non_null"),
     ]
@@ -866,9 +890,9 @@ def test_approved_let_and_multi_field_aggregate_dependencies_are_complete(
     assert by_query["grouped_let"] == by_query["multi_field_argument"] == []
     assert _columns(tmp_path, "grouped_let") == [
         ("event_id", "Int", "non_null"),
-        ("total", "Int", "nullable"),
+        ("total", "Int", "non_null"),
     ]
-    assert _columns(tmp_path, "multi_field_argument") == [("total", "Int", "nullable")]
+    assert _columns(tmp_path, "multi_field_argument") == [("total", "Int", "non_null")]
 
 
 def test_nested_arity_type_alias_shape_and_unapproved_let_fail_closed(
@@ -894,19 +918,30 @@ def test_fanout_risk_and_group_key_protection_use_exact_phase62_proofs(
         assert by_query[name] == [
             (
                 "PIE-S2333",
-                f"{_UNAVAILABLE}{name} (an aggregate may read rows repeated by "
-                f"JOIN event; {_keyed('event')}{_ROUTE})",
+                f"An aggregate may read rows repeated by "
+                f"JOIN event; {_keyed('event')}{_ROUTE}",
             )
         ]
 
 
-_UNAVAILABLE = "Project relation semantic completion is unavailable: "
+def _aggregate_at(source: str, query: str) -> tuple[int, int]:
+    """The 1-based line and column of the first aggregate of a value in a query."""
+    lines = source.splitlines()
+    start = lines.index(f"query {query}:")
+    for number, line in enumerate(lines[start:], start + 1):
+        if call := re.search(r"\b(?:sum|avg|count|stddev)\((?!\))", line):
+            return number, call.start() + 1
+    raise AssertionError(query)
+
+
 # The two-level route that a fan-out refusal ends with (PIE-S2381, PIE-S2333).
 _ROUTE = (
     "; two-level route: group a first query by a unique key of each input the "
     "aggregate reads and by every other field that query selects, select an "
     "aggregate such as `count()` in it too, then aggregate in a second query "
-    "that reads `from` it"
+    "that reads `from` it; to add a value once for "
+    "each joined row instead, select `lines = count()` in that first query and sum "
+    "the value times `lines`"
 )
 
 
@@ -946,24 +981,20 @@ def test_fanout_refusal_names_the_repeating_joins_only_for_its_own_relation(
     completed = _project_check(tmp_path)
     assert not completed.ok
 
-    def at(name: str) -> int:
-        return source[: source.index(f"query {name}:")].count("\n") + 1
-
-    event = " (an aggregate may read rows repeated by JOIN event; match a unique key of event in `on`, use `any(...)` for an input that only filters rows, or aggregate in a separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it)"
+    event = "An aggregate may read rows repeated by JOIN event; match a unique key of event in `on`, use `any(...)` for an input that only filters rows, or aggregate in a separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it; to add a value once for each joined row instead, select `lines = count()` in that first query and sum the value times `lines`"
     assert [
         (d.code, d.message, d.location.line, d.location.column)
         for d in completed.diagnostics
     ] == [
-        ("PIE-S2333", f"{_UNAVAILABLE}fanout_risk{event}", at("fanout_risk"), 1),
+        ("PIE-S2333", event, *_aggregate_at(source, "fanout_risk")),
         (
             "PIE-S2333",
-            f"{_UNAVAILABLE}ambiguous_chasm (an aggregate may read rows repeated by JOIN event and JOIN signal; match unique keys of event and signal in `on`, use `any(...)` for an input that only filters rows, or aggregate in a separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it)",
-            at("ambiguous_chasm"),
-            1,
+            "An aggregate may read rows repeated by JOIN event and JOIN signal; match unique keys of event and signal in `on`, use `any(...)` for an input that only filters rows, or aggregate in a separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it; to add a value once for each joined row instead, select `lines = count()` in that first query and sum the value times `lines`",
+            *_aggregate_at(source, "ambiguous_chasm"),
         ),
-        ("PIE-S2333", f"{_UNAVAILABLE}qualified_risk{event}", at("qualified_risk"), 1),
-        ("PIE-S2333", f"{_UNAVAILABLE}on_risk{event}", at("on_risk"), 1),
-        ("PIE-S2333", f"{_UNAVAILABLE}stddev_risk{event}", at("stddev_risk"), 1),
+        ("PIE-S2333", event, *_aggregate_at(source, "qualified_risk")),
+        ("PIE-S2333", event, *_aggregate_at(source, "on_risk")),
+        ("PIE-S2333", event, *_aggregate_at(source, "stddev_risk")),
     ]
 
 
@@ -1203,9 +1234,7 @@ def test_every_current_fanout_group_remedy_applied_alone_clears_the_refusal(
     case = _FANOUT_CASES[name]
     ((code, message),) = _fanout_check(tmp_path, "refused", _fanout_source(case))
     assert code == "PIE-S2333"
-    assert message.startswith(
-        f"{_UNAVAILABLE}q (an aggregate may read rows repeated by JOIN "
-    )
+    assert message.startswith("An aggregate may read rows repeated by JOIN ")
     assert "declare a unique key" not in message
     # The remedy names the inputs whose unique keys close the refusal; grouping
     # by those keys proves the names here without changing the ON.
@@ -1272,11 +1301,11 @@ def test_fanout_remedies_never_name_an_undeclarable_input(tmp_path: Path) -> Non
         "        n = s.name\n"
         "        top = sum(orders.amount)\n"
     )
-    bare = f"{_UNAVAILABLE}q (an aggregate may read rows repeated by JOIN "
+    bare = "An aggregate may read rows repeated by JOIN "
     for name, body, message in (
-        ("union", union, f"{bare}s{_ROUTE})"),
-        ("query", _endpoint("query", "j0.name", "orders.amount"), f"{bare}j0{_ROUTE})"),
-        ("table", _endpoint("table", "j0.name", "orders.amount"), f"{bare}j0{_ROUTE})"),
+        ("union", union, f"{bare}s{_ROUTE}"),
+        ("query", _endpoint("query", "j0.name", "orders.amount"), f"{bare}j0{_ROUTE}"),
+        ("table", _endpoint("table", "j0.name", "orders.amount"), f"{bare}j0{_ROUTE}"),
     ):
         assert _fanout_check(tmp_path, name, _DECLARABLE_HEADER + body) == [
             ("PIE-S2333", message)
@@ -1286,7 +1315,7 @@ def test_fanout_remedies_never_name_an_undeclarable_input(tmp_path: Path) -> Non
     assert _fanout_check(tmp_path, "target", _DECLARABLE_HEADER + target) == [
         (
             "PIE-S2333",
-            f"{bare}j0; match a unique key of orders in `on`, use `any(...)` for an input that only filters rows, or aggregate in a separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it)",
+            f"{bare}j0; match a unique key of orders in `on`, use `any(...)` for an input that only filters rows, or aggregate in a separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it; to add a value once for each joined row instead, select `lines = count()` in that first query and sum the value times `lines`",
         )
     ]
     with_order = _DECLARABLE_HEADER.replace(
@@ -1319,7 +1348,7 @@ def test_fanout_remedies_never_name_an_undeclarable_input(tmp_path: Path) -> Non
     ) == [
         (
             "PIE-S2333",
-            f"{bare}cust; match a unique key of cust in `on`, use `any(...)` for an input that only filters rows, or aggregate in a separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it)",
+            f"{bare}cust; match a unique key of cust in `on`, use `any(...)` for an input that only filters rows, or aggregate in a separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it; to add a value once for each joined row instead, select `lines = count()` in that first query and sum the value times `lines`",
         )
     ]
     files = {
@@ -2008,7 +2037,6 @@ def test_a_null_extended_join_side_proves_nothing_the_aggregate_may_read(
     )
     (tmp_path / "main.pietto").write_text(source, encoding="utf-8")
     completed = _project_check(tmp_path)
-    lines = source.splitlines()
     actual = [
         (d.code, d.message, d.location.line, d.location.column)
         for d in completed.diagnostics
@@ -2016,12 +2044,11 @@ def test_a_null_extended_join_side_proves_nothing_the_aggregate_may_read(
     expected = [
         (
             "PIE-S2333",
-            f"{_UNAVAILABLE}{name} (an aggregate may read rows repeated by "
+            f"An aggregate may read rows repeated by "
             f"{refusal[0]}; read no row that JOIN {refusal[1]} keeps without a "
             "match, use `any(...)` for an "
-            "input that only filters rows, or aggregate in a separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it)",
-            lines.index(f"query {name}:") + 1,
-            1,
+            "input that only filters rows, or aggregate in a separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it; to add a value once for each joined row instead, select `lines = count()` in that first query and sum the value times `lines`",
+            *_aggregate_at(source, name),
         )
         for name, (_, refusal) in _NULLING_CASES.items()
         if refusal is not None
@@ -2062,10 +2089,8 @@ def _value_case(where=None, *, join="cross join r", aggregate="n = count(r.id)")
 # a customer key held to one value) is admitted. 0.1.4 admitted the first ten
 # and emitted VERIFIED SQL. Each neighbour that repeats leaves rows of two
 # customers that match no order readable, and the CROSS JOIN repeats them, so
-# such customers count each region twice. A conservative one reads no repeated
-# row only through a correlation the laws do not use: a key range that admits
-# a single Int, a FULL JOIN's unmatched customers (never None there), or a
-# WHERE that keeps only rows whose argument is None.
+# such customers count each region twice. The conservative one reads no repeated
+# row only because a key range admits a single Int, which no law uses.
 _ADMITTED, _REPEATS, _CONSERVATIVE = "admitted", "repeats", "conservative"
 _VALUE_PROOF_CASES = {
     "cross_field_is_none": (_value_case("r.id is None"), _ADMITTED),
@@ -2133,11 +2158,11 @@ _VALUE_PROOF_CASES = {
     "bounds_of_one_id": (_value_case("c.id > 3 and c.id < 5"), _CONSERVATIVE),
     "full_target_is_none": (
         _value_case("c.id is None").replace("right join c", "full join c"),
-        _CONSERVATIVE,
+        _ADMITTED,
     ),
     "left_target_is_none": (
         _value_case("r.id is None", join="left join r on customer_region(c, r)"),
-        _CONSERVATIVE,
+        _ADMITTED,
     ),
 }
 
@@ -2156,9 +2181,9 @@ def test_a_value_that_excludes_unmatched_rows_restores_the_match_proof(
     one customer at most. Satisfiable or `or`-ed bounds, a TRUE constant, a
     test that the preserved side passes and a value held for a field other
     than a customer key still read such rows of two customers, which the CROSS
-    JOIN repeats; the conservative neighbours stay refused too. A LEFT JOIN
-    whose input is None in every row the aggregate reads repeats none of them,
-    so no refusal names it."""
+    JOIN repeats; the conservative neighbour stays refused too. An aggregate
+    whose WHERE keeps no customer of a FULL JOIN, or no region of a LEFT JOIN
+    whose field it reads, has no such rows."""
 
     cases = _VALUE_PROOF_CASES
     source = _NULLING_HEADER + "".join(
@@ -2169,7 +2194,6 @@ def test_a_value_that_excludes_unmatched_rows_restores_the_match_proof(
     )
     (tmp_path / "main.pietto").write_text(source, encoding="utf-8")
     completed = _project_check(tmp_path)
-    lines = source.splitlines()
     actual = [
         (d.code, d.message, d.location.line, d.location.column)
         for d in completed.diagnostics
@@ -2177,11 +2201,10 @@ def test_a_value_that_excludes_unmatched_rows_restores_the_match_proof(
     expected = [
         (
             "PIE-S2333",
-            f"{_UNAVAILABLE}{name} (an aggregate may read rows repeated by JOIN c; "
+            "An aggregate may read rows repeated by JOIN c; "
             "read no row that JOIN c keeps without a match, use `any(...)` for an "
-            "input that only filters rows, or aggregate in a separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it)",
-            lines.index(f"query {name}:") + 1,
-            1,
+            "input that only filters rows, or aggregate in a separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it; to add a value once for each joined row instead, select `lines = count()` in that first query and sum the value times `lines`",
+            *_aggregate_at(source, name),
         )
         for name, (_, status) in cases.items()
         if status != _ADMITTED
@@ -2200,8 +2223,8 @@ def test_repeated_self_bindings_keep_argument_occurrences_and_factors_distinct(
     assert by_query["repeated_self"] == []
     assert _columns(tmp_path, "repeated_self") == [
         ("event_id", "Int", "non_null"),
-        ("child_total", "Int", "nullable"),
-        ("parent_total", "Int", "nullable"),
+        ("child_total", "Int", "non_null"),
+        ("parent_total", "Int", "non_null"),
     ]
 
 
@@ -2212,9 +2235,9 @@ def test_independent_fact_branches_retain_ambiguous_winner_free_chasm_evidence(
     assert by_query["ambiguous_chasm"] == [
         (
             "PIE-S2333",
-            f"{_UNAVAILABLE}ambiguous_chasm (an aggregate may read rows repeated "
+            f"An aggregate may read rows repeated "
             "by JOIN event and JOIN signal; match unique keys of event and signal "
-            f"in `on`, {_OTHERS_REMEDY}{_ROUTE})",
+            f"in `on`, {_OTHERS_REMEDY}{_ROUTE}",
         )
     ]
 
@@ -2225,7 +2248,7 @@ def test_satisfying_resolves_exact_group_and_aggregate_outputs_with_sql_truth_la
     assert by_query["satisfying_outputs"] == []
     assert _columns(tmp_path, "satisfying_outputs") == [
         ("key", "Int", "non_null"),
-        ("total", "Int", "nullable"),
+        ("total", "Int", "non_null"),
     ]
 
 
@@ -2235,8 +2258,14 @@ def test_satisfying_approved_aggregate_let_call_reuses_one_retained_occurrence(
     assert by_query["satisfying_aggregate_let"] == []
     assert _columns(tmp_path, "satisfying_aggregate_let") == [
         ("key", "Int", "non_null"),
-        ("total", "Int", "nullable"),
+        ("total", "Int", "non_null"),
     ]
+
+
+def test_satisfying_takes_an_aggregate_that_is_no_output(
+    by_query: dict[str, list[tuple[str, str]]],
+) -> None:
+    assert by_query["satisfying_unmatched_aggregate"] == []
 
 
 @pytest.mark.parametrize(
@@ -2248,7 +2277,6 @@ def test_satisfying_approved_aggregate_let_call_reuses_one_retained_occurrence(
         ("satisfying_invalid_bool_operands", "PIE-S2105"),
         ("satisfying_cross_family_comparison", "PIE-S2105"),
         ("satisfying_unsupported_output", "PIE-S2326"),
-        ("satisfying_unmatched_aggregate", "PIE-S2308"),
         ("global_satisfying", "PIE-S2323"),
     ),
 )
@@ -2297,7 +2325,7 @@ def test_satisfying_reports_a_def_argument_that_does_not_fit_once(
                 "accounts.id",
                 "accounts.id",
                 "max(event.metric)",
-                "nb(total > 0)",
+                "nb(top > 0)",
             ),
             (
                 "unfit_aggregate",
@@ -2340,7 +2368,7 @@ def test_satisfying_reports_a_def_argument_that_does_not_fit_once(
         )
         for name, expected, actual, line, column in (
             ("nb", "Bool", "null", 14, 9),
-            ("nb", "Bool", "Bool of unknown nullability", 26, 9),
+            ("nb", "Bool", "Bool | None", 26, 9),
             ("nn", "Int", "Int | None", 35, 15),
             ("nn", "Int", "Int | None", 46, 15),
         )
@@ -2475,14 +2503,42 @@ def test_an_aggregate_keeps_the_s2315_of_an_unfit_def_argument_form(
         (d.code, d.message, d.location.line - offset, d.location.column)
         for d in completed.diagnostics
     ] == [
-        mismatch(8, 19, "Int of unknown nullability"),
+        mismatch(8, 19, "Int | None"),
         mismatch(17, 19, "Text"),
-        expression_argument("count", 17),
-        mismatch(26, 17, "Float"),
+        expression_argument("count", 17, untyped("count")),
+        mismatch(26, 17, "Decimal"),
         # The call that does not fit has no type: no way, as the message says.
         expression_argument("sum", 26, untyped("sum")),
-        mismatch(35, 19, "Int of unknown nullability"),
+        mismatch(35, 19, "Int | None"),
     ]
+
+
+@pytest.mark.parametrize("call", ["stddev(half(amount))", "median(twice(items.rate))"])
+def test_a_statistic_of_an_unfit_def_argument_names_no_operand_of_the_body(
+    tmp_path: Path, call: str
+) -> None:
+    """The body reads the argument as its parameter, which it does not fit: that error alone says
+    why the call has no type, after a JOIN of a project as in a file."""
+    source = (
+        "shape Item:\n    id: Int\n    amount: Decimal(12, 2)\n    rate: Float\n"
+        "    k = unique(id)\nshape Other:\n    key: Int\n    k = unique(key)\n"
+        'source items: Item = postgres.table("items")\n'
+        'source others: Other = postgres.table("others")\n'
+        "def half(x: Float) -> Float: return x * 0.5\n"
+        "def twice(x: Int) -> Int: return x * 2\n"
+        "query q:\n    from items\n    left join others on others.key == items.id\n"
+        f"    select x = {call}\n"
+    )
+    (tmp_path / "pietto.toml").write_text(
+        'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n', encoding="utf-8"
+    )
+    (tmp_path / "main.pietto").write_text(source, encoding="utf-8")
+    name = call.partition("(")[0]
+    project = {(d.code, d.message) for d in _project_check(tmp_path).diagnostics}
+    assert ("PIE-S2315", aggregate_argument(name, untyped(name))) in project
+    assert project == {
+        (d.code, d.message) for d in check(source).diagnostics if d.severity == "error"
+    }
 
 
 def test_an_aggregate_argument_part_that_does_not_fit_its_def_is_unknown(
@@ -2576,10 +2632,10 @@ def test_an_aggregate_argument_that_reads_no_joined_field_is_pie_s2315(
         return lines.index(f"        {calls[position][3]}") + 1
 
     def refused(position: int, name: str) -> tuple[str, str, int, int]:
+        way = joined_staging(name) if name == "count" else None
         return (
             "PIE-S2315",
-            f"Aggregate function {name} requires a direct field argument; "
-            "expression arguments are not supported yet",
+            aggregate_argument(name, way),
             line(position),
             13,
         )
@@ -2746,8 +2802,8 @@ def test_satisfying_null_literal_is_pie_s2327_and_an_unknown_predicate_fails_clo
 def test_a_let_renaming_a_field_selects_that_field_group_key(tmp_path: Path) -> None:
     """A `let:` name that renames a field is that field's group key where it is
     selected, as a computed one is, and a def it is passed to must fit it
-    (PIE-S2395); a `let:` name that selects no group key is no unknown field
-    (PIE-S2102), and the relation fails closed with PIE-S2333."""
+    (PIE-S2395); one that is no group key is PIE-S2102 with that cause, as in a
+    single file."""
     queries = "".join(
         f"query {name}:\n{_JOINED_STAGE_INPUT}    let g1 = r.n\n"
         f"    let g2 = r.id\n    group by:\n        g1\n    select:\n"
@@ -2763,10 +2819,10 @@ def test_a_let_renaming_a_field_selects_that_field_group_key(tmp_path: Path) -> 
             13,
         ),
         (
-            "PIE-S2333",
-            "Project relation semantic completion is unavailable: other",
-            23,
-            1,
+            "PIE-S2102",
+            "Unknown field: g2; g2 is not a GROUP BY key",
+            32,
+            13,
         ),
     ]
 
@@ -2960,8 +3016,7 @@ def test_equality_non_null_unique_group_key_protects_its_final_join_rows(
         ) == [
             (
                 "PIE-S2333",
-                _UNAVAILABLE
-                + "result (an aggregate may read rows repeated by JOIN c; match a unique key of o2 in `on`, use `any(...)` for an input that only filters rows, or aggregate in a separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it)",
+                "An aggregate may read rows repeated by JOIN c; match a unique key of o2 in `on`, use `any(...)` for an input that only filters rows, or aggregate in a separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it; to add a value once for each joined row instead, select `lines = count()` in that first query and sum the value times `lines`",
             )
         ]
 
@@ -3008,8 +3063,7 @@ def test_inverse_relationship_requires_the_same_unfiltered_source_domain(
     assert _fanout_check(tmp_path, "domains", header + body) == [
         (
             "PIE-S2333",
-            _UNAVAILABLE
-            + "result (an aggregate may read rows repeated by JOIN o; read no row that JOIN o keeps without a match, use `any(...)` for an input that only filters rows, or aggregate in a separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it)",
+            "An aggregate may read rows repeated by JOIN o; read no row that JOIN o keeps without a match, use `any(...)` for an input that only filters rows, or aggregate in a separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it; to add a value once for each joined row instead, select `lines = count()` in that first query and sum the value times `lines`",
         )
     ]
 
@@ -3032,8 +3086,7 @@ def test_later_outer_join_invalidates_equality_non_null_group_key(
     assert _fanout_check(tmp_path, "outer", header + body) == [
         (
             "PIE-S2333",
-            _UNAVAILABLE
-            + "result (an aggregate may read rows repeated by JOIN c; read no row that JOIN c3 keeps without a match, use `any(...)` for an input that only filters rows, or aggregate in a separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it)",
+            "An aggregate may read rows repeated by JOIN c; read no row that JOIN c3 keeps without a match, use `any(...)` for an input that only filters rows, or aggregate in a separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it; to add a value once for each joined row instead, select `lines = count()` in that first query and sum the value times `lines`",
         )
     ]
 
@@ -3099,8 +3152,7 @@ def test_inverse_match_compares_complete_paired_equality_multisets(
         else [
             (
                 "PIE-S2333",
-                _UNAVAILABLE
-                + "reordered_reverse (an aggregate may read rows repeated by JOIN o; read no row that JOIN o keeps without a match, use `any(...)` for an input that only filters rows, or aggregate in a separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it)",
+                "An aggregate may read rows repeated by JOIN o; read no row that JOIN o keeps without a match, use `any(...)` for an input that only filters rows, or aggregate in a separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it; to add a value once for each joined row instead, select `lines = count()` in that first query and sum the value times `lines`",
             )
         ]
     )
@@ -3134,7 +3186,7 @@ query scope_unbounded_right:
     let p = payments
     right join p on payment_order(p, orders)
     let c = customers
-    inner join c on payment_customer(p, c)
+    {join} join c on payment_customer(p, c)
     let r = regions
     cross join r
     group by orders.id, p.customer_id
@@ -3147,7 +3199,12 @@ query scope_unbounded_right:
 def test_nullable_holder_key_never_seeds_an_unrelated_unbounded_join(
     tmp_path: Path, unrelated_bounded: bool
 ) -> None:
-    source = _UNBOUNDED_NULLABLE_SOURCE
+    """`unique(customer_id)` names no payment of the many without a customer,
+    which `left join c` keeps; `inner join c` keeps none of them."""
+
+    kept = _UNBOUNDED_NULLABLE_SOURCE.format(join="inner")
+    assert _fanout_check(tmp_path, "kept", kept) == []
+    source = _UNBOUNDED_NULLABLE_SOURCE.format(join="left")
     if unrelated_bounded:
         source = source.replace(
             "query scope_unbounded_right:",
@@ -3159,8 +3216,7 @@ def test_nullable_holder_key_never_seeds_an_unrelated_unbounded_join(
     assert _fanout_check(tmp_path, "scope", source) == [
         (
             "PIE-S2333",
-            _UNAVAILABLE
-            + "scope_unbounded_right (an aggregate may read rows repeated by JOIN p; match a unique key of c in `on`, use `any(...)` for an input that only filters rows, or aggregate in a separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it)",
+            "An aggregate may read rows repeated by JOIN p; read no row that JOIN c keeps without a match, use `any(...)` for an input that only filters rows, or aggregate in a separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it; to add a value once for each joined row instead, select `lines = count()` in that first query and sum the value times `lines`",
         )
     ]
 
@@ -3187,8 +3243,7 @@ def test_disconnected_join_fanout_names_the_factor_introduction(
     ) == [
         (
             "PIE-S2333",
-            _UNAVAILABLE
-            + f"result (an aggregate may read rows repeated by JOIN {repeated}; {remedy}, use `any(...)` for an input that only filters rows, or aggregate in a separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it)",
+            f"An aggregate may read rows repeated by JOIN {repeated}; {remedy}, use `any(...)` for an input that only filters rows, or aggregate in a separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it; to add a value once for each joined row instead, select `lines = count()` in that first query and sum the value times `lines`",
         )
     ]
 
@@ -3207,8 +3262,7 @@ def test_join_fanout_retains_every_prior_predicate_binding(
     ) == [
         (
             "PIE-S2333",
-            _UNAVAILABLE
-            + "result (an aggregate may read rows repeated by JOIN c and JOIN r; read no row that JOIN c keeps without a match, use `any(...)` for an input that only filters rows, or aggregate in a separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it)",
+            "An aggregate may read rows repeated by JOIN c and JOIN r; read no row that JOIN c keeps without a match, use `any(...)` for an input that only filters rows, or aggregate in a separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it; to add a value once for each joined row instead, select `lines = count()` in that first query and sum the value times `lines`",
         )
     ]
 
@@ -3268,8 +3322,7 @@ def test_join_fanout_reads_exact_any_outer_captures(
     ) == [
         (
             "PIE-S2333",
-            _UNAVAILABLE
-            + f"result (an aggregate may read rows repeated by {joins}; read no row that JOIN c keeps without a match, use `any(...)` for an input that only filters rows, or aggregate in a separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it)",
+            f"An aggregate may read rows repeated by {joins}; read no row that JOIN c keeps without a match, use `any(...)` for an input that only filters rows, or aggregate in a separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it; to add a value once for each joined row instead, select `lines = count()` in that first query and sum the value times `lines`",
         )
     ]
 
@@ -3382,6 +3435,8 @@ relationship ByCustomer(order: Order, customer: Customer):
     order.customer_id == customer.id
 relationship ByTenant(order: Order, customer: Customer):
     order.tenant == customer.tenant
+relationship ByRegion(order: Order, customer: Customer):
+    order.region == customer.region
 relationship ByPlace(order: Order, customer: Customer):
     order.tenant == customer.tenant and order.region == customer.region
 def same(a: Int, b: Int) -> Bool: return a == b
@@ -3421,7 +3476,8 @@ query result:
             'ByCustomer(orders, customers) and customers.region != ""',
             True,
         ),
-        ("orders.tenant == customers.tenant", "ByTenant(orders, customers)", False),
+        ("orders.tenant == customers.tenant", "ByTenant(orders, customers)", True),
+        ("orders.region == customers.region", "ByRegion(orders, customers)", False),
         (
             "orders.customer_id == customers.id or orders.tenant == customers.tenant",
             "ByCustomer(orders, customers) or ByTenant(orders, customers)",
@@ -3443,6 +3499,7 @@ query result:
         "composite",
         "mixed",
         "filtered",
+        "rest_in_group_by",
         "partial",
         "or",
         "not",
@@ -3453,7 +3510,8 @@ def test_handwritten_on_equalities_prove_exactly_what_relationship_calls_prove(
 ) -> None:
     """Only required positive equalities count, however their field reads are
     spelled (bare, qualified, or through an inlined scalar def), and a declared
-    key must be matched in full: both spellings report the same diagnostics in
+    key must be matched in full, by `on` or by the GROUP BY key
+    `customers.region`: both spellings report the same diagnostics in
     both modes, and both modes follow one rule. Both prove a RIGHT and a FULL
     JOIN too for `sum(orders.amount)`, which is None on the customers they
     keep without a match."""
@@ -3479,7 +3537,7 @@ def test_handwritten_on_equalities_prove_exactly_what_relationship_calls_prove(
             "match a unique key of customers in `on`, "
             "use `any(...)` for an input that only filters rows, or aggregate "
             "in a separate query first" + _ROUTE,
-            25,
+            27,
             47,
         )
 
@@ -3500,7 +3558,7 @@ def test_handwritten_on_equalities_prove_exactly_what_relationship_calls_prove(
         # take, a relationship call read as its body.
         tokens, detail = (
             (
-                ("orders.region", "ByPlace"),
+                ("orders.region", called.split("(")[0]),
                 "equality is not between canonical Int fields",
             )
             if "region ==" in handwritten
@@ -3525,12 +3583,12 @@ def test_handwritten_on_equalities_prove_exactly_what_relationship_calls_prove(
                 token = tokens[name == "called"]
                 column = (
                     _ON_PROOF_SOURCE.format(kind=kind, on=on)
-                    .splitlines()[22]
+                    .splitlines()[24]
                     .index(token)
                     + 1
                 )
                 assert facts(diagnostics) == [
-                    ("PIE-S2385", "warning", warning, 23, column),
+                    ("PIE-S2385", "warning", warning, 25, column),
                     *expected,
                 ]
         else:
@@ -3641,11 +3699,11 @@ def test_handwritten_on_equality_keeps_the_key_conditions_of_the_call(
         assert [item[0] for item in project] == ([] if proved else ["PIE-S2333"]), kind
 
 
-def test_handwritten_on_equality_matches_the_keys_each_mode_knows(
+def test_handwritten_on_equality_matches_a_key_that_a_query_carries(
     tmp_path: Path,
 ) -> None:
-    """A project also matches a key it carries through a query; a single file
-    knows only the keys a source's shape declares."""
+    """Both modes match a key through the query that selects it, and neither
+    one that the query leaves out."""
 
     source = (
         _REGION_REVENUE
@@ -3662,6 +3720,11 @@ query named_revenue:
 """
     )
     assert _fanout_check(tmp_path, "project", source) == []
+    assert _single_file_check(source) == []
+    source = source.replace("select id, region\n", "select id = id % 7, region\n")
+    assert [item[0] for item in _fanout_check(tmp_path, "lost", source)] == [
+        "PIE-S2333"
+    ]
     assert [item[0] for item in _single_file_check(source)] == ["PIE-S2381"]
 
 
@@ -3713,7 +3776,8 @@ query m_source:
             "        n = row_number() window(order by id)\n",
             True,
         ),
-        ("    from orders\n    let z = id + 1\n    select:\n        k = z\n", False),
+        ("    from orders\n    let z = id + 1\n    select:\n        k = z\n", True),
+        ("    from orders\n    let z = abs(id)\n    select:\n        k = z\n", False),
     ],
     ids=[
         "carried",
@@ -3724,6 +3788,7 @@ query m_source:
         "let_alias",
         "distinct",
         "window",
+        "shifted",
         "computed",
     ],
 )
@@ -3734,8 +3799,8 @@ def test_an_on_equality_proves_only_the_keys_a_project_can_match(
     and so do the GROUP BY keys of a grouped query, one row per key, and the
     key of a query that completion materializes (PL.61 (1)): one with an
     any(...) filter, a `let` that renames the key, `select distinct` or a
-    window. A computed `let` keeps no key, so the refusal stands, naming no
-    input whose key would close it."""
+    window, or an `Int` key with a constant added. Another computed `let` keeps
+    no key, so the refusal stands, naming no input whose key would close it."""
 
     source = _PRODUCED_KEY.format(producer=producer)
     assert _fanout_check(tmp_path, "project", source) == (
@@ -3744,7 +3809,7 @@ def test_an_on_equality_proves_only_the_keys_a_project_can_match(
         else [
             (
                 "PIE-S2333",
-                f"{_UNAVAILABLE}p (an aggregate may read rows repeated by JOIN m{_ROUTE})",
+                f"An aggregate may read rows repeated by JOIN m{_ROUTE}",
             )
         ]
     )
@@ -3856,8 +3921,7 @@ def test_single_file_fanout_message_is_the_project_clause(
     ] == [
         (
             "PIE-S2333",
-            "Project relation semantic completion is unavailable: q (an aggregate "
-            "may read " + clause + _MATCH + _ROUTE + ")",
+            "An aggregate may read " + clause + _MATCH + _ROUTE,
         )
     ]
 
@@ -3988,15 +4052,15 @@ def test_a_mixed_aggregate_join_reports_what_a_single_file_reports(
 @pytest.mark.parametrize(
     "select",
     (
-        "        fixed = 7\n        n = count()",
-        "        n = count()\n        fixed = 7 + 1",
+        "        fixed = items.id\n        n = count()",
+        "        n = count()\n        fixed = items.id + 1",
     ),
 )
-def test_a_joined_literal_output_beside_an_aggregate_is_a_mixed_projection(
+def test_a_joined_row_output_beside_an_aggregate_is_a_mixed_projection(
     tmp_path: Path, kind: str, select: str
 ) -> None:
-    """Without GROUP BY a literal output, the only one beside the aggregate,
-    is a row projection: PIE-S2312 as in a single file."""
+    """Without GROUP BY an output that reads the row, the only one beside the
+    aggregate, is PIE-S2312 as in a single file."""
 
     text = _MIXED_FANOUT.replace("        price = o.item_id\n", "").format(
         kind=kind, select=select, order=""
@@ -4703,7 +4767,7 @@ _REFUSED_CLAUSE_PARITY = (
         "    let z = o.nosuch\n    group by items.id\n",
         "        k = items.id\n        x = z + nosuch\n        n = count()",
         "",
-        ("PIE-S2102", "PIE-S2319", "PIE-S2102"),
+        ("PIE-S2102", "PIE-S2318", "PIE-S2102"),
     ),
     (
         "    where nosuch\n    group by items.id\n",
@@ -4739,7 +4803,7 @@ _REFUSED_CLAUSE_PARITY = (
         "    let z = o.nosuch\n    let y = z + 1\n",
         "        k = items.id\n        w = row_number() window(order by y)",
         "",
-        ("PIE-S2102", "PIE-S2103"),
+        ("PIE-S2102",),
     ),
     (
         "    let z = o.nosuch\n    let y = z\n",
@@ -4910,23 +4974,23 @@ def test_a_join_past_a_refused_let_misses_k_none_errors_outside_let_values(
     (
         (
             "        k = items.id\n        x = abs(o.nosuch, 1)\n        n = count()",
-            ("PIE-S2104", "PIE-S2319", "PIE-S2102"),
+            ("PIE-S2104", "PIE-S2102"),
         ),
         (
             "        k = items.id\n        x = id + 1\n        n = count()",
-            ("PIE-S2319", "PIE-S2335"),
+            ("PIE-S2335",),
         ),
         (
             "        k = items.id\n        x = items.cat + 1\n        n = count()",
-            ("PIE-S2105", "PIE-S2319"),
+            ("PIE-S2105", "PIE-S2318"),
         ),
     ),
 )
 def test_a_grouped_joined_computed_output_reports_its_own_errors(
     tmp_path: Path, kind: str, select: str, expected: tuple[str, ...]
 ) -> None:
-    """A computed output that GROUP BY refuses (PIE-S2319) reports its own
-    errors beside it, in a single file's order."""
+    """A computed output reports its own errors and each field that is no
+    GROUP BY key (PIE-S2318), in a single file's order."""
 
     text = _WINDOW_MIXED.format(
         kind=kind, lets="    group by items.id\n", select=select, order=""
@@ -5086,6 +5150,26 @@ _SLOTS = (
 _FIRST_PAYMENT = (
     "query first_payment:\n    from payments\n    select:\n        id\n"
     "        order_id\n    order by:\n        id\n    limit 1\n"
+)
+
+
+# Orders with the customers that WHERE compares them with.
+_WHERE_JOINED = (
+    "query q:\n    from orders\n    cross join customers\n"
+    "    where orders.customer_id {} customers.id\n"
+    "    group by:\n        customers.region\n"
+    "    select:\n        region = customers.region\n"
+    "        revenue = sum(orders.amount)\n"
+)
+# Orders with the payments whose place among all of them is their customer.
+_PLACED = (
+    "query paid_rows:\n    from payments\n    select:\n        oid = order_id\n"
+    "        rn = {}() window(order by order_id)\n"
+    "query q:\n    from orders\n    let r = paid_rows\n"
+    "    inner join r on r.oid == orders.id and r.rn == orders.customer_id\n"
+    "    group by:\n        orders.customer_id\n"
+    "    select:\n        customer_id = orders.customer_id\n"
+    "        revenue = sum(orders.amount)\n"
 )
 
 
@@ -5443,13 +5527,15 @@ _JOINED_PROOFS: dict[str, tuple[str, tuple[str, ...], str | None]] = {
         (),
         None,
     ),
-    # A hand-written WHERE equality still proves nothing.
+    # A WHERE equality holds as one of `on` does; another comparison names no
+    # one customer.
     "cross_join_with_a_where_equality": (
-        "query q:\n    from orders\n    cross join customers\n"
-        "    where orders.customer_id == customers.id\n"
-        "    group by:\n        customers.region\n"
-        "    select:\n        region = customers.region\n"
-        "        revenue = sum(orders.amount)\n",
+        _WHERE_JOINED.format("=="),
+        (),
+        None,
+    ),
+    "cross_join_with_a_where_bound": (
+        _WHERE_JOINED.format(">="),
         ("sum(orders.amount)",),
         "JOIN customers; " + _keyed("customers"),
     ),
@@ -5622,18 +5708,14 @@ _JOINED_PROOFS: dict[str, tuple[str, tuple[str, ...], str | None]] = {
         "JOIN r",
     ),
     # A window query keeps its source's key only where it selects it: no
-    # `on` matches a key of `r`, so the refusal asks to match none.
+    # `on` matches a key of `r`, so the refusal asks to match none. But no two
+    # rows have one `row_number()` without a partition.
     "window_query_without_its_key": (
-        "query paid_rows:\n    from payments\n    select:\n        oid = order_id\n"
-        "        rn = row_number() window(order by id)\n"
-        "query q:\n    from orders\n    let r = paid_rows\n"
-        "    inner join r on r.oid == orders.id and r.rn == orders.customer_id\n"
-        "    group by:\n        orders.customer_id\n"
-        "    select:\n        customer_id = orders.customer_id\n"
-        "        revenue = sum(orders.amount)\n",
+        _PLACED.format("rank"),
         ("sum(orders.amount)",),
-        "JOIN r; " + _OTHERS_REMEDY,
+        "JOIN r",
     ),
+    "window_query_that_numbers_its_rows": (_PLACED.format("row_number"), (), None),
     # A reader's own WHERE fixes the other key the same way only: `>` and
     # `or` keep several channels.
     **{
@@ -5680,7 +5762,7 @@ _JOINED_PROOFS: dict[str, tuple[str, tuple[str, ...], str | None]] = {
         ("sum(orders.amount)",),
         "JOIN orders",
     ),
-    # Nor by a reader's WHERE: `rate == 0.0` keeps 0.0 and -0.0.
+    # GROUP BY has 0.0 and -0.0 in one group, which `rate == 0.0` keeps.
     "grouped_query_key_twice_reader_float_key": (
         "shape Fee:\n    id: Int\n    order_id: Int\n    rate: Float\n"
         '    pk = unique(id)\nsource fees: Fee = postgres.table("fees")\n'
@@ -5694,10 +5776,9 @@ _JOINED_PROOFS: dict[str, tuple[str, tuple[str, ...], str | None]] = {
         "    group by:\n        paid_rows.oid\n"
         "    select:\n        oid = paid_rows.oid\n"
         "        revenue = sum(orders.amount)\n",
-        ("sum(orders.amount)",),
-        "JOIN orders; " + _keyed("paid_rows"),
+        (),
+        None,
     ),
-    # A `Float` key is not fixed by `==`: `0.0 == -0.0`.
     "grouped_query_key_twice_float_constant": (
         "shape Fee:\n    id: Int\n    order_id: Int\n    rate: Float\n"
         '    pk = unique(id)\nsource fees: Fee = postgres.table("fees")\n'
@@ -5711,22 +5792,42 @@ _JOINED_PROOFS: dict[str, tuple[str, tuple[str, ...], str | None]] = {
         "    group by:\n        paid_rows.oid\n"
         "    select:\n        oid = paid_rows.oid\n"
         "        revenue = sum(orders.amount)\n",
-        ("sum(orders.amount)",),
-        "JOIN orders; " + _keyed("paid_rows"),
+        (),
+        None,
     ),
     # A reader that lists the key of `per_order_channel` in another order
-    # keeps it, so the refusal names the JOIN (0.2.2 raised a traceback).
-    "grouped_query_reader_reorders_its_key": (
-        _PER_ORDER_CHANNEL
-        + "query paid_rows:\n    from per_order_channel\n    select:\n"
-        "        channel\n        oid\n        paid_sum\n"
-        "query q:\n    from paid_rows\n"
-        "    inner join orders on orders.customer_id == paid_rows.channel\n"
-        "    group by:\n        paid_rows.oid\n"
-        "    select:\n        oid = paid_rows.oid\n"
-        "        revenue = sum(orders.amount)\n",
-        ("sum(orders.amount)",),
-        "JOIN orders; " + _keyed("paid_rows"),
+    # keeps it, so the refusal names the JOIN (0.2.2 raised a traceback). `on`
+    # matches one part of it, and GROUP BY can name the other.
+    **{
+        f"grouped_query_reader_reorders_its_key{name}": (
+            _PER_ORDER_CHANNEL
+            + "query paid_rows:\n    from per_order_channel\n    select:\n"
+            "        channel\n        oid\n        paid_sum\n"
+            "query q:\n    from paid_rows\n"
+            "    inner join orders on orders.customer_id == paid_rows.channel\n"
+            f"    group by:\n        paid_rows.{key}\n"
+            f"    select:\n        {key} = paid_rows.{key}\n"
+            "        revenue = sum(orders.amount)\n",
+            calls,
+            clause,
+        )
+        for name, key, calls, clause in (
+            (
+                "",
+                "channel",
+                ("sum(orders.amount)",),
+                "JOIN orders; " + _keyed("paid_rows"),
+            ),
+            ("_and_groups_by_the_rest", "oid", (), None),
+        )
+    },
+    # Each value of a conditional is read where its own test is true.
+    "conditional_that_holds_the_key_of_the_repeating_input": (
+        "query q:\n    from orders\n"
+        "    inner join items on items.order_id == orders.id\n    select:\n"
+        "        total = sum(orders.amount if items.id == 1 else items.qty)\n",
+        (),
+        None,
     ),
     # `any(...)` before a JOIN filters the rows and is no input of them.
     **{
@@ -5803,7 +5904,7 @@ def test_joined_aggregates_admit_exactly_their_proved_rows(
         else [
             (
                 "PIE-S2333",
-                f"{_UNAVAILABLE}q (an aggregate may read rows repeated by {clause}{_ROUTE})",
+                f"An aggregate may read rows repeated by {clause}{_ROUTE}",
             )
         ]
     )
@@ -5818,19 +5919,12 @@ _LINES_WITHOUT_ORDER = (
     ("joins", "unmatched", "call", "cause"),
     [
         pytest.param(
-            _LINES_WITHOUT_ORDER,
-            ("orders",),
-            "count(orders.amount)",
-            "repeated by JOIN orders",
-            id="of_that_input",
-        ),
-        pytest.param(
             _LINES_WITHOUT_ORDER
             + "    left join payments on payments.id == orders.id\n",
             ("orders",),
             "count(payments.paid)",
-            "repeated by JOIN orders",
-            id="of_an_input_that_determines_it",
+            None,
+            id="of_an_input_that_never_matches_either",
         ),
         pytest.param(
             _LINES_WITHOUT_ORDER
@@ -5838,8 +5932,8 @@ _LINES_WITHOUT_ORDER = (
             "    left join customers on customers.id == payments.id\n",
             ("orders",),
             "sum(customers.region)",
-            "repeated by JOIN orders",
-            id="of_an_input_that_determines_it_through_another",
+            None,
+            id="of_an_input_that_never_matches_either_through_another",
         ),
         pytest.param(
             "    from lines\n    left join orders on orders.id == 3\n"
@@ -5879,10 +5973,15 @@ _LINES_WITHOUT_ORDER = (
     ],
 )
 def test_a_never_matched_join_is_named_only_for_an_aggregate_that_reads_its_row(
-    joins: str, unmatched: tuple[str, ...], call: str, cause: str, tmp_path: Path
+    joins: str,
+    unmatched: tuple[str, ...],
+    call: str,
+    cause: str | None,
+    tmp_path: Path,
 ) -> None:
     """Under `orders.id is None` the LEFT JOIN gives every row the same row of
-    NULLs: it repeats that row and nothing else."""
+    NULLs: it repeats that row and nothing else. An aggregate of its fields, or
+    of an input whose `on` compares them, reads no value."""
 
     never = " and ".join(f"{name}.id is None" for name in unmatched)
     source = (
@@ -5891,8 +5990,10 @@ def test_a_never_matched_join_is_named_only_for_an_aggregate_that_reads_its_row(
         f"query q:\n{joins}    where {never}\n    select:\n        n = {call}\n"
     )
     assert _fanout_check(tmp_path, "never_matched", source) == [
-        ("PIE-S2333", f"{_UNAVAILABLE}q (an aggregate may read rows {cause}{_ROUTE})")
-    ]
+        ("PIE-S2333", f"An aggregate may read rows {cause}{_ROUTE}")
+    ] * (cause is not None)
+    own = source.replace(call, "count(orders.amount)")
+    assert _fanout_check(tmp_path, "own", own) == []
 
 
 def test_an_outer_join_relating_two_earlier_inputs_keeps_its_unmatched_rows(
@@ -5950,13 +6051,12 @@ _GROUPED_KEY_SPELLINGS: dict[str, tuple[str, str]] = {
 def test_a_grouped_key_is_one_value_class_however_it_is_selected(
     tmp_path: Path, name: str
 ) -> None:
-    """In a project, every output that selects a GROUP BY key, as the field,
+    """Every output that selects a GROUP BY key, as the field,
     under another name, through a `let` that renames the field or as the
     `let` of a computed key, is one value class of the grouped query, so its
     key stays minimal and an `on` that matches any one of them proves that a
-    LEFT JOIN onto it repeats no row (before: no key for a `let` name, and a
-    key that needed every name: PIE-S2333). A single file still asks for
-    every name it selects as the key's plain read."""
+    LEFT JOIN onto it repeats no row, in a project (before: no key for a `let`
+    name, and a key that needed every name: PIE-S2333) as in a single file."""
 
     grouped, column = _GROUPED_KEY_SPELLINGS[name]
     source = (
@@ -5971,16 +6071,7 @@ def test_a_grouped_key_is_one_value_class_however_it_is_selected(
         "        revenue = sum(orders.amount)\n"
     )
     assert _fanout_check(tmp_path, name, source) == []
-    if name == "field_twice":
-        line = source.splitlines().index("        revenue = sum(orders.amount)") + 1
-        assert _single_file_check(source) == [
-            (
-                "PIE-S2381",
-                "An aggregate may read rows repeated by JOIN paid" + _ROUTE,
-                line,
-                19,
-            )
-        ]
+    assert _single_file_check(source) == []
 
 
 # Queries over payments grouped by order and channel whose rows have a key
@@ -6227,6 +6318,22 @@ _KEPT_ROWS: dict[str, tuple[str, str]] = {
 }
 
 
+# Keys that a project alone reads as fixed or as one value for each other: by
+# HAVING, `not (x != c)` and `Float(x)`, and by arithmetic that keeps an `Int`
+# apart.
+_PROJECT_FIXED = (
+    "fixed_having",
+    "fixed_text_having",
+    "fixed_float_image",
+    "fixed_not_unequal",
+    "fixed_by_reader_alias",
+    "fixed_by_reader_float_image",
+    "injective_times",
+    "injective_minus",
+    "injective_negative",
+)
+
+
 @pytest.mark.parametrize("name", _KEPT_ROWS)
 def test_a_query_over_a_grouped_query_keeps_the_keys_its_rows_have(
     tmp_path: Path, name: str
@@ -6247,15 +6354,16 @@ def test_a_query_over_a_grouped_query_keeps_the_keys_its_rows_have(
         f"    select:\n        oid = paid_rows.oid\n        revenue = {aggregate}\n"
     )
     assert _fanout_check(tmp_path, name, source) == []
-    # A single file keeps its rules: no DISTINCT or set operation (PIE-S2334)
-    # and no key of a query over a grouped one (PIE-S2381).
+    # A single file has no such DISTINCT (PIE-S2334), and does not read each
+    # value that fixes a key, nor that an EXCEPT of a query by itself is empty
+    # (PIE-S2381).
     codes = [d[0] for d in _single_file_check(source)]
     assert codes == (
-        ["PIE-S2334"] * 2
-        if "intersect" in body or "except" in body
-        else ["PIE-S2334", "PIE-S2381"]
-        if "distinct" in body
+        ["PIE-S2334"]
+        if "select distinct" in body
         else ["PIE-S2381"]
+        if name in _PROJECT_FIXED or name == "except_self"
+        else []
     )
 
 
@@ -6291,7 +6399,7 @@ def test_a_keyless_except_all_is_its_own_row_domain(
         else [
             (
                 "PIE-S2333",
-                f"{_UNAVAILABLE}q (an aggregate may read rows repeated by {clause}{_ROUTE})",
+                f"An aggregate may read rows repeated by {clause}{_ROUTE}",
             )
         ]
     )
@@ -6346,7 +6454,7 @@ _NO_EMPTY_KEY: dict[str, tuple[str, str]] = {
         f"except_self_{name}": (
             "query picked:\n    let pick:\n        capture customers\n"
             "        from orders\n        where orders.customer_id == customers.id\n"
-            "        select:\n            amount\n        limit 1\n"
+            "        select:\n            amount\n        order by amount\n        limit 1\n"
             f"    from customers\n{read}"
             f"query gone:\n    except all {operand}, {operand}\n"
             "query q:\n    from orders\n"
@@ -6386,7 +6494,7 @@ def test_rows_that_no_column_keys_stay_refused(tmp_path: Path, name: str) -> Non
     assert _fanout_check(tmp_path, name, _JOINED_ROWS + body) == [
         (
             "PIE-S2333",
-            f"{_UNAVAILABLE}q (an aggregate may read rows repeated by {clause}{_ROUTE})",
+            f"An aggregate may read rows repeated by {clause}{_ROUTE}",
         )
     ]
 
@@ -6417,25 +6525,12 @@ def _wide_group(tmp_path: Path, n: int, column: str) -> list[tuple[str, str]]:
 def test_keys_that_determine_each_other_key_a_wide_group_boundedly(
     tmp_path: Path, n: int
 ) -> None:
-    """Every choice of `xi` or `ji` keys `wide`'s groups while the choices
-    number at most 16, so an `on` matching the `ji` checks; with more, only
-    the first GROUP BY key of each pair keys them, so `check` stays linear
-    in `n` (before: 2**n keys, 87 s at n = 13)."""
+    """Every choice of `xi` or `ji` keys `wide`'s groups, so an `on` matching
+    either checks, and `check` stays linear in `n` (before: 2**n keys, 87 s at
+    n = 13)."""
 
     assert _wide_group(tmp_path, n, "x") == []
-    assert _wide_group(tmp_path, n, "j") == (
-        []
-        if n == 4
-        else [
-            (
-                "PIE-S2333",
-                f"{_UNAVAILABLE}q (an aggregate may read rows repeated by JOIN w; "
-                + _keyed("w")
-                + _ROUTE
-                + ")",
-            )
-        ]
-    )
+    assert _wide_group(tmp_path, n, "j") == []
 
 
 _PAIRED_GROUPS = (
@@ -6594,8 +6689,7 @@ def test_an_outer_match_already_in_on_is_not_asked_for_again(
     )
     unsupported = (
         "PIE-S2315",
-        "Aggregate function count requires a direct field argument; expression "
-        "arguments are not supported yet",
+        aggregate_argument("count", joined_staging("count")),
         line + 1,
         18,
     )
@@ -6613,30 +6707,25 @@ def test_an_outer_match_already_in_on_is_not_asked_for_again(
 
 
 @pytest.mark.parametrize(
-    ("joins", "aggregate", "repeating"),
+    ("joins", "aggregate"),
     (
         (
             "    full join orders on orders.customer_id == customers.id\n",
             "revenue = sum(orders.amount)",
-            "orders",
         ),
         (
             "    left join orders on orders.customer_id == customers.id\n"
             "    full join items on items.order_id == orders.id\n",
             "total_qty = sum(items.qty)",
-            "items",
         ),
     ),
 )
-def test_a_full_join_match_already_in_on_names_only_the_other_remedies(
-    tmp_path: Path, joins: str, aggregate: str, repeating: str
+def test_a_full_join_that_matches_an_earlier_key_repeats_no_row_of_its_input(
+    tmp_path: Path, joins: str, aggregate: str
 ) -> None:
-    """Nothing proves a FULL JOIN's match of an earlier input's key, so where
-    its `on` already matches the key of customers, or of orders after a LEFT
-    JOIN whose match of customers' key holds on every row the aggregate reads
-    (items is None on each row that JOIN keeps without a match), neither mode
-    asks for a key again or names rows to skip: both name only the other
-    remedies."""
+    """The rows that a FULL JOIN keeps of its own input have a match by the key of
+    customers, or of orders after a LEFT JOIN by that of customers, or none:
+    each is there once. A match of a field that is no key may repeat it."""
 
     source = (
         _JOINED_ROWS + "query q:\n    from customers\n" + joins + "    group by:\n"
@@ -6644,22 +6733,12 @@ def test_a_full_join_match_already_in_on_names_only_the_other_remedies(
         "    select:\n        region = customers.region\n"
         f"        {aggregate}\n"
     )
-    clause = f"JOIN {repeating}; {_OTHERS_REMEDY}"
-    line = source.splitlines().index(f"        {aggregate}") + 1
-    column = aggregate.index("sum(") + 9
-    assert _single_file_check(source) == [
-        (
-            "PIE-S2381",
-            f"An aggregate may read rows repeated by {clause}{_ROUTE}",
-            line,
-            column,
-        )
-    ]
-    assert _fanout_check(tmp_path, "full", source) == [
-        (
-            "PIE-S2333",
-            f"{_UNAVAILABLE}q (an aggregate may read rows repeated by {clause}{_ROUTE})",
-        )
+    assert _single_file_check(source) == []
+    assert _fanout_check(tmp_path, "full", source) == []
+    loose = source.replace("== customers.id", "== customers.region")
+    assert [code for code, *_ in _single_file_check(loose)] == ["PIE-S2381"]
+    assert [code for code, *_ in _fanout_check(tmp_path, "loose", loose)] == [
+        "PIE-S2333"
     ]
 
 
@@ -6685,10 +6764,12 @@ def test_a_full_join_match_already_in_on_names_only_the_other_remedies(
             "sum(sum(event.metric)) + 1",
             ("PIE-S2311", "Nested aggregate sum() is not supported"),
         ),
-        ("sum(event.metric) > 0", ("PIE-S2310", _INVALID_COMPOSITION)),
         (
-            "sum(event.metric) if accounts.id > 0 else 0",
-            ("PIE-S2310", _INVALID_COMPOSITION),
+            "sum(event.metric) if accounts.metric > 0 else 0",
+            (
+                "PIE-S2318",
+                "Grouped projection is not a GROUP BY key: accounts.metric; add accounts.metric to `group by`, or select an aggregate of it, such as `max(accounts.metric)`",
+            ),
         ),
     ),
 )
@@ -6714,6 +6795,85 @@ def test_joined_composition_keeps_row_alias_nested_and_wrapper_refusals(
 
 
 @pytest.mark.parametrize(
+    "expression",
+    (
+        "sum(event.metric) > 0",
+        "sum(event.metric) if accounts.id > 0 else 0",
+        "1 if accounts.id > 0 else 2",
+    ),
+)
+def test_a_joined_group_takes_a_test_and_a_conditional(
+    tmp_path: Path, expression: str
+) -> None:
+    source = (
+        _COMPOSED_HEADER
+        + f"""query accepted:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+    group by:
+        accounts.id
+    select:
+        total = {expression}
+        later = count()
+"""
+    )
+    assert _fanout_check(tmp_path, "project", source) == []
+
+
+@pytest.mark.parametrize("group", ("", "    group by accounts.id\n"))
+def test_a_joined_constant_beside_an_aggregate_needs_only_a_name(
+    tmp_path: Path, group: str
+) -> None:
+    source = (
+        _COMPOSED_HEADER
+        + f"""query refused:
+    from accounts
+    let event = events
+    inner join event on account_events(accounts, event)
+{group}    select:
+        1
+        later = count()
+"""
+    )
+    assert _fanout_check(tmp_path, "project", source) == [
+        ("PIE-S2304", "Computed projection requires an explicit alias")
+    ]
+
+
+def test_an_output_without_a_type_over_joined_groups_names_no_other_query(
+    tmp_path: Path,
+) -> None:
+    """A query that selects the key alone has no type for it either."""
+    source = """shape Place:
+    city: Text
+
+shape Order:
+    id: Int
+    customer: Int
+    place: Place | None
+    order_key = unique(id)
+
+source orders: Order = postgres.table("orders")
+
+query typeless:
+    from orders
+    let o = orders
+    inner join o on o.id == orders.customer
+    group by orders.place
+    select:
+        place = orders.place if count() > 1 else None
+        later = count()
+"""
+    assert _fanout_check(tmp_path, "project", source) == [
+        (
+            "PIE-S2310",
+            "Pietto finds no type for an output that computes over count()",
+        )
+    ]
+
+
+@pytest.mark.parametrize(
     "group", ("", "    let bucket = abs(event.metric)\n    group by:\n        bucket\n")
 )
 def test_joined_composition_retains_all_fanout_requirements(
@@ -6732,8 +6892,8 @@ def test_joined_composition_retains_all_fanout_requirements(
     assert _fanout_check(tmp_path, "project", source) == [
         (
             "PIE-S2333",
-            f"{_UNAVAILABLE}fanout (an aggregate may read rows repeated by JOIN "
-            f"event; {_keyed('event')}{_ROUTE})",
+            f"An aggregate may read rows repeated by JOIN "
+            f"event; {_keyed('event')}{_ROUTE}",
         )
     ]
 
@@ -6802,10 +6962,12 @@ TWO_LEVEL = (
     "two-level route: group a first query by a unique key of each input the "
     "aggregate reads and by every other field that query selects, select an "
     "aggregate such as `count()` in it too, then aggregate in a second query that "
-    "reads `from` it"
+    "reads `from` it; to add a value once for "
+    "each joined row instead, select `lines = count()` in that first query and sum "
+    "the value times `lines`"
 )
 REPEATED_BY_L = (
-    "an aggregate may read rows repeated by JOIN l; match a unique key of l in "
+    "An aggregate may read rows repeated by JOIN l; match a unique key of l in "
     "`on`, use `any(...)` for an input that only filters rows, or aggregate in a "
     "separate query first; " + TWO_LEVEL
 )
@@ -6821,18 +6983,14 @@ def test_a_fanout_refusal_names_only_the_join_that_repeats_rows(tmp_path: Path) 
     root = project(tmp_path, {"main.pietto": FANOUT_SOURCE})
     found = run("check", "--project", root, "--format", "json").json["diagnostics"]
     assert [(d["code"], d["message"], d["suggestion"]) for d in found] == [
-        (
-            "PIE-S2333",
-            f"Project relation semantic completion is unavailable: q ({REPEATED_BY_L})",
-            None,
-        ),
+        ("PIE-S2333", REPEATED_BY_L, None),
         NEAR_SEGMENT,
     ]
     single = run("check", root / "main.pietto", "--format", "json").json
     assert [
         (d["code"], d["message"], d["suggestion"]) for d in single["diagnostics"]
     ] == [
-        ("PIE-S2381", REPEATED_BY_L[0].upper() + REPEATED_BY_L[1:], None),
+        ("PIE-S2381", REPEATED_BY_L, None),
         NEAR_SEGMENT,
     ]
 
@@ -6858,18 +7016,19 @@ GROUPED_LINES = (
             ),
         ),
         (
-            "    group by flag\n    select flag, missing = flag is None, n = count()\n",
+            "    group by flag\n"
+            "    select flag, any_ = any(o.qty > 1 for o in lines), n = count()\n",
             (
                 "PIE-S2319",
-                "Grouped scalar projection expressions are not supported yet; select the GROUP BY keys and aggregates by name here, then compute or add the column in another query that reads this one with `from` and has no `group by`",
+                "A grouped output cannot hold `any(...)` over a relation; select the GROUP BY keys and aggregates by name here, then compute or add the column in another query that reads this one with `from` and has no `group by`",
             ),
         ),
         (
-            '    select level = "all", n = count()\n',
+            "    select flag, n = count()\n",
             (
                 "PIE-S2312",
                 "Aggregate projections cannot be mixed with non-aggregate projections "
-                "without GROUP BY; group by the other fields, or select only aggregates here and add the other columns, such as a constant, in another query that reads this one with `from`",
+                "without GROUP BY; group by the other fields, or select only aggregates here and add the other columns in another query that reads this one with `from`",
             ),
         ),
     ],

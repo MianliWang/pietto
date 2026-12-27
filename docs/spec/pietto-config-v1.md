@@ -33,9 +33,9 @@ number alone does not convert a project.
 | `schema_version` | Mode | Top-level keys | Read by |
 |---|---|---|---|
 | `1` | legacy-flat | `schema_version`, `[sources]` | `check --project` |
-| `2` | explicit modules | `schema_version`, `[sources]` | `check --project`, `emit-sql --project`, `explain --project`, `fmt --project` |
+| `2` | explicit modules | `schema_version`, `[sources]`, `[contract]` | `check --project`, `emit-sql --project`, `explain --project`, `fmt --project` |
 | `3` | package root | `schema_version`, `[package]` | no command; set `4` and add an empty `[capability_environment]` to check, emit or explain it |
-| `4` | package root with a capability environment | `schema_version`, `[package]`, `[capability_environment]` | `check --project`, `emit-sql --project`, `explain --project`, `fmt --project` (the root package's modules), `pietto lsp` (`check`, `emit-sql`, `fmt` and `lsp`, and `explain`'s relation columns, from `0.2.5`) |
+| `4` | package root with a capability environment | `schema_version`, `[package]`, `[capability_environment]`, `[contract]` | `check --project`, `emit-sql --project`, `explain --project`, `fmt --project` (the root package's modules), `pietto lsp` (`check`, `emit-sql`, `fmt` and `lsp`, and `explain`'s relation columns, from `0.2.5`) |
 
 [Projects and packages](../project-package.md#schema-compatibility) describes
 what each mode checks.
@@ -45,8 +45,8 @@ what each mode checks.
 Parsing rejects, as `config_schema` at `pietto.toml`:
 
 - an unknown top-level key, or one that the selected schema version does not
-  use, such as `[sources]` in schema 3 or 4, `[package]` in schema 1 or 2, or
-  `[project]` in any version;
+  use, such as `[sources]` in schema 3 or 4, `[package]` in schema 1 or 2,
+  `[contract]` in schema 1 or 3, or `[project]` in any version;
 - an unknown key inside a known table;
 - a known key with the wrong TOML type.
 
@@ -55,7 +55,8 @@ never ignored or retained. A suggestion may accompany an error, but it never
 turns an invalid key into an accepted one.
 
 The SQL dialect is not configuration: `emit-sql --project` requires an
-explicit `--dialect`.
+explicit `--dialect`, also in a project whose [contract table](#contract-table)
+names the files of one database family only.
 
 ## Sources Table
 
@@ -142,6 +143,46 @@ evaluated it in `explain --project` only, a capability-portability report
 that `0.2.5` retired with the refusals that only it made
 ([roadmap](../roadmap.md#package-compilation-pc)).
 
+## Contract Table
+
+Schema 2 and 4 may have a `[contract]` table. It holds one table for each
+database family that the project targets, `[contract.postgres]`,
+`[contract.mysql]`, `[contract.duckdb]` and `[contract.sqlite]`, and nothing
+else: another family, or a key directly under `[contract]`, is
+`config_schema`. There is no default family. Each family's table has only
+these keys, both optional:
+
+| Key | Names |
+|---|---|
+| `emission_contract` | the [emission contract](../project-package.md#emission-contract-values) of the family; the file may be absent until a draft writes it |
+| `snapshot` | a [catalog snapshot](contract-snapshot-v1.md#the-snapshot) of the family's database |
+
+```toml
+schema_version = 2
+
+[sources]
+include = ["models/**/*.pietto"]
+
+[contract.postgres]
+emission_contract = "contracts/postgres.json"
+snapshot = "snapshots/postgres.json"
+
+[contract.mysql]
+emission_contract = "contracts/mysql.json"
+snapshot = "snapshots/mysql.json"
+```
+
+Each value is a normalized project-relative file path with `/` separators; an
+absolute path or one with an empty, `.` or `..` part is `project_path`.
+Reading the configuration opens neither file, so a missing or invalid one is
+no configuration error. `pietto lsp` reads them, through the pinned project
+root and never through a symbolic link, for its
+[contract help](lsp-editor-facts-v1.md#contract-help). [`pietto package
+update`](../project-package.md#what-a-new-version-changes) reads the
+`snapshot` in the same way, for the entries that it reports. Every other
+command takes its contract and its snapshots from its own options, such as
+`--emission-contract`.
+
 ## Non-Executable Contract
 
 `pietto.toml` never provides:
@@ -190,15 +231,15 @@ never writes a file. Project `emit-sql` writes a file only for an explicit
 
 Configuration failures are project CLI errors. A `config_*` or
 `project_resource` error, and a selection that matches no `.pietto` file, has
-the `path` `"pietto.toml"`; an invalid pattern or `[package].path` error has
-the offending pattern or path:
+the `path` `"pietto.toml"`; an invalid pattern, `[package].path` or
+`[contract.FAMILY]` path error has the offending pattern or path:
 
 | Kind | Cause |
 |---|---|
 | `config_read` | The file is absent, not a regular file, a symbolic link, unreadable, or changed while it was read |
 | `config_parse` | The bytes are not UTF-8, start with a UTF-8 byte-order mark, or are not valid TOML that Python's `tomllib` loads, such as a decimal integer longer than 4300 digits |
 | `config_schema` | The document breaks the schema rules above |
-| `project_path` | A `[sources]` pattern or `[package].path` is not a normalized project-relative path with `/` separators |
+| `project_path` | A `[sources]` pattern, `[package].path` or a `[contract.FAMILY]` file is not a normalized project-relative path with `/` separators |
 | `project_glob` | A `[sources]` pattern uses unsupported glob syntax, or source selection fails, for example because it matches no `.pietto` file |
 | `project_resource` | The TOML is nested too deeply to load |
 

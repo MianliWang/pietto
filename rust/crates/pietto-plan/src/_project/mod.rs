@@ -15,6 +15,7 @@ pub mod project_sql_plan_joins;
 pub mod project_sql_plan_literals;
 pub mod project_sql_plan_nested;
 pub mod project_sql_plan_portable;
+pub mod project_sql_plan_reads;
 pub mod project_sql_plan_requirements;
 pub mod project_sql_plan_results;
 pub mod project_sql_plan_rewrites;

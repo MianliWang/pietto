@@ -145,6 +145,11 @@ pub const RECURSIVE: i32 = 137;
 pub const ANCHOR: i32 = 138;
 pub const STEP: i32 = 139;
 pub const CONSTANT: i32 = 140;
+pub const MODEL: i32 = 141;
+pub const ROLLUP: i32 = 142;
+pub const CUBE: i32 = 143;
+pub const GROUPING: i32 = 144;
+pub const SETS: i32 = 145;
 pub const LITERAL_NAMES: [&str; 113] = [
     "<INVALID>",
     "'type'",
@@ -260,7 +265,7 @@ pub const LITERAL_NAMES: [&str; 113] = [
     "'{'",
     "'}'",
 ];
-pub const SYMBOLIC_NAMES: [&str; 141] = [
+pub const SYMBOLIC_NAMES: [&str; 146] = [
     "<INVALID>",
     "TYPE",
     "ENUM",
@@ -402,8 +407,13 @@ pub const SYMBOLIC_NAMES: [&str; 141] = [
     "ANCHOR",
     "STEP",
     "CONSTANT",
+    "MODEL",
+    "ROLLUP",
+    "CUBE",
+    "GROUPING",
+    "SETS",
 ];
-pub const RULE_NAMES: [&str; 159] = [
+pub const RULE_NAMES: [&str; 165] = [
     "script",
     "definition",
     "constantDefinition",
@@ -540,6 +550,7 @@ pub const RULE_NAMES: [&str; 159] = [
     "multiplicativeExpression",
     "unaryExpression",
     "primaryExpression",
+    "expressionWindow",
     "anyExpression",
     "callArguments",
     "generatorTail",
@@ -563,6 +574,11 @@ pub const RULE_NAMES: [&str; 159] = [
     "recursiveValue",
     "checkRuleDefinition",
     "checkBody",
+    "modelDefinition",
+    "modelBody",
+    "modelItem",
+    "groupingSets",
+    "groupingSet",
 ];
 pub const RULE_script: usize = 0;
 pub const RULE_definition: usize = 1;
@@ -700,33 +716,39 @@ pub const RULE_additiveExpression: usize = 132;
 pub const RULE_multiplicativeExpression: usize = 133;
 pub const RULE_unaryExpression: usize = 134;
 pub const RULE_primaryExpression: usize = 135;
-pub const RULE_anyExpression: usize = 136;
-pub const RULE_callArguments: usize = 137;
-pub const RULE_generatorTail: usize = 138;
-pub const RULE_dottedName: usize = 139;
-pub const RULE_namePart: usize = 140;
-pub const RULE_fieldName: usize = 141;
-pub const RULE_softKeyword: usize = 142;
-pub const RULE_identifier: usize = 143;
-pub const RULE_callSuffix: usize = 144;
-pub const RULE_literal: usize = 145;
-pub const RULE_changeDefinition: usize = 146;
-pub const RULE_changeStatement: usize = 147;
-pub const RULE_changeRelation: usize = 148;
-pub const RULE_changeColumn: usize = 149;
-pub const RULE_changeAssignment: usize = 150;
-pub const RULE_changePredicate: usize = 151;
-pub const RULE_changeLiteral: usize = 152;
-pub const RULE_recursiveBody: usize = 153;
-pub const RULE_recursiveAnchor: usize = 154;
-pub const RULE_recursiveStep: usize = 155;
-pub const RULE_recursiveValue: usize = 156;
-pub const RULE_checkRuleDefinition: usize = 157;
-pub const RULE_checkBody: usize = 158;
+pub const RULE_expressionWindow: usize = 136;
+pub const RULE_anyExpression: usize = 137;
+pub const RULE_callArguments: usize = 138;
+pub const RULE_generatorTail: usize = 139;
+pub const RULE_dottedName: usize = 140;
+pub const RULE_namePart: usize = 141;
+pub const RULE_fieldName: usize = 142;
+pub const RULE_softKeyword: usize = 143;
+pub const RULE_identifier: usize = 144;
+pub const RULE_callSuffix: usize = 145;
+pub const RULE_literal: usize = 146;
+pub const RULE_changeDefinition: usize = 147;
+pub const RULE_changeStatement: usize = 148;
+pub const RULE_changeRelation: usize = 149;
+pub const RULE_changeColumn: usize = 150;
+pub const RULE_changeAssignment: usize = 151;
+pub const RULE_changePredicate: usize = 152;
+pub const RULE_changeLiteral: usize = 153;
+pub const RULE_recursiveBody: usize = 154;
+pub const RULE_recursiveAnchor: usize = 155;
+pub const RULE_recursiveStep: usize = 156;
+pub const RULE_recursiveValue: usize = 157;
+pub const RULE_checkRuleDefinition: usize = 158;
+pub const RULE_checkBody: usize = 159;
+pub const RULE_modelDefinition: usize = 160;
+pub const RULE_modelBody: usize = 161;
+pub const RULE_modelItem: usize = 162;
+pub const RULE_groupingSets: usize = 163;
+pub const RULE_groupingSet: usize = 164;
 /// Each rule's FIRST set: `atn.nextTokens(atn.ruleToStartState[rule])`, sorted.
-pub const RULE_FIRST: [&[i32]; 159] = [
+pub const RULE_FIRST: [&[i32]; 165] = [
     &[
-        -1, 1, 2, 3, 4, 5, 6, 11, 12, 13, 18, 27, 29, 30, 87, 117, 123, 124,
+        -1, 1, 2, 3, 4, 5, 6, 11, 12, 13, 18, 27, 29, 30, 87, 117, 123, 124, 141,
     ],
     &[1, 2, 3, 4, 5, 6, 11, 12, 18, 87],
     &[123],
@@ -744,12 +766,12 @@ pub const RULE_FIRST: [&[i32]; 159] = [
     &[13, 29, 30],
     &[13, 29],
     &[114],
-    &[1, 2, 5, 11, 12, 18, 27, 87, 117, 140],
-    &[1, 2, 5, 11, 12, 18, 27, 87, 140],
+    &[1, 2, 5, 11, 12, 18, 27, 87, 117, 140, 141],
+    &[1, 2, 5, 11, 12, 18, 27, 87, 140, 141],
     &[30],
-    &[1, 2, 5, 11, 12, 18, 27, 87, 117, 140],
-    &[1, 2, 5, 11, 12, 18, 27, 87, 140],
-    &[1, 2, 5, 11, 12, 18, 27, 87, 140],
+    &[1, 2, 5, 11, 12, 18, 27, 87, 117, 140, 141],
+    &[1, 2, 5, 11, 12, 18, 27, 87, 140, 141],
+    &[1, 2, 5, 11, 12, 18, 27, 87, 140, 141],
     &[1],
     &[66, 117],
     &[66],
@@ -929,19 +951,19 @@ pub const RULE_FIRST: [&[i32]; 159] = [
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
         26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 48, 49,
         50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 70, 76, 77, 78, 79, 80,
-        81, 82, 83, 84, 85, 86, 87, 88, 113, 116, 117,
+        81, 82, 83, 84, 85, 86, 87, 88, 113, 116, 117, 142, 143, 144,
     ],
     &[
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
         26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 48, 49,
         50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 70, 76, 77, 78, 79, 80,
-        81, 82, 83, 84, 85, 86, 87, 88, 113, 116,
+        81, 82, 83, 84, 85, 86, 87, 88, 113, 116, 142, 143, 144,
     ],
     &[
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
         26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 48, 49,
         50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 70, 76, 77, 78, 79, 80,
-        81, 82, 83, 84, 85, 86, 87, 88, 113, 116,
+        81, 82, 83, 84, 85, 86, 87, 88, 113, 116, 142, 143, 144,
     ],
     &[17],
     &[
@@ -1172,6 +1194,7 @@ pub const RULE_FIRST: [&[i32]; 159] = [
         50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 70, 72, 73, 76, 77, 78,
         79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 106, 113, 114, 116,
     ],
+    &[13, 47, 63, 64],
     &[82],
     &[106],
     &[83],
@@ -1235,4 +1258,24 @@ pub const RULE_FIRST: [&[i32]; 159] = [
     ],
     &[6],
     &[13, 14],
+    &[141],
+    &[
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+        26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 48, 49,
+        50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 70, 76, 77, 78, 79, 80,
+        81, 82, 83, 84, 85, 86, 87, 88, 116, 117,
+    ],
+    &[
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+        26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 48, 49,
+        50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 70, 76, 77, 78, 79, 80,
+        81, 82, 83, 84, 85, 86, 87, 88, 116,
+    ],
+    &[142, 143, 144],
+    &[
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+        26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 48, 49,
+        50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 70, 76, 77, 78, 79, 80,
+        81, 82, 83, 84, 85, 86, 87, 88, 106, 116,
+    ],
 ];

@@ -11,8 +11,9 @@ running install, the comparison since the Python implementation left (R-L5-6),
 on the anchor's interpreter and platform; ``linux~platform`` is the same run's
 install there against another platform's (lead 2026-12-07T06:13Z). The register's format and rules are the
 conformance-register-1 rules: format, stage, the pinned match set, non-empty
-or a reproducer, coverage, used; R-LAG rows and families over 0.5%
-registered are reported.
+or a reproducer, coverage, used, and each cell of a row shows what the row's
+entry in ``_pietto_harness_conformance_shows.py`` names; R-LAG rows and
+families over 0.5% registered are reported.
 """
 
 from __future__ import annotations
@@ -21,9 +22,11 @@ import json
 import re
 import tomllib
 from datetime import date
+from functools import cache
 from pathlib import Path
 
 from _pietto_harness_conformance_corpus import (
+    CONFORMANCE,
     family,
     fsname,
     ids_digest,
@@ -31,12 +34,14 @@ from _pietto_harness_conformance_corpus import (
     sha,
     utf8,
 )
+from _pietto_harness_conformance_shows import EVERY, SHOWS
 
 IDENTITY_FRAMES = ("bundle.compatibility", "bundle.producer", "bundle.pin")
 BUNDLE_FRAMES = (*IDENTITY_FRAMES, "bundle.payload")
 VERSION = (
     "producer.version"  # R-L5-7: the version the build prints, masked like an identity
 )
+CAPABILITIES = "initialize.capabilities"  # what `pietto lsp` advertises since the reference release
 CONTENT_DOMAIN = b"pietto.compiled-execution.content.v1\0"  # the content pin's domain
 BUILD_DOMAIN = b"pietto.compiled-build.v2\0"  # the producer's domain
 BUNDLE_FORMAT = b'"format":"pietto.compiled-execution.v3"'
@@ -45,6 +50,11 @@ LSP_HEADER = re.compile(rb"Content-Length: ([0-9]+)\r\n\r\n")
 CLI_VERSION = re.compile(rb"pietto ([0-9][0-9A-Za-z.+!-]*)\n")
 SERVER_INFO = re.compile(
     rb'"serverInfo":\{"name":"pietto","version":"[0-9][0-9A-Za-z.+!-]*"\}'
+)
+ADDED_CAPABILITIES = (
+    b',"referencesProvider":true',
+    b',"codeActionProvider":true',
+    b'"triggerCharacters":["."]',
 )
 HEX64 = re.compile(rb"[0-9a-f]{64}")
 # The accepted releases that replaced 0.2.3's, both ways and of one length each, so that no frame
@@ -224,7 +234,8 @@ def printed_release(data: bytes) -> bytes:
 def version_mask(data: bytes, version: str) -> bytes | None:
     """``data`` with the producer version it prints written as ``version``, or None when it prints
     none: a ``pietto --version`` stdout, or the ``serverInfo`` of each frame of an LSP stdout, whose
-    Content-Length then follows its body (R-L5-7)."""
+    Content-Length then follows its body (R-L5-7). The capabilities that the same
+    ``initialize`` answer adds are taken out."""
 
     if CLI_VERSION.fullmatch(data):
         return b"pietto %b\n" % version.encode()
@@ -237,9 +248,129 @@ def version_mask(data: bytes, version: str) -> bytes | None:
             info, data[head.end() : head.end() + int(head.group(1))]
         )
         hits += n
+        for member in ADDED_CAPABILITIES if n else ():
+            body = body.replace(member, b"", 1)
         parts.append(b"Content-Length: %d\r\n\r\n%b" % (len(body), body))
         at = head.end() + int(head.group(1))
     return b"".join([*parts, data[at:]]) if hits else None
+
+
+# What a cell shows -----------------------------------------------------------------
+
+# A crash, whatever the cell printed before it: an exit that no command has (an abort or a
+# signal), a traceback (the extension silences the panic hook, so a panic is a PanicException in
+# one) or the line with which ``pietto lsp`` reports an internal fault and goes on. A KeyError is
+# the harness's own where an earlier step of the cell gave no value.
+CRASH = re.compile(
+    r"\Aexit (?![0-3]\n)\S+|Traceback \(most recent call last\)|pietto lsp: internal error"
+    r"|error\.type \d+\n(?:Assertion|Attribute|Index|Name|NotImplemented|Recursion|Runtime|System"
+    r"|UnboundLocal|ZeroDivision)Error\b"
+)
+
+
+def shown(record: dict, blobs: dict[str, bytes]) -> str:
+    """What a cell shows, the text that a row's pattern reads: its exit code and all that it
+    printed and wrote, a quote and a line end inside a JSON text or a repr as outside one."""
+
+    digests = [record[part]["sha256"] for part in ("stdout", "stderr")]
+    digests += [part["sha256"] for part in record["files"].values()]
+    text = b"\n".join(blobs[digest] for digest in digests).decode("utf-8", "replace")
+    text = re.sub(r"""\\+(["'n])""", lambda m: "\n" if m[1] == "n" else m[1], text)
+    return f"exit {record['exit']}\n{text}"
+
+
+def holders(rows: list[dict], ids: list[str]) -> dict[str, list[str]]:
+    """Each cell of ``ids`` that one of ``rows`` matches, with those rows' ids."""
+
+    found: dict[str, list[str]] = {}
+    for row in rows:
+        for ident in matched(row, ids):
+            found.setdefault(ident, []).append(row["id"])
+    return found
+
+
+SUM_ROWS = {"RG-F14-1", "RG-F14-2", "RG-F14-3"}
+
+
+@cache
+def sum_outcomes() -> dict[str, dict[str, str]]:
+    """Independent process outcomes for the change from a nullable sum to zero."""
+    return json.loads((CONFORMANCE / "sum-outcomes.json").read_bytes())
+
+
+def evidence(held: list[str], record: dict, blobs: dict[str, bytes]) -> dict:
+    """For the record of a cell that the rows ``held`` hold: these rows; its ``misfits``, those
+    of them for which the output pattern or the independent outcome fails to match, and
+    those of ``EVERY`` that find it and do not hold the cell; the ``crash`` it ends in, or None;
+    and what it shows, in a line."""
+
+    text = shown(record, blobs)
+    misfits = [
+        row
+        for row in dict.fromkeys((*held, *EVERY))
+        if row in SHOWS
+        and (row in held) == (re.search(SHOWS[row], text, re.DOTALL) is None)
+    ]
+    # A non-null neighbour, a different fallback, or a schema followed by a
+    # read failure can all match SHOWS. Bind the whole result to this input.
+    for row in held:
+        if (
+            row in SUM_ROWS
+            and row not in misfits
+            and sum_outcomes()[row].get(record["id"]) != record["outcome"]
+        ):
+            misfits.append(row)
+    code, *lines = filter(None, text.splitlines())
+    codes = dict.fromkeys(re.findall(r"PIE-[A-Z][0-9]{4}", text))
+    shows = " ".join(codes) or (lines or ["no output"])[0][:100]
+    crash = CRASH.search(text)
+    return {
+        "rows": held,
+        "misfits": misfits,
+        "crash": crash and crash[0].splitlines()[-1],
+        "shows": f"{code}, {shows}",
+    }
+
+
+def changed(before: dict, after: dict) -> dict[str, str]:
+    """For the ``outcomes`` of two runs, each cell that a row held in the first and whose outcome
+    is another in the second, with a line that gives its rows, what it showed and shows and, where
+    that is the same, the parts that changed. A bundle in which only the build's identity is
+    another counts as unchanged."""
+
+    def parts(record: dict) -> dict[str, dict]:
+        files = {f"file {rel}": part for rel, part in record["files"].items()}
+        return {"stdout": record["stdout"], "stderr": record["stderr"], **files}
+
+    lines = {}
+    for ident, old in sorted(before["cells"].items(), key=lambda item: utf8(item[0])):
+        new = after["cells"].get(ident)
+        if new is None or "rows" not in old or old["outcome"] == new["outcome"]:
+            continue
+        was, are = parts(old), parts(new)
+        other = [name for name in {**was, **are} if was.get(name) != are.get(name)]
+        mask = before["masks"].get(ident)
+        if (
+            (old["exit"], other) == (new["exit"], ["stdout"])
+            and mask is not None
+            and mask == after["masks"].get(ident)
+        ):
+            continue
+        rows, now = " ".join(old["rows"]), " ".join(new.get("rows", ())) or "no row"
+        shows = new.get("shows", f"exit {new['exit']}")
+        size = lambda part: f"{part['bytes']} bytes" if part else "none"  # noqa: E731
+        lines[ident] = (
+            f"{rows}{'' if rows == now else f' -> {now}'}: {ident}: {old['shows']}"
+            + (
+                f" -> {shows}"
+                if old["shows"] != shows
+                else "".join(
+                    f"; {name} {size(was.get(name))} -> {size(are.get(name))}"
+                    for name in other
+                )
+            )
+        )
+    return lines
 
 
 # Differences -----------------------------------------------------------------------
@@ -314,8 +445,8 @@ def diff(
     ``masked`` finding when it is equal under the identity mask, when it holds a well-formed bundle
     and is equal with its bundle frames empty (for both, the reference side's digest comes from
     ``stored_masks`` when its bytes are not at hand), or when it is equal once the current side's
-    producer version is written as ``version`` (the reference release's). Only a MASKED row naming
-    the finding's fields can cover it."""
+    producer version is written as ``version`` (the reference release's) and the capabilities it
+    added are taken out. Only a MASKED row naming the finding's fields can cover it."""
 
     found = []
     if reference["exit"] != current["exit"]:
@@ -362,7 +493,9 @@ def diff(
                     {
                         "part": "stdout",
                         "class": "masked",
-                        "fields": [VERSION],
+                        "fields": [VERSION, CAPABILITIES]
+                        if any(member in right for member in ADDED_CAPABILITIES)
+                        else [VERSION],
                         "summary": "stdout equal with the producer version masked",
                     }
                 )
@@ -569,7 +702,7 @@ def load_register(path: Path) -> dict:
             _require(
                 isinstance(row["masked"], list)
                 and row["masked"]
-                and set(row["masked"]) <= {*BUNDLE_FRAMES, VERSION},
+                and set(row["masked"]) <= {*BUNDLE_FRAMES, VERSION, CAPABILITIES},
                 name,
                 "masked names bundle frames",
             )
@@ -608,7 +741,14 @@ def matched(row: dict, ids: list[str]) -> list[str]:
 
     exact = {s for s in row["cells"] if not GLOB.search(s)}
     globs = [s for s in row["cells"] if s not in exact]
-    return [i for i in ids if i in exact or any(selector_matches(s, i) for s in globs)]
+    # The text before a selector's first glob character: cheap to test, and few cells pass it.
+    heads = tuple(GLOB.split(s, maxsplit=1)[0] for s in globs)
+    return [
+        i
+        for i in ids
+        if i in exact
+        or (i.startswith(heads) and any(selector_matches(s, i) for s in globs))
+    ]
 
 
 def stale(register: dict, ids: list[str]) -> list[str]:
@@ -631,11 +771,14 @@ def judge(
     between: str,
     all_ids: list[str],
     findings: dict[str, list[dict]],
+    records: dict[str, dict] | None = None,
 ) -> dict:
     """The verdict of one comparison over the cells that ran (``findings[ident]``, empty when equal).
 
-    Failures: stale rows (on ``all_ids``), unregistered differences, unused rows. A masked
-    difference passes only under a MASKED row that names each masked field.
+    Failures: stale rows (on ``all_ids``), unregistered differences, unused rows, rows without an
+    entry in ``SHOWS`` and, by the cells' ``records``, each cell that ends in a ``crash`` and each
+    cell of a row's ``misfits`` outside quarantine. A masked difference
+    passes only under a MASKED row that names each masked field.
     """
 
     failures = stale(register, all_ids)
@@ -656,6 +799,12 @@ def judge(
         "masked": 0,
         "quarantined": len(quarantined),
     }
+    records = records or {}
+    odd: dict[str, list[str]] = {}
+    for ident in ran:
+        for name in records.get(ident, {}).get("misfits", ()):
+            if ident not in quarantined:
+                odd.setdefault(name, []).append(ident)
     by_family: dict[str, dict[str, int]] = {}
     unregistered = []
     for ident in ran:
@@ -688,6 +837,11 @@ def judge(
             fam["unregistered"] += 1
             unregistered.append(f"{ident}: {'; '.join(f['summary'] for f in found)}")
     failures += [f"unregistered {line}" for line in unregistered]
+    failures += [
+        f"crash {ident}: {crash}"
+        for ident in ran
+        if ident not in quarantined and (crash := records.get(ident, {}).get("crash"))
+    ]
     for row in rows:
         for ident in sorted(covers[row["id"]] - quarantined, key=utf8):
             found = findings[ident]
@@ -698,6 +852,18 @@ def judge(
                     f"{row['id']}: unused, {ident} does not differ as the row says"
                 )
                 break
+        if row["cells"] and row["id"] not in SHOWS:
+            failures.append(f"{row['id']}: no entry in SHOWS says what its cells show")
+        failures += [
+            f"{row['id']}: {ident} "
+            + (
+                "does not show what the row names"
+                if ident in covers[row["id"]]
+                else "shows what the row names, and the row does not hold it"
+            )
+            + f": {records[ident]['shows']}"
+            for ident in odd.get(row["id"], ())
+        ]
     return {
         "between": between,
         "counts": counts,

@@ -83,6 +83,10 @@ fn emitted_with(function: &str, query: Option<&str>) -> Arc<SQLiteEmission> {
 
 fn column(field: i64, input: i64) -> SQLiteExpression {
     SQLiteExpression::SQLiteColumn(Arc::new(SQLiteColumn {
+        units: None,
+        average: None,
+        epoch: false,
+        time: false,
         field,
         subject: 0,
         input,
@@ -118,6 +122,7 @@ fn aggregate(
         remaining_arguments: vec![],
         order_by: vec![],
         collate,
+        or_zero: false,
         subject: 0,
     }))
 }
@@ -139,6 +144,7 @@ fn comparison(
 
 fn result(value: SQLiteExpression, label: &str) -> Arc<SQLiteResult> {
     Arc::new(SQLiteResult {
+        decimal: None,
         collate: false,
         value,
         label: label.into(),
@@ -171,7 +177,9 @@ fn artifact_with(
         subjects: artifact.subjects.clone(),
         sql: artifact.sql.clone(),
         tokens: artifact.tokens.clone(),
+        early: artifact.early,
         document: artifact.document.clone(),
+        proven: Default::default(),
     };
     change(&mut copy);
     copy
@@ -236,23 +244,33 @@ fn test_the_sql_ast_writes_no_comment_and_the_minimum_once() {
         .map(|(value, label)| result(value, label))
         .collect();
     let select = SQLiteSelect {
+        float_keys: Default::default(),
+        known: Default::default(),
+        unique: Default::default(),
+        float_picks: Default::default(),
         qualify: None,
         values: Default::default(),
+        set: None,
         distinct: None,
         table: "t".into(),
         columns: vec!["x".into()],
         results: results.clone(),
         r#where: None,
         group_by: vec![],
+        grouping_sets: Vec::new(),
         having: None,
+        planned_having: None,
+        alone: false,
         order_by: vec![],
         limit: None,
         subject: 0,
         source: 0,
         joins: vec![],
         nested: vec![],
+        relations: vec![],
+        reads: Default::default(),
     };
-    let (rendered, _tokens) = render(&select);
+    let (rendered, _tokens) = render(&select, true);
     assert_eq!(
         rendered,
         b"SELECT -9223372036854775808 AS `a`, -(-5) AS `b`, `s0`.`x` - (-5) AS `c`, \
@@ -260,14 +278,19 @@ fn test_the_sql_ast_writes_no_comment_and_the_minimum_once() {
     );
     let none = BTreeSet::new();
     let abcd: Vec<String> = ["a", "b", "c", "d"].map(String::from).into();
-    assert!(ast_rules_hold(&select, &abcd, &none, &BTreeSet::new()));
+    assert!(ast_rules_hold(
+        &select,
+        &abcd,
+        std::slice::from_ref(&none),
+        &BTreeSet::new()
+    ));
     let a = vec!["a".to_owned()];
     let minus = negative(column.clone());
-    for function in ["avg", "sum", "min", "max", "count"] {
+    for function in ["avg", "sum", "min", "max", "count", "count_distinct"] {
         let mut total = select.clone();
         total.results = vec![result(aggregate(function, Some(minus.clone()), false), "a")];
         assert!(
-            ast_rules_hold(&total, &a, &none, &BTreeSet::new()),
+            ast_rules_hold(&total, &a, std::slice::from_ref(&none), &BTreeSet::new()),
             "{function}"
         );
     }
@@ -281,27 +304,32 @@ fn test_the_sql_ast_writes_no_comment_and_the_minimum_once() {
     };
     let mut division = select.clone();
     division.results = vec![result(quotient(five), "a")];
-    assert!(ast_rules_hold(&division, &a, &none, &BTreeSet::new()));
+    assert!(ast_rules_hold(
+        &division,
+        &a,
+        std::slice::from_ref(&none),
+        &BTreeSet::new()
+    ));
     assert!(!ast_rules_hold(
         &division,
         &a,
-        &texts(&[(0, 0)]),
+        &[texts(&[(0, 0)])],
         &BTreeSet::new()
     ));
     let refused = [
         minimum,
         quotient(int("0")),
         negative(int("9223372036854775809")),
-        aggregate("count_distinct", Some(minus), false),
     ];
     for value in refused {
         let mut changed = select.clone();
         changed.results = vec![Arc::new(SQLiteResult {
+            decimal: None,
             value: value.clone(),
             ..(*results[0]).clone()
         })];
         assert!(
-            !ast_rules_hold(&changed, &a, &none, &BTreeSet::new()),
+            !ast_rules_hold(&changed, &a, std::slice::from_ref(&none), &BTreeSet::new()),
             "{value:?}"
         );
     }
@@ -332,6 +360,7 @@ fn test_the_ast_rules_keep_each_window_to_its_tier() {
             .map(|r| {
                 if r.label == label {
                     Arc::new(SQLiteResult {
+                        decimal: None,
                         value: value.clone(),
                         ..(**r).clone()
                     })
@@ -341,7 +370,7 @@ fn test_the_ast_rules_keep_each_window_to_its_tier() {
             })
             .collect();
         change(&mut changed);
-        ast_rules_hold(&changed, &labels, &texts(&[(0, 2)]), &BTreeSet::new())
+        ast_rules_hold(&changed, &labels, &[texts(&[(0, 2)])], &BTreeSet::new())
     };
     let win = |w: SQLiteWindow| SQLiteExpression::SQLiteWindow(Arc::new(w));
     let same = &|_: &mut SQLiteSelect| {};
@@ -363,6 +392,8 @@ fn test_the_ast_rules_keep_each_window_to_its_tier() {
         unit: "groups".into(),
         ..(*sliding).clone()
     }));
+    assert!(holds("s", win(changed.clone()), same));
+    changed.function = "float_sum".into();
     assert!(!holds("s", win(changed), same));
     // `count()` with no key keeps the default frame (D78.16).
     let mut whole = window("c");
@@ -409,6 +440,8 @@ fn test_the_ast_rules_keep_each_window_to_its_tier() {
         value: column(0, 0),
         collate: false,
         descending: None,
+        nulls_first: false,
+        nullable: false,
         subject: 0,
     });
     assert!(!holds("r", win(rank.clone()), &|s| s.group_by = vec![key.clone()]));
@@ -419,6 +452,7 @@ fn test_the_ast_rules_keep_each_window_to_its_tier() {
         table: ast.table.clone(),
         columns: ast.columns.clone(),
         on: Some(on),
+        latest: vec![],
         subject: 0,
         source: 0,
     });
@@ -468,7 +502,7 @@ fn test_the_verifier_refuses_a_changed_artifact() {
             )]
         );
     }
-    // The AST's own rules keep a HAVING to GROUP BY keys and aggregates, with COLLATE BINARY at a
+    // The AST's own rules keep a HAVING to values over GROUP BY keys and aggregates, with COLLATE BINARY at a
     // Text comparison and a count_distinct of a Text.
     let labels = labels(ast);
     let holds = |having: SQLiteExpression, keep_groups: bool| {
@@ -477,7 +511,7 @@ fn test_the_verifier_refuses_a_changed_artifact() {
         if !keep_groups {
             changed.group_by = vec![];
         }
-        ast_rules_hold(&changed, &labels, &texts(&[(0, 2)]), &BTreeSet::new())
+        ast_rules_hold(&changed, &labels, &[texts(&[(0, 2)])], &BTreeSet::new())
     };
     let (key, one) = (ast.group_by[0].value.clone(), int("1"));
     assert!(matches!(key, SQLiteExpression::SQLiteColumn(_)));
@@ -491,14 +525,14 @@ fn test_the_verifier_refuses_a_changed_artifact() {
         comparison("=", key.clone(), text_literal, false),
         true
     ));
-    assert!(!holds(
+    assert!(holds(
         SQLiteExpression::SQLiteNot(Arc::new(SQLiteNot {
             operand: text,
             subject: 0,
         })),
         true
     ));
-    assert!(!holds(
+    assert!(holds(
         SQLiteExpression::SQLiteIsNull(Arc::new(SQLiteIsNull {
             operand: key.clone(),
             negated: false,
@@ -536,7 +570,12 @@ fn test_the_verifier_refuses_a_changed_join() {
         change(&mut changed_join);
         let mut changed = (**ast).clone();
         changed.joins = vec![Arc::new(changed_join)];
-        ast_rules_hold(&changed, &labels, &fields, &BTreeSet::new())
+        ast_rules_hold(
+            &changed,
+            &labels,
+            std::slice::from_ref(&fields),
+            &BTreeSet::new(),
+        )
     };
     assert!(holds(&|_| {}));
     assert!(!holds(&|j| j.kind = "CROSS".into()));
@@ -555,23 +594,32 @@ fn test_the_verifier_refuses_a_changed_join() {
     assert!(!holds(&|j| j.on = Some(
         SQLiteExpression::SQLiteComparison(Arc::new(invalid.clone()))
     )));
-    let reflexive = SQLiteComparison {
-        right: equality.left.clone(),
-        ..(**equality).clone()
-    };
-    assert!(!holds(&|j| j.on = Some(
-        SQLiteExpression::SQLiteComparison(Arc::new(reflexive.clone()))
-    )));
+    // A test reads both sides of one input, but no input that is not joined yet.
+    for (right, lawful) in [(equality.left.clone(), true), (column(0, 2), false)] {
+        let changed = SQLiteComparison {
+            right,
+            ..(**equality).clone()
+        };
+        assert_eq!(
+            holds(
+                &|j| j.on = Some(SQLiteExpression::SQLiteComparison(Arc::new(
+                    changed.clone()
+                )))
+            ),
+            lawful
+        );
+    }
     for column in [column(0, 2), column(4, 1)] {
         let mut changed = (**ast).clone();
         changed.results[0] = Arc::new(SQLiteResult {
+            decimal: None,
             value: column,
             ..(*ast.results[0]).clone()
         });
         assert!(!ast_rules_hold(
             &changed,
             &labels,
-            &fields,
+            std::slice::from_ref(&fields),
             &BTreeSet::new()
         ));
     }
@@ -600,7 +648,7 @@ fn distinct_and_membership_are_bound_to_the_verified_plan() {
     for ast in changes {
         let changed = artifact_with(artifact, |a| {
             a.ast = Arc::new(ast);
-            (a.sql, a.tokens) = render(&a.ast);
+            (a.sql, a.tokens) = render(&a.ast, a.early);
         });
         assert!(!verify_artifact(&changed));
     }
@@ -647,40 +695,150 @@ fn test_the_verifier_keeps_the_checks_of_a_float_value() {
     ] {
         let mut ast = (*artifact.ast).clone();
         Arc::make_mut(&mut ast.results[at]).value = value.clone();
-        let found = ast_rules_hold(&ast, &labels, &BTreeSet::new(), &BTreeSet::new());
+        let found = ast_rules_hold(&ast, &labels, &[BTreeSet::new()], &BTreeSet::new());
         assert_eq!(found, holds, "{value:?}");
         if holds {
             let changed = artifact_with(artifact, |a| {
                 a.ast = Arc::new(ast);
-                (a.sql, a.tokens) = render(&a.ast);
+                (a.sql, a.tokens) = render(&a.ast, a.early);
             });
             assert!(!verify_artifact(&changed), "{value:?}");
         }
     }
 }
 
-/// An EXISTS reads its own nested input, which nothing outside its predicate reads, and stands
-/// only in a result of an ungrouped statement or in the WHERE.
+/// A HAVING reads a `first` of the results alone, whose rows the SELECT inside ranks.
 #[test]
-fn test_the_ast_rules_keep_each_exists_to_its_nested_input() {
+fn the_ast_rules_keep_a_having_to_the_ranks_of_the_results() {
+    let key = |value: SQLiteExpression, descending: Option<bool>| {
+        Arc::new(SQLiteKey {
+            value,
+            collate: false,
+            descending,
+            nulls_first: false,
+            nullable: false,
+            subject: 0,
+        })
+    };
+    let first = |field: i64| {
+        SQLiteExpression::SQLiteAggregate(Arc::new(SQLiteAggregate {
+            function: "first".into(),
+            argument: Some(column(field, 0)),
+            second_argument: None,
+            remaining_arguments: vec![],
+            order_by: vec![key(column(0, 0), Some(false))],
+            collate: false,
+            or_zero: false,
+            subject: 0,
+        }))
+    };
+    let own = first(1);
+    let select = |having: SQLiteExpression| SQLiteSelect {
+        float_keys: Default::default(),
+        known: Default::default(),
+        unique: Default::default(),
+        float_picks: Default::default(),
+        qualify: None,
+        values: Default::default(),
+        set: None,
+        distinct: None,
+        table: "t".into(),
+        columns: vec!["id".into(), "x".into(), "g".into()],
+        results: vec![result(column(2, 0), "g"), result(own.clone(), "f")],
+        r#where: None,
+        group_by: vec![key(column(2, 0), None)],
+        grouping_sets: Vec::new(),
+        having: Some(comparison(">", having, int("1"), false)),
+        planned_having: Some(None),
+        alone: false,
+        order_by: vec![],
+        limit: None,
+        subject: 0,
+        source: 0,
+        joins: vec![],
+        nested: vec![],
+        relations: vec![],
+        reads: Default::default(),
+    };
+    let holds = |having: SQLiteExpression| {
+        let ast = select(having);
+        ast_rules_hold(&ast, &labels(&ast), &[BTreeSet::new()], &BTreeSet::new())
+    };
+    assert!(holds(own.clone()));
+    assert!(holds(aggregate("max", Some(column(1, 0)), false)));
+    // A call of the same text is that one, another has no rank, and a column outside the key is of any row.
+    assert!(holds(first(1)));
+    assert!(!holds(first(0)));
+    assert!(!holds(column(1, 0)));
+    let (sql, _) = render(&select(own.clone()), true);
+    let sql = String::from_utf8(sql).expect("UTF-8");
+    assert_eq!(
+        sql.matches("MAX(CASE WHEN `__pietto_rank_1` = 1 THEN `s0`.`x` END)")
+            .count(),
+        2
+    );
+    assert_eq!(sql.matches("ROW_NUMBER()").count(), 1);
+}
+
+/// A subquery reads its own nested input, which nothing outside it reads, and stands only in a
+/// result of an ungrouped statement or in the WHERE.
+#[test]
+fn test_the_ast_rules_keep_each_subquery_to_its_nested_input() {
     let exists = |input: i64, predicate: SQLiteExpression| {
         SQLiteExpression::SQLiteExists(Arc::new(SQLiteExists {
             input,
-            predicate,
+            predicate: Some(predicate),
+            subject: 0,
+        }))
+    };
+    let field = |input: i64| {
+        Arc::new(SQLiteColumn {
+            units: None,
+            average: None,
+            epoch: false,
+            time: false,
+            field: 0,
+            subject: 0,
+            input,
+        })
+    };
+    let scalar = |input: i64| {
+        SQLiteExpression::SQLiteRelationScalar(Arc::new(SQLiteRelationScalar {
+            column: field(input),
+            subject: 0,
+        }))
+    };
+    let member = |value: SQLiteExpression, input: i64, collate: bool| {
+        SQLiteExpression::SQLiteRelationMembership(Arc::new(SQLiteRelationMembership {
+            value,
+            column: field(input),
+            power: 0,
+            lift: None,
+            negated: true,
+            collate,
+            real: true,
             subject: 0,
         }))
     };
     let correlated = comparison("=", column(0, 1), column(0, 0), false);
     let select = SQLiteSelect {
+        float_keys: Default::default(),
+        known: Default::default(),
+        unique: Default::default(),
+        float_picks: Default::default(),
         qualify: None,
         values: Default::default(),
+        set: None,
         distinct: None,
         table: "t".into(),
         columns: vec!["x".into()],
         results: vec![result(column(0, 0), "a")],
         r#where: Some(exists(1, correlated.clone())),
         group_by: vec![],
+        grouping_sets: Vec::new(),
         having: None,
+        planned_having: None,
+        alone: false,
         order_by: vec![],
         limit: None,
         subject: 0,
@@ -691,12 +849,21 @@ fn test_the_ast_rules_keep_each_exists_to_its_nested_input() {
             columns: vec!["y".into()],
             source: 0,
         })],
+        relations: vec![],
+        reads: Default::default(),
     };
     let none = BTreeSet::new();
-    let holds = |ast: &SQLiteSelect| ast_rules_hold(ast, &labels(ast), &none, &BTreeSet::new());
+    let holds = |ast: &SQLiteSelect| {
+        ast_rules_hold(
+            ast,
+            &labels(ast),
+            std::slice::from_ref(&none),
+            &BTreeSet::new(),
+        )
+    };
     assert!(holds(&select));
     assert_eq!(
-        render(&select).0,
+        render(&select, true).0,
         b"SELECT `s0`.`x` AS `a` FROM `main`.`t` AS `s0` WHERE EXISTS \
           (SELECT 1 FROM `main`.`u` AS `s1` WHERE `s1`.`y` = `s0`.`x`)"
     );
@@ -704,6 +871,22 @@ fn test_the_ast_rules_keep_each_exists_to_its_nested_input() {
     selected.results = vec![result(exists(1, correlated.clone()), "a")];
     selected.r#where = None;
     assert!(holds(&selected));
+    let mut reads = select.clone();
+    reads.results = vec![result(scalar(1), "a")];
+    reads.r#where = Some(member(scalar(2), 3, false));
+    reads.nested = vec![select.nested[0].clone(); 3];
+    assert!(holds(&reads));
+    assert_eq!(
+        render(&reads, true).0,
+        b"SELECT (SELECT `s1`.`y` FROM `main`.`u` AS `s1`) AS `a` FROM `main`.`t` AS `s0` WHERE \
+          (SELECT `s2`.`y` FROM `main`.`u` AS `s2`) NOT IN \
+          (SELECT +`s3`.`y` FROM `main`.`u` AS `s3`)"
+    );
+    let filtered = |node: SQLiteExpression| {
+        let mut changed = select.clone();
+        changed.r#where = Some(node);
+        changed
+    };
     let mut leaked = select.clone();
     leaked.results = vec![result(column(0, 1), "a")];
     let mut unused = select.clone();
@@ -717,6 +900,8 @@ fn test_the_ast_rules_keep_each_exists_to_its_nested_input() {
         value: column(0, 0),
         collate: false,
         descending: None,
+        nulls_first: false,
+        nullable: false,
         subject: 0,
     })];
     grouped.r#where = None;
@@ -732,6 +917,11 @@ fn test_the_ast_rules_keep_each_exists_to_its_nested_input() {
         ("outer", outer),
         ("having", grouped),
         ("grouped result", aggregated),
+        ("own value", filtered(member(column(0, 1), 1, false))),
+        ("shared", filtered(member(scalar(1), 1, false))),
+        ("outer member", filtered(member(column(0, 0), 0, false))),
+        ("outer scalar", filtered(member(scalar(0), 1, false))),
+        ("collated", filtered(member(column(0, 0), 1, true))),
     ] {
         assert!(!holds(&ast), "{name}");
     }
@@ -750,4 +940,95 @@ fn test_any_beside_a_staged_path_reads_its_own_source() {
         b"SELECT `s0`.`id` AS `id` FROM `main`.`orders` AS `s0` WHERE EXISTS \
           (SELECT 1 FROM `main`.`customers` AS `s1` WHERE `s1`.`id` = `s0`.`id`)"
     );
+}
+
+/// An asof JOIN compares fields of earlier inputs with fields of its own, compares text by its
+/// bytes, is INNER or LEFT, and stands once.
+#[test]
+fn test_the_ast_rules_keep_an_asof_join_to_its_tests() {
+    let read = |input: i64, field: i64| {
+        Arc::new(SQLiteColumn {
+            units: None,
+            average: None,
+            epoch: false,
+            time: false,
+            field,
+            subject: 0,
+            input,
+        })
+    };
+    let key = SQLiteMatch {
+        earlier: read(0, 0),
+        joined: read(1, 0),
+        collate: false,
+    };
+    let time = SQLiteMatch {
+        earlier: read(0, 1),
+        joined: read(1, 1),
+        collate: true,
+    };
+    let join = SQLiteJoin {
+        kind: "LEFT".into(),
+        table: "u".into(),
+        columns: vec!["k".into(), "t".into()],
+        on: None,
+        latest: vec![key.clone(), time.clone()],
+        subject: 0,
+        source: 0,
+    };
+    let select = SQLiteSelect {
+        qualify: None,
+        values: Default::default(),
+        set: None,
+        distinct: None,
+        table: "t".into(),
+        columns: vec!["k".into(), "t".into()],
+        results: vec![result(column(0, 0), "a")],
+        r#where: None,
+        group_by: vec![],
+        grouping_sets: Vec::new(),
+        having: None,
+        planned_having: None,
+        alone: false,
+        order_by: vec![],
+        limit: None,
+        subject: 0,
+        source: 0,
+        joins: vec![],
+        nested: vec![],
+        relations: vec![],
+        reads: Default::default(),
+        float_keys: Default::default(),
+        known: Default::default(),
+        unique: Default::default(),
+        float_picks: Default::default(),
+    };
+    let fields = [texts(&[(0, 1), (1, 1), (2, 1)])];
+    let holds = |joins: Vec<SQLiteJoin>| {
+        let mut changed = select.clone();
+        changed.joins = joins.into_iter().map(Arc::new).collect();
+        ast_rules_hold(&changed, &labels(&changed), &fields, &BTreeSet::new())
+    };
+    let changed = |change: &dyn Fn(&mut SQLiteJoin)| {
+        let mut join = join.clone();
+        change(&mut join);
+        holds(vec![join])
+    };
+    assert!(changed(&|_| {}));
+    assert!(changed(&|j| j.kind = "INNER".into()));
+    assert!(!changed(&|j| j.kind = "RIGHT".into()));
+    assert!(!changed(&|j| j.latest = vec![]));
+    assert!(!changed(
+        &|j| j.on = Some(comparison("=", column(0, 1), column(0, 0), false))
+    ));
+    assert!(!changed(&|j| j.latest[0].collate = true));
+    assert!(!changed(&|j| j.latest[1].collate = false));
+    assert!(!changed(&|j| j.latest[0].earlier = read(1, 0)));
+    assert!(!changed(&|j| j.latest[0].joined = read(0, 0)));
+    assert!(!changed(&|j| j.latest[0].joined = read(1, 2)));
+    let mut again = join.clone();
+    for test in &mut again.latest {
+        test.joined = read(2, test.joined.field);
+    }
+    assert!(!holds(vec![join.clone(), again]));
 }

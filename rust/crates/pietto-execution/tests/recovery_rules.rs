@@ -4,14 +4,16 @@
 //! connection. A rule that the emitter gets and the pages do not know fails here.
 use std::sync::Arc;
 
+use pietto_exec::_project::project_execution::compiled_output;
 use pietto_exec::_project::project_execution_template::bind_values;
 use pietto_exec::_project::project_public_r2_proposal::{R2SourceInput, prepare_live_refinement};
 use pietto_exec::_project::project_refinement_rendering::render;
 use pietto_exec::_project::project_refinement_verification::{page_syntax, verify_native};
 use pietto_exec::py::ArtifactFields;
 use pietto_execution::execution::_errors::request_failure;
-use pietto_execution::execution::_query::{Template, compile_query};
+use pietto_execution::execution::_query::{CompiledQuery, Template, compile_query};
 use pietto_execution::py::Value;
+use pietto_jobs::_project::project_job_delivery::layout;
 use pietto_plan::_project::project_sql_plan::Raised;
 use pietto_project_base::_project::project_compiled_schema::{VERSIONS, Value as CompiledValue};
 use pyvalue::PyStr;
@@ -34,14 +36,16 @@ fn text<'a>(value: &'a Json, name: &str) -> Option<&'a str> {
     })
 }
 
-/// The emitted SQL and the SQL of the first page, or the word that refuses recovery.
-fn recovered(root: &std::path::Path, dialect: &str) -> (String, Result<String, String>) {
-    let supported: Vec<CompiledValue> = (VERSIONS.iter())
+fn supported() -> Vec<CompiledValue> {
+    (VERSIONS.iter())
         .map(|version| CompiledValue::Int(*version))
         .chain([CompiledValue::Str("0".repeat(64))])
-        .collect();
+        .collect()
+}
+
+fn compiled(root: &std::path::Path, dialect: &str) -> Arc<CompiledQuery> {
     let word = |text: &str| Value::Str(PyStr::from(text));
-    let query = compile_query(
+    compile_query(
         &word(root.to_str().expect("UTF-8")),
         &word("main.pietto"),
         &word("query"),
@@ -49,9 +53,38 @@ fn recovered(root: &std::path::Path, dialect: &str) -> (String, Result<String, S
         &word(dialect),
         &word("contract.json"),
         &word("preserve"),
-        &supported,
+        &supported(),
     )
-    .unwrap_or_else(|_| panic!("{dialect} emits the program"));
+    .unwrap_or_else(|_| panic!("{dialect} emits the program"))
+}
+
+/// The project of `program` over the table's module and contract.
+fn write(table: &Json, directory: &std::path::Path, dialect: &str, program: &str) {
+    std::fs::create_dir_all(directory).expect("a directory");
+    let contract = member(member(table, "contracts").expect("contracts"), dialect);
+    let contract = dumps(contract.expect(dialect), &DumpsOptions::default());
+    let module = text(table, "module").expect("module");
+    for (name, content) in [
+        (
+            "pietto.toml",
+            "schema_version = 2\n[sources]\ninclude = [\"*.pietto\"]\n",
+        ),
+        (
+            "contract.json",
+            contract.expect("JSON").as_str().expect("UTF-8"),
+        ),
+        (
+            "main.pietto",
+            &(module.replace("{target}", dialect) + program),
+        ),
+    ] {
+        std::fs::write(directory.join(name), content).expect("a file");
+    }
+}
+
+/// The emitted SQL and the SQL of the first page, or the word that refuses recovery.
+fn recovered(root: &std::path::Path, dialect: &str) -> (String, Result<String, String>) {
+    let query = compiled(root, dialect);
     let Template::Live(template) = &query._template else {
         panic!("a compiled query has a live template")
     };
@@ -94,7 +127,6 @@ fn recovered(root: &std::path::Path, dialect: &str) -> (String, Result<String, S
 fn recovery_answers_each_rule_that_keeps_rows_right() {
     let table = pyvalue::json_read::loads(&PyStr::from(TABLE), &mut Default::default());
     let table = table.expect("JSON");
-    let module = text(&table, "module").expect("module");
     let Some(Json::Array(rules)) = member(&table, "rules") else {
         panic!("rules")
     };
@@ -106,26 +138,8 @@ fn recovery_answers_each_rule_that_keeps_rows_right() {
                 continue;
             };
             let directory = root.join(format!("{number}-{dialect}"));
-            std::fs::create_dir_all(&directory).expect("a directory");
-            let contract = member(member(&table, "contracts").expect("contracts"), dialect);
-            let contract = dumps(contract.expect(dialect), &DumpsOptions::default());
             let program = text(rule, "program").expect("program");
-            for (name, content) in [
-                (
-                    "pietto.toml",
-                    "schema_version = 2\n[sources]\ninclude = [\"*.pietto\"]\n",
-                ),
-                (
-                    "contract.json",
-                    contract.expect("JSON").as_str().expect("UTF-8"),
-                ),
-                (
-                    "main.pietto",
-                    &(module.replace("{target}", dialect) + program),
-                ),
-            ] {
-                std::fs::write(directory.join(name), content).expect("a file");
-            }
+            write(&table, &directory, dialect, program);
             let (emitted, page) = recovered(&directory, dialect);
             let holds = emitted.contains(text(want, "emitted").expect("emitted"))
                 && match (text(want, "page"), &page) {
@@ -143,4 +157,30 @@ fn recovery_answers_each_rule_that_keeps_rows_right() {
     }
     std::fs::remove_dir_all(&root).expect("removed");
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
+/// What a saved run and a sink record of a result that holds a `Duration` and an `Instant`: the
+/// digest of its contract, which `layout` holds, and the names and types of its columns.
+#[test]
+fn a_saved_result_names_durations_and_instants() {
+    let table = pyvalue::json_read::loads(&PyStr::from(TABLE), &mut Default::default());
+    let table = table.expect("JSON");
+    let root = std::env::temp_dir().join(format!("pietto-saved-times-{}", std::process::id()));
+    for dialect in ["mysql", "postgres"] {
+        let directory = root.join(dialect);
+        let program = "query q:\n    from t\n    select id, i, v = hours(a)\n";
+        write(&table, &directory, dialect, program);
+        let query = compiled(&directory, dialect);
+        let template = query.bundled().unwrap_or_else(|_| panic!("a bundle"));
+        let binding = bind_values(template, &[], None).expect("a query without parameters binds");
+        let (output, ..) = compiled_output(&binding, &supported()).expect("an output");
+        let layout = layout(&output, None).expect("a layout");
+        for field in [
+            r#"[1,"i","builtin","Instant","nullable",null]"#,
+            r#"[2,"v","builtin","Duration","nullable",null]"#,
+        ] {
+            assert!(layout.contains(field), "{dialect}: {layout}");
+        }
+    }
+    std::fs::remove_dir_all(&root).expect("removed");
 }

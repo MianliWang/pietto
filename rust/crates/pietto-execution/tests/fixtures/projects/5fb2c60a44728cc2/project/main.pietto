@@ -1,7 +1,7 @@
 shape Item:
     id: Int
     label: Text
-
+    id_key = unique(id)
 source items: Item = postgres.table("fixture.items")
 
 table active_items:

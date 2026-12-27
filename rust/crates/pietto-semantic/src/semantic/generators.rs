@@ -11,25 +11,31 @@
     clippy::enum_variant_names
 )] // Python names kept (RS-6)
 
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use pietto_ast::ast_nodes::{
-    AnyExpr, Ast, BlockRelationDef, CallExpr, Definition, DottedNameExpr, Expr, FromClause,
-    GeneratorExpr, Id, LetBinding, LetRelationDef, LiteralValue, ModuleStatement, NameExpr,
-    NameOrDotted, NodeId, NodeKind, QueryLetDeclaration, Script, SelectItem, Span,
+    AnyExpr, Ast, BlockRelationDef, CallExpr, ConditionalExpr, Definition, DottedNameExpr, Expr,
+    FromClause, GeneratorExpr, Id, LetBinding, LetClause, LetRelationDef, LiteralExpr,
+    LiteralValue, ModuleStatement, NameExpr, NameOrDotted, Node, NodeId, NodeKind, QueryDef,
+    QueryLetDeclaration, Script, SelectItem, Span,
 };
 use pietto_diag::errors::{Diagnostic, Severity};
 use pyvalue::PyInt;
 
 use crate::_builtin_shadows::ShadowScope;
+use crate::_generated_names::{casefold, generated_name};
 use crate::py::TableDefOrQueryDefOrSelectBody as Body;
 use crate::semantic::aggregates::{
-    GROUP_TEST_AGGREGATE_NAMES, SEMANTIC_AGGREGATE_NAMES, aggregate_alias_required_diagnostic,
-    callee_name, deferred_composition_diagnostic, invalid_context_message,
-    nested_aggregate_diagnostic, semantic_aggregate_call_name,
+    _nested_semantic_aggregate, CONDITIONAL_AGGREGATE_NAMES, GROUP_TEST_AGGREGATE_NAMES,
+    SEMANTIC_AGGREGATE_NAMES, STRING_AGGREGATE_NAME, aggregate_alias_required_diagnostic,
+    aggregate_composition_leaves, aggregates_rows, callee_name, deferred_composition_diagnostic,
+    invalid_context_diagnostic, invalid_context_message, nested_aggregate_diagnostic,
+    nested_semantic_aggregate, semantic_aggregate_call_name,
 };
-use crate::semantic::inline_functions::{_rebuild, _tree_nodes, _walk};
+use crate::semantic::inline_functions::{_last_occurrence, _rebuild, _tree_nodes, _walk};
+use crate::semantic::model_members::is_hidden_query;
 
 /// py: `semantic/generators.py:50`
 pub const GROUP_SOURCE: &str = "group";
@@ -114,6 +120,10 @@ fn select_items(ast: &Ast, body: &Body) -> Vec<Id<SelectItem>> {
 
 fn has_join_clauses(ast: &Ast, body: &Body) -> bool {
     with_body!(ast, body, |b| !b.join_clauses.is_empty())
+}
+
+fn reads_joins(ast: &Ast, body: &Body) -> bool {
+    has_join_clauses(ast, body) || has_join_filters(ast, body)
 }
 
 fn has_join_filters(ast: &Ast, body: &Body) -> bool {
@@ -266,6 +276,7 @@ pub fn group_any_calls(ast: &mut Ast, script: Id<Script>) -> Id<Script> {
                 callee: NameOrDotted::NameExpr(callee),
                 arguments: vec![Expr::GeneratorExpr(generator)],
                 aggregate_order_by: Vec::new(),
+                by: None,
             },
         )
         .raw()
@@ -379,13 +390,41 @@ pub fn generator_diagnostics(
 /// py: `semantic/generators.py:248` — `script` with each member field read
 /// `o.f` of an admitted group generator read as the input row's field `f`,
 /// at the same span. A list generator over a row's field `c.xs` keeps its
-/// element reads `o.f`.
+/// element reads `o.f`. A `sum` over JOIN rows, `sum(o.f for o in group if test)`, is read as
+/// `sum(f if test else None)`, and of 1 as `count(1 if test else None)`.
 pub fn normalize_group_generators(ast: &mut Ast, script: Id<Script>) -> Id<Script> {
-    fn member(binder: String) -> impl FnMut(&mut Ast, NodeId, NodeId) -> NodeId {
+    let mut joined: HashSet<NodeId> = HashSet::new();
+    for owner in _tree_nodes(ast, script.raw()) {
+        // A measure of a model may add up fields of any number type.
+        let measure =
+            (ast.cast::<QueryDef>(owner)).is_some_and(|id| is_hidden_query(&ast.get(id).name));
+        let Some(body) = body_of(ast, owner).filter(|body| measure || reads_joins(ast, body))
+        else {
+            continue;
+        };
+        let items = raws(select_items(ast, &body)).into_iter();
+        joined.extend(
+            items
+                .flat_map(|item| _tree_nodes(ast, item))
+                .filter(|node| {
+                    let group = |id: Id<GeneratorExpr>| ast.get(id).source == [GROUP_SOURCE];
+                    generator_of(ast, *node).is_some_and(group)
+                }),
+        );
+    }
+    let occurrences = Cell::new(1 + _last_occurrence(ast, script.raw()));
+    #[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+    fn member(
+        binder: String,
+        sources: &HashSet<Id<DottedNameExpr>>,
+    ) -> impl FnMut(&mut Ast, NodeId, NodeId) -> NodeId + '_ {
         move |ast: &mut Ast, _before: NodeId, after: NodeId| -> NodeId {
             let Some(read) = ast.cast::<DottedNameExpr>(after) else {
                 return after;
             };
+            if sources.contains(&read) {
+                return after;
+            }
             let read = ast.get(read);
             if read.parts.len() != 2 || read.parts[0] != binder {
                 return after;
@@ -398,15 +437,24 @@ pub fn normalize_group_generators(ast: &mut Ast, script: Id<Script>) -> Id<Scrip
         }
     }
 
-    let mut visit = |ast: &mut Ast, _before: NodeId, after: NodeId| -> NodeId {
+    // The bottom-up walk sees a nested generator first. Its source must stay a dotted
+    // name even when an outer group binds its first name, until the model reports it.
+    let mut sources = HashSet::new();
+    let mut visit = |ast: &mut Ast, before: NodeId, after: NodeId| -> NodeId {
+        if joined.contains(&before)
+            && let Some(call) = ast.cast::<CallExpr>(after)
+        {
+            return sum_in_argument(ast, call, &occurrences).raw();
+        }
         let Some(generator) = ast.cast::<GeneratorExpr>(after) else {
             return after;
         };
         let generator = ast.get(generator).clone();
-        if generator.source_read.is_some() {
+        if let Some(source) = generator.source_read {
+            sources.insert(source);
             return after;
         }
-        let mut reads = member(generator.binding_name.clone());
+        let mut reads = member(generator.binding_name.clone(), &sources);
         let body = _rebuild(ast, generator.body.raw(), &mut reads, None);
         let condition = generator
             .condition
@@ -423,6 +471,218 @@ pub fn normalize_group_generators(ast: &mut Ast, script: Id<Script>) -> Id<Scrip
             source_read: generator.source_read,
         };
         push(ast, rebuilt).raw()
+    };
+    let result = _rebuild(ast, script.raw(), &mut visit, None);
+    ast.cast(result).expect("a Script")
+}
+
+/// `call`, a `sum` or `any` of a generator over the group, with the test of the `sum` in its argument:
+/// what leaves a row out has no value, and no value adds up to 0.
+pub(crate) fn sum_in_argument(ast: &mut Ast, call: Id<CallExpr>, occurrences: &Cell<u32>) -> Expr {
+    let Some(generator) = generator_of(ast, call.raw()).filter(|_| callee_name(ast, call) == "sum")
+    else {
+        return Expr::CallExpr(call);
+    };
+    let at = ast.get(call).span.clone();
+    let place = || {
+        let occurrence = occurrences.get();
+        occurrences.set(occurrence + 1);
+        Span {
+            occurrence,
+            ..at.clone()
+        }
+    };
+    let generator = ast.get(generator).clone();
+    let argument = match generator.condition {
+        None => generator.body,
+        Some(condition) => {
+            let when_false = Expr::LiteralExpr(push(
+                ast,
+                LiteralExpr {
+                    span: place(),
+                    value: LiteralValue::None,
+                },
+            ));
+            let conditional = ConditionalExpr {
+                span: place(),
+                when_true: generator.body,
+                condition,
+                when_false,
+            };
+            Expr::ConditionalExpr(push(ast, conditional))
+        }
+    };
+    let mut node = ast.get(call).clone();
+    node.arguments = vec![argument];
+    if is_literal_one(ast, generator.body) {
+        let callee = NameExpr {
+            span: crate::py::span(ast, node.callee.raw()).clone(),
+            name: "count".to_owned(),
+        };
+        node.callee = NameOrDotted::NameExpr(push(ast, callee));
+    }
+    Expr::CallExpr(push(ast, node))
+}
+
+/// Each conditional argument of a `sum`, `avg`, `count`, `min`, `max` or `count_distinct` in
+/// `roots` that holds an `any(...)`; with `texts` also each argument and order key of a
+/// `string_agg` that does.
+pub(crate) fn arguments_with_any(ast: &Ast, roots: Vec<NodeId>, texts: bool) -> Vec<Expr> {
+    let mut found = Vec::new();
+    let mut pending = roots;
+    pending.reverse();
+    while let Some(node) = pending.pop() {
+        if matches!(ast.kind(node), NodeKind::AnyExpr | NodeKind::WindowExpr) {
+            continue;
+        }
+        let mut text = false;
+        let call = ast.cast::<CallExpr>(node).filter(|call| {
+            let name = callee_name(ast, *call);
+            text = texts && name == STRING_AGGREGATE_NAME;
+            aggregates_rows(ast, Expr::CallExpr(*call))
+                && (text || CONDITIONAL_AGGREGATE_NAMES.contains(&name.as_str()))
+                && generator_of(ast, node).is_none()
+        });
+        let Some(call) = call else {
+            pending.extend(_children(ast, node).into_iter().rev());
+            continue;
+        };
+        let reads = |argument: &Expr| {
+            let mut nodes = _tree_nodes(ast, argument.raw()).into_iter();
+            (text || matches!(argument, Expr::ConditionalExpr(_)))
+                && nodes.any(|node| ast.kind(node) == NodeKind::AnyExpr)
+        };
+        let call = ast.get(call);
+        let keys = call.aggregate_order_by.iter().filter(|_| text);
+        let keys = keys.map(|item| ast.get(*item).expression);
+        let parts = call.arguments.iter().copied().chain(keys);
+        let (own, rest): (Vec<Expr>, Vec<Expr>) = parts.partition(reads);
+        found.extend(own);
+        // An aggregate in there is refused by its name, with its argument in a `let` as well.
+        pending.extend(rest.into_iter().rev().map(Expr::raw));
+    }
+    found
+}
+
+pub(crate) const ARGUMENT_LET: &str = "__pietto_argument_";
+
+/// Whether [`argument_lets`] made this binding: it stands where its value was written, and one of
+/// the source at its name.
+#[must_use]
+pub fn is_argument_let(ast: &Ast, binding: Id<LetBinding>) -> bool {
+    let binding = ast.get(binding);
+    binding.name.starts_with(ARGUMENT_LET)
+        && binding.span == *crate::py::span(ast, binding.expression.raw())
+}
+
+/// The argument that a project reads by `node`, the name of a `let` of [`argument_lets`].
+pub(crate) fn argument_behind(ast: &Ast, node: NodeId) -> Option<NodeId> {
+    let name = &ast.get(ast.cast::<NameExpr>(node)?).name;
+    ast.written(node).filter(|_| name.starts_with(ARGUMENT_LET))
+}
+
+/// The error of an aggregate in the value of `binding`: in an argument that a project put there, the
+/// author wrote it within another.
+#[must_use]
+pub fn aggregate_in_let(ast: &Ast, binding: Id<LetBinding>) -> Arc<Diagnostic> {
+    let value = ast.get(binding).expression;
+    let nested = is_argument_let(ast, binding)
+        .then(|| _nested_semantic_aggregate(ast, value, true))
+        .flatten();
+    nested.map_or_else(
+        || invalid_context_diagnostic(ast, value, "let binding"),
+        |call| nested_aggregate_diagnostic(ast, call),
+    )
+}
+
+/// `script` with each of [`arguments_with_any`] in a `let` of its query, as if written there: a
+/// project computes it for each row before it groups the rows.
+pub fn argument_lets(ast: &mut Ast, script: Id<Script>) -> Id<Script> {
+    let mut visit = |ast: &mut Ast, _before: NodeId, after: NodeId| -> NodeId {
+        let Some(body) = body_of(ast, after) else {
+            return after;
+        };
+        let (having, order_by) =
+            with_body!(ast, &body, |b| (b.satisfying_clause, b.order_by_clause));
+        let mut arguments = arguments_with_any(ast, raws(select_items(ast, &body)), true);
+        let clauses = raws(having).into_iter().chain(raws(order_by)).collect();
+        arguments.extend(arguments_with_any(ast, clauses, false));
+        // A window call in one is refused where it stands.
+        arguments.retain(|argument| {
+            let mut nodes = _tree_nodes(ast, argument.raw()).into_iter();
+            nodes.all(|node| ast.kind(node) != NodeKind::WindowExpr)
+        });
+        let Some(first) = arguments.first() else {
+            return after;
+        };
+        let mut used: BTreeSet<String> = _tree_nodes(ast, after)
+            .into_iter()
+            .filter_map(|node| match ast.node(node) {
+                Node::NameExpr(name) => Some(casefold(&name.name)),
+                Node::LetBinding(binding) => Some(casefold(&binding.name)),
+                _ => None,
+            })
+            .collect();
+        let written = with_body!(ast, &body, |b| b.let_clause);
+        let mut clause = match written {
+            Some(clause) => ast.get(clause).clone(),
+            None => LetClause {
+                span: crate::py::span(ast, first.raw()).clone(),
+                bindings: Vec::new(),
+            },
+        };
+        let mut names = HashMap::new();
+        for argument in arguments {
+            let candidates = (1..).map(|n| format!("{ARGUMENT_LET}{n}"));
+            let name = generated_name(candidates, &mut used).expect("an endless supply of names");
+            let span = crate::py::span(ast, argument.raw()).clone();
+            let read = NameExpr {
+                span: span.clone(),
+                name: name.clone(),
+            };
+            let read = push(ast, read).raw();
+            // Nobody wrote that name, so no message says it.
+            ast.note_written(read, argument.raw());
+            names.insert(argument.raw(), read);
+            let binding = LetBinding {
+                span,
+                name,
+                expression: argument,
+            };
+            clause.bindings.push(push(ast, binding));
+        }
+        let clause = push(ast, clause);
+        let mut read = |_: &mut Ast, before: NodeId, after: NodeId| {
+            names.get(&before).copied().unwrap_or(after)
+        };
+        let items = select_items(ast, &body)
+            .into_iter()
+            .map(|item| {
+                let item = _rebuild(ast, item.raw(), &mut read, None);
+                ast.cast(item).expect("a SelectItem")
+            })
+            .collect();
+        let having = having.map(|clause| {
+            let clause = _rebuild(ast, clause.raw(), &mut read, None);
+            ast.cast(clause).expect("a SatisfyingClause")
+        });
+        let order_by = order_by.map(|clause| {
+            let clause = _rebuild(ast, clause.raw(), &mut read, None);
+            ast.cast(clause).expect("an OrderByClause")
+        });
+        macro_rules! with_lets {
+            ($id:expr) => {{
+                let mut node = ast.get(*$id).clone();
+                (node.let_clause, node.select_items) = (Some(clause), items);
+                (node.satisfying_clause, node.order_by_clause) = (having, order_by);
+                push(ast, node).raw()
+            }};
+        }
+        match &body {
+            Body::TableDef(id) => with_lets!(id),
+            Body::QueryDef(id) => with_lets!(id),
+            Body::SelectBody(id) => with_lets!(id),
+        }
     };
     let result = _rebuild(ast, script.raw(), &mut visit, None);
     ast.cast(result).expect("a Script")
@@ -655,10 +915,16 @@ pub fn _check(
         if SEMANTIC_AGGREGATE_NAMES.contains(&name) {
             return Some(_error(
                 call_span,
-                &format!("{name} takes no generator; a conditional {name} is not available"),
-                Some(&format!(
-                    "only `sum(... for {binder} in group if ...)`, `any(...)` and `all(...)` take a generator"
-                )),
+                &format!("{name} takes no generator"),
+                Some(&if CONDITIONAL_AGGREGATE_NAMES.contains(&name) {
+                    format!(
+                        "write the test in the argument: `{name}(x if test else None)`, which leaves the other rows out"
+                    )
+                } else {
+                    format!(
+                        "only `sum(... for {binder} in group if ...)`, `any(...)` and `all(...)` take a generator"
+                    )
+                }),
             ));
         }
         if is_unknown_function_call(ast, call) && !known.contains(name) {
@@ -787,18 +1053,22 @@ pub fn _check(
         }
     };
     let item = ast.get(position.item.expect("a SELECT item position"));
-    if position.context == "nested" {
-        return Some(deferred_composition_diagnostic(ast, item.expression));
+    if position.context == "nested"
+        && !aggregate_composition_leaves(ast, item.expression)
+            .is_some_and(|leaves| leaves.contains(&Expr::CallExpr(call)))
+    {
+        return Some(match nested_semantic_aggregate(ast, item.expression) {
+            Some(nested) => nested_aggregate_diagnostic(ast, nested),
+            None => deferred_composition_diagnostic(ast, item.expression),
+        });
     }
     if item.alias.is_none() {
         return Some(aggregate_alias_required_diagnostic(ast, call));
     }
-    if has_join_clauses(ast, &position.body) || has_join_filters(ast, &position.body) {
-        return Some(_error(
-            call_span,
-            &format!("{name}(... for {binder} in group ...) over JOIN rows is not available yet"),
-            Some("join in one query, then group it in another that reads it with `from`"),
-        ));
+    // A sum over JOIN rows is written with its test in the argument ([`normalize_group_generators`]).
+    if name != "sum" && reads_joins(ast, &position.body) {
+        let way = "join in one query, then group it in another that reads it with `from`";
+        return Some(joined_test_diagnostic(ast, call, generator, way));
     }
     // The body of a test of the group is its test.
     let body = if GROUP_TEST_AGGREGATE_NAMES.contains(&name) {
@@ -807,6 +1077,22 @@ pub fn _check(
         _body_diagnostic(ast, call, generator)
     };
     body.or_else(|| _read_diagnostic(ast, generator, &_keys(ast, &position.body), &position.lets))
+}
+
+/// The refusal of `call`, a test of the rows of a group by `generator`, over JOIN rows, with the `way`
+/// out.
+pub fn joined_test_diagnostic(
+    ast: &Ast,
+    call: Id<CallExpr>,
+    generator: Id<GeneratorExpr>,
+    way: &str,
+) -> Arc<Diagnostic> {
+    let (name, binder) = (callee_name(ast, call), &ast.get(generator).binding_name);
+    _error(
+        &ast.get(call).span,
+        &format!("{name}(... for {binder} in group ...) over JOIN rows is not available yet"),
+        Some(way),
+    )
 }
 
 /// py: `semantic/generators.py:561` — whether the body reads its input as

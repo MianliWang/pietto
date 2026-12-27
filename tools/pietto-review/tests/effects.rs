@@ -306,7 +306,7 @@ fn incomplete_or_unbounded_script_never_leaves_a_partial_list() {
         ("UPDATE t SET i = 8; SELECT 'unterminated;", "sql_syntax"),
         ("SELECT 1; /*! DELETE FROM t */", "sql_conditional_comment"),
         ("SELECT 1; {{x}}", "sql_template"),
-        (&"SELECT 1;".repeat(86), "sql_limit"),
+        (&"SELECT 1;".repeat(683), "sql_limit"),
     ] {
         let doc = review(sql, "postgres");
         assert_eq!(doc["status"], "unknown");

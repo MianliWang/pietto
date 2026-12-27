@@ -1,0 +1,25 @@
+from "models/data.pietto" import (source customers, source lines, source rates)
+
+table spend:
+    from lines
+    left join customers on lines.customer_id == customers.id
+    group by customers.region
+    select region = customers.region, spent = sum(lines.amount)
+
+query first_amounts:
+    from lines
+    group by order_id
+    select order_id, amount = first(amount, order by line_no)
+
+query rated:
+    from lines
+    asof left join rates on lines.customer_id == rates.customer_id and lines.placed_on >= rates.since
+    select order_id = lines.order_id, line_no = lines.line_no, rate = rates.rate
+
+query notes:
+    from customers
+    select region
+
+check spend_is_known:
+    from spend
+    ensure spent > 0

@@ -34,7 +34,7 @@ use crate::forge::{self, PRESERVE, Roots};
 /// `_pietto_plan_selected._source`.
 pub fn source(kind: &str, family: &str) -> String {
     format!(
-        "shape Row:\n    id: Int\n    name: Text | None\nsource rows: Row = {family}.table(\"public.users\")\n{kind} result:\n    from rows\n    select:\n        label = name\n        id\n"
+        "shape Row:\n    id: Int\n    name: Text | None\n    id_key = unique(id)\nsource rows: Row = {family}.table(\"public.users\")\n{kind} result:\n    from rows\n    select:\n        label = name\n        id\n"
     )
 }
 

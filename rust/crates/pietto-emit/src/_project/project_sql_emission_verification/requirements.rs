@@ -2,6 +2,33 @@
 
 use super::*;
 
+/// The average of a Decimal fits its type, but for one that is cut to the most digits.
+fn mean_evidence(family: &str, averaged: Option<&Realization>) -> &'static [&'static str] {
+    let digits = averaged.and_then(|averaged| rows::_decimal_parameters(family, averaged));
+    match digits.and_then(fractions::mean_digits) {
+        Some((_, true)) => &[rows::TARGET_CHECKED_DECIMAL],
+        _ => &[],
+    }
+}
+
+/// The evidence of a `median` or a `quantile` of a Decimal: `mean_evidence` of its own digits.
+fn quantile_evidence(
+    ast: &Ast,
+    family: &str,
+    value: Option<&Realization>,
+    column: &grouping::AggregateValueColumn,
+) -> &'static [&'static str] {
+    let fraction = (column
+        .delimiter
+        .as_ref()
+        .filter(|_| column.function == "quantile"))
+    .map(|fraction| rows::realization_of(ast, fraction, family));
+    match value.and_then(|value| quantiles::digits(family, value, fraction.as_deref())) {
+        Some((_, false)) => &[],
+        _ => &[rows::TARGET_CHECKED_DECIMAL],
+    }
+}
+
 /// py: `_project/project_sql_emission_verification.py:10047`: rebuild both denominators from
 /// the actual bodies, nodes and premise domains.
 pub fn verify_row_requirements(
@@ -35,8 +62,8 @@ pub fn verify_row_generated_requirements(
     query: &crate::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery,
     generated: &[GeneratedRequirement],
 ) -> Check<bool> {
-    use crate::_project::project_sql_emission_ast::query_units;
-    let units = query_units(query);
+    use crate::_project::project_sql_emission_ast::statement_units;
+    let units = statement_units(ast, query);
     let mut expect = Expectations::new(ast, request);
     for unit in &units[..units.len().saturating_sub(1)] {
         let Some(block) = unit.checked_block_ref() else {
@@ -72,6 +99,14 @@ pub fn verify_row_generated_requirements(
                 && _same(&actual.premises, &expected.premises)
                 && actual.evidence == expected.evidence
         }))
+}
+
+/// The evidence of a Decimal `sum`: none where its type holds every total.
+fn _decimal_evidence(family: &str, value: Option<&Realization>) -> &'static [&'static str] {
+    match value.and_then(|value| decimals::total(family, value)) {
+        Some((_, false)) => &[],
+        _ => &[rows::TARGET_CHECKED_DECIMAL],
+    }
 }
 
 /// `verify_row_generated_requirements`' `expected` list and its nested expectation walkers.
@@ -355,18 +390,23 @@ impl<'a> Expectations<'a> {
         &mut self,
         body: &Arc<crate::_project::project_sql_emission_ast::RowBody>,
     ) -> Check<()> {
-        use crate::_project::project_sql_emission_ast::{RowColumn, Scan};
+        use crate::_project::project_sql_emission_ast::{RowColumn, Scan, terminal_plan_ref};
         let family = self.family;
         match &body.scan {
             Scan::Source(scan) => self.scan(Subject::Scan(scan.clone()), &scan.realization),
             Scan::Named(scan) => {
                 self.named("named_use", (&scan.r#use.r#ref()).into(), "R03");
+                let written: HashSet<_> = (scan.body.cte_columns().iter())
+                    .map(|symbol| &symbol.binding)
+                    .collect();
                 for link in &scan.binding.bindings {
-                    self.named(
-                        "immediate_terminal",
-                        terminal_ref(&link.terminal).into(),
-                        "R03",
-                    );
+                    if written.contains(&terminal_plan_ref(&link.terminal)) {
+                        self.named(
+                            "immediate_terminal",
+                            terminal_ref(&link.terminal).into(),
+                            "R03",
+                        );
+                    }
                 }
             }
             Scan::Join(scan) => {
@@ -382,6 +422,12 @@ impl<'a> Expectations<'a> {
                 self.named("stage_use", (&scan.block.r#ref()).into(), "R03");
                 for symbol in &scan.body.cte_columns {
                     self.named("stage_terminal", (&symbol.binding).into(), "R03");
+                }
+            }
+            Scan::Input(input) => {
+                self.named("stage_use", (&body.block.r#ref()).into(), "R03");
+                if let Producer::Source(producer) = &input.producer {
+                    self.scan(Subject::Input(input.clone()), producer);
                 }
             }
             // A stage body scans no result use (`verify_row_query` refuses one).
@@ -441,36 +487,50 @@ impl<'a> Expectations<'a> {
                     self.operated("group_key", (&column.key.r#ref).into(), "R12", &[]);
                 }
                 RowColumn::AggregateValue(column) => {
-                    // Q1: only a PostgreSQL SUM(Int), or a MySQL one in its cell (S02), rests on
-                    // the target's checked bigint narrowing rather than a static range, and a
-                    // sum, avg, variance or deviation of a Float on a checked binary64 overflow,
-                    // a PostgreSQL avg on its checked underflow too.
-                    let tag = (column.argument.as_ref()).map(|argument| {
-                        rows::realization_of(self.ast, argument, family).tag.clone()
-                    });
-                    let (function, tag) = (column.function.as_str(), tag.as_deref());
+                    // Q1: a SUM(Int) rests on the target's checked bigint narrowing rather than a
+                    // static range, a sum, avg, variance or deviation of a Float on a checked
+                    // binary64 overflow, a PostgreSQL avg on its checked underflow too, as a
+                    // PostgreSQL quantile of a Float does alone, and a sum, mean or quantile of a
+                    // Decimal whose type may hold less than its values on a checked Decimal
+                    // overflow.
+                    let value = (column.argument.as_ref())
+                        .map(|argument| rows::realization_of(self.ast, argument, family));
+                    let tag = value.as_ref().map(|value| value.tag.as_str());
+                    let function = column.function.as_str();
                     let spread = grouping::SPREAD_FUNCTIONS.contains(&function);
                     let summed = matches!(function, "sum" | "filtered_sum");
                     let totalled = matches!(function, "sum" | "avg");
-                    let evidence: &[&str] =
-                        if family == "postgres" && function == "avg" && tag == Some("Float") {
-                            &[
-                                grouping::TARGET_CHECKED_BINARY64,
-                                rows::TARGET_CHECKED_BINARY64_UNDERFLOW,
-                            ]
-                        } else if (totalled || spread) && tag == Some("Float") {
-                            &[grouping::TARGET_CHECKED_BINARY64]
-                        } else if family == "mysql" && summed && tag == Some("Int") {
-                            &[TARGET_CHECKED]
-                        } else if family != "postgres" {
-                            &[]
-                        } else if function == "sum" && tag == Some("Decimal") {
-                            &[rows::TARGET_CHECKED_DECIMAL]
-                        } else if summed {
-                            &[TARGET_CHECKED]
-                        } else {
-                            &[]
-                        };
+                    let evidence: &[&str] = if family == "postgres"
+                        && function == "avg"
+                        && tag == Some("Float")
+                    {
+                        &[
+                            grouping::TARGET_CHECKED_BINARY64,
+                            rows::TARGET_CHECKED_BINARY64_UNDERFLOW,
+                        ]
+                    } else if family == "postgres"
+                        && grouping::QUANTILE_FUNCTIONS.contains(&function)
+                        && tag == Some("Float")
+                    {
+                        &[rows::TARGET_CHECKED_BINARY64_UNDERFLOW]
+                    } else if (totalled || spread) && tag == Some("Float") {
+                        &[grouping::TARGET_CHECKED_BINARY64]
+                    } else if family == "mysql" && summed && matches!(tag, Some("Int" | "Duration"))
+                    {
+                        &[TARGET_CHECKED]
+                    } else if function == "avg" && tag == Some("Decimal") {
+                        mean_evidence(family, value.as_deref())
+                    } else if function == "sum" && tag == Some("Decimal") {
+                        _decimal_evidence(family, value.as_deref())
+                    } else if grouping::QUANTILE_FUNCTIONS.contains(&function)
+                        && tag == Some("Decimal")
+                    {
+                        quantile_evidence(self.ast, family, value.as_deref(), column)
+                    } else if family == "postgres" && summed {
+                        &[TARGET_CHECKED]
+                    } else {
+                        &[]
+                    };
                     self.operated(
                         "aggregate",
                         (&column.aggregate.r#ref).into(),
@@ -493,15 +553,16 @@ impl<'a> Expectations<'a> {
                     );
                 }
                 RowColumn::Window(column) => {
-                    let operand = column
-                        .arguments
-                        .first()
+                    let value = (column.arguments.first())
                         .and_then(|arg| arg.read.as_ref())
-                        .and_then(|read| read.realization.as_ref())
-                        .map(|r| r.tag.as_str());
+                        .and_then(|read| read.realization.as_deref());
+                    let operand = value.map(|r| r.tag.as_str());
                     let evidence: &[&str] = match (family, column.function.as_str(), operand) {
-                        ("postgres" | "mysql", "sum", Some("Int")) => &[TARGET_CHECKED],
-                        ("postgres", "sum", Some("Decimal")) => &[rows::TARGET_CHECKED_DECIMAL],
+                        ("postgres" | "mysql", "sum", Some("Int" | "Duration")) => {
+                            &[TARGET_CHECKED]
+                        }
+                        (_, "sum", Some("Decimal")) => _decimal_evidence(family, value),
+                        (_, "avg", Some("Decimal")) => mean_evidence(family, value),
                         ("postgres", "avg", Some("Float")) => &[
                             grouping::TARGET_CHECKED_BINARY64,
                             rows::TARGET_CHECKED_BINARY64_UNDERFLOW,

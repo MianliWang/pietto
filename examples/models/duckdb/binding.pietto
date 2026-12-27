@@ -1,0 +1,11 @@
+from "types.pietto" import shape Nation, shape Customer, shape Order, shape Line
+
+source nation: Nation = duckdb.arrow("nation")
+
+source customer: Customer = duckdb.arrow("customer")
+
+source orders: Order = duckdb.arrow("orders")
+
+source lineitem: Line = duckdb.arrow("lineitem")
+
+export source nation, source customer, source orders, source lineitem

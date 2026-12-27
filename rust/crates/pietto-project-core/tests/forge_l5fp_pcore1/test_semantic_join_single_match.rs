@@ -612,6 +612,16 @@ const TAILS: [&str; 5] = [
     "hidden_window",
 ];
 
+/// A `limit 1` for the rows of `tail`, with the order that it takes over more than one row.
+fn limit_one(tail: &str) -> &'static str {
+    match tail {
+        "global" => "    limit 1\n",
+        "grouped" => "    order by id\n    limit 1\n",
+        "selected_window" => "    order by rn\n    limit 1\n",
+        _ => "    order by lhs.id\n    limit 1\n",
+    }
+}
+
 /// tests/test_semantic_join_single_match.py::test_effective_right_proofs_use_real_tail_producers
 #[test]
 fn test_effective_right_proofs_use_real_tail_producers() {
@@ -622,7 +632,7 @@ fn test_effective_right_proofs_use_real_tail_producers() {
                 source = if tail == "row" {
                     source.replace("    limit 2\n", "    limit 1\n")
                 } else {
-                    source + "    limit 1\n"
+                    source + limit_one(tail)
                 };
             }
             source += "query result:\n    from lhs\n    let r = upstream\n    left join r on True\n    select:\n        id = lhs.id\n";
@@ -700,7 +710,7 @@ fn test_real_unknown_right_grain_is_not_a_row_count_proof() {
         let mut source = sm::two_current_globals_full("        total = left_global.total\n")
             .replace("query result:", "table unknown_rows:");
         if limited {
-            source += "    limit 1\n";
+            source += "    order by left_global.total\n    limit 1\n";
         }
         source += "query result:\n    from lhs\n    let r = unknown_rows\n    left join r on True\n    select:\n        id = lhs.id\n";
         let one = completed(&format!("sm_unknown_grain_{limited}"), &source);
@@ -913,7 +923,7 @@ fn test_completed_left_limit_or_global_does_not_bound_right_matches() {
         let source = if tail == "row" {
             source.replace("    limit 2\n", "    limit 1\n")
         } else {
-            source + "    limit 1\n"
+            source + limit_one(tail)
         } + &format!(
             "query result:\n    from upstream\n    let r = rhs\n    full join r on True\n    select:\n        value = upstream.{field}\n"
         );

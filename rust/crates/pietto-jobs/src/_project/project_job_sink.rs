@@ -73,12 +73,20 @@ pub const KINDS: &[(&str, &str)] = &[
     ("Int", "int"),
     ("Bool", "bool"),
     ("Text", "str"),
+    ("Enum", "str"),
+    ("Bytes", "bytes"),
+    ("Json", "str"),
     ("Float", "float"),
     ("Decimal", "decimal"),
     ("Date", "date"),
     ("Timestamp", "datetime"),
+    ("Instant", "datetime_utc"),
+    ("Duration", "timedelta"),
     ("UUID", "uuid"),
 ];
+
+/// Another connection kept the sink's write lock for the whole of `busy_seconds`.
+pub const SINK_BUSY: &str = "SINK_BUSY";
 
 /// Test-only seams (L5 ruling Q2(b): Python's tests replace `Sink.submit`, the sink's
 /// `commit` and `Sink.query`), for this thread.
@@ -124,6 +132,17 @@ pub fn _wall() -> f64 {
 #[cfg(unix)]
 fn sink_error(category: &str) -> JobError {
     JobError::store(category)
+}
+
+/// SQLite's error as the sink's own: a store's label would blame the workspace.
+#[cfg(unix)]
+fn database_error(error: &rusqlite::Error) -> JobError {
+    sink_error(match category(error) {
+        "STORE_BUSY" => SINK_BUSY,
+        "STORE_FULL" => "SINK_SPACE",
+        "STORE_CONSTRAINT" => "SINK_CONSTRAINT",
+        _ => "SINK_IO",
+    })
 }
 
 #[cfg(unix)]
@@ -533,6 +552,17 @@ pub fn check_effect(layout: &str, payload: &str) -> JobResult<()> {
         if kind != expected && (kind != "NoneType" || item[4] == text("non_null")) {
             return Err(sink_error("SINK_EFFECT"));
         }
+        if kind == "str" && item[3] == text("Json") {
+            let Value::Array(parts) = wire else {
+                return Err(sink_error("SINK_EFFECT"));
+            };
+            let Some(Value::Str(json)) = parts.get(1) else {
+                return Err(sink_error("SINK_EFFECT"));
+            };
+            if !json.as_str().is_some_and(pyvalue::json_read::is_json_text) {
+                return Err(sink_error("SINK_EFFECT"));
+            }
+        }
     }
     let scheme = field(&shape, "scheme").expect("checked keys");
     let coordinates = field(&row, "coordinates").expect("checked keys");
@@ -780,7 +810,7 @@ impl Sink {
     pub fn _read<T>(&self, body: impl FnOnce(&Connection) -> JobResult<T>) -> JobResult<T> {
         let connection = self.r#use()?;
         let sqlite = |error: JobError| match error {
-            JobError::Sqlite(error) => JobError::store(category(&error)),
+            JobError::Sqlite(error) => database_error(&error),
             other => other,
         };
         execute(&connection, "BEGIN", []).map_err(|e| sqlite(e.into()))?;
@@ -874,6 +904,12 @@ impl Sink {
         if fault::OVER_BUDGET.get() {
             return Err(sink_error("SINK_BUDGET"));
         }
+        #[cfg(test)]
+        if let Some(error) =
+            crate::_project::project_job_workspace::fault::at("_sink_admit", &self.root, None)
+        {
+            return Err(error);
+        }
         let root = self._root_fd.borrow();
         let root = root.as_ref().expect("open until closed");
         let mut total = 0;
@@ -951,7 +987,7 @@ impl Sink {
         let digest = effect_digest(&effect.layout, &effect.payload);
         self._admit((effect.layout.len() + effect.payload.len()) as i64)?;
         if let Err(error) = execute(&connection, "BEGIN IMMEDIATE", []) {
-            return Err(sink_error(category(&error)));
+            return Err(database_error(&error));
         }
         let body = || -> JobResult<Result<(String, i64, i64), SinkReply>> {
             // The sink's own validity is checked again at its effect commit.
@@ -1028,7 +1064,7 @@ impl Sink {
                     self.retire();
                 }
                 return Err(match primary {
-                    JobError::Sqlite(error) => sink_error(category(&error)),
+                    JobError::Sqlite(error) => database_error(&error),
                     other => other,
                 });
             }
@@ -1107,7 +1143,7 @@ pub fn create_sink(
     let (root, parent, name) = _canonical_root(root)?;
     let busy = _busy(busy_seconds)?;
     if !(MIN_BUDGET..=MAX_BUDGET).contains(&budget_bytes) {
-        return Err(sink_error("SINK_BUDGET"));
+        return Err(sink_error("SINK_BUDGET_BOUND"));
     }
     if !namespace_fullmatch(namespace)
         || epoch < 1
@@ -1351,11 +1387,10 @@ pub fn _open_sink_checked(
         Err(error) => {
             _close(connection.take(), root_fd);
             Err(match error {
-                JobError::Sqlite(error) => sink_error(if category(&error) == "STORE_BUSY" {
-                    "STORE_BUSY"
-                } else {
-                    "SINK_SCHEMA"
-                }),
+                JobError::Sqlite(error) => match database_error(&error) {
+                    busy if busy.category() == Some(SINK_BUSY) => busy,
+                    _ => sink_error("SINK_SCHEMA"),
+                },
                 JobError::Os(_) => sink_error("SINK_OBJECT"),
                 other => other,
             })

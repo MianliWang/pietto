@@ -239,7 +239,7 @@ fn replay(record: &Value) -> (String, String) {
             let time = items(get(record, "time"));
             let time = (dotted(&mut ast, &time[0]), dotted(&mut ast, &time[1]));
             let form = Arc::new(AsofForm { keys, time });
-            let got = asof::unique_message(
+            let got = asof::unique_key(
                 &ast,
                 &form,
                 &text(get(record, "first")),
@@ -250,7 +250,7 @@ fn replay(record: &Value) -> (String, String) {
                 &strings(get(record, "items")),
             );
             (
-                format!("{got:?}"),
+                format!("{:?}", got.err()),
                 format!("{:?}", opt_text(get(record, "out"))),
             )
         }
@@ -260,10 +260,14 @@ fn replay(record: &Value) -> (String, String) {
                 opt_text(&args[0]).as_deref(),
                 opt_text(&args[1]).as_deref(),
             );
-            (
-                format!("{got:?}"),
-                format!("{:?}", opt_text(get(record, "out"))),
-            )
+            // The recorded messages are older than `Instant`.
+            let want = opt_text(get(record, "out")).map(|text| {
+                text.replace(
+                    "needs Date on both sides or Timestamp on both sides",
+                    "needs two values of one type, Date, Timestamp or Instant",
+                )
+            });
+            (format!("{got:?}"), format!("{want:?}"))
         }
         "key_type_message" => {
             let args = items(get(record, "args"));

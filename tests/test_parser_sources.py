@@ -113,3 +113,31 @@ def test_modern_null_outside_a_single_complete_equality_operand_keeps_literal_hi
     result = parse_source(source)
 
     assert [item.suggestion for item in result.diagnostics] == ["Use None."]
+
+
+@pytest.mark.parametrize(
+    ("written", "suggestion"),
+    [
+        ("1e-4", "Write `0.0001`."),
+        ("1.5E+2", "Write `150`."),
+        ("2e3", "Write `2000`."),
+        (".5", "Write `0.5`."),
+        ("5.", "Write `5.0`."),
+        (".5e3", "Write `500`."),
+        ("5.e-3", "Write `0.0050`."),
+        # No number is meant, or none that a Decimal holds.
+        ("1e999", None),
+        ("1.5.", None),
+        (".5e999", None),
+        ("5.each", None),
+        ("1 e4", None),
+    ],
+)
+def test_a_number_that_the_grammar_refuses_names_its_spelling(
+    written: str, suggestion: str | None
+) -> None:
+    result = parse_source(f"type T = Decimal ensure value > {written}\n")
+
+    assert [(item.code, item.suggestion) for item in result.diagnostics] == [
+        ("PIE-P1000", suggestion)
+    ]

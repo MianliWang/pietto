@@ -41,7 +41,7 @@ fn test_a_long_chain_of_computed_tables_is_refined_in_linear_work() {
                 .fields["a"];
             assert_eq!(
                 (field.resolved_type.name.as_str(), field.nullability),
-                ("Int", EffectiveNullability::Unknown)
+                ("Int", EffectiveNullability::NonNull)
             );
         }
         let located: Vec<(String, i64, i64)> = result

@@ -97,6 +97,7 @@ fn parse_result(case: &Value) -> (Ast, Arc<ProjectParseCheckResult>) {
                 module_statements,
                 relationship_templates,
                 constants: Vec::new(),
+                models: Vec::new(),
             })
         };
         let n = count(field(module, "defs")).expect("defs");
@@ -125,12 +126,19 @@ fn parse_result(case: &Value) -> (Ast, Arc<ProjectParseCheckResult>) {
         parsed.push(Arc::new(ProjectParsedInput {
             path: path.into(),
             script: main,
+            written: main,
             scalar_callables: Vec::new(),
             exported_defs: Vec::new(),
             exported_relationships: Vec::new(),
             constants: Vec::new(),
+            models: Vec::new(),
             imported_relationships: Vec::new(),
+            imported_models: Vec::new(),
+            model_reads: Default::default(),
             imported_nodes: Default::default(),
+            def_calls: Default::default(),
+            def_bodies: Vec::new(),
+            rule_texts: Default::default(),
             existence_generators: Vec::new(),
             existence_values: Vec::new(),
             authored_script,

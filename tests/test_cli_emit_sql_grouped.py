@@ -83,7 +83,7 @@ INVALID_GROUPED_CASES = (
     ),
     (
         "aggregate_composition",
-        "    group by:\n        status\n    select:\n        status\n        revenue = sum(amount) if True else 1\n",
+        "    group by:\n        status\n    select:\n        status\n        revenue = sum(amount) if any(o.amount > 0 for o in orders) else 1\n",
         "PIE-S2310",
     ),
     (
@@ -147,7 +147,7 @@ EXPRESSION_ARGUMENT_NO_GROUP_SELECT_BODY = (
 
 EXPRESSION_ARGUMENT_POSTGRES_NO_GROUP_SQL = (
     "SELECT\n"
-    '    CAST(SUM(CAST((CAST("amount" AS bigint) + "tax") AS pg_catalog.int8)) AS pg_catalog.int8) AS "total",\n'
+    '    COALESCE(CAST(SUM(CAST((CAST("amount" AS bigint) + "tax") AS pg_catalog.int8)) AS pg_catalog.int8), 0) AS "total",\n'
     '    SUM(("score" * "weight") + 0.0) / COUNT(("score" * "weight")) AS "weighted",\n'
     '    COUNT(DISTINCT lower("status")) AS "normalized",\n'
     '    COUNT(DISTINCT lower(trim("status"))) AS "normalized_trimmed"\n'
@@ -163,10 +163,10 @@ WEIGHTED = (
 
 EXPRESSION_ARGUMENT_MYSQL_NO_GROUP_SQL = (
     "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
-    "    SUM((`amount` + `tax`)) AS `total`,\n"
+    "    COALESCE(SUM((`amount` + `tax`)), 0) AS `total`,\n"
     f"    CASE WHEN ABS(SUM({WEIGHTED})) < 1e300 THEN SUM({WEIGHTED}) + 0e0 ELSE SUM({WEIGHTED} * 0.5e0) * 2e0 END / COUNT({WEIGHTED}) AS `weighted`,\n"
-    f"    COUNT(DISTINCT {mysql_lower('`status`')}) AS `normalized`,\n"
-    f"    COUNT(DISTINCT {mysql_lower('TRIM(`status`)')}) AS `normalized_trimmed`\n"
+    f"    COUNT(DISTINCT {mysql_lower('`status`')} COLLATE utf8mb4_0900_bin) AS `normalized`,\n"
+    f"    COUNT(DISTINCT {mysql_lower('TRIM(`status`)')} COLLATE utf8mb4_0900_bin) AS `normalized_trimmed`\n"
     "FROM `orders`"
 )
 
@@ -182,12 +182,12 @@ EXPRESSION_ARGUMENT_POSTGRES_GROUPED_SQL = (
 
 EXPRESSION_ARGUMENT_MYSQL_GROUPED_SQL = (
     "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
-    "    `region` AS `region`,\n"
+    "    ANY_VALUE(`region`) AS `region`,\n"
     "    SUM((`amount` + `tax`)) AS `total`,\n"
-    f"    COUNT(DISTINCT {mysql_lower('TRIM(`status`)')}) AS `normalized`\n"
+    f"    COUNT(DISTINCT {mysql_lower('TRIM(`status`)')} COLLATE utf8mb4_0900_bin) AS `normalized`\n"
     "FROM `orders`\n"
     "GROUP BY\n"
-    "    `region`"
+    "    `region` COLLATE utf8mb4_0900_bin"
 )
 
 POSTGRES_TOTAL_HAVING_SQL = EXPRESSION_ARGUMENT_POSTGRES_GROUPED_SQL + (
@@ -203,7 +203,7 @@ POSTGRES_NORMALIZED_HAVING_SQL = EXPRESSION_ARGUMENT_POSTGRES_GROUPED_SQL + (
 )
 
 MYSQL_NORMALIZED_HAVING_SQL = EXPRESSION_ARGUMENT_MYSQL_GROUPED_SQL + (
-    f"\nHAVING\n    COUNT(DISTINCT {mysql_lower('TRIM(`status`)')}) > 10"
+    f"\nHAVING\n    COUNT(DISTINCT {mysql_lower('TRIM(`status`)')} COLLATE utf8mb4_0900_bin) > 10"
 )
 
 COUNT_EXPRESSION_SHAPE = (
@@ -254,13 +254,13 @@ COUNT_EXPRESSION_POSTGRES_GROUPED_SQL = (
 
 COUNT_EXPRESSION_MYSQL_GROUPED_SQL = (
     "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
-    "    `region` AS `region`,\n"
+    "    ANY_VALUE(`region`) AS `region`,\n"
     "    COUNT((`amount` + `tax`)) AS `amount_tax`,\n"
     f"    COUNT({mysql_lower('`status`')}) AS `lowered`,\n"
     "    COUNT((`active` OR `optional_active`)) AS `active_count`\n"
     "FROM `orders`\n"
     "GROUP BY\n"
-    "    `region`"
+    "    `region` COLLATE utf8mb4_0900_bin"
 )
 
 GOLDEN_ROOT = REPO_ROOT / "tests" / "fixtures" / "golden"
@@ -338,48 +338,51 @@ GROUPED_ORDER_POSTGRES_SQL = (
 
 GROUPED_ORDER_MYSQL_SQL = (
     "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
-    "    `region` AS `region`,\n"
+    "    ANY_VALUE(`region`) AS `region`,\n"
     "    SUM((`amount` + `tax`)) AS `total`\n"
     "FROM `orders`\n"
     "GROUP BY\n"
-    "    `region`\n"
+    "    `region` COLLATE utf8mb4_0900_bin\n"
     "HAVING\n"
     "    SUM((`amount` + `tax`)) > 1000\n"
     "ORDER BY\n"
     "    SUM((`amount` + `tax`)) DESC,\n"
-    "    `region` ASC\n"
+    "    ANY_VALUE(`orders`.`region`) COLLATE utf8mb4_0900_bin ASC\n"
     "LIMIT 10"
 )
 
+PG_SCORE = """("score" * CAST('2.0' AS pg_catalog.float8))"""
 NUMERIC_LITERAL_POSTGRES_SQL = (
     "SELECT\n"
     '    "region" AS "region",\n'
     '    CAST(SUM(CAST((CAST("amount" AS bigint) + 1) AS pg_catalog.int8)) AS pg_catalog.int8) AS "total",\n'
-    '    SUM(("score" * 2) + 0.0) / COUNT(("score" * 2)) AS "average"\n'
+    f'    SUM({PG_SCORE} + 0.0) / COUNT({PG_SCORE}) AS "average"\n'
     'FROM "orders"\n'
     "GROUP BY\n"
     '    "region"\n'
     "HAVING\n"
     '    CAST(SUM(CAST((CAST("amount" AS bigint) + 1) AS pg_catalog.int8)) AS pg_catalog.int8) > 1000\n'
     "ORDER BY\n"
-    '    SUM(("score" * 2) + 0.0) / COUNT(("score" * 2)) DESC,\n'
-    '    CAST(SUM(CAST((CAST("amount" AS bigint) + 1) AS pg_catalog.int8)) AS pg_catalog.int8) ASC\n'
+    f"    SUM({PG_SCORE} + 0.0) / COUNT({PG_SCORE}) DESC NULLS LAST,\n"
+    '    CAST(SUM(CAST((CAST("amount" AS bigint) + 1) AS pg_catalog.int8)) AS pg_catalog.int8) ASC,\n'
+    '    "region" ASC\n'
     "LIMIT 10"
 )
 
 NUMERIC_LITERAL_MYSQL_SQL = (
     "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
-    "    `region` AS `region`,\n"
+    "    ANY_VALUE(`region`) AS `region`,\n"
     "    SUM((`amount` + 1)) AS `total`,\n"
-    "    CASE WHEN ABS(SUM((`score` * 2))) < 1e300 THEN SUM((`score` * 2)) + 0e0 ELSE SUM((`score` * 2) * 0.5e0) * 2e0 END / COUNT((`score` * 2)) AS `average`\n"
+    "    CASE WHEN ABS(SUM((`score` * 2.0e0))) < 1e300 THEN SUM((`score` * 2.0e0)) + 0e0 ELSE SUM((`score` * 2.0e0) * 0.5e0) * 2e0 END / COUNT((`score` * 2.0e0)) AS `average`\n"
     "FROM `orders`\n"
     "GROUP BY\n"
-    "    `region`\n"
+    "    `region` COLLATE utf8mb4_0900_bin\n"
     "HAVING\n"
     "    SUM((`amount` + 1)) > 1000\n"
     "ORDER BY\n"
-    "    CASE WHEN ABS(SUM((`score` * 2))) < 1e300 THEN SUM((`score` * 2)) + 0e0 ELSE SUM((`score` * 2) * 0.5e0) * 2e0 END / COUNT((`score` * 2)) DESC,\n"
-    "    SUM((`amount` + 1)) ASC\n"
+    "    CASE WHEN ABS(SUM((`score` * 2.0e0))) < 1e300 THEN SUM((`score` * 2.0e0)) + 0e0 ELSE SUM((`score` * 2.0e0) * 0.5e0) * 2e0 END / COUNT((`score` * 2.0e0)) DESC,\n"
+    "    SUM((`amount` + 1)) ASC,\n"
+    "    ANY_VALUE(`orders`.`region`) COLLATE utf8mb4_0900_bin ASC\n"
     "LIMIT 10"
 )
 
@@ -874,7 +877,10 @@ def test_cli_json_output_writes_file_and_keeps_expression_argument_artifacts(
         ("value = min(amount % tax)", "PIE-S2315"),
         ("value = max(abs(score))", "PIE-S2315"),
         ("value = sum(avg(amount))", "PIE-S2311"),
-        ("value = sum(amount) if True else 1", "PIE-S2310"),
+        (
+            "value = sum(amount) if any(o.amount > 0 for o in orders) else 1",
+            "PIE-S2310",
+        ),
     ],
 )
 def test_unsupported_expression_argument_json_output_does_not_write(
@@ -985,8 +991,8 @@ def test_cli_text_grouped_satisfying_uses_underlying_aggregate_expression(
 @pytest.mark.parametrize(
     ("satisfying", "expected_code"),
     [
-        ("sum(amount + tax) > 1000", "PIE-S2308"),
-        ("count_distinct(lower(trim(status))) > 10", "PIE-S2308"),
+        ("sum(status) > 1000", "PIE-S2314"),
+        ("sum(sum(amount)) > 1000", "PIE-S2311"),
         ("total > 1000", "PIE-S2323"),
     ],
 )
@@ -1266,7 +1272,10 @@ def test_cli_json_output_writes_count_expression_sql_and_keeps_artifacts(
         ("value = min(amount % tax)", "PIE-S2315"),
         ("value = max(amount % tax)", "PIE-S2315"),
         ("value = count(count())", "PIE-S2311"),
-        ("value = count(amount) if True else 1", "PIE-S2310"),
+        (
+            "value = count(amount) if any(o.amount > 0 for o in orders) else 1",
+            "PIE-S2310",
+        ),
     ],
 )
 def test_deferred_count_expression_forms_do_not_write_json_output(
@@ -1882,14 +1891,14 @@ def test_check_accepts_numeric_literal_aggregate_arguments(
             "postgres.table",
             NUMERIC_LITERAL_POSTGRES_SQL,
             'CAST(SUM(CAST((CAST("amount" AS bigint) + 1) AS pg_catalog.int8)) AS pg_catalog.int8)',
-            'SUM(("score" * 2) + 0.0) / COUNT(("score" * 2))',
+            f"SUM({PG_SCORE} + 0.0) / COUNT({PG_SCORE})",
         ),
         (
             "mysql",
             "mysql.table",
             NUMERIC_LITERAL_MYSQL_SQL,
             "SUM((`amount` + 1))",
-            "CASE WHEN ABS(SUM((`score` * 2))) < 1e300 THEN SUM((`score` * 2)) + 0e0 ELSE SUM((`score` * 2) * 0.5e0) * 2e0 END / COUNT((`score` * 2))",
+            "CASE WHEN ABS(SUM((`score` * 2.0e0))) < 1e300 THEN SUM((`score` * 2.0e0)) + 0e0 ELSE SUM((`score` * 2.0e0) * 0.5e0) * 2e0 END / COUNT((`score` * 2.0e0))",
         ),
     ],
 )
@@ -2378,6 +2387,7 @@ def _numeric_literal_source(connector: str) -> str:
         "    order by:\n"
         "        average desc\n"
         "        total asc\n"
+        "        region\n"
         "    limit 10\n"
     )
 

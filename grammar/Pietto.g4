@@ -6,13 +6,14 @@ tokens {
     CONSTANT_NAME,
     CHANGE, CREATE, ALTER, ADD, COLUMN, RENAME, TO, DROP, INSERT, INTO,
     UPDATE, SET, DELETE, RECURSIVE, ANCHOR, STEP,
-    CONSTANT
+    CONSTANT, MODEL,
+    ROLLUP, CUBE, GROUPING, SETS
 }
 
 // A run of blank lines belongs to exactly one NEWLINE loop, so no decision
 // reads ahead over the whole run again for each of its lines.
 script
-    : NEWLINE* ((definition | relationshipDefinition | relationshipTemplate | moduleStatement | constantDefinition | changeDefinition) NEWLINE*)* EOF
+    : NEWLINE* ((definition | relationshipDefinition | relationshipTemplate | moduleStatement | constantDefinition | changeDefinition | modelDefinition) NEWLINE*)* EOF
     ;
 
 definition
@@ -104,8 +105,9 @@ exportItem
     : moduleDeclarationKind identifier NEWLINE?
     ;
 
-// `constant` is a word of these items only: the parser API gives it the type
-// CONSTANT where an item's kind stands, so it stays a name everywhere else.
+// `constant` and `model` are words of these items (`model` also starts a
+// model block): the parser API gives them the types CONSTANT and MODEL where an
+// item's kind stands, so they stay names everywhere else.
 moduleDeclarationKind
     : TYPE
     | ENUM
@@ -116,6 +118,7 @@ moduleDeclarationKind
     | DEF
     | RELATIONSHIP
     | CONSTANT
+    | MODEL
     ;
 
 // Pietto blocks use ':' plus NEWLINE/INDENT/DEDENT, never brace delimiters.
@@ -449,6 +452,7 @@ groupByLine
 groupByItem
     : dottedName
     | NUMBER
+    | groupingSets
     ;
 
 selectClause
@@ -460,9 +464,9 @@ selectBody
     : NEWLINE* selectLine (selectLine | NEWLINE)*
     ;
 
-// A window item ends with its own window use, a name line or a block, so it
-// stands alone on its line; the builder also rejects it on a header line.  The
-// choice between the two forms looks no further than base's one-item choice.
+// A window call whose window is a block ends its line, so it is an item alone on
+// its line; the builder also rejects its block on a header line.  Any item may
+// hold window calls written on one line (expressionWindow).
 selectLine
     : selectWindowItem
     | selectItem (COMMA selectItem)* COMMA? NEWLINE
@@ -495,10 +499,8 @@ nullTreatment
 // it never starts on its header line; that form is parsed only to be rejected.
 windowSpec
     : WINDOW COLON NEWLINE NEWLINE* INDENT windowSpecBody DEDENT
-    | WINDOW identifier NEWLINE
     | WINDOW identifier COLON NEWLINE NEWLINE* INDENT windowSpecBody DEDENT
     | WINDOW identifier? COLON windowInlineClause
-    | WINDOW identifier? LPAREN compactWindowSpec? RPAREN NEWLINE
     ;
 
 qualifyInlineWindowSpec
@@ -662,7 +664,7 @@ orderByLine
     ;
 
 orderItem
-    : expression (ASC | DESC)?
+    : expression (ASC | DESC)? (NULLS (FIRST | LAST))?
     ;
 
 // Semantic analysis restricts the captured operand to a bounded static integer.
@@ -730,10 +732,17 @@ primaryExpression
     : anyExpression
     | literal
     | CAST LPAREN expression AS typeExpression RPAREN
-    | dottedName callArguments?
+    | dottedName (callArguments expressionWindow?)?
     | LPAREN expression RPAREN
     | EXISTS identifier
     | SCALAR identifier DOT fieldName
+    ;
+
+// The window of a call in a select item, such as `amount / sum(amount) window()`.
+// The builder admits it only there: every other expression, and the arguments
+// of a call that has a window, refuse it.
+expressionWindow
+    : nthValueDirection? nullTreatment? WINDOW (identifier (LPAREN compactWindowSpec? RPAREN)? | LPAREN compactWindowSpec? RPAREN)
     ;
 
 // ANY/FOR remain contextual identifiers outside this exact bounded form.
@@ -748,9 +757,10 @@ anyExpression
 // a select line by reading a call's arguments to their end, one recursion per
 // state it passes there, so what follows the first argument is one choice,
 // not a choice that holds a loop: an argument nested in a call is as deep as
-// callSuffix lets it be.
+// callSuffix lets it be.  `by KEY` starts the keys of `total(m, by a, b)`; an
+// argument that is an expression as written, such as `by - 1`, stays one.
 callArguments
-    : LPAREN (expression ((COMMA (ORDER BY orderItem (COMMA orderItem)* | expression))+ COMMA? | COMMA | generatorTail)?)? RPAREN
+    : LPAREN (expression ((COMMA (ORDER BY orderItem (COMMA orderItem)* | expression | BY expression))+ COMMA? | COMMA | generatorTail)?)? RPAREN
     ;
 
 generatorTail
@@ -905,6 +915,37 @@ checkRuleDefinition
 
 checkBody
     : (queryLetDeclaration NEWLINE*)* fromClause NEWLINE* (relationStep NEWLINE*)* (letClause NEWLINE* (whereClause NEWLINE*)?)? (groupByClause NEWLINE*)? (selectClause NEWLINE*)? (satisfyingClause NEWLINE*)? ENSURE expression NEWLINE NEWLINE*
+    ;
+
+// Paths, dimensions and measures of one relation.  The parser API gives
+// `model` the type MODEL only on a top-level line `model NAME:`.  An item with
+// `on` is a path; the expression of any other decides what it is, and `on`
+// never continues an expression.
+modelDefinition
+    : MODEL identifier COLON NEWLINE NEWLINE* INDENT modelBody DEDENT
+    ;
+
+modelBody
+    : NEWLINE* modelItem (modelItem | NEWLINE)*
+    ;
+
+modelItem
+    : fieldName ASSIGN identifier ON expression NEWLINE
+    | fieldName ASSIGN expression NEWLINE
+    ;
+
+// Several GROUP BYs in one: `rollup(a, b)`, `cube(a, b)` or
+// `grouping sets((a, b), (a), ())`.  The parser API gives the four words their
+// token types only where an item of a `group by` starts and a `(` follows, so
+// each stays a name everywhere else.
+groupingSets
+    : (ROLLUP | CUBE) LPAREN dottedName (COMMA dottedName)* COMMA? RPAREN
+    | GROUPING SETS LPAREN groupingSet (COMMA groupingSet)* COMMA? RPAREN
+    ;
+
+groupingSet
+    : LPAREN (dottedName (COMMA dottedName)* COMMA?)? RPAREN
+    | dottedName
     ;
 
 TYPE: 'type';

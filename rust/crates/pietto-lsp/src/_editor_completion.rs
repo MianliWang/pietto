@@ -1,12 +1,14 @@
-//! Mirror of `pietto._editor_completion` (`src/pietto/_editor_completion.py`, 148 lines; Pietto
-//! 191f0eed): what `pietto lsp` offers as completion, a static vocabulary, then the identifiers of
-//! the request's open buffer (docs/spec/lsp-editor-facts-v1.md).
+//! What `pietto lsp` offers as completion: the names that the place can read ([`offers`]), a static
+//! vocabulary, then the identifiers of the request's open buffer
+//! (docs/spec/lsp-editor-facts-v1.md).
 
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
 use pyvalue::json::{Key, Value};
 use pyvalue::{PyInt, PyStr};
+
+use crate::_editor_scope::{Known, Offer, Rest, offers};
 
 /// py: `_editor_completion.py:30` — `CompletionItemKind` values of the first protocol version.
 pub const _TEXT: i64 = 1;
@@ -16,6 +18,9 @@ pub const _KEYWORD: i64 = 14;
 
 /// py: `_editor_completion.py:38` — lexer words that no accepted source writes as a keyword.
 pub const _REFUSED: &[&str] = &["anti", "cast", "endpoint", "null", "nullable", "satisfying", "semi", "via"];
+
+/// A word that the parser alone reads as a keyword, where a model stands.
+const _CONTEXTUAL: &[&str] = &["model"];
 
 /// py: `_editor_completion.py:60`
 pub const _BOOLEANS: &[&str] = &["True", "False"];
@@ -36,7 +41,7 @@ pub static _LITERAL_WORDS: LazyLock<BTreeSet<&'static str>> = LazyLock::new(|| {
 });
 
 /// py: `_editor_completion.py:67` — every word the lexer reads as a keyword token.
-fn _is_lexer_word(word: &str) -> bool {
+pub(crate) fn _is_lexer_word(word: &str) -> bool {
     _LITERAL_WORDS.contains(word) || matches!(word, "true" | "True" | "false" | "False")
 }
 
@@ -44,17 +49,22 @@ fn _is_lexer_word(word: &str) -> bool {
 pub static _VOCABULARY: LazyLock<Vec<(String, i64)>> = LazyLock::new(|| {
     use pietto_semantic::semantic::aggregates::{GROUP_TEST_AGGREGATE_NAMES, SEMANTIC_AGGREGATE_NAMES};
     use pietto_semantic::semantic::catalog::{BUILTIN_FUNCTIONS, BUILTIN_TYPE_NAMES, SPECIAL_BUILTIN_FUNCTION_NAMES};
+    use pietto_semantic::semantic::models::MEASURE_FUNCTION_NAMES;
     let keywords: BTreeSet<&str> = _LITERAL_WORDS
         .iter()
         .copied()
         .filter(|word| !_REFUSED.contains(word))
-        .chain(_BOOLEANS.iter().copied())
+        .chain(_BOOLEANS.iter().chain(_CONTEXTUAL).copied())
         .collect();
     let types: BTreeSet<&str> = BUILTIN_TYPE_NAMES.iter().copied().collect();
     let functions: BTreeSet<&str> =
         BUILTIN_FUNCTIONS.keys().map(String::as_str).chain(SPECIAL_BUILTIN_FUNCTION_NAMES.iter().copied()).collect();
-    let aggregates: BTreeSet<&str> =
-        SEMANTIC_AGGREGATE_NAMES.iter().chain(GROUP_TEST_AGGREGATE_NAMES).copied().collect();
+    let aggregates: BTreeSet<&str> = SEMANTIC_AGGREGATE_NAMES
+        .iter()
+        .chain(GROUP_TEST_AGGREGATE_NAMES)
+        .chain(MEASURE_FUNCTION_NAMES)
+        .copied()
+        .collect();
     [(keywords, _KEYWORD), (types, _CLASS), (functions, _FUNCTION), (aggregates, _FUNCTION)]
         .into_iter()
         .flat_map(|(words, kind)| words.into_iter().map(move |word| (word.to_owned(), kind)))
@@ -62,7 +72,7 @@ pub static _VOCABULARY: LazyLock<Vec<(String, i64)>> = LazyLock::new(|| {
 });
 
 /// One `_TOKENS` match: its code-point span and, for an IDENTIFIER, its text.
-fn _token_at(text: &[char], start: usize) -> Option<(usize, bool)> {
+pub(crate) fn _token_at(text: &[char], start: usize) -> Option<(usize, bool)> {
     let at = |i: usize| text.get(i).copied();
     let digits = |mut i: usize| {
         // `(?:_?[0-9])*` after one digit.
@@ -138,7 +148,11 @@ pub fn buffer_identifiers(text: &str, offset: Option<usize>) -> Vec<String> {
 /// py: `_editor_completion.py:120` — the code-point offset of an LSP position (UTF-16 units; a
 /// character past the end of its line is the line's end), or `None` past the last line.
 pub fn _offset(text: &str, line: i64, character: i64) -> Option<usize> {
-    let chars: Vec<char> = text.chars().collect();
+    offset_in(&text.chars().collect::<Vec<_>>(), line, character)
+}
+
+/// [`_offset`] in the code points of a text.
+pub(crate) fn offset_in(chars: &[char], line: i64, character: i64) -> Option<usize> {
     let mut starts = vec![0];
     let mut i = 0;
     while i < chars.len() {
@@ -177,15 +191,37 @@ fn item(label: &str, kind: i64) -> Value {
     ])
 }
 
-/// py: `_editor_completion.py:133` — the `textDocument/completion` result: the vocabulary, then
+fn offered(offer: &Offer) -> Value {
+    let text = |text: String| Value::Str(PyStr::from(text.as_str()));
+    let Value::Object(mut fields) = item(&offer.label, offer.kind) else { return Value::Null };
+    if !offer.detail.is_empty() {
+        fields.push((Key::Str(PyStr::from("detail")), text(offer.detail.clone())));
+    }
+    // An editor sorts by label where nothing else is said, and every word follows a digit.
+    fields.push((Key::Str(PyStr::from("sortText")), text(format!("0{}", offer.label))));
+    Value::Object(fields)
+}
+
+/// The `textDocument/completion` result: the names that the place can read, where `known` says
+/// what they are; then, but after a dot, in an import, a comment or a string, the vocabulary and
 /// the identifiers of `text` that are not already a label, with kind Text, except the one at the
 /// request's position.
-pub fn completion_items(text: Option<&str>, line: i64, character: i64) -> Vec<Value> {
-    let words = text.map_or_else(Vec::new, |text| buffer_identifiers(text, _offset(text, line, character)));
-    let labels: BTreeSet<&str> = _VOCABULARY.iter().map(|(label, _)| label.as_str()).collect();
-    _VOCABULARY
-        .iter()
-        .map(|(label, kind)| item(label, *kind))
+pub fn completion_items(text: Option<&str>, line: i64, character: i64, known: Option<&Known<'_>>) -> Vec<Value> {
+    let offset = text.and_then(|text| _offset(text, line, character));
+    let (offers, rest) = match (text, offset) {
+        (Some(text), Some(offset)) => offers(&text.chars().collect::<Vec<_>>(), offset, known),
+        _ => (Vec::new(), Rest::All),
+    };
+    let found = offers.iter().map(offered);
+    if rest == Rest::Nothing {
+        return found.collect();
+    }
+    let vocabulary = _VOCABULARY.iter().filter(|_| rest == Rest::All);
+    let words = text.map_or_else(Vec::new, |text| buffer_identifiers(text, offset));
+    let labels = _VOCABULARY.iter().map(|(label, _)| label.as_str());
+    let labels: BTreeSet<&str> = labels.chain(offers.iter().map(|offer| offer.label.as_str())).collect();
+    found
+        .chain(vocabulary.map(|(label, kind)| item(label, *kind)))
         .chain(words.iter().filter(|word| !labels.contains(word.as_str())).map(|word| item(word, _TEXT)))
         .collect()
 }

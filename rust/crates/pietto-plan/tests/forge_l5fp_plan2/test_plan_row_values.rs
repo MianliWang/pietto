@@ -13,7 +13,7 @@ use pietto_plan::_project::project_sql_plan_expressions::{
     scalar_children, scalar_nodes,
 };
 use pietto_plan::_project::project_sql_plan_inspection::inspect_project_sql_plan;
-use pietto_plan::py::LetBindingOrWhereClauseOrSelectItem as Occurrence;
+use pietto_plan::py::LetBindingOrWhereClauseOrSelectItemOrOrderItem as Occurrence;
 use pietto_plan::py::ProjectIRLogicalOperatorOccurrenceOrProjectIRQueryBlockOperatorOccurrenceEtcacc49c as Op;
 use pietto_plan::py::ProjectRowFieldOrLetBindingEtc4210bf as PortKey;
 use pietto_plan::py::ProjectSQLExpressionSiteOrProjectSQLJoinedSite as LetSite;
@@ -31,7 +31,7 @@ const ROW_BODY: &str = "    let a = rows.id + 1\n    let b = a * 2\n    where b 
 /// `_pietto_plan_row._source(body)` (kind `query`, family `postgres`).
 fn source(body: &str) -> String {
     format!(
-        "shape Row:\n    id: Int\n    key: Int | None\n    flag: Bool | None\nsource rows: Row = postgres.table(\"rows\")\nquery result:\n    from rows\n{body}"
+        "shape Row:\n    id: Int\n    key: Int | None\n    id_key = unique(id)\n    flag: Bool | None\nsource rows: Row = postgres.table(\"rows\")\nquery result:\n    from rows\n{body}"
     )
 }
 
@@ -493,7 +493,7 @@ fn test_exact_stage_queries_and_no_construction_in_readers() {
     );
 }
 
-const EXISTS_SOURCE: &str = "shape Row:\n    id: Int\n    key: Int | None\nsource rows: Row = postgres.table(\"rows\")\nsource tags: Row = postgres.table(\"tags\")\nquery flagged:\n    from tags\n    select:\n        id\nquery result:\n    let picked:\n        from tags\n        where id > 0\n        select:\n            id\n    from rows\n    where exists picked and not exists flagged\n    select:\n        id\n";
+const EXISTS_SOURCE: &str = "shape Row:\n    id: Int\n    key: Int | None\n    id_key = unique(id)\nsource rows: Row = postgres.table(\"rows\")\nsource tags: Row = postgres.table(\"tags\")\nquery flagged:\n    from tags\n    select:\n        id\nquery result:\n    let picked:\n        from tags\n        where id > 0\n        select:\n            id\n    from rows\n    where exists picked and not exists flagged\n    select:\n        id\n";
 
 /// `_block_reads(plan, uses)`.
 fn block_reads(
@@ -560,7 +560,7 @@ fn test_expression_block_uses_cannot_be_dropped_forged_or_swapped() {
     }
 }
 
-const SCALAR_SOURCE: &str = "shape Row:\n    id: Int\n    key: Int | None\nsource rows: Row = postgres.table(\"rows\")\nsource tags: Row = postgres.table(\"tags\")\nquery result:\n    let picked:\n        from tags\n        select:\n            id\n            key\n    from rows\n    where id == scalar picked.id\n    select:\n        id\n        k = scalar tags.key\n";
+const SCALAR_SOURCE: &str = "shape Row:\n    id: Int\n    key: Int | None\n    id_key = unique(id)\nsource rows: Row = postgres.table(\"rows\")\nsource tags: Row = postgres.table(\"tags\")\nquery result:\n    let picked:\n        from tags\n        select:\n            id\n            key\n    from rows\n    where id == scalar picked.id\n    select:\n        id\n        k = scalar tags.key\n";
 
 /// tests/test_plan_row_values.py::test_a_scalar_read_leaf_keeps_its_column_type_and_block_use
 #[test]
@@ -606,7 +606,7 @@ fn test_a_scalar_read_leaf_keeps_its_column_type_and_block_use() {
     }
 }
 
-const MEMBERSHIP_SOURCE: &str = "shape Row:\n    id: Int\n    key: Int | None\nsource rows: Row = postgres.table(\"rows\")\nsource tags: Row = postgres.table(\"tags\")\nquery keys:\n    from tags\n    select:\n        key\nquery result:\n    let picked:\n        from tags\n        where id > 0\n        select:\n            id\n    from rows\n    where id in picked\n    select:\n        id\n        f = key not in keys\n";
+const MEMBERSHIP_SOURCE: &str = "shape Row:\n    id: Int\n    key: Int | None\n    id_key = unique(id)\nsource rows: Row = postgres.table(\"rows\")\nsource tags: Row = postgres.table(\"tags\")\nquery keys:\n    from tags\n    select:\n        key\nquery result:\n    let picked:\n        from tags\n        where id > 0\n        select:\n            id\n    from rows\n    where id in picked\n    select:\n        id\n        f = key not in keys\n";
 
 /// tests/test_plan_row_values.py::test_membership_leaves_cannot_be_swapped_or_retyped
 ///
@@ -650,7 +650,7 @@ fn test_membership_leaves_cannot_be_swapped_or_retyped() {
     assert!(roots.verified(graft!(plan), PRESERVE));
 }
 
-const CAPTURE_SOURCE: &str = "shape Row:\n    id: Int\n    key: Int | None\nsource rows: Row = postgres.table(\"rows\")\nsource tags: Row = postgres.table(\"tags\")\nquery result:\n    let matched:\n        capture r\n        capture rows\n        from tags\n        where tags.key == r.key and tags.id == rows.id\n        select:\n            id\n    from rows\n    let r = tags\n    left join r on rows.id == r.id\n    where exists matched\n    select:\n        id = rows.id\n";
+const CAPTURE_SOURCE: &str = "shape Row:\n    id: Int\n    key: Int | None\n    id_key = unique(id)\nsource rows: Row = postgres.table(\"rows\")\nsource tags: Row = postgres.table(\"tags\")\nquery result:\n    let matched:\n        capture r\n        capture rows\n        from tags\n        where tags.key == r.key and tags.id == rows.id\n        select:\n            id\n    from rows\n    let r = tags\n    left join r on rows.id == r.id\n    where exists matched\n    select:\n        id = rows.id\n";
 
 /// tests/test_plan_row_values.py::test_capture_records_and_captured_reads_cannot_be_forged
 #[test]
@@ -711,7 +711,7 @@ fn test_capture_records_and_captured_reads_cannot_be_forged() {
 }
 
 /// Phase70 S14: a scalar read in SELECT and a NOT IN read in WHERE of two capturing lets.
-const SCALAR_IN_CAPTURE_SOURCE: &str = "shape Row:\n    id: Int\n    key: Int | None\nsource rows: Row = postgres.table(\"rows\")\nsource tags: Row = postgres.table(\"tags\")\nquery result:\n    let matched:\n        capture rows\n        from tags\n        where tags.key == rows.key\n        select:\n            id\n            key\n    let other:\n        capture rows\n        from tags\n        where tags.id == rows.id\n        select:\n            id\n    from rows\n    where rows.id not in other\n    select:\n        id = rows.id\n        k = scalar matched.key\n";
+const SCALAR_IN_CAPTURE_SOURCE: &str = "shape Row:\n    id: Int\n    key: Int | None\n    id_key = unique(id)\nsource rows: Row = postgres.table(\"rows\")\nsource tags: Row = postgres.table(\"tags\")\nquery result:\n    let matched:\n        capture rows\n        from tags\n        where tags.key == rows.key\n        select:\n            id\n            key\n    let other:\n        capture rows\n        from tags\n        where tags.id == rows.id\n        select:\n            id\n    from rows\n    where rows.id not in other\n    select:\n        id = rows.id\n        k = scalar matched.key\n";
 
 /// tests/test_plan_row_values.py::test_scalar_and_in_capture_records_cannot_be_swapped
 #[test]

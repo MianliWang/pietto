@@ -10,7 +10,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use indexmap::IndexMap;
-use pietto_ast::ast_nodes::Ast;
+use pietto_ast::ast_nodes::{Ast, NodeId};
+use pietto_emit::_project::project_needed_rows::key_name;
+use pietto_emit::_project::project_premises::{
+    Premise, StatementPremises, relied_evidence, request_premises,
+};
 use pietto_emit::_project::project_sql_emission::EmissionArtifactBase;
 use pietto_emit::_project::project_sql_emission_ast::{
     self as sql, Producer, RowColumn, SQLSelect, Scan, Unit,
@@ -18,11 +22,14 @@ use pietto_emit::_project::project_sql_emission_ast::{
 use pietto_emit::_project::project_sql_emission_contract::{
     BoundField, BoundSource, PremiseScope, PreparedEmission, source_family,
 };
+use pietto_emit::_project::project_sql_emission_enums as enums;
 use pietto_emit::_project::project_sql_emission_joins::{JoinBody, JoinOutput};
 use pietto_emit::_project::project_sql_emission_nested::CollectColumn;
+use pietto_emit::_project::project_sql_emission_rendering::{Access, declared_access};
 use pietto_emit::_project::project_sql_emission_results::LimitValue;
 use pietto_emit::_project::project_sql_emission_rows::{
     PlanRef, RowOriginal, RowValue, SQLBlockRead, SQLBlockTarget, SQLParameterRead, StageColumn,
+    converted_zones, realization_of,
 };
 use pietto_emit::_project::project_sql_emission_sets::SetBody;
 use pietto_emit::_project::project_sql_emission_unnest::UnnestRows;
@@ -36,8 +43,8 @@ use pietto_plan::_project::project_sql_emission_parameters::{Original, Parameter
 use pietto_plan::_project::project_sql_plan::ProjectSQLPlan;
 use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression;
 use pietto_project_base::_project::project_compiled_schema::{
-    Address, COLLECT_OPERATOR, CompiledError, Description, MEMBERS, Record, Scalar, ScalarValue,
-    SchemaError, Value, declaration_values, fields_of,
+    Address, COLLECT_OPERATOR, CompiledError, Conversion, Description, LATEST_ROW, MEMBERS,
+    READ_ONCE, Record, Scalar, ScalarValue, SchemaError, Value, declaration_values, fields_of,
 };
 use pietto_project_core::_project::model::CompiledProjectInput;
 use pietto_project_core::_project::module_catalog::ProjectDeclarationOccurrence;
@@ -193,7 +200,7 @@ pub(crate) fn physical(realization: &Realization) -> R<String> {
 /// py: line 58
 pub fn _logical(value: &pietto_semantic::semantic::model::ValueType) -> Value {
     tuple(vec![
-        s(&value.resolved_type.name),
+        s(enums::recorded(&value.resolved_type)),
         s(value.nullability.value()),
     ])
 }
@@ -438,8 +445,43 @@ pub(crate) fn node_identity(ast: &Ast, node: pietto_ast::ast_nodes::NodeId) -> R
     Ok(predicate_identity(span, node.text_field("name")))
 }
 
-/// The operation token of one `SQLOperation` (py lines 838-861).
-pub(crate) fn operation_token(ast: &Ast, role: &str, original: &ProjectSQLExpression) -> R<String> {
+/// The operator name of the conversion of a `source` value.
+pub(crate) fn cast_token(
+    ast: &Ast,
+    cast: &pietto_plan::_project::project_sql_plan_expressions::ProjectSQLCast,
+    source: &str,
+) -> R<String> {
+    use pietto_project_core::_project::query_parameters::declared_decimal;
+    let target = ast.get(cast.expression).target;
+    Conversion::new(source, &ast.get(target).name, declared_decimal(ast, target))
+        .map(|found| found.token())
+        .ok_or(SchemaError::Python("KeyError"))
+}
+
+/// `(precision, scale)` of a Decimal realization, None for any other.
+pub(crate) fn decimal_digits(realization: &Realization) -> R<Value> {
+    let storage = |name: &str| -> R<Value> {
+        match realization.storage.get(name) {
+            Some(pyvalue::json::Value::Int(i)) => Ok(Value::Int(pyint(i)?)),
+            Some(_) => Err(SchemaError::Python("TypeError")),
+            None => Err(key_error()),
+        }
+    };
+    Ok(if realization.tag == "Decimal" {
+        tuple(vec![storage("precision")?, storage("scale")?])
+    } else {
+        Value::None
+    })
+}
+
+/// The operation token of one `SQLOperation` (py lines 838-861); `source` is the type of its
+/// first operand.
+pub(crate) fn operation_token(
+    ast: &Ast,
+    role: &str,
+    original: &ProjectSQLExpression,
+    source: &str,
+) -> R<String> {
     use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression as X;
     Ok(match (role, original) {
         ("scalar_call", X::ProjectSQLScalarCall(call)) => call.callee_symbol.name.clone(),
@@ -453,12 +495,7 @@ pub(crate) fn operation_token(ast: &Ast, role: &str, original: &ProjectSQLExpres
                 "in".to_owned()
             }
         }
-        ("cast", X::ProjectSQLCast(c)) => {
-            format!(
-                "int_to_{}",
-                ast.get(ast.get(c.expression).target).name.to_lowercase()
-            )
-        }
+        ("cast", X::ProjectSQLCast(c)) => cast_token(ast, c, source)?,
         ("conditional", _) => "if_else".to_owned(),
         ("between", _) => "between".to_owned(),
         ("not", _) => "not".to_owned(),
@@ -487,8 +524,8 @@ pub struct _Export<'a, E: ExecArtifactPort> {
     records: IndexMap<Address, Option<Record>>,
     counts: HashMap<String, i64>,
     // shortcut: keyed by the record values, not `id(owner)`: Rust may hold one occurrence in two
-    // `Arc`s where Python shares the object; distinct equal owners never meet in one artifact.
-    declarations: HashMap<Vec<Value>, Address>,
+    // `Arc`s where Python shares the object, and what else tells two owners of equal values apart.
+    declarations: HashMap<(Vec<Value>, bool), Address>,
     sources: HashMap<usize, Address>,
     source_ports: HashMap<usize, Vec<Address>>,
     units: HashMap<usize, Address>,
@@ -505,6 +542,8 @@ pub struct _Export<'a, E: ExecArtifactPort> {
     reads: HashMap<usize, Address>,
     contexts: HashMap<usize, Address>,
     field_refs: HashMap<usize, Address>,
+    /// Each `source_unique` by its source and its declaration.
+    uniques: HashMap<(usize, NodeId), Address>,
     block_uses: Option<HashMap<usize, Address>>,
     current_unit: Option<Body>,
     capture_context: Option<(Source, Address)>,
@@ -574,6 +613,7 @@ impl<'a, E: ExecArtifactPort> _Export<'a, E> {
             reads: HashMap::new(),
             contexts: HashMap::new(),
             field_refs: HashMap::new(),
+            uniques: HashMap::new(),
             block_uses: None,
             current_unit: None,
             capture_context: None,
@@ -654,11 +694,13 @@ impl<'a, E: ExecArtifactPort> _Export<'a, E> {
             &owner.identity.declared_name,
             owner.let_position,
         );
-        if let Some(address) = self.declarations.get(&values) {
+        // A table function shares its reader's coordinates, and may share its name.
+        let occurrence = (values.clone(), owner.table_function.is_some());
+        if let Some(address) = self.declarations.get(&occurrence) {
             return Ok(address.clone());
         }
-        let address = self.add("declaration", values.clone())?;
-        self.declarations.insert(values, address.clone());
+        let address = self.add("declaration", values)?;
+        self.declarations.insert(occurrence, address.clone());
         Ok(address)
     }
 
@@ -688,7 +730,7 @@ impl<'a, E: ExecArtifactPort> _Export<'a, E> {
             let (mut fields, mut ports) = (Vec::new(), Vec::new());
             for f in &source.fields {
                 let logical = tuple(vec![
-                    s(&f.field.evidence.resolved_type.name),
+                    s(enums::recorded_field(&f.field.evidence.resolved_type)),
                     s(f.field.effective_nullability.value()),
                 ]);
                 let representation = String::from_utf8(f.representation.clone())
@@ -746,8 +788,8 @@ impl<'a, E: ExecArtifactPort> _Export<'a, E> {
         Ok(())
     }
 
-    /// py: line 192
-    pub fn source_unique_records(&mut self) -> R<()> {
+    /// py: line 192, with each wider key that `premises` hold.
+    fn source_unique_records(&mut self, premises: &StatementPremises) -> R<()> {
         let mut seen = HashSet::new();
         for source in self.request.sources.clone() {
             let definitions: Vec<_> = (self.plan.bindings.definitions.iter())
@@ -757,43 +799,147 @@ impl<'a, E: ExecArtifactPort> _Export<'a, E> {
             if definitions.len() != 1 {
                 return fail("COMPILED_SOURCE_KEY_OWNER");
             }
+            let mut supports = Vec::new();
             for unique in &definitions[0].entry.active_properties().relational.keys {
                 for fact in &unique.supports {
                     use pietto_project_core::_project::project_ir_relational_properties::ProjectIRSupport as F;
                     let F::CandidateKeyFact(fact) = fact else {
                         return Err(SchemaError::Python("AttributeError"));
                     };
-                    for support in &fact.supports {
-                        if !seen.insert(key(support)) {
-                            continue;
-                        }
-                        let ports = self.source_ports[&key(&source)].clone();
-                        let fields: Vec<Address> = (support.determinants.iter())
-                            .map(|d| {
-                                usize::try_from(d.source_field_identity().field_position)
-                                    .ok()
-                                    .and_then(|i| ports.get(i).cloned())
-                                    .ok_or(SchemaError::Python("IndexError"))
-                            })
-                            .collect::<R<_>>()?;
-                        let source_address = self.sources[&key(&source)].clone();
-                        let shape = self.declaration(&support.declaration.shape_occurrence)?;
-                        self.add(
-                            "source_unique",
-                            vec![
-                                at(source_address),
-                                at(shape),
-                                Value::Int(support.identity.declaration.shape_item_position),
-                                addrs(&fields),
-                                s(support.null_policy.value()),
-                                s(support.origin.value()),
-                                s(support.trust.value()),
-                                s(support.enforcement.value()),
-                            ],
-                        )?;
-                    }
+                    supports.extend(fact.supports.iter().cloned());
                 }
             }
+            supports.extend(relied_evidence(&self.plan, premises, &source.owner));
+            for support in supports {
+                if !seen.insert(key(&support)) {
+                    continue;
+                }
+                let ports = self.source_ports[&key(&source)].clone();
+                let fields: Vec<Address> = (support.determinants.iter())
+                    .map(|d| {
+                        usize::try_from(d.source_field_identity().field_position)
+                            .ok()
+                            .and_then(|i| ports.get(i).cloned())
+                            .ok_or(SchemaError::Python("IndexError"))
+                    })
+                    .collect::<R<_>>()?;
+                let source_address = self.sources[&key(&source)].clone();
+                let shape = self.declaration(&support.declaration.shape_occurrence)?;
+                let address = self.add(
+                    "source_unique",
+                    vec![
+                        at(source_address),
+                        at(shape),
+                        Value::Int(support.identity.declaration.shape_item_position),
+                        addrs(&fields),
+                        s(support.null_policy.value()),
+                        s(support.origin.value()),
+                        s(support.trust.value()),
+                        s(support.enforcement.value()),
+                    ],
+                )?;
+                let declared = support.declaration.unique.raw();
+                self.uniques.insert((key(&source), declared), address);
+            }
+        }
+        Ok(())
+    }
+
+    /// The facts of the stored data that the statement relies on, by source.
+    fn reliance_records(&mut self, premises: StatementPremises) -> R<()> {
+        let plan = self.plan.clone();
+        for (binding, facts) in plan.sources.iter().zip(premises) {
+            let source = (self.request.sources.iter())
+                .find(|source| Arc::ptr_eq(&source.owner, &binding.source.owner()))
+                .map(key)
+                .ok_or_else(key_error)?;
+            for fact in facts {
+                let (kind, subject) = match &fact.subject {
+                    Premise::NonNull(port) => ("non_null", self.field_refs.get(&key(&port.field))),
+                    Premise::Unique(item) => ("unique", self.uniques.get(&(source, item.raw()))),
+                    Premise::Collation(port) => {
+                        ("collation", self.field_refs.get(&key(&port.field)))
+                    }
+                };
+                let subject = at(subject.cloned().ok_or_else(key_error)?);
+                let roles = fact.roles.iter().map(|role| s(role.value())).collect();
+                let source = at(self.sources[&source].clone());
+                self.add("reliance", vec![s(kind), source, subject, tuple(roles)])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The time zones whose rules the statement needs of its server.
+    fn zone_records(&mut self) -> R<()> {
+        for zone in converted_zones(self.ast, &self.plan) {
+            self.add("time_zone", vec![s(zone)])?;
+        }
+        Ok(())
+    }
+
+    /// What the program declares of the indexes and the parents of the sources (`Access`).
+    fn access_records(&mut self) -> R<()> {
+        let request = self.request.clone();
+        for Access {
+            source,
+            fields,
+            parent,
+        } in declared_access(&request)
+        {
+            let source = &request.sources[source];
+            let parent = parent.map(|(parent, fields)| (&request.sources[parent], fields));
+            let described = |positions: Vec<i64>, of: &Arc<BoundSource>| -> R<Value> {
+                let mut found = Vec::new();
+                for position in positions {
+                    let mut own = of.fields.iter();
+                    let field = own
+                        .find(|field| field.ordinal == position)
+                        .ok_or_else(key_error)?;
+                    found.push(
+                        self.field_refs
+                            .get(&key(&field.field))
+                            .cloned()
+                            .ok_or_else(key_error)?,
+                    );
+                }
+                Ok(addrs(&found))
+            };
+            let fields = described(fields, source)?;
+            let (parent, matches) = match parent {
+                Some((parent, fields)) => (
+                    at(self.sources[&key(parent)].clone()),
+                    described(fields, parent)?,
+                ),
+                None => (Value::None, tuple(Vec::new())),
+            };
+            let source = at(self.sources[&key(source)].clone());
+            self.add("access", vec![source, fields, parent, matches])?;
+        }
+        Ok(())
+    }
+
+    /// The several grouping sets of the record `aggregate`, and the keys that each flag among its
+    /// values names.
+    fn grouping_sets<'v>(
+        &mut self,
+        aggregate: &Address,
+        sets: &[Vec<usize>],
+        flags: impl Iterator<Item = (&'v Address, &'v Vec<usize>)>,
+    ) -> R<()> {
+        let places = |keys: &[usize]| -> R<Value> {
+            let places = keys.iter().map(|key| i64::try_from(*key).map(Value::Int));
+            let places: Result<Vec<_>, _> = places.collect();
+            Ok(tuple(
+                places.map_err(|_| SchemaError::Python("OverflowError"))?,
+            ))
+        };
+        for (position, set) in (0..).zip(sets) {
+            let fields = vec![at(aggregate.clone()), Value::Int(position), places(set)?];
+            self.add("grouping_set", fields)?;
+        }
+        for (value, keys) in flags.filter(|(_, keys)| !keys.is_empty()) {
+            self.add("grouping_flag", vec![at(value.clone()), places(keys)?])?;
         }
         Ok(())
     }
@@ -901,7 +1047,7 @@ impl<'a, E: ExecArtifactPort> _Export<'a, E> {
             )?;
             self.sites.insert(key(site), reference.clone());
             use pietto_ast::ast_nodes::LiteralValue as L;
-            let (tag, value) = match &self.ast.get(p.literal).value {
+            let (tag, value) = match &p.value(self.ast) {
                 L::None => {
                     let address = self.add("null_literal", vec![at(reference)])?;
                     self.literals.insert(p.literal.raw().index(), address);
@@ -910,7 +1056,7 @@ impl<'a, E: ExecArtifactPort> _Export<'a, E> {
                 L::Bool(b) => ("Bool", ScalarValue::Bool(*b)),
                 L::Int(i) => ("Int", ScalarValue::Int(pyint(i)?)),
                 L::Float(f) => ("Float", ScalarValue::Float(*f)),
-                L::Decimal(d) => ("Float", ScalarValue::Float(d.to_f64())),
+                L::Decimal(d) => ("Decimal", ScalarValue::Decimal((**d).clone())),
                 L::Str(t) => ("Text", ScalarValue::Str(t.to_string())),
                 L::Date(d) => ("Date", ScalarValue::Str(d.isoformat())),
                 L::DateTime(t) => ("Timestamp", ScalarValue::Str(t.isoformat())),
@@ -1000,6 +1146,7 @@ impl<'a, E: ExecArtifactPort> _Export<'a, E> {
             Scan::Named(scan) => Source::Unit(scan.body.clone()),
             Scan::Stage(scan) => Source::Unit(Unit::Row(scan.body.clone())),
             Scan::Join(scan) => Source::Unit(Unit::Join(scan.body.clone())),
+            Scan::Input(input) => Source::of(&input.producer),
             Scan::Result(scan) => Source::Unit(Unit::Row(scan.body.clone())),
         }
     }
@@ -1222,7 +1369,7 @@ impl<'a, E: ExecArtifactPort> _Export<'a, E> {
             }
             let records: pietto_project_base::_project::project_compiled_schema::Records =
                 (self.records.iter())
-                    .filter_map(|(a, r)| r.clone().map(|r| (a.clone(), r)))
+                    .filter_map(|(a, r)| Some((Arc::new(a.clone()), Arc::new(r.clone()?))))
                     .collect();
             let bindings = predicate_bindings(self.ast, site)
                 .map_err(|_| SchemaError::Python("ValueError"))?;
@@ -1779,7 +1926,11 @@ impl<'a, E: ExecArtifactPort> _Export<'a, E> {
                     "cast" => "cast",
                     _ => return fail("COMPILED_EXPORT_SCALAR"),
                 };
-                let token = operation_token(self.ast, role, original)?;
+                let source = (value.operands.first()).map_or_else(String::new, |operand| {
+                    let family = self.request.family.as_str();
+                    realization_of(self.ast, operand, family).tag.clone()
+                });
+                let token = operation_token(self.ast, role, original, &source)?;
                 let mut operands = Vec::new();
                 for v in &value.operands {
                     operands.push(at(self.scalar(v, producer, r#use, join_inputs)?));
@@ -1816,7 +1967,7 @@ impl<'a, E: ExecArtifactPort> _Export<'a, E> {
             ordering.push(tuple(vec![
                 at(read),
                 s(&item.direction),
-                opt(item.nulls.as_deref(), s),
+                s(item.nulls.value()),
             ]));
         }
         let frame = match &specification.frame {
@@ -1970,7 +2121,7 @@ impl<'a, E: ExecArtifactPort> _Export<'a, E> {
                     s(&format!("c{}", column.ordinal)),
                     logical.clone(),
                     s(&physical(&column.realization)?),
-                    Value::None,
+                    decimal_digits(&column.realization)?,
                     Value::None,
                 ],
             )?;
@@ -2202,7 +2353,7 @@ impl<'a, E: ExecArtifactPort> _Export<'a, E> {
             )?);
         }
         self.unit_ports.insert(key(unit), ports.clone());
-        let (law, source_positions) = join_law(&unit.join)?;
+        let (law, source_positions) = join_law(self.ast, &unit.join)?;
         let layout = tuple(vec![
             s(&unit.symbol.name),
             tuple(unit.cte_columns.iter().map(|c| s(&c.name)).collect()),
@@ -2263,18 +2414,7 @@ impl<'a, E: ExecArtifactPort> _Export<'a, E> {
             let realization =
                 (column.realization.as_deref()).ok_or(SchemaError::Python("AttributeError"))?;
             let logical = realized_strict(realization);
-            let storage = |name: &str| -> R<Value> {
-                match realization.storage.get(name) {
-                    Some(pyvalue::json::Value::Int(i)) => Ok(Value::Int(pyint(i)?)),
-                    Some(_) => Err(SchemaError::Python("TypeError")),
-                    None => Err(key_error()),
-                }
-            };
-            let decimal = if realization.tag == "Decimal" {
-                tuple(vec![storage("precision")?, storage("scale")?])
-            } else {
-                Value::None
-            };
+            let decimal = decimal_digits(realization)?;
             let meaning = if matches!(realization.tag.as_str(), "Timestamp" | "UUID") {
                 s(&realization.tag)
             } else {
@@ -2448,7 +2588,7 @@ impl<'a, E: ExecArtifactPort> _Export<'a, E> {
             let label = if collected {
                 column.export_name()?
             } else {
-                column.label().to_owned()
+                column.port_label().to_owned()
             };
             ports.push(self.add(
                 "port",
@@ -2526,6 +2666,8 @@ impl<'a, E: ExecArtifactPort> _Export<'a, E> {
                         layout,
                     ],
                 )?;
+                let flags = aggregation.values.iter().map(|value| &value.flags);
+                self.grouping_sets(address, &aggregation.sets, values[keys..].iter().zip(flags))?;
             }
             "row" => {
                 let stage = match &row {
@@ -2554,14 +2696,11 @@ impl<'a, E: ExecArtifactPort> _Export<'a, E> {
                 if let Some(order) = &u.order {
                     for item in &order.items {
                         let read = self.read(&item.read, &producer, &r#use)?;
-                        use pietto_emit::_project::project_sql_emission_results::IntKey;
-                        let mut fields = vec![at(read), s(&item.direction)];
-                        match item.integer_key {
-                            None => (),
-                            Some(IntKey::Negate) => fields.push(s("negate")),
-                            Some(IntKey::Binary(op, n)) => fields.extend([s(op), Value::Int(n)]),
-                        }
-                        ordering.push(tuple(fields));
+                        ordering.push(tuple(vec![
+                            at(read),
+                            s(&item.direction),
+                            s(item.nulls.value()),
+                        ]));
                     }
                 }
                 let (limit, limit_literal) = match &u.limit {
@@ -2644,7 +2783,7 @@ impl<'a, E: ExecArtifactPort> _Export<'a, E> {
                 let expr = self.add("read", vec![at(port), at(r#use.clone()), s("value")])?;
                 let field = &column.source_field.field;
                 let logical = tuple(vec![
-                    s(&field.evidence.resolved_type.name),
+                    s(enums::recorded_field(&field.evidence.resolved_type)),
                     s(field.effective_nullability.value()),
                 ]);
                 Ok((expr, logical))
@@ -2771,13 +2910,15 @@ impl<'a, E: ExecArtifactPort> _Export<'a, E> {
                 let mut order_by = Vec::new();
                 for item in &column.order_by {
                     let value = self.scalar(&item.value, Some(producer), Some(r#use), None)?;
-                    order_by
-                        .push(self.add("aggregate_order", vec![at(value), s(&item.direction)])?);
+                    order_by.push(self.add(
+                        "aggregate_order",
+                        vec![at(value), s(&item.direction), s(item.nulls.value())],
+                    )?);
                 }
                 let expr = self.add(
                     "aggregate_value",
                     vec![
-                        s(&column.function),
+                        s(column.recorded_function()),
                         tuple(arguments),
                         addrs(&order_by),
                         logical.clone(),
@@ -2824,6 +2965,15 @@ impl ColumnRef {
             Self::Result(RC::ResultColumn(c)) => &c.label,
             Self::Result(RC::ResultGroupColumn(c)) => &c.label,
         }
+    }
+    /// The label of its port. A column of keys keeps the name that marks it, by which `execute()`
+    /// stores the groups that they pick; the body renders it as ``c<i>``.
+    pub(crate) fn port_label(&self) -> &str {
+        match self {
+            Self::Row(column) => key_name(column),
+            _ => None,
+        }
+        .unwrap_or_else(|| self.label())
     }
     /// `column.export.identity.name`.
     pub(crate) fn export_name(&self) -> R<String> {
@@ -2917,12 +3067,14 @@ pub(crate) fn values_cell(
         L::Bool(b) => Some(ScalarValue::Bool(*b)),
         L::Int(i) => pyint(i).ok().map(ScalarValue::Int),
         L::Float(f) => Some(ScalarValue::Float(*f)),
+        L::Decimal(d) => Some(ScalarValue::Decimal(d.clone())),
         L::Str(t) => Some(ScalarValue::Str(t.clone())),
     }
 }
 
 /// `law, source_positions` of a JOIN (py lines 1214-1225).
 pub(crate) fn join_law(
+    ast: &Ast,
     join: &pietto_plan::_project::project_sql_plan_joins::ProjectSQLJoin,
 ) -> R<(&'static str, Vec<i64>)> {
     let original = &join.source.source;
@@ -2936,7 +3088,8 @@ pub(crate) fn join_law(
         })
         .map(|(i, _)| i as i64)
         .collect();
-    Ok(("current", positions))
+    let asof = ast.get(original.r#use.clause).asof;
+    Ok((if asof { LATEST_ROW } else { "current" }, positions))
 }
 
 /// The risk law of an aggregate stage (py lines 1415-1426).
@@ -2946,6 +3099,7 @@ pub(crate) fn aggregate_risk_law(
     use pietto_plan::py::ProjectAggregateGroupedClauseReadinessOrProjectConcreteJoinedAggregationEtc15dfb4 as A;
     // Every concrete joined aggregation's region is a current multi-fact region in Rust.
     Ok(match &aggregation.aggregation.authority.source {
+        A::ProjectConcreteJoinedAggregation(joined) if joined.read_once => Some(READ_ONCE),
         A::ProjectConcreteJoinedAggregation(_) => Some("current"),
         _ => None,
     })
@@ -2964,8 +3118,9 @@ pub fn build_compiled<E: ExecArtifactPort>(
     compatibility: Vec<Value>,
     check: Arc<dyn pietto_project_core::ports::DescriptionCheck>,
 ) -> R<Arc<CompiledProjectInput>> {
-    // `_Export.__init__`'s `self.view = inspect(artifact, guarded)`; `verify_export` reads its own.
-    (exec.inspect(artifact, guarded)).map_err(|_| SchemaError::Python("BindingError"))?;
+    // `_Export.__init__`'s `self.view = inspect(artifact, guarded)`, which the check reads too.
+    let view =
+        (exec.inspect(artifact, guarded)).map_err(|_| SchemaError::Python("BindingError"))?;
     let refined = match refinement {
         None => None,
         Some(value) => {
@@ -2980,9 +3135,11 @@ pub fn build_compiled<E: ExecArtifactPort>(
     let mut primary = _Export::new(ast, artifact, exec, compatibility.clone())?;
     primary.guarded = guarded.is_some();
     primary.refinement = refined;
-    let description = primary.run()?;
-    crate::_project::project_compiled_verification::verify_export(
-        &description,
+    let root = CompiledProjectInput::new(Arc::new(primary.run()?), check.clone())?;
+    crate::_project::project_compiled_verification::verify_view_export(
+        &root.description,
+        &root.records,
+        &view,
         ast,
         artifact,
         guarded,
@@ -2998,11 +3155,14 @@ pub fn build_compiled<E: ExecArtifactPort>(
         })
         .cloned()
         .collect();
+    if missing.is_empty() {
+        return Ok(root);
+    }
     let mut components = vec![RetainedComponent {
         literals: primary.literals.clone(),
         requests: primary.requests.clone(),
         match_uses: primary.match_uses.clone(),
-        description,
+        description: root.description.clone(),
     }];
     for owner in &missing {
         use pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralPolicy::PreserveLiterals;
@@ -3053,16 +3213,7 @@ pub fn build_compiled<E: ExecArtifactPort>(
         )?;
         components.push(exporter.component(child));
     }
-    let description = if components.len() > 1 {
-        merge_retained_components(&components, &completed.single_match_requests, exec)?
-    } else {
-        components
-            .pop()
-            .ok_or(SchemaError::Python("IndexError"))?
-            .description
-    };
-    crate::_project::project_compiled_verification::verify_description(&description, exec)?;
-    CompiledProjectInput::new(Arc::new(description), check)
+    merge_retained_components(&components, &completed.single_match_requests, check)
 }
 
 impl<E: ExecArtifactPort> _Export<'_, E> {
@@ -3614,7 +3765,13 @@ impl<E: ExecArtifactPort> _Export<'_, E> {
     pub fn run(&mut self) -> R<Description> {
         use pietto_emit::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery as Q;
         self.source_records()?;
-        self.source_unique_records()?;
+        let premises = request_premises(&self.request)
+            .and_then(Result::ok)
+            .ok_or(SchemaError::Python("ValueError"))?;
+        self.source_unique_records(&premises)?;
+        self.reliance_records(premises)?;
+        self.access_records()?;
+        self.zone_records()?;
         self.premise_records()?;
         self.literal_records()?;
         let (units, ctes): (Vec<Body>, HashMap<usize, Arc<sql::SQLCTE>>) = match &self.artifact.ast
@@ -3714,7 +3871,9 @@ impl<E: ExecArtifactPort> _Export<'_, E> {
         if self.records.values().any(Option::is_none) {
             return fail("COMPILED_EXPORT_INCOMPLETE");
         }
-        let records: Vec<Record> = self.records.values().flatten().cloned().collect();
+        let records: Vec<Arc<Record>> = (self.records.values().flatten())
+            .map(|r| Arc::new(r.clone()))
+            .collect();
         let members = MEMBERS
             .iter()
             .map(|name| {

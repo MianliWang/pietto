@@ -490,7 +490,7 @@ def _paired(a: list[Any], b: list[Any], field: str) -> list[tuple[Any, Any, Any]
 
 
 def _compare(order: tuple[tuple[str, bool], ...]) -> Callable[[Any, Any], int]:
-    """PostgreSQL order: NULL last ascending, first descending."""
+    """Pietto's order: None last in both directions."""
 
     def compare(a: Any, b: Any) -> int:
         for name, descending in order:
@@ -498,9 +498,9 @@ def _compare(order: tuple[tuple[str, bool], ...]) -> Callable[[Any, Any], int]:
             if x is None or y is None:
                 result = (x is None) - (y is None)
             else:
-                result = (x > y) - (x < y)
+                result = ((x > y) - (x < y)) * (-1 if descending else 1)
             if result:
-                return -result if descending else result
+                return result
         return 0
 
     return compare

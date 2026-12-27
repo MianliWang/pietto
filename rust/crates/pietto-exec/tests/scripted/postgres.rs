@@ -83,6 +83,12 @@ pub enum Reply {
     Command(String),
     /// An ErrorResponse: SQLSTATE and message.
     Error(String, String),
+    /// Rows, then an ErrorResponse in place of their end.
+    Cut(Rows, String, String),
+    /// The rows again and again until a cancel ends the statement.
+    Endless(Rows),
+    /// The columns, and of a row of so many bytes the first five: the server sends no more of it.
+    Stalled(Rows, u32),
     /// Close the connection without answering.
     HangUp,
 }
@@ -92,15 +98,18 @@ pub enum Reply {
 pub enum Msg {
     Query(String),
     Parse {
+        name: String,
         sql: String,
         types: Vec<u32>,
     },
     /// Each parameter's format code and bytes, and the result format codes.
     Bind {
+        statement: String,
         params: Vec<(i16, Option<Vec<u8>>)>,
         results: Vec<i16>,
     },
-    Describe(u8),
+    /// `S` and a statement's name, or `P`.
+    Describe(u8, String),
     Execute,
     Sync,
     Close,
@@ -157,6 +166,30 @@ pub struct Session {
     pub pid: i32,
     /// ReadyForQuery's status: `I`, `T` or `E`.
     pub status: u8,
+    events: Arc<Mutex<Vec<Event>>>,
+}
+
+impl Session {
+    /// Whether the server has had a CancelRequest.
+    fn has_cancel(&self) -> bool {
+        let events = self.events.lock().expect("events");
+        events.iter().any(|e| matches!(e, Event::Cancel(_)))
+    }
+
+    /// Wait until the server has had `count` CancelRequests; false when they do not come.
+    pub fn canceled(&self, count: usize) -> bool {
+        let seen = || {
+            let events = self.events.lock().expect("events");
+            events
+                .iter()
+                .filter(|e| matches!(e, Event::Cancel(_)))
+                .count()
+        };
+        (0..2000).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            seen() >= count
+        })
+    }
 }
 
 type Script = dyn Fn(&mut Session, &str, &[Option<String>]) -> Option<Reply> + Send + Sync;
@@ -229,7 +262,7 @@ impl Server {
     pub fn parse_types(&self, sql: &str) -> Vec<Vec<u32>> {
         (self.events().into_iter())
             .filter_map(|e| match e {
-                Event::Msg(_, Msg::Parse { sql: s, types }) if s == sql => Some(types),
+                Event::Msg(_, Msg::Parse { sql: s, types, .. }) if s == sql => Some(types),
                 _ => None,
             })
             .collect()
@@ -474,6 +507,16 @@ fn healthy(
     if upper == "COMMIT" || upper == "ROLLBACK" {
         return Reply::Command(upper);
     }
+    if upper.starts_with("SAVEPOINT ") {
+        return Reply::Command("SAVEPOINT".to_owned());
+    }
+    if upper.starts_with("LOCK TABLE ") {
+        return Reply::Command("LOCK TABLE".to_owned());
+    }
+    if upper.starts_with("ROLLBACK TO ") {
+        session.status = b'T';
+        return Reply::Command("ROLLBACK".to_owned());
+    }
     if sql == "SELECT version();" || sql == "SELECT version()" {
         let v = "PostgreSQL 18.6 on x86_64-pc-linux-gnu, compiled by gcc, 64-bit";
         return Reply::Rows(Rows::new(
@@ -508,12 +551,12 @@ fn healthy(
         let cols = [("attrelid", 26), ("attnum", 21), ("atttypid", 26)];
         return Reply::Rows(Rows::new(&cols, Vec::new()));
     }
+    // The arguments tell most answers apart sooner than the long texts of the catalog's reads.
     let found = (world.answers.iter())
-        .find(|(s, p, _)| s == sql && (describe || p.as_ref().is_none_or(|p| p == params)));
+        .find(|(s, p, _)| (describe || p.as_ref().is_none_or(|p| p == params)) && s == sql);
     if let Some((_, _, rows)) = found {
         return Reply::Rows(rows.clone());
     }
-    let _ = session;
     Reply::Error(
         "42601".to_owned(),
         format!("scripted: no answer for {sql:?} {params:?}"),
@@ -530,9 +573,15 @@ fn run(shared: &Shared, session: &mut Session, sql: &str, params: &[Option<Strin
     let reply = (shared.1)(session, sql, params)
         .unwrap_or_else(|| healthy(&shared.0, session, sql, params, false));
     match &reply {
-        Reply::Error(..) if session.status == b'T' => session.status = b'E',
+        Reply::Error(..) | Reply::Cut(..) | Reply::Endless(_) | Reply::Stalled(..)
+            if session.status == b'T' =>
+        {
+            session.status = b'E';
+        }
         Reply::Command(t) if t == "BEGIN" => session.status = b'T',
-        Reply::Command(t) if t == "COMMIT" || t == "ROLLBACK" => session.status = b'I',
+        Reply::Command(t) if t == sql && (t == "COMMIT" || t == "ROLLBACK") => {
+            session.status = b'I';
+        }
         _ => {}
     }
     reply
@@ -644,6 +693,7 @@ fn serve(conn: usize, tcp: TcpStream, shared: &Shared) -> io::Result<()> {
         conn,
         pid: 200 + conn as i32,
         status: b'I',
+        events: shared.2.clone(),
     };
     let mut out = auth(0, b"");
     let param = |k: &str| {
@@ -691,15 +741,15 @@ fn serve(conn: usize, tcp: TcpStream, shared: &Shared) -> io::Result<()> {
         let message = match kind {
             b'Q' => Msg::Query(take_cstr(&mut rest)),
             b'P' => {
-                let _name = take_cstr(&mut rest);
+                let name = take_cstr(&mut rest);
                 let sql = take_cstr(&mut rest);
                 let n = be16(rest) as usize;
                 let types = (0..n).map(|i| be32(&rest[2 + 4 * i..]) as u32).collect();
-                Msg::Parse { sql, types }
+                Msg::Parse { name, sql, types }
             }
             b'B' => {
                 let _portal = take_cstr(&mut rest);
-                let _statement = take_cstr(&mut rest);
+                let statement = take_cstr(&mut rest);
                 let nf = be16(rest) as usize;
                 let formats: Vec<i16> = (0..nf).map(|i| be16(&rest[2 + 2 * i..])).collect();
                 rest = &rest[2 + 2 * nf..];
@@ -722,9 +772,17 @@ fn serve(conn: usize, tcp: TcpStream, shared: &Shared) -> io::Result<()> {
                 }
                 let nr = be16(rest) as usize;
                 let results = (0..nr).map(|i| be16(&rest[2 + 2 * i..])).collect();
-                Msg::Bind { params, results }
+                Msg::Bind {
+                    statement,
+                    params,
+                    results,
+                }
             }
-            b'D' => Msg::Describe(body[0]),
+            b'D' => {
+                let what = rest[0];
+                rest = &rest[1..];
+                Msg::Describe(what, take_cstr(&mut rest))
+            }
             b'E' => Msg::Execute,
             b'S' => Msg::Sync,
             b'C' => Msg::Close,
@@ -747,6 +805,9 @@ fn serve(conn: usize, tcp: TcpStream, shared: &Shared) -> io::Result<()> {
                     Reply::HangUp => return Ok(()),
                     Reply::Error(state, text) => out.extend(error(&state, &text)),
                     Reply::Command(t) => out.extend(complete(&t)),
+                    Reply::Cut(..) | Reply::Endless(_) | Reply::Stalled(..) => {
+                        unreachable!("a prepared statement's")
+                    }
                     Reply::Rows(rows) if copy.is_some() => out.extend(copy_out(&rows)),
                     Reply::Rows(rows) => {
                         out.extend(row_description(&rows.cols, 0));
@@ -758,12 +819,16 @@ fn serve(conn: usize, tcp: TcpStream, shared: &Shared) -> io::Result<()> {
                 }
                 out.extend(ready(session.status));
             }
-            Msg::Parse { sql, types } => {
-                statements.insert(String::new(), (sql, types));
+            Msg::Parse { name, sql, types } => {
+                statements.insert(name, (sql, types));
                 out.extend(msg(b'1', b""));
             }
-            Msg::Bind { params, results } => {
-                let (sql, types) = statements.get("").cloned().unwrap_or_default();
+            Msg::Bind {
+                statement,
+                params,
+                results,
+            } => {
+                let (sql, types) = statements.get(&statement).cloned().unwrap_or_default();
                 let text = (params.into_iter().enumerate())
                     .map(|(i, (format, bytes))| {
                         bytes.map(|b| param_text(&b, format, types.get(i).copied().unwrap_or(0)))
@@ -772,9 +837,9 @@ fn serve(conn: usize, tcp: TcpStream, shared: &Shared) -> io::Result<()> {
                 portals.insert(String::new(), (sql, text, results.contains(&1)));
                 out.extend(msg(b'2', b""));
             }
-            Msg::Describe(what) => {
+            Msg::Describe(what, name) => {
                 let sql = if what == b'S' {
-                    let (sql, types) = statements.get("").cloned().unwrap_or_default();
+                    let (sql, types) = statements.get(&name).cloned().unwrap_or_default();
                     let count = (1..=99)
                         .take_while(|i| sql.contains(&format!("${i}")))
                         .count();
@@ -796,7 +861,12 @@ fn serve(conn: usize, tcp: TcpStream, shared: &Shared) -> io::Result<()> {
                 };
                 let scripted = (shared.1)(&mut session, &sql, &[]);
                 let reply = match scripted {
-                    Some(rows @ Reply::Rows(_)) => rows,
+                    Some(
+                        Reply::Rows(r)
+                        | Reply::Cut(r, ..)
+                        | Reply::Endless(r)
+                        | Reply::Stalled(r, _),
+                    ) => Reply::Rows(r),
                     _ => healthy(&shared.0, &mut session, &sql, &[], true),
                 };
                 match reply {
@@ -814,6 +884,31 @@ fn serve(conn: usize, tcp: TcpStream, shared: &Shared) -> io::Result<()> {
                     Reply::Error(state, text) => {
                         out.extend(error(&state, &text));
                         skipping = true;
+                    }
+                    Reply::Cut(rows, state, text) => {
+                        for row in &rows.rows {
+                            out.extend(data_row(row, &rows.cols, binary));
+                        }
+                        out.extend(error(&state, &text));
+                        skipping = true;
+                    }
+                    Reply::Endless(rows) => {
+                        while !session.has_cancel() {
+                            for row in &rows.rows {
+                                out.extend(data_row(row, &rows.cols, binary));
+                            }
+                            stream.write_all(&out)?;
+                            out.clear();
+                        }
+                        out.extend(error("57014", "canceling statement due to user request"));
+                        skipping = true;
+                    }
+                    Reply::Stalled(_, size) => {
+                        out.push(b'D');
+                        out.extend((size + 4).to_be_bytes());
+                        stream.write_all(&out)?;
+                        // The client gives this connection up.
+                        return io::copy(&mut stream, &mut io::sink()).map(drop);
                     }
                     Reply::Command(t) => out.extend(complete(&t)),
                     Reply::Rows(rows) if copy.is_some() => out.extend(copy_out(&rows)),

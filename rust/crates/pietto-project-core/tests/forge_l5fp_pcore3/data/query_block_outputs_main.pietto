@@ -855,6 +855,7 @@ query final_limit_one:
     inner join event on account_events(accounts, event)
     select:
         event_id = event.id
+    order by event_id
     limit 1
 query final_limit_max:
     from accounts
@@ -862,6 +863,7 @@ query final_limit_max:
     inner join event on account_events(accounts, event)
     select:
         event_id = event.id
+    order by event_id
     limit 9223372036854775807
 query final_limit_large:
     from accounts

@@ -18,13 +18,15 @@ use pietto_emit::_project::project_sql_emission_ast::OrCompiled;
 use pietto_emit::_project::project_sql_emission_contract::{
     CompiledPreparedEmission, PreparedEmission,
 };
+use pietto_emit::_project::project_sql_emission_rows::SQLParameterRead;
 use pietto_emit::_project::project_sql_emission_windows::WindowColumn;
 use pietto_plan::_project::project_sql_emission_parameters::PyValue;
 use pietto_semantic::py::ValidatedFrameOrValidatedFrameNotApplicable as Frame;
 
-use crate::_project::project_refinement_order::{before, equality};
+use crate::_project::project_refinement_order::{Coordinate, KeyOrder, before, equality};
 use crate::_project::project_refinement_rendering::{
-    Arg, CTE, Expr, Order, Relation, Select, Source, conjunction, disjunction, integer, r#ref,
+    Arg, CTE, Expr, Order, Relation, Select, Source, conjunction, disjunction, integer,
+    parameter_count, r#ref,
 };
 use crate::py::{IntOrExpr, SelectOrSetQuery, ValueError};
 
@@ -56,6 +58,7 @@ pub fn lower_window(
     relation: &str,
     alias: &str,
     key_names: &[String],
+    coordinates: &[Arc<Coordinate>],
     prefix: &str,
     misread: bool,
 ) -> Result<(Vec<Arc<CTE>>, Arc<Expr>), ValueError> {
@@ -70,25 +73,28 @@ pub fn lower_window(
         .iter()
         .map(|item| item.read.name.clone())
         .collect();
-    let directions: Vec<String> = specification
-        .orders
-        .iter()
-        .map(|item| item.direction.clone())
-        .collect();
+    let own_orders = (specification.orders.iter())
+        .map(|item| {
+            let realization = (item.read.realization.as_deref())
+                .ok_or_else(|| ValueError::new("REFINEMENT_WINDOW_ORDER"))?;
+            KeyOrder::authored(&item.direction, item.nulls, realization)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let with_keys = |keyed: bool| -> (Vec<String>, Vec<KeyOrder>) {
+        let (mut names, mut all) = (order_names.clone(), own_orders.clone());
+        if keyed {
+            names.extend(key_names.iter().cloned());
+            all.extend(coordinates.iter().map(|c| KeyOrder::added(c)));
+        }
+        (names, all)
+    };
     let reads = |scope: &str, names: &[String]| -> Vec<Arc<Expr>> {
         names.iter().map(|name| r#ref(scope, name)).collect()
     };
     let orders = |scope: &str, choice: bool| -> Vec<Arc<Order>> {
-        let mut names = order_names.clone();
-        let mut ds = directions.clone();
-        if choice {
-            names.extend(key_names.iter().cloned());
-            ds.extend(key_names.iter().map(|_| "asc".to_owned()));
-        }
-        reads(scope, &names)
-            .into_iter()
-            .zip(ds)
-            .map(|(value, direction)| Arc::new(Order { value, direction }))
+        let (names, all) = with_keys(choice);
+        (reads(scope, &names).into_iter().zip(all))
+            .map(|(value, order)| Arc::new(Order { value, order }))
             .collect()
     };
     let function = column.function.as_str();
@@ -183,11 +189,8 @@ pub fn lower_window(
         exclusion = resolved.exclusion.map(|e| e.value());
     }
 
-    // A header parameter's offset has the value of this binding.
-    let bound = specification.frame.iter().flat_map(|f| f.bound_offsets());
-    for (bound, offset) in bounds.iter_mut().zip(bound) {
-        bound.1 = offset.map(|n| PyValue::Int(n.into())).or(bound.1.take());
-    }
+    let frame = specification.frame.as_ref();
+    let [first, last] = frame.map_or(&[None, None], |frame| &frame.parameters);
 
     let (z, b) = (format!("{prefix}member"), format!("{prefix}endpoint"));
     let partition = equality(
@@ -221,28 +224,20 @@ pub fn lower_window(
         }));
     }
 
-    let rows = unit == "rows";
-    let mut coordinate_names = order_names.clone();
-    let mut coordinate_directions = directions.clone();
-    if rows {
-        coordinate_names.extend(key_names.iter().cloned());
-        coordinate_directions.extend(key_names.iter().map(|_| "asc".to_owned()));
-    }
-    let family = match request {
-        WindowRequest::Project(request) => request.family.as_str(),
-        WindowRequest::Compiled(request) => request.family.as_str(),
-    };
+    let (coordinate_names, coordinate_orders) = with_keys(unit == "rows");
     let at_or_after = |left: &[Arc<Expr>], right: &[Arc<Expr>]| -> Result<Arc<Expr>, ValueError> {
         if coordinate_names.is_empty() {
             return Ok(conjunction([]));
         }
         Ok(disjunction(vec![
-            before(right, left, &coordinate_directions, family)?,
+            before(right, left, &coordinate_orders)?,
             equality(left, right)?,
         ]))
     };
+    let not = |e: Arc<Expr>| Expr::new("not", vec![Arg::Expr(e)]);
     let membership_bound = |kind: &str,
                             offset: &Option<PyValue>,
+                            parameter: &Option<Arc<SQLParameterRead>>,
                             lower: bool|
      -> Result<Arc<Expr>, ValueError> {
         if kind == "unbounded_preceding" || kind == "unbounded_following" {
@@ -254,7 +249,7 @@ pub fn lower_window(
         let zero = matches!(offset, Some(PyValue::Bool(false)))
             || matches!(offset, Some(PyValue::Float(f)) if *f == 0.0)
             || matches!(offset, Some(PyValue::Int(i)) if i.decimal_unlimited() == "0");
-        if kind == "current_row" || zero {
+        if kind == "current_row" || (zero && parameter.is_none()) {
             let (left, right) = (
                 reads(&z, &coordinate_names),
                 reads(alias, &coordinate_names),
@@ -265,22 +260,27 @@ pub fn lower_window(
                 at_or_after(&right, &left)
             };
         }
-        let offset = match offset {
-            Some(PyValue::Int(i)) => i.decimal_unlimited().parse::<i64>().ok().filter(|n| *n > 0),
+        // How far the frame reaches, and how many of the rows from the first candidate on stand
+        // before its end: a parameter can be 0, so the row itself is a candidate then.
+        let (reach, skipped) = match (offset, parameter) {
+            _ if !["offset_preceding", "offset_following"].contains(&kind) => None,
+            (_, Some(read)) => {
+                let count = parameter_count(read);
+                Some((count.clone(), IntOrExpr::Expr(count)))
+            }
+            (Some(PyValue::Int(i)), None) => (i.decimal_unlimited().parse::<i64>().ok())
+                .filter(|n| *n > 0)
+                .map(|n| (integer(n), IntOrExpr::Int(n - 1))),
             _ => None,
-        };
-        let (true, Some(offset)) = (
-            kind == "offset_preceding" || kind == "offset_following",
-            offset,
-        ) else {
-            return Err(ValueError::new("REFINEMENT_FRAME_OFFSET"));
-        };
+        }
+        .ok_or_else(|| ValueError::new("REFINEMENT_FRAME_OFFSET"))?;
         let preceding = kind == "offset_preceding";
         if unit == "range" {
             if order_names.len() != 1 {
                 return Err(ValueError::new("REFINEMENT_RANGE_ORDER"));
             }
-            let asc = directions[0] == "asc";
+            let order = own_orders[0];
+            let asc = !order.descending;
             let add = preceding != asc;
             let endpoint = Expr::new(
                 if add { "+" } else { "-" },
@@ -289,45 +289,51 @@ pub fn lower_window(
                         "cast_integer",
                         vec![Arg::Expr(r#ref(alias, &order_names[0]))],
                     )),
-                    Arg::Expr(integer(offset)),
+                    Arg::Expr(reach),
                 ],
             );
             // R15 already proves this signed64 threshold for the original complete key
             // domain. The cast prevents narrower SQL arithmetic.
             let operator = if lower == asc { ">=" } else { "<=" };
-            return Ok(Expr::new(
+            let within = Expr::new(
                 operator,
                 vec![Arg::Expr(r#ref(&z, &order_names[0])), Arg::Expr(endpoint)],
-            ));
+            );
+            if !order.nullable {
+                return Ok(within);
+            }
+            // The bound of a row whose key is None is the end of its peers. For the other
+            // rows, the peers without a key lie inside the bound or outside it as they sort.
+            let inside = lower != order.nulls_first;
+            let scope = if inside { &z } else { alias };
+            let missing = vec![Arg::Expr(r#ref(scope, &order_names[0]))];
+            return Ok(disjunction(vec![Expr::new("is_null", missing), within]));
         }
         let (candidates, anchor) = (
             reads(&b, &coordinate_names),
             reads(alias, &coordinate_names),
         );
-        let strict = if preceding {
-            before(&candidates, &anchor, &coordinate_directions, family)?
+        // Those before the row, or all but those after it.
+        let side = if preceding == parameter.is_none() {
+            before(&candidates, &anchor, &coordinate_orders)?
         } else {
-            before(&anchor, &candidates, &coordinate_directions, family)?
+            before(&anchor, &candidates, &coordinate_orders)?
         };
+        let side = if parameter.is_some() { not(side) } else { side };
         let predicate = conjunction([
             equality(
                 &reads(&b, &partition_names),
                 &reads(alias, &partition_names),
             )?,
-            strict,
+            side,
         ]);
         let seek: Vec<Arc<Order>> = candidates
             .iter()
-            .zip(&coordinate_directions)
-            .map(|(value, d)| {
-                let direction = match (preceding, d.as_str()) {
-                    (true, "asc") => "desc".to_owned(),
-                    (true, _) => "asc".to_owned(),
-                    (false, _) => d.clone(),
-                };
+            .zip(&coordinate_orders)
+            .map(|(value, order)| {
                 Arc::new(Order {
                     value: value.clone(),
-                    direction,
+                    order: if preceding { order.reversed() } else { *order },
                 })
             })
             .collect();
@@ -339,7 +345,7 @@ pub fn lower_window(
             select.r#where = Some(predicate.clone());
             select.orders = seek.clone();
             select.limit = Some(IntOrExpr::Int(1));
-            select.offset = IntOrExpr::Int(offset - 1);
+            select.offset = skipped.clone();
             Arg::Query(SelectOrSetQuery::Select(Arc::new(select)))
         };
         let present = Expr::new(
@@ -368,10 +374,9 @@ pub fn lower_window(
         })
     };
 
-    let start = membership_bound(&bounds[0].0, &bounds[0].1, true)?;
-    let end = membership_bound(&bounds[1].0, &bounds[1].1, false)?;
+    let start = membership_bound(&bounds[0].0, &bounds[0].1, first, true)?;
+    let end = membership_bound(&bounds[1].0, &bounds[1].1, last, false)?;
     let mut members = conjunction([partition, start, end]);
-    let not = |e: Arc<Expr>| Expr::new("not", vec![Arg::Expr(e)]);
     match exclusion {
         Some("current_row") => members = conjunction([members, not(occurrence_equal)]),
         Some("group") => members = conjunction([members, not(peer_equal)]),

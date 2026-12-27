@@ -41,7 +41,7 @@ def test_grouped_semantic_schema_for_bare_key_and_aggregates() -> None:
     assert list(_schema(source)) == ["status", "total", "revenue", "average_score"]
     _assert_field(source, "status", "Text", "non_null")
     _assert_field(source, "total", "Int", "non_null")
-    _assert_field(source, "revenue", "Int", "nullable")
+    _assert_field(source, "revenue", "Int", "non_null")
     _assert_field(source, "average_score", "Float", "nullable")
 
 
@@ -61,7 +61,7 @@ def test_grouped_semantic_schema_for_qualified_key_and_alias() -> None:
     assert _errors(result) == []
     assert list(_schema(source)) == ["bucket", "score_total"]
     _assert_field(source, "bucket", "Text", "nullable")
-    _assert_field(source, "score_total", "Float", "nullable")
+    _assert_field(source, "score_total", "Float", "non_null")
 
 
 def test_equivalent_bare_and_qualified_group_keys_diagnose_later_duplicate() -> None:
@@ -247,10 +247,10 @@ def test_unsupported_grouped_order_by_items_emit_s2321(order_item: str) -> None:
         (
             "    select:\n        kind\n        u = lower(name)\n        n = count()\n",
             (
-                "PIE-S2319",
-                "Grouped scalar projection expressions are not supported yet; select the GROUP BY keys and aggregates by name here, then compute or add the column in another query that reads this one with `from` and has no `group by`",
+                "PIE-S2318",
+                "Grouped projection is not a GROUP BY key: name; add name to `group by`",
                 7,
-                13,
+                19,
             ),
         ),
         (
@@ -365,7 +365,7 @@ def test_duplicate_group_key_over_a_source_without_a_shape_is_refused() -> None:
             "revenue = sum(status)",
             (
                 "PIE-S2314",
-                "Aggregate function sum expects Int, Float, or Decimal field "
+                "Aggregate function sum expects Int, Float, Decimal, or Duration field "
                 "argument, got Text",
             ),
         ),
@@ -373,7 +373,7 @@ def test_duplicate_group_key_over_a_source_without_a_shape_is_refused() -> None:
             "revenue = sum(1)",
             (
                 "PIE-S2315",
-                "Aggregate function sum takes a field, or fields joined by `+`, `-` and `*`, of an Int, Float or Decimal type; a number literal may join them only in an Int or Float result; select the expression under a name in one query and `sum` that name in another that reads it with `from`",
+                "Aggregate function sum takes a field, fields and number literals joined by `+`, `-` and `*`, `Float(...)` of these, or a conditional of these, of an Int, Float, Decimal or Duration type; select the expression under a name in one query and `sum` that name in another that reads it with `from`",
             ),
         ),
         (
@@ -381,10 +381,10 @@ def test_duplicate_group_key_over_a_source_without_a_shape_is_refused() -> None:
             ("PIE-S2311", "Nested aggregate avg() is not supported"),
         ),
         (
-            "revenue = sum(amount) if True else 1",
+            "revenue = sum(amount) if any(o.amount > 0 for o in orders) else 1",
             (
                 "PIE-S2310",
-                "Aggregate composition requires scalar calls or arithmetic over direct aggregates, group keys and literals; invalid composition around sum(); select the sum() under a name in one query, then compute with that name in another that reads it with `from`",
+                "An output that computes over sum() cannot hold `any(...)` over a relation; select the sum() under a name in one query, then compute with that name in another that reads it with `from`",
             ),
         ),
     ],

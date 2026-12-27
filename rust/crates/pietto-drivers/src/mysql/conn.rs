@@ -14,11 +14,16 @@
 //! `allow_local_infile=False`, and Pietto's `_switch_auth_strategy` guard (a
 //! switch to anything but `caching_sha2_password` with the first password is
 //! `ExecutionError("MYSQL_AUTHENTICATION_PROFILE")`).
+//!
+//! One thing differs: a read or write that times out closes the socket, as the
+//! error's text says. Python's decorator for it (`handle_read_write_timeout`)
+//! tests for `TimeoutError`, which the driver's errors are not, so there the
+//! next command waits for the busy session, or reads its late reply.
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pyvalue::PyStr;
 use rustls::pki_types::ServerName;
@@ -28,6 +33,7 @@ use super::conversion::{Field, row_to_python};
 use super::errors::MyError;
 use super::protocol::{parse_binary_values, read_lc_string};
 use super::tls;
+use crate::handshake::{Until, handshake, read_tls};
 use crate::value::Value;
 
 // ClientFlag.
@@ -181,8 +187,17 @@ struct Socket {
     /// init" after its fatal error, so `SSLSocket.version()` is `None`.
     tls_failed: bool,
     pktnr: u8,
-    connection_timeout: Option<u64>,
+    /// When a connection that is still being made fails.
+    connecting: Option<Instant>,
     address: String,
+}
+
+impl Socket {
+    fn shutdown(&mut self) {
+        if let Some(stream) = self.stream.take() {
+            let _ = stream.tcp().shutdown(Shutdown::Both);
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -203,6 +218,11 @@ fn not_available() -> MyError {
 
 fn unread_found() -> MyError {
     error("InternalError", -1, "Unread result found")
+}
+
+/// What is left until `until`: a socket takes no timeout of zero.
+fn left(until: Instant) -> Duration {
+    (until.saturating_duration_since(Instant::now())).max(Duration::from_millis(1))
 }
 
 fn is_timeout(e: &io::Error) -> bool {
@@ -931,6 +951,8 @@ pub struct Connection {
     handshake: Option<Handshake>,
     client_flags: u32,
     unread_result: bool,
+    /// Whether a text row gives the text of a date that no calendar has.
+    pub lost_dates: bool,
     in_transaction: bool,
     have_next_result: bool,
     ssl_active: bool,
@@ -957,6 +979,7 @@ impl Connection {
             handshake: None,
             client_flags: DEFAULT_FLAGS,
             unread_result: false,
+            lost_dates: false,
             in_transaction: false,
             have_next_result: false,
             ssl_active: false,
@@ -1038,10 +1061,12 @@ impl Connection {
 
     fn set_timeout(&mut self, seconds: Option<u64>) {
         if let Some(socket) = self.socket.as_mut()
-            && socket.connection_timeout.is_none()
             && let Some(stream) = socket.stream.as_ref()
         {
-            let d = seconds.filter(|s| *s > 0).map(Duration::from_secs);
+            let d = match socket.connecting {
+                Some(until) => Some(left(until)),
+                None => seconds.filter(|s| *s > 0).map(Duration::from_secs),
+            };
             let _ = stream.tcp().set_read_timeout(d);
             let _ = stream.tcp().set_write_timeout(d);
         }
@@ -1084,6 +1109,7 @@ impl Connection {
             };
             result.map_err(|e| {
                 if is_timeout(&e) {
+                    socket.shutdown();
                     write_timeout_error()
                 } else {
                     error(
@@ -1105,11 +1131,13 @@ impl Connection {
         let mut buf = vec![0u8; size];
         let mut filled = 0;
         while filled < size {
+            // One deadline for the whole connection, not one wait for each part of a packet.
+            let until = socket.connecting;
             let read = match socket.stream.as_mut() {
                 None => Err(io::Error::from_raw_os_error(9)),
-                Some(Stream::Plain(s)) => s.read(&mut buf[filled..]),
+                Some(Stream::Plain(s)) => Until(s, until).read(&mut buf[filled..]),
                 // A ragged EOF reads as 0 (`suppress_ragged_eofs=True`).
-                Some(Stream::Tls(s)) => match s.read(&mut buf[filled..]) {
+                Some(Stream::Tls(s)) => match read_tls(s, &mut buf[filled..], until) {
                     Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
                         socket.tls_failed = true;
                         Ok(0)
@@ -1131,7 +1159,10 @@ impl Connection {
                 }
                 Ok(n) => filled += n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) if is_timeout(&e) => return Err(read_timeout_error()),
+                Err(e) if is_timeout(&e) => {
+                    socket.shutdown();
+                    return Err(read_timeout_error());
+                }
                 Err(e) => {
                     return Err(error(
                         "OperationalError",
@@ -1198,15 +1229,19 @@ impl Connection {
         // _post_connection: set_charset_collation(309), autocommit = True.
         self.execute_query(b"SET NAMES 'utf8mb4' COLLATE 'utf8mb4_0900_bin'")?;
         self.cmd_query(b"SET @@session.autocommit = ON", None, None)?;
+        if let Some(socket) = self.socket.as_mut() {
+            socket.connecting = None;
+        }
         Ok(())
     }
 
     fn open_connection(&mut self, params: &ConnectParams<'_>) -> Result<(), MyError> {
+        let until = Instant::now() + Duration::from_secs(params.connection_timeout.max(1));
         self.socket = Some(Socket {
             stream: None,
             tls_failed: false,
             pktnr: 255,
-            connection_timeout: Some(params.connection_timeout),
+            connecting: Some(until),
             address: format!("{}:{}", params.host, params.port),
         });
         let refused = |e: &io::Error| {
@@ -1240,8 +1275,7 @@ impl Connection {
                     ),
                 )
             })?;
-        let timeout = Duration::from_secs(params.connection_timeout.max(1));
-        let tcp = TcpStream::connect_timeout(&addr, timeout).map_err(|e| {
+        let tcp = TcpStream::connect_timeout(&addr, left(until)).map_err(|e| {
             if is_timeout(&e) {
                 error(
                     "ConnectionTimeoutError",
@@ -1255,22 +1289,12 @@ impl Connection {
                 refused(&e)
             }
         })?;
-        let _ = tcp.set_read_timeout(Some(timeout));
-        let _ = tcp.set_write_timeout(Some(timeout));
         let _ = tcp.set_nodelay(true);
         if let Some(socket) = self.socket.as_mut() {
             socket.stream = Some(Stream::Plain(tcp));
         }
         self.do_handshake()?;
-        self.do_auth(params)?;
-        if let Some(socket) = self.socket.as_mut() {
-            socket.connection_timeout = None;
-            if let Some(stream) = socket.stream.as_ref() {
-                let _ = stream.tcp().set_read_timeout(None);
-                let _ = stream.tcp().set_write_timeout(None);
-            }
-        }
-        Ok(())
+        self.do_auth(params)
     }
 
     fn do_handshake(&mut self) -> Result<(), MyError> {
@@ -1337,14 +1361,16 @@ impl Connection {
         let Some(Stream::Plain(tcp)) = socket.stream.take() else {
             return Err(not_available());
         };
-        let conn =
+        let mut conn =
             ClientConnection::new(Arc::clone(&config), name).map_err(|e| lost(e.to_string()))?;
-        let mut tls = StreamOwned::new(conn, tcp);
-        while tls.conn.is_handshaking() {
-            if let Err(e) = tls.conn.complete_io(&mut tls.sock) {
-                return Err(lost(e.to_string()));
+        handshake(&mut conn, &tcp, socket.connecting).map_err(|e| {
+            if is_timeout(&e) {
+                read_timeout_error()
+            } else {
+                lost(e.to_string())
             }
-        }
+        })?;
+        let tls = StreamOwned::new(conn, tcp);
         socket.stream = Some(Stream::Tls(Box::new(tls)));
         self.ssl_active = true;
 
@@ -1551,13 +1577,13 @@ impl Connection {
         Ok(QueryResult::Columns(columns))
     }
 
-    /// `cmd_ping()`.
+    /// `cmd_ping()`, with `read_timeout` or else the connection's.
     ///
     /// # Errors
     /// The packet layer's or the server's error.
-    pub fn cmd_ping(&mut self) -> Result<Status, MyError> {
+    pub fn cmd_ping(&mut self, read_timeout: Option<u64>) -> Result<Status, MyError> {
         let packet = self
-            .send_cmd(PING, &[], true, None, None)?
+            .send_cmd(PING, &[], true, read_timeout, None)?
             .unwrap_or_default();
         self.handle_ok(&packet)
     }
@@ -1598,7 +1624,7 @@ impl Connection {
             rows.into_iter()
                 .map(|r| match r {
                     Ok(values) => Ok(values),
-                    Err(cells) => row_to_python(&cells, &desc),
+                    Err(cells) => row_to_python(&cells, &desc, self.lost_dates),
                 })
                 .collect::<Result<Vec<_>, _>>()?
         };
@@ -1792,18 +1818,26 @@ impl Connection {
         .map(|_| ())
     }
 
-    /// `cursor(read_timeout=, write_timeout=)`: checks for an unread result and pings.
+    /// `cursor(read_timeout=, write_timeout=)`: checks for an unread result and pings, within the
+    /// cursor's own `read_timeout` where it is the shorter one.
     ///
     /// # Errors
-    /// `InternalError` with an unread result; `OperationalError` when the ping fails.
+    /// `InternalError` with an unread result; `OperationalError` when the ping fails, but its
+    /// timeout, which closes the connection, as it is.
     pub fn cursor(
         &mut self,
         read_timeout: Option<u64>,
         write_timeout: Option<u64>,
     ) -> Result<Cursor, MyError> {
         self.handle_unread_result()?;
-        match self.cmd_ping() {
-            Err(e) if is_driver_error(&e) => return Err(not_available()),
+        let shorter = [read_timeout, self.read_timeout]
+            .into_iter()
+            .flatten()
+            .min();
+        match self.cmd_ping(shorter) {
+            Err(e) if is_driver_error(&e) && !e.class.ends_with("TimeoutError") => {
+                return Err(not_available());
+            }
             Err(e) => return Err(e),
             Ok(_) => {}
         }
@@ -1837,11 +1871,15 @@ impl Connection {
 
     /// `shutdown()`: closes the socket without a QUIT.
     pub fn shutdown(&mut self) {
-        if let Some(socket) = self.socket.as_mut()
-            && let Some(stream) = socket.stream.take()
-        {
-            let _ = stream.tcp().shutdown(Shutdown::Both);
+        if let Some(socket) = self.socket.as_mut() {
+            socket.shutdown();
         }
+    }
+
+    /// Whether the socket is open: [`Connection::shutdown`] and a timeout close it.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        self.socket.as_ref().is_some_and(|s| s.stream.is_some())
     }
 
     /// A clone of the socket for `shutdown(SHUT_RDWR)` from another thread (Pietto's control
@@ -1958,20 +1996,17 @@ impl Cursor {
         self.reset();
         let mut stmt = operation.as_bytes().to_vec();
         if !params.is_empty() {
-            let processed = (|| {
-                let mode = conn.sql_mode()?;
-                params
-                    .iter()
-                    .map(|p| text_param(p, &mode))
-                    .collect::<Result<Vec<_>, _>>()
-            })()
-            .map_err(|e| {
-                error(
-                    "ProgrammingError",
-                    -1,
-                    format!("Failed processing format-parameters; {}", e.message),
-                )
-            })?;
+            // Its own failure is the connection's, not one of a parameter.
+            let mode = conn.sql_mode()?;
+            let processed = (params.iter().map(|p| text_param(p, &mode)))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| {
+                    error(
+                        "ProgrammingError",
+                        -1,
+                        format!("Failed processing format-parameters; {}", e.message),
+                    )
+                })?;
             let mut out = Vec::with_capacity(stmt.len());
             let mut used = 0usize;
             let mut i = 0usize;

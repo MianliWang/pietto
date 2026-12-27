@@ -36,7 +36,7 @@ pub fn join_source(kind: &str, predicate: &str) -> String {
         _ => format!(" on {predicate}"),
     };
     let mut source = format!(
-        "shape Row:\n    id: Int\n    key: Int | None\n    allow_any: Bool | None\nsource lhs: Row = postgres.table(\"lhs\")\nsource rhs: Row = postgres.table(\"rhs\")\nrelationship Link(l: Row, r: Row):\n    l.id == r.id\nquery result:\n    from lhs\n    let r = rhs\n    {kind} join r{on}\n    select:\n        id = lhs.id\n"
+        "shape Row:\n    id: Int\n    key: Int | None\n    id_key = unique(id)\n    allow_any: Bool | None\nsource lhs: Row = postgres.table(\"lhs\")\nsource rhs: Row = postgres.table(\"rhs\")\nrelationship Link(l: Row, r: Row):\n    l.id == r.id\nquery result:\n    from lhs\n    let r = rhs\n    {kind} join r{on}\n    select:\n        id = lhs.id\n"
     );
     if !["semi", "anti"].contains(&kind) {
         source += "        right_id = r.id\n";
@@ -163,8 +163,8 @@ graftable! {
 
 graftable! {
     pietto_project_core::_project::project_completed_semantics::_ProjectCompletedSemanticRoots {
-        semantic_result, row_references, order_facts, verification, completion,
-        effective_outputs, join_conditions, diagnostics,
+        semantic_result, row_references, order_facts, order_proofs, verification, completion,
+        effective_outputs, join_conditions, declarations, diagnostics,
     }
     pietto_project_core::_project::project_final_outputs::ProjectEffectiveOutputCompletion {
         base, joined_qualifies, replay_roots, joined_route_stops, owners, dependencies, schedule,

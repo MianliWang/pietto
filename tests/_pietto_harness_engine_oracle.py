@@ -6,13 +6,14 @@ SQLite database or DuckDB connection as tables ``t`` and ``u``, and writes the
 case's own SQL from the case alone: every expression fully parenthesized,
 each ``let`` inlined, ``==`` and ``!=`` as ``=`` and ``<>``, SQL's
 three-valued ``AND`` and ``OR``, ``count()`` as ``COUNT(*)`` and each ORDER BY
-key with the NULL order that the SQLite and DuckDB targets document and
-write, ``NULLS LAST`` ascending and ``NULLS FIRST`` descending; the language
-leaves the place of NULL to the target (docs/language.md). The same text runs
-on both engines. Rows come
+key with ``NULLS LAST``, the language's one place of None (docs/language.md).
+The same text runs on both engines. Rows come
 back normalized by the generator's oracle types, so that SQLite's 0 and 1
 compare with ``Bool`` values and DuckDB's dates and decimals with SQLite's
 text and reals; a zero keeps its sign.
+
+The engines share no words for the time profile, so Python's ``datetime``
+answers its cases (``answers``).
 
 It never imports pietto: the test owner compares the product's public
 outputs with what these engines return.
@@ -21,7 +22,10 @@ outputs with what these engines return.
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
+import operator
 import random
 from typing import Any
 
@@ -37,6 +41,16 @@ VALUES: dict[str, tuple[Any, ...]] = {
     "Text": ("a", "A", "Zz", "b", ""),
     "Bool": (True, False),
     "Date": ("2025-12-31", "2026-01-31", "2026-02-01"),
+    # Both sides of 1970, one microsecond apart, and an hour of a clock change.
+    **dict.fromkeys(
+        ("Timestamp", "Instant"),
+        (
+            "1969-12-31 23:59:59.999999",
+            "1970-01-01 00:00:00.000000",
+            "2024-02-29 23:59:59.500000",
+            "2024-03-10 02:30:00.000000",
+        ),
+    ),
 }
 _SQL_TYPES = {
     "sqlite": {"Int": "INTEGER", "Float": "REAL", "Text": "TEXT", "Bool": "INTEGER"},
@@ -68,7 +82,7 @@ def rows(case: forms.Case, source: str) -> list[tuple[Any, ...]]:
 
 def load(connection: Any, case: forms.Case, engine: str) -> None:
     """Create and fill ``t`` and ``u`` on a sqlite3 or duckdb connection."""
-    types = _SQL_TYPES[engine] | {"Date": _DATE[engine]}
+    types = _SQL_TYPES[engine] | dict.fromkeys(forms.TIMES, _DATE[engine])
     columns = ", ".join(
         f'"{name}" {types[kind]}{"" if nullable else " NOT NULL"}'
         for name, kind, nullable in case.fields
@@ -114,7 +128,8 @@ def _sql(case: forms.Case, expression: tuple) -> str:
         return f"({_sql(case, expression[1])} IS {'NOT ' if expression[2] else ''}NULL)"
     if tag == "agg":
         argument = _sql(case, expression[2]) if expression[2] else "*"
-        return f"{expression[1].upper()}({argument})"
+        call = f"{expression[1].upper()}({argument})"
+        return f"COALESCE({call}, 0)" if expression[1] == "sum" else call
     raise ValueError(tag)
 
 
@@ -133,20 +148,193 @@ def oracle_sql(case: forms.Case) -> str:
         text += " GROUP BY " + ", ".join(_name(key) for key in case.keys)
     if case.order:
         text += " ORDER BY " + ", ".join(
-            f"{_name(key)} {'DESC NULLS FIRST' if desc else 'ASC NULLS LAST'}"
+            f"{_name(key)} {'DESC' if desc else 'ASC'} NULLS LAST"
             for key, desc in case.order
         )
     return text
 
 
+MICROSECOND = timedelta(microseconds=1)
+_TESTS: dict[str, Callable[[Any, Any], bool]] = {
+    "==": operator.eq,
+    "!=": operator.ne,
+    "<": operator.lt,
+    "<=": operator.le,
+    ">": operator.gt,
+    ">=": operator.ge,
+}
+
+
+def python_value(kind: str, text: Any) -> Any:
+    """Python's value of a source's value, whose dates and times are texts."""
+    if not isinstance(text, str) or kind == "Text":
+        return text
+    if kind == "Date":
+        return date.fromisoformat(text)
+    return datetime.fromisoformat(text).replace(
+        tzinfo=UTC if kind == "Instant" else None
+    )
+
+
+def _quotient(value: timedelta, by: int) -> timedelta:
+    """``value / by``, rounded once to a microsecond, a tie away from zero."""
+    count, rest = divmod(abs(value // MICROSECOND), abs(by))
+    count += 2 * rest >= abs(by)
+    return (count if (value < timedelta()) == (by < 0) else -count) * MICROSECOND
+
+
+def _test(name: str, values: list[Any]) -> bool | None:
+    """``and`` and ``or`` of values that may be None."""
+    decided = name == "or"
+    if decided in values:
+        return decided
+    return None if None in values else not decided
+
+
+def _computed(case: forms.Case, expression: tuple, row: dict[str, Any]) -> Any:
+    """Python's value of an expression of the time profile."""
+
+    def of(item: tuple) -> Any:
+        return _computed(case, item, row)
+
+    tag, name = expression[:2]
+    if tag == "field":
+        return row[name]
+    if tag == "let":
+        return of(dict(case.lets)[name])
+    if tag == "lit":
+        return int(expression[2]) if name == "Int" else expression[2]
+    if tag == "isnone":
+        return (of(name) is None) != expression[2]
+    if tag == "if":
+        return of(expression[2 if of(name) else 3])
+    if tag == "neg":
+        value = of(name)
+        return None if value is None else -value
+    values = [of(item) for item in expression[2:]]
+    if tag == "bool":
+        return _test(name, values)
+    if name == "coalesce":
+        return values[0] if values[0] is not None else values[1]
+    if values[0] is None:
+        return None
+    if name == "nullif":
+        return None if values[0] == values[1] else values[0]
+    if tag == "in":
+        first, *options = values
+        found = _test("or", [None if o is None else first == o for o in options])
+        return None if found is None else found != name
+    if None in values:
+        return None
+    if tag == "cmp":
+        return _TESTS[name](*values)
+    if tag == "arith":
+        first, second = values
+        if name == "/":
+            return _quotient(first, second)
+        return {"+": operator.add, "-": operator.sub, "*": operator.mul}[name](
+            first, second
+        )
+    return {
+        "abs": abs,
+        "total_seconds": lambda d: Decimal(d // MICROSECOND).scaleb(-6),
+        "local": lambda at, _: at.replace(tzinfo=None),
+        "instant": lambda ts, _: ts.replace(tzinfo=UTC),
+    }.get(name, lambda n: timedelta(**{name: n}))(*values)
+
+
+def _aggregate(case: forms.Case, expression: tuple, rows: list[dict[str, Any]]) -> Any:
+    _, name, argument = expression
+    values = [_computed(case, argument, row) for row in rows]
+    values = [value for value in values if value is not None]
+    if name == "count":
+        return len(values)
+    if name == "sum":
+        return sum(values, timedelta())
+    if not values:
+        return None
+    if name in ("min", "max"):
+        return min(values) if name == "min" else max(values)
+    return _quotient(sum(values, timedelta()), len(values))
+
+
+def _joined(case: forms.Case, t: list[dict], u: list[dict]) -> list[dict[str, Any]]:
+    """The rows that the query reads, each by the names that it reads them by."""
+    if case.join is None:
+        return t
+    kind, on = case.join
+    left = [{f"t.{name}": value for name, value in row.items()} for row in t]
+    right = [{f"r.{name}": value for name, value in row.items()} for row in u]
+    pairs = [
+        (i, j)
+        for i, one in enumerate(left)
+        for j, other in enumerate(right)
+        if on is None or _computed(case, on, one | other)
+    ]
+    absent = {f"{side}.{name}": None for side in "tr" for name, *_ in case.fields}
+    joined = [left[i] | right[j] for i, j in pairs]
+    if kind == "left":
+        joined += [
+            absent | row for i, row in enumerate(left) if i not in {p[0] for p in pairs}
+        ]
+    if kind == "right":
+        joined += [
+            absent | row
+            for j, row in enumerate(right)
+            if j not in {p[1] for p in pairs}
+        ]
+    return joined
+
+
+def answers(case: forms.Case, t: Sequence[tuple], u: Sequence[tuple]) -> list[tuple]:
+    """Python's rows of a case of the time profile over rows of ``t`` and ``u``,
+    without its LIMIT."""
+    names = [name for name, *_ in case.fields]
+    held = [[dict(zip(names, row, strict=True)) for row in rows] for rows in (t, u)]
+    rows = _joined(case, *held)
+    if case.where is not None:
+        rows = [row for row in rows if _computed(case, case.where, row)]
+    for key, descending in reversed(case.order):
+        known = [row for row in rows if row[key] is not None]
+        known.sort(key=lambda row: row[key], reverse=descending)
+        rows = known + [row for row in rows if row[key] is None]
+    if case.form != "aggregate":
+        return [tuple(_computed(case, e, row) for _, e in case.items) for row in rows]
+    groups: dict[tuple, list[dict[str, Any]]] = {} if case.keys else {(): []}
+    for row in rows:
+        groups.setdefault(tuple(row[key] for key in case.keys), []).append(row)
+    return [
+        tuple(
+            _aggregate(case, e, group) if e[0] == "agg" else group[0][e[1]]
+            for _, e in case.items
+        )
+        for group in groups.values()
+    ]
+
+
+def python_rows(case: forms.Case, source: str) -> list[tuple]:
+    """``rows`` with Python's dates and times."""
+    kinds = [kind for _, kind, _ in case.fields]
+    return [
+        tuple(python_value(kind, value) for kind, value in zip(kinds, row, strict=True))
+        for row in rows(case, source)
+    ]
+
+
 def _value(kind: str, value: Any) -> Any:
     if value is None or kind in ("Int", "Text"):
         return value
+    if kind == "Duration":  # SQLite holds its microseconds
+        return value // MICROSECOND if isinstance(value, timedelta) else value
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=None).isoformat(" ", "microseconds")
+    if kind.startswith("Decimal"):  # SQLite's text
+        return Decimal(value)
     if kind == "Bool":
         return bool(value) if value in (0, 1) else value
     if kind == "Float":
         return float(value)
-    return str(value)  # Date: DuckDB's date and SQLite's text, both ISO
+    return str(value)  # a date or time: DuckDB's and SQLite's text, both ISO
 
 
 def normalized(case: forms.Case, records: Sequence[Sequence[Any]]) -> list[tuple]:

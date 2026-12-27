@@ -23,9 +23,10 @@ use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 
-use crate::draft::{DraftError, Item, find, key_proven};
+use crate::draft::{self, DraftError, Item, find};
 use crate::dump::not_admitted;
-use crate::snapshot::{ForeignKey, Relation, Snapshot};
+use crate::snapshot::{Column, ForeignKey, Relation, Snapshot};
+use crate::types::storages;
 
 /// The largest `--queries` file.
 pub const MAX_BYTES: usize = 1024 * 1024;
@@ -175,6 +176,17 @@ struct Walk<'s> {
     place: String,
 }
 
+/// DuckDB can read `column.field` without parentheses. An unlisted type may name a STRUCT.
+pub(crate) fn duckdb_fields(column: &Column) -> bool {
+    match column.type_text.as_str() {
+        "BIGINT" | "BLOB" | "BOOLEAN" | "DATE" | "DOUBLE" | "INTEGER" | "TIMESTAMP" | "UUID"
+        | "VARCHAR" => false,
+        // A list or a fixed array of decimals starts with the same word.
+        name if name.starts_with("DECIMAL(") => storages(&column.sql_type).is_empty(),
+        _ => true,
+    }
+}
+
 /// Read the `--queries` files, each with its path.
 ///
 /// # Errors
@@ -210,6 +222,18 @@ pub fn read_queries(files: &[(String, Vec<u8>)], snapshot: &Snapshot) -> Result<
 }
 
 impl Reads {
+    /// With every other column of each relation that the queries read, for the queries to come.
+    #[must_use]
+    pub fn whole(mut self, snapshot: &Snapshot) -> Self {
+        for relation in &snapshot.relations {
+            let name = (relation.namespace.clone(), relation.name.clone());
+            if let Some(columns) = self.relations.get_mut(&name) {
+                columns.extend(relation.columns.iter().map(|c| c.name.clone()));
+            }
+        }
+        self
+    }
+
     /// `snapshot` with the relations and columns that the queries read, the relationships that
     /// their joins propose, and the review of both.
     #[must_use]
@@ -272,22 +296,17 @@ impl Reads {
                     continue;
                 }
             };
-            let same = |key: &ForeignKey| {
-                (&key.namespace, &key.relation) == (&parent.0, &parent.1)
-                    && key.columns.len() == key.referenced.len()
-                    && key
-                        .columns
-                        .iter()
-                        .zip(&key.referenced)
-                        .all(|(a, b)| pairs.iter().any(|(c, p)| c == a && p == b))
-            };
-            let declared = known.get(child).map(|r| r.foreign_keys.as_slice());
             let proposed = proposed.entry(child).or_default();
-            if declared
-                .unwrap_or_default()
-                .iter()
-                .chain(&*proposed)
-                .any(same)
+            if let Some(table) = known.get(child)
+                && table.foreign_keys.iter().chain(&*proposed).any(|key| {
+                    let Ok((of, Some(columns))) = draft::parent(snapshot, table, key) else {
+                        return false;
+                    };
+                    (&of.namespace, &of.name) == (&parent.0, &parent.1)
+                        && columns
+                            .into_iter()
+                            .all(|(a, b)| pairs.iter().any(|(c, p)| c == a && p == b))
+                })
             {
                 continue;
             }
@@ -1366,7 +1385,7 @@ impl<'s> Walk<'s> {
                 })
                 .collect();
             let mut columns = Columns::new(list, relation.unstated());
-            let invisible = relation.columns.iter().filter(|c| c.invisible);
+            let invisible = relation.columns.iter().filter(|c| c.is_invisible());
             columns.invisible = invisible.map(|c| c.name.to_ascii_lowercase()).collect();
             Rc::new(columns)
         });
@@ -1439,28 +1458,14 @@ impl<'s> Walk<'s> {
         source.map(|source| self.row(source)).is_some()
     }
 
-    /// Whether the column `name` of `source` may have fields, which DuckDB alone reads as
-    /// `column.field` without parentheses. A type that is not listed may be a name for a STRUCT.
+    /// Whether the column `name` of `source` may have fields.
     fn fields(&self, source: &Source, name: &str) -> bool {
         let (Some(base), Some(Some(at))) = (source.base, source.columns.index.get(name)) else {
             return true;
         };
         let relation = self.references.get(base);
         let column = relation.and_then(|r| r.columns.get(*at));
-        let text = column.map_or("", |c| c.type_text.as_str());
-        !(text.starts_with("DECIMAL(")
-            || matches!(
-                text,
-                "BIGINT"
-                    | "BLOB"
-                    | "BOOLEAN"
-                    | "DATE"
-                    | "DOUBLE"
-                    | "INTEGER"
-                    | "TIMESTAMP"
-                    | "UUID"
-                    | "VARCHAR"
-            ))
+        column.is_none_or(duckdb_fields)
     }
 
     /// Read the column that `names` names, or every column that it may be.
@@ -1873,4 +1878,13 @@ impl<'s> Walk<'s> {
             _ => unread(expression),
         }
     }
+}
+
+/// Whether the catalog proves a key over `columns`: a valid key whose columns are among them.
+fn key_proven(relation: &Relation, columns: &[&str]) -> bool {
+    relation.keys.iter().any(|key| {
+        key.unproven.is_none()
+            && !key.columns.is_empty()
+            && key.columns.iter().all(|c| columns.contains(&c.as_str()))
+    })
 }

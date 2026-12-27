@@ -6,17 +6,18 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use pietto_ast::ast_nodes::{Ast, Definition};
+use pietto_ast::ast_nodes::{Ast, Definition, Expr, GeneratorExpr};
 use pietto_project_core::_project::project_completed_semantics::ProjectConcreteCompletedSemanticResult;
 use pietto_project_core::_project::project_completion::ProjectEffectiveOutputEntry;
 use pietto_project_core::_project::project_current_join_inputs::ProjectCurrentPreMatchInputs;
 use pietto_project_core::_project::project_current_joins::current_forward_at_most_one;
 use pietto_project_core::_project::project_joined_aggregation::{
-    Atom, ProjectConcreteJoinedAggregation, ProjectJoinedAggregateGrainLinkage,
-    ProjectJoinedAggregatePairLinkage, ProjectJoinedAggregationResult, ProjectJoinedAggregationSet,
-    ProjectJoinedAnyGroupKey, ProjectJoinedComputedGroupKeyOccurrence,
-    ProjectJoinedGroupProtection, ProjectJoinedStageOutputOccurrence,
-    build_project_joined_aggregation, never_true, written_values,
+    _aggregate_attempt, Atom, ProjectConcreteJoinedAggregation, ProjectJoinedAggregateGrainLinkage,
+    ProjectJoinedAggregatePairLinkage, ProjectJoinedAggregateResult,
+    ProjectJoinedAggregationResult, ProjectJoinedAggregationSet, ProjectJoinedAnyGroupKey,
+    ProjectJoinedComputedGroupKeyOccurrence, ProjectJoinedGroupProtection,
+    ProjectJoinedStageOutputOccurrence, build_project_joined_aggregation, never_true,
+    written_values,
 };
 use pietto_project_core::_project::project_joined_row_filter::{
     ProjectConcreteJoinedRowFilter, ProjectJoinedRowFilterResult, ProjectNonConcreteJoinedRowFilter,
@@ -161,6 +162,7 @@ fn copy_aggregation(r: &ProjectConcreteJoinedAggregation) -> ProjectConcreteJoin
         stage_outputs: r.stage_outputs.clone(),
         group_protections: r.group_protections.clone(),
         grain_linkages: r.grain_linkages.clone(),
+        read_once: r.read_once,
         pair_linkages: r.pair_linkages.clone(),
         satisfying: r.satisfying.clone(),
         post_aggregate: r.post_aggregate.clone(),
@@ -186,6 +188,7 @@ fn copy_linkage(l: &ProjectJoinedAggregateGrainLinkage) -> ProjectJoinedAggregat
     ProjectJoinedAggregateGrainLinkage {
         aggregate: l.aggregate.clone(),
         multifact_region: l.multifact_region.clone(),
+        read_once: l.read_once,
         argument_factors: l.argument_factors.clone(),
         group_protection_factors: l.group_protection_factors.clone(),
         computed_key_factors: l.computed_key_factors.clone(),
@@ -558,7 +561,7 @@ fn test_joined_composition_preserves_every_real_leaf_and_outer_type() {
                 total.composition_aggregates[0]
                     .result_value_type
                     .nullability,
-                EffectiveNullability::Nullable
+                EffectiveNullability::NonNull
             );
             let repeated = &result.stage_outputs[2];
             let [left, right] = &repeated.composition_aggregates[..] else {
@@ -674,6 +677,48 @@ fn joined_string_aggregate_keeps_delimiter_and_repeated_keys_out_of_grain() {
         swapped.__post_init__(&one.ast),
         ValueError,
         "exact namespace typing"
+    );
+}
+
+/// The plan of JOIN rows has no form for a generator over the group. No pass leaves one there; if one
+/// did, the project would report it, and `check` would not pass what emission refuses.
+#[test]
+fn a_generator_left_over_joined_rows_is_an_error_of_the_project() {
+    let mut built = built("joined_generator");
+    let aggregation = concrete(result(&built, "global_safe"));
+    let sum = &aggregation.aggregates[0];
+    let ast = &mut built.one.ast;
+    let mut call = ast.get(sum.call).clone();
+    let generator = GeneratorExpr {
+        span: call.span.clone(),
+        body: call.arguments[0],
+        binding_name: "o".to_owned(),
+        binding_span: call.span.clone(),
+        source: vec!["group".to_owned()],
+        source_span: call.span.clone(),
+        condition: None,
+        source_read: None,
+    };
+    call.arguments = vec![Expr::GeneratorExpr(ast.push(generator))];
+    let call = Expr::CallExpr(ast.push(call));
+    let (input, ordinal) = (&sum.input_filter, sum.selected_output_ordinal);
+    let ProjectJoinedAggregateResult::ProjectJoinedAggregateIssue(issue) =
+        _aggregate_attempt(ast, input, ordinal, sum.item, Some(call)).expect("an attempt")
+    else {
+        panic!("a generator over JOIN rows is no aggregate")
+    };
+    let messages: Vec<_> = (issue.diagnostics.iter())
+        .map(|item| {
+            (
+                item.code.as_str(),
+                item.message.as_str().unwrap_or_default(),
+            )
+        })
+        .collect();
+    let refusal = "sum(... for o in group ...) over JOIN rows is not available yet";
+    assert!(
+        matches!(&messages[..], [("PIE-S2334", text)] if text.starts_with(refusal)),
+        "{messages:?}"
     );
 }
 

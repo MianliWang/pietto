@@ -148,9 +148,9 @@ RECORD_NAMES = ["accepted_compatibility", "accepted_producer", "expected_pin"]
 STEPS = ("first", "other_role", "revoked", "granted", "refused_value", "again")
 # The ordered example's statement as the server shows it while it waits.
 ADBC_ACTIVE_STATEMENT = (
-    'WITH "p0" ("c0", "c1") AS (SELECT "s0"."item_id" AS "c0", "s0"."item_label"'
+    'WITH "p0" AS (SELECT "s0"."item_id" AS "c0", "s0"."item_label"'
     ' AS "c1" FROM "fixture"."items" AS "s0" WHERE ("s0"."item_id" > CAST($1 AS'
-    ' pg_catalog.int8))), "p1" ("c0", "c1", "c2") AS (SELECT "t1"."c0" AS "c0",'
+    ' pg_catalog.int8))), "p1" AS (SELECT "t1"."c0" AS "c0",'
     ' "t1"."c1" AS "c1", "t1"."c0" AS "c2" FROM "p0" AS "t1") SELECT "t0"."c0" AS'
     ' "id", "t0"."c1" AS "label" FROM "p1" AS "t0" ORDER BY "t0"."c2" ASC'
 )
@@ -168,12 +168,6 @@ NATIVE_OIDS = {
     "token": 2950,
 }
 SERVER_ENCODING = ["SELECT current_setting('server_encoding')", None]
-# The one-column reply each preflight statement's RowDescription announces.
-PREFLIGHT_REPLY = {
-    "SELECT current_setting(": ["current_setting", 25],
-    "SELECT COUNT(*)": ["count", 20],
-    "SELECT COALESCE(": ["coalesce", 23],
-}
 ADBC_QUALIFY = (
     "SELECT c.oid::bigint FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n"
     " ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relname=$2"
@@ -581,22 +575,6 @@ def witness_statements(record: Any) -> list[list[Any]]:
     return out
 
 
-def bound(relation: str, cap: int) -> list[Any]:
-    return [
-        f'SELECT COUNT(*) FROM (SELECT 1 FROM "public"."{relation}" LIMIT $1)'
-        ' AS "__pietto_nested_bound"',
-        f"$1 = '{cap}'",
-    ]
-
-
-def text_bound(relation: str, column: str) -> list[Any]:
-    return [
-        f'SELECT COALESCE(MAX(LEAST(COALESCE(octet_length("{column}"),0),$1)),0)'
-        f' FROM "public"."{relation}"',
-        "$1 = '257'",
-    ]
-
-
 def wire_descriptions(record: Any) -> list[list[Any]]:
     """Each RowDescription the server sent through the relay, [[name, oid]]."""
     witness = record.get("witness") if type(record) is dict else None
@@ -610,16 +588,17 @@ def wire_descriptions(record: Any) -> list[list[Any]]:
     ]
 
 
-def check_preflight(record: Any, expected: list[list[Any]], reason: str) -> None:
-    """The source-bound preflight statements and their bind values, as the
-    server logged them for the reader's session, in order."""
-    texts = {sql for sql, _ in expected}
-    found = [s for s in witness_statements(record) if s[0] in texts]
-    need(found == expected, reason)
-    descriptions = wire_descriptions(record)
-    for sql, _ in expected:
-        reply = [v for k, v in PREFLIGHT_REPLY.items() if sql.startswith(k)]
-        need(reply in descriptions, reason)
+def check_encoding(record: Any, reason: str) -> None:
+    """A statement with a list asks for the server's encoding, once, and counts no
+    row of its sources, as the server logged the reader's session."""
+    asked = [
+        s
+        for s in witness_statements(record)
+        if s[0].startswith("SELECT ")
+        and ("server_encoding" in s[0] or "__pietto_nested_bound" in s[0])
+    ]
+    need(asked == [SERVER_ENCODING], reason)
+    need([["current_setting", 25]] in wire_descriptions(record), reason)
 
 
 def check_nested(record: Any, *, closed: bool, bundle: bool = False) -> None:
@@ -656,12 +635,12 @@ def check_nested(record: Any, *, closed: bool, bundle: bool = False) -> None:
             tuple(NESTED_CHILDREN[index] for index in indexes), len(indexes)
         )
 
-    # Native fixture seq groups; ties permit permutations, never another parent.
-    closed_groups = (tie(0, 2, 3, 7), tie(1, 4, 5), tie(6))
+    # A closed list is ordered by (parent, seq), a captured one by seq within its parent: no ties.
+    closed_groups = tuple(tie(n) for n in range(8))
     captured_groups = {
         0: (tie(0), tie(1)),
         2: (tie(2),),
-        5: (tie(3), tie(4, 5), tie(6)),
+        5: (tie(3), tie(4), tie(5), tie(6)),
         7: (),
     }
     for row in nested_rows:
@@ -702,16 +681,7 @@ def check_nested(record: Any, *, closed: bool, bundle: bool = False) -> None:
         "NESTED_END",
     )
     need(value.get("origin") == ("bundle" if bundle else "live"), "NESTED_ORIGIN")
-    check_preflight(
-        record,
-        [
-            SERVER_ENCODING,
-            bound("rows", 65),
-            bound("kids", 17),
-            text_bound("kids", "t"),
-        ],
-        "NESTED_PREFLIGHT_REPLIES",
-    )
+    check_encoding(record, "NESTED_ENCODING")
     check_effects(value, "NESTED")
 
 
@@ -829,13 +799,7 @@ def check_unnest(
         [[label, NATIVE_OIDS[label]] for label in labels] in wire_descriptions(record),
         "UNNEST_METADATA",
     )
-    relation = "orders_decimal256" if decimal256 else "orders"
-    check_preflight(
-        record,
-        [SERVER_ENCODING, bound("customers", 65), bound(relation, 17)]
-        + ([text_bound(relation, "note")] if "Text" in leaves else []),
-        "UNNEST_PREFLIGHT_REPLIES",
-    )
+    check_encoding(record, "UNNEST_ENCODING")
     check_effects(value, "UNNEST")
 
 
@@ -899,12 +863,7 @@ def check_oracle_nested(
         "NESTED_END",
     )
     need(value.get("origin") == ("bundle" if bundle else "live"), "NESTED_ORIGIN")
-    check_preflight(
-        record,
-        [SERVER_ENCODING, bound("customers", 65), bound("orders", 17)]
-        + ([text_bound("orders", "note")] if "Text" in leaves else []),
-        "NESTED_PREFLIGHT_REPLIES",
-    )
+    check_encoding(record, "NESTED_ENCODING")
     check_effects(value, "NESTED_FULL")
 
 
@@ -1004,17 +963,7 @@ def check_composed_nested(record, *, outer, grouped=False):
         == {"closed": False, "end": "NOT_STARTED", "loaded": ["pyarrow"]},
         "COMPOSED_PREOPEN",
     )
-    prefix = "pietto_s16_outer_" if outer else "pietto_s16_"
-    sources = (
-        [("tags", 65), ("rows", 17), ("orders", 17)]
-        if outer
-        else [("rows", 17), ("tags", 65), ("orders", 17)]
-    )
-    check_preflight(
-        record,
-        [SERVER_ENCODING, *(bound(prefix + name, cap) for name, cap in sources)],
-        "COMPOSED_PREFLIGHT",
-    )
+    check_encoding(record, "COMPOSED_ENCODING")
     need(
         value.get("binding")
         == {
@@ -1644,7 +1593,7 @@ def check_postgres(report: Any) -> Any:
     )
     unnest_limit = result(report.get("unnest_limit"), "UNNEST_LIMIT")
     unnest_outcome = outcome_of(unnest_limit, "UNNEST_LIMIT")
-    # Refused at admission: the statement itself is never submitted.
+    # An expansion returns no list: `max_rows` bounds its rows as those of any result.
     need(
         (
             unnest_limit.get("code"),
@@ -1653,13 +1602,13 @@ def check_postgres(report: Any) -> Any:
         )
         == (
             "PIE-R3004",
-            "collection_limit_exceeded",
+            "resource_limit_exceeded",
             [
                 "PIE-R3004",
-                "collection_limit_exceeded",
-                "admission",
+                "resource_limit_exceeded",
+                "check",
                 None,
-                "ExecutionError",
+                "ResultError",
             ],
         ),
         "UNNEST_LIMIT",
@@ -1678,6 +1627,23 @@ def check_postgres(report: Any) -> Any:
     check_nested(report.get("nested_captured"), closed=False)
     check_nested(report.get("nested_closed"), closed=True)
     check_nested(report.get("nested_bundle"), closed=True, bundle=True)
+    long = result(report.get("nested_long"), "NESTED_LONG")
+    long_outcome = outcome_of(long, "NESTED_LONG")
+    need(long.get("rows") == [[n, True] for n in range(1, 71)], "NESTED_LONG_ROWS")
+    # The one text fills a batch of its own beside 69 lists of about 40,000 bytes.
+    need(
+        (long_outcome.get("end"), long_outcome.get("rows")) == ("COMPLETE", 70)
+        and type(long_outcome.get("batches")) is int
+        and long_outcome["batches"] > 2,
+        "NESTED_LONG_BATCHES",
+    )
+    behind = result(report.get("nested_behind"), "NESTED_BEHIND")
+    behind_outcome = outcome_of(behind, "NESTED_BEHIND")
+    need(
+        sorted(row["id"] for row in behind.get("rows") or []) == list(range(1, 71))
+        and behind_outcome.get("end") == "COMPLETE",
+        "NESTED_BEHIND",
+    )
     nested_stopped = result(report.get("nested_stopped"), "NESTED_STOPPED")
     need(nested_stopped.get("schema") == NESTED_SCHEMA, "NESTED_STOPPED_SCHEMA")
     nested_stop_outcome = outcome_of(nested_stopped, "NESTED_STOPPED")
@@ -1712,7 +1678,8 @@ def check_postgres(report: Any) -> Any:
     nested_refusal_outcome = outcome_of(nested_refused, "NESTED_BOUND")
     need(
         nested_refused.get("schema") == NESTED_SCHEMA
-        and nested_refused.get("opened") is not True
+        and nested_refused.get("opened") is True
+        and nested_refused.get("explained") is True
         and (nested_refused.get("code"), nested_refused.get("detail"))
         == ("PIE-R3004", "collection_limit_exceeded")
         and nested_refused.get("shown") is False

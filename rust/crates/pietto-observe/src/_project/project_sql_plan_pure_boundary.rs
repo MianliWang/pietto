@@ -11,6 +11,7 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
+use pyvalue::decimal::PyDecimal;
 use pyvalue::json::{DumpsOptions, Key, Value as Json, dumps};
 use pyvalue::json_read::{HookCost, Hooks, loads};
 use pyvalue::{PyError, PyErrorKind, PyStr, float};
@@ -119,6 +120,14 @@ fn float_hex(data: &Data) -> P<()> {
     need(value.is_finite() && float::hex(value).as_bytes() == text.as_surrogatepass_bytes(), Status::InvalidValue)
 }
 
+/// The digits of a number written with a dot, as `PyDecimal::format_f` writes them.
+fn decimal_text(data: &Data) -> P<()> {
+    let digits = text(data)?.as_str().unwrap_or_default();
+    need(digits.len() <= schema::MAX_DIGITS, Status::ResourceLimit)?;
+    let canonical = PyDecimal::from_literal(digits).is_some_and(|value| value.format_f() == digits);
+    need(canonical && !digits.starts_with('-'), Status::InvalidValue)
+}
+
 fn reference(r: &Ref) -> P<()> {
     need(!r.domain.is_empty() && r.position < schema::MAX_RECORDS, Status::InvalidRef)
 }
@@ -143,6 +152,7 @@ fn validate_value(value: &Value, shape: &Shape, references: &mut Vec<Ref>, depth
         }
         Tag::Integer => integer(data)?,
         Tag::Float => float_hex(data)?,
+        Tag::Decimal => decimal_text(data)?,
         Tag::Ref => {
             let Data::Ref(r) = data else { return Err(Rej::of(Status::InvalidRef)) };
             reference(r)?;

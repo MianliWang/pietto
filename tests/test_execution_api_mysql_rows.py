@@ -220,7 +220,7 @@ def test_mysql_access_and_premise_refuse_field_assignment():
     names = ("host", "port", "database", "user", "password", "ca_file", "account")
     for value, fields in (
         (ACCESS, (*names, "roles")),
-        (PREMISE, ("schemas", "verify_keys")),
+        (PREMISE, ("schemas", "verify")),
     ):
         for name in fields:
             before = getattr(value, name)
@@ -231,21 +231,22 @@ def test_mysql_access_and_premise_refuse_field_assignment():
             assert getattr(value, name) == before
 
 
-def test_verify_keys_is_a_keyword_only_bool_that_is_off_by_default(parameterized):
-    """Phase87: `verify_keys` is keyword-only and False by default, repr()
-    names it only when it is not False, and a value that is not exactly a bool
-    is refused with the premise's own word before any connection; True
-    prepares an attempt as before."""
-    off = execution.MySQLDeploymentPremise(schemas=("phase66",))
-    assert off.verify_keys is False
-    assert repr(off) == "MySQLDeploymentPremise(schemas=('phase66',))"
-    on = execution.MySQLDeploymentPremise(("phase66",), verify_keys=True)
-    assert repr(on) == "MySQLDeploymentPremise(schemas=('phase66',), verify_keys=True)"
+def test_verify_is_a_keyword_only_mode_that_is_the_catalog_by_default(parameterized):
+    """`verify` is keyword-only and "catalog" by default, repr() names it only
+    when it is not, and any other value than its three texts is refused with the
+    premise's own word before any connection; each mode prepares an attempt."""
+    default = execution.MySQLDeploymentPremise(schemas=("phase66",))
+    assert default.verify == "catalog"
+    assert repr(default) == "MySQLDeploymentPremise(schemas=('phase66',))"
+    data = execution.MySQLDeploymentPremise(("phase66",), verify="data")
+    assert repr(data) == "MySQLDeploymentPremise(schemas=('phase66',), verify='data')"
+    trust = execution.MySQLDeploymentPremise(("phase66",), verify="trust")
+    assert repr(trust) == "MySQLDeploymentPremise(schemas=('phase66',), verify='trust')"
     with pytest.raises(TypeError):
-        execution.MySQLDeploymentPremise(("phase66",), True)  # type: ignore[misc]
+        execution.MySQLDeploymentPremise(("phase66",), "data")  # type: ignore[misc]
     parameters = {"low": 1, "label": None}
-    for value in (1, 0, None, "true"):
-        premise = execution.MySQLDeploymentPremise(("phase66",), verify_keys=value)  # pyright: ignore[reportArgumentType]
+    for value in (True, False, None, "", "Data", b"data"):
+        premise = execution.MySQLDeploymentPremise(("phase66",), verify=value)  # pyright: ignore[reportArgumentType]
         with pytest.raises(execution.RequestRejected) as refused:
             execution.execute(
                 parameterized,
@@ -258,12 +259,43 @@ def test_verify_keys_is_a_keyword_only_bool_that_is_off_by_default(parameterized
             "PIE-R1002",
             "premise_scope_mismatch",
         ), value
-    handle = execution.execute(
-        parameterized,
-        route="mysql_rows",
-        access=ACCESS,
-        premise=on,
-        parameters=parameters,
-    )
-    assert handle.outcome.end == "NOT_STARTED"
-    handle.close()
+    for premise in (default, data, trust):
+        handle = execution.execute(
+            parameterized,
+            route="mysql_rows",
+            access=ACCESS,
+            premise=premise,
+            parameters=parameters,
+        )
+        assert handle.outcome.end == "NOT_STARTED"
+        handle.close()
+
+
+def test_a_second_run_is_a_limit_that_is_on_by_default(parameterized):
+    """`second_run` is a bool, as the other limits are numbers, and an outcome has no
+    note before its attempt ran."""
+    assert execution.ExecutionLimits().second_run is True
+    for value in (True, False, None, 0, 1, "no"):
+        limits = execution.ExecutionLimits(second_run=value)  # pyright: ignore[reportArgumentType]
+
+        def attempt():
+            return execution.execute(
+                parameterized,
+                route="mysql_rows",
+                access=ACCESS,
+                premise=execution.MySQLDeploymentPremise(("phase66",)),
+                limits=limits,
+                parameters={"low": 1, "label": None},
+            )
+
+        if isinstance(value, bool):
+            handle = attempt()
+            assert (handle.outcome.end, handle.outcome.notes) == ("NOT_STARTED", ())
+            handle.close()
+            continue
+        with pytest.raises(execution.RequestRejected) as refused:
+            attempt()
+        assert (refused.value.code, refused.value.detail) == (
+            "PIE-R1002",
+            "limits_not_admitted",
+        ), value

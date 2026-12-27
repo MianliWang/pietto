@@ -18,6 +18,9 @@ from _pietto_harness_performance import run_child
 from _pietto_project_package import _TreePackage, _write_package_tree
 from _pietto_project_package_compilation import QUERIES as PACKAGE_QUERIES
 from _pietto_project_package_compilation import SHOP, tree
+import _pietto_sql_check_project as checked
+import _pietto_sql_measure_plans as merged
+import _pietto_sql_measures as measures
 import pietto.cli as cli
 from pietto.compiler import compile_sql, lineage
 
@@ -113,10 +116,81 @@ def _leaves(entries: list[dict[str, Any]]) -> list[str]:
     return [f"{item['leaf']['source']}.{item['leaf']['field']}" for item in entries]
 
 
+@pytest.mark.parametrize("project", [False, True])
+def test_lineage_traces_the_same_input_for_sums_and_nullable_reads(
+    tmp_path: Path, project: bool
+) -> None:
+    source = (
+        SOURCES.replace("amount: Int", "amount: Int | None")
+        + """
+model orders:
+    revenue = sum(amount)
+
+query totals:
+    from orders
+    group by customer_id
+    select customer_id, paid = sum(amount), largest = max(amount)
+
+query measured:
+    from orders
+    select revenue
+"""
+    )
+    expected = {
+        ("totals", "paid"): "non_null",
+        ("totals", "largest"): "nullable",
+        ("measured", "revenue"): "non_null",
+    }
+    if project:
+        source += """
+query balances:
+    from customers
+    left join totals on customers.id == totals.customer_id
+    select customers.id, exposure = totals.paid
+"""
+        expected["balances", "exposure"] = "nullable"
+        args = ["--project", str(_project(tmp_path, {"main.pietto": source}))]
+    else:
+        path = tmp_path / "main.pietto"
+        path.write_text(source, encoding="utf-8")
+        args = [str(path)]
+
+    code, document = _json(*args)
+    assert code == 0, document
+    outputs = {
+        (relation["name"], item["name"]): item
+        for relation in document["relations"]
+        for item in relation["outputs"]
+    }
+    code, stdout, _ = _run("explain", *args, "--format", "json")
+    assert code == 0, stdout
+    info = json.loads(stdout)
+    relations = info["relations"] if project else info["metadata"]["relations"]
+    columns = {
+        (relation["name"], field["name"]): field
+        for relation in relations
+        for field in (
+            relation["columns"] if project else relation["output_schema"]["fields"]
+        )
+    }
+    for key, nullability in expected.items():
+        assert _leaves(outputs[key]["values"]) == ["orders.amount"]
+        assert "nullability" not in outputs[key]
+        assert columns[key]["nullability"] == nullability
+
+
 def test_file_and_project_lineage_agree_on_one_program(tmp_path: Path) -> None:
     # A check block is no relation, in a project as in a file.
-    check = "\ncheck positive_amounts:\n    from orders\n    ensure amount > 0\n"
-    program = SOURCES + "\n" + QUERIES + check
+    checks = """
+check positive_amounts:
+    from orders
+    ensure amount > 0
+
+check has_buyer:
+    from orders
+    ensure any(OrderCustomer(orders, c) for c in customers)
+"""
+    program = SOURCES + "\n" + QUERIES + checks
     single = tmp_path / "single.pietto"
     single.write_text(program, encoding="utf-8")
     root = tmp_path / "project"
@@ -133,6 +207,15 @@ def test_file_and_project_lineage_agree_on_one_program(tmp_path: Path) -> None:
     assert _without_places(file_document["relations"]) == _without_places(
         project_document["relations"]
     )
+    for relation in project_document["relations"]:
+        assert [(item["rule"], *item["proofs"]) for item in relation["premises"]] == [
+            ("orders.customer_id.not_null", "read"),
+            ("orders.amount.not_null", "read"),
+            ("customers.id.not_null", "read"),
+            ("customers.region.not_null", "read"),
+            ("customers.customer_key", "fan_out"),
+            ("has_buyer", "row_preservation"),
+        ]
 
 
 def test_hops_that_differ_in_their_output_are_two_in_json_and_one_in_text(
@@ -355,6 +438,330 @@ def test_a_check_block_changes_no_project_lineage(tmp_path: Path, schema: int) -
     assert checked == plain
 
 
+def test_premises_are_the_rules_that_the_check_of_a_relation_relies_on(
+    tmp_path: Path,
+) -> None:
+    """Those that the SQL of the relation relies on, and those of the values it leaves out; a
+    joined aggregate names the keys that its proof used (PIE-S2333)."""
+    code, document = _json("--project", str(checked.relied(tmp_path, "postgres")))
+    assert code == 0
+    relies = checked.relies("postgres")
+    # Their SQL reads no `mean`, and so has no use for the key that its proof relies on.
+    for name in ("through", "regions", "regions_with_none"):
+        relies[name] = relies["averages"]
+    assert {
+        relation["name"]: [
+            (item["rule"], item["proofs"]) for item in relation["premises"]
+        ]
+        for relation in document["relations"]
+    } == {name: list(rules.items()) for name, rules in relies.items()}
+    assert {
+        (item["module"], item["package"])
+        for relation in document["relations"]
+        for item in relation["premises"]
+    } == {("data.pietto", None)}
+
+
+def test_premises_name_the_module_and_package_of_their_rule(tmp_path: Path) -> None:
+    """A dependency's keys and checks, and a check of the root over the dependency's sources, each
+    of its own module, though two modules call theirs alike."""
+    coverage = """
+check has_buyer:
+    from orders
+    ensure any(OrderCustomer(orders, c) for c in customers)
+"""
+    model = (SOURCES + coverage + EXPORTS).encode()
+    report = (
+        IMPORTS.replace("sources.pietto", "package:example/model/model.pietto")
+        + QUERIES
+        + coverage
+        # Another relation of the same name in its module.
+        + "\ntable late:\n    from orders\n    where amount > 5\n    select id, customer_id\n"
+    ).encode()
+    other = (
+        SOURCES + coverage + "\nquery mine:\n    from orders\n    select id\n"
+    ).encode()
+    _write_package_tree(
+        tmp_path,
+        _TreePackage("deps/model", "model", (("model.pietto", model),)),
+        _TreePackage(
+            ".",
+            "shop",
+            (("other.pietto", other), ("report.pietto", report)),
+            ("deps/model",),
+        ),
+    )
+    code, document = _json("--project", str(tmp_path))
+    assert code == 0, document
+    (sales,) = [
+        item for item in document["relations"] if item["name"] == "region_sales"
+    ]
+    model_package = {"name": "model", "namespace": "example", "version": "1.0.0"}
+    shop = {"name": "shop", "namespace": "example", "version": "1.0.0"}
+    (key,) = [item for item in sales["premises"] if item["kind"] == "unique"]
+    assert key == {
+        "kind": "unique",
+        "rule": "customers.customer_key",
+        "module": "deps/model/model.pietto",
+        "package": model_package,
+        "subject": "customers",
+        "fields": ["id"],
+        "proofs": ["fan_out"],
+    }
+    checks = [
+        (item["module"], item["package"], item["rule"], item["subject"], item["fields"])
+        for item in sales["premises"]
+        if item["kind"] == "check"
+    ]
+    assert checks == [
+        (module, package, "has_buyer", "orders", ["customer_id"])
+        for module, package in (
+            ("deps/model/model.pietto", model_package),
+            ("report.pietto", shop),
+        )
+    ]
+    joins = [row["row_preservation"] for row in sales["rows"] if row["role"] == "join"]
+    both = [{"module": module, "name": "has_buyer"} for module, *_ in checks]
+    assert joins == [{"input": "orders", "checks": both}] * 2
+    _, text, _ = _run("explain", "--lineage", "--project", str(tmp_path))
+    assert (
+        "join inner OrderCustomer (keeps orders by deps/model/model.pietto/has_buyer, "
+        "has_buyer): deps/model/model.pietto/orders.customer_id;"
+    ) in text
+    assert "; has_buyer (row_preservation)\n" in text
+
+
+def test_a_check_that_admits_none_covers_a_table_whose_field_is_never_none(
+    tmp_path: Path,
+) -> None:
+    """In a project as in a file: the source has a None there, `sure` none and `unsure` still one."""
+    sources = SOURCES.replace("customer_id: Int", "customer_id: Int | None")
+    program = sources + "".join(
+        f"""
+table {name}:
+    from orders
+    select id, customer_id = {value}, amount
+
+check {name}_buyer:
+    from {name}
+    ensure customer_id is None or any(OrderCustomer({name}, c) for c in customers)
+
+query of_{name}:
+    from {name}
+    inner join customers on OrderCustomer({name}, customers)
+    select x = {name}.id
+"""
+        for name, value in (
+            ("sure", "coalesce(customer_id, 0)"),
+            ("unsure", "customer_id"),
+        )
+    )
+    single = tmp_path / "single.pietto"
+    single.write_text(program, encoding="utf-8")
+    root = tmp_path / "project"
+    root.mkdir()
+    _project(root, {"main.pietto": program})
+    for module, arguments in (
+        (None, (str(single),)),
+        ("main.pietto", ("--project", str(root))),
+    ):
+        code, document = _json(*arguments)
+        assert code == 0, document
+        found = {
+            relation["name"]: [
+                row["row_preservation"]
+                for row in relation["rows"]
+                if row["role"] == "join"
+            ]
+            for relation in document["relations"]
+        }
+        checks = [{"module": module, "name": "sure_buyer"}]
+        assert found["of_sure"] == [{"input": "sure", "checks": checks}] * 2
+        assert found["of_unsure"] == [None] * 2
+
+
+def _rules_of_the_sql(root: Path, module: str, name: str) -> list[tuple[Any, ...]]:
+    """Each rule that `emit-sql --kind check` gives the statement of `name`, with its module and
+    what for."""
+    code, out, err = _run(
+        *("emit-sql", "--project", str(root), "--module", module),
+        *("--kind", "check", "--name", name, "--dialect", "postgres"),
+        *("--emission-contract", "contract.json", "--format", "json"),
+    )
+    assert code == 0, out + err
+    return [
+        (rule["sources"][0]["module"], rule["name"], rule["roles"])
+        for rule in json.loads(out)["checks"]
+    ]
+
+
+def _premises(relation: dict[str, Any]) -> list[tuple[Any, ...]]:
+    return [
+        (item["module"], item["rule"], item["proofs"]) for item in relation["premises"]
+    ]
+
+
+def test_an_unnested_collection_brings_the_fields_it_was_collected_from(
+    tmp_path: Path,
+) -> None:
+    """An element's field names no source field, but its SQL relies on the same rules, there and in
+    each relation that reads it."""
+    program = """shape Order:
+    id: Int
+    parent_id: Int
+    total: Int | None
+    order_key = unique(id)
+
+shape Parent:
+    id: Int
+    parent_key = unique(id)
+
+source orders: Order = postgres.table("orders")
+
+source parents: Parent = postgres.table("parents")
+
+query with_orders:
+    let recent:
+        from orders
+        where parent_id > 0
+        select id, total
+        order by id
+    from parents
+    select:
+        id
+        recent_orders = collect recent
+
+query expanded:
+    from with_orders
+    let o = unnest(with_orders.recent_orders)
+    cross join o
+    select oid = o.id, total = o.total
+
+query big_ones:
+    from expanded
+    where total > 10
+    select s = sum(total)
+
+query parents_alone:
+    from with_orders
+    select id
+"""
+    order = {"id": "Int", "parent_id": "Int", "total": "Int?"}
+    checked.write(
+        tmp_path,
+        {"main.pietto": program},
+        checked.contract(
+            "postgres",
+            checked.source("postgres", "main.pietto", "orders", order),
+            checked.source("postgres", "main.pietto", "parents", {"id": "Int"}),
+        ),
+    )
+    code, document = _json("--project", str(tmp_path))
+    assert code == 0, document
+    orders, parents = (
+        [("main.pietto", f"{rule}.not_null", ["read"]) for rule in rules]
+        for rules in (["orders.id", "orders.parent_id"], ["parents.id"])
+    )
+    orders.append(("main.pietto", "orders.order_key", ["collect_order"]))
+    found = {item["name"]: _premises(item) for item in document["relations"]}
+    assert found == {
+        "with_orders": orders + parents,
+        "expanded": orders,
+        "big_ones": orders,
+        "parents_alone": orders[-1:] + parents,
+    }
+    # Its SQL leaves the list out, and so has no use for the key that the list relies on.
+    found["parents_alone"] = parents
+    for name, premises in found.items():
+        assert premises == _rules_of_the_sql(tmp_path, "main.pietto", name), name
+
+
+def test_premises_follow_one_order_of_the_modules(tmp_path: Path) -> None:
+    """The rules of the sources come in the order of the modules, as `--kind check` lists them, and
+    not in that of their imports; so do the checks."""
+
+    def shape(name: str) -> str:
+        return (
+            f"shape {name.title()}:\n    b: Int\n    a: Int\n    second = unique(a)\n"
+            f"    first = unique(b)\n\nsource {name}: {name.title()} = "
+            f'postgres.table("{name}")\n\n'
+        )
+
+    middle = (
+        shape("bs")
+        + shape("ds")
+        + """relationship OnA(b: Bs, d: Ds):
+    b.a == d.a
+
+relationship OnB(b: Bs, d: Ds):
+    b.b == d.b
+
+check late:
+    from bs
+    ensure any(OnA(bs, d) for d in ds)
+
+check early:
+    from bs
+    ensure any(OnA(bs, d) for d in ds)
+
+export (
+    source bs,
+    source ds,
+    relationship OnA,
+    relationship OnB,
+)
+"""
+    )
+    modules = {
+        # It imports the last module first, whose sources are so resolved before the others.
+        "a.pietto": """from "z.pietto" import source zs
+from "m.pietto" import source bs, source ds, relationship OnA, relationship OnB
+
+check main:
+    from bs
+    ensure any(OnA(bs, d) for d in ds)
+
+query q:
+    let other = ds
+    from bs
+    inner join ds on OnA(bs, ds)
+    inner join other on OnB(bs, other)
+    inner join zs on zs.a == ds.b
+    group by ds.b
+    select n = ds.b, s = sum(bs.a)
+""",
+        "m.pietto": 'from "z.pietto" import source zs\n\n' + middle,
+        "z.pietto": shape("zs") + "export source zs\n",
+    }
+    fields = {"b": "Int", "a": "Int"}
+    checked.write(
+        tmp_path,
+        modules,
+        checked.contract(
+            "postgres",
+            *(
+                checked.source("postgres", module, name, fields)
+                for module, name in (
+                    ("m.pietto", "bs"),
+                    ("m.pietto", "ds"),
+                    ("z.pietto", "zs"),
+                )
+            ),
+        ),
+    )
+    code, document = _json("--project", str(tmp_path))
+    assert code == 0, document
+    (relation,) = document["relations"]
+    premises = _premises(relation)
+    rules = _rules_of_the_sql(tmp_path, "a.pietto", "q")
+    assert premises == rules + [
+        ("a.pietto", "main", ["row_preservation"]),
+        ("m.pietto", "late", ["row_preservation"]),
+        ("m.pietto", "early", ["row_preservation"]),
+    ]
+    assert [module for module, *_ in rules] == ["m.pietto"] * 6 + ["z.pietto"] * 2
+
+
 def test_uses_reaches_readers_in_every_module(tmp_path: Path) -> None:
     _project(
         tmp_path,
@@ -385,6 +792,29 @@ def test_uses_reaches_readers_in_every_module(tmp_path: Path) -> None:
     ]
 
 
+def test_a_check_block_changes_no_lineage_of_its_project(tmp_path: Path) -> None:
+    check = "\ncheck positive:\n    from orders\n    ensure amount > 0\n"
+    found = []
+    for name, rule in (("without", ""), ("with", check)):
+        root = tmp_path / name
+        root.mkdir()
+        _project(
+            root,
+            {
+                "sources.pietto": SOURCES + EXPORTS + rule,
+                "queries.pietto": IMPORTS + QUERIES + rule,
+            },
+        )
+        found.append(
+            [
+                _json("--project", str(root)),
+                _json("--project", str(root), "--uses", "orders.amount"),
+            ]
+        )
+    assert [code for code, _ in found[0]] == [0, 0]
+    assert found[1] == found[0]
+
+
 def test_uses_of_a_source_two_modules_declare_is_refused(tmp_path: Path) -> None:
     other = SOURCES.replace("shop.orders", "archive.orders").replace(
         "shop.customers", "archive.customers"
@@ -400,6 +830,32 @@ def test_uses_of_a_source_two_modules_declare_is_refused(tmp_path: Path) -> None
     )
     assert code == 0
     assert document["uses"]["module"] == "b.pietto"
+
+
+def test_uses_resolves_the_source_before_checking_its_shape(tmp_path: Path) -> None:
+    other = SOURCES.replace("amount: Int", "price: Int")
+    root = _project(tmp_path, {"b.pietto": other, "a.pietto": SOURCES})
+    args = ("--project", str(root), "--uses", "orders.amount")
+    code, document = _json(*args)
+    assert code == 2
+    assert document["relations"] is None
+    (error,) = document["cli_errors"]
+    assert error["kind"] == "usage"
+    assert "a.pietto, b.pietto" in error["message"] and "--module" in error["message"]
+    assert json.loads(lineage(project=root, uses="orders.amount")) == document
+    code, document = _json(*args, "--module", "a.pietto")
+    assert (code, document["uses"]["module"]) == (0, "a.pietto")
+    code, document = _json(*args, "--module", "b.pietto")
+    assert (code, document["relations"]) == (2, None)
+    assert "no source orders has a field amount" in document["cli_errors"][0]["message"]
+
+
+def test_project_uses_requires_one_field_name(tmp_path: Path) -> None:
+    root = _project(tmp_path, {"main.pietto": SOURCES})
+    code, document = _json("--project", str(root), "--uses", "orders.id.more")
+    assert (code, document["relations"]) == (2, None)
+    (error,) = document["cli_errors"]
+    assert error["kind"] == "usage" and "SOURCE.FIELD" in error["message"]
 
 
 def test_module_selects_one_module_and_must_name_one(tmp_path: Path) -> None:
@@ -472,12 +928,16 @@ query expanded:
     select:
         customer_id
         order_id = o.id
+
+query handed:
+    from expanded
+    select order_id
 """
         },
     )
     code, document = _json("--project", str(tmp_path))
     assert code == 0
-    collected, expanded = document["relations"]
+    collected, expanded, handed = document["relations"]
     (value,) = [
         item for item in collected["outputs"] if item["name"] == "recent_orders"
     ][0]["values"]
@@ -488,6 +948,36 @@ query expanded:
     assert targets[0]["output"] == "recent_orders"
     order_id = [item for item in expanded["outputs"] if item["name"] == "order_id"][0]
     assert order_id["values"] == []
+    # A reader of that output knows no more, and does not call it a literal.
+    assert [item["values"] for item in handed["outputs"]] == [[]]
+
+
+def test_a_def_named_unnest_is_an_ordinary_call(tmp_path: Path) -> None:
+    source = """shape Order:
+    id: Int
+
+source orders: Order = postgres.table("orders")
+
+def unnest(n: Int) -> Int:
+    return -n
+
+query q:
+    from orders
+    let o = unnest(orders.id)
+    where o > 2
+    select y = o
+"""
+    (tmp_path / "p").mkdir()
+    root = _project(tmp_path / "p", {"main.pietto": source})
+    file = tmp_path / "one.pietto"
+    file.write_text(source)
+    for where in (("--project", str(root)), (str(file),)):
+        code, document = _json(*where)
+        assert code == 0
+        (relation,) = document["relations"]
+        (value,) = relation["outputs"][0]["values"]
+        assert (value["transform"], value["leaf"]["field"]) == ("computed", "id")
+        assert [row["role"] for row in relation["rows"]] == ["filter"]
 
 
 def test_compiler_lineage_returns_the_command_bytes(tmp_path: Path) -> None:
@@ -795,19 +1285,21 @@ def test_a_line_break_in_a_physical_name_starts_no_line(tmp_path: Path) -> None:
     lines = out.split("\n")
     assert code == 0
     assert f"  sales <- aggregate(sum): {amount}" in lines
-    # The header, one line for each output and the rows of both queries.
-    assert len(lines) == 2 * 2 + 3 + 1
+    # The header, one line for each output, the rows and the premises of both queries.
+    assert len(lines) == 2 * 3 + 3 + 1
     code, out, _ = _run("explain", "--lineage", *arguments, "--uses", "orders.amount")
     assert (code, out.split("\n")[0]) == (0, f"uses sources.pietto/{amount}")
 
 
 def _emission_errors(arguments: tuple[str, ...]) -> list[dict[str, Any]]:
-    """The errors of `emit-sql` for the same project and contract."""
+    """The errors of `emit-sql` for the same project and contract. Only its command names a
+    dialect, so the way to a first contract in the text of the other has none."""
     selectors = ("--module", "sources.pietto", "--kind", "query", "--name")
     _, out, _ = _run(
         *("emit-sql", *arguments, *selectors, "region_sales"),
         *("--dialect", "postgres", "--format", "json"),
     )
+    out = out.replace("--dialect postgres", "--dialect DIALECT")
     return [
         {key: error[key] for key in ("kind", "message", "path")}
         for error in json.loads(out)["cli_errors"]
@@ -1143,3 +1635,315 @@ def test_scalar_in_window_qualify_captures_and_table_functions(tmp_path: Path) -
     assert series["outputs"][0]["values"] == []
     code, out, _ = _run("explain", "--lineage", "--project", str(tmp_path))
     assert "  n <- none\n  rows: none\n" in out
+
+
+def test_group_keys_follow_the_input_of_an_imported_model(tmp_path: Path) -> None:
+    base = (
+        SOURCES
+        + """
+model orders:
+    paid = amount
+
+export model orders
+"""
+    )
+    main = """from "base.pietto" import model orders as shop
+
+query grouped:
+    from shop
+    let other = shop
+    inner join other on other.id == shop.id
+    group by grouping sets((shop.paid, other.paid), (shop.amount))
+    select n = count()
+
+query reader:
+    from grouped
+    select n
+"""
+    _project(tmp_path, {"base.pietto": base, "main.pietto": main})
+    code, document = _json("--project", str(tmp_path))
+    assert code == 0, document
+    both, first = ["shop.paid", "other.paid"], ["shop.paid"]
+    grouped, reader = document["relations"]
+    for relation in (grouped, reader):
+        rows = [row for row in relation["rows"] if row["role"] == "group"]
+        assert _leaves(rows) == ["orders.amount", "orders.amount"]
+        assert [row["grouping_sets"] for row in rows] == [
+            {"key": "shop.paid", "groups": [both, first], "totals": []},
+            {"key": "other.paid", "groups": [both], "totals": [first]},
+        ]
+    code, uses = _json("--project", str(tmp_path), "--uses", "orders.amount")
+    assert code == 0, uses
+    assert [row["name"] for row in uses["readers"] if row.get("role") == "group"] == [
+        "grouped",
+        "grouped",
+        "reader",
+        "reader",
+    ]
+
+
+def test_group_keys_distinguish_paths_and_columns_with_the_same_leaf(
+    tmp_path: Path,
+) -> None:
+    text = (
+        SOURCES
+        + """
+model orders:
+    leftside = orders on leftside.id == orders.customer_id
+    rightside = orders on rightside.id == orders.amount
+    paid = amount
+    regional = leftside.paid
+    bucket = amount + 1
+
+table previous:
+    from orders
+    select x = amount, y = amount
+
+model previous:
+    value_x = x
+
+query by_path:
+    from orders
+    group by grouping sets((regional, rightside.amount), (orders.leftside.amount))
+    select n = count()
+
+query calculated:
+    from orders
+    group by grouping sets((leftside.bucket, rightside.bucket), (orders.leftside.bucket))
+    select n = count()
+
+query projected:
+    from previous
+    group by grouping sets((value_x, y), (x))
+    select n = count()
+"""
+    )
+    _project(tmp_path, {"main.pietto": text})
+    code, document = _json("--project", str(tmp_path))
+    assert code == 0, document
+    relations = {item["name"]: item for item in document["relations"]}
+    for query, first, second in [
+        ("by_path", "regional", "rightside.amount"),
+        ("calculated", "leftside.bucket", "rightside.bucket"),
+        ("projected", "value_x", "y"),
+    ]:
+        rows = [row for row in relations[query]["rows"] if row["role"] == "group"]
+        assert _leaves(rows) == ["orders.amount", "orders.amount"]
+        both = [first, second]
+        assert [row["grouping_sets"] for row in rows] == [
+            {"key": first, "groups": [both, [first]], "totals": []},
+            {"key": second, "groups": [both], "totals": [[first]]},
+        ]
+
+
+def test_scalar_and_collect_keep_each_grouping_key_of_a_shared_field(
+    tmp_path: Path,
+) -> None:
+    text = """shape Item:
+    x: Int | None
+    y: Int
+    z: Int
+source raw: Item = postgres.table("raw")
+
+table pair:
+    from raw
+    let alpha = x + y
+    let beta = x - z
+    group by rollup(alpha, beta)
+    select n = count(), b = beta, a = alpha, mask = grouping_id(alpha, beta)
+    order by mask, a, b
+    limit 1
+
+query report:
+    let stash:
+        from pair
+        select b, n, a, mask
+        order by mask, a, b
+    from raw
+    select solo = scalar pair.n, children = collect stash
+
+query readback:
+    from report
+    select:
+        size = len(report.children)
+        lone = solo
+        seen = any(p.n == report.solo for p in pair)
+"""
+    _project(tmp_path, {"main.pietto": text})
+    code, document = _json("--project", str(tmp_path))
+    assert code == 0, document
+    pair, report, readback = document["relations"]
+    solo, children = report["outputs"]
+    size, lone, seen = readback["outputs"]
+    both, first = ["alpha", "beta"], ["alpha"]
+    alpha = {"key": "alpha", "groups": [both, first], "totals": [[]]}
+    beta = {"key": "beta", "groups": [both], "totals": [first, []]}
+    for item in (pair, solo, children, size, lone):
+        assert [
+            (row["leaf"]["field"], row.get("grouping_sets"))
+            for row in item["rows"]
+            if row["role"] == "group"
+        ] == [("x", alpha), ("y", alpha), ("x", beta), ("z", beta)]
+    # The same rows decide existence here, so the grouping role no longer applies.
+    assert seen["rows"]
+    assert all(
+        row["role"] == "exists" and "grouping_sets" not in row for row in seen["rows"]
+    )
+    uses = json.loads(lineage(project=tmp_path, uses="raw.x"))
+    assert [
+        reader["output"] for reader in uses["readers"] if reader.get("role") == "group"
+    ] == [
+        None,
+        None,
+        "solo",
+        "solo",
+        "children",
+        "children",
+        "size",
+        "size",
+        "lone",
+        "lone",
+    ]
+
+
+def _of(name: str) -> str:
+    """The models of the measure tests and the query `name` of theirs."""
+
+    pairs = merged.PAIRS if name in merged.PAIRS else measures.PAIRS
+    return merged.MODELS + "query q:\n" + pairs[name][0]
+
+
+@pytest.mark.parametrize("name", [*merged.PAIRS, *measures.PAIRS])
+def test_a_query_that_reads_measures_shows_the_plan_of_its_sql(
+    tmp_path: Path, name: str
+) -> None:
+    """The member and the text line of `emit-sql`, in a project and in a file."""
+
+    text = measures.schema("postgres") + _of(name)
+    root = measures.write_project(tmp_path / "p", "postgres", {"main.pietto": text})
+    file = str(root / "main.pietto")
+    emit = ["emit-sql", "--project", str(root), "--module", "main.pietto"]
+    emit += ["--kind", "query", "--name", "q", "--dialect", "postgres"]
+    emit += ["--emission-contract", "contract.json"]
+    emitted = json.loads(_run(*emit, "--format", "json")[1])
+    written = json.loads(
+        _run("emit-sql", file, "--dialect", "postgres", "--format", "json")[1]
+    )
+    lines = _run(*emit, "--format", "text")[1].splitlines()
+    # Neither rows nor an aggregate of the query over a path are a measure.
+    plans = {"m03": "merged", "m09": "direct", "rows": None, "many_side_key": None}
+    if name in plans:
+        assert emitted.get("measures", {}).get("plan") == plans[name]
+    for command, expected in (
+        (["--project", str(root)], emitted.get("measures")),
+        ([file], written["artifacts"][-1].get("measures")),
+    ):
+        code, document = _json(*command)
+        assert (code, document["ok"]) == (0, True), document
+        [relation] = document["relations"]
+        assert relation["name"] == "q"
+        assert ("measures" in relation) == (expected is not None)
+        assert relation.get("measures") == expected
+        printed = [
+            line.removeprefix("  ")
+            for line in _run("explain", "--lineage", *command)[1].splitlines()
+            if line.startswith("  measures: ")
+        ]
+        assert len(printed) == (expected is not None)
+        if command[0] == "--project":
+            assert printed == [line for line in lines if line.startswith("measures: ")]
+        elif printed:
+            assert json.loads(printed[0].removeprefix("measures: ")) == expected
+
+
+def test_measures_stand_at_the_relation_that_reads_them(tmp_path: Path) -> None:
+    """Two modules have a table of one name, and neither a reader of it nor one whose relation `let`
+    reads a measure has the member."""
+
+    table = "table totals:\n    from orders\n    group by {}\n    select:\n        {}\n"
+    main = (
+        'from "base.pietto" import model orders, table totals as daily\n\n'
+        + table.format("o_custkey", "o_custkey\n        lines.line_count")
+        + "\nquery reader:\n    from daily\n    select order_total\n"
+        + "\nquery local:\n    let own:\n        from orders\n"
+        + "        group by o_orderkey\n        select:\n            o_orderkey\n"
+        + "            order_count\n\n    from own\n    select order_count\n"
+    )
+    base = measures.schema("postgres") + merged.MODELS
+    base += table.format("o_orderpriority", "o_orderpriority\n        order_total")
+    base += "\nexport model orders, table totals\n"
+    files = {"base.pietto": base, "main.pietto": main}
+    root = measures.write_project(tmp_path / "p", "postgres", files, "base.pietto")
+    code, document = _json("--project", str(root))
+    assert code == 0, document
+    found = {
+        (item["module"], item["name"]): [
+            (read["member"]["module"], read["read"])
+            for read in item["measures"]["outputs"]
+        ]
+        for item in document["relations"]
+        if "measures" in item
+    }
+    assert found == {
+        ("base.pietto", "totals"): [("base.pietto", "order_total")],
+        ("main.pietto", "totals"): [("base.pietto", "lines.line_count")],
+    }
+    assert len(document["relations"]) == 4
+    [alone] = [
+        item
+        for item in _json("--project", str(root), "--module", "base.pietto")[1][
+            "relations"
+        ]
+    ]
+    assert alone in document["relations"]
+    code, uses = _json("--project", str(root), "--uses", "orders.o_totalprice")
+    assert code == 0 and "measures" not in uses
+    facets = _run(
+        "explain", "--lineage", "--project", str(root), "--format", "openlineage"
+    )
+    assert "covers_groups" not in facets[1]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="a file name that is not UTF-8")
+def test_measures_stand_in_a_module_whose_name_is_not_utf_8(tmp_path: Path) -> None:
+    text = measures.schema("postgres") + _of("m03")
+    root = measures.write_project(tmp_path / "p", "postgres", {"main.pietto": text})
+    (root / "main.pietto").rename(root / os.fsdecode(b"m\xff.pietto"))
+    code, document = _json("--project", str(root))
+    [relation] = document["relations"]
+    assert (code, relation["module"]) == (0, "m\udcff.pietto")
+    lines = _run("explain", "--lineage", "--project", str(root))[1].splitlines()
+    [line] = [line for line in lines if line.startswith("  measures: ")]
+    assert "\\udcff" in line
+    assert json.loads(line.removeprefix("  measures: ")) == relation["measures"]
+
+
+def test_the_measures_of_a_query_name_no_target(tmp_path: Path) -> None:
+    """The document has them whether or not a target writes such a query."""
+
+    shown = []
+    for target in measures.TARGETS:
+        text = measures.schema(target) + _of("by_ship_mode")
+        root = measures.write_project(tmp_path / target, target, {"main.pietto": text})
+        code, document = _json(
+            "--project", str(root), "--emission-contract", "contract.json"
+        )
+        assert code == 0, document
+        [relation] = document["relations"]
+        shown.append(relation["measures"])
+    assert shown[0]["plan"] == "merged"
+    assert shown == [shown[0]] * len(measures.TARGETS)
+
+
+def test_explain_without_lineage_refuses_a_query_over_paths_once(
+    tmp_path: Path,
+) -> None:
+    """However many private relations its measures take."""
+
+    path = tmp_path / "query.pietto"
+    for name in ("m03_orders", "m03", "by_ship_mode"):
+        path.write_text(measures.schema("postgres") + _of(name), encoding="utf-8")
+        code, out, _ = _run("explain", str(path), "--format", "json")
+        [refusal] = json.loads(out)["diagnostics"]
+        assert (code, refusal["code"]) == (1, "PIE-I1000")
+        assert "explain --lineage" in refusal["message"]

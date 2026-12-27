@@ -3,9 +3,13 @@
 ED.02 approves the standard-LSP, ephemeral-snapshot direction for the selected
 editor work: hover, go-to-definition and document symbols. ED.03 adds
 [workspace symbols and document links](#workspace-symbols-and-document-links),
-which read the same snapshots, and [formatting](#formatting) of the open
-buffer and [completion](#completion) from a static vocabulary and, under
-ED.09, the open buffer's identifiers, which read none. This
+which read the same snapshots, [formatting](#formatting) of the open
+buffer, which reads none, and [completion](#completion) of the names that the
+place can read, a static vocabulary and, under ED.09, the open buffer's
+identifiers.
+[Contract help](#contract-help) adds a code action that drafts a source's
+emission contract entry, and the columns of a catalog snapshot in a source's
+hover, and [number fixes](#number-fixes) code actions that repair a diagnostic. This
 alpha contract is implemented by `pietto lsp`. It adds no CLI command, JSON
 artifact, or post-alpha compatibility promise. [LSP diagnostics
 v1](lsp-diagnostics-v1.md) continues to specify the diagnostic protocol.
@@ -16,9 +20,13 @@ From the freeze release `0.2.3` the surfaces of this contract stay alpha:
 [formatting](#formatting) of the open buffer, document symbols,
 [workspace symbols and links on import paths](#workspace-symbols-and-document-links),
 [completion](#completion), and the [hover and definition facts](#first-facts).
+The [source fields of outputs, their references and the premises of tables and
+queries](#column-lineage), [contract help](#contract-help), the
+[digits of `Decimal` results](#digits-of-decimal-results) and [number
+fixes](#number-fixes), which came later, are alpha too.
 A `0.2.x` release may change the capabilities that `initialize` advertises for
-them, what completion offers, the text of a hover and the details of a
-symbol. Formatting always follows `pietto fmt`: its edit gives the bytes that
+them, what completion offers, the text of a hover, the details of a
+symbol, and which code actions there are and their titles. Formatting always follows `pietto fmt`: its edit gives the bytes that
 `pietto fmt` prints for a file of the buffer's text. The protocol that carries
 these requests is frozen with
 [LSP diagnostics v1](lsp-diagnostics-v1.md#stability).
@@ -27,14 +35,20 @@ these requests is frozen with
 
 The server keeps one immutable, in-process snapshot for an analysis
 of one current document or project epoch. It answers the standard LSP
-`textDocument/hover`, `textDocument/definition`,
+`textDocument/hover`, `textDocument/definition`, `textDocument/references`,
 `textDocument/documentSymbol`, `textDocument/documentLink` and
-`workspace/symbol` requests, the fact requests, only from such snapshots. The
+`workspace/symbol` requests, the fact requests, only from such snapshots and,
+for hover and definition, from the [last
+facts](#last-facts-of-an-open-document) of an open document. The
 fact requests do not parse, analyze, check a project, build IR,
-read disk, select a root, or fall back to a name lookup. Formatting, the one
-request that parses, parses only its own buffer. Completion reads no snapshot,
-disk file or root and parses nothing: it answers one fixed vocabulary and the
-identifiers of the request's open buffer.
+read disk, select a root, or fall back to a name lookup, with one exception:
+a hover of a source also reads the catalog snapshot that the project names.
+That hover and the code action of a source are the [contract
+help](#contract-help), whose section says what they read. Formatting, the one
+request that parses, parses only its own buffer. Completion parses and
+analyzes nothing and reads no disk file: it reads the request's open buffer as
+words and lines, and what those words name in the last facts that the server
+[kept](#last-facts-of-an-open-document) for it.
 
 The snapshot is not serialized, returned as an artifact, retained across a
 server session, or shared with another process. It holds detached values only:
@@ -66,7 +80,8 @@ none.
 Every entry binds its selected-root identity, exact source URI, document epoch,
 and overlay provenance. A snapshot is discarded on open, change, close, root
 conflict, URI or selected-name conflict, refusal, observed configuration/source-selection change, or a
-newer analysis epoch. A failed or omitted module, or one with an error of its
+newer analysis epoch; for an open document its last facts stay, as [below](#last-facts-of-an-open-document).
+A failed or omitted module, or one with an error of its
 own, produces no facts. Any other module keeps its facts from that pass,
 except a type use whose canonical type is unknown, as when an alias base or an
 imported name is unknown, ambiguous, blocked or cyclic. A use whose target
@@ -76,12 +91,14 @@ does not replace an ambiguous overlay with disk text.
 There is no filesystem watcher or configuration-update method in this version.
 Closed project files belong to the most recent observed root epoch; document
 notifications trigger reanalysis. Requests do not inspect disk to detect an
-otherwise unobserved external edit.
+otherwise unobserved external edit of a source. No document event reports a
+change of a contract or a catalog snapshot on the disk, so [contract
+help](#contract-help) reads both when it is asked.
 
 The projection preserves every retained exact occurrence and its source
 order. It must not deduplicate uses by spelling, canonical name, type, path,
-or target. A lookup whose range covers more than one retained fact, or whose
-identity is absent, returns no result.
+or target. Each use is one word of the source, and no two uses share a
+place. A lookup whose identity is absent returns no result.
 
 Returned locations retain the unique open URI spelling for their document;
 closed project targets use their filesystem URI. A canonical path must not
@@ -93,32 +110,121 @@ to its path. A URI whose document is checked as its own file, with
 diagnostics of its own, answers from its own buffer, and a target in that
 buffer is returned under that URI, never under another spelling of its path.
 
+### Last facts of an open document
+
+For each open document the server keeps the facts of the last analysis that
+found no error in it, with the text that the analysis read, until the document
+is opened or closed. Hover and definition answer from them where the current
+snapshot names nothing at the position, as in a document that does not check;
+[completion](#completion) always reads them. The answer is that of the older
+text, at the place where the word stands now, and only while everything that it
+was read through stands as well:
+
+- the word at the position must be a word of the older text that no edit since
+  then touched. A word that was typed or changed has no answer. One change of
+  the document counts as one edit, from the first character that differs to the
+  last;
+- each statement that the answer rests on must stand as the older text writes
+  it, in the declaration or body where it stood. For a column these are the name
+  before its dot, every `from`, `join`, `capture` and set operation of its body,
+  the `let` or `for` that names one of these rows, and the declarations of the
+  relations behind them, of their shapes, types and functions, in every module
+  that an import leads to; for a `let` or an output also the statement that
+  computes it, with what that one reads; for a column of a `change` the
+  statements of the block that name its table, up to its own and in their
+  order, each with its lines for that column. A name without a dot can be a
+  column of any row that a `for` of its statement names, and those whose
+  parentheses hold it count in their order. A row of `group`, where no relation
+  or `let` of one has that name, has the columns of the body's input;
+- the order of the JOINs counts, in the body and in each relation behind it,
+  since a `right` or `full` join and an `inner join` change the columns
+  before them. In a JOIN and in a `where` before one, only the JOINs above it
+  count. A set operation pairs the columns of its sides by their place, so each
+  of them counts, in its order, as do the members of an enum;
+- a new statement that introduces one of these names, a new `right` or `full`
+  join, and a new column where the hover lists the columns count as changes
+  too;
+- a filter does not count (`where`, `having`, `qualify`, `order by`, `limit`,
+  `ensure` and the `on` of a JOIN), but for the `on` of an `inner join` that
+  compares the column, which is never None behind it, and for the hover at a
+  relation's own name, whose premises come from it. The statements are found by
+  their names, so an edit of another statement with such a name can take an
+  answer away;
+- of a [model](#models) the items count that the word's names lead to, each as it is written, and a new item
+  with such a name; the hover of a path rests on the keys of both relations too. The hover of a
+  measure is its first line alone, for a query computes it by all that it reads, and in a file or project with a model
+  no hover has a `reads:` line;
+- a definition in the same document leads to where that declaration stands now,
+  and there is none once an edit touched its beginning, up to its name, or gave
+  the declaration or a relation `let` around it another name, or put the word
+  and the place, which one of these held, in two;
+- a definition in another module leads to the line of the declaration as the
+  module reads now: its open document, else the file as the last analysis read
+  it. There is none if the line lies between the first and the last line of that
+  text that changed, or if the declaration or a relation `let` around it has
+  another name there.
+
+A document that reads a module with an error of its own has facts without the
+names from there. Such facts do not replace earlier ones that had them all.
+References, symbols, links and code actions read only a current snapshot.
+
 ## First facts
 
-The first definition-capable facts are only these exact resolution paths:
+Every name that the analysis resolves is one use: the word that writes it, with
+a hover and, where something in the sources introduced it, a definition. The
+analysis resolves it once, for the [column lineage](#column-lineage), which
+walks every clause of every relation; the uses are what that walk found, and no
+second lookup by name takes part. This holds in a single file and in a module
+of a project alike, for imported names across modules, and for the `let` and
+`def` bodies as the author wrote them.
 
-| Context | Use | Exact target |
-| --- | --- | --- |
-| Single file or schema-v2 project | the shape name in `create table sales: Sale` inside a `change` | the same file's unique validated shape declaration, only if the snapshot also retains that exact declaration and range. Hover `shape Sale` |
-| Single file | `FromClause.span` | `SemanticModel.from_resolutions[from_clause]`, then that authored declaration's span. A block-local relation and the internal source of a typed VALUES body have no hover or definition target. |
-| Single file | `TypeExpr.span` at occurrence 0 | `SemanticModel.type_resolutions[type_expr].definition`; a builtin or unresolved type has no target |
-| Single file | a JOIN relation's field read: the span of a `NameExpr` or `DottedNameExpr` at occurrence 0 | `SemanticModel.relation_joins[relation].field_reads[expression]`, which names the input and its field; when that input is a `SourceDef`, the `RowField.definition` of that field in `source_row_schemas`, the shape field's span; another input has no target. Hover `field NAME` |
-| Single file | a relationship call: the span of `CallExpr.callee` at occurrence 0 | the call's `RelationshipCallInfo.template.declaration` in `SemanticModel.relationship_calls`. Hover `relationship NAME` |
-| Single file | a field read outside a JOIN relation, a `let` use, a `def` call or parameter, a relationship parameter, or a relationship call's argument | no fact. The model keeps a field read outside a JOIN relation and a `let` use only by name or as types (`let_scopes`, `expression_value_types`), inlines `def` calls before analysis, and keeps a relationship template's parameters only as shapes. A relationship call's argument does name a retained input occurrence (`RelationshipCallInfo.arguments`), but this version does not project it |
-| Schema-v2 project | relation `FromClause.span` | the owning module environment's `find_from_clause`, then `target_symbol.target_occurrence`; for a relation let, that occurrence's authored `LetRelationDef`, hover `let NAME`; a table-function input or an Unnest let has no fact |
-| Schema-v2 project | `TypeExpr.span` | the owning module type environment's `find_type_expr`, then `direct_symbol.target_occurrence`; a builtin or missing direct symbol has no target |
-| Schema-v2 project | a name that a `let` value, `select` item or `where` of a relation without JOIN reads, at occurrence 0 | the module semantic facts' `ProjectModuleExpressionReferenceFact` whose status is `concrete` and whose bucket holds exactly one candidate: an input field, hover `field NAME`, whose target is its `field_def` when the relation's FROM resolves to a source and otherwise none; or a `let` binding, hover `let NAME`, whose target is that binding. A selected-output candidate or any other bucket has no fact |
-| Schema-v2 project | a read of a JOIN relation, a `group by`, `order by` or window read, a `def` call or parameter, a relationship call or parameter | no fact: the module semantic facts leave a JOIN relation's reads deferred, the projection reads no group, order, window or relationship-call fact, and `def` calls are inlined before analysis |
+| Name | Where it is a use | Hover | Definition |
+| --- | --- | --- | --- |
+| Column | each read in `let`, `select`, `where`, a JOIN condition, a relationship call, `group by`, `having`, a window, `qualify`, `order by`, a nested result, an `any`, `all` or `in` over a relation, an aggregate over one, and a `constraint` or `derive` body | `field NAME: TYPE`, with ` \| None` where the value can be missing there, as after a `left join`, and ` (nullability unknown)` where the check does not tell | the shape field, or the output of the table, query or relation `let` that is read. A column that a clause introduces, such as the element of an `unnest`, leads to that clause, and the built-in columns of a recursive walk to its `let` |
+| `self` | each read in an `ensure` | `self: TYPE` | the field or the `type` that the rule is written at |
+| Output | an alias, or the column that a `select` item names | `output NAME: TYPE`, or the hover of the column it names, and the [`reads:` line](#column-lineage) | the alias itself, or the column |
+| Value `let` | its name and each read | `let NAME: TYPE` | the `let` |
+| Relation | a source, table, query or relation `let` by its name, after `from`, `join`, `in` and in a set operation too | `source NAME`, `table NAME`, `query NAME` or `let NAME`, a line `NAME: TYPE` for each column, and at the relation's own name its [`premises:` line](#column-lineage) | its declaration |
+| Row name | a name for a relation's rows, of `let c = customers`, `for c in customers` or an `unnest`, and each read of it before a dot too; rows without a name of their own are read by the relation's | `row NAME of RELATION` and the columns, or `row NAME` for the rows of a list or a table function | the `let` or `for` that introduced the name |
+| Parameter | of a `def`, `constraint`, `derive`, `query` or relationship | `parameter NAME: TYPE`; a relationship's is `row NAME of shape SHAPE` with its columns | the parameter |
+| Function of the file | a `def`, `constraint` or `derive`, at its name and each call | its signature, `def NAME(PARAMETER: TYPE, ...) -> TYPE` | its declaration |
+| Window | a named window and each use of it | `window NAME` | its declaration |
+| Relationship | its name and each call | `relationship NAME(ROW: SHAPE, ...)` | its declaration |
+| Built-in function | each call: aggregates, window functions, special forms, conversions such as `Text(n)` and connectors such as `postgres.table` too | the signatures and the sentence of the [function table](../language.md#function-table) | none |
+| Type | a shape, type alias, enum or built-in type wherever a type stands | `shape NAME` with its fields, `type NAME = TYPE`, `enum NAME: MEMBER, ...` or `builtin NAME` | its declaration; none for a built-in type |
+| Enum member | its declaration, and `Status.paid` in a rule of a shape | `member NAME of enum ENUM` | the member in its enum |
+| Rule of a shape | the name of a `unique(...)`, `index(...)` or `check(...)` | `key NAME(FIELD, ...)`, `index NAME(FIELD, ...)` or `check NAME` | the rule |
+| Constant | its name and each read | `constant NAME: TYPE = VALUE` | its declaration |
+| Model | `model NAME:`, and the name in an import or export | [`model NAME: RELATION; keys ...`](#models) and a line for each member | its declaration |
+| Path, dimension and measure | the item of a model, and each read of it in a model or a query: every step before the last dot of `customer.nation.n_name`, and the path after the `in` of an `any(...)` | [`path NAME: ...`, `dimension NAME: TYPE = EXPRESSION`, `measure NAME: TYPE = EXPRESSION`](#models) | the item in its model |
+| Import and export | each imported or exported name and the name after `as`, in a project module | the hover of what it names | the declaration in its own module, through every re-export |
+| Check and change | the name of the block | `check NAME`, `change NAME` | the block |
+| Table and column of a `change` | each statement's table and its columns | `table NAME`, `column NAME: TYPE` as the statements before it leave them | the `create table`, `add column` or `rename column` of the block that introduced it, or the shape's field; none when the block does not create it |
+
+A word without such a meaning has no hover and no definition, but for the
+operators of [`Decimal` results](#digits-of-decimal-results): a keyword, a
+literal, a type's options such as `encoding = utf8`, an annotation such as
+`@pii`, and a name that the analysis did not resolve. A
+single file resolves no import (PIE-S2708 warns at each one), so an imported
+name has none there. A use whose declaration belongs to a module without facts
+has neither hover nor definition.
 
 The project target is valid only when its declaration occurrence belongs to a
 module with facts in the same selected-root analysis. A bare module path,
 name, import alias, re-export, field, let, parameter, or same-spelling
 declaration is never used to choose a replacement target.
 
-Hover may return a plain-text declaration kind and canonical type/display text
-only when the snapshot holds both a unique source range and that exact fact. It
-does not infer a type from a name or emit a partial approximation. Definition
-returns one standard `Location` only for a retained exact target; otherwise it
+A type in a hover is the one that the checker found for the value at that
+place, written as in a source, with an alias followed by its meaning:
+`Money (Decimal(15, 2))`. What the checker knows of None follows it, here, in
+a relation's columns and in the `detail` of a completion item alike: nothing
+where the value is never missing, ` | None` where it can be, and
+` (nullability unknown)` where the check does not tell, as for `matches(x, "a")`: the
+`nullability=unknown` of `explain`. Hover does not
+infer a type from a name or emit a partial approximation: a name whose type
+the snapshot does not hold shows its title alone. Definition returns one
+standard `Location`, the declaration's full span, or the word itself for a name
+that a clause introduces, only for a retained exact target; otherwise it
 returns `null`.
 
 Document symbols list retained named top-level declarations in authored source order.
@@ -135,6 +241,89 @@ These facts neither describe a live database nor authorize execution.
 A checked `check` block appears in the same order, in a single file and in a
 project module alike. Its symbol has kind 5, detail `check NAME` in
 hierarchical results and the full authored block range.
+
+### Models
+
+The hovers of a [model](../language.md#models-paths-and-measures) and its items show what
+[`pietto describe`](semantic-catalog-v1.md) lists, from the same analysis:
+
+| Name | Hover |
+| --- | --- |
+| Model | `model orders: source orders (models/sources.pietto); keys order_key(o_orderkey)`, then a line `NAME: ...` for each member, in the order of the model: `path to source customer`, `dimension TYPE` or `measure TYPE`. A single file names no module |
+| Path to one row | `path customer: source customer, at most one per orders row (customer_key(c_custkey)); optional, its fields may be None`: the key of the target that its condition fills |
+| Path to many rows | `path lines: source lineitem, many per orders row (no key of lineitem matched)`, and `; each lineitem row has at most one orders row (order_key(o_orderkey))` where the condition fills a key of the model's relation |
+| Dimension | `dimension order_month: Date = date_trunc("month", o_orderdate)`. Where a query reads it, its type is that at the place: `Date \| None` over a path |
+| Measure | `measure order_total: Decimal(34, 2) = sum(o_totalprice)`, with the same type wherever it is read |
+
+Where a query reads a measure, these lines follow, which say what the member
+[`measures`](project-cli-json-v2.md#measures) of the JSON of `emit-sql` says:
+
+- `counted once per lineitem row reached from orders through lines`: the relation whose rows the
+  aggregates of the measure count, and the input and path that lead there; one of several
+  relations names each;
+- `computed from ROWS, grouped by KEYS (STRATEGY, branch N)`: the rows of the query (`direct`), those that
+  reach the measure's relation (`grain`), or those of the relation in each group by a key (`distinct_keys`);
+  `computed from several branches` where the measure takes values of several;
+- `not additive: grouped by l_shipmode, one orders row can fall in several groups` where the groups do not add up to
+  the whole, `one orders or lineitem row` for a measure over both, which is also so of the keys that `rollup`, `cube` or
+  `grouping sets` leaves out of a total; else `additive` for a measure that is one `sum` or `count` in a query with `group by`;
+- `total over all rows that where keeps`, or `total over the rows with the group's KEYS`, where the measure stands in a
+  [total](../language.md#totals-and-shares), whose keys and branches the lines above name. A measure that takes a total itself has
+  these lines for its value in the group and again for that of the total.
+
+While a model of the project has an error, the check gives no facts of any model: a model and a path in the other
+modules then show their names alone, a dimension and a measure `member NAME of model MODEL: TYPE`, and completion offers
+the members that the last good analysis knew.
+
+## Column lineage
+
+The analysis that produces the diagnostics also builds the
+[column lineage](lineage-v1.md) of each table and query of the modules that
+keep their facts, from the scripts as the author wrote them, and the snapshot
+keeps from it four detached facts.
+
+**Hover.** The hover of an output's name ends
+with the line `reads: FIELD, ...`, the source fields of the output's `values`
+in their order, each once, `SOURCE.FIELD` or, for a source of another module,
+`module/SOURCE.FIELD`, as the lineage's text form writes a leaf. An output
+whose values reach no source field, and one of a VALUES
+body, a set operation or a relation `let`, has no line. A read whose origin
+lineage cannot name ([`unknown`](lineage-v1.md#reads)) adds nothing to it.
+
+The hover of a table's or query's own name, in its declaration, ends with the line
+`premises: RULE (PROOF, ...); ...`, the relation's
+[premises](lineage-v1.md#premises) as the text form of `explain --lineage`
+writes them. A relation without a premise has no such
+line, and none has one while the project has an error that ends its check
+before the proofs.
+
+**References.** `textDocument/references` answers with `Location[]` for the
+source fields that the innermost place at the position names: a field of a
+shape names it in every source of that shape, of whatever module, and an
+authored read of a source's field names that one field. Another position, an
+alias or a `let` name among them, names none and has `[]`. The result holds
+each place of the same snapshot where a value or a row role of a table or
+query reaches one of the fields: the `location` of the readers that
+`explain --lineage --uses SOURCE.FIELD` lists, each once, in one order: the
+modules in the order `pietto check --project` selects them, each in source
+order. A reader is thus the place in the table's or query's own text, also
+when the path to the field goes through an upstream relation, and a read
+inside a `let` is listed at each read of the `let`. With
+`context.includeDeclaration` the shape fields that declare the fields come
+first in their module. `context.includeDeclaration` must be a Boolean;
+otherwise the request gets JSON-RPC `-32602`.
+
+**Limits.** A module without facts has no lineage, and neither has a table or
+query of another module that reads one of its; every other one keeps its own.
+An error that the check finds inside a `check` block takes only the facts of its
+own module: the tables and queries that import from it keep their lineage. The
+name of an output without an alias is a use of what it reads, though, so where that
+stands in such a module, its hover is missing and the `reads:` line with it, while
+an alias keeps both. A module with a syntax error, in a `check` block or elsewhere,
+takes those tables and queries with it. The reads of a `check` block are no readers,
+here as in `--uses`.
+A module that the snapshot holds but that has no URI of its own (the rule for
+returned locations above) lists nothing.
 
 ## Workspace symbols and document links
 
@@ -218,20 +407,25 @@ leave. If an open, change or close of its URI arrives first, the request is
 stale and has no result. No response order is promised: a request on another
 document can be answered before an earlier one that still waits. `shutdown`
 stops pending analysis, so it answers each waiting request with no result
-(`[]` for document symbols, document links and workspace symbols) before its
-own response; `$/cancelRequest` adds no behavior.
+(`[]` for references, document symbols, document links and workspace symbols)
+before its own response; `$/cancelRequest` adds no behavior.
 
-Hover and definition return `null`, and document symbols and document links
-return `[]`, for a missing snapshot, a stale request, a refused document, an
-omitted partial-project module, a module with an error of its own, a module of
+Hover and definition return `null`, and references, document symbols and
+document links return `[]`, for a missing snapshot, a stale request, a refused
+document, an omitted partial-project module, a module with an error of its own, a module of
 a legacy-flat root, or a URI that receives a root, URI or selected-name alias
 conflict diagnostic. A use whose
 type is unknown, or whose target belongs to a module without facts, has
 neither hover nor definition. An unsupported or ambiguous position has no
-hover or definition result. A builtin can have a known hover type but has no
+hover or definition result. Hover and definition then read the
+[last facts](#last-facts-of-an-open-document) of an open document, but for a
+stale request, a refused document and a URI with such a conflict. A builtin can have a known hover type but has no
 authored definition target; that does not suppress the document's other
-symbols. These paths do not publish an editor-only diagnostic, reread the
-document, or change diagnostics. Malformed request parameters return JSON-RPC
+symbols. A code action request waits as a fact request does and returns `[]`
+in each of these cases, but for the [number fixes](#number-fixes) of a document
+whose facts are missing for its errors, and wherever neither they nor [contract
+help](#contract-help) have anything to offer. These paths do not publish an editor-only diagnostic, reread
+the document, or change diagnostics. Malformed request parameters return JSON-RPC
 `-32602` at once, rather than masquerading as an unknown symbol. A string URI
 that maps to no filesystem path, such as a `file:` URI that does not parse, is
 not malformed: it names a standalone document, so a request on it is answered
@@ -280,29 +474,81 @@ on-type formatting are not provided.
 ## Completion
 
 ED.03 replaces D75.09's "no completion" with completion from a static
-vocabulary, and ED.09 adds the identifiers of the open buffer. The server
+vocabulary, ED.09 adds the identifiers of the open buffer, and after `0.2.8`
+the names that the place can read come first. The server
 answers `textDocument/completion` as soon as it reads the request. It never
-holds the request for an analysis and reads no snapshot, disk file, project
-root, configuration or other document. Its one input besides the vocabulary
-is the server's current text of the request's URI, when that URI is open and
-its text is not refused; it finds that text's identifiers with one
-regular-expression scan and the request's position with one line-break scan,
+holds the request for an analysis and reads no disk file, project
+root, configuration or other document. Its inputs besides the vocabulary
+are the server's current text of the request's URI, when that URI is open and
+its text is not refused, and the
+[last facts](#last-facts-of-an-open-document) of that document. It
 runs no generated lexer, and parses and analyses nothing. The result is one
-`CompletionItem[]`, which LSP reads as a complete list, and the position
-changes it only by the word being typed (below). Each item has only a `label`
-and a `kind`, in this order:
+`CompletionItem[]`, which LSP reads as a complete list. Each item has a
+`label` and a `kind`, in this order:
 
-1. the keywords that accepted source writes, with kind `14` (Keyword);
+0. [the names that the place can read](#names-of-the-place), with a `detail`
+   and a `sortText`;
+1. the keywords that accepted source writes, `model` among them, with kind `14` (Keyword);
 2. the builtin types of the core catalog, with kind `7` (Class);
 3. its scalar functions, with kind `3` (Function);
-4. its aggregates, with kind `3` (Function);
-5. the identifiers of the open buffer that are not a label of groups 1–4,
+4. its aggregates and `total`, the function of measures, with kind `3` (Function);
+5. the identifiers of the open buffer that are not a label of groups 0–4,
    with kind `1` (Text).
+
+### Names of the place
+
+The server reads the open buffer as words and indentation, so the statement
+that is being typed need not parse and a misspelled word hides nothing: a
+relation that nobody knows after `from` or `join` counts as the one that stood
+at that place of the body in the last facts' text. It
+finds the declaration and the body that hold the position, the relations that
+the body reads (`from`, each `join`, a `capture`), its `let` names, and the
+rows that the statement names with `for NAME in`, of which one of `group` has
+the columns of the body's input, unless a relation or a `let` that gives a
+relation a name is named `group`. Such a `let` stands for that relation; a
+shape, or a `let` of a value, with the name of a relation hides none. What a
+relation, an imported name or a parameter is, its columns and their types come
+from the last facts. A document that never checked has none, and gets groups 1–5, or
+group 5 alone after a dot.
+
+| Position | Offered |
+| --- | --- |
+| in a body | the columns of its inputs, kind `5` (Field), `detail` the type: after a `left`, `right` or `full` join with `None`. A name that two inputs have is offered as `ROW.NAME`. Then the [members](#members-of-models) of their models, the names of the rows, the `let` names with their types, the parameters, the relation `let`s, and the relations, functions, relationships and constants of the module, its imports included |
+| in the `having`, `qualify`, `order by` or `ensure` of a body | before these the outputs of its `select`, kind `5`, as the buffer writes them, each with the type that the last facts hold for the relation's column of that name; a check block has none. A set operation and `values` have the columns of the relation |
+| after `from`, `join`, `in`, `scalar`, `collect` or `exists` in a body, and in a `union`, `intersect` or `except` line | only the relations, each with its `detail`, but for the one that is being written; after `for NAME in` before them the paths of the models of the inputs |
+| after `ROW.`, `ROW.PATH.` or `PATH.` | the columns of that input, or of the relation that the paths lead to, and its [members](#members-of-models), without groups 1–5; after `for NAME in ROW.` its paths alone. Nothing after a name that is neither, after a column and after a number. In a `shape`, after an enum its members; after a connector such as `postgres.` its functions |
+| after `from "module" import` | what the module exports, `query orders`; after the kind, `import query`, the names alone. Nothing else, without groups 1–5 |
+| in a `shape` | its fields |
+| in a `model` | the columns and members of its relation, the relation as a row, and the names of the module; after the `on` of a path the columns of the relation and of the path's target alone |
+| at the top level | the names of the module |
+| in a comment or a string | nothing, without groups 1–5 |
+
+Kinds are `5` for a column, `6` (Variable) for a row, `let` or parameter, `22`
+(Struct) for a relation, `7` for a type or shape, `13` (Enum) and `20`
+(EnumMember), `21` (Constant), and `3` for a function or relationship. The
+`sortText` is the label after a `0`, which puts these names before the others
+in a client that sorts. `completionProvider` names one trigger character, the
+dot. Labels are the names alone: the client inserts the label.
+
+### Members of models
+
+The members of the model that the module declares or imports for a relation are offered with the relation's columns:
+a path with kind `6` and `detail` `path to source customer`, a dimension and a measure with kind `5` and `dimension Date`
+or `measure Decimal(34, 2)`. Over a path or an outer join a dimension has ` \| None`, and a measure keeps its type. A
+measure is offered in `select`, in `having` and in a model, for no other clause reads one, and not in the argument of an
+aggregate. No member is offered in the `on` of a JOIN or for the rows of an `any(...)`, which have fields alone; a row of
+`group` has the paths and dimensions. `max(a, b)` and `min(a, b)` of two values are no aggregates. Behind a path to many
+rows the fields and dimensions are offered in the argument of an aggregate of a query, and outside `where` in a query with
+`group by`, whose keys they can be; elsewhere, and in a model, its measures and paths alone. A bare member whose name is that of
+an input, of a `let`, of a parameter, of the row of a generator, of a column or of a member of another input is offered as
+`ROW.NAME`. A path leads to the relation, and to the members, that the module of its model sees.
+
+### Vocabulary and words of the buffer
 
 Groups 1–4 are the same for every URI for the whole session. Each group is in
 code-point order. The keywords are the words of the
 generated lexer's literal names, with `True` and `False`, whose lexer rules
-each have two spellings and so no literal name. Left out are the words that
+each have two spellings and so no literal name, and `model`, which the parser alone reads as a keyword. Left out are the words that
 no accepted source writes as a keyword, which `pietto check` refuses there
 (PIE-P1000): `satisfying`, `semi`, `anti`, `cast`, `null`, `nullable`,
 `endpoint` and `via`. The words of the retired header lines are names, so
@@ -324,7 +570,7 @@ parameters, relation and imported names, connector names such as `postgres`,
 and names that resolve to nothing; nothing tells them apart and none is
 checked. A word that the lexer reads as a keyword is no identifier even where
 source writes it as a name, such as a field named `order`. A word that is
-already a label of groups 1–4, such as `Int` or `count`, is not repeated.
+already a label of groups 0–4, such as `Int` or `count`, is not repeated.
 Group 5 also leaves out the spelling of the identifier that contains the
 request's position or ends at it: the word being typed, which VS Code's
 word-based suggestions leave out too. The position counts UTF-16 units on the
@@ -335,29 +581,223 @@ change ([LSP diagnostics v1](lsp-diagnostics-v1.md)), gets groups 1–4 only.
 
 Groups 1–4 offer no window function, no function of the PostgreSQL extension
 catalogs, which are not callable (D76.11; a call is PIE-S2103), and no
-connector such as `postgres.table`; such a word appears only as an identifier
-that the buffer writes. There are no trigger characters, no
+connector such as `postgres.table` but after its dot. There is no
 `completionItem/resolve`, no use of the request's `context`, and no
-`textEdit`, `insertText`, snippet, `detail`, `documentation`, `sortText` or
-`filterText`: the client inserts the label and filters and sorts by it. Kinds
-`1`, `3`, `7` and `14` belong to the first protocol version, so a client needs
-no `completionItemKind` value set for them. A request whose `textDocument.uri`
+`textEdit`, `insertText`, snippet, `documentation` or
+`filterText`: the client inserts the label and filters by it. A request whose `textDocument.uri`
 is not a string, or whose `position` is not two non-negative integers, returns
 JSON-RPC `-32602`. Any other request gets the list, also on a URI that maps to
 no path, and at a position past the end of its document.
 
 Groups 1–4 change only with the grammar's keywords and the core catalog,
-which ED.03 does not change; group 5 changes with the buffer. Context-aware
-completion and signature help are not provided; they wait for an
-ARCHITECTURE_DECISION after the M1 latency budget.
+which ED.03 does not change; group 5 changes with the buffer, and group 0 with
+the buffer and the last facts. Signature help and rename are not provided.
+
+## Digits of `Decimal` results
+
+In the body of a table or query, two hovers end with how the checker holds a
+`Decimal` result: that of a built-in function's call that gives a `Decimal`, after
+the function's sentence, and that of a `+`, `-`, `*`, `/` or `%` with a `Decimal`
+result, which is a hover of its own and has no definition:
+
+```text
+avg(x: Int | Float) -> Float | None
+avg(x: Decimal) -> Decimal | None
+The mean of the values of x that are not None.
+here: Decimal(22, 12) | None
+rounded here, half away from zero
+```
+
+| Line | Where |
+| --- | --- |
+| `here: TYPE`, `operator /: TYPE` | the type of [Decimal results](../language.md#decimal-results), followed by what the check knows of None, as in every hover |
+| `checked: a value that needs more than 38 digits is an error` | the exact digits can pass the type's, so the statement tests the value |
+| `rounded here, MODE` | a quotient, an average and a `round` that can drop a decimal place, with the [mode](../language.md#rounding-modes) in words, such as `half away from zero` |
+| ``here: the exact value, which the `round` around it rounds once`` | a quotient or an average, and each step on it, that [one `round`](../language.md#one-rounding) takes; in place of the lines above |
+| ``rounded by each target in its own way; declare `Decimal(p, s)` to get one answer`` | a quotient or an average of a [bare `Decimal`](../language.md#bare-decimal-division) in a single file (PIE-S2114) |
+
+They are what the check that made the snapshot found. A field of a project that is only
+`Decimal` takes its digits from the contract, with the SQL, so there the type of an
+operation on it is `Decimal`, without digits and without the `checked` line, and one
+that rounds nothing has none of these lines. A `def` body has none of them either, since
+its parameters take the digits of each call's arguments. An answer from the [last
+facts](#last-facts-of-an-open-document) of a document has none of these lines, since the
+values that a call is given can have changed, and an operator has no such answer.
+
+## Number fixes
+
+`textDocument/codeAction` answers first with the repairs of the diagnostics that
+the range touches: one `CodeAction` of kind `quickfix` for each, whose title
+starts with `Write` or `Declare`, whose `diagnostics` holds the diagnostic as it was published
+and whose edit, a `WorkspaceEdit` with `changes`, replaces one text of the same
+document. The [editor page](../editor-lsp.md#quick-fixes) lists them. The repair of an
+aggregate that reads a row more than once has a title that starts with `To read` or `To count`,
+and its edit can hold several texts of the document that do not overlap. Where exactly one measure of a model has
+the refused aggregate, the repair `Read orders.order_total` writes it in the aggregate's place. The
+repair comes from the check with its diagnostic, so it is there for a document
+with errors, which has no facts, and the edit is for the version that the
+diagnostic was published for. A repair of a text of several lines is not offered, nor
+one at a place whose text, but for spaces and parentheses, is not what the title names.
+A division of a chain, such as `qty / id / 2`, is one diagnostic with the repairs of each
+of its divisions.
+A client without `codeActionLiteralSupport`, or whose `context.only` leaves out
+`quickfix`, gets none, as for contract help.
+
+## Contract help
+
+A project that names an [emission
+contract](../project-package.md#emission-contract-values) and a [catalog
+snapshot](contract-snapshot-v1.md#the-snapshot) for a database family, in the
+[`[contract.FAMILY]` table](pietto-config-v1.md#contract-table) of its
+`pietto.toml`, gets help with the contract at each `source` whose connector
+belongs to that family. Only documents of a schema 2 project or a schema 4
+package root have it, a dependency's module included. The server connects to
+no database and writes no file. It reads `pietto.toml`, the snapshot and, for
+a code action, the contract and the project when the request is answered.
+Each file is opened through the pinned project root, never through a symbolic
+link, and an unsaved buffer stands in for a module's file as it does in the
+analysis, and for the contract's file. A file that `[contract.FAMILY]` names is
+no Pietto source: an open document of it is not checked and gets no
+diagnostics, unless its name ends with `.pietto`. The same holds for a file of
+another directory whose events the client sends because it matches a pattern
+that the server registered, as below.
+
+**Hover.** A hover of a source's name, in its declaration or where a relation
+reads it, such as `from orders`, adds to the source's columns what the
+snapshot holds for the relation that the connector names: a line with the
+relation's kind and name and the snapshot's file, a line for each column with
+its database type and `not null` or `nullable`, and a line for each key. A key
+that proves nothing, such as a unique index with a `WHERE` clause, says why:
+
+```text
+source users
+  id: Int
+  name: Text | None
+table public.users in snapshots/postgres.json
+  id: bigint, not null
+  name: text, nullable
+  primary key (id)
+```
+
+A source that has no relation in the snapshot, or whose name two relations
+have, keeps the hover it has without the snapshot, as it does when the snapshot
+does not read.
+
+**Code action.** `textDocument/codeAction` on a range that touches exactly one
+`source` declaration answers, after any [number fix](#number-fixes), with at most
+one `CodeAction` of kind `quickfix`:
+
+| Title | Offered when |
+| --- | --- |
+| `Draft the contract entry from FILE` | the contract has no entry for the source, its open document is empty, or the contract file does not exist yet |
+| `Update the contract entry` | the entry exists and drafting it again changes what `pietto contract check` finds for the source, or the entry does not read, as after a change of the shape |
+
+The entry is the one that [`pietto contract
+draft`](contract-snapshot-v1.md#draft) writes for this source, with
+`--replace` for an update, and every other entry stays as it is. The server
+reads the drafted contract and runs [`pietto contract
+check`](contract-snapshot-v1.md#check) on it before it offers the edit. An
+entry that does not read is never offered. When the check still has
+findings for the source, the title names them, as in `Draft the contract entry
+from snapshots/postgres.json; contract check then finds
+source_null_unproven`: the shape and the database disagree, which no draft can
+settle. An entry changed by hand settles one of them, `contract_field_missing`
+of a field that no column of the table is named after, when it gives the field
+another column.
+
+The contract as a whole can still not read, because of the entries of other
+sources that do not read: a changed shape that several sources have, or a
+source that was removed or renamed. The title then names at most ten of them,
+as in `Update the contract entry; the contract does not read until these
+entries are repaired too: orders_archive`. An update at each such source
+repairs its entry, unless it would undo a choice made by hand, as below: there
+is no action then, and `pietto contract draft` drafts the entries again, with a
+`--replace NAME` for each source whose entry does not read. The entry of a
+source that is gone has no update and must be deleted by hand.
+
+An update writes the whole entry again. The
+[column of each field](contract-snapshot-v1.md#the-column-of-a-field) stays, but
+for one that the table of a changed connector does not have. A
+narrower range or an extra premise that someone put in the old entry is not
+kept, so read the edit before you accept it. The draft command lists each promise it makes, such as a text
+column's longest value, in the `review` list of its
+[document](contract-snapshot-v1.md#draft); the action does not show that list.
+
+The action's `edit` replaces the whole contract, as `changes`: the open
+document's text where the client sent it, else the file's. A contract
+file that does not exist yet is created by `documentChanges`, a `create`
+operation and then the text.
+
+Editors apply the edit to an open document and leave it unsaved, and a client
+of this server sends the events of `*.pietto` documents alone. If the client
+declares `textDocument.synchronization.dynamicRegistration`, the server
+therefore sends one `client/registerCapability` request before it answers the
+first `textDocument/codeAction` that asks for quick fixes, with
+`textDocument/didOpen`, `textDocument/didChange` (`syncKind` 1) and
+`textDocument/didClose` for the contract files that the `[contract.FAMILY]`
+tables of the roots name. The pattern of each is `**/` and the file's path in
+its project root, with a glob character in brackets. It names no root, because
+a client that maps paths between its own system and the server's, as the VS Code
+extension does for `wsl.exe`, maps the URIs that it sends and no pattern. Of
+the documents that match, only the contract itself is ever edited.
+
+A client can send `didOpen` of a document that is open already after its
+response. So the server then sends a second `client/registerCapability` request,
+whose `registrations` is empty, and code actions wait for the response to that
+one. A file that `pietto.toml` names later is registered in the same way at the
+next request, and a project without such a file causes no registration. With a
+client that declares no dynamic registration, answers the first request with an
+error, or does not send the contract by itself, the server sees only the saved
+file: save the contract before the next quick fix.
+
+There is no action:
+
+- when the snapshot does not read, which `pietto contract check` explains, does
+  not name exactly one readable relation for the source, or belongs to another
+  family;
+- when a PostgreSQL or MySQL connector still names the old entry's table
+  and the snapshot has only [other matches](contract-snapshot-v1.md#draft)
+  for that connector;
+- when the contract does not read for another reason than its entries: it is no
+  JSON, its `format`, `target` or `environment` is not valid, or it is above
+  the 1 MiB limit, which the drafted contract must keep too;
+- when the contract is open under two URIs, or had a change refused or
+  unpaired UTF-16 surrogates in its text;
+- when the contract file is empty and the client did not send an open document
+  of it: the first quick fix creates an empty file and leaves its text unsaved;
+- when the update would drop a field that the entry describes and the shape
+  still has, as one whose column the relation no longer has or for which the
+  contract names two columns, would give it another column of the same relation,
+  as where the entry gives one column to two fields, or, on PostgreSQL
+  and MySQL, would change a relation that the entry names and the snapshot still
+  has. The editor also protects a field's column when the entry lacks
+  the relation, its name or its namespace, or the target cannot use the
+  name or namespace. Such a choice was made by hand,
+  and an entry whose connector changed later looks the same. On DuckDB and SQLite
+  the connector's string is the relation, so an entry of another one is
+  updated. An entry that does not read is also updated when that drops a field
+  whose column has the field's name, since it blocks the whole contract; the
+  title then names `contract_field_missing`;
+- when the project has an error, so that `pietto check --project` fails;
+- for a range that touches no `source`, or two of them.
+
+A client gets actions only if it declares
+`textDocument.codeAction.codeActionLiteralSupport`, and the creating edit only
+if its `workspace.workspaceEdit` declares `documentChanges` and the `create`
+resource operation. A `context.only` that does not include `quickfix` gets
+`[]`; the rest of `context`, `diagnostics` included, is ignored. There is no
+`codeAction/resolve`, no command and no `workspace/applyEdit` request: the
+client applies the edit. A `textDocument.uri` that is not a string, or a
+`range` that is not two positions, returns JSON-RPC `-32602`.
 
 ## Capability and client boundary
 
 `initialize` advertises
-`hoverProvider`, `definitionProvider`, `documentSymbolProvider`,
-`documentFormattingProvider`, `workspaceSymbolProvider` (`true`),
-`documentLinkProvider` (`{"resolveProvider": false}`) and an empty
-`completionProvider` alongside
+`hoverProvider`, `definitionProvider`, `referencesProvider`,
+`documentSymbolProvider`, `documentFormattingProvider`, `workspaceSymbolProvider` and
+`codeActionProvider` (`true`),
+`documentLinkProvider` (`{"resolveProvider": false}`) and
+`completionProvider` (`{"triggerCharacters": ["."]}`) alongside
 the existing diagnostic capabilities. The existing VS Code LSP client can
 consume these standard capabilities; it needs no private-core import, custom
 transport, or editor-facts artifact.
@@ -371,10 +811,10 @@ array formats. Definition uses `Location`, so no location-link capability is
 required. Workspace symbols are always `SymbolInformation[]` with a full
 `Location`, so no `workspace.symbol.resolveSupport` is required.
 
-No context-aware completion, signature help, completion resolve, references,
-code action, range or on-type formatting, symbol or link resolve, model view,
-capability matrix, SQL preview change, execution, or workspace mutation is
-included.
+No signature help, rename, completion resolve,
+range or on-type formatting, symbol, link or code action resolve, model view,
+capability matrix, SQL preview change, execution, or workspace mutation by the
+server is included.
 
 ## Performance and verification
 
@@ -384,7 +824,9 @@ during the existing parse of the selected text, including any valid overlay.
 Only the final pass can retain them. A retry discards the preceding pass's
 facts and no additional parse or file read is needed. The projection is
 bounded by the checked modules' declaration, exact-resolution
-and import statement occurrences. Each fact request performs only current-epoch
+and import statement occurrences and by the size of their column lineage,
+which is built once per analysis from the scripts that the analysis parsed. A
+references request passes once over the snapshot's modules. Each fact request performs only current-epoch
 lookups, and a workspace symbol request one pass over the current snapshots:
 zero parse, semantic-analysis, project-check, or IR calls. That pass looks up
 each module's URI and owner among the open documents and the roots and matches
@@ -393,11 +835,17 @@ O(modules × (open documents + roots) + declarations); a document link request
 makes the same lookup for each of its links. Formatting makes one
 `format_source` call on its buffer and no other. Completion builds groups
 1–4 once per process, from the lexer's literal names and the core catalog. A
-request copies them, scans the request's open buffer once for its identifiers
-and once for line breaks to place the position, then sorts the buffer's
-distinct identifiers: zero generated-lexer, parse, semantic-analysis,
-project-check, or IR calls, in time linear in the vocabulary and the buffer's
-length plus that sort. There is no persistent cache.
+request copies them, scans the request's open buffer for its words and lines
+and for the position, then sorts the buffer's
+distinct identifiers and adds the names that the last facts hold for the place:
+zero generated-lexer, parse, semantic-analysis,
+project-check, or IR calls, in time linear in the vocabulary, the buffer's
+length and those names plus that sort. The last facts of an open document
+share their values with the snapshot that made them, and each edit compares the
+document's old and new text once to know which words it kept. [Contract help](#contract-help) keeps nothing between
+requests: a hover of a source reads `pietto.toml` and the snapshot, which has
+at most 16 MiB, and a code action also reads the contract and checks the
+project once. There is no persistent cache.
 
 The server runs one analysis at a time, and always the first pending one in a
 fixed order: every root, in `projectRoots` order, before any document checked

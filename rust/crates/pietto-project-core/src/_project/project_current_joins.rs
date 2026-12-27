@@ -26,7 +26,8 @@ use pietto_ast::ast_nodes::{Ast, AuthoredJoinKind};
 
 use crate::_project::model::ProjectRowFieldNullability;
 use crate::_project::project_current_join_inputs::{
-    ProjectCurrentJoinInputScope, ProjectCurrentSourceField, require_current_input_properties,
+    ProjectCurrentInputAuthority::ProjectEffectiveJoinInputAuthority, ProjectCurrentJoinInputScope,
+    ProjectCurrentSourceField, require_current_input_properties,
 };
 use crate::_project::project_grain::{
     ProjectCompositeGrainOriginAuthority, ProjectGrainBasisState, ProjectGrainFactorIdentity,
@@ -40,7 +41,7 @@ use crate::_project::project_ir::{
 use crate::_project::project_ir_construction::ProjectIRAllocationState;
 use crate::_project::project_ir_joins::{
     _all_non_null, _classes_for_output, _grain, _image_fd, _image_key, _introduction_use,
-    _is_join_factor, _ordered_classes, _universe_positions, JoinNodeRef, JoinUseRef,
+    _is_join_factor, _universe_positions, JoinNodeRef, JoinUseRef,
     ProjectIRJoinUnavailableProperty,
 };
 use crate::_project::project_ir_properties::{
@@ -48,10 +49,11 @@ use crate::_project::project_ir_properties::{
     ProjectIRProvidedNullExtension, ProjectIRProvidedPropertySlot,
 };
 use crate::_project::project_ir_relational_properties::{
-    _compile_output_fd_index, _field_occurrences, _frontier, _key_fds, JOIN_ALTERNATIVE_PAIRS,
-    OutputDependencies, ProjectIROutputCandidateKey, ProjectIROutputRelationalProperties,
-    ProjectIROutputValueClass, ProjectIROutputValueFD, ProjectIRProvidedIntrinsicGrain,
-    ProjectIRRelationalRowOutput, ProjectIRSupport, ProjectOutputFDs,
+    _add_key_facts, _compile_output_fd_index, _field_occurrences, _frontier, _image_fds, _key_fds,
+    Images, JOIN_ALTERNATIVE_PAIRS, JOIN_KEY_PAIRS, OutputDependencies,
+    ProjectIROutputCandidateKey, ProjectIROutputRelationalProperties, ProjectIROutputValueClass,
+    ProjectIROutputValueFD, ProjectIRProvidedIntrinsicGrain, ProjectIRRelationalRowOutput,
+    ProjectIRSupport, ProjectOutputFDs,
 };
 use crate::_project::project_join_conditions::{
     ProjectJoinCondition, ProjectJoinConditionSet, resolved_matching_keys,
@@ -59,9 +61,11 @@ use crate::_project::project_join_conditions::{
 use crate::_project::project_relationship_uses::{
     ProjectNonConcreteJoinUse, ProjectRelationBindingOccurrence, ProjectRelationJoinUseLedger,
 };
+use crate::_project::project_reliances::least;
 use crate::_project::project_row_keys::ProjectRowUniquenessStrength;
 use crate::moved::_project::project_query_block_ir::CompiledIRReference;
 use crate::py::{ProjectIRProvidedNullExtensionOrProjectIRJoinUnavailableProperty, Witness};
+use pietto_semantic::semantic::premises::Relied;
 
 type ValueClass = Arc<ProjectIROutputValueClass>;
 type Properties = Arc<ProjectIROutputRelationalProperties>;
@@ -87,6 +91,33 @@ fn same_inputs(a: &[ProjectCurrentFieldInput], b: &[ProjectCurrentFieldInput]) -
 
 fn ptr_id<T>(value: &Arc<T>) -> usize {
     Arc::as_ptr(value) as *const () as usize
+}
+
+// The ledger and producer retain source order. Positions locate candidates.
+// Membership still requires both the exact binding and the exact source field.
+fn left_origin_id(
+    earlier: &[Arc<ProjectRelationBindingOccurrence>],
+    scope: Option<&ProjectCurrentJoinInputScope>,
+    binding: &Arc<ProjectRelationBindingOccurrence>,
+    original: &ProjectCurrentSourceField,
+) -> Option<usize> {
+    let position = usize::try_from(binding.identity.binding_position).ok()?;
+    if !Arc::ptr_eq(earlier.get(position)?, binding) {
+        return None;
+    }
+    let field = usize::try_from(original.field_position()).ok()?;
+    let Some(scope) = scope else {
+        return binding.output.as_ref()?.fields.get(field).map(ptr_id);
+    };
+    let input = scope.bindings.get(position)?;
+    if !Arc::ptr_eq(&input.binding, binding) {
+        return None;
+    }
+    let ProjectEffectiveJoinInputAuthority(authority) = input.authority.as_ref()?;
+    authority
+        .fields
+        .get(field)
+        .map(ProjectCurrentSourceField::id)
 }
 
 /// py: `_project/project_current_joins.py:81`
@@ -324,6 +355,7 @@ impl ProjectCurrentBinaryJoin {
             panic!("ValueError: Current JOIN requires exact pre-match input membership.");
         }
         let environment = &condition.environment;
+        let earlier = &environment.bindings[..environment.bindings.len().saturating_sub(1)];
         for ((binding, original), current) in left_fields.iter().zip(&left_input.fields) {
             let Some(binding) = binding else {
                 let ProjectCurrentSourceField::ProjectIROutputFieldOccurrence(original) = original
@@ -354,29 +386,8 @@ impl ProjectCurrentBinaryJoin {
                 }
                 continue;
             };
-            let originals: Vec<ProjectCurrentSourceField> = match &input_scope {
-                None => binding
-                    .output
-                    .as_ref()
-                    .map(|output| {
-                        output
-                            .fields
-                            .iter()
-                            .cloned()
-                            .map(ProjectCurrentSourceField::ProjectIROutputFieldOccurrence)
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-                Some(scope) => scope
-                    .bindings
-                    .iter()
-                    .filter(|item| Arc::ptr_eq(&item.binding, binding))
-                    .flat_map(|item| item.fields())
-                    .collect(),
-            };
-            let earlier = &environment.bindings[..environment.bindings.len().saturating_sub(1)];
-            if !earlier.iter().any(|item| Arc::ptr_eq(item, binding))
-                || !originals.iter().any(|item| item == original)
+            if left_origin_id(earlier, input_scope.as_deref(), binding, original)
+                != Some(original.id())
                 || !Arc::ptr_eq(&current.evidence, &original.evidence())
             {
                 panic!("ValueError: Current JOIN left field lost exact binding/input authority.");
@@ -600,10 +611,19 @@ pub fn resolved_join_field_nullability(
 /// Each left row has at most one RHS match: a key of the JOIN's target is
 /// matched by its `on`.
 pub fn current_forward_at_most_one(condition: &Arc<ProjectJoinCondition>) -> bool {
-    condition
-        .key_matches
-        .iter()
-        .any(|proof| Arc::ptr_eq(&proof.binding, &condition.r#use.target_binding))
+    _matched_key(condition, &condition.r#use.target_binding).is_some()
+}
+
+/// The declared keys behind a key of `binding` that `condition` matches, where it matches one.
+pub(crate) fn _matched_key(
+    condition: &ProjectJoinCondition,
+    binding: &Arc<ProjectRelationBindingOccurrence>,
+) -> Option<Relied> {
+    let keys: Vec<_> = (condition.key_matches.iter())
+        .filter(|proof| Arc::ptr_eq(&proof.binding, binding))
+        .map(|proof| proof.key.clone())
+        .collect();
+    least(&keys)
 }
 
 /// py: `_project/project_current_joins.py:444`
@@ -671,9 +691,10 @@ pub fn _properties(join: &Arc<ProjectCurrentBinaryJoin>) -> Properties {
     let (left, right) = (&join.left_input, &join.right_input);
     let kind = join.kind;
     let target = &join.condition.r#use.target_binding;
-    let forward_at_most_one = current_forward_at_most_one(&join.condition)
-        || right.grain.state == ProjectGrainBasisState::Global;
-    let mut reverse_at_most_one = left.grain.state == ProjectGrainBasisState::Global;
+    let global = |side: &Properties| {
+        (side.grain.state == ProjectGrainBasisState::Global).then(Relied::default)
+    };
+    let forward_at_most_one = global(right).or_else(|| _matched_key(&join.condition, target));
     // Bound the accumulated left row, not one named input inside that row.
     let mut matched_left_positions: HashSet<i64> = HashSet::new();
     for equality in &join.condition.mandatory_equalities {
@@ -696,24 +717,23 @@ pub fn _properties(join: &Arc<ProjectCurrentBinaryJoin>) -> Properties {
         }
     }
     let matched_left_classes = _classes_at(&left.value_classes, &matched_left_positions);
-    reverse_at_most_one |= !resolved_matching_keys(&left.keys, &matched_left_classes).is_empty();
+    let reverse_at_most_one =
+        global(left).or_else(|| least(&resolved_matching_keys(&left.keys, &matched_left_classes)));
     let mut local_reverse_sources = Vec::new();
-    if !reverse_at_most_one
+    if reverse_at_most_one.is_none()
         && matches!(kind, AuthoredJoinKind::Inner | AuthoredJoinKind::Right)
         && let ProjectIRRelationalRowOutput::ProjectIRJoinRowOutput(left_output) = &left.output
     {
-        let mut introductions: Vec<JoinUseRef> = Vec::new();
+        let mut introductions: Vec<(JoinUseRef, Relied)> = Vec::new();
         for ((binding, _original), current) in
             join.left_fields.iter().zip(&left_output.row_shape.fields)
         {
-            let matched = join.condition.key_matches.iter().any(|proof| {
-                binding
-                    .as_ref()
-                    .is_some_and(|binding| Arc::ptr_eq(&proof.binding, binding))
-            });
+            let matched = (binding.as_ref()).and_then(|own| _matched_key(&join.condition, own));
             let introduction = JoinUseRef::Project(current.introduction_use.r#ref.clone());
-            if matched && !introductions.contains(&introduction) {
-                introductions.push(introduction);
+            if let Some(relied) = matched
+                && !introductions.iter().any(|(item, _)| *item == introduction)
+            {
+                introductions.push((introduction, relied));
             }
         }
         local_reverse_sources = _local_reverse_factor_groups(&left.grain, &introductions);
@@ -762,6 +782,7 @@ fn _input_refs(join: &ProjectCurrentBinaryJoin) -> Vec<JoinUseRef> {
 /// py: `_project/project_current_joins.py:581`
 ///
 /// Original current JOIN key/FD/grain algebra over resolved input images.
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 pub fn resolved_join_properties(
     kind: AuthoredJoinKind,
     left: &Properties,
@@ -769,13 +790,13 @@ pub fn resolved_join_properties(
     output: &ProjectIRRelationalRowOutput,
     input_uses: &[JoinUseRef],
     node_ref: &JoinNodeRef,
-    forward_at_most_one: bool,
-    reverse_at_most_one: bool,
+    forward_at_most_one: Option<Relied>,
+    reverse_at_most_one: Option<Relied>,
     witness: &ProjectIRSupport,
     grain_witness: &Witness,
     origin_set: Option<&Arc<dyn ProjectGrainOriginAuthority>>,
     named_left_input: bool,
-    local_reverse_sources: &[Vec<ProjectGrainFactorIdentity>],
+    local_reverse_sources: &[(Vec<ProjectGrainFactorIdentity>, Relied)],
 ) -> Properties {
     let left_nulling = matches!(kind, AuthoredJoinKind::Right | AuthoredJoinKind::Full);
     let right_nulling = matches!(kind, AuthoredJoinKind::Left | AuthoredJoinKind::Full);
@@ -793,12 +814,17 @@ pub fn resolved_join_properties(
             .map(|key| _image_key(key, images, &classes, output, force_lax, witness, single))
             .collect::<Vec<_>>()
     };
-    let left_keys = image_keys(&left.keys, &left_images, left_nulling, forward_at_most_one);
+    let left_keys = image_keys(
+        &left.keys,
+        &left_images,
+        left_nulling,
+        forward_at_most_one.as_ref(),
+    );
     let right_keys = image_keys(
         &right.keys,
         &right_images,
         right_nulling,
-        reverse_at_most_one,
+        reverse_at_most_one.as_ref(),
     );
     // A NULL-extended side's key over no column (at most one row) holds for
     // its matched rows only, which no column tells apart: neither it nor an
@@ -810,30 +836,41 @@ pub fn resolved_join_properties(
     };
     let left_keys = transferred(left_keys, left_nulling);
     let right_keys = transferred(right_keys, right_nulling);
-    let mut keys: Vec<Arc<ProjectIROutputCandidateKey>> = if forward_at_most_one {
+    let mut keys: Vec<Arc<ProjectIROutputCandidateKey>> = if forward_at_most_one.is_some() {
         left_keys.clone()
     } else {
         Vec::new()
     };
-    if reverse_at_most_one {
+    if reverse_at_most_one.is_some() {
         keys.extend(right_keys.iter().cloned());
     }
-    // Past the budget only keys that `main` pairs pair: alternatives would
-    // multiply over a chain of JOINs.
-    let paired = left_keys.len() * right_keys.len() <= JOIN_ALTERNATIVE_PAIRS;
-    for lhs in &left_keys {
-        for rhs in &right_keys {
-            let alternative = lhs.alternative || rhs.alternative;
-            if alternative && !paired {
-                continue;
-            }
-            let both: Vec<ValueClass> = lhs
+    // Past the first budget only keys that `main` pairs pair, and past the second only one
+    // of them on each side, the first strict one if any: keys multiply over a chain of JOINs.
+    let mut sides = [&left_keys, &right_keys].map(|keys| keys.iter().collect::<Vec<_>>());
+    if sides[0].len() * sides[1].len() > JOIN_ALTERNATIVE_PAIRS {
+        for keys in &mut sides {
+            keys.retain(|key| !key.alternative);
+        }
+    }
+    if sides[0].len() * sides[1].len() > JOIN_KEY_PAIRS {
+        for keys in &mut sides {
+            let first = keys.iter().copied();
+            let first =
+                first.min_by_key(|key| key.strength != ProjectRowUniquenessStrength::Strict);
+            *keys = first.into_iter().collect();
+        }
+    }
+    let [paired_left, paired_right] = sides;
+    for lhs in paired_left {
+        for &rhs in &paired_right {
+            // Each image is in output order, with every left class before
+            // every right class. The two sides have no classes in common.
+            let determinants: Vec<ValueClass> = lhs
                 .determinants
                 .iter()
                 .chain(&rhs.determinants)
                 .cloned()
                 .collect();
-            let determinants = _ordered_classes(&both, &classes);
             let strict = (lhs.strength == ProjectRowUniquenessStrength::Strict
                 && rhs.strength == ProjectRowUniquenessStrength::Strict)
                 || determinants.iter().all(_all_non_null);
@@ -850,15 +887,18 @@ pub fn resolved_join_properties(
                     ProjectIRSupport::Key(rhs.clone()),
                     witness.clone(),
                 ],
-                alternative,
+                alternative: lhs.alternative || rhs.alternative,
                 // A pair holds where both of its keys hold.
                 provenance: lhs.provenance.min(rhs.provenance),
+                relied: lhs.relied.and(&rhs.relied),
             };
             key.__post_init__();
             keys.push(Arc::new(key));
         }
     }
     let frontier = _frontier(&keys);
+    let left_ends = left_nulling || forward_at_most_one.is_none();
+    let right_ends = right_nulling || reverse_at_most_one.is_none();
     let both_global = left.grain.state == ProjectGrainBasisState::Global
         && right.grain.state == ProjectGrainBasisState::Global;
     let node: &[JoinNodeRef] = std::slice::from_ref(node_ref);
@@ -890,58 +930,119 @@ pub fn resolved_join_properties(
         frontier,
         grain,
         vec![
-            (left.clone(), left_images, left_nulling),
-            (right.clone(), right_images, right_nulling),
+            (left.clone(), left_images, left_nulling, left_ends),
+            (right.clone(), right_images, right_nulling, right_ends),
         ],
         left_nulling,
         witness,
-        &input_uses[0],
     )
 }
 
 // Keep each side's output-local class image. Reusing a parent's facts
 // directly would point to its output, and break proof and field identity.
-type DependencyInput = (Properties, IndexMap<ValueClass, ValueClass>, bool);
+// Then whether the JOIN NULL-extends the side, and whether the side's keys end
+// there: no key of the output says what they do.
+type DependencyInput = (Properties, IndexMap<ValueClass, ValueClass>, bool, bool);
+
+enum DependencyOrigin {
+    Join {
+        inputs: Vec<DependencyInput>,
+        left_nulling: bool,
+        witness: ProjectIRSupport,
+    },
+    // Another output of a JOIN's row (`imaged_properties`).
+    Image {
+        source: Properties,
+        images: Images,
+        support: Option<Witness>,
+    },
+}
 
 pub(crate) struct JoinDependencies {
     output: ProjectIRRelationalRowOutput,
     classes: Vec<ValueClass>,
     keys: Vec<Arc<ProjectIROutputCandidateKey>>,
-    inputs: Vec<DependencyInput>,
-    left_nulling: bool,
-    witness: ProjectIRSupport,
+    origin: DependencyOrigin,
     facts: OnceLock<Vec<Arc<ProjectIROutputValueFD>>>,
     pub(crate) indexed: OnceLock<ProjectOutputFDs>,
 }
 
 impl JoinDependencies {
+    pub(crate) fn imaged(
+        output: &ProjectIRRelationalRowOutput,
+        classes: &[ValueClass],
+        keys: &[Arc<ProjectIROutputCandidateKey>],
+        source: &Properties,
+        images: Images,
+        support: Option<Witness>,
+    ) -> Self {
+        Self {
+            output: output.clone(),
+            classes: classes.to_vec(),
+            keys: keys.to_vec(),
+            origin: DependencyOrigin::Image {
+                source: source.clone(),
+                images,
+                support,
+            },
+            facts: OnceLock::new(),
+            indexed: OnceLock::new(),
+        }
+    }
+
     fn expand(&self) -> Vec<Arc<ProjectIROutputValueFD>> {
-        let positions = _universe_positions(&self.classes);
-        let mut inherited = Vec::new();
-        for (properties, images, weaken) in &self.inputs {
-            let facts = match &properties.dependencies {
+        fn facts_of(properties: &Properties) -> &Vec<Arc<ProjectIROutputValueFD>> {
+            match &properties.dependencies {
                 OutputDependencies::Ready(value) => &value.fds,
                 OutputDependencies::Join(parent) => parent.facts(),
-            };
+            }
+        }
+        let (inputs, left_nulling, witness) = match &self.origin {
+            DependencyOrigin::Join {
+                inputs,
+                left_nulling,
+                witness,
+            } => (inputs, *left_nulling, witness),
+            DependencyOrigin::Image {
+                source,
+                images,
+                support,
+            } => {
+                return _image_fds(
+                    facts_of(source),
+                    &self.output,
+                    &self.classes,
+                    images,
+                    support.as_ref(),
+                    false,
+                    &self.keys,
+                );
+            }
+        };
+        let positions = _universe_positions(&self.classes);
+        let mut inherited = Vec::new();
+        for (properties, images, weaken, ends) in inputs {
+            let mut facts = facts_of(properties);
+            let mut stated;
+            if *ends {
+                stated = facts.clone();
+                let (output, classes) = (&properties.output, &properties.value_classes);
+                _add_key_facts(output, classes, &properties.keys, &mut stated, true);
+                facts = &stated;
+            }
             for fact in facts {
                 if fact.determinants.is_empty() && *weaken {
                     continue;
                 }
-                let strength = if *weaken
-                    && (self.left_nulling || !fact.determinants.iter().all(_all_non_null))
+                let strength =
+                    if *weaken && (left_nulling || !fact.determinants.iter().all(_all_non_null)) {
+                        ProjectRowUniquenessStrength::Lax
+                    } else {
+                        fact.strength
+                    };
+                if let Some(image) =
+                    _image_fd(fact, images, &positions, &self.output, strength, witness)
                 {
-                    ProjectRowUniquenessStrength::Lax
-                } else {
-                    fact.strength
-                };
-                if let Some(image) = _image_fd(
-                    fact,
-                    images,
-                    &positions,
-                    &self.output,
-                    strength,
-                    &self.witness,
-                ) {
                     inherited.push(image);
                 }
             }
@@ -953,19 +1054,22 @@ impl JoinDependencies {
 
     // Resolve only the parents in postorder. An eager output consumes its
     // own expansion directly. A lazy output keeps that expansion for reuse.
-    fn resolve_inputs(&self) {
+    fn resolve_inputs<'a>(&'a self) {
         let mut pending = vec![self];
         while let Some(&node) = pending.last() {
-            if let Some(parent) = node
-                .inputs
-                .iter()
-                .find_map(|(properties, ..)| match &properties.dependencies {
-                    OutputDependencies::Join(parent) if parent.facts.get().is_none() => {
-                        Some(parent.as_ref())
-                    }
-                    _ => None,
-                })
-            {
+            let unread = |properties: &'a Properties| match &properties.dependencies {
+                OutputDependencies::Join(parent) if parent.facts.get().is_none() => {
+                    Some(parent.as_ref())
+                }
+                _ => None,
+            };
+            let parent = match &node.origin {
+                DependencyOrigin::Join { inputs, .. } => inputs
+                    .iter()
+                    .find_map(|(properties, ..)| unread(properties)),
+                DependencyOrigin::Image { source, .. } => unread(source),
+            };
+            if let Some(parent) = parent {
                 pending.push(parent);
             } else {
                 pending.pop();
@@ -1008,7 +1112,6 @@ fn _relational(
     inputs: Vec<DependencyInput>,
     left_nulling: bool,
     witness: &ProjectIRSupport,
-    first_use: &JoinUseRef,
 ) -> Properties {
     let join = JoinDependencies {
         output: output.clone(),
@@ -1018,15 +1121,17 @@ fn _relational(
         } else {
             keys.clone()
         },
-        inputs,
-        left_nulling,
-        witness: witness.clone(),
+        origin: DependencyOrigin::Join {
+            inputs,
+            left_nulling,
+            witness: witness.clone(),
+        },
         facts: OnceLock::new(),
         indexed: OnceLock::new(),
     };
-    // Replay checks all dependencies immediately. A current JOIN with no
-    // keys must not retain an otherwise unused witness back to its owner.
-    if matches!(first_use, JoinUseRef::Compiled(_)) || keys.is_empty() {
+    // A current JOIN with no keys must not retain an otherwise unused witness
+    // back to its owner.
+    if keys.is_empty() {
         join.resolve_inputs();
         return ProjectIROutputRelationalProperties::make(
             output,
@@ -1084,7 +1189,7 @@ pub fn resolved_left_subset_properties(
     let keys: Vec<_> = left
         .keys
         .iter()
-        .map(|key| _image_key(key, &images, &classes, output, false, witness, false))
+        .map(|key| _image_key(key, &images, &classes, output, false, witness, None))
         .collect();
     let grain = _grain(
         output,
@@ -1094,8 +1199,8 @@ pub fn resolved_left_subset_properties(
         &input_uses[1],
         &[],
         &[],
-        false,
-        false,
+        None,
+        None,
         grain_witness,
         origin_set,
         named_left_input,
@@ -1109,10 +1214,9 @@ pub fn resolved_left_subset_properties(
         classes,
         keys,
         grain,
-        vec![(left.clone(), images, false)],
+        vec![(left.clone(), images, false, false)],
         false,
         witness,
-        &input_uses[0],
     )
 }
 
@@ -1351,26 +1455,28 @@ impl std::hash::Hash for CompiledPropertyInputUse {
 /// Every matched input's complete active factor group, in grain order.
 pub fn _local_reverse_factor_groups(
     grain: &ProjectIRProvidedIntrinsicGrain,
-    introductions: &[JoinUseRef],
-) -> Vec<Vec<ProjectGrainFactorIdentity>> {
+    introductions: &[(JoinUseRef, Relied)],
+) -> Vec<(Vec<ProjectGrainFactorIdentity>, Relied)> {
     if introductions.is_empty() {
         return Vec::new();
     }
-    let mut groups: Vec<(JoinUseRef, Vec<ProjectGrainFactorIdentity>)> = Vec::new();
+    let mut groups: Vec<(JoinUseRef, Vec<ProjectGrainFactorIdentity>, Relied)> = Vec::new();
     for factor in &grain.active {
         if !_is_join_factor(factor) {
             continue;
         }
         let introduction = _introduction_use(factor);
-        if !introductions.contains(&introduction) {
+        let Some((_, relied)) = introductions.iter().find(|(item, _)| *item == introduction) else {
             continue;
-        }
-        match groups.iter_mut().find(|(key, _)| *key == introduction) {
-            Some((_, group)) => group.push(factor.clone()),
-            None => groups.push((introduction, vec![factor.clone()])),
+        };
+        match groups.iter_mut().find(|(key, _, _)| *key == introduction) {
+            Some((_, group, _)) => group.push(factor.clone()),
+            None => groups.push((introduction, vec![factor.clone()], relied.clone())),
         }
     }
-    groups.into_iter().map(|(_, group)| group).collect()
+    (groups.into_iter())
+        .map(|(_, group, relied)| (group, relied))
+        .collect()
 }
 
 pub use compiled::*;
@@ -1380,7 +1486,8 @@ mod compiled {
 
     use super::*;
     use pietto_project_base::_project::project_compiled_schema::{
-        _carried, Address, Record, Records, SchemaError, Value, predicate_equalities,
+        _carried, Address, LATEST_ROW, Record, Records, SchemaError, Value, is_join_law,
+        positive_comparisons, predicate_equalities,
     };
 
     type Checked<T> = Result<T, SchemaError>;
@@ -1598,6 +1705,31 @@ mod compiled {
         Ok(!resolved_matching_keys(&right.keys, &matched).is_empty())
     }
 
+    /// `ProjectJoinCondition::latest_one` for a compiled JOIN: its law is an asof JOIN's, and its
+    /// equalities and its time match a key of its right source. `verify_export` holds the law
+    /// against the plan, and the SQL is written only from the whole latest-row condition.
+    pub fn compiled_latest_one(
+        records: &Records,
+        record: &Record,
+        right: &ProjectIROutputRelationalProperties,
+    ) -> Checked<bool> {
+        if !matches!(record.get("law")?, Value::Str(law) if law == LATEST_ROW) {
+            return Ok(false);
+        }
+        let [_, rhs] = pair(record.get("inputs")?)?;
+        let mut positions = HashSet::new();
+        for test in positive_comparisons(records, record.get("predicate")?, &["==", ">=", "<="])? {
+            for read in items(test.get("operands")?)? {
+                let read = lookup(records, address(read)?)?;
+                if read.get("use")? == rhs {
+                    positions.insert(ordinal(lookup(records, address(read.get("port")?)?)?)?);
+                }
+            }
+        }
+        let matched = _classes_at(&right.value_classes, &positions);
+        Ok(!resolved_matching_keys(&right.keys, &matched).is_empty())
+    }
+
     /// `built[address].properties.relational` of one compiled producer (the compiled
     /// lane owns `built`).
     pub type CompiledBuiltProperties<'a> = &'a dyn Fn(&Address) -> Checked<Properties>;
@@ -1625,8 +1757,8 @@ mod compiled {
         left: &ProjectIROutputRelationalProperties,
         built: CompiledBuiltProperties<'_>,
         references: &CompiledReferences,
-    ) -> Checked<Vec<Vec<ProjectGrainFactorIdentity>>> {
-        if record.get("law")? != &Value::str("current")
+    ) -> Checked<Vec<(Vec<ProjectGrainFactorIdentity>, Relied)>> {
+        if !is_join_law(record.get("law")?)
             || !matches!(record.get("kind")?, Value::Str(kind) if matches!(kind.as_str(), "inner" | "right"))
         {
             return Ok(Vec::new());
@@ -1651,14 +1783,14 @@ mod compiled {
             }
             Ok(())
         })?;
-        let mut introductions: Vec<JoinUseRef> = Vec::new();
+        let mut introductions: Vec<(JoinUseRef, Relied)> = Vec::new();
         for (input, positions) in &fields {
             let properties = built(producer(records, input)?)?;
             let matched = _classes_at(&properties.value_classes, positions);
             if !resolved_matching_keys(&properties.keys, &matched).is_empty() {
                 let introduction = JoinUseRef::Compiled(reference(references, input)?);
-                if !introductions.contains(&introduction) {
-                    introductions.push(introduction);
+                if !introductions.iter().any(|(item, _)| *item == introduction) {
+                    introductions.push((introduction, Relied::default()));
                 }
             }
         }
@@ -1744,12 +1876,15 @@ mod compiled {
             output,
             &input_uses,
             &JoinNodeRef::Compiled(reference(references, &record.address)?),
-            !forward_keys.is_empty()
+            // Compiled records name no declaration: their reliances are records of their own.
+            (!forward_keys.is_empty()
                 || !predicate_forward_keys.is_empty()
-                || right.grain.state == ProjectGrainBasisState::Global,
-            (source_is_key && !reverse_keys.is_empty())
+                || right.grain.state == ProjectGrainBasisState::Global)
+                .then(Relied::default),
+            ((source_is_key && !reverse_keys.is_empty())
                 || !predicate_reverse_keys.is_empty()
-                || left.grain.state == ProjectGrainBasisState::Global,
+                || left.grain.state == ProjectGrainBasisState::Global)
+                .then(Relied::default),
             &ProjectIRSupport::Opaque(Witness::Unset),
             &Witness::Unset,
             Some(origin),

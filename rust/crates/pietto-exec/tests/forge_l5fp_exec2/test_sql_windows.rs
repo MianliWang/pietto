@@ -227,6 +227,7 @@ fn hand_built(ast: &Arc<Ast>, request: &Arc<PreparedEmission>) -> Arc<dyn Emissi
         generated_requirements: generated,
         fixed_values: plan.fixed_envelope.values.clone(),
         parameter_uses,
+        proven: Default::default(),
     })
 }
 

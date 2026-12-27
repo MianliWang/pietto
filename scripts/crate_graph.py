@@ -87,6 +87,7 @@ ROLES = {
             "pietto-plan",
             "pietto-emit",
             "pietto-contract",
+            "pietto-import",
             "pietto-lsp",
             "pietto-cli-core",
         ),

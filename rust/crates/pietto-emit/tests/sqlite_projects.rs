@@ -13,7 +13,8 @@
 //! relation, whose completion raised `ValueError` in 0.2.3 (INPUT_REJECTED `emission_selector`):
 //! a known difference, whose `native` outcome, PIE-S2301, recorded on 0.2.3 with the native
 //! typing applied, is the one compared. A record's `native` object always holds such a reviewed
-//! difference. The records after it name the `patch`, a step of the CLI that Python's test
+//! difference (in four of the records None is last in the order, where 0.2.3 left its place to
+//! the target). The records after it name the `patch`, a step of the CLI that Python's test
 //! replaces with one raising `ValueError`; they were recorded on 0.2.3 with that step so
 //! replaced, and here the step's forge seam panics.
 
@@ -48,6 +49,7 @@ fn s(value: &Value) -> String {
 
 #[test]
 fn sqlite_projects_match_the_oracle() {
+    let _floats = pietto_syntax::forge_float_literals::read();
     replay("PIETTO_SQLITE_PROJECTS", "sqlite_projects");
 }
 
@@ -70,10 +72,10 @@ fn a_completion_that_raises_is_rejected() {
         .map(|line| loads(&PyStr::from(line), &mut Hooks::default()).expect("record"))
         .collect();
     let known = (records.iter())
-        .find(|record| find(record, "native").is_some())
-        .expect("the witness with a native outcome");
+        .filter(|record| find(record, "native").is_some())
+        .find(|record| s(get(record, "stdout")).contains("\"emission_selector\""))
+        .expect("the rejected witness with a native outcome");
     let rejected = (2, s(get(known, "stdout")), s(get(known, "stderr")));
-    assert!(rejected.1.contains("\"emission_selector\""));
     let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("raising_completion");
     let _ = std::fs::remove_dir_all(&root);
     let argv = materialize(&records[0], &root);
@@ -184,10 +186,15 @@ fn replay(var: &str, fixture: &str) -> usize {
         let mut expected_stdout = s(get(outcome, "stdout"));
         if fixture == "sqlite_projects" {
             expected_stdout = super::sqlite_emission::current_suggestions(&expected_stdout);
+        } else if expected_stdout.contains("count requires a direct field argument") {
+            expected_stdout = expected_stdout.replace(
+                "Aggregate function count requires a direct field argument; expression arguments are not supported yet\",\"severity\":\"error\",\"suggestion\":null",
+                "Aggregate function count takes a field, fields and constants joined by `+`, `-`, `*`, `%`, `and` and `or`, `lower(...)`, `trim(...)` or `len(...)` of these, or a conditional of these; the argument has no type, and no count of it exists yet\",\"severity\":\"error\",\"suggestion\":\"the argument has no type, and no count of it exists yet\"",
+            );
         } else if expected_stdout.contains("full_join_operand_type_not_admitted") {
             expected_stdout = expected_stdout.replace(
                 "Use the documented JOIN kind and direct equality domain for this target, or keep this JOIN in check/plan. Arbitrary ON expressions and MySQL FULL JOIN are not admitted.",
-                "A FULL JOIN `on` takes only `==` and `same_value`, joined by `and`, between two Int or two Float fields of its two sides. Put a test over one side in the key of that side, in an earlier query that the JOIN reads, such as `k = id if region == 3 else None`. Write any other FULL JOIN as a `union all` of a `left join` on its condition and of the rows of `o` without a match; docs/project-package.md#a-full-join-as-a-union-all shows it.",
+                "A FULL JOIN `on` takes only `==` and `same_value`, joined by `and`, between Int, Float or Duration fields of its two sides. Put a test over one side in the key of that side, in an earlier query that the JOIN reads, such as `k = id if region == 3 else None`. Write any other FULL JOIN as a `union all` of a `left join` on its condition and of the rows of `o` without a match; docs/project-package.md#a-full-join-as-a-union-all shows it.",
             );
         }
         let expected = (
@@ -207,37 +214,6 @@ fn replay(var: &str, fixture: &str) -> usize {
         // The capture predates these admissions. Verify each newly emitted
         // statement and its complete ordered result against the original query.
         if fixture == "sqlite_projects"
-            && expected.1.contains("aggregate_not_admitted")
-            && expected.1.contains("int_arithmetic_range_proof_missing")
-            && s(get(get(&record, "files"), "main.pietto"))
-                .ends_with("        c = count(amount + 1)\n")
-        {
-            // Rule 10 now accepts COUNT of an expression. Rule 9b still
-            // refuses the unproved addition at the same site.
-            assert_eq!(
-                (actual.0, actual.2, actual.3),
-                (expected.0, expected.2, expected.3)
-            );
-            let mut want = loads(&PyStr::from(expected.1), &mut Hooks::default()).unwrap();
-            let Value::Object(fields) = &mut want else {
-                panic!("document")
-            };
-            let (_, Value::Array(blockers)) = fields
-                .iter_mut()
-                .find(|(k, _)| *k == Key::Str(PyStr::from("blockers")))
-                .unwrap()
-            else {
-                panic!("blockers")
-            };
-            assert_eq!(blockers.len(), 2);
-            blockers.pop();
-            assert_eq!(
-                loads(&PyStr::from(actual.1), &mut Hooks::default()).unwrap(),
-                want
-            );
-            known += 1;
-            equal += 1;
-        } else if fixture == "sqlite_projects"
             && expected.1.contains("PIE-B1003")
             && let Some((sql, columns)) =
                 admitted_projection(&s(get(get(&record, "files"), "main.pietto")))
@@ -278,7 +254,29 @@ fn replay(var: &str, fixture: &str) -> usize {
 type Projection = (&'static str, &'static [(&'static str, &'static str)]);
 
 fn admitted_projection(source: &str) -> Option<Projection> {
-    match source.rsplit_once("query ")?.1 {
+    match source.get(source.find("query result")? + "query ".len()..)? {
+        "result:\n    from orders\n    where price > 1\n    select:\n        id\n" => Some((
+            "SELECT `s0`.`id` AS `id` FROM `main`.`orders` AS `s0` WHERE `s0`.`price` > 1.0",
+            &[("id", "Int")],
+        )),
+        "result:\n    from orders\n    let r = recent\n    inner join r on orders.id == r.id\n    select:\n        orders.id\n" => {
+            Some((
+                "WITH `q0` AS (SELECT `s0`.`id` AS `c0` FROM `main`.`orders` AS `s0`) SELECT `s0`.`id` AS `id` FROM `main`.`orders` AS `s0` INNER JOIN `q0` AS `s1` ON `s0`.`id` = `s1`.`c0`",
+                &[("id", "Int")],
+            ))
+        }
+        "result:\n    from orders\n    let c = customers\n    let r = recent\n    inner join c on orders.id == c.id\n    inner join r on orders.id == r.id\n    select:\n        orders.id\n    order by:\n        c.name\n" => {
+            Some((
+                "WITH `q0` AS (SELECT `s0`.`id` AS `c0` FROM `main`.`orders` AS `s0`) SELECT `s0`.`id` AS `id` FROM `main`.`orders` AS `s0` INNER JOIN `main`.`customers` AS `s1` ON `s0`.`id` = `s1`.`id` INNER JOIN `q0` AS `s2` ON `s0`.`id` = `s2`.`c0` ORDER BY `s1`.`name` COLLATE BINARY ASC NULLS LAST",
+                &[("id", "Int")],
+            ))
+        }
+        "result:\n    from orders\n    let c = customers\n    let r = folks\n    inner join r on orders.id == r.id\n    inner join c on orders.id == c.id\n    group by:\n        c.name\n    select:\n        name = c.name\n        m = max(c.rate)\n\nquery folks:\n    from customers\n    select:\n        id\n" => {
+            Some((
+                "WITH `q0` AS (SELECT `s0`.`id` AS `c0` FROM `main`.`customers` AS `s0`) SELECT `s2`.`name` AS `name`, MAX(`s2`.`rate`) + 0e0 AS `m` FROM `main`.`orders` AS `s0` INNER JOIN `q0` AS `s1` ON `s0`.`id` = `s1`.`c0` INNER JOIN `main`.`customers` AS `s2` ON `s0`.`id` = `s2`.`id` GROUP BY `s2`.`name` COLLATE BINARY",
+                &[("name", "Text"), ("m", "Float")],
+            ))
+        }
         "result:\n    from orders\n    select:\n        id\n        r = row_number() window(order by id)\n    order by:\n        r\n" => {
             Some((
                 "SELECT `s0`.`id` AS `id`, ROW_NUMBER() OVER (ORDER BY `s0`.`id` ASC NULLS LAST) AS `r` FROM `main`.`orders` AS `s0` ORDER BY 2 ASC NULLS LAST",
@@ -422,6 +420,48 @@ fn admitted_projection(source: &str) -> Option<Projection> {
                     ("d", "Int"),
                     ("s", "Float"),
                 ],
+            ))
+        }
+        "result:\n    from orders\n    let c = customers\n    inner join c on orders.id == c.id and orders.amount == orders.id\n    select:\n        orders.id\n" => {
+            Some((
+                "SELECT `s0`.`id` AS `id` FROM `main`.`orders` AS `s0` INNER JOIN `main`.`customers` AS `s1` ON (`s0`.`id` = `s1`.`id`) AND (`s0`.`amount` = `s0`.`id`)",
+                &[("id", "Int")],
+            ))
+        }
+        "result:\n    from orders\n    let c = customers\n    inner join c on orders.id == c.id and c.id == 1\n    select:\n        orders.id\n" => {
+            Some((
+                "SELECT `s0`.`id` AS `id` FROM `main`.`orders` AS `s0` INNER JOIN `main`.`customers` AS `s1` ON (`s0`.`id` = `s1`.`id`) AND (`s1`.`id` = 1)",
+                &[("id", "Int")],
+            ))
+        }
+        "result:\n    from orders\n    let c = customers\n    inner join c on c.id == orders.amount\n    let d = orders.amount\n    select:\n        n = count(d + 1)\n" => {
+            Some((
+                "SELECT COUNT(CASE TYPEOF(`s0`.`amount` + 1) WHEN 'real' THEN ABS(-9223372036854775807 - 1) ELSE `s0`.`amount` + 1 END) AS `n` FROM `main`.`orders` AS `s0` INNER JOIN `main`.`customers` AS `s1` ON `s1`.`id` = `s0`.`amount`",
+                &[("n", "Int")],
+            ))
+        }
+        "result:\n    from orders\n    let d = amount\n    select:\n        c = count(d + 1)\n" => {
+            Some((
+                "SELECT COUNT(CASE TYPEOF(`s0`.`amount` + 1) WHEN 'real' THEN ABS(-9223372036854775807 - 1) ELSE `s0`.`amount` + 1 END) AS `c` FROM `main`.`orders` AS `s0`",
+                &[("c", "Int")],
+            ))
+        }
+        "result:\n    from orders\n    let who = note\n    group by note\n    select:\n        who\n        n = count()\n" => {
+            Some((
+                "SELECT `s0`.`note` AS `who`, COUNT(*) AS `n` FROM `main`.`orders` AS `s0` GROUP BY `s0`.`note` COLLATE BINARY",
+                &[("who", "Text"), ("n", "Int")],
+            ))
+        }
+        "result:\n    from orders\n    group by:\n        note\n    select:\n        note\n        c = count()\n        r = rank() window(order by note)\n" => {
+            Some((
+                "WITH `q0` AS (SELECT `s0`.`note` AS `c0`, COUNT(*) AS `c1` FROM `main`.`orders` AS `s0` GROUP BY `s0`.`note` COLLATE BINARY) SELECT `s0`.`c0` AS `note`, `s0`.`c1` AS `c`, RANK() OVER (ORDER BY `s0`.`c0` COLLATE BINARY ASC NULLS LAST) AS `r` FROM `q0` AS `s0`",
+                &[("note", "Text"), ("c", "Int"), ("r", "Int")],
+            ))
+        }
+        "result:\n    from orders\n    group by:\n        note\n    select:\n        note\n        k = count()\n        c = count() window()\n" => {
+            Some((
+                "WITH `q0` AS (SELECT `s0`.`note` AS `c0`, COUNT(*) AS `c1` FROM `main`.`orders` AS `s0` GROUP BY `s0`.`note` COLLATE BINARY) SELECT `s0`.`c0` AS `note`, `s0`.`c1` AS `k`, COUNT(*) OVER (RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS `c` FROM `q0` AS `s0`",
+                &[("note", "Text"), ("k", "Int"), ("c", "Int")],
             ))
         }
         _ => None,

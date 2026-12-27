@@ -59,7 +59,7 @@ fn window_structural_literals_render_exactly_or_refuse() {
             std::fs::write(
                 root.join("main.pietto"),
                 format!(
-                    "shape Row:\n    id: Int\n\nsource rows: Row = {family}.table(\"rows\")\n\n\
+                    "shape Row:\n    id: Int\n    id_key = unique(id)\nsource rows: Row = {family}.table(\"rows\")\n\n\
                      query result:\n    from rows\n    select:\n        \
                      b = ntile({literal}) window(order by id)\n        \
                      o = lag(id, {literal}) window(order by id)\n        \

@@ -674,3 +674,54 @@ def test_queries_need_a_new_module(tmp_path: Path):
     (error,) = run.json["errors"]
     assert (run.code, error["kind"]) == (2, "usage")
     assert "--module" in error["message"]
+
+
+@pytest.mark.parametrize("parent", ["person", "Person (ID)", "PERSON (id)"])
+@pytest.mark.parametrize("on", ["p.id = s.boss", "p.id = s.boss AND p.age = s.age"])
+def test_a_join_of_a_sqlite_foreign_key_is_not_proposed_again(
+    tmp_path: Path, parent: str, on: str
+):
+    """SQLite resolves a parent in any letters, and one without columns by its primary key."""
+    ddl = f"""
+CREATE TABLE person (id integer PRIMARY KEY, age integer);
+CREATE TABLE sale (id integer PRIMARY KEY, boss integer REFERENCES {parent}, age integer);
+"""
+    queries = f"SELECT s.id FROM sale s JOIN person p ON {on}"
+    _, joins, review = drafted(tmp_path, queries, dialect="sqlite", ddl=ddl)
+    assert joins == ["child.boss == parent.id"]
+    notes = [i["note"] for i in review if i["detail"] == "relationship_unproven"]
+    assert len(notes) == 1 and "enforced per connection" in notes[0]
+
+
+def test_a_join_keeps_the_foreign_key_order_across_inputs(tmp_path: Path):
+    child = tmp_path / "child.sql"
+    child.write_text(
+        "CREATE TABLE item (code INTEGER, zone INTEGER, n INTEGER, "
+        'FOREIGN KEY (zone, code) REFERENCES Parts (ZONE, "ITEM CODE"));',
+        encoding="utf-8",
+    )
+    ddl = (
+        'CREATE TABLE parts ("Item Code" INTEGER, zone INTEGER, n INTEGER, '
+        'PRIMARY KEY (zone, "Item Code"));'
+    )
+    query = (
+        'SELECT i.n FROM item i JOIN parts p ON i.code = p."Item Code" '
+        "AND i.zone = p.zone AND i.n = p.n"
+    )
+    run = limited(
+        tmp_path,
+        query,
+        "--from",
+        child,
+        "--module",
+        "new.pietto",
+        dialect="sqlite",
+        ddl=ddl,
+    )
+    assert run.code == 0, run.text
+    joins = re.findall(r"^relationship .*: (.*)$", run.json["module"]["source"], re.M)
+    assert joins == ["child.zone == parent.zone and child.code == parent.item_code"]
+    notes = [
+        i["note"] for i in run.json["review"] if i["detail"] == "relationship_unproven"
+    ]
+    assert len(notes) == 1 and "enforced per connection" in notes[0]

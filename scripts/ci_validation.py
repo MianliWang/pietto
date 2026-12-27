@@ -100,18 +100,16 @@ QUALIFIED_PROBE = {
         }
     ),
 }
-# The only skips that job admits, each with its reason: its `arrow` extra
-# does not install the pinned duckdb of the engine oracle.
-QUALIFIED_SKIPS = {
-    ("tests.test_harness_generated_forms_engines", function): (
-        "the oracle needs the pinned duckdb"
-    )
+# The dev group supplies the engine oracle. Require evidence for each family.
+QUALIFIED_DUCKDB = tuple(
+    ("tests.test_harness_generated_forms_engines", function)
     for function in (
         "test_generated_case_on_duckdb",
         "test_null_order_case_on_duckdb",
         "test_left_join_case_on_duckdb",
+        "test_generated_measures_on_duckdb",
     )
-}
+)
 
 
 def interpreter_domain() -> list[list[int]]:
@@ -756,13 +754,12 @@ def check_qualified(junit: Path | None) -> None:
     """The `Qualified 3.13` job's checks. Before its tests: the interpreter
     patch, the job store's storage profile on the temporary root (Gate 2's
     own pre-check) and the `sqlite_file` route's build. After them, on its
-    JUnit report: no failure, the skips of QUALIFIED_SKIPS only, every cell
-    of each listed test function skipped with its reason, and a case that
-    ran in each test file of the job's pytest step."""
+    JUnit report: every case passed, each required DuckDB function ran
+    and each test file contributed at least one other case."""
     if junit is not None:
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        counts = qualified_skips(junit, qualified_files(workflow))
-        print("[ci-validation] qualified skips " + json.dumps(counts, sort_keys=True))
+        counts = qualified_counts(junit, qualified_files(workflow))
+        print("[ci-validation] qualified DuckDB " + json.dumps(counts, sort_keys=True))
         return
     if platform.python_version() != QUALIFIED_PYTHON:
         raise ValueError("the qualified job runs CPython " + QUALIFIED_PYTHON)
@@ -835,11 +832,8 @@ def qualified_files(workflow: str) -> list[str]:
     return re.findall(r"(?m)^            (tests/test_\w+\.py)(?: \\)?$", step)
 
 
-def qualified_skips(path: Path, files: list[str]) -> dict[str, int]:
-    """The skipped cells of each QUALIFIED_SKIPS function in a JUnit report;
-    a failure or error, any other skip, a listed cell that ran or skipped
-    for another reason, a listed function without cells, or a file of
-    `files` without a case that ran is refused."""
+def qualified_counts(path: Path, files: list[str]) -> dict[str, int]:
+    """Count passing DuckDB cases and require a separate pass from every file."""
     if path.is_symlink() or not path.is_file():
         raise ValueError("JUnit report is not a regular data file")
     if path.stat().st_size > MAX_REPORT_BYTES:
@@ -848,23 +842,21 @@ def qualified_skips(path: Path, files: list[str]) -> dict[str, int]:
         root = ElementTree.parse(path).getroot()
     except ElementTree.ParseError as error:
         raise ValueError("malformed JUnit report") from error
-    counts = dict.fromkeys(("::".join(key) for key in QUALIFIED_SKIPS), 0)
+    counts = dict.fromkeys(("::".join(key) for key in QUALIFIED_DUCKDB), 0)
     unrun = {file.removesuffix(".py").replace("/", ".") for file in files}
     for case in root.iter("testcase"):
         module, name = case.get("classname", ""), case.get("name", "")
         function = name.split("[", 1)[0]
-        if case.find("failure") is not None or case.find("error") is not None:
+        if any(case.find(tag) is not None for tag in ("failure", "error", "skipped")):
             raise ValueError(f"{module}::{name} did not pass")
-        skipped = case.find("skipped")
-        outcome = None if skipped is None else skipped.get("message", "")
-        if outcome != QUALIFIED_SKIPS.get((module, function)):
-            raise ValueError(f"{module}::{name}: unexpected skip outcome {outcome!r}")
-        if outcome is not None:
-            counts[f"{module}::{function}"] += 1
+        key = f"{module}::{function}"
+        if key in counts:
+            counts[key] += 1
         else:
             unrun.discard(module)
-    if not all(counts.values()):
-        raise ValueError("a listed qualified skip has no cell")
+    for key, count in counts.items():
+        if not count:
+            raise ValueError(f"no case of {key} ran")
     if unrun:
         raise ValueError(f"no case of {min(unrun)} ran")
     return counts

@@ -1,0 +1,13 @@
+from "binding.pietto" import source nation, source orders
+
+query names:
+    from nation
+    group by n_nationkey
+    select n_nationkey, region = max(n_regionkey)
+
+query xsmall:
+    from names
+    inner join orders on orders.o_orderkey == names.n_nationkey
+    where orders.o_orderpriority == "1-URGENT"
+    select orders.o_orderkey, names.region
+    order by o_orderkey

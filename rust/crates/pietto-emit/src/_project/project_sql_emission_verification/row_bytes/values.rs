@@ -53,7 +53,8 @@ impl RowBytes<'_> {
                     self.syn("anchor_open", &subject, "CAST(")?;
                     let tag = column.realization.tag.as_str();
                     self.t.take("literal", tag, &subject, Some("NULL"), false)?;
-                    let suffix = parameters::anchor_suffix(&column.physical, None)
+                    let digits = rows::_decimal_parameters(self.family, &column.realization);
+                    let suffix = parameters::anchor_suffix(&column.physical, digits)
                         .map_err(|_| "ValueError")?;
                     self.syn("anchor_close", &subject, &suffix)?;
                 } else {
@@ -88,8 +89,9 @@ impl RowBytes<'_> {
                 self.syn("anchor_open", &subject, "CAST(")?;
                 let token = valuing::cell_token(tag, &valuing::literal(value), self.family);
                 self.t.take("literal", tag, &subject, Some(&token), false)?;
-                let suffix =
-                    parameters::anchor_suffix(&column.physical, None).map_err(|_| "ValueError")?;
+                let digits = rows::_decimal_parameters(self.family, &column.realization);
+                let suffix = parameters::anchor_suffix(&column.physical, digits)
+                    .map_err(|_| "ValueError")?;
                 self.syn("anchor_close", &subject, &suffix)?;
             }
             self.syn("values_row_close", &reference, ")")?;

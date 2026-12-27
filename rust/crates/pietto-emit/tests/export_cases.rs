@@ -18,8 +18,7 @@ pub(super) fn fixture(path: &str) -> PathBuf {
         .join(path)
 }
 
-pub(super) const SHAPE: &str =
-    "shape Row:\n    id: Int\n    name: Text\n\nsource rows: Row = postgres.table(\"app.items\")\n";
+pub(super) const SHAPE: &str = "shape Row:\n    id: Int\n    name: Text\n    id_key = unique(id)\nsource rows: Row = postgres.table(\"app.items\")\n";
 pub(super) const INT8: &str = r#"{"storage":{"kind":"pg_int8"},"nullable":false,"domain":{"kind":"int_range","min":"1","max":"1000"}}"#;
 pub(super) const TEXT: &str = r#"{"storage":{"kind":"pg_text"},"nullable":false,"domain":{"kind":"text","max_characters":64,"encoding":"UTF8","collation":"C","padding":"NO PAD"}}"#;
 
@@ -72,6 +71,54 @@ pub(super) fn project(modules: &[(&str, String)], sources: &[String]) -> PathBuf
 /// One module `m.pietto`: the `rows` source and `body`.
 pub(super) fn module(body: &str) -> Vec<(&'static str, String)> {
     vec![("m.pietto", format!("{SHAPE}\n{body}"))]
+}
+
+/// `m.pietto`, whose `report` and `counts` read a table and a source of `upstream`, which also
+/// declares a check block.
+pub(super) fn two_modules(upstream: &str) -> (Vec<(&str, String)>, Vec<String>) {
+    let base = format!(
+        "{SHAPE}\nexport (source rows, table kept)\n\ntable kept:\n    from rows\n    where id > 1\n    select id, name\n\ncheck positive:\n    from rows\n    ensure id > 0\n"
+    );
+    let reader = format!(
+        "from \"{upstream}\" import (source rows, table kept)\n
+query report:
+    from kept
+    where id != 5
+    select:
+        shown = name
+        both = id + id
+        place = row_number() window(partition by name order by id, name)
+        fixed = 1
+
+query counts:
+    from rows
+    group by name
+    select label = name, total = sum(id)
+"
+    );
+    let modules = vec![(upstream, base), ("m.pietto", reader)];
+    (modules, vec![rows(upstream, ITEMS)])
+}
+
+/// `m.pietto`, whose `joined` relies on a key of its source and on a check of `checks`, a module
+/// that no text it reads names.
+pub(super) fn covered_modules(checks: &str) -> (Vec<(&str, String)>, Vec<String>) {
+    let shape = SHAPE.replace(
+        "    name: Text\n",
+        "    name: Text\n    row_key = unique(id)\n",
+    );
+    let base = format!(
+        "{shape}\nrelationship Same(a: Row, b: Row):\n    a.id == b.id\n\nexport (source rows, relationship Same)\n"
+    );
+    let import = "from \"base.pietto\" import (source rows, relationship Same)\n";
+    let check = "check matched:\n    from rows\n    ensure any(Same(rows, r) for r in rows)\n";
+    let joined = "query joined:\n    let other = rows\n    from rows\n    inner join other on Same(rows, other)\n    select total = sum(rows.id)\n";
+    let modules = vec![
+        ("base.pietto", base),
+        (checks, format!("{import}\n{check}")),
+        ("m.pietto", format!("{import}\n{joined}")),
+    ];
+    (modules, vec![rows("base.pietto", ITEMS)])
 }
 
 pub(super) const ITEMS: (&str, &str) = ("app", "items");

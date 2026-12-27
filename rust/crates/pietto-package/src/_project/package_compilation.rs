@@ -9,6 +9,7 @@ use indexmap::IndexMap;
 use pietto_project_base::_project::path_trust::{ProjectFilesystemState, ProjectPhysicalIdentity};
 use pietto_project_core::_project::model::{
     ProjectConfigLoadResult, ProjectDiscoveryError, ProjectDiscoveryErrorKind, ProjectInput,
+    ProjectRootPackageActivation,
 };
 use pietto_project_core::_project::module_carrier::ProjectModuleIdentity;
 use pietto_project_core::_project::module_package_compilation::{
@@ -22,8 +23,9 @@ use sha2::{Digest, Sha256};
 
 use crate::_project::discovery::_SELECTED_STATUS;
 use crate::_project::package_load_plan::{
-    _build_package_load_plan_with, _dependency_prefix, _package_canonical_path, _package_catalog,
-    _package_coordinate, _package_project_path, LoadedPackage, same_package,
+    _build_package_load_plan_with, _build_unpinned_package_load_plan, _dependency_prefix,
+    _package_canonical_path, _package_catalog, _package_coordinate, _package_project_path,
+    LoadedPackage, PackageLoadPlan, same_package,
 };
 use crate::_project::package_loader::{_error, _load_root_package_with};
 use crate::_project::package_locator::_locate_root_package;
@@ -34,7 +36,7 @@ type Error = Arc<ProjectDiscoveryError>;
 
 /// `mount/path`, or `path` when the mount is `.`: a package-relative path made project-relative.
 /// Mounts and typed asset paths are normalized, so an asset's rebased path is its K.
-fn rebase(mount: &str, path: &str) -> String {
+pub(crate) fn rebase(mount: &str, path: &str) -> String {
     if mount == "." {
         path.to_owned()
     } else {
@@ -65,7 +67,7 @@ fn join(package_root: &Path, path: &str) -> PathBuf {
 
 /// The manifest's opened state and each asset's verified bytes and opened state, in manifest
 /// order.
-fn package_files(
+pub(crate) fn package_files(
     package: &LoadedPackage,
 ) -> (ProjectFilesystemState, Vec<(&[u8], ProjectFilesystemState)>) {
     match package {
@@ -97,31 +99,17 @@ struct Module<'a> {
     state: ProjectFilesystemState,
 }
 
-/// Locate, verify and plan the package tree of the schema-4 root `config_result` loaded, then
-/// mount it: the compilation and every module's verified snapshot, in K order. Every byte is
-/// read and verified once; nothing is parsed. Any failure stops the front half and returns
-/// every error of its step: the loader's kinds and texts (a dependency's prefixed), each
-/// package-relative `path` rebased onto the failing package's mount; a plan blocker as
-/// `project_path` with its rejection text at the declaring manifest's K; a dependency whose
-/// mount gives an asset no valid K (`../c:dep`) as `project_path` naming its occurrence, at the
-/// declaring package's directory joined to the path as written; two modules with one K, or one
-/// physical file that is an asset of two packages, as `project_path` naming both occurrences; a
-/// module that is not UTF-8 as the loader's `source_read` (a dependency's prefixed) at its K.
-/// `frames` counts Python frames as in [`crate::_project::config`].
+/// Locate, load and plan the package tree of the schema-4 root `config_result` loaded: the first
+/// step of [`load_package_compilation`], with its errors. Without `pinned` no pin is compared
+/// ([`_build_unpinned_package_load_plan`]), the root's own included.
 ///
 /// # Errors
-/// The front half's errors.
-#[allow(clippy::type_complexity)] // the frozen signature (PC0)
-pub fn load_package_compilation(
+/// The step's errors, each package-relative `path` rebased onto the failing package's mount.
+pub(crate) fn _load_package_plan(
     config_result: &ProjectConfigLoadResult,
+    pinned: bool,
     frames: u32,
-) -> Result<
-    (
-        Arc<ProjectPackageCompilation>,
-        Vec<Arc<ProjectTrustedSourceSnapshot>>,
-    ),
-    Vec<Arc<ProjectDiscoveryError>>,
-> {
+) -> Result<Arc<PackageLoadPlan>, Vec<Error>> {
     if !config_result.ok() {
         return Err(config_result.errors.clone());
     }
@@ -134,7 +122,15 @@ pub fn load_package_compilation(
         .as_ref()
         .and_then(|config| config.root_package.as_ref())
         .expect("AssertionError: root package activation");
-    let location = _locate_root_package(pinned_root, activation);
+    let activation = if pinned {
+        Arc::clone(activation)
+    } else {
+        Arc::new(ProjectRootPackageActivation {
+            sha256: None,
+            ..ProjectRootPackageActivation::clone(activation)
+        })
+    };
+    let location = _locate_root_package(pinned_root, &activation);
     let Some(located_root) = &location.located_root else {
         return Err(location.errors);
     };
@@ -162,8 +158,13 @@ pub fn load_package_compilation(
             .collect());
     };
 
-    let plan_result = _build_package_load_plan_with(root, frames.saturating_sub(1));
-    let Some(plan) = &plan_result.plan else {
+    let build = if pinned {
+        _build_package_load_plan_with
+    } else {
+        _build_unpinned_package_load_plan
+    };
+    let plan_result = build(root, frames.saturating_sub(1));
+    let Some(plan) = plan_result.plan else {
         let mount = plan_result.failed.as_ref().map_or(root_mount, |failed| {
             failed.occurrence.resolved_project_path.as_str()
         });
@@ -182,6 +183,35 @@ pub fn load_package_compilation(
         }));
         return Err(errors);
     };
+    Ok(plan)
+}
+
+/// Locate, verify and plan the package tree of the schema-4 root `config_result` loaded, then
+/// mount it: the compilation and every module's verified snapshot, in K order. Every byte is
+/// read and verified once; nothing is parsed. Any failure stops the front half and returns
+/// every error of its step: the loader's kinds and texts (a dependency's prefixed), each
+/// package-relative `path` rebased onto the failing package's mount; a plan blocker as
+/// `project_path` with its rejection text at the declaring manifest's K; a dependency whose
+/// mount gives an asset no valid K (`../c:dep`) as `project_path` naming its occurrence, at the
+/// declaring package's directory joined to the path as written; two modules with one K, or one
+/// physical file that is an asset of two packages, as `project_path` naming both occurrences; a
+/// module that is not UTF-8 as the loader's `source_read` (a dependency's prefixed) at its K.
+/// `frames` counts Python frames as in [`crate::_project::config`].
+///
+/// # Errors
+/// The front half's errors.
+#[allow(clippy::type_complexity)] // the frozen signature (PC0)
+pub fn load_package_compilation(
+    config_result: &ProjectConfigLoadResult,
+    frames: u32,
+) -> Result<
+    (
+        Arc<ProjectPackageCompilation>,
+        Vec<Arc<ProjectTrustedSourceSnapshot>>,
+    ),
+    Vec<Arc<ProjectDiscoveryError>>,
+> {
+    let plan = _load_package_plan(config_result, true, frames)?;
 
     let mut packages = Vec::new();
     let mut coordinates = Vec::new();

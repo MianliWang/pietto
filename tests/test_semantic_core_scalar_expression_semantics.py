@@ -4,6 +4,7 @@ from unittest.mock import ANY
 
 import pytest
 
+from _pietto_semantic_messages import aggregate_argument, untyped
 from _pietto_semantic_public import (
     Checked,
     check,
@@ -61,7 +62,7 @@ def test_invalid_bool_binary_reports_s2105_at_full_span() -> None:
     assert _diagnostics(semantic) == [
         (
             "PIE-S2105",
-            "Invalid operands for operator and: expected Bool operands",
+            'Invalid operands for operator and: expected Bool operands; a condition is a test: write `text != ""`',
         )
     ]
     _assert_diagnostic_span(semantic.diagnostics[0], semantic.source, "text and True")
@@ -73,7 +74,7 @@ def test_int_arithmetic_projection_has_semantic_and_ir_type() -> None:
         "    from rows\n"
         "    select:\n"
         "        value = count + 1\n"
-    ) == ("Int", "builtin", "unknown")
+    ) == ("Int", "builtin", "non_null")
 
 
 def test_mixed_numeric_projection_promotes_to_float() -> None:
@@ -81,8 +82,8 @@ def test_mixed_numeric_projection_promotes_to_float() -> None:
         SOURCE_PREFIX + "table projected:\n"
         "    from rows\n"
         "    select:\n"
-        "        value = count + 1.5\n"
-    ) == ("Float", "builtin", "unknown")
+        "        value = count + Float(1.5)\n"
+    ) == ("Float", "builtin", "non_null")
 
 
 def test_unary_numeric_projection_preserves_type_and_nullability() -> None:
@@ -100,7 +101,7 @@ def test_modulo_projection_requires_int_and_returns_int() -> None:
         "    from rows\n"
         "    select:\n"
         "        value = count % 2\n"
-    ) == ("Int", "builtin", "unknown")
+    ) == ("Int", "builtin", "non_null")
 
 
 def test_invalid_arithmetic_reports_s2105() -> None:
@@ -150,8 +151,18 @@ def test_unknown_children_suppress_s2105_cascades(body: str) -> None:
         ("f / n", "Float", '"f" / "n"', "`f` / `n`"),
         ("f / g", "Float", '"f" / "g"', "`f` / `g`"),
         ("age / 2", "Int", 'CAST("age" AS bigint) / 2', "`age` DIV 2"),
-        ("ratio / 2", "Float", '"ratio" / 2', "`ratio` / 2"),
-        ("n * 1.0 / m", "Float", '("n" * 1.0) / "m"', "(`n` * 1.0) / `m`"),
+        (
+            "ratio / 2",
+            "Float",
+            "\"ratio\" / CAST('2.0' AS pg_catalog.float8)",
+            "`ratio` / 2.0e0",
+        ),
+        (
+            "n * Float(1.0) / m",
+            "Float",
+            '("n" * CAST(\'1.0\' AS pg_catalog.float8)) / "m"',
+            "(`n` * 1.0e0) / `m`",
+        ),
         (
             "Float(n) / m",
             "Float",
@@ -206,12 +217,12 @@ def test_integer_division_truncates_and_widens_narrow_postgres_operands(
     select = "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */"
     divided = sql(source("mysql"), "mysql")["divided"]
     if value != "age / 2":
-        # A guard fails a zero divisor and, for a Float, a quotient that rounds to zero.
+        # A guard fails a zero divisor and a Float quotient that rounds to zero.
         guard, _, divided = divided.rpartition(" ELSE ")
         assert guard.startswith(f"{select}\n    CASE WHEN ")
-        is_float = type_name == "Float"
-        assert (" + CAST(4 AS SIGNED)" in guard and " * 1e0 / " in guard) == is_float
-        assert (" + CAST(5 AS SIGNED)" in guard) != is_float
+        zero = 4 if type_name == "Float" else 5
+        assert f" + CAST({zero} AS SIGNED)" in guard
+        assert (" * 1e0 / " in guard) is (type_name == "Float")
         mysql_sql = f"{mysql_sql} END"
         divided = f"{select}\n    {divided}"
     assert divided == f"{select}\n    {mysql_sql} AS `value`\nFROM `rows`"
@@ -249,9 +260,7 @@ def test_null_arithmetic_has_the_type_of_its_known_operand() -> None:
     # `where null + n`, whose SQL PostgreSQL rejects (`trim(bigint)` does not
     # exist), and MySQL divided `(null + n) / 2` with `/`. The result, always
     # null, is now of the type the operator gives two operands of that type,
-    # as for its typed twin `f1 % f1`, and with a `Decimal` operand a quotient
-    # is a number of unknown type (`got numeric`). The null itself is of the
-    # type it takes, so SQL writes it as a typed NULL, which keeps MySQL from
+    # as for its typed twin `f1 % f1`. The null itself is of the type it takes, so SQL writes it as a typed NULL, which keeps MySQL from
     # typing the result as DOUBLE. A scalar error caused by that typed NULL
     # stays specific inside count; bare NULL arithmetic still has the
     # unsupported aggregate shape, PIE-S2315.
@@ -287,7 +296,12 @@ def test_null_arithmetic_has_the_type_of_its_known_operand() -> None:
     )
 
     assert [(d.code, d.located.line, d.located.column, d.message) for d in refused] == [
-        ("PIE-S2202", 9, 11, "Expected Bool expression in where clause"),
+        (
+            "PIE-S2202",
+            9,
+            11,
+            "Expected Bool expression in where clause; a condition is a test: write `x != 0`",
+        ),
         (
             "PIE-S2104",
             12,
@@ -300,7 +314,7 @@ def test_null_arithmetic_has_the_type_of_its_known_operand() -> None:
             13,
             13,
             "Invalid argument type for function lower at position 1: "
-            "expected Text, got numeric",
+            "expected Text, got Decimal",
         ),
         (
             "PIE-S2105",
@@ -319,8 +333,7 @@ def test_null_arithmetic_has_the_type_of_its_known_operand() -> None:
             "PIE-S2315",
             19,
             13,
-            "Aggregate function count requires a direct field argument; "
-            "expression arguments are not supported yet",
+            aggregate_argument("count"),
         ),
     ]
     assert check(typed) == ()
@@ -361,7 +374,7 @@ def test_a_null_number_fits_beside_numbers_as_the_database_reads_it(
     # SQL writes each such NULL as a typed NULL, and one beside a `Float`
     # result as that `Float`, so the column has the type Pietto gives it.
     # The other operands of `coalesce` and `in` keep their typed twin's rule,
-    # `%` keeps its matching-known-type rule (Int or Float), and a
+    # `%` keeps its rule of two exact numbers or two Floats, and a
     # nullable numeric `def` parameter takes a NULL number of another numeric
     # type, the call typed with it in place as its SQL is, but no other one.
     source = _NULL_NUMBER_HEAD + (
@@ -370,12 +383,12 @@ def test_a_null_number_fits_beside_numbers_as_the_database_reads_it(
         "    from rows\n"
         "    let k = None + d\n"
         "    select:\n"
-        "        a = (None + d) + 1.5\n"
+        "        a = (None + d) + Float(1.5)\n"
         "        b = (None + d) % 2\n"
         "        c = -(None + d)\n"
         "        e = (None + fl) in (1, 2)\n"
         "        f = (None + d) if b else 1\n"
-        "        g = (None + n) if b else 1.5\n"
+        "        g = (None + n) if b else Float(1.5)\n"
         "        h = coalesce(None + fl, 1)\n"
         "        i = nullif(None + d, 1)\n"
         "        j = sign(None + fl)\n"
@@ -387,7 +400,7 @@ def test_a_null_number_fits_beside_numbers_as_the_database_reads_it(
     nullable = "nullable"
     assert [_type(item["type"]) for item in relation(source)["projections"]] == [
         ("Float", nullable),
-        ("Decimal", nullable),
+        ("Decimal", "nullable"),
         ("Decimal", nullable),
         ("Bool", nullable),
         ("Decimal", nullable),
@@ -408,25 +421,31 @@ def test_a_null_number_fits_beside_numbers_as_the_database_reads_it(
     )
     # An output of a computed Decimal has the digits of its type.
     typed = "pg_catalog.numeric" if connector == "postgres" else "DECIMAL"
+    one, half, two = (
+        f"CAST('{number}' AS pg_catalog.float8)"
+        if connector == "postgres"
+        else f"{number}e0"
+        for number in ("1.0", "1.5", "2.0")
+    )
     emitted = sql(source, connector)["accepted"]
     for written in (
-        "CAST((CAST(NULL AS {d}) + {q}d{q}) AS {f}) + 1.5",
-        "(CAST(NULL AS {d}) + {q}d{q}) % 2",
+        "CAST((CAST(NULL AS {d}) + {q}d{q}) AS {f}) + {half}",
+        "(CAST(NULL AS {d}) + {q}d{q}), 2) AS {t}(3, 2)) AS {q}b{q}",
         "-(CAST(NULL AS {d}) + {q}d{q})",
-        "(CAST(NULL AS {f}) + {q}fl{q}) IN (1, 2)",
+        "(CAST(NULL AS {f}) + {q}fl{q}) IN ({one}, {two})",
         "CASE WHEN {q}b{q} THEN (CAST(NULL AS {d}) + {q}d{q}) ELSE 1 END",
         "CASE WHEN {q}b{q} THEN CAST((CAST(NULL AS {i}) + {q}n{q}) AS {f}) "
-        "ELSE 1.5 END",
-        "COALESCE((CAST(NULL AS {f}) + {q}fl{q}), 1)",
+        "ELSE {half} END",
+        "COALESCE((CAST(NULL AS {f}) + {q}fl{q}), {one})",
         "NULLIF((CAST(NULL AS {d}) + {q}d{q}), 1)",
         "CAST(NULL AS {i}) + {q}n{q} AS {q}m{q}",
         "CAST(CAST(NULL AS {d}) + {q}d{q} AS {t}(11, 2)) AS {q}o{q}",
         "COALESCE(CAST((CAST(NULL AS {i}) + {q}n{q}) AS {f}), "
         "CAST((CAST(NULL AS {d}) + {q}d{q}) AS {f}), {q}fl{q})",
     ):
-        assert (
-            written.format(q=quote, i=integer, d=decimal, f=double, t=typed) in emitted
-        ), emitted
+        numbers = {"one": one, "half": half, "two": two}
+        types = {"i": integer, "d": decimal, "f": double, "t": typed}
+        assert written.format(q=quote, **types, **numbers) in emitted, emitted
 
     refused = check(
         _NULL_NUMBER_HEAD + f'source rows: Row = {connector}.table("rows")\n'
@@ -436,7 +455,7 @@ def test_a_null_number_fits_beside_numbers_as_the_database_reads_it(
         "    select:\n"
         "        a = lower(None + n)\n"
         '        b = (None + n) + "x"\n'
-        "        c = (None + fl) % 2\n"
+        "        c = (None + fl) % n\n"
         "        e = lower((None + d) + 1.5)\n"
         "        f = tn(None + n)\n"
         "        g = fn(n)\n"
@@ -445,7 +464,11 @@ def test_a_null_number_fits_beside_numbers_as_the_database_reads_it(
         "        j = d in (fl, None + n)\n"
     )
     assert [(d.code, d.located.line, d.message) for d in refused] == [
-        ("PIE-S2202", 15, "Expected Bool expression in where clause"),
+        (
+            "PIE-S2202",
+            15,
+            "Expected Bool expression in where clause; a condition is a test: write `x != 0`",
+        ),
         (
             "PIE-S2104",
             17,
@@ -462,7 +485,7 @@ def test_a_null_number_fits_beside_numbers_as_the_database_reads_it(
             "PIE-S2104",
             20,
             "Invalid argument type for function lower at position 1: "
-            "expected Text, got Float",
+            "expected Text, got Decimal",
         ),
         (
             "PIE-S2395",
@@ -484,16 +507,16 @@ def test_a_null_number_fits_beside_numbers_as_the_database_reads_it(
             "keys of one type",
         ),
         (
-            "PIE-S2104",
+            "PIE-S2105",
             24,
-            "Invalid argument types for function coalesce: expected same "
-            "canonical type",
+            "Invalid operands for function coalesce: a Decimal does not mix with a "
+            "Float, here Decimal and Float; write Float(d) for d",
         ),
         (
             "PIE-S2105",
             25,
-            "Invalid operands for operator in: expected same canonical "
-            "membership operands",
+            "Invalid operands for operator in: a Decimal does not mix with a "
+            "Float, here Decimal and Float; write Float(d) for d",
         ),
     ]
 
@@ -508,16 +531,18 @@ def test_a_null_number_fits_beside_numbers_as_the_database_reads_it(
         ("lower(None % age)", "lower", 1, "Text", "Int"),
         ('replace("x", None + n, "y")', "replace", 2, "Text", "Int"),
         ("trim(None + d)", "trim", 1, "Text", "Decimal"),
-        ("trim(None / d)", "trim", 1, "Text", "numeric"),
-        ("trim(abs(None / d))", "trim", 1, "Text", "numeric"),
-        ('replace(None / d, "x", "y")', "replace", 1, "Text", "numeric"),
-        ('replace(d / 2, None + n, "y")', "replace", 2, "Text", "Int"),
+        ("trim(None / d)", "trim", 1, "Text", "Decimal"),
+        ("trim(abs(None / d))", "trim", 1, "Text", "Decimal"),
+        ('replace(None / d, "x", "y")', "replace", 1, "Text", "Decimal"),
+        # The first argument that does not fit decides.
+        ('replace(None / d, n, "x")', "replace", 1, "Text", "Decimal"),
+        ("substr(None / d, None + n, 1)", "substr", 1, "Text", "Decimal"),
         # Each `add_months` signature, and a number where either takes its first argument.
-        ("add_months(day, None + 1.5)", "add_months", 2, "Int", "Float"),
-        ("add_months(at, None + 1.5)", "add_months", 2, "Int", "Float"),
-        ("add_months(None / d, 1)", "add_months", 1, "Date or Timestamp", "numeric"),
+        ("add_months(day, None + 1.5)", "add_months", 2, "Int", "Decimal"),
+        ("add_months(at, None + Float(1.5))", "add_months", 2, "Int", "Float"),
+        ("add_months(None / d, 1)", "add_months", 1, "Date or Timestamp", "Decimal"),
         ("year(None + n)", "year", 1, "Date or Timestamp", "Int"),
-        ("quarter(None / d)", "quarter", 1, "Date or Timestamp", "numeric"),
+        ("quarter(None / d)", "quarter", 1, "Date or Timestamp", "Decimal"),
         (
             "months_between(day, None + n)",
             "months_between",
@@ -564,9 +589,9 @@ def test_aggregate_keeps_the_scalar_error_from_typed_null_arithmetic(
 @pytest.mark.parametrize(
     ("argument", "scalar_error", "shape_error"),
     [
-        ("trim(None / 2.5) + x", True, False),
-        ("trim(x / 2.5)", False, True),
-        ("trim(1 / 2.5) + x", True, True),
+        ("trim(None / Float(2.5)) + x", True, False),
+        ("trim(x / Float(2.5))", False, True),
+        ("trim(1 / Float(2.5)) + x", True, True),
     ],
     ids=["typed-null", "unknown-field", "non-null"],
 )
@@ -586,7 +611,7 @@ def test_unknown_row_aggregate_keeps_the_actual_typed_null_error(
         expected.append(
             (
                 "PIE-S2315",
-                "Aggregate function count requires a direct field argument; expression arguments are not supported yet",
+                aggregate_argument("count"),
                 line,
                 13,
             )
@@ -613,7 +638,7 @@ def test_unknown_row_aggregate_null_error_follows_its_whole_let_argument(
         "table selected:\n"
         "    from rows\n"
         "\n"
-        "    let bad = trim(None / 2.5) + x\n"
+        "    let bad = trim(None / Float(2.5)) + x\n"
         "    let value = bad\n"
         + ("    group by x\n" if grouped else "")
         + "    select:\n        v = count(value)\n        field = x\n"
@@ -663,10 +688,8 @@ def test_unknown_row_null_arithmetic_checks_only_the_aggregate_form(
         'abs("x" if (None + n is None) else "y")',
         "trim(d / 2)",
         "trim(abs(d / 2))",
-        'replace(None / d, n, "x")',
-        "substr(None / d, None + n, 1)",
-        "trim((None / d) if lower(1) is None else (d / 2))",
-        'replace(None / d, (None + n) if lower(1) is None else n, "x")',
+        'replace(d / 2, None + n, "x")',
+        "substr(d / 2, None + n, 1)",
     ],
 )
 def test_unrelated_null_arithmetic_keeps_aggregate_shape_diagnostics(
@@ -683,10 +706,11 @@ def test_unrelated_null_arithmetic_keeps_aggregate_shape_diagnostics(
         + ("    group by id\n" if grouped else "")
         + f"    select:\n        v = count({argument})\n"
     )
+    way = None if argument == "None + n" else untyped("count")
     assert _located(check(source)) == [
         (
             "PIE-S2315",
-            "Aggregate function count requires a direct field argument; expression arguments are not supported yet",
+            aggregate_argument("count", way),
             10 if grouped else 9,
             13,
         )
@@ -715,7 +739,7 @@ def test_aggregate_null_division_error_follows_its_admitted_let_chain(
     assert _located(check(source)) == [
         (
             "PIE-S2104",
-            "Invalid argument type for function trim at position 1: expected Text, got numeric",
+            "Invalid argument type for function trim at position 1: expected Text, got Decimal",
             11,
             15,
         )
@@ -770,16 +794,7 @@ def test_null_arithmetic_preserves_aggregate_alias_arity_and_def_diagnostics(
     assert _located(check(source)) == expected
 
 
-def test_decimal_division_keeps_its_deferred_type_and_bare_sql() -> None:
-    # Byte-identical to main; Decimal division awaits a decision.
-    body = (
-        "    select:\n"
-        "        dd = d / e\n"
-        "        di = d / n\n"
-        "        id = n / d\n"
-        "        df = d / f\n"
-        "        fd = f / d\n"
-    )
+def test_a_decimal_quotient_is_a_decimal_beside_an_exact_number_alone() -> None:
     shape = (
         "shape Money:\n"
         "    n: Int\n"
@@ -787,24 +802,33 @@ def test_decimal_division_keeps_its_deferred_type_and_bare_sql() -> None:
         "    d: Decimal(10, 2)\n"
         "    e: Decimal(12, 4) | None\n"
     )
-    columns = ("dd", "di", "id", "df", "fd")
-    expected = ("d / e", "d / n", "n / d", "d / f", "f / d")
-    for connector, quote in (("postgres", '"'), ("mysql", "`")):
+    for connector in ("postgres", "mysql"):
         source = (
             shape
             + (f'source money: Money = {connector}.table("money")\n')
-            + "table divided:\n    from money\n"
-            + body
+            + "table divided:\n    from money\n    select:\n"
         )
-        assert check(source) == ()
-        assert output_types(source) == dict.fromkeys(columns, (None, "unknown"))
-        emitted = sql(source, connector)["divided"]
-        for column, division in zip(columns, expected, strict=True):
-            left, right = division.split(" / ")
-            assert (
-                f"    {quote}{left}{quote} / {quote}{right}{quote} "
-                f"AS {quote}{column}{quote}"
-            ) in emitted
+        exact = source + (
+            "        dd = d / e\n        di = d / n\n        id = n / d\n"
+            "        rest = d % e\n"
+        )
+        assert check(exact) == ()
+        columns = ("dd", "di", "id", "rest")
+        assert output_types(exact) == dict.fromkeys(columns, ("Decimal", "nullable"))
+        mixed = source + "        df = d / f\n        fd = f % d\n"
+        assert _located(check(mixed)) == [
+            (
+                "PIE-S2105",
+                f"Invalid operands for operator {operator}: a Decimal does not mix with "
+                f"a Float in `/` or `%`, here {operands}; write {way}",
+                line,
+                column,
+            )
+            for operator, operands, way, line, column in (
+                ("/", "Decimal and Float", "Float(d) / f", 10, 14),
+                ("%", "Float and Decimal", "f % Float(d)", 11, 14),
+            )
+        ]
 
 
 @pytest.mark.parametrize(
@@ -858,11 +882,10 @@ def test_division_with_a_decimal_alias_operand_stays_deferred() -> None:
 
 
 def test_a_decimal_quotient_is_refused_where_no_number_fits() -> None:
-    # Before: a quotient with a Decimal operand, of unknown type, passed every
-    # check below, and PostgreSQL rejects the SQL. It is a number whatever its
-    # type, so a use that takes no number is refused, also through a `let:`
-    # name, after arithmetic or in a `coalesce` or conditional, where a null
-    # takes its type; a use beside numbers passes.
+    # A quotient with a Decimal operand is a Decimal, so a use that takes no
+    # number is refused, also through a `let:` name, after arithmetic or in a
+    # `coalesce` or conditional, where a null takes its type; a use beside exact
+    # numbers passes.
     diagnostics = check(
         "shape Row:\n"
         "    id: Int\n"
@@ -903,27 +926,41 @@ def test_a_decimal_quotient_is_refused_where_no_number_fits() -> None:
         "        k = a / 2 + 1\n"
         "        b = abs(a / 2)\n"
         "        r = (a / 2) % 2\n"
-        "        s = q % 2.5\n"
-        "        j = q in (1, 2.5)\n"
+        "        s = q % 3\n"
+        "        j = q in (1, 2)\n"
         "        z = 1 if id > 1 else q\n"
-        "        x = Float(a / 2)\n"
         "        n = (q if id > 1 else None) + coalesce(q, None)\n"
     )
 
     operands = "Invalid operands for operator {}: expected {} operands"
+    compared = operands.format("{}", "comparable") + (
+        ", got Decimal and Text; compare a number with a number, such as an unquoted "
+        "literal"
+    )
     argument = (
-        "Invalid argument type for function {} at position 1: expected {}, got numeric"
+        "Invalid argument type for function {} at position 1: expected {}, got Decimal"
     )
     arguments = "Invalid argument types for function {}: expected same canonical {}"
     assert _located(diagnostics) == [
-        ("PIE-S2202", "Expected Bool expression in where clause", 11, 11),
+        (
+            "PIE-S2202",
+            "Expected Bool expression in where clause; a condition is a test: write `x != 0`",
+            11,
+            11,
+        ),
         ("PIE-S2105", operands.format("-", "numeric"), 14, 13),
         ("PIE-S2104", argument.format("lower", "Text"), 15, 13),
-        ("PIE-S2105", operands.format("==", "comparable"), 16, 13),
-        ("PIE-S2105", operands.format("like", "Text"), 17, 13),
+        ("PIE-S2105", compared.format("=="), 16, 13),
         (
             "PIE-S2105",
-            "Invalid operands for operator not: expected Bool operand",
+            "Invalid operands for operator /: a Decimal does not mix with a Float in "
+            "`/` or `%`, here Float and Decimal; write f / Float(a)",
+            17,
+            13,
+        ),
+        (
+            "PIE-S2105",
+            "Invalid operands for operator not: expected Bool operand; a condition is a test: write `x != 0`",
             18,
             13,
         ),
@@ -931,11 +968,11 @@ def test_a_decimal_quotient_is_refused_where_no_number_fits() -> None:
         ("PIE-S2105", operands.format("%", "Int"), 20, 13),
         ("PIE-S2105", operands.format("like", "Text"), 21, 13),
         ("PIE-S2105", operands.format("in", "same canonical membership"), 22, 13),
-        ("PIE-S2105", operands.format("between", "comparable"), 23, 13),
+        ("PIE-S2105", compared.format("between"), 23, 13),
         (
             "PIE-S2105",
             "Invalid operands for operator conditional: expected same canonical "
-            "branch types",
+            "branch types, got Text and Decimal",
             24,
             13,
         ),
@@ -943,27 +980,14 @@ def test_a_decimal_quotient_is_refused_where_no_number_fits() -> None:
         ("PIE-S2104", arguments.format("nullif", "comparable type"), 26, 13),
         ("PIE-S2104", argument.format("lower", "Text"), 27, 13),
         ("PIE-S2104", arguments.format("coalesce", "type"), 28, 13),
-        ("PIE-S2105", operands.format("==", "comparable"), 29, 13),
-        # Check passes it, but PostgreSQL converts only an Int to Float.
-        (
-            "PIE-S2385",
-            "Single-file SQL emission is unavailable because PostgreSQL emission "
-            "converts only a value known to be Int to Float or Text; this warning "
-            "does not change check's exit status, but emit-sql will refuse this "
-            "relation.",
-            43,
-            13,
-        ),
+        ("PIE-S2105", compared.format("=="), 29, 13),
     ]
 
 
 def test_abs_of_a_number_of_unknown_type_is_one() -> None:
-    # Before: `abs` of a Decimal quotient, or of a field of a source without a
-    # shape, was of unknown type, so `lower(abs(a / 2))` and
-    # `abs(a / 2) + "x"` passed check, and PostgreSQL rejects their SQL as it
-    # rejects `lower(a / 2)`. `abs` keeps its argument's type, which is a
-    # number, so it is a number of unknown type there; a use beside numbers
-    # passes, and `abs` of a call typed by its signature has that type.
+    # `abs` keeps its argument's type: a Decimal of a Decimal quotient, and a
+    # number of unknown type of a field of a source without a shape. A use beside
+    # numbers passes, and `abs` of a call typed by its signature has that type.
     diagnostics = check(
         "shape Row:\n"
         "    id: Int\n"
@@ -1001,7 +1025,7 @@ def test_abs_of_a_number_of_unknown_type_is_one() -> None:
     )
 
     argument = (
-        "Invalid argument type for function {} at position 1: expected {}, got numeric"
+        "Invalid argument type for function {} at position 1: expected {}, got {}"
     )
     assert _located(diagnostics) == [
         (
@@ -1010,7 +1034,7 @@ def test_abs_of_a_number_of_unknown_type_is_one() -> None:
             5,
             1,
         ),
-        ("PIE-S2104", argument.format("lower", "Text"), 12, 13),
+        ("PIE-S2104", argument.format("lower", "Text", "Decimal"), 12, 13),
         (
             "PIE-S2105",
             ANY,
@@ -1019,12 +1043,19 @@ def test_abs_of_a_number_of_unknown_type_is_one() -> None:
         ),
         (
             "PIE-S2105",
-            "Invalid operands for operator ==: expected comparable operands",
+            "Invalid operands for operator ==: expected comparable operands, got "
+            "Decimal and Text; compare a number with a number, such as an unquoted "
+            "literal",
             14,
             13,
         ),
-        ("PIE-S2104", argument.format("year", "Date or Timestamp"), 15, 13),
-        ("PIE-S2104", argument.format("lower", "Text"), 26, 13),
+        (
+            "PIE-S2104",
+            argument.format("year", "Date or Timestamp", "Decimal"),
+            15,
+            13,
+        ),
+        ("PIE-S2104", argument.format("lower", "Text", "numeric"), 26, 13),
         *[
             (
                 "PIE-S2105",
@@ -1053,7 +1084,8 @@ def test_numeric_conditional_branches_preserve_condition_error_suppression() -> 
         ("PIE-S2102", "Unknown field: missing", 7, 36),
         (
             "PIE-S2105",
-            "Invalid operands for operator conditional: expected same canonical branch types",
+            "Invalid operands for operator conditional: expected same canonical branch types, "
+            "got Decimal and Text",
             8,
             17,
         ),
@@ -1091,7 +1123,7 @@ def test_numeric_membership_with_null_keeps_its_boolean_result(
     assert _located(rejected) == [
         (
             "PIE-S2104",
-            "Invalid argument type for function abs at position 1: expected Int, Float or Decimal, got Bool",
+            "Invalid argument type for function abs at position 1: expected Int, Float, Decimal or Duration, got Bool",
             9,
             13,
         ),
@@ -1139,7 +1171,7 @@ def test_comparable_nonnumeric_null_membership_has_a_boolean_result(
         (*warning, 12, 25),
         (
             "PIE-S2104",
-            "Invalid argument type for function abs at position 1: expected Int, Float or Decimal, got Bool",
+            "Invalid argument type for function abs at position 1: expected Int, Float, Decimal or Duration, got Bool",
             13,
             20,
         ),

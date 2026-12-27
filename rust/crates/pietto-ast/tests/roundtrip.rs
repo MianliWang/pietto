@@ -42,7 +42,7 @@ fn fixtures() -> Vec<std::path::PathBuf> {
 #[test]
 fn fixtures_round_trip() {
     let paths = fixtures();
-    assert_eq!(paths.len(), 13);
+    assert_eq!(paths.len(), 15);
     let failures: Vec<String> = paths
         .iter()
         .filter_map(|path| {
@@ -62,13 +62,31 @@ fn fixtures_use_every_class() {
         seen.extend(ast.ids().map(|raw| ast.kind(raw)));
     }
     // ast_nodes.py at 10d55d6c has 90 dataclasses besides Span, Node and Expression; the
-    // check block (Q16a) adds CheckRuleDef.
-    assert_eq!(NodeKind::ALL.len(), 91);
+    // check block (Q16a) adds CheckRuleDef, and models (Q15) add ModelDef, ModelPathDef,
+    // ModelMemberDef and CallKeys; subtotals (Q20) add GroupingSets and GroupingSet.
+    assert_eq!(NodeKind::ALL.len(), 97);
     let missing: Vec<_> = NodeKind::ALL
         .iter()
         .filter(|kind| !seen.contains(*kind))
         .collect();
     assert!(missing.is_empty(), "{missing:?}");
+}
+
+#[test]
+fn field_visitor_keeps_an_absent_offset_without_adding_a_span() {
+    use pietto_ast::ast_nodes::{Node, WindowFrameBound, WindowFrameBoundKind};
+
+    let bound = Node::WindowFrameBound(WindowFrameBound {
+        kind: WindowFrameBoundKind::CurrentRow,
+        offset: None,
+    });
+    let mut fields = Vec::new();
+    bound.visit_fields(&mut |name, value| fields.push((name, value)));
+    assert_eq!(
+        fields,
+        [("kind", FieldValue::Leaf), ("offset", FieldValue::Leaf)]
+    );
+    assert_eq!(fields, bound.fields());
 }
 
 #[test]
@@ -195,6 +213,17 @@ fn inlined_arguments_and_sharing() {
     assert_ne!(copy, name);
     assert_eq!(ast.inlined_arguments(copy), [argument]);
     assert!(ast.inlined_arguments(name).is_empty());
+    let mut staged = ast.clone();
+    staged.share_argument(name, copy);
+    let staged_copy = staged
+        .replace_children(name.raw(), &mut |_, id| id)
+        .expect("copy");
+    let bare = Expr::of(&staged, staged_copy).expect("expression");
+    assert!(staged.inlined_arguments(bare).is_empty());
+    let offset = ast.append(staged);
+    let shared = Expr::of(&ast, name.raw().rebased(offset)).expect("expression");
+    assert_eq!(ast.inlined_arguments(shared), ast.inlined_arguments(copy));
+    assert!(ast.inlined_arguments(name).is_empty());
     assert_eq!(
         encode_document(&ast, Some(script.raw())).expect("encode"),
         before
@@ -236,6 +265,43 @@ fn replacement_source_survives_copy_and_append() {
     );
     assert_eq!(ast.replaced_literal(source.raw()), None);
     assert_eq!(ast.replaced_literal(same.raw().rebased(offset)), None);
+}
+
+#[test]
+fn a_literal_keeps_the_place_it_is_declared_at() {
+    use pietto_ast::ast_nodes::{Ast, Id, LiteralExpr, LiteralValue, Span};
+
+    let at = |line, occurrence| Span {
+        path: None,
+        line,
+        column: 1,
+        end_line: line,
+        end_column: 2,
+        occurrence,
+    };
+    let mut ast = Ast::new();
+    let body = ast.push(LiteralExpr {
+        span: at(1, 0),
+        value: LiteralValue::Int(1_i64.into()),
+    });
+    let mut moved = |literal: Id<LiteralExpr>, span| {
+        let copy = ast.replace_span(literal.raw(), span).expect("a copy");
+        ast.cast::<LiteralExpr>(copy).expect("a literal")
+    };
+    let copy = moved(body, at(1, 1));
+    let call = moved(copy, at(5, 2));
+    let nested = moved(call, at(9, 3));
+    let bound = ast
+        .replace_literal(nested, LiteralValue::Int(7_i64.into()))
+        .expect("replace");
+    let mut merged = Ast::new();
+    let offset = merged.append(ast.clone());
+    for literal in [call, nested, bound] {
+        assert_eq!(ast.declared_places(literal), [at(1, 0)]);
+        assert_eq!(merged.declared_places(literal.rebased(offset)), [at(1, 0)]);
+    }
+    // A copy of the text at its own place has moved nowhere.
+    assert!(ast.declared_places(body).is_empty());
 }
 
 #[test]

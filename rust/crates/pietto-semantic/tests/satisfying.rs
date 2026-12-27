@@ -246,7 +246,7 @@ fn satisfying_matches_the_oracle() {
                     format!("C {cfg} !")
                 }
             };
-            if got == *line {
+            if got == vectors::typed_since(line, &got) {
                 matched += 1;
             } else {
                 failures.push(format!("{dump}\n  oracle: {line}\n  rust:   {got}"));

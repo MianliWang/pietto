@@ -15,10 +15,12 @@ from _pietto_sql_emission_document import MYSQL_HINT
 _PREFIX = """shape Row:
     id: Int
     active: Bool | None
+    id_key = unique(id)
 shape Other:
     id: Int
     active: Bool | None
     threshold: Int
+    id_key = unique(id)
 source rows: Row = postgres.table("shop.rows")
 source others: Other = postgres.table("shop.others")
 relationship Matches(left: Row, right: Other):
@@ -109,7 +111,7 @@ def test_any_before_full_join_retains_the_existing_backend_boundary(
     select:
         id = after.id
 """,
-        (16,),
+        (18,),
     )
     assert result["artifacts"] == []
     assert [item["code"] for item in result["diagnostics"]] == ["PIE-B1000"]
@@ -372,7 +374,12 @@ _READS = (
         ("held", "inner join x on x.id == others.id", "", False),
         ("held", "right join x on x.id == others.id", "", False),
         # MySQL keeps a relation with a LIMIT as a table of its own.
-        ("held", "left join x on x.id == others.id", "\n    limit 3", False),
+        (
+            "held",
+            "left join x on x.id == others.id",
+            "\n    order by id\n    limit 3",
+            False,
+        ),
     ],
 )
 def test_mysql_compares_the_tests_of_a_relation_that_an_outer_join_extends(
@@ -521,7 +528,7 @@ def _hiding(name: str, cte: str, table: str) -> str:
         id = shadowed.id
         matched = any(candidate.id == shadowed.id for candidate in later)
 """,
-            (("q", 17, "later", "later"),),
+            (("q", 19, "later", "later"),),
             ("later",),
             id="main-from",
         ),
@@ -535,7 +542,7 @@ def _hiding(name: str, cte: str, table: str) -> str:
         a = any(candidate.id == rows.id for candidate in later)
         b = any(other.id == rows.id for other in shadowed)
 """,
-            (("q", 17, "later", "later"),),
+            (("q", 19, "later", "later"),),
             ("later",),
             id="any-over-source",
         ),
@@ -549,7 +556,7 @@ def _hiding(name: str, cte: str, table: str) -> str:
         id = rows.id
         matched = any(candidate.id == rows.id for candidate in later)
 """,
-            (("q", 17, "later", "later"),),
+            (("q", 19, "later", "later"),),
             ("later",),
             id="join-input",
         ),
@@ -570,7 +577,7 @@ query q:
         id = rows.id
         matched = any(candidate.id == rows.id for candidate in later)
 """,
-            (("later", 17, "prior", "prior"), ("q", 22, "prior", "prior")),
+            (("later", 19, "prior", "prior"), ("q", 24, "prior", "prior")),
             ("prior",),
             id="later-cte-body",
         ),
@@ -587,7 +594,7 @@ query q:
         id = shadowed.id
         matched = any(candidate.id == shadowed.id for candidate in later)
 """,
-            (("q", 18, "later", "later"),),
+            (("q", 20, "later", "later"),),
             ("later",),
             id="relation-named-like-its-table",
         ),
@@ -695,7 +702,7 @@ def test_an_any_chain_operand_emits_the_exists_of_each_comparison(
 
 
 _SOURCES = (
-    "shape Row:\n    id: Int\n    price: Int\n"
+    "shape Row:\n    id: Int\n    price: Int\n    id_key = unique(id)\n"
     'source items: Row = {d}.table("items")\n'
     'source orders: Row = {d}.table("orders")\n'
 )

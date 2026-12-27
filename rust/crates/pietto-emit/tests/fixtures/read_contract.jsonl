@@ -23,8 +23,8 @@
 {"error": ["emission_contract_read", "Emission contract path must be a normalized project-relative path.", null], "argument": "../outside.json"}
 {"error": ["emission_contract_read", "Emission contract path must be a normalized project-relative path.", null], "argument": ""}
 {"error": ["emission_contract_read", "Emission contract path must be a normalized project-relative path.", null], "argument": "."}
-{"error": ["emission_contract_read", "Emission contract file could not be opened inside the project root.", "missing.json"], "argument": "missing.json"}
-{"error": ["emission_contract_read", "Emission contract file could not be opened inside the project root.", "sub/missing.json"], "argument": "sub/missing.json"}
+{"error": ["emission_contract_read", "The project has no file missing.json. For a first contract, `pietto contract draft --project ROOT --dialect DIALECT --from catalog.json --emission-contract missing.json --write` writes one from catalog.json, the result of the query that `pietto contract snapshot-query --dialect DIALECT` prints.", "missing.json"], "argument": "missing.json"}
+{"error": ["emission_contract_read", "The project has no file sub/missing.json. For a first contract, `pietto contract draft --project ROOT --dialect DIALECT --from catalog.json --emission-contract sub/missing.json --write` writes one from catalog.json, the result of the query that `pietto contract snapshot-query --dialect DIALECT` prints.", "sub/missing.json"], "argument": "sub/missing.json"}
 {"error": ["emission_contract_read", "Emission contract file could not be opened inside the project root.", "contract.json/x"], "argument": "contract.json/x"}
 {"error": ["emission_contract_read", "Emission contract path must be a regular file.", "sub"], "argument": "sub"}
 {"error": ["emission_contract_read", "Emission contract path must be a regular file.", "sub/deeper"], "argument": "sub/deeper"}

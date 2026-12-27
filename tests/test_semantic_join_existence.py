@@ -433,12 +433,12 @@ def test_existing_left_fanout_remains_an_aggregate_risk(
     assert _project(tmp_path, source) == [
         (
             "PIE-S2333",
-            "Project relation semantic completion is unavailable: result (an aggregate "
+            "An aggregate "
             "may read rows repeated by JOIN r; match a unique key of r in `on`, "
             "use `any(...)` for an input that only filters rows, or aggregate in a "
-            "separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it)",
-            9,
-            1,
+            "separate query first; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it; to add a value once for each joined row instead, select `lines = count()` in that first query and sum the value times `lines`",
+            16,
+            17,
         )
     ]
 
@@ -550,7 +550,7 @@ def test_changed_right_producer_rebuilds_operative_type_evidence(
         else [
             (
                 "PIE-S2202",
-                "Expected Bool expression in ANY",
+                "Expected Bool expression in ANY; a condition is a test: write `r.flag != 0`",
                 18,
                 19 if kind == "anti" else 15,
             )
@@ -1051,7 +1051,7 @@ def test_any_never_reads_an_output_of_no_type(
             [
                 (
                     "PIE-S2105",
-                    "Invalid operands for operator *: expected numeric operands",
+                    "Invalid operands for operator *: expected numeric operands; write `concat(cat, cat)`",
                     9,
                 )
             ],
@@ -1385,6 +1385,80 @@ _JOINED = "    let other = rows\n    inner join other on rows.id == other.id\n"
 
 
 @pytest.mark.parametrize(
+    ("bindings", "predicate", "columns"),
+    (
+        ("    let ticket = rows.id\n", "ticket", [(15, 21), (49, 55)]),
+        (
+            _JOINED + "    let amount = rows.id + 1\n    let ticket = amount\n",
+            "ticket",
+            [(15, 21), (49, 55)],
+        ),
+        ("", "rows.id", [(15, 22), (50, 57)]),
+        ("    let ticket = rows.id != 0\n", "ticket", []),
+    ),
+)
+def test_project_window_keeps_each_any_predicate_span(
+    tmp_path: Path, bindings: str, predicate: str, columns: list[tuple[int, int]]
+) -> None:
+    prefix = _AGGREGATE_ANY_SOURCE + bindings
+    line = prefix.count("\n") + 1
+    source = (
+        prefix
+        + f"    where any({predicate} for a in rows) and not any({predicate} for b in rows)\n"
+        "    select rows.id, n = sum(rows.id * 2) window()\n"
+    )
+    message = f"Expected Bool expression in ANY; a condition is a test: write `{predicate} != 0`"
+    assert _project_spans(tmp_path, source) == [
+        ("PIE-S2202", message, line, start, line, end) for start, end in columns
+    ]
+
+
+def test_window_any_tests_share_the_row_of_a_valid_join(tmp_path: Path) -> None:
+    tail = (
+        "    where not any(other.id for a in rows) and any(rows.id for b in rows)\n"
+        "    select rows.id, n = sum(rows.id * 2) window()\n"
+    )
+    source = _AGGREGATE_ANY_SOURCE + _JOINED + tail
+    message = "Expected Bool expression in ANY; a condition is a test: write"
+    assert _project_spans(tmp_path, source) == [
+        ("PIE-S2202", f"{message} `other.id != 0`", 10, 19, 10, 27),
+        ("PIE-S2202", f"{message} `rows.id != 0`", 10, 51, 10, 58),
+    ]
+    # A failed JOIN leaves neither test an outer row to read.
+    failed = source.replace("on rows.id == other.id", "on rows.id")
+    assert _project_spans(tmp_path, failed) == [
+        (
+            "PIE-S2202",
+            "Expected Bool expression in JOIN ON; a condition is a test: write `rows.id != 0`",
+            9,
+            25,
+            9,
+            32,
+        )
+    ]
+
+
+def test_project_any_tests_before_a_join_are_independent(tmp_path: Path) -> None:
+    source = (
+        _AGGREGATE_ANY_SOURCE
+        + "    where any(rows.id for a in rows) and not any(rows.id for b in rows)\n"
+        + _JOINED
+        + "    select rows.id\n"
+    )
+    message = (
+        "Expected Bool expression in ANY; a condition is a test: write `rows.id != 0`"
+    )
+    expected = [
+        ("PIE-S2202", message, 8, 15, 8, 22),
+        ("PIE-S2202", message, 8, 50, 8, 57),
+    ]
+    assert _project_spans(tmp_path, source) == expected
+    # The JOIN cannot type its own read of the failed filter's row.
+    failed = source.replace("on rows.id == other.id", "on rows.id")
+    assert _project_spans(tmp_path, failed) == expected
+
+
+@pytest.mark.parametrize(
     ("body", "span"),
     (
         pytest.param(
@@ -1402,6 +1476,13 @@ _JOINED = "    let other = rows\n    inner join other on rows.id == other.id\n"
             "    select:\n        id = rows.id\n",
             (8, 19, 8, 44),
             id="where",
+        ),
+        pytest.param(
+            "    where any(count() > 0 for candidate in rows)\n"
+            + _JOINED
+            + "    select rows.id\n",
+            (8, 15, 8, 26),
+            id="before_join",
         ),
         pytest.param(
             "    let flag = any(count() > 0 for candidate in rows)\n"
@@ -1474,29 +1555,27 @@ source orders: Ord = postgres.table("orders")
 query q:
     from items
 """
+_PRICE = "Ambiguous field in ANY predicate: price; write items.price or o.price"
 
 
 @pytest.mark.parametrize(
-    ("tail", "project", "single_file"),
+    ("tail", "expected"),
     (
         pytest.param(
             "    where any(o.price == price for o in orders)\n    select:\n        id\n",
-            [("PIE-S2102", "Ambiguous field in ANY predicate: price", 12, 26)],
-            None,
+            [("PIE-S2102", _PRICE, 12, 26)],
             id="ambiguous_where",
         ),
         pytest.param(
             "    select:\n        id\n"
             "        f = any(o.price == price for o in orders)\n",
-            [("PIE-S2102", "Ambiguous field in ANY predicate: price", 14, 28)],
-            None,
+            [("PIE-S2102", _PRICE, 14, 28)],
             id="ambiguous_select",
         ),
         pytest.param(
             "    let f = any(o.price == price for o in orders)\n"
             "    select:\n        id\n        f\n",
-            [("PIE-S2102", "Ambiguous field in ANY predicate: price", 12, 28)],
-            None,
+            [("PIE-S2102", _PRICE, 12, 28)],
             id="ambiguous_let",
         ),
         pytest.param(
@@ -1510,29 +1589,246 @@ query q:
                     15,
                 )
             ],
-            None,
             id="unknown_field",
         ),
         pytest.param(
             "    where any(qty == 1 for o in orders)\n    select:\n        id\n",
-            [("PIE-S2334", "ANY predicate reference is unavailable.", 12, 15)],
             [],
             id="generator_only_bare_name",
+        ),
+        pytest.param(
+            "    let d = orders\n    inner join d on items.id == d.id\n"
+            "    where any(qty == 1 for o in orders)\n    select a = items.id\n",
+            [
+                (
+                    "PIE-S2102",
+                    "Ambiguous field in ANY predicate: qty; write d.qty or o.qty",
+                    14,
+                    15,
+                )
+            ],
+            id="joined_and_generator",
         ),
     ),
 )
 def test_a_project_any_read_resolves_bare_names_as_a_single_file_does(
     tmp_path: Path,
     tail: str,
-    project: list[tuple[str, str, int, int]],
-    single_file: list[tuple[str, str, int, int]] | None,
+    expected: list[tuple[str, str, int, int]],
 ) -> None:
-    # A bare name that both the outer row and the generator row have is
-    # ambiguous, and no row wins; before, a project read it from the outer
-    # row and emitted that SQL. A project reads a generator field only
-    # qualified, so a bare one stays refused.
+    # A bare name means the one visible row that has it, the generator's too; one that
+    # two rows have is ambiguous, and no row wins.
     source = _ANY_READ_SOURCE + tail
-    assert located(check(source).diagnostics) == (
-        project if single_file is None else single_file
+    assert located(check(source).diagnostics) == expected
+    assert _project(tmp_path, source) == expected
+
+
+@pytest.mark.parametrize(
+    ("negation", "binder"), (("", "x"), ("not ", "rows"), ("", "_pietto_any_1"))
+)
+def test_any_before_a_join_suggests_a_test_of_the_written_field(
+    tmp_path: Path, negation: str, binder: str
+) -> None:
+    field = f"{binder}.id"
+    source = (
+        _SHADOW_HEAD
+        + "    from rows\n"
+        + f"    where {negation}any({field} for {binder} in rows)"
+        + _JOIN_AFTER_WHERE
     )
-    assert _project(tmp_path, source) == project
+    root = cli_public.project(tmp_path, {"main.pietto": source})
+    suggestion = f"a condition is a test: write `{field} != 0`"
+    column = 15 + len(negation)
+    for target in (("main.pietto",), ("--project", ".")):
+        result = run("check", *target, "--format", "json", cwd=root)
+        assert result.code == 1 and result.err == b"", result
+        (error,) = result.json["diagnostics"]
+        assert error["code"] == "PIE-S2202"
+        assert error["message"] == f"Expected Bool expression in ANY; {suggestion}"
+        assert error["suggestion"] == suggestion
+        assert error["location"] == {
+            "path": "main.pietto",
+            "line": 6,
+            "column": column,
+            "end_line": 6,
+            "end_column": column + len(field),
+        }
+
+
+@pytest.mark.parametrize(
+    ("condition", "code", "message", "start", "end"),
+    (
+        (
+            "not any(x for x in rows)",
+            "PIE-S2335",
+            "JOIN ON reference is unknown: x",
+            19,
+            20,
+        ),
+        (
+            "any(x.missing == 1 for x in rows)",
+            "PIE-S2335",
+            "JOIN ON reference is unknown: x.missing",
+            15,
+            24,
+        ),
+        (
+            "any(id == 1 for x in rows)",
+            "PIE-S2335",
+            "JOIN ON reference is ambiguous: id; write rows.id or x.id",
+            15,
+            17,
+        ),
+        (
+            "any(id == 1 for rows in rows)",
+            "PIE-S2335",
+            "JOIN ON reference is ambiguous: id",
+            15,
+            17,
+        ),
+        (
+            "any(any(x.missing == 1 for y in rows) for x in rows)",
+            "PIE-S2102",
+            "Unknown or unavailable field in ANY predicate: x.missing",
+            19,
+            28,
+        ),
+        (
+            "any(any(id == 1 for y in rows) for x in rows)",
+            "PIE-S2102",
+            "Ambiguous field in ANY predicate: id; write rows.id, x.id or y.id",
+            19,
+            21,
+        ),
+    ),
+)
+def test_project_any_before_a_join_names_the_written_candidates(
+    tmp_path: Path, condition: str, code: str, message: str, start: int, end: int
+) -> None:
+    source = _SHADOW_HEAD + f"    from rows\n    where {condition}" + _JOIN_AFTER_WHERE
+    assert _project_spans(tmp_path, source) == [(code, message, 6, start, 6, end)]
+
+
+@pytest.mark.parametrize("before_join", (True, False))
+@pytest.mark.parametrize(
+    ("outer", "inner", "read", "choices"),
+    (
+        ("x", "x in orders", "floor", None),
+        ("x", "x in orders", "x.floor", None),
+        ("x", "x in orders", "id", "orders.id or x.id"),
+        ("orders", "y in customers", "customer_id", None),
+        ("orders", "y in customers", "orders.customer_id", None),
+        ("orders", "y in customers", "id", "orders.id or y.id"),
+    ),
+)
+def test_nested_any_sees_only_unshadowed_rows(
+    tmp_path: Path,
+    before_join: bool,
+    outer: str,
+    inner: str,
+    read: str,
+    choices: str | None,
+) -> None:
+    where = f"    where any(any({read} > 0 for {inner}) for {outer} in customers)\n"
+    join = (
+        "    inner join customers on orders.id == customers.id\n" if before_join else ""
+    )
+    source = (
+        _ANY_SOURCE
+        + "query q:\n    from orders\n"
+        + where
+        + join
+        + "    select orders.id\n"
+    )
+    message = (
+        f"Unknown or unavailable field in ANY predicate: {read}"
+        if choices is None
+        else f"Ambiguous field in ANY predicate: {read}; write {choices}"
+    )
+    expected = [("PIE-S2102", message, 14, 19, 14, 19 + len(read))]
+    assert _spans(source) == expected
+    assert _project_spans(tmp_path, source) == expected
+
+
+def test_nested_any_keeps_an_unshadowed_input_and_sibling_scope(tmp_path: Path) -> None:
+    source = (
+        _ANY_SOURCE
+        + """query q:
+    from orders
+    where any(any(customer_id == x.id for x in customers) for x in orders) and not any(any(x.floor == y.id for y in orders) for x in customers)
+    inner join customers on orders.id == customers.id
+    select orders.id
+"""
+    )
+    assert _project_spans(tmp_path, source) == []
+    sql = _sql(tmp_path, source)
+    assert '"orders"."customer_id" =' in sql
+    assert '"_pietto_any_2"."floor" =' in sql
+
+
+@pytest.mark.parametrize(
+    ("read", "reason", "tail"),
+    (
+        ("x.missing", "unknown: x.missing", ""),
+        ("id", "ambiguous: id; write items.id or x.id", ""),
+        (
+            "x.missing",
+            "unknown: x.missing",
+            "    where any(z.id == items.id for z in orders)\n",
+        ),
+    ),
+)
+def test_window_split_keeps_the_binder_before_a_join(
+    tmp_path: Path, read: str, reason: str, tail: str
+) -> None:
+    source = (
+        _ANY_READ_SOURCE + f"    where any({read} > 0 for x in orders)\n"
+        "    inner join orders on items.id == orders.id\n"
+        + tail
+        + "    select items.id, total = sum(items.id * 2) window()\n"
+    )
+    assert _project_spans(tmp_path, source) == [
+        ("PIE-S2335", f"JOIN ON reference is {reason}", 12, 15, 12, 15 + len(read))
+    ]
+
+
+@pytest.mark.parametrize(
+    ("read", "reason"),
+    (
+        ("floor", "unknown: floor"),
+        ("customers.floor", "unknown: customers.floor"),
+        ("later.floor", "forward: later.floor"),
+        ("id", "ambiguous: id"),
+    ),
+)
+def test_any_before_a_join_cannot_read_through_its_binder(
+    tmp_path: Path, read: str, reason: str
+) -> None:
+    source = (
+        _ANY_SOURCE + "query q:\n    from customers\n"
+        f"    where any({read} > 0 for customers in orders)\n"
+        "    let later = customers\n    cross join later\n    select customers.id\n"
+    )
+    expected = [
+        ("PIE-S2335", f"JOIN ON reference is {reason}", 14, 15, 14, 15 + len(read))
+    ]
+    assert _spans(source) == expected
+    assert _project_spans(tmp_path, source) == expected
+
+
+def test_any_before_a_join_reads_the_only_other_visible_field(tmp_path: Path) -> None:
+    source = (
+        _ANY_SOURCE
+        + """query q:
+    from customers
+    let other = customers
+    cross join other
+    where not any(floor > 0 for customers in orders)
+    cross join orders
+    select customers.id
+"""
+    )
+    assert _project_spans(tmp_path, source) == []
+    sql = _sql(tmp_path, source)
+    assert '"other"."floor" > 0' in sql
+    assert sql == _sql(tmp_path, source.replace("any(floor", "any(other.floor"))

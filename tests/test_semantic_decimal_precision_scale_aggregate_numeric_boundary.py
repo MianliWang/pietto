@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 
 from _pietto_semantic_public import Checked, checked, output_types, relation, run, sql
-from _pietto_semantic_messages import aggregate_argument, decimal_division, staging
+from _pietto_semantic_messages import aggregate_argument, staging
 
 
 def test_decimal_precision_scale_direct_aggregates_remain_logical_decimal() -> None:
@@ -22,7 +22,7 @@ def test_decimal_precision_scale_direct_aggregates_remain_logical_decimal() -> N
 
     assert checked(source).diagnostics == ()
     assert output_types(source) == {
-        "total": ("Decimal", "nullable"),
+        "total": ("Decimal", "non_null"),
         "average": ("Decimal", "nullable"),
         "smallest": ("Decimal", "nullable"),
         "largest": ("Decimal", "nullable"),
@@ -45,11 +45,11 @@ def test_decimal_precision_scale_aggregate_expressions_preserve_existing_boundar
     )
 
     assert output_types(source) == {
-        "decimal_total": ("Decimal", "nullable"),
+        "decimal_total": ("Decimal", "non_null"),
         "decimal_average": ("Decimal", "nullable"),
         "known_decimal_expression": ("Int", "non_null"),
     }
-    # Each argument is Decimal arithmetic of unknown nullability.
+    # Each argument is Decimal arithmetic. Only a sum has a value over no rows.
     assert [
         (
             aggregate["projection_name"],
@@ -63,39 +63,45 @@ def test_decimal_precision_scale_aggregate_expressions_preserve_existing_boundar
     ] == [
         (
             "decimal_total",
-            [("bounded_expression", ("Decimal", "unknown"))],
-            ("Decimal", "nullable"),
+            [("bounded_expression", ("Decimal", "non_null"))],
+            ("Decimal", "non_null"),
         ),
         (
             "decimal_average",
-            [("bounded_expression", ("Decimal", "unknown"))],
+            [("bounded_expression", ("Decimal", "non_null"))],
             ("Decimal", "nullable"),
         ),
         (
             "known_decimal_expression",
-            [("bounded_expression", ("Decimal", "unknown"))],
+            [("bounded_expression", ("Decimal", "non_null"))],
             ("Int", "non_null"),
         ),
     ]
     text = "\n".join(sql(source).values())
     assert (
-        'CAST(SUM(("amount" + "tax")) AS pg_catalog.numeric(32, 2)) AS "decimal_total"'
+        'CAST(COALESCE(SUM(("amount" + "tax")), 0) AS pg_catalog.numeric(32, 2)) AS "decimal_total"'
         in text
     )
-    assert 'AVG(("amount" - "tax")) AS "decimal_average"' in text
+    assert (
+        'CAST(round(div((SUM(("amount" - "tax")) * 10000000000000), '
+        'COUNT(("amount" - "tax"))) * 0.0000000000001, 12) AS pg_catalog.numeric(23, 12)) '
+        'AS "decimal_average"'
+    ) in text
 
 
-def test_only_a_sum_converts_to_the_digits_of_its_type() -> None:
-    for connector, dialect, total in (
+def test_a_sum_and_an_average_convert_to_the_digits_of_their_types() -> None:
+    for connector, dialect, total, average in (
         (
             "postgres.table",
             "postgres",
-            'CAST(SUM("amount") AS pg_catalog.numeric(31, 2)) AS "total"',
+            'CAST(COALESCE(SUM("amount"), 0) AS pg_catalog.numeric(31, 2)) AS "total"',
+            "AS pg_catalog.numeric(23, 12)) AS",
         ),
         (
             "mysql.table",
             "mysql",
-            "CAST(SUM(`amount`) AS DECIMAL(31, 2)) AS `total`",
+            "CAST(COALESCE(SUM(`amount`), 0) AS DECIMAL(31, 2)) AS `total`",
+            "/ COUNT((`amount` - `tax`)), 12) AS DECIMAL(23, 12)) AS",
         ),
     ):
         artifacts = sql(
@@ -112,10 +118,10 @@ def test_only_a_sum_converts_to_the_digits_of_its_type() -> None:
             dialect,
         )
 
-        # An average has the target's own digits until the language gives it some.
         text = "\n".join(artifacts.values())
         assert total in text
-        assert text.count("CAST(") == 1
+        assert average in text
+        assert text.count("CAST(") == 2
 
 
 def test_decimal_precision_scale_alias_aggregate_arguments_read_as_decimal() -> None:
@@ -133,10 +139,11 @@ def test_decimal_precision_scale_alias_aggregate_arguments_read_as_decimal() -> 
             "postgres.table",
             "postgres",
             "SELECT\n"
-            '    CAST(SUM("money") AS pg_catalog.numeric(31, 2)) AS "alias_total",\n'
-            '    AVG("money") AS "alias_average",\n'
+            '    CAST(COALESCE(SUM("money"), 0) AS pg_catalog.numeric(31, 2)) AS "alias_total",\n'
+            '    CAST(round(div((SUM("money") * 10000000000000), COUNT("money")) * 0.0000000000001, 12)'
+            ' AS pg_catalog.numeric(22, 12)) AS "alias_average",\n'
             '    MAX("money") AS "alias_largest",\n'
-            '    CAST(SUM(("money" + "amount")) AS pg_catalog.numeric(32, 2))'
+            '    CAST(COALESCE(SUM(("money" + "amount")), 0) AS pg_catalog.numeric(32, 2))'
             ' AS "alias_mixed"\n'
             'FROM "orders"',
         ),
@@ -144,10 +151,11 @@ def test_decimal_precision_scale_alias_aggregate_arguments_read_as_decimal() -> 
             "mysql.table",
             "mysql",
             "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
-            "    CAST(SUM(`money`) AS DECIMAL(31, 2)) AS `alias_total`,\n"
-            "    AVG(`money`) AS `alias_average`,\n"
+            "    CAST(COALESCE(SUM(`money`), 0) AS DECIMAL(31, 2)) AS `alias_total`,\n"
+            "    CAST(ROUND((SUM(`money`) + 0.0000000000000) / COUNT(`money`), 12)"
+            " AS DECIMAL(22, 12)) AS `alias_average`,\n"
             "    MAX(`money`) AS `alias_largest`,\n"
-            "    CAST(SUM((`money` + `amount`)) AS DECIMAL(32, 2)) AS `alias_mixed`\n"
+            "    CAST(COALESCE(SUM((`money` + `amount`)), 0) AS DECIMAL(32, 2)) AS `alias_mixed`\n"
             "FROM `orders`",
         ),
     ):
@@ -156,8 +164,10 @@ def test_decimal_precision_scale_alias_aggregate_arguments_read_as_decimal() -> 
         # The aggregate result is the logical, unparameterized Decimal the
         # alias's base type gives.
         assert output_types(source) == {
-            name: ("Decimal", "nullable")
-            for name in ("alias_total", "alias_average", "alias_largest", "alias_mixed")
+            "alias_total": ("Decimal", "non_null"),
+            "alias_average": ("Decimal", "nullable"),
+            "alias_largest": ("Decimal", "nullable"),
+            "alias_mixed": ("Decimal", "non_null"),
         }
         assert list(sql(source, dialect).values()) == [expected]
 
@@ -165,9 +175,7 @@ def test_decimal_precision_scale_alias_aggregate_arguments_read_as_decimal() -> 
 @pytest.mark.parametrize(
     ("projection", "function_name", "way"),
     [
-        # A `/` that reads a Decimal has no type; a literal alone is staged.
-        ("value = sum(amount / tax)", "sum", decimal_division("sum")),
-        ("value = sum(amount + 1)", "sum", None),
+        ("value = sum(amount / tax)", "sum", staging("sum")),
         ("value = sum(1.23)", "sum", staging("sum")),
         ("value = count(1)", "count", None),
     ],
@@ -190,27 +198,18 @@ def test_deferred_decimal_numeric_aggregate_boundaries_remain_s2315(
     assert _errors(result) == [("PIE-S2315", aggregate_argument(function_name, way))]
 
 
-@pytest.mark.parametrize(
-    ("projection", "expected_code"),
-    [
-        ("value = 1.0 + amount", "PIE-S2105"),
-    ],
-)
-def test_deferred_decimal_numeric_scalar_boundaries_remain_fail_closed(
-    projection: str,
-    expected_code: str,
-) -> None:
+def test_a_float_beside_a_decimal_remains_fail_closed() -> None:
     result = checked(
         _source(
             "postgres.table",
             "table decimal_values:\n"
             "    from orders\n"
             "    select:\n"
-            f"        {projection}\n",
+            "        value = Float(1.0) + amount\n",
         )
     )
 
-    assert [code for code, _ in _errors(result)] == [expected_code]
+    assert [code for code, _ in _errors(result)] == ["PIE-S2105"]
 
 
 def test_public_type_surfaces_still_have_no_precision_scale_fields() -> None:

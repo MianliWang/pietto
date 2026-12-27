@@ -18,7 +18,8 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-use indexmap::IndexMap;
+use indexmap::map::Entry;
+use indexmap::{IndexMap, IndexSet};
 use pietto_ast::ast_nodes::{Ast, Expr, SetOperationKind};
 
 use crate::_project::model::{
@@ -48,10 +49,12 @@ use crate::_project::project_ir_properties::{
 use crate::_project::project_ir_verification::{
     ProjectIRVerificationResult, derive_project_ir_topological_order,
 };
+use crate::_project::project_reliances::{declared, least};
 use crate::_project::project_row_keys::ProjectCandidateKeyFact;
 use crate::_project::project_row_keys::ProjectRowUniquenessStrength;
-use crate::_project::project_value_fds::Mask;
+use crate::_project::project_value_fds::{Mask, rule_incidents};
 use crate::py::Witness;
+use pietto_semantic::semantic::premises::Relied;
 
 /// One item of a key's or FD's `supports` (Python keeps the supporting objects). The kinds a
 /// reader inspects are typed: `_key_shape` walks keys, FDs and key facts to a UNIQUE's shape,
@@ -322,6 +325,8 @@ pub struct ProjectIROutputCandidateKey {
     pub alternative: bool,
     /// Where the key comes from. Not compared.
     pub provenance: ProjectIRFactProvenance,
+    /// The declared keys it rests on. Not compared.
+    pub relied: Relied,
 }
 crate::_project::project_ir::py_eq!(ProjectIROutputCandidateKey; output, determinants, strength);
 impl ProjectIROutputCandidateKey {
@@ -345,8 +350,17 @@ impl ProjectIROutputCandidateKey {
         strength: ProjectRowUniquenessStrength,
         supports: Vec<ProjectIRSupport>,
         provenance: ProjectIRFactProvenance,
+        relied: Relied,
     ) -> Arc<Self> {
-        Self::make_alt(output, determinants, strength, supports, false, provenance)
+        Self::make_alt(
+            output,
+            determinants,
+            strength,
+            supports,
+            false,
+            provenance,
+            relied,
+        )
     }
     pub(crate) fn make_alt(
         output: &ProjectIRRelationalRowOutput,
@@ -355,6 +369,7 @@ impl ProjectIROutputCandidateKey {
         supports: Vec<ProjectIRSupport>,
         alternative: bool,
         provenance: ProjectIRFactProvenance,
+        relied: Relied,
     ) -> Arc<Self> {
         let value = Self {
             output: output.clone(),
@@ -363,6 +378,7 @@ impl ProjectIROutputCandidateKey {
             supports,
             alternative,
             provenance,
+            relied,
         };
         value.__post_init__();
         Arc::new(value)
@@ -379,6 +395,8 @@ pub struct ProjectIROutputValueFD {
     pub supports: Vec<ProjectIRSupport>,
     /// Where the dependency comes from. Not compared.
     pub provenance: ProjectIRFactProvenance,
+    /// The declared keys it rests on. Not compared.
+    pub relied: Relied,
 }
 crate::_project::project_ir::py_eq!(
     ProjectIROutputValueFD; output, determinants, dependents, strength
@@ -412,6 +430,7 @@ impl ProjectIROutputValueFD {
         strength: ProjectRowUniquenessStrength,
         supports: Vec<ProjectIRSupport>,
         provenance: ProjectIRFactProvenance,
+        relied: Relied,
     ) -> Arc<Self> {
         let value = Self {
             output: output.clone(),
@@ -420,6 +439,7 @@ impl ProjectIROutputValueFD {
             strength,
             supports,
             provenance,
+            relied,
         };
         value.__post_init__();
         Arc::new(value)
@@ -452,9 +472,7 @@ crate::_project::project_ir::py_eq!(
 
 /// `sum(1 << positions[item] for item in items)`.
 fn _sum_mask(positions: &IndexMap<ValueClass, i64>, items: &[ValueClass]) -> Mask {
-    items.iter().fold(Mask::default(), |mask, item| {
-        mask.add(&Mask::bit(positions[item] as usize))
-    })
+    Mask::sum(items.iter().map(|item| positions[item] as usize))
 }
 
 /// py: `_project/project_ir_relational_properties.py:199`
@@ -474,7 +492,7 @@ impl ProjectIROutputValueClassSet {
             panic!("ValueError: Value-class set requires the exact FD universe.");
         }
         let mask = _sum_mask(&index.positions, &classes);
-        if !_selected(&index.universe, &mask).eq(classes.iter()) {
+        if !mask.selected(&index.universe).eq(classes.iter()) {
             panic!("ValueError: Value-class set must retain exact universe order.");
         }
         Arc::new(Self {
@@ -483,14 +501,6 @@ impl ProjectIROutputValueClassSet {
             mask,
         })
     }
-}
-
-fn _selected<'a, T>(universe: &'a [T], mask: &'a Mask) -> impl Iterator<Item = &'a T> {
-    universe
-        .iter()
-        .enumerate()
-        .filter(|(position, _)| mask.has(*position))
-        .map(|(_, item)| item)
 }
 
 /// py: `_project/project_ir_relational_properties.py:222`
@@ -666,6 +676,50 @@ impl ProjectIRProvidedIntrinsicGrain {
         })
     }
 
+    /// This grain at the output of the finished relation whose rows it describes, `relation`
+    /// naming them. Each proof about a JOIN uses an input's active factors all together, so what
+    /// the relation's own JOINs introduce ends here: a joined row is the one factor `relation`, a
+    /// grouped row is its group and a global row is none. A read then adds one factor, whatever
+    /// the relation reads. A grain without a JOIN factor stays as it is.
+    #[must_use]
+    pub fn finished(
+        self: &Arc<Self>,
+        relation: impl FnOnce() -> ProjectGrainFactorIdentity,
+    ) -> Arc<Self> {
+        use crate::_project::project_ir_joins::_is_join_factor;
+        let active = match &self.image {
+            // Its active factors are JOIN factors; a deferred image stays unexpanded.
+            GrainImage::Join(join) if join.has_active => vec![relation()],
+            GrainImage::Join(_) => Vec::new(),
+            GrainImage::Ready(facts) => {
+                if !(facts.factors.iter()).any(|factor| _is_join_factor(&factor.identity)) {
+                    return Arc::clone(self);
+                }
+                if facts.active.iter().any(_is_join_factor) {
+                    vec![relation()]
+                } else {
+                    facts.active.clone()
+                }
+            }
+        };
+        Self::make(
+            &self.output,
+            self.state,
+            active
+                .iter()
+                .map(|identity| {
+                    Arc::new(ProjectGrainDomainFactor {
+                        identity: identity.clone(),
+                    })
+                })
+                .collect(),
+            active,
+            Vec::new(),
+            self.origin_set.clone(),
+            self.witness.clone(),
+        )
+    }
+
     /// py: line 263
     pub fn __post_init__(&self) {
         self.validate(self.state);
@@ -802,7 +856,10 @@ impl ProjectIROutputRelationalProperties {
     /// py: line 294
     pub fn __post_init__(&self) {
         self.validate_row();
-        self.validate(&self.output);
+        // `indexed` checks deferred dependencies once something reads them.
+        if !self.fd_index_deferred() {
+            self.validate(&self.output);
+        }
     }
 
     pub fn make(
@@ -1073,7 +1130,7 @@ pub fn _singleton_classes(
         .collect()
 }
 
-type Images = IndexMap<ValueClass, Option<ValueClass>>;
+pub(crate) type Images = IndexMap<ValueClass, Option<ValueClass>>;
 
 /// py: `_project/project_ir_relational_properties.py:415`
 pub fn _preserving_classes(
@@ -1465,6 +1522,7 @@ pub fn grouped_key_classes(
                 supports.to_vec(),
                 true,
                 ProjectIRFactProvenance::EveryState,
+                Relied::default(),
             )
         })
         .collect();
@@ -1486,6 +1544,7 @@ pub fn grouped_key_classes(
                 supports.to_vec(),
                 true,
                 key.provenance,
+                key.relied.clone(),
             ));
         }
     }
@@ -1495,6 +1554,14 @@ pub fn grouped_key_classes(
 /// py: `_project/project_ir_relational_properties.py:746`: a JOIN pairs keys that are
 /// alternatives only while its pairs of keys number at most this.
 pub const JOIN_ALTERNATIVE_PAIRS: usize = 64;
+/// A JOIN that matches no key pairs every key of one side with every key of the other only
+/// while the pairs number at most this, past it one key of each, the first strict one if any:
+/// over a chain of such JOINs of inputs with `k` keys they would number `k` to the power of the
+/// JOINs. A key left out proves nothing, so a proof that needs it fails closed.
+pub const JOIN_KEY_PAIRS: usize = 4096;
+/// A relation with more keys than this leaves out the fact of a key that others lead to every
+/// class, until the key ends: a chain of JOINs would add one of each key at every JOIN.
+pub const CHAINED_KEYS: usize = 64;
 /// py: `_project/project_ir_relational_properties.py:749`: a grouping keys its groups by
 /// every choice only while the choices of all its keys number at most this.
 pub const GROUPED_KEY_CHOICES: usize = 64;
@@ -1545,18 +1612,16 @@ pub fn _key_choices<T: Clone>(options: &[Vec<T>]) -> Vec<Vec<T>> {
     result
 }
 
-/// py: `_project/project_ir_relational_properties.py:763`: `_frontier`'s test.
-pub fn _hides(
-    other: &ProjectIROutputCandidateKey,
-    fields: &[ValueClass],
-    strength: ProjectRowUniquenessStrength,
-) -> bool {
-    (!other.determinants.is_empty() || fields.is_empty())
-        && other
-            .determinants
-            .iter()
-            .all(|item| fields.iter().any(|field| Arc::ptr_eq(item, field)))
-        && (other.strength == ProjectRowUniquenessStrength::Strict || other.strength == strength)
+/// The declared keys of the stronger of two derivations of one fact, or of the first.
+fn _stronger(
+    first: (ProjectIRFactProvenance, &Relied),
+    other: (ProjectIRFactProvenance, &Relied),
+) -> Relied {
+    if other.0 > first.0 {
+        other.1.clone()
+    } else {
+        first.1.clone()
+    }
 }
 
 /// `set(left) == set(right)` over value classes (identity).
@@ -1580,83 +1645,276 @@ pub fn _frontier(
 /// The keys that no other key hides. For each key that `main` gave,
 /// `required` or else each of `keys` that is no alternative, from the
 /// smallest, one retained key that hides it is no alternative either.
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 pub fn _frontier_with(
     keys: &[Arc<ProjectIROutputCandidateKey>],
     required: Option<Vec<(Vec<ValueClass>, ProjectRowUniquenessStrength)>>,
 ) -> Vec<Arc<ProjectIROutputCandidateKey>> {
-    let mut merged: Vec<Arc<ProjectIROutputCandidateKey>> = Vec::new();
+    use ProjectRowUniquenessStrength::{Lax, Strict};
+
+    // A class set as bits, including each repeated determinant just once.
+    let mut named = IndexSet::new();
+    let mut bits = |items: &[ValueClass]| -> Mask {
+        (items.iter())
+            .map(|item| named.insert_full(Arc::as_ptr(item)).0)
+            .collect()
+    };
+    let mut merged: IndexMap<
+        (Mask, ProjectRowUniquenessStrength),
+        Arc<ProjectIROutputCandidateKey>,
+    > = IndexMap::new();
     for key in keys {
-        let existing = merged.iter().position(|item| {
-            item.output.is(&key.output)
-                && _same_class_set(&item.determinants, &key.determinants)
-                && item.strength == key.strength
-        });
-        match existing {
-            None => merged.push(key.clone()),
-            Some(position) => {
-                let supports = merged[position]
+        match merged.entry((bits(&key.determinants), key.strength)) {
+            Entry::Vacant(entry) => {
+                entry.insert(key.clone());
+            }
+            Entry::Occupied(mut entry) => {
+                let first = entry.get();
+                let supports = first
                     .supports
                     .iter()
                     .chain(&key.supports)
                     .cloned()
                     .collect();
-                merged[position] = ProjectIROutputCandidateKey::make_alt(
+                let value = ProjectIROutputCandidateKey::make_alt(
                     &key.output,
-                    merged[position].determinants.clone(),
+                    first.determinants.clone(),
                     key.strength,
                     supports,
-                    merged[position].alternative && key.alternative,
-                    merged[position].provenance.max(key.provenance),
+                    first.alternative && key.alternative,
+                    first.provenance.max(key.provenance),
+                    _stronger(
+                        (first.provenance, &first.relied),
+                        (key.provenance, &key.relied),
+                    ),
                 );
+                entry.insert(value);
             }
         }
     }
-    let mut retained: Vec<Arc<ProjectIROutputCandidateKey>> = merged
-        .iter()
-        .enumerate()
-        .filter(|(position, key)| {
-            #[allow(clippy::mutable_key_type)] // value classes hash by identity; no lock is read
-            let fields: HashSet<_> = key.determinants.iter().collect();
-            !merged.iter().enumerate().any(|(other_position, other)| {
-                other_position != *position
-                    && other.output.is(&key.output)
-                    // The key of at most one row hides no other key: a
-                    // NULL-extending JOIN drops it and keeps the others.
-                    && (!other.determinants.is_empty() || fields.is_empty())
-                    && other.determinants.iter().all(|item| fields.contains(item))
-                    && (other.strength == ProjectRowUniquenessStrength::Strict
-                        || other.strength == key.strength)
-            })
-        })
-        .map(|(_, key)| key.clone())
-        .collect();
-    let mut required = required.unwrap_or_else(|| {
-        merged
-            .iter()
-            .filter(|key| !key.alternative && !retained.iter().any(|kept| Arc::ptr_eq(kept, key)))
-            .map(|key| {
-                (
-                    _distinct_classes(key.determinants.iter().cloned()),
-                    key.strength,
-                )
-            })
+    // The key of at most one row hides no other key: a NULL-extending JOIN
+    // drops it and keeps the others.
+    let hides = |(other, other_strength): &(Mask, ProjectRowUniquenessStrength),
+                 (fields, strength): &(Mask, ProjectRowUniquenessStrength)| {
+        (!other.is_zero() || fields.is_zero())
+            && fields.covers(other)
+            && (*other_strength == Strict || other_strength == strength)
+    };
+    let required: Option<Vec<_>> = required.map(|items| {
+        let items = items.iter();
+        items
+            .map(|(item, strength)| (bits(item), *strength))
             .collect()
     });
-    required.sort_by_key(|(fields, _)| fields.len());
-    for (fields, strength) in &required {
-        let hiding: Vec<usize> = (0..retained.len())
-            .filter(|p| _hides(&retained[*p], fields, *strength))
-            .collect();
-        if !hiding.is_empty() && hiding.iter().all(|p| retained[*p].alternative) {
-            let mut key = (*retained[hiding[0]]).clone();
-            key.alternative = false;
-            retained[hiding[0]] = Arc::new(key);
+    // With at most two keys each has at most one other key to check.
+    let mut sizes = Vec::new();
+    if merged.len() > 2 {
+        sizes.extend(merged.keys().map(|(fields, _)| fields.count()));
+    }
+    let smallest = sizes.iter().copied().filter(|&size| size != 0).min();
+    let shortest: Vec<_> = merged
+        .keys()
+        .zip(&sizes)
+        .filter_map(|(key, &size)| (Some(size) == smallest).then_some(key))
+        .collect();
+    // A subset cannot share more fields with a fixed key than its superset does.
+    // For each overlap, find the smallest nonempty key with at most that overlap.
+    // Use a shortest key to keep the table small, and skip it for few wide keys.
+    let bounds = if let Some((width, (pivot, _))) = smallest.zip(shortest.first())
+        && (width as usize) < sizes.len()
+        && sizes.iter().any(|&n| n.saturating_sub(width) > 1)
+    {
+        let mut minimum = vec![u32::MAX; width as usize + 1];
+        for ((fields, _), &size) in merged.keys().zip(&sizes) {
+            if size != 0 {
+                let slot = &mut minimum[fields.intersection_count(pivot) as usize];
+                *slot = (*slot).min(size);
+            }
+        }
+        for i in 1..minimum.len() {
+            minimum[i] = minimum[i].min(minimum[i - 1]);
+        }
+        Some((pivot, minimum))
+    } else {
+        None
+    };
+    let mut start = 0;
+    let mut hidden = |index: usize, key: &(Mask, ProjectRowUniquenessStrength)| {
+        let Some(&size) = sizes.get(index) else {
+            return merged.keys().any(|other| other != key && hides(other, key));
+        };
+        let (fields, strength) = key;
+        // At equal size only the strict key on the very same set can hide a lax key.
+        if *strength == Lax && merged.contains_key(&(fields.clone(), Strict)) {
+            return true;
+        }
+        if fields.is_zero() || Some(size) == smallest {
+            return false;
+        }
+        // A JOIN often adds just one field. The only shorter keys that can
+        // hide the result are then the shortest nonempty keys.
+        if Some(size - 1) == smallest {
+            // Pairs with the same left key are adjacent. Try that key and
+            // its successor before the full scan in the original order.
+            let mut indices = (start..shortest.len()).take(2).chain(0..shortest.len());
+            if let Some(found) = indices.find(|&i| hides(shortest[i], key)) {
+                start = found;
+                return true;
+            }
+            return false;
+        }
+        if let Some((pivot, minimum)) = &bounds
+            && minimum[fields.intersection_count(pivot) as usize] >= size
+        {
+            return false;
+        }
+        merged
+            .keys()
+            .zip(&sizes)
+            .any(|(other, &n)| n < size && hides(other, key))
+    };
+    let mut retained = Vec::new();
+    let mut main = Vec::new();
+    for (index, (fields, key)) in merged.iter().enumerate() {
+        if !hidden(index, fields) {
+            retained.push((fields, key.clone()));
+        } else if required.is_none() && !key.alternative {
+            main.push(fields);
         }
     }
-    retained
+    if retained.iter().any(|(_, key)| key.alternative) {
+        if let Some(items) = &required {
+            main.extend(items);
+        }
+        main.sort_by_key(|(fields, _)| fields.count());
+        for fields in main {
+            let hiding: Vec<usize> = (0..retained.len())
+                .filter(|p| hides(retained[*p].0, fields))
+                .collect();
+            if !hiding.is_empty() && hiding.iter().all(|p| retained[*p].1.alternative) {
+                let mut key = (*retained[hiding[0]].1).clone();
+                key.alternative = false;
+                retained[hiding[0]].1 = Arc::new(key);
+            }
+        }
+    }
+    retained.into_iter().map(|(_, key)| key).collect()
+}
+
+/// The facts of `keys` over the other classes, added to `facts`. A closure uses the facts in
+/// their order, so a key adds none where facts over some of its own fields together give every
+/// class, as those of its two halves do for a pair of a JOIN that matches no key: they last as
+/// long as its own would. Facts that lead there through another class do not: a projection can
+/// drop that class, and a NULL-extending JOIN drops a fact over no column. They stand in for a
+/// key only past `CHAINED_KEYS` keys, and only until the key `ends`.
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+pub fn _add_key_facts(
+    output: &ProjectIRRelationalRowOutput,
+    classes: &[ValueClass],
+    keys: &[Arc<ProjectIROutputCandidateKey>],
+    facts: &mut Vec<Arc<ProjectIROutputValueFD>>,
+    ends: bool,
+) {
+    fn remaining<'a>(
+        classes: &'a [ValueClass],
+        fields: &'a Mask,
+    ) -> impl Iterator<Item = &'a ValueClass> {
+        classes
+            .iter()
+            .enumerate()
+            .filter_map(move |(position, class)| (!fields.has(position)).then_some(class))
+    }
+
+    let chained = !ends && keys.len() > CHAINED_KEYS;
+    let positions: IndexMap<ValueClass, i64> = classes.iter().cloned().zip(0..).collect();
+    let unique = positions.len() == classes.len();
+    let mask = |items: &[ValueClass]| -> Mask {
+        // Dependents often follow row order. Only an exact identity at a unique
+        // position can replace a lookup, including after a gap or reordering.
+        let mut next = 0;
+        items
+            .iter()
+            .map(|item| {
+                let position = if unique && classes.get(next).is_some_and(|c| Arc::ptr_eq(c, item))
+                {
+                    next
+                } else {
+                    positions[item] as usize
+                };
+                next = position + 1;
+                position
+            })
+            .collect()
+    };
+    let mut rules: Vec<(Mask, Mask)> = facts
+        .iter()
+        .map(|fact| (mask(&fact.determinants), mask(&fact.dependents)))
+        .collect();
+    for key in keys {
+        let fields = mask(&key.determinants);
+        let mut size = fields.count() as usize;
+        if size == classes.len() {
+            continue;
+        }
+        // `strict_output_fd_closure`, which every proof uses, reads no LAX fact: a LAX key that
+        // ends loses no proof, and past `CHAINED_KEYS` LAX facts may lead a LAX key on.
+        if ends && key.strength != ProjectRowUniquenessStrength::Strict {
+            continue;
+        }
+        let mut known = fields.clone();
+        loop {
+            for ((from, to), fact) in rules.iter().zip(facts.iter()) {
+                if fact.strength != ProjectRowUniquenessStrength::Strict
+                    && fact.strength != key.strength
+                {
+                    continue;
+                }
+                // Chaining already includes every direct rule, even for the empty key.
+                let applies = if chained {
+                    known.covers(from)
+                } else {
+                    fields.covers(from) && (!from.is_zero() || fields.is_zero())
+                };
+                if applies {
+                    known.union_with(to);
+                }
+            }
+            let previous = size;
+            size = known.count() as usize;
+            if !chained || size == previous || size == classes.len() {
+                break;
+            }
+        }
+        // The very fact stays: the two merge in `_key_fds`.
+        let stated = |((from, _), fact): (&(Mask, Mask), &Arc<ProjectIROutputValueFD>)| {
+            *from == fields
+                && fact.strength == key.strength
+                && fact.determinants == key.determinants
+                && fact.dependents.iter().eq(remaining(classes, &fields))
+        };
+        let covered = size == classes.len();
+        if covered && (ends || !rules.iter().zip(facts.iter()).any(stated)) {
+            continue;
+        }
+        // Many keys may end at once: each states only what the facts over its fields leave out.
+        let given = if ends { &known } else { &fields };
+        let dependents: Vec<_> = remaining(classes, given).cloned().collect();
+        rules.push((fields, mask(&dependents)));
+        facts.push(ProjectIROutputValueFD::make(
+            output,
+            key.determinants.clone(),
+            dependents,
+            key.strength,
+            vec![ProjectIRSupport::Key(key.clone())],
+            key.provenance,
+            key.relied.clone(),
+        ));
+    }
 }
 
 /// py: `_project/project_ir_relational_properties.py:550`
+///
+/// The `inherited` facts, then those of `keys` (`_add_key_facts`), each once.
 pub fn _key_fds(
     output: &ProjectIRRelationalRowOutput,
     classes: &[ValueClass],
@@ -1664,23 +1922,7 @@ pub fn _key_fds(
     inherited: Vec<Arc<ProjectIROutputValueFD>>,
 ) -> Vec<Arc<ProjectIROutputValueFD>> {
     let mut facts = inherited;
-    for key in keys {
-        let dependents: Vec<_> = classes
-            .iter()
-            .filter(|item| !key.determinants.contains(item))
-            .cloned()
-            .collect();
-        if !dependents.is_empty() {
-            facts.push(ProjectIROutputValueFD::make(
-                output,
-                key.determinants.clone(),
-                dependents,
-                key.strength,
-                vec![ProjectIRSupport::Key(key.clone())],
-                key.provenance,
-            ));
-        }
-    }
+    _add_key_facts(output, classes, keys, &mut facts, false);
     // Index by the exact merge identity; a merge keeps its first position.
     let mut merged: IndexMap<
         (
@@ -1710,6 +1952,10 @@ pub fn _key_fds(
                     .cloned()
                     .collect(),
                 existing.provenance.max(fact.provenance),
+                _stronger(
+                    (existing.provenance, &existing.relied),
+                    (fact.provenance, &fact.relied),
+                ),
             ),
         };
         merged.insert(identity, value);
@@ -1730,6 +1976,32 @@ pub fn _image_keys_and_fds(
     Vec<Arc<ProjectIROutputCandidateKey>>,
     Vec<Arc<ProjectIROutputValueFD>>,
 ) {
+    _require_images(incoming, classes, images);
+    let keys = _image_keys(
+        incoming,
+        output,
+        classes,
+        images,
+        support.as_ref(),
+        coalesced,
+    );
+    let fds = _image_fds(
+        &incoming.fds,
+        output,
+        classes,
+        images,
+        support.as_ref(),
+        coalesced,
+        &keys,
+    );
+    (keys, fds)
+}
+
+fn _require_images(
+    incoming: &ProjectIROutputRelationalProperties,
+    classes: &[ValueClass],
+    images: &Images,
+) {
     if images.len() != incoming.value_classes.len()
         || incoming
             .value_classes
@@ -1742,25 +2014,43 @@ pub fn _image_keys_and_fds(
     {
         panic!("ValueError: Relational property image requires exact class authority.");
     }
-    let retained_support = |item: ProjectIRSupport| match &support {
-        Some(support) => vec![item, ProjectIRSupport::Opaque(support.clone())],
-        None => vec![item],
-    };
-    let mapped = |values: &[ValueClass]| -> Vec<ValueClass> {
-        let values: Vec<_> = values
+}
+
+fn retained_support(item: ProjectIRSupport, support: Option<&Witness>) -> Vec<ProjectIRSupport> {
+    std::iter::once(item)
+        .chain(support.map(|support| ProjectIRSupport::Opaque(support.clone())))
+        .collect()
+}
+
+fn mapped(
+    values: &[ValueClass],
+    classes: &[ValueClass],
+    images: &Images,
+    coalesced: bool,
+) -> Vec<ValueClass> {
+    let values: Vec<_> = values
+        .iter()
+        .filter_map(|value| images[value].clone())
+        .collect();
+    if coalesced {
+        classes
             .iter()
-            .filter_map(|value| images[value].clone())
-            .collect();
-        if coalesced {
-            classes
-                .iter()
-                .filter(|value| values.contains(value))
-                .cloned()
-                .collect()
-        } else {
-            values
-        }
-    };
+            .filter(|value| values.contains(value))
+            .cloned()
+            .collect()
+    } else {
+        values
+    }
+}
+
+fn _image_keys(
+    incoming: &ProjectIROutputRelationalProperties,
+    output: &ProjectIRRelationalRowOutput,
+    classes: &[ValueClass],
+    images: &Images,
+    support: Option<&Witness>,
+    coalesced: bool,
+) -> Vec<Arc<ProjectIROutputCandidateKey>> {
     let transferred: Vec<_> = incoming
         .keys
         .iter()
@@ -1778,47 +2068,102 @@ pub fn _image_keys_and_fds(
             });
             ProjectIROutputCandidateKey::make_alt(
                 output,
-                mapped(&key.determinants),
+                mapped(&key.determinants, classes, images, coalesced),
                 if strict {
                     ProjectRowUniquenessStrength::Strict
                 } else {
                     key.strength
                 },
-                retained_support(ProjectIRSupport::Key(key.clone())),
+                retained_support(ProjectIRSupport::Key(key.clone()), support),
                 key.alternative,
                 key.provenance,
+                key.relied.clone(),
             )
         })
         .collect();
-    let keys = _frontier(&transferred);
-    let mapped_fds: Vec<_> = incoming
-        .fds
+    _frontier(&transferred)
+}
+
+/// The dependencies of the image: those of the incoming row whose determinants all stay, and
+/// those of the image's own `keys`.
+pub(crate) fn _image_fds(
+    facts: &[Arc<ProjectIROutputValueFD>],
+    output: &ProjectIRRelationalRowOutput,
+    classes: &[ValueClass],
+    images: &Images,
+    support: Option<&Witness>,
+    coalesced: bool,
+    keys: &[Arc<ProjectIROutputCandidateKey>],
+) -> Vec<Arc<ProjectIROutputValueFD>> {
+    let mapped_fds: Vec<_> = facts
         .iter()
-        .filter(|fact| {
-            let determinants = mapped(&fact.determinants);
-            fact.determinants.iter().all(|item| images[item].is_some())
-                && mapped(&fact.dependents)
-                    .iter()
-                    .any(|item| !determinants.contains(item))
-        })
-        .map(|fact| {
-            let determinants = mapped(&fact.determinants);
-            let dependents = mapped(&fact.dependents)
-                .into_iter()
-                .filter(|item| !coalesced || !determinants.contains(item))
-                .collect();
-            ProjectIROutputValueFD::make(
+        .filter(|fact| fact.determinants.iter().all(|item| images[item].is_some()))
+        .filter_map(|fact| {
+            let determinants = mapped(&fact.determinants, classes, images, coalesced);
+            let mut dependents = mapped(&fact.dependents, classes, images, coalesced);
+            if dependents.iter().all(|item| determinants.contains(item)) {
+                return None;
+            }
+            if coalesced {
+                dependents.retain(|item| !determinants.contains(item));
+            }
+            Some(ProjectIROutputValueFD::make(
                 output,
                 determinants,
                 dependents,
                 fact.strength,
-                retained_support(ProjectIRSupport::Fd(fact.clone())),
+                retained_support(ProjectIRSupport::Fd(fact.clone()), support),
                 fact.provenance,
-            )
+                fact.relied.clone(),
+            ))
         })
         .collect();
-    let fds = _key_fds(output, classes, &keys, mapped_fds);
-    (keys, fds)
+    _key_fds(output, classes, keys, mapped_fds)
+}
+
+/// The image of `source` over `output`, whose classes and grain are given. While nobody has read
+/// the dependencies of `source`, nor are those of the image computed before somebody reads them.
+pub fn imaged_properties(
+    source: &Arc<ProjectIROutputRelationalProperties>,
+    output: &ProjectIRRelationalRowOutput,
+    fields: Vec<Arc<ProjectIROutputFieldOccurrence>>,
+    classes: Vec<ValueClass>,
+    images: Images,
+    support: Option<Witness>,
+    grain: Arc<ProjectIRProvidedIntrinsicGrain>,
+) -> Arc<ProjectIROutputRelationalProperties> {
+    if !source.fd_index_deferred() {
+        let (keys, fds) = _image_keys_and_fds(source, output, &classes, &images, support, false);
+        return ProjectIROutputRelationalProperties::make(
+            output, fields, classes, keys, fds, grain,
+        );
+    }
+    _require_images(source, &classes, &images);
+    let keys = _image_keys(source, output, &classes, &images, support.as_ref(), false);
+    let dependencies = JoinDependencies::imaged(output, &classes, &keys, source, images, support);
+    let properties = ProjectIROutputRelationalProperties {
+        output: output.clone(),
+        fields,
+        value_classes: classes,
+        keys,
+        dependencies: OutputDependencies::Join(Arc::new(dependencies)),
+        grain,
+    };
+    properties.__post_init__();
+    Arc::new(properties)
+}
+
+/// The image of a JOIN's row in another plan: `source` with its classes, keys and dependencies
+/// over `output`.
+pub fn imaged_join_properties(
+    source: &Arc<ProjectIROutputRelationalProperties>,
+    output: &ProjectIRRelationalRowOutput,
+    grain: Arc<ProjectIRProvidedIntrinsicGrain>,
+) -> Arc<ProjectIROutputRelationalProperties> {
+    let fields = _field_occurrences(output);
+    let (classes, images) = _preserving_classes(source, output, &fields);
+    let support = Some(Witness::of(source));
+    imaged_properties(source, output, fields, classes, images, support, grain)
 }
 
 /// py: `_project/project_ir_relational_properties.py:668`
@@ -1847,17 +2192,10 @@ pub fn _compile_output_fd_index(
     };
     let strict_rules = rules(ProjectRowUniquenessStrength::Strict);
     let lax_rules = rules(ProjectRowUniquenessStrength::Lax);
-    // A carried bit past the universe (a repeated determinant) is skipped, as in Python.
-    let incidents = (0..universe.len())
-        .map(|position| {
-            strict_rules
-                .iter()
-                .enumerate()
-                .filter(|(_, rule)| rule.lhs_mask.has(position))
-                .map(|(rule_position, _)| rule_position as i64)
-                .collect()
-        })
-        .collect();
+    let incidents = rule_incidents(
+        universe.len(),
+        strict_rules.iter().map(|rule| &rule.lhs_mask),
+    );
     Arc::new(ProjectIROutputFDIndex {
         output: output.clone(),
         universe: universe.to_vec(),
@@ -1912,9 +2250,7 @@ fn _indexed_closure(
             continue;
         }
         closure_mask = closure_mask.or(&new_mask);
-        let derived: Vec<usize> = (0..size)
-            .filter(|position| new_mask.has(*position))
-            .collect();
+        let derived: Vec<usize> = new_mask.positions(size).collect();
         pending.extend(derived.iter().copied());
         witness.push((rule_position, derived));
     }
@@ -1962,7 +2298,7 @@ pub fn strict_output_fd_closure(
         .collect();
     let classes = ProjectIROutputValueClassSet::new(
         index,
-        _selected(&index.universe, &closure_mask).cloned().collect(),
+        closure_mask.selected(&index.universe).cloned().collect(),
     );
     Arc::new(ProjectIROutputStrictClosure {
         seed: seed.clone(),
@@ -2034,6 +2370,7 @@ pub fn _source_seed(
                 key.identity.strength,
                 vec![ProjectIRSupport::CandidateKeyFact(key.clone())],
                 ProjectIRFactProvenance::Declared,
+                declared(key),
             )
         })
         .collect();
@@ -2048,6 +2385,21 @@ pub fn _source_seed(
         Witness::of(origin),
     );
     (keys, grain)
+}
+
+/// Whether the GROUP BY of a table or query has several grouping sets.
+pub fn has_grouping_sets(
+    ast: &Ast,
+    definition: &crate::py::DefinitionOrValuesRelationDefEtcab6652,
+) -> bool {
+    use crate::py::DefinitionOrValuesRelationDefEtcab6652 as O;
+    use pietto_ast::ast_nodes::Definition as D;
+    let clause = match definition {
+        O::Definition(D::TableDef(id)) => ast.get(*id).group_by_clause,
+        O::Definition(D::QueryDef(id)) => ast.get(*id).group_by_clause,
+        _ => None,
+    };
+    clause.is_some_and(|clause| !ast.get(clause).grouping_sets.is_empty())
 }
 
 /// py: `_project/project_ir_relational_properties.py:825`
@@ -2198,6 +2550,9 @@ pub fn build_project_ir_relational_property_stage(
                     .find(|item| item.identity.operator.as_ref() == Some(&operator.node.r#ref))
                     .expect("StopIteration");
                 let mut dependencies = incoming.grain.dependencies.clone();
+                // A row stands in a group of each set, and a key shows None in the rows that
+                // total it: the groups have no key and give no dependency.
+                let several_sets = has_grouping_sets(ast, &context.semantic_facts.owner.definition);
                 let factors: Vec<_> = incoming
                     .grain
                     .factors
@@ -2222,8 +2577,12 @@ pub fn build_project_ir_relational_property_stage(
                         .collect();
                     // An input with no active grain factors, such as one global aggregate row,
                     // gives no dependency either way.
-                    if !incoming.grain.active.is_empty() {
-                        dependencies.push(_dependency(&incoming.grain.active, &active));
+                    if !incoming.grain.active.is_empty() && !several_sets {
+                        dependencies.push(_dependency(
+                            &incoming.grain.active,
+                            &active,
+                            Relied::default(),
+                        ));
                     }
                     let group_fields: Vec<_> = context
                         .semantic_facts
@@ -2232,8 +2591,10 @@ pub fn build_project_ir_relational_property_stage(
                         .filter(|fact| fact.role.value() == "group_key")
                         .flat_map(|fact| fact.target_fields.iter())
                         .collect();
-                    if !incoming.grain.active.is_empty()
-                        && incoming.keys.iter().any(|key| {
+                    let grouped: Vec<_> = incoming
+                        .keys
+                        .iter()
+                        .filter(|key| {
                             key.strength == ProjectRowUniquenessStrength::Strict
                                 && key.determinants.iter().all(|determinant| {
                                     group_fields.iter().any(|target| {
@@ -2244,15 +2605,20 @@ pub fn build_project_ir_relational_property_stage(
                                     })
                                 })
                         })
+                        .cloned()
+                        .collect();
+                    if !incoming.grain.active.is_empty()
+                        && !several_sets
+                        && let Some(relied) = least(&grouped)
                     {
-                        dependencies.push(_dependency(&active, &incoming.grain.active));
+                        dependencies.push(_dependency(&active, &incoming.grain.active, relied));
                     }
                     let (members, key_inputs, links, compared) =
                         _group_key_members(ast, context, &fields, incoming);
                     let (classes, keys) = grouped_key_classes(
                         &output,
                         &fields,
-                        members.as_deref(),
+                        members.as_deref().filter(|_| !several_sets),
                         &key_inputs,
                         incoming,
                         &[
@@ -2281,12 +2647,17 @@ pub fn build_project_ir_relational_property_stage(
                 (classes, keys, fds, grain)
             }
             Some(incoming) => {
-                let (classes, images) =
-                    if operator.kind == ProjectIRLogicalOperatorKind::FinalProjection {
-                        _projection_images(ast, incoming, &operator, &output, &fields)
-                    } else {
-                        _preserving_classes(incoming, &output, &fields)
-                    };
+                // The rows of a window step have the SELECT items, as those of the projection do.
+                let selects = matches!(
+                    operator.kind,
+                    ProjectIRLogicalOperatorKind::WindowEvaluation
+                        | ProjectIRLogicalOperatorKind::FinalProjection
+                );
+                let (classes, images) = if selects {
+                    _projection_images(ast, incoming, &operator, &output, &fields)
+                } else {
+                    _preserving_classes(incoming, &output, &fields)
+                };
                 let (keys, fds) =
                     _image_keys_and_fds(incoming, &output, &classes, &images, None, false);
                 let grain = incoming.grain.preserving(
@@ -2330,10 +2701,12 @@ pub fn build_project_ir_relational_property_stage(
 fn _dependency(
     determinants: &[ProjectGrainFactorIdentity],
     dependents: &[ProjectGrainFactorIdentity],
+    relied: Relied,
 ) -> Arc<ProjectGrainDependencyFact> {
     let fact = ProjectGrainDependencyFact {
         determinants: determinants.to_vec(),
         dependents: dependents.to_vec(),
+        relied,
     };
     fact.__post_init__();
     Arc::new(fact)
@@ -2391,12 +2764,12 @@ fn _factor_sum(
     positions: &IndexMap<ProjectGrainFactorIdentity, i64>,
     items: &[ProjectGrainFactorIdentity],
 ) -> Mask {
-    items.iter().fold(Mask::default(), |mask, item| {
+    Mask::sum(items.iter().map(|item| {
         let Some(position) = positions.get(item) else {
             panic!("ValueError: Comparison factor set requires its exact domain.");
         };
-        mask.add(&Mask::bit(*position as usize))
-    })
+        *position as usize
+    }))
 }
 
 /// py: `_project/project_ir_relational_properties.py:1068`
@@ -2413,7 +2786,7 @@ impl ProjectIRGrainComparisonFactorSet {
         factors: Vec<ProjectGrainFactorIdentity>,
     ) -> Arc<Self> {
         let mask = _factor_sum(&domain.positions, &factors);
-        if !_selected(&domain.factors, &mask).eq(factors.iter()) {
+        if !mask.selected(&domain.factors).eq(factors.iter()) {
             panic!("ValueError: Comparison factor set must follow domain order.");
         }
         Arc::new(Self {
@@ -2444,7 +2817,7 @@ pub fn _indexed_grain_closure(
         .collect();
     let size = domain.factors.len();
     let (closure_mask, steps) = _indexed_closure(
-        (0..size).filter(|position| seed_mask.has(*position)),
+        seed_mask.positions(size),
         seed_mask,
         &rules,
         &domain.incidents,
@@ -2564,16 +2937,7 @@ pub fn _comparison_domain(
             })
         })
         .collect();
-    let incidents = (0..factors.len())
-        .map(|position| {
-            rules
-                .iter()
-                .enumerate()
-                .filter(|(_, rule)| rule.lhs_mask.has(position))
-                .map(|(rule_position, _)| rule_position as i64)
-                .collect()
-        })
-        .collect();
+    let incidents = rule_incidents(factors.len(), rules.iter().map(|rule| &rule.lhs_mask));
     Arc::new(ProjectIRGrainComparisonDomain {
         factors,
         facts,
@@ -2606,7 +2970,7 @@ pub fn _direction(
     };
     let closure = ProjectIRGrainComparisonFactorSet::new(
         domain,
-        _selected(&domain.factors, &closure_mask).cloned().collect(),
+        closure_mask.selected(&domain.factors).cloned().collect(),
     );
     let status = if closure.mask.covers(&requested.mask) {
         ProjectIRGrainDirectionStatus::Proven
@@ -2922,6 +3286,7 @@ pub fn with_distinct_row_key(
         ProjectRowUniquenessStrength::Strict,
         vec![support],
         ProjectIRFactProvenance::EveryState,
+        Relied::default(),
     );
     let mut keys = properties.keys.clone();
     keys.push(key);
@@ -2949,6 +3314,7 @@ pub fn with_distinct_row_key(
                     }
                     let mut key = (**old).clone();
                     key.provenance = merged.provenance;
+                    key.relied = merged.relied.clone();
                     Arc::new(key)
                 })
                 .collect(),
@@ -2997,6 +3363,7 @@ pub fn with_fixed_classes(
                     supports,
                     key.alternative,
                     key.provenance,
+                    key.relied.clone(),
                 )
             })
         })
@@ -3061,6 +3428,7 @@ pub fn with_at_most_one_row(
         ProjectRowUniquenessStrength::Strict,
         vec![support],
         ProjectIRFactProvenance::EveryState,
+        Relied::default(),
     );
     let fds = _key_fds(
         output,

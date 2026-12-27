@@ -25,7 +25,7 @@ _MY_STDDEV = "STDDEV_SAMP(`score`)"
         (
             "sum(amount) * 100 / count()",
             "Int",
-            "unknown",
+            "nullable",
             f"({_SUM} * 100) / COUNT(*)",
             "CASE WHEN COUNT(*) = 0 AND (SUM(`amount`) * 100) IS NOT NULL "
             "THEN CAST(9223372036854775807 AS SIGNED) + CAST(5 AS SIGNED) ELSE "
@@ -35,7 +35,7 @@ _MY_STDDEV = "STDDEV_SAMP(`score`)"
             "round(avg(price), 2)",
             "Decimal",
             "nullable",
-            'round(AVG("price"), 2)',
+            'round(div((SUM("price") * 1000), COUNT("price")) * 0.001, 2)',
             "ROUND(AVG(`price`), 2)",
         ),
         (
@@ -48,22 +48,22 @@ _MY_STDDEV = "STDDEV_SAMP(`score`)"
         (
             "sum(amount) + sum(amount)",
             "Int",
-            "unknown",
+            "non_null",
             f"{_SUM} + {_SUM}",
             "SUM(`amount`) + SUM(`amount`)",
         ),
-        ("count() + 1", "Int", "unknown", "COUNT(*) + 1", "COUNT(*) + 1"),
+        ("count() + 1", "Int", "non_null", "COUNT(*) + 1", "COUNT(*) + 1"),
         (
             "count_distinct(customer_id) + 1",
             "Int",
-            "unknown",
+            "non_null",
             'COUNT(DISTINCT "customer_id") + 1',
             "COUNT(DISTINCT `customer_id`) + 1",
         ),
         (
             "min(amount) + 1",
             "Int",
-            "unknown",
+            "nullable",
             'CAST(MIN("amount") AS bigint) + 1',
             "MIN(`amount`) + 1",
         ),
@@ -71,7 +71,7 @@ _MY_STDDEV = "STDDEV_SAMP(`score`)"
             "year(min(created_at))",
             "Int",
             "nullable",
-            'CAST(EXTRACT(YEAR FROM MIN("created_at")) AS bigint)',
+            "CAST(date_part('year', MIN(\"created_at\")) AS bigint)",
             "CAST(YEAR(MIN(`created_at`)) AS SIGNED)",
         ),
         (
@@ -84,6 +84,35 @@ _MY_STDDEV = "STDDEV_SAMP(`score`)"
             f"CASE WHEN ABS({_MY_STDDEV} - TRUNCATE({_MY_STDDEV}, 0)) >= 0.5 "
             f"THEN TRUNCATE({_MY_STDDEV}, 0) + CASE WHEN {_MY_STDDEV} < 0 "
             f"THEN -1.0 ELSE 1.0 END ELSE TRUNCATE({_MY_STDDEV}, 0) END",
+        ),
+        (
+            "sum(amount) if count() > 1 else 0",
+            "Int",
+            "non_null",
+            f"CASE WHEN (COUNT(*) > 1) THEN {_SUM} ELSE 0 END",
+            "CASE WHEN (COUNT(*) > 1) THEN SUM(`amount`) ELSE 0 END",
+        ),
+        (
+            "max(amount) if count() > 1 else None",
+            "Int",
+            "nullable",
+            'CASE WHEN (COUNT(*) > 1) THEN MAX("amount") ELSE NULL END',
+            "CASE WHEN (COUNT(*) > 1) THEN MAX(`amount`) ELSE NULL END",
+        ),
+        ("count() > 1", "Bool", "non_null", "COUNT(*) > 1", "COUNT(*) > 1"),
+        (
+            "max(amount) is not None",
+            "Bool",
+            "non_null",
+            'MAX("amount") IS NOT NULL',
+            "MAX(`amount`) IS NOT NULL",
+        ),
+        (
+            "count() in (1, 2) or not (count() > 1)",
+            "Bool",
+            "non_null",
+            "(COUNT(*) IN (1, 2)) OR (NOT (COUNT(*) > 1))",
+            "(COUNT(*) IN (1, 2)) OR (NOT (COUNT(*) > 1))",
         ),
     ],
 )
@@ -118,6 +147,9 @@ def test_scalar_aggregate_results_keep_types_and_every_leaf(
     (artifact,) = run.json["artifacts"]
     quote = '"' if dialect == "postgres" else "`"
     projection = postgres if dialect == "postgres" else mysql
+    if not grouped:  # over no rows a sum is 0, and a group has a row
+        for call in (_SUM, "SUM(`amount`)"):
+            projection = projection.replace(call, f"COALESCE({call}, 0)")
     assert f"\n    {projection} AS {quote}value{quote}\n" in artifact["sql"]
 
 
@@ -163,7 +195,13 @@ def test_a_window_reads_the_keys_beside_only_composed_aggregates_or_group_tests(
     assert run.code == 0, run.out
     assert [artifact["name"] for artifact in run.json["artifacts"]] == ["other", "q"]
     sql = run.json["artifacts"][1]["sql"].replace("`", '"')
-    assert 'RANK() OVER (ORDER BY "status" ASC)' in sql
+    # MySQL groups and sorts by the key's bytes, and reads the key itself by ANY_VALUE.
+    key = (
+        'ANY_VALUE("status") COLLATE utf8mb4_0900_bin'
+        if dialect == "mysql"
+        else '"status"'
+    )
+    assert f"RANK() OVER (ORDER BY {key} ASC)" in sql
     assert 'GROUP BY\n    "status"' in sql
 
 
@@ -171,11 +209,9 @@ def test_a_window_reads_the_keys_beside_only_composed_aggregates_or_group_tests(
 @pytest.mark.parametrize(
     "window", ["", "        place = rank() window(order by kind)\n"]
 )
-def test_a_decimal_quotient_refuses_only_its_own_query_also_beside_a_window(
+def test_a_quotient_of_a_decimal_aggregate_emits_also_beside_a_window(
     window: str, dialect: str, tmp_path: Path
 ) -> None:
-    """A quotient of a Decimal aggregate has no type, so no SQL. Beside a window it
-    ended the file's emission with PIE-I1000, where its aggregates have a type."""
     source = (
         "shape Sale:\n    kind: Text\n    price: Decimal(9, 2)\n\n"
         f'source sales: Sale = {dialect}.table("sales")\n\n'
@@ -184,34 +220,35 @@ def test_a_decimal_quotient_refuses_only_its_own_query_also_beside_a_window(
         f"        kind\n        mean = sum(price) / count()\n{window}"
     )
     run = cli_public.emit_sql(tmp_path, source, dialect, "--format", "json")
-    assert (run.code, run.codes) == (1, ["PIE-B1000"]), run.out
-    assert [artifact["name"] for artifact in run.json["artifacts"]] == ["other"]
+    assert (run.code, run.codes) == (0, []), run.out
+    name, quote = (
+        ("DECIMAL", "`") if dialect == "mysql" else ("pg_catalog.numeric", '"')
+    )
+    sql = run.json["artifacts"][1]["sql"]
+    assert f"AS {name}(38, 12)) AS {quote}mean{quote}" in sql
+    assert ("RANK()" in sql) == bool(window)
 
 
-@pytest.mark.parametrize(
-    ("total", "expected"),
-    [
-        # A window reads no composed output, also beside a direct aggregate.
-        ("coalesce(sum(amount), 0)", ("PIE-S2102", "Unknown field: total")),
-        # A refused composition reports nothing about the window beside it.
-        ("coalesce(sum(amount), amount)", ("PIE-S2310", "Aggregate composition")),
-    ],
-)
-def test_a_window_over_a_composed_aggregate_is_refused_at_check(
-    total: str, expected: tuple[str, str], tmp_path: Path
-) -> None:
+def test_a_window_reads_a_composed_aggregate(tmp_path: Path) -> None:
     source = _GROUPED.format(dialect="postgres")
-    source += f"        status\n        total = {total}\n"
+    source += "        status\n        total = coalesce(sum(amount), 0)\n"
     source += "        place = rank() window(order by total)\n"
 
-    for command in ("check", "emit-sql"):
-        path = cli_public.source(tmp_path, source)
-        options = ("--dialect", "postgres") if command == "emit-sql" else ()
-        run = cli_public.run(
-            command, path.name, *options, "--format", "json", cwd=tmp_path
-        )
-        ((code, message),) = [
-            (d["code"], d["message"]) for d in run.json["diagnostics"]
-        ]
-        assert (run.code, code) == (1, expected[0])
-        assert message.startswith(expected[1])
+    run = cli_public.emit_sql(tmp_path, source, "postgres")
+    assert run.code == 0, run
+    assert 'RANK() OVER (ORDER BY "total" ASC) AS "place"' in run.text
+    assert "HAVING" not in run.text and run.text.count("GROUP BY") == 1
+
+
+def test_a_refused_composition_reports_nothing_about_the_window_beside_it(
+    tmp_path: Path,
+) -> None:
+    source = _GROUPED.format(dialect="postgres")
+    source += "        status\n        total = coalesce(max(amount), amount)\n"
+    source += "        place = rank() window(order by total)\n"
+
+    for run in (
+        cli_public.check(tmp_path, source),
+        cli_public.emit_sql(tmp_path, source, "postgres", "--format", "json"),
+    ):
+        assert (run.code, run.codes) == (1, ["PIE-S2318"])

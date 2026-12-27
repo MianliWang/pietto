@@ -17,10 +17,14 @@ to read the guides, examples and reference in a browser without a server.
 | Select a database | [One payment report on four targets](payments/README.md) · [Feature overview](capabilities.md) | [Numbers and precision](numeric-types.md) · [Target versions and evidence](spec/support-matrix-v1.md#targets-and-accepted-releases) |
 | Investigate a refusal | [Check and emission by mode](capabilities.md) | [Check a project query against its target](spec/capability-report-v1.md) |
 | See what a column reads | [Column lineage](spec/lineage-v1.md) · [Readers of a field](project-package.md#column-lineage) | Lineage reports what the check resolved; it reads no database, and an emission contract only for physical names. |
+| Count each order once alongside its lines | [Model orders and lines](models.md) · [Run the example](models.md#run-the-five-reports) | [When groups overlap](models.md#can-i-add-the-groups) · [Model rules](language.md#models-paths-and-measures) |
+| See the models of a project | [Semantic catalog](spec/semantic-catalog-v1.md) | `describe` reports what the check proved; it reads no database. |
+| Ask a model for its measures without writing a query | [Request](spec/request-v1.md) | `emit-sql --request` writes the SQL of a JSON document; it runs nothing. |
+| Find rows that break a rule | [Declare a check](language.md#data-rules) · [Its SQL](language.md#the-sql-of-data-rules) | `emit-sql FILE --kind check`, or `--project ROOT --all --kind check`, writes one count and one row query for each rule; you run them. `--name QUERY` selects [the rules that a query relies on](language.md#the-rules-that-a-query-relies-on). |
 | Inspect a proposed database change | [Write a change block](language.md#change-blocks) | `emit-change` emits a review artifact. Check the actual catalog, permissions, effects and rollback plan separately. |
 | Use Python | [Compile SQL](spec/python-compile-api-v1.md) · [Run read-only queries](execution.md) · [Exchange data](interop.md) | [Route requirements](spec/support-matrix-v1.md#execution-routes) |
 | Integrate with other tools | [Export a dbt project](spec/dbt-export-v1.md) · [Export Cube models](spec/cube-export-v1.md) | Confirm the supported target, tool version and generated files. |
-| Assess an old report | [Draft a contract](spec/contract-snapshot-v1.md) · [Import selected SQL](../tools/pietto-review/IMPORT.md) · [Compare the original and candidate](references/legacy-query-review.md) | [Build the separate review tools](../tools/pietto-review/README.md) from a matching checkout. Confirm the draft against the original schema. |
+| Assess an old report | [Draft a contract](spec/contract-snapshot-v1.md) · [Import selected SQL](import.md) · [Import a dbt project](import.md#convert-a-dbt-project) · [Compare the original and candidate](references/legacy-query-review.md) | Confirm the draft against the original schema. |
 
 A successful `check` establishes facts about the source. SQL emission can
 still fail for a particular dialect or contract. Execution and result

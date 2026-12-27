@@ -513,11 +513,27 @@ pub fn build_managed_batch(
     rows: &Value,
     limits: &BatchLimits,
 ) -> Result<ManagedBatch, Raise> {
+    managed_batch(
+        binding,
+        _build_owned_batch_with_usage(binding, rows, limits)?,
+        limits,
+    )
+}
+
+/// A batch of this process ([`crate::_project::project_arrow_result::BatchBuilder`]) as its
+/// receiver manages it.
+///
+/// # Errors
+/// The binding's refusals.
+pub fn managed_batch(
+    binding: &Arc<ArrowResultBinding>,
+    (batch, usage): (RecordBatch, (i64, i64)),
+    limits: &BatchLimits,
+) -> Result<ManagedBatch, Raise> {
     let captured = _capture(binding)?;
-    let (batch, usage) = _build_owned_batch_with_usage(binding, rows, limits)?;
     Ok(ManagedBatch::_initialize(
         captured,
-        Carrier::from(batch),
+        Carrier::from(&batch),
         None,
         *limits,
         usage,

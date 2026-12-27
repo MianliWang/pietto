@@ -154,6 +154,68 @@ fn test_private_carriers_are_frozen_slotted_with_exact_enums_and_sidecar() {
     );
 }
 
+#[test]
+fn shape_field_positions_skip_constraints_and_retain_exact_type_sites() {
+    let (stages, semantic) = semantic_project(
+        "shape_field_sites",
+        &[(
+            "main.pietto",
+            "shape First:
+    id: Int
+    by_id = unique(id)
+    amount: Int
+    positive = check(amount >= 0)
+    other: Int
+shape Second:
+    id: Int
+",
+        )],
+    );
+    let facts = facts(&semantic);
+    let types = semantic.module_type_source_resolutions.as_ref().unwrap();
+    let resolutions = &types.environments[0].type_resolutions;
+    let expected = [
+        ("First", 0, 2),
+        ("First", 1, 4),
+        ("First", 2, 6),
+        ("Second", 0, 8),
+    ];
+    assert_eq!(facts.references.len(), expected.len());
+    assert_eq!(resolutions.len(), expected.len());
+    for (index, (name, position, line)) in expected.into_iter().enumerate() {
+        let reference = &resolutions[index].reference;
+        let attribution = &facts.references[index];
+        assert_eq!(reference.owner.identity.declared_name, name);
+        assert_eq!(reference.member_position, position);
+        assert_eq!(stages.ast.get(reference.type_expr).span.line, line);
+        assert!(Arc::ptr_eq(&attribution.owner_occurrence, &reference.owner));
+        assert_eq!(
+            attribution.identity.role,
+            ProjectModuleReferenceRole::ShapeFieldType
+        );
+        assert_eq!(attribution.identity.member_position, position);
+        assert_eq!(attribution.site.raw(), reference.type_expr.raw());
+    }
+
+    // Same spelling, different AST sites within one shape and across shapes.
+    for index in [1, 3] {
+        let mut reference = (*resolutions[index].reference).clone();
+        reference.type_expr = resolutions[0].reference.type_expr;
+        assert_py_err!(
+            reference.__post_init__(&stages.ast),
+            ValueError,
+            "retained AST site"
+        );
+        let mut attribution = (*facts.references[index]).clone();
+        attribution.site = facts.references[0].site;
+        assert_py_err!(
+            attribution.__post_init__(&stages.ast),
+            ValueError,
+            "retained site"
+        );
+    }
+}
+
 /// tests/test_project_module_attribution_dependency_origin_provenance_lineage.py::test_module_import_dependencies_retain_every_graph_evidence_occurrence
 #[test]
 fn test_module_import_dependencies_retain_every_graph_evidence_occurrence()

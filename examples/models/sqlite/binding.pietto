@@ -1,0 +1,11 @@
+from "types.pietto" import shape Nation, shape Customer, shape Order, shape Line
+
+source nation: Nation = sqlite.table("nation")
+
+source customer: Customer = sqlite.table("customer")
+
+source orders: Order = sqlite.table("orders")
+
+source lineitem: Line = sqlite.table("lineitem")
+
+export source nation, source customer, source orders, source lineitem

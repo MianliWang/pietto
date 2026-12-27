@@ -1,0 +1,1 @@
+{"artifact":null,"blockers":[],"cli_errors":[{"kind":"project_root","message":"Project root does not exist or is not accessible.","path":null}],"diagnostics":[],"format":"pietto.sql-emission.v1","status":"INPUT_REJECTED"}

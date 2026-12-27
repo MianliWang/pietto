@@ -3,7 +3,7 @@
 //! names it), built from the same source text, forged the same way and refused the same way.
 
 #[path = "forge_l5fp_plan1/common.rs"]
-mod lane;
+pub mod lane;
 
 #[path = "forge_l5fp_plan1/test_execution_compiled_families.rs"]
 mod test_execution_compiled_families;

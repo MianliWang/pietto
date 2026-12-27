@@ -14,7 +14,8 @@
     clippy::enum_variant_names
 )] // Python names kept (RS-6)
 
-use std::sync::{Arc, LazyLock};
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use pietto_ast::ast_nodes::{Ast, Definition, Expr, Id, WhereClause};
 use pietto_diag::errors::{Diagnostic, Severity};
@@ -22,6 +23,7 @@ use pietto_semantic::semantic::aggregates::{
     contains_semantic_aggregate, invalid_context_diagnostic,
 };
 use pietto_semantic::semantic::expressions::TypeMap;
+use pietto_semantic::semantic::join_rows::{Answer, UseSet};
 use pietto_semantic::semantic::predicate_checks::_check_bool_expression;
 
 use crate::_project::project_completion::{
@@ -323,6 +325,8 @@ pub struct ProjectConcreteJoinedRowFilter {
     pub refused: Option<Arc<ProjectNonConcreteJoinedRowFilter>>,
     pub joined_semantics: Joined,
     pub fields: Vec<Arc<ProjectJoinedRowFieldSemantics>>,
+    /// What its WHERE can be, by the inputs that are NULL-extended and those that may be.
+    pub(crate) where_answers: Mutex<HashMap<(UseSet, UseSet), Arc<Answer>>>,
 }
 impl PartialEq for ProjectConcreteJoinedRowFilter {
     /// Python identity (`eq=False` or a plain class).
@@ -446,6 +450,7 @@ impl ProjectConcreteJoinedRowFilter {
             diagnostics,
             retention_effects,
             refused,
+            where_answers: Mutex::default(),
         })
     }
 }

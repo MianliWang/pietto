@@ -1,61 +1,26 @@
-//! `tests/test_sql_grouped.py`: a guarded MySQL SUM column forged in the emission graph, and
-//! MySQL cells forced past their laws or refused by a later check (Python `monkeypatch` on the
-//! builder, the `forge-hooks` end-to-end form). The rows whose deepest reader is compiled replay
-//! or the live template are in pietto-compiled's and pietto-exec's `forge_l5fp_qbir1` binaries;
-//! each test's pure-boundary and `probe.decode_public` halves (test-side readers) retire with
+//! `tests/test_sql_grouped.py`: a guarded MySQL SUM column forged in the emission graph. The rows
+//! whose deepest reader is compiled replay or the live template are in pietto-compiled's and
+//! pietto-exec's `forge_l5fp_qbir1` binaries; each test's pure-boundary and `probe.decode_public` halves (test-side readers) retire with
 //! their helpers (L3-RULINGS 09:18Z harness-helper class).
 
 use std::sync::Arc;
 
-use pietto_ast::ast_nodes::Ast;
-use pietto_emit::_project::forge_hooks::patch;
 use pietto_emit::_project::project_sql_emission_aggregation::{
     AggregateStage, AggregateValueColumn,
 };
-use pietto_emit::_project::project_sql_emission_ast::{RowBody, RowColumn, Unit};
-use pietto_emit::_project::project_sql_emission_contract::PreparedEmission;
+use pietto_emit::_project::project_sql_emission_ast::{
+    RowBody, RowColumn, RowStageUse, Scan, Unit,
+};
 use pietto_emit::_project::project_sql_emission_rendering::render_row_sql;
 use pietto_emit::_project::project_sql_emission_results::RowResultUse;
 use pietto_emit::_project::project_sql_emission_verification::verify_row_bytes;
-use pietto_emit::ports::GuardPort;
 use pietto_emit::py::SQLRowQueryOrCompiledSQLQuery;
 use pietto_emit::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery as Query;
-use pyvalue::json::Value;
 
-use crate::forge::{
-    Case, artifact_over, build_case, cases, copy_body, copy_result, document, field, text, units,
-    with_units,
-};
+use crate::forge::{artifact_over, build_case, cases, copy_body, copy_result, units, with_units};
 use crate::forge_l5fp_qbir1::FIXTURE;
 
 const FILE: &str = "test_sql_grouped";
-
-type RowQueryCheck = fn(&Ast, &Arc<PreparedEmission>, &Query, Option<&dyn GuardPort>) -> bool;
-
-fn int(value: &Value) -> i64 {
-    match value {
-        Value::Int(value) => value.decimal_unlimited().parse().expect("an int"),
-        other => panic!("not an int: {other:?}"),
-    }
-}
-
-/// `_s03_blockers(outcome)`: each published blocker's code, detail, line and column.
-fn located(case: &Case) -> Vec<(String, String, i64, i64)> {
-    let Value::Array(blockers) = field(&document(case), "blockers").clone() else {
-        panic!("blockers")
-    };
-    (blockers.iter())
-        .map(|blocker| {
-            let location = field(blocker, "location");
-            (
-                text(field(blocker, "code")),
-                text(field(field(blocker, "subject"), "detail")),
-                int(field(location, "line")),
-                int(field(location, "column")),
-            )
-        })
-        .collect()
-}
 
 /// `object.__setattr__(column, name, value)` on the S02 column, as a copy of the column and its
 /// body inside the same query (the graph is immutable `Arc`s).
@@ -73,6 +38,7 @@ fn with_column(query: &Query, edit: impl Fn(&mut AggregateValueColumn)) -> Query
                     continue;
                 };
                 let mut new = AggregateValueColumn {
+                    or_zero: old.or_zero,
                     ordinal: old.ordinal,
                     export: old.export.clone(),
                     aggregate: old.aggregate.clone(),
@@ -89,6 +55,8 @@ fn with_column(query: &Query, edit: impl Fn(&mut AggregateValueColumn)) -> Query
                     result_cast: old.result_cast.clone(),
                     extra_arguments: old.extra_arguments.clone(),
                     repeats: old.repeats.clone(),
+                    flags: old.flags.clone(),
+                    again: old.again.clone(),
                 };
                 edit(&mut new);
                 let (old, new) = (old.clone(), Arc::new(new));
@@ -109,6 +77,7 @@ fn with_column(query: &Query, edit: impl Fn(&mut AggregateValueColumn)) -> Query
                         .collect(),
                     mode: stage.mode.clone(),
                     empty_input: stage.empty_input.clone(),
+                    sets: stage.sets.clone(),
                 }));
             }
             let copy = Arc::new(copy);
@@ -116,9 +85,23 @@ fn with_column(query: &Query, edit: impl Fn(&mut AggregateValueColumn)) -> Query
             Unit::Row(copy)
         })
         .collect();
-    // A result body scanning the stage body scans the copy (one object in Python).
+    // A body scanning the stage body scans the copy (one object in Python): what the copy writes
+    // is what its readers read.
     let bodies = (bodies.into_iter())
         .map(|unit| {
+            if let Unit::Row(body) = &unit
+                && let Scan::Stage(stage) = &body.scan
+                && let Some((_, new)) =
+                    (rebuilt.iter()).find(|(old, _)| Arc::ptr_eq(old, &stage.body))
+            {
+                let mut copy = copy_body(body);
+                copy.scan = Scan::Stage(Arc::new(RowStageUse {
+                    body: new.clone(),
+                    block: stage.block.clone(),
+                    symbol: stage.symbol.clone(),
+                }));
+                return Unit::Row(Arc::new(copy));
+            }
             let Unit::Result(result) = &unit else {
                 return unit;
             };
@@ -243,25 +226,4 @@ fn test_mysql_sum_cells_are_derived_once_per_aggregation() {
             case.outcome.blockers
         );
     }
-}
-
-/// tests/test_sql_grouped.py::test_a_refused_s03_statement_reports_main_blockers_from_a_later_check
-#[test]
-fn test_a_refused_s03_statement_reports_main_blockers_from_a_later_check() {
-    let all = cases(
-        FIXTURE,
-        FILE,
-        "test_a_refused_s03_statement_reports_main_blockers_from_a_later_check",
-    );
-    let _late = patch::<RowQueryCheck>("emission.verify_row_query", |_, _, _, _| false);
-    let case = build_case(&all[0].1[0]);
-    assert_eq!(
-        located(&case),
-        [(
-            "PIE-B1004".to_owned(),
-            "sum_range_proof_missing".to_owned(),
-            22,
-            9
-        )]
-    );
 }

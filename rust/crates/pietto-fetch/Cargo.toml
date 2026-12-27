@@ -18,7 +18,7 @@ pietto-project-base = { path = "../pietto-project-base" }
 pietto-project-core = { path = "../pietto-project-core" }
 pyvalue = { path = "../pyvalue" }
 # The https transport (Phase84 S3): TLS 1.3 and 1.2 on aws-lc-rs, as the drivers lock them.
-rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+rustls = { version = "=0.23.49", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 
 [target.'cfg(unix)'.dependencies]
 # Descriptor-relative create-new writes beneath the pinned root.

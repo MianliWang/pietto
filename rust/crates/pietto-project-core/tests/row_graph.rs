@@ -70,6 +70,7 @@ fn schema(value: &Value) -> Option<Arc<ProjectRowSchema>> {
         kind: ProjectResolvedTypeKind::Builtin,
         symbol: None,
         nested: None,
+        digits: Default::default(),
     });
     let fields = items(fields)
         .iter()
@@ -273,17 +274,25 @@ fn check_case(case: &Value) -> (usize, Vec<String>) {
             module_statements: Vec::new(),
             relationship_templates: Vec::new(),
             constants: Vec::new(),
+            models: Vec::new(),
         });
         at += n;
         parsed.push(Arc::new(ProjectParsedInput {
             path: text(field(module, "path")).into(),
             script,
+            written: script,
             scalar_callables: Vec::new(),
             exported_defs: Vec::new(),
             exported_relationships: Vec::new(),
             constants: Vec::new(),
+            models: Vec::new(),
             imported_relationships: Vec::new(),
+            imported_models: Vec::new(),
+            model_reads: Default::default(),
             imported_nodes: Default::default(),
+            def_calls: Default::default(),
+            def_bodies: Vec::new(),
+            rule_texts: Default::default(),
             existence_generators: Vec::new(),
             existence_values: Vec::new(),
             authored_script: None,

@@ -3,14 +3,14 @@
 //! Single-file warnings (PIE-S2385) for completed facts that cannot emit.
 #![allow(clippy::too_many_arguments, clippy::type_complexity)] // Python signatures kept (RS-6)
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use indexmap::IndexMap;
 use pietto_ast::ast_nodes::{
     Ast, AuthoredJoinKind, Definition, Expr, FieldValue, FromClause, Id, LetBinding, LiteralValue,
-    NodeId, NodeKind, Script, SourceDef, Span, TypeExpr, WindowExpr, WindowFrameBound,
-    WindowFrameUnit,
+    NodeId, NodeKind, Script, SetOperationKind, SetOperationQuantifier, SourceDef, Span, TypeExpr,
+    WindowExpr, WindowFrameBound, WindowFrameUnit,
 };
 use pietto_diag::errors::{Diagnostic, Severity, SourceLocation};
 use pyvalue::PyInt;
@@ -26,8 +26,10 @@ use crate::semantic::model::{
     ValueType,
 };
 use crate::semantic::relations::RelationDefinition;
+use crate::semantic::set_operations::SetSources;
 use crate::semantic::window_semantics::{
-    AggregateWindowAnalysis, WindowExpressionAnalysis, WindowNthDirection, WindowNullTreatment,
+    AggregateWindowAnalysis, ValidatedWindowSpecification, WindowExpressionAnalysis,
+    WindowNthDirection, WindowNullTreatment,
 };
 
 type TypeExpansions = IndexMap<Id<TypeExpr>, Arc<ResolvedType>>;
@@ -107,6 +109,7 @@ pub fn emission_warnings(
     type_expansions: &TypeExpansions,
     expression_value_types: &ValueTypes,
     from_resolutions: &IndexMap<Id<FromClause>, RelationDefinition>,
+    set_inputs: &SetSources,
     relationship_calls: &[Arc<RelationshipCallInfo>],
     reported: &[Arc<Diagnostic>],
 ) -> Vec<Arc<Diagnostic>> {
@@ -115,6 +118,15 @@ pub fn emission_warnings(
         .filter(|item| item.severity == Severity::Error)
         .map(|item| item.location.clone())
         .collect();
+    let one_int_key = |specification: &ValidatedWindowSpecification| {
+        matches!(specification.resolved.order_by[..], [key]
+        if _canonical(
+            ast,
+            expression_value_types.get(&ast.get(key).expression),
+            "Int",
+                type_expansions,
+        ))
+    };
     let windows: Vec<WindowWarningFacts> = window_expression_analyses
         .values()
         .map(|analysis| {
@@ -134,6 +146,7 @@ pub fn emission_warnings(
                     modifiers.map(|modifiers| (modifiers.null_treatment, modifiers.nth_direction)),
                 ),
                 frame: frame_facts(ast, &analysis.validated_specification.frame),
+                one_int_key: one_int_key(&analysis.validated_specification),
             }
         })
         .chain(
@@ -143,6 +156,7 @@ pub fn emission_warnings(
                     span: crate::py::span(ast, analysis.semantic_fact.expression.raw()).clone(),
                     modifiers: None,
                     frame: frame_facts(ast, &analysis.validated_specification.frame),
+                    one_int_key: one_int_key(&analysis.validated_specification),
                 }),
         )
         .collect();
@@ -158,14 +172,18 @@ pub fn emission_warnings(
             ));
         }
     }
-    let mysql = _mysql_readers(ast, script, from_resolutions);
+    let readers =
+        |connector| _connector_readers(ast, script, from_resolutions, set_inputs, connector);
+    let (mysql, sqlite) = (readers("mysql"), readers("sqlite"));
     found.extend(_all_null_relation_reads(
         ast,
         script,
         relation_joins,
         let_scopes,
         from_resolutions,
+        set_inputs,
         &mysql,
+        &sqlite,
         reported,
     ));
     found.extend(_expression_warnings(
@@ -173,6 +191,7 @@ pub fn emission_warnings(
         script,
         let_scopes,
         &mysql,
+        &sqlite,
         expression_value_types,
         type_expansions,
         &errors,
@@ -183,6 +202,7 @@ pub fn emission_warnings(
         relation_joins,
         let_scopes,
         from_resolutions,
+        set_inputs,
         &mysql,
         &errors,
     ));
@@ -233,8 +253,8 @@ pub fn _full_join_warnings(
             .map(|item| item.comparison.raw())
             .collect();
         for equality in &join.equalities {
-            if !(_canonical_int(ast, Some(&equality.left_type), type_expansions)
-                && _canonical_int(ast, Some(&equality.right_type), type_expansions))
+            if !(_canonical(ast, Some(&equality.left_type), "Int", type_expansions)
+                && _canonical(ast, Some(&equality.right_type), "Int", type_expansions))
             {
                 found.push(_warning(ast, equality.comparison.raw(), _FULL_TYPES));
             }
@@ -316,13 +336,14 @@ pub fn _full_conjunct_detail(
     {
         return Some(_FULL_FORM.to_owned());
     }
-    if !(_canonical_int(ast, expression_value_types.get(&left_side), type_expansions)
-        && _canonical_int(
+    if ![left_side, right_side].iter().all(|side| {
+        _canonical(
             ast,
-            expression_value_types.get(&right_side),
+            expression_value_types.get(side),
+            "Int",
             type_expansions,
-        ))
-    {
+        )
+    }) {
         return Some(_FULL_TYPES.to_owned());
     }
     None
@@ -344,6 +365,14 @@ pub const _NON_TEXT_FUNCTIONS: &[&str] = &[
     "hour",
     "minute",
     "add_months",
+    "second",
+    "microsecond",
+    "quarter",
+    "weekday",
+    "day_of_year",
+    "iso_year",
+    "iso_week",
+    "months_between",
 ];
 
 /// py: `semantic/emission_warnings.py:242`
@@ -509,6 +538,7 @@ pub fn _expression_warnings(
     script: Id<Script>,
     let_scopes: &IndexMap<TableDefOrQueryDef, Arc<LetScopeSemanticInfo>>,
     mysql: &HashSet<NodeId>,
+    sqlite: &HashSet<NodeId>,
     expression_value_types: &ValueTypes,
     type_expansions: &TypeExpansions,
     errors: &[Arc<SourceLocation>],
@@ -694,19 +724,38 @@ pub fn _expression_warnings(
                 }
                 Expr::CastExpr(id) => {
                     let value = ast.get(id).value;
+                    let value_type = expression_value_types
+                        .get(&relation.value(value))
+                        .or_else(|| expression_value_types.get(&value));
+                    let target = ast.get(ast.get(id).target);
+                    let decimal = target.name != "Text"
+                        && _canonical(ast, value_type, "Decimal", type_expansions);
                     // A field of unknown type is left to gradual typing.
-                    if !_canonical_int(
-                        ast,
-                        expression_value_types
-                            .get(&relation.value(value))
-                            .or_else(|| expression_value_types.get(&value)),
-                        type_expansions,
-                    ) && !has_unknown_field_reference(ast, value, Some(expression_value_types))
+                    if !decimal
+                        && !_canonical(ast, value_type, "Int", type_expansions)
+                        && !has_unknown_field_reference(ast, value, Some(expression_value_types))
+                    {
+                        let decimal = if target.name == "Text" {
+                            ""
+                        } else {
+                            " or Decimal"
+                        };
+                        relation.report(
+                            node.raw(),
+                            &format!(
+                                "PostgreSQL emission converts only a value known to be \
+                                 Int{decimal} to {}",
+                                target.name
+                            ),
+                        );
+                    } else if decimal
+                        && !target.arguments.is_empty()
+                        && value_type.is_some_and(|value_type| value_type.digits.0.is_none())
                     {
                         relation.report(
                             node.raw(),
-                            "PostgreSQL emission converts only a value known to be Int to Float \
-                             or Text",
+                            "Decimal(x, p, s) reads a field declared as a bare Decimal, whose \
+                             digits it does not know",
                         );
                     }
                 }
@@ -756,16 +805,51 @@ pub fn _expression_warnings(
         }
         if let Some(qualify) = qualify_clause {
             // QUALIFY reads the SELECT outputs through a derived table, whose NULL
-            // outputs PostgreSQL types as text, as it does a CTE's.
+            // outputs PostgreSQL types as text, as it does a CTE's. SQLite types none, and takes
+            // the output alone as a condition, in `is None` or beside others of them.
+            let sqlite = sqlite.contains(&definition.raw());
+            let nones: HashSet<String> = (select_items.iter())
+                .filter(|item| {
+                    let expression = ast.get(**item).expression;
+                    _untyped_all_null_output(ast, expression, &relation.lets, errors)
+                })
+                .filter_map(|item| _relation_projection_output_name(ast, *item))
+                .filter(|name| !relation.lets.contains_key(name))
+                .collect();
+            let is_none = |node: &Expr| matches!(node, Expr::NameExpr(id) if nones.contains(&ast.get(*id).name));
+            // Also a comparison of such outputs alone.
+            let alone = |node| child_expressions(ast, node).iter().all(is_none);
+            let takes_none = |node| match node {
+                Expr::IsNullExpr(_) => true,
+                Expr::UnaryExpr(id) => ast.get(id).operator == "not",
+                Expr::BinaryExpr(id) => matches!(ast.get(id).operator.as_str(), "and" | "or"),
+                Expr::ComparisonExpr(id) => {
+                    !matches!(ast.get(id).operator.as_str(), "like" | "not like") && alone(node)
+                }
+                Expr::MembershipExpr(_) => alone(node),
+                Expr::CallExpr(id) => {
+                    matches!(ast.get(id).callee, NameOrDotted::NameExpr(callee)
+                        if ast.get(callee).name == "same_value")
+                        && alone(node)
+                }
+                _ => false,
+            };
             let mut read: HashSet<String> = HashSet::new();
             let mut pending = vec![qualify];
+            pending.retain(|whole| !(sqlite && is_none(whole)));
             while let Some(node) = pending.pop() {
                 match node {
                     Expr::NameExpr(id) => {
                         read.insert(ast.get(id).name.clone());
                     }
                     Expr::AnyExpr(_) | Expr::WindowExpr(_) => {}
-                    _ => pending.extend(child_expressions(ast, node)),
+                    _ => {
+                        let mut parts = child_expressions(ast, node);
+                        parts.retain(|part| {
+                            !(sqlite && takes_none(node) && matches!(part, Expr::NameExpr(_)))
+                        });
+                        pending.extend(parts);
+                    }
                 }
             }
             for item in select_items {
@@ -773,8 +857,7 @@ pub fn _expression_warnings(
                 let expression = ast.get(item).expression;
                 if let Some(name) = name
                     && read.contains(&name)
-                    && !relation.lets.contains_key(&name)
-                    && _untyped_all_null_output(ast, expression, &relation.lets, errors)
+                    && nones.contains(&name)
                 {
                     relation.report(
                         expression.raw(),
@@ -794,6 +877,18 @@ pub fn _expression_warnings(
 /// What a relation reads: a relation, or nothing (`None`).
 type Read = Option<RelationDefinition>;
 
+/// The operands of the set operation whose private source `read` is.
+fn set_reads<'a>(
+    set_inputs: &'a SetSources,
+    read: &Read,
+) -> Option<impl Iterator<Item = Read> + use<'a>> {
+    let Some(RelationDefinition::SourceDef(source)) = read else {
+        return None;
+    };
+    let operands = &set_inputs.get(source)?.operands;
+    Some((operands.iter()).map(|operand| operand.relation.as_ref().map(input_relation)))
+}
+
 /// py: `semantic/emission_warnings.py:532` — mirror the PostgreSQL CTE rule
 /// (sql/relations.py): a CTE takes the place of a table named without a
 /// schema in the CTEs after it and in the main SELECT. A relation with an
@@ -804,6 +899,7 @@ pub fn _hidden_table_warnings(
     relation_joins: &IndexMap<TableDefOrQueryDef, Arc<RelationJoinsInfo>>,
     let_scopes: &IndexMap<TableDefOrQueryDef, Arc<LetScopeSemanticInfo>>,
     from_resolutions: &IndexMap<Id<FromClause>, RelationDefinition>,
+    set_inputs: &SetSources,
     mysql: &HashSet<NodeId>,
     errors: &[Arc<SourceLocation>],
 ) -> Vec<Arc<Diagnostic>> {
@@ -834,14 +930,18 @@ pub fn _hidden_table_warnings(
     }
 
     let mut cached: HashMap<NodeId, Arc<Vec<Read>>> = HashMap::new();
-    // What the relation reads, in order: FROM, each JOIN input, each ANY.
+    // What the relation reads, in order: FROM or each operand of a set, each JOIN input, each ANY.
     let mut reads = |relation: TableDefOrQueryDef| -> Arc<Vec<Read>> {
         cached
             .entry(relation.raw())
             .or_insert_with(|| {
                 let lets = _let_values(ast, let_scopes.get(&relation));
                 let from = of_definition!(ast, relation, |b| b.from_clause);
-                let mut found: Vec<Read> = vec![from_resolutions.get(&from).cloned()];
+                let from = from_resolutions.get(&from).cloned();
+                let mut found = match set_reads(set_inputs, &from) {
+                    Some(operands) => operands.collect(),
+                    None => vec![from],
+                };
                 if let Some(info) = relation_joins.get(&relation) {
                     found.extend(
                         info.inputs
@@ -994,15 +1094,25 @@ pub fn _signed_int_literal(
 /// value's nodes are the same at each read, so a `let:` name is followed at
 /// its first read only.
 pub fn _rendered_nodes(ast: &Ast, definition: &TableDefOrQueryDef, lets: &Lets) -> Vec<Expr> {
-    let mut found = Vec::new();
-    let mut pending: Vec<FieldValue> = ast
+    let pending = ast
         .fields(definition.raw())
         .into_iter()
         .filter(|(name, _)| !matches!(*name, "let_clause" | "naming_declarations"))
         .map(|(_, value)| value)
         .rev()
         .collect();
-    let mut expanded: HashSet<String> = HashSet::new();
+    rendered(ast, pending, lets, &mut HashSet::new())
+}
+
+/// The same for the parts of a relation that are `pending`, the last one first, and without the
+/// values of the names that are `expanded` already.
+fn rendered(
+    ast: &Ast,
+    mut pending: Vec<FieldValue>,
+    lets: &Lets,
+    expanded: &mut HashSet<String>,
+) -> Vec<Expr> {
+    let mut found = Vec::new();
     while let Some(item) = pending.pop() {
         let raw = match item {
             FieldValue::Leaf => continue,
@@ -1033,12 +1143,14 @@ pub fn _rendered_nodes(ast: &Ast, definition: &TableDefOrQueryDef, lets: &Lets) 
 }
 
 /// py: `semantic/emission_warnings.py:707` — each relation whose FROM chain
-/// ends at a `mysql.table` source, by identity; each chain is walked once,
+/// ends at a table source of `connector`, such as `mysql`, by identity; each chain is walked once,
 /// so a long chain of relations stays linear.
-pub fn _mysql_readers(
+pub fn _connector_readers(
     ast: &Ast,
     script: Id<Script>,
     from_resolutions: &IndexMap<Id<FromClause>, RelationDefinition>,
+    set_inputs: &SetSources,
+    connector: &str,
 ) -> HashSet<NodeId> {
     let mut found: IndexMap<NodeId, bool> = IndexMap::new();
     for item in &ast.get(script).definitions {
@@ -1056,21 +1168,25 @@ pub fn _mysql_readers(
             chain.push(owner.raw());
             let from = of_definition!(ast, owner, |b| b.from_clause);
             relation = from_resolutions.get(&from).cloned();
+            // The first operand of a set tells its connector, as FROM does beside a JOIN.
+            if let Some(mut operands) = set_reads(set_inputs, &relation) {
+                relation = operands.next().flatten();
+            }
         }
-        let mysql = relation
+        let ends = relation
             .as_ref()
             .is_some_and(|relation| found.get(&relation_raw(relation)).copied().unwrap_or(false))
             || matches!(relation, Some(RelationDefinition::SourceDef(id))
                 if matches!(ast.get(id).connector, Expr::CallExpr(call)
                     if matches!(ast.get(call).callee, pietto_ast::ast_nodes::NameOrDotted::DottedNameExpr(callee)
-                        if ast.get(callee).parts.first().is_some_and(|part| part == "mysql"))));
+                        if ast.get(callee).parts.first().is_some_and(|part| part == connector))));
         for raw in chain {
-            found.insert(raw, mysql);
+            found.insert(raw, ends);
         }
     }
     found
         .into_iter()
-        .filter_map(|(raw, mysql)| mysql.then_some(raw))
+        .filter_map(|(raw, ends)| ends.then_some(raw))
         .collect()
 }
 
@@ -1086,6 +1202,8 @@ pub struct WindowWarningFacts {
     /// A `ValidatedFrame`'s resolved unit and whether its start and its
     /// end have an offset; `None` for another frame.
     pub frame: Option<(Option<WindowFrameUnit>, bool, bool)>,
+    /// Whether the window has one order key, an `Int`: the key of a RANGE offset.
+    pub one_int_key: bool,
 }
 
 fn frame_facts(
@@ -1135,12 +1253,16 @@ pub fn _range_offset_warning(
     window: &WindowWarningFacts,
     errors: &[Arc<SourceLocation>],
 ) -> Option<Arc<Diagnostic>> {
-    if errors.iter().any(|error| _holds_span(&window.span, error)) {
+    if window.one_int_key || errors.iter().any(|error| _holds_span(&window.span, error)) {
         return None;
     }
     let (unit, start, end) = window.frame?;
-    (unit == Some(WindowFrameUnit::Range) && (start || end))
-        .then(|| warning_at(&window.span, "this RANGE window frame has an offset"))
+    (unit == Some(WindowFrameUnit::Range) && (start || end)).then(|| {
+        warning_at(
+            &window.span,
+            "this RANGE window frame has an offset, which needs one Int `order by` key",
+        )
+    })
 }
 
 /// py: `semantic/emission_warnings.py:759` — warn when an untyped all-NULL
@@ -1155,7 +1277,9 @@ pub fn _all_null_relation_reads(
     relation_joins: &IndexMap<TableDefOrQueryDef, Arc<RelationJoinsInfo>>,
     let_scopes: &IndexMap<TableDefOrQueryDef, Arc<LetScopeSemanticInfo>>,
     from_resolutions: &IndexMap<Id<FromClause>, RelationDefinition>,
+    set_inputs: &SetSources,
     mysql: &HashSet<NodeId>,
+    sqlite: &HashSet<NodeId>,
     reported: &[Arc<Diagnostic>],
 ) -> Vec<Arc<Diagnostic>> {
     let errors: Vec<Arc<SourceLocation>> = reported
@@ -1178,23 +1302,34 @@ pub fn _all_null_relation_reads(
             }
         }
     }
-    let mut readers: HashSet<NodeId> = HashSet::new();
+    let mut read: HashSet<NodeId> = HashSet::new();
     for definition in definitions(ast, script) {
-        let from = of_definition!(ast, definition, |b| b.from_clause);
-        if let Some(relation) = from_resolutions.get(&from) {
-            readers.insert(relation_raw(relation));
-        }
-        if let Some(info) = relation_joins.get(&definition) {
-            readers.extend(
-                info.inputs
-                    .iter()
-                    .map(|item| relation_raw(&input_relation(&item.relation))),
-            );
-        }
+        read.extend(
+            inputs(ast, &definition, relation_joins, from_resolutions).map(|x| relation_raw(&x)),
+        );
     }
+    // SQLite types no column, so a reader fails there only where its SQL uses the output.
+    let used = if outputs.iter().any(|(owner, ..)| sqlite.contains(owner)) {
+        used_outputs(
+            ast,
+            script,
+            relation_joins,
+            let_scopes,
+            from_resolutions,
+            set_inputs,
+            sqlite,
+        )
+    } else {
+        HashSet::new()
+    };
     let mut found = Vec::new();
     for (relation, name, expression) in outputs {
-        if !readers.contains(&relation)
+        let read = if sqlite.contains(&relation) {
+            used.contains(&(relation, name.clone()))
+        } else {
+            read.contains(&relation)
+        };
+        if !read
             || errors
                 .iter()
                 .any(|error| _holds(ast, expression.raw(), error))
@@ -1210,6 +1345,137 @@ pub fn _all_null_relation_reads(
     found
 }
 
+/// The relations that a relation reads by FROM and its JOINs, but for the operands of a set.
+fn inputs(
+    ast: &Ast,
+    definition: &TableDefOrQueryDef,
+    relation_joins: &IndexMap<TableDefOrQueryDef, Arc<RelationJoinsInfo>>,
+    from_resolutions: &IndexMap<Id<FromClause>, RelationDefinition>,
+) -> impl Iterator<Item = RelationDefinition> {
+    let from = from_resolutions.get(&of_definition!(ast, *definition, |b| b.from_clause));
+    let joined = relation_joins.get(definition).map(Arc::clone);
+    let joined = joined.into_iter().flat_map(|info| info.inputs.clone());
+    (from.cloned().into_iter()).chain(joined.map(|item| input_relation(&item.relation)))
+}
+
+/// The outputs that SQLite SQL uses, each as its relation and its name. A relation of another one
+/// (`$...`) has no SQL of its own: that of its readers holds its clauses and leaves out the outputs
+/// that nothing reads.
+fn used_outputs(
+    ast: &Ast,
+    script: Id<Script>,
+    relation_joins: &IndexMap<TableDefOrQueryDef, Arc<RelationJoinsInfo>>,
+    let_scopes: &IndexMap<TableDefOrQueryDef, Arc<LetScopeSemanticInfo>>,
+    from_resolutions: &IndexMap<Id<FromClause>, RelationDefinition>,
+    set_inputs: &SetSources,
+    sqlite: &HashSet<NodeId>,
+) -> HashSet<(NodeId, String)> {
+    /// The clauses of a relation, or its output at a place.
+    type Part = (TableDefOrQueryDef, Option<usize>);
+    let width = |definition: TableDefOrQueryDef| -> usize {
+        of_definition!(ast, definition, |b| b.select_items.len())
+    };
+    let every = |definition| (0..width(definition)).map(move |place| (definition, Some(place)));
+    let (mut places, mut pending) = (HashMap::new(), Vec::<Part>::new());
+    for definition in definitions(ast, script) {
+        if !sqlite.contains(&definition.raw()) {
+            continue;
+        }
+        let items = of_definition!(ast, definition, |b| &b.select_items);
+        places.extend(items.iter().enumerate().filter_map(|(place, item)| {
+            let name = _relation_projection_output_name(ast, *item)?;
+            Some(((definition.raw(), name), (definition, Some(place))))
+        }));
+        if !of_definition!(ast, definition, |b| b.name.starts_with('$')) {
+            pending.push((definition, None));
+            pending.extend(every(definition));
+        }
+    }
+    let mut lets: HashMap<NodeId, (Lets, HashSet<String>)> = HashMap::new();
+    let (mut seen, mut used) = (HashSet::new(), HashSet::new());
+    while let Some((definition, part)) = pending.pop() {
+        if !seen.insert((definition.raw(), part)) {
+            continue;
+        }
+        let from = of_definition!(ast, definition, |b| b.from_clause);
+        let source = from_resolutions.get(&from).copied();
+        if let Some(RelationDefinition::SourceDef(id)) = source
+            && let Some(set) = set_inputs.get(&id)
+        {
+            // One that compares rows reads every column, by its place.
+            let compares = set.kind != SetOperationKind::Union
+                || set.quantifier == SetOperationQuantifier::Distinct;
+            if compares && part.is_none() {
+                pending.extend(every(definition));
+            }
+            for operand in set_reads(set_inputs, &source).into_iter().flatten() {
+                pending.extend(operand.as_ref().and_then(owner_of).map(|item| (item, part)));
+            }
+            continue;
+        }
+        // What reads the inputs alone, and the clauses after SELECT, which read its outputs too.
+        let (mut before, mut after) = (Vec::new(), Vec::new());
+        if let Some(place) = part {
+            let item = of_definition!(ast, definition, |b| b.select_items[place].raw());
+            before.push(FieldValue::Node(item));
+        } else {
+            let read = inputs(ast, &definition, relation_joins, from_resolutions);
+            pending.extend(read.filter_map(|item| Some((owner_of(&item)?, None))));
+            for (name, value) in ast.fields(definition.raw()) {
+                match name {
+                    "let_clause" | "naming_declarations" | "select_items" => {}
+                    "from_clause" | "join_clauses" | "join_filters" | "where_clause"
+                    | "group_by_clause" => {
+                        before.push(value);
+                    }
+                    _ => after.push(value),
+                }
+            }
+        }
+        let (lets, expanded) = lets.entry(definition.raw()).or_insert_with(|| {
+            (
+                _let_values(ast, let_scopes.get(&definition)),
+                HashSet::new(),
+            )
+        });
+        let before = rendered(ast, before, lets, expanded);
+        let after = rendered(ast, after, lets, expanded);
+        let nodes = (before.into_iter().map(|node| (node, false)))
+            .chain(after.into_iter().map(|node| (node, true)));
+        let joins = relation_joins.get(&definition);
+        let binding = ast.get(from).binding_name.as_ref();
+        let binding = binding.unwrap_or(&ast.get(from).source_name);
+        for (node, after) in nodes {
+            let (input, name) = match node {
+                Expr::NameExpr(id) if !lets.contains_key(&ast.get(id).name) => {
+                    (None, &ast.get(id).name)
+                }
+                Expr::DottedNameExpr(id) => match &ast.get(id).parts[..] {
+                    [input, name] => (Some(input), name),
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            if after && input.is_none() {
+                pending.extend(places.get(&(definition.raw(), name.clone())));
+            }
+            let relation = match joins {
+                Some(info) => info.field_reads.get(&node).and_then(|read| {
+                    let input = info.inputs.iter().find(|item| item.ordinal == read.input)?;
+                    Some(input_relation(&input.relation))
+                }),
+                None => source.filter(|_| input.is_none_or(|input| input == binding)),
+            };
+            if let Some(relation) = relation {
+                let read = (relation_raw(&relation), name.clone());
+                pending.extend(places.get(&read));
+                used.insert(read);
+            }
+        }
+    }
+    used
+}
+
 /// py: `semantic/emission_warnings.py:812` — whether the complete semantic
 /// value is one PostgreSQL leaves untyped.
 pub fn _untyped_all_null_output(
@@ -1222,8 +1488,8 @@ pub fn _untyped_all_null_output(
     if _has_error_dependency(ast, expression, lets, errors) {
         return false;
     }
-    let mut pending: Vec<(Expr, BTreeSet<String>)> = vec![(expression, BTreeSet::new())];
-    while let Some((node, active)) = pending.pop() {
+    let (mut pending, mut followed) = (vec![expression], HashSet::new());
+    while let Some(node) = pending.pop() {
         match node {
             Expr::LiteralExpr(id) => {
                 if !matches!(ast.get(id).value, LiteralValue::None) {
@@ -1232,28 +1498,21 @@ pub fn _untyped_all_null_output(
             }
             Expr::ConditionalExpr(id) => {
                 let conditional = ast.get(id);
-                pending.push((conditional.when_true, active.clone()));
-                pending.push((conditional.when_false, active));
+                pending.extend([conditional.when_true, conditional.when_false]);
             }
             Expr::CallExpr(id)
                 if matches!(ast.get(id).callee, NameOrDotted::NameExpr(callee)
                     if matches!(ast.get(callee).name.as_str(), "coalesce" | "nullif"))
                     && !ast.get(id).arguments.is_empty() =>
             {
-                pending.extend(
-                    ast.get(id)
-                        .arguments
-                        .iter()
-                        .map(|argument| (*argument, active.clone())),
-                );
+                pending.extend(&ast.get(id).arguments);
             }
-            Expr::NameExpr(id)
-                if lets.contains_key(&ast.get(id).name) && !active.contains(&ast.get(id).name) =>
-            {
-                let name = &ast.get(id).name;
-                let mut next = active.clone();
-                next.insert(name.clone());
-                pending.push((ast.get(lets[name]).expression, next));
+            // A `let` that reads itself has an error, above.
+            Expr::NameExpr(id) if lets.contains_key(&ast.get(id).name) => {
+                let binding = lets[&ast.get(id).name];
+                if followed.insert(binding) {
+                    pending.push(ast.get(binding).expression);
+                }
             }
             _ => return false,
         }
@@ -1281,32 +1540,27 @@ pub fn _has_error_dependency(
     lets: &Lets,
     errors: &[Arc<SourceLocation>],
 ) -> bool {
-    let mut pending: Vec<(Expr, BTreeSet<String>)> = vec![(expression, BTreeSet::new())];
-    while let Some((node, active)) = pending.pop() {
+    // Each `let` value once: a chain of them that each read the last twice has a path to the first
+    // for each of 2^n readings.
+    let (mut pending, mut followed) = (vec![expression], HashSet::new());
+    while let Some(node) = pending.pop() {
         if errors.iter().any(|error| _holds(ast, node.raw(), error)) {
             return true;
         }
         if let Expr::NameExpr(id) = node
             && let Some(binding) = lets.get(&ast.get(id).name)
         {
-            let name = &ast.get(id).name;
-            if active.contains(name) {
+            if !followed.insert(*binding) {
                 continue;
             }
             let binding_span = &ast.get(*binding).span;
             if errors.iter().any(|error| _holds_span(binding_span, error)) {
                 return true;
             }
-            let mut next = active.clone();
-            next.insert(name.clone());
-            pending.push((ast.get(*binding).expression, next));
+            pending.push(ast.get(*binding).expression);
             continue;
         }
-        pending.extend(
-            child_expressions(ast, node)
-                .into_iter()
-                .map(|child| (child, active.clone())),
-        );
+        pending.extend(child_expressions(ast, node));
     }
     false
 }
@@ -1349,14 +1603,15 @@ pub fn _holds_span(span: &Span, location: &SourceLocation) -> bool {
 }
 
 /// py: `semantic/emission_warnings.py:909`
-pub fn _canonical_int(
+pub fn _canonical(
     ast: &Ast,
     value: Option<&Arc<ValueType>>,
+    name: &str,
     type_expansions: &TypeExpansions,
 ) -> bool {
     value
         .and_then(|value| _canonical_resolved_type(ast, value, Some(type_expansions)))
-        .is_some_and(|resolved| resolved.kind == TypeKind::Builtin && resolved.name == "Int")
+        .is_some_and(|resolved| resolved.kind == TypeKind::Builtin && resolved.name == name)
 }
 
 /// py: `semantic/emission_warnings.py:923`

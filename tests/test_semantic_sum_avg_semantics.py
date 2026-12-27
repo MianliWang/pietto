@@ -38,8 +38,8 @@ def test_direct_aliased_sum_avg_projections_are_semantically_accepted(
 
     assert list(_fields(relation).items()) == [
         ("total", ("Int", "non_null")),
-        ("revenue", ("Int", "nullable")),
-        ("score_total", NULLABLE_FLOAT),
+        ("revenue", ("Int", "non_null")),
+        ("score_total", ("Float", "non_null")),
         ("average_amount", NULLABLE_FLOAT),
         ("average_score", NULLABLE_FLOAT),
     ]
@@ -62,7 +62,7 @@ def test_qualified_sum_avg_field_arguments_are_semantically_accepted(
     )
 
     assert _fields(relation) == {
-        "revenue": ("Int", "nullable"),
+        "revenue": ("Int", "non_null"),
         "average": NULLABLE_FLOAT,
     }
 
@@ -150,7 +150,7 @@ def test_qualified_sum_avg_field_arguments_are_semantically_accepted(
             "        revenue = sum(status)\n",
             (
                 "PIE-S2314",
-                "Aggregate function sum expects Int, Float, or Decimal field "
+                "Aggregate function sum expects Int, Float, Decimal, or Duration field "
                 "argument, got Text",
             ),
         ),
@@ -161,7 +161,7 @@ def test_qualified_sum_avg_field_arguments_are_semantically_accepted(
             "        average = avg(status)\n",
             (
                 "PIE-S2314",
-                "Aggregate function avg expects Int, Float, or Decimal field "
+                "Aggregate function avg expects Int, Float, Decimal, or Duration field "
                 "argument, got Text",
             ),
         ),
@@ -172,7 +172,7 @@ def test_qualified_sum_avg_field_arguments_are_semantically_accepted(
             "        average = avg(1)\n",
             (
                 "PIE-S2315",
-                "Aggregate function avg takes a field, or fields joined by `+`, `-` and `*`, of an Int, Float or Decimal type; a number literal may join them only in an Int or Float result; select the expression under a name in one query and `avg` that name in another that reads it with `from`",
+                "Aggregate function avg takes a field, fields and number literals joined by `+`, `-` and `*`, `Float(...)` of these, or a conditional of these, of an Int, Float, Decimal or Duration type; select the expression under a name in one query and `avg` that name in another that reads it with `from`",
             ),
         ),
         (
@@ -191,10 +191,10 @@ def test_qualified_sum_avg_field_arguments_are_semantically_accepted(
         ),
         (
             SOURCE_PREFIX
-            + "table paid_order_stats:\n    from orders\n    select:\n        revenue = sum(amount) if True else 1\n",
+            + "table paid_order_stats:\n    from orders\n    select:\n        revenue = sum(amount) if any(o.amount > 0 for o in orders) else 1\n",
             (
                 "PIE-S2310",
-                "Aggregate composition requires scalar calls or arithmetic over direct aggregates, group keys and literals; invalid composition around sum(); select the sum() under a name in one query, then compute with that name in another that reads it with `from`",
+                "An output that computes over sum() cannot hold `any(...)` over a relation; select the sum() under a name in one query, then compute with that name in another that reads it with `from`",
             ),
         ),
         (
@@ -216,7 +216,7 @@ def test_qualified_sum_avg_field_arguments_are_semantically_accepted(
             (
                 "PIE-S2312",
                 "Aggregate projections cannot be mixed with non-aggregate "
-                "projections without GROUP BY; group by the other fields, or select only aggregates here and add the other columns, such as a constant, in another query that reads this one with `from`",
+                "projections without GROUP BY; group by the other fields, or select only aggregates here and add the other columns in another query that reads this one with `from`",
             ),
         ),
         (
@@ -226,9 +226,7 @@ def test_qualified_sum_avg_field_arguments_are_semantically_accepted(
             "        mean_amount = mean(amount)\n",
             (
                 "PIE-S2103",
-                "Unknown function: mean; the available aggregates are avg, "
-                "count, count_distinct, first, last, max, median, min, pstdev, "
-                "pvariance, quantile, stddev, string_agg, sum and variance",
+                "Unknown function: mean; write `avg(amount)`",
             ),
         ),
     ],
@@ -283,14 +281,16 @@ def test_round_of_an_avg_names_the_two_query_route_that_is_accepted(
         SOURCE_PREFIX + "query per_status:\n    from orders\n    group by status\n"
     )
     composed = grouped + "    select status, mean = round(avg(price), 2)\n"
-    assert cli.check(tmp_path, composed).json["diagnostics"] == []
     accepted = (
         grouped + "    select status, mean = avg(price)\n"
         "query rounded:\n"
         "    from per_status\n"
         "    select status, mean = round(mean, 2)\n"
     )
-    assert cli.check(tmp_path, accepted).json["diagnostics"] == []
+    for source, twice in ((composed, []), (accepted, ["PIE-S2115"])):
+        found = cli.check(tmp_path, source).json["diagnostics"]
+        # The warning of an average of a bare Decimal, and that of its second rounding.
+        assert [item["code"] for item in found] == ["PIE-S2114", *twice]
 
 
 @pytest.mark.parametrize(
@@ -366,7 +366,7 @@ def test_stddev_of_an_int_or_float_field_is_a_nullable_float(
             (
                 "PIE-S2314",
                 "Aggregate function stddev expects Int or Float field argument, "
-                "got Decimal",
+                "got Decimal; compute it in Float with `stddev(Float(price))`",
             ),
         ),
         (
@@ -394,10 +394,10 @@ def test_stddev_of_an_int_or_float_field_is_a_nullable_float(
             ("PIE-S2311", "Nested aggregate sum() is not supported"),
         ),
         (
-            "    select:\n        x = stddev(amount) if True else 1.0\n",
+            "    select:\n        x = stddev(amount) if any(o.amount > 0 for o in orders) else 1.0\n",
             (
                 "PIE-S2310",
-                "Aggregate composition requires scalar calls or arithmetic over direct aggregates, group keys and literals; invalid composition around stddev(); select the stddev() under a name in one query, then compute with that name in another that reads it with `from`",
+                "An output that computes over stddev() cannot hold `any(...)` over a relation; select the stddev() under a name in one query, then compute with that name in another that reads it with `from`",
             ),
         ),
         *(
@@ -405,8 +405,9 @@ def test_stddev_of_an_int_or_float_field_is_a_nullable_float(
                 body,
                 (
                     "PIE-S2315",
-                    "Aggregate function stddev requires a direct field argument; "
-                    "expression arguments are not supported yet",
+                    "Aggregate function stddev takes a field or `Float(...)`; select "
+                    "the expression under a name in one query and `stddev` that name "
+                    "in another that reads it with `from`",
                 ),
             )
             for body in (
@@ -415,25 +416,15 @@ def test_stddev_of_an_int_or_float_field_is_a_nullable_float(
                 "    let w = amount\n    select:\n        x = stddev(w)\n",
             )
         ),
-        *(
+        (
+            "    group by status\n    select:\n        status\n"
+            "        x = stddev(amount)\n    qualify:\n"
+            "        stddev(amount) > 1.0\n",
             (
-                "    group by status\n    select:\n        status\n"
-                f"        x = stddev(amount)\n    {clause}:\n"
-                "        stddev(amount) > 1.0\n",
-                (
-                    "PIE-S2308",
-                    f"Aggregate stddev() is not allowed in {clause} clause; use it "
-                    "only as a direct aliased select projection"
-                    + (
-                        "; `having` reads it by the name its select item gives it in "
-                        "a query with `group by`, such as `having total > 0` after "
-                        "`total = stddev(x)`"
-                        if clause == "having"
-                        else ""
-                    ),
-                ),
-            )
-            for clause in ("having", "qualify")
+                "PIE-S2308",
+                "Aggregate stddev() is not allowed in qualify clause; use it only as "
+                "a direct aliased select projection",
+            ),
         ),
     ],
 )
@@ -492,8 +483,8 @@ def test_median_and_quantile_of_an_int_or_float_field_are_a_nullable_float(
 
 _LITERAL_Q = (
     "PIE-S2104",
-    "Invalid arguments for aggregate quantile: q must be a Float literal from "
-    "0.0 to 1.0, written in the call, such as quantile(x, 0.9)",
+    "Invalid arguments for aggregate quantile: q must be a number with a dot from "
+    "0.0 to 1.0, or a `let` of one, such as quantile(x, 0.9)",
 )
 
 
@@ -505,13 +496,12 @@ _LITERAL_Q = (
                 f"    select:\n        x = {call}\n",
                 (
                     "PIE-S2314",
-                    f"Aggregate function {call.split('(')[0]} expects Int or Float "
-                    f"field argument, got {got}",
+                    f"Aggregate function {call.split('(')[0]} expects Int, Float or "
+                    f"Decimal field argument, got {got}",
                 ),
             )
             for call, got in (
-                ("median(price)", "Decimal"),
-                ("quantile(price, 0.5)", "Decimal"),
+                ("quantile(status, 0.5)", "Text"),
                 ("median(status)", "Text"),
             )
         ),
@@ -527,18 +517,19 @@ _LITERAL_Q = (
         ("    select:\n        x = quantile(amount, -0.5)\n", _LITERAL_Q),
         ("    select:\n        x = quantile(amount, score)\n", _LITERAL_Q),
         (
-            "    let w = amount\n    let q = 0.9\n    select x = quantile(w, q)\n",
+            "    let w = amount\n    let q = amount\n    select x = quantile(w, q)\n",
             _LITERAL_Q,
         ),
         (
-            "    let w = price\n    select x = median(w)\n",
+            "    let w = status\n    select x = median(w)\n",
             (
                 "PIE-S2314",
-                "Aggregate function median expects Int or Float field argument, got Decimal",
+                "Aggregate function median expects Int, Float or Decimal field "
+                "argument, got Text",
             ),
         ),
         (
-            "    let q = 0.5\n    group by status\n    select:\n        status\n"
+            "    let q = -0.5\n    group by status\n    select:\n        status\n"
             "        x = quantile(amount, q)\n",
             _LITERAL_Q,
         ),
@@ -555,8 +546,9 @@ _LITERAL_Q = (
                 body,
                 (
                     "PIE-S2315",
-                    "Aggregate function median requires a direct field argument; "
-                    "expression arguments are not supported yet",
+                    "Aggregate function median takes a field or `Float(...)`; select "
+                    "the expression under a name in one query and `median` that name "
+                    "in another that reads it with `from`",
                 ),
             )
             for body in (
@@ -581,6 +573,56 @@ def test_median_and_quantile_misuse_is_refused_with_a_hint(
     source = SOURCE_PREFIX + "table t:\n    from orders\n" + body
 
     assert _errors(tmp_path, source) == [expected]
+
+
+MONEY_SOURCE = (
+    "shape Line:\n"
+    "    price: Decimal(15, 2)\n"
+    'source lines: Line = postgres.table("lines")\n'
+)
+
+
+def test_median_and_quantile_of_a_decimal_are_a_nullable_decimal(
+    tmp_path: Path,
+) -> None:
+    source = (
+        MONEY_SOURCE + "table t:\n    from lines\n    let w = price\n    select:\n"
+        "        m = median(w)\n"
+        "        high = quantile(price, 0.99)\n"
+        "        f = median(Float(price))\n"
+    )
+
+    assert _fields(_relation(tmp_path, source, "t")) == {
+        "m": ("Decimal", "nullable"),
+        "high": ("Decimal", "nullable"),
+        "f": NULLABLE_FLOAT,
+    }
+
+
+@pytest.mark.parametrize(
+    "call",
+    (
+        "sum(Float(price))",
+        "avg(Float(price))",
+        "median(Float(price))",
+        "quantile(Float(price), 0.9)",
+        "stddev(Float(price))",
+        "variance(Float(price))",
+        "min(Float(price))",
+        "max(Float(w))",
+        "max(Float(w) * 2.0)",
+        "Float(sum(price))",
+        "Float(sum(price)) / count(price)",
+    ),
+)
+def test_a_float_conversion_stands_in_and_around_an_aggregate(
+    tmp_path: Path, call: str
+) -> None:
+    source = (
+        MONEY_SOURCE + "table t:\n    from lines\n    let w = price\n"
+        f"    select:\n        x = {call}\n"
+    )
+    assert _errors(tmp_path, source) == []
 
 
 def test_percentile_renames_require_a_known_input_row(tmp_path: Path) -> None:
@@ -618,8 +660,8 @@ MONEY_PREFIX = (
     "    group by flag\n"
 )
 SUM_RULE = (
-    "takes a field, or fields joined by `+`, `-` and `*`, of an Int, Float or "
-    "Decimal type; a number literal may join them only in an Int or Float result"
+    "takes a field, fields and number literals joined by `+`, `-` and `*`, "
+    "`Float(...)` of these, or a conditional of these, of an Int, Float, Decimal or Duration type"
 )
 STAGED = (
     "select `v = x if test else None` in one query, then `sum(v)` in another that "
@@ -629,34 +671,21 @@ STAGING = (
     "select the expression under a name in one query and `{0}` that name in "
     "another that reads it with `from`"
 )
-WAYS = (
-    "write it as fields joined by `+`, `-` and `*` alone, such as "
-    "`{0}(p - p * d)` for `{0}(p * (1 - d))`, also in a def over the fields, or "
-    + STAGING
-)
 
 
 @pytest.mark.parametrize(
     ("select", "expected"),
     [
-        (
-            "revenue = sum(price * (1 - discount))",
-            (
-                "PIE-S2315",
-                f"Aggregate function sum {SUM_RULE}; " + WAYS.format("sum"),
-            ),
-        ),
-        # A `/` that reads a Decimal has no type, so no staged column helps.
+        # A number literal joins the fields of a Decimal sum.
+        ("revenue = sum(price * (1 - discount)), taxed = avg(price * 1.07)", None),
+        # A quotient is staged alone: only `+`, `-` and `*` stand in the argument.
         (
             "mean = avg(price / qty)",
             (
                 "PIE-S2315",
-                f"Aggregate function avg {SUM_RULE}; a `/` that reads a Decimal has "
-                "no result type, and no avg of it exists yet",
+                f"Aggregate function avg {SUM_RULE}; " + STAGING.format("avg"),
             ),
         ),
-        # Fields alone and a def cannot write another typed argument: it is
-        # staged alone.
         (
             "unit = sum(qty / 2)",
             (
@@ -671,14 +700,15 @@ WAYS = (
                 f"Aggregate function sum {SUM_RULE}; " + STAGING.format("sum"),
             ),
         ),
-        # A conditional of any type is staged: a generator sums only Int fields,
-        # and a MySQL single file no field at all.
+        # A conditional of what the aggregate takes is an argument as it stands; one
+        # of another value is staged, as that value alone is.
+        ("mail = sum(price if qty > 1 else None)", None),
         (
-            "mail = sum(price if qty > 1 else None)",
-            ("PIE-S2315", f"Aggregate function sum {SUM_RULE}; {STAGED}"),
+            "mail = sum(qty if qty > 1 else 0), mean = avg(price * 2 if qty > 1 else 0)",
+            None,
         ),
         (
-            "mail = sum(qty if qty > 1 else None)",
+            "mail = sum(qty / 2 if qty > 1 else None)",
             ("PIE-S2315", f"Aggregate function sum {SUM_RULE}; {STAGED}"),
         ),
         (
@@ -686,19 +716,21 @@ WAYS = (
             (
                 "PIE-S2314",
                 "Aggregate function sum of a generator adds an Int field of x; a "
-                "Float or Decimal sum is not available yet; select "
-                "`price = price if <test> else None` in one query, then `sum(price)` "
-                "in another that reads it with `from`",
+                "Float or Decimal sum is not available yet; write the test in the "
+                "argument: `sum(price if test else None)`, which leaves the other rows "
+                "out",
             ),
         ),
         (
-            "m = median(price)",
+            "m = stddev(price)",
             (
                 "PIE-S2314",
-                "Aggregate function median expects Int or Float field argument, "
-                "got Money (Decimal(15, 2))",
+                "Aggregate function stddev expects Int or Float field argument, "
+                "got Money (Decimal(15, 2)); compute it in Float with "
+                "`stddev(Float(price))`",
             ),
         ),
+        ("m = stddev(Float(price)), n = median(price)", None),
         # The ways the rule names pass check.
         ("a = sum(price - price * discount), b = sum(net(price, discount))", None),
         (
@@ -738,16 +770,16 @@ def test_sum_avg_refusals_state_the_rule_and_the_way(
         ("let t = price / qty", "avg(t)", "avg(price / qty)"),
         ("let t = price / qty", "sum(t * 2)", "sum(price / qty * 2)"),
         (
-            "let v = price if qty > 1 else None",
+            "let v = qty / 2 if qty > 1 else None",
             "sum(v)",
-            "sum(price if qty > 1 else None)",
+            "sum(qty / 2 if qty > 1 else None)",
         ),
-        ("let t = price * (1 - discount)", "sum(t)", "sum(price * (1 - discount))"),
+        ("let t = qty / 2", "sum(t)", "sum(qty / 2)"),
         ("let t = qty % 2", "sum(t + 1)", "sum(qty % 2 + 1)"),
         (
-            "let a = 1 - discount\n    let b = a",
-            "sum(price * b)",
-            "sum(price * (1 - discount))",
+            "let a = qty % 2\n    let b = a",
+            "sum(qty * b)",
+            "sum(qty * (qty % 2))",
         ),
     ],
 )
@@ -788,48 +820,24 @@ UNTYPED_PREFIX = (
     "    from lines\n"
 )
 DECIMAL_FLOAT = "a Decimal does not mix with a Float in `+`, `-` or `*`, here {}"
+DIVIDED_FLOAT = "a Decimal does not mix with a Float in `/` or `%`, here {}"
 
 
 @pytest.mark.parametrize(
     ("lets", "argument", "cause"),
     [
-        # A `/` that reads a Float gives a Float, which meets the Decimal.
-        ("", "sum(rate / 2 * price)", DECIMAL_FLOAT.format("Float and Decimal")),
-        ("", "sum(rate / 2 + price * rate)", DECIMAL_FLOAT.format("Decimal and Float")),
-        ("", "avg(price * rate)", DECIMAL_FLOAT.format("Decimal and Float")),
-        ("", "sum(price * 1.5)", DECIMAL_FLOAT.format("Decimal and Float")),
-        # The Decimal and Float rule is that of `+`, `-` and `*` alone.
-        ("", "sum(price % rate)", "`%` of Decimal and Float has no type"),
-        ("", "avg(rate % price)", "`%` of Float and Decimal has no type"),
         ("", "sum(price and rate)", "`and` of Decimal and Float has no type"),
         ("", "sum(price or rate)", "`or` of Decimal and Float has no type"),
-        (
-            "    let w = Float(qty) / 2\n",
-            "avg(w * price)",
-            DECIMAL_FLOAT.format("Float and Decimal"),
-        ),
         ("", "sum(len(flag) / 2 + flag)", "`+` of Int and Text has no type"),
-        (
-            "",
-            "sum(rate if ok else 0)",
-            "the branches of a conditional differ, here Float and Int",
-        ),
         ("", "sum(qty if flag else 0)", "the test of a conditional is Text, not Bool"),
-        ("", "sum(qty if flag == 3 else 0)", "`==` does not compare Text and Int"),
-        ("", "sum(Float(price))", "no conversion from Decimal to Float exists"),
+        ("", "sum(flag == 3)", "`==` does not compare Text and Int"),
         (
             "",
-            "sum(shipped - shipped)",
-            "a Timestamp takes no arithmetic (no Timestamp interval exists)",
+            "sum(shipped + shipped)",
+            "a Timestamp takes only `+` and `-` of a Duration, and `-` of another "
+            "Timestamp",
         ),
         ("", "sum(-flag)", "`-` of Text has no type"),
-        # Only a `/` with a Decimal operand gets the `/` text.
-        ("", "sum(price / qty)", "a `/` that reads a Decimal has no result type"),
-        (
-            "    let r = price / discount\n",
-            "avg(r)",
-            "a `/` that reads a Decimal has no result type",
-        ),
     ],
 )
 def test_an_argument_without_a_type_names_its_cause(
@@ -852,26 +860,147 @@ def test_an_argument_without_a_type_names_its_cause(
     ]
 
 
-def test_a_conditional_sum_over_a_source_without_a_shape_is_staged(
-    tmp_path: Path,
+DIFFERENT_BRANCHES = "the branches of a conditional differ, here {}"
+
+
+@pytest.mark.parametrize(
+    ("lets", "argument", "cause", "way", "staged"),
+    [
+        # A `/` that reads a Float gives a Float, which meets the Decimal.
+        ("", "sum(rate / 2 * price)", DECIMAL_FLOAT, "rate / 2 * Float(price)", True),
+        ("", "avg(price * rate)", DECIMAL_FLOAT, "Float(price) * rate", False),
+        (
+            "",
+            "sum(rate + lines.price)",
+            DECIMAL_FLOAT,
+            "rate + Float(lines.price)",
+            False,
+        ),
+        ("", "sum(price % rate)", DIVIDED_FLOAT, "Float(price) % rate", True),
+        ("", "avg(rate / price)", DIVIDED_FLOAT, "rate / Float(price)", True),
+        (
+            "    let w = rate * 2\n",
+            "avg(w * price)",
+            DECIMAL_FLOAT,
+            "w * Float(price)",
+            False,
+        ),
+        ("", "median(price * rate)", DECIMAL_FLOAT, "Float(price) * rate", True),
+        (
+            "",
+            "quantile(price * rate, 0.9)",
+            DECIMAL_FLOAT,
+            "Float(price) * rate",
+            True,
+        ),
+        (
+            "",
+            "sum(price if ok else rate)",
+            DIFFERENT_BRANCHES,
+            "Float(price)` for `price",
+            False,
+        ),
+        ("", "max(price * rate)", DECIMAL_FLOAT, "Float(price) * rate", False),
+        (
+            "    let w = rate * 2\n",
+            "min(price - w)",
+            DECIMAL_FLOAT,
+            "Float(price) - w",
+            False,
+        ),
+        ("", "min(rate / price)", DIVIDED_FLOAT, "rate / Float(price)", True),
+        (
+            "",
+            "max(rate if ok else qty)",
+            DIFFERENT_BRANCHES,
+            "Float(qty)` for `qty",
+            False,
+        ),
+        (
+            "",
+            "count(rate if ok else qty)",
+            DIFFERENT_BRANCHES,
+            "Float(qty)` for `qty",
+            False,
+        ),
+        (
+            "",
+            "count_distinct(rate if ok else qty)",
+            DIFFERENT_BRANCHES,
+            "Float(qty)` for `qty",
+            True,
+        ),
+    ],
+)
+def test_a_value_beside_a_float_names_the_form_that_converts_it(
+    tmp_path: Path, lets: str, argument: str, cause: str, way: str, staged: bool
 ) -> None:
-    # A generator reads no field of such a row (PIE-S2334), so the staged column is
-    # the way, and it passes check.
-    prefix = 'source raw = postgres.table("raw")\n'
-    refused = prefix + (
+    """The form checks as the message says: in the aggregate, or in a query before it."""
+    name, inner = argument.removesuffix(")").removesuffix(", 0.9").split("(", 1)
+    source = UNTYPED_PREFIX + lets + "    group by flag\n    select flag, s = {}\n"
+    [(code, message)] = _errors(tmp_path, source.format(argument))
+    assert code == "PIE-S2315"
+    types = cause.split("here", 1)[0]
+    assert types in message
+    written = f"; write `{way}`"
+    converted, _, replaced = way.partition("` for `")
+    form = inner.replace(replaced, converted) if replaced else converted
+    if not staged:
+        assert message.endswith(written)
+        assert _errors(tmp_path, source.format(argument.replace(inner, form))) == []
+        return
+    assert message.endswith(f"{written} and {STAGING.format(name)}")
+    before = "table before:\n    from lines\n    select flag, v = " + form + "\n"
+    after = f"query q:\n    from before\n    group by flag\n    select flag, s = {name}(v{', 0.9' if name == 'quantile' else ''})\n"
+    assert _errors(tmp_path, UNTYPED_PREFIX.split("query q")[0] + before + after) == []
+
+
+@pytest.mark.parametrize(
+    ("lets", "argument", "way"),
+    [
+        ("", "stddev(lines.price)", "stddev(Float(lines.price))"),
+        ("", "variance(price * qty)", "variance(Float(price * qty))"),
+        ("", "variance(lines.price * 2)", "variance(Float(lines.price * 2))"),
+        ("    let w = price\n", "pstdev(w)", "pstdev(Float(w))"),
+        ("    let w = round(price, 1)\n", "pstdev(w)", None),
+        ("", "stddev(code)", None),
+    ],
+)
+def test_a_statistic_of_a_decimal_names_the_argument_as_written(
+    tmp_path: Path, lets: str, argument: str, way: str | None
+) -> None:
+    """After a JOIN a bare name can be of two inputs; and an alias whose name holds the
+    word Decimal is no Decimal."""
+    prefix = "type DecimalCode = Text\n" + UNTYPED_PREFIX.replace(
+        "    ok: Bool\n", "    ok: Bool\n    code: DecimalCode\n"
+    )
+    prefix = prefix.replace(
+        "query q:\n    from lines\n",
+        "shape Item:\n    qty: Int\n    price: Money\n    k = unique(qty)\n"
+        'source items: Item = postgres.table("items")\n'
+        "query q:\n    from lines\n    left join items on items.qty == lines.qty\n",
+    )
+    lets = lets.replace("price", "lines.price")
+    argument = argument.replace("price * qty", "lines.price * lines.qty")
+    way = way and way.replace("price * qty", "lines.price * lines.qty")
+    source = prefix + lets + "    select s = {}\n"
+    [(code, message)] = _errors(tmp_path, source.format(argument))
+    assert code == "PIE-S2314"
+    if way is None:
+        assert "; " not in message
+    else:
+        assert message.endswith(f"; compute it in Float with `{way}`")
+        assert _errors(tmp_path, source.format(way)) == []
+
+
+def test_a_source_without_a_shape_takes_a_conditional_sum(tmp_path: Path) -> None:
+    # As `sum(x)` does. A generator reads no field of such a row (PIE-S2334).
+    source = (
+        'source raw = postgres.table("raw")\n'
         "query q:\n    from raw\n    group by f\n"
         "    select f, s = sum(x if y > 1 else None)\n"
     )
-    assert [
-        (d["code"], d["suggestion"])
-        for d in cli.check(tmp_path, refused).json["diagnostics"]
-        if d["severity"] == "error"
-    ] == [("PIE-S2315", STAGED)]
-    staged = prefix + (
-        "query staged:\n    from raw\n    select f, v = x if y > 1 else None\n"
-        "query q:\n    from staged\n    group by f\n    select f, s = sum(v)\n"
-    )
-    assert _errors(tmp_path, staged) == []
+    assert _errors(tmp_path, source) == []
 
 
 def _errors(tmp_path: Path, source: str) -> list[tuple[str, str]]:

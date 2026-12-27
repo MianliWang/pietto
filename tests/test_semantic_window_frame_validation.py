@@ -35,7 +35,7 @@ def _window_diagnostics(
     code, severity, message, line and column."""
 
     source = (
-        "shape Row:\n    id: Int\n    value: Int\n"
+        "shape Row:\n    id: Int\n    value: Int\n    id_key = unique(id)\n"
         'source rows: Row = postgres.table("rows")\n'
         "query q:\n    from rows\n"
         + (
@@ -110,25 +110,14 @@ def test_single_file_check_judges_frame_offsets_after_let_inlining(
         lets=lets,
     )
 
-    warning = (
-        "Single-file SQL emission is unavailable because this RANGE window "
-        "frame has an offset; this warning does not change check's exit "
-        "status, but emit-sql will refuse this relation."
-    )
-    location_line = 10 if lets else 8
+    location_line = 11 if lets else 9
     message = (
         "Invalid window frame for function first_value: "
         f"{unit.upper()} offsets must be nonnegative integer literals up to "
         f"{_SIGNED64_MAX}"
     )
-    expected: list[tuple[object, ...]] = (
-        [("PIE-S2385", "warning", warning, location_line, 18)]
-        if accepted and unit == "range"
-        else []
-        if accepted
-        else [("PIE-S2104", "error", message, location_line, 18)]
-    )
-    assert diagnostics == expected
+    refused = [("PIE-S2104", "error", message, location_line, 18)]
+    assert diagnostics == ([] if accepted else refused)
 
 
 @pytest.mark.parametrize(
@@ -168,7 +157,7 @@ def test_frame_offset_reading_a_let_with_its_own_error_reports_only_that_error(
         lets=lets,
     )
 
-    assert diagnostics == [(code, message, 8, 13) for code, message in expected]
+    assert diagnostics == [(code, message, 9, 13) for code, message in expected]
 
 
 def test_field_frame_offset_named_like_a_refused_let_is_still_refused(
@@ -183,12 +172,12 @@ def test_field_frame_offset_named_like_a_refused_let_is_still_refused(
     )
 
     assert diagnostics == [
-        ("PIE-S2329", "Let binding cannot shadow input field: value", 8, 5),
+        ("PIE-S2329", "Let binding cannot shadow input field: value", 9, 5),
         (
             "PIE-S2104",
             "Invalid window frame for function first_value: ROWS offsets must be "
             f"nonnegative integer literals up to {_SIGNED64_MAX}",
-            10,
+            11,
             18,
         ),
     ]

@@ -244,16 +244,9 @@ pub fn _validate_dependency_occurrences(
     }
 }
 
-/// The project path that one dependency declaration of the package at `declaring_path` resolves
-/// to (the per-declaration part of `_validate_dependency_occurrences`, shared with the package
-/// stream decoder).
-///
-/// # Errors
-/// The errors of the declaration's version, pin and path.
-pub fn _resolve_dependency_declaration(
-    declaration: &PackageManifestDependency,
-    declaring_path: &str,
-) -> Result<String, Vec<Error>> {
+/// The errors of one dependency declaration's version and pin, which need no project root
+/// (`pietto package pack` has none).
+pub(crate) fn _dependency_pin_errors(declaration: &PackageManifestDependency) -> Vec<Error> {
     let mut errors = Vec::new();
     let path = Some(declaration.path.as_str());
     if !_is_strict_semver(&declaration.version) {
@@ -270,12 +263,26 @@ pub fn _resolve_dependency_declaration(
             path,
         ));
     }
+    errors
+}
+
+/// The project path that one dependency declaration of the package at `declaring_path` resolves
+/// to (the per-declaration part of `_validate_dependency_occurrences`, shared with the package
+/// stream decoder).
+///
+/// # Errors
+/// The errors of the declaration's version, pin and path.
+pub fn _resolve_dependency_declaration(
+    declaration: &PackageManifestDependency,
+    declaring_path: &str,
+) -> Result<String, Vec<Error>> {
+    let mut errors = _dependency_pin_errors(declaration);
     let resolved_path = _normalize_dependency_path(declaring_path, &declaration.path);
     if resolved_path.is_none() {
         errors.push(_error(
             ProjectDiscoveryErrorKind::ProjectPath,
             "Package dependency path escapes the pinned project root.",
-            path,
+            Some(declaration.path.as_str()),
         ));
     }
     match resolved_path {
@@ -404,6 +411,19 @@ pub fn _load_dependency_package(
     Vec<Error>,
     Vec<Arc<Diagnostic>>,
 ) {
+    load_dependency(location, true, frames)
+}
+
+/// [`_load_dependency_package`], which compares no pin unless `pinned`.
+fn load_dependency(
+    location: &Arc<LocatedDependencyPackage>,
+    pinned: bool,
+    frames: u32,
+) -> (
+    Option<Arc<LoadedDependencyPackage>>,
+    Vec<Error>,
+    Vec<Arc<Diagnostic>>,
+) {
     let occurrence = &location.occurrence;
     // `_load_package_content` calls the lambda, which calls `_validate_dependency_manifest`.
     let content_result = _load_package_content(
@@ -411,7 +431,12 @@ pub fn _load_dependency_package(
         &location.canonical_path,
         &location.directory_state,
         &|manifest_bytes| {
-            _validate_dependency_manifest(occurrence, manifest_bytes, frames.saturating_sub(3))
+            let (mut package, errors) =
+                _validate_dependency_manifest(occurrence, manifest_bytes, frames.saturating_sub(3));
+            if !pinned && let Some(package) = &mut package {
+                Arc::make_mut(package).content_digest_pin = None;
+            }
+            (package, errors)
         },
         // No found digest here, so nobody pastes another package's digest as its pin (PC2.08).
         &|_found| {
@@ -568,6 +593,25 @@ pub fn _build_package_load_plan_with(
     root_package: &Arc<LoadedRootPackage>,
     frames: u32,
 ) -> PackageLoadPlanResult {
+    build_plan(root_package, true, frames)
+}
+
+/// The plan of [`_build_package_load_plan_with`] where no pin is compared with the bytes or with
+/// another declarer's pin: each package's `content_digest` is the pin that its bytes have now.
+/// Only `pietto package repin` reads a tree so, and it checks what it writes with the pins.
+#[must_use]
+pub(crate) fn _build_unpinned_package_load_plan(
+    root_package: &Arc<LoadedRootPackage>,
+    frames: u32,
+) -> PackageLoadPlanResult {
+    build_plan(root_package, false, frames)
+}
+
+fn build_plan(
+    root_package: &Arc<LoadedRootPackage>,
+    pinned: bool,
+    frames: u32,
+) -> PackageLoadPlanResult {
     let root = LoadedPackage::LoadedRootPackage(Arc::clone(root_package));
     let blocked = |blocker, diagnostics: &[Arc<Diagnostic>]| {
         finish(None, Vec::new(), vec![blocker], diagnostics.to_vec())
@@ -642,9 +686,14 @@ pub fn _build_package_load_plan_with(
             // every accepted occurrence has); a declarer's repeat must also equal its own
             // accepted occurrence, so no verdict depends on which declarer came first.
             let accepted = &incoming_by_key[&key];
-            let shared = _occurrence_matches_package(&occurrence, existing)
+            let shared = (_occurrence_matches_package(&occurrence, existing)
+                || !pinned && occurrence.coordinate == *_package_coordinate(existing))
                 && occurrence.resolved_project_path == _package_project_path(existing)
-                && frame.occurrences[first].declaration == occurrence.declaration;
+                && same_declaration(
+                    &frame.occurrences[first].declaration,
+                    &occurrence.declaration,
+                    pinned,
+                );
             if !shared {
                 let blocker = _conflict_blocker(accepted, &occurrence, &location, existing);
                 return blocked(blocker, &diagnostics);
@@ -675,7 +724,7 @@ pub fn _build_package_load_plan_with(
 
         // `_build_package_load_plan` calls `_load_dependency_package`.
         let (loaded, load_errors, load_diagnostics) =
-            _load_dependency_package(&location, frames.saturating_sub(1));
+            load_dependency(&location, pinned, frames.saturating_sub(1));
         diagnostics.extend(load_diagnostics);
         let Some(child) = loaded else {
             return failed(load_errors, diagnostics, Some(location));
@@ -717,6 +766,19 @@ pub fn _build_package_load_plan_with(
         entries,
     };
     finish(Some(Arc::new(plan)), Vec::new(), Vec::new(), diagnostics)
+}
+
+/// Whether one declarer's repeat equals its first entry, whose pins count only when `pinned`.
+fn same_declaration(
+    first: &PackageManifestDependency,
+    repeat: &PackageManifestDependency,
+    pinned: bool,
+) -> bool {
+    let mut repeat = repeat.clone();
+    if !pinned {
+        repeat.sha256.clone_from(&first.sha256);
+    }
+    *first == repeat
 }
 
 /// py: `_project/package_load_plan.py:645`

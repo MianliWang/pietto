@@ -480,6 +480,7 @@ fn call(stages: &mut Stages, column: u32, callee: &str, argument: Expr) -> (Expr
         callee: NameOrDotted::NameExpr(name),
         arguments: vec![argument],
         aggregate_order_by: Vec::new(),
+        by: None,
     }));
     (expression, Expr::from(name))
 }
@@ -541,7 +542,7 @@ fn test_direct_nested_boolean_and_builtin_call_reuse_existing_kernel() {
     assert_eq!(nested_result.value_type.resolved_type.name, "Int");
     assert_eq!(
         nested_result.value_type.nullability,
-        EffectiveNullability::Unknown
+        EffectiveNullability::NonNull
     );
 
     let first = name_expr(stages, 16, "customer_id");
@@ -685,6 +686,7 @@ fn row_field(name: &str, type_name: &str, kind: ProjectResolvedTypeKind) -> Arc<
             kind,
             symbol: None,
             nested: None,
+            digits: Default::default(),
         }),
         nullability: ProjectRowFieldNullability::NonNull,
         field_def: None,

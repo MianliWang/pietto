@@ -213,7 +213,7 @@ fn request(json: &Json) -> [Value; 7] {
             object(Instance::PostgresDeploymentPremise(Arc::new(
                 PostgresDeploymentPremise {
                     schemas: premise,
-                    verify_keys: pietto_execution::py::Value::Bool(false),
+                    verify: pietto_execution::py::Value::Str("trust".into()),
                 },
             ))),
         )
@@ -232,7 +232,7 @@ fn request(json: &Json) -> [Value; 7] {
             object(Instance::MySQLDeploymentPremise(Arc::new(
                 MySQLDeploymentPremise {
                     schemas: premise,
-                    verify_keys: pietto_execution::py::Value::Bool(false),
+                    verify: pietto_execution::py::Value::Str("trust".into()),
                 },
             ))),
         )
@@ -245,6 +245,7 @@ fn request(json: &Json) -> [Value; 7] {
         max_rows: limit("max_rows"),
         max_bytes: limit("max_bytes"),
         seconds: limit("seconds"),
+        second_run: Value::Bool(true),
     })));
     [
         Value::Str(PyStr::from(text(get(json, "route")).as_str())),
@@ -648,8 +649,6 @@ fn save_registrations_match_the_oracle() {
                         "stable",
                         job,
                         &binding,
-                        &supplied,
-                        _saved::_named(named.as_deref()).as_ref(),
                         &supported,
                     ) {
                         Err(e) => rejected(&e.failure),
@@ -667,7 +666,7 @@ fn save_registrations_match_the_oracle() {
                                 Json::Bool(r.cleanup.is_none()),
                             ])
                         }
-                        Ok(ControlFlow::Continue((loaded, job, generation))) => {
+                        Ok(ControlFlow::Continue((job, generation))) => {
                             jobs.insert(name.clone(), Some(job.clone()));
                             let named = named.as_ref().map_or(Json::Null, |pairs| {
                                 Json::Array(
@@ -683,11 +682,6 @@ fn save_registrations_match_the_oracle() {
                                 s("captured"),
                                 s(&job),
                                 s(&generation),
-                                s(if Arc::ptr_eq(&loaded, template) {
-                                    "query"
-                                } else {
-                                    "loaded"
-                                }),
                                 route.text().map_or(Json::Null, s),
                                 s("stable"),
                                 Json::Array(supplied.iter().map(encode_py).collect()),
@@ -710,7 +704,14 @@ fn save_registrations_match_the_oracle() {
                 text.as_str().unwrap().to_owned()
             };
             let (want, got) = if qualified {
-                (vec![step[5].clone(), step[6].clone()], vec![got, after])
+                let mut want = step[5].clone();
+                if let Json::Array(items) = &mut want
+                    && items.first() == Some(&s("captured"))
+                {
+                    // Whose template 0.2.3 ran, the query's or the stored job's: now the query's.
+                    items.remove(3);
+                }
+                (vec![want, step[6].clone()], vec![got, after])
             } else {
                 (vec![step[5].clone()], vec![got])
             };

@@ -7,6 +7,7 @@ from typing import cast
 import pytest
 
 import _pietto_cli_public as cli_public
+from _pietto_sql_emission_document import MYSQL_HINT
 import pietto.cli as cli
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -152,7 +153,10 @@ def test_cli_json_sum_avg_sql_output_writes_exact_sql(
         ("        revenue = sum(status)\n", "PIE-S2314"),
         ("        average = avg(status)\n", "PIE-S2314"),
         ("        revenue = sum(avg(amount))\n", "PIE-S2311"),
-        ("        revenue = sum(amount) if True else 1\n", "PIE-S2310"),
+        (
+            "        revenue = sum(amount) if any(o.amount > 0 for o in orders) else 1\n",
+            "PIE-S2310",
+        ),
         ("        status\n        revenue = sum(amount)\n", "PIE-S2312"),
     ],
 )
@@ -206,7 +210,8 @@ _MYSQL_READINGS = (
     "    station: Int\n"
     "    level: Float | None\n"
     "    hits: Int\n"
-    "\n"
+    "    id_key = unique(id)\n"
+    ""
     'source readings: Reading = mysql.table("readings")\n'
     "\n"
 )
@@ -220,8 +225,7 @@ def _total(argument: str, over: str = "") -> str:
     )
 
 
-HINT = "/*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */"
-WINDOW_HINT = HINT.replace(" */", " SET_VAR(windowing_use_high_precision=ON) */")
+WINDOW_HINT = MYSQL_HINT.replace(" */", " SET_VAR(windowing_use_high_precision=ON) */")
 
 
 def test_mysql_float_totals_fail_where_mysql_reads_an_overflow_as_zero(
@@ -253,20 +257,20 @@ def test_mysql_float_totals_fail_where_mysql_reads_an_overflow_as_zero(
     assert (run.code, run.err) == (0, b"")
     assert run.text == (
         "-- station_levels\n"
-        f"SELECT {HINT}\n"
-        "    `station` AS `station`,\n"
-        f"    {total} AS `total`,\n"
-        f"    2.0 - ({total}) AS `rest`,\n"
+        f"SELECT {MYSQL_HINT}\n"
+        "    ANY_VALUE(`station`) AS `station`,\n"
+        f"    COALESCE({total}, 0e0) AS `total`,\n"
+        f"    2.0e0 - COALESCE({total}, 0e0) AS `rest`,\n"
         f"    -({total} / COUNT(`level`)) AS `lowered`,\n"
         "    AVG(CAST(`hits` AS DOUBLE)) AS `mean_hits`,\n"
-        "    MIN(`level`) AS `lowest`\n"
+        "    MIN(`level`) + 0 AS `lowest`\n"
         "FROM `readings`\n"
         "GROUP BY\n"
-        "    `station`\n"
+        "    COALESCE(`station`, `station`)\n"
         "HAVING\n"
-        f"    ({total}) > 1.0\n"
+        f"    COALESCE({total}, 0e0) > 1.0e0\n"
         "ORDER BY\n"
-        f"    {total} DESC;\n"
+        f"    COALESCE({total}, 0e0) DESC;\n"
     )
 
 
@@ -301,17 +305,18 @@ def test_postgres_float_totals_have_one_zero_and_no_sum_of_squares(
 
     assert (run.code, run.err) == (0, b"")
     grouped, _, windows = run.text.partition("-- running\n")
-    assert '    SUM("level" + 0.0) AS "total",\n' in grouped
-    assert '    2.0 - SUM("level" + 0.0) AS "rest",\n' in grouped
+    assert '    COALESCE(SUM("level" + 0.0), 0.0) AS "total",\n' in grouped
+    two, one = (f"CAST('{n}' AS pg_catalog.float8)" for n in ("2.0", "1.0"))
+    assert f'    {two} - COALESCE(SUM("level" + 0.0), 0.0) AS "rest",\n' in grouped
     mean = 'SUM("level" + 0.0) / COUNT("level")'
     assert f'    -({mean}) AS "lowered",\n' in grouped
     assert 'AVG(CAST("hits" AS double precision)) AS "mean_hits"\n' in grouped
-    assert '    SUM("level" + 0.0) > 1.0;\n' in grouped
+    assert f'    COALESCE(SUM("level" + 0.0), 0.0) > {one};\n' in grouped
     over = 'OVER (ORDER BY "id" ASC)'
     assert windows == (
         "SELECT\n"
         '    "id" AS "id",\n'
-        f'    SUM("level" + 0.0) {over} AS "total",\n'
+        f'    COALESCE(SUM("level" + 0.0) {over}, 0.0) AS "total",\n'
         f'    SUM("level" + 0.0) {over} / COUNT("level") {over} AS "mean"\n'
         'FROM "readings";\n'
     )
@@ -319,8 +324,8 @@ def test_postgres_float_totals_have_one_zero_and_no_sum_of_squares(
 
 def test_mysql_float_window_totals_read_one_named_window(tmp_path: Path) -> None:
     # MySQL computes each OVER clause apart, 30 times as slow for a guard of three, so equal
-    # windows of Float totals are declared once, beside the authored ones. The statement fixes
-    # the setting without which MySQL loses small values beside large ones in a sliding frame.
+    # windows are declared once, beside the authored ones. The statement fixes the setting
+    # without which MySQL loses small values beside large ones in a sliding frame.
     path = cli_public.source(
         tmp_path,
         _MYSQL_READINGS + "query running:\n"
@@ -338,17 +343,17 @@ def test_mysql_float_window_totals_read_one_named_window(tmp_path: Path) -> None
     run = cli_public.run("emit-sql", path, "--dialect", "mysql")
 
     first, second = " OVER `__pietto_window2`", " OVER `__pietto_window3`"
-    near = "(`level` * 2.0)"
+    near = "(`level` * 2.0e0)"
     assert (run.code, run.err) == (0, b"")
     assert run.text == (
         "-- running\n"
         f"SELECT {WINDOW_HINT}\n"
         "    `id` AS `id`,\n"
-        f"    {_total('`level`', ' OVER `__pietto_window`')} AS `own`,\n"
-        f"    {_total('`level`', first)} AS `total`,\n"
+        f"    COALESCE({_total('`level`', ' OVER `__pietto_window`')}, 0e0) AS `own`,\n"
+        f"    COALESCE({_total('`level`', first)}, 0e0) AS `total`,\n"
         f"    {_total('`level`', first)} / COUNT(`level`){first} AS `mean`,\n"
         f"    {_total(near, second)} / COUNT({near}){second} AS `near`,\n"
-        "    CAST(ROW_NUMBER() OVER (ORDER BY `id` ASC) AS SIGNED) AS `place`\n"
+        f"    CAST(ROW_NUMBER(){first} AS SIGNED) AS `place`\n"
         "FROM `readings`\n"
         "WINDOW\n"
         "    `__pietto_window` AS (PARTITION BY `station` ORDER BY `id` ASC),\n"
@@ -380,7 +385,7 @@ def test_mysql_guards_a_float_total_once_over_a_frame_without_this_row(
     assert run.text == (
         "-- beside\n"
         f"SELECT {WINDOW_HINT}\n"
-        f"    CASE WHEN LEAD(1){after} = 1 THEN {_total('`level`', after)} END AS `total`,\n"
+        f"    COALESCE(CASE WHEN LEAD(1){after} = 1 THEN {_total('`level`', after)} END, 0e0) AS `total`,\n"
         f"    CASE WHEN ROW_NUMBER(){before} > 1 THEN {total} END AS `mean`,\n"
         f"    CASE WHEN ROW_NUMBER(){before} > 1 THEN LAST_VALUE(`hits`){before} END"
         " AS `last`\n"
@@ -394,11 +399,15 @@ def test_mysql_guards_a_float_total_once_over_a_frame_without_this_row(
 def test_mysql_windows_of_other_totals_keep_their_sql(tmp_path: Path) -> None:
     # An average of Int adds up DOUBLE values too, so its statement fixes the setting.
     fields = (
-        ("lowest = min(level)", "MIN(`level`)", "lowest", HINT),
-        ("hit_total = sum(hits)", "SUM(`hits`)", "hit_total", HINT),
+        ("lowest = min(level)", "MIN(COALESCE(`level`))", "lowest", MYSQL_HINT),
+        ("hit_total = sum(hits)", "SUM(`hits`)", "hit_total", MYSQL_HINT),
         ("mean = avg(hits)", "AVG(CAST(`hits` AS DOUBLE))", "mean", WINDOW_HINT),
     )
     for field, sql, name, hint in fields:
+        keys, zero = "`id` ASC", ""
+        if name == "lowest":  # Rows that tie stand by the value, the least first.
+            keys += ", `level` IS NULL, `level` ASC ROWS UNBOUNDED PRECEDING"
+            zero = " + 0"
         path = cli_public.source(
             tmp_path,
             _MYSQL_READINGS + "query running:\n"
@@ -412,7 +421,7 @@ def test_mysql_windows_of_other_totals_keep_their_sql(tmp_path: Path) -> None:
         assert run.text == (
             "-- running\n"
             f"SELECT {hint}\n"
-            f"    {sql} OVER (ORDER BY `id` ASC) AS `{name}`\n"
+            f"    {sql} OVER (ORDER BY {keys}){zero} AS `{name}`\n"
             "FROM `readings`;\n"
         )
 
@@ -442,7 +451,7 @@ def test_a_mysql_statement_fixes_the_setting_for_a_relation_that_it_reads(
     _, high = run.text.split("-- high\n")
     high, other = high.split("-- other\n")
     assert f")\nSELECT {WINDOW_HINT}\n" in high and high.count("SET_VAR(") == 2
-    assert WINDOW_HINT not in other and HINT in other
+    assert WINDOW_HINT not in other and MYSQL_HINT in other
 
 
 def _golden_text(name: str) -> str:

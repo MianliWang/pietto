@@ -42,7 +42,7 @@ FAMILIES = {
         "Collect relation reads are available only in EXPLICIT_MODULES "
         "projects (schema version 2). Put this file in a project whose "
         "pietto.toml sets `schema_version = 2` and check it with `pietto check "
-        "--project`; `collect(relation)` is still an ordinary function call.",
+        "--project`, or join the rows and read them flat; `collect(relation)` is still an ordinary function call.",
         "query q:\n    from rows\n    select:\n        nested = collect children\n",
         (4, 18, 4, 34),
     ),
@@ -219,10 +219,10 @@ def test_collect_and_unnest_gate_in_source_order_and_explain_their_context(
 
     assert _located(gated) == [("PIE-S2801", 3, 5), ("PIE-S2801", 6, 18)]
     unnest = (
-        f"{_TO_EXPLICIT_MODULES}; a module that defines its own `unnest` keeps "
+        f"{_TO_EXPLICIT_MODULES}, or join the rows and read them flat; a module that defines its own `unnest` keeps "
         "an ordinary function call."
     )
-    collect = f"{_TO_EXPLICIT_MODULES}; `collect(relation)` is still an ordinary function call."
+    collect = f"{_TO_EXPLICIT_MODULES}, or join the rows and read them flat; `collect(relation)` is still an ordinary function call."
     # Text output prints only the message, so it ends with the suggestion.
     assert [(d["message"], d["suggestion"]) for d in gated] == [
         (
@@ -237,6 +237,17 @@ def test_collect_and_unnest_gate_in_source_order_and_explain_their_context(
         ),
     ]
     assert _gated(_project_diagnostics(tmp_path, source)) == []
+    # A version 1 project has no JOIN to read the rows flat with.
+    root = cli.project(
+        tmp_path / "flat",
+        {"main.pietto": source},
+        'schema_version = 1\n\n[sources]\ninclude = ["*.pietto"]\n',
+    )
+    flat = cli.run("check", "--project", root, "--format", "json").json["diagnostics"]
+    way = ", or join the rows and read them flat"
+    assert [(d["message"], d["suggestion"]) for d in _gated(flat)] == [
+        (d["message"].replace(way, ""), d["suggestion"].replace(way, "")) for d in gated
+    ]
 
 
 @pytest.mark.parametrize(

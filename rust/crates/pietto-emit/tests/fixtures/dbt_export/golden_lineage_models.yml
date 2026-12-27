@@ -1,0 +1,397 @@
+models:
+  - name: "shop_paid_orders"
+    config:
+      contract:
+        enforced: true
+      meta:
+        pietto:
+          module: "models/shop.pietto"
+          kind: "table"
+          name: "paid_orders"
+          order_by: []
+          premises:
+            - kind: "not_null"
+              rule: "orders.id.not_null"
+              module: "models/shop.pietto"
+              subject: "orders"
+              fields: ["id"]
+              proofs: ["read"]
+            - kind: "not_null"
+              rule: "orders.customer_id.not_null"
+              module: "models/shop.pietto"
+              subject: "orders"
+              fields: ["customer_id"]
+              proofs: ["read"]
+            - kind: "not_null"
+              rule: "orders.amount.not_null"
+              module: "models/shop.pietto"
+              subject: "orders"
+              fields: ["amount"]
+              proofs: ["read"]
+            - kind: "not_null"
+              rule: "orders.placed_at.not_null"
+              module: "models/shop.pietto"
+              subject: "orders"
+              fields: ["placed_at"]
+              proofs: ["read"]
+            - kind: "not_null"
+              rule: "orders.placed_on.not_null"
+              module: "models/shop.pietto"
+              subject: "orders"
+              fields: ["placed_on"]
+              proofs: ["read"]
+            - kind: "not_null"
+              rule: "orders.paid.not_null"
+              module: "models/shop.pietto"
+              subject: "orders"
+              fields: ["paid"]
+              proofs: ["read"]
+            - kind: "not_null"
+              rule: "orders.quantity.not_null"
+              module: "models/shop.pietto"
+              subject: "orders"
+              fields: ["quantity"]
+              proofs: ["read"]
+            - kind: "not_null"
+              rule: "orders.priority.not_null"
+              module: "models/shop.pietto"
+              subject: "orders"
+              fields: ["priority"]
+              proofs: ["read"]
+    columns:
+      - name: "id"
+        quote: true
+        data_type: "bigint"
+        config:
+          meta:
+            pietto:
+              lineage:
+                values:
+                  - module: "models/shop.pietto"
+                    source: "orders"
+                    field: "id"
+                    transform: "identity"
+                rows: []
+      - name: "customer_id"
+        quote: true
+        data_type: "bigint"
+        config:
+          meta:
+            pietto:
+              lineage:
+                values:
+                  - module: "models/shop.pietto"
+                    source: "orders"
+                    field: "customer_id"
+                    transform: "identity"
+                rows: []
+      - name: "amount"
+        quote: true
+        data_type: "numeric(12,2)"
+        config:
+          meta:
+            pietto:
+              lineage:
+                values:
+                  - module: "models/shop.pietto"
+                    source: "orders"
+                    field: "amount"
+                    transform: "identity"
+                rows: []
+      - name: "placed_at"
+        quote: true
+        data_type: "timestamp without time zone"
+        config:
+          meta:
+            pietto:
+              lineage:
+                values:
+                  - module: "models/shop.pietto"
+                    source: "orders"
+                    field: "placed_at"
+                    transform: "identity"
+                rows: []
+      - name: "placed_on"
+        quote: true
+        data_type: "date"
+        config:
+          meta:
+            pietto:
+              lineage:
+                values:
+                  - module: "models/shop.pietto"
+                    source: "orders"
+                    field: "placed_on"
+                    transform: "identity"
+                rows: []
+      - name: "paid"
+        quote: true
+        data_type: "boolean"
+        config:
+          meta:
+            pietto:
+              lineage:
+                values:
+                  - module: "models/shop.pietto"
+                    source: "orders"
+                    field: "paid"
+                    transform: "identity"
+                rows: []
+      - name: "weight"
+        quote: true
+        data_type: "double precision"
+        config:
+          meta:
+            pietto:
+              lineage:
+                values:
+                  - module: "models/shop.pietto"
+                    source: "orders"
+                    field: "weight"
+                    transform: "identity"
+                rows: []
+      - name: "quantity"
+        quote: true
+        data_type: "integer"
+        config:
+          meta:
+            pietto:
+              lineage:
+                values:
+                  - module: "models/shop.pietto"
+                    source: "orders"
+                    field: "quantity"
+                    transform: "identity"
+                rows: []
+      - name: "priority"
+        quote: true
+        data_type: "smallint"
+        config:
+          meta:
+            pietto:
+              lineage:
+                values:
+                  - module: "models/shop.pietto"
+                    source: "orders"
+                    field: "priority"
+                    transform: "identity"
+                rows: []
+  - name: "shop_spend_by_customer"
+    config:
+      contract:
+        enforced: true
+      meta:
+        pietto:
+          module: "models/shop.pietto"
+          kind: "query"
+          name: "spend_by_customer"
+          order_by: []
+          premises:
+            - kind: "not_null"
+              rule: "orders.customer_id.not_null"
+              module: "models/shop.pietto"
+              subject: "orders"
+              fields: ["customer_id"]
+              proofs: ["read"]
+            - kind: "not_null"
+              rule: "orders.amount.not_null"
+              module: "models/shop.pietto"
+              subject: "orders"
+              fields: ["amount"]
+              proofs: ["read"]
+    columns:
+      - name: "customer_id"
+        quote: true
+        data_type: "bigint"
+        config:
+          meta:
+            pietto:
+              lineage:
+                values:
+                  - module: "models/shop.pietto"
+                    source: "orders"
+                    field: "customer_id"
+                    transform: "identity"
+                rows: []
+      - name: "orders_count"
+        quote: true
+        data_type: "bigint"
+        config:
+          meta:
+            pietto:
+              lineage:
+                values:
+                  - transform: "aggregate"
+                    function: "count"
+                rows: []
+      - name: "spent"
+        quote: true
+        data_type: "numeric(31,2)"
+        config:
+          meta:
+            pietto:
+              lineage:
+                values:
+                  - module: "models/shop.pietto"
+                    source: "orders"
+                    field: "amount"
+                    transform: "aggregate"
+                    function: "sum"
+                rows: []
+  - name: "shop_recent_orders"
+    description: "Rows of the Pietto-verified SQL. Order by placed_at desc, then customer_name asc, then order_id asc to read them in its order, comparing text keys in the C collation; rows equal on every key have no promised order."
+    config:
+      contract:
+        enforced: true
+      meta:
+        pietto:
+          module: "models/shop.pietto"
+          kind: "query"
+          name: "recent_orders"
+          order_by:
+            - column: "placed_at"
+              direction: "desc"
+              nulls: "last"
+            - column: "customer_name"
+              direction: "asc"
+              nulls: "last"
+            - column: "order_id"
+              direction: "asc"
+              nulls: "last"
+          premises:
+            - kind: "not_null"
+              rule: "customers.id.not_null"
+              module: "models/shop.pietto"
+              subject: "customers"
+              fields: ["id"]
+              proofs: ["read"]
+            - kind: "not_null"
+              rule: "customers.name.not_null"
+              module: "models/shop.pietto"
+              subject: "customers"
+              fields: ["name"]
+              proofs: ["read"]
+            - kind: "unique"
+              rule: "customers.id_key"
+              module: "models/shop.pietto"
+              subject: "customers"
+              fields: ["id"]
+              proofs: ["total_order"]
+            - kind: "not_null"
+              rule: "orders.id.not_null"
+              module: "models/shop.pietto"
+              subject: "orders"
+              fields: ["id"]
+              proofs: ["read"]
+            - kind: "not_null"
+              rule: "orders.customer_id.not_null"
+              module: "models/shop.pietto"
+              subject: "orders"
+              fields: ["customer_id"]
+              proofs: ["read"]
+            - kind: "not_null"
+              rule: "orders.placed_at.not_null"
+              module: "models/shop.pietto"
+              subject: "orders"
+              fields: ["placed_at"]
+              proofs: ["read"]
+            - kind: "unique"
+              rule: "orders.id_key"
+              module: "models/shop.pietto"
+              subject: "orders"
+              fields: ["id"]
+              proofs: ["total_order"]
+    columns:
+      - name: "order_id"
+        quote: true
+        data_type: "bigint"
+        config:
+          meta:
+            pietto:
+              lineage:
+                values:
+                  - module: "models/shop.pietto"
+                    source: "orders"
+                    field: "id"
+                    transform: "rename"
+                rows: []
+      - name: "customer_name"
+        quote: true
+        data_type: "text"
+        config:
+          meta:
+            pietto:
+              lineage:
+                values:
+                  - module: "models/shop.pietto"
+                    source: "customers"
+                    field: "name"
+                    transform: "rename"
+                rows: []
+      - name: "region"
+        quote: true
+        data_type: "text"
+        config:
+          meta:
+            pietto:
+              lineage:
+                values:
+                  - module: "models/shop.pietto"
+                    source: "customers"
+                    field: "region"
+                    transform: "identity"
+                rows: []
+      - name: "placed_at"
+        quote: true
+        data_type: "timestamp without time zone"
+        config:
+          meta:
+            pietto:
+              lineage:
+                values:
+                  - module: "models/shop.pietto"
+                    source: "orders"
+                    field: "placed_at"
+                    transform: "identity"
+                rows: []
+  - name: "shop_tagged"
+    config:
+      contract:
+        enforced: true
+      meta:
+        pietto:
+          module: "models/shop.pietto"
+          kind: "query"
+          name: "tagged"
+          order_by: []
+          premises:
+            - kind: "not_null"
+              rule: "orders.id.not_null"
+              module: "models/shop.pietto"
+              subject: "orders"
+              fields: ["id"]
+              proofs: ["read"]
+    columns:
+      - name: "id"
+        quote: true
+        data_type: "bigint"
+        config:
+          meta:
+            pietto:
+              lineage:
+                values:
+                  - module: "models/shop.pietto"
+                    source: "orders"
+                    field: "id"
+                    transform: "identity"
+                rows: []
+      - name: "tag"
+        quote: true
+        data_type: "text"
+        config:
+          meta:
+            pietto:
+              lineage:
+                values:
+                  - transform: "literal"
+                rows: []

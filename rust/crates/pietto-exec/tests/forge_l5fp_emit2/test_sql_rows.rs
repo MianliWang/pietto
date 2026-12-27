@@ -59,6 +59,7 @@ fn message(error: &SchemaError) -> String {
 /// retire with them (09:18Z harness-helper class).
 #[test]
 fn test_a_float_literal_product_that_rounds_to_zero_is_refused() {
+    let _floats = pietto_syntax::forge_float_literals::read();
     let all = cases(
         "test_sql_rows",
         "test_a_float_literal_product_that_rounds_to_zero_is_refused",

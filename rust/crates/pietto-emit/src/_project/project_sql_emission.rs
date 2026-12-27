@@ -11,18 +11,24 @@
     clippy::enum_variant_names
 )] // Python names kept (RS-6)
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
 use pietto_ast::ast_nodes::{Ast, Expr, Id, LiteralExpr, LiteralValue, Span};
 use pietto_diag::errors::Diagnostic;
 use pietto_plan::_project::project_sql_plan_verification::ProjectSQLPlanVerification;
+use pietto_plan::py::ProjectSQLPlanOrProjectSQLPlanUnavailable;
+use pietto_project_core::_project::module_catalog::{ProjectDeclarationOccurrence, occ_def_raw};
+use pietto_project_core::_project::project_once::{model_reads, query_members};
+use pietto_qbir::_project::project_query_block_ir_verification::ProjectIRQueryBlockAnalysisBundle;
+use pietto_semantic::semantic::member_reads::{MeasureRead, QueryReads};
 use pyvalue::json::{Key, Value};
 use pyvalue::{PyError, PyInt, PyStr};
 
 use crate::_project::project_sql_emission_contract::{
-    Blocker, BlockerSubject, CODES, InputError, Preparation, PreparedEmission, ResourceLimits,
-    canonical, canonical_bytes, prepare_project_sql_emission,
+    Blocker, BlockerSubject, CODES, InputError, MAX_SQL_BYTES, Preparation, PreparedEmission,
+    ResourceLimits, canonical, canonical_bytes, prepare_project_sql_emission,
 };
 use std::collections::HashMap;
 
@@ -31,8 +37,9 @@ use crate::_project::project_sql_emission_aggregation::{
 };
 use crate::_project::project_sql_emission_ast::{
     GeneratedRequirement, OrCompiled, OriginalRequirement, Producer, RowBody, RowColumn, SQLSymbol,
-    Subject as AstSubject, Unit, ValueItem, query_units, terminal_ref,
+    Subject as AstSubject, Unit, ValueItem, query_units, statement_units, terminal_ref,
 };
+use crate::_project::project_sql_emission_enums as enums;
 use crate::_project::project_sql_emission_nested::CollectLateral;
 use crate::_project::project_sql_emission_results::{PortObject, ResultStage};
 use crate::_project::project_sql_emission_rows::{
@@ -44,9 +51,12 @@ use crate::_project::project_sql_emission_values::ValuesBody;
 use crate::_project::project_sql_emission_windows::{WindowOrigin, WindowProjectionColumn};
 use pietto_plan::_project::project_sql_emission_parameters::{
     Fixed, LiteralOrigin, NativeUse, OriginPort, Original, OriginalRef, Parameter, PyValue, Site,
-    Slot, ValueNode, representation, tag_of, value_nodes, wire_value,
+    Slot, ValueNode, leaf_digits, representation, tag_of, value_nodes, wire_value,
 };
-use pietto_plan::_project::project_sql_plan::{ProjectSQLPlan, ProjectSQLPlanRef as Ref};
+use pietto_plan::_project::project_sql_plan::{
+    ProjectSQLPlan, ProjectSQLPlanRef as Ref, planned_relations, relation_spans,
+    statement_diagnostics,
+};
 use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression;
 use pietto_plan::_project::project_sql_plan_literals::{
     ProjectSQLFixedLiteralValue, ProjectSQLLiteralSlot,
@@ -120,6 +130,8 @@ pub struct EmissionArtifactBase {
     >,
     pub parameter_uses:
         Vec<std::sync::Arc<pietto_plan::_project::project_sql_emission_parameters::NativeUse>>,
+    /// Set once `_verify_base_structure` found nothing against its own request.
+    pub proven: pietto_project_base::_project::project_verification_scope::Proven,
 }
 impl EmissionArtifact for EmissionArtifactBase {}
 impl EmissionArtifactMethods for EmissionArtifactBase {
@@ -150,6 +162,10 @@ pub struct EmissionOutcome {
     pub blockers: Vec<std::sync::Arc<crate::_project::project_sql_emission_contract::Blocker>>,
     pub cli_errors: Vec<std::sync::Arc<crate::_project::project_sql_emission_contract::InputError>>,
     pub family: Option<String>,
+    /// The public document, where the check of its size wrote it.
+    pub written: std::sync::OnceLock<Vec<u8>>,
+    /// Set where rule set `v2` changed the program that the statement is of.
+    pub changed: std::sync::OnceLock<()>,
 }
 impl PartialEq for EmissionOutcome {
     /// Python identity (`eq=False` or a plain class).
@@ -180,21 +196,44 @@ impl EmissionOutcome {
         )
     }
 
-    /// `EmissionOutcome(status, diagnostics, blockers=.., cli_errors=.., family=..)`.
+    /// `EmissionOutcome(status, diagnostics, blockers=.., cli_errors=.., family=..)`, without a
+    /// blocker that only follows from another one: that of a check of Pietto's own records beside
+    /// one with a public word, and one without a place beside its like with a place.
     pub fn failure(
         status: &str,
         diagnostics: Vec<Arc<Diagnostic>>,
-        blockers: Vec<Arc<Blocker>>,
+        mut blockers: Vec<Arc<Blocker>>,
         cli_errors: Vec<Arc<InputError>>,
         family: Option<String>,
     ) -> Self {
+        let internal = |blocker: &Blocker| blocker.detail.starts_with("internal_");
+        if !blockers.iter().all(|blocker| internal(blocker)) {
+            blockers.retain(|blocker| !internal(blocker));
+        }
+        let mut kept: Vec<Arc<Blocker>> = Vec::with_capacity(blockers.len());
+        for blocker in &blockers {
+            let placed = |other: &&Arc<Blocker>| {
+                other.location.is_some()
+                    && (&other.code, &other.detail) == (&blocker.code, &blocker.detail)
+                    && _ref(&other.subject) == _ref(&blocker.subject)
+            };
+            let blocker = match blocker.location {
+                None => blockers.iter().find(placed).unwrap_or(blocker),
+                Some(_) => blocker,
+            };
+            if !kept.iter().any(|other| Arc::ptr_eq(other, blocker)) {
+                kept.push(Arc::clone(blocker));
+            }
+        }
         Self {
             status: status.to_owned(),
             diagnostics,
             artifact: None,
-            blockers,
+            blockers: kept,
             cli_errors,
             family,
+            written: Default::default(),
+            changed: Default::default(),
         }
     }
 }
@@ -259,18 +298,33 @@ pub fn realize_project_sql(
             None,
         ));
     }
+    // Main's derivation lifts no such limit, and its refusal would hide the limit.
+    let limited = |outcome: &EmissionOutcome| {
+        matches!(&outcome.blockers[..], [blocker]
+            if STATEMENT_LIMITS.contains(&blocker.detail.as_str()))
+    };
     // Keep the existing blocker precedence of the narrower physical cells.
-    let outcome = crate::_project::project_sql_emission_rows::as_main_if_refused(
-        request,
-        || _realize_prepared_sql(ast, request),
-        |outcome| {
-            // Main's derivation lifts no such limit, and its refusal would hide the limit.
-            let limited = matches!(&outcome.blockers[..], [blocker]
-                if STATEMENT_LIMITS.contains(&blocker.detail.as_str()));
-            outcome.status == "BLOCKED" && !limited
-        },
-        |outcome| structure_limited(&outcome.blockers),
-    );
+    let emit = |request: &Arc<PreparedEmission>| {
+        crate::_project::project_sql_emission_rows::as_main_if_refused(
+            request,
+            || {
+                let mut same_tests = false;
+                let outcome = realize_prepared(ast, request, &mut same_tests);
+                (outcome, same_tests)
+            },
+            |(outcome, _)| outcome.status == "BLOCKED" && !limited(outcome),
+            |(outcome, _)| structure_limited(&outcome.blockers),
+        )
+    };
+    let (mut outcome, same_tests) = emit(request);
+    if request.early && limited(&outcome) && !same_tests {
+        // The tests that the SQL makes earlier than the query can take it past such a limit.
+        outcome = emit(&Arc::new(PreparedEmission {
+            early: false,
+            ..(**request).clone()
+        }))
+        .0;
+    }
     Arc::new(EmissionOutcome {
         status: outcome.status.clone(),
         diagnostics: outcome.diagnostics.clone(),
@@ -278,6 +332,8 @@ pub fn realize_project_sql(
         blockers: outcome.blockers.clone(),
         cli_errors: outcome.cli_errors.clone(),
         family: Some(request.family.clone()),
+        written: outcome.written.clone(),
+        changed: outcome.changed.clone(),
     })
 }
 
@@ -342,6 +398,8 @@ pub fn rewritten_or_default(
             blockers: vec![],
             cli_errors: vec![],
             family: default.family.clone(),
+            written: Default::default(),
+            changed: Default::default(),
         }),
         "BLOCKED"
             if !rewritten.blockers.is_empty()
@@ -420,9 +478,14 @@ fn render_failure(
     diagnostics: &[Arc<Diagnostic>],
     error: &pietto_plan::_project::project_sql_plan::Raised,
 ) -> Arc<EmissionOutcome> {
-    use crate::_project::project_sql_emission_rendering::SQLSizeLimit;
+    use crate::_project::project_sql_emission_rendering::{SQLCopyLimit, SQLSizeLimit};
     if error.class == SQLSizeLimit::CLASS {
         blocked(diagnostics, one("PIE-B1007", "sql_byte_limit_exceeded"))
+    } else if error.class == SQLCopyLimit::CLASS {
+        blocked(
+            diagnostics,
+            one("PIE-B1007", "relation_copy_limit_exceeded"),
+        )
     } else {
         blocked(
             diagnostics,
@@ -447,8 +510,7 @@ fn server_limit_blocker(family: &str, sql: &[u8]) -> Option<Arc<Blocker>> {
     let (code, detail) = match excess(sql, family == "mysql")? {
         Excess::Nodes => ("PIE-B1007", "merged_expression_limit_exceeded"),
         Excess::Nesting => ("PIE-B1007", "select_nesting_limit_exceeded"),
-        Excess::Copies => ("PIE-B1007", "relation_copy_limit_exceeded"),
-        // The code that the count of one window stage has had.
+        Excess::Copies | Excess::Reads => ("PIE-B1007", "relation_copy_limit_exceeded"),
         Excess::Windows => ("PIE-B1005", "window_count_limit_exceeded"),
     };
     Some(Arc::new(Blocker::new(
@@ -515,27 +577,31 @@ fn verified_outcome(
                 .collect(),
         );
     }
-    let outcome = EmissionOutcome {
+    let mut outcome = EmissionOutcome {
         status: "VERIFIED".to_owned(),
         diagnostics: diagnostics.to_vec(),
         artifact: Some(artifact),
         blockers: vec![],
         cli_errors: vec![],
         family: None,
+        written: Default::default(),
+        changed: Default::default(),
     };
     // The public document names every selected source, so a source path that is not UTF-8 fails
     // `canonical` here (Python's `UnicodeEncodeError`); the outcome stays VERIFIED and the CLI's
     // `_emit_owner` rejects it with project_path, as Python's `except UnicodeEncodeError` does.
     // shortcut: execution's guard preparation then proceeds where Python raises; port that raise
     // if an execution test names a source file that is not UTF-8.
-    if let Ok(document) = canonical(&_public_document(&outcome))
-        && i64::try_from(document.len() + 1).unwrap_or(i64::MAX)
+    if let Ok(document) = canonical(&_public_document(&outcome)) {
+        if i64::try_from(document.len() + 1).unwrap_or(i64::MAX)
             > resource_limits(request).artifact_bytes
-    {
-        return blocked(
-            diagnostics,
-            one("PIE-B1007", "artifact_byte_limit_exceeded"),
-        );
+        {
+            return blocked(
+                diagnostics,
+                one("PIE-B1007", "artifact_byte_limit_exceeded"),
+            );
+        }
+        outcome.written = document.into();
     }
     Arc::new(outcome)
 }
@@ -544,6 +610,14 @@ fn verified_outcome(
 pub fn _realize_prepared_sql(
     ast: &Arc<Ast>,
     request: &Arc<PreparedEmission>,
+) -> Arc<EmissionOutcome> {
+    realize_prepared(ast, request, &mut false)
+}
+
+fn realize_prepared(
+    ast: &Arc<Ast>,
+    request: &Arc<PreparedEmission>,
+    same_tests: &mut bool,
 ) -> Arc<EmissionOutcome> {
     let _frame = crate::frames::enter("_realize_prepared_sql");
     use crate::_project::project_sql_emission_ast::{
@@ -556,8 +630,14 @@ pub fn _realize_prepared_sql(
     use pietto_plan::_project::project_sql_emission_parameters::{ValueNode, value_nodes};
     let diagnostics = &request.verification.completed.diagnostics;
     let limits = resource_limits(request);
+    // The plan holds the texts of outputs that the statement leaves out, too: here they count against
+    // the most that `sql_bytes` can be, and the SQL itself against the contract's.
+    let most = ResourceLimits {
+        sql_bytes: MAX_SQL_BYTES,
+        ..limits
+    };
     if let Some(detail) =
-        (request.plan().ok()).and_then(|plan| literal_text_excess(ast, &plan, &limits))
+        (request.plan().ok()).and_then(|plan| literal_text_excess(ast, &plan, &most))
     {
         return blocked(diagnostics, one("PIE-B1007", detail));
     }
@@ -578,7 +658,7 @@ pub fn _realize_prepared_sql(
         );
     };
     if !projection_chain_shape(ast, &plan) {
-        return _realize_row_query(ast, request, diagnostics);
+        return _realize_row_query(ast, request, diagnostics, same_tests);
     }
     let select = build_sql_ast(ast, request);
     let query = Q::SQLSelect(select.clone());
@@ -618,22 +698,26 @@ pub fn _realize_prepared_sql(
         generated_requirements: generated,
         fixed_values: plan.fixed_envelope.values.clone(),
         parameter_uses: uses,
+        proven: Default::default(),
     };
     verified_outcome(request, diagnostics, artifact)
 }
 
 /// py: `_project/project_sql_emission.py:245`
-pub fn _realize_row_query(
+fn _realize_row_query(
     ast: &Arc<Ast>,
     request: &Arc<PreparedEmission>,
     diagnostics: &[Arc<Diagnostic>],
+    same_tests: &mut bool,
 ) -> Arc<EmissionOutcome> {
     let _frame = crate::frames::enter("_realize_row_query");
     use crate::_project::project_sql_emission_ast::{
         build_row_requirements, plan_problem, query_units, realize_rows, row_parameter_leaves,
+        statement_units,
     };
     use crate::_project::project_sql_emission_rendering::{
-        MYSQL_STORED_READ_TWICE, mysql_repeated_read, render_join_sql, render_row_sql,
+        MYSQL_STORED_READ_TWICE, mysql_repeated_read, mysql_set_readers, nests_too_deep,
+        render_join_sql, render_row_sql,
     };
     use crate::_project::project_sql_emission_verification::verify_row_query;
     use crate::py::{
@@ -651,6 +735,12 @@ pub fn _realize_row_query(
             },
         );
     };
+    if request.family == "mysql" && nests_too_deep(query_units(&query)) {
+        return blocked(
+            diagnostics,
+            one("PIE-B1007", "select_nesting_limit_exceeded"),
+        );
+    }
     #[cfg(feature = "forge-hooks")]
     let verify_row_query = crate::_project::forge_hooks::hook::<
         fn(
@@ -666,6 +756,10 @@ pub fn _realize_row_query(
             diagnostics,
             one("PIE-B1008", "internal_plan_ast_correspondence"),
         );
+    }
+    // Only the original derivation can rule out a different result on retry.
+    if request.family == "mysql" && request.early && !rows::another_profile() {
+        super::project_sql_emission_ast::prepare_statement(ast, &query, same_tests);
     }
     let rendered = match &query {
         Q::SQLJoinQuery(join) => render_join_sql(ast, join),
@@ -697,7 +791,7 @@ pub fn _realize_row_query(
     >("emission.mysql_repeated_read")
     .unwrap_or(mysql_repeated_read);
     let repeated = (request.family == "mysql" && fieldless.is_empty())
-        .then(|| mysql_repeated_read(query_units(&query), &rendered))
+        .then(|| mysql_repeated_read(statement_units(ast, &query), &rendered))
         .flatten();
     if let Some((unit, join)) = repeated {
         let site = |join: &crate::_project::project_sql_emission_joins::JoinBody| match &join.join {
@@ -707,7 +801,15 @@ pub fn _realize_row_query(
             OrCompiled::Compiled(_) => None,
         };
         // The relation's declaration: at the JOIN that reads it, or alone.
-        let declared = (request.plan().ok()).and_then(|plan| unit_declaration(ast, &plan, &unit));
+        let plan = request.plan().ok();
+        let declared = (plan.as_ref()).and_then(|plan| unit_declaration(ast, plan, &unit));
+        let readers = mysql_set_readers(statement_units(ast, &query), &rendered, &unit);
+        let measure =
+            (plan.as_ref()).and_then(|plan| measure_that_repeats(ast, request, plan, &readers));
+        if let Some(mut problem) = measure {
+            problem.related.push(declared);
+            return blocked(diagnostics, vec![Arc::new(problem)]);
+        }
         let location = join.as_deref().and_then(site);
         let related = location.as_ref().and(declared.clone());
         let mut problem = plan_problem(
@@ -741,6 +843,7 @@ pub fn _realize_row_query(
         generated_requirements: generated,
         fixed_values: plan.fixed_envelope.values.clone(),
         parameter_uses: uses,
+        proven: Default::default(),
     };
     let outcome = verified_outcome(request, diagnostics, artifact);
     if outcome.status == "VERIFIED" && !fieldless.is_empty() {
@@ -750,12 +853,40 @@ pub fn _realize_row_query(
     outcome
 }
 
-/// The source declaration of the relation that a unit computes.
-fn unit_declaration(
+/// The refusal of `read`, a measure that needs a SELECT of its own in a statement that cannot have it.
+pub(crate) fn measure_apart(read: &MeasureRead, family: Option<&str>) -> Blocker {
+    let (code, detail) = ("PIE-B1003", "measure_plan_not_admitted");
+    let mut blocker = Blocker::new(code, detail, BlockerSubject::Other, Some(read.site.clone()));
+    let action = blocker_suggestion(code, detail, family);
+    blocker.suggestion = Some(format!("{}: {action}", read.text));
+    blocker
+}
+
+/// [`measure_apart`] where all the relations that `readers` compute are SELECTs of one query's plan.
+fn measure_that_repeats(
     ast: &Ast,
-    plan: &pietto_plan::_project::project_sql_plan::ProjectSQLPlan,
-    unit: &Unit,
-) -> Option<Span> {
+    request: &PreparedEmission,
+    plan: &ProjectSQLPlan,
+    readers: &[Unit],
+) -> Option<Blocker> {
+    let owners: Option<Vec<_>> = (readers.iter())
+        .map(|unit| unit_owner(plan, unit))
+        .collect();
+    let owners = owners?;
+    let completion = &request.verification.completed.effective_outputs.base;
+    let reads = model_reads(completion, owners.first()?);
+    let written = |query: &&QueryReads| {
+        (owners.iter()).all(|own| {
+            let at = pietto_semantic::py::span(ast, occ_def_raw(&own.definition));
+            query.is_of(&own.identity.declared_name, at)
+        })
+    };
+    let read = reads.queries.iter().find(written)?.first_split()?;
+    Some(measure_apart(read, Some(&request.family)))
+}
+
+/// The relation that a unit computes.
+fn unit_owner(plan: &ProjectSQLPlan, unit: &Unit) -> Option<Arc<ProjectDeclarationOccurrence>> {
     let definition = match unit {
         Unit::Row(body) => &body.definition.original,
         Unit::Result(body) => &body.definition.original,
@@ -773,9 +904,13 @@ fn unit_declaration(
     let OrCompiled::Project(definition) = definition else {
         return None;
     };
-    let owner = definition.entry.owner();
-    let node = pietto_project_core::_project::module_catalog::occ_def_raw(&owner.definition);
-    ast.node(node).span().cloned()
+    Some(definition.entry.owner())
+}
+
+/// The source declaration of the relation that a unit computes.
+fn unit_declaration(ast: &Ast, plan: &ProjectSQLPlan, unit: &Unit) -> Option<Span> {
+    let owner = unit_owner(plan, unit)?;
+    ast.node(occ_def_raw(&owner.definition)).span().cloned()
 }
 
 fn string(text: impl Into<PyStr>) -> Value {
@@ -790,7 +925,6 @@ fn optional<T>(value: Option<T>, make: impl FnOnce(T) -> Value) -> Value {
     value.map_or(Value::Null, make)
 }
 
-/// A dict literal, keys in source order (`canonical` sorts them).
 /// One `request.sources` record: the module, its text's digest and size, and each constant that
 /// `--set` gave a value, when one did. None for an overlay, whose text is no file's.
 pub(crate) fn source_record(
@@ -816,6 +950,7 @@ pub(crate) fn source_record(
     Some(object(record))
 }
 
+/// A dict literal, keys in source order (`canonical` sorts them).
 pub(crate) fn object(items: Vec<(&str, Value)>) -> Value {
     Value::Object(
         items
@@ -853,6 +988,45 @@ pub fn _location(value: Option<&Span>) -> Value {
             ("end_column", int(i64::from(span.end_column))),
         ])
     })
+}
+
+/// [`statement_diagnostics`] of `found`, for the statement whose plan `checked` holds.
+pub fn checked_diagnostics(
+    ast: &Ast,
+    checked: &ProjectSQLPlanVerification,
+    found: &[Arc<Diagnostic>],
+) -> Vec<Arc<Diagnostic>> {
+    let bundle = &checked.analysis_bundle;
+    match &checked.plan {
+        ProjectSQLPlanOrProjectSQLPlanUnavailable::ProjectSQLPlan(plan) => {
+            let read = plan.bindings.definitions.iter();
+            let read = relation_spans(ast, read.map(|item| item.entry.owner()));
+            statement_diagnostics(ast, bundle, &read, found)
+        }
+        ProjectSQLPlanOrProjectSQLPlanUnavailable::ProjectSQLPlanUnavailable(_) => {
+            unplanned_diagnostics(ast, bundle, &checked.selected_owner, found)
+        }
+    }
+}
+
+/// [`statement_diagnostics`] of `found`, for a statement of `owner` without a plan: with the
+/// warnings of the relations that its plan would hold.
+pub fn unplanned_diagnostics(
+    ast: &Ast,
+    bundle: &Arc<ProjectIRQueryBlockAnalysisBundle>,
+    owner: &Arc<ProjectDeclarationOccurrence>,
+    found: &[Arc<Diagnostic>],
+) -> Vec<Arc<Diagnostic>> {
+    match planned_relations(ast, bundle, owner) {
+        Some(read) => statement_diagnostics(ast, bundle, &read, found),
+        None => found.to_vec(),
+    }
+}
+
+/// The diagnostics in the document of the statement that `checked` proves.
+pub fn statement_diagnostic_values(ast: &Ast, checked: &ProjectSQLPlanVerification) -> Value {
+    let found = checked_diagnostics(ast, checked, &checked.completed.diagnostics);
+    Value::Array(found.iter().map(|item| diagnostic_value(item)).collect())
 }
 
 /// `dataclasses.asdict` of a diagnostic.
@@ -1106,10 +1280,24 @@ fn decimal_parameters(realization: &Realization) -> Value {
     object(vec![("precision", at("precision")), ("scale", at("scale"))])
 }
 
-/// The `logical_type`, `nullable` and `representation` of one realized builtin column.
+/// A column as the statement's last SELECT shows it: an `enum` as the text of its label.
+fn as_shown(realization: &Realization) -> Cow<'_, Realization> {
+    if realization.tag != enums::TAG {
+        return Cow::Borrowed(realization);
+    }
+    let family = match enums::native(Some(realization)) {
+        true => "postgres",
+        false => "mysql",
+    };
+    let shown = enums::shown(&Arc::new(realization.clone()), family);
+    Cow::Owned(Arc::unwrap_or_clone(shown))
+}
+
+/// The `logical_type`, `nullable` and `representation` of one realized column.
 fn realized(realization: &Realization) -> [(&'static str, Value); 3] {
+    let realization = as_shown(realization);
     [
-        ("logical_type", _logical_type(realization)),
+        ("logical_type", _logical_type(&realization)),
         ("nullable", nullable_value(&realization.nullable)),
         (
             "representation",
@@ -1182,6 +1370,19 @@ fn site_refv(site: &Site) -> Value {
     }
 }
 
+/// A Decimal's precision and scale.
+fn digits_object((precision, scale): (i64, i64)) -> Value {
+    object(vec![("precision", int(precision)), ("scale", int(scale))])
+}
+
+/// The digits of a Decimal literal, else None.
+fn literal_parameters(value: &pietto_plan::py::SQLNullOrSQLAnchorOrSQLUnary) -> Value {
+    optional(
+        value_nodes(value).last().and_then(leaf_digits),
+        digits_object,
+    )
+}
+
 /// `value.original` of a literal chain's root.
 fn chain_original(value: &pietto_plan::py::SQLNullOrSQLAnchorOrSQLUnary) -> &Original {
     use pietto_plan::py::SQLNullOrSQLAnchorOrSQLUnary as V;
@@ -1214,7 +1415,7 @@ pub fn _public_document(outcome: &EmissionOutcome) -> Value {
         Q::SQLSelect(select) => select,
         query => {
             let columns = _row_columns(ast, query, &slots);
-            return _document(ast, outcome, artifact, request, columns, &slots);
+            return _document(ast, artifact, request, columns, &slots);
         }
     };
     let mut columns = Vec::new();
@@ -1234,7 +1435,7 @@ pub fn _public_document(outcome: &EmissionOutcome) -> Value {
                                 "name",
                                 optional(tag_of(ast, chain_original(&origin.value)), string),
                             ),
-                            ("parameters", Value::Null),
+                            ("parameters", literal_parameters(&origin.value)),
                         ]),
                     ),
                     ("nullable", Value::Bool(false)),
@@ -1275,8 +1476,9 @@ pub fn _public_document(outcome: &EmissionOutcome) -> Value {
                 let mut representation =
                     crate::_project::project_sqlite_emission::json_value(&field.representation);
                 // The storage that the statement gives, as for a column of any other shape.
-                if let Some(read) = rows::field_realization(field)
-                    && read.tag == "Text"
+                let read = rows::field_realization(field);
+                if let Some(read) = &read
+                    && matches!(read.tag.as_str(), "Text" | "Timestamp" | "Instant")
                     && let Value::Object(members) = &mut representation
                     && let Some((_, storage)) = (members.iter_mut()).find(
                         |(key, _)| matches!(key, Key::Str(k) if k.as_str() == Some("storage")),
@@ -1284,27 +1486,33 @@ pub fn _public_document(outcome: &EmissionOutcome) -> Value {
                 {
                     *storage = dict_value(&read.storage);
                 }
+                let [logical, nullable, representation] = match &read {
+                    Some(label) if label.tag == enums::TAG => realized(label),
+                    _ => {
+                        let parameters = optional(field.decimal.as_ref(), |d| {
+                            object(vec![
+                                ("precision", int(d.precision)),
+                                ("scale", int(d.scale)),
+                            ])
+                        });
+                        let logical = object(vec![
+                            ("kind", string(logical.kind.value())),
+                            ("name", string(&logical.name)),
+                            ("parameters", parameters),
+                        ]);
+                        [
+                            ("logical_type", logical),
+                            ("nullable", get(&representation, "nullable").clone()),
+                            ("representation", representation),
+                        ]
+                    }
+                };
                 columns.push(object(vec![
                     ("ordinal", int(column.ordinal)),
                     ("label", string(&column.label)),
-                    (
-                        "logical_type",
-                        object(vec![
-                            ("kind", string(logical.kind.value())),
-                            ("name", string(&logical.name)),
-                            (
-                                "parameters",
-                                optional(field.decimal.as_ref(), |d| {
-                                    object(vec![
-                                        ("precision", int(d.precision)),
-                                        ("scale", int(d.scale)),
-                                    ])
-                                }),
-                            ),
-                        ]),
-                    ),
-                    ("nullable", get(&representation, "nullable").clone()),
-                    ("representation", representation.clone()),
+                    logical,
+                    nullable,
+                    representation,
                     (
                         "correspondence",
                         object(vec![
@@ -1326,7 +1534,7 @@ pub fn _public_document(outcome: &EmissionOutcome) -> Value {
             }
         }
     }
-    _document(ast, outcome, artifact, request, columns, &slots)
+    _document(ast, artifact, request, columns, &slots)
 }
 
 /// py: `_project/project_sql_emission.py:437`: one terminal column's exact image through every
@@ -1427,19 +1635,11 @@ pub fn _values_columns(unit: &ValuesBody) -> Vec<Value> {
     unit.columns
         .iter()
         .map(|column| {
-            let realization = &column.realization;
-            let [_, nullable, representation] = realized(realization);
+            let [logical, nullable, representation] = realized(&column.realization);
             object(vec![
                 ("ordinal", int(column.ordinal)),
                 ("label", string(&column.label)),
-                (
-                    "logical_type",
-                    object(vec![
-                        ("kind", string("builtin")),
-                        ("name", string(&realization.tag)),
-                        ("parameters", Value::Null),
-                    ]),
-                ),
+                logical,
                 nullable,
                 representation,
                 (
@@ -1714,7 +1914,7 @@ pub fn _stage_columns(
     result
 }
 
-/// `column.site`: the expression site of the projection or let value a column realizes.
+/// `column.site`: the expression site of the value a column realizes.
 fn value_site(item: &ValueItem) -> (&Arc<Ref>, &'static str) {
     use pietto_plan::py::ProjectSQLExpressionSiteOrProjectSQLJoinedSite as L;
     use pietto_plan::py::ProjectSQLExpressionSiteOrProjectSQLJoinedSiteEtce96421 as P;
@@ -1728,6 +1928,7 @@ fn value_site(item: &ValueItem) -> (&Arc<Ref>, &'static str) {
             L::ProjectSQLExpressionSite(s) => (&s.r#ref, s.role.value()),
             L::ProjectSQLJoinedSite(s) => (&s.r#ref, s.role.value()),
         },
+        ValueItem::OrderKey(site) => (site.r#ref(), "order"),
     }
 }
 
@@ -1809,7 +2010,7 @@ pub fn _collect_column(
                                 object(vec![
                                     ("ordinal", int(index as i64)),
                                     ("label", string(*name)),
-                                    ("logical_type", _logical_type(realization)),
+                                    ("logical_type", _logical_type(&as_shown(realization))),
                                     ("nullable", nullable_value(&realization.nullable)),
                                 ])
                             })
@@ -2157,7 +2358,6 @@ fn evidence_list(items: Vec<IndexMap<String, Value>>) -> Vec<Value> {
 /// py: `_project/project_sql_emission.py:942`
 pub fn _document(
     ast: &Ast,
-    outcome: &EmissionOutcome,
     artifact: &EmissionArtifactBase,
     request: &PreparedEmission,
     columns: Vec<Value>,
@@ -2254,7 +2454,7 @@ pub fn _document(
     let collect_evidence = _collect_evidence(artifact);
     let units = match &artifact.ast {
         Q::SQLSelect(_) => &[][..],
-        query => query_units(query),
+        query => statement_units(&artifact.arena, query),
     };
     for (i, item) in artifact.generated_requirements.iter().enumerate() {
         let kind = item.kind.as_str();
@@ -2278,11 +2478,12 @@ pub fn _document(
                 "literal" => {
                     let original = Original::Expression(expression.clone());
                     let tag = tag_of(ast, &original);
-                    let value: PyValue = match expression {
-                        E::ProjectSQLLiteral(l) => (&ast.get(l.expression).value).into(),
-                        E::ProjectSQLBoundLiteral(l) => (&ast.get(l.expression).value).into(),
+                    let literal = match expression {
+                        E::ProjectSQLLiteral(l) => l.expression,
+                        E::ProjectSQLBoundLiteral(l) => l.expression,
                         _ => panic!("AttributeError: a literal requirement names a literal"),
                     };
+                    let value = PyValue::from(&ast.get(literal).value.typed(tag.unwrap_or("")));
                     object(vec![
                         ("tag", optional(tag, string)),
                         ("value", py_json(&wire_value(tag.unwrap_or(""), &value))),
@@ -2504,7 +2705,8 @@ pub fn _document(
                     .iter()
                     .enumerate()
                     .map(|(i, value)| {
-                        object(vec![
+                        let digits = Slot::Project(value.slot.clone()).digits();
+                        let mut entry = vec![
                             ("slot", int(i as i64)),
                             ("reference", refv(&value.slot.r#ref)),
                             ("site", refv(&value.slot.site.r#ref)),
@@ -2513,7 +2715,9 @@ pub fn _document(
                                 "value",
                                 py_json(&wire_value(value.tag.value(), &fixed_value(value))),
                             ),
-                        ])
+                        ];
+                        entry.extend(digits.map(|digits| ("parameters", digits_object(digits))));
+                        object(entry)
                     })
                     .collect(),
             ),
@@ -2524,15 +2728,10 @@ pub fn _document(
         ("requirements", Value::Array(requirements)),
         (
             "diagnostics",
-            Value::Array(
-                outcome
-                    .diagnostics
-                    .iter()
-                    .map(|d| diagnostic_value(d))
-                    .collect(),
-            ),
+            statement_diagnostic_values(ast, &request.verification),
         ),
     ];
+    document.extend(query_members(ast, &checked.completed, owner));
     if !parameterized {
         return object(document);
     }
@@ -2781,6 +2980,13 @@ fn same_diagnostics(found: &[Arc<Diagnostic>], expected: &[Arc<Diagnostic>]) -> 
 /// Python's `UnicodeEncodeError` for a failure whose text is not UTF-8 (one
 /// `_normalized_failure` did not normalize, such as a usage message that joins raw argv).
 pub fn serialize_project_sql_emission(outcome: &Arc<EmissionOutcome>) -> Result<Vec<u8>, PyError> {
+    serialize_with_verification(outcome).map(|(data, _)| data)
+}
+
+/// Whether the document still verifies after the artifact and byte-limit checks.
+pub(super) fn serialize_with_verification(
+    outcome: &Arc<EmissionOutcome>,
+) -> Result<(Vec<u8>, bool), PyError> {
     use crate::_project::project_sql_emission_ast::resource_limits;
     use crate::_project::project_sql_emission_verification::verify_project_sql_emission;
     let replaced;
@@ -2801,12 +3007,13 @@ pub fn serialize_project_sql_emission(outcome: &Arc<EmissionOutcome>) -> Result<
         });
         let blocker = match artifact {
             Some((_, base)) if accepted => {
-                let mut data = canonical_bytes(&_public_document(outcome));
+                let mut data = (outcome.written.get().cloned())
+                    .unwrap_or_else(|| canonical_bytes(&_public_document(outcome)));
                 data.push(b'\n');
                 if i64::try_from(data.len()).unwrap_or(i64::MAX)
                     <= resource_limits(&base.request).artifact_bytes
                 {
-                    return Ok(data);
+                    return Ok((data, true));
                 }
                 one("PIE-B1007", "artifact_byte_limit_exceeded")
             }
@@ -2841,7 +3048,7 @@ pub fn serialize_project_sql_emission(outcome: &Arc<EmissionOutcome>) -> Result<
     }
     let mut data = canonical(&_failure(outcome))?;
     data.push(b'\n');
-    Ok(data)
+    Ok((data, false))
 }
 
 /// py: `_project/project_sql_emission.py:1310`
@@ -2866,5 +3073,7 @@ pub struct CompiledEmissionArtifactBase {
         Vec<std::sync::Arc<pietto_plan::_project::project_sql_plan::CompiledFixedValue>>,
     pub parameter_uses:
         Vec<std::sync::Arc<pietto_plan::_project::project_sql_emission_parameters::NativeUse>>,
+    /// Its complete check passed (without a guard).
+    pub proven: pietto_project_base::_project::project_verification_scope::Proven,
 }
 impl CompiledEmissionArtifact for CompiledEmissionArtifactBase {}

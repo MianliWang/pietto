@@ -36,15 +36,18 @@ INT_AMOUNT_PREFIX = (
         "expected_result_type",
     ),
     [
-        ("value = sum(amount + 1)", "Int", "unknown", "Int"),
-        ("value = sum(1 + amount)", "Int", "unknown", "Int"),
-        ("value = sum(amount - 1)", "Int", "unknown", "Int"),
-        ("value = sum(amount * 2)", "Int", "unknown", "Int"),
-        ("value = sum(score + 1)", "Float", "unknown", "Float"),
-        ("value = sum(amount + 1.5)", "Float", "unknown", "Float"),
-        ("value = avg(amount + 1)", "Int", "unknown", "Float"),
-        ("value = avg(score * 2)", "Float", "unknown", "Float"),
-        ("value = avg(score + 1.5)", "Float", "unknown", "Float"),
+        ("value = sum(amount + 1)", "Int", "non_null", "Int"),
+        ("value = sum(1 + amount)", "Int", "non_null", "Int"),
+        ("value = sum(amount - 1)", "Int", "non_null", "Int"),
+        ("value = sum(amount * 2)", "Int", "non_null", "Int"),
+        ("value = sum(score + 1)", "Float", "non_null", "Float"),
+        ("value = sum(amount + 1.5)", "Decimal", "non_null", "Decimal"),
+        ("value = sum(amount + Float(1.5))", "Float", "non_null", "Float"),
+        ("value = sum(price + 1)", "Decimal", "non_null", "Decimal"),
+        ("value = avg(1.5 - price)", "Decimal", "non_null", "Decimal"),
+        ("value = avg(amount + 1)", "Int", "non_null", "Float"),
+        ("value = avg(score * 2)", "Float", "non_null", "Float"),
+        ("value = avg(score + 1.5)", "Float", "non_null", "Float"),
     ],
 )
 def test_sum_avg_numeric_literal_expression_arguments_are_semantically_accepted(
@@ -72,11 +75,12 @@ def test_sum_avg_numeric_literal_expression_arguments_are_semantically_accepted(
     ).projection("value")
 
     assert _errors(result) == []
-    _assert_field(field, expected_result_type, "nullable")
+    nullability = "non_null" if "sum(" in projection else "nullable"
+    _assert_field(field, expected_result_type, nullability)
     _assert_value_type(
         expression_type,
         expected_result_type,
-        "nullable",
+        nullability,
     )
     _assert_value_type(
         argument_type,
@@ -96,7 +100,7 @@ def test_qualified_field_and_unary_leaves_are_semantically_accepted() -> None:
     schema = result.schema()
 
     assert _errors(result) == []
-    _assert_field(schema["total"], "Int", "nullable")
+    _assert_field(schema["total"], "Int", "non_null")
     _assert_field(schema["average"], "Float", "nullable")
 
 
@@ -118,7 +122,7 @@ def test_grouped_numeric_literal_aggregate_arguments_are_semantically_accepted()
     assert _errors(result) == []
     assert list(schema) == ["status", "total", "average"]
     _assert_field(schema["status"], "Text", "non_null")
-    _assert_field(schema["total"], "Int", "nullable")
+    _assert_field(schema["total"], "Int", "non_null")
     _assert_field(schema["average"], "Float", "nullable")
 
 
@@ -133,7 +137,7 @@ def test_phase26_decimal_field_only_expression_arguments_remain_accepted() -> No
     schema = result.schema()
 
     assert _errors(result) == []
-    _assert_field(schema["total"], "Decimal", "nullable")
+    _assert_field(schema["total"], "Decimal", "non_null")
     _assert_field(schema["average"], "Decimal", "nullable")
 
 
@@ -202,38 +206,27 @@ def test_unsupported_literal_and_expression_shapes_still_use_s2315(
     assert _errors(result) == [("PIE-S2315", aggregate_argument(function_name, way))]
 
 
-@pytest.mark.parametrize(
-    ("projection", "way"),
-    [
-        ("value = sum(price + 1)", None),
-        # A Decimal beside a Float has no type: its cause and no way.
-        (
-            "value = sum(price + 1.5)",
-            untyped(
-                "sum",
-                "a Decimal does not mix with a Float in `+`, `-` or `*`, here Decimal and Float",
-            ),
-        ),
-        (
-            "value = sum(price + score)",
-            untyped(
-                "sum",
-                "a Decimal does not mix with a Float in `+`, `-` or `*`, here Decimal and Float",
-            ),
-        ),
-    ],
-)
-def test_decimal_literal_multiplication_and_mixed_promotion_remain_deferred(
-    projection: str, way: str | None
+@pytest.mark.parametrize("other", ["score", "Float(1.5)"])
+def test_a_decimal_beside_a_float_in_an_aggregate_names_its_conversion(
+    other: str,
 ) -> None:
     result = analysis(
         SOURCE_PREFIX + "table aggregate_stats:\n"
         "    from orders\n"
         "    select:\n"
-        f"        {projection}\n"
+        f"        value = sum(price + {other})\n"
     )
 
-    assert _errors(result) == [("PIE-S2315", aggregate_argument("sum", way))]
+    assert _errors(result) == [
+        (
+            "PIE-S2315",
+            aggregate_argument(
+                "sum",
+                "a Decimal does not mix with a Float in `+`, `-` or `*`, here "
+                f"Decimal and Float; write `Float(price) + {other}`",
+            ),
+        )
+    ]
 
 
 @pytest.mark.parametrize(
@@ -243,7 +236,7 @@ def test_decimal_literal_multiplication_and_mixed_promotion_remain_deferred(
             "value = sum(lower(status))",
             (
                 "PIE-S2314",
-                "Aggregate function sum expects Int, Float, or Decimal field "
+                "Aggregate function sum expects Int, Float, Decimal, or Duration field "
                 "argument, got Text",
             ),
         ),
@@ -252,10 +245,10 @@ def test_decimal_literal_multiplication_and_mixed_promotion_remain_deferred(
             ("PIE-S2311", "Nested aggregate avg() is not supported"),
         ),
         (
-            "value = sum(amount) if True else 1",
+            "value = sum(amount) if any(o.amount > 0 for o in orders) else 1",
             (
                 "PIE-S2310",
-                "Aggregate composition requires scalar calls or arithmetic over direct aggregates, group keys and literals; invalid composition around sum(); select the sum() under a name in one query, then compute with that name in another that reads it with `from`",
+                "An output that computes over sum() cannot hold `any(...)` over a relation; select the sum() under a name in one query, then compute with that name in another that reads it with `from`",
             ),
         ),
     ],

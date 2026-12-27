@@ -10,6 +10,8 @@ import contextlib
 import io
 import json
 from pathlib import Path
+import subprocess
+import sys
 from typing import Any
 
 import pytest
@@ -223,6 +225,54 @@ def test_project_invalid_let_cases_fail_closed(
 
     assert document["ok"] is False
     assert ("PIE-S2102", expected_message) in _diagnostics(document)
+
+
+@pytest.mark.parametrize("project", [False, True])
+@pytest.mark.parametrize(
+    ("body", "codes"),
+    [
+        (
+            "    let id = id + 1\n    group by id\n    select id, n = count()\n",
+            {"PIE-S2329", "PIE-S2330"},
+        ),
+        (
+            "    let k = v + 1\n    let v = k if k > 1 else None\n    group by k\n"
+            "    select k, n = count()\n",
+            {"PIE-S2330"},
+        ),
+        ("    let k = -k\n    select id\n    order by k\n", {"PIE-S2330"}),
+        (
+            "    let more = score + 1\n    let k = k\n    select:\n"
+            "        place = row_number() window(order by k)\n"
+            "        before = lag(more) window(order by id)\n",
+            {"PIE-S2330"},
+        ),
+        (
+            "    let u = users\n    inner join u on u.id == users.score\n"
+            "    let k = k if u.score > 1 else None\n    select most = sum(u.score)\n"
+            "    qualify sum(k) == 1\n",
+            {"PIE-S2330"},
+        ),
+    ],
+    ids=["group", "each other", "order", "window", "join"],
+)
+def test_a_let_that_reads_itself_is_an_error_of_its_query(
+    tmp_path: Path, body: str, codes: set[str], project: bool
+) -> None:
+    """In a process of its own: a check once followed the name for ever."""
+    root = _project(tmp_path, f"query q:\n    from users\n{body}")
+    (root / "pietto.toml").write_text(
+        'schema_version = 2\n\n[sources]\ninclude = ["*.pietto"]\n', encoding="utf-8"
+    )
+    target = ["--project", str(root)] if project else [str(root / "models.pietto")]
+    program = "import sys; from pietto.cli import main; sys.exit(main())"
+    done = subprocess.run(
+        [sys.executable, "-c", program, "check", *target, "--format", "json"],
+        capture_output=True,
+        timeout=30,
+    )
+    assert done.returncode == 1, done.stderr
+    assert codes <= {item["code"] for item in json.loads(done.stdout)["diagnostics"]}
 
 
 def test_project_qualified_let_reference_stays_unknown(tmp_path: Path) -> None:

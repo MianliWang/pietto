@@ -8,6 +8,7 @@ shape Order:
     k: Int | None
     ratio: Float | None
     price: Decimal(18, 4) | None
+    id_key = unique(id)
 shape Payment:
     id: Int
     customer_id: Int | None

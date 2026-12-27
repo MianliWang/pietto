@@ -34,15 +34,15 @@ from pietto import _extras as extras
 
 # The selections chosen by the S18 dispatch, stated independently of pyproject.
 EXTRAS = {
-    "arrow": ["pyarrow==26.0.1"],
+    "arrow": ["pyarrow==27.0.0"],
     # The row routes' clients, the ADBC driver manager and the DuckDB engine are
     # compiled in (l5pgdeps, l5depsdrop): PyArrow, and the ADBC driver whose
     # library the route loads.
-    "execute-postgres": ["pyarrow==26.0.1"],
-    "execute-mysql": ["pyarrow==26.0.1"],
-    "execute-postgres-adbc": ["pyarrow==26.0.1", "adbc-driver-postgresql==1.13.0"],
+    "execute-postgres": ["pyarrow==27.0.0"],
+    "execute-mysql": ["pyarrow==27.0.0"],
+    "execute-postgres-adbc": ["pyarrow==27.0.0", "adbc-driver-postgresql==1.13.0"],
     # D79.02 and D80.05: each interop extra pins only its target library.
-    "execute-duckdb": ["pyarrow==26.0.1"],
+    "execute-duckdb": ["pyarrow==27.0.0"],
     "interop-pandas": ["pandas==3.1.2"],
     "interop-polars": ["polars==2.2.0"],
     "interop-numpy": ["numpy==2.5.5"],
@@ -54,7 +54,7 @@ EXTRAS["analytics"] = [pin for extra in ("arrow", *INTEROP) for pin in EXTRAS[ex
 ROUTES = ("execute-postgres", "execute-mysql", "execute-postgres-adbc")
 # The wheel depends on nothing; the ANTLR runtime is development-only (R-L5-5).
 CORE: set[str] = set()
-ARROW = CORE | {"pyarrow==26.0.1"}
+ARROW = CORE | {"pyarrow==27.0.0"}
 POSTGRES = ARROW
 MYSQL = ARROW
 # The driver's own dependency keeps the manager in the locked closure.
@@ -98,6 +98,8 @@ def test_selections_are_exactly_the_dispatch_extras_and_core_is_unchanged():
         for extra, requirements in EXTRAS.items()
     }
     assert package["metadata"]["provides-extras"] == list(EXTRAS)
+    # The engine oracle runs in the ordinary development environment.
+    assert {"name": "duckdb"} in package["dev-dependencies"]["dev"]
     # Ruff follows the development lock independently of the runtime pins.
     assert {"name": "ruff"} in package["dev-dependencies"]["dev"]
     assert packages["ruff"]["version"]
@@ -133,7 +135,7 @@ def test_selections_are_exactly_the_dispatch_extras_and_core_is_unchanged():
         "polars-runtime-32": "2.2.0",
         "psycopg": "3.3.10",
         "psycopg-binary": "3.3.10",
-        "pyarrow": "26.0.1",
+        "pyarrow": "27.0.0",
         "scipy": "1.18.1",
         "typing-extensions": "4.16.0",
     }
@@ -255,8 +257,8 @@ def _cell_closure(tmp_path, monkeypatch, cell, closure):
 @pytest.mark.parametrize(
     "cell,closure",
     (
-        ("execute-duckdb", "pyarrow==26.0.1\n"),
-        ("interop-numpy", "numpy==2.5.5\npyarrow==26.0.1\n"),
+        ("execute-duckdb", "pyarrow==27.0.0\n"),
+        ("interop-numpy", "numpy==2.5.5\npyarrow==27.0.0\n"),
     ),
 )
 def test_each_cell_is_pre_seeded_with_only_its_locked_closure(
@@ -270,10 +272,10 @@ def test_each_cell_is_pre_seeded_with_only_its_locked_closure(
 @pytest.mark.parametrize(
     "closure,message",
     (
-        ("pyarrow==26.0.1\nsix==1.17.0\n", "lacks a hash allowlist entry: six"),
-        ("pyarrow==26.0.1\ntzdata==2026.4\n", "differs from the lock: tzdata"),
+        ("pyarrow==27.0.0\nsix==1.17.0\n", "lacks a hash allowlist entry: six"),
+        ("pyarrow==27.0.0\ntzdata==2026.4\n", "differs from the lock: tzdata"),
         (
-            "pyarrow==26.0.1\npyarrow==26.0.1 ; sys_platform == 'win32'\n",
+            "pyarrow==27.0.0\npyarrow==27.0.0 ; sys_platform == 'win32'\n",
             "duplicate requirement pyarrow",
         ),
     ),
@@ -364,8 +366,8 @@ ROUTE_DAMAGE = {
     ): REQUIREMENTS_DIFFER,
     # An optional dependency is moved into the unconditional core.
     (
-        b"Requires-Dist: pyarrow==26.0.1; extra == 'execute-mysql'\n",
-        b"Requires-Dist: pyarrow==26.0.1\n",
+        b"Requires-Dist: pyarrow==27.0.0; extra == 'execute-mysql'\n",
+        b"Requires-Dist: pyarrow==27.0.0\n",
     ): REQUIREMENTS_DIFFER,
     (
         b"Requires-Dist: adbc-driver-postgresql==1.13.0;",
@@ -377,7 +379,7 @@ ROUTE_DAMAGE = {
     ): REQUIREMENTS_DIFFER,
     (b"Provides-Extra: execute-postgres-adbc\n", b""): EXTRAS_DIFFER,
     (
-        b"Requires-Dist: pyarrow==26.0.1; extra == 'analytics'\n",
+        b"Requires-Dist: pyarrow==27.0.0; extra == 'analytics'\n",
         b"Requires-Dist: adbc-driver-postgresql==1.13.0; extra == 'analytics'\n",
     ): REQUIREMENTS_DIFFER,
     (
@@ -479,6 +481,26 @@ def test_arrow_rechecks_the_current_installation_at_each_import(
     else:
         assert extras.pyarrow() == refused
         assert order == list(modules)[:3]
+
+
+def test_the_owner_of_a_module_is_found_by_its_own_file_alone(tmp_path, monkeypatch):
+    # PyArrow records 750 files, and each attempt asks for the owners of four modules.
+    info = tmp_path / "dist.dist-info"
+    info.mkdir()
+    (tmp_path / "a.py").touch()
+    names = ["a.py", *(f"data/{number}.h" for number in range(20))]
+    (info / "RECORD").write_text("".join(f"{name},,\n" for name in names))
+    (info / "METADATA").write_text("Version: 1.0\n")
+    current, located = importlib.metadata.PathDistribution(info), []
+
+    def locate(self, path):
+        located.append(str(path))
+        return tmp_path / path
+
+    monkeypatch.setattr(importlib.metadata.PathDistribution, "locate_file", locate)
+    monkeypatch.setattr(importlib.metadata, "distributions", lambda **kw: [current])
+    assert extras.owner_versions("dist", str(tmp_path / "a.py")) == {"1.0"}
+    assert located == ["a.py"]
 
 
 PINS = (
@@ -610,9 +632,9 @@ def test_each_route_checks_exactly_its_declared_selection():
     assert (
         declared["execute-postgres"]
         == declared["execute-mysql"]
-        == {"pyarrow": "26.0.1"}
+        == {"pyarrow": "27.0.0"}
     )
-    assert extras.PYARROW == ("pyarrow", "26.0.1", "pyarrow")
+    assert extras.PYARROW == ("pyarrow", "27.0.0", "pyarrow")
     # The ADBC route checks its extra: the driver, whose library the extension
     # checks against RECORD and loads (found, never imported), and PyArrow.
     pins = _rust_drivers("project_execution_postgres_adbc_native.rs")

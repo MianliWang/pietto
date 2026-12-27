@@ -20,30 +20,15 @@ class _Collect(_State):
             separator = None
             if keys:
                 separator, _ = self.take("syntax", "order_separator", ", ")
-            scope_token, scope = self.take("identifier", "order_scope")
-            qualifier, _ = self.take("syntax", "order_qualifier", ".")
-            item = qualifier["subject"]
+            key, direction, written = self.order_key(
+                self.ordinal_key, "order_direction"
+            )
             _need(
-                item["kind"] == "order_item"
-                and (separator is None or separator["subject"] == item),
+                key["item"]["kind"] == "order_item"
+                and (separator is None or separator["subject"] == key["item"]),
                 "ordinal key subject",
             )
-            column_token, name = self.take("identifier", "order_column")
-            direction_token, direction = self.take("syntax", "order_direction")
-            _need(
-                direction in {" ASC", " DESC"} and direction_token["subject"] == item,
-                "ordinal key direction",
-            )
-            keys.append(
-                {
-                    "item": item,
-                    "port": scope_token["subject"],
-                    "scope": scope,
-                    "name": name,
-                    "terminal": column_token["subject"],
-                    "direction": direction.strip().lower(),
-                }
-            )
+            keys.append(key | {"direction": direction, "written": written})
             if self.peek() != "order_separator":
                 break
         self.take("syntax", "ordinal_window", ")", order)
@@ -55,6 +40,19 @@ class _Collect(_State):
         )
         return {"order": order, "keys": keys, "scope": keys[0]["scope"], "name": name}
 
+    def ordinal_key(self):
+        """One column that a private sequence sorts by."""
+        scope_token, scope = self.take("identifier", "order_scope")
+        qualifier, _ = self.take("syntax", "order_qualifier", ".")
+        column_token, name = self.take("identifier", "order_column")
+        return {
+            "item": qualifier["subject"],
+            "port": scope_token["subject"],
+            "scope": scope,
+            "name": name,
+            "terminal": column_token["subject"],
+        }
+
     def ordinal_restates(self, ordinal, terminal, scope, columns):
         """The ordinal keys are exactly the terminal's ORDER items, in order,
         read through ``scope`` by the column names ``columns`` gives them."""
@@ -65,13 +63,10 @@ class _Collect(_State):
             and ordinal["scope"] == scope
             and len(ordinal["keys"]) == len(items)
             and all(
-                (key["item"], key["port"], key["terminal"], key["direction"])
-                == (
-                    entry["item"],
-                    entry["port"],
-                    entry["read"]["terminal"],
-                    entry["direction"],
-                )
+                (key["item"], key["port"], key["terminal"])
+                == (entry["item"], entry["port"], entry["read"]["terminal"])
+                and (key["direction"], key["written"])
+                == (entry["direction"], entry["written"])
                 and key["name"] == columns(entry)
                 for key, entry in zip(ordinal["keys"], items, strict=True)
             )
@@ -399,7 +394,10 @@ class _Collect(_State):
             zip(carriers[1:], terminal["outgoing"], strict=True)
         ):
             realization = column["realization"]
-            _need(type(realization["nullable"]) is bool, "child nullability")
+            # A value that an expression computes has the nullability of its operands.
+            nullable = realization["nullable"]
+            nullable = column.get("derived") if nullable is None else nullable
+            _need(type(nullable) is bool, "child nullability")
             elements.append(
                 {
                     "ordinal": j,
@@ -414,7 +412,7 @@ class _Collect(_State):
                         if realization["tag"] == "Decimal"
                         else None,
                     },
-                    "nullable": realization["nullable"],
+                    "nullable": nullable,
                 }
             )
             fields.append(
@@ -481,10 +479,9 @@ class _Collect(_State):
             if self.peek() != "separator":
                 break
         groups = [
-            (i, column["group"])
-            for i, column in enumerate(left["columns"])
+            (self.place(column["name"]), column["group"])
+            for column in left["columns"]
             if column.get("group") is not None
-            and not column.get("withheld", False)
             and [item["name"] for item in column["group"]["carriers"][1:]] == names
         ]
         _need(len(groups) == 1, "one exact Unnest collection source")

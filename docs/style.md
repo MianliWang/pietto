@@ -28,17 +28,21 @@ list.
 
 `tests/test_repo_docs_examples.py` checks every fenced `pietto` block of
 the two entry guides (`README.md` and `examples/README.md`) and top-level
-`docs/*.md` guides as one complete file using `pietto check --check-mode strict`.
+`docs/*.md` guides as one complete file using `pietto check --check-mode strict`,
+and as the only module of a project using `pietto check --project`.
 Historical release notes retain the behavior of their release. For a
-project-only example, also check it as a project with the printed contract,
+project-only example, also compile it with the printed contract,
 as in [the DuckDB guide](interop.md#an-arrow-table-through-duckdb). A
 block whose opening fence line is only the language word must report no
-diagnostic. When an example shows
+diagnostic in either mode. When an example shows
 diagnostics, or uses a form that a single file refuses, such as a project-only
-form, write the codes it reports after the language word, in report order:
-`pietto PIE-S2105` on the fence line. A clause or grammar fragment that is not
-a complete file uses a `text` fence. Renderers show only the language word, so
-readers do not see the codes. Every `pietto` block of `README.md` and
+form, write the codes that the single file reports after the language word, in
+report order: `pietto PIE-S2346` on the fence line. Those that the project reports
+follow the word `project`: `pietto PIE-S2105 project PIE-S2105`, or
+`pietto PIE-S2708 project PIE-S2701` for a module whose import the page shows
+elsewhere. So a block declares every name that it reads. A clause or grammar
+fragment that is not a complete file uses a `text` fence. Renderers show only the
+language word, so readers do not see the codes. Every `pietto` block of `README.md` and
 `docs/*.md` is also already formatted: `pietto fmt --check` accepts it.
 
 ## A complete file
@@ -51,12 +55,14 @@ shape Customer:
     id: Int
     name: Text
     region: Text | None
+    customer_key = unique(id)
 
 shape Order:
     id: Int
     customer_id: Int
     status: Status
     amount_cents: Int
+    order_key = unique(id)
 
 source customers: Customer = postgres.table("shop.customers")
 
@@ -68,7 +74,7 @@ query big_paid_orders:
     inner join customer on orders.customer_id == customer.id
     where orders.status == "paid" and customer.region == "EU"
     select order_id = orders.id, customer_name = customer.name, amount_cents
-    order by amount_cents desc
+    order by amount_cents desc, order_id
     limit 10
 ```
 
@@ -125,7 +131,7 @@ Test for None with `is None` and `is not None`. `email == None` is an error
 (PIE-S2105), because SQL's `= NULL` is never true. This example shows that
 error:
 
-```pietto PIE-S2105
+```pietto PIE-S2105 project PIE-S2105
 shape Customer:
     id: Int
     email: Text | None
@@ -203,7 +209,7 @@ field but holds another value, `order by` with that name could mean either, so
 it is an error (PIE-S2102); give the output another name. This example shows
 that error:
 
-```pietto PIE-S2102
+```pietto PIE-S2102 project PIE-S2102
 shape OrderLine:
     id: Int
     quantity: Int
@@ -220,8 +226,9 @@ query doubled:
 
 A `group by` key is a name. To group by a computed value, such as the month of
 a date, select it under a name in one query, then group by that name in a query
-that reads the first with `from`. Round an aggregate the same way, in a third
-query:
+that reads the first with `from`. Round an average where it is computed:
+`round(avg(x), 2)` rounds it once, and a later query that rounds the average
+again rounds it twice ([one rounding](language.md#one-rounding)):
 
 ```pietto
 shape Order:
@@ -238,17 +245,13 @@ query order_months:
 query monthly_revenue:
     from order_months
     group by month
-    select month, orders_count = count(), revenue = sum(amount), mean = avg(amount)
-
-query monthly_mean:
-    from monthly_revenue
-    select month, mean = round(mean, 2)
+    select month, orders_count = count(), revenue = sum(amount), mean = round(avg(amount), 2)
 ```
 
 ### Ranking by a computed key
 
-On ungrouped input without joins, a window can use a
-[computed key](release-notes.md#computed-window-keys) directly. Give the key
+A window can use a
+[computed key](language.md#windows-over-computed-values) directly. Give the key
 a name with `let` when it expresses a business rule or appears more than
 once. Here the `let` calls a `def`.
 
@@ -259,6 +262,7 @@ shape Member:
     kind: Text
     review_year: Int
     level: Int
+    member_key = unique(id)
 
 source members: Member = postgres.table("members")
 
@@ -275,22 +279,16 @@ query review_order:
         band_rank = dense_rank() window(partition by band order by level)
 ```
 
-The same `let` key works in `qualify`. A window value is a whole `select:`
-item: select it as its own column and compute from it in a later table or
-query.
+The same `let` key works in `qualify` and in a query with `group by`, when it is one of
+the keys. Compute with a window where you need its value, as in
+`change = amount - lag(amount) window(order by id)`; name it as a column of its own
+when the reader also wants to see it.
 
 Not this:
 
-- `window(order by review_year != 2024, id)`, `window(partition by lower(t))`:
-  bind the key with `let` and name it (PIE-S2103, whose message ends
-  ``; compute it in a `let` and name that `let` in the window``).
-- `window(order by size_band(level), id)`: a `def` call inside `window(...)`
-  (PIE-S2397); bind it with `let` too.
 - `let k = 3`, `let k = 1 + 2` as a key: it orders nothing (PIE-S2103).
-- `row_number() window(order by id) + 1`, `1 if c else dense_rank() window w`:
-  a window inside a larger expression (PIE-P1000).
-- a computed `let` key in a grouped window or a window over JOIN rows: key by
-  fields there (PIE-S2103).
+- `sum(lag(x) window(order by id))`: a window inside an aggregate (PIE-S2103) or inside
+  another window (PIE-P1000). Select the first one under a name, and read it in the next query.
 - single-file MySQL, a key `let` of computed Text (`let s = lower(t)`): emit
   with `--dialect postgres` (PIE-B1000).
 
@@ -316,20 +314,13 @@ query member_fees:
         running_cents = sum(fee_cents) window(partition by member_id order by id)
 ```
 
-In a project the argument is a field of the input. To total a computed value,
-select it in an earlier query and read that query.
+A share of a total is one expression: `share = Float(fee_cents) / Float(sum(fee_cents) window())`.
 
 Not this:
 
-- `sum(fee_cents * 2) window(...)`, or `sum(doubled) window(...)` over
-  `let doubled = fee_cents * 2`, in a project (PIE-S2103, `Unsupported window
-  computation for function sum: argument must be a direct field in a project`).
 - `sum(fee_cents) over (partition by member_id)` (PIE-P1000, ``Unexpected
   'over'. Write a window function as `rank() window(order by ...)` or `rank()
   window name`, not OVER (...).``).
-- `sum(fee_cents) window(partition by member_id) + 1`: a window inside a larger
-  expression (PIE-P1000).
-- project MySQL: emit with `--dialect postgres` (PIE-B1003).
 
 ## One line or a block
 
@@ -457,10 +448,10 @@ Not this (each is PIE-S2604 at the argument):
   is Int``.
 - a column of type `Int | None` for a field of type `Int`: ``...: column
   region_id is Int | None, field region_id is Int``.
-- a computed column, such as `region_id = customers.region_id + 1`, for a
-  field of type `Int` (``...: column region_id is Int of unknown nullability,
-  field region_id is Int``): write `coalesce(customers.region_id + 1, 0)`, or
-  declare the field `Int | None`.
+- a computed column that may be None, such as `region_id = customers.code / customers.size`,
+  for a field of type `Int`: write `coalesce(customers.code / customers.size, 0)`, or
+  declare the field `Int | None`. A column such as `region_id = customers.region_id + 1`
+  is never None where `customers.region_id` is not, and binds.
 - a source of another shape with the same fields: ``Relationship
   order_customer parameter customer requires declared shape Customer; the
   actual row has a different shape identity``.
@@ -561,7 +552,7 @@ Not this: one query that joins the items and adds up `orders.amount` per
 customer. It is refused (PIE-S2381), and the message names the two-level
 route:
 
-```pietto PIE-S2381
+```pietto PIE-S2381 project PIE-S2333
 shape Order:
     id: Int
     customer_id: Int
@@ -667,24 +658,28 @@ a field of the row as `o.paid`; besides `o`, the test reads only the
 `group by` keys. A query with aggregates and no `group by` reads its whole
 input as one group. `for o in orders` always means every row of `orders`, as
 in `any(...)`, never the group. A `schema_version = 2` project takes both
-too. MySQL emits the count; it emits the sum only in a project, where the
-compiler can prove or check its range
-([the forms](language.md#mysql-project-sumint-forms)).
+too. MySQL emits the count; it emits the sum only in a project, which
+[checks the total](language.md#mysql-project-sumint-forms).
+
+A [conditional](language.md#conditionals-inside-aggregates) inside the aggregate reads the same rows
+and takes what the generator does not: `Float` and `Decimal` fields, expressions, JOIN rows
+and the other aggregates. Write `sum(total if paid else 0)` and `avg(total if paid else None)`:
+`else None` leaves the other rows out. Keep `sum(1 for o in group if o.paid)` for a count.
 
 Not this (each is refused with a hint):
 
-- `sum(1 if paid else 0)`, `count_if(paid)`: write
-  `sum(1 for o in group if o.paid)`.
+- `count_if(paid)`: write `sum(1 for o in group if o.paid)`.
 - `sum(1 for o in orders if o.paid)` in a grouped query: `orders` is every
   row of `orders`; write `for o in group`.
 - `count(1 for o in group if o.paid)`, `len(...)` or `max(...)` with a
-  generator: only `sum`, `any` and `all` take one.
+  generator: only `sum`, `any` and `all` take one; write
+  `max(total if paid else None)`.
 - `sum(1 for o in group)` without `if`: write `count()`; and
   `sum(o.amount_cents for o in group)`: write `sum(amount_cents)`.
 - `sum(amount_cents for o in group if paid)`: read the row's fields as
   `o.amount_cents` and `o.paid`.
-- a group generator over JOIN rows: join in one query, then group it in
-  another that reads it with `from`.
+- a group generator over JOIN rows: write the test in the argument,
+  `sum(lines.price if orders.paid else 0)`.
 - a `let` of the query in the test, a computed GROUP BY key included
   (`let k = id + 1` ... `if k > 2`): write the let's expression with member
   fields, `if o.id + 1 > 2`.
@@ -782,8 +777,8 @@ there and count its rows.
 Not this (each is refused with a hint):
 
 - `nunique(x)`, `n_unique(x)`: write `count_distinct(x)`, or
-  `count_distinct(a, b)` for several columns; polars `n_unique` counts null
-  as a value, Pietto does not.
+  `count_distinct(a, b)` for several columns except on SQLite. Polars `n_unique` counts null
+  as a value. Pietto skips it.
 - `count(distinct a, b)`, `count_distinct((a, b))`,
   `len(set((o.a, o.b) for o in group))`: write `count_distinct(a, b)`.
 - `count_distinct(a, a)`: write `count_distinct(a)`.
@@ -792,7 +787,7 @@ Not this (each is refused with a hint):
 
 ## Grouping by a collected list
 
-In a `schema_version = 2` project on PostgreSQL, a collected list may be a
+In a `schema_version = 2` project on PostgreSQL or DuckDB, a collected list may be a
 `group by` key, or a `select distinct` field, in a query that reads it with
 `from` and has no JOIN, window or QUALIFY. Two lists are one key when
 they have the same length and their children are equal in order, compared as
@@ -849,7 +844,8 @@ Not this (each is refused with PIE-S2805):
 - `select distinct` in the query that collects `totals = collect basket`:
   deduplicate in a later query.
 
-MySQL refuses every collected list (PIE-B1003).
+MySQL and SQLite refuse every collected list (PIE-B1003): join the rows and read
+them flat.
 
 ## Reading a row's collected list: `len`, `sum`, `any`
 
@@ -864,6 +860,7 @@ shape Order:
     customer_id: Int | None
     amount_cents: Int
     paid: Bool
+    order_key = unique(id)
 
 shape Customer:
     id: Int
@@ -912,7 +909,8 @@ query customer_order_stats:
   `from`. A JOIN query selects the list as it is (`xs = p.xs`) for a later
   query to read; after a LEFT JOIN a row without a match has no list (None).
 
-PostgreSQL emits them; MySQL refuses the `collect` they read (PIE-B1003).
+PostgreSQL and DuckDB emit them; MySQL and SQLite refuse the `collect` they read
+(PIE-B1003).
 
 Not this (each is refused with a hint):
 
@@ -993,6 +991,15 @@ example is a project form, so a single file reports PIE-S2346 for each
 parameter):
 
 ```pietto PIE-S2346 PIE-S2346 PIE-S2346
+shape Order:
+    id: Int
+    placed_at: Timestamp
+    order_day: Date
+    amount: Decimal(9, 2)
+    order_key = unique(id)
+
+source orders: Order = postgres.table("orders")
+
 query recent(since: Timestamp, day: Date | None, floor: Decimal(9, 2)):
     from orders
     where since <= placed_at and order_day == day and amount >= floor
@@ -1146,6 +1153,20 @@ Not this:
 - a row of a shape that the importer declares itself: pass a row of the
   declaring module's shape, for example a source of it (PIE-S2604).
 
+## Give a measure to the relation whose rows it counts
+
+Start with one row. In the [orders model](../examples/models/models.pietto),
+`order_total = sum(o_totalprice)` belongs to `orders` and
+`line_quantity = sum(l_quantity)` belongs to `lineitem`. Give each path
+a name that reads from its starting row. From an order, `lines.line_quantity`
+then says which lines supply the quantity. Declare a key only if it holds
+for every row of every source with that shape.
+
+Use a dimension for a value of one row, such as `order_month`. For a
+condition on the order, ask whether any line matches. For a condition
+on the quantities being added, filter the lines themselves. Compare
+[the two questions](models.md#which-rows-pass-the-filter).
+
 ## Text, None-safe equality, ranges and spread
 
 ```pietto
@@ -1195,11 +1216,11 @@ standard deviation and variance, Python's `statistics.stdev` and
 `statistics.pvariance`, 0.0 for one value. They take an `Int` or `Float`
 field.
 `median(x)` and `quantile(x, q)` are the interpolated median and quantile, as
-pandas' `Series.median()` and `Series.quantile(q)`: the values are taken as
-Float, None values are skipped, and the result is a Float, None when no value
-is left. `q` is a Float literal from 0.0 to 1.0 written in the call, such as
-`0.9` for the 90th percentile. They take an `Int` or `Float` field and emit on
-PostgreSQL only; MySQL has no interpolated percentile.
+pandas' `Series.median()` and `Series.quantile(q)`: None values are skipped, and
+the result is None when no value is left. Of an `Int` or `Float` field it is a
+Float. Of a `Decimal` field it is the exact Decimal, with the decimal places of
+`q` more: the median of 0.01 and 0.02 is 0.015. `q` is a number with a dot from
+0.0 to 1.0 written in the call, such as `0.9` for the 90th percentile.
 `max(a, b)` and `min(a, b)` are Python's larger and smaller of two values and
 are None when either value is None, where SQL's `GREATEST` and `LEAST` skip a
 None on PostgreSQL. Nest them for more values: `max(a, max(b, c))`; a nest of
@@ -1275,31 +1296,34 @@ query shop_plants:
 that order, Python's `sorted(group, key=lambda s: (s.k, s.id))[0].x`, and
 `last(x, order by k, id)` is the value at the last row, `[-1]`. One form for each
 need: the earliest value is `first(x, order by t, id)`, the latest is
-`last(x, order by t, id)` (never `first` with every key written `desc`), the value
+`last(x, order by t, id)` for a `t` that is never None, the value
 at the largest `v` (arg_max) is `first(x, order by v desc, id)` and at the smallest
 (arg_min) `first(x, order by v, id)`. Keys are ascending unless the meaning needs
 `desc`, and the `unique(...)` key of the source goes last: Pietto never picks one
 of several tied rows, so the order must end in a unique key (the GROUP BY key
-fields count toward it). A key that may be None needs a top-level
-`where k is not None`. A None value at the chosen row is the result; it is not
-skipped, as pandas' `groupby().first()` skips it. To keep the whole latest row,
-not one value, write `qualify row_number() window(partition by k order by t desc,
-id desc) == 1`. A MySQL single file does not emit `first` or `last`; a MySQL
+fields count toward it). None sorts last in either direction, so where `t` may be
+None, `last(x, order by t, id)` reads a row without a time; the latest is then
+`last(x, order by t nulls first, id)`, or add `where t is not None`. A None value
+at the chosen row is the result; it is not skipped, as pandas'
+`groupby().first()` skips it. To keep the whole latest row, not one value, write
+`qualify row_number() window(partition by k order by t desc, id desc) == 1`; it
+takes a row without a time only where the group has no other. A MySQL single file does not emit `first` or `last`; a MySQL
 project emits them only in the forms that
 [Aggregates](language.md#aggregates-and-grouping) lists (since `0.1.12`).
 
 ## The rows of each group: group, then collect
 
 To list each group's rows beside its count, group in one query and collect in
-a second query that reads the first. This is a project form (PostgreSQL, a
-`schema_version = 2` project); a single file refuses it, so the block shows
-its codes:
+a second query that reads the first. This is a project form (PostgreSQL and
+DuckDB, a `schema_version = 2` project); a single file refuses it, so the block
+shows its codes:
 
 ```pietto PIE-S2345 PIE-S2351 PIE-S2801
 shape Order:
     id: Int
     region: Text | None
     amount: Int
+    order_key = unique(id)
 
 source orders: Order = postgres.table("orders")
 
@@ -1345,9 +1369,6 @@ Not this:
   read `paid_orders` in both; otherwise `items` lists the unpaid orders too.
 - a let whose `where` matches a group key that is a nested field (the output
   of a `collect`): not available (PIE-S2805, with `same_value` as with `==`).
-- a let that matches a `Bool` group key: not available yet (`emit-sql
-  --project` refuses a `Bool` `same_value`, PIE-B1003
-  `comparison_types_not_admitted`).
 
 ## Comments
 
@@ -1356,20 +1377,38 @@ Comments start with `#`, as in Python. `--` does not start a comment:
 
 ## Python habits that differ
 
+The message of a word that Python has and Pietto spells otherwise names Pietto's form, with your
+own names in it where they are plain: `Unknown function: email.strip; write trim(email)`. The table
+has the common ones.
+
 | You might write | Write instead | Why |
 | --- | --- | --- |
 | `a / b` for a fraction | `Float(a) / b` | `Int / Int` truncates toward zero, as SQL does: `7 / 2` is `3` and `-7 / 2` is `-3` |
-| `a // b` | `a / b` | there is no `//`; `Int / Int` drops the fraction toward zero, so `-7 / 2` is `-3` where Python's `-7 // 2` is `-4` |
+| `a // b` | `(a - (a % b + b) % b) / b`, or `a / b` for numbers that are not negative | there is no `//`; `Int / Int` drops the fraction toward zero, so `-7 / 2` is `-3` where Python's `-7 // 2` is `-4` |
+| `n ** 2`, `pow(n, 3)` | `n * n`, `n * n * n` | there is no `**` and no function for a power |
 | `x == None` | `x is None` | a comparison with None is never true (PIE-S2105) |
 | `x in ("a", None)` | `x == "a" or x is None` | an `in` list never matches None |
 | `x not in (1, 2)` when `x` may be None | `x is None or x not in (1, 2)` | for a None `x` the test is not true, so its row is dropped |
 | `first + " " + last` | `concat(first, " ", last)` | `+` does not join text (PIE-S2105); `concat` is None when any argument is None |
-| `email.lower()` | `lower(email)` | functions take the value as an argument; there are no methods |
+| `email.lower()`, `email.strip()`, `email.startswith("a")` | `lower(email)`, `trim(email)`, `starts_with(email, "a")` | functions take the value as an argument; there are no methods |
+| `"@" in email`, `"@" not in email` | `contains(email, "@")`, `not contains(email, "@")` | `in` tests a list or a query (PIE-S2350, PIE-S2301) |
+| `kind in ["a", "b"]`, `kind in {"a", "b"}` | `kind in ("a", "b")` | a list of values stands in parentheses (PIE-P1000, PIE-P1005) |
+| `n in range(1, 8)`, `n.between(1, 7)` | `1 <= n < 8`, `1 <= n <= 7` | a range is a chain of comparisons (PIE-P1000) |
+| `note or "none"` | `coalesce(note, "none")`; `coalesce(nullif(note, ""), "none")` replaces the empty text too | `or` joins two tests (PIE-S2105) |
+| `kind == "a" or "b"` | `kind in ("a", "b")` | each side of `or` is a test of its own (PIE-S2105) |
+| `day + relativedelta(months=1)`, `at - timedelta(hours=1, minutes=30)` | `add_months(day, 1)`, `at - (hours(1) + minutes(30))` | a Duration has a function for each unit and holds no months (PIE-P1000) |
+| `np.abs(x)`, `statistics.median(x)` | `abs(x)`, `median(x)` | functions stand without a module (PIE-S2103) |
+| `where note`, `where qty` | `where note != ""`, `where qty != 0` | a condition is a `Bool` (PIE-S2202) |
+| `{"A": 1, "B": 2}[grade]` | `1 if grade == "A" else 2 if grade == "B" else None`, or a table of the pairs | there is no dict (PIE-P1005) |
+| `f"{first} {last}"` | `concat(first, " ", last)`, with `Text(n)` around an `Int` | there is no f-string (PIE-P1000) |
+| `at.year`, `at.date()`, `at.strftime("%Y-%m")` | `year(at)`, `date_of(at)`, `date_trunc("month", at)` | the parts of a time are functions (PIE-S2102, PIE-S2103) |
+| `df.x.cumsum()`, `df.x.shift(1)`, `df.x.rolling(3).mean()` | `sum(x) window(order by id)`, `lag(x) window(order by id)`, `avg(x) window(order by id rows between 2 preceding and current row)` | rows have an order only where the query writes one (PIE-S2103, PIE-P1000) |
+| `for`, `while`, `try`, `class`, `lambda` | see the message of each | a query has no steps; the message names the form that takes the place of the statement (PIE-P1000) |
 | `round(x)` expecting Python's tie rule | `round(x)`, with `round(2.5)` being `3` | a tie rounds away from zero for Float and Decimal, as PostgreSQL rounds a `numeric` (`round(-2.5)` is `-3`); Python rounds a tie to even, so its `round(2.5)` is `2` |
-| `group by date_trunc("month", d)`, `group by month = date_trunc(...)` | `month = date_trunc("month", d)` in the `select` of one query, then `group by month` in a query that reads it with `from` | `group by` lists names (PIE-P1000 names this route); a single file cannot group by a computed `let` yet (PIE-S2102, PIE-S2329) |
-| `round(avg(x), 2)`, `sum(x) / count()` | `mean = avg(x)` in one query, then `round(mean, 2)` in a query that reads it with `from` | an aggregate is a whole `select` item (PIE-S2310, whose hint names this route); digits need a Decimal `x`, since the `avg` of an Int or Float is a Float |
+| `group by date_trunc("month", d)`, `group by month = date_trunc(...)` | `let month = date_trunc("month", d)`, then `group by month` | `group by` lists names (PIE-P1000) |
+| `mean = avg(x)` in one query and `round(mean, 2)` in the next | `round(avg(x), 2)` | it rounds the exact average once, where the second query rounds it twice (warning PIE-S2115); digits need a Decimal `x`, since the `avg` of an Int or Float is a Float (PIE-S2104) |
 | `round(ratio, 2)` with `ratio: Float` | declare the field `Decimal(p, s)`, such as `Decimal(12, 4)`, to round to digits; `round(ratio)` rounds a Float to a whole number | `round` takes digits only for a Decimal (PIE-S2104 names both forms) |
-| `date_trunc(month, d)`, `date_trunc("MONTH", d)` | `date_trunc("month", d)` | the unit is quoted lowercase Text: `"year"`, `"quarter"`, `"month"`, `"week"`, `"day"`, and for a Timestamp `"hour"`, `"minute"`, `"second"` (PIE-S2104); no target emits `"quarter"`, `"week"` or `"second"` yet |
+| `date_trunc(month, d)`, `date_trunc("MONTH", d)` | `date_trunc("month", d)` | the unit is quoted lowercase Text: `"year"`, `"quarter"`, `"month"`, `"week"`, `"day"`, and for a Timestamp `"hour"`, `"minute"`, `"second"` (PIE-S2104) |
 | `case when ... end` | `a if condition else b` | the conditional is Python's |
 | `&&`, `\|\|`, `!` | `and`, `or`, `not` | `\|\|` does not join text either: write `concat(a, b)` |
 | `a == b` where both may be None | `same_value(a, b)` | `==` is never true when an operand is None; `same_value` is True when both are None |
@@ -1382,17 +1421,17 @@ Comments start with `#`, as in Python. `--` does not start a comment:
 | `var(x)`, `std(x)` | `variance(x)` or `pvariance(x)`; `stddev(x)` or `pstdev(x)` | pandas means the sample, numpy the population: the hint names both and picks neither (PIE-S2103) |
 | `VARIANCE(x)`, `STDDEV(x)`, `STD(x)` | `variance(x)`, `stddev(x)` for the sample; `pvariance(x)`, `pstdev(x)` for the population | PostgreSQL's `VARIANCE`/`STDDEV` are the sample, MySQL's `VARIANCE`/`STDDEV`/`STD` the population; Pietto never emits them |
 | `stddev(x, ddof=0)`, `variance(x, ddof=1)` | `pstdev(x)`, `variance(x)` | there are no keyword arguments (PIE-P1000) |
-| `variance(price)` of a `Decimal` | not available | the variance family takes an `Int` or `Float` field (PIE-S2314), as `stddev`; a `Decimal` is not cast to `Float` (PIE-S2105) |
+| `variance(price)` of a `Decimal` | `variance(Float(price))` | the variance family takes an `Int` or `Float` value (PIE-S2314), as `stddev`; a `Decimal` becomes a `Float` only where `Float(...)` says so |
 | `variance(x) window(...)`, `pstdev(x) over (...)` | not available | not a window aggregate (PIE-S2103; the `over (...)` spelling is PIE-P1000) |
-| `statistics.median(xs)`, `percentile_cont(0.5) within group (order by x)` | `median(x)` | one name; values are taken as Float, None values are skipped, and an empty group is None, where Python raises |
+| `statistics.median(xs)`, `percentile_cont(0.5) within group (order by x)` | `median(x)` | one name; a Decimal keeps every digit, None values are skipped, and an empty group is None, where Python raises |
 | `df.x.quantile(0.9)`, `percentile_cont(0.9) within group (order by x)`, `approx_percentile(x, 0.9)` | `quantile(x, 0.9)` | `q` is a Float literal from 0.0 to 1.0 written in the call; `90` or a field is refused (PIE-S2104) |
 | `percentile_disc(0.9) within group (order by x)` | not available | the discrete percentile picks one value; `quantile` interpolates between the two nearest |
 | `median(x) window(...)`, `median(x) over (...)` | not available | a running or partitioned median is not a window aggregate (PIE-S2103; the `over (...)` spelling is PIE-P1000) |
 | `datetime.now()`, `datetime.utcnow()`, `current_timestamp`, `utcnow()`, `utc_now()` | `now()` | one name, the UTC time when the query runs, without a time zone (PIE-S2103 hint for the calls `datetime.now`, `datetime.utcnow`, `current_timestamp`, `utcnow`, `utc_now`, any letter case) |
 | `date.today()`, `today()` | `date_of(now())` | the UTC date when the query runs (PIE-S2103 hint for `date.today`, `today`) |
 | `NOW()` | `now()` | functions are lowercase (PIE-S2103 hint) |
-| `sum(1 if paid else 0)`, `count_if(paid)`, `sum(x) filter (where paid)` | `sum(1 for o in group if o.paid)` | one way to count the rows that match; a conditional argument is refused (PIE-S2315, PIE-S2103, PIE-P1000) |
-| `sum(amount if paid else 0)` | `sum(o.amount for o in group if o.paid)` | the test follows the source, as in Python; 0 when no row matches |
+| `sum(1 if paid else 0)`, `count_if(paid)` | `sum(1 for o in group if o.paid)` | the usual count of the rows that match; `sum(1 if paid else 0)` is accepted too, also over JOIN rows, and `count_if` is not (PIE-S2103) |
+| `sum(x) filter (where paid)` | `sum(x if paid else None)` | With no paid values to add, [the sum is 0](language.md#a-sum-over-no-rows). To keep SQL's NULL, write `sum(x if paid else None) if count(x if paid else None) > 0 else None` (PIE-P1000 for `filter`). |
 | `count(paid)` to count the True values | `sum(1 for o in group if o.paid)` | `count(paid)` counts every row whose `paid` is not None, False included (warning PIE-S2388) |
 | `sum(paid)` | `sum(1 for o in group if o.paid)` | `sum` adds numbers; a Bool is no number (PIE-S2314) |
 | `sum(1 for o in orders if o.paid)` in a grouped query | `sum(1 for o in group if o.paid)` | `orders` is every row of `orders`, never this group (PIE-S2334) |
@@ -1400,25 +1439,27 @@ Comments start with `#`, as in Python. `--` does not start a comment:
 | `bool_or(paid)`, `max(paid)` | `any(o.paid for o in group)` | one way to test some row of the group (PIE-S2103, PIE-S2314) |
 | `all(o.paid for o in group if o.shipped)` | `n = sum(1 for o in group if o.shipped and not o.paid)`, then `n == 0` in `having` | a test takes no `if` (PIE-S2334) |
 | `having all(o.paid for o in group)` | `all_paid = all(o.paid for o in group)` in `select:`, then `having all_paid` | a group test is a SELECT item (PIE-S2308; `any`: PIE-S2334) |
-| `df.x.nunique()`, `n_unique(x)` | `count_distinct(x)`; `count_distinct(a, b)` for several columns | None is not counted, where polars `n_unique` counts it (PIE-S2103 hint) |
+| `df.x.nunique()`, `n_unique(x)` | `count_distinct(x)`; `count_distinct(a, b)` for several columns except on SQLite | None is not counted, where polars `n_unique` counts it (PIE-S2103 hint) |
 | `df.groupby(k).first()`, `any_value(x)`, `nth(x, 0)`, `head(x)` | `first(x, order by t, id)` | a group's rows have no order, and Pietto never picks an arbitrary row (PIE-S2103 hint for `any_value`, `nth`, `head`); pandas' `first()` also skips None, `first` does not |
-| `df.groupby(k).last()`, `first(x, order by t desc, id desc)` | `last(x, order by t, id)` | the same order and tie rule as `first`, read from the other end |
+| `df.groupby(k).last()`, `first(x, order by t desc, id desc)` | `last(x, order by t, id)`; `last(x, order by t nulls first, id)` where `t` may be None | the same order and tie rule as `first`, read from the other end, where None is too: without `nulls first` a row whose `t` is None is the last |
 | `max_by(x, v)`, `arg_max(x, v)`, `df.loc[df.v.idxmax(), "x"]` | `first(x, order by v desc, id)` | one name for the value at the largest `v`; the unique key last decides ties (PIE-S2103 hint for `arg_max`, `argmax`, `max_by`, `idxmax`); numpy and polars `argmax` return a position, not a value |
 | `min_by(x, v)`, `arg_min(x, v)`, `idxmin` | `first(x, order by v, id)` | as arg_max, ascending (PIE-S2103 hint for `arg_min`, `argmin`, `min_by`, `idxmin`) |
 | `first(x)`, `first(x, order by t)` | `first(x, order by t, id)` | without an order, or with one that may tie, no row is first (PIE-S2104) |
-| `first(x, order by t, id)` with `t: Timestamp \| None` | add `where t is not None` | None has no promised place in an order (PIE-S2104); the top-level `where` conjunct proves the key is never None |
+| `sorted(rows, key=lambda r: (r.t is not None, r.t))`, `sort_values("t", na_position="first")` | `order by t nulls first` | None sorts last in both directions, as in pandas; `nulls first` puts it first, in a relation, a window and an aggregate |
 | `first(o.x for o in group)`, `first(x) window(...)` | `first(x, order by t, id)`; `first_value(x) window(...)` for a per-row window | `first` takes no generator (PIE-S2334) and is no window aggregate (PIE-S2103/PIE-S2104) |
 | `max(a, b, c)` | `max(a, max(b, c))` | `max` and `min` take one value (the aggregate) or two; more is an error (PIE-S2309) that says to nest |
 | `greatest(a, b)`, `least(a, b)` | `max(a, b)`, `min(a, b)` | there is no `greatest` or `least` (PIE-S2103); `max` and `min` are None when either value is, where PostgreSQL `GREATEST` skips a NULL |
 | `max(a, None)` | `None`, or drop the call | a `None` argument is an error (PIE-S2104): the result would always be None |
-| `max(n, 1.5)` with an `Int` `n` | `max(Float(n), 1.5)` | both values need one type, as for `coalesce` and a conditional's branches (PIE-S2104) |
+| `max(n, ratio)` with an `Int` `n` and a `Float` `ratio` | `max(Float(n), ratio)` | both values need one type, as for `coalesce` and a conditional's branches (PIE-S2104) |
 | `b if a < b else a` for the larger value | `max(a, b)` | the conditional gives `a` when only `b` is None; `max(a, b)` gives None there |
 | `code.rjust(5, "0")`, `rjust(code, 5, "0")` | `lpad(code, 5, "0")` | functions take the value as an argument (PIE-S2103 hints `lpad`); like `rjust`, `lpad` never shortens `code` |
 | `lpad(code, 5)` | `lpad(code, 5, " ")` | there is no default fill; the fill is one character written in the call (PIE-S2104) |
 | `LPAD(code, 5, " ")`, `ADD_MONTHS(d, 1)` | `lpad(code, 5, " ")`, `add_months(d, 1)` | built-in names are lowercase (PIE-S2103 `Unknown function: LPAD`) |
 | `d + relativedelta(months=1)`, `DATE_ADD(d, INTERVAL 1 MONTH)` | `add_months(d, 1)` | the day moves to the end of a shorter month, and a month end does not stay one: `add_months(d, 1)` of 2024-02-29 is 2024-03-29 |
-| `add_months(ts, 1)` for a Timestamp | `add_months(date_of(ts), 1)` to emit SQL today | `add_months(ts, 1)` checks and keeps the time of day, but no target emits it yet (PIE-B1000, PIE-B1003) |
-| `d.weekday()`, `DAYOFWEEK(d)`, `dow(d)`, `WEEKOFYEAR(d)`, `DAYOFYEAR(d)` | `weekday(d)`, `(weekday(d) + 1) % 7 + 1`, `(weekday(d) + 1) % 7`, `iso_week(d)`, `day_of_year(d)`; also `quarter(d)`, `iso_year(d)`, `second(ts)`, `microsecond(ts)` and `months_between(a, b)` | Python's meanings: `weekday(d)` is Monday 0 to Sunday 6, where MySQL's `DAYOFWEEK` (Sunday 1 to Saturday 7) and PostgreSQL's `dow` (Sunday 0 to Saturday 6) count from Sunday; PIE-S2103 hints the SQL names, in any letter case; they check, and no target emits them yet |
+| `ts + relativedelta(months=1)` for a Timestamp | `add_months(ts, 1)`, or `add_months(date_of(ts), 1)` for a Date | `add_months(ts, 1)` keeps the time of day |
+| `d.weekday()`, `DAYOFWEEK(d)`, `dow(d)`, `WEEKOFYEAR(d)`, `DAYOFYEAR(d)` | `weekday(d)`, `(weekday(d) + 1) % 7 + 1`, `(weekday(d) + 1) % 7`, `iso_week(d)`, `day_of_year(d)`; also `quarter(d)`, `iso_year(d)`, `second(ts)`, `microsecond(ts)` and `months_between(a, b)` | Python's meanings: `weekday(d)` is Monday 0 to Sunday 6, where MySQL's `DAYOFWEEK` (Sunday 1 to Saturday 7) and PostgreSQL's `dow` (Sunday 0 to Saturday 6) count from Sunday; PIE-S2103 hints the SQL names, in any letter case |
+| `DATEDIFF(b, a)`, `b - a > timedelta(minutes=30)`, `total_seconds()` | `b - a`, `b - a > minutes(30)`, `total_seconds(b - a)` | a difference of two times is a `Duration`; PostgreSQL, MySQL, SQLite and, in projects, DuckDB emit SQL for one |
+| `ts AT TIME ZONE 'Europe/Paris'`, `CONVERT_TZ(...)` | `local(i, "Europe/Paris")`, `instant(ts, "Europe/Paris")` | a zone is written at each conversion between an `Instant` and a `Timestamp`; SQLite has `"UTC"` alone |
 | `true`, `null` | `True`, `None` | |
 | `-- note` | `# note` | `--` is a minus sign followed by another |
 

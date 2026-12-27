@@ -128,7 +128,7 @@ def test_count_distinct_rejects_unsupported_direct_field_argument_types(
         (
             "PIE-S2314",
             "Aggregate function count_distinct expects Bool, Int, Float, "
-            "Decimal, Text, Date, Timestamp, or UUID field argument, "
+            "Decimal, Text, Date, Timestamp, Duration, Instant, or UUID field argument, "
             f"got {actual_type}",
         )
     ]
@@ -198,10 +198,10 @@ def test_projection_alias_is_not_a_count_distinct_argument() -> None:
             ("PIE-S2311", "Nested aggregate count() is not supported"),
         ),
         (
-            "unique_values = count_distinct(customer_id) if True else 1",
+            "unique_values = count_distinct(customer_id) if any(o.amount > 0 for o in orders) else 1",
             (
                 "PIE-S2310",
-                "Aggregate composition requires scalar calls or arithmetic over direct aggregates, group keys and literals; invalid composition around count_distinct(); select the count_distinct() under a name in one query, then compute with that name in another that reads it with `from`",
+                "An output that computes over count_distinct() cannot hold `any(...)` over a relation; select the count_distinct() under a name in one query, then compute with that name in another that reads it with `from`",
             ),
         ),
         (
@@ -240,7 +240,7 @@ def test_mixed_no_group_count_distinct_projection_remains_rejected() -> None:
         (
             "PIE-S2312",
             "Aggregate projections cannot be mixed with non-aggregate "
-            "projections without GROUP BY; group by the other fields, or select only aggregates here and add the other columns, such as a constant, in another query that reads this one with `from`",
+            "projections without GROUP BY; group by the other fields, or select only aggregates here and add the other columns in another query that reads this one with `from`",
         )
     ]
 
@@ -375,7 +375,7 @@ def test_count_distinct_of_several_fields_is_a_non_null_int(body: str) -> None:
             (
                 "PIE-S2314",
                 "Aggregate function count_distinct expects Bool, Int, Float, "
-                "Decimal, Text, Date, Timestamp, or UUID field argument, got Json",
+                "Decimal, Text, Date, Timestamp, Duration, Instant, or UUID field argument, got Json",
                 None,
                 40,
             ),
@@ -408,9 +408,9 @@ def test_count_distinct_of_several_fields_refuses_at_the_argument(
 
 
 _DISTINCT_HABIT = (
-    "write `count_distinct(x)`, which does not count None (polars `n_unique` "
+    "`count_distinct(status)` does not count None (polars `n_unique` "
     "counts null as a value; pandas `nunique()` skips it by default); for several "
-    "columns `count_distinct(a, b)`"
+    "columns `count_distinct(a, b)` (not on SQLite)"
 )
 
 
@@ -431,8 +431,8 @@ def test_a_python_set_count_names_count_distinct() -> None:
     """`len(set(...))` keeps its PIE-S2103 at `set`, its hint also the JSON
     suggestion."""
     hint = (
-        "write `count_distinct(a, b)` for the number of distinct combinations "
-        "of several columns, `count_distinct(x)` for one"
+        "write `count_distinct(a, b)` (not on SQLite) for the number of distinct "
+        "combinations of several columns, `count_distinct(x)` for one"
     )
     result = checked(
         SOURCE_PREFIX + "query q:\n    from orders\n    select:\n"

@@ -1,0 +1,2 @@
+-- depends_on: {{ source('shop_sales', 'rates') }}
+WITH "p0" AS (SELECT "s0"."customer_id" AS "c0", "s0"."since" AS "c1", "s0"."rate" AS "c2", (("s0"."rate" IS NULL) OR ("s0"."rate" BETWEEN CAST(0 AS pg_catalog.int8) AND CAST(100 AS pg_catalog.int8))) AS "c3" FROM "sales"."rates" AS "s0"), "p1" AS (SELECT "s1"."c0" AS "c0", "s1"."c1" AS "c1", "s1"."c2" AS "c2" FROM "p0" AS "s1" WHERE (NOT COALESCE("s1"."c3", CAST(FALSE AS pg_catalog.bool)))) SELECT "t2"."c0" AS "customer_id", "t2"."c1" AS "since", "t2"."c2" AS "rate" FROM "p1" AS "t2"

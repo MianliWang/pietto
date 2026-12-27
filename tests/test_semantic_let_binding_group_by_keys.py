@@ -115,7 +115,7 @@ def test_ir_group_keys_inline_expand_row_let_names_to_field_refs() -> None:
             MYSQL_SOURCE_PREFIX,
             "mysql",
             (
-                "GROUP BY\n    `status`",
+                "GROUP BY\n    `status` COLLATE utf8mb4_0900_bin",
                 "COUNT(*) AS `total`",
             ),
             ("`key`", "WITH ", "FROM (SELECT"),
@@ -242,7 +242,7 @@ def test_cli_json_and_explain_shapes_remain_compatible(
             "        total = count()\n"
             "    having:\n"
             "        key > 0\n",
-            "PIE-S2324",
+            "PIE-S2105",
         ),
         (
             "    from orders\n"
@@ -370,7 +370,7 @@ def test_computed_let_keys_and_let_extrema_follow_their_mode_law(
         (column["name"], column["type"]["name"], column["nullability"])
         for column in relation["columns"]
     ] == [
-        ("gross", "Int", "unknown"),
+        ("gross", "Int", "non_null"),
         ("largest", "Int", "nullable"),
         ("total", "Int", "non_null"),
     ]
@@ -379,28 +379,6 @@ def test_computed_let_keys_and_let_extrema_follow_their_mode_law(
 @pytest.mark.parametrize(
     ("let_lines", "tail", "expected"),
     (
-        (
-            "",
-            "    group by:\n        bucket\n    select:\n        bucket\n"
-            "        total = count()\n"
-            "        r = row_number() window(order by bucket asc)\n",
-            (
-                "PIE-S2103",
-                "Unsupported window computation for function row_number: "
-                "window order expression must be a direct field",
-            ),
-        ),
-        (
-            "",
-            "    group by:\n        bucket\n    select:\n        bucket\n"
-            "        total = count()\n"
-            "        r = row_number() window(partition by bucket order by total asc)\n",
-            (
-                "PIE-S2103",
-                "Unsupported window computation for function row_number: "
-                "window partition expression must be a direct field",
-            ),
-        ),
         (
             "    let alias = bucket\n",
             "    group by:\n        alias\n    select:\n        total = count()\n",
@@ -424,24 +402,8 @@ def test_computed_let_keys_and_let_extrema_follow_their_mode_law(
             "        total = count()\n",
             ("PIE-S2317", "Duplicate GROUP BY key: bucket"),
         ),
-        (
-            "",
-            "    group by:\n        bucket\n    select:\n        b = bucket\n"
-            "        total = count()\n    having:\n        b > 0\n",
-            (
-                "PIE-S2326",
-                "Having output is not a group-key or direct aggregate projection: b",
-            ),
-        ),
     ),
-    ids=(
-        "window_order",
-        "window_partition",
-        "alias",
-        "qualified",
-        "duplicate",
-        "satisfying",
-    ),
+    ids=("alias", "qualified", "duplicate"),
 )
 def test_explicit_module_computed_keys_keep_their_documented_refusals(
     tmp_path: Path,
@@ -646,13 +608,19 @@ def test_a_single_file_selects_a_let_that_renames_a_key_field(
     selected = qualified if "." in value else bare
     grouped = qualified if "." in value + key else bare
     select = f"SELECT {MYSQL_HINT}" if dialect == "mysql" else "SELECT"
+    tested, binary = grouped, ""
+    if dialect == "mysql":
+        # The key is the value's bytes; a read of the value itself takes any row of the group.
+        binary = " COLLATE utf8mb4_0900_bin"
+        selected, tested = f"ANY_VALUE({selected})", f"MIN(ANY_VALUE({grouped}))"
+    ordered = f"ANY_VALUE({grouped}){binary}" if binary else grouped
     expected = (
         f"{select}\n    {selected} AS {q}{output}{q},\n    COUNT(*) AS {q}n{q}\n"
         f"FROM {q}orders{q}"
         + (f" AS {q}orders{q}" if "." in value + key else "")
-        + f"\nGROUP BY\n    {grouped}"
-        + (f"\nHAVING\n    {grouped} = 'open'" if "having" in tail else "")
-        + (f"\nORDER BY\n    {grouped} ASC" if "order by" in tail else "")
+        + f"\nGROUP BY\n    {grouped}{binary}"
+        + (f"\nHAVING\n    {tested} = 'open'{binary}" if "having" in tail else "")
+        + (f"\nORDER BY\n    {ordered} ASC" if "order by" in tail else "")
     )
     assert list(emitted_sql(source, dialect).values()) == [expected]
 
@@ -698,8 +666,8 @@ def test_a_grouped_scalar_reads_a_let_that_renames_a_key_field_as_the_field(
     read: str,
 ) -> None:
     """H3 (4): a grouped scalar projection without aggregates that reads such
-    a `let` reports what it reports reading the field, PIE-S2319 beside its
-    own errors, in a single file and in an explicit-module project. Before:
+    a `let` reports what it reports reading the field, its own errors or
+    PIE-S2320, in a single file and in an explicit-module project. Before:
     a single file also reported PIE-S2102 for the name."""
     (tmp_path / "pietto.toml").write_text(
         'schema_version = 2\n\n[sources]\ninclude = ["*.pietto"]\n', encoding="utf-8"
@@ -729,7 +697,7 @@ def test_a_grouped_scalar_reads_a_let_that_renames_a_key_field_as_the_field(
             )
     assert found[1:] == found[:1] * 3
     assert [row[0] for row in found[0]] == (
-        ["PIE-S2105", "PIE-S2319"] if "+" in read else ["PIE-S2319"]
+        ["PIE-S2105"] if "+" in read else ["PIE-S2320"]
     )
 
 
@@ -747,11 +715,10 @@ query q:
         {selected}
         {item}
 """
-_S2319 = (
-    "PIE-S2319",
-    "Grouped scalar projection expressions are not supported yet; select the GROUP BY keys and aggregates by name here, then compute or add the column in another query that reads this one with `from` and has no `group by`",
+_NO_KEY = (
+    "PIE-S2318",
+    "Grouped projection is not a GROUP BY key: w; add w to `group by`",
 )
-_UNKNOWN_W = ("PIE-S2102", "Unknown field: w")
 
 
 @pytest.mark.parametrize(
@@ -762,32 +729,32 @@ _UNKNOWN_W = ("PIE-S2102", "Unknown field: w")
             "status",
             "status",
             "next = lower(w)",
-            [(*_S2319, 13, 16), (*_UNKNOWN_W, 13, 22)],
+            [(*_NO_KEY, 13, 22)],
         ),
         (
             "id",
             "status",
             "key",
             "next = w + 1",
-            [(*_UNKNOWN_W, 13, 16), (*_S2319, 13, 16)],
+            [(*_NO_KEY, 13, 16)],
         ),
         (
             "label",
             "status",
             "status",
-            "lower(w)",
-            [(*_S2319, 13, 9), (*_UNKNOWN_W, 13, 15)],
+            "next = 1 if w is None else 0",
+            [(*_NO_KEY, 13, 21)],
         ),
         (
             "label",
             "key",
             "key",
             "next = lower(w)",
-            [(*_S2319, 13, 16), (*_UNKNOWN_W, 13, 22)],
+            [(*_NO_KEY, 13, 22)],
         ),
     ),
 )
-def test_a_grouped_scalar_reads_a_let_that_is_no_key_as_an_unknown_field(
+def test_a_grouped_scalar_refuses_a_let_that_is_no_key(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     value: str,
@@ -798,7 +765,7 @@ def test_a_grouped_scalar_reads_a_let_that_is_no_key_as_an_unknown_field(
 ) -> None:
     """H3 (4): only a `let` that renames a key's field reads that key in a
     grouped select item. A grouped scalar projection without aggregates that
-    reads another `let` still reports PIE-S2319 and PIE-S2102 for the name,
+    reads another `let` reports PIE-S2318 for the name,
     beside a selected `let` key too, in a single file and, where `group by`
     writes the field, in a LEGACY_FLAT check."""
     path = tmp_path / "main.pietto"
@@ -952,7 +919,7 @@ def test_an_explicit_module_project_groups_by_and_selects_a_let_key(
 @pytest.mark.parametrize(
     "value, expected_type, nullable",
     [
-        ("amount + tax", "Int", "unknown"),
+        ("amount + tax", "Int", "non_null"),
         ("lower(region)", "Text", "nullable"),
         ("lower(trim(status))", "Text", "non_null"),
         ("1", "Int", "non_null"),
@@ -983,7 +950,8 @@ def test_computed_group_key_preserves_its_type_and_nullable_row(
         ),
         ("    group by orders.bucket\n    select n = count()\n", "PIE-S2102"),
         (
-            "    group by bucket\n    select n = sum(amount) if True else 0\n",
+            "    group by bucket\n"
+            "    select n = sum(amount) if any(o.amount > 0 for o in orders) else 0\n",
             "PIE-S2310",
         ),
     ],

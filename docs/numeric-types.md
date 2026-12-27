@@ -25,14 +25,17 @@ Start with [physical storage](#match-the-actual-column), then check the
 
 | Field | PostgreSQL | MySQL | DuckDB over Arrow | SQLite |
 | --- | --- | --- | --- | --- |
-| `id` | `bigint` → `pg_int8` | signed `BIGINT` → `my_bigint` | `int64` → `arrow_int64` | `INTEGER` → `sqlite_integer` |
-| `amount` | `numeric(12,2)` → `pg_numeric` | `DECIMAL(12,2)` → `my_decimal` | `decimal128(12,2)` → `arrow_decimal128` | No `Decimal` mapping |
+| `id` | `bigint` → `pg_int8` | `BIGINT` → `my_bigint`, or `BIGINT UNSIGNED` → `my_ubigint` | `int64` → `arrow_int64` | `INTEGER` → `sqlite_integer` |
+| `amount` | `numeric(12,2)` → `pg_numeric` | `DECIMAL(12,2)` → `my_decimal` | `decimal128(12,2)` → `arrow_decimal128` | `TEXT` → `sqlite_decimal_text`, or [two other ways](#exact-amounts-in-sqlite) |
 
 - `Int` runs from −9223372036854775808 to 9223372036854775807.
-  MySQL `BIGINT UNSIGNED` and DuckDB `HUGEINT` exceed this domain.
-  Declaring a smaller range does not turn an unsigned column into a
-  signed one. For a signed 32-bit column, keep `Int` and declare
-  `pg_int4` or `my_int` as appropriate. A PostgreSQL single file has
+  DuckDB `HUGEINT` exceeds this domain, and so do the upper values of
+  MySQL `BIGINT UNSIGNED`: a project reads such a column as `my_ubigint`,
+  and a statement that computes with or returns a value above the
+  largest `Int` fails by name. Each unsigned and each small integer of MySQL
+  and `YEAR` has [a storage of its own](project-package.md#mysql-integers),
+  and `qty - 6` over one is negative where it should be. For a signed 32-bit
+  column, keep `Int` and declare `pg_int4` or `my_int` as appropriate. A PostgreSQL single file has
   no such contract. It widens operands that could overflow early,
   so `id + 1` on a 32-bit column can produce 2147483648. Reading `id`
   directly keeps its storage width. A true 64-bit overflow still fails.
@@ -45,45 +48,71 @@ Start with [physical storage](#match-the-actual-column), then check the
   Both source fields and query parameters require `1 ≤ p ≤ 65` and
   `0 ≤ s ≤ p`. Emission then checks the selected target's limits.
   A PostgreSQL column declared
-  simply `numeric` gives no fixed precision and scale to copy.
+  simply `numeric` gives no digits to copy: in a project declare those that its
+  values have, and the SQL
+  [checks them](project-package.md#numeric-without-digits).
 - Use `Float` only when binary floating-point approximation is acceptable.
   Keep money in fixed-point form when it must be exact.
+- `total_seconds(ended - started)` is the exact length of a
+  [`Duration`](language.md#durations-instants-and-time-zones) in seconds, a
+  `Decimal(18, 6)`, on PostgreSQL and MySQL and in DuckDB and SQLite projects. Compute with it as with an
+  amount: `total_seconds(sum(d)) / count(d)` is the average of a `Duration` in seconds with
+  12 decimal places, where `avg(d)` is a `Duration` of whole microseconds. Where there is no `d` the first fails, as
+  0 / 0 does, and `avg(d)` is None.
+- A number with a dot in a query is an exact `Decimal` of the digits that it
+  writes, and beside a `Float` the nearest binary64
+  ([Number literals](language.md#number-literals)). `Float(amount)` converts a
+  `Decimal`, and `Decimal(amount, 14, 4)` gives a value another precision and
+  scale without rounding it.
 
 ### Exact amounts in SQLite
 
-The [SQLite project contract](spec/sqlite-project-v1.md#emission-contract-values)
-requires a `STRICT` table. If you control the schema, an `INTEGER` column
-of cents can represent `10.00` exactly as `1000`. Use a separate `Int`
-field such as `amount_cents` and document the unit. A column declared
-`NUMERIC` cannot be used as a fixed-scale `Decimal` input on this route.
+SQLite has no decimal type: a column declared `DECIMAL(10,2)` keeps `10.10` as the
+REAL 10.1 and cannot hold a `Decimal` field. The
+[SQLite project contract](spec/sqlite-project-v1.md#emission-contract-values) says how the
+file keeps a `Decimal` of at most 18 digits: an `INTEGER` column of cents holds
+`10.00` as `1000` (`sqlite_decimal_integer`), a `TEXT` column as `10.00`
+(`sqlite_decimal_text`), and a `REAL` column as the nearest binary64, for at most
+15 digits (`sqlite_decimal_real`). The file reader checks each value first, and
+the SQL computes on 64-bit integers
+([`Decimal` values](spec/sqlite-project-v1.md#decimal-values)): `sum(amount)` is
+exact, and a product past 64 bits fails the statement. A quotient and an `avg`
+have [two integers](spec/sqlite-project-v1.md#decimal-quotients-and-averages) and
+the 12 decimal places of the other targets, and `round(avg(amount), 2)` is one
+rounding of the exact value. A column declared `NUMERIC` cannot be used.
 
-Check the [integer sum rules](spec/sqlite-project-v1.md#aggregate-inputs-and-integer-sums)
-before aggregating. An unrestricted signed field with both positive and
-negative values may fail to compile. A nonnegative range, a required
-sign filter or a suitable unique key can supply the missing proof.
+A `sum` of an `Int` is exact in any order of the rows, or fails where the total
+leaves signed 64 bits
+([integer sums](spec/sqlite-project-v1.md#aggregate-inputs-and-integer-sums)).
+A nonnegative `int_range`, a required sign filter or a suitable unique key
+makes its SQL shorter and faster.
 `avg(Int)` uses floating point. Keep counts and exact integer totals if
 you must choose the rounding rule yourself.
 
 ## Check the operation as well as the field
 
 These examples use direct fields and ordinary aggregates in projects on
-the three targets that map `Decimal`. A join, a window or an expression inside an aggregate can add
+the three targets with a decimal type. A join, a window or an expression inside an aggregate can add
 conditions. See [aggregates and grouping](language.md#aggregates-and-grouping)
 and the [DuckDB route](spec/duckdb-arrow-route-v1.md).
 
 | Operation | PostgreSQL | MySQL | DuckDB over Arrow |
 | --- | --- | --- | --- |
 | `count(amount)`, `min(amount)`, `max(amount)` | Supported | Supported | Supported |
-| `sum(amount)` | Checked `numeric(31,2)` | `DECIMAL(34,2)` with the key and query restrictions below | `decimal128(38,2)` with one source read and no joins |
-| `avg(amount)` | Blocked | Blocked | Blocked |
-| `sum` of a signed 64-bit field | Checked signed 64-bit result | Checked signed 64-bit result for [admitted forms](language.md#mysql-project-sumint-forms) | Checked signed 64-bit result |
+| `sum(amount)` | `numeric(31,2)` | `DECIMAL(31,2)` | `decimal128(31,2)` |
+| `avg(amount)` | Exact, `Decimal(22, 12)` | The same | The same |
+| `median(amount)`, `quantile(amount, 0.95)` | Exact, `Decimal(13, 3)` and `Decimal(14, 4)` ([medians](#medians-of-money)) | The same | The same |
+| `amount / qty` and `amount % qty` | Exact, `Decimal(22, 12)` and `Decimal(12, 2)`; fails on a zero divisor ([Decimal division](language.md#decimal-division)) | The same | The same |
+| `sum` of a signed 64-bit field | Checked signed 64-bit result | [Checked](language.md#mysql-project-sumint-forms) signed 64-bit result | Checked signed 64-bit result |
 | `avg` of a signed 64-bit field | Approximate `Float` | Approximate `Float` for admitted forms | Approximate `Float` |
 | `y / z` of two `Float` fields | Fails on a zero divisor ([`Float` division](language.md#float-division)) | Fails on a zero divisor | Fails on a zero divisor |
 | `a / b` and `a % b` of two `Int` fields | Fails on a zero divisor ([`Int` division](language.md#int-division)) | Fails on a zero divisor | Fails on a zero divisor |
 
-The table is for projects. A single PostgreSQL or MySQL file writes
-`avg(amount)` as the target's own `AVG`, with the rounding of the next
-section.
+The table is for projects, with `amount: Decimal(12, 2)` and `qty: Int`. A
+single PostgreSQL or MySQL file gives the same averages and quotients of a
+`Decimal(p, s)` field. Over a [bare `Decimal`](language.md#bare-decimal-division)
+field, which declares no digits, it writes the target's own `AVG` and `/`, whose
+digits differ, and warns with PIE-S2114.
 
 ### Choosing a precision and scale
 
@@ -108,21 +137,23 @@ would discard significant digits. No target rounds it to fit.
 
 ### Computing with money
 
-A computed `Decimal` has the same type on PostgreSQL, MySQL and DuckDB, in a
+A computed `Decimal` has the same type on every target, in a
 project and in a single file ([Decimal results](language.md#decimal-results)). For
 the `amount` above:
 
 | Expression | Type |
 | --- | --- |
 | `amount + 1`, `amount * 2` | `Decimal(13, 2)` |
+| `amount * 0.0725` | `Decimal(16, 6)` |
 | `amount * quantity` with an `Int` field `quantity` | `Decimal(31, 2)` |
 | `round(amount, 1)` | `Decimal(12, 1)` |
+| `amount / quantity`, `amount / 3` | `Decimal(22, 12)` |
 | `coalesce(amount, 0)`, `amount if paid else 0` | `Decimal(12, 2)` |
 | `amount * (1 - rate)` with a `Decimal(4, 2)` `rate` | `Decimal(17, 4)` |
 
 A result has at most 38 digits, or as many as a wider field that it reads. A
 value that needs more fails the statement with PIE-R3003 `decimal_overflow`, and
-no digit is lost without an error. Two limits stop a query before it runs:
+no digit is lost without an error. Three limits stop a query before it runs:
 
 - More than 38 decimal places, for example the product of three
   `Decimal(18, 15)` fields, is PIE-S2116 in a single file. Round a factor first:
@@ -130,51 +161,66 @@ no digit is lost without an error. Two limits stop a query before it runs:
 - MySQL holds at most 30 decimal places, and computes `+`, `-` and `*` in nine
   groups of nine digits. Past them it would drop decimal places without an error,
   so Pietto refuses the operation.
+- A SQLite project holds at most 18 decimal places. There a `round` beside a constant
+  quotient of many digits, such as `1.0` divided 10 times by 1.05, can fail for ordinary
+  amounts; [round the constant](spec/sqlite-project-v1.md#a-round-beside-a-constant-quotient).
 
 ### Summing money
 
-For a whole-source sum, the example amounts give `10.00` on every
-admitted route. An empty input or all NULLs gives NULL. Preserve the
-target's result type when saving or transferring this value.
+The example amounts give `10.00` on every route. With no rows or only
+NULL amounts, `sum(amount)` gives `0.00` and `avg(amount)` gives `None`.
+A [missing group](language.md#a-sum-over-no-rows) on the right of a
+`left join` can still give `None` for both columns.
+The sum of a `Decimal(p, s)` has 19 digits more, capped at 38 unless `p`
+itself is larger. Here `sum(amount)` is a `Decimal(31, 2)`. It is exact, or
+the statement fails with PIE-R3003 `decimal_overflow`. Projects write it so on
+each target, for a field or a computed value such as
+`amount * (1 - rate)`, over groups, joined rows, windows and earlier queries, and
+single files on PostgreSQL and MySQL.
 
-- PostgreSQL checks the final sum against `Decimal(p + 19, s)`. Precision
-  46 fits the 65-digit ceiling. Precision 47 exceeds it.
-- MySQL requires a declared unique key on one non-null `Int`. For example,
-  add `invoice_key = unique(id)` to the shape above. The declaration must
-  hold for the source, including a view. Select only the sum directly
-  over that source, with no filter, parameters or other clauses. The
-  result uses `Decimal(p + 22, s)` for input precision up to 43 and
-  scale up to `min(p, 30)`.
-  [See the complete example](language.md#aggregates-and-grouping).
-  A single file gives the sum of a `Decimal(p, s)` the type
-  `Decimal(p + 19, s)`, of at most 38 digits or `p`, on both targets, and a
-  wider total fails. A MySQL one refuses the sum of a value of more than 46
-  digits with PIE-B1000: MySQL clamps a stored total past 65 digits
-  without an error, and fewer than 2^63 values of at most 46 digits stay
-  within 65. It counts a computed value as
+- MySQL adds values of at most 46 digits: it clamps a stored total past 65
+  digits without an error. A project refuses a wider one with PIE-B1004
+  `decimal_sum_limit_exceeded`, a single file with PIE-B1000. A single file
+  counts a computed value as
   [Aggregates and grouping](language.md#aggregates-and-grouping) states and
   refuses a sum of one that it does not count. A bare `Decimal` adds no
   digits, so a sum of a value that reads one keeps its `SUM` unless the rest
   of the value already passes precision 46. MySQL can still clamp that sum
   where the digits or the decimal places of the bare field's column take the
   value past it.
-- DuckDB uses `Decimal(38, s)`. Even if the final value fits, an
-  intermediate sum can overflow and fail the query. Decimal and `Int` fields
-  can also serve as equality keys in
+- DuckDB adds in 128 bits. Where a running total may not fit, the statement
+  adds the values above zero and those below zero apart, so it also fails where
+  the values of one sign alone have a sum of more than 38 digits. A window with
+  a moving frame adds two halves of each value instead, which is slower. Declare
+  the bounds of a wide field in the contract to keep the plain sum
+  ([Decimal sums](spec/duckdb-arrow-route-v1.md#decimal-sums)). Decimal and
+  `Int` fields can also serve as equality keys in
   [admitted JOINs](spec/duckdb-arrow-route-v1.md#admission), where one type of
   at most 38 digits holds both.
-  A Decimal sum over the joined rows remains unsupported.
+
+### Medians of money
+
+`median(amount)` is halfway between the two middle amounts, and the median of
+`0.01` and `0.02` is `0.015`, a `Decimal(13, 3)`. No target rounds it.
+`quantile(amount, 0.95)` has the two decimal places of its fraction more, a
+`Decimal(14, 4)`. Round the result where fewer are wanted:
+`round(median(amount), 2)` is one rounding of the exact value. For the binary64
+value write `median(Float(amount))`. Most tools give a rounded or an
+approximate median: DuckDB's own `median` of the two amounts above is `0.01`.
+See
+[Aggregates](language.md#aggregates-and-grouping).
 
 ### Why a money average needs a rounding policy
 
-A project blocks `avg(Decimal)`: PostgreSQL and MySQL projects with PIE-B1004
-`decimal_aggregate_range_proof_missing` and DuckDB projects with PIE-B1003
-`aggregate_not_admitted`; SQLite projects, whose inputs hold no
-Decimal, refuse an `avg` of anything but an `Int` or a `Float` with PIE-B1003
-`aggregate_not_admitted`. A single file writes the target's own
-`AVG`, whose result this section shows.
-Try this native SQL on the original database when reviewing a report,
-including compiled SQL from a dbt model.
+The databases do not agree on the digits of an average or a quotient. Pietto
+gives [one answer](language.md#decimal-averages): the exact value, rounded once
+to 12 decimal places, or to those of the amounts when they have more, a tie away
+from zero, or once to the places and by the [mode](language.md#rounding-modes)
+of a `round` around it, as in `round(avg(amount), 2)`.
+
+Try this native SQL on the original database when reviewing an older report,
+including compiled SQL from a dbt model. It shows the target's own `/` and
+`AVG`, which Pietto writes only over a bare `Decimal` field of a single file.
 
 ```sql
 WITH payments AS (
@@ -209,17 +255,17 @@ The `mysql_rows` route sets only the time zone and the transaction, so it
 runs with the server's value. On DuckDB, even the whole units can change. Two
 `DECIMAL(24, 2)` amounts of `9007199254740993.01` and
 `9007199254740993.02` averaged to `9007199254740994.0` instead of the
-exact `9007199254740993.015`. For an exact average, preserve the total
-and the non-NULL count over the same rows. Return NULL for a zero count
-and choose the result scale and rounding rule before dividing.
+exact `9007199254740993.015`, which `avg(amount)` gives on each target.
 
 ### Integer range and averages
 
 1. **Range.** Adding 1 to 9223372036854775807 in a sum exceeds the
    project `Int` result. A MySQL single file can return the exact larger
-   `DECIMAL` from native `SUM`. A checked project sum raises an error.
-   Without grouping, an ordinary sum over an empty input or only NULLs
-   returns NULL.
+   `DECIMAL` from native `SUM`. A product of totals can have more than 65
+   digits as a plain result. [Using it as a sort key or storing it in the
+   query](language.md#mysql-file-int-totals) then fails with error 1690.
+   A checked project sum raises an error past signed 64 bits.
+   A sum over no rows, or over None alone, is [0](language.md#a-sum-over-no-rows).
 2. **Rounding.** The two ends of the `Int` range average to −0.5 exactly.
    PostgreSQL, MySQL and DuckDB convert each `avg(Int)` input to binary64 first.
    The positive endpoint rounds up, so averaging this pair gives 0.0.

@@ -98,6 +98,7 @@ def vocabulary() -> str:
             "windowFunctions": sorted(
                 _strings("window_semantics.rs", "WINDOW_FUNCTION_NAMES")
             ),
+            "measureFunctions": sorted(_strings("models.rs", "MEASURE_FUNCTION_NAMES")),
         },
     }
     return json.dumps(document, indent=2) + "\n"

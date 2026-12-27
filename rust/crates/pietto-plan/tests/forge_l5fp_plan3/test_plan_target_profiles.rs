@@ -105,7 +105,7 @@ const FILE: &str = "tests/test_plan_target_profiles.py";
 const ROW_BODY: &str = "    let a = rows.id + 1\n    let b = a * 2\n    where b > 0 and flag\n    select:\n        first = b + a\n        again = b\n        third = b\n        literal = 5\n";
 
 /// Every case of `_pietto_plan_reports._cases()`, in its order.
-const CASES: [&str; 15] = [
+const CASES: [&str; 16] = [
     "minimal",
     "row",
     "literal_tags",
@@ -117,6 +117,7 @@ const CASES: [&str; 15] = [
     "hidden_window",
     "window_arguments",
     "hidden_order",
+    "computed_order",
     "set_membership",
     "values",
     "collect",
@@ -444,7 +445,7 @@ fn rewire_query(
 
 /// `_pietto_plan_windows._family_source(call, frame, True, "query", "postgres")`.
 fn family_source(call: &str, frame: Option<&str>) -> String {
-    let mut text = "shape Row:\n    id: Int\n    value: Int | None\n    flag: Bool | None\nsource rows: Row = postgres.table(\"rows\")\nquery result:\n    from rows\n    let composed = window base\n    let base = window(\n        order by id desc\n".to_owned();
+    let mut text = "shape Row:\n    id: Int\n    value: Int | None\n    flag: Bool | None\n    id_key = unique(id)\nsource rows: Row = postgres.table(\"rows\")\nquery result:\n    from rows\n    let composed = window base\n    let base = window(\n        order by id desc\n".to_owned();
     if let Some(frame) = frame {
         text += &format!("        {frame}\n");
     }
@@ -1371,6 +1372,7 @@ fn test_synthetic_lookup_state_mechanics_preserve_simultaneous_categories() {
 /// entry's subkind.
 #[test]
 fn test_actual_taxonomy_and_precise_scalar_and_type_propositions() {
+    let _floats = pietto_syntax::forge_float_literals::read();
     let cases: Vec<_> = (CASES.iter())
         .flat_map(|name| [(*name, PRESERVE), (*name, BIND)])
         .collect();
@@ -1391,6 +1393,8 @@ fn test_actual_taxonomy_and_precise_scalar_and_type_propositions() {
                 F::Source | F::Export => BTreeSet::from([None]),
                 _ => (supported_subkinds(*family).iter())
                     .filter(|k| !(*family == F::Join && **k == "relationship_equality"))
+                    // The corpus reads each number with a dot as a Float.
+                    .filter(|k| !(*family == F::Literal && **k == "Decimal"))
                     .map(|k| Some(*k))
                     .collect(),
             };
@@ -1468,7 +1472,7 @@ fn test_real_scalar_transform_signatures_leave_composite_aggregate_unmapped() {
 #[test]
 fn test_string_agg_internal_order_maps_its_exact_signature_only() {
     let text = ordinary(
-        "    select:\n        summary = string_agg(label, \"//\", order by lower(label))\n",
+        "    select:\n        summary = string_agg(label, \"//\", order by lower(label), label)\n",
     )
     .replace(
         "    value: Int | None\n",

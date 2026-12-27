@@ -12,7 +12,7 @@ use crate::{assert_py_err, replace};
 /// py: `_analysis(call)`: the analysis, the arena and the query's first select expression.
 fn analysis(call: &str) -> (Arc<SemanticResult>, Ast, Id<WindowExpr>) {
     let source = format!(
-        "shape Row:\n    id: Int\n    value: Int | None\n    category: Text | None\nsource rows: Row = \
+        "shape Row:\n    id: Int\n    value: Int | None\n    category: Text | None\n    row_key = unique(id)\nsource rows: Row = \
          postgres.table(\"rows\")\nquery result:\n    from rows\n    select:\n        result = {call} window(order by id)\n"
     );
     let parsed = pietto_syntax::parser_api::parse_source(&source, None);

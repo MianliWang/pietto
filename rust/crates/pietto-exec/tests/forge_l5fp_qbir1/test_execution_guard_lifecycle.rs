@@ -133,8 +133,10 @@ fn test_old_execution_cannot_borrow_pending_guarded_request() {
 #[test]
 fn test_original_right_bound_is_static_without_guard_sql() {
     for limit in [0, 1] {
+        // A limit that keeps a row needs an order without ties.
+        let order = ["", "    order by id\n"][limit];
         let body = format!(
-            "table right_named:\n    from rhs\n    select:\n        id\n        key\n    limit {limit}\n{}",
+            "table right_named:\n    from rhs\n    select:\n        id\n        key\n{order}    limit {limit}\n{}",
             DIRECT.replace("let r = rhs", "let r = right_named")
         );
         let name = format!("right_limit_{limit}");
@@ -346,6 +348,7 @@ fn output_column(column: &Column) -> &Arc<OutputColumn> {
 /// metadata byte is rewritten is the parameter's type here (`&[NativeMeta]`).
 #[test]
 fn test_materialized_mysql_text_has_a_result_only_physical_abi() {
+    let _floats = pietto_syntax::forge_float_literals::read();
     let prepared = guard_fixture::prepared(85, "bound_four", "mysql");
     let output = prepare_guarded_output(&prepared, None).expect("a guarded output");
     let metadata = [

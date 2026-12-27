@@ -19,6 +19,7 @@ pub const PHYSICAL: &[(&str, &[(&str, &str)])] = &[
             ("Bool", "pg_bool"),
             ("Int", "pg_int8"),
             ("Float", "pg_float8"),
+            ("Decimal", "pg_numeric"),
             ("Text", "pg_text"),
         ],
     ),
@@ -28,6 +29,7 @@ pub const PHYSICAL: &[(&str, &[(&str, &str)])] = &[
             ("Bool", "my_signed_bool"),
             ("Int", "my_signed_int"),
             ("Float", "my_double"),
+            ("Decimal", "my_decimal"),
             ("Text", "my_utf8mb4_text"),
         ],
     ),
@@ -53,6 +55,7 @@ pub const HEADER_PHYSICAL: &[(&str, &[(&str, &str)])] = &[
             ("Decimal", "pg_numeric"),
             ("Date", "pg_date"),
             ("Timestamp", "pg_timestamp"),
+            ("Instant", "pg_timestamptz"),
             ("UUID", "pg_uuid"),
         ],
     ),
@@ -62,6 +65,7 @@ pub const HEADER_PHYSICAL: &[(&str, &[(&str, &str)])] = &[
             ("Decimal", "my_decimal"),
             ("Date", "my_date"),
             ("Timestamp", "my_datetime"),
+            ("Instant", "my_datetime"),
             ("UUID", "my_uuid_bytes"),
         ],
     ),
@@ -72,12 +76,14 @@ pub const HEADER_SQL_TYPES: &[(&str, &str)] = &[
     ("pg_numeric", "pg_catalog.numeric"),
     ("pg_date", "pg_catalog.date"),
     ("pg_timestamp", "pg_catalog.timestamp"),
+    ("pg_timestamptz", "pg_catalog.timestamptz"),
     ("pg_uuid", "pg_catalog.uuid"),
     ("my_decimal", "DECIMAL"),
     ("my_date", "DATE"),
     ("my_datetime", "DATETIME(6)"),
 ];
 
+use pietto_project_core::ports::RealizationDict;
 /// Moved down to `pietto-project-core` (crate-dag 4.2 "move down and re-export"): the binding
 /// and header values the compiled route of `project_completed_semantics` holds.
 pub use pietto_project_core::ports::{Date, Datetime, DecimalValue, PyValue};
@@ -117,12 +123,21 @@ pub fn parameter_physical(family: &str, tag: &str) -> Option<&'static str> {
     lookup(PHYSICAL, family, tag).or_else(|| lookup(HEADER_PHYSICAL, family, tag))
 }
 
-/// `Date` or `Timestamp` for its native carrier, None for any other carrier.
+/// `Date`, `Timestamp` or `UUID` for its native carrier, None for any other carrier.
 pub fn civil_tag(physical: &str) -> Option<&'static str> {
     match physical {
         "pg_date" | "my_date" => Some("Date"),
         "pg_timestamp" | "my_datetime" => Some("Timestamp"),
+        "pg_uuid" | "my_uuid_bytes" => Some("UUID"),
         _ => None,
+    }
+}
+
+/// The opening text of the anchor of `physical`: MySQL reads the text of a UUID by a call.
+pub fn anchor_open(physical: &str) -> &'static str {
+    match physical {
+        "my_uuid_bytes" => "UUID_TO_BIN(",
+        _ => "CAST(",
     }
 }
 
@@ -149,13 +164,15 @@ use crate::_project::project_sql_plan_expressions::{
     ProjectSQLQueryParameter,
 };
 use crate::_project::project_sql_plan_literals::{
-    ProjectSQLFixedLiteralValue, ProjectSQLLiteralSite, ProjectSQLLiteralSlot,
+    ProjectSQLFixedLiteralValue, ProjectSQLLiteralSite, ProjectSQLLiteralSlot, ProjectSQLLiteralTag,
 };
 use crate::_project::project_sql_plan_results::ProjectSQLResultPort;
 use crate::_project::project_sql_plan_windows::ProjectSQLWindowArgument;
 use crate::py::{SQLAnchorOrSQLUnary, SQLLiteralOrSQLParameter, SQLNullOrSQLAnchorOrSQLUnary};
-use pietto_ast::ast_nodes::{Ast, LiteralValue};
+use pietto_ast::ast_nodes::{Ast, Id, LiteralExpr, LiteralValue};
 use pietto_project_core::moved::_project::project_query_block_ir::CompiledIRReference;
+use pietto_semantic::semantic::constant_numbers::ConstantNumber;
+use pietto_semantic::semantic::decimal_types::COMPARED;
 use pietto_semantic::semantic::model::{EffectiveNullability, TypeKind, ValueType, ValueTypeKind};
 use std::sync::Arc;
 
@@ -209,14 +226,19 @@ impl Original {
         }
     }
 
-    /// `original.expression.value` of a literal leaf.
+    /// The value of a literal leaf, as its type reads it: an Int or dotted literal beside a Float
+    /// is a Float.
     fn literal_value(&self, ast: &Ast) -> PyValue {
+        let typed = |literal: Id<LiteralExpr>| {
+            let name = self
+                .value_type()
+                .map(|found| found.resolved_type.name.as_str());
+            (&ast.get(literal).value.typed(name.unwrap_or_default())).into()
+        };
         match self {
-            Self::Expression(ProjectSQLExpression::ProjectSQLLiteral(l)) => {
-                (&ast.get(l.expression).value).into()
-            }
+            Self::Expression(ProjectSQLExpression::ProjectSQLLiteral(l)) => typed(l.expression),
             Self::Expression(ProjectSQLExpression::ProjectSQLBoundLiteral(l)) => {
-                (&ast.get(l.expression).value).into()
+                typed(l.expression)
             }
             Self::Compiled(c) => c.expression().value.clone(),
             _ => panic!("AttributeError: a literal leaf has a value"),
@@ -229,6 +251,30 @@ impl Original {
 pub enum Slot {
     Project(Arc<ProjectSQLLiteralSlot>),
     Compiled(Arc<CompiledLiteralSlot>),
+}
+
+impl Slot {
+    /// `slot.tag`, and the type of a Decimal that is part of a value.
+    fn kind(&self) -> (ProjectSQLLiteralTag, Option<(i64, i64)>) {
+        match self {
+            Self::Project(slot) => (slot.tag, slot.decimal),
+            Self::Compiled(slot) => (slot.tag, slot.decimal),
+        }
+    }
+
+    /// Whether it is a Decimal that a comparison reads, whose digits are part of no type.
+    #[must_use]
+    pub fn compared(&self) -> bool {
+        self.kind() == (ProjectSQLLiteralTag::Decimal, None)
+    }
+
+    /// The type (precision, scale) that holds each value of a Decimal slot; None for another tag.
+    #[must_use]
+    pub fn digits(&self) -> Option<(i64, i64)> {
+        let (tag, decimal) = self.kind();
+        (tag == ProjectSQLLiteralTag::Decimal)
+            .then(|| decimal.unwrap_or((COMPARED.precision, COMPARED.scale)))
+    }
 }
 
 /// `use.parameter`: the header parameter a read names.
@@ -393,6 +439,24 @@ pub struct SQLAnchor {
     pub original: Original,
     pub physical_type: String,
     pub operand: SQLLiteralOrSQLParameter,
+    /// For a `Text` literal that is a label beside an `enum`: the carrier of that value.
+    pub label: Option<Arc<LabelCarrier>>,
+}
+
+/// The storage and the domain of the values of an `enum`.
+#[derive(Debug, Clone)]
+pub struct LabelCarrier {
+    pub storage: RealizationDict,
+    pub domain: RealizationDict,
+}
+
+/// The name of the type of a `pg_enum`, None for another storage.
+pub fn enum_type(storage: &RealizationDict) -> Option<String> {
+    let name = |key| match storage.get(key)? {
+        pyvalue::json::Value::Str(name) => Some(name.as_str()?.replace('"', "\"\"")),
+        _ => None,
+    };
+    Some(format!("\"{}\".\"{}\"", name("schema")?, name("name")?))
 }
 impl PartialEq for SQLAnchor {
     /// Python identity (`eq=False` or a plain class).
@@ -489,21 +553,25 @@ pub fn tag_of<'a>(ast: &Ast, original: &'a Original) -> Option<&'a str> {
     let value_type = original
         .value_type()
         .expect("AttributeError: 'NoneType' object has no attribute 'kind'");
-    let known_builtin = value_type.kind == ValueTypeKind::Known
-        && value_type.resolved_type.kind == TypeKind::Builtin;
+    let known = value_type.kind == ValueTypeKind::Known;
+    let known_builtin = known && value_type.resolved_type.kind == TypeKind::Builtin;
     if let Original::Expression(ProjectSQLExpression::ProjectSQLLiteral(literal)) = original
         && matches!(ast.get(literal.expression).value, LiteralValue::None)
-        && known_builtin
+        && known
         && value_type.nullability == EffectiveNullability::Nullable
     {
-        return Some(&value_type.resolved_type.name);
+        match value_type.resolved_type.kind {
+            TypeKind::Builtin => return Some(&value_type.resolved_type.name),
+            TypeKind::Enum => return Some("Enum"),
+            _ => {}
+        }
     }
     let name = value_type.resolved_type.name.as_str();
     (known_builtin
         && value_type.nullability == EffectiveNullability::NonNull
         && matches!(
             name,
-            "Bool" | "Int" | "Float" | "Text" | "Date" | "Timestamp"
+            "Bool" | "Int" | "Float" | "Decimal" | "Text" | "Date" | "Timestamp"
         ))
     .then_some(name)
 }
@@ -620,22 +688,25 @@ pub fn chain_problem(
         return Some(("PIE-B1003", "sign_operand_not_admitted"));
     };
     let tag = match tag_of(ast, &leaf) {
-        Some(tag) if signs.is_empty() || matches!(tag, "Int" | "Float") => tag,
+        Some(tag) if signs.is_empty() || matches!(tag, "Int" | "Float" | "Decimal") => tag,
         _ => return Some(("PIE-B1003", "literal_context_not_admitted")),
     };
     if typed_null(ast, &leaf) {
         return (!signs.is_empty()).then_some(("PIE-B1003", "null_sign_not_admitted"));
     }
     let mut value = leaf.literal_value(ast);
-    if !value_valid(tag, &value, family) {
+    if !value_valid(tag, &value, family) || tag == "Decimal" && literal_digits(&value).is_none() {
         return Some(("PIE-B1002", "literal_unrepresentable"));
+    }
+    if family == "mysql" && literal_digits(&value).is_some_and(|(_, scale)| scale > 30) {
+        return Some(("PIE-B1002", "decimal_scale_limit_exceeded"));
     }
     for sign in signs.iter().rev() {
         if tag_of(ast, sign) != Some(tag) {
             return Some(("PIE-B1002", "internal_unary_logical_type_mismatch"));
         }
         if sign.operator(ast) == Some("-") {
-            value = negated(&value).expect("an Int or Float operand");
+            value = negated(&value).expect("a number");
         }
         if !value_valid(tag, &value, family) {
             return Some(("PIE-B1002", "unary_result_unrepresentable"));
@@ -644,7 +715,51 @@ pub fn chain_problem(
     None
 }
 
-/// `-value` of a non-bool int or a float (None for any other value).
+/// The type (precision, scale) of a Decimal literal: the digits it writes. None for another
+/// value, and past the 65 digits that a Decimal holds.
+#[must_use]
+pub fn literal_digits(value: &PyValue) -> Option<(i64, i64)> {
+    let PyValue::Decimal(DecimalValue::Finite(value)) = value else {
+        return None;
+    };
+    let number = ConstantNumber::literal(&LiteralValue::Decimal(value.clone().into()))?;
+    let (precision, scale) = number.precision_scale();
+    Some((i64::try_from(precision).ok()?, i64::try_from(scale).ok()?))
+}
+
+/// The type (precision, scale) of the leaf of a constant that is a Decimal: its slot's, else the
+/// digits that it writes.
+#[must_use]
+pub fn leaf_digits(leaf: &ValueNode) -> Option<(i64, i64)> {
+    match leaf {
+        ValueNode::SQLLiteral(literal) => literal_digits(&literal.value),
+        ValueNode::SQLParameter(parameter) => parameter.r#use.slot.as_ref()?.digits(),
+        _ => None,
+    }
+}
+
+/// The closing text of the anchor of a constant's leaf. A `numeric` without digits is every number
+/// as it is, which is what PostgreSQL compares.
+///
+/// # Errors
+/// As `anchor_suffix`.
+pub fn leaf_suffix(anchor: &SQLAnchor, leaf: &ValueNode) -> Result<String, Raised> {
+    let physical = anchor.physical_type.as_str();
+    if physical == "pg_enum" {
+        let named = anchor.label.as_ref().and_then(|of| enum_type(&of.storage));
+        return named
+            .map(|name| format!(" AS {name})"))
+            .ok_or_else(|| Raised::new("ValueError", "enum anchor carrier"));
+    }
+    let compared = matches!(leaf, ValueNode::SQLParameter(parameter)
+        if parameter.r#use.slot.as_ref().is_some_and(Slot::compared));
+    if compared && physical == "pg_numeric" {
+        return Ok(" AS pg_catalog.numeric)".to_owned());
+    }
+    anchor_suffix(physical, leaf_digits(leaf))
+}
+
+/// `-value` of a non-bool int, a float or a Decimal (None for any other value).
 fn negated(value: &PyValue) -> Option<PyValue> {
     match value {
         PyValue::Int(int) => {
@@ -658,6 +773,9 @@ fn negated(value: &PyValue) -> Option<PyValue> {
             ))
         }
         PyValue::Float(float) => Some(PyValue::Float(-float)),
+        PyValue::Decimal(DecimalValue::Finite(value)) => {
+            Some(PyValue::Decimal(DecimalValue::Finite(value.negated())))
+        }
         _ => None,
     }
 }
@@ -914,6 +1032,7 @@ pub fn build_value(
         original: original.clone(),
         physical_type,
         operand: leaf,
+        label: None,
     }));
     for sign in signs.into_iter().rev() {
         value = SQLAnchorOrSQLUnary::SQLUnary(Arc::new(SQLUnary {
@@ -999,8 +1118,10 @@ pub fn result_value(ast: &Ast, value: &SQLNullOrSQLAnchorOrSQLUnary) -> Result<P
     for sign in nodes[..nodes.len() - 2].iter().rev() {
         let negate = sign.original().operator(ast) == Some("-");
         result = match (&result, negate) {
-            (PyValue::Int(_) | PyValue::Float(_), false) => result,
-            (PyValue::Int(_) | PyValue::Float(_), true) => negated(&result).expect("a number"),
+            (PyValue::Int(_) | PyValue::Float(_) | PyValue::Decimal(_), false) => result,
+            (PyValue::Int(_) | PyValue::Float(_) | PyValue::Decimal(_), true) => {
+                negated(&result).expect("a number")
+            }
             _ => return Err(Raised::new("ValueError", "non-numeric sign operand")),
         };
     }
@@ -1021,6 +1142,20 @@ pub fn literal_token(ast: &Ast, leaf: &ValueNode, family: &str) -> String {
         _ => panic!("AttributeError: only a typed NULL or a literal leaf has a token"),
     }
 }
+/// Whether a text stands between quotes as it is. Every other one is written by its bytes: no
+/// server, template, driver or shell that the SQL passes through reads one of these in its own way.
+pub fn plain_text(text: &str) -> bool {
+    (text.bytes()).all(|b| b.is_ascii_alphanumeric() || b" _-.,/+()&#=".contains(&b))
+}
+
+/// Whether a collation of MySQL may hold another plain text equal to this one, which differs in the
+/// case of a letter or in the spaces at its end. MySQL takes `COALESCE(b, 'A')` and
+/// `COALESCE(b, 'a')` of a statement for one expression under the collation of the client's
+/// connection, whatever stands around the texts, and compares two binary ones by their bytes.
+fn has_twins(text: &str) -> bool {
+    text.ends_with(' ') || text.bytes().any(|b| b.is_ascii_alphabetic())
+}
+
 /// py: `_project/project_sql_emission_parameters.py:396`
 /// The one fixed spelling of a non-NULL builtin scalar inside its anchor (`value` is valid
 /// for `tag`, as every caller checks first).
@@ -1028,6 +1163,7 @@ pub fn scalar_token(tag: &str, value: &PyValue, family: &str) -> String {
     match (tag, value) {
         ("Bool", PyValue::Bool(value)) => (if *value { "TRUE" } else { "FALSE" }).to_owned(),
         ("Int", PyValue::Int(value)) => value.decimal_unlimited(),
+        ("Decimal", PyValue::Decimal(DecimalValue::Finite(value))) => value.format_f(),
         ("Float", PyValue::Float(value)) => {
             let text = pyvalue::float::repr(*value);
             if family == "postgres" {
@@ -1039,11 +1175,16 @@ pub fn scalar_token(tag: &str, value: &PyValue, family: &str) -> String {
             }
         }
         (_, PyValue::Str(value)) => {
-            let bytes = value
-                .as_str()
-                .expect("a UTF-8 encodable Text value")
-                .as_bytes();
-            if family == "postgres" {
+            let text = value.as_str().expect("a UTF-8 encodable Text value");
+            let bytes = text.as_bytes();
+            if plain_text(text) {
+                let introducer = if family == "mysql" && has_twins(text) {
+                    "_binary"
+                } else {
+                    ""
+                };
+                format!("{introducer}'{text}'")
+            } else if family == "postgres" {
                 let octal: String = bytes.iter().map(|b| format!("\\{b:03o}")).collect();
                 format!("E'{octal}'")
             } else {
@@ -1062,7 +1203,7 @@ pub fn scalar_token(tag: &str, value: &PyValue, family: &str) -> String {
 /// end of a signed 64-bit Int without an error. `0 - x` stays a BIGINT. A `literal` has no sign.
 pub fn sign_open(family: &str, tag: &str, operator: &str, literal: bool) -> &'static str {
     match (family, tag, operator) {
-        ("mysql", "Int", "-") if !literal => "(CAST(0 AS SIGNED) - ",
+        ("mysql", "Int" | "Duration", "-") if !literal => "(CAST(0 AS SIGNED) - ",
         (_, _, "+") => "(+",
         _ => "(-",
     }
@@ -1128,7 +1269,8 @@ pub fn representation(
         SQLNullOrSQLAnchorOrSQLUnary::SQLUnary(unary) => &unary.original,
     };
     let tag = tag_of(ast, original).ok_or_else(|| Raised::new("AssertionError", ""))?;
-    literal_representation(tag, &result_value(ast, value)?, family)
+    let digits = value_nodes(value).last().and_then(leaf_digits);
+    literal_representation(tag, &result_value(ast, value)?, family, digits)
 }
 fn json_object(items: Vec<(&str, pyvalue::json::Value)>) -> pyvalue::json::Value {
     pyvalue::json::Value::Object(
@@ -1144,7 +1286,8 @@ fn json_str(text: &str) -> pyvalue::json::Value {
 }
 
 /// py: `_project/project_sql_emission_parameters.py:444`
-/// The original exact literal-domain rule, without an AST or plan operand.
+/// The original exact literal-domain rule, without an AST or plan operand; `digits` is the type
+/// (precision, scale) of a Decimal.
 ///
 /// # Errors
 /// `ValueError` when `result` is outside `tag`'s exact scalar domain.
@@ -1152,6 +1295,7 @@ pub fn literal_representation(
     tag: &str,
     result: &PyValue,
     family: &str,
+    digits: Option<(i64, i64)>,
 ) -> Result<pyvalue::json::Value, Raised> {
     use pyvalue::json::Value as J;
     if !value_valid(tag, result, family) {
@@ -1168,6 +1312,18 @@ pub fn literal_representation(
         ("Timestamp", _) => {
             storage.push(("fractional_seconds", J::Int(pyvalue::PyInt::from(6_u64))));
             json_object(vec![("kind", json_str("timestamp"))])
+        }
+        ("Decimal", _) => {
+            let (precision, scale) =
+                digits.ok_or_else(|| Raised::new("ValueError", "a Decimal literal's digits"))?;
+            let digits = [
+                ("precision", J::Int(precision.into())),
+                ("scale", J::Int(scale.into())),
+            ];
+            storage.extend(digits.clone());
+            let mut domain = vec![("kind", json_str("decimal"))];
+            domain.extend(digits);
+            json_object(domain)
         }
         ("Bool", _) => json_object(vec![("kind", json_str("bool01"))]),
         ("Int", PyValue::Int(int)) => json_object(vec![
@@ -1227,6 +1383,9 @@ pub fn wire_value(tag: &str, value: &PyValue) -> PyValue {
         }
         ("Timestamp", PyValue::Datetime(stamp)) => {
             PyValue::Str(pyvalue::PyStr::from(stamp.isoformat_micro().as_str()))
+        }
+        ("Decimal", PyValue::Decimal(DecimalValue::Finite(decimal))) => {
+            PyValue::Str(pyvalue::PyStr::from(decimal.format_f().as_str()))
         }
         _ => value.clone(),
     }

@@ -9,8 +9,10 @@ is read through `compile_sql`, which returns the bytes of `pietto emit-sql
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -55,6 +57,7 @@ from _pietto_sql_duckdb import (
     write,
 )
 from pietto import execution
+from pietto.cli import main
 from pietto.compiler import compile_sql
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -131,6 +134,19 @@ def test_a_filtered_query_is_one_select_over_the_registered_capture(
     ends = [(r["start"], r["end"]) for r in document["ranges"]]
     assert ends[0][0] == 0 and ends[-1][1] == len(document["sql"].encode())
     assert all(a[1] == b[0] for a, b in zip(ends, ends[1:]))
+
+
+def test_a_pattern_from_a_parameter_keeps_its_escape_clause(tmp_path: Path) -> None:
+    """Only a literal pattern can be read for a `!` before the statement runs."""
+    body = (
+        "query result(pattern: Text):\n    from orders\n"
+        '    where note like pattern or note like "a%"\n    select id\n'
+    )
+    status, document = emit(write(tmp_path / "p", body, contract()), body)
+    assert status == "VERIFIED", document
+    assert document["sql"].endswith(
+        """ WHERE ("c2" LIKE CAST($1 AS VARCHAR) ESCAPE '!') OR ("c2" LIKE 'a%')"""
+    )
 
 
 def test_predicates_number_each_parameter_at_its_first_read(tmp_path: Path) -> None:
@@ -229,7 +245,7 @@ def test_distinct_filter_and_order_bind_the_written_fields(tmp_path: Path) -> No
     body = (
         "query result(lo: Int, hi: Int):\n    from orders\n"
         "    where ok and lo <= amount <= hi and id in (hi, lo)\n"
-        "    select distinct c0 = note, amount\n    order by note\n    limit 5\n"
+        "    select distinct c0 = note, amount\n    order by note, amount\n    limit 5\n"
     )
     status, doc = emit(write(tmp_path / "p", body, contract()), body)
     assert status == "VERIFIED"
@@ -237,7 +253,8 @@ def test_distinct_filter_and_order_bind_the_written_fields(tmp_path: Path) -> No
         'SELECT DISTINCT "c2" AS "c0", "c1" AS "amount" FROM temp.main."pietto_arrow_0"'
         ' WHERE ("c3" AND "c1" BETWEEN CAST($1 AS BIGINT) AND CAST($2 AS BIGINT))'
         ' AND "c0" IN (CAST($2 AS BIGINT), CAST($1 AS BIGINT))'
-        ' ORDER BY "pietto_arrow_0"."c2" ASC NULLS LAST LIMIT 5'
+        ' ORDER BY "pietto_arrow_0"."c2" ASC NULLS LAST,'
+        ' "pietto_arrow_0"."c1" ASC NULLS LAST LIMIT 5'
     )
     assert doc["ranges"][1]["subject"]["kind"] == "distinct"
     assert [u["server_index"] for u in doc["parameter_uses"]] == [1, 2, 2, 1]
@@ -292,12 +309,19 @@ GROUPED_FORMS = {
     "global": (
         "table result:\n    from orders\n    select:\n        n = count()\n"
         "        top = max(price)\n",
-        'SELECT count(*) AS "n", max("c4") AS "top" FROM temp.main."pietto_arrow_0"',
+        'SELECT count(*) AS "n", max("c4") + 0e0 AS "top"'
+        ' FROM temp.main."pietto_arrow_0"',
     ),
     "float_key": (
         "table result:\n    from orders\n    group by price\n    select:\n"
         "        price\n        n = count(note)\n",
-        'SELECT "c4" AS "price", count("c2") AS "n" FROM temp.main."pietto_arrow_0"'
+        'SELECT "c4" + 0e0 AS "price", count("c2") AS "n"'
+        ' FROM temp.main."pietto_arrow_0" GROUP BY "pietto_arrow_0"."c4"',
+    ),
+    "computed_from_a_float_key": (
+        "table result:\n    from orders\n    group by price\n    select:\n"
+        "        t = -price\n        n = count()\n",
+        'SELECT -("c4" + 0e0) AS "t", count(*) AS "n" FROM temp.main."pietto_arrow_0"'
         ' GROUP BY "pietto_arrow_0"."c4"',
     ),
     "where": (
@@ -340,7 +364,8 @@ GROUPED_FORMS = {
         _grouped(
             "low = min(price)", "    having low > p\n", "query result(p: Float):"
         ).replace("    group by", "    where price < p\n    group by"),
-        'SELECT "c2" AS "note", min("c4") AS "low" FROM temp.main."pietto_arrow_0"'
+        'SELECT "c2" AS "note", min("c4") + 0e0 AS "low"'
+        ' FROM temp.main."pietto_arrow_0"'
         ' WHERE "c4" < CAST($1 AS DOUBLE) GROUP BY "pietto_arrow_0"."c2"'
         ' HAVING min("pietto_arrow_0"."c4") > CAST($1 AS DOUBLE)',
     ),
@@ -362,7 +387,7 @@ def test_grouped_and_global_aggregates_read_qualified_names(
 ORDERED_FORMS = {
     "keys_and_limit": (
         PROJECTION + "    order by:\n        id desc\n        amount\n    limit 3\n",
-        PROJECTION_SQL + ' ORDER BY "pietto_arrow_0"."c0" DESC NULLS FIRST,'
+        PROJECTION_SQL + ' ORDER BY "pietto_arrow_0"."c0" DESC NULLS LAST,'
         ' "pietto_arrow_0"."c1" ASC NULLS LAST LIMIT 3',
     ),
     "limit_zero": (PROJECTION + "    limit 0\n", PROJECTION_SQL + " LIMIT 0"),
@@ -378,15 +403,16 @@ ORDERED_FORMS = {
         + ' ORDER BY "pietto_arrow_0"."c1" ASC NULLS LAST',
     ),
     "where": (
-        filtered(">=") + "    order by:\n        price desc\n    limit 5\n",
+        filtered(">=") + "    order by:\n        price desc\n        id\n    limit 5\n",
         'SELECT "c0" AS "id", "c4" AS "price" FROM temp.main."pietto_arrow_0"'
         ' WHERE "c1" >= CAST($1 AS BIGINT)'
-        ' ORDER BY "pietto_arrow_0"."c4" DESC NULLS FIRST LIMIT 5',
+        ' ORDER BY "pietto_arrow_0"."c4" DESC NULLS LAST,'
+        ' "pietto_arrow_0"."c0" ASC NULLS LAST LIMIT 5',
     ),
     "count_key": (
         _grouped("n = count()", "    order by:\n        n desc\n"),
         'SELECT "c2" AS "note", count(*) AS "n" FROM temp.main."pietto_arrow_0"'
-        ' GROUP BY "pietto_arrow_0"."c2" ORDER BY count(*) DESC NULLS FIRST',
+        ' GROUP BY "pietto_arrow_0"."c2" ORDER BY count(*) DESC NULLS LAST',
     ),
     "grouped": (ORDERED, ORDERED_SQL),
 }
@@ -409,6 +435,85 @@ def test_order_keys_restate_their_values_with_nulls_clauses(
     assert uses == ([b"$1"] if "$1" in sql else [])
 
 
+SET_OF_TWO = (
+    "table one:\n    from orders\n    select id, price\n\n"
+    "table result:\n    {} one, one\n"
+)
+PICKED = 'temp.main."pietto_arrow_0"'
+ONCE = f'WITH "p0" AS MATERIALIZED (SELECT "c0" AS "e0", "c4" AS "e1" FROM {PICKED} AS "r")'
+PICKED_FORMS = {
+    "distinct": (
+        "table result:\n    from orders\n    select distinct price, id\n"
+        "    order by price\n",
+        f'SELECT DISTINCT "c4" + 0e0 AS "price", "c0" AS "id" FROM {PICKED}'
+        ' ORDER BY "pietto_arrow_0"."c4" ASC NULLS LAST',
+    ),
+    "distinct_computed": (
+        "table result:\n    from orders\n    select distinct t = -price\n",
+        f'SELECT DISTINCT -"c4" + 0e0 AS "t" FROM {PICKED}',
+    ),
+    "staged_distinct": (
+        "table one:\n    from orders\n    select distinct price\n\n"
+        "table result:\n    from one\n    select price\n",
+        f'WITH "p0" AS (SELECT DISTINCT "c4" + 0e0 AS "e0" FROM {PICKED} AS "r")'
+        ' SELECT "e0" AS "price" FROM "p0" AS "r"',
+    ),
+    "staged_key_and_extreme": (
+        "table result:\n    from orders\n    let p = -price\n    group by p\n"
+        "    select p, low = min(price)\n",
+        f'WITH "p0" AS (SELECT "c4" AS "f9", -("c4") AS "f10" FROM {PICKED} AS "r"),'
+        ' "p1" AS (SELECT "f10" + 0e0 AS "f17", min("f9") + 0e0 AS "f18"'
+        ' FROM "p0" AS "r" GROUP BY "f10")'
+        ' SELECT "f17" AS "p", "f18" AS "low" FROM "p1" AS "r"',
+    ),
+    "window_extreme": (
+        "table result:\n    from orders\n    select:\n        id\n"
+        "        top = max(price) window(partition by note)\n"
+        "        near = lag(price) window(order by id)\n",
+        'WITH "p0" AS (SELECT "c0" AS "f5", max("c4") OVER (PARTITION BY "c2" RANGE'
+        ' BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) + 0e0 AS "f10",'
+        ' lag("c4") OVER (ORDER BY "c0" ASC NULLS LAST) AS "f11"'
+        f' FROM {PICKED} AS "r")'
+        ' SELECT "f5" AS "id", "f10" AS "top", "f11" AS "near" FROM "p0" AS "r"',
+    ),
+    "union_distinct": (
+        SET_OF_TWO.format("union distinct"),
+        f'{ONCE} SELECT "e0" AS "id", "e1" + 0e0 AS "price" FROM "p0"'
+        ' UNION DISTINCT SELECT "e0" AS "id", "e1" + 0e0 AS "price" FROM "p0"',
+    ),
+    "except_all": (
+        SET_OF_TWO.format("except all"),
+        f'{ONCE} SELECT "e0" AS "id", "e1" + 0e0 AS "price" FROM "p0"'
+        ' EXCEPT ALL SELECT "e0" AS "id", "e1" + 0e0 AS "price" FROM "p0"',
+    ),
+    # Each of these rows is one row of the inputs and keeps its bits.
+    "union_all": (
+        SET_OF_TWO.format("union all"),
+        f'{ONCE} SELECT "e0" AS "id", "e1" AS "price" FROM "p0"'
+        ' UNION ALL SELECT "e0" AS "id", "e1" AS "price" FROM "p0"',
+    ),
+    "plain": (
+        "table result:\n    from orders\n    select price\n",
+        f'SELECT "c4" AS "price" FROM {PICKED}',
+    ),
+}
+
+
+@pytest.mark.parametrize("case", PICKED_FORMS)
+def test_a_float_that_stands_for_equal_rows_is_written_with_one_zero(
+    tmp_path: Path, case: str
+) -> None:
+    body, sql = PICKED_FORMS[case]
+    status, document = emit(write(tmp_path / "p", body, contract()), body)
+    assert (status, document["sql"]) == ("VERIFIED", sql)
+    guards = [
+        sql.encode()[r["start"] : r["end"]]
+        for r in document["ranges"]
+        if r["role"] == "guard"
+    ]
+    assert guards == [b" + 0e0"] * sql.count("0e0")
+
+
 def test_order_keys_predicates_and_the_limit_count_toward_the_nodes(
     tmp_path: Path,
 ) -> None:
@@ -417,8 +522,8 @@ def test_order_keys_predicates_and_the_limit_count_toward_the_nodes(
     predicate, one per logical operator, comparison, null test, read,
     literal and placeholder."""
     for body, nodes, expected in (
-        (ORDERED, 32, "VERIFIED"),
-        (ORDERED, 31, "BLOCKED"),
+        (ORDERED, 34, "VERIFIED"),
+        (ORDERED, 33, "BLOCKED"),
         (PREDICATED, 33, "VERIFIED"),
         (PREDICATED, 32, "BLOCKED"),
     ):
@@ -586,11 +691,10 @@ def test_aggregate_guards_repeat_the_argument_origin(tmp_path: Path) -> None:
     for call in ('avg(CAST("c0" AS DOUBLE))', 'sum("c4")', 'stddev_samp("c4")'):
         assert doc["sql"].count(call) == 2
     assert all(
-        c["nullable"]
-        and c["representation"]["domain"]
-        == {"kind": "finite_float", "format": "binary64"}
+        c["representation"]["domain"] == {"kind": "finite_float", "format": "binary64"}
         for c in doc["columns"]
     )
+    assert [c["nullable"] for c in doc["columns"]] == [True, False, True]
     refs = [r["subject"] for r in doc["ranges"] if r["role"] == "column"]
     assert refs[::2] == refs[1::2] and len(refs) == 6
 
@@ -701,12 +805,8 @@ def test_scalar_projection_requires_direct_exact_inputs(tmp_path: Path) -> None:
 # Each refused value is on line 14, after `id`, but the aggregate's on 13. A
 # nested value is built in stages, which name the refused node itself.
 ARITHMETIC_REFUSALS = {
-    "mixed_types": _selected("t = amount + 1.5"),
-    "nested_mixed": _selected("t = amount + id + 1.5"),
-    "signed_literal": _selected("t = -1.5"),
-    "literals": _selected("t = 1 + 2"),
-    "nested_literals": _selected("t = 1 + 2 + 3"),
-    "aggregate_operand": "table result:\n    from orders\n    select:\n        t = count() + 1\n",
+    "remainder": _selected("t = price % 1.5"),
+    "nested_remainder": _selected("t = price + price % 1.5"),
 }
 
 
@@ -719,9 +819,8 @@ def test_unadmitted_arithmetic_is_blocked(tmp_path: Path, case: str) -> None:
     (blocker,) = document["blockers"]
     assert blocker["suggestion"] == B2_SUGGESTIONS[detail]
     location = blocker["location"]
-    line = 13 if case == "aggregate_operand" else 14
-    column = 13 if case == "nested_mixed" else 9
-    assert (location["line"], location["column"]) == (line, column)
+    column = 21 if case == "nested_remainder" else 9
+    assert (location["line"], location["column"]) == (14, column)
 
 
 def test_composed_integer_projection_keeps_every_intermediate_bound(
@@ -738,7 +837,7 @@ def test_composed_integer_projection_keeps_every_intermediate_bound(
     assert '(("c1" + "c0") + CAST(1 AS BIGINT))' in doc["sql"]
 
 
-def test_median_uses_integer_images_and_rejects_other_interpolation(
+def test_quantiles_interpolate_between_the_values_around_the_position(
     tmp_path: Path,
 ) -> None:
     body = """table result:
@@ -755,36 +854,199 @@ def test_median_uses_integer_images_and_rejects_other_interpolation(
     for column in doc["columns"]:
         assert column["nullable"] and column["logical_type"]["name"] == "Float"
         assert column["correspondence"]["field"] == 1
-    for i, expr in enumerate(("median(price)", "quantile(amount, 0.9)")):
+    for i, (expr, low) in enumerate(
+        (
+            ("median(price)", "quantile_disc("),
+            ("quantile(price, 0.9)", "list_filter(list("),
+            ("quantile(amount, 0.9)", "list_filter(list("),
+        )
+    ):
         body = f"table result:\n    from orders\n    select v = {expr}\n"
         status, doc = emit(write(tmp_path / f"q{i}", body, contract()), body)
-        assert status == "BLOCKED"
-        assert blockers(doc) == [("PIE-B1003", "aggregate_not_admitted")]
+        assert status == "VERIFIED", doc
+        assert low in doc["sql"] and "quantile_cont" not in doc["sql"]
+        # The difference of two Float values can be infinite: only an Int writes it.
+        assert ("greatest(" in doc["sql"]) is ("price" in expr)
+        [column] = doc["columns"]
+        assert column["nullable"] and column["logical_type"]["name"] == "Float"
+
+
+def test_the_quantiles_of_one_field_read_one_copy_of_its_values(tmp_path: Path) -> None:
+    body = """table result:
+    from orders
+    select:
+        a = median(cost)
+        b = quantile(cost, 0.9)
+        c = quantile(cost, 0.90)
+        d = median(Float(cost))
+"""
+    fields = contract(source_entry(fields=TYPED_FIELDS))
+    status, doc = emit(write(tmp_path / "p", body, fields, TYPED_HEADER), body)
+    assert status == "VERIFIED", doc
+    middle = "0.5, 0.5000000000000000001"
+    assert set(re.findall(r"quantile_disc\(.*?\]", doc["sql"])) == {
+        f'quantile_disc("c3", [{middle}, 0.9000000000000000001]',
+        f'quantile_disc(CAST("c3" AS DOUBLE), [{middle}]',
+    }
+
+
+def test_the_sql_of_many_quantiles_grows_with_their_number(tmp_path: Path) -> None:
+    """They take their values from one sorted list, whose text holds none of the fractions."""
+    sizes = []
+    for name, value in (("exact", "cost"), ("float", "Float(cost)")):
+        for count in (12, 48, 96):
+            items = "".join(
+                f"        q{i} = quantile({value}, 0.{i + 1:02d})\n"
+                for i in range(count)
+            )
+            body = f"table result:\n    from orders\n    select:\n{items}"
+            fields = contract(source_entry(fields=TYPED_FIELDS))
+            root = write(tmp_path / f"{name}{count}", body, fields, TYPED_HEADER)
+            status, doc = emit(root, body)
+            assert status == "VERIFIED", doc
+            assert "quantile_disc" not in doc["sql"]
+            sizes.append(len(doc["sql"]) / count)
+        assert max(sizes) < 1.5 * min(sizes), sizes
+        sizes.clear()
 
 
 @pytest.mark.parametrize(
-    ("expr", "parameters", "precision", "scale"),
+    ("call", "at", "limit", "ways"),
+    [
+        # No rounding leaves Decimal(38, 2) fewer than 37 digits.
+        ("median(z)", "median", "at most 37 digits", ["float", "narrow"]),
+        ("quantile(z, 0.9)", "0.9", "at most 37 digits", ["float", "narrow"]),
+        (
+            "quantile(long, 0.95)",
+            "0.95",
+            "at most 37 digits",
+            ["fewer", "float", "narrow", "round"],
+        ),
+        ("median(deep)", "median", "at most 37 digits", ["float", "round"]),
+        (
+            f"quantile(cost, 0.{'1' * 20})",
+            "0.1",
+            "a q of at most 19 decimal places",
+            ["fewer", "float"],
+        ),
+        (
+            f"quantile(z, 0.{'1' * 20})",
+            "0.1",
+            "a q of at most 19 decimal places",
+            ["float"],
+        ),
+    ],
+)
+def test_a_quantile_that_duckdb_does_not_compute_names_the_ways_that_help(
+    tmp_path: Path, call: str, at: str, limit: str, ways: list[str]
+) -> None:
+    columns = {
+        "z": "Decimal(38, 2)",
+        "cost": "Decimal(12, 2)",
+        "long": "Decimal(36, 4)",
+        "deep": "Decimal(37, 36)",
+    }
+    fields = contract(
+        source_entry(fields=tuple((name, kind, True) for name, kind in columns.items()))
+    )
+    header = "shape Order:\n"
+    header += "".join(f"    {name}: {kind} | None\n" for name, kind in columns.items())
+    header += 'source orders: Order = duckdb.arrow("orders")\n'
+
+    def result(name: str, call: str, before: str = "") -> tuple[str, dict, str]:
+        source = "earlier" if before else "orders"
+        line = f"    select x = {call}"
+        body = f"{before}table result:\n    from {source}\n{line}\n"
+        status, doc = emit(write(tmp_path / name, body, fields, header), body)
+        return status, doc, line
+
+    status, doc, line = result("refused", call)
+    assert (status, blockers(doc)) == (
+        "BLOCKED",
+        [("PIE-B1004", "decimal_digits_limit_exceeded")],
+    )
+    [blocker] = doc["blockers"]
+    assert blocker["location"]["column"] == line.index(at) + 1
+    texts = {
+        "fewer": "fewer digits in q",
+        "float": "onvert the argument with Float(...)",
+        "narrow": "select Decimal(x, p, s) with a smaller p in an earlier query",
+        "round": "select round(x, n) with fewer decimal places in an earlier query",
+    }
+    assert limit in blocker["suggestion"]
+    assert [way for way in texts if texts[way] in blocker["suggestion"]] == ways
+    column = call.partition("(")[2].partition(",")[0].rstrip(")")
+    scale = {"z": 2, "cost": 2, "long": 4, "deep": 36}[column]
+    for name, call, value in (
+        ("float", call.replace(column, f"Float({column})"), ""),
+        ("fewer", f"quantile({column}, 0.9)", ""),
+        (
+            "narrow",
+            call.replace(column, "v"),
+            f"Decimal({column}, {scale + 1}, {scale})",
+        ),
+        ("round", call.replace(column, "v"), f"round({column}, 0)"),
+        ("ends", f"quantile({column}, 1.0)", ""),
+    ):
+        if name == "fewer" and at == "median":
+            continue
+        before = f"table earlier:\n    from orders\n    select v = {value}\n"
+        status, doc, _ = result(name, call, before if value else "")
+        assert (status == "VERIFIED") is (name in (*ways, "ends")), (name, doc)
+
+
+@pytest.mark.parametrize(
+    ("expr", "parameters", "precision", "scale", "text"),
     (
-        ("cost + cost", "", 13, 2),
-        ("cost * cost", "", 24, 4),
+        ("cost + cost", "", 13, 2, '("c3" + "c3")'),
+        # DuckDB multiplies two values of at most 18 digits in 64 bits, unless
+        # one of them has a wider type.
+        (
+            "cost * cost",
+            "",
+            24,
+            4,
+            'CAST(CAST("c3" AS DECIMAL(19,2)) * "c3" AS DECIMAL(24,4))',
+        ),
         # An Int literal has its written digits and any other Int 19.
-        ("cost * 2", "", 13, 2),
-        ("cost + 1000", "", 13, 2),
-        ("+cost", "", 12, 2),
-        ("-cost", "", 12, 2),
-        ("id * cost", "", 31, 2),
-        ("cost - id", "", 22, 2),
+        (
+            "cost * 2",
+            "",
+            13,
+            2,
+            '("c3" * CAST(CAST(2 AS BIGINT) AS DECIMAL(1,0)))',
+        ),
+        (
+            "cost + 1000",
+            "",
+            13,
+            2,
+            '("c3" + CAST(CAST(1000 AS BIGINT) AS DECIMAL(4,0)))',
+        ),
+        ("cost * 1.5", "", 14, 3, """("c3" * CAST('1.5' AS DECIMAL(2,1)))"""),
+        ("+cost", "", 12, 2, '"c3"'),
+        ("-cost", "", 12, 2, '-"c3"'),
+        ("id * cost", "", 31, 2, '("c0" * "c3")'),
+        ("cost - id", "", 22, 2, '("c3" - "c0")'),
         # At most 38 digits: a longer value fails the statement.
-        ("big - big", "", 38, 10),
-        ("cost * big", "", 38, 12),
-        ("cost + p", "p: Decimal(12, 2)", 13, 2),
-        ("cost * p", "p: Decimal(18, 5)", 30, 7),
-        ("cost + p", "p: Decimal(8, 5)", 16, 5),
+        ("big - big", "", 38, 10, '("c4" - "c4")'),
+        ("cost * big", "", 38, 12, '("c3" * "c4")'),
+        ("cost + p", "p: Decimal(12, 2)", 13, 2, '("c3" + CAST($1 AS DECIMAL(12,2)))'),
+        (
+            "cost * p",
+            "p: Decimal(18, 5)",
+            30,
+            7,
+            'CAST(CAST("c3" AS DECIMAL(19,2)) * CAST($1 AS DECIMAL(18,5))'
+            " AS DECIMAL(30,7))",
+        ),
+        ("cost + p", "p: Decimal(8, 5)", 16, 5, '("c3" + CAST($1 AS DECIMAL(8,5)))'),
     ),
 )
 def test_decimal_arithmetic_proves_exact_arrow_shape(
-    tmp_path: Path, expr: str, parameters: str, precision: int, scale: int
+    tmp_path: Path, expr: str, parameters: str, precision: int, scale: int, text: str
 ) -> None:
+    """The operation has a cast only where DuckDB's own type of it is another."""
     body = _selected("t = " + expr, parameters)
     status, doc = emit(_typed(tmp_path / "p", body), body)
     assert status == "VERIFIED"
@@ -796,9 +1058,31 @@ def test_decimal_arithmetic_proves_exact_arrow_shape(
         domain=dict(kind="decimal", **shape),
         nullable="cost" in expr,
     )
-    if "*" in expr or " + " in expr or " - " in expr:
-        assert doc["sql"].count(" AS DECIMAL(38,") == 2 + (precision == 38)
-        assert f' AS DECIMAL({precision},{scale})) AS "t"' in doc["sql"]
+    assert doc["sql"].startswith(f'SELECT "c0" AS "id", {text} AS "t" FROM '), doc
+
+
+@pytest.mark.parametrize(
+    ("digits", "first"),
+    (
+        (5, "CAST('12345' AS DECIMAL(5,0))"),
+        (6, "CAST(CAST(12345 AS BIGINT) AS DECIMAL(6,0))"),
+    ),
+)
+def test_a_nullif_of_a_number_has_the_type_of_its_result(
+    tmp_path: Path, digits: int, first: str
+) -> None:
+    """DuckDB gives it the type of its first value, which one stage writes only in the literal's
+    own digits."""
+    own, scaled = "Decimal(12, 2)", f"Decimal({digits}, 0)"
+    fields = tuple(
+        (name, kind.replace(own, scaled), null) for name, kind, null in TYPED_FIELDS
+    )
+    document = contract(source_entry(fields=fields))
+    body = _selected("t = nullif(12345, cost)")
+    header = TYPED_HEADER.replace(own, scaled)
+    status, doc = emit(write(tmp_path / "p", body, document, header), body)
+    assert status == "VERIFIED"
+    assert f"nullif({first}, " in doc["sql"], doc["sql"]
 
 
 @pytest.mark.parametrize(
@@ -819,6 +1103,47 @@ def test_decimal_arithmetic_is_refused_at_the_result_field(
     assert "round" in document["blockers"][0]["suggestion"]
     location = document["blockers"][0]["location"]
     assert (location["line"], location["column"]) == (14, 13)
+
+
+@pytest.mark.parametrize("group", (False, True))
+@pytest.mark.parametrize(
+    ("value", "ways"),
+    (
+        (
+            "cost / (big * big)",
+            ("cost / round(big * big, 4)", "round(cost / (big * big), 6)"),
+        ),
+        ("cost / nullif(big * big, 0)", ("cost / round(nullif(big * big, 0), 4)",)),
+        ("1 + cost / (big * big)", ("round(1 + cost / (big * big), 6)",)),
+        ("round(cost / big, 30)", ("round(cost / big, 29)",)),
+        ('round(big, -29, "floor")', ('round(big, -28, "floor")',)),
+    ),
+)
+def test_a_power_of_ten_past_the_128_bits_of_duckdb_is_refused(
+    tmp_path: Path, value: str, ways: tuple[str, ...], group: bool
+) -> None:
+    """Every row but one of value 0 would fail: the power follows from the types alone. The
+    ways that the suggestion names are emitted."""
+
+    def body(value: str) -> str:
+        if not group:
+            return _selected("t = " + value)
+        value = value.replace("cost", "sum(cost)").replace(
+            "big * big", "sum(big * big)"
+        )
+        value = re.sub(r"\bbig\b(?! \*|\))", "max(big)", value)
+        return f"table result:\n    from orders\n    group by id\n    select id, t = {value}\n"
+
+    status, document = emit(_typed(tmp_path / "p", body(value)), body(value))
+    assert (status, blockers(document)) == (
+        "BLOCKED",
+        [("PIE-B1004", "decimal_digits_limit_exceeded")],
+    )
+    suggestion = document["blockers"][0]["suggestion"]
+    assert "a / round(b, 4)" in suggestion and "round(a / b, 6)" in suggestion
+    for number, way in enumerate(ways):
+        status, document = emit(_typed(tmp_path / str(number), body(way)), body(way))
+        assert status == "VERIFIED", (way, document["blockers"])
 
 
 @pytest.mark.parametrize("value", ("price / price", "2.0 / price"))
@@ -991,24 +1316,56 @@ SHAPE_REFUSED = ("PIE-B1003", "query_shape_not_admitted")
 
 
 @pytest.mark.parametrize(
-    "join",
+    ("test", "on"),
     (
-        "inner join customers on orders.amount < customers.id",
-        "inner join customers on orders.amount != customers.id",
-        "inner join customers on orders.amount == orders.id",
-        "inner join customers on orders.amount == customers.id or orders.id == 1",
-        "inner join customers on orders.amount == customers.id and orders.ok",
-        "left join customers on orders.amount == 1 and orders.id == customers.id",
-        "inner join customers on orders.amount == customers.rate",
+        ("orders.amount < customers.id", '("l"."c1" < "r"."c5")'),
+        ("orders.amount != customers.id", '("l"."c1" <> "r"."c5")'),
+        ("orders.amount == orders.id", '("l"."c1" = "l"."c0")'),
+        (
+            "orders.amount == customers.id or orders.id == 1",
+            '(("l"."c1" = "r"."c5") OR ("l"."c0" = CAST(1 AS BIGINT)))',
+        ),
+        (
+            "orders.amount == customers.id and orders.ok",
+            '(("l"."c1" = "r"."c5") AND "l"."c3")',
+        ),
+        (
+            'len(orders.note) == customers.id and lower(orders.note) == "x"',
+            """((length("l"."c2") = "r"."c5") AND (lower("l"."c2") = 'x'))""",
+        ),
+        (
+            "any(b.id == orders.id and b.id == customers.id for b in buyers)",
+            'EXISTS (SELECT 1 FROM temp.main."pietto_arrow_2" AS "u0" WHERE'
+            ' (("u0"."c8" = "l"."c0") AND ("u0"."c8" = "r"."c5")))',
+        ),
     ),
 )
-def test_other_joins_are_rule_5_at_the_join(tmp_path: Path, join: str) -> None:
-    """A JOIN of another kind, or an `on` that is not an `and` of `==` between
-    one field of each side, is refused by rule 5 alone, at its clause; the
-    rest of the statement is admitted."""
+@pytest.mark.parametrize("kind", ("inner", "left", "right", "full"))
+def test_a_join_takes_any_test_of_its_two_inputs(
+    tmp_path: Path, kind: str, test: str, on: str
+) -> None:
     body = (
         "table result:\n    from orders\n"
-        f"    {join}\n"
+        f"    {kind} join customers on {test}\n"
+        "    left join buyers on buyers.id == orders.id\n"
+        "    select:\n        id = orders.id\n"
+    )
+    status, emitted = _joined(tmp_path, body)
+    assert status == "VERIFIED", emitted
+    assert (
+        f'{kind.upper()} JOIN temp.main."pietto_arrow_1" AS "r" ON {on})'
+        in emitted["sql"]
+    )
+
+
+@pytest.mark.parametrize("kind", ("inner", "full"))
+@pytest.mark.parametrize("more", ("", " or orders.ok"))
+def test_a_join_on_a_float_remainder_is_rule_5_at_the_join(
+    tmp_path: Path, kind: str, more: str
+) -> None:
+    body = (
+        "table result:\n    from orders\n"
+        f"    {kind} join customers on orders.price % 2.0 == customers.rate{more}\n"
         "    left join buyers on buyers.id == orders.id\n"
         "    select:\n        id = orders.id\n"
     )
@@ -1019,63 +1376,52 @@ def test_other_joins_are_rule_5_at_the_join(tmp_path: Path, join: str) -> None:
 
 
 @pytest.mark.parametrize("kind", ("inner", "left"))
-def test_a_let_read_inside_an_aggregate_argument_over_join_rows_is_rule_5(
+def test_a_let_read_inside_an_aggregate_argument_over_join_rows_has_its_stage(
     tmp_path: Path, kind: str
 ) -> None:
-    """PL.48 (1): over JOIN rows a `let` read inside an aggregate's argument
-    passes `check --project`, where it was PIE-S2315, and DuckDB emission
-    admits no `let` stage: rule 5 at the `let`, beside the argument's own
-    refusal."""
     body = (
         "query result:\n    from orders\n"
         f"    {kind} join customers on customers.id == orders.amount\n"
         "    let d = orders.amount\n    select:\n        n = count(d + 1)\n"
     )
     status, emitted = _joined(tmp_path, body)
-    assert not emitted["diagnostics"]
-    assert (status, blockers(emitted)) == (
-        "BLOCKED",
-        [SHAPE_REFUSED, ("PIE-B1003", "aggregate_not_admitted")],
-    )
-    assert [b["location"]["line"] for b in emitted["blockers"]] == [22, 24]
+    assert status == "VERIFIED", emitted
+    argument = 'CAST(CAST("f16" AS HUGEINT) + CAST(1 AS BIGINT) AS BIGINT)'
+    assert f'SELECT count({argument}) AS "f26" FROM "p0"' in emitted["sql"]
 
 
 @pytest.mark.parametrize("kind", ("right", "inner"))
-def test_a_refused_join_is_rule_5_beside_rules_9_and_8b(
+def test_a_join_test_takes_a_parameter_and_no_nul_text(
     tmp_path: Path, kind: str
 ) -> None:
-    """D79.28 and D79.29: a refused JOIN is rule 5's alone at its clause,
-    beside rule 9 for a parameter that only its `on` reads, at the
-    statement, and rule 8b for a NUL `Text` literal there, at the literal;
-    a `right join` or an `inner join` whose `on` reads either."""
+    """A NUL `Text` literal in `on` is rule 8b at the literal alone: a stage writes the JOIN."""
     join = f"{kind} join customers on orders.amount == customers.id and"
-    for head, test, also, site in (
-        (
-            "query result(least: Int):",
-            "customers.id == least",
-            "parameter_not_admitted",
-            (19, 1),
-        ),
-        (
-            "table result:",
-            'customers.name == "a\x00b"',
-            "text_literal_nul_not_admitted",
-            (21, 81),
-        ),
-    ):
-        body = (
-            f"{head}\n    from orders\n    {join} {test}\n"
-            "    select:\n        id = orders.id\n"
-        )
-        status, emitted = _joined(tmp_path / also, body)
-        found = [
-            (*blocker, (b["location"]["line"], b["location"]["column"]))
-            for blocker, b in zip(blockers(emitted), emitted["blockers"])
-        ]
-        assert (status, found) == (
-            "BLOCKED",
-            [(*SHAPE_REFUSED, (21, 5)), ("PIE-B1003", also, site)],
-        )
+    tail = "    select:\n        id = orders.id\n"
+    body = (
+        f"query result(least: Int):\n    from orders\n    {join} customers.id == least\n"
+        + tail
+    )
+    status, emitted = _joined(tmp_path / "parameter", body)
+    assert status == "VERIFIED", emitted
+    on = '(("l"."c1" = "r"."c5") AND ("r"."c5" = CAST($1 AS BIGINT)))'
+    assert (
+        f' {kind.upper()} JOIN temp.main."pietto_arrow_1" AS "r" ON {on}'
+        in (emitted["sql"])
+    )
+    assert len(emitted["parameter_uses"]) == 1
+    body = (
+        f'table result:\n    from orders\n    {join} customers.name == "a\x00b"\n'
+        + tail
+    )
+    status, emitted = _joined(tmp_path / "nul", body)
+    found = [
+        (*blocker, (b["location"]["line"], b["location"]["column"]))
+        for blocker, b in zip(blockers(emitted), emitted["blockers"])
+    ]
+    assert (status, found) == (
+        "BLOCKED",
+        [("PIE-B1003", "text_literal_nul_not_admitted", (21, 81))],
+    )
 
 
 _ANY = "any(c.id == orders.amount for c in customers)"
@@ -1083,67 +1429,62 @@ _INNER = "inner join buyers on buyers.id == orders.id"
 _LEFT = "left join buyers on buyers.id == orders.id"
 
 
+_CUSTOMER = 'temp.main."pietto_arrow_1"'
+_EQUI = "inner join customers on customers.id == orders.amount"
+_AFTER = f'EXISTS (SELECT 1 FROM {_CUSTOMER} AS "u0" WHERE ("u0"."c5" = "r"."j9"))'
+
+
 @pytest.mark.parametrize(
-    ("stages", "site", "where"),
+    ("stages", "filters"),
     (
-        # A `where` of any(...) before a JOIN or between JOINs filters them.
-        ((f"where {_ANY}", _INNER), (21, 11), None),
+        # A `where` of any(...) before a JOIN or between JOINs filters the rows so far.
         (
-            (
-                "inner join customers on customers.id == orders.amount",
-                "where any(b.id == orders.amount for b in buyers)",
-                _LEFT,
-            ),
-            (22, 11),
-            None,
-        ),
-        # After the JOINs it is the `where`, which rule 8 refuses too.
-        ((_INNER, f"where {_ANY}"), (22, 11), 22),
-        ((_INNER, f"where not {_ANY}"), (22, 15), 22),
-        ((_LEFT, f"where {_ANY}"), (22, 11), 22),
-        (
-            (
-                "inner join customers on customers.id == orders.amount",
-                _LEFT,
-                f"where {_ANY}",
-            ),
-            (23, 11),
-            23,
+            (f"where {_ANY}", _INNER),
+            f'AS "l" WHERE EXISTS (SELECT 1 FROM {_CUSTOMER} AS "r" WHERE ("r"."c5" = "l"."c1")))',
         ),
         (
-            ("right join buyers on buyers.id == orders.id", f"where {_ANY}"),
-            (22, 11),
-            22,
+            (f"where not {_ANY}", "full join buyers on buyers.id == orders.id"),
+            f'AS "l" WHERE NOT EXISTS (SELECT 1 FROM {_CUSTOMER} AS "r"'
+            ' WHERE ("r"."c5" = "l"."c1")))',
         ),
-        # A refused JOIN before it is the first refused stage.
-        (("right join buyers on buyers.id < orders.id", f"where {_ANY}"), (21, 5), 22),
+        (
+            (_EQUI, "where any(b.id == orders.amount for b in buyers)", _LEFT),
+            'FROM "j0" AS "l" WHERE EXISTS (SELECT 1 FROM temp.main."pietto_arrow_2" AS "r"'
+            ' WHERE ("r"."c8" = "l"."j9")))',
+        ),
+        # After the JOINs it is the `where`.
+        ((_INNER, f"where {_ANY}"), _AFTER),
+        ((_LEFT, f"where {_ANY}"), _AFTER),
+        ((_INNER, f"where not {_ANY}"), f"(NOT {_AFTER})"),
+        (("right join buyers on buyers.id < orders.id", f"where {_ANY}"), _AFTER),
+        ((_EQUI, _LEFT, f"where {_ANY}"), _AFTER.replace('"j9"', '"j28"')),
     ),
 )
-def test_an_any_filter_is_rule_5_at_the_any(
-    tmp_path: Path,
-    stages: tuple[str, ...],
-    site: tuple[int, int],
-    where: int | None,
+def test_an_any_filter_stands_before_between_and_after_joins(
+    tmp_path: Path, stages: tuple[str, ...], filters: str
 ) -> None:
-    """An `any(...)` filter before, between or after admitted JOINs
-    is refused by rule 5 at the `any(...)`, never at an admitted JOIN
-    or at the statement, whatever source it reads; rule 8 also refuses it in
-    the `where` after the JOINs."""
     body = (
         "table result:\n    from orders\n"
         + "".join(f"    {stage}\n" for stage in stages)
         + "    select:\n        id = orders.id\n"
     )
     status, emitted = _joined(tmp_path, body)
-    found = [
-        (code, detail, (b["location"]["line"], b["location"]["column"]))
-        for (code, detail), b in zip(blockers(emitted), emitted["blockers"])
-    ]
-    filtered = [("PIE-B1003", "filter_predicate_not_admitted", (where, 5))]
-    assert (status, found) == (
-        "BLOCKED",
-        [(*SHAPE_REFUSED, site), *(filtered if where else [])],
+    assert status == "VERIFIED", emitted
+    assert filters in emitted["sql"]
+
+
+def test_an_any_filter_on_a_float_remainder_is_rule_5_at_the_any(
+    tmp_path: Path,
+) -> None:
+    body = (
+        "table result:\n    from orders\n"
+        "    where any(c.rate % 2.0 == orders.price for c in customers)\n"
+        f"    {_LEFT}\n    select:\n        id = orders.id\n"
     )
+    status, emitted = _joined(tmp_path, body)
+    assert (status, blockers(emitted)) == ("BLOCKED", [SHAPE_REFUSED])
+    location = emitted["blockers"][0]["location"]
+    assert (location["line"], location["column"]) == (21, 11)
 
 
 def test_arithmetic_over_left_join_rows_is_null_on_the_joined_side(
@@ -1366,6 +1707,377 @@ def test_an_asof_join_after_a_join_bounds_its_rows_by_that_join_again(
     )
 
 
+@pytest.mark.parametrize(
+    ("where", "moved"),
+    [
+        ("orders.id > 3", True),
+        ("orders.big in (1, 2) or orders.id == 4", True),
+        ("later.big > 3", False),
+        ("orders.id + 1 > 3", False),
+    ],
+)
+def test_the_bound_of_an_asof_join_reads_only_the_rows_that_a_test_keeps(
+    tmp_path: Path, where: str, moved: bool
+) -> None:
+    """DuckDB takes such a test to the earlier rows of the ASOF by itself, but not to "lb"."""
+    body = f"""table result:
+    from orders
+    asof left join later on later.id == orders.id and later.at <= orders.at
+    where {where}
+    select id = orders.id, matched = later.big
+"""
+    status, emitted = _asof(tmp_path, body)
+    assert status == "VERIFIED", emitted
+    bound = emitted["sql"].partition('max("')[2].partition(' AS "lb"')[0]
+    assert (" IS NOT NULL AND (" in bound) == moved
+    assert " WHERE " in emitted["sql"].rpartition(" ON ")[2]
+
+
+# An asof JOIN over a query: over a source no test of its rows is a stage.
+_CHOSEN = """table chosen:
+    from orders
+    select id, at, big
+
+table first:
+    from chosen
+    asof left join later on later.id == chosen.id and later.at <= chosen.at
+"""
+
+
+@pytest.mark.parametrize(
+    ("between", "where", "moved"),
+    [
+        ("", "id == 3", True),
+        # DuckDB would look for the rows of an `any` again after the JOIN.
+        ("", "any(o.id == second.id for o in other)", False),
+        ("", "id == 3 or any(o.id == second.id for o in other)", False),
+        ("", "id == 3 and any(o.id == second.id for o in other)", True),
+        ("", "matched == 3", False),
+        ("", "10 / id == 3", False),
+        ("    order by chosen.id\n    limit 9\n", "id == 3", False),
+        # Most rows can pass these: a copy of them costs more than the JOIN over all.
+        ("", "id > 3 and id != 7", False),
+        ("", "id > 3 and id in (7, 9)", True),
+        # DuckDB could run the quotient for a price that the test leaves out.
+        ("", "id == 3 and 10 / matched > 3", False),
+    ],
+    ids=[
+        "one",
+        "any",
+        "one or any",
+        "one and any",
+        "joined",
+        "quotient",
+        "limit",
+        "most rows",
+        "a range beside values",
+        "beside a quotient",
+    ],
+)
+def test_the_tests_of_a_later_query_are_a_stage_before_an_asof_join(
+    tmp_path: Path, between: str, where: str, moved: bool
+) -> None:
+    """ "b<n>" holds the earlier rows that pass them, and both reads of the earlier rows take it."""
+    body = f"""{_CHOSEN}    select id = chosen.id, matched = later.big
+{between}
+table second:
+    from first
+    select id, matched
+
+table result:
+    from second
+    where {where}
+    select id, matched
+"""
+    status, emitted = _asof(tmp_path, body)
+    assert status == "VERIFIED", emitted
+    assert ('"b0" AS MATERIALIZED (SELECT ' in emitted["sql"]) == moved
+    assert emitted["sql"].count('FROM "b0" AS ') == 2 * moved
+    assert emitted["sql"].count("EXISTS") == ("any" in where)
+
+
+@pytest.mark.parametrize("chain", [False, True], ids=["one", "chain"])
+def test_the_rows_of_a_source_before_an_asof_join_are_no_stage(
+    tmp_path: Path, chain: bool
+) -> None:
+    """DuckDB reads them faster than a copy of them. The rows of an asof JOIN before another one are
+    a stage with the test."""
+    body = """table first:
+    from orders
+    asof left join later on later.id == orders.id and later.at <= orders.at
+    select id = orders.id, at = orders.at, matched = later.big
+"""
+    if chain:
+        body += """
+table second:
+    from first
+    asof left join other on other.id == first.id and other.at <= first.at
+    select id = first.id, matched = other.big
+"""
+    body += f"""
+table result:
+    from {"second" if chain else "first"}
+    where id == 3
+    select id, matched
+"""
+    status, emitted = _asof(tmp_path, body)
+    assert status == "VERIFIED", emitted
+    stages = re.findall(r'"b\d+" AS MATERIALIZED \(.*? WHERE ', emitted["sql"])
+    assert len(stages) == chain, emitted["sql"]
+    assert '"b0"' not in emitted["sql"]
+
+
+@pytest.mark.parametrize(
+    ("share", "moved"),
+    [("id", True), ("id is not None", True), ("10 / id", False)],
+)
+def test_a_test_of_a_value_that_can_fail_is_no_stage_before_an_asof_join(
+    tmp_path: Path, share: str, moved: bool
+) -> None:
+    value = "True" if "None" in share else "3"
+    body = f"""table shares:
+    from orders
+    where any(o.id == orders.id for o in other)
+    select id, at, share = {share}
+
+table first:
+    from shares
+    asof left join later on later.id == shares.id and later.at <= shares.at
+    select id = shares.id, share, matched = later.big
+
+table result:
+    from first
+    where share == {value}
+    select id, matched
+"""
+    status, emitted = _asof(tmp_path, body)
+    assert status == "VERIFIED", emitted
+    assert ('"b0" AS MATERIALIZED (' in emitted["sql"]) == moved
+
+
+# The body of a query `parts` that the last one joins, what the query with the asof JOIN does and
+# selects beside it, and whether the test `id == 3` of the last one is a stage before that JOIN.
+_PARTS = "    from other\n    select id, part = id\n"
+_STATEMENTS = {
+    "nothing": (_PARTS, "", "chosen.big", True),
+    "a let": (
+        _PARTS,
+        "    let share = 10 / chosen.id\n    where share > 2\n",
+        "chosen.big",
+        False,
+    ),
+    "a let of a let": (
+        _PARTS,
+        "    let share = 10 / chosen.id\n    let half = share\n    where half > 2\n",
+        "chosen.big",
+        False,
+    ),
+    "a let that no test reads": (
+        _PARTS,
+        "    let share = 10 / chosen.id\n",
+        "share",
+        True,
+    ),
+    "an any of a value": (
+        _PARTS,
+        "",
+        "any(o.id == chosen.id and 10 / o.id > 2 for o in other)",
+        False,
+    ),
+    "a value beside": (
+        "    from other\n    select id, part = 10 / id\n",
+        "",
+        "chosen.big",
+        False,
+    ),
+    "a let beside": (
+        "    from other\n    let share = 10 / id\n    select id, part = share\n",
+        "",
+        "chosen.big",
+        False,
+    ),
+    "a call beside": (
+        "    from other\n    select id, part = coalesce(day, day)\n",
+        "",
+        "chosen.big",
+        True,
+    ),
+    "a total beside": (
+        "    from other\n    group by id\n    select id, part = sum(id)\n",
+        "",
+        "chosen.big",
+        False,
+    ),
+    "a greatest value beside": (
+        "    from other\n    group by id\n    select id, part = max(day)\n",
+        "",
+        "chosen.big",
+        True,
+    ),
+    "a window beside": (
+        "    from other\n    select id, part = sum(id) window(partition by day)\n",
+        "",
+        "chosen.big",
+        False,
+    ),
+}
+
+
+@pytest.mark.parametrize("case", _STATEMENTS)
+def test_no_test_is_a_stage_where_the_statement_could_then_fail(
+    tmp_path: Path, case: str
+) -> None:
+    """DuckDB no longer sees by `id == 3` which rows of `parts` the JOIN needs, and it runs the tests
+    of a statement in an order of its own. The other targets have the same rule."""
+    parts, own, value, moved = _STATEMENTS[case]
+    body = f"""table parts:
+{parts}
+{_CHOSEN}{own}    select id = chosen.id, value = {value}, matched = later.big
+
+table result:
+    from first
+    left join parts on parts.id == first.id
+    where first.id == 3
+    select id = first.id, first.value, parts.part
+"""
+    status, emitted = _asof(tmp_path, body)
+    assert status == "VERIFIED", emitted
+    assert (
+        re.search(r'"b\d+" AS MATERIALIZED \(', emitted["sql"]) is not None
+    ) == moved, emitted["sql"]
+
+
+def test_a_test_of_a_key_that_can_fail_is_no_stage_before_an_asof_join(
+    tmp_path: Path,
+) -> None:
+    """DuckDB takes a test of a group's key to the rows of the group, before the one of their id."""
+    body = """table shares:
+    from orders
+    let share = 10 / id
+    where id != 0
+    group by id, at, share
+    select id, at, share, n = count()
+
+table first:
+    from shares
+    asof left join later on later.id == shares.id and later.at <= shares.at
+    select id = shares.id, share, matched = later.big
+
+table result:
+    from first
+    where id == 3 and share == 3
+    select id, matched
+"""
+    status, emitted = _asof(tmp_path, body)
+    assert status == "VERIFIED", emitted
+    assert "AS MATERIALIZED (SELECT" in emitted["sql"]
+    assert '"b0"' not in emitted["sql"]
+
+
+def test_a_long_chain_of_joins_asks_once_what_can_fail(tmp_path: Path) -> None:
+    """A test that can fail in the first query ends that question at once, so both take the time that
+    the rest of the emission does. It was asked for each JOIN, over all queries below."""
+
+    def seconds(first: str) -> float:
+        body, below = "", "orders"
+        for n in range(80):
+            test = first if n == 0 else f"{below}.id != {n}"
+            body += (
+                f"table q{n}:\n    from {below}\n    left join other on other.id == {below}.id\n"
+                f"    where {test} and {below}.id > 1 and {below}.id in (2, 3)\n"
+                f"    select id = {below}.id, at = {below}.at\n\n"
+            )
+            below = f"q{n}"
+        body += f"table result:\n    from {below}\n    select id, at\n"
+        start = time.process_time()
+        status, emitted = _asof(tmp_path / first[0], body)
+        assert status == "VERIFIED", emitted
+        return time.process_time() - start
+
+    can_fail = seconds("10 / orders.id > 1")
+    assert seconds("orders.id != 4") < 3 * can_fail
+
+
+@pytest.mark.parametrize("later", [False, True], ids=["one stage", "stages"])
+def test_a_statement_past_a_limit_has_each_test_once(
+    tmp_path: Path, later: bool
+) -> None:
+    """The tests that stand there again take the document past its limit, and those of the query do
+    not."""
+    ids = ", ".join(str(10_000_000 + n) for n in range(12_000 if later else 8_000))
+    if later:
+        body = f"{_CHOSEN}    select id = chosen.id, matched = later.big\n\ntable result:\n    from first\n"
+        body += f"    where id in ({ids})\n    select id, matched\n"
+    else:
+        body = f"""table result:
+    from orders
+    asof left join later on later.id == orders.id and later.at <= orders.at
+    where orders.id in ({ids})
+    select id = orders.id, matched = later.big
+"""
+    status, emitted = _asof(tmp_path, body)
+    assert status == "VERIFIED", emitted
+    assert emitted["sql"].count("10000007") == 1
+
+
+@pytest.mark.parametrize("earlier", [True, False])
+def test_a_test_before_an_asof_join_stays_above_the_number_of_a_row(
+    tmp_path: Path, earlier: bool
+) -> None:
+    """DuckDB keeps the first row of each key with an aggregate, but computes the whole window
+    where it takes another test down beside the one of the number."""
+    rows, join = (
+        ("one", "")
+        if earlier
+        else ("every", "    inner join one on one.id == every.id\n")
+    )
+    body = f"""table one:
+    from orders
+    select id, at, big
+    qualify row_number() window(partition by id order by at, big) == 1
+
+table every:
+    from orders
+    select id, at, big
+
+table result:
+    from {rows}
+{join}    asof left join later on later.id == {rows}.id and later.at <= {rows}.at
+    where {rows}.id == 3
+    select id = {rows}.id, matched = later.big
+"""
+    status, emitted = _asof(tmp_path, body)
+    assert status == "VERIFIED", emitted
+    stage = re.search(r'"b\d+" AS MATERIALIZED \(.*?\)\), ', emitted["sql"])
+    assert stage, emitted["sql"]
+    fenced = re.search(
+        r' FROM \(SELECT \* FROM "\w+" OFFSET 0\) AS "r" WHERE \(', stage[0]
+    )
+    assert bool(fenced) == earlier, emitted["sql"]
+
+
+def test_an_on_has_the_tests_that_each_branch_of_its_or_holds(tmp_path: Path) -> None:
+    """DuckDB finds rows by a test inside an `or` in a WHERE, but not in an ON."""
+    shared = "customers.id == orders.id and orders.amount == 2"
+    body = """table result:
+    from orders
+    {join} join customers on {on}
+    select id = orders.id, other = customers.id
+"""
+    # The last one is beside a test that can fail, which DuckDB could then run for other rows.
+    ends = {"inner": "", "left": "", "right": " and orders.id + 1 > 2"}
+    for join, end in ends.items():
+        on = f"(({shared} and customers.id > 1) or (orders.ok and {shared})){end}"
+        status, emitted = _joined(tmp_path / join, body.format(join=join, on=on))
+        assert status == "VERIFIED", emitted
+        on = emitted["sql"].partition(" ON ")[2]
+        first = re.match(
+            r'\("r"\."c\d+" = "l"\."c0"\) AND \("l"\."c\d+" = CAST\(2 AS BIGINT\)\) AND \(\(',
+            on,
+        )
+        assert bool(first) == (not end), on
+
+
 def test_a_staged_asof_join_reads_its_earlier_stage_twice(tmp_path: Path) -> None:
     """In stages the asof JOIN writes the same form over "l" and "r", reading
     them again as "e" and "x": its earlier stage is read twice, so it and the
@@ -1401,6 +2113,21 @@ table result:
     )
     assert fenced_ctes(emitted) == {'"p0"': False, '"p1"': True, '"j0"': True}
     assert [c["nullable"] for c in emitted["columns"]] == [False, True]
+
+
+def test_a_deep_total_above_an_asof_join_reads_a_stored_stage(tmp_path: Path) -> None:
+    """The GROUP BY of the asof JOIN is no aggregate of the statement."""
+    later = (
+        "    asof left join later on later.id == orders.id and later.at <= orders.at\n"
+    )
+    body = _clamped(5, "", _TOTAL).replace(
+        "    select id, amount\n",
+        f"{later}    select id = orders.id, amount = later.id\n",
+        1,
+    )
+    status, emitted = _asof(tmp_path, body)
+    assert status == "VERIFIED", emitted
+    assert sum(fenced_ctes(emitted).values()) == 1, emitted["sql"]
 
 
 def test_each_asof_key_has_its_own_column_in_one_stage_and_in_stages(
@@ -1525,9 +2252,7 @@ TYPED_KEYS = {name: k for k, (name, _kind, _nullable) in enumerate(TYPED_FIELDS)
         "Float",
     ),
 )
-def test_decimal_join_keys_compare_exactly_within_38_digits(
-    tmp_path: Path, kind: str
-) -> None:
+def test_decimal_join_keys_compare_exactly(tmp_path: Path, kind: str) -> None:
     header = (
         TYPED_HEADER + f"type Cost = {kind}\nshape Other:\n    value: Cost\n"
         'source later: Other = duckdb.arrow("later")\n'
@@ -1542,13 +2267,19 @@ def test_decimal_join_keys_compare_exactly_within_38_digits(
         "    select:\n        id = orders.id\n"
     )
     status, emitted = emit(write(tmp_path / "p", body, document, header), body)
-    if kind not in ("Decimal(38, 38)", "Float"):
+    if kind == "Float":
+        assert status == "VERIFIED"
+        assert ' ON (CAST("l"."c3" AS DOUBLE) = "r"."c5")' in emitted["sql"]
+        return
+    if kind != "Decimal(38, 38)":
         # DuckDB compares both keys in one type that holds each value; a type
         # alias and different nullability leave the equality intact.
         assert status == "VERIFIED" and emitted["sql"].endswith(' ON "c3" = "c5"')
         return
-    assert (status, blockers(emitted)) == ("BLOCKED", [SHAPE_REFUSED])
-    assert emitted["blockers"][0]["location"]["line"] == 16
+    # No type holds 10 digits before the point and 38 after it: a pair for each value.
+    assert status == "VERIFIED", emitted["blockers"]
+    on = emitted["sql"].partition(" ON ")[2]
+    assert on.count(" THEN row(CAST(trunc(") == 2
 
 
 @pytest.mark.parametrize("logical", ("UUID", "Decimal", "Decimal(39, 2)"))
@@ -1607,12 +2338,13 @@ def test_field_rules_report_their_first_field_in_rule_order(
 B2_SUGGESTIONS = {
     "query_shape_not_admitted": (
         "DuckDB emission admits duckdb.arrow source reads joined by cross joins or"
-        " by inner, left, right or full joins on equalities of fields of one type, such as inner join"
+        " by inner, left, right or full joins with any where test in on, such as inner join"
         " customers on orders.customer_id == customers.id, then where, group"
         " by, having, select, order by and limit;"
         " asof joins take a backward time test and optional equality keys,"
         " of matching Decimal precision and scale."
-        " Try simple projections in each block of a window, set operation or derived relation"
+        " Write a read of a relation let that takes fields of the outer row as any(...),"
+        " and try simple projections in each block of a window, set operation or derived relation"
     ),
     "source_count_not_admitted": (
         "read one or more duckdb.arrow sources; the DuckDB route runs one query"
@@ -1625,31 +2357,33 @@ B2_SUGGESTIONS = {
     "select_expression_not_admitted": (
         "select source fields directly, or group by keys and aggregates of"
         " fields, such as select: customer, total = sum(amount), or add,"
-        " subtract or multiply two Int or two Float values, one at least a"
+        " subtract or multiply Int and Float values, one at least a"
         " field or key, such as net = price - discount; for a scalar projection use a"
-        " supported call such as year(day) or len(note)"
+        " supported call such as year(day) or len(note); write a value that is no column, literal"
+        " or arithmetic between an exact number and a Float as two comparisons, such as"
+        " low <= abs(n) and abs(n) <= rate"
     ),
     "aggregate_not_admitted": (
-        "use count(), count(field), count_distinct of fields, sum or avg of an Int or Float field, Float variance, pvariance, stddev or pstdev, or min or max of an Int,"
-        " Float, Decimal, Date or Timestamp field. With one source read and no"
-        " joins, sum also accepts a Decimal field."
+        "use count(), count(field), count_distinct of fields, sum or avg of an Int, Float,"
+        " Decimal or Duration field, Float variance, pvariance, stddev or pstdev, or min or max"
+        " of an Int, Float, Decimal, Date, Timestamp, Instant or Duration field."
         " For conditional totals use sum(o.amount for o in group if o.paid)."
         " For ordered values use first, last or string_agg with order by"
     ),
     "group_key_not_admitted": (
         "group by source fields, such as group by customer; to group by a computed"
         " value, name it with let or select it in an earlier query and group by that"
-        " name; a query with a JOIN groups by fields only, so select its rows in one"
-        " query and group them in the next"
+        " name; DuckDB project SQL groups by no Bytes or Json value"
     ),
     "filter_predicate_not_admitted": (
         "compare fields or selected outputs with literals or query parameters of"
-        " the same type, and join the tests with and, or and not, such as where"
-        " amount >= min_amount and note is not None"
+        " the same type, or numbers of any two types, and join the tests with and, or"
+        " and not, such as where amount >= min_amount and note is not None; write an Int"
+        " between an Int and a Float as two comparisons"
     ),
     "order_key_not_admitted": (
-        "order by a source field or selected output. For a simple Int key,"
-        " select amount and use order by -amount"
+        "order by a source field, a SELECT output or an expression that select admits;"
+        " DuckDB project SQL orders by no Bytes or Json value"
     ),
     "text_literal_nul_not_admitted": (
         "remove NUL from the Text literal; DuckDB emission writes no NUL into SQL text"
@@ -1660,7 +2394,7 @@ B2_SUGGESTIONS = {
         " literal of its type"
     ),
     "field_type_not_admitted": (
-        "DuckDB emission reads Int, Text, Bool, Float, Date, Timestamp, UUID, Bytes and Json fields"
+        "DuckDB emission reads Int, Text, Bool, Float, Date, Timestamp, Instant, UUID, Bytes and Json fields"
         " and Decimal(p, s) fields with p at most 38"
     ),
 }
@@ -1712,14 +2446,23 @@ def test_bind_safe_and_other_families_are_blocked(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "path,value,error",
     (
-        ("target/family", "postgres", "Invalid emission contract structure."),
+        (
+            "target/family",
+            "postgres",
+            "Emission contract contract.json is for postgres, not for duckdb: `pietto"
+            " emit-sql --dialect postgres` takes it. For duckdb, `pietto contract draft"
+            " --project ROOT --dialect duckdb --from catalog.json --emission-contract"
+            " FILE --write` writes one from catalog.json, the result of the query that"
+            " `pietto contract snapshot-query --dialect duckdb` prints.",
+        ),
         ("sources/0/scan", "relation_rows", "Invalid emission contract structure."),
         (
             FIELD0 + "/storage",
             {"kind": "pg_int8"},
             "Storage kind must be one of: arrow_int64, arrow_bool, arrow_string,"
             " arrow_float64, arrow_date32, arrow_timestamp_us, arrow_decimal128,"
-            " arrow_binary, arrow_json_utf8, arrow_uuid_fixed_size_binary_16.",
+            " arrow_binary, arrow_json_utf8, arrow_uuid_fixed_size_binary_16,"
+            " arrow_timestamp_us_utc.",
         ),
     ),
 )
@@ -1789,7 +2532,7 @@ def test_compile_query_reads_only_the_contract_sources_the_query_reads(
 
 
 def test_compile_query_raises_the_blocked_document(tmp_path: Path) -> None:
-    body = PROJECTION.replace("        note\n", "        more = amount + 1.5\n")
+    body = PROJECTION.replace("        note\n", "        more = price % 1.5\n")
     root = write(tmp_path / "p", body, contract())
     with pytest.raises(execution.CompileRejected) as rejected:
         execution.compile_query(
@@ -1878,7 +2621,7 @@ def test_filter_and_parameter_refusals_report_their_sites(tmp_path: Path) -> Non
             (10, 14),
         ),
         (
-            filtered(">=") + "        unsupported = abs(min_amount)\n",
+            filtered(">=") + "        unsupported = Float(min_amount) % 2.0\n",
             ("PIE-B1003", "parameter_not_admitted"),
             (10, 1),
         ),
@@ -1970,16 +2713,21 @@ INLINED = {
 @pytest.mark.parametrize(
     "test", ["year(day) < 9999", "({} < day) if year(day) < 9999 else False"]
 )
-def test_a_let_opens_the_where_of_a_source_read(tmp_path: Path, test: str) -> None:
-    """Without the `let` a query that reads the source itself takes no such `where`."""
-    head = "query result:\n    from orders\n"
-    tail = f"    where {test}\n    select id\n"
-    body = head + tail.format("add_months(day, 1)")
-    status, document = emit(_typed(tmp_path / "bare", body), body)
-    assert (status, blockers(document)) == ("BLOCKED", FILTER)
-    body = head + "    let other = id\n" + tail.format("add_months(day, 1)")
-    status, _document = emit(_typed(tmp_path / "let", body), body)
-    assert status == "VERIFIED"
+def test_a_where_of_a_source_read_takes_what_one_with_a_let_takes(
+    tmp_path: Path, test: str
+) -> None:
+    where = f"    where {test}\n".format("add_months(day, 1)")
+    found = []
+    for name, more in {"bare": "", "let": "    let other = id\n"}.items():
+        body = f"query result:\n    from orders\n{more}{where}    select id\n"
+        status, document = emit(_typed(tmp_path / name, body), body)
+        assert status == "VERIFIED", document
+        found.append(document["sql"].split(" WHERE ")[1])
+    # The `let` has its own stage, so the filter reads the stage's column.
+    assert (
+        found[0].split(") SELECT")[0].replace('"c1"', '"f6"')
+        == (found[1].split(") SELECT")[0])
+    )
 
 
 @pytest.mark.parametrize(
@@ -2001,15 +2749,12 @@ def test_a_literal_of_an_inlined_body_keeps_its_digits_beside_a_decimal(
     assert (status, document["sql"]) == ("VERIFIED", f'{TYPED_SELECT}"c3" < {cast}')
 
 
-@pytest.mark.parametrize(
-    "literal", ("99999999999999999999999999999.0000000001", "0.00000000001")
-)
 @pytest.mark.parametrize("form", INLINED)
 def test_a_literal_of_an_inlined_body_past_38_digits_is_refused(
-    tmp_path: Path, form: str, literal: str
+    tmp_path: Path, form: str
 ) -> None:
     """Beside `Decimal(38, 10)`, as the same literal written in the `where`."""
-    body = INLINED[form].format("big", literal)
+    body = INLINED[form].format("big", "99999999999999999999999999999.0000000001")
     status, document = emit(_typed(tmp_path / "p", body), body)
     assert (status, blockers(document)) == ("BLOCKED", FILTER)
 
@@ -2036,6 +2781,11 @@ def test_typed_parameters_are_cast_to_their_types(tmp_path: Path) -> None:
         "Date",
         "Decimal",
     ]
+    # PostgreSQL compares a `Decimal` and a `Float` as doubles too.
+    body = "query result(ratio: Float):\n    from orders\n    where cost > ratio\n    select id\n"
+    status, document = emit(_typed(tmp_path / "mixed", body), body)
+    assert status == "VERIFIED"
+    assert ' WHERE (CAST("c3" AS DOUBLE) > CAST($1 AS DOUBLE)))' in document["sql"]
 
 
 def test_duckdb_decimal_parameter_precision_after_source_check(tmp_path: Path) -> None:
@@ -2074,9 +2824,12 @@ source orders: Line = duckdb.arrow("orders")
         assert [d["code"] for d in result["diagnostics"]] == ["PIE-S2353"]
 
 
-def test_decimal_sums_restate_the_native_aggregate_and_keep_each_scale(
+def test_decimal_sums_restate_their_form_and_keep_each_scale(
     tmp_path: Path,
 ) -> None:
+    """`cost` sums natively, cast to its 12 + 19 digits; `big` has 38 digits
+    already, and its values below and above zero are summed apart, so that no
+    order of its rows passes the 128 bits of DuckDB's own total."""
     header = "type Money = Decimal(12, 2)\n" + TYPED_HEADER.replace(
         "cost: Decimal(12, 2)", "cost: Money"
     )
@@ -2089,49 +2842,68 @@ def test_decimal_sums_restate_the_native_aggregate_and_keep_each_scale(
         tmp_path / "p", body, contract(source_entry(fields=TYPED_FIELDS)), header
     )
     status, document = emit(root, body)
-    assert (status, document["sql"]) == (
-        "VERIFIED",
-        'SELECT "c1" AS "day", sum("c3") AS "c1", sum("c4") AS "total",'
+    sql = document["sql"]
+    assert status == "VERIFIED", document
+    zero = "CAST(0 AS DECIMAL(38,10))"
+    assert sql == (
+        'SELECT "c1" AS "day", coalesce(CAST(sum("c3") AS DECIMAL(31,2)), CAST(0 AS DECIMAL(31,2))) AS "c1",'
+        f' (sum(CASE WHEN "c4" < {zero} THEN {zero} ELSE "c4" END)'
+        f' + sum(CASE WHEN "c4" > {zero} THEN {zero} ELSE "c4" END)) AS "total",'
         ' CAST(sum("c0") AS BIGINT) AS "numbers" FROM temp.main."pietto_arrow_0"'
-        ' GROUP BY "pietto_arrow_0"."c1" ORDER BY sum("pietto_arrow_0"."c3") DESC NULLS FIRST',
+        ' GROUP BY "pietto_arrow_0"."c1" ORDER BY'
+        ' coalesce(CAST(sum("pietto_arrow_0"."c3") AS DECIMAL(31,2)), CAST(0 AS DECIMAL(31,2))) DESC NULLS LAST'
     )
-    for column, field, scale in zip(
-        document["columns"][1:3], (3, 4), (2, 10), strict=True
+    for column, field, pair in zip(
+        document["columns"][1:3],
+        (3, 4),
+        ({"precision": 31, "scale": 2}, {"precision": 38, "scale": 10}),
+        strict=True,
     ):
-        pair = {"precision": 38, "scale": scale}
         assert column["logical_type"] == {
             "kind": "builtin",
             "name": "Decimal",
             "parameters": pair,
         }
-        assert column["nullable"] is True
+        assert column["nullable"] is False
         assert column["representation"] == {
             "storage": {"kind": "arrow_decimal128"} | pair,
             "domain": {"kind": "decimal"} | pair,
-            "nullable": True,
+            "nullable": False,
         }
         assert column["correspondence"]["field"] == field
         assert column["correspondence"]["function"] == "sum"
 
 
-def test_a_join_with_a_proven_key_still_refuses_a_decimal_sum(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("value", "text", "pair"),
+    (
+        ("sum(orders.cost)", r'CAST\(sum\("\w+"\) AS DECIMAL\(31,2\)\)', (31, 2)),
+        ("sum(orders.cost * 2)", r"CAST\(sum\(.* AS DECIMAL\(32,2\)\)", (32, 2)),
+        ("avg(orders.cost)", r'sum\("\w+"\).* AS DECIMAL\(22,12\)\)', (22, 12)),
+        ("avg(orders.cost + orders.cost)", r"sum\(.* AS DECIMAL\(23,12\)\)", (23, 12)),
+    ),
+)
+def test_a_decimal_total_reads_join_rows_that_a_key_does_not_repeat(
+    tmp_path: Path, value: str, text: str, pair: tuple[int, int]
+) -> None:
     header = TYPED_HEADER.replace(
         "    big: Decimal(38, 10)", "    big: Decimal(38, 10)\n    key = unique(big)"
     )
     body = (
         "table result:\n    from orders\n    let later = orders\n"
         "    inner join later on later.big == orders.big\n"
-        "    select total = sum(orders.cost)\n"
+        f"    select total = {value}\n"
     )
     root = write(
         tmp_path / "p", body, contract(source_entry(fields=TYPED_FIELDS)), header
     )
     status, document = emit(root, body)
-    assert not document["diagnostics"]
-    assert (status, blockers(document)) == (
-        "BLOCKED",
-        [("PIE-B1003", "aggregate_not_admitted")],
-    )
+    assert status == "VERIFIED", document
+    assert re.search(text, document["sql"], re.DOTALL)
+    assert document["columns"][0]["logical_type"]["parameters"] == {
+        "precision": pair[0],
+        "scale": pair[1],
+    }
 
 
 @pytest.mark.parametrize(
@@ -2158,16 +2930,18 @@ table result:
 """,
     ),
 )
-def test_a_window_or_derived_table_cannot_hide_a_join_from_decimal_sum(
+def test_a_decimal_sum_reads_join_rows_of_a_window_and_of_an_earlier_block(
     tmp_path: Path, query: str
 ) -> None:
     root = write(
         tmp_path / "p", query, contract(source_entry(fields=TYPED_FIELDS)), TYPED_HEADER
     )
     status, document = emit(root, query)
-    assert not document["diagnostics"]
-    assert status == "BLOCKED"
-    assert {code for code, _ in blockers(document)} == {"PIE-B1003"}
+    assert status == "VERIFIED", document
+    assert document["columns"][-1]["logical_type"]["parameters"] == {
+        "precision": 31,
+        "scale": 2,
+    }
 
 
 @pytest.mark.parametrize("kind", ("Decimal", "Decimal(39, 2)"))
@@ -2206,60 +2980,19 @@ TYPED_REFUSALS = {
     **{
         name: (f"where {where}", "", FILTER)
         for name, where in (
-            ("impossible_date", 'day == "2024-02-30"'),
+            ("unfinished_date", 'day == "2024-2-29"'),
             ("date_before_1000", 'day > "0999-12-31"'),
             ("date_for_a_timestamp", 'at >= "2024-01-01"'),
+            ("date_beside_a_timestamp_first", '"2024-01-01" <= at <= day'),
+            ("date_in_a_strict_chain", 'day < "2024-01-01" < at'),
+            ("date_in_a_falling_chain", 'at >= "2024-01-01" >= day'),
             ("timestamp_past_the_civil_end", 'at > "9999-12-31 23:59:59.5"'),
             ("seven_fractional_digits", 'at > "2024-01-01 00:00:00.0000001"'),
             ("t_separator", 'at > "2024-01-01T00:00:00"'),
-            # Decimal(12, 2) beside a literal of scale 31 needs 41 digits,
-            # Decimal(38, 10) beside one of scale 11 needs 39.
-            ("decimal_literal_too_wide", "cost > 0.0000000000000000000000000000001"),
-            ("decimal_scale_beyond_38", "big > 0.00000000001"),
+            # No DuckDB type holds a number of 39 digits.
+            ("decimal_literal_too_wide", f"big > {'9' * 29}.0000000001"),
         )
     },
-    # A select takes year(day); the where of a one-stage query takes no call but a Bool one.
-    "calendar_call_in_a_where": ("where year(day) == 2024", "", FILTER),
-    "calendar_call_as_an_order_key": (
-        "select:\n        id\n    order by year(day)",
-        "",
-        [("PIE-B1003", "order_key_not_admitted")],
-    ),
-    # No DuckDB type holds 10 integer digits and 38 decimal places.
-    "wide_decimal_comparison": ("where cost > fine", "fine: Decimal(38, 38)", FILTER),
-    "wide_decimal_list": ("where cost in (fine, 0)", "fine: Decimal(38, 38)", FILTER),
-    "wide_decimal_bounds": ("where 0 <= big <= fine", "fine: Decimal(38, 38)", FILTER),
-    "decimal_with_a_float_parameter": ("where cost > ratio", "ratio: Float", FILTER),
-    # DuckDB has no exact Decimal average for this window.
-    "window_avg_of_a_decimal": (
-        "select:\n        id\n        m = avg(cost) window(order by id)",
-        "",
-        [("PIE-B1003", "query_shape_not_admitted")],
-    ),
-    # A `having` compares the tier 1 types only (HAVING_TYPES).
-    "having_on_a_date_output": (
-        "group by cost\n    select:\n        cost\n        first = min(day)\n"
-        '    having first > "2024-01-01"',
-        "",
-        FILTER,
-    ),
-    "having_on_a_timestamp_output": (
-        "group by cost\n    select:\n        cost\n        last = max(at)\n"
-        "    having last >= since",
-        "since: Timestamp",
-        FILTER,
-    ),
-    "avg_of_a_decimal": (
-        "group by day\n    select:\n        day\n        mean = avg(cost)",
-        "",
-        [("PIE-B1003", "aggregate_not_admitted")],
-    ),
-    # A Decimal quotient has no type, so the statement has no plan.
-    "decimal_division": (
-        "where cost / 2 > big",
-        "",
-        [("PIE-B1003", "query_shape_not_admitted")],
-    ),
 }
 
 
@@ -2275,6 +3008,34 @@ def test_typed_forms_beyond_the_route_are_refused(tmp_path: Path, case: str) -> 
 
 
 @pytest.mark.parametrize(
+    ("where", "parameters", "places"),
+    (
+        # 10 or 28 digits before the point beside 38, 31 or 11 decimal places.
+        ("cost > fine", "fine: Decimal(38, 38)", 38),
+        ("cost in (fine, 0)", "fine: Decimal(38, 38)", 38),
+        ("0 <= big <= fine", "fine: Decimal(38, 38)", 38),
+        ("cost > 0.0000000000000000000000000000001", "", 31),
+        ("0.00000000001 < big", "", 11),
+        ("big not in (0.00000000001, None)", "", 11),
+        ("same_value(cost, 0.0000000000000000000000000000001)", "", 31),
+        ("not same_value(0.00000000001, big)", "", 11),
+    ),
+)
+def test_decimals_without_a_common_type_compare_as_pairs(
+    tmp_path: Path, where: str, parameters: str, places: int
+) -> None:
+    """Each value is its digits before the point and the rest, at the most decimal places."""
+    head = f"query result({parameters}):" if parameters else "table result:"
+    body = f"{head}\n    from orders\n    where {where}\n    select id\n"
+    status, document = emit(_typed(tmp_path / "p", body), body)
+    assert status == "VERIFIED", document["blockers"]
+    sql = document["sql"].partition(" WHERE ")[2]
+    values = 3 if where.startswith("0 <=") or "(fine, 0)" in where else 2
+    assert sql.count(" THEN row(CAST(trunc(") == values
+    assert sql.count(f" AS DECIMAL(38,{places}))) END") == values
+
+
+@pytest.mark.parametrize(
     ("body", "column"),
     [
         pytest.param(
@@ -2283,7 +3044,6 @@ def test_typed_forms_beyond_the_route_are_refused(tmp_path: Path, case: str) -> 
             "e",
             id="over_an_earlier_table",
         ),
-        # Emitted by itself, `days` is refused: `calendar_call_in_a_where` above.
         pytest.param(
             "table days:\n    from orders\n    where {} == 1\n    select id\n\n"
             "table result:\n    from days\n    select id\n",
@@ -2301,25 +3061,40 @@ def test_typed_forms_beyond_the_route_are_refused(tmp_path: Path, case: str) -> 
 def test_a_where_of_several_stages_takes_the_calendar_calls_of_a_select(
     tmp_path: Path, body: str, column: str
 ) -> None:
-    documents = {}
     for call in ("year(day)", "quarter(day)"):
         text = body.format(call)
-        documents[call] = emit(_typed(tmp_path / call[:4], text), text)
-    status, document = documents["year(day)"]
-    assert status == "VERIFIED", document
-    assert f' WHERE (year("{column}' in document["sql"]
-    # A call that no select takes is refused there too.
-    status, document = documents["quarter(day)"]
-    assert (status, blockers(document)) == (
-        "BLOCKED",
-        [("PIE-B1003", "filter_predicate_not_admitted")],
-    )
+        status, document = emit(_typed(tmp_path / call[:4], text), text)
+        assert status == "VERIFIED", document
+        assert f' WHERE ({call[:-4]}"{column}' in document["sql"]
 
 
 @pytest.mark.parametrize(
     ("clauses", "parameters", "sql"),
     (
         ("where cost > big", "", 'WHERE "c3" > "c4"'),
+        (
+            "where same_value(cost, big)",
+            "",
+            'WHERE ("c3" IS NOT DISTINCT FROM "c4")',
+        ),
+        (
+            "where same_value(id, cost)",
+            "",
+            'WHERE ("c0" IS NOT DISTINCT FROM "c3")',
+        ),
+        ("where year(day) == 2024", "", 'WHERE (year("c1") = CAST(2024 AS BIGINT))'),
+        (
+            "group by cost\n    select:\n        cost\n        first = min(day)\n"
+            '    having first > "2024-01-01"',
+            "",
+            "WHERE (\"f6\" > CAST('2024-01-01' AS DATE))",
+        ),
+        (
+            "group by cost\n    select:\n        cost\n        last = max(at)\n"
+            "    having last >= since",
+            "since: Timestamp",
+            'WHERE ("f6" >= CAST($1 AS TIMESTAMP))',
+        ),
         (
             "where cost in (big, 0)",
             "",
@@ -2491,11 +3266,8 @@ def test_optional_uuid_filter_numbers_reads_in_sql_order(tmp_path: Path) -> None
         status, emitted = emit(
             write(tmp_path / key, other, document, UUID_HEADER), other
         )
-        assert status == "BLOCKED"
-        assert blockers(emitted) == [
-            ("PIE-B1003", f"{key}_not_admitted"),
-            ("PIE-B1003", "parameter_not_admitted"),
-        ]
+        assert status == "VERIFIED", emitted
+        assert "(CAST($1 AS BIGINT) IS NULL)" in emitted["sql"]
 
 
 def test_uuid_reads_and_parameters_keep_their_physical_contract(tmp_path: Path) -> None:
@@ -2536,32 +3308,58 @@ def test_uuid_reads_and_parameters_keep_their_physical_contract(tmp_path: Path) 
 
 
 @pytest.mark.parametrize(
-    "tail,details",
+    "tail,sql",
     (
-        ("select uid\n    order by uid", ["order_key"]),
-        ("select distinct uid", ["select_expression"]),
+        ("select uid\n    order by uid", ' ORDER BY "r"."c1" ASC NULLS LAST'),
+        ("select distinct uid", "SELECT DISTINCT "),
+        ("group by uid\n    select uid, n = count()", " GROUP BY "),
+        ("select n = count_distinct(uid)", "count(DISTINCT "),
         (
-            "group by uid\n    select uid, n = count()",
-            ["select_expression", "group_key"],
-        ),
-        ("select n = count_distinct(uid)", ["aggregate"]),
-        ("select x = coalesce(uid, other)", ["select_expression"]),
-        (
-            "let r = orders\n    inner join r on r.other == orders.other\n    select orders.id",
-            ["query_shape"],
+            "select id, n = row_number() window(partition by uid order by other, id)",
+            "PARTITION BY ",
         ),
     ),
 )
-def test_uuid_does_not_enable_blob_operations(
-    tmp_path: Path, tail: str, details: list[str]
-) -> None:
+def test_a_uuid_is_a_key(tmp_path: Path, tail: str, sql: str) -> None:
     body = f"query result:\n    from orders\n    {tail}\n"
     document = contract(source_entry(fields=UUID_FIELDS))
     status, emitted = emit(write(tmp_path / "p", body, document, UUID_HEADER), body)
+    assert status == "VERIFIED", emitted
+    assert sql in emitted["sql"], emitted["sql"]
+
+
+@pytest.mark.parametrize("operator,truth", (("in", "FALSE"), ("not in", "TRUE")))
+@pytest.mark.parametrize(
+    "tail",
+    (
+        "where {test}\n    select id",
+        "select found = {test}",
+        "group by uid\n    select uid, n = count()\n    having {test}",
+    ),
+)
+def test_an_empty_uuid_list_is_constant_even_for_null(
+    tmp_path: Path, operator: str, truth: str, tail: str
+) -> None:
+    clause = tail.format(test=f"uid {operator} ()")
+    body = f"query result:\n    from orders\n    {clause}\n"
+    document = contract(source_entry(fields=UUID_FIELDS))
+    status, emitted = emit(write(tmp_path / "p", body, document, UUID_HEADER), body)
+    assert status == "VERIFIED", emitted
+    assert truth in emitted["sql"]
+    if tail.startswith("select"):
+        assert emitted["columns"][0]["nullable"] is False
+
+
+@pytest.mark.parametrize("function", ("first", "last"))
+def test_a_uuid_is_no_aggregated_value(tmp_path: Path, function: str) -> None:
+    body = (
+        f"query result:\n    from orders\n    select v = {function}(uid, order by id)\n"
+    )
+    header = UUID_HEADER.replace("other: UUID\n", "other: UUID\n    key = unique(id)\n")
+    document = contract(source_entry(fields=UUID_FIELDS))
+    status, emitted = emit(write(tmp_path / "p", body, document, header), body)
     assert status == "BLOCKED"
-    assert blockers(emitted) == [
-        ("PIE-B1003", f"{detail}_not_admitted") for detail in details
-    ]
+    assert blockers(emitted) == [("PIE-B1003", "aggregate_not_admitted")]
 
 
 def test_data_columns_retain_distinct_domains_through_projection(
@@ -2622,6 +3420,7 @@ def test_data_columns_retain_distinct_domains_through_projection(
     (
         "where doc == doc\n    select id",
         "where doc != doc\n    select id",
+        "where doc in ()\n    select id",
         "select equal = doc == doc",
         "select equal = same_value(doc, doc)",
         "group by doc\n    select doc, n = count()",
@@ -2643,21 +3442,26 @@ def test_json_has_no_implicit_text_comparison_or_quotient(
     assert emitted.get("diagnostics") or blockers(emitted)
 
 
-def test_join_aggregate_cannot_compare_a_json_key_implicitly(tmp_path: Path) -> None:
+def test_a_join_aggregate_cannot_rely_on_a_json_key(tmp_path: Path) -> None:
     body = """table result:
     from orders
     let other_read = orders
-    inner join other_read on orders.id == other_read.id
-    select n = count()
+    inner join other_read on orders.{0} == other_read.{0}
+    select n = count(orders.id)
 """
-    # Aggregation would check even an unrelated declared unique key.
     header = DATA_HEADER.replace(
-        "    doc: Json | None", "    doc: Json | None\n    key = unique(doc)"
+        "    doc: Json | None",
+        "    doc: Json | None\n    by_id = unique(id)\n    by_doc = unique(doc)",
     )
     document = contract(source_entry(fields=DATA_FIELDS))
-    status, emitted = emit(write(tmp_path / "p", body, document, header), body)
+    # The runtime compares only the key that the JOIN names, so the Json key is harmless.
+    by_id = body.format("id")
+    status, emitted = emit(write(tmp_path / "id", by_id, document, header), by_id)
+    assert status == "VERIFIED", emitted
+    # A key over a Json field would need the comparison that Json does not have.
+    by_doc = body.format("doc")
+    status, emitted = emit(write(tmp_path / "doc", by_doc, document, header), by_doc)
     assert status == "BLOCKED" and not emitted.get("sql")
-    assert blockers(emitted) == [SHAPE_REFUSED]
 
 
 @pytest.mark.parametrize(
@@ -2719,8 +3523,8 @@ def test_a_range_frame_that_ends_before_the_current_row_is_written_in_reverse(
 ) -> None:
     """DuckDB 2.0.1 misreads a RANGE frame from UNBOUNDED PRECEDING to n
     PRECEDING, and no other one."""
-    orders = ["ASC NULLS LAST", "DESC NULLS FIRST"]
-    same, opposite = orders if direction == "asc" else orders[::-1]
+    other = "DESC" if direction == "asc" else "ASC"
+    same, opposite = f"{direction.upper()} NULLS LAST", f"{other} NULLS FIRST"
     after = "RANGE BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING"
     ties = "RANGE BETWEEN 0 FOLLOWING AND UNBOUNDED FOLLOWING EXCLUDE TIES"
     wide = "RANGE BETWEEN 18446744073709551615 PRECEDING AND 1 PRECEDING"
@@ -2806,6 +3610,26 @@ def test_typed_values_need_no_physical_source(tmp_path: Path, direct: bool) -> N
     assert blockers(doc) == [("PIE-B1007", "generated_structure_limit_exceeded")]
 
 
+def test_nested_calendar_calls_past_the_limit_are_refused_at_once(
+    tmp_path: Path,
+) -> None:
+    """Each of 30 calls filled the statement up to its limit again, for 3 to 15 s."""
+    fields = (("id", "Int", False), ("day", "Date", False))
+    months = "id"
+    for _ in range(30):
+        months = f"months_between(add_months(day, {months}), day)"
+    body = f"query result:\n    from days\n    select v = {months}"
+    header = 'shape Day:\n    id: Int\n    day: Date\n\nsource days: Day = duckdb.arrow("days")\n\n'
+    root = write(
+        tmp_path / "p", body + "\n", contract(source_entry("days", fields)), header
+    )
+    started = time.process_time()
+    status, document = emit(root, body)
+    assert time.process_time() - started < 1
+    assert status == "BLOCKED"
+    assert blockers(document) == [("PIE-B1007", "generated_structure_limit_exceeded")]
+
+
 _BASE = "table base:\n    from orders\n    select id, amount, note, ok, price\n\n"
 _TYPED_BASE = "table base:\n    from orders\n    select id, day, at, cost, big\n\n"
 
@@ -2814,6 +3638,11 @@ _TYPED_BASE = "table base:\n    from orders\n    select id, day, at, cost, big\n
 # Timestamp or Decimal value beside them.
 STAGED_FILTERS = {
     "like": (_BASE, 'note like "a!_%"', "(\"e2\" LIKE 'a!_%' ESCAPE '!')"),
+    "like_that_escapes_nothing": (
+        _BASE,
+        'note like "%a_\\\\é%" or note not like "b%"',
+        "((\"e2\" LIKE '%a_\\é%') OR (\"e2\" NOT LIKE 'b%'))",
+    ),
     "not_in": (
         _BASE,
         "amount not in (1, 2, None)",
@@ -2861,7 +3690,8 @@ def test_a_staged_block_writes_the_one_stage_calls_and_checked_arithmetic(
     tmp_path: Path,
 ) -> None:
     """Calls compose; a Float quotient fails where PostgreSQL's float8 `/`
-    does; a Decimal widens to 38 digits and takes its proved shape."""
+    does; a Decimal operation has a cast only where DuckDB's own type differs
+    from its proved shape."""
     body = _BASE + (
         "table result:\n    from base\n    select:\n        id\n"
         '        x = coalesce(substr(note, 1, 2), "")\n        n = len(upper(note))\n'
@@ -2898,9 +3728,8 @@ def test_a_staged_block_writes_the_one_stage_calls_and_checked_arithmetic(
     status, document = emit(_typed(tmp_path / "typed", body), body)
     assert status == "VERIFIED", document
     assert document["sql"].endswith(
-        ' SELECT "e0" AS "id", CAST(CAST(CAST(CAST("e3" AS DECIMAL(38,2)) *'
-        " CAST(CAST(2 AS BIGINT) AS DECIMAL(38,0)) AS DECIMAL(13,2)) AS"
-        ' DECIMAL(38,2)) - CAST("e3" AS DECIMAL(38,2)) AS DECIMAL(14,2)) AS "t",'
+        ' SELECT "e0" AS "id", (("e3" * CAST(CAST(2 AS BIGINT) AS DECIMAL(1,0)))'
+        ' - "e3") AS "t",'
         ' -("e3") AS "u", CAST(round("e3", CAST(-(CAST(1 AS BIGINT)) AS INTEGER))'
         ' AS DECIMAL(11,0)) AS "r" FROM "p0" AS "r"'
     )
@@ -2912,10 +3741,57 @@ def test_a_staged_block_writes_the_one_stage_calls_and_checked_arithmetic(
     ]
 
 
-def test_a_decimal_sum_of_a_computed_value_over_one_read_has_38_digits(
+@pytest.mark.parametrize(
+    ("dividend", "operator", "divisor"),
+    [
+        ("cost", "/", "big"),
+        ("cost", "%", "big"),
+        ("cost", "/", "id"),
+        ("Float(cost)", "/", "Float(big)"),
+        ("Float(cost)", "/", "id"),
+    ],
+)
+def test_a_quotient_by_nullif_reads_its_divisor_as_often_as_any_other(
+    tmp_path: Path, dividend: str, operator: str, divisor: str
+) -> None:
+    """DuckDB reads `b` twice in `nullif(b, 0)`: the test of `b` that would fail the statement
+    gives NULL instead, and so four such quotients inside one another cost what plain ones do."""
+
+    def sql(name: str, value: str) -> str:
+        body = _TYPED_BASE + (
+            "table result:\n    from base\n    select:\n        id\n"
+            f"        x = {value}\n"
+        )
+        status, document = emit(_typed(tmp_path / name, body), body)
+        assert status == "VERIFIED", document
+        return str(document["sql"])
+
+    plain = sql("plain", f"{dividend} {operator} {divisor}")
+    fails = r"THEN error\('Pietto {} division by zero: [^']*'\)"
+    exact = r"CASE WHEN \S+ IS NOT NULL AND (\S+) = 0 " + fails.format("Decimal")
+    expected, decimals = re.subn(
+        exact + " ELSE (.*?) END", r"CASE WHEN \1 <> 0 THEN \2 ELSE NULL END", plain
+    )
+    real = r" = 0 AND (?:CAST\()?\S+(?: AS DOUBLE\))? IS NOT NULL "
+    expected, floats = re.subn(real + fails.format("Float"), " = 0 THEN NULL", expected)
+    assert (decimals, floats) in ((1, 0), (0, 1)), plain
+    nullif = f"{dividend} {operator} nullif({divisor}, 0)"
+    assert sql("nullif", nullif) == expected
+    # A divisor of a divisor.
+    deep = [
+        sql(name, f"{dividend} {operator} {inner}")
+        for name, inner in (
+            ("deep", f"({dividend} {operator} {divisor})"),
+            ("deep_nullif", f"nullif({nullif}, 0)"),
+        )
+    ]
+    assert "nullif(" not in deep[1]
+    assert len(deep[1]) < len(deep[0])
+
+
+def test_a_decimal_sum_of_a_computed_value_has_19_more_digits(
     tmp_path: Path,
 ) -> None:
-    """One source read and no JOIN, as for a Decimal field."""
     body = (
         "table result:\n    from orders\n    group by day\n    select:\n"
         "        day\n        total = sum(cost + cost)\n"
@@ -2923,11 +3799,11 @@ def test_a_decimal_sum_of_a_computed_value_over_one_read_has_38_digits(
     status, document = emit(_typed(tmp_path / "p", body), body)
     assert status == "VERIFIED", document
     assert (
-        'sum(CAST(CAST("c3" AS DECIMAL(38,2)) + CAST("c3" AS DECIMAL(38,2)) AS'
-        ' DECIMAL(13,2))) AS "f'
-    ) in document["sql"]
+        'coalesce(CAST(sum(("c3" + "c3")) AS DECIMAL(32,2)), CAST(0 AS DECIMAL(32,2))) AS "f'
+        in document["sql"]
+    )
     assert document["columns"][1]["logical_type"]["parameters"] == {
-        "precision": 38,
+        "precision": 32,
         "scale": 2,
     }
 
@@ -2944,24 +3820,19 @@ def _site(root: Path, text: str) -> tuple[int, int]:
 # one-stage rules would blame the stages around it.
 STAGED_REFUSALS = {
     "invalid_date": (
-        'where day >= "2024-02-30"\n    select id',
-        "filter_predicate_not_admitted",
-        'day >= "2024-02-30"',
+        'where day >= "2024-2-29"\n    select id',
+        ("PIE-B1003", "filter_predicate_not_admitted"),
+        'day >= "2024-2-29"',
     ),
     "too_fine_product": (
         "select id, x = abs(big * big * big * big)",
-        "decimal_scale_limit_exceeded",
+        ("PIE-B1002", "decimal_scale_limit_exceeded"),
         "big * big * big * big",
     ),
     "nul_text": (
         'where Text(id) == "a\x00b"\n    select id',
-        "text_literal_nul_not_admitted",
+        ("PIE-B1003", "text_literal_nul_not_admitted"),
         '"a\x00b"',
-    ),
-    "decimal_sum_across_stages": (
-        "group by day\n    select day, total = sum(cost)",
-        "aggregate_not_admitted",
-        "sum(cost)",
     ),
 }
 
@@ -2970,36 +3841,65 @@ STAGED_REFUSALS = {
 def test_a_refused_staged_node_is_named_at_its_own_site(
     tmp_path: Path, case: str
 ) -> None:
-    clauses, detail, text = STAGED_REFUSALS[case]
+    clauses, blocker, text = STAGED_REFUSALS[case]
     body = _TYPED_BASE + f"table result:\n    from base\n    {clauses}\n"
     root = _typed(tmp_path / "p", body)
     status, document = emit(root, body)
-    code = "PIE-B1002" if case == "too_fine_product" else "PIE-B1003"
-    assert (status, blockers(document)) == ("BLOCKED", [(code, detail)])
+    assert (status, blockers(document)) == ("BLOCKED", [blocker])
     location = document["blockers"][0]["location"]
     assert (location["line"], location["column"]) == _site(root, text)
 
 
-def test_a_decimal_sum_reads_no_value_that_an_earlier_block_computes(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    ("body", "detail"),
+    [
+        (
+            "    left join customers on orders.amount == customers.id and orders.ok\n"
+            '    select:\n        id = orders.id\n        n = len("abc")\n',
+            "select_expression_not_admitted",
+        ),
+        (
+            "    left join customers on orders.amount == customers.id and orders.ok\n"
+            "    select:\n        id = orders.id\n        n = orders.price % 1.5\n",
+            "select_expression_not_admitted",
+        ),
+        (
+            "    where any(c.id == orders.amount for c in customers)\n    select id\n"
+            '    order by id > len("abc"), id\n',
+            "order_key_not_admitted",
+        ),
+    ],
+)
+def test_a_refusal_names_the_clause_that_no_stage_takes(
+    tmp_path: Path, body: str, detail: str
 ) -> None:
-    """One read and no JOIN: a let that renames a Decimal field is a sum
-    input, one that computes a Decimal is not."""
+    """Not the JOIN or the filter that one stage alone refuses and more stages write."""
+    status, emitted = _joined(tmp_path, f"table result:\n    from orders\n{body}")
+    assert (status, blockers(emitted)) == ("BLOCKED", [("PIE-B1003", detail)])
+
+
+@pytest.mark.parametrize(
+    ("function", "renamed", "computed"),
+    (("sum", (31, 2), (32, 2)), ("avg", (22, 12), (23, 12))),
+)
+def test_a_decimal_total_reads_a_value_that_an_earlier_block_computes(
+    tmp_path: Path, function: str, renamed: tuple[int, int], computed: tuple[int, int]
+) -> None:
     body = (
         "table result:\n    from orders\n    let c = cost\n    group by day\n"
-        "    select day, total = sum(c)\n"
+        f"    select day, total = {function}(c)\n"
     )
-    status, document = emit(_typed(tmp_path / "renamed", body), body)
-    assert status == "VERIFIED", document
-    body = body.replace("let c = cost", "let c = cost + cost")
-    root = _typed(tmp_path / "computed", body)
-    status, document = emit(root, body)
-    assert (status, blockers(document)) == (
-        "BLOCKED",
-        [("PIE-B1003", "aggregate_not_admitted")],
-    )
-    location = document["blockers"][0]["location"]
-    assert (location["line"], location["column"]) == _site(root, "sum(c)")
+    for name, value, pair in (
+        ("renamed", "cost", renamed),
+        ("computed", "cost + cost", computed),
+    ):
+        text = body.replace("let c = cost", f"let c = {value}")
+        status, document = emit(_typed(tmp_path / name, text), text)
+        assert status == "VERIFIED", document
+        assert document["columns"][1]["logical_type"]["parameters"] == {
+            "precision": pair[0],
+            "scale": pair[1],
+        }
 
 
 def test_staged_sources_filters_and_structure_limits(tmp_path: Path) -> None:
@@ -3008,7 +3908,7 @@ def test_staged_sources_filters_and_structure_limits(tmp_path: Path) -> None:
     where ok
     select:
         id
-        rn = row_number() window(order by amount + 1)
+        rn = row_number() window(order by amount + 1, id)
     qualify:
         rn <= 2
     order by id
@@ -3062,8 +3962,11 @@ def test_joined_string_agg_preserves_order_keys_on_the_staged_route(
     select words = string_agg(orders.note, "|", order by customers.name desc, orders.id)
 """
     status, doc = _joined(tmp_path / "flat", body)
-    assert status == "BLOCKED" and "sql" not in doc
-    assert blockers(doc) == [("PIE-B1003", "aggregate_not_admitted")]
+    assert status == "VERIFIED", doc
+    words = (
+        """string_agg("j10", '|' ORDER BY "j14" DESC NULLS LAST, "j8" ASC NULLS LAST)"""
+    )
+    assert words in doc["sql"]
 
     staged = body.replace("table result:", "table labels:")
     staged += """
@@ -3073,9 +3976,7 @@ table result:
 """
     status, doc = _joined(tmp_path / "staged", staged)
     assert status == "VERIFIED", doc
-    assert (
-        """string_agg("j10", '|' ORDER BY "j14" DESC NULLS FIRST, "j8" ASC NULLS LAST)"""
-    ) in doc["sql"]
+    assert words in doc["sql"]
 
 
 def test_staged_origins_are_independent_of_the_result_domain(tmp_path: Path) -> None:
@@ -3163,7 +4064,7 @@ def test_a_window_default_meets_a_computed_int(tmp_path: Path) -> None:
     assert doc["columns"][1]["nullable"] is False
 
 
-def _clamped(steps: int, condition: str) -> str:
+def _clamped(steps: int, condition: str, end: str = "    select id\n") -> str:
     """Queries that each read the value of the one before three times."""
     clamp = "0 if amount < 0 else 100 if amount > 100 else amount"
     chain = "".join(
@@ -3171,7 +4072,45 @@ def _clamped(steps: int, condition: str) -> str:
         for n in range(1, steps + 1)
     )
     first = "table s0:\n    from orders\n    select id, amount\n\n"
-    return f"{first}{chain}table result:\n    from s{steps}\n{condition}    select id\n"
+    return f"{first}{chain}table result:\n    from s{steps}\n{condition}{end}"
+
+
+_PARENT = "    let parent = orders\n    {0} join parent on parent.id == {1}\n"
+_TOTAL = "    select n = sum(amount)\n"
+
+
+def _totalled(steps: int, end: str = _TOTAL, joined: bool = True) -> str:
+    """`_clamped`, over a JOIN where `joined`, with an aggregate as its `end`."""
+    chain = _clamped(steps, "", end)
+    first = _PARENT.format("left", "orders.id")
+    first += "    select id = orders.id, amount = orders.amount\n"
+    return chain.replace("    select id, amount\n", first, 1) if joined else chain
+
+
+_GROUPED = "    group by amount\n    select amount, n = count()\n"
+
+
+def _compared(steps: int, on: str, kind: str = "inner", end: str = "") -> str:
+    """`_clamped`, then a JOIN of `orders` with its last query."""
+    join = f"    from orders\n    {kind} join s{steps} on {on}\n{end}"
+    chain = _clamped(steps, "", "    select id = orders.id\n")
+    return chain.replace(f"    from s{steps}\n", join)
+
+
+def _any_of(steps: int, test: str) -> str:
+    """`_clamped`, then a value of `orders` that asks for a row of its last query."""
+    end = f"    select id, found = any({test} for b in s{steps})\n"
+    return _clamped(steps, "", end).replace(f"    from s{steps}\n", "    from orders\n")
+
+
+def _collected(steps: int, end: str, where: str = "s{0}.id == orders.id") -> str:
+    """`_clamped`, then the list of the rows of its last query for each row of `orders`."""
+    own = f"    let own:\n        capture orders\n        from s{steps}\n"
+    own += f"        where {where.format(steps)}\n{end}    from orders\n"
+    chain = _clamped(steps, "", "    select id, listed = collect own\n")
+    return chain.replace(
+        f"    from s{steps}\n    select id, listed", f"{own}    select id, listed"
+    )
 
 
 _TOP = "table top:\n    from orders\n"
@@ -3180,7 +4119,8 @@ _FROM_TOP = "    limit 2\n\ntable result:\n    from top\n    select id\n"
 # read once is inlined, one read twice is fenced, as is a JOIN stage over it
 # on either side, and a stage selects only what a later stage reads, but for
 # DISTINCT, an ordering by position and a set other than UNION ALL. A stage is
-# fenced too where a filter over it would write more than 100 columns. `emit`
+# fenced too where a condition over it, or an aggregate above a JOIN, would write
+# more than 100 columns. `emit`
 # checks every staged statement against these rules (`fenced_ctes`); here
 # each also has its count of fences.
 STAGED_FENCES = {
@@ -3217,7 +4157,180 @@ STAGED_FENCES = {
         1,
     ),
     "shallow_filter": (_clamped(4, "    where amount > 1\n"), 0),
+    "deep_order_beside_a_filter": (
+        _clamped(
+            5,
+            "    where id > 2\n",
+            "    select id, amount\n    order by amount, id\n",
+        ),
+        0,
+    ),
     "deep_without_a_filter": (_clamped(9, ""), 0),
+    "deep_having_of_a_key": (
+        _clamped(5, "", _GROUPED + "    having amount > 1\n"),
+        1,
+    ),
+    "deep_filter_of_a_key": (
+        _clamped(5, "", _GROUPED).replace("table result:", "table groups:")
+        + "\ntable result:\n    from groups\n    where amount > 1\n    select n\n",
+        1,
+    ),
+    "deep_having_of_a_key_above_a_join": (
+        _clamped(
+            5,
+            _PARENT.format("inner", "s5.id"),
+            "    group by s5.amount\n    select amount = s5.amount, n = count()\n"
+            "    having amount > 1\n",
+        ),
+        1,
+    ),
+    "deep_having_of_a_total": (
+        _clamped(
+            9,
+            "",
+            "    group by id\n    select id, most = max(amount)\n    having most > 1\n",
+        ),
+        0,
+    ),
+    "deep_filter_of_a_union": (
+        _clamped(5, "")
+        .replace(
+            "table result:\n    from s5\n", "table both:\n    union all s5, plain\n"
+        )
+        .replace(
+            "    select id\n",
+            "\ntable plain:\n    from orders\n    select id, amount\n",
+        )
+        + "\ntable result:\n    from both\n    where amount > 1\n    select id\n",
+        1,
+    ),
+    "deep_key_of_a_join_without_a_filter": (
+        _compared(9, "orders.id == s9.amount"),
+        0,
+    ),
+    "deep_key_that_a_filter_pins": (
+        _compared(5, "orders.id == s5.amount", end="    where orders.id == 7\n"),
+        1,
+    ),
+    "deep_test_in_a_join": (
+        _compared(5, "orders.id == s5.id and s5.amount > 3", "left"),
+        1,
+    ),
+    "deep_key_beside_a_filtered_input": (
+        _compared(5, "orders.id == s5.amount")
+        .replace("    from orders\n    inner", "    from few\n    inner")
+        .replace(" on orders.id", " on few.id")
+        .replace("id = orders.id\n", "id = few.id\n")
+        + "\ntable few:\n    from orders\n    where id == 7\n    select id\n",
+        1,
+    ),
+    "deep_fields_of_one_side_in_a_join": (
+        _compared(5, "orders.id == s5.id and s5.amount == s5.id"),
+        1,
+    ),
+    "deep_test_of_each_side_in_a_join": (
+        _compared(5, "orders.id == s5.id and s5.amount > 3 and orders.id < 9"),
+        1,
+    ),
+    "deep_test_of_none_in_a_join": (
+        _compared(
+            5, "orders.id == s5.id and s5.amount is not None and orders.id is not None"
+        ),
+        1,
+    ),
+    "shallow_key_that_a_filter_pins": (
+        _compared(4, "orders.id == s4.amount", end="    where orders.id == 7\n"),
+        0,
+    ),
+    "deep_value_above_a_join": (_compared(9, "orders.id == s9.id"), 0),
+    "deep_test_in_an_any": (_any_of(5, "b.id == orders.id and b.amount > 3"), 1),
+    "deep_key_of_an_any": (_any_of(5, "b.amount == orders.id"), 1),
+    "deep_key_beside_an_any": (
+        _clamped(
+            5,
+            "",
+            "    select id, found = any(o.id == s5.amount and o.amount > 3 for o in orders)\n",
+        ),
+        0,
+    ),
+    "shallow_key_of_an_any": (_any_of(4, "b.amount == orders.id"), 0),
+    "deep_key_of_a_collected_list": (
+        _collected(
+            5, "        select id\n        order by id\n", "s{0}.amount == orders.id"
+        ),
+        1,
+    ),
+    "deep_order_of_a_collected_list": (
+        _collected(5, "        select id\n        order by s5.amount, id\n"),
+        0,
+    ),
+    "deep_order_of_a_limited_list": (
+        _collected(
+            5, "        select id\n        order by s5.amount, id\n        limit 3\n"
+        ),
+        0,
+    ),
+    "deep_fields_of_a_collected_list": (
+        _collected(5, "        select id, amount\n        order by id\n"),
+        0,
+    ),
+    "deep_order_of_a_list_above_an_any": (
+        _collected(5, "        select id\n        order by s5.amount, id\n").replace(
+            "    from orders\n    select id, amount\n",
+            "    from orders\n    let twice = any(o.id == orders.id for o in orders)\n"
+            "    select id, amount = amount if twice else 0\n",
+            1,
+        ),
+        1,
+    ),
+    "deep_member_of_an_in": (
+        _clamped(5, "", "    select id, found = id in own\n").replace(
+            "    from s5\n",
+            "    let own:\n        from s5\n        select amount\n    from orders\n",
+        ),
+        1,
+    ),
+    "deep_total_above_a_join": (_totalled(9), 1),
+    "deep_group_above_a_join": (
+        _totalled(5, "    group by amount\n    select amount, n = count()\n"),
+        1,
+    ),
+    "deep_key_of_a_join_above_a_join": (
+        _totalled(
+            5,
+            _PARENT.format("inner", "s5.amount")
+            + "    group by parent.id\n    select id = parent.id, n = count()\n",
+        ),
+        1,
+    ),
+    "shallow_total_above_a_join": (_totalled(4), 0),
+    "deep_order_below_a_total": (
+        _totalled(5, "    select id\n    order by amount, id\n    limit 5\n").replace(
+            "table result:", "table first:"
+        )
+        + "\ntable result:\n    from first\n    select n = sum(id)\n",
+        0,
+    ),
+    "deep_total_without_a_join": (_totalled(9, joined=False), 0),
+    "deep_total_below_a_join": (
+        _totalled(
+            9,
+            _PARENT.format("left", "s9.id") + "    select n = sum(s9.amount)\n",
+            joined=False,
+        ),
+        0,
+    ),
+    "deep_total_above_a_union": (
+        _totalled(9, joined=False)
+        .replace(
+            "    select id, amount\n\n",
+            "    select id, amount\n\ntable both:\n    union all s0, orders_too\n\n"
+            "table orders_too:\n    from orders\n    select id, amount\n\n",
+            1,
+        )
+        .replace("    from s0\n", "    from both\n"),
+        0,
+    ),
     "union_distinct": (set_read_in_part("union distinct"), 0),
     "except_all": (set_read_in_part("except all"), 0),
     "intersect_all": (set_read_in_part("intersect all"), 0),
@@ -3228,11 +4341,11 @@ STAGED_FENCES = {
         0,
     ),
     "ordered_by_position": (
-        _TOP + "    select id, k = id * 2\n    order by k desc\n" + _FROM_TOP,
+        _TOP + "    select id, k = id * 2\n    order by k desc, id\n" + _FROM_TOP,
         0,
     ),
     "ordered_by_renamed_int": (
-        _TOP + "    select id, k = amount\n    order by k desc\n" + _FROM_TOP,
+        _TOP + "    select id, k = amount\n    order by k desc, id\n" + _FROM_TOP,
         0,
     ),
 }
@@ -3250,7 +4363,9 @@ def test_staged_fences_and_columns_follow_the_reads(tmp_path: Path, case: str) -
         # base selects id and ok, the two fields that the next stage reads.
         assert [f'"c{k}"' in sql for k in range(5)] == [True, False, False, True, False]
     if case == "no_field_read":
-        assert '"p0" AS (SELECT "c0" AS "e0" FROM temp.main."pietto_arrow_0" AS' in sql
+        # A stage without a read column has its rows alone.
+        assert '"p0" AS (SELECT TRUE AS "row" FROM temp.main."pietto_arrow_0" AS' in sql
+        assert '"c' not in sql
     if case == "distinct":
         assert 'DISTINCT "c3" AS "e' in sql and '"c2" AS "e' in sql
     if case == "union_all_read_once":
@@ -3268,45 +4383,26 @@ def test_staged_fences_and_columns_follow_the_reads(tmp_path: Path, case: str) -
         # The ordering reads the input's fields, so the stage keeps only id.
         assert '"p0" AS (SELECT "c0" AS "e0" FROM ' in sql
         assert (
-            ' ORDER BY "r"."c1" DESC NULLS FIRST, "r"."c0" ASC NULLS LAST LIMIT 2)'
+            ' ORDER BY "r"."c1" DESC NULLS LAST, "r"."c0" ASC NULLS LAST LIMIT 2)'
             in sql
         )
     if case in ("ordered_by_position", "ordered_by_renamed_int"):
         # ORDER BY 2 names k, which no later stage reads: the stage keeps it.
-        assert (
-            ' AS "e1" FROM ' in sql and " ORDER BY 2 DESC NULLS FIRST LIMIT 2)" in sql
-        )
+        assert ' AS "e1" FROM ' in sql
+        assert ' ORDER BY 2 DESC NULLS LAST, "r"."c0" ASC NULLS LAST LIMIT 2)' in sql
 
 
 @pytest.mark.parametrize("value", ["len(note)", "amount * id", "1 + amount", "note"])
-def test_an_ungrouped_stage_orders_by_no_other_value_of_its_own_select(
+def test_a_stage_orders_by_a_computed_value_of_its_own_select(
     tmp_path: Path, value: str
 ) -> None:
-    body = _TOP + f"    select id, k = {value}\n    order by k\n" + _FROM_TOP
+    body = _TOP + f"    select id, k = {value}\n    order by k, id\n" + _FROM_TOP
     status, document = emit(write(tmp_path / "p", body, contract()), body)
-    assert (status, blockers(document)) == ("BLOCKED", [SHAPE_REFUSED])
-
-
-@pytest.mark.parametrize("value", ["orders.amount", "lower(orders.note)"])
-def test_a_key_over_a_join_that_names_an_output_names_the_earlier_query(
-    tmp_path: Path, value: str
-) -> None:
-    """The way of PIE-S2102 emits here as well, where no `let` name is a key."""
-    join = "    from orders\n    left join customers on customers.id == orders.id\n"
-    select = f"    select id = orders.id, k = {value}\n"
-
-    def sent(name: str, body: str) -> tuple[str, dict[str, Any]]:
-        root = write(tmp_path / name, body, joined_contract(), JOINED_HEADER)
-        return emit(root, body)
-
-    _, refused = sent("p", f"query result:\n{join}{select}    order by k\n")
-    (told,) = refused["diagnostics"]
-    assert told["code"] == "PIE-S2102"
-    assert "compute it in an earlier query" in told["message"]
-    named = f"    let v = {value}\n    select id = orders.id, k = v\n    order by v\n"
-    assert sent("let", f"query result:\n{join}{named}")[0] == "BLOCKED"
-    way = "query result:\n    from t\n    select id, k\n    order by k\n"
-    assert sent("way", f"{way}table t:\n{join}{select}")[0] == "VERIFIED"
+    assert status == "VERIFIED", document
+    # ORDER BY 2 names k, which no later stage reads: the stage keeps it.
+    assert ' AS "e1" FROM ' in document["sql"]
+    order = ' ORDER BY 2 ASC NULLS LAST, "r"."c0" ASC NULLS LAST LIMIT 2)'
+    assert order in document["sql"]
 
 
 @pytest.mark.parametrize(
@@ -3321,19 +4417,19 @@ def test_a_key_over_a_join_that_names_an_output_names_the_earlier_query(
         ("sum(amount)", False),
     ],
 )
-def test_a_grouped_stage_that_orders_by_a_computed_output_keeps_every_column(
+def test_a_grouped_stage_that_orders_by_a_computed_output_keeps_its_column(
     tmp_path: Path, value: str, computed: bool
 ) -> None:
     body = (
         _TOP + "    group by id, amount, note\n    select:\n        id\n"
-        f"        n = count()\n        k = {value}\n    order by k\n" + _FROM_TOP
+        f"        n = count()\n        k = {value}\n    order by k, id\n" + _FROM_TOP
     )
     status, document = emit(write(tmp_path / "p", body, contract()), body)
     assert status == "VERIFIED", document
-    # The next stage reads only id; an ordering by position keeps n and k too.
+    # The next stage reads only id; an ordering by position keeps k too, and never n.
     sql = document["sql"]
-    assert sql.count(' AS "e') == (3 if computed else 1), sql
-    assert (" ORDER BY 3 ASC NULLS LAST LIMIT 2)" in sql) is computed
+    assert sql.count(' AS "e') == (2 if computed else 1), sql
+    assert (" ORDER BY 2 ASC NULLS LAST, " in sql) is computed
 
 
 @pytest.mark.parametrize(
@@ -3358,7 +4454,7 @@ def test_checked_int_filter_and_order_preserve_intermediate_bounds(
     check = where.split(" WHERE ")[1]
     assert "AS HUGEINT" in check and operator in check and "AS BIGINT)" in check
     assert order == (
-        'CAST(-CAST("r"."f6" AS HUGEINT) AS BIGINT) DESC NULLS FIRST, '
+        'CAST(-(CAST("r"."f6" AS HUGEINT)) AS BIGINT) DESC NULLS LAST, '
         '"r"."f5" ASC NULLS LAST'
     )
     assert [c["label"] for c in document["columns"]] == ["id", "amount"]
@@ -3373,7 +4469,7 @@ def test_integer_alias_order_reuses_the_typed_duckdb_output(tmp_path: Path) -> N
     assert status == "VERIFIED", document
     assert document["sql"].count(" + ") == 1
     assert document["sql"].endswith(
-        ' ORDER BY 2 ASC NULLS LAST, "r"."c0" ASC NULLS LAST'
+        ' ORDER BY 2 ASC NULLS LAST, "pietto_arrow_0"."c0" ASC NULLS LAST'
     )
 
 
@@ -3402,19 +4498,203 @@ def test_an_order_by_a_select_name_keeps_the_one_stage_sql(
     assert status == "VERIFIED", document
     assert document["sql"] == (
         f'SELECT "c0" AS "id", "c1" AS "n", upper("c2") AS "u"{column} FROM'
-        """ temp.main."pietto_arrow_0" WHERE ("c2" LIKE 'a%' ESCAPE '!')"""
+        """ temp.main."pietto_arrow_0" WHERE ("c2" LIKE 'a%')"""
         ' ORDER BY "pietto_arrow_0"."c1" ASC NULLS LAST'
     )
 
 
-@pytest.mark.parametrize("key", ["amount + id", "amount * 2 + 1", "price + 1.5"])
-def test_unsupported_duckdb_order_cannot_fall_back_to_the_field(
-    tmp_path: Path, key: str
+def test_a_nested_order_key_emits_what_a_let_of_it_emits(tmp_path: Path) -> None:
+    head = "query result:\n    from orders\n"
+    texts = []
+    for name, body in {
+        "key": f"{head}    select id\n    order by amount * 2 + 1, id\n",
+        "let": f"{head}    let k = amount * 2 + 1\n    select id\n    order by k, id\n",
+    }.items():
+        status, document = emit(write(tmp_path / name, body, contract()), body)
+        assert status == "VERIFIED", document
+        assert [c["label"] for c in document["columns"]] == ["id"]
+        texts.append(document["sql"])
+    order = texts[0].split(" ORDER BY ")[1]
+    computed, key_place = order.removesuffix(', "r"."c0" ASC NULLS LAST').split(" ASC ")
+    assert key_place == "NULLS LAST"
+    assert computed.count('"r".') == computed.count('"c')
+    unqualified = computed.replace('"r".', "")
+    assert f'{unqualified} AS "f' in texts[1]
+
+
+KEYED_QUERIES = {
+    "one": "query result:\n    from orders\n",
+    "join": "query result:\n    from orders\n"
+    "    left join customers on orders.id == customers.id\n",
+    "parameter": "query result(least: Int):\n    from orders\n"
+    "    where orders.amount > least\n",
+    "join_and_parameter": "query result(least: Int):\n    from orders\n"
+    "    inner join customers on orders.id == customers.id\n"
+    "    where orders.amount > least\n",
+}
+
+
+@pytest.mark.parametrize("query", KEYED_QUERIES)
+@pytest.mark.parametrize(
+    ("value", "admitted"),
+    [
+        ("orders.amount + orders.id", True),
+        ("orders.price * 2.0", True),
+        ("lower(orders.note)", True),
+        ("orders.amount > 3", True),
+        ("least - orders.amount", True),
+        ("1 if orders.ok else least", True),
+        ("orders.price % 1.5", False),
+    ],
+)
+def test_an_order_key_takes_what_a_select_item_takes(
+    tmp_path: Path, query: str, value: str, admitted: bool
 ) -> None:
-    body = f"query result:\n    from orders\n    select id, amount, price\n    order by {key}\n"
+    """The name of an output, and an expression that repeats an item, read the
+    item's position; any other key is written as an item is, with its fields
+    qualified, as an output may have a column's name."""
+    if "least" in value and "least" not in KEYED_QUERIES[query]:
+        value = value.replace("least", "4")
+    item = f"    select:\n        id = orders.id\n        c1 = {value}\n"
+    emitted = {}
+    for name, tail in {
+        "item": item + "    order by orders.id\n",
+        "name": item + "    order by c1 desc, orders.id\n",
+        "repeat": item + f"    order by {value} desc, orders.id\n",
+        "hidden": f"    select id = orders.id\n    order by {value} desc, orders.id\n",
+    }.items():
+        emitted[name] = _joined(tmp_path / name, KEYED_QUERIES[query] + tail)
+    if not admitted:
+        assert [blockers(document) for _, document in emitted.values()] == [
+            [("PIE-B1003", "select_expression_not_admitted")],
+            [("PIE-B1003", "select_expression_not_admitted")],
+            [("PIE-B1003", "select_expression_not_admitted")],
+            [("PIE-B1003", "order_key_not_admitted")],
+        ]
+        return
+    assert {status for status, _ in emitted.values()} == {"VERIFIED"}
+    texts = {name: document["sql"] for name, (_, document) in emitted.items()}
+    written = texts["item"].split(' AS "id", ')[1].split(' AS "c1" FROM ')[0]
+    last = ', "pietto_arrow_0"."c0" ASC NULLS LAST'
+    assert texts["name"].endswith(f" ORDER BY 2 DESC NULLS LAST{last}")
+    assert texts["repeat"] == texts["name"]
+    order = texts["hidden"].split(" ORDER BY ")[1]
+    assert order.count('"pietto_arrow_0"."c') == written.count('"c') + 1
+    assert order.replace('"pietto_arrow_0"."c', '"c') == (
+        f'{written} DESC NULLS LAST, "c0" ASC NULLS LAST'
+    )
+    reads = value.count("least") + KEYED_QUERIES[query].count("> least")
+    for _, document in emitted.values():
+        assert len(document["parameter_uses"]) == reads
+
+
+@pytest.mark.parametrize(
+    ("key", "refused"),
+    [
+        ("amount % 7", []),
+        # DuckDB fails a divisor of 0.
+        ("amount % id", []),
+        ("Float(amount) * 1.5", []),
+        ("amount * Float(1.5)", []),
+        ("price % 1.5", ["order_key_not_admitted"]),
+        ("amount * 1.5", []),
+    ],
+)
+def test_a_hidden_order_key_needs_the_proofs_of_a_select_item(
+    tmp_path: Path, key: str, refused: list[str]
+) -> None:
+    body = f"query result:\n    from orders\n    select id\n    order by {key}, id\n"
+    status, document = emit(write(tmp_path / "p", body, contract()), body)
+    assert status == ("BLOCKED" if refused else "VERIFIED")
+    assert [b["subject"]["detail"] for b in document.get("blockers", ())] == refused
+
+
+@pytest.mark.parametrize("value", ["1.5 * 2.0", "1 + 1", "7 % 2", "abs(-1)"])
+@pytest.mark.parametrize(
+    "rest",
+    [
+        "    select:\n        id\n        h = price / 2.0\n",
+        "    let k = amount + 1\n    select:\n        id\n        h = k\n",
+        "    select:\n        id\n",
+    ],
+    ids=("quotient", "let", "plain"),
+)
+def test_a_constant_is_an_item_and_an_order_key(
+    tmp_path: Path, rest: str, value: str
+) -> None:
+    head = f"query result:\n    from orders\n{rest}"
+    for name, tail in (
+        ("item", f"        v = {value}\n"),
+        ("hidden", f"    order by {value}, id\n"),
+    ):
+        body = head + tail
+        status, document = emit(write(tmp_path / name, body, contract()), body)
+        assert status == "VERIFIED", document
+
+
+# `check` names a key that is wrong, such as `lower(amount)` (PIE-S2104).
+@pytest.mark.parametrize("key", ["None is None", "year(None)"])
+def test_an_order_key_without_a_type_is_named(tmp_path: Path, key: str) -> None:
+    body = f"query result:\n    from orders\n    select id\n    order by {key}, id\n"
     status, document = emit(write(tmp_path / "p", body, contract()), body)
     assert status == "BLOCKED"
-    assert blockers(document) == [("PIE-B1003", "order_key_not_admitted")]
+    assert blockers(document) == [("PIE-B1003", "order_by_evidence_missing")]
+    (blocker,) = document["blockers"]
+    assert blocker["location"]["column"] == 14
+    assert "every part of a known type that orders" in blocker["suggestion"]
+
+
+@pytest.mark.parametrize(
+    ("key", "message", "suggestion"),
+    [
+        (
+            "round(amount, 1)",
+            "Invalid arguments for function round: write round(value) with a Decimal or Float value, "
+            "or round(value, digits) with a Decimal value and digits an Int literal from -30 to 30; `amount` is an Int, which has nothing to round",
+            "`amount` is an Int, which has nothing to round",
+        ),
+        (
+            "lower(amount)",
+            "Invalid argument type for function lower at position 1: expected Text, got Int",
+            None,
+        ),
+    ],
+)
+def test_an_order_key_that_is_a_wrong_call_is_named_at_the_call(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    key: str,
+    message: str,
+    suggestion: str | None,
+) -> None:
+    """`check` names it before the SQL is written, as a single file does. Before, `check` passed it
+    and the whole clause was blocked with `order_by_evidence_missing`."""
+    order = f"    order by {key}, id"
+    body = f"query result:\n    from orders\n    select id\n{order}\n"
+    root = write(tmp_path / "p", body, contract())
+    status, document = emit(root, body)
+    assert (status, blockers(document)) == ("BLOCKED", [])
+    assert main(["check", "--project", str(root), "--format", "json"]) == 1
+    (checked,) = json.loads(capsys.readouterr().out)["diagnostics"]
+    text = (root / "main.pietto").read_text(encoding="utf-8")
+    line = text.splitlines().index(order) + 1
+    assert checked == {
+        "code": "PIE-S2104",
+        "severity": "error",
+        "message": message,
+        "location": {
+            "path": "main.pietto",
+            "line": line,
+            "column": 14,
+            "end_line": line,
+            "end_column": 14 + len(key),
+        },
+        "suggestion": suggestion,
+        "related_locations": [],
+    }
+    assert [
+        {**found, "related_locations": []} for found in document["diagnostics"]
+    ] == [checked]
 
 
 def test_checked_int_filter_without_sort_retains_the_checked_cast(
@@ -3432,7 +4712,7 @@ def test_checked_int_filter_without_sort_retains_the_checked_cast(
 @pytest.mark.parametrize(
     "selector,key", [("amount", "-amount"), ("fee = amount + 1", "fee")]
 )
-def test_computed_order_does_not_widen_where(
+def test_a_where_takes_checked_arithmetic_beside_a_computed_order(
     tmp_path: Path, selector: str, key: str
 ) -> None:
     body = (
@@ -3440,5 +4720,343 @@ def test_computed_order_does_not_widen_where(
         f"    select id, {selector}\n    order by {key}\n"
     )
     status, document = emit(write(tmp_path / "p", body, contract()), body)
-    assert status == "BLOCKED" and "sql" not in document
-    assert ("PIE-B1003", "filter_predicate_not_admitted") in blockers(document)
+    assert status == "VERIFIED", document
+    total = 'CAST(CAST("c1" AS HUGEINT) + "c0" AS BIGINT)'
+    assert f" WHERE ({total} > CAST(3 AS BIGINT)))" in document["sql"]
+
+
+def _with_cost_bounds(low: str | None, high: str | None) -> dict[str, Any]:
+    """The typed contract whose `cost` declares bounds."""
+    document = contract(source_entry(fields=TYPED_FIELDS))
+    domain = document["sources"][0]["fields"][3]["representation"]["domain"]
+    domain.update({k: v for k, v in (("min", low), ("max", high)) if v is not None})
+    return document
+
+
+@pytest.mark.parametrize(
+    "low, high, valid",
+    (
+        ("0", None, True),
+        (None, "9999999999.99", True),
+        ("-0.01", "-0.01", True),
+        ("1", "0.99", False),
+        ("-0", None, False),
+        ("0.001", None, False),
+        ("10000000000", None, False),
+        ("1e2", None, False),
+        ("NaN", None, False),
+        ("", None, False),
+        (None, "+1", False),
+    ),
+)
+def test_a_contract_bounds_a_decimal_field_by_canonical_text(
+    tmp_path: Path, low: str | None, high: str | None, valid: bool
+) -> None:
+    body = "table result:\n    from orders\n    select cost\n"
+    root = write(tmp_path / "p", body, _with_cost_bounds(low, high), TYPED_HEADER)
+    status, document = emit(root, body)
+    if not valid:
+        assert status == "INPUT_REJECTED", document
+        return
+    assert status == "VERIFIED", document
+    # A bound is a fact of the input: no result column publishes one.
+    assert document["columns"][0]["representation"]["domain"] == {
+        "kind": "decimal",
+        "precision": 12,
+        "scale": 2,
+    }
+
+
+# DuckDB 2.0.1 takes a JOIN whose one side has no row, by the statistics or by an empty table, for
+# one without rows, although it keeps those of the other side (project_duckdb_sql.rs, NO_BOUND).
+# Orders of four customers, 1000 to 1003, and of one that is no customer. Each JOIN keeps every
+# order that it reads and finds no customer. The bounds of a sum are 0 where its values begin at 0.
+_KEPT_ORDERS = [
+    (100 * i, 1000 + i % 4 if i < 40 else 2000, "n", True, 0.5) for i in range(46)
+]
+_NO_RATE = "customers.id == orders.amount and customers.rate > 90.0"
+_KEEPING = {
+    "a relation that keeps no row": (
+        "table few:\n    from customers\n    where rate > 90.0\n    select id\n\n",
+        "    left join few on few.id == orders.amount\n",
+    ),
+    "a condition": ("", f"    left join customers on {_NO_RATE}\n"),
+    "a full JOIN": (
+        "table few:\n    from customers\n    where rate > 90.0\n    select id\n\n",
+        "    full join few on few.id == orders.amount\n    where orders.id is not None\n",
+    ),
+    "a key of no customer": (
+        "",
+        "    left join customers on customers.id == orders.amount\n"
+        "    where orders.amount == 2000\n",
+    ),
+    "a second read of an empty table": (
+        "table all_buyers:\n    from buyers\n    select id\n\n",
+        "    let a = all_buyers\n    left join a on a.id == orders.amount\n"
+        "    let b = all_buyers\n    left join b on b.id == orders.amount\n",
+    ),
+}
+_KEEPING_READERS = {
+    "sums in order": (
+        "    from kept\n    group by amount\n    select amount, n = sum(paid)\n    order by amount\n"
+    ),
+    "a condition on a sum": (
+        "    from kept\n    group by amount\n    select amount, n = sum(paid)\n    having n > 10\n"
+    ),
+    "a sum of values that one of each group computes": (
+        "    from kept\n    group by amount\n"
+        "    select amount, n = sum(o.paid for o in group if o.id >= 0)\n    having n > 10\n"
+    ),
+    "a limit": (
+        "    from numbered\n    where id == 16 or n != 100\n    select id, n\n"
+        "    order by n, id\n    limit 3\n"
+    ),
+    "any": (
+        "    from orders\n    where any(k.paid > 3 for k in kept)\n    select id\n"
+    ),
+    "not any": (
+        "    from orders\n    where not any(k.paid > 3 for k in kept)\n    select id\n"
+    ),
+    "exists": "    from orders\n    where exists kept\n    select id\n",
+}
+
+
+def _keeping(join: str, reader: str) -> str:
+    before, joined = _KEEPING[join]
+    return (
+        f"{before}table kept:\n    from orders\n{joined}"
+        "    select id = orders.id, amount = orders.amount, paid = orders.id\n\n"
+        "table numbered:\n    from kept\n    group by id\n    select id, n = count()\n\n"
+        f"table result:\n{_KEEPING_READERS[reader]}"
+    )
+
+
+def _kept_rows(join: str, reader: str) -> list[tuple[int, ...]]:
+    """The rows of the program by its definition."""
+    kept = [o for o in _KEPT_ORDERS if join != "a key of no customer" or o[1] == 2000]
+    sums = {o[1]: sum(p[0] for p in kept if p[1] == o[1]) for o in kept}
+    match reader:
+        case "a limit":
+            return [(o[0], 1) for o in kept[:3]]
+        case "any" | "exists":
+            return [(o[0],) for o in _KEPT_ORDERS]
+        case "not any":
+            return []
+    return sorted(sums.items())
+
+
+def _on_tables(
+    document: dict[str, Any], orders: Any = _KEPT_ORDERS, *, empty: bool = False
+) -> list[Any]:
+    """The rows of the SQL over tables of DuckDB, which have statistics: `orders`, and the
+    customers unless `empty`."""
+    database = pytest.importorskip("duckdb").connect(config={"temp_directory": ""})
+    fields = "c0 BIGINT, c1 BIGINT, c2 VARCHAR, c3 BOOLEAN, c4 DOUBLE"
+    database.execute(f"CREATE TEMP TABLE pietto_arrow_0({fields})")
+    database.executemany("INSERT INTO pietto_arrow_0 VALUES (?, ?, ?, ?, ?)", [*orders])
+    fields = "c5 BIGINT, c6 VARCHAR, c7 DOUBLE"
+    database.execute(f"CREATE TEMP TABLE pietto_arrow_1({fields})")
+    if not empty:
+        database.execute(
+            "INSERT INTO pietto_arrow_1 SELECT 1000 + i, 'c', i FROM range(4) t(i)"
+        )
+    return database.execute(document["sql"]).fetchall()
+
+
+@pytest.mark.parametrize(
+    "join, test, expected",
+    [
+        (
+            "inner join other on other.amount == priced.code",
+            "any(o.id == priced.code for o in orders)",
+            [(1, 2, 3), (2, 3, 1), (2, 3, 2), (2, 3, 4)],
+        ),
+        (
+            "left join other on other.amount == priced.amount",
+            'coalesce(other.note, "") == ""',
+            [(1, 2, 2), (1, 2, 4), (2, 3, 2), (2, 3, 4), (4, 5, 2), (4, 5, 4)],
+        ),
+    ],
+)
+def test_a_filter_before_a_value_keeps_the_two_reads_of_a_relation_apart(
+    tmp_path: Path, join: str, test: str, expected: list[tuple[int, int, int]]
+) -> None:
+    orders = [
+        (1, 2, "a", True, 1.0),
+        (2, 2, None, True, 1.0),
+        (3, 1, "b", True, 1.0),
+        (4, 2, None, True, 1.0),
+    ]
+    body = (
+        "table base:\n    from orders\n    select id, amount, note\n"
+        "table priced:\n    from base\n    select code = id, amount, v = id + 1\n"
+        "table result:\n    from priced\n    let other = base\n"
+        f"    {join}\n    where {test}\n    select priced.code, priced.v, partner = other.id\n"
+    )
+    status, document = emit(write(tmp_path / "p", body, contract()), body)
+    assert status == "VERIFIED", document
+    assert sorted(_on_tables(document, orders)) == expected
+
+
+@pytest.mark.parametrize("join", _KEEPING)
+@pytest.mark.parametrize("reader", _KEEPING_READERS)
+def test_rows_without_a_partner_are_counted_in_limits_sums_and_exists(
+    tmp_path: Path, join: str, reader: str
+) -> None:
+    body = _keeping(join, reader)
+    root = write(tmp_path / "p", body, joined_contract(), JOINED_HEADER)
+    status, document = emit(root, body)
+    assert status == "VERIFIED", document
+    rows = _on_tables(document, empty="empty" in join)
+    assert sorted(rows) == _kept_rows(join, reader), document["sql"]
+
+
+@pytest.mark.parametrize("join", _KEEPING)
+@pytest.mark.parametrize(
+    "shown, read",
+    (
+        ("", "len(listed.xs)"),
+        (", price = orders.price", "len(listed.xs)"),
+        (", price = orders.price", "sum(1 for o in listed.xs if o.price > 0.0)"),
+    ),
+    ids=("no captured field", "a field that nobody reads", "a field that is read"),
+)
+def test_a_captured_let_keeps_its_limit_over_rows_without_a_partner(
+    tmp_path: Path, join: str, shown: str, read: str
+) -> None:
+    """Its SQL reads the outer row only where it writes a captured field."""
+    before, _, _ = _keeping(join, "a limit").partition("table result:")
+    body = (
+        f"{before}table listed:\n    let own:\n        capture orders\n"
+        "        from numbered\n        where numbered.id == 0 or numbered.n != 100\n"
+        f"        select oid = numbered.id{shown}\n        order by numbered.id\n"
+        "        limit 2\n    from orders\n    where orders.id < 400\n"
+        "    select id, xs = collect own\n\n"
+        f"table result:\n    from listed\n    select id, n = {read}\n"
+    )
+    root = write(tmp_path / "p", body, joined_contract(), JOINED_HEADER)
+    status, document = emit(root, body)
+    assert status == "VERIFIED", document
+    rows = _on_tables(document, empty="empty" in join)
+    assert sorted(rows) == [(0, 2), (100, 2), (200, 2), (300, 2)], document["sql"]
+
+
+def test_the_first_rows_of_each_list_are_found_without_a_sort(tmp_path: Path) -> None:
+    """DuckDB keeps the first rows of each customer as it reads them. With `OFFSET 0` it numbers
+    all rows of the table in a window: slower, and more than `memory_bytes` may hold."""
+    body = (
+        "table result:\n    let own:\n        capture customers\n        from orders\n"
+        "        where orders.amount == customers.id\n        select orders.id\n"
+        "        order by id desc\n        limit 2\n    from customers\n"
+        "    select id, xs = collect own\n"
+    )
+    root = write(tmp_path / "p", body, joined_contract(), JOINED_HEADER)
+    status, document = emit(root, body)
+    assert status == "VERIFIED", document
+    ((_, plan),) = _on_tables({"sql": f"EXPLAIN {document['sql']}"})
+    assert "arg_m" in plan and "Window" not in plan, plan
+    lists = {key: [row["id"] for row in xs] for key, xs in _on_tables(document)}
+    assert lists == {1000 + i: [3600 + 100 * i, 3200 + 100 * i] for i in range(4)}
+
+
+@pytest.mark.parametrize("window", (False, True))
+def test_an_int_sum_past_64_bits_fails_over_rows_without_a_partner(
+    tmp_path: Path, window: bool
+) -> None:
+    """DuckDB chose the sum that does not look for an overflow, and the total wrapped."""
+    value = "sum(orders.amount)"
+    body = (
+        f"query result:\n    from orders\n    left join customers on {_NO_RATE}\n"
+        + (
+            f"    select:\n        id = orders.id\n        n = {value} window()\n"
+            if window
+            else f"    group by orders.note\n    select note = orders.note, n = {value}\n"
+        )
+    )
+    root = write(tmp_path / "p", body, joined_contract(), JOINED_HEADER)
+    status, document = emit(root, body)
+    assert status == "VERIFIED", document
+    duckdb = pytest.importorskip("duckdb")
+    orders = [(i, 2**62, "n", True, 0.5) for i in range(1, 6)]
+    with pytest.raises(duckdb.ConversionException, match="out of range"):
+        _on_tables(document, orders)
+
+
+@pytest.mark.parametrize(
+    "body, forms",
+    (
+        # One stage and several; a limit that a parameter gives.
+        (
+            "query result:\n    from orders\n    left join customers on customers.id == orders.amount\n"
+            "    select id = orders.id\n    order by orders.id, customers.id\n    limit 3\n",
+            [" LIMIT 3 OFFSET 0"],
+        ),
+        (
+            "query result(most: Int):\n    from orders\n"
+            f"    left join customers on {_NO_RATE}\n    group by orders.id\n"
+            "    select id = orders.id, n = sum(orders.amount)\n    order by id\n    limit most\n",
+            [
+                'CAST(sum(CASE WHEN "j9" IS NOT NULL THEN "j9" END) AS BIGINT)',
+                " LIMIT CAST($1 AS BIGINT) OFFSET 0",
+            ],
+        ),
+        # A computed argument is computed once.
+        (
+            f"query result:\n    from orders\n    left join customers on {_NO_RATE}\n"
+            "    group by orders.note\n"
+            "    select note = orders.note, n = sum(orders.amount * 2)\n",
+            ['sum(CASE WHEN "a0" IS NOT NULL THEN "a0" END)'],
+        ),
+        # Only an EXISTS without an outer field reads one row: DuckDB numbers those of another.
+        (
+            "query result:\n    from orders\n"
+            "    select:\n        id\n        a = any(c.rate > 1.0 for c in customers)\n"
+            "        b = any(c.id == orders.amount for c in customers)\n",
+            [" > CAST('1.0' AS DOUBLE)) LIMIT 1 OFFSET 0) AS \"a\"", '."c1")) AS "b"'],
+        ),
+        # DuckDB makes an anti JOIN of it, which keeps the orders without a customer.
+        (
+            "query result:\n    from orders\n"
+            "    where not any(c.id == orders.amount for c in customers)\n"
+            "    select id\n    order by id\n    limit 3\n",
+            [" LIMIT 3 OFFSET 0"],
+        ),
+        # DuckDB numbers the rows of a list that read the outer row, and would sort them all for an
+        # OFFSET. The EXISTS in it reads no outer row.
+        (
+            "table result:\n    let own:\n        capture customers\n        from orders\n"
+            "        where orders.amount == customers.id and exists buyers\n"
+            "        select orders.id\n        order by id\n        limit 3\n"
+            "    from customers\n    select id, xs = collect own\n",
+            [' NULLS LAST LIMIT 3) AS "x")', " LIMIT 1 OFFSET 0)"],
+        ),
+        (
+            "table listed:\n    let own:\n        capture customers\n        from orders\n"
+            "        select orders.id, unread = customers.id\n        order by id\n"
+            "        limit 3\n    from customers\n    select id, xs = collect own\n\n"
+            "table result:\n    from listed\n    select id, n = len(listed.xs)\n",
+            [' NULLS LAST LIMIT 3 OFFSET 0) AS "x")'],
+        ),
+        # An inner or cross JOIN and a set operation lose no row that DuckDB counts.
+        (
+            "table few:\n    from orders\n"
+            "    inner join customers on customers.id == orders.amount\n"
+            "    group by orders.id\n    select id = orders.id, n = sum(orders.amount)\n\n"
+            "table all_of:\n    union all few, few\n\n"
+            "table result:\n    from all_of\n    group by id\n    select id, n = sum(n)\n"
+            "    order by id\n    limit 3\n",
+            ['sum("j', 'sum("e', " LIMIT 3"],
+        ),
+    ),
+)
+def test_only_statements_that_keep_rows_without_a_partner_hide_bounds(
+    tmp_path: Path, body: str, forms: list[str]
+) -> None:
+    root = write(tmp_path / "p", body, joined_contract(), JOINED_HEADER)
+    status, document = emit(root, body)
+    assert status == "VERIFIED", document
+    sql = document["sql"]
+    assert [form for form in forms if form not in sql] == [], sql
+    if " LIMIT 3" in forms:
+        assert "OFFSET" not in sql and "CASE" not in sql, sql
+    assert sql.count("OFFSET 0") == sum("OFFSET 0" in form for form in forms), sql

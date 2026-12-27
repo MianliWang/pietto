@@ -70,6 +70,7 @@ fn order_item(direction: OrderDirectionIR, explicit: bool) -> Arc<WindowOrderIte
         expression: field("id"),
         direction,
         direction_is_explicit: explicit,
+        nulls_first: false,
         span: span(),
     })
 }
@@ -294,6 +295,7 @@ fn test_backend_identifier_quoting_and_escaping_differences_are_exact() {
                 expression: qualified,
                 direction: OrderDirectionIR::Desc,
                 direction_is_explicit: true,
+                nulls_first: false,
                 span: span(),
             })],
             span: span(),

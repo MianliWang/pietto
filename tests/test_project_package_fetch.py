@@ -19,7 +19,6 @@ from pathlib import Path
 import re
 import shutil
 import ssl
-import subprocess
 import sys
 import threading
 import tomllib
@@ -73,7 +72,7 @@ def _vendored(tmp_path: Path, *tree: _TreePackage) -> tuple[Path, Path, dict[str
 
 
 def _pack(directory: Path) -> bytes:
-    """The stream of a package directory, as ``package_pack.py`` writes it."""
+    """The stream of a package directory, framed without the command."""
     manifest = (directory / "pietto-package.toml").read_bytes()
     assets = tuple(
         (asset["path"], (directory / asset["path"]).read_bytes())
@@ -413,22 +412,12 @@ def test_https_fetch_places_the_missing_packages_as_vendored_by_hand(
     compiled = (packages.check(root), packages.emit(root, DIALECT, "--all"))
     assert [result[0] for result in compiled] == [0, 0]
 
-    # Run the published packer against a tree whose pins were made independently.
-    guide = Path(__file__).resolve().parents[1] / "docs/project-package.md"
-    block = re.search(
-        r"^```python\n(# package_pack\.py\b.+?)\n```$",
-        guide.read_text("utf-8"),
-        re.MULTILINE | re.DOTALL,
-    )
-    assert block is not None
-    script = tmp_path / "package_pack.py"
-    script.write_text(block[1], "utf-8")
+    # The command packs what the fixture framed and pinned independently.
     for package, pin in pins.items():
-        data = subprocess.check_output(
-            [sys.executable, "-I", str(script), str(root / package)], cwd=tmp_path
-        )
-        assert hashlib.sha256(data).hexdigest() == pin
-        (streams / pin).write_bytes(data)
+        (streams / pin).unlink()
+        assert packages.run(
+            ["package", "pack", str(root / package), "--output", str(streams / pin)]
+        ) == (0, f"{pin}\n", "")
 
     answers = {
         f"/streams/{pin}": (200, (streams / pin).read_bytes()) for pin in pins.values()

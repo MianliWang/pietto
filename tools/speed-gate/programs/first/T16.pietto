@@ -1,0 +1,19 @@
+from "binding.pietto" import source partsupp, source part, source supplier
+from "types.pietto" import relationship PartsuppPart
+
+query t16:
+    from partsupp
+    let p = part
+    inner join p on PartsuppPart(partsupp, p)
+    where:
+        p.p_brand != "Brand#45"
+        p.p_type not like "MEDIUM POLISHED%"
+        p.p_size in (49, 14, 23, 45, 19, 3, 36, 9)
+        not any(s.s_suppkey == partsupp.ps_suppkey and s.s_comment like "%Customer%Complaints%" for s in supplier)
+    group by p.p_brand, p.p_type, p.p_size
+    select:
+        p_brand = p.p_brand
+        p_type = p.p_type
+        p_size = p.p_size
+        supplier_cnt = count_distinct(partsupp.ps_suppkey)
+    order by supplier_cnt desc, p_brand, p_type, p_size

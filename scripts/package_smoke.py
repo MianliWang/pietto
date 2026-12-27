@@ -200,11 +200,11 @@ DUCKDB_QUERIES = (
             ("label", "string", True),
             ("n", "int64", False),
             ("filled", "int64", False),
-            ("total", "int64", True),
+            ("total", "int64", False),
             ("high", "int64", True),
         ],
     ),
-    ("table", "ordered", None, [(2, None), (5, None), (3, "b")], True, DUCKDB_ITEM),
+    ("table", "ordered", None, [(3, "b"), (1, "a"), (4, "a")], True, DUCKDB_ITEM),
     # Each condition of the filter drops a row that the others keep.
     (
         "query",
@@ -713,13 +713,15 @@ def _smoke_installed_lsp(
     capabilities = {
         "positionEncoding": "utf-16",
         "textDocumentSync": {"openClose": True, "change": 1},
-        "completionProvider": {},
+        "completionProvider": {"triggerCharacters": ["."]},
         "hoverProvider": True,
         "definitionProvider": True,
+        "referencesProvider": True,
         "documentSymbolProvider": True,
         "documentFormattingProvider": True,
         "workspaceSymbolProvider": True,
         "documentLinkProvider": {"resolveProvider": False},
+        "codeActionProvider": True,
     }
     expected = framed(
         {
@@ -898,7 +900,7 @@ def _smoke_installed_cli(
         project_explain_manifest
     )
     (project_explain_package / "main.pietto").write_bytes(project_explain_source)
-    # No Pietto command computes the pin: docs/project-package.md's recipe.
+    # The pin by the framing of docs/project-package.md, without the command.
     digest = hashlib.sha256(b"pietto-package-content-v1\0")
     for path, content in (
         ("pietto-package.toml", project_explain_manifest),
@@ -1384,8 +1386,8 @@ def _installed_check(wheel: Path, extra: str) -> None:
             raise SmokeFailure(f"installed PyArrow was refused: {refusal}")
         pa = arrow[0]
         if (
-            pa.__version__ != "26.0.1"
-            or importlib.metadata.version("pyarrow") != "26.0.1"
+            pa.__version__ != "27.0.0"
+            or importlib.metadata.version("pyarrow") != "27.0.0"
         ):
             raise SmokeFailure("installed PyArrow pin differs")
         dependencies["pyarrow"] = {

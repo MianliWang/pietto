@@ -178,6 +178,8 @@ fn check(kind: &str, case: &Value) -> (PyStr, PyStr) {
                     Value::Null => None,
                     other => Some(text(other).clone()),
                 },
+                fixes: Vec::new(),
+                related: Vec::new(),
             };
             let range = Range { start: Position { line: 0, character: 1 }, end: Position { line: 2, character: 3 } };
             let related = match &spec[4] {

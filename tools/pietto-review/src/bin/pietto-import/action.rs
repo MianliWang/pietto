@@ -1,7 +1,7 @@
 //! Reproduce one reviewed conversion. Only the trusted local caller decides
 //! whether to supply the digest. SQL, contracts and model output are data.
 use super::{
-    Assumption, CONTRACT, MANIFEST, R, SQL, digest,
+    CONTRACT, MANIFEST, R, SQL, digest,
     files::{self, Stage},
     hex_digest, input, prepare_for,
 };
@@ -52,12 +52,7 @@ fn observed(path: &Path, limit: usize) -> R<Value> {
     }))
 }
 
-fn convert(
-    dialect: &str,
-    args: &[&str],
-    approval: Option<&str>,
-    assumption: Assumption<'_>,
-) -> R<Value> {
+fn convert(dialect: &str, args: &[&str], approval: Option<&str>, parameters: usize) -> R<Value> {
     let [sql, database, contract, query, out] = args else {
         return Err("usage");
     };
@@ -69,14 +64,14 @@ fn convert(
     };
     let source = observed(sql, SQL)?;
     let mapping = observed(contract, CONTRACT)?;
-    let prepared = prepare_for(dialect, sql, None, database, contract, query, assumption)?;
+    let prepared = prepare_for(dialect, sql, database, contract, query, parameters)?;
     let (_, _, target) = destination(out)?;
     let compiler = pietto_review::compiler().ok_or("action_compiler")?;
     let mut reply = Value::Null;
     files::stage(out, &prepared.origin, mode, |save, project| {
         let mut files = BTreeMap::new();
         let mut hashes = BTreeMap::new();
-        prepared.write(
+        let report = prepared.write(
             &mut |name, data| {
                 if !FILES.contains(&name) || hashes.insert(name, digest(data)).is_some() {
                     return Err("action_files");
@@ -105,10 +100,8 @@ fn convert(
             "compiler_sha256":hex_digest(compiler),
             "files":hashes
         });
-        for key in ["assumed_unique", "parameter_types"] {
-            if let Some(value) = prepared.source.get(key) {
-                receipt[key] = value.clone();
-            }
+        if let Some(types) = report["source"].get("parameter_types") {
+            receipt["parameter_types"] = types.clone();
         }
         let content = serde_json::to_string_pretty(&receipt).map_err(|_| "review_json")? + "\n";
         let sha = digest(&content);
@@ -161,7 +154,7 @@ fn verify(dialect: &str, out: &Path, expected: &str) -> R<Value> {
     )
 }
 
-pub(super) fn execute(words: &[&str], assumption: Assumption<'_>) -> R<Value> {
+pub(super) fn execute(words: &[&str], parameters: usize) -> R<Value> {
     let [command, args @ ..] = words else {
         return Err("usage");
     };
@@ -170,8 +163,8 @@ pub(super) fn execute(words: &[&str], assumption: Assumption<'_>) -> R<Value> {
         return Err("usage");
     }
     match (operation, args) {
-        ("propose", args) => convert(dialect, args, None, assumption),
-        ("apply", [args @ .., sha]) => convert(dialect, args, Some(sha), assumption),
+        ("propose", args) => convert(dialect, args, None, parameters),
+        ("apply", [args @ .., sha]) => convert(dialect, args, Some(sha), parameters),
         ("verify", [out, sha]) => verify(dialect, Path::new(out), sha),
         _ => Err("usage"),
     }

@@ -74,7 +74,8 @@ the PostgreSQL ADBC driver. Pietto 0.2.7 has no `analytics` extra.
 | `pietto[arrow,interop-scipy]` | `scipy==1.18.1` | `to_scipy_csr`, `to_scipy_coo` |
 | `pietto[arrow,interop-matplotlib]` | `matplotlib==3.11.2` | `plot_line`, `plot_scatter` |
 
-Only these pins, with `pyarrow==26.0.1`, on CPython 3.13 on Linux
+This checkout uses `pyarrow==27.0.0`. The published `0.2.8` wheel
+selects `pyarrow==26.0.1`. Only the matching pins on CPython 3.13 on Linux
 x86-64 with glibc 2.28 or later, are qualified. Pietto checks no library
 version at run time. Another route extra beside an interop extra, such as
 `pietto[execute-postgres,interop-pandas]`, is expected to work because it
@@ -86,7 +87,7 @@ run, because Pietto checks no library version, but it is neither qualified
 nor tested: a result that fails the comparison of step 6 in
 [Errors](#errors) is refused with the fix to install the pinned versions, and
 a change that the comparison does not cover goes unnoticed. PyArrow must
-still be `pyarrow==26.0.1`, which `pietto[arrow]` installs: the Arrow routes
+still match the exact version that `pietto[arrow]` installs. The Arrow routes
 refuse another version with `PIE-R2002` `pyarrow_version_mismatch` (see
 [Install](execution.md#install) in the execution guide).
 
@@ -279,6 +280,8 @@ instead.
 | `Bytes` (binary) | no (F) | no (F) | no (F) | no (F) | no (F) |
 | `Date` (date32) | yes; nullable too | yes; nullable too | no (B) | no (B) | no (B) |
 | `Timestamp` (timestamp[us], no time zone) | yes; nullable too | yes; nullable too | no (B) | no (B) | no (B) |
+| `Instant` (timestamp[us, tz=UTC]) | yes; nullable too | yes; nullable too | no (B) | no (B) | no (B) |
+| `Duration` (duration[us]) | yes; nullable too | yes; nullable too | no (B) | no (B) | no (B) |
 | `Decimal` up to precision 38 (decimal128) | yes; nullable too | yes; nullable too | no (B) | no (B) | no (B) |
 | `Decimal` above precision 38 (decimal256) | yes; nullable too | no (E) | no (E) | no (E) | no (E) |
 | `UUID` (extension `arrow.uuid`) | yes, as its 16 bytes; nullable too | yes, as its 16 bytes; nullable too | no (B) | no (B) | no (B) |
@@ -305,23 +308,15 @@ same types.
 ### Refusals and fixes
 
 Each fix below is a change to the query or a call of another function. The
-query forms compile on a PostgreSQL project. A MySQL project compiles them
-too, except the two aggregate forms, which it can block (`PIE-B1004` for
-`sum(v)` of an `Int`, alone or in a `coalesce`). The DuckDB
-route compiles the forms over a field, such as `coalesce(level, 0.0)`,
-`1 if ok else 0` and `Float(v)`
-([scalar expressions](spec/duckdb-arrow-route-v1.md#scalar-expressions)). It
-blocks a call around an aggregate (`PIE-B1003`), so a plain grouped `sum` stays
-nullable there: for an `Int` field `v` write
-`v = sum(r.v for r in group if r.v is not None)`, which is 0 for a group
-without values, or use `to_pandas` or `to_polars`. With one source read and no
-joins, its `sum` also accepts a direct `Decimal(p, s)` field and returns a
-nullable `decimal128(38, s)` column.
+query forms compile on PostgreSQL, MySQL and DuckDB projects. The `sum` of a
+`Decimal(p, s)` [value](spec/duckdb-arrow-route-v1.md#decimal-sums) is a
+nullable `decimal128(P, s)` column on the DuckDB route, where `P` is `p + 19`
+but at most 38.
 
 | | Refused | Why | What to do instead |
 | --- | --- | --- | --- |
-| A | A nullable `Int` or `Bool` field in `to_numpy`; a nullable field in `to_scipy_csr` or `to_scipy_coo` | A null would make an Int array float64 with NaN, losing `2**63 - 1`, and a Bool array an object array; a sparse array has no entry for a null, because a missing entry means 0. | Make the field non-nullable in the query: `level = coalesce(level, 0.0)`. The default has the field's type: `0.0` for a `Float`, `0` for an `Int`. A grouped `sum` is nullable too: for an `Int` field `v`, write `v = coalesce(sum(v), 0)`. |
-| B | `Text`, `Date`, `Timestamp`, `Decimal` up to precision 38, `UUID` or a nested field without a decimal256 child in `to_numpy`, `to_scipy_csr`, `to_scipy_coo` or a plot; a `Float` coordinate in `to_scipy_csr` or `to_scipy_coo` | These functions return or draw only exact numeric arrays: an Int, Bool or Float array for `to_numpy`, Int coordinates and Int or Float values for `to_scipy_csr` and `to_scipy_coo`, and float64 values for a plot. | Convert the batch with `to_pandas` or `to_polars`, which keep the field's type, a `UUID` as its 16 bytes. |
+| A | A nullable `Int` or `Bool` field in `to_numpy`; a nullable field in `to_scipy_csr` or `to_scipy_coo` | A null would make an Int array float64 with NaN, losing `2**63 - 1`, and a Bool array an object array; a sparse array has no entry for a null, because a missing entry means 0. | Make the field non-nullable in the query: `level = coalesce(level, 0.0)`. The default has the field's type: `0.0` for a `Float`, `0` for an `Int`. A `sum` is [never None](language.md#a-sum-over-no-rows); a grouped `min` or `max` can be, as `v = coalesce(max(v), 0)` for an `Int` field `v`. |
+| B | `Text`, `Date`, `Timestamp`, `Instant`, `Duration`, `Decimal` up to precision 38, `UUID` or a nested field without a decimal256 child in `to_numpy`, `to_scipy_csr`, `to_scipy_coo` or a plot; a `Float` coordinate in `to_scipy_csr` or `to_scipy_coo` | These functions return or draw only exact numeric arrays: an Int, Bool or Float array for `to_numpy`, Int coordinates and Int or Float values for `to_scipy_csr` and `to_scipy_coo`, and float64 values for a plot. | Convert the batch with `to_pandas` or `to_polars`, which keep the field's type, a `UUID` as its 16 bytes. |
 | C | `Bool` in `to_scipy_csr`, `to_scipy_coo` or a plot | The same exact numeric arrays; a Bool is not an Int. | Make it an `Int` in the query: `ok = 1 if ok else 0`. |
 | D | An `Int` value beyond ±2**53 in a plot | A plot passes float64 values to Matplotlib, and float64 holds integers exactly only within ±2**53. | Convert the field in the query with `Float(n)` to accept the rounding, or filter such rows out with a `where`. |
 | E | `Decimal` above precision 38, alone or as a child of a nested field, in any function but `to_pandas` | Polars 2.2.0 cannot read decimal256 at any precision, so `to_polars` refuses it before it imports Polars; the other functions return or draw only numeric arrays. | Convert the batch with `to_pandas`, which keeps the exact type. |
@@ -334,7 +329,7 @@ a shape of at most 4096 in each dimension to `to_scipy_csr`, or of at most
 negative, outside the shape or repeated, filter the record out with a
 `where`, pass a larger shape, or give each coordinate one record,
 for example by grouping the query by both coordinate fields and writing the
-`Int` value as `coalesce(sum(v), 0)`.
+`Int` value as `sum(v)`.
 
 ## pandas
 
@@ -388,6 +383,8 @@ one column per field in field order and these dtypes:
 | decimal128(p, s) | `Decimal(p, s)` |
 | date32 | `Date` |
 | timestamp[us] | `Datetime("us")` |
+| timestamp[us, tz=UTC] | `Datetime("us", "UTC")` |
+| duration[us] | `Duration("us")` |
 | extension `arrow.uuid` | `Binary`, each value its 16 big-endian bytes |
 | `list<item: struct<...> not null>` | `List(Struct(...))`, each child mapped by this table |
 
@@ -506,7 +503,7 @@ of at most 4096 in each dimension, `matrix.tocsr()` gives the arrays that
 Each call sees one batch, so it refuses a coordinate repeated within that
 batch, but a coordinate repeated across batches is yours to handle: SciPy
 sums such entries when it adds the arrays or converts them. Group the query
-by both coordinate fields, writing an `Int` value as `coalesce(sum(v), 0)`,
+by both coordinate fields, writing an `Int` value as `sum(v)`,
 so that each coordinate has one record in the whole result.
 
 ## Matplotlib

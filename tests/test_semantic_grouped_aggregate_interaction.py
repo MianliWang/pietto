@@ -139,7 +139,7 @@ def test_no_group_aggregate_behavior_remains_distinct_from_grouped_behavior() ->
     ("projections", "expected_codes"),
     [
         (("customer_id", "total = count()"), ["PIE-S2318"]),
-        (("label = lower(status)", "total = count()"), ["PIE-S2319"]),
+        (("label = lower(status)", "total = count()"), ["PIE-S2318"]),
         (("region",), ["PIE-S2320"]),
         (("region", "count()"), ["PIE-S2313"]),
     ],
@@ -156,13 +156,15 @@ def test_grouped_projection_boundaries_remain_rejected(
 @pytest.mark.parametrize(
     ("satisfying", "expected_codes"),
     [
-        ("sum(amount) > 1000", ["PIE-S2308"]),
+        ("sum(amount) > 1000", []),
         ("missing > 0", ["PIE-S2324"]),
         ("amount > 1000", ["PIE-S2325"]),
-        ("total_amount + 1 > 1000", ["PIE-S2327"]),
+        ("total_amount + 1 > 1000", []),
+        ("missing + 1 > 1000", ["PIE-S2102"]),
+        ("amount + 1 > 1000", ["PIE-S2318"]),
     ],
 )
-def test_satisfying_selected_output_boundary_remains_fail_closed(
+def test_satisfying_reads_keys_aggregates_and_selected_outputs(
     satisfying: str,
     expected_codes: list[str],
 ) -> None:
@@ -188,7 +190,7 @@ def test_computed_satisfying_output_remains_deferred() -> None:
 
     assert _semantic_error_codes(
         _grouped_relation(projections=projections, satisfying="computed > 1000")
-    ) == ["PIE-S2319", "PIE-S2326"]
+    ) == ["PIE-S2318", "PIE-S2318", "PIE-S2326"]
 
 
 @pytest.mark.parametrize(
@@ -227,7 +229,7 @@ def test_computed_grouped_order_output_remains_deferred() -> None:
 
     assert _semantic_error_codes(
         _grouped_relation(projections=projections, order_items=("computed",))
-    ) == ["PIE-S2319", "PIE-S2321"]
+    ) == ["PIE-S2318", "PIE-S2318", "PIE-S2321"]
 
 
 @pytest.mark.parametrize(
@@ -235,7 +237,10 @@ def test_computed_grouped_order_output_remains_deferred() -> None:
     [
         ("total = sum(avg(amount))", "PIE-S2311"),
         ("total = count(count())", "PIE-S2311"),
-        ("total = sum(amount) if True else 1", "PIE-S2310"),
+        (
+            "total = sum(amount) if any(o.amount > 0 for o in orders) else 1",
+            "PIE-S2310",
+        ),
         ("total = lower(min(amount))", "PIE-S2104"),
         ("total = sum(total_amount)", "PIE-S2102"),
         # Phase 39 Slice 3 accepts "total = count(amount + tax)" semantically.

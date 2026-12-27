@@ -9,7 +9,8 @@ import pytest
 import pietto.cli as cli
 
 from _pietto_semantic_public import Checked, check, checked, output_types, relation, run
-from _pietto_semantic_messages import aggregate_argument, staging, untyped
+from _pietto_semantic_expressions import run_json
+from _pietto_semantic_messages import aggregate_argument, staging
 
 SOURCE_PREFIX = (
     "shape Order:\n"
@@ -41,52 +42,52 @@ DECIMAL_AMOUNT_PREFIX = (
         "expected_result_type",
     ),
     [
-        ("value = sum(amount + tax)", "Int", "unknown", "Int"),
-        ("value = min(amount + tax)", "Int", "unknown", "Int"),
-        ("value = max(score * weight)", "Float", "unknown", "Float"),
+        ("value = sum(amount + tax)", "Int", "non_null", "Int"),
+        ("value = min(amount + tax)", "Int", "non_null", "Int"),
+        ("value = max(score * weight)", "Float", "nullable", "Float"),
         ("value = max(-amount)", "Int", "non_null", "Int"),
-        ("value = min(price + discount)", "Decimal", "unknown", "Decimal"),
-        ("value = max(price + amount)", "Decimal", "unknown", "Decimal"),
+        ("value = min(price + discount)", "Decimal", "non_null", "Decimal"),
+        ("value = max(price + amount)", "Decimal", "non_null", "Decimal"),
         ("value = sum(+amount)", "Int", "non_null", "Int"),
         ("value = sum(-amount)", "Int", "non_null", "Int"),
-        ("value = sum(amount * tax)", "Int", "unknown", "Int"),
-        ("value = avg(score * score)", "Float", "unknown", "Float"),
-        ("value = avg(score + weight)", "Float", "unknown", "Float"),
-        ("value = avg(score * weight)", "Float", "unknown", "Float"),
+        ("value = sum(amount * tax)", "Int", "non_null", "Int"),
+        ("value = avg(score * score)", "Float", "non_null", "Float"),
+        ("value = avg(score + weight)", "Float", "nullable", "Float"),
+        ("value = avg(score * weight)", "Float", "nullable", "Float"),
         (
             "value = sum(price + price)",
             "Decimal",
-            "unknown",
+            "non_null",
             "Decimal",
         ),
         (
             "value = sum(price + discount)",
             "Decimal",
-            "unknown",
+            "non_null",
             "Decimal",
         ),
         (
             "value = sum(price + amount)",
             "Decimal",
-            "unknown",
+            "non_null",
             "Decimal",
         ),
         (
             "value = avg(price - discount)",
             "Decimal",
-            "unknown",
+            "non_null",
             "Decimal",
         ),
         (
             "value = sum(price * discount)",
             "Decimal",
-            "unknown",
+            "non_null",
             "Decimal",
         ),
         (
             "value = avg(price * price)",
             "Decimal",
-            "unknown",
+            "non_null",
             "Decimal",
         ),
     ],
@@ -107,8 +108,9 @@ def test_field_arithmetic_in_numeric_aggregates(
     (argument,) = aggregate["arguments"]
 
     assert _errors(result) == []
-    _assert_field(_schema(result)["value"], expected_result_type, "nullable")
-    _assert_field(_type(aggregate["result_type"]), expected_result_type, "nullable")
+    nullability = "non_null" if projection.startswith("value = sum") else "nullable"
+    _assert_field(_schema(result)["value"], expected_result_type, nullability)
+    _assert_field(_type(aggregate["result_type"]), expected_result_type, nullability)
     _assert_field(
         _type(argument["type"]), expected_argument_type, expected_argument_nullability
     )
@@ -130,7 +132,7 @@ def test_grouped_sum_avg_expression_arguments_are_semantically_accepted() -> Non
     assert _errors(result) == []
     assert list(schema) == ["status", "total", "average"]
     _assert_field(schema["status"], "Text", "non_null")
-    _assert_field(schema["total"], "Int", "nullable")
+    _assert_field(schema["total"], "Int", "non_null")
     _assert_field(schema["average"], "Float", "nullable")
 
 
@@ -145,7 +147,7 @@ def test_qualified_field_leaves_are_semantically_accepted() -> None:
     schema = _schema(result)
 
     assert _errors(result) == []
-    _assert_field(schema["total"], "Int", "nullable")
+    _assert_field(schema["total"], "Int", "non_null")
     _assert_field(schema["average"], "Float", "nullable")
 
 
@@ -161,10 +163,8 @@ def test_qualified_field_leaves_are_semantically_accepted() -> None:
         (
             "value = sum(price + score)",
             "sum",
-            untyped(
-                "sum",
-                "a Decimal does not mix with a Float in `+`, `-` or `*`, here Decimal and Float",
-            ),
+            "a Decimal does not mix with a Float in `+`, `-` or `*`, here Decimal and "
+            "Float; write `Float(price) + score`",
         ),
         ("value = count(1)", "count", None),
         ("value = count_distinct(len(status))", "count_distinct", None),
@@ -193,7 +193,11 @@ def test_unsupported_aggregate_expression_arguments_use_s2315(
     ("projection", "function_name", "actual_type"),
     [
         ("value = sum(lower(status))", "sum", "Text"),
-        ("value = avg(active)", "avg", "Bool"),
+        (
+            "value = avg(active)",
+            "avg",
+            "Bool; write `avg(1 if active else 0)`, where None counts as False",
+        ),
     ],
 )
 def test_known_nonnumeric_sum_avg_arguments_use_s2314(
@@ -211,8 +215,8 @@ def test_known_nonnumeric_sum_avg_arguments_use_s2314(
     assert _errors(result) == [
         (
             "PIE-S2314",
-            f"Aggregate function {function_name} expects Int, Float, or "
-            f"Decimal field argument, got {actual_type}",
+            f"Aggregate function {function_name} expects Int, Float, Decimal, "
+            f"or Duration field argument, got {actual_type}",
         )
     ]
 
@@ -233,8 +237,7 @@ _SHAPELESS_PREFIX = (
 )
 _COUNT_ARGUMENT_ERROR = (
     "PIE-S2315",
-    "Aggregate function count requires a direct field argument; "
-    "expression arguments are not supported yet",
+    aggregate_argument("count"),
 )
 
 
@@ -284,15 +287,15 @@ def test_unread_let_keeps_independent_aggregate_type_errors(grouped: bool) -> No
     ] == [
         (
             "PIE-S2314",
-            "Aggregate function min expects Int, Float, Decimal, Date, or "
-            "Timestamp field argument, got Bool",
+            "Aggregate function min expects Int, Float, Decimal, Date, Timestamp, "
+            "Duration, or Instant field argument, got Bool",
             line,
             13,
         ),
         (
             "PIE-S2314",
-            "Aggregate function max expects Int, Float, Decimal, Date, or "
-            "Timestamp field argument, got Bool",
+            "Aggregate function max expects Int, Float, Decimal, Date, Timestamp, "
+            "Duration, or Instant field argument, got Bool",
             line + 1,
             13,
         ),
@@ -328,7 +331,7 @@ def test_unread_let_keeps_independent_aggregate_type_errors(grouped: bool) -> No
             "    select:\n        kind\n        m = max(x)\n",
             (
                 "PIE-S2312",
-                "Aggregate projections cannot be mixed with non-aggregate projections without GROUP BY; group by the other fields, or select only aggregates here and add the other columns, such as a constant, in another query that reads this one with `from`",
+                "Aggregate projections cannot be mixed with non-aggregate projections without GROUP BY; group by the other fields, or select only aggregates here and add the other columns in another query that reads this one with `from`",
                 6,
                 13,
             ),
@@ -339,7 +342,7 @@ def test_unread_let_keeps_independent_aggregate_type_errors(grouped: bool) -> No
             '    select:\n        kind\n        s = string_agg(t, ",", order by x)\n',
             (
                 "PIE-S2312",
-                "Aggregate projections cannot be mixed with non-aggregate projections without GROUP BY; group by the other fields, or select only aggregates here and add the other columns, such as a constant, in another query that reads this one with `from`",
+                "Aggregate projections cannot be mixed with non-aggregate projections without GROUP BY; group by the other fields, or select only aggregates here and add the other columns in another query that reads this one with `from`",
                 6,
                 13,
             ),
@@ -349,7 +352,7 @@ def test_unread_let_keeps_independent_aggregate_type_errors(grouped: bool) -> No
             "        w = rank() window(order by x)\n",
             (
                 "PIE-S2312",
-                "Aggregate projections cannot be mixed with non-aggregate projections without GROUP BY; group by the other fields, or select only aggregates here and add the other columns, such as a constant, in another query that reads this one with `from`",
+                "Aggregate projections cannot be mixed with non-aggregate projections without GROUP BY; group by the other fields, or select only aggregates here and add the other columns in another query that reads this one with `from`",
                 5,
                 13,
             ),
@@ -413,7 +416,7 @@ def test_unread_let_keeps_independent_aggregate_type_errors(grouped: bool) -> No
             "        s = sum(concat(t, u, t))\n",
             (
                 "PIE-S2314",
-                "Aggregate function sum expects Int, Float, or Decimal field "
+                "Aggregate function sum expects Int, Float, Decimal, or Duration field "
                 "argument, got Text",
                 7,
                 13,
@@ -557,7 +560,12 @@ def test_a_let_name_inside_an_aggregate_argument_is_read_as_its_value(
         (
             "    group by status\n    select:\n        status\n"
             "        s = sum(amount, None)\n",
-            ("sum", "1", 2, 16),
+            (
+                "sum",
+                "1",
+                "2",
+                16,
+            ),
         ),
         (
             "    let nothing = None\n    select:\n        a = avg(amount, nothing)\n",
@@ -566,7 +574,7 @@ def test_a_let_name_inside_an_aggregate_argument_is_read_as_its_value(
     ],
 )
 def test_an_extra_none_argument_is_a_wrong_aggregate_arity(
-    body: str, expected: tuple[str, str, int, int]
+    body: str, expected: tuple[str, str, int | str, int]
 ) -> None:
     name, arity, count, line = expected
     diagnostics = check(
@@ -667,10 +675,10 @@ def test_projection_alias_is_not_an_aggregate_argument_leaf() -> None:
             ("PIE-S2311", "Nested aggregate avg() is not supported"),
         ),
         (
-            "value = sum(amount) if True else 1",
+            "value = sum(amount) if any(o.amount > 0 for o in orders) else 1",
             (
                 "PIE-S2310",
-                "Aggregate composition requires scalar calls or arithmetic over direct aggregates, group keys and literals; invalid composition around sum(); select the sum() under a name in one query, then compute with that name in another that reads it with `from`",
+                "An output that computes over sum() cannot hold `any(...)` over a relation; select the sum() under a name in one query, then compute with that name in another that reads it with `from`",
             ),
         ),
     ],
@@ -689,7 +697,7 @@ def test_nested_aggregate_and_composition_boundaries_remain_unchanged(
     assert _errors(result) == [expected]
 
 
-def test_direct_aggregate_inside_satisfying_still_uses_s2308() -> None:
+def test_having_takes_an_aggregate_of_an_expression() -> None:
     result = checked(
         SOURCE_PREFIX + "table aggregate_stats:\n"
         "    from orders\n"
@@ -702,12 +710,7 @@ def test_direct_aggregate_inside_satisfying_still_uses_s2308() -> None:
         "        sum(amount + tax) > 1000\n"
     )
 
-    assert _errors(result) == [
-        (
-            "PIE-S2308",
-            "Aggregate sum() is not allowed in having clause; use it only as a direct aliased select projection; `having` reads it by the name its select item gives it in a query with `group by`, such as `having total > 0` after `total = sum(x)`",
-        )
-    ]
+    assert _errors(result) == []
 
 
 @pytest.mark.parametrize(
@@ -716,12 +719,12 @@ def test_direct_aggregate_inside_satisfying_still_uses_s2308() -> None:
         (
             "postgres",
             "postgres.table",
-            'SELECT\n    CAST(SUM(CAST((CAST("amount" AS bigint) + "tax") AS pg_catalog.int8)) AS pg_catalog.int8) AS "total"\nFROM "orders"',
+            'SELECT\n    COALESCE(CAST(SUM(CAST((CAST("amount" AS bigint) + "tax") AS pg_catalog.int8)) AS pg_catalog.int8), 0) AS "total"\nFROM "orders"',
         ),
         (
             "mysql",
             "mysql.table",
-            "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    SUM((`amount` + `tax`)) AS `total`\nFROM `orders`",
+            "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    COALESCE(SUM((`amount` + `tax`)), 0) AS `total`\nFROM `orders`",
         ),
     ],
 )
@@ -829,8 +832,7 @@ def test_aggregate_let_argument_expands_each_shared_let_value_once(
     result = checked(source)
 
     messages = {
-        "PIE-S2315": "Aggregate function count requires a direct field argument; "
-        "expression arguments are not supported yet",
+        "PIE-S2315": aggregate_argument("count"),
         "PIE-S2328": "Expression exceeds the single-file let inline expansion limit "
         "of 100000 expression nodes after inlining the let bindings it reads "
         "(first at let binding a16)",
@@ -868,3 +870,54 @@ def test_unknown_row_float_remainder_leaves_a_possible_count_argument_type():
         'source items = postgres.table("items")\nquery q:\n    from items\n    select c = count(x % 2.5)\n'
     )
     assert not [item for item in result.diagnostics if item.severity == "error"]
+
+
+@pytest.mark.parametrize("mode", ["loose", "checked", "strict"])
+@pytest.mark.parametrize(
+    ("grouped", "order", "ends"),
+    [
+        (False, "placed", "end it with `id`"),
+        (False, "placed, id", None),
+        (False, "placed, region", "end it with `id`"),
+        (False, "id + 1", None),
+        (True, "9 - id desc", None),
+        (False, "placed + 1", "end it with `id`"),
+        # The rows of one group agree on `region`, so the key needs it no more.
+        (True, "placed, id", None),
+        (True, "note", None),
+        (False, "note desc", None),
+    ],
+)
+def test_string_agg_needs_an_order_whose_ties_change_no_text(
+    grouped: bool, order: str, ends: str | None, mode: str
+) -> None:
+    document = run_json(
+        "check",
+        "shape Order:\n    id: Int\n    region: Text\n    placed: Int\n    note: Text\n"
+        '    order_key = unique(id)\nsource orders: Order = postgres.table("orders")\n'
+        "query result:\n    from orders\n"
+        + ("    group by region\n" if grouped else "")
+        + "    select:\n"
+        f'        notes = string_agg(note, ",", order by {order})\n',
+        "--check-mode",
+        mode,
+    )
+    found = [
+        (item["code"], item["severity"], item["location"]["line"], item["message"])
+        for item in document["diagnostics"]
+    ]
+    shown = "its `order by`" if "+" in order else f"`order by {order}`"
+    assert found == (
+        []
+        if ends is None
+        else [
+            (
+                "PIE-S2104",
+                "error",
+                11,
+                f"Rows that tie on {shown} can change the text that "
+                "`string_agg` returns: the order ends in no unique key of its rows; "
+                f"{ends}, or order by the value itself",
+            )
+        ]
+    )

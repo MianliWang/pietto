@@ -11,6 +11,9 @@ mod forge;
 mod scripted;
 // The owner oracles' guard manifest preparations (`_pietto_execution_guard_cases.planned`).
 mod guard_fixture;
+use guard_fixture::recorded_orders;
+#[path = "../../pietto-compiled/tests/common/recorded_reliances.rs"]
+mod recorded_reliances;
 #[path = "../../pietto-ast/tests/thread_hook.rs"]
 mod thread_hook;
 
@@ -53,10 +56,11 @@ fn adbc_metadata(arrow_type: &str, dumped: Vec<(String, String)>) -> Vec<(String
 
 #[path = "binding_oracle.rs"]
 mod binding_oracle;
+#[path = "compiled_asof.rs"]
+mod compiled_asof;
 #[path = "compiled_guarded_oracle.rs"]
 mod compiled_guarded_oracle;
-#[path = "domain_oracle.rs"]
-mod domain_oracle;
+mod compiled_lookups;
 #[path = "duckdb_result_oracle.rs"]
 mod duckdb_result_oracle;
 #[path = "enumeration_oracle.rs"]
@@ -95,6 +99,8 @@ mod lowering_oracle;
 mod mysql_scripted;
 #[path = "mysql_view_oracle.rs"]
 mod mysql_view_oracle;
+#[path = "mysql_views.rs"]
+mod mysql_views;
 #[path = "native_binding_oracle.rs"]
 mod native_binding_oracle;
 #[path = "nested_oracle.rs"]
@@ -109,6 +115,8 @@ mod pg_reply_oracle;
 mod postgres_driver_selection;
 #[path = "postgres_scripted.rs"]
 mod postgres_scripted;
+#[path = "postgres_views.rs"]
+mod postgres_views;
 #[path = "projection_oracle.rs"]
 mod projection_oracle;
 #[path = "r2_inputs_oracle.rs"]
@@ -121,8 +129,6 @@ mod refinement_order;
 mod render_oracle;
 #[path = "route_facts_oracle.rs"]
 mod route_facts_oracle;
-#[path = "row_bounds_oracle.rs"]
-mod row_bounds_oracle;
 #[path = "source_observation_oracle.rs"]
 mod source_observation_oracle;
 #[path = "sqlite_result_oracle.rs"]

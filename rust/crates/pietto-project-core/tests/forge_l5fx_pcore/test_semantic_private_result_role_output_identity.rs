@@ -50,6 +50,7 @@ fn row_field(name: &str, result_role: ProjectRowResultRole) -> Arc<ProjectRowFie
             kind: ProjectResolvedTypeKind::Builtin,
             symbol: None,
             nested: None,
+            digits: Default::default(),
         }),
         nullability: ProjectRowFieldNullability::NonNull,
         field_def: None,

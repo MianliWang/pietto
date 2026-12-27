@@ -31,7 +31,7 @@ use pietto_plan::_project::project_sql_plan_verification::{
 };
 use pietto_plan::py::ProjectSQLPlanOrProjectSQLPlanUnavailable as PlanOr;
 use pietto_project_base::_project::project_compiled_schema::{
-    Address, Records, SchemaError, Value as Wire, collection_source,
+    Address, SchemaError, Value as Wire, collection_source,
 };
 use pietto_project_core::_project::model::{
     ProjectResolvedType, ProjectResolvedTypeKind, ProjectRowField, ProjectRowFieldNullability,
@@ -49,12 +49,15 @@ use pietto_qbir::_project::project_query_block_ir::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResultError {
     pub category: String,
+    /// The label of the result column whose value was refused.
+    pub column: Option<String>,
 }
 impl ResultError {
     /// py: line 22
     pub fn new(category: &str) -> Self {
         Self {
             category: category.to_owned(),
+            column: None,
         }
     }
 }
@@ -73,6 +76,14 @@ pub enum Raise {
     Other(Raised),
 }
 impl Raise {
+    /// This refusal, of a value of the result column `label`.
+    #[must_use]
+    pub fn of_column(mut self, label: &str) -> Self {
+        if let Self::Result(error) = &mut self {
+            error.column = Some(label.to_owned());
+        }
+        self
+    }
     /// `isinstance(exc, ValueError)`: all three of this crate's own classes are.
     pub fn is_value_error(&self) -> bool {
         match self {
@@ -698,12 +709,8 @@ fn truthy(value: &Wire) -> bool {
 /// carries (through the parent's result unit), its let's terminal result unit and that unit's
 /// ports, which the rebuilt S04 descriptor must name in order.
 pub fn _compiled_element(plan: &CompiledSQLPlan, port: &CompiledSQLPort) -> Result<Element, Raise> {
-    // collection_source walks the verifiers' address-keyed copy of the root's records.
-    let records: Records = (plan.ir.completed.root.records.iter())
-        .map(|(address, record)| ((**address).clone(), (**record).clone()))
-        .collect();
     let operation = collection_source(
-        &records,
+        &plan.ir.completed.root.records,
         &Wire::Address(Address::new(&port.r#ref.kind, port.r#ref.position)),
     )?;
     let mut collects = Vec::new();

@@ -37,30 +37,83 @@ pub(super) fn operand_digits(
     }
 }
 
-fn digits_of(ast: &Ast, family: &str, value: &RowValue) -> Option<Digits> {
-    // A name, of a `let` too, is an `Int` of any value.
-    let written = !matches!(
-        value,
-        RowValue::SQLStageReference(_) | RowValue::SQLOperation(_)
-    );
-    let literal = match rows::_static_literal_value(ast, value) {
-        Some((tag, PyValue::Int(number))) if written && tag == "Int" => {
+/// The digits that a Decimal literal writes: those before its point without a leading zero, and
+/// every one after it.
+pub(super) fn literal_digits(value: &PyValue) -> Option<Digits> {
+    let PyValue::Decimal(parameters::DecimalValue::Finite(number)) = value else {
+        return None;
+    };
+    let text = number.format_f();
+    let (whole, places) = text
+        .trim_start_matches('-')
+        .split_once('.')
+        .unwrap_or((&text, ""));
+    let count = |digits: &str| i64::try_from(digits.len()).ok();
+    let places = count(places)?;
+    let precision = (count(whole.trim_start_matches(['-', '0']))? + places).max(1);
+    (precision <= 65).then_some((precision, places))
+}
+
+/// The type of a Decimal slot, and whether it is one that a comparison reads.
+fn slot_digits(leaf: &ValueNode) -> Option<(Digits, bool)> {
+    let ValueNode::SQLParameter(parameter) = leaf else {
+        return None;
+    };
+    let (tag, decimal) = match parameter.r#use.slot.as_ref()? {
+        parameters::Slot::Project(slot) => (slot.tag, slot.decimal),
+        parameters::Slot::Compiled(slot) => (slot.tag, slot.decimal),
+    };
+    (tag.value() == "Decimal").then(|| (decimal.unwrap_or((65, 30)), decimal.is_none()))
+}
+
+/// The end of the CAST around a Decimal constant.
+pub(super) fn leaf_close(family: &str, leaf: &ValueNode) -> Option<String> {
+    let ((precision, scale), compared) = match leaf {
+        ValueNode::SQLLiteral(literal) => (literal_digits(&literal.value)?, false),
+        _ => slot_digits(leaf)?,
+    };
+    Some(match family {
+        "postgres" if compared => " AS pg_catalog.numeric)".to_owned(),
+        "postgres" => format!(" AS pg_catalog.numeric({precision},{scale}))"),
+        _ => format!(" AS DECIMAL({precision},{scale}))"),
+    })
+}
+
+pub(super) fn digits_of(ast: &Ast, family: &str, value: &RowValue) -> Option<Digits> {
+    let held = rows::constant_of(value)
+        .and_then(|constant| slot_digits(parameters::value_nodes(&constant).last()?));
+    if let Some((digits, _)) = held {
+        return Some(digits);
+    }
+    let item = rows::realization_of(ast, value, family);
+    // An `Int` constant has the range of any `Int`, and its value says nothing, as that of a slot,
+    // which another binding fills with another. A name, of a `let` too, has the digits of its column
+    // whatever value a slot of it holds.
+    let single = rows::proven_int_bounds(&item).is_some_and(|(low, high)| low == high)
+        && !scalars::_reads_slot(value);
+    let literal = match rows::_written_literal_value(ast, value) {
+        Some((tag, number)) if tag == "Decimal" => return literal_digits(&number),
+        Some((tag, PyValue::Int(number))) if single && tag == "Int" => {
             Some(number.decimal_unlimited())
         }
         _ => None,
     };
-    let item = rows::realization_of(ast, value, family);
     operand_digits(family, &item, literal.as_deref())
 }
 
 /// The type of `whole` integer digits and `places` decimal places over `operands`, and whether
 /// a value can pass it.
-fn fitted(whole: i64, places: i64, operands: &[Digits]) -> Option<(Digits, bool)> {
+pub(super) fn fitted(whole: i64, places: i64, operands: &[Digits]) -> Option<(Digits, bool)> {
     let most = operands
         .iter()
         .fold(MOST, |most, digits| most.max(digits.0));
     let precision = (whole + places).max(1);
     (places <= most).then_some(((precision.min(most), places), precision > most))
+}
+
+/// The decimal places of a quotient or an average of these values that no `round` takes.
+pub(super) fn own_places(values: &[Digits]) -> i64 {
+    values.iter().fold(12, |most, digits| most.max(digits.1))
 }
 
 /// The exact result of `left operator right`.
@@ -72,13 +125,19 @@ pub(super) fn arithmetic_digits(
     let (wholes, places) = match operator? {
         "*" => (whole(left) + whole(right), left.1 + right.1),
         "+" | "-" => (whole(left).max(whole(right)) + 1, left.1.max(right.1)),
+        "%" => (whole(left).min(whole(right)), left.1.max(right.1)),
+        "/" => {
+            let places = own_places(&[left, right]);
+            let carried = i64::from(places < left.1 - right.1);
+            (whole(left) + right.1 + carried, places)
+        }
         _ => return None,
     };
     fitted(wholes, places, &[left, right])
 }
 
 /// The common type of the values of a conditional, a `coalesce` or a `nullif`.
-fn branch_digits(values: &[Digits]) -> Option<(Digits, bool)> {
+pub(super) fn branch_digits(values: &[Digits]) -> Option<(Digits, bool)> {
     let whole = values.iter().map(|digits| digits.0 - digits.1).max()?;
     fitted(whole, values.iter().map(|digits| digits.1).max()?, values)
 }
@@ -186,19 +245,24 @@ pub(super) fn computed(
             arithmetic_digits(operation.original.operator(ast), [left?, right?])
         }
         ("conditional", &[when_true, _, when_false]) => branches(vec![when_true, when_false]),
+        ("cast", &[value]) => {
+            let (precision, scale) = value?;
+            let (most, places) = match &operation.original {
+                rows::RowOriginal::Project(ProjectSQLExpression::ProjectSQLCast(cast)) => {
+                    let target = ast.get(cast.expression).target;
+                    if ast.get(target).arguments.is_empty() {
+                        (precision, scale)
+                    } else {
+                        declared_decimal(ast, target)?
+                    }
+                }
+                _ => rows::_decimal_parameters(family, &operation.realization)?,
+            };
+            (scale <= places).then_some(((most, places), precision - scale > most - places))
+        }
         ("scalar_call", _) => match operation.original.callee_name()? {
             "coalesce" | "nullif" => branches(digits),
-            "round" => {
-                let value = digits.first().copied()??;
-                let places: i64 = match operation.operands.get(1) {
-                    None => 0,
-                    Some(places) => match rows::_static_literal_value(ast, places)? {
-                        (_, PyValue::Int(places)) => places.decimal_unlimited().parse().ok()?,
-                        _ => return None,
-                    },
-                };
-                rounded_digits(value, places)
-            }
+            "round" => fractions::rounded(ast, operation)?.result(ast, family),
             _ => None,
         },
         _ => None,
@@ -213,7 +277,7 @@ pub(super) fn conversion(
     operation: &SQLOperation,
 ) -> Option<(Digits, bool)> {
     let (digits, passes) = computed(ast, family, operation)?;
-    let branch = operation.kind == "conditional"
+    let branch = matches!(operation.kind.as_str(), "conditional" | "cast")
         || matches!(
             operation.original.callee_name(),
             Some("coalesce" | "nullif")
@@ -227,6 +291,11 @@ pub(super) fn conversion(
     (!branch || others.next().is_some()).then_some((digits, passes))
 }
 
+/// A Decimal `+`, `-` or `*`, which a target computes exactly.
+fn exact(ast: &Ast, operation: &SQLOperation) -> bool {
+    arithmetic(operation) && !matches!(operation.original.operator(ast), Some("/" | "%"))
+}
+
 /// A Decimal `+`, `-` or `*` that another one reads without its own conversion, which one that may
 /// not fit its type keeps.
 pub(super) fn bare<'v>(
@@ -236,11 +305,35 @@ pub(super) fn bare<'v>(
     value: &'v RowValue,
 ) -> Option<&'v Arc<SQLOperation>> {
     match value {
-        RowValue::SQLOperation(inner) if arithmetic(outer) && arithmetic(inner) => {
+        RowValue::SQLOperation(inner) if exact(ast, outer) && exact(ast, inner) => {
             (!computed(ast, family, inner).is_some_and(|c| c.1)).then_some(inner)
         }
         _ => None,
     }
+}
+
+/// The type of the exact total of fewer than 2^63 values, 19 digits more than one has, and
+/// whether a total can pass it; None where MySQL, which keeps 65 digits of a total, may clamp it.
+pub(super) fn total(family: &str, item: &Realization) -> Option<(Digits, bool)> {
+    let (precision, scale) = rows::_decimal_parameters(family, item)?;
+    if family == "mysql" && precision + 19 > 65 {
+        return None;
+    }
+    fitted(precision - scale + 19, scale, &[(precision, scale)])
+}
+
+/// A target's name of a Decimal type.
+pub(super) fn spelling(family: &str, (precision, scale): Digits) -> String {
+    if family == "postgres" {
+        format!("pg_catalog.numeric({precision}, {scale})")
+    } else {
+        format!("DECIMAL({precision},{scale})")
+    }
+}
+
+/// The cast of one `sum` of a Decimal, None for any other value.
+pub(super) fn total_cast(family: &str, item: Option<&Realization>) -> Option<String> {
+    total(family, item?).map(|(digits, _)| spelling(family, digits))
 }
 
 #[cfg(test)]

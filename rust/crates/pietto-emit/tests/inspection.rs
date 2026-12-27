@@ -7,7 +7,8 @@
 //! which read a relation that MySQL stores twice, are dropped: each read now selects all rows of that
 //! relation by its name, which this record does not hold.
 //! So is `V_join_nullsafe/inner_nulls/postgres`, whose `same_value` JOIN PostgreSQL now writes by `=`.
-//! The fixtures' MySQL facts hold the statement's optimizer hint, added by hand.
+//! The fixtures' MySQL facts hold the statement's optimizer hint and the names of shared windows, added
+//! by hand.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -143,6 +144,7 @@ fn inspections_match_the_oracle() {
         let project = s(get(&record, "project"));
         let source = &projects[&project];
         let root = base.join(number.to_string());
+        let family = s(get(source, "family"));
         let Value::Object(files) = get(source, "files") else {
             panic!("files")
         };
@@ -150,9 +152,9 @@ fn inspections_match_the_oracle() {
             let Key::Str(name) = name else { panic!("name") };
             let file = root.join(name.as_str().expect("UTF-8"));
             std::fs::create_dir_all(file.parent().expect("parent")).expect("dir");
-            std::fs::write(&file, s(text)).expect("file");
+            let text = crate::recorded_orders::source(&s(text), family == "mysql");
+            std::fs::write(&file, text).expect("file");
         }
-        let family = s(get(source, "family"));
         let policy = match s(get(source, "policy")).as_str() {
             "preserve" => ProjectSQLLiteralPolicy::PreserveLiterals,
             _ => ProjectSQLLiteralPolicy::BindSafeLiterals,

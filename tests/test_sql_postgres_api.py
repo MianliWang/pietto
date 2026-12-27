@@ -76,14 +76,23 @@ def test_sql_backend_has_no_forbidden_integration_or_runtime_features() -> None:
         "WINDOW ",
     ):
         assert sql_keyword not in source
-    # Single-file set operations are refused at check (PIE-S2334); the one
-    # UNION ALL is MySQL's FULL JOIN emulation. `server_limits.rs` writes no
-    # SQL: it reads that of files and projects.
-    writers = [path for path in paths if path.name != "server_limits.rs"]
-    written = "\n".join(path.read_text(encoding="utf-8") for path in writers)
+    # Outside the set operations of a file (`sets.rs`) the UNION ALLs are MySQL's
+    # FULL JOIN emulation, the two sides of an asof JOIN and the SELECTs of grouping sets.
+    # `server_limits.rs` writes no SQL: it reads that of files and projects.
+    # A full-line Rust comment can describe a set operation without emitting it.
+    writers = {
+        path.as_posix(): "\n".join(
+            line
+            for line in path.read_text(encoding="utf-8").splitlines()
+            if not line.lstrip().startswith("//")
+        )
+        for path in paths
+        if path.name not in ("server_limits.rs", "sets.rs")
+    }
+    written = "\n".join(writers.values())
     assert written.count("UNION") == written.count("UNION ALL")
-    assert [
-        path.as_posix()
-        for path in writers
-        if "UNION" in path.read_text(encoding="utf-8")
-    ] == ["rust/crates/pietto-sql/src/sql/mysql_relations.rs"]
+    assert sorted(path for path, code in writers.items() if "UNION" in code) == [
+        "rust/crates/pietto-sql/src/sql/grouping_sets.rs",
+        "rust/crates/pietto-sql/src/sql/latest_rows.rs",
+        "rust/crates/pietto-sql/src/sql/mysql_relations.rs",
+    ]

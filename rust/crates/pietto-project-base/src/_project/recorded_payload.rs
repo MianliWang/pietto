@@ -2,6 +2,8 @@
 //! 0.2.3 wrote a compiled description, a `pietto.compiled-execution.v1` or `.v2` payload. The
 //! fixtures that hold the oracle's descriptions keep it.
 
+use std::sync::Arc;
+
 use pyvalue::PyStr;
 use pyvalue::json::{DumpsOptions, Key, Value as Json};
 
@@ -100,10 +102,10 @@ pub fn decode(raw: &[u8]) -> Result<(Description, String), CompiledError> {
             let [address @ .., Json::Array(values)] = parts.as_slice() else {
                 return Err(refused("COMPILED_RECORD"));
             };
-            records.push(Record {
+            records.push(Arc::new(Record {
                 address: address_read(address)?,
                 values: read(values)?,
-            });
+            }));
         }
         groups.push((name.as_str().unwrap_or_default().to_owned(), records));
     }

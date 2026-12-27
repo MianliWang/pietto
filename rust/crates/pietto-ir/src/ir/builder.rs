@@ -11,8 +11,9 @@ use indexmap::IndexMap;
 use pietto_ast::ast_nodes::{
     Ast, CallExpr, Definition, DistinctClause, Expr, FromClause, GroupByClause, Id, JoinClause,
     LimitClause, LiteralValue, NameOrDotted, NamedWindowDeclaration, NodeId, NodeKind,
-    OrderByClause, Parameter, QualifyClause, SatisfyingClause, Script, SelectItem, ShapeDef,
-    ShapeItem, SourceDef, Span, TypeDef, TypeExpr, WhereClause,
+    OrderByClause, Parameter, QualifyClause, SatisfyingClause, Script, SelectItem,
+    SetOperationKind, SetOperationQuantifier, ShapeDef, ShapeItem, SourceDef, Span, TypeDef,
+    TypeExpr, WhereClause,
 };
 use pietto_semantic::py::{SourceDefOrTableDefOrQueryDef, TableDefOrQueryDef};
 use pietto_semantic::semantic::aggregates::{
@@ -20,6 +21,8 @@ use pietto_semantic::semantic::aggregates::{
     semantic_aggregate_call_name,
 };
 use pietto_semantic::semantic::analyzer::declared_digits;
+use pietto_semantic::semantic::grouping_sets::sets_of;
+use pietto_semantic::semantic::joins::_field_value_type;
 use pietto_semantic::semantic::model::{
     RowField, RowSchema, SatisfyingResultPredicateInfo, SemanticModel,
 };
@@ -30,10 +33,10 @@ use crate::ir::joins::{
     name_or_dotted_expr, report_join_invariants,
 };
 use crate::ir::lowering::{
-    EMPTY_FIELDS, Env, Fields, LetExpansions, Lowered, LoweringError, UnknownRowFields,
-    WindowInputs, lower_canonical_type_ref, lower_expr, lower_group_key_ref,
-    lower_named_window_declarations, lower_row_schema, lower_span, lower_type_ref,
-    lower_value_type, order_direction, relation_name, static_value,
+    _lower_nullability, EMPTY_FIELDS, Env, Fields, LetExpansions, Lowered, LoweringError,
+    UnknownRowFields, WindowInputs, decimal_constant, held, lower_canonical_type_ref, lower_expr,
+    lower_group_key_ref, lower_named_window_declarations, lower_row_schema, lower_span,
+    lower_type_ref, lower_value_type, order_direction, relation_name, static_value,
 };
 use crate::ir::model::*;
 
@@ -813,6 +816,7 @@ pub fn _lower_relation(
         order_by,
         limit,
         group_keys,
+        grouping_sets: sets_of(ast, definition.group_by_clause),
         result_predicate,
         qualify,
         named_windows,
@@ -820,9 +824,63 @@ pub fn _lower_relation(
             .as_ref()
             .map_or_else(Vec::new, |reads| reads.inputs.clone()),
         joins,
+        set: _lower_set(ast, definition, semantic_model)?,
     };
     report_join_invariants(ast, key, relation.__post_init__())?;
     Ok(Arc::new(relation))
+}
+
+/// The set operation that a relation of a single file stands for.
+fn _lower_set(
+    ast: &Ast,
+    definition: &Derived<'_>,
+    semantic_model: &SemanticModel,
+) -> Lowered<Option<Arc<SetIR>>> {
+    let from = semantic_model.from_resolutions.get(&definition.from_clause);
+    let Some(SourceDefOrTableDefOrQueryDef::SourceDef(source)) = from else {
+        return Ok(None);
+    };
+    let Some(set) = semantic_model.set_inputs.get(source) else {
+        return Ok(None);
+    };
+    let operands = set.operands.iter().map(|operand| {
+        let name = operand.name.raw();
+        let Some(relation) = &operand.relation else {
+            return Err(missing(name, "resolved set operand"));
+        };
+        let spelling = match relation {
+            SourceDefOrTableDefOrQueryDef::SourceDef(id) => &ast.get(*id).name,
+            SourceDefOrTableDefOrQueryDef::TableDef(id) => &ast.get(*id).name,
+            SourceDefOrTableDefOrQueryDef::QueryDef(id) => &ast.get(*id).name,
+        };
+        let schema = _relation_schema(relation, semantic_model)?;
+        // `lower_row_schema` leaves the alias of a renamed column as its canonical type.
+        let column = |field: &RowField| RowFieldIR {
+            name: field.name.clone(),
+            type_ref: lower_value_type(ast, &_field_value_type(field), semantic_model),
+            nullability: _lower_nullability(field.nullability),
+            span: None,
+        };
+        Ok(SetOperandIR {
+            source: Arc::new(RelationSourceIR {
+                target: _symbol(SymbolNamespace::Relation, spelling),
+                name: spelling.clone(),
+                span: lower_span(&ast.get(operand.name).span),
+            }),
+            columns: (schema.fields.values().enumerate())
+                .map(|(place, field)| (!operand.nulls.contains(&place)).then(|| column(field)))
+                .collect(),
+        })
+    });
+    Ok(Some(Arc::new(SetIR {
+        kind: match set.kind {
+            SetOperationKind::Union => SetKindIR::Union,
+            SetOperationKind::Intersect => SetKindIR::Intersect,
+            SetOperationKind::Except => SetKindIR::Except,
+        },
+        distinct: set.quantifier == SetOperationQuantifier::Distinct,
+        operands: operands.collect::<Lowered<_>>()?,
+    })))
 }
 
 /// py: `ir/builder.py:669`: accepted unique GROUP BY keys from semantic row facts.
@@ -840,6 +898,18 @@ pub fn _lower_group_keys(
         return Ok(Vec::new());
     };
     if join_reads.is_none() && input_schema.is_unknown {
+        if !sets_of(ast, Some(clause)).is_empty() {
+            let name = &target_symbol.name;
+            let suggestion = format!("give each source that {name} reads a shape");
+            return Err(LoweringError::Missing(_MissingSemanticFact {
+                node: clause.raw(),
+                message: format!(
+                    "SQL of subtotals over {name}, whose fields are not known, is not available; \
+                     {suggestion}"
+                ),
+                suggestion: Some(suggestion),
+            }));
+        }
         return Ok(Vec::new());
     }
     let mut group_keys = Vec::new();
@@ -853,7 +923,7 @@ pub fn _lower_group_keys(
         if let Some(value) = value
             && !matches!(value, Expr::NameExpr(_) | Expr::DottedNameExpr(_))
         {
-            group_keys.push(_require_lowered_expression(
+            group_keys.push(held(_require_lowered_expression(
                 ast,
                 value,
                 semantic_model,
@@ -863,7 +933,7 @@ pub fn _lower_group_keys(
                 Some(let_expansions),
                 None,
                 join_reads,
-            )?);
+            )?));
             continue;
         }
         let effective_key =
@@ -999,6 +1069,7 @@ pub fn _lower_order_by(
         order_by.push(Arc::new(OrderItemIR {
             expression,
             direction: _lower_order_direction(item.direction.as_deref())?,
+            nulls_first: item.null_order().is_first(),
             span: lower_span(&item.span),
         }));
     }
@@ -1091,6 +1162,7 @@ pub fn _lower_grouped_order_by(
         order_by.push(Arc::new(OrderItemIR {
             expression,
             direction: _lower_order_direction(item.direction.as_deref())?,
+            nulls_first: item.null_order().is_first(),
             span: lower_span(&item.span),
         }));
     }
@@ -1449,10 +1521,12 @@ pub fn _lower_satisfying_expression(
     };
     match expression {
         Expr::LiteralExpr(literal) => Ok(ExpressionIR::LiteralIR(Arc::new(LiteralIR {
-            value: static_value(&ast.get(literal).value),
+            value: static_value(&ast.get(literal).value.typed(&value_type.canonical_name)),
             span,
             value_type,
         }))),
+        Expr::CastExpr(cast) => decimal_constant(ast, cast, &span, &value_type)
+            .ok_or_else(|| missing(expression.raw(), "supported satisfying expression")),
         Expr::ComparisonExpr(id) => {
             let node = ast.get(id);
             let left = rec(node.left)?;

@@ -423,6 +423,7 @@ fn test_navigation_alias_and_relation_context_requirements_are_preserved() {
                     let clause = ast.push(GroupByClause {
                         span,
                         items: vec![item],
+                        grouping_sets: Vec::new(),
                     });
                     replaced(ast, relation, |query| {
                         query.group_by_clause = Some(clause);

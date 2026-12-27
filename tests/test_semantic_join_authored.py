@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any, cast
 
+import pietto.cli as cli
 import pytest
 import tempfile
 
@@ -15,8 +17,6 @@ from _pietto_semantic_join_facts import located
 from _pietto_semantic_joins import JOIN_PREFIX
 
 _MODES = ("loose", "checked", "strict")
-
-_COMPLETES = "only when an EXPLICIT_MODULES project (schema version 2) completes"
 
 
 def _graded(diagnostics: object) -> list[tuple[str, str, str, int, int]]:
@@ -140,33 +140,35 @@ def test_join_bearing_semantics_and_project_ir_are_deferred_without_global_failu
     ]
 
 
-def test_single_file_set_refusals_keep_both_operations_and_downstream_inputs() -> None:
-    semantic = check(
+def test_a_legacy_project_refuses_a_set_operation_and_each_read_of_it(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "pietto.toml").write_text(
+        'schema_version = 1\n\n[sources]\ninclude = ["*.pietto"]\n'
+    )
+    (tmp_path / "main.pietto").write_text(
         "shape Order:\n    id: Int\n"
-        "shape Customer:\n    id: Int\n"
         'source orders: Order = postgres.table("orders")\n'
-        'source customers: Customer = postgres.table("customers")\n'
-        "\nquery both:\n    union all:\n        from orders\n        from orders\n"
+        "query both:\n    union all:\n        from orders\n        from orders\n"
         "query r:\n    from both\n    select:\n        id\n"
     )
+    assert cli.main(["check", "--project", str(tmp_path), "--format", "json"]) == 1
+    document = json.loads(capsys.readouterr().out)
     completes = "only when an EXPLICIT_MODULES project (schema version 2) completes"
-    assert [
-        (item.code, item.message, item.location.line, item.location.column)
-        for item in semantic.diagnostics
-    ] == [
-        ("PIE-S2334", f"Set operations are available {completes} them.", 9, 5),
-        (
-            "PIE-S2334",
-            f"Set-operation inputs are available {completes} them: both",
-            13,
-            5,
-        ),
+    assert sorted(
+        (item["location"]["line"], item["code"], item["message"])
+        for item in document["diagnostics"]
+    ) == [
+        (5, "PIE-S2334", f"Set operations are available {completes} them."),
+        (9, "PIE-S2334", f"Set-operation inputs are available {completes} them: both"),
     ]
 
 
-def test_single_file_let_of_a_set_operation_is_refused_as_its_join_is() -> None:
-    """`let b = both` names the set operation as the JOIN of `b` reads it:
-    the JOIN reports what JOIN both reports, not a misplaced row-value let."""
+def test_single_file_let_of_a_set_operation_names_the_relation_that_a_join_reads() -> (
+    None
+):
+    """`let b = both` names the set operation as the JOIN of `b` reads it, and is no
+    row-value let."""
 
     semantic = check(
         "shape Order:\n    id: Int\n"
@@ -175,19 +177,7 @@ def test_single_file_let_of_a_set_operation_is_refused_as_its_join_is() -> None:
         "query r:\n    from orders\n    let b = both\n"
         "    inner join b on orders.id == b.id\n    select:\n        x = orders.id\n"
     )
-    completes = "only when an EXPLICIT_MODULES project (schema version 2) completes"
-    assert [
-        (item.code, item.message, item.location.line, item.location.column)
-        for item in semantic.diagnostics
-    ] == [
-        ("PIE-S2334", f"Set operations are available {completes} them.", 5, 5),
-        (
-            "PIE-S2334",
-            f"Set-operation inputs are available {completes} them: both",
-            11,
-            5,
-        ),
-    ]
+    assert semantic.diagnostics == ()
 
 
 TYPED = (
@@ -577,14 +567,11 @@ def test_unsupported_join_kinds_fail_closed_and_join_local_on_is_admitted(
         (
             "query both:\n    union all:\n        from orders\n        from orders\n"
             "query r:\n    from both\n    select:\n        id\n",
-            [
-                (f"Set operations are available {_COMPLETES} them.", 9, 5),
-                (f"Set-operation inputs are available {_COMPLETES} them: both", 13, 5),
-            ],
+            [],
         ),
     ),
 )
-def test_single_file_joins_are_admitted_and_set_refusals_remain(
+def test_single_file_joins_and_set_operations_are_admitted(
     body: str,
     expected: list[tuple[str, int, int]],
 ) -> None:
@@ -600,7 +587,6 @@ def test_single_file_joins_are_admitted_and_set_refusals_remain(
     assert [
         (item.message, item.location.line, item.location.column)
         for item in semantic.diagnostics
-        if item.code == "PIE-S2334"
     ] == expected
 
 
@@ -626,9 +612,6 @@ def test_single_file_join_binding_fields_resolve_in_each_clause(
     assert check(source, "main.pietto", "--check-mode", mode).diagnostics == ()
     # Each clause reads the field of the JOIN target.
     assert '"customer"."name"' in _sql(source, "--check-mode", mode)
-
-
-_COMPLETED = "only when an EXPLICIT_MODULES project (schema version 2) completes"
 
 
 _SELECT_ID = "    select:\n        x = orders.id\n"
@@ -690,20 +673,7 @@ _MIXED_AGGREGATE_ORDER = (
             "    from orders\n    inner join both on True\n"
             + _SELECT_ID
             + "query both:\n    union all:\n        from orders\n        from orders\n",
-            [
-                (
-                    "PIE-S2334",
-                    f"Set-operation inputs are available {_COMPLETED} them: both",
-                    20,
-                    5,
-                ),
-                (
-                    "PIE-S2334",
-                    f"Set operations are available {_COMPLETED} them.",
-                    24,
-                    5,
-                ),
-            ],
+            [],
             id="set_operation_target",
         ),
         pytest.param(
@@ -758,7 +728,7 @@ _MIXED_AGGREGATE_ORDER = (
             [
                 (
                     "PIE-S2312",
-                    "Aggregate projections cannot be mixed with non-aggregate projections without GROUP BY; group by the other fields, or select only aggregates here and add the other columns, such as a constant, in another query that reads this one with `from`",
+                    "Aggregate projections cannot be mixed with non-aggregate projections without GROUP BY; group by the other fields, or select only aggregates here and add the other columns in another query that reads this one with `from`",
                     24,
                     13,
                 ),
@@ -1149,18 +1119,6 @@ def test_single_file_join_structures_resolve_every_join_target_for_cycles() -> N
     assert _located(source) == [
         ("PIE-S2301", "Unknown relation: nowhere", 27, 5),
         ("PIE-S2301", "Unknown relation: missing", 30, 5),
-        (
-            "PIE-S2334",
-            f"Set-operation inputs are available {_COMPLETED} them: both",
-            31,
-            5,
-        ),
-        (
-            "PIE-S2334",
-            f"Set operations are available {_COMPLETED} them.",
-            39,
-            5,
-        ),
     ]
 
 
@@ -1278,7 +1236,7 @@ def test_join_analyzer_runs_fanout_refusal_after_resolving_reads(
             "separate query first; two-level route: group a first query by a "
             "unique key of each input the aggregate reads and by every other "
             "field that query selects, select an aggregate such as `count()` "
-            "in it too, then aggregate in a second query that reads `from` it",
+            "in it too, then aggregate in a second query that reads `from` it; to add a value once for each joined row instead, select `lines = count()` in that first query and sum the value times `lines`",
             23,
             13,
         )
@@ -1425,7 +1383,7 @@ def test_a_joined_mixed_aggregate_with_order_by_reports_the_mixed_projection() -
     assert _located(source) == [
         (
             "PIE-S2312",
-            "Aggregate projections cannot be mixed with non-aggregate projections without GROUP BY; group by the other fields, or select only aggregates here and add the other columns, such as a constant, in another query that reads this one with `from`",
+            "Aggregate projections cannot be mixed with non-aggregate projections without GROUP BY; group by the other fields, or select only aggregates here and add the other columns in another query that reads this one with `from`",
             24,
             13,
         ),

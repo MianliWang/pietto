@@ -126,6 +126,8 @@ def _decode_row_denominators(
             _need(item["evidence"] == [evidence], "generated operator evidence")
         elif type(evidence) is list:
             _need(item["evidence"] == evidence, "generated checked evidence")
+        elif type(evidence) is tuple and evidence[0] == "either":
+            _need(item["evidence"] in evidence[1], "generated operator evidence")
         elif type(evidence) is tuple and evidence[0] == "result":
             _need(len(item["evidence"]) == 1, "result requirement evidence")
             entry = cast(dict[str, Any], item["evidence"][0])
@@ -159,22 +161,34 @@ def _decode_row_denominators(
         ),
         key=lambda block: block["position"],
     )
+
+    def demanded(subjects, emitted):
+        """The demands name what the statement holds, and what it leaves out."""
+        if not walk["left_out"]:
+            return subjects == emitted
+        rest = iter(subjects)
+        return all(any(item == subject for subject in rest) for item in emitted)
+
     families: dict[str, list[dict[str, Any]]] = {}
     for item in originals:
         families.setdefault(item["kind"], []).append(item)
         _need(item["premises"] == [], "original requirement premises")
     _need(
-        [item["subject"] for item in families.get("scope", ())] == blocks,
+        demanded([item["subject"] for item in families.get("scope", ())], blocks),
         "scope demands do not match the emitted stage bodies",
     )
     _need(
-        [item["subject"] for item in families.get("filter", ())]
-        == sorted(walk["filters"], key=lambda filter_ref: filter_ref["position"]),
+        demanded(
+            [item["subject"] for item in families.get("filter", ())],
+            sorted(walk["filters"], key=lambda filter_ref: filter_ref["position"]),
+        ),
         "filter demands do not match the emitted predicate roots",
     )
     _need(
-        [item["subject"] for item in families.get("source_realization", ())]
-        == walk["source_definitions"],
+        demanded(
+            [item["subject"] for item in families.get("source_realization", ())],
+            walk["source_definitions"],
+        ),
         "source realization demand",
     )
     positions = sorted(
@@ -185,8 +199,12 @@ def _decode_row_denominators(
             item["subject"]["kind"] == "expression"
             for item in families.get("expression", ())
         )
-        and positions == sorted(walk["expressions"])
-        and positions == list(range(len(positions))),
+        and positions == list(range(len(positions)))
+        and (
+            positions == sorted(walk["expressions"])
+            or walk["left_out"]
+            and set(walk["expressions"]) < set(positions)
+        ),
         "expression demands do not match the decoded expressions",
     )
     stage_positions = sorted(
@@ -208,6 +226,9 @@ def _decode_row_denominators(
         if kind == "filter":
             rule = "R06"
         elif kind == "expression":
+            if walk["left_out"] and subject["position"] not in walk["expressions"]:
+                # The statement has no text of it to decode its rule from.
+                continue
             rule = walk["rules"].get(subject["position"], "R01")
         elif kind == "fixed_literal_transport":
             rule = "R04"
@@ -235,21 +256,25 @@ def _decode_row_denominators(
     ]
     allocated_result_ports = walk["result_ports"]
     _need(
-        sorted(actual_result_ports) == allocated_result_ports
-        and allocated_result_ports == list(range(len(allocated_result_ports))),
+        demanded(sorted(actual_result_ports), allocated_result_ports)
+        and sorted(actual_result_ports) == list(range(len(actual_result_ports))),
         "complete result port allocation inventory",
     )
     # Phase71 S08: each Collect read keeps S06's three COLLECTION demands (its
     # read twice, then its nested export), in read order, and only those.
     collects = walk.get("collects", [])
+    positions = [lateral["collect"]["position"] for lateral in collects]
     _need(
-        [lateral["collect"] for lateral in collects]
-        == [{"kind": "collect", "position": i} for i in range(len(collects))],
+        all(lateral["collect"]["kind"] == "collect" for lateral in collects)
+        and (
+            positions == sorted(set(positions))
+            if walk["left_out"]
+            else positions == list(range(len(collects)))
+        ),
         "Collect reads are emitted in read order",
     )
-    _need(
-        [item["subject"] for item in families.get("collection", ())]
-        == [
+    emitted = (
+        [
             subject
             for lateral in collects
             for subject in (
@@ -259,7 +284,16 @@ def _decode_row_denominators(
             )
         ]
         + [export for _collect, export in walk.get("carried_collections", ())]
-        + [entry["ref"] for entry in walk.get("unnests", ()) for _ in range(2)],
+        + [entry["ref"] for entry in walk.get("unnests", ()) for _ in range(2)]
+    )
+    _need(
+        [
+            item["subject"]
+            for item in families.get("collection", ())
+            # A read whose column nothing reads is left out, and keeps its demands.
+            if not walk["left_out"] or item["subject"] in emitted
+        ]
+        == emitted,
         "COLLECTION demands do not match the emitted Collect reads",
     )
     _need(

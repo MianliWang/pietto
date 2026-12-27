@@ -98,9 +98,13 @@ def test_qualify_over_a_source_without_a_shape_carries_its_input_reads(
                 f'    {lower} AS "e",\n'
                 '    "items"."price" AS "__pietto_qualify_0"\n'
                 'FROM "items" AS "items"\n) AS "__pietto_qualify"\nWHERE\n'
-                '    (("__pietto_qualify_0" > 1) AND ("e" <> \'x\')) AND '
+                '    (("__pietto_qualify_0" > 1) AND ("e" <> \'x\''
+                + (" COLLATE utf8mb4_0900_bin" if dialect == "mysql" else "")
+                + ")) AND "
                 '("__pietto_qualify_0" < "id")\n'
-                'ORDER BY\n    "__pietto_qualify_0" ASC',
+                "ORDER BY\n    "
+                + ('"__pietto_qualify_0" IS NULL, ' if dialect == "mysql" else "")
+                + '"__pietto_qualify_0" ASC',
                 dialect,
             ),
         }
@@ -139,3 +143,31 @@ def test_public_emit_returns_complete_qualify_sql(
         assert captured.out == "\n".join(
             f"-- {name}\n{text};\n" for name, text in sql.items()
         )
+
+
+# The derived table groups by the computed key, so the QUALIFY and the ORDER BY
+# outside it read the key whole and not its fields.
+@pytest.mark.parametrize("dialect", ("postgres", "mysql"))
+def test_qualify_and_its_order_by_read_a_computed_group_key(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], dialect: str
+) -> None:
+    path = tmp_path / "main.pietto"
+    path.write_text(
+        "shape Row:\n    id: Int\n    a: Int\n"
+        f'source rows: Row = {dialect}.table("rows")\n'
+        "query q:\n    from rows\n    let k = abs(a)\n    group by k\n"
+        "    select:\n        k\n        v = abs(k)\n        c = count()\n"
+        "    qualify rank() window(order by c) < 9 and k > 1\n"
+        "    order by v, k desc\n",
+        encoding="utf-8",
+    )
+    arguments = ["emit-sql", str(path), "--dialect", dialect, "--format", "json"]
+    assert cli.main(arguments) == 0
+    sql = json.loads(capsys.readouterr().out)["artifacts"][0]["sql"]
+    inner, _, outer = sql.replace("`", '"').partition(') AS "__pietto_qualify"')
+    _, _, group = inner.partition("GROUP BY\n")
+    assert f'    {group.strip()} AS "__pietto_qualify_1"' in inner
+    assert "__pietto_qualify_2" not in inner
+    assert '"__pietto_qualify_1" > 1' in outer
+    assert '"__pietto_qualify_1" DESC' in outer
+    assert '"a"' not in outer

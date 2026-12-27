@@ -1,12 +1,14 @@
 //! Mirror of `pietto._project.project_refinement_order` (`src/pietto/_project/project_refinement_order.py`, 174 lines; Pietto 191f0eed).
 //!
-//! Structural occurrence coordinates and explicit target NULL/direction laws.
+//! Structural occurrence coordinates and explicit NULL/direction laws.
 
 use std::cmp::Ordering;
 use std::sync::Arc;
 
+use pietto_ast::ast_nodes::NullOrder;
 use pietto_emit::_project::project_sql_emission_rows::Realization;
 use pietto_plan::_project::project_sql_emission_parameters::{DecimalValue, PyValue};
+use pietto_sql::sql::null_order::{NullOrderDialect, NullPlace, null_order_sql};
 use pyvalue::json::Value as Json;
 use pyvalue::{PyInt, PyStr};
 
@@ -35,6 +37,67 @@ pub struct Coordinate {
     /// Each (index, value) is an enclosing branch/presence condition. Inactive
     /// storage must be NULL, even when its original scalar was non-null.
     pub active: Vec<(i64, i64)>,
+}
+
+/// How a statement sorts by one key: its direction, where it puts None, and whether it may
+/// meet None, for only then does the SQL state the place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyOrder {
+    pub descending: bool,
+    pub nulls_first: bool,
+    pub nullable: bool,
+}
+
+impl KeyOrder {
+    /// An order the refinement itself adds: ascending, None last.
+    pub const ADDED: Self = Self {
+        descending: false,
+        nulls_first: false,
+        nullable: true,
+    };
+
+    /// The added order of `coordinate`; an inactive one is None whatever its scalar is.
+    pub fn added(coordinate: &Coordinate) -> Self {
+        Self {
+            nullable: coordinate.nullable || !coordinate.active.is_empty(),
+            ..Self::ADDED
+        }
+    }
+
+    /// The authored order of a key that `realization` realizes.
+    pub fn authored(
+        direction: &str,
+        nulls: NullOrder,
+        realization: &Realization,
+    ) -> Result<Self, ValueError> {
+        if !["asc", "desc"].contains(&direction) {
+            return Err(ValueError::new("REFINEMENT_ORDER_DIRECTION"));
+        }
+        Ok(Self {
+            descending: direction == "desc",
+            nulls_first: nulls.is_first(),
+            nullable: !realization.nullable_false(),
+        })
+    }
+
+    /// The SQL that places None beside the key.
+    pub fn place(self, mysql: bool) -> NullPlace {
+        let dialect = if mysql {
+            NullOrderDialect::MySql
+        } else {
+            NullOrderDialect::PostgreSql
+        };
+        null_order_sql(dialect, self.descending, self.nulls_first, self.nullable)
+    }
+
+    /// The same keys read backwards.
+    pub fn reversed(self) -> Self {
+        Self {
+            descending: !self.descending,
+            nulls_first: !self.nulls_first,
+            ..self
+        }
+    }
 }
 
 fn text(value: &str) -> Json {
@@ -91,35 +154,21 @@ pub fn integer_coordinate(address: CoordinateAddress, lower: i64, upper: i64) ->
     }
 }
 
-/// py: `_project/project_refinement_order.py:50`
-pub fn null_first(family: &str, direction: &str) -> Result<bool, ValueError> {
-    if !["postgres", "mysql"].contains(&family) || !["asc", "desc"].contains(&direction) {
-        return Err(ValueError::new("REFINEMENT_ORDER_POLICY"));
-    }
-    Ok((family == "mysql") == (direction == "asc"))
-}
-
 /// py: `_project/project_refinement_order.py:56`
 /// Strict lexicographic order with explicit NULL equality and placement.
-pub fn before<D: AsRef<str>>(
+pub fn before(
     left: &[Arc<Expr>],
     right: &[Arc<Expr>],
-    directions: &[D],
-    family: &str,
+    orders: &[KeyOrder],
 ) -> Result<Arc<Expr>, ValueError> {
-    if left.len() != right.len() || left.len() != directions.len() || left.is_empty() {
+    if left.len() != right.len() || left.len() != orders.len() || left.is_empty() {
         return Err(ValueError::new("REFINEMENT_ORDER_ARITY"));
     }
     let one = |kind: &str, a: &Arc<Expr>| Expr::new(kind, vec![Arg::Expr(a.clone())]);
     let mut alternatives = Vec::new();
     let mut prefix: Vec<Arc<Expr>> = Vec::new();
-    for ((a, b), direction) in left.iter().zip(right).zip(directions) {
-        let direction = direction.as_ref();
-        let lower_null = if null_first(family, direction)? {
-            (a, b)
-        } else {
-            (b, a)
-        };
+    for ((a, b), order) in left.iter().zip(right).zip(orders) {
+        let lower_null = if order.nulls_first { (a, b) } else { (b, a) };
         let strict = disjunction(vec![
             conjunction([
                 one("is_null", lower_null.0),
@@ -129,7 +178,7 @@ pub fn before<D: AsRef<str>>(
                 one("is_not_null", a),
                 one("is_not_null", b),
                 Expr::new(
-                    if direction == "asc" { "<" } else { ">" },
+                    if order.descending { ">" } else { "<" },
                     vec![Arg::Expr(a.clone()), Arg::Expr(b.clone())],
                 ),
             ]),
@@ -305,7 +354,7 @@ fn value_cmp(a: &PyValue, b: &PyValue) -> Ordering {
     match (a, b) {
         (PyValue::Int(a), PyValue::Int(b)) => int_cmp(a, b),
         (PyValue::Bool(a), PyValue::Bool(b)) => a.cmp(b),
-        // Original admitted C / utf8mb4_0900_bin NO PAD comparisons are exact
+        // The SQL compares under the binary collation, also a column with another one: exact
         // UTF-8/codepoint order; no normalization or trimming.
         (PyValue::Str(a), PyValue::Str(b)) => {
             a.as_surrogatepass_bytes().cmp(b.as_surrogatepass_bytes())
@@ -319,34 +368,31 @@ fn value_cmp(a: &PyValue, b: &PyValue) -> Ordering {
 
 /// py: `_project/project_refinement_order.py:152`
 /// Compare already typed components; never compare a Python tuple or hash.
-pub fn compare<D: AsRef<str>>(
+pub fn compare(
     left: &[PyValue],
     right: &[PyValue],
     coordinates: &[Coordinate],
-    directions: &[D],
-    family: &str,
+    orders: &[KeyOrder],
 ) -> Result<i32, ValueError> {
     let left = check_coordinates(left, coordinates)?;
     let right = check_coordinates(right, coordinates)?;
-    if directions.len() != coordinates.len() {
+    if orders.len() != coordinates.len() {
         return Err(ValueError::new("REFINEMENT_ORDER_ARITY"));
     }
-    for ((a, b), direction) in left.iter().zip(&right).zip(directions) {
-        let direction = direction.as_ref();
-        let first = null_first(family, direction)?;
+    for ((a, b), order) in left.iter().zip(&right).zip(orders) {
         let (a_none, b_none) = (matches!(a, PyValue::None), matches!(b, PyValue::None));
         if a_none || b_none {
             if a_none && b_none {
                 continue;
             }
-            return Ok(if a_none == first { -1 } else { 1 });
+            return Ok(if a_none == order.nulls_first { -1 } else { 1 });
         }
         let result = match value_cmp(a, b) {
             Ordering::Equal => continue,
             Ordering::Less => -1,
             Ordering::Greater => 1,
         };
-        return Ok(if direction == "asc" { result } else { -result });
+        return Ok(if order.descending { -result } else { result });
     }
     Ok(0)
 }

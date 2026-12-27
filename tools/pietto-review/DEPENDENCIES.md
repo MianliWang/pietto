@@ -3,7 +3,8 @@
 [Tools and build instructions](README.md) · [Repository notices](../../THIRD_PARTY_NOTICES.md)
 
 This workspace builds local binaries from a checkout. Installing the Python
-wheel does not install these programs or add their SQL parser to Pietto.
+wheel does not install these programs. The parser and converter that they use are
+the crate `pietto-import` of the compiler's workspace, which is in the wheel.
 
 ## Reproduce the inventory
 
@@ -27,7 +28,7 @@ to inspect the actual license and notice files for a particular build.
 
 | Direct registry dependencies | Use |
 | --- | --- |
-| `sqlparser` (only the `std` feature) | Parse selected SQL offline. The importer checks the supported subset separately. |
+| `sqlparser` (only the `std` feature) | Parse selected SQL offline. The importer checks the supported subset separately. The version is the one that `pietto-import` and `pietto-contract` pin. |
 | `serde`, `serde_json` | Read and write structured evidence. |
 | `sha2`, `hmac`, `getrandom` | Content digests, message authentication and randomness. |
 | `rustix` | Filesystem and process operations on Linux. |

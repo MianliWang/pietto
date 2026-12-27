@@ -14,14 +14,16 @@ use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use pietto_diag::errors::{Diagnostic, Severity, SourceLocation};
+use pietto_diag::errors::{Diagnostic, Severity, SourceLocation, sentence};
+use pietto_diag::python_words::{Kind, suggestion, text_literal, way};
 
 use crate::ast_nodes::{
     Ast, AuthoredJoinKind, BlockRelationDef, CallExpr, CollectRelationExpr, ConstantDef,
     Definition, Expr, FieldValue, FromClause, Id, JoinClause, LetBinding, LetRelationDef,
-    ModuleDeclarationKind, NameOrDotted, NamedWindowDeclaration, NodeId, NodeKind, QueryDef,
-    QueryLetDeclaration, QueryParameter, RelationBody, RelationshipMetadata, Script, SelectBody,
-    SelectFrom, SelectItem, Span, TableDef, TableFunctionFromClause, WindowExpr, category,
+    LiteralValue, ModelDef, ModuleDeclarationKind, NameOrDotted, NamedWindowDeclaration, NodeId,
+    NodeKind, QueryDef, QueryLetDeclaration, QueryParameter, RelationBody, RelationMembershipExpr,
+    RelationshipMetadata, Script, SelectBody, SelectFrom, SelectItem, Span, TableDef,
+    TableFunctionFromClause, WindowExpr, category,
 };
 
 macro_rules! explicit_modules {
@@ -40,7 +42,7 @@ macro_rules! in_body {
 /// planned unlock order. The messages hold in single-file, `LEGACY_FLAT` and
 /// `PACKAGE_ROOT` checks and in an `EXPLICIT_MODULES` project, which still
 /// gates the positions they name.
-pub const UNADMITTED: [(NodeKind, &str, &str); 9] = [
+pub const UNADMITTED: [(NodeKind, &str, &str); 10] = [
     (
         NodeKind::LetRelationDef,
         "PIE-S2345",
@@ -110,6 +112,16 @@ pub const UNADMITTED: [(NodeKind, &str, &str); 9] = [
             "."
         ),
     ),
+    (
+        NodeKind::GroupingSets,
+        "PIE-S2319",
+        concat!(
+            "Subtotals (`rollup`, `cube` and `grouping sets` in `group by`) are available only in \
+             single files and ",
+            explicit_modules!(),
+            "."
+        ),
+    ),
 ];
 
 /// `_LEGACY_JOIN`: the retired relationship JOIN forms, which only the
@@ -129,7 +141,7 @@ pub const LEGACY_RELATIONSHIP: (&str, &str) = (
 
 /// `_EXPLICIT_MODULES_ADMITTED`: families whose semantics exist only for
 /// `EXPLICIT_MODULES` projects.
-const EXPLICIT_MODULES_ADMITTED: [NodeKind; 8] = [
+const EXPLICIT_MODULES_ADMITTED: [NodeKind; 9] = [
     NodeKind::LetRelationDef,
     NodeKind::ValuesBody,
     NodeKind::TableFunctionFromClause,
@@ -138,6 +150,7 @@ const EXPLICIT_MODULES_ADMITTED: [NodeKind; 8] = [
     NodeKind::RelationMembershipExpr,
     NodeKind::CaptureClause,
     NodeKind::FunctionDef,
+    NodeKind::GroupingSets,
 ];
 
 /// `_BODY_ONLY`: expression families admitted only inside a FROM-based
@@ -480,21 +493,27 @@ macro_rules! to_explicit_modules {
     };
 }
 
-macro_rules! collect_suggestion {
-    () => {
-        concat!(
-            to_explicit_modules!(),
-            "; `collect(relation)` is still an ordinary function call."
+macro_rules! nested_unadmitted {
+    ($subject:literal, $flat:literal, $call:literal) => {
+        (
+            "PIE-S2801",
+            concat!(
+                $subject,
+                " available only in ",
+                explicit_modules!(),
+                ". ",
+                to_explicit_modules!(),
+                $flat,
+                $call
+            ),
+            concat!(to_explicit_modules!(), $flat, $call),
         )
     };
-}
-
-macro_rules! unnest_suggestion {
-    () => {
-        concat!(
-            to_explicit_modules!(),
-            "; a module that defines its own `unnest` keeps an ordinary function call."
-        )
+    ($subject:literal, $call:literal) => {
+        [
+            nested_unadmitted!($subject, "", $call),
+            nested_unadmitted!($subject, ", or join the rows and read them flat", $call),
+        ]
     };
 }
 
@@ -505,28 +524,17 @@ macro_rules! constant_parameter_hint {
     };
 }
 
-/// `_COLLECT_UNADMITTED` (D71.01): `(code, message, suggestion)`.
-const COLLECT_UNADMITTED: (&str, &str, &str) = (
-    "PIE-S2801",
-    concat!(
-        "Collect relation reads are available only in ",
-        explicit_modules!(),
-        ". ",
-        collect_suggestion!()
-    ),
-    collect_suggestion!(),
+/// `_COLLECT_UNADMITTED` (D71.01): `(code, message, suggestion)` in a `schema_version = 1`
+/// project, which has no JOIN to read the rows flat with, and in a single file.
+const COLLECT_UNADMITTED: [(&str, &str, &str); 2] = nested_unadmitted!(
+    "Collect relation reads are",
+    "; `collect(relation)` is still an ordinary function call."
 );
 
-/// `_UNNEST_UNADMITTED` (D71.02).
-const UNNEST_UNADMITTED: (&str, &str, &str) = (
-    "PIE-S2801",
-    concat!(
-        "Unnest is available only in ",
-        explicit_modules!(),
-        ". ",
-        unnest_suggestion!()
-    ),
-    unnest_suggestion!(),
+/// `_UNNEST_UNADMITTED` (D71.02), as [`COLLECT_UNADMITTED`].
+const UNNEST_UNADMITTED: [(&str, &str, &str); 2] = nested_unadmitted!(
+    "Unnest is",
+    "; a module that defines its own `unnest` keeps an ordinary function call."
 );
 
 /// `_SINGLE_FILE_PARAMETER` (Phase73 C8): `_UNADMITTED[QueryParameter]` with
@@ -543,10 +551,26 @@ const SINGLE_FILE_PARAMETER: (&str, &str, &str) = (
     constant_parameter_hint!(),
 );
 
+/// The refusal of `by` in a call that takes no keys.
+pub const BY_OUTSIDE_TOTAL: &str = "`by` in a call names the group keys of `total(measure, by key)`; \
+                                no other call takes it";
+
+/// The refusal of a model in a `schema_version = 1` project, and its hint.
+const FLAT_MODEL: &str = "A `schema_version = 1` project has no models.";
+const FLAT_MODEL_HINT: &str =
+    "Set `schema_version = 2` in pietto.toml; its modules declare, export and import models.";
+
 /// The refusal of a constant in a `schema_version = 1` project, and its hint.
 const FLAT_CONSTANT: &str = "A `schema_version = 1` project has no top-level constants.";
 const FLAT_CONSTANT_HINT: &str =
     "Set `schema_version = 2` in pietto.toml; its modules declare, export and import constants.";
+
+/// The refusal of a flag of subtotals in a `schema_version = 1` project.
+const FLAT_FLAG: &str = concat!(
+    "The flags of subtotals (`grouping` and `grouping_id`) are available only in single files and ",
+    explicit_modules!(),
+    "."
+);
 
 /// `_NOW_ALLOWED`: the positions a `now()` call stands in.
 const NOW_ALLOWED: [&str; 3] = ["select_items", "where_clause", "join_filters"];
@@ -574,6 +598,90 @@ const NOW_REFUSED: [(&str, &str); 4] = [
         "`now()` cannot be in a field derive, which reads one stored row; select `now()` in a query",
     ),
 ];
+
+/// Before type checking, the visible inputs must declare exactly one field of this name.
+fn text_field(
+    ast: &Ast,
+    script: Id<Script>,
+    body: Body,
+    read: &RelationMembershipExpr,
+) -> Option<String> {
+    let SelectFrom::FromClause(from) = body.input(ast) else {
+        return None;
+    };
+    let name = &read.relation_name;
+    if body
+        .naming_declarations(ast)
+        .iter()
+        .any(|&id| ast.get(id).name == *name)
+    {
+        return None;
+    }
+    let declared = |name: &str| {
+        let mut matches = ast
+            .get(script)
+            .definitions
+            .iter()
+            .filter(|item| ast.node(item.raw()).text_field("name") == Some(name));
+        let &item = matches.next()?;
+        matches.next().is_none().then_some(item)
+    };
+    let joins = body
+        .join_clauses(ast)
+        .iter()
+        .map(|&id| ast.get(id))
+        .filter(|join| (join.span.line, join.span.column) < (read.span.line, read.span.column))
+        .map(|join| join.uses_named_input.then_some(&join.target_relation_name));
+    let mut found = false;
+    for input in std::iter::once(Some(&ast.get(from).source_name)).chain(joins) {
+        let Definition::SourceDef(source) = declared(input?)? else {
+            return None;
+        };
+        let Definition::ShapeDef(shape) = declared(ast.get(source).shape_name.as_deref()?)? else {
+            return None;
+        };
+        for id in ast.get(shape).fields() {
+            let field = ast.get(id);
+            if field.name == *name {
+                if found || ast.get(field.type_expr).name != "Text" {
+                    return None;
+                }
+                found = true;
+            }
+        }
+    }
+    found.then(|| name.clone())
+}
+
+/// The way for `"a" in t` and `"a" not in t`, a part of a text for Python: `in t` reads the relation
+/// `t` here.
+#[must_use]
+pub fn text_membership_way(
+    ast: &Ast,
+    script: Id<Script>,
+    body: Option<Body>,
+    raw: NodeId,
+) -> Option<String> {
+    let read = ast.get(ast.cast::<RelationMembershipExpr>(raw)?);
+    let Expr::LiteralExpr(literal) = read.value else {
+        return None;
+    };
+    let LiteralValue::Str(text) = &ast.get(literal).value else {
+        return None;
+    };
+    let field = body.and_then(|body| text_field(ast, script, body, read));
+    let operands = [text_literal(text), field];
+    let word = if read.negated {
+        "not in text"
+    } else {
+        "in text"
+    };
+    let mut text = way(Kind::Operator, word, "", &operands)?.text;
+    if operands[1].is_none() {
+        text.push_str("; `contains` needs a Text value");
+    }
+    Some(text)
+}
 
 /// `_diagnostic`: an error at `span`.
 fn diagnostic(code: &str, message: &str, span: &Span, suggestion: Option<&str>) -> Arc<Diagnostic> {
@@ -636,7 +744,11 @@ fn callee_is(ast: &Ast, callee: NameOrDotted, names: &[&str]) -> bool {
 /// Unnest let, in source order: their spellings outside an
 /// `EXPLICIT_MODULES` project (D71.01, D71.05).
 #[must_use]
-pub fn nested_relation_syntax_diagnostics(ast: &Ast, script: Id<Script>) -> Vec<Arc<Diagnostic>> {
+pub fn nested_relation_syntax_diagnostics(
+    ast: &Ast,
+    script: Id<Script>,
+    single_file: bool,
+) -> Vec<Arc<Diagnostic>> {
     let user_functions: BTreeSet<String> = ast
         .get(script)
         .definitions
@@ -650,7 +762,7 @@ pub fn nested_relation_syntax_diagnostics(ast: &Ast, script: Id<Script>) -> Vec<
     let mut pending = vec![(FieldValue::Node(script.raw()), ())];
     while let Some((raw, ())) = pop_node(&mut pending) {
         if let Some(id) = ast.cast::<CollectRelationExpr>(raw) {
-            let (code, message, suggestion) = COLLECT_UNADMITTED;
+            let (code, message, suggestion) = COLLECT_UNADMITTED[usize::from(single_file)];
             found.push(diagnostic(
                 code,
                 message,
@@ -658,7 +770,7 @@ pub fn nested_relation_syntax_diagnostics(ast: &Ast, script: Id<Script>) -> Vec<
                 Some(suggestion),
             ));
         } else if let Some(body) = Body::of(ast, raw) {
-            let (code, message, suggestion) = UNNEST_UNADMITTED;
+            let (code, message, suggestion) = UNNEST_UNADMITTED[usize::from(single_file)];
             found.extend(
                 unnest_lets(ast, body, &user_functions)
                     .into_iter()
@@ -751,10 +863,10 @@ pub fn unadmitted_syntax_diagnostics(
     let mut found = if explicit_modules {
         Vec::new()
     } else {
-        nested_relation_syntax_diagnostics(ast, script)
+        nested_relation_syntax_diagnostics(ast, script, single_file)
     };
     found.extend(now_position_diagnostics(ast, script, hooks));
-    let mut pending = vec![(FieldValue::Node(script.raw()), false)];
+    let mut pending = vec![(FieldValue::Node(script.raw()), None::<Body>)];
     while let Some((raw, body)) = pop_node(&mut pending) {
         let kind = ast.kind(raw);
         if let (Some(&(_, code, message)), Some(span)) = (
@@ -763,8 +875,8 @@ pub fn unadmitted_syntax_diagnostics(
         ) {
             let admitted = explicit_modules
                 && explicit_modules_admits(kind)
-                && (body || !BODY_ONLY.contains(&kind))
-                || single_file && kind == NodeKind::FunctionDef;
+                && (body.is_some() || !BODY_ONLY.contains(&kind))
+                || single_file && matches!(kind, NodeKind::FunctionDef | NodeKind::GroupingSets);
             // A recursive let lowers to auxiliary lets and/or VALUES. Only the
             // outer let was written. Report its own admission error once.
             let generated = span.occurrence != 0
@@ -774,9 +886,26 @@ pub fn unadmitted_syntax_diagnostics(
                     let (code, message, hint) = SINGLE_FILE_PARAMETER;
                     found.push(diagnostic(code, message, span, Some(hint)));
                 } else {
-                    found.push(diagnostic(code, message, span, None));
+                    let way = text_membership_way(ast, script, body, raw);
+                    let message = way.as_ref().map_or_else(
+                        || message.to_owned(),
+                        |way| format!("{message} {}", sentence(way)),
+                    );
+                    let way = way.as_deref().and_then(suggestion);
+                    found.push(diagnostic(code, &message, span, way));
                 }
             }
+        }
+        if let Some(id) = (ast.cast::<ModelDef>(raw)).filter(|_| !single_file && !explicit_modules)
+        {
+            let name = &ast.get(id).name_span;
+            let message = format!("{FLAT_MODEL} {FLAT_MODEL_HINT}");
+            found.push(diagnostic(
+                "PIE-S2901",
+                &message,
+                name,
+                Some(FLAT_MODEL_HINT),
+            ));
         }
         if let Some(id) =
             (ast.cast::<ConstantDef>(raw)).filter(|_| !single_file && !explicit_modules)
@@ -802,6 +931,22 @@ pub fn unadmitted_syntax_diagnostics(
             found.push(diagnostic(code, message, &ast.get(id).span, None));
         } else if let Some(id) = ast.cast::<CallExpr>(raw) {
             let call = ast.get(id);
+            if !single_file
+                && !explicit_modules
+                && callee_is(ast, call.callee, &["grouping", "grouping_id"])
+            {
+                found.push(diagnostic("PIE-S2319", FLAT_FLAG, &call.span, None));
+            }
+            if let Some(by) = call.by
+                && !callee_is(ast, call.callee, &["total"])
+            {
+                found.push(diagnostic(
+                    "PIE-S2908",
+                    BY_OUTSIDE_TOTAL,
+                    &ast.get(by).span,
+                    None,
+                ));
+            }
             if !call.aggregate_order_by.is_empty()
                 && !callee_is(ast, call.callee, &["string_agg", "first", "last"])
             {
@@ -840,7 +985,11 @@ pub fn unadmitted_syntax_diagnostics(
         {
             found.extend(excess_relation_lets(ast, ast.get(id)));
         }
-        let body = (body || Body::admits(kind)) && kind != NodeKind::TypeExpr;
+        let body = match kind {
+            NodeKind::TypeExpr => None,
+            _ if Body::admits(kind) => Body::of(ast, raw),
+            _ => body,
+        };
         let header = if explicit_modules && admitted_header(ast, raw) {
             header_parameters(ast, raw)
         } else {

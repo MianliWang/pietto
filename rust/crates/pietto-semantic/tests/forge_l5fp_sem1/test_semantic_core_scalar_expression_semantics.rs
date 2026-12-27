@@ -31,13 +31,19 @@ fn test_nested_null_arithmetic_errors_need_no_semantic_replay() {
         }
         let source = source(&value);
         let (_, _, result) = forge::analyze(&source, "core.pietto");
-        let column = source
-            .lines()
-            .last()
-            .unwrap()
-            .find("trim(None / d)")
-            .unwrap()
-            + 1;
+        let line = source.lines().last().unwrap();
+        let expected: Vec<_> = (line.match_indices("trim("))
+            .map(|(column, _)| {
+                (
+                    "PIE-S2104".to_owned(),
+                    "Invalid argument type for function trim at position 1: expected Text, got Decimal"
+                        .to_owned(),
+                    7,
+                    i64::try_from(column + 1).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(expected.len(), depth + 1);
         let located: Vec<(String, String, i64, i64)> = result
             .diagnostics
             .iter()
@@ -50,17 +56,7 @@ fn test_nested_null_arithmetic_errors_need_no_semantic_replay() {
                 )
             })
             .collect();
-        assert_eq!(
-            located,
-            [(
-                "PIE-S2104".to_owned(),
-                "Invalid argument type for function trim at position 1: expected Text, got numeric"
-                    .to_owned(),
-                7,
-                i64::try_from(column).unwrap(),
-            )],
-            "depth {depth}"
-        );
+        assert_eq!(located, expected, "depth {depth}");
     }
 }
 

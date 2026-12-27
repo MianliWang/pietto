@@ -1,0 +1,39 @@
+shape Nation:
+    n_nationkey: Int
+    n_name: Text
+    nation_key = unique(n_nationkey)
+
+shape Customer:
+    c_custkey: Int
+    c_nationkey: Int
+    c_mktsegment: Text
+    customer_key = unique(c_custkey)
+
+shape Order:
+    o_orderkey: Int
+    o_custkey: Int
+    o_totalprice: Decimal(15, 2)
+    o_orderdate: Date
+    o_orderpriority: Text
+    order_key = unique(o_orderkey)
+
+shape Line:
+    l_orderkey: Int
+    l_linenumber: Int
+    l_quantity: Decimal(15, 2)
+    l_extendedprice: Decimal(15, 2)
+    l_discount: Decimal(15, 2)
+    l_shipmode: Text
+    line_key = unique(l_orderkey, l_linenumber)
+
+relationship LineOrder(l: Line, o: Order):
+    l.l_orderkey == o.o_orderkey
+
+relationship OrderCustomer(o: Order, c: Customer):
+    o.o_custkey == c.c_custkey
+
+relationship CustomerNation(c: Customer, n: Nation):
+    c.c_nationkey == n.n_nationkey
+
+export shape Nation, shape Customer, shape Order, shape Line
+export relationship LineOrder, relationship OrderCustomer, relationship CustomerNation

@@ -120,7 +120,7 @@ fn public_call(
             Value::Object(Instance::MySQLDeploymentPremise(Arc::new(
                 MySQLDeploymentPremise {
                     schemas: names(&[]),
-                    verify_keys: pietto_execution::py::Value::Bool(false),
+                    verify: pietto_execution::py::Value::Str("trust".into()),
                 },
             ))),
         )
@@ -138,7 +138,7 @@ fn public_call(
             Value::Object(Instance::PostgresDeploymentPremise(Arc::new(
                 PostgresDeploymentPremise {
                     schemas: names(&["pg_catalog"]),
-                    verify_keys: pietto_execution::py::Value::Bool(false),
+                    verify: pietto_execution::py::Value::Str("trust".into()),
                 },
             ))),
         )
@@ -164,6 +164,7 @@ fn public_call(
             &stable,
             &none,
             &none,
+            &Value::None,
             &supported(),
         )
         .map(|handle| handle.close()),

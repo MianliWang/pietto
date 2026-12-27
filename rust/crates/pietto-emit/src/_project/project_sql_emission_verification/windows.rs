@@ -2,6 +2,7 @@
 
 use super::*;
 use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLCountRead;
+use pietto_semantic::semantic::window_semantics::WindowFrameExclusion as Exclusion;
 
 /// py: `_project/project_sql_emission_verification.py:2329`
 /// Independently re-derive one window result's own physical realization.
@@ -26,7 +27,7 @@ pub fn _window_result_realization(
             return Err("aggregate window argument");
         };
         let argument = reads.first().map(|read| read.realization().as_ref());
-        return _aggregate_result_realization(family, function, argument, retained, true);
+        return _aggregate_result_realization(family, function, argument, None, retained);
     }
     if windowing::RANKING.contains(&function) || function == "ntile" {
         if tag != "Int" || !matches!(nullable, BoolOrStr::Bool(false)) {
@@ -193,7 +194,7 @@ pub fn resolved_window_value_result(
                 Value::Int(current.max(width.into())),
             );
         }
-        return Ok(Realization::new(tag, storage, nullable, domain, None));
+        return Ok(Realization::new(tag, storage, nullable, domain, None).from_texts([carrier]));
     }
     if tag != "Int" {
         return Ok(Realization::new(
@@ -808,15 +809,38 @@ pub fn _verify_window_column(
         || grouping::mysql_widened_extremum(family, function, control_realization)
     {
         Some("SIGNED".to_owned())
-    } else if function == "sum"
-        && family == "postgres"
-        && !grouping::float_argument(control_realization)
-    {
-        grouping::result_cast(family, function, control_realization, true)
+    } else if function == "sum" {
+        match control_realization.map(|argument| argument.tag.as_str()) {
+            Some("Int" | "Duration") if family == "postgres" => Some("pg_catalog.int8".to_owned()),
+            _ => decimals::total_cast(family, control_realization),
+        }
     } else {
         None
     };
     if column.argument_cast != argument_cast || column.result_cast != result_cast {
+        return Ok(false);
+    }
+    // A sum that has a value in each row finds one to add where the frame holds its own row.
+    let own_row = (column.specification.frame.as_ref()).is_some_and(|frame| {
+        // Require the exact literal on the opposite side. A placeholder
+        // carries only the direction, so it cannot witness zero here.
+        let start = matches!(
+            &*frame.start.0,
+            "unbounded_preceding" | "offset_preceding" | "current_row"
+        ) || (frame.start.0 == "offset_following" && frame.start.1 == "0 FOLLOWING");
+        let end = matches!(
+            &*frame.end.0,
+            "current_row" | "offset_following" | "unbounded_following"
+        ) || (frame.end.0 == "offset_preceding" && frame.end.1 == "0 PRECEDING");
+        start
+            && end
+            && matches!(
+                frame.exclusion,
+                None | Some(Exclusion::NoOthers | Exclusion::Ties)
+            )
+    });
+    let never_none = control_realization.is_some_and(rows::Realization::nullable_false);
+    if column.or_zero != (function == "sum" && !(own_row && never_none)) {
         return Ok(false);
     }
     for ((item, realized), control) in items.iter().zip(&column.arguments).zip(&expected) {
@@ -920,7 +944,7 @@ pub fn _verify_window_column(
             if own && !Arc::ptr_eq(&item.binding, binding)
                 || item.direction != binding.effective_direction
                 || !["asc", "desc"].contains(&item.direction.as_str())
-                || item.nulls.is_some()
+                || item.nulls != ast.get(binding.order_item).null_order()
                 || !_same_read(&item.read, input(&r#use.input)?)
                 || !item
                     .read
@@ -950,7 +974,8 @@ pub fn _verify_window_column(
                     || windowing::frame_problem(Some(frame), family).is_some()
                     || windowing::excluded_ties_problem(family, function, &expected, Some(frame))
                         .is_some()
-                    || windowing::offset_range_problem(Some(frame), &candidate.orders).is_some()
+                    || windowing::offset_range_problem(Some(frame), &candidate.orders, family)
+                        .is_some()
                     || !_range_thresholds_exact(&frame.unit, &offsets, &candidate.orders)
                 {
                     return Ok(false);

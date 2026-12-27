@@ -26,17 +26,17 @@ MIXED = """query result:
     from rows
     select:
         record_id = id
-        rn = row_number() window(order by flag)
-        previous = lag(id, 1, 9007199254740995) window(order by flag)
+        rn = row_number() window(order by flag, id)
+        previous = lag(id, 1, 9007199254740995) window(order by flag, id)
         peer_rank = rank() window(order by flag)
         fraction = percent_rank() window(order by flag)
         cumulative = cume_dist() window(order by flag)
-        bucket = ntile(3) window(order by flag)
+        bucket = ntile(3) window(order by flag, id)
         rows_first = first_value(id) window(
-            order by flag rows between 1 preceding and current row
+            order by flag, id rows between 1 preceding and current row
         )
-        peer_last = last_value(id) window(order by flag)
-    qualify lead(id) window(order by flag) is not None or rn == 4
+        peer_last = last_value(id) window(order by flag, id)
+    qualify lead(id) window(order by flag, id) is not None or rn == 4
     order by:
         rn
     limit 4
@@ -46,10 +46,11 @@ REPEATED = """table ranked:
     from rows
     select:
         record_id = id
-        rn = row_number() window(order by flag)
-        previous = lag(id, 1, 9007199254740995) window(order by flag)
+        rn = row_number() window(order by flag, id)
+        previous = lag(id, 1, 9007199254740995) window(order by flag, id)
     order by:
         flag
+        id
     limit 2
 query result:
     union all ranked, ranked

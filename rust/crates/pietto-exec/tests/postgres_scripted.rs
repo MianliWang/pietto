@@ -18,16 +18,25 @@
 use crate::guard_fixture;
 use crate::scripted;
 
+use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
-use std::sync::atomic::AtomicI64;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use pietto_drivers::Value as Native;
+use pietto_drivers::postgres::conn::{ConnectParams, Connection, Cursor, RESULT_SIZE, SslMode};
+use pietto_drivers::postgres::errors::PgError;
+use pietto_emit::_project::project_premise_proof::{POSTGRES_COLLATIONS_SQL, RelationPremises};
 use pietto_emit::_project::project_sql_emission_cli::{_emit_owner, _prepare_emission_context};
 use pietto_emit::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome;
+use pietto_exec::_project::project_check_execution::{
+    CheckOwner, CheckRun, CheckedRule, ROLLBACK_TO_SAVEPOINT, SAVEPOINT, ServerStatement,
+    run_checks,
+};
 use pietto_exec::_project::project_execution::{
-    CompiledExecution, ExecutionFailure, ExecutionLimits, ExecutionOutcome, ExecutionRequest,
-    PIN_CHECK, PostgresADBCDeploymentPremise, PostgresAccess, prepare_compiled_execution,
-    prepare_execution,
+    CompiledExecution, CompiledOwner, ExecutionFailure, ExecutionLimits, ExecutionOutcome,
+    ExecutionRequest, PIN_CHECK, PostgresADBCDeploymentPremise, PostgresAccess, RowSecurity,
+    Verify, prepare_compiled_execution, prepare_execution,
 };
 use pietto_exec::_project::project_execution_postgres::{
     OwnerError, PostgresControl, PostgresExecution,
@@ -45,15 +54,22 @@ use pietto_exec::_project::project_guard_context::{
 };
 use pietto_exec::_project::project_guard_preparation::prepare_guarded_output;
 use pietto_exec::_project::project_guard_program::{
-    GuardProgram, NativeGuardStatement, prepare_program, statement_for,
+    GuardProgram, GuardStatement, NativeGuardStatement, prepare_program, statement_for,
 };
 use pietto_exec::_project::project_guard_rendering::render_guard;
 use pietto_exec::_project::project_guard_runtime::{
     GuardRequest, GuardRun, ObservedGuardRequest, prepare_guarded_execution,
 };
-use pietto_exec::_project::project_postgres_source_assurance::{SQL, SourceQualification, sql_of};
+use pietto_exec::_project::project_postgres_source_assurance::{
+    NOT_NULL_SQL, RELOADED_SQL, SERIAL_SQL, SourceQualification, UNIQUE_INDEXES_SQL, sql_of,
+};
+use pietto_exec::_project::project_postgres_source_assurance_verification::Closure;
+use pietto_exec::_project::project_postgres_view_admission::Named;
+use pietto_exec::_project::project_premise_verification::{
+    FailedPremise, PremiseOwner, PremiseSubject, RefusedView,
+};
 use pietto_exec::_project::project_public_execution::{
-    prepare_attempt, prepare_postgres_adbc_attempt,
+    attempt_facts, prepare_attempt, prepare_postgres_adbc_attempt,
 };
 use pietto_exec::_project::project_refinement::{
     RefinedQuery, TieRefinement, prepare_compiled_refinement, prepare_refinement,
@@ -79,6 +95,8 @@ use scripted::postgres::{
 
 /// The source relation of [`bag`]'s project.
 const RELATION: (&str, &str) = ("public", "phase66 parent only");
+/// The first statement of an attempt on [`RELATION`].
+const LOCK: &str = "LOCK TABLE \"public\".\"phase66 parent only\" IN ACCESS SHARE MODE";
 
 fn setup() {
     let _ = PIN_CHECK.set(|_, _, _| Ok(()));
@@ -195,7 +213,7 @@ fn premise(a: &Arc<PostgresAccess>, artifact: &Artifact) -> Arc<PostgresADBCDepl
         schemas: vec!["public".to_owned(), "pg_catalog".to_owned()],
         route: "postgres_adbc".to_owned(),
         basis: "EXPLICIT_MANAGED_DEPLOYMENT_PREMISE".to_owned(),
-        verify_keys: false,
+        verify: Verify::Trust,
     })
 }
 
@@ -346,6 +364,18 @@ fn catalog() -> Vec<Answer> {
                 big(20),
                 big(0),
                 text(""),
+                Cell::Null,
+            ]],
+        ),
+        (
+            "column_types",
+            vec!["50000"],
+            5,
+            vec![vec![
+                text("id"),
+                big(20),
+                big(-1),
+                text("bigint"),
                 Cell::Null,
             ]],
         ),
@@ -582,11 +612,12 @@ fn world(artifact: &Artifact, port: u16) -> World {
             },
         ),
         (
-            "SELECT a.attname::text,c.collname::text FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_collation c ON c.oid=a.attcollation WHERE a.attrelid=$1::regclass AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum".to_owned(),
+            collations_sql(),
             None,
             rows(2, vec![]),
         ),
         (JIT_OFF_SQL.to_owned(), None, rows(1, vec![vec![text("off")]])),
+        (SERIAL_SQL.to_owned(), None, rows(1, vec![vec![text("0")]])),
     ]);
     let mut result = rows(1, vec![vec![big(1)], vec![big(2)]]);
     result.cols[0].0 = "id".to_owned();
@@ -664,7 +695,7 @@ fn capabilities(artifact: &Artifact) -> Vec<Arc<RetainedSourceRequirement>> {
 }
 
 /// `_pietto_execution_refinement.capabilities(artifact)`, its token column `column`.
-fn tokens(artifact: &Artifact, column: &str) -> Vec<Arc<RetainedSourceRequirement>> {
+pub fn tokens(artifact: &Artifact, column: &str) -> Vec<Arc<RetainedSourceRequirement>> {
     (artifact.fields().sources().iter())
         .map(|source| {
             Arc::new(RetainedSourceRequirement {
@@ -693,6 +724,39 @@ fn refined(artifact: &Artifact) -> Arc<RefinedQuery> {
         None,
     )
     .expect("a refinement")
+}
+
+/// The query and a recoverable page both filter before the stored value and only once.
+#[test]
+fn a_postgres_page_counts_a_stored_filter_once() {
+    use pietto_exec::_project::project_refinement_rendering::render;
+
+    let steps: String = (0..12)
+        .map(|i| format!("    let v{} = v{i} + v{i}\n", i + 1))
+        .collect();
+    let main = format!(
+        "shape One:\n    id: Int\nsource rows: One = postgres.table(\"rows\")\nquery result:\n    from rows\n    let v0 = 100 / id\n{steps}    where id != 0 and v12 > 7\n    select id, v = v12\n"
+    );
+    let contract =
+        std::fs::read_to_string(corpus("G_scan_row_domains/view_rows").join("contract.json"))
+            .expect("the contract of bag");
+    let artifact = crate::compiled_asof::emitted(&main, &contract, "postgres");
+    let query = refined(&artifact);
+    let page = render(&query.statement, &artifact, &[], None, None).expect("a page");
+    let statement = artifact.fields().rendered().sql.clone();
+    for (sql, guarded) in [(statement, true), (page.sql, false)] {
+        let sql = String::from_utf8(sql).expect("UTF-8");
+        let stored = sql
+            .find(" AS MATERIALIZED (")
+            .unwrap_or_else(|| panic!("no stored relation: {sql}"));
+        // Only the query guards its projection. Both estimate the filter in WHERE.
+        let (guard, tests) = sql.split_once(" WHERE ").expect("a filter");
+        assert_eq!(tests.matches(" <> ").count(), 1, "{sql}");
+        assert_eq!(guard.contains("CASE WHEN "), guarded, "{sql}");
+        assert_eq!(guard.contains(" <> "), guarded, "{sql}");
+        assert!(!sql[stored..].contains(" <> "), "{sql}");
+        assert!(sql[stored..].contains(" > "), "{sql}");
+    }
 }
 
 fn healthy()
@@ -1195,6 +1259,7 @@ fn finalization_refuses_an_unestablished_transaction_identity() {
         after_begin(&server),
         [
             "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
+            LOCK,
             CONTEXT_SQL
         ]
     );
@@ -1380,7 +1445,7 @@ impl GuardOwner for ForgedOwner {
 
 /// One cell longer than the whole `max_bytes` among the owner's own reads is that budget's
 /// `EXECUTION_RESOURCE_LIMIT` (PIE-R3004), as cells that only together pass it are, never R2's
-/// `REFINEMENT_RESOURCE_LIMIT` (PIE-R3999 at the attempt).
+/// `REFINEMENT_RESOURCE_LIMIT`.
 #[test]
 fn internal_metadata_bytes_cannot_escape_execution_budget() {
     let limits = ExecutionLimits {
@@ -1399,7 +1464,7 @@ fn internal_metadata_bytes_cannot_escape_execution_budget() {
 
 /// A guard statement argument longer than the whole `max_bytes`, as a caller's long text
 /// parameter can be, is that budget's `GUARD_RESOURCE_LIMIT` (PIE-R3004), as arguments that only
-/// together pass it are, never R2's `REFINEMENT_RESOURCE_LIMIT` (PIE-R3999); arguments of
+/// together pass it are, never R2's `REFINEMENT_RESOURCE_LIMIT`; arguments of
 /// exactly the budget are captured.
 #[test]
 fn a_guard_argument_longer_than_max_bytes_is_the_budget_refusal() {
@@ -1514,15 +1579,13 @@ fn guard_and_page_statements_send_each_parameter_with_its_type() {
     );
 }
 
-/// `test_guard_and_page_statements_send_each_parameter_with_its_type`, the guard half, on a
-/// forged guard run (lead 09:18Z, port-forge; no driver): the guard statement of `DIRECT` with
-/// `low: Int, label: Text | None` bound to `(3, None)`, without and with the compiled refinement,
-/// sends `(3, None, 1, 1)` tagged `("Int", "Text", "Int", "Int")`; a guard use of the clock domain
-/// is refused. 0.2.3 gives the same answers on the same record edits
-/// (`stage2/prep/l5tscripted/dump_guard_parameters.py`).
-#[test]
-fn guard_statements_send_each_parameter_with_its_type() {
-    let mut owner = owner(&bag(), 5432, ExecutionLimits::default());
+/// The guard statement of `DIRECT`, with `header` and one more `condition`, bound to `values`:
+/// without and with the compiled refinement.
+fn parameter_guards(
+    header: &str,
+    condition: &str,
+    values: &[PyValue],
+) -> Vec<(Arc<GuardProgram>, Arc<GuardStatement>)> {
     // `planned(tmp, body=body, policy="bind_safe_literals", wide_text=True)` is
     // the `source_text_wide` record with the test's body and policy.
     const IDENTITY: &str =
@@ -1530,22 +1593,18 @@ fn guard_statements_send_each_parameter_with_its_type() {
     const PROTOCOL: &str = r#"{\"key\": \"parameter_protocol\", \"scope\": \"statement\", \"value\": \"postgres_extended\"}"#;
     let prepared =
         guard_fixture::edited(2, "source_text_wide", "postgres", "-parameters", |line| {
-            (line.replacen(
-                "query result:",
-                "query result(low: Int, label: Text | None):",
-                1,
-            ))
-            .replacen(
-                "on lhs.id == r.id",
-                "on lhs.id == r.id and lhs.id > low and r.key != label",
-                1,
-            )
-            .replacen(IDENTITY, &format!("{IDENTITY}, {PROTOCOL}"), 1)
-            .replacen(
-                r#""options": {"wide_text": true}"#,
-                r#""options": {"wide_text": true, "policy": "bind_safe_literals"}"#,
-                1,
-            )
+            (line.replacen("query result:", &format!("query result({header}):"), 1))
+                .replacen(
+                    "on lhs.id == r.id",
+                    &format!("on lhs.id == r.id and {condition}"),
+                    1,
+                )
+                .replacen(IDENTITY, &format!("{IDENTITY}, {PROTOCOL}"), 1)
+                .replacen(
+                    r#""options": {"wide_text": true}"#,
+                    r#""options": {"wide_text": true, "policy": "bind_safe_literals"}"#,
+                    1,
+                )
         });
     let output = prepare_guarded_output(&prepared, None).expect("guarded output");
     let refined = prepare_refinement(
@@ -1564,18 +1623,50 @@ fn guard_statements_send_each_parameter_with_its_type() {
     )
     .expect("a template");
     let named: Vec<_> = (template.parameters.iter().cloned())
-        .zip([PyValue::Int(3.into()), PyValue::None])
+        .zip(values.iter().cloned())
         .collect();
     let bound = bind_values(&template, &[], Some(&named)).expect("a binding");
     let guarded = bound.guarded.clone().expect("a guarded binding");
     let refinement =
         prepare_compiled_refinement(&bound.artifact, Some(bound.clone()), Some(&guarded))
             .expect("a compiled refinement");
-    for refinement in [None, Some(refinement)] {
-        let program =
-            prepare_program(&guarded, Some(bound.clone()), refinement).expect("a program");
-        let native = render_guard(&statement_for(&program, "guard", None).expect("a statement"))
-            .expect("a guard statement");
+    [None, Some(refinement)]
+        .map(|refinement| {
+            let program =
+                prepare_program(&guarded, Some(bound.clone()), refinement).expect("a program");
+            let statement = statement_for(&program, "guard", None).expect("a statement");
+            (program, statement)
+        })
+        .into()
+}
+
+/// The text of `starts_with` holds its second operand twice: the guard statement binds both.
+#[test]
+fn a_guard_statement_binds_a_parameter_that_its_text_repeats() {
+    let label = PyValue::Str("a".into());
+    let values = [label];
+    for (_, statement) in parameter_guards("label: Text", "starts_with(r.key, label)", &values) {
+        let native = render_guard(&statement);
+        assert!(native.is_ok(), "{:?}", native.err());
+    }
+}
+
+/// `test_guard_and_page_statements_send_each_parameter_with_its_type`, the guard half, on a
+/// forged guard run (lead 09:18Z, port-forge; no driver): the guard statement of `DIRECT` with
+/// `low: Int, label: Text | None` bound to `(3, None)`, without and with the compiled refinement,
+/// sends `(3, None, 1, 1)` tagged `("Int", "Text", "Int", "Int")`; a guard use of the clock domain
+/// is refused. 0.2.3 gives the same answers on the same record edits
+/// (`stage2/prep/l5tscripted/dump_guard_parameters.py`).
+#[test]
+fn guard_statements_send_each_parameter_with_its_type() {
+    let mut owner = owner(&bag(), 5432, ExecutionLimits::default());
+    let guards = parameter_guards(
+        "low: Int, label: Text | None",
+        "lhs.id > low and r.key != label",
+        &[PyValue::Int(3.into()), PyValue::None],
+    );
+    for (program, statement) in guards {
+        let native = render_guard(&statement).expect("a guard statement");
         let sql = native.sql.clone();
         owner.refined_request = None;
         owner.guards = Some(forged_guards(&program, native));
@@ -1686,8 +1777,14 @@ fn a_series_qualification_says_its_function_identity_is_fixed_by_emission() {
         (compiled_request(&bag, &a), items()),
     ] {
         let owner = PostgresADBCExecution::new(CompiledExecution::Plain(request)).expect("owner");
-        let record =
-            SourceQualification::new(0, owner.request.clone(), vec![], roots, vec![], vec![]);
+        let record = SourceQualification::new(
+            0,
+            owner.request.clone(),
+            vec![],
+            roots,
+            vec![],
+            Closure::default(),
+        );
         facts.push([
             record.relation_roots,
             record.relation_catalog,
@@ -1785,6 +1882,7 @@ fn an_attempt_reads_its_statement_time_once_where_now_is_read() {
         refinement: r.refinement.clone(),
         live_r2: r.live_r2.clone(),
         clock: Some(CLOCK.to_owned()),
+        proven: Default::default(),
     });
     let mut owner = PostgresADBCExecution::new(CompiledExecution::Refined(r)).expect("owner");
     assert_eq!(drain(&mut owner, &server), stopped);
@@ -1814,7 +1912,7 @@ fn an_attempt_reads_its_statement_time_once_where_now_is_read() {
     let control: Arc<OnceLock<Arc<AdbcControl>>> = Arc::new(OnceLock::new());
     let cancel = control.clone();
     let script = move |s: &mut Session, sql: &str, params: &[Option<String>]| {
-        if sql.starts_with("SELECT a.attname::text,c.collname::text") {
+        if sql == collations_sql() {
             cancel.get().expect("the owner's control").cancel(false);
         }
         clock_script(CLOCK.to_owned())(s, sql, params)
@@ -1831,9 +1929,13 @@ fn an_attempt_reads_its_statement_time_once_where_now_is_read() {
 
 /// The rows owner's session read after its `BEGIN`.
 const SESSION_SQL: &str = "SELECT current_user,current_setting('transaction_isolation'),current_setting('transaction_read_only'),current_setting('client_encoding'),current_setting('search_path'),pg_backend_pid()";
-/// `admit_postgres_sources`' session facts and its per-source collation read.
+/// `admit_postgres_sources`' session facts.
 const SOURCES_SQL: &str = "SELECT current_setting('server_version_num'),current_setting('transaction_isolation'),current_setting('transaction_read_only'),current_setting('client_encoding')";
-const COLLATIONS_SQL: &str = "SELECT a.attname,c.collname FROM pg_catalog.pg_attribute AS a JOIN pg_catalog.pg_collation AS c ON c.oid=a.attcollation WHERE a.attrelid=$1::regclass AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum";
+
+/// Each route's per-source collation read.
+fn collations_sql() -> String {
+    POSTGRES_COLLATIONS_SQL.replace("$1::oid", "$1::regclass")
+}
 
 /// [`world`] for pietto-drivers' client (the Psycopg owner's reads): its session read answers
 /// the first connection's backend pid (200).
@@ -1865,7 +1967,6 @@ fn rows_world(artifact: &Artifact, port: u16) -> World {
                 ],
             ),
         ),
-        (COLLATIONS_SQL.to_owned(), None, rows(2, vec![])),
     ]);
     w
 }
@@ -1884,6 +1985,7 @@ fn rows_refined_owner(artifact: &Artifact, port: u16, clock: Option<&str>) -> Po
         refinement: r.refinement.clone(),
         live_r2: r.live_r2.clone(),
         clock: clock.map(str::to_owned),
+        proven: Default::default(),
     });
     PostgresExecution::new(CompiledExecution::Refined(r)).expect("owner")
 }
@@ -1967,7 +2069,7 @@ fn an_attempt_reads_its_statement_time_once_where_now_is_read_postgres_rows() {
     let control: Arc<OnceLock<Arc<PostgresControl>>> = Arc::new(OnceLock::new());
     let cancel = control.clone();
     let script = move |s: &mut Session, sql: &str, params: &[Option<String>]| {
-        if sql == COLLATIONS_SQL {
+        if sql == collations_sql() {
             cancel.get().expect("the owner's control").cancel(false);
         }
         clock_script(CLOCK.to_owned())(s, sql, params)
@@ -2038,10 +2140,14 @@ fn access_and_premise_mutation_after_acceptance_never_reach_the_server() {
     }
 }
 
-// ---- Phase87 S1: `verify_keys`, the owners' statement order ----
+// ---- the premises' verification, the owners' statement order ----
 
-/// The key scan of [`keyed_template`]'s source: [`RELATION`]'s `unique(id)`.
+/// The NULL test of [`keyed_template`]'s source, [`RELATION`]'s `id`.
+const NULL_COUNT: &str =
+    "SELECT count(*) FILTER (WHERE \"id\" IS NULL) FROM \"public\".\"phase66 parent only\"";
+/// The scan of its `unique(id)`, and the count that follows a duplicate.
 const KEY_SCAN: &str = "SELECT 1 FROM \"public\".\"phase66 parent only\" WHERE (\"id\" IS NOT NULL) GROUP BY \"id\" HAVING (count(*) > 1) LIMIT 1";
+const KEY_COUNT: &str = "SELECT count(*) FROM (SELECT 1 FROM \"public\".\"phase66 parent only\" WHERE (\"id\" IS NOT NULL) GROUP BY \"id\" HAVING (count(*) > 1)) AS \"d\"";
 const STATEMENT_TIMEOUT: &str = "SELECT pg_catalog.set_config('statement_timeout',$1,true)";
 
 /// Each catalog read's column types, which the `postgres_rows` owner checks on its replies
@@ -2055,6 +2161,7 @@ const CATALOG_TYPES: &[(&str, &[u32])] = &[
         ],
     ),
     ("attributes", &[INT4, TEXT, INT8, INT8, TEXT, TEXT]),
+    ("column_types", &[TEXT, INT8, INT4, TEXT, TEXT]),
     ("children", &[INT8, INT4, BOOL]),
     ("rewrite", &[INT8, TEXT, TEXT, BOOL, TEXT, TEXT]),
     (
@@ -2071,32 +2178,59 @@ const CATALOG_TYPES: &[(&str, &[u32])] = &[
         ],
     ),
     ("collation", &[INT8, TEXT, TEXT, TEXT, BOOL, INT4, BOOL]),
+    (
+        "operator",
+        &[INT8, TEXT, TEXT, INT8, INT8, INT8, INT8, BOOL],
+    ),
+    ("populated", &[BOOL]),
+    ("depends", &[TEXT, INT8]),
+    ("function_name", &[TEXT]),
+    ("operator_name", &[TEXT]),
+    ("type_name", &[TEXT]),
+    ("relation_name", &[TEXT]),
     ("role", &[INT8, TEXT, BOOL, BOOL, BOOL]),
+    ("row_security", &[BOOL]),
+    ("policies", &[TEXT, TEXT, BOOL]),
     ("members", &[INT8, INT8, INT8, BOOL, BOOL, BOOL]),
 ];
 
-/// [`bag`]'s project with `unique(id)` declared and `result` counting its self-join's rows per
-/// `id`: a joined aggregation, so `verify_keys` checks the key.
+/// [`bag`]'s project with `unique(id)` declared and `result` summing its self-join's rows per
+/// `id`: it relies on `id` holding no NULL and on the key.
 fn keyed_template() -> Arc<ExecutionTemplate> {
-    static DIR: OnceLock<PathBuf> = OnceLock::new();
-    let dir = DIR.get_or_init(|| {
-        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("postgres_scripted_keys");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("dir");
-        let from = corpus("G_scan_row_domains/view_rows");
-        for file in ["contract.json", "pietto.toml"] {
-            std::fs::copy(from.join(file), dir.join(file)).expect("copy");
-        }
-        let main = "shape One:\n    id: Int\n    one_id = unique(id)\nsource rows: One = postgres.table(\"row.domain.locator.not.sql\")\nquery result:\n    from rows\n    let r2 = rows\n    inner join r2 on rows.id == r2.id\n    group by:\n        rows.id\n    select:\n        i = rows.id\n        n = count()\n";
-        std::fs::write(dir.join("main.pietto"), main).expect("main");
-        dir
-    });
+    static TEMPLATE: OnceLock<Arc<ExecutionTemplate>> = OnceLock::new();
+    let query = "query result:\n    from rows\n    let r2 = rows\n    inner join r2 on rows.id == r2.id\n    group by:\n        rows.id\n    select:\n        i = rows.id\n        n = sum(rows.id)\n";
+    (TEMPLATE.get_or_init(|| keyed_template_of("postgres_scripted_keys", query))).clone()
+}
+
+/// The template of `query`, named `result`, over [`bag`]'s source with `unique(id)` declared.
+fn keyed_template_of(name: &str, query: &str) -> Arc<ExecutionTemplate> {
+    keyed_template_as(name, query, None)
+}
+
+/// [`keyed_template_of`], whose contract names the role that reads the source.
+fn keyed_template_as(name: &str, query: &str, role: Option<&str>) -> Arc<ExecutionTemplate> {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+    let from = corpus("G_scan_row_domains/view_rows");
+    for file in ["contract.json", "pietto.toml"] {
+        std::fs::copy(from.join(file), dir.join(file)).expect("copy");
+    }
+    if let Some(role) = role {
+        let contract = std::fs::read_to_string(dir.join("contract.json")).expect("a contract");
+        let own = r#"{"key":"row_domain_matches""#;
+        assert_eq!(contract.matches(own).count(), 1);
+        let named = format!(r#"{{"key":"row_security","scope":"source","value":"{role}"}},{own}"#);
+        std::fs::write(dir.join("contract.json"), contract.replace(own, &named)).expect("contract");
+    }
+    let source = "shape One:\n    id: Int\n    one_id = unique(id)\nsource rows: One = postgres.table(\"row.domain.locator.not.sql\")\n";
+    std::fs::write(dir.join("main.pietto"), format!("{source}{query}")).expect("main");
     setup();
-    prepare_live_template(&artifact_in(dir), None, None, &supported()).expect("a template")
+    prepare_live_template(&artifact_in(&dir), None, None, &supported()).expect("a template")
 }
 
 /// Open an owner, read at most `$batches` batches and close it: the rows read, or the raise, and
-/// the outcome.
+/// the outcome and the premise that failed.
 macro_rules! read_batches {
     ($owner:expr, $batches:expr) => {{
         let mut owner = $owner.expect("an owner");
@@ -2111,49 +2245,519 @@ macro_rules! read_batches {
             Ok(rows)
         });
         owner.close();
-        (result.map_err(|e| raised(&e)), owner.outcome())
+        let (_, _, connected, outcome, _) = attempt_facts(&owner);
+        (
+            result.map_err(|e| raised(&e)),
+            outcome,
+            owner.failed_premise().cloned(),
+            connected,
+            CompiledOwner::row_security(&owner),
+        )
     }};
 }
 
-/// One attempt of [`keyed_template`] on `route` with the switch `on`, as `execute()` prepares it,
-/// against a healthy session whose key scan finds two equal rows when `duplicate`: the rows read
-/// or the raise, and every statement the server saw.
-fn keyed_attempt(
-    route: &str,
-    on: bool,
-    duplicate: bool,
-) -> (Result<usize, (String, String)>, Vec<String>) {
-    let found = if duplicate {
-        vec![vec![big(1)]]
-    } else {
-        Vec::new()
-    };
-    let (read, _, sql) = keyed_attempt_under(route, on, found, limits(), usize::MAX);
-    (read, sql)
+/// What the scripted catalog proves of [`RELATION`], and what its rows hold.
+#[derive(Clone, Copy, Default)]
+struct Held {
+    not_null: bool,
+    unique: bool,
+    nulls: i64,
+    duplicates: i64,
+    /// An inheritance child, and whether a constraint of its own keeps its `id` from NULL.
+    child: Option<bool>,
+    stale: Option<Stale>,
 }
 
-/// [`keyed_attempt`] under `limits`, whose key scan finds the rows `found`, closed after at most
-/// `batches` batches, with its outcome.
-fn keyed_attempt_under(
-    route: &str,
-    on: bool,
-    found: Vec<Vec<Cell>>,
-    limits: Arc<ExecutionLimits>,
-    batches: usize,
-) -> (
-    Result<usize, (String, String)>,
-    ExecutionOutcome,
-    Vec<String>,
+/// What the catalog says when [`RELATION`] has one inheritance child, a table like it.
+fn child_catalog() -> Vec<Answer> {
+    let of = |oid: &str| Some(vec![Some(oid.to_owned())]);
+    let (relation, children) = (sql_of("relation"), sql_of("children"));
+    let mut answers: Vec<Answer> = (catalog().into_iter())
+        .filter(|(_, params, _)| *params == of("50000"))
+        .map(|(sql, _, mut rows)| {
+            if relation == Some(sql.as_str()) {
+                rows.rows[0][0] = big(50002);
+                rows.rows[0][2] = text("child");
+            }
+            (sql, of("50002"), rows)
+        })
+        .collect();
+    let child = vec![vec![big(50002), Cell::Int(1), Cell::Bool(false)]];
+    let children = children.expect("a catalog kind").to_owned();
+    answers.push((children, of("50000"), rows(3, child)));
+    answers
+}
+
+/// How the catalog differs from the contract: no [`RELATION`], another name for `id`, or `text`;
+/// one more column, of an enum, whose type the catalog does not tell; `id` as such an enum, which a
+/// function of the user turns into a text; or a view that hands `id` and an enum of a table on, and
+/// that may filter by it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Stale {
+    Relation,
+    Column,
+    Type,
+    MoreColumns,
+    /// An enum (`e`) or a domain (`d`) of the user.
+    UserType(&'static str),
+    View {
+        filters: bool,
+    },
+    /// The relation with this OID in the catalog of [`captured`].
+    Captured(i64),
+    /// The view `plain` of [`captured`], for which `pg_depend` names a function of the user.
+    Depends,
+    /// The table `f.a` of [`captured`] with row security, read itself or by the view `root`, whose
+    /// one policy, `p`, holds the filter or the first output of the view `policy`.
+    Secured {
+        root: &'static str,
+        active: bool,
+        policy: &'static str,
+        permissive: bool,
+    },
+    /// The inheritance child of [`RELATION`] with row security of its own.
+    SecuredChild,
+    /// Another `current_user` (2) or `session_user` (3) than the user that the route connects as.
+    User(usize),
+}
+
+/// `answers` as the catalog of `stale` gives them.
+fn stale_answers(answers: &mut Vec<Answer>, stale: Stale) {
+    match stale {
+        Stale::View { filters } => return view_answers(answers, filters),
+        Stale::Captured(oid) => return captured_answers(answers, oid),
+        Stale::Depends => {
+            let plain = captured_oid("plain");
+            captured_answers(answers, plain);
+            let oid = Some(vec![Some(plain.to_string())]);
+            for (sql, arguments, rows) in answers {
+                if sql_of("depends") == Some(sql.as_str()) && *arguments == oid {
+                    let own = (captured().answers.iter())
+                        .find(|(kind, _, rows)| {
+                            kind == "function_name" && rows[0][0] == text("f.twice(integer)")
+                        })
+                        .expect("a function of the user");
+                    let own = own.1[0].parse().expect("an OID");
+                    rows.rows.push(vec![text("pg_proc"), big(own)]);
+                }
+            }
+            return;
+        }
+        Stale::Secured {
+            root,
+            active,
+            policy,
+            permissive,
+        } => return secured_answers(answers, root, active, policy, permissive),
+        Stale::User(at) => {
+            for (sql, _, rows) in answers {
+                if sql == CONTEXT_SQL {
+                    rows.rows[0][at] = text("other");
+                }
+            }
+            return;
+        }
+        _ => {}
+    }
+    let changed = |sql: &str, arguments: &Option<Vec<Option<String>>>, kind: &str, first: &str| {
+        sql_of(kind) == Some(sql)
+            && (arguments.as_ref()).is_some_and(|a| a[0].as_deref() == Some(first))
+    };
+    for (sql, arguments, rows) in answers {
+        let (types, names) = (
+            changed(sql, arguments, "column_types", "50000"),
+            changed(sql, arguments, "attributes", "50000"),
+        );
+        match stale {
+            Stale::SecuredChild if changed(sql, arguments, "relation", "50002") => {
+                rows.rows[0][6] = Cell::Bool(true);
+            }
+            Stale::Relation => {
+                let source = arguments.as_ref().is_some_and(|a| {
+                    a.last()
+                        .is_some_and(|name| name.as_deref() == Some(RELATION.1))
+                });
+                if sql_of("resolve") == Some(sql.as_str()) && source {
+                    rows.rows.clear();
+                }
+            }
+            Stale::Column if types => rows.rows[0][0] = text("renamed"),
+            Stale::Column if names => rows.rows[0][1] = text("renamed"),
+            Stale::Type if types => rows.rows[0][1] = big(25),
+            Stale::Type if names => (rows.rows[0][2], rows.rows[0][3]) = (big(25), big(100)),
+            Stale::MoreColumns if types => {
+                (rows.rows).push(mood_column());
+            }
+            Stale::MoreColumns if names => {
+                let row = [
+                    big(2),
+                    text("mood"),
+                    big(60000),
+                    big(0),
+                    text("v"),
+                    text("("),
+                ];
+                rows.rows.push(row.to_vec());
+            }
+            Stale::UserType(kind) if types => {
+                rows.rows[0].splice(1.., mood_column().split_off(1));
+                if kind != "e" {
+                    rows.rows[0][4] = Cell::Null;
+                }
+            }
+            Stale::UserType(_) if names => rows.rows[0][2] = big(60000),
+            Stale::UserType(kind) if changed(sql, arguments, "type", "25") => {
+                (*arguments, rows.rows[0]) = user_type(kind, &rows.rows[0]);
+                rows.rows[0][10] = Cell::Bool(kind == "e");
+            }
+            _ => {}
+        }
+    }
+}
+
+/// PostgreSQL 18's rewrite tree of `select id, mood from app.more`, where `filters` with
+/// `where mood`, which stands for any filter that reads it.
+fn view_tree(filters: bool) -> String {
+    let var = |number: i64, oid: i64| {
+        format!(
+            "{{VAR :varno 1 :varattno {number} :vartype {oid} :vartypmod -1 :varcollid 0 :varnullingrels (b) \
+             :varlevelsup 0 :varreturningtype 0 :varnosyn 1 :varattnosyn {number} :location -1}}"
+        )
+    };
+    let output = |number: i64, oid: i64, name: &str| {
+        format!(
+            "{{TARGETENTRY :expr {} :resno {number} :resname {name} :ressortgroupref 0 :resorigtbl 50002 \
+             :resorigcol {number} :resjunk false}}",
+            var(number, oid)
+        )
+    };
+    let quals = if filters {
+        var(2, 60000)
+    } else {
+        "<>".to_owned()
+    };
+    format!(
+        "({{QUERY :commandType 1 :querySource 0 :canSetTag true :utilityStmt <> :resultRelation 0 :hasAggs false \
+         :hasWindowFuncs false :hasTargetSRFs false :hasSubLinks false :hasDistinctOn false :hasRecursive false \
+         :hasModifyingCTE false :hasForUpdate false :hasRowSecurity false :hasGroupRTE false :isReturn false \
+         :cteList <> :rtable ({{RANGETBLENTRY :alias <> :eref {{ALIAS :aliasname more :colnames (\"id\" \"mood\")}} \
+         :rtekind 0 :relid 50002 :inh true :relkind r :rellockmode 1 :perminfoindex 1 :tablesample <> :lateral false \
+         :inFromCl true :securityQuals <>}}) :rteperminfos ({{RTEPERMISSIONINFO :relid 50002 :inh true \
+         :requiredPerms 2 :checkAsUser 0 :selectedCols (b 8 9) :insertedCols (b) :updatedCols (b)}}) :jointree \
+         {{FROMEXPR :fromlist ({{RANGETBLREF :rtindex 1}}) :quals {quals}}} :mergeActionList <> \
+         :mergeTargetRelation 0 :mergeJoinCondition <> :targetList ({} {}) :override 0 :onConflict <> \
+         :returningOldAlias <> :returningNewAlias <> :returningList <> :groupClause <> :groupDistinct false \
+         :groupingSets <> :havingQual <> :windowClause <> :distinctClause <> :sortClause <> :limitOffset <> \
+         :limitCount <> :limitOption 0 :rowMarks <> :setOperations <> :constraintDeps <> :withCheckOptions <> \
+         :stmt_location -1 :stmt_len -1}})",
+        output(1, 20, "id"),
+        output(2, 60000, "mood"),
+    )
+}
+
+/// The column `mood` of the enum 60000, as `column_types` tells it.
+fn mood_column() -> Vec<Cell> {
+    let labels = r#"["app", "mood", ["sad", "ok"]]"#;
+    vec![
+        text("mood"),
+        big(60000),
+        big(-1),
+        text("app.mood"),
+        text(labels),
+    ]
+}
+
+/// The arguments and the row of the type read of the user's type 60000, an enum (`e`) or a domain
+/// (`d`), from the row of another type.
+fn user_type(kind: &str, row: &[Cell]) -> (Option<Vec<Option<String>>>, Vec<Cell>) {
+    let own = [big(60000), text("app"), text("mood"), text(kind)];
+    let row = own.into_iter().chain(row[4..].iter().cloned()).collect();
+    (Some(vec![Some("60000".to_owned())]), row)
+}
+
+/// `answers` with [`RELATION`] as the view of [`view_tree`] and its table beside it.
+fn view_answers(answers: &mut Vec<Answer>, filters: bool) {
+    let of = |oid: &str| Some(vec![Some(oid.to_owned())]);
+    let is = |sql: &str, kind: &str| sql_of(kind) == Some(sql);
+    let mood = || {
+        vec![
+            big(2),
+            text("mood"),
+            big(60000),
+            big(0),
+            text(""),
+            Cell::Null,
+        ]
+    };
+    let mut table = Vec::new();
+    for (sql, arguments, rows) in answers.iter_mut() {
+        if filters && is(sql, "type") && *arguments == of("25") {
+            (*arguments, rows.rows[0]) = user_type("e", &rows.rows[0]);
+        }
+        if *arguments != of("50000") {
+            continue;
+        }
+        if is(sql, "attributes") {
+            rows.rows.push(mood());
+        }
+        let mut own = rows.clone();
+        if is(sql, "relation") {
+            (own.rows[0][0], own.rows[0][2]) = (big(50002), text("more"));
+            rows.rows[0][3] = text("v");
+            (rows.rows[0][9], rows.rows[0][10], rows.rows[0][11]) =
+                (big(0), Cell::Null, Cell::Null);
+        }
+        if is(sql, "column_types") {
+            (rows.rows).push(mood_column());
+        }
+        table.push((sql.clone(), of("50002"), own));
+        if is(sql, "rewrite") {
+            rows.rows.push(vec![
+                big(9),
+                text("_RETURN"),
+                text("1"),
+                Cell::Bool(true),
+                text("<>"),
+                text(&view_tree(filters)),
+            ]);
+        }
+    }
+    answers.extend(table);
+    let depends = sql_of("depends").expect("a catalog kind").to_owned();
+    let none = Rows::new(&[("c0", TEXT), ("c1", INT8)], vec![]);
+    answers.push((depends, of("50000"), none));
+}
+
+/// What the catalog of PostgreSQL 18.7 answers of the views, the materialized views and the
+/// generated columns of `fixtures/postgres_views.json`, each with what a route says of it.
+struct Captured {
+    release: String,
+    /// Its name, its OID, the verdict and the function or the operator that the refusal names.
+    views: Vec<(String, i64, String, String)>,
+    /// The tables with row security and the views over them: the name, the OID, the label of the
+    /// refusal, or nothing, and what its text says. The policies are those of a role that is no
+    /// superuser, under the OID of the session's role.
+    tables: Vec<(String, i64, String, String)>,
+    /// The kind of a catalog read, its arguments and its rows.
+    answers: Vec<(String, Vec<String>, Vec<Vec<Cell>>)>,
+}
+
+fn captured() -> &'static Captured {
+    use pyvalue::PyStr;
+    use pyvalue::json::{Key, Value};
+    static CAPTURED: OnceLock<Captured> = OnceLock::new();
+    let list = |value: &Value| match value {
+        Value::Array(items) => items.clone(),
+        other => panic!("not a list: {other:?}"),
+    };
+    let string = |value: &Value| match value {
+        Value::Str(text) => text.as_str().expect("UTF-8").to_owned(),
+        Value::Int(number) => number.decimal_unlimited(),
+        other => panic!("not a text: {other:?}"),
+    };
+    let cell = |value: &Value| match value {
+        Value::Null => Cell::Null,
+        Value::Bool(held) => Cell::Bool(*held),
+        Value::Int(number) => big(number.decimal_unlimited().parse().expect("an i64")),
+        other => text(&string(other)),
+    };
+    CAPTURED.get_or_init(|| {
+        let document = PyStr::from(include_str!("fixtures/postgres_views.json"));
+        let document = pyvalue::json_read::loads(&document, &mut Default::default());
+        let Ok(Value::Object(members)) = document else {
+            panic!("an object")
+        };
+        let member = |name: &str| {
+            let found = members
+                .iter()
+                .find(|(key, _)| *key == Key::Str(PyStr::from(name)));
+            found.expect("a member").1.clone()
+        };
+        let view = |view: &Value| {
+            let view: Vec<String> = list(view).iter().map(string).collect();
+            let oid = view[1].parse().expect("an OID");
+            (view[0].clone(), oid, view[2].clone(), view[3].clone())
+        };
+        let answer = |answer: &Value| {
+            let [kind, arguments, rows] = &list(answer)[..] else {
+                panic!("a read")
+            };
+            let row = |row: &Value| list(row).iter().map(cell).collect();
+            (
+                string(kind),
+                list(arguments).iter().map(string).collect(),
+                list(rows).iter().map(row).collect(),
+            )
+        };
+        Captured {
+            release: string(&member("release")),
+            views: list(&member("views")).iter().map(view).collect(),
+            tables: list(&member("tables")).iter().map(view).collect(),
+            answers: list(&member("answers")).iter().map(answer).collect(),
+        }
+    })
+}
+
+/// `answers` with the relation `oid` of [`captured`] as [`RELATION`].
+fn captured_answers(answers: &mut Vec<Answer>, oid: i64) {
+    let sql = |kind: &str| sql_of(kind).expect("a catalog kind").to_owned();
+    let answer = |kind: &str, arguments: Vec<Option<String>>, values: Vec<Vec<Cell>>| {
+        let types = CATALOG_TYPES.iter().find(|(known, _)| *known == kind);
+        let mut found = rows(1, values);
+        found.cols = (types.expect("a catalog kind").1.iter().enumerate())
+            .map(|(i, oid)| (format!("c{i}"), *oid))
+            .collect();
+        (sql(kind), Some(arguments), found)
+    };
+    let names = [RELATION.0, RELATION.1].map(|name| Some(name.to_owned()));
+    let mut found = vec![answer("resolve", names.to_vec(), vec![vec![big(oid)]])];
+    for (kind, arguments, values) in &captured().answers {
+        let mut values = values.clone();
+        if kind == "relation" && values[0][1] == text("f") {
+            values[0][1] = text(RELATION.0);
+            if values[0][0] == big(oid) {
+                values[0][2] = text(RELATION.1);
+            }
+        }
+        let arguments = arguments.iter().cloned().map(Some).collect();
+        found.push(answer(kind, arguments, values));
+    }
+    // The locks of what LOCK TABLE does not reach: a materialized view, and what a policy reads.
+    let hold = format!("SELECT FROM \"{}\".\"{}\" LIMIT 0", RELATION.0, RELATION.1);
+    found.push((hold, None, Rows::new(&[], vec![])));
+    let kept = rows(1, vec![vec![Cell::Bool(false)]]);
+    found.push((RELOADED_SQL.to_owned(), None, kept));
+    answers.splice(0..0, found);
+}
+
+/// The OID of the relation `name` of [`captured`], a view without its `v_`.
+fn captured_oid(name: &str) -> i64 {
+    let view = format!("v_{name}");
+    let named = |(kind, _, rows): &&(String, _, Vec<Vec<Cell>>)| {
+        kind == "relation" && (rows[0][2] == text(name) || rows[0][2] == text(&view))
+    };
+    match captured().answers.iter().find(named) {
+        Some((_, _, rows)) => match rows[0][0] {
+            Cell::Int(oid) => oid,
+            ref other => panic!("not an OID: {other:?}"),
+        },
+        None => panic!("no relation {name}"),
+    }
+}
+
+/// The name of the captured function `oid`.
+fn captured_function(oid: i64) -> String {
+    let row = |(kind, arguments, _): &&(String, Vec<String>, _)| {
+        kind == "function" && arguments[0] == oid.to_string()
+    };
+    let (_, _, rows) = captured().answers.iter().find(row).expect("a function");
+    let Cell::Text(name) = &rows[0][2] else {
+        panic!("no name")
+    };
+    name.clone()
+}
+
+/// The filter of the captured view `view`, or its first output: a real tree of PostgreSQL 18 over
+/// the columns of `f.a`, as a policy of that table would hold it.
+fn captured_expression(view: &str) -> String {
+    let oid = captured_oid(view).to_string();
+    let rule =
+        |(kind, arguments, _): &&(String, Vec<String>, _)| kind == "rewrite" && arguments[0] == oid;
+    let (_, _, rows) = captured().answers.iter().find(rule).expect("a view");
+    let Cell::Text(tree) = &rows[0][5] else {
+        panic!("no tree")
+    };
+    let start = (tree.find(":quals {").map(|at| at + 7))
+        .or_else(|| tree.find(":expr {FUNCEXPR").map(|at| at + 6))
+        .expect("an expression");
+    let mut open = 0;
+    let end = tree[start..].find(|c| {
+        open += i32::from(c == '{') - i32::from(c == '}');
+        open == 0
+    });
+    tree[start..=start + end.expect("a node")].to_owned()
+}
+
+/// `answers` as [`Stale::Secured`] says.
+fn secured_answers(
+    answers: &mut Vec<Answer>,
+    root: &str,
+    active: bool,
+    policy: &str,
+    permissive: bool,
 ) {
-    let template = keyed_template();
+    captured_answers(answers, captured_oid(root));
+    let table = captured_oid("a");
+    for (sql, _, rows) in answers.iter_mut() {
+        if sql_of("relation") == Some(sql.as_str()) && rows.rows[0][0] == big(table) {
+            rows.rows[0][6] = Cell::Bool(true);
+        }
+    }
+    let both = Some(vec![Some(table.to_string()), Some("10".to_owned())]);
+    let answer = |kind: &str, columns: &[(&str, u32)], row: Vec<Cell>| {
+        let sql = sql_of(kind).expect("a catalog kind").to_owned();
+        (sql, both.clone(), Rows::new(columns, vec![row]))
+    };
+    let policy = vec![
+        text("p"),
+        text(&captured_expression(policy)),
+        Cell::Bool(permissive),
+    ];
+    answers.insert(
+        0,
+        answer("row_security", &[("c0", BOOL)], vec![Cell::Bool(active)]),
+    );
+    let columns = [("c0", TEXT), ("c1", TEXT), ("c2", BOOL)];
+    answers.insert(0, answer("policies", &columns, policy));
+}
+
+type Read = Result<usize, (String, String)>;
+
+/// One attempt of [`keyed_template`] on `route`, as `execute()` prepares it, against a healthy
+/// session: the rows read or the raise, the premise that failed, and every statement the server
+/// saw.
+fn keyed_attempt(
+    route: &str,
+    verify: Verify,
+    held: Held,
+) -> (Read, Option<FailedPremise>, Vec<String>) {
+    let found = vec![vec![big(1)]; usize::from(held.duplicates > 0)];
+    let (read, _, premise, sql, _) =
+        keyed_attempt_under(route, verify, held, found, limits(), usize::MAX);
+    (read, premise, sql)
+}
+
+/// The healthy session of [`keyed_template`] on `route`, whose key scan finds the rows `found`;
+/// `script` answers first.
+fn keyed_server(
+    route: &str,
+    held: Held,
+    found: Vec<Vec<Cell>>,
+    script: impl Fn(&mut Session, &str) -> Option<Reply> + Send + Sync + 'static,
+) -> Server {
+    keyed_server_of(&keyed_template(), route, held, found, script)
+}
+
+fn keyed_server_of(
+    template: &ExecutionTemplate,
+    route: &str,
+    held: Held,
+    found: Vec<Vec<Cell>>,
+    script: impl Fn(&mut Session, &str) -> Option<Reply> + Send + Sync + 'static,
+) -> Server {
     let artifact = template.artifact.clone();
     let adbc = route == "postgres_adbc";
-    let server = Server::start(
+    Server::start(
         move |port| {
             let mut w = if adbc {
                 world(&artifact, port)
             } else {
-                let mut w = rows_world(&artifact, port);
+                rows_world(&artifact, port)
+            };
+            if held.child.is_some() {
+                w.answers.splice(0..0, child_catalog());
+            }
+            if !adbc {
                 for (sql, _, rows) in &mut w.answers {
                     let kind =
                         (CATALOG_TYPES.iter()).find(|(k, _)| sql_of(k) == Some(sql.as_str()));
@@ -2163,108 +2767,1213 @@ fn keyed_attempt_under(
                             .collect();
                     }
                 }
-                w
-            };
+            }
+            if let Some(stale) = held.stale {
+                stale_answers(&mut w.answers, stale);
+            }
             let sql = String::from_utf8(artifact.fields().rendered().sql.clone()).expect("UTF-8");
             let counts = vec![vec![big(1), big(1)], vec![big(2), big(1)]];
+            let named = |held: bool| {
+                let columns = vec![vec![text("id")]; usize::from(held)];
+                Rows::new(&[("c0", TEXT)], columns)
+            };
+            let indexes = vec![vec![big(9), text("id")]; usize::from(held.unique)];
             w.answers.splice(
                 0..0,
                 [
+                    (
+                        NOT_NULL_SQL.to_owned(),
+                        Some(vec![Some("50002".to_owned())]),
+                        named(held.child == Some(true)),
+                    ),
+                    (NOT_NULL_SQL.to_owned(), None, named(held.not_null)),
+                    (
+                        UNIQUE_INDEXES_SQL.to_owned(),
+                        None,
+                        Rows::new(&[("c0", INT8), ("c1", TEXT)], indexes),
+                    ),
+                    (
+                        NULL_COUNT.to_owned(),
+                        None,
+                        rows(1, vec![vec![big(held.nulls)]]),
+                    ),
                     (KEY_SCAN.to_owned(), None, rows(1, found.clone())),
+                    (
+                        KEY_COUNT.to_owned(),
+                        None,
+                        rows(1, vec![vec![big(held.duplicates)]]),
+                    ),
                     (sql, None, Rows::new(&[("i", INT8), ("n", INT8)], counts)),
                 ],
             );
             w
         },
-        // pietto-drivers deallocates its prepared statements after a ROLLBACK, as psycopg does.
-        |_: &mut Session, sql: &str, _: &[Option<String>]| {
-            (sql == "DEALLOCATE ALL").then(|| Reply::Command(sql.to_owned()))
-        },
-    );
+        move |session: &mut Session, sql: &str, _: &[Option<String>]| script(session, sql),
+    )
+}
+
+/// [`keyed_attempt`] under `limits`, whose key scan finds the rows `found`, closed after at most
+/// `batches` batches, with its outcome.
+fn keyed_attempt_under(
+    route: &str,
+    verify: Verify,
+    held: Held,
+    found: Vec<Vec<Cell>>,
+    limits: Arc<ExecutionLimits>,
+    batches: usize,
+) -> KeyedAttempt {
+    keyed_attempt_of(
+        &keyed_template(),
+        route,
+        verify,
+        held,
+        found,
+        limits,
+        batches,
+    )
+}
+
+/// The rows or the error, the outcome, the premise that failed, what the server saw, and whose rows
+/// the attempt read.
+type KeyedAttempt = (
+    Read,
+    ExecutionOutcome,
+    Option<FailedPremise>,
+    Vec<String>,
+    Vec<RowSecurity>,
+);
+
+fn keyed_attempt_of(
+    template: &Arc<ExecutionTemplate>,
+    route: &str,
+    verify: Verify,
+    held: Held,
+    found: Vec<Vec<Cell>>,
+    limits: Arc<ExecutionLimits>,
+    batches: usize,
+) -> KeyedAttempt {
+    let adbc = route == "postgres_adbc";
+    // pietto-drivers deallocates its prepared statements after a ROLLBACK, as psycopg does.
+    let server = keyed_server_of(template, route, held, found, |_, sql| {
+        (sql == "DEALLOCATE ALL").then(|| Reply::Command(sql.to_owned()))
+    });
     let a = access(server.port);
     let schemas = vec![RELATION.0.to_owned(), "pg_catalog".to_owned()];
     let supported = supported();
-    let (read, outcome) = if adbc {
+    let (read, outcome, premise, _, secured) = if adbc {
         read_batches!(
             prepare_postgres_adbc_attempt(
-                &template, a, schemas, on, limits, "stable", None, None, &supported
+                template, a, schemas, verify, limits, "stable", None, None, &supported
             ),
             batches
         )
     } else {
         read_batches!(
             prepare_attempt(
-                &template, a, route, schemas, on, limits, "stable", None, None, &supported
+                template, a, route, schemas, verify, limits, "stable", None, None, &supported
             ),
             batches
         )
     };
-    (read, outcome, server.sql())
+    (read, outcome, premise, server.sql(), secured)
 }
 
-/// Off, an attempt sends no scan, even over a duplicate. On, it sends `scan` (the key scan and
-/// what precedes it) as the last step of opening, after every qualifying read and before the
-/// statement, and otherwise the statements it sends off. A row back fails the attempt as it opens
-/// with `POSTGRES_SOURCE_UNIQUE`: after the scan the server sees no statement, only the owner's
-/// context read and its rollback.
-fn keyed_statement_order(route: &str, scan: &[&str]) {
+/// Under `trust` an attempt sends no premise statement, whatever the data holds. Under the other
+/// modes the catalog's reads, and under `data` the tests of what they leave, each after
+/// `bound`, are the last step of opening: after every qualifying read and before the statement,
+/// beside the statements that `trust` sends. A premise that fails ends the attempt as it opens:
+/// then the server sees no statement, only the owner's context read and its rollback.
+fn premise_statement_order(route: &str, bound: &[&str]) {
     let statement = String::from_utf8(keyed_template().artifact.fields().rendered().sql.clone())
         .expect("UTF-8");
-    let (off, off_sql) = keyed_attempt(route, false, true);
-    assert_eq!(off, Ok(2), "{off_sql:#?}");
-    assert!(!off_sql.iter().any(|s| s == KEY_SCAN), "{off_sql:#?}");
+    let broken = Held {
+        nulls: 2,
+        duplicates: 3,
+        ..Held::default()
+    };
+    let (read, premise, trust_sql) = keyed_attempt(route, Verify::Trust, broken);
+    assert_eq!((read, premise), (Ok(2), None), "{trust_sql:#?}");
+    let premises = [
+        NOT_NULL_SQL,
+        UNIQUE_INDEXES_SQL,
+        NULL_COUNT,
+        KEY_SCAN,
+        KEY_COUNT,
+    ];
+    let sends = |sql: &[String]| sql.iter().any(|s| premises.contains(&s.as_str()));
+    assert!(!sends(&trust_sql), "{trust_sql:#?}");
 
-    let (on, on_sql) = keyed_attempt(route, true, false);
-    assert_eq!(on, Ok(2), "{on_sql:#?}");
-    let at = on_sql.iter().position(|s| s == KEY_SCAN).expect("a scan");
-    let first = at + 1 - scan.len();
-    let sent: Vec<&str> = on_sql[first..=at].iter().map(String::as_str).collect();
-    assert_eq!(sent, scan, "{on_sql:#?}");
-    let mut without = on_sql.clone();
-    without.drain(first..=at);
-    assert_eq!(without, off_sql);
-    let catalog = |s: &String| SQL.iter().any(|(_, known)| *known == s.as_str());
-    assert!(on_sql[..first].iter().any(catalog), "{on_sql:#?}");
-    assert!(!on_sql[at..].iter().any(catalog), "{on_sql:#?}");
-    assert!(
-        on_sql.iter().position(|s| *s == statement) > Some(at),
-        "{on_sql:#?}"
+    let proven = Held {
+        not_null: true,
+        unique: true,
+        ..Held::default()
+    };
+    let not_null = Held {
+        not_null: true,
+        ..Held::default()
+    };
+    let nulls = Held {
+        nulls: 2,
+        ..Held::default()
+    };
+    let duplicates = Held {
+        duplicates: 3,
+        ..Held::default()
+    };
+    let field = |count| Some((PremiseSubject::Field("id".to_owned()), count));
+    let key = |count| Some((PremiseSubject::Key(vec!["id".to_owned()]), count));
+    // (mode, what the relation holds, the label and premise that fail, the data statements)
+    type Case<'a> = (
+        Verify,
+        Held,
+        Option<&'a str>,
+        Option<(PremiseSubject, Option<i64>)>,
+        &'a [&'a str],
     );
-
-    let (refused, refused_sql) = keyed_attempt(route, true, true);
-    assert_eq!(
-        refused,
-        Err(exec("POSTGRES_SOURCE_UNIQUE")),
-        "{refused_sql:#?}"
-    );
-    assert_eq!(refused_sql[..=at], on_sql[..=at]);
-    let after: Vec<&str> = refused_sql[at + 1..].iter().map(String::as_str).collect();
-    assert!(after.contains(&"ROLLBACK"), "{after:#?}");
-    assert!(
-        (after.iter()).all(|s| [CONTEXT_SQL, "ROLLBACK", "DEALLOCATE ALL"].contains(s)),
-        "{after:#?}"
-    );
+    let cases: [Case; 9] = [
+        (Verify::Catalog, proven, None, None, &[]),
+        (Verify::Data, proven, None, None, &[]),
+        (
+            Verify::Catalog,
+            Held::default(),
+            Some("NULL_UNPROVEN"),
+            field(None),
+            &[],
+        ),
+        (
+            Verify::Catalog,
+            not_null,
+            Some("KEY_UNPROVEN"),
+            key(None),
+            &[],
+        ),
+        (
+            Verify::Data,
+            Held::default(),
+            None,
+            None,
+            &[NULL_COUNT, KEY_SCAN],
+        ),
+        (Verify::Data, not_null, None, None, &[KEY_SCAN]),
+        (
+            Verify::Data,
+            nulls,
+            Some("NULL_FOUND"),
+            field(Some(2)),
+            &[NULL_COUNT],
+        ),
+        (
+            Verify::Data,
+            duplicates,
+            Some("UNIQUE"),
+            key(Some(3)),
+            &[NULL_COUNT, KEY_SCAN, KEY_COUNT],
+        ),
+        (
+            Verify::Data,
+            broken,
+            Some("NULL_FOUND"),
+            field(Some(2)),
+            &[NULL_COUNT],
+        ),
+    ];
+    for (verify, held, label, failed, data) in cases {
+        let (read, premise, sql) = keyed_attempt(route, verify, held);
+        let expected = label.map_or(Ok(2), |l| Err(exec(&format!("POSTGRES_SOURCE_{l}"))));
+        assert_eq!(read, expected, "{verify:?} {sql:#?}");
+        let expected = failed.map(|(subject, count)| FailedPremise {
+            count,
+            ..FailedPremise::new(RELATION.0, RELATION.1, subject)
+        });
+        assert_eq!(premise, expected, "{verify:?}");
+        let mut block = vec![NOT_NULL_SQL, UNIQUE_INDEXES_SQL];
+        for test in data {
+            block.extend(bound);
+            block.push(test);
+        }
+        let first = (sql.iter().position(|s| s == NOT_NULL_SQL)).expect("a catalog read");
+        let last = first + block.len();
+        assert_eq!(sql[first..last], block, "{verify:?} {sql:#?}");
+        assert_eq!(sql[..first], trust_sql[..first], "{verify:?}");
+        let after = &sql[last..];
+        assert!(!sends(after), "{verify:?} {sql:#?}");
+        if label.is_none() {
+            assert_eq!(after, &trust_sql[first..], "{verify:?}");
+            assert!(after.contains(&statement), "{verify:?}");
+        } else {
+            assert!(after.iter().any(|s| s == "ROLLBACK"), "{after:#?}");
+            let ends = [CONTEXT_SQL, "ROLLBACK", "DEALLOCATE ALL"];
+            assert!(
+                after.iter().all(|s| ends.contains(&s.as_str())),
+                "{verify:?} {after:#?}"
+            );
+        }
+    }
 }
 
-/// Phase87 S1 on the `postgres_rows` owner (pietto-drivers' client), whose statement timeout of
-/// the time left bounds each scan as it bounds the statement (the route has no deadline timer).
+/// The unique index of a table covers no row of its inheritance child, and its constraint may miss
+/// there too: the table's own index and constraint prove no key, and a field only with the child's.
 #[cfg(unix)] // the route needs the null character device
 #[test]
-fn verify_keys_scans_last_as_a_postgres_rows_attempt_opens() {
+fn a_table_with_an_inheritance_child_proves_no_key_and_a_field_only_with_the_child() {
     if crate::forge::rerun_clean() {
         return;
     }
-    keyed_statement_order("postgres_rows", &[STATEMENT_TIMEOUT, KEY_SCAN]);
+    let attempt = |verify, child| {
+        let held = Held {
+            not_null: true,
+            unique: true,
+            child,
+            ..Held::default()
+        };
+        let (read, premise, sql) = keyed_attempt("postgres_rows", verify, held);
+        assert!(sql.iter().any(|s| s == NOT_NULL_SQL), "{sql:#?}");
+        (read, premise.map(|p| p.subject))
+    };
+    let refused = |label: &str, subject| {
+        let label = format!("POSTGRES_SOURCE_{label}_UNPROVEN");
+        (Err(exec(&label)), Some(subject))
+    };
+    assert_eq!(attempt(Verify::Catalog, None), (Ok(2), None));
+    assert_eq!(
+        attempt(Verify::Catalog, Some(true)),
+        refused("KEY", PremiseSubject::Key(vec!["id".to_owned()]))
+    );
+    assert_eq!(
+        attempt(Verify::Catalog, Some(false)),
+        refused("NULL", PremiseSubject::Field("id".to_owned()))
+    );
+    // The data of the table and its child has neither a NULL nor two equal keys.
+    assert_eq!(attempt(Verify::Data, Some(false)), (Ok(2), None));
 }
 
-/// Phase87 S1 on the `postgres_adbc` owner, whose deadline timer bounds each scan.
+/// A source that the catalog no longer has as the contract states it ends the attempt as it opens,
+/// in every mode, and the server never sees the statement; a trusted column's type is not tested.
+fn stale_sources_end_the_attempt(route: &str) {
+    let statement = String::from_utf8(keyed_template().artifact.fields().rendered().sql.clone())
+        .expect("UTF-8");
+    let id = || PremiseSubject::Field("id".to_owned());
+    for (stale, subject, label) in [
+        (
+            Stale::Relation,
+            PremiseSubject::Relation,
+            "RELATION_MISSING",
+        ),
+        (Stale::Column, id(), "COLUMN_MISSING"),
+        (Stale::Type, id(), "COLUMN_TYPE"),
+    ] {
+        for verify in [Verify::Catalog, Verify::Data, Verify::Trust] {
+            let held = Held {
+                not_null: true,
+                unique: true,
+                stale: Some(stale),
+                ..Held::default()
+            };
+            let (read, premise, sql) = keyed_attempt(route, verify, held);
+            if (stale, verify) == (Stale::Type, Verify::Trust) {
+                assert_eq!((read, premise), (Ok(2), None), "{sql:#?}");
+                continue;
+            }
+            let refused = exec(&format!("POSTGRES_SOURCE_{label}"));
+            assert_eq!(read, Err(refused), "{stale:?} {verify:?}");
+            let mut expected = FailedPremise::new(RELATION.0, RELATION.1, subject.clone());
+            expected.types = (premise.as_ref()).and_then(|found| found.types.clone());
+            assert_eq!(
+                expected.types.is_some(),
+                label == "COLUMN_TYPE",
+                "{premise:?}"
+            );
+            assert_eq!(premise, Some(expected), "{stale:?} {verify:?}");
+            assert!(!sql.contains(&statement), "{sql:#?}");
+            assert!(sql.iter().any(|s| s == "ROLLBACK"), "{sql:#?}");
+        }
+    }
+}
+
+/// A column that nobody reads stops no attempt, whatever its type, its collation or its virtual
+/// expression, and no catalog read asks for them; the same type of a column that is read does.
+fn a_column_is_checked_where_it_is_read(route: &str) {
+    for verify in [Verify::Catalog, Verify::Data, Verify::Trust] {
+        let held = |stale| Held {
+            not_null: true,
+            unique: true,
+            stale: Some(stale),
+            ..Held::default()
+        };
+        let (read, premise, sql) = keyed_attempt(route, verify, held(Stale::MoreColumns));
+        assert_eq!((read, premise), (Ok(2), None), "{sql:#?}");
+        // A contract can state the enum, but not where a function of the user makes its text.
+        for (kind, why) in [
+            (
+                "e",
+                "has the enum type app.mood, which an extension brings, or for which you made an \
+                 implicit cast, a cast to text or json by a function, or a default operator class: \
+                 drop that cast or class, or leave the column out of the query",
+            ),
+            (
+                "d",
+                "has the type app.mood, which this query reads and no contract storage describes: \
+                 leave the column out of the query",
+            ),
+        ] {
+            let (read, premise, _) = keyed_attempt(route, verify, held(Stale::UserType(kind)));
+            let (label, stated) = match verify {
+                Verify::Trust => ("TYPE_NOT_QUALIFIED", None),
+                _ => ("COLUMN_TYPE", Some("pg_int8".to_owned())),
+            };
+            assert_eq!(read, Err(exec(&format!("POSTGRES_SOURCE_{label}"))));
+            let subject = PremiseSubject::Field("id".to_owned());
+            let mut expected = FailedPremise::new(RELATION.0, RELATION.1, subject);
+            expected.types = Some(("app.mood".to_owned(), stated));
+            if kind == "d" || verify == Verify::Trust {
+                expected.view = Some(Box::new(RefusedView {
+                    function: None,
+                    explanation: Some(format!("column id of {}.{} {why}", RELATION.0, RELATION.1)),
+                }));
+            }
+            assert_eq!(premise, Some(expected), "{verify:?} {kind}");
+        }
+    }
+    let of_view = |filters| {
+        let held = Held {
+            stale: Some(Stale::View { filters }),
+            ..Held::default()
+        };
+        keyed_attempt(route, Verify::Trust, held)
+    };
+    // The view hands the column on to nobody; no catalog read asks for its type.
+    let (read, premise, sql) = of_view(false);
+    assert_eq!((read, premise), (Ok(2), None), "{sql:#?}");
+    // It filters by the column, an enum, which only compares.
+    let (read, premise, sql) = of_view(true);
+    assert_eq!((read, premise), (Ok(2), None), "{sql:#?}");
+}
+
+/// Each view of [`captured`] as the source of a statement: the functions, the operators, the types
+/// and the forms of its own text decide, wherever they stand in it.
+fn a_view_is_judged_by_what_it_calls(route: &str) {
+    let captured = captured();
+    // Another server writes other trees: a new pin asks for a new capture.
+    let pinned = include_str!("../../pietto-observe/src/release.rs");
+    let release = captured.release.split(' ').next().unwrap_or_default();
+    assert!(pinned.contains(&format!("\"{release}\"")));
+    let once = "query result:\n    from rows\n    group by:\n        rows.id\n    select:\n        i = rows.id\n        n = sum(rows.id)\n";
+    let own = "query one:\n    from rows\n    select id\nquery result:\n    from one\n    let r2 = one\n    inner join r2 on one.id == r2.id\n    group by:\n        one.id\n    select:\n        i = one.id\n        n = sum(one.id)\n";
+    let name = |of: &str| format!("postgres_views_{of}_{route}");
+    let once = keyed_template_of(&name("once"), once);
+    let own = keyed_template_of(&name("own"), own);
+    let twice = keyed_template();
+    let attempt = |template: &Arc<ExecutionTemplate>, oid| {
+        let held = Held {
+            stale: Some(Stale::Captured(oid)),
+            ..Held::default()
+        };
+        let found = Vec::new();
+        let (read, _, premise, ..) = keyed_attempt_of(
+            template,
+            route,
+            Verify::Trust,
+            held,
+            found,
+            limits(),
+            usize::MAX,
+        );
+        (read, premise)
+    };
+    let judge = |(view, oid, verdict, function): &(String, i64, String, String)| {
+        let label = match verdict.as_str() {
+            "ok" => {
+                assert_eq!(attempt(&twice, *oid), (Ok(2), None), "{view}");
+                return;
+            }
+            "many" => {
+                for template in [&once, &own] {
+                    assert_eq!(attempt(template, *oid), (Ok(2), None), "{view}");
+                }
+                let (read, premise) = attempt(&twice, *oid);
+                assert_eq!(read, Err(exec("POSTGRES_SOURCE_VIEW_READ_TWICE")), "{view}");
+                let said = premise.and_then(|premise| premise.view?.explanation);
+                assert!(said.is_some_and(|said| said.contains(" twice, and ")));
+                return;
+            }
+            // One read of the view, and a scan for each place that names the output.
+            "output" => {
+                let (read, premise) = attempt(&once, *oid);
+                assert_eq!(read, Err(exec("POSTGRES_SOURCE_VIEW_READ_TWICE")), "{view}");
+                let said = premise.and_then(|premise| premise.view?.explanation);
+                let said = said.unwrap_or_default();
+                assert!(said.starts_with("PostgreSQL may run a subquery of "));
+                return;
+            }
+            "call" => "CALLABLE_NOT_QUALIFIED",
+            "expr" => "NODE_NOT_QUALIFIED",
+            "empty" => "VIEW_NOT_POPULATED",
+            "source_collation_not_admitted" => "COLLATION_NOT_QUALIFIED",
+            other => panic!("{view}: {other}"),
+        };
+        let (read, premise) = attempt(&once, *oid);
+        assert_eq!(
+            read,
+            Err(exec(&format!("POSTGRES_SOURCE_{label}"))),
+            "{view}"
+        );
+        let premise = premise.expect("the place of the refusal");
+        let place = (premise.namespace.as_str(), premise.name.as_str());
+        assert_eq!(place, RELATION, "{view}");
+        if !function.is_empty() {
+            let called = premise.view.as_ref().and_then(|v| v.function.as_ref());
+            assert_eq!(called, Some(function), "{view}");
+        }
+        let said = premise.view.and_then(|v| v.explanation).unwrap_or_default();
+        assert!(
+            said.is_empty() == (label == "COLLATION_NOT_QUALIFIED"),
+            "{view}: {said}"
+        );
+    };
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    // Half of the processors: the tests beside this one measure time.
+    let threads = std::thread::available_parallelism().map_or(1, |all| all.get().div_ceil(2));
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                while let Some(view) = captured.views.get(next.fetch_add(1, Ordering::SeqCst)) {
+                    judge(view);
+                }
+            });
+        }
+    });
+    let seen: std::collections::BTreeSet<&str> = (captured.views.iter())
+        .map(|(_, _, verdict, _)| verdict.as_str())
+        .collect();
+    let kinds = ["call", "empty", "expr", "many", "ok", "output"];
+    assert!(kinds.iter().all(|kind| seen.contains(kind)), "{seen:?}");
+}
+
+#[cfg(unix)] // the route needs the null character device
 #[test]
-#[ignore = "needs PIETTO_ADBC_LIBRARY (adbc-driver-postgresql 1.13.0)"]
-fn verify_keys_scans_last_as_a_postgres_adbc_attempt_opens() {
+fn a_postgres_rows_attempt_judges_a_view_by_what_it_calls() {
     if crate::forge::rerun_clean() {
         return;
     }
-    keyed_statement_order("postgres_adbc", &[KEY_SCAN]);
+    a_view_is_judged_by_what_it_calls("postgres_rows");
+}
+
+#[test]
+#[ignore = "needs PIETTO_ADBC_LIBRARY (adbc-driver-postgresql 1.13.0)"]
+fn a_postgres_adbc_attempt_judges_a_view_by_what_it_calls() {
+    if crate::forge::rerun_clean() {
+        return;
+    }
+    a_view_is_judged_by_what_it_calls("postgres_adbc");
+}
+
+/// What an open attempt on `route` knows of another read of a view of [`captured`], and that a rule
+/// of `check()` and the scan of `verify="data"` ask for it.
+macro_rules! read_again {
+    ($prepare:expr) => {{
+        let mut owner = $prepare.expect("an owner");
+        let opened = owner.open().map_err(|error| raised(&error));
+        let reads = (owner.qualification()).map(|qualification| qualification.reads[0].clone());
+        let relation = format!("\"{}\".\"{}\"", RELATION.0, RELATION.1);
+        let rule =
+            format!("SELECT 1 FROM {relation} AS \"a\" INNER JOIN {relation} AS \"b\" ON TRUE");
+        let ruled = opened.is_ok().then(|| {
+            owner.begin_checks().expect("a savepoint");
+            owner.check_rows(&rule, 1).err().map(|error| raised(&error))
+        });
+        owner.close();
+        (opened, reads, ruled.flatten())
+    }};
+}
+
+fn a_view_says_what_another_read_answers(route: &str) {
+    let once = "query result:\n    from rows\n    group by:\n        rows.id\n    select:\n        i = rows.id\n        n = sum(rows.id)\n";
+    let once = keyed_template_of(&format!("postgres_views_again_{route}"), once);
+    let attempt = |template: &Arc<ExecutionTemplate>, stale, verify| {
+        let held = Held {
+            stale: Some(stale),
+            ..Held::default()
+        };
+        let server = keyed_server_of(template, route, held, Vec::new(), |_, sql| {
+            (sql.starts_with("SAVEPOINT ") || sql == "DEALLOCATE ALL")
+                .then(|| Reply::Command(sql.to_owned()))
+        });
+        let (a, limits, supported) = (access(server.port), limits(), supported());
+        let schemas = vec![RELATION.0.to_owned(), "pg_catalog".to_owned()];
+        if route == "postgres_adbc" {
+            read_again!(prepare_postgres_adbc_attempt(
+                template, a, schemas, verify, limits, "stable", None, None, &supported
+            ))
+        } else {
+            read_again!(prepare_attempt(
+                template, a, route, schemas, verify, limits, "stable", None, None, &supported
+            ))
+        }
+    };
+    let twice = Some(exec("POSTGRES_SOURCE_VIEW_READ_TWICE"));
+    // The view, the relation that holds what may choose, and the function of another transaction.
+    for (view, held, later) in [
+        ("plain", None, None),
+        ("now", None, Some("now")),
+        ("date_trunc", None, Some("date_trunc")),
+        ("cast_clock", None, Some("timestamptz_in")),
+        ("current_date", None, Some("the time of the transaction")),
+        ("limit", Some("limit"), None),
+        ("below", Some("limit"), None),
+        ("out_where", Some("out_where"), None),
+        // A condition's EXISTS becomes a join, and beside an OR it has two plans.
+        ("and_exists", Some("and_exists"), None),
+        ("not_exists", Some("not_exists"), None),
+        ("or_exists", Some("or_exists"), None),
+        ("or_exists_view", Some("limit"), None),
+        ("joined_limit", Some("joined_limit"), None),
+        ("any_array", None, None),
+        // The rows of an EXISTS are counted, and ties in the order of the values are equal.
+        ("exists_limit", None, None),
+        ("agg_self", None, None),
+        ("agg_distinct", None, None),
+    ] {
+        let stale = Stale::Captured(captured_oid(view));
+        let (opened, reads, ruled) = attempt(&once, stale, Verify::Trust);
+        assert_eq!(opened, Ok(()), "{view}");
+        let reads = reads.expect("qualified");
+        let relations: Vec<_> = (reads.unsteady.iter())
+            .map(|choice| {
+                let copied = choice.copied || choice.twice;
+                (choice.relation, copied, choice.split, choice.shared)
+            })
+            .collect();
+        // One read computes it once, but for a subquery of an expression and beside a JOIN.
+        let shared = !["limit", "below"].contains(&view);
+        let held: Vec<_> = (held.iter())
+            .map(|of| {
+                (
+                    captured_oid(of),
+                    false,
+                    view.starts_with("or_exists"),
+                    shared,
+                )
+            })
+            .collect();
+        assert_eq!(relations, held, "{view}");
+        assert_eq!(ruled == twice, !held.is_empty(), "{view}: {ruled:?}");
+        let called = reads.later.map(|(_, of)| match of {
+            Named::Function(oid) => captured_function(oid),
+            Named::Word(word) => word,
+            other => panic!("{view}: {other:?}"),
+        });
+        assert_eq!(called.as_deref(), later, "{view}");
+    }
+    // The query relies on the key, and the scan that tests it is a read before the statement's.
+    let one = keyed_template_of(
+        &format!("postgres_views_data_{route}"),
+        "query one:\n    from rows\n    select id\nquery result:\n    from one\n    let r2 = one\n    inner join r2 on one.id == r2.id\n    group by:\n        one.id\n    select:\n        i = one.id\n        n = sum(one.id)\n",
+    );
+    let stale = |view| Stale::Captured(captured_oid(view));
+    let (opened, ..) = attempt(&one, stale("limit"), Verify::Data);
+    assert_eq!(opened.err(), twice);
+    assert_eq!(attempt(&one, stale("limit"), Verify::Trust).0, Ok(()));
+    assert_eq!(attempt(&one, stale("plain"), Verify::Data).0, Ok(()));
+    // A function of the user that PostgreSQL recorded for the view, and no node of its query names.
+    let (opened, ..) = attempt(&once, Stale::Depends, Verify::Trust);
+    let refused = exec("POSTGRES_SOURCE_CALLABLE_NOT_QUALIFIED");
+    assert_eq!(opened, Err(refused));
+}
+
+#[cfg(unix)] // the route needs the null character device
+#[test]
+fn a_postgres_rows_attempt_knows_what_another_read_answers() {
+    if crate::forge::rerun_clean() {
+        return;
+    }
+    a_view_says_what_another_read_answers("postgres_rows");
+}
+
+#[test]
+#[ignore = "needs PIETTO_ADBC_LIBRARY (adbc-driver-postgresql 1.13.0)"]
+fn a_postgres_adbc_attempt_knows_what_another_read_answers() {
+    if crate::forge::rerun_clean() {
+        return;
+    }
+    a_view_says_what_another_read_answers("postgres_adbc");
+}
+
+/// A table with row security is read as the role that the contract names and no other; the policies
+/// that hold for the role are judged as a view is, and the owner says whose rows it saw.
+fn a_secured_table_is_read_as_its_role(route: &str) {
+    let query = "query result:\n    from rows\n    group by:\n        rows.id\n    select:\n        i = rows.id\n        n = sum(rows.id)\n";
+    let template = |role: Option<&str>| {
+        let name = format!("postgres_secured_{}_{route}", role.unwrap_or("none"));
+        keyed_template_as(&name, query, role)
+    };
+    let (none, reader, other) = (
+        template(None),
+        template(Some("reader")),
+        template(Some("app_owner")),
+    );
+    let attempt_under = |template: &Arc<ExecutionTemplate>, root, active, policy, permissive| {
+        let held = Held {
+            stale: Some(Stale::Secured {
+                root,
+                active,
+                policy,
+                permissive,
+            }),
+            ..Held::default()
+        };
+        let (verify, batches) = (Verify::Trust, usize::MAX);
+        keyed_attempt_of(template, route, verify, held, vec![], limits(), batches)
+    };
+    let attempt =
+        |template, root, active, policy| attempt_under(template, root, active, policy, true);
+    let saw = |relation: &str, policies_of: Option<&str>, active| RowSecurity {
+        relation: ("public".to_owned(), relation.to_owned()),
+        role: "reader".to_owned(),
+        policies_of: policies_of.map(str::to_owned),
+        active,
+    };
+    let refused = |(read, _, premise, ..): KeyedAttempt| {
+        let view = premise.expect("the source").view.expect("a sentence");
+        let (_, label) = read.expect_err("a refusal");
+        let label = label.trim_start_matches("POSTGRES_SOURCE_").to_owned();
+        (label, view.function, view.explanation.unwrap_or_default())
+    };
+    let add =
+        r#"add {"key":"row_security","scope":"source","value":"ROLE"} to the source's "premises""#;
+    let (label, _, said) = refused(attempt(&none, "a", true, "who"));
+    assert!(label == "RLS_NOT_QUALIFIED" && said.contains(add), "{said}");
+    // Through a view too, and for a role that no policy binds.
+    let (label, _, said) = refused(attempt(&none, "plain", false, "who"));
+    assert!(label == "RLS_NOT_QUALIFIED" && said.starts_with("public.a has row security"));
+    let (label, _, said) = refused(attempt(&other, "a", true, "who"));
+    assert_eq!(label, "RLS_ROLE");
+    assert!(
+        said.contains("app_owner reads") && said.contains("role is reader"),
+        "{said}"
+    );
+    for policy in ["who", "exists", "inrow", "any", "all"] {
+        let (read, _, _, sql, secured) = attempt(&reader, "a", true, policy);
+        assert_eq!(read, Ok(2), "{policy}");
+        assert_eq!(secured, [saw(RELATION.1, Some("postgres"), true)]);
+        // LOCK TABLE locks no table that a policy reads; a SELECT of no row does.
+        let hold = format!("SELECT FROM \"{}\".\"{}\" LIMIT 0", RELATION.0, RELATION.1);
+        assert_eq!(
+            sql.iter().any(|s| s.contains(&hold)),
+            policy != "who",
+            "{sql:#?}"
+        );
+    }
+    let (label, called, said) = refused(attempt(&reader, "a", true, "ownfn"));
+    assert_eq!(
+        (label.as_str(), called.as_deref()),
+        ("POLICY_CALL_NOT_QUALIFIED", Some("f.twice(integer)"))
+    );
+    assert!(
+        said.starts_with("policy p of public.") && said.contains("current_user"),
+        "{said}"
+    );
+    // The policy of a role that reads past it is not judged.
+    let (read, .., secured) = attempt(&reader, "a", false, "ownfn");
+    assert_eq!(read, Ok(2));
+    assert_eq!(secured, [saw(RELATION.1, Some("postgres"), false)]);
+    // PostgreSQL shows a role no row where no permissive policy holds for it.
+    let (label, _, said) = refused(attempt_under(&reader, "a", true, "who", false));
+    assert_eq!(label, "RLS_NO_POLICY");
+    assert!(said.contains("shows this role no row at all"), "{said}");
+    let (read, ..) = attempt_under(&reader, "a", false, "who", false);
+    assert_eq!(read, Ok(2));
+    // A view that tests the role itself is named beside its table.
+    let (read, .., secured) = attempt(&reader, "who", true, "who");
+    assert_eq!(read, Ok(2));
+    let table = saw("a", Some("postgres"), true);
+    assert_eq!(secured, [table, saw(RELATION.1, None, true)]);
+    let under = |stale| {
+        let held = Held {
+            stale: Some(stale),
+            ..Held::default()
+        };
+        let (verify, batches) = (Verify::Trust, usize::MAX);
+        keyed_attempt_of(&reader, route, verify, held, vec![], limits(), batches)
+    };
+    let twice = query.replace(
+        "from rows\n",
+        "from rows\n    let r2 = rows\n    inner join r2 on rows.id == r2.id\n",
+    );
+    let twice = keyed_template_as(
+        &format!("postgres_secured_twice_{route}"),
+        &twice,
+        Some("reader"),
+    );
+    // The role of the contract is that of both names of the session.
+    for at in [2, 3] {
+        let (_, label) = under(Stale::User(at)).0.expect_err("another role");
+        assert!(label.ends_with("_NATIVE_CONTEXT"), "{at}: {label}");
+    }
+    // Each policy of the captured tables: what it may hold, and whom it may read.
+    for (table, oid, label, said) in &captured().tables {
+        let found = under(Stale::Captured(*oid));
+        if ["ok", "once"].contains(&label.as_str()) {
+            assert_eq!(found.0, Ok(2), "{table}");
+            let saw = saw(RELATION.1, Some("postgres"), true);
+            assert_eq!(found.4, [saw], "{table}");
+            // One read, by one process: each parallel worker would choose for itself.
+            let serial = found.3.iter().any(|sql| sql == SERIAL_SQL);
+            assert_eq!(serial, label == "once", "{table}");
+            let held = Held {
+                stale: Some(Stale::Captured(*oid)),
+                ..Held::default()
+            };
+            let (verify, batches) = (Verify::Trust, usize::MAX);
+            let found = keyed_attempt_of(&twice, route, verify, held, vec![], limits(), batches);
+            if label == "ok" {
+                assert_eq!(found.0, Ok(2), "{table}");
+                continue;
+            }
+            let (refused, _, explanation) = refused(found);
+            assert_eq!(refused, "VIEW_READ_TWICE", "{table}");
+            assert!(explanation.contains(" each time: read "), "{explanation}");
+            assert!(explanation.contains(said), "{table}: {explanation}");
+            continue;
+        }
+        let (refused, _, explanation) = refused(found);
+        assert!(refused.ends_with(label), "{table}: {refused}");
+        assert!(explanation.contains(said), "{table}: {explanation}");
+    }
+    // The row security of a child does not hold for a query of its parent.
+    let held = Held {
+        child: Some(true),
+        stale: Some(Stale::SecuredChild),
+        ..Held::default()
+    };
+    let (read, .., secured) = keyed_attempt_of(
+        &none,
+        route,
+        Verify::Trust,
+        held,
+        vec![],
+        limits(),
+        usize::MAX,
+    );
+    assert_eq!((read, secured), (Ok(2), vec![]));
+}
+
+#[cfg(unix)] // the route needs the null character device
+#[test]
+fn a_postgres_rows_attempt_reads_a_secured_table_as_its_role() {
+    if crate::forge::rerun_clean() {
+        return;
+    }
+    a_secured_table_is_read_as_its_role("postgres_rows");
+}
+
+#[test]
+#[ignore = "needs PIETTO_ADBC_LIBRARY (adbc-driver-postgresql 1.13.0)"]
+fn a_postgres_adbc_attempt_reads_a_secured_table_as_its_role() {
+    if crate::forge::rerun_clean() {
+        return;
+    }
+    a_secured_table_is_read_as_its_role("postgres_adbc");
+}
+
+#[cfg(unix)] // the route needs the null character device
+#[test]
+fn a_postgres_rows_attempt_checks_a_column_where_it_is_read() {
+    if crate::forge::rerun_clean() {
+        return;
+    }
+    a_column_is_checked_where_it_is_read("postgres_rows");
+}
+
+#[test]
+#[ignore = "needs PIETTO_ADBC_LIBRARY (adbc-driver-postgresql 1.13.0)"]
+fn a_postgres_adbc_attempt_checks_a_column_where_it_is_read() {
+    if crate::forge::rerun_clean() {
+        return;
+    }
+    a_column_is_checked_where_it_is_read("postgres_adbc");
+}
+
+#[cfg(unix)] // the route needs the null character device
+#[test]
+fn stale_sources_end_a_postgres_rows_attempt() {
+    if crate::forge::rerun_clean() {
+        return;
+    }
+    stale_sources_end_the_attempt("postgres_rows");
+}
+
+#[test]
+#[ignore = "needs PIETTO_ADBC_LIBRARY (adbc-driver-postgresql 1.13.0)"]
+fn stale_sources_end_a_postgres_adbc_attempt() {
+    if crate::forge::rerun_clean() {
+        return;
+    }
+    stale_sources_end_the_attempt("postgres_adbc");
+}
+
+/// On `postgres_rows` (pietto-drivers' client) the statement timeout of the time left bounds each
+/// test of the data as it bounds the statement (the route has no deadline timer).
+#[cfg(unix)] // the route needs the null character device
+#[test]
+fn premises_verify_last_as_a_postgres_rows_attempt_opens() {
+    if crate::forge::rerun_clean() {
+        return;
+    }
+    premise_statement_order("postgres_rows", &[STATEMENT_TIMEOUT]);
+}
+
+/// On `postgres_adbc` the owner's deadline timer bounds each test.
+#[test]
+#[ignore = "needs PIETTO_ADBC_LIBRARY (adbc-driver-postgresql 1.13.0)"]
+fn premises_verify_last_as_a_postgres_adbc_attempt_opens() {
+    if crate::forge::rerun_clean() {
+        return;
+    }
+    premise_statement_order("postgres_adbc", &[]);
+}
+
+/// The rules of `check()` in one attempt of `route`, whose request only names their source: each
+/// statement follows the tests of what it relies on, once in the attempt, and only the rows of a
+/// violated rule have a LIMIT. A rule that breaks a premise, and one whose statement the server
+/// refuses, fail alone: the transaction goes back to its savepoint and the next rule runs in it.
+/// An error that is no rule's own ends the attempt, whose failure names the rule.
+fn rules_run_in_one_transaction(route: &str, bound: &[&str]) {
+    let held = Held {
+        nulls: 2,
+        ..Held::default()
+    };
+    let broken = |sql: &str| {
+        (sql == "SELECT broken")
+            .then(|| Reply::Error("22012".to_owned(), "division by zero".to_owned()))
+    };
+    let attempt = |held: Held, read: &[&str], verify, names: &[&str], own: bool| {
+        let server = keyed_server(route, held, Vec::new(), move |session, sql| {
+            if session.status == b'E' && !sql.starts_with("ROLLBACK") {
+                let ended = "current transaction is aborted";
+                return Some(Reply::Error("25P02".to_owned(), ended.to_owned()));
+            }
+            broken(sql).or_else(|| match sql {
+                "DEALLOCATE ALL" => Some(Reply::Command(sql.to_owned())),
+                "SELECT none" => Some(Reply::Rows(rows(1, vec![vec![big(0)]]))),
+                "SELECT some" => Some(Reply::Rows(rows(1, vec![vec![big(7)]]))),
+                "SELECT rows LIMIT 2" => {
+                    let found = [(8, 0.5), (9, f64::INFINITY)];
+                    let found = found.map(|(n, x)| vec![big(n), Cell::Float(x)]);
+                    Some(Reply::Rows(rows(2, found.to_vec())))
+                }
+                _ => None,
+            })
+        });
+        let statement = |sql: &str, relies: bool| ServerStatement {
+            sql: sql.to_owned(),
+            columns: [("n", "Int"), ("x", "Float")]
+                .map(|(label, tag)| (label.to_owned(), tag.to_owned()))
+                .to_vec(),
+            relied: (relies.then(|| RelationPremises {
+                namespace: RELATION.0.to_owned(),
+                name: RELATION.1.to_owned(),
+                non_null: vec!["id".to_owned()],
+                keys: Vec::new(),
+                collations: Vec::new(),
+            }))
+            .into_iter()
+            .collect(),
+            reads: Vec::new(),
+            evidence: Vec::new(),
+        };
+        let rules = names.iter().map(|name| CheckedRule {
+            name: (*name).to_owned(),
+            kind: "check".to_owned(),
+            count: statement(
+                &format!("SELECT {}", name.trim_end_matches('!')),
+                name.ends_with('!'),
+            ),
+            rows: statement("SELECT rows", false),
+        });
+        let run = CheckRun::<_, (String, String)>::new(rules.collect(), 2);
+        let schemas = vec![RELATION.0.to_owned(), "pg_catalog".to_owned()];
+        let (a, limits, supported) = (access(server.port), limits(), supported());
+        let mut template = (*keyed_template()).clone();
+        let relation = (RELATION.0.to_owned(), RELATION.1.to_owned());
+        let read = read.iter().map(|&column| column.to_owned()).collect();
+        template.rule_reads = vec![(relation, read)];
+        let template = Arc::new(template);
+        macro_rules! ran {
+            ($owner:expr) => {{
+                let mut owner = $owner.expect("an owner");
+                let ended = owner.open().and_then(|()| {
+                    run_checks(&mut owner, &run, verify, |_, _, _, error| {
+                        own.then(|| raised(error))
+                    })
+                });
+                owner.close();
+                (ended.map_err(|e| raised(&e)), owner.outcome())
+            }};
+        }
+        let (ended, outcome) = if route == "postgres_adbc" {
+            ran!(prepare_postgres_adbc_attempt(
+                &template, a, schemas, verify, limits, "stable", None, None, &supported
+            ))
+        } else {
+            ran!(prepare_attempt(
+                &template, a, route, schemas, verify, limits, "stable", None, None, &supported
+            ))
+        };
+        (ended, outcome, run, server.sql())
+    };
+    let own = String::from_utf8(keyed_template().artifact.fields().rendered().sql.clone())
+        .expect("UTF-8");
+    let shown = |run: &CheckRun<ServerStatement, (String, String)>| {
+        (run.counted().into_iter())
+            .map(|found| (found.violations, found.samples.len(), found.failure))
+            .collect::<Vec<_>>()
+    };
+    let after = |sql: &[String]| {
+        let first = sql
+            .iter()
+            .position(|s| s == SAVEPOINT)
+            .expect("a savepoint");
+        assert!(!sql.contains(&own), "{sql:#?}");
+        (sql[first..].iter())
+            .filter(|s| ![CONTEXT_SQL, "DEALLOCATE ALL"].contains(&s.as_str()))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let data = |sql: &[&'static str]| {
+        (sql.iter())
+            .flat_map(|s| bound.iter().copied().chain([*s]))
+            .collect::<Vec<_>>()
+    };
+
+    let names = ["none!", "none", "broken", "some", "none!"];
+    let (ended, outcome, run, sql) = attempt(held, &["id"], Verify::Data, &names, true);
+    assert_eq!(ended, Ok(()), "{sql:#?}");
+    assert_eq!(outcome.transaction, "COMMIT_ACK");
+    assert_eq!(run.running(), None);
+    let null = Some(exec("POSTGRES_SOURCE_NULL_FOUND"));
+    let counted = shown(&run);
+    assert!(counted[2].2.is_some());
+    assert_eq!(
+        [&counted[..2], &counted[3..]].concat(),
+        [
+            (None, 0, null.clone()),
+            (Some(0), 0, None),
+            (Some(7), 2, None),
+            (None, 0, null)
+        ]
+    );
+    let samples = &run.counted()[3].samples;
+    assert_eq!(
+        samples[0],
+        [Native::Int(8.into()), Native::Float(0.5)],
+        "{samples:?}"
+    );
+    let premise = [&[NOT_NULL_SQL][..], &data(&[NULL_COUNT])].concat();
+    let expected = [
+        &[SAVEPOINT][..],
+        &premise,
+        &[ROLLBACK_TO_SAVEPOINT],
+        &data(&["SELECT none", "SELECT broken"]),
+        &[ROLLBACK_TO_SAVEPOINT],
+        &data(&["SELECT some", "SELECT rows LIMIT 2"]),
+        &[ROLLBACK_TO_SAVEPOINT, "COMMIT"],
+    ];
+    assert_eq!(after(&sql), expected.concat());
+
+    // Without `alone`'s word the first error ends the attempt, whose aborted transaction does not
+    // answer the context read before a ROLLBACK.
+    let (ended, outcome, run, sql) = attempt(
+        held,
+        &["id"],
+        Verify::Trust,
+        &["none!", "broken", "none"],
+        false,
+    );
+    assert!(ended.is_err(), "{sql:#?}");
+    assert_eq!(outcome.transaction, "UNKNOWN");
+    assert_eq!(
+        run.running(),
+        Some(("broken".to_owned(), "check".to_owned()))
+    );
+    assert_eq!(shown(&run), [(Some(0), 0, None)]);
+    let expected = [&[SAVEPOINT][..], &data(&["SELECT none", "SELECT broken"])];
+    assert_eq!(after(&sql), expected.concat());
+
+    // The columns that the rules read are compared with the catalog, and no other.
+    let stale = Held {
+        stale: Some(Stale::Type),
+        ..held
+    };
+    let refused = Err(exec("POSTGRES_SOURCE_COLUMN_TYPE"));
+    for (read, expected) in [(&[][..], Ok(())), (&["id"], refused)] {
+        let (ended, ..) = attempt(stale, read, Verify::Catalog, &["none"], true);
+        assert_eq!(ended, expected, "{read:?}");
+    }
+}
+
+#[cfg(unix)] // the route needs the null character device
+#[test]
+fn rules_run_in_one_transaction_of_postgres_rows() {
+    if crate::forge::rerun_clean() {
+        return;
+    }
+    rules_run_in_one_transaction("postgres_rows", &[STATEMENT_TIMEOUT]);
+}
+
+#[test]
+#[ignore = "needs PIETTO_ADBC_LIBRARY (adbc-driver-postgresql 1.13.0)"]
+fn rules_run_in_one_transaction_of_postgres_adbc() {
+    if crate::forge::rerun_clean() {
+        return;
+    }
+    rules_run_in_one_transaction("postgres_adbc", &[]);
+}
+
+/// An attempt locks its sources before the first statement that takes its snapshot, so no other
+/// session reloads one in the middle of it. A role that the server refuses the lock starts the
+/// transaction again, holds the source by a SELECT of no row after the catalog's reads, and the
+/// attempt ends where another session reloaded the source in between.
+fn sources_are_locked_before_the_snapshot(route: &str) {
+    let begin = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
+    let hold = format!("SELECT FROM \"{}\".\"{}\" LIMIT 0", RELATION.0, RELATION.1);
+    let attempt_over = |refusal: Option<&'static str>, reloaded: bool, view: Option<&str>| {
+        let held = Held {
+            not_null: true,
+            unique: true,
+            stale: view.map(|view| {
+                let known = captured().views.iter().find(|(name, ..)| name == view);
+                Stale::Captured(known.expect("a captured view").1)
+            }),
+            ..Held::default()
+        };
+        let empty = hold.clone();
+        let server = keyed_server(route, held, Vec::new(), move |_, sql| {
+            match (sql, refusal) {
+                (LOCK, Some(state)) => Some(Reply::Error(state.to_owned(), "refused".to_owned())),
+                (RELOADED_SQL, _) => Some(Reply::Rows(rows(1, vec![vec![Cell::Bool(reloaded)]]))),
+                ("DEALLOCATE ALL", _) => Some(Reply::Command(sql.to_owned())),
+                _ if sql == empty => Some(Reply::Rows(Rows::new(&[], Vec::new()))),
+                _ => None,
+            }
+        });
+        let (template, a, limits) = (keyed_template(), access(server.port), limits());
+        let schemas = vec![RELATION.0.to_owned(), "pg_catalog".to_owned()];
+        let (verify, supported) = (Verify::Data, supported());
+        let (read, outcome, premise, connected, _) = if route == "postgres_adbc" {
+            read_batches!(
+                prepare_postgres_adbc_attempt(
+                    &template, a, schemas, verify, limits, "stable", None, None, &supported
+                ),
+                usize::MAX
+            )
+        } else {
+            read_batches!(
+                prepare_attempt(
+                    &template, a, route, schemas, verify, limits, "stable", None, None, &supported
+                ),
+                usize::MAX
+            )
+        };
+        let sql = server.sql();
+        let from = sql.iter().position(|s| s == begin).expect("a BEGIN");
+        let state = match outcome.primary {
+            Some(ExecutionFailure::ExecutionFailureBase(failed)) => failed.sqlstate.clone(),
+            _ => None,
+        };
+        assert!(connected, "{state:?}");
+        (read, premise, sql[from + 1..].to_vec(), state)
+    };
+    let attempt = |refusal, reloaded| attempt_over(refusal, reloaded, None);
+    let sends = |sql: &[String], one: &str| sql.iter().any(|s| s == one);
+
+    let (read, premise, sql, _) = attempt(None, true);
+    assert_eq!((read, premise), (Ok(2), None), "{sql:#?}");
+    assert_eq!(sql[0], LOCK);
+    assert!(
+        !sends(&sql, RELOADED_SQL) && !sends(&sql, &hold),
+        "{sql:#?}"
+    );
+
+    let (read, premise, sql, _) = attempt(Some("42501"), false);
+    assert_eq!((read, premise), (Ok(2), None), "{sql:#?}");
+    assert_eq!(sql[..3], [LOCK, "ROLLBACK", begin]);
+    let place = |one: &str| sql.iter().position(|s| s == one).expect("sent");
+    let resolved = place(sql_of("resolve").expect("a statement"));
+    assert!(resolved < place(&hold) && place(&hold) < place(RELOADED_SQL));
+
+    let (read, premise, sql, _) = attempt(Some("42501"), true);
+    let changed = exec("POSTGRES_SOURCE_RELATION_CHANGED");
+    assert_eq!(read, Err(changed), "{sql:#?}");
+    let expected = FailedPremise::new(RELATION.0, RELATION.1, PremiseSubject::Relation);
+    assert_eq!(premise, Some(expected));
+
+    // LOCK TABLE admits a view and passes over a materialized one below it.
+    for (view, passed) in [("over_mv", true), ("mv", true), ("plain", false)] {
+        let (read, _, sql, _) = attempt_over(None, false, Some(view));
+        assert_eq!(read, Ok(2), "{view}: {sql:#?}");
+        let (read, _, sql, _) = attempt_over(None, true, Some(view));
+        assert_eq!(sends(&sql, &hold), passed, "{view}: {sql:#?}");
+        let changed = exec("POSTGRES_SOURCE_RELATION_CHANGED");
+        assert_eq!(read, if passed { Err(changed) } else { Ok(2) }, "{view}");
+    }
+
+    // A lock that another session holds until the statement timeout or the server's lock_timeout is
+    // no refusal, and the attempt ends as one whose connection was made: the public layer then gives
+    // the state's own code, not that of a failed connection.
+    for held in ["57014", "55P03"] {
+        let (read, premise, sql, state) = attempt(Some(held), false);
+        assert!(read.is_err() && premise.is_none(), "{sql:#?}");
+        assert_eq!(state.as_deref(), Some(held));
+        assert!(!sends(&sql, begin), "{sql:#?}");
+    }
+}
+
+#[cfg(unix)] // the route needs the null character device
+#[test]
+fn postgres_rows_locks_its_sources_before_the_snapshot() {
+    if crate::forge::rerun_clean() {
+        return;
+    }
+    sources_are_locked_before_the_snapshot("postgres_rows");
+}
+
+#[test]
+#[ignore = "needs PIETTO_ADBC_LIBRARY (adbc-driver-postgresql 1.13.0)"]
+fn postgres_adbc_locks_its_sources_before_the_snapshot() {
+    if crate::forge::rerun_clean() {
+        return;
+    }
+    sources_are_locked_before_the_snapshot("postgres_adbc");
+}
+
+/// A result past its budget is read to its end and dropped, and the session runs the next one.
+#[test]
+fn a_result_past_its_budget_is_not_held() {
+    let server = keyed_server("postgres_rows", Held::default(), Vec::new(), |_, sql| {
+        let many = || Reply::Rows(rows(1, vec![vec![text(&"x".repeat(1000))]; 50]));
+        (sql == "SELECT many").then(many)
+    });
+    let to = access(server.port);
+    let mut connection = Connection::connect(&ConnectParams {
+        host: to.host.clone(),
+        port: server.port,
+        dbname: to.database.clone(),
+        user: to.user.clone(),
+        password: to.password.clone(),
+        sslmode: SslMode::Disable,
+        ca_file: None,
+        channel_binding_required: false,
+        require_scram: true,
+        connect_timeout: 10,
+        options: String::new(),
+        application_name: "scripted".to_owned(),
+    })
+    .expect("a session");
+    let mut cursor = Cursor::new();
+    let error = cursor.execute_within(&mut connection, "SELECT many", 20_000);
+    assert_eq!(error.expect_err("too large").class, RESULT_SIZE);
+    let ran = cursor.execute_within(&mut connection, "SELECT many", 60_000);
+    assert!(ran.is_ok() && cursor.fetchall().expect("the rows").len() == 50);
 }
 
 /// The smallest `max_bytes` under which an attempt `passes`.
@@ -2291,13 +4000,21 @@ fn context_read_before_commit_counts_under_max_bytes(route: &str) {
             max_bytes,
             ..ExecutionLimits::default()
         };
-        keyed_attempt_under(route, false, Vec::new(), Arc::new(limits), usize::MAX)
+        let (read, _, _, sql, _) = keyed_attempt_under(
+            route,
+            Verify::Trust,
+            Held::default(),
+            Vec::new(),
+            Arc::new(limits),
+            usize::MAX,
+        );
+        (read, sql)
     };
     let complete = smallest_budget(|max_bytes| attempt(max_bytes).0.is_ok());
-    let (rows, _, sql) = attempt(complete);
+    let (rows, sql) = attempt(complete);
     assert_eq!(rows, Ok(2), "{sql:#?}");
     assert!(sql.iter().any(|s| s == "COMMIT"), "{sql:#?}");
-    let (refused, _, refused_sql) = attempt(complete - 1);
+    let (refused, refused_sql) = attempt(complete - 1);
     assert_eq!(
         refused,
         Err(exec("EXECUTION_RESOURCE_LIMIT")),
@@ -2338,7 +4055,15 @@ fn context_read_of_an_early_close_counts_under_max_bytes(route: &str) {
             max_bytes,
             ..ExecutionLimits::default()
         };
-        keyed_attempt_under(route, false, Vec::new(), Arc::new(limits), 1)
+        let (read, outcome, _, sql, _) = keyed_attempt_under(
+            route,
+            Verify::Trust,
+            Held::default(),
+            Vec::new(),
+            Arc::new(limits),
+            1,
+        );
+        (read, outcome, sql)
     };
     let enough = smallest_budget(|max_bytes| attempt(max_bytes).1.primary.is_none());
     let (rows, o, sql) = attempt(enough);
@@ -2396,7 +4121,7 @@ fn the_adbc_context_read_of_an_early_close_counts_under_max_bytes() {
 
 /// A key-scan cell longer than the whole `max_bytes`, which on `postgres_rows` is the only bound
 /// of that read, is that budget's `EXECUTION_RESOURCE_LIMIT` (PIE-R3004), never R2's
-/// `REFINEMENT_RESOURCE_LIMIT` (PIE-R3999 at the attempt): the budget lets every earlier read
+/// `REFINEMENT_RESOURCE_LIMIT`: the budget lets every earlier read
 /// pass, and the scan's one row holds a text one byte longer than it.
 #[cfg(unix)] // the route needs the null character device
 #[test]
@@ -2409,11 +4134,1053 @@ fn a_key_scan_cell_longer_than_max_bytes_is_the_budget_refusal() {
         max_bytes,
         ..ExecutionLimits::default()
     });
-    let attempt =
-        |found| keyed_attempt_under("postgres_rows", true, found, limits.clone(), usize::MAX);
-    let (read, _, sql) = attempt(Vec::new());
+    let attempt = |found| {
+        let (read, _, _, sql, _) = keyed_attempt_under(
+            "postgres_rows",
+            Verify::Data,
+            Held::default(),
+            found,
+            limits.clone(),
+            usize::MAX,
+        );
+        (read, sql)
+    };
+    let (read, sql) = attempt(Vec::new());
     assert_eq!(read, Ok(2), "{sql:#?}");
     let long = "x".repeat(usize::try_from(max_bytes).expect("a length") + 1);
-    let (refused, _, sql) = attempt(vec![vec![text(&long)]]);
+    let (refused, sql) = attempt(vec![vec![text(&long)]]);
     assert_eq!(refused, Err(exec("EXECUTION_RESOURCE_LIMIT")), "{sql:#?}");
+}
+
+/// A statement of the opening that a busy server answers slowly ends where the attempt's time is
+/// up or it is canceled. The first request to the server is lost, as one is that arrives between
+/// two statements: the attempt sends it again until it ends.
+fn a_slow_opening_ends(route: &str) {
+    let template = keyed_template();
+    let statement = template.artifact.fields().rendered().sql.clone();
+    for (seconds, expected) in [(0.5, "DEADLINE"), (3600.0, "CANCELLED")] {
+        let server = keyed_server(route, Held::default(), Vec::new(), |session, sql| {
+            (sql_of("relation") == Some(sql) && session.canceled(2)).then(|| {
+                let stopped = "canceling statement due to user request";
+                Reply::Error("57014".to_owned(), stopped.to_owned())
+            })
+        });
+        let limits = Arc::new(ExecutionLimits {
+            seconds,
+            ..ExecutionLimits::default()
+        });
+        let schemas = vec![RELATION.0.to_owned(), "pg_catalog".to_owned()];
+        let (a, supported) = (access(server.port), supported());
+        let slow = || {
+            while !server
+                .sql()
+                .iter()
+                .any(|sql| sql_of("relation") == Some(sql))
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        macro_rules! open {
+            ($owner:expr) => {{
+                let mut owner = $owner.expect("an owner");
+                let control = owner.control();
+                let result = std::thread::scope(|scope| {
+                    if expected == "CANCELLED" {
+                        scope.spawn(|| {
+                            slow();
+                            assert!(control.cancel(false).requested);
+                        });
+                    }
+                    owner.open()
+                });
+                assert!(result.is_err());
+                let terminal = control.lock().terminal;
+                (terminal, owner.outcome())
+            }};
+        }
+        let (terminal, outcome) = if route == "postgres_adbc" {
+            open!(prepare_postgres_adbc_attempt(
+                &template,
+                a,
+                schemas,
+                Verify::Trust,
+                limits,
+                "stable",
+                None,
+                None,
+                &supported
+            ))
+        } else {
+            open!(prepare_attempt(
+                &template,
+                a,
+                route,
+                schemas,
+                Verify::Trust,
+                limits,
+                "stable",
+                None,
+                None,
+                &supported
+            ))
+        };
+        assert_eq!(terminal, Some(expected));
+        assert!(outcome.cancel_sent && outcome.rows == 0);
+        assert!(!server.sql().iter().any(|sql| sql.as_bytes() == statement));
+    }
+}
+
+#[cfg(unix)] // the route needs the null character device
+#[test]
+fn a_slow_opening_of_postgres_rows_ends() {
+    if !crate::forge::rerun_clean() {
+        a_slow_opening_ends("postgres_rows");
+    }
+}
+
+#[test]
+#[ignore = "needs PIETTO_ADBC_LIBRARY (adbc-driver-postgresql 1.13.0)"]
+fn a_slow_opening_of_postgres_adbc_ends() {
+    a_slow_opening_ends("postgres_adbc");
+}
+
+/// A server that takes the connection and says nothing: a cancel ends the attempt, and leaves the
+/// connection attempt to its own limit.
+#[cfg(unix)] // the route needs the null character device
+#[test]
+fn a_cancel_ends_an_attempt_that_is_still_connecting() {
+    if crate::forge::rerun_clean() {
+        return;
+    }
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = silent.local_addr().expect("address").port();
+    let schemas = vec![RELATION.0.to_owned(), "pg_catalog".to_owned()];
+    let mut owner = prepare_attempt(
+        &keyed_template(),
+        access(port),
+        "postgres_rows",
+        schemas,
+        Verify::Trust,
+        limits(),
+        "stable",
+        None,
+        None,
+        &supported(),
+    )
+    .expect("an owner");
+    let control = owner.control();
+    let error = std::thread::scope(|scope| {
+        let held = scope.spawn(|| {
+            let connection = silent.accept().expect("the attempt connects");
+            control.cancel(false);
+            connection
+        });
+        let error = owner.open().expect_err("the attempt ends");
+        drop(held.join());
+        error
+    });
+    assert_eq!(raised(&error), exec("EXECUTION_CANCELED"));
+    assert_eq!(owner.outcome().transaction, "NOT_STARTED");
+}
+
+/// An attempt of `postgres_rows` over [`keyed_template`], with `seconds` for its deadline.
+fn rows_attempt(port: u16, seconds: f64) -> PostgresExecution {
+    let limits = Arc::new(ExecutionLimits {
+        seconds,
+        ..ExecutionLimits::default()
+    });
+    let schemas = vec![RELATION.0.to_owned(), "pg_catalog".to_owned()];
+    prepare_attempt(
+        &keyed_template(),
+        access(port),
+        "postgres_rows",
+        schemas,
+        Verify::Trust,
+        limits,
+        "stable",
+        None,
+        None,
+        &supported(),
+    )
+    .expect("an owner")
+}
+
+/// A way to the server on `port` that falls silent with its switch: it passes nothing on any more,
+/// and takes a new connection without an answer.
+fn silenced(port: u16) -> (u16, Arc<AtomicBool>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let own = listener.local_addr().expect("address").port();
+    let silent = Arc::new(AtomicBool::new(false));
+    let switch = silent.clone();
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let client = client.expect("a connection");
+            let server = std::net::TcpStream::connect(("127.0.0.1", port)).expect("the server");
+            let both = [&client, &server].map(|s| s.try_clone().expect("a socket"));
+            let [back, on] = both;
+            for (mut from, mut to) in [(client, on), (server, back)] {
+                let silent = silent.clone();
+                std::thread::spawn(move || {
+                    let mut bytes = [0; 4096];
+                    while let Ok(n @ 1..) = from.read(&mut bytes) {
+                        while silent.load(Ordering::SeqCst) {
+                            std::thread::park();
+                        }
+                        if to.write_all(&bytes[..n]).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = to.shutdown(std::net::Shutdown::Both);
+                });
+            }
+        }
+    });
+    (own, switch)
+}
+
+/// A server that answers nothing any more, a cancel neither: the deadline and a cancel end the
+/// attempt in its opening, in its statement and in its own end, and its transaction is unknown.
+#[cfg(unix)] // the route needs the null character device
+#[test]
+fn a_silent_server_keeps_no_attempt_of_postgres_rows() {
+    if crate::forge::rerun_clean() {
+        return;
+    }
+    let statement = String::from_utf8(keyed_template().artifact.fields().rendered().sql.clone())
+        .expect("UTF-8");
+    let relation = sql_of("relation").expect("a catalog kind").to_owned();
+    let mut cases = Vec::new();
+    for (seconds, terminal) in [(1.0, "DEADLINE"), (3600.0, "CANCELLED")] {
+        for silent_at in [Some(relation.clone()), Some(statement.clone()), None] {
+            let switch = Arc::new(OnceLock::<Arc<AtomicBool>>::new());
+            let (own, at) = (switch.clone(), silent_at.clone());
+            let server = keyed_server(
+                "postgres_rows",
+                Held::default(),
+                Vec::new(),
+                move |_, sql| {
+                    if at.as_deref() == Some(sql) {
+                        let silent = own.get().expect("the switch");
+                        silent.store(true, Ordering::SeqCst);
+                    }
+                    None
+                },
+            );
+            let (port, silent) = silenced(server.port);
+            let _ = switch.set(silent.clone());
+            let (done, ended) = std::sync::mpsc::channel();
+            let by_caller = terminal == "CANCELLED";
+            let closes = silent_at.is_none();
+            std::thread::spawn(move || {
+                let mut owner = rows_attempt(port, seconds);
+                let control = owner.control();
+                let canceller = (by_caller && !closes).then(|| {
+                    let (silent, control) = (silent.clone(), control.clone());
+                    std::thread::spawn(move || {
+                        while !silent.load(Ordering::SeqCst) {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        control.cancel(false)
+                    })
+                });
+                let mut read = owner.open();
+                if closes {
+                    silent.store(true, Ordering::SeqCst);
+                    if by_caller {
+                        assert!(!control.cancel(false).sent);
+                    }
+                } else if read.is_ok() {
+                    read = owner.__next__().map(|_| ());
+                }
+                owner.close();
+                let signal = canceller.map(|c| c.join().expect("the canceller"));
+                assert!(signal.is_none_or(|s| s.requested && !s.sent));
+                let terminal = control.lock().terminal;
+                let _ = done.send((read.is_ok(), terminal, owner.outcome()));
+            });
+            // The attempt that closes before its deadline ends by itself.
+            let terminal = if closes && !by_caller {
+                "STOPPED_EARLY"
+            } else {
+                terminal
+            };
+            cases.push((closes, terminal, ended));
+        }
+    }
+    for (closes, expected, ended) in cases {
+        let (opened, terminal, outcome) = ended
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the attempt ends");
+        assert_eq!((opened, terminal), (closes, Some(expected)), "{outcome:?}");
+        assert_eq!(outcome.transaction, "UNKNOWN", "{outcome:?}");
+    }
+}
+
+/// A cancel that comes while the attempt ends sends nothing and settles no other end, but the
+/// attempt does not wait until its deadline for a server that answers its `COMMIT`, its `ROLLBACK`
+/// or the read before them no more. An answer that is only slow still counts.
+#[cfg(unix)] // the route needs the null character device
+#[test]
+fn a_cancel_during_the_end_of_postgres_rows_bounds_it() {
+    if crate::forge::rerun_clean() {
+        return;
+    }
+    let mut cases = Vec::new();
+    for (at, early, answers) in [
+        (CONTEXT_SQL, false, false),
+        ("COMMIT", false, false),
+        ("ROLLBACK", true, false),
+        ("COMMIT", false, true),
+        ("ROLLBACK", true, true),
+    ] {
+        let owned = Arc::new(OnceLock::<Arc<PostgresControl>>::new());
+        let (control, (reached, wait)) = (owned.clone(), std::sync::mpsc::channel());
+        let server = keyed_server(
+            "postgres_rows",
+            Held::default(),
+            Vec::new(),
+            move |_, sql| {
+                if sql == at && control.get().expect("the control").lock().finalizing {
+                    let _ = reached.send(());
+                    let kept = if answers { 300 } else { 3_600_000 };
+                    std::thread::sleep(std::time::Duration::from_millis(kept));
+                }
+                None
+            },
+        );
+        let (done, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut owner = rows_attempt(server.port, 3600.0);
+            let control = owner.control();
+            let _ = owned.set(control.clone());
+            let canceller = std::thread::spawn(move || {
+                wait.recv().expect("the attempt ends");
+                control.cancel(false)
+            });
+            owner.open().expect("open");
+            while !early && matches!(owner.__next__(), Ok(Some(_))) {}
+            owner.close();
+            let signal = canceller.join().expect("the canceller");
+            let terminal = owner.control().lock().terminal;
+            let _ = done.send((signal, terminal, owner.outcome()));
+        });
+        cases.push((at, early, answers, ended));
+    }
+    for (at, early, answers, ended) in cases {
+        let (signal, terminal, outcome) = ended
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .unwrap_or_else(|_| panic!("{at}: the attempt ends"));
+        let expected = if early { "STOPPED_EARLY" } else { "COMPLETE" };
+        assert_eq!(terminal, Some(expected), "{at} {outcome:?}");
+        assert!(signal.late && !signal.requested, "{at} {signal:?}");
+        assert!(!outcome.cancel_requested && !outcome.cancel_sent);
+        let transaction = match (answers, early) {
+            (false, _) => "UNKNOWN",
+            (true, false) => "COMMIT_ACK",
+            (true, true) => "ROLLBACK_ACK",
+        };
+        assert_eq!(outcome.transaction, transaction, "{at} {outcome:?}");
+        assert_eq!(outcome.primary.is_none(), answers, "{at} {outcome:?}");
+    }
+}
+
+/// A cancel gives the rest of an attempt one limit of time, however often the server answers: the
+/// end of an attempt whose server takes 0.45 seconds an answer is given up, one that is a little
+/// slow rolls back.
+#[cfg(unix)] // the route needs the null character device
+#[test]
+fn a_cancel_of_postgres_rows_bounds_all_that_is_left() {
+    if crate::forge::rerun_clean() {
+        return;
+    }
+    let statement = String::from_utf8(keyed_template().artifact.fields().rendered().sql.clone())
+        .expect("UTF-8");
+    for (delay, transaction) in [(450, "UNKNOWN"), (50, "ROLLBACK_ACK")] {
+        let (reached, wait) = std::sync::mpsc::channel();
+        let (own, slow) = (statement.clone(), AtomicBool::new(false));
+        let server = keyed_server(
+            "postgres_rows",
+            Held::default(),
+            Vec::new(),
+            move |_, sql| {
+                if sql == own {
+                    slow.store(true, Ordering::SeqCst);
+                    let _ = reached.send(());
+                }
+                if slow.load(Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(delay));
+                }
+                (sql == "DEALLOCATE ALL").then(|| Reply::Command(sql.to_owned()))
+            },
+        );
+        let mut owner = rows_attempt(server.port, 3600.0);
+        let control = owner.control();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                wait.recv().expect("the statement runs");
+                assert!(control.cancel(false).requested);
+            });
+            assert!(owner.open().and_then(|()| owner.__next__()).is_err());
+            owner.close();
+        });
+        let outcome = owner.outcome();
+        assert_eq!(outcome.transaction, transaction, "{delay} ms {outcome:?}");
+    }
+}
+
+/// An attempt that waits for its caller has no statement to cancel: long after its deadline or a
+/// cancel it still has its session, and rolls back when it is closed or read.
+#[cfg(unix)] // the route needs the null character device
+#[test]
+fn an_idle_attempt_of_postgres_rows_rolls_back_after_its_deadline() {
+    if crate::forge::rerun_clean() {
+        return;
+    }
+    std::thread::scope(|scope| {
+        for (seconds, read) in [(1.0, false), (1.0, true), (3600.0, false), (3600.0, true)] {
+            scope.spawn(move || {
+                let found = Vec::new();
+                let server = keyed_server("postgres_rows", Held::default(), found, |_, sql| {
+                    (sql == "DEALLOCATE ALL").then(|| Reply::Command(sql.to_owned()))
+                });
+                let mut owner = rows_attempt(server.port, seconds);
+                owner.open().expect("open");
+                if seconds > 1.0 {
+                    let signal = owner.control().cancel(false);
+                    assert!(signal.requested && !signal.sent);
+                }
+                // The timer's thread repeats a cancel for three seconds before it ends.
+                while !owner.control_joined() {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                if read {
+                    owner.__next__().map(|_| ()).expect_err("the attempt ended");
+                }
+                owner.close();
+                let outcome = owner.outcome();
+                assert_eq!(outcome.primary.is_some(), read, "{outcome:?}");
+                assert_eq!(
+                    (outcome.transaction.as_str(), outcome.cleanup.as_str()),
+                    ("ROLLBACK_ACK", "CLOSED"),
+                    "{outcome:?}"
+                );
+                assert!(outcome.cancel_requested && !outcome.cancel_sent);
+                let canceled = |e: &_| matches!(e, scripted::postgres::Event::Cancel(_));
+                assert!(!server.events().iter().any(canceled));
+            });
+        }
+    });
+}
+
+/// A query that joins `reads` grouped relations of [`RELATION`].
+fn joined_reads(name: &str, reads: usize) -> Arc<ExecutionTemplate> {
+    let mut query = String::new();
+    for i in 0..reads {
+        query += &format!(
+            "table g{i}:\n    from rows\n    where id > {i}\n    group by id\n    select:\n        id\n        n = sum(id)\n"
+        );
+    }
+    query += "query result:\n    from g0\n";
+    for i in 1..reads {
+        query += &format!("    inner join g{i} on g0.id == g{i}.id\n");
+    }
+    query += "    select:\n        i = g0.id\n        n = g0.n\n";
+    keyed_template_of(name, &query)
+}
+
+/// An attempt sends as many statements for a query that reads its source in eight relations as for
+/// one that reads it in four: what it asks of the server counts the sources, not the ways to them.
+fn statements_count_the_sources(route: &str) {
+    let sent = |reads: usize| {
+        let template = joined_reads(&format!("postgres_scripted_{route}_{reads}"), reads);
+        let (read, _, _, sql, _) = keyed_attempt_of(
+            &template,
+            route,
+            Verify::Data,
+            Held::default(),
+            Vec::new(),
+            limits(),
+            usize::MAX,
+        );
+        assert_eq!(read, Ok(2));
+        let own = String::from_utf8(template.artifact.fields().rendered().sql.clone());
+        let own = own.expect("UTF-8");
+        assert_eq!(sql.iter().filter(|sql| **sql == own).count(), 1);
+        sql.into_iter()
+            .filter(|sql| *sql != own)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(sent(4), sent(8));
+}
+
+#[cfg(unix)] // the route needs the null character device
+#[test]
+fn statements_of_postgres_rows_count_the_sources() {
+    if !crate::forge::rerun_clean() {
+        statements_count_the_sources("postgres_rows");
+    }
+}
+
+/// A batch relies on what the attempt proved before the first one: it reads a few records for each
+/// relation of the query, where a check of the whole plan reads thousands.
+#[cfg(unix)] // the route needs the null character device
+#[test]
+fn a_batch_of_postgres_rows_proves_nothing_again() {
+    use pietto_project_base::_project::project_compiled_schema::visits;
+    if crate::forge::rerun_clean() {
+        return;
+    }
+    let second = |reads: usize| {
+        let template = joined_reads(&format!("postgres_scripted_batch_{reads}"), reads);
+        let visits = |batches: usize| {
+            let before = visits::count();
+            let limits = Arc::new(ExecutionLimits {
+                batch_rows: 1,
+                ..ExecutionLimits::default()
+            });
+            let (read, ..) = keyed_attempt_of(
+                &template,
+                "postgres_rows",
+                Verify::Data,
+                Held::default(),
+                Vec::new(),
+                limits,
+                batches,
+            );
+            assert_eq!(read, Ok(batches));
+            visits::count() - before
+        };
+        visits(1); // The template keeps its own first check.
+        visits(2) - visits(1)
+    };
+    let (some, more) = (second(4), second(8));
+    assert!(more <= 2 * some && more < 64, "{some} -> {more} records");
+}
+
+#[test]
+#[ignore = "needs PIETTO_ADBC_LIBRARY (adbc-driver-postgresql 1.13.0)"]
+fn statements_of_postgres_adbc_count_the_sources() {
+    statements_count_the_sources("postgres_adbc");
+}
+
+// ---- results with lists ----
+
+const ENCODING: &str = "SELECT current_setting('server_encoding')";
+const CLIENT_CHECK: &str = "SELECT pg_catalog.set_config('client_connection_check_interval',CASE pg_catalog.current_setting('dynamic_shared_memory_type') WHEN 'windows' THEN '0' ELSE '1s' END,true)";
+
+/// Each row of [`bag`]'s source with the list of the rows that `kids` has of it.
+fn list_template() -> Arc<ExecutionTemplate> {
+    static TEMPLATE: OnceLock<Arc<ExecutionTemplate>> = OnceLock::new();
+    let query = "query kids:\n    from rows\n    select:\n        parent = rows.id\n        k = rows.id\nquery result:\n    let items:\n        capture rows\n        from kids\n        where kids.parent == rows.id\n        select k\n        order by k\n    from rows\n    select:\n        i = rows.id\n        items = collect items\n";
+    (TEMPLATE.get_or_init(|| keyed_template_of("postgres_scripted_lists", query))).clone()
+}
+
+/// The answer to [`list_template`]'s statement whose rows are `rows`: `i`, the count of the list
+/// and the text of its array.
+fn list_rows(rows: Vec<Vec<Cell>>) -> Rows {
+    use pietto_results::_project::project_result_output::{Column, prepare_output};
+    static COLUMNS: OnceLock<Vec<(String, u32)>> = OnceLock::new();
+    let cols = COLUMNS.get_or_init(|| {
+        let output = prepare_output(&list_template().artifact.held(), None).expect("an output");
+        (output.columns.iter())
+            .flat_map(|column| match column {
+                Column::Output(column) => vec![(column.label.clone(), INT8)],
+                Column::Nested(column) => vec![
+                    (column.aliases[0].clone(), INT8),
+                    (column.aliases[1].clone(), 1016),
+                ],
+            })
+            .collect()
+    });
+    Rows {
+        cols: cols.clone(),
+        rows,
+    }
+}
+
+/// A row whose list holds `items` as `text` writes each.
+fn list_row(i: i64, items: usize, item: &str) -> Vec<Cell> {
+    let array = if items == 0 {
+        Cell::Null
+    } else {
+        text(&format!("{{{}}}", vec![item; items].join(",")))
+    };
+    vec![big(i), big(items as i64), array]
+}
+
+/// An owner of [`list_template`] under `limits`, whose server answers the statement with `reply`.
+fn list_attempt(limits: ExecutionLimits, reply: Reply) -> (PostgresExecution, Server) {
+    list_attempt_under(Verify::Trust, limits, reply)
+}
+
+fn list_attempt_under(
+    verify: Verify,
+    limits: ExecutionLimits,
+    reply: Reply,
+) -> (PostgresExecution, Server) {
+    let template = list_template();
+    let own = String::from_utf8(template.artifact.fields().rendered().sql.clone()).expect("UTF-8");
+    let server = keyed_server_of(
+        &template,
+        "postgres_rows",
+        Held::default(),
+        Vec::new(),
+        move |_, sql| match sql {
+            "DEALLOCATE ALL" => Some(Reply::Command(sql.to_owned())),
+            ENCODING => Some(Reply::Rows(rows(1, vec![vec![text("UTF8")]]))),
+            CLIENT_CHECK => Some(Reply::Rows(rows(1, vec![vec![text("1s")]]))),
+            _ => (sql == own).then(|| reply.clone()),
+        },
+    );
+    let schemas = vec![RELATION.0.to_owned(), "pg_catalog".to_owned()];
+    let owner = prepare_attempt(
+        &template,
+        access(server.port),
+        "postgres_rows",
+        schemas,
+        verify,
+        Arc::new(limits),
+        "stable",
+        None,
+        None,
+        &supported(),
+    );
+    (owner.expect("an owner"), server)
+}
+
+/// The rows of a batch, each the parent and its list.
+type Lists = Vec<(i64, Vec<i64>)>;
+
+fn lists(batch: &pietto_results::_project::project_arrow_interop::ManagedBatch) -> Lists {
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::Int64Type;
+    let batch = batch._batch.as_ref().expect("a batch");
+    let lists = batch.column(1).as_list::<i32>();
+    (batch.column(0).as_primitive::<Int64Type>().values().iter())
+        .zip(lists.iter())
+        .map(|(i, list)| {
+            let list = list.expect("a list");
+            let items = list.as_struct().column(0).as_primitive::<Int64Type>();
+            (*i, items.values().to_vec())
+        })
+        .collect()
+}
+
+/// Every batch of an attempt with its bytes, until the end or a refusal.
+fn list_batches(owner: &mut PostgresExecution) -> (Vec<(Lists, i64)>, Result<(), OwnerError>) {
+    let mut batches = Vec::new();
+    loop {
+        match owner.__next__() {
+            Ok(Some(batch)) => batches.push((lists(&batch), batch.usage.0.max(batch.usage.1))),
+            Ok(None) => return (batches, Ok(())),
+            Err(error) => return (batches, Err(error)),
+        }
+    }
+}
+
+/// More parents and longer lists than any count allowed before: each row arrives, in order, and a
+/// batch ends before the row that would take it past `batch_bytes` or `batch_rows`. Between two
+/// batches the attempt asks the server for nothing, and it counts nothing before the statement.
+#[cfg(unix)] // the route needs the null character device
+#[test]
+fn lists_of_any_length_arrive_in_batches_of_bytes() {
+    if crate::forge::rerun_clean() {
+        return;
+    }
+    let sizes: Vec<usize> = (0..150).map(|n| [0, 1, 17, 40, 1100][n % 5]).collect();
+    let expected: Lists = (sizes.iter().enumerate())
+        .map(|(i, n)| ((i % 100) as i64, vec![42; *n]))
+        .collect();
+    let answer: Vec<_> = (expected.iter())
+        .map(|(i, items)| list_row(*i, items.len(), "42"))
+        .collect();
+    let mut asked = Vec::new();
+    for (batch_bytes, batch_rows) in [(1 << 20, 256), (12_000, 256), (12_000, 2)] {
+        let limits = ExecutionLimits {
+            batch_bytes,
+            batch_rows,
+            seconds: 60.0,
+            ..Default::default()
+        };
+        let (mut owner, server) = list_attempt(limits, Reply::Rows(list_rows(answer.clone())));
+        let (batches, end) = list_batches(&mut owner);
+        end.expect("the end");
+        assert!(batches.iter().all(|(rows, bytes)| {
+            *bytes <= batch_bytes && (1..=batch_rows).contains(&(rows.len() as i64))
+        }));
+        // A row of 1,100 elements needs more than 8,800 bytes, so one stands in each batch.
+        let least = if batch_bytes > 12_000 { 1 } else { 30 };
+        assert!(batches.len() >= least, "{}", batches.len());
+        let rows: Vec<_> = batches.into_iter().flat_map(|(rows, _)| rows).collect();
+        assert_eq!(rows, expected);
+        let outcome = owner.outcome();
+        assert_eq!(
+            (&*outcome.transaction, &*outcome.delivery, &*outcome.cleanup),
+            ("COMMIT_ACK", "COMPLETE", "CLOSED")
+        );
+        let sql = server.sql();
+        assert_eq!(sql.iter().filter(|sql| *sql == ENCODING).count(), 1);
+        assert!(
+            !sql.iter()
+                .any(|sql| sql.contains("COUNT(*) FROM (SELECT 1"))
+        );
+        asked.push(sql.len());
+    }
+    assert_eq!(asked, [asked[0]; 3]);
+}
+
+/// The statement that sends lists has the time that is left and ends for a client that is gone.
+/// A scan of the premises before it has at most 10 seconds, as in any attempt.
+#[cfg(unix)] // the route needs the null character device
+#[test]
+fn only_the_statement_that_sends_lists_outlives_the_statement_limit() {
+    if crate::forge::rerun_clean() {
+        return;
+    }
+    let limits = ExecutionLimits {
+        seconds: 60.0,
+        ..Default::default()
+    };
+    let reply = Reply::Rows(list_rows(vec![list_row(1, 2, "42")]));
+    let (mut owner, server) = list_attempt_under(Verify::Data, limits, reply);
+    list_batches(&mut owner).1.expect("the end");
+    let statements = server.statements();
+    let before = |at: usize| (&*statements[at].0, statements[at].1.first().cloned());
+    let at = |sql: &str| (statements.iter().position(|(s, _)| s == sql)).expect("the statement");
+    let ten = Some(Some("10000".to_owned()));
+    assert_eq!(before(at(NULL_COUNT) - 1), (STATEMENT_TIMEOUT, ten));
+    let own = String::from_utf8(list_template().artifact.fields().rendered().sql.clone());
+    let own = at(&own.expect("UTF-8"));
+    assert_eq!(statements[own - 1].0, CLIENT_CHECK);
+    let (sql, value) = before(own - 2);
+    let left = value.flatten().expect("a value").parse::<i64>();
+    assert_eq!(sql, STATEMENT_TIMEOUT);
+    assert!((50_000..=60_000).contains(&left.expect("milliseconds")));
+}
+
+/// A row past `batch_bytes` is refused, by its own bytes before they are read, or by those of the
+/// batch that it would make, and the caller reads both numbers. One of just as many bytes is not.
+#[cfg(unix)] // the route needs the null character device
+#[test]
+fn a_row_past_the_bytes_of_a_batch_is_refused_by_its_size() {
+    if crate::forge::rerun_clean() {
+        return;
+    }
+    let refused_with = |size: &str, limit: &str, ways: &str| {
+        exec(&format!(
+            "COLLECTION_RESOURCE_LIMIT: a row of the result holds {size} bytes, more than \
+             batch_bytes ({limit}){ways}"
+        ))
+    };
+    let raise = ": raise batch_bytes in ExecutionLimits, up to 8 MiB, or collect fewer rows";
+    let refusal = |size: &str, limit: &str| refused_with(size, limit, raise);
+    let limits = |batch_bytes: i64| ExecutionLimits {
+        batch_bytes,
+        ..Default::default()
+    };
+    // Two bytes of cells, four of length for each cell, and the texts: 1, 2 and 2,001.
+    let long = vec![
+        list_row(1, 1, "1"),
+        list_row(2, 80, "000000000000000000000042"),
+    ];
+    for (batch_bytes, refused) in [(2018, false), (2017, true)] {
+        let reply = Reply::Rows(list_rows(long.clone()));
+        let (mut owner, server) = list_attempt(limits(batch_bytes), reply);
+        let (batches, end) = list_batches(&mut owner);
+        let rows: usize = batches.iter().map(|(rows, _)| rows.len()).sum();
+        let ended = owner.outcome().transaction;
+        if refused {
+            assert_eq!((rows, code(end)), (1, refusal("2,018", "2,017")));
+            assert_eq!(ended, "ROLLBACK_ACK");
+            assert!(!server.sql().iter().any(|sql| sql == "COMMIT"));
+        } else {
+            assert_eq!((rows, end.is_ok(), &*ended), (2, true, "COMMIT_ACK"));
+        }
+    }
+    // The Arrow batch of 100 numbers of two digits is larger than their text: 8 bytes for `i`, two
+    // offsets of 4, 800 for the numbers and a bit for each value that can be missing.
+    let short = || Reply::Rows(list_rows(vec![list_row(1, 100, "42")]));
+    let (batches, end) = list_batches(&mut list_attempt(limits(4096), short()).0);
+    end.expect("the end");
+    let bytes = batches[0].1;
+    assert!(bytes > 800, "{bytes}");
+    list_batches(&mut list_attempt(limits(bytes), short()).0)
+        .1
+        .expect("the end");
+    let (batches, end) = list_batches(&mut list_attempt(limits(bytes - 1), short()).0);
+    assert!(batches.is_empty());
+    assert_eq!(
+        code(end),
+        refusal(&bytes.to_string(), &(bytes - 1).to_string())
+    );
+    // The server sends nothing of the row but its length, and the refusal does not wait for it.
+    // No value of `batch_bytes` lets a row past 8 MiB through, so its refusal names none.
+    let fewer = " and than the 8 MiB that it can be raised to: collect fewer rows, or read the \
+                 elements as rows of a query of their own";
+    for (batch_bytes, size, held, limit, ways) in [
+        (1 << 20, 8_388_608, "8,388,608", "1,048,576", raise),
+        (1 << 20, 8_388_609, "8,388,609", "1,048,576", fewer),
+        (8 << 20, 1_000_000_000, "1,000,000,000", "8,388,608", fewer),
+    ] {
+        let reply = Reply::Stalled(list_rows(Vec::new()), size);
+        let (mut owner, _server) = list_attempt(limits(batch_bytes), reply);
+        let since = std::time::Instant::now();
+        let (_, end) = list_batches(&mut owner);
+        assert_eq!(code(end), refused_with(held, limit, ways));
+        assert!(since.elapsed() < std::time::Duration::from_secs(8));
+        assert_eq!(owner.outcome().transaction, "UNKNOWN");
+    }
+}
+
+/// The elements of an attempt are counted as they arrive, whatever the batches.
+#[cfg(unix)] // the route needs the null character device
+#[test]
+fn the_elements_of_an_attempt_have_a_limit_of_their_own() {
+    if crate::forge::rerun_clean() {
+        return;
+    }
+    let whole = |more: usize| {
+        let mut rows = vec![list_row(1, 131_000, "7"); 8];
+        rows.push(list_row(2, 576 + more, "7"));
+        list_attempt(
+            ExecutionLimits {
+                batch_bytes: 2 << 20,
+                ..Default::default()
+            },
+            Reply::Rows(list_rows(rows)),
+        )
+    };
+    let (batches, end) = list_batches(&mut whole(0).0);
+    end.expect("the end");
+    assert_eq!(batches.iter().map(|(rows, _)| rows.len()).sum::<usize>(), 9);
+    let (mut owner, _server) = whole(1);
+    let (_, end) = list_batches(&mut owner);
+    assert_eq!(
+        code(end),
+        exec(
+            "COLLECTION_RESOURCE_LIMIT: the lists of the result hold more than 1,048,576 elements: \
+             read fewer rows, or read the elements as rows of a query of their own"
+        )
+    );
+    // `max_rows` counts the rows that arrive, not the elements, and those before it arrive.
+    for (batch_rows, rows, refused) in [(1, 2, false), (1, 3, true), (256, 3, true)] {
+        let limits = ExecutionLimits {
+            max_rows: 2,
+            batch_rows,
+            ..Default::default()
+        };
+        let reply = Reply::Rows(list_rows(vec![list_row(1, 5, "7"); rows]));
+        let (batches, end) = list_batches(&mut list_attempt(limits, reply).0);
+        let arrived: usize = batches.iter().map(|(rows, _)| rows.len()).sum();
+        assert_eq!((arrived, end.is_err()), (2, refused));
+        if refused {
+            assert_eq!(code(end), exec("EXECUTION_RESOURCE_LIMIT"));
+        }
+    }
+}
+
+/// The count and the array of a list agree, and each element is a value of its field: anything else
+/// is refused with the column's name and without the text that arrived.
+#[cfg(unix)] // the route needs the null character device
+#[test]
+fn a_list_that_is_not_what_it_counts_is_refused() {
+    if crate::forge::rerun_clean() {
+        return;
+    }
+    for (count, array, label) in [
+        (big(2), text("{41}"), "EXECUTION_CARRIER"),
+        (big(1), text("{41,42}"), "EXECUTION_CARRIER"),
+        (big(0), text("{}"), "EXECUTION_CARRIER"),
+        (big(1), Cell::Null, "EXECUTION_CARRIER"),
+        (big(-1), Cell::Null, "EXECUTION_CARRIER"),
+        (big(1), text("{{41}}"), "EXECUTION_CARRIER"),
+        (big(1), text("{41"), "EXECUTION_CARRIER"),
+        (big(1), text("{4l}"), "EXECUTION_CARRIER"),
+        (Cell::Null, Cell::Null, "NULL"),
+        (big(1), text("{NULL}"), "NULL"),
+        (big(1), text("{100}"), "VALUE_DOMAIN"),
+    ] {
+        let case = format!("{count:?} {array:?}");
+        let rows = vec![list_row(1, 1, "41"), vec![big(2), count, array]];
+        let limits = ExecutionLimits {
+            batch_rows: 1,
+            ..Default::default()
+        };
+        let (mut owner, _server) = list_attempt(limits, Reply::Rows(list_rows(rows)));
+        let (batches, end) = list_batches(&mut owner);
+        assert_eq!(batches.len(), 1, "{case}");
+        let Err(OwnerError::Raised(raised)) = end else {
+            panic!("{case}: {end:?}")
+        };
+        assert_eq!(
+            (raised.class, &*raised.message, raised.column.as_deref()),
+            ("ResultError", label, Some("items")),
+            "{case}"
+        );
+        assert_eq!(owner.outcome().transaction, "ROLLBACK_ACK", "{case}");
+    }
+}
+
+/// A caller that stops while the server still sends: the statement is canceled, what it sent is
+/// dropped, and the transaction rolls back as after any early stop.
+#[cfg(unix)] // the route needs the null character device
+#[test]
+fn an_early_stop_ends_the_statement_that_still_sends_lists() {
+    if crate::forge::rerun_clean() {
+        return;
+    }
+    let endless = || Reply::Endless(list_rows(vec![list_row(1, 300, "42"); 40]));
+    let (mut owner, server) = list_attempt(ExecutionLimits::default(), endless());
+    for _ in 0..2 {
+        owner.__next__().expect("a batch").expect("a batch");
+    }
+    owner.close();
+    let outcome = owner.outcome();
+    assert_eq!(
+        (&*outcome.transaction, &*outcome.delivery, &*outcome.cleanup),
+        ("ROLLBACK_ACK", "INCOMPLETE", "CLOSED")
+    );
+    assert!(outcome.primary.is_none(), "{outcome:?}");
+    let sql = server.sql();
+    assert!(sql.iter().any(|sql| sql == "ROLLBACK") && !sql.iter().any(|sql| sql == "COMMIT"));
+    // The deadline comes while the caller holds a batch: the next read says so.
+    let limits = ExecutionLimits {
+        seconds: 1.0,
+        ..Default::default()
+    };
+    let (mut owner, server) = list_attempt(limits, endless());
+    owner.__next__().expect("a batch").expect("a batch");
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    let since = std::time::Instant::now();
+    assert!(owner.__next__().is_err());
+    assert_eq!(attempt_facts(&owner).4, Some("DEADLINE"));
+    assert!(since.elapsed() < std::time::Duration::from_secs(4));
+    assert!(!server.sql().iter().any(|sql| sql == "COMMIT"));
+}
+
+/// A deadline or a cancel that comes while the caller works with a batch ends the statement and its
+/// session at the server too, whose send waits for a client that reads nothing: the attempt is not
+/// asked for anything before that.
+#[cfg(unix)] // the route needs the null character device
+#[test]
+fn a_statement_that_sends_lists_ends_while_its_caller_works() {
+    if crate::forge::rerun_clean() {
+        return;
+    }
+    let wait = |milliseconds| std::thread::sleep(std::time::Duration::from_millis(milliseconds));
+    for (seconds, terminal) in [(1.0, "DEADLINE"), (3600.0, "CANCELLED")] {
+        let limits = ExecutionLimits {
+            seconds,
+            ..Default::default()
+        };
+        // Several megabytes for each look at the cancel: the kernel finds room for a little more
+        // when the socket closes.
+        let endless = Reply::Endless(list_rows(vec![list_row(1, 300, "42"); 5000]));
+        let (mut owner, server) = list_attempt(limits, endless);
+        owner.__next__().expect("a batch").expect("a batch");
+        // The server has filled every buffer on the way at once.
+        wait(1000);
+        if terminal == "CANCELLED" {
+            assert!(owner.control().cancel(false).sent);
+        }
+        let session = server.logins()[0].conn;
+        let gone = |e: &_| matches!(e, scripted::postgres::Event::Gone(conn) if *conn == session);
+        let ended = (0..300).any(|_| {
+            wait(10);
+            server.events().iter().any(gone)
+        });
+        assert!(ended, "{terminal}: the session is still there");
+        assert!(owner.__next__().is_err());
+        assert_eq!(attempt_facts(&owner).4, Some(terminal));
+        let outcome = owner.outcome();
+        assert_eq!(outcome.transaction, "UNKNOWN", "{outcome:?}");
+        assert!(outcome.cancel_requested && outcome.cancel_sent);
+    }
+}
+
+/// What the server meets after some of the rows comes behind their batches, as its own error.
+#[cfg(unix)] // the route needs the null character device
+#[test]
+fn an_error_of_the_server_follows_the_lists_before_it() {
+    if crate::forge::rerun_clean() {
+        return;
+    }
+    let limits = ExecutionLimits {
+        batch_rows: 1,
+        ..Default::default()
+    };
+    for state in ["22012", "54000", "57P01"] {
+        let rows = list_rows(vec![list_row(1, 3, "42"); 3]);
+        let reply = Reply::Cut(rows, state.to_owned(), "the server's text".to_owned());
+        let (mut owner, server) = list_attempt(limits.clone(), reply);
+        let (batches, end) = list_batches(&mut owner);
+        assert_eq!(batches.len(), 3);
+        let Err(OwnerError::Driver(error)) = end else {
+            panic!("{end:?}")
+        };
+        assert_eq!(error.sqlstate.as_deref(), Some(state));
+        assert_eq!(owner.outcome().delivery, "FAILED");
+        assert!(!server.sql().iter().any(|sql| sql == "COMMIT"));
+    }
+}
+
+/// The server's encoding is the one thing that the attempt asks for a list.
+#[cfg(unix)] // the route needs the null character device
+#[test]
+fn a_server_without_utf8_sends_no_list() {
+    if crate::forge::rerun_clean() {
+        return;
+    }
+    let template = list_template();
+    let server = keyed_server_of(
+        &template,
+        "postgres_rows",
+        Held::default(),
+        Vec::new(),
+        |_, sql| match sql {
+            "DEALLOCATE ALL" => Some(Reply::Command(sql.to_owned())),
+            ENCODING => Some(Reply::Rows(rows(1, vec![vec![text("LATIN1")]]))),
+            _ => None,
+        },
+    );
+    let owner = prepare_attempt(
+        &template,
+        access(server.port),
+        "postgres_rows",
+        vec![RELATION.0.to_owned(), "pg_catalog".to_owned()],
+        Verify::Trust,
+        limits(),
+        "stable",
+        None,
+        None,
+        &supported(),
+    );
+    let mut owner = owner.expect("an owner");
+    assert_eq!(code(owner.open()), exec("POSTGRES_SOURCE_ENCODING"));
+}
+
+/// Both routes read `invalid_parameter_value` as a zone that the server lacks, whatever language it
+/// has, and no other failure.
+#[test]
+fn both_routes_tell_a_missing_time_zone_by_its_state() {
+    setup();
+    let failure = |state: Option<&str>| {
+        OwnerError::Driver(PgError {
+            class: "DataError",
+            sqlstate: state.map(str::to_owned),
+            message: "Zeitzone »Asia/Thimbu« nicht erkannt".to_owned(),
+        })
+    };
+    let (rows, adbc) = (
+        rows_attempt(1, 1.0),
+        owner(&bag(), 1, ExecutionLimits::default()),
+    );
+    for (state, lacks) in [(Some("22023"), true), (Some("22P02"), false), (None, false)] {
+        let error = failure(state);
+        assert_eq!(
+            [rows.lacks_zone(&error), adbc.lacks_zone(&error)],
+            [lacks, lacks],
+            "{state:?}"
+        );
+    }
 }

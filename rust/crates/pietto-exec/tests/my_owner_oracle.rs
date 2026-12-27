@@ -29,7 +29,7 @@ use pietto_emit::_project::project_sql_emission_cli::{_emit_owner, _prepare_emis
 use pietto_emit::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome;
 use pietto_exec::_project::project_execution::{
     CompiledExecution, ExecutionFailure, ExecutionLimits, MySQLAccess, MySQLDeploymentPremise,
-    compiled_source_description, prepare_execution, results_raised,
+    Verify, compiled_source_description, prepare_execution, results_raised,
 };
 use pietto_exec::_project::project_execution_mysql::MySQLExecution;
 use pietto_exec::_project::project_execution_mysql_native::MySQLError;
@@ -420,7 +420,7 @@ fn r2_owner(
         sources: binding.artifact.fields().sources().to_vec(),
         schemas: schemas(artifact),
         basis: "EXPLICIT_MANAGED_DEPLOYMENT_PREMISE".to_owned(),
-        verify_keys: false,
+        verify: Verify::Trust,
     };
     let execution = prepare_execution(
         &binding.artifact,
@@ -446,6 +446,7 @@ fn r2_owner(
             program,
             allow_guard_sql: false,
             live_r2: prepared.witness.clone(),
+            proven: Default::default(),
         });
         verify_guarded_execution(&GuardRequest::Guarded(request.clone()))?;
         return MySQLExecution::new(CompiledExecution::Guarded(request));
@@ -455,6 +456,7 @@ fn r2_owner(
         refinement: prepared.refinement.clone(),
         live_r2: prepared.witness.clone(),
         clock: None,
+        proven: Default::default(),
     });
     verify_refined_execution(&request, None)?;
     MySQLExecution::new(CompiledExecution::Refined(request))
@@ -529,7 +531,7 @@ fn guarded_owner(
         sources: prepared.artifact.fields().sources().to_vec(),
         schemas: schemas(&prepared.artifact),
         basis: "EXPLICIT_MANAGED_DEPLOYMENT_PREMISE".to_owned(),
-        verify_keys: false,
+        verify: Verify::Trust,
     };
     let request = prepare_guarded_execution(
         prepared,
@@ -591,7 +593,7 @@ fn run(
                     &template,
                     access.clone(),
                     schemas(artifact),
-                    false,
+                    Verify::Trust,
                     Arc::new(limits),
                     isolation,
                     None,

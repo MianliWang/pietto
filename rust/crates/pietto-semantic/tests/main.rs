@@ -51,6 +51,16 @@ mod generators_gate;
 mod join_rows;
 #[path = "let_scopes.rs"]
 mod let_scopes;
+#[path = "model_paths.rs"]
+mod model_paths;
+#[path = "models.rs"]
+mod models;
+#[path = "needed_rows.rs"]
+mod needed_rows;
+#[path = "premises.rs"]
+mod premises;
+#[path = "read_once.rs"]
+mod read_once;
 #[path = "relations.rs"]
 mod relations;
 #[path = "satisfying.rs"]
@@ -61,6 +71,12 @@ mod sem2_calls;
 mod shapes_connectors;
 #[path = "signatures.rs"]
 mod signatures;
+#[path = "time_zones.rs"]
+mod time_zones;
+#[path = "total_order.rs"]
+mod total_order;
+#[path = "totals.rs"]
+mod totals;
 #[path = "window_analysis.rs"]
 mod window_analysis;
 #[path = "window_semantics.rs"]

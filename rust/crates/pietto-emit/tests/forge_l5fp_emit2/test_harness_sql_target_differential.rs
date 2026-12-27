@@ -33,6 +33,7 @@ fn join_query(query: &SQLJoinQuery, units: Vec<Unit>) -> Query {
         request: query.request.clone(),
         units,
         nodes: query.nodes,
+        written: Default::default(),
     }))
 }
 
@@ -83,9 +84,14 @@ fn test_coordinated_drift_and_constructor_faults_meet_the_independent_walk() {
             changed.original_requirements = original;
             changed.generated_requirements = generated;
             let changed: Arc<dyn EmissionArtifact> = Arc::new(changed);
+            // The result reads the columns of the old JOIN, which the new one leaves out as unread.
+            let expected: &[&str] = match position {
+                1 => &["plan_ast_correspondence", "sql_bytes_or_ranges"],
+                _ => &["plan_ast_correspondence"],
+            };
             assert_eq!(
                 verify_project_sql_emission(&changed, request).issues,
-                ["plan_ast_correspondence"],
+                expected,
                 "{id} {position}"
             );
         }

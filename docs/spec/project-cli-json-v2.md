@@ -16,6 +16,8 @@ Other project commands identify their JSON by `format`.
 | --- | --- |
 | Inspect relation columns | [`explain --project`](project-relation-columns-v1.md) |
 | Check whether one query can emit SQL | [`capabilities --project`](capability-report-v1.md) for explicit modules on all four targets |
+| Inspect paths, types and measure grains | [`describe --project`](semantic-catalog-v1.md) |
+| Ask for measures without declaring a query | [`emit-sql --project --request`](request-v1.md) |
 | Obtain SQL for tables and queries | [`emit-sql --project`](#emit-sql-result) or [`--all`](#project-invocation) |
 | Review DML and DDL for one block | [`emit-change --project`](cli-json-v1.md#emit-change) |
 
@@ -103,18 +105,25 @@ Phase 8 adds no command or option to this baseline.
 To check a project, inspect columns or generate query SQL, use these forms.
 
 ```bash
-pietto check --project ROOT [--set NAME=VALUE]
-pietto check --project ROOT --format json [--set NAME=VALUE]
-pietto explain --project ROOT [--set NAME=VALUE]
-pietto explain --project ROOT --format json [--set NAME=VALUE]
-pietto emit-sql --project ROOT --module LOGICAL_MODULE --kind {table,query} \
+pietto check --project ROOT
+[--set NAME=VALUE]
+pietto check --project ROOT --format json
+[--set NAME=VALUE]
+pietto explain --project ROOT
+[--set NAME=VALUE]
+pietto explain --project ROOT --format json
+[--set NAME=VALUE]
+pietto emit-sql --project ROOT --module LOGICAL_MODULE --kind {table,query,check} \
     --name NAME --dialect {postgres,mysql,duckdb,sqlite} --emission-contract FILE \
-    [--literal-policy {preserve,bind-safe}] [--rewrite-rules {off,v1}] \
+    [--literal-policy {preserve,bind-safe}] [--rewrite-rules {off,v1,v2}] \
     [--set NAME=VALUE] [--format {text,json}] [--output FILE]
 pietto emit-sql --project ROOT --all --dialect {postgres,mysql,duckdb,sqlite} \
-    --emission-contract FILE [--module LOGICAL_MODULE] [--kind {table,query}] \
-    [--name NAME] [--literal-policy {preserve,bind-safe}] [--rewrite-rules {off,v1}] \
+    --emission-contract FILE [--module LOGICAL_MODULE] [--kind {table,query,check}] \
+    [--name NAME] [--literal-policy {preserve,bind-safe}] [--rewrite-rules {off,v1,v2}] \
     [--set NAME=VALUE] [--format {text,json}] [--output DIR]
+pietto emit-sql --project ROOT --request FILE|- --dialect {postgres,mysql,duckdb,sqlite} \
+    --emission-contract FILE [--literal-policy {preserve,bind-safe}] \
+    [--rewrite-rules {off,v1,v2}] [--set NAME=VALUE] [--format {text,json}] [--output FILE]
 ```
 
 The argument rules are:
@@ -139,12 +148,14 @@ The argument rules are:
   together with `--project ROOT`: `check` and `explain` write argparse-style
   text to stderr even with `--format json`, and `emit-sql` reports an
   unrecognized argument;
-- `--rewrite-rules {off,v1}`, default `off`, is project `emit-sql` only, in
-  both forms ([rewrite rules](../language.md#rewrite-rules)): a single file
-  reports it as an unrecognized argument, a VERIFIED result's text output with
+- `--rewrite-rules {off,v1,v2}`, default `v2`, is an option of `emit-sql`
+  ([rewrite rules](../language.md#rewrite-rules)). `v2` changes the SQL text of
+  a VERIFIED statement that computes more than its result needs, `off` gives
+  the authored form, a VERIFIED result's text output with
   `v1` gains the line `rewrite_rules: v1` after its `literal_policy:` line, no
   JSON document gains a member, and a MySQL, DuckDB or SQLite emission with
-  `v1` is BLOCKED with PIE-B1003 `rewrite_rules_not_admitted`;
+  `v1` is BLOCKED with PIE-B1003 `rewrite_rules_not_admitted`. A single file
+  takes `off` and `v2`;
 - a directory supplied as positional `path` remains a single-file input error,
   not an implicit project request;
 - project mode performs no parent-directory discovery;
@@ -156,18 +167,32 @@ The argument rules are:
 Project `emit-sql` is not a JSON v2 command. D66.13 superseded the earlier
 unimplemented proposal of a postgres-only whole-project emit envelope with a
 `project.default_dialect` fallback: `--dialect` and `--emission-contract` stay
-explicit. Without `--all`, the implemented command selects exactly one owner
+explicit. [`--request`](request-v1.md#the-result) supplies a query in place
+of the declaration selectors and identifies its owner by request path and
+model. Without `--request` or `--all`, the command selects exactly one owner
 and emits the `pietto.sql-emission.v1` artifact documented in the
 [Slice13 contract](phase66-slice13-project-emit-sql-cli-explicit-contract-atomic-output-v1.md),
 or the `pietto.sql-emission.v2` document of a VERIFIED query with header
-parameters ([below](#emit-sql-result)). With `--all`, optional selectors form
+parameters ([below](#emit-sql-result)), or with `--kind check` the
+[`pietto.check-emission.v1`](cli-json-v1.md#check-emission-document) document
+of a VERIFIED [data rule](../language.md#data-rules-of-a-project), whose name is
+unique in its module, or of the
+[rules that a table or query relies on](../language.md#the-rules-that-a-query-relies-on),
+whose owner keeps its own kind. With `--all`, optional selectors form
 an exact AND filter over the module-level table and query owners, exported
 or not and never a relation `let`, in project
-authority order. JSON stdout emits `pietto.sql-emission.batch.v1`: `{format, status,
-items, failure}`, where each item is `{owner, path, document}` and `document`
-is the complete unmodified v1/v2 single-owner document. `failure` is null for
+authority order, and then over the data rules, in module order and in each
+module in [catalog order](../language.md#data-rules): with `--kind check` every
+rule of the root package's modules, or those of the module that `--module`
+names, a dependency's module included, and where `--name` is no rule of them, the
+rules that each table or query of that name relies on; without `--kind` only the checks that the
+root package's modules declare. JSON stdout emits `pietto.sql-emission.batch.v1`:
+`{format, status, items, failure}`, where each item is `{owner, path, document}`,
+an `owner` of the kind `check` for a data rule, and `document`
+is the complete unmodified single-owner document. `failure` is null for
 normal per-owner completion; a preparation or selector error, such as a parse
-or semantic error in any selected module, has no items and
+or semantic error in any selected module or a contract of another target, has no
+items and
 carries that complete single-owner failure document. An output error also has
 no items and carries its single-owner failure document. The batch exit is
 0 only when every item is VERIFIED, 1 when one or more is BLOCKED and none is
@@ -278,6 +303,10 @@ included: it has no `--format json` mode and writes text only.
 So is `fetch --project ROOT`, which places a project's missing dependency
 packages and writes text only
 ([Fetching dependencies](../project-package.md#fetching-dependencies)).
+So are `package pack` and, with `--project ROOT`, `package repin` and
+`package update`, whose `--format json` is a document of its own
+([Re-pinning edited packages](../project-package.md#re-pinning-edited-packages),
+[Updating a dependency](../project-package.md#updating-a-dependency)).
 So is `export-dbt`, which writes a dbt package and one line of text and has
 no JSON mode ([dbt export](dbt-export-v1.md)).
 [Cube export](cube-export-v1.md) likewise writes only a YAML document to
@@ -290,7 +319,7 @@ checks the project, selects one file-local block and writes a
 `emit-sql --all`. Neither command applies a change to a database.
 
 The [alpha surfaces](compatibility-policy-v1.md#alpha-surfaces) include
-`fetch`, `export-dbt`, `export-cube` and the `--rewrite-rules` option.
+`fetch`, `package`, `export-dbt`, `export-cube` and the `--rewrite-rules` option.
 
 ## Exit Codes
 
@@ -495,6 +524,21 @@ Project `emit-sql` does not produce this schema. Its output is the closed
 or the v2 document below; the `mode: "project"` JSON v2 envelope applies to
 `check` only.
 
+The `diagnostics` of an emission document, of any of its formats, hold every
+error, a warning inside a table or query only where the statement holds the SQL
+of that relation, itself included, and a warning inside a data rule (a `check`
+block, a `check` of a shape or a type's `ensure`) only where the document is
+that rule's. Every other warning, such as one in a `def`, a derived field or
+the configuration, stands in each document. So a document grows with its
+statement and with those last warnings: a project with hundreds of them and
+hundreds of statements can reach the `batch_output_limit` of `--all`, where
+repairing the warnings, or a call for each statement, helps. With `--all` each
+warning of the root package's tables and queries stands in the document of its
+own relation at least; one inside a dependency's relation that no emitted
+statement reads, or inside a rule whose document is not emitted, stands in
+none, and `check --project` lists every diagnostic. A failure
+that belongs to no statement, such as that of a selector, lists every one too.
+
 [Detail words](diagnostics.md#detail-words) explains the words of a blocker's
 `subject.detail`. A `BLOCKED` document lists each blocker once, at its first
 position: a blocker equal to an earlier one in code, reason, subject, location
@@ -529,6 +573,21 @@ the statement may fail while PostgreSQL plans or executes it and never returns
 a wrong value; whether and when it fails depends on the execution plan. A consumer that requires a
 statically proved range refuses a document with this evidence.
 
+A PostgreSQL `Duration` column has the storage `{"kind": "pg_int8"}` and the domain
+`{"kind": "duration", "unit": "microsecond"}`: from -999999999999999999 to
+999999999999999999 microseconds. The marker also stands at each `Duration` that only the
+[guard in the SQL](../language.md#duration-sql) holds to that range, with SQLSTATE 22P02
+in place of 22003: a `sum(Duration)`, grouped or over a window, and a unit such as
+`hours(n)`, a `+`, `-` or `*` (kind `scalar_call` or `arithmetic`, rule R05) whose exact
+range leaves it. A MySQL one has the storage `{"kind": "my_signed_int"}` and the same
+domain, and the marker at the same places, with
+[error 1690](../language.md#duration-sql). A DuckDB
+one has the storage `{"kind": "arrow_int64"}` and
+the same domain, and [its own guards](duckdb-arrow-route-v1.md#durations). On SQLite the
+storage is `{"kind": "sqlite_integer"}`, with the same domain. No marker stands at a
+[quotient or an average](../language.md#duration-quotients) of one, whose range is proved; that a
+zero divisor fails the statement, the SQL of the quotient says itself.
+
 MySQL uses the same marker for checked signed arithmetic and guarded
 integer sums. For example, with a full-range signed `BIGINT` field,
 `sum(id + 1)` has separate overflow evidence for the addition and sum.
@@ -536,60 +595,28 @@ With an `INT` field the addition fits signed 64 bits, so only the sum
 needs that evidence. An arithmetic range wholly outside signed 64 bits,
 such as `9223372036854775807 + 1`, still blocks emission. See
 [integer aggregates](../language.md#aggregates-and-grouping) for the
-current rules and the earlier direct-field cases below.
+current rules.
 
 The additive `ranges` roles for these PostgreSQL forms are
 `expression_range` role `int8_widen`, and `syntax` roles `int8_widen_open`,
 `int8_widen_close`, `aggregate_result_cast_open` and
 `aggregate_result_cast_close`.
 
-Since `0.1.12` (Phase77 S01/S02), a MySQL document carries the same evidence in
-the cells that the [language page](../language.md) states. A sign, `+`, `-`,
-`*` or `abs` over nullable `BIGINT` fields (kind `arithmetic` or
+A MySQL sign, `+`, `-`, `*` or `abs` over `BIGINT` fields (kind `arithmetic` or
 `scalar_call`, rule R05) whose exact range leaves signed 64 bits ends its
-`evidence` with it, and a direct `sum` of such a field (kind `aggregate`, rule
-R13) has the `evidence` `[{"overflow": "target_checked_signed64_narrowing"}]`;
-since `0.2.2` (MC G1) so does a `sum` of a `BIGINT` or `INT` field, nullable
-or not, or of the name of a value `let` that reads one, whose guard reads the
-field's column or the `let`'s, and (MC G2) each such `sum` of a statement in
-the cell as G2 widens it: beside any `count_distinct` of a `BIGINT`, `INT` or
-`VARCHAR` field and any `max` or `avg` of a `BIGINT` or `INT` field, each one
-direct field read, and grouped by any `BIGINT`, `INT` or `VARCHAR` keys,
-nullable or not, (MC G3) with HAVING, ORDER BY, LIMIT and DISTINCT as the
-language page states them, (MC G4) through relation aliases, unread
-windows, qualified reads, imported sources and one plain or aggregating
-upstream, at both levels, and (MC G5) with header parameters and bind-safe
-literals, as it states them, and (MC G6) each such `sum` of a statement that
-reads its rows through INNER, LEFT and RIGHT JOINs of sources whose `on`
-links an `Int` field of each side as it states them, whose guard reads the
-JOIN stage's column; (MC G7) so does a conditional sum of a `BIGINT` or
-`INT` field in the cell as G1 and G2 widen it, with none of G3 to G6's
-clauses, upstreams, placeholders and JOINs, written as an S03 one is, whose
-test is `not`, `and` and `or` over a `Bool` field read, its `is None` and a
-`BIGINT` or `INT` field read `>` an `Int` literal; and (MC G8) so does each
-`sum` at every level of a chain of levels in the cell as G1 and G2 widen
-it, with none of G3 to G7's clauses, aliases, imports, placeholders,
-conditional sums and JOINs (the per-order level's own JOIN aside), that the
-language page states; and (MC s03n) so does each sum and conditional sum of
-S03's neighbours that it states, beside ORDER BY, a HAVING line, a relation
-alias, an imported source or a plain upstream, or at each level of T1's and
-T2's chains.
+`evidence` with it, and each `sum` and conditional sum of an `Int` (kind
+`aggregate`, rule R13) has the `evidence`
+`[{"overflow": "target_checked_signed64_narrowing"}]`.
 Their storage is `my_signed_int`, and an operation's `int_range` is the part
 of its exact range inside signed 64 bits; MySQL's `BIGINT` operators raise
 error 1690 (SQLSTATE 22003) outside it. The operation is written uncast, as
-`(x + y)` or `ABS(x)`, with no additive role. The `sum` is written
-`CASE WHEN SUM(x) > 9223372036854775807 THEN CAST(9223372036854775807 AS
-SIGNED) + CAST(1 AS SIGNED) WHEN SUM(x) < -9223372036854775808 THEN
-CAST(-9223372036854775808 AS SIGNED) - CAST(1 AS SIGNED) ELSE CAST(SUM(x) AS
-SIGNED) END`, nullable over the whole signed 64-bit range. Its additive
-`ranges` roles are the `syntax` roles `aggregate_guard_open`
-(`CASE WHEN SUM(`), `aggregate_guard_high`
-(`) > 9223372036854775807 THEN CAST(9223372036854775807 AS SIGNED) + CAST(1
-AS SIGNED) WHEN SUM(`), `aggregate_guard_low` (`) < -9223372036854775808 THEN
-CAST(-9223372036854775808 AS SIGNED) - CAST(1 AS SIGNED) ELSE CAST(SUM(`) and
-`aggregate_guard_close` (`) AS SIGNED) END`), which open and close its
-`aggregate` range in place of `aggregate_open` and `aggregate_close`, with
-the field read between each two.
+`(x + y)` or `ABS(x)`, with no additive role. The sum is a non-null
+`Int` over the signed 64-bit range. MySQL writes `SUM(x) DIV 1` when a
+value is guaranteed and `COALESCE(SUM(x) DIV 1, 0)` otherwise.
+Dividing the `DECIMAL` gives a `BIGINT` or raises that error.
+Inside any zero fallback, the `aggregate` range opens with
+`aggregate_open` and closes with the additive `syntax` role
+`aggregate_guard_close` (`) DIV 1`) in place of `aggregate_close`.
 
 On MySQL, a grouped `min` or `max` of a `SMALLINT` or `INT` field is written
 `CAST(MIN(x) AS SIGNED)` or `CAST(MAX(x) AS SIGNED)` whatever its
@@ -655,14 +682,14 @@ check), and `internal_variance_result_logical_type_or_argument_drift`,
 `internal_pvariance_result_logical_type_or_argument_drift` and
 `internal_pstdev_result_logical_type_or_argument_drift` (PIE-B1002, internal).
 
-In a PostgreSQL or MySQL final `order_item`, a supported sign or calculation
-on a visible `Int` adds the syntax ranges `order_math_open` and
-`order_math_close` around the qualified order column. In a binary operation
-`order_math_operator` and the literal range `order_math_value` precede the
-close. The subject of each added range is the order item. The R19
-`value_port` identifies the read and `expression` identifies the complete
-key. An order key that names a selected calculation uses its result port
-directly and adds no arithmetic ranges.
+On PostgreSQL and MySQL a computed ORDER BY key that no output shows is one
+more column of the closed projection, after the visible ones. Its expression
+has the ranges of a SELECT item, and the subject of its `alias` and `label`
+ranges is a `result_port` instead of an `export`. The `order_item` reads that
+column as it reads any other, and the R19 `value_port` names it. Under
+bind-safe the literals of such a key stay in the text. The name of an
+output, and an expression that repeats a SELECT item, read the output's own
+column.
 
 After `0.1.10`, a generated R05 `arithmetic` requirement's `evidence` may also
 end with `{"overflow": "target_checked_binary64_overflow"}`. It marks a
@@ -677,8 +704,8 @@ that rounds to zero, and every `Float` `/`, two literals included, carries both
 and then `{"division_by_zero": "target_checked_binary64_division"}`, for a
 zero divisor (SQLSTATE 22012 on PostgreSQL); a PostgreSQL `Float` `%` carries
 the last alone. A sign on a `Float` (`-price`, requirement kind
-`arithmetic` with the operator `-`) and arithmetic of two `Float` literals,
-which the compiler folds, carry none. MySQL's `+`, `-`, `*` and `/` carry the same
+`arithmetic` with the operator `-`) and arithmetic of two `Float` literals
+(`Float(1.5) * Float(2.0)`), which the compiler folds, carry none. MySQL's `+`, `-`, `*` and `/` carry the same
 evidence as PostgreSQL's, and its `%` carries none. A consumer that
 requires a statically proved
 finite result refuses a document with this evidence. The emission
@@ -724,6 +751,63 @@ CAST(9223372036854775807 AS SIGNED) + CAST(4 AS SIGNED) ELSE (`) and
 the operands read between them in the order `x`, `y`, `x`, `x`, `y`, `x`, `y`,
 each `x / y` written with the `arithmetic_operator` role (` / `) and a guarded
 operand as in a `*`.
+
+A computed `Decimal` has the type of
+[Decimal results](../language.md#decimal-results) as its storage and domain on
+every target. Its SQL is converted to that type inside an additive `decimal`
+range, whose subject is the operation: `CAST(` with the role `decimal_cast_open`
+and ` AS pg_catalog.numeric(p, s))` or ` AS DECIMAL(p,s))` with
+`decimal_cast_close`. Arithmetic that other Decimal arithmetic reads is covered
+by the conversion of the outermost one, except where PostgreSQL has to check it
+itself. PostgreSQL SQL has no conversion, and so no `decimal` range, around an operation
+that fits its type and whose [type no result
+shows](../language.md#decimal-conversions). Where the exact result of an operation may need more digits than its
+type has, its requirement's `evidence` ends with
+`{"overflow": "target_checked_decimal_overflow"}`. PostgreSQL's conversion then
+fails with SQLSTATE 22003. MySQL's would clamp the value, so its SQL is
+`JSON_VALUE(CAST(` (`decimal_guard_open`), the value once, and
+` AS JSON), _utf8mb4'$' RETURNING DECIMAL(p,s) ERROR ON ERROR)` (`decimal_guard_close`),
+which raises error 1690. DuckDB SQL has the conversions
+that its [route page](duckdb-arrow-route-v1.md#arithmetic) states. These roles
+replace `decimal_arithmetic_open` and `decimal_arithmetic_close`.
+
+Where MySQL would not keep the values of an equality of exact numbers, or of an
+inclusive chain, apart, each side with fewer decimal places has a `cast` range of
+`CAST(` (`cast_open`) and ` AS DECIMAL(p,s))` (`cast_close`), the type that holds
+all sides, or 65 digits. So has the other side where its digits before the
+decimal point fill as many bytes as those of that type, 7 to 9 for example: with
+the optimizer switch `batched_key_access` MySQL would give a longer value the
+largest value of its index.
+
+A `Decimal` `/`, a `%`, and a `round` that takes a quotient, an average or a mode
+are one additive `decimal_recipe` range, whose subject is the operation. Its SQL
+is that of the operands in their own ranges, between texts with the `syntax` role
+`decimal_recipe_text`, such as `round(div((`, ` * 10000000000000), ` and
+`) * 0.0000000000001, 12)` for a PostgreSQL quotient. An operand may stand more than
+once. An operation that such a `round` computes with, as the `/` and the `*` of
+`round(part / whole * 100, 1)`, has no range of its own: its requirement states
+it. Where an operand can be zero, the requirement of the `/` or `%` that divides
+by it has `{"overflow": "target_checked_decimal_division"}` as the last item of
+its `evidence`, after a `target_checked_decimal_overflow`; the MySQL guard raises
+error 1690 with the addend 2, which no other guard writes. The `avg` of a
+`Decimal` has the storage of its type, and its `aggregate` range holds two calls,
+`SUM` and `COUNT`, between texts of that role. Where a later block computes with
+an average, the block of the aggregate has the pair of them as one more column,
+`ARRAY[SUM(x), COUNT(x)]` for PostgreSQL and `JSON_ARRAY(SUM(x), COUNT(x))` for
+MySQL, in the roles `aggregate_parts_open` (`ARRAY[` or `JSON_ARRAY(`, and `, `)
+and `aggregate_parts_close` (`]` or `)`). The later block reads the two in the
+texts of its `decimal_recipe_text`, as `c[1]` and `c[2]` or by MySQL's
+`JSON_VALUE(c, _utf8mb4'$[0]' RETURNING DECIMAL(31,2) ERROR ON ERROR)`.
+
+A `sum` of a `Decimal`, grouped (rule R13) or over a window (R14), has the
+`result_cast` `pg_catalog.numeric(P, s)` or `DECIMAL(P,s)` of
+[its type](../numeric-types.md#summing-money), and the evidence
+`[{"overflow": "target_checked_decimal_overflow"}]` where its values have 20
+digits or more. There MySQL writes it as
+`JSON_VALUE(CAST(SUM(x) AS JSON), _utf8mb4'$' RETURNING DECIMAL(P,s) ERROR ON ERROR)`,
+which raises error 1690 for a longer total: the roles `decimal_guard_open` and
+`decimal_guard_close` stand around the call with the roles `aggregate_open` and
+`aggregate_close`, or those of a window.
 
 A MySQL `Int` `/` or `%`, which the
 [language page](../language.md#int-division) states, has the storage
@@ -781,24 +865,46 @@ fail. In a statement with a LEFT, RIGHT or FULL JOIN the form is `IF(t, e, b)`, 
 NULL for a `?` and for the read of another relation. In `b`, an operation on two Int or
 Float values is `(x * 0 + y * 0)`, the minus and the `abs` of an Int have ` * 0)` for
 their closing parenthesis, `add_months(d, n)` is `DATE_ADD(d, INTERVAL n * 0 MONTH)`,
-`lpad(s, n, c)` is `LEFT(s, n * 0)` and a Decimal `x` is `CAST(x * 0 AS DECIMAL(p,s))`. Such a CTE has more columns, the last ones of its column list and of its
+a `date_trunc` to a `week` is the same call without its check,
+`lpad(s, n, c)` is `LEFT(s, n * 0)`, a Decimal `x` is `CAST(x * 0 AS DECIMAL(p,s))`, a `Duration` of
+`x` is `CAST(x * 0 AS SIGNED)`, one of `x` and `y` `CAST(x * 0 + y * 0 AS SIGNED)`, and a time that a
+`Duration` moves, or a `date_bin`, is moved by 0. A `BIGINT UNSIGNED` column that the SQL computes with,
+`-(-x)`, is `CAST(x AS SIGNED)` in `b`; where a comparison, an equality of the `ON` or an operand of a set
+reads it, the guard stands around the column alone. Such a CTE has more columns, the last ones of its column list and of its
 SELECT: `kept`, `kept2`, ..., one for each set of tables that its tests read, whose
 value is `t`, or `t IS TRUE` where `t` is one Bool that is no comparison (an operand
 of a union that removes no row has `TRUE` there), and `bare1`, `bare2`, ..., which
-has the column of that number as `b` has it. A CTE whose JOIN can
+has the column of that number as `b` has it, and `row`, whose value is `1`, where a JOIN that can
+leave out a row of the CTE reads no column that always has a value. For a test of the
+`ON`, this must hold even before an earlier INNER JOIN or filter removes a row. A CTE whose JOIN can
 leave out the row that a test reads has ``(`m1`.`c0` IS NULL OR u)`` in `t`, where `u`
 is `` `m1`.`kept` `` or a test in the `ON` of that JOIN, with one column that is NULL
-only there, or more between ` IS NULL AND `. The derived table of a `let` with a
+only there, such as `` `m1`.`row` `` or a field of a table that the JOIN does not read, or more
+between ` IS NULL AND `. The derived table of a `let` with a
 `capture` has the guard and the columns as a CTE has, but no test of a captured
 column in either. Where a LEFT JOIN reads it, a value in the `ON` of that JOIN can ask
 its `kept`, and what is computed after that JOIN asks none of it.
+In a statement with an outer JOIN or a union, the null test of a column that a CTE which
+MySQL stores gives its readers, and that MySQL can fail to compute there or in a stored CTE
+below it, is `(x <=> NULL)` for
+`x is None` and `(NOT (x <=> NULL))` for an `x is not None` under a `not`, in the roles that
+` IS NULL` and ` IS NOT NULL` have ([why](../language.md#relations-of-a-file-on-mysql)).
 In a CTE with groups or windows, a `kept` of the CTE that it reads is also a
-last key of the `GROUP BY` and of each `PARTITION BY`. The additive `ranges`
+last key of the `GROUP BY` and of each `PARTITION BY`.
+
+A PostgreSQL statement has the same `CASE WHEN t THEN e END` and `kept` columns, also in one with an outer
+JOIN, and no `IF`, `bare` column or test of a row left out: a `kept` of a row that a JOIN can leave out
+has ` IS NOT FALSE` after it, in the role `kept_true`, or ` IS NOT FALSE AND ` in the role `kept_and`, and is
+itself `t IS TRUE`. There `t` can test other tables than those of `e`. The `syntax` role `every_row`
+(` OFFSET 0`) ends a CTE to keep a reader's test after a filter that reads another relation.
+It can also end the inner JOIN that carries the value to that test or to a group or sort key,
+a filter over groups whose computed values a subquery compares, or the grouping step
+before a [calculation on filtered rows](../language.md#filtered-values-on-postgresql). The additive `ranges`
 roles are the `syntax` roles `kept_open` (`CASE WHEN ` or `IF(`), `kept_and`,
 `kept_then` (` THEN ` or `, `), `kept_else` (`, `, before `b`, and each `NULL` in `b`) and `kept_close`
 (` END` or `)`) around a value, `kept_item` (`, `, or
 `, ANY_VALUE(` in a union that groups its rows), `kept_alias` (` AS ` or
-`) AS `), `kept_all` (`TRUE`) of the column, `kept_true` (` IS TRUE`),
+`) AS `), `kept_all` (`TRUE`) and `kept_row` (`1`) of the column, `kept_true` (` IS TRUE`),
 `kept_missing` (`(`, ` IS NULL AND `, ` IS NULL OR ` and `)`) around the
 columns of a row left out, `kept_key` (`, `) before that key, and `kept_qualifier`
 (`.`), and the `identifier` roles `kept_scope`, `kept_column` and
@@ -810,37 +916,13 @@ A MySQL `lpad` whose width has no proven bound of at most 256 ends the
 `evidence` of its `scalar_call` requirement with
 `{"limit_exceeded": "target_checked_text_packet"}`: its
 [SQL](../language.md#expressions) raises error 1690, by a `BIGINT` sum with the
-addend 6, where MySQL's `LPAD` gives NULL for a text past
-`max_allowed_packet`. A computed text or width of a MySQL `lpad` is written
-once, in the derived table `` `pad` ``, after the reads of its column. All of
+addend 8, where MySQL's `LPAD` gives NULL for a text past
+`max_allowed_packet`. A text or width of a MySQL `lpad` that needs the derived table
+`` `pad` `` is written once, there, after the reads of its column; any other is
+written at each use. All of
 the form's own text has the roles `scalar_call_open`, `scalar_call_separator`
 and `scalar_call_close`. A Text result of a MySQL project whose
 `max_characters` is above 16,383 has the storage `my_utf8mb4_text`.
-
-A computed `Decimal` has the type of
-[Decimal results](../language.md#decimal-results) as its storage and domain on
-every target. Its SQL is converted to that type inside an additive `decimal`
-range, whose subject is the operation: `CAST(` with the role `decimal_cast_open`
-and ` AS pg_catalog.numeric(p, s))` or ` AS DECIMAL(p,s))` with
-`decimal_cast_close`. Arithmetic that other Decimal arithmetic reads is covered
-by the conversion of the outermost one, except where PostgreSQL has to check it
-itself. Where the exact result of an operation may need more digits than its
-type has, its requirement's `evidence` ends with
-`{"overflow": "target_checked_decimal_overflow"}`. PostgreSQL's conversion then
-fails with SQLSTATE 22003. MySQL's would clamp the value, so its SQL is
-`JSON_VALUE(CAST(` (`decimal_guard_open`), the value once, and
-` AS JSON), '$' RETURNING DECIMAL(p,s) ERROR ON ERROR)` (`decimal_guard_close`),
-which raises error 1690. DuckDB SQL has the conversions
-that its [route page](duckdb-arrow-route-v1.md#arithmetic) states. These roles
-replace `decimal_arithmetic_open` and `decimal_arithmetic_close`.
-
-Where MySQL would not keep the values of an equality of exact numbers, or of an
-inclusive chain, apart, each side with fewer decimal places has a `cast` range of
-`CAST(` (`cast_open`) and ` AS DECIMAL(p,s))` (`cast_close`), the type that holds
-all sides, or 65 digits. So has the other side where its digits before the
-decimal point fill as many bytes as those of that type, 7 to 9 for example: with
-the optimizer switch `batched_key_access` MySQL would give a longer value the
-largest value of its index.
 
 After `0.1.10`, a project `Float / Float` or `Float % Float` that is not
 emitted is BLOCKED with the additive PIE-B1003 detail
@@ -871,7 +953,7 @@ relation other than by a `scalar r.field` that reads no row outside it. Each has
 suggestion of its own that names the
 [ways to write it](../language.md#mysql-float-arithmetic-cell).
 
-A PostgreSQL `median` or `quantile` aggregate column has the `spelling`
+A PostgreSQL `median` or `quantile` aggregate column of an `Int` has the `spelling`
 `PERCENTILE_CONT`, the `argument_cast` `pg_catalog.float8` and no
 `result_cast`; it is written `PERCENTILE_CONT(<fraction>) WITHIN GROUP (ORDER
 BY CAST(x AS pg_catalog.float8))`. The additive `ranges` roles for this form
@@ -881,11 +963,38 @@ are the `syntax` roles `aggregate_fraction` (`0.5`, a `median` only) and
 fraction as an ordinary anchored literal value where a `median` writes
 `aggregate_fraction`. Its R13 `aggregate` requirement carries no evidence.
 
+Every other `median` or `quantile` is SQL that Pietto writes itself, and the text
+between its value and its fraction has the `syntax` role `aggregate_quantile`. On
+PostgreSQL that of a `Decimal` or a `Float` has the `spelling` `ARRAY_AGG`. On MySQL
+it has the `spelling` `SUM` for a `Decimal` and `MAX` for an `Int`, whose
+`argument_cast` is `DOUBLE`, or a `Float`. A `Decimal` has the `result_cast` of its digits
+between `aggregate_result_cast_open` and `aggregate_result_cast_close`; a `median`
+writes `aggregate_fraction`, `0.5` in the type of its position. MySQL reads the rank
+and the count of the values of its group from a derived table like that of
+[`first` and `last`](../language.md#aggregates-and-grouping), as `rank_scope`,
+`aggregate_rank_qualifier` and `rank_column`. The derived table also carries the columns
+that the other aggregates read, and holds one `ROW_NUMBER` and one count for each value,
+whose `syntax` roles are `aggregate_count_window` (`COUNT(*) OVER (`),
+`aggregate_count_none` (` IS NULL`, after the value, where it may be None) and those of
+the partition and the alias of a `ROW_NUMBER`.
+
+Every order item of a relation, a window or an aggregate says in `nulls` where
+its key puts None: `last`, or `first` where the source says `nulls first`. The
+`order_null_posture` requirement says the same word. Where the target's own order
+does otherwise and the key may be None
+([The place of `None`](../language.md#the-place-of-none-in-an-order)), the additive
+`ranges` roles are the `syntax` role `order_nulls` (` NULLS LAST` or
+` NULLS FIRST`) after the direction on PostgreSQL, and on MySQL
+`order_null_prefix` (` IS NULL, ` or ` IS NULL DESC, `) after a first writing of
+the key, which is then written once more with its direction.
+
 A PostgreSQL `first` or `last` aggregate column has the `spelling` `ARRAY_AGG`,
 no `argument_cast` or `result_cast`, no `delimiter` and its internal order in
 `order_by` with each authored direction; it is written
 `(ARRAY_AGG(x ORDER BY k ASC, ...))[1]`, and a `last` writes every direction
-flipped. Its logical type and representation are the argument's, `nullable` true
+flipped and None at the other end: `k` of a `last` is `k DESC NULLS FIRST`, which
+PostgreSQL writes as `k DESC`, while `order_by` keeps the authored `asc` and
+`last`. Its logical type and representation are the argument's, `nullable` true
 where the argument may be None or the aggregation has no GROUP BY. The additive
 `ranges` roles for this form are the `syntax` roles `aggregate_element_open` (`(`)
 before `aggregate_open` (`ARRAY_AGG(`) and `aggregate_element_close` (`)[1]`) after
@@ -901,8 +1010,9 @@ internal order in `order_by` with each authored direction. It is written
 `MAX(CASE WHEN t.r1 = 1 THEN t.x END)` over a derived table `(SELECT t.x, ...,
 ROW_NUMBER() OVER (PARTITION BY t.key ORDER BY t.k ASC, ...) AS r1, ... FROM
 ...) AS t`, which carries each column the aggregation reads once and numbers
-the rows with one `ROW_NUMBER` per `first` or `last`, without `PARTITION BY`
-when there is no GROUP BY; a `last` writes every direction flipped. Its
+the rows with one `ROW_NUMBER` for each order of a `first` or `last`, without
+`PARTITION BY` when there is no GROUP BY; a `last` writes every direction
+flipped and None at the other end. Its
 logical type and representation are the argument's, and `nullable` is true.
 Instead of `aggregate_element_open`, `aggregate_element_close`,
 `aggregate_order` and `aggregate_order_separator`, its additive `ranges`
@@ -941,6 +1051,12 @@ around the `aggregate_result_cast_open`/`aggregate_result_cast_close` pair.
 Both results are a non-null `pg_int8`; only the sum's R13 `aggregate`
 requirement carries `target_checked_signed64_narrowing`.
 
+A `sum` that [can find nothing to add](../language.md#a-sum-over-no-rows) has the same two roles and is
+non-null. On PostgreSQL they stand inside the pair of the result cast, around the `SUM` call, and around the
+whole of a `Float` total, which they close with `, 0.0)`. On MySQL they stand around the whole of the SQL of the
+sum and close with `, 0)`, or `, 0e0)` for a `Float`. Over a window the roles are `window_zero_open` and
+`window_zero_close`, on MySQL also around the `CASE` of its frame.
+
 A PostgreSQL test of a group has the aggregate column `function`
 `group_any` or `group_all` and the `spelling` `COUNT`, its Bool test in
 `argument`, no casts and no `delimiter`. It is written `(COUNT(CASE WHEN
@@ -978,16 +1094,19 @@ the count is a non-null `my_bigint`.
 A `sum` or `avg` of a `Float`, grouped or over a window, is a
 [Float total](../language.md#float-totals), whose R13 `aggregate` requirement
 carries `{"overflow": "target_checked_binary64_overflow"}` and, for a PostgreSQL
-`avg`, then `{"underflow": "target_checked_binary64_underflow"}`. It holds
+`avg`, then `{"underflow": "target_checked_binary64_underflow"}`. The one of a
+PostgreSQL `median` or `quantile` of a `Float` carries the latter alone. A total holds
 several calls of `SUM` and one of `COUNT` with the usual function, argument and
 window roles, and the additive `syntax` roles `total_zero` (` + 0.0`),
 `mean_open` (`(`), `mean_close` (`)`) and `mean_divide` (` / `) on PostgreSQL,
 and `total_guard_open` (`CASE WHEN ABS(`), `total_guard_small`
 (`) < 1e300 THEN `), `total_guard_else` (` + 0e0 ELSE `), `total_guard_half`
-(` * 0.5e0`), `total_guard_close` (` * 2e0 END`) and `mean_divide` on MySQL. A
-MySQL total over a window reads one named window, which the statement's
-`WINDOW` clause defines after the relation's own as `w0`, `w1`, ... with the
-roles of an authored one.
+(` * 0.5e0`), `total_guard_close` (` * 2e0 END`) and `mean_divide` on MySQL.
+
+A MySQL window that a total or two or more window calls read stands once in the
+statement's `WINDOW` clause, after the relation's own as `w0`, `w1`, ..., with
+the roles of an authored one and the `window` subject of its first reader. Each
+call [reads its name](../language.md#windows) with `window_reference`.
 
 A MySQL window whose `ROWS` or `RANGE` frame leaves out the current row
 ([why](../language.md#windows)) reads one such window too. Its calls stand in a
@@ -1006,17 +1125,63 @@ or `max` with `OVER`) has `window_origin.function` `sum`, `count`, `avg`,
 argument cast of `sum`, the `float8` one of `avg`), `window_result_cast_open`
 and `window_result_cast_close` (the `int8` result cast of `sum`) and
 `window_row_count` (the `*` of `count()`, written `COUNT(*)`). MySQL accepts `count`, `min` and
-`max` on their supported inputs. In a MySQL window with an order key and a
-`ROWS` frame, the
-`syntax` roles `window_argument_coalesce_open` (`COALESCE(`) and
-`window_argument_coalesce_close` (`)`) enclose the argument of `min` and `max`,
-which has no `argument_cast` ([why](../language.md#windows)). For signed integer inputs, `avg` casts
+`max` on their supported inputs. The `min` or `max` of a MySQL window with an order
+key has [one of several forms](../language.md#mysql-min-and-max-of-a-window). In the
+form with a COALESCE of the argument, which has no `argument_cast`, the `syntax` roles
+`window_argument_coalesce_open` (`COALESCE(`) and `window_argument_coalesce_close` (`)`)
+enclose it. The other forms can read the argument more than once and can have
+several calls, each with its own `window_open` (also `FIRST_VALUE(` or `LAST_VALUE(`)
+and OVER clause; the text between them has the `syntax` role `window_extreme_text`. A
+call over the whole partition has an OVER clause without an order, and the WINDOW
+clause leaves out an authored window that no call reads. Several calls of one window
+can stand in an inner SELECT, whose last columns are then the keys of the partitions and
+two calls for the place of a row. These have the roles `window_tie_item` (`, `), `window_tie_alias`
+(` AS `) and `window_tie_column`. The outer SELECT reads each value through
+a `FIRST_VALUE(` of its own, over a window that a second WINDOW clause defines. For signed integer inputs, `avg` casts
 the argument to DOUBLE. A `sum` window computes the exact frame sum in
 an inner SELECT. The outer SELECT checks both bounds before returning
 a signed result. Its guard uses `frame_guard_open`, `frame_guard_high`,
 `frame_guard_low` and `frame_guard_close` on that window. MySQL writes a
 `GROUPS` frame without an offset as `RANGE`, so its `window_frame_unit` token
 is `RANGE BETWEEN `.
+
+A `Timestamp` or `Instant` result column that reads a source column gives the storage of the
+target's values, with `fractional_seconds` 6: `pg_timestamp`, `pg_timestamptz` or
+`my_datetime`. Around a read of a MySQL `TIMESTAMP` column, and of a `DATETIME` of fewer
+decimal places, stand the `syntax` roles `timestamp_open` (`CAST(`) and `timestamp_close`
+(` AS DATETIME(6))`), but where the SQL reads [the column as it
+is](../project-package.md#mysql-times-of-fewer-places), so that an index serves it: in the tests
+of that table, and, for such a `DATETIME`, as a key of an ORDER BY or a GROUP BY, as the argument of
+a `count_distinct`, or of a `min` or a `max`, whose result they then stand around, and where a relation
+hands the column on to the next. A DISTINCT of the last SELECT can have them in a SELECT around it,
+which reads `__pietto_order`. A test that MySQL
+could answer by a rounded time has more `syntax` roles, whose subject is that of the test: an
+equality of two columns of different places stands twice, with `timestamp_comparison_again`
+(` AND `) between, one with a constant or a parameter ends in `float_comparison_null`
+(`, NULL)`), and `float_comparison_bound` (` AND `) stands between the two comparisons of a
+range. A `min` or `max` of the column under such a test has `aggregate_argument_coalesce_open`
+and `aggregate_argument_coalesce_close`, as over a `char(n)` column.
+
+For a MySQL inclusive range with a potentially failing bound and a
+repeatable middle, the two comparisons can appear in source order as
+`((low <= x) AND (x <= high))`. The `syntax` roles are `between_open`
+(`((`), `between_operator` (` <= ` at each comparison), `between_separator`
+(`) AND (`) and `between_close` (`))`). Both occurrences of the middle
+refer to the same expression. Neither contains a parameter marker or a
+relation read.
+
+A `Decimal` result column that reads a PostgreSQL
+[`numeric` without digits](../project-package.md#numeric-without-digits) has the digits of its
+field. The `syntax` role `open_decimal_text` marks the parts of the check around a value or
+a total. Each repeated read keeps the roles and subjects of the original tokens. The error
+marker in the SQL identifies the source and field by their positions in the contract.
+Where a filter wraps the checked value in a set operand, the existing `set_type_open` and
+`set_type_close` casts preserve the digits of the set column.
+
+An `Int` result column that reads a MySQL `TINYINT`, `MEDIUMINT`, `YEAR` or unsigned column has the storage
+`my_bigint`, that of its values, though the last SELECT hands on the column itself. Where the SQL
+[computes with such a column](../project-package.md#mysql-integers), the `syntax` roles `signed_open` (`CAST(`) and
+`signed_close` (` AS SIGNED)`) stand around the read, around a `BIGINT UNSIGNED` with the texts `-(-` and `)`.
 
 A `Text` result column that reads a source column gives the storage of the
 target's text values, whatever [the column's own](../project-package.md#text-storages)
@@ -1029,12 +1194,17 @@ around each `Text` column in a `<`, `<=`, `>`, `>=` or BETWEEN whose other side 
 not a literal whose characters all sort after the space (U+0020), and
 `aggregate_argument_coalesce_open` (`COALESCE(`) and
 `aggregate_argument_coalesce_close` (`)`) around the argument of a filtered
-`min` or `max` without GROUP BY.
+`min` or `max` without GROUP BY. For a `count_distinct` over a value that MySQL
+[computes once](../language.md#aggregates-and-grouping), it writes
+`aggregate_least_open` (`LEAST(`), for each such argument `aggregate_open`
+(`COUNT(`), the argument and `aggregate_least_separator` (`), `), then the
+COUNT(DISTINCT ..) and `aggregate_least_close` (`)`).
 
 MySQL writes the same two roles, over any source, around the argument of a
-`min` or `max` with GROUP BY and around the first one of a `count_distinct`, where
-the conditions of the SELECT are such that
-[an index can answer it wrong](../language.md#mysqls-groups-over-an-index).
+`min` or `max` and around the first one of a `count_distinct`, where the conditions
+of the SELECT are such that an index can answer it wrong,
+[with GROUP BY](../language.md#mysqls-groups-over-an-index) or
+[without](../language.md#mysqls-min-and-max-without-group-by).
 
 The MySQL project [FULL JOIN](../language.md#mysql-project-full-join)
 has two arms with the same projections, input bindings and equalities.
@@ -1044,7 +1214,7 @@ WHERE test. The key uses `full_key_scope`, `full_key_qualifier`,
 range. The arms share the original logical inputs.
 
 On MySQL the CTE of an INTERSECT or EXCEPT copies the set from a derived
-table, as in ``p2 (c0) AS (SELECT u2.c0 AS c0 FROM ((...) EXCEPT DISTINCT
+table, as in ``p2 AS (SELECT u2.c0 AS c0 FROM ((...) EXCEPT DISTINCT
 (...)) AS u2 LIMIT 18446744073709551615)``. Its additive `ranges` roles are the
 `syntax` roles `set_derived_open` (` FROM (`), `set_derived_qualifier` (`.`),
 `set_derived_close` (`) AS `) and `set_derived_limit` (the LIMIT) with the
@@ -1064,21 +1234,22 @@ labels. An EXCEPT ALL of three or more operands numbers its other operands
 together, as ``(o0) EXCEPT DISTINCT (SELECT u2.c0 AS c0, ROW_NUMBER() OVER
 (PARTITION BY u2.c0) FROM ((o1) UNION ALL (o2)) AS u2)``, with the `syntax`
 roles `set_union_open` (`(`), `set_union_operator` (` UNION ALL `) and
-`set_union_close` (`)`). A MySQL UNION DISTINCT CTE with a column that some
-operand may give as NULL is ``SELECT DISTINCT u2.c0 AS c0 FROM ((o0) UNION ALL
+`set_union_close` (`)`). A MySQL UNION DISTINCT CTE without a `Float` column
+is ``SELECT DISTINCT u2.c0 AS c0 FROM ((o0) UNION ALL
 (o1)) AS u2``: the derived roles without `set_derived_limit`, and `distinct`
 (`DISTINCT `).
 
 A MySQL set other than UNION ALL with a `Float` column has none of these
 operators, copies and nullable reads: it is [groups](../language.md#mysql-float-sets)
 of a UNION ALL of its operands, a final one too, as in ``SELECT
-ANY_VALUE(u2.c0) AS x, u2.c1 AS k FROM ((SELECT o0.c0 AS c0, o0.c1 AS c1, 1 AS
-s FROM p0 AS o0) UNION ALL (SELECT o1.c0 AS c0, o1.c1 AS c1, 2 AS s FROM p1 AS
+ANY_VALUE(u2.c0) + 0e0 AS x, u2.c1 AS k FROM ((SELECT o0.c0 AS c0, o0.c1 AS c1,
+1 AS s FROM p0 AS o0) UNION ALL (SELECT o1.c0 AS c0, o1.c1 AS c1, 2 AS s FROM p1 AS
 o1)) AS u2 GROUP BY u2.c0 + 0e0, u2.c1 HAVING MIN(u2.s) = 1 AND MAX(u2.s) = 2``.
 It has the derived roles without `set_derived_limit`, and these additive ones.
 The `syntax` roles `set_member_open` (`ANY_VALUE(`) and `set_member_close`
-(`)`) stand around a Float column of the outer SELECT, and `set_zero`
-(` + 0e0`) after a Float column in the GROUP BY and in each PARTITION BY. Each
+(`)`) stand around a Float column of the outer SELECT, before its `one_zero`,
+and `set_zero` (` + 0e0`) after a Float column in the GROUP BY and in each
+PARTITION BY. Each
 operand of an INTERSECT and EXCEPT ends with the `syntax` role `set_tag_open`
 (`, 1 AS `) and the `identifier` role `set_tag_label` (`s`): the operands of an
 INTERSECT have the tags 1, 2, ..., and those of an EXCEPT 1 and then 2. In an
@@ -1111,8 +1282,18 @@ and a space), once per statement, with the subject and the origins of the
 `SELECT` token right before it. In a statement with an INTERSECT or EXCEPT the
 hint also turns `hash_set_operations` off, after those two. In one that MySQL may
 [plan again for each row](../language.md#mysql-index-intersections) it turns
-`index_merge_intersection` off, as the last switch. In one with a window that adds
-DOUBLE values it also sets `windowing_use_high_precision`.
+`index_merge_intersection` off, after these. In one that holds
+[a test whose rows MySQL may store and misread](../language.md#mysql-tests-stored-together)
+it turns `materialization` off, after these, and in one whose tests can
+[keep or lose rows](../language.md#mysql-duplicates-of-a-test) it turns `duplicateweedout` off, after these,
+and sets `optimizer_search_depth` to its default, or turns off `semijoin` in its
+place where MySQL is to join none of its tests. In one that may
+[look a None up in an index](../language.md#mysql-none-in-batches) it turns `batched_key_access` off, after
+these. In one with a window that adds DOUBLE
+values it also sets `windowing_use_high_precision`, and in one that
+[joins nine or more relations that MySQL stores and one more](../language.md#mysql-search-depth)
+`optimizer_search_depth` to a number from 4 to 7. That variable is the last. With a smaller
+depth the last two switches are `semijoin=off,block_nested_loop=off`, in that order.
 
 On MySQL a `?` in the body of a CTE that the statement reads more than once,
 also through a CTE that reads it, can follow extra spaces, as in
@@ -1140,7 +1321,8 @@ column and a value that has a check, one of which a LEFT or RIGHT JOIN reads no 
 never None where a [guard](../language.md#filtered-values) above asks for its filter, and one with
 [an outer JOIN or a `not any` filter beside another JOIN](../language.md#mysql-relations-with-an-outer-join-and-another-join)
 that MySQL would run once per row of its reader. A relation that MySQL must keep
-[apart from a LATERAL table](../language.md#mysql-joins-beside-a-lateral-table)
+[apart from a LATERAL table](../language.md#mysql-joins-beside-a-lateral-table), or
+[without a column that kept it stored](../language.md#columns-that-nothing-reads),
 ends in the additive `syntax` role `kept_apart` (` HAVING TRUE`), or in
 `every_row` where it has an `order by` or holds an outer JOIN whose columns a
 later condition reads.
@@ -1153,19 +1335,96 @@ temporary table writes each read as a SELECT of all rows of the relation's CTE
 would merge and that picks among tied rows then ends in `every_row`; a `limit` or a window
 whose order holds a whole `unique` key of its source has no ties. Where only
 `kept_apart`, or an `every_row` in its place, keeps MySQL from merging a relation, up
-to 61 reads of it are copies of the relation's SQL, unless that SQL holds a parameter, a
+to 61 reads of it are copies of the relation's SQL, unless it ends so without a column that
+kept it stored, or that SQL holds a parameter, a
 `limit` or a window that picks among tied rows: the additive `syntax` roles `copy_open` (`(`) and
 `copy_close` (`)`) around tokens that repeat those of the relation's CTE, each with
 its own range, and after the read's alias `copy_columns_open` (` (`), the CTE's
 `terminal_column` tokens and `copy_columns_close` (`)`). The CTE stays in the
 `WITH` list.
 
+The tests of a `where` that an asof JOIN of a PostgreSQL or MySQL statement has before it
+([Backward asof JOIN](../language.md#backward-asof-join)) stand in a CTE of their own,
+`"f0"`, `"f1"` and so on, just before that JOIN, which reads it in place of its left input. The
+`subject` of its `cte_name`, `cte_body_open` and `cte_body_close` is the first of these tests,
+an `expression`; its labels are the names of the columns that it copies, with the JOIN's ports as
+their subjects; and its `where` has the subject of the filter, whose own stage holds the other
+tests of that filter or none. An `or` over a JOIN on MySQL can have the
+[tests that its branches share](../language.md#an-or-over-a-join) beside it, under a
+`binary_open` whose subject is an `and` of a branch.
+
+A project's asof JOIN on PostgreSQL and MySQL finds its latest rows with a window
+whose rows hold the earlier relation, and JOINs the joined source to them. MySQL
+[keeps a latest-row test](../language.md#backward-asof-join) with the `join_*` roles
+alone where the keys have two types, or where the statement would nest or join more than
+MySQL takes.
+On PostgreSQL the JOIN to the joined source is a ` LEFT JOIN ` for either kind, and the
+`cte_body_open` of its CTE is ` AS MATERIALIZED (` where the statement has a JOIN or a
+subquery after it. The additive `ranges` roles of the window are, in the order of the SQL:
+
+- the `syntax` roles `asof_open` (`(`, after the `from` of the JOIN), `asof_select`,
+  `asof_window` (`, MAX(` to the end of the frame), `asof_rows`, `asof_null` (the NULL
+  time of the earlier rows and the NULL columns of the joined ones), `asof_side_value`,
+  `asof_from`, `asof_union` (` UNION ALL SELECT `, on PostgreSQL ` FULL JOIN (SELECT `),
+  `asof_bound_open`, `asof_bound` and `asof_group` (the latest earlier time of each key)
+  with `asof_bound_close`, which a window of MySQL can leave out, `asof_rows_close`,
+  `asof_close`, `asof_present` (` IS NOT NULL`) and `asof_where` (` WHERE `, after the
+  JOIN, and on PostgreSQL before `asof_group` where the bound has tests of its keys, with the
+  roles and the expressions that these have in the relation before), with `asof_qualifier`,
+  `asof_separator`, `asof_alias`, `asof_on`, `asof_operator` and `asof_and` between
+  their names;
+- on PostgreSQL the `syntax` roles `asof_either` (`COALESCE(`, `, ` and `)` around a value
+  that either side of the FULL JOIN has), in place of `asof_null`, and `asof_union_close`
+  (`) AS `, before the condition of the FULL JOIN, which no two rows pass);
+- on MySQL the `syntax` role `asof_wide` (`, CAST(NULL AS CHAR(100000)) AS ` and `, NULL`)
+  of a column with which MySQL sorts the rows of the window by their position, where they
+  can be larger than its sort buffer;
+- on PostgreSQL then the `syntax` roles `asof_match_open` (` AND CASE WHEN `) and
+  `asof_match_close` (` IS NULL THEN 0 ELSE 1 END <> 0`) around the time of the joined
+  source, for `asof inner join`, and `asof_fence` (` OFFSET 0`) where the CTE is not stored;
+- the `identifier` roles `asof_scope`, `asof_column` (a column of the earlier relation in
+  the window), `asof_key`, `asof_time` and `asof_side`, and for the second reads of the
+  inputs `asof_namespace` and `asof_relation` of a source and `asof_reference` of a CTE.
+
+The earlier relation has its `join_*` roles inside the window, and its items their
+`join_column*` roles. In the items of the JOIN itself, a column of the earlier relation is
+the `asof_column` of the window. The latest earlier times of a window of MySQL in a chain of
+asof JOINs come from the first earlier relation of the chain, with the subjects that its
+columns have in the first JOIN, or from the JOIN's own, whose CTE then ends in `every_row`
+unless MySQL stores it anyway. A name that Pietto makes for the window has the JOIN as
+its subject, and a column of an input has the subject that it has in the JOIN's
+condition. The joined source keeps its `join_*` roles up to its ` ON `; there each key and
+the time equal those of the window's row, and each ` = ` has its authored comparison as
+the subject. The checked SQL AST keeps the whole latest-row condition, so `requirements`
+lists what it did, the `any` included.
+
 A MySQL equality that would make MySQL lose the condition of an outer JOIN
-([why](../language.md#mysql-equalities-over-the-rows-of-an-outer-join)) writes
-one of its two columns as `COALESCE(...)`, with the additive `ranges` roles
+([over its rows](../language.md#mysql-equalities-over-the-rows-of-an-outer-join),
+[in a JOIN inside another](../language.md#mysql-outer-joins-inside-another-outer-join) or
+[beside another](../language.md#mysql-outer-joins-beside-another-outer-join)) writes
+one of its two columns as `COALESCE(...)`, and a `not in` that would do so writes its value
+so: `COALESCE(...) NOT IN (`. Both have the additive `ranges` roles
 `expression_range` role `equality_coalesce` and `syntax` roles
 `equality_coalesce_open` (`COALESCE(`) and `equality_coalesce_close` (`)`), all with
-the comparison or the `in` as subject.
+the comparison, the `in` or the `not in` as subject. In the [relation of an `in` or a
+`not in`](../language.md#mysql-relations-of-an-in-or-a-not-in) an equality can have its two
+operands in the other order, and one that stands twice has each token of its operands and its
+operator twice, with a COALESCE of these roles around another column each time and the `syntax`
+role `float_comparison_bound` (` AND `, or ` OR ` for a `<>`) between them. A `same_value` that is
+written as an equality keeps its roles, with ` = ` as its `scalar_call_separator`. A column that has one value in all rows,
+beside a `Decimal` that is no literal, is wrapped the same way under the
+`expression_range` role `constant_coalesce` and the `syntax` roles
+`constant_coalesce_open` and `constant_coalesce_close`: MySQL reads it as the
+[number itself](../language.md#mysql-comparisons-of-two-types).
+
+Where a MySQL statement [reads a whole table](../language.md#mysql-reads-of-a-whole-table),
+a column hidden from an index stands in the additive `syntax` roles
+`lookup_key_open` (`COALESCE(`) and `lookup_key_close` (`)`), with the subject
+of the comparison. An equality hides both columns together. An order comparison
+between two dimensions of a star can hide just the left column. One key of a
+`GROUP BY` can have these roles with the subject of that key. The
+SELECT then shows the key between the `syntax` roles `hidden_key_open` (`ANY_VALUE(`)
+and `hidden_key_close` (`)`).
 
 On MySQL a `row_number`, `rank`, `dense_rank` or `ntile` window is written
 `CAST(ROW_NUMBER() OVER (...) AS SIGNED)` (`RANK`, `DENSE_RANK`,
@@ -1275,21 +1534,26 @@ v1 reader rejects v2 by its tag. v2 is v1 with these differences:
 - A generated requirement of kind `query_parameter` (rule R04, evidence
   `[{"parameter": j}]`) describes each rendered read, once on PostgreSQL and
   MySQL however often the SQL writes it.
-- A read inside an ORDER BY key, including a constant leaf under `select
-  distinct`, only matches the key to the selected expression it restates. It
+- A read inside an ORDER BY key that repeats a SELECT item, including a
+  constant leaf under `select distinct`, only matches the key to that item. It
   is not rendered, so it has no `reads` entry, R04 requirement or
-  `parameter_uses` entry.
+  `parameter_uses` entry. A read in any other key is rendered in the key's own
+  column and has all three.
 - A value whose range or width cannot be proven without a binding keeps its
   declared carrier: an Int domain spans the full signed 64-bit range and a
   Text domain has `"max_characters": null`; on MySQL a bare Text read keeps
   storage `my_utf8mb4_text` and a Text operation result is `my_varchar` with
-  `"length": null`. A range or width that does not depend on a binding is
+  `"length": null`, or `my_utf8mb4_text` where its other operands alone pass
+  16,383 characters. A range or width that does not depend on a binding is
   still proven statically: `cutoff * 0` has domain `[0, 0]`, and a conditional
   takes its range or width from its branches. A MySQL Text operation proven
   wider than 16,383 characters has storage `my_utf8mb4_text` and that width.
   A binding fixes the exact domain without changing the SQL.
 
-`fixed_values` still lists bind-safe literal slots only. In `--format text` a
+`fixed_values` still lists bind-safe literal slots only. A slot of the tag
+`Decimal` has one more key, `parameters` with its `precision` and `scale`: the
+digits of a number that is part of a value, and 65 and 30 for one that a
+comparison, a `between` or an `in` list reads. In `--format text` a
 v2 document prints its tag in the banner and adds a `parameters (N):` block
 before `parameter_uses (N):` and a `binding_obligations (N):` block after it,
 one canonical JSON line per record.
@@ -1314,7 +1578,13 @@ the nested field, so a document without one is byte for byte unchanged:
   child's label. The count is 0 for no rows, and then every array is SQL NULL;
   otherwise each array has `count` elements in `r`'s ORDER BY order, with no
   order promised inside a tie.
-- Every `correspondence.sql_symbol` of such a document, a flat column's
+- A DuckDB document has the same `logical_type`, and one statement column for the
+  field: `representation` is `{"carrier": "arrow_list_of_structs_v1", "fields":
+  [...]}`, whose entries are the `storage`, `domain` and `nullable` of each child in
+  order, and
+  `correspondence` has the keys of a flat DuckDB column and `collect`. No rule
+  below applies to it.
+- Every `correspondence.sql_symbol` of a PostgreSQL document with a nested field, a flat column's
   included, is that column's 1-based logical position. A nested field with F
   `element` entries spans 1 + F statement columns, so a flat column's
   statement column is its `correspondence.sql_symbol` plus the F of each
@@ -1398,6 +1668,96 @@ gives every parameter one value, derives the query again and keeps the SQL
 text byte for byte. It checks each `binding_obligations` entry by its `kind`;
 a consumer refuses a `kind` it does not know instead of skipping it.
 
+### CTE columns
+
+Every column of a CTE has its name once, as the label in the CTE's SELECT: a set
+operation takes the labels of its first SELECT. Only the CTE of rows of `values` and
+that of a table function, whose columns have no label, have a column list after the
+name: the `syntax` role `cte_columns_open` (` (`) and the `terminal_column` identifiers.
+The body opens with `cte_body_open`: ` AS (`, or on PostgreSQL, for a relation that it
+[keeps apart or stores](../language.md#relations-that-pietto-has-the-server-store),
+` AS (WITH "__pietto_apart" AS (SELECT 1) ` or ` AS MATERIALIZED (`. After a list it has
+the `)` of that list in front.
+
+A SELECT reads its relation under the alias `s<n>`, `t<n>` or, in a `let` with a `capture`,
+`b<n>`. On MySQL it is `__pietto_input<n>_<digest>` instead, with `<n>` counted from 1 in the
+statement and eight hex digits of a SHA-256 of the tables below, where MySQL could take a
+key of that SELECT for one of its outputs
+([the rule](../language.md#names-that-a-mysql-project-keeps-apart)). The roles of the
+tokens (`stage_scope`, `join_scope`, `relation_scope`, `result_scope` and those of the reads)
+are the same.
+
+### Columns that nothing reads
+
+The PostgreSQL and MySQL SQL leaves out each column of a CTE that nothing reads, and each
+CTE that only such columns read ([the rule](../language.md#columns-that-nothing-reads)).
+The others keep their labels, so those of a CTE can have gaps: `"c0"`, `"c5"`. `columns`,
+`binding_obligations` and the plan's facts do not change. `ranges`, and the entries of
+`requirements` whose `denominator` is `generated`, tell only of what the SQL holds.
+
+### Measures
+
+On every target, a VERIFIED table or query has `measures` when it reads
+a [model measure](../language.md#models-paths-and-measures) itself. A read
+inside another table, query or relation `let` contributes no plan to its
+reader. A `total` of a plain aggregate alone also gives no such member. The text output gives it as one line of canonical JSON
+after the `ranges`. [`explain --lineage`](lineage-v1.md#measures) shows the same member for every table
+and query, without a target.
+
+| Member | Meaning |
+| --- | --- |
+| `plan` | `"direct"`: every measure is computed in the one SELECT of the query; `"merged"`: in [several](../language.md#measures-of-several-relations-in-one-query), which a SELECT over them joins on the GROUP BY keys and, for [subtotals](#grouping-sets), the grouping set, and always where the query has a [total](../language.md#totals-and-shares) |
+| `group_keys` | the GROUP BY keys, each once, by the names that the query gives them. If two different keys end in the same field name, their written paths distinguish them here, in `total_by` and in `totals[].by` |
+| `branches` | the SELECTs that compute measures, in the order in which they are joined; the first has a row for each group. `branch` is the number of each |
+| `branches[].strategy` | whose rows its aggregates read: `"direct"`, those of the query; `"grain"`, those of the query that reach the measure's relation; `"distinct_keys"`, those of the measure's relation, once for each group and key; `"spine"`, none: it holds the groups alone, where no other branch has them all |
+| `branches[].anchor` | the relation of these rows: `binding` the input of the query and `path` the names from there, and `relation` with `module`, `kind` and `name` |
+| `branches[].grain_key` | the key by which `"distinct_keys"` names each row once: `fields`, and `name`, null for a key that no `unique(...)` declares, as the GROUP BY keys of a table; null for every other strategy |
+| `branches[].reverse` | for `"grain"`, each path to many rows on the way to the relation: `from`, `path`, and `key`, the declared key by which a row there reaches one row back; else an empty array |
+| `branches[].covers_groups` | whether it has a row for each group |
+| `branches[].total_by` | only on the branches of a total, after those of the groups: the GROUP BY keys after its `by`, present in every set, in the order of `group_keys`; an empty array for `total(m)`. The strategy, the paths and the keys are those of `m` in a query with these keys |
+| `branches[].joins` | each path that the branch reads: `from` the input and `path` the names from there, `cardinality` `"one"` or `"many"`, and `key` the declared key that says one, with `name` and `fields`; null where no declared key is needed or none says it |
+| `outputs` | each read of a measure, in the order of the query: `output` the output that it is part of, null in `having`; `member` with `module`, `model` and `name`; `read` as the query writes it, the measure in `total(m)` and the share for the measures that it reads; `branch` the one that computes it, null where it takes values of several; `aggregate`, null for a measure that is not written as one aggregate, such as a sum of two or the name of another measure; `empty` the value of that aggregate over no rows, null for None and where `aggregate` is null; `additive`, and `overlap_keys`, the keys by which one row of a relation whose rows the measure adds up can be in several groups, so that the groups do not add up to the whole: among them each key that a grouping set of `rollup`, `cube` or `grouping sets` leaves out |
+| `totals` | one entry for each set of keys that a total has, in the order in which the query first reads one: `by` the keys, `join` `"cross"` where there are none, else `"keys"`, and `branches` the numbers of the branches that compute it; an empty array without a total |
+
+If a measure defines `population = total(count())`, its `member.name` is
+`population`. When an expression uses the same inline aggregate in a group
+and in a total, both reads name that member and retain their own branch
+numbers. A reference to a separately declared measure keeps that measure's name.
+
+### Grouping sets
+
+A VERIFIED document of a query whose own GROUP BY has several
+[grouping sets](../language.md#subtotals-and-totals) has the member `grouping_sets`, on each
+target; every other document has none, that of a query over such a query included. The text
+output gives it as one line of canonical JSON after the `ranges` and `measures`.
+
+| Member | Meaning |
+| --- | --- |
+| `keys` | the distinct GROUP BY keys, as the clause writes them first |
+| `sets` | the sets that `rollup`, `cube` and `grouping sets` give together, each as the list of its keys; `[]` is the total of all rows |
+| `outputs` | each output that is a key or a flag alone, in the order of the query: `output` its name, `function` null for a key, `"grouping"` or `"grouping_id"` for a flag, and `keys` the key, or the keys that the flag names |
+
+An output that computes something of a key or a flag, such as a label, is not in `outputs`, and
+neither is a flag that is the same in every row, as that of a key which every set has.
+
+### Text literals
+
+In PostgreSQL and MySQL project SQL a Text literal whose characters are all ASCII
+letters, digits, spaces or one of `_-.,/+()&#=` stands between quotes as it is, a
+date beside a `Date` too: `CAST('MAIL' AS pg_catalog.text) COLLATE "C"`, and in a comparison
+that takes the [collation of a column](../language.md#text-collation)
+`CAST('MAIL' AS pg_catalog.text)`. Every other
+text is escaped as a whole, so that a quote, a backslash, a brace, a percent sign, a
+colon, a question mark, a dollar sign, a semicolon, a backtick or a control character
+of it reaches no driver, shell or template: the octal escapes of its UTF-8 bytes on
+PostgreSQL (`E'\173\173'`) and their hexadecimal digits on MySQL (`X'7b7b'`).
+
+On MySQL a text between quotes that holds a letter or ends in a space has the introducer
+`_binary`: `CAST(_binary'MAIL' AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_0900_bin`.
+Without it MySQL, where it asks whether two expressions of the statement are one, would
+compare `'MAIL'` with `'mail'` under the collation of the client's connection
+([why](../language.md#mysql-texts-without-a-column)).
+
 ## Input File Object
 
 Every selected project source has:
@@ -1480,7 +1840,9 @@ object has:
 An explicit-module (schema 2) check fills it for the module graph, import
 binding and module resolution diagnostics that have another side, such as the
 declarations an import binding collides with or the target of a re-export, in
-their computed order and with a `null` message. Other diagnostics, including
+their computed order and with a `null` message. A PIE-S2333 of an aggregate or a window that
+reads a stored row more than once has each JOIN that repeats the rows, or the output of the
+window whose value several rows show, also in another module. Other diagnostics, including
 every legacy-flat (schema 1) diagnostic such as a cross-file PIE-S2001
 duplicate, keep an empty array.
 
@@ -1530,14 +1892,16 @@ no contract, selector, dialect or output path.
 | `output_path` | Project output path fails safety validation |
 | `output_write` | Atomic project output write or replacement fails, or the output file is read-only or belongs to another user |
 | `emission_contract_read` | Project `emit-sql` only: the `--emission-contract` file cannot be read safely, because its path is not a normalized project-relative path, or it escapes the root, is a symbolic link, is not a regular file, is absent, exceeds 1 MiB, or changes while it is read; `path` is null for a path that is not valid UTF-8 |
-| `emission_contract_schema` | Project `emit-sql` only: the contract is not valid UTF-8 JSON of the contract schema, or its target family differs from `--dialect` |
-| `snapshot_format_mismatch` | `pietto contract draft` and `check` only: a `--from` file that holds JSON, or an `--against` file, is not a [`pietto.catalog-snapshot.v1`](contract-snapshot-v1.md#the-snapshot) document, or a file cannot be opened or read |
-| `snapshot_dialect_mismatch` | `pietto contract draft` and `check` only: a snapshot of another target than `--dialect` (draft) or than the contract's `target` (check) |
-| `snapshot_limit_exceeded` | `pietto contract draft` and `check` only: a snapshot, or another file that `draft` reads as text, over 16 MiB |
-| `draft_input_not_admitted` | `pietto contract draft` only: a `--from` file is none of the [other inputs](contract-snapshot-v1.md#other-inputs) of `--dialect` or is over their limits, or a `--queries` file holds a statement that is not read, or the relations of the inputs do not fit in one new module |
-| `draft_input_mismatch` | `pietto contract draft` only: two inputs describe one relation, or the server, differently |
-| `draft_relation_conflict` | `pietto contract draft` only: a connector's name matches two relations, or a generated name is no Pietto name, names a built-in type or would be declared twice |
-| `emission_selector` | Project `emit-sql` only: no declaration or more than one matches `--module`, `--kind` and `--name`, or, on a `schema_version = 4` package root, `--module` names a module of a dependency package; a selector inside the contract has an empty `module` or `name` or a `kind` other than `source` (the path names that key), matches no source or several, or repeats another source description's; a source's field has an ordinal that is not a unique integer from 0 to its last field, or a name other than its shape field's at that ordinal; or a premise's `scope` names no expression site of its source |
+| `emission_contract_schema` | Project `emit-sql` only: the contract is not valid UTF-8 JSON of the contract schema, or its target family differs from `--dialect`, which is looked at first: the message then names both targets and the commands that draft a contract for `--dialect` |
+| `snapshot_format_mismatch` | `pietto contract draft` and `check`, and `pietto import convert`, only: a `--from` file that holds JSON, or an `--against` file, is not a [`pietto.catalog-snapshot.v1`](contract-snapshot-v1.md#the-snapshot) document, or a file cannot be opened or read |
+| `snapshot_dialect_mismatch` | `pietto contract draft` and `check`, and `pietto import convert`, only: a snapshot of another target than `--dialect` (draft) or than the contract's `target` (check) |
+| `snapshot_limit_exceeded` | `pietto contract draft` and `check`, and `pietto import convert`, only: a snapshot, or another file that `draft` reads as text, over 16 MiB |
+| `draft_input_not_admitted` | `pietto contract draft` and `pietto import convert` only: a `--from` file is none of the [other inputs](contract-snapshot-v1.md#other-inputs) of `--dialect` or is over their limits, or a `--queries` file holds a statement that is not read, or the relations of the inputs do not fit in one new module |
+| `draft_input_mismatch` | `pietto contract draft` and `pietto import` only: two inputs describe one relation, or the server, differently, or a dbt catalog lists a relation under another name than the manifest |
+| `draft_relation_conflict` | When `pietto contract draft` or `pietto import convert` drafts sources, a connector still matches several relations after consulting its old entries, those entries identify conflicting tables for that connector, only namesakes of the table identified by a matching entry remain, or a new DuckDB module would give two tables the same Arrow key |
+| `emission_selector` | Project `emit-sql` only: no declaration or more than one matches `--module`, `--kind` and `--name`, or, on a `schema_version = 4` package root, `--module` names a module of a dependency package without `--kind check`; a selector inside the contract has an empty `module` or `name` or a `kind` other than `source` (the path names that key), matches no source or several, or repeats another source description's; a source's field has an ordinal that is not a unique integer from 0 to its last field, or a name other than its shape field's at that ordinal; or a premise's `scope` names no expression site of its source |
+| `catalog_selector` | [`describe`](semantic-catalog-v1.md#scope-and-exit-codes) found no model matching the selectors |
+| `request_input` | Project `emit-sql --request` could not read the request or rejected the document. [Request errors](request-v1.md#the-result) have a line and column for a malformed item, but none for a missing member or unreadable file. |
 
 The design retains `output_path` and `output_write` rather than introducing a
 less precise `project_output` umbrella kind.
@@ -1775,37 +2139,67 @@ A finite Float compares, groups, deduplicates, orders and joins by Float
 equality (`-0.0 == 0.0`) on PostgreSQL, in every set form included; after
 `0.1.10` it is also a window partition and order key, a `string_agg` order
 key and a FULL JOIN equality there. On MySQL, comparisons, `in` and `not in`,
-`nullif`, FULL JOIN equalities, relation ORDER BY, GROUP BY, DISTINCT, window
-partition and order keys and every set form emit; a key or a UNION DISTINCT,
-INTERSECT or EXCEPT column that
-[comes from a deviation](../language.md#float-values) is BLOCKED with `PIE-B1003`. A window
-`percent_rank`/`cume_dist` result compares on both targets and is a DISTINCT,
-GROUP BY and window key and a column of every set form on both; after `0.1.10`
-PostgreSQL also takes it as an ORDER key, which MySQL keeps BLOCKED. A merged row shows
-the value of some member of its class.
+`nullif`, FULL JOIN equalities, relation
+ORDER BY, every set form, GROUP BY, DISTINCT and window partition and order keys
+emit ([Float values](../language.md#float-values)). A window
+`percent_rank`/`cume_dist` result compares on both targets, is a DISTINCT,
+GROUP BY and window key on both and stands in every set form; after `0.1.10`
+PostgreSQL also takes it as an ORDER key, which MySQL keeps BLOCKED. A key,
+or a UNION DISTINCT, INTERSECT or EXCEPT column, that
+[comes from a deviation](../language.md#float-values) is BLOCKED on MySQL with
+`PIE-B1003`. A zero that
+stands for a class of equal rows is always `0.0`
+([one zero](../language.md#one-zero)): on PostgreSQL and MySQL the additive
+`syntax` role `one_zero` (` + 0e0`) ends a Float group key, a column of a DISTINCT,
+a `min` or `max` of a group or a window inside its `aggregate` or `window` range,
+and on PostgreSQL a column of each operand of a set other than UNION ALL and an
+ORDER BY key of a DISTINCT. Its subject is that of the token before it. SQLite
+SQL has the same bytes under `syntax` and `guard`, as DuckDB's.
 
-Where MySQL may look one side of a Float `==`, `!=`, `same_value`, `in` or
-`not in`, or a value of a range, up in a temporary table, each operand
-is written `x + 0e0`
-([where](../language.md#mysql-float-equality)). The additive `ranges` role is
-the `syntax` role `float_comparison_zero` (` + 0e0`), whose subject is that of
-the comparison; it stands after each operand, a constant and the bounds of a
-range among them, and, in a relation read `x in r`, after `x` and after the
-column of `r`.
+Where the SQL names the binary collation of a `Text`
+([when it does](../project-package.md#text-collation)), ` COLLATE "C"` or
+` COLLATE utf8mb4_0900_bin` after the value is one additive `ranges` entry of the
+`syntax` role `collate_binary`, whose subject is that of the value. A MySQL
+statement that shows such a GROUP BY or DISTINCT key writes
+`ANY_VALUE(x) COLLATE utf8mb4_0900_bin`, with the `syntax`
+roles `text_key_open` (`ANY_VALUE(`) and `text_key_close` (`)`) before `collate_binary`.
 
 A MySQL [Float key](../language.md#mysql-float-keys) is written `x + 0e0` in
-GROUP BY and PARTITION BY, and `ANY_VALUE(x)` where its statement shows it. The
-additive `ranges` roles are the `syntax` roles `float_key_zero` (` + 0e0`),
-`float_key_open` (`ANY_VALUE(`) and `float_key_close` (`)`), whose subject is
-that of the column between or before them. A MySQL DISTINCT with a Float has no
-`DISTINCT` token: after its FROM stand the `syntax` role `distinct_group_by`
-(` GROUP BY `, with the subject that the `DISTINCT` token has) and one column
-for each output, with the `syntax` roles `distinct_separator` (`, `) and
-`distinct_qualifier` (`.`) and the `identifier` roles `distinct_scope` and
-`distinct_column`. A MySQL DISTINCT that
+GROUP BY and PARTITION BY, and `ANY_VALUE(x) + 0e0` where its statement shows it, the sum in the role `one_zero`; an ORDER BY key is
+`ANY_VALUE(x)`. The additive `ranges` roles are the `syntax` roles
+`float_key_zero` (` + 0e0`), `float_key_open` (`ANY_VALUE(`) and
+`float_key_close` (`)`), whose subject is that of the column between or before
+them. A MySQL DISTINCT with a Float has no `DISTINCT` token: after its FROM
+stand the `syntax` role `distinct_group_by` (` GROUP BY `, with the subject that
+the `DISTINCT` token has) and one column for each output, with the `syntax`
+roles `distinct_separator` (`, `) and `distinct_qualifier` (`.`) and the
+`identifier` roles `distinct_scope` and `distinct_column`.
+A MySQL DISTINCT that
 [an index can answer wrong](../language.md#mysqls-groups-over-an-index) has the same
 roles, and after them the `syntax` role `distinct_having`
 (` HAVING COUNT(*) > 0`, with the same subject).
+The last SELECT of a MySQL statement that is a DISTINCT with an `order by`
+[sorts its rows after it has them](../language.md#the-order-of-distinct-rows-on-mysql).
+Without a `limit`, one whose outputs hold a key of its one source has the roles from
+`distinct_group_by` on. Any other DISTINCT stands in a derived table: the statement's columns
+are the `identifier` roles `sorted_scope` and `sorted_column` around the `syntax` role
+`sorted_qualifier` (`.`), then `alias` and `label`; ` FROM (` is the `syntax` role
+`sorted_open`; each column of the DISTINCT has its name in the `identifier` role `sorted_name`
+in place of `label`; and after its last token, that of its `order by` or its `limit_value`, stand
+the `syntax` role `sorted_close` (`) AS `), the `identifier` role `sorted_table` and the tokens
+of the `order by` once more, whose keys have the `sorted_*` roles and whose items have an
+`order_item` range of their own.
+In a MySQL project, a plain DISTINCT whose only extra column is `row` uses the same
+derived table. The outer SELECT adds `1` in the `kept_row` role before `sorted_open`.
+Any ORDER BY and LIMIT stay inside the derived table.
+
+Where MySQL may look one side of a Float `==`, `!=`, `same_value`, `in` or
+`not in`, or a value of a range, up in a temporary table, each operand is written
+`x + 0e0` ([where](../language.md#mysql-float-equality)). The additive `ranges`
+role is the `syntax` role `float_comparison_zero` (` + 0e0`), whose subject is
+that of the comparison; it stands after each operand, a constant and the bounds
+of a range among them, and, in a relation read `x in r`, after `x` and after the
+column of `r`.
 
 Elsewhere, where a MySQL statement holds an ORDER BY, a `MIN` or a `MAX`, a test
 that a Float equals a value which can be zero

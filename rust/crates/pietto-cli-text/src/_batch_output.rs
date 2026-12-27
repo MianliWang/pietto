@@ -20,8 +20,9 @@ use std::path::{Component, Path, PathBuf};
 use pietto_argparse::Version;
 
 /// What [`publish`] writes in its new directory, in this order: each of `directories`, then each
-/// of `files` at its relative path `<directory>/<name>` in one of them, and last `completion`
-/// at the top, the completion point. Each directory and name is one plain path component.
+/// of `files` at its relative path `<directory>/<name>` in one of them or `<name>` at the top,
+/// and last `completion` at the top, the completion point. A directory is one plain component, or one
+/// more below a directory that stands before it. Each name is one plain component.
 #[derive(Debug)]
 pub struct Tree<'a> {
     pub directories: &'a [&'a str],
@@ -36,30 +37,43 @@ fn plain_name(name: &str) -> bool {
         && components.next().is_none()
 }
 
-/// Each file's directory (its index in `tree.directories`) and name. The paths are the
-/// caller's own, so any other path is an internal fault, refused before anything is made.
-fn placed<'a>(tree: &Tree<'a>) -> io::Result<Vec<(usize, &'a str)>> {
+/// A path's directory (its index in the tree's `directories`, None for the top) and its name.
+type Placed<'a> = (Option<usize>, &'a str);
+
+fn split<'a>(directories: &[&str], path: &'a str) -> Option<Placed<'a>> {
+    let (index, name) = match path.rsplit_once('/') {
+        Some((directory, name)) => (
+            Some(directories.iter().position(|&d| d == directory)?),
+            name,
+        ),
+        None => (None, path),
+    };
+    plain_name(name).then_some((index, name))
+}
+
+/// Where the tree's directories and files stand. The paths are the caller's own, so any other path
+/// is an internal fault, refused before anything is made.
+fn placed<'a>(tree: &Tree<'a>) -> io::Result<(Vec<Placed<'a>>, Vec<Placed<'a>>)> {
     let refused = |path: &str| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("batch path refused: {path:?}"),
         )
     };
-    let mut names = tree.directories.iter().chain([&tree.completion.0]);
-    if let Some(name) = names.find(|name| !plain_name(name)) {
-        return Err(refused(name));
+    if !plain_name(tree.completion.0) {
+        return Err(refused(tree.completion.0));
     }
-    (tree.files.iter())
+    let directories = (tree.directories.iter().enumerate())
+        .map(|(i, path)| split(&tree.directories[..i], path).ok_or_else(|| refused(path)))
+        .collect::<io::Result<_>>()?;
+    let files = (tree.files.iter())
         .map(|(path, _)| {
-            path.split_once('/')
-                .filter(|&(_, name)| plain_name(name))
-                .and_then(|(directory, name)| {
-                    let index = tree.directories.iter().position(|&d| d == directory)?;
-                    Some((index, name))
-                })
+            split(tree.directories, path)
+                .filter(|place| *place != (None, tree.completion.0))
                 .ok_or_else(|| refused(path))
         })
-        .collect()
+        .collect::<io::Result<_>>()?;
+    Ok((directories, files))
 }
 
 /// py: `_batch_output.py:24` — an `OSError` subclass: safe batch output is unavailable here.
@@ -454,7 +468,7 @@ pub fn _publish_by_path(
     use std::cell::RefCell;
     use std::io::Write;
 
-    let placed = placed(tree)?;
+    let (directories, files) = placed(tree)?;
     let output_parent = path_parent(output);
     let parent = os_stat::stat(output_parent)?.identity();
     let held: RefCell<Vec<Held>> = RefCell::new(Vec::new());
@@ -527,12 +541,18 @@ pub fn _publish_by_path(
 
     let result = (|| -> io::Result<()> {
         new_directory(output)?;
-        for directory in tree.directories {
-            new_directory(&output.join(directory))?;
+        let mut paths: Vec<PathBuf> = Vec::new();
+        let within = |paths: &[PathBuf], (index, name): Placed<'_>| {
+            index.map_or(output, |i| &paths[i]).join(name)
+        };
+        for &place in &directories {
+            let path = within(&paths, place);
+            new_directory(&path)?;
+            paths.push(path);
         }
-        for (&(index, name), &(_, data)) in placed.iter().zip(tree.files) {
+        for (&place, &(_, data)) in files.iter().zip(tree.files) {
             namespace_current()?;
-            let path = output.join(tree.directories[index]).join(name);
+            let path = within(&paths, place);
             let identity = write_new(&mut temporary, &path, data, &namespace_current)?;
             created.push((path, identity, data));
         }
@@ -588,8 +608,8 @@ pub fn _publish_by_path(
 
 #[cfg(target_os = "linux")]
 pub use linux::{
-    _anonymous, _close, _creation_watch, _file_identity, _identity, _matches_file, _named_identity,
-    _new_directory, _verify_creation, _write_new,
+    _anonymous, _close, _creation_watch, _creation_watches, _file_identity, _identity,
+    _matches_file, _named_identity, _new_directory, _verify_creation, _write_new,
 };
 
 #[cfg(target_os = "linux")]
@@ -669,14 +689,22 @@ mod linux {
     const IN_IGNORED: u32 = 0x8000;
     const IN_ISDIR: u32 = 0x4000_0000;
 
+    /// What holds the watches of one run: the kernel takes some ten milliseconds to close one.
+    ///
+    /// # Errors
+    /// `OSError` when it cannot be made.
+    pub fn _creation_watches() -> io::Result<OwnedFd> {
+        use rustix::fs::inotify::{CreateFlags, init};
+        Ok(init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC)?)
+    }
+
     /// py: `_batch_output.py:81` — mkdir has no atomic create-and-open form; queued namespace
     /// events close the interval before we can pin its resulting directory descriptor.
     ///
     /// # Errors
     /// `OSError` when the watch cannot be made.
-    pub fn _creation_watch(parent: BorrowedFd<'_>) -> io::Result<OwnedFd> {
+    pub fn _creation_watch(watches: BorrowedFd<'_>, parent: BorrowedFd<'_>) -> io::Result<i32> {
         use rustix::fs::inotify;
-        let fd = inotify::init(inotify::CreateFlags::NONBLOCK | inotify::CreateFlags::CLOEXEC)?;
         let mask = IN_ATTRIB
             | IN_MOVED_FROM
             | IN_MOVED_TO
@@ -684,26 +712,32 @@ mod linux {
             | IN_DELETE
             | IN_DELETE_SELF
             | IN_MOVE_SELF;
-        inotify::add_watch(
-            &fd,
+        Ok(inotify::add_watch(
+            watches,
             format!("/proc/self/fd/{}", parent.as_raw_fd()),
             inotify::WatchFlags::from_bits_retain(mask),
-        )?;
-        Ok(fd)
+        )?)
     }
 
     /// py: `_batch_output.py:107` — the watch saw exactly one creation of `name`, as a
-    /// directory, and nothing that moved or removed the watched directory.
+    /// directory, and nothing that moved or removed the watched directory. It ends here.
     ///
     /// # Errors
     /// `OSError` otherwise.
-    pub fn _verify_creation(watch: BorrowedFd<'_>, name: &Path) -> io::Result<()> {
+    pub fn _verify_creation(watches: BorrowedFd<'_>, watch: i32, name: &Path) -> io::Result<()> {
+        let created = created_once(watches, watch, name);
+        // Its last event stays in the queue, for the next one to pass over.
+        let _ = rustix::fs::inotify::remove_watch(watches, watch);
+        created
+    }
+
+    fn created_once(watches: BorrowedFd<'_>, watch: i32, name: &Path) -> io::Result<()> {
         use std::os::unix::ffi::OsStrExt;
         let wanted = name.as_os_str().as_bytes();
         let mut created = 0;
         let mut data = vec![0_u8; 65536];
         for _ in 0..16 {
-            let size = match rustix::io::read(watch, &mut data[..]) {
+            let size = match rustix::io::read(watches, &mut data[..]) {
                 Err(Errno::AGAIN) => {
                     if created != 1 {
                         return Err(os_error("directory creation identity unavailable"));
@@ -721,11 +755,13 @@ mod linux {
                 if data.len() - offset < 16 {
                     return Err(os_error("directory event truncated"));
                 }
+                let own = field(offset) == watch as u32;
                 let mask = field(offset + 4);
                 let length = field(offset + 12) as usize;
                 offset += 16;
                 if length > data.len() - offset
-                    || mask & (IN_DELETE_SELF | IN_MOVE_SELF | IN_Q_OVERFLOW | IN_IGNORED) != 0
+                    || mask & IN_Q_OVERFLOW != 0
+                    || (own && mask & (IN_DELETE_SELF | IN_MOVE_SELF | IN_IGNORED) != 0)
                 {
                     return Err(os_error("directory event identity changed"));
                 }
@@ -734,7 +770,7 @@ mod linux {
                     entry = rest;
                 }
                 offset += length;
-                if entry == wanted {
+                if own && entry == wanted {
                     if mask != IN_CREATE | IN_ISDIR {
                         return Err(os_error("created directory was replaced"));
                     }
@@ -751,7 +787,8 @@ mod linux {
     /// # Errors
     /// `OSError` when it cannot be made or is not provably the one made.
     pub fn _new_directory(parent: BorrowedFd<'_>, name: &Path) -> io::Result<OwnedFd> {
-        let watch = _creation_watch(parent)?;
+        let watches = _creation_watches()?;
+        let watch = _creation_watch(watches.as_fd(), parent)?;
         rustix::fs::mkdirat(parent, name, Mode::from_raw_mode(0o700))?;
         #[cfg(feature = "forge-hooks")]
         crate::forge_hooks::point("mkdir", name)?;
@@ -763,7 +800,7 @@ mod linux {
             Mode::empty(),
         )?;
         let observed = rustix::fs::fstat(&descriptor)?;
-        _verify_creation(watch.as_fd(), name)?;
+        _verify_creation(watches.as_fd(), watch, name)?;
         if !is(&observed, FileType::Directory)
             || observed.st_uid != euid()
             || mode(&observed) & 0o077 != 0
@@ -909,12 +946,15 @@ mod linux {
             && _named_identity(directory, name)? == (identity.0, identity.1))
     }
 
+    /// A directory in the tree: the index of the one above it, its name, and what was made.
+    type Made<'a> = (Option<usize>, &'a Path, OwnedFd, (u64, u64));
+
     pub(super) fn publish(
         output: &Path,
         tree: &Tree<'_>,
         inputs_current: &dyn Fn() -> bool,
     ) -> io::Result<()> {
-        let placed = placed(tree)?;
+        let (places, files) = placed(tree)?;
         let parent_path = match output.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => parent,
             _ => Path::new("."),
@@ -923,8 +963,8 @@ mod linux {
         let mut root: Option<OwnedFd> = None;
         let mut root_id = None;
         // Each subdirectory made and pinned so far, with its identity.
-        let mut directories: Vec<(&Path, OwnedFd, (u64, u64))> = Vec::new();
-        let mut created: Vec<(usize, &Path, FileIdentity, &[u8])> = Vec::new();
+        let mut directories: Vec<Made<'_>> = Vec::new();
+        let mut created: Vec<(Option<usize>, &Path, FileIdentity, &[u8])> = Vec::new();
         let mut parent: Option<OwnedFd> = None;
         let result = (|| -> io::Result<()> {
             let opened = rustix::fs::open(
@@ -938,29 +978,31 @@ mod linux {
             _close(_anonymous(parent)?);
             let root = OwnedFd::as_fd(root.insert(_new_directory(parent, name)?));
             root_id = Some(_identity(&rustix::fs::fstat(root)?));
-            for directory in tree.directories {
+            for &(index, directory) in &places {
                 let directory = Path::new(directory);
-                let descriptor = _new_directory(root, directory)?;
+                let above = index.map_or(root, |i| directories[i].2.as_fd());
+                let descriptor = _new_directory(above, directory)?;
                 let identity = _identity(&rustix::fs::fstat(&descriptor)?);
-                directories.push((directory, descriptor, identity));
+                directories.push((index, directory, descriptor, identity));
             }
             let directories = &directories;
+            let within = |index: Option<usize>| index.map_or(root, |i| directories[i].2.as_fd());
             let namespace_current = || -> io::Result<()> {
                 if _identity(&rustix::fs::stat(parent_path)?) != _identity(&parent_state)
                     || Some(_named_identity(parent, name)?) != root_id
                 {
                     return Err(os_error("batch directory namespace changed"));
                 }
-                for (directory, _, identity) in directories {
-                    if _named_identity(root, directory)? != *identity {
+                for (index, directory, _, identity) in directories {
+                    if _named_identity(within(*index), directory)? != *identity {
                         return Err(os_error("batch directory namespace changed"));
                     }
                 }
                 Ok(())
             };
-            for (&(index, file), &(_, data)) in placed.iter().zip(tree.files) {
+            for (&(index, file), &(_, data)) in files.iter().zip(tree.files) {
                 namespace_current()?;
-                let (file, directory) = (Path::new(file), directories[index].1.as_fd());
+                let (file, directory) = (Path::new(file), within(index));
                 let identity = _write_new(directory, file, data, &namespace_current, false)?;
                 created.push((index, file, identity, data));
             }
@@ -971,7 +1013,7 @@ mod linux {
                 }
                 for (index, file, identity, data) in &created {
                     // Filesystems may give successive writes the same timestamp.
-                    if !_matches_file(directories[*index].1.as_fd(), file, identity, data)? {
+                    if !_matches_file(within(*index), file, identity, data)? {
                         return Err(os_error("published artifact changed"));
                     }
                 }
@@ -989,14 +1031,22 @@ mod linux {
                 // Root removal also needs an exclusively owned parent. Any OSError stops it.
                 let _ = (|| -> io::Result<()> {
                     if Some(_named_identity(parent.as_fd(), name)?) == root_id {
-                        for (index, (directory, descriptor, identity)) in
+                        for (_, file, identity, data) in
+                            created.iter().rev().filter(|file| file.0.is_none())
+                        {
+                            if _matches_file(root.as_fd(), file, identity, data)? {
+                                rustix::fs::unlinkat(root.as_fd(), *file, AtFlags::empty())?;
+                            }
+                        }
+                        for (index, (above, directory, descriptor, identity)) in
                             directories.iter().enumerate().rev()
                         {
-                            if _named_identity(root.as_fd(), directory)? != *identity {
+                            let above = above.map_or(root.as_fd(), |i| directories[i].2.as_fd());
+                            if _named_identity(above, directory)? != *identity {
                                 continue;
                             }
                             for (_, file, identity, data) in
-                                created.iter().rev().filter(|file| file.0 == index)
+                                created.iter().rev().filter(|file| file.0 == Some(index))
                             {
                                 if _matches_file(descriptor.as_fd(), file, identity, data)? {
                                     rustix::fs::unlinkat(
@@ -1006,7 +1056,7 @@ mod linux {
                                     )?;
                                 }
                             }
-                            rustix::fs::unlinkat(root.as_fd(), *directory, AtFlags::REMOVEDIR)?;
+                            rustix::fs::unlinkat(above, *directory, AtFlags::REMOVEDIR)?;
                         }
                         let owner = rustix::fs::fstat(parent)?;
                         if owner.st_uid == euid()
@@ -1034,9 +1084,23 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let parent = std::fs::File::open(&dir).unwrap();
         use std::os::fd::AsFd;
-        let watch = _creation_watch(parent.as_fd()).unwrap();
-        let error = _verify_creation(watch.as_fd(), Path::new("x")).unwrap_err();
+        let watches = _creation_watches().unwrap();
+        let watch = || _creation_watch(watches.as_fd(), parent.as_fd()).unwrap();
+        let verify = |watch, name| _verify_creation(watches.as_fd(), watch, Path::new(name));
+        let error = verify(watch(), "x").unwrap_err();
         assert_eq!(error.to_string(), "directory creation identity unavailable");
+        // A later watch passes over what an earlier one left.
+        for name in ["y", "z"] {
+            let one = watch();
+            std::fs::create_dir(dir.join(name)).unwrap();
+            verify(one, name).unwrap();
+            let one = watch();
+            std::fs::rename(dir.join(name), dir.join("w")).unwrap();
+            std::fs::create_dir(dir.join(name)).unwrap();
+            let error = verify(one, name).unwrap_err();
+            assert_eq!(error.to_string(), "created directory was replaced");
+            std::fs::remove_dir(dir.join("w")).unwrap();
+        }
         assert!(is_unsupported_platform(&unsupported("u")));
         assert!(!is_unsupported_platform(&os_error("u")));
         std::fs::remove_dir_all(&dir).unwrap();

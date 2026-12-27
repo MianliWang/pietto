@@ -1,0 +1,6 @@
+from "binding.pietto" import source lineitem
+
+query t06:
+    from lineitem
+    where "1994-01-01" <= l_shipdate < "1995-01-01" and 0.05 <= l_discount <= 0.07 and l_quantity < 24.0
+    select revenue = sum(l_extendedprice * l_discount)

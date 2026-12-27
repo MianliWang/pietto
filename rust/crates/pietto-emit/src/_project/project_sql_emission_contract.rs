@@ -18,7 +18,7 @@ use pyvalue::json::{DumpsOptions, Key, Value};
 use pyvalue::json_read::{HookCost, Hooks, loads};
 use pyvalue::{PyError, PyErrorKind, PyInt, PyStr, pycat};
 
-use pietto_ast::ast_nodes::{Ast, Definition, Id, NameOrDotted, Span, TypeExpr};
+use pietto_ast::ast_nodes::{Ast, Definition, EnumDef, Id, NameOrDotted, Span, TypeExpr};
 use pietto_diag::details;
 use pietto_diag::errors::Diagnostic;
 use pietto_plan::_project::project_sql_plan::{
@@ -139,7 +139,7 @@ pub fn canonical_bytes(value: &Value) -> Vec<u8> {
 /// `canonical`'s `UnicodeEncodeError` (`str.encode("utf-8")` of a lone surrogate).
 pub const SURROGATES: &str = "surrogates not allowed";
 
-fn value_error(message: &str) -> PyError {
+pub(super) fn value_error(message: &str) -> PyError {
     PyError {
         kind: PyErrorKind::ValueError,
         message: message.to_owned(),
@@ -244,6 +244,9 @@ pub struct BoundField {
     pub resolution: Option<Arc<ProjectResolvedModuleTypeReference>>,
     pub decimal_expression: Option<Id<TypeExpr>>,
     pub decimal: Option<Arc<DecimalPrecisionScale>>,
+    /// The `enum` that the field's type names; the compiled path has its labels in the
+    /// representation alone.
+    pub enumeration: Option<Id<EnumDef>>,
     pub scalar_meaning: Option<Arc<ScalarMeaningBundle>>,
 }
 impl PartialEq for BoundField {
@@ -271,6 +274,8 @@ pub struct BoundSource {
     pub name: String,
     pub fields: Vec<std::sync::Arc<crate::_project::project_sql_emission_contract::BoundField>>,
     pub position: i64,
+    /// The role that reads the source, where the contract names one for its row security.
+    pub row_security: Option<String>,
 }
 impl PartialEq for BoundSource {
     /// Python identity (`eq=False` or a plain class).
@@ -375,6 +380,10 @@ pub struct PreparedEmission {
     /// Phase88 88A: the checked rewrite records of a rewritten statement's emission
     /// (`realize_project_sql_rewritten`); `None` for every default emission.
     pub rewrite: Option<Arc<pietto_plan::_project::project_sql_plan_rewrites::ProjectSQLRewrite>>,
+    /// Whether the SQL may have tests earlier than the query (`project_sql_emission_first`).
+    pub early: bool,
+    /// Set once `prepared_current` answered yes.
+    pub proven: pietto_project_base::_project::project_verification_scope::Proven,
 }
 impl PartialEq for PreparedEmission {
     /// Python identity (`eq=False` or a plain class).
@@ -563,21 +572,7 @@ pub fn _integer(value: &Value, minimum: i64) -> bool {
 
 /// Python's `<`/`==`/`>` of two ints.
 pub fn int_cmp(left: &PyInt, right: &PyInt) -> std::cmp::Ordering {
-    let key = |int: &PyInt| {
-        let text = int.decimal_unlimited();
-        let negative = text.starts_with('-');
-        let digits = text.trim_start_matches('-').to_owned();
-        (negative, digits)
-    };
-    let ((ln, ld), (rn, rd)) = (key(left), key(right));
-    let magnitude = ld.len().cmp(&rd.len()).then_with(|| ld.cmp(&rd));
-    match (ln, rn) {
-        (false, false) => magnitude,
-        (true, true) => magnitude.reverse(),
-        (true, false) => std::cmp::Ordering::Less,
-        (false, true) => std::cmp::Ordering::Greater,
-    }
-    .then(std::cmp::Ordering::Equal)
+    left.cmp(right)
 }
 
 /// py: `_project/project_sql_emission_contract.py:228`
@@ -691,6 +686,18 @@ pub const STORAGE_KEYS: &[(&str, &[&str])] = &[
     ("pg_char", &["kind", "length"]),
     ("my_char", &["kind", "length"]),
     ("my_text", &["kind", "length"]),
+    ("pg_timestamptz", &["kind", "fractional_seconds"]),
+    ("my_timestamp", &["kind", "fractional_seconds"]),
+    ("pg_enum", &["kind", "schema", "name"]),
+    ("my_enum", &["kind"]),
+    ("my_tinyint", &["kind"]),
+    ("my_mediumint", &["kind"]),
+    ("my_utinyint", &["kind"]),
+    ("my_usmallint", &["kind"]),
+    ("my_umediumint", &["kind"]),
+    ("my_uint", &["kind"]),
+    ("my_ubigint", &["kind"]),
+    ("my_year", &["kind"]),
 ];
 
 fn keys_of(
@@ -722,6 +729,8 @@ pub const DOMAIN_KEYS: &[(&str, &[&str])] = &[
     ("date", &["kind"]),
     ("bytes", &["kind"]),
     ("json", &["kind"]),
+    ("instant", &["kind"]),
+    ("enum", &["kind", "labels"]),
 ];
 
 /// py: `_project/project_sql_emission_contract.py:311`
@@ -755,9 +764,10 @@ pub fn _domain(value: &Value, path: &str, errors: &mut Vec<Arc<InputError>>) -> 
         }
         "text" => {
             _integer(at("max_characters"), 0)
-                && ["encoding", "collation", "padding"]
-                    .iter()
-                    .all(|k| _text(at(k)))
+                && (["encoding", "collation", "padding"].iter()).all(|k| {
+                    _text(at(k))
+                        && str_of(at(k)).is_some_and(|text| !text.contains(char::is_control))
+                })
         }
         "decimal" => match (at("precision"), at("scale")) {
             (Value::Int(precision), Value::Int(scale)) => {
@@ -769,12 +779,106 @@ pub fn _domain(value: &Value, path: &str, errors: &mut Vec<Arc<InputError>>) -> 
         },
         "uuid" => is_str(at("encoding"), "standard_bytes"),
         "finite_float" => is_str(at("format"), "binary64"),
+        "enum" => match at("labels") {
+            Value::Array(labels) => {
+                !labels.is_empty()
+                    && labels.iter().all(_text)
+                    && labels
+                        .iter()
+                        .map(str_of)
+                        .collect::<std::collections::HashSet<_>>()
+                        .len()
+                        == labels.len()
+            }
+            _ => false,
+        },
         _ => true,
     };
     if !valid {
         _invalid(errors, path);
     }
     valid
+}
+
+/// `_domain` where a route checks each value against the declared bounds of a `Decimal`: its domain
+/// may have a `min`, a `max` or both, as canonical decimal text that its type holds.
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+pub(super) fn bounded_domain(value: &Value, path: &str, errors: &mut Vec<Arc<InputError>>) -> bool {
+    let bounds = ["min", "max"].map(|key| get_member(value, key));
+    if get_member(value, "kind").and_then(str_of) != Some("decimal")
+        || bounds.iter().all(Option::is_none)
+    {
+        return _domain(value, path, errors);
+    }
+    if !_domain(&without_decimal_bounds(value), path, errors) {
+        return false;
+    }
+    let digits = |key: &str| match get_member(value, key) {
+        Some(Value::Int(digits)) => digits.decimal_unlimited().parse::<usize>().ok(),
+        _ => None,
+    };
+    let shape = digits("precision").zip(digits("scale"));
+    let units = bounds.map(|bound| match bound {
+        None => Some(None),
+        Some(bound) => shape
+            .zip(str_of(bound))
+            .and_then(|((precision, scale), text)| decimal_units(text, precision, scale))
+            .map(Some),
+    });
+    let valid = match &units {
+        [Some(Some(min)), Some(Some(max))] => int_cmp(min, max).is_le(),
+        [Some(_), Some(_)] => true,
+        _ => false,
+    };
+    if !valid {
+        _invalid(errors, path);
+    }
+    valid
+}
+
+/// The value of a canonical decimal text in units of its last place, `scale` places after the
+/// point; None for another text or for a value that `Decimal(precision, scale)` does not hold.
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+pub(super) fn decimal_units(text: &str, precision: usize, scale: usize) -> Option<PyInt> {
+    let (negative, digits) = text.strip_prefix('-').map_or((false, text), |d| (true, d));
+    let (whole, places) = digits.split_once('.').unwrap_or((digits, "0"));
+    let written = digits.len() - whole.len();
+    let zero = digits.bytes().all(|b| matches!(b, b'0' | b'.'));
+    if !int_literal(whole)
+        || whole.starts_with('-')
+        || places.is_empty()
+        || !places.bytes().all(|b| b.is_ascii_digit())
+        || written > scale + 1
+        || whole != "0" && whole.len() > precision.checked_sub(scale)?
+        || negative && zero
+    {
+        return None;
+    }
+    let places = if written == 0 { "" } else { places };
+    PyInt::from_decimal(negative, &format!("{whole}{places:0<scale$}"))
+}
+
+/// A domain, or the domain in a representation, without the bounds that `bounded_domain` admits:
+/// a value's type never depends on them.
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+pub(super) fn without_decimal_bounds(value: &Value) -> Value {
+    let Value::Object(items) = value else {
+        return value.clone();
+    };
+    let decimal = get_member(value, "kind").and_then(str_of) == Some("decimal");
+    Value::Object(
+        (items.iter())
+            .filter(|(key, _)| !(decimal && (key_is(key, "min") || key_is(key, "max"))))
+            .map(|(key, item)| {
+                let item = if key_is(key, "domain") {
+                    without_decimal_bounds(item)
+                } else {
+                    item.clone()
+                };
+                (key.clone(), item)
+            })
+            .collect(),
+    )
 }
 
 /// `re.fullmatch(r"-?(0|[1-9][0-9]*)", text)`.
@@ -807,7 +911,11 @@ pub fn _representation(value: &Value, path: &str, errors: &mut Vec<Arc<InputErro
         Some(keys) => {
             if let Some(items) = _object(storage, keys, Some(&storage_path), errors) {
                 let has = |key: &str| keys.contains(&key);
-                if has("precision") {
+                // So may a `numeric` have no declared digits.
+                let open = kind == Some("pg_numeric")
+                    && ["precision", "scale"].map(|key| matches!(member(items, key), Value::Null))
+                        == [true; 2];
+                if has("precision") && !open {
                     let valid = match (member(items, "precision"), member(items, "scale")) {
                         (Value::Int(precision), Value::Int(scale)) => {
                             _integer(member(items, "precision"), 1)
@@ -826,10 +934,23 @@ pub fn _representation(value: &Value, path: &str, errors: &mut Vec<Arc<InputErro
                 if has("length") && !unbounded && !_integer(member(items, "length"), 1) {
                     _invalid(errors, &storage_path);
                 }
-                if has("fractional_seconds")
-                    && !matches!(member(items, "fractional_seconds"), Value::Int(six) if int_cmp(six, &PyInt::from(6)).is_eq())
-                {
-                    _invalid(errors, &storage_path);
+                if has("schema") {
+                    let named = |key| {
+                        str_of(member(items, key)).is_some_and(|name| {
+                            pietto_semantic::semantic::source_connectors::identifier_valid(
+                                name, "postgres", false, true,
+                            )
+                        })
+                    };
+                    if !named("schema") || !named("name") {
+                        _invalid(errors, &storage_path);
+                    }
+                }
+                if has("fractional_seconds") {
+                    let places = member(items, "fractional_seconds");
+                    if !_integer(places, 0) || _integer(places, 7) {
+                        _invalid(errors, &storage_path);
+                    }
                 }
             }
         }
@@ -852,6 +973,7 @@ pub fn _logical_evidence(
     Option<Arc<ProjectResolvedModuleTypeReference>>,
     Option<Id<TypeExpr>>,
     Option<Arc<DecimalPrecisionScale>>,
+    Option<Id<EnumDef>>,
 ) {
     _evidence_logical(ast, &field.evidence, types)
 }
@@ -866,16 +988,17 @@ pub fn _evidence_logical(
     Option<Arc<ProjectResolvedModuleTypeReference>>,
     Option<Id<TypeExpr>>,
     Option<Arc<DecimalPrecisionScale>>,
+    Option<Id<EnumDef>>,
 ) {
     let (Some(definition), Some(types)) = (evidence.field_def, types) else {
-        return (None, None, None);
+        return (None, None, None, None);
     };
     let mut expression = ast.get(definition).type_expr;
     let mut resolution = None;
     let mut seen = std::collections::HashSet::new();
     loop {
         if !seen.insert(expression) {
-            return (resolution, None, None);
+            return (resolution, None, None, None);
         }
         let matches: Vec<_> = types
             .environments
@@ -884,14 +1007,14 @@ pub fn _evidence_logical(
             .filter(|r| r.reference.type_expr == expression)
             .collect();
         let [current] = &matches[..] else {
-            return (resolution, None, None);
+            return (resolution, None, None, None);
         };
         if resolution.is_none() {
             resolution = Some(current.clone());
         }
         if current.direct_kind == ProjectResolvedTypeKind::Builtin {
             if current.canonical_name != "Decimal" {
-                return (resolution, None, None);
+                return (resolution, None, None, None);
             }
             #[cfg(feature = "forge-hooks")]
             crate::_project::forge_hooks::called("contract._decimal_precision_scale_fact");
@@ -900,27 +1023,41 @@ pub fn _evidence_logical(
                 resolution,
                 Some(expression),
                 fact.filter(|_| diagnostic.is_none()),
+                None,
             );
         }
-        let base = current.direct_symbol.as_ref().and_then(|symbol| {
-            match &symbol.target_occurrence.definition {
-                OwnerDefinition::Definition(Definition::TypeDef(type_def)) => {
-                    Some(ast.get(*type_def).base)
-                }
-                _ => None,
+        let symbol = current.direct_symbol.as_ref();
+        expression = match symbol.map(|symbol| &symbol.target_occurrence.definition) {
+            Some(OwnerDefinition::Definition(Definition::TypeDef(type_def))) => {
+                ast.get(*type_def).base
             }
-        });
-        let Some(base) = base else {
-            return (resolution, None, None);
+            Some(OwnerDefinition::Definition(Definition::EnumDef(labels))) => {
+                return (resolution, None, None, Some(*labels));
+            }
+            _ => return (resolution, None, None, None),
         };
-        expression = base;
     }
+}
+
+/// The premise that names the role which reads a PostgreSQL table with row security.
+pub const ROW_SECURITY: &str = "row_security";
+
+/// The role of the [`ROW_SECURITY`] premise among `premises` whose scope is the whole source that
+/// `is_source` accepts.
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+pub fn row_security_role(
+    premises: &[Arc<Premise>],
+    is_source: impl Fn(&PremiseScope) -> bool,
+) -> Option<String> {
+    let premise = (premises.iter()).find(|p| p.key == ROW_SECURITY && is_source(&p.scope))?;
+    str_of(&retained_json(&premise.value)?).map(str::to_owned)
 }
 
 /// py: `_project/project_sql_emission_contract.py:417`
 pub const LOCAL_KEYS: &[&str] = &[
     "row_domain_matches",
     "read_only_object",
+    ROW_SECURITY,
     "value_domain",
     "encoding",
     "collation",
@@ -1035,7 +1172,7 @@ pub fn validate_resolved_premise(
     };
     let flag = ["row_domain_matches", "read_only_object"].contains(&key);
     if STATEMENT_KEYS.contains(&key) != (scope_kind == "statement")
-        || (flag && scope_kind == "expression")
+        || ((flag || key == ROW_SECURITY) && scope_kind == "expression")
     {
         _invalid(errors, &format!("{path}/scope"));
         return;
@@ -1064,21 +1201,7 @@ pub fn validate_resolved_premise(
 /// # Errors
 /// The rejection message.
 pub fn read_contract(data: &[u8]) -> Result<(Value, Vec<u8>), String> {
-    let nesting = format!("Emission contract nests deeper than {MAX_DEPTH} levels.");
-    if data.starts_with(b"\xef\xbb\xbf") {
-        return Err(
-            "Emission contract starts with a UTF-8 byte-order mark; save it as UTF-8 \
-                    without BOM."
-                .to_owned(),
-        );
-    }
-    let Ok(text) = std::str::from_utf8(data) else {
-        return Err("Emission contract must be valid UTF-8.".to_owned());
-    };
-    // The bound, not json's interpreter-dependent recursion limit, refuses deeper bytes.
-    if !pietto_project_base::_project::project_compiled_schema::nests_within(data, MAX_DEPTH) {
-        return Err(nesting);
-    }
+    let what = "Emission contract";
     let mut hooks = Hooks {
         parse_float: Box::new(_finite),
         parse_int: Hooks::default().parse_int,
@@ -1091,7 +1214,41 @@ pub fn read_contract(data: &[u8]) -> Result<(Value, Vec<u8>), String> {
             HookCost::PythonFunction,
         ],
     };
-    let parsed = loads(&PyStr::from(text), &mut hooks);
+    let document = read_json(data, what, "JSON emission input", &mut hooks)?;
+    match canonical(&document) {
+        Ok(normalized) => Ok((document, normalized)),
+        // canonical()'s: valid UTF-8 JSON with an unpaired `\uD800` escape.
+        Err(_) => Err(format!(
+            "{what} strings must not hold a lone surrogate escape (\\uD800-\\uDFFF)."
+        )),
+    }
+}
+
+/// The document that messages call `what`, and `input` where it is no JSON; `hooks` say what of JSON
+/// it takes.
+///
+/// # Errors
+/// The rejection message.
+pub(super) fn read_json(
+    data: &[u8],
+    what: &str,
+    input: &str,
+    hooks: &mut Hooks<'_>,
+) -> Result<Value, String> {
+    let nesting = format!("{what} nests deeper than {MAX_DEPTH} levels.");
+    if data.starts_with(b"\xef\xbb\xbf") {
+        return Err(format!(
+            "{what} starts with a UTF-8 byte-order mark; save it as UTF-8 without BOM."
+        ));
+    }
+    let Ok(text) = std::str::from_utf8(data) else {
+        return Err(format!("{what} must be valid UTF-8."));
+    };
+    // The bound, not json's interpreter-dependent recursion limit, refuses deeper bytes.
+    if !pietto_project_base::_project::project_compiled_schema::nests_within(data, MAX_DEPTH) {
+        return Err(nesting);
+    }
+    let parsed = loads(&PyStr::from(text), hooks);
     let document = match parsed {
         Ok(document) => document,
         Err(error) => {
@@ -1101,15 +1258,15 @@ pub fn read_contract(data: &[u8]) -> Result<(Value, Vec<u8>), String> {
                     let (msg, position) = error.message.rsplit_once(": line ").expect("position");
                     let (line, rest) = position.split_once(" column ").expect("column");
                     let column = rest.split_once(" (char ").expect("char").0;
-                    format!("Invalid JSON emission input: {msg} (line {line}, column {column}).")
+                    format!("Invalid {input}: {msg} (line {line}, column {column}).")
                 }
                 PyErrorKind::RecursionError => nesting,
                 _ => match error.message.as_str() {
-                    "duplicate key" => "Emission contract repeats a key in one object.".to_owned(),
-                    "nonfinite" => "Emission contract numbers must be finite.".to_owned(),
+                    "duplicate key" => format!("{what} repeats a key in one object."),
+                    "nonfinite" => format!("{what} numbers must be finite."),
                     "nesting limit" => nesting,
                     message => format!(
-                        "Invalid JSON emission input: {}.",
+                        "Invalid {input}: {}.",
                         message.split_once(';').map_or(message, |(head, _)| head)
                     ),
                 },
@@ -1127,15 +1284,7 @@ pub fn read_contract(data: &[u8]) -> Result<(Value, Vec<u8>), String> {
             _ => {}
         }
     }
-    match canonical(&document) {
-        Ok(normalized) => Ok((document, normalized)),
-        // canonical()'s: valid UTF-8 JSON with an unpaired `\uD800` escape.
-        Err(_) => Err(
-            "Emission contract strings must not hold a lone surrogate escape \
-                       (\\uD800-\\uDFFF)."
-                .to_owned(),
-        ),
-    }
+    Ok(document)
 }
 
 /// py: `_project/project_sql_emission_contract.py:465`: PIE-B1007 for a plan whose stages
@@ -1243,6 +1392,15 @@ pub fn unavailable_detail(kind: ProjectSQLPlanBlockerKind) -> &'static str {
     }
 }
 
+/// The detail of rule 5 of DuckDB and SQLite for a declaration without a plan, whose first
+/// refusal has this kind. An ORDER BY key is named, since `check` does not type it.
+pub(super) fn unplanned_detail(first: Option<ProjectSQLPlanBlockerKind>) -> &'static str {
+    match first {
+        Some(kind @ ProjectSQLPlanBlockerKind::Order) => unavailable_detail(kind),
+        _ => "query_shape_not_admitted",
+    }
+}
+
 /// py: `_project/project_sql_emission_contract.py:495`. `read_sources_only` (compile_query):
 /// once the whole contract is valid and its premises agree, prepare instead its canonical
 /// bytes that keep, in contract order, only the sources the plan reads and, wherever declared,
@@ -1270,7 +1428,8 @@ pub const CONTRACT_JSON: &str = "project_sql_emission_contract.read_contract";
 
 pub(super) enum ContractInput<'a> {
     Bytes(&'a [u8]),
-    Opened(&'a Arc<Vec<u8>>),
+    /// The opened bytes, and the sources that a trimmed contract keeps beside those read.
+    Opened(&'a Arc<Vec<u8>>, &'a [(PyStr, String)]),
 }
 
 pub(super) fn prepare_contract(
@@ -1283,8 +1442,12 @@ pub(super) fn prepare_contract(
 ) -> Preparation {
     #[cfg(feature = "forge-hooks")]
     crate::_project::forge_hooks::called("contract.prepare_project_sql_emission");
+    let also_read = match input {
+        ContractInput::Bytes(_) => &[],
+        ContractInput::Opened(_, also_read) => also_read,
+    };
     let roots = "Invalid current planning roots.";
-    let diagnostics = verification.completed.diagnostics.clone();
+    let mut diagnostics = verification.completed.diagnostics.clone();
     let semantic = &verification.completed.semantic_result;
     // shortcut: every error of the trusted-source check counts as Python's caught
     // AttributeError/TypeError/ValueError; upgrade if a cell shows another class escaping.
@@ -1334,7 +1497,7 @@ pub(super) fn prepare_contract(
     };
     let data = match input {
         ContractInput::Bytes(bytes) => bytes,
-        ContractInput::Opened(bytes) => bytes.as_slice(),
+        ContractInput::Opened(bytes, _) => bytes.as_slice(),
     };
     if data.len() as i64 > MAX_INPUT_BYTES {
         let message = "Emission input byte limit or type is invalid.";
@@ -1347,7 +1510,7 @@ pub(super) fn prepare_contract(
     // trimmed input has its own bytes. Bind and verify every owner independently.
     let parsed = match input {
         ContractInput::Bytes(_) => read_contract(data).map(Arc::new),
-        ContractInput::Opened(bytes) => {
+        ContractInput::Opened(bytes, _) => {
             use pietto_project_base::_project::project_verification_scope::{Subject, shared};
             let subject: Subject = bytes.clone();
             shared(CONTRACT_JSON, &[subject], || read_contract(data))
@@ -1378,7 +1541,7 @@ pub(super) fn prepare_contract(
         "relation_rows",
         _representation,
         |index, raw_field, field| {
-            let (resolution, expression, decimal) =
+            let (resolution, expression, decimal, enumeration) =
                 _logical_evidence(ast, field, semantic.module_type_source_resolutions.as_ref());
             Arc::new(BoundField {
                 ordinal: index as i64,
@@ -1393,6 +1556,7 @@ pub(super) fn prepare_contract(
                 resolution,
                 decimal_expression: expression,
                 decimal,
+                enumeration,
                 scalar_meaning: scalar_meaning.clone(),
             })
         },
@@ -1409,6 +1573,10 @@ pub(super) fn prepare_contract(
                 name: s.name.clone(),
                 fields: s.fields.clone(),
                 position: s.position as i64,
+                row_security: row_security_role(
+                    &binding.premises,
+                    |scope| matches!(scope, PremiseScope::Source(owner) if Arc::ptr_eq(owner, &s.owner)),
+                ),
             })
         })
         .collect();
@@ -1471,12 +1639,23 @@ pub(super) fn prepare_contract(
         }));
     }
     let view = view.expect("a concrete plan");
+    let kept = |selector: &Value| {
+        let text = |key: &str| str_of(get_member(selector, key)?);
+        (also_read.iter()).any(|(module, name)| {
+            text("module").is_some_and(|text| *module == text) && text("name") == Some(name)
+        })
+    };
     if read_sources_only && conflicts.is_empty() {
         let read: std::collections::HashSet<*const ProjectDeclarationOccurrence> = view
             .plan
             .sources
             .iter()
             .map(|b| Arc::as_ptr(&b.source.owner()))
+            .chain(
+                (binding.sources.iter())
+                    .filter(|s| kept(s.selector))
+                    .map(|s| Arc::as_ptr(&s.owner)),
+            )
             .collect();
         let trimmed = trimmed_contract(document, &binding, &read);
         return prepare_project_sql_emission(
@@ -1497,6 +1676,18 @@ pub(super) fn prepare_contract(
             family: Some(family),
             ..PreparationFailure::default()
         }));
+    }
+    if let Some(proofs) = crate::_project::project_premises::bound_order_proofs(ast, &plan) {
+        let before = diagnostics.len();
+        diagnostics.extend(proofs.into_iter().filter_map(|proof| proof.keys.err()));
+        if diagnostics.len() > before {
+            return Preparation::Failure(Arc::new(PreparationFailure {
+                blockers: conflicts,
+                diagnostics,
+                family: Some(family),
+                ..PreparationFailure::default()
+            }));
+        }
     }
     let foreign = || {
         let message = "Target evidence is foreign or inconsistent.";
@@ -1566,6 +1757,8 @@ pub(super) fn prepare_contract(
         input_blockers: conflicts,
         scalar_meaning,
         rewrite: None,
+        early: true,
+        proven: Default::default(),
     }))
 }
 
@@ -1690,6 +1883,7 @@ pub fn bind_sources<'d, F>(
             .map(|(i, p)| (p, format!("environment/{i}"), None))
             .collect();
     let mut seen_sources = std::collections::HashSet::new();
+    let zero = PyInt::from(0);
     let mut field_total = 0usize;
     for (position, raw) in raw_sources.iter().enumerate() {
         let path = format!("sources/{position}");
@@ -1740,7 +1934,7 @@ pub fn bind_sources<'d, F>(
             _ => Vec::new(),
         };
         let mut bound_fields = Vec::new();
-        let mut ordinals: Vec<PyInt> = Vec::new();
+        let mut ordinals: std::collections::HashSet<&PyInt> = std::collections::HashSet::new();
         let mut columns: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for (j, raw_field) in raw_fields.iter().enumerate() {
             let fp = format!("{path}/fields/{j}");
@@ -1749,12 +1943,18 @@ pub fn bind_sources<'d, F>(
                 continue;
             };
             let start = errors.len();
-            let ordinal = member(raw_field, "ordinal");
-            let in_range = |o: &PyInt| int_cmp(o, &PyInt::from(original.len() as i64)).is_lt();
-            let valid = match ordinal {
-                Value::Int(o) if _integer(ordinal, 0) => {
-                    !ordinals.iter().any(|seen| int_cmp(seen, o).is_eq())
-                        && (owner.is_none() || in_range(o))
+            let mut index = None;
+            let valid = match member(raw_field, "ordinal") {
+                Value::Int(o) if o >= &zero => {
+                    // Unresolved selectors still require unique, unbounded ordinals.
+                    if owner.is_some() {
+                        index = o
+                            .decimal_unlimited()
+                            .parse::<usize>()
+                            .ok()
+                            .filter(|&i| i < original.len());
+                    }
+                    (owner.is_none() || index.is_some()) && ordinals.insert(o)
                 }
                 _ => false,
             };
@@ -1766,15 +1966,11 @@ pub fn bind_sources<'d, F>(
                 };
                 let message = format!("Field ordinal must be a unique integer{range}");
                 _error(errors, Some(&format!("{fp}/ordinal")), &message, true);
-            } else if let Value::Int(o) = ordinal {
-                ordinals.push(o.clone());
-                if owner.is_some() {
-                    let index: usize = o.decimal_unlimited().parse().expect("in range");
-                    let expected = &original[index].evidence.name;
-                    if !is_str(member(raw_field, "name"), expected) {
-                        let message = format!("Field ordinal {index} must be named {expected}.");
-                        _error(errors, Some(&format!("{fp}/name")), &message, true);
-                    }
+            } else if let Some(index) = index {
+                let expected = &original[index].evidence.name;
+                if !is_str(member(raw_field, "name"), expected) {
+                    let message = format!("Field ordinal {index} must be named {expected}.");
+                    _error(errors, Some(&format!("{fp}/name")), &message, true);
                 }
             }
             if !_text(member(raw_field, "name")) {
@@ -1793,11 +1989,9 @@ pub fn bind_sources<'d, F>(
                 &representation_path,
                 errors,
             );
-            if errors.len() == start && owner.is_some() {
-                let Value::Int(o) = ordinal else {
-                    unreachable!("checked")
-                };
-                let index: usize = o.decimal_unlimited().parse().expect("in range");
+            if errors.len() == start
+                && let Some(index) = index
+            {
                 bound_fields.push(field_of(index, raw_field, &original[index]));
             }
         }
@@ -2016,7 +2210,7 @@ fn py_strip(text: &str) -> &str {
 }
 
 /// `value | {key: new}` of a dict (the key keeps its place when present).
-fn with_member(value: &Value, key: &str, new: Value) -> Value {
+pub(super) fn with_member(value: &Value, key: &str, new: Value) -> Value {
     let Value::Object(items) = value else {
         unreachable!("a dict")
     };
@@ -2072,6 +2266,8 @@ pub struct CompiledPreparedEmission {
     pub origin_subjects: indexmap::IndexSet<
         Arc<pietto_project_core::moved::_project::project_query_block_ir::CompiledIRReference>,
     >,
+    /// What the program declared of the sources' indexes and parents (`declared_access`).
+    pub access: Vec<crate::_project::project_sql_emission_rendering::Access>,
     pub scalar_meaning: Option<Arc<ScalarMeaningBundle>>,
     pub report: Option<
         Arc<pietto_plan::_project::project_sql_plan_requirements::CompiledRequirementReport>,
@@ -2133,3 +2329,52 @@ opaque_debug!(
     PreparedEmission,
     PreparationFailure
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn units(text: &str, precision: usize, scale: usize) -> Option<String> {
+        decimal_units(text, precision, scale).map(|units| units.decimal_unlimited())
+    }
+
+    #[test]
+    fn a_decimal_bound_is_canonical_text_that_its_type_holds() {
+        for (text, precision, scale, expected) in [
+            ("0", 12, 2, "0"),
+            ("0.00", 12, 2, "0"),
+            ("-0.01", 12, 2, "-1"),
+            ("1.5", 12, 2, "150"),
+            ("9999999999.99", 12, 2, "999999999999"),
+            ("0.5", 2, 2, "50"),
+            ("-0.99", 2, 2, "-99"),
+            ("7", 1, 0, "7"),
+        ] {
+            assert_eq!(
+                units(text, precision, scale).as_deref(),
+                Some(expected),
+                "{text}"
+            );
+        }
+        for (text, precision, scale) in [
+            ("", 12, 2),
+            ("-", 12, 2),
+            ("-0", 12, 2),
+            ("-0.00", 12, 2),
+            ("+1", 12, 2),
+            ("01", 12, 2),
+            (".5", 12, 2),
+            ("1.", 12, 2),
+            ("1e2", 12, 2),
+            (" 1", 12, 2),
+            ("1.2.3", 12, 2),
+            ("1.234", 12, 2),
+            ("10000000000", 12, 2),
+            ("1", 2, 2),
+            ("1.0", 1, 0),
+            ("\u{0661}", 12, 2),
+        ] {
+            assert_eq!(units(text, precision, scale), None, "{text}");
+        }
+    }
+}

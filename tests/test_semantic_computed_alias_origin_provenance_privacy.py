@@ -53,7 +53,7 @@ def test_a_computed_alias_has_its_expression_type_and_unknown_nullability(
     assert _columns(
         tmp_path,
         "query scored:\n    from users\n    select:\n        total = score + bonus\n",
-    ) == {"scored": [("total", "Int", "unknown")]}
+    ) == {"scored": [("total", "Int", "non_null")]}
 
 
 def test_direct_and_renamed_projections_keep_the_source_column_facts(
@@ -85,9 +85,9 @@ def test_a_computed_alias_stays_derived_across_hops(tmp_path: Path) -> None:
         "    select:\n"
         "        final_total = total\n",
     ) == {
-        "seed": [("total", "Int", "unknown")],
-        "exported": [("total", "Int", "unknown")],
-        "final": [("final_total", "Int", "unknown")],
+        "seed": [("total", "Int", "non_null")],
+        "exported": [("total", "Int", "non_null")],
+        "final": [("final_total", "Int", "non_null")],
     }
 
 
@@ -104,7 +104,7 @@ def test_let_and_aggregate_outputs_have_concrete_columns(tmp_path: Path) -> None
         "    select:\n"
         "        total = count()\n",
     ) == {
-        "let_output": [("total", "Int", "unknown")],
+        "let_output": [("total", "Int", "non_null")],
         "aggregate": [("total", "Int", "non_null")],
     }
 

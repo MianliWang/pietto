@@ -8,9 +8,10 @@ relationship Same(left: Row, right: Row):
 table ranked:
     from rhs
     where any(Same(local_row, local_row) for local_row in rhs)
-    select:
+    select distinct:
         id = rhs.id
         key = rhs.key
+    order by id, key
     limit 1
 query result:
     from lhs

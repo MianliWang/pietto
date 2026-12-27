@@ -1,13 +1,13 @@
-//! Single-file views of typed VALUES and closed relation lets.
+//! Single-file views of typed VALUES, set operations and closed relation lets.
 //! No project discovery, imports, table contracts or filesystem identities.
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use pietto_ast::ast_nodes::{
-    AnyExpr, Ast, BlockRelationDef, CallExpr, Definition, Expr, FieldDef, FromClause, Id,
-    LiteralExpr, LiteralValue, ModuleDeclarationKind, NameExpr, NameOrDotted, QueryLetDeclaration,
-    RelationBody, Script, SelectBody, SelectFrom, SelectItem, ShapeDef, ShapeItem, SourceDef, Span,
-    ValuesRelationDef,
+    AnyExpr, Ast, BlockRelationDef, CallExpr, Definition, DottedNameExpr, Expr, FieldDef,
+    FromClause, Id, LiteralExpr, LiteralValue, ModuleDeclarationKind, NameExpr, NameOrDotted,
+    QueryLetDeclaration, RelationBody, Script, SelectBody, SelectFrom, SelectItem, SetOperand,
+    SetOperationBody, SetRelationDef, ShapeDef, ShapeItem, SourceDef, Span, ValuesRelationDef,
 };
 use pietto_ast::syntax_admission::{
     MAX_RELATION_LETS, excess_relation_lets, recursive_let_owner, source_order,
@@ -18,13 +18,19 @@ use pietto_semantic::_generated_names::generated_name;
 use pietto_semantic::ports::SemanticHooksImpl;
 use pietto_semantic::semantic::generators::group_any_calls;
 use pietto_semantic::semantic::inline_functions::_tree_nodes;
-use pietto_semantic::semantic::source_connectors::{_POSTGRES_TABLE, _callee_name, FILE_VALUES};
-use pyvalue::PyStr;
+use pietto_semantic::semantic::member_reads::file_path_tests;
+use pietto_semantic::semantic::models::without_models;
+use pietto_semantic::semantic::source_connectors::{
+    _callee_name, FILE_SET, FILE_VALUES, SINGLE_FILE_CONNECTORS,
+};
+use pietto_semantic::semantic::{relation_schemas::_projection_output_name, set_operations};
+use pyvalue::{PyInt, PyStr};
 
 use super::module_catalog::_relation_block_view;
 use super::module_relation_resolution::{
     LET_NESTING_CODE, LET_NESTING_LIMIT, LET_UNREAD_CODE, let_depths, let_issue_text,
 };
+use super::project_total_order::written_keys;
 use super::project_values::{_diagnostic, ProjectValuesRelation};
 use crate::py::TableDefOrQueryDefOrSetRelationDefOrValuesRelationDef as View;
 
@@ -33,6 +39,8 @@ pub struct FileRelations {
     /// Private relation symbol to the author's block-local name.
     pub locals: BTreeMap<String, String>,
     pub values: BTreeMap<String, Arc<ProjectValuesRelation>>,
+    /// The names of the set operations.
+    sets: BTreeSet<String>,
     unread: Vec<Arc<Diagnostic>>,
     prefix: String,
 }
@@ -43,6 +51,7 @@ impl FileRelations {
             script,
             locals: BTreeMap::new(),
             values: BTreeMap::new(),
+            sets: BTreeSet::new(),
             unread: Vec::new(),
             prefix: String::new(),
         }
@@ -60,7 +69,7 @@ impl FileRelations {
     /// Only generated relation *names* can contain '$'. Resolve complete
     /// private symbols, including the source of a local VALUES table.
     pub fn public_diagnostics(&self, diagnostics: &mut [Arc<Diagnostic>]) {
-        if self.locals.is_empty() && self.values.is_empty() {
+        if self.locals.is_empty() && self.values.is_empty() && self.sets.is_empty() {
             return;
         }
         let display = |text: &mut PyStr| {
@@ -68,6 +77,9 @@ impl FileRelations {
                 let mut s = s.to_owned();
                 for name in self.values.keys().rev() {
                     s = s.replace(&format!("{}values${name}", self.prefix), name);
+                }
+                for name in self.sets.iter().rev() {
+                    s = s.replace(&format!("{}set${name}", self.prefix), name);
                 }
                 for (name, local) in self.locals.iter().rev() {
                     s = s.replace(name, local);
@@ -102,6 +114,16 @@ fn private_prefix(ast: &Ast) -> String {
     format!("${prefix}$")
 }
 
+/// Whether a body is the set of layers that the parser writes for a walk over source columns, which
+/// only projects have. No author can write the name of a layer.
+fn walks_a_table(ast: &Ast, body: RelationBody) -> bool {
+    let RelationBody::SetOperationBody(id) = body else {
+        return false;
+    };
+    let mut operands = ast.get(id).operands.iter();
+    operands.any(|operand| ast.get(*operand).relation_name.contains('$'))
+}
+
 /// Keep the ordinary file path, including its complete pre-admission
 /// diagnostics, whenever another project-only form occurs in this file.
 pub fn lower_file_relations(
@@ -109,35 +131,45 @@ pub fn lower_file_relations(
     script: Id<Script>,
 ) -> Result<FileRelations, Vec<Arc<Diagnostic>>> {
     let mut result = FileRelations::new(script);
-    // As analysis reads it: a SELECT item's `any(... for o in group)` tests a group.
+    let for_admission = |ast: &mut Ast, script| {
+        let paths = file_path_tests(ast, script);
+        without_models(ast, paths)
+    };
+    // A group test is not a row test in a block with local relations.
     let script = group_any_calls(ast, script);
+    let admitted = for_admission(ast, script);
+    // Check syntax before group conversion. An invalid group call must not
+    // prevent lowering the file's otherwise valid VALUES and relation lets.
+    let syntax = if script == result.script {
+        admitted
+    } else {
+        for_admission(ast, result.script)
+    };
     let authored = ast.get(script);
     let unsupported = |d: &Definition| match d {
         Definition::SourceDef(id) => !matches!(
             ast.get(*id).connector,
-            Expr::CallExpr(call) if _callee_name(ast,call) == _POSTGRES_TABLE
+            Expr::CallExpr(call) if SINGLE_FILE_CONNECTORS.contains(&_callee_name(ast, call).as_str())
         ),
-        Definition::SetRelationDef(_) => true,
         Definition::BlockRelationDef(id) => {
-            let block = ast.get(*id);
-            matches!(block.body, RelationBody::SetOperationBody(_))
-                || block
-                    .let_relations
+            let lets = &ast.get(*id).let_relations;
+            !lets.is_empty()
+                && _tree_nodes(ast, id.raw())
                     .iter()
-                    .any(|l| matches!(ast.get(*l).body, RelationBody::SetOperationBody(_)))
-                || (!block.let_relations.is_empty()
-                    && _tree_nodes(ast, id.raw())
-                        .iter()
-                        .any(|&n| ast.cast::<AnyExpr>(n).is_some()))
+                    .any(|&n| ast.cast::<AnyExpr>(n).is_some())
+                || lets
+                    .iter()
+                    .any(|item| walks_a_table(ast, ast.get(*item).body))
         }
         _ => false,
     };
-    if !authored
-        .definitions
-        .iter()
-        .any(|d| matches!(d, Definition::BlockRelationDef(_)))
-        || authored.definitions.iter().any(unsupported)
-        || unadmitted_syntax_diagnostics(ast, result.script, false, true, &SemanticHooksImpl)
+    if !authored.definitions.iter().any(|d| {
+        matches!(
+            d,
+            Definition::BlockRelationDef(_) | Definition::SetRelationDef(_)
+        )
+    }) || ast.get(admitted).definitions.iter().any(unsupported)
+        || unadmitted_syntax_diagnostics(ast, syntax, false, true, &SemanticHooksImpl)
             .iter()
             .any(|d| !matches!(d.code.as_str(), "PIE-S2345" | "PIE-S2347"))
     {
@@ -152,6 +184,7 @@ pub fn lower_file_relations(
             Definition::TableDef(id) => Some(ast.get(*id).name.clone()),
             Definition::QueryDef(id) => Some(ast.get(*id).name.clone()),
             Definition::BlockRelationDef(id) => Some(ast.get(*id).name.clone()),
+            Definition::SetRelationDef(id) => Some(ast.get(*id).name.clone()),
             _ => None,
         })
         .collect();
@@ -205,6 +238,7 @@ pub fn lower_file_relations(
             .expect("a closed statement");
         result.append_view(ast, &mut file, view, &mut errors);
     }
+    result.set_views(ast, &mut file, &mut errors);
     if !errors.is_empty() {
         errors.append(&mut result.unread);
         errors.sort_by(|a, b| source_order(a).cmp(&source_order(b)));
@@ -246,6 +280,11 @@ fn local_scope(
     let bodies =
         std::iter::once(block.body).chain(block.let_relations.iter().map(|id| ast.get(*id).body));
     for (reader, body) in (-1_i64..).zip(bodies) {
+        if let RelationBody::SetOperationBody(id) = body {
+            let operands = ast.get(id).operands.iter();
+            let names = operands.map(|operand| ast.get(*operand).relation_name.as_str());
+            edges.extend(names.filter_map(|name| Some((reader, *indexes.get(name)?))));
+        }
         let RelationBody::SelectBody(id) = body else {
             continue;
         };
@@ -296,6 +335,19 @@ fn bind_locals(
     scope: &BTreeMap<String, String>,
     start: &Span,
 ) -> RelationBody {
+    if let RelationBody::SetOperationBody(id) = body {
+        let mut node = ast.get(id).clone();
+        for operand in &mut node.operands {
+            let read = ast.get(*operand).clone();
+            if let Some(private) = scope.get(&read.relation_name) {
+                *operand = ast.push(SetOperand {
+                    relation_name: private.clone(),
+                    ..read
+                });
+            }
+        }
+        return RelationBody::SetOperationBody(ast.push(node));
+    }
     let RelationBody::SelectBody(id) = body else {
         return body;
     };
@@ -374,10 +426,172 @@ impl FileRelations {
                 self.values.insert(node.name.clone(), checked);
                 values_view(ast, file, &node, &self.prefix)
             }
-            View::SetRelationDef(_) => unreachable!("set bodies retain their admission diagnostic"),
+            // `set_views` writes it, once every relation that it can name is there.
+            View::SetRelationDef(id) => Definition::SetRelationDef(id),
         };
         file.definitions.push(relation);
     }
+
+    /// Each set operation as a table or query that selects every column of a source that stands
+    /// for the operation (`set_operations`).
+    fn set_views(&mut self, ast: &mut Ast, file: &mut Script, errors: &mut Vec<Arc<Diagnostic>>) {
+        let authored = std::mem::take(&mut file.definitions);
+        for definition in &authored {
+            let Definition::SetRelationDef(id) = *definition else {
+                file.definitions.push(*definition);
+                continue;
+            };
+            let set = ast.get(id).clone();
+            let body = ast.get(set.body).clone();
+            let Some(quantifier) = body.quantifier.filter(|_| body.operands.len() > 1) else {
+                errors.push(_diagnostic(
+                    &body.operator_span,
+                    "PIE-S2341",
+                    "Set operations require explicit ALL/DISTINCT and at least two authored \
+                     operands.",
+                ));
+                continue;
+            };
+            let first = self.sets.insert(set.name.clone());
+            let columns = set_columns(ast, &authored, &body);
+            let name = format!("{}set${}", self.prefix, set.name);
+            let places = set_operations::operation(body.kind, quantifier).map(|place| {
+                (
+                    body.operator_span.clone(),
+                    LiteralValue::Int(PyInt::from(place)),
+                )
+            });
+            let operands = (body.operands.iter())
+                .map(|operand| ast.get(*operand))
+                .map(|node| {
+                    let name = node.relation_name.as_str();
+                    (node.span.clone(), LiteralValue::Str(name.into()))
+                })
+                .collect::<Vec<_>>();
+            let arguments = (places.into_iter().chain(operands))
+                .map(|(span, value)| Expr::LiteralExpr(ast.push(LiteralExpr { span, value })))
+                .collect();
+            // A second definition of one name is one error, at its view.
+            if first {
+                push_source(
+                    ast,
+                    file,
+                    &body.operator_span,
+                    &name,
+                    None,
+                    FILE_SET,
+                    arguments,
+                );
+            }
+            let view = projection(ast, &set.span, &set.name, set.kind, name, columns);
+            file.definitions.push(view);
+        }
+    }
+}
+
+/// The names of the columns of a set operation, those of its first operand; none where that
+/// operand or a name is missing, which analysis reports.
+fn set_columns(ast: &Ast, definitions: &[Definition], body: &SetOperationBody) -> Vec<String> {
+    let mut first = body.operands.first().copied();
+    let mut seen = BTreeSet::new();
+    while let Some(operand) = first {
+        let name = &ast.get(operand).relation_name;
+        if !seen.insert(name) {
+            return Vec::new();
+        }
+        let named = |definition: &Definition| match definition {
+            Definition::SourceDef(id) => ast.get(*id).name == *name,
+            Definition::TableDef(id) => ast.get(*id).name == *name,
+            Definition::QueryDef(id) => ast.get(*id).name == *name,
+            Definition::SetRelationDef(id) => ast.get(*id).name == *name,
+            _ => false,
+        };
+        let items = match definitions.iter().find(|item| named(item)) {
+            Some(Definition::TableDef(id)) => &ast.get(*id).select_items,
+            Some(Definition::QueryDef(id)) => &ast.get(*id).select_items,
+            Some(Definition::SetRelationDef(id)) => {
+                let node: &SetRelationDef = ast.get(*id);
+                first = ast.get(node.body).operands.first().copied();
+                continue;
+            }
+            Some(Definition::SourceDef(id)) => {
+                let shape = ast.get(*id).shape_name.as_ref();
+                let shape = definitions.iter().find_map(|item| match item {
+                    Definition::ShapeDef(id) if Some(&ast.get(*id).name) == shape => Some(*id),
+                    _ => None,
+                });
+                let fields = shape.into_iter().flat_map(|id| ast.get(id).fields());
+                return fields.map(|field| ast.get(field).name.clone()).collect();
+            }
+            _ => return Vec::new(),
+        };
+        let mut names: Vec<String> = Vec::new();
+        for name in items
+            .iter()
+            .filter_map(|item| _projection_output_name(ast, *item))
+        {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        return names;
+    }
+    Vec::new()
+}
+
+/// A source of `connector` that names no table.
+fn push_source(
+    ast: &mut Ast,
+    file: &mut Script,
+    span: &Span,
+    name: &str,
+    shape_name: Option<String>,
+    connector: &str,
+    arguments: Vec<Expr>,
+) {
+    let callee = NameOrDotted::NameExpr(ast.push(NameExpr {
+        span: span.clone(),
+        name: connector.to_owned(),
+    }));
+    let connector = Expr::CallExpr(ast.push(CallExpr {
+        span: span.clone(),
+        callee,
+        arguments,
+        aggregate_order_by: Vec::new(),
+        by: None,
+    }));
+    file.definitions
+        .push(Definition::SourceDef(ast.push(SourceDef {
+            span: span.clone(),
+            name: name.to_owned(),
+            shape_name,
+            connector,
+        })));
+}
+
+/// The table or query `name` that selects `columns` of the relation `source`, each by its name.
+fn projection(
+    ast: &mut Ast,
+    span: &Span,
+    name: &str,
+    kind: ModuleDeclarationKind,
+    source: String,
+    columns: Vec<String>,
+) -> Definition {
+    let mut select_items = Vec::new();
+    for column in columns {
+        // Qualified: a constant of the file can have the name of a column.
+        let expression = Expr::DottedNameExpr(ast.push(DottedNameExpr {
+            span: span.clone(),
+            parts: vec![source.clone(), column.clone()],
+        }));
+        select_items.push(ast.push(SelectItem {
+            span: span.clone(),
+            alias: Some(column),
+            expression,
+        }));
+    }
+    select_from(ast, span.clone(), name, kind, source, select_items)
 }
 
 /// Use the authored header as the input schema of an identity projection.
@@ -420,26 +634,43 @@ fn values_view(
             name: name.clone(),
             items,
         })));
-    let callee = NameOrDotted::NameExpr(ast.push(NameExpr {
-        span: span.clone(),
-        name: FILE_VALUES.to_owned(),
-    }));
-    let connector = Expr::CallExpr(ast.push(CallExpr {
-        span: span.clone(),
-        callee,
-        arguments: Vec::new(),
-        aggregate_order_by: Vec::new(),
-    }));
-    file.definitions
-        .push(Definition::SourceDef(ast.push(SourceDef {
-            span: span.clone(),
-            name: name.clone(),
-            shape_name: Some(name.clone()),
-            connector,
-        })));
+    // The number of its rows, then the place of each column that is a key of them.
+    let body = ast.get(node.body);
+    let facts: Vec<usize> = std::iter::once(body.rows.len())
+        .chain(written_keys(ast, body))
+        .collect();
+    let arguments = (facts.into_iter())
+        .map(|fact| {
+            Expr::LiteralExpr(ast.push(LiteralExpr {
+                span: span.clone(),
+                value: LiteralValue::Int(PyInt::from(fact)),
+            }))
+        })
+        .collect();
+    push_source(
+        ast,
+        file,
+        &span,
+        &name,
+        Some(name.clone()),
+        FILE_VALUES,
+        arguments,
+    );
+    select_from(ast, span, &node.name, node.kind, name, select_items)
+}
+
+/// A table or query that selects `select_items` from the relation `source`.
+fn select_from(
+    ast: &mut Ast,
+    span: Span,
+    name: &str,
+    kind: ModuleDeclarationKind,
+    source: String,
+    select_items: Vec<Id<SelectItem>>,
+) -> Definition {
     let from_clause = SelectFrom::FromClause(ast.push(FromClause {
         span: span.clone(),
-        source_name: name,
+        source_name: source,
         binding_name: None,
     }));
     let body = ast.push(SelectBody {
@@ -459,15 +690,8 @@ fn values_view(
         naming_declarations: Vec::new(),
         join_filters: Vec::new(),
     });
-    match _relation_block_view(
-        ast,
-        span,
-        &node.name,
-        node.kind,
-        RelationBody::SelectBody(body),
-        &[],
-    )
-    .expect("a projection of the declared header")
+    match _relation_block_view(ast, span, name, kind, RelationBody::SelectBody(body), &[])
+        .expect("a projection of the declared header")
     {
         View::TableDef(id) => Definition::TableDef(id),
         View::QueryDef(id) => Definition::QueryDef(id),

@@ -137,6 +137,28 @@ fn streams(variable: &str, fixture: &str) -> Vec<Stream> {
     out
 }
 
+#[test]
+fn saved_set_binary_preserves_null_empty_and_non_utf8() {
+    use arrow_array::{ArrayRef, BinaryArray, RecordBatch};
+    use std::sync::Arc;
+
+    let values = BinaryArray::from(vec![Some(&b"\0\xff"[..]), None, Some(&b""[..])]);
+    let batch = RecordBatch::try_from_iter([("b", Arc::new(values) as ArrayRef)]).expect("batch");
+    let mut writer =
+        arrow_ipc::writer::StreamWriter::try_new(Vec::new(), &batch.schema()).expect("writer");
+    writer.write(&batch).expect("write");
+    let whole = writer.into_inner().expect("stream");
+    for (at, rows) in [(0, 3), (1, 2)] {
+        let encoded = rewrite(&whole, Some((at, rows))).expect("saved batch");
+        let mut reader = StreamReader::try_new(Cursor::new(encoded), None).expect("reader");
+        assert_eq!(
+            reader.next().expect("batch").expect("read"),
+            batch.slice(at, rows)
+        );
+        assert!(reader.next().is_none());
+    }
+}
+
 /// A generated list column sliced before its last row (lead ruling R-W9-48 5b). The C stream
 /// import `encode_ipc` reads through cuts a slice's own buffers at its end, but a list's values
 /// come in whole; Arrow C++ then sends the parent's bytes up to the 8-byte padding of a

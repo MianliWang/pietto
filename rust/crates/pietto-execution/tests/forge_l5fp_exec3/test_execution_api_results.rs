@@ -205,7 +205,7 @@ fn test_the_schema_path_reuses_the_stored_output_and_arrow_owners() {
         }),
         "postgres_rows",
         vec!["fixture".to_owned(), "pg_catalog".to_owned()],
-        false,
+        pietto_exec::_project::project_execution::Verify::Trust,
         Arc::new(pietto_exec::_project::project_execution::ExecutionLimits::default()),
         "stable",
         None,
@@ -236,6 +236,7 @@ fn test_the_schema_path_reuses_the_stored_output_and_arrow_owners() {
         route: r.route.clone(),
         postgres_adbc_deployment: r.postgres_adbc_deployment.clone(),
         postgres_deployment: r.postgres_deployment.clone(),
+        proven: Default::default(),
     };
     let Err(error) = result_schema(&bare) else {
         panic!("a schema without an output")

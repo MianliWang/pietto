@@ -7,7 +7,8 @@
     if emission.status == "VERIFIED":
         document = json.loads(emission.document)
 
-compile_all_sql() is the ``--all`` batch. Each call returns the status and the
+compile_all_sql() is the ``--all`` batch, and compile_request() (alpha) compiles a query
+over one model written as a JSON document (docs/spec/request-v1.md). Each call returns the status and the
 exact stdout bytes of that command with the same arguments. lineage() returns
 the bytes of ``pietto explain --lineage ... --format json`` (alpha,
 docs/spec/lineage-v1.md). A wrong Python
@@ -27,7 +28,13 @@ from dataclasses import dataclass
 
 from pietto import _native
 
-__all__ = ("SqlEmission", "compile_all_sql", "compile_sql", "lineage")
+__all__ = (
+    "SqlEmission",
+    "compile_all_sql",
+    "compile_request",
+    "compile_sql",
+    "lineage",
+)
 
 # The command's exit codes (docs/spec/python-compile-api-v1.md).
 _STATUSES = {0: "VERIFIED", 1: "BLOCKED", 2: "INPUT_REJECTED"}
@@ -51,14 +58,16 @@ def compile_sql(
     dialect: str,
     emission_contract: str,
     literal_policy: str = "preserve",
-    rewrite_rules: str = "off",
+    rewrite_rules: str = "v2",
     constants: Mapping[str, str] | None = None,
 ) -> SqlEmission:
-    """Compile one ``table`` or ``query``, as ``emit-sql --project`` does.
-    ``constants`` holds the ``--set`` value of each top-level constant to
-    change, as that option's text."""
+    """Compile one ``table`` or ``query``, or for ``kind="check"`` the statements
+    of one data rule, or of the rules that the table or query ``name`` relies
+    on, as ``emit-sql --project`` does. ``constants`` holds the ``--set`` value
+    of each top-level constant to change, as that option's text."""
     return _emit(
         project,
+        None,
         *_settings(constants),
         module=module,
         kind=kind,
@@ -79,18 +88,54 @@ def compile_all_sql(
     kind: str | None = None,
     name: str | None = None,
     literal_policy: str = "preserve",
-    rewrite_rules: str = "off",
+    rewrite_rules: str = "v2",
     constants: Mapping[str, str] | None = None,
 ) -> SqlEmission:
-    """Compile every module-level table and query, exported or not, that the
-    given exact selectors match, as ``emit-sql --project ... --all`` does.
+    """Compile every module-level table and query, exported or not, and every
+    declared ``check``, or for ``kind="check"`` every data rule, that the
+    given exact selectors match, as ``emit-sql --project ... --all`` does. A
+    ``name`` that no rule has selects the tables and queries of that name for
+    ``kind="check"`` and gives the rules that each relies on.
     ``constants`` is compile_sql()'s."""
     selectors = {"module": module, "kind": kind, "name": name}
     return _emit(
         project,
+        None,
         "--all",
         *_settings(constants),
         **{key: value for key, value in selectors.items() if value is not None},
+        dialect=dialect,
+        emission_contract=emission_contract,
+        literal_policy=literal_policy,
+        rewrite_rules=rewrite_rules,
+    )
+
+
+def compile_request(
+    project: str | os.PathLike[str],
+    *,
+    request: str | os.PathLike[str] | bytes,
+    dialect: str,
+    emission_contract: str,
+    literal_policy: str = "preserve",
+    rewrite_rules: str = "v2",
+    constants: Mapping[str, str] | None = None,
+) -> SqlEmission:
+    """Compile the query that a ``pietto.request.v1`` document asks of a model (alpha), as
+    ``emit-sql --project ... --request`` does. ``request`` is the path of the document or its
+    bytes, which the command reads as standard input. ``constants`` is compile_sql()'s."""
+    path = "-"
+    if not isinstance(request, bytes):
+        named = os.fspath(request)
+        if not isinstance(named, str):
+            raise TypeError("request must be a str or os.PathLike[str] path or bytes")
+        # "-" is standard input to the command, and a file here.
+        path = str.__str__(named) if named != path else os.path.join(".", named)
+    return _emit(
+        project,
+        request if isinstance(request, bytes) else None,
+        *_settings(constants),
+        request=path,
         dialect=dialect,
         emission_contract=emission_contract,
         literal_policy=literal_policy,
@@ -114,7 +159,13 @@ def _settings(constants: Mapping[str, str] | None) -> list[str]:
     return settings
 
 
-def _emit(project: str | os.PathLike[str], *flags: str, **options: str) -> SqlEmission:
+def _emit(
+    project: str | os.PathLike[str],
+    stdin: bytes | None,
+    /,
+    *flags: str,
+    **options: str,
+) -> SqlEmission:
     root = os.fspath(project)
     if not isinstance(root, str):
         raise TypeError("project must be a str or os.PathLike[str] path")
@@ -127,7 +178,7 @@ def _emit(project: str | os.PathLike[str], *flags: str, **options: str) -> SqlEm
         arguments.append(f"--{key.replace('_', '-')}=" + str.__str__(value))
     arguments.append("--format=json")
     exit_code, stdout, _, _ = _native.run_project_emit_sql(
-        arguments, shutil.get_terminal_size().columns
+        arguments, shutil.get_terminal_size().columns, stdin
     )
     return SqlEmission(_STATUSES[exit_code], stdout)
 
@@ -163,5 +214,7 @@ def lineage(
         if not isinstance(text, str):
             raise TypeError("path must be a str or os.PathLike[str] path")
         arguments += ["--", str.__str__(text)]
-    _, chunks = _native.cli_main(arguments, shutil.get_terminal_size().columns, None)
+    end, chunks = _native.cli_main(arguments, shutil.get_terminal_size().columns, None)
+    if isinstance(end, str):
+        raise RuntimeError(end)
     return b"".join(data for kind, data, _ in chunks if kind != 2)

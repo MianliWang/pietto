@@ -5,7 +5,8 @@
 //! scenarios (operations with their outcome and the progress after each),
 //! `prepare_refined_execution` and `attempt_clock` over scripted replies. The oracle facts are
 //! `tools/exec2/dump_enumeration.py` (191f0eed); `PIETTO_ENUMERATION=<file>` reads another dump.
-//! The fixtures' MySQL facts hold the statement's optimizer hint, added by hand.
+//! The fixtures' MySQL facts hold the statement's optimizer hint, and the `batch_bytes` facts
+//! `REFINEMENT_BATCH_LIMIT`, added by hand.
 #![allow(clippy::arc_with_non_send_sync)] // syntax holds non-Sync plan values; the test is single-threaded
 
 use std::path::PathBuf;
@@ -386,6 +387,7 @@ fn limits(value: &Value) -> ExecutionLimits {
             Value::Float(x) => *x,
             other => int(other) as f64,
         },
+        second_run: true,
     }
 }
 
@@ -446,12 +448,14 @@ fn run(query: &Arc<RefinedQuery>, route: &str, observed: &Value, ops: &[Value]) 
             "request" => {
                 let p = live(&stream, "request_page")?.request_page(None, None)?;
                 pages.push(p.clone());
+                let sql = std::str::from_utf8(&p.native.sql).expect("UTF-8");
+                let sql = crate::recorded_orders::plain(sql);
                 Ok(arr(vec![
                     text("page"),
                     num(p.ordinal),
                     text(&format!(
                         "sha256:{}",
-                        pyvalue::hashlib::sha256_hexdigest(&p.native.sql)
+                        pyvalue::hashlib::sha256_hexdigest(sql.as_bytes())
                     )),
                     arr(p.native.arguments.iter().map(|a| text(&repr(a))).collect()),
                     num(p.native.uses.len() as i64),
@@ -547,6 +551,7 @@ fn refined(query: &Arc<RefinedQuery>, family: &str, route: &str) -> Vec<Value> {
                     refinement: request.refinement.clone(),
                     live_r2: None,
                     clock: Some(clock.to_owned()),
+                    proven: Default::default(),
                 };
                 facts.push(match verify_refined_execution(&changed, None) {
                     Ok(()) => arr(vec![text("ok")]),
@@ -557,6 +562,7 @@ fn refined(query: &Arc<RefinedQuery>, family: &str, route: &str) -> Vec<Value> {
         Err(e) => facts.push(raised("prepare", &e)),
     }
     let request = |clock: Option<&str>| RefinedExecutionRequest {
+        proven: Default::default(),
         execution: Arc::new(ExecutionRequest {
             artifact: query.original.clone(),
             contract: Some(query.output.contract.clone()),
@@ -571,6 +577,7 @@ fn refined(query: &Arc<RefinedQuery>, family: &str, route: &str) -> Vec<Value> {
             route: route.into(),
             postgres_adbc_deployment: None,
             postgres_deployment: None,
+            proven: Default::default(),
         }),
         refinement: query.clone(),
         live_r2: None,
@@ -685,7 +692,7 @@ fn compare_fact(
 #[test]
 fn enumeration_matches_the_oracle() {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let corpus = manifest.join("tests/fixtures/corpus/project");
+    let corpus = crate::recorded_orders::tree(&manifest.join("tests/fixtures/corpus/project"));
     let path = std::env::var("PIETTO_ENUMERATION").map_or_else(
         |_| manifest.join("tests/fixtures/enumeration.jsonl"),
         PathBuf::from,

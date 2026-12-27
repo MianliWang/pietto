@@ -219,8 +219,16 @@ impl PyDecimal {
         (u8::from(self.negative), self.digits.bytes().map(|b| b - b'0').collect(), self.exponent)
     }
 
-    fn is_zero(&self) -> bool {
+    /// Whether it is 0, of either sign.
+    #[must_use]
+    pub fn is_zero(&self) -> bool {
         &*self.digits == "0"
+    }
+
+    /// `-d` without rounding to a context: a zero has no sign.
+    #[must_use]
+    pub fn negated(&self) -> Self {
+        Self { negative: !self.negative && !self.is_zero(), ..self.clone() }
     }
 
     /// `format(d, "f")`: every digit, no exponent; `-0` keeps its sign.

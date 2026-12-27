@@ -3,21 +3,19 @@
 //! and hash are Python's; an `id()` is the identity the exporter keys by (a literal's AST node
 //! index, a request's or its use's `Arc` pointer).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use indexmap::IndexMap;
 use pietto_project_base::_project::project_compiled_schema::{
-    Address, Description, MEMBERS, Record, SchemaError, Value, fields_of,
+    Address, Description, MEMBERS, Record, Records, SchemaError, Value, fields_of,
 };
 use pietto_project_base::moved::_project::project_compiled_verification::RELATIONS;
+use pietto_project_core::_project::model::CompiledProjectInput;
 use pietto_project_core::_project::project_single_match::ProjectSingleMatchRequest;
 
 use super::{R, fail, key, key_error};
-use crate::_project::project_compiled_verification::{
-    MEMBER_KINDS, verify_description, verify_retained_export,
-};
-use crate::ports::ExecArtifactPort;
+use crate::_project::project_compiled_verification::{MEMBER_KINDS, verify_retained_export};
 
 /// One exported component: the exporter's identity maps `merge_retained_components` reads and
 /// its description.
@@ -26,7 +24,7 @@ pub struct RetainedComponent {
     pub literals: IndexMap<usize, Address>,
     pub requests: IndexMap<usize, Address>,
     pub match_uses: IndexMap<usize, Address>,
-    pub description: Description,
+    pub description: Arc<Description>,
 }
 
 fn s(text: &str) -> Value {
@@ -76,10 +74,7 @@ fn remap(value: &Value, translated: &HashMap<Address, Address>) -> R<Value> {
 }
 
 /// The keys of one component's records (py lines 3077-3214).
-fn component_keys(
-    component: &RetainedComponent,
-    records: &IndexMap<Address, Record>,
-) -> R<HashMap<Address, Value>> {
+fn component_keys(component: &RetainedComponent, records: &Records) -> R<HashMap<Address, Value>> {
     let mut keys: HashMap<Address, Value> = HashMap::new();
     for record in records.values() {
         if record.address.kind == "declaration" {
@@ -248,11 +243,11 @@ fn component_keys(
 /// py: line 3050: merge exact shared declarations/uses, preserving each retained sibling. Only
 /// the selected component (the first) contributes transport slots, target premises, native
 /// layout and emitted requirements.
-pub fn merge_retained_components<E: ExecArtifactPort>(
+pub fn merge_retained_components(
     components: &[RetainedComponent],
     requests: &[Arc<ProjectSingleMatchRequest>],
-    exec: &E,
-) -> R<Description> {
+    check: Arc<dyn pietto_project_core::ports::DescriptionCheck>,
+) -> R<Arc<CompiledProjectInput>> {
     const IGNORED: [&str; 12] = [
         "entry",
         "target",
@@ -268,21 +263,19 @@ pub fn merge_retained_components<E: ExecArtifactPort>(
         "requirement_link",
     ];
     let mut global_keys: HashMap<Value, Address> = HashMap::new();
-    let mut global_records: IndexMap<Address, Record> = IndexMap::new();
+    let mut global_records: IndexMap<Address, Arc<Record>> = IndexMap::new();
     let mut counts: HashMap<String, i64> = HashMap::new();
     let mut projections: Vec<HashMap<Address, Address>> = Vec::new();
     let mut request_ids: HashMap<usize, Address> = HashMap::new();
     let mut retained = Vec::new();
     for (position, component) in components.iter().enumerate() {
-        let records: IndexMap<Address, Record> = (component.description.records())
-            .map(|r| (r.address.clone(), r.clone()))
-            .collect();
+        let records = component.description.by_address();
         let keys = component_keys(component, &records)?;
-        let kept: Vec<&Record> = (records.values())
+        let kept: Vec<&Record> = (records.values().map(Arc::as_ref))
             .filter(|r| position == 0 || !IGNORED.contains(&r.address.kind.as_str()))
             .collect();
         let mut translated: HashMap<Address, Address> = HashMap::new();
-        let mut new = Vec::new();
+        let mut new = HashSet::new();
         for record in &kept {
             let key = keys.get(&record.address).cloned().unwrap_or_else(|| {
                 t(vec![
@@ -301,7 +294,7 @@ pub fn merge_retained_components<E: ExecArtifactPort>(
             *count += 1;
             global_keys.insert(key, address.clone());
             translated.insert(record.address.clone(), address);
-            new.push(record.address.clone());
+            new.insert(record.address.clone());
         }
         for record in &kept {
             let address = translated[&record.address].clone();
@@ -326,7 +319,7 @@ pub fn merge_retained_components<E: ExecArtifactPort>(
                         *last = Value::Int(count);
                     }
                 }
-                global_records.insert(address.clone(), Record { address, values });
+                global_records.insert(address.clone(), Arc::new(Record { address, values }));
             } else {
                 let expected = global_records.get(&address).ok_or_else(key_error)?;
                 let n = values.len();
@@ -393,10 +386,10 @@ pub fn merge_retained_components<E: ExecArtifactPort>(
     values[4] = t(retained.into_iter().map(Value::Address).collect());
     global_records.insert(
         selected.address.clone(),
-        Record {
+        Arc::new(Record {
             address: selected.address.clone(),
             values,
-        },
+        }),
     );
     let members = MEMBERS
         .iter()
@@ -416,12 +409,12 @@ pub fn merge_retained_components<E: ExecArtifactPort>(
         query: selected.address.clone(),
         members,
     };
-    verify_description(&result, exec)?;
-    verify_retained_export(&result, primary, requests)?;
-    Ok(result)
+    let root = CompiledProjectInput::new(Arc::new(result), check)?;
+    verify_retained_export(&root.description, primary, requests)?;
+    Ok(root)
 }
 
 /// `sum(a.kind in RELATIONS - {"source"} for a in global_records)`.
-fn global_keys_relations(records: &IndexMap<Address, Record>) -> i64 {
+fn global_keys_relations(records: &IndexMap<Address, Arc<Record>>) -> i64 {
     records.keys().filter(|a| unit_kind(&a.kind)).count() as i64
 }

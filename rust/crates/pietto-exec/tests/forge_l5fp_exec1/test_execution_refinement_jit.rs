@@ -8,11 +8,12 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use pietto_emit::_project::project_premise_proof::POSTGRES_COLLATIONS_SQL;
 use pietto_emit::_project::project_sql_emission_cli::{_emit_owner, _prepare_emission_context};
 use pietto_emit::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome;
 use pietto_exec::_project::project_execution::{
     CompiledExecution, ExecutionLimits, PIN_CHECK, PostgresAccess, PostgresDeploymentPremise,
-    prepare_compiled_execution, prepare_execution,
+    Verify, prepare_compiled_execution, prepare_execution,
 };
 use pietto_exec::_project::project_execution_postgres::PostgresExecution;
 use pietto_exec::_project::project_execution_postgres_adbc_native::{CONTEXT_SQL, JIT_OFF_SQL};
@@ -63,7 +64,7 @@ const CATALOG_TYPES: &[(&str, &[u32])] = &[
         &[20, 25, 25, 25, 25, 20, 16, 16, 25, 20, 25, 20, 16],
     ),
     ("attributes", &[23, 25, 20, 20, 25, 25]),
-    ("temporal_attributes", &[25, 20, 23]),
+    ("column_types", &[25, 20, 23, 25, 25]),
     ("children", &[20, 23, 16]),
     ("rewrite", &[20, 25, 25, 16, 25, 25]),
     (
@@ -207,6 +208,18 @@ fn catalog() -> Vec<Answer> {
                 big(20),
                 big(0),
                 text(""),
+                Cell::Null,
+            ]],
+        ),
+        (
+            "column_types",
+            vec!["50000"],
+            5,
+            vec![vec![
+                text("id"),
+                big(20),
+                big(-1),
+                text("bigint"),
                 Cell::Null,
             ]],
         ),
@@ -442,12 +455,7 @@ fn world(artifact: &Artifact, port: u16) -> World {
             id_cols("__pietto_source_0"),
         ),
         (
-            "SELECT a.attname,c.collname FROM pg_catalog.pg_attribute AS a JOIN pg_catalog.pg_collation AS c ON c.oid=a.attcollation WHERE a.attrelid=$1::regclass AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum".to_owned(),
-            None,
-            rows(2, vec![]),
-        ),
-        (
-            "SELECT a.attname::text,c.collname::text FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_collation c ON c.oid=a.attcollation WHERE a.attrelid=$1::regclass AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum".to_owned(),
+            POSTGRES_COLLATIONS_SQL.replace("$1::oid", "$1::regclass"),
             None,
             rows(2, vec![]),
         ),
@@ -550,7 +558,7 @@ fn premise(a: &Arc<PostgresAccess>, artifact: &Artifact) -> Arc<PostgresDeployme
         route: "postgres_rows".to_owned(),
         profile: "finite_pg_v1".to_owned(),
         basis: "EXPLICIT_MANAGED_DEPLOYMENT_PREMISE".to_owned(),
-        verify_keys: false,
+        verify: Verify::Trust,
     })
 }
 
@@ -622,6 +630,7 @@ fn refined_owner(port: u16, route: &str) -> PostgresExecution {
             refinement: query.clone(),
             live_r2: None,
             clock: None,
+            proven: Default::default(),
         });
         verify_refined_execution(&request, None).expect("a refined request");
         request
@@ -785,12 +794,13 @@ fn test_psycopg_query_and_separate_guard_keep_the_server_jit_up_to_the_limit() {
     assert!(!server.sql().iter().any(|s| s.as_bytes() == rendered));
 
     // The guard's own statement stores each step of the side whose rows it counts, with every
-    // column of the step before, so a long chain passes the limit and none doubles.
+    // column that a later step reads, so a long chain passes the limit and none doubles.
     let chain: String = (1..=60)
         .map(|step| format!("    let a{step} = a{} + id\n", step - 1))
         .collect();
+    let all: String = (0..=60).map(|step| format!(" + a{step}")).collect();
     let long = format!(
-        "table steps:\n    from rhs\n    let a0 = id % 1000\n{chain}    select:\n        id = a60\n        key\n{}",
+        "table steps:\n    from rhs\n    let a0 = id % 1000\n{chain}    select:\n        id = id{all}\n        key\n{}",
         DIRECT.replace("let r = rhs", "let r = steps")
     );
     let binding = compiled(&bag(), None);

@@ -57,6 +57,7 @@ _INSERTS = (
     "x || y", "count(distinct x)", "a <> b", "-- note", "asof join t on a", "let x = 1;",
     "qualify: x", "values(1, 2)", "WITH x AS (", "Null", "from (select 1)", "export *",
     "import a.b: *", "sum([o.x for o in c])", "rank() over (order by x)", "within group",
+    "group by a, rollup(b, c)", "group by grouping sets((a, b), (a), ())", "group by cube(a, ",
     "const x = 1", "x: Int = ", "select distinct:", "asof left join t as p on a",
     "asof inner join t by k", "(with x as y)", "count_distinct((a, b))", "unnest(x)", "é = 1",
 )  # fmt: skip

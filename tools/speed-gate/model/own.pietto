@@ -1,0 +1,25 @@
+# People and their visits. The columns that a program tests say the same thing: a server that multiplies
+# their shares expects one row where 20,000 come.
+export shape Person, shape Visit
+
+# table people
+shape Person:
+    person_id: Int
+    city: Text  # 20
+    region: Text  # 20
+    country: Text  # 20
+    zone: Text  # 20
+    person_key = unique(person_id)
+
+# table visits
+shape Visit:
+    visit_id: Int
+    person_id: Int
+    day: Date
+    campaign: Text  # 20
+    channel: Text  # 20
+    device: Text  # 20
+    status: Text  # 20
+    segment: Text  # 20
+    amount: Int
+    visit_key = unique(visit_id)

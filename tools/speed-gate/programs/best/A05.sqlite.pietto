@@ -1,0 +1,16 @@
+from "binding.pietto" import source events
+
+query ranked:
+    from events
+    select:
+        user_id
+        event_id
+        event_time
+        kind
+        n = row_number() window(partition by user_id order by event_time desc, event_id desc, ingest_id)
+
+query a05:
+    from ranked
+    where n == 1
+    select user_id, event_id, event_time, kind
+    order by user_id

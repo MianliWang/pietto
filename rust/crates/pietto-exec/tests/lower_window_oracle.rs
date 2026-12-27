@@ -14,6 +14,9 @@ use pietto_emit::py::{
     EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome,
     SQLSelectOrSQLRowQueryOrSQLJoinQuery as Q,
 };
+use pietto_exec::_project::project_refinement_order::{
+    CoordinateAddress as Address, integer_coordinate,
+};
 use pietto_exec::_project::project_refinement_rendering::{
     Relation, Select, Source, Statement, render,
 };
@@ -64,7 +67,7 @@ fn lower_window_matches_the_oracle() {
         vec!["k1".into(), "k2".into()],
     ];
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let corpus = manifest.join("tests/fixtures/corpus/project");
+    let corpus = crate::recorded_orders::tree(&manifest.join("tests/fixtures/corpus/project"));
     let data = std::fs::read_to_string(manifest.join("tests/fixtures/lower_window.jsonl"))
         .expect("fixture");
     let (mut cells, mut failures) = (0, Vec::new());
@@ -109,6 +112,9 @@ fn lower_window_matches_the_oracle() {
                             "rel",
                             "a",
                             keys,
+                            &(0..keys.len() as i64)
+                                .map(|k| Arc::new(integer_coordinate(Address::Int(k), 0, 1)))
+                                .collect::<Vec<_>>(),
                             "p_",
                             false,
                         ) {
@@ -123,13 +129,14 @@ fn lower_window_matches_the_oracle() {
                                             alias: "a".to_owned(),
                                         }))),
                                     )),
-                                    recursive: false,
                                 });
                                 let artifact = Artifact::EmissionArtifact(emitted.clone());
                                 match render(&statement, &artifact, &[], None, None) {
                                     Ok(native) => format!(
                                         "[{:?}]",
-                                        String::from_utf8(native.sql).expect("UTF-8")
+                                        crate::recorded_orders::plain(
+                                            std::str::from_utf8(&native.sql).expect("UTF-8")
+                                        )
                                     ),
                                     Err(error) => format!(
                                         "[\"render\",{:?},{:?}]",

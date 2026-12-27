@@ -166,6 +166,8 @@ pub enum Kind {
     Decimal256,
     Date,
     Timestamp,
+    Instant,
+    Duration,
     UUID,
     Nested,
 }
@@ -183,6 +185,8 @@ impl Kind {
             Self::Decimal256 => "Decimal256",
             Self::Date => "Date",
             Self::Timestamp => "Timestamp",
+            Self::Instant => "Instant",
+            Self::Duration => "Duration",
             Self::UUID => "UUID",
             Self::Nested => "nested",
         }
@@ -330,6 +334,10 @@ pub fn kind(data_type: &DataType) -> Option<Kind> {
         DataType::Decimal256(..) => Some(Kind::Decimal256),
         DataType::Date32 => Some(Kind::Date),
         DataType::Timestamp(unit, None) if unit == "us" => Some(Kind::Timestamp),
+        DataType::Timestamp(unit, Some(zone)) if unit == "us" && zone == "UTC" => {
+            Some(Kind::Instant)
+        }
+        DataType::Duration(unit) if unit == "us" => Some(Kind::Duration),
         DataType::Uuid => Some(Kind::UUID),
         DataType::List(item)
             if item.name == "item"

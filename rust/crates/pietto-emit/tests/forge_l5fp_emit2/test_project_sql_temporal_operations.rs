@@ -49,16 +49,7 @@ fn test_q3_temporal_carriers_reject_a_non_reviewed_storage_shape() {
     for value in [&carrier, &date] {
         assert_eq!(grouping_problem(value), mismatch, "{}", value.tag);
         for function in ["count", "min"] {
-            let problem = resolved_argument_problem(
-                function,
-                true,
-                Some(value),
-                "postgres",
-                false,
-                false,
-                false,
-                false,
-            );
+            let problem = resolved_argument_problem(function, true, Some(value), "postgres", false);
             assert_eq!(problem, mismatch, "{function} {}", value.tag);
         }
         assert_eq!(

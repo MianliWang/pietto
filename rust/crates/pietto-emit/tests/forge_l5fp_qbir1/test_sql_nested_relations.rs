@@ -211,8 +211,8 @@ fn test_collect_ordinal_stays_outside_the_terminal_columns() {
     assert_eq!(
         sql(&rendered),
         baseline.replace(
-            "\"p1\" (\"c0\") AS (SELECT \"t0\".\"c0\" AS \"c0\" FROM",
-            "\"p1\" (\"c0\", \"c1\") AS (SELECT \"t0\".\"c0\" AS \"c0\", ROW_NUMBER() OVER \
+            "\"p1\" AS (SELECT \"t0\".\"c0\" AS \"c0\" FROM",
+            "\"p1\" AS (SELECT \"t0\".\"c0\" AS \"c0\", ROW_NUMBER() OVER \
              (ORDER BY \"t0\".\"c1\" DESC, \"t0\".\"c2\" ASC) AS \"c1\" FROM",
         )
     );
@@ -1036,6 +1036,8 @@ fn test_a_corrupted_nested_artifact_is_never_published() {
             blockers: outcome.blockers.clone(),
             cli_errors: outcome.cli_errors.clone(),
             family: outcome.family.clone(),
+            written: Default::default(),
+            changed: Default::default(),
         });
         let published = public(&forged);
         assert_eq!(text(field(&published, "status")), "BLOCKED", "{corruption}");

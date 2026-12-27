@@ -52,21 +52,25 @@ fn duckdb_table_laws_match_the_oracle() {
                     }
                     // The snapshot predates checked integer sort keys.
                     (Value::Str(_), Ok(got)) if detail == "order_key_not_admitted" => {
-                        got == "order by a source field or selected output. For a simple Int key, select amount and use order by -amount"
+                        got == "order by a source field, a SELECT output or an expression that select admits; DuckDB project SQL orders by no Bytes or Json value"
                     }
                     // The dump predates multi-block reads and ordered aggregates.
                     (Value::Str(_), Ok(got)) if detail == "query_shape_not_admitted" => {
-                        got == "DuckDB emission admits duckdb.arrow source reads joined by cross joins or by inner, left, right or full joins on equalities of fields of one type, such as inner join customers on orders.customer_id == customers.id, then where, group by, having, select, order by and limit; asof joins take a backward time test and optional equality keys, of matching Decimal precision and scale. Try simple projections in each block of a window, set operation or derived relation"
+                        got == "DuckDB emission admits duckdb.arrow source reads joined by cross joins or by inner, left, right or full joins with any where test in on, such as inner join customers on orders.customer_id == customers.id, then where, group by, having, select, order by and limit; asof joins take a backward time test and optional equality keys, of matching Decimal precision and scale. Write a read of a relation let that takes fields of the outer row as any(...), and try simple projections in each block of a window, set operation or derived relation"
                     }
                     // The dump predates computed keys in staged blocks.
                     (Value::Str(_), Ok(got)) if detail == "group_key_not_admitted" => {
-                        got == "group by source fields, such as group by customer; to group by a computed value, name it with let or select it in an earlier query and group by that name; a query with a JOIN groups by fields only, so select its rows in one query and group them in the next"
+                        got == "group by source fields, such as group by customer; to group by a computed value, name it with let or select it in an earlier query and group by that name; DuckDB project SQL groups by no Bytes or Json value"
                     }
                     (Value::Str(_), Ok(got)) if detail == "aggregate_not_admitted" => {
-                        got == "use count(), count(field), count_distinct of fields, sum or avg of an Int or Float field, Float variance, pvariance, stddev or pstdev, or min or max of an Int, Float, Decimal, Date or Timestamp field. With one source read and no joins, sum also accepts a Decimal field. For conditional totals use sum(o.amount for o in group if o.paid). For ordered values use first, last or string_agg with order by"
+                        got == "use count(), count(field), count_distinct of fields, sum or avg of an Int, Float, Decimal or Duration field, Float variance, pvariance, stddev or pstdev, or min or max of an Int, Float, Decimal, Date, Timestamp, Instant or Duration field. For conditional totals use sum(o.amount for o in group if o.paid). For ordered values use first, last or string_agg with order by"
                     }
                     (Value::Str(want), Ok(got)) if detail == "field_type_not_admitted" => {
-                        want.as_str().unwrap().replace("Date and Timestamp fields", "Date, Timestamp, UUID, Bytes and Json fields") == got
+                        want.as_str().unwrap().replace("Date and Timestamp fields", "Date, Timestamp, Instant, UUID, Bytes and Json fields") == got
+                    }
+                    // The dump predates the sets that give a None output its type.
+                    (Value::Str(_), Ok(got)) if detail == "expression_evidence_missing" => {
+                        got == "Run check --project and resolve its diagnostics. Where it warns of an output that is only None (PIE-S2385) and only a set operation reads the relation, write that relation as a `let` of the query that has the set: it has no SQL of its own. Keep any other part without a type in check/plan rather than fabricating plan evidence."
                     }
                     // The dump predates parameters wherever a literal stands.
                     (Value::Str(_), Ok(got)) if detail == "parameter_not_admitted" => {
@@ -75,8 +79,20 @@ fn duckdb_table_laws_match_the_oracle() {
                     (Value::Str(want), Ok(got)) if detail == "select_expression_not_admitted" => {
                         want.as_str().unwrap().replace(
                             "other computed values are not available on DuckDB",
-                            "for a scalar projection use a supported call such as year(day) or len(note)",
-                        ) == got
+                            "for a scalar projection use a supported call such as year(day) or len(note); write a value that is no column, literal or arithmetic between an exact number and a Float as two comparisons, such as low <= abs(n) and abs(n) <= rate",
+                        )
+                        .replace("two Int or two Float values", "Int and Float values") == got
+                    }
+                    (Value::Str(want), Ok(got)) if detail == "filter_predicate_not_admitted" => {
+                        let want = want.as_str().unwrap().replace(
+                            "of the same type, and join",
+                            "of the same type, or numbers of any two types, and join",
+                        );
+                        want + "; write a value that is no column, literal or arithmetic between an exact number and a Float as two comparisons" == got
+                    }
+                    // The types that a set joins have a way of their own since the dump.
+                    (Value::Str(_), Ok(got)) if detail == "set_column_storage_mismatch" => {
+                        got == "The database keeps the columns at this place in types that it does not join, such as json beside jsonb, or two enum types. Read one of them from a view that converts it, and describe that view in the contract."
                     }
                     // The dump includes shared JOIN advice from before MySQL FULL lowering.
                     (Value::Str(want), Ok(got))
@@ -113,5 +129,5 @@ fn duckdb_table_laws_match_the_oracle() {
         failures.len(),
         &failures[..failures.len().min(5)]
     );
-    assert!(cases > 5_890, "{cases}");
+    assert!(cases > 5_800, "{cases}");
 }

@@ -11,6 +11,8 @@
     clippy::enum_variant_names
 )] // Python names kept (RS-6)
 
+use pietto_semantic::semantic::grouping_sets::{is_flag, sets_of};
+
 /// py: `_project/project_sql_plan_aggregation.py:98`
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub enum GroupKey {
@@ -103,6 +105,7 @@ impl std::hash::Hash for ProjectSQLAggregationAuthority {
 
 /// The joined-QUALIFY branch of `authority`.
 fn joined_authority(
+    ast: &pietto_ast::ast_nodes::Ast,
     entry: &pietto_qbir::_project::project_query_block_ir::ProjectIRCompletedQueryBlockOutput,
     root: &pietto_project_core::_project::project_joined_qualify::ProjectConcreteJoinedQualify,
 ) -> Option<std::sync::Arc<ProjectSQLAggregationAuthority>> {
@@ -154,6 +157,9 @@ fn joined_authority(
             .cloned()
             .map(Reference::ProjectJoinedNamespaceReferenceResolution)
     }
+    // The compiled records repeat the factors of a stage; what `total_order::once` proved is not
+    // among them.
+    let by_factors = !joined.read_once;
     Some(Arc::new(ProjectSQLAggregationAuthority {
         source: Source::ProjectConcreteJoinedAggregation(joined.clone()),
         mode: joined.mode,
@@ -183,6 +189,10 @@ fn joined_authority(
             .iter()
             .map(|a| match &a.argument_analysis {
                 None => Vec::new(),
+                // A flag reads no value (`call_arguments`).
+                Some(_) if is_flag(ast, pietto_ast::ast_nodes::Expr::CallExpr(a.call)) => {
+                    Vec::new()
+                }
                 // Remaining tuple fields or the delimiter and ordering keys
                 // of string_agg, in authored order and with repeats intact.
                 Some(analysis) => resolutions(&analysis.resolutions)
@@ -220,6 +230,7 @@ fn joined_authority(
                     .cloned()
                     .map(Risk::ProjectJoinedAggregatePairLinkage),
             )
+            .filter(|_| by_factors)
             .collect(),
         satisfying: joined
             .satisfying
@@ -317,7 +328,7 @@ pub fn authority(
             )
         }
         E::ProjectIRCompletedQueryBlockOutput(e) => match &e.semantic_entry.root {
-            Root::ProjectConcreteJoinedQualify(root) => return Ok(joined_authority(e, root)),
+            Root::ProjectConcreteJoinedQualify(root) => return Ok(joined_authority(ast, e, root)),
             Root::ProjectConcreteNoJoinReplay(root) => {
                 let references: Vec<_> = completed
                     .roots
@@ -413,7 +424,16 @@ pub fn authority(
                     return Ok(None);
                 }
                 for analysis in matches {
-                    let call = ast.get(analysis.call(ast));
+                    aggregates.push(Aggregate::ProjectAggregateExpressionAnalysis(
+                        analysis.clone(),
+                    ));
+                    let call = analysis.call(ast);
+                    // Just as for a selected flag, the names are key positions.
+                    if is_flag(ast, Expr::CallExpr(call)) {
+                        argument_references.push(Vec::new());
+                        continue;
+                    }
+                    let call = ast.get(call);
                     let child_ids: std::collections::HashSet<Expr> = call
                         .arguments
                         .iter()
@@ -423,11 +443,14 @@ pub fn authority(
                                 .iter()
                                 .map(|o| ast.get(*o).expression),
                         )
+                        .map(|argument| match &analysis.predicate_expression {
+                            Some(predicate) if predicate.authored == argument => {
+                                predicate.expression
+                            }
+                            _ => argument,
+                        })
                         .flat_map(|argument| _argument_nodes(ast, argument))
                         .collect();
-                    aggregates.push(Aggregate::ProjectAggregateExpressionAnalysis(
-                        analysis.clone(),
-                    ));
                     let mut kept = Vec::new();
                     for reference in references {
                         if child_ids.contains(&_reference_expression(ast, reference)?) {
@@ -453,7 +476,11 @@ pub fn authority(
                 aggregates.push(Aggregate::ProjectAggregateExpressionAnalysis(
                     analysis.clone(),
                 ));
-                argument_references.push(references.clone());
+                argument_references.push(if is_flag(ast, ast.get(item).expression) {
+                    Vec::new()
+                } else {
+                    references.clone()
+                });
                 output_keys.push(ResultKey::SelectItem(item));
             }
         }
@@ -610,6 +637,33 @@ pub struct ProjectSQLAggregation {
     pub inputs: Vec<std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>>,
     pub results: Vec<std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>>,
     pub empty_input: crate::_project::project_sql_plan_aggregation::ProjectSQLAggregateEmptyInput,
+    /// Each grouping set as positions in `keys`; none for a plain GROUP BY.
+    pub sets: Vec<Vec<usize>>,
+}
+impl ProjectSQLAggregation {
+    /// Whether some set totals the key at `position`: its column is None in the rows of that set.
+    #[must_use]
+    pub fn totals(&self, position: usize) -> bool {
+        self.sets.iter().any(|set| !set.contains(&position))
+    }
+}
+
+/// The grouping sets of `clause`, and what they give for an input without a row: the set of no
+/// key has its one row then, as an aggregate without GROUP BY does.
+pub fn sets_and_empty_input(
+    ast: &pietto_ast::ast_nodes::Ast,
+    clause: Option<pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::GroupByClause>>,
+) -> (Vec<Vec<usize>>, ProjectSQLAggregateEmptyInput) {
+    let sets = sets_of(ast, clause);
+    let one_row = clause.is_none() || sets.iter().any(Vec::is_empty);
+    (
+        sets,
+        if one_row {
+            ProjectSQLAggregateEmptyInput::OneGlobalRow
+        } else {
+            ProjectSQLAggregateEmptyInput::NoGroups
+        },
+    )
 }
 impl PartialEq for ProjectSQLAggregation {
     /// Python identity (`eq=False` or a plain class).
@@ -669,6 +723,47 @@ impl std::hash::Hash for ProjectSQLAggregate {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         std::ptr::hash(self, state)
     }
+}
+
+/// Whether the SQL of the `sum` `sum` of `plan` gives 0 because there can be nothing to add.
+#[must_use]
+pub fn sum_or_zero(
+    plan: &crate::_project::project_sql_plan::ProjectSQLPlan,
+    sum: &ProjectSQLAggregate,
+) -> bool {
+    let stage = (plan.aggregations.iter()).find(|stage| stage.r#ref == sum.aggregation);
+    let value = (sum.arguments.first())
+        .and_then(|value| usize::try_from(value.position).ok())
+        .and_then(|value| plan.expressions.get(value));
+    or_zero(
+        value.map(|value| &**value.value_type()),
+        stage.is_some_and(|stage| stage.empty_input == ProjectSQLAggregateEmptyInput::NoGroups),
+    )
+}
+
+/// [`sum_or_zero`] of a `sum` over a window.
+#[must_use]
+pub fn window_sum_or_zero(
+    ast: &pietto_ast::ast_nodes::Ast,
+    plan: &crate::_project::project_sql_plan::ProjectSQLPlan,
+    sum: &crate::_project::project_sql_plan_windows::ProjectSQLWindow,
+) -> bool {
+    use pietto_semantic::py::ValidatedFrameOrValidatedFrameNotApplicable as Frame;
+    let policy = (plan.window_policies.iter()).find(|policy| policy.r#ref == sum.policy);
+    let has_row = policy.is_some_and(|policy| match &policy.specification.frame {
+        Frame::ValidatedFrame(frame) => frame.resolved.holds_its_row(ast),
+        Frame::ValidatedFrameNotApplicable(_) => false,
+    });
+    let mut values = plan.window_arguments.iter();
+    let value = values.find(|value| Some(&value.r#ref) == sum.arguments.first());
+    or_zero(value.and_then(|value| value.value_type.as_deref()), has_row)
+}
+
+fn or_zero(value: Option<&pietto_semantic::semantic::model::ValueType>, has_row: bool) -> bool {
+    use pietto_semantic::semantic::aggregates::{SumOverNothing, sum_over_nothing};
+    use pietto_semantic::semantic::model::EffectiveNullability::NonNull;
+    let never_none = value.is_some_and(|value| value.nullability == NonNull);
+    sum_over_nothing(never_none, has_row) == SumOverNothing::OrZero
 }
 
 /// py: `_project/project_sql_plan_aggregation.py:416`
@@ -1355,11 +1450,15 @@ pub(crate) fn generator_of(
     }
 }
 
-/// py: `_project/project_sql_plan_aggregation.py:739`
+/// py: `_project/project_sql_plan_aggregation.py:739`. A flag reads no value: what it names are
+/// places of the GROUP BY.
 pub fn call_arguments(
     ast: &pietto_ast::ast_nodes::Ast,
     call: pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::CallExpr>,
 ) -> Vec<pietto_ast::ast_nodes::Expr> {
+    if is_flag(ast, pietto_ast::ast_nodes::Expr::CallExpr(call)) {
+        return Vec::new();
+    }
     let Some(generator) = generator_of(ast, pietto_ast::ast_nodes::Expr::CallExpr(call)) else {
         return ast.get(call).arguments.clone();
     };

@@ -3,7 +3,7 @@ shape User:
     created_at: Int
     email: Text
     active: Bool
-
+    id_key = unique(id)
 source users: User = mysql.table("users")
 
 query recent_active_users:

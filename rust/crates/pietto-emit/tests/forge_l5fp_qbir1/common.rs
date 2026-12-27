@@ -141,7 +141,7 @@ graftable! {
     ProjectSQLCollect { r#ref, block, export, r#use, producer, children, captures, semantic, fact }
     ProjectSQLUnnest { r#ref, join, input, definition, source, collect, outputs, semantic }
     pietto_emit::_project::project_sql_emission_unnest::NestedRead { position, port, scope, group, count, arrays, children }
-    pietto_emit::_project::project_sql_emission_joins::JoinBody { join, index, inputs, equalities, predicate, columns, symbol, cte_columns, membership, sentinel }
+    pietto_emit::_project::project_sql_emission_joins::JoinBody { join, index, inputs, equalities, predicate, latest, columns, symbol, cte_columns, membership, sentinel, narrowed }
     pietto_plan::_project::project_sql_plan_joins::ProjectSQLJoin { r#ref, definition, position, source, kind, rows, inputs, outputs, equalities, on, site, properties }
 }
 

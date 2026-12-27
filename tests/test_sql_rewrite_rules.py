@@ -323,6 +323,7 @@ table first:
         v
     order by:
         id
+        v
     limit 1
 table nothing:
     from u
@@ -386,7 +387,7 @@ def plain(sql: str) -> str:
         PAIRS + distinct_query("pairs", "k = v", "owner = id", "copy = id"),
         PAIRS
         + distinct_query("pairs", "v", "id", "n")
-        + "    order by n\n    limit 2\n",
+        + "    order by n, id, v\n    limit 2\n",
         # F2: the DISTINCT of `ids` makes its declared key hold in every state.
         distinct_query("ids", "id"),
     ],

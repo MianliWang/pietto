@@ -144,6 +144,7 @@ pub fn _eligible_export_kind(
         M::Relationship => (N::Callable, K::Relationship),
         // As a def: each read of it is its literal before a later reader sees it.
         M::Constant => (N::Callable, K::Constant),
+        M::Model => (N::Model, K::Model),
     }
 }
 
@@ -163,6 +164,7 @@ pub fn _is_eligible_namespace_kind(
         M::Def,
         M::Relationship,
         M::Constant,
+        M::Model,
     ]
     .into_iter()
     .any(|m| _eligible_export_kind(m) == (namespace, kind))
@@ -730,7 +732,7 @@ pub fn _build_project_module_export_surface_set(
                 &request.local_name,
             )?;
             let local_occurrences = catalogs.find_identity(&identity);
-            // A module's own def or relationship meets only an import of that kind,
+            // A module's own def, relationship or model meets only an import of that kind,
             // as its import bindings do (`_collides`).
             let same_owner_name: Vec<Arc<ProjectImportedExportCandidate>> = candidates_by_name
                 .get(&(&module.path, request.local_name.as_str()))
@@ -738,8 +740,11 @@ pub fn _build_project_module_export_surface_set(
                 .flatten()
                 .filter(|c| {
                     local_occurrences.is_empty()
-                        || namespace != ProjectSymbolNamespace::Callable
-                        || c.namespace == ProjectSymbolNamespace::Callable
+                        || !matches!(
+                            namespace,
+                            ProjectSymbolNamespace::Callable | ProjectSymbolNamespace::Model
+                        )
+                        || c.namespace == namespace
                 })
                 .map(|c| Arc::clone(c))
                 .collect();

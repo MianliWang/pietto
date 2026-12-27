@@ -4,6 +4,7 @@ shape Row:
     text: Text
     money: Decimal(9, 2)
     ratio: Float
+    id_key = unique(id)
 source rows: Row = mysql.table("opaque.locator.not.sql")
 table upstream:
     from rows

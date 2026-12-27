@@ -13,6 +13,7 @@ import zipfile
 
 import pytest
 
+from _pietto_cli_public import emit_sql
 import _pietto_execution_nested_oracle as nested
 import _pietto_sql_emission_public as emission_public
 import _pietto_target_conformance as facility
@@ -26,6 +27,16 @@ from _pietto_target_conformance_facility import (
 )
 from _pietto_repo_facts import REPOSITORY_FACTS
 from _pietto_mysql_native_prepared import native_data
+
+
+@pytest.mark.parametrize("target", cases.TARGETS)
+def test_the_legacy_case_expects_the_emitted_statement(
+    target: str, tmp_path: Path
+) -> None:
+    [artifact] = emit_sql(
+        tmp_path, cases.legacy_source(target), target, "--format", "json"
+    ).json["artifacts"]
+    assert artifact["sql"] == cases.legacy_sql(target)
 
 
 def test_observer_captures_exact_call_values_and_unavailable_nullability() -> None:
@@ -2587,19 +2598,19 @@ def test_the_collect_oracle_refuses_a_wrong_physical_or_label_metadata(
         cases.check_collect_case(value, document, variant)
 
 
-def test_closed_let_parents_may_hold_different_boundary_members(
+def test_each_parent_of_a_closed_let_holds_the_one_boundary_member(
     collect_documents: dict[str, dict[str, Any]],
 ) -> None:
-    # F-4: a closed let is not promised one evaluation, so at a LIMIT boundary
-    # tie each parent may keep a different member; the oracle judges each one.
+    # F-4: a closed let is not promised one evaluation. Its order ends in `id`,
+    # so each evaluation keeps the same member at the LIMIT.
     document = collect_documents["ties"]
     value = _collect_observation(document, "ties")
     members = [[cell["value"] for cell in row[2]["items"]] for row in value["rows"]]
-    assert all(items[:2] in (["12", "16"], ["16", "12"]) for items in members)
-    for row, boundary in zip(value["rows"], ("10", "13", "14", "10", "13")):
-        row[2]["items"][2] = {"kind": "int", "value": boundary}
-        row[3]["items"][2] = {"kind": "int", "value": "2"}
+    assert members == [["12", "16", "10"]] * 5
     cases.check_collect_case(value, document, "ties")
+    value["rows"][1][2]["items"][2] = {"kind": "int", "value": "13"}
+    with pytest.raises(ValueError, match="collect rows mismatch"):
+        cases.check_collect_case(value, document, "ties")
 
 
 def test_the_collect_oracle_is_stated_from_the_authored_rows() -> None:
@@ -2777,7 +2788,7 @@ def test_retained_fixture_is_available_in_the_isolated_copied_probe(tmp_path):
 BIG = cases.BIG
 
 
-def test_every_postgres_float_cell_has_one_merged_class_oracle():
+def test_every_postgres_float_cell_has_one_oracle():
     """Each F_float_values program and each Float witness that now emits on
     PostgreSQL has exactly one oracle, which accepts an observation built from
     the seeds. MySQL also runs the qualified single-column DISTINCT cases."""
@@ -2814,19 +2825,17 @@ def test_every_postgres_float_cell_has_one_merged_class_oracle():
 @pytest.mark.parametrize(
     "variant,observed",
     (
-        # A mixed zero class may show either sign (F4).
-        ("fd_rows", [(-0.0,), (1.5,)]),
-        ("fd_rows", [(0.0,), (1.5,)]),
-        ("fg_ratio", [(-0.0, 3), (1.5, 1)]),
-        ("fi_all", [(1.5,), (-0.0,), (0.0,)]),
-        ("fe_rows_all", [(-0.0,)]),
+        # Rows without an order.
+        ("fd_rows", [(1.5,), (0.0,)]),
+        ("fg_ratio", [(1.5, 1), (0.0, 3)]),
+        ("fi_all", [(1.5,), (0.0,), (0.0,)]),
         # ORDER ties are free inside a group; LIMIT may cut any boundary member.
         ("fo_ascending", [(1, 0.0), (BIG, -0.0), (BIG, -0.0), (0, 1.5)]),
         ("fo_descending", [(0, 1.5), (BIG, -0.0), (1, 0.0), (BIG, -0.0)]),
         ("fo_limit", [(1, 0.0), (BIG, -0.0)]),
     ),
 )
-def test_the_float_oracle_admits_any_member_sign_of_a_merged_class(variant, observed):
+def test_the_float_oracle_admits_rows_that_no_order_tells_apart(variant, observed):
     _, _, expected = cases.FLOAT_EXPECTED[facility.emission.FLOAT_CASE, variant]
     cases.check_float_rows(observed, expected)
 
@@ -2834,11 +2843,13 @@ def test_the_float_oracle_admits_any_member_sign_of_a_merged_class(variant, obse
 @pytest.mark.parametrize(
     "variant,observed,reason",
     (
-        ("fd_rows", [(-0.0,), (0.0,), (1.5,)], "multiplicity"),
-        ("fu_left_right", [(-0.0,), (0.0,), (1.5,)], "multiplicity"),
-        ("fd_negative", [(0.0,)], "sign no member"),
-        ("fd_positive", [(-0.0,)], "sign no member"),
-        ("fi_negative", [(0.0,)], "sign no member"),
+        ("fd_rows", [(-0.0,), (0.0,), (1.5,)], "transport"),
+        ("fd_rows", [(-0.0,), (1.5,)], "transport"),
+        ("fu_left_right", [(-0.0,), (0.0,), (1.5,)], "transport"),
+        ("fd_negative", [(-0.0,)], "transport"),
+        ("fi_negative", [(-0.0,)], "transport"),
+        ("fg_ratio", [(-0.0, 3), (1.5, 1)], "transport"),
+        ("fe_rows_all", [(-0.0,)], "transport"),
         (
             "fc_where",
             [(BIG, 0.0), (BIG, -0.0), (1, 0.0)],
@@ -2849,8 +2860,8 @@ def test_the_float_oracle_admits_any_member_sign_of_a_merged_class(variant, obse
             [(BIG, 0.4, 1.0), (BIG, 0.75, 1.0), (0, 0.0, 0.25)],
             "transport",
         ),
-        ("fg_widened", [(9007199254740994.0, 2), (0.0, 1), (1.0, 1)], "multiplicity"),
-        ("fg_ratio", [(0.0, 2), (-0.0, 1), (1.5, 1)], "multiplicity"),
+        ("fg_widened", [(9007199254740994.0, 2), (0.0, 1), (1.0, 1)], "transport"),
+        ("fg_ratio", [(0.0, 2), (0.0, 1), (1.5, 1)], "transport"),
         ("fo_limit", [(BIG, -0.0), (0, 1.5)], "tie group"),
         ("fo_ascending", [(0, 1.5), (BIG, -0.0), (BIG, -0.0), (1, 0.0)], "tie group"),
         ("fo_ascending", [(BIG, -0.0), (BIG, -0.0), (0, 1.5)], "row count"),
@@ -2859,14 +2870,14 @@ def test_the_float_oracle_admits_any_member_sign_of_a_merged_class(variant, obse
             [(1.5, None), (-0.0, None), (0.0, 0.0), (0.0, 0.0)],
             "transport",
         ),
-        ("fe_all", [(-0.0,)], "multiplicity"),
+        ("fe_all", [(0.0,)], "transport"),
         ("fx_any", [(0.0,), (0.0,)], "transport"),
     ),
 )
 def test_the_float_oracle_refuses_each_contract_violation(variant, observed, reason):
-    """Two rows for one class, a one-sign class with the other sign, a changed
-    transport bit, a wrong count, a LIMIT outside the boundary tie group and a
-    NULL-extended zero LEFT JOIN row each fail (P1-P5)."""
+    """Two rows for one class, a class that shows -0.0, a changed transport bit, a
+    wrong count, a LIMIT outside the boundary tie group and a NULL-extended zero
+    LEFT JOIN row each fail (P1-P5)."""
     _, _, expected = cases.FLOAT_EXPECTED[facility.emission.FLOAT_CASE, variant]
     with pytest.raises(ValueError, match=reason):
         cases.check_float_rows(observed, expected)

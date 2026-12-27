@@ -170,6 +170,91 @@ query shop_plants:
 """
 
 
+def test_an_order_loses_its_default_words_and_keeps_nulls_first(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`nulls last` is the default place of `None`, as `asc` is the default
+    direction; `nulls first` and `desc` stay in every order, and the SQL of
+    both dialects is the same before and after."""
+
+    explicit = """shape Sale:
+    id: Int
+    shop_id: Int | None
+    plant: Text | None
+
+source sales: Sale = postgres.table("nursery.sales")
+
+query plants:
+    from sales
+    group by shop_id
+    select:
+        shop_id
+        plants = string_agg(plant, ",", order by plant asc nulls last, id desc nulls last)
+        place = rank() window(order by shop_id asc nulls first)
+    order by shop_id desc nulls first, place nulls last
+"""
+    canonical = (
+        explicit.replace(" asc nulls last", "")
+        .replace("id desc nulls last", "id desc")
+        .replace(" asc nulls first", " nulls first")
+        .replace("place nulls last", "place")
+    )
+    assert _formatted(explicit) == canonical == _formatted(canonical)
+    path = tmp_path / "sales.pietto"
+    observed = []
+    for text in (explicit, canonical):
+        path.write_text(text, encoding="utf-8")
+        observed.append(_observed(path, capsys))
+    assert observed[0] == observed[1]
+    checked, codes, ((postgres, sql), _) = observed[0]
+    assert (checked, codes, postgres) == (0, [], 0)
+    assert 'ORDER BY\n    "shop_id" DESC,' in sql
+
+
+def test_grouping_sets_take_one_spelling() -> None:
+    messy = """query q:
+    from sales
+    group by year,rollup (region,nation), grouping  sets (channel,(channel,year), ( ))
+    select n = count()
+"""
+    formatted = """query q:
+    from sales
+    group by year, rollup(region, nation), grouping sets((channel), (channel, year), ())
+    select n = count()
+"""
+    assert _formatted(messy) == formatted == _formatted(formatted)
+
+
+def test_a_window_inside_an_expression_keeps_its_layout() -> None:
+    messy = """query q:
+    from rows
+    select:
+        slot = 1 if id<=2 else dense_rank()  window(order by id asc)
+        share = x/sum(x)   window by_group  *100
+        part = x - sum(x) window(
+            partition by g
+            order by id
+            rows between unbounded preceding and current row   # the running total
+        )*2
+    qualify x>avg(x) window()*1.5
+"""
+    assert (
+        _formatted(messy)
+        == """query q:
+    from rows
+    select:
+        slot = 1 if id <= 2 else dense_rank() window(order by id)
+        share = x / sum(x) window by_group * 100
+        part = x - sum(x) window(
+            partition by g
+            order by id
+            rows between unbounded preceding and current row  # the running total
+        ) * 2
+    qualify x > avg(x) window() * 1.5
+"""
+    )
+
+
 def test_first_and_last_lose_their_asc_and_keep_check_and_sql(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

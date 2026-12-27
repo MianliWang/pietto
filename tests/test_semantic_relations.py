@@ -246,8 +246,14 @@ def test_single_file_distinct_requires_visible_order_fields(mode: str) -> None:
         _DISTINCT + "    select distinct k = count()\n",
         _DISTINCT + "    let k = id\n    select distinct k\n",
         _DISTINCT + "    select id\nquery r:\n    from q\n    select distinct id\n",
+        pytest.param(
+            _DISTINCT + "    select id, extra = n\n"
+            "query h:\n    union all q, q\n"
+            "query copy:\n    from h\n    select distinct id, saved = extra\n",
+            id="set-input",
+        ),
         _DISTINCT.replace("postgres.table", "sqlite.table").replace(
-            "id: Int", "id: Date"
+            "id: Int", "id: UUID"
         )
         + "    select distinct id\n",
         _DISTINCT.replace("rows: Row =", "rows =") + "    select distinct id\n",

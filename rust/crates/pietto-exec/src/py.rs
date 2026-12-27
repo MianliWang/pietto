@@ -16,6 +16,7 @@ use pietto_emit::_project::project_sql_emission::{
 use pietto_emit::_project::project_sql_emission_contract::BoundSource;
 use pietto_emit::_project::project_sql_emission_rendering::RenderedSQL;
 use pietto_plan::_project::project_sql_emission_parameters::NativeUse;
+use pietto_project_base::_project::project_compiled_schema::Value;
 
 use crate::_project::project_guard_preparation::{CompiledGuardedArtifact, GuardedArtifact};
 
@@ -106,15 +107,23 @@ impl<'a> ArtifactFields<'a> {
     }
 
     /// How the statement's operations can fail on the target: the kind and the evidence of every
-    /// generated requirement.
+    /// generated requirement, and `time_zone` with the name of each zone that it converts in.
     pub fn evidence(self) -> Vec<(&'a str, &'a str)> {
         match self {
             Self::Project(a) => (a.generated_requirements.iter())
                 .flat_map(|item| (item.evidence.iter()).map(|way| (&*item.kind, &**way)))
                 .collect(),
-            Self::Compiled(a) => (a.generated_requirements.iter())
-                .flat_map(|item| (item.evidence.iter()).map(|way| (&*item.kind, &**way)))
-                .collect(),
+            Self::Compiled(a) => {
+                let records = &a.request.verification.completed.root.records;
+                let zones = (records.of("time_zone")).filter_map(|r| match r.get("name") {
+                    Ok(Value::Str(zone)) => Some(("time_zone", &**zone)),
+                    _ => None,
+                });
+                (a.generated_requirements.iter())
+                    .flat_map(|item| (item.evidence.iter()).map(|way| (&*item.kind, &**way)))
+                    .chain(zones)
+                    .collect()
+            }
         }
     }
 

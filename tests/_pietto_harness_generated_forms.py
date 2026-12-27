@@ -36,12 +36,20 @@ comparisons and ``in`` lists of the same operands. No JOIN form of it computes
 a value. Its forms are opened in both single-file targets and in PostgreSQL,
 MySQL and DuckDB projects, and its rows keep every value inside its type.
 
+The time profile, with its own seeds and digest too, holds ``Timestamp``,
+``Instant`` and ``Date`` fields and the ``Duration`` values between them:
+``+ - * /``, unary ``-``, ``abs``, ``seconds`` to ``days``, ``total_seconds``,
+``local`` and ``instant`` in UTC, ``coalesce``, ``nullif``, conditionals,
+comparisons and ``in`` lists of them, and ``count``, ``min``, ``max``, ``sum``
+and ``avg``. No JOIN form of it computes a value. Its forms are opened in both
+single-file targets and in projects of all four, and no value leaves its range.
+Python itself answers its cases (tests/_pietto_harness_engine_oracle.py).
+
 The oracle restates the result types and nullability of
-docs/spec/nullability-propagation-contract-v1.md (Nullability v1: WHERE never
-narrows), of the JOIN rules of docs/language.md (Single-file JOINs) and of the
-Decimal types of docs/language.md (Decimal results). It
-reads only the case and never imports pietto; the test owner compares the
-product's public outputs with it.
+docs/spec/nullability-propagation-contract-v1.md (WHERE never narrows), of the
+JOIN rules of docs/language.md (Single-file JOINs) and of the Decimal types of
+docs/language.md (Decimal results). It reads only the case and never imports
+pietto; the test owner compares the product's public outputs with it.
 """
 
 from __future__ import annotations
@@ -61,9 +69,22 @@ CORPUS_SHA256 = "b843282bc9d706bacea67cfcbb9535d9684b84e72d1605bf417739262476ce0
 DECIMAL = "decimal"
 DECIMAL_SEEDS = range(120)
 DECIMAL_SHA256 = "5dc8973d872f4009b5edd75a0e653f1d9a501a1e1a12ae173fcfd52e6677885d"
+TIME = "time"
+TIME_SEEDS = range(120)
+TIME_SHA256 = "3c12a094fc82e175968b22eea9dc524a7d899d0306a80486a1b51efe55453c46"
 FORMS = ("row", "aggregate", "join")
 TYPES = ("Int", "Float", "Text", "Bool", "Date")
 DECIMALS = ("Decimal(6, 2)", "Decimal(9, 4)", "Decimal(12, 0)")
+TIMES = ("Timestamp", "Instant", "Date")
+_UTC = ("lit", "Text", '"UTC"')
+_LASTING = ("seconds", "minutes", "hours", "days")
+# The type of a call that does not have its operands'.
+_RETURNS = {
+    **dict.fromkeys(_LASTING, "Duration"),
+    "total_seconds": "Decimal(18, 6)",
+    "local": "Timestamp",
+    "instant": "Instant",
+}
 # Campaign bounds: fields besides id, lets, select items, expression budget,
 # GROUP BY keys, aggregates, JOIN `on` conjuncts and the largest LIMIT.
 BOUNDS = {
@@ -78,18 +99,19 @@ BOUNDS = {
 }
 NON_NULL, NULLABLE, UNKNOWN = "non_null", "nullable", "unknown"
 _LITERALS = {"Int": ("0", "1", "7"), "Float": ("0.5", "2.0"), "Text": ('"a"', '"Zz"')}
-_ORDERED = ("Int", "Float", "Text", "Date", *DECIMALS)
+_ORDERED = ("Int", "Float", "Text", "Date", *DECIMALS, "Timestamp", "Instant")
 _MIN_MAX = {
     "broad": ("Int", "Float", "Date"),
     "narrow": ("Int", "Date"),
     DECIMAL: ("Int", *DECIMALS),
 }
 _AVERAGED = {"broad": ("Int", "Float"), "narrow": ("Int",), DECIMAL: ()}
-_KEY_TYPES = ("Int", "Text", "Bool", "Date", *DECIMALS)
+_KEY_TYPES = ("Int", "Text", "Bool", "Date", *DECIMALS, "Timestamp", "Instant")
 _JOINS = {
     "broad": ("inner", "left", "right", "full", "cross"),
     "narrow": ("inner", "left", "right", "cross"),
     DECIMAL: ("inner", "left", "right", "cross"),
+    TIME: ("inner", "left", "right", "cross"),
 }
 # PostgreSQL and MySQL (storage, domain) per logical type (docs/project-package.md).
 _TEXT_DOMAIN = {"kind": "text", "max_characters": 16, "padding": "NO PAD"}
@@ -108,6 +130,10 @@ _REPRESENTATION = {
         "Timestamp": (
             {"kind": "pg_timestamp", "fractional_seconds": 6},
             {"kind": "timestamp"},
+        ),
+        "Instant": (
+            {"kind": "pg_timestamptz", "fractional_seconds": 6},
+            {"kind": "instant"},
         ),
         **{
             f"Decimal({p}, {s})": (
@@ -129,6 +155,10 @@ _REPRESENTATION = {
         "Timestamp": (
             {"kind": "my_datetime", "fractional_seconds": 6},
             {"kind": "timestamp"},
+        ),
+        "Instant": (
+            {"kind": "my_datetime", "fractional_seconds": 6},
+            {"kind": "instant"},
         ),
         **{
             f"Decimal({p}, {s})": (
@@ -167,7 +197,7 @@ class Case:
 
 def generate(seed: int, profile: str) -> Case:
     """The case of ``seed`` in ``profile``: deterministic and bounded."""
-    if profile not in (*PROFILES, DECIMAL):
+    if profile not in (*PROFILES, DECIMAL, TIME):
         raise ValueError(profile)
     rng = random.Random(f"{profile}:{seed}")
     fields = [("id", "Int", False)]
@@ -175,6 +205,8 @@ def generate(seed: int, profile: str) -> Case:
         kinds = TYPES
         if profile == DECIMAL:
             kinds = ("Int", "Bool", *DECIMALS) if i else DECIMALS
+        if profile == TIME:
+            kinds = ("Int", "Bool", *TIMES) if i else TIMES[:2]
         fields.append((f"f{i}", rng.choice(kinds), rng.random() < 0.5))
     form = rng.choice(FORMS)
     bindings = ("t", "r") if form == "join" else ("",)
@@ -282,6 +314,8 @@ class _Generator:
             return self._read()
         if self.profile == DECIMAL:
             return self.decimal(BOUNDS["depth"])
+        if self.profile == TIME:
+            return self.timed(BOUNDS["depth"])
         return self.expression(self.rng.choice(TYPES), BOUNDS["depth"])
 
     def item(self, index: int, *, qualified: bool) -> tuple[str, tuple]:
@@ -296,11 +330,14 @@ class _Generator:
                 else self._read()
             )
             return (f"o{index}" if qualified else read[1]), read
-        if self.profile == DECIMAL and qualified:
+        if self.profile in (DECIMAL, TIME) and qualified:
             return f"o{index}", self._read()
         if self.profile == DECIMAL:
             exact = self.decimal if self.rng.random() < 0.8 else self.exact
             return f"o{index}", exact(BOUNDS["depth"])
+        if self.profile == TIME:
+            timed = self.timed if self.rng.random() < 0.8 else self.compared
+            return f"o{index}", timed(BOUNDS["depth"])
         if self.profile == "narrow":
             return f"o{index}", ("isnone", self._read(), self.rng.random() < 0.5)
         return f"o{index}", self.expression(self.rng.choice(TYPES), BOUNDS["depth"])
@@ -406,10 +443,100 @@ class _Generator:
             return ("in", rng.random() < 0.3, left, self.number(0), self.number(0))
         return ("cmp", operator, left, self.number(max(depth - 1, 0)))
 
+    def lasting(self, depth: int) -> tuple:
+        """A Duration within a recursion budget ``depth``."""
+        rng = self.rng
+        roll = rng.random()
+        if depth == 0 or roll < 0.2:
+            count = ("field", rng.choice(self._of("Int")))
+            pairs = [k for k in TIMES if self._of(k)]
+            if rng.random() < 0.5:
+                name = rng.choice(self._of(rng.choice(pairs)))
+                kind = dict(self.columns)[name]
+                other = ("field", rng.choice(self._of(kind)))
+                return ("arith", "-", ("field", name), other)
+            if rng.random() < 0.5:
+                count = ("lit", "Int", rng.choice(_LITERALS["Int"]))
+            return ("call", rng.choice(_LASTING), count)
+        left, sub = self.lasting(depth - 1), depth - 1
+        if roll < 0.3:
+            return ("neg", left)
+        if roll < 0.4:
+            return ("call", "abs", left)
+        if roll < 0.6:
+            return ("arith", rng.choice("+-"), left, self.lasting(sub))
+        if roll < 0.8:
+            number = ("lit", "Int", rng.choice(("2", "7")))
+            return ("arith", rng.choice("*/"), left, number)
+        return self._either(left, self.lasting(sub))
+
+    def _either(self, left: tuple, right: tuple) -> tuple:
+        """One of two values of a type."""
+        choice = self.rng.choice(("if", "coalesce", "nullif"))
+        if choice == "if":
+            return ("if", self.compared(0), left, right)
+        return ("call", choice, left, right)
+
+    def time(self, kind: str, depth: int) -> tuple:
+        """A time of type ``kind`` within a recursion budget ``depth``. A Date
+        moves by whole days alone."""
+        rng = self.rng
+        roll, sub = rng.random(), max(depth - 1, 0)
+        fields = [("field", name) for name in self._of(kind)]
+        if fields and (depth == 0 or roll < 0.3):
+            return rng.choice(fields)
+        if kind != "Date" and (roll < 0.45 or not fields and depth == 0):
+            if kind == "Timestamp":
+                source, name = "Instant", "local"
+            else:
+                source, name = "Timestamp", "instant"
+            if self._of(source) or depth:
+                return ("call", name, self.time(source, sub), _UTC)
+        left = self.time(kind, sub)
+        if roll > 0.8:
+            return self._either(left, self.time(kind, sub))
+        by = ("call", "days", ("lit", "Int", rng.choice(_LITERALS["Int"])))
+        by = by if kind == "Date" else self.lasting(0)
+        return ("arith", rng.choice("+-"), left, by)
+
+    def timed(self, depth: int) -> tuple:
+        """A Duration, its seconds or a time."""
+        roll = self.rng.random()
+        if roll < 0.35:
+            return self.lasting(depth)
+        if roll < 0.45:
+            return ("call", "total_seconds", self.lasting(depth - 1))
+        return self.time(self.rng.choice([k for k in TIMES if self._of(k)]), depth)
+
+    def compared(self, depth: int, *, plain: bool = False) -> tuple:
+        """A Bool test of two Durations or two times; ``plain`` compares field
+        reads only."""
+        rng = self.rng
+        roll = rng.random()
+        if depth > 0 and roll < 0.25:
+            tests = (self.compared(depth - 1, plain=plain) for _ in range(2))
+            return ("bool", rng.choice(("and", "or")), *tests)
+        if roll < 0.35:
+            return ("isnone", self._read(), rng.random() < 0.5)
+        kind = rng.choice([k for k in TIMES if self._of(k)])
+        operator = rng.choice(("==", "!=", "<", "<=", ">", ">="))
+        if plain:
+            left, right = (("field", rng.choice(self._of(kind))) for _ in range(2))
+            return ("cmp", operator, left, right)
+        sub = max(depth - 1, 0)
+        if roll < 0.5:
+            options = (self.lasting(0) for _ in range(2))
+            return ("in", rng.random() < 0.3, self.lasting(sub), *options)
+        if roll < 0.75:
+            return ("cmp", operator, self.lasting(sub), self.lasting(sub))
+        return ("cmp", operator, self.time(kind, sub), self.time(kind, sub))
+
     def predicate(self, depth: int, *, plain: bool = False) -> tuple:
         """A Bool expression; narrow, or ``plain``, compares field reads only."""
         if self.profile == DECIMAL:
             return self.exact(depth, plain=plain)
+        if self.profile == TIME:
+            return self.compared(depth, plain=plain)
         rng = self.rng
         roll = rng.random()
         if depth > 0 and roll < 0.25:
@@ -443,13 +570,13 @@ class _Generator:
         types = {name.partition(".")[2]: kind for name, kind in self.columns}
         # Project ON equalities: no Bool (docs/language.md) and no Float pair;
         # a FULL JOIN on Int keys only (docs/capabilities.md).
-        keyed = ("Int",) if kind == "full" else ("Int", "Text", "Date", *DECIMALS)
+        keyed = ("Int",) if kind == "full" else ("Int", "Text", *DECIMALS, *TIMES)
         equal = [name for name in fields[1:] if types[name] in keyed] or ["id"]
         conjuncts = []
         for _ in range(rng.randint(1, BOUNDS["conjuncts"])):
             roll = rng.random()
             # DuckDB projects join on equalities alone.
-            if kind == "full" or roll < 0.6 or self.profile == DECIMAL:
+            if kind == "full" or roll < 0.6 or self.profile in (DECIMAL, TIME):
                 name = rng.choice(equal)
                 conjuncts.append(
                     ("cmp", "==", ("field", f"t.{name}"), ("field", f"r.{name}"))
@@ -466,6 +593,18 @@ class _Generator:
         return kind, on
 
     def aggregate(self) -> tuple:
+        if self.profile == TIME:
+            # An aggregate takes a field, or fields and numbers under + - *.
+            function = self.rng.choice(("count", "min", "max", "sum", "avg"))
+            name = self.rng.choice([n for k in TIMES for n in self._of(k)])
+            if (
+                function == "count"
+                or function in ("min", "max")
+                and self.rng.random() < 0.5
+            ):
+                return ("agg", function, ("field", name))
+            other = ("field", self.rng.choice(self._of(dict(self.columns)[name])))
+            return ("agg", function, ("arith", "-", ("field", name), other))
         names = {kind: self._of(kind) for kind in (*TYPES, *DECIMALS)}
         options: list[tuple] = [("agg", "count", None)]
         options += [("agg", "count", ("field", name)) for name, _ in self.columns]
@@ -539,7 +678,13 @@ def _exact(whole: int, scale: int, operands: list[tuple[int, int]]) -> str:
 
 
 def _combined(case: Case, operator: str, operands: tuple) -> str:
-    """The type of an operation over ``operands``, one of which may be a Decimal."""
+    """The type of an operation over ``operands``, one of which may be a Decimal,
+    a time or a Duration."""
+    kinds = [typed(case, item)[0] for item in operands]
+    if operator and "Duration" in kinds:
+        return next((kind for kind in kinds if kind in TIMES), "Duration")
+    if operator and kinds[0] in TIMES:
+        return "Duration"
     if not any(typed(case, item)[0].startswith("Decimal") for item in operands):
         return typed(case, operands[0])[0]
     digits = [_digits(case, item) for item in operands]
@@ -549,8 +694,14 @@ def _combined(case: Case, operator: str, operands: tuple) -> str:
     return _exact(whole + (operator in ("+", "-")), scale, digits)
 
 
+def _joined(case: Case, operands: tuple) -> str:
+    """The nullability of an operator over ``operands``."""
+    states = {typed(case, operand)[1] for operand in operands}
+    return next(state for state in (NULLABLE, UNKNOWN, NON_NULL) if state in states)
+
+
 def typed(case: Case, expression: tuple) -> tuple[str, str]:
-    """(type, nullability) of ``expression`` under Nullability v1."""
+    """(type, nullability) of ``expression`` under the propagation rules."""
     tag = expression[0]
     if tag == "field":
         return _column(case, expression[1])
@@ -561,7 +712,8 @@ def typed(case: Case, expression: tuple) -> tuple[str, str]:
     if tag == "neg":
         return typed(case, expression[1])
     if tag == "arith":
-        return _combined(case, expression[1], expression[2:]), UNKNOWN
+        operands = expression[2:]
+        return _combined(case, expression[1], operands), _joined(case, operands)
     if tag == "round":
         whole, scale = _digits(case, expression[1])
         kind = _exact(whole + (expression[2] < scale), expression[2], [(whole, scale)])
@@ -577,16 +729,20 @@ def typed(case: Case, expression: tuple) -> tuple[str, str]:
         if expression[1] == "nullif":
             first = typed(case, operands[0])[1]
             state = NULLABLE if first == NON_NULL else first
-        return ("Bool" if tag == "in" else _combined(case, "", operands)), state
+        if tag == "in":
+            return "Bool", state
+        return _RETURNS.get(expression[1]) or _combined(case, "", operands), state
     if tag in ("cmp", "bool"):
-        return "Bool", UNKNOWN
+        return "Bool", _joined(case, expression[2:])
     if tag == "isnone":
         return "Bool", NON_NULL
     if tag == "agg":
         if expression[1] == "count":
             return "Int", NON_NULL
         kind = typed(case, expression[2])[0]
-        return ("Float" if expression[1] == "avg" else kind), NULLABLE
+        averaged = expression[1] == "avg" and kind != "Duration"
+        state = NON_NULL if expression[1] == "sum" else NULLABLE
+        return ("Float" if averaged else kind), state
     raise ValueError(tag)
 
 
@@ -603,7 +759,9 @@ def _text(expression: tuple) -> str:
     if tag in ("field", "let"):
         return expression[1]
     if tag == "lit":
-        return expression[2]
+        # A number with a dot alone is a Decimal.
+        kind, text = expression[1:]
+        return f"Float({text})" if kind == "Float" else text
     if tag == "neg":
         return f"-({_text(expression[1])})"
     if tag in ("arith", "cmp", "bool"):
@@ -625,6 +783,14 @@ def _text(expression: tuple) -> str:
     raise ValueError(tag)
 
 
+def stated_order(case: Case) -> tuple[tuple[str, bool], ...]:
+    """The case's order; under a LIMIT it ends in one row, as the language asks."""
+    ends = case.keys if case.form == "aggregate" else ("r.id",) if case.join else ()
+    named = [key for key, _ in case.order]
+    rest = tuple((key, False) for key in ends if key not in named)
+    return case.order + (rest if case.limit is not None else ())
+
+
 def module_text(case: Case, target: str) -> str:
     """The case's module; ``t`` and ``u`` read ``target``'s ``app.t`` and ``app.u``."""
     lines = ["shape Row:"]
@@ -633,6 +799,7 @@ def module_text(case: Case, target: str) -> str:
         for name, kind, nullable in case.fields
     ]
     lines += [
+        "    row_key = unique(id)",
         "",
         f'source t: Row = {target}.table("app.t")',
         f'source u: Row = {target}.table("app.u")',
@@ -655,39 +822,68 @@ def module_text(case: Case, target: str) -> str:
         lines.append(
             f"        {name}" if bare else f"        {name} = {_text(expression)}"
         )
-    if case.order:
+    order = stated_order(case)
+    if order:
         lines += ["    order by:"] + [
-            f"        {key}{' desc' if desc else ''}" for key, desc in case.order
+            f"        {key}{' desc' if desc else ''}" for key, desc in order
         ]
     if case.limit is not None:
         lines.append(f"    limit {case.limit}")
     return "\n".join(lines) + "\n"
 
 
+# The other integer types of MySQL: storage, column type, and the least and the greatest
+# value of a contract. PostgreSQL's column is a BIGINT.
+NARROW_INTS = {
+    "Int8": ("my_tinyint", "TINYINT", -128, 127),
+    "Int24": ("my_mediumint", "MEDIUMINT", -(2**23), 2**23 - 1),
+    "IntU8": ("my_utinyint", "TINYINT UNSIGNED", 0, 255),
+    "IntU16": ("my_usmallint", "SMALLINT UNSIGNED", 0, 65535),
+    "IntU24": ("my_umediumint", "MEDIUMINT UNSIGNED", 0, 2**24 - 1),
+    "IntU32": ("my_uint", "INT UNSIGNED", 0, 2**32 - 1),
+    "IntU64": ("my_ubigint", "BIGINT UNSIGNED", 0, 2**63 - 1),
+    "IntYear": ("my_year", "YEAR", 0, 2155),
+}
+
+
+def int_range(kind: str) -> tuple[int, int]:
+    """The least and the greatest value of an Int kind."""
+    if kind in NARROW_INTS:
+        return NARROW_INTS[kind][2:]
+    largest = 2 ** (int(kind.removeprefix("Int")) - 1)
+    return -largest, largest - 1
+
+
 def representation(kind: str, target: str) -> tuple[dict, dict]:
     """(storage, domain) of a field kind: a type of the generator, or one of the
     full-width kinds of tests/_pietto_harness_generated_forms_plan.py, ``Int32``,
-    ``Int64``, ``Text(n)`` and ``Decimal(p, s)``."""
+    ``Int64``, those of ``NARROW_INTS``, ``Text(n)``, ``Folded(n)`` (a Text whose MySQL column compares
+    letters without their case), ``Decimal(p, s)`` and ``Timestamp(n)``."""
     if kind in _REPRESENTATION[target]:
         return _REPRESENTATION[target][kind]
     postgres = target == "postgres"
     name, _, listed = kind.rstrip(")").partition("(")
     sizes = [int(size) for size in listed.split(",") if size]
-    if name in ("Int32", "Int64"):
-        bits = int(name[3:])
-        storage = {64: ("pg_int8", "my_bigint"), 32: ("pg_int4", "my_int")}[bits]
-        largest = 2 ** (bits - 1)
-        domain = {"kind": "int_range", "min": f"{-largest}", "max": f"{largest - 1}"}
+    if name in ("Int32", "Int64", *NARROW_INTS):
+        wide = {"Int64": ("pg_int8", "my_bigint"), "Int32": ("pg_int4", "my_int")}
+        storage = wide.get(name) or ("pg_int8", NARROW_INTS[name][0])
+        least, most = int_range(name)
+        domain = {"kind": "int_range", "min": f"{least}", "max": f"{most}"}
         return {"kind": storage[not postgres]}, domain
-    if name == "Text":
+    if name in ("Text", "Folded"):
         length = sizes[0]
-        storage, domain = _REPRESENTATION[target][name]
+        storage, domain = _REPRESENTATION[target]["Text"]
+        if name == "Folded" and not postgres:
+            domain = {**domain, "collation": "utf8mb4_0900_ai_ci"}
         sized = {} if postgres else {"length": length}
         return {**storage, **sized}, {**domain, "max_characters": length}
     if name == "Decimal":
         pair = {"precision": sizes[0], "scale": sizes[1]}
         storage = {"kind": "pg_numeric" if postgres else "my_decimal"}
         return {**storage, **pair}, {"kind": "decimal", **pair}
+    if name == "Timestamp":
+        storage, domain = _REPRESENTATION[target][name]
+        return {**storage, "fractional_seconds": sizes[0]}, domain
     raise ValueError(kind)
 
 

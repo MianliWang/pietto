@@ -218,7 +218,7 @@ fn test_public_journey_refuses_route_bundle_identity_and_premise_before_source()
     let premise = Value::Object(Instance::PostgresDeploymentPremise(Arc::new(
         PostgresDeploymentPremise {
             schemas: Value::Tuple(vec![s("fixture"), s("pg_catalog")]),
-            verify_keys: pietto_execution::py::Value::Bool(false),
+            verify: pietto_execution::py::Value::Str("trust".into()),
         },
     )));
     let limits = Value::Object(Instance::ExecutionLimits(Arc::new(ExecutionLimits {

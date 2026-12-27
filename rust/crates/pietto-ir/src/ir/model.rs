@@ -14,10 +14,18 @@
 /// Extra facts for a single file with relation blocks. The keys are the
 /// unique relation symbols assigned during scope resolution. Column types
 /// come from the corresponding RelationIR's checked output schema.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct FileRelationsIR {
     pub locals: std::collections::BTreeSet<String>,
     pub values: std::collections::BTreeMap<String, Vec<Vec<StaticValue>>>,
+    /// The relations that PostgreSQL stores: groups that a partner's keys pick.
+    pub stored: std::collections::BTreeSet<String>,
+    /// Those that end in an `OFFSET 0`, out of which it keeps the conditions of their readers
+    /// (`filter_guards`).
+    pub fenced: std::collections::BTreeSet<String>,
+    /// The queries that read a measure of a model whose value needs a SELECT of its own: the measure
+    /// as it is written, and where.
+    pub apart: std::collections::BTreeMap<String, (String, SourceSpan)>,
 }
 
 /// py: `ir/model.py:11`: `str | int | float | bool | date | None` (`date` includes `datetime`).
@@ -28,7 +36,7 @@ pub enum StaticValue {
     Bool(bool),
     Int(i128),
     Float(f64),
-    /// A number written with a dot, its digits as written; its value is `binary64`.
+    /// A number read as a Decimal: its digits as written.
     Decimal(pyvalue::decimal::PyDecimal),
     Str(std::sync::Arc<str>),
     /// `datetime.date` as (year, month, day).
@@ -301,6 +309,8 @@ pub struct AggregateCallIR {
     pub function: String,
     pub arguments: Vec<crate::ir::model::ExpressionIR>,
     pub order_by: Vec<std::sync::Arc<crate::ir::model::OrderItemIR>>,
+    /// A `sum` that can find no value to add: its SQL gives 0 there.
+    pub or_zero: bool,
 }
 
 /// py: `ir/model.py:117`
@@ -904,6 +914,8 @@ pub struct WindowOrderItemIR {
     pub expression: crate::ir::model::ExpressionIR,
     pub direction: crate::ir::model::OrderDirectionIR,
     pub direction_is_explicit: bool,
+    /// Whether `None` sorts first; it sorts last otherwise.
+    pub nulls_first: bool,
     pub span: std::sync::Arc<crate::ir::model::SourceSpan>,
 }
 impl WindowOrderItemIR {
@@ -1536,6 +1548,8 @@ pub struct AggregateWindowCallIR {
     pub arguments: Vec<crate::ir::model::ExpressionIR>,
     pub spec: std::sync::Arc<crate::ir::model::WindowSpecIR>,
     pub named_use: Option<std::sync::Arc<crate::ir::model::NamedWindowUseIR>>,
+    /// As [`AggregateCallIR::or_zero`].
+    pub or_zero: bool,
 }
 impl AggregateWindowCallIR {
     /// py: line 1037 (the exact-type checks are Rust's types)
@@ -1583,7 +1597,14 @@ impl AggregateWindowCallIR {
                 "aggregate windows cannot contain nested window calls",
             ));
         }
-        if !aggregate_call_contract(&self.function, &self.arguments, &self.value_type, &[], true) {
+        if !aggregate_call_contract(&self.function, &self.arguments, &self.value_type, &[], true)
+            || !zero_contract(
+                &self.function,
+                self.or_zero,
+                &self.arguments,
+                &self.value_type,
+            )
+        {
             return Err(ir_value_error(
                 "aggregate window arguments or result violate its contract",
             ));
@@ -1632,6 +1653,26 @@ fn callable_symbol(expression: &CallIR) -> bool {
         })
 }
 
+/// Whether the type of an aggregate says what its SQL gives: only `or_zero` makes a `sum` that can
+/// find no value to add one that is never None.
+#[must_use]
+pub fn zero_contract(
+    function: &str,
+    or_zero: bool,
+    arguments: &[ExpressionIR],
+    value_type: &TypeRefIR,
+) -> bool {
+    let never_none = |value_type: &TypeRefIR| value_type.nullability == NullabilityIR::NonNull;
+    if function != "sum" {
+        return !or_zero;
+    }
+    if never_none(value_type) {
+        or_zero || arguments.iter().all(|value| never_none(value.value_type()))
+    } else {
+        !or_zero
+    }
+}
+
 pub fn aggregate_call_contract(
     function: &str,
     arguments: &[crate::ir::model::ExpressionIR],
@@ -1641,6 +1682,8 @@ pub fn aggregate_call_contract(
 ) -> bool {
     use NullabilityIR::{NonNull, Nullable};
     let has = |name: &str, nullability| _aggregate_window_has_type(value_type, name, nullability);
+    // A `sum` that an average reads is None over no rows (`zero_contract`).
+    let total = |name| has(name, Nullable) || function == "sum" && has(name, NonNull);
     if function == "string_agg" {
         return arguments.len() == 2
             && !order_by.is_empty()
@@ -1676,6 +1719,38 @@ pub fn aggregate_call_contract(
     if !order_by.is_empty() {
         return false;
     }
+    if let [argument @ ExpressionIR::ConditionalIR(_)] = arguments
+        && matches!(function, "count" | "count_distinct" | "sum" | "avg")
+    {
+        let kind = argument.value_type();
+        let result = match (function, kind.canonical_name.as_str()) {
+            ("count" | "count_distinct", _) => has("Int", NonNull),
+            (_, "Decimal") => total("Decimal"),
+            (_, "Duration") => total("Duration"),
+            ("sum", "Int") => total("Int"),
+            (_, "Int" | "Float") => total("Float"),
+            _ => false,
+        };
+        return result
+            && kind.canonical_kind == TypeKindIR::Builtin
+            && !_aggregate_call_contains_nested_stage(argument)
+            && branch_values(argument).into_iter().all(|value| {
+                let signed =
+                    matches!(value, ExpressionIR::UnaryIR(_)) && _field_refs(&[value]).is_empty();
+                matches!(value, ExpressionIR::LiteralIR(_))
+                    || match function {
+                        "count" => _aggregate_window_count_argument_shape(value, false).0,
+                        "count_distinct" => {
+                            signed || _aggregate_window_is_count_distinct_argument(value)
+                        }
+                        _ => _aggregate_window_numeric_argument_shape(value, false).0,
+                    }
+            })
+            && _field_refs(&[argument])
+                .iter()
+                .all(|field| field.field.is_some())
+            && reads_a_row(argument);
+    }
     match function {
         "count" => {
             return has("Int", NonNull)
@@ -1699,6 +1774,8 @@ pub fn aggregate_call_contract(
                         && _aggregate_window_is_count_distinct_argument(argument)
                 });
         }
+        "grouping" => return arguments.len() == 1 && has("Bool", NonNull),
+        "grouping_id" => return (1..=31).contains(&arguments.len()) && has("Int", NonNull),
         // A GROUP BY key that MySQL SQL shows by ANY_VALUE; only that emitter makes it.
         "any_value" => {
             return arguments.len() == 1 && value_type == arguments[0].value_type();
@@ -1708,30 +1785,41 @@ pub fn aggregate_call_contract(
     if (function == "sum" || function == "avg") && arguments.len() == 1 {
         let argument = &arguments[0];
         let argument_type = _aggregate_window_builtin_type(argument);
-        let (valid, has_input, has_literal) =
+        let (valid, has_input) =
             _aggregate_window_numeric_argument_shape(argument, allow_grouped_value);
         let result = match argument_type.as_deref() {
             Some("Decimal") => "Decimal",
             Some("Int") if function == "sum" => "Int",
+            Some("Duration") => "Duration",
             _ => "Float",
         };
-        return matches!(argument_type.as_deref(), Some("Int" | "Float" | "Decimal"))
-            && valid
+        return matches!(
+            argument_type.as_deref(),
+            Some("Int" | "Float" | "Decimal" | "Duration")
+        ) && valid
             && has_input
-            && (!has_literal || matches!(argument_type.as_deref(), Some("Int" | "Float")))
-            && has(result, Nullable);
+            && total(result);
     }
     if (function == "min" || function == "max") && arguments.len() == 1 {
         let argument = &arguments[0];
         let argument_type = _aggregate_window_builtin_type(argument);
         return _aggregate_window_is_extrema_argument(argument, allow_grouped_value)
             && argument_type.as_deref().is_some_and(|name| {
-                ["Int", "Float", "Decimal", "Date", "Timestamp"].contains(&name)
+                [
+                    "Int",
+                    "Float",
+                    "Decimal",
+                    "Date",
+                    "Timestamp",
+                    "Duration",
+                    "Instant",
+                ]
+                .contains(&name)
             })
             && has(argument_type.as_deref().unwrap_or_default(), Nullable);
     }
     if ["stddev", "variance", "pvariance", "pstdev"].contains(&function) && arguments.len() == 1 {
-        return resolved_field(&arguments[0])
+        return statistic_argument(&arguments[0])
             && builtin_in(&arguments[0], &["Int", "Float"])
             && has("Float", Nullable);
     }
@@ -1754,18 +1842,84 @@ pub fn aggregate_call_contract(
             && !_aggregate_call_contains_nested_stage(&arguments[0])
             && has("Bool", NonNull);
     }
-    if (function == "median" && arguments.len() == 1)
-        || (function == "quantile" && arguments.len() == 2)
-    {
-        return resolved_field(&arguments[0])
-            && builtin_in(&arguments[0], &["Int", "Float"])
+    let written = match function {
+        "median" => 1,
+        "quantile" => 2,
+        _ => return false,
+    };
+    if let Some((arguments, ranks)) = arguments.split_at_checked(written) {
+        // The fraction has the type that its position is computed in.
+        let result = match _aggregate_window_builtin_type(&arguments[0]).as_deref() {
+            Some("Decimal") => "Decimal",
+            _ => "Float",
+        };
+        // The rank of the value in its group and the count of the values, which only the MySQL
+        // emitter adds.
+        let ranked = |ranks: &[ExpressionIR]| {
+            ranks.len() == 2
+                && (ranks.iter()).all(|rank| resolved_field(rank) && builtin_is(rank, "Int"))
+        };
+        return (ranks.is_empty() || ranked(ranks))
+            && statistic_argument(&arguments[0])
+            && builtin_in(&arguments[0], &["Int", "Float", "Decimal"])
             && arguments[1..].iter().all(|fraction| {
                 matches!(fraction, ExpressionIR::LiteralIR(literal)
-                    if literal.value.binary64().is_some_and(|value| (0.0..=1.0).contains(&value)))
+                    if literal_is(&literal.value, result)
+                        && literal.value.binary64().is_some_and(|value| (0.0..=1.0).contains(&value)))
             })
-            && has("Float", Nullable);
+            && has(result, Nullable);
     }
     false
+}
+
+/// Whether `expression` reads a field, or an `any(...)`.
+fn reads_a_row(expression: &ExpressionIR) -> bool {
+    let mut pending = vec![expression];
+    while let Some(value) = pending.pop() {
+        if matches!(
+            value,
+            ExpressionIR::FieldRefIR(_) | ExpressionIR::ExistsIR(_)
+        ) {
+            return true;
+        }
+        pending.extend(value.nested_expressions());
+    }
+    false
+}
+
+/// The values that an aggregated expression can be: each branch of a conditional, of one in a
+/// branch too, but for None; the expression itself where it is no conditional.
+fn branch_values(expression: &ExpressionIR) -> Vec<&ExpressionIR> {
+    let mut values = Vec::new();
+    let mut pending = vec![expression];
+    while let Some(value) = pending.pop() {
+        if let ExpressionIR::ConditionalIR(node) = value {
+            pending.extend([&node.when_false, &node.when_true]);
+        } else if !value.is_null_literal() {
+            values.push(value);
+        }
+    }
+    values
+}
+
+/// The argument of a statistic: a field, or `Float(...)` of what `sum` takes.
+fn statistic_argument(argument: &ExpressionIR) -> bool {
+    resolved_field(argument)
+        || matches!(argument, ExpressionIR::CastIR(_))
+            && builtin_is(argument, "Float")
+            && _aggregate_window_numeric_argument_shape(argument, false) == (true, true)
+}
+
+/// The decimal places of a fraction of a `quantile`, 1 for a `median`, which writes none: those of
+/// the literal, which holds no zero at its end.
+pub fn quantile_places(arguments: &[ExpressionIR]) -> Option<i64> {
+    match arguments.get(1) {
+        Some(ExpressionIR::LiteralIR(fraction)) => match &fraction.value {
+            StaticValue::Decimal(number) => Some((-number.as_tuple().2).max(0)),
+            _ => None,
+        },
+        _ => Some(1),
+    }
 }
 
 pub const ORDERED_VALUE_FUNCTIONS: &[&str] = &["first", "last"];
@@ -1778,6 +1932,8 @@ pub const ORDERED_VALUE_TYPES: &[&str] = &[
     "Text",
     "Date",
     "Timestamp",
+    "Duration",
+    "Instant",
     "UUID",
 ];
 
@@ -1799,13 +1955,17 @@ pub fn aggregate_composition_leaves(
     }
     let children: Vec<&ExpressionIR> = match expression {
         ExpressionIR::CallIR(call) => call.arguments.iter().collect(),
-        ExpressionIR::BinaryIR(binary)
-            if ["+", "-", "*", "/", "%"].contains(&binary.operator.as_str()) =>
-        {
-            vec![&binary.left, &binary.right]
+        ExpressionIR::BinaryIR(binary) => vec![&binary.left, &binary.right],
+        ExpressionIR::UnaryIR(unary) => vec![&unary.operand],
+        ExpressionIR::CastIR(cast) => vec![&cast.value],
+        ExpressionIR::ConditionalIR(choice) => {
+            vec![&choice.when_true, &choice.condition, &choice.when_false]
         }
-        ExpressionIR::UnaryIR(unary) if unary.operator == "+" || unary.operator == "-" => {
-            vec![&unary.operand]
+        ExpressionIR::ComparisonIR(test) => vec![&test.left, &test.right],
+        ExpressionIR::BetweenIR(test) => vec![&test.value, &test.lower, &test.upper],
+        ExpressionIR::IsNullIR(test) => vec![&test.value],
+        ExpressionIR::MembershipIR(test) => {
+            std::iter::once(&test.value).chain(&test.options).collect()
         }
         _ => return None,
     };
@@ -2063,32 +2223,43 @@ pub fn _aggregate_window_is_grouped_value(expression: &crate::ir::model::Express
     )
 }
 
+/// Whether a number literal holds a value of the type `name`.
+#[must_use]
+pub fn literal_is(value: &StaticValue, name: &str) -> bool {
+    matches!(
+        (value, name),
+        (StaticValue::Int(_), "Int")
+            | (StaticValue::Float(_), "Float")
+            | (StaticValue::Decimal(_), "Decimal")
+    )
+}
+
 pub fn _aggregate_window_numeric_argument_shape(
     expression: &crate::ir::model::ExpressionIR,
     allow_grouped_value: bool,
-) -> (bool, bool, bool) {
+) -> (bool, bool) {
     let expression_type = _aggregate_window_builtin_type(expression);
-    let Some(expression_type) =
-        expression_type.filter(|name| ["Int", "Float", "Decimal"].contains(&name.as_str()))
-    else {
-        return (false, false, false);
+    let Some(expression_type) = expression_type.filter(|name| {
+        ["Int", "Float", "Decimal"].contains(&name.as_str())
+            || pietto_semantic::semantic::times::TIME_TYPES.contains(&name.as_str())
+    }) else {
+        return (false, false);
     };
     if let ExpressionIR::FieldRefIR(reference) = expression {
         let valid = reference.field.is_some();
-        return (valid, valid, false);
+        return (valid, valid);
     }
     if allow_grouped_value && _aggregate_window_is_grouped_value(expression) {
-        return (true, true, false);
+        return (true, true);
     }
     match expression {
-        ExpressionIR::LiteralIR(literal) => (
-            matches!(literal.value, StaticValue::Int(_)) && expression_type == "Int"
-                || literal.value.binary64().is_some() && expression_type == "Float",
-            false,
-            true,
-        ),
+        ExpressionIR::LiteralIR(literal) => (literal_is(&literal.value, &expression_type), false),
+        // `Float(...)` of what an aggregate takes.
+        ExpressionIR::CastIR(cast) if expression_type == "Float" => {
+            _aggregate_window_numeric_argument_shape(&cast.value, allow_grouped_value)
+        }
         ExpressionIR::UnaryIR(unary) => {
-            let (valid, has_input, has_literal) =
+            let (valid, has_input) =
                 _aggregate_window_numeric_argument_shape(&unary.operand, allow_grouped_value);
             (
                 (unary.operator == "+" || unary.operator == "-")
@@ -2096,21 +2267,20 @@ pub fn _aggregate_window_numeric_argument_shape(
                     && _aggregate_window_builtin_type(&unary.operand).as_deref()
                         == Some(expression_type.as_str()),
                 has_input,
-                has_literal,
             )
         }
         ExpressionIR::BinaryIR(binary) => {
             if !["+", "-", "*"].contains(&binary.operator.as_str()) {
-                return (false, false, false);
+                return (false, false);
             }
-            let (left_valid, left_input, left_literal) =
+            let (left_valid, left_input) =
                 _aggregate_window_numeric_argument_shape(&binary.left, allow_grouped_value);
-            let (right_valid, right_input, right_literal) =
+            let (right_valid, right_input) =
                 _aggregate_window_numeric_argument_shape(&binary.right, allow_grouped_value);
             let left_type = _aggregate_window_builtin_type(&binary.left);
             let right_type = _aggregate_window_builtin_type(&binary.right);
             if !left_valid || !right_valid {
-                return (false, false, false);
+                return (false, false);
             }
             let (left_type, right_type) = (left_type.as_deref(), right_type.as_deref());
             let valid = match expression_type.as_str() {
@@ -2121,17 +2291,19 @@ pub fn _aggregate_window_numeric_argument_shape(
                         && (left_type == Some("Decimal") || right_type == Some("Decimal"))
                 }
                 "Int" => left_type == Some("Int") && right_type == Some("Int"),
+                time if pietto_semantic::semantic::times::TIME_TYPES.contains(&time) => {
+                    left_type.zip(right_type).is_some_and(|(left, right)| {
+                        pietto_semantic::semantic::times::arithmetic(&binary.operator, left, right)
+                            == Some(time)
+                    })
+                }
                 _ => [left_type, right_type]
                     .iter()
                     .all(|name| matches!(name, Some("Int" | "Float"))),
             };
-            (
-                valid,
-                left_input || right_input,
-                left_literal || right_literal,
-            )
+            (valid, left_input || right_input)
         }
-        _ => (false, false, false),
+        _ => (false, false),
     }
 }
 
@@ -2162,6 +2334,9 @@ pub fn _aggregate_window_count_argument_shape(
     }
     match expression {
         ExpressionIR::LiteralIR(_) => (true, false),
+        ExpressionIR::CastIR(cast) if name.as_deref() == Some("Float") => {
+            _aggregate_window_count_argument_shape(&cast.value, allow_grouped_value)
+        }
         ExpressionIR::UnaryIR(unary) => {
             let (valid, has_input) =
                 _aggregate_window_count_argument_shape(&unary.operand, allow_grouped_value);
@@ -2212,6 +2387,8 @@ pub fn _aggregate_window_is_count_distinct_argument(
                     "Text",
                     "Date",
                     "Timestamp",
+                    "Duration",
+                    "Instant",
                     "UUID",
                 ],
             );
@@ -2258,6 +2435,8 @@ pub fn _aggregate_window_is_extrema_argument(
 pub struct OrderItemIR {
     pub expression: crate::ir::model::ExpressionIR,
     pub direction: crate::ir::model::OrderDirectionIR,
+    /// Whether `None` sorts first; it sorts last otherwise.
+    pub nulls_first: bool,
     pub span: std::sync::Arc<crate::ir::model::SourceSpan>,
 }
 
@@ -2596,6 +2775,78 @@ pub fn _check_join_invariants(
     Ok(())
 }
 
+/// The operation of a set body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum SetKindIR {
+    Union,
+    Intersect,
+    Except,
+}
+
+/// The rows that a relation of a single file takes from a set operation. Its projections name the
+/// columns, whose types are those of `row_schema`; its source names no table.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SetIR {
+    pub kind: SetKindIR,
+    pub distinct: bool,
+    pub operands: Vec<SetOperandIR>,
+}
+
+impl SetIR {
+    /// Whether it compares rows, which only UNION ALL does not.
+    #[must_use]
+    pub fn compares(&self) -> bool {
+        self.distinct || self.kind != SetKindIR::Union
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SetOperandIR {
+    pub source: std::sync::Arc<crate::ir::model::RelationSourceIR>,
+    /// Its columns by place; None for one that holds only None, which the set types.
+    pub columns: Vec<Option<crate::ir::model::RowFieldIR>>,
+}
+
+/// The aggregate calls that tell a total from a group: of one key as a Bool, and of several as the
+/// digits of an Int.
+pub const GROUPING_FLAG_FUNCTIONS: &[&str] = &["grouping", "grouping_id"];
+
+/// Several grouping sets stand in a relation of their own, which selects keys, flags of its keys
+/// and aggregates and has no clause that reads its groups.
+fn _check_grouping_sets(relation: &RelationIR) -> Result<(), pyvalue::PyError> {
+    let (keys, sets) = (&relation.group_keys, &relation.grouping_sets);
+    let rising = |set: &Vec<usize>| {
+        set.windows(2).all(|pair| pair[0] < pair[1])
+            && set.last().is_none_or(|key| *key < keys.len())
+    };
+    let distinct: std::collections::BTreeSet<_> = sets.iter().collect();
+    let bare = relation.distinct.is_none()
+        && relation.order_by.is_empty()
+        && relation.limit.is_none()
+        && relation.result_predicate.is_none()
+        && relation.qualify.is_none()
+        && relation.named_windows.is_empty()
+        && (relation.projections.iter()).all(|item| {
+            keys.contains(&item.expression)
+                || matches!(
+                    item.expression,
+                    ExpressionIR::FieldRefIR(_) | ExpressionIR::AggregateCallIR(_)
+                )
+        });
+    if !sets.is_empty()
+        && !(bare
+            && sets.len() > 1
+            && distinct.len() == sets.len()
+            && sets.iter().all(rising)
+            && (0..keys.len()).all(|key| sets.iter().any(|set| set.contains(&key))))
+    {
+        return Err(ir_value_error(
+            "grouping sets hold keys of their relation, which has no clause that reads its groups",
+        ));
+    }
+    Ok(())
+}
+
 /// py: `ir/model.py:1789`
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RelationIR {
@@ -2612,11 +2863,15 @@ pub struct RelationIR {
     pub order_by: Vec<std::sync::Arc<crate::ir::model::OrderItemIR>>,
     pub limit: Option<std::sync::Arc<crate::ir::model::LimitIR>>,
     pub group_keys: Vec<crate::ir::model::ExpressionIR>,
+    /// The sets of a GROUP BY that has more than one, as places among `group_keys`: the relation
+    /// has the groups of each, with None for a key outside it. Empty for a plain GROUP BY.
+    pub grouping_sets: Vec<Vec<usize>>,
     pub result_predicate: Option<std::sync::Arc<crate::ir::model::ResultPredicateIR>>,
     pub qualify: Option<std::sync::Arc<crate::ir::model::QualifyIR>>,
     pub named_windows: Vec<std::sync::Arc<crate::ir::model::NamedWindowDeclarationIR>>,
     pub inputs: Vec<std::sync::Arc<crate::ir::model::RelationInputIR>>,
     pub joins: Vec<std::sync::Arc<crate::ir::model::JoinIR>>,
+    pub set: Option<std::sync::Arc<crate::ir::model::SetIR>>,
 }
 impl RelationIR {
     /// py: line 1809. The type checks are the Rust types'.
@@ -2694,6 +2949,25 @@ impl RelationIR {
                 ));
             }
         }
+        if let Some(set) = &self.set {
+            let width = self.projections.len();
+            let bare = self.filter.is_none()
+                && self.distinct.is_none()
+                && self.group_keys.is_empty()
+                && self.order_by.is_empty()
+                && self.limit.is_none()
+                && self.joins.is_empty()
+                && self.row_schema.fields.len() == width;
+            if !bare
+                || set.operands.len() < 2
+                || set.operands.iter().any(|item| item.columns.len() != width)
+            {
+                return Err(ir_value_error(
+                    "a set operation holds its operands' columns and no other clause",
+                ));
+            }
+        }
+        _check_grouping_sets(self)?;
         _check_any_scopes(self)?;
         _check_join_invariants(self)
     }

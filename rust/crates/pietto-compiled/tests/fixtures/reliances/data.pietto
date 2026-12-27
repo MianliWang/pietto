@@ -1,0 +1,36 @@
+export source customers, source orders, source prices, source bills, relationship Early
+
+shape Customer:
+    id: Int
+    region: Text | None
+    customer_key = unique(id)
+
+source customers: Customer = mysql.table("app.customers")
+
+shape Order:
+    id: Int
+    customer_id: Int
+    amount: Int | None
+    placed: Date
+    placed_key = unique(customer_id, placed)
+
+source orders: Order = mysql.table("app.orders")
+
+shape Price:
+    customer_id: Int
+    since: Date
+    price: Int | None
+    price_key = unique(customer_id, since)
+    since_key = unique(since)
+
+source prices: Price = mysql.table("app.prices")
+
+shape Bill:
+    id: Int
+    cost: Decimal(6, 2)
+    bill_key = unique(id)
+
+source bills: Bill = mysql.table("app.bills")
+
+relationship Early(r: Order):
+    r.id < 3

@@ -83,8 +83,8 @@ DIAGNOSTICS = {
         [
             (
                 "PIE-S2361",
-                "VALUES column type must be Bool, Int, Float or Text, optionally "
-                "followed by '| None'.",
+                "VALUES column type must be Bool, Int, Float, Text or "
+                "Decimal(precision, scale), optionally followed by '| None'.",
                 6,
                 16,
                 6,
@@ -119,9 +119,23 @@ DIAGNOSTICS = {
             for span in ((7, 9, 7, 14), (7, 16, 7, 26), (8, 9, 8, 11))
         ],
     ),
+    # One of numbers alone is an expression too, whatever its value is.
+    "not_a_number": (
+        "query q:\n    values(id: Int, r: Decimal(12, 6)):\n        1, 0.1 + 0.2\n"
+        "        2, round(1.55, 1)\n        3, 1.0 / 3\n        4, -(0.3)\n",
+        [
+            (
+                "PIE-S2363",
+                "VALUES cells accept fixed literals only, not parameters or "
+                "expressions.",
+                *span,
+            )
+            for span in ((7, 12, 7, 21), (8, 12, 8, 26), (9, 12, 9, 19))
+        ],
+    ),
     "cell_type": (
         "query q:\n    values(id: Int, f: Float | None, b: Bool):\n"
-        "        1.5, 1, 1\n        None, None, None\n"
+        "        1.5, True, 1\n        None, None, None\n"
         "        9223372036854775808, -1.0, True\n",
         [
             (
@@ -131,8 +145,8 @@ DIAGNOSTICS = {
             )
             for name, declared, span in (
                 ("id", "Int", (7, 9, 7, 12)),
-                ("f", "Float | None", (7, 14, 7, 15)),
-                ("b", "Bool", (7, 17, 7, 18)),
+                ("f", "Float | None", (7, 14, 7, 18)),
+                ("b", "Bool", (7, 20, 7, 21)),
                 ("id", "Int", (8, 9, 8, 13)),
                 ("b", "Bool", (8, 21, 8, 25)),
                 ("id", "Int", (9, 9, 9, 28)),
@@ -216,17 +230,49 @@ def test_grouping_over_a_values_input_completes(tmp_path: Path, case: str) -> No
     assert _check(tmp_path, GROUPED[case]) == (0, [])
 
 
-def test_grouping_over_a_join_of_a_values_input_is_refused(tmp_path: Path) -> None:
-    """The JOIN gives the rows no known grain, so nothing proves that an
-    aggregate reads each row once."""
-    body = (
-        "query q:\n"
-        + SEED_LET
-        + "    from lhs\n    let s = seed\n    inner join s on lhs.id == s.id\n"
-        + COMPUTED_KEY.replace("if id", "if s.id")
+READ_LET = "    from lhs\n    let s = seed\n    inner join s on lhs.id == s.id\n"
+DAYS = (
+    "query days:\n    from generate_series(1, 3, 1) as n\n    select:\n        id = n\n"
+)
+KEYED = (
+    "shape Keyed:\n    id: Int\n    keyed_key = unique(id)\n"
+    'source keyed: Keyed = postgres.table("keyed")\n'
+)
+# The JOIN of rows with no declared key, the value read of them, and the other side.
+UNNAMED = {
+    "a_values_let": (KEYED, SEED_LET + READ_LET.replace("lhs", "keyed"), "s", "keyed"),
+    "both_sides": ("", SEED_LET + READ_LET.replace("lhs", "seed"), "s", "seed"),
+    "a_table_function": (
+        KEYED + DAYS,
+        READ_LET.replace("lhs", "days").replace("seed", "keyed"),
+        "days",
+        "s",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(UNNAMED))
+def test_rows_without_a_declared_key_are_themselves_to_an_aggregate_over_a_join(
+    tmp_path: Path, case: str
+) -> None:
+    """A JOIN that matches a key of the other side, or the distinct literals of
+    a VALUES column, shows each of them once. Any other names what repeats
+    them, and a value that a repeated row does not change is asked nothing."""
+    head, joined, read, other = UNNAMED[case]
+    query = "query q:\n{}    select:\n        value = {}({}.id)\n"
+    matched = head + query.format(joined, "sum", read)
+    assert _check(tmp_path / "matched", matched) == (0, [])
+    joined = joined.replace("==", ">=")
+    largest = head + query.format(joined, "max", read)
+    assert _check(tmp_path / "largest", largest) == (0, [])
+    repeated = head + query.format(joined, "sum", read)
+    code, [(diagnostic, message, *_)] = _check(tmp_path / "repeated", repeated)
+    assert (code, diagnostic) == (1, "PIE-S2333")
+    assert message == (
+        f"The JOIN may show a row of {read} once for each row of {other}, and no key "
+        "says that one alone matches: aggregate each side in a query of its own "
+        f"before the JOIN, or compare a whole key of {other}"
     )
-    message = "Project relation semantic completion is unavailable: q"
-    assert _check(tmp_path, body) == (1, [("PIE-S2333", message, 5, 1, 18, 24)])
 
 
 def test_a_values_let_may_be_read_twice_and_forward(tmp_path: Path) -> None:
@@ -276,3 +322,18 @@ def test_values_is_available_only_in_explicit_module_projects(
                 )
             ],
         )
+
+
+def test_a_decimal_column_holds_cells_that_fit_it_exactly(tmp_path: Path) -> None:
+    body = "query q:\n    values(id: Int, r: {}):\n        1, {}\n"
+
+    for declared, cell in (
+        ("Decimal(5, 4)", "0.5"),
+        ("Decimal(5, 4)", "-1"),
+        ("Float", "2"),
+    ):
+        assert _check(tmp_path, body.format(declared, cell)) == (0, [])
+    code, ((name, message, *_),) = _check(
+        tmp_path, body.format("Decimal(5, 4)", "0.00015")
+    )
+    assert (code, name) == (1, "PIE-S2364") and "Decimal(5, 4)" in message

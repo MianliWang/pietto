@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 
 from _pietto_semantic_public import Checked, checked, output_types, relation
-from _pietto_semantic_messages import aggregate_argument, decimal_division, staging
+from _pietto_semantic_messages import aggregate_argument, staging
 
 SOURCE_PREFIX = (
     "shape Order:\n"
@@ -42,8 +42,8 @@ def test_no_group_decimal_aggregates_are_accepted(relation_kind: str) -> None:
         "smallest_amount",
         "largest_amount",
     ]
-    for field in schema.values():
-        _assert_field(field, "Decimal", "nullable")
+    for name, field in schema.items():
+        _assert_field(field, "Decimal", _nullability(name))
 
 
 def test_qualified_decimal_aggregate_arguments_are_accepted() -> None:
@@ -59,8 +59,8 @@ def test_qualified_decimal_aggregate_arguments_are_accepted() -> None:
     schema = _schema(result)
 
     assert _errors(result) == []
-    for field in schema.values():
-        _assert_field(field, "Decimal", "nullable")
+    for name, field in schema.items():
+        _assert_field(field, "Decimal", _nullability(name))
 
 
 def test_grouped_decimal_aggregate_projections_are_accepted() -> None:
@@ -93,30 +93,37 @@ def test_grouped_decimal_aggregate_projections_are_accepted() -> None:
         "smallest_amount",
         "largest_amount",
     ):
-        _assert_field(schema[name], "Decimal", "nullable")
+        _assert_field(schema[name], "Decimal", _nullability(name))
 
 
+def test_a_decimal_quotient_is_no_aggregate_argument() -> None:
+    """An argument takes `+`, `-` and `*`: a quotient is staged."""
+    result = checked(
+        SOURCE_PREFIX + "table decimal_order_stats:\n"
+        "    from orders\n"
+        "    select:\n"
+        "        value = avg(amount / amount)\n"
+    )
+
+    assert _errors(result) == [("PIE-S2315", aggregate_argument("avg", staging("avg")))]
+
+
+@pytest.mark.parametrize("function", ("sum", "avg", "min", "max"))
 @pytest.mark.parametrize(
-    ("projection", "way"),
-    [
-        # A `/` that reads a Decimal has no type: no way exists yet.
-        ("value = avg(amount / amount)", decimal_division("avg")),
-        ("value = min(amount + 1)", None),
-        ("value = max(amount + 1)", None),
-    ],
+    "argument", ("amount + 1", "amount * (1 - amount)", "amount - 0.5")
 )
-def test_decimal_aggregate_expression_arguments_remain_deferred(
-    projection: str, way: str | None
+def test_a_number_literal_may_join_a_decimal_aggregate_argument(
+    function: str, argument: str
 ) -> None:
     result = checked(
         SOURCE_PREFIX + "table decimal_order_stats:\n"
         "    from orders\n"
         "    select:\n"
-        f"        {projection}\n"
+        f"        value = {function}({argument})\n"
     )
 
-    function_name = projection.split("(", maxsplit=1)[0].removeprefix("value = ")
-    assert _errors(result) == [("PIE-S2315", aggregate_argument(function_name, way))]
+    assert _errors(result) == []
+    _assert_field(_schema(result)["value"], "Decimal", _nullability(function))
 
 
 def test_decimal_multiplication_preserves_the_decimal_scalar_type() -> None:
@@ -129,7 +136,7 @@ def test_decimal_multiplication_preserves_the_decimal_scalar_type() -> None:
     field = _schema(result)["value"]
 
     assert _errors(result) == []
-    _assert_field(field, "Decimal", "unknown")
+    _assert_field(field, "Decimal", "non_null")
 
 
 @pytest.mark.parametrize(
@@ -161,20 +168,50 @@ def test_existing_aggregate_expression_argument_diagnostics_remain_deferred(
 @pytest.mark.parametrize(
     ("function_name", "field_name", "actual_type", "expected"),
     [
-        ("sum", "active", "Bool", "Int, Float, or Decimal"),
-        ("avg", "status", "Text", "Int, Float, or Decimal"),
-        ("sum", "order_date", "Date", "Int, Float, or Decimal"),
-        ("avg", "created_at", "Timestamp", "Int, Float, or Decimal"),
-        ("sum", "raw", "Bytes", "Int, Float, or Decimal"),
-        ("avg", "payload", "Json", "Int, Float, or Decimal"),
-        ("sum", "id", "UUID", "Int, Float, or Decimal"),
-        ("avg", "anything", "Any", "Int, Float, or Decimal"),
-        ("min", "active", "Bool", "Int, Float, Decimal, Date, or Timestamp"),
-        ("max", "status", "Text", "Int, Float, Decimal, Date, or Timestamp"),
-        ("min", "raw", "Bytes", "Int, Float, Decimal, Date, or Timestamp"),
-        ("max", "payload", "Json", "Int, Float, Decimal, Date, or Timestamp"),
-        ("min", "id", "UUID", "Int, Float, Decimal, Date, or Timestamp"),
-        ("max", "anything", "Any", "Int, Float, Decimal, Date, or Timestamp"),
+        ("sum", "active", "Bool", "Int, Float, Decimal, or Duration"),
+        ("avg", "status", "Text", "Int, Float, Decimal, or Duration"),
+        ("sum", "order_date", "Date", "Int, Float, Decimal, or Duration"),
+        ("avg", "created_at", "Timestamp", "Int, Float, Decimal, or Duration"),
+        ("sum", "raw", "Bytes", "Int, Float, Decimal, or Duration"),
+        ("avg", "payload", "Json", "Int, Float, Decimal, or Duration"),
+        ("sum", "id", "UUID", "Int, Float, Decimal, or Duration"),
+        ("avg", "anything", "Any", "Int, Float, Decimal, or Duration"),
+        (
+            "min",
+            "active",
+            "Bool",
+            "Int, Float, Decimal, Date, Timestamp, Duration, or Instant",
+        ),
+        (
+            "max",
+            "status",
+            "Text",
+            "Int, Float, Decimal, Date, Timestamp, Duration, or Instant",
+        ),
+        (
+            "min",
+            "raw",
+            "Bytes",
+            "Int, Float, Decimal, Date, Timestamp, Duration, or Instant",
+        ),
+        (
+            "max",
+            "payload",
+            "Json",
+            "Int, Float, Decimal, Date, Timestamp, Duration, or Instant",
+        ),
+        (
+            "min",
+            "id",
+            "UUID",
+            "Int, Float, Decimal, Date, Timestamp, Duration, or Instant",
+        ),
+        (
+            "max",
+            "anything",
+            "Any",
+            "Int, Float, Decimal, Date, Timestamp, Duration, or Instant",
+        ),
     ],
 )
 def test_decimal_aggregate_slice_preserves_unsupported_direct_field_types(
@@ -196,6 +233,11 @@ def test_decimal_aggregate_slice_preserves_unsupported_direct_field_types(
         ("sum", "Bool"): "; count with `sum(1 for o in group if o.active)`",
         ("min", "Bool"): "; for a test of the group write "
         "`all(o.active for o in group)`",
+        (
+            "max",
+            "Text",
+        ): f"; write `first({field_name}, order by {field_name} desc, ...)` "
+        "(not on MySQL); the order has to end in a unique key",
     }.get((function_name, actual_type), "")
     assert _errors(result) == [
         (
@@ -214,10 +256,10 @@ def test_decimal_aggregate_slice_preserves_unsupported_direct_field_types(
             ("PIE-S2311", "Nested aggregate avg() is not supported"),
         ),
         (
-            "value = sum(amount) if True else 1",
+            "value = sum(amount) if any(o.amount > 0 for o in orders) else 1",
             (
                 "PIE-S2310",
-                "Aggregate composition requires scalar calls or arithmetic over direct aggregates, group keys and literals; invalid composition around sum(); select the sum() under a name in one query, then compute with that name in another that reads it with `from`",
+                "An output that computes over sum() cannot hold `any(...)` over a relation; select the sum() under a name in one query, then compute with that name in another that reads it with `from`",
             ),
         ),
         (
@@ -228,7 +270,7 @@ def test_decimal_aggregate_slice_preserves_unsupported_direct_field_types(
             "status\n        value = sum(amount)",
             (
                 "PIE-S2312",
-                "Aggregate projections cannot be mixed with non-aggregate projections without GROUP BY; group by the other fields, or select only aggregates here and add the other columns, such as a constant, in another query that reads this one with `from`",
+                "Aggregate projections cannot be mixed with non-aggregate projections without GROUP BY; group by the other fields, or select only aggregates here and add the other columns in another query that reads this one with `from`",
             ),
         ),
         # A quotient of a Decimal aggregate has no type and is an aggregate projection.
@@ -236,14 +278,14 @@ def test_decimal_aggregate_slice_preserves_unsupported_direct_field_types(
             "status\n        value = sum(amount) / 2",
             (
                 "PIE-S2312",
-                "Aggregate projections cannot be mixed with non-aggregate projections without GROUP BY; group by the other fields, or select only aggregates here and add the other columns, such as a constant, in another query that reads this one with `from`",
+                "Aggregate projections cannot be mixed with non-aggregate projections without GROUP BY; group by the other fields, or select only aggregates here and add the other columns in another query that reads this one with `from`",
             ),
         ),
         (
             "value = sum(amount) / 2\n        place = rank() window(order by status)",
             (
                 "PIE-S2312",
-                "Aggregate projections cannot be mixed with non-aggregate projections without GROUP BY; group by the other fields, or select only aggregates here and add the other columns, such as a constant, in another query that reads this one with `from`",
+                "Aggregate projections cannot be mixed with non-aggregate projections without GROUP BY; group by the other fields, or select only aggregates here and add the other columns in another query that reads this one with `from`",
             ),
         ),
     ],
@@ -327,7 +369,7 @@ def test_decimal_aggregate_results_read_the_decimal_argument() -> None:
     ] == [
         (function, [("Decimal", "non_null")], result)
         for function, result in (
-            ("sum", ("Decimal", "nullable")),
+            ("sum", ("Decimal", "non_null")),
             ("avg", ("Decimal", "nullable")),
             ("min", ("Decimal", "nullable")),
             ("max", ("Decimal", "nullable")),
@@ -350,6 +392,11 @@ def _errors(result: Checked) -> list[tuple[str, str]]:
         for diagnostic in result.diagnostics
         if diagnostic.severity == "error"
     ]
+
+
+def _nullability(name: str) -> str:
+    """Only a sum has a value over no rows, 0."""
+    return "non_null" if name in ("sum", "total_amount") else "nullable"
 
 
 def _assert_field(

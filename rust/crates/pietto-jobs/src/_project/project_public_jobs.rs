@@ -20,7 +20,8 @@ use pyvalue::json::Value as Json;
 use pyvalue::{PyError, PyErrorKind};
 
 use crate::_project::project_job_runtime::{
-    _open_runtime, MIB, NativeSource, Opener, Policy, Runtime, SinkTarget, Trust, Unit, UnitState,
+    _open_runtime, Classify, MIB, NativeSource, Opener, Policy, Runtime, SinkTarget, Trust, Unit,
+    UnitState,
 };
 use crate::_project::project_job_store::{
     self as store, CONTROL_OPERATIONS, OperationResult, limit_of,
@@ -28,7 +29,7 @@ use crate::_project::project_job_store::{
 use crate::_project::project_job_workspace::{
     CONTROL_RESERVE, JobError, JobResult, Number, Workspace, open_workspace, read,
 };
-use pietto_exec::_project::project_execution::ExecutionLimits;
+use pietto_exec::_project::project_execution::{ExecutionLimits, Verify};
 use pietto_exec::_project::project_public_r2_proposal::{LiveR2Preparation, R2SourceInput};
 use pietto_exec::py::PostgresAccessOrMySQLAccess as Access;
 use pietto_project_base::_project::project_compiled_schema as schema;
@@ -72,7 +73,7 @@ pub fn _runtime_capacity(root: &str, identity: &str, opener: Opener) -> JobResul
         .unwrap_or((data, limit));
     let available = (data - operations).min(limit - CONTROL_OPERATIONS - operations);
     if available <= 0 {
-        return Err(JobError::store("RUNTIME_UNIT_BOUND"));
+        return Err(JobError::store("STORE_LIMIT"));
     }
     Ok((budget, available))
 }
@@ -220,7 +221,11 @@ pub fn _unit_run(
     let opened = _open_runtime(root, identity, &policy, Number::Float(5.0), opener)?;
     let result = (|| {
         while !opened.reconcile()?.is_empty() {}
-        let handle = opened.submit(Arc::new(unit(&policy)?))?;
+        let alone = Unit {
+            alone: true,
+            ..unit(&policy)?
+        };
+        let handle = opened.submit(Arc::new(alone))?;
         loop {
             let state = opened.wait(&handle, 1.0)?;
             if state.terminal.is_some() {
@@ -247,6 +252,7 @@ fn source(
     route: &str,
     access: Access,
     schemas: Vec<String>,
+    verify: Verify,
     limits: ExecutionLimits,
     isolation: &str,
     live_r2: Option<Arc<LiveR2Preparation>>,
@@ -256,6 +262,7 @@ fn source(
         route: route.to_owned(),
         access,
         schemas,
+        verify,
         limits,
         isolation: isolation.to_owned(),
         refinement: None,
@@ -278,11 +285,14 @@ pub fn capture(
     route: &str,
     access: Access,
     schemas: Vec<String>,
+    verify: Verify,
     limits: ExecutionLimits,
     isolation: &str,
     values: Vec<PyValue>,
     parameters: Option<IndexMap<String, PyValue>>,
     supported: Vec<schema::Value>,
+    operation: Option<String>,
+    classify: Option<Classify>,
 ) -> JobResult<(UnitState, Option<PendingClose>)> {
     _unit_run(
         root,
@@ -293,9 +303,13 @@ pub fn capture(
                 seconds: _ceil_seconds(limits.seconds)?,
                 values,
                 parameters,
-                source: source(route, access, schemas, limits, isolation, None, supported),
+                source: source(
+                    route, access, schemas, verify, limits, isolation, None, supported,
+                ),
                 durable: policy.durable,
                 operations: policy.operations,
+                operation,
+                classify,
                 template,
                 ..Unit::new("CAPTURE", root, identity, job, generation, None)
             })
@@ -315,6 +329,7 @@ pub fn capture_recoverable(
     route: &str,
     access: Access,
     schemas: Vec<String>,
+    verify: Verify,
     limits: ExecutionLimits,
     isolation: &str,
     values: Vec<PyValue>,
@@ -322,6 +337,8 @@ pub fn capture_recoverable(
     source_requirements: Option<Vec<R2SourceInput>>,
     live_r2: Option<Arc<LiveR2Preparation>>,
     supported: Vec<schema::Value>,
+    operation: Option<String>,
+    classify: Option<Classify>,
 ) -> JobResult<(UnitState, Option<PendingClose>)> {
     _unit_run(
         root,
@@ -333,12 +350,14 @@ pub fn capture_recoverable(
                 values,
                 parameters,
                 source: source(
-                    route, access, schemas, limits, isolation, live_r2, supported,
+                    route, access, schemas, verify, limits, isolation, live_r2, supported,
                 ),
                 durable: policy.durable,
                 operations: policy.operations,
                 extraction: true,
                 source_requirements,
+                operation,
+                classify,
                 template,
                 ..Unit::new("CAPTURE", root, identity, job, generation, None)
             })
@@ -359,6 +378,7 @@ pub fn recover_recoverable(
     route: &str,
     access: Access,
     schemas: Vec<String>,
+    verify: Verify,
     limits: ExecutionLimits,
     isolation: &str,
     values: Vec<PyValue>,
@@ -370,6 +390,7 @@ pub fn recover_recoverable(
     live_r2: Option<Arc<LiveR2Preparation>>,
     operation: Option<String>,
     supported: Vec<schema::Value>,
+    classify: Option<Classify>,
 ) -> JobResult<(UnitState, Option<PendingClose>)> {
     _unit_run(
         root,
@@ -381,13 +402,14 @@ pub fn recover_recoverable(
                 values,
                 parameters,
                 source: source(
-                    route, access, schemas, limits, isolation, live_r2, supported,
+                    route, access, schemas, verify, limits, isolation, live_r2, supported,
                 ),
                 durable: policy.durable,
                 operations: policy.operations,
                 checkpoint,
                 purpose: purpose.to_owned(),
                 operation,
+                classify,
                 source_requirements,
                 template,
                 ..Unit::new("RECOVER", root, identity, job, generation, trust)
@@ -408,6 +430,7 @@ pub fn relay(
     route: &str,
     access: Access,
     schemas: Vec<String>,
+    verify: Verify,
     limits: ExecutionLimits,
     isolation: &str,
     values: Vec<PyValue>,
@@ -418,6 +441,8 @@ pub fn relay(
     rows: i64,
     batch_rows: i64,
     supported: Vec<schema::Value>,
+    operation: Option<String>,
+    classify: Option<Classify>,
 ) -> JobResult<(UnitState, Option<PendingClose>)> {
     _unit_run(
         root,
@@ -428,13 +453,17 @@ pub fn relay(
                 seconds: _ceil_seconds(limits.seconds)?,
                 values,
                 parameters,
-                source: source(route, access, schemas, limits, isolation, None, supported),
+                source: source(
+                    route, access, schemas, verify, limits, isolation, None, supported,
+                ),
                 durable: policy.durable,
                 operations: policy.operations,
                 sink,
                 rows,
                 purpose: purpose.to_owned(),
                 batch_rows,
+                operation,
+                classify,
                 template,
                 ..Unit::new("RELAY", root, identity, job, generation, trust)
             })

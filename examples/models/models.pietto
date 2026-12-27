@@ -1,0 +1,22 @@
+from "binding.pietto" import source nation, source customer, source orders, source lineitem
+from "types.pietto" import relationship LineOrder, relationship OrderCustomer, relationship CustomerNation
+
+model customer:
+    nation = nation on CustomerNation(customer, nation)
+
+model orders:
+    customer = customer on OrderCustomer(orders, customer)
+    lines = lineitem on LineOrder(lines, orders)
+    order_month = date_trunc("month", o_orderdate)
+    order_count = count()
+    order_total = sum(o_totalprice)
+    avg_order = order_total / order_count
+    order_share = order_total / total(order_total)
+    urgent_total = sum(o.o_totalprice for o in group if o.o_orderpriority == "1-URGENT")
+
+model lineitem:
+    order = orders on LineOrder(lineitem, order)
+    line_quantity = sum(l_quantity)
+    revenue = sum(l_extendedprice * (1 - l_discount))
+
+export model customer, model orders, model lineitem

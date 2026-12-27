@@ -1,4 +1,4 @@
-//! `_editor_facts.single_file_editor_facts` against the oracle over every corpus script:
+//! The declarations of `_editor_facts` against the oracle over every corpus script:
 //!
 //! ```text
 //! PIETTO_AST_DUMPS=<F-astcodec dumps> PIETTO_EDITOR_FACTS=<tools/pbase/dump_editor.py OUT.txt> \
@@ -6,7 +6,9 @@
 //! ```
 //!
 //! A source the oracle checks cleanly is one cell: `analyze` it as the LSP does and compare the
-//! declaration and use lines. A cell whose analysis reaches another lane's `todo!()` waits.
+//! declaration lines. The oracle's use lines are those of 0.2.3, which had one for a whole clause;
+//! [`every_use_is_one_word`] holds what a use is now. A cell whose analysis reaches another lane's
+//! `todo!()` waits.
 
 #[path = "../../pietto-ast/tests/vectors/mod.rs"]
 mod vectors;
@@ -17,9 +19,15 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use pietto_ast::ast_nodes::{Id, Script};
 use pietto_ast::codec::decode_document;
-use pietto_diag::errors::{Severity, SourceLocation};
-use pietto_project::_editor_facts::{EditorDeclaration, single_file_editor_facts};
+use pietto_diag::errors::{Diagnostic, Severity, SourceLocation};
+use pietto_project::_editor_facts::{
+    EditorDeclaration, declarations, lower_file_relations, single_file_editor_facts,
+};
 use pietto_semantic::semantic::analyzer::analyze;
+use pietto_semantic::semantic::typed_places::keeping_types;
+use pietto_syntax::parser_api::parse_source;
+use pyvalue::json::{Key, Value};
+use pyvalue::json_read::{Hooks, loads};
 
 thread_local! {
     static PANIC_AT: RefCell<String> = const { RefCell::new(String::new()) };
@@ -66,7 +74,7 @@ fn editor_facts_match_the_oracle() {
         if let Some(dump) = line.strip_prefix("@ ") {
             current = dump;
             expected.entry(dump).or_default();
-        } else {
+        } else if !line.starts_with("U ") {
             expected
                 .get_mut(current)
                 .expect("a source first")
@@ -85,37 +93,20 @@ fn editor_facts_match_the_oracle() {
         let script: Id<Script> = ast.cast(root.expect("an AST")).expect("a Script");
         let got = catch_unwind(AssertUnwindSafe(|| {
             let semantic = analyze(&mut ast, script, None);
-            if semantic
-                .diagnostics
-                .iter()
-                .any(|d| d.severity == Severity::Error)
-            {
+            // The tie rule came after the oracle: a file that only it refuses has its facts.
+            let tie = |d: &Diagnostic| {
+                let message = d.message.as_str().unwrap_or_default();
+                d.code == "PIE-S2389" || message.contains("can change the text that `string_agg`")
+            };
+            if (semantic.diagnostics.iter()).any(|d| d.severity == Severity::Error && !tie(d)) {
                 return vec!["semantic error".to_owned()];
             }
-            let facts = single_file_editor_facts(
-                &ast,
-                script,
-                &semantic.model,
-                Some(&"buffer.pietto".into()),
-            );
-            let mut lines: Vec<String> = facts
-                .declarations
+            let path = "buffer.pietto".into();
+            declarations(&ast, script, &[], Some(&path))
                 .iter()
                 .enumerate()
                 .map(|(i, item)| format!("D {i:05} {}", declaration(item)))
-                .collect();
-            lines.extend(facts.uses.iter().enumerate().map(|(i, item)| {
-                let target = item
-                    .target
-                    .as_deref()
-                    .map_or_else(|| "-".to_owned(), declaration);
-                format!(
-                    "U {i:05} {}|{}|{target}",
-                    item.detail,
-                    location(&item.location)
-                )
-            }));
-            lines
+                .collect()
         }));
         match got {
             Ok(got) if got == *want => equal += 1,
@@ -159,4 +150,85 @@ fn editor_facts_match_the_oracle() {
         failures.len()
     );
     assert!(failures.is_empty());
+}
+
+/// Over every source of the formatter's vectors that checks: a use stands on one word, no word has
+/// two, and the place it leads to holds the word.
+#[test]
+fn every_use_is_one_word() {
+    let sources = vectors::oracle_text(
+        "PIETTO_FMTMIG",
+        "../../../pietto-syntax/tests/vectors/fmtmig.jsonl.zst",
+    );
+    let errors = |found: &[std::sync::Arc<Diagnostic>]| {
+        found.iter().any(|found| found.severity == Severity::Error)
+    };
+    let (mut checked, mut uses, mut wrong) = (0, 0, Vec::new());
+    for line in sources.lines() {
+        let Value::Object(fields) = loads(&line.into(), &mut Hooks::default()).expect("a vector")
+        else {
+            panic!("no object")
+        };
+        let text = fields.iter().find_map(|(key, value)| match (key, value) {
+            (Key::Str(key), Value::Str(text)) if key.as_str() == Some("src") => text.as_str(),
+            _ => None,
+        });
+        // A source with a lone surrogate is no text.
+        let Some(text) = text else { continue };
+        // The columns below count characters of lines that end in a line feed.
+        if text.contains('\r') || text.starts_with('\u{feff}') {
+            continue;
+        }
+        let parsed = parse_source(text, None);
+        let Some(script) = parsed.ast.filter(|_| !errors(&parsed.diagnostics)) else {
+            continue;
+        };
+        let mut ast = parsed.nodes;
+        let Ok(file) = lower_file_relations(&mut ast, script) else {
+            continue;
+        };
+        let (semantic, types) = keeping_types(|| analyze(&mut ast, file.script, None));
+        if errors(&semantic.diagnostics) {
+            continue;
+        }
+        checked += 1;
+        let read = (script, parsed.changes.as_slice(), text);
+        let facts = single_file_editor_facts(&ast, read, (&semantic, &types), None);
+        let lines: Vec<Vec<char>> = text
+            .split('\n')
+            .map(|line| line.chars().collect())
+            .collect();
+        let shown = |at: &SourceLocation, to: i64| -> String {
+            let line = &lines[usize::try_from(at.line - 1).expect("a line")];
+            let from = usize::try_from(at.column - 1).expect("a column");
+            let to = usize::try_from(to - 1).expect("a column").min(line.len());
+            line[from..to.max(from)].iter().collect()
+        };
+        let mut last = None;
+        for found in &facts.uses {
+            uses += 1;
+            let at = &found.location;
+            let word = shown(at, at.end_column.expect("an end"));
+            let name = |c: char| c.is_alphanumeric() || c == '_';
+            // A source's connector is one name of two words, with blanks between them or not.
+            let part = |part: &str| !part.trim().is_empty() && part.trim().chars().all(name);
+            let one = word.split('.').all(part) && !word.starts_with(' ') && !word.ends_with(' ')
+                || found.detail.starts_with(&format!("operator {word}: "));
+            let apart = last.is_none_or(|end| end <= (at.line, at.column));
+            last = Some((at.line, at.end_column.unwrap_or_default()));
+            let led = found.target.as_ref().is_none_or(|target| {
+                let shown = shown(&target.location, i64::MAX);
+                word == "self" || shown.split(|c| !name(c)).any(|part| part == word)
+            });
+            if !(one && apart && led && at.end_line == Some(at.line)) {
+                wrong.push(format!("{word:?} {found:?} in\n{text}"));
+            }
+        }
+    }
+    eprintln!("{checked} sources, {uses} uses, {} wrong", wrong.len());
+    assert!(
+        checked > 5_000 && wrong.is_empty(),
+        "{}",
+        wrong[..wrong.len().min(5)].join("\n\n")
+    );
 }

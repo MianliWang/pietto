@@ -139,9 +139,9 @@ dependencies = [
 
 [[package]]
 name = "indexmap"
-version = "2.14.2"
+version = "2.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
+checksum = "79f7d9f3c5adb32b20c91a75e49ba642d67cf8a0c3df7432e685f2bfefa14b78"
 dependencies = [
  "equivalent",
  "hashbrown",
@@ -212,6 +212,7 @@ dependencies = [
  "pietto-contract",
  "pietto-diag",
  "pietto-emit",
+ "pietto-import",
  "pietto-ir",
  "pietto-lsp",
  "pietto-metadata",
@@ -243,8 +244,10 @@ dependencies = [
 name = "pietto-contract"
 version = "0.0.0"
 dependencies = [
+ "indexmap",
  "pietto-ast",
  "pietto-emit",
+ "pietto-project-base",
  "pietto-project-core",
  "pietto-qbir",
  "pietto-semantic",
@@ -278,8 +281,22 @@ dependencies = [
  "pietto-qbir",
  "pietto-semantic",
  "pietto-sql",
+ "pietto-syntax",
  "pyvalue",
  "sha2",
+]
+
+[[package]]
+name = "pietto-import"
+version = "0.0.0"
+dependencies = [
+ "pietto-ast",
+ "pietto-contract",
+ "pietto-emit",
+ "pietto-semantic",
+ "pietto-syntax",
+ "pyvalue",
+ "sqlparser",
 ]
 
 [[package]]
@@ -298,6 +315,7 @@ name = "pietto-lsp"
 version = "0.0.0"
 dependencies = [
  "indexmap",
+ "pietto-contract",
  "pietto-diag",
  "pietto-package",
  "pietto-project",
@@ -428,7 +446,9 @@ dependencies = [
  "pietto-cli-text",
  "pietto-diag",
  "pietto-emit",
+ "pietto-import",
  "pietto-project-core",
+ "pyvalue",
  "rustix",
  "serde",
  "serde_json",

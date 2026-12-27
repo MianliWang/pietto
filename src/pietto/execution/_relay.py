@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from pietto.execution._errors import Failure
 from pietto.execution._saved import _native_saved
 from pietto.execution._workspace import WorkspaceRef, _native
 
@@ -46,6 +47,8 @@ class RelayReply:
     terminal: str | None
     settlement: str | None
     cleanup: RelayCloseHandle | None = None
+    # As in SaveReply.
+    failure: Failure | None = None
 
 
 def relay_live(

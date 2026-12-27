@@ -1,6 +1,7 @@
 use pietto_project::_project::check::{
-    _check_project_semantics_with_facts, check_project_semantics,
+    _check_project_semantics_with_facts, EditorPass, check_project_semantics,
 };
+use pietto_project::_project_explain::lineage::EditorModule;
 
 use std::sync::Arc;
 
@@ -20,8 +21,8 @@ const A_OK: &str = "from \"models.pietto\" import (\n    source users,\n)\n\ntab
 ///
 /// Q2 (a) for the `forbid` of `_project_editor_facts`: `check --project` (pietto-cli-core) runs
 /// `check_project_semantics`, whose result type holds no editor facts (static witness below) and
-/// which passes `editor_facts = false`, the flag that alone builds them (the editor check is the
-/// only `true` caller). The same pass with the flag builds facts for both modules.
+/// which passes no `editor` modules, the argument that alone builds them (only the editor check
+/// gives it). The same pass with them builds facts for both modules.
 #[test]
 fn test_cli_project_checks_do_not_build_editor_facts() {
     let _: fn(&mut Ast, &Arc<ProjectParseCheckResult>) -> Checked<_> = check_project_semantics;
@@ -31,9 +32,20 @@ fn test_cli_project_checks_do_not_build_editor_facts() {
     let (diagnostics, ok, _) = check_project_semantics(&mut stages.ast, &stages.parsed);
     assert!(diagnostics.is_empty() && ok);
     let (_, _, _, stopped, facts) =
-        _check_project_semantics_with_facts(&mut stages.ast, &stages.parsed, false);
+        _check_project_semantics_with_facts(&mut stages.ast, &stages.parsed, None, None);
     assert!(stopped.is_empty() && facts.is_empty());
-    let (_, _, _, _, facts) =
-        _check_project_semantics_with_facts(&mut stages.ast, &stages.parsed, true);
+    let modules: Vec<_> = (stages.parsed.parsed_inputs.iter())
+        .map(|input| EditorModule {
+            path: input.path.clone(),
+            script: input.script,
+            changes: Vec::new(),
+        })
+        .collect();
+    let (_, _, _, _, facts) = _check_project_semantics_with_facts(
+        &mut stages.ast,
+        &stages.parsed,
+        Some(&mut EditorPass::of(&modules, &mut Default::default())),
+        None,
+    );
     assert_eq!(facts.len(), 2);
 }

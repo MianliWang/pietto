@@ -1,0 +1,29 @@
+from "binding.pietto" import source lineitem
+
+query t01_lines:
+    from lineitem
+    where l_shipdate <= "1998-09-02"
+    select:
+        l_returnflag
+        l_linestatus
+        l_quantity
+        l_extendedprice
+        l_discount
+        disc_price = l_extendedprice * (1 - l_discount)
+        charge = l_extendedprice * (1 - l_discount) * (1 + l_tax)
+
+query t01:
+    from t01_lines
+    group by l_returnflag, l_linestatus
+    select:
+        l_returnflag
+        l_linestatus
+        sum_qty = sum(l_quantity)
+        sum_base_price = sum(l_extendedprice)
+        sum_disc_price = sum(disc_price)
+        sum_charge = sum(charge)
+        avg_qty = avg(l_quantity)
+        avg_price = avg(l_extendedprice)
+        avg_disc = avg(l_discount)
+        count_order = count()
+    order by l_returnflag, l_linestatus

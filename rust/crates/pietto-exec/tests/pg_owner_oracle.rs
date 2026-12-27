@@ -7,7 +7,7 @@
 //! server's statement logs; without them the test does nothing. A record with `compatibility`
 //! (route postgres_rows) takes the public compiled path instead: `prepare_attempt` of the live
 //! template with its original slot values and an honest deployment premise; each case then also
-//! compares the owner's source qualification and collection preflight receipt. With
+//! compares the owner's source qualification. With
 //! `PIETTO_PG_ROUTE=postgres_rows_r2` the owner is a live R2 refined one (the dump's docstring):
 //! the test reads each source view's definition as the dump does, prepares the refinement through
 //! `prepare_live_refinement` and the refined request as the jobs runtime does, and also compares
@@ -31,8 +31,8 @@ use pietto_emit::_project::project_sql_emission_cli::{_emit_owner, _prepare_emis
 use pietto_emit::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome;
 use pietto_exec::_project::project_execution::{
     CompiledExecution, ExecutionFailure, ExecutionLimits, PostgresADBCDeploymentPremise,
-    PostgresAccess, PostgresDeploymentPremise, compiled_source_description, prepare_execution,
-    results_raised,
+    PostgresAccess, PostgresDeploymentPremise, Verify, compiled_source_description,
+    prepare_execution, results_raised,
 };
 use pietto_exec::_project::project_execution_postgres::{
     CancelSignal, OwnerError, PostgresExecution,
@@ -272,26 +272,14 @@ fn qualification(owner: &PostgresExecution) -> Value {
     })
 }
 
-/// `dump_pg_owner.preflight_of`.
-fn preflight(owner: &PostgresExecution) -> Value {
-    let ints = |v: &[i64]| list(v.iter().copied().map(number));
-    owner.collection_preflight().map_or(Value::Null, |r| {
-        list([
-            ints(&r.source_counts),
-            ints(&r.child_counts),
-            number(r.parents),
-            number(r.children),
-            ints(&r.text_bytes),
-            number(r.row_bytes),
-            number(r.batch_bytes),
-            number(r.total_bytes),
-            list(
-                r.replies
-                    .iter()
-                    .map(|x| list([text(&x.sql), ints(&x.arguments)])),
-            ),
-        ])
-    })
+/// A case of the dump without `preflight`: the counts that the oracle read before the statement of
+/// a collection.
+fn expected(want: &Value, case: &str) -> Value {
+    let Some(Value::Object(pairs)) = get(want, case) else {
+        panic!("{case}")
+    };
+    let kept = |(key, _): &&(Key, Value)| *key != Key::Str(PyStr::from("preflight"));
+    Value::Object(pairs.iter().filter(kept).cloned().collect())
 }
 
 /// `dump_pg_owner.facts_of` of an ADBC owner.
@@ -362,7 +350,6 @@ fn adbc_facts(
         ("buffered", Value::Null),
         ("joined", Value::Bool(owner.control_joined())),
         ("qualification", qualification),
-        ("preflight", Value::Null),
     ];
     if r2() {
         let progress = owner.enumeration.as_ref().map_or(Value::Null, |e| {
@@ -515,7 +502,7 @@ fn r2_owner(
             schemas: schemas(artifact, true),
             route: "postgres_adbc".to_owned(),
             basis: "EXPLICIT_MANAGED_DEPLOYMENT_PREMISE".to_owned(),
-            verify_keys: false,
+            verify: Verify::Trust,
         };
         (None, Some(Arc::new(premise)))
     } else {
@@ -526,7 +513,7 @@ fn r2_owner(
             route: "postgres_rows".to_owned(),
             profile: "finite_pg_v1".to_owned(),
             basis: "EXPLICIT_MANAGED_DEPLOYMENT_PREMISE".to_owned(),
-            verify_keys: false,
+            verify: Verify::Trust,
         };
         (Some(Arc::new(premise)), None)
     };
@@ -558,6 +545,7 @@ fn r2_owner(
             program,
             allow_guard_sql: false,
             live_r2: prepared.witness.clone(),
+            proven: Default::default(),
         });
         verify_guarded_execution(&GuardRequest::Guarded(request.clone()))?;
         return owner_of(adbc, CompiledExecution::Guarded(request));
@@ -567,6 +555,7 @@ fn r2_owner(
         refinement: prepared.refinement.clone(),
         live_r2: prepared.witness.clone(),
         clock: None,
+        proven: Default::default(),
     });
     verify_refined_execution(&request, None)?;
     owner_of(adbc, CompiledExecution::Refined(request))
@@ -681,7 +670,6 @@ fn facts(owner: &Owner, steps: Vec<Value>, extra: Vec<(&str, Value)>) -> Value {
     ];
     if !route().is_empty() {
         pairs.push(("qualification", qualification(owner)));
-        pairs.push(("preflight", preflight(owner)));
     }
     if r2() {
         let progress = owner.enumeration.as_ref().map_or(Value::Null, |e| {
@@ -722,7 +710,7 @@ fn guarded_owner(
             schemas: schemas(&prepared.artifact, r2()),
             route: "postgres_adbc".to_owned(),
             basis: "EXPLICIT_MANAGED_DEPLOYMENT_PREMISE".to_owned(),
-            verify_keys: false,
+            verify: Verify::Trust,
         })
     });
     let refinement = retained
@@ -810,7 +798,7 @@ fn run(
                         &template,
                         access.clone(),
                         schemas(artifact, false),
-                        false,
+                        Verify::Trust,
                         Arc::new(limits),
                         isolation,
                         None,
@@ -838,7 +826,7 @@ fn run(
                         access.clone(),
                         "postgres_rows",
                         schemas(artifact, false),
-                        false,
+                        Verify::Trust,
                         Arc::new(limits),
                         isolation,
                         None,
@@ -1009,8 +997,8 @@ fn pg_owner_matches_the_oracle() {
                 inputs.as_deref(),
                 None,
             );
-            let expected = get(want, case).expect("case");
-            if got != *expected {
+            let expected = expected(want, case);
+            if got != expected {
                 failures.push(format!(
                     "{project} owner {owner} {case}:\n  want {expected:?}\n  got  {got:?}"
                 ));
@@ -1064,8 +1052,8 @@ fn guarded_record(
             None,
             retained.as_deref(),
         );
-        let expected = get(want, case).expect("case");
-        if got != *expected {
+        let expected = expected(want, case);
+        if got != expected {
             failures.push(format!(
                 "{name} {case}:\n  want {expected:?}\n  got  {got:?}"
             ));

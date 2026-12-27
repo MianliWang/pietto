@@ -31,7 +31,7 @@ CORE = {
         )
     )["project"]["version"],
 }
-ARROW = {**CORE, "pyarrow": "26.0.1"}
+ARROW = {**CORE, "pyarrow": "27.0.0"}
 # The postgres_rows client is compiled in (l5pgdeps): its extra is PyArrow alone.
 POSTGRES = ARROW
 # So are the MySQL client, the ADBC driver manager (which the ADBC driver still
@@ -63,12 +63,12 @@ EXTRAS = {
 # Artifact Requires-Dist: (name, requirement extras, specifier, extra marker).
 REQUIRES = frozenset(
     {
-        ("pyarrow", (), "==26.0.1", "arrow"),
-        ("pyarrow", (), "==26.0.1", "execute-postgres"),
-        ("pyarrow", (), "==26.0.1", "execute-mysql"),
-        ("pyarrow", (), "==26.0.1", "execute-postgres-adbc"),
+        ("pyarrow", (), "==27.0.0", "arrow"),
+        ("pyarrow", (), "==27.0.0", "execute-postgres"),
+        ("pyarrow", (), "==27.0.0", "execute-mysql"),
+        ("pyarrow", (), "==27.0.0", "execute-postgres-adbc"),
         ("adbc-driver-postgresql", (), "==1.13.0", "execute-postgres-adbc"),
-        ("pyarrow", (), "==26.0.1", "execute-duckdb"),
+        ("pyarrow", (), "==27.0.0", "execute-duckdb"),
         ("pandas", (), "==3.1.2", "interop-pandas"),
         ("polars", (), "==2.2.0", "interop-polars"),
         ("numpy", (), "==2.5.5", "interop-numpy"),
@@ -405,7 +405,7 @@ def check_cell(cell: dict, wheel: bytes) -> dict:
     need(facts["lazy"] == [], "LAZY_IMPORT")
     need(
         facts["arrow"]
-        == ("ARROW_DEPENDENCY_MISSING" if recipe == "core" else "26.0.1"),
+        == ("ARROW_DEPENDENCY_MISSING" if recipe == "core" else "27.0.0"),
         "ARROW_BOUNDARY",
     )
     selected = set(EXTRAS[recipe])

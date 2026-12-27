@@ -5,10 +5,12 @@
 //! `save_recoverable`/`recover` (every argument, the forged `/not-opened` workspace included) and
 //! each direct `prepare_live_refinement` of a compiled query, with the 0.2.3 outcome
 //! (`tests/fixtures/forge_l5fp_qbir1_r2.jsonl`; the five emission digests of a MySQL `lower` or
-//! `upper` are those of the SQL that returns the whole text). A replay rebuilds each project,
+//! `upper` are those of the SQL that returns the whole text, and the one of an `Int` division is
+//! that of a document that lists PIE-S2106). A replay rebuilds each project,
 //! compiles it through this crate and makes the same calls; each port asserts its test's own
 //! expectations on them and that every call's outcome is the recorded one.
-//! The fixtures' MySQL facts hold the statement's optimizer hint, added by hand.
+//! The fixtures' MySQL facts hold the statement's optimizer hint and the one name of equal windows,
+//! added by hand.
 #![allow(dead_code)]
 
 use std::path::PathBuf;
@@ -316,13 +318,13 @@ impl Replay {
             "PostgresDeploymentPremise" => {
                 Instance::PostgresDeploymentPremise(Arc::new(PostgresDeploymentPremise {
                     schemas: f[0].clone(),
-                    verify_keys: pietto_execution::py::Value::Bool(false),
+                    verify: pietto_execution::py::Value::Str("trust".into()),
                 }))
             }
             "MySQLDeploymentPremise" => {
                 Instance::MySQLDeploymentPremise(Arc::new(MySQLDeploymentPremise {
                     schemas: f[0].clone(),
-                    verify_keys: pietto_execution::py::Value::Bool(false),
+                    verify: pietto_execution::py::Value::Str("trust".into()),
                 }))
             }
             "ExecutionLimits" => Instance::ExecutionLimits(Arc::new(ExecutionLimits {
@@ -331,6 +333,7 @@ impl Replay {
                 max_rows: f[2].clone(),
                 max_bytes: f[3].clone(),
                 seconds: f[4].clone(),
+                second_run: Value::Bool(true),
             })),
             "R2SourceInput" => Instance::R2SourceInput(Arc::new(r2_input(fields))),
             other => panic!("class {other}"),

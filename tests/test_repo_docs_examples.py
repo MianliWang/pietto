@@ -1,10 +1,11 @@
 """Current guides check their Pietto examples as each page shows them.
 
 A ```pietto block is one complete file, checked as `pietto check --check-mode
-strict` checks it. With nothing after `pietto` on its opening fence line it
-reports no diagnostic; otherwise the words after `pietto` are the codes it
-reports, in report order (an example that shows a diagnostic, or a form that a
-single file refuses, such as a project-only one). See docs/style.md,
+strict` checks it, and as the only module of a project. With nothing after
+`pietto` on its opening fence line neither reports a diagnostic; otherwise the
+words after `pietto` are the codes that the single file reports, in report order
+(an example that shows a diagnostic, or a form that a single file refuses, such
+as a project-only one), and those after the word `project` the project's. See docs/style.md,
 Documentation examples. Every block of README.md, examples/README.md, docs/*.md and the
 release-note fragments docs/release-notes.d/*.md is also already formatted:
 `pietto fmt --check` accepts it. The capability guide compares the same
@@ -16,11 +17,14 @@ module.
 
 from __future__ import annotations
 
+from contextlib import closing
 import json
 from pathlib import Path
 import re
 import shlex
 import shutil
+import sqlite3
+from typing import Any
 
 import pytest
 
@@ -33,6 +37,7 @@ from scripts import release_notes
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CAPABILITIES = REPO_ROOT / "docs/capabilities.md"
+PROJECT = 'schema_version = 2\n\n[sources]\ninclude = ["*.pietto"]\n'
 GUIDES = (
     "README.md",
     "examples/README.md",
@@ -76,11 +81,18 @@ def test_documented_example_reports_exactly_its_marked_codes(
 ) -> None:
     path = tmp_path / "example.pietto"
     path.write_text(source, encoding="utf-8")
-    main(["check", str(path), "--check-mode", "strict", "--format", "json"])
-    diagnostics = json.loads(capsys.readouterr().out)["diagnostics"]
-    assert [d["code"] for d in diagnostics] == codes, [
-        d["message"] for d in diagnostics
-    ]
+    (tmp_path / "pietto.toml").write_text(PROJECT, encoding="utf-8")
+    at = codes.index("project") if "project" in codes else len(codes)
+    for command, expected in (
+        ([str(path), "--check-mode", "strict"], codes[:at]),
+        (["--project", str(tmp_path)], codes[at + 1 :]),
+    ):
+        main(["check", *command, "--format", "json"])
+        diagnostics = json.loads(capsys.readouterr().out)["diagnostics"]
+        assert [d["code"] for d in diagnostics] == expected, (
+            command[0],
+            [d["message"] for d in diagnostics],
+        )
 
 
 @pytest.mark.parametrize(("source", "codes"), _examples(FORMATTED))
@@ -113,8 +125,10 @@ def _mode_result(args: list[str], capsys: pytest.CaptureFixture[str]) -> str:
         (error,) = report["cli_errors"]
         result = error["kind"]
     elif report.get("diagnostics"):
-        (diagnostic,) = report["diagnostics"]
-        result = diagnostic["code"]
+        codes = [item["code"] for item in report["diagnostics"]]
+        result = " + ".join(codes[:2])
+        if len(codes) > 2:
+            result += " + …"
     elif "status" in report:
         assert report["fixed_values"] == []
         result = report["status"]
@@ -129,6 +143,12 @@ def test_examples_guide_emits_each_project_on_its_own_target(
 ) -> None:
     expected = {
         "order_totals": [("order_id", "Int"), ("total_cents", "Int")],
+        "m03": [
+            ("n_name", "Text"),
+            ("orders", "Int"),
+            ("order_total", "Decimal"),
+            ("line_quantity", "Decimal"),
+        ],
         "balances": [("seq", "Int"), ("delta_cents", "Int"), ("balance_cents", "Int")],
         "wait_summary": [("measured", "Int"), ("median_minutes", "Float")],
         "event_calendar": [
@@ -312,16 +332,17 @@ def _emit_queries(root: Path, dialect: str, source: str) -> list[str]:
         )
     )
     protocol = {"postgres": "postgres_extended", "mysql": "mysql_prepared"}
-    contract["environment"].append(
-        {
-            "key": "parameter_protocol",
-            "scope": "statement",
-            "value": protocol[dialect],
-        }
-    )
+    if dialect in protocol:
+        contract["environment"].append(
+            {
+                "key": "parameter_protocol",
+                "scope": "statement",
+                "value": protocol[dialect],
+            }
+        )
     _project(
         root,
-        'schema_version = 2\n\n[sources]\ninclude = ["*.pietto"]\n',
+        PROJECT,
         {"main.pietto": source},
         json.dumps(contract),
     )
@@ -380,13 +401,36 @@ def test_the_float_quotients_with_a_named_operand_emit(
     page = (REPO_ROOT / "docs/language.md").read_text(encoding="utf-8")
     section = page.split('<a id="float-division"></a>')[1]
     section = section.split('<a id="int-division"></a>')[0]
-    source = "\n".join(block for _, _, block in release_notes.examples(section))
-    source = source.replace("postgres.table", f"{dialect}.table")
-    source = source.replace("mysql.table", f"{dialect}.table")
-    assert _emit_queries(tmp_path / "samples", dialect, source)[-2:] == [
-        "scaled",
-        "leading",
+    emitted = []
+    for number, (_, _, source) in enumerate(release_notes.examples(section)):
+        source = re.sub(r"\b(postgres|mysql)\.table", f"{dialect}.table", source)
+        emitted += _emit_queries(tmp_path / str(number), dialect, source)
+    assert emitted[-2:] == ["scaled", "leading"]
+
+
+@pytest.mark.parametrize("dialect", ("postgres", "mysql", "duckdb"))
+def test_the_query_forms_of_the_interop_guide_emit(
+    dialect: str, tmp_path: Path
+) -> None:
+    """The guide sends the reader of a refusal to these forms on each target."""
+    page = (REPO_ROOT / "docs/interop.md").read_text(encoding="utf-8")
+    section = page.split("\n### Refusals and fixes\n")[1].split("\n### ")[0]
+    fixes = re.findall(r"`(\w+ = [^`]+)`", section)
+    assert fixes == [
+        "level = coalesce(level, 0.0)",
+        "v = coalesce(max(v), 0)",
+        "ok = 1 if ok else 0",
     ]
+    place = "arrow" if dialect == "duckdb" else "table"
+    source = (
+        "shape Reading:\n    k: Int\n    level: Float | None\n    v: Int | None\n"
+        "    ok: Bool\n    n: Int\n"
+        f'source readings: Reading = {dialect}.{place}("readings")\n'
+    )
+    for number, fix in enumerate((*fixes, "n = Float(n)")):
+        group = "    group by k\n" if "max(" in fix else ""
+        source += f"query q{number}:\n    from readings\n{group}    select {fix}\n"
+    assert len(_emit_queries(tmp_path / "samples", dialect, source)) == 4
 
 
 def test_worked_example_commands_run_as_the_page_shows(
@@ -483,6 +527,102 @@ def test_the_two_module_example_has_the_sql_of_one_module(
             two.name,
             two.dialect,
         )
+
+
+@pytest.mark.parametrize("target", ["postgres", "mysql", "duckdb", "sqlite"])
+def test_orders_and_lines_keep_their_grain_across_bindings(
+    tmp_path: Path, target: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    example = REPO_ROOT / "examples/models"
+    binding = example if target == "postgres" else example / target
+    for name in ("pietto.toml", "types.pietto", "models.pietto", "main.pietto"):
+        shutil.copyfile(example / name, tmp_path / name)
+    for name in ("binding.pietto", "contract.json"):
+        shutil.copyfile(binding / name, tmp_path / name)
+
+    def emit(*selector: str) -> dict[str, Any]:
+        args = [
+            "emit-sql",
+            "--project",
+            str(tmp_path),
+            *selector,
+            "--dialect",
+            target,
+            "--emission-contract",
+            "contract.json",
+        ]
+        assert main(args) == 0, capsys.readouterr()
+        doc = json.loads(capsys.readouterr().out)
+        assert doc["status"] == "VERIFIED" and doc["target"]["family"] == target
+        return doc
+
+    request = emit("--request", str(example / "request.json"))
+    statements = {}
+    for name in ("m03", "by_ship_mode", "air_orders", "shares", "m09"):
+        doc = emit("--module", "main.pietto", "--kind", "query", "--name", name)
+        if name == "m03":
+            assert doc["sql"] == request["sql"]
+        statements[name] = doc["sql"]
+        if name == "by_ship_mode":
+            assert [
+                (v["output"], v["overlap_keys"]) for v in doc["measures"]["outputs"]
+            ] == [
+                ("order_total", ["mode"]),
+                ("line_quantity", []),
+            ]
+
+    if target != "sqlite":
+        return
+
+    # The orders and lines in docs/models.md. SQLite stores amounts in hundredths.
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.executescript(
+            """
+            CREATE TABLE nation(n_nationkey, n_name);
+            CREATE TABLE customer(c_custkey, c_nationkey, c_mktsegment);
+            CREATE TABLE orders(o_orderkey, o_custkey, o_totalprice, o_orderdate, o_orderpriority);
+            CREATE TABLE lineitem(l_orderkey, l_linenumber, l_quantity,
+                                  l_extendedprice, l_discount, l_shipmode);
+            INSERT INTO orders VALUES (1, 77, 0, '1995-02-07', '5-LOW');
+            """
+        )
+        # Moving division out of the measure would fail the report at zero.
+        assert db.execute(statements["shares"]).fetchall() == [(None, "0.00", None)]
+        db.executescript(
+            """
+            DELETE FROM orders;
+            INSERT INTO nation VALUES (1, 'FRANCE');
+            INSERT INTO customer VALUES (10, 1, 'AUTO');
+            INSERT INTO orders VALUES (1, 10, 10000, '1995-01-05', '1-URGENT'),
+                                      (2, 10, 5000, '1995-02-06', '5-LOW'),
+                                      (3, 77, 5000, '1995-02-07', '5-LOW');
+            INSERT INTO lineitem VALUES (1, 1, 100, 1000, 10, 'AIR'),
+                                        (1, 2, 200, 2000, 0, 'RAIL'),
+                                        (1, 3, 400, 1000, 0, 'AIR'),
+                                        (2, 1, 300, 3000, 5, 'RAIL');
+            """
+        )
+        assert db.execute(statements["m03"]).fetchall() == [
+            ("FRANCE", 2, "150.00", "10.00"),
+            (None, 1, "50.00", "0.00"),
+        ]
+        assert db.execute(statements["by_ship_mode"]).fetchall() == [
+            ("AIR", "100.00", "5.00"),
+            ("RAIL", "150.00", "5.00"),
+            (None, "50.00", "0.00"),
+        ]
+        # Order 1 has an AIR line, so the quantity includes its RAIL line too.
+        assert db.execute(statements["air_orders"]).fetchall() == [
+            ("FRANCE", 1, "7.00")
+        ]
+        assert db.execute(statements["shares"]).fetchall() == [
+            ("FRANCE", "150.00", "0.750000000000"),
+            (None, "50.00", "0.250000000000"),
+        ]
+        assert db.execute(statements["m09"]).fetchall() == [
+            ("1995-01-01", "AUTO", "39.0000"),
+            ("1995-02-01", "AUTO", "28.5000"),
+        ]
 
 
 @pytest.mark.parametrize("target", ["postgres", "mysql", "duckdb", "sqlite"])

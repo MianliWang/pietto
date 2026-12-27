@@ -74,7 +74,10 @@ fn test_unsupported_expression_argument_json_output_does_not_write() {
         ("value = min(amount / tax)", "PIE-S2315"),
         ("value = max(score / weight)", "PIE-S2315"),
         ("value = sum(avg(amount))", "PIE-S2311"),
-        ("value = sum(amount) if True else 1", "PIE-S2310"),
+        (
+            "value = sum(amount) if any(o.amount > 0 for o in orders) else 1",
+            "PIE-S2310",
+        ),
     ] {
         // A `/` of two Int values also warns that it truncates (PIE-S2106).
         let mut expected = vec![expected_code];
@@ -94,8 +97,8 @@ fn test_unsupported_expression_argument_json_output_does_not_write() {
 #[test]
 fn test_invalid_satisfying_expression_argument_boundaries_do_not_write_output() {
     for (satisfying, expected_code) in [
-        ("sum(amount + tax) > 1000", "PIE-S2308"),
-        ("count_distinct(lower(trim(status))) > 10", "PIE-S2308"),
+        ("sum(status) > 1000", "PIE-S2314"),
+        ("sum(sum(amount)) > 1000", "PIE-S2311"),
         ("total > 1000", "PIE-S2323"),
     ] {
         let grouped = expected_code != "PIE-S2323";
@@ -120,7 +123,10 @@ fn test_deferred_count_expression_forms_do_not_write_json_output() {
         ("value = min(amount % tax)", "PIE-S2315"),
         ("value = max(amount % tax)", "PIE-S2315"),
         ("value = count(count())", "PIE-S2311"),
-        ("value = count(amount) if True else 1", "PIE-S2310"),
+        (
+            "value = count(amount) if any(o.amount > 0 for o in orders) else 1",
+            "PIE-S2310",
+        ),
     ] {
         let source = format!(
             "{COUNT_EXPRESSION_SHAPE}{ORDERS}table aggregate_stats:\n    from orders\n    \

@@ -487,6 +487,7 @@ pub fn prepare_guarded_request(
                 generated_requirements: generated,
                 fixed_values: plan.fixed_envelope.values.clone(),
                 parameter_uses: uses,
+                proven: Default::default(),
             },
             guard_scope: scope.clone(),
         }))
@@ -640,6 +641,8 @@ pub fn prepare_guarded_template(
             slots,
             guarded: Some(preparation.clone()),
             parameters: header,
+            also_read: Vec::new(),
+            rule_reads: Vec::new(),
         });
         check::verify_template(&template)?;
         Ok(template)

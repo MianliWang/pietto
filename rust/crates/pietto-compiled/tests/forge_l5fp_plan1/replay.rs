@@ -50,10 +50,12 @@ use pietto_project_base::_project::project_compiled_schema::{
 };
 use pietto_project_base::_project::recorded_payload::{decode, encode};
 use pietto_project_core::_project::model::CompiledProjectInput;
+use pietto_project_core::_project::module_attribution::CompiledDeclarationOccurrence;
 use pietto_project_core::_project::module_catalog::occ_def_name;
 use pietto_project_core::_project::project_completed_semantics::with_project_single_match_requests;
 use pietto_project_core::_project::project_completed_semantics::{
-    CompiledCompletedSemanticResult, derive_compiled_semantics, verify_compiled_semantics,
+    CompiledCompletedSemanticResult, CompiledScalarFact, derive_compiled_semantics,
+    verify_compiled_semantics,
 };
 use pietto_project_core::_project::project_single_match::{
     ProjectSingleMatchAssessment, ProjectSingleMatchRequest, ProjectSingleMatchScope,
@@ -70,7 +72,9 @@ use pyvalue::json_read::{Hooks, loads};
 use pyvalue::{PyInt, PyStr};
 
 use crate::common::Exec;
-use crate::forge_l5fp_plan1::lane::{Case, get, int, list, project, supported, text};
+use crate::common::recorded_reliances::relied;
+use crate::forge_l5fp_plan1::lane::{Case, family, get, int, list, project, supported, text};
+use crate::recorded_orders::{placed, placed_change, unplaced};
 
 fn fixture() -> &'static Json {
     static FIXTURE: OnceLock<Json> = OnceLock::new();
@@ -199,14 +203,9 @@ fn emitted(case: &Case) -> Arc<EmissionOutcome> {
     let Ok(context) = _prepare_emission_context(&root, &"l5fp-contract.json".into()) else {
         panic!("no emission context")
     };
-    let family = if (case.contract.replace(' ', "")).contains(r#""family":"mysql""#) {
-        "mysql"
-    } else {
-        "postgres"
-    };
     let found = (context.owners.iter()).find_map(|owner| {
         let Outcome::EmissionOutcome(outcome) =
-            _emit_owner(&context, owner, family, case.policy, false)
+            _emit_owner(&context, owner, family(case), case.policy, false)
         else {
             return None;
         };
@@ -312,6 +311,7 @@ fn literal_values(root: &CompiledProjectInput) -> Vec<PyValue> {
                 ScalarValue::Bool(b) => PyValue::Bool(*b),
                 ScalarValue::Int(i) => PyValue::Int(PyInt::from(*i)),
                 ScalarValue::Float(f) => PyValue::Float(*f),
+                ScalarValue::Decimal(_) => unreachable!("no slot holds a Decimal"),
                 ScalarValue::Str(s) => PyValue::Str(PyStr::from(s.as_str())),
             },
             other => panic!("slot literal {other:?}"),
@@ -323,8 +323,10 @@ fn literal_values(root: &CompiledProjectInput) -> Vec<PyValue> {
         .collect()
 }
 
-fn record(change: &Json) -> (schema::Address, Vec<CompiledValue>) {
-    let pair = list(change);
+fn record(change: &Json, mysql: bool) -> (schema::Address, Vec<CompiledValue>) {
+    let mut change = change.clone();
+    placed_change(&mut change, mysql);
+    let pair = list(&change);
     let Ok(CompiledValue::Address(address)) = schema::_read(&pair[0]) else {
         panic!("address")
     };
@@ -342,12 +344,14 @@ fn applied(base: &Description, diff: &Json) -> Description {
         Json::Array(records) => (records.as_slice(), &[][..]),
         _ => (list(get(diff, "records")), list(get(diff, "groups"))),
     };
+    let mysql = (base.records())
+        .any(|r| r.address.kind == "target" && r.values[0] == CompiledValue::str("mysql"));
     for change in records {
-        let (address, values) = record(change);
+        let (address, values) = record(change, mysql);
         let hits = (forged.members.iter_mut())
             .flat_map(|(_, records)| records.iter_mut())
             .filter(|r| r.address == address)
-            .map(|r| r.values = values.clone())
+            .map(|r| Arc::make_mut(r).values = values.clone())
             .count();
         assert_eq!(hits, 1, "forged record {address:?}");
     }
@@ -358,29 +362,44 @@ fn applied(base: &Description, diff: &Json) -> Description {
             .unwrap_or_else(|| panic!("group {name}"));
         slot.1 = (members.iter())
             .map(|change| {
-                let (address, values) = record(change);
-                schema::Record { address, values }
+                let (address, values) = record(change, mysql);
+                Arc::new(schema::Record { address, values })
             })
             .collect();
     }
     forged
 }
 
-// A grouped Float statistic is now a valid replacement for MAX. Exercise
-// each reader's independent refusal with the same group over the Decimal
-// field: SUM still requires an ungrouped key proof. Keep the original
-// fixture's build, source and content pin checks before making this edit.
-fn grouped_decimal_sum(mut case: Case) -> Description {
-    for (_, text) in &mut case.files {
-        *text = text.replace("max(ratio)", "max(amount)");
-    }
-    case.sql = case.sql.replace("ratio value", "amount value");
+/// A grouped `max` renamed `sum` over a Decimal of 50 digits, more than MySQL sums: the
+/// derivation, the verifier and the emission of the compiled records each refuse it.
+pub fn renamed_wide_sum_is_refused() {
+    let function = "test_each_compiled_reader_refuses_a_renamed_statistic_on_its_own";
+    let recorded = &list(get(get(fixture(), "functions"), function))[0];
+    let inputs = get(&list(get(recorded, "events"))[0], "inputs");
+    let files = list(get(fixture(), "files"));
+    let contract = text(&list(get(fixture(), "contracts"))[int(get(inputs, "contract"))]);
+    let case = Case {
+        files: (list(get(inputs, "files")).iter())
+            .map(|i| list(&files[int(i)]))
+            .map(|pair| {
+                let source = text(&pair[1]).replace("max(ratio)", "max(amount)");
+                (
+                    text(&pair[0]),
+                    source.replace("Decimal(9, 2)", "Decimal(50, 2)"),
+                )
+            })
+            .collect(),
+        contract: contract.replace("\"precision\":9", "\"precision\":50"),
+        policy: policy(&text(get(inputs, "policy"))),
+        sql: String::new(),
+        evidence: 0,
+        risks: 0,
+        parameter_uses: 0,
+    };
     let source = emitted(&case);
-    let artifact = source
-        .artifact
-        .as_ref()
+    let artifact = (source.artifact.as_ref())
         .and_then(|a| a.base())
-        .expect("max(amount)");
+        .expect("artifact");
     let built = build_compiled(
         &artifact.arena,
         artifact,
@@ -391,18 +410,74 @@ fn grouped_decimal_sum(mut case: Case) -> Description {
         Arc::new(DescriptionCheckImpl(Exec)),
     )
     .expect("compile max(amount)");
+    let derived = derive_compiled_semantics(&CompletionPortImpl, &built, &[], None).expect("max");
     let mut description = (*built.description).clone();
-    let mut aggregates = description
-        .members
-        .iter_mut()
+    let mut aggregates = (description.members.iter_mut())
         .flat_map(|(_, records)| records)
         .filter(|r| r.address.kind == "aggregate_value");
-    let value = aggregates.next().expect("aggregate");
+    let value = Arc::make_mut(aggregates.next().expect("aggregate"));
     assert!(aggregates.next().is_none());
     assert_eq!(value.values[0], CompiledValue::str("max"));
-    assert!(value.get("logical").unwrap().is_pair("Decimal", "nullable"));
     value.values[0] = CompiledValue::str("sum");
-    description
+    let renamed = rooted(relied(description)).expect("the records are well formed");
+    let refused = |code: &str| Some(("CompiledError".to_owned(), code.to_owned()));
+    let again = derive_compiled_semantics(&CompletionPortImpl, &renamed, &[], None);
+    assert_eq!(
+        raised(&again),
+        refused("COMPILED_AGGREGATE_ARGUMENT"),
+        "derive"
+    );
+    let read = Arc::new(CompiledCompletedSemanticResult {
+        root: renamed.clone(),
+        values: derived.values.clone(),
+        declarations: (derived.declarations.iter())
+            .map(|declaration| {
+                Arc::new(CompiledDeclarationOccurrence {
+                    root: renamed.clone(),
+                    address: declaration.address.clone(),
+                    module_path: declaration.module_path.clone(),
+                    module_position: declaration.module_position,
+                    declaration_position: declaration.declaration_position,
+                    namespace: declaration.namespace.clone(),
+                    kind: declaration.kind.clone(),
+                    name: declaration.name.clone(),
+                    let_position: declaration.let_position,
+                })
+            })
+            .collect(),
+        facts: (derived.facts.iter())
+            .map(|fact| {
+                Arc::new(CompiledScalarFact {
+                    root: renamed.clone(),
+                    address: fact.address.clone(),
+                    value_type: fact.value_type.clone(),
+                    value: fact.value.clone(),
+                    operator: fact.operator.clone(),
+                    operands: fact.operands.clone(),
+                    realization: fact.realization.clone(),
+                    origin: fact.origin.clone(),
+                    parameters: fact.parameters,
+                    introduction: fact.introduction.clone(),
+                    nulling: fact.nulling.clone(),
+                    nested: fact.nested.clone(),
+                })
+            })
+            .collect(),
+        retention: derived.retention.clone(),
+        single_match_requests: derived.single_match_requests.clone(),
+        parameters: derived.parameters.clone(),
+    });
+    let verified = verify_compiled_semantics(&CompletionPortImpl, &read);
+    assert_eq!(
+        raised(&verified),
+        refused("COMPILED_SEMANTIC_AGGREGATE_ARGUMENT"),
+        "verify"
+    );
+    assert_eq!(
+        raised(&emit_compiled(&renamed, &[], None, &Exec)),
+        refused("COMPILED_AGGREGATE_ARGUMENT"),
+        "emit"
+    );
 }
 
 /// The counts of one function's replay.
@@ -469,8 +544,6 @@ pub fn replay_hooked(function: &str, install: Option<Install<'_>>) -> Replayed {
         counts.cases += 1;
         let events = &admitted_parameters(function, list(get(case, "events")));
         let statistic = function == "test_a_compiled_mysql_statistic_is_judged_by_its_records";
-        let grouped_sum =
-            function == "test_each_compiled_reader_refuses_a_renamed_statistic_on_its_own";
         // The ORDER BY and LIMIT wrapper of a let may now repeat the alias of a unit inside it.
         // The original build refused that, as the last two calls recorded.
         let wrapper_alias = |call: usize| {
@@ -480,6 +553,10 @@ pub fn replay_hooked(function: &str, install: Option<Install<'_>>) -> Replayed {
         // expression as a reader of a single source. The original build recorded the SQL
         // even though replay used to refuse it.
         let independent_reader = function == "test_a_compiled_joined_site_keeps_its_limits";
+        // The order key of its `string_agg`, which may now read a computed `let`. The original
+        // build refused that, as `first` and `last` still do.
+        let ordered_let =
+            function == "test_a_compiled_read_of_a_computed_let_port_is_refused" && c == 6;
         let mut bases: Vec<Option<Description>> = Vec::new();
         let mut roots: Vec<Option<Arc<CompiledProjectInput>>> = Vec::new();
         let mut derived: Vec<Option<Arc<CompiledCompletedSemanticResult>>> = Vec::new();
@@ -563,22 +640,21 @@ pub fn replay_hooked(function: &str, install: Option<Install<'_>>) -> Replayed {
                         if let Ok(path) = std::env::var("L5FP_PLAN1_DUMP") {
                             std::fs::write(format!("{path}-{c}-{i}.json"), &bytes).expect("dump");
                         }
+                        let bytes = unplaced(std::str::from_utf8(&bytes).expect("UTF-8"));
                         assert_eq!(
-                            schema::content_pin(&bytes),
+                            schema::content_pin(bytes.as_bytes()),
                             text(get(event, "pin")),
                             "{at}: the Rust build's records are not the oracle's"
                         );
-                        base = Some(if grouped_sum {
-                            grouped_decimal_sum(case)
-                        } else {
-                            (*built.description).clone()
-                        });
+                        base = Some((*built.description).clone());
                         root = Some(built);
                         made = Some(outcome.clone());
                     }
                 }
                 "build" => {
-                    let (description, _) = decode(&blob(get(event, "payload"))).expect("decode");
+                    let raw = String::from_utf8(blob(get(event, "payload"))).expect("UTF-8");
+                    let (description, _) = decode(placed(&raw).as_bytes()).expect("decode");
+                    let description = relied(description);
                     base = Some(description.clone());
                     let loaded = rooted(description);
                     root = Some(loaded.unwrap_or_else(|e| panic!("{at}: stub build {e:?}")));
@@ -586,12 +662,9 @@ pub fn replay_hooked(function: &str, install: Option<Install<'_>>) -> Replayed {
                 "load" | "load_bundle" if !flag(get(event, "pin_ok")) => counts.calls -= 1,
                 "load" | "load_bundle" => {
                     let from = bases[int(get(event, "base"))].as_ref().expect("base");
-                    let forged = if grouped_sum {
-                        from.clone()
-                    } else {
-                        applied(from, get(event, "diff"))
-                    };
-                    let loaded = rooted(forged);
+                    let forged = applied(from, get(event, "diff"));
+                    // A forger who moves a read restates what the statement relies on.
+                    let loaded = rooted(relied(forged));
                     let outcome = get(event, "outcome");
                     if call == "load" {
                         let wanted = expected(outcome).filter(|_| !wrapper_alias(i));
@@ -607,7 +680,7 @@ pub fn replay_hooked(function: &str, install: Option<Install<'_>>) -> Replayed {
                         });
                         let found = raised(&prepared).map(|(_, category)| category);
                         let wanted = match outcome {
-                            Json::Object(_) if !independent_reader => {
+                            Json::Object(_) if !independent_reader && !ordered_let => {
                                 Some(text(get(outcome, "detail")))
                             }
                             _ => None,
@@ -624,11 +697,22 @@ pub fn replay_hooked(function: &str, install: Option<Install<'_>>) -> Replayed {
                     let forged = applied(from, get(event, "diff"));
                     let verified = verify_description(&forged, &Exec);
                     let found = raised(&verified);
-                    // MySQL now admits the composition that this forgery puts
-                    // beside the aggregate. Its rows still do not match.
-                    let wanted = if function
-                        == "test_mysql_compiled_aggregate_scalar_keeps_two_query_boundary"
-                    {
+                    // The projection now admits the composition that this forgery
+                    // puts beside the aggregate, and one without an aggregate. Its rows still
+                    // do not match.
+                    let wanted = if matches!(
+                        (function, c),
+                        (
+                            "test_mysql_compiled_aggregate_scalar_keeps_two_query_boundary",
+                            _
+                        ) | (
+                            "test_compiled_aggregate_composition_keeps_two_query_expression_boundaries",
+                            _
+                        ) | (
+                            "test_compiled_global_aggregate_rejects_zero_leaf_projection",
+                            _
+                        )
+                    ) {
                         Some(("CompiledError".into(), "COMPILED_ROW_SHAPE".into()))
                     } else {
                         expected(get(event, "outcome")).filter(|_| !wrapper_alias(i))
@@ -666,7 +750,7 @@ pub fn replay_hooked(function: &str, install: Option<Install<'_>>) -> Replayed {
                         .unwrap_or_else(|| panic!("{at}: root"));
                     let candidate = emit_compiled(target, &values, named.as_deref(), &Exec);
                     let found = raised(&candidate);
-                    let wanted = if independent_reader || statistic {
+                    let wanted = if independent_reader || ordered_let || statistic {
                         None
                     } else {
                         expected(get(event, "outcome"))
@@ -681,7 +765,9 @@ pub fn replay_hooked(function: &str, install: Option<Install<'_>>) -> Replayed {
                         let sql = if statistic {
                             let source = text(get(&events[0], "sql"));
                             assert_eq!(source.matches("MAX(").count(), 1);
-                            source.replace("MAX(", "STDDEV_SAMP(")
+                            let (before, after) = source.split_once("MAX(").unwrap();
+                            // A statistic takes no value of a row, so it has no zero to add.
+                            format!("{before}STDDEV_SAMP({}", after.replacen(" + 0e0", "", 1))
                         } else {
                             text(get(
                                 if independent_reader {
@@ -727,7 +813,8 @@ pub fn replay_hooked(function: &str, install: Option<Install<'_>>) -> Replayed {
                         index => derived[int(index)].clone().expect("derived"),
                     };
                     let verified = verify_compiled_semantics(&CompletionPortImpl, &value);
-                    let (found, wanted) = (raised(&verified), expected(get(event, "outcome")));
+                    let wanted = expected(get(event, "outcome")).filter(|_| !ordered_let);
+                    let found = raised(&verified);
                     assert!(
                         same(&found, &wanted),
                         "{at}: verify_compiled_semantics: rust {found:?} oracle {wanted:?}"
@@ -789,17 +876,11 @@ pub fn stub_statuses(function: &str) -> Vec<(Json, Vec<String>)> {
                     else {
                         panic!("no emission context")
                     };
-                    let family = if (case.contract.replace(' ', "")).contains(r#""family":"mysql""#)
-                    {
-                        "mysql"
-                    } else {
-                        "postgres"
-                    };
                     let owner = (context.owners.iter())
                         .find(|o| occ_def_name(&context.ast, &o.definition) == Some("result"))
                         .expect("owner result");
                     let Outcome::EmissionOutcome(outcome) =
-                        _emit_owner(&context, owner, family, case.policy, false)
+                        _emit_owner(&context, owner, family(&case), case.policy, false)
                     else {
                         panic!("not an emission outcome")
                     };

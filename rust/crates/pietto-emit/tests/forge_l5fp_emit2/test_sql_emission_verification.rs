@@ -8,13 +8,15 @@ use pietto_emit::_project::project_sql_emission::EmissionArtifact;
 use pietto_emit::_project::project_sql_emission::EmissionArtifactBase;
 use pietto_emit::_project::project_sql_emission_aggregation::{AggregateOrigin, Problem};
 use pietto_emit::_project::project_sql_emission_ast::{
-    GeneratedRequirement, RowBody, RowColumn, SQLRowQuery, Scan, Unit, build_row_requirements,
+    GeneratedRequirement, RowBody, RowColumn, RowStageUse, SQLRowQuery, Scan, Unit,
+    build_row_requirements,
 };
 use pietto_emit::_project::project_sql_emission_inspection::{
     InspectionArtifact, InspectionRequest, inspect_project_sql_emission,
 };
 use pietto_emit::_project::project_sql_emission_paired::closed;
 use pietto_emit::_project::project_sql_emission_rendering::render_row_sql;
+use pietto_emit::_project::project_sql_emission_results::{RowResultBody, RowResultUse};
 use pietto_emit::_project::project_sql_emission_rows::{Dict, Realization, RowValue, StageColumn};
 use pietto_emit::_project::project_sql_emission_verification::{
     _range_thresholds_exact, _window_integer_result, verify_project_sql_emission, verify_row_query,
@@ -85,7 +87,7 @@ fn text(value: &str) -> Value {
     Value::Str(value.into())
 }
 
-/// `WindowOrderItem(0, read, direction, None, None)` over the real binding, its read carrying
+/// `WindowOrderItem(0, read, direction, nulls, None)` over the real binding, its read carrying
 /// `realization`.
 fn order_over(
     real: &WindowOrderItem,
@@ -96,7 +98,7 @@ fn order_over(
         position: 0,
         read: Arc::new(graft!(real.read, realization = Some(realization))),
         direction: direction.to_owned(),
-        nulls: None,
+        nulls: real.nulls,
         binding: real.binding.clone(),
     })
 }
@@ -253,6 +255,7 @@ fn window_column_with(
     image: Arc<StageColumn>,
 ) -> Arc<WindowColumn> {
     Arc::new(WindowColumn {
+        or_zero: column.or_zero,
         ordinal: column.ordinal,
         export: column.export.clone(),
         window: column.window.clone(),
@@ -308,6 +311,37 @@ fn change_window_columns(
     graft!(body, columns = columns, window = Some(window))
 }
 
+/// The unit reads `new` where it read `old`.
+fn relink(unit: &mut Unit, old: &Arc<RowBody>, new: &Arc<RowBody>) {
+    match unit {
+        Unit::Row(body) => {
+            if let Scan::Stage(scan) = &body.scan
+                && scan.body == *old
+            {
+                let scan = Scan::Stage(Arc::new(RowStageUse {
+                    body: new.clone(),
+                    ..(**scan).clone()
+                }));
+                *unit = Unit::Row(Arc::new(RowBody {
+                    scan,
+                    ..(**body).clone()
+                }));
+            }
+        }
+        Unit::Result(body) if body.scan.body == *old => {
+            let scan = Arc::new(RowResultUse {
+                body: new.clone(),
+                ..(*body.scan).clone()
+            });
+            *unit = Unit::Result(Arc::new(RowResultBody {
+                scan,
+                ..(**body).clone()
+            }));
+        }
+        _ => {}
+    }
+}
+
 /// `_with_stage(artifact, change)`: coordinated drift of the first windowed body, its SQL bytes,
 /// ranges and both denominators rebuilt.
 fn with_stage(case: &Case, change: &dyn Fn(&RowBody) -> RowBody) -> EmissionArtifactBase {
@@ -320,11 +354,16 @@ fn with_stage(case: &Case, change: &dyn Fn(&RowBody) -> RowBody) -> EmissionArti
     let Unit::Row(body) = &bodies[index] else {
         unreachable!()
     };
-    bodies[index] = Unit::Row(Arc::new(change(body)));
+    let (old, new) = (body.clone(), Arc::new(change(body)));
+    bodies[index] = Unit::Row(new.clone());
+    for unit in &mut bodies[index + 1..] {
+        relink(unit, &old, &new);
+    }
     let drifted = Arc::new(SQLRowQuery {
         request: query.request.clone(),
         bodies,
         nodes: query.nodes,
+        written: Default::default(),
     });
     let rendered = render_row_sql(
         &case.ast,
@@ -662,7 +701,7 @@ fn test_coordinated_unsafe_offsets_and_intervals_meet_the_independent_walk() {
                     position: item.position,
                     read: item.read.clone(),
                     direction: "desc".into(),
-                    nulls: item.nulls.clone(),
+                    nulls: item.nulls,
                     binding: item.binding.clone(),
                 })
             })
@@ -677,15 +716,16 @@ fn test_coordinated_unsafe_offsets_and_intervals_meet_the_independent_walk() {
         let realization = item.read.realization();
         let mut domain = Dict::new();
         domain.insert("kind".into(), text("int_range"));
-        domain.insert("min".into(), text(&I64_MIN.to_string()));
-        domain.insert("max".into(), text(&I64_MAX.to_string()));
+        // The key holds each signed 64-bit integer, so only a narrower interval is false.
+        domain.insert("min".into(), text("0"));
+        domain.insert("max".into(), text("10"));
         let realization = Arc::new(graft!(realization, domain = domain));
         let read = Arc::new(graft!(item.read, realization = Some(realization)));
         let item = Arc::new(WindowOrderItem {
             position: item.position,
             read,
             direction: item.direction.clone(),
-            nulls: item.nulls.clone(),
+            nulls: item.nulls,
             binding: item.binding.clone(),
         });
         WindowSpecification {
@@ -1240,6 +1280,7 @@ fn test_row_value_images_are_checked_before_inspection_and_serialization() {
             request: query.request.clone(),
             bodies,
             nodes: query.nodes,
+            written: Default::default(),
         }));
         let forged = artifact_with(artifact, None, Some(ast.clone()));
         assert!(

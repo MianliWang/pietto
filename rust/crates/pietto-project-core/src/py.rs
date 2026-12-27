@@ -63,6 +63,7 @@ pub enum DefinitionOrValuesRelationDefEtcab6652 {
     /// Only a callable view (`check._callable_view`) lists a relationship among definitions.
     RelationshipTemplate(pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::RelationshipTemplate>),
     ConstantDef(pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::ConstantDef>),
+    ModelDef(pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::ModelDef>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -471,13 +472,13 @@ pub enum ProjectModuleNestedCarryFactOrSelectItem {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-pub enum ProjectModuleOrderReferenceFactOrProjectScalarReferenceResolutionEtc47d45b {
+pub enum ProjectModuleExpressionReferenceFactOrProjectScalarReferenceResolutionEtc47d45b {
     ProjectModuleSelectFact(
         std::sync::Arc<crate::_project::module_semantic_fact_preservation::ProjectModuleSelectFact>,
     ),
-    ProjectModuleOrderReferenceFact(
+    ProjectModuleExpressionReferenceFact(
         std::sync::Arc<
-            crate::_project::module_semantic_fact_preservation::ProjectModuleOrderReferenceFact,
+            crate::_project::module_semantic_fact_preservation::ProjectModuleExpressionReferenceFact,
         >,
     ),
     ProjectScalarReferenceResolution(
@@ -716,7 +717,7 @@ impl Witness {
     }
 }
 
-/// Python `Role` (`ProjectModuleFactOccurrenceRole | ProjectModuleWhereReferenceRole`).
+/// `ProjectModuleExpressionReferenceFact.role`: a let or SELECT value, a WHERE or an ORDER BY key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Role {
     ProjectModuleFactOccurrenceRole(
@@ -724,6 +725,9 @@ pub enum Role {
     ),
     ProjectModuleWhereReferenceRole(
         crate::_project::module_semantic_fact_preservation::ProjectModuleWhereReferenceRole,
+    ),
+    ProjectModuleOrderReferenceRole(
+        crate::_project::module_semantic_fact_preservation::ProjectModuleOrderReferenceRole,
     ),
 }
 impl Role {
@@ -733,6 +737,7 @@ impl Role {
         match self {
             Self::ProjectModuleFactOccurrenceRole(role) => role.value(),
             Self::ProjectModuleWhereReferenceRole(role) => role.value(),
+            Self::ProjectModuleOrderReferenceRole(role) => role.value(),
         }
     }
 }

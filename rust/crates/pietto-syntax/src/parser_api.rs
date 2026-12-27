@@ -16,16 +16,18 @@ use crate::indentation::{
 use crate::json::J;
 use crate::lexer::{Tok, lex};
 use crate::parser::{Fail, FailKind, parse, parse_h1};
-use crate::sets::{DECL_KINDS, NAME};
+use crate::sets::{DECL_KINDS, IDENT, NAME};
 use crate::tokens::*;
 use std::sync::Arc;
 
 use pietto_ast::ast_nodes::{Ast, Id, Script};
 use pietto_diag::errors::{
     Diagnostic, Recognizer, Severity, SourceLocation, StrOrPath, SyntaxErrorReporter, Token,
-    TokenSet, source_path,
+    TokenSet, sentence, source_path,
 };
 use pietto_diag::generated::pietto_parser as p;
+use pietto_diag::python_words::brace_way;
+use pyvalue::decimal::PyDecimal;
 
 /// py: `parser_api.py:45`
 pub const _MAX_SOURCE_UTF8_BYTES: usize = 1_048_576;
@@ -276,7 +278,11 @@ fn contained(
         return result(Outcome::failed(vec![size_failure()]), path);
     }
     let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    #[cfg(feature = "forge-float-literals")]
+    let float_literals = crate::forge_float_literals::reads();
     let parse = move || {
+        #[cfg(feature = "forge-float-literals")]
+        let _reads = float_literals.then(crate::forge_float_literals::read);
         let mut outcome = _parse_source(
             path.as_ref(),
             source.to_owned(),
@@ -293,19 +299,32 @@ fn contained(
         }
         result(outcome, path)
     };
-    // py: the parse runs on a fresh thread, so the depth it reaches never
-    // depends on the caller's stack; with no thread, on the caller's own.
-    let parse = std::sync::Mutex::new(Some(parse));
-    let run = || parse.lock().expect("one parse").take().map(|parse| parse());
+    on_parse_stack(parse)
+}
+
+/// py: the parse runs on a fresh thread, so the depth it reaches never depends on the caller's stack;
+/// with no thread, on the caller's own. Every parse in `run` is on its one thread, for a caller with
+/// many small sources.
+pub fn on_parse_stack<T: Send>(run: impl FnOnce() -> T + Send) -> T {
+    thread_local!(static HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+    if HERE.get() {
+        return run();
+    }
+    let run = std::sync::Mutex::new(Some(run));
+    let once = || run.lock().expect("one run").take().map(|run| run());
     std::thread::scope(|scope| {
         let thread = std::thread::Builder::new().stack_size(PARSE_STACK_BYTES);
-        match thread.spawn_scoped(scope, run) {
+        let there = || {
+            HERE.set(true);
+            once()
+        };
+        match thread.spawn_scoped(scope, there) {
             Ok(handle) => handle
                 .join()
                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-            Err(_) => run(),
+            Err(_) => once(),
         }
-        .expect("the parse ran once")
+        .expect("it ran once")
     })
 }
 
@@ -322,7 +341,16 @@ fn result(outcome: Outcome, path: Option<pyvalue::PyStr>) -> ParseResult {
             let end = d
                 .end
                 .map(|(line, column)| (i64::from(line), i64::from(column)));
-            Arc::new(Diagnostic::new(
+            let at = |(line, column): (i64, i64), end: Option<(i64, i64)>| {
+                Arc::new(SourceLocation::new(
+                    path.clone(),
+                    line,
+                    column,
+                    end.map(|e| e.0),
+                    end.map(|e| e.1),
+                ))
+            };
+            let diagnostic = Arc::new(Diagnostic::new(
                 d.code,
                 if d.warning {
                     Severity::Warning
@@ -330,15 +358,16 @@ fn result(outcome: Outcome, path: Option<pyvalue::PyStr>) -> ParseResult {
                     Severity::Error
                 },
                 d.message.clone(),
-                Arc::new(SourceLocation::new(
-                    path.clone(),
-                    i64::from(d.line),
-                    i64::from(d.column),
-                    end.map(|e| e.0),
-                    end.map(|e| e.1),
-                )),
+                at((d.line.into(), d.column.into()), end),
                 d.suggestion.clone().map(pyvalue::PyStr::from),
-            ))
+            ));
+            match d.fix.as_deref() {
+                Some(Written { text, from, to }) => {
+                    let [from, to] = [from, to].map(|at| (at.0.into(), at.1.into()));
+                    diagnostic.with_fix(format!("Write {text}"), at(from, Some(to)), text)
+                }
+                None => diagnostic,
+            }
         })
         .collect();
     // shortcut: the builder writes a pietto-ast-1 document value and the codec reads it into the arena; build the arena directly when parse time matters.
@@ -370,6 +399,15 @@ pub struct Diag {
     pub column: u32,
     pub end: Option<(u32, u32)>,
     pub suggestion: Option<String>,
+    pub fix: Option<Box<Written>>,
+}
+
+/// What a quick fix writes, and the start and the end of what it replaces.
+#[derive(Clone, Debug)]
+pub struct Written {
+    text: String,
+    from: (u32, u32),
+    to: (u32, u32),
 }
 
 impl Diag {
@@ -387,6 +425,7 @@ impl Diag {
             column,
             end: None,
             suggestion: None,
+            fix: None,
         }
     }
     pub fn at(code: &'static str, message: impl Into<pyvalue::PyStr>, t: &Tok) -> Diag {
@@ -506,8 +545,39 @@ pub fn _parse_source(
     }
     let mut diagnostics = find_leading_tab_diagnostics(&src);
     let mut causes: Vec<Diag> = Vec::new();
-    for t in &raw {
-        if t.ty == LBRACE || t.ty == RBRACE {
+    // The tokens as a message reads them, once a brace asks for them.
+    let mut shown: Option<Vec<Token>> = None;
+    let mut line = 0;
+    let mut closed = Vec::new();
+    for (i, t) in raw.iter().enumerate() {
+        if is_layout(t.ty) {
+            line = i + 1;
+        }
+        if t.ty == LBRACE
+            && closed.last().is_none_or(|&close| close < i)
+            && let Some((way, close)) = brace_way(
+                shown.get_or_insert_with(|| diag_tokens(&raw, &src)),
+                i,
+                line,
+            )
+        {
+            let hint = sentence(&way.text);
+            let mut cause = Diag::at("PIE-P1005", format!("Unexpected '{{'. {hint}"), t);
+            if way.whole {
+                cause = cause.with_suggestion(hint);
+            }
+            cause.fix = way.edit.map(|(first, last, text)| {
+                let (first, last) = (&raw[first], &raw[last]);
+                Box::new(Written {
+                    text,
+                    from: (first.line, first.col + 1),
+                    to: (last.line, last.col + 2),
+                })
+            });
+            causes.push(cause);
+            closed.extend(close);
+        } else if (t.ty == LBRACE || t.ty == RBRACE) && closed.last().is_none_or(|&close| close < i)
+        {
             causes.push(
                 Diag::at(
                     "PIE-P1005",
@@ -807,7 +877,7 @@ fn modern_spelling_diagnostics(c: &Cst, root: u32) -> Vec<Diag> {
                 }
             }
             RULE_primaryExpression | RULE_qualifyPrimaryExpression => {
-                found = find("cast").map(|k| (k, "Use 'Float(value)' for the supported Int-to-Float conversion; other conversions remain unsupported.".into()));
+                found = find("cast").map(|k| (k, "Use 'Float(value)' or 'Decimal(value, precision, scale)'; other conversions remain unsupported.".into()));
             }
             RULE_constraintBody | RULE_deriveBody if find("return").is_none() => found = Some((start, "Add 'return' before the body expression.".into())),
             RULE_uniqueDefinition | RULE_indexDefinition | RULE_checkDefinition if find("=").is_none() => {
@@ -1010,6 +1080,92 @@ fn _double_minus_warnings(raw: &[Tok]) -> Vec<Diag> {
     out
 }
 
+/// `d` with the spelling, and its quick fix, of a number that stops at the token `at`: an exponent,
+/// or a decimal point without a digit on one of its sides.
+fn _with_number(d: Diag, tokens: &[Tok], src: &str, at: usize) -> Diag {
+    let Some((written, first, last)) = _meant_number(tokens, src, at) else {
+        return d;
+    };
+    let (first, last) = (&tokens[first], &tokens[last]);
+    let length = u32::try_from(last.text(src).len()).unwrap_or(u32::MAX);
+    let to = (last.line, last.col.saturating_add(length).saturating_add(1));
+    let hint = format!("Write `{written}`.");
+    let mut d = d;
+    d.message = pyvalue::pycat!(d.message, " ", hint);
+    let mut d = d.with_suggestion(hint);
+    d.fix = Some(Box::new(Written {
+        text: written,
+        from: (first.line, first.col + 1),
+        to,
+    }));
+    d
+}
+
+/// The digits and the base of the letters and digits after the `0` of `0x10`.
+fn base(text: &str) -> Option<(String, u32)> {
+    let base = match text.get(..1)? {
+        "x" | "X" => 16,
+        "o" | "O" => 8,
+        "b" | "B" => 2,
+        _ => return None,
+    };
+    Some((text.get(1..)?.replace('_', ""), base))
+}
+
+/// The text of the number that the tokens at `at` mean, and its first and last token.
+fn _meant_number(tokens: &[Tok], src: &str, at: usize) -> Option<(String, usize, usize)> {
+    let after = |index: usize| {
+        tokens
+            .get(index + 1)
+            .filter(|token| tokens[index].stop + 1 == token.start)
+    };
+    let token = tokens.get(at)?;
+    let before = at
+        .checked_sub(1)
+        .map(|index| &tokens[index])
+        .filter(|before| before.stop + 1 == token.start);
+    let number = before.filter(|before| before.ty == NUMBER);
+    // `digits` with the exponent whose `e` is the token after `index`, and the last token of it.
+    let scaled = |digits: String, index: usize| {
+        let Some(token) = after(index).filter(|next| NAME.has(next.ty)) else {
+            return Some((digits, index));
+        };
+        let mut exponent = token.text(src).strip_prefix(['e', 'E'])?.to_owned();
+        let mut last = index + 1;
+        if exponent.is_empty() {
+            let sign = after(last).filter(|sign| matches!(sign.ty, PLUS | MINUS))?;
+            let digits = after(last + 1).filter(|digits| digits.ty == NUMBER)?;
+            exponent = format!("{}{}", sign.text(src), digits.text(src));
+            last += 2;
+        }
+        // A longer number is no Decimal, and nobody wants it spelled out.
+        (exponent.parse::<i8>().ok()).filter(|power| power.unsigned_abs() <= 65)?;
+        let digits = digits.replace('_', "");
+        let number = PyDecimal::from_literal(&format!("{digits}e{exponent}"))?;
+        Some((number.format_f(), last))
+    };
+    let (written, last) = match (token.ty, number) {
+        (DOT, None) if before.is_none_or(|before| !NAME.has(before.ty)) => {
+            let digits = after(at).filter(|digits| digits.ty == NUMBER)?.text(src);
+            (!digits.contains('.')).then(|| scaled(format!("0.{digits}"), at + 1))??
+        }
+        (DOT, Some(number)) => {
+            let digits = number.text(src);
+            (!digits.contains('.')).then(|| scaled(format!("{digits}.0"), at))??
+        }
+        // The digits of `0x10`, `0o17` and `0b11`.
+        (_, Some(number)) if number.text(src) == "0" && base(token.text(src)).is_some() => {
+            let (digits, base) = base(token.text(src))?;
+            (i64::from_str_radix(&digits, base).ok()?.to_string(), at)
+        }
+        (_, Some(number)) if token.text(src).starts_with(['e', 'E']) => {
+            scaled(number.text(src).to_owned(), at.checked_sub(1)?)?
+        }
+        _ => return None,
+    };
+    Some((written, at - usize::from(number.is_some()), last))
+}
+
 /// `_parse_source` from the parse on: the H1 recovering pass reports every
 /// error as `DefaultErrorStrategy` does, then the misplaced steps of the
 /// recovered tree.
@@ -1088,10 +1244,24 @@ pub fn finish(
         .map(|(index, d)| {
             debug_assert_eq!(d.code, "PIE-P1000");
             let at = (d.location.line as u32, d.location.column as u32);
-            (
-                *index as usize,
-                Diag::err("PIE-P1000", d.message.clone(), at.0, at.1),
-            )
+            let mut diag = Diag::err("PIE-P1000", d.message.clone(), at.0, at.1);
+            diag.suggestion =
+                (d.suggestion.as_ref()).and_then(|way| Some(way.as_str()?.to_owned()));
+            diag.fix = d.fixes.first().map(|fix| {
+                let place = |line: Option<i64>, column: Option<i64>| {
+                    (
+                        line.unwrap_or_default() as u32,
+                        column.unwrap_or_default() as u32,
+                    )
+                };
+                let at = &fix.location;
+                Box::new(Written {
+                    text: fix.text.clone(),
+                    from: place(Some(at.line), Some(at.column)),
+                    to: place(at.end_line, at.end_column),
+                })
+            });
+            (*index as usize, diag)
         })
         .collect();
     if !errors.is_empty() {
@@ -1108,7 +1278,7 @@ pub fn finish(
                 continue;
             }
             seen.push(owner);
-            diagnostics.push(d);
+            diagnostics.push(_with_number(d, tokens, src, index));
         }
     }
     let ordered = source_ordered(diagnostics);
@@ -1294,15 +1464,43 @@ pub fn source_declares_concat(source: &str) -> bool {
         && pietto_diag::errors::declares_concat(&diag_tokens(&lexed.tokens, source))
 }
 
-// `constant` is an item's kind where a name cannot stand: not after another
-// kind and not after `as`.
-fn mark_constant_kinds(line: &mut [Tok], src: &str) {
+// `constant` and `model` are an item's kind where a name cannot stand: not after
+// another kind and not after `as`.
+fn mark_item_kinds(line: &mut [Tok], src: &str) {
     let mut named = false;
     for token in line {
-        if token.ty == IDENTIFIER && !named && token.text(src) == "constant" {
-            token.ty = CONSTANT;
+        if token.ty == IDENTIFIER && !named {
+            match token.text(src) {
+                "constant" => token.ty = CONSTANT,
+                "model" => token.ty = MODEL,
+                _ => {}
+            }
         }
         named = token.ty == AS || DECL_KINDS.has(token.ty);
+    }
+}
+
+// `rollup`, `cube` and `grouping sets` start an item of a `group by` line where a `(` follows.
+fn mark_grouping_sets(line: &mut [Tok], src: &str) {
+    let mut depth = 0i64;
+    let mut start = true;
+    for i in 0..line.len() {
+        let ty = line[i].ty;
+        let word = |i: usize, name: &str| {
+            line.get(i)
+                .is_some_and(|t| t.ty == IDENTIFIER && t.text(src) == name)
+        };
+        let opens = |i: usize| line.get(i).is_some_and(|t| t.ty == LPAREN);
+        if start && opens(i + 1) && word(i, "rollup") {
+            line[i].ty = ROLLUP;
+        } else if start && opens(i + 1) && word(i, "cube") {
+            line[i].ty = CUBE;
+        } else if start && opens(i + 2) && word(i, "grouping") && word(i + 1, "sets") {
+            line[i].ty = GROUPING;
+            line[i + 1].ty = SETS;
+        }
+        depth += i64::from(ty == LPAREN) - i64::from(ty == RPAREN);
+        start = depth == 0 && matches!(ty, BY | COLON | COMMA);
     }
 }
 
@@ -1312,6 +1510,8 @@ fn contextual_blocks(tokens: &mut [Tok], src: &str) {
     let mut change = false;
     let mut module = false;
     let mut recursive = false;
+    // The depth of the open GROUP BY clause, whose block is deeper.
+    let mut group = None;
     let mut depth = 0usize;
     for mut line in tokens.split_mut(|token| token.ty == NEWLINE) {
         while let Some(first) = line.first() {
@@ -1332,7 +1532,15 @@ fn contextual_blocks(tokens: &mut [Tok], src: &str) {
             module = matches!(line[0].ty, IMPORT | EXPORT | FROM);
         }
         if module {
-            mark_constant_kinds(line, src);
+            mark_item_kinds(line, src);
+        }
+        group = group.filter(|&clause| depth > clause);
+        if line[0].ty == GROUP && line.get(1).is_some_and(|t| t.ty == BY) {
+            group = Some(depth);
+        }
+        if group.is_some() {
+            mark_grouping_sets(line, src);
+            continue;
         }
         if depth == 0 {
             change = line[0].ty == IDENTIFIER
@@ -1340,6 +1548,13 @@ fn contextual_blocks(tokens: &mut [Tok], src: &str) {
                 && line.get(1).is_some_and(|t| t.ty != COLON);
             if change {
                 line[0].ty = CHANGE;
+            } else if let [word, name, colon, ..] = line
+                && word.ty == IDENTIFIER
+                && word.text(src) == "model"
+                && IDENT.has(name.ty)
+                && colon.ty == COLON
+            {
+                word.ty = MODEL;
             }
             continue;
         }

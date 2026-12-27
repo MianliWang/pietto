@@ -33,6 +33,7 @@ use pietto_project_core::_project::project_ir_relational_properties::ProjectIROu
 
 use crate::_project::project_sql_emission_aggregation::function_name;
 use crate::_project::project_sql_emission_ast::OrCompiled;
+use crate::_project::project_sql_emission_rows::value_tag;
 use crate::_project::project_sql_emission_scopes::expression_port;
 use crate::py::{
     ProjectSQLPlanVerificationOrCompiledSQLPlanVerification as Verification,
@@ -618,16 +619,15 @@ pub fn refused_join_of<'a>(
     refused_join(bundle_plan(bundle)?, family)
 }
 
-/// The first JOIN whose rows `operations_admitted` refuses: a CROSS JOIN (but that of an
-/// Unnest), a FULL JOIN of a MySQL recovery, or the SEMI or ANTI JOIN of a
-/// `where any(...)` or `not any(...)` filter before a JOIN, in a statement that reads a
-/// Timestamp or UUID through a JOIN.
+/// The first JOIN whose rows `operations_admitted` refuses: a FULL JOIN of a MySQL recovery, or
+/// the SEMI or ANTI JOIN of a `where any(...)` or `not any(...)` filter before a JOIN, in a
+/// statement that reads a Timestamp or UUID through a JOIN.
 fn refused_join<'a>(
     plan: &'a pietto_plan::_project::project_sql_plan::ProjectSQLPlan,
     family: &str,
 ) -> Option<&'a Arc<pietto_plan::_project::project_sql_plan_joins::ProjectSQLJoin>> {
     use pietto_ast::ast_nodes::AuthoredJoinKind as Kind;
-    // D76.02 E1: a port the relation never reads does not close a FULL or CROSS JOIN. The rule
+    // D76.02 E1: a port the relation never reads does not close a FULL JOIN. The rule
     // names Timestamp and UUID, the types with a source meaning; a Date has none to carry.
     let read = _read_refs(plan);
     let temporal_join_ports = plan.join_ports.iter().any(|port| {
@@ -637,17 +637,19 @@ fn refused_join<'a>(
     if !temporal_join_ports {
         return None;
     }
-    plan.joins.iter().find(|join| {
-        !matches!(join.kind, Kind::Inner | Kind::Left | Kind::Right)
-            // PostgreSQL's FULL JOIN, and each arm of a proved MySQL one, reads the very same
-            // identified columns as an admitted LEFT or RIGHT JOIN.
-            && !(join.kind == Kind::Full
-                && super::project_sql_emission_rows::extended_expressions(family))
-            && !(join.kind == Kind::Cross
-                && plan
-                    .unnests
-                    .iter()
-                    .any(|u| Arc::ptr_eq(&u.join, &join.r#ref)))
+    plan.joins.iter().find(|join| match join.kind {
+        Kind::Cross | Kind::Inner | Kind::Left | Kind::Right => false,
+        _ if !super::project_sql_emission_rows::extended_expressions(family) => true,
+        // PostgreSQL's FULL JOIN, and each arm of a proved MySQL one, reads the very same
+        // identified columns as an admitted LEFT or RIGHT JOIN.
+        Kind::Full => false,
+        // A filter that no JOIN follows is a test of the WHERE, which the query below a window
+        // inside a larger value holds as a JOIN (`window_stages::tests_as_joins`).
+        Kind::Semi | Kind::Anti => plan.joins.iter().any(|later| {
+            later.definition == join.definition
+                && later.position > join.position
+                && !matches!(later.kind, Kind::Semi | Kind::Anti)
+        }),
     })
 }
 
@@ -657,20 +659,14 @@ pub fn refused_join_way(
     ast: &Ast,
     plan: &ProjectSQLPlan,
     join: &pietto_plan::_project::project_sql_plan_joins::ProjectSQLJoin,
-    family: &str,
 ) -> String {
     use super::project_sql_emission_joins as joining;
     use pietto_ast::ast_nodes::AuthoredJoinKind as Kind;
     use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLSite as Site;
-    let name = &ast.get(join.source.source.r#use.clause).target_binding_name;
     let beside = |rewritten| {
         (join.site.as_ref()).map_or("", |on| joining::beside_blocks(plan, &on.owner, rewritten))
     };
     let (refused, way) = match join.kind {
-        Kind::Cross => (
-            "CROSS JOIN",
-            format!("Write `inner join {name} on True`, which gives the same rows."),
-        ),
         Kind::Full => {
             let way = joining::full_as_union(ast, join);
             ("FULL JOIN", format!("Write it {way}{}", beside(None)))
@@ -693,13 +689,11 @@ pub fn refused_join_way(
                             && moved.site.as_ref().is_some_and(|on| Arc::ptr_eq(on, &site))
                     }))
             });
-            let sums = joining::staged_sum(ast, plan, family);
             let way = if reads_parameter {
-                joining::parameter_filter_way(join) + beside(Some(join)) + &sums
+                joining::parameter_filter_way(join) + beside(Some(join))
             } else if outer_follows {
                 "Move it, with any JOIN before it, to an earlier query that this one reads with `from`."
                     .to_owned()
-                    + &sums
             } else {
                 "Write it in the `where` after the last JOIN, which gives the same rows.".to_owned()
             };
@@ -712,29 +706,44 @@ pub fn refused_join_way(
     )
 }
 
-/// A traced output reaches the clock, one source entry, or one verified
-/// MySQL UUID header parameter identified by declaration ordinal.
+/// What a traced output takes its meaning from: the clock, the conversion of an Instant to a zone's
+/// civil time, one source entry, one UUID header parameter identified by declaration ordinal, or,
+/// for a Timestamp header parameter and for a value computed from several of these, the one law of
+/// their type.
 #[derive(Debug, Clone)]
 pub enum Meaning {
     Clock,
+    Converted,
     UuidParameter(i64),
     Entry(Arc<ScalarMeaningEntry>),
+    Computed(Law),
 }
 impl Meaning {
     /// Python `is`.
     pub fn same(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Clock, Self::Clock) => true,
+            (Self::Clock, Self::Clock) | (Self::Converted, Self::Converted) => true,
             (Self::UuidParameter(a), Self::UuidParameter(b)) => a == b,
             (Self::Entry(a), Self::Entry(b)) => Arc::ptr_eq(a, b),
+            (Self::Computed(a), Self::Computed(b)) => a == b,
             _ => false,
+        }
+    }
+
+    pub fn law(&self) -> Law {
+        match self {
+            Self::Clock | Self::Converted => Law::TimestampMeaning(STATEMENT_CLOCK.law.clone()),
+            Self::UuidParameter(_) => Law::UUIDMeaning(Arc::default()),
+            Self::Entry(entry) => entry.law.clone(),
+            Self::Computed(law) => law.clone(),
         }
     }
 }
 
 /// py: `_project/project_scalar_meaning.py:353`
-/// The one meaning a traced output reaches. Under a bundle (strict) anything else is refused;
-/// without one, only a complete trace to the clock or a UUID parameter counts.
+/// The meaning of a traced output: that of the one thing it reaches, or the law that all of them
+/// share. An incomplete trace, or one that reaches nothing, is refused under a bundle (strict)
+/// and has none without one.
 pub fn _resolved(
     found: &[Meaning],
     complete: bool,
@@ -747,38 +756,28 @@ pub fn _resolved(
             unique.push(item);
         }
     }
-    if !strict {
-        return Ok(match (complete, kind, unique.as_slice()) {
-            (true, "Timestamp", [Meaning::Clock]) => Some(Meaning::Clock),
-            (true, "UUID", [Meaning::UuidParameter(n)]) => Some(Meaning::UuidParameter(*n)),
-            _ => None,
-        });
-    }
-    let [entry] = unique.as_slice() else {
-        return error("MEANING_OUTPUT");
+    let Some(first) = unique.first().filter(|_| complete) else {
+        return if strict {
+            error("MEANING_OUTPUT")
+        } else {
+            Ok(None)
+        };
     };
-    if !complete {
-        return error("MEANING_OUTPUT");
+    for meaning in &unique {
+        verify_law(&meaning.law(), kind)?;
     }
-    let (reached, law) = match entry {
-        Meaning::Clock => (
-            "Timestamp",
-            Law::TimestampMeaning(STATEMENT_CLOCK.law.clone()),
-        ),
-        Meaning::Entry(e) => (e.canonical.name.as_str(), e.law.clone()),
-        Meaning::UuidParameter(_) => ("UUID", Law::UUIDMeaning(Arc::new(UUIDMeaning::default()))),
-    };
-    if reached != kind {
-        return error("MEANING_OUTPUT");
-    }
-    verify_law(&law, kind)?;
-    Ok(Some((*entry).clone()))
+    Ok(Some(if unique.len() == 1 {
+        (*first).clone()
+    } else {
+        Meaning::Computed(first.law())
+    }))
 }
 
-/// A node of the output trace: a plan ref or the statement clock.
+/// A node of the output trace: a plan ref, the statement clock or a conversion.
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Node {
     Clock,
+    Converted,
     Ref(Arc<Ref>),
 }
 
@@ -806,7 +805,10 @@ pub fn _output_entry(
     }
     let kind = kind.name.as_str();
     let strict = bundle.is_some();
-    let mut ends: HashMap<Node, Meaning> = HashMap::from([(Node::Clock, Meaning::Clock)]);
+    let mut ends: HashMap<Node, Meaning> = HashMap::from([
+        (Node::Clock, Meaning::Clock),
+        (Node::Converted, Meaning::Converted),
+    ]);
     for e in bundle.iter().flat_map(|b| &b.entries) {
         ends.insert(
             Node::Ref(e.source_port.r#ref.clone()),
@@ -902,8 +904,8 @@ pub fn _output_entry(
             .or(projection.input_port.as_ref())
             .and_then(node);
         if source.is_none() {
-            // Truncation clears calendar parts of one civil timestamp. The
-            // static unit contributes no timestamp origin, even when nested.
+            // Truncation and a bucket clear parts of one civil timestamp, and add_months and a
+            // Duration move it. What else they read gives no timestamp origin, even when nested.
             let mut reference = &projection.expression;
             for _ in 0..plan.expressions.len() {
                 let Some(expression) = plan.expressions.get(reference.position as usize) else {
@@ -932,11 +934,29 @@ pub fn _output_entry(
                 {
                     match (call.callee_symbol.name.as_str(), call.arguments.as_slice()) {
                         ("now", []) => source = Some(Node::Clock),
-                        ("date_trunc", [_, temporal]) if kind == "Timestamp" => {
+                        // The civil time of an Instant, whatever gave the Instant.
+                        ("local", [_, _]) => source = Some(Node::Converted),
+                        ("date_trunc", [_, temporal])
+                        | ("add_months", [temporal, _])
+                        | ("date_bin", [_, temporal, ..])
+                            if kind == "Timestamp" =>
+                        {
                             reference = temporal;
                             continue;
                         }
                         _ => {}
+                    }
+                } else if let ProjectSQLExpression::ProjectSQLBinary(moved) = expression
+                    && kind == "Timestamp"
+                {
+                    let civil = [&moved.left, &moved.right].into_iter().find(|operand| {
+                        (plan.expressions.get(operand.position as usize))
+                            .and_then(value_tag)
+                            .is_some_and(|tag| tag == kind)
+                    });
+                    if let Some(temporal) = civil {
+                        reference = temporal;
+                        continue;
                     }
                 } else {
                     source = expression_port(expression).and_then(node);
@@ -981,7 +1001,7 @@ pub fn _output_entry(
         }
         let next_values = match &current {
             Node::Ref(r) => edges.get(r).filter(|v| !v.is_empty()),
-            Node::Clock => None,
+            Node::Clock | Node::Converted => None,
         };
         let Some(next_values) = next_values else {
             return _resolved(&found, false, kind, strict);
@@ -1001,16 +1021,16 @@ pub fn _compiled_output_entry(
     Ok(compiled_output_origin(checked, bundle, port)?.0)
 }
 
-/// The resolved source and whether its value passed through a navigation or frame
-/// value function. Only the value edge counts, never a partition or sort key.
+/// The resolved source and whether the query computes the value: a parameter, an expression, a
+/// scalar read, a set operation, or a navigation or frame value function. Only the value edge counts, never a partition or sort key.
 pub fn compiled_output_origin(
     checked: &CompiledSQLPlanVerification,
     bundle: Option<&ScalarMeaningBundle>,
     port: &CompiledSQLPort,
 ) -> Result<(Option<Meaning>, bool), CompiledMeaningError> {
-    use crate::_project::project_sql_emission_aggregation::{_py_at, _py_iter, _py_slice};
+    use crate::_project::project_sql_emission_aggregation::{_py_at, _py_iter};
     use pietto_project_base::_project::project_compiled_schema::{
-        NOW_OPERATOR, unnest_field_source,
+        NOW_OPERATOR, scalar_read_port, unnest_field_source,
     };
     let records = &checked.plan.ir.completed.root.records;
     let kind = port.field.evidence.resolved_type.name.as_str();
@@ -1028,51 +1048,85 @@ pub fn compiled_output_origin(
             OrCompiled::Project(_) => None,
         })
         .collect();
-    let now = Value::Tuple(vec![
-        Value::Str(NOW_OPERATOR.0.to_owned()),
-        Value::Str(NOW_OPERATOR.1.to_owned()),
-    ]);
-    let truncation = Value::Tuple(vec![
-        Value::Str("scalar_call".to_owned()),
-        Value::Str("date_trunc".to_owned()),
-    ]);
-    let mut value_window = false;
+    let named = |tag: &Value| matches!(tag, Value::Str(tag) if tag == kind);
+    // Whether a value has the type of the output.
+    let alike = |value: &Value| -> Result<bool, SchemaError> {
+        let mut record = _py_at(records, value)?;
+        if record.address.kind == "parameter_read" {
+            record = _py_at(records, record.get("parameter")?)?;
+        } else if record.address.kind == "read" {
+            record = _py_at(records, record.get("port")?)?;
+        }
+        Ok(match record.address.kind.as_str() {
+            "null_literal" => false,
+            "literal" | "parameter" => named(record.get("tag")?),
+            // An `any` has no type of its own there: it is a test.
+            _ => (record.get("logical").ok())
+                .and_then(Value::tuple)
+                .and_then(<[Value]>::first)
+                .is_some_and(named),
+        })
+    };
+    let mut computed = false;
     let mut pending = vec![Value::Address(Address::new(
         &port.r#ref.kind,
         port.r#ref.position,
     ))];
-    let mut seen: Vec<Value> = Vec::new();
+    let mut seen = HashSet::new();
     let mut found: Vec<Meaning> = Vec::new();
     while let Some(address) = pending.pop() {
-        if seen.contains(&address) {
+        if !seen.insert(address.clone()) {
             continue;
         }
-        seen.push(address.clone());
         if let Some(entry) = address.address().and_then(|a| sources.get(a)) {
             found.push(Meaning::Entry((*entry).clone()));
             continue;
         }
         let record = _py_at(records, &address)?;
         let at = record.address.kind.as_str();
-        if at == "parameter_read"
-            && kind == "UUID"
-            && let Some(target) = records.get(&Address::new("target", 0))
-            && matches!(target.get("family")?, Value::Str(f) if f == "mysql")
-        {
+        if matches!(at, "literal" | "null_literal") {
+            // A written value takes the meaning of what stands beside it, and has none alone.
+        } else if at == "parameter_read" {
             let parameter = _py_at(records, record.get("parameter")?)?;
-            if parameter.address.kind != "parameter"
-                || !matches!(parameter.get("tag")?, Value::Str(t) if t == "UUID")
-            {
+            if parameter.address.kind != "parameter" || !named(parameter.get("tag")?) {
                 return Err(ScalarMeaningError::new("MEANING_OUTPUT").into());
             }
-            found.push(Meaning::UuidParameter(parameter.address.position));
-        } else if at == "operation" && *record.get("operator")? == now {
-            found.push(Meaning::Clock);
-        } else if at == "operation" && kind == "Timestamp" && *record.get("operator")? == truncation
+            computed = true;
+            found.push(if kind == "UUID" {
+                Meaning::UuidParameter(parameter.address.position)
+            } else {
+                Meaning::Computed(Law::TimestampMeaning(STATEMENT_CLOCK.law.clone()))
+            });
+        } else if at == "operation"
+            && record
+                .get("operator")?
+                .is_pair(NOW_OPERATOR.0, NOW_OPERATOR.1)
         {
-            let [_, temporal] = <[Value; 2]>::try_from(_py_iter(record.get("operands")?)?)
-                .map_err(|_| ScalarMeaningError::new("MEANING_OUTPUT"))?;
-            pending.push(temporal);
+            found.push(Meaning::Clock);
+        } else if at == "operation" && record.get("operator")?.is_pair("scalar_call", "local") {
+            found.push(Meaning::Converted);
+        } else if at == "operation"
+            && let Some(read) = scalar_read_port(records, &address)?
+        {
+            computed = true;
+            pending.push(Value::Address(read));
+        } else if let Some(read) = match at {
+            "operation" => Some("operands"),
+            "aggregate_value" => Some("arguments"),
+            "set_value" => Some("inputs"),
+            _ => None,
+        } {
+            // What has the type of the output is chosen, cut to a unit or moved; the rest says how.
+            computed |= matches!(at, "operation" | "set_value");
+            let before = pending.len();
+            for operand in _py_iter(record.get(read)?)? {
+                if alike(&operand)? {
+                    pending.push(operand);
+                }
+            }
+            if pending.len() == before {
+                return Ok((_resolved(&found, false, kind, strict)?, false));
+            }
         } else if at == "port" {
             pending.push(record.get("source")?.clone());
         } else if at == "read" {
@@ -1089,20 +1143,13 @@ pub fn compiled_output_origin(
                         && (NAVIGATION.contains(&function.as_str())
                             || FRAME_VALUE.contains(&function.as_str()))
                     {
-                        value_window = true;
+                        computed = true;
                     }
                     pending.push(argument);
                 }
             }
-        } else if at == "aggregate_value"
-            && matches!(record.get("function")?, Value::Str(f) if f == "min" || f == "max")
-        {
-            // MIN and MAX keep the exact value of their one direct argument.
-            pending.extend(_py_iter(&_py_slice(record.get("arguments")?, 0, Some(1))?)?);
         } else if at == "field" {
-            let plain =
-                pietto_project_core::_project::project_completed_semantics::_plain_records(records);
-            let source = match unnest_field_source(&plain, record) {
+            let source = match unnest_field_source(records, record) {
                 Ok(source) => source,
                 Err(SchemaError::Compiled(_) | SchemaError::Python("KeyError" | "TypeError")) => {
                     if strict {
@@ -1120,7 +1167,7 @@ pub fn compiled_output_origin(
             return Ok((_resolved(&found, false, kind, strict)?, false));
         }
     }
-    Ok((_resolved(&found, true, kind, strict)?, value_window))
+    Ok((_resolved(&found, true, kind, strict)?, computed))
 }
 
 /// Every ref a plan record outside `_CARRIERS` holds in a field (a tuple field counts its

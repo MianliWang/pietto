@@ -11,6 +11,9 @@ class _State:
     adds state adds its name here (core, additive).
     """
 
+    # The values that a test's program reads from `Int` constants: no document says so of a
+    # literal.
+    declared_ints: frozenset[int] = frozenset()
     ARITHMETIC_TOKENS: Any
     COMPARABLE: Any
     COMPARISON_TOKENS: Any
@@ -26,11 +29,23 @@ class _State:
     aggregate_origin: Any
     aggregate_parse: Any
     aggregate_realization: Any
+    all_columns: Any
     any_frames: Any
+    asof_chained: Any
+    asof_window: Any
+    authored_keys: Any
+    average: Any
+    averaged_read: Any
+    bare_casts: Any
     beside_kept: Any
+    beside_tests: Any
+    fields_told: Any
+    fields_valued: Any
+    row_selects: set[int]
     bind_scan: Any
     bodies: Any
     body: Any
+    body_start: Any
     bound: Any
     bridge_sources: Any
     bucket: Any
@@ -44,6 +59,7 @@ class _State:
     carried_collection_exports: Any
     carrier_group: Any
     cause: Any
+    collate: Any
     collect_bindings: Any
     collect_lateral: Any
     collect_output: Any
@@ -61,10 +77,18 @@ class _State:
     copy_columns: Any
     copy_of: Any
     count: Any
+    counted: Any
+    counted_values: Any
     cte: Any
     cte_copies: Any
+    cte_terminals: Any
     ctes: Any
     cursor: Any
+    decimal_digits: Any
+    decimal_failures: Any
+    decimal_result: Any
+    decimal_tests: Any
+    decimal_total_parse: Any
     definition: Any
     description: Any
     document: Any
@@ -74,6 +98,9 @@ class _State:
     equality_side: Any
     equated: Any
     equality_coalesces: Any
+    turned: Any
+    twice: Any
+    restated: Any
     every_row: Any
     evidence: Any
     evidence_item: Any
@@ -87,40 +114,48 @@ class _State:
     extended: Any
     extended_ctes: Any
     extension_markers: Any
+    extreme_check: Any
     family: Any
     field_uses: Any
     filled: Any
     fixed: Any
-    float_failures: Any
     float_equalities: Any
     float_equality: Any
+    float_failures: Any
     following: Any
+    fraction_of: Any
+    fraction_result: Any
+    fraction_text: Any
     frame_guard: Any
     full_orphans: Any
+    hidden_window: Any
     function_evidence: Any
     function_select: Any
     generated: Any
     generated_requirements: Any
     guard_repeats: Any
+    guarded: Any
     having_context: Any
     having_ranges: Any
     having_uses: Any
-    header: Any
     held: Any
+    hidden_key: Any
     i: Any
-    index: Any
     in_guard_test: Any
+    index: Any
     inline_depth: Any
     inline_owners: Any
     inline_read: Any
     input_count: Any
     interval: Any
+    is_first: Any
     item: Any
     join_aliases: Any
     join_condition: Any
     join_equality_side: Any
     join_generated: Any
     join_null_rejected: Any
+    join_outputs: Any
     join_relation: Any
     join_select: Any
     joined: Any
@@ -140,37 +175,43 @@ class _State:
     literal_evidence: Any
     literal_origin: Any
     mapping: Any
+    mean_parse: Any
     membership_constant_refs: Any
     merged_filters: Any
     mixes_a_read: Any
-    mysql_global_cell: Any
     mysql_signed_operand: Any
     name: Any
     naming: Any
     never_none: Any
     never_none_operation: Any
     never_null: Any
+    next_place: Any
     next_requirement: Any
     next_row_definition: Any
     next_scan: Any
     node_expression: Any
     null_cast_operand: Any
     null_expression_positions: Any
+    null_place: Any
     null_safe_keys: Any
     offset: Any
+    one_zero: Any
     open_tests: Any
+    operator_evidence: Any
+    order_key: Any
+    ordinal_key: Any
     ordinal_parse: Any
     ordinal_restates: Any
     original_subjects: Any
     originals: Any
     origins: Any
     outer_on: Any
-    place: Any
     owner: Any
     parsed_occurrences: Any
     parsed_terminals: Any
     peek: Any
     physical: Any
+    place: Any
     position: Any
     positions: Any
     premises: Any
@@ -185,18 +226,22 @@ class _State:
     read_cte: Any
     reads_hold: Any
     reads_in_order: Any
+    recipe_parse: Any
     recomputed: Any
     ref: Any
+    remainder: Any
     repeated_tokens: Any
     requirement: Any
     rereader: Any
+    rerun: Any
     rerun_ctes: Any
-    rule_compared: Any
     result_allocations: Any
     result_group: Any
     result_nodes: Any
+    result_order_key: Any
     result_owners: Any
     result_ports: Any
+    result_projections: Any
     result_select: Any
     role: Any
     root_first: Any
@@ -232,9 +277,25 @@ class _State:
     row_window_arguments: Any
     row_window_projection_count: Any
     row_window_shape: Any
+    columns_left_out: Any
+    shared_tests: Any
+    shares_tests: Any
+    single_side: Any
+    cte_last: int
+    set_stored: bool
+    ports_skipped: bool
+    skipped: dict[str, int]
+    inputs_apart: Any
+    scope_named: Any
+    ties_close: Any
+    ties_items: Any
+    ties_open: Any
+    windows_left_out: Any
+    lost: set[str]
     row_window_uses: Any
     rowless_tests: Any
     rule: Any
+    rule_compared: Any
     running: Any
     same_values: Any
     scalar: Any
@@ -255,6 +316,7 @@ class _State:
     set_states: Any
     setted: Any
     shared_having_literal: Any
+    shared_windows_check: Any
     source_definition_positions: Any
     source_port: Any
     source_port_base: Any
@@ -278,6 +340,7 @@ class _State:
     tests: Any
     tied_ctes: Any
     text: Any
+    text_equality: Any
     total_parse: Any
     totals: Any
     unary_evidence: Any
@@ -299,13 +362,18 @@ class _State:
     visited: Any
     widened_operand: Any
     widest: Any
+    widths: Any
     window_clause_parse: Any
     window_demands: Any
     window_integer: Any
+    window_order_key: Any
     window_origin: Any
     window_parse: Any
     window_realization: Any
     window_specification_parse: Any
     within: Any
+    written: Any
+    zero_divisor: Any
     zero_form: Any
     zero_kind: Any
+    zero_parse: Any

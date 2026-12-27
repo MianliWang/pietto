@@ -1,6 +1,8 @@
 //! The statement writers, the WITH loop, the dispatch by unit kind and the MySQL value-space pass.
 
 use super::*;
+use crate::_project::project_asof_joins::only_scanned;
+use crate::_project::project_needed_rows::partner_groups;
 
 /// py: `_project/project_sql_emission_rendering.py:82`
 pub fn render_sql(
@@ -45,7 +47,11 @@ pub fn render_sql(
                 },
                 C::SQLColumn(c) => match &body.scan {
                     Scanned::SQLScan(_) => {
-                        let char = rows::char_field(&c.source_field);
+                        // Nothing of such a statement compares the values of an `enum`.
+                        let real = rows::field_realization(&c.source_field);
+                        let label = enums::native(real.as_deref()).then_some(ReadCast::Label);
+                        let own = rows::char_field(&c.source_field).filter(|c| !c.whole());
+                        let char = label.or(own);
                         w.char_open(char, &projection)?;
                         read(w, &c.input_port.r#ref, &c.source_port.r#ref)?;
                         w.char_close(char, &projection)?;
@@ -81,23 +87,16 @@ pub fn render_sql(
     }
     let mut w = _Writer::new(ast, &select.request);
     let scope = Subject::from(&select.request.plan()?.scope);
-    if !select.ctes.is_empty() {
+    let written = SQLSelect::written(select);
+    if !written.ctes.is_empty() {
         w.syntax("WITH ", "with", &scope)?;
-        for (i, cte) in select.ctes.iter().enumerate() {
+        for (i, cte) in written.ctes.iter().enumerate() {
             let reference = Subject::from(&cte.definition.original.r#ref());
             if i > 0 {
                 w.syntax(", ", "cte_separator", &reference)?;
             }
             w.identifier(&cte.symbol.name, "cte_name", &reference)?;
-            w.syntax(" (", "cte_columns_open", &reference)?;
-            for (j, symbol) in cte.columns.iter().enumerate() {
-                let binding = Subject::from(&symbol.binding);
-                if j > 0 {
-                    w.syntax(", ", "terminal_separator", &binding)?;
-                }
-                w.identifier(&symbol.name, "terminal_column", &binding)?;
-            }
-            w.syntax(") AS (", "cte_body_open", &reference)?;
+            w.syntax(" AS (", "cte_body_open", &reference)?;
             body(&mut w, &cte.body, &reference)?;
             w.syntax(")", "cte_body_close", &reference)?;
         }
@@ -105,7 +104,7 @@ pub fn render_sql(
         w.syntax(" ", "with_body", &with_body)?;
     }
     w.unhinted = w.family() == "mysql";
-    body(&mut w, select, &scope)?;
+    body(&mut w, written, &scope)?;
     w.rendered(crate::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery::SQLSelect(
         select.clone(),
     ))
@@ -156,68 +155,22 @@ impl<'a> _Writer<'a> {
     }
 }
 
-/// py: `_project/project_sql_emission_rendering.py:1843`: one CTE header: each terminal's
-/// name, a nested group's array columns after its count, and a collected terminal's ordinal.
+/// Whether the SQL of a unit leaves its columns without their names, which a list then gives them:
+/// rows of VALUES and a table function. Every other SELECT, a set operation's first too, names
+/// each column that it writes.
+pub fn unnamed_columns(unit: &Unit) -> bool {
+    matches!(unit, Unit::Values(values) if !values.r#final
+        && (values.function.is_some() || !values.rows.is_empty()))
+}
+
+/// py: `_project/project_sql_emission_rendering.py:1843`: the names of `unnamed_columns`.
 pub fn _cte_columns(w: &mut _Writer<'_>, unit: &Unit) -> Raises<()> {
-    use crate::py::ResultColumnOrResultGroupColumn as R;
-    type Carriers<'u> = Option<&'u [(String, String, PlanRef)]>;
-    // Each written column's carriers when it is a nested group (WithheldPort excluded).
-    let columns: Vec<Carriers<'_>> = match unit {
-        Unit::Row(u) => u
-            .columns
-            .iter()
-            .map(|c| match c {
-                RowColumn::Collect(c) => Some(c.carriers.as_slice()),
-                RowColumn::ResultGroup(c) => Some(c.carriers.as_slice()),
-                _ => None,
-            })
-            .collect(),
-        Unit::Result(u) => u
-            .columns
-            .iter()
-            .map(|c| match c {
-                R::ResultGroupColumn(c) => Some(c.carriers.as_slice()),
-                R::ResultColumn(_) => None,
-            })
-            .collect(),
-        Unit::Join(u) => u
-            .columns
-            .iter()
-            .filter_map(|c| match c {
-                JoinOutput::Withheld(_) => None,
-                JoinOutput::Group(c) => Some(Some(c.carriers.as_slice())),
-                JoinOutput::Column(_) => Some(None),
-            })
-            .collect(),
-        Unit::Set(u) => vec![None; u.columns.len()],
-        Unit::Values(u) => vec![None; u.columns.len()],
-    };
-    let cte_columns = unit.cte_columns();
-    let columns = if columns.len() == cte_columns.len() {
-        columns
-    } else {
-        Vec::new()
-    };
-    for (position, symbol) in cte_columns.iter().enumerate() {
+    for (position, symbol) in unit.cte_columns().iter().enumerate() {
         let binding = Subject::from(&symbol.binding);
         if position > 0 {
             w.syntax(", ", "terminal_separator", &binding)?;
         }
         w.identifier(&symbol.name, "terminal_column", &binding)?;
-        if let Some(Some(carriers)) = columns.get(position) {
-            for (_, label, subject) in carriers.iter().skip(1) {
-                let subject = Subject::from(subject);
-                w.syntax(", ", "terminal_separator", &subject)?;
-                w.identifier(label, "collect_carrier_column", &subject)?;
-            }
-        }
-    }
-    if let Unit::Result(u) = unit
-        && let Some(ordinal) = &u.ordinal
-    {
-        let reference = Subject::from(&ordinal.order.order.r#ref());
-        w.syntax(", ", "terminal_separator", &reference)?;
-        w.identifier(&ordinal.symbol.name, "ordinal_column", &reference)?;
     }
     for told in w.guards.told.get(unit).cloned().unwrap_or_default() {
         let block = unit_subject(unit)?;
@@ -256,6 +209,8 @@ pub fn _unit_select(w: &mut _Writer<'_>, unit: &Unit) -> Raises<()> {
             "every_row",
             &unit_subject(unit)?,
         )?;
+    } else if w.guards.fences.contains(unit) {
+        w.syntax(FENCE, "every_row", &unit_subject(unit)?)?;
     } else if w.apart.contains_key(unit) {
         w.syntax(
             &format!(" {KEPT_APART}"),
@@ -278,17 +233,37 @@ fn render_units(w: &mut _Writer<'_>, units: &[Unit]) -> Raises<()> {
     let (final_body, cte_units) = units
         .split_last()
         .ok_or_else(|| unrenderable("empty query"))?;
+    let mut alone = HashSet::new();
+    w.untyped = untyped_operations(w.ast, w.family(), units);
+    if !matches!(w.request, WriterRequest::Project(request) if !request.early) {
+        w.branches = branch_outputs(w.ast, w.family(), units);
+    }
+    w.handed = enums::handed(w.family(), units);
     if w.family() == "mysql" {
         w.nullable = nullable_units(units);
         w.equated = equated_types(w.ast, units);
+        w.late = late_arguments(units);
+        w.single = single_operands(w.ast, units);
+        let windowed = |unit: &Unit| {
+            matches!(unit, Unit::Join(join) if join.latest.is_some()) && !w.tested.contains(unit)
+        };
         loop {
-            (w.markers, w.stored, w.apart) =
-                null_extensions(w.ast, units, &w.nullable, &w.untold, &w.whole);
+            (w.markers, w.stored, w.apart) = null_extensions(
+                w.ast,
+                units,
+                &w.nullable,
+                &w.tested,
+                &w.cut,
+                &w.untold,
+                &w.whole,
+            );
+            w.stored
+                .extend(units.iter().filter(|u| has_sets(u)).cloned());
             let read = |unit: &Unit| {
                 Reading::of(unit, w.apart.contains_key(unit), w.stored.contains(unit))
             };
-            let filled = |column: &JoinColumn| w.markers.contains_key(&column.r#match.r#ref());
-            w.guards = guards(w.ast, units, &filled, &read);
+            let filled = |column: &JoinColumn| w.markers.get(&column.r#match.r#ref()).cloned();
+            w.guards = guards(w.ast, "mysql", units, &filled, &read, &windowed);
             let known = w.untold.len();
             w.untold.extend(w.guards.untold.iter().cloned());
             if w.untold.len() == known {
@@ -296,18 +271,35 @@ fn render_units(w: &mut _Writer<'_>, units: &[Unit]) -> Raises<()> {
             }
         }
         w.readers = stored_readers(units, &w.stored, &w.apart);
-        // A read of a copy or of `shared` ends in a LIMIT too, and so does an INTERSECT or EXCEPT that MySQL computes.
+        alone = alone_units(units);
+        // A read of a copy or of `shared` ends in a LIMIT too, and so does an INTERSECT or EXCEPT that
+        // MySQL computes.
         let counted = (units.iter())
             .filter(|unit| matches!(unit, Unit::Set(body) if sets::mysql_counted(w, body)));
         let limited = (w.stored.iter())
             .chain(&w.copied)
             .chain(&w.shared)
             .chain(counted);
-        let limited = limited.cloned().collect();
-        w.pushed = pushed_equalities(w.ast, units, &limited, &w.apart, &w.markers);
+        let limited: HashSet<Unit> = limited.cloned().collect();
+        (w.pushed, w.members, w.looked) =
+            pushed_equalities(w.ast, units, &limited, &w.apart, &w.markers);
+        // The hint of the statement as it was written before: MySQL stores no relation of an `in`.
+        if w.needs.stored {
+            w.looked = LookedUp::default();
+        }
+        w.pushed.extend(w.looked.twice());
+        let kept = |unit: &Unit| {
+            limited.contains(unit) || w.apart.contains_key(unit) || w.fenced.contains(unit)
+        };
+        let apart =
+            |test: &Arc<SQLOperation>| w.pushed.contains_key(test) || w.single.contains_key(test);
+        w.hidden = lookups::hidden_keys(w.ast, w.request, units, &w.nullable, &kept, &apart);
+    } else {
+        w.guards = postgres_guards(w.ast, units);
     }
     if !cte_units.is_empty() {
         let scope = w.scope()?;
+        let picked = partner_groups(w.ast, units);
         w.syntax("WITH ", "with", &scope)?;
         for (index, unit) in cte_units.iter().enumerate() {
             let reference = unit_subject(unit)?;
@@ -316,10 +308,30 @@ fn render_units(w: &mut _Writer<'_>, units: &[Unit]) -> Raises<()> {
             }
             let symbol = unit.symbol().ok_or_else(|| unrenderable("CTE symbol"))?;
             w.identifier(&symbol.name, "cte_name", &reference)?;
-            w.syntax(" (", "cte_columns_open", &reference)?;
-            _cte_columns(w, unit)?;
-            w.syntax(") AS (", "cte_body_open", &reference)?;
+            let listed = unnamed_columns(unit);
+            if listed {
+                w.syntax(" (", "cte_columns_open", &reference)?;
+                _cte_columns(w, unit)?;
+            }
+            let window = matches!(unit, Unit::Join(join) if join.latest.is_some());
+            let checked =
+                matches!(unit, Unit::Set(set) if setting::converts_checked(w.family(), set));
+            let stored = w.cut.contains(unit)
+                || picked.contains(unit)
+                || window && !w.lean.contains(unit)
+                || checked;
+            let open = if stored && w.family() == "postgres" {
+                ") AS MATERIALIZED ("
+            } else if w.fenced.contains(unit) {
+                &format!(") AS ({APART}")
+            } else {
+                ") AS ("
+            };
+            // The list's own bracket belongs to this token.
+            let open = if listed { open } else { &open[1..] };
+            w.syntax(open, "cte_body_open", &reference)?;
             w.outer = w.nullable.contains(unit);
+            w.alone = alone.contains(unit);
             _unit_select(w, unit)?;
             w.syntax(")", "cte_body_close", &reference)?;
         }
@@ -327,13 +339,129 @@ fn render_units(w: &mut _Writer<'_>, units: &[Unit]) -> Raises<()> {
         w.outer = false;
     }
     w.unhinted = w.family() == "mysql";
+    w.alone = alone.contains(final_body);
     _unit_select(w, final_body)
+}
+
+/// `render_once`. A MySQL statement whose asof windows would read every joined row, or that MySQL
+/// would not take, is written again: with the earlier relations of a chain of asof JOINs stored
+/// (`chained_windows`), then with the windows over another asof JOIN without the bound, which reads an
+/// earlier relation once more, then with every window without it, and at last with latest-row tests
+/// in place of the windows.
+fn render_forms<'a>(make: impl Fn() -> _Writer<'a>, units: &[Unit]) -> Raises<_Writer<'a>> {
+    let asof = |chosen: &dyn Fn(&JoinBody) -> bool| -> HashSet<Unit> {
+        (units.iter())
+            .filter(
+                |unit| matches!(unit, Unit::Join(join) if join.latest.is_some() && chosen(join)),
+            )
+            .cloned()
+            .collect()
+    };
+    let mysql = make().family() == "mysql";
+    let kept = asof(&|join| mysql && join.mysql_keeps_test());
+    // Test seam: the verifier refuses the latest-row test on PostgreSQL.
+    #[cfg(feature = "forge-hooks")]
+    let kept = match crate::_project::forge_hooks::hook::<fn() -> bool>("emission.latest_row_tests")
+    {
+        Some(tested) => asof(&|_| tested()),
+        None => kept,
+    };
+    let none = HashSet::new();
+    // Each form with the CTEs kept apart that would make its server merge too much.
+    let once = |tested: &HashSet<Unit>,
+                lean: &HashSet<Unit>,
+                stored: &HashSet<Unit>|
+     -> Raises<_Writer<'a>> {
+        let (mut cut, mut fenced) = (stored.clone(), HashSet::new());
+        loop {
+            let w = render_once(
+                || {
+                    let mut w = make();
+                    w.tested.clone_from(tested);
+                    let lean = lean.iter().filter(|unit| mysql || !cut.contains(*unit));
+                    w.lean = lean.cloned().collect();
+                    w.cut.clone_from(&cut);
+                    w.fenced.clone_from(&fenced);
+                    w
+                },
+                units,
+            )?;
+            let before = cut.len() + fenced.len();
+            // A form that `main` refuses for its size is none of the recovery profile's.
+            if rows::extended_expressions(w.family()) {
+                let [stored, kept] = merged_too_far(units, &w);
+                cut.extend(stored);
+                fenced.extend(kept);
+            }
+            if cut.len() + fenced.len() == before {
+                return Ok(w);
+            }
+        }
+    };
+    let mut w = once(&kept, &none, &none)?;
+    if !mysql {
+        let scanned = only_scanned(units, &w.chunks, &w.events);
+        return if scanned.is_empty() {
+            Ok(w)
+        } else {
+            once(&kept, &scanned, &none)
+        };
+    }
+    let windows = asof(&|join| !join.mysql_keeps_test());
+    let [chained, earlier, unbounded] = chained_windows(units, &w);
+    if !chained.is_empty() {
+        // MySQL plans a relation again for each read, also of one that it stores, so a long chain can
+        // take too many.
+        let fits = |w: &_Writer<'_>| !repeats_read(units, w) && excess(&w.chunks, true).is_none();
+        let mut fit = unbounded.is_empty() && !repeats_read(units, &w);
+        for stored in [&unbounded, &earlier] {
+            if fit || stored.is_empty() {
+                continue;
+            }
+            match once(&kept, &none, stored) {
+                Ok(next) => (fit, w) = (fits(&next), next),
+                Err(error) if error.class == SQLCopyLimit::CLASS => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if !fit {
+            w = once(&kept, &chained, &none)?;
+        }
+    }
+    let all = asof(&|_| true);
+    for (tested, lean) in [(&kept, &windows), (&all, &none)] {
+        let fits = !repeats_read(units, &w) && excess(&w.chunks, true).is_none();
+        if windows.is_empty() || fits {
+            break;
+        }
+        w = once(tested, lean, &none)?;
+    }
+    Ok(w)
+}
+
+/// `render_forms`, and again without the SELECTs around the windows of `WindowNames::ties` where MySQL
+/// takes the statement only so.
+fn render_all<'a>(make: impl Fn() -> _Writer<'a>, units: &[Unit]) -> Raises<_Writer<'a>> {
+    let w = render_forms(&make, units)?;
+    let tied = w.events.iter().any(|event| event.role == TIE_ITEM);
+    if !tied || excess(&w.chunks, true).is_none() {
+        return Ok(w);
+    }
+    let flat = || {
+        let mut w = make();
+        w.flat = true;
+        w
+    };
+    let flat = render_forms(flat, units).ok();
+    Ok(flat
+        .filter(|w| excess(&w.chunks, true).is_none())
+        .unwrap_or(w))
 }
 
 /// `render_units`, written again with MySQL's `mysql_copies` when the statement needs them, with the
 /// tests of a Float for zero that an index may answer where the statement reads one in order, and
 /// until the hint, which its SELECT takes first, tells what the whole holds.
-fn render_all<'a>(make: impl Fn() -> _Writer<'a>, units: &[Unit]) -> Raises<_Writer<'a>> {
+fn render_once<'a>(make: impl Fn() -> _Writer<'a>, units: &[Unit]) -> Raises<_Writer<'a>> {
     let mut w = make();
     render_units(&mut w, units)?;
     // Test seam: the verifier refuses copies other than these.
@@ -360,8 +488,15 @@ fn render_all<'a>(make: impl Fn() -> _Writer<'a>, units: &[Unit]) -> Raises<_Wri
         render_units(&mut w, units)?;
     };
     let in_order = w.zero_tests && reads_in_order(&w.chunks);
-    w.needs.again = w.family() == "mysql" && plans_again(&w.chunks);
+    let mysql = w.family() == "mysql";
+    if mysql {
+        w.needs = w.needs.read_in(&w.chunks);
+    }
     let mut plain = !copied.is_empty() || !shared.is_empty() || in_order;
+    // Copies of copies multiply, and a CTE counts once for each read of it, as its copies will.
+    if !copied.is_empty() && size(&w.chunks, true).copies > MAX_COPIES {
+        return Err(Raised::new(SQLCopyLimit::CLASS, "SQL copy limit exceeded."));
+    }
     while plain || w.hinted != w.needs {
         let (needs, whole, untold) = (w.needs, w.whole, w.untold);
         w = make();
@@ -373,10 +508,45 @@ fn render_all<'a>(make: impl Fn() -> _Writer<'a>, units: &[Unit]) -> Raises<_Wri
         w.untold = untold;
         render_units(&mut w, units)?;
         // A copy reads tables of its own, which a CTE read twice does not tell apart.
-        w.needs.again = w.family() == "mysql" && plans_again(&w.chunks);
+        if mysql {
+            w.needs = w.needs.read_in(&w.chunks);
+        }
         plain = false;
     }
     Ok(w)
+}
+
+fn writer<'a>(ast: &'a Ast, request: WriterRequest<'a>) -> _Writer<'a> {
+    match request {
+        WriterRequest::Project(request) => _Writer::new(ast, request),
+        WriterRequest::Compiled(request) => _Writer::compiled(ast, request),
+    }
+}
+
+/// Whether the server of the statement of `units` stores one of its relations for its size
+/// (`merged_too_far`).
+pub fn stores_for_size(ast: &Ast, request: WriterRequest<'_>, units: &[Unit]) -> bool {
+    render_all(|| writer(ast, request), units).is_ok_and(|w| !w.cut.is_empty())
+}
+
+/// The names of the relations that the statement of `units` keeps apart from the tests of their
+/// readers: for its size (`merged_too_far`), and on MySQL also behind a LIMIT, for its missing rows,
+/// a LATERAL table or another read, on PostgreSQL also as a partner's groups. A statement that cannot
+/// be written has none.
+pub fn cut_relations(ast: &Ast, request: WriterRequest<'_>, units: &[Unit]) -> HashSet<String> {
+    let Ok(w) = render_all(|| writer(ast, request), units) else {
+        return HashSet::new();
+    };
+    let picked = if w.family() == "postgres" {
+        partner_groups(ast, units)
+    } else {
+        HashSet::new()
+    };
+    [&w.cut, &w.fenced, &w.stored, &w.shared, &picked]
+        .into_iter()
+        .flatten()
+        .filter_map(|unit| Some(unit.symbol()?.name.clone()))
+        .collect()
 }
 
 /// py: `_project/project_sql_emission_rendering.py:2052`: ordered stage bodies; every range is
@@ -390,12 +560,20 @@ pub fn render_row_sql(
     };
     match query {
         Q::SQLRowQuery(query) => {
-            let w = render_all(|| _Writer::new(ast, &query.request), &query.bodies)?;
-            w.rendered(A::SQLRowQuery(query.clone()))
+            let of = A::SQLRowQuery(query.clone());
+            let w = render_all(
+                || _Writer::new(ast, &query.request),
+                statement_units(ast, &of),
+            )?;
+            w.rendered(of)
         }
         Q::CompiledSQLQuery(query) => {
-            let w = render_all(|| _Writer::compiled(ast, &query.request), query.bodies())?;
-            w.rendered(A::CompiledSQLQuery(query.clone()))
+            let of = A::CompiledSQLQuery(query.clone());
+            let w = render_all(
+                || _Writer::compiled(ast, &query.request),
+                statement_units(ast, &of),
+            )?;
+            w.rendered(of)
         }
     }
 }
@@ -406,6 +584,10 @@ pub fn render_join_sql(
     ast: &Ast,
     query: &Arc<crate::_project::project_sql_emission_ast::SQLJoinQuery>,
 ) -> Raises<Arc<RenderedSQL>> {
-    let w = render_all(|| _Writer::new(ast, &query.request), &query.units)?;
-    w.rendered(crate::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery::SQLJoinQuery(query.clone()))
+    let of = crate::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery::SQLJoinQuery(query.clone());
+    let w = render_all(
+        || _Writer::new(ast, &query.request),
+        statement_units(ast, &of),
+    )?;
+    w.rendered(of)
 }

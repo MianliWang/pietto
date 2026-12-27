@@ -42,6 +42,7 @@ const ADVERTISED: u32 = 1
 pub const TINY: u8 = 1;
 pub const DOUBLE: u8 = 5;
 pub const LONGLONG: u8 = 8;
+pub const DATE: u8 = 10;
 pub const NEWDECIMAL: u8 = 246;
 pub const VAR_STRING: u8 = 253;
 pub const NOT_NULL: u16 = 1;
@@ -99,13 +100,17 @@ pub enum Reply {
     HangUp,
 }
 
-/// One result column.
+/// One result column, and of its `information_schema.COLUMNS` row the `EXTRA` and the six type
+/// cells, from `DATA_TYPE` on: by default the type of the corpus contract's column of that protocol
+/// type.
 #[derive(Clone, Debug)]
 pub struct Col {
     pub name: String,
     pub ty: u8,
     pub flags: u16,
     pub charset: u16,
+    pub extra: &'static str,
+    pub catalog: [Option<&'static str>; 6],
 }
 
 #[must_use]
@@ -115,6 +120,48 @@ pub fn col(name: &str, ty: u8, flags: u16, charset: u16) -> Col {
         ty,
         flags,
         charset,
+        extra: "",
+        catalog: match ty {
+            TINY => [
+                Some("tinyint"),
+                Some("tinyint"),
+                None,
+                Some("3"),
+                Some("0"),
+                None,
+            ],
+            DOUBLE => [Some("double"), Some("double"), None, Some("22"), None, None],
+            NEWDECIMAL => {
+                let (precision, scale) = (Some("9"), Some("2"));
+                [
+                    Some("decimal"),
+                    Some("decimal(9,2)"),
+                    None,
+                    precision,
+                    scale,
+                    None,
+                ]
+            }
+            VAR_STRING => {
+                let charset = Some("utf8mb4");
+                [
+                    Some("varchar"),
+                    Some("varchar(64)"),
+                    Some("64"),
+                    None,
+                    None,
+                    charset,
+                ]
+            }
+            _ => [
+                Some("bigint"),
+                Some("bigint"),
+                None,
+                Some("19"),
+                Some("0"),
+                None,
+            ],
+        },
     }
 }
 
@@ -204,6 +251,9 @@ impl Server {
         std::thread::spawn(move || {
             for (conn, stream) in listener.incoming().enumerate() {
                 let Ok(stream) = stream else { continue };
+                // Each packet is a write of its own: without this each reply waits 40 ms for the
+                // client's acknowledgement, and 128 views took the attempt's whole limit.
+                let _ = stream.set_nodelay(true);
                 let shared = shared.clone();
                 std::thread::spawn(move || {
                     let _ = serve(conn, stream, &shared.0, &*shared.1, &shared.2);
@@ -728,20 +778,39 @@ fn answer(world: &World, session: &mut Session, sql: &str) -> Reply {
             &rows,
             status,
         )
-    } else if sql.contains("information_schema.COLUMNS") {
-        let key = <[String; 2]>::try_from(literals(sql))
+    } else if let Some((_, filter)) = sql.split_once(" FROM information_schema.COLUMNS") {
+        let key = <[String; 2]>::try_from(literals(filter))
             .ok()
             .map(|[a, b]| (a, b));
         let rows: Vec<_> = (relation(key).iter())
             .flat_map(|r| r.columns.iter())
-            .map(|c| vec![s(&c.name), s(""), s("")])
+            .map(|c| {
+                let mut row = vec![s(&c.name), s(c.extra), s("")];
+                row.extend(c.catalog.map(|cell| cell.map(str::to_owned)));
+                row.push(c.catalog[5].map(|_| "utf8mb4_0900_ai_ci".to_owned()));
+                row.push(None); // No ENUM among these columns.
+                row
+            })
             .collect();
+        let types = ["DATA_TYPE", "COLUMN_TYPE"].map(|n| col(n, VAR_STRING, 0, UTF8MB4));
+        let sizes = [
+            "CHARACTER_MAXIMUM_LENGTH",
+            "NUMERIC_PRECISION",
+            "NUMERIC_SCALE",
+        ]
+        .map(|n| col(n, LONGLONG, 0, BINARY));
+        let names = ["COLUMN_NAME", "EXTRA", "GENERATION_EXPRESSION"]
+            .map(|n| col(n, VAR_STRING, 0, UTF8MB4));
+        let charset = ["CHARACTER_SET_NAME", "COLLATION_NAME", "enum_duplicate"]
+            .map(|n| col(n, VAR_STRING, 0, UTF8MB4));
         text_result(
-            &["COLUMN_NAME", "EXTRA", "GENERATION_EXPRESSION"]
-                .map(|n| col(n, VAR_STRING, 0, UTF8MB4)),
+            &[&names[..], &types, &sizes, &charset].concat(),
             &rows,
             status,
         )
+    } else if sql.contains("information_schema.VIEW_") {
+        // The witnesses of a view's text: what the user may see of them is nothing.
+        simple_result(&["TABLE_SCHEMA", "TABLE_NAME"], &[], status)
     } else if sql.starts_with("SHOW CREATE ") {
         let names = identifiers(sql, '`');
         let key = <[String; 2]>::try_from(names).ok().map(|[a, b]| (a, b));

@@ -2,6 +2,7 @@
 pg_dump 18.6, mysqldump 8.4.12, DuckDB 2.0.1's export and sqlite3's `.schema` wrote of the
 snapshots' databases, the artifacts of dbt Core 1.12.8, and Arrow IPC and Parquet files."""
 
+from itertools import permutations
 import json
 from pathlib import Path
 
@@ -15,7 +16,7 @@ READ = {
     # extra.book references a partitioned table.
     "postgres": (
         "public.{}",
-        "SELECT id, t, d, p, v, i2, n FROM extra.edge; SELECT * FROM extra.book;"
+        "SELECT id, t, d, p, v, i2, n, nn FROM extra.edge; SELECT * FROM extra.book;"
         " SELECT * FROM extra.shelf; SELECT * FROM extra.shelf_low;"
         " SELECT * FROM extra.shelf_high",
     ),
@@ -24,6 +25,10 @@ READ = {
     "sqlite": ("{}", "SELECT * FROM edge"),
 }
 TABLES = "customer lineitem nation orders part partsupp region supplier".split()
+NEGATIVE_SCALE_NOTE = (
+    "a Decimal does not have the digits of numeric(5,-2): declare the field as "
+    "Decimal(p, s) and draft again; the shape leaves it out"
+)
 
 
 def everything(directory: Path, dialect: str) -> Path:
@@ -77,9 +82,19 @@ def test_a_dump_drafts_what_the_snapshot_of_its_database_does(
         )
     )
     assert "shape Lineitem:\n" in dump["module"]["source"]
+    known = json.dumps(snapshot["contract"])
+    if dialect == "postgres":
+        # Both measured inputs declare extra.edge.nn as numeric(5,-2).
+        for draft in (snapshot, dump):
+            assert [
+                (i["detail"], i["note"]) for i in draft["review"] if i["column"] == "nn"
+            ] == [("source_column_unrepresentable", NEGATIVE_SCALE_NOTE)]
+        # A dump does not state the database's default collation.
+        assert known.count('"en_US.utf8"') == 2
+        known = known.replace('"en_US.utf8"', '"C"')
     assert (dump["module"], dump["contract"]) == (
         snapshot["module"],
-        snapshot["contract"],
+        json.loads(known),
     )
     # The review differs in what a dump does not state: the statements that it is not read
     # from, the database's default collation and the rows that a dump of some tables leaves out.
@@ -203,6 +218,361 @@ def test_two_inputs_agree_when_a_draft_takes_the_same_of_them(tmp_path: Path):
     assert "r_name: Float" in run["module"]["source"]
 
 
+@pytest.mark.parametrize(
+    ("dialect", "setting", "other", "agrees"),
+    [
+        ("sqlite", None, "REGION", True),
+        ("duckdb", None, "REGION", True),
+        ("mysql", 1, "TPCH.REGION", True),
+        ("mysql", 2, "TPCH.REGION", True),
+        ("mysql", 0, "tpch.REGION", False),
+        ("mysql", 0, "TPCH.region", False),
+        ("mysql", 1, "other.region", False),
+        ("postgres", None, '"REGION"', False),
+        ("sqlite", None, "other", False),
+    ],
+)
+def test_repeated_foreign_keys_use_the_parent_name_rules_of_all_inputs(
+    tmp_path: Path, dialect: str, setting: int | None, other: str, agrees: bool
+):
+    namespace = {"postgres": "public", "mysql": "tpch"}.get(dialect, "main")
+
+    def parent(document: dict) -> None:
+        document["relations"] = [contract.relation(document, namespace, "region")]
+        if setting is not None:
+            document["server"]["lower_case_table_names"] = setting
+
+    root = empty(tmp_path)
+    snapshot = contract.write_snapshot(tmp_path, dialect, parent)
+    prefix = "USE tpch; " if dialect == "mysql" else ""
+    integer = "BIGINT" if dialect == "duckdb" else "INTEGER"
+    ddl = (
+        f"{prefix}CREATE TABLE item (code {integer}, "
+        "FOREIGN KEY (code) REFERENCES {} (r_regionkey));"
+    )
+    one = written(tmp_path, ddl.format("region"), "one.sql")
+    two = written(tmp_path, ddl.format(other), "two.sql")
+    # Only the snapshot states the server's rules, even when it comes last.
+    for files in permutations((snapshot, one, two)):
+        options = [arg for file in files for arg in ("--from", file)]
+        if agrees:
+            run = drafted(root, dialect, *options)
+            assert "child.code == parent.r_regionkey" in run["module"]["source"]
+        else:
+            first, last = [f for f in files if f != snapshot]
+            kind, message = refused(root, dialect, *options)
+            assert kind == "draft_input_mismatch"
+            assert (
+                message == f"{first} and {last} describe {namespace}.item differently."
+            )
+
+
+def test_duckdb_integer_foreign_key_has_no_storage(tmp_path: Path):
+    def parent(document: dict) -> None:
+        document["relations"] = [contract.relation(document, "main", "region")]
+
+    root = empty(tmp_path)
+    snapshot = contract.write_snapshot(tmp_path, "duckdb", parent)
+    ddl = "CREATE TABLE item (code INTEGER, FOREIGN KEY (code) REFERENCES {} (r_regionkey));"
+    one = written(tmp_path, ddl.format("region"), "one.sql")
+    two = written(tmp_path, ddl.format("REGION"), "two.sql")
+    for files in permutations((snapshot, one, two)):
+        options = [arg for file in files for arg in ("--from", file)]
+        run = drafted(root, "duckdb", *options)
+        assert "relationship " not in run["module"]["source"]
+        assert any(
+            "no duckdb storage describes INTEGER" in note
+            for note in notes(run, "source_column_unrepresentable")
+        )
+
+
+@pytest.mark.parametrize("dialect", contract.DIALECTS)
+def test_server_settings_compare_by_name(tmp_path: Path, dialect: str):
+    root = empty(tmp_path / "project")
+    original = contract.FIXTURES / f"snapshot.{dialect}.json"
+    document = contract.snapshot(dialect)
+    document["server"] = dict(reversed(document["server"].items()))
+    reordered = written(tmp_path, json.dumps(document), "reordered.json")
+    single = drafted(root, dialect, "--from", original)
+    for one, two in ((original, reordered), (reordered, original)):
+        assert drafted(root, dialect, "--from", one, "--from", two) == single
+
+
+def _postgres_text(
+    tmp_path: Path, file: str, names: list[str], collation: str = "default"
+) -> Path:
+    def change(document: dict) -> None:
+        table = contract.relation(document, "extra", "edge")
+        column = next(c for c in table["columns"] if c["name"] == "d")
+        column.update(ordinal=1, collation=collation, collation_names=names)
+        table.update(
+            columns=[column], constraints=[], unique_indexes=[], has_children=False
+        )
+        document["relations"] = [table]
+
+    return contract.write_snapshot(tmp_path, "postgres", change, file)
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        ["default"],
+        ["en_US.utf8", "default"],
+        ["en_US", "en_US.utf8", "default"],
+        [],
+    ],
+)
+def test_postgres_collation_names_must_agree(tmp_path: Path, names: list[str]):
+    root = empty(tmp_path / "project")
+    one = _postgres_text(tmp_path, "one.json", ["en_US.utf8", "en_US", "default"])
+    two = _postgres_text(tmp_path, "two.json", names)
+    dump = written(tmp_path, "CREATE TABLE extra.edge (d text);")
+    for first, second in ((one, two), (two, one)):
+        for files in ((first, second), (dump, first, second), (first, dump, second)):
+            options = [arg for file in files for arg in ("--from", file)]
+            assert refused(root, "postgres", *options) == (
+                "draft_input_mismatch",
+                f"{first} and {second} describe extra.edge differently.",
+            )
+
+
+def test_postgres_collation_names_can_be_empty(tmp_path: Path):
+    root = empty(tmp_path / "project")
+    # A nondeterministic collation has no name a contract can declare.
+    snapshot = _postgres_text(tmp_path, "loose.json", [], "loose")
+    dump = written(tmp_path, "CREATE TABLE extra.edge (d text COLLATE loose);")
+    for first, second in ((snapshot, dump), (dump, snapshot)):
+        assert refused(root, "postgres", "--from", first, "--from", second) == (
+            "draft_input_mismatch",
+            f"{first} and {second} describe extra.edge differently.",
+        )
+
+
+def test_postgres_collation_names_complete_a_dump(tmp_path: Path):
+    one = _postgres_text(tmp_path, "one.json", ["en_US.utf8", "en_US", "default"])
+    two = _postgres_text(tmp_path, "two.json", ["en_US.utf8", "default", "en_US"])
+    dump = written(tmp_path, "CREATE TABLE extra.edge (d text);")
+    for i, files in enumerate(((dump, one, two), (two, one, dump))):
+        root = empty(tmp_path / str(i))
+        options = [arg for file in files for arg in ("--from", file)]
+        run = drafted(root, "postgres", *options, "--write")
+        (field,) = run["contract"]["sources"][0]["fields"]
+        assert field["representation"]["domain"]["collation"] == "en_US.utf8"
+        for snapshot in (one, two):
+            assert contract.check(root, snapshot).code == 0
+
+
+@pytest.mark.parametrize(
+    ("left", "right", "relationship"),
+    [
+        ("INTEGER", "STRUCT(id BIGINT)", None),
+        ("INTEGER", "INT32", True),
+        ("STRUCT(id BIGINT)", "STRUCT(id INT64)", False),
+        pytest.param("UUID", "uuid", True, id="uuid-case"),
+        pytest.param("UuId", '"UUID"', True, id="quoted-uuid"),
+        pytest.param("INTEGER", '"signed"', True, id="quoted-integer"),
+        pytest.param("DECIMAL(9,2)", '"numeric"(9, 2)', True, id="quoted-decimal"),
+        pytest.param("DECIMAL(9,2)[]", "dec(9,2)[]", False, id="decimal-list"),
+        pytest.param("DECIMAL(9,2)[2]", "NUMERIC(9,2)[2]", False, id="decimal-array"),
+        pytest.param("UUID", '"app"."UUID"', None, id="qualified-uuid"),
+        pytest.param("INTEGER", '"int4"[]', None, id="integer-list"),
+        pytest.param("pair", '"DOUBLE PRECISION"', False, id="quoted-phrase"),
+        pytest.param("DECIMAL(9,2)", "NUMERIC(9,3)", None, id="different-scale"),
+    ],
+)
+def test_duckdb_inputs_must_agree_on_column_fields(
+    tmp_path: Path, left: str, right: str, relationship: bool | None
+):
+    root = empty(tmp_path / "project")
+    ddl = (
+        "CREATE TABLE customer (id BIGINT PRIMARY KEY);"
+        " CREATE TABLE o (customer {}, a BIGINT);"
+    )
+    one = written(tmp_path, ddl.format(left), "one.sql")
+    two = written(tmp_path, ddl.format(right), "two.sql")
+    # The inner column customer can hide the outer table in customer.id.
+    query = written(
+        tmp_path,
+        "SELECT 1 FROM customer WHERE EXISTS (SELECT 1 FROM o WHERE customer.id = o.a)",
+        "query.sql",
+    )
+    for first, second in ((one, two), (two, one)):
+        options = ("--from", first, "--from", second, "--queries", query)
+        if relationship is None:
+            assert refused(root, "duckdb", *options, "--module", "new.pietto") == (
+                "draft_input_mismatch",
+                f"{first} and {second} describe main.o differently.",
+            )
+        else:
+            run = drafted(root, "duckdb", *options)
+            assert ("child.a == parent.id" in run["module"]["source"]) is relationship
+
+
+def test_duckdb_quoted_types_keep_their_storage(tmp_path: Path):
+    root = empty(tmp_path / "project")
+    one = written(
+        tmp_path,
+        "CREATE TABLE item (id BIGINT, n DECIMAL(9,2), u UUID, i INTEGER, j INTEGER, k INTEGER);",
+        "one.sql",
+    )
+    two = written(
+        tmp_path,
+        'CREATE TABLE item (id "int8", n "dec"(9,2), u "uUiD", i "integer", j "int4", k "INT32");',
+        "two.sql",
+    )
+    for first, second in ((one, two), (two, one)):
+        run = drafted(root, "duckdb", "--from", first, "--from", second)
+        (item,) = run["contract"]["sources"]
+        assert [f["column"] for f in item["fields"]] == ["id", "n"]
+        omitted = notes(run, "source_column_unrepresentable")
+        assert any("no duckdb storage describes UUID" in note for note in omitted)
+        assert any("no duckdb storage describes INTEGER" in note for note in omitted)
+
+
+def test_duckdb_decimal_arrays_have_no_scalar_storage(tmp_path: Path):
+    def arrays(document: dict) -> None:
+        table = contract.relation(document, "extra", "edge")
+        document["relations"] = [table]
+        columns = {c["name"]: c for c in table["columns"]}
+        # Even if the snapshot states precision and scale for the element.
+        columns["n"]["type"] += "[]"
+        columns["big"]["type"] += "[2]"
+        table.update(columns=[columns[k] for k in ("id", "n", "big")], constraints=[])
+
+    root = empty(tmp_path / "project")
+    snapshot = contract.write_snapshot(tmp_path, "duckdb", arrays)
+    run = drafted(root, "duckdb", "--from", snapshot)
+    (edge,) = run["contract"]["sources"]
+    assert [f["column"] for f in edge["fields"]] == ["id"]
+    assert [
+        i["column"]
+        for i in run["review"]
+        if i["detail"] == "source_column_unrepresentable"
+    ] == ["n", "big"]
+
+
+def test_mysql_column_visibility_must_agree(tmp_path: Path):
+    root = empty(tmp_path / "project")
+    query = written(tmp_path, "SELECT * FROM tpch.x", "q.sql")
+    document = contract.snapshot("mysql")
+    table = contract.relation(document, "tpch", "region")
+    document["relations"] = [table]
+    integer = next(c for c in table["columns"] if c["name"] == "r_regionkey")
+    table.update(name="x", indexes=[])
+    ddl = "USE tpch; CREATE TABLE x (id BIGINT NOT NULL, k BIGINT NOT NULL{});"
+    files = {}
+    for name, extra in (("visible", ""), ("hidden", "INVISIBLE")):
+        table["columns"] = [
+            dict(integer, name="id", ordinal=1),
+            dict(integer, name="k", ordinal=2, extra=extra),
+        ]
+        flag = " /*!80023 INVISIBLE */" if extra else ""
+        files[written(tmp_path, ddl.format(flag), f"{name}.sql")] = extra
+        files[written(tmp_path, json.dumps(document), f"{name}.json")] = extra
+    for one, two in permutations(files, 2):
+        options = ("--from", one, "--from", two, "--queries", query)
+        if files[one] != files[two]:
+            assert refused(root, "mysql", *options, "--module", "new.pietto") == (
+                "draft_input_mismatch",
+                f"{one} and {two} describe tpch.x differently.",
+            )
+        else:
+            run = drafted(root, "mysql", *options)
+            (entry,) = run["contract"]["sources"]
+            expected = ["id"] if files[one] else ["id", "k"]
+            assert [f["column"] for f in entry["fields"]] == expected
+
+
+def test_server_settings_reject_repeated_names_and_changed_types(tmp_path: Path):
+    root = empty(tmp_path / "project")
+    one = contract.write_snapshot(tmp_path, "postgres")
+    document = contract.snapshot("postgres")
+    server = document["server"] = dict(reversed(document["server"].items()))
+    repeated = json.dumps(document).replace(
+        '"server": {', '"server": {"datlocale": null, ', 1
+    )
+    two = written(tmp_path, repeated, "other.json")
+    options = ("--from", one, "--from", two)
+    assert refused(root, "postgres", *options)[0] == "snapshot_format_mismatch"
+    server["version_num"] = str(server["version_num"])
+    two.write_text(json.dumps(document), encoding="utf-8")
+    assert refused(root, "postgres", *options) == (
+        "draft_input_mismatch",
+        f"{one} and {two} describe the server differently.",
+    )
+
+
+def test_a_server_mismatch_names_the_inputs_that_state_the_server(tmp_path: Path):
+    def changed(document: dict) -> None:
+        document["server"]["version"] = "3.49.0"
+
+    root = empty(tmp_path)
+    dump = written(tmp_path, "CREATE TABLE a (x INTEGER);")
+    one = contract.write_snapshot(tmp_path, "sqlite")
+    two = contract.write_snapshot(tmp_path, "sqlite", changed, "other.json")
+    kind, message = refused(
+        root, "sqlite", "--from", dump, "--from", one, "--from", two
+    )
+    assert kind == "draft_input_mismatch"
+    assert message == f"{one} and {two} describe the server differently."
+
+
+def test_a_mismatch_names_the_inputs_that_supply_the_columns(tmp_path: Path):
+    root = empty(tmp_path)
+    view = written(tmp_path, "CREATE VIEW a AS SELECT 1;", "view.sql")
+    one = written(tmp_path, "CREATE TABLE a (x TEXT, y TEXT);", "one.sql")
+    two = written(tmp_path, "CREATE TABLE a (x INTEGER, y TEXT);", "two.sql")
+    kind, message = refused(
+        root, "sqlite", "--from", view, "--from", one, "--from", two
+    )
+    assert kind == "draft_input_mismatch"
+    assert message == f"{one} and {two} describe main.a differently."
+
+    # A later dump can supply just one of the missing collations.
+    x = written(tmp_path, "CREATE TABLE a (x TEXT COLLATE nocase, y TEXT);", "x.sql")
+    y = written(tmp_path, "CREATE TABLE a (x TEXT, y TEXT COLLATE nocase);", "y.sql")
+    two.write_text("CREATE TABLE a (x TEXT COLLATE rtrim, y TEXT);", encoding="utf-8")
+    kind, message = refused(
+        root, "sqlite", "--from", one, "--from", x, "--from", y, "--from", two
+    )
+    assert kind == "draft_input_mismatch"
+    assert message == f"{x} and {two} describe main.a differently."
+
+
+@pytest.mark.parametrize(
+    ("one", "two", "agrees"),
+    [
+        ("DATE", "BOOLEAN", False),
+        ("DATETIME", "DATE", False),
+        ("TIMESTAMP", "NUMERIC", False),
+        ("BLOB", "", False),
+        ("BOOL", "BOOLEAN", True),
+        ("DATETIME", "TIMESTAMP", True),
+        ("NUMERIC", "DECIMAL(10,2)", True),
+    ],
+)
+def test_sqlite_inputs_must_agree_on_the_new_shape(
+    tmp_path: Path, one: str, two: str, agrees: bool
+):
+    root = empty(tmp_path / "project")
+    ddl = "CREATE TABLE a (id INTEGER, k {});"
+    left = written(tmp_path, ddl.format(one), "one.sql")
+    right = written(tmp_path, ddl.format(two), "two.sql")
+    expected = drafted(root, "sqlite", "--from", left) if agrees else None
+    for first, second in ((left, right), (right, left)):
+        options = ("--from", first, "--from", second)
+        if agrees:
+            assert expected is not None
+            run = drafted(root, "sqlite", *options)
+            assert run["module"] == expected["module"]
+            assert run["contract"] == expected["contract"]
+        else:
+            assert refused(root, "sqlite", *options) == (
+                "draft_input_mismatch",
+                f"{first} and {second} describe main.a differently.",
+            )
+
+
 def test_types_that_a_storage_describes_must_agree(tmp_path: Path):
     root = empty(tmp_path / "project")
     dump = "CREATE TABLE a (id bigint, w {});"
@@ -213,6 +583,188 @@ def test_types_that_a_storage_describes_must_agree(tmp_path: Path):
     two.write_text(dump.format("text"))
     kind, _ = refused(root, "postgres", "--from", one, "--from", two)
     assert kind == "draft_input_mismatch"
+
+
+@pytest.mark.parametrize("limited", [False, True])
+def test_open_numeric_inputs_must_agree_before_limiting_columns(
+    tmp_path: Path, limited: bool
+):
+    def real(document: dict) -> None:
+        columns = contract.relation(document, "extra", "edge")["columns"]
+        nu = next(c for c in columns if c["name"] == "nu")
+        nu |= {"type": "real", "type_oid": 700, "type_name": "float4"}
+
+    snapshot = contract.FIXTURES / "snapshot.postgres.json"
+    other = contract.write_snapshot(tmp_path, "postgres", real)
+    ddl = "CREATE TABLE extra.edge (id bigint NOT NULL, nu {});"
+    one = written(tmp_path, ddl.format("numeric(66,2)"), "one.sql")
+    two = written(tmp_path, ddl.format("inet"), "two.sql")
+    if limited:
+        root = empty(tmp_path)
+        query = written(tmp_path, "SELECT id FROM extra.edge", "q.sql")
+        options = ("--module", "new.pietto", "--queries", query)
+    else:
+        source = (
+            "shape Edge:\n    id: Int\n    nu: Decimal(20, 4) | None\n\n"
+            'source edge: Edge = postgres.table("extra.edge")\n'
+        )
+        root = cli.project(tmp_path, {"main.pietto": source})
+        options = ()
+    for pair in ((snapshot, other), (one, two)):
+        for first, second in (pair, pair[::-1]):
+            kind, message = refused(
+                root, "postgres", "--from", first, "--from", second, *options
+            )
+            assert kind == "draft_input_mismatch"
+            assert message.endswith("describe extra.edge differently.")
+
+    # A declared Decimal reads both of these, even though neither names its digits.
+    one.write_text(ddl.format("numeric"))
+    two.write_text(ddl.format("decimal"))
+    for first, second in ((one, two), (two, one)):
+        run = contract.draft(
+            root, "postgres", "--from", first, "--from", second, *options
+        )
+        assert run.code == 0, run.json["errors"]
+        (entry,) = run.json["contract"]["sources"]
+        assert [f["name"] for f in entry["fields"]] == (
+            ["id"] if limited else ["id", "nu"]
+        )
+
+
+@pytest.mark.parametrize(
+    ("name", "change"),
+    [
+        ("nu", {"typmod": 329_730}),  # the display still says numeric
+        ("nu", {"type": "numeric(5,-2)"}),  # the modifier still says unconstrained
+        ("nn", {"type": "numeric(5,-1)", "typmod": 329_731}),
+        ("wide", {"type": "numeric(66,0)", "typmod": 4_325_380}),
+    ],
+)
+def test_numeric_typmods_must_agree_across_inputs(
+    tmp_path: Path, name: str, change: dict
+):
+    def changed(document: dict) -> None:
+        columns = contract.relation(document, "extra", "edge")["columns"]
+        next(c for c in columns if c["name"] == name).update(change)
+
+    root = empty(tmp_path / "project")
+    dump = contract.FIXTURES / "dump.postgres.sql"
+    snapshot = contract.write_snapshot(tmp_path, "postgres", changed)
+    for first, second in ((dump, snapshot), (snapshot, dump)):
+        assert refused(root, "postgres", "--from", first, "--from", second) == (
+            "draft_input_mismatch",
+            f"{first} and {second} describe extra.edge differently.",
+        )
+
+
+def test_a_declared_decimal_reads_a_negative_scale_from_either_input(tmp_path: Path):
+    source = (
+        "shape Edge:\n    id: Int\n    nn: Decimal(20, 4) | None\n\n"
+        'source edge: Edge = postgres.table("extra.edge")\n'
+    )
+    root = cli.project(tmp_path, {"main.pietto": source})
+    dump = contract.FIXTURES / "dump.postgres.sql"
+    snapshot = contract.FIXTURES / "snapshot.postgres.json"
+    for file in (snapshot, dump):
+        run = contract.draft(root, "postgres", "--from", file)
+        assert run.code == 0, run.json["errors"]
+        (entry,) = run.json["contract"]["sources"]
+        assert [f["name"] for f in entry["fields"]] == ["id", "nn"]
+        representation = entry["fields"][1]["representation"]
+        assert representation["storage"] == {
+            "kind": "pg_numeric",
+            "precision": None,
+            "scale": None,
+        }
+        assert representation["domain"] == {
+            "kind": "decimal",
+            "precision": 20,
+            "scale": 4,
+        }
+        assert [
+            (i["detail"], i["note"]) for i in run.json["review"] if i["column"] == "nn"
+        ] == [
+            (
+                "source_domain_unproven",
+                "decimal(20, 4) promises that numeric(5,-2) holds no value of more than 4 "
+                "decimal places or 16 digits before the point",
+            )
+        ]
+
+
+def test_invalid_numeric_modifiers_do_not_give_a_decimal_storage(tmp_path: Path):
+    invalid = [
+        "numeric()",
+        "decimal()",
+        "dec()",
+        "numeric(0,-2)",
+        "decimal(1001,-2)",
+        "dec(1,-1001)",
+        "numeric(1,1001)",
+        "numeric(5,-)",
+        "app.numeric(5,-2)",
+    ]
+    columns = ", ".join(f"bad{i} {kind}" for i, kind in enumerate(invalid))
+    fields = "".join(f"    bad{i}: Decimal(5, 0) | None\n" for i in range(len(invalid)))
+    dump = written(
+        tmp_path,
+        "CREATE TABLE edge (nu numeric, nd decimal(5), "
+        f"nc pg_catalog.numeric(5,0), {columns});",
+    )
+    source = (
+        "shape Edge:\n    nu: Decimal(5, 0) | None\n    nd: Decimal(5, 0) | None\n"
+        f"    nc: Decimal(5, 0) | None\n{fields}\n"
+        'source edge: Edge = postgres.table("edge")\n'
+    )
+    root = cli.project(tmp_path, {"main.pietto": source})
+    run = contract.draft(root, "postgres", "--from", dump)
+    assert run.code == 0, run.json["errors"]
+    (entry,) = run.json["contract"]["sources"]
+    assert [f["name"] for f in entry["fields"]] == ["nu", "nd", "nc"]
+    assert notes(run.json, "source_column_unrepresentable") == [
+        f"no postgres storage describes {kind}" for kind in invalid
+    ]
+
+
+@pytest.mark.parametrize("dialect", ["postgres", "mysql"])
+def test_enum_columns_must_agree_in_both_orders(tmp_path: Path, dialect: str):
+    root = empty(tmp_path / "project")
+    if dialect == "postgres":
+        ddl = (
+            "CREATE TYPE app.mood AS ENUM ('ok','sad');"
+            "CREATE TABLE app.person (id bigint, mood app.mood);"
+        )
+        other = ddl.replace("app.mood", "app.feeling")
+    else:
+        ddl = (
+            "CREATE TABLE app.person (id bigint,"
+            " mood enum('ok','sad') COLLATE utf8mb4_bin);"
+        )
+        other = ddl.replace("utf8mb4_bin", "utf8mb4_0900_bin")
+
+    def disagree(one: Path, two: Path) -> None:
+        for first, second in ((one, two), (two, one)):
+            kind, message = refused(root, dialect, "--from", first, "--from", second)
+            assert kind == "draft_input_mismatch" and "app.person" in message
+
+    one = written(tmp_path, ddl, "one.sql")
+    two = written(tmp_path, ddl, "two.sql")
+    run = drafted(root, dialect, "--from", one, "--from", two)
+    (person,) = run["contract"]["sources"]
+    assert person["fields"][1]["representation"]["domain"]["labels"] == ["ok", "sad"]
+    two.write_text(ddl.replace("'ok','sad'", "'sad','ok'"), encoding="utf-8")
+    disagree(one, two)
+    two.write_text(other, encoding="utf-8")
+    disagree(one, two)
+
+    if dialect == "mysql":
+        # The unsupported character set leaves both columns out of a new shape.
+        one.write_text(ddl.replace("utf8mb4_bin", "latin1_bin"), encoding="utf-8")
+        two.write_text(
+            ddl.replace("utf8mb4_bin", "latin1_swedish_ci"), encoding="utf-8"
+        )
+        disagree(one, two)
 
 
 POSTGRES_ODD = """
@@ -271,6 +823,128 @@ def test_the_columns_a_shape_leaves_out_are_one_item_per_type(tmp_path: Path):
     ]
 
 
+def test_a_dump_declares_the_enums_of_its_columns(tmp_path: Path):
+    dump = """CREATE TYPE app.mood AS ENUM (
+    'sad',
+    'ok',
+    'happy'
+);
+ALTER TYPE app.mood OWNER TO postgres;
+CREATE TYPE app."Work State" AS ENUM ('in progress', 'done');
+CREATE TYPE app.size AS ENUM ('s', 'l');
+CREATE TYPE app.gone AS ENUM ('x');
+CREATE TYPE app.pair AS (a integer);
+CREATE TABLE app.person (id bigint, mood app.mood NOT NULL, was app.mood, size app.size
+  DEFAULT 's'::app.size, st app."Work State", many app.mood[], gone app.gone, p app.pair);
+ALTER TYPE app.size ADD VALUE 'm' BEFORE 'l';
+ALTER TYPE app.size ADD VALUE IF NOT EXISTS 'xl';
+ALTER TYPE app.size RENAME VALUE 's' TO 'xs';
+ALTER TYPE app.gone SET SCHEMA other;"""
+    run = drafted(
+        empty(tmp_path / "project"), "postgres", "--from", written(tmp_path, dump)
+    )
+    source = run["module"]["source"]
+    assert "export enum Mood, enum Size, shape Person, source person\n" in source
+    # In the order that the server sorts them in, after every change of the type.
+    assert "\nenum Mood: sad, ok, happy\n\nenum Size: xs, m, l, xl\n" in source
+    assert "    mood: Mood\n    was: Mood | None\n    size: Size | None\n\n" in source
+    (entry,) = run["contract"]["sources"]
+    assert entry["fields"][3]["representation"] == {
+        "storage": {"kind": "pg_enum", "schema": "app", "name": "size"},
+        "nullable": True,
+        "domain": {"kind": "enum", "labels": ["xs", "m", "l", "xl"]},
+    }
+    assert notes(run, "source_column_unrepresentable") == [
+        "Work State has labels that are no names, such as in progress: read it as Text "
+        'through a view with "st"::text; the shape leaves it out',
+        *(
+            f"no postgres storage describes app.{kind}; the shape leaves it out"
+            for kind in ("mood[]", "gone", "pair")
+        ),
+    ]
+
+
+def test_a_mysql_dump_declares_an_enum_for_each_column(tmp_path: Path):
+    dump = """CREATE DATABASE app; USE app;
+CREATE TABLE person (id bigint, mood enum('no','ok','left') NOT NULL, st enum('in progress','it''s'),
+  old enum('a','b') CHARACTER SET latin1, twice enum('ok','OK'),
+  apart enum('ok','OK') COLLATE utf8mb4_0900_as_cs) DEFAULT CHARSET=utf8mb4;"""
+    run = drafted(
+        empty(tmp_path / "project"), "mysql", "--from", written(tmp_path, dump)
+    )
+    # `no` and `left` are words of Pietto that name a label all the same.
+    source = run["module"]["source"]
+    assert "\nenum PersonMood: no, ok, left\n\nenum PersonApart: ok, OK\n" in source
+    assert "    mood: PersonMood\n    apart: PersonApart | None\n" in source
+    (entry,) = run["contract"]["sources"]
+    assert entry["fields"][1]["representation"] == {
+        "storage": {"kind": "my_enum"},
+        "nullable": False,
+        "domain": {"kind": "enum", "labels": ["no", "ok", "left"]},
+    }
+    assert notes(run, "source_column_unrepresentable") == [
+        f"{ST_WAY['mysql']}; the shape leaves it out",
+        "no mysql storage describes enum('a','b'); the shape leaves it out",
+        "the collation of twice takes its labels ok and OK for one: give the column one that "
+        "tells them apart, such as utf8mb4_0900_as_cs; the shape leaves it out",
+    ]
+
+
+ST_WAY = {
+    "postgres": "Work State has labels that are no names, such as in progress: read it as Text "
+    'through a view with "st"::text',
+    "mysql": "st has labels that are no names, such as in progress: read it as Text through a "
+    "column of its own, VARCHAR(11) CHARACTER SET utf8mb4 AS (CAST(`st` AS CHAR CHARACTER SET "
+    "utf8mb4)) STORED",
+}
+
+
+@pytest.mark.parametrize("label", ("", "in progress"))
+@pytest.mark.parametrize("dialect", ("postgres", "mysql"))
+def test_a_shape_with_an_enum_that_no_module_declares_loses_the_entry_of_its_column(
+    tmp_path: Path, dialect: str, label: str
+):
+    """An entry with the label would block each query of the project."""
+    labels = f"'{label}','done'"
+    dump = {
+        "postgres": "CREATE SCHEMA app;\n"
+        f'CREATE TYPE app."Work State" AS ENUM ({labels});\n'
+        'CREATE TABLE app.job (id bigint NOT NULL, st app."Work State");',
+        "mysql": "CREATE DATABASE app; USE app;\n"
+        f"CREATE TABLE job (id bigint NOT NULL, st enum({labels})) DEFAULT CHARSET=utf8mb4;",
+    }[dialect]
+    root = empty(tmp_path / "project")
+    (root / "main.pietto").write_text(
+        "enum State: done\n\nshape Job:\n    id: Int\n    st: State | None\n\n"
+        f'source job: Job = {dialect}.table("app.job")\n',
+        encoding="utf-8",
+    )
+    run = contract.draft(root, dialect, "--from", written(tmp_path, dump)).json
+    (entry,) = run["contract"]["sources"]
+    assert [field["name"] for field in entry["fields"]] == ["id"]
+    (note,) = notes(run, "source_column_unrepresentable")
+    shown = label or "the empty one"
+    assert note.startswith(
+        ST_WAY[dialect].partition("in progress")[0]
+        + f"{shown}: read it as Text through a "
+    )
+
+
+def test_mysql_enum_labels_are_distinct_names_and_never_type_attributes(tmp_path: Path):
+    dump = """CREATE DATABASE app; USE app;
+CREATE TABLE job (id bigint, kind enum('unsigned','signed'),
+  twice enum('ok','ok') COLLATE utf8mb4_bin, st enum('')) DEFAULT CHARSET=utf8mb4;"""
+    run = drafted(
+        empty(tmp_path / "project"), "mysql", "--from", written(tmp_path, dump)
+    )
+    (entry,) = run["contract"]["sources"]
+    assert [field["name"] for field in entry["fields"]] == ["id", "kind"]
+    assert "enum JobKind: unsigned, signed" in run["module"]["source"]
+    twice, empty_label = notes(run, "source_column_unrepresentable")
+    assert "twice repeats the label ok" in twice
+    assert "VARCHAR(1)" in empty_label
+
+
 def test_relations_that_do_not_fit_one_module_are_refused(tmp_path: Path):
     root = empty(tmp_path / "project")
     columns = ", ".join(f"c{n} bigint" for n in range(1000))
@@ -301,7 +975,7 @@ def test_a_dump_is_read_as_the_server_reads_it(tmp_path: Path):
     assert "    id: Int | None\n    v: Int | None\n" in source
     assert notes(run, "source_column_unrepresentable") == [
         "no postgres storage describes bit varying(9); the shape leaves it out",
-        "no postgres storage describes numeric(5,-2); the shape leaves it out",
+        NEGATIVE_SCALE_NOTE,
     ]
     assert "late_v is partial; the shape leaves it out" in notes(
         run, "source_key_unproven"
@@ -376,15 +1050,16 @@ CREATE TABLE t (id bigint, a varchar(9) BINARY, b varchar(9) CHARACTER SET utf8m
     run = drafted(
         empty(tmp_path / "project"), "mysql", "--from", written(tmp_path, dump)
     )
-    collations = [
-        (i["column"], i["note"].split(";")[0])
-        for i in run["review"]
-        if i["detail"] == "source_collation_mismatch"
-    ]
-    assert collations == [
-        ("a", "the column's collation is utf8mb4_bin"),
-        ("b", "the column's collation is utf8mb4_bin"),
-    ]
+    (source,) = run["contract"]["sources"]
+    assert {
+        field["column"]: field["representation"]["domain"].get("collation")
+        for field in source["fields"]
+    } == {
+        "id": None,
+        "a": "utf8mb4_bin",
+        "b": "utf8mb4_bin",
+        "e": "utf8mb4_0900_bin",
+    }
     # latin1 and ucs2 have no storage.
     (left,) = [
         i for i in run["review"] if i["detail"] == "source_column_unrepresentable"
@@ -428,13 +1103,18 @@ CREATE TABLE d (id INTEGER PRIMARY KEY DESC, k TEXT PRIMARY KEY);
 """
     kind, message = refused(root, "sqlite", "--from", written(tmp_path, sqlite))
     assert kind == "draft_input_not_admitted" and "second primary key" in message
-    alias = sqlite.splitlines()[0] + "CREATE TABLE loose (id INTEGER PRIMARY KEY);"
+    # The key of a table that is not STRICT holds NULL, but for INTEGER PRIMARY KEY.
+    loose = "id INT PRIMARY KEY, code VARCHAR(9), at DATETIME, fee DECIMAL(9, 2), x"
+    alias = sqlite.splitlines()[0] + f"CREATE TABLE loose ({loose});"
     run = drafted(root, "sqlite", "--from", written(tmp_path, alias))
     assert (
         "    id: Int\n    n: Text\n    a_key = unique(id)\n"
         in (run["module"]["source"])
     )
-    assert "Loose" not in run["module"]["source"]
+    assert (
+        "shape Loose:\n    id: Int | None\n    code: Text | None\n"
+        "    at: Timestamp | None\n    loose_key = unique(id)\n"
+    ) in run["module"]["source"]
 
 
 @pytest.mark.parametrize(
@@ -553,6 +1233,117 @@ def test_dbt_artifacts_draft_types_and_the_tests_as_promises(tmp_path: Path):
     assert nulls.startswith("a dbt catalog states no constraint")
 
 
+def test_mysql_dbt_leaves_column_visibility_to_the_dump(tmp_path: Path):
+    root = empty(tmp_path / "project")
+    artifacts = dbt(
+        tmp_path, ("manifest", '"adapter_type":"duckdb"', '"adapter_type":"mysql"')
+    )
+    path = tmp_path / "catalog.json"
+    catalog = json.loads(path.read_text(encoding="utf-8"))
+    orders = catalog["sources"]["source.shop.raw.raw_orders"]
+    orders["columns"] = {k: orders["columns"][k] for k in ("id", "customer_id")}
+    path.write_text(json.dumps(catalog), encoding="utf-8")
+    ddl = "CREATE TABLE raw.raw_orders (id BIGINT, customer_id BIGINT INVISIBLE);"
+    dump = written(tmp_path, ddl)
+    query = written(tmp_path, "SELECT * FROM raw.raw_orders", "q.sql")
+    for files in ((*artifacts, "--from", dump), ("--from", dump, *artifacts)):
+        run = drafted(root, "mysql", *files, "--queries", query)
+        (entry,) = run["contract"]["sources"]
+        assert [f["column"] for f in entry["fields"]] == ["id"]
+    other = written(tmp_path, ddl.replace("INVISIBLE", "VISIBLE"), "other.sql")
+    for first, last in ((dump, other), (other, dump)):
+        assert refused(root, "mysql", "--from", first, *artifacts, "--from", last) == (
+            "draft_input_mismatch",
+            f"{first} and {last} describe raw.raw_orders differently.",
+        )
+
+
+def test_dbt_mismatch_names_inputs_in_order(tmp_path: Path):
+    root = empty(tmp_path / "project")
+    _, catalog, _, manifest = dbt(tmp_path)
+    snapshot = contract.write_snapshot(
+        tmp_path, "duckdb", name="catalog.json with manifest.json and orders.json"
+    )
+    other = written(tmp_path, "CREATE TABLE extra_table (id BIGINT);")
+    for a, b in ((catalog, manifest), (manifest, catalog)):
+        pair = f"{a} with {b}"
+        for files, first, last in (
+            ((a, b, snapshot), pair, snapshot),
+            ((snapshot, a, b), snapshot, pair),
+            ((other, a, b, snapshot), pair, snapshot),
+            ((a, snapshot, b), snapshot, pair),
+        ):
+            options = [arg for file in files for arg in ("--from", file)]
+            assert refused(root, "duckdb", *options) == (
+                "draft_input_mismatch",
+                f"{first} and {last} describe main.orders differently.",
+            )
+
+
+def test_dbt_files_leave_the_first_conflict_and_review_order_unchanged(tmp_path: Path):
+    root = empty(tmp_path / "project")
+    artifacts = dbt(tmp_path)
+    ddl = "CREATE TABLE extra_table (id BIGINT); INSERT INTO extra_table VALUES (1);"
+    dump = written(tmp_path, ddl)
+    first = drafted(root, "duckdb", *artifacts, "--from", dump)
+    assert notes(first, "ddl_statement_not_admitted")
+    assert drafted(root, "duckdb", "--from", dump, *artifacts) == first
+
+    snapshot = contract.write_snapshot(tmp_path, "duckdb", name="snapshot.json")
+    dump.write_text("CREATE TABLE orders (id BIGINT);", encoding="utf-8")
+    options = (*artifacts, "--from", dump, "--from", snapshot)
+    assert refused(root, "duckdb", *options) == (
+        "draft_input_mismatch",
+        f"{dump} and {snapshot} describe main.orders differently.",
+    )
+
+
+def test_dbt_reads_a_postgres_numeric_with_negative_scale(tmp_path: Path):
+    options = dbt(
+        tmp_path,
+        ("manifest", '"adapter_type":"duckdb"', '"adapter_type":"postgres"'),
+        ("catalog", "DECIMAL(12,2)", "numeric(5,-2)"),
+    )
+    queries = written(tmp_path, "SELECT id, total FROM main.orders", "q.sql")
+    run = drafted(empty(tmp_path), "postgres", *options, "--queries", queries)
+    assert notes(run, "source_column_unrepresentable") == [NEGATIVE_SCALE_NOTE]
+    (entry,) = run["contract"]["sources"]
+    assert [f["name"] for f in entry["fields"]] == ["id"]
+
+    source = (
+        "shape Orders:\n    id: Int\n    total: Decimal(20, 4) | None\n\n"
+        'source orders: Orders = postgres.table("main.orders")\n'
+    )
+    root = cli.project(tmp_path / "manual", {"main.pietto": source})
+    manual = contract.draft(root, "postgres", *options)
+    assert manual.code == 0, manual.json["errors"]
+    (entry,) = manual.json["contract"]["sources"]
+    assert [f["name"] for f in entry["fields"]] == ["id", "total"]
+    assert entry["fields"][1]["representation"]["storage"] == {
+        "kind": "pg_numeric",
+        "precision": None,
+        "scale": None,
+    }
+
+
+def test_a_relationship_of_a_dbt_source_is_drafted(tmp_path: Path):
+    """Its test names no attached node; the argument `to` tells the parent from the child."""
+    fixtures = contract.FIXTURES.parent / "import_dbt"
+    options: list[str | Path] = []
+    for kind in ("catalog", "manifest"):
+        options += ["--from", fixtures / f"{kind}.json"]
+    queries = written(
+        tmp_path, "SELECT * FROM raw.orders; SELECT * FROM raw.customers", "q.sql"
+    )
+    run = drafted(
+        empty(tmp_path / "project"), "postgres", *options, "--queries", queries
+    )
+    assert (
+        "relationship OrdersCustomers(child: Orders, parent: Customers): "
+        "child.customer_id == parent.id\n"
+    ) in run["module"]["source"]
+
+
 def test_dbt_relations_that_the_catalog_does_not_list_are_named(tmp_path: Path):
     root = empty(tmp_path / "project")
     options = dbt(tmp_path)
@@ -583,7 +1374,7 @@ def test_a_project_test_that_replaces_dbts_is_no_promise(tmp_path: Path):
 @pytest.mark.parametrize(
     ("dialect", "changes", "message"),
     [
-        ("sqlite", [], "whether a SQLite table is STRICT"),
+        ("sqlite", [], "the generated columns of a SQLite table"),
         ("postgres", [], "of the duckdb adapter; --dialect is postgres."),
         ("duckdb", [("manifest", "1.12.8", "1.11.0")], "is not of dbt Core 1.12.8"),
         ("duckdb", [("manifest", "/v12.json", "/v11.json")], "manifest v12"),
@@ -600,6 +1391,15 @@ def test_other_dbt_artifacts_are_refused(
     root = empty(tmp_path / "project")
     kind, text = refused(root, dialect, *dbt(tmp_path, *changes))
     assert kind == "draft_input_not_admitted" and message in text, text
+
+
+def test_a_dbt_catalog_of_another_target_is_refused(tmp_path: Path):
+    """`dbt build` for one target leaves the catalog that `docs generate` wrote for another."""
+    root = empty(tmp_path / "project")
+    other = ("catalog", '"schema":"raw"', '"schema":"raw_prod"')
+    kind, text = refused(root, "duckdb", *dbt(tmp_path, other))
+    assert kind == "draft_input_mismatch"
+    assert "as shop.raw_prod.raw_" in text and "names it shop.raw.raw_" in text
 
 
 def test_one_dbt_artifact_alone_is_refused(tmp_path: Path):
@@ -639,6 +1439,8 @@ def arrow_schema():
             ("large", pa.large_string()),
             ("coded", pa.dictionary(pa.int32(), pa.string())),
             ("zoned", pa.timestamp("us", tz="UTC")),
+            ("tokyo", pa.timestamp("us", tz="Asia/Tokyo")),
+            ("nanos", pa.timestamp("ns", tz="UTC")),
             ("nested", pa.list_(pa.struct([("x", pa.int64())]))),
         ]
     )
@@ -653,16 +1455,18 @@ def test_an_arrow_file_or_stream_drafts_its_schema(tmp_path: Path, name: str):
         pass
     root = empty(tmp_path / "project")
     run = drafted(root, "duckdb", "--from", path)
-    assert shapes(run["module"]["source"]) == {COLUMNS}
+    assert shapes(run["module"]["source"]) == {COLUMNS + "\n    zoned: Instant | None"}
     assert 'source orders: Orders = duckdb.arrow("orders")\n' in run["module"]["source"]
     left = notes(run, "source_column_unrepresentable")
     assert [note.split(";")[0].split("describes ")[1] for note in left] == [
         "arrow integer of another width",
         "arrow LargeUtf8",
         "arrow dictionary",
-        "arrow timestamp with another unit or a time zone",
+        "arrow timestamp with another unit or time zone",
         "arrow List",
     ]
+    (times,) = [item for item in run["review"] if "arrow timestamp" in item["note"]]
+    assert times["related"] == ["tokyo", "nanos"]
     assert any("are those of the file" in n for n in notes(run, "premise_unproven"))
     assert notes(run, "source_key_unproven") == ["a columnar file states no key"]
 

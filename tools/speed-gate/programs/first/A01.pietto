@@ -1,0 +1,22 @@
+from "binding.pietto" import source orders, source customer, source nation
+from "types.pietto" import relationship OrderCustomer, relationship CustomerNation
+
+query a01_totals:
+    from orders
+    let c = customer
+    inner join c on OrderCustomer(orders, c)
+    let n = nation
+    inner join n on CustomerNation(c, n)
+    group by n.n_name, c.c_custkey, c.c_name
+    select n_name = n.n_name, c_custkey = c.c_custkey, c_name = c.c_name, order_total = sum(orders.o_totalprice)
+
+query a01:
+    from a01_totals
+    select:
+        n_name
+        rank = row_number() window(partition by n_name order by order_total desc, c_custkey)
+        c_custkey
+        c_name
+        order_total
+    qualify rank <= 3
+    order by n_name, rank

@@ -437,6 +437,8 @@ fn test_row_correspondence_corruptions_are_rejected() {
             blockers: case.outcome.blockers.clone(),
             cli_errors: case.outcome.cli_errors.clone(),
             family: case.outcome.family.clone(),
+            written: Default::default(),
+            changed: Default::default(),
         };
         let bytes = serialize_project_sql_emission(&Arc::new(outcome)).expect("serialized");
         let text = std::str::from_utf8(&bytes).expect("UTF-8");

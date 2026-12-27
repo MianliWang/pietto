@@ -62,6 +62,8 @@ fn node_value(v: &J) -> Value {
         J::Null => Value::Null,
         J::Bool(b) => Value::Bool(*b),
         J::Int(n) => Value::Int(n.clone()),
+        #[cfg(feature = "forge-float-literals")]
+        J::Decimal(n) if crate::forge_float_literals::reads() => Value::Float(n.to_f64()),
         J::Decimal(n) => Value::Object(vec![(
             key("decimal"),
             Value::Str(PyStr::from(n.format_f().as_str())),

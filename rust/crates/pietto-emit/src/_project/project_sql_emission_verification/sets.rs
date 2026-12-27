@@ -25,6 +25,36 @@ pub fn _set_column_realization(
     )
 }
 
+/// Whether an operand has only None in a column.
+pub(super) fn is_none(read: &Realization) -> bool {
+    let none = dict(&[("kind", "typed_null")]);
+    dict_eq(&read.storage, &none) && dict_eq(&read.domain, &none)
+}
+
+/// The digits of one operand's values in a Decimal column.
+pub(super) fn set_operand_digits(family: &str, read: &Realization) -> Option<decimals::Digits> {
+    match read.tag.as_str() {
+        "Int" => Some((19, 0)),
+        _ => rows::_decimal_parameters(family, read),
+    }
+}
+
+/// The target and the digits of a column over Decimals of other places, or over Decimals and
+/// Ints: the most places and the most digits before the point, as far as 38 digits go.
+fn set_digits(reads: &[&Realization]) -> Option<(&'static str, decimals::Digits)> {
+    let family = ["postgres", "mysql"].into_iter().find(|family| {
+        (reads.iter()).any(|read| rows::_decimal_parameters(family, read).is_some())
+    })?;
+    let own: Vec<_> = (reads.iter())
+        .map(|read| set_operand_digits(family, read))
+        .collect::<Option<_>>()?;
+    let one = own.iter().all(|(_, scale)| *scale == own[0].1);
+    if one && reads.iter().all(|read| read.tag == "Decimal") {
+        return None;
+    }
+    decimals::branch_digits(&own).map(|(digits, _)| (family, digits))
+}
+
 /// py: `_project/project_sql_emission_verification.py:5419`
 /// Independent original R22 check over resolved operand evidence (`reads`: each operand read's
 /// realization at this position).
@@ -35,23 +65,39 @@ pub fn resolved_set_column_realization(
     reads: &[&Realization],
     equivalence_reasons: &[Option<ProjectRowEquivalenceReason>],
 ) -> Result<Realization, &'static str> {
-    let Some(first) = reads
-        .first()
-        .filter(|first| reads.iter().all(|r| r.tag == first.tag))
-    else {
+    let states: Vec<&BoolOrStr> = reads.iter().map(|r| &r.nullable).collect();
+    // A column that an operand has only None in has the type of the other operands.
+    let operand_one = reads.first().is_some_and(|read| !is_none(read));
+    let unequal = (reads.iter().zip(equivalence_reasons))
+        .any(|(read, reason)| reason.is_some() && !is_none(read));
+    let typed: Vec<&Realization> = (reads.iter().copied())
+        .filter(|read| !is_none(read))
+        .collect();
+    let reads = typed.as_slice();
+    let first = reads.first().ok_or("set column tags")?;
+    let digits = set_digits(reads);
+    if digits.is_none() && reads.iter().any(|r| r.tag != first.tag) {
         return Err("set column tags");
+    }
+    let tag = if digits.is_some() {
+        "Decimal"
+    } else {
+        first.tag.as_str()
     };
-    let tag = first.tag.as_str();
     let union_all = (kind, quantifier) == (SetOperationKind::Union, SetOperationQuantifier::All);
-    if !["Int", "Bool", "Text", "Decimal", "Float"].contains(&tag)
-        && !(kind == SetOperationKind::Union && tag == "Timestamp")
-    {
+    let compared = match tag {
+        "Int" | "Bool" | "Text" | "Decimal" | "Float" | "Enum" => true,
+        "Date" | "Timestamp" | "Instant" | "Duration" | "UUID" => true,
+        "Bytes" | "Json" => union_all,
+        _ => false,
+    };
+    if !compared {
         return Err("set comparison domain");
     }
     if tag == "Float" && !union_all && !reads.iter().all(|r| _float_carrier(r, None, true)) {
         return Err("set comparison domain");
     }
-    if !union_all && equivalence_reasons.iter().any(Option::is_some) {
+    if !union_all && unequal {
         return Err("set equivalence evidence");
     }
     let mut storage = first.storage.clone();
@@ -76,7 +122,7 @@ pub fn resolved_set_column_realization(
             kinds.retain(|k| !rows::str_is(k, "my_signed_int"));
             storage = dict(&[("kind", "my_signed_int")]);
         }
-        let mut widths: Vec<Option<i64>> = kinds
+        let widths: Vec<Option<i64>> = kinds
             .iter()
             .map(|k| {
                 rows::INT_WIDTHS
@@ -85,28 +131,112 @@ pub fn resolved_set_column_realization(
                     .map(|(_, w)| *w)
             })
             .collect();
-        widths.sort();
-        widths.dedup();
         let bounds: Option<Vec<(i64, i64)>> = reads.iter().map(|r| rows::int_bounds(r)).collect();
         proofs = reads.iter().map(|r| rows::proven_int_bounds(r)).collect();
-        let (false, Some(bounds)) = (widths.contains(&None) || widths.len() > 1, bounds) else {
+        let (Some(widths), Some(bounds)) =
+            (widths.iter().copied().collect::<Option<Vec<_>>>(), bounds)
+        else {
             return Err("set int width");
         };
+        // Each target gives the column its widest Int; `my_signed_int` is as wide as any.
+        let widest = widths.iter().max();
+        if let Some(at) = widths.iter().position(|width| Some(width) == widest)
+            && widths[at] > widths[0]
+            && !rows::str_is(&storage["kind"], "my_signed_int")
+        {
+            storage.insert("kind".to_owned(), kinds[at].clone());
+        }
         let low = bounds.iter().map(|b| b.0).min().expect("reads");
         let high = bounds.iter().map(|b| b.1).max().expect("reads");
         domain = dict(&[("kind", "int_range")]);
         domain.insert("min".to_owned(), rows::str_value(&low.to_string()));
         domain.insert("max".to_owned(), rows::str_value(&high.to_string()));
-    } else {
-        if reads.iter().any(|r| !dict_eq(&r.storage, &storage)) {
+    } else if let Some((family, (precision, scale))) = digits {
+        let sized = |kind: &str| {
+            let mut values = dict(&[("kind", kind)]);
+            values.insert("precision".to_owned(), rows::int_value(precision));
+            values.insert("scale".to_owned(), rows::int_value(scale));
+            values
+        };
+        storage = sized(if family == "postgres" {
+            "pg_numeric"
+        } else {
+            "my_decimal"
+        });
+        domain = sized("decimal");
+    } else if tag == "Decimal" {
+        let number = |values: &rows::Dict, name: &str| values.get(name).and_then(rows::int_wide);
+        // The rest of two storages, or of two domains, beside their precisions.
+        let rest = |values: &rows::Dict| {
+            let mut rest = values.clone();
+            if let Some(size) = rest.get_mut("precision") {
+                *size = Value::Null;
+            }
+            rest
+        };
+        if reads
+            .iter()
+            .any(|r| !dict_eq(&rest(&r.storage), &rest(&storage)))
+        {
             return Err("set storage");
         }
-        if tag == "Text" {
-            let keys = |r: &Realization| {
-                ["encoding", "collation", "padding"].map(|k| r.domain.get(k).cloned())
+        if reads.iter().any(|r| {
+            !dict_eq(&rest(&r.domain), &rest(&domain))
+                || number(&r.domain, "precision").is_none()
+                || number(&r.domain, "scale").is_none()
+        }) {
+            return Err("set decimal parameters");
+        }
+        for r in reads {
+            for (own, common) in [(&r.storage, &mut storage), (&r.domain, &mut domain)] {
+                if number(own, "precision") > number(common, "precision") {
+                    common.clone_from(own);
+                }
+            }
+        }
+    } else {
+        // MySQL keeps texts and bytes of two sizes in the longer type: the wider VARCHAR or
+        // VARBINARY, or a TEXT or BLOB.
+        let size = |r: &&Realization| match r.storage.get("kind")? {
+            kind if rows::str_is(kind, "my_utf8mb4_text") || rows::str_is(kind, "my_blob") => {
+                Some(i128::MAX)
+            }
+            kind if rows::str_is(kind, "my_varchar") || rows::str_is(kind, "my_varbinary") => {
+                r.storage.get("length").and_then(rows::int_wide)
+            }
+            _ => None,
+        };
+        if let Some(sizes) = reads.iter().map(size).collect::<Option<Vec<_>>>() {
+            let widest = sizes.iter().max();
+            let at = sizes.iter().position(|size| Some(size) == widest);
+            storage.clone_from(&reads[at.expect("reads")].storage);
+        } else if reads.iter().any(|r| !dict_eq(&r.storage, &storage)) {
+            // A MySQL column of 0 and 1 is a BIGINT beside a computed Bool.
+            let bool01 = |r: &&Realization| {
+                (r.storage.get("kind")).is_some_and(|kind| {
+                    rows::str_is(kind, "my_bool01") || rows::str_is(kind, "my_signed_bool")
+                })
             };
-            if reads.iter().any(|r| keys(r) != keys(first)) {
+            if !reads.iter().all(bool01) {
+                return Err("set storage");
+            }
+            storage = dict(&[("kind", "my_signed_bool")]);
+        }
+        if tag == "Text" {
+            let profile = rows::_text_domain(first);
+            if reads.iter().any(|r| rows::_text_domain(r) != profile) {
                 return Err("set text domain");
+            }
+            // A set that compares its rows, or whose operands have two collations, writes the
+            // binary one for each.
+            if !union_all
+                || (reads.iter()).any(|r| rows::text_collation(r) != rows::text_collation(first))
+            {
+                for (key, value) in ["encoding", "collation", "padding"].iter().zip(profile) {
+                    if let Some(value) = value {
+                        domain.insert((*key).to_owned(), value.clone());
+                    }
+                }
             }
             let mut widest = None;
             let mut unbounded = false;
@@ -129,23 +259,10 @@ pub fn resolved_set_column_realization(
                 "max_characters".to_owned(),
                 (widest.filter(|_| !unbounded)).map_or(Value::Null, Value::Int),
             );
-        } else if tag == "Decimal" {
-            fn pair(r: &Realization) -> (Option<&Value>, Option<&Value>) {
-                (r.domain.get("precision"), r.domain.get("scale"))
-            }
-            let (precision, scale) = pair(first);
-            if reads.iter().any(|r| pair(r) != pair(first))
-                || [precision, scale]
-                    .iter()
-                    .any(|v| v.is_none_or(|v| matches!(v, Value::Null)))
-            {
-                return Err("set decimal parameters");
-            }
         } else if reads.iter().any(|r| !dict_eq(&r.domain, &first.domain)) {
             return Err("set domain");
         }
     }
-    let states: Vec<&BoolOrStr> = reads.iter().map(|r| &r.nullable).collect();
     let is_false = |state: &&BoolOrStr| matches!(state, BoolOrStr::Bool(false));
     let nullable = if kind == SetOperationKind::Except {
         states[0].clone()
@@ -171,7 +288,13 @@ pub fn resolved_set_column_realization(
         )),
         _ => None,
     };
-    Ok(Realization::new(tag, storage, nullable, domain, proof))
+    // Every Int range contributes to the proof, even for a left-hand row.
+    let given = reads.iter().take(match kind {
+        SetOperationKind::Union => usize::MAX,
+        _ if tag == "Int" => usize::MAX,
+        _ => usize::from(operand_one),
+    });
+    Ok(Realization::new(tag, storage, nullable, domain, proof).from_texts(given.map(|r| &**r)))
 }
 
 /// py: `_project/project_sql_emission_verification.py:5520`

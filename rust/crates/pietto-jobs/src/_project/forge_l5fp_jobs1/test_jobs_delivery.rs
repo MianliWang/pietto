@@ -1156,7 +1156,7 @@ fn test_a_runtime_without_v5_refuses_it_before_sqlite() {
     workspace.close().expect("close");
     let envelope = root.join("workspace.json");
     let text = std::fs::read_to_string(&envelope).expect("envelope");
-    let unknown = text.replace("job-workspace.v5", "job-workspace.v8");
+    let unknown = text.replace("job-workspace.v5", "job-workspace.v9");
     assert_ne!(unknown, text);
     std::fs::write(&envelope, unknown).expect("write");
     let before = tree(&root);
@@ -1165,7 +1165,7 @@ fn test_a_runtime_without_v5_refuses_it_before_sqlite() {
         "WORKSPACE_FORMAT",
     );
     assert_eq!(tree(&root), before);
-    for bad in ["pietto.job-workspace.v8", "pietto.job-workspace.v5 "] {
+    for bad in ["pietto.job-workspace.v9", "pietto.job-workspace.v5 "] {
         raises_store(
             w::create_workspace(
                 scratch.join("other").to_str().expect("UTF-8"),
@@ -1213,6 +1213,43 @@ fn canonical(text: &str) -> String {
     k::_json(&value).expect("_json")
 }
 
+#[test]
+fn saved_set_delivery_preserves_bytes_and_json_text() {
+    use arrow_array::{ArrayRef, BinaryArray, RecordBatch, StringArray};
+
+    let bytes = BinaryArray::from(vec![Some(&b"\0\xff"[..]), None, Some(&b""[..])]);
+    let json = StringArray::from(vec![Some("[1, 2]"), Some("null"), None]);
+    let batch = RecordBatch::try_from_iter([
+        ("b", Arc::new(bytes) as ArrayRef),
+        ("j", Arc::new(json) as ArrayRef),
+    ])
+    .expect("batch");
+    let payloads = d::_payloads(&batch, None).expect("payloads");
+    let layout = canonical(&format!(
+        r#"{{"contract": "{}", "fields": [[0, "b", "builtin", "Bytes", "nullable", null], [1, "j", "builtin", "Json", "nullable", null]], "format": "{}", "multiplicity": ["bag"], "scheme": null}}"#,
+        "0".repeat(64),
+        k::LAYOUT
+    ));
+    let row = |values: &str| canonical(&format!(r#"{{"coordinates":null,"values":[{values}]}}"#));
+    let expected = [
+        row(r#"["bytes","00ff"],["str","[1, 2]"]"#),
+        row(r#"["NoneType",null],["str","null"]"#),
+        row(r#"["bytes",""],["NoneType",null]"#),
+    ];
+    assert_eq!(payloads.len(), expected.len());
+    for (payload, want) in payloads.iter().zip(expected) {
+        assert_eq!(payload.as_str(), Some(want.as_str()));
+        k::check_effect(&layout, &want).expect("typed row");
+    }
+    for bad in [
+        row(r#"["str","00ff"],["str","null"]"#),
+        row(r#"["bytes","ff"],["str","[1,]"]"#),
+        row(r#"["bytes","ff"],["bytes","6e756c6c"]"#),
+    ] {
+        raises_store(k::check_effect(&layout, &bad), "SINK_EFFECT");
+    }
+}
+
 /// tests/test_jobs_delivery.py::test_sink_checks_exact_typed_rows_before_any_effect
 #[test]
 fn test_sink_checks_exact_typed_rows_before_any_effect() {
@@ -1220,7 +1257,7 @@ fn test_sink_checks_exact_typed_rows_before_any_effect() {
     capture_more(&x.st, &[1], &[], None, true);
     let small = window(&x, None).expect("window").layout.clone();
     let typed = canonical(&format!(
-        r#"{{"contract": "{}", "fields": [[0, "b", "builtin", "Bool", "nullable", null], [1, "f", "builtin", "Float", "non_null", null], [2, "d", "builtin", "Decimal", "nullable", null], [3, "t", "builtin", "Timestamp", "nullable", ["timestamp", "x"]], [4, "date", "builtin", "Date", "nullable", null], [5, "u", "builtin", "UUID", "nullable", ["uuid", "big_endian", 16]], [6, "s", "builtin", "Text", "nullable", null]], "format": "{}", "multiplicity": ["bag"], "scheme": null}}"#,
+        r#"{{"contract": "{}", "fields": [[0, "b", "builtin", "Bool", "nullable", null], [1, "f", "builtin", "Float", "non_null", null], [2, "d", "builtin", "Decimal", "nullable", null], [3, "t", "builtin", "Timestamp", "nullable", ["timestamp", "x"]], [4, "date", "builtin", "Date", "nullable", null], [5, "u", "builtin", "UUID", "nullable", ["uuid", "big_endian", 16]], [6, "s", "builtin", "Text", "nullable", null], [7, "i", "builtin", "Instant", "nullable", null], [8, "e", "builtin", "Duration", "nullable", null]], "format": "{}", "multiplicity": ["bag"], "scheme": null}}"#,
         "0".repeat(64),
         k::LAYOUT
     ));
@@ -1232,6 +1269,8 @@ fn test_sink_checks_exact_typed_rows_before_any_effect() {
         r#"["date", "2024-01-02"]"#.to_owned(),
         format!(r#"["uuid", "{}"]"#, "00".repeat(16)),
         "[\"str\", \"h\u{e9}llo\u{2603}\"]".to_owned(),
+        r#"["datetime_utc", "2024-01-02T03:04:05.000006+00:00"]"#.to_owned(),
+        r#"["timedelta", -1]"#.to_owned(),
     ];
     let row = |values: &[String], coordinates: &str| {
         canonical(&format!(
@@ -1258,6 +1297,13 @@ fn test_sink_checks_exact_typed_rows_before_any_effect() {
         good[..5].to_vec(),                                       // arity
         with(4, r#"["datetime", "2024-01-02T00:00:00", 0]"#),     // a datetime is not a date
         with(5, &format!(r#"["bytes", "{}"]"#, "00".repeat(16))), // UUID is not bytes
+        with(3, r#"["datetime_utc", "2024-01-02T03:04:05+00:00"]"#), // an Instant is no Timestamp
+        with(7, r#"["datetime", "2024-01-02T03:04:05", 0]"#),     // nor the other way
+        with(7, r#"["datetime_utc", "2024-01-02T03:04:05"]"#),    // a time without its offset
+        with(7, r#"["datetime_utc", "2024-01-02T03:04:05+01:00"]"#), // another offset
+        with(7, r#"["datetime_utc", "2024-01-02T03:04:05+00:00+00:00"]"#), // two offsets
+        with(8, r#"["int", 1]"#),                                 // Int is not Duration
+        with(8, r#"["timedelta", true]"#),                        // nor is True
     ] {
         raises_store(
             k::check_effect(&typed, &row(&values, "null")),
@@ -2316,13 +2362,16 @@ fn test_sink_busy_full_budget_and_close_failures_keep_state() {
         .execute_batch("PRAGMA busy_timeout = 100")
         .expect("busy_timeout");
     blocker.execute_batch("BEGIN IMMEDIATE").expect("lock");
-    let sent = delivery.send(&item);
+    // The first row waits for the busy sink, and no later one is tried after it.
+    let busy = (delivery.send(&item), delivery.reconcile(&item));
     blocker.execute_batch("ROLLBACK").expect("rollback");
     drop(blocker);
-    assert_eq!(sent.expect("send"), all("UNKNOWN"));
+    let first = statuses(&[(0, "UNKNOWN")]);
+    assert_eq!(busy.0.expect("send"), first);
+    assert_eq!(busy.1.expect("reconcile"), first);
     assert_eq!(
         outcome(&item, 0),
-        Some(("UNKNOWN".to_owned(), "STORE_BUSY".to_owned()))
+        Some(("UNKNOWN".to_owned(), "SINK_BUSY".to_owned()))
     );
     k::fault::OVER_BUDGET.set(true);
     let reconciled = delivery.reconcile(&item);
@@ -2338,7 +2387,7 @@ fn test_sink_busy_full_budget_and_close_failures_keep_state() {
     assert_eq!(reconciled.expect("reconcile")[&0], "UNKNOWN");
     assert_eq!(
         outcome(&item, 0),
-        Some(("UNKNOWN".to_owned(), "STORE_FULL".to_owned()))
+        Some(("UNKNOWN".to_owned(), "SINK_SPACE".to_owned()))
     );
     assert_eq!(
         delivery.reconcile(&item).expect("reconcile"),

@@ -13,7 +13,7 @@ MALFORMED_CASES = (
     ("duplicate_order", "order by observed_at order by sequence_id", None, None),
     ("reversed", "order by observed_at partition by account_id", None, None),
     ("unknown_clause", "cluster by account_id", None, None),
-    ("nulls_first", "order by observed_at nulls first", None, None),
+    ("nulls_alone", "order by observed_at nulls", None, None),
     ("malformed_order", "order by observed_at +", None, None),
     ("malformed_partition", "partition by account_id +", None, None),
 )

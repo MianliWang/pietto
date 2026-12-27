@@ -240,12 +240,11 @@ fn specification(spec: &WindowSpecification) -> String {
             .join(","),
         (spec.orders.iter())
             .map(|o| format!(
-                "{}:{}:{}:{}:{}",
+                "{}:{}:{}:{}:-",
                 o.position,
                 oref(&o.binding),
                 o.read.name,
-                o.direction,
-                opt(o.nulls.as_ref())
+                o.direction
             ))
             .collect::<Vec<_>>()
             .join(","),
@@ -321,7 +320,8 @@ fn window_line(columns: &IndexMap<Address, Arc<WindowColumn>>, stage: &WindowSta
 
 fn plan_of(raw: &str) -> Arc<CompiledSQLPlan> {
     let port = CompletionPortImpl;
-    let (description, _) = decode(raw.as_bytes()).expect("golden payload decodes");
+    let (description, _) =
+        decode(crate::recorded_orders::placed(raw).as_bytes()).expect("golden payload decodes");
     let root = CompiledProjectInput::new(Arc::new(description), Arc::new(Accepted)).expect("root");
     let completed = derive_compiled_semantics(&port, &root, &[], None).expect("derive");
     let ir = build_compiled_query_block_ir(&completed).expect("ir");
@@ -415,6 +415,8 @@ fn lines(raw: &str) -> Vec<String> {
                         order_by.push((
                             scalar(order.get("value").expect("value"))?,
                             direction.clone(),
+                            windowing::compiled_nulls(order.get("nulls").expect("nulls"))
+                                .expect("a placement"),
                         ));
                     }
                     arguments.push((argument, delimiters, order_by, vec![]));
@@ -425,7 +427,7 @@ fn lines(raw: &str) -> Vec<String> {
                 out.push(format!("{at} skip"));
                 continue;
             };
-            match grouping::build_compiled_stage(&plan, record, &arguments) {
+            match grouping::build_compiled_stage(&plan, record, &arguments, &[]) {
                 Ok((columns, stage)) => {
                     out.push(format!("{at} {}", aggregate_line(&columns, &stage)))
                 }

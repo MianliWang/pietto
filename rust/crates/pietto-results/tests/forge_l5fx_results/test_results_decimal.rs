@@ -308,7 +308,7 @@ fn test_decimal_product_and_sign_bind_exact_result_readers() {
 #[test]
 fn test_existing_row_equivalence_uses_exact_high_precision_facts() {
     use pietto_project_core::_project::project_final_outputs::ProjectEffectiveOutputCompletionEntry as Entry;
-    use pietto_project_core::_project::project_row_equivalence::compatible_row_types;
+    use pietto_project_core::_project::project_row_equivalence::column_type;
 
     let source = "shape Row:\n    value: Decimal(39, 4) | None\n    same: Decimal(39, 4)\n    wider: Decimal(65, 4) | None\n    scale: Decimal(39, 5) | None\nsource rows: Row = postgres.table(\"rows\")\nquery result:\n    from rows\n    select distinct:\n        value\n        same\n        wider\n        scale\n";
     let (_ast, completed) = crate::forge::completed("row_equivalence", source);
@@ -340,7 +340,13 @@ fn test_existing_row_equivalence_uses_exact_high_precision_facts() {
     let [first, same, wider, scale] = evidence.as_slice() else {
         panic!("four fields")
     };
-    assert!(compatible_row_types(first, same));
-    assert!(!compatible_row_types(first, wider) && !compatible_row_types(first, scale));
+    // Two sizes join in the most places and the most digits before the point.
+    let joined = |other| {
+        let column = column_type(&[Arc::clone(first), Arc::clone(other)]).ok()?;
+        column.digits.0.map(|own| (own.precision, own.scale))
+    };
+    assert_eq!(joined(same), Some((39, 4)));
+    assert_eq!(joined(wider), Some((65, 4)));
+    assert_eq!(joined(scale), Some((39, 5)));
     assert_eq!(evidence.len(), entry.fields.len());
 }

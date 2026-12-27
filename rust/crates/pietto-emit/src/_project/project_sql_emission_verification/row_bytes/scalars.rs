@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::_project::project_sql_emission_verification::scalars::{
-    _divides_guarded, _holds_guard, _null_tests, _reads_slot, _zero_test,
+    _divides_guarded, _holds_guard, _null_tests, _reads_slot, _zero_test, splits, zero_operand,
 };
 
 /// A MySQL guard after its opening: each operand's position and the text after it.
@@ -75,6 +75,23 @@ const OUTER_QUOTIENT_GUARD: &Guard = &[
 ];
 
 impl RowBytes<'_> {
+    /// Whether the exact `operand` of `value` stands beside a Float, to which the SQL converts it: a
+    /// Decimal that is compared, or an Int that is compared or calculated with.
+    pub(super) fn read_as_float(&self, value: &SQLOperation, operand: &RowValue) -> bool {
+        let number = |value: &RowValue| {
+            rows::realization_of(self.ast, value, self.family)
+                .tag
+                .clone()
+        };
+        let compared = matches!(value.kind.as_str(), "comparison" | "between")
+            || value.original.callee_name() == Some("same_value");
+        (match number(operand).as_str() {
+            "Decimal" => compared,
+            "Int" => compared || value.kind == "arithmetic",
+            _ => false,
+        }) && value.operands.iter().any(|other| number(other) == "Float")
+    }
+
     /// py: `operation_operand`: a narrow PostgreSQL Int operation computed in bigint
     /// CASTs its first operand; a typed NULL Int arithmetic operand CASTs to the Int
     /// carrier; both independently read from the checked realizations.
@@ -88,16 +105,50 @@ impl RowBytes<'_> {
         let start = self.t.offset;
         let whole = RowValue::SQLOperation(value.clone());
         let operand = value.operands.get(position).ok_or("IndexError")?;
-        if _null_cast(&whole, position) {
+        if _null_cast(self.ast, self.family, &whole, position) {
             let reference = sub(value.original.original_ref());
             self.syn("null_cast_open", &reference, "CAST(")?;
             self.scalar(operand, alias)?;
-            let physical = parameters::physical(self.family, "Int").ok_or("KeyError")?;
-            let close = parameters::anchor_suffix(physical, None).map_err(|_| "ValueError")?;
+            let close = match value.realization.tag.as_str() {
+                "Decimal" if self.pg() => " AS pg_catalog.numeric)".to_owned(),
+                "Decimal" => " AS DECIMAL)".to_owned(),
+                tag => {
+                    let int = ["Bool", "Duration"].contains(&tag);
+                    let tag = if int { "Int" } else { tag };
+                    let physical = parameters::physical(self.family, tag).ok_or("KeyError")?;
+                    parameters::anchor_suffix(physical, None).map_err(|_| "ValueError")?
+                }
+            };
             self.syn("null_cast_close", &reference, &close)?;
             self.span("null_cast", &reference, start);
             return Ok(());
         }
+        if self.read_as_float(value, operand) {
+            return self.floated(value, operand, alias);
+        }
+        self.unfloated(value, position, alias)
+    }
+
+    fn floated(&mut self, value: &Arc<SQLOperation>, operand: &RowValue, alias: &str) -> Check<()> {
+        let start = self.t.offset;
+        let close = if self.pg() {
+            " AS pg_catalog.float8)"
+        } else {
+            " AS DOUBLE)"
+        };
+        let reference = sub(value.original.original_ref());
+        self.syn("cast_open", &reference, "CAST(")?;
+        self.scalar(operand, alias)?;
+        self.syn("cast_close", &reference, close)?;
+        self.span("cast", &reference, start);
+        Ok(())
+    }
+
+    /// `operand` for one that stands beside no Float.
+    fn unfloated(&mut self, value: &Arc<SQLOperation>, position: usize, alias: &str) -> Check<()> {
+        let start = self.t.offset;
+        let whole = RowValue::SQLOperation(value.clone());
+        let operand = value.operands.get(position).ok_or("IndexError")?;
         if let Some(inner) = decimals::bare(self.ast, self.family, value, operand) {
             return self.operation(inner, alias, start, ZeroTest::Plain);
         }
@@ -119,8 +170,103 @@ impl RowBytes<'_> {
         Ok(())
     }
 
+    /// The SQL of an operator or a call over a time or a `Duration`; false for any other.
+    pub(super) fn duration(&mut self, value: &SQLOperation, alias: &str) -> Check<bool> {
+        let (ast, bound) = (self.ast, self.parameterized || self.slotted);
+        let settled = |operand: &RowValue| {
+            !rows::holds_placeholder(operand)
+                && !(bound && rows::reads_computed_column(ast, operand))
+        };
+        let placed = value.operands.iter().any(rows::holds_placeholder);
+        let converts = value.kind == "scalar_call"
+            && matches!(value.original.callee_name(), Some("local" | "instant"));
+        let written = if converts {
+            let again = self.guarded && !placed;
+            let text = zones::written(ast, self.family, value, again, self.bare);
+            Some(text.ok_or("time zone")?)
+        } else if self.pg() {
+            durations::written(ast, value, &settled)
+        } else {
+            durations::mysql_written(ast, value, &settled, self.bare)
+        };
+        let Some(text) = written else {
+            return Ok(false);
+        };
+        let reference = sub(value.original.original_ref());
+        let roles = match value.kind.as_str() {
+            "arithmetic" => ["binary_open", "arithmetic_operator", "binary_close"],
+            _ => [
+                "scalar_call_open",
+                "scalar_call_separator",
+                "scalar_call_close",
+            ],
+        };
+        let guarded = self.guarded;
+        let mut repeats = value.repeats.iter();
+        let mut read = Vec::new();
+        for (index, (text, at)) in fractions::parts(&text).into_iter().enumerate() {
+            let role = match (index, at) {
+                (_, None) => roles[2],
+                (0, _) => roles[0],
+                _ => roles[1],
+            };
+            // MySQL reads `local(i, "UTC")` as `i`.
+            if !text.is_empty() {
+                self.syn(role, &reference, text)?;
+            }
+            let Some(at) = at else {
+                continue;
+            };
+            let mut operand = value.operands.get(at).ok_or("IndexError")?;
+            let before = read.contains(&at);
+            read.push(at);
+            if before && placed {
+                operand = repeats.next().ok_or("operand repeat")?;
+            }
+            self.guarded = guarded || before;
+            let tag = rows::realization_of(ast, operand, self.family).tag.clone();
+            if !matches!(operand, RowValue::SQLNull(_)) && tag != "Text" {
+                self.scalar(operand, alias)?;
+                continue;
+            }
+            let start = self.t.offset;
+            let close = match (self.pg(), tag.as_str()) {
+                (true, "Timestamp" | "Text") => " AS pg_catalog.timestamp)",
+                (true, "Instant") => " AS pg_catalog.timestamptz)",
+                (true, "Date") => " AS pg_catalog.date)",
+                (true, _) => " AS pg_catalog.int8)",
+                (false, "Timestamp" | "Instant" | "Text") => " AS DATETIME(6))",
+                (false, "Date") => " AS DATE)",
+                (false, _) => " AS SIGNED)",
+            };
+            self.syn("null_cast_open", &reference, "CAST(")?;
+            self.scalar(operand, alias)?;
+            self.syn("null_cast_close", &reference, close)?;
+            self.span("null_cast", &reference, start);
+        }
+        self.guarded = guarded;
+        Ok(true)
+    }
+
+    /// What stands between the CAST and the call of a `sum`.
+    pub(super) fn total_guard(
+        &self,
+        function: &str,
+        column: &rows::StageColumn,
+    ) -> (String, String) {
+        let kind = column
+            .realization
+            .as_deref()
+            .map(|result| result.tag.as_str());
+        if function == "sum" && kind == Some("Duration") {
+            durations::total_guard()
+        } else {
+            Default::default()
+        }
+    }
+
     /// An operand of a test: MySQL compares a `Date` beside a `Timestamp` as a DATETIME(6).
-    pub(super) fn civil_operand(
+    fn civil_operand(
         &mut self,
         value: &Arc<SQLOperation>,
         position: usize,
@@ -151,7 +297,7 @@ impl RowBytes<'_> {
             (rows::value_nodes(operand).iter()).any(|n| matches!(n, RowValue::SQLBlockRead(_)))
         };
         let pair = _reads_row(first) && rest.iter().any(_reads_row);
-        self.float(first)
+        value.operands.iter().any(|operand| self.float(operand))
             && value.operands.iter().any(_reads_row)
             && (self.kept_here
                 || value.operands.iter().any(|operand| self.crosses(operand))
@@ -163,11 +309,11 @@ impl RowBytes<'_> {
     /// table's rows needs two constants for that.
     fn zeroed_range(&self, value: &SQLOperation) -> bool {
         let operands = &value.operands;
-        let ("between", [tested, low, high]) = (value.kind.as_str(), operands.as_slice()) else {
+        let ("between", [_, low, high]) = (value.kind.as_str(), operands.as_slice()) else {
             return false;
         };
         let band = _reads_row(low) || _reads_row(high);
-        self.float(tested)
+        operands.iter().any(|operand| self.float(operand))
             && operands.iter().any(_reads_row)
             && (self.kept_here
                 || (self.kept_outside || !band)
@@ -213,16 +359,74 @@ impl RowBytes<'_> {
         alias: &str,
     ) -> Check<()> {
         let operand = value.operands.get(position).ok_or("IndexError")?;
-        if self.pushed.get(value) != Some(&position) {
-            return self.scalar(operand, alias);
-        }
-        let start = self.t.offset;
         let reference = sub(value.original.original_ref());
-        self.syn("equality_coalesce_open", &reference, "COALESCE(")?;
-        self.scalar(operand, alias)?;
-        self.syn("equality_coalesce_close", &reference, ")")?;
-        self.span("equality_coalesce", &reference, start);
+        let start = self.t.offset;
+        // A column of one value beside a Decimal stands in one too: MySQL would cut its digits.
+        if self.pushed.get(value) == Some(&position) {
+            self.syn("equality_coalesce_open", &reference, "COALESCE(")?;
+            self.scalar(operand, alias)?;
+            self.syn("equality_coalesce_close", &reference, ")")?;
+            self.span("equality_coalesce", &reference, start);
+        } else if self.single.get(value) == Some(&position) {
+            self.syn("constant_coalesce_open", &reference, "COALESCE(")?;
+            self.scalar(operand, alias)?;
+            self.syn("constant_coalesce_close", &reference, ")")?;
+            self.span("constant_coalesce", &reference, start);
+        } else {
+            self.plain = self.takes_collation(value, position);
+            let column = matches!(
+                operand,
+                RowValue::SQLStageReference(_) | RowValue::SQLCapturedReference(_)
+            );
+            let tag = &rows::realization_of(self.ast, operand, self.family).tag;
+            let of = [
+                "Int",
+                "Decimal",
+                "Date",
+                "Timestamp",
+                "Instant",
+                "Text",
+                "UUID",
+                "Bool",
+            ];
+            let of = of.contains(&&**tag);
+            let kinds = ["comparison", "between", "membership"];
+            let compared = column && kinds.contains(&value.kind.as_str());
+            let hidden = self.lookup_key(compared && of, &reference, &mut |r| {
+                r.scalar(operand, alias)
+            })?;
+            let range = value.kind == "comparison"
+                && matches!(
+                    value.original.operator(self.ast),
+                    Some("<" | "<=" | ">" | ">=")
+                );
+            if compared
+                && *self.hides.entry(value.clone()).or_insert(hidden) != hidden
+                && !(range && position == 1 && !hidden)
+            {
+                return Err("ValueError: a comparison hides one of its columns");
+            }
+        }
         Ok(())
+    }
+
+    /// A key that may stand in a COALESCE: MySQL answers that from no index and compares the same
+    /// value, so either text is right, and nothing here asks which is faster. Whether it does.
+    pub(super) fn lookup_key(
+        &mut self,
+        admitted: bool,
+        subject: &RenderSubject,
+        read: &mut dyn FnMut(&mut Self) -> Check<()>,
+    ) -> Check<bool> {
+        let hidden = admitted && self.family == "mysql" && self.t.peek() == Some("lookup_key_open");
+        if hidden {
+            self.syn("lookup_key_open", subject, "COALESCE(")?;
+        }
+        read(self)?;
+        if hidden {
+            self.syn("lookup_key_close", subject, ")")?;
+        }
+        Ok(hidden)
     }
 
     /// The condition of an ON, a WHERE or a test. Inside an outer JOIN a MySQL semijoin or antijoin
@@ -259,6 +463,12 @@ impl RowBytes<'_> {
             }
             _ => ZeroTest::Plain,
         };
+        let test = match value {
+            RowValue::SQLOperation(operation) if test == ZeroTest::Plain => {
+                self.listed(answer, operation)?
+            }
+            _ => test,
+        };
         self.answer = match value {
             RowValue::SQLOperation(operation) => match operation.kind.as_str() {
                 "logical" => answer,
@@ -270,6 +480,44 @@ impl RowBytes<'_> {
         self.tested_scalar(value, alias, test)?;
         self.answer = answer;
         Ok(())
+    }
+
+    /// The form without a CAST of a MySQL equality of a column and a value with a `?` that share no
+    /// exact type, where the place keeps a row for its `answer`: IN of the value and NULL. A test of a
+    /// DATETIME column has that of `rows::time_test`.
+    fn listed(&self, answer: Kept, value: &SQLOperation) -> Check<ZeroTest> {
+        let test = rows::time_test(self.ast, value, answer);
+        let apart = self.pushed.contains_key(value) || self.single.contains_key(value);
+        if test != ZeroTest::Plain && !(apart && test == ZeroTest::Twice) {
+            return Ok(test);
+        }
+        let unequal = match value.kind.as_str() {
+            "comparison" => match value.original.operator(self.ast) {
+                Some("==") => false,
+                Some("!=") => true,
+                _ => return Ok(ZeroTest::Plain),
+            },
+            "membership" => value.original.negated(self.ast),
+            _ => return Ok(ZeroTest::Plain),
+        };
+        let kept = if unequal { Kept::False } else { Kept::True };
+        let [left, right] = value.operands.as_slice() else {
+            return Ok(ZeroTest::Plain);
+        };
+        if self.family != "mysql" || answer != kept {
+            return Ok(ZeroTest::Plain);
+        }
+        let sides = [left, right].map(|side| zero_operand(self.ast, side));
+        let casts = self.equality_operands(value)?;
+        Ok(match sides {
+            [Operand::Field, Operand::Slot] if casts[0].is_some() => {
+                ZeroTest::Listed { reversed: false }
+            }
+            [Operand::Slot, Operand::Field] if casts[1].is_some() => {
+                ZeroTest::Listed { reversed: true }
+            }
+            _ => ZeroTest::Plain,
+        })
     }
 
     /// An equality of the sides 0 and 1, which `read` reads, as `test` says.
@@ -294,6 +542,7 @@ impl RowBytes<'_> {
                 read(self, usize::from(!reversed))?;
                 return self.syn("float_comparison_null", subject, ", NULL)");
             }
+            ZeroTest::Twice => return Err("ValueError: a test of two times"),
             ZeroTest::Bounds | ZeroTest::Join => {
                 let (low, joined, high) = if unequal {
                     (" < ", " OR ", " > ")
@@ -326,10 +575,13 @@ impl RowBytes<'_> {
 
     fn tested_scalar(&mut self, value: &RowValue, alias: &str, test: ZeroTest) -> Check<()> {
         let start = self.t.offset;
-        let name = |r: &Self, read: &rows::StageColumn| {
-            let bare = r.guards.bare_reads.get(&value_id(value));
-            bare.filter(|_| r.bare).unwrap_or(&read.name).clone()
-        };
+        let read = value_id(value);
+        let tests = self
+            .guards
+            .values
+            .get(&read)
+            .or_else(|| self.guards.columns.get(&read));
+        let tests = tests.filter(|_| !self.testing).cloned();
         match value {
             RowValue::SQLListOperation(v) if self.bare => {
                 self.syn("kept_else", &sub(v.original.original_ref()), "NULL")
@@ -344,33 +596,28 @@ impl RowBytes<'_> {
             RowValue::SQLBlockRead(v) => self.block_read(v, alias, start),
             RowValue::SQLCapturedReference(v) => {
                 let reference = sub(v.original.original_ref());
-                let char = v.column.char_source();
-                self.char_open(char, &reference)?;
-                self.ident("capture_scope", &sub(&v.capture.r#ref()), &v.scope.name)?;
-                self.syn("capture_qualifier", &reference, ".")?;
-                let name = name(self, &v.column);
-                self.ident("capture_column", &sub(&v.column.terminal), &name)?;
-                self.char_close(char, &reference)?;
+                let char = (v.column.char_source()).filter(|_| !std::mem::take(&mut self.whole));
+                let tests = self.guards.checked.get(&(value_id(value), 0)).cloned();
+                self.kept_case(tests.as_ref(), alias, &reference, |r| {
+                    r.char_open(char, &reference)?;
+                    r.ident("capture_scope", &sub(&v.capture.r#ref()), &v.scope.name)?;
+                    r.syn("capture_qualifier", &reference, ".")?;
+                    let name = r.read_name(value, &v.column);
+                    r.ident("capture_column", &sub(&v.column.terminal), &name)?;
+                    r.char_close(char, &reference)
+                })?;
                 self.span("capture", &reference, start);
                 Ok(())
             }
             RowValue::SQLStageReference(v) => {
                 let reference = sub(v.original.original_ref());
-                let scope = v.scope.as_ref().map_or(alias, |s| s.name.as_str());
-                let char = v.column.char_source();
-                self.char_open(char, &reference)?;
-                self.ident("value_scope", &sub(&v.port), scope)?;
-                self.syn("value_qualifier", &reference, ".")?;
-                let name = name(self, &v.column);
-                self.ident("value_column", &sub(&v.column.terminal), &name)?;
-                self.char_close(char, &reference)?;
-                self.span("reference", &reference, start);
-                Ok(())
+                self.kept_case(tests.as_ref(), alias, &reference, |r| {
+                    r.stage_read(v, alias)
+                })
             }
             RowValue::SQLParameterRead(v) => self.parameter_read(v),
             RowValue::SQLOperation(v) => {
-                let tests = self.guards.values.get(v).filter(|_| !self.testing);
-                let Some(tests) = tests.cloned() else {
+                let Some(tests) = tests else {
                     return self.converted(v, alias, start, test);
                 };
                 let reference = sub(v.original.original_ref());
@@ -385,6 +632,26 @@ impl RowBytes<'_> {
         }
     }
 
+    /// One column of a stage.
+    fn stage_read(&mut self, v: &Arc<rows::SQLStageReference>, alias: &str) -> Check<()> {
+        let start = self.t.offset;
+        match &v.column.mean {
+            Some(averaged) => {
+                let text = fractions::carried_text(self.family, averaged);
+                let reference = sub(v.original.original_ref());
+                for (text, at) in fractions::parts(&text.ok_or("carried average")?) {
+                    self.syn("decimal_recipe_text", &reference, text)?;
+                    if at.is_some() {
+                        self.column_read(v, alias)?;
+                    }
+                }
+                self.span("decimal_recipe", &reference, start);
+                Ok(())
+            }
+            None => self.column_read(v, alias),
+        }
+    }
+
     /// One operation, a Decimal one in its own type.
     fn converted(
         &mut self,
@@ -394,6 +661,15 @@ impl RowBytes<'_> {
         test: ZeroTest,
     ) -> Check<()> {
         match decimals::conversion(self.ast, self.family, value) {
+            // PostgreSQL computes a value that fits its type without the CAST: `types`.
+            Some((_, false))
+                if self.pg()
+                    && value.kind != "cast"
+                    && self.t.peek() != Some("decimal_cast_open") =>
+            {
+                self.untyped.insert(value.clone());
+                self.operation(value, alias, start, ZeroTest::Plain)
+            }
             Some(digits) => self.decimal(value, digits, alias, start),
             None => self.operation(value, alias, start, test),
         }
@@ -418,31 +694,11 @@ impl RowBytes<'_> {
         Ok(())
     }
 
-    /// The CASTs of an operation that MySQL may read as an equality; a constant needs none.
     pub(super) fn equality_operands(
         &self,
         value: &SQLOperation,
     ) -> Check<Vec<Option<decimals::Digits>>> {
-        let constant = |value: &&RowValue| {
-            matches!(
-                value,
-                RowValue::SQLNull(_) | RowValue::SQLAnchor(_) | RowValue::SQLUnary(_)
-            )
-        };
-        let item = |value| rows::realization_of(self.ast, value, self.family);
-        let read: Vec<_> = (value.operands.iter())
-            .filter(|value| !constant(value))
-            .map(item)
-            .collect();
-        let read: Vec<_> = read.iter().map(Arc::as_ref).collect();
-        let mut casts = decimals::equality(self.family, &read)?.into_iter();
-        Ok((value.operands.iter())
-            .map(|value| {
-                (!constant(&value))
-                    .then(|| casts.next().flatten())
-                    .flatten()
-            })
-            .collect())
+        equality_casts(self.ast, self.family, value)
     }
 
     /// A Decimal operation in its own type. MySQL's CAST clamps, so one that may not fit goes
@@ -463,8 +719,9 @@ impl RowBytes<'_> {
         }
         self.operation(value, alias, self.t.offset, ZeroTest::Plain)?;
         if guarded {
-            let close =
-                format!(" AS JSON), '$' RETURNING DECIMAL({precision},{scale}) ERROR ON ERROR)");
+            let close = format!(
+                " AS JSON), _utf8mb4'$' RETURNING DECIMAL({precision},{scale}) ERROR ON ERROR)"
+            );
             self.syn("decimal_guard_close", &reference, &close)?;
         } else {
             let target = if self.pg() {
@@ -477,6 +734,31 @@ impl RowBytes<'_> {
         }
         self.span("decimal", &reference, start);
         Ok(())
+    }
+
+    /// MySQL's `sum` of a Decimal that may pass its type, through JSON_VALUE as `decimal` is.
+    pub(super) fn decimal_total(
+        &mut self,
+        (precision, scale): decimals::Digits,
+        reference: &RenderSubject,
+        total: impl FnOnce(&mut Self) -> Check<()>,
+    ) -> Check<()> {
+        let close = format!(
+            " AS JSON), _utf8mb4'$' RETURNING DECIMAL({precision},{scale}) ERROR ON ERROR)"
+        );
+        self.guarded_total(("JSON_VALUE(CAST(", &close), reference, total)
+    }
+
+    /// A total between the two texts of its guard.
+    pub(super) fn guarded_total(
+        &mut self,
+        (open, close): (&str, &str),
+        reference: &RenderSubject,
+        total: impl FnOnce(&mut Self) -> Check<()>,
+    ) -> Check<()> {
+        self.syn("decimal_guard_open", reference, open)?;
+        total(self)?;
+        self.syn("decimal_guard_close", reference, close)
     }
 
     fn list_operation(&mut self, value: &SQLListOperation, alias: &str, start: i64) -> Check<()> {
@@ -561,6 +843,7 @@ impl RowBytes<'_> {
     }
 
     pub(super) fn parameter_read(&mut self, value: &SQLParameterRead) -> Check<()> {
+        let plain = std::mem::take(&mut self.plain);
         let start = self.t.offset;
         let reference = sub(value.original.r#ref());
         // `value.original.parameter.tag`: a plan parameter read or a window argument.
@@ -592,8 +875,11 @@ impl RowBytes<'_> {
             .get("precision")
             .and_then(rows::int_of)
             .zip(storage.get("scale").and_then(rows::int_of));
-        let suffix =
+        let mut suffix =
             parameters::anchor_suffix(&value.physical_type, decimal).map_err(|_| "ValueError")?;
+        if plain && value.physical_type == "pg_text" {
+            suffix = " AS pg_catalog.text)".to_owned();
+        }
         self.syn("anchor_close", &reference, &suffix)?;
         self.span("anchor", &reference, start);
         Ok(())
@@ -614,6 +900,7 @@ impl RowBytes<'_> {
 
     fn constant(&mut self, value: &Chain) -> Check<()> {
         let ast = self.ast;
+        let plain = std::mem::take(&mut self.plain);
         let nodes = parameters::value_nodes(value);
         let (leaf, wrappers) = nodes.split_last().ok_or("IndexError")?;
         // The renderer's role: the tag, "" for an untagged leaf (Python's None; a compiled NULL).
@@ -631,7 +918,10 @@ impl RowBytes<'_> {
                 let open = parameters::sign_open(self.family, tag, operator, literal);
                 self.syn("unary_open", &reference, open)?;
             } else {
-                self.syn("anchor_open", &reference, "CAST(")?;
+                let bytes = matches!(node, ValueNode::SQLAnchor(anchor)
+                    if anchor.physical_type == "my_uuid_bytes");
+                let open = if bytes { "UUID_TO_BIN(" } else { "CAST(" };
+                self.syn("anchor_open", &reference, open)?;
             }
         }
         match leaf {
@@ -658,14 +948,55 @@ impl RowBytes<'_> {
                     self.span("unary", &reference, start);
                 }
                 ValueNode::SQLAnchor(anchor) => {
-                    let suffix = parameters::anchor_suffix(&anchor.physical_type, None)
-                        .map_err(|_| "ValueError")?;
+                    let suffix = if let Some(of) = &anchor.label
+                        && self.pg()
+                    {
+                        let named = parameters::enum_type(&of.storage).ok_or("enum type")?;
+                        format!(" AS {named})")
+                    } else if plain && anchor.physical_type == "pg_text" {
+                        " AS pg_catalog.text)".to_owned()
+                    } else if tag == "Decimal" {
+                        decimals::leaf_close(self.family, leaf).ok_or("ValueError")?
+                    } else {
+                        parameters::anchor_suffix(&anchor.physical_type, None)
+                            .map_err(|_| "ValueError")?
+                    };
                     self.syn("anchor_close", &reference, &suffix)?;
                     self.span("anchor", &reference, start);
                 }
                 _ => return Err("AttributeError: physical_type"),
             }
         }
+        Ok(())
+    }
+
+    /// The name of the column that `value` reads, of the `bare` one in a guard's second value.
+    fn read_name(&self, value: &RowValue, column: &rows::StageColumn) -> String {
+        let bare = self.guards.bare_reads.get(&value_id(value));
+        bare.filter(|_| self.bare).unwrap_or(&column.name).clone()
+    }
+
+    /// One column of this body's scan, as it stands there.
+    pub(super) fn column_read(
+        &mut self,
+        read: &Arc<rows::SQLStageReference>,
+        alias: &str,
+    ) -> Check<()> {
+        let start = self.t.offset;
+        let reference = sub(read.original.original_ref());
+        let scope = read.scope.as_ref().map_or(alias, |s| s.name.as_str());
+        let char = (read.column.char_source()).filter(|_| !std::mem::take(&mut self.whole));
+        let value = RowValue::SQLStageReference(read.clone());
+        let tests = self.guards.checked.get(&(value_id(&value), 0)).cloned();
+        self.kept_case(tests.as_ref(), alias, &reference, |r| {
+            r.char_open(char, &reference)?;
+            r.ident("value_scope", &sub(&read.port), scope)?;
+            r.syn("value_qualifier", &reference, ".")?;
+            let name = r.read_name(&value, &read.column);
+            r.ident("value_column", &sub(&read.column.terminal), &name)?;
+            r.char_close(char, &reference)
+        })?;
+        self.span("reference", &reference, start);
         Ok(())
     }
 
@@ -679,6 +1010,28 @@ impl RowBytes<'_> {
         let ast = self.ast;
         let pg = self.pg();
         let reference = sub(value.original.original_ref());
+        if let Some((text, values, averages)) = fractions::written(ast, self.family, value)? {
+            let text = if self.bare {
+                let zeros = (0..values.len()).map(|at| fractions::mark(at) + " * 0");
+                format!("({})", zeros.collect::<Vec<_>>().join(" + "))
+            } else {
+                text
+            };
+            for (text, at) in fractions::parts(&text) {
+                if !text.is_empty() {
+                    self.syn("decimal_recipe_text", &reference, text)?;
+                }
+                match (at, values.first()) {
+                    (Some(0), Some(RowValue::SQLStageReference(column))) if averages => {
+                        self.column_read(column, alias)?;
+                    }
+                    (Some(at), _) => self.scalar(values.get(at).ok_or("IndexError")?, alias)?,
+                    (None, _) => {}
+                }
+            }
+            self.span("decimal_recipe", &reference, start);
+            return Ok(());
+        }
         let operands = &value.operands;
         let at = |i: usize| operands.get(i).ok_or("IndexError");
         let tag = value.realization.tag.as_str();
@@ -704,27 +1057,93 @@ impl RowBytes<'_> {
                 return Ok(());
             }
             "null_test" => {
-                self.syn("is_null_open", &reference, "(")?;
+                let negated = value.original.negated(ast);
+                let by_row = self.guards.nulls.contains(&value_id(at(0)?));
+                let turned = by_row && negated;
+                self.syn(
+                    "is_null_open",
+                    &reference,
+                    if turned { "(NOT (" } else { "(" },
+                )?;
+                self.whole = rows::whole_time(ast, value, 0, false);
                 self.scalar(at(0)?, alias)?;
-                let test = if value.original.negated(ast) {
-                    " IS NOT NULL"
-                } else {
-                    " IS NULL"
+                self.whole = false;
+                let test = match (by_row, negated) {
+                    (true, _) => " <=> NULL",
+                    (false, true) => " IS NOT NULL",
+                    (false, false) => " IS NULL",
                 };
                 self.syn("is_null_test", &reference, test)?;
-                self.syn("is_null_close", &reference, ")")?;
+                self.syn("is_null_close", &reference, if turned { "))" } else { ")" })?;
                 self.span("is_null", &reference, start);
+                return Ok(());
+            }
+            "between"
+                if self.guards.ranges.contains(value)
+                    && (rows::paired_middle(at(0)?) || splits(ast, self.family, value)) =>
+            {
+                let split = splits(ast, self.family, value);
+                let zeroed = self.zeroed_range(value);
+                let casts = self.equality_operands(value)?;
+                let collates = self.collated_operands(false, true, operands);
+                self.syn("between_open", &reference, "((")?;
+                for bound in [1, 2] {
+                    if bound == 2 {
+                        self.syn("between_separator", &reference, ") AND (")?;
+                    }
+                    let sides = if bound == 1 { [1, 0] } else { [0, 2] };
+                    for (side, i) in sides.into_iter().enumerate() {
+                        if side == 1 {
+                            self.syn("between_operator", &reference, " <= ")?;
+                        }
+                        if split {
+                            if i == 0
+                                && rows::realization_of(ast, at(bound)?, self.family).tag == "Float"
+                            {
+                                self.floated(value, at(0)?, alias)?;
+                            } else {
+                                self.unfloated(value, i, alias)?;
+                            }
+                        } else {
+                            self.equality_side(casts[i], &reference, |r| {
+                                r.compared(value, i, alias, true, collates[i])
+                            })?;
+                            self.zero(zeroed, &reference)?;
+                            self.zero(i == 2 && test == ZeroTest::Zeros, &reference)?;
+                        }
+                    }
+                }
+                self.syn("between_close", &reference, "))")?;
+                self.span("between", &reference, start);
+                return Ok(());
+            }
+            "between" if splits(ast, self.family, value) => {
+                self.syn("between_open", &reference, "(")?;
+                for (bound, operator, end, role) in [
+                    (1, " >= ", " AND ", "float_comparison_bound"),
+                    (2, " <= ", ")", "between_close"),
+                ] {
+                    if rows::realization_of(ast, at(bound)?, self.family).tag == "Float" {
+                        self.floated(value, at(0)?, alias)?;
+                    } else {
+                        self.unfloated(value, 0, alias)?;
+                    }
+                    self.syn("between_operator", &reference, operator)?;
+                    self.unfloated(value, bound, alias)?;
+                    self.syn(role, &reference, end)?;
+                }
+                self.span("between", &reference, start);
                 return Ok(());
             }
             "between" if test == ZeroTest::Bounds => {
                 self.syn("between_open", &reference, "(")?;
-                self.operand(value, 0, alias)?;
+                self.time_operand(value, 0, alias, true)?;
                 self.syn("between_operator", &reference, " >= ")?;
-                self.operand(value, 1, alias)?;
+                self.time_operand(value, 1, alias, true)?;
                 self.syn("float_comparison_bound", &reference, " AND ")?;
-                self.operand(value, 0, alias)?;
+                self.time_operand(value, 0, alias, true)?;
                 self.syn("between_operator", &reference, " <= ")?;
-                self.operand(value, 2, alias)?;
+                self.time_operand(value, 2, alias, true)?;
                 self.syn("between_close", &reference, ")")?;
                 self.span("between", &reference, start);
                 return Ok(());
@@ -736,19 +1155,21 @@ impl RowBytes<'_> {
                 self.syn("membership_open", &reference, "(")?;
                 let role = "membership_operator";
                 self.float_equality(test, operator, role, &reference, |r, side| {
-                    r.operand(value, side, alias)
+                    r.time_operand(value, side, alias, true)
                 })?;
                 self.syn("membership_close", &reference, ")")?;
                 self.span("membership", &reference, start);
                 return Ok(());
             }
             "between" => {
-                // A PostgreSQL Text constant or parameter ends in a COLLATE, which a lower
+                // A PostgreSQL Text constant or parameter can end in a COLLATE, which a lower
                 // bound, a `b_expr`, holds only inside parentheses.
+                let collates = self.collated_operands(false, true, operands);
+                let ends = !self.takes_collation(value, 1);
                 let collated = match at(1)? {
-                    RowValue::SQLAnchor(low) => low.physical_type == "pg_text",
-                    RowValue::SQLParameterRead(low) => low.physical_type == "pg_text",
-                    _ => false,
+                    RowValue::SQLAnchor(low) => ends && low.physical_type == "pg_text",
+                    RowValue::SQLParameterRead(low) => ends && low.physical_type == "pg_text",
+                    _ => pg && collates[1],
                 };
                 let (operator, separator) = if collated {
                     (" BETWEEN (", ") AND ")
@@ -758,13 +1179,19 @@ impl RowBytes<'_> {
                 let zeroed = self.zeroed_range(value);
                 let casts = self.equality_operands(value)?;
                 self.syn("between_open", &reference, "(")?;
-                self.equality_side(casts[0], &reference, |r| r.ordered(value, 0, alias))?;
+                self.equality_side(casts[0], &reference, |r| {
+                    r.compared(value, 0, alias, true, collates[0])
+                })?;
                 self.zero(zeroed, &reference)?;
                 self.syn("between_operator", &reference, operator)?;
-                self.equality_side(casts[1], &reference, |r| r.ordered(value, 1, alias))?;
+                self.equality_side(casts[1], &reference, |r| {
+                    r.compared(value, 1, alias, true, collates[1])
+                })?;
                 self.zero(zeroed, &reference)?;
                 self.syn("between_separator", &reference, separator)?;
-                self.equality_side(casts[2], &reference, |r| r.ordered(value, 2, alias))?;
+                self.equality_side(casts[2], &reference, |r| {
+                    r.compared(value, 2, alias, true, collates[2])
+                })?;
                 self.zero(zeroed, &reference)?;
                 self.zero(test == ZeroTest::Zeros, &reference)?;
                 self.syn("between_close", &reference, ")")?;
@@ -773,14 +1200,30 @@ impl RowBytes<'_> {
             }
             "scalar_call" => return self.scalar_call(value, alias, start, test),
             "conditional" => {
+                let branches = [at(0)?.clone(), at(2)?.clone()];
+                let collates = self.collated_operands(false, false, &branches);
                 self.syn("conditional_open", &reference, "(CASE WHEN ")?;
                 self.scalar(at(1)?, alias)?;
                 self.syn("conditional_then", &reference, " THEN ")?;
                 self.scalar(at(0)?, alias)?;
+                let alone = [0, 1].map(|branch| self.collated_alone(value, &branches[branch]));
+                self.collate(collates[0] || alone[0], &reference)?;
                 self.syn("conditional_else", &reference, " ELSE ")?;
                 self.scalar(at(2)?, alias)?;
+                self.collate(collates[1] || alone[1], &reference)?;
                 self.syn("conditional_close", &reference, " END)")?;
                 self.span("conditional", &reference, start);
+                return Ok(());
+            }
+            "membership" if self.looked.test(value) == Form::Twice && !self.zeroed(value) => {
+                let equal = if value.original.negated(ast) {
+                    " <> "
+                } else {
+                    " = "
+                };
+                let roles = ["membership_open", "membership_operator", "membership_close"];
+                self.equality_twice(value, roles, equal, alias)?;
+                self.span("membership", &reference, start);
                 return Ok(());
             }
             "membership" => {
@@ -789,6 +1232,7 @@ impl RowBytes<'_> {
                     let constant = if negated { "TRUE" } else { "FALSE" };
                     self.syn("membership_constant", &reference, constant)?;
                 } else {
+                    let collates = self.collated_operands(true, false, operands);
                     let zeroed = self.zeroed(value);
                     // MySQL reads IN of one option as an equality.
                     let casts = if operands.len() == 2 {
@@ -796,25 +1240,44 @@ impl RowBytes<'_> {
                     } else {
                         vec![None; operands.len()]
                     };
-                    if zeroed || casts.iter().any(Option::is_some) {
+                    if zeroed || casts.iter().any(Option::is_some) || collates.contains(&true) {
                         self.pushed.remove(value);
                     }
+                    // MySQL reads the first column where it does not know the order of the tables.
+                    let mut order: Vec<_> = (0..casts.len()).collect();
+                    if self.looked.test(value) == Form::Turned {
+                        order.reverse();
+                    }
+                    let first = order[0];
                     self.syn("membership_open", &reference, "(")?;
-                    let side = |r: &mut Self, at| r.column_apart(value, at, alias);
-                    self.equality_side(casts[0], &reference, |r| side(r, 0))?;
+                    self.equality_side(casts[first], &reference, |r| {
+                        r.time_operand(value, first, alias, false)
+                    })?;
+                    self.collate(collates[first], &reference)?;
                     self.zero(zeroed, &reference)?;
                     let operator = if negated { " NOT IN (" } else { " IN (" };
                     self.syn("membership_operator", &reference, operator)?;
-                    for (position, cast) in casts.iter().enumerate().skip(1) {
-                        if position > 1 {
+                    for (at, position) in order.into_iter().enumerate().skip(1) {
+                        if at > 1 {
                             self.syn("membership_separator", &reference, ", ")?;
                         }
-                        self.equality_side(*cast, &reference, |r| side(r, position))?;
+                        self.whole = rows::whole_time(ast, value, position, false);
+                        self.equality_side(casts[position], &reference, |r| {
+                            r.column_apart(value, position, alias)
+                        })?;
+                        self.whole = false;
+                        self.collate(collates[position], &reference)?;
                         self.zero(zeroed, &reference)?;
                     }
                     self.syn("membership_close", &reference, "))")?;
                 }
                 self.span("membership", &reference, start);
+                return Ok(());
+            }
+            // Its value, or what `decimals::conversion` puts around it.
+            "cast" if tag == "Decimal" => {
+                self.scalar(at(0)?, alias)?;
+                self.span("cast", &reference, start);
                 return Ok(());
             }
             "cast" => {
@@ -842,17 +1305,24 @@ impl RowBytes<'_> {
             .operator(ast)
             .ok_or("AttributeError: operator")?;
         if value.kind == "comparison" && matches!(operator, "like" | "not like") {
+            let collates = self.collated_operands(false, true, operands);
             self.syn("comparison_open", &reference, "(")?;
             self.scalar(at(0)?, alias)?;
+            self.collate(collates[0], &reference)?;
             self.syn(
                 "comparison_operator",
                 &reference,
                 &operator_token(value, operator).ok_or("KeyError: operator")?,
             )?;
             self.scalar(at(1)?, alias)?;
+            self.collate(collates[1], &reference)?;
             self.syn("comparison_escape", &reference, " ESCAPE '!'")?;
             self.syn("comparison_close", &reference, ")")?;
             self.span("comparison", &reference, start);
+            return Ok(());
+        }
+        if value.kind == "arithmetic" && self.duration(value, alias)? {
+            self.span("binary", &reference, start);
             return Ok(());
         }
         // S15: a MySQL cell is the plain `(l % r)`.
@@ -918,11 +1388,12 @@ impl RowBytes<'_> {
             .find(|(kind, _)| *kind == value.kind)
             .map(|(_, roles)| *roles)
             .ok_or("KeyError: operation kind")?;
-        let ordered = value.kind == "comparison" && matches!(operator, "<" | "<=" | ">" | ">=");
-        let side = if ordered {
-            Self::ordered
+        let compares = value.kind == "comparison";
+        let orders = compares && !matches!(operator, "==" | "!=");
+        let collates = if compares {
+            self.collated_operands(!orders, orders, operands)
         } else {
-            Self::operand
+            vec![false; 2]
         };
         let zeroed =
             value.kind == "comparison" && ["==", "!="].contains(&operator) && self.zeroed(value);
@@ -931,31 +1402,90 @@ impl RowBytes<'_> {
         } else {
             vec![None; operands.len()]
         };
-        // A CAST or the sum with zero leaves MySQL no equality of two columns.
-        if zeroed || test != ZeroTest::Plain || casts.iter().any(Option::is_some) {
+        // A CAST, a COLLATE or the sum with zero leaves MySQL no equality of two columns.
+        let written = collates.contains(&true) || casts.iter().any(Option::is_some);
+        if zeroed || test != ZeroTest::Plain || written {
             self.pushed.remove(value);
+        } else if self.looked.test(value) == Form::Twice {
+            let equal = if operator == "!=" { " <> " } else { " = " };
+            self.equality_twice(value, [roles[0], roles[1], roles[2]], equal, alias)?;
+            self.span(roles[3], &reference, start);
+            return Ok(());
         }
         self.syn(roles[0], &reference, "(")?;
+        // No index is to answer an equality that hides its columns.
+        let hidden = test == ZeroTest::Twice && self.t.peek() == Some("lookup_key_open");
+        let test = if hidden { ZeroTest::Plain } else { test };
         if test != ZeroTest::Plain {
-            self.float_equality(test, operator, roles[1], &reference, |r, side| {
-                r.operand(value, side, alias)
-            })?;
+            if test == ZeroTest::Twice {
+                let places = rows::operand_places(operands).ok_or("ValueError: two times")?;
+                self.twice(places, roles[1], &reference, |r, side| {
+                    r.operand(value, side, alias)
+                })?;
+            } else {
+                self.float_equality(test, operator, roles[1], &reference, |r, side| {
+                    r.time_operand(value, side, alias, true)
+                })?;
+            }
             self.syn(roles[2], &reference, ")")?;
             self.span(roles[3], &reference, start);
             return Ok(());
         }
-        self.equality_side(casts[0], &reference, |r| side(r, value, 0, alias))?;
+        let order = if self.looked.test(value) == Form::Turned {
+            [1, 0]
+        } else {
+            [0, 1]
+        };
+        self.equality_side(casts[order[0]], &reference, |r| {
+            r.compared(value, order[0], alias, orders, collates[order[0]])
+        })?;
         self.zero(zeroed, &reference)?;
+        let written = if compares {
+            rows::written_operator(self.ast, self.alone, value, operator)
+        } else {
+            operator
+        };
         self.syn(
             roles[1],
             &reference,
-            &operator_token(value, operator).ok_or("KeyError: operator")?,
+            &operator_token(value, written).ok_or("KeyError: operator")?,
         )?;
-        self.equality_side(casts[1], &reference, |r| side(r, value, 1, alias))?;
+        self.equality_side(casts[order[1]], &reference, |r| {
+            r.compared(value, order[1], alias, orders, collates[order[1]])
+        })?;
         self.zero(zeroed, &reference)?;
         self.syn(roles[2], &reference, ")")?;
         self.span(roles[3], &reference, start);
         Ok(())
+    }
+
+    /// `a = b` as `COALESCE(a) = b AND a = COALESCE(b)`, and `a <> b` with an OR: no equality of two
+    /// columns to MySQL.
+    fn equality_twice(
+        &mut self,
+        value: &Arc<SQLOperation>,
+        [open, operator, close]: [&str; 3],
+        equal: &str,
+        alias: &str,
+    ) -> Check<()> {
+        let reference = sub(value.original.original_ref());
+        for (coalesced, before) in [(0, "("), (1, if equal == " = " { " AND " } else { " OR " })] {
+            let role = if coalesced == 0 {
+                open
+            } else {
+                "float_comparison_bound"
+            };
+            self.syn(role, &reference, before)?;
+            self.pushed.insert(value.clone(), coalesced);
+            self.whole = rows::whole_time(self.ast, value, 0, false);
+            self.column_apart(value, 0, alias)?;
+            self.whole = false;
+            self.syn(operator, &reference, equal)?;
+            self.whole = rows::whole_time(self.ast, value, 1, false);
+            self.column_apart(value, 1, alias)?;
+            self.whole = false;
+        }
+        self.syn(close, &reference, ")")
     }
 
     /// The end of an operation that would fail for the least Int, in a guard's second value.
@@ -1072,4 +1602,42 @@ impl RowBytes<'_> {
         self.testing = false;
         Ok(())
     }
+}
+
+/// The CASTs of an operation that MySQL may read as an equality. A constant needs none, but an
+/// index of integers rounds one that has decimal places and finds its row.
+pub(super) fn equality_casts(
+    ast: &Ast,
+    family: &str,
+    value: &SQLOperation,
+) -> Check<Vec<Option<decimals::Digits>>> {
+    fn fixed(value: &RowValue) -> bool {
+        match value {
+            RowValue::SQLNull(_) | RowValue::SQLAnchor(_) | RowValue::SQLUnary(_) => true,
+            RowValue::SQLOperation(inner) => inner.operands.iter().all(fixed),
+            _ => false,
+        }
+    }
+    let tag = |value: &RowValue| rows::realization_of(ast, value, family).tag.clone();
+    if value.operands.iter().any(|value| tag(value) == "Float") {
+        return Ok(vec![None; value.operands.len()]);
+    }
+    let int = (value.operands.iter()).any(|value| !fixed(value) && tag(value) == "Int");
+    let fraction = |value: &RowValue| {
+        tag(value) == "Decimal"
+            && decimals::digits_of(ast, family, value).is_some_and(|(_, places)| places > 0)
+    };
+    let compared = |value: &RowValue| !fixed(value) || int && fraction(value);
+    let read: Vec<_> = (value.operands.iter())
+        .filter(|value| compared(value))
+        .map(|value| rows::realization_of(ast, value, family))
+        .collect();
+    let read: Vec<_> = read.iter().map(Arc::as_ref).collect();
+    let mut casts = decimals::equality(family, &read)?.into_iter();
+    Ok((value.operands.iter())
+        .map(|value| {
+            let cast = compared(value).then(|| casts.next().flatten());
+            cast.flatten().filter(|_| !fixed(value))
+        })
+        .collect())
 }

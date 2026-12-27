@@ -1,10 +1,12 @@
 """PIE-R codes and the errors of the public execution alpha.
 
-Error text is built only from fixed vocabulary: the code, its category and
+Error text is built only from fixed vocabulary, the code, its category and
 explanation, the public detail word, the phase, the server's SQLSTATE and
-the exception class name. No driver message, SQL, value or access field
-enters it, and a public error is raised outside the handler of the private
-exception it classifies, so neither ``__cause__`` nor ``__context__`` links one.
+the exception class name, and from the names of the relation, the columns,
+their types and the data rule at fault. Of a view, and of row security on PostgreSQL, it also names the
+function, the policy and the roles: the owner of a view, and the role that the connection has. No driver
+message, SQL, value or other access field enters it, and a public error is raised outside the handler of
+the private exception it classifies, so neither ``__cause__`` nor ``__context__`` links one.
 """
 
 from __future__ import annotations
@@ -39,10 +41,28 @@ class Failure:
     between alpha releases. ``phase`` names where it happened,
     ``sqlstate`` is the server's SQLSTATE and ``cause`` the exception class.
 
-    On a duplicate found by ``verify_keys``, ``relation`` is the physical
-    (namespace, relation name) pair and ``key_fields`` lists the column names
-    in scan order. The error text omits these identifiers. Both attributes
-    are None for other failures.
+    When one relation of the data is not as the query relies on it, ``relation``
+    is the physical (namespace, relation name) pair, and ``field`` is the column
+    at fault or ``key_fields`` the columns of the key, in the key's order.
+    ``count`` is how many rows hold NULL there, or on ``sqlite_file`` a value
+    that the field does not read, or how many key values more than one row has,
+    when the data was read. ``found_type`` is the type of a column that has
+    another one than the contract states, ``expected_type``, which is None where
+    no contract can state the type; on ``sqlite_file`` the two also name the
+    types of such a value and of the field. ``function`` is the function or the
+    operator that a view or a row security policy calls, or what it reads that
+    is no table of yours, and that the route does not admit. On a
+    ``PIE-R3005`` that a value causes, ``field`` is the label of its result
+    column. The attributes are None for other failures; the error text gives
+    those that are not, and never a value of the data.
+
+    On a failure of check(), ``rule`` is the name of the data rule that was
+    running and ``rule_kind`` its kind, else None.
+
+    ``explanation`` is what the error text says of this failure in place of
+    the fixed explanation of its code, else None: of a value that its
+    ``Decimal`` slot does not hold, the slot's type and the digits it needs;
+    of a view, a generated column or a type, why the route does not read it.
     """
 
     code: str
@@ -53,10 +73,35 @@ class Failure:
     cause: str | None = None
     relation: tuple[str, str] | None = field(default=None, kw_only=True, repr=False)
     key_fields: tuple[str, ...] | None = field(default=None, kw_only=True, repr=False)
+    count: int | None = field(default=None, kw_only=True, repr=False)
+    found_type: str | None = field(default=None, kw_only=True, repr=False)
+    expected_type: str | None = field(default=None, kw_only=True, repr=False)
+    function: str | None = field(default=None, kw_only=True, repr=False)
+    rule: str | None = field(default=None, kw_only=True, repr=False)
+    rule_kind: str | None = field(default=None, kw_only=True, repr=False)
+    explanation: str | None = field(default=None, kw_only=True, repr=False)
+    # Last: below it, `field` in this class body is this attribute.
+    field: str | None = field(default=None, kw_only=True, repr=False)
 
     def __str__(self) -> str:
         return _native._execution_failure_text(
-            self.code, self.category, self.detail, self.phase, self.sqlstate, self.cause
+            self.code,
+            self.category,
+            self.detail,
+            self.phase,
+            self.sqlstate,
+            self.cause,
+            (
+                self.relation,
+                self.field,
+                self.key_fields,
+                self.count,
+                self.found_type,
+                self.expected_type,
+                self.function,
+                self.rule,
+            ),
+            self.explanation,
         )
 
 

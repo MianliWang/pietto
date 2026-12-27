@@ -107,10 +107,15 @@ fn access(ca_file: Option<&str>) -> Value {
 
 /// `execution.PostgresDeploymentPremise(("fixture", "pg_catalog"))`.
 fn premise() -> Value {
+    premise_of("trust")
+}
+
+/// [`premise`] with the mode `verify`.
+fn premise_of(verify: &str) -> Value {
     Value::Object(Instance::PostgresDeploymentPremise(Arc::new(
         PostgresDeploymentPremise {
             schemas: Value::Tuple(vec![s("fixture"), s("pg_catalog")]),
-            verify_keys: pietto_execution::py::Value::Bool(false),
+            verify: s(verify),
         },
     )))
 }
@@ -175,42 +180,51 @@ fn example_edited(
     Value::Object(Instance::CompiledQuery(query))
 }
 
-/// `_pietto_jobs_public_cases.unstarted_saved_generation(directory)`: a v7 store over the
+/// `_pietto_jobs_public_cases.unstarted_saved_generation(directory)`: a v8 store over the
 /// small template (its publisher closed), or None where the host's storage is not qualified.
 fn unstarted(tag: &str) -> Option<forge::Store> {
+    unstarted_in(tag, jobs::_project::project_job_workspace::FORMAT_V8)
+}
+
+fn unstarted_in(tag: &str, format: &str) -> Option<forge::Store> {
     let directory = forge::scratch(tag);
     if !forge::qualified(&directory) {
         return None;
     }
     let values = [pietto_plan::_project::project_sql_emission_parameters::PyValue::Int(1.into())];
     let template = forge::small().live();
-    let stored = forge::store(
-        &directory.join("workspace"),
-        &template,
-        &values,
-        jobs::_project::project_job_workspace::FORMAT_V7,
-    );
+    let stored = forge::store(&directory.join("workspace"), &template, &values, format);
     stored.publisher.close().expect("publisher.close");
     Some(stored)
 }
 
-/// `execution.open_workspace(root, identity)` over a v7 store: 0.2.3 returns
+/// `execution.open_workspace(root, identity)` over a v7 or v8 store is
 /// `WorkspaceRef(workspace.root, workspace.identity)` (py `execution/_workspace.py:94`); any other
 /// format is `WORKSPACE_FORMAT`.
 #[test]
-fn open_workspace_returns_the_reference_of_a_v7_store() {
-    let Some(stored) = unstarted("open-v7") else {
-        return;
-    };
-    let (root, identity) = (&stored.workspace.root, &stored.workspace.identity);
-    let opened = pietto_execution::execution::_workspace::open_workspace(&s(root), &s(identity))
-        .unwrap_or_else(|refused| {
-            panic!(
-                "refused: {} {:?}",
-                refused.failure.code, refused.failure.detail
-            )
-        });
-    assert_eq!((&opened.root, &opened.identity), (root, identity));
+fn open_workspace_returns_the_reference_of_a_v7_or_v8_store() {
+    use jobs::_project::project_job_workspace::{FORMAT_V6, FORMAT_V7, FORMAT_V8};
+    for (format, opens) in [(FORMAT_V6, false), (FORMAT_V7, true), (FORMAT_V8, true)] {
+        let Some(stored) = unstarted_in(&format!("open-{format}"), format) else {
+            return;
+        };
+        let (root, identity) = (&stored.workspace.root, &stored.workspace.identity);
+        let opened =
+            pietto_execution::execution::_workspace::open_workspace(&s(root), &s(identity));
+        if opens {
+            let opened = opened.unwrap_or_else(|refused| {
+                panic!(
+                    "refused: {} {:?}",
+                    refused.failure.code, refused.failure.detail
+                )
+            });
+            assert_eq!((&opened.root, &opened.identity), (root, identity));
+        } else {
+            let refused = refusal(opened);
+            assert_eq!(refused.0, "PIE-R1009");
+            assert_eq!(refused.1, "internal_workspace_format");
+        }
+    }
 }
 
 /// `WorkspaceRef(workspace.root, workspace.identity)`.

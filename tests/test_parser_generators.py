@@ -58,14 +58,13 @@ def test_a_second_for_or_if_and_a_second_argument_stay_parse_errors(
     ("source", "message"),
     [
         (
-            # A window call keeps callSuffix: its generator is no call argument.
             "query q:\n    from orders\n    select:\n"
             "        r = sum(1 for o in group) window(order by id)\n",
             (
                 4,
                 35,
-                "Unexpected 'window'; expected ',' or end of line. A window call "
-                "is a whole `select:` item on a line of its own.",
+                "A generator has no window: name the call in a query, and use that "
+                "name in a query that reads the first with `from`.",
             ),
         ),
         (

@@ -1,5 +1,8 @@
-//! Physical tables and literal relations keep their distinct plan identities.
+//! Physical tables, literal relations and the statement's own relations keep their distinct plan
+//! identities.
 use super::*;
+use pietto_plan::_project::project_sql_plan::ProjectSQLDefinition;
+use pietto_plan::_project::project_sql_plan_sets::ProjectSQLSetBody;
 use pietto_plan::_project::project_sql_plan_values::ProjectSQLValuesBody;
 use pietto_project_core::_project::project_values::ProjectValuesLiteral as V;
 
@@ -7,6 +10,20 @@ use pietto_project_core::_project::project_values::ProjectValuesLiteral as V;
 pub enum Input {
     Table(Arc<ProjectSQLSourceBinding>),
     Values(Arc<ProjectSQLValuesBody>),
+    Relation(Relation),
+    /// The rows of a set operation, whose operands are the inputs after it.
+    Set(Arc<ProjectSQLSetBody>),
+}
+
+/// A definition that an earlier SELECT of the statement writes.
+#[derive(Clone)]
+pub struct Relation {
+    pub unit: usize,
+    pub definition: Arc<ProjectSQLDefinition>,
+    /// The positions of the exports that the SELECT writes, in column order.
+    pub written: Vec<usize>,
+    /// How many columns the SELECT has. The last can be one that nothing names.
+    pub columns: usize,
 }
 
 impl Input {
@@ -14,19 +31,32 @@ impl Input {
         match self {
             Self::Table(t) => &t.r#ref,
             Self::Values(b) => &b.definition,
+            Self::Relation(r) => &r.definition.r#ref,
+            Self::Set(b) => &b.definition,
         }
     }
 
     pub(super) fn ports(&self, plan: &ProjectSQLPlan) -> Vec<Arc<ProjectSQLPort>> {
+        let exports = |definition: &Arc<Ref>| {
+            (plan.bindings.definitions.iter())
+                .find(|d| d.r#ref == *definition)
+                .map(|d| d.exports.clone())
+                .unwrap_or_default()
+        };
         match self {
             Self::Table(t) => _ports(plan, t),
-            Self::Values(b) => plan
-                .bindings
-                .definitions
-                .iter()
-                .find(|d| d.r#ref == b.definition)
-                .map(|d| d.exports.clone())
-                .unwrap_or_default(),
+            Self::Values(b) => exports(&b.definition),
+            Self::Set(b) => exports(&b.definition),
+            Self::Relation(r) => r.definition.exports.clone(),
+        }
+    }
+
+    /// The column of the SQL input that holds the field at `position`. A relation leaves out the
+    /// fields that nothing reads.
+    pub(super) fn column(&self, position: usize) -> Option<usize> {
+        match self {
+            Self::Relation(r) => r.written.iter().position(|w| *w == position),
+            _ => Some(position),
         }
     }
 
@@ -53,6 +83,11 @@ impl Input {
                     .map(|n| format!("column{n}"))
                     .collect(),
             ),
+            Self::Set(b) => (
+                String::new(),
+                (0..b.columns.len()).map(positional).collect(),
+            ),
+            Self::Relation(r) => (String::new(), (0..r.columns).map(positional).collect()),
         })
     }
 }
@@ -76,7 +111,7 @@ pub(super) fn literal_rows(
                 .find(|c| c.r#ref == *key && c.body == body.r#ref && c.position == i as i64)?;
             matches!(
                 c.source.logical_type.as_str(),
-                "Int" | "Float" | "Bool" | "Text"
+                "Int" | "Float" | "Bool" | "Text" | "Decimal"
             )
             .then(|| (number(subjects, key), &c.source))
         })
@@ -93,6 +128,11 @@ pub(super) fn literal_rows(
                     let value = match (field.logical_type.as_str(), cell) {
                         ("Int", V::Int(n)) if cell.as_i64().is_some() => {
                             LiteralValue::Int(n.clone())
+                        }
+                        ("Decimal", V::Decimal(_)) => {
+                            let (precision, scale) = field.decimal?;
+                            let digits = DecimalType { precision, scale };
+                            LiteralValue::Int(units(cell, Some(digits))?.into())
                         }
                         ("Float", V::Float(f)) if f.is_finite() => LiteralValue::Float(*f),
                         ("Text", V::Str(s)) if !s.contains('\0') => {
@@ -112,6 +152,18 @@ pub(super) fn literal_rows(
         .collect()
 }
 
+/// An `Int` cell, or the units of one of a `Decimal` column, which holds it with the column's
+/// decimal places.
+pub(super) fn units(cell: &V, digits: Option<DecimalType>) -> Option<i64> {
+    let V::Decimal(value) = cell else {
+        return cell.as_i64();
+    };
+    let (sign, written, exponent) = value.as_tuple();
+    let text: String = written.iter().map(|d| char::from(b'0' + d)).collect();
+    let units: i64 = text.parse().ok()?;
+    (exponent == -digits?.scale).then_some(if sign == 0 { units } else { -units })
+}
+
 pub(super) fn root(plan: &ProjectSQLPlan) -> Option<&ProjectSQLValuesBody> {
     let [body] = plan.values_bodies.as_slice() else {
         return None;
@@ -124,121 +176,20 @@ pub(super) fn root(plan: &ProjectSQLPlan) -> Option<&ProjectSQLValuesBody> {
     .then_some(body)
 }
 
-/// A path of field-only projections preserves each row and its multiplicity.
-/// Only the selected definition can have a result boundary. Each earlier
-/// WHERE remains a separate conjunct in producer order. A definition that
-/// `skip` takes, a source that only `any(...)` reads, is no step of the path.
-pub(super) fn projection_path(
-    plan: &ProjectSQLPlan,
-    skip: impl Fn(&Arc<Ref>) -> bool,
-) -> Option<(usize, usize)> {
-    let defs: Vec<_> = (plan.bindings.definitions.iter())
-        .filter(|d| !skip(&d.r#ref))
-        .collect();
-    if defs.len() < 3
-        || !plan.joins.is_empty()
-        || plan.input_uses.len() + 1 != defs.len()
-        || !(defs.windows(2).zip(&plan.input_uses))
-            .all(|(pair, read)| read.producer == pair[0].r#ref && read.consumer == pair[1].r#ref)
-    {
+/// The set operation that the SELECT returns.
+pub(super) fn set(plan: &ProjectSQLPlan) -> Option<&Arc<ProjectSQLSetBody>> {
+    let [body] = plan.set_bodies.as_slice() else {
         return None;
-    }
-    let root = &defs.last()?.r#ref;
-    if plan.result_boundaries.iter().any(|b| &b.definition != root)
-        || plan.projections.iter().any(|p| {
-            p.source_port.is_none()
-                && plan
-                    .blocks
-                    .get(p.block.position as usize)
-                    .is_none_or(|b| &b.definition != root)
-        })
-    {
-        return None;
-    }
-    let mut blocks = plan.blocks.iter().peekable();
-    let mut filters = 0;
-    for d in &defs[1..defs.len() - 1] {
-        let mut ops = Vec::new();
-        while let Some(block) = blocks.next_if(|b| b.definition == d.r#ref) {
-            ops.push(
-                block
-                    .operators
-                    .iter()
-                    .map(operator_kind)
-                    .collect::<Vec<_>>(),
-            );
-        }
-        if ops == _SHAPES[1] {
-            filters += 1;
-        } else if ops != _SHAPES[0] {
-            return None;
-        }
-    }
-    let count = plan.blocks.len() - blocks.len();
-    blocks
-        .all(|b| &b.definition == root)
-        .then_some((count, filters))
+    };
+    (plan.blocks.is_empty()
+        && plan.joins.is_empty()
+        && body.fold == "source_order_left_fold"
+        && plan.exports.len() == body.columns.len()
+        && plan.exports.iter().all(|e| e.owner == body.definition))
+    .then_some(body)
 }
 
-/// A JOIN of sources that only filters and renames, read by a path of tables and queries that
-/// only filter and rename: the selected relation reads the JOIN's rows and fields, as if the
-/// JOIN were its own. Each earlier WHERE remains a separate conjunct in producer order.
-pub(super) fn joined_path(plan: &ProjectSQLPlan) -> Option<(usize, usize)> {
-    let defs = &plan.bindings.definitions;
-    let head = &plan.joins.first()?.definition;
-    let at = defs.iter().position(|d| Arc::ptr_eq(&d.r#ref, head))?;
-    let chain = &defs[at..];
-    let root = &chain.last()?.r#ref;
-    let reads: Vec<_> = (plan.input_uses.iter())
-        .filter(|u| !Arc::ptr_eq(&u.consumer, head))
-        .collect();
-    if chain.len() < 2
-        || plan.joins.iter().any(|j| !Arc::ptr_eq(&j.definition, head))
-        || reads.len() + 1 != chain.len()
-        || !(chain.windows(2).zip(&reads))
-            .all(|(pair, read)| read.producer == pair[0].r#ref && read.consumer == pair[1].r#ref)
-        || (plan.input_uses.iter())
-            .filter(|u| Arc::ptr_eq(&u.consumer, head))
-            .any(|u| !plan.sources.iter().any(|s| s.r#ref == u.producer))
-        || plan.result_boundaries.iter().any(|b| &b.definition != root)
-        || plan.projections.iter().any(|p| {
-            plan.blocks
-                .get(p.block.position as usize)
-                .is_none_or(|b| &b.definition != root)
-                && !matches!(
-                    plan.expressions.get(p.expression.position as usize),
-                    Some(E::ProjectSQLJoinedReference(_) | E::ProjectSQLReference(_))
-                )
-        })
-    {
-        return None;
-    }
-    let mut blocks = plan.blocks.iter().peekable();
-    let mut filters = 0;
-    for (k, d) in chain[..chain.len() - 1].iter().enumerate() {
-        let mut ops = Vec::new();
-        while let Some(block) = blocks.next_if(|b| b.definition == d.r#ref) {
-            ops.push(
-                block
-                    .operators
-                    .iter()
-                    .map(operator_kind)
-                    .collect::<Vec<_>>(),
-            );
-        }
-        let (filtered, plain) = if k == 0 {
-            (_JOINED_SHAPES[1], _JOINED_SHAPES[0])
-        } else {
-            (_SHAPES[1], _SHAPES[0])
-        };
-        if ops == filtered {
-            filters += 1;
-        } else if ops != plain {
-            return None;
-        }
-    }
-    let count = plan.blocks.len() - blocks.len();
-    blocks
-        .all(|b| &b.definition == root)
-        .then_some((count, filters))
+/// The columns of the body, `values` or a set operation, that the SELECT returns as it is.
+pub(super) fn direct(plan: &ProjectSQLPlan) -> Option<&[Arc<Ref>]> {
+    (root(plan).map(|body| &body.columns[..])).or_else(|| Some(&set(plan)?.columns[..]))
 }

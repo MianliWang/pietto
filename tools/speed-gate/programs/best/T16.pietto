@@ -1,0 +1,18 @@
+from "binding.pietto" import source partsupp, source part, source supplier
+
+query complaints:
+    from supplier
+    where s_comment like "%Customer%Complaints%"
+    select s_suppkey
+
+query t16:
+    from partsupp
+    inner join part on ps_partkey == p_partkey
+    where:
+        p_brand != "Brand#45"
+        p_type not like "MEDIUM POLISHED%"
+        p_size in (49, 14, 23, 45, 19, 3, 36, 9)
+        not any(s.s_suppkey == ps_suppkey for s in complaints)
+    group by p_brand, p_type, p_size
+    select p_brand, p_type, p_size, supplier_cnt = count_distinct(ps_suppkey)
+    order by supplier_cnt desc, p_brand, p_type, p_size

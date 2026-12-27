@@ -15,8 +15,12 @@
 //! route loads is checked against its own distribution's RECORD the same way on every load
 //! ([`recorded_library`], lead ruling R-W9-42). RECORD is read on every call; a hashed file's
 //! digest is reused while its metadata key holds (lead ruling R-W9-50).
+#![cfg_attr(
+    not(test),
+    deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)
+)]
 
-use pyvalue::hashlib::{sha256_digest, sha256_hexdigest};
+use pyvalue::hashlib::{sha256_digest, sha256_hexdigest, sha256_reader};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
@@ -366,7 +370,7 @@ fn digest(file: &Path) -> io::Result<String> {
     if let Some((_, hash)) = digests.get(file).filter(|(cached, _)| *cached == key) {
         return Ok(hash.clone());
     }
-    let hash = record_hash(&fs::read(file)?);
+    let hash = record_field(sha256_reader(fs::File::open(file)?)?);
     if key.settled() {
         digests.insert(file.to_owned(), (key, hash.clone()));
     } else {
@@ -377,9 +381,13 @@ fn digest(file: &Path) -> io::Result<String> {
 
 /// A RECORD hash field: `sha256=` and the digest in URL-safe base64 without padding.
 pub fn record_hash(data: &[u8]) -> String {
+    record_field(sha256_digest(data))
+}
+
+fn record_field(hash: [u8; 32]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut field = String::from("sha256=");
-    for chunk in sha256_digest(data).chunks(3) {
+    for chunk in hash.chunks(3) {
         let bits = chunk.iter().enumerate().fold(0u32, |bits, (i, byte)| {
             bits | u32::from(*byte) << (16 - 8 * i)
         });

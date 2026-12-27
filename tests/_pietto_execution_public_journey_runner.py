@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from itertools import product
 from pathlib import Path
 import re
 import secrets
@@ -58,6 +59,9 @@ def _r2(
     prefix_limits: Any,
     recovery_limits: Any,
 ) -> dict[str, Any]:
+    # The window's order ends with the declared key of the sources, which are views: no catalog
+    # proves a view's key, and a saved attempt takes no "data".
+    premise = type(premise)(premise.schemas, verify="trust")
     inputs = journey.Inputs(
         workspace,
         fixture.query,
@@ -75,6 +79,10 @@ def _r2(
         prefix_limits=prefix_limits,
         recovery_limits=recovery_limits,
     )
+    if prefix.failure is None or prefix.failure.code != "PIE-R3004":
+        raise ValueError("PREFIX_FAILURE")
+    if recovery.failure is not None:
+        raise ValueError("RECOVERY_FAILURE")
     return {
         "source": fixture.source,
         "source_order": [list(item) for item in fixture.source_order],
@@ -167,7 +175,10 @@ def _mysql_inputs(
 def _verify_repeated_key(
     execution: Any, resource: Any, project: Path, access: Any, premise: Any
 ) -> None:
-    """Reopening a compiled self-join must check the new snapshot before delivery."""
+    """Reopening a compiled self-join that relies on a key, written out or as a path
+    of a model, must verify it against the new snapshot before delivery: by default
+    from the catalog, which has no such key, under verify="data" from the rows, and
+    not at all under "trust"."""
     from importlib import import_module
 
     import _pietto_sql_emission as emission
@@ -188,12 +199,24 @@ source lhs: Item = {target}.table("{table}")
 query checked:
     from lhs
     let other = lhs
-    inner join other on lhs.id == other.id
+    inner join other on lhs.id == other.id and lhs.key == other.key
     group by:
         lhs.id
     select:
         customer = lhs.id
-        n = count()
+        n = sum(lhs.id)
+
+model lhs:
+    twin = lhs on twin.id == lhs.id and twin.key == lhs.key
+    total = sum(id)
+
+query measured:
+    from lhs
+    where key is not None
+    group by twin.id
+    select:
+        customer = twin.id
+        n = total
 """
     contract = json.loads(emission.join_witness(target, "")["contract"])
     contract["sources"] = contract["sources"][:1]
@@ -202,19 +225,24 @@ query checked:
     (project / "pietto.toml").write_text(emission.CONFIG, encoding="utf-8")
     (project / "main.pietto").write_text(source, encoding="utf-8")
     (project / "contract.json").write_text(json.dumps(contract), encoding="utf-8")
-    query = execution.compile_query(
-        project,
-        module="main.pietto",
-        kind="query",
-        name="checked",
-        dialect=target,
-        emission_contract="contract.json",
-        literal_policy="preserve",
-    )
-    checked = type(premise)(premise.schemas, verify_keys=True)
+    queries = [
+        execution.compile_query(
+            project,
+            module="main.pietto",
+            kind="query",
+            name=name,
+            dialect=target,
+            emission_contract="contract.json",
+            literal_policy="preserve",
+        )
+        for name in ("checked", "measured")
+    ]
+    workspace = _workspace(execution, project.with_name(project.name + "-saved"))
+    checked = type(premise)(premise.schemas, verify="data")
+    trusted = type(premise)(premise.schemas, verify="trust")
     routes = ("postgres_rows", "postgres_adbc") if pg else ("mysql_rows",)
 
-    def read(route: str, policy: Any) -> list[tuple[int, int]]:
+    def read(query: Any, route: str, policy: Any) -> list[tuple[int, int]]:
         with execution.execute(
             query, route=route, access=access, premise=policy
         ) as result:
@@ -234,37 +262,280 @@ query checked:
     manager(
         resource, f"INSERT INTO {table} VALUES (1,NULL),(1,NULL),(90000337,80000673)"
     )
-    for route in routes:
-        if read(route, checked) != [(1, 4), (90000337, 1)]:
+    one = 90000337
+    cases = list(product(queries, routes))
+    for query, route in cases:
+        if read(query, route, checked) != [(one, one)]:
             raise ValueError("NULLABLE_KEY_ROWS")
     manager(resource, f"INSERT INTO {table} VALUES (90000337,80000673)")
-    for route in routes:
-        if read(route, premise) != [(1, 4), (90000337, 4)]:
-            raise ValueError("UNCHECKED_KEY_ROWS")
+    for query, route in cases:
+        if read(query, route, trusted) != [(one, 4 * one)]:
+            raise ValueError("TRUSTED_KEY_ROWS")
+        for policy, detail, count in (
+            (premise, "source_key_unproven", None),
+            (checked, "source_key_duplicate", 1),
+        ):
+            try:
+                read(query, route, policy)
+            except execution.AttemptFailed as error:
+                failure = error.failure
+                outcome = error.outcome
+                # Only failure text can carry these values. The outcome also
+                # includes a random attempt identifier unrelated to the input.
+                message = f"{error!r} {failure!r} {failure}"
+                private = (str(one), "80000673")
+                # The text names the relation and the key, and `repr(failure)` does not.
+                names = ("journey_keys", "key value", "order.id")
+                if (
+                    failure.code != "PIE-R2007"
+                    or failure.detail != detail
+                    or failure.phase != "admission"
+                    or failure.relation != (namespace, "journey_keys")
+                    or failure.key_fields != ("key value", "order.id")
+                    or failure.field is not None
+                    or failure.count != count
+                    or outcome is None
+                    or outcome.primary != failure
+                    or outcome.rows != 0
+                    or outcome.batches != 0
+                    or any(value in message for value in private)
+                    or any(name not in str(failure) for name in names)
+                    or any(name in repr(failure) for name in names)
+                ):
+                    raise ValueError("KEY_REFUSAL_DETAILS") from error
+                # A saved run and the same call after it say the same.
+                if policy is checked:  # verify="data" is only for execute()
+                    continue
+                operation = execution.new_operation()
+                for terminal in ("FAILED", "REPLY_LOST_OR_PARTIAL"):
+                    reply = execution.save(
+                        workspace,
+                        query,
+                        operation=operation,
+                        route=route,
+                        access=access,
+                        premise=policy,
+                    )
+                    if (reply.terminal, reply.failure) != (terminal, failure):
+                        raise ValueError("SAVED_KEY_REFUSAL_DETAILS") from error
+            else:
+                raise ValueError("KEY_RECHECK_REQUIRED")
+
+
+def _verify_collation(
+    execution: Any, resource: Any, project: Path, access: Any, premise: Any
+) -> None:
+    """A Text column whose own collation is not one of bytes is compared, ordered and
+    grouped by its bytes, also where PostgreSQL plans a conditional as the column alone,
+    `lower` reads its letters after a key too, and one that the
+    contract declares wrongly is refused, as is a nondeterministic one that the query
+    reads, also by a saved run."""
+    from importlib import import_module
+
+    import _pietto_sql_emission as emission
+    from _pietto_execution_source_assurance_probe import manager
+
+    pa = import_module("pyarrow")
+    target = resource.target
+    pg = target == "postgres"
+    namespace = "public" if pg else "phase66"
+    own, binary = (
+        ("en_US.utf8", "C") if pg else ("utf8mb4_0900_ai_ci", "utf8mb4_0900_bin")
+    )
+    source = f"""shape Parent:
+    code: Text
+    parent_code = unique(code)
+
+shape Child:
+    id: Int
+    code: Text
+
+source parents: Parent = {target}.table("{namespace}.journey_parents")
+source children: Child = {target}.table("{namespace}.journey_children")
+
+query codes:
+    from parents
+    select:
+        code
+    order by code
+
+query spelled:
+    from parents
+    select distinct code
+
+query letters:
+    from spelled
+    select:
+        code
+        low = lower(code)
+    order by code
+
+query fallback(flag: Bool):
+    from parents
+    select:
+        shown = code if flag else "z"
+    order by shown
+    limit 2
+
+query totals:
+    from children
+    inner join parents on children.code == parents.code
+    group by:
+        parents.code
+    select:
+        code = parents.code
+        n = sum(children.id * 1)
+    order by code
+"""
+
+    def compiled(name: str, collation: str) -> Any:
+        contract = json.loads(emission.join_witness(target, "")["contract"])
+        base = contract["sources"][0]
+        fields = json.loads(emission.fixture(target)["contract"])["sources"][0][
+            "fields"
+        ]
+        kept = {"id": fields[0], "code": fields[2]}
+        kept["code"]["representation"]["domain"]["collation"] = collation
+        if name == "fallback":
+            contract["environment"].append(
+                {
+                    "key": "parameter_protocol",
+                    "scope": "statement",
+                    "value": "postgres_extended" if pg else "mysql_prepared",
+                }
+            )
+        contract["sources"] = [
+            base
+            | {
+                "selector": base["selector"] | {"name": relation},
+                "relation": {"namespace": namespace, "name": f"journey_{relation}"},
+                "fields": [
+                    kept[field] | {"name": field, "ordinal": ordinal, "column": field}
+                    for ordinal, field in enumerate(fields)
+                ],
+            }
+            for relation, fields in (
+                ("parents", ["code"]),
+                ("children", ["id", "code"]),
+            )
+        ]
+        root = project / f"{name}-{collation}"
+        root.mkdir(mode=0o700, parents=True)
+        (root / "pietto.toml").write_text(emission.CONFIG, encoding="utf-8")
+        (root / "main.pietto").write_text(source, encoding="utf-8")
+        (root / "contract.json").write_text(json.dumps(contract), encoding="utf-8")
+        return execution.compile_query(
+            root,
+            module="main.pietto",
+            kind="query",
+            name=name,
+            dialect=target,
+            emission_contract="contract.json",
+        )
+
+    text = "text" if pg else f"VARCHAR(64) CHARACTER SET utf8mb4 COLLATE {own}"
+    for statement in (
+        f"CREATE TABLE {namespace}.journey_parents (code {text} NOT NULL)",
+        f"CREATE TABLE {namespace}.journey_children (id BIGINT NOT NULL, code {text} NOT NULL)",
+        f"INSERT INTO {namespace}.journey_parents VALUES ('b'), ('a'), ('B'), ('A'), ('É')",
+        f"INSERT INTO {namespace}.journey_children VALUES (10, 'a'), (5, 'b'), (1, 'A')",
+    ):
+        manager(resource, statement)
+    if pg:
+        for name in ("parents", "children"):
+            manager(resource, f"GRANT SELECT ON public.journey_{name} TO pietto_query")
+    # No index proves the key, and one in the column's own collation could not hold the rows.
+    checked = type(premise)(premise.schemas, verify="data")
+    expected = {
+        "codes": [{"code": code} for code in "ABabÉ"],
+        "letters": [{"code": code, "low": code.lower()} for code in "ABabÉ"],
+        "fallback": [{"shown": code} for code in "AB"],
+        "totals": [
+            {"code": "A", "n": 1},
+            {"code": "a", "n": 10},
+            {"code": "b", "n": 5},
+        ],
+    }
+    routes = ("postgres_rows", "postgres_adbc") if pg else ("mysql_rows",)
+
+    def verify_rows(name: str, route: str, **bound: Any) -> None:
+        with execution.execute(
+            queries[name], route=route, access=access, premise=checked, **bound
+        ) as result:
+            if [
+                row for batch in result for row in pa.record_batch(batch).to_pylist()
+            ] != expected[name]:
+                raise ValueError("COLLATION_ROWS")
+
+    def refused(wrong: Any, route: str, premise: Any, **bound: Any) -> Any:
         try:
-            read(route, checked)
+            with execution.execute(
+                wrong, route=route, access=access, premise=premise, **bound
+            ) as result:
+                list(result)
         except execution.AttemptFailed as error:
             failure = error.failure
-            outcome = error.outcome
-            # Only failure text can carry these values. The outcome also
-            # includes a random attempt identifier unrelated to the input.
-            message = f"{error!r} {failure!r} {failure}"
-            private = ("90000337", "80000673", "journey_keys", "key value", "order.id")
             if (
                 failure.code != "PIE-R2007"
-                or failure.detail != "source_key_duplicate"
+                or failure.detail != "source_collation_mismatch"
                 or failure.phase != "admission"
-                or failure.relation != (namespace, "journey_keys")
-                or failure.key_fields != ("key value", "order.id")
-                or outcome is None
-                or outcome.primary != failure
-                or outcome.rows != 0
-                or outcome.batches != 0
-                or any(value in message for value in private)
+                or failure.field != "code"
+                or failure.relation is None
+                or failure.relation[0] != namespace
+                or failure.key_fields is not None
+                or failure.count is not None
             ):
-                raise ValueError("KEY_REFUSAL_DETAILS") from error
+                raise ValueError("COLLATION_REFUSAL_DETAILS") from error
+            return failure
         else:
-            raise ValueError("KEY_RECHECK_REQUIRED")
+            raise ValueError("COLLATION_CHECK_REQUIRED")
+
+    queries = {name: compiled(name, own) for name in expected}
+    for name in expected:
+        wrong = compiled(name, binary)
+        bound: dict[str, Any] = {}
+        if name == "fallback":
+            bound["parameters"] = {"flag": True}
+        for route in routes:
+            verify_rows(name, route, **bound)
+            refused(wrong, route, premise, **bound)
+    if pg:
+        # `en_US` is `en_US.utf8` by another name, and PostgreSQL compares no column of the
+        # one with a column of the other (42P22).
+        manager(
+            resource,
+            "ALTER TABLE public.journey_children ALTER COLUMN code TYPE text "
+            'COLLATE pg_catalog."en_US"',
+        )
+        for route in routes:
+            refused(queries["totals"], route, checked)
+        manager(
+            resource,
+            "CREATE COLLATION public.journey_ci (provider = icu, "
+            "locale = 'und-u-ks-level2', deterministic = false)",
+        )
+        workspace = _workspace(execution, project.with_name(project.name + "-saved"))
+        parents = "ALTER TABLE public.journey_parents "
+        # A nondeterministic column that no query names stops nothing.
+        manager(resource, parents + "ADD COLUMN mail text COLLATE public.journey_ci")
+        for route in routes:
+            verify_rows("codes", route)
+        manager(
+            resource,
+            parents + "ALTER COLUMN code TYPE text COLLATE public.journey_ci",
+        )
+        for route in routes:
+            failure = refused(queries["codes"], route, premise)
+            reply = execution.save(
+                workspace,
+                queries["codes"],
+                operation=execution.new_operation(),
+                route=route,
+                access=access,
+                premise=premise,
+            )
+            if (reply.terminal, reply.failure) != ("FAILED", failure):
+                raise ValueError("SAVED_COLLATION_REFUSAL_DETAILS")
 
 
 def main(snapshot: str, evidence: str) -> int:
@@ -318,6 +589,9 @@ def main(snapshot: str, evidence: str) -> int:
         r2_access, r2_premise = target_inputs(postgres)
         _verify_repeated_key(
             execution, postgres, evidence_root / "postgres-keys", r2_access, r2_premise
+        )
+        _verify_collation(
+            execution, postgres, evidence_root / "postgres-text", r2_access, r2_premise
         )
         for route in ("postgres_rows", "postgres_adbc"):
             r2[route] = _r2(
@@ -381,6 +655,9 @@ def main(snapshot: str, evidence: str) -> int:
         mysql_access, mysql_premise = target_inputs(mysql)
         _verify_repeated_key(
             execution, mysql, evidence_root / "mysql-keys", mysql_access, mysql_premise
+        )
+        _verify_collation(
+            execution, mysql, evidence_root / "mysql-text", mysql_access, mysql_premise
         )
         r2["mysql_rows"] = _r2(
             execution,

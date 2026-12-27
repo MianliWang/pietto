@@ -19,7 +19,7 @@ workspace = true
 forge-counters = []
 
 [dependencies]
-indexmap = "=2.14.2"
+indexmap = "=2.15.0"
 pietto-ast = { path = "../pietto-ast" }
 pietto-semantic = { path = "../pietto-semantic" }
 pietto-ir = { path = "../pietto-ir" }
@@ -38,6 +38,8 @@ ruzstd = { version = "=0.9.1", default-features = false, features = ["std"] }
 pietto-qbir = { path = "../pietto-qbir", features = ["forge-counters"] }
 pietto-project = { path = "../pietto-project" }
 regex = "=1.13.2"
+# The recorded answers read a dotted number as a Float (`forge_float_literals`, test-only).
+pietto-syntax = { path = "../pietto-syntax", features = ["forge-float-literals"] }
 
 [[test]]
 name = "integration"

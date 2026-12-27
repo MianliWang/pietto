@@ -30,6 +30,7 @@ fn test_project_type_resolution_facts_are_frozen_private_scaffold() {
         kind: ProjectResolvedTypeKind::Unknown,
         symbol: None,
         nested: None,
+        digits: Default::default(),
     };
     resolved.__post_init__().expect("an unknown type");
     assert_eq!(resolved.name, "Missing");

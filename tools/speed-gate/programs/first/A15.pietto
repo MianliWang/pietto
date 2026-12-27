@@ -1,0 +1,22 @@
+from "binding.pietto" import source events, source rates
+
+query a15_first:
+    from events
+    select event_id, event_time, kind, currency, amount_cents
+    qualify row_number() window(partition by event_id order by ingest_id) == 1
+
+query a15:
+    from a15_first
+    let r = rates
+    asof left join r on a15_first.currency == r.currency and a15_first.event_time >= r.rate_time
+    where:
+        a15_first.kind == "buy"
+        a15_first.amount_cents is not None
+    select:
+        event_id = a15_first.event_id
+        event_time = a15_first.event_time
+        currency = a15_first.currency
+        amount_cents = a15_first.amount_cents
+        rate_time = r.rate_time
+        usd_cents = a15_first.amount_cents * r.usd_per_unit
+    order by event_id

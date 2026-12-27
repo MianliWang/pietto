@@ -1,0 +1,19 @@
+from "binding.pietto" import source orders, source customer, source nation, source lineitem
+
+query a11_orders:
+    from orders
+    inner join customer on o_custkey == c_custkey
+    inner join nation on c_nationkey == n_nationkey
+    where n_name == "GERMANY"
+    select:
+        o_custkey
+        o_orderkey
+        o_orderdate
+        order_rank = row_number() window(partition by o_custkey order by o_orderdate desc, o_orderkey desc)
+    qualify order_rank <= 3
+
+query a11:
+    from a11_orders
+    inner join lineitem on l_orderkey == o_orderkey
+    select c_custkey = o_custkey, order_rank, o_orderkey, o_orderdate, l_linenumber, l_quantity, l_extendedprice
+    order by c_custkey, order_rank, l_linenumber

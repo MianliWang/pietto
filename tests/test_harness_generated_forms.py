@@ -4,8 +4,8 @@ Each registered case (tests/_pietto_harness_generated_forms.py) runs through
 single-file ``check``, ``explain`` and ``emit-sql`` for PostgreSQL and MySQL,
 and in an explicit-module project through ``compile_sql``,
 ``explain --project``, ``compile_query`` and ``export_bundle`` for PostgreSQL,
-and also for MySQL in the narrow and decimal profiles, and for DuckDB in the
-decimal one, which exports no bundle. Every route must accept the case,
+and also for MySQL in the narrow, decimal and time profiles, and for DuckDB in
+the last two and SQLite in the last, whose check here exports no bundle. Every route must accept the case,
 except that single-file ``explain`` describes no JOIN relation (PIE-I1000),
 and each route that reports result columns must report the oracle's names,
 types and nullability. A failure names the seed, the profile and the module,
@@ -25,6 +25,7 @@ from typing import Any
 
 import _pietto_harness_generated_forms as forms
 import _pietto_sql_duckdb as duckdb_files
+import _pietto_sql_sqlite as sqlite_files
 import pytest
 
 from pietto import _native, cli
@@ -34,6 +35,9 @@ from pietto.execution import compile_query, export_bundle
 
 CASES = [(seed, profile) for profile in forms.PROFILES for seed in forms.SEEDS]
 CASES += [(seed, forms.DECIMAL) for seed in forms.DECIMAL_SEEDS]
+CASES += [(seed, forms.TIME) for seed in forms.TIME_SEEDS]
+# The local targets whose projects open every form of a profile.
+LOCAL = {forms.DECIMAL: ("duckdb",), forms.TIME: ("duckdb", "sqlite")}
 
 
 def _cli(*argv: str) -> tuple[int, dict]:
@@ -154,23 +158,24 @@ def observe(case: forms.Case, root: Path) -> list[str]:
                 [[c["name"], c["type"]["name"], c["nullability"]] for c in columns],
                 logical,
             )
-    if case.profile == forms.DECIMAL:
-        project = duckdb_files.generated_project(root / "project-duckdb", case)
+    for target in LOCAL.get(case.profile, ()):
+        files = {"duckdb": duckdb_files, "sqlite": sqlite_files}[target]
+        project = files.generated_project(root / f"project-{target}", case)
         emission = compile_sql(
             project,
             module="main.pietto",
             kind="query",
             name="q",
-            dialect="duckdb",
+            dialect=target,
             emission_contract="contract.json",
         )
         document = json.loads(emission.document)
         if emission.status != "VERIFIED":
-            problems.append(f"compile_sql duckdb: {document['blockers']}")
+            problems.append(f"compile_sql {target}: {document['blockers']}")
         else:
             # A result column of the route is nullable or not, never unknown.
             compare(
-                "compile_sql duckdb",
+                f"compile_sql {target}",
                 [column[:2] for column in _emitted(document)],
                 [column[:2] for column in expected],
             )
@@ -193,9 +198,8 @@ def test_generated_case_matches_the_oracle_on_every_route(
 def test_each_refused_mysql_project_names_a_registered_word_at_a_place(
     tmp_path: Path,
 ) -> None:
-    """MySQL projects do not take every broad form; each blocker says which and where."""
+    """Where a MySQL project refuses a broad form, each blocker says which and where."""
     words = _native._detail_words()
-    refused = 0
     for seed in forms.SEEDS:
         files = forms.project_files(forms.generate(seed, "broad"), "mysql")
         emission = compile_sql(
@@ -208,13 +212,11 @@ def test_each_refused_mysql_project_names_a_registered_word_at_a_place(
         )
         if emission.status == "VERIFIED":
             continue
-        refused += 1
         blockers = json.loads(emission.document)["blockers"]
         assert blockers, seed
         for blocker in blockers:
             assert blocker["subject"]["detail"] in words, (seed, blocker)
             assert blocker["location"] is not None, (seed, blocker)
-    assert refused
 
 
 def test_registered_corpus_is_the_same_on_every_python() -> None:
@@ -227,6 +229,10 @@ def test_registered_corpus_is_the_same_on_every_python() -> None:
     for seed in forms.DECIMAL_SEEDS:
         digest.update(repr(forms.generate(seed, forms.DECIMAL)).encode() + b"\n")
     assert digest.hexdigest() == forms.DECIMAL_SHA256
+    digest = hashlib.sha256()
+    for seed in forms.TIME_SEEDS:
+        digest.update(repr(forms.generate(seed, forms.TIME)).encode() + b"\n")
+    assert digest.hexdigest() == forms.TIME_SHA256
 
 
 def test_oracle_restates_the_documents_without_pietto() -> None:
@@ -260,7 +266,7 @@ def test_oracle_restates_the_documents_without_pietto() -> None:
         items=(
             ("a", ("field", "t.f0")),  # an INNER JOIN's equality proves its fields
             ("b", ("field", "r.f1")),  # `or` proves nothing
-            ("c", ("field", "t.f1")),  # WHERE does not narrow (Nullability v1)
+            ("c", ("field", "t.f1")),  # WHERE does not narrow
             ("d", ("arith", "+", ("field", "t.id"), ("lit", "Int", "1"))),
             ("e", ("call", "coalesce", ("field", "r.f1"), ("lit", "Text", '"a"'))),
             ("f", ("call", "lower", ("field", "r.f1"))),
@@ -274,11 +280,11 @@ def test_oracle_restates_the_documents_without_pietto() -> None:
         ("a", "Int", "non_null"),
         ("b", "Text", "nullable"),
         ("c", "Text", "nullable"),
-        ("d", "Int", "unknown"),
+        ("d", "Int", "non_null"),
         ("e", "Text", "non_null"),
         ("f", "Text", "nullable"),
         ("g", "Int", "non_null"),
-        ("h", "Bool", "unknown"),
+        ("h", "Bool", "non_null"),
     )
     left = replace(case, join=("left", on))
     assert [state for *_, state in forms.expected_columns(left)][:3] == ["nullable"] * 3
@@ -337,9 +343,8 @@ def test_registered_corpus_reaches_every_oracle_rule() -> None:
     required |= {
         ("node", "agg", name) for name in ("count", "min", "max", "sum", "avg")
     }
-    required |= {
-        ("state", state) for state in (forms.NON_NULL, forms.NULLABLE, forms.UNKNOWN)
-    }
+    # No operator leaves its nullability unknown, and the forms have no `matches`.
+    required |= {("state", state) for state in (forms.NON_NULL, forms.NULLABLE)}
     required |= {
         ("premise", "where_does_not_narrow"),
         ("premise", "join_inner_non_null"),
@@ -365,6 +370,25 @@ def test_decimal_corpus_reaches_every_exact_form() -> None:
     assert not required - reached, required - reached
     kinds = {kind for case in cases for _, kind, _ in forms.expected_columns(case)}
     assert any(kind.startswith("Decimal(38, ") for kind in kinds), kinds
+
+
+def test_time_corpus_reaches_every_form_of_a_time() -> None:
+    cases = [forms.generate(seed, forms.TIME) for seed in forms.TIME_SEEDS]
+    lets = (replace(case, items=case.items + case.lets) for case in cases)
+    reached = set().union(*map(_census, lets))
+    required = {("form", forms.TIME, form) for form in forms.FORMS}
+    required |= {("join", kind) for kind in ("inner", "left", "right", "cross")}
+    tags = ("field", "let", "lit", "neg", "arith", "cmp", "bool", "isnone", "in", "if")
+    required |= {("node", tag, "") for tag in tags}
+    calls = ("seconds", "minutes", "hours", "days", "total_seconds", "local", "instant")
+    required |= {
+        ("node", "call", name) for name in (*calls, "abs", "coalesce", "nullif")
+    }
+    aggregates = ("count", "min", "max", "sum", "avg")
+    required |= {("node", "agg", name) for name in aggregates}
+    assert not required - reached, required - reached
+    kinds = {kind for case in cases for _, kind, _ in forms.expected_columns(case)}
+    assert kinds >= {*forms.TIMES, "Duration", "Decimal(18, 6)"}
 
 
 def test_the_oracle_states_the_decimal_types_of_the_language() -> None:

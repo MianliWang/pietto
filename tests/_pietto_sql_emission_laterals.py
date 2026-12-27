@@ -256,12 +256,11 @@ class _Laterals(_State):
         }
         selects: list[_Select] = []
         at: dict[Any, int] = {}
-        columns: dict[str, list[set[int]]] = {}
+        columns: dict[str, dict[str | None, set[int]]] = {}
 
         def published(what, name):
             if isinstance(what, str):
-                known = columns.get(what)
-                return known[int(name[1:])] if known else set()
+                return columns.get(what, {}).get(name, set())
             if what is None or what.is_whole():
                 return set()
             found = [item for item in what.items if item.label == name]
@@ -352,11 +351,11 @@ class _Laterals(_State):
                     *left, last = block.tables
                     extended = {"LEFT": [last], "RIGHT": left}
                     fills = extended.get(str(block.tables[last].join), [])
-                    columns[name] = [
-                        filled(item.refs, block)
+                    columns[name] = {
+                        item.label: filled(item.refs, block)
                         | {own for alias, _ in item.refs if alias in fills}
                         for item in block.items
-                    ]
+                    }
                 if block.ordered:
                     ordered.add(name)
                 at[name] = own

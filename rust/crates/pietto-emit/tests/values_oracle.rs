@@ -105,8 +105,14 @@ fn values_cell_laws_match_the_oracle() {
                 let cells: Vec<PyValue> = items(&args[2]).iter().map(cell).collect();
                 let nullable = matches!(args[1], Value::Bool(true));
                 encode(
-                    values::column_realization(&text(&args[0]), nullable, &cells, &text(&args[3]))
-                        .as_deref(),
+                    values::column_realization(
+                        &text(&args[0]),
+                        None,
+                        nullable,
+                        &cells,
+                        &text(&args[3]),
+                    )
+                    .as_deref(),
                 )
             }
             "cell_token" => s(&values::cell_token(

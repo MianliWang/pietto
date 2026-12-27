@@ -91,6 +91,8 @@ fn data_type(pa: &Bound<'_, PyAny>, t: &Bound<'_, PyAny>) -> PyResult<DataType> 
         DataType::Decimal256(int("precision")?, int("scale")?)
     } else if test("is_timestamp")? {
         DataType::Timestamp(t.getattr("unit")?.extract()?, t.getattr("tz")?.extract()?)
+    } else if test("is_duration")? {
+        DataType::Duration(t.getattr("unit")?.extract()?)
     } else if test("is_list")? {
         DataType::List(Box::new(field(pa, &t.getattr("value_field")?)?))
     } else if test("is_struct")? {
@@ -123,6 +125,7 @@ fn py_type<'py>(pa: &Bound<'py, PyAny>, data_type: &DataType) -> PyResult<Bound<
         DataType::Decimal256(precision, scale) => pa.call_method1("decimal256", (precision, scale)),
         DataType::Date32 => pa.call_method0("date32"),
         DataType::Timestamp(unit, tz) => pa.call_method1("timestamp", (unit, tz)),
+        DataType::Duration(unit) => pa.call_method1("duration", (unit,)),
         DataType::Uuid => pa.call_method0("uuid"),
         DataType::FixedSizeBinary(width) => pa.call_method1("binary", (width,)),
         DataType::List(item) => pa.call_method1("list_", (py_field(pa, item)?,)),
@@ -153,6 +156,8 @@ fn polars_type<'py>(
         PolarsType::String => polars.call_method0("String"),
         PolarsType::Date => polars.call_method0("Date"),
         PolarsType::Datetime => polars.call_method1("Datetime", ("us",)),
+        PolarsType::DatetimeUtc => polars.call_method1("Datetime", ("us", "UTC")),
+        PolarsType::Duration => polars.call_method1("Duration", ("us",)),
         PolarsType::Binary => polars.call_method0("Binary"),
         PolarsType::Decimal(precision, scale) => polars.call_method1("Decimal", (precision, scale)),
         PolarsType::List(inner) => polars.call_method1("List", (polars_type(polars, inner)?,)),

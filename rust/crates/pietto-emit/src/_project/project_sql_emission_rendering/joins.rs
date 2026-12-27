@@ -46,6 +46,13 @@ pub fn _join_condition(w: &mut _Writer<'_>, unit: &JoinBody) -> Raises<()> {
             w.syntax(" AND ", "equality_separator", &reference)?;
         }
         let start = w.offset;
+        let read = |column: &'_ std::sync::Arc<rows::StageColumn>| column.realization.clone();
+        let (left, right) = (read(&item.left), read(&item.right));
+        let collates = rows::text_collates(
+            w.family(),
+            rows::TextUse::Equal,
+            &[left.as_deref(), right.as_deref()],
+        );
         let sides = [
             (&item.left_scope, &item.left_port, &item.left),
             (&item.right_scope, &item.right_port, &item.right),
@@ -61,31 +68,71 @@ pub fn _join_condition(w: &mut _Writer<'_>, unit: &JoinBody) -> Raises<()> {
             &[item.left.realization(), item.right.realization()],
         )
         .map_err(|_| unrenderable("JOIN equality types"))?;
+        let times = rows::time_places(&item.left, &item.right);
+        let form = match test {
+            ZeroTest::Plain => w.looked.pair(item),
+            _ => Form::Plain,
+        };
+        let orders = match form {
+            Form::Plain => vec![[(0, false), (1, false)]],
+            Form::Turned => vec![[(1, false), (0, false)]],
+            Form::Twice => vec![[(0, true), (1, false)], [(0, false), (1, true)]],
+        };
         w.syntax("(", "equality_open", &reference)?;
-        w.float_equality(
-            test,
-            "==",
-            [0, 1],
-            "equality_operator",
-            &reference,
-            |w, side| {
-                let (scope, port, read) = sides[side];
-                let scope = scope
-                    .as_ref()
-                    .ok_or_else(|| unrenderable("JOIN equality scope"))?;
+        let bare = rows::whole_sides(&item.left, &item.right);
+        let role = "equality_operator";
+        let mut write = |w: &mut _Writer<'_>, (side, coalesced): (usize, bool)| {
+            let begin = w.offset;
+            if coalesced {
+                w.syntax("COALESCE(", "equality_coalesce_open", &reference)?;
+            }
+            let (scope, port, read) = sides[side];
+            let scope = scope
+                .as_ref()
+                .ok_or_else(|| unrenderable("JOIN equality scope"))?;
+            let hidden = w.hidden.equalities.contains(item);
+            let exact = form == Form::Twice && rows::holds_other(times, side);
+            let held = std::mem::take(&mut w.held) || bare[side] || exact;
+            let char = read.char_source().filter(|_| !held);
+            let site = (Arc::as_ptr(item) as usize, side);
+            let tests = w.guards.checked.get(&site).cloned();
+            w.lookup_key(hidden, &reference, |w| {
                 w.equality_side(casts[side], &reference, |w| {
-                    w.char_open(read.char_source(), &reference)?;
-                    w.identifier(&scope.name, "equality_scope", &Subject::from(port))?;
-                    w.syntax(".", "equality_qualifier", &reference)?;
-                    w.identifier(
-                        &read.name,
-                        "equality_column",
-                        &Subject::from(&read.terminal),
-                    )?;
-                    w.char_close(read.char_source(), &reference)
+                    guarded(w, tests.as_ref(), "", &reference, |w| {
+                        w.char_open(char, &reference)?;
+                        w.identifier(&scope.name, "equality_scope", &Subject::from(port))?;
+                        w.syntax(".", "equality_qualifier", &reference)?;
+                        w.identifier(
+                            &read.name,
+                            "equality_column",
+                            &Subject::from(&read.terminal),
+                        )?;
+                        w.char_close(char, &reference)
+                    })
                 })
-            },
-        )?;
+            })?;
+            if coalesced {
+                w.syntax(")", "equality_coalesce_close", &reference)?;
+                w.enclose("equality_coalesce", &reference, begin);
+            }
+            w.collate(collates[side], &reference)
+        };
+        if let Some(places) = times.filter(|_| form != Form::Twice) {
+            let first = usize::from(form == Form::Turned);
+            w.twice(
+                [places[first], places[1 - first]],
+                role,
+                &reference,
+                |w, at| write(w, (at ^ first, false)),
+            )?;
+        } else {
+            for (at, order) in orders.into_iter().enumerate() {
+                if at > 0 {
+                    w.syntax(" AND ", "float_comparison_bound", &reference)?;
+                }
+                w.float_equality(test, "==", order, role, &reference, &mut write)?;
+            }
+        }
         w.syntax(")", "equality_close", &reference)?;
         w.enclose("relationship_equality", &reference, start);
         written += 1;
@@ -148,6 +195,7 @@ fn lateral_row(w: &mut _Writer<'_>, unit: &JoinBody) -> Raises<()> {
         return Err(unrenderable("LATERAL column"));
     };
     let reference = Subject::from(&unit.join.r#ref());
+    // server fault: limit-before-a-join
     w.syntax(" WHERE NULLIF(", "lateral_row_open", &reference)?;
     for (text, role) in [
         (", ", "lateral_row_separator"),
@@ -182,7 +230,8 @@ fn join_output(
         )?;
         w.syntax(" IS NULL, NULL, ", "null_extension_then", &port)?;
     }
-    w.char_open(column.read.char_source(), &port)?;
+    let char = rows::shown_cast(unit, &column.read, &column.column);
+    w.char_open(char, &port)?;
     w.identifier(
         &scope.name,
         "join_column_scope",
@@ -190,9 +239,71 @@ fn join_output(
     )?;
     w.syntax(".", "join_column_qualifier", &port)?;
     w.passed(unit, position, &column.read, "join_column")?;
-    w.char_close(column.read.char_source(), &port)?;
+    w.char_close(char, &port)?;
     if marker.is_some() {
         w.syntax(")", "null_extension_close", &port)?;
+    }
+    Ok(())
+}
+
+/// The columns that a JOIN publishes, each with its position among them.
+pub(super) fn shown_columns(unit: &JoinBody) -> impl Iterator<Item = (usize, &JoinOutput)> {
+    let shown = unit.columns.iter();
+    (shown.filter(|column| !matches!(column, JoinOutput::Withheld(_)))).enumerate()
+}
+
+/// The items that a JOIN's SELECT publishes. Those of `stored`, whose rows an asof window holds, are
+/// read from the window under their labels; each is a field, as the language takes no asof JOIN
+/// beside a nested value.
+pub(super) fn join_items<'u>(
+    w: &mut _Writer<'_>,
+    joined: &Unit,
+    columns: impl Iterator<Item = (usize, &'u JoinOutput)>,
+    stored: Option<&Arc<SQLSymbol>>,
+) -> Raises<()> {
+    let held = |scope: &Arc<SQLSymbol>| stored.is_some_and(|stored| Arc::ptr_eq(stored, scope));
+    for (index, (position, column)) in columns.enumerate() {
+        let column = match column {
+            JoinOutput::Withheld(_) => continue,
+            JoinOutput::Group(group) => {
+                if index > 0 {
+                    w.syntax(", ", "separator", &Subject::from(&group.port().plan_ref()))?;
+                }
+                let scope = group
+                    .scope()
+                    .ok_or_else(|| unrenderable("JOIN group scope"))?;
+                let subject = Subject::from(&group.projection_port.plan_ref());
+                if held(scope) {
+                    return Err(unrenderable("asof JOIN columns"));
+                }
+                let role = "join_column_scope";
+                _carriers(w, &group.carriers, &scope.name, role, &subject, None)?;
+                continue;
+            }
+            JoinOutput::Column(column) => column,
+        };
+        let port = Subject::from(&column.port.r#ref());
+        if index > 0 {
+            w.syntax(", ", "separator", &port)?;
+        }
+        let scope = column
+            .scope
+            .as_ref()
+            .ok_or_else(|| unrenderable("JOIN column scope"))?;
+        if held(scope) {
+            w.identifier("w", "asof_scope", &port)?;
+            w.syntax(".", "asof_qualifier", &port)?;
+            w.identifier(&column.label, "asof_column", &port)?;
+            w.syntax(" AS ", "alias", &port)?;
+            w.identifier(&column.label, "label", &port)?;
+            continue;
+        }
+        let tests = w.guards.outputs.get(&(joined.clone(), position)).cloned();
+        guarded(w, tests.as_ref(), "", &port, |w| {
+            join_output(w, joined, column, position)
+        })?;
+        w.syntax(" AS ", "alias", &port)?;
+        w.identifier(&column.label, "label", &port)?;
     }
     Ok(())
 }
@@ -201,55 +312,32 @@ fn join_arm(w: &mut _Writer<'_>, unit: &Arc<JoinBody>, kind: AuthoredJoinKind) -
     let reference = Subject::from(&unit.join.r#ref());
     let (left, right) = &unit.inputs;
     let joined = Unit::Join(unit.clone());
+    let window = unit.latest.as_ref().filter(|_| !w.tested.contains(&joined));
+    let lean = w.lean.contains(&joined);
     w.syntax("SELECT ", "select", &reference)?;
-    let mut written = 0;
-    for column in &unit.columns {
-        let column = match column {
-            JoinOutput::Withheld(_) => continue,
-            JoinOutput::Group(group) => {
-                if written > 0 {
-                    w.syntax(", ", "separator", &Subject::from(&group.port().plan_ref()))?;
-                }
-                written += 1;
-                let scope = group
-                    .scope()
-                    .ok_or_else(|| unrenderable("JOIN group scope"))?;
-                let subject = Subject::from(&group.projection_port.plan_ref());
-                let role = "join_column_scope";
-                _carriers(w, &group.carriers, &scope.name, role, &subject, None)?;
-                continue;
-            }
-            JoinOutput::Column(column) => column,
-        };
-        let port = Subject::from(&column.port.r#ref());
-        if written > 0 {
-            w.syntax(", ", "separator", &port)?;
-        }
-        written += 1;
-        let tests = w
-            .guards
-            .outputs
-            .get(&(joined.clone(), written - 1))
-            .cloned();
-        guarded(w, tests.as_ref(), "", &port, |w| {
-            join_output(w, &joined, column, written - 1)
-        })?;
-        w.syntax(" AS ", "alias", &port)?;
-        w.identifier(&column.label, "label", &port)?;
-    }
+    join_items(
+        w,
+        &joined,
+        shown_columns(unit),
+        window.map(|_| &left.symbol),
+    )?;
     told_items(w, &joined, "", |w, position| {
-        let shown = unit.columns.iter();
-        let mut shown = shown.filter(|column| !matches!(column, JoinOutput::Withheld(_)));
-        match shown.nth(position) {
-            Some(JoinOutput::Column(column)) => join_output(w, &joined, column, position),
+        match shown_columns(unit).nth(position) {
+            Some((_, JoinOutput::Column(column))) => join_output(w, &joined, column, position),
             _ => Err(unrenderable("bare JOIN output")),
         }
     })?;
     w.syntax(" FROM ", "from", &reference)?;
+    let native = || {
+        crate::_project::project_sql_emission_joins::NATIVE_KINDS(kind)
+            .ok_or_else(|| unrenderable("JOIN kind"))
+    };
+    if let Some(latest) = window {
+        return latest_rows(w, unit, latest, native()?, lean);
+    }
     _join_relation(w, left)?;
     let Some(membership) = unit.membership else {
-        let native = crate::_project::project_sql_emission_joins::NATIVE_KINDS(kind)
-            .ok_or_else(|| unrenderable("JOIN kind"))?;
+        let native = native()?;
         // A pair can leave each key of a `same_value` NULL, so an orphan is told by a column
         // that every left row has.
         let marked = kind == AuthoredJoinKind::Right

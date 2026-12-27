@@ -240,7 +240,7 @@ def test_cli_json_min_max_sql_output_writes_exact_sql(
             POSTGRES_GOLDEN,
             (
                 'MIN("amount") AS "smallest_amount"',
-                'MAX("score") AS "highest_score"',
+                'MAX("score") + 0 AS "highest_score"',
                 'MIN("orders"."order_date") AS "first_order_date"',
                 'MAX("orders"."created_at") AS "latest_created_at"',
             ),
@@ -249,7 +249,7 @@ def test_cli_json_min_max_sql_output_writes_exact_sql(
             MYSQL_GOLDEN,
             (
                 "MIN(`amount`) AS `smallest_amount`",
-                "MAX(`score`) AS `highest_score`",
+                "MAX(`score`) + 0 AS `highest_score`",
                 "MIN(`orders`.`order_date`) AS `first_order_date`",
                 "MAX(`orders`.`created_at`) AS `latest_created_at`",
             ),
@@ -398,15 +398,18 @@ def test_min_max_of_a_let_name_is_written_as_its_value(
 
     amount = 'CAST("amount" AS bigint)' if dialect == "postgres" else q("amount")
     select = f"SELECT {MYSQL_HINT}" if dialect == "mysql" else "SELECT"
+    key = shown = q("status")
+    if dialect == "mysql":
+        key, shown = f"{key} COLLATE utf8mb4_0900_bin", f"ANY_VALUE({key})"
     assert artifact["sql"] == (
         f"{select}\n"
-        + (f"    {q('status')} AS {q('status')},\n" if grouped else "")
+        + (f"    {shown} AS {q('status')},\n" if grouped else "")
         + f"    MAX(({amount} * 2)) AS {q('high')},\n"
-        f"    MIN({q('score')}) AS {q('low')},\n"
+        f"    MIN({q('score')}) + 0 AS {q('low')},\n"
         f"    MAX({q('price')}) AS {q('top')},\n"
         f"    MIN({q('placed')}) AS {q('first')},\n"
         f"    MAX({q('seen')}) AS {q('last')}\n"
-        f"FROM {q('orders')}" + (f"\nGROUP BY\n    {q('status')}" if grouped else "")
+        f"FROM {q('orders')}" + (f"\nGROUP BY\n    {key}" if grouped else "")
     )
 
 

@@ -44,6 +44,12 @@ impl DataChunkHandle {
         Self { ptr, owned: false }
     }
 
+    /// Whether DuckDB owns the chunk, as it does the one that it passes to a callback.
+    #[cfg(feature = "vtab-arrow")]
+    pub(crate) fn is_unowned(&self) -> bool {
+        !self.owned
+    }
+
     /// Create a new [DataChunkHandle] with the given [LogicalTypeHandle]s.
     pub fn new(logical_types: &[LogicalTypeHandle]) -> Self {
         let num_columns = logical_types.len();

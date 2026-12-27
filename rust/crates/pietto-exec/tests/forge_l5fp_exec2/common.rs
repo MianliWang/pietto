@@ -211,6 +211,7 @@ pub fn with_uses(
                 .collect(),
             fixed_values: a.fixed_values.clone(),
             parameter_uses: uses,
+            proven: Default::default(),
         },
     ))
 }
@@ -241,6 +242,8 @@ pub fn copy_template(t: &ExecutionTemplate) -> ExecutionTemplate {
         _state: t._state.clone(),
         guarded: t.guarded.clone(),
         parameters: t.parameters.clone(),
+        also_read: t.also_read.clone(),
+        rule_reads: t.rule_reads.clone(),
     }
 }
 

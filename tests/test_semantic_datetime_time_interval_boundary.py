@@ -13,20 +13,21 @@ TEMPORAL_CANDIDATES = ("DateTime", "Time", "Interval")
 def test_datetime_is_not_silently_treated_as_timestamp() -> None:
     result = checked(_source("DateTime", "value"))
 
-    # Both declarations stay unknown types; none is read as Timestamp.
-    assert _errors(result) == [
-        ("PIE-S2002", "Unknown type: DateTime", 2),
-        ("PIE-S2002", "Unknown type: DateTime", 3),
-    ]
+    # Both declarations stay unknown types; none is read as Timestamp, which
+    # the message names.
+    message = "Unknown type: DateTime; did you mean `Timestamp`?"
+    assert _errors(result) == [("PIE-S2002", message, 2), ("PIE-S2002", message, 3)]
 
 
 def test_candidate_field_declarations_emit_pie_s2002() -> None:
-    for type_name in TEMPORAL_CANDIDATES:
+    # The types stay unknown; an interval of SQL is a Duration.
+    for type_name, hint in (("Time", ""), ("Interval", "; did you mean `Duration`?")):
         result = checked(_source(type_name, "value"))
 
+        message = f"Unknown type: {type_name}{hint}"
         assert _errors(result) == [
-            ("PIE-S2002", f"Unknown type: {type_name}", 2),
-            ("PIE-S2002", f"Unknown type: {type_name}", 3),
+            ("PIE-S2002", message, 2),
+            ("PIE-S2002", message, 3),
         ]
 
 

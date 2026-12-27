@@ -11,7 +11,10 @@ use pietto_ir::ir::model::{
 };
 
 use crate::sql::expressions::{refuse_text_null_condition, render_expression_sql};
-use crate::sql::mysql_expressions::with_semijoin;
+use crate::sql::latest_rows::{latest_time, window_lines};
+use crate::sql::mysql_collations::has_key;
+use crate::sql::mysql_expressions::{ties_by_any, with_key};
+use crate::sql::null_order::NullOrderDialect;
 use crate::sql::render::{SqlError, SqlResultOf, quote_identifier, value_error};
 
 /// py: `sql/joins.py:28`
@@ -38,6 +41,12 @@ pub fn _exists_keyword(kind: JoinKindIR) -> Option<&'static str> {
 /// The SQL of an equality of these two sides.
 pub type Equality = fn([&ExpressionIR; 2]) -> SqlResultOf<String>;
 
+/// The SQL of a subquery that finds the last of the rows of a source or a relation for each row
+/// outside: the condition that they meet, their name, them as a FROM names them, and the subquery of
+/// an SQL condition.
+pub type Search =
+    fn(&ExpressionIR, &SymbolId, &str, &str, &dyn Fn(&str) -> String) -> SqlResultOf<String>;
+
 /// py: `sql/joins.py:39`: what one SQL target lends the shared JOIN algorithm.
 #[derive(Clone, Copy)]
 pub struct JoinTarget<'a> {
@@ -45,11 +54,19 @@ pub struct JoinTarget<'a> {
     pub render: &'a dyn Fn(&ExpressionIR) -> SqlResultOf<String>,
     /// An equality of a relationship, where the target does not write `=` between its sides.
     pub equality: Option<Equality>,
+    /// Such a subquery, where a lookup by the target could miss a row.
+    pub search: Option<Search>,
     /// The exception class the target raises, as a constructor.
     pub error: fn(String) -> SqlError,
     pub refuse_condition: fn(&ExpressionIR) -> SqlResultOf<()>,
     pub native_full: bool,
+    pub null_order: NullOrderDialect,
     pub quote: fn(&str) -> SqlResultOf<String>,
+    /// The inputs whose INNER JOIN SQLite must run behind the inputs before them, for which it is
+    /// written as a CROSS JOIN with the same test.
+    pub behind: &'a [i64],
+    /// Whether SQLite's asof JOIN has the tests of its rows once more in each read of these.
+    pub early: bool,
 }
 
 fn postgres_error(message: String) -> SqlError {
@@ -61,14 +78,19 @@ pub const POSTGRESQL: JoinTarget = JoinTarget {
     name: "PostgreSQL",
     render: &render_expression_sql,
     equality: None,
+    search: None,
     error: postgres_error,
     refuse_condition: refuse_text_null_condition,
     native_full: true,
+    null_order: NullOrderDialect::PostgreSql,
     quote: quote_identifier,
+    behind: &[],
+    early: false,
 };
 
 /// py: `sql/joins.py:69`: the FROM line, one line per row JOIN and the pending filters. On MySQL,
-/// `nullable` says that an outer JOIN of a reader NULL-extends these rows.
+/// `nullable` says that an outer JOIN of a reader NULL-extends these rows. An asof JOIN whose latest
+/// rows no derived table found (`latest_rows::latest_stage`) finds them here.
 pub fn render_join_sql(
     relation: &RelationIR,
     inputs: &[String],
@@ -128,23 +150,28 @@ pub fn render_join_sql(
             }
         }
         if let Some(condition) = &join.condition {
-            // A latest row and an existence test hold the condition in a WHERE of their own.
-            let on = join.latest.is_none() && _exists_keyword(kind).is_none();
-            conjuncts.push(if on && target.name == POSTGRESQL.name {
+            // An existence test holds the condition in a WHERE of its own, and so does the latest
+            // row.
+            let on = _exists_keyword(kind).is_none();
+            let condition = if on && join.latest.is_none() && target.name == POSTGRESQL.name {
                 (target.render)(&null_safe_equalities(condition, join.target_input))?
             } else if target.native_full {
                 (target.render)(condition)?
             } else {
-                let render = |of| (target.render)(&compared_existence(condition, outer && on, of));
-                if _exists_keyword(kind).is_none() {
-                    render(ConditionOf::Statement)?
+                let of = if on {
+                    ConditionOf::Statement
                 } else {
-                    with_semijoin(|| render(ConditionOf::Rerun))?
-                }
-            });
+                    ConditionOf::Rerun
+                };
+                let own = &relation.inputs[join.target_input as usize].binding;
+                let keyed = !on && !outer && !rowless(join) && has_key(condition, own);
+                let condition = compared_existence(condition, outer && on, of);
+                with_key(keyed, || (target.render)(&condition))?
+            };
+            conjuncts.push(condition);
         }
         let joined = &inputs[join.target_input as usize];
-        if let Some(latest) = &join.latest {
+        if let Some(time) = &join.latest {
             if !target.native_full
                 && !asof_beside_full
                 && relation
@@ -158,23 +185,14 @@ pub fn render_join_sql(
                     target.name
                 )));
             }
-            // The latest matching row: the declared unique of the keys and the time makes it one row.
-            let alias = (target.quote)(&relation.inputs[join.target_input as usize].binding)?;
-            let time = (target.render)(&ExpressionIR::FieldRefIR(latest.clone()))?;
-            // MySQL pushes the LIMIT of the statement below an inner JOIN whose ON reads nothing of
-            // the joined row, and so counts rows that the JOIN drops. Every row passes this test. A
-            // paired form has no LIMIT.
-            let on = if kind != JoinKindIR::Inner || target.native_full || asof_beside_full {
-                "TRUE".to_owned()
-            } else {
-                format!("NULLIF({time}, {time}) IS NULL")
-            };
-            lines.push(format!(
-                "{} LATERAL (SELECT * FROM {joined} WHERE {} ORDER BY {time} DESC LIMIT 1) AS {alias} ON {on}",
-                keyword(kind)?,
-                render_conjunction_sql(&conjuncts)
-            ));
-            continue;
+            if target.name == "SQLite" {
+                let keyword = keyword(kind)?;
+                lines.extend(window_lines(
+                    relation, join, keyword, &lines, joined, target,
+                )?);
+                continue;
+            }
+            conjuncts.push(latest_time(relation, join, time, joined, target)?);
         }
         if let Some(keyword) = _exists_keyword(kind) {
             // A semijoin that reads no earlier input is compared too (see `compared_existence`).
@@ -200,6 +218,11 @@ pub fn render_join_sql(
         if kind == JoinKindIR::Right {
             conjuncts.append(&mut pending);
         }
+        let kind = if target.behind.contains(&join.target_input) {
+            JoinKindIR::Cross
+        } else {
+            kind
+        };
         lines.push(format!(
             "{} {joined} ON {}",
             keyword(kind)?,
@@ -310,11 +333,12 @@ fn null_stand_in(value: &ExpressionIR) -> Option<StaticValue> {
         return None;
     }
     Some(match value_type.canonical_name.as_str() {
-        "Int" | "Float" | "Decimal" => StaticValue::Int(0),
+        "Int" | "Float" | "Decimal" | "Duration" => StaticValue::Int(0),
         "Bool" => StaticValue::Bool(false),
         "Text" | "Bytes" => StaticValue::Str("".into()),
+        "Json" => StaticValue::Str("null".into()),
         "UUID" => StaticValue::Str("00000000-0000-0000-0000-000000000000".into()),
-        "Date" | "Timestamp" => StaticValue::Date(1970, 1, 1),
+        "Date" | "Timestamp" | "Instant" => StaticValue::Date(1970, 1, 1),
         _ => return None,
     })
 }
@@ -372,12 +396,69 @@ pub fn joined_tests(condition: &ExpressionIR, of: ConditionOf) -> Vec<(&Arc<Exis
     found
 }
 
+/// Whether a JOIN keeps rows of an input that match no other.
+pub fn is_outer(kind: JoinKindIR) -> bool {
+    matches!(
+        kind,
+        JoinKindIR::Left | JoinKindIR::Right | JoinKindIR::Full
+    )
+}
+
+/// What a condition, or a relation that MySQL merges, brings into the SELECT around it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Brought {
+    /// A table beside its own rows.
+    pub table: bool,
+    /// The antijoin of a `not any`.
+    pub antijoin: bool,
+}
+
+impl Brought {
+    pub fn with(self, other: Self) -> Self {
+        Self {
+            table: self.table || other.table,
+            antijoin: self.antijoin || other.antijoin,
+        }
+    }
+}
+
+/// Whether the subquery of an `any`, one of the `joined_tests` of a condition, runs again for each row
+/// outside, as MySQL runs each `any` of another place. It makes no semijoin or antijoin of one that
+/// holds an antijoin. Two tables of a `not any` it reads one for each row of the other and hashes
+/// neither, so where an `Any` ties them (`mysql_expressions::existence_sql`) that one runs again too, and
+/// looks its rows up. `of` gives what the relation that a test reads brings.
+pub fn reruns(test: &ExistsIR, semijoin: bool, of: &dyn Fn(&SymbolId) -> Brought) -> bool {
+    let read = of(&test.target);
+    !test.captures.is_empty()
+        && (read.antijoin
+            || brought(&test.predicate, ConditionOf::Any, of).antijoin
+            || !semijoin && read.table && ties_by_any(&test.predicate))
+}
+
+/// What the tests of a condition outside an outer JOIN bring.
+pub fn brought(
+    condition: &ExpressionIR,
+    kind: ConditionOf,
+    of: &dyn Fn(&SymbolId) -> Brought,
+) -> Brought {
+    (joined_tests(condition, kind).into_iter()).fold(
+        Brought::default(),
+        |brought, (test, semijoin)| {
+            brought.with(Brought {
+                table: !semijoin || !reruns(test, semijoin, of),
+                antijoin: !semijoin,
+            })
+        },
+    )
+}
+
 /// A MySQL condition with `<> 0` after each existence test that MySQL would join inside an outer
 /// JOIN, and after each other one that `compares`. Inside an outer JOIN MySQL 8.4 loses the other
 /// conditions of a semijoin, repeats the rows that match more than once, or applies to the JOIN an
 /// equality that it takes from an antijoin; beside the semijoin of a test that reads no outer row it
 /// loses the conditions of the other semijoins; and an antijoin beside a semijoin can lose and
 /// repeat rows where it runs once per outer row (`mysql_ctes::misruns`).
+// server fault: semijoin-inside-an-outer-join, test-lost-beside-a-rowless-one, hash-join-run-again
 pub fn compared_existence(condition: &ExpressionIR, outer: bool, of: ConditionOf) -> ExpressionIR {
     let compares = compares(condition, of);
     compared(condition, true, &|test, semijoin| {
@@ -454,6 +535,16 @@ pub fn full_join_key(join: &JoinIR) -> Option<(Arc<FieldRefIR>, bool)> {
             )
         })
         .collect();
+    // MySQL's `coalesced` columns stand for the columns.
+    let column = |side: &ExpressionIR| match side {
+        ExpressionIR::CallIR(call) if call.callee == "coalesce" => {
+            match call.arguments.as_slice() {
+                [value, same] if value == same => value.clone(),
+                _ => side.clone(),
+            }
+        }
+        _ => side.clone(),
+    };
     let mut pending: std::collections::VecDeque<ExpressionIR> =
         join.condition.iter().cloned().collect();
     while let Some(node) = pending.pop_front() {
@@ -463,21 +554,11 @@ pub fn full_join_key(join: &JoinIR) -> Option<(Arc<FieldRefIR>, bool)> {
                 pending.push_front(binary.left.clone());
             }
             ExpressionIR::ComparisonIR(comparison) if comparison.operator == "==" => {
-                sides.push((comparison.left.clone(), comparison.right.clone(), false));
+                sides.push((column(&comparison.left), column(&comparison.right), false));
             }
             ExpressionIR::CallIR(call) if call.callee == "same_value" => {
                 let [left, right] = call.arguments.as_slice() else {
                     return None;
-                };
-                // MySQL's `coalesced` columns stand for the columns.
-                let column = |side: &ExpressionIR| match side {
-                    ExpressionIR::CallIR(call) if call.callee == "coalesce" => {
-                        match call.arguments.as_slice() {
-                            [value, same] if value == same => value.clone(),
-                            _ => side.clone(),
-                        }
-                    }
-                    _ => side.clone(),
                 };
                 sides.push((column(left), column(right), true));
             }
@@ -547,8 +628,12 @@ pub const MYSQL: JoinTarget = JoinTarget {
             format!("{} = {}", sql[0], sql[1])
         })
     }),
+    search: Some(crate::sql::mysql_expressions::last_row_sql),
     error: mysql_target_error,
     refuse_condition: mysql_refuse_condition,
     native_full: false,
+    null_order: NullOrderDialect::MySql,
     quote: mysql_quote,
+    behind: &[],
+    early: false,
 };

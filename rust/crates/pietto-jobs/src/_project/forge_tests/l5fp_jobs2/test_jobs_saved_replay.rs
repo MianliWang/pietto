@@ -12,6 +12,7 @@
 //! Python's `rows.closed is True` checks of a decoded batch that is never handed to the caller
 //! have no Rust observation: such a batch is dropped inside `next`.
 
+use pietto_exec::_project::project_execution::Verify;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -77,7 +78,7 @@ fn pg_owner(binding: &Arc<ExecutionBinding>, batch_rows: i64, database: &str) ->
         route: "postgres_rows".to_owned(),
         profile: "finite_pg_v1".to_owned(),
         basis: "EXPLICIT_MANAGED_DEPLOYMENT_PREMISE".to_owned(),
-        verify_keys: false,
+        verify: Verify::Trust,
     });
     let limits = ex::ExecutionLimits {
         batch_rows,
@@ -414,7 +415,7 @@ fn test_a_runtime_without_v3_refuses_it_before_sqlite() {
     workspace.close().unwrap();
     let path = root.join("workspace.json");
     let envelope = std::fs::read_to_string(&path).unwrap();
-    let unknown = rewritten(&envelope, "format", "\"pietto.job-workspace.v8\"");
+    let unknown = rewritten(&envelope, "format", "\"pietto.job-workspace.v9\"");
     assert_ne!(unknown, envelope);
     std::fs::write(&path, unknown).unwrap();
     let before = snapshot(&root);
@@ -424,7 +425,7 @@ fn test_a_runtime_without_v3_refuses_it_before_sqlite() {
     );
     assert_eq!(snapshot(&root), before);
     let other = dir.join("other");
-    for bad in ["pietto.job-workspace.v8", "pietto.job-workspace.v3 "] {
+    for bad in ["pietto.job-workspace.v9", "pietto.job-workspace.v3 "] {
         raises_store(
             forge::create_workspace(&other, w::DEFAULT_BUDGET, bad),
             "WORKSPACE_FORMAT",

@@ -61,14 +61,14 @@ pub fn replaced<T>(values: &[Arc<T>], old: &Arc<T>, new: &Arc<T>) -> Vec<Arc<T>>
 /// `_pietto_project_join._source(predicate)` (an inner join of `rhs` as `r`).
 pub fn join_source(predicate: &str) -> String {
     format!(
-        "shape Row:\n    id: Int\n    key: Int | None\n    allow_any: Bool | None\nsource lhs: Row = postgres.table(\"lhs\")\nsource rhs: Row = postgres.table(\"rhs\")\nrelationship Link(l: Row, r: Row):\n    l.id == r.id\nquery result:\n    from lhs\n    let r = rhs\n    inner join r on {predicate}\n    select:\n        id = lhs.id\n"
+        "shape Row:\n    id: Int\n    key: Int | None\n    id_key = unique(id)\n    allow_any: Bool | None\nsource lhs: Row = postgres.table(\"lhs\")\nsource rhs: Row = postgres.table(\"rhs\")\nrelationship Link(l: Row, r: Row):\n    l.id == r.id\nquery result:\n    from lhs\n    let r = rhs\n    inner join r on {predicate}\n    select:\n        id = lhs.id\n"
     )
 }
 
 /// `_pietto_plan_row._source(body)`.
 pub fn row_source(body: &str) -> String {
     format!(
-        "shape Row:\n    id: Int\n    key: Int | None\n    flag: Bool | None\nsource rows: Row = postgres.table(\"rows\")\nquery result:\n    from rows\n{body}"
+        "shape Row:\n    id: Int\n    key: Int | None\n    id_key = unique(id)\n    flag: Bool | None\nsource rows: Row = postgres.table(\"rows\")\nquery result:\n    from rows\n{body}"
     )
 }
 
@@ -79,7 +79,7 @@ pub fn set_source(operator: &str, quantifier: &str, replay: bool) -> String {
         q => format!(" {q}"),
     };
     let mut text = format!(
-        "shape Left:\n    id: Int\nshape Right:\n    other: Int | None\nsource lhs: Left = postgres.table(\"lhs\")\nsource rhs: Right = postgres.table(\"rhs\")\ntable combined:\n    {operator}{quantifier} lhs, rhs\n"
+        "shape Left:\n    id: Int\n    id_key = unique(id)\nshape Right:\n    other: Int | None\nsource lhs: Left = postgres.table(\"lhs\")\nsource rhs: Right = postgres.table(\"rhs\")\ntable combined:\n    {operator}{quantifier} lhs, rhs\n"
     );
     if replay {
         text += "query result:\n    from combined\n    select:\n        id\n";

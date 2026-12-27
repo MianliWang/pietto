@@ -1,0 +1,14 @@
+sources:
+  - name: "shop_sales"
+    schema: "sales"
+    quoting:
+      database: true
+      schema: true
+      identifier: true
+    tables:
+      - name: "lines"
+        identifier: "lines"
+      - name: "customers"
+        identifier: "customers"
+      - name: "rates"
+        identifier: "rates"

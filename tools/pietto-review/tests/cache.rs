@@ -104,6 +104,11 @@ fn all_targets_match_fresh_json_across_processes() {
         assert!(!p.cache.exists());
         p.once(&[], "miss");
         p.once(&[], "disk");
+        // The DuckDB example has no data rule.
+        if dialect != "duckdb" {
+            p.once(&["--kind", "check"], "miss");
+            p.once(&["--kind", "check"], "disk");
+        }
     }
 }
 

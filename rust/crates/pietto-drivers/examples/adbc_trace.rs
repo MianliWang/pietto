@@ -122,7 +122,7 @@ fn uri_of(spec: &Json, env: &Env) -> String {
         ("passfile", "/dev/null".to_owned()),
         ("connect_timeout", seconds),
         ("application_name", "pietto_postgres_adbc".to_owned()),
-        ("options", "-c statement_timeout=10000 -c client_encoding=UTF8 -c search_path=pg_catalog -c timezone=UTC -c extra_float_digits=1 -c DateStyle=ISO,MDY -c standard_conforming_strings=on".to_owned()),
+        ("options", "-c statement_timeout=10000 -c client_encoding=UTF8 -c search_path=pg_catalog -c timezone=UTC -c extra_float_digits=1 -c standard_conforming_strings=on".to_owned()),
     ];
     let pairs: Vec<String> = (settings.iter())
         .map(|(k, v)| format!("{}={}", quote(k), quote(v)))

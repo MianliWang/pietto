@@ -18,7 +18,9 @@ pub const _PROJECT_BUILTIN_TYPE_NAMES: &[&str] = &[
     "Bytes",
     "Date",
     "Decimal",
+    "Duration",
     "Float",
+    "Instant",
     "Int",
     "Json",
     "Text",
@@ -140,6 +142,18 @@ pub struct ProjectInput {
     pub status: String,
 }
 
+/// A model that a module imports.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ProjectModelImport {
+    pub local: String,
+    /// The module and the name of its declaration.
+    pub declared: (pyvalue::PyStr, String),
+    /// The module that it is imported from, and the name that this one exports.
+    pub from: (pyvalue::PyStr, String),
+    /// The names of its members.
+    pub members: Vec<String>,
+}
+
 /// py: `_project/model.py:233`
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ProjectParsedInput {
@@ -154,15 +168,38 @@ pub struct ProjectParsedInput {
         pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::ConstantDef>,
         bool,
     )>,
+    /// Each model the module declares, its constants and def calls read as in `script`, which
+    /// declares none, and whether the module exports it.
+    pub models: Vec<(
+        pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::ModelDef>,
+        bool,
+    )>,
     pub imported_relationships: Vec<(String, pyvalue::PyStr, String)>,
+    /// Each model the module imports, as a relation that `script` imports by its name here.
+    pub imported_models: Vec<ProjectModelImport>,
+    /// Rust only: what the queries of `script` read of models, once it is written without that.
+    pub model_reads: std::sync::Arc<pietto_semantic::semantic::member_reads::ModelReads>,
     pub imported_nodes: std::collections::BTreeSet<pietto_ast::ast_nodes::Span>,
+    /// Rust only: where the module calls a def, which `script` holds inlined there.
+    pub def_calls: std::collections::BTreeSet<pietto_ast::ast_nodes::Span>,
+    /// Rust only: each def of the module with its body as a call stands for it
+    /// ([`pietto_semantic::semantic::habit_warnings::def_bodies`]).
+    pub def_bodies: Vec<(
+        pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::FunctionDef>,
+        pietto_ast::ast_nodes::Expr,
+    )>,
+    /// Rust only: where the module writes a test that only a data rule reads
+    /// ([`pietto_semantic::semantic::data_rules::rule_texts`]).
+    pub rule_texts: std::collections::BTreeSet<pietto_ast::ast_nodes::Span>,
     pub existence_generators:
         Vec<std::sync::Arc<pietto_semantic::semantic::existence_generators::AnyUseInfo>>,
     pub existence_values:
         Vec<std::sync::Arc<pietto_semantic::semantic::existence_generators::AnyValueInfo>>,
     pub authored_script: Option<pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::Script>>,
+    /// Rust only: the module as its author wrote it, with its check blocks and its relationships.
+    pub written: pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::Script>,
     /// Rust only: `script` is `check._callable_view(script)`, whose `definitions`
-    /// also hold the script's relationship templates and constants in (line, column)
+    /// also hold the script's relationship templates and constants and models in (line, column)
     /// order. A Rust `Script` cannot hold either among its definitions, so the view is this flag; `module_catalog::script_definitions` reads it.
     pub callable_view: bool,
 }
@@ -426,6 +463,14 @@ impl ProjectCapabilityEnvironmentConfig {
     }
 }
 
+/// Native only: the files that `[contract.FAMILY]` names, normalized project-relative paths. They
+/// are not opened here.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ProjectContractFiles {
+    pub emission_contract: Option<String>,
+    pub snapshot: Option<String>,
+}
+
 /// py: `_project/model.py:477`
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ProjectConfig {
@@ -435,6 +480,8 @@ pub struct ProjectConfig {
     pub root_package: Option<std::sync::Arc<crate::_project::model::ProjectRootPackageActivation>>,
     pub capability_environment:
         Option<std::sync::Arc<crate::_project::model::ProjectCapabilityEnvironmentConfig>>,
+    /// Native only: `[contract.FAMILY]` by family (schema 2 and 4).
+    pub contracts: std::collections::BTreeMap<String, ProjectContractFiles>,
 }
 impl ProjectConfig {
     /// py: line 486
@@ -590,14 +637,17 @@ pub enum ProjectSymbolNamespace {
     Relation,
     /// `CALLABLE`
     Callable,
+    /// The models, whose names their relations have too.
+    Model,
 }
 impl ProjectSymbolNamespace {
-    pub const ALL: &'static [Self] = &[Self::Type, Self::Relation, Self::Callable];
+    pub const ALL: &'static [Self] = &[Self::Type, Self::Relation, Self::Callable, Self::Model];
     pub fn value(self) -> &'static str {
         match self {
             Self::Type => "type",
             Self::Relation => "relation",
             Self::Callable => "callable",
+            Self::Model => "model",
         }
     }
 }
@@ -638,6 +688,8 @@ pub enum ProjectSymbolKind {
     Relationship,
     /// `CONSTANT`
     Constant,
+    /// `MODEL`
+    Model,
 }
 impl ProjectSymbolKind {
     pub const ALL: &'static [Self] = &[
@@ -652,6 +704,7 @@ impl ProjectSymbolKind {
         Self::Def,
         Self::Relationship,
         Self::Constant,
+        Self::Model,
     ];
     pub fn value(self) -> &'static str {
         match self {
@@ -666,6 +719,7 @@ impl ProjectSymbolKind {
             Self::Def => "def",
             Self::Relationship => "relationship",
             Self::Constant => "constant",
+            Self::Model => "model",
         }
     }
 }
@@ -931,6 +985,8 @@ pub struct ProjectResolvedType {
     pub kind: crate::_project::model::ProjectResolvedTypeKind,
     pub symbol: Option<std::sync::Arc<crate::_project::model::ProjectSymbol>>,
     pub nested: Option<std::sync::Arc<crate::_project::model::ProjectNestedRelationType>>,
+    /// The digits of a Decimal value, declared or computed.
+    pub digits: pietto_semantic::semantic::decimal_types::Digits,
 }
 impl ProjectResolvedType {
     /// py: line 819
@@ -965,6 +1021,7 @@ pub fn nested_relation_type(
         kind: ProjectResolvedTypeKind::NestedRelation,
         symbol: None,
         nested: Some(nested.clone()),
+        digits: Default::default(),
     })
 }
 
@@ -1101,6 +1158,10 @@ pub struct ProjectRowFieldProvenance {
     pub untyped_null: bool,
 }
 
+/// The way past an output that is only None.
+pub const TYPED_NONE: &str = "select a typed value that may be None instead, such as `x if test \
+     else None` with a typed `x`, or a field of a typed VALUES let";
+
 /// py: `_project/model.py:886`
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ProjectRowField {
@@ -1110,6 +1171,48 @@ pub struct ProjectRowField {
     pub field_def: Option<pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::FieldDef>>,
     pub provenance: Option<std::sync::Arc<crate::_project::model::ProjectRowFieldProvenance>>,
     pub result_role: crate::_project::model::ProjectRowResultRole,
+}
+impl ProjectRowField {
+    /// Whether this output is None in every row and so has no type of its own (PIE-S2385).
+    #[must_use]
+    pub fn is_untyped_none(&self) -> bool {
+        self.resolved_type.kind == ProjectResolvedTypeKind::Unknown
+            && (self.provenance.as_ref()).is_some_and(|item| item.untyped_null)
+    }
+
+    /// Why nothing but a set operation reads this output of `relation`, if it is None in every row,
+    /// also where it only passes such an output of another relation on.
+    #[must_use]
+    pub fn none_read(&self, relation: &str) -> Option<String> {
+        let passed = self.resolved_type.kind == ProjectResolvedTypeKind::Unknown
+            && self.field_def.is_none()
+            && (self.provenance.as_ref())
+                .is_some_and(|item| item.kind == ProjectRowFieldProvenanceKind::DirectProjection);
+        (self.is_untyped_none() || passed).then(|| {
+            format!(
+                "`{relation}.{}` is None in every row and has no type in a project, where only a \
+                 set operation reads it: in `{relation}` {TYPED_NONE}",
+                self.name
+            )
+        })
+    }
+
+    /// This output as one that is None in every row.
+    #[must_use]
+    pub fn untyped_none(&self) -> Self {
+        let mut field = self.clone();
+        let resolved_type = std::sync::Arc::make_mut(&mut field.resolved_type);
+        resolved_type.name =
+            crate::_project::row_expression_type_facts::_UNKNOWN_PROJECT_FIELD_VALUE_TYPE
+                .resolved_type
+                .name
+                .clone();
+        resolved_type.kind = ProjectResolvedTypeKind::Unknown;
+        if let Some(provenance) = &mut field.provenance {
+            std::sync::Arc::make_mut(provenance).untyped_null = true;
+        }
+        field
+    }
 }
 
 /// py: `_project/model.py:898`
@@ -1151,7 +1254,8 @@ pub struct ProjectNestedRelationType {
     pub element_fields:
         Vec<std::sync::Arc<crate::_project::model::ProjectNestedRelationElementField>>,
     pub collection_depth: i64,
-    pub unique_order: bool,
+    /// The declared key that the order of the rows ends in, so that no two of them tie.
+    pub unique_order: Option<pietto_semantic::semantic::premises::SourceKey>,
 }
 impl ProjectNestedRelationType {
     /// py: line 945
@@ -1325,13 +1429,11 @@ impl ProjectAggregateCompositionResultFact {
             .filter(|part| is_semantic_aggregate_call(ast, *part))
             .collect();
         if !self.grouped
-            && (calls.is_empty()
-                || parts
-                    .iter()
-                    .any(|part| matches!(part, Expr::NameExpr(_) | Expr::DottedNameExpr(_))))
+            && (parts.iter())
+                .any(|part| matches!(part, Expr::NameExpr(_) | Expr::DottedNameExpr(_)))
         {
             return Err(value_error(
-                "Global aggregate composition requires a real aggregate and no row reads",
+                "Global aggregate composition requires no row reads",
             ));
         }
         if calls.len() != self.leaves.len()
@@ -2366,9 +2468,8 @@ pub fn _project_semantic_result(
 
     if parse_result.compilation_mode == Mode::ExplicitModules {
         use crate::_project::{
-            module_attribution, module_bindings, module_catalog, module_exports, module_graph,
-            module_inspection, module_package_neutral_identity, module_relation_resolution,
-            module_resolution, module_semantic_fact_preservation, nested_relation_facts,
+            module_bindings, module_catalog, module_exports, module_graph,
+            module_relation_resolution, module_resolution,
         };
         let modules = &parse_result.modules;
         let selected_input_index = parse_result.selected_input_index.as_ref().ok_or_else(|| {
@@ -2419,55 +2520,6 @@ pub fn _project_semantic_result(
                 &module_diagnostic_facts,
                 &module_type_source_resolutions,
             )?;
-        let module_semantic_facts =
-            module_semantic_fact_preservation::_build_project_module_semantic_fact_set(
-                ast,
-                modules,
-                &module_catalogs,
-                &module_relation_resolutions,
-            )?;
-        let module_attribution_facts =
-            module_attribution::_build_project_module_attribution_fact_set(
-                ast,
-                parse_result,
-                modules,
-                selected_input_index,
-                &parse_result.trusted_source_snapshots,
-                &module_catalogs,
-                &module_exports,
-                &module_bindings,
-                &module_graph,
-                &module_diagnostic_facts,
-                &module_type_source_resolutions,
-                &module_relation_resolutions,
-                &module_semantic_facts,
-            )?;
-        let module_package_identity_facts =
-            module_package_neutral_identity::_build_project_module_package_neutral_identity_fact_set(
-                selected_input_index,
-                &parse_result.trusted_source_snapshots,
-                modules,
-                &module_catalogs,
-                &module_attribution_facts,
-                &module_semantic_facts,
-            );
-        let module_inspection_facts = module_inspection::_build_project_module_inspection_fact_set(
-            modules,
-            &module_catalogs,
-            &module_exports,
-            &module_bindings,
-            &module_graph,
-            &module_type_source_resolutions,
-            &module_relation_resolutions,
-            &module_attribution_facts,
-            &module_semantic_facts,
-            &module_package_identity_facts,
-        );
-        let nested_relation_facts = nested_relation_facts::build_project_nested_relation_facts(
-            ast,
-            &module_catalogs,
-            &module_semantic_facts,
-        );
         let diagnostics = module_diagnostic_facts
             .diagnostics
             .iter()
@@ -2475,7 +2527,7 @@ pub fn _project_semantic_result(
             .chain(&module_relation_resolutions.diagnostics)
             .cloned()
             .collect();
-        return finish(ProjectSemanticResult {
+        let resolved = ProjectSemanticResult {
             diagnostics,
             module_catalogs: Some(module_catalogs),
             module_exports: Some(module_exports),
@@ -2484,13 +2536,9 @@ pub fn _project_semantic_result(
             module_diagnostic_facts: Some(module_diagnostic_facts),
             module_type_source_resolutions: Some(module_type_source_resolutions),
             module_relation_resolutions: Some(module_relation_resolutions),
-            module_semantic_facts: Some(module_semantic_facts),
-            module_attribution_facts: Some(module_attribution_facts),
-            module_package_identity_facts: Some(module_package_identity_facts),
-            module_inspection_facts: Some(module_inspection_facts),
-            nested_relation_facts: Some(nested_relation_facts),
             ..base()
-        });
+        };
+        return with_module_facts(ast, parse_result, resolved, &Default::default());
     }
 
     let parsed_inputs = &parse_result.parsed_inputs;
@@ -2587,6 +2635,106 @@ pub fn _project_semantic_result(
         diagnostics,
         ..base()
     })
+}
+
+/// The semantic result of an explicit-module project from its resolved names: its semantic facts,
+/// with the `rows` that an earlier completion found, and what is built from them.
+///
+/// # Errors
+/// The `ValueError` of a stage or of a result's `__post_init__`.
+pub fn with_module_facts(
+    ast: &mut pietto_ast::ast_nodes::Ast,
+    parse_result: &std::sync::Arc<crate::_project::model::ProjectParseCheckResult>,
+    resolved: ProjectSemanticResult,
+    rows: &crate::_project::module_semantic_fact_preservation::CompletedRows,
+) -> Result<std::sync::Arc<ProjectSemanticResult>, pyvalue::PyError> {
+    use crate::_project::{
+        module_attribution, module_inspection, module_package_neutral_identity,
+        module_semantic_fact_preservation, nested_relation_facts,
+    };
+    let (
+        Some(selected_input_index),
+        Some(module_catalogs),
+        Some(module_exports),
+        Some(module_bindings),
+        Some(module_graph),
+        Some(module_diagnostic_facts),
+        Some(module_type_source_resolutions),
+        Some(module_relation_resolutions),
+    ) = (
+        &resolved.selected_input_index,
+        &resolved.module_catalogs,
+        &resolved.module_exports,
+        &resolved.module_bindings,
+        &resolved.module_graph,
+        &resolved.module_diagnostic_facts,
+        &resolved.module_type_source_resolutions,
+        &resolved.module_relation_resolutions,
+    )
+    else {
+        return Err(value_error(
+            "Module semantic facts require the resolved names of an explicit-module project.",
+        ));
+    };
+    let modules = &resolved.modules;
+    let module_semantic_facts = module_semantic_fact_preservation::build_semantic_facts_over(
+        ast,
+        modules,
+        module_catalogs,
+        module_relation_resolutions,
+        rows,
+    )?;
+    let module_attribution_facts = module_attribution::_build_project_module_attribution_fact_set(
+        ast,
+        parse_result,
+        modules,
+        selected_input_index,
+        &resolved.trusted_source_snapshots,
+        module_catalogs,
+        module_exports,
+        module_bindings,
+        module_graph,
+        module_diagnostic_facts,
+        module_type_source_resolutions,
+        module_relation_resolutions,
+        &module_semantic_facts,
+    )?;
+    let module_package_identity_facts =
+        module_package_neutral_identity::_build_project_module_package_neutral_identity_fact_set(
+            selected_input_index,
+            &resolved.trusted_source_snapshots,
+            modules,
+            module_catalogs,
+            &module_attribution_facts,
+            &module_semantic_facts,
+        );
+    let module_inspection_facts = module_inspection::_build_project_module_inspection_fact_set(
+        modules,
+        module_catalogs,
+        module_exports,
+        module_bindings,
+        module_graph,
+        module_type_source_resolutions,
+        module_relation_resolutions,
+        &module_attribution_facts,
+        &module_semantic_facts,
+        &module_package_identity_facts,
+    );
+    let nested_relation_facts = nested_relation_facts::build_project_nested_relation_facts(
+        ast,
+        module_catalogs,
+        &module_semantic_facts,
+    );
+    let result = ProjectSemanticResult {
+        module_semantic_facts: Some(module_semantic_facts),
+        module_attribution_facts: Some(module_attribution_facts),
+        module_package_identity_facts: Some(module_package_identity_facts),
+        module_inspection_facts: Some(module_inspection_facts),
+        nested_relation_facts: Some(nested_relation_facts),
+        ..resolved
+    };
+    result.__post_init__()?;
+    Ok(std::sync::Arc::new(result))
 }
 
 /// py: `_project/model.py:2196`
@@ -4223,7 +4371,25 @@ pub fn _project_direct_relation_row_schema(
         let projection = _project_direct_field_projection(ast, item_id, &qualifier, fallback_path);
         if projection.status == Projection::Deferred {
             let Some(alias) = &item.alias else {
-                return deferred();
+                // Each output without a name is an error of its own, as beside a JOIN.
+                let unnamed = select_items.iter().filter(|item| {
+                    let expression = ast.get(**item).expression;
+                    _projection_output_name(ast, **item).is_none()
+                        && !matches!(
+                            expression,
+                            Expr::WindowExpr(_) | Expr::CollectRelationExpr(_)
+                        )
+                });
+                let diagnostics = unnamed
+                    .filter_map(|item| {
+                        pietto_semantic::semantic::relation_schemas::_unnamed_projection_diagnostic(
+                            ast,
+                            *item,
+                            pietto_semantic::semantic::model::CheckMode::Strict,
+                        )
+                    })
+                    .collect();
+                return result(None, diagnostics, Some(Reason::DeferredPhase48Behavior));
             };
             let adapted = adapt_project_row_expression_schema(
                 ast,
@@ -4936,9 +5102,13 @@ pub fn _resolve_project_type(
             kind,
             symbol,
             nested: None,
+            digits: Default::default(),
         })
     };
-    if _PROJECT_BUILTIN_TYPE_NAMES.contains(&name.as_str()) {
+    let replaced = pietto_semantic::semantic::catalog::REPLACEABLE_TYPE_NAMES
+        .contains(&name.as_str())
+        && catalog.type_symbols.contains_key(name);
+    if _PROJECT_BUILTIN_TYPE_NAMES.contains(&name.as_str()) && !replaced {
         return resolved(ProjectResolvedTypeKind::Builtin, None);
     }
     let Some(symbol) = catalog.type_symbols.get(name) else {
@@ -5073,6 +5243,7 @@ pub fn _classify_project_definition(
         D::Definition(Definition::FunctionDef(_)) => (N::Callable, K::Def),
         D::RelationshipTemplate(_) => (N::Callable, K::Relationship),
         D::ConstantDef(_) => (N::Callable, K::Constant),
+        D::ModelDef(_) => (N::Model, K::Model),
         // `raise AssertionError(f"Unsupported project definition: ...")`; a check block never
         // reaches a project's semantics (`check::admit_input` reads it apart, and the lineage's
         // import bindings are built without it).
@@ -5096,6 +5267,10 @@ pub fn _symbol_map<'a>(
         ProjectSymbolNamespace::Type => &mut catalog.type_symbols,
         ProjectSymbolNamespace::Relation => &mut catalog.relation_symbols,
         ProjectSymbolNamespace::Callable => &mut catalog.callable_symbols,
+        // `check` drops a module's models before its semantics (`_without_callable_items`).
+        ProjectSymbolNamespace::Model => {
+            unreachable!("a model never reaches the project's semantics")
+        }
     }
 }
 
@@ -5135,13 +5310,14 @@ pub fn _unknown_project_type_diagnostic(
     type_expr: pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::TypeExpr>,
 ) -> std::sync::Arc<pietto_diag::errors::Diagnostic> {
     let node = ast.get(type_expr);
-    std::sync::Arc::new(pietto_diag::errors::Diagnostic::new(
+    let diagnostic = std::sync::Arc::new(pietto_diag::errors::Diagnostic::new(
         "PIE-S2002",
         pietto_diag::errors::Severity::Error,
         format!("Unknown type: {}", node.name),
         span_location(&node.span, node.span.path.as_deref().cloned()),
         None,
-    ))
+    ));
+    pietto_semantic::semantic::expressions::with_type_hint(diagnostic, &node.name)
 }
 
 /// py: `_project/model.py:4170`
@@ -5202,13 +5378,20 @@ pub struct CompiledProjectInput {
     pub bundle: std::sync::OnceLock<
         std::sync::Arc<pietto_project_base::_project::project_compiled_schema::QueryBundle>,
     >,
+    /// Set where rule set `v2` changed the program that the root was compiled from.
+    pub changed: std::sync::OnceLock<()>,
+    /// The characters of each MySQL `concat` and `replace` of the query itself (`_written_texts`).
+    pub texts: std::sync::OnceLock<
+        std::collections::HashMap<
+            pietto_project_base::_project::project_compiled_schema::Address,
+            i128,
+        >,
+    >,
     /// Port `DescriptionCheck` (crate-dag 4.2): `verify_description` of `pietto-compiled`, held
     /// by the root its builder makes so every `verify()` caller needs no context.
     pub check: std::sync::Arc<dyn crate::ports::DescriptionCheck>,
-    pub records: indexmap::IndexMap<
-        std::sync::Arc<pietto_project_base::_project::project_compiled_schema::Address>,
-        std::sync::Arc<pietto_project_base::_project::project_compiled_schema::Record>,
-    >,
+    pub records: pietto_project_base::_project::project_compiled_schema::Records,
+    pub proven: pietto_project_base::_project::project_verification_scope::Proven,
 }
 impl std::fmt::Debug for CompiledProjectInput {
     /// Without the records, which are long.
@@ -5246,38 +5429,32 @@ impl CompiledProjectInput {
         std::sync::Arc<Self>,
         pietto_project_base::_project::project_compiled_schema::SchemaError,
     > {
-        check.verify_description(&description)?;
-        let records = description
-            .records()
-            .map(|record| {
-                (
-                    std::sync::Arc::new(record.address.clone()),
-                    std::sync::Arc::new(record.clone()),
-                )
-            })
-            .collect();
+        let proven = pietto_project_base::_project::project_verification_scope::Proven::default();
+        proven.once("model._verify_compiled_input", || {
+            check.verify_description(&description)
+        })?;
+        let records = description.by_address();
         Ok(std::sync::Arc::new(Self {
             description,
             bundle: std::sync::OnceLock::new(),
+            changed: std::sync::OnceLock::new(),
+            texts: std::sync::OnceLock::new(),
             check,
             records,
+            proven,
         }))
     }
-    /// py: line 4261: run the complete description check, then the record-identity check; a
-    /// repeated check of this exact root inside one top-level call relies on the completed one.
+    /// py: line 4261: run the complete description check, then the record-identity check, once
+    /// for this root: `new` ran them, so only a root that a test put together runs them here.
     ///
     /// # Errors
     /// As `_verify_compiled_input`.
     pub fn verify(
         self: &std::sync::Arc<Self>,
     ) -> Result<(), pietto_project_base::_project::project_compiled_schema::SchemaError> {
-        let subject: pietto_project_base::_project::project_verification_scope::Subject =
-            self.clone();
-        pietto_project_base::_project::project_verification_scope::once(
-            "model._verify_compiled_input",
-            &[subject],
-            || _verify_compiled_input(self),
-        )
+        self.proven.once("model._verify_compiled_input", || {
+            _verify_compiled_input(self)
+        })
     }
 }
 
@@ -5291,13 +5468,11 @@ pub fn _verify_compiled_input(
     use pietto_project_base::_project::project_compiled_schema::CompiledError;
     let description = &root.description;
     root.check.verify_description(description)?;
-    // shortcut: `root.records.get(r.address) is not r` compares by value (the records are
-    // immutable copies made at construction); identity only differs for a hand-built root.
     if root.records.len() != description.records().count()
         || description.records().any(|record| {
             root.records
                 .get(&record.address)
-                .is_none_or(|kept| **kept != *record)
+                .is_none_or(|kept| !std::ptr::eq(&**kept, record))
         })
     {
         return Err(CompiledError::new("COMPILED_INPUT_CHANGED").into());

@@ -2,12 +2,17 @@
 
 import json
 import re
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
+import _pietto_sql_check_project as check_project
 import _pietto_sql_emission as probe
 import _pietto_sql_emission_public as emission_public
+import _pietto_sql_emission_state as emission_state
 import pytest
 from _pietto_sql_emission_document import MYSQL_HINT
+from pietto.compiler import compile_sql
 
 
 TARGETS = ("postgres", "mysql")
@@ -46,6 +51,87 @@ def test_signed_minimum_survives_predicate_and_replay(tmp_path, target, policy):
     assert f">= CAST(-9223372036854775808 AS {physical})" in document["sql"]
     assert document["fixed_values"] == document["parameter_uses"] == []
     assert _verify_execution_replay(tmp_path, target, "query", policy).slots == ()
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_the_abs_of_none_is_a_decimal(tmp_path, target):
+    """A database gives the abs of a bare NULL in binary64, and then the value beside it."""
+    body = """query result:
+    from rows
+    select id, a = coalesce(abs(None), money), b = money if id > 0 else abs(None)
+"""
+    _, data = emit(tmp_path, target, body)
+    document = json.loads(data)
+    assert document["status"] == "VERIFIED", document
+    absent = {
+        "postgres": "abs(CAST(NULL AS pg_catalog.numeric))",
+        "mysql": "ABS(CAST(NULL AS DECIMAL))",
+    }[target]
+    assert document["sql"].count(absent) == 2
+    _verify_execution_replay(tmp_path, target, "query")
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    ("value", "carrier"),
+    [
+        ("1", "SIGNED)"),
+        ("money", "DECIMAL)"),
+        ("Float(1)", "DOUBLE)"),
+        ("True", "SIGNED)"),
+        ('"a"', "CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_0900_bin"),
+    ],
+)
+def test_a_nullif_of_none_has_the_type_of_its_second_value(
+    tmp_path, target, value, carrier
+):
+    """MySQL types a NULLIF as its first value: it computes with a bare NULL in binary64, and gives
+    it no collation."""
+    body = f"""query result:
+    from rows
+    select id, a = nullif(None, {value})
+"""
+    _, data = emit(tmp_path, target, body)
+    document = json.loads(data)
+    assert document["status"] == "VERIFIED", document
+    first = "NULL" if target == "postgres" else f"CAST(NULL AS {carrier}"
+    assert f"NULLIF({first}, " in document["sql"]
+    # The replay proves no range from a None.
+    if carrier != "SIGNED)":
+        _verify_execution_replay(tmp_path, target, "query")
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    ("value", "product"),
+    [
+        ("round(avg(money) + max(id), 2)", "CAST({} AS DECIMAL(19, 0)) * "),
+        ("round(max(id) - avg(money), 1)", "CAST({} AS DECIMAL(19, 0)) * "),
+        (
+            'round(avg(money), -12, "floor")',
+            "(CAST(JSON_VALUE({}, _utf8mb4'$[1]' RETURNING SIGNED ERROR ON ERROR)"
+            " AS DECIMAL(19, 0)) * 1000000000000)",
+        ),
+        (
+            'round(max(id) - avg(money), -9, "ceiling")',
+            "CAST({} AS DECIMAL(19, 0)) * JSON_VALUE(",
+        ),
+        ('round(avg(money), -2, "floor")', " ERROR ON ERROR) * 100)"),
+    ],
+)
+def test_what_multiplies_the_count_of_an_average_is_a_decimal(
+    tmp_path, target, value, product
+):
+    """Their product as two integers left 64 bits. PostgreSQL carries the count as a numeric."""
+    _, data = emit(
+        tmp_path, target, f"query result:\n    from rows\n    select v = {value}\n"
+    )
+    document = json.loads(data)
+    assert document["status"] == "VERIFIED", document
+    parts = product.split("{}")
+    if target == "mysql":
+        assert re.search(r"`t1`\.`c\d`".join(map(re.escape, parts)), document["sql"])
+    _verify_execution_replay(tmp_path, target, "query")
 
 
 @pytest.mark.parametrize("target", TARGETS)
@@ -208,7 +294,7 @@ def test_joined_string_agg_preserves_delimiters_and_order_keys(
     ) in doc["sql"]
     # Only the WHERE literal binds. The delimiter stays in the aggregate.
     assert (
-        """string_agg("t1"."c7", CAST(E'\\054' AS pg_catalog.text) """
+        """string_agg("t1"."c7", CAST(',' AS pg_catalog.text) """
         'COLLATE "C" ORDER BY "t1"."c0" ASC)'
     ) in doc["sql"]
     expected = ("Int",) if policy == "bind_safe_literals" else ()
@@ -229,7 +315,8 @@ def test_a_mysql_decimal_expression_has_one_type_for_every_int_storage(
     _, data = probe.compile_case(tmp_path, source, probe.encoded(contract), policy)
     result = json.loads(data)
     assert result["status"] == "VERIFIED"
-    assert result["sql"].count("?") == (2 if policy == "bind_safe_literals" else 0)
+    # An Int beside a Decimal gives its digits to the type, so none is bound.
+    assert result["fixed_values"] == result["parameter_uses"] == []
     assert emission_public.decode_public(data) == result
     fields = [c["representation"] for c in result["columns"][1:]]
     # An Int field has 19 digits and the literal the ones it writes.
@@ -248,11 +335,8 @@ def test_a_mysql_decimal_expression_has_one_type_for_every_int_storage(
             kind="my_decimal", precision=precision, scale=scale
         )
         assert field["domain"] == dict(kind="decimal", precision=precision, scale=scale)
-    # Binary arithmetic retains the semantic unknown. Signs preserve the
-    # source's declared nullability, and both map to nullable Arrow fields.
-    assert [field["nullable"] for field in fields] == ["unknown"] * 4 + [True, True] + [
-        "unknown"
-    ] * 2
+    # Each output reads a column that may be None.
+    assert [field["nullable"] for field in fields] == [True] * 8
 
 
 @pytest.mark.parametrize(
@@ -272,7 +356,7 @@ def test_a_mysql_decimal_product_past_its_type_fails_instead_of_a_clamp(
     )
     # MySQL's CAST gives the largest value of a type for a larger one, and
     # JSON_VALUE fails there.
-    returning = f"'$' RETURNING DECIMAL({product},{scale}) ERROR ON ERROR)"
+    returning = f"_utf8mb4'$' RETURNING DECIMAL({product},{scale}) ERROR ON ERROR)"
     assert result["sql"].count(f" AS JSON), {returning}") >= 1
     assert emission_public.decode_public(data) == result
 
@@ -365,11 +449,11 @@ def test_mysql_checks_even_unread_decimal_declarations(tmp_path):
         ("bind_safe_literals", (38, 4), (38, 38, 38)),
     ),
 )
-def test_a_mysql_decimal_meets_an_int_parameter_and_a_bound_literal(
+def test_a_mysql_decimal_meets_an_int_parameter_and_a_literal(
     tmp_path, policy, digits, precisions
 ):
-    """An Int parameter has 19 digits; a bound literal, one that the policy sends, has
-    the ones it writes. Neither is written twice where the result may pass its type."""
+    """An Int parameter has 19 digits; a literal has the ones it writes, and beside a
+    Decimal each policy writes it. Neither stands twice where the result may pass its type."""
     source, contract = probe.mysql_decimal_sum(*digits)
     source = source.replace("query result:", "query result(factor: Int):").replace(
         "total = sum(money)",
@@ -381,8 +465,8 @@ def test_a_mysql_decimal_meets_an_int_parameter_and_a_bound_literal(
     _, data = probe.compile_case(tmp_path, source, probe.encoded(contract), policy)
     result = json.loads(data)
     assert result["status"] == "VERIFIED", result["blockers"]
-    bound = policy == "bind_safe_literals"
-    assert result["sql"].count("CAST(? AS SIGNED)") == 2 + bound
+    assert result["sql"].count("CAST(? AS SIGNED)") == 2
+    assert result["sql"].count("12") == 1
     assert (
         tuple(c["representation"]["storage"]["precision"] for c in result["columns"])
         == precisions
@@ -403,7 +487,7 @@ def test_mysql_decimal_round_anchors_scale_and_float_round_handles_ties(
     assert sql.count("CAST(ROUND(") == 4
     assert sql.count("TRUNCATE(") == 9
     assert sql.count("(-CAST(2.5e0 AS DOUBLE))") == 5
-    assert sql.count("(+CAST(3.5e0 AS DOUBLE))") == 5
+    assert sql.count("CAST(3.5e0 AS DOUBLE)") == 5
     assert emission_public.decode_public(data) == result
     # The scale is structural, even in a bind-safe query.
     assert "?" not in sql
@@ -422,7 +506,7 @@ def test_mysql_decimal_round_anchors_scale_and_float_round_handles_ties(
 @pytest.mark.parametrize("policy", ("preserve_literals", "bind_safe_literals"))
 def test_mysql_float_round_reuses_one_literal_site(tmp_path, policy):
     source, contract = probe.mysql_rounding(policy)
-    source = source.replace("round(ratio)", "round(1.5)")
+    source = source.replace("round(ratio)", "round(Float(1.5))")
     _, data = probe.compile_case(tmp_path, source, probe.encoded(contract), policy)
     result = emission_public.decode_public(data)
     assert result["status"] == "VERIFIED"
@@ -521,6 +605,9 @@ FLOAT_VALUES = (
     "+ratio",
     "-(ratio * 2.0) - ratio",
     "ratio / ratio",
+    "id * ratio",
+    "ratio - (id + 1)",
+    "ratio / id",
 )
 
 
@@ -649,9 +736,12 @@ def test_the_page_s_ways_to_divide_by_a_parameter_emit_on_mysql(tmp_path):
     page = (Path(__file__).parents[1] / "docs/language.md").read_text(encoding="utf-8")
     section = page.partition('<a id="float-division"></a>')[2]
     section = section.partition('<a id="int-division"></a>')[0]
-    examples = re.findall(r"```pietto PIE[^\n]*\n(query \w+(.*?))```", section, re.S)
+    blocks = re.findall(r"^```pietto PIE.*?^```", section, re.S | re.M)
+    examples = [re.search(r"^query \w+(.*)```", block, re.S | re.M) for block in blocks]
     assert len(examples) == 2
-    for number, (_, rest) in enumerate(examples):
+    for number, example in enumerate(examples):
+        assert example is not None
+        rest = example[1]
         body = re.sub(r"\by\b", "ratio", rest).replace("samples", "rows")
         assert _refusal(tmp_path, str(number), f"query result{body}", BIND) is None
 
@@ -671,13 +761,15 @@ def test_the_page_s_ways_to_divide_by_a_parameter_emit_on_mysql(tmp_path):
 def test_a_mysql_float_guard_in_an_on_reads_a_literal_from_a_table(
     tmp_path, operator, written, way
 ):
-    two = "table two:\n    from rows\n    select id, ratio, s = 2.0\n\n"
+    two = "table two:\n    from rows\n    select id, ratio, s = Float(2.0)\n\n"
     head = f"{OTHER}{two}query result:\n"
     body = JOIN_ON.format("left").format("other", written.format(operator))
     refused = _refusal(tmp_path, "written", head + body, BIND)
     assert refused is not None
     assert refused[0] == PARAMETER_OPERAND
-    assert "A literal can also be a column of a table" in refused[1]
+    assert (
+        "A literal can also be a column of a table, as `s = Float(2.0)`" in refused[1]
+    )
     body = JOIN_ON.format("left").format("two", way.format(operator))
     assert _refusal(tmp_path, "way", head + body, BIND) is None
 
@@ -697,10 +789,10 @@ CAPTURED = """{} {}:
 @pytest.mark.parametrize(
     ("read", "head"),
     [
-        ("2.0 if id in ids else 1.0", SELECTED),
-        ("2.0 if any(e.id > rows.id for e in other) else 1.0", SELECTED),
+        ("Float(2.0) if id in ids else 1.0", SELECTED),
+        ("Float(2.0) if any(e.id > rows.id for e in other) else 1.0", SELECTED),
         ("scalar top.h", CAPTURED),
-        ("2.0 if exists top else 1.0", CAPTURED),
+        ("Float(2.0) if exists top else 1.0", CAPTURED),
     ],
 )
 def test_a_mysql_float_guard_repeats_no_test_of_a_relation(
@@ -991,7 +1083,10 @@ def test_a_mysql_quotient_where_no_let_names_its_operand_reads_an_earlier_query(
         named = document("let", target, qualify.format(lets, "part", one), "rows")
         if operand == "low" and not joined:
             (unknown,) = named["diagnostics"]
-            assert unknown["message"] == "Unknown QUALIFY reference: part"
+            assert unknown["message"] == (
+                "Unknown QUALIFY reference: part; select the windows in a `let` block, and "
+                "write this test in the `where` of the query that reads it"
+            )
         else:
             assert named["status"] == "VERIFIED"
         for name, body, source in (
@@ -1002,15 +1097,91 @@ def test_a_mysql_quotient_where_no_let_names_its_operand_reads_an_earlier_query(
             assert document(name, target, body, source)["status"] == "VERIFIED", name
 
 
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    ("value", "output", "place"),
+    [
+        ("n", "", "a `let` block"),
+        ("any(m.id > rows.id for m in rows)", "", "an earlier query"),
+        ("any(m.id > rows.id for m in rows)", "shown = late, ", "an earlier query"),
+        # A `let` block stands in no query with an `any(...)`, and no table reads `n`.
+        ("any(m.id == n for m in rows)", "", "an earlier query"),
+    ],
+    ids=["parameter", "any", "output", "both"],
+)
+def test_the_way_past_a_let_that_qualify_does_not_read_is_emitted(
+    tmp_path, target, value, output, place
+):
+    """The message of each such `let` names a program that Pietto accepts."""
+    header = "(n: Int)" if value == "n" or "== n" in value else ""
+    policy = "bind_safe_literals" if header else "preserve_literals"
+    name = "shown" if output else "late"
+    test = f"r < {name}" if value == "n" else f"{name} and r < 9"
+    windows = "from rows\n{0}select id, {1}r = row_number() window(order by id)\n"
+
+    def document(directory, body):
+        (tmp_path / directory).mkdir()
+        return json.loads(emit(tmp_path / directory, target, body, policy)[1])
+
+    query = windows.format(f"    let late = {value}\n    ", output)
+    refused = document(
+        "refused", f"query result{header}:\n    {query}    qualify {test}\n"
+    )
+    assert [found["message"] for found in refused["diagnostics"]] == [
+        f"Unknown QUALIFY reference: {name}; select the windows in {place}, and write "
+        "this test in the `where` of the query that reads it"
+    ]
+    block = "`let`" in place
+    pad = " " * 8 if block else " " * 4
+    first = f"{pad}{windows.format(pad, '')}"
+    head = f"query result{header}:\n"
+    head = f"{head}    let e:\n{first}" if block else f"table e:\n{first}{head}"
+    value = value.replace("rows.id", "e.id")
+    test = test.replace("shown", "late")
+    way = f"{head}    from e\n    let late = {value}\n    where {test}\n    select id, r\n"
+    assert document("way", way)["status"] == "VERIFIED"
+
+
+@pytest.mark.parametrize("place", ["where", "window", "named"])
+def test_the_way_past_a_let_where_the_windows_need_a_parameter(tmp_path, place):
+    """No earlier query has the parameter, so it holds the value of the `let` alone."""
+
+    def document(directory, body):
+        (tmp_path / directory).mkdir()
+        directory = tmp_path / directory
+        return json.loads(emit(directory, "postgres", body, "bind_safe_literals")[1])
+
+    where = "    where id > n\n" if place == "where" else ""
+    order = "" if place == "where" else "max(id, n), "
+    window = f"window(order by {order}id)"
+    named = f"    let over = {window}\n" if place == "named" else ""
+    over = "window over" if named else window
+    rest = f"{named}{where}    select id, r = row_number() {over}\n    qualify late and r < 9\n"
+    for name, value, way in [
+        (
+            "own",
+            "any(m.id > rows.id for m in rows)",
+            "; select the value of this `let` in an earlier query, and read its column",
+        ),
+        ("both", "any(m.id == n for m in rows)", ""),
+    ]:
+        query = f"query result(n: Int):\n    from rows\n    let late = {value}\n{rest}"
+        (refused,) = document(name, query)["diagnostics"]
+        assert refused["message"] == f"Unknown QUALIFY reference: late{way}"
+    table = "table e:\n    from rows\n    select id, late = any(m.id > rows.id for m in rows)\n"
+    way = document("way", f"{table}query result(n: Int):\n    from e\n{rest}")
+    assert way["status"] == "VERIFIED"
+
+
 # Relations that a query reads by `scalar`, `exists` or `in`, each read as a Float and
 # the check's refusal of it in a row `let`.
 _RELATION_READS = "table big:\n    from rows\n    select most = max(ratio)\n"
 _RELATION_READS += "table some:\n    from rows\n    where ratio > 1.0\n    select id\n"
 _READS = {
     "scalar": ("scalar big.most", "PIE-S2348"),
-    "exists": ("1.0 if exists some else 2.0", "PIE-S2349"),
-    "in": ("1.0 if id in some else 2.0", "PIE-S2350"),
-    "not in": ("1.0 if id not in some else 2.0", "PIE-S2350"),
+    "exists": ("Float(1.0) if exists some else 2.0", "PIE-S2349"),
+    "in": ("Float(1.0) if id in some else 2.0", "PIE-S2350"),
+    "not in": ("Float(1.0) if id not in some else 2.0", "PIE-S2350"),
 }
 
 
@@ -1063,13 +1234,8 @@ def test_a_mysql_float_quotient_over_a_relation_read_names_the_earlier_query(
 @pytest.mark.parametrize("target", TARGETS)
 @pytest.mark.parametrize("joined", (False, True))
 @pytest.mark.parametrize("read", (None, *_READS))
-def test_a_key_that_names_a_computed_output_names_the_ways_that_emit(
-    tmp_path, target, joined, read
-):
-    """A project cannot order by such an output. PIE-S2102 names the earlier query, which
-    emits for each; the blocker's hint names the `let` too, which takes no relation read.
-    The expression written again as the key emits only where the SELECT also lists each
-    field that it reads."""
+def test_a_key_that_names_a_computed_output_emits(tmp_path, target, joined, read):
+    """A `let` takes no relation read, so there the output's name is the only key."""
     value, code = _READS[read] if read else ("lower(rows.text)", None)
     value = value.replace("if id", "if rows.id")
     join = "    let o = rows\n    left join o on o.id == rows.id\n" if joined else ""
@@ -1080,31 +1246,14 @@ def test_a_key_that_names_a_computed_output_names_the_ways_that_emit(
         directory.mkdir()
         return json.loads(emit(directory, target, _RELATION_READS + body)[1])
 
-    select = f"    select k = rows.id, out = {value}"
-    refused = document("output", query.format(f"{select}\n    order by out\n"))
-    if joined:
-        (told,) = refused["diagnostics"]
-        assert told["code"] == "PIE-S2102"
-        told = told["message"]
-        assert "bind" not in told
-    else:
-        (told,) = refused["blockers"]
-        assert told["subject"]["detail"] == "order_by_evidence_missing"
-        told = told["suggestion"]
-        assert "a `let` name" in told
-    assert "an earlier query" in told and "restate" not in told
+    select = f"    select k = rows.id, out = {value}\n    order by out, k\n"
+    assert document("output", query.format(select))["status"] == "VERIFIED"
     named = f"    let v = {value}\n    select k = rows.id, out = v\n    order by v\n"
     named = document("let", query.format(named))
     if code is None:
         assert named["status"] == "VERIFIED"
-        for listed, status in (("", "BLOCKED"), (", rows.text", "VERIFIED")):
-            body = f"{select}{listed}\n    order by {value}\n"
-            assert document(f"again{listed}", query.format(body))["status"] == status
     else:
         assert named["diagnostics"][0]["code"] == code
-    earlier = query.format(f"{select}\n").replace("query result", "table t")
-    body = "query result:\n    from t\n    select k, out\n    order by out, k\n"
-    assert document("earlier", earlier + body)["status"] == "VERIFIED"
 
 
 MYSQL_INT_ZERO = "CAST(9223372036854775807 AS SIGNED) + CAST(5 AS SIGNED)"
@@ -1413,6 +1562,26 @@ def test_mysql_tests_what_a_relation_keeps_before_its_values(
     _verify_execution_replay(tmp_path, "mysql", "query")
 
 
+@pytest.mark.parametrize("tests", [1, 2, 3, 4])
+def test_mysql_stores_a_relation_for_the_size_of_the_guards_above_it(tmp_path, tests):
+    """The guards alone make the statement too large for one SELECT, and none is left once MySQL
+    stores the JOIN. The verifier asks no other reason for that LIMIT."""
+    values = "".join(
+        f" and 100 / (coalesce(o.c, 0) * {factor}) > 0"
+        for factor in range(2, 2 + tests)
+    )
+    body = (
+        "query f:\n    from rows\n    where id != 3\n    select n = id, c = 100 / id, e = 7 / id\n"
+        "query g:\n    union all f, f\n"
+        "query result:\n    from rows\n    let o = g\n    left join o on o.c > 0\n"
+        f"    where o.e > 1{values}\n    select rows.id, e = o.e\n"
+    )
+    _, data = emit(tmp_path, "mysql", body)
+    document = json.loads(data)
+    assert document["status"] == "VERIFIED"
+    assert (" LIMIT 18446744073709551615" in document["sql"]) is (tests > 2)
+
+
 @pytest.mark.parametrize("later", ["inner", "left", "right", "full", "cross"])
 @pytest.mark.parametrize("filtered", [False, True])
 def test_mysql_asks_in_an_on_only_what_is_joined_before_it(tmp_path, later, filtered):
@@ -1530,7 +1699,8 @@ WINDOW = (
             0,
         ),
         (f"{WINDOW}rank() window(partition by v, c, id order by id)\n", 1, 1),
-        (f"{WINDOW}rank() window(partition by c order by id)\n", 0, 0),
+        # `id` has the value of the key `c`, by which MySQL knows it.
+        (f"{WINDOW}rank() window(partition by c order by id)\n", 0, 1),
         (
             "query h:\n    from g\n    select id, c, v\n    order by id\n    limit 5\n",
             0,
@@ -1544,6 +1714,8 @@ def test_mysql_guards_a_value_below_a_relation_that_it_stores(
     """MySQL pushes a condition on `h` to its rows, after the WHERE of `g`. It can read an index
     of `id` first, where only the first test needs another column."""
     values = "id, c = id, v = 100 / id" + ", ratio" * ("ratio" in stored)
+    # The SQL leaves out a window that no reader shows.
+    shown = "id, n" if stored.startswith(WINDOW) else "id"
     for where, tested, guarded in (
         ("flag", "v", value),
         ("flag", "c / id", of_columns),
@@ -1552,7 +1724,8 @@ def test_mysql_guards_a_value_below_a_relation_that_it_stores(
     ):
         body = (
             f"query g:\n    from rows\n    where {where}\n    select {values}\n"
-            f"{stored}query result:\n    from h\n    where {tested} > 5\n    select id\n"
+            f"{stored}query result:\n    from h\n    where {tested} > 5\n"
+            f"    select {shown}\n"
         )
         _, data = emit(tmp_path, "mysql", body)
         document = emission_public.decode_public(data)
@@ -1666,6 +1839,167 @@ def test_mysql_asks_a_let_with_a_capture_for_what_it_keeps(tmp_path):
     assert "`kept`" not in emission_public.decode_public(data)["sql"]
 
 
+ZERO, MORE = "(n = 0)", "(n > 0)"
+LEFT_OUT = f"CASE WHEN {ZERO} THEN NULL ELSE v END"
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    ("lets", "output", "value"),
+    [
+        ("", "0 if n == 0 else v", LEFT_OUT),
+        ("", "v if n != 0 else None", "CASE WHEN (n <> 0) THEN v END"),
+        ("    let w = v + v\n", "0 if n == 0 else w", LEFT_OUT),
+        ("    let zero = n == 0\n", "0 if zero else v", LEFT_OUT),
+        (
+            "",
+            "0 if n == 0 else (v if n > 0 else 7)",
+            f"CASE WHEN {ZERO} THEN NULL ELSE CASE WHEN {MORE} THEN v END END",
+        ),
+        (
+            "",
+            "(0 if n == 0 else v) + (v if n > 0 else 7)",
+            f"CASE WHEN CASE WHEN {ZERO} THEN NULL ELSE TRUE END OR "
+            f"CASE WHEN {MORE} THEN TRUE END THEN v END",
+        ),
+        ("", "(0 if n == 0 else v) + v", "v"),
+    ],
+)
+def test_a_let_that_only_branches_read_stands_under_their_tests(
+    tmp_path, target, lets, output, value
+):
+    """No server is bound to compute a let after the conditional that reads it. A test that is None
+    takes the second branch, so the let has a value there."""
+    body = (
+        f"query result:\n    from rows\n    let n = id % 5\n    let v = id / n\n{lets}"
+        f"    select id, r = {output}\n"
+    )
+    _, data = emit(tmp_path, target, body)
+    document = emission_public.decode_public(data)
+    assert document["status"] == "VERIFIED", document
+    sql = document["sql"].replace("CAST(0 AS pg_catalog.int8)", "0")
+    sql = sql.replace("CAST(0 AS SIGNED)", "0").replace('"', "`")
+    stage = sql.split("`p1` AS (SELECT ", 1)[1].split(" FROM `p0`", 1)[0]
+    found = re.sub(
+        r"`t1`\.`c\d+`(?= (?:=|<>|>) 0\) THEN (?:NULL|TRUE|\(|CASE))", "n", stage
+    )
+    before, _, after = value.partition("v")
+    assert before in found and f"{after} AS " in found, sql
+    assert ("NULL ELSE" in found) == ("NULL ELSE" in value), sql
+    _verify_execution_replay(tmp_path, target, "query")
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("place", ["test", "let", "filter"])
+def test_branch_guard_keeps_the_rows_of_an_any_apart(tmp_path, target, place):
+    seen = "any(other.id == rows.id and other.id == 0 for other in rows)"
+    later, test = {
+        "test": ("", seen),
+        "let": (f"    let zero = {seen}\n", "zero"),
+        "filter": ("    where any(other.id == rows.id for other in rows)\n", "id == 0"),
+    }[place]
+    body = (
+        "query result:\n    from rows\n    let v = 5 / id\n    let w = v + v\n"
+        f"{later}    select id, r = 0 if {test} else w\n"
+    )
+    _, data = emit(tmp_path, target, body)
+    doc = json.loads(data)
+    assert doc["status"] == "VERIFIED", doc
+    first = doc["sql"].split(") AS ", 1)[0]
+    assert " THEN NULL ELSE " in first, doc["sql"]
+    assert ("EXISTS (" in first) == (place != "filter")
+    _verify_execution_replay(tmp_path, target, "query")
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("test", ["flag", "id == {}"])
+def test_branch_guard_does_not_double_with_the_inner_arms(tmp_path, target, test):
+    body = "query result:\n    from rows\n    let v0 = 5 / id\n"
+    for i in range(12):
+        body += f"    let v{i + 1} = v{i} + 1 if {test.format(i)} else v{i} + 2\n"
+    body += "    select r = 0 if id == 0 else v12\n"
+    _, data = emit(tmp_path, target, body)
+    doc = json.loads(data)
+    assert doc["status"] == "VERIFIED", doc
+    first = doc["sql"].split(" FROM ", 1)[0]
+    assert " THEN NULL ELSE " in first
+    assert " OR " not in first
+    _verify_execution_replay(tmp_path, target, "query")
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("limit", ["artifact_bytes", "sql_bytes"])
+def test_branch_guard_can_be_left_out_to_fit_the_statement(tmp_path, target, limit):
+    body = "query result:\n    from rows\n    let v = 5 / id\n    select r = 0 if id == 0 else v\n"
+    item = probe.parameterized_fixture(
+        target, body, "preserve_literals", protocol=False
+    )
+    _, full = probe.compile_case(tmp_path / "full", item["source"], item["contract"])
+    sql = json.loads(full)["sql"]
+    assert " THEN NULL ELSE " in sql.split(" FROM ", 1)[0]
+    contract = json.loads(item["contract"])
+    size = len(full) if limit == "artifact_bytes" else len(sql.encode())
+    contract["environment"].append(
+        {"scope": "statement", "key": "resource_limits", "value": {limit: size - 1}}
+    )
+    _, limited = probe.compile_case(
+        tmp_path / "limited", item["source"], json.dumps(contract)
+    )
+    doc = json.loads(limited)
+    assert doc["status"] == "VERIFIED", doc
+    assert " THEN NULL ELSE " not in doc["sql"].split(" FROM ", 1)[0]
+    assert doc["sql"].partition(" FROM ")[2] == sql.partition(" FROM ")[2]
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("relation", [False, True])
+def test_branch_guard_keeps_the_outer_test_when_the_inner_reads_the_let(
+    tmp_path, target, relation
+):
+    """The inner test uses the doubled quotient. The outer test alone decides
+    whether any step of that chain is needed, including the quotient itself."""
+    if relation:
+        body = "query p0:\n    from rows\n    select id, v0 = 5 / id\n"
+        for i in range(1, 10):
+            body += (
+                f"query p{i}:\n    from p{i - 1}\n"
+                f"    select id, v{i} = v{i - 1} + v{i - 1}\n"
+            )
+        body += "query result:\n    from p9\n"
+    else:
+        body = "query result:\n    from rows\n    let v0 = 5 / id\n"
+        for i in range(1, 10):
+            body += f"    let v{i} = v{i - 1} + v{i - 1}\n"
+    body += "    let rate = 100 / v9\n    select r = 0 if id == 0 else (0 if v9 == 0 else rate)\n"
+    _, data = emit(tmp_path, target, body)
+    # The long chain can use a planning fence. Replay checks those CTEs too.
+    doc = json.loads(data)
+    assert doc["status"] == "VERIFIED", doc
+    first = doc["sql"].split(" FROM ", 1)[0]
+    assert " THEN NULL ELSE " in first, first
+    _verify_execution_replay(tmp_path, target, "query")
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    ("header", "zero", "policy"),
+    [
+        ("(zero: Int)", "zero", "preserve_literals"),
+        ("", "0", "bind_safe_literals"),
+    ],
+)
+def test_branch_guard_keeps_parameter_slots(tmp_path, target, header, zero, policy):
+    query = (
+        f"query result{header}:\n    from rows\n    let rate = 5 / id\n"
+        f"    select r = 1 if id == {zero} else rate\n"
+    )
+    item = probe.parameterized_fixture(target, query, policy)
+    _, data = probe.compile_case(tmp_path, item["source"], item["contract"], policy)
+    doc = emission_public.decode_public(data)
+    assert doc["status"] == "VERIFIED"
+    _verify_execution_replay(tmp_path, target, "query", policy)
+
+
 def test_mysql_tells_a_row_left_out_from_one_that_a_filter_removes(tmp_path):
     """MySQL merges `f` into the LEFT JOIN, and computes 100 / 0 for a row whose `flag` is
     false. A row left out has no `kept`, but the value of its reader."""
@@ -1679,7 +2013,7 @@ def test_mysql_tells_a_row_left_out_from_one_that_a_filter_removes(tmp_path):
     document = emission_public.decode_public(data)
     assert document["status"] == "VERIFIED"
     sql = document["sql"]
-    assert "(`m1`.`c0` IS NULL OR `m1`.`kept`) AS `kept` FROM" in sql
+    assert "(`m1`.`c1` IS NULL OR `m1`.`kept`) AS `kept` FROM" in sql
     assert "IF(`t0`.`kept`, (IF(COALESCE(`t0`.`c6`, CAST(1 AS SIGNED)) = 0 AND " in sql
     assert "CASE" not in sql
     _verify_execution_replay(tmp_path, "mysql", "query")
@@ -1692,6 +2026,12 @@ def test_mysql_tells_a_row_left_out_from_one_that_a_filter_removes(tmp_path):
             "add_months(d, n)",
             "> d",
             "DATE_ADD(`t1`.`c1`, INTERVAL `t1`.`c2` * 0 MONTH)",
+        ),
+        (
+            'date_trunc("week", d)',
+            "> d",
+            " WHEN 'week' THEN DATE_ADD(DATE '0001-01-01', INTERVAL"
+            " TIMESTAMPDIFF(WEEK, DATE '0001-01-01', `t1`.`c1`) WEEK) END",
         ),
         ('lpad(t, n, "0")', '!= "a"', "LEFT(`t1`.`c3`, `t1`.`c2` * 0)"),
         ("m * m * m * m * m", "> 1", " * `t1`.`c4`) * 0 AS DECIMAL(38,10))"),
@@ -1717,24 +2057,240 @@ def test_mysql_has_no_warning_for_a_row_that_a_filter_removes(
     _, data = probe.temporal_case(
         tmp_path, "mysql", body, fields=fields, entry=relations
     )
-    # The reader takes no `add_months` and no guarded `lpad`.
+    # The reader takes no `add_months`, no week and no guarded `lpad`.
     read = emission_public.decode_public if value.startswith("m") else json.loads
     document = read(data)
     assert document["status"] == "VERIFIED"
     sql = document["sql"]
-    assert sql.count(other) == 2 and f"{other} AS `bare4`" in sql
-    # The test of a guard reads `v`, not `bare4`, which has another value.
+    assert sql.count(other) == 2 and re.search(re.escape(other) + " AS `bare[34]`", sql)
+    # The test of a guard reads `v`, not its bare column, which has another value.
     assert "`t0`.`kept` IS TRUE AND (`t0`.`c8` " in sql
     zeros = (
         "THEN (CAST(100 AS SIGNED) * 0 + `t3`.`c7` * 0) ELSE (CAST(100 AS SIGNED) * 0"
     )
-    assert f"CASE WHEN (`t3`.`bare9` IS NOT NULL) {zeros}" in sql
+    assert f"CASE WHEN (`t3`.`bare4` IS NOT NULL) {zeros}" in sql
     _verify_execution_replay(tmp_path, "mysql", "table")
     if read is not json.loads:
         for changed in (other.replace(" * 0", zero) for zero in ("    ", " * 1")):
             text = sql.replace(other, changed, 1)
             with pytest.raises(ValueError, match="a row that is not kept"):
                 emission_public.decode_public(probe.encoded({**document, "sql": text}))
+
+
+TESTS_FIRST = (
+    "query g:\n    from rows\n    where id != 0 and 100 / id > 5\n    select n = id\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("body", "guarded"),
+    [
+        # A reader compares the column of the first test with one of another table.
+        *(
+            (
+                f"{TESTS_FIRST}query result:\n    from rows\n"
+                f"    {join} join g on g.n == rows.id\n    select id = rows.id\n",
+                1,
+            )
+            for join in ("inner", "left", "right", "full")
+        ),
+        (
+            f"{TESTS_FIRST}query result:\n    from rows\n    where id in g\n    select id\n",
+            1,
+        ),
+        # The ON, the predicate or the relation itself does.
+        (
+            "query result:\n    from rows\n    let o = rows\n    inner join o on "
+            "o.id == rows.id and o.id != 0 and 100 / o.id > 5\n    select id = o.id\n",
+            1,
+        ),
+        (
+            "query result:\n    from rows\n    let o = rows\n    left join o on "
+            "o.id == rows.id and o.id != 0 and 100 / o.id > 5\n    select id = rows.id\n",
+            1,
+        ),
+        (
+            "query result:\n    from rows\n    where any(o.id == rows.id and o.id != 0 "
+            "and 100 / o.id > 5 for o in rows)\n    select id\n",
+            1,
+        ),
+        (
+            "query result:\n    from rows\n    let o = rows\n    cross join o\n"
+            "    where o.id == rows.id and o.id != 0 and 100 / o.id > 5\n    select id = o.id\n",
+            1,
+        ),
+        # The value reads such a column: MySQL can compute it before a test of another.
+        (
+            "query result:\n    from rows\n    let o = rows\n    inner join o on o.id == rows.id\n"
+            "    where len(o.text) < 3 and 100 / o.id > 5\n    select id = o.id\n",
+            1,
+        ),
+        # MySQL finds an equality here too, but not where no `not` makes one.
+        *(
+            (
+                "query result:\n    from rows\n    let o = rows\n    cross join o\n"
+                f"    where {test} and o.id != 0 and 100 / o.id > 5\n    select id = o.id\n",
+                guarded,
+            )
+            for test, guarded in (
+                ("not (o.id != rows.id)", 1),
+                ("not (o.id != rows.id or rows.text is None)", 1),
+                ("o.id in (rows.id)", 1),
+                ("not (o.id not in (rows.id))", 1),
+                ("not not (o.id != rows.id)", 0),
+                ("o.id not in (rows.id)", 0),
+                ("o.id in (rows.id, 7)", 0),
+                # Its parser drops a unary plus, but no other operator.
+                ("+o.id == rows.id", 1),
+                ("not (rows.id != ++o.id)", 1),
+                ("o.id in (+rows.id)", 1),
+                ("-o.id == rows.id", 0),
+            )
+        ),
+        # MySQL tests the parts of a `not (... or ...)` one after the other too.
+        *(
+            (
+                "query result:\n    from rows\n    let o = rows\n    inner join o on "
+                f"o.id == rows.id and not ({parts})\n    select id = o.id\n",
+                guarded,
+            )
+            for parts, guarded in (
+                ("o.id == 0 or 100 / o.id <= 5", 1),
+                ("not (o.id != 0 and 100 / o.id > 5)", 1),
+                ("100 / o.id <= 5 or o.id == 0", 0),
+            )
+        ),
+        # The tested column equals one of its own table, and that one of another table.
+        *(
+            (
+                "query h:\n    from rows\n    select id, text, n = len(text)\n"
+                "query g:\n    from h\n    where id == n and id != 0 and 100 / id > 5\n"
+                "    select id, text\n"
+                f"query result:\n    from rows\n    {join}\n    select id = rows.id\n",
+                guarded,
+            )
+            for join, guarded in (
+                ("inner join g on g.text == rows.text", 1),
+                ("cross join g", 0),
+            )
+        ),
+        # MySQL has no other table for the test, or it stands behind the value.
+        (f"{TESTS_FIRST}query result:\n    from g\n    select n\n", 0),
+        (
+            f"{TESTS_FIRST.replace('n = id', 'n = id, id')}query result:\n    from rows\n"
+            "    let r = rows\n    cross join g\n    left join r on r.id == rows.id\n"
+            "    select id = rows.id, n = g.n\n",
+            0,
+        ),
+        (
+            f"{TESTS_FIRST.replace('id != 0 and 100 / id > 5', '100 / id > 5 and id != 0')}"
+            "query result:\n    from rows\n    inner join g on g.n == rows.id\n"
+            "    select id = rows.id\n",
+            0,
+        ),
+    ],
+)
+def test_mysql_guards_a_value_behind_a_test_that_can_move(tmp_path, body, guarded):
+    """MySQL can test `id != 0` on the other column of `g.n == rows.id`, and then reads the
+    table of `g` by the quotient alone (b-oldrows/d/eq.py, 8.4.13.1: error 1690)."""
+    assert _guards(tmp_path, body) == guarded
+
+
+def _guards(tmp_path, body):
+    """How many values of a verified project's SQL stand under a guard."""
+    _, data = emit(tmp_path, "mysql", body)
+    document = emission_public.decode_public(data)
+    assert document["status"] == "VERIFIED"
+    roles = [item["role"] for item in document["ranges"]]
+    assert roles.count("kept_open") == roles.count("kept_close")
+    _verify_execution_replay(tmp_path, "mysql", "query")
+    return roles.count("kept_open")
+
+
+STORED = "query g:\n    from rows\n    select id, text, n = count() window(partition by id)\n"
+GROUPED = "query g:\n    from rows\n    group by id\n    select id, n = count()\n"
+COMPUTED = "query g:\n    from rows\n    select id, v = id * 2, w = 100 / (id * 2)\n"
+
+
+@pytest.mark.parametrize(
+    ("body", "guarded"),
+    [
+        # MySQL pushes the second test into the relation, on whose key it is, and not the first.
+        (f"{STORED}query result:\n    from g\n    where n < 3 and 100 / id > 5\n", 1),
+        (f"{GROUPED}query result:\n    from g\n    where n < 3 and 100 / id > 5\n", 1),
+        (
+            f"{STORED}query result:\n    from g\n    where not (n >= 3 or 100 / id <= 5)\n",
+            1,
+        ),
+        (
+            f"{STORED}query result:\n    from rows\n"
+            "    where any(o.id == rows.id and o.n < 3 and 100 / o.id > 5 for o in g)\n",
+            1,
+        ),
+        # The key has another name than the output, or is computed as that is.
+        *(
+            (
+                f"query h:\n    from rows\n    select v = {v}, m = {m}\n"
+                "query g:\n    from h\n    select id = v, n = count() window(partition by m)\n"
+                "query result:\n    from g\n    where n < 3 and 100 / id > 5\n",
+                guarded,
+            )
+            for v, m, guarded in (
+                ("id", "id", 1),
+                ("id * 2", "id * 2", 1),
+                ("id", "text", 0),
+            )
+        ),
+        (
+            f"{STORED}query h:\n    from g\n    select id, n, w = 100 / id\n"
+            "query result:\n    from h\n    where n < 3 and w > 5\n",
+            1,
+        ),
+        (
+            "query result:\n    from rows\n    select id, n = count() window(partition by id)\n"
+            "    qualify n < 3 and 100 / id > 5\n",
+            1,
+        ),
+        # It puts the 1 in place of `v` in the first test, and drops that.
+        *(
+            (
+                f"{COMPUTED}query result:\n    from g\n    where v != 0 and {test}\n",
+                guarded,
+            )
+            for test, guarded in (
+                ("100 / v > 5 and v == 1", 1),
+                ("w > 5 and v in (1)", 1),
+                ("w > 5 and not (v != 1)", 1),
+                ("w > 5 and v == id and id == 1", 1),
+                ("w > 5 and same_value(v, 1)", 1),
+                ("w > 5 and 1 <= v <= 1", 1),
+                ("w > 5 and 1 <= v <= 5", 0),
+                ("w > 5 and any(o.id == g.id and g.v == 1 for o in rows)", 1),
+                ("w > 5 and v in (1, 2)", 0),
+                ("v == 1 and w > 5", 0),
+                ("w > 5", 0),
+            )
+        ),
+        (
+            f"{COMPUTED}query result:\n    from g\n    where id != 0 and 100 / id > 5 and id == v\n",
+            1,
+        ),
+        # Here MySQL makes the tests in their order.
+        (f"{STORED}query result:\n    from g\n    where id != 0 and 100 / id > 5\n", 0),
+        (
+            "query result:\n    from rows\n    where id != 0 and 100 / id > 5 and id == 1\n",
+            0,
+        ),
+    ],
+)
+def test_mysql_guards_a_value_whose_test_it_makes_without_an_earlier_one(
+    tmp_path, body, guarded
+):
+    """Error 1690 for a row that the earlier test removes (sweepq3-check2/min4.py, r3k/forms3.py)."""
+    has_select = "qualify" in body
+    assert (
+        _guards(tmp_path, body + ("" if has_select else "    select id\n")) == guarded
+    )
 
 
 def test_mysql_guards_nothing_in_the_test_of_a_guard(tmp_path):
@@ -1860,7 +2416,7 @@ def test_mysql_keys_the_windows_of_each_relation_by_what_that_one_keeps(tmp_path
         f"query g:\n{joined.format('    where o.text > rows.text' + chr(10))}{window.format('rows.id, o.id')}"
         f"query h:\n{joined.format('')}{window.format('rows.id')}"
         "query result:\n    from g\n    inner join h on g.id == h.id\n"
-        "    where g.c / g.b > 5\n    select g.id, h.n\n"
+        "    where g.c / g.b > 5\n    select g.id, g.n, m = h.n\n"
     )
     _, data = emit(tmp_path, "mysql", body)
     document = emission_public.decode_public(data)
@@ -1871,15 +2427,16 @@ def test_mysql_keys_the_windows_of_each_relation_by_what_that_one_keeps(tmp_path
 
 
 def test_mysql_tells_of_no_more_sets_of_tables_than_a_join_can_have(tmp_path):
-    """Relations that each join the last one to itself doubled them: eleven took minutes."""
+    """Relations that each join the last one to itself doubled them: eleven took minutes. MySQL
+    takes seven."""
     body = "query r0:\n    from rows\n    where flag\n    select id, v = 100 / id\n"
-    for i in range(10):
+    for i in range(7):
         body += (
             f"query r{i + 1}:\n    from r{i}\n    let o = r{i}\n"
             f"    inner join o on o.id == r{i}.id\n    where r{i}.id > {i}\n"
             f"    select r{i}.id, v = o.v\n"
         )
-    body += "query result:\n    from r10\n    where v > 5\n    select id\n"
+    body += "query result:\n    from r7\n    where v > 5\n    select id\n"
     _, data = emit(tmp_path, "mysql", body)
     document = json.loads(data)
     assert document["status"] == "VERIFIED"
@@ -1920,13 +2477,13 @@ def test_mysql_asks_a_sum_window_for_what_its_derived_table_keeps(tmp_path):
     body = (
         "query g:\n    from rows\n    where flag\n    select id, c = id, v = id\n"
         f"{WINDOW}sum(id) window(partition by c, id)\n"
-        "query result:\n    from h\n    where c / id > 5\n    select id\n"
+        "query result:\n    from h\n    where c / id > 5\n    select id, n\n"
     )
     _, data = emit(tmp_path, "mysql", body)
     document = json.loads(data)
     assert document["status"] == "VERIFIED"
     (table,) = re.findall(
-        r", `kept`\) AS \((SELECT .* OVER .*?`p1` AS `s1`\) AS `s1`)\)", document["sql"]
+        r" AS \((SELECT [^()]*.* OVER .*?`p1` AS `s1`\) AS `s1`)\)", document["sql"]
     )
     assert table.count("`s1`.`kept` AS `kept`") == 2
 
@@ -2204,12 +2761,19 @@ def test_mysql_lower_and_upper_write_over_a_copy_of_a_computed_column(tmp_path, 
     text, y, k = (f"`t3`.`c{index}`" for index in (2, 5, 6))
     tested = y.replace("t3", "t2")
     assert f" WHERE ({_raised(tested)} <> {tested})) SELECT " in doc["sql"]
+    trimmed, filled = f"TRIM({k})", f"COALESCE({_raised(text)}, {k})"
+    if policy == "preserve_literals":
+        raised, lowered = f"UPPER({_copied(k)})", f"LOWER({_copied(k)})"
+        trimmed, filled = f"UPPER({_copied(trimmed)})", f"UPPER({_copied(filled)})"
+    else:
+        # Another value of the slot can hold a letter whose pair is longer.
+        raised, lowered = _raised(k), _replaced("LOWER", k, LONGER_LOWER)
+        trimmed = _replaced("UPPER", trimmed, LONGER_UPPER)
+        filled = _replaced("UPPER", filled, LONGER_UPPER)
     assert doc["sql"].rsplit(f") SELECT {MYSQL_HINT} ", 1)[1] == (
         f"({_raised(y)} = {y}) AS `same`, "
-        f"UPPER({_copied(k)}) AS `raised`, "
-        f"LOWER({_copied(k)}) AS `lowered`, "
-        f"UPPER({_copied(f'TRIM({k})')}) AS `trimmed`, "
-        f"UPPER({_copied(f'COALESCE({_raised(text)}, {k})')}) AS `filled` "
+        f"{raised} AS `raised`, {lowered} AS `lowered`, "
+        f"{trimmed} AS `trimmed`, {filled} AS `filled` "
         "FROM `p2` AS `t3`"
     )
     _verify_execution_replay(tmp_path, "mysql", "table", policy)
@@ -2333,50 +2897,22 @@ def test_a_mysql_text_past_its_packet_is_refused(tmp_path, value, code, detail):
 
 
 @pytest.mark.parametrize(
-    ("operation", "length", "admitted"),
-    [
-        ("union distinct", 128, True),
-        ("intersect distinct", 127, True),
-        ("intersect distinct", 128, False),
-        ("intersect all", 128, False),
-        ("except distinct", 128, False),
-        ("except all", 128, False),
-    ],
+    "operation", ["union all", "union distinct", "intersect distinct", "except all"]
 )
-def test_mysql_compares_no_texts_past_a_varchar_in_intersect_and_except(
-    tmp_path, operation, length, admitted
-):
-    """MySQL can end these with error 1037 where a row of the set holds a TEXT."""
-    document = mysql_text(
-        tmp_path,
-        "replace(text, text, text)",
-        length,
-        "one",
-        "\ntable two:\n    from rows\n    select item = replace(text, text, text)\n"
-        f"\ntable result:\n    {operation} one, two\n",
-    )
-    assert document["status"] == ("VERIFIED" if admitted else "BLOCKED")
-    assert [
-        (b["code"], b["subject"]["detail"]) for b in document.get("blockers", ())
-    ] == ([] if admitted else [("PIE-B1003", "set_text_width_limit_exceeded")])
-
-
-@pytest.mark.parametrize("operation", ["union all", "union distinct", "except all"])
 @pytest.mark.parametrize(
-    ("other", "varchar"),
+    "other",
     [
-        ("varchar", True),
-        ("char", True),
-        ('concat("x", "y")', True),
-        ("substr(replace(long, long, long), 1, 5)", True),
-        ('"x"', False),
-        ("text", False),
+        "varchar",
+        "char",
+        'concat("x", "y")',
+        "substr(replace(long, long, long), 1, 5)",
+        '"x"',
+        "text",
+        "replace(long, long, long)",
     ],
 )
-def test_a_mysql_union_takes_a_long_text_beside_a_short_one_that_is_no_varchar(
-    tmp_path, operation, other, varchar
-):
-    """The storage decides, not the length: each other text here is short."""
+def test_a_mysql_set_takes_a_long_text_beside_every_other(tmp_path, operation, other):
+    """The column is a TEXT, however MySQL stores the other operand."""
     columns = {
         "long": probe.text_column("my_varchar", length=250, most=250),
         "varchar": probe.text_column("my_varchar", length=8),
@@ -2393,15 +2929,12 @@ def test_a_mysql_union_takes_a_long_text_beside_a_short_one_that_is_no_varchar(
         representations=columns,
     )
     document = json.loads(data)
-    refusal = []
-    if varchar:
-        refusal = [("PIE-B1002", "set_column_storage_mismatch")]
-    elif operation == "except all":
-        refusal = [("PIE-B1003", "set_text_width_limit_exceeded")]
-    assert [
-        (b["code"], b["subject"]["detail"]) for b in document.get("blockers", ())
-    ] == refusal
-    assert document["status"] == ("BLOCKED" if refusal else "VERIFIED")
+    assert document["status"] == "VERIFIED", document.get("blockers")
+    storage = document["columns"][0]["representation"]["storage"]
+    assert storage["kind"] == "my_utf8mb4_text"
+    if "union" not in operation:
+        # Its hash table for these sets could end them with error 1037.
+        assert "hash_set_operations=off" in document["sql"]
 
 
 def test_a_mysql_concat_past_its_packet_is_refused(tmp_path):
@@ -2459,7 +2992,7 @@ def test_a_postgres_text_bound_past_every_integer_stands(tmp_path, value):
         f"table wide:\n    from rows\n    select:\n        id\n        w = {value}\n"
         "\ntable both:\n    union all wide, wide\n"
         "\ntable result:\n    from both\n    select:\n        w\n"
-        '        before = lag(w, 1, "none") window(order by id)\n',
+        '        before = lag(w, 1, "none") window(order by id, w)\n',
     )
     # The reader takes no guarded `lpad`.
     read = json.loads if "lpad" in value else emission_public.decode_public
@@ -2692,7 +3225,7 @@ def test_mysql_calendar_calls_keep_each_operand_once(tmp_path, policy):
     assert sql.count(" AS DATE) END") == 3
     assert sql.count(" AS DATETIME(6)) END") == 7
     # The unit is structural, including under the bind-safe policy.
-    assert sql.count("CASE CAST(X'") == 10 and "?" not in sql
+    assert sql.count("CASE CAST(_binary'") == 10 and "?" not in sql
     assert [column["representation"]["nullable"] for column in result["columns"]] == [
         False,
         True,
@@ -2806,9 +3339,7 @@ query result:
 
 # Each body exercises the same operand and result rules in a different clause.
 LPAD_NOW_CASES = probe.LPAD_NOW_CASES
-LPAD_NOW_REFUSAL_BLOCKERS = {
-    "order_names_the_item": [("order", 13, 5, 13, 15, "selected_plan", 0)],
-}
+LPAD_NOW_REFUSAL_BLOCKERS = {}
 # The PostgreSQL refusals of the same bodies (every other one is VERIFIED).
 LPAD_NOW_REFUSAL_POSTGRES = {
     "grouped_without_aggregate": [
@@ -2816,15 +3347,10 @@ LPAD_NOW_REFUSAL_POSTGRES = {
         ("PIE-B1003", "output_evidence_missing"),
         ("PIE-B1003", "group_by_evidence_missing"),
     ],
-    "order_names_the_item": [("PIE-B1003", "order_by_evidence_missing")],
     "having_ungrouped": [
         ("PIE-B1003", "semantic_check_failed"),
         ("PIE-B1003", "output_evidence_missing"),
         ("PIE-B1003", "group_test_evidence_missing"),
-    ],
-    "global_aggregate": [
-        ("PIE-B1003", "semantic_check_failed"),
-        ("PIE-B1003", "output_evidence_missing"),
     ],
     "global_aggregate_window": [
         ("PIE-B1003", "semantic_check_failed"),
@@ -2838,11 +3364,10 @@ LPAD_NOW_REFUSAL_POSTGRES = {
 }
 # Diagnostics both families report at check (code, line, column).
 LPAD_NOW_REFUSAL_DIAGNOSTICS = {
-    "grouped_without_aggregate": [("PIE-S2319", 13, 13)],
-    "having_ungrouped": [("PIE-S2323", 13, 5)],
-    "global_aggregate": [("PIE-S2312", 11, 13)],
-    "global_aggregate_window": [("PIE-S2312", 11, 13)],
-    "grouped_window": [("PIE-S2319", 14, 13)],
+    "grouped_without_aggregate": [("PIE-S2320", 11, 5)],
+    "having_ungrouped": [("PIE-S2323", 14, 5)],
+    "global_aggregate_window": [("PIE-S2312", 12, 13)],
+    "grouped_window": [("PIE-S2320", 11, 5)],
 }
 _RERUN = (
     "Run check --project and resolve the declaration diagnostics or missing "
@@ -2851,13 +3376,6 @@ _RERUN = (
 )
 # Each PIE-B1003 blocker's detail, reason and suggestion.
 _LPAD_NOW_BLOCKERS = {
-    "order": (
-        "order_by_evidence_missing",
-        "UNSUPPORTED_RULE",
-        "without GROUP BY, order by an input field or a `let` name, of a type that "
-        "orders; a value that reads a relation by `scalar`, `exists` or `in`, which no "
-        "such `let` takes, is selected in an earlier query and ordered by its column",
-    ),
     "unsuccessful": ("semantic_check_failed", "UNSUPPORTED_RULE", _RERUN),
     "unavailable": ("output_evidence_missing", "UNSUPPORTED_RULE", _RERUN),
     "group": ("group_by_evidence_missing", "UNSUPPORTED_RULE", _RERUN),
@@ -2928,7 +3446,7 @@ def test_project_lpad_and_now_keep_other_blockers(tmp_path, name, target):
 # the form that checks it.
 _WIDE = "sign(id) * 300"
 _PAD_GUARD = (
-    " IS NOT NULL THEN CAST(9223372036854775807 AS SIGNED) + CAST(6 AS SIGNED) END) END"
+    " IS NOT NULL THEN CAST(9223372036854775807 AS SIGNED) + CAST(8 AS SIGNED) END) END"
 )
 
 
@@ -2948,29 +3466,53 @@ def _pad_item(tmp_path, item, target="mysql"):
     return document, rest.split(" AS `p` FROM " if target == "mysql" else ' AS "p"')[0]
 
 
-def test_mysql_project_lpad_computes_its_text_and_width_once(tmp_path):
+def test_mysql_project_lpad_repeats_a_short_text_and_width(tmp_path):
+    """MySQL stores a relation with a subquery in an output, and then computes its other
+    outputs, a quotient among them, for the rows that a filter above removes."""
     column = '`s0`.`text ``"é`'
-    zero = "CAST(X'30' AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_0900_bin"
+    zero = "CAST('0' AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_0900_bin"
     lower, five = _replaced("LOWER", column, LONGER_LOWER), "CAST(5 AS SIGNED)"
     _, text = _pad_item(tmp_path / "text", 'lpad(lower(text), 5, "0")')
     assert text == (
-        f"(SELECT CASE WHEN CHAR_LENGTH(`pad`.`text`) >= {five} THEN `pad`.`text` "
-        f"ELSE LPAD(`pad`.`text`, {five}, {zero}) END FROM (SELECT {lower} AS `text`) AS `pad`)"
+        f"CASE WHEN CHAR_LENGTH({lower}) >= {five} THEN {lower} "
+        f"ELSE LPAD({lower}, {five}, {zero}) END"
     )
     _, both = _pad_item(tmp_path / "both", f'lpad(lower(text), {_WIDE}, "0")')
     _, width = _pad_item(tmp_path / "width", f'lpad(text, {_WIDE}, "0")')
-    computed = width.removeprefix(
-        f"(SELECT CASE WHEN CHAR_LENGTH({column}) >= `pad`.`width` THEN {column} "
-        f"ELSE COALESCE(LPAD({column}, `pad`.`width`, {zero}), CASE WHEN {column} "
-        f"IS NOT NULL AND `pad`.`width`{_PAD_GUARD} FROM (SELECT "
-    ).removesuffix(" AS `width`) AS `pad`)")
-    assert "`pad`" not in computed and computed.count("300") == 1
-    assert both == (
+    assert "`pad`" not in both and both == width.replace(column, lower)
+    assert both.count(lower) == 4 and both.count("300") == 3
+
+
+def test_mysql_project_lpad_computes_a_long_text_and_width_once(tmp_path):
+    zero = "CAST('0' AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_0900_bin"
+    five = "CAST(5 AS SIGNED)"
+    # The parts of the last text that a pad repeats, and of the first that it does not.
+    _, eight = _pad_item(
+        tmp_path / "eight",
+        'lpad(concat(text, text, text, text, text, text, "x"), 5, "0")',
+    )
+    assert "`pad`" not in eight and eight.count("CONCAT(") == 3
+    _, nine = _pad_item(
+        tmp_path / "nine",
+        'lpad(concat(text, text, text, text, text, text, text, "x"), 5, "0")',
+    )
+    _, inner = _pad_item(tmp_path / "inner", 'lpad(text, 3, "0")')
+    _, nested = _pad_item(tmp_path / "nested", 'lpad(lpad(text, 3, "0"), 5, "0")')
+    _, both = _pad_item(
+        tmp_path / "both", f'lpad(lpad(text, 3, "0"), {_WIDE} + 0 + 0 + 0, "0")'
+    )
+    once = (
+        f"(SELECT CASE WHEN CHAR_LENGTH(`pad`.`text`) >= {five} THEN `pad`.`text` "
+        f"ELSE LPAD(`pad`.`text`, {five}, {zero}) END FROM (SELECT "
+    )
+    assert nested == f"{once}{inner} AS `text`) AS `pad`)"
+    assert nine.startswith(once) and nine.count("CONCAT(") == 1
+    assert both.startswith(
         "(SELECT CASE WHEN CHAR_LENGTH(`pad`.`text`) >= `pad`.`width` THEN `pad`.`text` "
         f"ELSE COALESCE(LPAD(`pad`.`text`, `pad`.`width`, {zero}), CASE WHEN `pad`.`text` "
-        f"IS NOT NULL AND `pad`.`width`{_PAD_GUARD} "
-        f"FROM (SELECT {lower} AS `text`, {computed} AS `width`) AS `pad`)"
+        f"IS NOT NULL AND `pad`.`width`{_PAD_GUARD} FROM (SELECT {inner} AS `text`, "
     )
+    assert both.endswith(" AS `width`) AS `pad`)") and both.count("300") == 1
 
 
 @pytest.mark.parametrize(
@@ -2998,7 +3540,7 @@ def test_mysql_project_lpad_checks_a_text_that_may_pass_the_packet(
         text = column["representation"]
         assert text["domain"]["max_characters"] == characters
         if target == "mysql":
-            assert sql.count("CAST(6 AS SIGNED)") == guarded
+            assert sql.count("CAST(8 AS SIGNED)") == guarded
             assert checked == [
                 [{"limit_exceeded": "target_checked_text_packet"}] if guarded else []
             ]
@@ -3152,8 +3694,9 @@ _LPAD_CLAUSES = {
 @pytest.mark.parametrize("target", TARGETS)
 @pytest.mark.parametrize("policy", ["preserve_literals", "bind_safe_literals"])
 @pytest.mark.parametrize("name", _LPAD_CLAUSES)
+@pytest.mark.parametrize("once", [False, True])
 def test_lpad_of_computed_operands_stands_in_every_clause(
-    tmp_path, name, policy, target
+    tmp_path, once, name, policy, target
 ):
     before = (
         "table inner:\n    from rows\n    select id, text\n\n"
@@ -3161,10 +3704,14 @@ def test_lpad_of_computed_operands_stands_in_every_clause(
         else ""
     )
     body = f"{before}query result:\n{_LPAD_CLAUSES[name]}"
+    if once:
+        # Another lpad in the text, so that MySQL computes it in a derived table.
+        body = re.sub(r"lower\(((?:\w+\.)?text)\)", r'lpad(\1, 2, "-")', body)
     _, data = emit(tmp_path, target, body, policy)
     document = json.loads(data)
     assert document["status"] == "VERIFIED", document
-    assert (" AS `pad`)" in document["sql"]) == (target == "mysql")
+    if target != "mysql" or policy == "preserve_literals":
+        assert (" AS `pad`)" in document["sql"]) == (once and target == "mysql")
     _verify_execution_replay(tmp_path, target, "query", policy)
 
 
@@ -3196,8 +3743,8 @@ def test_bool_equality_and_null_safe_comparison_keep_distinct_nullability(
     doc = json.loads(data)
     assert doc["status"] == "VERIFIED", doc["blockers"]
     assert [c["representation"]["nullable"] for c in doc["columns"]] == [
-        "unknown",
-        "unknown",
+        True,
+        True,
         False,
     ]
     assert ("IS NOT DISTINCT FROM" if target == "postgres" else "<=>") in doc["sql"]
@@ -3219,6 +3766,282 @@ def test_project_boolean_order_and_one_null_bound_replay(tmp_path, target, polic
     assert doc["status"] == "VERIFIED", doc
     assert doc["sql"].count(" BETWEEN ") == 3
     _verify_execution_replay(tmp_path, target, "table", policy)
+
+
+@pytest.mark.parametrize("policy", ["preserve_literals", "bind_safe_literals"])
+def test_mysql_range_keeps_the_lower_first_and_binds_each_bound_once(tmp_path, policy):
+    item = probe.parameterized_fixture(
+        "mysql",
+        """query result(floor: Int, numerator: Int):
+    from rows
+    select:
+        by_id = not (floor <= id <= numerator / id)
+        low_error = 100 / id <= (id if flag else None) <= Float(id)
+        ordinary = 1 <= id <= 100
+""",
+        policy,
+    )
+    _, data = probe.compile_case(tmp_path, item["source"], item["contract"], policy)
+    doc = json.loads(data)
+    assert doc["status"] == "VERIFIED", doc
+    sql = doc["sql"]
+    assert sql.count(" BETWEEN ") == 1
+    assert sql.count(" DIV ") == 2
+    assert sql.count("?") == len(doc["parameter_uses"])
+    assert [
+        use["owner"]["parameter"]
+        for use in doc["parameter_uses"]
+        if "parameter" in use["owner"]
+    ] == [0, 1]
+    _verify_execution_replay(tmp_path, "mysql", "query", policy)
+
+
+@pytest.mark.parametrize("policy", ["preserve_literals", "bind_safe_literals"])
+@pytest.mark.parametrize("function", ["starts_with", "ends_with"])
+def test_mysql_range_guards_each_writing_of_a_parameterized_argument(
+    tmp_path, policy, function
+):
+    item = probe.parameterized_fixture(
+        "mysql",
+        f"""query result(num: Int):
+    from rows
+    select v = {function}("a", ("x" if 1 <= id <= num / id else "a"))
+""",
+        policy,
+    )
+    _, data = probe.compile_case(tmp_path, item["source"], item["contract"], policy)
+    doc = json.loads(data)
+    assert doc["status"] == "VERIFIED", doc
+    assert " BETWEEN " not in doc["sql"]
+    assert doc["sql"].count("?") == 2
+    assert [use["owner"]["parameter"] for use in doc["parameter_uses"]] == [0, 0]
+    _verify_execution_replay(tmp_path, "mysql", "query", policy)
+
+
+@pytest.mark.parametrize("policy", ["preserve_literals", "bind_safe_literals"])
+def test_mysql_range_protects_the_minimum_after_grouping(tmp_path, policy):
+    _, data = emit(
+        tmp_path,
+        "mysql",
+        "query result:\n    from rows\n    group by id\n"
+        "    select id, v = 1 <= min(id) <= 100 / min(id)\n",
+        policy,
+    )
+    doc = json.loads(data)
+    assert doc["status"] == "VERIFIED", doc
+    assert " BETWEEN " not in doc["sql"]
+    assert doc["sql"].count(" DIV ") == 1
+    _verify_execution_replay(tmp_path, "mysql", "query", policy)
+
+
+@pytest.mark.parametrize("policy", ["preserve_literals", "bind_safe_literals"])
+def test_mysql_range_with_one_missing_bound_keeps_exact_numbers(tmp_path, policy):
+    # For id = 2**53 the lower bound fails, so NOT keeps the row.
+    _, data = emit(
+        tmp_path,
+        "mysql",
+        """query result:
+    from rows
+    where not (9007199254740993 <= id <= None)
+    select:
+        id
+        lo = None <= id <= 9007199254740992
+        mixed = id <= Decimal(id, 24, 4) <= None
+""",
+        policy,
+    )
+    doc = json.loads(data)
+    assert doc["status"] == "VERIFIED", doc
+    assert doc["sql"].count("AND CAST(NULL AS SIGNED)") == 2
+    assert "BETWEEN CAST(NULL AS SIGNED) AND" in doc["sql"]
+    _verify_execution_replay(tmp_path, "mysql", "query", policy)
+
+
+def test_mysql_range_keeps_one_read_of_the_middle_parameter(tmp_path):
+    _, data = emit(
+        tmp_path,
+        "mysql",
+        "query result(x: Int):\n    from rows\n    select v = id <= x <= None\n",
+        "bind_safe_literals",
+    )
+    doc = json.loads(data)
+    assert doc["status"] == "VERIFIED", doc
+    assert doc["sql"].count("?") == len(doc["parameter_uses"]) == 1
+    assert "AND CAST(NULL AS SIGNED)" in doc["sql"]
+    _verify_execution_replay(tmp_path, "mysql", "query", "bind_safe_literals")
+
+
+def test_mysql_missing_bound_allows_rebinding_small_literals_above_float_precision(
+    tmp_path,
+):
+    # Replacing a bound or the tested value must preserve the prepared SQL.
+    policy = "bind_safe_literals"
+    _, data = emit(
+        tmp_path,
+        "mysql",
+        """query result:
+    from rows
+    select:
+        lo = 1 <= id <= None
+        hi = None <= id <= 1
+        mid = id <= 1 <= None
+        rev = None <= 1 <= id
+""",
+        policy,
+    )
+    doc = json.loads(data)
+    assert doc["status"] == "VERIFIED", doc
+    assert doc["sql"].count("CAST(NULL AS SIGNED)") == 4
+    assert emission_public.decode_public(data) == doc
+    assert (
+        _verify_execution_replay(tmp_path, "mysql", "query", policy).slots
+        == ("Int",) * 4
+    )
+
+
+@pytest.mark.parametrize(("storage", "width"), [("my_smallint", 16), ("my_int", 32)])
+def test_mysql_missing_bound_decodes_narrow_columns(tmp_path, storage, width):
+    item = probe.parameterized_fixture(
+        "mysql",
+        "query result:\n    from rows\n"
+        "    select lo = None <= id <= id, hi = id <= id <= None\n",
+    )
+    contract = json.loads(item["contract"])
+    key = contract["sources"][0]["fields"][0]["representation"]
+    key["storage"]["kind"] = storage
+    key["domain"].update(min=str(-(1 << (width - 1))), max=str((1 << (width - 1)) - 1))
+    _, data = probe.compile_case(tmp_path, item["source"], probe.encoded(contract))
+    doc = json.loads(data)
+    assert doc["status"] == "VERIFIED", doc
+    assert "BETWEEN NULL AND" in doc["sql"]
+    assert "AND NULL)" in doc["sql"]
+    assert emission_public.decode_public(data) == doc
+
+
+@pytest.mark.parametrize("sign", [1, -1])
+def test_mysql_missing_bound_keeps_both_float_collision_endpoints(tmp_path, sign):
+    edge = sign * 2**53
+    _, data = emit(
+        tmp_path,
+        "mysql",
+        f"""query result:
+    from rows
+    select:
+        inside = {edge - sign} <= id <= None
+        endpoint = None <= id <= {edge}
+        outside = {edge + sign} <= id <= None
+""",
+    )
+    doc = json.loads(data)
+    assert doc["status"] == "VERIFIED", doc
+    assert doc["sql"].count("AND NULL)") == 1
+    assert doc["sql"].count("CAST(NULL AS SIGNED)") == 2
+    assert emission_public.decode_public(data) == doc
+
+
+def test_mysql_missing_bound_distinguishes_a_slot_from_a_condition(tmp_path):
+    policy = "bind_safe_literals"
+    item = probe.parameterized_fixture(
+        "mysql",
+        """query result:
+    from rows
+    let shifted = id + 1
+    select:
+        shifted_test = shifted <= 9007199254740993 <= None
+        choice = None <= 9007199254740993 <= (id if id > 0 else id)
+""",
+        policy,
+    )
+    contract = json.loads(item["contract"])
+    key = contract["sources"][0]["fields"][0]["representation"]
+    key["storage"]["kind"] = "my_smallint"
+    key["domain"].update(min="-32768", max="32767")
+    _, data = probe.compile_case(
+        tmp_path, item["source"], probe.encoded(contract), policy
+    )
+    doc = json.loads(data)
+    assert doc["status"] == "VERIFIED", doc
+    assert "AND CAST(NULL AS SIGNED)" in doc["sql"]
+    assert "BETWEEN NULL AND" in doc["sql"]
+    assert emission_public.decode_public(data) == doc
+
+
+@pytest.mark.parametrize(
+    ("value", "signed"),
+    [
+        ("None + shifted", False),
+        ("shifted * None", False),
+        ("sign(shifted / 2)", False),
+        ("sign(shifted % 2)", False),
+        ("sign(shifted * 2)", True),
+    ],
+)
+def test_mysql_missing_bound_with_a_fixed_arithmetic_range(tmp_path, value, signed):
+    # The sum with NULL and the range of a quotient or remainder are fixed
+    # even if the other operand reads a slot. A product can still vary.
+    _, data = emit(
+        tmp_path,
+        "mysql",
+        f"""query result:
+    from rows
+    let shifted = id + 1
+    select v = ({value}) <= id <= None
+""",
+        "bind_safe_literals",
+    )
+    doc = json.loads(data)
+    assert doc["status"] == "VERIFIED", doc
+    bare, cast = b"AND NULL)", b"AND CAST(NULL AS SIGNED))"
+    correct, wrong = (cast, bare) if signed else (bare, cast)
+    assert b"?" in data and correct in data
+    assert emission_public.decode_public(data) == doc
+    with pytest.raises(ValueError):
+        emission_public.decode_public(data.replace(correct, wrong))
+
+
+def test_mysql_missing_bound_filter_can_guard_a_later_quotient(tmp_path):
+    _, data = emit(
+        tmp_path,
+        "mysql",
+        """table filtered:
+    from rows
+    where not (9007199254740996 <= id <= None)
+    select id, r = 19 / id
+
+query result:
+    from filtered
+    where r > 2
+    select id
+""",
+    )
+    doc = json.loads(data)
+    assert doc["status"] == "VERIFIED", doc
+    # The filter protects the quotient and also selects the rows.
+    assert (
+        doc["sql"].count(
+            " BETWEEN CAST(9007199254740996 AS SIGNED) AND CAST(NULL AS SIGNED)"
+        )
+        == 2
+    )
+    assert "`kept`" in doc["sql"]
+
+
+def test_mysql_missing_bound_does_not_change_other_comparisons(tmp_path):
+    _, data = emit(
+        tmp_path,
+        "mysql",
+        """query result:
+    from rows
+    select:
+        small = None <= id <= 1
+        typed = 9007199254740993 <= id <= abs(None)
+        normal = 0 <= id <= 9007199254740993
+""",
+    )
+    sql = json.loads(data)["sql"]
+    assert "BETWEEN NULL AND CAST(1 AS SIGNED)" in sql
+    assert "AND ABS(CAST(NULL AS DECIMAL))" in sql
+    assert "BETWEEN CAST(0 AS SIGNED) AND CAST(9007199254740993 AS SIGNED)" in sql
 
 
 @pytest.mark.parametrize("target", TARGETS)
@@ -3284,7 +4107,7 @@ def test_select_distinct_orders_by_a_let_that_is_one_any(tmp_path, target, polic
         _verify_execution_replay(tmp_path / spelling, target, "query", policy)
         statements.append(document["sql"])
     assert statements[0] == statements[1]
-    select = f"SELECT {MYSQL_HINT} DISTINCT" if target == "mysql" else "SELECT DISTINCT"
+    select = "FROM (SELECT DISTINCT" if target == "mysql" else "SELECT DISTINCT"
     assert select in statements[0] and "ORDER BY" in statements[0]
 
 
@@ -3293,8 +4116,8 @@ def test_select_distinct_orders_by_a_let_that_is_one_any(tmp_path, target, polic
     "body",
     [
         "    where Late(rows)\n    select:\n        id\n"
-        "        place = row_number() window(order by id + 1)\n",
-        "    select id\n    qualify row_number() window(order by id + 1) == 1\n",
+        "        place = row_number() window(order by id + 1, id)\n",
+        "    select id\n    qualify row_number() window(order by id + 1, id) == 1\n",
     ],
 )
 def test_a_computed_window_key_stands_beside_a_relationship(tmp_path, target, body):
@@ -3313,10 +4136,60 @@ def test_a_computed_window_key_stands_beside_a_relationship(tmp_path, target, bo
     _verify_execution_replay(tmp_path, target, "query", "preserve_literals")
 
 
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    ("key", "message"),
+    [
+        ("round(id, 1)", "Invalid arguments for function round: write round(value)"),
+        ("lower(id)", "Invalid argument type for function lower at position 1:"),
+    ],
+)
+def test_an_order_key_that_is_a_wrong_call_is_named_at_the_call(
+    tmp_path, target, key, message
+):
+    """`check` names it before the SQL is written, as a single file does. Before, the whole clause
+    was blocked with `order_by_evidence_missing`."""
+    _, data = emit(
+        tmp_path,
+        target,
+        f"query result:\n    from rows\n    select id\n    order by {key}, id\n",
+    )
+    document = json.loads(data)
+    assert (document["status"], document["blockers"]) == ("BLOCKED", [])
+    (found,) = document["diagnostics"]
+    assert (found["code"], found["severity"]) == ("PIE-S2104", "error")
+    assert found["location"]["column"] == 14
+    assert found["message"].startswith(message)
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("clause", ["where {} == 3", "let found = {}"])
+def test_max_takes_a_value_that_a_relationship_decides(tmp_path, target, clause):
+    """`max(a, b)` holds `a` twice, and the source map refused the second one."""
+    statements = []
+    for spelling, test in (("written", "other.id > 1"), ("called", "Late(other)")):
+        value = f"max(abs(id if any({test} for other in rows) else 1), 1)"
+        _, data = emit(
+            tmp_path / spelling,
+            target,
+            "relationship Late(row: Row): row.id > 1\n\n"
+            f"query result:\n    from rows\n    {clause.format(value)}\n"
+            f"    select id{', found' if 'found' in clause else ''}\n",
+        )
+        document = json.loads(data)
+        assert document["status"] == "VERIFIED", document
+        _verify_execution_replay(
+            tmp_path / spelling, target, "query", "preserve_literals"
+        )
+        statements.append(document["sql"])
+    assert statements[0] == statements[1]
+
+
 @pytest.mark.parametrize("policy", ["preserve_literals", "bind_safe_literals"])
 def test_postgres_text_range_keeps_its_lower_collation_in_parentheses(tmp_path, policy):
     """PostgreSQL reads the lower bound of a BETWEEN as a b_expr, so a COLLATE there
-    is a syntax error unless it stands in parentheses."""
+    is a syntax error unless it stands in parentheses. A column that sorts by code
+    points gives its constants a collation, so they have none."""
     item = probe.parameterized_fixture(
         "postgres",
         "query result(low: Text):\n    from rows\n    select:\n"
@@ -3326,14 +4199,19 @@ def test_postgres_text_range_keeps_its_lower_collation_in_parentheses(tmp_path, 
         '        call = lower("A") <= text <= low\n',
         policy,
     )
-    _, data = probe.compile_case(tmp_path, item["source"], item["contract"], policy)
-    doc = json.loads(data)
-    assert doc["status"] == "VERIFIED", doc
-    lower = [part.split(" AND ")[0] for part in doc["sql"].split(" BETWEEN ")[1:]]
-    assert [text.startswith("(CAST(") for text in lower] == [True, True, False, False]
-    assert all(text.endswith('COLLATE "C")') for text in lower if "CAST(" in text)
-    assert emission_public.decode_public(data) == doc
-    _verify_execution_replay(tmp_path, "postgres", "query", policy)
+    for collation, named in (("en_US.utf8", True), ("C", False)):
+        root = tmp_path / collation
+        contract = item["contract"].replace('"C"', f'"{collation}"')
+        _, data = probe.compile_case(root, item["source"], contract, policy)
+        doc = json.loads(data)
+        assert doc["status"] == "VERIFIED", doc
+        lower = [part.split(" AND ")[0] for part in doc["sql"].split(" BETWEEN ")[1:]]
+        kept = [text.startswith("(CAST(") for text in lower]
+        assert kept == [named, named, False, False]
+        constants = [text for text in lower[:2] if "CAST(" in text]
+        assert [text.endswith('COLLATE "C")') for text in constants] == [named] * 2
+        assert emission_public.decode_public(data) == doc
+        _verify_execution_replay(root, "postgres", "query", policy)
 
 
 @pytest.mark.parametrize("expression", ["None <= id <= None", "False <= id <= True"])
@@ -3576,6 +4454,204 @@ query result:
         assert [b["code"] for b in document["blockers"]] == ["PIE-B1002"]
 
 
+_DECIMALS = {
+    "postgres": ("18.7", "pg_int8", "pg_numeric", "postgres_extended"),
+    "mysql": ("8.4.13", "my_bigint", "my_decimal", "mysql_prepared"),
+    "duckdb": ("2.0.1", "arrow_int64", "arrow_decimal128", "duckdb_prepared"),
+}
+
+
+def _decimal_document(tmp_path, target, body, parameters=""):
+    """`body` read from rows(id Int, a and b Decimal(12, 2) | None, k Int | None)."""
+    release, whole, exact, protocol = _DECIMALS[target]
+    digits = dict(precision=12, scale=2)
+    bounds = dict(kind="int_range", min=str(-(2**63)), max=str(2**63 - 1))
+    fields = []
+    for name, kind, nullable in (
+        ("id", "Int", False),
+        ("a", "Decimal", True),
+        ("b", "Decimal", True),
+        ("k", "Int", True),
+    ):
+        held = (
+            dict(storage=dict(kind=whole), domain=bounds)
+            if kind == "Int"
+            else dict(
+                storage=dict(kind=exact, **digits),
+                domain=dict(kind="decimal", **digits),
+            )
+        )
+        fields.append(
+            dict(
+                ordinal=len(fields),
+                name=name,
+                column=name,
+                representation=dict(held, nullable=nullable),
+            )
+        )
+    environment = {
+        "client_encoding": "utf8mb4" if target == "mysql" else "UTF8",
+        "operator_environment": "builtin_only",
+        "parameter_protocol": protocol,
+    }
+    if target != "duckdb":
+        environment["identifier_case"] = (
+            "quoted_exact" if target == "postgres" else "lower_case_table_names=0"
+        )
+    contract = {
+        "format": "pietto.emission-contract.v1",
+        "target": {"family": target, "release": release},
+        "sources": [
+            {
+                "selector": {"module": "main.pietto", "kind": "source", "name": "rows"},
+                "relation": {
+                    "namespace": "arrow" if target == "duckdb" else "app",
+                    "name": "rows",
+                },
+                "scan": "arrow_registration" if target == "duckdb" else "relation_rows",
+                "fields": fields,
+                "premises": [
+                    {"key": key, "scope": "source", "value": True}
+                    for key in ("row_domain_matches", "read_only_object")
+                ],
+            }
+        ],
+        "environment": [
+            {"key": key, "scope": "statement", "value": value}
+            for key, value in environment.items()
+        ],
+    }
+    connector = {
+        "postgres": 'postgres.table("app.rows")',
+        "mysql": 'mysql.table("app.rows")',
+        "duckdb": 'duckdb.arrow("rows")',
+    }[target]
+    files = {
+        "pietto.toml": 'schema_version = 2\n\n[sources]\ninclude = ["*.pietto"]\n',
+        "contract.json": json.dumps(contract),
+        "main.pietto": "shape Row:\n    id: Int\n    a: Decimal(12, 2) | None\n"
+        "    b: Decimal(12, 2) | None\n    k: Int | None\n    key = unique(id)\n"
+        f"source rows: Row = {connector}\n"
+        f"query result{parameters}:\n    from rows\n{body}",
+    }
+    for name, text in files.items():
+        (tmp_path / name).write_text(text, encoding="utf-8")
+    emission = compile_sql(
+        tmp_path,
+        module="main.pietto",
+        kind="query",
+        name="result",
+        dialect=target,
+        emission_contract="contract.json",
+    )
+    assert emission.document is not None
+    return json.loads(emission.document)
+
+
+@pytest.mark.parametrize(
+    ("target", "body", "digits"),
+    [
+        (target, body, digits)
+        for body, digits in [
+            ("    select r = a / b\n", (24, 12)),
+            ("    select r = a / k\n", (22, 12)),
+            ("    select r = a % b\n", (12, 2)),
+            ("    select r = round(a / b, 2)\n", (14, 2)),
+            ("    select r = round(a / b * 100, 1)\n", (16, 1)),
+            ('    select r = round(a, 1, "half_even")\n', (12, 1)),
+            ("    group by k\n    select k, r = avg(a)\n", (22, 12)),
+            ("    group by k\n    select k, r = round(avg(a), 2)\n", (12, 2)),
+            ("    group by k\n    select k, r = round(1 - avg(a) * 100, 1)\n", (16, 1)),
+            ("    group by k\n    select k, r = avg(a) / avg(b)\n", (34, 12)),
+            ("    select r = avg(a) window(partition by k)\n", (22, 12)),
+            # A `round` and the quotient that it rounds are one level of MySQL's two.
+            ("    select r = a / b / k\n", (24, 12)),
+            ("    select r = round(a / b, 2) / b\n", (26, 12)),
+            ("    select r = 100 / round(a / b, 2)\n", (17, 12)),
+            ("    select r = a / nullif(round(a / b, 2), 0)\n", (24, 12)),
+            ('    select r = round(round(a / b, 2), 1, "half_even")\n', (14, 1)),
+            (
+                "    group by k\n    select k, r = round(sum(a) / count(a), 2) / avg(b)\n",
+                (38, 12),
+            ),
+        ]
+        for target in _DECIMALS
+    ],
+)
+def test_a_project_divides_averages_and_rounds_decimals_exactly(
+    tmp_path, target, body, digits
+):
+    document = _decimal_document(tmp_path, target, body)
+    assert document["status"] == "VERIFIED", (
+        document["blockers"],
+        document["diagnostics"],
+    )
+    column = document["columns"][-1]["representation"]
+    assert column["domain"] == dict(
+        kind="decimal", precision=digits[0], scale=digits[1]
+    )
+    sql = document["sql"]
+    assert "AVG(" not in sql.upper()
+    # The outermost conversion gives the type; what stands before it is exact.
+    assert (
+        f"numeric({digits[0]}, {digits[1]})" in sql
+        or f"DECIMAL({digits[0]},{digits[1]})" in sql
+    )
+
+
+@pytest.mark.parametrize(
+    ("value", "way"),
+    [
+        ("a / b / a / b", "    let r = a / b / a\n    select v = r / b\n"),
+        (
+            "round(a / b / a, 2) / b",
+            "    let r = round(a / b / a, 2)\n    select v = r / b\n",
+        ),
+    ],
+)
+def test_mysql_takes_two_levels_of_quotients_and_a_let_for_a_third(
+    tmp_path, value, way
+):
+    """Each level writes its operands again, so a third would multiply the SQL."""
+    for target, status in (("postgres", "VERIFIED"), ("mysql", "BLOCKED")):
+        root = tmp_path / target
+        root.mkdir()
+        document = _decimal_document(root, target, f"    select v = {value}\n")
+        assert document["status"] == status
+    (blocker,) = document["blockers"]
+    found = (blocker["code"], blocker["subject"]["detail"])
+    assert found == ("PIE-B1003", "decimal_operand_not_admitted")
+    assert "let r = a / b / c" in blocker["suggestion"]
+    assert _decimal_document(tmp_path, "mysql", way)["status"] == "VERIFIED"
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("mode", ["half_even", "away_from_zero", "floor", "ceiling"])
+def test_a_rounding_that_writes_its_value_again_takes_a_parameter_by_a_name(
+    tmp_path, target, mode
+):
+    """The SQL of these modes reads its value several times, and a server binds a parameter for
+    one place each: the value is named in a `let` first."""
+    parameters = "(rate: Decimal(12, 2))"
+    for number, value in enumerate(("rate", "a + rate", "rate / 3", "round(rate, 1)")):
+        for name, body, status in (
+            ("bare", f'    select v = round({value}, 1, "{mode}")\n', "BLOCKED"),
+            (
+                "named",
+                f'    let r = {value}\n    select v = round(r, 1, "{mode}")\n',
+                "VERIFIED",
+            ),
+        ):
+            root = tmp_path / f"{name}{number}"
+            root.mkdir()
+            document = _decimal_document(root, target, body, parameters)
+            assert document["status"] == status, (value, document)
+            for blocker in document.get("blockers", ()):
+                found = (blocker["code"], blocker["subject"]["detail"])
+                assert found == ("PIE-B1003", "decimal_operand_not_admitted")
+                assert "in a `let`" in blocker["suggestion"]
+
+
 @pytest.mark.parametrize("target", TARGETS)
 @pytest.mark.parametrize(
     ("body", "key"),
@@ -3606,3 +4682,1066 @@ def test_a_same_value_is_a_group_key_and_a_distinct_column(tmp_path, target, bod
         "sql"
     ]
     assert key in document["sql"]
+
+
+NUMBERS = {"id": "Int", "qty": "Int", "price": "Decimal", "f": "Float"}
+NUMBER_SHAPE = (
+    "shape R:\n    id: Int\n    qty: Int\n    price: Decimal(6, 2)\n    f: Float\n\n"
+)
+
+
+def _numbers(
+    root: Path,
+    target: str,
+    body: str,
+    declared: str = "",
+    constants: dict[str, str] | None = None,
+    policy: str = "preserve",
+    refused: str | None = None,
+) -> dict:
+    connector = check_project.CONNECTORS[target].format("t")
+    module = (
+        f"{declared}{NUMBER_SHAPE}source t: R = {connector}\n\n"
+        f"query q:\n    from t\n{body}"
+    )
+    source = check_project.source(target, "main.pietto", "t", NUMBERS)
+    contract = check_project.contract(target, source)
+    if policy == "bind-safe":
+        protocol = {"postgres": "postgres_extended", "mysql": "mysql_prepared"}[target]
+        contract["environment"].append(
+            {"key": "parameter_protocol", "scope": "statement", "value": protocol}
+        )
+    check_project.write(root, {"main.pietto": module}, contract)
+    result = compile_sql(
+        root,
+        module="main.pietto",
+        kind="query",
+        name="q",
+        dialect=target,
+        emission_contract="contract.json",
+        constants=constants,
+        literal_policy=policy,
+    )
+    assert result.document, result
+    document = json.loads(result.document)
+    details = [blocker["subject"]["detail"] for blocker in document.get("blockers", ())]
+    assert details == ([refused] if refused else []), document
+    return document
+
+
+@pytest.mark.parametrize("policy", ["preserve", "bind-safe"])
+def test_mysql_ordered_float_range_checks_both_comparisons(tmp_path, policy):
+    document = _numbers(
+        tmp_path,
+        "mysql",
+        "    where f <= f <= (f + f)\n    select high = max(id)\n",
+        policy=policy,
+    )
+    encoded = json.dumps(document, ensure_ascii=False)
+    assert emission_public.decode_public(encoded.encode()) == document
+    assert ") AND (" in document["sql"]
+    with pytest.raises(ValueError):
+        emission_public.decode_public(encoded.replace(") AND (", ") OR  (").encode())
+
+
+_TYPED_NUMBERS: tuple[tuple[str, dict | None], ...] = (
+    ("0.5", {"precision": 1, "scale": 1}),
+    ("price * 0.0001", {"precision": 10, "scale": 6}),
+    ("price + 1.5", {"precision": 7, "scale": 2}),
+    ("qty * 0.5", {"precision": 20, "scale": 1}),
+    ("Decimal(qty)", {"precision": 19, "scale": 0}),
+    ("Decimal(price, 12, 4)", {"precision": 12, "scale": 4}),
+    (f'Decimal("{"1" * 30}")', {"precision": 30, "scale": 0}),
+    (f"price + Decimal({'1' * 30})", {"precision": 33, "scale": 2}),
+    ("f + 1", None),
+    ("Float(price) * f", None),
+)
+
+
+@pytest.mark.parametrize(
+    ("target", "expression", "parameters"),
+    [
+        (target, expression, parameters)
+        for target in ("postgres", "mysql", "duckdb")
+        for expression, parameters in _TYPED_NUMBERS
+        # No constant alone on DuckDB, whatever its number is.
+        if (target, expression) != ("duckdb", "0.5")
+    ],
+)
+def test_a_literal_has_one_type_on_every_target(
+    target: str, expression: str, parameters: dict | None, tmp_path: Path
+) -> None:
+    document = _numbers(tmp_path, target, f"    select id, x = {expression}\n")
+    logical = document["columns"][1]["logical_type"]
+
+    assert (logical["name"], logical["parameters"]) == (
+        "Float" if parameters is None else "Decimal",
+        parameters,
+    )
+
+
+@pytest.mark.parametrize(
+    ("predicate", "postgres", "mysql", "duckdb"),
+    [
+        (
+            "price > f",
+            'CAST("s0"."price" AS pg_catalog.float8) > "s0"."f"',
+            "CAST(`s0`.`price` AS DOUBLE) > `s0`.`f`",
+            'CAST("c2" AS DOUBLE) > "c3"',
+        ),
+        (
+            "f > 1",
+            '"s0"."f" > CAST(\'1.0\' AS pg_catalog.float8)',
+            "`s0`.`f` > CAST(1.0e0 AS DOUBLE)",
+            "\"c3\" > CAST('1.0' AS DOUBLE)",
+        ),
+    ],
+)
+def test_a_decimal_beside_a_float_compares_as_binary64(
+    predicate: str, postgres: str, mysql: str, duckdb: str, tmp_path: Path
+) -> None:
+    for target, expected in zip(
+        ("postgres", "mysql", "duckdb"), (postgres, mysql, duckdb)
+    ):
+        document = _numbers(
+            tmp_path / target, target, f"    where {predicate}\n    select id\n"
+        )
+        assert expected in document["sql"]
+
+
+def test_same_value_of_a_decimal_and_a_float_is_a_comparison_on_duckdb(
+    tmp_path: Path,
+) -> None:
+    body = "    select id, x = same_value(price, f)\n"
+    document = _numbers(tmp_path, "duckdb", body)
+    assert 'CAST("c2" AS DOUBLE) IS NOT DISTINCT FROM "c3"' in document["sql"]
+
+
+def _digits(fixed: dict) -> tuple[str, str, tuple[int, int] | None]:
+    digits = fixed.get("parameters")
+    pair = digits and (digits["precision"], digits["scale"])
+    return fixed["tag"], fixed["value"], pair
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_an_exact_number_is_a_decimal_slot(tmp_path: Path, target: str) -> None:
+    # As part of a value it has the type of its digits, so that no bound value changes a
+    # type; a comparison reads any number that both targets hold. An Int literal beside a
+    # Float stays in the text.
+    body = (
+        "query result:\n    from rows\n"
+        "    where money * 0.0001 > 1.50 and ratio > 1 and id > 3\n"
+        "    select id, half = 0.5, more = -0.25 + money, listed = money in (1, 0.5), "
+        "near = 0.1 <= money <= 0.9, picked = 2.5 if flag else money\n"
+    )
+    policy = "bind_safe_literals"
+    _, data = emit(tmp_path, target, body, policy)
+    document = json.loads(data)
+
+    assert document["status"] == "VERIFIED", document["blockers"]
+    wide = (65, 30)
+    assert [_digits(item) for item in document["fixed_values"]] == [
+        ("Decimal", "0.0001", (4, 4)),
+        ("Decimal", "1.50", wide),
+        ("Int", "3", None),
+        ("Decimal", "0.5", (1, 1)),
+        ("Decimal", "0.25", (2, 2)),
+        ("Int", "1", None),
+        ("Decimal", "0.5", wide),
+        ("Decimal", "0.1", wide),
+        ("Decimal", "0.9", wide),
+        ("Decimal", "2.5", (2, 1)),
+    ]
+    sql = re.sub(r"\$[0-9]+", "?", document["sql"])
+    typed, compared, real = {
+        "postgres": (
+            "CAST(? AS pg_catalog.numeric({},{}))",
+            "CAST(? AS pg_catalog.numeric)",
+            "CAST('1.0' AS pg_catalog.float8)",
+        ),
+        "mysql": (
+            "CAST(? AS DECIMAL({},{}))",
+            "CAST(? AS DECIMAL(65,30))",
+            "CAST(1.0e0 AS DOUBLE)",
+        ),
+    }[target]
+    for digits in ((4, 4), (1, 1), (2, 2), (2, 1)):
+        assert sql.count(typed.format(*digits)) == 1
+    assert sql.count(compared) == 4
+    assert f"> {real}" in sql
+    assert document["columns"][1]["logical_type"]["parameters"] == {
+        "precision": 1,
+        "scale": 1,
+    }
+    assert _verify_execution_replay(tmp_path, target, "query", policy).slots == tuple(
+        item["tag"] for item in document["fixed_values"]
+    )
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    ("expression", "slots"),
+    [
+        # An Int beside a Decimal gives its digits to the type of the result.
+        ("1 - money", ()),
+        ("money * 2 + 0.5", ("0.5",)),
+        ("money if flag else 100", ()),
+        ("money if id > 7 else 0", ("7",)),
+        # MySQL writes an operand of these twice, and a bound value is one read.
+        ("money / 1.5", ()),
+        ("(money + 0.5) / 3", ()),
+        ("money % 0.25", ()),
+        ("Decimal(id * 2, 5, 1)", ()),
+        ("money * 1.2345678901234567890123456789012345", ()),
+        ("ratio + 0.5", ("0x1.0000000000000p-1",)),
+        ("id + 2", ("2",)),
+    ],
+)
+def test_a_number_that_a_type_counts_or_sql_repeats_is_no_slot(
+    tmp_path: Path, target: str, expression: str, slots: tuple[str, ...]
+) -> None:
+    body = f"query result:\n    from rows\n    select id, x = {expression}\n"
+    policy = "bind_safe_literals"
+    document = json.loads(emit(tmp_path, target, body, policy)[1])
+    if document["status"] != "VERIFIED":
+        # Binding the literals refuses no query that emits with its literals in the text.
+        inline = json.loads(emit(tmp_path, target, body)[1])
+        assert inline["status"] != "VERIFIED"
+        return
+    assert tuple(item["value"] for item in document["fixed_values"]) == slots
+    _verify_execution_replay(tmp_path, target, "query", policy)
+
+
+_CAP = (
+    "def cap(v: Decimal | None, m: Int) -> Decimal | None: return m if v > m else v\n\n"
+)
+_CLAMP = "def clamp(v: Int) -> Int: return max(v, {}) + 1\n\n"
+_ROWS = "query result:\n    from rows\n"
+_NUMBER = "n: Int = {}\n\n" + _ROWS
+_ADD = "def add(v: Int) -> Int: return v + {}\n\n"
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    ("body", "first", "second", "slots"),
+    [
+        # A call that compares its argument and returns it reads one literal twice.
+        (_ROWS + "    select id, x = max(money, {})\n", "40", "57", 0),
+        (_ROWS + "    select id, x = min(money, {})\n", "1.5", "9.5", 0),
+        (_ROWS + "    select id, x = max(id, {})\n", "3", "8", 0),
+        (_CAP + _ROWS + "    select id, x = cap(money, {})\n", "40", "57", 0),
+        (_CLAMP + _ROWS + "    select id, x = clamp(id)\n", "40", "57", 1),
+        # So does a chain its middle.
+        (
+            _ROWS + "    where 0.5 < money * {} < 9.5\n    select id\n",
+            "0.25",
+            "0.75",
+            2,
+        ),
+        (_ROWS + "    where money < {} < ratio\n    select id\n", "5", "7", 0),
+        # An operator reads the number of a `let`, also through another `let`.
+        (
+            _ROWS + "    let k = {}\n    where money > k\n    select id, k\n",
+            "1.5",
+            "9.5",
+            0,
+        ),
+        (_ROWS + "    let k = {}\n    where id > k\n    select id, k\n", "40", "57", 0),
+        (
+            _ROWS + "    let k = {}\n    where ratio > k\n    select id, k\n",
+            "0.5",
+            "0.7",
+            0,
+        ),
+        (_ROWS + "    let k = {}\n    select id, k, x = money * k\n", "1.5", "9.5", 0),
+        (
+            _ROWS
+            + "    let k = {}\n    let j = k * 3\n    where id > j\n    select id, k, j\n",
+            "2",
+            "4",
+            0,
+        ),
+        (
+            _ROWS
+            + "    let k = {}\n    let j = k\n    where money > j\n    select id, k\n",
+            "1.5",
+            "9.5",
+            0,
+        ),
+        # So does it that of a constant that the `let` reads.
+        (
+            "n: Int = {}\n\n"
+            + _ROWS
+            + "    let k = n + 1\n    where money > k\n    select id, k\n",
+            "40",
+            "57",
+            0,
+        ),
+        # A number that Pietto computes is no literal of the query, and SQL can hold one copy of
+        # the literals that it comes from.
+        (_ROWS + "    where money < max(id, {} + 0)\n    select id\n", "2", "7", 0),
+        (_ROWS + "    where id > {} + 1\n    select id\n", "2", "7", 0),
+        (_ROWS + "    select id, x = money * (1 - {})\n", "0.05", "0.15", 0),
+        (
+            _ROWS + "    let k = {}\n    select id, k, x = ratio + Float(k)\n",
+            "0.5",
+            "0.7",
+            0,
+        ),
+        (_ROWS + "    select id, x = {} + 1\n", "2", "7", 2),
+        # A `let` that only outputs read is one value, and so is one that computes with a column.
+        (_ROWS + "    let k = {}\n    select id, k, x = k\n", "1.5", "9.5", 1),
+        (
+            "n: Int = {}\n\n" + _ROWS + "    let k = n\n    select id, k\n",
+            "40",
+            "57",
+            1,
+        ),
+        (
+            _ROWS + "    let k = money * {}\n    where k > 2\n    select id, k\n",
+            "0.5",
+            "0.7",
+            2,
+        ),
+        (
+            _ROWS + "    let k = {}\n    where text == k\n    select id, k\n",
+            '"ab"',
+            '"cd"',
+            1,
+        ),
+        # Each read of a constant, and of a literal in the body of a `def`, is a slot of its own.
+        (_NUMBER + "    where id > n\n    select id, x = id - n\n", "40", "57", 2),
+        (
+            _ADD + _ROWS + "    where add(id) > 9\n    select id, x = add(id)\n",
+            "3",
+            "8",
+            3,
+        ),
+        # Where one read has the number in the text, each has.
+        (_NUMBER + "    where id > n\n    select id, x = max(id, n)\n", "40", "57", 0),
+        (_NUMBER + "    where 0 < n < id\n    select id, x = id - n\n", "40", "57", 1),
+        (
+            _NUMBER + "    where id > n and id < n + 10\n    select id\n",
+            "40",
+            "57",
+            0,
+        ),
+        (
+            _NUMBER
+            + "    let k = n * 2\n    where id > k\n    select id, x = id - n\n",
+            "40",
+            "57",
+            0,
+        ),
+        (
+            _NUMBER + "    where id > n\n    group by flag\n"
+            "    select flag, x = sum(id * n)\n",
+            "3",
+            "8",
+            0,
+        ),
+        (
+            _NUMBER + "    where id > n\n    select id\n    order by id\n    limit n\n",
+            "3",
+            "8",
+            0,
+        ),
+        (
+            _NUMBER + "    where id > n\n    select id, x = Decimal(money, 9, n)\n",
+            "2",
+            "3",
+            0,
+        ),
+        (
+            "t: Text = {}\n\n" + _ROWS + "    where text > t\n"
+            "    select id, x = concat(text, t)\n",
+            '"ab"',
+            '"cd"',
+            0,
+        ),
+        (
+            "f: Float = {}\n\n" + _ROWS + "    where ratio > f\n"
+            "    select id, x = max(ratio, f)\n",
+            "0.5",
+            "0.7",
+            0,
+        ),
+        (
+            "n: Int = {}\n\n"
+            "table few:\n    from rows\n    where id < n + 10\n    select id\n\n"
+            "query result:\n    from few\n    where id > n\n    select id\n",
+            "40",
+            "57",
+            0,
+        ),
+        (
+            _ADD + _ROWS + "    select id, x = add(id), y = max(add(id), 9)\n",
+            "3",
+            "8",
+            0,
+        ),
+        (
+            "n: Int = {}\n\ndef add(v: Int) -> Int: return v + n\n\n"
+            + _ROWS
+            + "    where id > n\n    select id, x = max(add(id), id)\n",
+            "3",
+            "8",
+            0,
+        ),
+        # A Decimal quotient, remainder or conversion can write its numbers twice: so none of them
+        # has a slot, and no other read of the constant or of the `def` literal.
+        *(
+            (_NUMBER + f"    where id > n\n    select id, x = {value}\n", "3", "8", 0)
+            for value in (
+                "money / n",
+                "money / (id + n)",
+                "money % (id + n)",
+                "Decimal(id + n, 30, 2)",
+            )
+        ),
+        (
+            _NUMBER + "    where id > n\n    group by flag\n"
+            "    select flag, x = sum(money) / (count() + n)\n",
+            "3",
+            "8",
+            0,
+        ),
+        # The number that a Text constant writes is a read of it.
+        *(
+            ("t: Text = {}\n\n" + _ROWS + read, first, second, 0)
+            for first, second in (('"1.50"', '"2.50"'), ('"-1.50"', '"-2.50"'))
+            for read in (
+                "    where text > t\n    select id, x = Decimal(t)\n",
+                "    where text > t and money > Decimal(t, 9, 2)\n    select id\n",
+            )
+        ),
+        # So is a digit in the type of a parameter, which is no literal of an expression.
+        (
+            "n: Int = {}\n\nquery result(p: Decimal(9, n)):\n    from rows\n"
+            "    where id > n\n    select id, x = p\n",
+            "2",
+            "3",
+            0,
+        ),
+    ],
+)
+def test_a_literal_that_the_query_reads_twice_is_no_slot(
+    tmp_path: Path, target: str, body: str, first: str, second: str, slots: int
+) -> None:
+    """A slot is every read of its literal, or each read of a constant and of a `def` a slot: the
+    same query with another literal has the same SQL and only other fixed values, or, where the
+    literal is no slot, the same fixed values."""
+    policy = "bind_safe_literals"
+    bodies = [body.replace("{}", literal) for literal in (first, second)]
+    documents = [
+        emission_public.decode_public(emit(tmp_path, target, text, policy)[1])
+        for text in bodies
+    ]
+    assert [document["status"] for document in documents] == ["VERIFIED"] * 2
+    one, two = (
+        [_digits(v) for v in document["fixed_values"]] for document in documents
+    )
+
+    assert len(one) == len(two) == slots
+    assert (one != two) == (documents[0]["sql"] == documents[1]["sql"])
+    assert len({(a, b) for a, b in zip(one, two) if a != b}) <= 1
+    emit(tmp_path, target, bodies[0], policy)
+    _verify_execution_replay(tmp_path, target, "query", policy)
+
+
+_FEW_VALUES = "    values(v: Decimal(9, n), k: Int):\n        1.50, 5\n\n"
+_FEW = _ROWS.replace("rows", "few") + "    where k > n\n    select v\n"
+_SERIES = (
+    "query result:\n    from generate_series({}) as k\n    where k > n\n    select k\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("target", "body", "first", "second"),
+    [
+        *(
+            (
+                target,
+                "def net(v: Decimal | None) -> Decimal | None: return v * {}\n\n"
+                + _ROWS
+                + "    where net(money) > money\n"
+                "    select id, x = net(money), y = net(money) / 3\n",
+                "0.95",
+                "0.85",
+            )
+            for target in TARGETS
+        ),
+        *(
+            (
+                target,
+                "n: Int = {}\n\ntable few:\n" + _FEW_VALUES + _FEW,
+                "2",
+                "3",
+            )
+            for target in TARGETS
+        ),
+        *(
+            ("postgres", "n: Int = {}\n\n" + _SERIES.format(call), "2", "3")
+            for call in ("1, n, 1", "-n, 9, 1", "1, 9, n")
+        ),
+    ],
+)
+def test_a_constant_that_the_text_holds_has_no_slot_elsewhere(
+    tmp_path: Path, target: str, body: str, first: str, second: str
+) -> None:
+    """Also in the type of a VALUES column and in a table function, which are no expressions."""
+    policy = "bind_safe_literals"
+    documents = [
+        json.loads(emit(tmp_path, target, body.replace("{}", literal), policy)[1])
+        for literal in (first, second)
+    ]
+
+    assert [document["status"] for document in documents] == ["VERIFIED"] * 2
+    assert [document["fixed_values"] for document in documents] == [[], []]
+    assert documents[0]["sql"] != documents[1]["sql"]
+    _verify_execution_replay(tmp_path, target, "query", policy)
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_a_number_beside_a_total_or_a_window_is_a_slot(
+    tmp_path: Path, target: str
+) -> None:
+    """Each has the digits of its own column, which a total and an average have too."""
+    body = """table totals:
+    from rows
+    group by flag
+    select flag, total = sum(money), top = max(money), mean = avg(money)
+
+table earlier:
+    from rows
+    select:
+        id
+        flag
+        last = lag(money, 1) window(order by id)
+        running = sum(money) window(order by id)
+
+query result:
+    from earlier
+    inner join totals on totals.flag == earlier.flag
+    select id = earlier.id, a = totals.total * 0.05, b = totals.top * 0.15, c = totals.mean * 0.25, d = earlier.last * 0.35, e = earlier.running * 0.45
+"""
+    policy = "bind_safe_literals"
+    document = json.loads(emit(tmp_path, target, body, policy)[1])
+    assert document["status"] == "VERIFIED", document["blockers"]
+    values = [item["value"] for item in document["fixed_values"]]
+    assert values == ["0.05", "0.15", "0.25", "0.35", "0.45"]
+    _verify_execution_replay(tmp_path, target, "query", policy)
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_a_compared_number_past_the_widest_slot_stays_in_the_text(
+    tmp_path: Path, target: str
+) -> None:
+    long = "123456789012345678901234567890123456.5"
+    small = "0." + "1" * 31
+    body = (
+        f"query result:\n    from rows\n    where money < {long} and money != {small}\n"
+        "    select id\n"
+    )
+    document = json.loads(emit(tmp_path, target, body, "bind_safe_literals")[1])
+    if target == "mysql":
+        # MySQL has at most 30 decimal places, also for a literal.
+        assert document["status"] == "BLOCKED"
+        return
+    assert document["status"] == "VERIFIED", document["blockers"]
+    assert document["fixed_values"] == []
+    assert long in document["sql"] and small in document["sql"]
+
+
+@pytest.mark.parametrize(
+    ("test", "compared"),
+    [
+        ("rows.money == o.ratio", "{money} + 0e0 = {ratio} + 0e0"),
+        ("o.ratio != rows.money", "{ratio} + 0e0 <> {money} + 0e0"),
+        ("same_value(rows.money, o.ratio)", "{money} + 0e0 <=> {ratio} + 0e0"),
+        ("o.ratio <= rows.money <= o.ratio", "{money} BETWEEN {ratio} AND {ratio}"),
+        (
+            "Float(0) <= rows.money <= Float(0)",
+            "{money} + 0e0 BETWEEN {zero} + 0e0 AND {zero} + 0e0",
+        ),
+    ],
+)
+def test_a_decimal_beside_a_float_takes_the_canonical_zero(
+    tmp_path: Path, test: str, compared: str
+) -> None:
+    """MySQL compares it as a Float, and so as a sum with zero wherever it does one."""
+    body = (
+        f"query result:\n    from rows\n    where any({test} for o in rows)\n"
+        "    select id\n"
+    )
+    document = json.loads(emit(tmp_path, "mysql", body)[1])
+    expected = compared.format(
+        money="CAST(`s0`.`amount value` AS DOUBLE)",
+        ratio="`e0`.`ratio value`",
+        zero="CAST(CAST(0 AS SIGNED) AS DOUBLE)",
+    )
+
+    assert document["status"] == "VERIFIED"
+    assert f"WHERE ({expected})" in document["sql"]
+    _verify_execution_replay(tmp_path, "mysql", "query")
+
+
+_INT_BESIDE_FLOAT = (
+    "{} * f",
+    "f + {}",
+    "{} - f",
+    "f / {}",
+    "{} / f",
+    "{} == f",
+    "f != {}",
+    "{} < f",
+    "f >= {}",
+    "f <= {} <= f",
+    "id <= f <= {}",
+    "same_value({}, f)",
+)
+
+
+@pytest.mark.parametrize("target", check_project.TARGETS)
+@pytest.mark.parametrize("form", _INT_BESIDE_FLOAT)
+def test_an_int_beside_a_float_is_its_float(
+    target: str, form: str, tmp_path: Path
+) -> None:
+    """SQL writes the CAST; only in arithmetic, which converts the Int itself, is there none
+    on SQLite."""
+    sql = {
+        name: _numbers(tmp_path / name, target, f"    select id, v = {value}\n")["sql"]
+        for name, value in (
+            ("mixed", form.format("qty")),
+            ("written", form.format("Float(qty)")),
+        )
+    }
+    bare = "`s0`.`qty`"
+    if target == "sqlite" and any(operator in form for operator in "*+-/"):
+        assert "CAST(" not in sql["mixed"]
+        sql["written"] = sql["written"].replace(f"(CAST({bare} AS REAL))", bare)
+    assert sql["mixed"] == sql["written"]
+
+
+@pytest.mark.parametrize(
+    "form", ["id <= f <= {}", "f < 0 and f >= {}", "f > 0 or f <= {}"]
+)
+def test_duckdb_guards_the_operand_of_a_float_cast(tmp_path: Path, form: str) -> None:
+    def select(name: str, bound: str) -> str:
+        body = f"    select id, v = {form.format(bound)}\n"
+        return _numbers(tmp_path / name, "duckdb", body)["sql"]
+
+    assert select("explicit", "Float(price)") == select("mixed", "price")
+    assert "CASE WHEN " in select("division", "Float(100 / qty)")
+
+
+_COMPARED = (
+    "qty > f",
+    "f == qty",
+    "f <= qty <= 5",
+    "None <= qty <= f",
+    "same_value(qty, f)",
+    "qty * f > id",
+)
+
+
+@pytest.mark.parametrize("target", check_project.TARGETS)
+@pytest.mark.parametrize(
+    "body",
+    [
+        "    where {}\n    select id\n",
+        "    where not ({}) or id == 1\n    select v = 1 if {} else 0\n",
+        "    let k = {}\n    group by k\n    select k, n = count(), s = sum(qty * f)\n",
+        "    group by id\n    select id, n = sum(1.5 if {} else None)\n"
+        "    having sum(f) > count()\n",
+        "    let o = t\n    left join o on {o}\n    select a = t.id, b = o.id\n",
+        "    where any({o} for o in t)\n    select id\n",
+        "    select id, r = row_number() window(order by qty * f, id)\n"
+        "    qualify r == 1\n",
+    ],
+    ids=["where", "select", "group", "having", "join", "any", "window"],
+)
+def test_an_int_is_compared_with_a_float_wherever_a_test_stands(
+    target: str, body: str, tmp_path: Path
+) -> None:
+    for number, test in enumerate(_COMPARED):
+        other = test.replace("qty", "t.qty").replace("id", "t.id").replace("f", "o.f")
+        joined = other.replace("o.f(", "f(")
+        text = body.replace("{o}", joined).replace("{}", test)
+        _numbers(tmp_path / str(number), target, text)
+
+
+_CHAIN_REFUSED = {
+    "postgres": "between_types_not_admitted",
+    "mysql": "between_types_not_admitted",
+    "duckdb": "filter_predicate_not_admitted",
+    "sqlite": "expression_not_admitted",
+}
+_PAIRS = {
+    "id <= qty <= f": ("{qty} >= {id}", "{float_qty} <= {f}"),
+    "f <= qty <= id": ("{float_qty} >= {f}", "{qty} <= {id}"),
+    "Decimal(price, 20, 2) <= qty <= f": ("{qty} >= {wide}", "{float_qty} <= {f}"),
+    "qty <= Decimal(price, 20, 2) <= f": ("{wide} >= {qty}", "{float_wide} <= {f}"),
+    "9007199254740993 <= qty <= f": ("{qty} >= {big}", "{float_qty} <= {f}"),
+    "0.5000000000000000001 <= qty <= f": ("{qty} >= {fine}", "{float_qty} <= {f}"),
+    "id <= 9007199254740993 <= f": ("{big} >= {id}", "{float_big} <= {f}"),
+    # The parser writes a chain that falls as its two comparisons.
+    "f >= qty >= Decimal(price, 20, 2)": ("{f} >= {float_qty}", "{qty} >= {wide}"),
+}
+_PAIR_TERMS = {
+    "postgres": ("CAST({} AS pg_catalog.float8)", "CAST({} AS pg_catalog.int8)"),
+    "mysql": ("CAST({} AS DOUBLE)", "CAST({} AS SIGNED)"),
+    "duckdb": ("CAST({} AS DOUBLE)", "CAST({} AS BIGINT)"),
+    "sqlite": ("(CAST({} AS REAL))", "{}"),
+}
+
+
+@pytest.mark.parametrize("target", check_project.TARGETS)
+@pytest.mark.parametrize("chain", _PAIRS)
+def test_a_chain_beside_a_float_compares_each_pair_by_itself(
+    target: str, chain: str, tmp_path: Path
+) -> None:
+    """One BETWEEN would compare two exact numbers as Floats, in which 2**53 and 2**53 + 1 are
+    one."""
+    decimal = "price" in chain or "0.5" in chain
+    units = target == "sqlite" and decimal
+    refused = _CHAIN_REFUSED[target] if units and "<=" in chain else None
+    body = f"    where {chain}\n    select id\n"
+    document = _numbers(tmp_path, target, body, refused=refused)
+    if refused:
+        return
+    assert " BETWEEN " not in document["sql"]
+    if units or target == "duckdb" and "0.5" in chain:
+        # Written in units, or in two parts of the digits.
+        return
+    form = {"postgres": '"s0"."{}"', "duckdb": '"c{}"'}.get(target, "`s0`.`{}`")
+    terms = {
+        name: form.format(at if target == "duckdb" else name)
+        for at, name in enumerate(("id", "qty", "price", "f"))
+    }
+    real, whole = _PAIR_TERMS[target]
+    exact = "pg_catalog.numeric({}, 2)" if target == "postgres" else "DECIMAL({},2)"
+    terms["wide"] = f"CAST({terms['price']} AS {exact.format(20)})"
+    terms["fine"] = "CAST(0.5000000000000000001 AS {}(19,19))".format(
+        "pg_catalog.numeric" if target == "postgres" else "DECIMAL"
+    )
+    terms["big"] = whole.format("9007199254740993")
+    for name in ("qty", "wide", "big"):
+        terms[f"float_{name}"] = real.format(terms[name])
+    for pair in _PAIRS[chain]:
+        assert pair.format(**terms) in document["sql"], document["sql"]
+
+
+@pytest.mark.parametrize("target", check_project.TARGETS)
+@pytest.mark.parametrize(
+    "chain",
+    [
+        "1 <= qty <= f",
+        "price <= price <= f",
+        "0.5 <= price <= f",
+        "id <= 5 <= f",
+        "price <= 12345678901234567 <= f",
+        "f <= qty <= price",
+    ],
+)
+def test_a_chain_of_few_digits_beside_a_float_is_one_between(
+    target: str, chain: str, tmp_path: Path
+) -> None:
+    """Floats keep numbers of 15 digits apart, and one of 15 from every whole number."""
+    body = f"    where {chain}\n    select id\n"
+    assert " BETWEEN " in _numbers(tmp_path, target, body)["sql"]
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+@pytest.mark.parametrize(
+    ("chain", "kept", "bound"),
+    [
+        ("1.0 <= (0.5 if f > 1.5 else id) <= f", ("0.5", "1.5"), ("1.0",)),
+        ("id <= (5 if qty > 3 else qty) <= f", ("5", "3"), ()),
+        ("id <= 5 <= f", ("5",), ()),
+        # One BETWEEN reads each of these once.
+        ("1.0 <= (0.5 if f > 1.5 else price) <= f", (), ("0.5", "1.5", "1.0")),
+        ("id <= (5 if f > 1.5 else qty) <= 7", (), ("5", "1.5", "7")),
+    ],
+)
+def test_a_literal_in_the_value_of_two_tests_stays_in_the_text(
+    target: str,
+    chain: str,
+    kept: tuple[str, ...],
+    bound: tuple[str, ...],
+    tmp_path: Path,
+) -> None:
+    """Under `bind-safe` a slot stands once, so such a chain was refused."""
+    body = f"    where {chain}\n    select id\n"
+    document = _numbers(tmp_path, target, body, policy="bind-safe")
+    assert len(document["parameter_uses"]) == len(bound), document["sql"]
+    for literal in kept:
+        assert literal in document["sql"], document["sql"]
+
+
+@pytest.mark.parametrize("target", check_project.TARGETS)
+def test_a_chain_inside_the_value_of_a_chain_beside_a_float_is_refused(
+    target: str, tmp_path: Path
+) -> None:
+    """The SQL holds the value of such a chain twice, and would double at each level."""
+    value = "(qty if id <= qty <= f else id)"
+    for name, test, refused in (
+        ("chain", f"id <= {value} <= f", _CHAIN_REFUSED[target]),
+        ("way", f"id <= {value} and {value} <= f", None),
+    ):
+        body = f"    where {test}\n    select id\n"
+        _numbers(tmp_path / name, target, body, refused=refused)
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_a_bound_value_stands_in_one_test_of_a_chain(
+    target: str, tmp_path: Path
+) -> None:
+    for name, test, bound in (
+        # Its value stands in both.
+        ("chain", "id <= 9007199254740993 <= f", 0),
+        ("bound", "9007199254740993 <= qty <= f", 1),
+        ("fine", "0.5000000000000000001 <= qty <= f", 1),
+    ):
+        body = f"    where {test}\n    select id\n"
+        document = _numbers(tmp_path / name, target, body, policy="bind-safe")
+        assert len(document["fixed_values"]) == bound
+
+
+@pytest.mark.parametrize("target", ["duckdb", "sqlite"])
+@pytest.mark.parametrize(
+    ("chain", "found"),
+    [
+        ("id <= qty <= f", [4, 2**53]),
+        ("f >= qty >= id", [4, 2**53]),
+        ("9007199254740993 <= qty <= f", [2**53]),
+        ("price + 9007199254740993 <= qty <= f", [2**53]),
+        ("id <= 9007199254740992 <= f", [3, 4, 2**53]),
+        ("f >= 0.5 >= 0.5000000000000000001", []),
+        ("0.5000000000000000001 <= 0.5 <= f", []),
+        ("id <= qty + 0 <= f", [4, 2**53]),
+    ],
+)
+def test_a_chain_beside_a_float_keeps_the_rows_of_two_comparisons(
+    target: str, chain: str, found: list[int], tmp_path: Path
+) -> None:
+    lower, value, upper = re.split(" [<>]= ", chain)
+    operator = ">=" if ">=" in chain else "<="
+    written = f"{lower} {operator} {value} and {value} {operator} {upper}"
+    refused = None
+    if target == "sqlite" and ("+" in chain or chain.startswith("0.5")):
+        refused = _CHAIN_REFUSED[target]
+    rows = [(2**53, 2**53 + 1), (2**53 + 1, 2**53), (3, 2), (4, 2**53)]
+    for name, test, detail in (("chain", chain, refused), ("written", written, None)):
+        body = f"    where {test}\n    select id\n"
+        document = _numbers(tmp_path / name, target, body, refused=detail)
+        if detail:
+            continue
+        sql = document["sql"]
+        if target == "sqlite":
+            connection = sqlite3.connect(":memory:")
+            connection.execute("CREATE TABLE t (id INT, qty INT, price INT, f REAL)")
+        else:
+            connection = pytest.importorskip("duckdb").connect(":memory:")
+            connection.execute(
+                "CREATE TEMP TABLE pietto_arrow_0"
+                " (c0 BIGINT, c1 BIGINT, c2 DECIMAL(6, 2), c3 DOUBLE)"
+            )
+        with closing(connection):
+            table = "t" if target == "sqlite" else "pietto_arrow_0"
+            for row in rows:
+                values = (*row, 0, 2.0**53)
+                connection.execute(f"INSERT INTO {table} VALUES (?, ?, ?, ?)", values)
+            assert sorted(id for (id,) in connection.execute(sql).fetchall()) == found
+
+
+@pytest.mark.parametrize("test", ["rows.id == o.ratio", "same_value(o.ratio, rows.id)"])
+def test_a_postgres_full_join_matches_an_int_with_a_float(
+    test: str, tmp_path: Path
+) -> None:
+    """It is a float8 there, whose `=` PostgreSQL can hash and merge; MySQL's form of a FULL
+    JOIN keeps fields of one type."""
+    body = (
+        "query result:\n    from rows\n    let o = rows\n"
+        f"    full join o on {test}\n    select a = rows.id, b = o.id\n"
+    )
+    refusal = _refusal(tmp_path, "full", body)
+    assert refusal and refusal[0] == "full_join_not_admitted"
+
+
+def test_a_let_constant_keeps_its_type_in_a_project(tmp_path: Path) -> None:
+    for target in ("postgres", "duckdb"):
+        document = _numbers(
+            tmp_path / target,
+            target,
+            "    let k = 0.05\n"
+            "    select id, a = f * (1 - k), b = price * k, c = k, d = max(f, k)\n",
+        )
+        assert [
+            (column["logical_type"]["name"], column["logical_type"]["parameters"])
+            for column in document["columns"][1:]
+        ] == [
+            ("Float", None),
+            ("Decimal", {"precision": 8, "scale": 4}),
+            ("Decimal", {"precision": 2, "scale": 2}),
+            ("Float", None),
+        ]
+        real = "pg_catalog.float8" if target == "postgres" else "DOUBLE"
+        assert f"CAST('0.95' AS {real})" in document["sql"]
+        assert f"CAST('0.05' AS {real})" in document["sql"]
+
+
+def test_mysql_checks_that_a_value_fits_its_decimal(tmp_path: Path) -> None:
+    # MySQL's own CAST writes the largest number of the type and a warning.
+    narrow = _numbers(
+        tmp_path / "n", "mysql", "    select id, x = Decimal(price, 5, 3)\n"
+    )
+    wide = _numbers(
+        tmp_path / "w", "mysql", "    select id, x = Decimal(price, 7, 3)\n"
+    )
+
+    returning = "RETURNING DECIMAL(5,3) ERROR ON ERROR"
+    assert (
+        f" JSON_VALUE(CAST(`s0`.`price` AS JSON), _utf8mb4'$' {returning}) AS `x`"
+        in (narrow["sql"])
+    )
+    assert " CAST(`s0`.`price` AS DECIMAL(7,3)) AS `x`" in wide["sql"]
+
+
+def test_mysql_reads_an_int_beside_a_fraction_as_a_decimal(tmp_path: Path) -> None:
+    # An index on the Int column would look the fraction up as the nearest Int, and drop
+    # the test: `qty == 0.5` found the rows of 1.
+    read = "CAST(`s0`.`qty` AS DECIMAL(20,1))"
+    half = "CAST(0.5 AS DECIMAL(1,1))"
+    for number, (predicate, expected) in enumerate(
+        {
+            "qty == 0.5": f"{read} = {half}",
+            "qty != 0.5": f"{read} <> {half}",
+            "qty in (0.5)": f"{read} IN ({half})",
+            "same_value(qty, 0.5)": f"{read} <=> {half}",
+            "0.5 <= qty <= 2": f"{read} BETWEEN {half}",
+            "qty in (1, 0.5)": "`s0`.`qty` IN (CAST(1 AS SIGNED), ",
+            "qty < 0.5": f"`s0`.`qty` < {half}",
+            "qty == 3": "`s0`.`qty` = CAST(3 AS SIGNED)",
+        }.items()
+    ):
+        body = f"    where {predicate}\n    select id\n"
+        document = _numbers(tmp_path / str(number), "mysql", body)
+        assert expected in document["sql"], (predicate, document["sql"])
+        encoded = json.dumps(document, ensure_ascii=False)
+        assert emission_public.decode_public(encoded.encode()) == document
+        if read in expected:
+            for before, after in ((read, "`s0`.`qty`"), ("(20,1)", "(19,1)")):
+                with pytest.raises(ValueError):
+                    emission_public.decode_public(
+                        encoded.replace(before, after).encode()
+                    )
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql", "duckdb"))
+def test_a_constant_sets_a_number_and_never_a_type(tmp_path: Path, target: str) -> None:
+    declared = "k: Int = 3\nrate: Decimal(5, 4) = 0.05\n\n"
+    body = (
+        "    let m = k + 1\n"
+        "    where id > k\n"
+        "    select id, a = price * k, b = price * rate, c = coalesce(nullif(price, 1), k), "
+        "d = price * m, e = price * (k * 1.5), f = price * -(k - 1)\n"
+    )
+    written = _numbers(tmp_path / "written", target, body, declared)
+    another = _numbers(
+        tmp_path / "set", target, body, declared, {"k": "12345", "rate": "0.1234"}
+    )
+    literals = _numbers(
+        tmp_path / "literals",
+        target,
+        body.replace("rate", "Decimal(0.05, 5, 4)").replace("k", "3"),
+    )
+
+    # An Int constant counts as any Int, and a literal 3 as a number of one digit.
+    assert [c["logical_type"]["parameters"] for c in written["columns"][1:]] == [
+        {"precision": 25, "scale": 2},
+        {"precision": 11, "scale": 6},
+        {"precision": 21, "scale": 2},
+        {"precision": 25, "scale": 2},
+        {"precision": 27, "scale": 3},
+        {"precision": 25, "scale": 2},
+    ]
+    assert another["columns"] == written["columns"]
+    assert [c["logical_type"]["parameters"] for c in literals["columns"][1:]] == [
+        {"precision": 7, "scale": 2},
+        {"precision": 11, "scale": 6},
+        {"precision": 6, "scale": 2},
+        # A `let` is read by its name, so its sum counts as any Int.
+        {"precision": 25, "scale": 2},
+        {"precision": 8, "scale": 3},
+        {"precision": 7, "scale": 2},
+    ]
+    if target == "duckdb":
+        return
+    # A constant beside a Decimal stays in the text, so its read in the filter does too, and so do
+    # the numbers of a `let` that an operator reads. The slot is the number of the query.
+    bound = _numbers(tmp_path / "bound", target, body, declared, policy="bind-safe")
+    assert bound["columns"] == written["columns"]
+    assert [item["value"] for item in bound["fixed_values"]] == ["1.5"]
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_the_replay_gives_a_constant_the_digits_of_its_type(
+    tmp_path: Path, target: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    body = "    select id, a = price * k\n"
+    encoded = json.dumps(
+        document := _numbers(tmp_path, target, body, "k: Int = 3\n\n"),
+        ensure_ascii=False,
+    ).encode()
+    # The document names no constant: without the program the replay reads a literal 3.
+    with pytest.raises(ValueError):
+        emission_public.decode_public(encoded)
+    monkeypatch.setattr(emission_state._State, "declared_ints", frozenset({3}))
+    assert emission_public.decode_public(encoded) == document
+
+
+def test_the_fraction_of_a_quantile_over_ints_is_a_float(tmp_path: Path) -> None:
+    document = _numbers(
+        tmp_path,
+        "postgres",
+        "    group by id\n    select id, x = quantile(qty, 0.5)\n",
+    )
+
+    assert "PERCENTILE_CONT(CAST('0.5' AS pg_catalog.float8))" in document["sql"]
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_the_replay_derives_each_number_literal_and_conversion(
+    tmp_path: Path, target: str
+) -> None:
+    document = _numbers(
+        tmp_path,
+        target,
+        "    where price > f and f > 1\n"
+        "    select id, a = price * 0.05, b = Float(price), c = Decimal(price, 5, 3)\n",
+    )
+    encoded = json.dumps(document, ensure_ascii=False)
+    assert emission_public.decode_public(encoded.encode()) == document
+    changes = {
+        "postgres": [
+            ("CAST(0.05 AS pg_catalog.numeric(2,2))", "0.05"),
+            ("0.05 AS pg_catalog.numeric(2,2)", "0.05 AS pg_catalog.numeric(3,2)"),
+            ("CAST('1.0' AS pg_catalog.float8)", "CAST('1.5' AS pg_catalog.float8)"),
+            ("AS pg_catalog.numeric(5, 3)", "AS pg_catalog.numeric(6, 3)"),
+        ],
+        "mysql": [
+            ("CAST(0.05 AS DECIMAL(2,2))", "0.05"),
+            ("0.05 AS DECIMAL(2,2)", "0.05 AS DECIMAL(3,2)"),
+            ("CAST(1.0e0 AS DOUBLE)", "CAST(1.5e0 AS DOUBLE)"),
+            ("DECIMAL(5,3) ERROR", "DECIMAL(6,3) ERROR"),
+        ],
+    }[target] + [
+        ('"value": "0.05"', '"value": "0.06"'),
+        ('"value": "0x1.0000000000000p+0"', '"value": "0x1.8000000000000p+0"'),
+        ('{"overflow": "target_checked_decimal_overflow"}', "{}"),
+    ]
+    for before, after in changes:
+        assert before in encoded, before
+        with pytest.raises(ValueError):
+            emission_public.decode_public(encoded.replace(before, after).encode())

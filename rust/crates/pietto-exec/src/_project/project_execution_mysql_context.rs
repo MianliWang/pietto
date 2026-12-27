@@ -9,12 +9,17 @@ use std::sync::Arc;
 
 use pietto_drivers::Value as Native;
 use pietto_drivers::mysql::conn::{Connection, Row};
+use pietto_emit::_project::project_catalog_storage::{ColumnType, enum_summary};
+use pietto_emit::_project::project_mysql_enum::{self, Comparison, DUPLICATE_SQL};
 use pietto_emit::_project::project_sql_emission_ast::{
-    Producer, Unit, ValueRoot, inline_body, inline_values, row_value_roots,
+    Producer, Unit, ValueRoot, compiled_statement_units, inline_body, inline_values,
+    row_value_roots, statement_units,
 };
-use pietto_emit::_project::project_sql_emission_rendering::MYSQL_HINT;
+use pietto_emit::_project::project_sql_emission_contract::{BoundField, BoundSource};
+use pietto_emit::_project::project_sql_emission_rendering::{MYSQL_HINT, RenderedSQL, Subject};
 use pietto_emit::_project::project_sql_emission_rows::{
-    MYSQL_PACKET_CHARACTERS, RowOriginal, RowValue, value_nodes,
+    MYSQL_PACKET_CHARACTERS, RowOriginal, RowValue, SQLOperation, declared_storage,
+    field_realization, value_nodes,
 };
 use pietto_emit::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery as Q;
 use pietto_ir::ir::model::{SymbolId, SymbolNamespace};
@@ -24,31 +29,39 @@ use pietto_results::_project::project_result_output::source_read_columns;
 use pyvalue::json::Value as JsonValue;
 
 use crate::_project::project_execution::{
-    ExecutionError, mysql_values_only, request_state, verify_deployment,
+    ExecutionError, assured_sources, mysql_values_only, request_state, verify_deployment,
+    verify_mode,
 };
 use crate::_project::project_execution_binding_verification::{State, atoms_eq};
 use crate::_project::project_execution_mysql::MySQLExecution;
 use crate::_project::project_execution_mysql_native::{
-    Channel, MySQLError, exec, native_meta, read_control, text,
+    Channel, Control, MySQLError, exec, native_meta, read_control, text,
 };
 use crate::_project::project_execution_postgres::{catalog_value, int};
-use crate::_project::project_execution_reader::NativeMeta;
+use crate::_project::project_execution_reader::{CODES, NativeMeta};
 use crate::_project::project_execution_source::ConnectionIdentity;
 use crate::_project::project_execution_source::{
     _observation_state, Admission, LiveConnection, ObservedSource, RequirementState,
     RetainedSourceRequirement, SourceAdmissions, TokenType, identifier, requirement_state,
-    requires_temporal_uuid_catalog, verify_requirement, verify_source_observations,
-    verify_temporal_uuid_catalog,
+    verify_requirement, verify_source_observations,
 };
 use crate::_project::project_guard_context::{
     GuardContextFace, GuardContextFaceMethods, GuardOwner, guard_source_schema_sql,
     verify_guard_source_columns,
 };
 use crate::_project::project_guard_program::GuardProgram;
-use crate::_project::project_mysql_view_source::{ViewLimits, recognize_view};
+use crate::_project::project_mysql_view_admission as admission;
+use crate::_project::project_mysql_view_admission::Again;
+use crate::_project::project_mysql_view_source::{
+    ViewDefinition, ViewLimits, ViewSourceError, lex, recognize_view, stopped_at,
+};
 use crate::_project::project_mysql_view_source_verification::{
-    Edge, Key, SecurityPath, SourceObject, security_paths, verify_closure, verify_view,
-    verify_view_columns,
+    Edge, GeneratedColumn, Key, SecurityPath, SourceObject, security_paths, verify_closure,
+    verify_view, view_traits,
+};
+use crate::_project::project_premise_verification::{
+    FailedPremise, PremiseOwner as _, PremiseSubject, RefusedView, named_columns, read_columns,
+    refused, rule_reads, stale_column,
 };
 use crate::py::ArtifactFields;
 
@@ -83,7 +96,7 @@ fn values(row: &[Native]) -> Vec<PyValue> {
 }
 
 /// `str` of a driver cell (None for another type).
-fn string(value: &Native) -> Option<String> {
+pub(crate) fn string(value: &Native) -> Option<String> {
     match value {
         Native::Str(s) => s.as_str().map(str::to_owned),
         _ => None,
@@ -114,7 +127,7 @@ pub(crate) fn data_read(
     sql: &str,
     arguments: &[Native],
 ) -> Result<(Vec<pietto_drivers::mysql::conversion::Field>, Vec<Row>), MySQLError> {
-    owner.data(|c| read_control(owner, c, Channel::Data, sql, arguments, false, false))?
+    owner.data(|c| read_control(owner, c, Channel::Data, sql, arguments, Control::Read))?
 }
 
 /// py: `_project/project_execution_mysql_context.py:42`
@@ -122,7 +135,7 @@ pub(crate) fn data_read(
 /// data connection (`native_epoch(owner)`).
 ///
 /// # Errors
-/// `read_control`'s, `MYSQL_TRANSACTION_OBSERVATION_REQUIRED`.
+/// `read_control`'s, `MYSQL_SESSION_MISSING`, `MYSQL_TRANSACTION_OBSERVATION_REQUIRED`.
 pub fn native_epoch(
     owner: &MySQLExecution,
     connection: &mut Connection,
@@ -137,9 +150,8 @@ pub fn native_epoch(
         connection,
         channel,
         EPOCH_SQL,
-        &[id, text(&a.user)],
-        false,
-        false,
+        &[id.clone(), text(&a.user)],
+        Control::Read,
     )?;
     let strength = strength(owner, " ");
     let context = owner.context.as_deref().unwrap_or_default();
@@ -155,6 +167,25 @@ pub fn native_epoch(
             && is(&row[8], &a.roles)
             && is(&row[9], &a.database)
     };
+    // The transaction is Pietto's to end. Where the control connection finds it over, or no thread
+    // of the session, the server has ended the session.
+    let ended = |rows: &[Row]| match rows.first() {
+        Some(row) => Ok::<_, MySQLError>(row.len() == 10 && !is(&row[2], "ACTIVE")),
+        None => {
+            let (_, threads) = read_control(
+                owner,
+                connection,
+                channel,
+                "SELECT THREAD_ID FROM performance_schema.threads WHERE PROCESSLIST_ID=%s",
+                &[id],
+                Control::Read,
+            )?;
+            Ok(threads.is_empty())
+        }
+    };
+    if !valid && channel == Channel::Control && ended(&rows)? {
+        return Err(exec("MYSQL_SESSION_MISSING"));
+    }
     if !valid {
         return Err(exec("MYSQL_TRANSACTION_OBSERVATION_REQUIRED"));
     }
@@ -267,6 +298,22 @@ fn nodes(values: Vec<RowValue>, out: &mut Vec<RowValue>) {
     }
 }
 
+/// The characters of the CAST around the CONCAT or REPLACE of `operation`, 0 without one: where a
+/// packet has fewer bytes, the CAST gives NULL for every text.
+fn cast_characters(rendered: &RenderedSQL, operation: &SQLOperation) -> i64 {
+    let subject = Subject::from(operation.original.original_ref());
+    (rendered.events.iter())
+        .filter(|event| event.role == "scalar_call_close" && event.subject == subject)
+        .filter_map(|event| {
+            let (start, end) = (event.start.try_into().ok()?, event.end.try_into().ok()?);
+            let text = std::str::from_utf8(rendered.sql.get::<std::ops::Range<usize>>(start..end)?);
+            let (width, _) = text.ok()?.strip_prefix(") AS CHAR(")?.split_once(')')?;
+            width.parse().ok()
+        })
+        .max()
+        .unwrap_or(0)
+}
+
 /// py: `_project/project_execution_mysql_context.py:127`
 /// Derive every growing Text operation from the verified rendered AST.
 ///
@@ -277,11 +324,11 @@ pub fn mysql_text_packet_requirements(
     owner: &MySQLExecution,
 ) -> Result<Vec<PacketRequirement>, MySQLError> {
     let units: &[Unit] = match owner.request.artifact.fields() {
-        ArtifactFields::Compiled(base) => &base.ast.units,
+        ArtifactFields::Compiled(base) => compiled_statement_units(&base.ast),
         ArtifactFields::Project(base) => match &base.ast {
-            Q::SQLRowQuery(q) => &q.bodies,
-            Q::SQLJoinQuery(q) => &q.units,
-            Q::CompiledSQLQuery(q) => &q.units,
+            query @ (Q::SQLRowQuery(_) | Q::SQLJoinQuery(_) | Q::CompiledSQLQuery(_)) => {
+                statement_units(&base.arena, query)
+            }
             Q::SQLSelect(_) => {
                 return Err(Raised::new(
                     "AttributeError",
@@ -324,7 +371,8 @@ pub fn mysql_text_packet_requirements(
             }) else {
                 return Err(exec("MYSQL_TEXT_PACKET_BOUND"));
             };
-            requirements.push((node.original.original_ref(), maximum * 4));
+            let cast = cast_characters(owner.request.artifact.fields().rendered(), &node);
+            requirements.push((node.original.original_ref(), cast.max(maximum * 4)));
         }
     }
     Ok(requirements)
@@ -433,6 +481,14 @@ struct Acquisition<'a> {
     active: HashSet<Key>,
     visited: HashSet<Key>,
     total_bytes: i64,
+    /// The types of each relation's columns, by its position in `records`.
+    types: Vec<Vec<(String, ColumnType, String)>>,
+    /// The root that the catalog does not have, or shows without a column.
+    missing: Option<Key>,
+    /// Why the route does not read a view.
+    refused: Option<RefusedView>,
+    /// The columns of which two equal values may differ, or whose sum follows its order.
+    uneven: HashSet<(Key, String)>,
 }
 
 impl Acquisition<'_> {
@@ -454,6 +510,7 @@ impl Acquisition<'_> {
         self.active.insert(key.clone());
         let position = self.records.len();
         self.records.push(None);
+        self.types.push(Vec::new());
         let relation = identifier(&key.0, "mysql")? + "." + &identifier(&key.1, "mysql")?;
         let names = [text(&key.0), text(&key.1)];
         let (_, kind) = data_read(
@@ -462,11 +519,24 @@ impl Acquisition<'_> {
             &names,
         )?;
         let view = kind.len() == 1 && is(&kind[0][0], "VIEW");
+        if kind.is_empty() && depth == 0 {
+            self.missing = Some(key.clone());
+        }
         if kind.len() != 1 || !(view || is(&kind[0][0], "BASE TABLE")) {
             return Err(exec("MYSQL_SOURCE_METADATA_REQUIRED"));
         }
         let show = "SHOW CREATE ".to_owned() + if view { "VIEW " } else { "TABLE " } + &relation;
-        let (_, definition) = data_read(owner, &show, &[])?;
+        let shown = data_read(owner, &show, &[]);
+        // MySQL shows a view over a table that is gone, or that its definer may not read, with a warning.
+        let gone = |error: &MySQLError| matches!(error, MySQLError::Raised(r) if r.message == "MYSQL_CONTROL_WARNING");
+        if view && shown.as_ref().is_err_and(gone) {
+            self.refused = Some(RefusedView {
+                function: None,
+                explanation: Some(admission::gone_explanation(key)),
+            });
+            return Err(exec("MYSQL_SOURCE_METADATA_REQUIRED"));
+        }
+        let (_, definition) = shown?;
         let native = (definition.len() == 1 && is(&definition[0][0], &key.1))
             .then(|| definition[0].get(1).and_then(string))
             .flatten();
@@ -487,13 +557,27 @@ impl Acquisition<'_> {
             else {
                 return Err(Raised::new("TypeError", "expected string").into());
             };
-            let parsed = Arc::new(recognize_view(
-                key,
-                &native,
-                &charset,
-                &collation,
-                &self.limits,
-            )?);
+            let view = recognize_view(key, &native, &charset, &collation, &self.limits);
+            let parsed = Arc::new(view.inspect_err(|error| {
+                if FORMS.contains(&error.0.as_str()) {
+                    let at = stopped_at(&native, &self.limits);
+                    self.refused = Some(RefusedView {
+                        function: None,
+                        explanation: Some(admission::form_explanation(key, at.as_deref())),
+                    });
+                }
+            })?);
+            let tokens = lex(&native, &self.limits)?;
+            if let Some((name, why)) = admission::refused_call(&parsed, &tokens) {
+                self.refused = Some(RefusedView {
+                    explanation: Some(admission::call_explanation(key, &name, why)),
+                    function: Some(name),
+                });
+            }
+            self.witness(key, &parsed)?;
+            if self.refused.is_some() {
+                return Err(ViewSourceError::new("MYSQL_VIEW_UNQUALIFIED_CALL").into());
+            }
             for (_, schema, name) in verify_view(&parsed, &self.limits)? {
                 self.acquire(&(schema, name), depth + 1)?;
             }
@@ -508,16 +592,48 @@ impl Acquisition<'_> {
             return Err(exec("MYSQL_SOURCE_PERSISTENT_IDENTITY"));
         }
         // Calls in every nested view have been rejected before type resolution.
+        // A view may hand an ENUM through. On tables without an ENUM avoid
+        // parsing all the COLLATE branches. Missing evidence never qualifies one.
+        let proof = if recognized.is_some()
+            || native
+                .as_bytes()
+                .windows(5)
+                .any(|part| part.eq_ignore_ascii_case(b"enum("))
+        {
+            DUPLICATE_SQL.as_str()
+        } else {
+            "NULL"
+        };
         let (_, columns) = data_read(
             owner,
-            "SELECT COLUMN_NAME,EXTRA,GENERATION_EXPRESSION FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=%s AND TABLE_NAME=%s ORDER BY ORDINAL_POSITION",
+            &format!(
+                "SELECT COLUMN_NAME,EXTRA,GENERATION_EXPRESSION,DATA_TYPE,COLUMN_TYPE,CHARACTER_MAXIMUM_LENGTH,NUMERIC_PRECISION,NUMERIC_SCALE,CHARACTER_SET_NAME,COLLATION_NAME,CAST({proof} AS CHAR CHARACTER SET utf8mb4) AS enum_duplicate FROM information_schema.COLUMNS c WHERE TABLE_SCHEMA=%s AND TABLE_NAME=%s ORDER BY ORDINAL_POSITION"
+            ),
             &names,
         )?;
+        // MySQL shows a user only the columns that it has a privilege on.
+        if columns.is_empty() && depth == 0 {
+            self.missing = Some(key.clone());
+        }
+        self.types[position] = (columns.iter())
+            .map(|row| column_type(row))
+            .collect::<Option<_>>()
+            .ok_or_else(|| exec("MYSQL_SOURCE_METADATA_REQUIRED"))?;
+        let uneven = |row: &&Row| {
+            let floats = ["float", "double"].iter().any(|kind| is(&row[3], kind));
+            // Two numbers of a JSON column are equal with other digits.
+            floats
+                || is(&row[3], "json")
+                || string(&row[9]).is_some_and(|c| !admission::by_bytes(&c))
+        };
+        self.uneven.extend(
+            (columns.iter().filter(uneven)).filter_map(|row| Some((key.clone(), string(&row[0])?))),
+        );
         self.records[position] = Some(Arc::new(SourceObject {
             key: key.clone(),
             kind: string(&kind[0][0]).unwrap_or_default(),
             engine: string(&kind[0][1]),
-            columns: columns.iter().map(|c| values(c)).collect(),
+            columns: columns.iter().map(|c| values(&c[..3])).collect(),
             view: recognized,
             context: self.context.clone(),
             native_definition: native,
@@ -526,6 +642,131 @@ impl Acquisition<'_> {
         self.visited.insert(key.clone());
         Ok(())
     }
+}
+
+impl Acquisition<'_> {
+    /// The second witness of the text: the server's own list of what `view` reads and calls, each
+    /// row of which stands in the text. It shows only what the user may see, so it proves no absence.
+    /// MySQL leaves out the schema of a table that is the view's own, so a table could pass for a
+    /// common table expression with its name.
+    fn witness(&mut self, key: &Key, view: &ViewDefinition) -> Result<(), MySQLError> {
+        let names = [text(&key.0), text(&key.1)];
+        let (_, routines) = data_read(self.owner, ROUTINES_SQL, &names)?;
+        if let Some(row) = routines.first() {
+            let name = row
+                .first()
+                .and_then(string)
+                .ok_or_else(|| exec("MYSQL_SOURCE_METADATA_REQUIRED"))?;
+            self.refused = Some(RefusedView {
+                explanation: Some(admission::call_explanation(
+                    key,
+                    &name,
+                    admission::Reason::Foreign,
+                )),
+                function: Some(name),
+            });
+            return Err(ViewSourceError::new("MYSQL_VIEW_UNQUALIFIED_CALL").into());
+        }
+        let (_, tables) = data_read(self.owner, TABLES_SQL, &names)?;
+        let read = |row: &Row| {
+            let [db, table] = row.as_slice() else {
+                return false;
+            };
+            (view.references.iter()).any(|(_, schema, name)| is(db, schema) && is(table, name))
+        };
+        if !tables.iter().all(read) {
+            self.refused = Some(RefusedView {
+                function: None,
+                explanation: Some(admission::form_explanation(key, Some("WITH"))),
+            });
+            return Err(ViewSourceError::new("MYSQL_VIEW_SYNTAX").into());
+        }
+        Ok(())
+    }
+}
+
+/// The stored functions that a view calls.
+const ROUTINES_SQL: &str = "SELECT SPECIFIC_NAME FROM information_schema.VIEW_ROUTINE_USAGE WHERE TABLE_SCHEMA=%s AND TABLE_NAME=%s ORDER BY SPECIFIC_NAME";
+/// The tables and views that a view reads.
+const TABLES_SQL: &str = "SELECT TABLE_SCHEMA,TABLE_NAME FROM information_schema.VIEW_TABLE_USAGE WHERE VIEW_SCHEMA=%s AND VIEW_NAME=%s";
+
+/// What the reader says of a text that MySQL wrote and it does not know.
+const FORMS: &[&str] = &[
+    "MYSQL_VIEW_SYNTAX",
+    "MYSQL_VIEW_TOKEN",
+    "MYSQL_VIEW_IDENTIFIER",
+    "MYSQL_VIEW_NUMERIC_TOKEN",
+    "MYSQL_VIEW_COMMENT_OR_CONTROL",
+    "MYSQL_VIEW_DERIVED_ALIAS",
+    "MYSQL_VIEW_QUALIFICATION",
+    "MYSQL_VIEW_TRAILING_SYNTAX",
+];
+
+/// One row of the columns read: a name and its type.
+fn column_type(row: &[Native]) -> Option<(String, ColumnType, String)> {
+    let [
+        name,
+        _,
+        _,
+        data_type,
+        column_type,
+        characters,
+        precision,
+        scale,
+        charset,
+        collation,
+        duplicate,
+    ] = row
+    else {
+        return None;
+    };
+    let (column_type, charset) = (string(column_type)?, string(charset));
+    let data_type = string(data_type)?;
+    let collation = string(collation);
+    let max_characters = whole(characters);
+    let mut enum_comparison = Comparison::Unproved;
+    if let Some(proof) = string(duplicate) {
+        let positions;
+        let pair = if proof == "[]" {
+            &[][..]
+        } else {
+            let (a, b) = proof
+                .strip_prefix('[')?
+                .strip_suffix(']')?
+                .split_once(',')?;
+            positions = [a.trim().parse().ok()?, b.trim().parse().ok()?];
+            &positions[..]
+        };
+        enum_comparison = project_mysql_enum::comparison(
+            &column_type,
+            collation.as_deref(),
+            max_characters,
+            Some(pair),
+        )?;
+    }
+    let is_enum = data_type == "enum";
+    let rejected = is_enum && enum_comparison != Comparison::Distinct;
+    let sql_type = ColumnType::Mysql {
+        data_type,
+        column_type: column_type.clone(),
+        max_characters,
+        precision: whole(precision),
+        scale: whole(scale),
+        character_set: charset.clone(),
+        enum_comparison,
+    };
+    let mut text = if is_enum {
+        enum_summary(&sql_type).unwrap_or(column_type)
+    } else {
+        column_type
+    };
+    if let Some(other) = charset.filter(|s| s != "utf8mb4") {
+        text.push_str(&format!(" CHARACTER SET {other}"));
+    }
+    if let Some(collation) = collation.filter(|_| rejected) {
+        text.push_str(&format!(" COLLATE {collation}"));
+    }
+    Some((string(name)?, sql_type, text))
 }
 
 /// `zip(a, b, strict=True)`'s refusal.
@@ -541,6 +782,41 @@ fn zip_strict(left: usize, right: usize, argument: usize) -> Result<(), MySQLErr
     .into())
 }
 
+/// Why an attempt may not read `column`, which its statement may not name.
+fn refused_column(column: &GeneratedColumn) -> RefusedView {
+    let ((schema, table), name) = (&column.relation, &column.column);
+    let explanation = if column.index {
+        format!(
+            "the index {name} of {schema}.{table} does not hold each value of its expression, and \
+             MySQL reads it in place of the same expression, so rows could be lost: give each CAST \
+             in it a type that holds the whole value, such as DOUBLE for a FLOAT; where a TIMESTAMP \
+             is read no type does, since the time zone of the session that wrote the row counts; or \
+             drop the index, or leave a column of its expression out of the query, and out of the \
+             view that names it"
+        )
+    } else if column.replaces {
+        format!(
+            "the generated column {name} of {schema}.{table} does not hold each value of its \
+             expression, and MySQL reads a column that has an index in place of the same \
+             expression, so rows could be lost: give {name}, and each CAST in its expression, a type \
+             that holds the whole value, such as DOUBLE for a FLOAT; where a TIMESTAMP is read or \
+             stored no type does, since the time zone of the session that wrote the row counts; or \
+             drop its index, or leave a column of its expression out of the query, and out of the \
+             view that names it"
+        )
+    } else {
+        format!(
+            "{name} of {schema}.{table} is a VIRTUAL generated column, which MySQL computes where \
+             the query or a view names it: store the column, or leave it out of the query and the \
+             view"
+        )
+    };
+    RefusedView {
+        function: None,
+        explanation: Some(explanation),
+    }
+}
+
 /// The qualified source objects and each artifact source's schema metadata.
 pub type Qualified = (Arc<Vec<Arc<SourceObject>>>, Vec<Vec<NativeMeta>>);
 
@@ -552,8 +828,10 @@ pub type Qualified = (Arc<Vec<Arc<SourceObject>>>, Vec<Vec<NativeMeta>>);
 ///
 /// # Errors
 /// The owner's checkpoint and refresh, `verify_deployment`'s,
-/// `MYSQL_SOURCE_QUALIFICATION_OWNER`, `MYSQL_NATIVE_CONTEXT`, the acquisition's, the view
-/// verification's, the qualification's, the schema checks', the driver's.
+/// `MYSQL_SOURCE_QUALIFICATION_OWNER`, `MYSQL_NATIVE_CONTEXT`, the acquisition's,
+/// `MYSQL_SOURCE_RELATION_MISSING`, `MYSQL_SOURCE_COLUMN_MISSING` and `MYSQL_SOURCE_COLUMN_TYPE`
+/// for a source that the catalog no longer has as the contract states it, the view verification's,
+/// the qualification's, the schema checks', the driver's.
 pub fn qualify_sources(owner: &mut MySQLExecution) -> Result<Qualified, MySQLError> {
     owner._checkpoint()?;
     verify_deployment(&owner.request, true)?;
@@ -565,7 +843,7 @@ pub fn qualify_sources(owner: &mut MySQLExecution) -> Result<Qualified, MySQLErr
     let Some(premise) = request.mysql_deployment.clone() else {
         return Err(exec("MYSQL_DEPLOYMENT_PREMISE_REQUIRED"));
     };
-    let sources = request.artifact.fields().sources().to_vec();
+    let sources = assured_sources(&request).to_vec();
     let mut roots: Vec<Key> = (sources.iter())
         .map(|s| (s.namespace.clone(), s.name.clone()))
         .collect();
@@ -590,21 +868,169 @@ pub fn qualify_sources(owner: &mut MySQLExecution) -> Result<Qualified, MySQLErr
         active: HashSet::new(),
         visited: HashSet::new(),
         total_bytes: 0,
+        types: Vec::new(),
+        missing: None,
+        refused: None,
+        uneven: HashSet::new(),
     };
-    for root in &roots {
-        acquisition.acquire(root, 0)?;
+    let acquired = (roots.iter().enumerate()).try_for_each(|(place, root)| {
+        (acquisition.acquire(root, 0)).map_err(|error| (sources.get(place), error))
+    });
+    let Acquisition {
+        records,
+        types,
+        missing,
+        refused: refused_view,
+        uneven,
+        ..
+    } = acquisition;
+    let whole = |source: &BoundSource| {
+        FailedPremise::new(&source.namespace, &source.name, PremiseSubject::Relation)
+    };
+    let missing = missing.and_then(|(namespace, name)| {
+        (sources.iter()).find(|source| source.namespace == namespace && source.name == name)
+    });
+    if let Some(source) = missing {
+        return Err(refused(owner, whole(source), "RELATION_MISSING"));
     }
+    if let Err((source, error)) = acquired {
+        if let Some(source) = source {
+            let mut premise = whole(source);
+            premise.view = refused_view.map(Box::new);
+            owner.fail(premise);
+        }
+        return Err(error);
+    }
+    let meant = read_columns(&request)?;
+    let named = named_columns(&meant, &requirements);
     let limits = ViewLimits::default();
-    let objects: Vec<Arc<SourceObject>> = acquisition.records.into_iter().flatten().collect();
+    let objects: Vec<Arc<SourceObject>> = records.into_iter().flatten().collect();
     // No physical graph exists for a closed VALUES query. Keep the
     // ordinary closure verifier strict for every real or retained root.
     let edges = if roots.is_empty() && objects.is_empty() && mysql_values_only(&request) {
         Vec::new()
     } else {
-        verify_closure(&roots, &objects, &context, &limits)?
+        // Each column of a registry, which is behind the sources.
+        let read = |place: usize, column: &str| {
+            named.get(place).is_none_or(|named| named.contains(column))
+        };
+        let closure = |roots: &[Key], generated: &mut Option<GeneratedColumn>| {
+            verify_closure(roots, &read, &objects, &context, &limits, generated)
+        };
+        let mut generated = None;
+        closure(&roots, &mut generated).inspect_err(|error| {
+            // The source whose root brings the refusal, unless it is there without any root.
+            let same =
+                |count: &usize| closure(&roots[..*count], &mut None).is_err_and(|e| e.0 == error.0);
+            let count = (0..=sources.len()).find(same).unwrap_or(0);
+            if let Some(source) = count.checked_sub(1).and_then(|place| sources.get(place)) {
+                let mut premise = whole(source);
+                premise.view = generated
+                    .as_ref()
+                    .map(|column| Box::new(refused_column(column)));
+                owner.fail(premise);
+            }
+        })?
     };
-    for view in objects.iter().filter_map(|object| object.view.as_deref()) {
-        verify_view_columns(view)?;
+    // The collation proof for English month and weekday names assumes ASCII title case.
+    // Check the data session only if it changes admission or the first refusal. Both passes use
+    // the same acquired objects, including the views below the one that compares a name.
+    let analyze = |english_names| {
+        view_traits(
+            &objects,
+            &|key, column| uneven.contains(&(key.clone(), column.to_owned())),
+            english_names,
+        )
+    };
+    let mut traits = analyze(false);
+    if matches!(&traits, Err((_, error)) if error.0 == "MYSQL_VIEW_LEXICAL_CONTEXT") {
+        let english = analyze(true);
+        if english.as_ref().err() != traits.as_ref().err() {
+            let (_, rows) = data_read(owner, "SELECT @@SESSION.lc_time_names", &[])?;
+            let [row] = rows.as_slice() else {
+                return Err(exec("MYSQL_NATIVE_CONTEXT"));
+            };
+            let [locale] = row.as_slice() else {
+                return Err(exec("MYSQL_NATIVE_CONTEXT"));
+            };
+            let name = string(locale)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| exec("MYSQL_NATIVE_CONTEXT"))?;
+            if name == "en_US" {
+                traits = english;
+            }
+        }
+    }
+    owner._views = Arc::new(traits.map_err(|(key, error)| {
+        // The source that is the view, or else the first that reads it.
+        let named = |s: &&Arc<BoundSource>| (&s.namespace, &s.name) == (&key.0, &key.1);
+        let reads = |s: &&Arc<BoundSource>| {
+            let mut below = vec![(s.namespace.clone(), s.name.clone())];
+            let mut seen = HashSet::new();
+            while let Some(at) = below.pop() {
+                if at == key {
+                    return true;
+                }
+                if seen.insert(at.clone()) {
+                    below.extend(
+                        edges
+                            .iter()
+                            .filter(|(from, ..)| *from == at)
+                            .map(|(.., to)| to.clone()),
+                    );
+                }
+            }
+            false
+        };
+        if let Some(source) = sources
+            .iter()
+            .find(named)
+            .or_else(|| sources.iter().find(reads))
+        {
+            let mut premise = whole(source);
+            let view = objects
+                .iter()
+                .find_map(|object| object.view.as_ref().filter(|v| v.key == key));
+            let explanation = match (error.0.as_str(), view) {
+                ("MYSQL_SOURCE_VIEW_READ_TWICE", _) => Some(format!(
+                    "view {}.{} reads another view twice that may choose different rows each time: \
+                     store the rows of the lower view in a table first",
+                    key.0, key.1
+                )),
+                ("MYSQL_VIEW_COMPUTED_COLUMN", _) => Some(admission::astray_explanation(&key)),
+                ("MYSQL_VIEW_LEXICAL_CONTEXT", Some(view)) => {
+                    Some(admission::spelling_explanation(&key, &view.collation))
+                }
+                _ => None,
+            };
+            premise.view = explanation.map(|explanation| {
+                Box::new(RefusedView {
+                    function: None,
+                    explanation: Some(explanation),
+                })
+            });
+            owner.fail(premise);
+        }
+        error
+    })?);
+    let switches = admission::switches(owner._views.values());
+    if !switches.is_empty() {
+        // With a smaller depth MySQL uses `duplicateweedout` in spite of the switch.
+        // server fault: rows-repeated-at-a-small-search-depth
+        let depth = if switches.contains(&"duplicateweedout=off") {
+            ",optimizer_search_depth=62"
+        } else {
+            ""
+        };
+        let set = format!(
+            "SET SESSION optimizer_switch='{}'{depth}",
+            switches.join(",")
+        );
+        data_read(owner, &set, &[])?;
+    }
+    if rule_reads(&request)?.is_none() {
+        let sql = request.artifact.fields().rendered().sql.clone();
+        admit_view_reads(owner, &String::from_utf8_lossy(&sql))?;
     }
     let a = owner.access().clone();
     let security = security_paths(&roots, &objects, &a.account, &a.roles, &limits)?;
@@ -633,21 +1059,21 @@ pub fn qualify_sources(owner: &mut MySQLExecution) -> Result<Qualified, MySQLErr
     let Some(output) = &request.output else {
         return Err(exec("EXECUTION_TARGET"));
     };
-    let reads = source_read_columns(output)?;
+    let reads = match rule_reads(&request)? {
+        Some(reads) => reads,
+        None => source_read_columns(output)?,
+    };
     zip_strict(sources.len(), reads.len(), 2)?;
-    let by_key: HashMap<&Key, &Arc<SourceObject>> = objects.iter().map(|o| (&o.key, o)).collect();
+    let by_key: HashMap<&Key, _> = objects.iter().map(|o| &o.key).zip(&types).collect();
+    let verify = verify_mode(&request);
     let mut schemas = Vec::new();
-    for (source, names) in sources.iter().zip(&reads) {
+    for ((source, names), read) in sources.iter().zip(&reads).zip(&meant) {
         let key = (source.namespace.clone(), source.name.clone());
-        let Some(object) = by_key.get(&key) else {
+        let Some(columns) = by_key.get(&key) else {
             return Err(Raised::new("KeyError", "a source key").into());
         };
-        let known = |name: &String| {
-            (object.columns.iter())
-                .any(|c| matches!(c.first(), Some(PyValue::Str(s)) if *s == name.as_str()))
-        };
-        if !names.iter().all(known) {
-            return Err(exec("MYSQL_SOURCE_COLUMN_METADATA_REQUIRED"));
+        if let Some((premise, label)) = stale_column(source, read, verify, columns) {
+            return Err(refused(owner, premise, label));
         }
         let (metadata, rows) = match guard_source_schema_sql(source, names, "mysql")? {
             None => (Vec::new(), Vec::new()),
@@ -656,24 +1082,168 @@ pub fn qualify_sources(owner: &mut MySQLExecution) -> Result<Qualified, MySQLErr
         if !rows.is_empty() {
             return Err(exec("MYSQL_SOURCE_SCHEMA_ROWS"));
         }
-        if requires_temporal_uuid_catalog(source) {
-            let (_, catalog) = data_read(
-                owner,
-                "SELECT COLUMN_NAME,COLUMN_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=%s AND TABLE_NAME=%s ORDER BY ORDINAL_POSITION",
-                &[text(&source.namespace), text(&source.name)],
-            )?;
-            let catalog: Vec<Vec<PyValue>> = catalog.iter().map(|r| values(r)).collect();
-            if verify_temporal_uuid_catalog(source, &catalog, "mysql").is_err() {
-                return Err(exec("MYSQL_SOURCE_TEMPORAL_UUID_QUALIFICATION"));
+        let mut metadata = native_meta(&metadata);
+        if owner._views.contains_key(&key) {
+            for (name, meta) in names.iter().zip(&mut metadata) {
+                let mut fields = source.fields.iter().filter(|field| field.column == *name);
+                fields
+                    .next()
+                    .into_iter()
+                    .for_each(|field| of_view(field, meta));
             }
         }
-        let metadata = native_meta(&metadata);
         verify_guard_source_columns(source, names, &metadata, &[], "mysql_rows")?;
         schemas.push(metadata);
     }
     owner._refresh()?;
     qualification.verify(owner)?;
     Ok((objects, schemas))
+}
+
+/// Gives `meta` the type that the contract states of `field`, a column of a view, where MySQL sent another
+/// integer: it merges the view and sends the type of the expression, such as BIGINT for a CASE that is INT
+/// in the catalog, from which the qualification read the column's type. The reader checks each value
+/// against the domain of the field.
+pub(crate) fn of_view(field: &BoundField, meta: &mut NativeMeta) {
+    // TINY, SHORT, LONG, LONGLONG, INT24 and YEAR.
+    const INTEGERS: &[i64] = &[1, 2, 3, 8, 9, 13];
+    const UNSIGNED: i64 = 32;
+    let whole = field_realization(field).is_some_and(|real| real.tag == "Int");
+    let kind = declared_storage(field).filter(|_| whole);
+    let code = CODES
+        .iter()
+        .find(|(known, _)| kind.as_deref() == Some(known));
+    if let (NativeMeta::MySQL(meta), Some((kind, code))) = (meta, code)
+        && INTEGERS.contains(&meta.type_code)
+        && INTEGERS.contains(code)
+    {
+        meta.type_code = *code;
+        meta.flags &= !UNSIGNED;
+        if kind.starts_with("my_u") || *kind == "my_year" {
+            meta.flags |= UNSIGNED;
+        }
+    }
+}
+
+/// Refuses `sql`, a statement of the attempt, for a source view that it may not read so: one that may
+/// choose its rows and that MySQL reads more than once, and one with a column that the statement names
+/// and MySQL may compute for a row that an outer JOIN adds. A recoverable save reads its sources again
+/// for each page.
+///
+/// # Errors
+/// `MYSQL_SOURCE_VIEW_READ_TWICE`, `MYSQL_SOURCE_VIEW_CALL`, `MYSQL_SOURCE_VIEW_EXPRESSION`,
+/// `MYSQL_SOURCE_VIEW_COMPUTED_COLUMN`, [`read_columns`]'.
+pub fn admit_view_reads(owner: &mut MySQLExecution, sql: &str) -> Result<(), MySQLError> {
+    let views = owner._views.clone();
+    if views.is_empty() {
+        return Ok(());
+    }
+    let request = owner.request.clone();
+    let sources = assured_sources(&request).to_vec();
+    let meant = read_columns(&request)?;
+    let pages = owner.refined_request.is_some() || request.source_requirement.is_some();
+    // MySQL merges the tests of sibling views into the same statement.
+    let tests = views.values().any(|view| view.tests);
+    let lookup = views.values().any(|view| view.null_lookup) || admission::null_lookup(sql);
+    let mut seen = HashSet::new();
+    for (source, read) in sources.iter().zip(&meant) {
+        let key = (source.namespace.clone(), source.name.clone());
+        let Some(view) = views.get(&key) else {
+            continue;
+        };
+        let refuse = |owner: &mut MySQLExecution, explanation: String, label: &str| {
+            let mut premise =
+                FailedPremise::new(&source.namespace, &source.name, PremiseSubject::Relation);
+            let function = view.clock.clone().filter(|_| label == "VIEW_CALL");
+            premise.view = Some(Box::new(RefusedView {
+                function,
+                explanation: Some(explanation),
+            }));
+            refused(owner, premise, label)
+        };
+        let quoted = identifier(&key.0, "mysql")? + "." + &identifier(&key.1, "mysql")?;
+        let reads = admission::reads(sql, &quoted);
+        if reads.times > 0 {
+            for under in &view.choices {
+                if !seen.insert(under) {
+                    let explanation = format!(
+                        "the sources of this statement share view {}.{}, which may choose other rows \
+                         each time: store its rows in a table first",
+                        under.0, under.1
+                    );
+                    return Err(refuse(owner, explanation, "VIEW_READ_TWICE"));
+                }
+            }
+        }
+        if let Some(choice) = &view.choice {
+            let again = match reads.times {
+                _ if pages => Some(Again::Pages),
+                0 | 1 => None,
+                times => Some(Again::Statement(times)),
+            };
+            if let Some(again) = again {
+                let explanation = admission::again_explanation(&key, choice, again);
+                return Err(refuse(owner, explanation, "VIEW_READ_TWICE"));
+            }
+        }
+        if let Some(name) = view.clock.as_ref().filter(|_| pages) {
+            let later = admission::Reason::Later("a recoverable save");
+            let explanation = admission::call_explanation(&key, name, later);
+            return Err(refuse(owner, explanation, "VIEW_CALL"));
+        }
+        // server fault: duplicates-over-a-join-on-a-subquery
+        if view.asked && admission::tests_both_ways(sql, tests) {
+            let explanation = admission::tests_explanation(&key);
+            return Err(refuse(owner, explanation, "VIEW_EXPRESSION"));
+        }
+        // server fault: null-missed-in-a-distinct-union
+        if view.distinct_union && lookup {
+            let explanation = admission::lookup_explanation(&key);
+            return Err(refuse(owner, explanation, "VIEW_EXPRESSION"));
+        }
+        // server fault: null-counted-as-distinct
+        let queried = view.queried.iter().find(|column| read.contains(*column));
+        if let Some(column) = queried.filter(|_| admission::counts_distinct(sql)) {
+            let explanation = admission::counted_explanation(&key, column);
+            return Err(refuse(owner, explanation, "VIEW_COMPUTED_COLUMN"));
+        }
+        let computed = view.computed.iter().find(|column| read.contains(*column));
+        // server fault: constant-of-a-missing-row
+        // The SQL of a page has an outer JOIN of its own.
+        if let Some(column) = computed.filter(|_| pages || reads.unpartnered) {
+            let explanation = admission::computed_explanation(&key, column, pages);
+            return Err(refuse(owner, explanation, "VIEW_COMPUTED_COLUMN"));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a scan of the source view `key` before the statement, where the view may hold other rows for
+/// the statement: what the scan finds would say nothing of them.
+///
+/// # Errors
+/// `MYSQL_SOURCE_VIEW_READ_TWICE`, `MYSQL_SOURCE_VIEW_CALL`.
+pub fn scans_once(owner: &mut MySQLExecution, key: &Key) -> Result<(), MySQLError> {
+    let views = owner._views.clone();
+    let Some(view) = views.get(key) else {
+        return Ok(());
+    };
+    let (label, function, explanation) = if let Some(choice) = &view.choice {
+        let explanation = admission::again_explanation(key, choice, Again::Check);
+        ("VIEW_READ_TWICE", None, explanation)
+    } else if let Some(name) = &view.clock {
+        let later = admission::Reason::Later("verify=\"data\"");
+        let explanation = admission::call_explanation(key, name, later);
+        ("VIEW_CALL", Some(name.clone()), explanation)
+    } else {
+        return Ok(());
+    };
+    let mut premise = FailedPremise::new(&key.0, &key.1, PremiseSubject::Relation);
+    premise.view = Some(Box::new(RefusedView {
+        function,
+        explanation: Some(explanation),
+    }));
+    Err(refused(owner, premise, label))
 }
 
 /// py: `_project/project_execution_mysql_context.py:417`

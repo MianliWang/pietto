@@ -91,7 +91,7 @@ def test_project_and_lock_select_exactly_one_optional_arrow_dependency():
     project = document["project"]
     # The wheel depends on nothing; the ANTLR runtime is development-only (R-L5-5).
     assert project["dependencies"] == []
-    assert project["optional-dependencies"]["arrow"] == ["pyarrow==26.0.1"]
+    assert project["optional-dependencies"]["arrow"] == ["pyarrow==27.0.0"]
     assert project["scripts"] == {"pietto": "pietto.cli:main"}
     assert "pyarrow" not in json.dumps(document["dependency-groups"]).lower()
     lock = tomllib.loads((REPO_ROOT / "uv.lock").read_text())
@@ -102,14 +102,14 @@ def test_project_and_lock_select_exactly_one_optional_arrow_dependency():
     requires = package["metadata"]["requires-dist"]
     assert [r for r in requires if "marker" not in r] == []
     assert [r for r in requires if r.get("marker") == "extra == 'arrow'"] == [
-        {"name": "pyarrow", "marker": "extra == 'arrow'", "specifier": "==26.0.1"},
+        {"name": "pyarrow", "marker": "extra == 'arrow'", "specifier": "==27.0.0"},
     ]
     (arrow,) = [p for p in lock["package"] if p["name"] == "pyarrow"]
-    assert arrow["version"] == "26.0.1"
+    assert arrow["version"] == "27.0.0"
     verified = (
         REPO_ROOT / "ci/phase67-arrow-compatibility-requirements.txt"
     ).read_text()
-    assert "pyarrow==26.0.1" in verified
+    assert "pyarrow==27.0.0" in verified
     for tag in ("cp313-cp313", "cp314-cp314"):
         (tested,) = [
             w for w in arrow["wheels"] if tag + "-manylinux_2_28_x86_64.whl" in w["url"]
@@ -149,23 +149,23 @@ def test_locked_export_preserves_default_core_and_rejects_unknown_extra(
     else:
         assert result.returncode == 0, result.stderr
         assert "antlr4" not in result.stdout
-        assert ("pyarrow==26.0.1" in result.stdout) is (extra == "arrow")
+        assert ("pyarrow==27.0.0" in result.stdout) is (extra == "arrow")
 
 
 @pytest.mark.parametrize("kind", ("wheel",))
 @pytest.mark.parametrize(
     "requirement",
     (
-        b"pyarrow==26.0.1; extra == 'arrow'",
-        b'PyArrow ( == 26.0.1 ) ; extra=="arrow"',
-        b'pyarrow == 26.0.1 ; (extra == "arrow")',
+        b"pyarrow==27.0.0; extra == 'arrow'",
+        b'PyArrow ( == 27.0.0 ) ; extra=="arrow"',
+        b'pyarrow == 27.0.0 ; (extra == "arrow")',
     ),
 )
 def test_artifact_metadata_accepts_equivalent_serialization(
     tmp_path: Path, kind: str, requirement: bytes
 ):
     metadata = metadata_bytes().replace(
-        b"pyarrow==26.0.1; extra == 'arrow'", requirement
+        b"pyarrow==27.0.0; extra == 'arrow'", requirement
     )
     _inspect(_artifact(tmp_path, kind, metadata), kind)
 
@@ -186,18 +186,18 @@ METADATA_DAMAGE = {
         b"Provides-Extra: arrow\n",
         b"Provides-Extra: arrow\nProvides-Extra: arrow\n",
     ): EXTRAS_DIFFER,
-    (b"pyarrow==26.0.1", b"pyarrow==25.0.1"): REQUIREMENTS_DIFFER,
-    (b"pyarrow==26.0.1", b"pyarrow>=26.0.1"): REQUIREMENTS_DIFFER,
+    (b"pyarrow==27.0.0", b"pyarrow==26.0.1"): REQUIREMENTS_DIFFER,
+    (b"pyarrow==27.0.0", b"pyarrow>=27.0.0"): REQUIREMENTS_DIFFER,
     (b"; extra == 'arrow'", b""): REQUIREMENTS_DIFFER,
     (b"; extra == 'arrow'", b"; extra == 'unknown'"): REQUIREMENTS_DIFFER,
     (
         b"; extra == 'arrow'",
         b"; extra == 'ar row'",
     ): "unsupported artifact extra condition",
-    (b"Requires-Dist: pyarrow==26.0.1; extra == 'arrow'\n", b""): REQUIREMENTS_DIFFER,
+    (b"Requires-Dist: pyarrow==27.0.0; extra == 'arrow'\n", b""): REQUIREMENTS_DIFFER,
     (
-        b"Requires-Dist: pyarrow==26.0.1; extra == 'arrow'\n",
-        b"Requires-Dist: pyarrow==26.0.1; extra == 'arrow'\nRequires-Dist: pyarrow==26.0.1; extra == 'arrow'\n",
+        b"Requires-Dist: pyarrow==27.0.0; extra == 'arrow'\n",
+        b"Requires-Dist: pyarrow==27.0.0; extra == 'arrow'\nRequires-Dist: pyarrow==27.0.0; extra == 'arrow'\n",
     ): REQUIREMENTS_DIFFER,
     (
         b"Provides-Extra: arrow\n",
@@ -286,7 +286,7 @@ def test_fake_correct_version_and_cross_cell_paths_are_rejected(
     ]
     for path in paths:
         path.parent.mkdir(parents=True)
-        path.write_text('__version__ = "26.0.1"\n')
+        path.write_text('__version__ = "27.0.0"\n')
         with pytest.raises(smoke.SmokeFailure, match="foreign installed origin"):
             smoke._installed_path(path)
     link = extra / "lib/python3.13/site-packages/pyarrow"

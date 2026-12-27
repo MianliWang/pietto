@@ -129,7 +129,7 @@ fn test_incomplete_and_division_lookups_are_unknown_with_exact_reasons() {
         BinaryOperator,
         "Decimal",
         "/",
-        &["Decimal", "Decimal", "unknown"],
+        &["Float", "Decimal", "unknown"],
         "expression",
     );
     // Lowering evidence belongs to generic signatures. A separate dialect

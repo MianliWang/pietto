@@ -9,11 +9,12 @@ use arrow_array::{Array, RecordBatch};
 use arrow_data::ArrayData;
 use arrow_ipc::writer::{DictionaryTracker, IpcDataGenerator, IpcWriteContext, IpcWriteOptions};
 use arrow_ipc::{
-    Bool, BoolArgs, Date, DateArgs, DateUnit, Decimal, DecimalArgs, FieldArgs, FieldNode,
-    FixedSizeBinary, FixedSizeBinaryArgs, FloatingPoint, FloatingPointArgs, Int, IntArgs, KeyValue,
-    KeyValueArgs, LargeUtf8, LargeUtf8Args, List, ListArgs, Message, MessageArgs, MessageHeader,
-    MetadataVersion, Precision, RecordBatchArgs, SchemaArgs, Struct_, Struct_Args,
-    TimeUnit as FbTimeUnit, Timestamp, TimestampArgs, Type, Utf8, Utf8Args,
+    Binary, BinaryArgs, Bool, BoolArgs, Date, DateArgs, DateUnit, Decimal, DecimalArgs, Duration,
+    DurationArgs, FieldArgs, FieldNode, FixedSizeBinary, FixedSizeBinaryArgs, FloatingPoint,
+    FloatingPointArgs, Int, IntArgs, KeyValue, KeyValueArgs, LargeUtf8, LargeUtf8Args, List,
+    ListArgs, Message, MessageArgs, MessageHeader, MetadataVersion, Precision, RecordBatchArgs,
+    SchemaArgs, Struct_, Struct_Args, TimeUnit as FbTimeUnit, Timestamp, TimestampArgs, Type, Utf8,
+    Utf8Args,
 };
 use arrow_schema::{ArrowError, DataType, Field, Schema, TimeUnit};
 use flatbuffers::{FlatBufferBuilder, UnionWIPOffset, WIPOffset};
@@ -72,6 +73,10 @@ fn field<'f>(
             let kind = FloatingPoint::create(fbb, &args).as_union_value();
             (Type::FloatingPoint, kind)
         }
+        DataType::Binary => (
+            Type::Binary,
+            Binary::create(fbb, &BinaryArgs {}).as_union_value(),
+        ),
         DataType::Utf8 => (Type::Utf8, Utf8::create(fbb, &Utf8Args {}).as_union_value()),
         DataType::LargeUtf8 => {
             let kind = LargeUtf8::create(fbb, &LargeUtf8Args {}).as_union_value();
@@ -85,15 +90,22 @@ fn field<'f>(
             };
             (Type::Date, Date::create(fbb, &args).as_union_value())
         }
-        DataType::Timestamp(TimeUnit::Microsecond, None) => {
+        DataType::Timestamp(TimeUnit::Microsecond, zone) => {
             let args = TimestampArgs {
                 unit: FbTimeUnit::MICROSECOND,
-                timezone: None,
+                timezone: zone.as_deref().map(|zone| fbb.create_string(zone)),
             };
             (
                 Type::Timestamp,
                 Timestamp::create(fbb, &args).as_union_value(),
             )
+        }
+        DataType::Duration(TimeUnit::Microsecond) => {
+            let args = DurationArgs {
+                unit: FbTimeUnit::MICROSECOND,
+            };
+            let kind = Duration::create(fbb, &args).as_union_value();
+            (Type::Duration, kind)
         }
         DataType::FixedSizeBinary(width) => {
             let args = FixedSizeBinaryArgs { byteWidth: *width };

@@ -36,6 +36,7 @@ def _prefix() -> str:
         "    id: Int\n"
         "    amount: Int\n"
         "    category: Text | None\n"
+        "    id_key = unique(id)\n"
         'source rows: Row = postgres.table("rows")\n'
     )
 
@@ -198,7 +199,7 @@ def test_imported_computed_output_preserves_local_lookup_and_nominal_target(
                         ("name", "Text", "nullable"),
                     ],
                 ),
-                ("a.pietto", "query", "result", [("total", "Int", "unknown")]),
+                ("a.pietto", "query", "result", [("total", "Int", "non_null")]),
             ],
         )
     )
@@ -246,7 +247,7 @@ def test_aliased_import_keeps_qualifier_separate_from_nominal_target_identity(
                         ("name", "Text", "nullable"),
                     ],
                 ),
-                ("a.pietto", "query", "result", [("total", "Int", "unknown")]),
+                ("a.pietto", "query", "result", [("total", "Int", "non_null")]),
             ],
         )
     )
@@ -298,7 +299,7 @@ def test_explicit_reexport_keeps_direct_facade_lookup_and_original_nominal_targe
                         ("name", "Text", "nullable"),
                     ],
                 ),
-                ("a.pietto", "query", "result", [("total", "Int", "unknown")]),
+                ("a.pietto", "query", "result", [("total", "Int", "non_null")]),
             ],
         )
     )
@@ -433,11 +434,13 @@ def test_relation_and_output_cardinalities_zero_one_two_three_have_no_truncation
             "    id: Int\n"
             "    amount: Int\n"
             "    category: Text | None\n"
+            "    id_key = unique(id)\n"
             'source rows: Row = postgres.table("rows")\n',
             "three.pietto": "shape Row:\n"
             "    id: Int\n"
             "    amount: Int\n"
             "    category: Text | None\n"
+            "    id_key = unique(id)\n"
             'source rows: Row = postgres.table("rows")\n'
             "query result:\n"
             "    from rows\n"
@@ -449,6 +452,7 @@ def test_relation_and_output_cardinalities_zero_one_two_three_have_no_truncation
             "    id: Int\n"
             "    amount: Int\n"
             "    category: Text | None\n"
+            "    id_key = unique(id)\n"
             'source rows: Row = postgres.table("rows")\n'
             "query result:\n"
             "    from rows\n"
@@ -650,6 +654,7 @@ def test_ambiguous_relation_bucket_retains_every_occurrence_without_winner(
             "    id: Int\n"
             "    amount: Int\n"
             "    category: Text | None\n"
+            "    id_key = unique(id)\n"
             'source rows: Row = postgres.table("rows")\n'
             "query duplicated:\n"
             "    from rows\n"
@@ -670,7 +675,7 @@ def test_ambiguous_relation_bucket_retains_every_occurrence_without_winner(
             [
                 (
                     "main.pietto",
-                    10,
+                    11,
                     1,
                     "PIE-S2001",
                     "Duplicate symbol name in relation namespace: duplicated",
@@ -792,6 +797,7 @@ def test_let_derived_output_preserves_type_nullability_origin_dependency_and_rol
             "    id: Int\n"
             "    amount: Int\n"
             "    category: Text | None\n"
+            "    id_key = unique(id)\n"
             'source rows: Row = postgres.table("rows")\n'
             "query result:\n"
             "    from rows\n"
@@ -800,7 +806,7 @@ def test_let_derived_output_preserves_type_nullability_origin_dependency_and_rol
             "    select:\n"
             "        total\n"
         },
-    ) == ((0, [], [("main.pietto", "query", "result", [("total", "Int", "unknown")])]))
+    ) == ((0, [], [("main.pietto", "query", "result", [("total", "Int", "non_null")])]))
 
 
 def test_select_output_collision_preserves_every_candidate_and_never_overwrites(
@@ -814,6 +820,7 @@ def test_select_output_collision_preserves_every_candidate_and_never_overwrites(
             "    id: Int\n"
             "    amount: Int\n"
             "    category: Text | None\n"
+            "    id_key = unique(id)\n"
             'source rows: Row = postgres.table("rows")\n'
             "query result:\n"
             "    from rows\n"
@@ -824,7 +831,7 @@ def test_select_output_collision_preserves_every_candidate_and_never_overwrites(
     ) == (
         (
             1,
-            [("main.pietto", 10, 9, "PIE-S2305", "Duplicate projection field: value")],
+            [("main.pietto", 11, 9, "PIE-S2305", "Duplicate projection field: value")],
             None,
         )
     )
@@ -835,6 +842,7 @@ def test_select_output_collision_preserves_every_candidate_and_never_overwrites(
             "    id: Int\n"
             "    amount: Int\n"
             "    category: Text | None\n"
+            "    id_key = unique(id)\n"
             'source rows: Row = postgres.table("rows")\n'
             "query result:\n"
             "    from rows\n"
@@ -852,7 +860,7 @@ def test_select_output_collision_preserves_every_candidate_and_never_overwrites(
     ) == (
         (
             1,
-            [("main.pietto", 13, 9, "PIE-S2305", "Duplicate projection field: total")],
+            [("main.pietto", 14, 9, "PIE-S2305", "Duplicate projection field: total")],
             None,
         )
     )
@@ -869,6 +877,7 @@ def test_aggregate_results_preserve_function_arguments_type_nullability_origin_a
             "    id: Int\n"
             "    amount: Int\n"
             "    category: Text | None\n"
+            "    id_key = unique(id)\n"
             'source rows: Row = postgres.table("rows")\n'
             "query result:\n"
             "    from rows\n"
@@ -887,7 +896,7 @@ def test_aggregate_results_preserve_function_arguments_type_nullability_origin_a
                     "main.pietto",
                     "query",
                     "result",
-                    [("id", "Int", "non_null"), ("total", "Int", "nullable")],
+                    [("id", "Int", "non_null"), ("total", "Int", "non_null")],
                 )
             ],
         )
@@ -905,13 +914,14 @@ def test_aggregate_dependency_occurrences_preserve_repetition_before_derived_ded
             "    id: Int\n"
             "    amount: Int\n"
             "    category: Text | None\n"
+            "    id_key = unique(id)\n"
             'source rows: Row = postgres.table("rows")\n'
             "query result:\n"
             "    from rows\n"
             "    select:\n"
             "        total = sum(amount + amount)\n"
         },
-    ) == ((0, [], [("main.pietto", "query", "result", [("total", "Int", "nullable")])]))
+    ) == ((0, [], [("main.pietto", "query", "result", [("total", "Int", "non_null")])]))
 
 
 def test_aggregate_grouped_concrete_unknown_deferred_and_blocked_states_are_atomic(
@@ -925,13 +935,14 @@ def test_aggregate_grouped_concrete_unknown_deferred_and_blocked_states_are_atom
             "    id: Int\n"
             "    amount: Int\n"
             "    category: Text | None\n"
+            "    id_key = unique(id)\n"
             'source rows: Row = postgres.table("rows")\n'
             "query result:\n"
             "    from rows\n"
             "    select:\n"
             "        total = sum(amount)\n"
         },
-    ) == ((0, [], [("main.pietto", "query", "result", [("total", "Int", "nullable")])]))
+    ) == ((0, [], [("main.pietto", "query", "result", [("total", "Int", "non_null")])]))
     assert _public(
         tmp_path / "p1",
         {
@@ -939,13 +950,14 @@ def test_aggregate_grouped_concrete_unknown_deferred_and_blocked_states_are_atom
             "    id: Int\n"
             "    amount: Int\n"
             "    category: Text | None\n"
+            "    id_key = unique(id)\n"
             'source rows: Row = postgres.table("rows")\n'
             "query result:\n"
             "    from rows\n"
             "    select:\n"
             "        total = sum(missing)\n"
         },
-    ) == ((1, [("main.pietto", 9, 21, "PIE-S2102", "Unknown field: missing")], None))
+    ) == ((1, [("main.pietto", 10, 21, "PIE-S2102", "Unknown field: missing")], None))
     assert _public(
         tmp_path / "p2",
         {
@@ -953,6 +965,7 @@ def test_aggregate_grouped_concrete_unknown_deferred_and_blocked_states_are_atom
             "    id: Int\n"
             "    amount: Int\n"
             "    category: Text | None\n"
+            "    id_key = unique(id)\n"
             'source rows: Row = postgres.table("rows")\n'
             "query result:\n"
             "    from rows\n"
@@ -967,7 +980,7 @@ def test_aggregate_grouped_concrete_unknown_deferred_and_blocked_states_are_atom
             [
                 (
                     "main.pietto",
-                    8,
+                    9,
                     5,
                     "PIE-S2320",
                     "Grouped output without an aggregate is not supported yet",
@@ -983,6 +996,7 @@ def test_aggregate_grouped_concrete_unknown_deferred_and_blocked_states_are_atom
             "    id: Int\n"
             "    amount: Int\n"
             "    category: Text | None\n"
+            "    id_key = unique(id)\n"
             'source rows: Row = postgres.table("rows")\n'
             "query result:\n"
             "    from rows\n"
@@ -1003,7 +1017,7 @@ def test_aggregate_grouped_concrete_unknown_deferred_and_blocked_states_are_atom
             [
                 (
                     "main.pietto",
-                    6,
+                    7,
                     1,
                     "PIE-S2333",
                     "Project relation semantic completion is unavailable: result",
@@ -1025,6 +1039,7 @@ def test_named_windows_publish_project_facts_after_semantic_resolution(
             "    id: Int\n"
             "    amount: Int\n"
             "    category: Text | None\n"
+            "    id_key = unique(id)\n"
             'source rows: Row = postgres.table("rows")\n'
             "query result:\n"
             "    from rows\n"
@@ -1058,7 +1073,7 @@ def test_named_windows_publish_project_facts_after_semantic_resolution(
             [
                 (
                     "main.pietto",
-                    28,
+                    29,
                     27,
                     "PIE-S2104",
                     "Invalid window frame for function row_number: explicit ROWS frame is not allowed",
@@ -1143,6 +1158,7 @@ def test_a_binding_of_unknown_type_or_with_an_error_leaves_other_clauses_typed(
             "    id: Int\n"
             "    amount: Int\n"
             "    category: Text | None\n"
+            "    id_key = unique(id)\n"
             'source rows: Row = postgres.table("rows")\n'
             "query erroneous:\n"
             "    from rows\n"
@@ -1219,21 +1235,21 @@ def test_a_binding_of_unknown_type_or_with_an_error_leaves_other_clauses_typed(
             [
                 (
                     "main.pietto",
-                    9,
+                    10,
                     13,
                     "PIE-S2104",
                     "Invalid argument type for function lower at position 1: expected Text, got Int",
                 ),
                 (
                     "main.pietto",
-                    48,
+                    49,
                     1,
                     "PIE-S2333",
                     "Project relation semantic completion is unavailable: nulled",
                 ),
                 (
                     "main.pietto",
-                    64,
+                    65,
                     11,
                     "PIE-S2105",
                     "Invalid operands for operator ==: comparison with null is never true; write `is "
@@ -1241,14 +1257,14 @@ def test_a_binding_of_unknown_type_or_with_an_error_leaves_other_clauses_typed(
                 ),
                 (
                     "main.pietto",
-                    70,
+                    71,
                     13,
                     "PIE-S2104",
                     "Invalid argument type for function lower at position 1: expected Text, got Int",
                 ),
                 (
                     "main.pietto",
-                    71,
+                    72,
                     24,
                     "PIE-S2104",
                     "Invalid argument type for function lower at position 1: expected Text, got Int",
@@ -1272,6 +1288,7 @@ def test_a_repeated_output_name_is_pie_s2305_at_each_later_item(tmp_path: Path) 
             "    id: Int\n"
             "    amount: Int\n"
             "    category: Text | None\n"
+            "    id_key = unique(id)\n"
             'source rows: Row = postgres.table("rows")\n'
             "query direct:\n"
             "    from rows\n"
@@ -1314,12 +1331,12 @@ def test_a_repeated_output_name_is_pie_s2305_at_each_later_item(tmp_path: Path) 
         (
             1,
             [
-                ("main.pietto", 10, 9, "PIE-S2305", "Duplicate projection field: id"),
                 ("main.pietto", 11, 9, "PIE-S2305", "Duplicate projection field: id"),
-                ("main.pietto", 16, 9, "PIE-S2305", "Duplicate projection field: x"),
-                ("main.pietto", 24, 9, "PIE-S2305", "Duplicate projection field: c"),
-                ("main.pietto", 32, 9, "PIE-S2305", "Duplicate projection field: r"),
-                ("main.pietto", 41, 9, "PIE-S2305", "Duplicate projection field: id"),
+                ("main.pietto", 12, 9, "PIE-S2305", "Duplicate projection field: id"),
+                ("main.pietto", 17, 9, "PIE-S2305", "Duplicate projection field: x"),
+                ("main.pietto", 25, 9, "PIE-S2305", "Duplicate projection field: c"),
+                ("main.pietto", 33, 9, "PIE-S2305", "Duplicate projection field: r"),
+                ("main.pietto", 42, 9, "PIE-S2305", "Duplicate projection field: id"),
             ],
             None,
         )
@@ -1351,8 +1368,8 @@ def test_a_repeated_output_name_reports_as_in_a_single_file(
       `several`, `ordered`), and so after a joined WHERE or `let:` that fails
       (`filtered`, `let`);
     - in a grouped JOIN whose WHERE or `let:` fails, an item that repeats no
-      name is a non-grouped field (PIE-S2318), a grouped scalar (PIE-S2319)
-      beside its own errors, or its own unknown or ambiguous field, and a
+      name is a non-grouped field (PIE-S2318), also one inside a computed
+      output, or its own unknown or ambiguous field, and a
       repeated one reports only its own errors beside PIE-S2305
       (`joined_grouped_items_filtered`, `joined_grouped_items_let`,
       `joined_grouped_repeats_filtered`, `joined_grouped_repeats_let`);
@@ -1536,10 +1553,6 @@ def test_a_repeated_output_name_reports_as_in_a_single_file(
             ("PIE-S2102", f"{unknown}nosuch", at[name] + 9, 9),
             ("PIE-S2305", f"{repeated}nosuch", at[name] + 10, 9),
         ]
-    scalar = (
-        "PIE-S2319",
-        "Grouped scalar projection expressions are not supported yet; select the GROUP BY keys and aggregates by name here, then compute or add the column in another query that reads this one with `from` and has no `group by`",
-    )
     non_grouped = (
         "PIE-S2318",
         "Grouped projection is not a GROUP BY key: rows.amount; add rows.amount to `group by`, or select an aggregate of it, such as `max(rows.amount)`",
@@ -1548,10 +1561,8 @@ def test_a_repeated_output_name_reports_as_in_a_single_file(
     assert reported["joined_grouped_items_filtered"] == [
         (*where_error, start + 4, 11),
         (*non_grouped, start + 9, 9),
-        (*scalar, start + 10, 13),
+        (*non_grouped, start + 10, 13),
         ("PIE-S2102", f"{unknown}rows.nosuch", start + 11, 13),
-        (*scalar, start + 11, 13),
-        (*scalar, start + 12, 13),
         ("PIE-S2102", f"{unknown}rows.nosuch", start + 12, 17),
         (*both, start + 13, 13),
     ]
@@ -1567,7 +1578,6 @@ def test_a_repeated_output_name_reports_as_in_a_single_file(
             9,
         ),
         ("PIE-S2102", f"{unknown}nosuch", start + 11, 13),
-        (*scalar, start + 11, 13),
         ("PIE-S2305", f"{repeated}x", start + 12, 9),
         ("PIE-S2102", f"{unknown}rows.nosuch", start + 12, 13),
         ("PIE-S2102", f"{unknown}nosuch", start + 13, 13),
@@ -1578,7 +1588,6 @@ def test_a_repeated_output_name_reports_as_in_a_single_file(
     assert reported["joined_grouped_repeats_let"] == [
         (*let_error, start + 4, 13),
         ("PIE-S2102", f"{unknown}nosuch", start + 9, 13),
-        (*scalar, start + 9, 13),
         ("PIE-S2305", f"{repeated}x", start + 10, 9),
         ("PIE-S2102", f"{unknown}rows.nosuch", start + 10, 13),
         ("PIE-S2102", f"{unknown}nosuch", start + 11, 13),
@@ -1640,7 +1649,8 @@ def test_a_built_in_call_of_null_values_is_a_condition_of_its_result_type(
     condition of the result type its signature fixes, as in a single file,
     also beside a binding of unknown type: a WHERE is PIE-S2202 and an `and`
     operand or a conditional's condition PIE-S2105. Before, such a WHERE
-    passed `check --project` and the conditional was a bare PIE-S2333."""
+    passed `check --project` and the conditional was a bare PIE-S2333.
+    A WHERE of the right type warns of the value that is None on every row."""
     # Public check --project and explain --project of the 1 project(s) it writes.
     assert _public(
         tmp_path / "p0",
@@ -1649,6 +1659,7 @@ def test_a_built_in_call_of_null_values_is_a_condition_of_its_result_type(
             "    id: Int\n"
             "    amount: Int\n"
             "    category: Text | None\n"
+            "    id_key = unique(id)\n"
             'source rows: Row = postgres.table("rows")\n'
             "query plain:\n"
             "    from rows\n"
@@ -1686,31 +1697,40 @@ def test_a_built_in_call_of_null_values_is_a_condition_of_its_result_type(
             [
                 (
                     "main.pietto",
-                    8,
+                    9,
                     11,
                     "PIE-S2202",
-                    "Expected Bool expression in where clause",
+                    'Expected Bool expression in where clause; a condition is a test: write `x != ""`',
                 ),
                 (
                     "main.pietto",
-                    15,
+                    16,
                     11,
                     "PIE-S2202",
-                    "Expected Bool expression in where clause",
+                    "Expected Bool expression in where clause; a condition is a test: write `x != 0`",
                 ),
                 (
                     "main.pietto",
-                    21,
+                    22,
                     9,
                     "PIE-S2105",
-                    "Invalid operands for operator and: expected Bool operands",
+                    "Invalid operands for operator and: expected Bool operands; a condition is a test: write `x != 0`",
                 ),
                 (
                     "main.pietto",
-                    29,
+                    30,
                     13,
                     "PIE-S2105",
-                    "Invalid operands for operator conditional: expected Bool condition",
+                    "Invalid operands for operator conditional: expected Bool condition; a condition is a test: write `x != 0`",
+                ),
+                (
+                    "main.pietto",
+                    33,
+                    20,
+                    "PIE-S2385",
+                    "Project SQL emission is unavailable because this value is None "
+                    "on every row and has no type; this warning does not change "
+                    "check's exit status, but emit-sql will refuse this relation.",
                 ),
             ],
             None,
@@ -1734,6 +1754,7 @@ def test_a_selected_read_of_a_binding_bound_to_null_is_typed_where_it_stands(
             "    id: Int\n"
             "    amount: Int\n"
             "    category: Text | None\n"
+            "    id_key = unique(id)\n"
             'source rows: Row = postgres.table("rows")\n'
             "def ni(x: Int) -> Int: return x\n"
             "query reads:\n"
@@ -1763,14 +1784,14 @@ def test_a_selected_read_of_a_binding_bound_to_null_is_typed_where_it_stands(
             [
                 (
                     "main.pietto",
-                    20,
+                    21,
                     13,
                     "PIE-S2395",
                     "Invalid argument for def ni at position 1 (x): expected Int, got Text | None",
                 ),
                 (
                     "main.pietto",
-                    26,
+                    27,
                     13,
                     "PIE-S2104",
                     "Invalid argument type for function lower at position 1: expected Text, got Int",
@@ -1802,6 +1823,7 @@ def test_a_window_value_of_an_enum_field_is_a_column_of_that_enum(
             "    status: Status\n"
             "    phase: Phase\n"
             "    maybe: Status | None\n"
+            "    id_key = unique(id)\n"
             'source rows: Row = postgres.table("rows")\n'
             "table navigated:\n"
             "    from rows\n"
@@ -1847,7 +1869,7 @@ def test_a_window_value_of_an_enum_field_is_a_column_of_that_enum(
             [
                 (
                     "main.pietto",
-                    47,
+                    48,
                     13,
                     "PIE-S2104",
                     "Invalid argument type for function lower at position 1: expected Text, got "
@@ -1884,6 +1906,7 @@ def test_a_window_of_a_join_relation_computed_column_completes(tmp_path: Path) -
             "    let k2 = o.m\n"
             "    select:\n"
             "        id = src.id\n"
+            "        o_id = o.id\n"
             "        v2 = k2 + 1\n"
             "        v4 = o.m + 1\n"
             "query q2:\n"
@@ -1892,24 +1915,24 @@ def test_a_window_of_a_join_relation_computed_column_completes(tmp_path: Path) -
             "        id\n"
             "        r0 = last_value(v2) window(\n"
             "            order by\n"
-            "                id)\n"
+            "                id, o_id)\n"
             "query q4:\n"
             "    from t1\n"
             "    select:\n"
             "        id\n"
             "        r0 = last_value(v4) window(\n"
             "            order by\n"
-            "                id)\n"
+            "                id, o_id)\n"
             "        r1 = lag(v4) window(\n"
             "            order by\n"
-            "                id)\n"
+            "                id, o_id)\n"
             "query defaulted:\n"
             "    from t1\n"
             "    select:\n"
             "        id\n"
             "        r0 = lag(v4, 1, 0) window(\n"
             "            order by\n"
-            "                id)\n"
+            "                id, o_id)\n"
         },
     ) == (
         (
@@ -1922,8 +1945,9 @@ def test_a_window_of_a_join_relation_computed_column_completes(tmp_path: Path) -
                     "t1",
                     [
                         ("id", "Int", "non_null"),
-                        ("v2", "Int", "unknown"),
-                        ("v4", "Int", "unknown"),
+                        ("o_id", "Int", "non_null"),
+                        ("v2", "Int", "non_null"),
+                        ("v4", "Int", "non_null"),
                     ],
                 ),
                 (
@@ -1946,7 +1970,7 @@ def test_a_window_of_a_join_relation_computed_column_completes(tmp_path: Path) -
                     "main.pietto",
                     "query",
                     "defaulted",
-                    [("id", "Int", "non_null"), ("r0", "Int", "unknown")],
+                    [("id", "Int", "non_null"), ("r0", "Int", "non_null")],
                 ),
             ],
         )
@@ -1975,6 +1999,7 @@ def test_a_window_value_of_a_shape_field_is_a_column_of_that_shape(
             "    id: Int\n"
             "    payload: Payload | None\n"
             "    q: Payload\n"
+            "    id_key = unique(id)\n"
             'source rows: Row = postgres.table("rows")\n'
             "table navigated:\n"
             "    from rows\n"
@@ -2038,7 +2063,7 @@ def test_a_window_value_of_a_shape_field_is_a_column_of_that_shape(
             [
                 (
                     "main.pietto",
-                    35,
+                    36,
                     13,
                     "PIE-S2104",
                     "Invalid arguments for function lag: value and default must have the same exact "
@@ -2046,7 +2071,7 @@ def test_a_window_value_of_a_shape_field_is_a_column_of_that_shape(
                 ),
                 (
                     "main.pietto",
-                    42,
+                    43,
                     18,
                     "PIE-S2103",
                     "Unsupported window computation for function rank: window partition field type must "
@@ -2054,7 +2079,7 @@ def test_a_window_value_of_a_shape_field_is_a_column_of_that_shape(
                 ),
                 (
                     "main.pietto",
-                    47,
+                    48,
                     19,
                     "PIE-S2103",
                     "Unsupported window computation for function lag: window order field type must be "
@@ -2062,7 +2087,7 @@ def test_a_window_value_of_a_shape_field_is_a_column_of_that_shape(
                 ),
                 (
                     "main.pietto",
-                    58,
+                    59,
                     1,
                     "PIE-S2333",
                     "Project relation semantic completion is unavailable: computed",
@@ -2105,6 +2130,7 @@ def test_a_window_value_finds_its_declaration_by_kind_and_name(tmp_path: Path) -
             "    box: Box | None\n"
             "    mine: Payload | None\n"
             "    other: Other | None\n"
+            "    id_key = unique(id)\n"
             'source rows: Row = postgres.table("rows")\n'
             "query states:\n"
             "    from rows\n"
@@ -2130,7 +2156,7 @@ def test_a_window_value_finds_its_declaration_by_kind_and_name(tmp_path: Path) -
             [
                 (
                     "main.pietto",
-                    26,
+                    27,
                     1,
                     "PIE-S2333",
                     "Project relation semantic completion is unavailable: payloads",
@@ -2320,6 +2346,7 @@ def test_a_window_reads_only_the_named_windows_it_uses(tmp_path: Path) -> None:
             "    id: Int\n"
             "    amount: Int\n"
             "    category: Text | None\n"
+            "    id_key = unique(id)\n"
             'source rows: Row = postgres.table("rows")\n'
             "query other:\n"
             "    from rows\n"
@@ -2406,7 +2433,7 @@ def test_a_window_reads_only_the_named_windows_it_uses(tmp_path: Path) -> None:
             [
                 (
                     "main.pietto",
-                    54,
+                    55,
                     1,
                     "PIE-S2333",
                     "Project relation semantic completion is unavailable: reading",
@@ -2428,6 +2455,7 @@ def test_navigation_offset_default_generic_and_nullability_formula_evidence_is_e
             "    id: Int\n"
             "    amount: Int\n"
             "    category: Text | None\n"
+            "    id_key = unique(id)\n"
             'source rows: Row = postgres.table("rows")\n'
             "query result:\n"
             "    from rows\n"
@@ -2469,6 +2497,7 @@ def test_window_partition_order_and_direction_bindings_preserve_order_and_duplic
             "    id: Int\n"
             "    amount: Int\n"
             "    category: Text | None\n"
+            "    id_key = unique(id)\n"
             'source rows: Row = postgres.table("rows")\n'
             "query result:\n"
             "    from rows\n"
@@ -2495,6 +2524,7 @@ def test_multiple_window_outputs_preserve_global_ordinals_and_every_output(
             "    id: Int\n"
             "    amount: Int\n"
             "    category: Text | None\n"
+            "    id_key = unique(id)\n"
             'source rows: Row = postgres.table("rows")\n'
             "query result:\n"
             "    from rows\n"

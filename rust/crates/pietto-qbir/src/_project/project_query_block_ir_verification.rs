@@ -1700,18 +1700,27 @@ pub fn _verify_capture_uses(
                 continue;
             };
             let field = py_index(&evidence, *position)?;
-            let expected_type = project_row_field_to_semantic_value_type(
-                field,
-                if nulled.contains(&ordinal) {
-                    ProjectRowFieldNullability::Nullable
-                } else {
-                    field.nullability
-                },
-                true, // as check types a captured field: one typed by a shape is that shape
-            );
+            // As check types a captured field: one typed by a shape is that shape, and an output of
+            // a relation over a JOIN may still be None, or unknown to be, where completion proves
+            // that it is not.
+            let expected =
+                |nullability| project_row_field_to_semantic_value_type(field, nullability, true);
+            use ProjectRowFieldNullability::{NonNull, Nullable, Unknown};
+            let nullability = if nulled.contains(&ordinal) {
+                Nullable
+            } else {
+                field.nullability
+            };
+            let wider: &[_] = if nullability == NonNull {
+                &[Nullable, Unknown]
+            } else {
+                &[]
+            };
             valid = valid
                 && matches!(environment.get(&read_node),
-                    Some(ValueTypeOrDiagnostic::ValueType(value)) if **value == *expected_type);
+                    Some(ValueTypeOrDiagnostic::ValueType(value))
+                        if (wider.iter().chain([&nullability]))
+                            .any(|nullability| *value == expected(*nullability)));
             captured.push((read_node, Arc::clone(edge), *position));
         }
     }
@@ -2746,9 +2755,13 @@ pub fn _property_shape_valid(properties: &Props) -> Result<bool, PyError> {
     Ok(minimums == sorted)
 }
 
-/// py: `_project/project_query_block_ir_verification.py:1877`
+/// py: `_project/project_query_block_ir_verification.py:1877`. Dependencies that nothing has read
+/// do not exist: no check computes them.
 pub fn _fd_index_valid(properties: &Props) -> Result<bool, PyError> {
     use pietto_project_core::_project::project_value_fds::Mask;
+    if properties.fd_index_deferred() {
+        return Ok(true);
+    }
     let index = &properties.fd_index;
     let classes = &properties.value_classes;
     let positions = class_positions(classes);
@@ -2760,9 +2773,10 @@ pub fn _fd_index_valid(properties: &Props) -> Result<bool, PyError> {
         return Ok(false);
     }
     let sum = |items: &[Arc<ProjectIROutputValueClass>]| -> Result<Mask, PyError> {
-        items.iter().try_fold(Mask::default(), |mask, item| {
-            Ok(mask.add(&Mask::bit(class_position(&positions, item)? as usize)))
-        })
+        let places: Result<Vec<_>, PyError> = (items.iter())
+            .map(|item| Ok(class_position(&positions, item)? as usize))
+            .collect();
+        Ok(Mask::sum(places?))
     };
     for (rules, strength) in [
         (&index.strict_rules, ProjectRowUniquenessStrength::Strict),
@@ -3116,6 +3130,11 @@ pub fn _actual_key_signatures(properties: &Props) -> Result<Vec<_KeySignature>, 
         .collect()
 }
 
+/// Whether the dependencies of `properties`, if anything has read them, are the expected ones.
+fn _fds_match(properties: &Props, expected: &[_FDSignature]) -> Result<bool, PyError> {
+    Ok(properties.fd_index_deferred() || _actual_fd_signatures(properties)? == expected)
+}
+
 /// py: `_project/project_query_block_ir_verification.py:2184`
 pub fn _actual_fd_signatures(properties: &Props) -> Result<Vec<_FDSignature>, PyError> {
     let positions = class_positions(&properties.value_classes);
@@ -3139,35 +3158,110 @@ pub fn _actual_fd_signatures(properties: &Props) -> Result<Vec<_FDSignature>, Py
 }
 
 /// py: `_project/project_query_block_ir_verification.py:2201`
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 pub fn _frontier_key_signatures(values: &[_KeySignature]) -> Vec<_KeySignature> {
-    use std::collections::BTreeSet;
-    let mut merged: Vec<_KeySignature> = Vec::new();
+    use pietto_project_core::_project::project_value_fds::Mask;
+    // Repeated positions count once, but keep the first signature verbatim.
+    let mut merged: indexmap::IndexMap<(Mask, ProjectRowUniquenessStrength), &_KeySignature> =
+        indexmap::IndexMap::new();
     for value in values {
-        let set: BTreeSet<i64> = value.0.iter().copied().collect();
-        if !merged.iter().any(|item| {
-            item.0.iter().copied().collect::<BTreeSet<i64>>() == set && item.1 == value.1
-        }) {
-            merged.push(value.clone());
-        }
+        let fields: Mask = value.0.iter().map(|item| *item as usize).collect();
+        merged.entry((fields, value.1)).or_insert(value);
+    }
+    // At one strength, distinct sets of equal size cannot hide each other.
+    let mut groups = merged
+        .keys()
+        .map(|(fields, strength)| (fields.count(), *strength));
+    if let Some(first) = groups.next()
+        && groups.all(|group| group == first)
+    {
+        return merged.into_values().cloned().collect();
     }
     merged
         .iter()
         .enumerate()
-        .filter(|(position, (determinants, strength))| {
-            let fields: BTreeSet<i64> = determinants.iter().copied().collect();
-            !merged
-                .iter()
-                .enumerate()
-                .any(|(other_position, (other, other_strength))| {
-                    other_position != *position
-                        && (!other.is_empty() || fields.is_empty())
-                        && other.iter().all(|item| fields.contains(item))
-                        && (*other_strength == ProjectRowUniquenessStrength::Strict
-                            || other_strength == strength)
-                })
+        .filter(|(index, (key, _))| {
+            let (fields, strength) = key;
+            !merged.keys().enumerate().any(|(i, other)| {
+                i != *index
+                    && (!other.0.is_zero() || fields.is_zero())
+                    && fields.covers(&other.0)
+                    && (other.1 == ProjectRowUniquenessStrength::Strict || other.1 == *strength)
+            })
         })
-        .map(|(_, key)| key.clone())
+        .map(|(_, (_, value))| (*value).clone())
         .collect()
+}
+
+/// `facts`, then one of each key over the other classes, each once at its first position.
+/// Independently: a key adds none where those before it over a part of its own fields together
+/// give every class. Of more than `CHAINED_KEYS` keys also none where they lead there in several
+/// steps. LAX facts count for a LAX key only.
+pub fn _with_key_fd_signatures(
+    facts: Vec<_FDSignature>,
+    keys: &[_KeySignature],
+    width: usize,
+) -> Vec<_FDSignature> {
+    _with_ended_key_fd_signatures(facts, keys, width, false)
+}
+
+/// `_with_key_fd_signatures`; where the keys end, no key leaves its fact to several steps, each
+/// STRICT one states only the classes that one step leaves out, and a LAX one, whose fact no
+/// proof reads, states nothing.
+fn _with_ended_key_fd_signatures(
+    facts: Vec<_FDSignature>,
+    keys: &[_KeySignature],
+    width: usize,
+    ends: bool,
+) -> Vec<_FDSignature> {
+    use pietto_project_core::_project::project_ir_relational_properties::CHAINED_KEYS;
+    use pietto_project_core::_project::project_value_fds::Mask;
+    let chained = !ends && keys.len() > CHAINED_KEYS;
+    let bits = |items: &[i64]| items.iter().map(|item| *item as usize).collect::<Mask>();
+    let strict = ProjectRowUniquenessStrength::Strict;
+    let mut all: indexmap::IndexMap<_FDSignature, (Mask, Mask)> = facts
+        .into_iter()
+        .map(|fact| {
+            let sides = (bits(&fact.0), bits(&fact.1));
+            (fact, sides)
+        })
+        .collect();
+    for (determinants, strength) in keys {
+        if ends && *strength != strict {
+            continue;
+        }
+        let own = bits(determinants);
+        let mut reached = (all.iter())
+            .filter(|((from, _, given), (part, _))| {
+                (*given == strict || given == strength)
+                    && own.covers(part)
+                    && (!from.is_empty() || determinants.is_empty())
+            })
+            .fold(own.clone(), |reached, (_, (_, to))| reached.or(to));
+        let next = |reached: &Mask| {
+            all.iter()
+                .find(|((_, _, given), (from, to))| {
+                    chained
+                        && (*given == strict || given == strength)
+                        && reached.covers(from)
+                        && !reached.covers(to)
+                })
+                .map(|(_, (_, to))| reached.or(to))
+        };
+        while let Some(more) = next(&reached) {
+            reached = more;
+        }
+        if (reached.count() as usize) < width {
+            let given = if ends { &reached } else { &own };
+            let dependents: Vec<i64> = (0..width as i64)
+                .filter(|position| !given.has(*position as usize))
+                .collect();
+            let fact = (determinants.clone(), dependents, *strength);
+            let sides = (bits(&fact.0), bits(&fact.1));
+            all.insert(fact, sides);
+        }
+    }
+    all.into_keys().collect()
 }
 
 /// py: `_at_most_one_row_signatures`. Independently: at most one row is keyed by no column,
@@ -3178,19 +3272,7 @@ pub fn _at_most_one_row_signatures(
     width: usize,
 ) -> (Vec<_KeySignature>, Vec<_FDSignature>) {
     let strict = ProjectRowUniquenessStrength::Strict;
-    let mut fds = fds.to_vec();
-    if width > 0 {
-        // `dict.fromkeys`: one of each, first position kept.
-        let all: Vec<_FDSignature> = fds
-            .drain(..)
-            .chain([(Vec::new(), (0..width as i64).collect(), strict)])
-            .collect();
-        for fact in all {
-            if !fds.contains(&fact) {
-                fds.push(fact);
-            }
-        }
-    }
+    let fds = _with_key_fd_signatures(fds.to_vec(), &[(Vec::new(), strict)], width);
     let mut keys = keys.to_vec();
     keys.push((Vec::new(), strict));
     (_frontier_key_signatures(&keys), fds)
@@ -3225,23 +3307,21 @@ pub fn _fixed_class_signatures(
     if reduced.is_empty() {
         return (keys.to_vec(), fds.to_vec());
     }
-    let mut all = fds.to_vec();
-    for (rest, strength) in &reduced {
-        let dependents: Vec<i64> = (0..width as i64).filter(|p| !rest.contains(p)).collect();
-        if !dependents.is_empty() {
-            all.push((rest.clone(), dependents, *strength));
-        }
-    }
-    // `dict.fromkeys`: one of each, first position kept.
-    let mut unique: Vec<_FDSignature> = Vec::new();
-    for fact in all {
-        if !unique.contains(&fact) {
-            unique.push(fact);
-        }
-    }
+    let fds = _with_key_fd_signatures(fds.to_vec(), &reduced, width);
     let mut keys = keys.to_vec();
     keys.extend(reduced);
-    (_frontier_key_signatures(&keys), unique)
+    (_frontier_key_signatures(&keys), fds)
+}
+
+/// Whether the rows of an operator have the SELECT items: those of a projection do, and in a plan
+/// of the project itself those of a window step.
+fn selects(kind: &ProjectIRQueryBlockOperatorKind, entry: &OwnerEntry) -> bool {
+    use ProjectIRLogicalOperatorKind as L;
+    let ProjectIRQueryBlockOperatorKind::ProjectIRLogicalOperatorKind(kind) = kind else {
+        return false;
+    };
+    let rebound = matches!(entry, OwnerEntry::ProjectIRReboundExistingOutput(_));
+    *kind == L::FinalProjection || *kind == L::WindowEvaluation && rebound
 }
 
 /// py: `_project/project_query_block_ir_verification.py:2225`
@@ -3252,11 +3332,7 @@ pub fn _mapped_class_signatures(
     output_count: i64,
     ast: &Ast,
 ) -> Result<Vec<Option<Vec<i64>>>, PyError> {
-    if *kind
-        == ProjectIRQueryBlockOperatorKind::ProjectIRLogicalOperatorKind(
-            ProjectIRLogicalOperatorKind::FinalProjection,
-        )
-    {
+    if selects(kind, owner_entry) {
         let mut members: Vec<Vec<i64>> = vec![Vec::new(); incoming.value_classes.len()];
         match owner_entry {
             OwnerEntry::ProjectIRCompletedQueryBlockOutput(entry) => {
@@ -3365,6 +3441,9 @@ pub fn _expected_imaged_key_fd_signatures(
     }
     let keys = _frontier_key_signatures(&candidates);
     let mut facts: Vec<_FDSignature> = Vec::new();
+    if output.fd_index_deferred() {
+        return Ok((keys, facts));
+    }
     for fact in &incoming.fds {
         let mapped = fact
             .determinants
@@ -3390,21 +3469,8 @@ pub fn _expected_imaged_key_fd_signatures(
             facts.push((determinants, dependents, fact.strength));
         }
     }
-    for (determinants, strength) in &keys {
-        let dependents: Vec<i64> = (0..class_count)
-            .filter(|position| !determinants.contains(position))
-            .collect();
-        if !dependents.is_empty() {
-            facts.push((determinants.clone(), dependents, *strength));
-        }
-    }
-    let mut merged: Vec<_FDSignature> = Vec::new();
-    for fact in facts {
-        if !merged.contains(&fact) {
-            merged.push(fact);
-        }
-    }
-    Ok((keys, merged))
+    let facts = _with_key_fd_signatures(facts, &keys, output.value_classes.len());
+    Ok((keys, facts))
 }
 
 /// `left is right` for two JOIN group keys.
@@ -4240,6 +4306,28 @@ pub fn _group_properties_valid(
     let [origin] = origin_matches.as_slice() else {
         return Ok(false);
     };
+    if context.mode == M::Grouped && context.has_sets(ast) {
+        let grain = &properties.grain;
+        return Ok(origin.kind == ProjectGrainOriginKind::GroupedResult
+            && origin.factor.as_ref().is_some_and(|factor| {
+                let own =
+                    ProjectGrainFactorIdentity::ProjectGroupedGrainFactorIdentity(factor.clone());
+                grain.active == [own.clone()]
+                    && grain.factors.len() == incoming.grain.factors.len() + 1
+                    && grain
+                        .factors
+                        .last()
+                        .is_some_and(|last| last.identity == own)
+            })
+            && (grain.factors.iter().zip(&incoming.grain.factors))
+                .all(|(a, b)| Arc::ptr_eq(a, b))
+            && grain.state == ProjectGrainBasisState::Factorized
+            && grain.dependencies.len() == incoming.grain.dependencies.len()
+            && (grain.dependencies.iter().zip(&incoming.grain.dependencies))
+                .all(|(a, b)| Arc::ptr_eq(a, b))
+            && properties.keys.is_empty()
+            && properties.fds.is_empty());
+    }
     if context.mode == M::Grouped {
         let (Some(groups), Some((sources, links))) = (
             _group_key_positions(properties, context, ast),
@@ -4302,21 +4390,7 @@ pub fn _group_properties_valid(
             &compared,
             &incoming.keys,
         );
-        let mut expected_fds: Vec<_FDSignature> = Vec::new();
-        for (determinants, strength) in &key {
-            if determinants.len() < signatures.len() {
-                let fd = (
-                    determinants.clone(),
-                    (0..signatures.len() as i64)
-                        .filter(|position| !determinants.contains(position))
-                        .collect(),
-                    *strength,
-                );
-                if !expected_fds.contains(&fd) {
-                    expected_fds.push(fd);
-                }
-            }
-        }
+        let expected_fds = _with_key_fd_signatures(Vec::new(), &key, signatures.len());
         let Some(input_has_key) = _group_input_has_key(context, incoming, root) else {
             return Ok(false);
         };
@@ -4473,7 +4547,7 @@ pub fn _expected_class_signatures(
     let logical = ProjectIRQueryBlockOperatorKind::ProjectIRLogicalOperatorKind;
     let signatures = if *kind == logical(ProjectIRLogicalOperatorKind::GroupAggregate) {
         let groups = context
-            .filter(|context| context.mode == pietto_project_core::_project::project_joined_aggregation::ProjectJoinedAggregationMode::Grouped)
+            .filter(|context| context.mode == pietto_project_core::_project::project_joined_aggregation::ProjectJoinedAggregationMode::Grouped && !context.has_sets(ast))
             .and_then(|context| _group_key_positions(output, context, ast));
         match groups {
             None => (0..output.fields.len() as i64)
@@ -4489,7 +4563,7 @@ pub fn _expected_class_signatures(
                 )
             }
         }
-    } else if *kind == logical(ProjectIRLogicalOperatorKind::FinalProjection) {
+    } else if selects(kind, entry) {
         match entry {
             OwnerEntry::ProjectIRCompletedQueryBlockOutput(entry) => {
                 _query_projection_class_signatures(entry, incoming, ast)?
@@ -4534,6 +4608,40 @@ pub fn _properties_are_imaged(
         && grain.factors == incoming_grain.factors
         && grain.active == incoming_grain.active
         && grain.dependencies == incoming_grain.dependencies;
+    let owner = match entry {
+        OwnerEntry::ProjectIRCompletedQueryBlockOutput(entry) => &entry.semantic_entry.owner,
+        OwnerEntry::ProjectIRReboundExistingOutput(entry) => &entry.semantic_entry.owner,
+    };
+    let joined = |identity: &ProjectGrainFactorIdentity| {
+        matches!(
+            identity,
+            ProjectGrainFactorIdentity::ProjectJoinGrainFactorIdentity(_)
+        )
+    };
+    if *kind
+        == ProjectIRQueryBlockOperatorKind::ProjectIRLogicalOperatorKind(
+            ProjectIRLogicalOperatorKind::FinalProjection,
+        )
+        && (incoming_grain.factors.iter()).any(|factor| joined(&factor.identity))
+    {
+        // Independently: no factor of the relation's own JOINs leaves its output. A joined row
+        // is one factor that names this very relation, any other row keeps its active factors.
+        let unit = if incoming_grain.active.iter().any(joined) {
+            matches!(&grain.active[..],
+            [ProjectGrainFactorIdentity::ProjectRelationGrainFactorIdentity(item)]
+                if item.kind == pg::ProjectGrainFactorKind::RelationDomain
+                    && *item.owner
+                        == *pietto_project_core::_project::project_ir::_declaration_identity(
+                            owner,
+                        ))
+        } else {
+            grain.active == incoming_grain.active
+        };
+        grain_valid = unit
+            && grain.state == incoming_grain.state
+            && (grain.factors.iter().map(|factor| &factor.identity)).eq(&grain.active)
+            && grain.dependencies.is_empty();
+    }
     if *kind
         == ProjectIRQueryBlockOperatorKind::ProjectIRQueryBlockOperatorExtensionKind(
             ProjectIRQueryBlockOperatorExtensionKind::Distinct,
@@ -4586,10 +4694,6 @@ pub fn _properties_are_imaged(
                 .eq(expected.iter().copied());
     }
     let mut expected_fds = expected_fds;
-    let owner = match entry {
-        OwnerEntry::ProjectIRCompletedQueryBlockOutput(entry) => &entry.semantic_entry.owner,
-        OwnerEntry::ProjectIRReboundExistingOutput(entry) => &entry.semantic_entry.owner,
-    };
     if *kind
         == ProjectIRQueryBlockOperatorKind::ProjectIRLogicalOperatorKind(
             ProjectIRLogicalOperatorKind::Limit,
@@ -4650,7 +4754,7 @@ pub fn _properties_are_imaged(
         );
     }
     Ok(_actual_key_signatures(output)? == expected_keys
-        && _actual_fd_signatures(output)? == expected_fds
+        && _fds_match(output, &expected_fds)?
         && grain_valid)
 }
 
@@ -4926,11 +5030,15 @@ pub fn _verify_grain_origins(
     Ok(())
 }
 
+use std::collections::HashSet;
+
 use pietto_project_core::_project::project_current_joins as cj;
 use pietto_project_core::_project::project_grain as pg;
 use pietto_project_core::_project::project_joined_aggregation as ja;
 use pietto_project_core::_project::project_joined_row_semantics::ProjectConcreteJoinedRowSemantics;
 use pietto_project_core::_project::project_multifact as mf;
+use pietto_project_core::_project::project_once::ProjectReads;
+use pietto_project_core::_project::project_value_fds::Mask;
 use pietto_project_core::py::ProjectIRJoinInputUseOccurrenceOrCompiledGrainUse as IntroductionUse;
 
 /// py: `_project/project_query_block_ir_verification.py:3048`
@@ -4941,7 +5049,7 @@ pub fn _current_factor_set_valid(
 ) -> bool {
     Arc::ptr_eq(&value.universe, &index.universe)
         && _same_objects(&value.factors, factors)
-        && mf::_factor_set(index, factors).is_ok_and(|expected| value.mask == expected.mask)
+        && value.matches_mask()
 }
 
 /// py: `_project/project_query_block_ir_verification.py:3057`
@@ -4977,11 +5085,21 @@ pub fn _current_comparison_valid(
     left: &Arc<mf::ProjectFactContextualGrain>,
     right: &Arc<mf::ProjectFactContextualGrain>,
 ) -> bool {
+    _current_comparison_of(value, index, left, right)
+        && _current_determination_valid(&value.left_to_right, index, &left.factors, &right.factors)
+        && _current_determination_valid(&value.right_to_left, index, &right.factors, &left.factors)
+}
+
+/// [`_current_comparison_valid`] but for the two directions.
+fn _current_comparison_of(
+    value: &Arc<mf::ProjectFactGrainComparison>,
+    index: &Arc<pg::ProjectGrainDependencyIndex>,
+    left: &Arc<mf::ProjectFactContextualGrain>,
+    right: &Arc<mf::ProjectFactContextualGrain>,
+) -> bool {
     Arc::ptr_eq(&value.left, left)
         && Arc::ptr_eq(&value.right, right)
         && Arc::ptr_eq(&value.index, index)
-        && _current_determination_valid(&value.left_to_right, index, &left.factors, &right.factors)
-        && _current_determination_valid(&value.right_to_left, index, &right.factors, &left.factors)
         && value.status
             == mf::_comparison_status(value.left_to_right.status, value.right_to_left.status)
 }
@@ -5039,35 +5157,100 @@ pub fn _check_current_candidates(
     Ok(())
 }
 
+/// What the pairs of aggregates of one region are checked against. Aggregates whose grains have the
+/// same factors are one class, and their pairs share their proofs: each is checked once for its
+/// two classes.
+struct CurrentPairs<'a> {
+    evidence: &'a mf::ProjectCurrentGrainEvidence,
+    classes: Vec<usize>,
+    /// The factors of each class, and what they determine.
+    factors: Vec<Arc<pg::ProjectGrainFactorSet>>,
+    closures: Vec<Arc<pg::ProjectGrainFactorSet>>,
+    dominators: Vec<Mask>,
+    /// The determinations that hold: the address of each, of its seed's factors and of the
+    /// requested ones. The region and the pairs keep them all alive.
+    determinations: HashSet<[usize; 3]>,
+    /// The common grains that hold, by address and classes.
+    common: HashSet<(usize, usize, usize)>,
+}
+
+impl<'a> CurrentPairs<'a> {
+    fn new(
+        evidence: &'a mf::ProjectCurrentGrainEvidence,
+        links: &[Arc<ja::ProjectJoinedAggregateGrainLinkage>],
+    ) -> Result<Self, PyError> {
+        let index = &evidence.grain_index;
+        let grains = links.iter().map(|link| &link.contextual_grain);
+        let (classes, factors) = mf::grain_classes(index, grains)?;
+        let closures = (factors.iter())
+            .map(|factors| pg::grain_dependency_closure(index, factors))
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            evidence,
+            classes,
+            factors,
+            closures,
+            dominators: mf::_candidate_dominator_masks(index, &evidence.actual_candidates)?,
+            determinations: HashSet::new(),
+            common: HashSet::new(),
+        })
+    }
+
+    fn determination_valid(
+        &mut self,
+        value: &Arc<mf::ProjectFactGrainDetermination>,
+        seed: usize,
+        requested: &Arc<pg::ProjectGrainFactorSet>,
+    ) -> bool {
+        let (index, seed) = (&self.evidence.grain_index, &self.factors[seed]);
+        let key = [
+            Arc::as_ptr(value) as usize,
+            Arc::as_ptr(seed) as usize,
+            Arc::as_ptr(requested) as usize,
+        ];
+        self.determinations.contains(&key)
+            || _current_determination_valid(value, index, &seed.factors, &requested.factors)
+                && self.determinations.insert(key)
+    }
+
+    fn comparison_valid(
+        &mut self,
+        pair: &ja::ProjectJoinedAggregatePairLinkage,
+        (left, right): (usize, usize),
+    ) -> bool {
+        let value = &pair.grain_comparison;
+        let (left_grain, right_grain) = (&pair.left.contextual_grain, &pair.right.contextual_grain);
+        let (left, right) = (self.classes[left], self.classes[right]);
+        let requested = (self.factors[left].clone(), self.factors[right].clone());
+        _current_comparison_of(value, &self.evidence.grain_index, left_grain, right_grain)
+            && self.determination_valid(&value.left_to_right, left, &requested.1)
+            && self.determination_valid(&value.right_to_left, right, &requested.0)
+    }
+}
+
 /// py: `_project/project_query_block_ir_verification.py:3153`
-pub fn _check_current_common(
-    pair: &Arc<ja::ProjectJoinedAggregatePairLinkage>,
-    region: &Arc<mf::ProjectCurrentMultiFactRegion>,
+fn _check_current_common(
+    pair: &ja::ProjectJoinedAggregatePairLinkage,
+    pairs: &mut CurrentPairs<'_>,
+    (left, right): (usize, usize),
 ) -> Result<(), PyError> {
     use mf::ProjectCommonGrainStatus as S;
-    use pietto_project_core::_project::project_value_fds::Mask;
-    let evidence = region.evidence()?;
-    let (index, actual) = (&evidence.grain_index, &evidence.actual_candidates);
     let result = &pair.common_grain;
-    let (left, right) = (&pair.left.contextual_grain, &pair.right.contextual_grain);
-    let determinations =
-        mf::_candidate_determinations(index, &[left.clone(), right.clone()], actual)?;
-    let mut positions = Vec::new();
-    for (position, candidate) in actual.iter().enumerate() {
-        let items = determinations
-            .get(candidate)
-            .ok_or_else(|| value_error("KeyError: candidate"))?;
-        if items
-            .iter()
-            .all(|item| item.status == mf::ProjectFactGrainDirectionStatus::Proven)
-        {
-            positions.push(position);
-        }
+    let (left, right) = (pairs.classes[left], pairs.classes[right]);
+    let checked = (Arc::as_ptr(result) as usize, left, right);
+    if pairs.common.contains(&checked) {
+        return Ok(());
     }
-    let masks = mf::_candidate_dominator_masks(index, actual)?;
-    let common_mask = positions.iter().fold(Mask::default(), |mask, &position| {
-        mask.or(&Mask::bit(position))
-    });
+    let actual = &pairs.evidence.actual_candidates;
+    let positions: Vec<usize> = (actual.iter().enumerate())
+        .filter(|(_, candidate)| {
+            [left, right]
+                .iter()
+                .all(|&class| pairs.closures[class].mask.covers(&candidate.factors.mask))
+        })
+        .map(|(position, _)| position)
+        .collect();
+    let common_mask: Mask = positions.iter().copied().collect();
     if !(_same_objects(&result.actual_candidates, actual)
         && result.common_candidates.len() == positions.len())
     {
@@ -5080,18 +5263,8 @@ pub fn _check_current_common(
         if !(Arc::ptr_eq(&evidence.candidate, candidate)
             && Arc::ptr_eq(&evidence.left_to_candidate.requested, &candidate.factors)
             && Arc::ptr_eq(&evidence.right_to_candidate.requested, &candidate.factors)
-            && _current_determination_valid(
-                &evidence.left_to_candidate,
-                index,
-                &left.factors,
-                &candidate.factors.factors,
-            )
-            && _current_determination_valid(
-                &evidence.right_to_candidate,
-                index,
-                &right.factors,
-                &candidate.factors.factors,
-            ))
+            && pairs.determination_valid(&evidence.left_to_candidate, left, &candidate.factors)
+            && pairs.determination_valid(&evidence.right_to_candidate, right, &candidate.factors))
         {
             return Err(value_error(
                 "Common grain must retain exact candidate determinations.",
@@ -5102,7 +5275,7 @@ pub fn _check_current_common(
         .common_candidates
         .iter()
         .zip(&positions)
-        .filter(|(_, position)| masks[**position].and(&common_mask).is_zero())
+        .filter(|(_, position)| pairs.dominators[**position].and(&common_mask).is_zero())
         .map(|(evidence, _)| evidence.clone())
         .collect();
     let expected_status = match retained.len() {
@@ -5115,6 +5288,7 @@ pub fn _check_current_common(
             "Common grain cannot omit candidates or select a winner.",
         ));
     }
+    pairs.common.insert(checked);
     Ok(())
 }
 
@@ -5348,6 +5522,8 @@ fn _aggregation_view(result: &ja::ProjectJoinedAggregationResult) -> _Aggregatio
 
 /// py: `_project/project_query_block_ir_verification.py:3366`
 pub fn _check_current_protections(
+    ast: &Ast,
+    clause: Option<pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::GroupByClause>>,
     result: &ja::ProjectJoinedAggregationResult,
     keys: &[ProjectJoinedAnyGroupKey],
     region: &Arc<mf::ProjectCurrentMultiFactRegion>,
@@ -5362,7 +5538,7 @@ pub fn _check_current_protections(
         })
     });
     let members = if view.mode == Some(ja::ProjectJoinedAggregationMode::Grouped) && !group_issue {
-        ja::_protection_members(keys)
+        ja::_protection_members(&ja::keys_of_every_set(ast, clause, keys))
     } else {
         Vec::new()
     };
@@ -5463,11 +5639,12 @@ pub fn _current_orphan_dependencies(
         .iter()
         .map(|join| ja::_region_join(ast, &region.region, join))
         .collect::<Result<_, _>>()?;
-    let mut unread = ja::current_unread(input_filter, arguments[0]);
-    let mut held = ja::current_held(input_filter);
+    let mut unread = ja::current_unread(input_filter, &input_filter.namespace, arguments[0]);
+    let held = ja::current_held(input_filter);
     ja::resolved_orphan_free_dependencies(
         &region.final_properties.relational.grain,
         &joins,
+        &region.orphans,
         &mut |nulls, maybe| unread.unread(ast, nulls, maybe),
         &mut grouped_holder,
         &mut |nulls, maybe| held.held(ast, nulls, maybe),
@@ -5510,6 +5687,7 @@ fn _same_optional<T>(actual: &Option<Arc<T>>, expected: &Option<Arc<T>>) -> bool
 pub fn _check_current_aggregate_result(
     result: &ja::ProjectJoinedAggregationResult,
     readiness: &Arc<ProjectConcreteJoinedRowSemantics>,
+    reads: &mut ProjectReads,
     ast: &Ast,
 ) -> Result<(), PyError> {
     use ja::ProjectJoinedAggregationNonConcreteReason as Reason;
@@ -5522,6 +5700,7 @@ pub fn _check_current_aggregate_result(
     use pietto_project_core::_project::project_scalar_namespaces::ProjectJoinedNamespaceReferenceResolution as N;
     use pietto_project_core::py::{NameExprOrDottedNameExpr, TableDefOrQueryDef as Def};
     use pietto_semantic::semantic::aggregates as sa;
+    use std::collections::HashMap;
     let view = _aggregation_view(result);
     let terminal = view.terminal;
     let (input_filter, joined) = match result {
@@ -5813,7 +5992,21 @@ pub fn _check_current_aggregate_result(
             ));
         }
     }
-    _check_current_protections(result, &keys, &region)?;
+    _check_current_protections(ast, group_by, result, &keys, &region)?;
+    // Asked again of the relations, not taken from what the build found.
+    // Only aggregates that read every row need no key of an input whose rows have none.
+    let mut unnamed = false;
+    if basis.state == State::Unknown {
+        for aggregate in &aggregates {
+            unnamed |= !ja::reads_every_row(ast, aggregate)?;
+        }
+    }
+    let calls = if unnamed || view.grain_linkages.iter().any(|link| link.read_once) {
+        ja::calls_read_once(ast, input_filter, reads)
+    } else {
+        HashMap::new()
+    };
+    let unnamed = unnamed && !ja::unnamed_rows_read_once(ast, &aggregates, &calls);
     let link_aggregates: &[_] = if basis.state == State::Unknown {
         &[]
     } else {
@@ -5881,12 +6074,18 @@ pub fn _check_current_aggregate_result(
                 )
             })
             .collect();
-        let arguments = ja::resolved_argument_factors(
-            basis,
-            &aggregate.function_name,
-            !ast.get(aggregate.call).arguments.is_empty(),
-            &reads,
-        )?;
+        let arguments = if link.read_once && calls.get(&aggregate.call) == Some(&true) {
+            basis.active.clone()
+        } else if let Some(values) = ja::argument_values(ast, aggregate, true)? {
+            ja::conditional_factors(index, basis, &values, &protected)?
+        } else {
+            ja::resolved_argument_factors(
+                basis,
+                &aggregate.function_name,
+                !ast.get(aggregate.call).arguments.is_empty(),
+                &reads,
+            )?
+        };
         let combined = ja::_ordered_factors(
             &basis.active,
             &arguments
@@ -5962,9 +6161,9 @@ pub fn _check_current_aggregate_result(
         .iter()
         .enumerate()
         .flat_map(|(position, left)| {
-            view.grain_linkages[position + 1..]
-                .iter()
-                .map(move |right| (left, right))
+            (view.grain_linkages.iter().enumerate())
+                .skip(position + 1)
+                .map(move |(other, right)| ((position, other), left, right))
         })
         .collect();
     if view.pair_linkages.len() != pairs.len() {
@@ -5972,21 +6171,22 @@ pub fn _check_current_aggregate_result(
             "Current aggregate pairs must retain every ordered pair.",
         ));
     }
-    for (pair, (left, right)) in view.pair_linkages.iter().zip(&pairs) {
+    let links = if pairs.is_empty() {
+        &[]
+    } else {
+        view.grain_linkages
+    };
+    let mut checks = CurrentPairs::new(region.evidence()?, links)?;
+    for (pair, &(positions, left, right)) in view.pair_linkages.iter().zip(&pairs) {
         if !(Arc::ptr_eq(&pair.left, left)
             && Arc::ptr_eq(&pair.right, right)
-            && _current_comparison_valid(
-                &pair.grain_comparison,
-                index,
-                &left.contextual_grain,
-                &right.contextual_grain,
-            ))
+            && checks.comparison_valid(pair, positions))
         {
             return Err(value_error(
                 "Current aggregate pair lost its exact participants.",
             ));
         }
-        _check_current_common(pair, &region)?;
+        _check_current_common(pair, &mut checks, positions)?;
         let (structural, finer, chasms) = ja::resolved_pair_shape(
             &left.contextual_grain,
             &right.contextual_grain,
@@ -6044,7 +6244,7 @@ pub fn _check_current_aggregate_result(
             Some(Reason::AggregateNonConcrete)
         } else if !r.selected_output_issues.is_empty() {
             Some(Reason::SelectedOutputNonConcrete)
-        } else if !aggregates.is_empty() && basis.state == State::Unknown {
+        } else if unnamed {
             Some(Reason::IntrinsicGrainNonConcrete)
         } else if has_risk {
             Some(Reason::AggregateAlgebraRequired)
@@ -6067,7 +6267,7 @@ pub fn _check_current_aggregate_result(
                 "Current aggregate terminal lost its actual blocking proof.",
             ));
         }
-    } else if has_risk {
+    } else if has_risk || unnamed {
         return Err(value_error(
             "Concrete aggregate cannot retain unresolved risk.",
         ));
@@ -6123,12 +6323,13 @@ pub fn _verify_current_proofs(
         return Ok(());
     }
     let mut tails = overlay.current_tails.iter();
+    let mut reads = ProjectReads::default();
     for (region, readiness) in regions.iter().zip(readiness_values) {
         let tail = match readiness {
             Readiness::ProjectConcreteJoinedRowSemantics(_) => tails.next(),
             Readiness::ProjectNonConcreteJoinedRowSemantics(_) => None,
         };
-        if _current_region_proofs(root, region, readiness, tail, ast).is_err() {
+        if _current_region_proofs(root, region, readiness, tail, &mut reads, ast).is_err() {
             _record(
                 issues,
                 ProjectIRQueryBlockVerificationIssueKind::SemanticEvidence,
@@ -6154,6 +6355,7 @@ fn _current_region_proofs(
     tail: Option<
         &Arc<pietto_project_core::_project::project_joined_qualify::ProjectJoinedQualifySet>,
     >,
+    reads: &mut ProjectReads,
     ast: &Ast,
 ) -> Result<(), PyError> {
     use ja::ProjectJoinedAggregationResult as A;
@@ -6384,7 +6586,7 @@ fn _current_region_proofs(
                 "Current aggregate results must retain complete filter order.",
             ));
         }
-        _check_current_aggregate_result(result, readiness, ast)?;
+        _check_current_aggregate_result(result, readiness, reads, ast)?;
     }
     Ok(())
 }
@@ -6826,19 +7028,20 @@ struct ComposedFactors<'a> {
     factor_images: &'a FactorImages,
     input_images: &'a std::collections::HashMap<usize, ScopedImages>,
     ref_images: &'a std::collections::HashMap<usize, IrRef>,
-    historical_refs: &'a [IrRef],
+    /// The ids of the base plan's references.
+    historical_refs: &'a HashSet<usize>,
+    /// The JOIN factors that match, by id: a factor is the source of one in each later JOIN.
+    matched: std::cell::RefCell<HashSet<(usize, usize)>>,
 }
 
 impl ComposedFactors<'_> {
     /// `ref_images.get(id(ref), ref if ref is historical else None)`.
     fn ref_image(&self, original: &IrRef) -> Option<IrRef> {
         let id = original.py_id();
-        self.ref_images.get(&id).cloned().or_else(|| {
-            self.historical_refs
-                .iter()
-                .any(|item| item.py_id() == id)
-                .then(|| original.clone())
-        })
+        self.ref_images
+            .get(&id)
+            .cloned()
+            .or_else(|| self.historical_refs.contains(&id).then(|| original.clone()))
     }
 
     fn matches(
@@ -6855,12 +7058,18 @@ impl ComposedFactors<'_> {
         if let Some(known) = known {
             return known.is_some_and(|known| known.py_id() == new.py_id());
         }
+        let pair = (id, new.py_id());
         let ProjectGrainFactorIdentity::ProjectJoinGrainFactorIdentity(old) = old else {
-            return id == new.py_id();
+            return pair.0 == pair.1;
         };
         let ProjectGrainFactorIdentity::ProjectJoinGrainFactorIdentity(new) = new else {
             return false;
         };
+        if self.matched.borrow().contains(&pair) {
+            return true;
+        }
+        #[cfg(feature = "forge-counters")]
+        pietto_semantic::forge_counters::hit("ComposedFactors.matches");
         let inner = self.input_images.get(&old.introduction_use.py_id());
         let introduction = self.ref_image(&IrRef::ProjectIRUseRef(old.introduction_use.clone()));
         let nulling: Vec<Option<IrRef>> = old
@@ -6868,7 +7077,7 @@ impl ComposedFactors<'_> {
             .iter()
             .map(|r| self.ref_image(&IrRef::ProjectIRPlanNodeRef(r.clone())))
             .collect();
-        introduction.is_some_and(|i| i.py_id() == new.introduction_use.py_id())
+        let matches = introduction.is_some_and(|i| i.py_id() == new.introduction_use.py_id())
             && new.nulling_joins.len() == nulling.len()
             && new
                 .nulling_joins
@@ -6884,7 +7093,11 @@ impl ComposedFactors<'_> {
                     inner,
                 ),
                 _ => false,
-            }
+            };
+        if matches {
+            self.matched.borrow_mut().insert(pair);
+        }
+        matches
     }
 
     /// py: `factor_tuple_matches`.
@@ -6942,15 +7155,13 @@ pub fn _verify_composed_joins(
         _record(issues, K::JoinReuse, None);
     }
     let base = &root.base_plan.structural_stage;
-    let historical_refs: Vec<IrRef> = base
+    let historical_refs: HashSet<usize> = base
         .nodes
         .iter()
-        .map(|node| IrRef::ProjectIRPlanNodeRef(node.r#ref.clone()))
-        .chain(base.uses.iter().map(|item| {
-            IrRef::ProjectIRUseRef(match item {
-                S::ProjectIRUseOccurrence(u) => u.r#ref.clone(),
-                S::ProjectIROperatorFlowUseOccurrence(u) => u.r#ref.clone(),
-            })
+        .map(|node| node.r#ref.py_id())
+        .chain(base.uses.iter().map(|item| match item {
+            S::ProjectIRUseOccurrence(u) => u.r#ref.py_id(),
+            S::ProjectIROperatorFlowUseOccurrence(u) => u.r#ref.py_id(),
         }))
         .collect();
     let operative = match &root.completed.effective_outputs.operative_conditions {
@@ -7034,14 +7245,17 @@ pub fn _verify_composed_joins(
                 let new_factors = &active.relational.grain.factors;
                 valid = valid && old_factors.len() == new_factors.len();
                 let scoped = input_images.entry(image.source.r#ref.py_id()).or_default();
-                // A JOIN factor's image also images its nested base and source factors: a
-                // grouped factor two JOIN hops back is reachable only through them.
-                let mut pending: Vec<(ProjectGrainFactorIdentity, ProjectGrainFactorIdentity)> =
-                    zip_strict(old_factors, new_factors)?
-                        .into_iter()
-                        .map(|(old, new)| (old.identity.clone(), new.identity.clone()))
-                        .collect();
-                while let Some((old, new)) = pending.pop() {
+                for (old, new) in zip_strict(old_factors, new_factors)? {
+                    let (old, new) = (&old.identity, &new.identity);
+                    // A finished relation keeps its name; every other base factor was rebuilt.
+                    if [old, new].into_iter().any(|factor| {
+                        matches!(
+                            factor,
+                            ProjectGrainFactorIdentity::ProjectRelationGrainFactorIdentity(_)
+                        )
+                    }) {
+                        valid = valid && old == new;
+                    }
                     let id = old.py_id();
                     if scoped
                         .get(&id)
@@ -7056,23 +7270,6 @@ pub fn _verify_composed_joins(
                         Some(_) => None,
                     };
                     factor_images.insert(id, image);
-                    if let (
-                        ProjectGrainFactorIdentity::ProjectJoinGrainFactorIdentity(old),
-                        ProjectGrainFactorIdentity::ProjectJoinGrainFactorIdentity(new),
-                    ) = (&old, &new)
-                    {
-                        pending.push((base_identity(&old.base), base_identity(&new.base)));
-                        if let (Some(o), Some(n)) = (&old.source_factor, &new.source_factor) {
-                            pending.push((
-                                ProjectGrainFactorIdentity::ProjectJoinGrainFactorIdentity(
-                                    o.clone(),
-                                ),
-                                ProjectGrainFactorIdentity::ProjectJoinGrainFactorIdentity(
-                                    n.clone(),
-                                ),
-                            ));
-                        }
-                    }
                 }
             }
         }
@@ -7081,6 +7278,7 @@ pub fn _verify_composed_joins(
             input_images: &input_images,
             ref_images: &ref_images,
             historical_refs: &historical_refs,
+            matched: std::cell::RefCell::default(),
         };
         if prefix.joins.len() != prefix.region.joins.len()
             || prefix.joins.len() != entry.join_properties.len()
@@ -7218,7 +7416,9 @@ pub fn _verify_composed_joins(
                 && _class_signatures(properties) == _class_signatures(source_properties)
                 && _actual_key_signatures(properties)?
                     == _actual_key_signatures(source_properties)?
-                && _actual_fd_signatures(properties)? == _actual_fd_signatures(source_properties)?
+                && (properties.fd_index_deferred()
+                    || _actual_fd_signatures(properties)?
+                        == _actual_fd_signatures(source_properties)?)
                 && properties.grain.state == source_properties.grain.state
                 && std::ptr::addr_eq(
                     Arc::as_ptr(&properties.grain.origin_set),
@@ -7648,20 +7848,8 @@ pub fn _verify_set_operations(
             facts.extend(imaged_fds);
         }
         let mut expected_keys = _frontier_key_signatures(&keys);
-        for (determinants, strength) in &expected_keys {
-            let dependents: Vec<i64> = (0..result.value_classes.len() as i64)
-                .filter(|i| !determinants.contains(i))
-                .collect();
-            if !dependents.is_empty() {
-                facts.push((determinants.clone(), dependents, *strength));
-            }
-        }
-        let mut expected_fds: Vec<_FDSignature> = Vec::new();
-        for fact in facts {
-            if !expected_fds.contains(&fact) {
-                expected_fds.push(fact);
-            }
-        }
+        let mut expected_fds =
+            _with_key_fd_signatures(facts, &expected_keys, result.value_classes.len());
         // Independently: an EXCEPT of its own left relation keeps no row where
         // both reads give the same rows.
         let first = &operation.uses[0].authority;
@@ -7968,10 +8156,11 @@ pub fn _verify_single_match_retention(
 mod compiled {
     //! The compiled-IR family (py 5205-6006): checks return `CompiledError("COMPILED_" + ..)`
     //! through `need`, or the Python exception class a malformed record graph raises.
+    use std::collections::HashMap;
     use std::sync::Arc;
 
     use pietto_project_base::_project::project_compiled_schema::{
-        Address, Record, SchemaError, Value,
+        Address, Record, Records, SchemaError, Value, compiled_grouping_sets,
     };
     use pietto_project_base::moved::_project::project_compiled_verification::need as need_;
     use pietto_project_core::_project::model::{
@@ -7990,9 +8179,10 @@ mod compiled {
 
     use super::{
         _FDSignature, _KeySignature, _actual_fd_signatures, _actual_key_signatures,
-        _class_signatures, _expected_imaged_key_fd_signatures, _fd_index_valid,
+        _class_signatures, _expected_imaged_key_fd_signatures, _fd_index_valid, _fds_match,
         _frontier_key_signatures, _grouped_choice_signatures, _grouped_class_signatures,
-        _grouped_key_signatures, _linked_groups, _nested_positions, _property_shape_valid, Props,
+        _grouped_key_signatures, _linked_groups, _nested_positions, _property_shape_valid,
+        _with_ended_key_fd_signatures, _with_key_fd_signatures, Props,
     };
     use crate::_project::project_query_block_ir::{
         CompiledBuiltOperators, CompiledIROperator, CompiledQueryBlockIR, compiled_operator_records,
@@ -8045,20 +8235,6 @@ mod compiled {
             Value::Address(_) | Value::Scalar(_) => true,
         }
     }
-    fn records_with<'a>(
-        records: &'a indexmap::IndexMap<Arc<Address>, Arc<Record>>,
-        kind: &str,
-        field: &str,
-        value: &Value,
-    ) -> R<Vec<&'a Arc<Record>>> {
-        let mut result = Vec::new();
-        for record in records.values() {
-            if record.address.kind == kind && record.get(field)? == value {
-                result.push(record);
-            }
-        }
-        Ok(result)
-    }
     fn same_ref(a: &Arc<CompiledIRReference>, b: &Arc<CompiledIRReference>) -> bool {
         Arc::ptr_eq(a, b)
     }
@@ -8103,24 +8279,6 @@ mod compiled {
         }
         Ok(true)
     }
-    /// `tuple(dict.fromkeys(items))`.
-    fn unique<T: PartialEq + Clone>(items: Vec<T>) -> Vec<T> {
-        let mut result: Vec<T> = Vec::new();
-        for item in items {
-            if !result.contains(&item) {
-                result.push(item);
-            }
-        }
-        result
-    }
-    fn plain(
-        root: &CompiledQueryBlockIR,
-    ) -> pietto_project_base::_project::project_compiled_schema::Records {
-        pietto_project_core::_project::project_completed_semantics::_plain_records(
-            &root.completed.root.records,
-        )
-    }
-
     /// py: `_project/project_query_block_ir_verification.py:5205`. Check every resolved operator,
     /// ordered input and retained field against its owner. Python's exact-type checks
     /// (`IR_ROOT`, `IR_SEMANTICS`, `IR_PROPERTIES`) are the Rust types. shortcut: the compiled
@@ -8191,13 +8349,14 @@ mod compiled {
                     .clone(),
                 ]
             } else {
-                records_with(records, "use", "consumer", &here)?
+                records
+                    .with("use", "consumer", &here)?
                     .into_iter()
                     .map(|r| Ok(at(&root.references, r.get("producer")?)?.clone()))
                     .collect::<R<_>>()?
             };
             need(same_refs(&actual.inputs, &inputs), "IR_INPUTS")?;
-            let ports = records_with(records, "port", "owner", &here)?;
+            let ports = records.with("port", "owner", &here)?;
             need(actual.fields.len() == ports.len(), "IR_FIELDS")?;
             for (position, (retained, port)) in actual.fields.iter().zip(&ports).enumerate() {
                 let fact = *facts.get(&port.address).ok_or(KEY_ERROR)?;
@@ -8215,7 +8374,15 @@ mod compiled {
                 need(
                     evidence.field_def.is_none()
                         && match &fact.nested {
-                            None => evidence.resolved_type.kind == ProjectResolvedTypeKind::Builtin,
+                            None => {
+                                let kind = match fact.value_type.resolved_type.kind {
+                                    pietto_semantic::semantic::model::TypeKind::Enum => {
+                                        ProjectResolvedTypeKind::Enum
+                                    }
+                                    _ => ProjectResolvedTypeKind::Builtin,
+                                };
+                                evidence.resolved_type.kind == kind
+                            }
                             Some(nested) => Arc::ptr_eq(&evidence.resolved_type, nested),
                         }
                         && Value::Str(evidence.name.clone()) == *port.get("label")?
@@ -8344,23 +8511,10 @@ mod compiled {
         Ok(root.clone())
     }
 
-    /// `key_fds` of `verify_compiled_property_laws`.
-    fn key_fds(
-        keys: &[_KeySignature],
-        width: usize,
-        inherited: Vec<_FDSignature>,
-    ) -> Vec<_FDSignature> {
-        let mut result = inherited;
-        for (determinants, strength) in keys {
-            let dependent: Vec<i64> = (0..width as i64)
-                .filter(|i| !determinants.contains(i))
-                .collect();
-            let item = (determinants.clone(), dependent, *strength);
-            if !item.1.is_empty() && !result.contains(&item) {
-                result.push(item);
-            }
-        }
-        unique(result)
+    /// A factor that a JOIN introduced.
+    fn joined_factor(identity: &ProjectGrainFactorIdentity) -> bool {
+        matches!(identity,
+            ProjectGrainFactorIdentity::CompiledGrainFactorIdentity(item) if item.base.is_some())
     }
 
     /// `base_grain` of `verify_compiled_property_laws`.
@@ -8417,6 +8571,12 @@ mod compiled {
     pub fn verify_compiled_property_laws(root: &CompiledQueryBlockIR) -> R<()> {
         let records = &root.completed.root.records;
         let mut built = CompiledBuiltOperators::new();
+        // The literals of the whole query: read once, at the first WHERE or GROUP BY.
+        let literals = std::cell::LazyCell::new(|| {
+            pietto_project_core::_project::project_completed_semantics::compiled_literals(
+                &root.completed.facts,
+            )
+        });
         for operator in &root.operators {
             let record = &operator.record;
             let kind = operator.kind.as_str();
@@ -8436,7 +8596,7 @@ mod compiled {
                     )?;
                     let mut candidates = Vec::new();
                     let here = Value::Address(record.address.clone());
-                    for unique in records_with(records, "source_unique", "source", &here)? {
+                    for unique in records.with("source_unique", "source", &here)? {
                         let mut indices = Vec::new();
                         for i in 0..width {
                             for a in items(unique.get("fields")?)? {
@@ -8457,7 +8617,8 @@ mod compiled {
                         ));
                     }
                     let keys = _frontier_key_signatures(&candidates);
-                    let fds = key_fds(&keys, actual.value_classes.len(), Vec::new());
+                    let fds =
+                        _with_key_fd_signatures(Vec::new(), &keys, actual.value_classes.len());
                     base_grain(
                         operator,
                         Some(ProjectGrainFactorKind::SourceDomain),
@@ -8474,32 +8635,24 @@ mod compiled {
                     let incoming = &built_at(&built, record.get("input")?)?
                         .properties
                         .relational;
-                    let port_sources = items(record.get("outputs")?)?
-                        .iter()
-                        .map(|a| at(records, at(records, a)?.get("source")?))
-                        .collect::<R<Vec<_>>>()?;
+                    // The outputs that read each field of the input.
+                    let mut readers: HashMap<&Value, Vec<i64>> = HashMap::new();
+                    for (i, output) in items(record.get("outputs")?)?.iter().enumerate() {
+                        let source = at(records, at(records, output)?.get("source")?)?;
+                        if source.address.kind == "read" && !is_str(source.get("role")?, "capture")
+                        {
+                            let ordinal = at(records, source.get("port")?)?.get("ordinal")?;
+                            readers.entry(ordinal).or_default().push(i as i64);
+                        }
+                    }
                     let mut images: Vec<Option<Vec<i64>>> = Vec::new();
                     for value in &incoming.value_classes {
-                        let mut image = Vec::new();
-                        for (i, source) in port_sources.iter().enumerate() {
-                            if source.address.kind != "read"
-                                || is_str(source.get("role")?, "capture")
-                            {
-                                continue;
-                            }
-                            let mut hit = false;
-                            for m in &value.members {
-                                if Value::Int(m.field_position)
-                                    == *at(records, source.get("port")?)?.get("ordinal")?
-                                {
-                                    hit = true;
-                                    break;
-                                }
-                            }
-                            if hit {
-                                image.push(i as i64);
-                            }
-                        }
+                        let mut image: Vec<i64> = (value.members.iter())
+                            .filter_map(|m| readers.get(&Value::Int(m.field_position)))
+                            .flatten()
+                            .copied()
+                            .collect();
+                        image.sort_unstable();
                         images.push((!image.is_empty()).then_some(image));
                     }
                     let groups: Vec<Vec<i64>> = images.iter().flatten().cloned().collect();
@@ -8518,19 +8671,10 @@ mod compiled {
                             .map_err(py)?;
                     let classes = _class_signatures(actual);
                     let mut fixed: indexmap::IndexMap<i64, bool> = indexmap::IndexMap::new();
-                    // Only a WHERE row fixes a port: copy the records for no other.
                     if kind == "row" && is_str(record.get("stage")?, "where") {
-                        let plain =
-                            pietto_project_core::_project::project_completed_semantics::_plain_records(
-                                records,
-                            );
-                        let literals =
-                            pietto_project_core::_project::project_completed_semantics::compiled_literals(
-                                &root.completed.facts,
-                            );
                         for (port, value) in
                             pietto_project_base::_project::project_compiled_schema::compiled_where_fixed_ports(
-                                &plain, record, &literals,
+                                records, record, &literals,
                             )?
                         {
                             let ordinal = at(records, &port)?.get("ordinal")?;
@@ -8585,6 +8729,28 @@ mod compiled {
                             actual.grain.dependencies.is_empty(),
                             "PROPERTY_DISTINCT_DEPENDENCIES",
                         )?;
+                    } else if kind == "row"
+                        && is_str(record.get("stage")?, "projection")
+                        && (incoming.grain.factors.iter()).any(|f| joined_factor(&f.identity))
+                    {
+                        // Independently: no factor of the unit's own JOINs leaves its projection.
+                        if incoming.grain.active.iter().any(joined_factor) {
+                            base_grain(
+                                operator,
+                                Some(ProjectGrainFactorKind::RelationDomain),
+                                incoming.grain.state,
+                                None,
+                            )?;
+                        }
+                        need(
+                            actual.grain.state == incoming.grain.state
+                                && (actual.grain.active == incoming.grain.active
+                                    || incoming.grain.active.iter().any(joined_factor))
+                                && (actual.grain.factors.iter().map(|f| &f.identity))
+                                    .eq(&actual.grain.active)
+                                && actual.grain.dependencies.is_empty(),
+                            "PROPERTY_IMAGE_GRAIN",
+                        )?;
                     } else {
                         need(
                             actual.grain.state == incoming.grain.state
@@ -8606,15 +8772,15 @@ mod compiled {
                     // Only a no-JOIN body's GROUP BY keys have links and input images.
                     let mut ports: Vec<Option<Value>> = vec![None; group_keys.len()];
                     let mut links = None;
-                    if count > 0 && !is_str(record.get("risk_law")?, "current") {
-                        let zero = pietto_project_core::_project::project_completed_semantics::compiled_literals(&root.completed.facts);
+                    // The groups of several sets have no key, no equal keys and no dependency.
+                    let several_sets =
+                        !compiled_grouping_sets(records, &record.address)?.is_empty();
+                    if count > 0 && record.get("risk_law")?.is_none() && !several_sets {
                         let (found, equal, constant) =
                             pietto_project_base::_project::project_compiled_schema::compiled_group_key_links(
-                                &pietto_project_core::_project::project_completed_semantics::_plain_records(
-                                    records,
-                                ),
+                                records,
                                 record,
-                                &zero,
+                                &literals,
                             )?;
                         ports = found;
                         links = Some((equal, constant));
@@ -8628,13 +8794,16 @@ mod compiled {
                         _class_signatures(actual) == signatures,
                         "PROPERTY_GROUP_CLASSES",
                     )?;
-                    // A nested GROUP BY key (D73.05) is in no value class, so no
-                    // candidate key names the groups.
                     let mut keys = Vec::new();
-                    if count > 0 && nested.is_empty() {
+                    if count > 0 && !several_sets {
+                        // A nested GROUP BY key (D73.05) is in no value class: only a key of the
+                        // input that the other keys hold names the groups.
                         let images: Vec<Option<i64>> = linked
                             .iter()
                             .map(|group| {
+                                if nested.contains(&group[0]) {
+                                    return Ok(None);
+                                }
                                 signatures
                                     .iter()
                                     .position(|signature| signature == group)
@@ -8655,9 +8824,9 @@ mod compiled {
                             .collect::<R<_>>()?;
                         let source_classes: Vec<Option<usize>> = sources
                             .iter()
-                            .map(|source| match source {
-                                None => Ok(None),
-                                Some(source) => incoming
+                            .zip(&images)
+                            .map(|(source, image)| match source {
+                                Some(source) if image.is_some() => incoming
                                     .value_classes
                                     .iter()
                                     .position(|c| {
@@ -8665,12 +8834,17 @@ mod compiled {
                                     })
                                     .map(Some)
                                     .ok_or(SchemaError::Python("RuntimeError")),
+                                _ => Ok(None),
                             })
                             .collect::<R<_>>()?;
-                        // The input position each key compares itself.
+                        // The input position each key of a no-JOIN body compares itself.
                         let compared: Vec<Option<i64>> = group_keys
                             .iter()
-                            .map(|a| ordinal(at(records, a)?.get("port")?).map(Some))
+                            .map(|a| {
+                                (links.is_some())
+                                    .then(|| ordinal(at(records, a)?.get("port")?))
+                                    .transpose()
+                            })
                             .collect::<R<_>>()?;
                         let (equal, constant) = links.clone().unwrap_or_else(|| {
                             (
@@ -8686,7 +8860,8 @@ mod compiled {
                             &incoming.keys,
                         );
                     }
-                    let fds = key_fds(&keys, actual.value_classes.len(), Vec::new());
+                    let fds =
+                        _with_key_fd_signatures(Vec::new(), &keys, actual.value_classes.len());
                     if count > 0 {
                         let factor = base_grain(
                             operator,
@@ -8719,7 +8894,7 @@ mod compiled {
                         });
                         let active = &incoming.grain.active;
                         let mut edges = Vec::new();
-                        if !active.is_empty() {
+                        if !active.is_empty() && !several_sets {
                             edges.push((active.clone(), vec![factor.clone()]));
                             if determines {
                                 edges.push((vec![factor], active.clone()));
@@ -8807,7 +8982,7 @@ mod compiled {
                         inherited.extend(mapped_fds);
                     }
                     let keys = _frontier_key_signatures(&candidates);
-                    let fds = key_fds(&keys, classes.len(), inherited);
+                    let fds = _with_key_fd_signatures(inherited, &keys, classes.len());
                     if is_str(record.get("quantifier")?, "distinct") || is_str(set_kind, "union") {
                         base_grain(
                             operator,
@@ -8877,8 +9052,9 @@ mod compiled {
                     (keys, fds)
                 }
                 "join" => {
-                    let signatures = compiled_join_property_signatures(root, operator, &built)?;
-                    verify_compiled_join_grain(root, operator, &built)?;
+                    let signatures =
+                        compiled_join_property_signatures(root, records, operator, &built)?;
+                    verify_compiled_join_grain(root, records, operator, &built)?;
                     signatures
                 }
                 "values" | "table_function" | "unnest" => {
@@ -8931,10 +9107,7 @@ mod compiled {
                 }
                 repeated
                     && !pietto_project_base::_project::project_compiled_schema::reads_inline_limit(
-                        &pietto_project_core::_project::project_completed_semantics::_plain_records(
-                            records,
-                        ),
-                        first,
+                        records, first,
                     )?
             } else {
                 false
@@ -8949,7 +9122,7 @@ mod compiled {
             };
             need(
                 _actual_key_signatures(actual).map_err(py)? == keys
-                    && _actual_fd_signatures(actual).map_err(py)? == fds,
+                    && _fds_match(actual, &fds).map_err(py)?,
                 "PROPERTY_KEY_FD_DERIVATION",
             )?;
             built.insert(record.address.clone(), operator.clone());
@@ -8985,6 +9158,7 @@ mod compiled {
     /// py: `_project/project_query_block_ir_verification.py:5727`
     pub fn _compiled_join_inputs<'a>(
         root: &'a CompiledQueryBlockIR,
+        plain: &Records,
         operator: &'a CompiledIROperator,
         built: &CompiledBuiltOperators,
     ) -> R<CompiledJoinInputs<'a>> {
@@ -8998,7 +9172,6 @@ mod compiled {
         for u in &uses {
             built_at(built, u.get("producer")?)?;
         }
-        let plain_records = plain(root);
         let producer = |address: &Address| {
             built
                 .get(address)
@@ -9007,7 +9180,7 @@ mod compiled {
         };
         let parents = uses
             .iter()
-            .map(|u| compiled_join_input_properties(&plain_records, &u.address, &producer))
+            .map(|u| compiled_join_input_properties(plain, &u.address, &producer))
             .collect::<R<Vec<_>>>()?;
         let [left, right] =
             <[Props; 2]>::try_from(parents).map_err(|_| SchemaError::Python("ValueError"))?;
@@ -9029,7 +9202,8 @@ mod compiled {
             !matched[1].is_empty() && right_keys.iter().any(|k| subset(&k.0, &matched[1]));
         let mut reverse =
             !matched[0].is_empty() && left_keys.iter().any(|k| subset(&k.0, &matched[0]));
-        if is_str(record.get("law")?, "current") {
+        use pietto_project_base::_project::project_compiled_schema::is_join_law;
+        if is_join_law(record.get("law")?) {
             use pietto_project_base::_project::project_compiled_schema::predicate_equalities;
             reverse = !matched[0].is_empty()
                 && left_keys.iter().any(|k| same_set(&k.0, &matched[0]))
@@ -9038,7 +9212,7 @@ mod compiled {
             // by hand or in a mandatory predicate call's body. Keep these separate
             // from the retained legacy equalities.
             let mut predicate_positions: [Vec<Value>; 2] = [Vec::new(), Vec::new()];
-            for equality in predicate_equalities(&plain_records, record)? {
+            for equality in predicate_equalities(plain, record)? {
                 let operands = items(equality.get("operands")?)?;
                 let [first, second] = operands else {
                     return Err(SchemaError::Python("ValueError"));
@@ -9087,6 +9261,7 @@ mod compiled {
     /// py: `_project/project_query_block_ir_verification.py:5792`
     pub fn compiled_join_property_signatures(
         root: &CompiledQueryBlockIR,
+        plain: &Records,
         operator: &CompiledIROperator,
         built: &CompiledBuiltOperators,
     ) -> R<(Vec<_KeySignature>, Vec<_FDSignature>)> {
@@ -9096,7 +9271,7 @@ mod compiled {
             forward,
             reverse,
             ..
-        } = _compiled_join_inputs(root, operator, built)?;
+        } = _compiled_join_inputs(root, plain, operator, built)?;
         let actual = &operator.properties.relational;
         let kind = operator.record.get("kind")?;
         let is = |names: &[&str]| names.iter().any(|name| is_str(kind, name));
@@ -9159,14 +9334,21 @@ mod compiled {
         }
         if !left_only {
             // Which keys are alternatives, a choice among true keys that no proof
-            // rests on, the inputs' keys say; past the budget only the others pair.
-            let paired = left_keys.len() * right_keys.len()
-                <= pietto_project_core::_project::project_ir_relational_properties::JOIN_ALTERNATIVE_PAIRS;
-            for lhs in &left_keys {
-                for rhs in &right_keys {
-                    if !paired && (lhs.2 || rhs.2) {
-                        continue;
-                    }
+            // rests on, the inputs' keys say; past the budgets only the others pair,
+            // and then only the first of them, a strict one before any other.
+            use pietto_project_core::_project::project_ir_relational_properties as limits;
+            let mut sides = [&left_keys, &right_keys].map(|keys| keys.iter().collect::<Vec<_>>());
+            if sides[0].len() * sides[1].len() > limits::JOIN_ALTERNATIVE_PAIRS {
+                sides.iter_mut().for_each(|keys| keys.retain(|key| !key.2));
+            }
+            if sides[0].len() * sides[1].len() > limits::JOIN_KEY_PAIRS {
+                for keys in &mut sides {
+                    let strict = keys.iter().position(|key| key.1 == Strength::Strict);
+                    *keys = vec![keys[strict.unwrap_or(0)]];
+                }
+            }
+            for lhs in &sides[0] {
+                for rhs in &sides[1] {
                     let determinants: Vec<i64> = (0..classes.len() as i64)
                         .filter(|i| lhs.0.contains(i) || rhs.0.contains(i))
                         .collect();
@@ -9185,12 +9367,23 @@ mod compiled {
         }
         let keys = _frontier_key_signatures(&candidates);
         let mut fds: Vec<_FDSignature> = Vec::new();
-        let mut sides = vec![(&left, 0, left_null)];
-        if !left_only {
-            sides.push((&right, offset, right_null));
+        if actual.fd_index_deferred() {
+            return Ok((keys, fds));
         }
-        for (parent, shift, weaken) in sides {
-            for (determinants, dependent, strength) in _actual_fd_signatures(parent).map_err(py)? {
+        // A side's keys end where the JOIN may repeat its rows or NULL-extends them.
+        let left_ends = left_null || !(left_only || forward);
+        let mut sides = vec![(&left, 0, left_null, left_ends)];
+        if !left_only {
+            sides.push((&right, offset, right_null, right_null || !reverse));
+        }
+        for (parent, shift, weaken, ends) in sides {
+            let mut stated = _actual_fd_signatures(parent).map_err(py)?;
+            if ends {
+                let keys = _actual_key_signatures(parent).map_err(py)?;
+                let width = parent.value_classes.len();
+                stated = _with_ended_key_fd_signatures(stated, &keys, width, true);
+            }
+            for (determinants, dependent, strength) in stated {
                 if weaken && determinants.is_empty() {
                     continue;
                 }
@@ -9206,26 +9399,17 @@ mod compiled {
                     items.sort_unstable();
                     items
                 };
-                let item = (sorted(&determinants), sorted(&dependent), strength);
-                if !fds.contains(&item) {
-                    fds.push(item);
-                }
+                fds.push((sorted(&determinants), sorted(&dependent), strength));
             }
         }
-        for (determinants, strength) in &keys {
-            let dependent: Vec<i64> = (0..classes.len() as i64)
-                .filter(|i| !determinants.contains(i))
-                .collect();
-            if !dependent.is_empty() {
-                fds.push((determinants.clone(), dependent, *strength));
-            }
-        }
-        Ok((keys, unique(fds)))
+        let fds = _with_key_fd_signatures(fds, &keys, classes.len());
+        Ok((keys, fds))
     }
 
     /// py: `_project/project_query_block_ir_verification.py:5891`
     pub fn verify_compiled_join_grain(
         root: &CompiledQueryBlockIR,
+        plain: &Records,
         operator: &CompiledIROperator,
         built: &CompiledBuiltOperators,
     ) -> R<()> {
@@ -9238,7 +9422,7 @@ mod compiled {
             forward,
             reverse,
             ..
-        } = _compiled_join_inputs(root, operator, built)?;
+        } = _compiled_join_inputs(root, plain, operator, built)?;
         let actual = &operator.properties.relational.grain;
         let kind = record.get("kind")?;
         let is = |names: &[&str]| names.iter().any(|name| is_str(kind, name));
@@ -9395,8 +9579,8 @@ mod compiled {
                     .map(|operator| operator.properties.relational.clone())
                     .ok_or(KEY_ERROR)
             };
-            for source in
-                compiled_local_reverse_sources(&plain(root), record, &left, &producer, refs)?
+            for (source, _) in
+                compiled_local_reverse_sources(plain, record, &left, &producer, refs)?
             {
                 if !source.is_empty() {
                     edges.push((right_active.clone(), images_of(0, &source)?));

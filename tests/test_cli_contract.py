@@ -11,7 +11,7 @@ import _pietto_project_contract as contract
 
 def test_the_group_is_a_command_with_three_subcommands():
     top = cli.run("--help")
-    assert "emit-change,contract}" in top.text
+    assert "emit-change,contract,package,import}" in "".join(top.text.split())
     alone = cli.run("contract")
     assert (alone.code, alone.out) == (2, b"")
     assert alone.err.decode().endswith(
@@ -47,11 +47,30 @@ def test_the_group_is_a_command_with_three_subcommands():
 def test_the_query_reads_every_schema_but_the_servers_own(dialect: str, own: str):
     run = cli.run("contract", "snapshot-query", "--dialect", dialect)
     assert (run.code, run.err) == (0, b"")
-    assert run.text.startswith("SELECT ") and run.text.endswith(";\n")
+    assert run.text.startswith(("SELECT ", "WITH ")) and run.text.endswith(";\n")
     assert "'pietto.catalog-snapshot.v1'" in run.text and f"'{dialect}'" in run.text
     assert own in run.text
     # PostgreSQL lists a foreign key to a partitioned table once more for each partition.
     assert ("w.oid = k.conparentid" in run.text) == (dialect == "postgres")
+
+
+def test_the_postgresql_query_names_no_column_that_postgresql_15_has_not():
+    """One text serves PostgreSQL 15 to 18: a newer column is read by its quoted name out of
+    `to_jsonb`, or by a bare name that is the NULL of `absent` where the server has none."""
+    query = cli.run("contract", "snapshot-query", "--dialect", "postgres").text
+    locales = ("datlocale", "daticurules", "colllocale", "collicurules")
+    for column in (*locales, "conenforced"):
+        assert f".{column}" not in query, column
+    assert all(f"NULL::text AS {column}" in query for column in locales)
+
+
+def test_the_postgresql_query_looks_up_one_column_of_each_descendant():
+    """Before PostgreSQL 18 a NOT NULL column asks its table's descendants. A join with `pg_attribute`
+    there lets the planner read every column of the database again for each column."""
+    query = cli.run("contract", "snapshot-query", "--dialect", "postgres").text
+    assert "THEN c.relhassubclass AND EXISTS (" in query
+    assert "JOIN pg_catalog.pg_attribute da" not in query
+    assert "WHERE da.attrelid = d.relid AND da.attname = a.attname" in query
 
 
 def test_schema_names_are_each_targets_literals():

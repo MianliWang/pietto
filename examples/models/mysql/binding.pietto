@@ -1,0 +1,11 @@
+from "types.pietto" import shape Nation, shape Customer, shape Order, shape Line
+
+source nation: Nation = mysql.table("nation")
+
+source customer: Customer = mysql.table("customer")
+
+source orders: Order = mysql.table("orders")
+
+source lineitem: Line = mysql.table("lineitem")
+
+export source nation, source customer, source orders, source lineitem

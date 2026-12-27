@@ -94,13 +94,128 @@ def test_uuid_deferred_literals_casts_and_comparison_posture_is_locked(
         tmp_path, _source("postgres.table", "same = id == optional_id")
     )
 
-    assert _fields(relation) == {"same": ("builtin", "Bool", "unknown")}
+    assert _fields(relation) == {"same": ("builtin", "Bool", "nullable")}
     assert _projection_kinds(relation) == {"same": "predicate"}
     for projection in (
         'value = UUID("00000000-0000-0000-0000-000000000000")',
         "value = cast(id)",
     ):
         assert "PIE-S2103" in _errors(tmp_path, _source("postgres.table", projection))
+
+
+KEY = "0b7a4f0e-8c7e-4c1a-9f0e-2f1f5f8f7c11"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "not-a-uuid",
+        "",
+        KEY.replace("-", ""),
+        "{" + KEY + "}",
+        KEY[:-1],
+        KEY + "0",
+        " " + KEY[1:],
+        KEY[:-1] + "g",
+        KEY[:-1] + "\N{FULLWIDTH DIGIT ONE}",
+        KEY[:7] + "-e" + KEY[9:],
+        "urn:uuid:" + KEY,
+    ],
+)
+def test_a_text_beside_a_uuid_is_one(tmp_path: Path, text: str) -> None:
+    """In a file and in a project: PostgreSQL would fail on most of these, and take the
+    braces and the digits without hyphens: one form that each target reads alike is the rule."""
+    rule = f'"{text}" is no UUID; write 32 hexadecimal digits as 8-4-4-4-12'
+    for code, start, test in (
+        ("PIE-S2105", "operator ==", f'id == "{text}"'),
+        ("PIE-S2105", "operator <", f'"{text}" < id'),
+        ("PIE-S2105", "operator between", f'"{KEY}" <= id <= "{text}"'),
+        ("PIE-S2105", "operator between", f'None <= "{text}" <= id'),
+        ("PIE-S2105", "operator in", f'id in ("{KEY}", "{text}")'),
+        ("PIE-S2105", "operator not in", f'optional_id not in ("{text}",)'),
+        ("PIE-S2104", "function same_value", f'same_value(id, "{text}")'),
+    ):
+        source = _source("postgres.table", f"value = {test}")
+        run = cli.run(
+            "check",
+            cli.source(tmp_path, source).name,
+            "--format",
+            "json",
+            cwd=tmp_path,
+        )
+        (found,) = run.json["diagnostics"]
+        kind = "operands for" if code == "PIE-S2105" else "argument types for"
+        assert (found["code"], found["message"]) == (
+            code,
+            f"Invalid {kind} {start}: {rule}",
+        ), test
+
+
+@pytest.mark.parametrize(
+    ("kind", "valid", "invalid", "reason"),
+    [
+        ("UUID", KEY, KEY.replace("-", ""), "is no UUID"),
+        ("UUID", KEY, "invalid", "is no UUID"),
+        ("Date", "2024-01-31", "2024-02-30", "February 2024 has 29 days"),
+        (
+            "Timestamp",
+            "2024-01-31 12:00:00",
+            "2024-02-30 00:00:00",
+            "February 2024 has 29 days",
+        ),
+        ("Status", "paid", "outside", "expected comparable operands"),
+    ],
+)
+def test_two_written_texts_in_a_chain_must_both_spell_the_third_type(
+    tmp_path: Path, kind: str, valid: str, invalid: str, reason: str
+) -> None:
+    header = (
+        "enum Status: draft, paid\n"
+        f"shape Row:\n    x: {kind}\n    t: Text\n"
+        'source rows: Row = postgres.table("rows")\n'
+        "query q:\n    from rows\n"
+    )
+    for prefix, test in (
+        ("", f'"{invalid}" <= "{valid}" <= x'),
+        (f'K: Text = "{invalid}"\n', f'x <= "{valid}" <= K'),
+        ("", f'None <= "{invalid}" <= x'),
+    ):
+        source = f"{prefix}{header}    where {test}\n    select t\n"
+        project = cli.project(tmp_path, {"main.pietto": source})
+        for run in (
+            cli.check(tmp_path, source),
+            cli.run("check", "--project", str(project), "--format", "json"),
+        ):
+            (problem,) = run.json["diagnostics"]
+            assert problem["code"] == "PIE-S2105", problem
+            assert reason in problem["message"], problem
+
+    # A Text column compares with the middle text as text.
+    source = header + f'    where t <= "{valid}" <= x\n    select t\n'
+    assert _errors(tmp_path, source) == []
+
+
+def test_a_long_text_beside_a_uuid_is_quoted_in_part(tmp_path: Path) -> None:
+    """A constant is quoted at each use, so 200 uses of a long one wrote it 200 times."""
+    long = "\N{SNOWMAN}" * 20_000
+    source = f'K: Text = "{long}"\n\n' + _source(
+        "postgres.table", "value = id == K or optional_id == K"
+    )
+    run = cli.run(
+        "check", cli.source(tmp_path, source).name, "--format", "json", cwd=tmp_path
+    )
+    rule = "is no UUID; write 32 hexadecimal digits as 8-4-4-4-12"
+    assert [item["message"] for item in run.json["diagnostics"]] == [
+        f'Invalid operands for operator ==: "{long[:45]}..." {rule}'
+    ] * 2
+
+
+def test_a_uuid_in_any_case_passes_the_check(tmp_path: Path) -> None:
+    for text in (KEY, KEY.upper(), KEY.title()):
+        source = _source("postgres.table", f'value = id == "{text}"')
+        assert _fields(_relation(tmp_path, source)) == {
+            "value": ("builtin", "Bool", "non_null")
+        }
 
 
 def test_enum_metadata_and_field_projection_readiness_is_locked(
@@ -158,7 +273,7 @@ def test_enum_literal_cast_and_specific_comparison_boundaries_remain_absent(
         tmp_path, _source("postgres.table", "same = status == optional_status")
     )
 
-    assert _fields(relation) == {"same": ("builtin", "Bool", "unknown")}
+    assert _fields(relation) == {"same": ("builtin", "Bool", "nullable")}
     assert _projection_kinds(relation) == {"same": "predicate"}
     assert _errors(tmp_path, _source("postgres.table", "value = draft"))
     for projection, expected_code in (

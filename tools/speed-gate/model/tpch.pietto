@@ -1,0 +1,119 @@
+# TPC-H's tables, with their keys and the JOINs that programs name. `# table` names the table of the
+# shape below it, a number behind a Text is its width.
+export shape Region, shape Nation, shape Supplier, shape Customer, shape Part, shape Partsupp, shape Order, shape Lineitem
+export relationship NationRegion, relationship SupplierNation, relationship CustomerNation, relationship OrderCustomer, relationship LineOrder, relationship LinePart, relationship LineSupplier, relationship LinePartsupp, relationship PartsuppPart, relationship PartsuppSupplier
+
+type Money = Decimal(15, 2)
+
+# table region
+shape Region:
+    r_regionkey: Int
+    r_name: Text  # 25
+    r_comment: Text  # 152
+    region_key = unique(r_regionkey)
+
+# table nation
+shape Nation:
+    n_nationkey: Int
+    n_name: Text  # 25
+    n_regionkey: Int
+    n_comment: Text  # 152
+    nation_key = unique(n_nationkey)
+
+# table supplier
+shape Supplier:
+    s_suppkey: Int
+    s_name: Text  # 25
+    s_address: Text  # 40
+    s_nationkey: Int
+    s_phone: Text  # 15
+    s_acctbal: Money
+    s_comment: Text  # 101
+    supplier_key = unique(s_suppkey)
+
+# table customer
+shape Customer:
+    c_custkey: Int
+    c_name: Text  # 25
+    c_address: Text  # 40
+    c_nationkey: Int
+    c_phone: Text  # 15
+    c_acctbal: Money
+    c_mktsegment: Text  # 10
+    c_comment: Text  # 117
+    customer_key = unique(c_custkey)
+
+# table part
+shape Part:
+    p_partkey: Int
+    p_name: Text  # 55
+    p_mfgr: Text  # 25
+    p_brand: Text  # 10
+    p_type: Text  # 25
+    p_size: Int
+    p_container: Text  # 10
+    p_retailprice: Money
+    p_comment: Text  # 23
+    part_key = unique(p_partkey)
+
+# table partsupp
+shape Partsupp:
+    ps_partkey: Int
+    ps_suppkey: Int
+    ps_availqty: Int
+    ps_supplycost: Money
+    ps_comment: Text  # 199
+    partsupp_key = unique(ps_partkey, ps_suppkey)
+
+# table orders
+shape Order:
+    o_orderkey: Int
+    o_custkey: Int
+    o_orderstatus: Text  # 1
+    o_totalprice: Money
+    o_orderdate: Date
+    o_orderpriority: Text  # 15
+    o_clerk: Text  # 15
+    o_shippriority: Int
+    o_comment: Text  # 79
+    order_key = unique(o_orderkey)
+
+# table lineitem
+shape Lineitem:
+    l_orderkey: Int
+    l_partkey: Int
+    l_suppkey: Int
+    l_linenumber: Int
+    l_quantity: Money
+    l_extendedprice: Money
+    l_discount: Money
+    l_tax: Money
+    l_returnflag: Text  # 1
+    l_linestatus: Text  # 1
+    l_shipdate: Date
+    l_commitdate: Date
+    l_receiptdate: Date
+    l_shipinstruct: Text  # 25
+    l_shipmode: Text  # 10
+    l_comment: Text  # 44
+    lineitem_key = unique(l_orderkey, l_linenumber)
+
+relationship NationRegion(n: Nation, r: Region): n.n_regionkey == r.r_regionkey
+
+relationship SupplierNation(s: Supplier, n: Nation): s.s_nationkey == n.n_nationkey
+
+relationship CustomerNation(c: Customer, n: Nation): c.c_nationkey == n.n_nationkey
+
+relationship OrderCustomer(o: Order, c: Customer): o.o_custkey == c.c_custkey
+
+relationship LineOrder(l: Lineitem, o: Order): l.l_orderkey == o.o_orderkey
+
+relationship LinePart(l: Lineitem, p: Part): l.l_partkey == p.p_partkey
+
+relationship LineSupplier(l: Lineitem, s: Supplier): l.l_suppkey == s.s_suppkey
+
+relationship LinePartsupp(l: Lineitem, ps: Partsupp): l.l_partkey == ps.ps_partkey and l.l_suppkey == ps.ps_suppkey
+
+relationship PartsuppPart(ps: Partsupp, p: Part): ps.ps_partkey == p.p_partkey
+
+relationship PartsuppSupplier(ps: Partsupp, s: Supplier): ps.ps_suppkey == s.s_suppkey

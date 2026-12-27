@@ -10,6 +10,7 @@ use pietto_emit::_project::project_sql_emission_aggregation as agg;
 use pietto_emit::_project::project_sql_emission_joins as joins;
 use pietto_emit::_project::project_sql_emission_rows::{self as rows, Dict, Realization};
 use pietto_emit::_project::project_sql_emission_sets as sets;
+use pietto_emit::_project::project_sql_emission_verification as verification;
 use pietto_emit::_project::project_sql_emission_windows as win;
 use pietto_emit::py::BoolOrStr;
 use pietto_project_core::_project::project_row_equivalence::ProjectRowEquivalenceReason;
@@ -189,6 +190,7 @@ fn window_arguments(spec: &Value, catalog: &[Realization]) -> Vec<Arc<win::Windo
                     scope: None,
                     aggregate: None,
                     window: None,
+                    mean: None,
                 })
             });
             Arc::new(win::WindowArgument {
@@ -202,6 +204,17 @@ fn window_arguments(spec: &Value, catalog: &[Realization]) -> Vec<Arc<win::Windo
         .collect()
 }
 
+/// The domain of a MySQL Text: the binary collation, or any other one of its character set.
+fn mysql_text(domain: &Dict) -> bool {
+    let is = |key: &str, value: &str| domain.get(key) == Some(&s(value));
+    let binary = is("collation", "utf8mb4_0900_bin");
+    let known = matches!(domain.get("collation"), Some(Value::Str(name))
+        if name.as_str().is_some_and(|name| name.starts_with("utf8mb4_")));
+    known
+        && is("encoding", "utf8mb4")
+        && (is("padding", "NO PAD") || !binary && is("padding", "PAD SPACE"))
+}
+
 // The historical window oracle attempted Text defaults even on malformed
 // and foreign carriers. Such a result now requires a MySQL VARCHAR.
 pub(crate) fn invalid_mysql_default(r: &Realization, token: &Value) -> bool {
@@ -210,9 +223,7 @@ pub(crate) fn invalid_mysql_default(r: &Realization, token: &Value) -> bool {
         && (r.storage.get("kind") != Some(&s("my_varchar"))
             || r.storage.len() != 2
             || !matches!(r.storage.get("length"), Some(Value::Int(_)))
-            || r.domain.get("collation") != Some(&s("utf8mb4_0900_bin"))
-            || r.domain.get("encoding") != Some(&s("utf8mb4"))
-            || r.domain.get("padding") != Some(&s("NO PAD")))
+            || !mysql_text(&r.domain))
 }
 
 /// Whether PostgreSQL or MySQL stores this `Float`, whose rows every set form compares. The
@@ -226,8 +237,56 @@ pub(crate) fn float_in_sets(r: &Realization) -> bool {
         && (is(&r.domain, rows::FINITE_FLOAT) || is(&r.domain, rows::DISTRIBUTION_FLOAT))
 }
 
-/// The nullability of a `Float` column of a set whose operands have one carrier.
-pub(crate) fn float_set(kind: SetOperationKind, inputs: &[&Realization]) -> Option<BoolOrStr> {
+/// A set column whose operands have several sizes, which the dump refused: Decimals of other
+/// places and Ints beside them, Ints of several widths, MySQL texts of several lengths; and one of
+/// a day, a time, a UUID, bytes or JSON. The verifier's reading of the same operands is the
+/// expected one.
+fn opened_set(args: &[Value], inputs: &[&Realization], old: &Value) -> Option<Value> {
+    let sizes = [
+        "set_column_storage_mismatch",
+        "set_column_decimal_parameters_mismatch",
+        "internal_set_column_logical_type_drift",
+        "set_row_types_not_admitted",
+    ];
+    if inputs[0].tag == "Float" {
+        return None;
+    }
+    let Value::Array(refusal) = &items(old)[1] else {
+        return None;
+    };
+    if !sizes.iter().any(|detail| refusal[1] == s(detail)) {
+        return None;
+    }
+    let quantifier = (SetOperationQuantifier::ALL.iter())
+        .find(|quantifier| quantifier.value() == text(&args[1]))?;
+    let refused = |code, detail| {
+        let refusal = Value::Array(vec![s(code), s(detail)]);
+        Some(Value::Array(vec![Value::Null, refusal]))
+    };
+    let equal = text(&args[0]) == "union" && text(&args[1]) == "all"
+        || items(&args[4]).iter().all(|reason| *reason == Value::Null);
+    match verification::resolved_set_column_realization(
+        set_kind(&args[0]),
+        *quantifier,
+        &nullable(&args[2]),
+        inputs,
+        &vec![None; inputs.len()],
+    ) {
+        Ok(_) if !equal => refused("PIE-B1003", "set_row_types_not_admitted"),
+        Ok(column) => Some(Value::Array(vec![encode(Some(&column)), Value::Null])),
+        Err("set text domain") => refused("PIE-B1005", "set_column_collation_mismatch"),
+        Err("set nullability") => refused("PIE-B1002", "internal_set_column_nullability_drift"),
+        Err("set storage" | "set domain") => refused("PIE-B1002", "set_column_storage_mismatch"),
+        Err("set column tags") => refused("PIE-B1002", "internal_set_column_logical_type_drift"),
+        Err(_) => None,
+    }
+}
+
+/// The nullability of a set column whose operands have one carrier.
+pub(crate) fn same_carrier_set(
+    kind: SetOperationKind,
+    inputs: &[&Realization],
+) -> Option<BoolOrStr> {
     let first = inputs[0];
     if (inputs.iter()).any(|r| r.storage != first.storage || r.domain != first.domain) {
         return None;
@@ -284,6 +343,43 @@ pub(crate) fn opened_window_value(
     Some(result)
 }
 
+/// The average of a Decimal whose storage and domain name the same digits: its own decimal places
+/// and at least 12, in at most 38 digits or those of the value.
+fn decimal_average(family: &str, value: &Realization) -> Value {
+    let kind = if family == "postgres" {
+        "pg_numeric"
+    } else {
+        "my_decimal"
+    };
+    let numbered = |kind: &str, precision: i64, scale: i64| {
+        let mut pairs = rows::dict(&[("kind", kind)]);
+        pairs.insert("precision".to_owned(), Value::Int(precision.into()));
+        pairs.insert("scale".to_owned(), Value::Int(scale.into()));
+        pairs
+    };
+    let digits = |key: &str| match value.storage.get(key) {
+        Some(digits @ Value::Int(_)) => int(digits),
+        _ => -1,
+    };
+    let (precision, scale) = (digits("precision"), digits("scale"));
+    let known = (0..=precision).contains(&scale)
+        && (1..=65).contains(&precision)
+        && value.storage == numbered(kind, precision, scale)
+        && value.domain == numbered("decimal", precision, scale);
+    if !known {
+        let refused = vec![s("PIE-B1004"), s("decimal_sum_limit_exceeded")];
+        return Value::Array(vec![Value::Null, Value::Array(refused)]);
+    }
+    let places = scale.max(12);
+    let precision = (precision - scale + places).min(precision.max(38));
+    let (storage, domain) = (
+        numbered(kind, precision, places),
+        numbered("decimal", precision, places),
+    );
+    let mean = Realization::new("Decimal", storage, BoolOrStr::Bool(true), domain, None);
+    Value::Array(vec![encode(Some(&mean)), Value::Null])
+}
+
 /// The recorded result of `lag`, `lead` and the other value functions turned an open nullability
 /// into nullable. The result keeps it, as every read of a computed column does.
 pub(crate) fn keep_open_nullability(result: &mut Value, retained: &Value) {
@@ -295,6 +391,27 @@ pub(crate) fn keep_open_nullability(result: &mut Value, retained: &Value) {
     {
         *nullable = s("unknown");
     }
+}
+
+/// The arguments and the result of a recorded `sum` whose result could be None. A sum of rows is
+/// never None now, so the retained type that the law takes and gives is the other one.
+pub(crate) fn never_none(arguments: &[Value], result: &mut Value) -> Vec<Value> {
+    let turned = |nullable: &Value| match nullable {
+        Value::Bool(nullable) => Value::Bool(!nullable),
+        unknown => unknown.clone(),
+    };
+    let mut arguments = arguments.to_vec();
+    if let Value::Array(retained) = &mut arguments[3] {
+        retained[1] = turned(&retained[1]);
+    }
+    if let Value::Object(pairs) = result
+        && let Some((_, nullable)) = pairs
+            .iter_mut()
+            .find(|(k, _)| matches!(k, Key::Str(k) if k.as_str() == Some("nullable")))
+    {
+        *nullable = turned(nullable);
+    }
+    arguments
 }
 
 /// Whether an argument vector (a catalog index, or a window's arguments) is a MySQL Int whose
@@ -340,20 +457,32 @@ fn mysql_aggregate_expected(
             )
             && value.domain.get("kind") == Some(&s("bool01"))
     };
-    let float =
-        |index: &Value| *index != Value::Null && get(index).is_some_and(|r| r.tag == "Float");
     // Each MySQL Float is a key now, by its canonical zero.
     let float_key = |index: usize, distribution| {
         let value = args.get(index).and_then(get);
         value.is_some_and(|value| rows::float_carrier(value, Some("mysql"), distribution))
     };
     let refused_key = *old == blocked("group_key_type_not_admitted");
+    let tagged =
+        |index: &Value, tag| *index != Value::Null && get(index).is_some_and(|r| r.tag == tag);
+    let float = |index: &Value| tagged(index, "Float");
+    let decimal = |index: &Value| tagged(index, "Decimal");
     match law {
+        "group_key_problem" if float_key(0, flag(&args[1])) => Some(Value::Null),
+        "resolved_argument_problem" if refused_key && float_key(2, false) => Some(Value::Null),
+        "order_key_admitted" | "partition_key_admitted"
+            if args[1] == s("mysql") && float_key(0, true) =>
+        {
+            Some(Value::Bool(true))
+        }
         // MySQL groups the rows of a set with a Float column by one key of both zeros.
         "set_column_realization" => {
             let refused = blocked("set_row_types_not_admitted");
             let inputs: Vec<&Realization> =
                 items(&args[3]).iter().map(get).collect::<Option<_>>()?;
+            if let Some(opened) = opened_set(args, &inputs, old) {
+                return Some(opened);
+            }
             if !float_in_sets(inputs[0]) || *old != Value::Array(vec![Value::Null, refused]) {
                 return None;
             }
@@ -363,7 +492,7 @@ fn mysql_aggregate_expected(
                     Value::Array(vec![s("PIE-B1002"), s(detail)]),
                 ]))
             };
-            let Some(state) = float_set(set_kind(&args[0]), &inputs) else {
+            let Some(state) = same_carrier_set(set_kind(&args[0]), &inputs) else {
                 return mismatch("set_column_storage_mismatch");
             };
             if state != nullable(&args[2]) {
@@ -375,6 +504,42 @@ fn mysql_aggregate_expected(
             let (storage, domain) = (inputs[0].storage.clone(), inputs[0].domain.clone());
             let column = Realization::new("Float", storage, state, domain, None);
             Some(Value::Array(vec![encode(Some(&column)), Value::Null]))
+        }
+        // An average of a Decimal divides its sum, so digits that have no sum have no average.
+        "resolved_argument_problem" | "window_aggregate_argument_problem"
+            if *old
+                == Value::Array(vec![
+                    s("PIE-B1004"),
+                    s("decimal_aggregate_range_proof_missing"),
+                ]) =>
+        {
+            let refused = vec![s("PIE-B1004"), s("decimal_sum_limit_exceeded")];
+            Some(Value::Array(refused))
+        }
+        // The earlier oracle refused each average of a Decimal.
+        "argument_cast" if args[1] == s("avg") && decimal(&args[2]) => Some(Value::Null),
+        "window_aggregate_casts"
+            if args[1] == s("avg")
+                && items(&args[2])
+                    .first()
+                    .is_some_and(|read| decimal(&items(read)[1])) =>
+        {
+            Some(Value::Array(vec![Value::Null, Value::Null]))
+        }
+        "window_result_realization"
+            if args[1] == s("avg")
+                && matches!(items(&args[2]), [read] if decimal(&items(read)[1]))
+                && args[3] == Value::Array(vec![s("Decimal"), Value::Bool(true)]) =>
+        {
+            let value = get(&items(items(&args[2]).first()?)[1])?;
+            Some(decimal_average(&text(&args[0]), value))
+        }
+        "result_realization"
+            if args[1] == s("avg")
+                && decimal(&args[2])
+                && args[3] == Value::Array(vec![s("Decimal"), Value::Bool(true)]) =>
+        {
+            Some(decimal_average(&text(&args[0]), get(&args[2])?))
         }
         // MySQL has Float totals, which the earlier oracle refused there.
         "argument_cast" | "result_cast"
@@ -431,13 +596,6 @@ fn mysql_aggregate_expected(
             let proven = carrier.proven_int_range;
             let output = Realization::new(&carrier.tag, storage, nullable, domain, proven);
             Some(Value::Array(vec![encode(Some(&output)), Value::Null]))
-        }
-        "group_key_problem" if float_key(0, flag(&args[1])) => Some(Value::Null),
-        "resolved_argument_problem" if refused_key && float_key(2, false) => Some(Value::Null),
-        "order_key_admitted" | "partition_key_admitted"
-            if args[1] == s("mysql") && float_key(0, true) =>
-        {
-            Some(Value::Bool(true))
         }
         "window_aggregate_argument_problem"
             if args[0] == s("postgres")
@@ -591,11 +749,7 @@ fn mysql_aggregate_expected(
                     member.proven_int_range.is_some_and(|(a, b)| a <= b)
                 }
                 Some("my_bool01" | "my_signed_bool") => boolean(member),
-                Some("my_varchar") => {
-                    member.domain.get("collation") == Some(&s("utf8mb4_0900_bin"))
-                        && member.domain.get("encoding") == Some(&s("utf8mb4"))
-                        && member.domain.get("padding") == Some(&s("NO PAD"))
-                }
+                Some("my_varchar") => mysql_text(&member.domain),
                 _ => false,
             };
             Some(if !allowed {
@@ -670,11 +824,136 @@ fn mysql_group_tests_require_a_known_function_and_boolean_carrier() {
         let inputs = [("read".to_owned(), Some(Arc::new(r)))];
         for function in ["group_all", "group_any", "filtered_count", "unknown"] {
             assert_eq!(
-                agg::resolved_filtered_problem(function, &inputs, "mysql", false, false).is_none(),
+                agg::resolved_filtered_problem(function, &inputs, "mysql").is_none(),
                 expected && function != "unknown",
                 "{kind} {domain} {function}"
             );
         }
+    }
+}
+
+/// A realization that has this logical type alone.
+fn tagged(tag: &Value) -> Option<Realization> {
+    let empty = || rows::dict(&[]);
+    let nullable = BoolOrStr::Bool(true);
+    opt_text(tag).map(|tag| Realization::new(&tag, empty(), nullable, empty(), None))
+}
+
+/// Whether the oracle's older rules about a sum of a Decimal, or of an Int on MySQL, decide a
+/// case. `a_decimal_sum_is_one_rule_on_both_databases` states the rule of today.
+fn exact_sum(law: &str, args: &[Value], catalog: &[Realization]) -> bool {
+    let (sum, family, argument) = match law {
+        "decimal_sum_realization" => return true,
+        // `check` refuses a conditional sum of a Decimal, and `result_realization` has none.
+        "resolved_filtered_problem" => {
+            return args[0] == s("filtered_sum")
+                && items(&args[1]).first().is_some_and(|input| {
+                    items(input)[0] == s("read")
+                        && usize::try_from(int(&items(input)[1])).is_ok_and(|index| {
+                            let tag = catalog[index].tag.as_str();
+                            tag == "Decimal" || tag == "Int" && args[2] == s("mysql")
+                        })
+                });
+        }
+        "aggregate_evidence" => return args[0] == s("sum") && args[1] == s("Decimal"),
+        "resolved_argument_problem" => (&args[0], &args[3], &args[2]),
+        "argument_cast" | "result_realization" | "result_cast" => (&args[1], &args[0], &args[2]),
+        "window_aggregate_evidence" => (&args[0], &Value::Null, &args[1]),
+        "window_aggregate_argument_problem"
+        | "window_aggregate_casts"
+        | "window_result_realization" => (&args[1], &args[0], &args[2]),
+        _ => return false,
+    };
+    let argument = match argument {
+        Value::Array(window) => match window.first() {
+            Some(first) => &items(first)[1],
+            None => return false,
+        },
+        argument => argument,
+    };
+    // The query shapes that the oracle listed for MySQL; no other target asked with this flag.
+    let listed = law == "resolved_argument_problem" && flag(&args[4]);
+    let index = match argument {
+        Value::Null => return false,
+        index => usize::try_from(int(index)).ok(),
+    };
+    let tag = index
+        .and_then(|index| catalog.get(index))
+        .map(|value| value.tag.as_str());
+    (*sum == s("sum")
+        || matches!(law, "argument_cast" | "result_cast" | "result_realization")
+            && *sum == s("filtered_sum"))
+        && (tag == Some("Decimal") || tag == Some("Int") && (*family == s("mysql") || listed))
+}
+
+/// Rule T6: a sum of `Decimal(p, s)` has `min(p + 19, max(38, p))` digits, `s` of them places,
+/// and is checked where that is fewer than `p + 19`. MySQL holds 65 digits, which 2^63 values of
+/// 46 digits fill.
+#[test]
+fn a_decimal_sum_is_one_rule_on_both_databases() {
+    let decimal = |kind: &str, precision: i64, scale: i64| {
+        let digits = |kind| {
+            let mut digits = rows::dict(&[("kind", kind)]);
+            digits.insert("precision".into(), Value::Int(PyInt::from(precision)));
+            digits.insert("scale".into(), Value::Int(PyInt::from(scale)));
+            digits
+        };
+        let nullable = BoolOrStr::Bool(true);
+        Realization::new("Decimal", digits(kind), nullable, digits("decimal"), None)
+    };
+    let retained = ("Decimal".to_owned(), BoolOrStr::Bool(false));
+    let overflow = ["target_checked_decimal_overflow"];
+    for (family, storage) in [("postgres", "pg_numeric"), ("mysql", "my_decimal")] {
+        for (precision, scale, total, checked) in [
+            (1, 0, 20, false),
+            (10, 2, 29, false),
+            (19, 19, 38, false),
+            (20, 2, 38, true),
+            (38, 10, 38, true),
+            (46, 30, 46, true),
+            (47, 30, 47, true),
+            (65, 30, 65, true),
+        ] {
+            let value = decimal(storage, precision, scale);
+            let context = format!("{family} {precision} {scale}");
+            let (result, problem) =
+                agg::result_realization(family, "sum", Some(&value), None, &retained);
+            let refused = agg::resolved_argument_problem("sum", false, Some(&value), family, false);
+            if family == "mysql" && precision > 46 {
+                let detail = "decimal_sum_limit_exceeded".to_owned();
+                assert_eq!(refused, Some(("PIE-B1004".to_owned(), detail)), "{context}");
+                assert!(result.is_none() && problem.is_some(), "{context}");
+                continue;
+            }
+            assert_eq!((refused, problem), (None, None), "{context}");
+            let filtered =
+                agg::result_realization(family, "filtered_sum", Some(&value), None, &retained);
+            assert!(filtered.0.is_none() && filtered.1.is_some(), "{context}");
+            let mut total = decimal(storage, total, scale);
+            total.nullable = BoolOrStr::Bool(false);
+            assert_eq!(encode(result.as_deref()), encode(Some(&total)), "{context}");
+            let digits = int(&total.storage["precision"]);
+            let cast = if family == "postgres" {
+                format!("pg_catalog.numeric({digits}, {scale})")
+            } else {
+                format!("DECIMAL({digits},{scale})")
+            };
+            assert_eq!(
+                agg::result_cast(family, "sum", Some(&value), None),
+                Some(cast),
+                "{context}"
+            );
+            let evidence = agg::aggregate_evidence(family, "sum", Some(&value), None);
+            assert_eq!(evidence, &overflow[..usize::from(checked)], "{context}");
+            let guarded = rows::mysql_sum_guard(family, &value).is_some();
+            assert_eq!(guarded, checked && family == "mysql", "{context}");
+        }
+        // Digits that the storage and the domain do not share have no sum.
+        let mut foreign = decimal(storage, 10, 2);
+        foreign.domain = decimal(storage, 12, 2).domain;
+        let (result, problem) =
+            agg::result_realization(family, "sum", Some(&foreign), None, &retained);
+        assert!(result.is_none() && problem.is_some(), "{family}");
     }
 }
 
@@ -695,53 +974,26 @@ fn aggregation_laws_match_the_oracle() {
         let i = int(v);
         (i >= 0).then(|| &catalog[usize::try_from(i).unwrap()])
     };
-    // Both bindings of the catalog's DECIMAL(10,2) give a fresh, nullable
-    // native DECIMAL(32,2). Preserve the oracle for all other calls.
-    let mysql_decimal = dict(&read(r#"{"kind":"my_decimal","precision":10,"scale":2}"#));
-    let domain = dict(&read(r#"{"kind":"decimal","precision":10,"scale":2}"#));
-    let native_sum = read(
-        r#"{"tag":"Decimal","storage":{"kind":"my_decimal","precision":32,"scale":2},
-            "nullable":true,"domain":{"kind":"decimal","precision":32,"scale":2},
-            "proven":null,"binding":false,"obligation":null}"#,
-    );
-    let amount = Realization::new(
-        "Decimal",
-        mysql_decimal,
-        BoolOrStr::Bool(true),
-        domain,
-        None,
-    );
-    let retained = ("Decimal".to_owned(), BoolOrStr::Bool(true));
-    let (result, failure) =
-        agg::result_realization("mysql", "sum", Some(&amount), &retained, false);
-    assert!(failure.is_none());
-    assert_eq!(encode(result.as_deref()), native_sum);
-    assert_eq!(agg::result_cast("mysql", "sum", Some(&amount), false), None);
-    for (function, window) in [("sum", true), ("filtered_sum", false)] {
-        let (result, problem) =
-            agg::result_realization("mysql", function, Some(&amount), &retained, window);
-        assert!(result.is_none() && problem.is_some());
-        assert!(
-            catch_unwind(|| agg::result_cast("mysql", function, Some(&amount), window)).is_err()
-        );
-    }
     let (mut cases, mut text_defaults, mut bound_sums) = (0, 0, 0);
     for raw in lines {
+        // Changed since the oracle: a column of any precision is read in microseconds.
+        let read_whole = raw.starts_with(r#"["source_realization""#);
+        let whole = raw
+            .replace(r#""fractional_seconds":3"#, r#""fractional_seconds":6"#)
+            .replace(
+                r#"{"tag":"Timestamp","storage":{"kind":"pg_timestamp"}"#,
+                r#"{"tag":"Timestamp","storage":{"kind":"pg_timestamp","fractional_seconds":6}"#,
+            );
+        let raw = if read_whole { whole.as_str() } else { raw };
         let line = read(raw);
         let (name, args, want) = (
             text(&items(&line)[0]),
             items(&items(&line)[1]),
             &items(&line)[2],
         );
-        let want = if name == "decimal_sum_realization"
-            && text(&args[0]) == "mysql"
-            && real(&args[1]).is_some_and(|r| {
-                r.tag == "Decimal" && r.storage == amount.storage && r.domain == amount.domain
-            }) {
-            &native_sum
-        } else {
-            want
-        };
+        if exact_sum(&name, args, &catalog) {
+            continue;
+        }
         if name == "resolved_value_result"
             && args[3] == s("binding")
             && items(&args[4])[0] == s("Text")
@@ -781,6 +1033,13 @@ fn aggregation_laws_match_the_oracle() {
         if let (Some(retained), Value::Array(answer)) = (retained, &mut want) {
             keep_open_nullability(&mut answer[0], retained);
         }
+        let mut args = args.to_vec();
+        if ["result_realization", "window_result_realization"].contains(&&*name)
+            && args[1] == s("sum")
+            && let Value::Array(answer) = &mut want
+        {
+            args = never_none(&args, &mut answer[0]);
+        }
         let quiet = crate::thread_hook::thread_panic_hook(|_| {});
         let got = catch_unwind(AssertUnwindSafe(|| match name.as_str() {
             "grouping_problem" => problem(agg::grouping_problem(real(&args[0]).unwrap())),
@@ -798,28 +1057,27 @@ fn aggregation_laws_match_the_oracle() {
             "string_agg_argument_problem" => {
                 problem(agg::string_agg_argument_problem(real(&args[0]).unwrap()))
             }
-            "mysql_s03_operand" => Value::Bool(rows::mysql_s03_operand(real(&args[0]).unwrap())),
             "proven_int_bounds" => rows::proven_int_bounds(real(&args[0]).unwrap())
                 .map_or(Value::Null, |(a, b)| {
                     Value::Array(vec![Value::Int(PyInt::from(a)), Value::Int(PyInt::from(b))])
                 }),
             "source_realization" => {
                 let r = Arc::new(real(&args[0]).unwrap().clone());
-                encode(rows::source_realization(&r).as_deref())
+                let kind = r.storage.get("kind").and_then(|kind| match kind {
+                    Value::Str(kind) => kind.as_str(),
+                    _ => None,
+                });
+                match kind.and_then(rows::narrow_int) {
+                    // The oracle knew no storage of a TINYINT.
+                    Some(_) => Value::Null,
+                    None => encode(rows::source_realization(&r).as_deref()),
+                }
             }
-            "decimal_sum_realization" => encode(
-                rows::decimal_sum_realization(
-                    &text(&args[0]),
-                    real(&args[1]).unwrap(),
-                    &BoolOrStr::Bool(true),
-                )
-                .as_deref(),
-            ),
             "mysql_float_argument_problem" => problem(agg::mysql_float_argument_problem(
                 &text(&args[0]),
                 real(&args[1]).unwrap(),
             )),
-            "spelling" => s(&agg::spelling(&text(&args[0]), &text(&args[1]))),
+            "spelling" => s(&agg::spelling(&text(&args[0]), &text(&args[1]), None)),
             "rooted" => Value::Bool(agg::rooted(&text(&args[0]), &text(&args[1]))),
             "rendered_direction" => {
                 let (a, b) = agg::rendered_direction(&text(&args[0]), &text(&args[1]));
@@ -827,7 +1085,7 @@ fn aggregation_laws_match_the_oracle() {
             }
             "signature_arity" => Value::Bool(agg::signature_arity(&text(&args[0]), int(&args[1]))),
             "aggregate_evidence" => Value::Array(
-                agg::aggregate_evidence("mysql", &text(&args[0]), opt_text(&args[1]).as_deref())
+                agg::aggregate_evidence("mysql", &text(&args[0]), tagged(&args[1]).as_ref(), None)
                     .iter()
                     .map(|e| s(e))
                     .collect(),
@@ -841,10 +1099,7 @@ fn aggregation_laws_match_the_oracle() {
                 flag(&args[1]),
                 real(&args[2]),
                 &text(&args[3]),
-                flag(&args[4]),
-                flag(&args[5]),
                 flag(&args[6]),
-                flag(&args[7]),
             )),
             "result_realization" => {
                 let retained = items(&args[3]);
@@ -852,8 +1107,8 @@ fn aggregation_laws_match_the_oracle() {
                     &text(&args[0]),
                     &text(&args[1]),
                     real(&args[2]),
+                    None,
                     &(text(&retained[0]), nullable(&retained[1])),
-                    flag(&args[4]),
                 );
                 Value::Array(vec![encode(r.as_deref()), problem(p)])
             }
@@ -871,7 +1126,7 @@ fn aggregation_laws_match_the_oracle() {
                 &text(&args[0]),
                 &text(&args[1]),
                 real(&args[2]),
-                flag(&args[3]),
+                None,
             )),
             "resolved_filtered_problem" => {
                 let inputs: Vec<(String, Option<Arc<Realization>>)> = items(&args[1])
@@ -887,8 +1142,6 @@ fn aggregation_laws_match_the_oracle() {
                     &text(&args[0]),
                     &inputs,
                     &text(&args[2]),
-                    flag(&args[4]),
-                    flag(&args[5]),
                 ))
             }
             "order_key_admitted" => Value::Bool(win::order_key_admitted(
@@ -1083,7 +1336,9 @@ fn aggregation_laws_match_the_oracle() {
 /// its `/` fails when a mean that is not zero rounds to zero.
 #[test]
 fn a_postgres_float_average_can_underflow() {
-    let evidence = |family, function| agg::aggregate_evidence(family, function, Some("Float"));
+    let float = tagged(&s("Float"));
+    let evidence =
+        |family, function| agg::aggregate_evidence(family, function, float.as_ref(), None);
     let overflow = "target_checked_binary64_overflow";
     let both = [overflow, "target_checked_binary64_underflow"];
     assert_eq!(evidence("postgres", "avg"), both);

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
-use duckdb::arrow::array::make_array;
+use duckdb::arrow::array::{make_array, new_null_array};
 use duckdb::arrow::buffer::{BooleanBuffer, Buffer, NullBuffer};
 use duckdb::arrow::compute::concat_batches;
 use duckdb::arrow::datatypes::DataType;
@@ -128,10 +128,8 @@ fn engine_param(param: &Param) -> Engine {
 }
 
 /// A prepared statement run as a stream (`params` bound first) through
-/// DuckDB's pending result, as the package's `to_arrow_reader` runs it: until
-/// its first result chunk waits at the result sink, or it ends or fails, so an
-/// error or an interrupt before that point is raised here with its engine
-/// class, and a later one by a fetch.
+/// DuckDB's pending result: until its first result chunk waits at the result
+/// sink, it ends or fails, or other threads hold its last tasks.
 fn stream<'c>(
     conn: &'c duckdb::Connection,
     sql: &str,
@@ -206,6 +204,10 @@ impl Drop for Registration {
 /// planner reads to choose its build side.
 struct Capture;
 
+/// The one column, all NULL, of a batch that has rows but no column: DuckDB
+/// has no relation without one. It is made a vector at a time as it is read.
+const ROW_COLUMN: &str = "_pietto_row";
+
 /// DuckDB's `STANDARD_VECTOR_SIZE`.
 // shortcut: the bundled build's default; read duckdb_vector_size() if a build changes it.
 const VECTOR: usize = 2048;
@@ -226,6 +228,9 @@ impl VTab for Capture {
         for field in batch.schema().fields() {
             bind.add_result_column(field.name(), to_duckdb_logical_type_for_field(field)?);
         }
+        if batch.num_columns() == 0 {
+            bind.add_result_column(ROW_COLUMN, LogicalTypeId::Boolean.into());
+        }
         bind.set_cardinality(batch.num_rows() as u64, true);
         Ok(batch)
     }
@@ -236,6 +241,8 @@ impl VTab for Capture {
             .into_iter()
             .map(|i| i as usize)
             .collect();
+        // Every thread of the session may take chunks; without this only one scans.
+        init.set_max_threads(u64::from(u16::MAX));
         Ok((AtomicUsize::new(0), columns))
     }
 
@@ -257,8 +264,14 @@ impl VTab for Capture {
             return Ok(());
         }
         let len = VECTOR.min(batch.num_rows() - offset);
-        record_batch_to_duckdb_data_chunk(&batch.project(columns)?.slice(offset, len), output)?;
-        Ok(())
+        if batch.num_columns() == 0 {
+            let row = new_null_array(&DataType::Boolean, len);
+            let rows = RecordBatch::try_from_iter([(ROW_COLUMN, row)])?;
+            return record_batch_to_duckdb_data_chunk(&rows, output);
+        }
+        // Text and bytes stay in the batch: a copy into the engine's string heap would throw beyond
+        // `memory_limit`, and an engine exception that unwinds into this callback ends the process.
+        func.write_bound_rows(columns, offset, len, output)
     }
 
     fn parameters() -> Option<Vec<LogicalTypeHandle>> {
@@ -285,7 +298,7 @@ struct Reader<'c> {
 /// union's branch, a join's scan of the rows it did not match), whose rows
 /// the package's Arrow result format batches apart from the first's.
 // shortcut: the text stands for the plan, which flips a join's sides by the
-// tables' sizes; with threads = 1 any other plan has one producer.
+// tables' sizes; the threads of any other plan feed one run.
 fn runs(sql: &str) -> bool {
     let sql = sql.to_ascii_uppercase();
     [
@@ -314,7 +327,7 @@ fn open<'c>(
     }
     // A statement starts with the engine's interrupt cleared.
     interrupt.requested.store(false, Ordering::SeqCst);
-    Ok(Reader {
+    let mut reader = Reader {
         stmt: stream(conn, sql, params)?,
         held: VecDeque::new(),
         offset: 0,
@@ -323,13 +336,28 @@ fn open<'c>(
         ended: false,
         stopped: false,
         interrupt: Arc::clone(interrupt),
-    })
+    };
+    // The fetch runs the statement until DuckDB's streaming buffer is full or
+    // it ends: on any number of threads an error before that is raised here.
+    reader.fill(|r| !r.held.is_empty())?;
+    Ok(reader)
+}
+
+/// The statement's tasks on other threads do not see that their reader is
+/// closed, and the close waits for them: an interrupt ends them. The engine
+/// clears it when the next statement starts.
+impl Drop for Reader<'_> {
+    fn drop(&mut self) {
+        if !self.ended {
+            self.interrupt.engine.interrupt();
+        }
+    }
 }
 
 impl Reader<'_> {
     /// Fetches chunks until `enough` or the end; an error ends the stream
     /// and drops what is held.
-    fn fill(&mut self, enough: impl Fn(&Self) -> bool) -> Result<(), duckdb::Error> {
+    fn fill(&mut self, enough: impl Fn(&Self) -> bool) -> Result<(), DuckError> {
         while !self.ended && !enough(self) {
             match self.stmt.step() {
                 Ok(Some(array)) => self.held.push_back(RecordBatch::from(&array)),
@@ -338,7 +366,7 @@ impl Reader<'_> {
                     self.ended = true;
                     self.held.clear();
                     self.offset = 0;
-                    return Err(error);
+                    return Err(DuckError::engine(&error));
                 }
             }
         }
@@ -370,10 +398,8 @@ impl Reader<'_> {
     /// which a stream of chunks does not mark; in a statement that has runs a
     /// chunk shorter than the engine's vector size stands for it. A batch is
     /// delivered only whole: rows fetched for one that then fails are lost
-    /// with it. Every engine error here is `OSError`, as PyArrow raises the
-    /// stream's `EIO`. The package asks the engine on every read, so an
-    /// interrupt is raised by each read until the end has been read, also
-    /// where the rows were produced before it.
+    /// with it. An interrupt is raised by each read until the end has been
+    /// read, also where the rows were produced before it.
     fn next(&mut self) -> Result<Option<RecordBatch>, DuckError> {
         // Rows held or the end fetched: the engine is not asked below.
         let ahead = self.ended || !self.held.is_empty();
@@ -381,7 +407,10 @@ impl Reader<'_> {
             self.ended = true;
             self.held.clear();
             self.offset = 0;
-            return Err(DuckError::new("OSError", "INTERRUPT Error: Interrupted!"));
+            return Err(DuckError::new(
+                "InterruptException",
+                "INTERRUPT Error: Interrupted!",
+            ));
         }
         // shortcut: in such a statement a filter's or a window's short chunk
         // ends a run here but not in the package, and a run of a multiple of
@@ -391,8 +420,7 @@ impl Reader<'_> {
         // shortcut: a read fetches until DuckDB's streaming buffer is full,
         // where the package runs one engine task (RD-R-W9-51).
         let rows = self.batch_rows;
-        self.fill(|r| r.ready(rows))
-            .map_err(|e| DuckError::new("OSError", DuckError::engine(&e).message))?;
+        self.fill(|r| r.ready(rows))?;
         let mut parts = Vec::new();
         let mut whole = None;
         let mut want = rows;

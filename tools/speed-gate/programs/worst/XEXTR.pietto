@@ -1,0 +1,18 @@
+from "binding.pietto" import source orders
+
+query running:
+    from orders
+    let w = window(partition by o_custkey order by o_orderdate, o_orderkey)
+    select:
+        o_custkey
+        low = min(o_totalprice) window w
+        high = max(o_totalprice) window w
+        least = min(o_shippriority) window w
+        most = max(o_shippriority) window w
+        paid = sum(o_totalprice) window w
+
+query xextr:
+    from running
+    group by least, most
+    select least, most, spread = sum(high - low), paid = max(paid)
+    order by least, most

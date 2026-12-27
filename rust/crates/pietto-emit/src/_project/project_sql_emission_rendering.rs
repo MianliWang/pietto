@@ -22,6 +22,7 @@ use pietto_plan::_project::project_sql_plan::{
     ProjectSQLPlanRef as Ref, ProjectSQLPlanScope, Raised,
 };
 use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression as E;
+use pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralRole as LiteralRole;
 use pietto_plan::_project::project_sql_plan_source_maps::{
     ProjectSQLMappedSubject, ProjectSQLSourceMapEntry,
 };
@@ -32,31 +33,39 @@ use crate::_project::project_sql_emission_aggregation::{
 };
 use crate::_project::project_sql_emission_ast::{
     Producer, RowBody, RowColumn, SQLSymbol, Scan, Unit, ValueRoot, beside_equality, equated_types,
-    inline_body, inline_chain, inline_values, row_value_roots, spliced_value_nodes, unit_column,
+    inline_body, inline_chain, inline_values, row_value_roots, spliced_value_nodes,
+    statement_units, unit_column,
 };
+use crate::_project::project_sql_emission_branches::{Branches, branch_outputs};
 use crate::_project::project_sql_emission_contract::{
     CompiledPreparedEmission, PreparedEmission, emission_origin_subjects,
 };
+use crate::_project::project_sql_emission_durations as durations;
+use crate::_project::project_sql_emission_enums as enums;
 use crate::_project::project_sql_emission_extremes::{misread_distinct, misread_extremes};
 use crate::_project::project_sql_emission_guards::{
-    Guards, IS_TRUE, KeptTests, Reading, Test, Told, guards, has_outer_join, kept_name,
+    FENCE, Guards, KeptTests, ROW, ROW_VALUE, Reading, Telling, Test, Told, guards, has_outer_join,
+    has_sets, is_true, kept_name, postgres_guards,
 };
 use crate::_project::project_sql_emission_joins::{
     JoinBody, JoinColumn, JoinInput, JoinOutput, SENTINEL, null_rejected_ports, value_id,
 };
+use crate::_project::project_sql_emission_late::{counted_before, late_arguments, single_operands};
+use crate::_project::project_sql_emission_looked_up::{Form, LookedUp};
 use crate::_project::project_sql_emission_nested::{
     self as collecting, CollectLateral, CollectOrdinal,
 };
 use crate::_project::project_sql_emission_pushed::{page_equalities, pushed_equalities};
-use crate::_project::project_sql_emission_results::{self as resulting, RowResultBody};
+use crate::_project::project_sql_emission_results::{RowResultBody, settled_limit};
 use crate::_project::project_sql_emission_rows::{
-    self as rows, PlanRef, RowValue, SQLBlockRead, SQLBlockTarget, SQLListOperation, SQLOperation,
-    SQLParameterRead, StageColumn,
+    self as rows, PlanRef, ReadCast, Realization, RowValue, SQLBlockRead, SQLBlockTarget,
+    SQLListOperation, SQLOperation, SQLParameterRead, StageColumn,
 };
 use crate::_project::project_sql_emission_sets::{
     self as setting, SetBody, SetColumn, SetOperandBody,
 };
 use crate::_project::project_sql_emission_unnest as unnesting;
+use crate::_project::project_sql_emission_unread::untyped_operations;
 use crate::_project::project_sql_emission_values::{self as valuing, ValuesBody};
 use crate::_project::project_sql_emission_windows::{
     self as windowing, WindowColumn, WindowSpecification, WindowStage,
@@ -69,14 +78,19 @@ pub use pietto_sql::sql::mysql_render::{
     MYSQL_HINT, MYSQL_PINS, MysqlNeeds, mysql_hint, mysql_needs,
 };
 pub use pietto_sql::sql::mysql_zeros::{Kept, ZeroTest, reads_in_order};
-use pietto_sql::sql::mysql_zeros::{Operand, range_test, zero_test};
-pub use pietto_sql::sql::server_limits::plans_again;
-use pietto_sql::sql::server_limits::value_spaces;
+use pietto_sql::sql::mysql_zeros::{Operand, digits_test, range_test, zero_test};
+use pietto_sql::sql::null_order::{NullOrderDialect, NullPlace, null_order_sql};
+use pietto_sql::sql::render::ONE_ZERO;
+use pietto_sql::sql::server_limits::{
+    APART, MAX_COPIES, MAX_NESTING, cuts, excess, size, value_spaces,
+};
 
 mod aggregates;
+mod asof;
 mod calls;
 mod collect;
 mod joins;
+mod lookups;
 mod mysql;
 mod reads;
 mod results;
@@ -87,34 +101,49 @@ mod statement;
 mod values;
 mod windows;
 
+pub use lookups::{Access, declared_access};
+
 use aggregates::ranked_rows;
 pub use aggregates::{_aggregate_value, _ranked_value};
+use asof::latest_rows;
 pub use calls::now;
 pub use collect::{_carriers, _collect_lateral, _ordinal, _unnest_rows};
 pub use joins::{_join_condition, _join_relation, _join_select};
-pub(in crate::_project) use mysql::scanned;
+pub use mysql::missing_row_marks;
+pub(super) use mysql::{
+    Absent, absent, null_extensions, nullable_units, reads_only, searched_units,
+};
 pub use mysql::{
-    INNER_JOIN, Joins, MYSQL_STORED_READ_TWICE, MYSQL_TIED_WINDOWS, NO_JOINS, OUTER_JOIN, both,
-    laterals_apart, limited_units, misruns, mysql_reads_once_computed, mysql_repeated_read,
-    test_joins,
+    INNER_JOIN, Joins, MYSQL_STORED_READ_TWICE, MYSQL_TIED_WINDOWS, NO_JOINS, OUTER_JOIN,
+    alone_units, both, laterals_apart, limited_units, misruns, mysql_reads_once_computed,
+    mysql_repeated_read, mysql_set_readers, nests_too_deep, test_joins,
+};
+pub(super) use mysql::{
+    Place, read_inputs, reads_stored, split_tests, stored_readers, where_place,
 };
 use mysql::{
-    Place, guarded, keeps, kept_keys, lateral_body, limited, mysql_copies, null_extensions,
-    nullable_units, reads_stored, rowless, split_tests, stored_readers, told_items, told_of_set,
-    told_of_table, where_place,
+    chained_windows, guarded, keeps, kept_keys, kept_places, lateral_body, limited, merged_too_far,
+    mysql_copies, repeats_read, rowless, told_column, told_items, told_of_set, told_of_table,
 };
+pub(in crate::_project) use mysql::{merged_inputs, scanned, uncorrelated};
 pub use results::_result_select;
-use results::direction;
+use results::{direction, sort_key};
 pub use scalars::OPERATORS;
 pub(super) use scalars::operator_token;
 pub use sets::{_set_operand_select, _set_select};
 pub use stages::{_grouping_tail, _row_select, _scan_from};
 use stages::{column_label, export_subject};
 use statement::unit_subject;
-pub use statement::{_cte_columns, _unit_select, render_join_sql, render_row_sql, render_sql};
+use statement::unnamed_columns;
+pub use statement::{
+    _cte_columns, _unit_select, cut_relations, render_join_sql, render_row_sql, render_sql,
+    stores_for_size,
+};
 pub use values::{_function_select, _values_select};
-use windows::window_guard_projection;
-pub use windows::{_window_clause, _window_specification, _window_value};
+pub use windows::{
+    _window_clause, _window_specification, _window_value, TIE_ITEM, WindowNames, window_names,
+};
+use windows::{tie_items, tie_windows, window_guard_projection};
 
 /// A raised Python exception (`SQLSizeLimit`, `ValueError`, ...).
 pub type Raises<T> = Result<T, Raised>;
@@ -227,6 +256,12 @@ impl SQLSizeLimit {
     pub const CLASS: &'static str = "SQLSizeLimit";
 }
 
+/// The copies that a MySQL statement needs would pass `server_limits::MAX_COPIES`.
+pub struct SQLCopyLimit {}
+impl SQLCopyLimit {
+    pub const CLASS: &'static str = "SQLCopyLimit";
+}
+
 fn unrenderable(what: &str) -> Raised {
     Raised::value_error(&format!("unrenderable {what}"))
 }
@@ -261,8 +296,14 @@ pub struct _Writer<'a> {
     unguarded: bool,
     /// Whether the query has header parameters.
     parameterized: bool,
+    /// Whether a slot of the query gives a value of a column.
+    slotted: bool,
     /// Whether MySQL reads the conditions being written inside an outer JOIN.
     outer: bool,
+    /// Whether the unit being written is one of `alone_units`.
+    alone: bool,
+    /// Whether no SELECT stands around a stage for `WindowNames::ties`.
+    flat: bool,
     /// The existence and membership tests of such a condition that compare with 0.
     compared: Vec<Arc<SQLBlockRead>>,
     /// The `null_safe_keys` of the JOINs that a PostgreSQL statement has written.
@@ -273,13 +314,29 @@ pub struct _Writer<'a> {
     markers: HashMap<PlanRef, Arc<StageColumn>>,
     /// The units that a LIMIT keeps MySQL from merging, so that it pushes no condition into them
     /// and computes none of their values again for a missing row: those of `null_extensions`,
-    /// among them the LATERAL bodies of `unmerged_lets`, the CTEs of `rerun_relations`, `whole` and
-    /// those of `apart` that end in it.
+    /// among them the LATERAL bodies of `unmerged_lets`, the CTEs of `rerun_relations`, those of
+    /// `cut` and `whole` and those of `apart` that end in it.
     stored: HashSet<Unit>,
+    /// The CTEs that the server must store so that it merges no more than it can take, and those
+    /// that PostgreSQL keeps apart without storing them: `cuts`.
+    cut: HashSet<Unit>,
+    fenced: HashSet<Unit>,
     /// `laterals_apart` of a MySQL statement.
     apart: HashMap<Unit, bool>,
+    /// Whether the constant to be written next is a `rows::plain_text`.
+    plain: bool,
+    /// `untyped_operations` of a PostgreSQL statement.
+    untyped: HashSet<Arc<SQLOperation>>,
     /// `pushed_equalities` of a MySQL statement.
     pushed: HashMap<Arc<SQLOperation>, usize>,
+    /// The keys that a MySQL statement hides from every index.
+    hidden: lookups::Hidden,
+    members: HashSet<Arc<SQLBlockRead>>,
+    looked: LookedUp,
+    /// `late_arguments` of a MySQL statement.
+    late: HashMap<PlanRef, Vec<bool>>,
+    /// `single_operands` of a MySQL statement.
+    single: HashMap<Arc<SQLOperation>, usize>,
     /// `nullable_units` of a MySQL statement, and its `mysql_copies`.
     nullable: HashSet<Unit>,
     copied: HashSet<Unit>,
@@ -293,6 +350,11 @@ pub struct _Writer<'a> {
     /// The LIMITs and windows written so far that give the same rows each time: `settled_limit` and
     /// `settled_window`.
     settled: HashSet<Subject>,
+    /// The MySQL asof JOINs that keep their latest-row test, and the asof JOINs that leave a part of
+    /// their SQL out: on MySQL the bound of the window, on PostgreSQL the store of its rows, where a
+    /// fence is enough (`render_all`).
+    tested: HashSet<Unit>,
+    lean: HashSet<Unit>,
     /// `stored_readers` of a MySQL statement, and where the equalities being written stand.
     readers: HashSet<Unit>,
     place: Standing,
@@ -300,6 +362,8 @@ pub struct _Writer<'a> {
     /// that no reader shows is being written, whether the test of a guard is, and the unit whose
     /// windows have its `kept` columns as keys.
     guards: Guards,
+    /// The values that only branches of conditionals read (`branch_outputs`).
+    branches: HashMap<(Unit, usize), Vec<Branches>>,
     bare: bool,
     asking: bool,
     kept_keyed: Option<Unit>,
@@ -308,10 +372,17 @@ pub struct _Writer<'a> {
     hinted: MysqlNeeds,
     /// What the MySQL statement written so far holds that its hint tells.
     needs: MysqlNeeds,
+    /// `enums::handed` of the statement.
+    handed: HashSet<PlanRef>,
     /// `rows::char_sources` of a MySQL statement.
     char_sources: bool,
+    binary_sources: bool,
     /// Whether the statement's CTEs cast the `rows::char_column`s as they read each source.
     text_sources: bool,
+    /// Where the value of each open `ReadCast::Digits` begins among the events.
+    opened: Vec<usize>,
+    /// Whether the column that is written next stands without its cast (`rows::whole_time`).
+    held: bool,
     /// Whether a guard's test is being written, where MySQL Int quotients and remainders stand
     /// bare: the guard's last arm holds their guards, so a chain does not multiply its SQL.
     testing: bool,
@@ -391,6 +462,15 @@ impl<'a> _Writer<'a> {
             WriterRequest::Project(r) => r.plan().is_ok_and(|plan| !plan.parameters.is_empty()),
             WriterRequest::Compiled(r) => !r.plan().parameters.is_empty(),
         };
+        let gives = |role| matches!(role, LiteralRole::Select | LiteralRole::Let);
+        let slotted = match request {
+            WriterRequest::Project(r) => r.plan().is_ok_and(|plan| {
+                (plan.literal_slots.iter()).any(|slot| gives(slot.site.position.role))
+            }),
+            WriterRequest::Compiled(r) => {
+                (r.plan().literal_slots.iter()).any(|slot| gives(slot.site.position.role))
+            }
+        };
         Self {
             ast,
             request,
@@ -406,31 +486,50 @@ impl<'a> _Writer<'a> {
             clock_reads: 0,
             unguarded: false,
             parameterized,
+            slotted,
             outer: false,
+            alone: false,
+            flat: false,
             compared: Vec::new(),
             keyed: Vec::new(),
             equated: HashSet::new(),
             markers: HashMap::new(),
             stored: HashSet::new(),
+            cut: HashSet::new(),
+            fenced: HashSet::new(),
             apart: HashMap::new(),
+            plain: false,
+            untyped: HashSet::new(),
             pushed: HashMap::new(),
+            hidden: lookups::Hidden::default(),
+            members: HashSet::new(),
+            looked: LookedUp::default(),
+            late: HashMap::new(),
+            single: HashMap::new(),
             nullable: HashSet::new(),
             copied: HashSet::new(),
             shared: HashSet::new(),
             whole: HashSet::new(),
             untold: HashSet::new(),
             settled: HashSet::new(),
+            tested: HashSet::new(),
+            lean: HashSet::new(),
             readers: HashSet::new(),
             place: Standing::default(),
             guards: Guards::default(),
+            branches: HashMap::new(),
             bare: false,
             asking: false,
             kept_keyed: None,
             unhinted: false,
             hinted: MysqlNeeds::default(),
             needs: MysqlNeeds::default(),
+            handed: HashSet::new(),
             char_sources: rows::char_sources(family, sources),
+            binary_sources: rows::binary_sources(sources),
             text_sources: false,
+            held: false,
+            opened: Vec::new(),
             testing: false,
             repeating: false,
             kept: Kept::Any,
@@ -514,29 +613,80 @@ impl<'a> _Writer<'a> {
         Ok(())
     }
 
-    /// A key's column, `read`, as a statement that groups by it shows it: a MySQL Float by
-    /// ANY_VALUE, as the statement groups by another value (`key_zero`).
+    /// The SQL that `write` writes, which is then taken back.
+    fn text_of(&mut self, write: impl FnOnce(&mut Self) -> Raises<()>) -> Raises<Vec<u8>> {
+        let (offset, limit) = (self.offset, self.limit);
+        let (text, events) = (self.chunks.len(), self.events.len());
+        let ranges = self.expression_ranges.len();
+        self.limit = i64::MAX;
+        let written = write(self);
+        (self.offset, self.limit) = (offset, limit);
+        self.events.truncate(events);
+        self.expression_ranges.truncate(ranges);
+        let text = self.chunks.split_off(text);
+        written.map(|()| text)
+    }
+
+    /// A key's column, `read`, as a statement that groups by it shows it: on MySQL by ANY_VALUE
+    /// where the statement groups by another value (`key_mark`) or hides the key, on PostgreSQL as
+    /// the key itself.
     fn shown_key(
         &mut self,
         column: &rows::StageColumn,
+        hidden: bool,
         subject: &Subject,
         read: impl FnOnce(&mut Self) -> Raises<()>,
     ) -> Raises<()> {
-        let float = rows::mysql_float_key(self.family(), column);
-        if float {
-            self.syntax("ANY_VALUE(", "float_key_open", subject)?;
+        let shown = rows::mysql_shown_key(self.family(), column)
+            .or(hidden.then_some(["hidden_key_open", "hidden_key_close"]));
+        if let Some([open, _]) = shown {
+            self.syntax("ANY_VALUE(", open, subject)?;
         }
         read(self)?;
-        if float {
-            self.syntax(")", "float_key_close", subject)?;
+        match shown {
+            Some([_, close]) => self.syntax(")", close, subject),
+            None => self.key_mark(column, subject),
         }
-        Ok(())
     }
 
-    /// After a key's column: what a MySQL Float adds to it.
-    fn key_zero(&mut self, column: &rows::StageColumn, subject: &Subject) -> Raises<()> {
-        if rows::mysql_float_key(self.family(), column) {
-            self.syntax(rows::MYSQL_KEY_ZERO, "float_key_zero", subject)?;
+    /// After a key that a statement which groups by it gives as an output on MySQL: the binary COLLATE for
+    /// a Text of a collation of its own, by which MySQL finds the rows of the statement that it stores.
+    fn shown_text(&mut self, column: &rows::StageColumn, subject: &Subject) -> Raises<()> {
+        let own = (column.realization.as_deref()).is_some_and(rows::own_collation);
+        self.collate(own && self.family() == "mysql", subject)
+    }
+
+    /// `read`, in a COALESCE where no index is to answer the key (`lookups`).
+    fn lookup_key(
+        &mut self,
+        hidden: bool,
+        subject: &Subject,
+        read: impl FnOnce(&mut Self) -> Raises<()>,
+    ) -> Raises<()> {
+        if !hidden {
+            return read(self);
+        }
+        self.syntax("COALESCE(", "lookup_key_open", subject)?;
+        read(self)?;
+        self.syntax(")", "lookup_key_close", subject)
+    }
+
+    /// After a key's column: what makes the target compare it as Pietto does, a zero for a MySQL
+    /// Float and the binary COLLATE for a Text of a collation of its own.
+    fn key_mark(&mut self, column: &rows::StageColumn, subject: &Subject) -> Raises<()> {
+        let Some(realization) = column.realization.as_deref() else {
+            return Ok(());
+        };
+        if self.family() == "mysql" && realization.tag == "Float" {
+            return self.syntax(ONE_ZERO, "float_key_zero", subject);
+        }
+        self.collate(rows::own_collation(realization), subject)
+    }
+
+    /// After a value that stands for rows that compare equal, a `float` or not: the one zero.
+    fn one_zero(&mut self, float: bool, subject: &Subject) -> Raises<()> {
+        if float {
+            self.syntax(ONE_ZERO, "one_zero", subject)?;
         }
         Ok(())
     }
@@ -556,41 +706,240 @@ impl<'a> _Writer<'a> {
 
     /// Writes the values of a page of recovery, whose relations pietto-exec makes of `units`.
     pub fn read_page(&mut self, units: &[Unit]) {
+        self.untyped = untyped_operations(self.ast, self.family(), units);
         if self.family() == "mysql" {
+            self.equated = equated_types(self.ast, units);
             self.pushed = page_equalities(self.ast, units);
+            self.late = late_arguments(units);
+            self.single = single_operands(self.ast, units);
+        } else {
+            for unit in units {
+                if let Unit::Join(join) = unit {
+                    self.keyed.extend(join.null_safe_keys(self.ast));
+                }
+            }
         }
     }
 
-    /// Writes the values as the statement of `units` does, but for the guards around them.
-    pub fn read_as_emitted(&mut self, units: &[Unit]) {
+    /// Writes the values as the statement of `units` does, but for the guards around them, and as in
+    /// one of `alone_units` or not.
+    pub fn read_as_emitted(&mut self, units: &[Unit], alone: bool) {
+        self.alone = alone;
         self.guards.outer = self.family() == "mysql" && has_outer_join(units);
     }
 
-    /// Opens and closes the cast of `rows::char_field`, when `char` says the read needs one.
-    fn char_open(&mut self, char: bool, subject: &Subject) -> Raises<()> {
-        if char && !self.text_sources {
-            self.syntax("CAST(", "char_text_open", subject)?;
+    /// Opens and closes the cast of `rows::char_field`, where the read needs one.
+    fn char_open(&mut self, char: Option<ReadCast<'_>>, subject: &Subject) -> Raises<()> {
+        match char.map(|cast| cast.under(self.bare)) {
+            Some(ReadCast::Digits(..)) => {
+                self.syntax("CASE WHEN ", "open_decimal_text", subject)?;
+                self.opened.push(self.events.len());
+                Ok(())
+            }
+            Some(ReadCast::Time) => self.syntax("CAST(", "timestamp_open", subject),
+            Some(ReadCast::Label) => self.syntax("CAST(", "enum_label_open", subject),
+            Some(ReadCast::Signed) => self.syntax("CAST(", "signed_open", subject),
+            Some(ReadCast::Checked) => self.syntax("-(-", "signed_open", subject),
+            Some(ReadCast::Text) if !self.text_sources => {
+                self.syntax("CAST(", "char_text_open", subject)
+            }
+            _ => Ok(()),
         }
-        Ok(())
     }
 
-    /// One operand of an ordered comparison (`rows::char_range`).
-    fn ordered(&mut self, value: &SQLOperation, position: usize, alias: &str) -> Raises<()> {
-        if !rows::char_range(self.char_sources, &value.operands, position) {
-            return self.operand(value, position, alias);
-        }
+    /// The events since the event `from`, each with its text.
+    fn written(&self, from: usize) -> Raises<Vec<(Arc<RenderingEvent>, String)>> {
+        let base = usize::try_from(self.offset)
+            .ok()
+            .and_then(|end| end.checked_sub(self.chunks.len()));
+        let text = |event: &RenderingEvent| {
+            let [start, end] =
+                [event.start, event.end].map(|at| usize::try_from(at).ok()?.checked_sub(base?));
+            let text = std::str::from_utf8(self.chunks.get(start?..end?)?).ok()?;
+            Some(text.to_owned())
+        };
+        (self.events.iter().skip(from))
+            .map(|event| Some((event.clone(), text(event)?)))
+            .collect::<Option<_>>()
+            .ok_or_else(|| unrenderable("numeric without digits"))
+    }
+
+    /// One operand of a comparison, with the binary COLLATE if it `takes` one. The cast of an
+    /// `ordered` one (`rows::char_range`) ends in it.
+    fn compared(
+        &mut self,
+        value: &SQLOperation,
+        position: usize,
+        alias: &str,
+        ordered: bool,
+        takes: bool,
+    ) -> Raises<()> {
         let reference = Subject::from(value.original.original_ref());
+        if ordered && enums::numbers(self.ast, self.family(), value) {
+            let operand = &value.operands[position];
+            if let Some((place, site)) = enums::written_place(self.ast, operand) {
+                return self.emit(&place.to_string(), "literal", "Text", &Subject::from(site));
+            }
+            return self.enum_number(operand, alias, &reference);
+        }
+        if !ordered || !rows::char_range(self.char_sources, &value.operands, position) {
+            self.time_operand(value, position, alias, false)?;
+            return self.collate(takes, &reference);
+        }
         self.syntax("CAST(", "char_range_open", &reference)?;
         self.operand(value, position, alias)?;
         let close = parameters::anchor_suffix("my_utf8mb4_text", None)?;
         self.syntax(&close, "char_range_close", &reference)
     }
 
-    fn char_close(&mut self, char: bool, subject: &Subject) -> Raises<()> {
-        if char && !self.text_sources {
-            self.syntax(" AS pg_catalog.text)", "char_text_close", subject)?;
+    /// The number of an `enum` that MySQL compares: of an ENUM its own, else the place of the label.
+    /// The number 0 of an ENUM is the '' of a value that was none of its labels, which no test finds.
+    fn enum_number(&mut self, value: &RowValue, alias: &str, subject: &Subject) -> Raises<()> {
+        // A missing bound has the enum's type but no label or position.
+        if matches!(value, RowValue::SQLNull(_)) {
+            return self.scalar(value, alias);
+        }
+        if enums::held_value(value, &self.handed) {
+            self.syntax("NULLIF(", "enum_number_open", subject)?;
+            self.held = true;
+            self.scalar(value, alias)?;
+            self.held = false;
+            return self.syntax(" + 0, 0)", "enum_number_close", subject);
+        }
+        let real = rows::realization_of(self.ast, value, self.family());
+        self.syntax("NULLIF(FIELD(", "enum_place_open", subject)?;
+        self.scalar(value, alias)?;
+        self.syntax(&enums::place_close(&real)?, "enum_place_close", subject)
+    }
+
+    /// A key of an ORDER BY, a column that `read` writes: MySQL sorts an ENUM by its numbers and any
+    /// other label by its letters.
+    fn enum_order(
+        &mut self,
+        column: &rows::StageColumn,
+        subject: &Subject,
+        read: impl FnOnce(&mut Self) -> Raises<()>,
+    ) -> Raises<()> {
+        let real = (column.realization.as_deref())
+            .filter(|_| self.family() == "mysql" && !enums::held(column, &self.handed))
+            .filter(|real| real.tag == enums::TAG);
+        let Some(real) = real else {
+            return read(self);
+        };
+        let close = enums::place_close(real)?;
+        let char = column.char_source();
+        self.syntax("NULLIF(FIELD(", "enum_place_open", subject)?;
+        self.char_open(char, subject)?;
+        read(self)?;
+        self.char_close(char, subject)?;
+        self.syntax(&close, "enum_place_close", subject)
+    }
+
+    /// A column that a window orders by (`ordered`) or partitions by, under the cast `char`. An ENUM
+    /// stands as it is.
+    fn key_column(
+        &mut self,
+        column: &rows::StageColumn,
+        char: Option<ReadCast<'_>>,
+        ordered: bool,
+        subject: &Subject,
+        read: impl FnOnce(&mut Self) -> Raises<()>,
+    ) -> Raises<()> {
+        self.char_open(char, subject)?;
+        if ordered {
+            self.enum_order(column, subject, read)?;
+        } else {
+            read(self)?;
+        }
+        self.char_close(char, subject)
+    }
+
+    /// An operand of a test, a column of `rows::whole_time` without its cast.
+    fn time_operand(
+        &mut self,
+        value: &SQLOperation,
+        position: usize,
+        alias: &str,
+        keyed: bool,
+    ) -> Raises<()> {
+        self.held = rows::whole_time(self.ast, value, position, keyed);
+        self.operand(value, position, alias)?;
+        self.held = false;
+        Ok(())
+    }
+
+    /// An equality of two DATETIME columns of these decimal places (`ZeroTest::Twice`): as they are,
+    /// for an index or a hash JOIN, AND again with the column of fewer places under its cast.
+    fn twice(
+        &mut self,
+        places: [i64; 2],
+        role: &str,
+        subject: &Subject,
+        mut write: impl FnMut(&mut Self, usize) -> Raises<()>,
+    ) -> Raises<()> {
+        for again in [false, true] {
+            if again && places[0] == places[1] {
+                break;
+            }
+            if again {
+                self.syntax(" AND ", "timestamp_comparison_again", subject)?;
+            }
+            for side in 0..2 {
+                if side > 0 {
+                    self.syntax(" = ", role, subject)?;
+                }
+                self.held = !again || places[side] > places[1 - side];
+                write(self, side)?;
+                self.held = false;
+            }
         }
         Ok(())
+    }
+
+    fn decimal_site(
+        &self,
+        field: &crate::_project::project_sql_emission_contract::BoundField,
+    ) -> Raises<(i64, i64)> {
+        let sources = match self.request {
+            WriterRequest::Project(r) => &r.sources,
+            WriterRequest::Compiled(r) => &r.sources,
+        };
+        rows::decimal_site(sources, field).ok_or_else(|| unrenderable("numeric source"))
+    }
+
+    fn char_close(&mut self, char: Option<ReadCast<'_>>, subject: &Subject) -> Raises<()> {
+        match char.map(|cast| cast.under(self.bare)) {
+            Some(ReadCast::Digits(field, digits)) => {
+                let site = self.decimal_site(field)?;
+                let opened = self.opened.pop();
+                let opened = opened.ok_or_else(|| unrenderable("numeric without digits"))?;
+                // The value stands already in its first place; PostgreSQL computes equal aggregates once.
+                let value = self.written(opened)?;
+                let [first, second, third, last] = rows::open_decimal_texts(digits, site);
+                for text in [first, second, third] {
+                    self.syntax(&text, "open_decimal_text", subject)?;
+                    for (event, text) in &value {
+                        self.emit(text, &event.kind, &event.role, &event.subject)?;
+                    }
+                }
+                self.syntax(&last, "open_decimal_text", subject)
+            }
+            Some(ReadCast::Time) => {
+                let close = parameters::anchor_suffix("my_datetime", None)?;
+                self.syntax(&close, "timestamp_close", subject)
+            }
+            Some(ReadCast::Label) => self.syntax(
+                enums::label_close(self.family()),
+                "enum_label_close",
+                subject,
+            ),
+            Some(ReadCast::Signed) => self.syntax(" AS SIGNED)", "signed_close", subject),
+            Some(ReadCast::Checked) => self.syntax(")", "signed_close", subject),
+            Some(ReadCast::Text) if !self.text_sources => {
+                self.syntax(" AS pg_catalog.text)", "char_text_close", subject)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// py: line 304
@@ -614,6 +963,7 @@ impl<'a> _Writer<'a> {
     /// SELECT of all its rows where it reads the name more than once. No condition of a reader
     /// reaches the name there: with keys for two different ones on one shared table, MySQL 8.4.12
     /// failed once that table left memory (b-en7/REPORT.md).
+    // server fault: hash-key-read-as-an-index
     fn unit_read(&mut self, unit: &Unit, role: &str, subject: &Subject) -> Raises<()> {
         if self.copied.contains(unit) {
             let block = unit_subject(unit)?;
@@ -636,9 +986,9 @@ impl<'a> _Writer<'a> {
         self.syntax(" LIMIT 18446744073709551615)", "shared_close", &block)
     }
 
-    /// A copy's column list, after its alias.
+    /// The column list of a copy of `unnamed_columns`, after its alias.
     fn copy_columns(&mut self, unit: &Unit) -> Raises<()> {
-        if self.copied.contains(unit) {
+        if self.copied.contains(unit) && unnamed_columns(unit) {
             let block = unit_subject(unit)?;
             self.syntax(" (", "copy_columns_open", &block)?;
             _cte_columns(self, unit)?;

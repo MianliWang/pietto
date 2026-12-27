@@ -1,0 +1,22 @@
+from "binding.pietto" import source orders
+
+query a14_ranked:
+    from orders
+    select:
+        o_orderpriority
+        o_totalprice
+        i = row_number() window(partition by o_orderpriority order by o_totalprice, o_orderkey)
+        n = count() window(partition by o_orderpriority)
+
+query a14_weighted:
+    from a14_ranked
+    select:
+        o_orderpriority
+        m = o_totalprice * max(10 - abs(10 * (i - 1) - 5 * (n - 1)), 0)
+        p = o_totalprice * max(10 - abs(10 * (i - 1) - 9 * (n - 1)), 0)
+
+query a14:
+    from a14_weighted
+    group by o_orderpriority
+    select o_orderpriority, orders = count(), median_totalprice = sum(m) / 10, p90_totalprice = sum(p) / 10
+    order by o_orderpriority

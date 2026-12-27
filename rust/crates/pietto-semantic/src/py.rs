@@ -472,6 +472,18 @@ pub fn diagnostic(
     pietto_diag::errors::Diagnostic::new(code, severity, message, location(span), suggestion)
 }
 
+impl SourceDefOrTableDefOrQueryDef {
+    /// The node's identity.
+    #[must_use]
+    pub fn raw(&self) -> pietto_ast::ast_nodes::NodeId {
+        match self {
+            Self::SourceDef(id) => id.raw(),
+            Self::TableDef(id) => id.raw(),
+            Self::QueryDef(id) => id.raw(),
+        }
+    }
+}
+
 impl TableDefOrQueryDef {
     /// The node's identity.
     pub fn raw(self) -> pietto_ast::ast_nodes::NodeId {

@@ -15,6 +15,7 @@ use pietto_plan::_project::project_sql_plan::Raised;
 use crate::_project::project_execution::{
     ExecutionError, ExecutionFailure, pinned, results_raised,
 };
+use crate::_project::project_execution_interrupt::connecting;
 use crate::_project::project_execution_mysql::MySQLExecution;
 use crate::_project::project_execution_reader::{MySQLColumnMeta, NativeMeta};
 use crate::_project::project_execution_source::SourceAdmissionError;
@@ -98,6 +99,21 @@ impl MySQLError {
             Self::Driver(error) => error.errno,
         }
     }
+
+    /// Whether the server had no memory left for a temporary table of its own, which a statement
+    /// reads more than once.
+    #[must_use]
+    pub fn lost_temporary_table(&self) -> bool {
+        matches!(self, Self::Driver(error)
+            if error.errno == Some(1146) && own_temporary_table(&error.message))
+    }
+}
+
+/// Whether the text of MySQL's error 1146 names a temporary table of the server, by its file, as
+/// `Table './tmp/#sql1_d_1fc3'`: a table that a query reads has its database, `Table 'app.orders'`.
+#[must_use]
+pub fn own_temporary_table(text: &str) -> bool {
+    ["/#sql", "\\#sql"].iter().any(|file| text.contains(file))
 }
 
 pub(crate) fn exec(code: &str) -> MySQLError {
@@ -130,8 +146,8 @@ pub type Transport = (Option<u32>, bool);
 
 /// py: `_project/project_execution_mysql_native.py:41`
 /// shortcut: Python compares the socket, TLS socket and protocol objects by identity; Pietto
-/// never reconnects or closes an owned connection before its owner ends, so the session id and
-/// TLS state stand for them. Upgrade if an owner ever reconnects.
+/// never reconnects an owned connection, and one that a timeout closed answers no command, so the
+/// session id and TLS state stand for them. Upgrade if an owner ever reconnects.
 #[must_use]
 pub fn transport_state(connection: &Connection) -> Transport {
     (connection.connection_id(), connection.ssl_active())
@@ -236,21 +252,29 @@ pub fn connect(
     let side = if control { "control" } else { "data" };
     owner.event("connection_registered", vec![text(side)]);
     owner._checkpoint()?;
-    let a = owner.access();
+    let a = owner.access().clone();
     let timeout = owner._remaining()?.ceil().clamp(1.0, 10.0) as u64;
-    let params = ConnectParams {
-        host: &a.host,
-        port: u16::try_from(a.port).unwrap_or(0),
-        database: &a.database,
-        user: &a.user,
-        password: &a.password,
-        connection_timeout: timeout,
-        read_timeout: if control { 2 } else { 10 },
-        write_timeout: 2,
-        ssl_ca: &a.ca_file,
-        verify_identity: a.verify_identity,
-    };
-    connection.connect(&params)?;
+    let mut own = std::mem::replace(connection, Connection::new());
+    let (own, connected) = connecting(
+        || owner.shared.is_set(),
+        move || {
+            let connected = own.connect(&ConnectParams {
+                host: &a.host,
+                port: u16::try_from(a.port).unwrap_or(0),
+                database: &a.database,
+                user: &a.user,
+                password: &a.password,
+                connection_timeout: timeout,
+                read_timeout: 10,
+                write_timeout: 2,
+                ssl_ca: &a.ca_file,
+                verify_identity: a.verify_identity,
+            });
+            (own, connected)
+        },
+    )?;
+    *connection = own;
+    connected?;
     owner._checkpoint()?;
     let version = connection.tls_version();
     if !connection.ssl_active()
@@ -270,6 +294,30 @@ pub fn connect(
     Ok(())
 }
 
+/// What a statement of [`read_control`] is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Control {
+    Read,
+    /// A scan of the data, which the server ends after at most 10 s ([`mysql_bound`]): its dates
+    /// that no calendar has come as text.
+    Scan,
+    /// An EXPLAIN, which gives notes.
+    Explain,
+    /// The end of the transaction, whatever ended the attempt.
+    Cleanup,
+}
+
+impl Control {
+    /// The seconds that the client waits for a packet: past the server's bound of a scan, whose
+    /// error 3024 leaves the connection usable, as a wait that ends does not.
+    fn wait(self) -> u64 {
+        match self {
+            Self::Read | Self::Explain | Self::Cleanup => 10,
+            Self::Scan => 15,
+        }
+    }
+}
+
 /// py: `_project/project_execution_mysql_native.py:133`
 /// Only internal session/context/admission SQL; no callback or public SQL API. `max_rows` counts
 /// rows of the result, so only `max_bytes` bounds these. The caller passes
@@ -277,23 +325,25 @@ pub fn connect(
 ///
 /// # Errors
 /// `MYSQL_UNREAD_CONTEXT`, the owner's checkpoint and charge, `EXECUTION_RESOURCE_LIMIT`,
-/// `MYSQL_CONTROL_WARNING`, the driver's; a failed cursor close when nothing else failed.
+/// `MYSQL_CONTROL_WARNING` or, of a scan, whose data can cause it, `MYSQL_SCAN_WARNING`, the
+/// driver's; a failed cursor close when nothing else failed.
 pub fn read_control(
     owner: &MySQLExecution,
     connection: &mut Connection,
     channel: Channel,
     sql: &str,
     arguments: &[Native],
-    cleanup: bool,
-    explain: bool,
+    control: Control,
 ) -> Result<(Vec<Field>, Vec<Row>), MySQLError> {
     if connection.unread_result() {
         return Err(exec("MYSQL_UNREAD_CONTEXT"));
     }
+    let cleanup = control == Control::Cleanup;
     if !cleanup {
         owner._checkpoint()?;
     }
-    let mut cursor = connection.cursor(Some(if cleanup { 2 } else { 10 }), Some(2))?;
+    let mut cursor = connection.cursor(Some(control.wait()), Some(2))?;
+    connection.lost_dates = control == Control::Scan;
     let batch = usize::try_from(owner.request.limits.batch_rows).unwrap_or(0);
     let result = (|| {
         cursor.execute(connection, sql, arguments)?;
@@ -316,8 +366,14 @@ pub fn read_control(
             }
         }
         let count = cursor.warning_count();
+        if count != 0 && control == Control::Scan {
+            return Err(exec("MYSQL_SCAN_WARNING"));
+        }
         if count != 0 {
-            if !explain || !sql.starts_with("EXPLAIN SELECT ") || !arguments.is_empty() {
+            if control != Control::Explain
+                || !sql.starts_with("EXPLAIN SELECT ")
+                || !arguments.is_empty()
+            {
                 return Err(exec("MYSQL_CONTROL_WARNING"));
             }
             cursor.execute(connection, "SHOW WARNINGS", &[])?;
@@ -429,13 +485,13 @@ impl NativeStatement {
     /// py: line 251
     ///
     /// # Errors
-    /// `MYSQL_PROTOCOL_STATUS`.
+    /// `MYSQL_SCAN_WARNING` for a warning, which a view's own SQL can cause, `MYSQL_PROTOCOL_STATUS`.
     pub fn _packet(&self, packet: &Status, transaction: bool) -> Result<(), MySQLError> {
         let flag = packet.status_flag();
-        if packet.warning_count() != 0
-            || flag & 8 != 0
-            || transaction && flag & (1 | 8192) != (1 | 8192)
-        {
+        if packet.warning_count() != 0 {
+            return Err(exec("MYSQL_SCAN_WARNING"));
+        }
+        if flag & 8 != 0 || transaction && flag & (1 | 8192) != (1 | 8192) {
             return Err(exec("MYSQL_PROTOCOL_STATUS"));
         }
         Ok(())
@@ -596,6 +652,7 @@ impl NativeStatement {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::_project::project_premise_verification::mysql_bound;
 
     fn eof(status_flag: u16, warning_count: u16) -> Status {
         Status::Eof {
@@ -609,17 +666,21 @@ mod tests {
         let s = NativeStatement::new(b"SELECT 1".to_vec(), Vec::new(), "query");
         assert!(s._packet(&eof(1 | 8192, 0), true).is_ok());
         assert!(s._packet(&eof(1, 0), false).is_ok());
-        for (flag, warnings, transaction) in [
-            (1, 0, true),
-            (8192, 0, true),
-            (1 | 8192 | 8, 0, true),
-            (1 | 8192, 1, true),
+        for (flag, warnings, label) in [
+            (1, 0, "MYSQL_PROTOCOL_STATUS"),
+            (8192, 0, "MYSQL_PROTOCOL_STATUS"),
+            (1 | 8192 | 8, 0, "MYSQL_PROTOCOL_STATUS"),
+            (1 | 8192, 1, "MYSQL_SCAN_WARNING"),
         ] {
-            assert_eq!(
-                s._packet(&eof(flag, warnings), transaction),
-                Err(exec("MYSQL_PROTOCOL_STATUS"))
-            );
+            assert_eq!(s._packet(&eof(flag, warnings), true), Err(exec(label)));
         }
+    }
+
+    #[test]
+    fn a_client_waits_for_a_scan_past_the_bound_of_its_server() {
+        let hint = mysql_bound(f64::MAX);
+        assert_eq!(hint, "MAX_EXECUTION_TIME(10000)");
+        assert!(Control::Scan.wait() > 10);
     }
 
     #[test]

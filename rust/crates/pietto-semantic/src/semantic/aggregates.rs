@@ -1,6 +1,6 @@
 //! Mirror of `pietto.semantic.aggregates` (`src/pietto/semantic/aggregates.py`, 1635 lines; Pietto 191f0eed).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
 use indexmap::IndexMap;
@@ -10,11 +10,23 @@ use pietto_ast::ast_nodes::{
     OrderItem, RelationMembershipExpr, UnaryExpr,
 };
 use pietto_diag::errors::{Diagnostic, Severity};
+use pyvalue::decimal::PyDecimal;
 
+use crate::semantic::catalog::GROUPING_FLAG_NAMES;
+use crate::semantic::constant_expressions::constant_value;
+use crate::semantic::decimal_quotients::{Core, Fraction, unrounded};
+use crate::semantic::decimal_rounding::Rounding;
+use crate::semantic::decimal_types::{self, Computed, DecimalType, TooFine};
+use crate::semantic::expressions::{
+    _fits_parameters, as_written, expression_text, unique_key, with_suggestion, with_way,
+    written_name, written_operand,
+};
+use crate::semantic::grouping_sets::is_flag;
 use crate::semantic::model::{
     EffectiveNullability, ResolvedType, RowSchema, TypeKind, ValueType, ValueTypeKind,
 };
 use crate::semantic::type_aliases::DepthExceeded;
+use pietto_diag::python_words::{self, Kind, Order, ordered_way};
 
 /// py: `semantic/aggregates.py:37`
 pub const COUNT_AGGREGATE_NAME: &str = "count";
@@ -37,6 +49,15 @@ pub const AGGREGATE_NAMES: &[&str] = &[
 pub const MIN_AGGREGATE_NAME: &str = "min";
 /// py: `semantic/aggregates.py:54`
 pub const MAX_AGGREGATE_NAME: &str = "max";
+/// The aggregates that take a conditional as their argument.
+pub const CONDITIONAL_AGGREGATE_NAMES: &[&str] = &[
+    COUNT_AGGREGATE_NAME,
+    COUNT_DISTINCT_AGGREGATE_NAME,
+    SUM_AGGREGATE_NAME,
+    AVG_AGGREGATE_NAME,
+    MIN_AGGREGATE_NAME,
+    MAX_AGGREGATE_NAME,
+];
 /// py: `semantic/aggregates.py:57`
 pub const STDDEV_AGGREGATE_NAME: &str = "stddev";
 /// py: `semantic/aggregates.py:61`
@@ -66,6 +87,21 @@ pub const FIRST_AGGREGATE_NAME: &str = "first";
 pub const LAST_AGGREGATE_NAME: &str = "last";
 /// py: `semantic/aggregates.py:89`
 pub const ORDERED_VALUE_AGGREGATE_NAMES: &[&str] = &[FIRST_AGGREGATE_NAME, LAST_AGGREGATE_NAME];
+/// Whether a row that a JOIN repeats changes an aggregate of a value: `min`, `max`,
+/// `count_distinct`, `any` and `all` read a set of values, `first` and `last` prove their order, and a
+/// flag of a grouping set reads no row.
+#[must_use]
+pub fn counts_each_row(function_name: &str) -> bool {
+    ![
+        MIN_AGGREGATE_NAME,
+        MAX_AGGREGATE_NAME,
+        COUNT_DISTINCT_AGGREGATE_NAME,
+    ]
+    .contains(&function_name)
+        && !GROUP_TEST_AGGREGATE_NAMES.contains(&function_name)
+        && !ORDERED_VALUE_AGGREGATE_NAMES.contains(&function_name)
+        && !GROUPING_FLAG_NAMES.contains(&function_name)
+}
 /// py: `semantic/aggregates.py:91`
 pub const ORDERED_AGGREGATE_NAMES: &[&str] = &[
     STRING_AGGREGATE_NAME,
@@ -102,6 +138,8 @@ pub const LET_EXPANDABLE_AGGREGATE_ARGUMENT_NAMES: &[&str] = &[
     STRING_AGGREGATE_NAME,
     FIRST_AGGREGATE_NAME,
     LAST_AGGREGATE_NAME,
+    "grouping",
+    "grouping_id",
 ];
 
 fn builtin(name: &str, nullability: EffectiveNullability) -> Arc<ValueType> {
@@ -148,7 +186,7 @@ fn call_of(expression: Expr) -> Option<Id<CallExpr>> {
     }
 }
 
-fn simple_callee(ast: &Ast, call: Id<CallExpr>) -> Option<&str> {
+pub(crate) fn simple_callee(ast: &Ast, call: Id<CallExpr>) -> Option<&str> {
     match ast.get(call).callee {
         NameOrDotted::NameExpr(name) => Some(&ast.get(name).name),
         NameOrDotted::DottedNameExpr(_) => None,
@@ -176,7 +214,7 @@ pub fn aggregate_call_name(ast: &Ast, expression: Expr) -> Option<String> {
         .then(|| name.to_owned())
 }
 
-/// py: `semantic/aggregates.py:196`
+/// py: `semantic/aggregates.py:196`. A flag of a key is a value of a group as an aggregate is.
 pub fn semantic_aggregate_call_name(ast: &Ast, expression: Expr) -> Option<String> {
     let call = call_of(expression)?;
     let name = simple_callee(ast, call)?;
@@ -184,7 +222,8 @@ pub fn semantic_aggregate_call_name(ast: &Ast, expression: Expr) -> Option<Strin
         return None;
     }
     (SEMANTIC_AGGREGATE_NAMES.contains(&name)
-        || (GROUP_TEST_AGGREGATE_NAMES.contains(&name) && _generator_argument(ast, call).is_some()))
+        || (GROUP_TEST_AGGREGATE_NAMES.contains(&name) && _generator_argument(ast, call).is_some())
+        || is_flag(ast, expression))
     .then(|| name.to_owned())
 }
 
@@ -212,20 +251,44 @@ pub fn is_semantic_aggregate_call(ast: &Ast, expression: Expr) -> bool {
     semantic_aggregate_call_name(ast, expression).is_some()
 }
 
+/// Whether a call aggregates rows. `max(a, b)` and `min(a, b)`, which later stand as the
+/// conditionals that they mean, name an aggregate and are none.
+pub(crate) fn aggregates_rows(ast: &Ast, expression: Expr) -> bool {
+    let compares = call_of(expression).is_some_and(|call| {
+        let node = ast.get(call);
+        node.arguments.len() == 2
+            && node.aggregate_order_by.is_empty()
+            && matches!(
+                simple_callee(ast, call),
+                Some(MAX_AGGREGATE_NAME | MIN_AGGREGATE_NAME)
+            )
+    });
+    !compares && is_semantic_aggregate_call(ast, expression)
+}
+
+/// `expression` and the expressions below it in source order, what is below each once: a `let`
+/// written in place is one node for all its readers, so a chain of them that each read the last
+/// twice has few nodes, but a path to the first for each of 2^n readings.
+pub fn expressions_below(ast: &Ast, expression: Expr) -> impl Iterator<Item = Expr> + '_ {
+    let (mut pending, mut seen) = (vec![expression], HashSet::new());
+    std::iter::from_fn(move || {
+        let node = pending.pop()?;
+        let children = child_expressions(ast, node);
+        if !children.is_empty() && seen.insert(node) {
+            pending.extend(children.into_iter().rev());
+        }
+        Some(node)
+    })
+}
+
 /// py: `semantic/aggregates.py:241`
 pub fn contains_aggregate(ast: &Ast, expression: Expr) -> bool {
-    is_aggregate_call(ast, expression)
-        || child_expressions(ast, expression)
-            .into_iter()
-            .any(|child| contains_aggregate(ast, child))
+    expressions_below(ast, expression).any(|node| is_aggregate_call(ast, node))
 }
 
 /// py: `semantic/aggregates.py:249`
 pub fn contains_semantic_aggregate(ast: &Ast, expression: Expr) -> bool {
-    is_semantic_aggregate_call(ast, expression)
-        || child_expressions(ast, expression)
-            .into_iter()
-            .any(|child| contains_semantic_aggregate(ast, child))
+    expressions_below(ast, expression).any(|node| is_semantic_aggregate_call(ast, node))
 }
 
 /// [`contains_semantic_aggregate`] counting Python's frames as CPython 3.13.13 pushes them, with
@@ -264,22 +327,18 @@ pub fn contains_semantic_aggregate_within(
 
 /// py: `semantic/aggregates.py:259` — the first aggregate call in source traversal order.
 pub fn first_aggregate_call(ast: &Ast, expression: Expr) -> Option<Id<CallExpr>> {
-    if is_aggregate_call(ast, expression) {
-        return call_of(expression);
-    }
-    child_expressions(ast, expression)
-        .into_iter()
-        .find_map(|child| first_aggregate_call(ast, child))
+    first_call(ast, expression, is_aggregate_call)
 }
 
 /// py: `semantic/aggregates.py:272`
 pub fn first_semantic_aggregate_call(ast: &Ast, expression: Expr) -> Option<Id<CallExpr>> {
-    if is_semantic_aggregate_call(ast, expression) {
-        return call_of(expression);
-    }
-    child_expressions(ast, expression)
-        .into_iter()
-        .find_map(|child| first_semantic_aggregate_call(ast, child))
+    first_call(ast, expression, is_semantic_aggregate_call)
+}
+
+fn first_call(ast: &Ast, expression: Expr, found: fn(&Ast, Expr) -> bool) -> Option<Id<CallExpr>> {
+    expressions_below(ast, expression)
+        .find(|node| found(ast, *node))
+        .and_then(call_of)
 }
 
 /// py: `semantic/aggregates.py:285`
@@ -313,7 +372,7 @@ pub fn _nested_semantic_aggregate(
     expression: Expr,
     inside_aggregate: bool,
 ) -> Option<Id<CallExpr>> {
-    let is_aggregate = is_semantic_aggregate_call(ast, expression);
+    let is_aggregate = aggregates_rows(ast, expression);
     if is_aggregate && inside_aggregate {
         return call_of(expression);
     }
@@ -324,7 +383,7 @@ pub fn _nested_semantic_aggregate(
 
 /// py: `semantic/aggregates.py:335` — the direct aggregate, key and literal leaves of a scalar composition.
 pub fn aggregate_composition_leaves(ast: &Ast, expression: Expr) -> Option<Vec<Expr>> {
-    if is_semantic_aggregate_call(ast, expression)
+    if aggregates_rows(ast, expression)
         || matches!(
             expression,
             Expr::NameExpr(_)
@@ -337,10 +396,14 @@ pub fn aggregate_composition_leaves(ast: &Ast, expression: Expr) -> Option<Vec<E
     }
     let composes = match expression {
         Expr::CallExpr(id) => ast.get(id).aggregate_order_by.is_empty(),
-        Expr::BinaryExpr(id) => {
-            matches!(ast.get(id).operator.as_str(), "+" | "-" | "*" | "/" | "%")
-        }
-        Expr::UnaryExpr(id) => matches!(ast.get(id).operator.as_str(), "+" | "-"),
+        Expr::BinaryExpr(_)
+        | Expr::UnaryExpr(_)
+        | Expr::CastExpr(_)
+        | Expr::ConditionalExpr(_)
+        | Expr::ComparisonExpr(_)
+        | Expr::BetweenExpr(_)
+        | Expr::IsNullExpr(_)
+        | Expr::MembershipExpr(_) => true,
         _ => false,
     };
     if !composes {
@@ -351,6 +414,37 @@ pub fn aggregate_composition_leaves(ast: &Ast, expression: Expr) -> Option<Vec<E
         leaves.extend(aggregate_composition_leaves(ast, child)?);
     }
     Some(leaves)
+}
+
+/// The first form of an output that `aggregate_composition_leaves` does not take, as a message
+/// names it.
+pub fn refused_output_form(ast: &Ast, expression: Expr) -> Option<&'static str> {
+    if aggregates_rows(ast, expression) {
+        return None;
+    }
+    match expression {
+        Expr::AnyExpr(_) => Some("`any(...)` over a relation"),
+        Expr::RelationExistsExpr(_) => Some("`exists`"),
+        Expr::RelationMembershipExpr(_) => Some("`in` over a relation"),
+        Expr::RelationScalarExpr(_) => Some("`scalar`"),
+        Expr::CollectRelationExpr(_) => Some("`collect`"),
+        Expr::WindowExpr(_) => Some("a window"),
+        Expr::CapturedFieldExpr(_) => Some("a field of the query around it"),
+        Expr::GeneratorExpr(_) => Some("a generator"),
+        Expr::CallExpr(id) if !ast.get(id).aggregate_order_by.is_empty() => {
+            Some("a call with `order by`")
+        }
+        _ => (child_expressions(ast, expression).into_iter())
+            .find_map(|child| refused_output_form(ast, child)),
+    }
+}
+
+/// Whether an output is the same value for every row: literals and parameters, and what scalar
+/// operations make of them.
+pub fn is_constant_output(ast: &Ast, expression: Expr) -> bool {
+    aggregate_composition_leaves(ast, expression).is_some_and(|leaves| {
+        (leaves.iter()).all(|leaf| matches!(leaf, Expr::LiteralExpr(_) | Expr::ParameterRefExpr(_)))
+    })
 }
 
 /// Whether each aggregate of a composition has a type. Its own value can have none: a quotient of
@@ -454,6 +548,7 @@ pub fn expected_semantic_aggregate_arity(function_name: &str) -> i64 {
         || FLOAT_STATISTIC_AGGREGATE_NAMES.contains(&function_name)
         || GROUP_TEST_AGGREGATE_NAMES.contains(&function_name)
         || ORDERED_VALUE_AGGREGATE_NAMES.contains(&function_name)
+        || GROUPING_FLAG_NAMES.contains(&function_name)
     {
         return 1;
     }
@@ -483,7 +578,7 @@ pub fn aggregate_order_expressions(ast: &Ast, expression: Id<CallExpr>) -> Vec<E
 
 /// py: `semantic/aggregates.py:458`
 pub fn is_supported_semantic_aggregate_arity(function_name: &str, arity: i64) -> bool {
-    if function_name == COUNT_DISTINCT_AGGREGATE_NAME {
+    if matches!(function_name, COUNT_DISTINCT_AGGREGATE_NAME | "grouping_id") {
         return arity >= 1;
     }
     expected_semantic_aggregate_arities(function_name).contains(&arity)
@@ -581,7 +676,7 @@ pub fn count_distinct_tuple_diagnostic(
                 "PIE-S2314",
                 &format!(
                     "Aggregate function count_distinct expects Bool, Int, Float, Decimal, Text, Date, Timestamp, \
-                     or UUID field argument, got {}",
+                     Duration, Instant, or UUID field argument, got {}",
                     argument_type.resolved_type.name
                 ),
                 None,
@@ -616,7 +711,9 @@ pub fn accepts_projection_argument(
             expression,
             let_expansions,
         );
-        return _is_supported_sum_avg_numeric_expression_shape(ast, value, value_type);
+        if !matches!(value, Expr::ConditionalExpr(_)) {
+            return is_supported_extrema_argument(value_type) && is_field_arithmetic(ast, value);
+        }
     }
     is_supported_semantic_aggregate_argument_expression(
         ast,
@@ -638,6 +735,10 @@ pub fn is_supported_semantic_aggregate_argument_expression(
     let_expansions: Option<&IndexMap<String, Expr>>,
     form_only: bool,
 ) -> bool {
+    if GROUPING_FLAG_NAMES.contains(&function_name) {
+        // It names a key, computed or not, and reads no value.
+        return value_type.kind == ValueTypeKind::Known;
+    }
     let expression = effective_semantic_aggregate_argument_expression(
         ast,
         function_name,
@@ -652,6 +753,12 @@ pub fn is_supported_semantic_aggregate_argument_expression(
         // the test of a group reads a Bool.
         return generator_aggregate_result_value_type(function_name, value_type).is_some();
     }
+    if matches!(expression, Expr::ConditionalExpr(_))
+        && CONDITIONAL_AGGREGATE_NAMES.contains(&function_name)
+    {
+        return takes_conditional(ast, function_name, expression)
+            && is_supported_semantic_aggregate_argument(function_name, value_type);
+    }
     match function_name {
         COUNT_AGGREGATE_NAME => {
             _is_supported_count_expression_shape(ast, expression, value_type, form_only)
@@ -663,8 +770,68 @@ pub fn is_supported_semantic_aggregate_argument_expression(
         SUM_AGGREGATE_NAME | AVG_AGGREGATE_NAME => {
             _is_supported_sum_avg_numeric_expression_shape(ast, expression, value_type)
         }
+        _ if FLOAT_STATISTIC_AGGREGATE_NAMES.contains(&function_name) => {
+            converts_to_float(ast, expression)
+                && _is_supported_sum_avg_numeric_expression_shape(ast, expression, value_type)
+        }
         _ => false,
     }
+}
+
+/// Whether one of [`CONDITIONAL_AGGREGATE_NAMES`] takes this conditional: each value of it is one
+/// that the aggregate takes itself, a constant or None, and it reads a field, in a value or in a
+/// test.
+fn takes_conditional(ast: &Ast, function_name: &str, expression: Expr) -> bool {
+    branch_values(ast, expression, |_| None).is_some_and(|values| {
+        values.into_iter().all(|value| match function_name {
+            _ if is_direct_field_argument(value) => true,
+            // A header parameter stands where a constant does.
+            _ if matches!(value, Expr::LiteralExpr(_) | Expr::ParameterRefExpr(_)) => true,
+            COUNT_AGGREGATE_NAME => _count_expression_shape(ast, value, false).0,
+            COUNT_DISTINCT_AGGREGATE_NAME => {
+                let (constant, field, _) = _numeric_literal_argument_shape(ast, value);
+                constant && !field || _is_lower_trim_text_transform_chain(ast, value)
+            }
+            _ => _numeric_literal_argument_shape(ast, value).0,
+        })
+    }) && reads_field(ast, expression)
+}
+
+/// The values that a conditional can be: each branch of it, of one in a branch too, but for None;
+/// None for another expression. `lets` holds the value of each name that is no field.
+pub fn branch_values(
+    ast: &Ast,
+    expression: Expr,
+    lets: impl Fn(Expr) -> Option<Expr>,
+) -> Option<Vec<Expr>> {
+    let mut conditional = false;
+    let mut values = Vec::new();
+    let (mut followed, mut split) = (HashSet::new(), HashSet::new());
+    let mut pending = vec![expression];
+    while let Some(value) = pending.pop() {
+        if let Expr::ConditionalExpr(id) = value {
+            conditional = true;
+            // One that lets share adds its values once.
+            if split.insert(id) {
+                let node = ast.get(id);
+                pending.extend([node.when_false, node.when_true]);
+            }
+        } else if let Some(bound) = lets(value) {
+            // A name read again adds no value; one that reads itself is reported at its binding.
+            if followed.insert(bound) {
+                pending.push(bound);
+            }
+        } else if !is_null_literal(ast, value) {
+            values.push(value);
+        }
+    }
+    conditional.then_some(values)
+}
+
+/// Whether a row decides this value: it reads a field, or an `any(...)`.
+fn reads_field(ast: &Ast, expression: Expr) -> bool {
+    expressions_below(ast, expression)
+        .any(|node| is_direct_field_argument(node) || matches!(node, Expr::AnyExpr(_)))
 }
 
 /// py: `semantic/aggregates.py:606`
@@ -689,6 +856,43 @@ pub fn accepts_argument_form(
     )
 }
 
+/// Whether `expression` is a `Float(...)` call.
+fn converts_to_float(ast: &Ast, expression: Expr) -> bool {
+    matches!(expression, Expr::CastExpr(id) if {
+        let target = ast.get(ast.get(id).target);
+        target.name == "Float" && target.arguments.is_empty()
+    })
+}
+
+/// Whether an extremum computes `expression` for each row, its `let` names read as their values.
+fn computes_number(ast: &Ast, expression: Expr) -> bool {
+    matches!(expression, Expr::BinaryExpr(_) | Expr::UnaryExpr(_))
+        || converts_to_float(ast, expression)
+}
+
+/// Whether a statistic reads `Float(...)`, also under a `let` name, whose value it computes as a
+/// `sum` does.
+fn reads_float_conversion(
+    ast: &Ast,
+    function_name: &str,
+    expression: Expr,
+    lets: Option<&IndexMap<String, Expr>>,
+) -> bool {
+    let mut value = expression;
+    for _ in 0..lets.map_or(0, IndexMap::len) {
+        match value {
+            Expr::NameExpr(id) if ast.own_inlined_arguments(value).is_empty() => {
+                match lets.and_then(|lets| lets.get(&ast.get(id).name)) {
+                    Some(next) => value = *next,
+                    None => break,
+                }
+            }
+            _ => break,
+        }
+    }
+    FLOAT_STATISTIC_AGGREGATE_NAMES.contains(&function_name) && converts_to_float(ast, value)
+}
+
 /// Percentiles accept a field under another name. Follow only a chain of
 /// names, without expanding arbitrary expressions or revisiting a cycle.
 fn percentile_rename(
@@ -703,10 +907,19 @@ fn percentile_rename(
     ) {
         return None;
     }
+    renamed_field(ast, expression, lets)
+}
+
+/// The field that `expression` names through one or more `let` names.
+pub fn renamed_field(
+    ast: &Ast,
+    expression: Expr,
+    lets: Option<&IndexMap<String, Expr>>,
+) -> Option<Expr> {
     let lets = lets?;
     let mut field = expression;
     for _ in 0..=lets.len() {
-        if !ast.inlined_arguments(field).is_empty() {
+        if !ast.own_inlined_arguments(field).is_empty() {
             return None;
         }
         if let Expr::NameExpr(id) = field
@@ -735,13 +948,7 @@ pub fn effective_semantic_aggregate_argument_expression(
         Some(let_expansions)
             if aggregate_reads_let_values(ast, function_name, expression, Some(let_expansions)) =>
         {
-            _expand_let_references(
-                ast,
-                expression,
-                let_expansions,
-                &BTreeSet::new(),
-                &mut HashMap::new(),
-            )
+            _expand_let_references(ast, expression, let_expansions, &mut HashMap::new())
         }
         _ => expression,
     }
@@ -756,8 +963,11 @@ pub fn aggregate_reads_let_values(
 ) -> bool {
     // Preserve the whole-name rule for extrema, including a bound constant.
     let computed_extremum = matches!(function_name, MIN_AGGREGATE_NAME | MAX_AGGREGATE_NAME)
-        && matches!(expression, Expr::BinaryExpr(_) | Expr::UnaryExpr(_));
-    if !computed_extremum && !LET_EXPANDABLE_AGGREGATE_ARGUMENT_NAMES.contains(&function_name) {
+        && (computes_number(ast, expression) || matches!(expression, Expr::ConditionalExpr(_)));
+    if !computed_extremum
+        && !LET_EXPANDABLE_AGGREGATE_ARGUMENT_NAMES.contains(&function_name)
+        && !reads_float_conversion(ast, function_name, expression, let_expansions)
+    {
         return percentile_rename(ast, function_name, expression, let_expansions).is_some();
     }
     let Some(let_expansions) = let_expansions.filter(|m| !m.is_empty()) else {
@@ -808,16 +1018,9 @@ pub fn extremum_reads_let(
     if input_schema.is_unknown {
         return false;
     }
-    let mut pending = vec![expression];
-    while let Some(node) = pending.pop() {
-        if let Expr::NameExpr(id) = node
-            && let_expansions.contains_key(&ast.get(id).name)
-        {
-            return true;
-        }
-        pending.extend(child_expressions(ast, node));
-    }
-    false
+    expressions_below(ast, expression).any(
+        |node| matches!(node, Expr::NameExpr(id) if let_expansions.contains_key(&ast.get(id).name)),
+    )
 }
 
 /// py: `semantic/aggregates.py:713`
@@ -830,14 +1033,15 @@ pub fn extremum_refuses_let(
 ) -> bool {
     extremum_reads_let(ast, function_name, expression, let_expansions, input_schema)
         && percentile_rename(ast, function_name, expression, let_expansions).is_none()
+        && !reads_float_conversion(ast, function_name, expression, let_expansions)
         && !([MIN_AGGREGATE_NAME, MAX_AGGREGATE_NAME].contains(&function_name)
-            && (matches!(expression, Expr::NameExpr(_))
-                || (!input_schema.joined
-                    && matches!(expression, Expr::BinaryExpr(_) | Expr::UnaryExpr(_)))))
+            && (matches!(expression, Expr::NameExpr(_) | Expr::ConditionalExpr(_))
+                || (!input_schema.joined && computes_number(ast, expression))))
 }
 
-/// The memo of `_expand_let_references`: `(name, let_stack) -> expansion`.
-pub type LetExpansionMemo = HashMap<(String, BTreeSet<String>), Expr>;
+/// The memo of `_expand_let_references`: the expansion of each name, None while it is written. A
+/// `let` that reads itself, or one that reads it, keeps the name there.
+pub type LetExpansionMemo = HashMap<String, Option<Expr>>;
 
 /// py: `semantic/aggregates.py:735`
 ///
@@ -847,35 +1051,28 @@ pub fn _expand_let_references(
     ast: &mut Ast,
     expression: Expr,
     let_expansions: &IndexMap<String, Expr>,
-    let_stack: &BTreeSet<String>,
     memo: &mut LetExpansionMemo,
 ) -> Expr {
     assert!(
         _known_expression(expression),
         "Unsupported aggregate expression: CollectRelationExpr"
     );
-    let mut expand = |ast: &mut Ast, child: Expr| {
-        _expand_let_references(ast, child, let_expansions, let_stack, memo)
-    };
+    let mut expand =
+        |ast: &mut Ast, child: Expr| _expand_let_references(ast, child, let_expansions, memo);
     match expression {
         Expr::NameExpr(id) => {
             let name = ast.get(id).name.clone();
             let Some(&value) = let_expansions.get(&name) else {
                 return expression;
             };
-            if let_stack.contains(&name) {
-                return expression;
+            // A let read again expands to the same value; reuse it, so a chain
+            // of lets that each read the ones before twice stays linear.
+            if let Some(&known) = memo.get(&name) {
+                return known.unwrap_or(expression);
             }
-            // A let read again on the same path expands to the same value; reuse
-            // it, so a chain of lets that each read the last twice stays linear.
-            let key = (name.clone(), let_stack.clone());
-            if let Some(&known) = memo.get(&key) {
-                return known;
-            }
-            let mut stack = let_stack.clone();
-            stack.insert(name);
-            let expanded = _expand_let_references(ast, value, let_expansions, &stack, memo);
-            memo.insert(key, expanded);
+            memo.insert(name.clone(), None);
+            let expanded = _expand_let_references(ast, value, let_expansions, memo);
+            memo.insert(name, Some(expanded));
             expanded
         }
         Expr::UnaryExpr(id) => {
@@ -980,20 +1177,10 @@ pub fn has_unknown_field_reference(
     };
     // A loop, not recursion: an argument with its let bindings inlined may nest
     // up to the PIE-S2328 limit, deeper than the interpreter's recursion limit.
-    let mut pending = vec![expression];
-    while let Some(current) = pending.pop() {
-        if is_direct_field_argument(current) {
-            if expression_value_types
-                .get(&current)
-                .is_none_or(|t| t.kind == ValueTypeKind::Unknown)
-            {
-                return true;
-            }
-        } else {
-            pending.extend(child_expressions(ast, current).into_iter().rev());
-        }
-    }
-    false
+    expressions_below(ast, expression).any(|node| {
+        is_direct_field_argument(node)
+            && (expression_value_types.get(&node)).is_none_or(|t| t.kind == ValueTypeKind::Unknown)
+    })
 }
 
 /// py: `semantic/aggregates.py:918`
@@ -1005,9 +1192,22 @@ pub fn is_supported_numeric_argument(value_type: &ValueType) -> bool {
 
 /// py: `semantic/aggregates.py:924`
 pub fn is_supported_extrema_argument(value_type: &ValueType) -> bool {
-    ["Int", "Float", "Decimal", "Date", "Timestamp"]
-        .iter()
-        .any(|name| _is_builtin(value_type, name))
+    [
+        "Int",
+        "Float",
+        "Decimal",
+        "Date",
+        "Timestamp",
+        "Duration",
+        "Instant",
+    ]
+    .iter()
+    .any(|name| _is_builtin(value_type, name))
+}
+
+/// Whether `sum` and `avg` take a value of this type.
+pub fn is_supported_sum_argument(value_type: &ValueType) -> bool {
+    is_supported_numeric_argument(value_type) || _is_builtin(value_type, "Duration")
 }
 
 /// py: `semantic/aggregates.py:933`
@@ -1028,6 +1228,8 @@ pub fn is_supported_count_distinct_argument(value_type: &ValueType) -> bool {
         "Text",
         "Date",
         "Timestamp",
+        "Duration",
+        "Instant",
         "UUID",
     ]
     .iter()
@@ -1048,12 +1250,25 @@ pub fn _is_supported_count_expression_shape(
     is_valid && has_field
 }
 
-fn is_null_literal(ast: &Ast, expression: Expr) -> bool {
+pub(crate) fn is_null_literal(ast: &Ast, expression: Expr) -> bool {
     matches!(expression, Expr::LiteralExpr(id) if matches!(ast.get(id).value, LiteralValue::None))
 }
 
 /// py: `semantic/aggregates.py:975` — (valid shape, has direct field leaf) for count expressions.
 pub fn _count_expression_shape(ast: &Ast, expression: Expr, null_operands: bool) -> (bool, bool) {
+    count_shape(ast, expression, null_operands, &mut HashMap::new())
+}
+
+/// The shapes that a walk has found. A `let` written in place is one node for all its readers: a
+/// chain of them that each read the last twice has few nodes, but twice the paths at each step.
+type Shapes<S> = HashMap<Id<BinaryExpr>, S>;
+
+fn count_shape(
+    ast: &Ast,
+    expression: Expr,
+    null_operands: bool,
+    known: &mut Shapes<(bool, bool)>,
+) -> (bool, bool) {
     match expression {
         Expr::NameExpr(_) | Expr::DottedNameExpr(_) => (true, true),
         Expr::LiteralExpr(_) | Expr::ParameterRefExpr(_) => (true, false),
@@ -1062,9 +1277,12 @@ pub fn _count_expression_shape(ast: &Ast, expression: Expr, null_operands: bool)
             if !matches!(node.operator.as_str(), "+" | "-") {
                 return (false, false);
             }
-            _count_expression_shape(ast, node.operand, null_operands)
+            count_shape(ast, node.operand, null_operands, known)
         }
         Expr::BinaryExpr(id) => {
+            if let Some(&found) = known.get(&id) {
+                return found;
+            }
             let node = ast.get(id);
             let operator = node.operator.as_str();
             if !matches!(operator, "+" | "-" | "*" | "%" | "and" | "or") {
@@ -1076,17 +1294,25 @@ pub fn _count_expression_shape(ast: &Ast, expression: Expr, null_operands: bool)
             {
                 return (false, false);
             }
-            let (left_valid, left_has_field) =
-                _count_expression_shape(ast, node.left, null_operands);
-            let (right_valid, right_has_field) =
-                _count_expression_shape(ast, node.right, null_operands);
-            (left_valid && right_valid, left_has_field || right_has_field)
+            let left = count_shape(ast, node.left, null_operands, known);
+            let right = count_shape(ast, node.right, null_operands, known);
+            let found = (left.0 && right.0, left.1 || right.1);
+            known.insert(id, found);
+            found
+        }
+        // `count` takes what `sum` does, so that a test of it can stand beside the sum.
+        Expr::CastExpr(id) if converts_to_float(ast, expression) => {
+            count_shape(ast, ast.get(id).value, null_operands, known)
+        }
+        Expr::CastExpr(_) => {
+            let (constant, field, _) = _numeric_literal_argument_shape(ast, expression);
+            (constant, field)
         }
         Expr::CallExpr(id) => {
             let node = ast.get(id);
             match simple_callee(ast, id) {
                 Some("lower" | "trim" | "len") if node.arguments.len() == 1 => {
-                    _count_expression_shape(ast, node.arguments[0], null_operands)
+                    count_shape(ast, node.arguments[0], null_operands, known)
                 }
                 _ => (false, false),
             }
@@ -1097,18 +1323,29 @@ pub fn _count_expression_shape(ast: &Ast, expression: Expr, null_operands: bool)
 
 /// py: `semantic/aggregates.py:1024`
 pub fn _is_field_only_numeric_shape(ast: &Ast, expression: Expr) -> bool {
+    field_only(ast, expression, &mut HashMap::new())
+}
+
+fn field_only(ast: &Ast, expression: Expr, known: &mut Shapes<bool>) -> bool {
     match expression {
         Expr::NameExpr(_) | Expr::DottedNameExpr(_) => true,
         Expr::UnaryExpr(id) => {
             let node = ast.get(id);
-            matches!(node.operator.as_str(), "+" | "-")
-                && _is_field_only_numeric_shape(ast, node.operand)
+            matches!(node.operator.as_str(), "+" | "-") && field_only(ast, node.operand, known)
         }
         Expr::BinaryExpr(id) => {
+            if let Some(&found) = known.get(&id) {
+                return found;
+            }
             let node = ast.get(id);
-            matches!(node.operator.as_str(), "+" | "-" | "*")
-                && _is_field_only_numeric_shape(ast, node.left)
-                && _is_field_only_numeric_shape(ast, node.right)
+            let found = matches!(node.operator.as_str(), "+" | "-" | "*")
+                && field_only(ast, node.left, known)
+                && field_only(ast, node.right, known);
+            known.insert(id, found);
+            found
+        }
+        Expr::CastExpr(id) if converts_to_float(ast, expression) => {
+            field_only(ast, ast.get(id).value, known)
         }
         _ => false,
     }
@@ -1120,18 +1357,66 @@ pub fn _is_supported_sum_avg_numeric_expression_shape(
     expression: Expr,
     value_type: &ValueType,
 ) -> bool {
-    if _is_field_only_numeric_shape(ast, expression) {
-        return is_supported_numeric_argument(value_type);
-    }
-    let (is_valid, has_field, has_literal) = _numeric_literal_argument_shape(ast, expression);
-    is_valid
-        && has_field
-        && has_literal
-        && (_is_builtin(value_type, "Int") || _is_builtin(value_type, "Float"))
+    is_supported_sum_argument(value_type) && is_field_arithmetic(ast, expression)
 }
 
-/// py: `semantic/aggregates.py:1056` — (valid, has direct field leaf, has Int/Float literal leaf).
+/// Whether the argument is arithmetic of fields, or of fields and number literals.
+pub(super) fn is_field_arithmetic(ast: &Ast, expression: Expr) -> bool {
+    if _is_field_only_numeric_shape(ast, expression) {
+        return true;
+    }
+    let (is_valid, has_field, has_literal) = _numeric_literal_argument_shape(ast, expression);
+    is_valid && has_field && has_literal
+}
+
+/// Check the expression a numeric aggregate suggestion would read under a let name.
+/// A deviation or variance adds Float around an exact number, but not around a Float.
+pub(super) fn numeric_way(
+    ast: &Ast,
+    expression: Expr,
+    lets: Option<&IndexMap<String, Expr>>,
+    name: &str,
+    of: &str,
+) -> bool {
+    if !_known_expression(expression) {
+        return false;
+    }
+    if matches!(name, "sum" | "avg") {
+        return accepts_argument_form(&mut ast.clone(), name, expression, lets);
+    }
+    (of != "Float" || reads_float_conversion(ast, "stddev", expression, lets))
+        && takes_form(ast, expression, lets, None)
+}
+
+/// Whether `sum` takes the form of this argument, its `let` names read as their values, and the
+/// aggregate `conditional_of` that of a conditional: a refusal names a way with this form.
+fn takes_form(
+    ast: &Ast,
+    expression: Expr,
+    lets: Option<&IndexMap<String, Expr>>,
+    conditional_of: Option<&str>,
+) -> bool {
+    let mut ast = ast.clone();
+    let read = lets.map_or(expression, |lets| {
+        _expand_let_references(&mut ast, expression, lets, &mut HashMap::new())
+    });
+    if let Some(name) = conditional_of {
+        return takes_conditional(&ast, name, read);
+    }
+    let (valid, field, _) = _numeric_literal_argument_shape(&ast, read);
+    valid && field
+}
+
+/// py: `semantic/aggregates.py:1056` — (valid, has direct field leaf, has number constant leaf).
 pub fn _numeric_literal_argument_shape(ast: &Ast, expression: Expr) -> (bool, bool, bool) {
+    literal_shape(ast, expression, &mut HashMap::new())
+}
+
+fn literal_shape(
+    ast: &Ast,
+    expression: Expr,
+    known: &mut Shapes<(bool, bool, bool)>,
+) -> (bool, bool, bool) {
     match expression {
         Expr::NameExpr(_) | Expr::DottedNameExpr(_) => (true, true, false),
         // `type(value) in {int, float}`: a bool is no int here.
@@ -1143,6 +1428,19 @@ pub fn _numeric_literal_argument_shape(ast: &Ast, expression: Expr) -> (bool, bo
             false,
             true,
         ),
+        Expr::CastExpr(id) if converts_to_float(ast, expression) => {
+            literal_shape(ast, ast.get(id).value, known)
+        }
+        // A Decimal constant, whose type is declared.
+        Expr::CastExpr(id) => {
+            let node = ast.get(id);
+            let decimal = ast.get(node.target).name == "Decimal";
+            (
+                decimal && constant_value(ast, node.value).is_some(),
+                false,
+                true,
+            )
+        }
         Expr::ParameterRefExpr(id) => (
             matches!(ast.get(id).type_name.as_str(), "Int" | "Float"),
             false,
@@ -1153,16 +1451,21 @@ pub fn _numeric_literal_argument_shape(ast: &Ast, expression: Expr) -> (bool, bo
             if !matches!(node.operator.as_str(), "+" | "-") {
                 return (false, false, false);
             }
-            _numeric_literal_argument_shape(ast, node.operand)
+            literal_shape(ast, node.operand, known)
         }
         Expr::BinaryExpr(id) => {
+            if let Some(&found) = known.get(&id) {
+                return found;
+            }
             let node = ast.get(id);
             if !matches!(node.operator.as_str(), "+" | "-" | "*") {
                 return (false, false, false);
             }
-            let left = _numeric_literal_argument_shape(ast, node.left);
-            let right = _numeric_literal_argument_shape(ast, node.right);
-            (left.0 && right.0, left.1 || right.1, left.2 || right.2)
+            let left = literal_shape(ast, node.left, known);
+            let right = literal_shape(ast, node.right, known);
+            let found = (left.0 && right.0, left.1 || right.1, left.2 || right.2);
+            known.insert(id, found);
+            found
         }
         _ => (false, false, false),
     }
@@ -1190,11 +1493,15 @@ pub fn is_supported_semantic_aggregate_argument(
     match function_name {
         COUNT_AGGREGATE_NAME => is_supported_count_argument(value_type),
         COUNT_DISTINCT_AGGREGATE_NAME => is_supported_count_distinct_argument(value_type),
-        SUM_AGGREGATE_NAME | AVG_AGGREGATE_NAME => is_supported_numeric_argument(value_type),
+        _ if GROUPING_FLAG_NAMES.contains(&function_name) => {
+            value_type.kind == ValueTypeKind::Known
+        }
+        SUM_AGGREGATE_NAME | AVG_AGGREGATE_NAME => is_supported_sum_argument(value_type),
         MIN_AGGREGATE_NAME | MAX_AGGREGATE_NAME => is_supported_extrema_argument(value_type),
         STRING_AGGREGATE_NAME => _is_builtin(value_type, "Text"),
         _ if FLOAT_STATISTIC_AGGREGATE_NAMES.contains(&function_name) => {
             is_supported_stddev_argument(value_type)
+                || interpolates(function_name) && _is_builtin(value_type, "Decimal")
         }
         _ if GROUP_TEST_AGGREGATE_NAMES.contains(&function_name) => _is_builtin(value_type, "Bool"),
         _ if ORDERED_VALUE_AGGREGATE_NAMES.contains(&function_name) => {
@@ -1207,6 +1514,134 @@ pub fn is_supported_semantic_aggregate_argument(
 /// py: `semantic/aggregates.py:1131`
 pub fn is_supported_stddev_argument(value_type: &ValueType) -> bool {
     _is_builtin(value_type, "Int") || _is_builtin(value_type, "Float")
+}
+
+/// Whether an aggregate interpolates between two values: `median` and `quantile`.
+#[must_use]
+pub fn interpolates(function_name: &str) -> bool {
+    matches!(
+        function_name,
+        MEDIAN_AGGREGATE_NAME | QUANTILE_AGGREGATE_NAME
+    )
+}
+
+/// The decimal places of a fraction, a number with a dot from 0.0 to 1.0, without the zeros at
+/// its end; None for any other literal.
+#[must_use]
+pub fn fraction_places(value: &LiteralValue) -> Option<i64> {
+    let LiteralValue::Decimal(number) = value else {
+        return None;
+    };
+    let (negative, digits, exponent) = number.as_tuple();
+    let one = PyDecimal::from_literal("1")?;
+    if negative == 1 || number.num_cmp(&one).is_gt() {
+        return None;
+    }
+    let zeros = digits.iter().rev().take_while(|digit| **digit == 0).count();
+    Some((-exponent - i64::try_from(zeros).ok()?).max(0))
+}
+
+/// The exact type of the call `expression`, a `median` or `quantile` of a Decimal of known digits;
+/// None for any other.
+#[must_use]
+pub fn quantile_digits(
+    ast: &Ast,
+    expression: Id<CallExpr>,
+    argument_type: &ValueType,
+) -> Option<Result<Computed, TooFine>> {
+    let digits = (argument_type.digits.0).filter(|_| _is_builtin(argument_type, "Decimal"))?;
+    Some(decimal_types::quantile(
+        digits,
+        quantile_places(ast, expression)?,
+    ))
+}
+
+pub(crate) fn quantile_places(ast: &Ast, expression: Id<CallExpr>) -> Option<i64> {
+    match semantic_aggregate_call_name(ast, Expr::CallExpr(expression))?.as_str() {
+        MEDIAN_AGGREGATE_NAME => Some(1),
+        QUANTILE_AGGREGATE_NAME => match ast.get(expression).arguments.get(1)? {
+            Expr::LiteralExpr(id) => fraction_places(&ast.get(*id).value),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The ways out of a `median` or a `quantile` of a Decimal whose digits its target does not hold,
+/// at a fraction of `places` decimal places, `written` in the source or that of a median: those
+/// after which the target `holds` the value at the fraction.
+pub fn fewer_digits(
+    value: DecimalType,
+    places: i64,
+    written: bool,
+    holds: impl Fn(DecimalType, i64) -> bool,
+) -> String {
+    let narrowed = DecimalType {
+        precision: value.scale + 1,
+        ..value
+    };
+    let rounded = Fraction {
+        core: Core::Value(value),
+        steps: Vec::new(),
+    };
+    let rounded = rounded.at(0, Rounding::HalfAwayFromZero);
+    let ways = [
+        (written && holds(value, 1)).then_some("write fewer digits in q"),
+        Some("convert the argument with Float(...)"),
+        (narrowed.precision < value.precision && holds(narrowed, places))
+            .then_some("select Decimal(x, p, s) with a smaller p in an earlier query"),
+        (rounded.is_ok_and(|rounded| holds(rounded.digits, places)))
+            .then_some("select round(x, n) with fewer decimal places in an earlier query"),
+    ];
+    let mut ways: Vec<_> = ways.into_iter().flatten().collect();
+    match ways.pop() {
+        Some(last) if !ways.is_empty() => format!("{}, or {last}", ways.join(", ")),
+        last => last.unwrap_or_default().to_owned(),
+    }
+}
+
+/// PIE-S2104 at the fraction of a `quantile` of a Decimal that a header parameter gives: the type
+/// of its result has the decimal places of the fraction.
+pub fn unknown_places_diagnostic(
+    ast: &Ast,
+    expression: Id<CallExpr>,
+    argument_type: &ValueType,
+) -> Option<Arc<Diagnostic>> {
+    let name = semantic_aggregate_call_name(ast, Expr::CallExpr(expression))?;
+    let fraction = *ast.get(expression).arguments.get(1)?;
+    (name == QUANTILE_AGGREGATE_NAME
+        && _is_builtin(argument_type, "Decimal")
+        && matches!(fraction, Expr::ParameterRefExpr(_)))
+    .then(|| {
+        _diagnostic(
+            ast,
+            fraction,
+            "PIE-S2104",
+            "Invalid arguments for aggregate quantile: no parameter gives q for a Decimal, whose result has the \
+             decimal places of q; write a literal",
+            None,
+        )
+    })
+}
+
+/// `result`, the type of the aggregate `expression`, with the digits of a `quantile` of a Decimal,
+/// which its fraction tells.
+#[must_use]
+pub fn with_quantile_digits(
+    ast: &Ast,
+    expression: Id<CallExpr>,
+    argument_type: Option<&ValueType>,
+    result: Arc<ValueType>,
+) -> Arc<ValueType> {
+    let Some(digits) = argument_type.and_then(|value| quantile_digits(ast, expression, value))
+    else {
+        return result;
+    };
+    // A result of more places than a value holds is refused where it is typed
+    // (`aggregate_too_fine`).
+    let digits = digits.map_or(decimal_types::NULL, |computed| computed.digits);
+    let flag = argument_type.is_some_and(|value| value.digits.1);
+    crate::semantic::expressions::_with_digits(result, decimal_types::Digits(Some(digits), flag))
 }
 
 /// py: `semantic/aggregates.py:1138` — PIE-S2104 at the fraction of a
@@ -1224,8 +1659,8 @@ pub fn quantile_fraction_diagnostic(
         return None;
     }
     let fraction = arguments[1];
-    let float = match fraction {
-        Expr::LiteralExpr(id) => ast.get(id).value.binary64(),
+    let value = match fraction {
+        Expr::LiteralExpr(id) => Some(&ast.get(id).value),
         Expr::ParameterRefExpr(id)
             if ast.get(id).type_name == "Float"
                 && ast.get(id).nullability == Nullability::NotNull =>
@@ -1235,8 +1670,14 @@ pub fn quantile_fraction_diagnostic(
         _ => None,
     };
     let parameter = matches!(fraction, Expr::ParameterRefExpr(_));
-    let message = match float {
-        Some(value) if (0.0..=1.0).contains(&value) => return None,
+    let admitted = match value {
+        Some(LiteralValue::Float(value)) => (0.0..=1.0).contains(value),
+        value => value.is_some_and(|value| fraction_places(value).is_some()),
+    };
+    if admitted {
+        return None;
+    }
+    let message = match value.and_then(LiteralValue::binary64) {
         Some(value) => format!(
             "Invalid arguments for aggregate quantile: q {} is outside 0.0 to 1.0; write a fraction such as 0.9 for \
              the 90th percentile",
@@ -1245,8 +1686,8 @@ pub fn quantile_fraction_diagnostic(
         None if parameter => {
             "Invalid arguments for aggregate quantile: a parameter gives q only where it is declared `Float`".to_owned()
         }
-        None => "Invalid arguments for aggregate quantile: q must be a Float literal from 0.0 to 1.0, written in \
-                 the call, such as quantile(x, 0.9)"
+        None => "Invalid arguments for aggregate quantile: q must be a number with a dot from 0.0 to 1.0, or a \
+                 `let` of one, such as quantile(x, 0.9)"
             .to_owned(),
     };
     Some(_diagnostic(ast, fraction, "PIE-S2104", &message, None))
@@ -1263,25 +1704,35 @@ pub fn aggregate_result_value_type(
             Some(t) => is_supported_count_argument(t).then(|| COUNT_VALUE_TYPE.clone()),
         };
     }
-    let argument_type = argument_type.filter(|t| is_supported_numeric_argument(t))?;
+    let argument_type = argument_type.filter(|t| is_supported_sum_argument(t))?;
+    // A sum over no rows is 0 (`sum_over_nothing`), and an average over none is None.
+    let nullability = match function_name {
+        SUM_AGGREGATE_NAME => EffectiveNullability::NonNull,
+        _ => EffectiveNullability::Nullable,
+    };
     match function_name {
-        SUM_AGGREGATE_NAME if _is_builtin(argument_type, "Int") => {
-            Some(INT_NULLABLE_VALUE_TYPE.clone())
+        SUM_AGGREGATE_NAME | AVG_AGGREGATE_NAME if _is_builtin(argument_type, "Duration") => {
+            Some(builtin("Duration", nullability))
         }
-        SUM_AGGREGATE_NAME if _is_builtin(argument_type, "Decimal") => {
-            let digits = argument_type
-                .digits
-                .0
-                .map(|value| crate::semantic::decimal_types::sum(value).digits);
+        SUM_AGGREGATE_NAME if _is_builtin(argument_type, "Int") => {
+            Some(builtin("Int", nullability))
+        }
+        SUM_AGGREGATE_NAME | AVG_AGGREGATE_NAME if _is_builtin(argument_type, "Decimal") => {
+            let average = function_name == AVG_AGGREGATE_NAME;
+            let digits = argument_type.digits.0.and_then(|value| {
+                if average {
+                    Some(unrounded(Core::Average(value)).ok()?.digits)
+                } else {
+                    Some(decimal_types::sum(value).digits)
+                }
+            });
+            // A total of rounded quotients is exact.
             Some(crate::semantic::expressions::_with_digits(
-                DECIMAL_NULLABLE_VALUE_TYPE.clone(),
-                crate::semantic::decimal_types::Digits(digits),
+                builtin("Decimal", nullability),
+                decimal_types::Digits(digits, average),
             ))
         }
-        AVG_AGGREGATE_NAME if _is_builtin(argument_type, "Decimal") => {
-            Some(DECIMAL_NULLABLE_VALUE_TYPE.clone())
-        }
-        SUM_AGGREGATE_NAME | AVG_AGGREGATE_NAME => Some(FLOAT_NULLABLE_VALUE_TYPE.clone()),
+        SUM_AGGREGATE_NAME | AVG_AGGREGATE_NAME => Some(builtin("Float", nullability)),
         _ => None,
     }
 }
@@ -1296,6 +1747,14 @@ pub fn semantic_aggregate_result_value_type(
             .filter(|t| _is_builtin(t, "Text"))
             .map(|_| _TEXT_VALUE_TYPE.clone());
     }
+    if GROUPING_FLAG_NAMES.contains(&function_name) {
+        let flag = if function_name == "grouping" {
+            &BOOL_VALUE_TYPE
+        } else {
+            &COUNT_VALUE_TYPE
+        };
+        return Some(Arc::clone(flag));
+    }
     if AGGREGATE_NAMES.contains(&function_name) {
         return aggregate_result_value_type(function_name, argument_type);
     }
@@ -1306,8 +1765,15 @@ pub fn semantic_aggregate_result_value_type(
     }
     if FLOAT_STATISTIC_AGGREGATE_NAMES.contains(&function_name) {
         return argument_type
-            .filter(|t| is_supported_stddev_argument(t))
-            .map(|_| FLOAT_NULLABLE_VALUE_TYPE.clone());
+            .filter(|t| is_supported_semantic_aggregate_argument(function_name, t))
+            .map(|t| {
+                if _is_builtin(t, "Decimal") {
+                    // Its digits are `with_quantile_digits`'s.
+                    DECIMAL_NULLABLE_VALUE_TYPE.clone()
+                } else {
+                    FLOAT_NULLABLE_VALUE_TYPE.clone()
+                }
+            });
     }
     if ORDERED_VALUE_AGGREGATE_NAMES.contains(&function_name) {
         // The value at one member row: of a grouped query, whose groups each
@@ -1358,6 +1824,39 @@ pub fn generator_aggregate_result_value_type(
         return Some(BOOL_VALUE_TYPE.clone());
     }
     None
+}
+
+/// Whether a `sum` can find nothing to add.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SumOverNothing {
+    /// It always has a value to add.
+    Bare,
+    /// It can find none, and is 0 of its type then (V5-27).
+    OrZero,
+}
+
+/// The one rule for a `sum` in a query, a group, a window, a measure and a subtotal: `never_none`
+/// says that its argument is None in no row, and `has_row` that there is always a row, as in a group
+/// of a `group by` with a key and in a window frame that holds its current row.
+#[must_use]
+pub fn sum_over_nothing(never_none: bool, has_row: bool) -> SumOverNothing {
+    if never_none && has_row {
+        SumOverNothing::Bare
+    } else {
+        SumOverNothing::OrZero
+    }
+}
+
+/// What an aggregate of a measure is where no row gives it a value, `None` for None: a sum of no
+/// rows is 0, as in Python.
+#[must_use]
+pub fn value_over_no_rows(function_name: &str) -> Option<&'static str> {
+    match function_name {
+        COUNT_AGGREGATE_NAME | COUNT_DISTINCT_AGGREGATE_NAME | SUM_AGGREGATE_NAME => Some("0"),
+        "any" => Some("false"),
+        "all" => Some("true"),
+        _ => None,
+    }
 }
 
 /// py: `semantic/aggregates.py:1268`
@@ -1459,26 +1958,43 @@ pub fn wrong_arity_diagnostic(ast: &Ast, expression: Id<CallExpr>) -> Arc<Diagno
     } else {
         String::new()
     };
-    _diagnostic(
+    let refusal = _diagnostic(
         ast,
         Expr::CallExpr(expression),
         "PIE-S2309",
         &format!("Aggregate function {name} expects {expected} arguments, got {count}{hint}"),
         None,
-    )
+    );
+    // Python's `sum(xs, 0)`.
+    let from_zero = || {
+        let start = ast.get(expression).arguments[1];
+        written_operand(ast, start).is_some_and(|start| start == "0" || start == "0.0")
+    };
+    let way = (name == SUM_AGGREGATE_NAME && count == 2 && from_zero())
+        .then(|| {
+            let written = written_name(ast, ast.get(expression).arguments[0]);
+            python_words::way(Kind::Operator, "sum start", "", &[written]).map(|way| way.text)
+        })
+        .flatten();
+    with_way(refusal, way)
 }
 
 /// py: `semantic/aggregates.py:1353`
 pub fn deferred_composition_diagnostic(ast: &Ast, expression: Expr) -> Arc<Diagnostic> {
-    let name = first_aggregate_name(ast, expression);
+    let name = first_call(ast, expression, aggregates_rows).map_or_else(
+        || first_aggregate_name(ast, expression),
+        |aggregate| callee_name(ast, aggregate),
+    );
+    let Some(form) = refused_output_form(ast, expression) else {
+        // A later query has no type for it either.
+        let message = format!("Pietto finds no type for an output that computes over {name}()");
+        return _diagnostic(ast, expression, "PIE-S2310", &message, None);
+    };
     _diagnostic(
         ast,
         expression,
         "PIE-S2310",
-        &format!(
-            "Aggregate composition requires scalar calls or arithmetic over direct aggregates, group keys and \
-             literals; invalid composition around {name}()"
-        ),
+        &format!("An output that computes over {name}() cannot hold {form}"),
         Some(&format!(
             "select the {name}() under a name in one query, then compute with that name in another that reads it \
              with `from`"
@@ -1506,8 +2022,8 @@ pub fn mixed_projection_diagnostic(ast: &Ast, expression: Expr) -> Arc<Diagnosti
         "PIE-S2312",
         "Aggregate projections cannot be mixed with non-aggregate projections without GROUP BY",
         Some(
-            "group by the other fields, or select only aggregates here and add the other columns, such as a \
-             constant, in another query that reads this one with `from`",
+            "group by the other fields, or select only aggregates here and add the other columns in another \
+             query that reads this one with `from`",
         ),
     )
 }
@@ -1524,18 +2040,15 @@ pub fn aggregate_alias_required_diagnostic(ast: &Ast, expression: Id<CallExpr>) 
     )
 }
 
-fn with_suggestion(diagnostic: Arc<Diagnostic>, suggestion: String) -> Arc<Diagnostic> {
-    let mut diagnostic = Arc::unwrap_or_clone(diagnostic);
-    diagnostic.suggestion = Some(suggestion.into());
-    Arc::new(diagnostic)
-}
-
-/// py: `semantic/aggregates.py:1410` — a direct aggregate field argument with an unsupported type.
+/// py: `semantic/aggregates.py:1410` — an aggregate argument of an unsupported type `actual`, which
+/// the message names as `shown`, over the rows of `row`, which are none of a JOIN.
 pub fn wrong_argument_type_diagnostic(
     ast: &Ast,
     expression: Id<CallExpr>,
-    actual_name: &str,
-    hint: bool,
+    shown: &str,
+    actual: &ValueType,
+    lets: Option<&IndexMap<String, Expr>>,
+    row: Option<&RowSchema>,
 ) -> Arc<Diagnostic> {
     let name = callee_name(ast, expression);
     let call = Expr::CallExpr(expression);
@@ -1553,12 +2066,12 @@ pub fn wrong_argument_type_diagnostic(
                     ),
                     None,
                 ),
-                _group_test_body_hint(ast, generator, Some(actual_name)),
+                _group_test_body_hint(ast, generator, Some(&actual.resolved_type.name)),
             );
         }
         let binder = &node.binding_name;
         let suggestion = match node.body {
-            Expr::NameExpr(body) if actual_name == "Bool" => Some(format!(
+            Expr::NameExpr(body) if _is_builtin(actual, "Bool") => Some(format!(
                 "count with `sum(1 for {binder} in group if {binder}.{})`",
                 ast.get(body).name
             )),
@@ -1569,7 +2082,7 @@ pub fn wrong_argument_type_diagnostic(
             call,
             "PIE-S2314",
             &format!(
-                "Aggregate function {name} of a generator adds an Int field of {binder}, got {actual_name}"
+                "Aggregate function {name} of a generator adds an Int field of {binder}, got {shown}"
             ),
             suggestion.as_deref(),
         );
@@ -1579,42 +2092,75 @@ pub fn wrong_argument_type_diagnostic(
     } else if name == COUNT_DISTINCT_AGGREGATE_NAME
         || ORDERED_VALUE_AGGREGATE_NAMES.contains(&name.as_str())
     {
-        "Bool, Int, Float, Decimal, Text, Date, Timestamp, or UUID"
+        "Bool, Int, Float, Decimal, Text, Date, Timestamp, Duration, Instant, or UUID"
     } else if [MIN_AGGREGATE_NAME, MAX_AGGREGATE_NAME].contains(&name.as_str()) {
-        "Int, Float, Decimal, Date, or Timestamp"
+        "Int, Float, Decimal, Date, Timestamp, Duration, or Instant"
+    } else if interpolates(&name) {
+        "Int, Float or Decimal"
     } else if FLOAT_STATISTIC_AGGREGATE_NAMES.contains(&name.as_str()) {
         "Int or Float"
     } else {
-        "Int, Float, or Decimal"
+        "Int, Float, Decimal, or Duration"
     };
+    let argument = ast.get(expression).arguments.first().copied();
     // The field a direct argument reads, bare or qualified (`sales.paid`).
-    let field = match ast.get(expression).arguments.first() {
-        Some(Expr::NameExpr(id)) => Some(ast.get(*id).name.clone()),
-        Some(Expr::DottedNameExpr(id)) => ast.get(*id).parts.last().cloned(),
+    let field = match argument.map(|argument| as_written(ast, argument)) {
+        Some(Expr::NameExpr(id)) => Some(ast.get(id).name.clone()),
+        Some(Expr::DottedNameExpr(id)) => ast.get(id).parts.last().cloned(),
         _ => None,
     };
-    let mut suggestion = None;
-    if let Some(field) = field.filter(|_| hint && actual_name == "Bool") {
-        if name == SUM_AGGREGATE_NAME {
-            suggestion = Some(format!("count with `sum(1 for o in group if o.{field})`"));
-        } else if [MAX_AGGREGATE_NAME, MIN_AGGREGATE_NAME].contains(&name.as_str()) {
+    let argument_way = |word: &str| {
+        // `first` reads a field: a `let` of a computed value is none.
+        let computed = argument.is_some_and(|argument| {
+            matches!(argument, Expr::NameExpr(id) if lets
+                .and_then(|lets| lets.get(&ast.get(id).name))
+                .is_some_and(|value| written_name(ast, *value).is_none()))
+        });
+        let written = argument
+            .filter(|_| !computed)
+            .and_then(|argument| written_name(ast, argument));
+        let (key, source) = row
+            .and_then(|row| unique_key(ast, expression, row, written.as_deref()))
+            .unwrap_or_default();
+        let order = Order { key: &key, source };
+        ordered_way(Kind::Operator, word, "", &[written], order).map(|way| way.text)
+    };
+    let suggestion = match (name.as_str(), field) {
+        (SUM_AGGREGATE_NAME, Some(field)) if _is_builtin(actual, "Bool") => {
+            Some(format!("count with `sum(1 for o in group if o.{field})`"))
+        }
+        (MAX_AGGREGATE_NAME | MIN_AGGREGATE_NAME, Some(field)) if _is_builtin(actual, "Bool") => {
             let test = if name == MAX_AGGREGATE_NAME {
                 "any"
             } else {
                 "all"
             };
-            suggestion = Some(format!(
+            Some(format!(
                 "for a test of the group write `{test}(o.{field} for o in group)`"
-            ));
+            ))
         }
-    }
-    _diagnostic(
+        // `first` reads one source.
+        (MAX_AGGREGATE_NAME | MIN_AGGREGATE_NAME, _)
+            if _is_builtin(actual, "Text") && row.is_some_and(|row| !row.joined) =>
+        {
+            argument_way(&format!("{name} Text"))
+        }
+        ("avg", _) if _is_builtin(actual, "Bool") => argument_way("avg Bool"),
+        // The argument as written: after a JOIN its bare name can be of two inputs.
+        _ if expected == "Int or Float" && _is_builtin(actual, "Decimal") => argument
+            .filter(|argument| takes_form(ast, *argument, lets, None))
+            .and_then(|argument| expression_text(ast, argument, None))
+            .map(|written| format!("compute it in Float with `{name}(Float({written}))`")),
+        _ => None,
+    };
+    let refusal = _diagnostic(
         ast,
         call,
         "PIE-S2314",
-        &format!("Aggregate function {name} expects {expected} field argument, got {actual_name}"),
-        suggestion.as_deref(),
-    )
+        &format!("Aggregate function {name} expects {expected} field argument, got {shown}"),
+        None,
+    );
+    with_way(refusal, suggestion)
 }
 
 /// What PIE-S2315 knows of the argument it refuses, which decides the way it names: a value
@@ -1623,7 +2169,7 @@ pub fn wrong_argument_type_diagnostic(
 pub enum RefusedArgument<'a> {
     /// The argument has this canonical type.
     Typed(&'a ValueType),
-    /// The argument has no result type, such as a `/` that reads a Decimal; the types of its
+    /// The argument has no result type, such as a `Decimal` times a `Float`; the types of its
     /// parts, where known, with the expansions of the aliases they name, tell why.
     Untyped(
         Option<&'a IndexMap<Expr, Arc<ValueType>>>,
@@ -1635,13 +2181,14 @@ pub enum RefusedArgument<'a> {
 
 /// py: `semantic/aggregates.py:1490` — an aggregate argument expression deferred beyond the MVP.
 /// `lets` are the query's `let` values, which a `sum` or `avg` argument reads in place of their
-/// names (PL.48 (1)), so that the way it names is the same for every spelling.
+/// names (PL.48 (1)), so that the way it names is the same for every spelling; with
+/// `single_known_input`, `min` and `max` take what a `sum` does (`accepts_projection_argument`).
 pub fn deferred_argument_expression_diagnostic(
     ast: &Ast,
     expression: Id<CallExpr>,
-    hint: bool,
     argument: RefusedArgument<'_>,
     lets: Option<&IndexMap<String, Expr>>,
+    single_known_input: bool,
 ) -> Arc<Diagnostic> {
     let name = callee_name(ast, expression);
     let call = Expr::CallExpr(expression);
@@ -1679,24 +2226,30 @@ pub fn deferred_argument_expression_diagnostic(
                 node.binding_name
             ),
             Some(&format!(
-                "select `{field} = {field} if <test> else None` in one query, then `{name}({field})` in another that \
-                 reads it with `from`"
+                "write the test in the argument: `{name}({field} if test else None)`, which leaves the other rows out"
             )),
         );
     }
     let arguments = &ast.get(expression).arguments;
-    let conditional = arguments.len() == 1 && matches!(arguments[0], Expr::ConditionalExpr(_));
-    let mut suggestion = (hint && conditional && name == COUNT_AGGREGATE_NAME)
-        .then(|| "write `sum(1 for o in group if ...)`".to_owned());
-    let message = if [SUM_AGGREGATE_NAME, AVG_AGGREGATE_NAME].contains(&name.as_str()) {
+    let hops = lets.map_or(0, IndexMap::len);
+    let conditional = arguments.len() == 1
+        && CONDITIONAL_AGGREGATE_NAMES.contains(&name.as_str())
+        && matches!(
+            _let_read(ast, arguments[0], lets, hops).0,
+            Expr::ConditionalExpr(_)
+        );
+    let mut suggestion = None;
+    let extremum = [MIN_AGGREGATE_NAME, MAX_AGGREGATE_NAME].contains(&name.as_str());
+    let sums = [SUM_AGGREGATE_NAME, AVG_AGGREGATE_NAME].contains(&name.as_str())
+        || extremum && single_known_input && !conditional;
+    let statistic = FLOAT_STATISTIC_AGGREGATE_NAMES.contains(&name.as_str());
+    let counts = name == COUNT_AGGREGATE_NAME;
+    let message = if sums || conditional || statistic || counts {
         // The rule of `_is_supported_sum_avg_numeric_expression_shape`, as written, and the
-        // ways past it that the argument can take: fields alone (also in a def) only for
-        // fields joined by `+`, `-` and `*`, a staged column only for a typed value. A
-        // generator sums only an Int field, and a MySQL single file no field, so a conditional
-        // is staged too, and the sum of its staged `x if test else None` skips the None rows;
-        // a None alone has no way.
-        let hops = lets.map_or(0, IndexMap::len);
-        if let [value] = arguments.as_slice()
+        // ways past it that the argument can take: a staged column only for a typed value, and
+        // that of `x if test else None` skips the None rows; a None alone has no way.
+        if let [value, rest @ ..] = arguments.as_slice()
+            && (rest.is_empty() || interpolates(&name))
             && !is_null_literal(ast, _let_read(ast, *value, lets, hops).0)
         {
             let staged = format!(
@@ -1721,34 +2274,158 @@ pub fn deferred_argument_expression_diagnostic(
                                  that reads it with `from`, which skips the None rows"
                             )
                         }
-                        _ if _fields_joined(ast, *value, lets, hops) == (true, true) => format!(
-                            "write it as fields joined by `+`, `-` and `*` alone, such as `{name}(p - p * d)` \
-                             for `{name}(p * (1 - d))`, also in a def over the fields, or {staged}"
-                        ),
                         _ => staged,
                     })
                 }
                 RefusedArgument::Untyped(types, type_expansions) => {
                     let cause = types.and_then(|types| {
-                        _untyped_cause(ast, *value, types, type_expansions, lets, hops)
+                        let followed = &mut HashSet::new();
+                        _untyped_cause(ast, &name, *value, types, type_expansions, lets, followed)
                     });
-                    Some(format!(
-                        "{}, and no {name} of it exists yet",
-                        cause.as_deref().unwrap_or("the argument has no type")
-                    ))
+                    // `count_distinct` takes no `Float(...)` in a conditional.
+                    let direct = || {
+                        let conditional_of = conditional.then_some(name.as_str());
+                        (sums || conditional && name != COUNT_DISTINCT_AGGREGATE_NAME)
+                            && takes_form(ast, *value, lets, conditional_of)
+                    };
+                    Some(match cause {
+                        None if always_none_branch(ast, *value, lets).is_some() => {
+                            ALWAYS_NONE.to_owned()
+                        }
+                        Some((cause, Some((way, true)))) if direct() => {
+                            format!("{cause}; write {way}")
+                        }
+                        Some((cause, Some((way, _)))) => {
+                            format!("{cause}; write {way} and {staged}")
+                        }
+                        cause => format!(
+                            "{}, and no {name} of it exists yet",
+                            cause.map_or("the argument has no type".to_owned(), |(cause, _)| cause)
+                        ),
+                    })
                 }
             };
         }
-        format!(
-            "Aggregate function {name} takes a field, or fields joined by `+`, `-` and `*`, of an Int, Float or Decimal \
-             type; a number literal may join them only in an Int or Float result"
-        )
+        if sums {
+            let types = if extremum {
+                "Int, Float, Decimal, Date, Timestamp, Duration or Instant"
+            } else {
+                "Int, Float, Decimal or Duration"
+            };
+            format!(
+                "Aggregate function {name} takes a field, fields and number literals joined by `+`, `-` and `*`, \
+                 `Float(...)` of these, or a conditional of these, of an {types} type"
+            )
+        } else if statistic {
+            format!("Aggregate function {name} takes a field or `Float(...)`")
+        } else if counts {
+            // The rule of `_count_expression_shape`.
+            "Aggregate function count takes a field, fields and constants joined by `+`, `-`, `*`, `%`, `and` \
+             and `or`, `lower(...)`, `trim(...)` or `len(...)` of these, or a conditional of these"
+                .to_owned()
+        } else {
+            let arithmetic = if name == COUNT_DISTINCT_AGGREGATE_NAME {
+                ""
+            } else {
+                "arithmetic of them, "
+            };
+            format!(
+                "Aggregate function {name} takes a conditional that reads a field and whose values are fields, \
+                 {arithmetic}constants or None"
+            )
+        }
     } else {
         format!(
             "Aggregate function {name} requires a direct field argument; expression arguments are not supported yet"
         )
     };
     _diagnostic(ast, call, "PIE-S2315", &message, suggestion.as_deref())
+}
+
+/// What a project says where [`always_none_branch`] finds a value.
+pub const ALWAYS_NONE: &str = "a value that is None in every row has no type here: write `None` itself in the \
+     conditional that takes it";
+
+/// The first value of a conditional within `expression` that is None in every row without being
+/// the word `None`: a `let` name of it, or another conditional of nothing else.
+#[must_use]
+pub fn always_none_branch(
+    ast: &Ast,
+    expression: Expr,
+    lets: Option<&IndexMap<String, Expr>>,
+) -> Option<Expr> {
+    let empty = IndexMap::new();
+    let lets = lets.unwrap_or(&empty);
+    let mut followed = HashSet::new();
+    let mut pending = vec![expression];
+    while let Some(node) = pending.pop() {
+        if let Expr::ConditionalExpr(id) = node {
+            let node = ast.get(id);
+            let none = |value: &Expr| {
+                !is_null_literal(ast, *value)
+                    && crate::semantic::expressions::_reads_only_null(ast, *value, lets)
+            };
+            if let Some(found) = [node.when_true, node.when_false].into_iter().find(none) {
+                return Some(found);
+            }
+        }
+        if let Expr::NameExpr(id) = node
+            && let Some(value) = lets.get(&ast.get(id).name)
+            && followed.insert(*value)
+        {
+            pending.push(*value);
+        }
+        pending.extend(child_expressions(ast, node).into_iter().rev());
+    }
+    None
+}
+
+/// The refusal of an argument over the rows of a JOIN, or of one relation.
+#[must_use]
+pub fn deferred_argument(joined: bool) -> DeferredArgument {
+    if joined {
+        deferred_joined_argument_diagnostic
+    } else {
+        deferred_argument_expression_diagnostic
+    }
+}
+
+pub type DeferredArgument = fn(
+    &Ast,
+    Id<CallExpr>,
+    RefusedArgument<'_>,
+    Option<&IndexMap<String, Expr>>,
+    bool,
+) -> Arc<Diagnostic>;
+
+/// The same over the rows of a JOIN, which can repeat the row that the second query would add.
+fn deferred_joined_argument_diagnostic(
+    ast: &Ast,
+    expression: Id<CallExpr>,
+    argument: RefusedArgument<'_>,
+    lets: Option<&IndexMap<String, Expr>>,
+    single_known_input: bool,
+) -> Arc<Diagnostic> {
+    let refusal = deferred_argument_expression_diagnostic(
+        ast,
+        expression,
+        argument,
+        lets,
+        single_known_input,
+    );
+    let staged = (refusal.suggestion.as_ref())
+        .and_then(|hint| hint.as_str())
+        .is_some_and(|hint| hint.contains("in one query"));
+    if !staged {
+        return refusal;
+    }
+    let mut refusal = Arc::unwrap_or_clone(refusal);
+    let more = "; where a JOIN repeats the row, a query between the two groups by its key";
+    refusal.message.push_str(more);
+    if let Some(hint) = &mut refusal.suggestion {
+        hint.push_str(more);
+    }
+    Arc::new(refusal)
 }
 
 /// `expression`, a `let` name read as its value, `hops` reads deep at most (a binding that reads
@@ -1769,59 +2446,37 @@ fn _let_read(
     }
 }
 
-/// Whether `expression` is fields joined by `+`, `-`, `*` and signs with number literals, each
-/// `let` name read as its value (`_numeric_literal_argument_shape`): whether it is, and whether
-/// it reads a field.
-fn _fields_joined(
-    ast: &Ast,
-    expression: Expr,
-    lets: Option<&IndexMap<String, Expr>>,
-    hops: usize,
-) -> (bool, bool) {
-    let (expression, hops) = _let_read(ast, expression, lets, hops);
-    match expression {
-        Expr::NameExpr(_) | Expr::DottedNameExpr(_) => (true, true),
-        Expr::LiteralExpr(id) => (
-            matches!(
-                ast.get(id).value,
-                LiteralValue::Int(_) | LiteralValue::Float(_) | LiteralValue::Decimal(_)
-            ),
-            false,
-        ),
-        Expr::ParameterRefExpr(id) => (
-            matches!(ast.get(id).type_name.as_str(), "Int" | "Float"),
-            false,
-        ),
-        Expr::UnaryExpr(id) if matches!(ast.get(id).operator.as_str(), "+" | "-") => {
-            _fields_joined(ast, ast.get(id).operand, lets, hops)
-        }
-        Expr::BinaryExpr(id) if matches!(ast.get(id).operator.as_str(), "+" | "-" | "*") => {
-            let node = ast.get(id);
-            let (left, right) = (
-                _fields_joined(ast, node.left, lets, hops),
-                _fields_joined(ast, node.right, lets, hops),
-            );
-            (left.0 && right.0, left.1 || right.1)
-        }
-        _ => (false, false),
-    }
-}
-
-/// Why an argument without a type has none, as PIE-S2105 says it outside an aggregate: the
-/// first part without a type whose operands have types that do not join, each `let` name
-/// without a type read as its value.
+/// Why an argument of the aggregate `name` without a type has none, as PIE-S2105 says it outside an
+/// aggregate: the first part without a type whose operands have types that do not join, each `let`
+/// name without a type read as its value; and what to write there: `Float(...)`, which may stand in
+/// an aggregate (true), or the calls of `times::refusal`, which may not, where the aggregate takes
+/// what they give.
 fn _untyped_cause(
     ast: &Ast,
+    name: &str,
     expression: Expr,
     types: &IndexMap<Expr, Arc<ValueType>>,
     type_expansions: Option<&crate::semantic::expressions::TypeExpansions>,
     lets: Option<&IndexMap<String, Expr>>,
-    hops: usize,
-) -> Option<String> {
+    followed: &mut HashSet<Expr>,
+) -> Option<(String, Option<(String, bool)>)> {
     let typed = |part: Expr| {
         types
             .get(&part)
-            .filter(|value_type| value_type.kind == ValueTypeKind::Known)
+            // The argument of a def that does not fit its parameter has no type in the body.
+            .filter(|value_type| {
+                value_type.kind == ValueTypeKind::Known
+                    && _fits_parameters(
+                        ast,
+                        part,
+                        value_type,
+                        &mut Vec::new(),
+                        type_expansions,
+                        false,
+                        None,
+                        None,
+                    )
+            })
             .map(|value_type| {
                 crate::semantic::expressions::_canonical_value_type(
                     ast,
@@ -1838,40 +2493,64 @@ fn _untyped_cause(
         return None;
     }
     if let Expr::NameExpr(id) = expression
-        && hops > 0
         && let Some(value) = lets.and_then(|lets| lets.get(&ast.get(id).name))
     {
-        return _untyped_cause(ast, *value, types, type_expansions, lets, hops - 1);
+        // A value read again has no cause, or the walk had ended.
+        return (followed.insert(*value))
+            .then(|| _untyped_cause(ast, name, *value, types, type_expansions, lets, followed))
+            .flatten();
     }
     if let Some(cause) = child_expressions(ast, expression)
         .into_iter()
-        .find_map(|child| _untyped_cause(ast, child, types, type_expansions, lets, hops))
+        .find_map(|child| _untyped_cause(ast, name, child, types, type_expansions, lets, followed))
     {
         return Some(cause);
     }
-    match expression {
+    let floated = |left: Expr, right: Expr| {
+        let names = [left, right].map(typed);
+        let exact = match names.each_ref().map(Option::as_deref) {
+            [Some("Decimal" | "Int"), Some("Float")] => left,
+            [Some("Float"), Some("Decimal" | "Int")] => right,
+            _ => return None,
+        };
+        if let Expr::BinaryExpr(_) = expression {
+            return expression_text(ast, expression, Some(exact))
+                .map(|form| (format!("`{form}`"), true));
+        }
+        let [converted, written] =
+            [Some(exact), None].map(|floated| expression_text(ast, exact, floated));
+        Some((format!("`{}` for `{}`", converted?, written?), true))
+    };
+    let cause = match expression {
         Expr::BinaryExpr(id) => {
             let node = ast.get(id);
             let (left, right) = (typed(node.left)?, typed(node.right)?);
             let pair = [left.as_str(), right.as_str()];
-            let temporal = pair
-                .into_iter()
-                .find(|name| matches!(*name, "Date" | "Timestamp"));
-            Some(if node.operator == "/" && pair.contains(&"Decimal") {
-                "a `/` that reads a Decimal has no result type".to_owned()
-            } else if matches!(node.operator.as_str(), "+" | "-" | "*")
-                && pair.contains(&"Decimal")
-                && pair.contains(&"Float")
-            {
-                // The rule of `+`, `-` and `*`; `%`, `and` and `or` have rules of their own.
-                format!(
-                    "{}, here {left} and {right}",
-                    crate::semantic::expressions::_DECIMAL_FLOAT
-                )
-            } else if let Some(temporal) =
+            let temporal = crate::semantic::times::refusal(&node.operator, &left, &right);
+            let mixed = pair.contains(&"Decimal") && pair.contains(&"Float");
+            let rule = match node.operator.as_str() {
+                "+" | "-" | "*" => Some(crate::semantic::expressions::_DECIMAL_FLOAT),
+                "/" | "%" => Some(crate::semantic::expressions::_DECIMAL_FLOAT_QUOTIENT),
+                _ => None,
+            };
+            Some(if let Some(rule) = rule.filter(|_| mixed) {
+                let cause = format!("{rule}, here {left} and {right}");
+                return Some((cause, floated(node.left, node.right)));
+            } else if let Some((rule, hint)) =
                 temporal.filter(|_| matches!(node.operator.as_str(), "+" | "-" | "*" | "/" | "%"))
             {
-                format!("a {temporal} takes no arithmetic (no {temporal} interval exists)")
+                // The way gives a time, but for `-` of two times, one of which may be a Text.
+                let time = |name: &&str| matches!(*name, "Date" | "Timestamp" | "Instant");
+                let apart = |name: &&str| time(name) || *name == "Text";
+                let gives_time =
+                    pair.iter().any(time) && !(node.operator == "-" && pair.iter().all(apart));
+                let takes = match name {
+                    "min" | "max" => true,
+                    "sum" | "avg" => !gives_time,
+                    _ => false,
+                };
+                let way = hint.strip_prefix("write ").filter(|_| takes);
+                return Some((rule, way.map(|way| (way.to_owned(), false))));
             } else {
                 format!("`{}` of {left} and {right} has no type", node.operator)
             })
@@ -1894,11 +2573,15 @@ fn _untyped_cause(
             let node = ast.get(id);
             let test = typed(node.condition)?;
             if test != "Bool" {
-                return Some(format!("the test of a conditional is {test}, not Bool"));
+                let cause = format!("the test of a conditional is {test}, not Bool");
+                return Some((cause, None));
             }
             let (left, right) = (typed(node.when_true)?, typed(node.when_false)?);
-            (left != right)
-                .then(|| format!("the branches of a conditional differ, here {left} and {right}"))
+            return (left != right).then(|| {
+                let cause =
+                    format!("the branches of a conditional differ, here {left} and {right}");
+                (cause, floated(node.when_true, node.when_false))
+            });
         }
         Expr::CastExpr(id) => {
             let node = ast.get(id);
@@ -1909,7 +2592,8 @@ fn _untyped_cause(
             ))
         }
         _ => None,
-    }
+    };
+    cause.map(|cause| (cause, None))
 }
 
 /// py: `semantic/aggregates.py:1541` — PIE-S2334 for a generator over an input row whose fields are not known.

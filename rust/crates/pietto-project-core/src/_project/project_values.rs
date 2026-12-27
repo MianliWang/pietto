@@ -6,12 +6,17 @@ use std::sync::Arc;
 
 use pietto_ast::ast_nodes::{Ast, Expr, Id, LiteralValue, Nullability, Span, ValuesRelationDef};
 use pietto_diag::errors::{Diagnostic, Severity, SourceLocation};
+use pietto_semantic::semantic::constant_numbers::ConstantNumber;
+use pietto_semantic::semantic::decimal_types::{DecimalType, Digits};
+use pietto_semantic::semantic::expressions::declaring_digits;
+use pyvalue::decimal::PyDecimal;
 use pyvalue::{PyError, PyErrorKind, PyInt};
 
 use crate::_project::model::{
     ProjectResolvedType, ProjectResolvedTypeKind, ProjectRowField, ProjectRowFieldNullability,
     ProjectRowResultRole, ProjectRowSchema,
 };
+use crate::_project::query_parameters::declared_decimal;
 
 /// py: `_project/project_values.py:29`
 pub const VALUES_MAX_ROWS: i64 = 1000;
@@ -20,8 +25,8 @@ pub const VALUES_MAX_ROWS: i64 = 1000;
 pub const VALUES_MAX_COLUMNS: i64 = 64;
 
 /// py: `_project/project_values.py:32` — the closed header type set, by name
-/// (`bool`, `int`, `float`, `str`).
-pub const _LITERAL_TYPES: [&str; 4] = ["Bool", "Int", "Float", "Text"];
+/// (`bool`, `int`, `float`, `Decimal`, `str`).
+pub const _LITERAL_TYPES: [&str; 5] = ["Bool", "Int", "Float", "Decimal", "Text"];
 
 /// py: `_project/project_values.py:38`
 pub const _INT_MIN: i64 = i64::MIN;
@@ -47,13 +52,15 @@ pub const CELL_TYPE: &str = "PIE-S2364";
 /// py: `_project/project_values.py:47`
 pub const LIMIT_EXCEEDED: &str = "PIE-S2365";
 
-/// py: `_project/project_values.py:49` — `bool | int | float | str | None`.
-/// `Int` is any Python int; kept rows only hold signed 64-bit values.
+/// py: `_project/project_values.py:49` — `bool | int | float | Decimal | str | None`.
+/// `Int` is any Python int; kept rows only hold signed 64-bit values, and Decimals with the
+/// scale of their column.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProjectValuesLiteral {
     Bool(bool),
     Int(PyInt),
     Float(f64),
+    Decimal(PyDecimal),
     Str(String),
     None,
 }
@@ -75,6 +82,8 @@ pub struct ProjectValuesColumn {
     pub position: i64,
     pub name: String,
     pub logical_type: String,
+    /// The precision and scale of a Decimal column; None for every other one.
+    pub decimal: Option<(i64, i64)>,
     pub nullable: bool,
     pub field: Arc<ProjectRowField>,
 }
@@ -87,9 +96,14 @@ impl ProjectValuesColumn {
         position: i64,
         name: &str,
         logical_type: &str,
+        decimal: Option<(i64, i64)>,
         nullable: bool,
     ) -> Result<Self, PyError> {
-        if position < 0 || name.is_empty() || !_LITERAL_TYPES.contains(&logical_type) {
+        if position < 0
+            || name.is_empty()
+            || !_LITERAL_TYPES.contains(&logical_type)
+            || decimal.is_some() != (logical_type == "Decimal")
+        {
             return Err(PyError {
                 kind: PyErrorKind::ValueError,
                 message: "VALUES column requires an admitted typed header.".to_owned(),
@@ -102,6 +116,10 @@ impl ProjectValuesColumn {
                 kind: ProjectResolvedTypeKind::Builtin,
                 symbol: None,
                 nested: None,
+                digits: Digits(
+                    decimal.map(|(precision, scale)| DecimalType { precision, scale }),
+                    false,
+                ),
             }),
             nullability: if nullable {
                 ProjectRowFieldNullability::Nullable
@@ -116,6 +134,7 @@ impl ProjectValuesColumn {
             position,
             name: name.to_owned(),
             logical_type: logical_type.to_owned(),
+            decimal,
             nullable,
             field,
         })
@@ -219,7 +238,7 @@ pub fn fixed_literal(ast: &Ast, expression: Expr) -> (bool, ProjectValuesLiteral
             LiteralValue::Int(value) => return (true, ProjectValuesLiteral::Int(value.clone())),
             LiteralValue::Float(value) => return (true, ProjectValuesLiteral::Float(*value)),
             LiteralValue::Decimal(value) => {
-                return (true, ProjectValuesLiteral::Float(value.to_f64()));
+                return (true, ProjectValuesLiteral::Decimal((**value).clone()));
             }
             LiteralValue::Str(value) => {
                 return (true, ProjectValuesLiteral::Str(value.to_string()));
@@ -239,8 +258,15 @@ pub fn fixed_literal(ast: &Ast, expression: Expr) -> (bool, ProjectValuesLiteral
                     let value = if minus { negated(value) } else { value.clone() };
                     return (true, ProjectValuesLiteral::Int(value));
                 }
-                if let Some(value) = literal.binary64() {
-                    let value = if minus { -value } else { value };
+                if let LiteralValue::Decimal(value) = literal {
+                    let (_, digits, exponent) = value.as_tuple();
+                    let digits: String = digits.iter().map(|d| char::from(b'0' + d)).collect();
+                    let value = PyDecimal::from_tuple(minus, &digits, exponent)
+                        .expect("a decimal's digits");
+                    return (true, ProjectValuesLiteral::Decimal(value));
+                }
+                if let LiteralValue::Float(value) = literal {
+                    let value = if minus { -value } else { *value };
                     return (true, ProjectValuesLiteral::Float(value));
                 }
             }
@@ -250,23 +276,54 @@ pub fn fixed_literal(ast: &Ast, expression: Expr) -> (bool, ProjectValuesLiteral
     (false, ProjectValuesLiteral::None)
 }
 
-/// py: `_project/project_values.py:157`
-#[must_use]
-pub fn _cell_matches(value: &ProjectValuesLiteral, column: &ProjectValuesColumn) -> bool {
-    let logical_type = match value {
-        ProjectValuesLiteral::None => return column.nullable,
-        ProjectValuesLiteral::Bool(_) => "Bool",
-        ProjectValuesLiteral::Int(_) => "Int",
-        ProjectValuesLiteral::Float(_) => "Float",
-        ProjectValuesLiteral::Str(_) => "Text",
-    };
-    if logical_type != column.logical_type {
-        return false;
-    }
+/// The exact value of a number cell; None for another cell, and past 65 digits.
+fn exact(value: &ProjectValuesLiteral) -> Option<ConstantNumber> {
     match value {
-        ProjectValuesLiteral::Int(_) => value.as_i64().is_some(),
-        ProjectValuesLiteral::Float(value) => value.is_finite(),
-        _ => true,
+        ProjectValuesLiteral::Int(value) => {
+            ConstantNumber::literal(&LiteralValue::Int(value.clone()))
+        }
+        ProjectValuesLiteral::Decimal(value) => {
+            ConstantNumber::literal(&LiteralValue::Decimal(value.clone().into()))
+        }
+        _ => None,
+    }
+}
+
+/// A cell as its column's type holds it (rule L4): in a Float column a number is the nearest
+/// binary64, and a Decimal column holds it exactly, with its own decimal places. None where the
+/// column does not hold the cell.
+#[must_use]
+pub fn _cell(
+    value: &ProjectValuesLiteral,
+    column: &ProjectValuesColumn,
+) -> Option<ProjectValuesLiteral> {
+    use ProjectValuesLiteral as L;
+    let float = |value: f64| value.is_finite().then_some(L::Float(value));
+    match (column.logical_type.as_str(), value) {
+        (_, L::None) => column.nullable.then_some(L::None),
+        ("Bool", L::Bool(_)) | ("Text", L::Str(_)) => Some(value.clone()),
+        ("Int", L::Int(_)) => value.as_i64().map(|_| value.clone()),
+        ("Float", L::Float(value)) => float(*value),
+        ("Float", L::Int(value)) => {
+            float(LiteralValue::Int(value.clone()).typed("Float").binary64()?)
+        }
+        // It keeps the sign of a negative zero.
+        ("Float", L::Decimal(value)) => float(value.to_f64()),
+        ("Decimal", L::Int(_) | L::Decimal(_)) => {
+            let (precision, scale) = column.decimal?;
+            let value = exact(value)?;
+            let places = usize::try_from(scale).ok()?;
+            let written = match value.misfit(precision, scale) {
+                None => value.at_scale(places)?.written()?,
+                Some(_) => return None,
+            };
+            let (negative, LiteralValue::Decimal(value)) = written else {
+                return None;
+            };
+            let text = format!("{}{}", if negative { "-" } else { "" }, value.format_f());
+            PyDecimal::from_literal(&text).map(L::Decimal)
+        }
+        _ => None,
     }
 }
 
@@ -309,12 +366,15 @@ pub fn _analyze(ast: &Ast, definition: Id<ValuesRelationDef>) -> ValuesAnalysis 
                 &format!("Duplicate VALUES column name '{}'.", column.name),
             ));
         }
-        if !_LITERAL_TYPES.contains(&declared.name.as_str()) || !declared.arguments.is_empty() {
+        let decimal = declared_decimal(ast, column.r#type);
+        if !_LITERAL_TYPES.contains(&declared.name.as_str())
+            || decimal.is_none() && (declared.name == "Decimal" || !declared.arguments.is_empty())
+        {
             diagnostics.push(_diagnostic(
                 &declared.span,
                 INVALID_COLUMN,
-                "VALUES column type must be Bool, Int, Float or Text, \
-                 optionally followed by '| None'.",
+                "VALUES column type must be Bool, Int, Float, Text or \
+                 Decimal(precision, scale), optionally followed by '| None'.",
             ));
             columns.push(None);
             continue;
@@ -325,6 +385,7 @@ pub fn _analyze(ast: &Ast, definition: Id<ValuesRelationDef>) -> ValuesAnalysis 
             position as i64,
             &column.name,
             &declared.name,
+            decimal,
             declared.nullability == Nullability::Nullable,
         )
         .expect("a parsed VALUES header column is admitted");
@@ -346,27 +407,40 @@ pub fn _analyze(ast: &Ast, definition: Id<ValuesRelationDef>) -> ValuesAnalysis 
             continue;
         }
         let mut values = Vec::new();
-        for (cell, column) in row.values.iter().zip(&columns) {
-            let (fixed, value) = fixed_literal(ast, *cell);
+        let headers = columns.iter().zip(&body.columns);
+        for (cell, (column, header)) in row.values.iter().zip(headers) {
+            let (fixed, mut value) = fixed_literal(ast, *cell);
             if !fixed {
                 diagnostics.push(_diagnostic(
                     expression_span(ast, *cell),
                     NOT_A_LITERAL,
                     "VALUES cells accept fixed literals only, not parameters or expressions.",
                 ));
-            } else if let Some(column) = column
-                && !_cell_matches(&value, column)
-            {
-                diagnostics.push(_diagnostic(
-                    expression_span(ast, *cell),
-                    CELL_TYPE,
-                    &format!(
-                        "VALUES cell does not match column '{}' declared {}{}.",
-                        column.name,
-                        column.logical_type,
-                        if column.nullable { " | None" } else { "" }
-                    ),
-                ));
+            } else if let Some(column) = column {
+                if let Some(held) = _cell(&value, column) {
+                    value = held;
+                } else {
+                    let (mut declared, mut needs) = (column.logical_type.clone(), None);
+                    if let Some((precision, scale)) = column.decimal {
+                        declared = format!("Decimal({precision}, {scale})");
+                        needs = exact(&value).and_then(|value| value.misfit(precision, scale));
+                    }
+                    let mut refusal = _diagnostic(
+                        expression_span(ast, *cell),
+                        CELL_TYPE,
+                        &format!(
+                            "VALUES cell does not match column '{}' declared {declared}{}{}.",
+                            column.name,
+                            if column.nullable { " | None" } else { "" },
+                            (needs.as_ref())
+                                .map_or_else(String::new, |needs| format!(": it {needs}")),
+                        ),
+                    );
+                    if let Some(needs) = needs {
+                        refusal = declaring_digits(ast, refusal, &needs, ast.get(*header).r#type);
+                    }
+                    diagnostics.push(refusal);
+                }
             }
             values.push(value);
         }

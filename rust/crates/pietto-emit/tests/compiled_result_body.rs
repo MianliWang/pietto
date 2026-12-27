@@ -146,7 +146,8 @@ fn stage_column(position: i64, name: &str, terminal: PlanRef, real: &Value) -> A
 
 fn plan_of(raw: &str) -> (Arc<CompiledSQLPlan>, Arc<CompiledSQLPlanVerification>) {
     let port = CompletionPortImpl;
-    let (description, _) = decode(raw.as_bytes()).expect("golden payload decodes");
+    let (description, _) =
+        decode(crate::recorded_orders::placed(raw).as_bytes()).expect("golden payload decodes");
     let root = CompiledProjectInput::new(Arc::new(description), Arc::new(Accepted)).expect("root");
     let completed = derive_compiled_semantics(&port, &root, &[], None).expect("derive");
     let ir = build_compiled_query_block_ir(&completed).expect("ir");
@@ -219,6 +220,7 @@ fn stand_ins(plan: &CompiledSQLPlan) -> (Arc<ScopeDefinition>, Arc<RowBody>) {
         aggregation: None,
         window: None,
         laterals: Vec::new(),
+        apart: None,
     });
     (definition, producer)
 }
@@ -329,7 +331,7 @@ fn summary(body: &RowResultBody, extra: &[Arc<CompiledIRReference>]) -> Vec<Stri
                     r(&i.r#use.as_ref().expect("a use").r#ref()),
                     r(&i.port.plan_ref()),
                     i.direction,
-                    i.nulls.as_deref().unwrap_or("None"),
+                    "None",
                     i.carrier
                 )
             })
@@ -395,6 +397,7 @@ fn cell(
         premises: Vec::new(),
         bindings: Vec::new(),
         origin_subjects: Default::default(),
+        access: Vec::new(),
         scalar_meaning: None,
         report: None,
     };

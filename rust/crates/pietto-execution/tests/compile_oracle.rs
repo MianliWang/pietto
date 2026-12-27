@@ -4,15 +4,20 @@
 //! exec baseline (`tests/fixtures/projects`). A compiled query is also exported, and its bundle
 //! loaded under its own records, a wrong pin, a wrong compatibility and less its last byte. A
 //! recorded export holds the compiled description, so the text of the live one is compared with it.
-//! The fixtures' MySQL facts hold the statement's optimizer hint, added by hand.
+//! 0.2.3 refused the bundle of a DuckDB or SQLite query, so its load is compared with the query.
+//! The fixtures' MySQL facts hold the statement's optimizer hint, added by hand; an emission that
+//! states a place of None is recorded from today's build.
 
 #[path = "common/projects.rs"]
 mod projects;
+#[path = "../../pietto-emit/tests/forge/recorded_orders.rs"]
+mod recorded_orders;
 #[path = "common/words.rs"]
 mod words;
 
+use pietto_exec::_project::project_public_execution as composition;
 use pietto_exec::py::ArtifactFields;
-use pietto_execution::execution::_errors::{Failure, failure};
+use pietto_execution::execution::_errors::{Failure, Raised, bundle_failure, failure};
 use pietto_execution::execution::{_query, _sqlite};
 use pietto_execution::py::{Instance, Value};
 use pietto_project_base::_project::project_compiled_schema::{
@@ -69,16 +74,9 @@ fn facts(f: &_sqlite::SQLiteExecutionFacts) -> Json {
                 f.max_characters.map_or(Json::Null, int),
             ])
         };
-        let key = |(positions, distinct): &(Vec<i64>, bool)| {
-            Json::Array(vec![
-                Json::Array(positions.iter().copied().map(int).collect()),
-                Json::Bool(*distinct),
-            ])
-        };
         Json::Array(vec![
             s(&t.name),
             Json::Array(t.fields.iter().map(|f| field(f)).collect()),
-            Json::Array(t.keys.iter().map(key).collect()),
         ])
     };
     Json::Array(vec![
@@ -88,8 +86,33 @@ fn facts(f: &_sqlite::SQLiteExecutionFacts) -> Json {
         Json::Array(f.uses.iter().copied().map(int).collect()),
         Json::Array(f.parameters.iter().map(triple).collect()),
         Json::Bool(f.joined),
-        Json::Bool(f.aggregated),
     ])
+}
+
+/// The recorded facts of a SQLite query hold every declared field, every key and whether the
+/// statement aggregates; an attempt's hold only the fields that it checks.
+fn facts_expectations(got: &[(&str, Json)], want: &mut [(&str, Json)]) {
+    let ([(_, Json::Array(got)), ..], [(_, Json::Array(want)), ..]) = (got, want) else {
+        return;
+    };
+    let (Some(Json::Array(got)), Some(Json::Array(want))) = (got.last(), want.last_mut()) else {
+        return;
+    };
+    let (Some(Json::Array(got)), Some(Json::Array(sources))) = (got.first(), want.first_mut())
+    else {
+        return;
+    };
+    for (got, source) in got.iter().zip(sources) {
+        let (Json::Array(got), Json::Array(source)) = (got, source) else {
+            panic!("a source")
+        };
+        source.pop();
+        let (Json::Array(got), Some(Json::Array(fields))) = (&got[1], source.last_mut()) else {
+            panic!("fields")
+        };
+        fields.retain(|field| got.contains(field));
+    }
+    want.pop();
 }
 
 /// A compiled or loaded query as the dump writes it.
@@ -127,13 +150,15 @@ fn rejected(f: &Failure) -> Json {
 }
 
 /// The frozen dump predates DuckDB's Decimal rules. The verified bytes follow the
-/// same plan as min(cost) with a sum and 38-digit result, or a same-type Date
+/// same plan as min(cost) with a sum and 31-digit result, or a same-type Date
 /// equality on the same ordinals with the original Decimal source contract.
 /// TA.a permits negation. Its verified output uses the same projection and
 /// ranges as negating TA.x, with the column and result contract of TA.a.
 /// RIGHT and INNER have equal byte lengths. The right join's verified bytes
 /// follow the live inner join with the new source hash and nullable left field.
 /// Only the two read sources enter this live contract.
+/// The other C22 cells, C23's `having` on a Timestamp and C26's parameter in `on` compute
+/// in stages; the generated forms judge the rows of such stages.
 /// Other affected documents change only the suggestions below. Their
 /// digests are computed independently by substituting in the old bytes.
 fn duckdb_expectations(input: &str, want: &mut Vec<(&str, Json)>) {
@@ -143,25 +168,30 @@ fn duckdb_expectations(input: &str, want: &mut Vec<(&str, Json)>) {
         return;
     };
     let sha = match cell {
-        "C22/A1" => "c6509d4d3581f58c237d0fdc3d329bf4c06f8c54e3ba57b3814ef4290b15a3d4",
-        "C22/A2" => "07e14cc965f3f57de32c6aa09941d6a325d249ecd13d8e28ce6d953066de401a",
+        "C22/A1" => "b5933fd352cc1be86dd5c0a6cc961341fa0f409bd94b0ec1f7e4e4bd4816f9e4",
+        "C22/A2" => "6593c02f9eca190904c48d9a656860a5a2681376ceb34898a2b4d86c8c14028c",
         // A3 gives both nested additions a BIGINT conversion before use.
-        "C22/A3" => "36773c3157610e57d87ee5b3807c7c8da37d1b0e7dcfa7a04ffad28108842020",
-        // A4 and B1 project as A3 does, over a stage whose filter reads the parameters.
+        "C22/A3" => "f1675b9a38ee02a59f8d9b63477882b067c2631409be9525f225ef2009e16cef",
         "C22/A4" => "e24e3fd9d8c598bc90539de6f3c8e1b8ed92def61411ed15f2dc5fe634b6f0e4",
         "C22/B1" => "fb40f14c14ced799dcf84a9a120c8deb773bbdcea82fbe572aa5ad1219d402f2",
         // T1's stage, read once, is inlined and selects only the fields read later.
-        "C22/T1" => "008d7fad52e379858cd5fcde7d116f91e98b7caf6e0d81226f7e745085a49d26",
+        "C22/T1" => "f53b83bc6b5e5838ec9983ad80ca8e6c26d38c31d8f174c245c79d11a36cb027",
         "C22/T2" => "bc9436a2d73e625c7a763fc72fa51e9bb9cb1b1849bf11f68f7866feb7562347",
-        "C22/T3" => "b52a04f286f60e3d90d54f89e7431ce7b6a6ca7a2eedb3c86267f4d6f72c88e2",
+        "C22/T3" => "db983c1afec95e67ed9471d3c7bc313a7d62c01dd9b79a19b4dfe8f21496434f",
         "C24/division-forward" => {
             "2237ba3fdb13ee4d95cc32d6ea2bc2601426c638cadd1fe51afe6da29eb36047"
         }
         "C23/field-beyond-38-digits-forward" => {
-            "68d206633bb1a457961af31e0494f697ebdcd5451f4a503238d1c4f52bfc1ae5"
+            "85b2980571483eb6f8760bb7ccfcc4db56b725f84efffd40d85cdda54616e7d9"
         }
         "C23/parameter-unread-forward" => {
             "9c108d103a64540fa96f0f46f49266e6ba257793fb7c9142601688f63f50a400"
+        }
+        "C23/T-separator-forward" => {
+            "5ea71c4911a4a2ae92974b5e862a237a655893285f96b120e3952d703fc8719d"
+        }
+        "C23/bad-date-forward" => {
+            "c45a7477197b6a19160852a86dda3f629b97fc4c54b4edf74c363ef23fbb044d"
         }
         "C24/inf-minus-inf-forward" => {
             "804d3aea2452c52c5ceb9ad41e0739420428d8ed472053204c79dbf149368510"
@@ -176,13 +206,16 @@ fn duckdb_expectations(input: &str, want: &mut Vec<(&str, Json)>) {
         "C24/int-param-forward" => {
             "b6d6f032c66cd1479f86ca2a39f8c803ca09c2d161819be73a0631eca7df16bf"
         }
-        "C24/mixed-forward" => "3b1dd95092fbc0bc23799f6668cb90797dc2ea5cb9bf766048a9829f9fd585c3",
-        // The refusal names the comparison itself, not its `where`.
+        "C24/mixed-forward" => "5683e6935cd249f79dbd74e01398ad69b38bb14ac605135320d7ed3ef0518978",
+        "C23/having-timestamp-forward" => {
+            "5a23cb8943be28b7e0aaaca4b677c8726bf66cc464a64b121847211dc9951985"
+        }
+        // Two Decimals without a common type compare as pairs; the statement gives ids 2, 6 and 7.
         "C23/wide-decimal-forward" => {
-            "619207d26d22fa030ebf7c8f16f5a3a2eb2c81fe3d055c78218d4ce3b8103308"
+            "7055055f12a7110bc966a5fc4d42c92f7fdf763e7cd42091c91d40fe9b6834dd"
         }
         "C23/sum-decimal-forward" => {
-            "58e2e826d602ed4e1483b2ab7aed9bd04eaf02b9b850e70806a90ee5e87db649"
+            "14892dd9cee8c4362a32dc6c53f09f9c8349eb5e3d140d6d64af89cabb7bdba6"
         }
         "C26/decimal-key-forward" => {
             "c531aa2519ea0a5560fa29cb9d0695cc60836b925419851ea3987f2c01d219af"
@@ -191,31 +224,31 @@ fn duckdb_expectations(input: &str, want: &mut Vec<(&str, Json)>) {
             "d4eee773b6f1f37a371b41be6de57a688414da6f85443d56aa4fdd0b4bd961a4"
         }
         "C26/right-join-nul-forward" => {
-            "d17a39a5135c4bcfef3dc1056a08b82fc70a91a7025a0d1f86f7bf9ca99e255c"
+            "6e84a623c7d147d0df4cabda0ee39f19ac05da5cbd6ddb645bfe04b54f02f6a8"
         }
         "C26/right-join-parameter-forward" => {
-            "4ef367a9967a1aa617bc5e224c0d7df881f263268b67146c264932c9c9db683c"
+            "1c2542dc0b01c0293c5cca55dd5d9263b6f71cf0d62eb6ff59268320954bd388"
         }
         _ => return,
     };
     let [("out", Json::Array(out))] = want.as_mut_slice() else {
         panic!("expected a refusal in the frozen dump")
     };
-    if !matches!(
+    if cell == "C23/bad-date-forward" {
+        // The check refuses a day that does not exist.
+        out[2] = s(sha);
+        out[3] = s(
+            "pietto.sql-emission.v1 BLOCKED\nmain.pietto:12:11 PIE-S2105 error: Invalid operands \
+             for operator ==: \"2024-02-30\" is no day: February 2024 has 29 days",
+        );
+        return;
+    }
+    if matches!(
         cell,
-        "C22/A3"
-            | "C22/A4"
-            | "C22/B1"
-            | "C22/T1"
-            | "C22/T2"
-            | "C24/division-forward"
-            | "C24/inf-minus-inf-forward"
-            | "C23/sum-decimal-forward"
-            | "C24/int-sign-forward"
-            | "C24/range-forward"
-            | "C24/int-param-forward"
-            | "C26/decimal-key-forward"
-            | "C26/right-join-forward"
+        "C23/T-separator-forward"
+            | "C23/field-beyond-38-digits-forward"
+            | "C23/parameter-unread-forward"
+            | "C26/right-join-nul-forward"
     ) {
         // Keep every blocker, position and hint beyond the changed wording.
         out[2] = s(sha);
@@ -226,29 +259,25 @@ fn duckdb_expectations(input: &str, want: &mut Vec<(&str, Json)>) {
         let hint = if cell.starts_with("C23/") {
             text.replace(
                 "Date and Timestamp fields",
-                "Date, Timestamp, UUID, Bytes and Json fields",
+                "Date, Timestamp, Instant, UUID, Bytes and Json fields",
             )
             .replace(
-                "filter_predicate_not_admitted (main.pietto:12:5)",
-                "filter_predicate_not_admitted (main.pietto:12:11)",
-            )
-        } else if cell.starts_with("C26/") {
-            text.replace(
-                "by inner or left joins on",
-                "by cross joins or by inner, left, right or full joins on",
+                "query parameters of the same type, and join",
+                "query parameters of the same type, or numbers of any two types, and join",
             )
             .replace(
-                "right, full and cross joins, other on conditions, Decimal join keys, windows, \
-                 qualify, distinct, set operations, relation lets and derived sources are not available on DuckDB",
-                "asof joins take a backward time test and optional equality keys, of matching Decimal \
-                 precision and scale. Try simple projections in each block of a window, \
-                 set operation or derived relation",
+                "and note is not None",
+                "and note is not None; write a value that is no column, literal or arithmetic between an exact number and a Float as two comparisons",
+            )
+            .replace(
+                "use the DuckDB storage and domain of the field's logical type",
+                "Give this field in the emission contract the storage of its column and a domain that fits the field's type, from the DuckDB column of docs/project-package.md#emission-contract-values. `pietto contract draft --replace NAME` writes the entry of a source again.",
             )
         } else {
-            text.replace(
-                "other computed values are not available on DuckDB",
-                "for a scalar projection use a supported call such as year(day) or len(note)",
-            )
+            // Stages take the JOIN, so only the NUL is refused.
+            let (status, blockers) = text.split_once('\n').expect("a status line");
+            let nul = blockers.rfind("blocker ").expect("a blocker");
+            format!("{status}\n{}", &blockers[nul..])
         };
         out[3] = s(&hint.replace(
             "declare non-null Int, Text, Bool, Float, Date, Timestamp or Decimal(p, s) parameters, p at \
@@ -259,9 +288,11 @@ fn duckdb_expectations(input: &str, want: &mut Vec<(&str, Json)>) {
         return;
     }
     let declared: &[(&str, &str)] = match cell {
+        "C22/A2" => &[("low", "Int")],
         "C22/A4" => &[("low", "Int"), ("label", "Text")],
         "C22/B1" => &[("min_amount", "Int")],
         "C24/int-param-forward" => &[("k", "Int")],
+        "C26/right-join-parameter-forward" => &[("m", "Int")],
         _ => &[],
     };
     let parameters = (declared.iter())
@@ -286,18 +317,92 @@ fn duckdb_expectations(input: &str, want: &mut Vec<(&str, Json)>) {
         s(sha),
         Json::Null,
     ];
+}
+
+/// The load of a DuckDB or SQLite query's bundle in place of the recorded refusal: the query itself
+/// without its document, then the refusals that a PostgreSQL query's bundle has.
+fn adapter_expectations(want: &mut Vec<(&str, Json)>) {
+    want.retain(|(key, _)| *key != "export");
+    let [("out", Json::Array(out))] = want.as_slice() else {
+        panic!("the compiled query alone")
+    };
+    if out[0] != s("query") {
+        return;
+    }
+    let mut loaded = out.clone();
+    loaded[1] = s("bundle");
+    loaded[11] = Json::Null;
+    let refused = |code, detail| {
+        rejected(&failure(
+            code,
+            Some(detail),
+            None,
+            None,
+            Some("CompiledError"),
+        ))
+    };
     want.push((
-        "export",
+        "load",
         Json::Array(vec![
-            s("request_rejected"),
-            s("PIE-R1004"),
-            s("QUERY_NOT_EXECUTABLE"),
-            s("bundle_dialect_not_admitted"),
-            Json::Null,
-            Json::Null,
-            Json::Null,
+            Json::Array(loaded),
+            refused("PIE-R1007", "bundle_pin_mismatch"),
+            refused("PIE-R1005", "accepted_compatibility_mismatch"),
+            refused("PIE-R1007", "bundle_pin_mismatch"),
         ]),
     ));
+}
+
+/// `sum(id)` without a declared range compiles since it is added in two halves; the recorded refusal
+/// asked for a range.
+fn sqlite_expectations(input: &str, want: &mut Vec<(&str, Json)>) {
+    if !input.contains("/sqlite_file/sum-unproved-") {
+        return;
+    }
+    let sql = "SELECT COALESCE(CASE WHEN SUM(`s0`.`id` >> 32) + (SUM(`s0`.`id` & 4294967295) >> 32) \
+         BETWEEN -2147483648 AND 2147483647 \
+         THEN (((SUM(`s0`.`id` >> 32) + (SUM(`s0`.`id` & 4294967295) >> 32)) << 32) \
+         | (SUM(`s0`.`id` & 4294967295) & 4294967295)) \
+         WHEN SUM(`s0`.`id` >> 32) IS NOT NULL THEN ABS(-9223372036854775807 - 1) END, 0) AS `s` \
+         FROM `main`.`orders` AS `s0`";
+    let array = Json::Array;
+    let id = array(vec![
+        s("id"),
+        s("Int"),
+        Json::Bool(false),
+        array(vec![int(i64::MIN), int(i64::MAX)]),
+        Json::Null,
+    ]);
+    let total = array(vec![s("s"), s("sqlite_integer"), Json::Bool(false)]);
+    *want = vec![(
+        "out",
+        array(vec![
+            s("query"),
+            s("live"),
+            s("main.pietto"),
+            s("query"),
+            s("result"),
+            s("sqlite"),
+            s("3.53.1"),
+            s("preserve"),
+            array(vec![]),
+            array(vec![]),
+            Json::Null,
+            s("93fd802284110b6d0adb21f0b681d8ee98f13814899cb9a890d9ea8c76b7e877"),
+            array(vec![
+                array(vec![array(vec![
+                    s("orders"),
+                    array(vec![id]),
+                    array(vec![]),
+                ])]),
+                s(sql),
+                array(vec![total]),
+                array(vec![]),
+                array(vec![]),
+                Json::Bool(false),
+                Json::Bool(true),
+            ]),
+        ]),
+    )];
 }
 
 #[test]
@@ -365,6 +470,7 @@ fn compile_query_matches_the_oracle() {
                 Err(_query::CompileQueryError::RequestRejected(e)) => rejected(&e.failure),
             },
         )];
+        let adapter = matches!(arg("dialect").text(), Some("duckdb" | "sqlite"));
         if let Ok(q) = compiled {
             let (recorded, producer) = match (&line, &q._template) {
                 (Json::Object(items), _query::Template::Live(template)) => {
@@ -382,7 +488,8 @@ fn compile_query_matches_the_oracle() {
                     };
                     let root = &artifact.request.verification.completed.root;
                     let text = recorded_payload::encode(&root.description, &producer).unwrap();
-                    (text, producer)
+                    let text = recorded_orders::unplaced(std::str::from_utf8(&text).unwrap());
+                    (text.into_bytes(), producer)
                 }
                 _ => Default::default(),
             };
@@ -390,7 +497,7 @@ fn compile_query_matches_the_oracle() {
             match _query::export_bundle(&object) {
                 Err(e) => got.push(("export", rejected(&e.failure))),
                 Ok(bundle) => {
-                    got.push((
+                    let export = (
                         "export",
                         Json::Array(vec![
                             s("bundle"),
@@ -400,7 +507,10 @@ fn compile_query_matches_the_oracle() {
                             s(&producer),
                             s(&bundle.compatibility),
                         ]),
-                    ));
+                    );
+                    if !adapter {
+                        got.push(export);
+                    }
                     let text = |t: &str| Value::Str(PyStr::from(t));
                     let (payload, short) = (
                         Value::Bytes(bundle.payload.clone()),
@@ -443,6 +553,11 @@ fn compile_query_matches_the_oracle() {
             })
             .collect();
         duckdb_expectations(input.as_str().unwrap(), &mut want);
+        sqlite_expectations(input.as_str().unwrap(), &mut want);
+        facts_expectations(&got, &mut want);
+        if adapter {
+            adapter_expectations(&mut want);
+        }
         if let Some(("load", Json::Array(loads))) = want.last_mut() {
             for load in loads {
                 let Json::Array(load) = load else {
@@ -650,7 +765,10 @@ fn a_raised_code_identity_refuses_where_the_build_reads_it() {
     assert_eq!(
         *e.failure,
         Failure {
-            duplicate_key: None,
+            premise: None,
+            column: None,
+            rule: None,
+            explanation: None,
             code: "PIE-R1005".into(),
             category: "CODE_IDENTITY".into(),
             detail: Some("code_identity_mismatch".into()),
@@ -705,7 +823,10 @@ fn a_raised_code_identity_refuses_every_bundle_past_the_argument_checks() {
         *e.failure
     };
     let identity = Failure {
-        duplicate_key: None,
+        premise: None,
+        column: None,
+        rule: None,
+        explanation: None,
         code: "PIE-R1005".into(),
         category: "CODE_IDENTITY".into(),
         detail: Some("accepted_compatibility_mismatch".into()),
@@ -733,12 +854,87 @@ fn a_raised_code_identity_refuses_every_bundle_past_the_argument_checks() {
     }
 }
 
+/// Q17: an export of a DuckDB or SQLite query compares what its route reads of the query with what
+/// the bundle's bytes give: another query is refused, and so is the same statement over a source
+/// with another range, which the SQL does not show.
+#[test]
+fn an_adapter_query_whose_bytes_give_another_query_has_no_bundle() {
+    let supported: Vec<CompiledValue> = (VERSIONS.iter())
+        .map(|v| CompiledValue::Int(*v))
+        .chain([CompiledValue::Str("0".repeat(64))])
+        .collect();
+    let text = |t: &str| Value::Str(PyStr::from(t));
+    for (fixture, name, dialect, line, other) in [
+        (
+            "sqlite-project",
+            "joined",
+            "sqlite",
+            "left join c on",
+            "inner join c on",
+        ),
+        (
+            "projects/fce817b703147e70/project",
+            "result",
+            "duckdb",
+            "amount >= min_amount",
+            "amount > min_amount",
+        ),
+    ] {
+        let root = format!("{}/tests/fixtures/{fixture}", env!("CARGO_MANIFEST_DIR"));
+        let query = _query::compile_query(
+            &text(&root),
+            &text("main.pietto"),
+            &text("query"),
+            &text(name),
+            &text(dialect),
+            &text("contract.json"),
+            &text("preserve"),
+            &supported,
+        );
+        let Ok(query) = query else {
+            panic!("{dialect}: not compiled")
+        };
+        let own = query._inputs.clone().expect("a live query's inputs");
+        let exported = |inputs| {
+            let query = _query::_query(
+                query._template.clone(),
+                "live",
+                None,
+                None,
+                false,
+                Some(inputs),
+            );
+            _query::export_bundle(&Value::Object(Instance::CompiledQuery(query.unwrap())))
+                .map_err(|e| (e.failure.code.clone(), e.failure.detail.clone()))
+        };
+        // No job holds such a query: the job store's template of a bundle refuses it.
+        let bundle = exported(own.clone()).expect("a bundle");
+        let error = composition::load_template(bundle, &supported).expect_err("a job");
+        let failure = bundle_failure(&Raised::from(&error));
+        assert_eq!(failure.detail.as_deref(), Some("bundle_inputs_failed"));
+        let mut another = own.clone();
+        another.modules[0].1 = another.modules[0].1.replace(line, other);
+        let mut narrower = own.clone();
+        let contract = String::from_utf8(own.contract.clone()).unwrap();
+        narrower.contract = contract
+            .replacen("9223372036854775807", "9223372036854775806", 1)
+            .into_bytes();
+        for changed in [another, narrower] {
+            assert_ne!(changed, own, "{dialect}");
+            let refused = (
+                "PIE-R1004".to_owned(),
+                Some("internal_bundle_mismatch".to_owned()),
+            );
+            assert_eq!(exported(changed), Err(refused), "{dialect}");
+        }
+    }
+}
+
 /// PC2.02: a schema-4 root's VERIFIED query compiles to an execution on every dialect, with the
 /// fields of its schema-2 twin (the same modules, its dependency's included) and the native-only
 /// package flag; a refused one, in the back half or the front half (a wrong root pin), stays the
 /// command's document.
-/// `export_bundle` refuses a PostgreSQL or MySQL one PIE-R1004 `PACKAGE_ROOT_ENTRY` (its twin
-/// exports); DuckDB and SQLite keep their own details, which come first. The Python owner
+/// `export_bundle` refuses it PIE-R1004 `PACKAGE_ROOT_ENTRY`; its twin exports. The Python owner
 /// (`test_execution_api_errors.py`) drives the routes on the wheel.
 #[test]
 fn a_package_root_query_compiles_to_an_execution() {
@@ -789,34 +985,15 @@ fn a_package_root_query_compiles_to_an_execution() {
     };
     let bad = b"\nquery bad:\n    from nosuch\n    select:\n        id\n";
     let model = b"shape Row:\n    id: Int\n";
-    for (fixture, kind, name, dialect, bundle) in [
-        (
-            "postgres-project",
-            "table",
-            "active_items",
-            "postgres",
-            "PACKAGE_ROOT_ENTRY",
-        ),
-        (
-            "mysql-values-join",
-            "query",
-            "tagged",
-            "mysql",
-            "PACKAGE_ROOT_ENTRY",
-        ),
-        (
-            "sqlite-project",
-            "query",
-            "joined",
-            "sqlite",
-            "SQLITE_BUNDLE_ENTRY",
-        ),
+    for (fixture, kind, name, dialect) in [
+        ("postgres-project", "table", "active_items", "postgres"),
+        ("mysql-values-join", "query", "tagged", "mysql"),
+        ("sqlite-project", "query", "joined", "sqlite"),
         (
             "projects/fce817b703147e70/project",
             "query",
             "result",
             "duckdb",
-            "DUCKDB_BUNDLE_ENTRY",
         ),
     ] {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -890,12 +1067,10 @@ fn a_package_root_query_compiles_to_an_execution() {
                     let refused = exported(&query).expect_err("a package root's bundle");
                     assert_eq!(
                         *refused.failure,
-                        failure("PIE-R1004", Some(bundle), None, None, None),
+                        failure("PIE-R1004", Some("PACKAGE_ROOT_ENTRY"), None, None, None),
                         "{dialect}"
                     );
-                    if bundle == "PACKAGE_ROOT_ENTRY" {
-                        assert!(exported(&twin).is_ok(), "{dialect}: the twin's bundle");
-                    }
+                    assert!(exported(&twin).is_ok(), "{dialect}: the twin's bundle");
                 }
                 Err(_query::CompileQueryError::CompileRejected(e)) if status != "VERIFIED" => {
                     let (outcome, _) = emit_project(

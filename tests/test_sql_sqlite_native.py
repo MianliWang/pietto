@@ -21,6 +21,7 @@ bindings only those of the cells they replayed, and the self-tests still run.
 from __future__ import annotations
 
 import ast
+import calendar
 import hashlib
 import json
 import math
@@ -33,8 +34,9 @@ from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing
 from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
 from decimal import Decimal
-from itertools import permutations
+from itertools import count, permutations, product
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -44,6 +46,8 @@ import pytest
 import _pietto_cli_public as cli
 import _pietto_ir_bag_null_oracle as oracle
 import _pietto_sql_sqlite as project_files
+import _pietto_sql_durations as durations
+import _pietto_sql_time as calls
 from _pietto_sql_sqlite import (
     QUALIFIED_SQLITE_BUILD,
     SQLITE_CLASS_VARIABLE,
@@ -79,7 +83,11 @@ _RecordProperty = Callable[[str, object], None]
 _COMPARISONS = {"==": "=", "!=": "<>", "<": "<", "<=": "<=", ">": ">", ">=": ">="}
 _CONNECTIVES = ("AND", "OR")
 _KINDS = ("Bool", "Float", "Int", "Text")
-_DIRECTIONS = ("ASC NULLS LAST", "DESC NULLS FIRST")
+_DIRECTIONS = tuple(
+    f"{direction} NULLS {place}"
+    for direction in ("ASC", "DESC")
+    for place in ("LAST", "FIRST")
+)
 _EXTREMA = ("MIN", "MAX")
 _EXTREMA_TYPES = ("Float", "Int")
 _DISTINCT_TYPES = _KINDS
@@ -96,8 +104,8 @@ _ARGUMENTS = {
     "avg": ("Int",),
     "sum": ("Int",),
 }
-# `_FLOAT_CELLS` run the checked `avg` and `sum` of a `Float`, whose SQL the census
-# does not read.
+# `_FLOAT_CELLS` run the checked `avg` and `sum` of a `Float`, and `_INT_CELLS` the
+# checked `Int` operations and the split sums, whose SQL the census does not read.
 _WINDOW_ARGUMENTS = {
     "count": _KINDS,
     "avg": ("Int",),
@@ -273,6 +281,21 @@ _T4_FIXTURES: dict[str, tuple[str, str, tuple[tuple[object, ...], ...]]] = {
     ),
     "arith-square-broken": ("t", _SCHEMA, _n_rows((INT_MAX, 1), (1, 1))),
     "arith-square-over": ("t", _SCHEMA, _n_rows((_ROOT, 1), (_ROOT, 1))),
+    # Any `Int`: the contract declares no range. The sums over `int-cancel` fit where
+    # SQLite's own `sum` over a moving frame, or in another order, fails.
+    "int-edges": (
+        "t",
+        _SCHEMA,
+        _n_rows((INT_MAX, 1), (INT_MIN, 0), (-7, 1), (7, 0), (0, 1), (None, 0)),
+    ),
+    "int-cancel": (
+        "t",
+        _SCHEMA,
+        _n_rows(
+            *((INT_MAX, 1), (-1, 1), (1, 1), (None, 1)),
+            *((INT_MIN, 0), (1, 0), (-1, 0)),
+        ),
+    ),
 }
 # The `int_range` of `n` that a project contract declares for a fixture.
 _N_RANGES = {
@@ -292,6 +315,19 @@ _FIXTURES: dict[str, tuple[str, str, tuple[tuple[object, ...], ...]]] = {
     **_T2_FIXTURES,
     **_T4_FIXTURES,
     "rows": ("t", _SCHEMA, _ROWS),
+    "divisors": (
+        "t",
+        _SCHEMA,
+        tuple((i, n, s, None, None) for i, (s, n) in enumerate(zip("abc", (2, 0, 7)))),
+    ),
+    "divisors-none": (
+        "t",
+        _SCHEMA,
+        tuple(
+            (i, n, s, None, None)
+            for i, (s, n) in enumerate(zip("abcd", (2, 0, 7, None)))
+        ),
+    ),
     "nul-in-text": (
         "t",
         _SCHEMA,
@@ -350,7 +386,7 @@ _HEADER = """shape Row:
     s: Text | None
     b: Bool | None
     x: Float | None
-
+    id_key = unique(id)
 source t: Row = sqlite.table("t")
 
 """
@@ -417,12 +453,16 @@ def _order(name: str, keys: tuple[str, ...], *ids: int) -> _Cell:
     )
 
 
+def _first(name: str, key: str, *ids: int) -> _Cell:
+    return _order(name, (f"{key} nulls first", "id"), *ids)
+
+
 _LITERALS = (
     "id",
     "big = 9223372036854775807",
     "zero = 0",
-    "half = 1.5",
-    "nought = 0.0",
+    "half = Float(1.5)",
+    "nought = Float(0.0)",
     'quote = "O\'Neil"',
     'wide = "\u00e9\u4e2d\U0001f600"',
     "truth = True",
@@ -542,14 +582,22 @@ _MATRIX: tuple[_Cell, ...] = (
     _where("where-or-none", "b or x is None", 1, 4, 5, 6, 7, 8),
     _where("where-not-or", 'not (s == "a" or n is None)', 2, 3, 6, 7, 9),
     _order("order-int-asc", ("n", "id"), 1, 3, 9, 5, 6, 7, 2, 4, 8),
-    _order("order-int-desc", ("n desc", "id"), 4, 8, 2, 5, 6, 7, 9, 3, 1),
+    _order("order-int-desc", ("n desc", "id"), 2, 5, 6, 7, 9, 3, 1, 4, 8),
     _order("order-text-asc", ("s", "id"), 9, 2, 1, 4, 3, 6, 7, 8, 5),
-    _order("order-text-desc", ("s desc", "id"), 5, 8, 6, 7, 3, 4, 1, 2, 9),
+    _order("order-text-desc", ("s desc", "id"), 8, 6, 7, 3, 4, 1, 2, 9, 5),
     _order("order-bool-asc", ("b", "id"), 2, 5, 9, 1, 4, 6, 7, 3, 8),
-    _order("order-bool-desc", ("b desc", "id"), 3, 8, 1, 4, 6, 7, 2, 5, 9),
+    _order("order-bool-desc", ("b desc", "id"), 1, 4, 6, 7, 2, 5, 9, 3, 8),
     _order("order-float-asc", ("x", "id"), 1, 3, 4, 9, 6, 7, 2, 5, 8),
-    _order("order-float-desc", ("x desc", "id"), 5, 8, 2, 6, 7, 9, 3, 4, 1),
-    _order("order-two-keys", ("b", "x desc", "id"), 5, 2, 9, 6, 7, 4, 1, 8, 3),
+    _order("order-float-desc", ("x desc", "id"), 2, 6, 7, 9, 3, 4, 1, 5, 8),
+    _first("order-int-nulls-first", "n", 4, 8, 1, 3, 9, 5, 6, 7, 2),
+    _first("order-int-desc-nulls-first", "n desc", 4, 8, 2, 5, 6, 7, 9, 3, 1),
+    _first("order-text-nulls-first", "s", 5, 9, 2, 1, 4, 3, 6, 7, 8),
+    _first("order-text-desc-nulls-first", "s desc", 5, 8, 6, 7, 3, 4, 1, 2, 9),
+    _first("order-bool-nulls-first", "b", 3, 8, 2, 5, 9, 1, 4, 6, 7),
+    _first("order-bool-desc-nulls-first", "b desc", 3, 8, 1, 4, 6, 7, 2, 5, 9),
+    _first("order-float-nulls-first", "x", 5, 8, 1, 3, 4, 9, 6, 7, 2),
+    _first("order-float-desc-nulls-first", "x desc", 5, 8, 2, 6, 7, 9, 3, 4, 1),
+    _order("order-two-keys", ("b", "x desc", "id"), 2, 9, 5, 6, 7, 4, 1, 3, 8),
     _order("order-id-desc", ("id desc",), 9, 8, 7, 6, 5, 4, 3, 2, 1),
     _Cell(
         "order-field-not-output",
@@ -591,9 +639,16 @@ _MATRIX: tuple[_Cell, ...] = (
     ),
     _Cell(
         "limit-nulls-first",
-        _q(_b("select", "id"), _b("order by", "x desc", "id"), "limit 1"),
+        _q(_b("select", "id"), _b("order by", "x desc nulls first", "id"), "limit 1"),
         ("id",),
         _ids(5),
+        True,
+    ),
+    _Cell(
+        "limit-nulls-last",
+        _q(_b("select", "id"), _b("order by", "x desc", "id"), "limit 1"),
+        ("id",),
+        _ids(2),
         True,
     ),
     _Cell(
@@ -742,14 +797,14 @@ _MATRIX: tuple[_Cell, ...] = (
         ),
         ("s", "hi"),
         (
-            ("\U0001f600", None),
-            (None, None),
             ("A", 1e300),
             ("\u4e2d", 2.5),
             ("", 1.0),
             ("e\u0301", 0.0),
             ("\u00e9", 0.0),
             ("a", -0.5),
+            ("\U0001f600", None),
+            (None, None),
         ),
         True,
     ),
@@ -761,7 +816,7 @@ _MATRIX: tuple[_Cell, ...] = (
             _b("order by", "b desc"),
         ),
         ("b", "rows"),
-        ((None, 2), (1, 4), (0, 3)),
+        ((1, 4), (0, 3), (None, 2)),
         True,
     ),
     _Cell(
@@ -1142,7 +1197,7 @@ _T2_CELLS: tuple[_Cell, ...] = (
             _b("group by", "b"),
             _b("select", "b", "c = count()"),
             "having c > 1",
-            _b("order by", "c desc"),
+            _b("order by", "c desc", "b"),
             "limit 1",
         ),
         ("b", "c"),
@@ -1438,7 +1493,7 @@ _PROJECT_T2_CELLS = (
         "project-t2-sum-up-to-the-bound",
         _q(_b("group by", "b"), _b("select", "b", "s = sum(n)", "c = count(n)")),
         ("b", "s", "c"),
-        ((1, INT_MAX, 3), (0, 5, 2), (None, None, 0)),
+        ((1, INT_MAX, 3), (0, 5, 2), (None, 0, 0)),
         False,
         "sum-up",
         arguments=(),
@@ -1470,7 +1525,7 @@ _PROJECT_T2_CELLS = (
         "project-t2-sum-empty-input",
         _q("where id > 100", _b("select", "s = sum(n)")),
         ("s",),
-        ((None,),),
+        ((0,),),
         False,
         "sum-up",
         arguments=(),
@@ -1683,15 +1738,44 @@ _WINDOW_BASE: tuple[_Cell, ...] = (
         ),
         ("id", "r", "d", "k"),
         (
-            (1, 9, 6, 9),
-            (2, 3, 2, 3),
-            (3, 8, 5, 8),
-            (4, 1, 1, 1),
-            (5, 4, 3, 4),
-            (6, 4, 3, 5),
-            (7, 4, 3, 6),
-            (8, 1, 1, 2),
-            (9, 7, 4, 7),
+            (1, 7, 5, 7),
+            (2, 1, 1, 1),
+            (3, 6, 4, 6),
+            (4, 8, 6, 8),
+            (5, 2, 2, 2),
+            (6, 2, 2, 3),
+            (7, 2, 2, 4),
+            (8, 8, 6, 9),
+            (9, 5, 3, 5),
+        ),
+        False,
+        arguments=(),
+    ),
+    _Cell(
+        "project-window-nulls-first-keys",
+        _q(
+            _b(
+                "select",
+                "id",
+                *(
+                    f"{field}{suffix} = rank()"
+                    f" {_W}(order by {field}{direction} nulls first)"
+                    for field in ("n", "s", "b", "x")
+                    for suffix, direction in (("a", ""), ("d", " desc"))
+                ),
+            )
+        ),
+        ("id", "na", "nd", "sa", "sd", "ba", "bd", "xa", "xd"),
+        (
+            (1, 3, 9, 4, 7, 6, 3, 3, 9),
+            (2, 9, 3, 3, 8, 3, 7, 9, 3),
+            (3, 4, 8, 6, 5, 1, 1, 4, 7),
+            (4, 1, 1, 5, 6, 6, 3, 4, 7),
+            (5, 6, 4, 1, 1, 3, 7, 1, 1),
+            (6, 6, 4, 7, 3, 6, 3, 7, 4),
+            (7, 6, 4, 7, 3, 6, 3, 7, 4),
+            (8, 1, 1, 9, 2, 1, 1, 1, 1),
+            (9, 5, 7, 2, 9, 3, 7, 6, 6),
         ),
         False,
         arguments=(),
@@ -1713,14 +1797,14 @@ _WINDOW_BASE: tuple[_Cell, ...] = (
         ("id", "r", "d", "c", "k", "g"),
         (
             (1, 1, 3, 1, 3, 1),
-            (2, 2, 2, 1, 2, 1),
+            (2, 2, 1, 1, 2, 1),
             (3, 1, 2, 1, 5, 1),
             (4, 2, 2, 1, 4, 1),
-            (5, 3, 1, 1, 9, 1),
+            (5, 3, 3, 1, 9, 1),
             (6, 3, 1, 2, 6, 2),
             (7, 3, 1, 2, 6, 2),
             (8, 2, 1, 1, 8, 1),
-            (9, 1, 3, 1, 1, 1),
+            (9, 1, 2, 1, 1, 1),
         ),
         False,
         arguments=(),
@@ -1771,14 +1855,14 @@ _WINDOW_BASE: tuple[_Cell, ...] = (
         ("id", "g", "t", "m"),
         (
             (1, 7, INT_MIN, INT_MIN),
-            (2, 3, 1, INT_MIN),
-            (3, 6, INT_MIN, INT_MIN),
+            (2, 3, 0, INT_MIN),
+            (3, 6, 0, INT_MIN),
             (4, 7, INT_MIN, INT_MIN),
-            (5, 3, 1, INT_MIN),
+            (5, 3, 0, INT_MIN),
             (6, 7, INT_MIN, INT_MIN),
             (7, 7, INT_MIN, INT_MIN),
-            (8, 6, INT_MIN, INT_MIN),
-            (9, 3, 1, INT_MIN),
+            (8, 6, 0, INT_MIN),
+            (9, 3, 0, INT_MIN),
         ),
         False,
         arguments=(),
@@ -1801,11 +1885,11 @@ _WINDOW_BASE: tuple[_Cell, ...] = (
             (1, 1, 0, 1),
             (2, 1, 0, 1),
             (3, 1, 0, 1),
-            (4, 2, 1, 2),
-            (5, 0, 0, 1),
-            (6, 2, 0, 2),
-            (7, 2, 1, 2),
-            (8, 0, 1, 1),
+            (4, 2, 1, 1),
+            (5, 0, 0, 3),
+            (6, 2, 0, 1),
+            (7, 2, 1, 1),
+            (8, 0, 1, 2),
             (9, 2, 0, 1),
         ),
         False,
@@ -1887,7 +1971,7 @@ _WINDOW_BASE: tuple[_Cell, ...] = (
                 (4, INT_MAX, INT_MAX),
                 (5, 0, 5),
                 (6, 5, 5),
-                (7, None, None),
+                (7, 0, 0),
             )
         ),
         False,
@@ -1990,7 +2074,7 @@ _PROJECT_PREDICATES = (
         "project-distinct-null-limit",
         _q("select distinct n", "order by n desc", "limit 3"),
         ("n",),
-        _ids(None, INT_MAX, 7),
+        _ids(INT_MAX, 7, 1),
         True,
         arguments=(),
     ),
@@ -2100,7 +2184,7 @@ _PROJECT_SCALARS = (
         "project-string-agg-null-keys",
         _q('select words = string_agg(s, "|", order by b desc, id)'),
         ("words",),
-        (("é|😀|a|e\u0301|中|中|A|",),),
+        (("a|e\u0301|中|中|A||é|😀",),),
         False,
         arguments=(),
     ),
@@ -2488,6 +2572,14 @@ _NUMERIC_SCALARS = _Cell(
 )
 _PROJECT_EXPRESSIONS = (
     _Cell(
+        "project-lpad-none",
+        _q('select padded = lpad(None, 3, "0")', "order by id"),
+        ("padded",),
+        ((None,),) * len(_READBACK),
+        True,
+        arguments=(),
+    ),
+    _Cell(
         "project-ranges-of-repeated-fields-and-branches",
         _q(
             _b(
@@ -2596,7 +2688,7 @@ _FLOAT_CELLS = (
                 "select",
                 "id",
                 "inverse = 1.0 / x if x != 0.0 else 0.0",
-                "never = 1.0 / 0.0 if id < 0 else x * 0.0",
+                "never = Float(1.0) / 0.0 if id < 0 else x * 0.0",
                 "nothing = x / 0.0 if x is None else None",
             ),
             "order by id",
@@ -2686,8 +2778,33 @@ _FLOAT_CELLS = (
         "project-float-sum-and-average-of-no-value",
         _q("where x is None", "select s = sum(x), a = avg(x), n = count()"),
         ("s", "a", "n"),
-        ((None, None, 2),),
+        ((0.0, None, 2),),
         False,
+        arguments=(),
+    ),
+    _Cell(
+        "project-outputs-over-aggregates",
+        _q(
+            "group by b",
+            _b(
+                "select",
+                "b",
+                "mean = sum(x) / count(x)",
+                "share = count(x) * Float(100.0) / count()",
+                "spread = max(x) - min(x)",
+                "missing = count() - count(x)",
+                "known = coalesce(b, False)",
+            ),
+            "having mean >= 0.0 and share > 1.0",
+            "order by mean desc",
+        ),
+        ("b", "mean", "share", "spread", "missing", "known"),
+        (
+            (0, 5e299, 200.0 / 3.0, 1e300, 1, 0),
+            (1, 1.125, 100.0, 3.0, 0, 1),
+            (None, 0.0, 50.0, 0.0, 1, 0),
+        ),
+        True,
         arguments=(),
     ),
     _Cell(
@@ -2755,15 +2872,249 @@ _FILE_TEXT = (
         "nul-in-text",
     ),
 )
+
+
+def _quotient(n: int, divisor: int) -> int:
+    return abs(n) // abs(divisor) * (1 if (n < 0) == (divisor < 0) else -1)
+
+
+def _remainder(n: int, divisor: int) -> int:
+    return n - divisor * _quotient(n, divisor)
+
+
+_EDGES = (INT_MAX, INT_MIN, -7, 7, 0, None)
+# `Int` operations and sums without a declared range: checked as the SQL runs, as a
+# single file does.
+_INT_CELLS = (
+    _Cell(
+        "project-int-division",
+        _q(
+            _b(
+                "select",
+                "id",
+                "half = n / 2",
+                "odd = n % 2",
+                "q = n / -7",
+                "r = n % -7",
+                "by = n / id",
+                "of = 100 % (id - n / 2 * 0)",
+                "whole = n % -1",
+                "same = n / 3 * 3 + n % 3",
+            ),
+            "order by id",
+        ),
+        ("id", "half", "odd", "q", "r", "by", "of", "whole", "same"),
+        tuple(
+            (i, None, None, None, None, None, None, None, None)
+            if n is None
+            else (
+                i,
+                _quotient(n, 2),
+                _remainder(n, 2),
+                _quotient(n, -7),
+                _remainder(n, -7),
+                _quotient(n, i),
+                100 % i,
+                0,
+                n,
+            )
+            for i, n in enumerate(_EDGES, 1)
+        ),
+        True,
+        "int-edges",
+        arguments=(),
+    ),
+    _Cell(
+        "project-int-checks-that-no-row-reaches",
+        _q(
+            "where n / 2 != 3 or n is None",
+            _b(
+                "select",
+                "id",
+                "inverse = 100 / n if n != 0 else 0",
+                "nothing = n / 0 if n is None else 1",
+                "none = 5 % n if n is None else 1",
+                "up = n + 1 if n < 0 else 0",
+                "flag = n != 0 and 10 / n > 0",
+            ),
+            "order by id",
+        ),
+        ("id", "inverse", "nothing", "none", "up", "flag"),
+        (
+            (1, 0, 1, 1, 0, 0),
+            (2, 0, 1, 1, INT_MIN + 1, 0),
+            (3, -14, 1, 1, -6, 0),
+            (5, 0, 1, 1, 0, 0),
+            (6, 0, None, None, 0, None),
+        ),
+        True,
+        "int-edges",
+        arguments=(),
+    ),
+    _Cell(
+        "project-int-split-sums",
+        _q(
+            "group by b",
+            _b(
+                "select",
+                "b",
+                "s = sum(n)",
+                "triple = sum(id * 3)",
+                "some = sum(i.n for i in group if i.id > 1)",
+                "none = sum(i.n for i in group if i.id > 90)",
+            ),
+            "having s != 0",
+            "order by s desc",
+        ),
+        ("b", "s", "triple", "some", "none"),
+        ((1, INT_MAX, 30, 0, 0), (0, INT_MIN, 54, INT_MIN, 0)),
+        True,
+        "int-cancel",
+        arguments=(),
+    ),
+    _Cell(
+        "project-int-split-sum-of-no-value",
+        _q("where n is None", _b("select", "s = sum(n)", "d = sum(n * n)")),
+        ("s", "d"),
+        ((0, 0),),
+        True,
+        "int-cancel",
+        arguments=(),
+    ),
+    _Cell(
+        "project-int-window-sums",
+        _q(
+            _b(
+                "select",
+                "id",
+                f"run = sum(n) {_W}(order by id)",
+                f"rest = sum(n) {_W}(order by id desc rows unbounded preceding)",
+                f"moving = sum(n) {_W}(order by id rows between 1 preceding"
+                " and current row)",
+                f"ahead = sum(n) {_W}(order by id rows between 1 following"
+                " and 3 following)",
+                f"part = sum(n) {_W}(partition by b)",
+            ),
+            "order by id",
+        ),
+        ("id", "run", "rest", "moving", "ahead", "part"),
+        (
+            (1, INT_MAX, -1, INT_MAX, 0, INT_MAX),
+            (2, INT_MAX - 1, INT_MIN, INT_MAX - 1, INT_MIN + 1, INT_MAX),
+            (3, INT_MAX, INT_MIN + 1, 0, INT_MIN + 1, INT_MAX),
+            (4, INT_MAX, INT_MIN, 1, INT_MIN, INT_MAX),
+            (5, -1, INT_MIN, INT_MIN, 0, INT_MIN),
+            (6, 0, 0, INT_MIN + 1, -1, INT_MIN),
+            (7, -1, -1, 0, 0, INT_MIN),
+        ),
+        True,
+        "int-cancel",
+        arguments=(),
+    ),
+    # Keys that no range proves, by which SQLite sorts and groups the checked results.
+    _Cell(
+        "project-int-window-keys",
+        _q(
+            _b(
+                "select",
+                "id",
+                f"place = rank() {_W}(order by n % id desc)",
+                f"size = count() {_W}(partition by n / id)",
+                f"back = sum(n) {_W}(order by 0 - id)",
+                f"part = sum(n) {_W}(partition by n / id order by id * 3)",
+            ),
+            "order by id",
+        ),
+        ("id", "place", "size", "back", "part"),
+        (
+            (1, 3, 1, -1, INT_MAX),
+            (2, 4, 4, INT_MIN, -1),
+            (3, 1, 4, INT_MIN + 1, 0),
+            (4, 7, 1, INT_MIN, 0),
+            (5, 6, 1, INT_MIN, INT_MIN),
+            (6, 1, 4, 0, 1),
+            (7, 4, 4, -1, 0),
+        ),
+        True,
+        "int-cancel",
+        arguments=(),
+    ),
+    _Cell(
+        "project-int-parameters",
+        _q(
+            "where n > p or n is None",
+            _b("select", "id", "v = n + p", "w = p / 2", "z = n % p"),
+            "order by id",
+            parameters="(p: Int)",
+        ),
+        ("id", "v", "w", "z"),
+        (
+            (1, INT_MAX - 3, -1, 1),
+            (4, 4, -1, 1),
+            (5, -3, -1, 0),
+            (6, None, -1, None),
+        ),
+        True,
+        "int-edges",
+        arguments=(-3,),
+    ),
+    _Cell(
+        "project-int-over-aggregates",
+        _q(
+            "group by b",
+            _b(
+                "select",
+                "b",
+                "mean = sum(n) / count()",
+                "more = count() + 1",
+                "size = abs(max(n))",
+                "down = -sum(id)",
+            ),
+            "order by b",
+        ),
+        ("b", "mean", "more", "size", "down"),
+        (
+            (0, _quotient(INT_MIN, 3), 4, 1, -18),
+            (1, _quotient(INT_MAX, 4), 5, INT_MAX, -10),
+        ),
+        True,
+        "int-cancel",
+        arguments=(),
+    ),
+    # A bare `%` over the one value of another query too, whose range is proved.
+    _Cell(
+        "project-int-over-a-scalar-read",
+        _q(
+            _b(
+                "select",
+                "id",
+                "v = id % (scalar some.m)",
+                "w = (scalar some.m) % 4",
+                "u = n / (scalar some.m)",
+            ),
+            "order by id",
+        )
+        + "\nquery some:\n    from t\n    select m = count()\n",
+        ("id", "v", "w", "u"),
+        tuple(
+            (i, i % 6, 2, None if n is None else _quotient(n, 6))
+            for i, n in enumerate(_EDGES, 1)
+        ),
+        True,
+        "int-edges",
+        arguments=(),
+    ),
+)
 # A single file tests at run time what a project proves from a range, so the arithmetic,
 # `sum` and `avg` cells hold there too, but for the ones that break the declared range.
 _FILE_ARITHMETIC = tuple(
     replace(cell, name="file-" + cell.name.removeprefix("project-"), arguments=None)
-    for cell in (*_PROJECT_T4_CELLS, *_FLOAT_CELLS)
+    for cell in (*_PROJECT_T4_CELLS, *_FLOAT_CELLS, *_INT_CELLS)
     if cell.arguments == ()
     and "premise" not in cell.name
-    and _W not in cell.program
+    and (_W not in cell.program or cell in _FLOAT_CELLS)
     and " for o in t)" not in cell.program  # a relation `any(...)`
+    and "over-a" not in cell.name  # a file selects whole aggregates of its own rows
 ) + (
     # SQLite's own `sum` fails on the partial sums of these values, in one order or both.
     *(
@@ -2795,6 +3146,64 @@ _FILE_ARITHMETIC = tuple(
         ("s", "none", "d"),
         ((14, 0, 30),),
         False,
+    ),
+    # Tied keys, a `None` key at both ends, each frame unit and both frame ends.
+    _Cell(
+        "file-float-window-frames",
+        _q(
+            "where id != 2",
+            _b(
+                "select",
+                "id",
+                f"peers = sum(x) {_W}(order by x)",
+                f"each = sum(x) {_W}(order by x, id rows unbounded preceding)",
+                f"groups = avg(x) {_W}(order by x groups between unbounded preceding"
+                " and current row exclude no others)",
+                f"first = avg(x) {_W}(order by x nulls first, id"
+                " rows between unbounded preceding and current row)",
+                f"every = sum(x) {_W}(order by x"
+                " range between unbounded preceding and unbounded following)",
+            ),
+            "order by x, id",
+        ),
+        ("id", "peers", "each", "groups", "first", "every"),
+        (
+            (1, -0.5, -0.5, -0.5, -0.5, 5.5),
+            (3, -0.5, -0.5, -0.5 / 3, -0.25, 5.5),
+            (4, -0.5, -0.5, -0.5 / 3, -0.5 / 3, 5.5),
+            (9, 0.5, 0.5, 0.125, 0.125, 5.5),
+            (6, 5.5, 3.0, 5.5 / 6, 0.6, 5.5),
+            (7, 5.5, 5.5, 5.5 / 6, 5.5 / 6, 5.5),
+            (5, 5.5, 5.5, 5.5 / 6, None, 5.5),
+            (8, 5.5, 5.5, 5.5 / 6, None, 5.5),
+        ),
+        True,
+    ),
+    # A named window over another, computed keys and arguments, and an order by the window.
+    _Cell(
+        "file-float-named-windows",
+        _q(
+            f"let w = {_W}(partition by n is None)",
+            f"let v = {_W} w(order by id * 2 desc)",
+            "where id != 2",
+            _b(
+                "select",
+                "id",
+                f"run = sum(x * 2.0) {_W} v",
+                f"mean = avg(x) {_W} w",
+            ),
+            "order by run desc nulls first, id",
+            "limit 5",
+        ),
+        ("id", "run", "mean"),
+        (
+            (3, 12.0, 1.1),
+            (5, 12.0, 1.1),
+            (6, 12.0, 1.1),
+            (1, 11.0, 1.1),
+            (7, 7.0, 1.1),
+        ),
+        True,
     ),
     _Cell(
         "file-int-beside-float",
@@ -3360,6 +3769,7 @@ def test_each_cell_matches_its_prewritten_oracle(cell: _Cell, native: _Native) -
         _NUMERIC_SCALARS,
         *_NUMERIC_AGGREGATES,
         *_FLOAT_CELLS,
+        *_INT_CELLS,
         *_PROJECT_JOINS,
         _VALUE_WINDOWS,
     ),
@@ -3381,6 +3791,79 @@ def test_each_project_cell_matches_its_prewritten_oracle(
         [cell.program, cell.fixture, sql, repr(parameters), repr(record.rows)],
     )
     _judge(cell, sql, record, parameters)
+
+
+# Programs over `c`, whose `v` is -0.0, -0.0 and -1.0: a value that stands for equal rows is
+# 0.0, a value of one row keeps its sign, and a calculation has one result.
+_ONE_ZERO: dict[str, tuple[str, list[tuple[object, ...]]]] = {
+    "group": (
+        "    from c\n    group by v\n"
+        "    select v, n = count(), lo = min(v), hi = max(v)\n    order by v\n",
+        [(-1.0, 1, -1.0, -1.0), (0.0, 2, 0.0, 0.0)],
+    ),
+    "distinct": (
+        "    from c\n    select distinct v\n    order by v\n",
+        [(-1.0,), (0.0,)],
+    ),
+    "windows": (
+        "    from c\n    select:\n        id\n        v\n"
+        "        hi = max(v) window(order by id)\n"
+        "        one = first_value(v) window(order by id)\n    order by id\n",
+        [(3, -0.0, 0.0, -0.0), (4, -0.0, 0.0, -0.0), (9, -1.0, 0.0, -0.0)],
+    ),
+    "calculation": (
+        "    from g\n    select a = v * -1.0, h = hi * -1.0\n    order by n\n",
+        [(1.0, 1.0), (-0.0, -0.0)],
+    ),
+}
+
+
+@pytest.mark.parametrize("name", _ONE_ZERO)
+def test_a_zero_of_rows_that_compare_equal_is_positive(
+    native: _Native, tmp_path: Path, name: str
+) -> None:
+    body, rows = _ONE_ZERO[name]
+    definitions = (
+        "table c:\n    from t\n    where x in (0.0, 1.0)\n"
+        "    select id, v = x * -1.0\n"
+        "table g:\n    from c\n    group by v\n"
+        "    select v, n = count(), hi = max(v)\n"
+    )
+    root = tmp_path / "project"
+    contract = project_files.contract(_project_source("rows"))
+    project_files.write(root, f"{_HEADER}{definitions}query q:\n{body}", contract, "")
+    sql = _verified(name, root)["sql"]
+    if not native.qualified:
+        return
+    found = [tuple(row) for row in _run("rows", sql).rows]
+    native.observe("one_zero", [sql, repr(found)])
+    assert repr(found) == repr(rows)
+
+
+def test_the_one_zero_of_a_file_keeps_an_exact_number(native: _Native) -> None:
+    # A file cannot see that a Float is stored as an INTEGER, which beyond 2**53 can be
+    # no binary64.
+    exact = 2**53 + 1
+    bodies = {
+        "group by x\n    select x, n = count()\n    order by x": [(0.0, 1), (exact, 2)],
+        "select distinct x\n    order by x": [(0.0,), (exact,)],
+        "select low = min(x), high = max(x)": [(0.0, exact)],
+    }
+    header = 'shape T:\n    x: Float\nsource t: T = sqlite.table("t")\n'
+    statements = [
+        _emit(f"{header}query q:\n    from t\n    {body}\n") for body in bodies
+    ]
+    if not native.qualified:
+        return
+    with closing(sqlite3.connect(":memory:")) as connection:
+        # Without a type the column keeps the sign of -0.0.
+        connection.execute("CREATE TABLE t (x)")
+        connection.executemany(
+            "INSERT INTO t VALUES (?)", ((-0.0,), (exact,), (exact,))
+        )
+        found = [connection.execute(sql).fetchall() for sql in statements]
+    native.observe("file_zero", [statements, repr(found)])
+    assert repr(found) == repr(list(bodies.values()))
 
 
 def test_nested_concat_keeps_operand_order_and_nulls_under_sqlite_depth_limit(
@@ -3435,17 +3918,30 @@ def _joined_with_key_tests(count: int) -> str:
     )
 
 
+def _tables_that_read_twice(count: int) -> str:
+    """Tables that each read the one before twice, so that SQLite reads `t` 2^count times."""
+    steps = "".join(
+        f"table t{n}:\n    from t{n - 1}\n    let o = t{n - 1}\n"
+        f"    inner join o on o.id == t{n - 1}.id\n    select id = o.id\n"
+        for n in range(1, count + 1)
+    )
+    first = "table t0:\n    from t\n    select id\n"
+    return f"{_HEADER}{first}{steps}query q:\n    from t{count}\n    select id\n"
+
+
 # Of each form, the most steps that are emitted: a longer statement would pass a limit of
-# SQLite's parser or its expression levels, of which the last one fills the WHERE with the JOIN
-# conditions and the tests of the keys.
+# SQLite's parser or its expression levels, of which "project keys" fills the WHERE
+# with the JOIN conditions and the tests of the keys, or of the reads of one table.
 _LONGEST: dict[str, tuple[Callable[[int], str], int]] = {
     "ranges": (
-        lambda n: _nested("n", "1 + (1 if n <= n <= {} else 0)", n),
+        lambda n: _nested("n", "n + (1 if n <= n <= {} else 0)", n),
         124,
     ),
     "guards": (lambda n: _nested("b", "x / x > 0.1 and ({})", n), 354),
     "keys": (_sum_with_key_tests, 317),
     "project keys": (_joined_with_key_tests, 474),
+    "reads": (_tables_that_read_twice, 15),
+    "project reads": (_tables_that_read_twice, 15),
 }
 
 
@@ -3468,11 +3964,11 @@ def test_the_longest_emitted_statements_are_read_by_sqlite(
                     detail = blocker["subject"]["detail"]
                     assert detail == "generated_structure_limit_exceeded"
             continue
-        statements.append(_emit(program(longest)))
+        statements.append(_emit_all(program(longest))[-1][1])
         refused = _cli(
             "emit-sql", "--dialect", "sqlite", program=program(longest + 1), code=1
         )
-        assert [item["code"] for item in refused["diagnostics"]] == ["PIE-B1000"], name
+        assert {item["code"] for item in refused["diagnostics"]} == {"PIE-B1000"}, name
     if native.qualified:
         # Only the statement's form: the values of the rows pass the range of `Int`.
         plans = [len(_run("rows", f"EXPLAIN {sql}").rows) for sql in statements]
@@ -3595,6 +4091,19 @@ _FILE_JOINS = (
         (7, 10),
         *((i, None) for i in (2, 3, 4, 5, 6, 8, 9)),
     ),
+    _join_cell(
+        "float-window",
+        _jq(
+            "inner join r on t.n == r.k",
+            _b(
+                "select",
+                "t.id",
+                f"s = sum(t.x) {_W}(partition by r.v order by t.id desc)",
+            ),
+        ),
+        ("id", "s"),
+        *((3, 0.0), (5, 5.0), (6, 5.0), (7, 2.5), (9, 1.0)),
+    ),
     # SQLite reads `P` and `p` as one name.
     _join_cell(
         "names-that-differ-only-in-case",
@@ -3622,6 +4131,30 @@ def test_each_join_cell_holds_in_a_single_file(cell: _Cell, native: _Native) -> 
     _judge(cell, sql, record)
 
 
+# The rows of `t` whose `n` is not 0, by an `any(...)` and by a `not any(...)`.
+_LIVE_BY_ANY = (
+    _JOIN_HEADER
+    + """table live:
+    from t
+    where any(o.id == t.id and o.n != 0 for o in t)
+    select id, n
+
+"""
+)
+_LIVE_BY_NOT_ANY = (
+    _JOIN_HEADER
+    + """table zero:
+    from t
+    where n == 0
+    select id
+
+table live:
+    from t
+    where n is not None and not any(z.id == t.id for z in zero)
+    select id, n
+
+"""
+)
 # `any(...)` cells (an EXISTS that reads `u` or `t` again) and a JOIN on a
 # relationship call, over the `join` tables; those that compare `Text` run
 # again on `join-nocase`, with the same oracle.
@@ -3674,6 +4207,24 @@ _EXISTS_BASE = (
         ("id", "v"),
         (6, 10),
         (7, 10),
+    ),
+    *(
+        _join_cell(
+            f"a-check-in-an-on-of-{name}",
+            live
+            + "query q:\n    from u\n"
+            + f"    {kind} join live on live.n == u.k and 100 / live.n != 3\n"
+            + "    select:\n        k = u.k\n        id = live.id\n",
+            ("k", "id"),
+            *((7, 5), (7, 6), (7, 7), (1, 9)),
+            *(((0, None), (99, None), (-1, None)) if kind == "left" else ()),
+        )
+        for name, kind, live in (
+            ("an-any", "inner", _LIVE_BY_ANY),
+            ("an-any-left", "left", _LIVE_BY_ANY),
+            ("a-not-any", "inner", _LIVE_BY_NOT_ANY),
+            ("a-not-any-left", "left", _LIVE_BY_NOT_ANY),
+        )
     ),
     _join_cell(
         "relationship-on",
@@ -3795,7 +4346,7 @@ _CIVIL_CELLS = (
         ("id", "r"),
         False,
         _b("select", "id", "r = rank() window(order by ts desc)"),
-        rows=((5, 1), (6, 2), (3, 3), (1, 4), (2, 5), (4, 6)),
+        rows=((6, 1), (3, 2), (1, 3), (2, 4), (4, 5), (5, 6)),
     ),
     _civil_cell(
         "first-by-timestamp",
@@ -3815,7 +4366,20 @@ def test_each_civil_cell_matches_its_prewritten_oracle(
     fields = (("id", "Int", False), ("d", "Date", True), ("ts", "Timestamp", True))
     document = project_files.contract(project_files.source_entry("e", fields))
     root = project_files.write(tmp_path / "project", cell.program, document, "")
-    sql = _verified(cell.name, root)["sql"]
+    _judge_civil(cell, _verified(cell.name, root)["sql"], native)
+
+
+@pytest.mark.parametrize(
+    "cell",
+    # A single file has no aggregate `first` yet.
+    [cell for cell in _CIVIL_CELLS if "first(" not in cell.program],
+    ids=lambda cell: cell.name,
+)
+def test_each_civil_cell_holds_in_a_single_file(cell: _Cell, native: _Native) -> None:
+    _judge_civil(cell, _emit(cell.program), native)
+
+
+def _judge_civil(cell: _Cell, sql: str, native: _Native) -> None:
     if not native.qualified:
         return
     with closing(sqlite3.connect(":memory:")) as connection:
@@ -3825,6 +4389,3065 @@ def test_each_civil_cell_matches_its_prewritten_oracle(
         columns = tuple(item[0] for item in cursor.description)
         record = _Record(sql, columns, tuple(cursor.fetchall()))
     native.observe("civil_cell", [cell.program, sql, repr(record.rows)])
+    _judge(cell, sql, record)
+
+
+def test_a_chain_of_queries_over_calendar_calls_runs(
+    native: _Native, tmp_path: Path
+) -> None:
+    """Each query names the value of the one before it once, in a SELECT of its own, where eight
+    reads of it would each compute it again."""
+    names = ["rows", *(f"q{n}" for n in range(20))]
+    entry = "".join(
+        f"query {name}:\n    from {below}\n    select ts = add_months(ts, 1)\n\n"
+        for below, name in zip(names, names[1:], strict=False)
+    )
+    query = "    from q19\n    select ts\n"
+    path = tmp_path / "chain"
+    document = calls.project(path, "sqlite", query, entry=f"{entry}query result:")
+    sql = document["sql"]
+    assert sql.count(" FROM (SELECT `s0`.`c0` AS o0") == 19
+    if not native.qualified:
+        return
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.execute("CREATE TABLE `rows` (`ts` TEXT) STRICT")
+        row = ("2024-01-31 10:11:12.000013",)
+        connection.execute("INSERT INTO `rows` VALUES (?)", row)
+        rows = connection.execute(sql).fetchall()
+    native.observe("calendar_chain", [sql, rows])
+    # The February of 2025 has 28 days.
+    assert rows == [("2025-09-28 10:11:12.000013",)]
+
+
+@pytest.mark.parametrize("project", (False, True), ids=("file", "project"))
+def test_each_calendar_call_agrees_with_python(
+    project: bool, native: _Native, tmp_path: Path
+) -> None:
+    """Every form of `_pietto_sql_time.py` over its rows, and over each row whose
+    result leaves 1000-01-01 to 9999-12-31, where the statement fails by name."""
+
+    statements = {
+        form: calls.project(tmp_path / str(i), "sqlite", calls.body(form))["sql"]
+        if project
+        else calls.file_sql(tmp_path, "sqlite", calls.body(form))
+        for i, form in enumerate(calls.FORMS)
+    }
+    if not native.qualified:
+        return
+    columns = ", ".join(
+        f"`{name}` {'INTEGER' if kind == 'Int' else 'TEXT'}"
+        for name, kind, _nullable in calls.FIELDS
+    )
+
+    def run(sql: str, *rows: tuple[Any, ...]) -> object:
+        with closing(sqlite3.connect(":memory:")) as connection:
+            connection.execute(f"CREATE TABLE `rows` ({columns}) STRICT")
+            connection.executemany(
+                "INSERT INTO `rows` VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [tuple(map(calls.stored, row)) for row in rows],
+            )
+            try:
+                return sorted(connection.execute(sql).fetchall())
+            except sqlite3.OperationalError as error:
+                return re.sub(" out of range: .*", "", str(error))
+
+    def answer(form: str, *rows: tuple[Any, ...]) -> object:
+        try:
+            return [(row[0], calls.stored(calls.expected(form, row))) for row in rows]
+        except OverflowError as error:
+            return f"bad JSON path: 'Pietto {error}"
+
+    results = {
+        form: [run(sql, *calls.ROWS), *(run(sql, r) for r in calls.FAILING.values())]
+        for form, sql in statements.items()
+    }
+    native.observe("calendar", [statements, repr(results)])
+    assert results == {
+        form: [
+            answer(form, *calls.ROWS),
+            *(answer(form, row) for row in calls.FAILING.values()),
+        ]
+        for form in statements
+    }
+
+
+def _moved_hour(row: dict[str, Any]) -> Any:
+    return durations.moved(row["ts"], durations.times(row["m"], durations.HOUR))
+
+
+_BESIDE_A_QUOTIENT = "(ts + hours(m)) + (days(1) if m / 3.0 > 0.5 else days(2))"
+
+
+def _minus_third(row: dict[str, Any]) -> int | None:
+    span = durations.between(row["tn"], row["ts"])
+    return durations.nearest(span, 3)
+
+
+# A move counts on from the microseconds of the one inside it.
+_MOVES_IN_MOVES = {
+    "(ts + hours(m)) - days(1)": lambda r: durations.moved(
+        _moved_hour(r), -durations.DAY
+    ),
+    "microseconds(1) + (hours(m) + ts)": lambda r: durations.moved(_moved_hour(r), 1),
+    "tn - (ts + hours(m))": lambda r: durations.between(_moved_hour(r), r["tn"]),
+    "(ts + hours(m)) - tn": lambda r: durations.between(r["tn"], _moved_hour(r)),
+    "date_bin(milliseconds(700), ts + hours(m))": lambda r: durations.binned(
+        700_000, _moved_hour(r)
+    ),
+    # A quotient of a Decimal puts the operands in a SELECT of their own.
+    _BESIDE_A_QUOTIENT: lambda r: durations.moved(
+        _moved_hour(r),
+        durations.DAY * (1 if r["m"] is not None and r["m"] > 1 else 2),
+    ),
+    # A quotient stands in a SELECT of its own, which names the operands of the move.
+    "(ts + hours(m)) - (tn - ts) / 3": lambda r: durations.moved(
+        _moved_hour(r), _minus_third(r)
+    ),
+    "tn - (ts + hours(m) / 3)": lambda r: durations.between(
+        durations.moved(
+            r["ts"],
+            durations.nearest(durations.times(r["m"], durations.HOUR), 3),
+        ),
+        r["tn"],
+    ),
+}
+
+
+@pytest.mark.parametrize("project", (False, True), ids=("file", "project"))
+def test_each_duration_form_agrees_with_python(
+    project: bool, native: _Native, tmp_path: Path
+) -> None:
+    """Every form of `_pietto_sql_durations.py` over the rows of the calendar, and over
+    each row whose result leaves its range, where the statement fails by name."""
+
+    forms = {**durations.FORMS_AND_FAILS, **_MOVES_IN_MOVES}
+    if not project:
+        # A Decimal, of which a file has no value.
+        del forms["total_seconds(tn - ts)"], forms[_BESIDE_A_QUOTIENT]
+    statements = {
+        form: calls.project(tmp_path / str(i), "sqlite", calls.body(form))["sql"]
+        if project
+        else calls.file_sql(tmp_path, "sqlite", calls.body(form))
+        for i, form in enumerate(forms)
+    }
+    if not native.qualified:
+        return
+    columns = ", ".join(
+        f"`{name}` {'INTEGER' if kind == 'Int' else 'TEXT'}"
+        for name, kind, _nullable in calls.FIELDS
+    )
+
+    def run(sql: str, row: tuple[Any, ...]) -> object:
+        with closing(sqlite3.connect(":memory:")) as connection:
+            connection.execute(f"CREATE TABLE `rows` ({columns}) STRICT")
+            connection.execute(
+                "INSERT INTO `rows` VALUES (?, ?, ?, ?, ?, ?, ?)",
+                tuple(map(calls.stored, row)),
+            )
+            try:
+                return connection.execute(sql).fetchone()[1]
+            except sqlite3.OperationalError as error:
+                name = str(error).removeprefix("bad JSON path: 'Pietto ")
+                return name.split(":")[0].lower().replace(" ", "_")
+
+    def answer(form: str, row: tuple[Any, ...]) -> object:
+        try:
+            names = (name for name, _, _ in calls.FIELDS)
+            return calls.stored(forms[form](dict(zip(names, row, strict=True))))
+        except durations.Outside as error:
+            return str(error)
+
+    rows = [*calls.ROWS, *durations.FAILING.values()]
+    results = {
+        form: [run(sql, row) for row in rows] for form, sql in statements.items()
+    }
+    native.observe("durations", [statements, repr(results)])
+    assert results == {form: [answer(form, row) for row in rows] for form in forms}
+
+
+@pytest.mark.parametrize("query", durations.AVERAGES)
+def test_an_average_of_durations_agrees_with_python(
+    native: _Native, tmp_path: Path, query: str
+) -> None:
+    """Over the rows of the calendar, none, and more whose sum passes signed 64 bits
+    while the average is a `Duration`."""
+    statements = {
+        form: calls.project(
+            tmp_path / form,
+            "sqlite",
+            durations.AVERAGES[query],
+            entry=durations.SPANS.format(form=form),
+        )["sql"]
+        for form in durations.AVERAGED
+    }
+    if not native.qualified:
+        return
+    columns = ", ".join(
+        f"`{name}` {'INTEGER' if kind == 'Int' else 'TEXT'}"
+        for name, kind, _nullable in calls.FIELDS
+    )
+    longest = (durations.ORIGIN, calls.FIRST, durations.LONGEST, None, None, 1)
+    wide = tuple((i, *longest) for i in range(100, 113))
+    found, answers = [], []
+    for rows in (calls.ROWS, (*calls.ROWS, *wide), ()):
+        with closing(sqlite3.connect(":memory:")) as connection:
+            connection.execute(f"CREATE TABLE `rows` ({columns}) STRICT")
+            connection.executemany(
+                "INSERT INTO `rows` VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [tuple(map(calls.stored, row)) for row in rows],
+            )
+            for form, sql in statements.items():
+                found.append(dict(connection.execute(sql).fetchall()))
+                answers.append(durations.averages(query, form, rows))
+    native.observe("averages", [statements, repr(found)])
+    assert found == answers
+
+
+@pytest.mark.parametrize(
+    ("step", "moved"),
+    (
+        ("ts + hours(1)", "2024-01-01 {0:02}:00:00.000000"),
+        ("add_months(ts, 1)", "2024-{1:02}-01 00:00:00.000000"),
+        ("date_bin(minutes(7), ts + hours(1))", None),
+    ),
+)
+def test_a_chain_of_tables_moves_each_time_once(
+    step: str, moved: str | None, native: _Native, tmp_path: Path
+) -> None:
+    """Each table more costs as much as the one before it, counted in the steps of SQLite's
+    machine, and moves no time of a row that the last query leaves out."""
+
+    def chain(length: int) -> str:
+        tables = "".join(
+            f"table t{n}:\n    from {f't{n - 1}' if n else 'rows'}\n"
+            f"    select id, ts = {step}\n\n"
+            for n in range(length)
+        )
+        return calls.project(
+            tmp_path / str(length),
+            "sqlite",
+            f"    from t{length - 1}\n    where id <= 50\n    select id, ts\n",
+            entry=f"{tables}query result:",
+        )["sql"]
+
+    statements = {length: chain(length) for length in (2, 4, 8)}
+    if not native.qualified:
+        return
+    first, last = "2024-01-01 00:00:00.000000", calls.stored(calls.LAST_TIME)
+    steps = {}
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.execute(
+            "CREATE TABLE `rows` (`id` INTEGER NOT NULL, `ts` TEXT) STRICT"
+        )
+        connection.executemany(
+            "INSERT INTO `rows` VALUES (?, ?)",
+            [(n, first if n <= 50 else last) for n in range(1, 101)],
+        )
+        for length, sql in statements.items():
+            ticks = count(1)
+            # A chain that computes a time at each read stops here, at about 100 times these steps.
+            connection.set_progress_handler(lambda: next(ticks) > 3_000_000, 1)
+            rows = connection.execute(sql).fetchall()
+            connection.set_progress_handler(None, 0)
+            steps[length] = next(ticks)
+            assert len(rows) == 50
+            if moved is not None:
+                assert {at for _, at in rows} == {moved.format(length, length + 1)}
+    native.observe("moved_chains", [statements, repr(steps)])
+    assert steps[8] - steps[4] < 3 * (steps[4] - steps[2])
+
+
+@pytest.mark.parametrize("project", (False, True), ids=("file", "project"))
+def test_a_sum_of_durations_fails_past_its_range_alone(
+    project: bool, native: _Native, tmp_path: Path
+) -> None:
+    """A total inside the range is exact though its partial sums leave 64 bits, in a group and
+    over a window; one outside it fails by name, not as an Int does."""
+
+    day = 86_400_000_000
+    # The last Timestamp less the first, about 9,000 years.
+    longest = 284_012_524_799_499_999
+    grouped, window = (
+        calls.project(tmp_path / str(i), "sqlite", query)["sql"]
+        if project
+        else calls.file_sql(tmp_path, "sqlite", query)
+        for i, query in enumerate(
+            (
+                "    from rows\n    select s = sum((tn - ts) * 3)\n",
+                "    from rows\n    let w = (tn - ts) * 3\n    select id, s = sum(w)"
+                " window(rows between unbounded preceding and unbounded following)\n",
+            )
+        )
+    )
+    if not native.qualified:
+        return
+    first, last = calls.stored(durations.FIRST_TIME), calls.stored(calls.LAST_TIME)
+
+    def run(sql: str, *times: tuple[str | None, str | None]) -> object:
+        with closing(sqlite3.connect(":memory:")) as connection:
+            connection.execute(
+                "CREATE TABLE `rows` (`id` INTEGER, `ts` TEXT, `tn` TEXT) STRICT"
+            )
+            rows = [(i, *pair) for i, pair in enumerate(times)]
+            connection.executemany("INSERT INTO `rows` VALUES (?, ?, ?)", rows)
+            try:
+                return (connection.execute(sql).fetchone() or (None,))[-1]
+            except sqlite3.OperationalError as error:
+                return str(error).split(":")[1].strip()
+
+    up, down = (first, last), (last, first)
+    dated = (first, "1000-01-02 00:00:00.000000")
+    results = {
+        str(times): [run(sql, *times) for sql in (grouped, window)]
+        for times in (
+            [],
+            [(None, first)],
+            [up],
+            [up] * 20 + [down] * 20 + [dated],
+            [up, up],
+            [down, down],
+            [up] * 20,
+        )
+    }
+    native.observe("duration_sums", [grouped, window, repr(results)])
+    failed = "'Pietto Duration overflow"
+    # The window has no row to stand in where the table has none.
+    assert results.pop(str([])) == [0, None]
+    assert results.pop(str([(None, first)])) == [0, 0]
+    assert list(results.values()) == [
+        [value, value] for value in (3 * longest, 3 * day, failed, failed, failed)
+    ]
+
+
+@pytest.mark.parametrize("form", ("tn + {}", "(tn - ts) + {}", "{} * scalar one.n"))
+def test_a_duration_check_runs_beside_a_none(
+    form: str, native: _Native, tmp_path: Path
+) -> None:
+    # SQLite skips an operand that holds a subquery where the other one is NULL.
+    sql = calls.project(
+        tmp_path / "project",
+        "sqlite",
+        "    from rows\n    select id, v = "
+        + form.format("hours(scalar one.n)")
+        + "\n",
+        entry="query one:\n    from rows\n    select n\n    order by id\n    limit 1\n\n"
+        "query result:",
+    )["sql"]
+    if not native.qualified:
+        return
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.execute("CREATE TABLE `rows` (`id`, `ts`, `tn`, `n`)")
+        connection.execute("INSERT INTO `rows` VALUES (1, NULL, NULL, 1 << 62)")
+        with pytest.raises(sqlite3.OperationalError) as failed:
+            connection.execute(sql).fetchall()
+    native.observe("duration_beside_none", [sql, str(failed.value)])
+    assert str(failed.value).startswith("bad JSON path: 'Pietto Duration overflow:")
+
+
+@pytest.mark.parametrize(
+    "form",
+    (
+        "(tn - ts) + (at - ts)",
+        "tn < start + hours(n)",
+        "start + hours(n) >= tn",
+        "tn == start + hours(n)",
+        "2 if start + hours(n) < tn else 3",
+    ),
+)
+def test_a_check_in_a_subquery_of_its_own_runs_beside_a_none(
+    form: str, native: _Native, tmp_path: Path
+) -> None:
+    # A move of a computed time stands over its operands, in a subquery, which SQLite skips where
+    # the other operand is NULL, but for one behind a COLLATE.
+    sql = calls.file_sql(
+        tmp_path,
+        "sqlite",
+        f"    from late\n    select id, v = {form}\n",
+        "table late:\n    from rows\n    select:\n        id\n        n\n        ts\n        tn\n"
+        "        start = ts + hours(1)\n        at = ts + hours(n)\n\nquery result:",
+    )
+    if not native.qualified:
+        return
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.execute("CREATE TABLE `rows` (`id`, `ts`, `tn`, `n`)")
+        connection.execute(
+            "INSERT INTO `rows` VALUES (1, '2024-01-31 00:00:00.000000', NULL, 1 << 62)"
+        )
+        with pytest.raises(sqlite3.OperationalError) as failed:
+            connection.execute(sql).fetchall()
+    native.observe("duration_beside_none", [sql, str(failed.value)])
+    assert str(failed.value).startswith("bad JSON path: 'Pietto Duration overflow:")
+
+
+@pytest.mark.parametrize(
+    "form", ("tn + {}", "tn - (ts + {})", "(tn - ts) + {}", "dn - (d + days({count}))")
+)
+def test_a_duration_check_of_a_file_runs_beside_a_none(
+    form: str, native: _Native, tmp_path: Path
+) -> None:
+    # A branch that a row can leave out keeps its `any(...)` in place. SQLite skips an operand
+    # that holds a subquery where the other one is NULL.
+    count = "n if any(o.k == rows.id for o in one) else 1"
+    query = form.format(f"hours({count})", count=count)
+    start = "ts" if form.startswith("tn +") else "hours(1)"
+    sql = calls.file_sql(
+        tmp_path,
+        "sqlite",
+        f"    from rows\n    select id, v = {start} if m == 1 else {query}\n",
+        entry="query one:\n    from rows\n    select k = id\n\nquery result:",
+    )
+    if not native.qualified:
+        return
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.execute(
+            "CREATE TABLE `rows` (`id`, `ts`, `d`, `tn`, `dn`, `n`, `m`)"
+        )
+        times = ("2024-01-31 00:00:00.000000", "2024-01-31", None, None)
+        connection.execute(
+            "INSERT INTO `rows` VALUES (1, ?, ?, ?, ?, 1 << 62, 2)", times
+        )
+        with pytest.raises(sqlite3.OperationalError) as failed:
+            connection.execute(sql).fetchall()
+    native.observe("duration_beside_none", [sql, str(failed.value)])
+    assert str(failed.value).startswith("bad JSON path: 'Pietto Duration overflow:")
+
+
+@pytest.mark.parametrize("step", ("ts + hours(1)", "add_months(ts, 1)"))
+@pytest.mark.parametrize("union", (False, True), ids=("tables", "union"))
+def test_tables_that_each_move_the_time_before_compute_it_once(
+    step: str, union: bool, native: _Native, tmp_path: Path
+) -> None:
+    """SQLite writes such a table into its reader, whose call reads its operand up to six times."""
+
+    tables = "table t0:\n    from rows\n    select id, ts\n\n"
+    for i in range(4):
+        tables += f"table m{i}:\n    from t{i}\n    select id, ts = {step}\n\n"
+        body = "union all m{}, t0" if union else "from m{}\n    select id, ts"
+        tables += f"table t{i + 1}:\n    {body.format(i)}\n\n"
+    query = "    from t4\n    select id, v = ts + hours(1)\n"
+    sql = calls.file_sql(tmp_path, "sqlite", query, f"{tables}query result:")
+    if not native.qualified:
+        return
+    calculated = 0
+
+    def seconds(text: str) -> int:
+        nonlocal calculated
+        calculated += 1
+        return calendar.timegm(datetime.fromisoformat(text).timetuple())
+
+    def day(text: str, months: str, _floor: str) -> str:
+        nonlocal calculated
+        calculated += 1
+        moved = calls.add_months(datetime.fromisoformat(text), int(months.split()[0]))
+        return str(moved.date())
+
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.execute("CREATE TABLE `rows` (`id` INTEGER, `ts` TEXT) STRICT")
+        connection.execute(
+            "INSERT INTO `rows` VALUES (1, '2024-01-31 10:00:00.000000')"
+        )
+        rows = connection.execute(sql).fetchall()
+        # The function of SQLite that each move calls, counted.
+        if step.startswith("ts"):
+            connection.create_function("unixepoch", 1, seconds)
+        else:
+            connection.create_function("date", 3, day)
+        # Another text, as Python keeps the statement of the first one.
+        assert connection.execute(sql + "\n").fetchall() == rows
+    native.observe("moved_once", [sql, rows, calculated])
+    late = "2024-01-31 15" if step.startswith("ts") else "2024-05-29 11"
+    assert (1, f"{late}:00:00.000000") in rows
+    # Five moves, each of which calls it for its check, its seconds and its microseconds.
+    assert 0 < calculated <= 5 * 3 * len(rows)
+
+
+# Rows of `rows` with a time and a number that no test may move or triple in the last one.
+_OPEN_ENDED = (
+    (1, "2024-01-01 10:00:00.000000", 3, "2024-01-01 12:00:00.000000"),
+    (2, "2024-01-02 10:00:00.000000", 4, "2024-01-03 00:00:00.000000"),
+    (3, "2024-01-05 10:00:00.000000", 1 << 62, "9999-12-31 00:00:00.000000"),
+)
+_SPANS = "table spans:\n    from rows\n    select id, n, tn, start = ts + hours(9)\n\n"
+_AGAIN = "table again:\n    from spans\n    select id, n, start = start + hours(1)\n\n"
+_FLAGS = (
+    "table flags:\n    from spans\n    select id, n, short = tn - start < days(30)\n\n"
+)
+_TRIPLES = "table triples:\n    from rows\n    select id, tn, start = ts + hours(9), big = n * 3\n\n"
+_DAYS = """table days:
+    from spans
+    let day = add_months(start, 1)
+    group by day
+    select day, id = max(n) - 2, most = max(n)
+
+"""
+_TOTALS = (
+    "table totals:\n    from rows\n    group by id\n    select id, most = max(n)\n\n"
+)
+_PLACES = """table places:
+    from rows
+    select id, n, place = row_number() window(partition by n order by id)
+
+"""
+_BOTH = """table pairs:
+    from rows
+    select id, n
+
+table both:
+    union distinct pairs, pairs
+
+"""
+_EVERY = _BOTH.replace("distinct", "all")
+_SORTED = "table ordered:\n    from rows\n    select id, n\n    order by n, id\n\n"
+_SHORT = "tn - start < days(30)"
+_BESIDE = """from rows
+    let o = {}
+    left join o on o.id == rows.id and {{}} and o.n * 3 < 100
+    select id = o.id"""
+_JOINED = """from spans
+    let o = rows
+    inner join o on o.id == spans.id and {}
+    where {}
+    select id = spans.id"""
+
+
+def _open_ended(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        "CREATE TABLE `rows` (`id` INTEGER, `ts` TEXT, `n` INTEGER, `tn` TEXT) STRICT"
+    )
+    connection.executemany("INSERT INTO `rows` VALUES (?, ?, ?, ?)", _OPEN_ENDED)
+
+
+@pytest.mark.parametrize(
+    ("tables", "first", "query"),
+    (
+        (_SPANS, _SHORT, "from spans\n    where {} and n * 3 < 100\n    select id"),
+        (
+            _SPANS,
+            _SHORT,
+            'from spans\n    where {} and tn + days(1) < "2024-06-01 00:00:00"\n    select id',
+        ),
+        (
+            _SPANS,
+            "months_between(start, tn) < 5",
+            "from spans\n    where {} and 0 <= n * 3 <= 100\n    select id",
+        ),
+        (
+            _SPANS,
+            _SHORT,
+            "from spans\n    where id > 0 and {} and id < 9 and (n * 3 < 100 or n * 5 < 7)\n"
+            "    select id",
+        ),
+        (
+            _SPANS + _AGAIN,
+            'start < "2024-01-05 00:00:00"',
+            "from again\n    where {} and n * 3 < 100\n    select id",
+        ),
+        (
+            _SPANS,
+            _SHORT,
+            "from spans\n    let short = {}\n    where short and n * 3 < 100\n    select id",
+        ),
+        (
+            _SPANS + _FLAGS,
+            "short",
+            "from flags\n    where {} and 100 / (n - 4611686018427387904) < 9\n    select id",
+        ),
+        (
+            _TRIPLES,
+            _SHORT,
+            "from triples\n    where {} and big < 100\n    select id",
+        ),
+        (
+            _TRIPLES,
+            _SHORT,
+            "from triples\n    where {}\n    group by id, big\n    select id, big, c = count()\n"
+            "    having big < 100",
+        ),
+        (
+            _SPANS,
+            'day < "2024-02-05 00:00:00"',
+            "from spans\n    let day = add_months(start, 1)\n    group by day\n    select v = max(n) - 2, day\n    having {} and max(n) * 3 < 100",
+        ),
+        (
+            _SPANS + _DAYS,
+            'day < "2024-02-05 00:00:00"',
+            'from days\n    where {} and day + hours(most * 3) > "2024-01-01 00:00:00"\n'
+            "    select id",
+        ),
+        (
+            _TOTALS,
+            "most < 9",
+            "from totals\n    where {} and most * 3 < 100\n    select id",
+        ),
+        (
+            _PLACES,
+            "n < 9",
+            "from places\n    where {} and n * 3 < 100\n    select id, place",
+        ),
+        (_BOTH, "n < 9", "from both\n    where {} and n * 3 < 100\n    select id"),
+        (
+            _EVERY,
+            "n < 9",
+            "from both\n    where {} and n * 3 < 100\n    group by id\n    select id, c = count()",
+        ),
+        (_EVERY, "o.n < 9", _BESIDE.format("both")),
+        (
+            _SORTED,
+            "n < 9",
+            "from ordered\n    where {} and n * 3 < 100\n    group by id\n    select id, c = count()",
+        ),
+        (
+            "",
+            "n < 9",
+            "from rows\n    select id, n, place = row_number() window(partition by n order by id)\n"
+            "    qualify {} and n * 3 < 100",
+        ),
+        (_SPANS, 'o.start < "2024-01-05 00:00:00"', _BESIDE.format("spans")),
+        (
+            "",
+            "max(n) != 4611686018427387904",
+            "from rows\n    group by id\n    select id, most = max(n)\n"
+            "    having {} and 100 / (max(n) - 4611686018427387904) < 9",
+        ),
+        (
+            _SPANS,
+            _SHORT,
+            "from spans\n    where {} and any(o.id == spans.id and spans.n * 3 < 100 for o in rows)\n"
+            "    select id",
+        ),
+        (
+            _SPANS,
+            "spans.tn - spans.start < days(30)",
+            _JOINED.format("{} and spans.n * 3 < 100", "o.id < 9"),
+        ),
+        (
+            _SPANS,
+            "spans.tn - spans.start < days(30)",
+            _JOINED.format("o.n * 3 < 100", "{}"),
+        ),
+    ),
+    ids=(
+        "number",
+        "moved",
+        "range",
+        "parts",
+        "chain",
+        "let",
+        "column",
+        "read",
+        "key",
+        "having",
+        "groups",
+        "totals",
+        "places",
+        "sets",
+        "every-group",
+        "every-left",
+        "ordered",
+        "qualify",
+        "left",
+        "quotient",
+        "any",
+        "on",
+        "where-and-on",
+    ),
+)
+def test_a_row_that_an_earlier_test_leaves_out_runs_no_later_check(
+    tables: str, first: str, query: str, native: _Native, tmp_path: Path
+) -> None:
+    """SQLite runs the parts of a condition that hold a subquery of the row after all others, takes
+    those over a relation that it does not write into the reader into it, the last one first, and
+    fills an index that it builds for a LEFT JOIN by the parts over stored columns alone."""
+
+    kept, every = (
+        calls.file_sql(
+            tmp_path,
+            "sqlite",
+            f"    {query.format(test)}\n",
+            f"{tables}query result:",
+        )
+        # The check fails for the row that the first test leaves out.
+        for test in (first, f"({first} or True)")
+    )
+    if not native.qualified:
+        return
+    with closing(sqlite3.connect(":memory:")) as connection:
+        _open_ended(connection)
+        found = sorted({row[0] for row in connection.execute(kept)} - {None})
+        with pytest.raises(sqlite3.OperationalError) as failed:
+            connection.execute(every).fetchall()
+    native.observe("tests_in_order", [kept, found, str(failed.value)])
+    assert found == [1, 2]
+
+
+@pytest.mark.parametrize(
+    ("query", "rows"),
+    (
+        (
+            """    let few:
+        values(id: Int, n: Int):
+            3, 4611686018427387904
+    from few
+    where n < 9 and n * 3 < 100
+    select id
+""",
+            [],
+        ),
+        (
+            """    from rows
+    let o = marked
+    left join o on o.id == rows.id and o.kept and o.n * 3 < 100
+    select id = rows.id, other = o.id
+""",
+            [(1, None), (2, None), (3, None)],
+        ),
+    ),
+    ids=("values", "constant"),
+)
+def test_a_test_that_no_row_passes_keeps_all_from_a_later_check(
+    query: str, rows: list[object], native: _Native, tmp_path: Path
+) -> None:
+    marked = "table marked:\n    from rows\n    select id, n, kept = False\n\n"
+    sql = calls.file_sql(tmp_path, "sqlite", query, f"{marked}query result:")
+    if not native.qualified:
+        return
+    with closing(sqlite3.connect(":memory:")) as connection:
+        _open_ended(connection)
+        found = connection.execute(sql).fetchall()
+    native.observe("no_row_passes", [sql, repr(found)])
+    assert found == rows
+
+
+@pytest.mark.parametrize(
+    "table",
+    (
+        "table one:\n    from rows\n    group by id, n\n    select id, n, m = max(m)\n\n",
+        "table each:\n    from rows\n    select id, n, m\n\n"
+        "table one:\n    union all each, each\n\n",
+    ),
+    ids=("group", "every"),
+)
+def test_a_check_beside_another_input_loses_no_row_by_two_indexes(
+    table: str, native: _Native, tmp_path: Path
+) -> None:
+    """SQLite writes the parts beside an OR into the search by each index of the OR, but computes a
+    subquery in them once. It writes none in which it sees the subquery."""
+    sql = calls.file_sql(
+        tmp_path,
+        "sqlite",
+        "    from rows\n    let o = one\n"
+        "    inner join o on (rows.id == o.id or rows.n == o.n) and o.n > 0 and o.m > rows.m * 3\n"
+        "    select id = rows.id, other = o.id\n",
+        f"{table}query result:",
+    )
+    if not native.qualified:
+        return
+    found = []
+    for indexes in ((), ("id, m", "n")):
+        with closing(sqlite3.connect(":memory:")) as connection:
+            connection.execute(
+                "CREATE TABLE `rows` (`id` INTEGER, `n` INTEGER, `m` INTEGER) STRICT"
+            )
+            connection.executemany(
+                "INSERT INTO `rows` VALUES (?, ?, ?)",
+                [(n, n % 4 + 1, n % 5) for n in range(20)],
+            )
+            for number, columns in enumerate(indexes):
+                connection.execute(f"CREATE INDEX `by_{number}` ON `rows` ({columns})")
+            found.append(sorted(connection.execute(sql).fetchall()))
+            plan = connection.execute(f"EXPLAIN QUERY PLAN {sql}").fetchall()
+    native.observe("rows_by_two_indexes", [sql, found])
+    assert any("MULTI-INDEX OR" in row[3] for row in plan)
+    assert found[0] == found[1] != []
+
+
+_LOW = "table low:\n    from {}\n    select id, n, big = n * 3, less = n - 1\n\n"
+_LOWS = _EVERY + _LOW.format("both")
+_LAST = "from low\n    where id > 0 and {}\n    select id"
+
+
+@pytest.mark.parametrize(
+    ("tables", "query"),
+    (
+        (_LOWS, _LAST.format("(n > 9 or big < 100)")),
+        (_LOWS, _LAST.format("(less > 9 or big < 100)")),
+        (_LOWS, _LAST.format("(n < 9 and big > 0 or id == 3)")),
+        (_LOWS, _LAST.format("not (n < 9 and big > 100)")),
+        (
+            _LOWS
+            + "table fine:\n    from low\n    select id, ok = n > 9 or big < 100\n\n",
+            "from fine\n    where id > 0 and ok\n    select id",
+        ),
+        (
+            _SORTED + _LOW.format("ordered"),
+            "from low\n    where id > 0 and (n > 9 or big < 100)\n    group by id\n"
+            "    select id, c = count()",
+        ),
+        (
+            "table tops:\n    from rows\n    group by id\n    select id, n = max(n)\n\n"
+            + _LOW.format("tops"),
+            _LAST.format("(n > 9 or big < 100)"),
+        ),
+        (
+            _LOW.format("rows"),
+            "from rows\n    let o = low\n"
+            "    left join o on o.id == rows.id and o.less > 0 and (o.n > 9 or o.big < 100)\n"
+            "    select id = o.id",
+        ),
+    ),
+    ids=("every", "checks", "and", "not", "column", "ordered", "group", "left"),
+)
+def test_an_or_behind_a_test_keeps_its_right_side_from_a_row(
+    tables: str, query: str, native: _Native, tmp_path: Path
+) -> None:
+    """SQLite runs both sides of an `or` that is a value, as in a subquery, and the right one first
+    where only the left one holds a subquery."""
+    kept, every = (
+        calls.file_sql(tmp_path, "sqlite", f"    {body}\n", f"{tables}query result:")
+        for body in (query, "from low\n    select big")
+    )
+    if not native.qualified:
+        return
+    with closing(sqlite3.connect(":memory:")) as connection:
+        _open_ended(connection)
+        found = sorted({row[0] for row in connection.execute(kept)})
+        # `big` fails for the last row.
+        with pytest.raises(sqlite3.OperationalError):
+            connection.execute(every).fetchall()
+    native.observe("or_in_order", [kept, found])
+    assert found == [1, 2, 3]
+
+
+@pytest.mark.parametrize(
+    ("value", "found"),
+    (
+        ("n > 9 or big < 100", [True, True, True]),
+        ("n < 9 and big > 9", [False, True, False]),
+        ("not (n < 9 and big > 9)", [True, False, True]),
+        ("0 <= n <= 9 <= big or True", [True, True, True]),
+        ("-9 <= -n <= big", [True, True, False]),
+        ("id == 3 or big < 100 or n * 5 < 7", [True, True, True]),
+        ("id == 3 or less * 2 < 1 or big < 100", [True, True, True]),
+        ("any(o.id == low.id for o in rows) or big < 100", [True, True, True]),
+        ("(1 if n > 9 or big < 10 else 0) > 0", [True, False, True]),
+        ("(1 if 0 <= nullif(n, n) <= big else 0) < 1", [True, True, True]),
+        ("(n < 9 and big > 9) or id == 3 or big < 0", [False, True, True]),
+    ),
+    ids=(
+        "or",
+        "and",
+        "not",
+        "chain",
+        "range",
+        "own",
+        "last",
+        "any",
+        "if",
+        "none",
+        "nest",
+    ),
+)
+@pytest.mark.parametrize("place", ("value", "column", "where"))
+@pytest.mark.parametrize("mode", ("file", "project"))
+def test_a_check_that_comes_in_with_a_column_runs_behind_the_left_side(
+    value: str,
+    found: list[bool],
+    place: str,
+    mode: str,
+    native: _Native,
+    tmp_path: Path,
+) -> None:
+    """Of an `and`, an `or` or a range, as a check in the program's own text."""
+    query = {
+        "value": f"from low\n    select id, ok = {value}",
+        "column": "from fine\n    select id, ok",
+        "where": f"from low\n    where {value}\n    select id, ok = True",
+    }[place]
+    fine = f"table fine:\n    from low\n    select id, ok = {value}\n\n"
+    entry = f"{_LOW.format('rows')}{fine}query result:"
+    sql = _sql(mode, tmp_path, f"    {query}\n", entry)
+    if not native.qualified:
+        return
+    with closing(sqlite3.connect(":memory:")) as connection:
+        _open_ended(connection)
+        rows = sorted(connection.execute(sql).fetchall())
+    native.observe("column_check_in_order", [sql, rows])
+    expected = enumerate(found, 1)
+    assert rows == [(n, ok) for n, ok in expected if ok or place != "where"]
+
+
+@pytest.mark.parametrize("mode", ("file", "project"))
+@pytest.mark.parametrize("place", ("inline", "direct", "column"))
+def test_a_subquery_column_guards_a_later_check(
+    mode: str, place: str, native: _Native, tmp_path: Path
+) -> None:
+    """A reader can take the conjunction as a whole column of its WHERE."""
+    guard = "any(o.id == rows.id and o.n > 9 for o in rows)"
+    tables = f"table low:\n    from rows\n    select id, q = {guard}, big = n * 3\n\n"
+    source, test = "low", "not q and big < 100"
+    if place == "inline":
+        tables = ""
+        source, test = "rows", f"not {guard} and n * 3 < 100"
+    elif place == "column":
+        tables += f"table fine:\n    from low\n    select id, flag = {test}\n\n"
+        source, test = "fine", "flag"
+    query = f"    from {source}\n    where {test}\n    select id\n"
+    sql = _sql(mode, tmp_path, query, f"{tables}query result:")
+    if not native.qualified:
+        return
+    with closing(sqlite3.connect(":memory:")) as connection:
+        _open_ended(connection)
+        rows = sorted(connection.execute(sql).fetchall())
+        connection.execute("UPDATE `rows` SET n = ? WHERE id = 3", (-(1 << 62),))
+        with pytest.raises(sqlite3.OperationalError, match="integer overflow"):
+            connection.execute(sql).fetchall()
+    native.observe("subquery_before_check", [sql, rows])
+    assert rows == [(1,), (2,)]
+
+
+@pytest.mark.parametrize("indexed", (False, True))
+@pytest.mark.parametrize("operator", ("x.id == low.big", "same_value(x.id, low.big)"))
+def test_a_checked_column_in_a_nested_lookup_waits_for_the_outer_guard(
+    indexed: bool, operator: str, native: _Native, tmp_path: Path
+) -> None:
+    """An index lookup can run the right side before a guard hidden by a projection."""
+    entry = """table low:
+    from rows
+    select id, q = any(o.id == rows.id and o.n > 9 for o in rows), big = n * 3
+
+query result:"""
+    query = f"    from low\n    select id, flag = any(not low.q and {operator} for x in rows)\n"
+    sql = _sql("project", tmp_path, query, entry)
+    if not native.qualified:
+        return
+    with closing(sqlite3.connect(":memory:")) as connection:
+        _open_ended(connection)
+        if indexed:
+            connection.execute("CREATE INDEX by_id ON `rows`(id)")
+        connection.execute("UPDATE `rows` SET n = 1 WHERE id = 1")
+        rows = sorted(connection.execute(sql))
+        connection.execute("UPDATE `rows` SET n = ? WHERE id = 3", (-(1 << 62),))
+        with pytest.raises(sqlite3.OperationalError, match="integer overflow"):
+            connection.execute(sql).fetchall()
+    native.observe("a_guard_before_a_lookup", [sql, rows])
+    assert rows == [(1, 1), (2, 0), (3, 0)]
+
+
+_LOW_FIRST = _LOW.format("rows").removesuffix("\n") + "    order by id\n\n"
+_FEW = "    where any(o.id == low.id and o.n < 9 for o in rows)\n"
+
+
+@pytest.mark.parametrize(
+    ("value", "found"),
+    (
+        ("n > 9 or big < 100", [True, True, True]),
+        ("n < 9 and big > 9", [False, True, False]),
+        ("not (n < 9 and big > 9)", [True, False, True]),
+        ("0 <= n <= 9 <= big or True", [True, True, True]),
+        ("(n > 9 or big < 10) and (n > 9 or big < 12) or n == 4", [True, True, True]),
+        ("(1 if n > 9 or big < 10 else 0) > 0", [True, False, True]),
+    ),
+    ids=("or", "and", "not", "chain", "nested", "if"),
+)
+@pytest.mark.parametrize("place", ("value", "column", "every", "limit"))
+def test_a_check_of_an_ordered_table_runs_behind_the_left_side(
+    value: str, found: list[bool], place: str, native: _Native, tmp_path: Path
+) -> None:
+    """SQLite computes an ordered table by itself, with each check for every row, where an output of
+    its reader holds a function or a subquery."""
+    query = {
+        "column": "from fine\n    select id, ok",
+        "every": f"from both\n    select id, ok = {value}",
+        "limit": f"from low\n    select id, ok = {value}\n    order by id\n    limit 9",
+    }.get(place, f"from low\n    select id, ok = {value}")
+    fine = f"table fine:\n    from low\n    select id, ok = {value}\n\n"
+    more = _LOW_FIRST.replace("low", "more")
+    both = f"{more}table both:\n    union all low, more\n\n"
+    sql = calls.file_sql(
+        tmp_path,
+        "sqlite",
+        f"    {query}\n",
+        f"{_LOW_FIRST}{fine}{both}query result:",
+    )
+    if not native.qualified:
+        return
+    with closing(sqlite3.connect(":memory:")) as connection:
+        _open_ended(connection)
+        rows = sorted(connection.execute(sql).fetchall())
+    native.observe("ordered_column_check", [sql, rows])
+    times = 2 if place == "every" else 1
+    assert rows == [(n, ok) for n, ok in enumerate(found, 1) for _ in range(times)]
+
+
+@pytest.mark.parametrize(
+    "order", ("", "    order by id\n"), ids=("any-order", "ordered")
+)
+@pytest.mark.parametrize(
+    ("value", "found"),
+    (("n < 0 or big < 10", [1, 0]), ("n > 0 and big > 9", [0, 1])),
+    ids=("or", "and"),
+)
+def test_a_check_of_an_ordered_table_runs_for_no_row_that_a_where_leaves_out(
+    value: str, found: list[int], order: str, native: _Native, tmp_path: Path
+) -> None:
+    """Also by a test that SQLite does not take into the table."""
+    low = _LOW.format("rows").removesuffix("\n") + f"{order}\n"
+    kept, every = (
+        calls.file_sql(
+            tmp_path,
+            "sqlite",
+            f"    from low\n{where}    select id, ok = {value}\n",
+            f"{low}query result:",
+        )
+        for where in (_FEW, "")
+    )
+    if not native.qualified:
+        return
+    with closing(sqlite3.connect(":memory:")) as connection:
+        _open_ended(connection)
+        rows = sorted(connection.execute(kept).fetchall())
+        # `big` fails for the last row.
+        with pytest.raises(sqlite3.OperationalError):
+            connection.execute(every).fetchall()
+    native.observe("ordered_check_behind_a_where", [kept, rows])
+    assert rows == list(enumerate(found, 1))
+
+
+@pytest.mark.parametrize(
+    ("tables", "query", "found"),
+    (
+        (
+            "table fine:\n    from later\n"
+            "    select id, tn, start, ok = n < 0 or big < 100\n\n",
+            "from fine\n    where tn - start < days(30) and ok\n    select id",
+            [(1,), (2,)],
+        ),
+        (
+            _SORTED,
+            "from ordered\n    select id, ok = any(o.tn - o.start < days(30)"
+            " and (o.n < 0 or o.big < 9) == True for o in later)",
+            [(1, 0), (2, 0), (3, 0)],
+        ),
+    ),
+    ids=("column", "any"),
+)
+def test_a_guarded_value_behind_a_part_with_a_subquery_waits_for_it(
+    tables: str, query: str, found: list[object], native: _Native, tmp_path: Path
+) -> None:
+    """The guard of an output over an ordered table holds no subquery, so SQLite would run a part
+    that reads it before one that does; a condition inside such an output keeps its own form."""
+    sql = calls.file_sql(
+        tmp_path, "sqlite", f"    {query}\n", f"{_LATER}{tables}query result:"
+    )
+    if not native.qualified:
+        return
+    with closing(sqlite3.connect(":memory:")) as connection:
+        _open_ended(connection)
+        # `big` fails for the last row, which the first part leaves out.
+        rows = sorted(connection.execute(sql).fetchall())
+    native.observe("guard_behind_a_subquery", [sql, rows])
+    assert rows == found
+
+
+_LATER = (
+    "table later:\n    from rows\n"
+    "    select id, n, tn, start = ts + hours(9), big = n * 3\n    order by id\n\n"
+)
+_FINE = (
+    f"{_LOW_FIRST}table passed:\n    from low\n    select id, n, big\n\n"
+    "table fine:\n    from passed\n    select id, n, big, ok = n < 9 and big > 9\n\n"
+)
+_AGAIN_FINE = (
+    _FINE.replace("low", "more").replace("passed", "next").replace("fine", "again")
+)
+_ANY_ORDER = f"{_FINE}{_AGAIN_FINE}".replace("    order by id\n", "")
+_REACHES = {
+    "one": (_FINE, "from fine\n    where {}\n    "),
+    "union": (
+        f"{_FINE}{_AGAIN_FINE}table both:\n    union all fine, again\n\n",
+        "from both\n    where {}\n    ",
+    ),
+    "table": (
+        f"{_FINE}table picked:\n    from fine\n    where {{}}\n    select id, n\n\n",
+        "from picked\n    ",
+    ),
+    "table-of-union": (
+        f"{_ANY_ORDER}table both:\n    union all fine, again\n\n"
+        "table picked:\n    from both\n    where {}\n    select id, n\n\n",
+        "from picked\n    ",
+    ),
+}
+
+
+@pytest.mark.parametrize("place", _REACHES)
+@pytest.mark.parametrize(
+    "test",
+    (
+        "((n < 9 and coalesce(big, 0) > 9) if n < 100 else False)",
+        "(n < 9 and coalesce(big, 0) > 9) == True",
+        "(n < 9 and n * 2 < 20 and coalesce(big, 0) > 9)",
+        "(n < 9 and abs(big) > 9)",
+        "ok",
+        "not (n > 9 or not ok)",
+        "not (n > 9 or big < 10)",
+    ),
+    ids=("branch", "compared", "own", "both", "column", "column-deep", "plain"),
+)
+@pytest.mark.parametrize(
+    ("reader", "found"),
+    (
+        ("select c = count(), s = sum(id)", lambda n: [(n, 2 * n)]),
+        (
+            "group by id\n    select id, s = sum(id)\n    order by id",
+            lambda n: [(2, 2 * n)],
+        ),
+        (
+            "select id, r = row_number() window(order by id)\n    order by id, r",
+            lambda n: [(2, i + 1) for i in range(n)],
+        ),
+        (
+            "select id\n    qualify row_number() window(order by id) == 1",
+            lambda n: [(2,)],
+        ),
+        ("group by id\n    select id, c = count()", lambda n: [(2, n)]),
+        ("select id = id + 1", lambda n: [(3,)] * n),
+        ("select id, four = any(o.n == 4 for o in rows)", lambda n: [(2, 1)] * n),
+    ),
+    ids=(
+        "total",
+        "ordered-sum",
+        "ordered-window",
+        "qualify",
+        "group",
+        "arithmetic",
+        "any",
+    ),
+)
+def test_a_where_with_a_guarded_value_reaches_an_ordered_table(
+    place: str,
+    test: str,
+    reader: str,
+    found: Callable[[int], list[object]],
+    native: _Native,
+    tmp_path: Path,
+) -> None:
+    """SQLite takes no part of a WHERE with a subquery into a relation that it computes by itself."""
+    tables, query = _REACHES[place]
+    sql = calls.file_sql(
+        tmp_path,
+        "sqlite",
+        f"    {query.format(test)}{reader}\n",
+        f"{tables.format(test)}query result:",
+    )
+    if not native.qualified:
+        return
+    with closing(sqlite3.connect(":memory:")) as connection:
+        _open_ended(connection)
+        # `big` fails for the last row.
+        rows = connection.execute(sql).fetchall()
+    native.observe("where_into_an_ordered_table", [sql, rows])
+    assert rows == found(2 if "union" in place else 1)
+
+
+def test_a_guard_inside_a_sum_runs_after_the_ordered_input(
+    native: _Native, tmp_path: Path
+) -> None:
+    """The reader's ORDER BY lets SQLite drop the input order for a count, but not a sum."""
+    count, total = (
+        calls.file_sql(
+            tmp_path,
+            "sqlite",
+            "    from low\n    group by id\n"
+            f"    select id, c = {function}(1 if n < 9 and big > 9 else 0)\n"
+            "    order by id\n",
+            f"{_LOW_FIRST}query result:",
+        )
+        for function in ("count", "sum")
+    )
+    if not native.qualified:
+        return
+    with closing(sqlite3.connect(":memory:")) as connection:
+        _open_ended(connection)
+        rows = connection.execute(count).fetchall()
+        with pytest.raises(sqlite3.OperationalError, match="integer overflow"):
+            connection.execute(total).fetchall()
+    native.observe("guard_inside_a_total", [count, total, rows])
+    assert rows == [(1, 1), (2, 1), (3, 1)]
+
+
+@pytest.mark.parametrize("join", ("inner", "left"))
+@pytest.mark.parametrize("total", ("sum", "avg"))
+def test_a_guarded_column_filters_an_ordered_table_before_a_join_and_total(
+    join: str, total: str, native: _Native, tmp_path: Path
+) -> None:
+    sql = calls.file_sql(
+        tmp_path,
+        "sqlite",
+        f"    from fine\n    let o = rows\n    {join} join o on o.id == fine.id\n"
+        f"    where fine.ok\n    select s = {total}(o.id)\n",
+        f"{_FINE}query result:",
+    )
+    if not native.qualified:
+        return
+    with closing(sqlite3.connect(":memory:")) as connection:
+        _open_ended(connection)
+        rows = connection.execute(sql).fetchall()
+    native.observe("guarded_column_before_a_join", [sql, rows])
+    assert rows == [(2,)]
+
+
+@pytest.mark.parametrize(
+    "ok",
+    ("id == 2 and big > 9", "id == 2 and big > 9 or id == 1 and big > 9"),
+    ids=("and", "or"),
+)
+@pytest.mark.parametrize(
+    "order", ("", "    order by id\n"), ids=("any-order", "ordered")
+)
+@pytest.mark.parametrize(
+    ("query", "found"),
+    (
+        ("from fine\n    where ok\n    select id", [(2,)]),
+        (
+            "from fine\n    where ok\n    select id, twice = id * 2\n    order by id",
+            [(2, 4)],
+        ),
+        (
+            "from fine\n    let o = rows\n    inner join o on o.n == fine.n\n"
+            "    where fine.ok\n    select id = fine.id, twice = o.id * 2",
+            [(2, 4)],
+        ),
+        (
+            "from rows\n    select id, twice = n * 0, some = any(f.ok for f in fine)",
+            [(1, 0, 1), (2, 0, 1), (3, 0, 1)],
+        ),
+        (
+            "from fine\n    where tn - start < days(30) and ok\n    select id",
+            [(2,)],
+        ),
+    ),
+    ids=("alone", "own-order", "join", "any", "behind"),
+)
+def test_a_guarded_column_still_finds_rows_by_an_index(
+    ok: str,
+    order: str,
+    query: str,
+    found: list[object],
+    native: _Native,
+    tmp_path: Path,
+) -> None:
+    """A list serves no index, so a column that a WHERE of its reader reads has none."""
+    later = _LATER.replace("    order by id\n", order)
+    sql = calls.file_sql(
+        tmp_path,
+        "sqlite",
+        f"    {query}\n",
+        f"{later}table fine:\n    from later\n    select id, n, tn, start, ok = {ok}\n\n"
+        "query result:",
+    )
+    if not native.qualified:
+        return
+    with closing(sqlite3.connect(":memory:")) as connection:
+        _open_ended(connection)
+        connection.execute("CREATE INDEX `by_id` ON `rows` (id)")
+        rows = connection.execute(sql).fetchall()
+        plan = connection.execute(f"EXPLAIN QUERY PLAN {sql}").fetchall()
+    native.observe("guarded_column_by_an_index", [sql, rows])
+    assert rows == found
+    assert any("USING INDEX by_id (id=?)" in row[3] for row in plan), plan
+
+
+_LISTED = """shape Pair:
+    id: Int
+    a: Bool | None
+    m: Int | None
+    k = unique(id)
+
+source pairs: Pair = sqlite.table("pairs")
+
+table priced:
+    from pairs
+    select id, a, price = 10 / m
+    order by id
+
+table flags:
+    from priced
+    select id, a, high = price > 3
+
+query result:
+    from {}
+    select ok = {}
+"""
+_Bool = bool | None
+
+
+def _either(left: _Bool, right: Callable[[], _Bool]) -> _Bool:
+    if left:
+        return True
+    last = right()
+    return True if last else None if None in (left, last) else False
+
+
+def _both(left: _Bool, right: Callable[[], _Bool]) -> _Bool:
+    last = _either(None if left is None else not left, lambda: _not(right()))
+    return _not(last)
+
+
+def _not(value: _Bool) -> _Bool:
+    return None if value is None else not value
+
+
+@pytest.mark.parametrize(
+    ("table", "value", "model"),
+    (
+        ("priced", "a or price > 3", lambda a, high: _either(a, high)),
+        ("priced", "a and price > 3", lambda a, high: _both(a, high)),
+        ("flags", "a or high", lambda a, high: _either(a, high)),
+        ("flags", "a and high", lambda a, high: _both(a, high)),
+        (
+            "priced",
+            "a and (a if price > 3 else False)",
+            lambda a, high: _both(a, lambda: a if high() else False),
+        ),
+        (
+            "priced",
+            "(((a or price > 3) and price > 3) or price > 3) and price > 3",
+            lambda a, high: _both(_either(_both(_either(a, high), high), high), high),
+        ),
+        (
+            "priced",
+            "(((a and price > 3) or price > 3) and price > 3) or price > 3",
+            lambda a, high: _either(_both(_either(_both(a, high), high), high), high),
+        ),
+    ),
+    ids=("or", "and", "or-column", "and-column", "if", "nested-and", "nested-or"),
+)
+def test_a_list_keeps_a_check_behind_the_left_side(
+    table: str,
+    value: str,
+    model: Callable[[_Bool, Callable[[], _Bool]], _Bool],
+    native: _Native,
+    tmp_path: Path,
+) -> None:
+    """SQLite computes the items of an IN list in their order, up to the first that matches: every
+    pair of true, false and NULL, a right side that fails, and a column that holds 2 for true."""
+    text = _LISTED.format(table, value)
+    emitted = cli.emit_sql(tmp_path, text, "sqlite", "--format", "json")
+    assert emitted.code == 0, emitted.json["diagnostics"]
+    sql = str(emitted.json["artifacts"][-1]["sql"])
+    assert " IN (" in sql and "(SELECT" not in sql, sql
+    if not native.qualified:
+        return
+    found: list[object] = []
+    expected: list[object] = []
+    for a, m in product((0, 1, 2, None), (1, 5, None, 0)):
+
+        def high(m: int | None = m) -> _Bool:
+            return None if m is None else 10 // m > 3
+
+        with closing(sqlite3.connect(":memory:")) as connection:
+            connection.execute(
+                "CREATE TABLE pairs (id INTEGER, a INTEGER, m INTEGER) STRICT"
+            )
+            connection.execute("INSERT INTO pairs VALUES (1, ?, ?)", (a, m))
+            try:
+                found.append(connection.execute(sql).fetchone()[0])
+            except sqlite3.OperationalError:
+                found.append("fails")
+        try:
+            expected.append(model(None if a is None else bool(a), high))
+        except ZeroDivisionError:
+            expected.append("fails")
+    native.observe("list_in_order", [sql, found])
+    assert found == expected
+
+
+_TALL = (
+    "table t0:\n    from rows\n    select id, m, z = n, price = 10 / m\n\n"
+    + "".join(
+        f"table t{n}:\n    from t{n - 1}\n    select id, m, price, z = {{}}\n\n"
+        for n in range(1, 6)
+    )
+)
+_LONG = f"table t5:\n    from rows\n    select id, z = n, big = {' + '.join(['n'] * 100)}\n\n"
+
+
+@pytest.mark.parametrize(
+    ("tables", "test", "found"),
+    (
+        (_TALL.replace("{}", "(z if 0 <= z <= price else 0)"), "", 0),
+        (_TALL.replace("{}", "(z if m != 0 and 1 <= z <= price else 0)"), "", 0),
+        (_LONG, " and 0 <= z <= big", 50),
+    ),
+    ids=("if", "and", "where"),
+)
+def test_a_range_that_is_no_value_repeats_nothing(
+    tables: str, test: str, found: int, native: _Native, tmp_path: Path
+) -> None:
+    """In the test of an `if`, in a `where` and beside an `and` there. So a chain of tables stays one
+    SELECT, which finds one row by an index and runs no check for the others."""
+    sql = calls.file_sql(
+        tmp_path,
+        "sqlite",
+        f"    from t5\n    where id == 1{test}\n    select id, z\n",
+        f"{tables}query result:",
+    )
+    assert "MATERIALIZED" not in sql
+    if not native.qualified:
+        return
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.execute(
+            "CREATE TABLE `rows` (`id` INTEGER, `n` INTEGER, `m` INTEGER) STRICT"
+        )
+        connection.execute("CREATE INDEX `by_id` ON `rows` (id)")
+        connection.executemany(
+            "INSERT INTO `rows` VALUES (?, ?, ?)", [(1, 50, 5), (2, 7, 0)]
+        )
+        rows = connection.execute(sql).fetchall()
+        plan = connection.execute(f"EXPLAIN QUERY PLAN {sql}").fetchall()
+    native.observe("range_in_an_if", [sql, rows])
+    assert rows == [(1, found)]
+    assert [row[3] for row in plan] == ["SEARCH rows USING INDEX by_id (id=?)"]
+
+
+def _sql(mode: str, tmp_path: Path, query: str, entry: str) -> str:
+    if mode == "file":
+        return calls.file_sql(tmp_path, "sqlite", query, entry)
+    document = calls.project(tmp_path / "project", "sqlite", query, entry=entry)
+    assert document["status"] == "VERIFIED", document
+    return str(document["sql"])
+
+
+def _guarded_lookups(
+    sql: str,
+    rows: list[tuple[int, int, int | None]],
+    index: str,
+    native: _Native,
+) -> list[list[tuple[Any, ...]]]:
+    """The first row overflows only when its guard admits it."""
+    found = []
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.execute("CREATE TABLE rows(id INTEGER, n INTEGER, m INTEGER) STRICT")
+        connection.executemany(
+            "INSERT INTO rows VALUES (?, ?, ?)",
+            rows,
+        )
+        for step in ("", index, "ANALYZE"):
+            if step:
+                connection.execute(step)
+            found.append(connection.execute(sql).fetchall())
+            connection.execute("UPDATE rows SET n = 1 WHERE id = 1")
+            with pytest.raises(sqlite3.OperationalError, match="integer overflow"):
+                connection.execute(sql).fetchall()
+            connection.execute("UPDATE rows SET n = 0 WHERE id = 1")
+    native.observe("nested_any", [sql, found])
+    return found
+
+
+@pytest.mark.parametrize("mode", ("file", "project"))
+@pytest.mark.parametrize("same", (False, True))
+@pytest.mark.parametrize("negated", (False, True))
+@pytest.mark.parametrize(
+    ("guard", "inside"),
+    (
+        ("any(w.id == rows.id and w.n > 0 for w in rows)", False),
+        ("not any(w.id == rows.id and w.n == 0 for w in rows)", False),
+        ("any(w.id == x.id and w.n > 0 for w in rows)", False),
+        ("any(w.id == x.id and w.n > 0 for w in rows)", True),
+    ),
+)
+def test_a_nested_any_guards_a_check_after_an_independent_lookup(
+    mode: str,
+    same: bool,
+    negated: bool,
+    guard: str,
+    inside: bool,
+    native: _Native,
+    tmp_path: Path,
+) -> None:
+    """Finding x by id must not move the check ahead of the test of w."""
+    value = "y.m" if inside else "x.m"
+    check = f"same_value({value}, rows.m * 2)" if same else f"rows.m * 2 == {value}"
+    if inside:
+        check = f"any(y.id == x.id and {check} for y in rows)"
+    test = f"any({guard} and x.id == rows.id and {check} for x in rows)"
+    clause = (
+        f"where not {test}\n    select id" if negated else f"select id, ok = {test}"
+    )
+    sql = _sql(
+        mode,
+        tmp_path,
+        f"    from rows\n    {clause}\n    order by id\n",
+        "query result:",
+    )
+    if not native.qualified:
+        return
+    flags = [(1, 0), (2, 1), (3, int(same)), (4, 0)]
+    expected = [(i,) for i, ok in flags if not ok] if negated else flags
+    found = _guarded_lookups(
+        sql,
+        [(1, 0, 2**62), (2, 1, 0), (3, 1, None), (4, 1, -(2**62))],
+        "CREATE UNIQUE INDEX by_id ON rows(id)",
+        native,
+    )
+    assert found == [expected] * 3
+
+
+@pytest.mark.parametrize("check", ("x.id == c.y", "same_value(x.id, c.y)"))
+def test_a_projected_any_guards_a_checked_lookup_in_a_file(
+    check: str, native: _Native, tmp_path: Path
+) -> None:
+    source = (
+        "table c:\n    from rows\n"
+        "    select id, q = any(w.id == rows.id and w.n == 0 for w in rows), y = m * 3\n\n"
+        "query result:"
+    )
+    query = f"    from c\n    select id, flag = any(not c.q and {check} for x in rows)\n    order by id\n"
+    sql = calls.file_sql(tmp_path, "sqlite", query, source)
+    if not native.qualified:
+        return
+    found = _guarded_lookups(
+        sql,
+        [(1, 0, 2**62), (2, 1, 1), (3, 1, 2)],
+        "CREATE INDEX by_id ON rows(id)",
+        native,
+    )
+    assert found == [[(1, 0), (2, 1), (3, 0)]] * 3
+
+
+_GUARDED = "from rows\n    where {}\n    select id"
+_GUARDED_FEW = (
+    "table few:\n    from rows\n    where n != 0 and m * 3 > 1\n    select id, n\n\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("tables", "query", "written"),
+    (
+        ("", _GUARDED.format("n != 0 and m * 3 > 1 and n == 2"), "`n` IS 2"),
+        ("", _GUARDED.format("n > 0 and m * 3 > 1 and 2 == n"), "`n` IS 2"),
+        ("", _GUARDED.format("n != 0 and m * 3 > 1 and n in (2,)"), "`n` IS 2"),
+        (
+            "",
+            _GUARDED.format("(m * 3 > 1 if n != 0 else False) and n == 2"),
+            "`n` IS 2",
+        ),
+        (
+            "",
+            _GUARDED.format("id > 1 and m * 3 > 1 and n == 2 and id == n"),
+            "`n` IS 2",
+        ),
+        (
+            "",
+            "from rows\n    let o = rows\n    inner join o on o.id == rows.id and o.n == 2\n"
+            "    where o.n != 0 and o.m * 3 > 1\n    select id = o.id",
+            "`n` IS 2",
+        ),
+        (_GUARDED_FEW, "from few\n    where n == 2\n    select id", "`n` IS 2"),
+        (
+            "table few:\n    from rows\n    select id, n, q = n != 0, y = m * 3\n\n",
+            "from few\n    where q and y > 1 and n == 2\n    select id",
+            "`n` IS 2",
+        ),
+        (
+            _GUARDED_FEW.replace("n\n\n", "n, c = count() window(partition by n)\n\n"),
+            "from few\n    where n == 2\n    select id, c",
+            "`n` IS 2",
+        ),
+        (
+            "",
+            "from rows\n    where any(o.id == rows.id and o.n != 0 and o.m * 3 > 1 and o.n == 2 for o in rows)\n"
+            "    select id",
+            "`n` IS 2",
+        ),
+        # Nothing stands before the check that the constant could change, and none of these fails.
+        ("", _GUARDED.format("n == 2 and n != 0 and m * 3 > 1"), "`n` = 2"),
+        ("", _GUARDED.format("id != 1 and m * 3 > 1 and n == 2"), "`n` = 2"),
+        ("", _GUARDED.format("n != 0 and m > 1 and n == 2"), "`n` = 2"),
+    ),
+    ids=(
+        "guard",
+        "turned",
+        "list",
+        "conditional",
+        "equal",
+        "on",
+        "table",
+        "hidden",
+        "window",
+        "any",
+        "first",
+        "other",
+        "none",
+    ),
+)
+@pytest.mark.parametrize("mode", ("file", "project"))
+def test_the_constant_of_a_test_reaches_no_guard_of_a_check(
+    tables: str,
+    query: str,
+    written: str,
+    mode: str,
+    native: _Native,
+    tmp_path: Path,
+) -> None:
+    """SQLite 3.53.1 writes the 2 of `n = 2` into `n <> 0`, and runs the check for each row. An
+    index finds the rows of `n IS 2` too."""
+    sql = _sql(mode, tmp_path, f"    {query}\n", f"{tables}query result:")
+    columns = re.sub(r"`c\d+`", "`n`", sql)
+    assert re.search(re.escape(written).replace("`n`", "`n`\\)?"), columns), sql
+    if not native.qualified:
+        return
+    found = []
+    for index in ("id", "n"):
+        with closing(sqlite3.connect(":memory:")) as connection:
+            connection.execute(
+                "CREATE TABLE `rows` (`id` INTEGER, `n` INTEGER, `m` INTEGER) STRICT"
+            )
+            connection.executemany(
+                "INSERT INTO `rows` VALUES (?, ?, ?)",
+                [(1, 0, 2**62), (2, 2, 3), (3, 2, 0), (4, 1, 3)],
+            )
+            connection.execute(f"CREATE INDEX `by` ON `rows` (`{index}`)")
+            found.append([row[0] for row in connection.execute(sql)])
+            plan = connection.execute(f"EXPLAIN QUERY PLAN {sql}").fetchall()
+    native.observe("constant_of_a_test", [sql, found])
+    assert found == [[2], [2]]
+    joined = "any(" in query or "join" in query
+    assert joined or any("(n=?)" in row[3] for row in plan)
+
+
+@pytest.mark.parametrize(
+    ("table", "test"),
+    (
+        ("select id, n, y = m * 3", "y > 1 and n == nullif(2, 1)"),
+        ("select id, n, m", "m * 3 > 1 and n == nullif(2, 1)"),
+        ("where m * 3 > 1\n    select id, n", "id > 0 and n == nullif(2, 1)"),
+    ),
+    ids=("projected", "direct", "inside"),
+)
+@pytest.mark.parametrize("mode", ("file", "project"))
+def test_an_unrelated_check_keeps_the_index_of_a_constant(
+    table: str, test: str, mode: str, native: _Native, tmp_path: Path
+) -> None:
+    """The check reads m, so the equality on n can keep its spelling and its index."""
+    entry = f"table few:\n    from rows\n    {table}\n\nquery result:"
+    query = f"    from few\n    where {test}\n    select id\n"
+    sql = _sql(mode, tmp_path, query, entry)
+    if native.qualified:
+        with closing(sqlite3.connect(":memory:")) as connection:
+            connection.execute(
+                "CREATE TABLE `rows` (`id` INTEGER, `n` INTEGER, `m` INTEGER) STRICT"
+            )
+            connection.executemany(
+                "INSERT INTO `rows` VALUES (?, ?, ?)",
+                [(1, 0, 3), (2, 2, 3), (3, 2, None), (4, 2, 0)],
+            )
+            connection.execute("CREATE INDEX by_n ON `rows`(n)")
+            rows = connection.execute(sql).fetchall()
+            plan = connection.execute(f"EXPLAIN QUERY PLAN {sql}").fetchall()
+        native.observe("index_of_an_unrelated_column", [sql, rows, plan])
+        assert rows == [(2,)]
+        assert any("USING INDEX by_n (n=?)" in row[3] for row in plan)
+    column = "`few`.`n`"
+    if mode == "project":
+        column = "`s0`.`c1`" if "y =" in table else "`s0`.`n`"
+    assert f"({column} = (NULLIF(2, 1)))" in sql, sql
+
+
+@pytest.mark.parametrize("test", ("n == nullif(2, 2)", "n in (None if 1 == 1 else 2,)"))
+@pytest.mark.parametrize("mode", ("file", "project"))
+def test_a_constant_none_behind_a_check_equals_no_none(
+    test: str, mode: str, native: _Native, tmp_path: Path
+) -> None:
+    """An `IS` would find the row whose `n` is `None`."""
+    few = "table few:\n    from rows\n    select id, m, n = None if id == 1 else n\n\n"
+    query = f"from few\n    where m * 3 > 1 and (n is None or n != 9) and {test}\n    select id"
+    sql = _sql(mode, tmp_path, f"    {query}\n", f"{few}query result:")
+    if not native.qualified:
+        return
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.execute(
+            "CREATE TABLE `rows` (`id` INTEGER, `n` INTEGER, `m` INTEGER) STRICT"
+        )
+        connection.executemany(
+            "INSERT INTO `rows` VALUES (?, ?, ?)", [(1, 2, 3), (2, 2, 3)]
+        )
+        found = connection.execute(sql).fetchall()
+    native.observe("constant_none", [sql, found])
+    assert found == []
+
+
+@pytest.mark.parametrize("mode", ("file", "project"))
+def test_a_time_before_its_column_reaches_no_guard_of_a_check(
+    mode: str, native: _Native, tmp_path: Path
+) -> None:
+    """SQLite 3.53.1 writes the constant of `'...' COLLATE BINARY = ts` into the first part."""
+    first, second = "2024-01-01 00:00:00", "2024-01-02 00:00:00"
+    test = f'ts != "{first}" and m * 3 > 1 and "{second}" == ts'
+    sql = _sql(mode, tmp_path, f"    {_GUARDED.format(test)}\n", "query result:")
+    if not native.qualified:
+        return
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.execute(
+            "CREATE TABLE `rows` (`id` INTEGER, `ts` TEXT, `m` INTEGER) STRICT"
+        )
+        connection.executemany(
+            "INSERT INTO `rows` VALUES (?, ?, ?)",
+            [(1, f"{first}.000000", 2**62), (2, f"{second}.000000", 3)],
+        )
+        found = connection.execute(sql).fetchall()
+    native.observe("time_before_its_column", [sql, found])
+    assert found == [(2,)]
+
+
+_KEYED = "    from rows\n    let o = {}\n    {} join o on {}\n    select id = rows.id, other = o.id\n"
+_NEXT = """table one:
+    from rows
+    select id, n, m
+
+table two:
+    from rows
+    select id = id + 1, n, m
+
+table every:
+    union all one, two
+
+"""
+
+
+@pytest.mark.parametrize(
+    ("tables", "table", "kind", "on", "plan"),
+    (
+        (
+            _NEXT.replace("id + 1", "id"),
+            "every",
+            "inner",
+            "(o.n == rows.n * 2 or o.id == rows.id)",
+            "MULTI-INDEX OR",
+        ),
+        (
+            _SORTED,
+            "ordered",
+            "left",
+            "o.n > 0 and (o.n == rows.n * 2 or o.id == rows.id)",
+            "MULTI-INDEX OR",
+        ),
+        (
+            "table later:\n    from rows\n    select id, n, z = m + 1\n\n",
+            "later",
+            "left",
+            "o.z > 0 and (o.n == rows.n * 2 or o.id == rows.id)",
+            "MULTI-INDEX OR",
+        ),
+        (_NEXT, "every", "left", "o.m >= 0 and o.id == rows.id", "SEARCH o "),
+        (
+            _SORTED,
+            "ordered",
+            "inner",
+            "o.n > 0 and same_value(o.id, rows.n * 2)",
+            "SEARCH rows USING INDEX by_0 (id=?)",
+        ),
+        (
+            _SORTED,
+            "ordered",
+            "inner",
+            "o.n > 0 and o.id in (rows.n * 2, rows.m)",
+            "SEARCH rows USING INDEX by_0 (id=?)",
+        ),
+    ),
+    ids=("every", "ordered", "computed", "column", "same", "in"),
+)
+def test_a_check_in_a_key_leaves_a_join_its_index(
+    tables: str,
+    table: str,
+    kind: str,
+    on: str,
+    plan: str,
+    native: _Native,
+    tmp_path: Path,
+) -> None:
+    sql = calls.file_sql(
+        tmp_path, "sqlite", _KEYED.format(table, kind, on), f"{tables}query result:"
+    )
+    # Without a test before it the check stands where it is.
+    assert ("(SELECT CASE" in sql) == (on.count(" and ") > 0 and "rows.n * 2" in on)
+    if not native.qualified:
+        return
+    with closing(sqlite3.connect(":memory:")) as connection:
+        _numbered(connection, ("id", "n"))
+        found = connection.execute(f"EXPLAIN QUERY PLAN {sql}").fetchall()
+    native.observe("key_by_index", [sql, repr(found)])
+    assert any(plan in row[3] for row in found)
+
+
+def _numbered(connection: sqlite3.Connection, indexes: Sequence[str]) -> None:
+    connection.execute(
+        "CREATE TABLE `rows` (`id` INTEGER, `n` INTEGER, `m` INTEGER, `ts` TEXT, `tn` TEXT) STRICT"
+    )
+    connection.executemany(
+        "INSERT INTO `rows` VALUES (?, ?, ?, ?, ?)",
+        [
+            (n, n % 7, n % 5, _hour(n * 5 % 11), _hour(n * 3 % 13 + 1))
+            for n in range(40)
+        ],
+    )
+    for number, columns in enumerate(indexes):
+        connection.execute(f"CREATE INDEX `by_{number}` ON `rows` ({columns})")
+
+
+def _hour(hour: int) -> str:
+    return f"2024-01-01 {hour:02}:00:00.000000"
+
+
+@pytest.mark.parametrize(
+    ("name", "table", "first", "broken"),
+    (("spans", _SPANS, _SHORT, [2]), ("both", _EVERY, "n < 9", [2, 2])),
+    ids=("spans", "both"),
+)
+def test_a_data_rule_checks_no_row_that_its_filter_leaves_out(
+    name: str,
+    table: str,
+    first: str,
+    broken: list[int],
+    native: _Native,
+    tmp_path: Path,
+) -> None:
+    rule = f"check sane:\n    from {name}\n    where {first}\n    ensure n * 3 < 11\n\n"
+    text = calls.file_text(
+        "sqlite", "    from rows\n    select id\n", f"{table}{rule}query q:"
+    )
+    emitted = cli.emit_sql(
+        tmp_path, text, "sqlite", "--kind", "check", "--format", "json"
+    ).json
+    assert emitted["diagnostics"] == []
+    (sane,) = (rule for rule in emitted["checks"] if rule["name"] == "sane")
+    if not native.qualified:
+        return
+    with closing(sqlite3.connect(":memory:")) as connection:
+        _open_ended(connection)
+        found = [
+            connection.execute(sane[name]).fetchall() for name in ("sql", "rows_sql")
+        ]
+    native.observe("rule_in_order", [repr(sane), repr(found)])
+    assert found[0] == [(len(broken),)]
+    assert [row[0] for row in found[1]] == broken
+
+
+def test_a_data_rule_over_a_duration_finds_the_rows_that_break_it(
+    native: _Native, tmp_path: Path
+) -> None:
+    """The violating rows of a test, of a filter and of a total, as Python finds them."""
+
+    rules = (
+        "check late:\n    from rows\n    ensure tn - ts <= days(30)\n\n"
+        "check moved:\n    from rows\n    where d + days(28) < dn\n    ensure n < 0\n\n"
+        "check total:\n    from rows\n    group by n\n"
+        "    ensure max(tn) - min(ts) > hours(1)\n"
+    )
+    emitted = cli.emit_sql(
+        tmp_path,
+        calls.file_text("sqlite", "    from rows\n    select id\n", rules + "query q:"),
+        "sqlite",
+        "--kind",
+        "check",
+        "--format",
+        "json",
+    ).json
+    assert emitted["diagnostics"] == []
+    names = ("late", "moved", "total")
+    statements = {r["name"]: r for r in emitted["checks"] if r["name"] in names}
+    if not native.qualified:
+        return
+    rows = calls.ROWS[5:16]
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.execute(
+            "CREATE TABLE `rows` (`id`, `ts`, `d`, `n`, `tn`, `dn`, `m`)"
+        )
+        connection.executemany(
+            "INSERT INTO `rows` VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [tuple(map(calls.stored, row)) for row in rows],
+        )
+        found = {
+            name: (
+                connection.execute(statements[name]["sql"]).fetchone()[0],
+                len(connection.execute(statements[name]["rows_sql"]).fetchall()),
+            )
+            for name in names
+        }
+    native.observe("duration_rules", [repr(statements), repr(found)])
+    named: list[dict[str, Any]] = [
+        dict(zip((n for n, _, _ in calls.FIELDS), row, strict=True)) for row in rows
+    ]
+    day, hour = timedelta(days=1), timedelta(hours=1)
+    late = sum(r["tn"] - r["ts"] > 30 * day for r in named)
+    moved = sum(r["d"] + 28 * day < r["dn"] and r["n"] >= 0 for r in named)
+    groups = [[r for r in named if r["n"] == n] for n in {r["n"] for r in named}]
+    total = sum(
+        max(r["tn"] for r in group) - min(r["ts"] for r in group) <= hour
+        for group in groups
+    )
+    assert min(late, moved, total) > 0
+    assert found == {"late": (late,) * 2, "moved": (moved,) * 2, "total": (total,) * 2}
+
+
+@pytest.mark.parametrize(
+    "form",
+    (
+        "m + month(ts + hours(n))",
+        "tn > ts + hours(n)",
+        "ts + hours(n) > tn",
+        "tn == ts + hours(n) or m > 0",
+        "m + k",
+        "m < k",
+    ),
+)
+def test_a_check_over_a_moved_time_runs_beside_a_none(
+    form: str, native: _Native, tmp_path: Path
+) -> None:
+    # The operands of the move stand in a SELECT of their own, since a table computes `ts`. SQLite
+    # skips an operand that is one where the other operand is NULL.
+    sql = calls.project(
+        tmp_path / "project",
+        "sqlite",
+        f"    from latest\n    select id, v = {form}\n",
+        entry="table later:\n    from rows\n    select id, n, m, tn, ts = ts + hours(1)\n\n"
+        "table latest:\n    from later\n"
+        "    select id, n, m, tn, ts, k = month(ts + hours(n))\n\nquery result:",
+    )["sql"]
+    if not native.qualified:
+        return
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.execute("CREATE TABLE `rows` (`id`, `ts`, `tn`, `n`, `m`)")
+        row = (1, "2024-01-01 00:00:00.000000", None, 1 << 62, None)
+        connection.execute("INSERT INTO `rows` VALUES (?, ?, ?, ?, ?)", row)
+        with pytest.raises(sqlite3.OperationalError) as failed:
+            connection.execute(sql).fetchall()
+    native.observe("moved_beside_none", [sql, str(failed.value)])
+    assert str(failed.value).startswith("bad JSON path: 'Pietto Duration overflow:")
+
+
+_ORDERED = {
+    "where": "from later\n    where ts < {end} and n * 3 < 100\n    select id",
+    "bool": "from later\n    where ts < {end} and (n * 3 < 3 or n * 5 > 2)\n    select id",
+    "range": "from later\n    where ts < {end} and 0 < n * 3 <= 100\n    select id",
+    "column": "from later\n    where ts < {end} and y < 100\n    select id",
+    "difference": "from later\n    where tn - ts < days(30) and tn + days(1) < {end}\n"
+    "    select id",
+    "instant": 'from later\n    where instant(ts, "UTC") + hours(1) < instant({end}, "UTC")'
+    " and n * 3 < 100\n    select id",
+    "quotient": "from rows\n    where n / 3.0 < 100.0 and n * 3 < 100\n    select id",
+    "table": "from short\n    where add_months(tn, 1) < {end}\n    select id",
+    "left": "from rows\n    left join later on later.id == rows.id and later.ts < {end}"
+    " and rows.n * 3 < 100\n    select id = rows.id, other = later.id",
+    "key": "from later\n    inner join rows on later.ts < {end} and rows.id == later.n + 1\n"
+    "    select id = later.id",
+    "join": "from later\n    inner join rows on rows.id == later.id and later.n * 3 < 100\n"
+    "    where later.ts < {end}\n    select id = later.id",
+    "any": "from later\n    where ts < {end}"
+    " and any(z.id == later.id and later.n * 3 < 100 for z in rows)\n    select id",
+    "group": "from later\n    where ts < {end}\n    group by y\n    select y, c = count()\n"
+    "    having y < 100",
+    "distinct": "from later\n    where ts < {end}\n    select n = count_distinct(id, y)",
+    "float": "from later\n    where ts < {end} and Float(n * 1.5) < 100.0\n    select id",
+    "floats": "from rows\n    where Float(id * 1.5) > Float(n) and n * 3 < 100\n    select id",
+    "read": "from rows\n    where id in early and n * 3 < 100\n    select id",
+    "scalar": "from rows\n    where ts < scalar latest.last and n * 3 < 100\n    select id",
+    "distinct table": "from short\n    select n = count_distinct(id, due)",
+    "distinct rest": "from dated\n    where id < 3\n    select n = count_distinct(id, due)",
+    "or": "from later\n    where tn - ts > days(9000) or y < 100\n    select id",
+    "ors": "from later\n    where tn - ts > days(9000) or n < 0 or y < 100 or y < 200\n"
+    "    select id",
+    "quotient or": "from later\n    where n / 3.0 > 200.0 or y < 100\n    select id",
+}
+
+
+@pytest.mark.parametrize("form", _ORDERED)
+def test_a_check_keeps_its_place_behind_a_computed_time(
+    form: str, native: _Native, tmp_path: Path
+) -> None:
+    """The last row passes no test before the check, or passes the `or` by the left one. SQLite runs
+    a test that holds a subquery of the row, as a move of a computed time does, after all others."""
+
+    chain = "".join(
+        f"table {name}:\n    from {below}\n"
+        f"    select id, n, tn, y = {y}, ts = ts + hours(1)\n\n"
+        for name, below, y in (("late", "rows", "n * 3"), ("later", "late", "y"))
+    )
+    end = '"2025-01-01 00:00:00"'
+    sql = calls.project(
+        tmp_path / "project",
+        "sqlite",
+        f"    {_ORDERED[form].format(end=end)}\n",
+        entry=f"{chain}table short:\n    from later\n    where ts < {end}\n"
+        "    select id, tn, due = add_months(tn, 1)\n\n"
+        "table dated:\n    from rows\n    where id > 0\n"
+        "    select id, due = add_months(tn, 1)\n\n"
+        f"table early:\n    from later\n    where ts < {end}\n    select id\n\n"
+        f"table latest:\n    from later\n    where ts < {end}\n    select last = max(ts)\n\n"
+        "query result:",
+    )["sql"]
+    if not native.qualified:
+        return
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.execute(
+            "CREATE TABLE `rows` (`id` INTEGER, `ts` TEXT, `tn` TEXT, `n` INTEGER) STRICT"
+        )
+        times = (
+            ("2024-01-01 10:00:00.000000", "2024-01-01 12:00:00.000000", 1),
+            ("2024-01-02 10:00:00.000000", "2024-01-03 00:00:00.000000", 2),
+            ("9000-01-05 10:00:00.000000", "9999-12-31 00:00:00.000000", (1 << 63) - 1),
+        )
+        connection.executemany(
+            "INSERT INTO `rows` VALUES (?, ?, ?, ?)",
+            [(i, *row) for i, row in enumerate(times, 1)],
+        )
+        found = sorted(connection.execute(sql).fetchall())
+        plan = [row[3] for row in connection.execute(f"EXPLAIN QUERY PLAN {sql}")]
+    native.observe("ordered_checks", [sql, repr(found), plan])
+    others: dict[str, list[tuple[int | None, ...]]] = {
+        "left": [(1, 1), (2, 2), (3, None)],
+        "group": [(3, 1), (6, 1)],
+        "distinct": [(2,)],
+        "distinct table": [(2,)],
+        "distinct rest": [(2,)],
+        "or": [(1,), (2,), (3,)],
+        "ors": [(1,), (2,), (3,)],
+        "quotient or": [(1,), (2,), (3,)],
+    }
+    assert found == others.get(form, [(1,), (2,)])
+    # The JOIN still finds its rows by the key that holds the check.
+    assert form != "key" or any("SEARCH" in step for step in plan)
+
+
+@pytest.mark.parametrize("operator", ["or", "and"])
+def test_a_chain_of_checks_repeats_each_operand_once(
+    operator: str, tmp_path: Path
+) -> None:
+    """The guard of each check computed the quotient again, five times here."""
+
+    tests = f" {operator} ".join(f"y < {n}" for n in range(4))
+    sql = calls.project(
+        tmp_path / "project",
+        "sqlite",
+        f"    from later\n    select id, v = n / 3.0 > 4242.5 {operator} {tests}\n",
+        entry="table later:\n    from rows\n    select id, n, y = n * 3\n\nquery result:",
+    )["sql"]
+    assert sql.count("42425") == 2
+
+
+_SPREAD = {
+    "or": "from late\n    where {found} and (tn > ts + hours(1) or m == 2)\n    select id",
+    "column": "from later\n    where {found} and (tn > ts or m == 2)\n    select id",
+    "bool": "from flagged\n    where {found} and flag\n    select id",
+    "any": "from flagged\n    where {found} and (known or m == 2)\n    select id",
+    "quotient": "from flagged\n    where {found} and (third > 1.0 or m == 2)\n    select id",
+    "distinct": "from single\n    where {found} and (tn > ts or m == 2)\n    select id",
+    "union": "from both\n    where (tn > ts or m == 2) and {found}\n    select id",
+    "picked": "from flagged\n    where picked and flag\n    select id",
+    "group": "from later\n    where tn > ts or m == 2\n    group by id, n\n"
+    "    select id, c = count()\n    having {found}",
+    "having": "from later\n    where tn > ts or m == 2\n    group by id, n\n"
+    "    select id, n, c = count()\n    having {found}",
+    "alone": "from later\n    where (id == 9 and tn > ts) or (n == 5 and tn > ts) or id == 12\n"
+    "    select id",
+    "alone flag": "from flagged\n    where own\n    select id",
+    "window": "from numbered\n    where (m == 1 or n == 5) and flag\n    select id, place",
+    "qualify": "from flagged\n    select id, place = row_number()"
+    " window(partition by m, n, flag order by id)\n    qualify (m == 1 or n == 5) and flag",
+    "exists": "from rows\n    where any(z.ts < rows.tn and (z.id == 9 or z.n == 5)"
+    " for z in later)\n    select id",
+    "exists and": "from rows\n    select id, v = any(z.n != rows.m and (z.tn > z.ts or z.m == 2)"
+    " and (z.id == 9 or z.n == 5) for z in later) and n * 3 < 100",
+    "join": "from later\n    inner join few on few.tn > later.ts\n"
+    "    where later.id == 9 or later.n == 5\n    select id = later.id",
+    "expression": "from later\n    inner join few on hour(few.tn) == hour(later.ts) + 3\n"
+    "    where later.id == 9 or later.n == 5\n    select id = later.id",
+}
+
+
+_SPREAD_TABLES = """table late:
+    from rows
+    select id, n, m, tn, ts = ts + hours(1)
+
+table later:
+    from late
+    select id, n, m, tn, ts = ts + hours(1)
+
+table flagged:
+    from later
+    select:
+        id
+        n
+        m
+        flag = tn > ts or m == 2
+        third = n / 3.0
+        known = any(z.id == later.m and z.n > 2 for z in rows)
+        picked = id == 9 or n == 5
+        own = (id == 9 and tn > ts) or (n == 5 and tn > ts)
+
+table numbered:
+    from flagged
+    select id, n, m, flag, place = row_number() window(partition by m, n, flag order by id)
+
+table single:
+    from later
+    select distinct id, n, m, tn, ts
+
+table early:
+    from rows
+    select id, n, m, tn, ts
+
+table both:
+    union all later, early
+
+table few:
+    from rows
+    where id == 5
+    select tn
+
+"""
+
+
+def _spread_alike(sql: str, native: _Native) -> None:
+    """The rows of `sql` without an index are those with each of some sets."""
+    found: list[list[tuple[int, ...]]] = []
+    plans = []
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.execute(
+            "CREATE TABLE `rows`"
+            " (`id` INTEGER, `ts` TEXT, `tn` TEXT, `n` INTEGER, `m` INTEGER) STRICT"
+        )
+        connection.executemany(
+            "INSERT INTO `rows` VALUES (?, ?, ?, ?, ?)",
+            [
+                (i, f"2024-01-01 0{i % 5}:00:00.000000", *rest)
+                for i in range(1, 61)
+                for rest in [
+                    (f"2024-01-01 0{i * 7 % 9}:30:00.000000", i % 7, i * 5 % 4)
+                ]
+            ],
+        )
+        for indexes in (
+            (),
+            ("id, m, ts, tn, n", "n, tn"),
+            ("id, ts", "n, id, m, tn, ts"),
+            ("id, n, m", "n, id"),
+            ("m, id", "id, tn, ts, m", "n, ts, m, id, tn"),
+            ("m, id, ts, tn, n", "n, tn"),
+            ("id, ts", "n, tn, ts, id, m", "CAST(SUBSTR(tn, 12, 2) AS INTEGER)"),
+            ("m, ts", "n, tn"),
+        ):
+            for at, columns in enumerate(indexes):
+                connection.execute(f"CREATE INDEX i{at} ON `rows` ({columns})")
+            found.append(sorted(connection.execute(sql).fetchall()))
+            plans.append(
+                [row[3] for row in connection.execute(f"EXPLAIN QUERY PLAN {sql}")]
+            )
+            for at in range(len(indexes)):
+                connection.execute(f"DROP INDEX i{at}")
+    native.observe("spread_tests", [sql, repr(found), plans])
+    assert found[0]
+    assert found == [found[0]] * len(found)
+    assert any("MULTI-INDEX OR" in step for plan in plans for step in plan)
+
+
+@pytest.mark.parametrize("form", _SPREAD)
+def test_a_computed_time_beside_an_or_found_by_two_indexes(
+    form: str, native: _Native, tmp_path: Path
+) -> None:
+    """SQLite writes a test into both branches of an `or` that it finds by two indexes, and a
+    subquery in it once: it read the row there in the index of the first branch, and lost rows.
+    An `or` that is alone still finds its rows so."""
+
+    query = _SPREAD[form].format(found="(id == 9 or n == 5)")
+    sql = calls.project(
+        tmp_path / "project",
+        "sqlite",
+        f"    {query}\n",
+        entry=f"{_SPREAD_TABLES}query result:",
+    )["sql"]
+    if not native.qualified:
+        return
+    _spread_alike(sql, native)
+
+
+_TWO = "((id == 9 and tn > ts) or (n == 5 and tn > ts))"
+_OTHER = "m * 2 > 5 or n * 2 == 10"
+_APART = {
+    "in": f"from later\n    where {_TWO} and m in found\n    select id",
+    "scalar": f"from later\n    where {_TWO} and tn <= scalar top.h\n    select id",
+    "output": f"from later\n    where {_TWO}\n    select id, k = any(z.id == later.m"
+    f" and ({_OTHER.replace('m *', 'z.m *').replace('n *', 'z.n *')}) for z in rows)",
+    "limited": "from picked\n    where m * 2 > 5 or n * 2 == 10\n    select id",
+    "union": "from pair\n    select id",
+}
+
+
+@pytest.mark.parametrize("form", _APART)
+def test_an_or_that_sqlite_joins_with_no_other_finds_its_rows_by_two_indexes(
+    form: str, native: _Native, tmp_path: Path
+) -> None:
+    kept = f"    where {_TWO}\n    select id, n, m, tn, ts\n"
+    sql = calls.project(
+        tmp_path / "project",
+        "sqlite",
+        f"    {_APART[form]}\n",
+        entry=f"{_SPREAD_TABLES}table found:\n    from rows\n    where {_OTHER}\n    select m\n\n"
+        f"table top:\n    from rows\n    where {_OTHER}\n    select h = max(tn)\n\n"
+        f"table picked:\n    from later\n{kept}    order by id\n    limit 1000\n\n"
+        f"table one:\n    from later\n{kept}\ntable two:\n    from early\n{kept}\n"
+        "table pair:\n    union all one, two\n\nquery result:",
+    )["sql"]
+    if native.qualified:
+        _spread_alike(sql, native)
+
+
+@pytest.mark.parametrize(
+    ("test", "indexed"),
+    (
+        ("id in keep or y > 5", False),
+        ("any(z.id == late.id and z.m == 2 for z in rows) or y > 5", False),
+        ("id <= scalar top.c or y > 5", False),
+        ("tn > ts and (id == 1 or y > 5)", False),
+        ("id in keep or (n == 4 and y > 5)", True),
+        ("id == 1 or (n == 4 and y > 5)", True),
+        ("id == 9 or id in keep or (n == 4 and y > 5) or id == 12", True),
+    ),
+)
+def test_a_check_of_a_column_keeps_out_of_a_row_that_an_or_takes_before(
+    test: str, indexed: bool, native: _Native, tmp_path: Path
+) -> None:
+    """SQLite runs the right side first where only the left one holds a subquery, both sides in a
+    SELECT without a table, and each branch by itself where indexes find the rows of all."""
+    columns = "id, n, m, tn, ts = ts + hours(1)"
+    sql = calls.project(
+        tmp_path / "project",
+        "sqlite",
+        f"    from late\n    where {test}\n    select id\n",
+        entry="table keep:\n    from rows\n    where id < 2\n    select id\n\n"
+        "table top:\n    from rows\n    where id < 2\n    select c = max(id)\n\n"
+        f"table moved:\n    from rows\n    select {columns}\n\ntable late:\n    from moved\n"
+        f"    select {columns}, y = m * 4611686018427387904\n\nquery result:",
+    )["sql"]
+    if not native.qualified:
+        return
+    found = []
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.execute(
+            "CREATE TABLE `rows`"
+            " (`id` INTEGER, `ts` TEXT, `tn` TEXT, `n` INTEGER, `m` INTEGER) STRICT"
+        )
+        times = "2024-01-01 00:00:00.000000", "2024-01-02 00:00:00.000000"
+        connection.executemany(
+            "INSERT INTO `rows` VALUES (?, ?, ?, ?, ?)",
+            [(1, *times, 4, 2), (2, *times, 4, 1), (3, *times, 5, 0)],
+        )
+        found.append(sorted(connection.execute(sql).fetchall()))
+        connection.execute("CREATE INDEX by_id ON `rows` (`id`)")
+        connection.execute("CREATE INDEX by_n ON `rows` (`n`)")
+        found.append(sorted(connection.execute(sql).fetchall()))
+        plan = connection.execute(f"EXPLAIN QUERY PLAN {sql}").fetchall()
+    native.observe("taken_before_a_check", [sql, found])
+    assert found == [[(1,), (2,)]] * 2
+    assert any("MULTI-INDEX OR" in row[3] for row in plan) == indexed
+
+
+# A single file has no `select distinct`.
+_FILE_SPREAD = {
+    **{form: query for form, query in _SPREAD.items() if form != "distinct"},
+    "set": "from all_of\n    where {found} and flag\n    select id",
+    "group": "from grouped\n    where picked\n    select id, c",
+}
+
+
+@pytest.mark.parametrize("form", _FILE_SPREAD)
+def test_a_computed_time_of_a_file_beside_an_or_found_by_two_indexes(
+    form: str, native: _Native, tmp_path: Path
+) -> None:
+    flags = "table {}:\n    from {}\n    select id, n, flag = tn > ts or m == 2\n\n"
+    tables = _SPREAD_TABLES.replace("distinct ", "").replace(
+        "n / 3.0", "Float(n) / 3.0"
+    )
+    tables += flags.format("one", "later") + flags.format("two", "early")
+    sql = calls.file_sql(
+        tmp_path,
+        "sqlite",
+        f"    {_FILE_SPREAD[form].format(found='(id == 9 or n == 5)')}\n",
+        f"{tables}table all_of:\n    union distinct one, two\n\n"
+        "table grouped:\n    from flagged\n    where flag\n    group by id, picked\n"
+        "    select id, picked, c = count()\n\nquery result:",
+    )
+    if native.qualified:
+        _spread_alike(sql, native)
+
+
+# Backward asof JOINs (EN-11): the tables hold tied joined rows, which a true `unique(...)`
+# would not, NULL keys and times on both sides, an exact match, equal earlier rows and a match
+# whose value is NULL. On `nocase` every Text and time column is COLLATE NOCASE.
+_ASOF_HEADER = """shape Earlier:
+    id: Int
+    k: Text | None
+    ts: Timestamp | None
+
+shape Joined:
+    k: Text | None
+    ts: Timestamp | None
+    v: Int | None
+    latest = unique(k, ts)
+    moment = unique(ts)
+
+source e: Earlier = sqlite.table("e")
+source j: Joined = sqlite.table("j")
+
+"""
+_ASOF_ROWS = {
+    "e": (
+        (1, "a", "2024-02-29 12:00:00.000000"),
+        (2, "a", "2024-02-29 12:00:00.000000"),
+        (3, "a", "2024-02-29 11:59:59.999999"),
+        (4, "A", "2024-02-29 23:00:00.000000"),
+        (5, "a", "2024-02-28 00:00:00.000000"),
+        (6, None, "2024-02-29 23:00:00.000000"),
+        (7, "a", None),
+        (8, "b", "2024-03-01 00:00:00.000000"),
+    ),
+    "j": (
+        ("a", "2024-02-29 00:00:00.000000", 10),
+        ("a", "2024-02-29 12:00:00.000000", 20),
+        ("a", "2024-02-29 12:00:00.000000", 21),
+        ("a", "2024-02-29 12:00:00.000001", 30),
+        ("A", "2024-02-29 13:00:00.000000", 40),
+        ("b", "2024-02-29 13:00:00.000000", None),
+        (None, "2024-02-29 13:00:00.000000", 60),
+        ("a", None, 70),
+    ),
+}
+_ASOF_KEYED = ((1, 20), (1, 21), (2, 20), (2, 21), (3, 10), (4, 40), (8, None))
+
+
+def _asof_cell(name: str, on: str, kind: str, *rows: tuple[int, int | None]) -> _Cell:
+    program = (
+        f"{_ASOF_HEADER}query q:\n    from e\n    let x = j\n"
+        f"    asof {kind} join x on {on}\n    select:\n        e.id\n        x.v\n"
+    )
+    return _Cell(
+        f"project-asof-{name}", program, ("id", "v"), rows, False, "asof", arguments=()
+    )
+
+
+_ASOF_BASE = (
+    _asof_cell(
+        "left",
+        "e.k == x.k and e.ts >= x.ts",
+        "left",
+        *_ASOF_KEYED,
+        *((i, None) for i in (5, 6, 7)),
+    ),
+    _asof_cell("inner", "x.k == e.k and x.ts <= e.ts", "inner", *_ASOF_KEYED),
+    _asof_cell(
+        "without-keys",
+        "e.ts >= x.ts",
+        "inner",
+        *((i, v) for i in (1, 2) for v in (20, 21)),
+        (3, 10),
+        *((i, v) for i in (4, 6, 8) for v in (40, None, 60)),
+    ),
+)
+_ASOF_CELLS = (
+    *_ASOF_BASE,
+    *(
+        replace(cell, name=f"{cell.name}-nocase", fixture="asof-nocase")
+        for cell in _ASOF_BASE
+    ),
+)
+
+
+@pytest.mark.parametrize("cell", _ASOF_CELLS, ids=lambda cell: cell.name)
+def test_each_asof_cell_matches_its_prewritten_oracle(
+    cell: _Cell, native: _Native, tmp_path: Path
+) -> None:
+    earlier = (("id", "Int", False), ("k", "Text", True), ("ts", "Timestamp", True))
+    joined = (("k", "Text", True), ("ts", "Timestamp", True), ("v", "Int", True))
+    document = project_files.contract(
+        project_files.source_entry("e", earlier),
+        project_files.source_entry("j", joined),
+    )
+    root = project_files.write(tmp_path / "project", cell.program, document, "")
+    _judge_asof(cell, _verified(cell.name, root)["sql"], native)
+
+
+@pytest.mark.parametrize("cell", _ASOF_BASE, ids=lambda cell: cell.name)
+def test_each_asof_cell_holds_in_a_single_file(cell: _Cell, native: _Native) -> None:
+    _judge_asof(cell, _emit(cell.program), native)
+
+
+# Cells of a project whose program a single file takes too, in the SQL of its own writer.
+_FILE_WINDOWS = tuple(
+    replace(cell, name=f"file-{cell.name}", arguments=None)
+    for cell in (*_WINDOW_BASE, _VALUE_WINDOWS)
+)
+
+
+@pytest.mark.parametrize("cell", _FILE_WINDOWS, ids=lambda cell: cell.name)
+def test_each_window_cell_holds_in_a_single_file(cell: _Cell, native: _Native) -> None:
+    sql = _emit(cell.program)
+    if not native.qualified:
+        return
+    record = _run(cell.fixture, sql)
+    native.observe("file_window", [cell.program, cell.fixture, sql, repr(record.rows)])
+    _judge(cell, sql, record)
+
+
+@pytest.mark.parametrize("cell", _EXISTS_BASE, ids=lambda cell: cell.name)
+def test_each_exists_cell_holds_in_a_single_file(cell: _Cell, native: _Native) -> None:
+    sql = _emit_all(cell.program)[-1][1]
+    assert ("EXISTS (SELECT 1 FROM" in sql) is ("any(" in cell.program), sql
+    if not native.qualified:
+        return
+    record = _join_run(cell.fixture, sql)
+    native.observe("file_exists", [cell.program, cell.fixture, sql, repr(record.rows)])
+    _judge(cell, sql, record)
+
+
+def _file_cell(name: str, body: str, columns: tuple[str, ...], *rows: Any) -> _Cell:
+    """Relations of one file over `t` and `u`, the last of them `q`."""
+    ordered = "\n    order by" in body.rsplit("query q", 1)[1]
+    return _Cell(f"file-{name}", _JOIN_HEADER + body, columns, rows, ordered, "join")
+
+
+_PER_N = """table per:
+    from t
+    group by n
+    select:
+        n
+        rows = count()
+        top = max(id)
+
+"""
+_FILE_RELATIONS = (
+    _file_cell(
+        "query-over-a-grouping",
+        _PER_N
+        + "query q:\n    from per\n    where rows > 1\n    select n, top\n    order by n\n",
+        ("n", "top"),
+        (7, 7),
+        (None, 8),
+    ),
+    _file_cell(
+        "grouping-of-a-grouping",
+        _PER_N
+        + "query q:\n    from per\n    group by rows\n"
+        + "    select rows, groups_of = count(), top = sum(top)\n    order by rows\n",
+        ("rows", "groups_of", "top"),
+        (1, 4, 15),
+        (2, 1, 8),
+        (3, 1, 7),
+    ),
+    _file_cell(
+        "filter-after-a-limit",
+        "table top:\n    from t\n    select id, n\n    order by id desc\n    limit 4\n\n"
+        "query q:\n    from top\n    where n == 7\n    select id\n",
+        ("id",),
+        *_ids(6, 7),
+    ),
+    _file_cell(
+        "count-of-distinct-rows",
+        "table pairs:\n    from t\n    select distinct n, b\n\n"
+        "query q:\n    from pairs\n    select pairs = count(), of_n = count(n)\n",
+        ("pairs", "of_n"),
+        (8, 6),
+    ),
+    _file_cell(
+        "relation-read-twice",
+        _PER_N
+        + "query q:\n    from per\n    let same = per\n"
+        + "    inner join same on same.rows == per.rows and same.top > per.top\n"
+        + "    select a = per.top, b = same.top\n    order by a, b\n",
+        ("a", "b"),
+        (1, 2),
+        (1, 3),
+        (1, 9),
+        (2, 3),
+        (2, 9),
+        (3, 9),
+    ),
+    _file_cell(
+        "outer-join-of-a-computed-key",
+        "table keys:\n    from u\n    select:\n        next = k + 1\n        w\n\n"
+        "query q:\n    from t\n    left join keys on keys.next == t.id\n"
+        "    where t.id < 4\n    select id = t.id, w = keys.w\n    order by t.id\n",
+        ("id", "w"),
+        (1, "A"),
+        (2, "\u00e9"),
+        (3, None),
+    ),
+    _file_cell(
+        "relation-let-and-values",
+        "query q:\n    let labels:\n        values(rows: Int, label: Text | None):\n"
+        '            1, "one"\n            2, None\n            4, "it\'s"\n'
+        "    let per:\n        from t\n        group by n\n        select:\n"
+        "            n\n            rows = count()\n"
+        "    from labels\n    left join per on per.rows == labels.rows\n"
+        "    select rows = labels.rows, label = labels.label, n = per.n\n"
+        "    order by labels.rows, per.n\n",
+        ("rows", "label", "n"),
+        (1, "one", INT_MIN),
+        (1, "one", 0),
+        (1, "one", 1),
+        (1, "one", INT_MAX),
+        (2, None, None),
+        (4, "it's", None),
+    ),
+    _file_cell(
+        "values-without-a-row",
+        "query q:\n    let none:\n        values(k: Int, x: Float)\n"
+        "    from none\n    select rows = count(), top = max(k), total = sum(x)\n",
+        ("rows", "top", "total"),
+        (0, None, 0.0),
+    ),
+    _file_cell(
+        "values-keep-the-sign-of-a-zero",
+        "query q:\n    let v:\n        values(x: Float, b: Bool | None):\n"
+        "            -0.0, True\n            1.5, None\n"
+        "    from v\n    select x, b\n",
+        ("x", "b"),
+        (-0.0, 1),
+        (1.5, None),
+    ),
+    _file_cell(
+        "any-over-a-grouping",
+        _PER_N
+        + "query q:\n    from u\n    where not any(p.n == u.k and p.rows > 1 for p in per)\n"
+        + "    select k\n    order by k\n",
+        ("k",),
+        *_ids(-1, 0, 1, 99),
+    ),
+    _file_cell(
+        "first-row-of-each-group",
+        "query q:\n    from t\n    where n is not None\n    select id\n"
+        "    qualify row_number() window(partition by n order by id desc) == 1\n",
+        ("id",),
+        *_ids(1, 2, 3, 7, 9),
+    ),
+    _file_cell(
+        "qualify-of-a-shown-and-a-hidden-window",
+        "query q:\n    from t\n    select:\n        id\n"
+        "        place = rank() window(order by n)\n"
+        "    qualify place <= 5 and lag(id) window(order by id) is not None\n"
+        "    order by place, id\n    limit 4\n",
+        ("id", "place"),
+        (3, 2),
+        (9, 3),
+        (5, 4),
+        (6, 4),
+    ),
+    _file_cell(
+        "windows-over-groups",
+        "query q:\n    from t\n    group by b\n    select:\n        b\n"
+        "        rows = count()\n        place = rank() window(order by rows desc)\n"
+        "        all_rows = sum(rows) window()\n    order by place, b\n",
+        ("b", "rows", "place", "all_rows"),
+        (1, 4, 1, 9),
+        (0, 3, 2, 9),
+        (None, 2, 3, 9),
+    ),
+    _file_cell(
+        "group-by-computed-values",
+        "query q:\n    from t\n    let short = len(s) < 1\n    let rest = id % 2\n"
+        "    group by short, rest\n    select:\n        short\n        rest\n"
+        "        rows = count()\n        twice = count() * 2\n    order by short, rest\n",
+        ("short", "rest", "rows", "twice"),
+        (0, 0, 4, 8),
+        (0, 1, 3, 6),
+        (1, 1, 1, 2),
+        (None, 1, 1, 2),
+    ),
+    _file_cell(
+        "like-is-exact-in-case-and-in-its-other-characters",
+        "query q:\n    let v:\n        values(id: Int, s: Text | None):\n"
+        '            1, "a*c"\n            2, "abc"\n            3, "A*c"\n'
+        '            4, "[x]"\n            5, "x"\n            6, None\n            7, "a?c"\n'
+        '    from v\n    select:\n        id\n        star = s like "a*%"\n'
+        '        one = s like "a_c"\n        set = s like "[x]"\n'
+        '        other = s not like "%c"\n    order by id\n',
+        ("id", "star", "one", "set", "other"),
+        (1, 1, 1, 0, 0),
+        (2, 0, 1, 0, 0),
+        (3, 0, 0, 0, 0),
+        (4, 0, 0, 1, 1),
+        (5, 0, 0, 0, 1),
+        (6, None, None, None, None),
+        (7, 0, 1, 0, 0),
+    ),
+    _file_cell(
+        "text-functions-of-a-field",
+        "query q:\n    from t\n    where id in (2, 5, 8, 9)\n    select:\n        id\n"
+        "        chars = len(s)\n        head = substr(s, 1, 1)\n"
+        '        swapped = replace(s, "A", "bc")\n        same = replace(s, s, "x")\n'
+        '        ends = ends_with(s, s)\n        wide = lpad(s, 3, "0")\n    order by id\n',
+        ("id", "chars", "head", "swapped", "same", "ends", "wide"),
+        (2, 1, "A", "bc", "x", 1, "00A"),
+        (5, None, None, None, None, None, None),
+        (8, 1, "\U0001f600", "\U0001f600", "x", 1, "00\U0001f600"),
+        (9, 0, "", "", "", 1, "000"),
+    ),
+    # A column that can fail, and that its reader leaves out for a row or never reads.
+    *(
+        _file_cell(
+            f"a-check-in-an-any-behind-{name}",
+            "table per:\n    from t\n"
+            "    let hit = any(r.k == t.n and 100 / t.n > 1 for r in u)\n    select:\n"
+            "        id\n        n\n        k = (id if hit else 0) * 2 + (id if hit else 4)\n\n"
+            + reader,
+            ("id", "y"),
+            *rows,
+        )
+        for name, reader, *rows in (
+            (
+                "an-if",
+                "query q:\n    from per\n    where id > 2\n"
+                "    select id, y = (k if n != 0 else 0)\n    order by id\n",
+                *((3, 0), (4, 0), (5, 15), (6, 18), (7, 21), (8, 0), (9, 27)),
+            ),
+            (
+                "a-coalesce",
+                "query q:\n    from per\n    select id, y = coalesce(id, k)\n"
+                "    order by id\n",
+                *((n, n) for n in range(1, 10)),
+            ),
+            (
+                "a-table-between",
+                "table mid:\n    from per\n    select id, w = (k if n != 0 else 0)\n\n"
+                "query q:\n    from mid\n    select id, y = w\n    order by id\n",
+                *((1, 4), (2, 4), (3, 0), (4, 0), (5, 15), (6, 18), (7, 21), (8, 0)),
+                (9, 27),
+            ),
+            (
+                "two-tables",
+                "table one:\n    from per\n    select id, n, k = (k if id > 0 else 0)\n\n"
+                "table two:\n    from one\n    select id, n, k = (k if id > 0 else 0)\n\n"
+                "query q:\n    from two\n    select id, y = (k if n != 0 else 0)\n"
+                "    order by id\n",
+                *((1, 4), (2, 4), (3, 0), (4, 0), (5, 15), (6, 18), (7, 21), (8, 0)),
+                (9, 27),
+            ),
+            (
+                "a-name-of-another-relation",
+                "query q:\n    from per\n"
+                "    select id, y = any(r.k == 7 and r.v == per.id + 5 for r in u)\n"
+                "    order by id\n",
+                *((n, int(n == 5)) for n in range(1, 10)),
+            ),
+        )
+    ),
+    *(
+        _file_cell(
+            f"a-failing-column-{name}",
+            f"table per:\n    from t\n{where}    select id, n, v = 100 / n\n\n"
+            + reader,
+            ("id", "y"),
+            *rows,
+        )
+        for name, where, reader, *rows in (
+            (
+                "beside-a-flag",
+                "",
+                "query q:\n    from per\n    let hit = any(r.k == per.n for r in u)\n"
+                "    where id > 2\n"
+                "    select id, y = (v if n != 0 else 0) + (id if hit else 0)\n"
+                "    order by id\n",
+                *((3, 3), (4, 0), (5, 19), (6, 20), (7, 21), (8, 0), (9, 109)),
+            ),
+            (
+                "behind-a-flag-in-a-where",
+                "",
+                "query q:\n    from per\n    let hit = any(r.k == per.n for r in u)\n"
+                "    where (n if hit else 0) * 2 > 0\n    select id, y = v\n    order by id\n",
+                *((5, 14), (6, 14), (7, 14), (9, 100)),
+            ),
+            (
+                "that-a-where-does-not-read",
+                "    where id > 2\n",
+                "query q:\n    from per\n    where 10 / id != 3\n    select id, y = id\n"
+                "    order by id\n",
+                *((n, n) for n in range(4, 10)),
+            ),
+            (
+                "that-an-on-does-not-read",
+                "    where id > 2\n",
+                "query q:\n    from u\n    inner join per on per.id == u.k and 10 / per.id != 3\n"
+                "    select id = per.id, y = u.v\n",
+                (7, 10),
+            ),
+            (
+                "that-a-left-join-does-not-read",
+                "    where id > 2\n",
+                "query q:\n    from u\n    left join per on per.id == u.k and u.k * 2 != 4\n"
+                "    select id = u.k, y = per.id\n    order by u.k\n",
+                *((-1, None), (0, None), (1, None), (7, 7), (99, None)),
+            ),
+        )
+    ),
+    *(
+        _file_cell(
+            f"no-column-of-{name}",
+            f"table per:\n    from t\n    where id > 2\n    select {column}\n\n"
+            "query q:\n    from per\n    where any(r.k * 2 == 14 for r in u)\n"
+            "    select rows = count()\n",
+            ("rows",),
+            (rows,),
+        )
+        for name, column, rows in (
+            ("a-relation", "v = 100 / n", 7),
+            ("a-total", "v = sum(id * 4611686018427387904)", 1),
+        )
+    ),
+    _file_cell(
+        "a-check-in-a-test-behind-that-of-the-reader",
+        "table per:\n    from t\n"
+        "    let hit = any(r.k == t.n and 100 / t.n > 1 for r in u)\n"
+        "    where (id if hit else 1) * 2 > 1\n    select id, n\n\n"
+        "query q:\n    from per\n    where n != 0\n    select id, n\n    order by id\n",
+        ("id", "n"),
+        *((1, INT_MIN), (2, INT_MAX), (5, 7), (6, 7), (7, 7), (9, 1)),
+    ),
+    _file_cell(
+        "a-failing-column-before-a-named-window",
+        "table per:\n    from t\n    let w = window(order by id)\n    where id > 2\n"
+        "    select v = 100 / n, place = row_number() window w\n    qualify place < 6\n\n"
+        "query q:\n    from per\n    where 10 / place != 3\n    select place\n"
+        "    order by place\n",
+        ("place",),
+        *_ids(1, 2, 4, 5),
+    ),
+)
+
+
+def _flags(count: int, value: str = "id") -> str:
+    """`count` flags of a row of `t` by its rows of `u`, and the sum of what they add."""
+    lets = [
+        f"    let h{i} = any(r.k == t.n and r.v > {10 * i} for r in u)\n"
+        for i in range(count)
+    ]
+    total = " + ".join(f"({value} if h{i} else 0)" for i in range(count))
+    return "".join(lets) + f"    let total = {total}\n"
+
+
+# Values with an `any(...)` in an operand that a check repeats. For the ids 3, 5, 6, 7 and 9 the
+# row of `u` has the `v` 20, 10, 10, 10 and 30.
+_FLAGGED = (
+    _file_cell(
+        "flags-in-a-sum",
+        "query q:\n    from t\n"
+        + _flags(3)
+        + "    where id > 2\n    select id, total, more = total * 2\n    order by id\n",
+        ("id", "total", "more"),
+        *((3, 6, 12), (4, 0, 0), (5, 5, 10), (6, 6, 12), (7, 7, 14), (8, 0, 0)),
+        (9, 27, 54),
+    ),
+    _file_cell(
+        "flags-in-a-where",
+        "query q:\n    from t\n"
+        + _flags(3)
+        + "    where total > 6 and id < 9\n    select id, total\n",
+        ("id", "total"),
+        (7, 7),
+    ),
+    _file_cell(
+        "flags-before-a-check",
+        "query q:\n    from t\n"
+        + _flags(3)
+        + "    where total > 6 and 100 / n > 20\n    select id\n",
+        ("id",),
+        *_ids(9),
+    ),
+    _file_cell(
+        "flags-with-a-check-of-their-own",
+        "query q:\n    from t\n"
+        "    let h0 = any(r.k == t.n and r.v * 2 > 20 for r in u)\n"
+        "    let h1 = any(r.k == t.n and r.v * r.v > 100 for r in u)\n"
+        "    let total = (id if h0 else 0) + (id if h1 else 0) + (1 if h1 else 0)\n"
+        "    where id > 2 and id < 8\n    select id, total\n    order by id\n    limit 4\n",
+        ("id", "total"),
+        *((3, 7), (4, 0), (5, 0), (6, 0)),
+    ),
+    _file_cell(
+        "flags-in-the-first-rows",
+        "query q:\n    from t\n"
+        + _flags(3)
+        + "    select id, total\n    order by id desc\n    limit 2\n",
+        ("id", "total"),
+        (9, 27),
+        (8, 0),
+    ),
+    _file_cell(
+        "flags-in-an-order",
+        "query q:\n    from t\n"
+        + _flags(3)
+        + "    select id\n    order by total desc, id\n    limit 3\n",
+        ("id",),
+        *_ids(9, 7, 3),
+    ),
+    _file_cell(
+        "flags-in-the-values-of-a-group",
+        "query q:\n    from t\n"
+        + _flags(3)
+        + "    let more = total + 1\n    where id > 4\n    group by n\n"
+        "    select n, low = min(more), high = max(more), k = count()\n"
+        "    having high > 1\n    order by high, n\n",
+        ("n", "low", "high", "k"),
+        *((7, 6, 8, 3), (1, 28, 28, 1)),
+    ),
+    _file_cell(
+        "flags-in-a-group-key",
+        "query q:\n    from t\n"
+        + _flags(3, "n")
+        + "    where id > 2\n    group by total\n"
+        "    select total, more = total + 1, k = count()\n    order by total\n",
+        ("total", "more", "k"),
+        *((0, 1, 3), (3, 4, 1), (7, 8, 3)),
+    ),
+    _file_cell(
+        "flags-beside-a-window",
+        "query q:\n    from t\n"
+        + _flags(3)
+        + "    select:\n        id\n        place = rank() window(order by id desc)\n"
+        "        more = total * 2\n"
+        "    qualify rank() window(order by id desc) < 3 and total + 1 > 1\n",
+        ("id", "place", "more"),
+        (9, 1, 54),
+    ),
+    _file_cell(
+        "flags-in-the-window-of-a-group",
+        "query q:\n    from t\n"
+        + _flags(3)
+        + "    let more = total + 1\n    where id > 4\n    group by n\n"
+        "    select:\n        n\n        high = max(more)\n"
+        "        sofar = sum(high) window(order by n)\n"
+        "        place = rank() window(order by high desc)\n"
+        "    having n > 0\n    order by n\n",
+        ("n", "high", "sofar", "place"),
+        *((1, 28, 28, 1), (7, 8, 36, 2)),
+    ),
+    _file_cell(
+        "flags-over-joined-rows",
+        "query q:\n    from t\n    let r = u\n    let k = u\n"
+        "    left join r on r.k == t.n\n"
+        "    let hit = any(p.k == t.n and p.v == r.v for p in u)\n"
+        "    where t.id in (1, 5, 9)\n"
+        "    select id = t.id, k = r.k, v = (r.v if hit else 0) + t.id\n    order by id\n",
+        ("id", "k", "v"),
+        (1, None, 1),
+        (5, 7, 15),
+        (9, 1, 39),
+    ),
+    _file_cell(
+        "flags-with-a-check-in-a-bounded-sum",
+        "query q:\n    from t\n"
+        + "".join(
+            f"    let h{i} = any(r.k == t.n and t.id * 2 > {i} for r in u)\n"
+            for i in range(4)
+        )
+        + "    where id > 2\n    select id, s = "
+        + " + ".join(f"(1 if h{i} else 0)" for i in range(4))
+        + "\n    order by id\n",
+        ("id", "s"),
+        *((3, 4), (4, 0), (5, 4), (6, 4), (7, 4), (8, 0), (9, 4)),
+    ),
+    _file_cell(
+        "a-flag-that-guards-a-check",
+        "query q:\n    from t\n    let hit = any(r.k == t.n and r.k != 0 for r in u)\n"
+        "    where id in (3, 5, 9)\n"
+        "    select id, v = (100 / n if hit else 0) + 1\n    order by id\n",
+        ("id", "v"),
+        *((3, 1), (5, 15), (9, 101)),
+    ),
+    _file_cell(
+        "a-guard-of-a-check-in-a-flag",
+        "query q:\n    from t\n    let hit = any(100 / t.n > 20 and r.k == t.n for r in u)\n"
+        "    where id in (3, 5, 9)\n"
+        "    select id, v = ((1 if hit else 0) + id if n != 0 else -1)\n    order by id\n",
+        ("id", "v"),
+        *((3, -1), (5, 5), (9, 10)),
+    ),
+)
+
+
+@pytest.mark.parametrize("cell", _FLAGGED, ids=lambda cell: cell.name)
+def test_a_value_with_an_any_in_a_checked_operand_is_computed_once(
+    cell: _Cell, native: _Native
+) -> None:
+    """SQLite SQL writes an operand of a checked operation for the check and for the value. One
+    with an `any(...)` is a column of the rows that it reads, where no row could fail by it."""
+    sql = dict(_emit_all(cell.program))["q"]
+    checked = cell.name == "file-a-guard-of-a-check-in-a-flag"
+    assert ("WITH `__pietto_rows` AS " in sql) is not checked, sql
+    if not checked:
+        (rows, _select) = sql.split("\n)\nSELECT", 1)
+        tests = cell.program.rsplit("query q", 1)[1].count("any(")
+        assert rows.count("EXISTS (") == tests, sql
+    if not native.qualified:
+        return
+    record = _join_run(cell.fixture, sql)
+    native.observe("file_flags", [cell.program, sql, repr(record.rows)])
+    _judge(cell, sql, record)
+
+
+def test_a_flag_of_every_row_is_stored_and_one_that_a_row_can_leave_out_is_not() -> (
+    None
+):
+    """SQLite computes a CTE that it merges once for each read of a column. It computes one that
+    is MATERIALIZED for every row, also for one that the reader does not take, and with every
+    column. The order of a field may be that of an index, which a LIMIT leaves early, and beside
+    a LIMIT it computes the outputs of those rows alone that it may keep, but in a CTE that is
+    MATERIALIZED those of every row."""
+    whole = "query q:\n    from t\n" + _flags(3) + "    select id, total\n"
+    lazy = (
+        "query q:\n    from t\n    let hit = any(r.k == t.n for r in u)\n"
+        "    select id, v = ((n if hit else 0) + 1 if id > 8 else 0)\n"
+    )
+    read = whole.replace("query q", "table t1") + "query q:\n    from t1\n"
+    hits = (
+        "query q:\n    from t\n    let hit = any(r.k == t.n for r in u)\n    group by n\n"
+        "    select:\n        n\n        hits = sum(1 if hit else 0)\n"
+    )
+    some = whole.replace("select id", "where total > 6\n    select id")
+    tested = some.replace("query q", "table t1") + "query q:\n    from t1\n"
+    few = some + "    limit 2\n"
+    last = whole + "    order by n * 2, id\n    limit 2\n"
+    top = last.replace("query q", "table t1") + "query q:\n    from t1\n"
+    between = (
+        whole.replace("query q", "table t0").replace("select id", "select id, n")
+        + "table t1:\n    from t0\n    select id, total = total + 1\n"
+        "    order by n * 2, id\n    limit 2\nquery q:\n    from t1\n"
+    )
+    twice = top.replace("    from t1\n", "    from t1\n    let z = t1\n")
+    twice += "    inner join z on t1.id == z.id\n    select t1.id, z.total\n"
+    other = "(n if any(r.w == t.s for r in u) else 0) + 1"
+    for program, once in (
+        (whole, True),
+        (lazy, False),
+        (hits, False),
+        (hits.replace("else 0", "else -1"), True),
+        (read + "    select total\n", True),
+        (read + "    where id == 3\n    select total\n", False),
+        (hits.replace("else 0", "else -1") + "    having hits > 1\n", True),
+        (hits.replace("else 0", "else -1") + "    having n == 7\n", False),
+        (whole + "    qualify rank() window(order by n) < 3\n", True),
+        (whole + "    qualify rank() window(order by n) < 3 and id == 3\n", False),
+        (read + "    where total > 6\n    select total\n", True),
+        (read + "    where total > 6 and id == 3\n    select total\n", False),
+        (tested + "    select id\n    order by id * 2, id\n    limit 2\n", True),
+        (tested + "    select id\n    order by id\n    limit 2\n", False),
+        (read + "    select id\n", False),
+        (few.replace("    limit", "    order by id\n    limit"), False),
+        (few.replace("    limit", "    order by total desc, id\n    limit"), True),
+        # A row that a test leaves out needs no value of the outputs or of a later test, nor does
+        # one that sorts behind those of the LIMIT.
+        (some.replace("total\n", "v = total + 1\n"), True),
+        (some.replace("total\n", f"v = {other}\n"), False),
+        (some.replace("total > 6", "id > 1 and total > 6"), True),
+        (
+            some.replace("total > 6", "id > 1 and total > 6").replace(
+                "total\n", f"v = {other}\n"
+            ),
+            False,
+        ),
+        (some.replace("total > 6", "total > 6 and 100 / id > 3"), True),
+        (some.replace("total > 6", f"total > 6 and {other} > 1"), False),
+        (whole.replace("total\n", f"v = {other}\n    order by n * 2, id\n"), True),
+        (last.replace("total\n", f"v = {other}\n"), False),
+        (
+            last.replace(
+                "total\n    order by n * 2", "w = n * 2, total\n    order by w"
+            ),
+            False,
+        ),
+        (top + "    select total\n", False),
+        (top + "    where total > 6\n    select total\n", True),
+        (twice, True),
+        (twice.replace("order by n * 2", "order by n"), False),
+        # SQLite computes `t1` once where a JOIN keeps it from being the first input. It begins
+        # with the first input of the FROM, and with the small one of an INNER JOIN.
+        *(
+            (
+                top.replace(
+                    "    from t1\n", f"    from {joins}\n    select v = total\n"
+                ),
+                once,
+            )
+            for joins, once in (
+                ("u\n    left join t1 on t1.id == u.k", True),
+                ("u\n    cross join t1", True),
+                ("u\n    right join t1 on t1.id == u.k", True),
+                ("t1\n    right join u on t1.id == u.k", True),
+                ("t1\n    full join u on t1.id == u.k", True),
+                ("t1\n    left join u on t1.id == u.k", False),
+                ("t1\n    cross join u", False),
+                ("u\n    inner join t1 on t1.id == u.k", False),
+            )
+        ),
+        # Also where a table stands between the flags and the LIMIT.
+        (between + "    where total > 6\n    select total\n", True),
+        (between + "    select total\n", False),
+    ):
+        sql = dict(_emit_all(_JOIN_HEADER + program))["q"]
+        assert ("`__pietto_rows` AS MATERIALIZED (" in sql) is once, sql
+
+
+def test_an_any_does_not_hide_a_table_with_the_name_of_its_binding(
+    native: _Native,
+) -> None:
+    """A single file names a field by its table, and an `any(...)` by a name of its own."""
+    program = _HEADER.replace('sqlite.table("t")', 'sqlite.table("_PIETTO_VALUE_1")')
+    program += 'source o: Row = sqlite.table("o")\n'
+    program += (
+        "query q:\n    from t\n    where any(x.n == t.id for x in o)\n    select id\n"
+    )
+    sql = _emit(program)
+    assert "FROM `_PIETTO_VALUE_1` AS `t`\n" in sql
+    if not native.qualified:
+        return
+    with closing(sqlite3.connect(":memory:")) as connection:
+        for table, values in (("_pietto_value_1", (1, 2, 3)), ("o", (2, 3, 9))):
+            schema = _SCHEMA.replace("`t`", f"`{table}`")
+            connection.execute(schema)
+            connection.executemany(
+                f"INSERT INTO `{table}` (`id`, `n`) VALUES (?, ?)",
+                [(value, value) for value in values],
+            )
+        rows = connection.execute(sql).fetchall()
+    native.observe("hidden_table", [program, sql, repr(rows)])
+    assert rows == [(2,), (3,)]
+
+
+@pytest.mark.parametrize("cell", _FILE_RELATIONS, ids=lambda cell: cell.name)
+def test_each_relation_of_a_file_reads_the_others(cell: _Cell, native: _Native) -> None:
+    sql = dict(_emit_all(cell.program))["q"]
+    if not native.qualified:
+        return
+    record = _join_run(cell.fixture, sql)
+    native.observe("file_relation", [cell.program, sql, repr(record.rows)])
+    _judge(cell, sql, record)
+
+
+def _judge_asof(cell: _Cell, sql: str, native: _Native) -> None:
+    if not native.qualified:
+        return
+    text = "TEXT COLLATE NOCASE" if cell.fixture.endswith("nocase") else "TEXT"
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.execute(
+            f"CREATE TABLE `e` (`id` INTEGER NOT NULL, `k` {text}, `ts` {text}) STRICT"
+        )
+        connection.execute(
+            f"CREATE TABLE `j` (`k` {text}, `ts` {text}, `v` INTEGER) STRICT"
+        )
+        for table, rows in _ASOF_ROWS.items():
+            connection.executemany(f"INSERT INTO `{table}` VALUES (?, ?, ?)", rows)
+        cursor = connection.execute(sql)
+        columns = tuple(item[0] for item in cursor.description)
+        record = _Record(sql, columns, tuple(cursor.fetchall()))
+    native.observe("asof_cell", [cell.program, sql, repr(record.rows)])
     _judge(cell, sql, record)
 
 
@@ -3840,9 +7463,10 @@ _TABLE_TYPES = {"t": _COLUMN_TYPES, "u": _U_TYPES}
 # ("list", operator, value, bounds or options, collate),
 # ("isnull", operand, negated), ("logic", operator, left, right),
 # ("not", operand), ("arith", operator, left, right), ("neg", operand),
-# ("abs", operand), ("aggregate", function, argument, collate) and
+# ("abs", operand), ("zero", operand) for the `+ 0e0` of a Float,
+# ("aggregate", function, argument, collate) and
 # ("window", function, argument, partition keys, order keys, frame); a key is
-# (value, collate, descending) and a frame (unit, start, end).
+# (value, collate, direction words) and a frame (unit, start, end).
 _Node = tuple[Any, ...]
 
 
@@ -3927,16 +7551,13 @@ class _Statement:
         self.name()
         return value
 
-    def key(self) -> tuple[_Node, bool, bool | None]:
+    def key(self) -> tuple[_Node, bool, str | None]:
         value, collate = self.collated(self.expression())
-        descending = None
-        if self.take("ASC"):
-            self.clause("NULLS", "LAST")
-            descending = False
-        elif self.take("DESC"):
-            self.clause("NULLS", "FIRST")
-            descending = True
-        return value, collate, descending
+        direction = self.take("ASC", "DESC")
+        if direction is None:
+            return value, collate, None
+        self.expect("NULLS")
+        return value, collate, f"{direction} NULLS {self.expect('FIRST', 'LAST')}"
 
     @staticmethod
     def collated(node: _Node) -> tuple[_Node, bool]:
@@ -3964,12 +7585,16 @@ class _Statement:
         assert self.take(*_BINARY) is None, self.sql
         if operator in ("AND", "OR"):
             return ("logic", operator, left, right)
+        if (operator, right) == ("+", ("literal", "0e0")):
+            return ("zero", left)
         if operator in _ARITHMETIC_OPERATORS:
             return ("arith", operator, left, right)
         (left, by_left), (right, by_right) = map(self.collated, (left, right))
         return ("cmp", operator, left, right, by_left or by_right)
 
     def unary(self) -> _Node:
+        if self.take("+"):  # It keeps a key from an index and changes no value: no form
+            return self.unary()
         if self.take("-"):
             return ("neg", self.unary())
         if self.take("NOT"):
@@ -4008,6 +7633,15 @@ class _Statement:
                 self.expect("REAL")
             self.expect(")")
             return node if token == "CAST" else ("abs", node)
+        if token == "COALESCE":  # the 0 of a sum over no rows: no form of its own
+            self.expect("(")
+            node = self.expression()
+            total = node[1] if node[0] == "zero" else node
+            assert total[0] in ("aggregate", "window") and total[1] == "sum", self.sql
+            self.expect(",")
+            self.expect("0", "0.0")
+            self.expect(")")
+            return node
         assert token in _FUNCTIONS, (token, self.sql)
         self.expect("(")
         function = "count_distinct" if self.take("DISTINCT") else token.lower()
@@ -4113,7 +7747,7 @@ def test_a_one_sided_sum_or_abs_fails_exactly_outside_signed_64_bits(
     raises SQLSTATE 22003, grouped or over a monotone window frame.
     The `sum-mixed` premise controls break the declared non-negative range:
     the exact sum fits in both scan orders, yet SQLite fails in one and not
-    in the other, so a mixed range stays refused. A sum of arithmetic (S14)
+    in the other, so a sum over a mixed range is split. A sum of arithmetic (S14)
     fails as a sum of a field does, and `abs` of the minimum, which a broken
     range lets in, fails too."""
 
@@ -4136,43 +7770,427 @@ def test_a_one_sided_sum_or_abs_fails_exactly_outside_signed_64_bits(
     assert observed == expected
 
 
-_ZERO_DIVISOR = "1.0 / 0.0 if any(o.id == t.id for o in t) else 1.0"
+_ZERO_DIVISOR = "Float(1.0) / 0.0 if any(o.id == t.id for o in t) else 1.0"
+_INT_ZERO_DIVISOR = "1 / 0 if any(o.id == t.id for o in t) else 1"
+_FILE, _PROJECT, _BOTH = ("file",), ("project",), ("file", "project")
+
+
+def _fails(
+    value: str,
+    fixture: str,
+    modes: tuple[str, ...],
+    message: str,
+    native: _Native,
+    project_emit: _Emit,
+) -> None:
+    """`value` fails with `message` in each of `modes`, over a contract without a range."""
+
+    cell = _Cell(value, _q(f"select v = {value}"), ("v",), (), False, arguments=())
+    statements = [
+        _emit(cell.program) if mode == "file" else project_emit(cell)["sql"]
+        for mode in modes
+    ]
+    if not native.qualified:
+        return
+    messages = []
+    for sql in statements:
+        with pytest.raises(sqlite3.OperationalError) as failed:
+            _run(fixture, sql)
+        messages.append(str(failed.value))
+    native.observe("int_failure", [value, fixture, statements, messages])
+    assert set(messages) == {message}
 
 
 @pytest.mark.parametrize(
-    ("value", "fixture"),
+    ("value", "fixture", "modes"),
     [
-        ("n + 1", "arith-broken"),
-        ("n - 1", "arith-broken"),
-        ("n * n", "arith-square-broken"),
-        ("-n", "arith-broken"),
-        ("abs(n)", "arith-broken"),
-        ("9223372036854775807 + n if n > 0 else 0", "rows"),
-        ("n > 0 and n + 1 > 0", "rows"),
-        ("n + 1 > 0 and n < 0", "rows"),
-        ("(n + 1) * 0", "arith-broken"),
-        ("coalesce(n - 1, 0)", "arith-broken"),
-        ("sum(n)", "sum-over"),
-        ("sum(n)", "sum-under"),
-        ("sum(n * n)", "arith-square-over"),
-        ("sum(n + 1)", "arith-broken"),
-        ("max(n * n)", "arith-square-broken"),
-        ("sum(i.n for i in group if i.b)", "sum-over"),
+        ("n + 1", "arith-broken", _BOTH),
+        ("n - 1", "arith-broken", _BOTH),
+        ("n * n", "arith-square-broken", _BOTH),
+        ("-n", "arith-broken", _BOTH),
+        ("abs(n)", "arith-broken", _BOTH),
+        ("n / -1", "arith-broken", _BOTH),
+        ("n / (n % 2 * 0 - 1)", "arith-broken", _BOTH),
+        ("9223372036854775807 + n if n > 0 else 0", "rows", _BOTH),
+        ("n > 0 and n + 1 > 0", "rows", _BOTH),
+        ("n + 1 > 0 and n < 0", "rows", _BOTH),
+        ("(n + 1) * 0", "arith-broken", _BOTH),
+        ("(n / -1) % 2", "arith-broken", _BOTH),
+        # The digits of the least integer stand under its minus.
+        ("0 - (-9223372036854775808)", "rows", _BOTH),
+        ("-9223372036854775808 - 1", "rows", _BOTH),
+        ("n * 0 - (-9223372036854775808)", "rows", _BOTH),
+        ("coalesce(len(s), -9223372036854775808) - 1", "rows", _BOTH),
+        ("-(coalesce(len(s), -9223372036854775808))", "rows", _BOTH),
+        ("(1 if b else -9223372036854775808) * -1", "rows", _BOTH),
+        ("coalesce(n - 1, 0)", "arith-broken", _BOTH),
+        ("sum(n)", "sum-over", _BOTH),
+        ("sum(n)", "sum-under", _BOTH),
+        ("sum(n * n)", "arith-square-over", _BOTH),
+        ("sum(n + 1)", "arith-broken", _BOTH),
+        ("max(n * n)", "arith-square-broken", _FILE),
+        ("sum(i.n for i in group if i.b)", "sum-over", _BOTH),
+        ("sum(n) - 1", "sum-down", _PROJECT),
+        (f"sum(n) {_W}(order by id)", "sum-over", _PROJECT),
+        (
+            f"sum(n) {_W}(order by id rows between 1 preceding and current row)",
+            "sum-under",
+            _PROJECT,
+        ),
+        (f"rank() {_W}(order by -n)", "arith-broken", _PROJECT),
+        (f"sum(id) {_W}(partition by n + 1)", "arith-broken", _PROJECT),
     ],
 )
-def test_an_int_result_outside_signed_64_bits_fails_in_a_single_file(
-    value: str, fixture: str, native: _Native
+def test_an_int_result_outside_signed_64_bits_fails(
+    value: str,
+    fixture: str,
+    modes: tuple[str, ...],
+    native: _Native,
+    project_emit: _Emit,
 ) -> None:
     """SQLite answers a REAL for the operations and fails its own `sum` only by the order of
     the rows. The emitted SQL fails wherever the exact result leaves signed 64 bits."""
 
-    sql = _emit(_q(f"select v = {value}"))
+    _fails(value, fixture, modes, _OVERFLOW[3], native, project_emit)
+
+
+@pytest.mark.parametrize(
+    ("value", "modes"),
+    [
+        ("n / 0", _BOTH),
+        ("n % 0", _BOTH),
+        ("1 / n", _BOTH),
+        ("1 % n", _BOTH),
+        ("n / (n - n)", _BOTH),
+        ("n % (n % -1)", _BOTH),
+        ("1 / n > 0 and n != 0", _BOTH),
+        ("n / 0 if id > 8 else n", _BOTH),
+        ("coalesce(n % 0, 1)", _BOTH),
+        ("(1 / n) * 0", _BOTH),
+        # Beside a NULL, SQLite 3.53.1 skips an operand that holds a subquery.
+        (f"n + ({_INT_ZERO_DIVISOR}) if n is None else 0", _PROJECT),
+        (f"({_INT_ZERO_DIVISOR}) % n if n is None else 0", _PROJECT),
+        (f"({_INT_ZERO_DIVISOR}) % 7 * sign(n) if n is None else 0", _PROJECT),
+        ("sum(id) / (count() - count())", _PROJECT),
+        (f"rank() {_W}(order by 1 / n)", _PROJECT),
+    ],
+)
+def test_an_int_division_by_zero_fails(
+    value: str, modes: tuple[str, ...], native: _Native, project_emit: _Emit
+) -> None:
+    """SQLite answers NULL. The `sqlite_file` route reads the cause in the message."""
+
+    message = "bad JSON path: 'Pietto Int division by zero'"
+    _fails(value, "rows", modes, message, native, project_emit)
+
+
+@pytest.mark.parametrize("mode", _BOTH)
+@pytest.mark.parametrize(
+    "having",
+    [
+        "max(n) != 0",
+        "sum(n) != 0",
+        "not (max(n) == 0)",
+        "max(n) in (2, 7)",
+        "1 <= max(n) <= 9",
+        "max(n) + 1 > 1",
+        "coalesce(max(n), 1) > 0",
+        "max(n) != 0 or count(n) > 9",
+        "max(n) != 0 and v > 0",
+        "v > 0 and max(n) != 0",
+        "max(n) != 0 and w > 0",
+        "most != 0 and max(n) != 0 and v > 0",
+    ],
+)
+@pytest.mark.parametrize(
+    "reader",
+    [
+        "",
+        "query q:\n    from g\n    where v > 0\n    select s, v, w\n",
+        # SQLite computes a relation that two read before it tests one.
+        "query q:\n    from g\n    let h = g\n    inner join h on h.s == g.s\n"
+        "    where g.v == h.v\n    select s = g.s, v = h.v, w = g.w\n",
+    ],
+)
+def test_a_having_leaves_out_a_group_before_sqlite_computes_an_output(
+    reader: str, having: str, mode: str, native: _Native, project_emit: _Emit
+) -> None:
+    """A test that is more than a comparison of outputs stands in a query over the groups."""
+    groups = (
+        "    from t\n    group by s, n\n"
+        "    select s, most = max(n), v = 100 / max(n), w = 14 / n\n"
+        f"    having {having}\n"
+    )
+    query = f"query g:\n{groups}{reader}" if reader else f"query q:\n{groups}"
+    program = _HEADER + query
+    if mode == "file":
+        sql = dict(_emit_all(program))["q"]
+    else:
+        cell = _Cell(having, program, ("s", "v", "w"), (), False, arguments=())
+        sql = project_emit(cell)["sql"]
     if not native.qualified:
         return
-    with pytest.raises(sqlite3.OperationalError) as failed:
-        _run(fixture, sql)
-    native.observe("int_failure", [value, fixture, sql, str(failed.value)])
-    assert (failed.value.sqlite_errorname, str(failed.value)) == _OVERFLOW[2:]
+    found = _run("divisors", sql).rows
+    # The first query shows `most` too.
+    rows = sorted((row[0], *row[-2:]) for row in found)
+    native.observe("having", [having, sql, rows])
+    assert rows == [("a", 50, 7), ("c", 14, 2)]
+
+
+@pytest.mark.parametrize(
+    "having",
+    [
+        "first(n, order by id) != 0",
+        "last(n, order by id) != 0 and count() > 0",
+        "f + 1 > 1",
+        "max(n) != 0",
+        'first(s, order by id) != "b" and first(n, order by id desc) >= 2',
+    ],
+)
+def test_a_having_beside_a_first_row_leaves_out_a_group_before_an_output(
+    having: str, native: _Native, project_emit: _Emit
+) -> None:
+    """A SELECT inside ranks the rows for `first`, and the HAVING around it reads the ranks too."""
+    program = _HEADER + (
+        "query q:\n    from t\n    group by s\n    select:\n        s\n"
+        "        f = first(n, order by id)\n        v = 100 / max(n)\n        w = sum(n) * 2\n"
+        f"    having {having}\n"
+    )
+    cell = _Cell(having, program, ("s", "f", "v", "w"), (), False, arguments=())
+    sql = project_emit(cell)["sql"]
+    assert "HAVING" in sql
+    if not native.qualified:
+        return
+    rows = sorted(_run("divisors", sql).rows)
+    native.observe("having_first", [having, sql, rows])
+    assert rows == [("a", 2, 50, 4), ("c", 7, 14, 14)]
+
+
+_ANY = "1 if any(o.id == t.id for o in t) else 0"
+_LONG = ", ".join(map(str, range(10, 2011)))
+
+
+@pytest.mark.parametrize("mode", _BOTH)
+@pytest.mark.parametrize(
+    ("select", "having", "rows"),
+    [
+        # A None ends the tests as a False does, also of one of a key and of a comparison of outputs.
+        (
+            "s, v = 100 / max(n)",
+            "max(n) > 0 and 100 / count(n) > 3",
+            [("a", 50), ("c", 14)],
+        ),
+        (
+            "n, v = 14 % count(n)",
+            "abs(n) > 0 and 100 / count(n) > 3",
+            [(2, 0), (7, 0)],
+        ),
+        (
+            "s, most = max(n), v = 100 / count(n)",
+            "most > 0 and v > 3",
+            [("a", 2, 100), ("c", 7, 100)],
+        ),
+        # A test that computes protects a value that the next one reads by its name.
+        (
+            "s, v = 100 / (max(n) * 2)",
+            "max(n) * 2 != 0 and v > 5",
+            [("a", 25), ("c", 7)],
+        ),
+        # The last test alone leaves out a group that `w` fails for.
+        (
+            "s, v = 100 / (max(n) + 1), w = 14 / max(n)",
+            "max(n) is not None and abs(v) < 90",
+            [("a", 33, 7), ("c", 12, 2)],
+        ),
+        # One that can fail comes after the others.
+        (
+            "s, v = 14 / max(n)",
+            "100 / max(n) > 3 and max(n) > 1",
+            [("a", 7), ("c", 2)],
+        ),
+        # A remainder of 5 never fails, and has no check.
+        (
+            "s, v = 14 / max(n)",
+            "100 / max(n) > 3 and max(n) % 5 > 1",
+            [("a", 7), ("c", 2)],
+        ),
+        (
+            "s, most = max(n), v = 14 / max(n)",
+            "v > 0 and max(n) % 5 > 1",
+            [("a", 2, 7), ("c", 7, 2)],
+        ),
+        # So does one of two that stand with the groups.
+        (
+            "s, r = max(n) % 5, v = 14 / max(n)",
+            "v > 0 and r > 1 and max(n) % 5 != 4",
+            [("a", 2, 7), ("c", 2, 2)],
+        ),
+        # SQLite can move a test of keys alone before those of the groups.
+        (
+            "n, most = max(n)",
+            f"most != 0 and n % 5 not in ({_LONG}) and 100 / n > 3",
+            [(2, 2), (7, 7)],
+        ),
+    ],
+)
+def test_a_having_ends_at_its_first_test_that_is_not_true(
+    select: str,
+    having: str,
+    rows: list[tuple[object, ...]],
+    mode: str,
+    native: _Native,
+    project_emit: _Emit,
+) -> None:
+    program = _q(f"group by {select[0]}", f"select {select}", f"having {having}")
+    columns = tuple(item.split()[0] for item in select.split(", "))
+    cell = _Cell(having, program, columns, (), False, arguments=())
+    sql = _emit(program) if mode == "file" else project_emit(cell)["sql"]
+    if not native.qualified:
+        return
+    found = sorted(_run("divisors-none", sql).rows)
+    native.observe("having", [having, sql, found])
+    assert found == rows
+
+
+@pytest.mark.parametrize("mode", _BOTH)
+@pytest.mark.parametrize("where", ["let r = id", "where id >= 0"])
+@pytest.mark.parametrize(
+    ("select", "having", "rows"),
+    [
+        (
+            "s, total = max(n) + min(n), v = 100 / (max(n) + min(n))",
+            "{} and total != 0 and v > 5",
+            [("a", 4, 25), ("c", 14, 7)],
+        ),
+        (
+            "s, v = 100 / max(n)",
+            "max(n) != 0 and v > 5 and {}",
+            [("a", 50), ("c", 14)],
+        ),
+        ("s", "max(n) != 0 and 100 / max(n) > 3 and {}", [("a",), ("c",)]),
+        # One that can fail comes after the others here too.
+        ("s", "100 / max(n) > 3 and max(n) % 5 > 1 and {}", [("a",), ("c",)]),
+    ],
+)
+def test_the_tests_that_no_groups_take_run_in_their_order(
+    select: str,
+    having: str,
+    rows: list[tuple[object, ...]],
+    where: str,
+    mode: str,
+    native: _Native,
+    project_emit: _Emit,
+) -> None:
+    """SQLite moves the parts of an AND into the groups, the last one first."""
+    file = mode == "file"
+    having = having.format(f"sum({_ANY}) > 0" if file else "min(id) >= least")
+    program = _q(
+        where,
+        "group by s",
+        f"select {select}",
+        f"having {having}",
+        parameters="" if file else "(least: Int)",
+    )
+    columns = tuple(item.split()[0] for item in select.split(", "))
+    cell = _Cell(having, program, columns, (), False, arguments=(0,))
+    sql = _emit(program) if file else project_emit(cell)["sql"]
+    if not native.qualified:
+        return
+    found = sorted(_run("divisors-none", sql, () if file else (0,)).rows)
+    native.observe("having_order", [having, sql, found])
+    assert found == rows
+
+
+@pytest.mark.parametrize("mode", _BOTH)
+@pytest.mark.parametrize("value", ["count()", "max(n) / max(n)"])
+@pytest.mark.parametrize(
+    ("keys", "having", "rows"),
+    [
+        ("n, r", "n != 0 and 100 / n > 3", [(2, 1), (7, 1)]),
+        ("n, r", "n % 5 != 0 and {}", [(2, 1), (7, 1)]),
+        ("id, n", "id == 0 and 100 / n > 3", [(2, 1)]),
+        ("id, n", "100 / n > 3 and id == 0", [(2, 1)]),
+        ("id, n", "0 == id and 100 / n > 3", [(2, 1)]),
+        ("id, n", "id in (0) and 100 / n > 3", [(2, 1)]),
+    ],
+)
+def test_a_test_of_group_keys_leaves_out_a_row_before_a_key_fails(
+    keys: str,
+    having: str,
+    rows: list[tuple[int, int]],
+    value: str,
+    mode: str,
+    native: _Native,
+    project_emit: _Emit,
+) -> None:
+    """SQLite moves a test of keys alone to the rows. A constant from an equality on an
+    unselected key must not replace that key in the CASE that guards the division."""
+    file = mode == "file"
+    alone = f"100 / n > 3 and sum({_ANY}) > 0" if file else "100 / n > least"
+    bound = "{}" in having and not file
+    program = _q(
+        *(["let r = 14 / n"] if keys == "n, r" else []),
+        f"group by {keys}",
+        f"select n, c = {value}",
+        f"having {having.format(f'{alone} and max(id) >= 0')}",
+        parameters="(least: Int)" * bound,
+    )
+    arguments = (3,) * bound
+    cell = _Cell(having, program, ("n", "c"), (), False, arguments=arguments)
+    sql = _emit(program) if file else project_emit(cell)["sql"]
+    if not native.qualified:
+        return
+    found = sorted(_run("divisors-none", sql, arguments).rows)
+    native.observe("having_keys", [having, sql, found])
+    assert found == rows
+
+
+@pytest.mark.parametrize("mode", _BOTH)
+def test_sqlite_groups_take_all_tests_of_a_having_or_none(
+    mode: str, native: _Native, project_emit: _Emit
+) -> None:
+    """SQLite computes each output of groups with a HAVING before a test that stands above."""
+
+    def havings(tests: list[str], value: str, parameters: str = "") -> list[str]:
+        program = _q(
+            "group by s",
+            f"select s, v = {value}",
+            f"having {' and '.join(tests)}",
+            parameters=parameters,
+        )
+        cell = _Cell(
+            value, program, ("s", "v"), (), False, arguments=(1,) * bool(parameters)
+        )
+        sql = _emit(program) if mode == "file" else project_emit(cell)["sql"]
+        assert sql.count(" <> 77") == len(tests) * (1 + ("HAVING" in sql))
+        return re.findall(r"\bHAVING\b", sql)
+
+    plain = ["max(n) != 77", "count(n) != 77"]
+    checked = [f"100 / (max(n) + {i}) != 77" for i in range(60)]
+    kept = [
+        havings([*plain, *checked[:9]], "14 / max(n)"),
+        # Not where no output has a check, nor past 200 names and operations.
+        havings([*plain, *checked[:9]], "max(n)"),
+        havings(plain, "max(n)"),
+        havings([*plain, *checked], "14 / max(n)"),
+        # 2,000 literals, with those of the other tests, and one more.
+        *(
+            havings([*plain, f"(max(n) != 77 or max(n) in ({options}))"], "14 / max(n)")
+            for options in (", ".join(map(str, range(n))) for n in (1997, 1998))
+        ),
+    ]
+    if mode == "project":
+        # The numbers of the parameters follow the text.
+        bound = "max(n) + least != 77"
+        kept.append(havings([*plain, bound], "14 / max(n)", "(least: Int)"))
+        # More than 500 levels, with those of the output.
+        more = " + 1" * 90
+        assert havings([*plain, f"v{more} != 77"], f"max(n){more}") == []
+    else:
+        # SQLite would run the `any` again.
+        kept.append(havings([*plain, f"sum({_ANY}) + 1 != 77"], "14 / max(n)"))
+    native.observe("group_tests", kept) if native.qualified else None
+    assert [len(found) for found in kept] == [1, 0, 0, 0, 1, 0, 0]
 
 
 @pytest.mark.parametrize(
@@ -4211,7 +8229,7 @@ def test_a_float_result_that_postgresql_refuses_fails_with_its_cause(
 
     cell = _Cell(value, _q(f"select v = {value}"), ("v",), (), False, arguments=())
     statements = [project_emit(cell)["sql"]]
-    if _W not in value and " for o in t)" not in value:
+    if " for o in t)" not in value:
         statements.append(_emit(cell.program))
     if not native.qualified:
         return
@@ -4227,10 +8245,9 @@ def test_a_float_result_that_postgresql_refuses_fails_with_its_cause(
 def test_a_sliding_window_sum_can_fail_where_every_frame_fits(
     native: _Native,
 ) -> None:
-    """Rule 5c's control: over values of one sign, a frame that starts
-    after the current row fails although every frame's exact sum fits, so a
-    window `sum` keeps the monotone frames, where every partial sum lies
-    between zero and the largest frame's sum."""
+    """SQLite's own `sum` over values of one sign and a frame that starts after the current
+    row fails although every frame's exact sum fits, so a window `sum` that no range proves
+    is split."""
 
     values = (-606, 0, INT_MIN + 2)
     frames = [values[i + 1 : i + 4] for i in range(len(values))]
@@ -5269,8 +9286,11 @@ def _project_forms(document: dict[str, Any]) -> set[str]:
             return "Bool"
         if tag in ("arith", "neg", "abs"):
             return "Int"
-        if tag == "aggregate":
+        if tag in ("aggregate", "window"):
             return _AGGREGATE_RESULTS.get(node[1]) or kind(node[2])
+        if tag == "zero":
+            assert kind(node[1]) == "Float", node
+            return "Float"
         if tag == "column":
             return _TABLE_TYPES[statement.tables[node[1]]][node[2]]
         if tag == "parameter":
@@ -5289,10 +9309,10 @@ def _project_forms(document: dict[str, Any]) -> set[str]:
             written = " *"
         forms.add(f"window {function}{written}")
         for name, keys in (("partition", partition), ("order", order)):
-            for value, collate, descending in keys:
+            for value, collate, direction in keys:
                 assert collate is (kind(value) == "Text"), statement.sql
-                direction = {None: "", False: " asc", True: " desc"}[descending]
-                forms.add(f"window {name} {kind(value)}{direction}")
+                written = f" {direction}" if direction else ""
+                forms.add(f"window {name} {kind(value)}{written}")
         if frame is not None:
             unit, start, end = frame
             forms.add(f"window frame {unit}")
@@ -5301,8 +9321,21 @@ def _project_forms(document: dict[str, Any]) -> set[str]:
             if function == "sum":
                 forms.add(f"window sum frame {unit} {end}")
 
+    def merges(node: _Node) -> bool:
+        """A Float that stands for rows that compare equal, but for a DISTINCT."""
+        extreme = node[0] in ("aggregate", "window") and node[1] in ("min", "max")
+        key = node[0] == "column" and node in [key[0] for key in statement.group_by]
+        return (extreme or key) and kind(node) == "Float"
+
     def walk(node: _Node, clause: str, hint: str | None = None) -> None:
         tag = node[0]
+        if tag == "zero":
+            node = node[1]
+            tag = node[0]
+            assert clause == "select" and (statement.distinct or merges(node)), node
+            forms.add("one zero")
+        else:
+            assert clause != "select" or not merges(node), statement.sql
         if tag == "window":
             window(node)
         elif tag == "aggregate":
@@ -5358,6 +9391,7 @@ def _project_forms(document: dict[str, Any]) -> set[str]:
         if statement.distinct:
             value, collate = statement.collated(value)
             assert kind(value) == label and collate is (label == "Text"), statement.sql
+            assert (value[0] == "zero") is (label == "Float"), statement.sql
             forms.add(f"distinct {label}")
         walk(value, "select", label)
     for clause, condition in (("where", statement.where), ("having", statement.having)):
@@ -5367,15 +9401,14 @@ def _project_forms(document: dict[str, Any]) -> set[str]:
         ("group by", statement.group_by),
         ("order by", statement.order_by),
     ):
-        for value, collate, descending in keys:
+        for value, collate, direction in keys:
             walk(value, clause)
             if value[0] == "aggregate":
                 assert not collate, statement.sql
                 forms.add(f"{clause} aggregate")
                 continue
             assert collate is (kind(value) == "Text"), statement.sql
-            if descending is not None:
-                direction = "desc" if descending else "asc"
+            if direction is not None:
                 forms.add(f"{clause} {kind(value)} {direction}")
     return forms
 
@@ -5385,6 +9418,7 @@ def _project_forms(document: dict[str, Any]) -> set[str]:
 # of each type in `select`, `where` and `having`, each per clause and type;
 # HAVING has no `not` or null test, which `check` refuses there (PIE-S2327).
 _PROJECT_FORMS = {
+    "one zero",
     *(f"distinct {kind}" for kind in _KINDS),
     *(f"{kind} {test}" for kind in _KINDS for test in ("IN", "NOT IN", "BETWEEN")),
     *(
@@ -5421,11 +9455,7 @@ _PROJECT_FORMS = {
         for clause in ("select", "where")
         for connective in (*_CONNECTIVES, "NOT")
     ),
-    *(
-        f"order by {kind} {direction}"
-        for kind in _KINDS
-        for direction in ("asc", "desc")
-    ),
+    *(f"order by {kind} {direction}" for kind in _KINDS for direction in _DIRECTIONS),
     # S14: range-proved `Int` arithmetic in `select` and `where` and in the
     # argument of `avg` and `sum`, which `check` refuses `abs` in (PIE-S2315),
     # and the minimum written as one signed literal.
@@ -5451,7 +9481,7 @@ _PROJECT_FORMS = {
     *(
         f"window order {kind} {direction}"
         for kind in _KINDS
-        for direction in ("asc", "desc")
+        for direction in _DIRECTIONS
     ),
     *(f"window frame {unit}" for unit in _UNITS.values()),
     *(
@@ -5500,6 +9530,7 @@ def test_every_emitted_form_has_a_native_cell(
         _NUMERIC_SCALARS,
         *_NUMERIC_AGGREGATES,
         *_FLOAT_CELLS,
+        *_INT_CELLS,
         *_PROJECT_JOINS,
         _VALUE_WINDOWS,
     )

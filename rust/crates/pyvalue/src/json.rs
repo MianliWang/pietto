@@ -2,6 +2,8 @@
 //! Pietto passes: `ensure_ascii`, `sort_keys`, `allow_nan` and the default or
 //! compact `separators`, never `indent`, `default`, `cls` or `skipkeys`.
 
+#![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+
 use crate::{PyError, PyErrorKind, PyInt, PyStr, float};
 
 /// A JSON-serializable Python value.
@@ -80,6 +82,12 @@ fn push_u_escape(out: &mut Vec<u8>, unit: u32) {
 fn write_str(out: &mut Vec<u8>, s: &PyStr, ensure_ascii: bool) {
     out.push(b'"');
     let bytes = s.as_surrogatepass_bytes();
+    // Most texts are printable ASCII without an escape: copied whole.
+    if bytes.iter().all(|b| matches!(b, 0x20..=0x7E) && !matches!(b, b'"' | b'\\')) {
+        out.extend_from_slice(bytes);
+        out.push(b'"');
+        return;
+    }
     let mut i = 0;
     for cp in s.code_points() {
         let width = match cp {
@@ -109,16 +117,6 @@ fn write_str(out: &mut Vec<u8>, s: &PyStr, ensure_ascii: bool) {
         i += width;
     }
     out.push(b'"');
-}
-
-fn key_text(key: &Key, allow_nan: bool) -> Result<PyStr, PyError> {
-    Ok(match key {
-        Key::Str(s) => s.clone(),
-        Key::Int(n) => PyStr::from(n.repr()?),
-        Key::Float(x) => PyStr::from(float::json_float(*x, allow_nan)?),
-        Key::Bool(b) => PyStr::from(if *b { "true" } else { "false" }),
-        Key::Null => PyStr::from("null"),
-    })
 }
 
 enum Frame<'a> {
@@ -193,12 +191,18 @@ pub fn dumps(value: &Value, opts: &DumpsOptions) -> Result<PyStr, PyError> {
             },
             Frame::Object(items, pos) => match items.get(*pos) {
                 Some((k, v)) => {
-                    let text = key_text(k, opts.allow_nan)?;
+                    let text = match k {
+                        Key::Str(s) => s,
+                        Key::Int(n) => &PyStr::from(n.repr()?),
+                        Key::Float(x) => &PyStr::from(float::json_float(*x, opts.allow_nan)?),
+                        Key::Bool(b) => &PyStr::from(if *b { "true" } else { "false" }),
+                        Key::Null => &PyStr::from("null"),
+                    };
                     if *pos > 0 {
                         out.extend_from_slice(item_sep);
                     }
                     *pos += 1;
-                    write_str(&mut out, &text, opts.ensure_ascii);
+                    write_str(&mut out, text, opts.ensure_ascii);
                     out.extend_from_slice(key_sep);
                     next = Some(v);
                 }
@@ -209,7 +213,11 @@ pub fn dumps(value: &Value, opts: &DumpsOptions) -> Result<PyStr, PyError> {
             },
         }
     }
-    Ok(PyStr::from_surrogatepass_bytes(&out).unwrap_or_default())
+    match String::from_utf8(out) {
+        Ok(text) => Ok(PyStr::from(text)),
+        Err(error) => PyStr::from_surrogatepass_bytes(error.as_bytes())
+            .map_err(|_| PyError::new(PyErrorKind::UnicodeDecodeError, "invalid surrogatepass bytes in JSON output")),
+    }
 }
 
 /// `project_sql_emission_contract.canonical(value)`: `json.dumps(value,
@@ -236,12 +244,8 @@ pub fn dumps_canonical(value: &Value) -> Result<Vec<u8>, PyError> {
 
 /// `sorted(d.items())` for `str` keys: code point order.
 fn sort_items(items: &mut [&(Key, Value)]) -> Result<(), PyError> {
-    let mut keys = Vec::with_capacity(items.len());
-    for (k, _) in items.iter() {
-        match k {
-            Key::Str(s) => keys.push(s),
-            _ => return Err(PyError::new(PyErrorKind::KitUnsupported, "sort_keys over a non-str key")),
-        }
+    if items.iter().any(|(key, _)| !matches!(key, Key::Str(_))) {
+        return Err(PyError::new(PyErrorKind::KitUnsupported, "sort_keys over a non-str key"));
     }
     items.sort_by(|a, b| match (&a.0, &b.0) {
         (Key::Str(x), Key::Str(y)) => x.cmp(y),

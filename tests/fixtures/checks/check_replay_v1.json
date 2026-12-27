@@ -1,0 +1,112 @@
+{
+  "format": "pietto.check-replay.v1",
+  "postgres": {
+    "image": "postgres@sha256:a10c981235b4f635e65df0cfb66a5598064628128505dbc6a3ed4ca303717521",
+    "version": "PostgreSQL 18.6 (Debian 18.6-1.pgdg12+2) on x86_64-pc-linux-gnu, compiled by gcc (Debian 12.2.0-14+deb12u1) 12.2.0, 64-bit",
+    "seed": 116,
+    "tables": {
+      "parents": [
+        {"id": 4, "code": "a ", "region": "X", "weight": -0.0},
+        {"id": null, "code": "e", "region": "X", "weight": null},
+        {"id": 1, "code": "b", "region": "x", "weight": 0.0},
+        {"id": 2, "code": "b", "region": "X", "weight": 1.5},
+        {"id": 4, "code": null, "region": "x", "weight": null},
+        {"id": 2, "code": "e", "region": "X", "weight": -0.0}
+      ],
+      "children": [
+        {"id": null, "parent_code": "a ", "region": "X", "parent_weight": null, "amount": 4, "age": 30, "status": "active", "kind": "l", "born": null},
+        {"id": 3, "parent_code": "a ", "region": null, "parent_weight": 2.5, "amount": 10, "age": 199, "status": "active", "kind": "z", "born": "2026-01-02"},
+        {"id": 5, "parent_code": "e", "region": "x", "parent_weight": 1.5, "amount": null, "age": 30, "status": null, "kind": "z", "born": null},
+        {"id": 2, "parent_code": "\u00e9", "region": "X", "parent_weight": 7.0, "amount": -1, "age": null, "status": "Active", "kind": "l", "born": "2026-01-02"},
+        {"id": 1, "parent_code": "A", "region": "x", "parent_weight": 1.5, "amount": 0, "age": 200, "status": "closed", "kind": null, "born": "2026-01-02"},
+        {"id": 3, "parent_code": null, "region": null, "parent_weight": -0.0, "amount": null, "age": -1, "status": "closed", "kind": "l", "born": null},
+        {"id": 3, "parent_code": null, "region": null, "parent_weight": -0.0, "amount": 11, "age": 30, "status": null, "kind": "k", "born": "2026-01-02"}
+      ]
+    },
+    "model": [
+      {"module": "a_parents.pietto", "name": "people.id.not_null", "sql_sha256": "cb6a9fd543cd90de8a720e664eba82c3534caade0ac0a5f2392cf876ef2c2788", "count": 1, "rows_sql_sha256": "1b8f5f3a67b0ca3f47106b199339b6be6330219e9776b930f43456ff0ece0614", "rows": [[null, "e", "X", null]]},
+      {"module": "a_parents.pietto", "name": "people.code.not_null", "sql_sha256": "1cc1384368ccea0ef0fc576f0c28bce6d62fc93d23bff1cd302270841506ba58", "count": 1, "rows_sql_sha256": "c71f86ede71db2932ae66dafff5121f712ab908871dbfe15372802777b684fe9", "rows": [[4, null, "x", null]]},
+      {"module": "a_parents.pietto", "name": "people.code.domain", "sql_sha256": "f7797eb093d31e6ff05496d0a6959cedc22e2c9b70df029c0a9f2322622385bf", "count": 0, "rows_sql_sha256": "1de5d7273e0bd161aa647070ce1fa4f944506e59a03f31481ef4210899e3f45f", "rows": []},
+      {"module": "a_parents.pietto", "name": "people.region.domain", "sql_sha256": "7eedb357b46ad2c5471d47b061cd3db21e41aafa847b63b259a9599b69650060", "count": 0, "rows_sql_sha256": "c8a0c6de7ebf0e998f921b2cdbe01510bb865bccacfda04f8b73c31318a26e52", "rows": []},
+      {"module": "a_parents.pietto", "name": "people.weight.domain", "sql_sha256": "12e4d241d7399ba4fd29791588ac12a013b2798d02b8091cdc456a4f116ae5b3", "count": 0, "rows_sql_sha256": "84e0092a845bf3675ee14532544d409e732f173dd27926fb3a0c322e8bbd469b", "rows": []},
+      {"module": "a_parents.pietto", "name": "people.parent_code", "sql_sha256": "abdec3b2895348a765a1ac8c33b938dfb2024f079b1c1413138c0aaa27f332fb", "count": 1, "rows_sql_sha256": "d2fc980a5a72305e64e56c91d2ccee6db3a5b9ec77c372cb8c47d591a8c0dc88", "rows": [["e", "X", 2]]},
+      {"module": "a_parents.pietto", "name": "people.parent_weight", "sql_sha256": "85ac3fb1fb92af94735e42a55cccb3180540fe80d0920861ca065ba7a43ae9e3", "count": 1, "rows_sql_sha256": "9877bb6bc32b39f572c510139a635f4163653fc4f6ce171d38d3ce395115a782", "rows": [[0.0, 3]]},
+      {"module": "main.pietto", "name": "children.id.not_null", "sql_sha256": "631df938c3f30069883e102de6e185a16182d4fe3c594f3fa2f5f500139a7b67", "count": 1, "rows_sql_sha256": "2eb85fd6abd3f9b04b8077b94bb772a8e2ed10065e80fd06fe87de4e4643d4a8", "rows": [[null, "a ", "X", null, 4, 30, "active", "l", null]]},
+      {"module": "main.pietto", "name": "children.parent_code.domain", "sql_sha256": "798f39bcffafa6f2892f09c5f0502823ccfd6f099d68be99489339862e23747a", "count": 0, "rows_sql_sha256": "d15d3267b47ebb7d80e7400372240e6ca437089eda55ecf90664624f325b3543", "rows": []},
+      {"module": "main.pietto", "name": "children.region.domain", "sql_sha256": "f4ec2e58eb26960633801e56fd883cb42c9c8db7c289ac46fe051157faf4b185", "count": 0, "rows_sql_sha256": "feda4b54caff25862c71a968ac8e97144cb8adc73f17a547d3d02b82570efe06", "rows": []},
+      {"module": "main.pietto", "name": "children.parent_weight.domain", "sql_sha256": "f6d1c9009ff07a319431e04c0d88a2adee96c9335dac1b4943dfce67b45e76b3", "count": 0, "rows_sql_sha256": "fec5c6204984eee7d8b804eae0dd977b4b2b65b3dce5a8b63c61988336761c40", "rows": []},
+      {"module": "main.pietto", "name": "children.amount.domain", "sql_sha256": "dcdc852f216fbd246f6ee58c0798d1807d4f1cbb60ec787597eaf4bb6f44a524", "count": 1, "rows_sql_sha256": "f7507a77aa3bbd0f5bca0f39baa5a692c6d263b54deda12f72e56f5a05434ec9", "rows": [[3, null, null, -0.0, 11, 30, null, "k", "2026-01-02"]]},
+      {"module": "main.pietto", "name": "children.age.domain", "sql_sha256": "c1f04a31059da811581d60bf0b817d37525fe71c41002548c0345ac4a10e8d12", "count": 1, "rows_sql_sha256": "1864f49b2d036b0a842ea6795dbeaf5616ffc4af848174957d8aa9456a5f10d9", "rows": [[1, "A", "x", 1.5, 0, 200, "closed", null, "2026-01-02"]]},
+      {"module": "main.pietto", "name": "children.status.not_null", "sql_sha256": "117e10aaef3c0187b0f5cb49123d37662255a14aa90f7d4713092238f88e8a40", "count": 2, "rows_sql_sha256": "fd88adda40d85d1baae3a1f3be331f3b456b80ec8de594aeff0891c98588b14c", "rows": [[3, null, null, -0.0, 11, 30, null, "k", "2026-01-02"], [5, "e", "x", 1.5, null, 30, null, "z", null]]},
+      {"module": "main.pietto", "name": "children.status.domain", "sql_sha256": "5ccb4b5f087237fef0714f9e77a071e793d0c0354918bccc141644c1a94c3fe9", "count": 0, "rows_sql_sha256": "c444874d536815ef43ce41d017becf0fcf248c069f2af81ac3726f53e805ff7b", "rows": []},
+      {"module": "main.pietto", "name": "children.kind.domain", "sql_sha256": "7809c75f63912b9535f240a7de3d05dc30d4c19d945be22e43da4eed7baa92db", "count": 0, "rows_sql_sha256": "7f90ae2c31c342e9650fd6651db5bd8d78f212483035f399ddadf00e2c7d9c29", "rows": []},
+      {"module": "main.pietto", "name": "children.born.domain", "sql_sha256": "3a1aee2be5f32104ea9a54e15bf54cace62a8e21168827278fd9786385e5b9f9", "count": 0, "rows_sql_sha256": "9d00e16c0e54ff95a8fe8f92953819a1a43e02f0cdaeb85d29af8a8341077dd9", "rows": []},
+      {"module": "main.pietto", "name": "children.child_id", "sql_sha256": "853173999a52b882e2d38bb798654f8a74c0907dd98c43b8c272712f8f654a41", "count": 1, "rows_sql_sha256": "9c935e91225f3e5d61800bf106703d7a2929a24bcb4349188a54e4a1d0c0bf20", "rows": [[3, 3]]},
+      {"module": "main.pietto", "name": "covered", "sql_sha256": "2fe4bd6f77cbac9ea55606ec4571425acaf456ce2610325088195642d7371bbc", "count": 6, "rows_sql_sha256": "04f03da3c8bbbfbdf291f2597cf3d0f7430c2413b65146e70c6b927a228e2c68", "rows": [[1, "A", "x", 1.5, 0, 200, "closed", null, "2026-01-02"], [2, "\u00e9", "X", 7.0, -1, null, "Active", "l", "2026-01-02"], [3, "a ", null, 2.5, 10, 199, "active", "z", "2026-01-02"], [3, null, null, -0.0, 11, 30, null, "k", "2026-01-02"], [3, null, null, -0.0, null, -1, "closed", "l", null], [5, "e", "x", 1.5, null, 30, null, "z", null]]},
+      {"module": "main.pietto", "name": "covered_or_none", "sql_sha256": "b5ce2322dbd0e4c81ba40492b3790ec6f7bac6b04f84db5e5b3266b54613ab08", "count": 3, "rows_sql_sha256": "8278e6d07cf1bbc344e5836980fb4a3c7a8e7ecb3df992208ae5779e2981a18f", "rows": [[1, "A", "x", 1.5, 0, 200, "closed", null, "2026-01-02"], [2, "\u00e9", "X", 7.0, -1, null, "Active", "l", "2026-01-02"], [5, "e", "x", 1.5, null, 30, null, "z", null]]},
+      {"module": "main.pietto", "name": "covered_weight", "sql_sha256": "ad51abc14910ceb6befce453c6305071c6b8607f48a9f378b84dcf9cbc92173c", "count": 2, "rows_sql_sha256": "eb965bf222cb2ae62788e6dedbc6d532835c45e3949a73c5d31fff623044a3d9", "rows": [[2, "\u00e9", "X", 7.0, -1, null, "Active", "l", "2026-01-02"], [3, "a ", null, 2.5, 10, 199, "active", "z", "2026-01-02"]]}
+    ],
+    "domains": [
+      {"module": "main.pietto", "name": "boxed_int.value.domain", "sql_sha256": "cb07bd3db8726229637111cca08aa70f92b093c89ade437f106c34b79c5eb0e0", "count": 3, "rows_sql_sha256": "159bee2bcfb02df026d8bce565a47e1d2cd595fd390ad651b400fb3318a7856f", "rows": [[0, 0], [3, 6], [4, -9223372036854775808]]},
+      {"module": "main.pietto", "name": "boxed_text.value.domain", "sql_sha256": "11dd9f259f824f35a7b02986494090d7e3c6faa6fc7f0f416e8b0b4c74367354", "count": 3, "rows_sql_sha256": "f00933b3658afb6a1bd79efcebf5b5cb5eac3d1ff2b6d363310f74bad255a4a5", "rows": [[2, "abcd"], [5, "\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00"], [6, "abc "]]},
+      {"module": "main.pietto", "name": "boxed_float.value.domain", "sql_sha256": "5ea4212cbe339896bbe796101231c0f3c46c02bacfa29007278d62b454cb4124", "count": 3, "rows_sql_sha256": "d053db2ca3ef87dffba6d72bc6464c56a352070216cd9abc59b8c5494885a9dc", "rows": [[2, NaN], [3, Infinity], [4, -Infinity]]},
+      {"module": "main.pietto", "name": "boxed_date.value.domain", "sql_sha256": "c6d530676b6146692423c27e3dd1e8da467cf32cd93d457e828f4004a3de8eb3", "count": 5, "rows_sql_sha256": "1cc8b7999b7e354cc5afa2d247adabd52d754d25d741adbd65cee755b86672d1", "rows": [[3, "0999-12-31"], [4, "10000-01-01"], [5, "0044-03-15 BC"], [6, "infinity"], [7, "-infinity"]]},
+      {"module": "main.pietto", "name": "boxed_timestamp.value.domain", "sql_sha256": "70c9c8440f123398e4827d4e69a15b2e51d04b21d9fe32a540cb9b81ff3eac32", "count": 4, "rows_sql_sha256": "89a803de35fc63f9f157f88512339cf7ebdc9456a70d2e19efaebe9608217624", "rows": [[2, "9999-12-31 23:59:59.5"], [3, "0999-12-31 23:59:59.999999"], [4, "infinity"], [5, "-infinity"]]},
+      {"module": "main.pietto", "name": "boxed_decimal.value.domain", "sql_sha256": "be3261ff1a5042ff2b195fe297bf648deabb981360c63d555f46b20e5b24a19e", "count": 7, "rows_sql_sha256": "354cc8d776205eaba39ae6d0ec90232ace51005f1ee77d5ce72ff72119c2615c", "rows": [[3, "10000"], [4, "-10000"], [5, "1.005"], [6, "9999.991"], [7, "NaN"], [8, "Infinity"], [9, "-Infinity"]]}
+    ],
+    "keys": {"module": "main.pietto", "name": "rated", "sql_sha256": "d56c5be42b87b0dc87d24f43b12ca1db9279463cfcb6096dbed4e807b1dc6636", "count": 2, "rows_sql_sha256": "7c88095b4d6a3e95fa96772926d634ea8fd09cf227ac091c09c181f80e39ff6f", "rows": [["25000000000.00"], ["9999999999.99"]]}
+  },
+  "mysql": {
+    "image": "container-registry.oracle.com/mysql/community-server@sha256:7dcc4add9183664de3a214daf85a50c3ba6cccfd7534f700b6561bf5b41885be",
+    "version": "8.4.12",
+    "seed": 116,
+    "tables": {
+      "parents": [
+        {"id": 4, "code": "a ", "region": "X", "weight": -0.0},
+        {"id": null, "code": "e", "region": "X", "weight": null},
+        {"id": 1, "code": "b", "region": "x", "weight": 0.0},
+        {"id": 2, "code": "b", "region": "X", "weight": 1.5},
+        {"id": 4, "code": null, "region": "x", "weight": null},
+        {"id": 2, "code": "e", "region": "X", "weight": -0.0}
+      ],
+      "children": [
+        {"id": null, "parent_code": "a ", "region": "X", "parent_weight": null, "amount": 4, "age": 30, "status": "active", "kind": "l", "born": null},
+        {"id": 3, "parent_code": "a ", "region": null, "parent_weight": 2.5, "amount": 10, "age": 199, "status": "active", "kind": "z", "born": "2026-01-02"},
+        {"id": 5, "parent_code": "e", "region": "x", "parent_weight": 1.5, "amount": null, "age": 30, "status": null, "kind": "z", "born": null},
+        {"id": 2, "parent_code": "\u00e9", "region": "X", "parent_weight": 7.0, "amount": -1, "age": null, "status": "Active", "kind": "l", "born": "2026-01-02"},
+        {"id": 1, "parent_code": "A", "region": "x", "parent_weight": 1.5, "amount": 0, "age": 200, "status": "closed", "kind": null, "born": "2026-01-02"},
+        {"id": 3, "parent_code": null, "region": null, "parent_weight": -0.0, "amount": null, "age": -1, "status": "closed", "kind": "l", "born": null},
+        {"id": 3, "parent_code": null, "region": null, "parent_weight": -0.0, "amount": 11, "age": 30, "status": null, "kind": "k", "born": "2026-01-02"}
+      ]
+    },
+    "model": [
+      {"module": "a_parents.pietto", "name": "people.id.not_null", "sql_sha256": "9941ef65f2af87692570785f62896271c6cdd54cda38774a650874f9cbdbce48", "count": 1, "rows_sql_sha256": "b39899be04eaace5ab7728a44a1adfc5b08f310451bfdb4b904cafcde35943a7", "rows": [[null, "e", "X", null]]},
+      {"module": "a_parents.pietto", "name": "people.code.not_null", "sql_sha256": "7f3674498c045d8a72bc77d6d07b6359a04504ebae6d50da242f5d06e6e26688", "count": 1, "rows_sql_sha256": "bc7f4c288190bfda89b6ff147b9a7146a3af4bf8c67ada0df0eec0799e1d6e3b", "rows": [[4, null, "x", null]]},
+      {"module": "a_parents.pietto", "name": "people.code.domain", "sql_sha256": "562a53262a4dd1d09e03c9ab60efe99e95fa269f1cd87da139f8015298b1004b", "count": 0, "rows_sql_sha256": "feafd3ea862b593781e3bd3e31b2d792a34402afff03dd438a4a4b95dc8d873b", "rows": []},
+      {"module": "a_parents.pietto", "name": "people.region.domain", "sql_sha256": "81b6e104bca1d579e286953a1b45bad67befb47ed305e1cb215fdb7f9637b310", "count": 0, "rows_sql_sha256": "8bba290e576177297dfd7b61aa0cb6cdaa0c59a09c0499fbf9bcca6a58b4fb0a", "rows": []},
+      {"module": "a_parents.pietto", "name": "people.parent_code", "sql_sha256": "5519d1e8c9f656ef7e210d04a9545e3fdb5f6352a1fbe72ae60bcb157ffd93fb", "count": 1, "rows_sql_sha256": "a30e974a92dfdd4a981fc821f991597ce2688ef24babb45466ed35ccc11d8710", "rows": [["e", "X", 2]]},
+      {"module": "a_parents.pietto", "name": "people.parent_weight", "sql_sha256": "c0ee942a5f1419c5326ec038282c12c45e557317187a90731bfc849ffcfe3bc7", "count": 1, "rows_sql_sha256": "f54f4d7d0853f113ef4213a6baf65d18871f242721f7f86737d396e28b670ffa", "rows": [[0.0, 3]]},
+      {"module": "main.pietto", "name": "children.id.not_null", "sql_sha256": "898d3e09b649ae7d4651d9717248cdf861e350999c16d5230692ac71a1f612f8", "count": 1, "rows_sql_sha256": "d27ca6961e3d87c7a2285ebb4a9884e396fc370a171e187ecc749a31373bcfca", "rows": [[null, "a ", "X", null, 4, 30, "active", "l", null]]},
+      {"module": "main.pietto", "name": "children.parent_code.domain", "sql_sha256": "4d96a468eea8a9856853301b172b60eefd7a5fc0483c3150fdcb6a86ba65506b", "count": 0, "rows_sql_sha256": "20be3ba86e75f8c660cb4ff530718dadbc72764334b6671123653e321a5dcf27", "rows": []},
+      {"module": "main.pietto", "name": "children.region.domain", "sql_sha256": "8cb42b0769a2fbbbbd1058069ba808480f23e386d12421f17cdef65acbc7aeec", "count": 0, "rows_sql_sha256": "8ac903016e9d65c78f0a24205a2f757d28648f38c41cb0261721d95ea275ac6e", "rows": []},
+      {"module": "main.pietto", "name": "children.amount.domain", "sql_sha256": "b1b7fb1d80e280271e2e1cfe729949d423c64bde69e44135f132157f4b977a15", "count": 1, "rows_sql_sha256": "a90fef9b572adc109fd2b643c7b6f4d1d3e98c86b5a056121eb884c73430d278", "rows": [[3, null, null, 0.0, 11, 30, null, "k", "2026-01-02"]]},
+      {"module": "main.pietto", "name": "children.age.domain", "sql_sha256": "44de958f985fdf40da751feafb4a65742d353cddca4cc485823628f85a54ffe8", "count": 1, "rows_sql_sha256": "c2626549735c21e2d3eb0f736b79520a9779bc75decdb2977818bbb4d0ab627a", "rows": [[1, "A", "x", 1.5, 0, 200, "closed", null, "2026-01-02"]]},
+      {"module": "main.pietto", "name": "children.status.not_null", "sql_sha256": "2f70829473bc72a2d0dc1b522dcfe486fdca083800b07d738169d677c3b3b67b", "count": 2, "rows_sql_sha256": "5b1ce478c6e97f4ac0755a1319f3c35ff55569bc200ecf438637c95592afbd9f", "rows": [[3, null, null, 0.0, 11, 30, null, "k", "2026-01-02"], [5, "e", "x", 1.5, null, 30, null, "z", null]]},
+      {"module": "main.pietto", "name": "children.status.domain", "sql_sha256": "35ba2e630807b5ac6337a09c29fd4fd1d69ad617ddc2a66ac093bd31ffb06ac3", "count": 0, "rows_sql_sha256": "a119309ef164213f29eba474608d52a8235420e639c560a643d8668b4aea7487", "rows": []},
+      {"module": "main.pietto", "name": "children.kind.domain", "sql_sha256": "1b3f1e1a17a7c84ca8f1f818678743bc680bdef142f0805eaab9123456eab52a", "count": 0, "rows_sql_sha256": "d8966a32cd81b90cd609169fb0fb8b161fbe2f4e2fefaf35f83f0b49f37055bb", "rows": []},
+      {"module": "main.pietto", "name": "children.born.domain", "sql_sha256": "6b9d0ab75feeb9cd9e04c3c0b2a2c1850a41cf7441cd653fe98727e29cc8fe8c", "count": 0, "rows_sql_sha256": "aa99e114e66d7d1d85138fc5e3b9fe6caa861d69a9b56c038894b4c4e8feabc5", "rows": []},
+      {"module": "main.pietto", "name": "children.child_id", "sql_sha256": "48129f813193a963e83eba7dafa93d49319a77b18e4f6c3481cd4367d927f165", "count": 1, "rows_sql_sha256": "65b8318d42ad9f2bafe069d2e4f48e58db8cd0b24254f52696ff96a20eb9758c", "rows": [[3, 3]]},
+      {"module": "main.pietto", "name": "covered", "sql_sha256": "760aadd36c515104c26546596f06fe656cfaff065f6c785a953ad02b28843fb8", "count": 6, "rows_sql_sha256": "f5983177459266113627c7aa5fa09c2b147050f17ab65fb9f2518470d5d1cf77", "rows": [[1, "A", "x", 1.5, 0, 200, "closed", null, "2026-01-02"], [2, "\u00e9", "X", 7.0, -1, null, "Active", "l", "2026-01-02"], [3, "a ", null, 2.5, 10, 199, "active", "z", "2026-01-02"], [3, null, null, 0.0, 11, 30, null, "k", "2026-01-02"], [3, null, null, 0.0, null, -1, "closed", "l", null], [5, "e", "x", 1.5, null, 30, null, "z", null]]},
+      {"module": "main.pietto", "name": "covered_or_none", "sql_sha256": "0727f855b4750b6adb8926e91977fee5910b99826ed71938226a8da9b707a881", "count": 3, "rows_sql_sha256": "427040aea02c510e62b5a5c018cd672a79b4cebf75ae3fcac3d33c8091d0d53a", "rows": [[1, "A", "x", 1.5, 0, 200, "closed", null, "2026-01-02"], [2, "\u00e9", "X", 7.0, -1, null, "Active", "l", "2026-01-02"], [5, "e", "x", 1.5, null, 30, null, "z", null]]},
+      {"module": "main.pietto", "name": "covered_weight", "sql_sha256": "80ca5b7b0ad5772320321b1b00141a4e4704b3f22bc3b1c4a007fa6fbab70441", "count": 2, "rows_sql_sha256": "639fd0c83575d7b67519cc5a3bcb1dd935da16b47b0443ef6e5c01d0957eda63", "rows": [[2, "\u00e9", "X", 7.0, -1, null, "Active", "l", "2026-01-02"], [3, "a ", null, 2.5, 10, 199, "active", "z", "2026-01-02"]]}
+    ],
+    "domains": [
+      {"module": "main.pietto", "name": "boxed_int.value.domain", "sql_sha256": "91197efdf2d93582d5e2cf5daa7b12d6107ded848e5c923a96f17ab039105854", "count": 3, "rows_sql_sha256": "0eae0d31cfb45b7636d81baf2b606611ba26e8d2a540345b794ba598a3beca20", "rows": [[0, 0], [3, 6], [4, -9223372036854775808]]},
+      {"module": "main.pietto", "name": "boxed_bool.value.domain", "sql_sha256": "dce4b12e3adabfd54f325e1f25f9799414794c3aed3d44a7b8624fab4664c651", "count": 2, "rows_sql_sha256": "ea4e9e6e5db1b09d34c6eb59fec1c29c6cecd49cc2c0358361a81f65c7900ddc", "rows": [[2, 2], [3, -1]]},
+      {"module": "main.pietto", "name": "boxed_text.value.domain", "sql_sha256": "11105cee559358d193c051d938b3366d00a4bece1f0e9039b5cd0f5ccc52bde4", "count": 3, "rows_sql_sha256": "b66e924af301163398afd852dddf4398b4a71aa3a56dbd77603e0f777af869a0", "rows": [[2, "abcd"], [5, "\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00"], [6, "abc "]]},
+      {"module": "main.pietto", "name": "boxed_date.value.domain", "sql_sha256": "ac31519755c7a1711d1f4e093f1408c77802e22a8c8b77a986876653984a58ac", "count": 7, "rows_sql_sha256": "daa8bd6a583b84c9aa064b528ffce066873bf7ff4291f5bb524f643ca1ca87c8", "rows": [[3, "0999-12-31"], [4, "0000-00-00"], [5, "2024-00-01"], [6, "2024-01-00"], [7, "2024-00-00"], [8, "2023-02-29"], [9, "2024-04-31"]]},
+      {"module": "main.pietto", "name": "boxed_timestamp.value.domain", "sql_sha256": "aa0fe62182614ffeb8edcbc1f217d49c679b3f2f1d40ab7a97eae8ff486390ae", "count": 6, "rows_sql_sha256": "3f521014345f9cb008e201fb41e3b8019ead82f3453febc4037f3262cdc5b4ee", "rows": [[2, "9999-12-31 23:59:59.500000"], [3, "0999-12-31 23:59:59.999999"], [4, "0000-00-00 00:00:00.000000"], [5, "2024-00-01 01:00:00.000000"], [6, "2024-01-00 01:00:00.000000"], [7, "2023-02-29 23:59:59.999999"]]}
+    ],
+    "keys": {"module": "main.pietto", "name": "rated", "sql_sha256": "ff27593590a7657ea0e5a4a3649ecd13992a798926ff99c1035cb186e9795ee4", "count": 2, "rows_sql_sha256": "d7fd6fe3b29747af0d0f306a4dd699cd1c88f971f1e386028db04bf8f7eee72a", "rows": [["25000000000.00"], ["9999999999.99"]]}
+  }
+}

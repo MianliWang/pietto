@@ -29,7 +29,7 @@ use std::sync::Arc;
 use indexmap::{IndexMap, IndexSet};
 use pietto_ast::ast_nodes::{
     AnyExpr, Ast, CallExpr, ConstraintDef, Definition, DeriveDef, EnumDef, Expr, FieldValue,
-    FromClause, Id, LiteralValue, ModuleStatement, NodeId, NodeKind, Nullability, Script,
+    FromClause, Id, LiteralValue, ModelDef, ModuleStatement, NodeId, NodeKind, Nullability, Script,
     ShapeItem, Span, TypeDef, TypeExpr, WindowExpr, WindowSpec,
 };
 use pietto_ast::syntax_admission::unadmitted_syntax_diagnostics;
@@ -47,10 +47,10 @@ use crate::semantic::any_values::{
     Owner as AvO, Relation as AvR, check_any_values, resolve_any_inputs,
 };
 use crate::semantic::callables::{check_callable_bodies, check_callable_signatures};
-use crate::semantic::catalog::BUILTIN_TYPE_NAMES;
+use crate::semantic::catalog::{BUILTIN_TYPE_NAMES, REPLACEABLE_TYPE_NAMES};
 use crate::semantic::constants::{
     constant_diagnostics, int_literal_diagnostics, minimum_magnitude, negation_diagnostics,
-    substitute_constants,
+    number_literal_diagnostics, substitute_constants,
 };
 use crate::semantic::data_rules;
 use crate::semantic::decimal_types::{DecimalType, Digits};
@@ -67,27 +67,36 @@ use crate::semantic::field_derive_cycles::check_field_derive_cycles;
 use crate::semantic::generators::{definition_name, group_any_calls, normalize_group_generators};
 use crate::semantic::habit_warnings::habit_warnings;
 use crate::semantic::inline_functions::{
-    OccurrenceObserver, drop_repeated_call_diagnostics, drop_repeated_operand_diagnostics,
-    inline_functions,
+    DefTemplate, OccurrenceObserver, drop_repeated_call_diagnostics,
+    drop_repeated_operand_diagnostics, inline_functions,
 };
-use crate::semantic::join_fanout::join_fanout_diagnostics;
+use crate::semantic::join_fanout::join_fanout_proofs;
 use crate::semantic::joins::{
     JoinStructure, build_join_structures, check_join_semantics, join_input_row, join_post_pass,
     joined_input_rows,
 };
 use crate::semantic::let_bindings::{
     DerivedRelation as LbD, RelationDefinition as LbR, RelationInputSchemas,
-    analyze_relation_let_bindings, join_reserved_let_names, let_expansion_diagnostics,
+    analyze_relation_let_bindings, drop_repeated_expansions, join_reserved_let_names,
+    let_expansion_diagnostics,
+};
+use crate::semantic::measure_plans::{Plans, next_plan};
+use crate::semantic::member_reads::{
+    ModelReads, QueryReads, ScriptReads, file_path_tests, model_texts, read_script_members, settle,
+    show_let_names,
 };
 use crate::semantic::model::{
     CheckMode, DecimalPrecisionScale, EffectiveNullability, LetScopeSemanticInfo, ResolvedType,
     RowField, RowSchema, SemanticModel, SemanticResult, TypeKind,
 };
+use crate::semantic::model_members::{hidden_models, read_models};
+use crate::semantic::models::{self, FileModelRows, ModelFact, file_module};
 use crate::semantic::modern_inputs::{
     bind_script_relationship_predicates, normalize_query_names, normalize_script_window_keys,
 };
-use crate::semantic::null_warnings::null_warnings;
+use crate::semantic::null_warnings::{_holds, null_warnings};
 use crate::semantic::ordered_values::ordered_value_diagnostics;
+use crate::semantic::premises::{PremiseRole, rely};
 use crate::semantic::relation_cycles::{
     DerivedRelation as RcD, RelationDefinition as RcR, check_relation_cycles,
 };
@@ -103,14 +112,23 @@ use crate::semantic::relationship_predicates::{
     unchecked_relationship,
 };
 use crate::semantic::satisfying::check_satisfying_clauses;
+use crate::semantic::set_operations::{
+    self, SetInputs, SetSources, resolve_set_inputs, set_diagnostics, set_row,
+};
 use crate::semantic::shapes::{check_field_derives, check_shape_structures};
 use crate::semantic::source_connectors::{
     LEGACY_FLAT_CONNECTORS, SINGLE_FILE_CONNECTORS, check_source_connectors, check_table_names,
 };
 use crate::semantic::sources::check_sources;
+use crate::semantic::total_order::once::FileOnce;
+use crate::semantic::total_order::{FileFacts, FileRows, JoinedRows};
+use crate::semantic::totalled_keys::file_totalled_keys;
 use crate::semantic::type_aliases::{DepthExceeded, expand_type_aliases};
 use crate::semantic::window_semantics::{
     AggregateWindowAnalysis, ResolvedNamedWindowNamespace, WindowExpressionAnalysis,
+};
+use crate::semantic::window_stages::{
+    drop_refused_queries, script_stages, settle_stage_diagnostics, split_script,
 };
 
 /// py: `semantic/analyzer.py:1250`
@@ -185,6 +203,7 @@ pub fn empty_model(mode: CheckMode) -> SemanticModel {
         decimal_precision_scales: IndexMap::new(),
         source_row_schemas: IndexMap::new(),
         from_resolutions: IndexMap::new(),
+        set_inputs: IndexMap::new(),
         relation_row_schemas: IndexMap::new(),
         expression_value_types: IndexMap::new(),
         window_expression_analyses: IndexMap::new(),
@@ -198,6 +217,8 @@ pub fn empty_model(mode: CheckMode) -> SemanticModel {
         relationship_calls: Vec::new(),
         existence_generators: Vec::new(),
         any_values: IndexMap::new(),
+        reliances: IndexMap::new(),
+        model_reads: Arc::default(),
     }
 }
 
@@ -206,6 +227,7 @@ pub fn refused(mode: CheckMode, diagnostics: Diags, script: Id<Script>) -> Arc<S
         model: Arc::new(empty_model(mode)),
         diagnostics,
         script: Some(script),
+        models: Vec::new(),
     })
 }
 
@@ -238,62 +260,162 @@ pub fn analyze(
     script: Id<Script>,
     mode_override: Option<CheckMode>,
 ) -> Arc<SemanticResult> {
+    analyze_with(ast, script, mode_override, true)
+}
+
+/// [`analyze`] of a script that differs by a condition from one that passed it: its models, which
+/// passed too, are read and not checked, and their relations may be left out.
+pub fn analyze_changed(
+    ast: &mut Ast,
+    script: Id<Script>,
+    mode_override: Option<CheckMode>,
+) -> Arc<SemanticResult> {
+    analyze_with(ast, script, mode_override, false)
+}
+
+fn analyze_with(
+    ast: &mut Ast,
+    script: Id<Script>,
+    mode_override: Option<CheckMode>,
+    check_models: bool,
+) -> Arc<SemanticResult> {
+    let script = file_path_tests(ast, script);
+    let authored = script;
+    let script = models::without_models(ast, script);
     let shadows = builtin_shadows(ast, &[], [], &[script]);
     let open = shadows.enter();
-    let result = _analyze_script(ast, &shadows, script, mode_override, true, &Cell::new(0));
-    let checks = check_rule_diagnostics(
+    let members = ast.get(authored).models.clone();
+    let result = _analyze_script(
         ast,
         &shadows,
         script,
+        &members,
         mode_override,
         true,
+        &Cell::new(0),
+    );
+    if !check_models {
+        return result;
+    }
+    let mut hidden = hidden_diagnostics(
+        ast,
+        &shadows,
+        authored,
+        script,
+        mode_override,
         &result.diagnostics,
     );
+    let mut own = result.diagnostics.clone();
+    if !members.is_empty() {
+        let own = [&mut own, &mut hidden.diagnostics];
+        let mut reads = vec![Arc::clone(&hidden.reads)];
+        if hidden.refused {
+            // An error of a model can stop the analysis before what its queries read.
+            reads.push(Arc::clone(&result.model.model_reads));
+        }
+        let found = settle(
+            ast,
+            &hidden.models,
+            &reads,
+            hidden.refused,
+            "PIE-S2381",
+            own,
+        );
+        hidden.diagnostics = merge(&hidden.diagnostics, &found);
+    }
+    let Hidden {
+        diagnostics: hidden,
+        models,
+        ..
+    } = hidden;
     drop(open);
     let statements = module_statement_diagnostics(ast, script, false);
-    if statements.is_empty() && checks.is_empty() {
+    if statements.is_empty() && hidden.is_empty() && models.is_empty() {
         return result;
     }
     Arc::new(SemanticResult {
-        diagnostics: merge(&merge(&result.diagnostics, &checks), &statements),
+        diagnostics: merge(&merge(&own, &hidden), &statements),
+        models,
         ..(*result).clone()
     })
 }
 
-/// The diagnostics of `script`'s check blocks (Q16a): their names and selects, and what the
-/// analysis of the queries that hold them reports inside them (`data_rules`), in source order.
-/// `own` is what the analysis of `script` without its checks reports.
-pub fn check_rule_diagnostics(
+/// What the queries that hold the check blocks and models of a file say.
+#[derive(Default)]
+struct Hidden {
+    diagnostics: Diags,
+    models: Vec<ModelFact>,
+    /// Whether a model has an error.
+    refused: bool,
+    /// What the queries of the file and those of its checks read of the models.
+    reads: Arc<ModelReads>,
+}
+
+/// The diagnostics of a file's check blocks (Q16a) and models (Q15), in source order, and the
+/// facts of its models: their names, and what the analysis of the queries that hold them reports
+/// inside them (`data_rules`, `model_members`). `authored` is the file as it is written, `script`
+/// the same without its models, and `own` what the analysis of `script` without its checks reports.
+fn hidden_diagnostics(
     ast: &mut Ast,
     shadows: &ShadowScope,
+    authored: Id<Script>,
     script: Id<Script>,
     mode_override: Option<CheckMode>,
-    single_file: bool,
     own: &[Arc<Diagnostic>],
-) -> Diags {
+) -> Hidden {
     let mut taken = data_rules::relation_names(ast, script);
     let expanded = Cell::new(0);
-    let Some(hidden) = data_rules::hidden_queries(ast, script, &mut taken, &expanded) else {
-        return Vec::new();
-    };
-    // shortcut: a file that declares a check is analysed twice, about doubling `check`'s time;
-    // analyse the checks' queries in the file's one pass if that cost shows.
+    let models = (!ast.get(authored).models.is_empty())
+        .then(|| read_models(ast, vec![file_module(ast, authored)]));
+    let reached = |relation: &str, parts: &[String]| models.as_ref()?.reached(0, relation, parts);
+    let checks = data_rules::hidden_queries(ast, script, &mut taken, &expanded, &reached);
+    let with_checks = checks.as_ref().map_or(script, |checks| checks.script);
+    let models = models.map(|models| hidden_models(ast, models, &[with_checks], &expanded));
+    if checks.is_none() && models.is_none() {
+        return Hidden::default();
+    }
+    // shortcut: a file that declares a check or a model is analysed twice, about doubling `check`'s
+    // time; analyse the hidden queries in the file's one pass if that cost shows.
+    let hidden = models
+        .as_ref()
+        .map_or(with_checks, |models| models.scripts[0]);
+    let members = ast.get(authored).models.clone();
     let analysed = _analyze_script(
         ast,
         shadows,
-        hidden.script,
+        hidden,
+        &members,
         mode_override,
-        single_file,
+        true,
         &expanded,
     );
-    let mut found = hidden.diagnostics;
-    found.extend(data_rules::check_diagnostics(
-        &hidden.sites,
-        &analysed.diagnostics,
-        own,
-    ));
+    let (mut found, sites) = checks.map_or_else(Default::default, |checks| {
+        (checks.diagnostics, checks.sites)
+    });
+    let (of_checks, of_models): (Diags, Diags) =
+        (analysed.diagnostics.iter().cloned()).partition(|item| {
+            models.is_none() || sites.iter().any(|site| data_rules::within(site, item))
+        });
+    found.extend(data_rules::check_diagnostics(&sites, &of_checks, own));
+    let (mut facts, mut refused) = (Vec::new(), false);
+    if let Some(models) = models {
+        let mut rows = FileModelRows::new(ast, &analysed);
+        // An error of a check that stops the analysis leaves the relations without rows.
+        let stopped = analysed.model.relation_symbols.is_empty();
+        let mut told = own.to_vec();
+        told.extend(of_checks.into_iter().filter(|_| stopped));
+        let (refusals, read) = models.read_facts(ast, &mut rows, &of_models, &told);
+        refused = refusals.iter().any(|item| item.severity == Severity::Error);
+        found.extend(refusals);
+        facts = read;
+    }
     found.sort_by_cached_key(_diagnostic_order);
-    found
+    Hidden {
+        diagnostics: found,
+        models: facts,
+        refused,
+        reads: Arc::clone(&analysed.model.model_reads),
+    }
 }
 
 /// py: `semantic/analyzer.py:203`
@@ -341,18 +463,20 @@ pub fn analyze_project_namespace(ast: &mut Ast, script: Id<Script>) -> Arc<Seman
         ast,
         &shadows,
         script,
+        &[],
         Some(CheckMode::Loose),
         false,
         &Cell::new(0),
     )
 }
 
-/// py: `semantic/analyzer.py:269`; `expanded` counts the nodes that expansions add
-/// (`_MAX_EXPANDED_NODES`).
+/// py: `semantic/analyzer.py:269`; `models` are those whose members its queries read, and `expanded`
+/// counts the nodes that expansions add (`_MAX_EXPANDED_NODES`).
 pub fn _analyze_script(
     ast: &mut Ast,
     shadows: &ShadowScope,
     script: Id<Script>,
+    models: &[Id<ModelDef>],
     mode_override: Option<CheckMode>,
     single_file: bool,
     expanded: &Cell<i64>,
@@ -431,7 +555,7 @@ pub fn _analyze_script(
         Some(&mut recorder(&mut any_trace)),
         &IndexMap::new(),
         &IndexMap::new(),
-        check_signs.then_some(&mut templates),
+        Some(&mut templates),
         expanded,
     );
     if !inline_diagnostics.is_empty() {
@@ -449,9 +573,173 @@ pub fn _analyze_script(
             script,
         );
     }
-    let script = normalize_script_window_keys(ast, script, Some(&mut recorder(&mut any_trace)));
     let existence_generators =
         rebind_existence_generators(ast, before_inlining, script, &existence_generators);
+    let texts = model_texts(ast, models, parsed, &mut |ast, texts| {
+        let texts = group_any_calls(ast, texts);
+        let texts = substitute_constants(ast, texts, None);
+        let texts = normalize_group_generators(ast, texts);
+        let none = IndexMap::new();
+        let (inlined, found) = inline_functions(
+            ast,
+            shadows,
+            texts,
+            None,
+            &none,
+            &IndexMap::new(),
+            None,
+            expanded,
+        );
+        if found.is_empty() { inlined } else { texts }
+    });
+    let mut tests = any_trace.authored(ast, script.raw());
+    tests.extend((existence_generators.iter()).map(|used| (used.clause.raw(), used.expression)));
+    let read = read_script_members(
+        ast,
+        script,
+        &texts,
+        &existence_generators,
+        &tests,
+        &mut recorder(&mut any_trace),
+        expanded,
+    );
+    let written = Written {
+        parsed,
+        before_inlining,
+        read: &read,
+        scalar_names: &scalar_names,
+        templates: &templates,
+        check_signs,
+        single_file,
+        mode,
+    };
+    // One SELECT for each query, and several where a measure needs them.
+    let result = analyze_written(ast, shadows, &written, any_trace.clone(), &Plans::new());
+    let mut plans = Plans::new();
+    let mut planned = Arc::clone(&result);
+    loop {
+        let failed = |item: &Arc<Diagnostic>| item.severity == Severity::Error;
+        if planned.diagnostics.iter().any(failed) || planned.model.model_reads.apart.is_empty() {
+            break;
+        }
+        match next_plans(ast, &planned, &plans) {
+            Ok(next) => plans = next,
+            Err(refusals) => {
+                let diagnostics = merge(&result.diagnostics, &refusals);
+                return Arc::new(SemanticResult {
+                    diagnostics,
+                    ..(*result).clone()
+                });
+            }
+        }
+        planned = analyze_written(ast, shadows, &written, any_trace.clone(), &plans);
+    }
+    if plans.is_empty() {
+        return result;
+    }
+    // The author wrote the one SELECT: what is said of the others is no more than an error.
+    let mut errors = planned.diagnostics.clone();
+    errors.retain(|item| item.severity == Severity::Error);
+    Arc::new(SemanticResult {
+        diagnostics: merge(&result.diagnostics, &errors),
+        ..(*planned).clone()
+    })
+}
+
+/// The plans that follow from `plans`, by which `result` was analysed: some aggregates of measures
+/// read a row more than once. The refusals are those of each query that has no plan.
+fn next_plans(ast: &Ast, result: &SemanticResult, plans: &Plans) -> Result<Plans, Diags> {
+    let reads = &result.model.model_reads;
+    let mut plans = plans.clone();
+    let mut rows = FileRows::new(ast, FileFacts::from(&*result.model), &result.diagnostics);
+    let mut refusals = Vec::new();
+    for (place, query) in reads.queries.iter().enumerate() {
+        let Some(apart) = reads.apart_of(place) else {
+            continue;
+        };
+        let before = plans.get(&place);
+        let rows = || query_select(ast, &result.model, &mut rows, query);
+        match next_plan(ast, query, &apart, before, rows, |model| {
+            Some(model.name.clone())
+        }) {
+            Ok(next) => {
+                plans.insert(place, next);
+            }
+            Err(refusal) => refusals.push(refusal),
+        }
+    }
+    if refusals.is_empty() {
+        Ok(plans)
+    } else {
+        Err(refusals)
+    }
+}
+
+/// The JOIN rows of `query`; its windows may have moved its JOINs into a private relation.
+pub fn query_rows(
+    ast: &Ast,
+    model: &SemanticModel,
+    rows: &mut FileRows<'_>,
+    query: &QueryReads,
+) -> Option<JoinedRows> {
+    query_select(ast, model, rows, query).map(|(rows, _)| rows)
+}
+
+fn query_select(
+    ast: &Ast,
+    model: &SemanticModel,
+    rows: &mut FileRows<'_>,
+    query: &QueryReads,
+) -> Option<(JoinedRows, Arc<crate::semantic::total_order::once::Body<P>>)> {
+    (model.relation_symbols.iter())
+        .filter(|(name, definition)| query.is_of(name, py::span(ast, definition.raw())))
+        .filter_map(|(_, definition)| DerivedRelation::of(*definition))
+        .filter_map(|definition| rows.select_rows(definition))
+        .find(|((inputs, _), _)| query.has_inputs(inputs))
+}
+
+/// A script whose names are resolved, as [`_analyze_script`] leaves it for its analysis.
+struct Written<'a> {
+    parsed: Id<Script>,
+    before_inlining: Id<Script>,
+    read: &'a ScriptReads,
+    scalar_names: &'a BTreeSet<String>,
+    templates: &'a IndexMap<String, Arc<DefTemplate>>,
+    /// Whether a sign can stand in front of the minimum Int.
+    check_signs: bool,
+    single_file: bool,
+    mode: CheckMode,
+}
+
+/// The analysis of a script whose measures are read by `plans`.
+fn analyze_written(
+    ast: &mut Ast,
+    shadows: &ShadowScope,
+    written: &Written<'_>,
+    mut any_trace: AnyValueTrace,
+    plans: &Plans,
+) -> Arc<SemanticResult> {
+    let Written {
+        parsed,
+        before_inlining,
+        read,
+        scalar_names,
+        templates,
+        check_signs,
+        single_file,
+        mode,
+    } = *written;
+    let whole = read.script;
+    let split = split_script(ast, whole, &read.uses, read.reads.clone(), plans);
+    for (before, after) in &split.copies {
+        any_trace.record(ast, *before, *after);
+    }
+    let (script, existence_generators) = (split.script, split.uses);
+    let stages = script_stages(ast, whole, script);
+    let before_keys = script;
+    let script = normalize_script_window_keys(ast, script, Some(&mut recorder(&mut any_trace)));
+    let existence_generators =
+        rebind_existence_generators(ast, before_keys, script, &existence_generators);
     let any_uses = collect_any_values(ast, script, &any_trace);
     let Ok(result) = _analyze(
         ast,
@@ -459,11 +747,12 @@ pub fn _analyze_script(
         script,
         mode,
         single_file,
-        &scalar_names,
+        scalar_names,
         &existence_generators,
         &any_uses,
         Some(&mut any_trace),
         None,
+        &split.reads,
     ) else {
         // `except RecursionError`: the whole result is the one diagnostic.
         return refused(
@@ -485,10 +774,11 @@ pub fn _analyze_script(
     {
         // Check raw magnitudes first. Inlining must not make a positive
         // 2^63 argument legal by placing a minus in front of it.
-        let mut errors = int_literal_diagnostics(ast, parsed);
+        let (decimals, mut errors) =
+            number_literal_diagnostics(ast, &result.model.expression_value_types);
+        errors.extend(int_literal_diagnostics(ast, parsed, &decimals));
         if check_signs && errors.is_empty() {
-            errors =
-                negation_diagnostics(ast, before_inlining, analyzed, &result.model, &templates);
+            errors = negation_diagnostics(ast, before_inlining, analyzed, &result.model, templates);
         }
         diagnostics = merge(&diagnostics, &errors);
     }
@@ -498,11 +788,47 @@ pub fn _analyze_script(
         analyzed,
         &result.model,
         &diagnostics,
+        templates,
         single_file,
     );
     warnings.sort_by_cached_key(_diagnostic_order);
+    let mut diagnostics = merge(&diagnostics, &warnings);
+    settle_stage_diagnostics(ast, &stages, &mut diagnostics);
+    show_let_names(&mut diagnostics);
+    if !split.refused.is_empty() {
+        drop_refused_queries(ast, &split.refused, &mut diagnostics);
+        let refusals: Diags = split.refused.into_iter().map(|(_, why)| why).collect();
+        let refusals = drop_repeated_operand_diagnostics(ast, parsed, &refusals);
+        diagnostics = merge(&diagnostics, &refusals);
+    }
+    if !split.errors.is_empty() {
+        let errors = drop_repeated_operand_diagnostics(ast, parsed, &split.errors);
+        // What holds a misplaced flag was read without it.
+        diagnostics.retain(|item| {
+            !errors
+                .iter()
+                .any(|error| _holds(&item.location, &error.location))
+        });
+        diagnostics = merge(&diagnostics, &errors);
+    }
+    for (owner, refusals) in &read.refused {
+        // It was typed with the names of members in it.
+        let query = py::span(ast, *owner).clone();
+        diagnostics.retain(|item| !_within(ast, &item.location, query.clone()));
+        diagnostics = merge(&diagnostics, refusals);
+    }
+    let mut errors: Diags = read
+        .reads
+        .totals
+        .iter()
+        .flat_map(|query| query.diagnostics(&diagnostics))
+        .collect();
+    if !errors.is_empty() {
+        errors.sort_by_cached_key(_diagnostic_order);
+        diagnostics = merge(&diagnostics, &errors);
+    }
     Arc::new(SemanticResult {
-        diagnostics: merge(&diagnostics, &warnings),
+        diagnostics,
         ..(*result).clone()
     })
 }
@@ -555,8 +881,8 @@ pub fn name_uncallable_calls(
             match named {
                 Some(message) => Arc::new(Diagnostic {
                     message,
-                    // The declaration it names replaces a near-name guess.
-                    suggestion: crate::semantic::expressions::without_near_name_hint(diagnostic)
+                    // The declaration it names replaces another hint.
+                    suggestion: crate::semantic::expressions::without_hint(diagnostic)
                         .map_or_else(|| diagnostic.suggestion.clone(), |_| None),
                     ..(**diagnostic).clone()
                 }),
@@ -658,8 +984,10 @@ pub fn _analyze(
     any_uses: &[Arc<AnyValueInfo>],
     mut any_trace: Option<&mut AnyValueTrace>,
     relation_rows: Option<&IndexMap<NodeId, Arc<RowSchema>>>,
+    reads: &ModelReads,
 ) -> Result<Arc<SemanticResult>, DepthExceeded> {
     let input = script;
+    let mut apart = Vec::new();
     let mut type_symbols: IndexMap<String, Definition> = IndexMap::new();
     let mut callable_symbols: IndexMap<String, Definition> = IndexMap::new();
     let mut relation_symbols: IndexMap<String, Definition> = IndexMap::new();
@@ -859,6 +1187,8 @@ pub fn _analyze(
     let (from_resolutions, relation_diagnostics) =
         resolve_relation_inputs(ast, script, &relation_symbols);
     diagnostics.extend(relation_diagnostics);
+    let (set_inputs, set_input_diagnostics) = resolve_set_inputs(ast, script, &relation_symbols);
+    diagnostics.extend(set_input_diagnostics);
     let (mut structures, join_resolutions) = if single_file {
         let (structures, join_resolutions, join_diagnostics) =
             build_join_structures(ast, script, &relation_symbols);
@@ -895,24 +1225,35 @@ pub fn _analyze(
             })
             .collect()
     });
-    let any_dependencies: Vec<(RcD, Id<AnyExpr>, Option<RcR>)> = scoped_uses
+    let mut other_dependencies: Vec<(RcD, NodeId, Option<RcR>)> = scoped_uses
         .iter()
         .map(|item| {
             (
                 conv!(item.owner, D => RcD),
-                item.expression,
+                item.expression.raw(),
                 any_resolutions
                     .get(&item.expression)
                     .map(|target| conv!(target.clone(), AvR => RcR; SourceDef, TableDef, QueryDef)),
             )
         })
         .collect();
+    for definition in definitions.iter().filter_map(|item| D::of(*item)) {
+        let set = set_of(ast, definition, &from_resolutions, &set_inputs);
+        for operand in set.iter().flat_map(|(_, set)| &set.operands) {
+            other_dependencies.push((
+                conv!(definition, D => RcD),
+                operand.name.raw(),
+                (operand.relation.clone())
+                    .map(|target| conv!(target, P => RcR; SourceDef, TableDef, QueryDef)),
+            ));
+        }
+    }
     let (cyclic, cycle_diagnostics) = check_relation_cycles(
         ast,
         script,
         &cycle_from,
         cycle_joins.as_ref(),
-        &any_dependencies,
+        &other_dependencies,
     );
     diagnostics.extend(cycle_diagnostics);
     let cyclic_relations: BTreeSet<D> = cyclic
@@ -929,12 +1270,14 @@ pub fn _analyze(
         window_expression_analyses,
         aggregate_window_analyses,
         named_window_namespaces,
+        set_rows,
     ) = _analyze_relation_schema_expressions(
         ast,
         shadows,
         script,
         mode,
         &from_resolutions,
+        &set_inputs,
         &source_row_schemas,
         &cyclic_relations,
         &type_expansions,
@@ -986,8 +1329,10 @@ pub fn _analyze(
             any_uses,
             any_trace,
             Some(&rows),
+            reads,
         );
     }
+    source_row_schemas.extend(set_rows);
     diagnostics.extend(schema_diagnostics);
     let (mut expression_value_types, mut expression_diagnostics) = type_shape_predicates(
         ast,
@@ -1076,6 +1421,9 @@ pub fn _analyze(
             .into_iter()
             .filter(|item| !failure_diagnostics.contains(&Arc::as_ptr(item))),
     );
+    if single_file {
+        drop_repeated_expansions(ast, &definitions, &mut diagnostics);
+    }
     diagnostics.extend(check_relation_limits(ast, script));
     let connectors = if single_file {
         SINGLE_FILE_CONNECTORS
@@ -1131,8 +1479,18 @@ pub fn _analyze(
         &expression_value_types,
     ));
     let mut checks = None;
+    let mut reliances = IndexMap::new();
+    let inputs: IndexMap<Id<FromClause>, P> = (from_resolutions.iter())
+        .map(|(clause, target)| {
+            let target = *target;
+            (
+                *clause,
+                conv!(target, RelationDefinition => P; SourceDef, TableDef, QueryDef),
+            )
+        })
+        .collect();
     if single_file {
-        let found = check_join_semantics(
+        let mut found = check_join_semantics(
             ast,
             shadows,
             script,
@@ -1147,19 +1505,48 @@ pub fn _analyze(
             Some(&type_symbols),
         );
         diagnostics.extend(found.diagnostics.iter().cloned());
+        reliances = std::mem::take(&mut found.reliances);
         let no_lets = IndexMap::new();
-        for (definition, info) in &found.facts {
-            diagnostics.extend(join_fanout_diagnostics(
-                ast,
-                definition,
-                info,
-                &type_symbols,
-                &source_row_schemas,
-                &relation_row_schemas,
-                relation_let_expressions.get(definition).unwrap_or(&no_lets),
-                &type_expansions,
-                &relationship_calls,
-            ));
+        let facts = FileFacts {
+            type_symbols: &type_symbols,
+            type_expansions: &type_expansions,
+            source_row_schemas: &source_row_schemas,
+            relation_row_schemas: &relation_row_schemas,
+            from_resolutions: &inputs,
+            relation_joins: &found.facts,
+            set_inputs: &set_inputs,
+        };
+        let mut once = FileOnce::new(ast, FileRows::new(ast, facts, &diagnostics), reads);
+        for definition in definitions.iter().filter_map(|item| D::of(*item)) {
+            let (keys, refusals, more) = match found.facts.get(&definition) {
+                Some(info) => join_fanout_proofs(
+                    ast,
+                    &definition,
+                    info,
+                    &type_symbols,
+                    &source_row_schemas,
+                    &relation_row_schemas,
+                    relation_let_expressions
+                        .get(&definition)
+                        .unwrap_or(&no_lets),
+                    &type_expansions,
+                    &relationship_calls,
+                    |own, of_value| once.proofs(definition, own, of_value),
+                ),
+                None => once.proofs(definition, Vec::new(), &|_, _, _| None),
+            };
+            apart.extend(more);
+            let name = match definition {
+                D::TableDef(id) => &ast.get(id).name,
+                D::QueryDef(id) => &ast.get(id).name,
+            };
+            let paths = once.path_keys(definition, name).into_iter();
+            let paths = paths.map(|key| (key, PremiseRole::Measure));
+            for (key, role) in keys.into_iter().chain(paths) {
+                let relied = reliances.entry(definition).or_default();
+                rely(relied, key, role);
+            }
+            diagnostics.extend(refusals);
         }
         let ordered = ordered_value_diagnostics(
             ast,
@@ -1171,6 +1558,8 @@ pub fn _analyze(
             &expression_value_types,
             &relation_let_expressions,
             &diagnostics,
+            &mut reliances,
+            (reads, &mut apart),
         );
         diagnostics.extend(ordered);
         let nulls = null_warnings(
@@ -1183,6 +1572,17 @@ pub fn _analyze(
             &diagnostics,
         );
         diagnostics.extend(nulls);
+        let any_joins = existence_generators_now.iter().map(|used| used.clause);
+        let totals = file_totalled_keys(
+            ast,
+            script,
+            facts,
+            &expression_value_types,
+            &any_values,
+            &any_joins.collect(),
+            &diagnostics,
+        );
+        diagnostics.extend(totals);
         let emission = emission_warnings(
             ast,
             script,
@@ -1193,11 +1593,23 @@ pub fn _analyze(
             &type_expansions,
             &expression_value_types,
             &from_resolutions,
+            &set_inputs,
             &relationship_calls,
             &diagnostics,
         );
         diagnostics.extend(emission);
         checks = Some(found);
+    } else {
+        // A LEGACY_FLAT project refuses every JOIN.
+        diagnostics.extend(null_warnings(
+            ast,
+            script,
+            &IndexMap::new(),
+            &expression_value_types,
+            &source_row_schemas,
+            &relation_row_schemas,
+            &diagnostics,
+        ));
     }
 
     let mut model = SemanticModel {
@@ -1210,15 +1622,8 @@ pub fn _analyze(
         type_nullability,
         decimal_precision_scales,
         source_row_schemas,
-        from_resolutions: from_resolutions
-            .into_iter()
-            .map(|(clause, target)| {
-                (
-                    clause,
-                    conv!(target, RelationDefinition => P; SourceDef, TableDef, QueryDef),
-                )
-            })
-            .collect(),
+        from_resolutions: inputs,
+        set_inputs,
         relation_row_schemas,
         expression_value_types: expression_value_types.items,
         window_expression_analyses,
@@ -1232,6 +1637,11 @@ pub fn _analyze(
         relationship_calls,
         existence_generators: existence_generators_now,
         any_values,
+        reliances,
+        model_reads: Arc::new(ModelReads {
+            apart,
+            ..reads.clone()
+        }),
     };
     for &definition in &definitions {
         let distinct = D::of(definition).filter(|_| single_file).and_then(|owner| {
@@ -1261,11 +1671,35 @@ pub fn _analyze(
         }
         None => _without_relations_only_projects_type(ast, script, &diagnostics),
     };
+    let clean = !(diagnostics.iter()).any(|item| item.severity == Severity::Error);
+    for (source, set) in &model.set_inputs {
+        let rows = operand_rows(
+            set,
+            &model.source_row_schemas,
+            &model.relation_row_schemas,
+            &cyclic_relations,
+        );
+        let expansions = &model.type_expansions;
+        diagnostics.extend(set_diagnostics(ast, set, &rows, expansions, *source, clean));
+    }
+    let ties = FileRows::new(ast, FileFacts::from(&model), &diagnostics).proofs(&definitions);
+    for (definition, proof) in ties {
+        match proof.keys {
+            Ok(keys) => {
+                for key in keys {
+                    let relied = model.reliances.entry(definition).or_default();
+                    rely(relied, key, PremiseRole::TotalOrder);
+                }
+            }
+            Err(refusal) => diagnostics.push(refusal),
+        }
+    }
     diagnostics.sort_by_cached_key(_diagnostic_order);
     Ok(Arc::new(SemanticResult {
         model: Arc::new(model),
         diagnostics,
         script: Some(script),
+        models: Vec::new(),
     }))
 }
 
@@ -1277,15 +1711,24 @@ fn failure_diagnostic_ids(failures: &[Arc<RelationshipCallFailure>]) -> HashSet<
         .collect()
 }
 
+/// What [`check_module_declarations`] finds.
+#[derive(Debug, Clone)]
+pub struct CheckedDeclarations {
+    pub diagnostics: Diags,
+    pub value_types: TypeMap,
+    pub type_expansions: TypeResolutions,
+}
+
 /// py: `semantic/analyzer.py:990`
 ///
 /// Each module is its script, its type namespace and the type names whose resolution failed
-/// with an error reported elsewhere. `shadows` is the caller's `builtin_shadows` scope.
+/// with an error reported elsewhere. `shadows` is the caller's `builtin_shadows` scope. The types
+/// are those of every expression in the declarations, and `type_expansions` those they name.
 pub fn check_module_declarations(
     ast: &mut Ast,
     shadows: &ShadowScope,
     modules: &[(Id<Script>, IndexMap<String, Definition>, BTreeSet<String>)],
-) -> Diags {
+) -> CheckedDeclarations {
     let mut type_resolutions: TypeResolutions = IndexMap::new();
     for (script, type_symbols, _) in modules {
         for type_expr in _iter_type_expressions(ast, *script) {
@@ -1301,6 +1744,7 @@ pub fn check_module_declarations(
         .map(|type_expr| (*type_expr, _effective_nullability(ast, *type_expr)))
         .collect();
     let mut reported = Vec::new();
+    let mut types = TypeMap::new();
     for (script, _, blocked) in modules {
         let script = *script;
         let mut diagnostics: Diags = Vec::new();
@@ -1368,8 +1812,13 @@ pub fn check_module_declarations(
         ));
         diagnostics.sort_by_cached_key(_diagnostic_order);
         reported.extend(diagnostics);
+        types.extend(value_types.items);
     }
-    reported
+    CheckedDeclarations {
+        diagnostics: reported,
+        value_types: types,
+        type_expansions,
+    }
 }
 
 /// py: `semantic/analyzer.py:1083`
@@ -1688,6 +2137,7 @@ pub fn _analyze_relation_schema_expressions(
     script: Id<Script>,
     mode: CheckMode,
     from_resolutions: &FromResolutions,
+    set_inputs: &SetSources,
     source_row_schemas: &SourceRows,
     cyclic_relations: &BTreeSet<DerivedRelation>,
     type_expansions: &TypeResolutions,
@@ -1707,9 +2157,12 @@ pub fn _analyze_relation_schema_expressions(
         IndexMap<Id<WindowExpr>, Arc<WindowExpressionAnalysis>>,
         IndexMap<Id<WindowExpr>, Arc<AggregateWindowAnalysis>>,
         IndexMap<DerivedRelation, Arc<ResolvedNamedWindowNamespace>>,
+        SourceRows,
     ),
     DepthExceeded,
 > {
+    // The rows of a set operation change with those of its operands, pass by pass.
+    let mut set_rows: SourceRows = source_row_schemas.clone();
     let build_joined_input =
         |ast: &Ast, definition: &RsD, schema_of: &dyn Fn(&RsR) -> Arc<RowSchema>| {
             let structure = join_structures.get(&conv!(*definition, RsD => D))?;
@@ -1859,6 +2312,11 @@ pub fn _analyze_relation_schema_expressions(
                     }),
             );
         }
+        let set = set_of(ast, definition, from_resolutions, set_inputs);
+        targets.extend(
+            (set.iter().flat_map(|(_, set)| &set.operands))
+                .map(|operand| operand.relation.as_ref().and_then(set_operations::derived)),
+        );
         if let Some(any_resolutions) = any_resolutions {
             targets.extend(
                 any_uses
@@ -1879,7 +2337,13 @@ pub fn _analyze_relation_schema_expressions(
     let mut typed: HashMap<D, Vec<Expr>> = HashMap::new();
     let mut retyped = ordered.clone();
     for _ in 0..iteration_limit {
+        let previous_rows = let_rows(&relation_row_schemas);
         for definition in retyped.iter().copied().collect::<IndexSet<D>>() {
+            if let Some((source, set)) = set_of(ast, definition, from_resolutions, set_inputs) {
+                let rows = operand_rows(set, &set_rows, &relation_row_schemas, cyclic_relations);
+                set_rows.insert(source, set_row(ast, set, &rows, type_expansions));
+            }
+            let source_row_schemas = &set_rows;
             let joined_inputs = single_file.then(|| {
                 joined_input_rows(
                     ast,
@@ -1898,7 +2362,7 @@ pub fn _analyze_relation_schema_expressions(
                     &[definition_of(definition)],
                     &let_from,
                     source_row_schemas,
-                    &let_rows(&relation_row_schemas),
+                    &previous_rows,
                     !single_file,
                     Some(type_expansions),
                     let_joined(&joined_inputs).as_ref(),
@@ -1945,6 +2409,11 @@ pub fn _analyze_relation_schema_expressions(
         stabilized = true;
         while let Some(Reverse(position)) = pending.pop() {
             let definition = ordered[position];
+            if let Some((source, set)) = set_of(ast, definition, from_resolutions, set_inputs) {
+                let rows = operand_rows(set, &set_rows, &relation_row_schemas, cyclic_relations);
+                set_rows.insert(source, set_row(ast, set, &rows, type_expansions));
+            }
+            let source_row_schemas = &set_rows;
             let as_schema = conv!(definition, D => RsD);
             let input_schema =
                 if reads_relation_input(ast, &as_schema, &schema_cyclic, joined_input_builder) {
@@ -2004,6 +2473,7 @@ pub fn _analyze_relation_schema_expressions(
             break;
         }
     }
+    let source_row_schemas = &set_rows;
 
     let joined_inputs = single_file.then(|| {
         joined_input_rows(
@@ -2064,6 +2534,7 @@ pub fn _analyze_relation_schema_expressions(
                     &conv!(*definition, D => LbD),
                     &scope.value_types,
                     &[],
+                    true,
                 )
             })
             .collect()
@@ -2123,7 +2594,39 @@ pub fn _analyze_relation_schema_expressions(
         window_expression_analyses,
         aggregate_window_analyses,
         named_window_namespaces,
+        set_rows,
     ))
+}
+
+/// The set operation that `definition` stands for, and its private source.
+fn set_of<'a>(
+    ast: &Ast,
+    definition: DerivedRelation,
+    from_resolutions: &FromResolutions,
+    set_inputs: &'a SetSources,
+) -> Option<(Id<pietto_ast::ast_nodes::SourceDef>, &'a SetInputs)> {
+    match from_resolutions.get(rel!(ast, definition, from_clause))? {
+        RelationDefinition::SourceDef(source) => Some((*source, set_inputs.get(source)?)),
+        _ => None,
+    }
+}
+
+/// The rows of each operand of a set operation; those of a relation on a cycle are not known.
+fn operand_rows(
+    set: &SetInputs,
+    source_rows: &SourceRows,
+    relation_rows: &RelationRows,
+    cyclic_relations: &BTreeSet<DerivedRelation>,
+) -> Vec<Option<Arc<RowSchema>>> {
+    let rows = |relation: &P| match (relation, set_operations::derived(relation)) {
+        (P::SourceDef(id), _) => source_rows.get(id).cloned(),
+        (_, derived) => derived
+            .filter(|derived| !cyclic_relations.contains(derived))
+            .and_then(|derived| relation_rows.get(&derived).cloned()),
+    };
+    (set.operands.iter())
+        .map(|operand| operand.relation.as_ref().and_then(rows))
+        .collect()
 }
 
 /// py: `semantic/analyzer.py:1772` — type each field of an alias of an enum as that enum, as a
@@ -2510,7 +3013,9 @@ pub fn _resolve_type(
     type_symbols: &IndexMap<String, Definition>,
 ) -> Arc<ResolvedType> {
     let name = &ast.get(type_expr).name;
-    if BUILTIN_TYPE_NAMES.contains(&name.as_str()) {
+    let replaced =
+        REPLACEABLE_TYPE_NAMES.contains(&name.as_str()) && type_symbols.contains_key(name);
+    if BUILTIN_TYPE_NAMES.contains(&name.as_str()) && !replaced {
         return Arc::new(ResolvedType {
             name: name.clone(),
             kind: TypeKind::Builtin,
@@ -2591,10 +3096,8 @@ pub fn declared_digits(
     // One alias a step; an alias cycle is an error, and the bound ends it.
     for _ in 0..=type_resolutions.len() {
         if let (Some(fact), _) = _decimal_precision_scale_fact(ast, current) {
-            return Digits(Some(DecimalType {
-                precision: fact.precision,
-                scale: fact.scale,
-            }));
+            let (precision, scale) = (fact.precision, fact.scale);
+            return Digits(Some(DecimalType { precision, scale }), false);
         }
         let alias = (type_resolutions.get(&current))
             .filter(|resolved| resolved.kind == TypeKind::TypeAlias)
@@ -2605,7 +3108,7 @@ pub fn declared_digits(
         };
         current = ast.get(alias).base;
     }
-    Digits(None)
+    Digits::default()
 }
 
 /// py: `semantic/analyzer.py:2119` — copy Decimal precision-scale facts to safe alias-use type
@@ -2692,12 +3195,11 @@ pub fn _effective_nullability(ast: &Ast, type_expr: Id<TypeExpr>) -> EffectiveNu
 /// py: `semantic/analyzer.py:2180` — an unresolved type name at its complete type-expression
 /// span.
 pub fn _unknown_type_diagnostic(ast: &Ast, type_expr: Id<TypeExpr>) -> Arc<Diagnostic> {
-    _type_diagnostic(
-        ast,
-        type_expr,
-        "PIE-S2002",
-        Severity::Error,
-        &format!("Unknown type: {}", ast.get(type_expr).name),
+    let name = &ast.get(type_expr).name;
+    let message = format!("Unknown type: {name}");
+    crate::semantic::expressions::with_type_hint(
+        _type_diagnostic(ast, type_expr, "PIE-S2002", Severity::Error, &message),
+        name,
     )
 }
 

@@ -179,12 +179,12 @@ def test_a_window_over_a_computed_int_replays(tmp_path, target, read):
     from read
     select:
         id
-        w = lag(v) window(order by id)
+        w = lag(v) window(order by id, v)
 query result:
     from once
     select:
         id
-        x = last_value(w) window(order by id)
+        x = last_value(w) window(order by id, w)
 """
     )
     item = probe.parameterized_fixture(target, body)
@@ -255,6 +255,49 @@ query result:
     _assert_replays(tmp_path, "query", "result", "preserve", target)
 
 
+# The lets of a query, and the windows of its calls.
+WINDOWS_READ_AGAIN: dict[str, tuple[list[str], list[str]]] = {
+    "short": (["w = window(order by id rows 3 preceding)"], [" w", " w"]),
+    "local partition": (
+        ["w = window(order by id rows 3 preceding)"],
+        [" w(partition by flag)", " w"],
+    ),
+    "derived": (
+        ["v = window(order by id)", "w = window v(rows 3 preceding)"],
+        [" w", " w"],
+    ),
+    "chained": (
+        [
+            "w = window(order by id rows between 3 preceding and 2 following)",
+            "v = window w",
+            "u = window v(partition by flag)",
+        ],
+        [" u", " w", " v"],
+    ),
+    # More calls than the 127 windows that MySQL takes in one SELECT.
+    "128 calls": ([], ["(order by id)"] * 128),
+}
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+@pytest.mark.parametrize("policy", ("preserve", "bind-safe"))
+@pytest.mark.parametrize("form", WINDOWS_READ_AGAIN)
+def test_a_window_that_calls_read_again_replays(tmp_path, target, policy, form):
+    """Calls take the bounds of one written frame through any chain of names."""
+    import _pietto_sql_emission as probe
+
+    lets, reads = WINDOWS_READ_AGAIN[form]
+    body = "query result:\n    from rows\n" + "".join(f"    let {x}\n" for x in lets)
+    body += "    select:\n        id\n" + "".join(
+        f"        c{n} = {('max', 'min')[n % 2]}(id) window{read}\n"
+        for n, read in enumerate(reads)
+    )
+    item = probe.parameterized_fixture(target, body)
+    probe.write_case(tmp_path, item["source"])
+    (tmp_path / "contract.json").write_text(item["contract"], encoding="utf-8")
+    _assert_replays(tmp_path, "query", "result", policy, target)
+
+
 def test_mysql_average_of_an_integer_replays(tmp_path):
     import _pietto_sql_emission as probe
 
@@ -275,18 +318,23 @@ def test_mysql_average_of_an_integer_replays(tmp_path):
 @pytest.mark.parametrize("target", ("postgres", "mysql"))
 @pytest.mark.parametrize("policy", ("preserve", "bind-safe"))
 @pytest.mark.parametrize(
-    "projection,key",
+    "projection,key,binds",
     [
-        ("id", "-id"),
-        ("id", "id + 1"),
-        ("id", "id * 0"),
-        ("fee = id", "fee"),
-        ("fee = id + 1", "fee"),
+        ("id", "-id", ()),
+        ("id", "id + 1", ()),
+        ("id", "coalesce(id, 0) * 2", ()),
+        ("fee = id", "fee", ()),
+        ("fee = id + 1", "fee", ("Int",)),
+        ("fee = id + 1", "id + 1", ("Int",)),
+        ("distinct fee = id + 1", "fee", ("Int",)),
+        ("distinct id, fee = id", "fee", ()),
     ],
 )
-def test_integer_order_survives_bundle_replay(
-    tmp_path, target, policy, projection, key
+def test_computed_order_survives_bundle_replay(
+    tmp_path, target, policy, projection, key, binds
 ):
+    """A key that no output shows keeps its literals in the text, and R2 has no
+    coordinate for it; a key that an output shows reads that column."""
     import _pietto_sql_emission as probe
 
     body = (
@@ -296,7 +344,7 @@ def test_integer_order_survives_bundle_replay(
     probe.write_case(tmp_path, item["source"])
     (tmp_path / "contract.json").write_text(item["contract"], encoding="utf-8")
     query, bundle = _assert_replays(tmp_path, "query", "result", policy, target)
-    slots = ("Int",) if projection == "fee = id + 1" and policy == "bind-safe" else ()
+    slots = binds if policy == "bind-safe" else ()
     assert query.slots == slots
     assert query.emission is not None
     assert len(json.loads(query.emission)["fixed_values"]) == len(slots)
@@ -493,16 +541,12 @@ def test_a_parameter_replays_and_binds_where_a_literal_stands(
         for value in refused:
             with pytest.raises(execution.RequestRejected):
                 bind(found, value)
-    # R2 recovers none of them: MySQL no place that 0.1.11 refused, PostgreSQL no LIMIT.
+    # R2 on MySQL recovers no place that 0.1.11 refused.
     word = {
-        "mysql": "recovery_form_not_admitted",
-        "postgres": "refinement_sql_not_admitted" if place == "limit" else None,
-    }[target]
-    word = {
-        "frame": "internal_refinement_window_function",
+        "frame": "refinement_sql_not_admitted",
         "repeated let": "refinement_relation_read_not_admitted",
         "repeated top": "refinement_relation_read_not_admitted",
-    }.get(place, word)
+    }.get(place, "recovery_form_not_admitted" if target == "mysql" else None)
     if word:
         _assert_order_unqualified(
             tmp_path,
@@ -604,6 +648,154 @@ _KEPT = (
 )
 _VALUES = "query result:\n    values(a: Int):\n        1\n        2\n"
 _SERIES = "query result:\n    from generate_series(1, 3, 1) as step\n    select step\n"
+_NAMED_SERIES = _SERIES.replace("step", "result")
+# `id` is a key of each input, so the second group key depends on the first.
+_GROUPED_JOIN = """query result:
+    let counted:
+        from rows
+        group by id
+        select:
+            id
+            n = count()
+    let other = counted
+    from counted
+    inner join other on other.id == counted.id
+    group by counted.n, counted.id
+    select:
+        n = counted.n
+        id = counted.id
+        m = count()
+"""
+# The SQL calls the rows of `latest` and its ordered page alike, `t2`.
+_LATEST = """query result:
+    let page:
+        from rows
+        select id
+        order by id
+        limit 9
+    let latest:
+        capture page
+        from rows
+        where rows.id == page.id
+        select id
+        order by id desc
+        limit 1
+    from page
+    select:
+        id
+        x = scalar latest.id
+"""
+_LATEST_JOINED = _LATEST.replace(
+    "    select:\n        id\n        x = scalar latest.id\n",
+    "    left join latest on latest.id == page.id\n    select page.id, x = latest.id\n",
+)
+
+
+# Only the let reads `rhs.id`, a field of the JOIN's second input.
+def _captured_input(target):
+    import _pietto_sql_emission as probe
+
+    body = """query result:
+    let near:
+        capture rhs
+        from lhs
+        where lhs.id == rhs.id
+        select lhs.id
+    from lhs
+    inner join rhs on rhs.key == lhs.id
+    where exists near
+    select lhs.id
+"""
+    return probe.join_witness(target, body)
+
+
+def _proved_capture(joined, where, value):
+    """A let that captures a computed column of a JOIN whose `on` proves it not None.
+    The JOIN's column is non-null, and the let reads it as `moved` gives it."""
+
+    def proved_capture(target):
+        import _pietto_sql_emission as probe
+
+        body = f"""table moved:
+    from rhs
+    select id, next = key + 1
+
+query result:
+    let near:
+        capture moved
+        from lhs
+        where {where}
+        select v = {value}
+    from {joined}
+    where lhs.id in near
+    select lhs.id
+"""
+        return probe.join_witness(target, body, policy="bind_safe_literals")
+
+    return proved_capture
+
+
+_MOVED_LATER = "lhs\n    inner join moved on moved.next == lhs.id"
+_MOVED_FIRST = "moved\n    inner join lhs on lhs.id == moved.next"
+_PROVED_CAPTURES = tuple(
+    _proved_capture(*case)
+    for case in (
+        (_MOVED_LATER, "lhs.key == moved.next", "lhs.id"),
+        (_MOVED_FIRST, "lhs.key == moved.next", "lhs.id"),
+        (_MOVED_LATER, "lhs.id == moved.id", "moved.next"),
+        (_MOVED_FIRST, "lhs.id == moved.id", "(moved.next if lhs.id > 1 else lhs.id)"),
+    )
+)
+
+
+# Check types a captured column before it knows the rows of a JOIN. The JOIN's `on` then proves
+# that `joined.v` is not None: a source field, a call, a value whose nullability is unknown
+# until then, an aggregate, each also as a group key and behind a further relation.
+def _captured_join_key(value, clauses="", reader="where exists near\n    select v"):
+    def captured_join_key(target):
+        import _pietto_sql_emission as probe
+
+        group = "    group by id, key\n" if "count(" in value else ""
+        body = f"""table given:
+    from rhs
+{group}    select id, v = {value}
+
+table joined:
+    from given
+    let one = lhs
+    inner join one on one.id == given.v
+{clauses}    select v = given.v{", n = count()" if clauses else ""}
+
+table renamed:
+    from joined
+    select v
+
+query result:
+    let near:
+        capture renamed
+        from rhs
+        where rhs.key == renamed.v
+        select id
+    from renamed
+    {reader}
+"""
+        return probe.join_witness(target, body, policy="bind_safe_literals")
+
+    return captured_join_key
+
+
+_CAPTURED_JOIN_KEYS = (
+    *(
+        _captured_join_key(value)
+        for value in ("key", "id", "coalesce(key, 1)", "key * 2", "id + 1")
+        + ("count()", "count() * 2")
+    ),
+    _captured_join_key("key", "    group by given.v\n"),
+    _captured_join_key("key * 2", "    group by given.v\n"),
+    _captured_join_key("key * 2", reader="where v in near\n    select v"),
+)
+
+
 _STAMPED = (
     "query result:\n    from rows\n    group by text\n"
     "    select distinct text, n = count(), at = now()\n    order by text\n"
@@ -647,6 +839,25 @@ _SELECTED = (
     "        x = id + 1\n        p = low\n    order by x\n"
 )
 
+# The default None takes the type of the value.
+_DEFAULTED = """query result(step: Int):
+    from rows
+    select:
+        id
+        before = lag(id, step, None) window(order by id)
+        first = lead(id, 0, None) window(partition by id order by id)
+    qualify lead(id, 1, None) window(order by id) is not None
+"""
+_DIVIDED = """query result:
+    from rows
+    select:
+        id
+        a = id / None
+        b = None / id
+        c = id % None
+        d = None % id
+"""
+
 
 @pytest.mark.parametrize("policy", ("preserve", "bind-safe"))
 @pytest.mark.parametrize(
@@ -655,14 +866,82 @@ _SELECTED = (
         (target, body)
         for target in ("postgres", "mysql")
         for body in (_COPIES, _ORDERED, _LIMITED, _CONSTANT, _KEPT, _VALUES)
-        + (_correlated, _SELECTED, _NEWEST, _JOINED, _CAPTURED)
+        + (_correlated, _captured_input, _SELECTED, _GROUPED_JOIN, _LATEST_JOINED)
+        + (_DEFAULTED, _DIVIDED, *_PROVED_CAPTURES, *_CAPTURED_JOIN_KEYS)
+        + (_NEWEST, _JOINED, _CAPTURED)
     ]
-    # PostgreSQL alone has table functions, and a grouped DISTINCT with now() and
-    # a HAVING over a SELECT calculation.
-    + [("postgres", body) for body in (_SERIES, _STAMPED, _RESTATED)],
+    # PostgreSQL alone has table functions, a captured scalar read, a grouped
+    # DISTINCT with now() and a HAVING over a SELECT calculation.
+    + [
+        ("postgres", body)
+        for body in (_SERIES, _NAMED_SERIES, _STAMPED, _RESTATED, _LATEST)
+    ],
 )
 def test_a_genuine_shape_replays(tmp_path, target, body, policy):
     _replayed(tmp_path, target, body, policy)
+
+
+@pytest.mark.parametrize("function", ("lag", "lead"))
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+def test_a_none_default_replays_for_each_type(tmp_path, target, function):
+    import _pietto_sql_check_project as projects
+
+    kinds = [kind for kind in projects.STORAGES if kind != "Decimal"]
+    if target == "mysql":  # which writes no window of a Bool value
+        kinds.remove("Bool")
+    fields = {"id": "Int"} | {f"f_{kind.lower()}": kind + "?" for kind in kinds}
+    rows = "".join(f"    {n}: {k.replace('?', ' | None')}\n" for n, k in fields.items())
+    items = "".join(
+        f"        o_{name} = {function}({name}, 1, None) window(order by id)\n"
+        for name in fields
+    )
+    source = (
+        f"shape Row:\n{rows}    row_key = unique(id)\n\n"
+        f"source rows: Row = {projects.CONNECTORS[target].format('rows')}\n\n"
+        f"query result:\n    from rows\n    select:\n{items}"
+    )
+    projects.write(
+        tmp_path,
+        {"main.pietto": source},
+        projects.contract(
+            target, projects.source(target, "main.pietto", "rows", fields)
+        ),
+    )
+    query, _ = _assert_replays(tmp_path, "query", "result", "preserve", target)
+    sql = json.loads(query.emission or b"")["sql"]
+    assert sql.count(", 1, NULL) OVER") == len(fields)
+
+
+# The SQL counts the names of a JOIN's rows apart, so `near` had the name of the
+# rows that read it, and its SELECT read `rhs.id` for `lhs.id`.
+_HIDING = """query result:
+    let near:
+        capture lhs
+        from rhs
+        where rhs.id == lhs.id
+        select v = rhs.id + lhs.id
+    let pairs:
+        from lhs
+        inner join rhs on rhs.id == lhs.id
+        select id = lhs.id
+    from lhs
+    inner join pairs on pairs.id == lhs.id
+    where lhs.id in near
+    select id = lhs.id
+"""
+
+
+@pytest.mark.parametrize("policy", ("preserve", "bind-safe"))
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+def test_a_let_does_not_hide_the_row_that_it_captures(tmp_path, target, policy):
+    import _pietto_sql_emission as probe
+
+    def body(target):
+        return probe.join_witness(target, _HIDING)
+
+    query, _ = _replayed(tmp_path, target, body, policy)
+    sql = json.loads(query.emission or b"")["sql"].replace("`", '"')
+    assert '("b1"."c0" + "t1"."c0")' in sql
 
 
 def _replayed(directory, target, body, policy):
@@ -764,11 +1043,82 @@ def _encoded(document):
     ).encode()
 
 
+_PROVED = (
+    "    where value is not None and rid > 0\n",
+    "    let held = value is not None and rid > 0\n    where rid < 9 and held\n",
+    "    let copy = value\n    where copy is not None and rid > 0\n",
+)
+_UNPROVED = (
+    "",
+    "    where value is not None or rid > 0\n",
+    "    let held = value is not None\n    where rid > 0 or held\n",
+    "    where key is not None and rid > 0\n",
+)
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+@pytest.mark.parametrize(
+    "clauses",
+    (
+        "    select rid\n    order by {key}, rid\n    limit 3\n",
+        "    select distinct value, rid\n    order by {key}, rid\n",
+        "    select:\n        rid\n        r = rank() window(order by {key})\n",
+        "    let w = window(order by {key})\n    select:\n        rid\n"
+        "        r = rank() window w\n        s = dense_rank() window w\n",
+        "    group by value\n    select value, n = count()\n    order by {key}\n",
+        "    group by key\n    select key, r = first(rid, order by {key}, rid)\n",
+    ),
+)
+def test_a_key_that_the_where_tests_keeps_the_plain_order(tmp_path, target, clauses):
+    """No row that is sorted has None there, so the target's own order serves, which reads
+    an index; the WHERE of a relation that the query reads proves nothing."""
+    import _pietto_sql_emission as probe
+
+    if target == "mysql" and "first(" in clauses:
+        pytest.skip("MySQL ranks `first` only in its qualified forms")
+    placed = {"postgres": " DESC NULLS LAST", "mysql": " IS NULL, "}[target]
+    direction = " desc" if target == "postgres" else ""
+    body = clauses.format(key="value" + direction)
+    header = probe.AGGREGATE_HEADER.format(target=target)
+    contract = probe.aggregate_fixture(target, "X_aggregate_grouped", "hidden")
+
+    def sql(name, text):
+        probe.write_case(tmp_path / name, f"{header}{text}")
+        (tmp_path / name / "contract.json").write_text(
+            contract["contract"], encoding="utf-8"
+        )
+        query, _ = _assert_replays(
+            tmp_path / name, "query", "result", "preserve", target
+        )
+        return json.loads(query.emission or b"")["sql"]
+
+    proved = [(where, body) for where in _PROVED]
+    if not any(word in clauses for word in ("distinct", "group by", "let w")):
+        named = "    let copy = value\n    where value is not None\n"
+        proved.append((named, clauses.format(key="copy" + direction)))
+    for at, (where, ordered) in enumerate(proved):
+        lets = where + ordered
+        if "    let w" in body:
+            lets = _with_lets(where, ordered)
+        assert placed not in sql(f"proved{at}", "query result:\n    from agg\n" + lets)
+    for at, where in enumerate(_UNPROVED):
+        lets = where + body if "    let w" not in body else _with_lets(where, body)
+        assert placed in sql(f"open{at}", "query result:\n    from agg\n" + lets)
+    held = f"table held:\n    from agg\n{_PROVED[0]}    select key, value, rid\n"
+    if "first(" not in clauses:
+        assert placed in sql("read", f"{held}query result:\n    from held\n{body}")
+
+
+def _with_lets(where, body):
+    """`body`, which starts with a `let`, with that `let` before the WHERE."""
+    let, rest = body.split("\n", 1)
+    return f"{let}\n{where}{rest}"
+
+
 @pytest.mark.parametrize("target", ("postgres", "mysql"))
 @pytest.mark.parametrize("order", ("id * 2", "-id, id"))
 def test_an_order_written_like_a_selected_column_loads(tmp_path, target, order):
-    """Such a key keeps a column for the field it reads, reads the selected one
-    and leaves its own unread."""
+    """Such a key reads the selected column."""
     import _pietto_sql_emission as probe
 
     body = (
@@ -842,7 +1192,10 @@ def test_a_distinct_bundle_orders_by_the_column_that_its_source_names(
     (tmp_path / "contract.json").write_text(item["contract"], encoding="utf-8")
     query, _ = _assert_replays(tmp_path, "query", "result", "preserve", target)
     key = json.loads(query.emission)["sql"].split(" ORDER BY ")[1]  # pyright: ignore[reportArgumentType]
-    assert key.replace("`", '"') == f'"t0"."c{column}" ASC'
+    # MySQL tests a key that may be None before it sorts by it, and sorts rows without a key
+    # once more outside a derived table.
+    inner = key.split(")")[0].replace("`", '"')
+    assert inner.split(" IS NULL, ")[-1] == f'"t0"."c{column}" ASC'
 
 
 @pytest.mark.parametrize("target", ("postgres", "mysql"))
@@ -863,7 +1216,7 @@ def test_repeated_order_expression_shares_the_selected_slot(tmp_path, target):
     assert query.emission == emitted and query.slots == ("Int",)
     sql = json.loads(emitted)["sql"]
     projection, order = sql.split(" ORDER BY ")
-    key = order.split(" ASC, ")[0]
+    key = order.split(" ASC, ")[0].split(" IS NULL, ")[-1]
     label = '"fee"' if target == "postgres" else "`fee`"
     assert f"{key} AS {label}" in projection
     assert sql.count(" * ") == 1
@@ -927,33 +1280,6 @@ def _unopened(target, namespace):
 
 @pytest.mark.parametrize("policy", ("preserve", "bind-safe"))
 @pytest.mark.parametrize(
-    "form", ("intersect all a, b", "except all a, b, a", "union all top, top")
-)
-def test_a_mysql_form_that_r2_never_ran_loads_and_is_not_recovered(
-    tmp_path, form, policy
-):
-    """No native qualification has run R2's own statement of a set of Float rows, or of a
-    second read of a stored relation that picks among tied rows."""
-    import _pietto_sql_emission as probe
-
-    body = (
-        "table a:\n    from rows\n    select r = ratio, k = id\n"
-        "table b:\n    from rows\n    where id > 1\n    select r = ratio, k = id\n"
-        "table top:\n    from rows\n    select k = id\n    order by k\n    limit 2\n"
-        f"query result:\n    {form}\n"
-    )
-    item = probe.parameterized_fixture("mysql", body)
-    probe.write_case(tmp_path, item["source"])
-    (tmp_path / "contract.json").write_text(item["contract"], encoding="utf-8")
-    query, bundle = _assert_replays(tmp_path, "query", "result", policy)
-    source = json.loads(item["contract"])["sources"][0]
-    _assert_order_unqualified(
-        tmp_path, query, bundle, source, word="recovery_form_not_admitted"
-    )
-
-
-@pytest.mark.parametrize("policy", ("preserve", "bind-safe"))
-@pytest.mark.parametrize(
     "columns",
     (
         "group by id\n    select k = id, n = count()",
@@ -1001,7 +1327,7 @@ def test_a_mysql_recovery_takes_a_second_read_that_picks_no_tied_rows(
         (
             "    select:\n        rid\n"
             "        n = count() window(partition by ratio, key)\n",
-            "internal_refinement_window_function",
+            "refinement_sql_not_admitted",
         ),
         (
             "    select:\n        rid\n        n = rank() window(order by ratio desc)\n",
@@ -1032,6 +1358,31 @@ def test_a_mysql_float_key_loads_and_is_not_recovered(tmp_path, policy, body, de
     _assert_order_unqualified(
         tmp_path, query, bundle, contract["sources"][0], word=detail
     )
+
+
+@pytest.mark.parametrize("policy", ("preserve", "bind-safe"))
+@pytest.mark.parametrize(
+    "form", ("intersect all a, b", "except all a, b, a", "union all top, top")
+)
+def test_a_mysql_form_that_r2_never_ran_loads_and_is_not_recovered(
+    tmp_path, form, policy
+):
+    """No native qualification has run R2's own statement of a set of Float rows, or of a
+    second read of a stored relation that picks among tied rows."""
+    import _pietto_sql_emission as probe
+
+    body = (
+        "table a:\n    from rows\n    select r = ratio, k = id\n"
+        "table b:\n    from rows\n    where id > 1\n    select r = ratio, k = id\n"
+        "table top:\n    from rows\n    select k = id\n    order by k\n    limit 2\n"
+        f"query result:\n    {form}\n"
+    )
+    item = probe.parameterized_fixture("mysql", body)
+    probe.write_case(tmp_path, item["source"])
+    (tmp_path / "contract.json").write_text(item["contract"], encoding="utf-8")
+    query, bundle = _assert_replays(tmp_path, "query", "result", policy)
+    source = json.loads(item["contract"])["sources"][0]
+    _assert_order_unqualified(tmp_path, query, bundle, source)
 
 
 @pytest.mark.parametrize("target", ("postgres", "mysql"))
@@ -1169,6 +1520,24 @@ def test_decimal_arithmetic_on_a_group_key_compiles_and_replays(tmp_path, target
     assert query.slots == ()
 
 
+@pytest.mark.parametrize(
+    "target,parts", (("postgres", "ARRAY[SUM("), ("mysql", "JSON_ARRAY(SUM("))
+)
+def test_an_average_inside_an_expression_compiles_and_replays(tmp_path, target, parts):
+    """A later block rounds it, so its block gives the sum and the count, also
+    through the block of a window."""
+    query, _, _ = _grouped_query(
+        tmp_path,
+        target,
+        "query result:\n    from rows\n    group by text\n    select:\n        text\n"
+        "        rounded = round(avg(money), 1)\n"
+        "        twice = avg(money) + avg(money)\n"
+        "        place = rank() window(order by text)\n",
+    )
+    assert parts.encode() in query.emission
+    assert query.slots == ()
+
+
 # One program for each rule that keeps rows right on a server: what the emitted SQL holds
 # of it, and what recovery does. The crate's recovery_rules.rs reads the pages of the same
 # table.
@@ -1209,8 +1578,7 @@ def test_recovery_takes_or_refuses_each_rule_that_keeps_rows_right(
     sources = emitted["request"]["contract"]["sources"]
     refused = (tmp_path, query, bundle, *sources)
     word = rule[target].get("refused")
-    # MySQL refuses a page that it cannot read only at the first page of an attempt (PL.106).
-    if word and (target, word) != ("mysql", "refinement_sql_not_admitted"):
+    if word:
         _assert_order_unqualified(*refused, word=word)
     else:
         with pytest.raises(AssertionError, match="PIE-R1009"):
@@ -1266,7 +1634,14 @@ def _recovery(bundle) -> dict[str, Any]:
     }
 
 
-def _assert_order_unqualified(tmp_path, query, bundle, *sources, word, parameters=None):
+def _assert_order_unqualified(
+    tmp_path,
+    query,
+    bundle,
+    *sources,
+    word="recovery_form_not_admitted",
+    parameters=None,
+):
     """Both R2 entry points must reject the form before opening the workspace."""
     from pietto import execution
 
@@ -1276,7 +1651,202 @@ def _assert_order_unqualified(tmp_path, query, bundle, *sources, word, parameter
     with pytest.raises(execution.RequestRejected) as restore:
         execution.recover(**request, **_recovery(bundle))
     for refusal in (save, restore):
-        assert (refusal.value.code, refusal.value.detail) == ("PIE-R1004", word)
+        assert (refusal.value.code, refusal.value.detail) == (
+            "PIE-R1004",
+            word,
+        )
+
+
+@pytest.mark.parametrize("operand", ("v = Decimal(id, 21, 2)", "v = None"))
+@pytest.mark.parametrize(
+    ("target", "word"),
+    (
+        ("postgres", "refinement_sql_not_admitted"),
+        ("mysql", "recovery_form_not_admitted"),
+    ),
+)
+def test_a_set_that_converts_an_operand_loads_and_is_not_recovered(
+    tmp_path, target, word, operand
+):
+    """The pages of R2 write each operand's column as it is."""
+    import _pietto_sql_emission as probe
+
+    item = probe.parameterized_fixture(
+        target,
+        "table a:\n    from rows\n    select k = id, v = id\n"
+        f"table b:\n    from rows\n    select k = id, {operand}\n"
+        "query result:\n    union all a, b\n",
+    )
+    probe.write_case(tmp_path, item["source"])
+    (tmp_path / "contract.json").write_text(item["contract"], encoding="utf-8")
+    query, bundle = _assert_replays(tmp_path, "query", "result", "bind-safe", target)
+    source = json.loads(item["contract"])["sources"][0]
+    _assert_order_unqualified(tmp_path, query, bundle, source, word=word)
+
+
+@pytest.mark.parametrize("instant", (0, 1), ids=["DATETIME", "TIMESTAMP"])
+def test_a_mysql_recovery_refuses_a_set_that_passes_an_instant_on(tmp_path, instant):
+    """No expression of the query names the fields of a source that a set reads."""
+    import _pietto_sql_instants as instants
+
+    zone = (instants.ZONE,) if instant else ()
+    document = instants.project(
+        tmp_path,
+        "mysql",
+        "    union all rows, rows\n",
+        instant=instant,
+        environment=zone,
+    )
+    query, bundle = _assert_replays(tmp_path, "query", "result", "preserve")
+    source = document["request"]["contract"]["sources"][0]
+    _assert_order_unqualified(tmp_path, query, bundle, source)
+
+
+@pytest.mark.parametrize(
+    ("target", "operation", "value", "word"),
+    (
+        ("mysql", "union all", "day", "recovery_form_not_admitted"),
+        ("mysql", "intersect all", "uid", "recovery_form_not_admitted"),
+        ("mysql", "except all", "at", "recovery_form_not_admitted"),
+        ("postgres", "union distinct", "day", "refinement_comparison_not_admitted"),
+        ("postgres", "except distinct", "uid", "refinement_comparison_not_admitted"),
+    ),
+)
+def test_a_set_that_0_1_11_refused_loads_and_is_not_recovered(
+    tmp_path, target, operation, value, word
+):
+    import _pietto_sql_emission as probe
+
+    source, contract = probe.temporal_project(
+        tmp_path,
+        target,
+        f"    {operation} a, b\n\n"
+        f"table a:\n    from rows\n    select v = {value}\n\n"
+        f"table b:\n    from rows\n    where id > 3\n    select v = {value}\n",
+        entry="query result:",
+        fields=(
+            ("id", "Int", False),
+            ("day", "Date", True),
+            ("at", "Timestamp", True),
+            ("uid", "UUID", True),
+        ),
+    )
+    query, bundle = _assert_replays(tmp_path, "query", "result", "preserve", target)
+    binding = json.loads(contract)["sources"][0]
+    _assert_order_unqualified(tmp_path, query, bundle, binding, word=word)
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+def test_an_enum_loads_and_is_not_recovered(tmp_path, target):
+    """The pages of R2 have no order of a declaration."""
+    import _pietto_sql_enums as enums
+
+    project = enums.write(
+        tmp_path,
+        target,
+        'query result:\n    from people\n    where mood > "sad"\n'
+        "    select id, was\n    order by id\n",
+    )
+    query, bundle = _assert_replays(project, "query", "result", "bind-safe", target)
+    source = enums.contract(target)["sources"][0]
+    _assert_order_unqualified(tmp_path, query, bundle, source)
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+@pytest.mark.parametrize("policy", ("preserve", "bind-safe"))
+def test_an_enum_label_between_none_and_a_field_replays(tmp_path, target, policy):
+    import _pietto_sql_enums as enums
+
+    project = enums.write(
+        tmp_path,
+        target,
+        "query result:\n    from people\n"
+        '    select lo = None <= "ok" <= was, hi = mood <= "ok" <= None\n',
+    )
+    query, _ = _assert_replays(project, "query", "result", policy, target)
+    assert query.emission is not None
+    artifact = json.loads(query.emission)
+    assert [column["nullable"] for column in artifact["columns"]] == [True, True]
+    assert query.slots == (("Text", "Text") if policy == "bind-safe" else ())
+    sql = artifact["sql"]
+    assert " BETWEEN NULL AND " in sql and " AND NULL)" in sql
+    if policy == "preserve":
+        label = """CAST('ok' AS "app"."mood")""" if target == "postgres" else "2"
+        assert sql.count(f"{label} BETWEEN ") == 2
+
+
+def _windows(count):
+    """Calls that share one window in the query's own SQL, and not in a page of recovery."""
+    calls = "".join(
+        f"        c{n} = rank() window(order by id)\n" for n in range(count)
+    )
+    # Each is read, or the SQL would leave it out. A result has fewer columns than that.
+    ranks = ", ".join(
+        f"r{n} = c{n} == c{n + 1} and c{n + 2} == c{n + 3}" for n in range(0, count, 4)
+    )
+    return (
+        f"query below:\n    from rows\n    select:\n        id\n{calls}"
+        f"query result:\n    from below\n    select id, {ranks}\n    order by id\n"
+    )
+
+
+def _chain(count, clause=""):
+    """Queries that each read the one before."""
+    body = "query s0:\n    from rows\n    select id\n"
+    for n in range(1, count):
+        body += f"query s{n}:\n    from s{n - 1}\n{clause}    select id\n"
+    return (
+        body + f"query result:\n    from s{count - 1}\n    select id\n    order by id\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("target", "body", "taken"),
+    (
+        ("mysql", _windows(128), False),
+        # The SELECT of the source, a view, is one of the 64 that MySQL takes.
+        ("mysql", _chain(59), True),
+        ("mysql", _chain(60), False),
+        ("mysql", _chain(30, "    where id > 1\n"), True),
+        ("mysql", _chain(31, "    where id > 1\n"), False),
+        ("postgres", _chain(60), True),
+    ),
+    ids=(
+        "windows",
+        "chain",
+        "longer chain",
+        "filters",
+        "more filters",
+        "postgres",
+    ),
+)
+def test_a_recovery_page_past_the_limits_of_its_server_is_refused(
+    tmp_path, target, body, taken
+):
+    """The server takes the query, and would refuse the page after a workspace and a connection."""
+    import _pietto_sql_emission as probe
+    from pietto import execution
+
+    item = probe.parameterized_fixture(target, body)
+    probe.write_case(tmp_path, item["source"])
+    (tmp_path / "contract.json").write_text(item["contract"], encoding="utf-8")
+    query = execution.compile_query(
+        tmp_path,
+        module="main.pietto",
+        kind="query",
+        name="result",
+        dialect=target,
+        emission_contract="contract.json",
+    )
+    source = json.loads(item["contract"])["sources"][0]
+    with pytest.raises(execution.RequestRejected) as refusal:
+        execution.save_recoverable(**_live_request(tmp_path, query, (source,)))
+    assert (refusal.value.code, refusal.value.detail) == (
+        # The workspace does not exist, so it is what refuses a page that the server takes.
+        ("PIE-R1009", "internal_workspace_object")
+        if taken
+        else ("PIE-R1004", "refinement_resource_limit_exceeded")
+    )
 
 
 @pytest.mark.parametrize("target", ("postgres", "mysql"))
@@ -1456,25 +2026,34 @@ def test_a_repeated_read_that_may_pick_among_tied_rows_replays(
     tmp_path, pick, order, stored, policy
 ):
     """The record of a source holds its `unique` keys: a loaded bundle finds as the
-    compiler did whether rows can tie at a let's `limit` or in a window."""
+    compiler did whether rows can tie at a let's `limit` or in a window. Pietto takes only
+    ties of rows that show the same values."""
     import _pietto_sql_emission as probe
 
+    shown = "key" if stored else "id, key"
+    # Rows of a source without a key can tie on all its columns.
+    placed = "lhs.id, lhs.key" if stored else "lhs.id"
     relation = (
         "    let recent:\n        capture lhs\n        from rhs\n"
-        "        where rhs.id >= lhs.id\n        select id, key\n"
+        f"        where rhs.id >= lhs.id\n        select {shown}\n"
         f"        order by {order}\n        limit 1\n"
         "    from lhs\n    let r = recent\n    cross join r\n"
-        "    select id = lhs.id, row = r.id\n"
+        "    select id = lhs.id, row = r.key\n"
         if pick == "limit"
-        else f"    from lhs\n    select:\n        id\n        row = row_number() window(order by {order})\n"
-        "        total = sum(id) window(partition by key)\n"
+        else "    from lhs\n    select:\n        id = lhs.id\n"
+        f"        row = row_number() window(order by {placed})\n"
+        "        total = sum(lhs.id) window(partition by lhs.key)\n"
     )
     item = probe.join_witness(
         "mysql",
         f"table latest:\n{relation}query result:\n    union all latest, latest\n",
         policy="bind_safe_literals",
     )
-    source = item["source"].replace("| None\n", "| None\n    row = unique(id)\n", 1)
+    source = (
+        item["source"].replace("    id_key = unique(id)\n", "")
+        if pick == "window" and stored
+        else item["source"].replace("| None\n", "| None\n    row = unique(id)\n", 1)
+    )
     probe.write_case(tmp_path, source)
     (tmp_path / "contract.json").write_text(item["contract"], encoding="utf-8")
     query, _ = _assert_replays(tmp_path, "query", "result", policy)
@@ -1544,3 +2123,269 @@ def _assert_replays(directory, kind, name, policy, target="mysql"):
     assert loaded.slots == query.slots
     assert execution.export_bundle(loaded).payload == bundle.payload
     return query, bundle
+
+
+_LATER_FIELDS = {
+    "id": "Int",
+    "k": "Int",
+    "a": "Decimal(12, 2)",
+    "b": "Decimal(12, 2)",
+    "c": "Decimal(14, 3)",
+    "e": "Decimal(14, 2)",
+    "f": "Float",
+    "d": "Date",
+    "ts": "Timestamp",
+}
+# The form, or None for one that 0.1.11 took, which goes on as far as the workspace.
+_LATER_FORMS = {
+    "sum": ("select k, v = sum(a)", True),
+    "avg": ("select k, v = avg(a)", True),
+    "median": ("select k, v = median(a)", True),
+    "median of an Int": ("select k, v = median(k)", True),
+    "quantile": ("select k, v = quantile(a, 0.9)", True),
+    "maximum of a sum": ("select k, v = max(a + b)", True),
+    "maximum": ("select k, v = max(a)", False),
+    "quotient": ("select id, v = a / b", True),
+    "remainder": ("select id, v = a % b", True),
+    "sum of two": ("select id, v = a + b", False),
+    "Float of a Decimal": ("select id, v = Float(a)", True),
+    "coalesce of two types": ("select id, v = coalesce(a, c)", True),
+    "coalesce with an Int": ("select id, v = coalesce(a, 0)", True),
+    "conditional": ("select id, v = (a if k > 1 else c)", True),
+    "list": ("where a in (1.5, 2)\n    select id", True),
+    "list of fields": ("where a in (b, c)\n    select id", True),
+    "Float beside a Decimal": ("where f > a\n    select id", True),
+    "Float beside an Int": ("where f == k\n    select id", True),
+    "weekday": ("where weekday(d) == 1\n    select id", True),
+    "months between": ("select id, v = months_between(d, d)", True),
+    "second": ("select id, v = second(ts)", True),
+    # 0.1.11 took numbers of one type, comparisons in `having` and a Decimal field beside
+    # DISTINCT. R2 takes some later forms alone: a comparison, a sum and a product.
+    "Int beside a literal with a point": (
+        "where k == 2.5 or id > 1\n    select id",
+        False,
+    ),
+    "Int below a literal with a point": ("where k < 12.5\n    select id", False),
+    "list of two number types": ("where k in (1.5, 2, 3)\n    select id", True),
+    "list as a value": ("select id, v = k in (1.5, 2)", True),
+    "Decimal range": ("where 1.50 <= a <= 30.50\n    select id", True),
+    "Float list with an Int": ("where f in (0.5, 0, 2)\n    select id", True),
+    "Float or an Int": ("select id, v = coalesce(f, 0)", True),
+    "conditional Float or Int": ("select id, v = (f if k > 2 else 0)", True),
+    "conditional in a where": (
+        "where (f if k > 2 else 0) > 0.5\n    select id",
+        True,
+    ),
+    "not beside a literal": ("where not f > 1\n    select id", True),
+    "having not": ("select k, n = count()\n    having not k == 1", True),
+    "having a list": ("select k, n = count()\n    having k in (1, 2)", True),
+    "having a range": ("select k, n = count()\n    having 1 <= k <= 2", True),
+    "distinct sum": ("select distinct v = a + b", False),
+    "distinct abs": ("select distinct v = abs(a)", True),
+    "union of products": ("union all one, one", False),
+    "Float beside an Int literal": ("where f > 1\n    select id", False),
+    "having a count": ("select k, n = count()\n    having count() > 1", False),
+    "having a maximum": ("select k, v = max(a)\n    having max(a) > 1.50", False),
+    "distinct Decimal": ("select distinct v = a", False),
+    # Values over groups that no arithmetic or call gives.
+    "conditional over groups": ("select k, v = max(k) if count() > 1 else None", True),
+    "test over groups": ("select k, v = count() > 1", True),
+    "constant beside a count": ("select v = 2, n = count()", True),
+    # Beside a list or a call, a computed Decimal counts where DISTINCT or a set compares it.
+    "distinct sum beside a list": (
+        "where id in (1, 2)\n    select distinct v = a + b",
+        True,
+    ),
+    "distinct product below a list": (
+        "from one\n    where id in (1, 2)\n    select distinct v",
+        True,
+    ),
+    "union of products beside a list": ("union all listed, listed", True),
+    "distinct field beside a computed Decimal in a where": (
+        "where abs(a) == a\n    select distinct k",
+        False,
+    ),
+    "distinct below, a list and a sum above": (
+        "from kept\n    where id in (1, 2)\n    select id, v = a + a",
+        False,
+    ),
+    "union of fields beside a computed Decimal in a where": (
+        "union all tested, tested",
+        False,
+    ),
+    # A number with a point was a Float in 0.1.11, whatever its size as a Decimal.
+    "union of Decimals of two sizes": ("union all plain, summed", True),
+    "union of numbers with a point": ("union all half, two", False),
+    "list beside a maximum of numbers with a point": (
+        "from highest\n    where v in (0.5, 1.5)\n    select id",
+        False,
+    ),
+    # So 0.1.11 took none as a key or in an equality of two columns.
+    "distinct union of numbers with a point": ("union distinct half, half", True),
+    "distinct number with a point": ("from halves\n    select distinct v", True),
+    "group of a number with a point": (
+        "from halves\n    group by v\n    select v, n = count()",
+        True,
+    ),
+    "distinct count of a number with a point": (
+        "from halves\n    group by id\n    select id, n = count_distinct(v)",
+        True,
+    ),
+    "rank by a number with a point": (
+        "from halves\n    select:\n        id\n        n = rank() window(order by v)",
+        True,
+    ),
+    "partition by a number with a point": (
+        "from halves\n    select:\n        id\n"
+        "        n = row_number() window(partition by v order by id)",
+        True,
+    ),
+    "equality of numbers with a point": (
+        "from halves\n    where v == w\n    select id",
+        True,
+    ),
+    "list of a number with a point": (
+        "from halves\n    where v in (w, 1.5)\n    select id",
+        True,
+    ),
+    "same_value of numbers with a point": (
+        "from halves\n    where same_value(v, w)\n    select id",
+        True,
+    ),
+    "order of a number with a point": (
+        "from halves\n    select id, v\n    order by v, id",
+        False,
+    ),
+    # A condition only picks such a number, whatever Decimal it reads.
+    "range of a number that a Decimal picks": (
+        "from rated\n    where v > 0.07\n    select id, v",
+        False,
+    ),
+    "coalesce of a number that a Decimal picks": (
+        "from rated\n    select id, w = coalesce(v, 0.07)",
+        False,
+    ),
+    "union of numbers that a Decimal picks": ("union all rated, rated", False),
+    "group of a number that a Decimal picks": (
+        "from rated\n    group by v\n    select v, n = count()",
+        True,
+    ),
+    "distinct count of a number that a Decimal picks": (
+        "from rated\n    group by id\n    select id, n = count_distinct(v)",
+        True,
+    ),
+    # A set passes a Decimal on.
+    "union of sets of Decimals of two sizes": ("union all plains, wides", True),
+    "distinct abs over a set": ("from plains\n    select distinct v = abs(v)", True),
+    "list and two types over a set": (
+        "from plains\n    where id in (1, 2) and v > 1.5\n    select id",
+        True,
+    ),
+    "distinct Decimal of a set beside a list": (
+        "from plains\n    where id in (1, 2)\n    select distinct v",
+        False,
+    ),
+}
+_LATER_TABLES = """table one:
+    from rows
+    select id, v = a * b
+table listed:
+    from rows
+    where id in (1, 2)
+    select id, v = a * b
+table kept:
+    from rows
+    select distinct id, a
+table tested:
+    from rows
+    where abs(a) == a
+    select id, v = a
+table plain:
+    from rows
+    select id, v = a
+table summed:
+    from rows
+    select id, v = a + b
+table half:
+    from rows
+    select id, v = 0.5
+table two:
+    from rows
+    select id, v = abs(2.0)
+table halves:
+    from rows
+    select id, v = 0.5, w = 1.5
+table rated:
+    from rows
+    select id, v = (0.10 if a is None else 0.05)
+table highest:
+    from half
+    group by id
+    select id, v = max(v)
+table plains:
+    union all plain, plain
+table wide:
+    from rows
+    select id, v = e
+table wides:
+    union all wide, wide
+"""
+
+
+@pytest.mark.parametrize("form", _LATER_FORMS)
+def test_mysql_recovery_refuses_the_later_number_and_calendar_forms(tmp_path, form):
+    """`compile_query` derives a MySQL query again as 0.1.11 did, and recovery takes none that this
+    refuses: a refusal comes before a job and a connection."""
+    import _pietto_harness_generated_forms as forms
+    import _pietto_sql_emission as probe
+
+    body, later = _LATER_FORMS[form]
+    fields = "".join(f"    {name}: {kind}\n" for name, kind in _LATER_FIELDS.items())
+    grouped = "    group by k\n" if body.startswith("select k,") else ""
+    read = "" if body.startswith(("union", "from")) else "    from rows\n"
+    probe.write_case(
+        tmp_path,
+        f"shape Row:\n{fields}    row = unique(id)\n"
+        'source rows: Row = mysql.table("app.rows")\n'
+        f"{_LATER_TABLES}query result:\n{read}{grouped}    {body}\n",
+    )
+    contract = json.loads(probe.join_witness("mysql", "")["contract"])
+    (source, _) = contract["sources"]
+    source["selector"]["name"] = "rows"
+    source["fields"] = []
+    for ordinal, (name, kind) in enumerate(_LATER_FIELDS.items()):
+        storage, domain = forms.representation(kind, "mysql")
+        held = {"storage": storage, "nullable": False, "domain": domain}
+        source["fields"].append(
+            {"ordinal": ordinal, "name": name, "column": name, "representation": held}
+        )
+    contract["sources"] = [source]
+    (tmp_path / "contract.json").write_text(json.dumps(contract), encoding="utf-8")
+    query, bundle = _assert_replays(tmp_path, "query", "result", "preserve", "mysql")
+    word = "recovery_form_not_admitted"
+    if later:
+        _assert_order_unqualified(tmp_path, query, bundle, source, word=word)
+    else:
+        with pytest.raises(AssertionError, match="PIE-R1009"):
+            _assert_order_unqualified(tmp_path, query, bundle, source, word=word)
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+@pytest.mark.parametrize(
+    "value",
+    (
+        "coalesce(sum(value), None)",
+        "sum(value) if count(value) > 1 else None",
+        "sum(value) if any(o.value > 1 for o in group) else None",
+    ),
+)
+def test_a_having_over_an_output_with_a_none_replays(tmp_path, target, value):
+    """The HAVING has its own site for the None, which no value there reads."""
+    import _pietto_sql_emission as probe
+
+    item = probe.aggregate_fixture(target, "X_aggregate_grouped", "hidden")
+    body = "query result:\n    from agg\n    group by key\n"
+    body += f"    select key, v = {value}, n = count()\n    having v > 1\n"
+    probe.write_case(tmp_path, probe.AGGREGATE_HEADER.format(target=target) + body)
+    (tmp_path / "contract.json").write_text(item["contract"], encoding="utf-8")
+    _assert_replays(tmp_path, "query", "result", "preserve", target)

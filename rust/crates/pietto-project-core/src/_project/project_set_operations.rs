@@ -21,7 +21,8 @@ use crate::_project::project_final_outputs::{
     ProjectEffectiveJoinInputAuthority, ProjectEffectiveOutputCompletionEntry,
 };
 use crate::_project::project_row_equivalence::{
-    ProjectRowEquivalenceField, ProjectRowEquivalenceInput, compatible_row_types, selected_field,
+    ProjectRowEquivalenceField, ProjectRowEquivalenceInput, column_type, selected_field,
+    untyped_none,
 };
 use crate::py::DefinitionOrValuesRelationDefEtcab6652 as OccurrenceDefinition;
 use crate::py::ProjectCompletedOutputFieldOrProjectRowEquivalenceInput as Selected;
@@ -411,27 +412,20 @@ impl ProjectSetColumn {
             .iter()
             .map(|item| Arc::clone(&item.fields[index]))
             .collect();
-        assert!(
-            inputs
-                .iter()
-                .all(|item| compatible_row_types(&inputs[0], item)),
-            "ValueError: Set column requires exact compatible type evidence."
-        );
+        let resolved_type = column_type(&inputs)
+            .expect("ValueError: Set column requires exact compatible type evidence.");
         let states: Vec<ProjectRowFieldNullability> = inputs
             .iter()
             .map(|item| selected_field(&item.selected).nullability)
             .collect();
         let nullability = resolved_set_nullability(kind, &states);
-        // A copy of its inputs' exact type, nested descriptor included
-        // (D-S04-3); a fresh record keeps flat observation bytes unchanged.
-        let resolved_type = Arc::new((*selected_field(&inputs[0].selected).resolved_type).clone());
         Self {
             uses,
             position,
             kind,
             inputs,
             nullability,
-            resolved_type,
+            resolved_type: Arc::new(resolved_type),
         }
     }
 
@@ -529,9 +523,9 @@ impl ProjectSetOperation {
         let requires = resolved_requires_equivalence(body.kind, Some(quantifier));
         assert!(
             !requires
-                || uses
-                    .iter()
-                    .all(|item| item.fields.iter().all(|field| field.reason.is_none())),
+                || uses.iter().all(|item| {
+                    (item.fields.iter()).all(|field| field.reason.is_none() || untyped_none(field))
+                }),
             "ValueError: Set operation lacks required row-equivalence capability."
         );
         let columns = (0..width)

@@ -29,7 +29,7 @@ fn project_check_driver_never_names_a_forbidden_stage() {
     let forbidden = [
         "analyze(",
         "build_ir(",
-        "emit_postgres_sql(",
+        "emit_postgres_file(",
         "emit_mysql_file(",
         "build_semantic_metadata_artifact(",
         "semantic_metadata_artifact_to_json_dict(",

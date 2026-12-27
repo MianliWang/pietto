@@ -1,0 +1,662 @@
+"""`emit-sql --request` and `compile_request`: a query over one model as a JSON document
+(docs/spec/request-v1.md), whose emission is that of the same query written in a module."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+from pathlib import Path
+import sys
+from typing import Any
+
+import pytest
+
+from _pietto_project_package import _TreePackage, _write_package_tree
+from _pietto_sql_measures import MODELS, TARGETS, contract, schema, write_project
+from pietto.cli import main
+from pietto.compiler import SqlEmission, compile_request, compile_sql
+
+EXPORTS = "export (model orders, model lineitem)\n"
+M09: dict[str, Any] = {
+    "format": "pietto.request.v1",
+    "module": "main.pietto",
+    "model": "lineitem",
+    "dimensions": [
+        'month = date_trunc("month", order.o_orderdate)',
+        "segment = order.customer.c_mktsegment",
+    ],
+    "measures": ["revenue"],
+    "where": [
+        'order.customer.nation.n_name == "FRANCE"',
+        "year(order.o_orderdate) == 1995",
+    ],
+    "having": [],
+    "order_by": ["month", "segment"],
+    "limit": None,
+}
+# Each request, and the clauses of the same query in a module.
+SAME: dict[str, tuple[dict[str, Any], str]] = {
+    "m09": (
+        M09,
+        """    from lineitem
+    let month = date_trunc("month", order.o_orderdate)
+    let segment = order.customer.c_mktsegment
+    where:
+        order.customer.nation.n_name == "FRANCE"
+        year(order.o_orderdate) == 1995
+    group by month, segment
+    select:
+        month
+        segment
+        revenue
+    order by month, segment
+""",
+    ),
+    "every_member": (
+        {
+            "limit": 5,
+            "order_by": ["order_total desc", "c_mktsegment", "order_month"],
+            "having": ["order_total > 60", "orders_ > 1"],
+            "where": ['any(l.l_shipmode == "AIR" for l in lines)', "o_custkey > -1"],
+            "measures": ["order_total", "orders_ = order_count  # a comment"],
+            "dimensions": ["customer.c_mktsegment", "order_month"],
+            "model": "orders",
+            "module": "main.pietto",
+            "format": "pietto.request.v1",
+        },
+        """    from orders
+    where:
+        any(l.l_shipmode == "AIR" for l in lines)
+        o_custkey > -1
+    group by customer.c_mktsegment, order_month
+    select:
+        customer.c_mktsegment
+        order_month
+        order_total
+        orders_ = order_count
+    having:
+        order_total > 60
+        orders_ > 1
+    order by order_total desc, c_mktsegment, order_month
+    limit 5
+""",
+    ),
+    # The names of the dimensions are those of paths, which each item still reads, and a blank
+    # before an item is no indentation.
+    "names_of_paths": (
+        {**M09, "model": "orders", "having": ['customer > "A"'], "limit": 3}
+        | {"dimensions": ["  customer = customer.c_mktsegment", " o_custkey"]}
+        | {
+            "measures": [
+                " order_total",
+                "  lines = count_distinct(customer.nation.n_name)",
+            ]
+        }
+        | {
+            "where": [
+                ' customer.nation.n_name != "PERU"',
+                "any(l.l_linenumber == 1 for l in lines)",
+            ]
+        }
+        | {"order_by": ["  customer desc", " o_custkey"]},
+        """    from orders
+    let customer = customer.c_mktsegment
+    where:
+        customer.nation.n_name != "PERU"
+        any(l.l_linenumber == 1 for l in lines)
+    group by customer, o_custkey
+    select:
+        customer
+        o_custkey
+        order_total
+        lines = count_distinct(customer.nation.n_name)
+    having customer > "A"
+    order by customer desc, o_custkey
+    limit 3
+""",
+    ),
+    "name_of_a_path_alone": (
+        {**M09, "model": "orders", "dimensions": ["customer = customer.c_mktsegment"]}
+        | {"measures": [], "where": [], "order_by": []},
+        """    from orders
+    let customer = customer.c_mktsegment
+    select distinct:
+        customer
+""",
+    ),
+    "no_dimension": (
+        {**M09, "model": "orders", "dimensions": [], "measures": ["order_count"]}
+        | {"where": [], "order_by": []},
+        "    from orders\n    select:\n        order_count\n",
+    ),
+    "no_measure": (
+        {**M09, "model": "orders", "dimensions": ["name = customer.c_mktsegment"]}
+        | {"measures": [], "where": [], "order_by": ["name"], "limit": 3},
+        """    from orders
+    let name = customer.c_mktsegment
+    select distinct:
+        name
+    order by name
+    limit 3
+""",
+    ),
+}
+
+
+def _project(root: Path, target: str = "postgres", **files: str) -> Path:
+    files = {f"{name}.pietto": text for name, text in files.items()}
+    models = schema(target) + MODELS + EXPORTS
+    return write_project(root, target, {"main.pietto": models, **files})
+
+
+def _request(root: Path, document: Any, target: str = "postgres", **options: Any):
+    data = document if isinstance(document, bytes) else json.dumps(document).encode()
+    return compile_request(
+        root,
+        request=data,
+        dialect=target,
+        emission_contract="contract.json",
+        **options,
+    )
+
+
+def _decoded(emission: SqlEmission) -> Any:
+    text = emission.document.decode("utf-8")
+    assert "$request" not in text
+    document = json.loads(text)
+    assert document["status"] == emission.status
+    return document
+
+
+def _spans(value: Any, path: str) -> list[tuple[int, int, int, int]]:
+    """The locations of `path` in a document, each taken out of it with the path."""
+
+    if isinstance(value, list):
+        return [span for item in value for span in _spans(item, path)]
+    if not isinstance(value, dict):
+        return []
+    found = []
+    if value.get("path") == path:
+        del value["path"]
+        if "line" in value:
+            ends = ("line", "column", "end_line", "end_column")
+            found.append(tuple(value.pop(name) for name in ends))
+    return found + [span for item in value.values() for span in _spans(item, path)]
+
+
+def _text(document: str, span: tuple[int, int, int, int]) -> str:
+    line, column, end_line, end_column = span
+    assert line == end_line
+    return document.split("\n")[line - 1][column - 1 : end_column - 1]
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("name", SAME)
+def test_a_request_is_the_query_that_a_module_would_hold(
+    tmp_path: Path, name: str, target: str
+) -> None:
+    asked, written = SAME[name]
+    text = f'from "main.pietto" import model {asked["model"]}\n\nquery q:\n{written}'
+    root = _project(tmp_path / "p", target, asked=text)
+    # DuckDB and SQLite take no bound literals.
+    policy = "bind-safe" if target in ("postgres", "mysql") else "preserve"
+    forms: list[dict[str, Any]] = [
+        {},
+        {"literal_policy": policy, "rewrite_rules": "off"},
+    ]
+    for options in forms:
+        query = compile_sql(
+            root,
+            module="asked.pietto",
+            kind="query",
+            name="q",
+            dialect=target,
+            emission_contract="contract.json",
+            **options,
+        )
+        expected = json.loads(query.document)
+        assert query.status == "VERIFIED", expected
+        document = json.dumps(asked, indent=1)
+        found = _decoded(_request(root, document.encode(), target, **options))
+        assert found["request"].pop("owner") == {
+            "request": "-",
+            "model": {"module": "main.pietto", "name": asked["model"]},
+        }
+        # The query's module is no source of the request, whose own bytes are one.
+        assert found["request"]["sources"].pop() == {
+            "request": "-",
+            "sha256": hashlib.sha256(document.encode()).hexdigest(),
+            "byte_count": len(document.encode()),
+        }
+        del expected["request"]["owner"]
+        spans, authored = _spans(found, "-"), _spans(expected, "asked.pietto")
+        assert found == expected and len(spans) == len(authored)
+        # What an item writes in the module, it writes in the document.
+        lists = ("dimensions", "measures", "where", "having", "order_by")
+        items = [item for name in lists for item in asked[name]]
+        compared = 0
+        for span, own in zip(spans, authored, strict=True):
+            part = _text(text, own) if own[0] == own[2] else ""
+            if part and any(part in item for item in items):
+                assert json.loads(f'"{_text(document, span)}"') == part
+                compared += 1
+        assert compared > 0
+        # The query as a whole is the document.
+        lines = document.split("\n")
+        assert (1, 1, len(lines), len(lines[-1]) + 1) in spans
+
+
+def test_the_forms_of_a_request_agree(
+    tmp_path: Path,
+    capsysbinary: pytest.CaptureFixture[bytes],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = _project(tmp_path / "p")
+    data = json.dumps(M09).encode()
+    path = tmp_path / "ask.json"
+    path.write_bytes(data)
+    command = ["emit-sql", "--project", str(root), "--dialect", "postgres"]
+    command += ["--emission-contract", "contract.json", "--format", "json"]
+    by_path = _request_path(root, path)
+    assert by_path.status == "VERIFIED"
+    assert main([*command, "--request", str(path)]) == 0
+    assert capsysbinary.readouterr().out == by_path.document
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(data)))
+    assert main([*command, "--request", "-"]) == 0
+    by_bytes = _request(root, data)
+    assert capsysbinary.readouterr().out == by_bytes.document
+    # They differ in the name of the request alone.
+    named = json.dumps(str(path), ensure_ascii=False).encode()
+    assert by_path.document.replace(named, b'"-"') == by_bytes.document
+    # A path "-" is a file.
+    monkeypatch.chdir(tmp_path)
+    assert _request_path(root, "-").status == "INPUT_REJECTED"
+    (tmp_path / "-").write_bytes(data)
+    assert _request_path(root, "-").status == "VERIFIED"
+    monkeypatch.setattr(sys, "stdin", None)
+    assert main([*command, "--request", "-"]) == 2
+    assert b"Standard input could not be read." in capsysbinary.readouterr().out
+
+
+def _request_path(root: Path, path: Any) -> SqlEmission:
+    return compile_request(
+        root, request=path, dialect="postgres", emission_contract="contract.json"
+    )
+
+
+@pytest.mark.parametrize(
+    ("change", "code", "at"),
+    [
+        ({"dimensions": ["o_custkey", "o_nothing"]}, "PIE-S2102", "o_nothing"),
+        # The columns count each escape as it is written.
+        (
+            {
+                "where": [
+                    'o_orderpriority == "\u00e9\U0001f600\\n" and o_custkey == "x"'
+                ]
+            },
+            "PIE-S2105",
+            r"o_custkey == \"x\"",
+        ),
+        ({"where": ["order_total > 1"]}, "PIE-S2308", "order_total > 1"),
+        (
+            {"dimensions": ["o_custkey"], "order_by": ["o_nothing"]},
+            "PIE-S2321",
+            "o_nothing",
+        ),
+        (
+            {"dimensions": ["o_custkey"], "having": ["order_total > o_nothing"]},
+            "PIE-S2324",
+            "o_nothing",
+        ),
+        ({"limit": -1}, "PIE-S2307", "-1"),
+        ({"model": "nothing"}, "PIE-S2705", "nothing"),
+        ({"module": "nothing.pietto"}, "PIE-S2701", '"nothing.pietto"'),
+        # A name of another model: a request imports nothing, so no message says so.
+        ({"measures": ["line_quantity"]}, "PIE-S2102", "line_quantity"),
+        (
+            {"dimensions": ["customer.c_mktsegment"], "measures": []}
+            | {"order_by": ["c_mktsegment", "order_total desc"]},
+            "PIE-S2308",
+            "order_total",
+        ),
+        # A dimension stands in two clauses, and its error is one.
+        ({"dimensions": ["customer"]}, "PIE-S2909", "customer"),
+    ],
+)
+def test_an_error_of_an_item_stands_in_the_document(
+    tmp_path: Path, change: dict[str, Any], code: str, at: str
+) -> None:
+    root = _project(tmp_path / "p")
+    asked = {**M09, "model": "orders", "dimensions": [], "where": [], "order_by": []}
+    asked |= {"measures": ["order_total"], **change}
+    for document in (json.dumps(asked), json.dumps(asked, indent=2)):
+        found = _decoded(_request(root, document.encode()))
+        assert found["status"] == "BLOCKED"
+        [error] = found["diagnostics"]
+        assert error["code"] == code and "import that model" not in error["message"]
+        assert error["location"]["path"] == "-"
+        [span] = _spans(error, "-")
+        assert _text(document, span) == at
+
+
+def test_a_malformed_item_neither_ends_nor_continues_another(tmp_path: Path) -> None:
+    root = _project(tmp_path / "p")
+    document = json.dumps({**M09, "measures": ["x = (revenue", "line_count)"]})
+    found = _decoded(_request(root, document.encode()))
+    assert found["status"] == "BLOCKED"
+    places = [
+        (error["code"], document[error["location"]["column"] - 1 :][:4])
+        for error in found["diagnostics"]
+    ]
+    assert places == [("PIE-P1008", "(rev"), ("PIE-P1000", ')"],')]
+
+
+def test_a_request_shows_a_hundred_malformed_items(tmp_path: Path) -> None:
+    root = _project(tmp_path / "p")
+    items = [")"] * 90 + ["l_quantity > 1"] * 20
+    found = _decoded(_request(root, {**M09, "where": items + [")"] * 90}))
+    assert found["status"] == "BLOCKED" and len(found["diagnostics"]) == 100
+
+
+# MySQL reads a set once only.
+SET = """table few:
+    from orders
+    where o_orderkey < 90
+    select o_orderkey, o_custkey
+
+table dear:
+    from orders
+    where o_totalprice > 10
+    select o_orderkey, o_custkey
+
+table base:
+    intersect distinct few, dear
+
+model base:
+    parts = lineitem on parts.l_orderkey == base.o_orderkey
+    bases = count()
+
+export model base
+"""
+
+
+def test_a_measure_apart_is_refused_at_its_item(tmp_path: Path) -> None:
+    asked = {**M09, "dimensions": ["mode = lines.l_shipmode"], "model": "orders"}
+    asked |= {"measures": ["order_total"], "where": [], "order_by": []}
+    for target in TARGETS:
+        root = _project(tmp_path / target, target)
+        found = _decoded(_request(root, asked, target))
+        assert (found["status"], found["measures"]["plan"]) == ("VERIFIED", "merged")
+    text = schema("mysql") + MODELS + SET + EXPORTS
+    root = _project(tmp_path / "set", "mysql", main=text)
+    asked |= {"dimensions": ["o_custkey"], "model": "base"}
+    asked |= {"measures": ["bases", "parts.line_quantity"]}
+    document = json.dumps(asked, indent=1)
+    found = _decoded(_request(root, document.encode(), "mysql"))
+    [blocker] = found["blockers"]
+    assert blocker["subject"]["detail"] == "measure_plan_not_admitted"
+    place = _spans(blocker["location"], "-")[0]
+    assert _text(document, place) == "parts.line_quantity"
+
+
+@pytest.mark.parametrize(
+    ("document", "message"),
+    [
+        (b"", "Invalid JSON request: Expecting value (line 1, column 1)."),
+        (b"\xff", "Request must be valid UTF-8."),
+        (b"[]", "Request must be a JSON object (line 1, column 1)."),
+        (
+            b'{"model": "a",\n "m\\u006fdel": "b"}',
+            "Request repeats the member `model` (line 2, column 2).",
+        ),
+        (
+            b'{"limit":\n NaN}',
+            "Request member `limit` must be an integer or null (line 1, column 2).",
+        ),
+        (
+            b'{"limit": 1e999}',
+            "Request member `limit` must be an integer or null (line 1, column 2).",
+        ),
+        (b"[" * 200, "Request nests deeper than 128 levels."),
+        (b" " * (1024 * 1024 + 1), "Request exceeds the maximum supported size of"),
+        ({"format": "pietto.request.v2"}, "Request member `format` must be"),
+        ({"format": None}, "Request member `format` must be a string"),
+        ({"dims": []}, 'Request has no member "dims"; its members are format, module,'),
+        (
+            {"measures": "revenue"},
+            "Request member `measures` must be a list of strings",
+        ),
+        ({"where": ["a", 1]}, "Request member `where` must be a list of strings"),
+        ({"limit": "5"}, "Request member `limit` must be an integer or null"),
+        ({"limit": True}, "Request member `limit` must be an integer or null"),
+        ({"limit": 5.0}, "Request member `limit` must be an integer or null"),
+        ({"model": "a, b"}, "Request member `model` must be one name"),
+        ({"module": 'a" import'}, "Request member `module` must be a module path"),
+        ({"measures": [], "dimensions": []}, "Request needs an item in `dimensions`"),
+        ({"dimensions": ["year(a)"]}, "Request item `dimensions[0]` computes a value"),
+        ({"dimensions": ["1"]}, "Request item `dimensions[0]` computes a value"),
+        ({"measures": ["revenue", " "]}, "Request item `measures[1]` is empty"),
+        (
+            {"measures": ["revenue\n    limit 1"]},
+            "Request item `measures[0]` must be written on one line",
+        ),
+        ({"measures": ["a, b"]}, "Request item `measures[0]` must be one item"),
+        ({"order_by": ["a, b"]}, "Request item `order_by[0]` must be one item"),
+        (
+            b'{"where": ["a",\n "\\ud800"]}',
+            "Request member `where` must not hold a lone surrogate escape "
+            "(\\uD800-\\uDFFF) (line 2, column 2).",
+        ),
+        ({"order_by": ["   "]}, "Request item `order_by[0]` is empty"),
+        (
+            {"measures": [], "having": ["month > 1"]},
+            "Request member `having` tests groups, which need an item in `dimensions` and one in",
+        ),
+        (
+            {"dimensions": [], "having": ["revenue > 1"]},
+            "Request member `having` tests groups, which need an item in `dimensions` and one in",
+        ),
+        # The query of each is larger than a module may be, in bytes, in tokens, or by the
+        # dimensions that stand in two clauses.
+        (
+            {"where": ["l_quantity > 1"] * 50_000},
+            "Request asks for a query of more than",
+        ),
+        (
+            {"where": ["a"] * 100_001},
+            "Request asks for a query of more than 1048576 bytes",
+        ),
+        ({"dimensions": ["a" * 600_000]}, "Request asks for a query of more than"),
+    ],
+)
+def test_what_is_no_request_is_rejected(
+    tmp_path: Path, document: bytes | dict[str, Any], message: str
+) -> None:
+    root = _project(tmp_path / "p")
+    data = document if isinstance(document, bytes) else {**M09, **document}
+    found = _decoded(_request(root, data))
+    [error] = found["cli_errors"]
+    assert found["status"] == "INPUT_REJECTED" and found["diagnostics"] == []
+    assert (error["kind"], error["path"]) == ("request_input", "-")
+    assert error["message"].startswith(message)
+
+
+@pytest.mark.parametrize(
+    "asked",
+    [
+        {"measures": ["l_shipmode", "one = 1"]},
+        {"measures": ["n = row_number() window(order by l_orderkey, l_linenumber)"]},
+        {"measures": ["n = sum(l_quantity) window(partition by l_shipmode)"]},
+        {"measures": ["most = max(l_quantity, l_discount)"]},
+        {"measures": ["paid = order.o_totalprice"]},
+        {"measures": ["key = l_orderkey"], "dimensions": ["l_orderkey"]},
+        {"dimensions": ["revenue"]},
+    ],
+)
+def test_measures_aggregate_and_dimensions_do_not(
+    tmp_path: Path, asked: dict[str, Any]
+) -> None:
+    """The query would have a row for each row of the relation, or one row for a dimension."""
+
+    document = json.dumps(
+        {**{key: M09[key] for key in ("format", "module", "model")}, **asked}
+    )
+    found = _decoded(_request(_project(tmp_path / "p"), document.encode()))
+    [error] = found["cli_errors"]
+    assert (found["status"], error["kind"]) == ("INPUT_REJECTED", "request_input")
+    [(member, items)] = [item for item in asked.items() if item[0] == "measures"] or (
+        asked.items()
+    )
+    column = document.index(json.dumps(items[0])) + 2
+    assert error["message"].startswith(f"Request member `{member}` holds ")
+    assert error["message"].endswith(f"(line 1, column {column}).")
+
+
+def test_a_request_without_dimensions_has_one_row(tmp_path: Path) -> None:
+    root = _project(tmp_path / "p")
+    asked = {key: M09[key] for key in ("format", "module", "model")}
+    for measure in (
+        "one = 1 + line_count",
+        "n = count()",
+        "some = any(l.l_quantity > 2 for l in group)",
+        "share = revenue / line_count if line_count > 0 else None",
+        "paid = order.order_total",
+    ):
+        found = _decoded(_request(root, {**asked, "measures": [measure]}))
+        assert found["status"] == "VERIFIED", found
+    # An error of the item comes first.
+    found = _decoded(_request(root, {**asked, "measures": ["l_nothing"]}))
+    assert [error["code"] for error in found["diagnostics"]] == ["PIE-S2102"]
+
+
+def test_a_missing_member_is_named(tmp_path: Path) -> None:
+    root = _project(tmp_path / "p")
+    for name in ("format", "module", "model"):
+        document = {key: value for key, value in M09.items() if key != name}
+        [error] = _decoded(_request(root, document))["cli_errors"]
+        assert error["message"] == f"Request needs the member `{name}`."
+    # The other members may be left out.
+    asked = {key: M09[key] for key in ("format", "module", "model", "measures")}
+    assert _request(root, asked).status == "VERIFIED"
+
+
+def test_the_query_has_a_name_that_no_item_reads(tmp_path: Path) -> None:
+    models = MODELS.replace("    lines = ", "    request = ").replace(
+        "LineOrder(lines,", "LineOrder(request,"
+    )
+    text = schema("postgres") + models + EXPORTS
+    root = write_project(tmp_path / "p", "postgres", {"main.pietto": text})
+    asked = {**M09, "model": "orders", "measures": ["request_ = order_count"]}
+    asked |= {"dimensions": [], "order_by": []}
+    asked["where"] = ["any(r.l_linenumber == 1 for r in request)"]
+    assert _request(root, asked).status == "VERIFIED"
+
+
+def test_no_message_advises_a_request_to_import(tmp_path: Path) -> None:
+    twice = "def twice(x: Int) -> Int: return x * 2\n\nexport def twice\n"
+    root = _project(tmp_path / "p", other=twice)
+    asked = {**M09, "model": "orders", "dimensions": ["n = twice(o_custkey)"]}
+    asked |= {"measures": ["order_count"], "where": [], "order_by": []}
+    error = _decoded(_request(root, asked))["diagnostics"][0]
+    assert (error["code"], error["message"]) == (
+        "PIE-S2103",
+        "Unknown function: twice",
+    )
+
+
+def test_errors_of_the_project_keep_their_place(tmp_path: Path) -> None:
+    broken = "query broken:\n    from nothing\n    select:\n        a\n"
+    root = _project(tmp_path / "p", other=broken)
+    found = _decoded(_request(root, M09))
+    assert found["status"] == "BLOCKED"
+    assert {error["location"]["path"] for error in found["diagnostics"]} == {
+        "other.pietto"
+    }
+
+
+def test_no_file_takes_the_place_of_the_query(tmp_path: Path) -> None:
+    root = _project(tmp_path / "p", **{"$request": "limit_of_all: Int = 1\n"})
+    emission = _request(root, M09)
+    [error] = json.loads(emission.document)["cli_errors"]
+    assert emission.status == "INPUT_REJECTED"
+    assert (error["kind"], error["path"]) == ("project_path", "$request.pietto")
+    assert error["message"].endswith("rename it.")
+    # Without a request the file is a module as any other.
+    assert main(["check", "--project", str(root)]) == 0
+
+
+def test_a_request_to_a_package_reads_its_modules_and_dependencies(
+    tmp_path: Path,
+) -> None:
+    models = (schema("postgres") + MODELS + EXPORTS).encode()
+    again = b'from "package:example/base/main.pietto" import model orders as sales\n'
+    again += b"export model sales\n"
+    root = tmp_path / "p"
+    root.mkdir()
+    base = _TreePackage("deps/base", "base", assets=(("main.pietto", models),))
+    own = _TreePackage(
+        ".", "shop", assets=(("own.pietto", again),), dependencies=("deps/base",)
+    )
+    _write_package_tree(root, base, own)
+    draft = json.dumps(contract("postgres", "deps/base/main.pietto"))
+    (root / "contract.json").write_text(draft, encoding="utf-8")
+    asked = {**M09, "model": "orders", "measures": ["order_total"]}
+    asked |= {"dimensions": ["customer.c_mktsegment"], "where": [], "order_by": []}
+    texts = []
+    for module, model in (
+        ("package:example/base/main.pietto", "orders"),
+        ("own.pietto", "sales"),
+    ):
+        found = _decoded(_request(root, asked | {"module": module, "model": model}))
+        assert found["status"] == "VERIFIED", found
+        assert found["request"]["owner"]["model"] == {"module": module, "name": model}
+        texts.append(found["sql"])
+    assert texts[0] == texts[1]
+    # A module of a dependency is no module of the root package.
+    refused = _decoded(_request(root, asked | {"module": "deps/base/main.pietto"}))
+    assert refused["diagnostics"][0]["code"] == "PIE-S2701"
+
+
+def test_the_options_of_the_command(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = _project(tmp_path / "p")
+    path = tmp_path / "ask.json"
+    path.write_text(json.dumps(M09), encoding="utf-8")
+    command = ["emit-sql", "--project", str(root), "--request", str(path)]
+    options = ["--dialect", "postgres", "--emission-contract", "contract.json"]
+    assert main([*command, *options, "--format", "text"]) == 0
+    owner = f"owner: request {path} model main.pietto lineitem\n"
+    assert owner in capsys.readouterr().out
+    for selector in ("--module=main.pietto", "--kind=query", "--name=q"):
+        assert main([*command, *options, selector]) == 2
+        [error] = json.loads(capsys.readouterr().out)["cli_errors"]
+        assert error["kind"] == "usage" and "--request" in error["message"]
+    assert main(command) == 2
+    message = json.loads(capsys.readouterr().out)["cli_errors"][0]["message"]
+    required = "the following arguments are required: --dialect, --emission-contract"
+    assert message.startswith(required)
+
+    output = tmp_path / "out.json"
+    assert main([*command, *options, "--output", str(output)]) == 0
+    assert output.read_text(encoding="utf-8") == capsys.readouterr().out
+    # The output replaces neither the request, by any of its names, nor a source.
+    link = tmp_path / "link.json"
+    link.hardlink_to(path)
+    for taken in (path, link, root / "main.pietto"):
+        before = taken.read_bytes()
+        assert main([*command, *options, "--output", str(taken)]) == 2
+        [error] = json.loads(capsys.readouterr().out)["cli_errors"]
+        assert error["kind"] == "output_path" and taken.read_bytes() == before
+
+
+def test_the_arguments_of_compile_request(tmp_path: Path) -> None:
+    root = _project(tmp_path / "p", limits="most: Int = 5\n")
+    for wrong in (None, 3, bytearray(b"{}")):
+        with pytest.raises(TypeError):
+            _request_path(root, wrong)
+    assert _request(root, M09, constants={"most": "6"}).status == "VERIFIED"
+    refused = _request(root, M09, constants={"least": "6"})
+    assert refused.status == "INPUT_REJECTED"

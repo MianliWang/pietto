@@ -14,30 +14,44 @@
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use arrow_array::builder::GenericByteBuilder;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
-    ArrowPrimitiveType, Date32Type, Decimal128Type, Float64Type, Int64Type,
-    TimestampMicrosecondType,
+    ArrowPrimitiveType, BinaryType, ByteArrayType, Date32Type, Decimal128Type, Float64Type,
+    Int64Type, LargeBinaryType, LargeUtf8Type, TimestampMicrosecondType, Utf8Type,
 };
 use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchOptions, make_array, new_empty_array};
 use arrow_data::ArrayData;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 
-use crate::execution::_access::{CallerTable, DuckDBArrowInput, ExecutionLimits};
+use crate::execution::_access::{
+    CallerTable, DuckDBArrowInput, DuckDBArrowResources, ExecutionLimits,
+};
 use crate::execution::_errors::{Failure, Raised, failure, request_failure};
-use crate::execution::_query::{Template, json};
-use crate::execution::_sqlite::{CancelReply, execution_error, execution_failure, patched};
+#[cfg(feature = "duckdb")]
+use crate::execution::_handle::{Asked, Facts, once, rule_failure};
+use crate::execution::_query::Template;
+#[cfg(feature = "duckdb")]
+use crate::execution::_sqlite::patched;
+use crate::execution::_sqlite::{CancelReply, execution_error, execution_failure};
 use crate::py::Value;
-use pietto_emit::_project::project_duckdb_contract::FAMILY;
+use pietto_emit::_project::project_duckdb_contract::{
+    FAMILY, INPUT_BYTES_CEILING, INPUT_BYTES_DEFAULT, MEMORY_BYTES_CEILING, MEMORY_BYTES_DEFAULT,
+    THREADS_CEILING,
+};
 use pietto_emit::_project::project_duckdb_emission::{
     CountBounds, DuckDBExecutionFacts, DuckDBSource, DuckDBSourceField, execution_facts,
 };
+#[cfg(feature = "duckdb")]
+use pietto_exec::_project::project_check_execution::sample;
+use pietto_exec::_project::project_check_execution::{CheckRun, CheckedRule};
 use pietto_exec::_project::project_duckdb_result::{
     self as duckdb_result, DuckDBBatch, DuckDBBatches,
 };
 use pietto_exec::_project::project_execution::{ExecutionFailure, ExecutionOutcome, pinned};
 #[cfg(feature = "duckdb")]
 use pietto_exec::_project::project_execution_reader::bind_duckdb_result;
+use pietto_exec::_project::project_premise_verification::{FailedPremise, PremiseSubject};
 use pietto_plan::_project::project_sql_emission_parameters::{parameter_text, parameter_valid};
 use pietto_plan::_project::project_sql_plan::Raised as PlanRaised;
 use pietto_project_base::_project::project_compiled_schema::Value as CompiledValue;
@@ -51,13 +65,10 @@ const BINDING_ERROR: (&str, &str) = ("pietto._project.project_execution_template
 const EXECUTION_ERROR: (&str, &str) = ("pietto._project.project_execution", "ExecutionError");
 
 /// py: `execution/_duckdb.py:42`
-pub const PYARROW: (&str, &str, Option<&str>) = ("pyarrow", "26.0.1", Some("pyarrow"));
+pub use pietto_results::_project::project_arrow_result::PYARROW;
 
 /// py: `execution/_duckdb.py:44`
 pub const ENGINE: &[&[&str]] = &[&["v2.0.1", "8d78114e90"]];
-
-/// py: `execution/_duckdb.py:46`
-pub const MAX_ROWS: i64 = 1048576;
 
 /// py: `execution/_duckdb.py:49`
 pub const CIVIL_DAYS: &[i64] = &[-354285, 2932896];
@@ -65,8 +76,61 @@ pub const CIVIL_DAYS: &[i64] = &[-354285, 2932896];
 /// py: `execution/_duckdb.py:50`
 pub const CIVIL_MICROSECONDS: &[i64] = &[-30610224000000000, 253402300799499999];
 
-/// py: `execution/_duckdb.py:52`
-pub const MAX_BYTES: i64 = 256 * 1024 * 1024;
+/// The limits of one attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Resources {
+    /// What the captured columns may measure.
+    pub input_bytes: i64,
+    /// DuckDB's `memory_limit`, whole GiB: the engine reads any other limit back rounded.
+    pub memory_bytes: i64,
+    /// DuckDB's `threads`.
+    pub threads: i64,
+}
+impl Resources {
+    /// The caller's `resources` with the default of each field not given (`threads` is the
+    /// statement's), or `None` where a field is not an `int` from 1 to its ceiling or
+    /// `memory_bytes` is no whole number of GiB.
+    #[must_use]
+    pub fn of(given: Option<&DuckDBArrowResources>, threads: i64) -> Option<Self> {
+        let field = |value: Option<&Value>, default, ceiling| match value {
+            None | Some(Value::None) => Some(default),
+            Some(value) => value.small_int().filter(|n| (1..=ceiling).contains(n)),
+        };
+        let input_bytes = given.map(|g| &g.input_bytes);
+        let memory_bytes = given.map(|g| &g.memory_bytes);
+        Some(Self {
+            input_bytes: field(input_bytes, INPUT_BYTES_DEFAULT, INPUT_BYTES_CEILING)?,
+            memory_bytes: field(memory_bytes, MEMORY_BYTES_DEFAULT, MEMORY_BYTES_CEILING)
+                .filter(|bytes| bytes % GIB == 0)?,
+            threads: field(given.map(|g| &g.threads), threads, THREADS_CEILING)?,
+        })
+    }
+    /// The session's settings of these limits: the names that read each back, the value to set
+    /// and the value read back.
+    #[cfg(feature = "duckdb")]
+    fn settings(&self) -> [([&'static str; 2], String, String); 2] {
+        let gib = self.memory_bytes / GIB;
+        let threads = self.threads.to_string();
+        [
+            (
+                ["memory_limit", "max_memory"],
+                format!("'{gib}GiB'"),
+                format!("{gib}.0 GiB"),
+            ),
+            (["threads", "worker_threads"], threads.clone(), threads),
+        ]
+    }
+}
+
+const GIB: i64 = 1 << 30;
+
+/// DuckDB's `STANDARD_VECTOR_SIZE`: the rows that one thread holds at a time.
+#[cfg(feature = "duckdb")]
+const VECTOR_ROWS: i64 = 2048;
+
+/// The most copies of a list that DuckDB and Arrow hold at one time (measured: 3.4).
+#[cfg(feature = "duckdb")]
+const LIST_COPIES: i64 = 4;
 
 /// py: `execution/_duckdb.py:56`
 pub const RESEND_SECONDS: f64 = 0.05;
@@ -83,7 +147,7 @@ pub const PYARROW_REFUSALS: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// py: `execution/_duckdb.py:69`
+/// py: `execution/_duckdb.py:69`: after the settings of the attempt's [`Resources`].
 pub const SETTINGS: &[&[&str]] = &[
     &["allow_community_extensions", "false", "false"],
     &["allow_extension_repositories", "'forbidden'", "forbidden"],
@@ -98,11 +162,11 @@ pub const SETTINGS: &[&[&str]] = &[
     &["enable_progress_bar", "false", "false"],
     &["enable_progress_bar_print", "false", "false"],
     &["max_temp_directory_size", "'0B'", "0 bytes"],
-    &["memory_limit", "'1GiB'", "1.0 GiB"],
     &["python_enable_replacements", "false", "false"],
     &["python_scan_all_frames", "false", "false"],
     &["temp_directory", "''", ""],
-    &["threads", "1", "1"],
+    // DuckDB labels a TIMESTAMPTZ result with this zone, which is the computer's own else.
+    &["TimeZone", "'UTC'", "UTC"],
     &["enable_external_access", "false", "false"],
     &["lock_configuration", "true", "true"],
 ];
@@ -125,9 +189,12 @@ pub const UNCHANGED: &[(&str, Option<&str>)] = &[
     ("access_mode", Some("automatic")),
     // Text compares in code point order under it; the SQL writes no COLLATE.
     ("default_collation", Some("")),
-    ("worker_threads", Some("1")),
-    ("max_memory", Some("1.0 GiB")),
 ];
+
+/// The bytes that DuckDB's hash table takes for each column of a key, beside the text itself, and
+/// twice more for the rest of its row.
+#[cfg(feature = "duckdb")]
+const KEY_SLOT: usize = 16;
 
 /// py: `execution/_duckdb.py:111`: each setting's read-back value, then `UNCHANGED`. A setting
 /// missing from the read-back is `None` of the map lookup (py 112 `_ABSENT`), never `Some(None)`.
@@ -369,11 +436,17 @@ pub fn _admitted(field: &DuckDBSourceField, column: &[ArrayRef]) -> Result<bool,
             (CIVIL_DAYS[0], CIVIL_DAYS[1]),
             Box::new(_values::<Date32Type>(column).map(i64::from)),
         ),
-        "Timestamp" => within(
+        "Timestamp" | "Instant" => within(
             (CIVIL_MICROSECONDS[0], CIVIL_MICROSECONDS[1]),
             Box::new(_values::<TimestampMicrosecondType>(column)),
         ),
         // A Decimal's digits beyond its precision fail the full validation above.
+        "Decimal" => {
+            let (low, high) = field.decimal_bounds;
+            low.is_none() && high.is_none()
+                || _values::<Decimal128Type>(column)
+                    .all(|v| low.is_none_or(|low| low <= v) && high.is_none_or(|high| v <= high))
+        }
         _ => true,
     })
 }
@@ -400,11 +473,46 @@ pub fn _ranges(arrays: &[ArrayRef]) -> Vec<(usize, usize)> {
     out
 }
 
+/// A `Text`, `Json` or `Bytes` column of more than `most` bytes, which the 32-bit offsets of one
+/// such array do not reach, copied with 64-bit offsets; DuckDB reads the two as one type.
+fn _long(column: &[ArrayRef], most: usize) -> Option<ArrayRef> {
+    fn copy<T: ByteArrayType<Offset = i32>, L: ByteArrayType<Offset = i64, Native = T::Native>>(
+        column: &[ArrayRef],
+        most: usize,
+    ) -> Option<ArrayRef> {
+        let chunks: Vec<_> = (column.iter())
+            .filter_map(|chunk| chunk.as_bytes_opt::<T>())
+            .collect();
+        let bytes = (chunks.iter())
+            .map(|chunk| {
+                let offsets = chunk.value_offsets();
+                offsets[chunk.len()].abs_diff(offsets[0]) as usize
+            })
+            .sum();
+        if bytes <= most {
+            return None;
+        }
+        let rows = chunks.iter().map(|chunk| chunk.len()).sum();
+        let mut copy = GenericByteBuilder::<L>::with_capacity(rows, bytes);
+        for value in chunks.iter().flat_map(|chunk| chunk.iter()) {
+            copy.append_option(value);
+        }
+        Some(Arc::new(copy.finish()))
+    }
+    match column.first()?.data_type() {
+        DataType::Utf8 => copy::<Utf8Type, LargeUtf8Type>(column, most),
+        DataType::Binary => copy::<BinaryType, LargeBinaryType>(column, most),
+        _ => None,
+    }
+}
+
 /// py: `execution/_duckdb.py:214`: step 5 for one column: a new array of its referenced values
 /// only, whose buffers are disjoint from the caller's (`DUCKDB_ARROW_CAPTURE_COPY`).
 pub fn _copy(column: &[ArrayRef], data_type: &DataType) -> Result<ArrayRef, Box<Raised>> {
     let copy = if column.is_empty() {
         new_empty_array(data_type)
+    } else if let Some(copy) = _long(column, i32::MAX as usize) {
+        copy
     } else {
         let chunks: Vec<ArrayData> = column.iter().map(|chunk| chunk.to_data()).collect();
         let rows = chunks.iter().map(ArrayData::len).sum();
@@ -435,89 +543,116 @@ pub fn _copy(column: &[ArrayRef], data_type: &DataType) -> Result<ArrayRef, Box<
     Ok(copy)
 }
 
-/// py: `execution/_duckdb.py:227`: D79.24 over the owned copies of one declared key's columns:
-/// no two rows are equal under Pietto's `==`, where a `Float` `-0.0` equals `0.0` and `Text`
-/// compares by code point; a row with a NULL in the key is left out (NULLS_DISTINCT).
-pub fn _unique(columns: &[&ArrayRef]) -> bool {
-    let rows = columns.first().map_or(0, |column| column.len());
-    let mut seen = std::collections::HashSet::new();
-    for row in 0..rows {
-        if columns.iter().any(|column| column.is_null(row)) {
-            continue;
-        }
-        let mut key = Vec::new();
-        for column in columns {
-            let any = column.as_ref();
-            match column.data_type() {
-                DataType::Float64 => {
-                    let v = any.as_primitive::<Float64Type>().value(row);
-                    key.extend((if v == 0.0 { 0.0 } else { v }).to_bits().to_le_bytes());
-                }
-                DataType::Utf8 => {
-                    let text = any.as_string::<i32>().value(row).as_bytes();
-                    key.extend(text.len().to_le_bytes());
-                    key.extend(text);
-                }
-                DataType::Binary => {
-                    let bytes = any.as_binary::<i32>().value(row);
-                    key.extend(bytes.len().to_le_bytes());
-                    key.extend(bytes);
-                }
-                DataType::FixedSizeBinary(16) => key.extend(any.as_fixed_size_binary().value(row)),
-                DataType::Boolean => key.push(u8::from(any.as_boolean().value(row))),
-                DataType::Date32 => {
-                    key.extend(any.as_primitive::<Date32Type>().value(row).to_le_bytes())
-                }
-                DataType::Decimal128(..) => {
-                    key.extend(
-                        any.as_primitive::<Decimal128Type>()
-                            .value(row)
-                            .to_le_bytes(),
-                    );
-                }
-                DataType::Timestamp(..) => {
-                    key.extend(
-                        any.as_primitive::<TimestampMicrosecondType>()
-                            .value(row)
-                            .to_le_bytes(),
-                    );
-                }
-                _ => key.extend(any.as_primitive::<Int64Type>().value(row).to_le_bytes()),
-            }
-        }
-        if !seen.insert(key) {
-            return false;
-        }
-    }
-    true
+/// The rows of a batch of a rule's statement as `check()` gives them. A date or a time stamp that
+/// Python's calendar does not hold is its stored count of days or microseconds.
+#[cfg(feature = "duckdb")]
+fn sampled(batch: &RecordBatch, facts: &DuckDBExecutionFacts) -> Vec<Vec<pietto_drivers::Value>> {
+    use pietto_drivers::Value as Sql;
+    let stored = |column: &ArrayRef, row: usize| match column.data_type() {
+        DataType::Date32 => i64::from(column.as_primitive::<Date32Type>().value(row)),
+        _ => (column.as_primitive_opt::<TimestampMicrosecondType>())
+            .map_or(0, |values| values.value(row)),
+    };
+    (0..batch.num_rows())
+        .map(|row| {
+            (batch.columns().iter().zip(&facts.result))
+                .map(|(column, (_, tag, _, _))| {
+                    pietto_drivers::duckdb::cell(column, row).map_or_else(
+                        |_| Sql::Int(stored(column, row).into()),
+                        |value| sample(tag, value),
+                    )
+                })
+                .collect()
+        })
+        .collect()
 }
 
-/// `list[k]` of a position the verified facts hold.
-fn _at<T>(items: &[T], k: i64) -> Result<&T, Box<Raised>> {
-    usize::try_from(k)
-        .ok()
-        .and_then(|k| items.get(k))
-        .ok_or_else(|| {
-            Box::new(Raised::new(
-                ("builtins", "IndexError"),
-                "list index out of range",
-            ))
-        })
+/// How many statements check a key of a capture, so that what each one groups takes at most half
+/// of `memory`: the threads of a statement do not share their tables at first.
+#[cfg(feature = "duckdb")]
+fn key_parts(table: &RecordBatch, key: &[i64], memory: i64) -> usize {
+    let columns: Vec<_> = (key.iter())
+        .filter_map(|number| table.column_by_name(&format!("c{number}")))
+        .collect();
+    let rows = (columns.iter())
+        .map(|column| column.len() - column.null_count())
+        .min()
+        .unwrap_or_default();
+    // Bools alone make few keys of any number of rows.
+    let bools = (columns.iter()).all(|column| *column.data_type() == DataType::Boolean);
+    let keys = match u32::try_from(columns.len()) {
+        Ok(count) if bools => rows.min(1_usize.checked_shl(count).unwrap_or(rows)),
+        _ => rows,
+    };
+    let texts: usize = (columns.iter())
+        .map(|column| column.get_buffer_memory_size())
+        .sum();
+    let half = usize::try_from(memory / 2).unwrap_or(usize::MAX);
+    let held = keys.saturating_mul(KEY_SLOT * (columns.len() + 2));
+    held.saturating_add(texts).div_ceil(half).max(1)
 }
+
+/// The checks of one key of a captured relation in `parts` statements: each counts the values of
+/// the key that more than one row holds. DuckDB groups by Pietto's `==`: a `Float` `-0.0` equals
+/// `0.0` and `Text` compares by code point; a row with a NULL in the key is left out
+/// (NULLS_DISTINCT). Each statement takes one part of the keys, and equal keys, which have one
+/// hash, are in one part: the memory of a check does not grow with its rows.
+#[cfg(feature = "duckdb")]
+fn key_checks(relation: &str, key: &[i64], parts: usize) -> impl Iterator<Item = String> {
+    let columns: Vec<String> = key.iter().map(|number| format!("\"c{number}\"")).collect();
+    let present: Vec<String> = (columns.iter())
+        .map(|column| format!("{column} IS NOT NULL"))
+        .collect();
+    let (columns, present) = (columns.join(", "), present.join(" AND "));
+    let relation = relation.to_owned();
+    (0..parts).map(move |part| {
+        let part = if parts > 1 {
+            format!(" AND hash({columns}) % {parts} = {part}")
+        } else {
+            String::new()
+        };
+        format!(
+            "SELECT count(*) FROM (SELECT 1 FROM temp.main.\"{relation}\" WHERE {present}{part} \
+             GROUP BY {columns} HAVING count(*) > 1) AS \"d\""
+        )
+    })
+}
+
+/// What of the relation `key` is at fault, and how many rows or key values break it.
+fn broken(key: &str, subject: PremiseSubject, count: Option<i64>) -> FailedPremise {
+    FailedPremise {
+        count,
+        ..FailedPremise::new("arrow", key, subject)
+    }
+}
+
+/// Why the tables are refused: its detail and, where it is one relation's or column's, that.
+type Refusal = (&'static str, Option<Arc<FailedPremise>>);
 
 /// py: `execution/_duckdb.py:250`: check 13 (the spec's "Capture"): each source's owned copy of
-/// its selected columns, in FROM and JOIN order, named on from c0 across the sources, or the
-/// refusal's detail. `tables` maps each input's name to its table; sources that share a name
-/// share its input, whose columns are checked against each and copied once.
+/// the columns that its facts select, in FROM and JOIN order, each named by its field's number,
+/// or its rows alone when they select none, or the refusal's detail and the declared fact that the
+/// data broke. `tables` maps each input's
+/// name to its table; sources that share a name share its input, whose columns are checked
+/// against each and copied once. The columns may measure `input_bytes`.
 pub fn capture(
     tables: &[(PyStr, Arc<dyn CallerTable>)],
     sources: &[Arc<DuckDBSource>],
-) -> Result<Result<Vec<RecordBatch>, &'static str>, Box<Raised>> {
-    const SCHEMA: &str = "DUCKDB_ARROW_SCHEMA";
-    let max_rows = patched("_duckdb.MAX_ROWS", MAX_ROWS);
-    if tables.iter().any(|(_, table)| table.num_rows() > max_rows) {
-        return Ok(Err("DUCKDB_ARROW_CAPTURE_LIMIT"));
-    }
+    input_bytes: i64,
+) -> Result<Result<Vec<RecordBatch>, Refusal>, Box<Raised>> {
+    let found = capture_measured(tables, sources, false, input_bytes)?;
+    Ok(found.map_err(|(refusal, _)| refusal))
+}
+
+/// [`capture`], or with `measured` the capture of `check()`, whose rules count the NULLs and the
+/// values outside a domain: it refuses neither, and still refuses data that is not valid for its
+/// Arrow type. A refusal names the place of the source at fault, where it is one's.
+fn capture_measured(
+    tables: &[(PyStr, Arc<dyn CallerTable>)],
+    sources: &[Arc<DuckDBSource>],
+    measured: bool,
+    input_bytes: i64,
+) -> Result<Result<Vec<RecordBatch>, (Refusal, Option<usize>)>, Box<Raised>> {
     let table = |key: &str| {
         (tables.iter())
             .find(|(name, _)| name.as_str() == Some(key))
@@ -534,7 +669,7 @@ pub fn capture(
     );
     let mut selected: Vec<Selected<'_>> = Vec::new();
     let mut layouts = Vec::with_capacity(sources.len());
-    for source in sources {
+    for (place, source) in sources.iter().enumerate() {
         let input = table(&source.key)?;
         let schema = input.fields();
         let mut slots = Vec::with_capacity(source.fields.len());
@@ -544,11 +679,21 @@ pub fn capture(
                 .map(|(index, _)| index)
                 .collect();
             let expected = arrow_type(&field.tag, field.decimal)?;
-            let [index] = found[..] else {
-                return Ok(Err(SCHEMA));
+            let refused = |detail, types| {
+                let subject = PremiseSubject::Field(field.column.clone());
+                let mut premise = broken(&source.key, subject, None);
+                premise.types = types;
+                Ok(Err(((detail, Some(Arc::new(premise))), Some(place))))
+            };
+            let index = match found[..] {
+                [index] => index,
+                [] => return refused("DUCKDB_ARROW_COLUMN_MISSING", None),
+                _ => return refused("DUCKDB_ARROW_SCHEMA", None),
             };
             if schema[index].1.as_ref() != Some(&expected) {
-                return Ok(Err(SCHEMA));
+                let stated = duckdb_result::arrow_name(&expected);
+                let types = (input.type_name(index), Some(stated));
+                return refused("DUCKDB_ARROW_COLUMN_TYPE", Some(types));
             }
             let place = (source.key.as_str(), field.column.as_str());
             let slot = selected
@@ -561,68 +706,62 @@ pub fn capture(
                 });
             slots.push(slot);
         }
-        layouts.push((source, slots));
+        layouts.push((source, slots, input.num_rows()));
     }
     let bytes: i128 = (selected.iter())
         .map(|(_, input, index, ..)| i128::from(input.nbytes(*index)))
         .sum();
-    if bytes > i128::from(patched("_duckdb.MAX_BYTES", MAX_BYTES)) {
-        return Ok(Err("DUCKDB_ARROW_CAPTURE_LIMIT"));
+    if bytes > i128::from(input_bytes) {
+        return Ok(Err((("DUCKDB_ARROW_CAPTURE_LIMIT", None), None)));
     }
-    for (source, slots) in &layouts {
+    for (place, (source, slots, _)) in layouts.iter().enumerate() {
         for (field, &slot) in source.fields.iter().zip(slots) {
             let (_, _, _, chunks, _) = &selected[slot];
-            if !field.nullable && chunks.iter().any(|chunk| chunk.null_count() > 0) {
-                return Ok(Err("DUCKDB_ARROW_NULL"));
+            let nulls: usize = chunks.iter().map(|chunk| chunk.null_count()).sum();
+            let refused = |detail, count| {
+                let subject = PremiseSubject::Field(field.column.clone());
+                let premise = broken(&source.key, subject, count);
+                Ok(Err(((detail, Some(Arc::new(premise))), Some(place))))
+            };
+            if !measured && !field.nullable && nulls > 0 {
+                return refused("DUCKDB_ARROW_NULL", i64::try_from(nulls).ok());
             }
-            if !_admitted(field, chunks)? {
-                return Ok(Err("DUCKDB_ARROW_VALUES"));
+            // No statement counts a text that is no JSON.
+            let admitted = if !measured || field.tag == "Json" {
+                _admitted(field, chunks)?
+            } else {
+                chunks.iter().all(|chunk| _valid(chunk.as_ref()))
+            };
+            if !admitted {
+                return refused("DUCKDB_ARROW_VALUES", None);
             }
         }
     }
     let copies = (selected.iter())
         .map(|(_, _, _, chunks, expected)| _copy(chunks, expected))
         .collect::<Result<Vec<_>, _>>()?;
-    // A slot identifies one owned copy of (input key, physical column) in this capture.
-    // Keep key order and repetitions. Each declaration still passed its own domain checks.
-    let mut verified = std::collections::HashSet::new();
-    let mut owned = Vec::new();
-    for (source, slots) in layouts {
-        for key in &source.unique {
-            let physical = key
-                .iter()
-                .map(|&k| _at(&slots, k).copied())
-                .collect::<Result<Vec<_>, _>>()?;
-            if verified.contains(&physical) {
-                continue;
-            }
-            let keyed: Vec<_> = physical.iter().map(|&i| &copies[i]).collect();
-            if !_unique(&keyed) {
-                return Ok(Err("DUCKDB_ARROW_UNIQUE"));
-            }
-            verified.insert(physical);
-        }
-        let columns: Vec<ArrayRef> = slots.into_iter().map(|i| copies[i].clone()).collect();
-        let start: usize = sources[..owned.len()]
-            .iter()
-            .map(|item| item.fields.len())
-            .sum();
-        let schema = Schema::new(
-            (columns.iter().enumerate())
-                .map(|(k, column)| {
-                    Field::new(format!("c{}", start + k), column.data_type().clone(), true)
-                })
-                .collect::<Vec<_>>(),
+    let mut owned = Vec::with_capacity(layouts.len());
+    for (source, slots, rows) in layouts {
+        let value_error = |error: &dyn std::error::Error| {
+            Raised::new(("builtins", "ValueError"), &error.to_string())
+        };
+        let rows = usize::try_from(rows).map_err(|e| Box::new(value_error(&e)))?;
+        let (fields, columns): (Vec<Field>, Vec<ArrayRef>) = (source.fields.iter().zip(&slots))
+            .map(|(field, &slot)| {
+                let column = &copies[slot];
+                let name = format!("c{}", field.number);
+                (
+                    Field::new(name, column.data_type().clone(), true),
+                    column.clone(),
+                )
+            })
+            .unzip();
+        let options = RecordBatchOptions::new().with_row_count(Some(rows));
+        let schema = Arc::new(Schema::new(fields));
+        owned.push(
+            RecordBatch::try_new_with_options(schema, columns, &options)
+                .map_err(|e| Box::new(value_error(&e)))?,
         );
-        // A source of no column is PyArrow's table of no column: zero rows.
-        let rows = columns.first().map_or(0, |column| column.len());
-        let batch = RecordBatch::try_new_with_options(
-            Arc::new(schema),
-            columns,
-            &RecordBatchOptions::new().with_row_count(Some(rows)),
-        )
-        .map_err(|error| Box::new(Raised::new(("builtins", "ValueError"), &error.to_string())))?;
-        owned.push(batch);
     }
     Ok(Ok(owned))
 }
@@ -637,10 +776,11 @@ pub fn prepare(
     isolation: &Value,
     values: &Value,
     parameters: Option<&[(Value, Value)]>,
+    resources: Option<&DuckDBArrowResources>,
     supported: &[CompiledValue],
 ) -> Result<DuckDBAttempt, Box<Failure>> {
     let refused = |error: &Raised| Box::new(request_failure(error, true));
-    let refuse = |detail: &str| Box::new(failure("PIE-R1002", Some(detail), None, None, None));
+    let refuse = |detail| refusal((detail, None));
     let Template::DuckDB(duckdb, ast) = template else {
         return Err(refused(&Raised::from(&PlanRaised::value_error(
             "BINDING_ARTIFACT",
@@ -648,43 +788,138 @@ pub fn prepare(
     };
     let facts = execution_facts(ast, duckdb).map_err(|e| refused(&Raised::from(&e)))?;
     let arguments = _bound(&facts, values, parameters).map_err(|e| refused(&e))?;
-    if duckdb.compatibility != supported.iter().map(json).collect::<Vec<_>>() {
+    if duckdb.compatibility != supported {
         return Err(refused(&Raised::new(
             BINDING_ERROR,
             "COMPILED_COMPATIBILITY",
         )));
     }
+    let tables = _tables(inputs, &facts.sources).map_err(refusal)?;
+    if isolation.text() != Some("stable") {
+        return Err(refuse("EXECUTION_ISOLATION"));
+    }
+    let limits = limits.verified().map_err(|e| refused(&e))?;
+    let resources =
+        Resources::of(resources, facts.threads).ok_or_else(|| refuse("resources_out_of_range"))?;
+    if let Some((code, detail)) = _pyarrow() {
+        return Err(Box::new(failure(code, Some(detail), None, None, None)));
+    }
+    match capture(&tables, &facts.sources, resources.input_bytes).map_err(|e| refused(&e))? {
+        Ok(owned) => Ok(DuckDBAttempt::new(
+            facts, owned, arguments, limits, resources,
+        )),
+        Err(refused) => Err(refusal(refused)),
+    }
+}
+
+/// The failure of refused tables.
+fn refusal((detail, premise): Refusal) -> Box<Failure> {
+    let mut failure = failure("PIE-R1002", Some(detail), None, None, None);
+    failure.premise = premise;
+    Box::new(failure)
+}
+
+/// A statement of a rule, and the places of its sources in the one capture of the attempt.
+#[derive(Debug, Clone)]
+pub(crate) struct CapturedStatement {
+    pub facts: Arc<DuckDBExecutionFacts>,
+    /// Whether it is a query, which relies on its sources' declarations.
+    #[cfg_attr(not(feature = "duckdb"), allow(dead_code))]
+    pub query: bool,
+    pub places: std::ops::Range<usize>,
+}
+
+/// The rules of an attempt of `check()`.
+pub(crate) type Rules = CheckRun<CapturedStatement, Failure>;
+
+/// An unopened attempt of `check()` over one capture of the tables that its rules read, or the
+/// first refusal's `Failure`, in [`prepare`]'s order.
+pub(crate) fn prepare_checks(
+    mut rules: Vec<CheckedRule<CapturedStatement>>,
+    inputs: &[Arc<DuckDBArrowInput>],
+    limits: &ExecutionLimits,
+    samples: usize,
+    resources: Option<&DuckDBArrowResources>,
+) -> Result<DuckDBAttempt, Box<Failure>> {
+    let refused = |error: &Raised| Box::new(request_failure(error, true));
+    let mut sources = Vec::new();
+    // The rule that reads each source.
+    let mut readers = Vec::new();
+    let mut threads = i64::MAX;
+    for rule in &mut rules {
+        let name = (rule.name.clone(), rule.kind.clone());
+        let rows = (samples > 0).then_some(&mut rule.rows);
+        for statement in [Some(&mut rule.count), rows].into_iter().flatten() {
+            let first = sources.len();
+            sources.extend(statement.facts.sources.iter().cloned());
+            statement.places = first..sources.len();
+            readers.resize(sources.len(), name.clone());
+            threads = threads.min(statement.facts.threads);
+        }
+    }
+    let tables = _tables(inputs, &sources).map_err(refusal)?;
+    let limits = limits.verified().map_err(|e| refused(&e))?;
+    let resources = Resources::of(resources, threads)
+        .ok_or_else(|| refusal(("resources_out_of_range", None)))?;
+    if let Some((code, detail)) = _pyarrow() {
+        return Err(Box::new(failure(code, Some(detail), None, None, None)));
+    }
+    let captured = capture_measured(&tables, &sources, true, resources.input_bytes);
+    let owned = captured
+        .map_err(|e| refused(&e))?
+        .map_err(|(refused, place)| {
+            let mut failure = refusal(refused);
+            failure.rule = place.and_then(|place| readers.get(place).cloned());
+            failure
+        })?;
+    // An attempt of rules has no result of its own: its facts are of no statement.
+    let facts = Arc::new(DuckDBExecutionFacts {
+        sources: Vec::new(),
+        sql: String::new(),
+        result: Vec::new(),
+        elements: Default::default(),
+        list_sizes: Vec::new(),
+        parameters: Vec::new(),
+        placeholders: Vec::new(),
+        counts: Vec::new(),
+        threads: resources.threads,
+    });
+    let mut attempt = DuckDBAttempt::new(facts, owned, Vec::new(), limits, resources);
+    attempt.checks = Some(Arc::new(CheckRun::new(rules, samples)));
+    Ok(attempt)
+}
+
+/// The caller's tables by name: one input for each relation name that `sources` read, and no
+/// other.
+fn _tables(
+    inputs: &[Arc<DuckDBArrowInput>],
+    sources: &[Arc<DuckDBSource>],
+) -> Result<Vec<(PyStr, Arc<dyn CallerTable>)>, Refusal> {
     let mut tables: Vec<(PyStr, Arc<dyn CallerTable>)> = Vec::new();
     for input in inputs {
         match (&input.name, &input.table) {
             (Value::Str(name), Value::Table(table)) if !name.is_empty() => {
                 tables.push((name.clone(), table.0.clone()));
             }
-            _ => return Err(refuse("EXECUTION_ACCESS")),
+            _ => return Err(("EXECUTION_ACCESS", None)),
         }
     }
-    // One input per relation name that the statement reads, matched by name.
-    let repeated = (tables.iter().enumerate())
-        .any(|(k, (name, _))| tables[..k].iter().any(|(other, _)| other == name));
     let named = |key: &str| tables.iter().any(|(name, _)| name.as_str() == Some(key));
-    let keys = |name: &PyStr| facts.sources.iter().any(|s| name.as_str() == Some(&s.key));
-    if repeated
-        || !tables.iter().all(|(name, _)| keys(name))
-        || !facts.sources.iter().all(|source| named(&source.key))
-    {
-        return Err(refuse("DUCKDB_ARROW_SCHEMA"));
+    if let Some(source) = sources.iter().find(|source| !named(&source.key)) {
+        let premise = broken(&source.key, PremiseSubject::Relation, None);
+        return Err(("DUCKDB_ARROW_RELATION_MISSING", Some(Arc::new(premise))));
     }
-    if isolation.text() != Some("stable") {
-        return Err(refuse("EXECUTION_ISOLATION"));
+    let other = tables.iter().enumerate().find(|(k, (name, _))| {
+        tables[..*k].iter().any(|(earlier, _)| earlier == name)
+            || !sources.iter().any(|s| name.as_str() == Some(&s.key))
+    });
+    if let Some((_, (name, _))) = other {
+        let premise = name
+            .as_str()
+            .map(|name| broken(name, PremiseSubject::Relation, None));
+        return Err(("DUCKDB_ARROW_SCHEMA", premise.map(Arc::new)));
     }
-    let limits = limits.verified().map_err(|e| refused(&e))?;
-    if let Some((code, detail)) = _pyarrow() {
-        return Err(Box::new(failure(code, Some(detail), None, None, None)));
-    }
-    match capture(&tables, &facts.sources).map_err(|e| refused(&e))? {
-        Ok(owned) => Ok(DuckDBAttempt::new(facts, owned, arguments, limits)),
-        Err(detail) => Err(refuse(detail)),
-    }
+    Ok(tables)
 }
 
 /// The package's replacement-scan settings: off by construction, `_session` omits them (R-W9-32).
@@ -803,6 +1038,8 @@ pub struct DuckState {
     pub cancel_sent: bool,
     pub cancel_observed: bool,
     pub session_id: Option<String>,
+    /// The declared fact of the data that ended the attempt.
+    pub failed_premise: Option<FailedPremise>,
 }
 
 type Shared = Arc<Mutex<DuckState>>;
@@ -906,6 +1143,10 @@ pub struct DuckDBAttempt {
     pub _capture: Mutex<Option<Vec<RecordBatch>>>,
     pub _arguments: Vec<PyValue>,
     pub limits: pietto_exec::_project::project_execution::ExecutionLimits,
+    pub resources: Resources,
+    /// The rules that an attempt of `check()` runs in place of its statement; `_capture` then has
+    /// the sources of each rule's count, and of its rows where samples are asked.
+    pub(crate) checks: Option<Arc<Rules>>,
     pub _sql: String,
     pub attempt: String,
     /// `_gate` and the instance state.
@@ -945,6 +1186,7 @@ impl DuckDBAttempt {
         capture: Vec<RecordBatch>,
         arguments: Vec<PyValue>,
         limits: pietto_exec::_project::project_execution::ExecutionLimits,
+        resources: Resources,
     ) -> Self {
         Self {
             _sql: facts.sql.clone(),
@@ -952,6 +1194,8 @@ impl DuckDBAttempt {
             _capture: Mutex::new(Some(capture)),
             _arguments: arguments,
             limits,
+            resources,
+            checks: None,
             attempt: pietto_jobs::_project::project_job_workspace::uuid4_hex(),
             state: Arc::new(Mutex::new(DuckState {
                 interrupt: None,
@@ -976,6 +1220,7 @@ impl DuckDBAttempt {
                 cancel_sent: false,
                 cancel_observed: false,
                 session_id: None,
+                failed_premise: None,
             })),
             _batches: Mutex::new(None),
             #[cfg(feature = "duckdb")]
@@ -1041,6 +1286,10 @@ impl DuckDBAttempt {
         if profile != engine {
             return Err(execution_error("DUCKDB_DRIVER_PROFILE"));
         }
+        let sized = self.resources.settings();
+        for ([name, _], value, _) in &sized {
+            (connection.execute(&format!("SET {name} = {value}"))).map_err(context)?;
+        }
         for setting in patched("_duckdb.SETTINGS", SETTINGS)
             .iter()
             .filter(|s| !PACKAGE_SETTINGS.contains(&s[0]))
@@ -1061,10 +1310,26 @@ impl DuckDBAttempt {
                 && found(name).is_none_or(|row| row[1] != value.map_or(Sql::None, text))
         };
         let read_back: &'static [(&str, Option<&str>)] = &READ_BACK;
-        if patched("_duckdb.READ_BACK", read_back).iter().any(differs) {
+        let resized = (sized.iter())
+            .flat_map(|(names, _, value)| names.map(|name| (name, Some(value.as_str()))))
+            .any(|setting| differs(&setting));
+        if resized || patched("_duckdb.READ_BACK", read_back).iter().any(differs) {
             return Err(execution_error("DUCKDB_SESSION_CONTEXT"));
         }
+        if self.checks.is_some() {
+            return Ok(()); // each statement registers its own sources
+        }
         let capture = lock(&self._capture).clone().unwrap_or_default();
+        self._register(connection, &capture)
+    }
+    /// The captures of one statement as the relations that it reads.
+    #[cfg(feature = "duckdb")]
+    fn _register(
+        &self,
+        connection: &pietto_drivers::duckdb::Connection,
+        capture: &[RecordBatch],
+    ) -> Result<(), Box<Raised>> {
+        let context = |_| execution_error("DUCKDB_SESSION_CONTEXT");
         for (position, table) in (0_i64..).zip(capture) {
             #[cfg(test)]
             tests::seam("register", connection);
@@ -1076,12 +1341,247 @@ impl DuckDBAttempt {
                     hook(connection).map_err(context)?;
                 }
             }
-            (connection.register(&name, table)).map_err(context)?;
+            (connection.register(&name, table.clone())).map_err(context)?;
             lock(&self.state).registered += 1;
         }
         Ok(())
     }
-    /// py: line 446: the session, then the statement until its reader is ready.
+    /// The rules of `check()` in turn, each statement over its own part of the one capture.
+    #[cfg(feature = "duckdb")]
+    fn _checks(&self, run: &Rules) -> Result<(), Box<Raised>> {
+        let capture = (lock(&self._capture).clone()).ok_or_else(|| finished("sql"))?;
+        let slot = lock(&self._connection);
+        let connection = slot.as_ref().ok_or_else(|| finished("sql"))?;
+        let (mut known, mut bytes) = (Facts::new(), 0);
+        run.run(
+            &mut (),
+            |(), _, statement, most| {
+                self._checkpoint()?;
+                let (facts, part) = (&*statement.facts, &capture[statement.places.clone()]);
+                self._register(connection, part)?;
+                if statement.query {
+                    self._nulls(&facts.sources, part)?;
+                    self._values(&facts.sources, part, &mut known)?;
+                    self._keys(connection, &facts.sources, part, &mut known)?;
+                }
+                self._lists(connection, facts)?;
+                let rows = self._sampled(connection, facts, most, &mut bytes)?;
+                self._release(connection)?;
+                Ok(rows)
+            },
+            || {
+                Box::new(Raised::new(
+                    crate::execution::_errors::RESULT_ERROR,
+                    "DUCKDB_RESULT_CHECK",
+                ))
+            },
+            |(), rule, _, error| {
+                let failure = rule_failure(&error, false, rule);
+                let resumed = self._release(connection).and_then(|()| self._checkpoint());
+                match failure {
+                    Some(mut failure) if resumed.is_ok() => {
+                        failure.premise = lock(&self.state).failed_premise.take().map(Arc::new);
+                        Ok(failure)
+                    }
+                    _ => Err(error),
+                }
+            },
+        )
+    }
+    /// At most `most` rows of a rule's statement, whose sizes add up in `bytes`.
+    #[cfg(feature = "duckdb")]
+    fn _sampled(
+        &self,
+        connection: &pietto_drivers::duckdb::Connection,
+        facts: &DuckDBExecutionFacts,
+        most: usize,
+        bytes: &mut i64,
+    ) -> Result<Vec<Vec<pietto_drivers::Value>>, Box<Raised>> {
+        let raised = |error| duck_raised(&error);
+        let size = usize::try_from(self.limits.batch_rows).unwrap_or(most);
+        (connection.open_reader(&facts.sql, &[], size.min(most))).map_err(raised)?;
+        lock(&self.state).reader = true;
+        let mut rows = Vec::new();
+        while rows.len() < most
+            && let Some(batch) = connection.read_next_batch().map_err(raised)?
+        {
+            self._checkpoint()?;
+            *bytes += i64::try_from(duckdb_result::nbytes(&batch)).unwrap_or(i64::MAX);
+            if *bytes > self.limits.max_bytes {
+                return Err(execution_error("EXECUTION_RESOURCE_LIMIT"));
+            }
+            let batch = batch.slice(0, batch.num_rows().min(most - rows.len()));
+            rows.extend(sampled(&batch, facts));
+        }
+        Ok(rows)
+    }
+    /// Closes the reader of a rule's statement and takes back the captures that it read.
+    #[cfg(feature = "duckdb")]
+    fn _release(&self, connection: &pietto_drivers::duckdb::Connection) -> Result<(), Box<Raised>> {
+        let raised = |error| duck_raised(&error);
+        connection.close_reader().map_err(raised)?;
+        lock(&self.state).reader = false;
+        let registered = lock(&self.state).registered;
+        for position in (0_i64..).take(registered) {
+            let name = pietto_emit::_project::project_duckdb_sql::relation(position);
+            connection.unregister(&name).map_err(raised)?;
+        }
+        lock(&self.state).registered = 0;
+        Ok(())
+    }
+    /// The fields without `None` on which a rule's statement relies: [`capture`] of `check()` lets
+    /// their NULLs pass, for they are that rule's failure and no other's.
+    #[cfg(feature = "duckdb")]
+    fn _nulls(
+        &self,
+        sources: &[Arc<DuckDBSource>],
+        capture: &[RecordBatch],
+    ) -> Result<(), Box<Raised>> {
+        for (source, table) in sources.iter().zip(capture) {
+            for (field, column) in source.fields.iter().zip(table.columns()) {
+                if field.nullable || column.null_count() == 0 {
+                    continue;
+                }
+                let subject = PremiseSubject::Field(field.column.clone());
+                let count = i64::try_from(column.null_count()).ok();
+                lock(&self.state).failed_premise = Some(broken(&source.key, subject, count));
+                return Err(execution_error("DUCKDB_SOURCE_NULL"));
+            }
+        }
+        Ok(())
+    }
+    /// The domains of the columns that a rule's query reads: [`capture`] of `check()` lets each
+    /// value pass, for the fixed statements count the values outside.
+    #[cfg(feature = "duckdb")]
+    fn _values(
+        &self,
+        sources: &[Arc<DuckDBSource>],
+        capture: &[RecordBatch],
+        known: &mut Facts<DuckDBSourceField>,
+    ) -> Result<(), Box<Raised>> {
+        let premise = |failed| std::mem::replace(&mut lock(&self.state).failed_premise, failed);
+        for (source, table) in sources.iter().zip(capture) {
+            for (field, column) in source.fields.iter().zip(table.columns()) {
+                // Each source numbers the columns of its relation for itself.
+                let asked = Asked::Values(DuckDBSourceField {
+                    number: 0,
+                    ..DuckDBSourceField::clone(field)
+                });
+                once(known, (source.key.clone(), asked), premise, || {
+                    if _admitted(field, std::slice::from_ref(column))? {
+                        return Ok(());
+                    }
+                    let subject = PremiseSubject::Field(field.column.clone());
+                    lock(&self.state).failed_premise = Some(broken(&source.key, subject, None));
+                    Err(execution_error("DUCKDB_SOURCE_VALUES"))
+                })?;
+            }
+        }
+        Ok(())
+    }
+    /// Each key on which the statement relies, once for each input and its columns, before the
+    /// statement reads the captures.
+    #[cfg(feature = "duckdb")]
+    fn _keys(
+        &self,
+        connection: &pietto_drivers::duckdb::Connection,
+        sources: &[Arc<DuckDBSource>],
+        capture: &[RecordBatch],
+        known: &mut Facts<DuckDBSourceField>,
+    ) -> Result<(), Box<Raised>> {
+        use pietto_drivers::Value as Sql;
+        let premise = |failed| std::mem::replace(&mut lock(&self.state).failed_premise, failed);
+        for ((position, source), table) in (0_i64..).zip(sources).zip(capture) {
+            for key in &source.unique {
+                let fields: Vec<&DuckDBSourceField> = (key.iter())
+                    .filter_map(|number| source.fields.iter().find(|f| f.number == *number))
+                    .map(Arc::as_ref)
+                    .collect();
+                let columns: Vec<String> = fields.iter().map(|f| f.column.clone()).collect();
+                let relation = pietto_emit::_project::project_duckdb_sql::relation(position);
+                once(
+                    known,
+                    (source.key.clone(), Asked::Key(columns.clone())),
+                    premise,
+                    || {
+                        let mut repeated = Some(0_i64);
+                        let parts = key_parts(table, key, self.resources.memory_bytes);
+                        for check in key_checks(&relation, key, parts) {
+                            let found = connection.fetchall(&check).map_err(|e| duck_raised(&e))?;
+                            let count = match found.first().and_then(|row| row.first()) {
+                                Some(Sql::Int(count)) => {
+                                    count.decimal_unlimited().parse::<i64>().ok()
+                                }
+                                _ => None,
+                            };
+                            repeated = (repeated.zip(count))
+                                .and_then(|(sum, count)| sum.checked_add(count));
+                        }
+                        if repeated == Some(0) {
+                            return Ok(());
+                        }
+                        let premise = broken(&source.key, PremiseSubject::Key(columns), repeated);
+                        lock(&self.state).failed_premise = Some(premise);
+                        Err(execution_error("DUCKDB_SOURCE_UNIQUE"))
+                    },
+                )?;
+            }
+        }
+        Ok(())
+    }
+    /// Refuses a statement whose lists may take more memory than its `memory_bytes`, which do not
+    /// count them: DuckDB copies the list of each row where it joins and returns the row, up to
+    /// [`VECTOR_ROWS`] rows at a time on each thread, and Arrow copies them again.
+    #[cfg(feature = "duckdb")]
+    fn _lists(
+        &self,
+        connection: &pietto_drivers::duckdb::Connection,
+        facts: &DuckDBExecutionFacts,
+    ) -> Result<(), Box<Raised>> {
+        let raised = |error| duck_raised(&error);
+        let held = VECTOR_ROWS * self.resources.threads;
+        let bound = self.resources.memory_bytes / LIST_COPIES;
+        let mut most: i64 = 0;
+        for (statement, parameters, carried) in &facts.list_sizes {
+            // A stage that collects none mostly needs no statement: its lists are no larger than
+            // the largest collected.
+            if *carried > 0 && most.saturating_mul(held * carried) <= bound {
+                continue;
+            }
+            self._checkpoint()?;
+            let [sum, max] = ["sum", "max"].map(|total| {
+                format!(
+                    "CAST(least(coalesce({total}(\"n\"), 0), {}) AS BIGINT)",
+                    i64::MAX
+                )
+            });
+            // Without the OFFSET DuckDB drops the LIMIT over some JOINs (`NO_BOUND` in pietto-emit).
+            let sql = format!("SELECT {sum}, {max} FROM ({statement} LIMIT {held} OFFSET 0)");
+            let params = (parameters.iter())
+                .map(|parameter| {
+                    let place = facts.placeholders.iter().position(|p| p == parameter);
+                    let value = place.and_then(|place| self._arguments.get(place));
+                    param(value.ok_or_else(|| finished("sql"))?)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            connection.open_reader(&sql, &params, 1).map_err(raised)?;
+            let batch = connection.read_next_batch().map_err(raised)?;
+            connection.close_reader().map_err(raised)?;
+            let read = |i: usize| {
+                let sizes = batch.as_ref()?.column(i).as_primitive_opt::<Int64Type>()?;
+                sizes.iter().next().flatten()
+            };
+            most = most.max(read(1).unwrap_or(i64::MAX));
+            if read(0).is_none_or(|bytes| bytes > bound) {
+                return Err(Box::new(Raised::new(
+                    ("_duckdb", "OutOfMemoryException"),
+                    "the lists of the rows held at one time",
+                )));
+            }
+        }
+        Ok(())
+    }
+    /// py: line 446: the session, the key checks, then the statement until its reader is ready.
     ///
     /// # Errors
     /// `EXECUTION_REUSE` (the attempt untouched), or what failed, after `_failed`.
@@ -1127,12 +1627,36 @@ impl DuckDBAttempt {
             {
                 self._session()?;
                 lock(&self.state).session_id = Some(self.attempt.clone());
-                phase = "query";
+                phase = "source";
                 {
                     let mut s = lock(&self.state);
                     checkpoint_locked(&mut s, &self.state, self.limits.seconds)?;
                     s.running = true;
-                    s.transaction = "UNKNOWN";
+                }
+                if let Some(run) = &self.checks {
+                    phase = "query";
+                    lock(&self.state).transaction = "UNKNOWN";
+                    self._checks(run)?;
+                    {
+                        let mut s = lock(&self.state);
+                        s.running = false;
+                        s.transaction = "COMMIT_ACK";
+                    }
+                    return self._complete(&mut phase);
+                }
+                {
+                    let capture = (lock(&self._capture).clone()).ok_or_else(|| finished("sql"))?;
+                    let slot = lock(&self._connection);
+                    let connection = slot.as_ref().ok_or_else(|| finished("sql"))?;
+                    self._keys(connection, &self.facts.sources, &capture, &mut Facts::new())?;
+                }
+                phase = "query";
+                self._checkpoint()?;
+                lock(&self.state).transaction = "UNKNOWN";
+                {
+                    let slot = lock(&self._connection);
+                    let connection = slot.as_ref().ok_or_else(|| finished("sql"))?;
+                    self._lists(connection, &self.facts)?;
                 }
                 let params = (self._arguments.iter().map(param)).collect::<Result<Vec<_>, _>>()?;
                 // The statement runs until its reader ends or is closed. A sort or a grouping
@@ -1162,7 +1686,7 @@ impl DuckDBAttempt {
     /// statement's auto-commit transaction has ended.
     ///
     /// # Errors
-    /// The reader's error (`OSError`).
+    /// The reader's error.
     #[cfg(feature = "duckdb")]
     pub fn _read(&self) -> Result<Option<RecordBatch>, Box<Raised>> {
         loop {
@@ -1218,7 +1742,7 @@ impl DuckDBAttempt {
             self.open()?;
         }
         let mut phase = "query";
-        let result = (|| {
+        let result = (|| -> Result<_, Box<Raised>> {
             self._checkpoint()?;
             #[cfg(feature = "duckdb")]
             if let Some(batch) = self._read()? {
@@ -1240,24 +1764,29 @@ impl DuckDBAttempt {
                 })?;
                 return Ok(Some(Arc::new(batches.deliver(bound)?)));
             }
-            self._checkpoint()?;
-            if !self._claim_terminal("COMPLETE") {
-                return Err(execution_error("EXECUTION_CANCELED"));
-            }
-            {
-                let mut s = lock(&self.state);
-                s.source = "EOF";
-                s.delivery = "COMPLETE";
-            }
-            phase = "finalization";
-            self._finish();
-            let s = lock(&self.state);
-            if s.primary.is_some() || !s.cleanup_errors.is_empty() {
-                return Err(execution_error("EXECUTION_FINALIZATION"));
-            }
+            self._complete(&mut phase)?;
             Ok(None)
         })();
         result.inspect_err(|error| self._failed(error, phase))
+    }
+    /// The end of an attempt whose statements were read to their end.
+    fn _complete(&self, phase: &mut &'static str) -> Result<(), Box<Raised>> {
+        self._checkpoint()?;
+        if !self._claim_terminal("COMPLETE") {
+            return Err(execution_error("EXECUTION_CANCELED"));
+        }
+        {
+            let mut s = lock(&self.state);
+            s.source = "EOF";
+            s.delivery = "COMPLETE";
+        }
+        *phase = "finalization";
+        self._finish();
+        let s = lock(&self.state);
+        if s.primary.is_some() || !s.cleanup_errors.is_empty() {
+            return Err(execution_error("EXECUTION_FINALIZATION"));
+        }
+        Ok(())
     }
     /// py: line 544
     pub fn _failed(&self, error: &Raised, phase: &str) {
@@ -1269,9 +1798,7 @@ impl DuckDBAttempt {
             }
             let interrupted =
                 s.driver && error.module == "_duckdb" && error.name == "InterruptException";
-            // A batch read raises every DuckDB error as OSError, an interrupt too.
-            let read = error.module == "builtins" && error.name == "OSError" && phase == "query";
-            if s.cancel_sent && (interrupted || read) {
+            if s.cancel_sent && interrupted {
                 s.cancel_observed = true;
             }
             if s.source != "EOF" {
@@ -1426,6 +1953,7 @@ impl DuckDBAttempt {
             cancel_requested: s.cancel_requested,
             cancel_sent: s.cancel_sent,
             cancel_observed: s.cancel_observed,
+            notes: Vec::new(),
         }
     }
 }
@@ -1436,16 +1964,44 @@ impl DuckDBAttempt {
 #[cfg(all(test, feature = "duckdb"))]
 mod tests {
     use super::*;
-    use arrow_array::Int64Array;
+    use arrow_array::{BooleanArray, Decimal128Array, Float64Array, Int64Array, StringArray};
     use pietto_drivers::Value as Sql;
     use pietto_drivers::duckdb::Connection;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     type Rows = Vec<Vec<Sql>>;
 
     thread_local! {
         /// Each point the attempt passed: (point, E or the settings, K).
         static SEEN: RefCell<Vec<(&'static str, Rows, Vec<Rows>)>> = const { RefCell::new(Vec::new()) };
+        /// A statement that the next `prelock` runs in the session.
+        static MEDDLED: Cell<Option<&'static str>> = const { Cell::new(None) };
+    }
+
+    #[test]
+    fn a_decimal_value_outside_its_declared_bounds_is_not_admitted() {
+        let admitted = |bounds, values: Vec<Option<i128>>| {
+            let field = DuckDBSourceField {
+                number: 0,
+                column: "cost".to_owned(),
+                tag: "Decimal".to_owned(),
+                nullable: true,
+                bounds: None,
+                max_characters: None,
+                decimal: Some((12, 2)),
+                decimal_bounds: bounds,
+            };
+            let column = Decimal128Array::from(values)
+                .with_precision_and_scale(12, 2)
+                .unwrap();
+            _admitted(&field, &[Arc::new(column)]).unwrap()
+        };
+        let all = vec![Some(-1), None, Some(0), Some(500)];
+        assert!(admitted((None, None), all.clone()));
+        assert!(admitted((Some(-1), Some(500)), all.clone()));
+        assert!(!admitted((Some(0), None), all.clone()));
+        assert!(!admitted((None, Some(499)), all));
+        assert!(admitted((Some(0), Some(0)), vec![None, None]));
     }
 
     // `_pietto_execution_duckdb_native_cases.{E_SQL, SETTINGS_SQL, K_SQL}`.
@@ -1466,8 +2022,9 @@ mod tests {
     const COLLATIONS: &str = "144";
     /// R-W9-32: settings the Python package registers; a Rust-owned engine has neither.
     const PACKAGE: [&str; 2] = ["python_enable_replacements", "python_scan_all_frames"];
-    /// `_pietto_execution_duckdb_native_oracle.READ_BACK`: the 36 rows 0.2.3 reads back.
-    const READ_BACK: [(&str, Option<&str>); 36] = [
+    /// `_pietto_execution_duckdb_native_oracle.READ_BACK`: the 32 rows that every attempt reads
+    /// back alike.
+    const READ_BACK: [(&str, Option<&str>); 32] = [
         ("allow_community_extensions", Some("false")),
         ("allow_extension_repositories", Some("forbidden")),
         ("allow_persistent_secrets", Some("false")),
@@ -1481,11 +2038,9 @@ mod tests {
         ("enable_progress_bar", Some("false")),
         ("enable_progress_bar_print", Some("false")),
         ("max_temp_directory_size", Some("0 bytes")),
-        ("memory_limit", Some("1.0 GiB")),
         ("python_enable_replacements", Some("false")),
         ("python_scan_all_frames", Some("false")),
         ("temp_directory", Some("")),
-        ("threads", Some("1")),
         ("enable_external_access", Some("false")),
         ("lock_configuration", Some("true")),
         ("allowed_configs", Some("[]")),
@@ -1502,8 +2057,6 @@ mod tests {
         ("logging_sink", Some("memory")),
         ("access_mode", Some("automatic")),
         ("default_collation", Some("")),
-        ("worker_threads", Some("1")),
-        ("max_memory", Some("1.0 GiB")),
     ];
 
     /// The probe's hooks: `prelock` (before `SET enable_external_access`) reads E and the
@@ -1517,27 +2070,257 @@ mod tests {
         };
         let k = K_SQL.iter().map(|sql| read(sql)).collect();
         SEEN.with(|seen| seen.borrow_mut().push((point, facts, k)));
+        if let Some(sql) = MEDDLED.take() {
+            connection.execute(sql).expect(sql);
+        }
     }
 
     fn text(value: &str) -> Sql {
         Sql::Str(PyStr::from(value))
     }
 
+    /// A capture of the columns of the declared key `"c5", "c7"`.
+    fn keyed(rows: &[(Option<f64>, Option<&str>)]) -> RecordBatch {
+        let first: Float64Array = rows.iter().map(|row| row.0).collect();
+        let second: StringArray = rows.iter().map(|row| row.1).collect();
+        RecordBatch::try_from_iter([
+            ("c5", Arc::new(first) as ArrayRef),
+            ("c7", Arc::new(second)),
+        ])
+        .expect("batch")
+    }
+
+    /// The key of `rows`, checked as if `count` of them had no NULL in it.
+    fn repeats(rows: &[(Option<f64>, Option<&str>)], parts: usize) -> Vec<Vec<Vec<Sql>>> {
+        let connection = Connection::connect(":memory:").expect("connect");
+        (connection.register("pietto_arrow_1", keyed(rows))).expect("register");
+        key_checks("pietto_arrow_1", &[5, 7], parts)
+            .map(|check| connection.fetchall(&check).expect(&check))
+            .collect()
+    }
+
     #[test]
-    fn the_session_reads_back_what_0_2_3_sets() {
+    fn a_key_check_counts_the_repeated_keys_of_the_rows_without_a_null() {
+        let one: Vec<String> = key_checks("pietto_arrow_1", &[5, 7], 1).collect();
+        assert_eq!(
+            one,
+            [
+                "SELECT count(*) FROM (SELECT 1 FROM temp.main.\"pietto_arrow_1\" \
+             WHERE \"c5\" IS NOT NULL AND \"c7\" IS NOT NULL GROUP BY \"c5\", \"c7\" \
+             HAVING count(*) > 1) AS \"d\""
+            ]
+        );
+    }
+
+    /// 2 GiB of memory by default, of which each statement takes at most half.
+    #[test]
+    fn the_parts_of_a_key_follow_the_bytes_of_its_values() {
+        const ROWS: usize = 8 * 1024 * 1024;
+        let parts = |values: ArrayRef, columns: usize, memory: i64| {
+            let names: Vec<String> = (0..columns).map(|n| format!("c{n}")).collect();
+            let table = names.iter().map(|name| (name, Arc::clone(&values)));
+            let table = RecordBatch::try_from_iter(table).expect("batch");
+            let key: Vec<i64> = (0_i64..).take(columns).collect();
+            key_parts(&table, &key, memory)
+        };
+        let ints = || Arc::new(Int64Array::from(vec![0; ROWS])) as ArrayRef;
+        assert_eq!(parts(ints(), 1, 2 * GIB), 1);
+        assert_eq!(parts(ints(), 5, 2 * GIB), 2);
+        assert_eq!(parts(ints(), 5, GIB), 3);
+        let nulls = arrow_array::new_null_array(&DataType::Int64, ROWS);
+        assert_eq!(parts(nulls, 5, GIB), 1);
+        // Two values of a Bool, whatever the rows; 2^24 of 24 of them.
+        let bools = || Arc::new(BooleanArray::from(vec![true; ROWS])) as ArrayRef;
+        assert_eq!(parts(bools(), 1, GIB), 1);
+        assert_eq!(parts(bools(), 24, GIB), 7);
+        assert_eq!(parts(ints().slice(0, 0), 1, GIB), 1);
+    }
+
+    #[test]
+    fn a_key_of_more_rows_is_checked_in_parts_that_hold_every_row_of_a_key() {
+        let texts: Vec<String> = (0..100).map(|i| format!("k{i}")).collect();
+        let mut rows: Vec<_> = (texts.iter())
+            .map(|text| (Some(0.0), Some(text.as_str())))
+            .chain([(None, Some("k1")), (None, Some("k1")), (Some(1.0), None)])
+            .collect();
+        let zero = vec![vec![Sql::Int(0.into())]];
+        assert_eq!(repeats(&rows, 5), vec![zero.clone(); 5]);
+        // Whichever part a key is in, one part finds the key that repeats, `-0.0` as `0.0`.
+        for text in &texts {
+            rows.push((Some(-0.0), Some(text)));
+            let found = repeats(&rows, 5);
+            assert_eq!(
+                found.iter().filter(|part| **part != zero).count(),
+                1,
+                "{text}"
+            );
+            rows.pop();
+        }
+        // The counts of the parts add up to the keys that repeat.
+        rows.extend(texts.iter().map(|text| (Some(-0.0), Some(text.as_str()))));
+        let counted = |part: &Vec<Vec<Sql>>| match &part[0][0] {
+            Sql::Int(n) => n.decimal_unlimited().parse::<i64>().expect("a count"),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(repeats(&rows, 5).iter().map(counted).sum::<i64>(), 100);
+    }
+
+    /// What the caller may ask for: the default of a statement's own thread count, and each
+    /// value up to its ceiling, `memory_bytes` in whole GiB.
+    #[test]
+    fn resources_are_whole_numbers_up_to_the_ceilings() {
+        let of = |input: Value, memory: Value, threads: Value| {
+            let given = DuckDBArrowResources {
+                input_bytes: input,
+                memory_bytes: memory,
+                threads,
+            };
+            Resources::of(Some(&given), 1).map(|r| (r.input_bytes, r.memory_bytes, r.threads))
+        };
+        let int = |n: i64| Value::Int(n.into());
+        const NONE: Value = Value::None;
+        let default = (GIB, 2 * GIB, 1);
+        assert_eq!(of(NONE, NONE, NONE), Some(default));
+        let absent = Resources::of(None, 4).unwrap();
+        assert_eq!(
+            (absent.input_bytes, absent.memory_bytes, absent.threads),
+            (GIB, 2 * GIB, 4)
+        );
+        assert_eq!(
+            of(
+                int(INPUT_BYTES_CEILING),
+                int(MEMORY_BYTES_CEILING),
+                int(THREADS_CEILING)
+            ),
+            Some((INPUT_BYTES_CEILING, MEMORY_BYTES_CEILING, THREADS_CEILING))
+        );
+        assert_eq!(of(int(1), int(GIB), int(1)), Some((1, GIB, 1)));
+        for bad in [int(0), int(-1), Value::Bool(true), Value::Float(4.0)] {
+            assert_eq!(of(bad.clone(), NONE, NONE), None, "input_bytes {bad:?}");
+            assert_eq!(of(NONE, bad.clone(), NONE), None, "memory_bytes {bad:?}");
+            assert_eq!(of(NONE, NONE, bad.clone()), None, "threads {bad:?}");
+        }
+        assert_eq!(of(int(INPUT_BYTES_CEILING + 1), NONE, NONE), None);
+        assert_eq!(of(NONE, int(MEMORY_BYTES_CEILING + GIB), NONE), None);
+        assert_eq!(of(NONE, int(3 * GIB / 2), NONE), None);
+        assert_eq!(of(NONE, NONE, int(THREADS_CEILING + 1)), None);
+    }
+
+    /// Columns that one 32-bit array cannot hold keep their values and NULLs in 64-bit offsets,
+    /// and DuckDB reads them as the types it reads the short ones as.
+    #[test]
+    fn a_long_text_or_bytes_column_is_copied_with_64_bit_offsets() {
+        use arrow_array::{BinaryArray, LargeBinaryArray, LargeStringArray, StringArray};
+        let values = [Some("ab"), None, Some(""), Some("c\u{e9}")];
+        let text_chunks: Vec<ArrayRef> = vec![
+            Arc::new(StringArray::from(values.to_vec()).slice(1, 3)),
+            Arc::new(StringArray::from(values.to_vec())),
+        ];
+        let bytes = values.map(|v| v.map(str::as_bytes));
+        let byte_chunks: Vec<ArrayRef> = vec![Arc::new(BinaryArray::from(bytes.to_vec()))];
+        assert!(_long(&text_chunks, 8).is_none(), "8 bytes are not above 8");
+        assert!(_long(&byte_chunks, 5).is_none());
+        let ints: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(vec![1]))];
+        assert!(_long(&ints, 0).is_none(), "only variable-length columns");
+        let long = [
+            _long(&text_chunks, 7).expect("long text"),
+            _long(&byte_chunks, 4).expect("long bytes"),
+        ];
+        let every: Vec<_> = values[1..].iter().chain(&values).copied().collect();
+        assert_eq!(long[0].as_string::<i64>(), &LargeStringArray::from(every));
+        assert_eq!(
+            long[1].as_binary::<i64>(),
+            &LargeBinaryArray::from(bytes.to_vec())
+        );
+        let connection = Connection::connect(":memory:").unwrap();
+        for (k, column) in long.into_iter().enumerate() {
+            let schema = Schema::new(vec![Field::new("c0", column.data_type().clone(), true)]);
+            let batch = RecordBatch::try_new(Arc::new(schema), vec![column]).unwrap();
+            connection.register(&format!("t{k}"), batch).unwrap();
+        }
+        assert_eq!(
+            connection
+                .fetchall(
+                    "SELECT typeof(t0.c0), t0.c0 || '|' FROM t0 WHERE t0.c0 >= 'b' \
+                     UNION ALL SELECT typeof(c0), CAST(octet_length(c0) AS VARCHAR) FROM t1 \
+                     WHERE c0 = 'ab'::BLOB"
+                )
+                .unwrap(),
+            [
+                ["VARCHAR", "c\u{e9}|"],
+                ["VARCHAR", "c\u{e9}|"],
+                ["BLOB", "2"]
+            ]
+            .map(|row| row.map(text).to_vec())
+        );
+    }
+
+    /// Every setting reads back at each value that `resources` may take, and the statement's own
+    /// thread count is the default.
+    #[test]
+    fn the_session_reads_back_what_it_sets() {
+        let whole = |gib: i64, threads: i64| DuckDBArrowResources {
+            input_bytes: Value::None,
+            memory_bytes: Value::Int((gib * GIB).into()),
+            threads: Value::Int(threads.into()),
+        };
+        for (given, of_statement, memory, threads) in [
+            (None, 1, "2.0 GiB", "1"),
+            (None, 4, "2.0 GiB", "4"),
+            (Some(whole(1, 4)), 1, "1.0 GiB", "4"),
+            (Some(whole(3, 2)), 4, "3.0 GiB", "2"),
+            (Some(whole(32, 16)), 4, "32.0 GiB", "16"),
+        ] {
+            let resources = Resources::of(given.as_ref(), of_statement).unwrap();
+            read_back(resources, memory, threads);
+        }
+    }
+
+    /// A limit that reads back as another than the attempt's own ends it before its statement.
+    #[test]
+    fn a_session_with_other_limits_is_refused() {
+        for sql in [
+            "SET memory_limit = '3GiB'",
+            "SET max_memory = '1GiB'",
+            "SET threads = 7",
+            "SET worker_threads = 7",
+        ] {
+            MEDDLED.set(Some(sql));
+            let attempt = three_rows(Resources::of(None, 4).unwrap());
+            let raised = attempt.__next__().expect_err(sql);
+            assert_eq!(raised.text, "DUCKDB_SESSION_CONTEXT", "{sql}");
+            assert_eq!(attempt.outcome().transaction, "NOT_STARTED", "{sql}");
+        }
+    }
+
+    /// An attempt over a source of three rows.
+    fn three_rows(resources: Resources) -> DuckDBAttempt {
         let _ = pietto_exec::_project::project_execution::PIN_CHECK.set(|_, _, _| Ok(()));
         let facts = DuckDBExecutionFacts {
             sources: Vec::new(),
             sql: r#"SELECT "c0" AS "id" FROM temp.main."pietto_arrow_0""#.to_owned(),
             result: vec![("id".to_owned(), "Int".to_owned(), false, None)],
+            elements: Default::default(),
+            list_sizes: Vec::new(),
             parameters: Vec::new(),
             placeholders: Vec::new(),
             counts: Vec::new(),
+            threads: 4,
         };
         let schema = Schema::new(vec![Field::new("c0", DataType::Int64, false)]);
         let table = Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef;
         let capture = vec![RecordBatch::try_new(Arc::new(schema), vec![table]).unwrap()];
-        let attempt = DuckDBAttempt::new(Arc::new(facts), capture, Vec::new(), Default::default());
+        DuckDBAttempt::new(
+            Arc::new(facts),
+            capture,
+            Vec::new(),
+            Default::default(),
+            resources,
+        )
+    }
+
+    fn read_back(resources: Resources, memory: &str, threads: &str) {
+        let attempt = three_rows(resources);
         while attempt.__next__().expect("the attempt delivers").is_some() {}
         let outcome = attempt.outcome();
         assert_eq!((outcome.rows, outcome.source.as_str()), (3, "EOF"));
@@ -1548,14 +2331,20 @@ mod tests {
             .map(|name| vec![text(name)])
             .collect();
         assert_eq!(seen[0].1, loaded, "E and the collations");
-        // `_settings`: dict(rows), then every row 0.2.3 reads back.
+        // `_settings`: dict(rows), then every row the session reads back.
         let settings = &seen[1].1;
         let found = |name: &str| {
             (settings.iter().rev())
                 .find(|row| row[0] == text(name))
                 .map(|row| row[1].clone())
         };
-        for (name, value) in READ_BACK {
+        let sized = [
+            ("memory_limit", Some(memory)),
+            ("max_memory", Some(memory)),
+            ("threads", Some(threads)),
+            ("worker_threads", Some(threads)),
+        ];
+        for (name, value) in READ_BACK.into_iter().chain(sized) {
             let want = (!PACKAGE.contains(&name)).then(|| value.map_or(Sql::None, text));
             assert_eq!(found(name), want, "setting {name}");
         }

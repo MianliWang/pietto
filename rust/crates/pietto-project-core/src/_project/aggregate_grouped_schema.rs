@@ -191,12 +191,14 @@ use indexmap::IndexMap;
 use pietto_ast::ast_nodes::{
     Ast, CallExpr, Definition, Expr, GroupByItem, Id, NameOrDotted, SelectItem,
 };
-use pietto_diag::errors::SourceLocation;
+use pietto_diag::errors::{Diagnostic, SourceLocation};
 use pietto_semantic::semantic::aggregates as agg;
+use pietto_semantic::semantic::expressions::{_reads_only_null, type_quantile_fraction};
+use pietto_semantic::semantic::grouping_sets;
 use pietto_semantic::semantic::model::{
     EffectiveNullability, RowSchema, TypeKind, ValueType, ValueTypeKind,
 };
-use pietto_semantic::semantic::window_input_analysis::computed_let_names;
+use pietto_semantic::semantic::typed_places::keep_typed;
 
 use crate::_project::let_scope_facts::{
     _RelationDefinition, ProjectLetScopeFactsReason, ProjectLetScopeFactsStatus,
@@ -217,6 +219,7 @@ use crate::_project::project_final_outputs::{
 use crate::_project::row_expression_type_facts::{
     admits_nested_key, build_project_row_expression_value_types,
     project_row_field_to_semantic_value_type, project_row_schema_to_semantic_row_schema,
+    type_unread_none,
 };
 use crate::py::{
     DefinitionOrValuesRelationDefEtcab6652 as OccDef, NameExprOrDottedNameExpr,
@@ -316,13 +319,36 @@ fn nullability_of(value: EffectiveNullability) -> ProjectRowFieldNullability {
         .expect("a project nullability of the same value")
 }
 
-fn builtin(name: &str) -> Arc<ProjectResolvedType> {
+fn builtin(value_type: &ValueType) -> Arc<ProjectResolvedType> {
     Arc::new(ProjectResolvedType {
-        name: name.to_owned(),
+        name: value_type.resolved_type.name.clone(),
         kind: ProjectResolvedTypeKind::Builtin,
         symbol: None,
         nested: None,
+        digits: value_type.column_digits(),
     })
+}
+
+/// The type of a value that a grouped query computes: an `enum` is the one of the input fields that
+/// have its name, and None where they are two of one name.
+fn computed_type(
+    value_type: &ValueType,
+    input_schema: &ProjectRowSchema,
+) -> Option<Arc<ProjectResolvedType>> {
+    let resolved = &value_type.resolved_type;
+    match resolved.kind {
+        TypeKind::Builtin => Some(builtin(value_type)),
+        TypeKind::Enum => {
+            let mut types = (input_schema
+                .fields
+                .values()
+                .map(|field| &field.resolved_type))
+            .filter(|of| of.kind == ProjectResolvedTypeKind::Enum && of.name == resolved.name);
+            let first = types.next()?;
+            types.all(|of| of == first).then(|| Arc::clone(first))
+        }
+        _ => None,
+    }
 }
 
 fn provenance(
@@ -449,7 +475,7 @@ impl ProjectComputedGroupKeyFact {
         check(
             field.name == binding.name
                 && field.field_def.is_none()
-                && *field.resolved_type == *builtin(&self.value_type.resolved_type.name)
+                && *field.resolved_type == *builtin(&self.value_type)
                 && field.nullability.value() == self.value_type.nullability.value()
                 && field.provenance.as_ref().is_some_and(|provenance| {
                     provenance.kind == ProjectRowFieldProvenanceKind::LetDerived
@@ -489,6 +515,13 @@ impl ProjectAnyGroupKeyFact {
             }
             _ => false,
         }
+    }
+}
+
+fn key_item(key: &ProjectAnyGroupKeyFact) -> Id<GroupByItem> {
+    match key {
+        ProjectAnyGroupKeyFact::ProjectGroupKeyFact(fact) => fact.item,
+        ProjectAnyGroupKeyFact::ProjectComputedGroupKeyFact(fact) => fact.item,
     }
 }
 
@@ -653,14 +686,16 @@ impl ProjectAggregateSelectedResult {
         {
             let value = &fact.expression_value_types[&fact.expression];
             check(
-                field.resolved_type.name == value.resolved_type.name
-                    && field.nullability.value() == value.nullability.value()
+                (field.is_untyped_none()
+                    || field.resolved_type.name == value.resolved_type.name
+                        && field.nullability.value() == value.nullability.value())
                     && provenance.location.as_deref() == Some(&*fact.location),
                 "Composition selected field must retain its final scalar type",
             )?;
         }
         check(
-            SCALAR_RESOLVED_TYPE_KINDS.contains(&field.resolved_type.kind),
+            SCALAR_RESOLVED_TYPE_KINDS.contains(&field.resolved_type.kind)
+                || field.is_untyped_none(),
             "Aggregate selected result requires a concrete type",
         )?;
         check(
@@ -753,7 +788,7 @@ impl ProjectGroupedSelectedResult {
             SCALAR_RESOLVED_TYPE_KINDS
         };
         check(
-            kinds.contains(&field.resolved_type.kind),
+            kinds.contains(&field.resolved_type.kind) || field.is_untyped_none(),
             "Grouped selected result requires a concrete type",
         )?;
         let kind = field.provenance.as_ref().map(|provenance| provenance.kind);
@@ -1483,7 +1518,12 @@ pub fn _build_project_group_key_schema_attempt(
                 Arc::new(ProjectRowField {
                     name: alias.unwrap_or_else(|| computed_key.field_identity()),
                     resolved_type: Arc::clone(&computed_key.key_field.resolved_type),
-                    nullability: computed_key.key_field.nullability,
+                    nullability: if grouping_sets::totalled(ast, group_by_clause, computed_key.item)
+                    {
+                        ProjectRowFieldNullability::Nullable
+                    } else {
+                        computed_key.key_field.nullability
+                    },
                     field_def: None,
                     provenance: provenance(
                         ProjectRowFieldProvenanceKind::DirectProjection,
@@ -1547,7 +1587,11 @@ pub fn _build_project_group_key_schema_attempt(
                     .or(selected_name)
                     .unwrap_or_else(|| field_identity.clone()),
                 resolved_type: Arc::clone(&input_field.resolved_type),
-                nullability: input_field.nullability,
+                nullability: if grouping_sets::totalled(ast, group_by_clause, key_item(key)) {
+                    ProjectRowFieldNullability::Nullable
+                } else {
+                    input_field.nullability
+                },
                 field_def: input_field.field_def,
                 provenance: provenance(
                     ProjectRowFieldProvenanceKind::DirectProjection,
@@ -2099,7 +2143,8 @@ pub fn _aggregate_grouped_selected_occurrences(
             continue;
         }
         let Some(fact) = fact.filter(|fact| {
-            SCALAR_RESOLVED_TYPE_KINDS.contains(&field.resolved_type.kind)
+            (SCALAR_RESOLVED_TYPE_KINDS.contains(&field.resolved_type.kind)
+                || field.is_untyped_none())
                 && (field.nullability != ProjectRowFieldNullability::Unknown
                     || is_composition(Some(fact)))
         }) else {
@@ -2231,6 +2276,7 @@ pub fn _build_project_aggregate_selected_result_attempt(
         && !parts
             .iter()
             .any(|&part| agg::is_semantic_aggregate_call(ast, part))
+        && !agg::is_constant_output(ast, expression)
     {
         return _failed_selected_result_attempt(Reason::InvalidAggregateOrGroupedOutput);
     }
@@ -2317,7 +2363,7 @@ pub fn _build_project_aggregate_selected_result_attempt(
         ) else {
             return _failed_selected_result_attempt(Reason::InvalidAggregateOrGroupedOutput);
         };
-        let value_type = match &key {
+        let mut value_type = match &key {
             ProjectAnyGroupKeyFact::ProjectComputedGroupKeyFact(key) => Arc::clone(&key.value_type),
             ProjectAnyGroupKeyFact::ProjectGroupKeyFact(key) => {
                 project_row_field_to_semantic_value_type(
@@ -2327,48 +2373,61 @@ pub fn _build_project_aggregate_selected_result_attempt(
                 )
             }
         };
+        let totalled = rel!(ast, definition, group_by_clause)
+            .is_some_and(|clause| grouping_sets::totalled(ast, clause, key_item(&key)));
+        if totalled {
+            Arc::make_mut(&mut value_type).nullability = EffectiveNullability::Nullable;
+        }
         values.insert(part, value_type);
     }
     let mut diagnostics = Vec::new();
     let relation_qualifier = qualifier(ast, definition);
-    let result_type = pietto_semantic::semantic::expressions::infer_row_expression(
+    let arguments = (analyses.iter())
+        .flat_map(|analysis| analysis.argument_value_types.clone())
+        .collect();
+    let result_type = infer_composition(
         ast,
         expression,
-        &RowSchema::default(),
+        Some(&relation_qualifier),
+        &arguments,
         &mut values,
         &mut diagnostics,
-        true,
-        Some(&relation_qualifier),
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        &[],
     );
-    if !diagnostics.is_empty()
-        || result_type.kind != ValueTypeKind::Known
-        || result_type.resolved_type.kind != TypeKind::Builtin
-    {
+    let untyped = result_type.kind == ValueTypeKind::Unknown
+        && _reads_only_null(ast, expression, &IndexMap::new());
+    let resolved_type = match untyped {
+        true => Some(builtin(&result_type)),
+        false => (result_type.kind == ValueTypeKind::Known)
+            .then(|| computed_type(&result_type, input_schema))
+            .flatten(),
+    };
+    let Some(mut resolved_type) = resolved_type.filter(|_| diagnostics.is_empty()) else {
         return _failed_selected_result_attempt(Reason::InvalidAggregateOrGroupedOutput);
-    }
+    };
     let location = _expression_location(ast, expression, fallback_path);
     let alias = ast
         .get(item)
         .alias
         .clone()
         .expect("an aggregate selection has its alias");
+    if untyped {
+        Arc::make_mut(&mut resolved_type).kind = ProjectResolvedTypeKind::Unknown;
+    }
     let field = Arc::new(ProjectRowField {
         name: alias.clone(),
-        resolved_type: builtin(&result_type.resolved_type.name),
-        nullability: nullability_of(result_type.nullability),
+        resolved_type,
+        nullability: if untyped {
+            ProjectRowFieldNullability::Nullable
+        } else {
+            nullability_of(result_type.nullability)
+        },
         field_def: None,
-        provenance: provenance(
-            ProjectRowFieldProvenanceKind::Aggregate,
-            upstream_symbol,
-            Arc::clone(&location),
-        ),
+        provenance: Some(Arc::new(ProjectRowFieldProvenance {
+            kind: ProjectRowFieldProvenanceKind::Aggregate,
+            symbol: Some(Arc::clone(upstream_symbol)),
+            location: Some(Arc::clone(&location)),
+            untyped_null: untyped,
+        })),
         result_role: ProjectRowResultRole::AggregateResult,
     });
     let analyses: Vec<Arc<ProjectAggregateExpressionAnalysis>> = analyses
@@ -2406,6 +2465,45 @@ pub fn _build_project_aggregate_selected_result_attempt(
     };
     must(result.__post_init__());
     selected_attempt(Some(Arc::new(result)), None, None, analyses)
+}
+
+/// The type of a composition over aggregates; `values` has the types of its aggregates and keys
+/// and gets those of its parts. A `round` of an `avg` rounds the exact mean, whose digits follow
+/// from the type of what is averaged, one of `arguments`. Of an output that is only None the answer is
+/// unknown, and `values` has the types of `type_unread_none`.
+pub fn infer_composition(
+    ast: &Ast,
+    expression: Expr,
+    relation_qualifier: Option<&str>,
+    arguments: &TypeMap,
+    values: &mut TypeMap,
+    diagnostics: &mut Vec<Arc<Diagnostic>>,
+) -> Arc<ValueType> {
+    values.extend(arguments.clone());
+    let result_type = pietto_semantic::semantic::expressions::infer_row_expression(
+        ast,
+        expression,
+        &RowSchema::default(),
+        values,
+        diagnostics,
+        true,
+        relation_qualifier,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        &[],
+    );
+    values.retain(|part, _| !arguments.contains_key(part));
+    if result_type.kind == ValueTypeKind::Unknown
+        && diagnostics.is_empty()
+        && _reads_only_null(ast, expression, &IndexMap::new())
+    {
+        type_unread_none(values);
+    }
+    result_type
 }
 
 /// py: `_project/aggregate_grouped_schema.py:1997`
@@ -2456,7 +2554,7 @@ pub fn _build_project_aggregate_call_analysis(
     let mut argument_values: TypeMap = IndexMap::new();
     for (position, &argument) in call_arguments.iter().enumerate() {
         if position == 1 && function_name == agg::QUANTILE_AGGREGATE_NAME {
-            // Its fraction is a Float literal (`quantile_fraction_diagnostic`).
+            // Its fraction is a literal or a parameter (`quantile_fraction_diagnostic`).
             argument_values.extend(build_project_row_expression_value_types(
                 ast,
                 &[argument],
@@ -2467,6 +2565,9 @@ pub fn _build_project_aggregate_call_analysis(
                 None,
                 None,
             ));
+            if let Some(argument_type) = &argument_type {
+                type_quantile_fraction(ast, argument, argument_type, &mut argument_values);
+            }
             continue;
         }
         let attempt = _project_aggregate_argument_type_attempt(
@@ -2507,23 +2608,16 @@ pub fn _build_project_aggregate_call_analysis(
         argument_attempt = Some(attempt);
     }
     if !order_expressions.is_empty() {
-        // A key reads the `let:` name of a field as that field, as in a single file. It reads no
-        // computed `let:`, which a compiled query refuses as a key.
+        // A key reads a `let:` name as its value, as in a single file.
         let lets = (let_scope_facts.status == ProjectLetScopeFactsStatus::Concrete)
-            .then_some(&let_scope_facts.binding_expressions);
-        let field_types = lets.map(|lets| {
-            let computed = computed_let_names(ast, lets);
-            let mut types = let_scope_facts.value_types.clone();
-            types.retain(|name, _| !computed.contains(name));
-            types
-        });
+            .then_some(let_scope_facts);
         let key_types = build_project_row_expression_value_types(
             ast,
             &order_expressions,
             input_schema,
             Some(&relation_qualifier),
-            field_types.as_ref(),
-            lets,
+            lets.map(|facts| &facts.value_types),
+            lets.map(|facts| &facts.binding_expressions),
             None,
             None,
         );
@@ -2548,26 +2642,37 @@ pub fn _build_project_aggregate_call_analysis(
             argument_type.as_deref(),
         ),
     };
-    let grouped = rel!(ast, definition, group_by_clause).is_some();
+    let clause = *rel!(ast, definition, group_by_clause);
+    let grouped = clause.is_some();
+    // The set of no key has its row also without a row of the input.
+    let sets = grouping_sets::sets_of(ast, clause);
+    let rows = grouped && sets.iter().all(|set| !set.is_empty());
     if let Some(value) = &result_type
         && agg::ORDERED_VALUE_AGGREGATE_NAMES.contains(&function_name.as_str())
     {
-        result_type = Some(agg::ordered_value_result(value, grouped));
+        result_type = Some(agg::ordered_value_result(value, rows));
     }
     let Some(result_type) = result_type.filter(|value| {
         value.kind == ValueTypeKind::Known && value.resolved_type.kind == TypeKind::Builtin
     }) else {
         return (None, Some(Reason::UnavailableAggregateOrGroupedFact));
     };
+    if (argument_type.as_deref())
+        .is_some_and(|value| agg::unknown_places_diagnostic(ast, call, value).is_some())
+    {
+        return (None, Some(Reason::InvalidAggregateOrGroupedOutput));
+    }
+    let result_type = agg::with_quantile_digits(ast, call, argument_type.as_deref(), result_type);
     let project_nullability = match result_type.nullability {
         EffectiveNullability::NonNull => ProjectRowFieldNullability::NonNull,
         EffectiveNullability::Nullable => ProjectRowFieldNullability::Nullable,
         _ => return (None, Some(Reason::UnavailableAggregateOrGroupedFact)),
     };
+    keep_typed(ast, call_expression, argument_type.as_ref(), &result_type);
     let location = _expression_location(ast, call_expression, fallback_path);
     let field = Arc::new(ProjectRowField {
         name: output_name.clone(),
-        resolved_type: builtin(&result_type.resolved_type.name),
+        resolved_type: builtin(&result_type),
         nullability: project_nullability,
         field_def: None,
         provenance: provenance(
@@ -2714,16 +2819,28 @@ pub fn _project_aggregate_argument_type(
     .clone()
 }
 
-/// `_check_inlined_argument(expression, value_type, [], None)`.
-fn checked_inlined(ast: &Ast, expression: Expr, value_type: &Arc<ValueType>) -> Arc<ValueType> {
-    pietto_semantic::semantic::expressions::_check_inlined_argument(
+/// A shared value can still type a sibling when one call fails. A
+/// concrete aggregate argument requires every use to have passed.
+fn checked_aggregate_argument(
+    ast: &Ast,
+    expression: Expr,
+    value_type: &Arc<ValueType>,
+) -> Arc<ValueType> {
+    use pietto_semantic::semantic::expressions::{_UNKNOWN_VALUE_TYPE, _check_inlined_argument};
+    let mut errors = Vec::new();
+    let checked = _check_inlined_argument(
         ast,
         expression,
         Arc::clone(value_type),
-        &mut Vec::new(),
+        &mut errors,
         None,
         None,
-    )
+    );
+    if errors.is_empty() {
+        checked
+    } else {
+        _UNKNOWN_VALUE_TYPE.clone()
+    }
 }
 
 /// py: `_project/aggregate_grouped_schema.py:2272`
@@ -2792,7 +2909,7 @@ pub fn _project_aggregate_argument_type_attempt(
         argument_type = let_scope_facts
             .value_types
             .get(name)
-            .map(|value_type| checked_inlined(ast, argument, value_type));
+            .map(|value_type| checked_aggregate_argument(ast, argument, value_type));
         effective_value_types = argument_type
             .iter()
             .map(|value_type| (argument, Arc::clone(value_type)))
@@ -2896,7 +3013,7 @@ pub fn _authored_value_types(
         let Some(value_type) = value_type else {
             continue;
         };
-        if checked_inlined(ast, node, &value_type).kind != value_type.kind {
+        if checked_aggregate_argument(ast, node, &value_type).kind != value_type.kind {
             return None;
         }
         types.insert(node, value_type);
@@ -3052,7 +3169,9 @@ pub fn _selected_key_identities(
 pub fn _selects_key_field(field: &Arc<ProjectRowField>, key: &ProjectAnyGroupKeyFact) -> bool {
     let key_field = key.key_field();
     field.resolved_type == key_field.resolved_type
-        && field.nullability == key_field.nullability
+        // A key that a grouping set totals may be None where the groups show it.
+        && (field.nullability == key_field.nullability
+            || field.nullability == ProjectRowFieldNullability::Nullable)
         && field.field_def == key_field.field_def
 }
 
@@ -3071,7 +3190,10 @@ pub fn _aggregate_field_fact_is_concrete_ready(
     fact: &ProjectAnyAggregateResultFact,
 ) -> bool {
     field.result_role == ProjectRowResultRole::AggregateResult
-        && field.resolved_type.kind == ProjectResolvedTypeKind::Builtin
+        && (matches!(
+            field.resolved_type.kind,
+            ProjectResolvedTypeKind::Builtin | ProjectResolvedTypeKind::Enum
+        ) || field.is_untyped_none())
         && (field.nullability != ProjectRowFieldNullability::Unknown || is_composition(Some(fact)))
         && field.field_def.is_none()
         && field.provenance.as_ref().is_some_and(|provenance| {
@@ -3121,7 +3243,7 @@ pub fn _computed_group_key(
         value_type: Arc::clone(value_type),
         key_field: Arc::new(ProjectRowField {
             name: ast.get(binding).name.clone(),
-            resolved_type: builtin(&value_type.resolved_type.name),
+            resolved_type: builtin(value_type),
             nullability: nullability_of(value_type.nullability),
             field_def: None,
             provenance: provenance(
@@ -3139,8 +3261,20 @@ pub fn _computed_group_key(
 /// py: `_project/aggregate_grouped_schema.py:2695`: whether ``expression``, a group key of
 /// ``value_type`` selected as passed to a ``def``, does not fit it (PIE-S2395).
 pub fn _passes_unfit_key(ast: &Ast, expression: Expr, value_type: &Arc<ValueType>) -> bool {
-    value_type.kind != ValueTypeKind::Unknown
-        && checked_inlined(ast, expression, value_type).kind == ValueTypeKind::Unknown
+    // A group key is also the input to independent windows. Keep its type
+    // when any use fits so each call can be checked in the grouped scope.
+    if value_type.kind == ValueTypeKind::Unknown {
+        return false;
+    }
+    let checked = pietto_semantic::semantic::expressions::_check_inlined_argument(
+        ast,
+        expression,
+        Arc::clone(value_type),
+        &mut Vec::new(),
+        None,
+        None,
+    );
+    checked.kind == ValueTypeKind::Unknown
 }
 
 /// py: `_project/aggregate_grouped_schema.py:2709` (any expression: one that is no bare name

@@ -37,6 +37,7 @@ def _program(
         "    id: Int\n"
         "    observed_at: Timestamp\n"
         "    label: Text\n"
+        "    observed_at_key = unique(observed_at)\n"
         'source rows: Row = postgres.table("rows")\n'
     )
     input_name = "rows"
@@ -170,10 +171,10 @@ def test_exact_row_number_identity_legality_and_case_policy_are_exact(
     source = _program(call=call)
     if isinstance(outcome, str):
         assert _accepted(tmp_path, source) == [
-            ("rn", outcome, "non_null", (9, 9, 11, 29))
+            ("rn", outcome, "non_null", (10, 9, 12, 29))
         ]
     else:
-        assert _diagnostics(check(tmp_path, source)) == [(*outcome, 9, 14)]
+        assert _diagnostics(check(tmp_path, source)) == [(*outcome, 10, 14)]
 
 
 @pytest.mark.parametrize(
@@ -194,7 +195,7 @@ def test_window_result_is_int_non_null_in_explain_and_project_columns(
     input_name = "intermediate" if upstream else "rows"
     order = f"{input_name}.observed_at" if qualified else "observed_at"
     source = _program(kind=kind, order=(order,), upstream=upstream)
-    first = 15 if upstream else 9
+    first = 16 if upstream else 10
     assert _accepted(tmp_path, source) == [
         ("rn", "Int", "non_null", (first, 9, first + 2, 29 + len(order) - 11))
     ]
@@ -227,12 +228,12 @@ def test_window_result_is_int_non_null_in_explain_and_project_columns(
 @pytest.mark.parametrize(
     ("ordinary", "first"),
     (
-        ("id", ("id", "Int", "non_null", (9, 9, 9, 11))),
-        ("renamed = id", ("renamed", "Int", "non_null", (9, 9, 9, 21))),
-        ("literal = 1", ("literal", "Int", "non_null", (9, 9, 9, 20))),
-        ("text = label", ("text", "Text", "non_null", (9, 9, 9, 21))),
-        ("sum_id = id + 1", ("sum_id", "Int", "unknown", (9, 9, 9, 24))),
-        ("lowered = lower(label)", ("lowered", "Text", "non_null", (9, 9, 9, 31))),
+        ("id", ("id", "Int", "non_null", (10, 9, 10, 11))),
+        ("renamed = id", ("renamed", "Int", "non_null", (10, 9, 10, 21))),
+        ("literal = 1", ("literal", "Int", "non_null", (10, 9, 10, 20))),
+        ("text = label", ("text", "Text", "non_null", (10, 9, 10, 21))),
+        ("sum_id = id + 1", ("sum_id", "Int", "non_null", (10, 9, 10, 24))),
+        ("lowered = lower(label)", ("lowered", "Text", "non_null", (10, 9, 10, 31))),
     ),
 )
 def test_one_window_coexists_with_current_legal_non_window_outputs(
@@ -240,7 +241,7 @@ def test_one_window_coexists_with_current_legal_non_window_outputs(
 ) -> None:
     assert _accepted(tmp_path, _program(before=(ordinary,))) == [
         first,
-        ("rn", "Int", "non_null", (10, 9, 12, 29)),
+        ("rn", "Int", "non_null", (11, 9, 13, 29)),
     ]
 
 
@@ -255,7 +256,7 @@ def test_window_occurrence_identity_uses_source_relation_ordinal_and_span(
     assert [item[0] for item in projections] == [
         "id" if index == 0 else f"id_{index}" for index in range(ordinary_count)
     ] + ["rn"]
-    line = 9 + ordinary_count
+    line = 10 + ordinary_count
     assert projections[-1] == ("rn", "Int", "non_null", (line, 9, line + 2, 29))
     assert _ranked(tmp_path)["location"]["path"] == "main.pietto"
 
@@ -270,7 +271,7 @@ def test_wrong_row_number_arity_uses_pie_s2104(tmp_path: Path, arguments: str) -
         (
             "PIE-S2104",
             f"Invalid arguments for function row_number: expected 0, got {count}",
-            9,
+            10,
             14,
         )
     ]
@@ -313,7 +314,7 @@ def test_local_order_cardinality_and_direction_remain_unsupported(
                 UNKNOWN_FUNCTION,
                 "Unsupported window computation for function row_number: "
                 "requires at least one window order field",
-                9,
+                10,
                 14,
             )
         ]
@@ -328,21 +329,21 @@ def test_local_order_cardinality_and_direction_remain_unsupported(
                 UNKNOWN_FUNCTION,
                 "Unsupported window computation for function row_number: "
                 "window order expression must be a direct field",
-                9,
+                10,
                 14,
             ),
         ),
-        ("missing", ("PIE-S2102", "Unknown field: missing", 11, 17)),
+        ("missing", ("PIE-S2102", "Unknown field: missing", 12, 17)),
         (
             "other.observed_at",
-            ("PIE-S2102", "Unknown field: other.observed_at", 11, 17),
+            ("PIE-S2102", "Unknown field: other.observed_at", 12, 17),
         ),
-        ("rows.missing", ("PIE-S2102", "Unknown field: rows.missing", 11, 17)),
+        ("rows.missing", ("PIE-S2102", "Unknown field: rows.missing", 12, 17)),
         (
             "rows.extra.observed_at",
-            ("PIE-S2102", "Unknown field: rows.extra.observed_at", 11, 17),
+            ("PIE-S2102", "Unknown field: rows.extra.observed_at", 12, 17),
         ),
-        ("rn", ("PIE-S2102", "Unknown field: rn", 11, 17)),
+        ("rn", ("PIE-S2102", "Unknown field: rn", 12, 17)),
     ),
 )
 def test_constant_unknown_and_invalid_qualified_order_fields_fail_closed(
@@ -378,7 +379,7 @@ def test_inline_window_key_errors_report_the_authored_operand(
     root = project(tmp_path, {"main.pietto": program})
     single = check(tmp_path, program)
     explicit = run("check", "--project", str(root), "--format", "json")
-    assert _diagnostics(single) == _diagnostics(explicit) == [(code, text, 13, 17)]
+    assert _diagnostics(single) == _diagnostics(explicit) == [(code, text, 14, 17)]
 
 
 def test_bad_named_and_selected_keys_preserve_source_order(tmp_path: Path) -> None:
@@ -415,14 +416,14 @@ def test_original_source_qualifier_does_not_cross_immediate_upstream(
         tmp_path, _program(kind=kind, upstream=True, order=("rows.observed_at",))
     )
     assert _diagnostics(result) == [
-        ("PIE-S2102", "Unknown field: rows.observed_at", 17, 17)
+        ("PIE-S2102", "Unknown field: rows.observed_at", 18, 17)
     ]
 
 
 MIXED_AGGREGATE = (
     "PIE-S2312",
-    "Aggregate projections cannot be mixed with non-aggregate projections without GROUP BY; group by the other fields, or select only aggregates here and add the other columns, such as a constant, in another query that reads this one with `from`",
-    12,
+    "Aggregate projections cannot be mixed with non-aggregate projections without GROUP BY; group by the other fields, or select only aggregates here and add the other columns in another query that reads this one with `from`",
+    13,
     27,
 )
 
@@ -437,14 +438,14 @@ MIXED_AGGREGATE = (
                 (
                     "PIE-S2320",
                     "Grouped output without an aggregate is not supported yet",
-                    8,
+                    9,
                     5,
                 )
             ],
         ),
         ("", ("aggregate_value = count()",), [MIXED_AGGREGATE]),
         ("", ("aggregate_value = sum(id)",), [MIXED_AGGREGATE]),
-        ("having", (), [("PIE-S2323", "`having` requires GROUP BY", 12, 5)]),
+        ("having", (), [("PIE-S2323", "`having` requires GROUP BY", 13, 5)]),
         ("let", (), []),
     ),
 )
@@ -459,7 +460,7 @@ def test_group_aggregate_satisfying_and_let_relations_remain_unsupported(
         assert _diagnostics(check(tmp_path, source)) == diagnostics
     else:
         assert _accepted(tmp_path, source) == [
-            ("rn", "Int", "non_null", (10, 9, 12, 29))
+            ("rn", "Int", "non_null", (11, 9, 13, 29))
         ]
 
 
@@ -468,8 +469,8 @@ def test_multiple_windows_in_one_select_are_separate_occurrences(
 ) -> None:
     source = _program(after=("rn_0 = row_number() window(order by observed_at)",))
     assert _accepted(tmp_path, source) == [
-        ("rn", "Int", "non_null", (9, 9, 11, 29)),
-        ("rn_0", "Int", "non_null", (12, 9, 12, 57)),
+        ("rn", "Int", "non_null", (10, 9, 12, 29)),
+        ("rn_0", "Int", "non_null", (13, 9, 13, 57)),
     ]
 
 
@@ -487,7 +488,12 @@ def test_where_final_order_and_limit_can_coexist_without_window_alias_use(
     tmp_path: Path, where: bool, final_order: bool, limit: bool
 ) -> None:
     source = _program(where=where, final_order=final_order, limit=limit)
-    line = 10 if where else 9
+    if limit and not final_order:
+        # Two runs may keep other rows.
+        refused = _diagnostics(check(tmp_path, source))
+        assert [item[0] for item in refused] == ["PIE-S2389"]
+        return
+    line = 11 if where else 10
     assert _accepted(tmp_path, source) == [
         ("rn", "Int", "non_null", (line, 9, line + 2, 29))
     ]

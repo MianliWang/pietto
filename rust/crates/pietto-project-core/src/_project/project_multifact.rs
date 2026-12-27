@@ -13,7 +13,7 @@
 )] // Python names kept (RS-6)
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use indexmap::IndexMap;
 use pietto_ast::ast_nodes::AuthoredJoinKind;
@@ -28,9 +28,10 @@ use crate::_project::project_current_joins::{
     ProjectCurrentBinaryJoin, ProjectCurrentJoinProperties, ProjectCurrentJoinRegion,
 };
 use crate::_project::project_grain::{
-    _compile_grain_dependency_index, CompiledGrainFactorIdentity, ProjectGrainBasisState,
-    ProjectGrainDependencyIndex, ProjectGrainFactorIdentity, ProjectGrainFactorSet,
-    ProjectGrainFactorUniverse, ProjectJoinGrainFactorIdentity, grain_dependency_closure,
+    _compile_grain_dependency_index, _factor_mask, CompiledGrainFactorIdentity,
+    ProjectGrainBasisState, ProjectGrainDependencyIndex, ProjectGrainFactorIdentity,
+    ProjectGrainFactorSet, ProjectGrainFactorUniverse, ProjectJoinGrainFactorIdentity,
+    grain_dependency_closure,
 };
 use crate::_project::project_ir::{ProjectIROutputValueRef, ProjectIRPlanNodeRef, py_eq};
 use crate::_project::project_ir_evaluation_context::{
@@ -61,6 +62,7 @@ use crate::py::{
     ProjectIRJoinInputUseOccurrenceOrCompiledGrainUse as IntroductionUse,
 };
 use pietto_project_base::moved::_project::project_compiled_verification::need;
+use pietto_semantic::semantic::join_rows::{JoinSide, OrphanRows};
 use pyvalue::PyError;
 
 /// py: `_project/project_multifact.py:65`
@@ -915,17 +917,12 @@ impl ProjectCommonGrainResult {
     }
     /// py: line 482
     pub fn __post_init__(&self) -> Result<(), PyError> {
-        if self.common_candidates.iter().any(|item| {
-            !self
-                .actual_candidates
-                .iter()
-                .any(|actual| Arc::ptr_eq(&item.candidate, actual))
-        }) || self.candidates.iter().any(|item| {
-            !self
-                .common_candidates
-                .iter()
-                .any(|common| Arc::ptr_eq(item, common))
-        }) {
+        let actual: HashSet<_> = self.actual_candidates.iter().map(Arc::as_ptr).collect();
+        let common: HashSet<_> = self.common_candidates.iter().map(Arc::as_ptr).collect();
+        if (self.common_candidates.iter())
+            .any(|item| !actual.contains(&Arc::as_ptr(&item.candidate)))
+            || (self.candidates.iter()).any(|item| !common.contains(&Arc::as_ptr(item)))
+        {
             return Err(value_error(
                 "Common grain candidates must retain actual authority.",
             ));
@@ -1392,21 +1389,9 @@ pub fn _factor_set(
     index: &Arc<ProjectGrainDependencyIndex>,
     factors: &[ProjectGrainFactorIdentity],
 ) -> Result<Arc<ProjectGrainFactorSet>, PyError> {
-    #[allow(clippy::mutable_key_type)] // identities hash by value; no lock is read
-    let selected: HashSet<_> = factors.iter().collect();
-    let ordered: Vec<_> = index
-        .universe
-        .factors
-        .iter()
-        .filter(|factor| selected.contains(&factor.identity))
-        .map(|factor| factor.identity.clone())
-        .collect();
-    if ordered.len() != factors.len() {
-        return Err(value_error(
-            "Fact grain factors require the exact comparison universe.",
-        ));
-    }
-    ProjectGrainFactorSet::new(&index.universe, ordered)
+    let mask = _factor_mask(&index.positions, factors)
+        .map_err(|_| value_error("Fact grain factors require the exact comparison universe."))?;
+    Ok(ProjectGrainFactorSet::selected(&index.universe, mask))
 }
 
 /// py: `_project/project_multifact.py:880`
@@ -1443,6 +1428,16 @@ pub fn _compare_grains(
     let right_set = _factor_set(index, &right.factors)?;
     let left_to_right = _determine(index, &left_set, &right_set)?;
     let right_to_left = _determine(index, &right_set, &left_set)?;
+    _comparison(index, left, right, left_to_right, right_to_left)
+}
+
+fn _comparison(
+    index: &Arc<ProjectGrainDependencyIndex>,
+    left: &Arc<ProjectFactContextualGrain>,
+    right: &Arc<ProjectFactContextualGrain>,
+    left_to_right: Arc<ProjectFactGrainDetermination>,
+    right_to_left: Arc<ProjectFactGrainDetermination>,
+) -> Result<Arc<ProjectFactGrainComparison>, PyError> {
     let value = ProjectFactGrainComparison {
         left: left.clone(),
         right: right.clone(),
@@ -1484,6 +1479,7 @@ pub fn _factor_id(factor: &ProjectGrainFactorIdentity) -> *const () {
         G::ProjectGroupedGrainFactorIdentity(item) => Arc::as_ptr(item).cast(),
         G::ProjectDistinctGrainFactorIdentity(item) => Arc::as_ptr(item).cast(),
         G::ProjectSetGrainFactorIdentity(item) => Arc::as_ptr(item).cast(),
+        G::ProjectRelationGrainFactorIdentity(item) => Arc::as_ptr(item).cast(),
         G::ProjectJoinGrainFactorIdentity(item) => Arc::as_ptr(item).cast(),
         G::CompiledGrainFactorIdentity(item) => Arc::as_ptr(item).cast(),
     }
@@ -1768,6 +1764,36 @@ pub struct ProjectCurrentMultiFactRegion {
     pub region: Arc<ProjectCurrentJoinRegion>,
     pub final_properties: Arc<ProjectCurrentJoinProperties>,
     evidence: std::sync::OnceLock<Result<ProjectCurrentGrainEvidence, PyError>>,
+    pub orphans: RegionOrphans,
+}
+
+/// What the JOINs of one region say by themselves, worked out once for all aggregates over them: the
+/// inputs that are NULL beside a row without a match, and the factors of each side in the final
+/// grain.
+#[derive(Default)]
+pub struct RegionOrphans {
+    pub rows: OrphanRows,
+    factors: Mutex<HashMap<JoinSide, Option<Vec<ProjectGrainFactorIdentity>>>>,
+}
+
+impl RegionOrphans {
+    /// The factors of `side`, as `find` gives them.
+    ///
+    /// # Errors
+    /// Those of `find`.
+    pub fn factors(
+        &self,
+        side: JoinSide,
+        find: impl FnOnce() -> Result<Option<Vec<ProjectGrainFactorIdentity>>, PyError>,
+    ) -> Result<Option<Vec<ProjectGrainFactorIdentity>>, PyError> {
+        let known = || self.factors.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(factors) = known().get(&side) {
+            return Ok(factors.clone());
+        }
+        let factors = find()?;
+        known().insert(side, factors.clone());
+        Ok(factors)
+    }
 }
 
 pub struct ProjectCurrentGrainEvidence {
@@ -1792,6 +1818,7 @@ impl ProjectCurrentMultiFactRegion {
             final_properties: region.final_properties.clone(),
             region,
             evidence: Default::default(),
+            orphans: RegionOrphans::default(),
         }
     }
 
@@ -1823,32 +1850,29 @@ impl ProjectCurrentMultiFactRegion {
     }
 }
 
-type Determinations =
-    IndexMap<Arc<ProjectActualGrainCandidate>, Vec<Arc<ProjectFactGrainDetermination>>>;
+/// For each candidate, what each seed proves of it.
+type Determinations = Vec<Vec<Arc<ProjectFactGrainDetermination>>>;
 
 /// py: `_project/project_multifact.py:1163`
-pub fn _candidate_determinations(
+fn _candidate_determinations(
     index: &Arc<ProjectGrainDependencyIndex>,
-    grains: &[Arc<ProjectFactContextualGrain>],
+    seeds: &[Arc<ProjectGrainFactorSet>],
     candidates: &[Arc<ProjectActualGrainCandidate>],
 ) -> Result<Determinations, PyError> {
-    let seeds = grains
-        .iter()
-        .map(|grain| _factor_set(index, &grain.factors))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut determinations = Determinations::new();
-    for candidate in candidates {
-        let items = seeds
-            .iter()
-            .map(|seed| _determine(index, seed, &candidate.factors))
-            .collect::<Result<Vec<_>, _>>()?;
-        if determinations.insert(candidate.clone(), items).is_some() {
-            return Err(value_error(
-                "Candidate determinations require distinct candidates.",
-            ));
-        }
+    if candidates.iter().collect::<HashSet<_>>().len() != candidates.len() {
+        return Err(value_error(
+            "Candidate determinations require distinct candidates.",
+        ));
     }
-    Ok(determinations)
+    candidates
+        .iter()
+        .map(|candidate| {
+            seeds
+                .iter()
+                .map(|seed| _determine(index, seed, &candidate.factors))
+                .collect()
+        })
+        .collect()
 }
 
 /// py: `_project/project_multifact.py:1179` (Python's unbounded `int` masks are [`Mask`]s).
@@ -1856,29 +1880,131 @@ pub fn _candidate_dominator_masks(
     index: &Arc<ProjectGrainDependencyIndex>,
     candidates: &[Arc<ProjectActualGrainCandidate>],
 ) -> Result<Vec<Mask>, PyError> {
-    let mut reaches = Vec::with_capacity(candidates.len());
-    for source in candidates {
-        let mut row = Vec::with_capacity(candidates.len());
-        for target in candidates {
-            row.push(
-                _determine(index, &source.factors, &target.factors)?.status
-                    == ProjectFactGrainDirectionStatus::Proven,
-            );
-        }
-        reaches.push(row);
-    }
+    let closures = candidates
+        .iter()
+        .map(|source| grain_dependency_closure(index, &source.factors))
+        .collect::<Result<Vec<_>, _>>()?;
+    let reaches = |source: usize, target: usize| {
+        (closures[source].mask).covers(&candidates[target].factors.mask)
+    };
     Ok((0..candidates.len())
-        .map(|candidate_position| {
+        .map(|candidate| {
             (0..candidates.len())
-                .filter(|other_position| {
-                    reaches[*other_position][candidate_position]
-                        && !reaches[candidate_position][*other_position]
-                })
-                .fold(Mask::default(), |mask, other_position| {
-                    mask.or(&Mask::bit(other_position))
-                })
+                .filter(|&other| reaches(other, candidate) && !reaches(candidate, other))
+                .collect()
         })
         .collect())
+}
+
+/// The class of each grain, one for all grains with the same factors, and the factors of each class.
+///
+/// # Errors
+/// A factor of a grain is outside the index.
+pub fn grain_classes<'a>(
+    index: &Arc<ProjectGrainDependencyIndex>,
+    grains: impl Iterator<Item = &'a Arc<ProjectFactContextualGrain>>,
+) -> Result<(Vec<usize>, Vec<Arc<ProjectGrainFactorSet>>), PyError> {
+    let (mut classes, mut factors) = (Vec::new(), Vec::new());
+    let mut known: HashMap<Mask, usize> = HashMap::new();
+    for grain in grains {
+        let set = _factor_set(index, &grain.factors)?;
+        let class = *known.entry(set.mask.clone()).or_insert(factors.len());
+        if class == factors.len() {
+            factors.push(set);
+        }
+        classes.push(class);
+    }
+    Ok((classes, factors))
+}
+
+/// What some contextual grains of one region prove about each other. A comparison and a common grain
+/// rest on the factors of the two grains alone, so grains with the same factors, as the aggregates
+/// of an admitted query have, are one class and share one proof.
+pub struct GrainPairs {
+    index: Arc<ProjectGrainDependencyIndex>,
+    candidates: Vec<Arc<ProjectActualGrainCandidate>>,
+    classes: Vec<usize>,
+    factors: Vec<Arc<ProjectGrainFactorSet>>,
+    determinations: Determinations,
+    dominators: Vec<Mask>,
+    directions: HashMap<(usize, usize), Arc<ProjectFactGrainDetermination>>,
+    common: HashMap<(usize, usize), Arc<ProjectCommonGrainResult>>,
+}
+
+impl GrainPairs {
+    /// # Errors
+    /// A factor of a grain is outside the index.
+    pub fn new<'a>(
+        index: &Arc<ProjectGrainDependencyIndex>,
+        candidates: &[Arc<ProjectActualGrainCandidate>],
+        grains: impl Iterator<Item = &'a Arc<ProjectFactContextualGrain>>,
+    ) -> Result<Self, PyError> {
+        let (classes, factors) = grain_classes(index, grains)?;
+        // One grain has no pair to prove.
+        let candidates = if classes.len() < 2 { &[] } else { candidates };
+        Ok(Self {
+            index: index.clone(),
+            candidates: candidates.to_vec(),
+            determinations: _candidate_determinations(index, &factors, candidates)?,
+            dominators: _candidate_dominator_masks(index, candidates)?,
+            classes,
+            factors,
+            directions: HashMap::new(),
+            common: HashMap::new(),
+        })
+    }
+
+    fn direction(
+        &mut self,
+        seed: usize,
+        requested: usize,
+    ) -> Result<Arc<ProjectFactGrainDetermination>, PyError> {
+        if let Some(known) = self.directions.get(&(seed, requested)) {
+            return Ok(known.clone());
+        }
+        let direction = _determine(&self.index, &self.factors[seed], &self.factors[requested])?;
+        (self.directions).insert((seed, requested), direction.clone());
+        Ok(direction)
+    }
+
+    /// The comparison of the grains at two positions, `left` and `right`.
+    ///
+    /// # Errors
+    /// A grain is not the one at its position.
+    pub fn comparison(
+        &mut self,
+        (left_position, left): (usize, &Arc<ProjectFactContextualGrain>),
+        (right_position, right): (usize, &Arc<ProjectFactContextualGrain>),
+    ) -> Result<Arc<ProjectFactGrainComparison>, PyError> {
+        let classes = (self.classes[left_position], self.classes[right_position]);
+        let left_to_right = self.direction(classes.0, classes.1)?;
+        let right_to_left = self.direction(classes.1, classes.0)?;
+        _comparison(&self.index, left, right, left_to_right, right_to_left)
+    }
+
+    /// The common grain of the grains at two positions.
+    ///
+    /// # Errors
+    /// The candidates are not the index's.
+    pub fn common(
+        &mut self,
+        left: usize,
+        right: usize,
+    ) -> Result<Arc<ProjectCommonGrainResult>, PyError> {
+        let classes = (self.classes[left], self.classes[right]);
+        if let Some(known) = self.common.get(&classes) {
+            return Ok(known.clone());
+        }
+        let common = _indexed_common_grain(
+            &self.candidates,
+            &self.determinations,
+            &self.dominators,
+            classes.0,
+            classes.1,
+        )?;
+        self.common.insert(classes, common.clone());
+        Ok(common)
+    }
 }
 
 /// py: `_project/project_multifact.py:1202`
@@ -1900,14 +2026,14 @@ pub fn _indexed_common_grain(
     let mut common_positions = Vec::new();
     let mut common_mask = Mask::default();
     for (candidate_position, candidate) in actual_candidates.iter().enumerate() {
-        let (left_to_candidate, right_to_candidate) = determinations
-            .get(candidate)
-            .and_then(|items| items.get(left_position).zip(items.get(right_position)))
+        let items = &determinations[candidate_position];
+        let (left_to_candidate, right_to_candidate) = (items.get(left_position))
+            .zip(items.get(right_position))
             .ok_or_else(|| value_error("Common grain requires both candidate determinations."))?;
         if left_to_candidate.status == ProjectFactGrainDirectionStatus::Proven
             && right_to_candidate.status == ProjectFactGrainDirectionStatus::Proven
         {
-            common_mask = common_mask.or(&Mask::bit(candidate_position));
+            common_mask.set(candidate_position);
             common_positions.push(candidate_position);
             let evidence = ProjectCommonGrainCandidateEvidence {
                 candidate: candidate.clone(),
@@ -1939,14 +2065,7 @@ pub fn _common_grain(
     right: &Arc<ProjectFactContextualGrain>,
     actual_candidates: &[Arc<ProjectActualGrainCandidate>],
 ) -> Result<Arc<ProjectCommonGrainResult>, PyError> {
-    let grains = [left.clone(), right.clone()];
-    _indexed_common_grain(
-        actual_candidates,
-        &_candidate_determinations(index, &grains, actual_candidates)?,
-        &_candidate_dominator_masks(index, actual_candidates)?,
-        0,
-        1,
-    )
+    GrainPairs::new(index, actual_candidates, [left, right].into_iter())?.common(0, 1)
 }
 
 /// py: `_project/project_multifact.py:1274`

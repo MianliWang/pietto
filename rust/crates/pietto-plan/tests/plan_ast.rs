@@ -72,7 +72,7 @@ fn facts(ast: &Ast, root: NodeId) -> Vec<String> {
         }
         lines.push(format!(
             "R {k} {}",
-            guarded(|| Ok(row::element_reads(ast, e, &no)?
+            guarded(|| Ok(row::element_reads(ast, e, &[], &no)?
                 .iter()
                 .map(|(leaf, (op, field))| format!(
                     "{}={}.{field}",

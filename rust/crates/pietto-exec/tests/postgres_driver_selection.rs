@@ -16,7 +16,7 @@ const PATH: &str =
 const MYSQL: &str = "postgres_driver_selection::the_mysql_driver_check_is_pyarrow_alone";
 /// The one question a row route's driver check asks the shell.
 const EXPECTED: &str =
-    r#"PIN_CHECK [("pyarrow", "26.0.1", Some("pyarrow"))] ARROW_DEPENDENCY_VERSION []"#;
+    r#"PIN_CHECK [("pyarrow", "27.0.0", Some("pyarrow"))] ARROW_DEPENDENCY_VERSION []"#;
 
 /// Prints what the shell's pin check was asked, as one line.
 fn asked(pins: &[Pin<'_>], word: &str, origins: &[Origin<'_>]) -> Result<(), Raised> {

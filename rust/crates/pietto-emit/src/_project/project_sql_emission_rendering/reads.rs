@@ -40,8 +40,10 @@ impl<'a> _Writer<'a> {
             let over_stored = keeps(&target.producer, &self.readers, &self.stored);
             let place = (self.place).inside(over_stored, Some(target.symbol.clone()));
             let place = std::mem::replace(&mut self.place, place);
+            // A guard that tests the relation again says nothing of the rows of that.
+            let asking = std::mem::take(&mut self.asking);
             self.condition(predicate, alias, Place::Test)?;
-            self.place = place;
+            (self.place, self.asking) = (place, asking);
         }
         let close = if compared { ") <> 0)" } else { ")" };
         self.syntax(close, &format!("{kind}_close"), &reference)?;
@@ -113,6 +115,30 @@ impl<'a> _Writer<'a> {
         Ok((name, role, subject))
     }
 
+    /// Which of the value and the column of a membership read take the binary COLLATE.
+    fn membership_collates(&self, operand: &RowValue, target: &rows::SQLBlockTarget) -> Vec<bool> {
+        let family = self.family();
+        let value = rows::text_operands(self.ast, family, std::slice::from_ref(operand)).remove(0);
+        let column = rows::block_read_column(target).map(|(_, realization)| realization);
+        let operands = [value.as_deref(), column.as_deref()];
+        rows::text_collates(family, rows::TextUse::Equal, &operands)
+    }
+
+    /// The value of `<v> NOT IN`, coalesced where MySQL would lose the ON of an outer JOIN by it
+    /// (`pushed_equalities`).
+    fn member(&mut self, read: &SQLBlockRead, operand: &RowValue, alias: &str) -> Raises<()> {
+        if !self.members.contains(read) {
+            return self.scalar(operand, alias);
+        }
+        let start = self.offset;
+        let reference = Subject::from(read.original.original_ref());
+        self.syntax("COALESCE(", "equality_coalesce_open", &reference)?;
+        self.scalar(operand, alias)?;
+        self.syntax(")", "equality_coalesce_close", &reference)?;
+        self.enclose("equality_coalesce", &reference, start);
+        Ok(())
+    }
+
     /// The type of each side of `<v> [NOT] IN` one column, `<v>` first.
     fn membership_casts(
         &self,
@@ -140,12 +166,17 @@ impl<'a> _Writer<'a> {
         let [operand] = value.operands.as_slice() else {
             return Err(Raised::value_error("unrenderable membership read"));
         };
+        let collates = self.membership_collates(operand, target);
         let use_ref = Subject::from(&target.r#use.r#ref());
         let compared = self.compares(value);
-        let zeroed = self.float_zeros(Some(operand));
+        let zeroed = self.any_float(&value.operands);
         let casts = self.membership_casts(target, operand)?;
+        let bare = rows::whole_members(self.ast, operand, target);
         self.syntax(if compared { "((" } else { "(" }, "in_open", &reference)?;
-        self.equality_side(casts[0], &reference, |w| w.scalar(operand, alias))?;
+        self.held = bare[0];
+        self.equality_side(casts[0], &reference, |w| w.member(value, operand, alias))?;
+        self.held = false;
+        self.collate(collates[0], &reference)?;
         self.canonical_zero(zeroed, &reference)?;
         let operator = if value.kind == "not_in" {
             " NOT IN ("
@@ -154,7 +185,7 @@ impl<'a> _Writer<'a> {
         };
         self.syntax(operator, "in_operator", &reference)?;
         self.syntax("SELECT ", "in_select", &reference)?;
-        let char = rows::block_char_source(target, 0);
+        let char = rows::block_char_source(target, 0).filter(|_| !bare[1]);
         self.equality_side(casts[1], &reference, |w| {
             w.char_open(char, &use_ref)?;
             w.identifier(&target.symbol.name, "in_column_scope", &use_ref)?;
@@ -162,6 +193,7 @@ impl<'a> _Writer<'a> {
             w.identifier(&name, role, &subject)?;
             w.char_close(char, &use_ref)
         })?;
+        self.collate(collates[1], &reference)?;
         self.canonical_zero(zeroed, &reference)?;
         self.syntax(" FROM ", "in_from", &reference)?;
         self.block_producer(target, "in", &use_ref)?;
@@ -187,13 +219,14 @@ impl<'a> _Writer<'a> {
         let use_ref = Subject::from(&target.r#use.r#ref());
         let (name, role, subject) = Self::membership_column(target, true)?;
         let casts = self.membership_casts(target, operand)?;
+        let bare = rows::whole_members(self.ast, operand, target);
         let read = |w: &mut Self, column: bool, cast: Option<DecimalType>| -> Raises<()> {
             w.emit(SENTINEL, "literal", "not_in_sentinel", &reference)?;
             w.syntax(" FROM ", "not_in_from", &reference)?;
             w.block_producer(target, "in", &use_ref)?;
             if column {
                 w.syntax(" WHERE ", "not_in_where", &reference)?;
-                let char = rows::block_char_source(target, 0);
+                let char = rows::block_char_source(target, 0).filter(|_| !bare[1]);
                 w.equality_side(cast, &reference, |w| {
                     w.char_open(char, &use_ref)?;
                     w.identifier(&target.symbol.name, "in_column_scope", &use_ref)?;
@@ -204,12 +237,17 @@ impl<'a> _Writer<'a> {
             }
             Ok(())
         };
-        let zeroed = self.float_zeros(Some(operand));
+        let zeroed = self.any_float(&value.operands);
         self.syntax("(NOT EXISTS (SELECT ", "not_in_match_open", &reference)?;
         read(self, true, casts[1])?;
+        let collates = self.membership_collates(operand, target);
+        self.collate(collates[1], &reference)?;
         self.canonical_zero(zeroed, &reference)?;
         self.syntax(" = ", "not_in_match_equal", &reference)?;
-        self.equality_side(casts[0], &reference, |w| w.scalar(operand, alias))?;
+        self.held = bare[0];
+        self.equality_side(casts[0], &reference, |w| w.member(value, operand, alias))?;
+        self.held = false;
+        self.collate(collates[0], &reference)?;
         self.canonical_zero(zeroed, &reference)?;
         self.syntax(") AND NOT EXISTS (SELECT ", "not_in_null_open", &reference)?;
         read(self, true, None)?;

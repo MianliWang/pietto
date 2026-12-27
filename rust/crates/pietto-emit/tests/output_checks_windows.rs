@@ -10,7 +10,9 @@ use std::process::Command;
 use std::sync::Arc;
 
 use pietto_argparse::Version;
-use pietto_emit::_project::project_sql_emission_cli::{_validate_batch_output, _validate_output};
+use pietto_emit::_project::project_sql_emission_cli::{
+    _validate_batch_output, _validate_output, BATCH_PLATFORM,
+};
 use pietto_emit::_project::project_sql_emission_contract::InputError;
 
 fn message(error: Option<Arc<InputError>>) -> Option<(String, String)> {
@@ -48,7 +50,7 @@ fn a_junction_is_a_directory_and_nul_a_device() {
             "{directory}"
         );
         assert_eq!(
-            message(_validate_batch_output(&output, python)),
+            message(_validate_batch_output(&output, python, BATCH_PLATFORM)),
             refused("Output directory must not already exist."),
             "{directory}"
         );
@@ -59,7 +61,7 @@ fn a_junction_is_a_directory_and_nul_a_device() {
         refused("Output path must not be a symbolic link.")
     );
     assert_eq!(
-        message(_validate_batch_output(&link, python)),
+        message(_validate_batch_output(&link, python, BATCH_PLATFORM)),
         refused("Output directory must not be a symbolic link.")
     );
     assert_eq!(

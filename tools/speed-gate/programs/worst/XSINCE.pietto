@@ -1,0 +1,13 @@
+from "binding.pietto" import source customer, source orders
+
+query day_total:
+    from orders
+    group by o_custkey, o_orderdate
+    select o_custkey, o_orderdate, total = sum(o_totalprice), n = count()
+
+query xsince:
+    from day_total
+    inner join customer on customer.c_custkey == day_total.o_custkey
+    where day_total.o_orderdate >= "1998-07-01" and customer.c_mktsegment == "BUILDING"
+    select customer.c_custkey, day_total.o_orderdate, day_total.total, day_total.n
+    order by c_custkey, o_orderdate

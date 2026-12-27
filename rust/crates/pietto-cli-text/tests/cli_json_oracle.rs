@@ -87,6 +87,7 @@ fn cli_json_documents_match_the_oracle() {
                 &[],
                 &artifacts,
                 Some(&output),
+                &Default::default(),
             ))
             .unwrap();
             emits += 1;

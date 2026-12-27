@@ -1,0 +1,11 @@
+from "binding.pietto" import source events, source users
+
+query last_event:
+    from events
+    select user_id, event_time, kind, amount_cents
+    qualify row_number() window(partition by user_id order by event_time desc, ingest_id desc) == 1
+
+query xval:
+    from users
+    where user_id in (101, 202, 303)
+    select user_id, country, bought = any(x.user_id == users.user_id and x.kind == "buy" for x in last_event)

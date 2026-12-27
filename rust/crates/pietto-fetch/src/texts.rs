@@ -12,11 +12,11 @@ use crate::https::{CaFileProblem, Failure, Url};
 use crate::{Refusal, refusal};
 
 /// An authored slot of a text, escaped.
-fn slot(text: &str) -> PyStr {
+pub(crate) fn slot(text: &str) -> PyStr {
     PyStr::from(cli::_escape_cli_text(text))
 }
 
-fn slot_py(text: &PyStr) -> PyStr {
+pub(crate) fn slot_py(text: &PyStr) -> PyStr {
     cli::_escape_cli_text_py(text)
 }
 

@@ -1,0 +1,405 @@
+cubes:
+  - name: 'nation'
+    sql_table: '"public"."nation"'
+    meta:
+      pietto:
+        module: 'shop.pietto'
+        kind: 'source'
+        name: 'nation'
+        order_by: []
+    dimensions:
+      - name: 'n_nationkey'
+        sql: '{CUBE}."n_nationkey"'
+        type: 'number'
+        primary_key: true
+        public: true
+      - name: 'n_name'
+        sql: '{CUBE}."n_name"'
+        type: 'string'
+  - name: 'customer'
+    sql_table: '"public"."customer"'
+    meta:
+      pietto:
+        module: 'shop.pietto'
+        kind: 'source'
+        name: 'customer'
+        order_by: []
+        omitted: []
+    joins:
+      - name: 'orders'
+        sql: '({orders}."o_custkey" = {CUBE}."c_custkey")'
+        relationship: 'one_to_many'
+      - name: 'nation'
+        sql: '({CUBE}."c_nationkey" = {nation}."n_nationkey")'
+        relationship: 'many_to_one'
+    dimensions:
+      - name: 'c_custkey'
+        sql: '{CUBE}."c_custkey"'
+        type: 'number'
+        primary_key: true
+        public: true
+      - name: 'c_nationkey'
+        sql: '{CUBE}."c_nationkey"'
+        type: 'number'
+      - name: 'c_mktsegment'
+        sql: '{CUBE}."c_mktsegment"'
+        type: 'string'
+  - name: 'orders'
+    sql_table: '"public"."orders"'
+    meta:
+      pietto:
+        module: 'shop.pietto'
+        kind: 'source'
+        name: 'orders'
+        order_by: []
+        omitted:
+          - name: 'share'
+            reason: 'Cube has no measure for total(...)'
+    joins:
+      - name: 'customer'
+        sql: '({CUBE}."o_custkey" = {customer}."c_custkey")'
+        relationship: 'many_to_one'
+      - name: 'lineitem'
+        sql: '({lineitem}."l_orderkey" = {CUBE}."o_orderkey")'
+        relationship: 'one_to_many'
+    dimensions:
+      - name: 'o_orderkey'
+        sql: '{CUBE}."o_orderkey"'
+        type: 'number'
+        primary_key: true
+        public: true
+      - name: 'o_custkey'
+        sql: '{CUBE}."o_custkey"'
+        type: 'number'
+      - name: 'o_totalprice'
+        sql: '{CUBE}."o_totalprice"'
+        type: 'number'
+      - name: 'o_orderdate'
+        sql: '{CUBE}."o_orderdate"'
+        type: 'string'
+      - name: 'o_orderpriority'
+        sql: '{CUBE}."o_orderpriority"'
+        type: 'string'
+      - name: 'order_month'
+        sql: 'CASE WHEN {CUBE}."o_orderkey" IS NOT NULL THEN CAST(date_trunc(CAST(''month'' AS pg_catalog.text) COLLATE "C", CAST({CUBE}."o_orderdate" AS timestamp)) AS date) END'
+        type: 'string'
+      - name: 'segment'
+        sql: 'CASE WHEN {CUBE}."o_orderkey" IS NOT NULL THEN (SELECT "_p1"."c_mktsegment" FROM "public"."customer" AS "_p1" WHERE ({CUBE}."o_custkey" = "_p1"."c_custkey")) END'
+        type: 'string'
+    measures:
+      - name: 'order_count'
+        type: 'count'
+      - name: 'order_total_sum'
+        sql: '{CUBE}."o_totalprice"'
+        type: 'sum'
+        public: false
+      - name: 'order_total'
+        sql: '(CAST(COALESCE({CUBE.order_total_sum}, 0) AS pg_catalog.numeric(34, 2)))'
+        type: 'number'
+      - name: 'avg_order'
+        sql: 'CAST(round(div(((CAST(COALESCE({CUBE.order_total_sum}, 0) AS pg_catalog.numeric(34, 2))) * 10000000000000), CAST(NULLIF({CUBE.order_count}, CAST(0 AS pg_catalog.int8)) AS pg_catalog.numeric)) * 0.0000000000001, 12) AS pg_catalog.numeric(38, 12))'
+        type: 'number'
+      - name: 'latest_month'
+        sql: '(CAST(date_trunc(CAST(''month'' AS pg_catalog.text) COLLATE "C", CAST({CUBE}."o_orderdate" AS timestamp)) AS date))'
+        type: 'max'
+        filters:
+          - sql: '{CUBE}."o_orderkey" IS NOT NULL'
+      - name: 'from_auto_sum'
+        sql: '{CUBE}."o_totalprice"'
+        type: 'sum'
+        filters:
+          - sql: '{CUBE}."o_orderkey" IS NOT NULL AND (((SELECT "_p1"."c_mktsegment" FROM "public"."customer" AS "_p1" WHERE ({CUBE}."o_custkey" = "_p1"."c_custkey")) = CAST(''AUTO'' AS pg_catalog.text)))'
+        public: false
+      - name: 'from_auto'
+        sql: '(CAST(COALESCE({CUBE.from_auto_sum}, 0) AS pg_catalog.numeric(34, 2)))'
+        type: 'number'
+      - name: 'nations'
+        sql: '(SELECT "_p2"."n_name" FROM "public"."customer" AS "_p1" LEFT JOIN "public"."nation" AS "_p2" ON ("_p1"."c_nationkey" = "_p2"."n_nationkey") WHERE ({CUBE}."o_custkey" = "_p1"."c_custkey"))'
+        type: 'count_distinct'
+        filters:
+          - sql: '{CUBE}."o_orderkey" IS NOT NULL'
+      - name: 'nation_keys_sum'
+        sql: 'CAST((SELECT "_p1"."c_nationkey" FROM "public"."customer" AS "_p1" WHERE ({CUBE}."o_custkey" = "_p1"."c_custkey")) AS pg_catalog.int8)'
+        type: 'sum'
+        filters:
+          - sql: '{CUBE}."o_orderkey" IS NOT NULL'
+        public: false
+      - name: 'nation_keys'
+        sql: '(CAST(COALESCE({CUBE.nation_keys_sum}, 0) AS pg_catalog.int8))'
+        type: 'number'
+      - name: 'any_big_count'
+        sql: 'CASE WHEN (1) IS NOT NULL THEN {CUBE}."o_orderkey" END'
+        type: 'count'
+        filters:
+          - sql: '{CUBE}."o_orderkey" IS NOT NULL AND (({CUBE}."o_totalprice" > CAST(20 AS pg_catalog.int8)))'
+        public: false
+      - name: 'any_big'
+        sql: '(({CUBE.any_big_count} > 0))'
+        type: 'boolean'
+      - name: 'all_big_count'
+        sql: 'CASE WHEN (CASE WHEN ({CUBE}."o_totalprice" > CAST(20 AS pg_catalog.int8)) THEN NULL ELSE 1 END) IS NOT NULL THEN {CUBE}."o_orderkey" END'
+        type: 'count'
+        filters:
+          - sql: '{CUBE}."o_orderkey" IS NOT NULL'
+        public: false
+      - name: 'all_big'
+        sql: '(({CUBE.all_big_count} = 0))'
+        type: 'boolean'
+      - name: 'mean_count'
+        sql: 'CASE WHEN ({CUBE}."o_totalprice") IS NOT NULL THEN {CUBE}."o_orderkey" END'
+        type: 'count'
+        public: false
+      - name: 'mean'
+        sql: '(CAST(round(div(({CUBE.order_total_sum} * 10000000000000), {CUBE.mean_count}) * 0.0000000000001, 12) AS pg_catalog.numeric(25, 12)))'
+        type: 'number'
+      - name: 'big_count'
+        sql: 'CASE WHEN (CAST(1 AS pg_catalog.int8)) IS NOT NULL THEN {CUBE}."o_orderkey" END'
+        type: 'count'
+        filters:
+          - sql: '{CUBE}."o_orderkey" IS NOT NULL AND (({CUBE}."o_totalprice" > CAST(20 AS pg_catalog.int8)))'
+      - name: 'ones'
+        sql: 'CASE WHEN (CAST(1 AS pg_catalog.int8)) IS NOT NULL THEN {CUBE}."o_orderkey" END'
+        type: 'count'
+        filters:
+          - sql: '{CUBE}."o_orderkey" IS NOT NULL AND (({CUBE}."o_custkey" <> CAST(10 AS pg_catalog.int8)))'
+      - name: 'per_line'
+        sql: 'CAST(round(div(({CUBE.lineitem.line_quantity} * 10000000000000), CAST(NULLIF({CUBE.order_count}, CAST(0 AS pg_catalog.int8)) AS pg_catalog.numeric)) * 0.0000000000001, 12) AS pg_catalog.numeric(38, 12))'
+        type: 'number'
+      - name: 'urgent_total_sum'
+        sql: '{CUBE}."o_totalprice"'
+        type: 'sum'
+        filters:
+          - sql: '{CUBE}."o_orderkey" IS NOT NULL AND (({CUBE}."o_orderpriority" = CAST(''1-URGENT'' AS pg_catalog.text)))'
+        public: false
+      - name: 'urgent_total'
+        sql: '(CAST(COALESCE({CUBE.urgent_total_sum}, 0) AS pg_catalog.numeric(34, 2)))'
+        type: 'number'
+  - name: 'lineitem'
+    sql_table: '"public"."lineitem"'
+    meta:
+      pietto:
+        module: 'shop.pietto'
+        kind: 'source'
+        name: 'lineitem'
+        order_by: []
+        omitted: []
+    joins:
+      - name: 'orders'
+        sql: '({CUBE}."l_orderkey" = {orders}."o_orderkey")'
+        relationship: 'many_to_one'
+    dimensions:
+      - name: 'l_orderkey'
+        sql: '{CUBE}."l_orderkey"'
+        type: 'number'
+        primary_key: true
+        public: true
+      - name: 'l_linenumber'
+        sql: '{CUBE}."l_linenumber"'
+        type: 'number'
+        primary_key: true
+        public: true
+      - name: 'l_quantity'
+        sql: '{CUBE}."l_quantity"'
+        type: 'number'
+      - name: 'l_extendedprice'
+        sql: '{CUBE}."l_extendedprice"'
+        type: 'number'
+      - name: 'l_discount'
+        sql: '{CUBE}."l_discount"'
+        type: 'number'
+      - name: 'l_shipmode'
+        sql: '{CUBE}."l_shipmode"'
+        type: 'string'
+    measures:
+      - name: 'line_count'
+        sql: 'ROW({CUBE}."l_orderkey", {CUBE}."l_linenumber")'
+        type: 'count'
+        filters:
+          - sql: '{CUBE}."l_orderkey" IS NOT NULL'
+      - name: 'line_quantity_sum'
+        sql: '{CUBE}."l_quantity"'
+        type: 'sum'
+        public: false
+      - name: 'line_quantity'
+        sql: '(CAST(COALESCE({CUBE.line_quantity_sum}, 0) AS pg_catalog.numeric(34, 2)))'
+        type: 'number'
+      - name: 'revenue_sum'
+        sql: '({CUBE}."l_extendedprice" * (CAST(1 AS pg_catalog.int8) - {CUBE}."l_discount"))'
+        type: 'sum'
+        filters:
+          - sql: '{CUBE}."l_orderkey" IS NOT NULL'
+        public: false
+      - name: 'revenue'
+        sql: '(CAST(COALESCE({CUBE.revenue_sum}, 0) AS pg_catalog.numeric(38, 4)))'
+        type: 'number'
+views:
+  - name: 'customer_view'
+    meta:
+      pietto:
+        module: 'shop.pietto'
+        model: 'customer'
+        omitted:
+          - name: 'placed.per_line'
+            reason: 'read it in its own view to keep its path to the other measure'
+    cubes:
+      - join_path: 'customer'
+        includes:
+          - 'c_custkey'
+          - 'c_nationkey'
+          - 'c_mktsegment'
+      - join_path: 'customer.orders'
+        prefix: true
+        alias: 'placed'
+        includes:
+          - 'o_orderkey'
+          - 'o_custkey'
+          - 'o_totalprice'
+          - 'o_orderdate'
+          - 'o_orderpriority'
+          - 'order_month'
+          - 'segment'
+          - 'order_count'
+          - 'order_total'
+          - 'avg_order'
+          - 'latest_month'
+          - 'from_auto'
+          - 'nations'
+          - 'nation_keys'
+          - 'any_big'
+          - 'all_big'
+          - 'mean'
+          - 'big_count'
+          - 'ones'
+          - 'urgent_total'
+      - join_path: 'customer.nation'
+        prefix: true
+        alias: 'nation'
+        includes:
+          - 'n_nationkey'
+          - 'n_name'
+      - join_path: 'customer.orders.lineitem'
+        prefix: true
+        alias: 'placed_lines'
+        includes:
+          - 'l_orderkey'
+          - 'l_linenumber'
+          - 'l_quantity'
+          - 'l_extendedprice'
+          - 'l_discount'
+          - 'l_shipmode'
+          - 'line_count'
+          - 'line_quantity'
+          - 'revenue'
+  - name: 'orders_view'
+    meta:
+      pietto:
+        module: 'shop.pietto'
+        model: 'orders'
+        omitted: []
+    cubes:
+      - join_path: 'orders'
+        includes:
+          - 'o_orderkey'
+          - 'o_custkey'
+          - 'o_totalprice'
+          - 'o_orderdate'
+          - 'o_orderpriority'
+          - 'order_month'
+          - 'segment'
+          - 'order_count'
+          - 'order_total'
+          - 'avg_order'
+          - 'latest_month'
+          - 'from_auto'
+          - 'nations'
+          - 'nation_keys'
+          - 'any_big'
+          - 'all_big'
+          - 'mean'
+          - 'big_count'
+          - 'ones'
+          - 'per_line'
+          - 'urgent_total'
+      - join_path: 'orders.customer'
+        prefix: true
+        alias: 'customer'
+        includes:
+          - 'c_custkey'
+          - 'c_nationkey'
+          - 'c_mktsegment'
+      - join_path: 'orders.lineitem'
+        prefix: true
+        alias: 'lines'
+        includes:
+          - 'l_orderkey'
+          - 'l_linenumber'
+          - 'l_quantity'
+          - 'l_extendedprice'
+          - 'l_discount'
+          - 'l_shipmode'
+          - 'line_count'
+          - 'line_quantity'
+          - 'revenue'
+      - join_path: 'orders.customer.nation'
+        prefix: true
+        alias: 'customer_nation'
+        includes:
+          - 'n_nationkey'
+          - 'n_name'
+  - name: 'lineitem_view'
+    meta:
+      pietto:
+        module: 'shop.pietto'
+        model: 'lineitem'
+        omitted:
+          - name: 'order.per_line'
+            reason: 'read it in its own view to keep its path to the other measure'
+    cubes:
+      - join_path: 'lineitem'
+        includes:
+          - 'l_orderkey'
+          - 'l_linenumber'
+          - 'l_quantity'
+          - 'l_extendedprice'
+          - 'l_discount'
+          - 'l_shipmode'
+          - 'line_count'
+          - 'line_quantity'
+          - 'revenue'
+      - join_path: 'lineitem.orders'
+        prefix: true
+        alias: 'order'
+        includes:
+          - 'o_orderkey'
+          - 'o_custkey'
+          - 'o_totalprice'
+          - 'o_orderdate'
+          - 'o_orderpriority'
+          - 'order_month'
+          - 'segment'
+          - 'order_count'
+          - 'order_total'
+          - 'avg_order'
+          - 'latest_month'
+          - 'from_auto'
+          - 'nations'
+          - 'nation_keys'
+          - 'any_big'
+          - 'all_big'
+          - 'mean'
+          - 'big_count'
+          - 'ones'
+          - 'urgent_total'
+      - join_path: 'lineitem.orders.customer'
+        prefix: true
+        alias: 'order_customer'
+        includes:
+          - 'c_custkey'
+          - 'c_nationkey'
+          - 'c_mktsegment'
+      - join_path: 'lineitem.orders.customer.nation'
+        prefix: true
+        alias: 'order_customer_nation'
+        includes:
+          - 'n_nationkey'
+          - 'n_name'

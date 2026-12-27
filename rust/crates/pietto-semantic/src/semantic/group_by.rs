@@ -371,12 +371,11 @@ pub fn grouped_let_select_hint(
 // The checks of grouped projections and of aggregates over rows of unknown
 // type (py lines 109-1574 and the diagnostics), in Python order.
 //
-// shortcut: the aggregate argument-form checks (`effective_*`,
-// `accepts_argument_form`, `is_supported_*_expression`, `unfit_argument`,
+// The aggregate argument-form checks (`effective_*`, `accepts_argument_form`,
+// `is_supported_*_expression`, `unfit_argument`,
 // `count_distinct_tuple_diagnostic`) build let-substituted nodes, so they run
-// on a copy of the arena (propagation hands this module `&Ast`); thread
-// `&mut Ast` through relation_schemas and the JOIN input builder if the copy
-// shows in profiles. The typing helpers that read `builtin_shadows`
+// on a scratch arena, which shares the nodes of the one that propagation hands
+// this module as `&Ast`. The typing helpers that read `builtin_shadows`
 // (`condition_value_type`, `null_arithmetic_argument_diagnostics`,
 // `unfit_argument`) get the default scope, as sem1's wrappers do: only a
 // `concat` call in a file that declares a callable `concat`, inside such an
@@ -395,9 +394,14 @@ use pietto_diag::errors::{Diagnostic, Severity};
 
 use crate::_builtin_shadows::ShadowScope;
 use crate::py::NameExprOrDottedNameExpr as Field;
+use crate::semantic::grouping_sets::written_name;
 use crate::semantic::model::{
-    EffectiveNullability, ResolvedType, RowField, RowSchema, TypeKind, ValueType, ValueTypeKind,
+    CheckMode, EffectiveNullability, ResolvedType, RowField, RowSchema, TypeKind, ValueType,
+    ValueTypeKind,
 };
+use crate::semantic::relation_schemas::_unnamed_projection_diagnostic;
+use crate::semantic::typed_places::keep_typed;
+use crate::semantic::window_input_analysis::_field_value_type;
 
 type ValueTypes = IndexMap<Expr, Arc<ValueType>>;
 type LetMap = IndexMap<String, Expr>;
@@ -498,7 +502,8 @@ pub fn project_grouped_schema(
     reported_errors: Option<&Reported>,
     order_output_ports: bool,
 ) -> (Arc<RowSchema>, Vec<Arc<Diagnostic>>) {
-    use crate::semantic::aggregates::contains_semantic_aggregate;
+    use crate::semantic::aggregates::{contains_semantic_aggregate, refused_output_form};
+    use crate::semantic::grouping_sets::{flag_type, sets_of};
 
     let mut diagnostics: Vec<Arc<Diagnostic>> = Vec::new();
     if group_by_clause(ast, *definition).is_none() {
@@ -521,9 +526,21 @@ pub fn project_grouped_schema(
     );
     diagnostics.extend(key_diagnostics);
 
+    let clause = group_by_clause(ast, *definition);
+    let sets = sets_of(ast, clause);
+    let items = clause.map_or(&[][..], |clause| &ast.get(clause).items);
     let mut key_fields: IndexMap<String, Arc<RowField>> = IndexMap::new();
     for key in &group_keys {
-        key_fields.insert(key.identity.clone(), key.field.clone());
+        // An editor shows what the key can hold in the joined rows, not what its shape declares.
+        let written = field_expr(&key_field(ast.get(key.item).key));
+        keep_typed(ast, written, None, &_field_value_type(&key.field));
+        let mut field = key.field.clone();
+        let place = items.iter().position(|item| *item == key.item);
+        if place.is_some_and(|place| sets.iter().any(|set| !set.contains(&place))) {
+            // A row of a set without the key has None there.
+            Arc::make_mut(&mut field).nullability = EffectiveNullability::Nullable;
+        }
+        key_fields.insert(key.identity.clone(), field);
     }
     let mut fields: IndexMap<String, Arc<RowField>> = IndexMap::new();
     let mut outputs: IndexMap<String, Arc<_GroupedOrderOutput>> = IndexMap::new();
@@ -532,12 +549,7 @@ pub fn project_grouped_schema(
     let mut quiet_order_names: BTreeSet<String> = BTreeSet::new();
     let mut saw_valid_aggregate = false;
     let mut saw_invalid_projection = false;
-    let items = select_items(ast, *definition);
-    let has_aggregate = items
-        .iter()
-        .any(|item| contains_semantic_aggregate(ast, ast.get(*item).expression));
-
-    for item in items {
+    for item in select_items(ast, *definition) {
         let expression = ast.get(item).expression;
         let output_name = _projection_output_name(ast, item);
         if let Some(name) = &output_name {
@@ -571,10 +583,28 @@ pub fn project_grouped_schema(
                             nullability: value_type.nullability,
                             definition: None,
                             elements: None,
-                            digits: value_type.digits,
+                            digits: value_type.column_digits(),
                         }),
                     );
                 }
+            }
+            continue;
+        }
+
+        if let Some(flag) = flag_type(ast, expression).filter(|_| !sets.is_empty()) {
+            if let Some(name) = &output_name {
+                fields.insert(
+                    name.clone(),
+                    Arc::new(RowField {
+                        name: name.clone(),
+                        resolved_type: flag.resolved_type.clone(),
+                        nullability: flag.nullability,
+                        definition: None,
+                        elements: None,
+                        digits: flag.column_digits(),
+                    }),
+                );
+                outputs.insert(name.clone(), order_output(true, None, None));
             }
             continue;
         }
@@ -661,16 +691,7 @@ pub fn project_grouped_schema(
 
         if let Some(field) = as_field(expression) {
             if let Some(read) = _resolve_input_field(ast, definition, expression, &input_schema) {
-                let value_type = crate::semantic::joins::_field_value_type(&read);
-                let extremum = crate::semantic::aggregates::is_supported_extrema_argument(
-                    &crate::semantic::expressions::_canonical_value_type(
-                        ast,
-                        &value_type,
-                        type_expansions,
-                        true,
-                    ),
-                );
-                diagnostics.push(_non_grouped_projection_diagnostic(ast, &field, extremum));
+                diagnostics.push(non_grouped_read(ast, field, &read, type_expansions));
             } else if let Field::NameExpr(id) = field
                 && !rejected_lets.contains(&ast.get(id).name)
             {
@@ -681,7 +702,7 @@ pub fn project_grouped_schema(
                     &input_schema,
                     let_expansions,
                 );
-                diagnostics.push(_unknown_field_diagnostic(ast, &field, &hint));
+                diagnostics.push(unknown_read(ast, &field, &hint, &input_schema));
             }
             if let Some(name) = &output_name {
                 fields.insert(name.clone(), _unknown_row_field(name));
@@ -691,29 +712,33 @@ pub fn project_grouped_schema(
             continue;
         }
 
-        if has_aggregate {
-            let (field, _, valid) = composed_aggregate_output_field(
-                ast,
-                item,
-                definition,
-                &input_schema,
-                expression_value_types,
-                let_expansions,
-                type_expansions,
-                let_extrema,
-                reported_errors,
+        let (field, found, valid) = composed_aggregate_output_field(
+            ast,
+            item,
+            definition,
+            &input_schema,
+            expression_value_types,
+            let_expansions,
+            type_expansions,
+            let_extrema,
+            reported_errors,
+        );
+        if valid && let Some(field) = field {
+            outputs.insert(
+                field.name.clone(),
+                order_output(true, None, Some(expression)),
             );
-            if valid && let Some(field) = field {
-                outputs.insert(
-                    field.name.clone(),
-                    order_output(true, None, Some(expression)),
-                );
-                fields.insert(field.name.clone(), field);
-                continue;
-            }
+            fields.insert(field.name.clone(), field);
+            continue;
         }
-
-        diagnostics.push(_scalar_grouped_projection_diagnostic(ast, expression));
+        // An error inside an accepted form is its typing's, or stands in `found`.
+        if let Some(form) = refused_output_form(ast, expression) {
+            diagnostics.push(_scalar_grouped_projection_diagnostic(ast, expression, form));
+        } else if output_name.is_none() {
+            diagnostics.extend(_unnamed_projection_diagnostic(ast, item, CheckMode::Strict));
+        } else {
+            diagnostics.extend(found);
+        }
         if let Some(name) = &output_name {
             fields.insert(name.clone(), _unknown_row_field(name));
             outputs.insert(name.clone(), order_output(false, None, None));
@@ -825,7 +850,7 @@ pub fn _resolve_group_keys(
                 nullability: typed.nullability,
                 definition: None,
                 elements: None,
-                digits: typed.digits,
+                digits: typed.column_digits(),
             }));
         }
         let Some(identity) = identity else {
@@ -844,7 +869,7 @@ pub fn _resolve_group_keys(
                 } else {
                     String::new()
                 };
-                diagnostics.push(_unknown_field_diagnostic(ast, &key, &hint));
+                diagnostics.push(unknown_read(ast, &key, &hint, input_schema));
             }
             continue;
         };
@@ -910,16 +935,18 @@ pub fn _aggregate_output_field(
 ) -> (Option<Arc<RowField>>, Vec<Arc<Diagnostic>>, bool) {
     use crate::semantic::aggregates::{
         COUNT_VALUE_TYPE, RefusedArgument, accepts_projection_argument,
-        aggregate_alias_required_diagnostic, deferred_argument_expression_diagnostic,
-        extremum_refuses_let, is_count_distinct_tuple, is_semantic_aggregate_call,
+        aggregate_alias_required_diagnostic, deferred_argument, extremum_refuses_let,
+        is_count_distinct_tuple, is_semantic_aggregate_call,
         is_supported_semantic_aggregate_argument, is_supported_semantic_aggregate_arity,
         nested_aggregate_diagnostic, nested_semantic_aggregate, quantile_fraction_diagnostic,
         semantic_aggregate_call_name, semantic_projection_aggregate_result_value_type,
-        unknown_row_generator_diagnostic, wrong_argument_type_diagnostic, wrong_arity_diagnostic,
+        unknown_places_diagnostic, unknown_row_generator_diagnostic, with_quantile_digits,
+        wrong_argument_type_diagnostic, wrong_arity_diagnostic,
     };
     use crate::semantic::expressions::_canonical_value_type;
 
     let expression = aggregate_expression.map_or(ast.get(item).expression, Expr::CallExpr);
+    let single = !input_schema.is_unknown && !input_schema.joined;
     let mut diagnostics: Vec<Arc<Diagnostic>> = Vec::new();
 
     if let Some(nested) = nested_semantic_aggregate(ast, expression) {
@@ -1045,7 +1072,9 @@ pub fn _aggregate_output_field(
                     ast,
                     call,
                     &crate::semantic::expressions::shown_type_name(ast, authored_type),
-                    true,
+                    &_canonical_value_type(ast, authored_type, type_expansions, true),
+                    let_expansions,
+                    Some(input_schema),
                 ));
             }
             return refused(diagnostics);
@@ -1082,12 +1111,12 @@ pub fn _aggregate_output_field(
                 reported_errors,
                 false,
             ) {
-                diagnostics.push(deferred_argument_expression_diagnostic(
+                diagnostics.push(deferred_argument(input_schema.joined)(
                     ast,
                     call,
-                    true,
                     RefusedArgument::Untyped(expression_value_types, type_expansions),
                     let_expansions,
+                    single,
                 ));
             }
             return refused(diagnostics);
@@ -1099,8 +1128,14 @@ pub fn _aggregate_output_field(
                 ast,
                 call,
                 &crate::semantic::expressions::shown_type_name(ast, authored_type),
-                true,
+                &canonical,
+                let_expansions,
+                Some(input_schema),
             ));
+            return refused(diagnostics);
+        }
+        if let Some(refusal) = unknown_places_diagnostic(ast, call, &canonical) {
+            diagnostics.push(refusal);
             return refused(diagnostics);
         }
         if (!let_extrema
@@ -1111,15 +1146,15 @@ pub fn _aggregate_output_field(
                 argument,
                 &canonical,
                 let_expansions,
-                !input_schema.is_unknown && !input_schema.joined,
+                single,
             )
         {
-            diagnostics.push(deferred_argument_expression_diagnostic(
+            diagnostics.push(deferred_argument(input_schema.joined)(
                 ast,
                 call,
-                true,
                 RefusedArgument::Typed(&canonical),
                 let_expansions,
+                single,
             ));
             return refused(diagnostics);
         }
@@ -1137,10 +1172,10 @@ pub fn _aggregate_output_field(
         .filter(|value_type| value_type.kind != ValueTypeKind::Unknown)
         .cloned()
         .or_else(|| {
-            semantic_projection_aggregate_result_value_type(
-                &function_name,
-                argument_type.as_deref(),
-            )
+            let argument_type = argument_type.as_deref();
+            let result =
+                semantic_projection_aggregate_result_value_type(&function_name, argument_type)?;
+            Some(with_quantile_digits(ast, call, argument_type, result))
         });
     let Some(value_type) = value_type else {
         return refused(diagnostics);
@@ -1152,7 +1187,7 @@ pub fn _aggregate_output_field(
             nullability: value_type.nullability,
             definition: None,
             elements: None,
-            digits: value_type.digits,
+            digits: value_type.column_digits(),
         })),
         diagnostics,
         true,
@@ -1205,19 +1240,42 @@ pub fn composed_aggregate_output_field(
                 ))
         })
     };
-    let Some(leaves) = leaves.filter(|leaves| {
-        leaves.iter().all(|leaf| {
-            is_semantic_aggregate_call(ast, *leaf)
-                || matches!(leaf, Expr::LiteralExpr(_) | Expr::ParameterRefExpr(_))
-                || in_group_scope(*leaf)
-        })
-    }) else {
+    let Some(leaves) = leaves else {
         return (
             _unknown_named_field(alias.as_deref()),
             vec![deferred_composition_diagnostic(ast, expression)],
             false,
         );
     };
+    let row_reads: Vec<Expr> = leaves
+        .iter()
+        .copied()
+        .filter(|leaf| {
+            !is_semantic_aggregate_call(ast, *leaf)
+                && !matches!(leaf, Expr::LiteralExpr(_) | Expr::ParameterRefExpr(_))
+                && !in_group_scope(*leaf)
+        })
+        .collect();
+    if !row_reads.is_empty() {
+        // Typing reports a name that is no field.
+        let found = (row_reads.into_iter())
+            .filter(|read| {
+                let span = crate::py::span(ast, read.raw());
+                let at = (i64::from(span.line), i64::from(span.column));
+                !in_unknown_function(at, reported_errors.into_iter().flatten())
+            })
+            .filter_map(|read| {
+                let name = as_field(read)?;
+                if let Some(field) = _resolve_input_field(ast, definition, read, input_schema) {
+                    return Some(non_grouped_read(ast, name, &field, type_expansions));
+                }
+                let_expansions
+                    .is_some_and(|lets| lets.contains_key(&_field_text(ast, &name)))
+                    .then(|| _non_grouped_projection_diagnostic(ast, &name, false))
+            })
+            .collect();
+        return (_unknown_named_field(alias.as_deref()), found, false);
+    }
     let mut diagnostics: Vec<Arc<Diagnostic>> = Vec::new();
     let mut valid = alias.is_some();
     for leaf in leaves {
@@ -1248,7 +1306,18 @@ pub fn composed_aggregate_output_field(
         valid,
         value_type.filter(|value_type| known(Some(value_type))),
     ) else {
-        return (_unknown_named_field(alias.as_deref()), diagnostics, false);
+        // `None` has no type of its own; the output stands as in a query without GROUP BY.
+        let none =
+            valid && crate::semantic::expressions::_reads_only_null(ast, expression, &no_lets);
+        // No SQL holds it, as over a JOIN: named here where no other error says why.
+        if valid
+            && !none
+            && !input_schema.is_unknown
+            && reported_errors.is_some_and(BTreeSet::is_empty)
+        {
+            diagnostics.push(deferred_composition_diagnostic(ast, expression));
+        }
+        return (_unknown_named_field(alias.as_deref()), diagnostics, none);
     };
     (
         Some(Arc::new(RowField {
@@ -1257,7 +1326,7 @@ pub fn composed_aggregate_output_field(
             nullability: value_type.nullability,
             definition: None,
             elements: None,
-            digits: value_type.digits,
+            digits: value_type.column_digits(),
         })),
         diagnostics,
         true,
@@ -1606,11 +1675,12 @@ pub fn unknown_to_aggregate(
     reading_field: bool,
 ) -> bool {
     use crate::semantic::aggregates::{
-        accepts_argument_form, aggregate_argument_can_use_let_scope, aggregate_reads_let_values,
-        child_expressions, effective_semantic_aggregate_argument_expression, extremum_reads_let,
+        INT_NULLABLE_VALUE_TYPE, accepts_argument_form, accepts_projection_argument,
+        aggregate_argument_can_use_let_scope, aggregate_reads_let_values, child_expressions,
+        effective_semantic_aggregate_argument_expression, extremum_reads_let,
     };
     use crate::semantic::expressions::{
-        let_value, null_arithmetic_argument_diagnostics, unfit_argument,
+        conditional_part_errors, let_value, null_arithmetic_argument_diagnostics, unfit_argument,
     };
 
     let Some(value_types) = value_types else {
@@ -1624,6 +1694,7 @@ pub fn unknown_to_aggregate(
             } else {
                 argument
             };
+        let reported = reported_list(reported);
         if !null_arithmetic_argument_diagnostics(
             ast,
             &shadows,
@@ -1632,9 +1703,10 @@ pub fn unknown_to_aggregate(
             value_types,
             let_expansions,
             type_expansions,
-            &reported_list(reported),
+            &reported,
         )
         .is_empty()
+            || !conditional_part_errors(ast, error_argument, &reported).is_empty()
         {
             return true;
         }
@@ -1702,7 +1774,7 @@ pub fn unknown_to_aggregate(
         argument,
         let_expansions,
     );
-    let mut pending = vec![effective];
+    let (mut pending, mut seen) = (vec![effective], HashSet::new());
     let mut followed: HashSet<String> = HashSet::new();
     let mut reads_field = false;
     while !reads_field {
@@ -1710,7 +1782,10 @@ pub fn unknown_to_aggregate(
             break;
         };
         if !matches!(node, Expr::NameExpr(_) | Expr::DottedNameExpr(_)) {
-            pending.extend(child_expressions(&scratch, node));
+            // A `let` written in place is one node for all its readers.
+            if seen.insert(node) {
+                pending.extend(child_expressions(&scratch, node));
+            }
             continue;
         }
         // A name met again (`w = w`) is checked as the read it is.
@@ -1740,9 +1815,18 @@ pub fn unknown_to_aggregate(
     }
     // In a form the aggregate accepts for no argument type, it is also
     // PIE-S2315, which no argument type would avoid.
+    let single = !input_schema.is_unknown && !input_schema.joined;
     !extremum
         && holds_unfit(&mut scratch, argument)
-        && accepts_argument_form(&mut scratch, function_name, argument, let_expansions)
+        && (accepts_argument_form(&mut scratch, function_name, argument, let_expansions)
+            || accepts_projection_argument(
+                &mut scratch,
+                function_name,
+                argument,
+                &INT_NULLABLE_VALUE_TYPE,
+                let_expansions,
+                single,
+            ))
 }
 
 /// py: `semantic/group_by.py:1172` — check the aggregate `expression` of a
@@ -1765,7 +1849,9 @@ pub fn unknown_row_aggregate(
         deferred_argument_expression_diagnostic, effective_semantic_aggregate_argument_expression,
         is_supported_semantic_aggregate_argument_expression,
     };
-    use crate::semantic::expressions::{let_value, null_arithmetic_argument_diagnostics};
+    use crate::semantic::expressions::{
+        conditional_part_errors, let_value, null_arithmetic_argument_diagnostics,
+    };
 
     let argument = ast.get(expression).arguments[0];
     let reads = _reads_unknown_row(
@@ -1826,6 +1912,7 @@ pub fn unknown_row_aggregate(
             } else {
                 argument
             };
+        let reported = reported_list(reported);
         if !null_arithmetic_argument_diagnostics(
             ast,
             &ShadowScope::current(),
@@ -1834,9 +1921,10 @@ pub fn unknown_row_aggregate(
             value_types,
             let_expansions,
             type_expansions,
-            &reported_list(reported),
+            &reported,
         )
         .is_empty()
+            || !conditional_part_errors(ast, error_argument, &reported).is_empty()
         {
             return Some((false, Vec::new()));
         }
@@ -1846,9 +1934,9 @@ pub fn unknown_row_aggregate(
         vec![deferred_argument_expression_diagnostic(
             ast,
             expression,
-            true,
             RefusedArgument::OfUnknownRow,
             let_expansions,
+            false,
         )],
     ))
 }
@@ -1893,6 +1981,7 @@ pub fn _argument_types(
     type_expansions: Option<&TypeExpansions>,
 ) -> Option<BTreeSet<String>> {
     use crate::semantic::aggregates::child_expressions;
+    use crate::semantic::constant_expressions::free_constant;
     use crate::semantic::expressions::{
         _canonical_value_type, condition_value_type, let_value, resolved_binary_value_type,
     };
@@ -1958,6 +2047,7 @@ pub fn _argument_types(
                     &other_type,
                     &other_type,
                     true,
+                    false,
                 )
                 .1
                 .is_some();
@@ -2000,7 +2090,11 @@ pub fn _argument_types(
         }
         if operands.is_empty() {
             if let Some(known_type) = known_type {
-                let names = _type_names(&known_type);
+                let mut names = _type_names(&known_type);
+                if free_constant(ast, node).is_some() {
+                    // A number constant is a Float beside a Float.
+                    names.insert("Float".to_owned());
+                }
                 return Some((Some(known_type), names));
             }
             let types = match field(node) {
@@ -2246,6 +2340,7 @@ pub fn _binary_types(
                 &_builtin_type(left_name),
                 &_builtin_type(right_name),
                 true,
+                false,
             );
             if expected.is_none() && result.kind == ValueTypeKind::Known {
                 found.insert(result.resolved_type.name.clone());
@@ -2320,17 +2415,22 @@ pub fn _reads_unknown_row(
     }
     let empty = IndexMap::new();
     let lets = let_expansions.unwrap_or(&empty);
-    let mut pending: Vec<(Expr, BTreeSet<String>)> = vec![(argument, BTreeSet::new())];
-    while let Some((node, reached)) = pending.pop() {
+    // Each `let` value once, and none again below itself: a chain of them that each read
+    // the last twice has a path to the first for each of 2^n readings.
+    let (mut entered, mut within) = (HashSet::new(), HashSet::new());
+    let mut pending = vec![(argument, false)];
+    while let Some((node, leaves)) = pending.pop() {
         match node {
             Expr::NameExpr(id) if lets.contains_key(&ast.get(id).name) => {
                 let name = &ast.get(id).name;
-                if reached.contains(name) {
+                if leaves {
+                    within.remove(name);
+                } else if within.contains(name) {
                     return Some(false);
+                } else if entered.insert(name) {
+                    within.insert(name);
+                    pending.extend([(node, true), (lets[name], false)]);
                 }
-                let mut next = reached.clone();
-                next.insert(name.clone());
-                pending.push((lets[name], next));
             }
             Expr::NameExpr(_) | Expr::DottedNameExpr(_) => {
                 if _resolve_input_field(ast, definition, node, input_schema).is_none() {
@@ -2340,7 +2440,7 @@ pub fn _reads_unknown_row(
             _ => pending.extend(
                 child_expressions(ast, node)
                     .into_iter()
-                    .map(|child| (child, reached.clone())),
+                    .map(|child| (child, false)),
             ),
         }
     }
@@ -2388,14 +2488,71 @@ pub fn _unknown_field_diagnostic(ast: &Ast, expression: &Field, hint: &str) -> A
     )
 }
 
+/// [`_unknown_field_diagnostic`] of a read of `input_schema`, whose way ends it where no `hint` does.
+pub fn unknown_read(
+    ast: &Ast,
+    expression: &Field,
+    hint: &str,
+    input_schema: &RowSchema,
+) -> Arc<Diagnostic> {
+    use crate::semantic::expressions::{row_read_way, with_way};
+
+    let diagnostic = _unknown_field_diagnostic(ast, expression, hint);
+    let parts = match expression {
+        Field::NameExpr(id) => std::slice::from_ref(&ast.get(*id).name),
+        Field::DottedNameExpr(id) => ast.get(*id).parts.as_slice(),
+    };
+    let way = hint
+        .is_empty()
+        .then(|| row_read_way(ast, parts, input_schema))
+        .flatten();
+    with_way(diagnostic, way)
+}
+
 /// py: `semantic/group_by.py:1823`
 pub fn _duplicate_group_key_diagnostic(ast: &Ast, expression: &Field) -> Arc<Diagnostic> {
+    let key = match *expression {
+        Field::NameExpr(id) => Expr::NameExpr(id),
+        Field::DottedNameExpr(id) => Expr::DottedNameExpr(id),
+    };
     _diagnostic(
         ast,
         field_raw(expression),
         "PIE-S2317",
-        &format!("Duplicate GROUP BY key: {}", _field_text(ast, expression)),
+        &format!("Duplicate GROUP BY key: {}", written_name(ast, key)),
     )
+}
+
+/// Whether a line and column stand in a call that `reported` names as an unknown function, whose
+/// message says what to write in its place.
+pub fn in_unknown_function<'a>(
+    at: (i64, i64),
+    reported: impl IntoIterator<Item = &'a Arc<Diagnostic>>,
+) -> bool {
+    reported.into_iter().any(|error| {
+        let call = &error.location;
+        error.code == "PIE-S2103"
+            && (call.line, call.column) <= at
+            && (call.end_line.zip(call.end_column)).is_some_and(|end| at < end)
+    })
+}
+
+/// The refusal of `read`, a field of the row that is no GROUP BY key.
+fn non_grouped_read(
+    ast: &Ast,
+    read: Field,
+    field: &Arc<RowField>,
+    type_expansions: Option<&TypeExpansions>,
+) -> Arc<Diagnostic> {
+    let value_type = crate::semantic::joins::_field_value_type(field);
+    let canonical = crate::semantic::expressions::_canonical_value_type(
+        ast,
+        &value_type,
+        type_expansions,
+        true,
+    );
+    let extremum = crate::semantic::aggregates::is_supported_extrema_argument(&canonical);
+    _non_grouped_projection_diagnostic(ast, &read, extremum)
 }
 
 /// py: `semantic/group_by.py:1833`; `extremum`: whether `max` takes the field's type, so that
@@ -2421,12 +2578,16 @@ pub fn _non_grouped_projection_diagnostic(
 }
 
 /// py: `semantic/group_by.py:1843`
-pub fn _scalar_grouped_projection_diagnostic(ast: &Ast, expression: Expr) -> Arc<Diagnostic> {
+pub fn _scalar_grouped_projection_diagnostic(
+    ast: &Ast,
+    expression: Expr,
+    form: &str,
+) -> Arc<Diagnostic> {
     _hinted_diagnostic(
         ast,
         expression.raw(),
         "PIE-S2319",
-        "Grouped scalar projection expressions are not supported yet",
+        &format!("A grouped output cannot hold {form}"),
         "select the GROUP BY keys and aggregates by name here, then compute or add the column in another \
          query that reads this one with `from` and has no `group by`",
     )

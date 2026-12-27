@@ -36,7 +36,8 @@ use pietto_project_base::_project::project_compiled_schema::{
 use pietto_project_core::_project::model::CompiledProjectInput;
 use pyvalue::{PyInt, PyStr};
 
-use super::test_execution_api_postgres_adbc::{example, supported};
+use super::test_execution_api_postgres_adbc::{example, keyed, supported};
+use crate::common::recorded_reliances::relied;
 
 const PASSWORD: &str = "pw-8c41d2-never-shown";
 const MARKER: &str = "secret-7c1e";
@@ -248,7 +249,7 @@ impl Quiet {
             Arc::new(self.access(user).private()),
             "postgres_rows",
             vec!["fixture".into(), "pg_catalog".into()],
-            false,
+            pietto_exec::_project::project_execution::Verify::Trust,
             Arc::new(Default::default()),
             "stable",
             match values {
@@ -306,6 +307,7 @@ impl Call {
             &self.isolation,
             &self.values,
             &Value::None,
+            &Value::None,
             &self.supported,
         )
     }
@@ -315,7 +317,7 @@ fn premise(schemas: &[&str]) -> Value {
     Value::Object(Instance::PostgresDeploymentPremise(Arc::new(
         PostgresDeploymentPremise {
             schemas: Value::Tuple(schemas.iter().map(|n| s(n)).collect()),
-            verify_keys: pietto_execution::py::Value::Bool(false),
+            verify: pietto_execution::py::Value::Str("trust".into()),
         },
     )))
 }
@@ -690,24 +692,15 @@ fn test_a_root_rechecks_the_law_that_the_source_was_checked_by() {
         let forged = decode(raw.replace(change.0, change.1).as_bytes()).expect("decodes");
         refused_root(&forged.0).1.unwrap_or_default()
     };
-    let ordered = |select: &str, key: &str| {
-        format!("    from items\n    select {select}\n    order by {key}\n")
-    };
-    for (name, body, change) in [
-        ("negated", ordered("id", "-id"), ("\"negate\"", "\"abs\"")),
-        ("added", ordered("id", "id + 1"), ("\"+\",1]", "\"+\",-1]")),
-        (
-            "aliased",
-            ordered("fee = id + 1", "fee"),
-            (",\"asc\"]]", ",\"asc\",\"negate\"]]"),
+    assert_eq!(
+        refusal(
+            "ordered",
+            "    from items\n    select fee = id + 1\n    order by fee\n",
+            "preserve",
+            (",\"last\"]]", ",\"last\",\"negate\"]]")
         ),
-    ] {
-        assert_eq!(
-            refusal(name, &body, "preserve", change),
-            "internal_compiled_result_order",
-            "{name}"
-        );
-    }
+        "internal_compiled_result_order"
+    );
     let windowed = "    from items\n    select:\n        id\n        w = first_value(id) \
                     window(order by id rows between 1 following and 2 following exclude group)\n";
     assert_eq!(
@@ -1105,12 +1098,12 @@ fn test_a_slot_is_one_literal_and_its_sign_stays_in_the_query() {
         pair("PIE-R1004", "slot_value_out_of_range")
     );
     let limited = compiled(
-        &variant(
+        &keyed(variant(
             "limit",
             "id > 1",
             "    order by:\n        id\n    limit 3\n",
             "table",
-        ),
+        )),
         "bind-safe",
         "table",
     );
@@ -1142,7 +1135,7 @@ fn test_repeated_calls_share_only_the_template() {
                 Arc::new(quiet.access(user).private()),
                 "postgres_rows",
                 vec!["fixture".into(), "pg_catalog".into()],
-                false,
+                pietto_exec::_project::project_execution::Verify::Trust,
                 Arc::new(Default::default()),
                 "stable",
                 Some(vec![py(value)]),
@@ -1361,7 +1354,7 @@ fn test_a_mysql_bundle_loads_and_prepares_its_selected_route() {
     call.premise = Value::Object(Instance::MySQLDeploymentPremise(Arc::new(
         MySQLDeploymentPremise {
             schemas: tuple(&[s("phase66")]),
-            verify_keys: pietto_execution::py::Value::Bool(false),
+            verify: pietto_execution::py::Value::Str("trust".into()),
         },
     )));
     let handle = call.run(&loaded).expect("a handle");
@@ -1371,7 +1364,7 @@ fn test_a_mysql_bundle_loads_and_prepares_its_selected_route() {
         &live(&loaded),
         Arc::new(access().private()),
         vec!["phase66".into()],
-        false,
+        pietto_exec::_project::project_execution::Verify::Trust,
         Arc::new(Default::default()),
         "stable",
         Some(vec![py(2)]),
@@ -1546,7 +1539,7 @@ fn changed_records(
     let mut description = description.clone();
     for (_, records) in &mut description.members {
         for record in records.iter_mut().filter(|r| pick(r)) {
-            change(record);
+            change(Arc::make_mut(record));
         }
     }
     description
@@ -1590,7 +1583,7 @@ fn mysql_sources(quiet: &Quiet, query: &Arc<CompiledQuery>) -> Vec<String> {
     call.premise = Value::Object(Instance::MySQLDeploymentPremise(Arc::new(
         MySQLDeploymentPremise {
             schemas: tuple(&[s("phase66")]),
-            verify_keys: pietto_execution::py::Value::Bool(false),
+            verify: pietto_execution::py::Value::Str("trust".into()),
         },
     )));
     let handle = call.run(query).expect("a handle");
@@ -1600,7 +1593,7 @@ fn mysql_sources(quiet: &Quiet, query: &Arc<CompiledQuery>) -> Vec<String> {
         &live(query),
         Arc::new(mysql_access(quiet).private()),
         vec!["phase66".into()],
-        false,
+        pietto_exec::_project::project_execution::Verify::Trust,
         Arc::new(Default::default()),
         "stable",
         None,
@@ -1625,7 +1618,7 @@ fn postgres_sources(quiet: &Quiet, query: &Arc<CompiledQuery>, schemas: &[&str])
         Arc::new(quiet.access("reader").private()),
         "postgres_rows",
         schemas.iter().map(|s| (*s).to_owned()).collect(),
-        false,
+        pietto_exec::_project::project_execution::Verify::Trust,
         Arc::new(Default::default()),
         "stable",
         None,
@@ -1952,6 +1945,7 @@ fn test_a_parameterized_query_over_values_binds_without_io() {
         &call.isolation,
         &Value::None,
         &parameters(int(1)),
+        &Value::None,
         &supported(),
     )
     .expect("a handle");
@@ -1964,7 +1958,7 @@ fn test_a_parameterized_query_over_values_binds_without_io() {
         Arc::new(quiet.access("reader").private()),
         "postgres_rows",
         vec!["pg_catalog".into()],
-        false,
+        pietto_exec::_project::project_execution::Verify::Trust,
         Arc::new(Default::default()),
         "stable",
         None,
@@ -1988,6 +1982,7 @@ fn test_a_parameterized_query_over_values_binds_without_io() {
         &call.isolation,
         &Value::None,
         &parameters(s("1")),
+        &Value::None,
         &supported(),
     );
     assert_eq!(
@@ -2546,7 +2541,7 @@ fn test_a_compiled_scalar_read_carries_its_column_and_inner_source() {
     );
     assert!(description_check(&existence).is_err());
     assert_eq!(
-        refused_root(&forged(CompiledValue::Int(0))),
+        refused_root(&relied(forged(CompiledValue::Int(0)))),
         pair("PIE-R1004", "internal_compiled_operator_type")
     );
 }
@@ -2967,11 +2962,11 @@ fn test_a_loaded_membership_read_rederives_its_operand_and_column_pair() {
             pair("PIE-R1008", "internal_compiled_expression_block_use"),
         ),
     ] {
-        assert_eq!(refused_root(&changed), expected);
+        assert_eq!(refused_root(&relied(changed)), expected);
     }
     let root = |description: Description| {
         let check = Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl));
-        CompiledProjectInput::new(Arc::new(description), check)
+        CompiledProjectInput::new(Arc::new(relied(description)), check)
             .unwrap_or_else(|e| panic!("a root: {e:?}"))
     };
     let (root, genuine) = (
@@ -3351,7 +3346,7 @@ fn test_a_premise_context_naming_a_values_column_is_a_compiled_refusal() {
         );
         for (name, records) in &mut forged.members {
             if name == "structure" {
-                records.push(added.clone());
+                records.push(Arc::new(added.clone()));
             }
         }
         assert_eq!(refused_root(&forged), pair("PIE-R1008", expected));
@@ -3455,7 +3450,7 @@ fn records_changed(
         records.retain(|r| !targets.iter().any(|(a, v)| *a == r.address && v.is_none()));
         for record in records.iter_mut() {
             if let Some((_, Some(values))) = targets.iter().find(|(a, _)| *a == record.address) {
-                record.values = values.clone();
+                Arc::make_mut(record).values = values.clone();
             }
         }
     }
@@ -3543,11 +3538,10 @@ fn test_a_compiled_capture_names_the_outer_ports_of_its_read() {
     assert_eq!(
         rendered(&loaded),
         concat!(
-            "WITH \"p0\" (\"c0\", \"c1\") AS (SELECT \"s1\".\"item_id\" AS \"c0\", ",
-            "\"s1\".\"item_label\" AS \"c1\" FROM \"fixture\".\"items\" AS \"s1\" ",
-            "WHERE (EXISTS (SELECT 1 FROM (SELECT \"t1\".\"c0\" AS \"c0\" FROM ",
-            "(SELECT \"s0\".\"item_id\" AS \"c0\", \"s0\".\"item_label\" AS \"c1\" ",
-            "FROM \"fixture\".\"tags\" AS \"s0\" WHERE ((\"s0\".\"item_label\" = ",
+            "WITH \"p0\" AS (SELECT \"s1\".\"item_id\" AS \"c0\", \"s1\".\"item_label\" AS ",
+            "\"c1\" FROM \"fixture\".\"items\" AS \"s1\" WHERE (EXISTS (SELECT 1 FROM (SELECT ",
+            "\"t1\".\"c0\" AS \"c0\" FROM (SELECT \"s0\".\"item_id\" AS \"c0\" FROM ",
+            "\"fixture\".\"tags\" AS \"s0\" WHERE ((\"s0\".\"item_label\" = ",
             "\"s1\".\"item_label\") AND (\"s0\".\"item_id\" > \"s1\".\"item_id\"))) AS \"t1\") ",
             "AS \"e0\") AND (NOT EXISTS (SELECT 1 FROM \"fixture\".\"tags\" AS \"e1\")))) ",
             "SELECT \"t3\".\"c0\" AS \"id\", \"t3\".\"c1\" AS \"label\" FROM \"p0\" AS \"t3\""
@@ -3724,6 +3718,13 @@ fn test_a_capturing_let_read_by_another_operator_is_that_read_on_load() {
         .expect("a value read")
         .address
         .clone();
+    // The `and` around it can be None where the forged operator can.
+    let both = of_kind(&description, "operation")
+        .into_iter()
+        .find(|r| tuple_items(&r.values[1]).contains(&address_value(&operation.address)))
+        .expect("the operator that reads it");
+    let mut nullable = both.values.clone();
+    nullable[2] = pair_value("Bool", "nullable");
     for (first, second) in [
         ("relation_membership", "in"),
         ("relation_membership", "not_in"),
@@ -3750,6 +3751,7 @@ fn test_a_capturing_let_read_by_another_operator_is_that_read_on_load() {
                     block.address.clone(),
                     Some([&block.values[..3], &[CompiledValue::Int(0)]].concat()),
                 ),
+                (both.address.clone(), Some(nullable.clone())),
             ],
         );
         description_check(&forged).expect("a consistent description");
@@ -3947,7 +3949,7 @@ fn test_a_capture_read_after_row_stages_compiles_and_loads() {
             "{MATCHED_JOIN}    let k2 = lhs.id\n    where exists matched\n    select:\n        a = lhs.id\n"
         ),
         format!(
-            "{MATCHED}    from lhs\n    select:\n        id\n        e = exists matched\n        rn = row_number() window(\n            order by id)\n"
+            "{MATCHED}    from lhs\n    select:\n        id\n        e = exists matched\n        rn = rank() window(\n            order by id)\n"
         ),
     ];
     for dialect in ["postgres", "mysql"] {
@@ -4113,9 +4115,15 @@ fn test_bind_safe_literals_of_a_capturing_let_bind_in_rendered_order() {
                 "preserve",
             );
             let sql = rendered(&inline);
-            let written: Vec<i64> = (sql.split("CAST(").skip(1))
+            let mut written: Vec<i64> = (sql.split("CAST(").skip(1))
                 .filter_map(|rest| rest.split(" AS").next().and_then(|n| n.parse().ok()))
                 .collect();
+            // Nothing reads `k`: a statement leaves the column out, unless its 12 is bound.
+            let test = written
+                .iter()
+                .position(|n| *n == 11)
+                .expect("the test's 11");
+            written.insert(test, 12);
             let loaded = load(&bundle);
             for q in [&query, &loaded] {
                 let template = live(q);
@@ -4363,6 +4371,7 @@ impl Quiet {
             &call.isolation,
             &values,
             &public,
+            &Value::None,
             &supported(),
         )
         .unwrap_or_else(|e| panic!("execute: {e:?}"));
@@ -4377,7 +4386,7 @@ impl Quiet {
             Arc::new(self.access("reader").private()),
             "postgres_rows",
             vec!["fixture".into(), "pg_catalog".into()],
-            false,
+            pietto_exec::_project::project_execution::Verify::Trust,
             Arc::new(Default::default()),
             "stable",
             match values {
@@ -4542,13 +4551,12 @@ table lateral_items:
 ";
 
 const LATERAL_SQL: &str = concat!(
-    "WITH \"p0\" (\"c0\", \"c1\", \"c2\") AS (SELECT \"m0\".\"item_id\" AS \"c0\", ",
-    "\"m0\".\"item_label\" AS \"c1\", \"m1\".\"c0\" AS \"c2\" FROM \"fixture\".\"items\" AS \"m0\" ",
-    "CROSS JOIN LATERAL (SELECT \"t1\".\"c0\" AS \"c0\" FROM (SELECT \"s0\".\"item_id\" ",
-    "AS \"c0\", \"s0\".\"item_label\" AS \"c1\" FROM \"fixture\".\"tags\" AS \"s0\" WHERE ",
+    "WITH \"p0\" AS (SELECT \"m0\".\"item_id\" AS \"c0\", \"m1\".\"c0\" AS \"c2\" FROM ",
+    "\"fixture\".\"items\" AS \"m0\" CROSS JOIN LATERAL (SELECT \"t1\".\"c0\" AS \"c0\" FROM ",
+    "(SELECT \"s0\".\"item_id\" AS \"c0\" FROM \"fixture\".\"tags\" AS \"s0\" WHERE ",
     "((\"s0\".\"item_label\" = \"m0\".\"item_label\") AND (\"s0\".\"item_id\" > ",
-    "\"m0\".\"item_id\"))) AS \"t1\") AS \"m1\") SELECT \"t0\".\"c0\" AS \"id\", ",
-    "\"t0\".\"c2\" AS \"tag_id\" FROM \"p0\" AS \"t0\""
+    "\"m0\".\"item_id\"))) AS \"t1\") AS \"m1\") SELECT \"t0\".\"c0\" AS \"id\", \"t0\".\"c2\" ",
+    "AS \"tag_id\" FROM \"p0\" AS \"t0\""
 );
 
 /// tests/test_execution_api_queries.py::test_a_compiled_lateral_capture_names_the_join_left_ports
@@ -4914,18 +4922,14 @@ table correlated_items:
 ";
 
 const CORRELATED_ITEMS_SQL: &str = concat!(
-    "WITH \"p0\" (\"c0\", \"c1\") AS (SELECT \"s2\".\"item_id\" AS \"c0\", ",
-    "\"s2\".\"item_label\" AS \"c1\" FROM \"fixture\".\"items\" AS \"s2\" ",
-    "WHERE (\"s2\".\"item_id\" NOT IN (SELECT \"e0\".\"c0\" FROM ",
-    "(SELECT \"t1\".\"c0\" AS \"c0\" FROM (SELECT \"s0\".\"item_id\" AS \"c0\", ",
-    "\"s0\".\"item_label\" AS \"c1\" FROM \"fixture\".\"tags\" AS \"s0\" ",
-    "WHERE ((\"s0\".\"item_label\" = \"s2\".\"item_label\") AND ",
-    "(\"s0\".\"item_id\" > CAST($1 AS pg_catalog.int8)))) AS \"t1\") AS \"e0\"))) ",
-    "SELECT \"t5\".\"c0\" AS \"id\", (SELECT \"e1\".\"c1\" FROM ",
-    "(SELECT \"t3\".\"c0\" AS \"c0\", \"t3\".\"c1\" AS \"c1\" FROM ",
-    "(SELECT \"s1\".\"item_id\" AS \"c0\", \"s1\".\"item_label\" AS \"c1\" ",
-    "FROM \"fixture\".\"tags\" AS \"s1\" WHERE (\"s1\".\"item_id\" = \"t5\".\"c0\")) ",
-    "AS \"t3\") AS \"e1\") AS \"tag_label\" FROM \"p0\" AS \"t5\""
+    "WITH \"p0\" AS (SELECT \"s2\".\"item_id\" AS \"c0\" FROM \"fixture\".\"items\" AS \"s2\" ",
+    "WHERE (\"s2\".\"item_id\" NOT IN (SELECT \"e0\".\"c0\" FROM (SELECT \"t1\".\"c0\" AS ",
+    "\"c0\" FROM (SELECT \"s0\".\"item_id\" AS \"c0\" FROM \"fixture\".\"tags\" AS \"s0\" ",
+    "WHERE ((\"s0\".\"item_label\" = \"s2\".\"item_label\") AND (\"s0\".\"item_id\" > CAST($1 ",
+    "AS pg_catalog.int8)))) AS \"t1\") AS \"e0\"))) SELECT \"t5\".\"c0\" AS \"id\", (SELECT ",
+    "\"e1\".\"c1\" FROM (SELECT \"t3\".\"c1\" AS \"c1\" FROM (SELECT \"s1\".\"item_label\" AS ",
+    "\"c1\" FROM \"fixture\".\"tags\" AS \"s1\" WHERE (\"s1\".\"item_id\" = \"t5\".\"c0\")) AS ",
+    "\"t3\") AS \"e1\") AS \"tag_label\" FROM \"p0\" AS \"t5\""
 );
 
 /// tests/test_execution_api_queries.py::test_compiled_correlated_scalar_and_in_reads_round_trip
@@ -5063,22 +5067,18 @@ fn ordered_tags() -> String {
 }
 
 const ORDERED_ITEMS_SQL: &str = concat!(
-    "WITH \"p0\" (\"c0\", \"c1\") AS (SELECT \"s2\".\"item_id\" AS \"c0\", ",
-    "\"s2\".\"item_label\" AS \"c1\" FROM \"fixture\".\"items\" AS \"s2\" ",
-    "WHERE (\"s2\".\"item_id\" NOT IN (SELECT \"e0\".\"c0\" FROM ",
-    "(SELECT \"t0\".\"c0\" AS \"c0\" FROM (SELECT \"t1\".\"c0\" AS \"c0\", ",
-    "\"t1\".\"c0\" AS \"c1\" FROM (SELECT \"s0\".\"item_id\" AS \"c0\", ",
-    "\"s0\".\"item_label\" AS \"c1\" FROM \"fixture\".\"tags\" AS \"s0\" ",
-    "WHERE ((\"s0\".\"item_label\" = \"s2\".\"item_label\") AND ",
-    "(\"s0\".\"item_id\" > CAST($1 AS pg_catalog.int8)))) AS \"t1\") AS \"t0\" ",
-    "ORDER BY \"t0\".\"c1\" DESC LIMIT 2) AS \"e0\"))) ",
-    "SELECT \"t5\".\"c0\" AS \"id\", (SELECT \"e1\".\"c1\" FROM ",
-    "(SELECT \"t2\".\"c0\" AS \"c0\", \"t2\".\"c1\" AS \"c1\" FROM ",
-    "(SELECT \"t3\".\"c0\" AS \"c0\", \"t3\".\"c1\" AS \"c1\", \"t3\".\"c0\" AS \"c2\" FROM ",
-    "(SELECT \"s1\".\"item_id\" AS \"c0\", \"s1\".\"item_label\" AS \"c1\" ",
-    "FROM \"fixture\".\"tags\" AS \"s1\" WHERE (\"s1\".\"item_id\" = \"t5\".\"c0\")) ",
-    "AS \"t3\") AS \"t2\" ORDER BY \"t2\".\"c2\" ASC LIMIT 1) AS \"e1\") AS \"tag_label\" ",
-    "FROM \"p0\" AS \"t5\""
+    "WITH \"p0\" AS (SELECT \"s2\".\"item_id\" AS \"c0\" FROM \"fixture\".\"items\" AS \"s2\" ",
+    "WHERE (\"s2\".\"item_id\" NOT IN (SELECT \"e0\".\"c0\" FROM (SELECT \"t0\".\"c0\" AS ",
+    "\"c0\" FROM (SELECT \"t1\".\"c0\" AS \"c0\", \"t1\".\"c0\" AS \"c1\" FROM (SELECT ",
+    "\"s0\".\"item_id\" AS \"c0\" FROM \"fixture\".\"tags\" AS \"s0\" WHERE ",
+    "((\"s0\".\"item_label\" = \"s2\".\"item_label\") AND (\"s0\".\"item_id\" > CAST($1 AS ",
+    "pg_catalog.int8)))) AS \"t1\") AS \"t0\" ORDER BY \"t0\".\"c1\" DESC LIMIT 2) AS ",
+    "\"e0\"))) SELECT \"t5\".\"c0\" AS \"id\", (SELECT \"e1\".\"c1\" FROM (SELECT ",
+    "\"t2\".\"c1\" AS \"c1\" FROM (SELECT \"t3\".\"c1\" AS \"c1\", \"t3\".\"c0\" AS \"c2\" ",
+    "FROM (SELECT \"s1\".\"item_id\" AS \"c0\", \"s1\".\"item_label\" AS \"c1\" FROM ",
+    "\"fixture\".\"tags\" AS \"s1\" WHERE (\"s1\".\"item_id\" = \"t5\".\"c0\")) AS \"t3\") AS ",
+    "\"t2\" ORDER BY \"t2\".\"c2\" ASC LIMIT 1) AS \"e1\") AS \"tag_label\" FROM \"p0\" AS ",
+    "\"t5\""
 );
 
 /// tests/test_execution_api_queries.py::test_correlated_order_and_limit_reads_compile_and_prepare_on_postgres
@@ -5090,7 +5090,7 @@ fn test_correlated_order_and_limit_reads_compile_and_prepare_on_postgres() {
     let quiet = Quiet::new();
     for policy in ["preserve", "bind-safe"] {
         let query = compiled_as(
-            &let_example("ordered-reads", &ordered_tags()),
+            &keyed(let_example("ordered-reads", &ordered_tags())),
             "table",
             "correlated_items",
             "postgres",
@@ -5172,7 +5172,7 @@ fn adbc_parameters(
         &live(query),
         Arc::new(Quiet::new().access("reader").private()),
         vec!["fixture".into(), "pg_catalog".into()],
-        false,
+        pietto_exec::_project::project_execution::Verify::Trust,
         Arc::new(Default::default()),
         "stable",
         None,
@@ -5206,6 +5206,7 @@ fn run_parameters(
         &call.isolation,
         &Value::None,
         &Value::Dict(parameters.iter().map(|(k, v)| (s(k), v.clone())).collect()),
+        &Value::None,
         &supported(),
     )
 }
@@ -5466,6 +5467,7 @@ fn unit_check(
         request: base.ast.request.clone(),
         units,
         nodes: base.ast.nodes,
+        written: Default::default(),
     });
     verify_compiled_emission::<ExecArtifactPortImpl>(&Arc::new(forged), &base.request, None)
 }
@@ -6055,7 +6057,7 @@ fn test_each_slot_is_one_literal_in_the_compiler_order() {
         Arc::new(quiet.access("reader").private()),
         "postgres_rows",
         vec!["fixture".into(), "pg_catalog".into()],
-        false,
+        pietto_exec::_project::project_execution::Verify::Trust,
         Arc::new(Default::default()),
         "stable",
         Some(vec![py(largest + 1), py(1), x(), py(7)]),

@@ -114,13 +114,13 @@ def test_direct_renderers_render_count_expression_arguments(
             "mysql.table",
             "mysql",
             "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
-            "    `region` AS `region`,\n"
+            "    ANY_VALUE(`region`) AS `region`,\n"
             "    COUNT((`amount` + `tax`)) AS `amount_tax`,\n"
             f"    COUNT({mysql_lower('`status`')}) AS `lowered`,\n"
             "    COUNT((`active` OR `optional_active`)) AS `active_count`\n"
             "FROM `orders`\n"
             "GROUP BY\n"
-            "    `region`",
+            "    `region` COLLATE utf8mb4_0900_bin",
         ),
     ],
 )
@@ -157,7 +157,10 @@ def test_backends_emit_grouped_count_expression_sql(
         ("value = min(amount % tax)", "PIE-S2315"),
         ("value = max(amount % tax)", "PIE-S2315"),
         ("value = count(count())", "PIE-S2311"),
-        ("value = count(amount) if True else 1", "PIE-S2310"),
+        (
+            "value = count(amount) if any(o.amount > 0 for o in orders) else 1",
+            "PIE-S2310",
+        ),
         ("value = count_if(active)", "PIE-S2103"),
     ],
 )

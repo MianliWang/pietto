@@ -20,8 +20,11 @@ fn cells(entry: &Word) -> [String; 3] {
     if !entry.run.is_empty() {
         layers.push("run");
     }
+    if !entry.import.is_empty() {
+        layers.push("import");
+    }
     layers.extend(entry.reports);
-    let codes: Vec<String> = (entry.compile.iter().chain(entry.run))
+    let codes: Vec<String> = (entry.compile.iter().chain(entry.run).chain(entry.import))
         .map(|code| format!("`{code}`"))
         .collect();
     let codes = if codes.is_empty() {

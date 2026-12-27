@@ -17,4 +17,3 @@ query pairs:
     inner join r on tags.id == r.id
     select:
         id = tags.id
-        twice = r.id

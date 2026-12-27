@@ -1,10 +1,12 @@
 shape Row:
     id: Int
+    id_key = unique(id)
 source rows: Row = postgres.table("rows")
 table bounded:
     from rows
     select:
         id
+    order by id
     limit 1
 query result:
     from bounded

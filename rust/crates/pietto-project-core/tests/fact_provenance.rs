@@ -12,6 +12,7 @@ use pietto_project_core::_project::project_ir_relational_properties::{
     ProjectIRSupport, with_at_most_one_row, with_distinct_row_key, with_fixed_classes,
 };
 use pietto_project_core::py::Witness;
+use pietto_semantic::semantic::premises::Relied;
 
 use crate::forge::Project;
 
@@ -166,6 +167,112 @@ fn merges_take_the_stronger_marker_and_no_comparison_reads_it() {
 }
 
 #[test]
+fn key_frontier_preserves_strength_supports_and_promotion_order() {
+    use pietto_project_core::_project::project_ir_relational_properties::_frontier_with;
+    use pietto_project_core::_project::project_row_keys::ProjectRowUniquenessStrength::{
+        Lax, Strict,
+    };
+
+    let extra: String = (2..66).map(|n| format!("    f{n}: Int\n")).collect();
+    let source = SOURCE.replace("    order_key", &format!("{extra}    order_key"));
+    let (_, completed) = Project::new("frontier", &[("main.pietto", &source)]).completed();
+    let orders = result_of(&completed, "orders");
+    let fields = |indices: &[usize]| {
+        indices
+            .iter()
+            .map(|&i| orders.value_classes[i].clone())
+            .collect::<Vec<_>>()
+    };
+    let key = |indices: &[usize], strength, alternative| {
+        let mut candidate = orders.keys[0].clone();
+        let value = Arc::make_mut(&mut candidate);
+        value.determinants = fields(indices);
+        value.strength = strength;
+        value.alternative = alternative;
+        candidate
+    };
+
+    // The first key assigns all 66 positions. The strict {0,1} hides {0,1,65}
+    // across a word boundary. The lax {0,65} cannot hide the strict {0,64,65}.
+    let mut duplicate = key(&[1, 0], Strict, false);
+    Arc::make_mut(&mut duplicate).supports = vec![support()];
+    let retained = _frontier(&[
+        key(&(0..66).collect::<Vec<_>>(), Strict, false),
+        key(&[], Lax, false),
+        key(&[1, 0], Lax, false),
+        key(&[0, 1, 1], Strict, true),
+        duplicate,
+        key(&[0, 1, 65], Strict, false),
+        key(&[0, 65], Lax, false),
+        key(&[0, 64, 65], Strict, false),
+        key(&[0, 2, 65], Lax, false),
+        key(&[1, 64, 65], Lax, false),
+        // After a late match and a miss, the earlier strict key still hides this one.
+        key(&[0, 1, 64], Strict, false),
+        key(&[], Strict, false),
+    ]);
+    assert!(
+        retained
+            == [
+                key(&[0, 1, 1], Strict, false),
+                key(&[0, 65], Lax, false),
+                key(&[0, 64, 65], Strict, false),
+                key(&[1, 64, 65], Lax, false),
+                key(&[], Strict, false),
+            ]
+    );
+    assert!(retained.iter().all(|item| !item.alternative));
+    assert!(matches!(
+        &retained[0].supports[..],
+        [
+            ProjectIRSupport::CandidateKeyFact(_),
+            ProjectIRSupport::Opaque(Witness::Unset)
+        ]
+    ));
+
+    // The four-field key shares nothing with the shortest key. It still hides
+    // its extension, which shares one field. The shortest lax key cannot hide
+    // a strict key even where both of its fields occur.
+    let short = key(&[0, 1], Lax, false);
+    let wide = key(&[2, 3, 64, 65], Strict, false);
+    let strict = key(&[1, 0, 2, 3], Strict, false);
+    assert!(
+        _frontier(&[
+            short.clone(),
+            key(&[0, 65, 64, 3, 2], Strict, false),
+            wide.clone(),
+            key(&[65, 64, 3, 2], Lax, false),
+            strict.clone(),
+        ]) == [short, wide, strict]
+    );
+
+    // BC first promotes B, which already covers AB. AB first promotes A and then B.
+    let candidates = [
+        key(&[0], Strict, true),
+        key(&[1], Strict, true),
+        key(&[2], Strict, true),
+        key(&[0, 1], Strict, false),
+        key(&[1, 2], Strict, false),
+    ];
+    let alternatives = |required| {
+        _frontier_with(&candidates, required)
+            .iter()
+            .map(|item| item.alternative)
+            .collect::<Vec<_>>()
+    };
+    let ab = (fields(&[0, 1]), Strict);
+    let bc = (fields(&[1, 2]), Strict);
+    let abc = (fields(&[0, 1, 2]), Strict);
+    assert_eq!(alternatives(None), [false, false, true]);
+    assert_eq!(alternatives(Some(vec![])), [true, true, true]);
+    assert_eq!(
+        alternatives(Some(vec![abc, bc.clone(), ab.clone()])),
+        [true, false, true]
+    );
+    assert_eq!(alternatives(Some(vec![ab, bc])), [false, false, true]);
+}
+
+#[test]
 fn a_distinct_lifts_only_the_marker_of_its_equal_key() {
     let completed = completed();
     // `result` is one field, so its declared key {id} equals a DISTINCT's row key.
@@ -223,7 +330,7 @@ fn a_join_image_keeps_its_marker_unless_a_single_match_keeps_it_alone() {
     let images: IndexMap<_, _> = classes.iter().map(|c| (c.clone(), c.clone())).collect();
     let image = |single| {
         let key = &by_name.keys[0];
-        _image_key(
+        let image = _image_key(
             key,
             &images,
             classes,
@@ -231,10 +338,21 @@ fn a_join_image_keeps_its_marker_unless_a_single_match_keeps_it_alone() {
             false,
             &support(),
             single,
-        )
-        .provenance
+        );
+        let (last, carried) = image.supports.split_last().expect("a JOIN support");
+        assert!(matches!(last, ProjectIRSupport::Opaque(Witness::Unset)));
+        assert!(
+            carried
+                .iter()
+                .map(address)
+                .eq(key.supports.iter().map(address))
+        );
+        image.provenance
     };
-    assert_eq!((image(false), image(true)), (M::EveryState, M::Unknown));
+    assert_eq!(
+        (image(None), image(Some(&Relied::default()))),
+        (M::EveryState, M::Unknown)
+    );
 }
 
 #[test]
@@ -289,13 +407,11 @@ fn compiled_grouped_input_stops_at_its_owner_and_refuses_unavailable_evidence() 
     let owner = Value::Address(Address::new("declaration", 0));
     let mut records = Records::new();
     let put = |records: &mut Records, address: &Address, values| {
-        records.insert(
-            address.clone(),
-            Record {
-                address: address.clone(),
-                values,
-            },
-        );
+        let record = Record {
+            address: address.clone(),
+            values,
+        };
+        records.insert(Arc::new(address.clone()), Arc::new(record));
     };
     let missing = SchemaError::Python("KeyError");
     let invalid = SchemaError::Python("ValueError");
@@ -371,7 +487,7 @@ fn compiled_grouped_input_stops_at_its_owner_and_refuses_unavailable_evidence() 
     put(&mut records, &aggregate, stage("grouped"));
     assert_eq!(
         compiled_grouped_input(&records, &input),
-        Ok(records.get(&aggregate))
+        Ok(records.get(&aggregate).map(Arc::as_ref))
     );
     assert!(matches!(
         compiled_join_input_properties(&records, &input, &built),
@@ -412,7 +528,10 @@ fn compiled_join_equality_requires_the_exact_owner_and_input_occurrence() {
             ("port", vec![link("scan", 0), Value::Int(0)]),
         ] {
             let address = Address::new(kind, 0);
-            records.insert(address.clone(), Record { address, values });
+            records.insert(
+                Arc::new(address.clone()),
+                Arc::new(Record { address, values }),
+            );
         }
         _compiled_matched_classes(&records, &join, &input, 0)
     };

@@ -42,6 +42,7 @@ const HEAD: &str = "shape Keyed:
 shape Row:
     id: Int
     v: Int | None
+    id_key = unique(id)
 source keyed: Keyed = postgres.table(\"keyed\")
 source rows: Row = postgres.table(\"rows\")
 table by_v:
@@ -461,6 +462,7 @@ fn a_key_over_a_field_the_distinct_does_not_compare_is_refused() {
     let mut far = (*key.determinants[0].members[0]).clone();
     far.field_position = 2;
     let uncovered = ProjectIROutputCandidateKey {
+        relied: Default::default(),
         output: key.output.clone(),
         determinants: vec![ProjectIROutputValueClass::new(
             &key.output,
@@ -473,6 +475,7 @@ fn a_key_over_a_field_the_distinct_does_not_compare_is_refused() {
     };
     assert!(!distinct_key(input, distinct, &uncovered));
     let lax = ProjectIROutputCandidateKey {
+        relied: Default::default(),
         output: key.output.clone(),
         determinants: key.determinants.clone(),
         strength: ProjectRowUniquenessStrength::Lax,

@@ -7,6 +7,7 @@ shape Order:
     v: Int | None
     k: Int | None
     price: Decimal(60, 4) | None
+    id_key = unique(id)
 shape Payment:
     id: Int
     customer_id: Int | None

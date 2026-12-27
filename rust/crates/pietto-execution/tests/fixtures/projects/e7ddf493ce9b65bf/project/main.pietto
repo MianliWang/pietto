@@ -8,10 +8,12 @@ shape Order:
     k: Int | None
     flag: Bool | None
     note: Text | None
+    id_key = unique(id)
 shape Payment:
     id: Int
     customer_id: Int | None
     v: Int | None
+    id_key = unique(id)
 source customers: Customer = postgres.table("customers")
 source orders: Order = postgres.table("orders")
 source payments: Payment = postgres.table("payments")
@@ -26,7 +28,7 @@ query result:
             k
             flag
             note
-        order by k desc
+        order by k desc, id
         limit 2
     from customers
     select:

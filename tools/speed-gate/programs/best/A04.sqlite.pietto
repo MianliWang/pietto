@@ -1,0 +1,22 @@
+from "binding.pietto" import source orders, source lineitem, source customer
+
+query lines:
+    from lineitem
+    inner join orders on l_orderkey == o_orderkey
+    inner join customer on o_custkey == c_custkey
+    select c_mktsegment, year = year(o_orderdate), rev = l_extendedprice * (1.0 - l_discount)
+
+query yearly:
+    from lines
+    group by c_mktsegment, year
+    select c_mktsegment, year, revenue = sum(rev)
+
+query prior:
+    from yearly
+    select c_mktsegment, next = year + 1, revenue
+
+query a04:
+    from yearly
+    left join prior on prior.c_mktsegment == yearly.c_mktsegment and next == year
+    select yearly.c_mktsegment, year, yearly.revenue, prev_revenue = prior.revenue, change = (yearly.revenue - prior.revenue) / prior.revenue
+    order by yearly.c_mktsegment, year

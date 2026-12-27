@@ -10,6 +10,10 @@ use std::path::PathBuf;
 use pietto_ast::ast_nodes::Script;
 use pietto_ir::ir::builder::build_ir;
 use pietto_ir::oracle_codec::{dec_ScriptIR, get, int, list, lookup, opt, parse, py_s, s_ref};
+use typed_since::typed_since;
+
+#[path = "../../pietto-ast/tests/vectors/typed_since.rs"]
+mod typed_since;
 
 fn fixture(name: &str) -> PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -64,14 +68,20 @@ fn without_digits(text: &str) -> String {
     let mut parts = text.split(", digits: Digits(");
     let mut kept = parts.next().unwrap_or_default().to_owned();
     for part in parts {
-        let end = if part.starts_with("None") { ")" } else { "}))" };
-        kept.push_str(part.split_once(end).expect("the end of the digits").1);
+        let end = if part.starts_with("None") {
+            "None, "
+        } else {
+            "}), "
+        };
+        let held = part.split_once(end).expect("the end of the digits").1;
+        kept.push_str(held.split_once(')').expect("the end of the digits").1);
     }
     kept
 }
 
 #[test]
 fn build_ir_matches_the_oracle() {
+    let _floats = pietto_syntax::forge_float_literals::read();
     let dump = std::env::var_os("IRSQL_DUMP").map_or_else(|| fixture("ir.jsonl"), PathBuf::from);
     let asts = std::env::var_os("IRSQL_AST_DUMPS").map_or_else(|| fixture("asts"), PathBuf::from);
     std::panic::set_hook(Box::new(|_| {}));
@@ -111,7 +121,8 @@ fn build_ir_matches_the_oracle() {
             ),
             Err(error) => format!("raised {error:?}"),
         };
-        if without_digits(&actual) == without_digits(&expected) {
+        let expected = typed_since(&without_digits(&expected), &without_digits(&actual));
+        if without_digits(&actual) == expected {
             matched += 1;
         } else {
             mismatches.push(format!("{id}\n--- oracle\n{expected}\n--- rust\n{actual}"));

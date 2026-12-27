@@ -12,10 +12,12 @@
 )] // Python names kept (RS-6)
 
 use std::collections::HashMap;
+use std::slice::from_ref;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
 use pietto_ast::ast_nodes::Ast;
+use pietto_project_base::_project::project_verification_scope::{Check, Proven};
 use pietto_project_core::_project::module_catalog::ProjectDeclarationOccurrence;
 use pietto_project_core::_project::project_single_match::ProjectSingleMatchState;
 
@@ -236,6 +238,7 @@ pub static SUBKINDS: std::sync::LazyLock<
                 R::AggregateArgument,
                 R::Satisfying,
                 R::Qualify,
+                R::Order,
             ]
             .map(X::ProjectSQLExpressionRole)
             .to_vec(),
@@ -344,7 +347,7 @@ pub static SUBKINDS: std::sync::LazyLock<
         ),
         (
             F::Literal,
-            [L::Bool, L::Int, L::Text, L::Float]
+            [L::Bool, L::Int, L::Text, L::Float, L::Decimal]
                 .map(X::ProjectSQLLiteralTag)
                 .to_vec(),
         ),
@@ -775,6 +778,8 @@ pub struct ProjectSQLRequirementReport {
     pub aggregate_evidence: Vec<std::sync::Arc<crate::_project::project_sql_plan_requirements::ProjectSQLAggregateEvidenceReport>>,
     pub indexes: std::sync::Arc<crate::_project::project_sql_plan_requirements::ProjectSQLRequirementIndexes>,
     pub summary: std::sync::Arc<crate::_project::project_sql_plan_requirements::ProjectSQLRequirementSummary>,
+    /// Set once its complete check passed against its own `source_verification`.
+    pub proven: pietto_project_base::_project::project_verification_scope::Proven,
 }
 impl PartialEq for ProjectSQLRequirementReport {
     /// Python identity (`eq=False` or a plain class).
@@ -1279,23 +1284,28 @@ fn filter_site_role(
 
 /// py: `_project/project_sql_plan_requirements.py:514`
 /// Ordered exact membership; a facet contains each flat entry at most once.
-pub fn _group<K: std::hash::Hash + Eq + Clone, V: Clone>(
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+fn _group<K: std::hash::Hash + Eq, V: Clone>(
     domain: impl IntoIterator<Item = K>,
     values: &[V],
-    keys: impl Fn(&V) -> Vec<K>,
+    keys: impl Fn(&V) -> &[K],
 ) -> Result<IndexMap<K, Vec<V>>, Raised> {
     let mut groups: IndexMap<K, Vec<V>> = domain.into_iter().map(|key| (key, Vec::new())).collect();
+    let mut seen: Vec<&K> = Vec::new();
     for value in values {
-        let mut seen: Vec<K> = Vec::new();
-        for key in keys(value) {
+        let keys = keys(value);
+        seen.clear();
+        for key in keys {
             if seen.contains(&key) {
                 continue;
             }
             groups
-                .get_mut(&key)
+                .get_mut(key)
                 .ok_or_else(|| Raised::new("KeyError", ""))?
                 .push(value.clone());
-            seen.push(key);
+            if keys.len() > 1 {
+                seen.push(key);
+            }
         }
     }
     Ok(groups)
@@ -1408,29 +1418,27 @@ pub fn index_members(
             .iter()
             .map(|e| (e.r#ref.clone(), e.clone()))
             .collect(),
-        by_subject: _group(contexts.keys().cloned(), entries, |e| {
-            vec![e.subject.clone()]
-        })?,
+        by_subject: _group(contexts.keys().cloned(), entries, |e| from_ref(&e.subject))?,
         by_definition: _group(
             plan.bindings.definitions.iter().map(|d| d.r#ref.clone()),
             entries,
-            |e| vec![e.scope.definition.clone()],
+            |e| from_ref(&e.scope.definition),
         )?,
-        by_stage: _group(stages.iter().cloned(), entries, |e| e.scope.stages.clone())?,
+        by_stage: _group(stages.iter().cloned(), entries, |e| &e.scope.stages)?,
         by_input_use: _group(
             plan.input_uses.iter().map(|u| u.r#ref.clone()),
             entries,
-            |e| e.scope.input_uses.clone(),
+            |e| &e.scope.input_uses,
         )?,
         by_family: _group(ProjectSQLDemandFamily::ALL.iter().copied(), entries, |e| {
-            vec![e.family]
+            from_ref(&e.family)
         })?,
         originals,
         outgoing: _group(entry_refs.iter().cloned(), links, |edge| {
-            vec![edge.source.r#ref.clone()]
+            from_ref(&edge.source.r#ref)
         })?,
         incoming: _group(entry_refs.iter().cloned(), links, |edge| {
-            vec![edge.target.r#ref.clone()]
+            from_ref(&edge.target.r#ref)
         })?,
     })
 }
@@ -1575,6 +1583,7 @@ pub fn _build_report(
         indexes: Arc::new(indexes),
         summary: Arc::new(summary),
         plan,
+        proven: Default::default(),
     })
 }
 
@@ -2089,6 +2098,24 @@ impl ProjectSQLRequirementVerification {
     }
 }
 
+/// The issues that `check` finds; none, and no second check, where the `mark` of the checked
+/// value says that it passed.
+pub(crate) fn issues_once<I>(
+    mark: Option<&Proven>,
+    name: Check,
+    check: impl FnOnce() -> Result<Vec<I>, Raised>,
+) -> Result<Vec<I>, Raised> {
+    let Some(mark) = mark else {
+        return check();
+    };
+    let run = || match check() {
+        Ok(issues) if issues.is_empty() => Ok(()),
+        found => Err(found),
+    };
+    mark.once(name, run)
+        .map_or_else(|found| found, |()| Ok(Vec::new()))
+}
+
 /// py: `_project/project_sql_plan_requirements.py:1057`
 /// With `__post_init__` (py line 1045): a caught exception is STRUCTURE.
 pub fn verify_project_sql_requirement_report(
@@ -2098,11 +2125,15 @@ pub fn verify_project_sql_requirement_report(
 ) -> Result<Arc<ProjectSQLRequirementVerification>, Raised> {
     #[cfg(test)]
     calls::hit("verify_project_sql_requirement_report");
-    let issues = match _verify_report(ast, report, source_verification) {
-        Ok(issues) => issues,
-        Err(raised) if caught(&raised) => vec![ProjectSQLRequirementIssue::Structure],
-        Err(raised) => return Err(raised),
-    };
+    let own = Arc::ptr_eq(&report.source_verification, source_verification);
+    let issues = issues_once(
+        own.then_some(&report.proven),
+        "project_sql_plan_requirements._verify_report",
+        || match _verify_report(ast, report, source_verification) {
+            Err(raised) if caught(&raised) => Ok(vec![ProjectSQLRequirementIssue::Structure]),
+            checked => checked,
+        },
+    )?;
     Ok(Arc::new(ProjectSQLRequirementVerification {
         report: report.clone(),
         source_verification: source_verification.clone(),
@@ -2847,17 +2878,14 @@ pub fn build_compiled_requirement_report(
         verification: verification.clone(),
         plan: plan.clone(),
         by_family: _group(ProjectSQLDemandFamily::ALL.iter().copied(), &entries, |e| {
-            vec![e.family]
+            from_ref(&e.family)
         })
         .map_err(raised)?,
-        by_subject: _group(by_subject, &entries, |e| vec![e.subject.clone()]).map_err(raised)?,
-        by_definition: _group(by_definition, &entries, |e| {
-            vec![e.scope.definition.clone()]
-        })
-        .map_err(raised)?,
-        by_stage: _group(by_stage, &entries, |e| e.scope.stages.clone()).map_err(raised)?,
-        by_input_use: _group(by_input_use, &entries, |e| e.scope.input_uses.clone())
+        by_subject: _group(by_subject, &entries, |e| from_ref(&e.subject)).map_err(raised)?,
+        by_definition: _group(by_definition, &entries, |e| from_ref(&e.scope.definition))
             .map_err(raised)?,
+        by_stage: _group(by_stage, &entries, |e| &e.scope.stages).map_err(raised)?,
+        by_input_use: _group(by_input_use, &entries, |e| &e.scope.input_uses).map_err(raised)?,
         proved: plan
             .single_matches
             .iter()
@@ -3266,6 +3294,7 @@ pub fn verify_compiled_requirement_inputs(
         MAX_RECORDS, SchemaError, Value, at,
     };
     use pietto_project_base::moved::_project::project_compiled_verification::need;
+    use std::borrow::Cow;
     use std::collections::HashSet;
 
     let kinds: HashSet<&str> = ProjectSQLPlanRefKind::ALL
@@ -3314,28 +3343,28 @@ pub fn verify_compiled_requirement_inputs(
         Ok(())
     };
     // `for item in value`: a tuple's items or a text's characters; anything else is no iterable.
-    let items = |value: &Value| -> Result<Vec<Value>, SchemaError> {
+    fn items(value: &Value) -> Result<Cow<'_, [Value]>, SchemaError> {
         match value {
-            Value::Tuple(items) => Ok(items.clone()),
+            Value::Tuple(items) => Ok(Cow::Borrowed(items)),
             Value::Str(text) => Ok(text.chars().map(|c| Value::Str(c.to_string())).collect()),
             _ => Err(SchemaError::Python("TypeError")),
         }
-    };
+    }
     // `pair[0]` of a checked reference pair.
-    let head = |value: &Value| -> Result<Value, SchemaError> {
+    fn head(value: &Value) -> Result<Cow<'_, Value>, SchemaError> {
         match value {
             Value::Tuple(items) => items
                 .first()
-                .cloned()
+                .map(Cow::Borrowed)
                 .ok_or(SchemaError::Python("IndexError")),
             Value::Str(text) => text
                 .chars()
                 .next()
-                .map(|c| Value::Str(c.to_string()))
+                .map(|c| Cow::Owned(Value::Str(c.to_string())))
                 .ok_or(SchemaError::Python("IndexError")),
             _ => Err(SchemaError::Python("TypeError")),
         }
-    };
+    }
 
     let mut subjects: HashSet<&Value> = HashSet::new();
     for origin in &origins {
@@ -3372,8 +3401,8 @@ pub fn verify_compiled_requirement_inputs(
             matches!(antecedents, Value::Tuple(_)),
             "REQUIREMENT_ANTECEDENTS",
         )?;
-        for pair in items(antecedents)? {
-            reference(&pair)?;
+        for pair in items(antecedents)?.iter() {
+            reference(pair)?;
         }
         subjects.insert(origin.get("subject")?);
     }
@@ -3391,23 +3420,19 @@ pub fn verify_compiled_requirement_inputs(
             }),
             "REQUIREMENT_SUBKIND",
         )?;
-        let mut pairs = vec![
-            demand.get("subject")?.clone(),
-            demand.get("definition")?.clone(),
-        ];
-        pairs.extend(items(demand.get("stages")?)?);
+        let stages = items(demand.get("stages")?)?;
         let uses = items(demand.get("uses")?)?;
-        pairs.extend(uses.iter().cloned());
-        for pair in &pairs {
+        let ends = [demand.get("subject")?, demand.get("definition")?];
+        for pair in ends.into_iter().chain(&*stages).chain(&*uses) {
             reference(pair)?;
             need(subjects.contains(pair), "REQUIREMENT_SUBJECT_CLOSURE")?;
         }
-        let mut context = head(demand.get("definition")?)? == Value::str("definition");
-        for pair in &uses {
+        let mut context = is_text(&*head(demand.get("definition")?)?, &["definition"]);
+        for pair in uses.iter() {
             if !context {
                 break;
             }
-            context = head(pair)? == Value::str("input_use");
+            context = is_text(&*head(pair)?, &["input_use"]);
         }
         need(context, "REQUIREMENT_CONTEXT")?;
         let origin = at(records, demand.get("origin")?)?;
@@ -3424,7 +3449,7 @@ pub fn verify_compiled_requirement_inputs(
             "REQUIREMENT_ANCHORS",
         )?;
         let role = head(demand.get("subject")?)?;
-        let Value::Str(role) = role else {
+        let Value::Str(role) = &*role else {
             return Err(SchemaError::Python("TypeError"));
         };
         let expected = match role.as_str() {
@@ -3496,15 +3521,15 @@ pub fn verify_compiled_requirement_inputs(
             )?;
         } else if is_text(kind, &[ProjectSQLDemandLinkKind::ProofRoot.value()]) {
             need(
-                head(source.get("subject")?)? == Value::str("single_match")
-                    && head(target.get("subject")?)? == Value::str("single_match_proof"),
+                is_text(&*head(source.get("subject")?)?, &["single_match"])
+                    && is_text(&*head(target.get("subject")?)?, &["single_match_proof"]),
                 "REQUIREMENT_PROOF_ROOT",
             )?;
         } else if is_text(kind, &[ProjectSQLDemandLinkKind::ProofChild.value()]) {
             let source_role = head(source.get("subject")?)?;
             need(
                 source_role == head(target.get("subject")?)?
-                    && source_role == Value::str("single_match_proof"),
+                    && is_text(&source_role, &["single_match_proof"]),
                 "REQUIREMENT_PROOF_CHILD",
             )?;
         } else {
@@ -3544,6 +3569,23 @@ pub fn verify_compiled_semantic_references(
 mod compiled_reference_tests {
     use super::*;
     use pietto_project_base::_project::project_compiled_schema::{Address, Record, Value};
+
+    #[test]
+    fn groups_deduplicate_keys_within_each_entry_only() {
+        let entries: &[&[i32]] = &[&[2, 1, 2], &[], &[1], &[1]];
+        let groups = _group([3, 1, 2], entries, |keys| keys).unwrap();
+        assert!(groups.keys().copied().eq([3, 1, 2]));
+        assert!(groups[&3].is_empty());
+        assert_eq!(groups[&1], [entries[0], entries[2], entries[3]]);
+        assert_eq!(groups[&2], [entries[0]]);
+
+        let error = _group([2], entries, |keys| {
+            assert!(!keys.is_empty(), "visited the entry after a missing key");
+            keys
+        })
+        .unwrap_err();
+        assert_eq!(error, Raised::new("KeyError", ""));
+    }
 
     fn pair(kind: &str, position: i64) -> Value {
         Value::Tuple(vec![Value::str(kind), Value::Int(position)])

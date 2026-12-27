@@ -7,10 +7,9 @@
 //! stored binding and the plain PostgreSQL request's projection. A binding is each field's
 //! observation and nullability, or the exception.
 //!
-//! `native_decoding_matches_the_oracle` runs `decode_native_rows` and `decode_carrier_rows` over the
-//! rows `dump_native_binding.py --decode` built from the same projects plus pietto-results'
+//! `native_decoding_matches_the_oracle` runs `decode_native_rows` over the rows `dump_native_binding.py --decode` built from the same projects plus pietto-results'
 //! `output_binding.jsonl` (every nested project): honest metadata per route, good rows and their
-//! mutants; a case is its decoded rows (and referenced child rows) or the exception.
+//! mutants; a case is its decoded rows or the exception.
 //!
 //! `execution_payloads_match_the_oracle` runs `ExecutionPayloads` (construction and `accept`) over
 //! `tools/exec1/dump_payloads.py`'s cases (render, binding and pietto-results' output_binding
@@ -30,14 +29,14 @@ use pietto_exec::_project::project_execution::{
 };
 use pietto_exec::_project::project_execution_reader::{
     AdbcColumnMeta, ExecutionPayloads, MySQLColumnMeta, NativeMeta, PgColumnMeta,
-    bind_native_output, bind_native_projection, bind_stored_output, decode_carrier_rows,
-    decode_native_rows,
+    bind_native_output, bind_native_projection, bind_stored_output, decode_native_rows,
 };
 use pietto_exec::py::{
     EmissionArtifactOrCompiledEmissionArtifact as Artifact, PostgresAccessOrMySQLAccess as Access,
 };
 use pietto_plan::_project::project_sql_emission_parameters::{Date, Datetime, DecimalValue};
 use pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralPolicy;
+use pietto_results::_project::project_arrow_interop::ManagedBatch;
 use pietto_results::_project::project_arrow_result::Value as Row;
 use pietto_results::_project::project_result_binding::{
     Bound, ProducerObservation, ProducerResultBinding,
@@ -500,21 +499,15 @@ fn encoded(value: &Row) -> Value {
 }
 
 /// `outcome` of the decode dump.
-fn decoded(got: Result<(Vec<Vec<Row>>, Option<i64>), Raise>) -> Value {
+fn decoded(got: Result<Vec<Vec<Row>>, Raise>) -> Value {
     match got {
         Err(raise) => {
             let raised = results_raised(raise);
             error(raised.class, &raised.message)
         }
-        Ok((rows, referenced)) => {
-            let mut pairs = vec![(
-                "rows",
-                list(rows.iter().map(|r| list(r.iter().map(encoded)))),
-            )];
-            if let Some(referenced) = referenced {
-                pairs.insert(0, ("referenced", number(referenced)));
-            }
-            object(pairs)
+        Ok(rows) => {
+            let rows = rows.iter().map(|r| list(r.iter().map(encoded)));
+            object(vec![("rows", list(rows))])
         }
     }
 }
@@ -524,41 +517,30 @@ fn decoded(got: Result<(Vec<Vec<Row>>, Option<i64>), Raise>) -> Value {
 fn mysql_decimal_sum_checks_native_width_and_scale_before_values() {
     use crate::forge::{artifact, contract, emission, supported};
     use pietto_drivers::mysql::conversion::Field;
-    use pietto_emit::_project::project_sql_emission_aggregation::mysql_compiled_spread_cell;
     use pietto_exec::_project::project_execution_mysql_native::native_meta;
     use pietto_exec::_project::project_execution_template::prepare_live_template;
-    use pietto_exec::py::ArtifactFields;
 
     let source = "shape Row:\n    id: Int\n    other: Decimal(43, 30) | None\n    pk = unique(id)\n\
                   source rows: Row = mysql.table(\"opaque.result.fixture\")\n\
                   query result:\n    from rows\n    select total = sum(other)\n";
+    let joined = source.replace(
+        "query result:\n    from rows\n    select total = sum(other)\n",
+        "table totals:\n    from rows\n    group by id\n    select id, total = sum(other)\n\
+         query result:\n    from rows\n    left join totals on totals.id == rows.id\n    \
+         select total = totals.total\n",
+    );
     let contract = contract("mysql", 0, 100, None).replace(
         r#"{"kind": "my_bigint"}, "nullable": true, "domain": {"kind": "int_range", "min": "0", "max": "100"}"#,
         r#"{"kind":"my_decimal","precision":43,"scale":30},"nullable":true,"domain":{"kind":"decimal","precision":43,"scale":30}"#,
     );
-    let outcome = emission(source, &contract, ProjectSQLLiteralPolicy::PreserveLiterals);
-    let template = prepare_live_template(&artifact(&outcome), None, None, &supported())
-        .expect("compiled Decimal sum");
-    // Replay must derive the bound from this source's records.
-    let ArtifactFields::Compiled(compiled) = template.artifact.fields() else {
-        panic!("expected compiled template")
+    let output = |source: &str| {
+        let outcome = emission(source, &contract, ProjectSQLLiteralPolicy::PreserveLiterals);
+        let template = prepare_live_template(&artifact(&outcome), None, None, &supported())
+            .expect("compiled Decimal sum");
+        prepare_output(&template.artifact.held(), None).expect("verified output")
     };
-    let root = &compiled.request.verification.completed.root;
-    let entry = &root.records[&root.description.query];
-    assert!(
-        mysql_compiled_spread_cell(&root.records, entry)
-            .unwrap()
-            .is_some()
-    );
-    let mut unkeyed = root.records.clone();
-    unkeyed.retain(|address, _| address.kind != "source_unique");
-    assert!(
-        mysql_compiled_spread_cell(&unkeyed, entry)
-            .unwrap()
-            .is_none()
-    );
-    let output = prepare_output(&template.artifact.held(), None).expect("verified output");
-    let read = |column_length, decimals, flags: u16| {
+    let (total, joined) = (output(source), output(&joined));
+    let read_of = |output, column_length, decimals, flags: u16| {
         let field = Field {
             name: "total".to_owned(),
             type_code: 246,
@@ -568,10 +550,19 @@ fn mysql_decimal_sum_checks_native_width_and_scale_before_values() {
             column_length,
             decimals,
         };
-        decode_native_rows(&output, "mysql_rows", Some(&native_meta(&[field])), &[])
+        decode_native_rows(output, "mysql_rows", Some(&native_meta(&[field])), &[])
     };
-    read(67, 30, 0).expect("DECIMAL(65, 30) with sign and decimal point");
-    for (width, scale, flags) in [(66, 30, 0), (67, 29, 0), (67, 30, 32), (67, 30, 1)] {
+    let read = |width, scale, flags| read_of(&total, width, scale, flags);
+    read(45, 30, 0).expect("DECIMAL(43, 30) with sign and decimal point");
+    // A COALESCE with the 0 of a sum over no rows is NOT NULL, and a row without a match has none.
+    read(45, 30, 1).expect("a sum that is never None");
+    read_of(&joined, 45, 30, 0).expect("a sum that a JOIN may not find");
+    assert_py_err!(
+        read_of(&joined, 45, 30, 1),
+        ["ResultError"],
+        "^EXECUTION_METADATA$"
+    );
+    for (width, scale, flags) in [(44, 30, 0), (45, 29, 0), (45, 30, 32)] {
         assert_py_err!(
             read(width, scale, flags),
             ["ResultError"],
@@ -711,7 +702,7 @@ fn mysql_binary_and_json_payloads_are_checked_even_after_metadata_passes() {
         ("Json", r#"{"kind": "my_json"}"#, 245, 144, u32::MAX),
     ] {
         let source = format!(
-            "shape Row:\n    id: Int\n    other: {tag} | None\n\
+            "shape Row:\n    id: Int\n    other: {tag} | None\n    id_key = unique(id)\n\
                   source rows: Row = mysql.table(\"opaque.result.fixture\")\n\
                   query result:\n    from rows\n    select other\n"
         );
@@ -761,8 +752,53 @@ fn mysql_binary_and_json_payloads_are_checked_even_after_metadata_passes() {
     }
 }
 
-/// A source remains STRING next to a VAR_STRING result. A UUID window
-/// or direct UUID parameter authorizes only its own output position.
+/// A `Duration` is a BIGINT on MySQL, or an INT where a temporary table has kept a short constant,
+/// and each value is held to the longest one.
+#[test]
+fn mysql_duration_is_read_as_a_whole_number_within_its_range() {
+    use crate::forge::{artifact, contract, emission, supported};
+    use pietto_exec::_project::project_execution_template::prepare_live_template;
+
+    let source = "shape Row:\n    id: Int\n    other: Int | None\n    id_key = unique(id)\n\
+                  source rows: Row = mysql.table(\"opaque.result.fixture\")\n\
+                  query result:\n    from rows\n    select v = microseconds(other)\n";
+    let outcome = emission(
+        source,
+        &contract("mysql", 0, 100, None),
+        ProjectSQLLiteralPolicy::PreserveLiterals,
+    );
+    let template = prepare_live_template(&artifact(&outcome), None, None, &supported())
+        .expect("compiled Duration");
+    let output = prepare_output(&template.artifact.held(), None).expect("verified output");
+    let read = |type_code, value: i64| {
+        let meta = NativeMeta::MySQL(MySQLColumnMeta {
+            name: "v".to_owned(),
+            type_code,
+            flags: 128,
+            charset: 63,
+            column_length: 20,
+            decimals: 0,
+            null_ok: Some(1),
+        });
+        let rows = [vec![Row::Int(value.into())]];
+        decode_native_rows(
+            &output,
+            "mysql_rows",
+            Some(std::slice::from_ref(&meta)),
+            &rows,
+        )
+    };
+    let longest = 999_999_999_999_999_999;
+    read(8, -longest).unwrap();
+    read(3, 5).unwrap();
+    assert_py_err!(read(246, 5), ["ResultError"], "^EXECUTION_METADATA$");
+    for past in [longest + 1, -longest - 1] {
+        assert_py_err!(read(8, past), ["ResultError"], "^VALUE_DOMAIN$");
+    }
+}
+
+/// A source remains STRING next to a VAR_STRING result. A UUID that the query computes, which
+/// a window, a parameter or an expression does, authorizes only its own output position.
 #[test]
 fn mysql_uuid_window_metadata_is_specific_to_its_column_even_without_rows() {
     mysql_uuid_metadata("", "lag(other) window(order by id)");
@@ -771,6 +807,7 @@ fn mysql_uuid_window_metadata_is_specific_to_its_column_even_without_rows() {
 #[test]
 fn mysql_uuid_parameter_metadata_is_specific_to_its_column_even_without_rows() {
     mysql_uuid_metadata("(wanted: UUID | None)", "wanted");
+    mysql_uuid_metadata("(wanted: UUID)", "coalesce(other, wanted)");
 }
 
 /// The verified output of `direct = other` beside `derived`, over an optional field `other`.
@@ -800,6 +837,7 @@ fn family_output(
         "shape Row:
     id: Int
     other: {tag} | None
+    id_key = unique(id)
 source rows: Row = {family}.table(\"opaque.result.fixture\")
 {query}"
     );
@@ -814,6 +852,12 @@ source rows: Row = {family}.table(\"opaque.result.fixture\")
         ),
         representation,
     );
+    let zone = r#""environment": [{"key": "session_time_zone", "scope": "statement", "value": "+00:00"}, "#;
+    let contract = if representation.contains("my_timestamp") {
+        contract.replace(r#""environment": ["#, zone)
+    } else {
+        contract
+    };
     let outcome = emission(
         &source,
         &contract,
@@ -822,6 +866,118 @@ source rows: Row = {family}.table(\"opaque.result.fixture\")
     let template =
         prepare_live_template(&artifact(&outcome), None, None, &supported()).expect("compiled");
     prepare_output(&template.artifact.held(), None).expect("verified output")
+}
+
+/// A source shows the type that its contract names, and the result that of Pietto's SQL, which
+/// reads a `TIMESTAMP` as a `DATETIME`.
+#[test]
+fn an_instant_column_takes_only_the_type_of_its_declared_storage() {
+    use pietto_exec::_project::project_execution_reader::check_native_column;
+    use pietto_results::_project::project_result_output::Column;
+
+    for (storage, own) in [("my_timestamp", 7), ("my_datetime", 12)] {
+        let output = mysql_output(
+            "",
+            "Instant",
+            &format!(
+                r#"{{"kind": "{storage}", "fractional_seconds": 6}}, "nullable": true, "domain": {{"kind": "instant"}}"#
+            ),
+            "nullif(other, other)",
+        );
+        let Column::Output(column) = &output.columns[0] else {
+            panic!("a scalar column")
+        };
+        let real = column.realization.as_ref().expect("realization");
+        for type_code in [7, 12, 10, 253] {
+            let of = |name: &str, type_code| {
+                NativeMeta::MySQL(MySQLColumnMeta {
+                    name: name.to_owned(),
+                    type_code,
+                    null_ok: Some(1),
+                    flags: 128,
+                    charset: 63,
+                    column_length: 26,
+                    decimals: 6,
+                })
+            };
+            let source = column.source_field.as_ref();
+            let meta = of("direct", type_code);
+            let admitted =
+                check_native_column(real, "mysql_rows", &meta, "direct", 0, source, None);
+            assert_eq!(admitted.is_ok(), type_code == own, "{storage} {type_code}");
+            let result = [of("direct", type_code), of("derived", 12)];
+            let bound = bind_native_output(&output, "mysql_rows", Some(&result));
+            assert_eq!(bound.is_ok(), type_code == 12, "{storage} {type_code}");
+        }
+    }
+}
+
+/// A source shows the integer type that its contract names, with its sign. A result shows the column,
+/// or another integer type where a temporary table held it, and a computed value is a BIGINT. A key of
+/// a recovery's page is the column, an INT or a BIGINT.
+#[test]
+fn a_narrow_integer_column_takes_only_the_type_of_its_declared_storage() {
+    use pietto_exec::_project::project_execution_reader::check_native_column;
+    use pietto_results::_project::project_result_output::Column;
+
+    use pietto_exec::_project::project_refinement_enumeration::check_key;
+    use pietto_exec::_project::project_refinement_order::{CoordinateAddress, integer_coordinate};
+
+    const UNSIGNED: i64 = 32;
+    let key = integer_coordinate(CoordinateAddress::Tuple(Vec::new()), 0, 100);
+    for (storage, own, sign) in [
+        ("my_tinyint", 1, 0),
+        ("my_mediumint", 9, 0),
+        ("my_utinyint", 1, UNSIGNED),
+        ("my_usmallint", 2, UNSIGNED),
+        ("my_umediumint", 9, UNSIGNED),
+        ("my_uint", 3, UNSIGNED),
+        ("my_ubigint", 8, UNSIGNED),
+        ("my_year", 13, UNSIGNED),
+    ] {
+        let output = mysql_output(
+            "",
+            "Int",
+            &format!(
+                r#"{{"kind": "{storage}"}}, "nullable": true, "domain": {{"kind": "int_range", "min": "0", "max": "100"}}"#
+            ),
+            "other - other",
+        );
+        let Column::Output(column) = &output.columns[0] else {
+            panic!("a scalar column")
+        };
+        let real = column.realization.as_ref().expect("realization");
+        let of = |name: &str, type_code, flags| {
+            NativeMeta::MySQL(MySQLColumnMeta {
+                name: name.to_owned(),
+                type_code,
+                null_ok: Some(1),
+                flags,
+                charset: 63,
+                column_length: 20,
+                decimals: 0,
+            })
+        };
+        for type_code in [1, 2, 3, 8, 9, 13, 246, 253] {
+            for flags in [0, UNSIGNED] {
+                let at = format!("{storage} {type_code} {flags}");
+                let source = column.source_field.as_ref();
+                let meta = of("direct", type_code, flags);
+                let admitted =
+                    check_native_column(real, "mysql_rows", &meta, "direct", 0, source, None);
+                assert_eq!(admitted.is_ok(), (type_code, flags) == (own, sign), "{at}");
+                let result = [of("direct", type_code, flags), of("derived", 8, 0)];
+                let bound = bind_native_output(&output, "mysql_rows", Some(&result));
+                assert_eq!(bound.is_ok(), type_code < 246, "{at}");
+                let page = check_key(&output, "mysql_rows", &key, &meta, "direct", 0);
+                if (type_code, flags) == (own, sign) {
+                    page.expect("the column's own type");
+                } else if ![3, 8].contains(&type_code) {
+                    assert!(page.is_err(), "{at}");
+                }
+            }
+        }
+    }
 }
 
 fn mysql_uuid_metadata(header: &str, expression: &str) {
@@ -859,8 +1015,9 @@ fn mysql_uuid_metadata(header: &str, expression: &str) {
     };
     let (_, rows) = read(254, 16, 16, 128, 63, &[]).expect("empty UUID result");
     assert!(rows.is_empty());
-    // SELECT DISTINCT adds the group flag, a later join or `in` key the part-key flag.
-    for flags in [32768, 16384, 32768 | 16384] {
+    // SELECT DISTINCT adds the group flag, a later join or `in` key the part-key flag, and a
+    // value that is never NULL has its own.
+    for flags in [32768, 16384, 32768 | 16384, 1, 32768 | 1] {
         read(254, 16, 16, flags | 128, 63, &[]).expect("distinct or joined UUID result");
     }
     for (direct, direct_width, width, flags, charset) in [
@@ -1268,7 +1425,7 @@ fn postgres_string_agg_reads_text_of_any_length() {
     use crate::forge::{artifact, contract, emission, supported};
     use pietto_exec::_project::project_execution_template::prepare_live_template;
 
-    let source = "shape Row:\n    id: Int\n    other: Text | None\n\
+    let source = "shape Row:\n    id: Int\n    other: Text | None\n    id_key = unique(id)\n\
                   source rows: Row = postgres.table(\"opaque.result.fixture\")\n\
                   query result:\n    from rows\n    select names = string_agg(other, \",\", order by id)\n";
     let contract = contract("postgres", 0, 100, None).replace(
@@ -1332,6 +1489,7 @@ fn postgres_string_agg_reads_text_of_any_length() {
 
 #[test]
 fn native_decoding_matches_the_oracle() {
+    let _floats = pietto_syntax::forge_float_literals::read();
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let projects: Vec<Value> = [
         "../pietto-emit/tests/fixtures/verification_mutants.jsonl",
@@ -1348,10 +1506,8 @@ fn native_decoding_matches_the_oracle() {
             .collect::<Vec<_>>()
     })
     .collect();
-    // 0.2.3 gave the child rows of a collection the label of `max_rows` and `max_bytes`.
     let data = std::fs::read_to_string(manifest.join("tests/fixtures/native_decode.jsonl"))
-        .expect("fixture")
-        .replace("EXECUTION_RESOURCE_LIMIT", "COLLECTION_RESOURCE_LIMIT");
+        .expect("fixture");
     let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("native_decode");
     let _ = std::fs::remove_dir_all(&base);
     let (mut cases, mut failures) = (0, Vec::new());
@@ -1425,23 +1581,7 @@ fn native_decoding_matches_the_oracle() {
                         })
                         .collect();
                     let got = decode_native_rows(&output, route, Some(&metas), &rows)
-                        .map(|(_, rows)| (rows, None));
-                    check(&s(get(case, "name")), decoded(got), get(case, "want"));
-                }
-                let Value::Object(pairs) = facts else {
-                    panic!("facts")
-                };
-                let Some((_, carrier)) = pairs
-                    .iter()
-                    .find(|(k, _)| *k == Key::Str(PyStr::from("carrier")))
-                else {
-                    continue;
-                };
-                let producer = bind_native_output(&output, route, Some(&metas)).expect("producer");
-                for case in items(carrier) {
-                    let rows: Vec<Row> = items(get(case, "rows")).iter().map(row_value).collect();
-                    let got = decode_carrier_rows(&producer, &rows, int(get(case, "children")))
-                        .map(|(rows, referenced)| (rows, Some(referenced)));
+                        .map(|(_, rows)| rows);
                     check(&s(get(case, "name")), decoded(got), get(case, "want"));
                 }
             }
@@ -1454,7 +1594,7 @@ fn native_decoding_matches_the_oracle() {
         failures.len(),
         failures[..failures.len().min(6)].join("\n")
     );
-    assert!(cases >= 7000, "{cases} cases");
+    assert!(cases >= 6000, "{cases} cases");
 }
 
 /// One step of `dump_payloads.steps`, spelled the same way on both sides.
@@ -1489,8 +1629,49 @@ fn raised_pair(raise: Raise) -> (String, String) {
     (raised.class.to_owned(), raised.message)
 }
 
+/// `accept` of a chunk whose collections stand as a count and an array for each child, as the
+/// server sends them; `read_batch` takes such rows from the driver.
+fn accept(payloads: &mut ExecutionPayloads, chunk: &[Row]) -> Result<ManagedBatch, Raise> {
+    let mut children = 0;
+    let mut rows = Vec::new();
+    for row in chunk {
+        let Row::Tuple(cells) = row else {
+            return payloads.accept(chunk);
+        };
+        let (mut cells, mut row) = (cells.iter(), Vec::new());
+        for bound in &payloads.producer.fields {
+            let Some(cell) = cells.next() else {
+                return payloads.accept(chunk);
+            };
+            let Bound::Nested(nested) = bound else {
+                row.push(cell.clone());
+                continue;
+            };
+            let arrays = cells.by_ref().take(nested.children.len());
+            let arrays = arrays.map(|array| match array {
+                Row::None => Row::Tuple(Vec::new()),
+                array => array.clone(),
+            });
+            let arrays = Row::Tuple(arrays.collect());
+            row.push(match cell {
+                Row::Int(count) => {
+                    children += count.decimal_unlimited().parse::<i64>().expect("a count");
+                    arrays
+                }
+                _ => Row::None,
+            });
+        }
+        row.extend(cells.cloned());
+        rows.push(Row::Tuple(row));
+    }
+    let managed = payloads.accept(&rows)?;
+    payloads.children += children;
+    Ok(managed)
+}
+
 #[test]
 fn execution_payloads_match_the_oracle() {
+    let _floats = pietto_syntax::forge_float_literals::read();
     use pietto_exec::_project::project_execution::MySQLAccess;
 
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -1672,7 +1853,7 @@ fn execution_payloads_match_the_oracle() {
                                 Err(raise) => found.push(step(Err(raised_pair(raise)))),
                                 Ok(mut payloads) => {
                                     for chunk in &chunks {
-                                        found.push(step(match payloads.accept(chunk) {
+                                        found.push(step(match accept(&mut payloads, chunk) {
                                             Ok(managed) => Ok(format!(
                                                 "batch {} usage {:?} counters {:?}",
                                                 managed._batch.as_ref().map_or(0, |b| b.num_rows()),

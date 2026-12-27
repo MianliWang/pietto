@@ -1,27 +1,21 @@
-//! `tests/test_sql_rows.py`'s MySQL cell-law rows (D77.24 S01/S02, MC G1-G5, E4): the
-//! arguments emission hands each law, seen through the `forge-hooks` spies
-//! (`probe.numeric_law_inputs`), edited one input at a time.
+//! `tests/test_sql_rows.py`'s MySQL cell-law rows (D77.24 S01, E4): the arguments emission hands
+//! each law, seen through the `forge-hooks` spies (`probe.numeric_law_inputs`), edited one input at
+//! a time, and the carriers of an Int `sum`.
 //!
 //! Python's stand-ins that the Rust types exclude (type-enforced: no `None`, `object()` or
 //! `SimpleNamespace` in those fields) take a value of another kind the field does hold: a JOIN
 //! tail for `boundary=None` (`ProjectSQLBoundaryOrProjectSQLJoinTail`), an aggregate site for the
 //! `SimpleNamespace` site (`ProjectSQLSite`), a real window for `windows=(None,)`, real literal,
-//! aggregate and window origins for `object()` (`Option<Arc<..Origin>>`), a leaf fact for
-//! `fact=None` (`ProjectAggregateResultFactOrProjectAggregateLeafFact`), the operation's own value
-//! for a plan node passed as an operand or argument (`RowValue`), a grafted block for the
-//! `SimpleNamespace(kind=AGGREGATE)` block and a fresh plan ref for the `object()` port.
+//! aggregate and window origins for `object()` (`Option<Arc<..Origin>>`), the operation's own value
+//! for a plan node passed as an operand (`RowValue`).
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
-use pietto_ast::ast_nodes::Expr;
-use pietto_emit::_project::project_sql_emission_aggregation::{
-    self as grouping, AggregateOrigin, function_name,
-};
+use pietto_emit::_project::project_sql_emission_aggregation::{self as grouping, AggregateOrigin};
 use pietto_emit::_project::project_sql_emission_ast::OrCompiled;
 use pietto_emit::_project::project_sql_emission_rows::{
     self as rows, Dict, PlanRef, Realization, RowOriginal, RowValue, SIGNED64, SQLOperation,
-    StageColumn, StageColumns,
+    StageColumn,
 };
 use pietto_emit::_project::project_sql_emission_verification::{
     _aggregate_result_realization, resolved_row_realization,
@@ -29,33 +23,25 @@ use pietto_emit::_project::project_sql_emission_verification::{
 use pietto_emit::_project::project_sql_emission_windows::WindowOrigin;
 use pietto_emit::py::BoolOrStr;
 use pietto_plan::_project::project_sql_emission_parameters::{LiteralOrigin, OriginPort};
-use pietto_plan::_project::project_sql_plan::{
-    ProjectSQLBoundaryReason, ProjectSQLPlan, ProjectSQLPlanRef,
-};
-use pietto_plan::_project::project_sql_plan_aggregation::{
-    Aggregate, ProjectSQLAggregate, ProjectSQLAggregation,
-};
+use pietto_plan::_project::project_sql_plan::{ProjectSQLBoundaryReason, ProjectSQLPlan};
+use pietto_plan::_project::project_sql_plan_aggregation::ProjectSQLAggregation;
 use pietto_plan::_project::project_sql_plan_expressions::{
     ProjectSQLExpression as PlanExpr, ProjectSQLExpressionRole as Role, ProjectSQLSite,
-    ProjectSQLStageKind,
 };
 use pietto_plan::_project::project_sql_plan_joins::ProjectSQLJoinTail;
 use pietto_plan::_project::project_sql_plan_windows::ProjectSQLWindow;
 use pietto_plan::py::{
     ProjectSQLBoundaryOrProjectSQLJoinTail as Boundary, SQLNullOrSQLAnchorOrSQLUnary,
 };
-use pietto_project_core::_project::model::ProjectAggregateLeafFact;
-use pietto_project_core::py::ProjectAggregateResultFactOrProjectAggregateLeafFact as Fact;
 use pyvalue::json::Value;
 
 use crate::forge::{build_case, cases, plan_of};
 use crate::forge_l5fp_emit2::FIXTURE;
-use crate::forge_l5fp_emit2::forge_l5fp_emit2::common::{by_address, law_inputs, spying};
+use crate::forge_l5fp_emit2::forge_l5fp_emit2::common::law_inputs;
 use crate::graft;
 
 const FILE: &str = "test_sql_rows";
 const S01: &str = "test_the_mysql_checked_int_cell_law_refuses_each_edited_input";
-const S02: &str = "test_the_mysql_sum_cell_law_refuses_each_edited_input";
 const TRUE: BoolOrStr = BoolOrStr::Bool(true);
 
 /// One `replace(realization, ...)` edit.
@@ -63,12 +49,6 @@ type Edit = fn(&mut Realization);
 
 fn kind(kind: &str) -> Dict {
     Dict::from([("kind".to_owned(), Value::Str(kind.into()))])
-}
-
-fn varchar64() -> Dict {
-    let mut text = kind("my_varchar");
-    text.insert("length".into(), Value::Int(64_i64.into()));
-    text
 }
 
 fn unknown() -> BoolOrStr {
@@ -86,31 +66,6 @@ fn carrier(value: &RowValue) -> Arc<Realization> {
         RowValue::SQLStageReference(read) => read.realization.clone(),
         _ => panic!("a field read"),
     }
-}
-
-/// `replace(column, realization=replace(column.realization, ...))`.
-fn with_realization(column: &StageColumn, edit: impl FnOnce(&mut Realization)) -> Arc<StageColumn> {
-    let mut realization = (**column.realization()).clone();
-    edit(&mut realization);
-    let mut changed = column.clone();
-    changed.realization = Some(Arc::new(realization));
-    Arc::new(changed)
-}
-
-/// `_with_storage(columns, port, **changes)`.
-fn with_storage(
-    columns: &StageColumns,
-    port: &PlanRef,
-    edit: impl FnOnce(&mut Realization),
-) -> StageColumns {
-    with_column(columns, port, with_realization(&columns[port], edit))
-}
-
-/// `{**columns, port: column}`.
-fn with_column(columns: &StageColumns, port: &PlanRef, column: Arc<StageColumn>) -> StageColumns {
-    let mut changed = columns.clone();
-    changed.insert(port.clone(), column);
-    changed
 }
 
 /// `replace(values[0], column=replace(values[0].column, ...))`.
@@ -134,14 +89,6 @@ fn computed(original: &PlanExpr, values: &[RowValue]) -> RowValue {
     }))
 }
 
-/// `rows._planned(plan, value.arguments[0]).port` (None where `_planned` is None).
-fn argument_port(plan: &ProjectSQLPlan, value: &ProjectSQLAggregate) -> Option<PlanRef> {
-    match rows::_planned(plan, value.arguments.first()?)? {
-        PlanExpr::ProjectSQLReference(read) => Some(PlanRef::Project(read.port.clone())),
-        _ => panic!("AttributeError: the planned argument has no port"),
-    }
-}
-
 /// An expression with another site (`replace(expression, site=...)`).
 fn with_site(expression: &PlanExpr, site: ProjectSQLSite) -> PlanExpr {
     match expression {
@@ -153,18 +100,6 @@ fn with_site(expression: &PlanExpr, site: ProjectSQLSite) -> PlanExpr {
         }
         _ => panic!("an expression this port does not re-site"),
     }
-}
-
-/// The plan's first expression site of another kind than an expression site's.
-fn expression_site(
-    plan: &ProjectSQLPlan,
-) -> Arc<pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpressionSite> {
-    (plan.expressions.iter())
-        .find_map(|expression| match expression.site() {
-            ProjectSQLSite::ProjectSQLExpressionSite(site) => Some(site),
-            _ => None,
-        })
-        .expect("an expression site")
 }
 
 /// One recorded world of another test of this lane, built.
@@ -198,7 +133,14 @@ impl Others {
             "test_mysql_lpad_and_now_cell_laws_keep_their_own_conditions",
             "[joined_or_named_column-join_inner]",
         ));
-        let grouped = plan_of(&build_case(&cases(FIXTURE, FILE, S02)[0].1[0]));
+        let grouped = plan_of(&build_case(
+            &cases(
+                FIXTURE,
+                FILE,
+                "test_the_mysql_int_sum_reads_each_signed_carrier",
+            )[0]
+            .1[0],
+        ));
         Others {
             window: windowed.windows[0].clone(),
             tail: joined.join_tails[0].clone(),
@@ -407,431 +349,78 @@ fn test_the_mysql_checked_operand_law_refuses_each_edited_carrier() {
     }
 }
 
-/// tests/test_sql_rows.py::test_the_mysql_sum_cell_law_refuses_each_edited_input
+/// The carriers that a MySQL Int `sum` reads and gives, in emission and in the verifier.
 #[test]
-fn test_the_mysql_sum_cell_law_refuses_each_edited_input() {
-    let groups = cases(FIXTURE, FILE, S02);
-    assert_eq!(groups.len(), 7);
-    let (case, seen) = law_inputs(&groups[0].1[0]);
-    let (ast, plan) = (&case.ast, plan_of(&case));
-    let (stage, keys, columns) = &seen.sum_query[0];
-    let stage = by_address(&plan.aggregations, *stage);
-    let (aggregate, argument) = &seen.sum_cell[0];
-    let aggregate = by_address(&plan.aggregates, *aggregate);
-    let law = |plan: &ProjectSQLPlan, keys: &[Option<Arc<StageColumn>>]| {
-        rows::mysql_sum_query(ast, plan, &stage, keys, columns)
-    };
-    let key = keys[0].as_ref().expect("a key column");
-    assert!(law(&plan, keys));
-    let small_key = [Some(with_realization(key, |r| {
-        r.storage = kind("my_smallint")
-    }))];
-    assert!(law(&plan, &small_key));
-    assert!(rows::mysql_sum_cell(ast, &aggregate, argument));
-    let realization = carrier(argument);
-    for (id, _) in &groups {
-        match param(id) {
-            "key_not_field" => {
-                let mut column = (**key).clone();
-                column.field = None;
-                assert!(!law(&plan, &[Some(Arc::new(column))]), "{id}");
-            }
-            "key_storage" => {
-                let small = with_realization(key, |r| {
-                    r.storage = kind("my_smallint");
-                    r.nullable = TRUE;
-                });
-                assert!(!law(&plan, &[Some(small)]), "{id}");
-            }
-            "select_expression" => {
-                // A SELECT item at the stage's block (an expression site of S01's, re-placed).
-                let s01 = plan_of(&build_case(&cases(FIXTURE, FILE, S01)[0].1[0]));
-                let site = graft!(
-                    *expression_site(&s01),
-                    role = Role::Select,
-                    block = stage.block.clone()
-                );
-                let site = ProjectSQLSite::ProjectSQLExpressionSite(Arc::new(site));
-                let mut expressions = plan.expressions.clone();
-                expressions.push(with_site(&plan.expressions[0], site));
-                assert!(
-                    !law(&graft!(*plan, expressions = expressions), keys),
-                    "{id}"
-                );
-            }
-            "fact" => {
-                let Aggregate::ProjectAggregateExpressionAnalysis(analysis) = &aggregate.source
-                else {
-                    panic!("an aggregate analysis")
-                };
-                let Expr::CallExpr(call) = &ast.get(analysis.item).expression else {
-                    panic!("a sum call")
-                };
-                let leaf = Fact::ProjectAggregateLeafFact(Arc::new(ProjectAggregateLeafFact {
-                    call: *call,
-                    function: "sum".into(),
-                    argument_value_types: analysis.argument_value_types.clone(),
-                    result_value_type: analysis.result_value_type.clone(),
-                }));
-                let source = Aggregate::ProjectAggregateExpressionAnalysis(Arc::new(graft!(
-                    **analysis,
-                    fact = leaf
-                )));
-                let edited = graft!(*aggregate, source = source);
-                assert!(!rows::mysql_sum_cell(ast, &edited, argument), "{id}");
-            }
-            "computed_argument" => {
-                let original = &plan.expressions[0];
-                let value = computed(original, std::slice::from_ref(argument));
-                assert!(!rows::mysql_sum_cell(ast, &aggregate, &value), "{id}");
-            }
-            "argument_carrier" => {
-                for (storage, nullable, problem) in [
-                    ("my_bigint", false, None),
-                    ("my_int", true, None),
-                    ("my_int", false, None),
-                    (
-                        "my_smallint",
-                        true,
-                        Some(("PIE-B1004", "sum_range_proof_missing")),
-                    ),
-                ] {
-                    let mut edited = (*realization).clone();
-                    edited.storage = kind(storage);
-                    edited.nullable = BoolOrStr::Bool(nullable);
-                    assert_eq!(
-                        grouping::resolved_argument_problem(
-                            "sum",
-                            true,
-                            Some(&edited),
-                            "mysql",
-                            true,
-                            false,
-                            false,
-                            false,
-                        ),
-                        problem.map(|(code, detail)| (code.to_owned(), detail.to_owned())),
-                        "{storage} {nullable}"
-                    );
-                }
-            }
-            "result_carrier" => {
-                let retained = ("Int".to_owned(), TRUE);
-                let result = |argument: &Realization, retained: &(String, BoolOrStr)| {
-                    grouping::result_realization("mysql", "sum", Some(argument), retained, false)
-                };
-                assert!(result(&realization, &retained).0.is_some());
-                let mut narrow = (*realization).clone();
-                narrow.storage = kind("my_smallint");
-                let (realized, problem) = result(&narrow, &retained);
-                assert!(realized.is_none());
-                assert_eq!(
-                    problem,
-                    Some((
-                        "PIE-B1002".to_owned(),
-                        "internal_sum_result_logical_type_or_argument_drift".to_owned()
-                    ))
-                );
-                for (function, nullable, refusal) in [
-                    ("sum", true, "sum result domain"),
-                    ("filtered_sum", false, "conditional aggregate result domain"),
-                ] {
-                    let retained = ("Int".to_owned(), BoolOrStr::Bool(nullable));
-                    for carried in ["my_bigint", "my_int", "my_signed_int"] {
-                        let mut argument = (*realization).clone();
-                        argument.storage = kind(carried);
-                        let realized = _aggregate_result_realization(
-                            "mysql",
-                            function,
-                            Some(&argument),
-                            &retained,
-                            false,
-                        )
-                        .expect("a result carrier");
-                        assert_eq!(
-                            realized.storage,
-                            kind("my_signed_int"),
-                            "{function} {carried}"
-                        );
-                    }
-                    let refused = _aggregate_result_realization(
-                        "mysql",
-                        function,
-                        Some(&narrow),
-                        &retained,
-                        false,
-                    )
-                    .expect_err("a SMALLINT argument");
-                    assert!(refused.contains(refusal), "{refused}");
-                }
-            }
-            other => panic!("edit {other}"),
-        }
-    }
-}
-
-/// tests/test_sql_rows.py::test_the_mysql_sum_smallint_law_keeps_s02_own_cell
-#[test]
-fn test_the_mysql_sum_smallint_law_keeps_s02_own_cell() {
-    let groups = cases(
-        FIXTURE,
-        FILE,
-        "test_the_mysql_sum_smallint_law_keeps_s02_own_cell",
-    );
-    assert_eq!(groups.len(), 9);
-    let smallint = |r: &mut Realization| r.storage = kind("my_smallint");
-    for (id, calls) in &groups {
-        let (body, read) = param(id).split_once('-').expect("body-read");
-        let (case, seen) = law_inputs(&calls[0]);
-        let (ast, plan) = (&case.ast, plan_of(&case));
-        let (stage, keys, columns) = &seen.sum_query[0];
-        let stage = by_address(&plan.aggregations, *stage);
-        let law = |keys: &[Option<Arc<StageColumn>>], columns: &StageColumns| {
-            rows::mysql_sum_query(ast, &plan, &stage, keys, columns)
-        };
-        assert!(law(keys, columns), "{id}");
-        let ports: HashMap<String, PlanRef> = (plan.aggregates.iter())
-            .map(|value| {
-                let function = function_name(ast, &value.source).expect("a function");
-                (
-                    function,
-                    argument_port(&plan, value).expect("a planned argument"),
-                )
-            })
-            .collect();
-        let (mut small_keys, mut small_columns) = (keys.clone(), columns.clone());
-        if read == "None" {
-            let key = keys[0].as_ref().expect("a key column");
-            small_keys = vec![Some(with_realization(key, smallint))];
-        } else {
-            small_columns = with_storage(columns, &ports[read], smallint);
-        }
-        assert_eq!(law(&small_keys, &small_columns), body == "cell", "{id}");
-        let changes: [Edit; 2] = [
-            |r| r.storage = kind("my_int"),
-            |r| r.nullable = BoolOrStr::Bool(false),
-        ];
-        for change in changes {
-            let widened = with_storage(columns, &ports["sum"], change);
-            assert!(law(keys, &widened), "{id}");
-            let small_widened = with_storage(&small_columns, &ports["sum"], change);
-            assert!(!law(&small_keys, &small_widened), "{id}");
-        }
-    }
-}
-
-/// tests/test_sql_rows.py::test_the_mysql_g2_beside_law_takes_its_storages_only
-#[test]
-fn test_the_mysql_g2_beside_law_takes_its_storages_only() {
-    let groups = cases(
-        FIXTURE,
-        FILE,
-        "test_the_mysql_g2_beside_law_takes_its_storages_only",
-    );
-    assert_eq!(groups.len(), 3);
-    for (id, calls) in &groups {
-        let function = param(id);
-        let (case, seen) = law_inputs(&calls[0]);
-        let (ast, plan) = (&case.ast, plan_of(&case));
-        let (stage, keys, columns) = &seen.sum_query[0];
-        let stage = by_address(&plan.aggregations, *stage);
-        let law = |keys: &[Option<Arc<StageColumn>>], columns: &StageColumns| {
-            rows::mysql_sum_query(ast, &plan, &stage, keys, columns)
-        };
-        assert!(law(keys, columns), "{id}");
-        let found: Vec<PlanRef> = (plan.aggregates.iter().enumerate())
-            .filter(|(position, value)| !value.arguments.is_empty() && *position != 0)
-            .filter_map(|(_, value)| argument_port(&plan, value))
-            .collect();
-        let [port] = found.as_slice() else {
-            panic!("one read beside the sum")
-        };
-        let column = &columns[port];
-        let edits: [(Edit, bool); 5] = [
-            (|r| r.storage = kind("my_bigint"), true),
-            (|r| r.storage = varchar64(), function == "count_distinct"),
-            (|r| r.storage = kind("my_smallint"), false),
-            (|r| r.storage = kind("my_double"), false),
-            (|r| r.binding = true, false),
-        ];
-        for (edit, expected) in edits {
-            let changed = with_column(columns, port, with_realization(column, edit));
-            assert_eq!(law(keys, &changed), expected, "{id}");
-        }
-        let mut unread = (**column).clone();
-        unread.field = None;
-        assert!(
-            !law(keys, &with_column(columns, port, Arc::new(unread))),
-            "{id}"
+fn test_the_mysql_int_sum_reads_each_signed_carrier() {
+    let argument = |storage: &str, nullable: bool| {
+        let mut argument = Realization::new(
+            "Int",
+            kind(storage),
+            BoolOrStr::Bool(nullable),
+            kind("int_range"),
+            None,
         );
-        let key = keys[0].as_ref().expect("a key column");
-        let small_key = [Some(with_realization(key, |r| {
-            r.storage = kind("my_smallint")
-        }))];
-        assert!(!law(&small_key, columns), "{id}");
-    }
-}
-
-/// `rows.mysql_sum_clauses(plan, changed) is law` for each storage of the one key's column.
-fn assert_key_storages(
-    case: &crate::forge::Case,
-    columns: &StageColumns,
-    storages: &[(Dict, bool)],
-) {
-    let plan = plan_of(case);
-    let [key] = plan.group_keys.as_slice() else {
-        panic!("one key")
+        argument.proven_int_range = rows::signed_range(&argument.storage);
+        argument
     };
-    let port = PlanRef::Project(key.input.clone());
-    for (storage, expected) in storages {
-        let changed = with_storage(columns, &port, |r| r.storage = storage.clone());
+    for (storage, nullable, problem) in [
+        ("my_bigint", false, None),
+        ("my_int", true, None),
+        ("my_int", false, None),
+        ("my_smallint", true, None),
+        (
+            "my_unsigned_int",
+            false,
+            Some(("PIE-B1004", "sum_range_proof_missing")),
+        ),
+    ] {
         assert_eq!(
-            rows::mysql_sum_clauses(&case.ast, &plan, &changed),
-            *expected,
-            "{storage:?}"
+            grouping::resolved_argument_problem(
+                "sum",
+                true,
+                Some(&argument(storage, nullable)),
+                "mysql",
+                false,
+            ),
+            problem.map(|(code, detail)| (code.to_owned(), detail.to_owned())),
+            "{storage} {nullable}"
         );
     }
-}
-
-/// tests/test_sql_rows.py::test_the_mysql_g3_clause_law_refuses_each_edited_input
-#[test]
-fn test_the_mysql_g3_clause_law_refuses_each_edited_input() {
-    let groups = cases(
-        FIXTURE,
-        FILE,
-        "test_the_mysql_g3_clause_law_refuses_each_edited_input",
-    );
-    let calls = &groups[0].1;
-    assert_eq!(calls.len(), 3);
-    let (case, seen) = law_inputs(&calls[0]);
-    let (ast, plan) = (&case.ast, plan_of(&case));
-    let columns = &seen.sum_query[0].2;
-    assert!(rows::mysql_sum_clauses(ast, &plan, columns));
-    let storages = [
-        (kind("my_bigint"), true),
-        (varchar64(), false),
-        (kind("my_smallint"), false),
-    ];
-    assert_key_storages(&case, columns, &storages);
-    let [limit] = plan.result_limits.as_slice() else {
-        panic!("one limit")
+    let unsigned = argument("my_unsigned_int", true);
+    let retained = ("Int".to_owned(), BoolOrStr::Bool(false));
+    let result = |argument: &Realization| {
+        grouping::result_realization("mysql", "sum", Some(argument), None, &retained)
     };
-    let zero = graft!(
-        *plan,
-        result_limits = vec![Arc::new(graft!(**limit, value = Some(0)))]
-    );
-    assert!(!rows::mysql_sum_clauses(ast, &zero, columns));
-    let mut items = plan.order_items.clone();
-    items.sort_by_key(|item| item.position);
-    let [first, second] = items.as_slice() else {
-        panic!("two order items")
-    };
-    let swapped = graft!(
-        *plan,
-        order_items = vec![
-            Arc::new(graft!(**first, position = 1)),
-            Arc::new(graft!(**second, position = 0)),
-        ]
-    );
-    assert!(!rows::mysql_sum_clauses(ast, &swapped, columns));
-    assert!(!rows::mysql_sum_clauses(
-        ast,
-        &graft!(*plan, group_keys = Vec::new()),
-        columns
-    ));
-    let (having, seen) = law_inputs(&calls[1]);
-    assert_key_storages(&having, &seen.sum_query[0].2, &storages);
-    let (ordered, seen) = law_inputs(&calls[2]);
-    let storages = [(varchar64(), true), (kind("my_smallint"), false)];
-    assert_key_storages(&ordered, &seen.sum_query[0].2, &storages);
-}
-
-/// tests/test_sql_rows.py::test_the_mysql_g4_upstream_law_refuses_each_edited_input
-#[test]
-fn test_the_mysql_g4_upstream_law_refuses_each_edited_input() {
-    let groups = cases(
-        FIXTURE,
-        FILE,
-        "test_the_mysql_g4_upstream_law_refuses_each_edited_input",
-    );
-    let (case, seen) = law_inputs(&groups[0].1[0]);
-    let (ast, plan) = (&case.ast, plan_of(&case));
-    let law = |stage: usize, keys: &[Option<Arc<StageColumn>>], columns: &StageColumns| {
-        let stage = by_address(&plan.aggregations, stage);
-        rows::mysql_sum_query(ast, &plan, &stage, keys, columns)
-    };
-    let upstream = &seen.sum_query[0];
-    let (stage, keys, columns) = (seen.sum_query.iter())
-        .find(|call| call.0 != upstream.0)
-        .expect("the query's aggregation");
-    assert!(law(upstream.0, &upstream.1, &upstream.2));
-    assert!(law(*stage, keys, columns));
-    let total = (columns.values())
-        .find(|column| {
-            column
-                .aggregate
-                .as_ref()
-                .and_then(|a| a.function.as_deref())
-                == Some("sum")
-        })
-        .expect("the upstream sum")
-        .clone();
-    let (port, column) = columns.first().expect("a column");
-    let mut literal = (**column).clone();
-    literal.literal = Some(literal_origin());
-    assert!(!law(
-        *stage,
-        keys,
-        &with_column(columns, port, Arc::new(literal))
-    ));
-    assert!(!law(*stage, &[Some(total.clone())], columns));
-    let PlanRef::Project(at) = port else {
-        panic!("a plan port")
-    };
-    let elsewhere = PlanRef::Project(Arc::new(ProjectSQLPlanRef {
-        scope: at.scope.clone(),
-        kind: at.kind,
-        position: at.position,
-    }));
-    assert!(!law(*stage, keys, &with_column(columns, &elsewhere, total)));
-    assert!(!law(upstream.0, &[], &upstream.2));
-}
-
-/// tests/test_sql_rows.py::test_the_mysql_g5_placeholder_law_refuses_each_edited_input
-#[test]
-fn test_the_mysql_g5_placeholder_law_refuses_each_edited_input() {
-    let groups = cases(
-        FIXTURE,
-        FILE,
-        "test_the_mysql_g5_placeholder_law_refuses_each_edited_input",
-    );
-    let calls = &groups[0].1;
-    let ((p1, s2), seen) = spying(|| (build_case(&calls[0]), build_case(&calls[1])));
-    for case in [&p1, &s2] {
-        assert_eq!(
-            case.outcome.status, "VERIFIED",
-            "{:?}",
-            case.outcome.blockers
-        );
-    }
-    let (plan, upstream) = (plan_of(&p1), plan_of(&s2));
-    assert_eq!(seen.placeholders.first(), Some(&Arc::as_ptr(&plan).addr()));
+    assert!(result(&argument("my_bigint", true)).0.is_some());
     assert_eq!(
-        seen.placeholders.last(),
-        Some(&Arc::as_ptr(&upstream).addr())
+        result(&unsigned),
+        (
+            None,
+            Some((
+                "PIE-B1002".to_owned(),
+                "internal_sum_result_logical_type_or_argument_drift".to_owned()
+            ))
+        )
     );
-    let law = rows::mysql_sum_placeholders;
-    let levels = rows::_mysql_levels(&plan).expect("levels");
-    let organized = rows::_mysql_levels(&upstream).expect("levels");
-    assert!(law(&plan, &levels) && law(&upstream, &organized));
-    assert!(!law(&graft!(*upstream, bind_uses = Vec::new()), &organized));
-    let aggregate = Arc::new(graft!(
-        *organized[0].2[0],
-        kind = ProjectSQLStageKind::Aggregate
-    ));
-    let mut aggregating = organized.clone();
-    aggregating[0].2.push(&aggregate);
-    assert!(!law(&upstream, &aggregating));
+    for (function, nullable, refusal) in [
+        ("sum", false, "sum result domain"),
+        ("filtered_sum", false, "conditional aggregate result domain"),
+    ] {
+        let retained = ("Int".to_owned(), BoolOrStr::Bool(nullable));
+        let result = |argument: &Realization| {
+            _aggregate_result_realization("mysql", function, Some(argument), None, &retained)
+        };
+        for carried in ["my_bigint", "my_int", "my_smallint", "my_signed_int"] {
+            let realized = result(&argument(carried, true)).expect("a result carrier");
+            assert_eq!(
+                realized.storage,
+                kind("my_signed_int"),
+                "{function} {carried}"
+            );
+        }
+        let refused = result(&unsigned).expect_err("an unsigned argument");
+        assert!(refused.contains(refusal), "{refused}");
+    }
 }
 
 /// tests/test_sql_rows.py::test_the_mysql_float_arithmetic_laws_refuse_each_edited_carrier

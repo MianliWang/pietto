@@ -63,6 +63,105 @@ fn parsed_numbers_keep_their_values_across_the_tree_boundary() {
     );
 }
 
+/// A read of a header parameter holds the digits that a `Decimal(precision, scale)` declares, in
+/// its AST document too.
+#[test]
+fn a_parameter_read_holds_the_declared_digits() {
+    use pietto_ast::ast_nodes::ParameterRefExpr;
+
+    for (declared, digits) in [
+        ("Decimal(10, 2)", Some((10, 2))),
+        ("Decimal(65, 65) | None", Some((65, 65))),
+        ("Decimal(66, 2)", None),
+        ("Decimal(2, 3)", None),
+        ("Decimal(9223372036854775808, 2)", None),
+        ("Decimal(precision = 10, scale = 2)", None),
+        ("Decimal", None),
+        ("Int", None),
+    ] {
+        let source = format!("query q(p: {declared}):\n    from t\n    select x = p\n");
+        let result = parse_source(&source, None);
+        let root = result.ast.expect("a script").raw();
+        let text = pietto_ast::codec::encode_document(&result.nodes, Some(root)).expect("a text");
+        let (again, _) = pietto_ast::codec::decode_document(&text).expect("the same document");
+        for nodes in [result.nodes, again] {
+            let reads: Vec<_> = (nodes.ids())
+                .filter_map(|raw| Some(nodes.get(nodes.cast::<ParameterRefExpr>(raw)?).decimal))
+                .collect();
+            assert_eq!(reads, [digits], "{source}");
+        }
+    }
+}
+
+/// Every place that takes an order item takes the place of `None`, and nothing but `first` or
+/// `last` follows `nulls`.
+#[test]
+fn an_order_item_says_where_none_goes() {
+    use pietto_ast::ast_nodes::{NullOrder, OrderItem};
+
+    let query = |order: &str| {
+        [
+            format!("query q:\n    from t\n    select id\n    order by {order}\n"),
+            format!("query q:\n    from t\n    select x = f(id, order by {order})\n"),
+            format!("query q:\n    from t\n    select x = f() window(order by {order})\n"),
+            format!(
+                "query q:\n    from t\n    select x = f() window(partition by b order by {order} rows 1 preceding)\n"
+            ),
+        ]
+    };
+    let placed = "a nulls first, b desc nulls last, c asc nulls first, exists nulls last, nulls nulls first, d";
+    for source in query(placed) {
+        let result = parse_source(&source, None);
+        assert!(
+            result.diagnostics.is_empty(),
+            "{source}{:?}",
+            reprs(&result.diagnostics)
+        );
+        let places: Vec<_> = result
+            .nodes
+            .ids()
+            .filter_map(|raw| {
+                let id = result.nodes.cast::<OrderItem>(raw)?;
+                Some(result.nodes.get(id).nulls)
+            })
+            .collect();
+        let (first, last) = (Some(NullOrder::First), Some(NullOrder::Last));
+        assert_eq!(places, [first, last, first, last, first, None], "{source}");
+    }
+    // `exists` is a field wherever the key itself ends, also after a nested order has closed.
+    for placed in [
+        "-exists nulls last",
+        "1 + exists nulls first",
+        "a if b else exists nulls last",
+        "-f(a, order by b) + exists nulls first",
+    ] {
+        for source in query(placed) {
+            let found = parse_source(&source, None).diagnostics;
+            assert!(found.is_empty(), "{source}{:?}", reprs(&found));
+        }
+    }
+    for refused in [
+        "(exists nulls first)",
+        "f(exists nulls first)",
+        "a nulls",
+        "a nulls asc",
+        "a nulls first desc",
+        "a nulls first last",
+        "a nulls first nulls last",
+        "a first",
+        "nulls first",
+    ] {
+        for source in query(refused) {
+            assert!(
+                reprs(&parse_source(&source, None).diagnostics)
+                    .iter()
+                    .any(|d| d.contains("PIE-P1000")),
+                "{source}"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_number_with_a_dot_keeps_its_written_digits() {
     use pietto_ast::ast_nodes::{LiteralExpr, LiteralValue};

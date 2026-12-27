@@ -1,0 +1,15 @@
+from "binding.pietto" import source lineitem, source part
+
+query lines:
+    from lineitem
+    inner join part on l_partkey == p_partkey
+    where p_brand == "Brand#23" and p_container == "MED BOX"
+    select:
+        l_extendedprice
+        l_quantity
+        mean = avg(l_quantity) window(partition by l_partkey)
+
+query t17:
+    from lines
+    where l_quantity < 0.2 * mean
+    select avg_yearly = sum(l_extendedprice) / 7.0

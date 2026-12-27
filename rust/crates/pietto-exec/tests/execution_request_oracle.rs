@@ -221,6 +221,7 @@ fn facts(result: Result<Arc<ExecutionRequest>, Raised>) -> Value {
 
 #[test]
 fn execution_requests_match_the_oracle() {
+    let _floats = pietto_syntax::forge_float_literals::read();
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let projects: Vec<Value> = [
         "../pietto-emit/tests/fixtures/verification_mutants.jsonl",

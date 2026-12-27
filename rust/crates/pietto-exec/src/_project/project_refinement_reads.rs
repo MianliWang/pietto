@@ -3,13 +3,10 @@
 //! MySQL merges a CTE of plain rows into each of its readers and computes the others once, into
 //! one temporary table. Some statements then go wrong. The emitter has a rule for each kind that
 //! it writes (`rerun_relations`, `compares`, `mysql_copies`). The pages have relations of their
-//! own, so they ask the same questions about their own SQL, and one more about the recursion that
-//! only they write:
+//! own, so they ask the same questions about their own SQL:
 //!
 //! - where MySQL runs the JOINs of a merged relation once per row of a reader, it can lose or
 //!   repeat rows (`misruns`), so that relation ends in a LIMIT and is computed once;
-//! - where a recursive member reads a merged relation with JOINs or tests, MySQL runs them again
-//!   in each round and can lose or repeat rows, so that relation ends in a LIMIT as well;
 //! - where a test reads no field of the tested row, MySQL can drop the filter of a test beside
 //!   it, so such a test is compared with 0, which MySQL computes once;
 //! - where a statement reads a stored relation twice, MySQL can lose the rows of the second read,
@@ -53,7 +50,7 @@ fn kept(query: &SelectOrSetQuery) -> Kept {
     if grouped
         || select.distinct
         || select.limit.is_some()
-        || holds(&["window", "scalar_query", "exists"])
+        || holds(&["window", "number", "count", "scalar_query", "exists"])
     {
         Kept::Table
     } else if holds(&["original_aggregate"]) {
@@ -122,21 +119,8 @@ fn tests(condition: Option<&Expr>, counted: &Counted<'_>) -> Joins {
     }
 }
 
-/// The recursive member of a CTE that reads itself.
-fn recursive_member(cte: &CTE) -> Option<&SelectOrSetQuery> {
-    let SelectOrSetQuery::SetQuery(set) = &cte.query else {
-        return None;
-    };
-    let mut itself = false;
-    named(&set.right, &mut |name| {
-        itself |= name == cte.name;
-        None
-    });
-    itself.then_some(&set.right)
-}
-
-/// The relations whose JOINs MySQL `misruns` in a subquery of the statement, and those with a
-/// JOIN or a test that a recursive member reads.
+/// The relations whose JOINs MySQL `misruns` in a subquery of the statement.
+// server fault: hash-join-run-again
 fn misrun(statement: &Statement) -> HashSet<String> {
     let mut counted = Counted::new();
     // Readers follow what they read.
@@ -161,34 +145,7 @@ fn misrun(statement: &Statement) -> HashSet<String> {
             }
         });
     }
-    // MySQL 8.4.12 and 8.4.13 repeat and lose rows of a hash antijoin inside a recursion.
-    for member in (statement.ctes.iter()).filter_map(|cte| recursive_member(cte)) {
-        named(member, &mut |name| {
-            let joined = counted.get(name).is_some_and(|joins| *joins != NO_JOINS);
-            joined.then(|| found.insert(name.to_owned()));
-            None
-        });
-    }
     found
-}
-
-/// Whether each recursive member joins stored relations alone and tests nothing.
-fn recursions_hold(statement: &Statement) -> bool {
-    let stored: HashSet<&str> = (statement.ctes.iter())
-        .filter(|cte| kept(&cte.query) == Kept::Table)
-        .map(|cte| cte.name.as_str())
-        .collect();
-    (statement.ctes.iter()).all(|cte| {
-        let mut holds = true;
-        if let Some(member) = recursive_member(cte) {
-            subqueries(member, &mut |_| holds = false);
-            named(member, &mut |name| {
-                holds &= stored.contains(name);
-                None
-            });
-        }
-        holds
-    })
 }
 
 /// `statement` with a LIMIT that keeps every row at the end of each relation that is `misrun`: MySQL
@@ -217,6 +174,7 @@ fn settled(mut statement: Statement) -> Statement {
 }
 
 /// `query` with each test of a WHERE that reads no field of the tested row compared with 0.
+// server fault: test-lost-beside-a-rowless-one
 fn compared(query: &SelectOrSetQuery) -> SelectOrSetQuery {
     fn condition(item: &Arc<Expr>) -> Arc<Expr> {
         match (item.kind.as_str(), item.args.as_slice()) {
@@ -305,7 +263,6 @@ pub(crate) fn mysql_reads(statement: Statement, limit: i64) -> Result<Statement,
 /// Whether MySQL returns the rows of a statement, as far as `mysql_reads` answers for it.
 pub(crate) fn mysql_reads_hold(statement: &Statement) -> bool {
     misrun(statement).is_empty()
-        && recursions_hold(statement)
         && (statement.ctes.iter()).all(|cte| compared(&cte.query) == cte.query)
         && reads_apart(statement)
 }
@@ -331,20 +288,21 @@ fn single(statement: &Statement) -> HashSet<&str> {
 }
 
 /// Whether no two reads of a MySQL statement share a table: what `apart` leaves.
+// server fault: hash-key-read-as-an-index
 fn reads_apart(statement: &Statement) -> bool {
     let single = single(statement);
     let mut reads = HashSet::new();
     let mut apart = true;
-    let mut visit = |own: &str, query: &SelectOrSetQuery| {
+    let mut visit = |query: &SelectOrSetQuery| {
         named(query, &mut |name| {
-            apart &= name == own || !single.contains(name) || reads.insert(name.to_owned());
+            apart &= !single.contains(name) || reads.insert(name.to_owned());
             None
         });
     };
     for cte in &statement.ctes {
-        visit(&cte.name, &cte.query);
+        visit(&cte.query);
     }
-    visit("", &SelectOrSetQuery::Select(statement.query.clone()));
+    visit(&SelectOrSetQuery::Select(statement.query.clone()));
     apart
 }
 
@@ -360,7 +318,7 @@ fn apart(statement: Statement, limit: i64) -> Result<Statement, ValueError> {
     let single = single(&statement);
     let mut reads: HashMap<String, usize> = HashMap::new();
     let mut query = SelectOrSetQuery::Select(statement.query.clone());
-    query = numbered(&query, ("", 1), &single, &mut reads);
+    query = numbered(&query, &single, &mut reads);
     let SelectOrSetQuery::Select(query) = query else {
         return Ok(statement);
     };
@@ -373,7 +331,7 @@ fn apart(statement: Statement, limit: i64) -> Result<Statement, ValueError> {
             let cte = CTE {
                 name: copied(&cte.name, copy),
                 columns: cte.columns.clone(),
-                query: numbered(&cte.query, (&cte.name, copy), &single, &mut reads),
+                query: numbered(&cte.query, &single, &mut reads),
             };
             work += syntax_work(Syntax::Cte(&cte), limit - work)?;
             copies.push(Arc::new(cte));
@@ -381,25 +339,16 @@ fn apart(statement: Statement, limit: i64) -> Result<Statement, ValueError> {
         relations.push(copies);
     }
     let ctes = relations.into_iter().rev().flatten().collect();
-    Ok(Statement {
-        ctes,
-        query,
-        recursive: statement.recursive,
-    })
+    Ok(Statement { ctes, query })
 }
 
-/// `query`, which belongs to a numbered copy of a relation, with the next number for each read of
-/// a `single` relation. A relation that reads itself keeps to its copy.
+/// `query` with the next number for each read of a `single` relation.
 fn numbered(
     query: &SelectOrSetQuery,
-    (own, copy): (&str, usize),
     single: &HashSet<&str>,
     reads: &mut HashMap<String, usize>,
 ) -> SelectOrSetQuery {
     named(query, &mut |name| {
-        if name == own {
-            return Some(copied(name, copy));
-        }
         single.contains(name).then(|| {
             let read = reads.entry(name.to_owned()).or_default();
             *read += 1;
@@ -532,7 +481,7 @@ fn bound(item: &IntOrExpr, name: &mut Name<'_>) -> IntOrExpr {
 fn order(item: &Arc<Order>, name: &mut Name<'_>) -> Arc<Order> {
     Arc::new(Order {
         value: expression(&item.value, name),
-        direction: item.direction.clone(),
+        order: item.order,
     })
 }
 
@@ -598,7 +547,6 @@ mod tests {
         Statement {
             ctes,
             query: Arc::new(query),
-            recursive: false,
         }
     }
 
@@ -670,29 +618,6 @@ mod tests {
     }
 
     #[test]
-    fn a_recursive_copy_reads_itself() {
-        let fold = SelectOrSetQuery::SetQuery(Arc::new(SetQuery {
-            left: select(plain("source")),
-            right: select(plain("fold")),
-            kind: "union".to_owned(),
-            quantifier: "all".to_owned(),
-        }));
-        let query = statement(
-            vec![("source", select(plain("t"))), ("fold", fold)],
-            joined("fold", "fold"),
-        );
-        assert_eq!(
-            apart(query, 1000).map(|done| reads(&done)),
-            Ok(vec![
-                "source: t".to_owned(),
-                "fold: source fold".to_owned(),
-                "foldcopy2: source foldcopy2".to_owned(),
-                ": fold foldcopy2".to_owned(),
-            ])
-        );
-    }
-
-    #[test]
     fn a_relation_whose_joins_run_per_row_is_computed_once() {
         // `chain` holds an outer JOIN beside another; `pair` does not.
         let joins = |outer: &str| {
@@ -733,35 +658,6 @@ mod tests {
         assert_eq!(limited(tested("pair")), [false, false]);
         // Read once, by a FROM.
         assert_eq!(limited(joined("chain", "pair")), [false, false]);
-    }
-
-    #[test]
-    fn a_recursive_member_joins_stored_relations() {
-        let next = |right| {
-            let step = SelectOrSetQuery::SetQuery(Arc::new(SetQuery {
-                left: select(plain("t")),
-                right: select(right),
-                kind: "UNION".to_owned(),
-                quantifier: "ALL".to_owned(),
-            }));
-            let ctes = vec![("next", select(joined("t", "t"))), ("pairs", step)];
-            statement(ctes, plain("pairs"))
-        };
-        let merged = next(joined("pairs", "next"));
-        assert!(!recursions_hold(&merged) && !mysql_reads_hold(&merged));
-        let done = mysql_reads(merged, 1000).unwrap_or_else(|e| unreachable!("{}", e.0));
-        assert!(mysql_reads_hold(&done));
-        assert!((done.ctes.first()).is_some_and(|cte| kept(&cte.query) == Kept::Table));
-        // A test of the member itself has no such form: no page writes one.
-        let test = Expr::new("exists", vec![Arg::Query(select(plain("t")))]);
-        let tested = Select {
-            r#where: Some(Expr::new("not", vec![Arg::Expr(test)])),
-            ..plain("pairs")
-        };
-        assert!(!mysql_reads_hold(&next(tested)));
-        // No recursion: the relation stays merged.
-        let once = next(joined("t", "next"));
-        assert!(mysql_reads(once.clone(), 1000).is_ok_and(|done| done == once));
     }
 
     #[test]

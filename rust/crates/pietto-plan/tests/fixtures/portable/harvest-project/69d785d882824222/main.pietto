@@ -2,6 +2,7 @@ shape Row:
     id: Int
     value: Int | None
     category: Text | None
+    id_key = unique(id)
 source rows: Row = postgres.table("rows")
 query result:
     from rows
@@ -21,4 +22,5 @@ query result:
         total > 0
     order by:
         ranking
+        group_name
     limit 5

@@ -28,8 +28,8 @@ use pietto_project_core::_project::project_completed_semantics::{
     derive_compiled_semantics, verify_compiled_semantics,
 };
 use pietto_project_core::ports::{
-    CompletionPort, DescriptionCheck, PyValue, Realization, RealizationDict, RowResolved,
-    WindowStatic,
+    CompletionPort, DecimalValue, DescriptionCheck, PyValue, Realization, RealizationDict,
+    RowResolved, WindowStatic,
 };
 use pietto_project_core::py::BoolOrStr;
 use pietto_semantic::semantic::model::EffectiveNullability;
@@ -113,15 +113,6 @@ struct Stub {
 }
 
 impl CompletionPort for Stub {
-    fn mysql_compiled_spread_cell(
-        &self,
-        records: &pietto_project_core::_project::project_completed_semantics::_CompiledRecords,
-        entry: &pietto_project_base::_project::project_compiled_schema::Record,
-    ) -> pietto_project_core::_project::project_completed_semantics::_Compiled<
-        Option<pietto_project_base::_project::project_compiled_schema::Address>,
-    > {
-        Ok(None)
-    }
     fn ranked_records(
         &self,
         records: &pietto_project_core::_project::project_completed_semantics::_CompiledRecords,
@@ -138,10 +129,7 @@ impl CompletionPort for Stub {
         direct_reference: bool,
         realization: Option<&Realization>,
         family: &str,
-        mysql_sum: bool,
-        cell: bool,
         ranked: bool,
-        mysql_s03: bool,
     ) -> Option<(String, String)> {
         None
     }
@@ -150,8 +138,6 @@ impl CompletionPort for Stub {
         function: &str,
         inputs: &[(String, Option<Arc<Realization>>)],
         family: &str,
-        mysql_s03: bool,
-        mysql_sum: bool,
     ) -> Option<(String, String)> {
         None
     }
@@ -160,8 +146,8 @@ impl CompletionPort for Stub {
         family: &str,
         function: &str,
         argument: Option<&Realization>,
+        fraction: Option<&Realization>,
         retained: &(String, BoolOrStr),
-        window: bool,
     ) -> (Option<Arc<Realization>>, Option<(String, String)>) {
         (Some(dummy()), None)
     }
@@ -186,6 +172,7 @@ impl CompletionPort for Stub {
         tag: &str,
         result: &PyValue,
         family: &str,
+        digits: Option<(i64, i64)>,
     ) -> _Compiled<pyvalue::json::Value> {
         Ok(described())
     }
@@ -267,11 +254,19 @@ impl CompletionPort for Stub {
     ) -> Option<Arc<Realization>> {
         Some(dummy())
     }
+    fn duration_sign(
+        &self,
+        operator: &str,
+        inner: &Arc<Realization>,
+        nullable: &BoolOrStr,
+    ) -> RowResolved {
+        Ok(dummy())
+    }
     fn mysql_compiled_cells(
         &self,
         records: &_CompiledRecords,
         entry: &Record,
-    ) -> _Compiled<(BTreeSet<Address>, BTreeSet<Address>, BTreeSet<Address>)> {
+    ) -> _Compiled<(BTreeSet<Address>, BTreeSet<Address>)> {
         Ok(Default::default())
     }
     fn mysql_compiled_float_join_statement(
@@ -281,13 +276,6 @@ impl CompletionPort for Stub {
     ) -> pietto_project_core::_project::project_completed_semantics::_Compiled<
         std::collections::BTreeSet<pietto_project_base::_project::project_compiled_schema::Address>,
     > {
-        Ok(BTreeSet::new())
-    }
-    fn mysql_s03_compiled(
-        &self,
-        records: &_CompiledRecords,
-        entry: &Record,
-    ) -> _Compiled<BTreeSet<Address>> {
         Ok(BTreeSet::new())
     }
     fn parameter_realization(
@@ -333,8 +321,10 @@ impl CompletionPort for Stub {
         &self,
         family: &str,
         tag: &str,
+        decimal: Option<(i64, i64)>,
         nullable: &BoolOrStr,
-        value: &Realization,
+        value: &Arc<Realization>,
+        origin: Option<&str>,
     ) -> RowResolved {
         Ok(dummy())
     }
@@ -378,6 +368,17 @@ impl CompletionPort for Stub {
     ) -> RowResolved {
         Ok(dummy())
     }
+    fn resolved_decimal_rounding(
+        &self,
+        family: &str,
+        nullable: &BoolOrStr,
+        fraction: &pietto_semantic::semantic::decimal_quotients::Fraction<
+            pietto_project_core::ports::DecimalLeaf,
+        >,
+        arguments: &[Option<(String, PyValue)>],
+    ) -> RowResolved {
+        Ok(dummy())
+    }
     fn resolved_scalar_call_realization(
         &self,
         family: &str,
@@ -390,6 +391,12 @@ impl CompletionPort for Stub {
         mysql_checked: bool,
     ) -> RowResolved {
         Ok(dummy())
+    }
+    fn written_most(&self, value: &Realization) -> Option<i128> {
+        None
+    }
+    fn cast_text(&self, text: &Arc<Realization>, written: i128) -> Option<Arc<Realization>> {
+        None
     }
     fn scalar_read_realization(
         &self,
@@ -408,6 +415,12 @@ impl CompletionPort for Stub {
         realization: &std::sync::Arc<Realization>,
     ) -> Option<std::sync::Arc<Realization>> {
         Some(Arc::clone(realization))
+    }
+    fn binary_realization(
+        &self,
+        realization: &std::sync::Arc<Realization>,
+    ) -> std::sync::Arc<Realization> {
+        Arc::clone(realization)
     }
     fn resolved_column_realization(
         &self,
@@ -435,8 +448,8 @@ impl CompletionPort for Stub {
         family: &str,
         function: &str,
         argument: Option<&Realization>,
+        fraction: Option<&Realization>,
         retained: &(String, BoolOrStr),
-        window: bool,
     ) -> Result<Arc<Realization>, &'static str> {
         // `result_realization`'s dummy, so the verifier sees what derive built.
         Ok(dummy())
@@ -710,7 +723,8 @@ fn compare(line: &str) -> Option<String> {
     if raw.contains("\"window_value\"") {
         return None;
     }
-    let (description, _) = decode(raw.as_bytes()).expect("decodes");
+    let (description, _) =
+        decode(crate::recorded_orders::placed(&raw).as_bytes()).expect("decodes");
     let root = CompiledProjectInput::new(Arc::new(description), Arc::new(Check)).expect("verifies");
     let mut rejections = HashMap::new();
     let Json::Array(joins) = item(&case, "rejections") else {
@@ -746,6 +760,9 @@ fn compare(line: &str) -> Option<String> {
                         S::Bool(flag) => PyValue::Bool(*flag),
                         S::Int(number) => PyValue::Int(pyvalue::PyInt::from(*number)),
                         S::Float(number) => PyValue::Float(*number),
+                        S::Decimal(number) => {
+                            PyValue::Decimal(DecimalValue::Finite(number.clone()))
+                        }
                         S::Str(value) => PyValue::Str(PyStr::from(value.as_str())),
                     }
                 }

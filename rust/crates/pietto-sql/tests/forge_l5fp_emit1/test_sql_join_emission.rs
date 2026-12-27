@@ -278,11 +278,13 @@ fn relation(bindings: &[&str], joins: Vec<JoinSpec>) -> RelationIR {
         order_by: vec![],
         limit: None,
         group_keys: vec![],
+        grouping_sets: vec![],
         result_predicate: None,
         qualify: None,
         named_windows: vec![],
         inputs,
         joins: built,
+        set: None,
     };
     relation.__post_init__().expect("a valid relation");
     relation
@@ -1071,6 +1073,8 @@ fn test_a_paired_s25_file_whose_emission_differs_keeps_main_output() {
                 end_column: None,
             }),
             suggestion: None,
+            fixes: Vec::new(),
+            related: Vec::new(),
         }));
         Ok(result)
     }

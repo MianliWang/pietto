@@ -185,6 +185,7 @@ fn unknown_type() -> Arc<ProjectResolvedType> {
         kind: ProjectResolvedTypeKind::Unknown,
         symbol: None,
         nested: None,
+        digits: Default::default(),
     })
 }
 

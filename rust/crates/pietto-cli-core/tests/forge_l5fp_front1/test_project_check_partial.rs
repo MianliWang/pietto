@@ -703,12 +703,9 @@ fn test_only_a_pass_that_does_not_stop_projects_editor_facts() {
     PROJECTED.take();
     let facts = editor(&root).facts.clone();
     // The first pass stops at the e/f import cycle and projects nothing; the second, without e
-    // and f, projects once. a has an error of its own.
+    // and f, projects once, without a, which has an error of its own.
     let projected = PROJECTED.take();
-    assert_eq!(
-        projected,
-        [["a.pietto", "models.pietto"].map(PyStr::from).to_vec()]
-    );
+    assert_eq!(projected, [vec![PyStr::from("models.pietto")]]);
     assert_eq!(
         facts.keys().map(text).collect::<Vec<_>>(),
         ["models.pietto"]

@@ -65,6 +65,7 @@ fn values(root: &CompiledProjectInput) -> Vec<PyValue> {
                     ScalarValue::Bool(b) => PyValue::Bool(*b),
                     ScalarValue::Int(i) => PyValue::Int(pyvalue::PyInt::from(*i)),
                     ScalarValue::Float(f) => PyValue::Float(*f),
+                    ScalarValue::Decimal(_) => unreachable!("no slot holds a Decimal"),
                     ScalarValue::Str(t) => PyValue::Str(PyStr::from(t.as_str())),
                 },
                 other => panic!("slot value {other:?}"),
@@ -270,11 +271,13 @@ fn test_unknown_origin_role_or_provenance_is_refused() {
             values[at] = Value::Str("unknown".to_owned());
             let mut damaged = records.clone();
             damaged.insert(
-                origin.address.clone(),
-                pietto_project_base::_project::project_compiled_schema::Record {
-                    address: origin.address.clone(),
-                    values,
-                },
+                Arc::new(origin.address.clone()),
+                Arc::new(
+                    pietto_project_base::_project::project_compiled_schema::Record {
+                        address: origin.address.clone(),
+                        values,
+                    },
+                ),
             );
             assert_eq!(
                 category(verify_compiled_requirement_inputs(&damaged)),
@@ -306,13 +309,14 @@ fn test_change_between_calls_reports_the_exact_first_failure() {
         .position(|(_, records)| !records.is_empty())
         .expect("a group");
     let mut members = description.members.clone();
-    let victim = &mut members[group].1[0];
+    let victim = Arc::make_mut(&mut members[group].1[0]);
     let last = victim.values.len() - 1;
     victim.values[last] = match &victim.values[last] {
         Value::Int(i) => Value::Int(i + 1),
         _ => Value::Int(-1),
     };
     let changed = Arc::new(CompiledProjectInput {
+        proven: Default::default(),
         description: Arc::new(
             pietto_project_base::_project::project_compiled_schema::Description {
                 compatibility: description.compatibility.clone(),
@@ -321,6 +325,8 @@ fn test_change_between_calls_reports_the_exact_first_failure() {
             },
         ),
         bundle: root.bundle.clone(),
+        changed: Default::default(),
+        texts: Default::default(),
         check: root.check.clone(),
         records: root.records.clone(),
     });
@@ -720,7 +726,7 @@ fn route(name: &'static str, worlds: &Worlds) -> Call {
                 access.clone(),
                 "postgres_rows",
                 schemas(),
-                false,
+                pietto_exec::_project::project_execution::Verify::Trust,
                 limits.clone(),
                 "stable",
                 None,
@@ -749,7 +755,7 @@ fn route(name: &'static str, worlds: &Worlds) -> Call {
                     &loaded,
                     access.clone(),
                     vec!["phase66".to_owned()],
-                    false,
+                    pietto_exec::_project::project_execution::Verify::Trust,
                     limits.clone(),
                     "stable",
                     None,
@@ -767,7 +773,7 @@ fn route(name: &'static str, worlds: &Worlds) -> Call {
                 &loaded,
                 access.clone(),
                 schemas(),
-                false,
+                pietto_exec::_project::project_execution::Verify::Trust,
                 limits.clone(),
                 "stable",
                 None,
@@ -964,8 +970,10 @@ const ENTRIES: [(&str, &str); 29] = [
     ),
 ];
 
-/// `MEMOIZED`: the eight memoized checks, and the analysis bundle's (X1).
-const MEMOIZED: [&str; 9] = [
+/// `MEMOIZED`: the memoized checks, the analysis bundle's (X1), and those whose mark the checked
+/// value itself carries: a plan's, an execution request's, a prepared emission's, its reports', its
+/// artifact's, an output's and an Arrow result's.
+const MEMOIZED: [&str; 22] = [
     "model._verify_compiled_input",
     "project_query_block_ir_verification._verify_compiled_query_block_ir",
     "project_sql_plan_verification._verify_compiled_sql_plan",
@@ -975,6 +983,19 @@ const MEMOIZED: [&str; 9] = [
     "project_guard_preparation._verify_preparation",
     "project_sql_plan_verification._verify_project_sql_plan",
     pietto_plan::_project::project_sql_plan::ANALYSIS_BUNDLE_CHECK,
+    "project_execution._verify_execution_structure",
+    "project_guard_runtime.verify_guarded_execution",
+    "project_refinement_enumeration.verify_refined_execution",
+    "project_sql_plan_requirements._verify_report",
+    "project_sql_plan_source_maps._verify_map",
+    "project_sql_plan_target_assessment._verify",
+    "project_sql_emission_verification.prepared_current",
+    "project_sql_emission_verification._verify_base_structure",
+    "project_duckdb_emission.verify_artifact",
+    "project_sqlite_emission.verify_artifact",
+    "project_result_output._verify_output",
+    "project_result_binding.verify_producer_binding",
+    "project_arrow_result.verify_arrow_binding",
 ];
 
 /// An `entry` closure's type name without generic arguments and closure segments:
@@ -1003,7 +1024,7 @@ fn enclosing(closure: &str) -> (String, String) {
 /// closure type names its enclosing function). Every `once` call names a memoized check, and every
 /// `shared` call names membership's walk or the opened emission contract's JSON parse. Type-
 /// enforced: that no mark holds a job-layer object and that each memoized check refuses a foreign
-/// `object()` (`once` is reached only through the nine typed call sites; a failed check records
+/// `object()` (`once` is reached only through typed call sites; a failed check records
 /// no mark: the scope module's `failed_check_records_no_mark`).
 #[test]
 fn test_every_scope_entry_is_reached_by_a_route() {

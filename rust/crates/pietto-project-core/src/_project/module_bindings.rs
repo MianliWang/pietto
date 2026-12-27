@@ -1163,6 +1163,10 @@ pub fn _collides(
     definition: pietto_ast::ast_nodes::NodeId,
 ) -> bool {
     use pietto_ast::ast_nodes::NodeKind;
+    if ast.kind(definition) == NodeKind::ModelDef {
+        // A model stands beside its relation, which its module may import.
+        return request.identity.declaration_kind == ProjectSymbolKind::Model;
+    }
     !matches!(
         ast.kind(definition),
         NodeKind::FunctionDef | NodeKind::RelationshipTemplate | NodeKind::ConstantDef

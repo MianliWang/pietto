@@ -24,24 +24,24 @@ counts, each difference with a small program and few rows, and what the plan
 did not cover, and refuses a plan that changed since.
 
 Two results count as the same by ``difference``: the rows in the order that
-the program promises and otherwise as a multiset; a Float by its bits, but for
-the sign of a zero in a merged column where the members of that row's class hold
-both (docs/language.md, Float values), and for a sum or an average of a class
-that another order of adding its members rounds otherwise, by as much as that
-can; a failure by its kind. PostgreSQL gives the members of each class by a
-query of their own.
+the program promises and otherwise as a multiset; a Float by its bits, where a
+zero in a merged column is 0.0 (docs/language.md, Float values), but for a sum
+or an average of a class that another order of adding its members rounds
+otherwise, by as much as that can; a failure by its kind. PostgreSQL gives the
+members of each such class by a query of their own.
 """
 
 from __future__ import annotations
 
 import argparse
 from collections import Counter
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Sequence
 from contextlib import redirect_stdout
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from fractions import Fraction
+from functools import lru_cache
 import hashlib
 import inspect
 import io
@@ -110,6 +110,12 @@ POOL: dict[str, tuple] = {
     "Timestamp": (datetime(2024, 1, 31, 8, 30), datetime(2024, 2, 29, 0, 0, 0, 5)),
     "Decimal": (Decimal("-1.50"), Decimal("0.00"), Decimal("12.34")),
 }
+for _kind in forms.NARROW_INTS:
+    _least, _most = forms.int_range(_kind)
+    EDGE[_kind] = tuple({_least: 0, _least + 1: 0, 0: 0, 1: 0, 7: 0, _most: 0})
+    POOL[_kind] = (0, 1, 2, 3, 5, 7)
+EDGE["IntYear"] = (0, 1901, 1970, 2000, 2024, 2155)
+POOL["IntYear"] = (0, 1999, 2000, 2023, 2024, 2025)
 ONE_ROW_TABLES = 200  # at most; the report counts the products left out
 
 
@@ -120,12 +126,12 @@ class Program:
     beside: str = ""  # the admitted form that it stands beside
     ordered: bool = False  # the program promises its row order
     null_key: int | None = None  # the leading order key's column, if it holds NULL
-    merged: tuple[int, ...] = ()  # columns that show some member of a class
+    merged: tuple[int, ...] = ()  # columns that stand for equal values
     lazy: bool = False  # a value may stay uncomputed, so may its failure
     sql: tuple[tuple[str, str], ...] = ()  # (target, statement), instead of `text`
     sums: tuple[int, ...] = ()  # columns that show a sum or average of Floats
-    # The query of the values behind `merged` and `sums`, for PostgreSQL, SQL
-    # where `sql` is given: one row for each value `member`, beside it columns of
+    # The query of the values behind `sums`, for PostgreSQL, SQL where `sql` is
+    # given: one row for each value `member`, beside it columns of
     # the program that tell the classes. Without it all the values of the fields
     # that the program names are one class.
     members: str = ""
@@ -325,6 +331,7 @@ UNWRITTEN = (
 
 def type_of(kind: str) -> str:
     """The logical type of a field kind: ``Int`` of ``Int64``."""
+    kind = kind.replace("Folded", "Text")
     return next(name for name in TYPES if kind.startswith(name))
 
 
@@ -387,6 +394,39 @@ def _peers(plan: Plan) -> tuple[str, str]:
     return one[-1], two[-1]
 
 
+def _pair(plan: Plan) -> tuple[tuple[str, str], ...]:
+    """The two fields, each with its kind, of a test between fields of two kinds;
+    nothing of another form."""
+    kinds = {name: kind for name, kind, _ in plan.fields}
+    names = [name for name in _reads(plan) if name in kinds]
+    if (plan.kind, plan.type, len(names)) != ("scalar", "Bool", 2):
+        return ()
+    one, two = ((name, kinds[name]) for name in names)
+    return (one, two) if one[1] != two[1] else ()
+
+
+def _pins(plan: Plan) -> list[str]:
+    """Either side of a test between two kinds beside each value that its field has
+    in the many-row tables, ``m == 1.5``. MySQL hands such a constant on to the other
+    side, whose key rounds, cuts or clamps what its type does not hold."""
+    return [
+        f"{name} == {_constant(value)}"
+        for name, kind in _pair(plan)
+        for value in _values(plan, "pool", name, kind)
+        if value is not None
+    ]
+
+
+def _constant(value: Any) -> str:
+    """The value as a literal of the language."""
+    if isinstance(value, float):
+        text = format(Decimal(repr(value)), "f")
+        return text if "." in text else f"{text}.0"
+    if isinstance(value, (int, Decimal)):
+        return format(Decimal(value), "f")
+    return json.dumps(str(value), ensure_ascii=False)
+
+
 def _reduced(plan: Plan) -> tuple[str, Callable[..., str]] | None:
     """The name and the argument of a form that is one min, max, sum or avg of
     Floats, in a group or a window; its result reads a class of rows. A form that
@@ -440,7 +480,6 @@ def _scalar(
     match, left = "r.a == t.a", "left join r on t.a == r.a"
     where_in = {"items": [ident], "order": by_id}
     joined = {"items": ["l = t.id", "r = r.id"]}
-    member = {"items": ["member = v", *wide]}
     clauses: dict[str, Parts] = {
         "select": {"items": [ident, f"v = {v}"], "order": by_id},
         "let": bound | {"order": by_id},
@@ -458,7 +497,6 @@ def _scalar(
             "keys": ["v", *wide],
             "items": ["v", *wide, "c = count()"],
             "merged": (0,),
-            "members": member,
         },
         "having": staged
         | {
@@ -470,7 +508,6 @@ def _scalar(
             "distinct": True,
             "items": [f"v = {v}", *also],
             "merged": (0,),
-            "members": {"items": [f"member = {v}", *also]},
         },
         "window partition by": bound
         | {
@@ -568,7 +605,6 @@ def _scalar(
             "keys": [f"{c}v"],
             "items": [f"v = {c}v", "c = count()", f"h = max({c}a)"],
             "merged": (0,),
-            "members": {"items": [f"member = {c}v"]},
         },
         "comparison": {
             "items": [ident, f"v = {v} == {b}{two}", f"o = {v} != {b}{one}"],
@@ -621,7 +657,6 @@ def _scalar(
             "keys": ["v"],
             "items": ["v", "c = count()"],
             "merged": (0,),
-            "members": {"items": ["member = v"]},
         },
         "LATERAL": {
             "lets": _capture(
@@ -661,7 +696,6 @@ def _scalar(
                 "source": "l3",
                 "items": [f"{n} = {'l3.' if b else ''}{n}" for n in ("v", *wide)],
                 "merged": () if name + repeated == "unionall" else (0,),
-                "members": member,
             }
     if plan.type in _LISTS:
         clauses["in list"] = where_in | {"where": [f"{v} in {_LISTS[plan.type]}"]}
@@ -679,11 +713,60 @@ def _scalar(
     return clauses
 
 
+def _paired(plan: Plan, pin: str = "") -> dict[str, Parts]:
+    """The clauses of a test between fields of two kinds, where MySQL may look the
+    one side up in a key of the other: in one row, and across two rows with either
+    field from either. The second row is one of a source, or of a relation that MySQL
+    stores and gives a key of its own. ``pin`` stands in the test, or in WHERE after
+    the JOIN."""
+    if not _pair(plan):
+        return {}
+    write, (one, two) = _writer(plan), _reads(plan)
+    stored = {"items": ["id", one, two], "order": ["id"], "limit": 10**6}
+    base = {"before": _relation("base", **stored), "source": "base"}
+    held = _relation("held", source="u", **stored)
+    rows = {"items": ["id = id"], "order": ["id"], "lazy": True}
+    pins = [pin] if pin else []
+    clauses: dict[str, Parts] = {
+        "where": rows | {"where": [write(), *pins]},
+        "where, stored": rows | base | {"where": [write(), *pins]},
+        "select": rows | {"where": pins, "items": ["id = id", f"v = {write()}"]},
+    }
+    for turned, sides in {"": ("t.", "r."), ", turned": ("r.", "t.")}.items():
+        test = write(*sides)
+        after = [sides[not pin.startswith(f"{one} ")] + pin] if pin else []
+        inside = " and ".join([test, *after])
+        joins = {
+            "JOIN on, alone": (f"inner join r on {inside}", ()),
+            "LEFT JOIN on, alone": (f"left join r on {inside}", ()),
+            "FULL JOIN on, alone": (f"full join r on {test}", after),
+        }
+        if pin:
+            joins["LEFT JOIN on, then where"] = f"left join r on {test}", after
+        for source, before in {"u": "", "held": held}.items():
+            place = ", stored" * bool(before) + turned
+            for name, (join, where) in joins.items():
+                clauses[name + place] = {
+                    "before": before,
+                    "join": [f"let r = {source}", join],
+                    "where": where,
+                    "items": ["l = t.id", "r = r.id"],
+                    "lazy": True,
+                }
+            for name in ("any", "not any"):
+                where = [f"{name}({inside} for r in {source})"]
+                clauses[f"{name}, across rows{place}"] = rows | {
+                    "before": before,
+                    "where": where,
+                }
+    return clauses
+
+
 def _classed(
     plan: Plan, clauses: dict[str, Parts], members: Callable[..., Parts]
 ) -> dict[str, Parts]:
     """The clauses with what a min, max, sum or avg of Floats needs: the column
-    that shows a member of a class, or that sums it, and the class's query."""
+    that stands for a class, or that sums it, and the query of a summed class."""
     name, write = _reduced(plan) or ("", str)
     marked = {}
     for clause, parts in clauses.items():
@@ -692,9 +775,9 @@ def _classed(
             parts = parts | {"merged": shown}
         elif plan.kind == "aggregate":
             parts = parts | {"merged": ()}
-        if name:
-            parts = parts | {"members": members(clause, write)}
-        marked[clause] = parts | {"sums": shown if name in ("sum", "avg") else ()}
+        if name in ("sum", "avg"):
+            parts = parts | {"sums": shown, "members": members(clause, write)}
+        marked[clause] = parts
     return marked
 
 
@@ -813,6 +896,9 @@ def _window(
     held = list(dict.fromkeys(["id", "a", f"v = {write()}", *keys, *kept]))
     base = {"before": _relation("base", items=held), "source": "base"}
     c = "base." if b else ""  # the prefix of the columns of `base`
+    # A server that knows the one row may compute the window without its frame.
+    row = list(dict.fromkeys(["id", "a", *_reads(plan), *keys, *kept]))
+    first = {"before": _relation("base", items=row, order=["id"], limit=1)}
 
     def members(clause: str, value: Callable[..., str]) -> Parts:
         """The query of the rows by their partition, as that of ``_aggregate``. A
@@ -821,7 +907,7 @@ def _window(
             return _WHOLE | {"items": [f"member = {value()}"]}
         whole = _WHOLE if clause == "relation" else {}
         left = clause == "after a LEFT JOIN"
-        own = "" if whole else "t." if left else b
+        own = "" if whole else "t." if left else c if clause == "first row" else b
         ident = [f"{'l' if left else 'id'} = {own}id"] * ("id" in keys)
         return whole | {"items": [*ident, *told(own), f"member = {value(own)}"]}
 
@@ -832,6 +918,13 @@ def _window(
             "order by": selected | {"order": ["v", f"{b}id"], "null_key": 1},
             "limit": selected | {"order": by_id, "limit": 5},
             "qualify": selected | {"order": by_id, "qualify": test.format("v")},
+            "row of a key": selected | {"where": [f"{b}id == 1"], "order": by_id},
+            "first row": first
+            | {
+                "source": "base",
+                "items": [f"id = {c}id", f"v = {write(c)}", *told(c)],
+                "order": [f"{c}id"],
+            },
             "after a LEFT JOIN": {
                 "join": ["let r = u", "left join r on t.id == r.id"],
                 "items": ["l = t.id", f"v = {write('t.')}", "r = r.id", *told("t.")],
@@ -845,9 +938,13 @@ def _window(
             "relation, grouped": base
             | {
                 "keys": [f"{c}a"],
-                "items": [f"a = {c}a", f"h = max({c}v)", f"c = count({c}v)"],
+                # Each row of a partition shows its value, so `count(v)` counts it more than once.
+                "items": [
+                    f"a = {c}a",
+                    f"h = max({c}v)",
+                    f"c = count(1 if {c}v is not None else None)",
+                ],
                 "merged": (1,),
-                "members": {"items": [f"a = {c}a", f"member = {c}v"]},
             },
         },
         members,
@@ -901,7 +998,7 @@ def _beside_windows(parts: Parts, b: str) -> Parts:
     if parts.get("join") or parts.get("source") == "l3":
         first = "z1 = count({b}id) window(partition by {b}k)"
     else:
-        first = "z1 = row_number() window(partition by {b}k order by {b}id)"
+        first = "z1 = row_number() window(partition by {b}k order by {b}id, {b}a)"
     return _beside_items(first, "z2 = max({b}b) window(partition by {b}a)")(parts, b)
 
 
@@ -973,11 +1070,9 @@ def _program(plan: Plan, clause: str, beside: str, parts: Parts) -> Program:
     # Another type than Float has one value in a class, and exact sums.
     merged = parts.get("merged", ()) if plan.type == "Float" else ()
     members = ""
-    if merged or parts.get("sums"):
+    if parts.get("sums"):
         plain = parts | _UNMERGED | parts["members"]
-        # A row of either side is a member, though one side may show it.
-        before = re.sub(r"\w+ \w+ l1, l2", "union all l1, l2", plain.get("before", ""))
-        members = before + _block("q", plain)
+        members = plain.get("before", "") + _block("q", plain)
     return Program(
         clause,
         parts.get("before", "") + _block("q", parts),
@@ -1000,7 +1095,8 @@ def written(plan: Plan) -> tuple[tuple[Program, ...], dict[str, list[str]]]:
     if not plan.expression:
         return plan.programs, {}
     clauses = CLAUSES[plan.kind]
-    unknown = set(plan.clauses) - set(clauses(plan, "", ()))
+    known = {*clauses(plan, "", ()), *_paired(plan, "a pin")}
+    unknown = set(plan.clauses) - known
     if unknown:
         raise ValueError(f"no such clause: {sorted(unknown)}")
     held: dict[str, Program] = {}
@@ -1030,6 +1126,9 @@ def written(plan: Plan) -> tuple[tuple[Program, ...], dict[str, list[str]]]:
         b = "t." if beside == "LEFT JOIN" else ""
         for clause, parts in clauses(plan, b, (), kept).items():
             add(clause, beside, parts, groups if "keys" in parts else rows)
+    for pin in ("", *_pins(plan)):
+        for clause, parts in _paired(plan, pin).items():
+            add(clause, pin, parts, _unchanged)
     return (*held.values(), *plan.programs), left
 
 
@@ -1042,20 +1141,70 @@ def programs(plan: Plan) -> tuple[Program, ...]:
 
 def _length(kind: str) -> int:
     """The characters that a Text field holds, and 0 of another kind."""
-    return int(kind[5:-1]) if kind.startswith("Text(") else 0
+    texts = ("Text(", "Folded(")
+    return int(kind.partition("(")[2][:-1]) if kind.startswith(texts) else 0
+
+
+def _cast(kind: str, value: Any) -> Any:
+    """The value as one of the kind, a Float as the nearest one, or None where the
+    kind does not hold it."""
+    base = type_of(kind)
+    if base == "Float":
+        return float(value)
+    if base == "Int" and value == int(value):
+        value = int(value)
+    if base == "Date" and value == datetime(value.year, value.month, value.day):
+        value = value.date()
+    return value if _holds(kind, value) else None
+
+
+@lru_cache
+def _near(kind: str, other: str) -> tuple:
+    """The values of ``kind`` in a test beside ``other``. A key of either, or the one
+    type that MySQL compares both in, rounds, cuts or clamps some values of the one
+    onto values of the other. Nothing for types that have no such values here."""
+    kinds = kind, other
+    types = {type_of(one) for one in kinds}
+    values: list[Any] = []
+    if types <= {"Int", "Decimal", "Float"}:
+        values = [Decimal(text) for text in ("2", "1.5", "1", "0", "-0.5")]
+        if "Float" in types:
+            values += [Decimal("0.1"), Decimal(2**53), Decimal(2**53 + 1)]
+        for one in kinds:  # the largest value, and one above all of them
+            sizes = [int(size) for size in re.findall(r"\d+", one)]
+            if type_of(one) == "Int":
+                least, most = forms.int_range(one)
+                values += [Decimal(n) for n in (most, most + 1)]
+                if one in forms.NARROW_INTS:  # and those that a YEAR reads otherwise
+                    values += [Decimal(n) for n in (least - 1, 24, 1900, 2024)]
+            if type_of(one) == "Decimal":  # and the one next to zero, below it
+                values.append(Decimal((1, (1,), -sizes[1])))
+                values.append(Decimal((0, (9,) * sizes[0], -sizes[1])))
+                values.append(Decimal((0, (2, 5), sizes[0] - sizes[1] - 1)))
+    elif types <= {"Date", "Timestamp"}:
+        before = (0, 500_000, 999_000, 999_500, 10**6, 86_400 * 10**6)
+        values = [datetime(2024, 2, 1) - timedelta(microseconds=n) for n in before]
+    elif types == {"Text"}:
+        short = "é" * min(map(_length, kinds))
+        values = ["a", short, short + "a"]
+    held = [_cast(kind, value) for value in values]
+    return tuple(dict.fromkeys(value for value in held if value is not None))
 
 
 def _values(plan: Plan, which: str, name: str, kind: str) -> tuple:
     given, usual = {"edge": (plan.edge, EDGE), "pool": (plan.pool, POOL)}[which]
     if name in given:
         return given[name]
+    for (one, own), (_, other) in itertools.permutations(_pair(plan), 2):
+        if one == name and _near(own, other):
+            return _near(own, other)
     values = usual.get(kind) or usual[type_of(kind)]
     length = _length(kind)
     if length >= 100 and which == "pool":  # the last two differ at their ends
         return (*values[:3], "é" * (length - 1) + "a", "é" * (length - 1) + "b")
     if length:
         return tuple(dict.fromkeys(value[:length] for value in values))
-    return values
+    return tuple(value for value in values if _holds(kind, value))
 
 
 def _many(kind: str, rng: random.Random) -> Any:
@@ -1071,7 +1220,15 @@ def _many(kind: str, rng: random.Random) -> Any:
     if base in ("Date", "Timestamp"):
         moment = datetime(2024, 2, 29, 12) + number * timedelta(hours=25)
         return moment.date() if base == "Date" else moment
-    return {"Int": number, "Decimal": Decimal(number) / 4}.get(base, number > 0)
+    if base == "Decimal":
+        places = int(re.findall(r"\d+", kind)[1])
+        return round(Decimal(number) / 4, min(places, 2))
+    if kind in forms.NARROW_INTS:
+        least, most = forms.int_range(kind)
+        return max(least, 1901 if kind == "IntYear" else -1500) + (number + 1500) % min(
+            most - least + 1, 255 if kind == "IntYear" else 3000
+        )
+    return number if base == "Int" else number > 0
 
 
 def data(plan: Plan) -> tuple[Data, ...]:
@@ -1132,6 +1289,12 @@ def data(plan: Plan) -> tuple[Data, ...]:
         table("spill", (3000, 600), many, explained=True),
         *(Data(f"row {i}", (r,), (r,), values=True) for i, r in enumerate(_rows(plan))),
     ]
+    if _pair(plan):  # each value of the one field beside each of the other
+        rows = [(i, *row[1:]) for i, row in enumerate(_rows(plan))]
+        few = random.Random("pairs").sample(range(len(rows)), min(len(rows), 40))
+        pairs = Data("pairs", tuple(rows), tuple(rows[i] for i in sorted(few)))
+        keyed = replace(pairs, name="pairs, keyed", keyed=True, explained=True)
+        tables += [pairs, keyed]
     return (*tables, *plan.data)
 
 
@@ -1161,7 +1324,8 @@ def _rows(plan: Plan) -> list[tuple]:
 def digest(plan: Plan) -> str:
     """Of the programs, the tables, the settings and the rule of sameness."""
     rule = [inspect.getsource(each) for each in RULE]
-    values = ALIKE, VALUE_FAILURES, _FAILURES, _GUARD, _GUARDS, MAX_ROWS
+    failures = _FAILURES, _GUARD, _GUARDS, _RAISED
+    values = ALIKE, VALUE_FAILURES, *failures, MAX_ROWS
     fixed = (plan, programs(plan), data(plan), settings(plan), PINS, VALUE_SETTINGS)
     return hashlib.sha256(repr((fixed, rule, values)).encode()).hexdigest()
 
@@ -1173,8 +1337,11 @@ def module_text(plan: Plan, program: Program, target: str) -> str:
     """The program with the shape and the sources that it reads."""
     lines = ["shape Row:", "    row_key = unique(id)"]
     lines += [
-        f"    {name}: {re.sub(r'\d+$|\(\d+\)', '', kind)}{' | None' if null else ''}"
-        for name, kind, null in plan.fields
+        f"    {name}: {re.sub(r'(?<=^Int)\w+|\(\d+\)', '', kind)}{' | None' if null else ''}"
+        for name, kind, null in (
+            (name, kind.replace("Folded", "Text"), null)
+            for name, kind, null in plan.fields
+        )
     ]
     lines += [f'source {s}: Row = {target}.table("app.{s}")' for s in ("t", "u")]
     return "\n".join(lines) + "\n" + program.text
@@ -1185,7 +1352,7 @@ def compiled(plan: Plan, program: Program, mode: str, target: str) -> dict[str, 
     target ``members`` is PostgreSQL's query of them, in the mode that has one,
     or nothing."""
     from pietto import cli
-    from pietto.execution import CompileRejected, compile_query
+    from pietto.execution import CompileRejected, RequestRejected, compile_query
 
     if target == "members":
         if program.sql or not program.members:
@@ -1225,6 +1392,8 @@ def compiled(plan: Plan, program: Program, mode: str, target: str) -> dict[str, 
                 ).emission
             except CompileRejected as error:
                 emission = error.emission
+            except RequestRejected as error:  # `emit-sql` may still give the SQL
+                return {"refused": [f"compile_query: {error}"]}
             document = json.loads(emission)
             sql = [document["sql"]] if "sql" in document else []
     if sql:
@@ -1233,6 +1402,8 @@ def compiled(plan: Plan, program: Program, mode: str, target: str) -> dict[str, 
     for blocker in document.get("blockers", ()):
         detail = (blocker.get("subject") or {}).get("detail")
         reasons.append(f"{blocker['code']} {blocker['reason']}: {detail}")
+    for error in document.get("cli_errors", ()):  # of the contract, before any rule
+        reasons.append(f"{error['kind']} {error.get('path')}: {error['message']}")
     return {"refused": reasons}
 
 
@@ -1283,10 +1454,6 @@ def classes(names: Sequence[str], members: dict) -> tuple[list[int], dict]:
         value = row[own.index("member")]
         held.setdefault(key, []).extend([value] * (value is not None))
     return [names.index(name) for name in told], held
-
-
-def both_zeros(values: Sequence[Any]) -> bool:
-    return {"float 0x0.0p+0", "float -0x0.0p+0"} <= set(map(normal, values))
 
 
 def _exact(values: Sequence[Any]) -> list[Fraction]:
@@ -1365,27 +1532,13 @@ def rounded(program: Program, one: list, other: list, told: list, held: dict) ->
 
 
 def canonical(
-    program: Program,
-    rows: Sequence[Sequence[Any]],
-    told: Sequence[int] = (),
-    free: Collection[tuple] = (),
-    signed: bool = True,
+    program: Program, rows: Sequence[Sequence[Any]], signed: bool = True
 ) -> list:
     """The rows as far as the program promises them. NULL has the target's
-    place in an order, so the rows whose leading key is NULL go last. A merged
-    column of a class in ``free``, which the columns ``told`` tell, shows either
-    zero; without ``signed`` every column does."""
-    result = []
-    for row in rows:
-        shown = tuple(map(normal, row))
-        bare = tuple(map(_unsigned, shown))
-        if not signed:
-            shown = bare
-        elif free and tuple(bare[i] for i in told) in free:
-            shown = tuple(
-                bare[i] if i in program.merged else v for i, v in enumerate(shown)
-            )
-        result.append(shown)
+    place in an order, so the rows whose leading key is NULL go last. Without
+    ``signed`` a zero has no sign."""
+    written = normal if signed else lambda value: _unsigned(normal(value))
+    result = [tuple(map(written, row)) for row in rows]
     if not program.ordered:
         return sorted(result, key=repr)
     key = program.null_key
@@ -1394,12 +1547,20 @@ def canonical(
     return result
 
 
+def wrong_zero(program: Program, rows: Sequence[Sequence[Any]]) -> bool:
+    """Whether a merged column shows -0.0, where it shows 0.0 for either zero.
+    ``merged`` may name more columns than the rows have."""
+    merged = (normal(row[i]) for row in rows for i in program.merged if i < len(row))
+    return "float -0x0.0p+0" in merged
+
+
 def difference(program: Program, one: dict, other: dict) -> str:
     """How two observations, ``{"rows": ...}`` or ``{"fails": kind}``, differ,
     or nothing: the first is PostgreSQL's, with its ``names`` and ``members``."""
     failures = one.get("fails"), other.get("fails")
-    if "timeout" in failures:
-        return "not judged: timeout"
+    for own in _SERVERS_OWN:
+        if own in failures:
+            return f"not judged: {own}"
     members = one.get("members") or {"names": ["member"], "rows": ()}
     told, held = classes(one.get("names", members["names"]), members)
     if any(failures):
@@ -1411,15 +1572,15 @@ def difference(program: Program, one: dict, other: dict) -> str:
             if program.sums and any(map(order_fails, held.values())):
                 return "left to the row order"
         return f"MySQL alone {'fails' if failures[1] else 'returns'}"
-    free = {key for key, values in held.items() if both_zeros(values)}
-    rows = [canonical(program, side["rows"], told, free) for side in (one, other)]
-    if rows[0] == rows[1]:
-        return ""
-    if rounded(program, rows[0], rows[1], told, held):
-        return "same within rounding"
     loose = replace(program, ordered=False)
-    if rounded(loose, rows[0], rows[1], told, held):
-        return "order"
+    if not any(wrong_zero(program, side["rows"]) for side in (one, other)):
+        rows = [canonical(program, side["rows"]) for side in (one, other)]
+        if rows[0] == rows[1]:
+            return ""
+        if rounded(program, rows[0], rows[1], told, held):
+            return "same within rounding"
+        if rounded(loose, rows[0], rows[1], told, held):
+            return "order"
     bare = [canonical(loose, side["rows"], signed=False) for side in (one, other)]
     return "zero sign" if rounded(loose, bare[0], bare[1], told, held) else "rows"
 
@@ -1432,32 +1593,72 @@ _FAILURES = {
     "22008": "datetime out of range",
     "54000": "too long",
     "57014": "timeout",
+    "53100": "no room",
+    "53200": "no room",
     "1690": "out of range",
     "1242": "more than one row",
     "1441": "datetime out of range",
     "3024": "timeout",
+    "1021": "no room",
+    "1030": "no room",
+    "1114": "no room",
 }
+# The failures of a server that has too little time, disk or memory for the
+# statement: they say nothing about it.
+_SERVERS_OWN = ("timeout", "no room")
 # The failures of computing a value, which a plan that leaves the value
 # uncomputed does not have. Any other is the statement's own.
-VALUE_FAILURES = tuple(sorted({*_FAILURES.values()} - {"timeout"} | {"too long"}))
-# A guard of the MySQL emission fails with ``9223372036854775807 + k``, and
-# ``k`` tells why; 1 and 3 stand for a value out of range.
+VALUE_FAILURES = tuple(sorted({*_FAILURES.values()} - {*_SERVERS_OWN} | {"too long"}))
+# What Pietto's own SQL fails with (rust/crates/pietto-sql/src/sql/failures.rs).
+# A guard on MySQL is ``9223372036854775807 + k``, and ``k`` tells why; 1 and 3
+# stand for a value out of range. The error then quotes the guard alone: one that
+# quotes more is of a result round the guard, which did not fail. The others
+# have a text of their own.
 _GUARD = (
-    r"\((?:cast\(9223372036854775807 as signed\)|9223372036854775807)"
-    r" \+ (?:cast\((\d) as signed\)|(\d))\)"
+    r"'\((?:cast\(9223372036854775807 as signed\)|9223372036854775807)"
+    r" \+ (?:cast\((\d) as signed\)|(\d))\)'"
 )
-_GUARDS = dict.fromkeys("245", "division by zero") | {"6": "too long"}
+_GUARDS = (
+    dict.fromkeys("245", "division by zero")
+    | dict.fromkeys("67", "datetime out of range")
+    | {"8": "too long"}
+)
+_RAISED = {
+    "Pietto Date out of range": "datetime out of range",
+    "Pietto Timestamp out of range": "datetime out of range",
+    "'(9223372036854775801 + ((": "datetime out of range",
+    "Pietto Duration overflow": "out of range",
+    "Pietto Duration division by zero": "division by zero",
+    "'(1 + ~(": "division by zero",
+    "'(1 + <cache>(~(": "division by zero",
+    "'(8939359512055275808 ": "datetime out of range",
+    "'(9223372036851488626 ": "datetime out of range",
+    "Pietto Instant out of range": "datetime out of range",
+    "'(8939359512055275807 ": "datetime out of range",
+    "Pietto local time missing": "local time missing",
+    "+ cast(10 as signed))'": "local time missing",
+    "Pietto local time duplicate": "local time duplicate",
+    "+ cast(11 as signed))'": "local time duplicate",
+    "Pietto lpad result limit": "too long",
+}
 MAX_ROWS = 5_000  # of one result of PostgreSQL; a larger one is not judged
 
 
 # The outcomes of a cell that are no difference between the engines, and those
 # of them that judged nothing.
-UNJUDGED = ("left to the plan", "left to the row order", "not judged: timeout")
+UNJUDGED = (
+    "left to the plan",
+    "left to the row order",
+    *(f"not judged: {own}" for own in _SERVERS_OWN),
+)
 ALIKE = ("same", "same within rounding", "both fail", *UNJUDGED)
 
 
 def failure(code: Any, message: str) -> str:
     """The kind of a failure, which both targets must share."""
+    for text, kind in _RAISED.items():
+        if text in message:
+            return kind
     kind = _FAILURES.get(str(code), f"error {code}")
     guard = re.search(_GUARD, message) if code == 1690 else None
     return _GUARDS.get(guard[1] or guard[2], kind) if guard else kind
@@ -1473,13 +1674,13 @@ RULE = (
     values_named,
     _names,
     classes,
-    both_zeros,
     _exact,
     order_fails,
     rounding,
     near,
     rounded,
     canonical,
+    wrong_zero,
     difference,
     failure,
 )
@@ -1526,7 +1727,10 @@ def _holds(kind: str, value: Any) -> bool:
         units = abs(Fraction(value)) * 10 ** sizes[1]
         return units.denominator == 1 and units < 10 ** sizes[0]
     if kind.startswith("Int"):
-        return -(2 ** (sizes[0] - 1)) <= value < 2 ** (sizes[0] - 1)
+        least, most = forms.int_range(kind)
+        return least <= value <= most and (kind != "IntYear" or not 0 < value < 1901)
+    if isinstance(value, datetime) and sizes:  # the digits of its seconds
+        return value.tzinfo is None and value.microsecond % 10 ** (6 - sizes[0]) == 0
     return getattr(value, "tzinfo", None) is None
 
 

@@ -41,6 +41,17 @@ use pietto_ast::ast_nodes::Definition;
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Mask(Vec<u64>);
 
+/// The positions as one set: each once, however often it comes.
+impl FromIterator<usize> for Mask {
+    fn from_iter<T: IntoIterator<Item = usize>>(positions: T) -> Self {
+        let mut mask = Self::default();
+        for position in positions {
+            mask.set(position);
+        }
+        mask
+    }
+}
+
 impl Mask {
     /// `1 << position`.
     pub fn bit(position: usize) -> Self {
@@ -48,11 +59,56 @@ impl Mask {
         words[position / 64] = 1 << (position % 64);
         Self(words)
     }
+    /// `self |= 1 << position`, in place.
+    pub fn set(&mut self, position: usize) {
+        let word = position / 64;
+        if self.0.len() <= word {
+            self.0.resize(word + 1, 0);
+        }
+        self.0[word] |= 1 << (position % 64);
+    }
+    /// Python's `sum` of `1 << position`: a repeated position carries.
+    pub fn sum(positions: impl IntoIterator<Item = usize>) -> Self {
+        let mut mask = Self::default();
+        for position in positions {
+            if mask.has(position) {
+                mask = mask.add(&Self::bit(position));
+            } else {
+                mask.set(position);
+            }
+        }
+        mask
+    }
     /// `mask & (1 << position) != 0`.
     pub fn has(&self, position: usize) -> bool {
         self.0
             .get(position / 64)
             .is_some_and(|word| word & (1 << (position % 64)) != 0)
+    }
+    /// Set positions in universe order. A repeated determinant can carry past the end.
+    #[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+    pub(super) fn positions(&self, size: usize) -> impl Iterator<Item = usize> {
+        self.0
+            .iter()
+            .take(size.div_ceil(64))
+            .copied()
+            .enumerate()
+            .flat_map(|(index, mut word)| {
+                std::iter::from_fn(move || {
+                    if word == 0 {
+                        return None;
+                    }
+                    let position = index * 64 + word.trailing_zeros() as usize;
+                    word &= word - 1;
+                    Some(position)
+                })
+            })
+            .take_while(move |&position| position < size)
+    }
+    #[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+    pub(super) fn selected<'a, T>(&'a self, universe: &'a [T]) -> impl Iterator<Item = &'a T> {
+        self.positions(universe.len())
+            .map(move |position| &universe[position])
     }
     /// `mask == 0`.
     pub fn is_zero(&self) -> bool {
@@ -62,11 +118,30 @@ impl Mask {
     pub fn count(&self) -> u32 {
         self.0.iter().map(|word| word.count_ones()).sum()
     }
+    /// The size of the intersection without building another mask.
+    #[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+    pub(super) fn intersection_count(&self, other: &Self) -> u32 {
+        self.0
+            .iter()
+            .zip(&other.0)
+            .map(|(left, right)| (left & right).count_ones())
+            .sum()
+    }
     fn trimmed(mut words: Vec<u64>) -> Self {
         while words.last() == Some(&0) {
             words.pop();
         }
         Self(words)
+    }
+    /// Add the other mask's fields without copying the accumulated set.
+    #[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+    pub(super) fn union_with(&mut self, other: &Self) {
+        if self.0.len() < other.0.len() {
+            self.0.resize(other.0.len(), 0);
+        }
+        for (word, other) in self.0.iter_mut().zip(&other.0) {
+            *word |= other;
+        }
     }
     /// `self | other`.
     pub fn or(&self, other: &Self) -> Self {
@@ -75,11 +150,9 @@ impl Mask {
         } else {
             (other, self)
         };
-        let mut words = long.0.clone();
-        for (word, other) in words.iter_mut().zip(&short.0) {
-            *word |= other;
-        }
-        Self(words)
+        let mut result = long.clone();
+        result.union_with(short);
+        result
     }
     /// `self + other` (Python `sum` of bits: a repeated bit carries).
     pub fn add(&self, other: &Self) -> Self {
@@ -122,8 +195,24 @@ impl Mask {
     }
     /// `other & self == other`.
     pub fn covers(&self, other: &Self) -> bool {
-        other.and(self) == *other
+        other.0.len() <= self.0.len()
+            && (other.0.iter().zip(&self.0)).all(|(other, word)| other & !word == 0)
     }
+}
+
+/// For each in-universe premise, retain every rule that uses it, in rule order.
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+pub(super) fn rule_incidents<'a>(
+    size: usize,
+    premises: impl Iterator<Item = &'a Mask>,
+) -> Vec<Vec<i64>> {
+    let mut incidents = vec![Vec::new(); size];
+    for (rule, mask) in premises.enumerate() {
+        for position in mask.positions(size) {
+            incidents[position].push(rule as i64);
+        }
+    }
+    incidents
 }
 
 /// py: `_project/project_value_fds.py:41`
@@ -294,10 +383,11 @@ pub fn _field_mask(
 ) -> Mask {
     let mut mask = Mask::default();
     for field in fields {
-        let Some(position) = universe.fields.iter().position(|item| item == field) else {
+        let position = field.field_position as usize;
+        if universe.fields.get(position) != Some(field) {
             panic!("ValueError: Value-FD field is outside the exact universe.");
-        };
-        mask = mask.or(&Mask::bit(position));
+        }
+        mask.set(position);
     }
     mask
 }
@@ -357,29 +447,14 @@ pub fn _compile_project_value_fd_index(
     universe: &Arc<ProjectValueFDFieldUniverse>,
     facts: &[Arc<ProjectValueFDFact>],
 ) -> Arc<ProjectValueFDIndex> {
-    let rules: Vec<_> = facts
+    let (strict_rules, lax_rules): (Vec<_>, Vec<_>) = facts
         .iter()
         .map(|fact| _compiled_rule(universe, fact))
-        .collect();
-    let strength_rules = |strength| -> Vec<_> {
-        rules
-            .iter()
-            .filter(|rule| rule.fact.identity.strength == strength)
-            .cloned()
-            .collect()
-    };
-    let strict_rules = strength_rules(ProjectRowUniquenessStrength::Strict);
-    let lax_rules = strength_rules(ProjectRowUniquenessStrength::Lax);
-    let strict_incidents = (0..universe.fields.len())
-        .map(|field_position| {
-            strict_rules
-                .iter()
-                .enumerate()
-                .filter(|(_, rule)| rule.lhs_mask.has(field_position))
-                .map(|(rule_position, _)| rule_position as i64)
-                .collect()
-        })
-        .collect();
+        .partition(|rule| rule.fact.identity.strength == ProjectRowUniquenessStrength::Strict);
+    let strict_incidents = rule_incidents(
+        universe.fields.len(),
+        strict_rules.iter().map(|rule| &rule.lhs_mask),
+    );
     Arc::new(ProjectValueFDIndex {
         universe: universe.clone(),
         facts: facts.to_vec(),
@@ -487,12 +562,10 @@ impl ProjectStrictClosureResult {
             }
             let new_mask =
                 _field_mask(universe, &step.fact.identity.dependents).and_not(&replay_mask);
-            if !step.derived_fields.iter().eq(universe
-                .fields
+            if !step
+                .derived_fields
                 .iter()
-                .enumerate()
-                .filter(|(p, _)| new_mask.has(*p))
-                .map(|(_, f)| f))
+                .eq(new_mask.selected(&universe.fields))
             {
                 panic!("ValueError: STRICT closure witness must retain exact new fields.");
             }
@@ -776,13 +849,7 @@ fn _fields_of(
     universe: &ProjectValueFDFieldUniverse,
     mask: &Mask,
 ) -> Vec<Arc<ProjectModuleRowFieldIdentity>> {
-    universe
-        .fields
-        .iter()
-        .enumerate()
-        .filter(|(position, _)| mask.has(*position))
-        .map(|(_, field)| field.clone())
-        .collect()
+    mask.selected(&universe.fields).cloned().collect()
 }
 
 /// py: `_project/project_value_fds.py:674`
@@ -874,6 +941,34 @@ mod tests {
     use super::Mask;
 
     #[test]
+    fn mask_positions_visit_only_set_bits_within_the_universe() {
+        let mask = Mask::sum([0, 62, 63, 63, 65, 192, 193]);
+        for size in [0, 1, 63, 64, 65, 128, 193, 194, 256] {
+            assert!(mask.positions(size).eq((0..size).filter(|&p| mask.has(p))));
+        }
+    }
+
+    #[test]
+    fn mask_union_reuses_storage_once_the_widest_field_fits() {
+        let mut growing = Mask::bit(3);
+        growing.union_with(&Mask::bit(70));
+        assert_eq!(growing, [3, 70].into_iter().collect());
+
+        let mut accumulated = Mask::default();
+        accumulated.union_with(&Mask::bit(70));
+        let storage = accumulated.0.as_ptr();
+        for other in [
+            Mask::bit(3),
+            Mask::bit(3).or(&Mask::bit(70)),
+            Mask::default(),
+        ] {
+            accumulated.union_with(&other);
+            assert_eq!(accumulated.0.as_ptr(), storage);
+        }
+        assert_eq!(accumulated, [3, 70].into_iter().collect());
+    }
+
+    #[test]
     fn mask_matches_python_int_bit_operations() {
         let wide = Mask::bit(3).or(&Mask::bit(70));
         assert!(wide.has(70) && wide.has(3) && !wide.has(64));
@@ -883,6 +978,8 @@ mod tests {
         assert!(wide.covers(&Mask::bit(70)) && !Mask::bit(70).covers(&wide));
         assert_eq!(Mask::bit(70).and_not(&Mask::bit(70)), Mask::default());
         assert_eq!(Mask::bit(63).add(&Mask::bit(63)), Mask::bit(64));
+        assert_eq!(Mask::sum([63, 3, 63]), Mask::bit(64).or(&Mask::bit(3)));
+        assert_eq!([70, 3, 70].into_iter().collect::<Mask>(), wide);
         assert_eq!(
             Mask::bit(2).add(&Mask::bit(5)),
             Mask::bit(2).or(&Mask::bit(5))

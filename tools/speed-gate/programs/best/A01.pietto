@@ -1,0 +1,15 @@
+from "binding.pietto" import source orders, source customer, source nation
+
+query a01:
+    from orders
+    inner join customer on o_custkey == c_custkey
+    inner join nation on c_nationkey == n_nationkey
+    group by n_name, c_custkey, c_name
+    select:
+        n_name
+        rank = row_number() window(partition by n_name order by order_total desc, c_custkey)
+        c_custkey
+        c_name
+        order_total = sum(o_totalprice)
+    qualify rank <= 3
+    order by n_name, rank

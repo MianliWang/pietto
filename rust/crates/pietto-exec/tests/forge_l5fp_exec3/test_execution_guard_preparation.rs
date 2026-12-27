@@ -138,6 +138,8 @@ fn test_real_unproved_prepares_pending_without_old_verified_authority() {
             blockers: Vec::new(),
             cli_errors: Vec::new(),
             family: None,
+            written: Default::default(),
+            changed: Default::default(),
         });
         let bytes = serialize_project_sql_emission(&forged).expect("serialize");
         let document = String::from_utf8_lossy(&bytes);

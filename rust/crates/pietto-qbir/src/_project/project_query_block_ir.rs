@@ -606,6 +606,21 @@ impl ProjectIRQueryBlockAggregateEvaluationContext {
         self.operator.node().anchor.identity.clone()
     }
     /// py: line 499
+    /// Whether the GROUP BY has several grouping sets. A row of the input is then in a group of
+    /// each, and a key shows None in the rows that total it: no key of the groups, no equality of
+    /// two keys and no dependency on the input's rows holds.
+    pub fn has_sets(&self, ast: &pietto_ast::ast_nodes::Ast) -> bool {
+        use ProjectIRQueryBlockAggregateSemanticBasis as B;
+        let owner = match &self.semantic_basis {
+            B::ProjectConcreteJoinedAggregation(basis) => &basis.input_filter.entry.owner,
+            B::ProjectConcreteNoJoinReplay(basis) => &basis.owner,
+            B::ProjectModuleRelationSemanticFacts(basis) => &basis.owner,
+        };
+        pietto_project_core::_project::project_ir_relational_properties::has_grouping_sets(
+            ast,
+            &owner.definition,
+        )
+    }
     pub fn grouped_keys(&self) -> Vec<ProjectIRAggregateGroupKey> {
         self.group_keys.clone()
     }
@@ -6281,6 +6296,7 @@ pub fn _grouped_relational_properties(
         origins.clone(),
         links,
         compared,
+        context.has_sets(ast),
     )
 }
 
@@ -6302,6 +6318,7 @@ pub fn resolved_grouped_relational_properties(
     origins: Arc<dyn pietto_project_core::_project::project_grain::ProjectGrainOriginAuthority>,
     key_links: Option<(Vec<usize>, Vec<bool>)>,
     key_compared: Option<Vec<Option<_ValueClass>>>,
+    several_sets: bool,
 ) -> Result<_Properties, PyError> {
     use pietto_project_core::_project::project_grain::{
         ProjectGrainBasisState, ProjectGrainDependencyFact, ProjectGrainDomainFactor,
@@ -6325,6 +6342,8 @@ pub fn resolved_grouped_relational_properties(
         let fact = ProjectGrainDependencyFact {
             determinants,
             dependents,
+            // The semantic proofs, not this replay, name the declared keys of a statement.
+            relied: Default::default(),
         };
         fact.__post_init__();
         Arc::new(fact)
@@ -6338,7 +6357,7 @@ pub fn resolved_grouped_relational_properties(
         factors.push(Arc::new(ProjectGrainDomainFactor {
             identity: active[0].clone(),
         }));
-        if !incoming.grain.active.is_empty() {
+        if !incoming.grain.active.is_empty() && !several_sets {
             dependencies.push(dependency(incoming.grain.active.clone(), active.clone()));
             if incoming.keys.iter().any(|key| {
                 key.strength == ProjectRowUniquenessStrength::Strict
@@ -6364,7 +6383,7 @@ pub fn resolved_grouped_relational_properties(
         let (grouped, keys) = grouped_key_classes(
             output,
             &fields,
-            Some(&members),
+            (!several_sets).then_some(&members[..]),
             key_inputs,
             incoming,
             &[witness, ProjectIRSupport::Opaque(origin)],
@@ -6405,21 +6424,13 @@ pub fn _imaged_relational_properties(
     output: &pietto_project_core::_project::project_ir_relational_properties::ProjectIRRelationalRowOutput,
     fields: Vec<Arc<pietto_project_core::_project::project_ir_relational_properties::ProjectIROutputFieldOccurrence>>,
     classes: Vec<_ValueClass>,
-    images: &_Images,
+    images: _Images,
     operator: pietto_project_core::py::Witness,
     origins: Arc<dyn pietto_project_core::_project::project_grain::ProjectGrainOriginAuthority>,
 ) -> _Properties {
     use pietto_project_core::_project::project_ir_relational_properties::{
-        _image_keys_and_fds, ProjectIROutputRelationalProperties, ProjectIRProvidedIntrinsicGrain,
+        ProjectIRProvidedIntrinsicGrain, imaged_properties,
     };
-    let (keys, fds) = _image_keys_and_fds(
-        incoming,
-        output,
-        &classes,
-        images,
-        Some(operator.clone()),
-        false,
-    );
     let grain = ProjectIRProvidedIntrinsicGrain::make(
         output,
         incoming.grain.state,
@@ -6429,10 +6440,18 @@ pub fn _imaged_relational_properties(
         origins,
         pietto_project_core::py::Witness::Tuple(vec![
             pietto_project_core::py::Witness::of(&incoming.grain),
-            operator,
+            operator.clone(),
         ]),
     );
-    ProjectIROutputRelationalProperties::make(output, fields, classes, keys, fds, grain)
+    imaged_properties(
+        incoming,
+        output,
+        fields,
+        classes,
+        images,
+        Some(operator),
+        grain,
+    )
 }
 
 /// py: `_project/project_query_block_ir.py:4093`
@@ -6537,6 +6556,10 @@ pub fn _query_relational_properties(
 > {
     use ProjectIRLogicalOperatorKind as L;
     use ProjectIRQueryBlockOperatorKind as K;
+    use pietto_project_core::_project::project_grain::{
+        ProjectGrainFactorIdentity, ProjectRelationGrainFactorIdentity,
+    };
+    use pietto_project_core::_project::project_ir::_declaration_identity;
     use pietto_project_core::_project::project_ir_relational_properties::{
         _field_occurrences, _preserving_classes, ProjectIRRelationalRowOutput as Rel,
         distinct_output_grain,
@@ -6579,7 +6602,7 @@ pub fn _query_relational_properties(
                 &row_output,
                 fields,
                 classes,
-                &images,
+                images,
                 pietto_project_core::py::Witness::of(operator),
                 origins.clone(),
             );
@@ -6600,6 +6623,16 @@ pub fn _query_relational_properties(
                 _ => relational,
             }
         };
+        if operator.kind == K::ProjectIRLogicalOperatorKind(L::FinalProjection) {
+            let grain = relational.grain.finished(|| {
+                ProjectGrainFactorIdentity::ProjectRelationGrainFactorIdentity(
+                    ProjectRelationGrainFactorIdentity::new(_declaration_identity(
+                        &pending.semantic_entry.owner,
+                    )),
+                )
+            });
+            relational = _with_origin_set(&relational, &grain, origins.clone());
+        }
         if operator.kind
             == K::ProjectIRQueryBlockOperatorExtensionKind(
                 ProjectIRQueryBlockOperatorExtensionKind::Distinct,
@@ -6828,7 +6861,9 @@ pub fn _rebound_relational_properties(
             _grouped_relational_properties(ast, &current, &row_output, &context, origins, None)?
         } else {
             let fields = _field_occurrences(&row_output);
-            let (classes, images) = if operator.kind == L::FinalProjection {
+            // The rows of a window step have the SELECT items, as those of the projection do.
+            let selects = matches!(operator.kind, L::WindowEvaluation | L::FinalProjection);
+            let (classes, images) = if selects {
                 _projection_images(ast, &current, operator, &row_output, &fields)
             } else {
                 _preserving_classes(&current, &row_output, &fields)
@@ -6838,7 +6873,7 @@ pub fn _rebound_relational_properties(
                 &row_output,
                 fields,
                 classes,
-                &images,
+                images,
                 pietto_project_core::py::Witness::of(operator),
                 origins.clone(),
             );
@@ -8426,10 +8461,7 @@ pub fn compiled_operator_records(
     Ok(result)
 }
 
-type _CompiledRecordMap = indexmap::IndexMap<
-    Arc<pietto_project_base::_project::project_compiled_schema::Address>,
-    Arc<pietto_project_base::_project::project_compiled_schema::Record>,
->;
+type _CompiledRecordMap = pietto_project_base::_project::project_compiled_schema::Records;
 type _CompiledReferences = indexmap::IndexMap<
     Arc<pietto_project_base::_project::project_compiled_schema::Address>,
     Arc<pietto_project_core::moved::_project::project_query_block_ir::CompiledIRReference>,
@@ -8474,25 +8506,6 @@ fn _built_at<'a>(
         .ok_or(_KEY_ERROR)
 }
 
-/// The records of `kind` whose `field` equals `value`, in record order.
-fn _records_with<'a>(
-    records: &'a _CompiledRecordMap,
-    kind: &str,
-    field: &str,
-    value: &pietto_project_base::_project::project_compiled_schema::Value,
-) -> Result<
-    Vec<&'a Arc<pietto_project_base::_project::project_compiled_schema::Record>>,
-    pietto_project_base::_project::project_compiled_schema::SchemaError,
-> {
-    let mut result = Vec::new();
-    for record in records.values() {
-        if record.address.kind == kind && record.get(field)? == value {
-            result.push(record);
-        }
-    }
-    Ok(result)
-}
-
 /// A record tuple's items (Python iterates it); `TypeError` for any other value.
 fn _compiled_items(
     value: &pietto_project_base::_project::project_compiled_schema::Value,
@@ -8530,14 +8543,14 @@ pub fn build_compiled_query_block_ir(
     pietto_project_base::_project::project_compiled_schema::SchemaError,
 > {
     use pietto_project_base::_project::project_compiled_schema::{
-        Address, CompiledError, MAX_EDGES, MAX_RECORDS, SchemaError, Value,
+        Address, CompiledError, SchemaError, Value,
     };
     use pietto_project_core::_project::model::{
         ProjectResolvedType, ProjectResolvedTypeKind, ProjectRowField, ProjectRowResultRole,
     };
     use pietto_project_core::_project::project_grain::CompiledGrainOrigin;
     use pietto_project_core::moved::_project::project_query_block_ir::CompiledIRReference as Ref;
-    use pietto_semantic::semantic::model::EffectiveNullability;
+    use pietto_semantic::semantic::model::{EffectiveNullability, TypeKind};
     completed.root.verify()?;
     let records = &completed.root.records;
     let new_ref = |kind: &str, position: i64| {
@@ -8558,6 +8571,10 @@ pub fn build_compiled_query_block_ir(
         .collect();
     let facts: std::collections::HashMap<&Address, _> =
         completed.facts.iter().map(|f| (&*f.address, f)).collect();
+    // The literals of the whole query: read once, not by each WHERE and GROUP BY.
+    let literals = pietto_project_core::_project::project_completed_semantics::compiled_literals(
+        &completed.facts,
+    );
     let grain_origin = CompiledGrainOrigin {
         root: completed.root.clone(),
         scope: Default::default(),
@@ -8582,7 +8599,8 @@ pub fn build_compiled_query_block_ir(
                     .clone(),
             ]
         } else {
-            _records_with(records, "use", "consumer", &here)?
+            records
+                .with("use", "consumer", &here)?
                 .into_iter()
                 .map(|r| r.get("producer").cloned())
                 .collect::<Result<_, _>>()?
@@ -8591,7 +8609,7 @@ pub fn build_compiled_query_block_ir(
             .iter()
             .map(|item| _compiled_at(&references, item).cloned())
             .collect::<Result<Vec<_>, _>>()?;
-        let ports = _records_with(records, "port", "owner", &here)?;
+        let ports = records.with("port", "owner", &here)?;
         for (position, port) in ports.iter().enumerate() {
             if *port.get("ordinal")? != Value::Int(position as i64) {
                 return Err(CompiledError::new("COMPILED_IR_PORT_ORDER").into());
@@ -8611,9 +8629,13 @@ pub fn build_compiled_query_block_ir(
                 Some(nested) => nested.clone(),
                 None => Arc::new(ProjectResolvedType {
                     name: typed.resolved_type.name.clone(),
-                    kind: ProjectResolvedTypeKind::Builtin,
+                    kind: match typed.resolved_type.kind {
+                        TypeKind::Enum => ProjectResolvedTypeKind::Enum,
+                        _ => ProjectResolvedTypeKind::Builtin,
+                    },
                     symbol: None,
                     nested: None,
+                    digits: typed.column_digits(),
                 }),
             };
             fields.push(Arc::new(CompiledIRField {
@@ -8640,28 +8662,10 @@ pub fn build_compiled_query_block_ir(
             r#ref: new_ref("relation_output", operators.len() as i64),
             fields: fields.clone(),
         });
-        let parents = input_addresses
-            .iter()
-            .map(|item| Ok(_built_at(&by_address, item)?.properties.relational.clone()))
-            .collect::<Result<Vec<_>, SchemaError>>()?;
-        let mut key_count: usize = parents.iter().map(|parent| parent.keys.len()).sum();
-        if address.kind == "join" && parents.len() == 2 {
-            key_count += parents[0].keys.len() * parents[1].keys.len();
-        }
-        if address.kind == "source" {
-            key_count = _records_with(records, "source_unique", "source", &here)?.len();
-        }
-        let fd_edges: usize = parents
-            .iter()
-            .flat_map(|parent| &parent.fds)
-            .map(|fd| fd.determinants.len() + fd.dependents.len())
-            .sum();
-        let estimate = key_count * fields.len().max(1) + fd_edges + fields.len() * fields.len();
-        if estimate > MAX_EDGES || operators.len() + fields.len() > MAX_RECORDS {
-            return Err(CompiledError::new("COMPILED_PROPERTY_EXPANSION").into());
-        }
         let relational = compiled_relational_properties(
             completed,
+            records,
+            &literals,
             &record,
             &output,
             &by_address,
@@ -8738,6 +8742,8 @@ pub fn build_compiled_query_block_ir(
 /// `build_compiled_query_block_ir`; the core kernels keep their own panics.
 pub fn compiled_relational_properties(
     completed: &pietto_project_core::_project::project_completed_semantics::CompiledCompletedSemanticResult,
+    plain: &pietto_project_base::_project::project_compiled_schema::Records,
+    literals: &pietto_project_base::_project::project_compiled_schema::CompiledLiterals<'_>,
     record: &Arc<pietto_project_base::_project::project_compiled_schema::Record>,
     output: &Arc<CompiledIRRowOutput>,
     built: &CompiledBuiltOperators,
@@ -8746,7 +8752,7 @@ pub fn compiled_relational_properties(
 ) -> Result<_Properties, pietto_project_base::_project::project_compiled_schema::SchemaError> {
     use pietto_ast::ast_nodes::SetOperationKind;
     use pietto_project_base::_project::project_compiled_schema::{
-        CompiledError, SchemaError, Value,
+        CompiledError, SchemaError, Value, compiled_grouping_sets,
     };
     use pietto_project_core::_project::model::ProjectResolvedTypeKind;
     use pietto_project_core::_project::project_grain::{
@@ -8811,7 +8817,7 @@ pub fn compiled_relational_properties(
     if kind == "source" {
         let classes = _singleton_classes(&row_output, &fields);
         let mut keys = Vec::new();
-        for unique in _records_with(records, "source_unique", "source", &here)? {
+        for unique in records.with("source_unique", "source", &here)? {
             let mut selected = Vec::new();
             for class in &classes {
                 let position = Value::Int(class.members[0].field_position);
@@ -8837,6 +8843,7 @@ pub fn compiled_relational_properties(
                 alternative: false,
                 // A compiled `unique(...)` record with an untraced support.
                 provenance: ProjectIRFactProvenance::Unknown,
+                relied: Default::default(),
             };
             key.__post_init__();
             keys.push(Arc::new(key));
@@ -8863,7 +8870,6 @@ pub fn compiled_relational_properties(
         return Ok(properties(classes, Vec::new(), Vec::new(), grain));
     }
     if kind == "join" {
-        use pietto_project_core::_project::project_completed_semantics::_plain_records;
         use pietto_project_core::_project::project_current_joins::compiled_join_properties;
         let producer =
             |address: &pietto_project_base::_project::project_compiled_schema::Address| {
@@ -8872,10 +8878,8 @@ pub fn compiled_relational_properties(
                     .map(|operator| operator.properties.relational.clone())
                     .ok_or(_KEY_ERROR)
             };
-        // shortcut: core's JOIN kernel reads plain records, so each JOIN copies the record map;
-        // pass a shared copy if descriptions with many JOINs show up in profiles.
         return compiled_join_properties(
-            &_plain_records(records),
+            plain,
             record,
             &row_output,
             &producer,
@@ -8932,9 +8936,7 @@ pub fn compiled_relational_properties(
             subset_factor,
             *record.get("kind")? != Value::Str("except".to_owned())
                 || !pietto_project_base::_project::project_compiled_schema::reads_inline_limit(
-                    &pietto_project_core::_project::project_completed_semantics::_plain_records(
-                        records,
-                    ),
+                    plain,
                     _compiled_at(records, &operands[0])?.get("producer")?,
                 )?,
         ));
@@ -8945,7 +8947,7 @@ pub fn compiled_relational_properties(
         &pietto_project_base::_project::project_compiled_schema::Address,
         Option<_ValueClass>,
     > = std::collections::HashMap::new();
-    for port in _records_with(records, "port", "owner", input)? {
+    for port in records.with("port", "owner", input)? {
         let ordinal = port.get("ordinal")?;
         let matches: Vec<&_ValueClass> = incoming
             .value_classes
@@ -8986,18 +8988,11 @@ pub fn compiled_relational_properties(
         let keys = _compiled_items(record.get("keys")?)?;
         let mut sources: Vec<Option<Value>> = vec![None; keys.len()];
         let mut links = None;
-        if *record.get("risk_law")? != Value::Str("current".to_owned()) && !keys.is_empty() {
-            let zero =
-                pietto_project_core::_project::project_completed_semantics::compiled_literals(
-                    &completed.facts,
-                );
+        let several_sets = !compiled_grouping_sets(plain, &record.address)?.is_empty();
+        if record.get("risk_law")?.is_none() && !keys.is_empty() && !several_sets {
             let (found, equal, constant) =
                 pietto_project_base::_project::project_compiled_schema::compiled_group_key_links(
-                    &pietto_project_core::_project::project_completed_semantics::_plain_records(
-                        records,
-                    ),
-                    record,
-                    &zero,
+                    plain, record, literals,
                 )?;
             sources = found;
             links = Some((equal, constant));
@@ -9046,6 +9041,7 @@ pub fn compiled_relational_properties(
             origins,
             links,
             key_compared,
+            several_sets,
         )
         .map_err(_schema_error);
     }
@@ -9076,19 +9072,14 @@ pub fn compiled_relational_properties(
         &row_output,
         fields.clone(),
         classes,
-        &images,
+        images.clone(),
         pietto_project_core::py::Witness::Unset,
         origins.clone(),
     );
     let mut fixed: indexmap::IndexMap<_ValueClass, bool> = indexmap::IndexMap::new();
-    // Only a WHERE row fixes a port: copy the records for no other.
     let ports = if record.address.kind == "row" && *record.get("stage")? == Value::str("where") {
         pietto_project_base::_project::project_compiled_schema::compiled_where_fixed_ports(
-            &pietto_project_core::_project::project_completed_semantics::_plain_records(records),
-            record,
-            &pietto_project_core::_project::project_completed_semantics::compiled_literals(
-                &completed.facts,
-            ),
+            plain, record, literals,
         )?
     } else {
         indexmap::IndexMap::new()
@@ -9105,6 +9096,14 @@ pub fn compiled_relational_properties(
         &fixed,
         ProjectIRSupport::Opaque(pietto_project_core::py::Witness::of(record)),
     );
+    if kind == "row" && *record.get("stage")? == Value::str("projection") {
+        let grain = result.grain.finished(|| {
+            ProjectGrainFactorIdentity::CompiledGrainFactorIdentity(base_factor(
+                ProjectGrainFactorKind::RelationDomain,
+            ))
+        });
+        result = _with_origin_set(&result, &grain, origins.clone());
+    }
     let distinct = match record.get("distinct") {
         Ok(value) if kind == "result" => _compiled_truthy(value),
         Err(error) if kind == "result" => return Err(error),

@@ -1,0 +1,3 @@
+-- depends_on: {{ source('shop_public', 'lineitem') }}
+-- depends_on: {{ source('shop_public', 'orders') }}
+WITH "p0" AS (SELECT "m0"."l_orderkey" AS "c0", "m0"."l_linenumber" AS "c1", "m0"."l_quantity" AS "c2", "m0"."l_extendedprice" AS "c3", "m0"."l_discount" AS "c4", "m0"."l_shipmode" AS "c5", "m1"."o_orderdate" AS "c9" FROM "public"."lineitem" AS "m0" LEFT JOIN "public"."orders" AS "m1" ON ("m0"."l_orderkey" = "m1"."o_orderkey")) SELECT "t0"."c0" AS "l_orderkey", "t0"."c1" AS "l_linenumber", "t0"."c2" AS "l_quantity", "t0"."c3" AS "l_extendedprice", "t0"."c4" AS "l_discount", "t0"."c5" AS "l_shipmode", "t0"."c9" AS "ordered", CAST(("t0"."c3" * (CAST(1 AS pg_catalog.int8) - "t0"."c4")) AS pg_catalog.numeric(31, 4)) AS "revenue" FROM "p0" AS "t0"

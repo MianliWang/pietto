@@ -51,10 +51,11 @@ use crate::_project::project_job_workspace::{
     new_identity, open_workspace, read, stat_at, supports, valid_identity, write,
 };
 use crate::py::DeliveryOrSavedScopeEnd;
-use pietto_exec::_project::project_execution::ExecutionLimits;
+use pietto_exec::_project::project_execution::{ExecutionLimits, Verify};
 use pietto_exec::_project::project_execution_mysql::MySQLShared;
 use pietto_exec::_project::project_execution_postgres::{CancelSignal, PostgresControl};
 use pietto_exec::_project::project_execution_postgres_adbc::AdbcControl;
+use pietto_exec::_project::project_public_execution::AttemptOwner;
 use pietto_exec::_project::project_public_r2_proposal::{
     LiveR2Preparation, R2SourceInput, prepare_refinement_for_binding,
 };
@@ -644,6 +645,8 @@ pub struct NativeSource {
     pub route: String,
     pub access: Access,
     pub schemas: Vec<String>,
+    /// The deployment premise's `verify`.
+    pub verify: Verify,
     pub limits: ExecutionLimits,
     pub isolation: String,
     pub refinement: Option<Arc<RefinedQuery>>,
@@ -660,6 +663,7 @@ impl std::fmt::Debug for NativeSource {
         f.debug_struct("NativeSource")
             .field("route", &self.route)
             .field("schemas", &self.schemas)
+            .field("verify", &self.verify)
             .field("limits", &self.limits)
             .field("isolation", &self.isolation)
             .field("clock", &self.clock)
@@ -729,6 +733,20 @@ fn _trust(unit: &Unit) -> JobResult<&Trust> {
     })
 }
 
+/// How a run ended other than well, for the words of its reply.
+pub struct Ended<'a> {
+    /// What the run raised, in its steps or in closing.
+    pub error: Option<&'a JobError>,
+    /// The attempt's own native owner.
+    pub owner: Option<&'a dyn AttemptOwner>,
+    /// The runtime stopped the unit at its deadline.
+    pub deadline: bool,
+    pub cancelled: bool,
+}
+
+/// The failure of a run as the caller's reply gives it, in JSON (`Failure` is above this crate).
+pub type Classify = fn(&Ended<'_>) -> Option<String>;
+
 /// py: `_project/project_job_runtime.py:441`
 /// One typed unit request. `trust` is the caller's fresh (pin, producer, compatibility);
 /// `values` and `parameters` the caller's typed statement of the binding.
@@ -757,7 +775,11 @@ pub struct Unit {
     pub extent: i64,
     pub purpose: String,
     pub batch_rows: i64,
+    /// The only unit of its runtime: no other can give it room, so it does not wait for any.
+    pub alone: bool,
+    /// The caller's own operation that this unit runs for.
     pub operation: Option<String>,
+    pub classify: Option<Classify>,
     pub source_requirements: Option<Vec<R2SourceInput>>,
     /// A live in-process template (the live entry); `None` loads the stored bundle with the
     /// fresh `trust` inputs. Either way the stored binding must match.
@@ -827,6 +849,7 @@ impl Unit {
             operations: 4096,
             extraction: false,
             interrupt: false,
+            alone: false,
             sink: None,
             rows: 4096,
             checkpoint: None,
@@ -838,6 +861,7 @@ impl Unit {
             purpose: "s17-runtime".to_owned(),
             batch_rows: 4096,
             operation: None,
+            classify: None,
             source_requirements: None,
             template: None,
         }
@@ -907,6 +931,8 @@ pub struct UnitState {
     pub limiting: Option<String>,
     pub terminal: Option<String>,
     pub failure: Option<String>,
+    /// `failure` in the words of the reply, as `Unit.classify` gives it.
+    pub reason: Option<String>,
     pub cancel: (bool, Option<CancelSignal>),
     pub durable_cancel: String,
     pub settlement: String,
@@ -944,6 +970,7 @@ pub struct _Record {
     pub limiting: Option<String>,
     pub terminal: Option<String>,
     pub failure: Option<String>,
+    pub reason: Option<String>,
     pub cancel_requested: bool,
     pub stop: bool,
     pub signal: Option<CancelSignal>,
@@ -987,6 +1014,7 @@ impl _Record {
             limiting: None,
             terminal: None,
             failure: None,
+            reason: None,
             cancel_requested: false,
             stop: false,
             signal: None,
@@ -1065,7 +1093,9 @@ fn exception(error: &JobError) -> (String, String) {
     match error {
         JobError::Store(error) => ("JobStoreError".to_owned(), error.0.clone()),
         JobError::Compiled(error) => ("CompiledError".to_owned(), error.to_string()),
-        JobError::Raised(error) => (error.class.to_owned(), error.message.clone()),
+        JobError::Raised(error) | JobError::Driver { error, .. } => {
+            (error.class.to_owned(), error.message.clone())
+        }
         JobError::Py(error) => match (error.kind, error.message.split_once(": ")) {
             (PyErrorKind::KitUnsupported, Some((name, text))) => (name.to_owned(), text.to_owned()),
             _ => (error.kind.name().to_owned(), error.message.clone()),
@@ -1677,6 +1707,7 @@ impl Runtime {
             limiting: record.limiting.clone(),
             terminal: record.terminal.clone(),
             failure: record.failure.clone(),
+            reason: record.reason.clone(),
             cancel: (record.cancel_requested, record.signal),
             durable_cancel: record.durable_cancel.clone(),
             settlement: record.settlement.clone(),
@@ -1728,6 +1759,49 @@ impl Runtime {
             state._capacity = true;
         }
         Ok(())
+    }
+
+    /// Give the unit's reply its reason, the first that is found (caller holds the mutex). A wait
+    /// for a sink has one too, which [`Self::_goes_on`] takes back.
+    fn _explain(record: &mut _Record, error: Option<&JobError>, owner: Option<&dyn AttemptOwner>) {
+        if record.reason.is_none() {
+            record.reason = record.unit.classify.and_then(|classify| {
+                classify(&Ended {
+                    error,
+                    owner,
+                    deadline: record.stop && monotonic() >= record.deadline,
+                    cancelled: record.cancel_requested,
+                })
+            });
+        }
+    }
+
+    /// The unit's wait is over (caller holds the mutex).
+    fn _goes_on(record: &mut _Record) {
+        if !record.stop && !record.cancel_requested {
+            record.reason = None;
+        }
+    }
+
+    /// `_explain` for a worker's unit; `attempt` records the reason with its terminal.
+    fn _explain_attempt(
+        &self,
+        handle: &str,
+        error: Option<&JobError>,
+        owner: Option<&Rc<RefCell<dyn CaptureOwner>>>,
+        attempt: Option<&AttemptHandle>,
+    ) {
+        let owner = owner.map(|owner| owner.borrow());
+        let mut state = self._lock();
+        let record = state.at(handle);
+        Self::_explain(
+            record,
+            error,
+            owner.as_ref().and_then(|owner| owner.attempt_owner()),
+        );
+        if let Some(attempt) = attempt {
+            attempt._reason().failure = record.reason.clone();
+        }
     }
 
     /// py: line 927
@@ -1806,6 +1880,7 @@ impl Runtime {
                     if record.terminal.is_some() || record.state == "GRANTED" {
                         continue;
                     }
+                    Self::_explain(record, Some(&error), None);
                     if record.thread.as_ref().is_some_and(|t| !t.is_finished()) {
                         record.stop = true;
                         owners.extend(record.owner.clone());
@@ -1949,8 +2024,10 @@ impl Runtime {
         let terminal = if record.cancel_requested {
             "CANCELLED_QUEUED"
         } else {
+            record.stop = true;
             "STOPPED_DEADLINE"
         };
+        Self::_explain(record, None, None);
         self._finish(&mut state, handle, terminal, None)
     }
 
@@ -1991,6 +2068,8 @@ impl Runtime {
                 if admission_fact(w, handle)?.is_none() {
                     let mut state = self._lock();
                     let absent = Some("ADMISSION_ABSENT".to_owned());
+                    let error = JobError::store("ADMISSION_ABSENT");
+                    Self::_explain(state.at(handle), Some(&error), None);
                     return self._finish(&mut state, handle, "REFUSED", absent);
                 }
             }
@@ -1998,7 +2077,8 @@ impl Runtime {
                 let code = error.0;
                 let mut state = self._lock();
                 self._release(&mut state, handle)?;
-                if (code == "WORKSPACE_BUDGET" || code == "STORE_LIMIT") && !state._closing {
+                let full = code == "WORKSPACE_BUDGET" || code == "STORE_LIMIT";
+                if full && !unit.alone && !state._closing {
                     // Storage is legitimately occupied: wait, keep order.
                     let record = state.at(handle);
                     record.state = "WAITING_FOR_ADMISSION".to_owned();
@@ -2006,6 +2086,8 @@ impl Runtime {
                     state._queue.push_front(handle.to_owned());
                     state._capacity = false;
                 } else {
+                    let error = JobError::store(&code);
+                    Self::_explain(state.at(handle), Some(&error), None);
                     self._finish(&mut state, handle, "REFUSED", Some(code))?;
                 }
                 return Ok(());
@@ -2133,8 +2215,18 @@ impl Runtime {
         };
         let mut terminal = "COMPLETED";
         let mut failure: Option<String> = None;
-        match self._run(handle, &admission, &mut context) {
-            Ok(()) => {}
+        let ran = self._run(handle, &admission, &mut context);
+        if let Err(raised) = &ran {
+            let error = match raised {
+                Raised::Stop(_) => None,
+                Raised::Error(error) => Some(error),
+            };
+            let (owner, attempt) = (context.owner.as_ref(), context.attempt.as_deref());
+            self._explain_attempt(handle, error, owner, attempt);
+        }
+        match ran {
+            // A control lane that failed meanwhile did not end this run.
+            Ok(()) => self._lock().at(handle).reason = None,
             Err(Raised::Stop(_)) => {
                 terminal = if self._lock().at(handle).cancel_requested {
                     "CANCELLED"
@@ -2174,6 +2266,8 @@ impl Runtime {
         }
         for step in steps {
             if let Err(error) = step() {
+                let attempt = context.attempt.as_deref();
+                self._explain_attempt(handle, Some(&error), None, attempt);
                 let (name, text) = exception(&error);
                 Self::_event(self._lock().at(handle), &format!("CLOSURE_FAILED:{name}"));
                 if failure.is_none() {
@@ -2282,9 +2376,11 @@ impl Runtime {
         let mut steps: Vec<Step> = Vec::new();
         if let Some(owner) = context.owner.clone() {
             let (runtime, handle) = (Arc::clone(self), handle.to_owned());
+            let attempt = Arc::clone(&attempt);
             steps.push(Box::new(move || {
                 owner.borrow_mut().close();
                 while !owner.borrow().closed() {
+                    runtime._explain_attempt(&handle, None, Some(&owner), Some(&attempt));
                     let seen = runtime._parking(&handle);
                     runtime._activity(&handle, "WAITING_FOR_CLEANUP");
                     runtime
@@ -2414,6 +2510,10 @@ impl Runtime {
             binding,
             &new_operation(),
         )?);
+        // A recovery's operation is recorded only as its continuation begins.
+        if context.unit.mode != "RECOVER" {
+            attempt._reason().operation = context.unit.operation.clone();
+        }
         context.attempt = Some(Arc::clone(&attempt));
         Ok(attempt)
     }
@@ -2513,7 +2613,7 @@ impl Runtime {
             .budget_bytes
             .is_some_and(|budget| sink.budget != budget)
         {
-            return Err(JobError::store("SINK_BUDGET").into());
+            return Err(JobError::store("SINK_DESTINATION").into());
         }
         let purpose = PyStr::from(unit.purpose.as_str());
         let accepted = d::accept_sink(
@@ -2584,30 +2684,55 @@ impl Runtime {
             closing.close();
             Ok(())
         }));
+        // Once the seconds are over, the rows that the sink took find their acceptance expired: the
+        // wait for the row that it refused is the reason.
+        let waited = |_: &JobError| {
+            if let Some(refusal) = session.pending().and_then(|pending| pending.refusal()) {
+                let mut state = self._lock();
+                let record = state.at(handle);
+                if monotonic() >= record.deadline {
+                    Self::_explain(record, Some(&refusal), None);
+                }
+            }
+        };
         loop {
             self._check(handle)?;
             self._activity(handle, "STEPPING");
-            let step = d::relay(&session, &capture, unit.rows, &window)?;
+            let step = d::relay(&session, &capture, unit.rows, &window).inspect_err(&waited)?;
             self._count(handle, &format!("relay_{}", step.to_lowercase()), 1, false);
             self._count(handle, "delivered_position", session.position(), true);
             self._count(handle, "observed_peak", capture.observed(), true);
             if step == "SOURCE_TERMINAL" {
                 return Ok(());
             }
-            if step == "BLOCKED" {
+            // Each refusal is explained before a stop is noticed, which can come while the sink
+            // makes the step wait.
+            while let Some(pending) = session.pending() {
+                let refusal = match pending.refusal() {
+                    // No wait gives a sink room: it keeps every row.
+                    Some(full) if full.category() == Some("SINK_BUDGET") => return Err(full.into()),
+                    refusal => refusal,
+                };
+                {
+                    let mut state = self._lock();
+                    let record = state.at(handle);
+                    Self::_explain(record, refusal.as_ref(), None);
+                    // The control lane can be a little late: no wait begins after the deadline.
+                    if monotonic() >= record.deadline {
+                        return Err(Raised::Stop(_Stop {}));
+                    }
+                }
                 let seen = self._parking(handle);
                 self._activity(handle, "WAITING_FOR_DOWNSTREAM");
                 self._count(handle, "downstream_waits", 1, false);
                 self._park(handle, |record| record.resume != seen)?;
-                if let Some(pending) = session.pending() {
-                    self._activity(handle, "STEPPING");
-                    let outcomes = session.reconcile(&pending)?;
-                    if outcomes
-                        .values()
-                        .any(|s| d::CONFIRMED.contains(&s.as_str()))
-                    {
-                        session.confirm(&pending, &new_operation())?;
-                    }
+                Self::_goes_on(self._lock().at(handle));
+                self._activity(handle, "STEPPING");
+                session.reconcile(&pending)?;
+                if pending.confirmable() {
+                    session
+                        .confirm(&pending, &new_operation())
+                        .inspect_err(&waited)?;
                 }
             }
         }
@@ -2662,6 +2787,7 @@ impl Runtime {
             &owner,
             unit.operation.as_deref(),
         )?);
+        attempt._reason().operation = unit.operation.clone();
         *session.admission.borrow_mut() = Some(Arc::clone(admission));
         context.session = Some(Session::Continuation(Rc::clone(&session)));
         let closing = Rc::clone(&session);
@@ -2985,7 +3111,7 @@ pub fn _owner(
                 sources,
                 schemas,
                 basis,
-                verify_keys: false,
+                verify: source.verify,
             }));
         }
         ("postgres_adbc", Access::PostgresAccess(access)) => {
@@ -2995,7 +3121,7 @@ pub fn _owner(
                 schemas,
                 route: source.route.clone(),
                 basis,
-                verify_keys: false,
+                verify: source.verify,
             }));
         }
         ("mysql_rows" | "postgres_adbc", _) | (_, Access::MySQLAccess(_)) => {}
@@ -3007,7 +3133,7 @@ pub fn _owner(
                 route: source.route.clone(),
                 profile: "finite_pg_v1".to_owned(),
                 basis,
-                verify_keys: false,
+                verify: source.verify,
             }));
         }
     }
@@ -3046,6 +3172,7 @@ pub fn _owner(
                         refinement: Arc::clone(refinement),
                         live_r2: source.witness.clone(),
                         clock: source.clock.clone(),
+                        proven: Default::default(),
                     };
                     verify_refined_execution(&request, None)?;
                     CompiledExecution::Refined(Arc::new(request))
@@ -3060,6 +3187,7 @@ pub fn _owner(
                         )?,
                         allow_guard_sql: false,
                         live_r2: source.witness.clone(),
+                        proven: Default::default(),
                     });
                     verify_guarded_execution(&GuardRequest::Guarded(Arc::clone(&request)))?;
                     CompiledExecution::Guarded(request)
@@ -3072,13 +3200,13 @@ pub fn _owner(
             let owner = PostgresADBCExecution::new(request)?;
             let control = NativeOwner::PostgresAdbc(owner.control());
             #[cfg(feature = "forge-seam")]
-            if let Some(hook) = ADBC_OWNER.get() {
-                return Ok((hook(owner), control));
-            }
-            (
-                Rc::new(RefCell::new(owner)) as Rc<RefCell<dyn CaptureOwner>>,
-                control,
-            )
+            let owner = match ADBC_OWNER.get() {
+                Some(hook) => hook(owner),
+                None => Rc::new(RefCell::new(owner)),
+            };
+            #[cfg(not(feature = "forge-seam"))]
+            let owner = Rc::new(RefCell::new(owner)) as Rc<RefCell<dyn CaptureOwner>>;
+            (owner, control)
         }
         "mysql_rows" => {
             let owner = MySQLExecution::new(request)?;

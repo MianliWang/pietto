@@ -33,6 +33,8 @@ mod plan_ast;
 mod plan_reports;
 #[path = "portable.rs"]
 mod portable;
+#[path = "reads.rs"]
+mod reads;
 #[path = "rewrites.rs"]
 mod rewrites;
 #[path = "rewrites_distinct.rs"]

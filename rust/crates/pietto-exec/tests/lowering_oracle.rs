@@ -10,9 +10,10 @@
 //! copy of the relation for each read, which these oracle facts do not hold.
 //! The fixtures' MySQL facts hold the statement's optimizer hint, added by hand.
 //! So do the two of `F_float_values/fc_where` the tests of a Float for zero as the emitted SQL has
-//! them.
+//! them, and those of `text_union_distinct` and `window_union_distinct` the DISTINCT of a UNION ALL.
 #![allow(clippy::arc_with_non_send_sync)] // syntax holds non-Sync plan values; the test is single-threaded
 
+use crate::recorded_orders;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -160,7 +161,11 @@ fn lowered(
                 Value::Array(u.coordinates.iter().map(|c| coordinate(c)).collect()),
                 texts(&u.order_names),
                 Value::Array(u.order_coordinates.iter().map(|c| coordinate(c)).collect()),
-                texts(&u.directions),
+                Value::Array(
+                    (u.orders.iter())
+                        .map(|o| text(if o.descending { "desc" } else { "asc" }))
+                        .collect(),
+                ),
                 text(&u.capacity),
                 Value::Array(u.ctes.iter().map(|c| text(&c.name)).collect()),
             ])
@@ -168,10 +173,14 @@ fn lowered(
         .collect();
     let rendered = match render(&statement, artifact, &[], None, None) {
         Ok(native) => {
+            let sql = recorded_orders::plain(std::str::from_utf8(&native.sql).expect("UTF-8"));
             let sql = if full_sql {
-                String::from_utf8(native.sql.clone()).expect("UTF-8")
+                sql
             } else {
-                format!("sha256:{}", pyvalue::hashlib::sha256_hexdigest(&native.sql))
+                format!(
+                    "sha256:{}",
+                    pyvalue::hashlib::sha256_hexdigest(sql.as_bytes())
+                )
             };
             Value::Array(vec![
                 text(&sql),
@@ -185,7 +194,6 @@ fn lowered(
     Value::Array(vec![
         text("ok"),
         text(&prefix),
-        Value::Bool(statement.recursive),
         int(work),
         Value::Array(facts),
         rendered,
@@ -194,8 +202,9 @@ fn lowered(
 
 #[test]
 fn lowering_matches_the_oracle() {
+    let _floats = pietto_syntax::forge_float_literals::read();
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let corpus = manifest.join("tests/fixtures/corpus/project");
+    let corpus = recorded_orders::tree(&manifest.join("tests/fixtures/corpus/project"));
     let path = std::env::var("PIETTO_LOWERING").map_or_else(
         |_| manifest.join("tests/fixtures/lowering.jsonl"),
         PathBuf::from,
@@ -236,8 +245,8 @@ fn lowering_matches_the_oracle() {
             let held = artifact.held();
             let wants = items(get(want, "facts"));
             let full_sql = (wants.iter()).any(|f| {
-                matches!(f, Value::Array(f) if f.len() == 6
-                    && matches!(&f[5], Value::Array(r) if matches!(&r[0], Value::Str(t)
+                matches!(f, Value::Array(f) if f.len() == 5
+                    && matches!(&f[4], Value::Array(r) if matches!(&r[0], Value::Str(t)
                         if !t.as_str().unwrap_or_default().starts_with("sha256:") && r.len() == 3)))
             });
             match prepare_output(&held, None) {

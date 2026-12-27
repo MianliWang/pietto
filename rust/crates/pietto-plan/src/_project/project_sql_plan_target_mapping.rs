@@ -265,6 +265,7 @@ pub fn supported_subkinds(family: F) -> &'static [&'static str] {
             "aggregate_argument",
             "satisfying",
             "qualify",
+            "order",
         ],
         F::StageValue => &["input", "export"],
         F::Scope => &[
@@ -290,7 +291,7 @@ pub fn supported_subkinds(family: F) -> &'static [&'static str] {
             "static_row_count_upper_bound",
         ],
         F::Filter => &["where", "satisfying", "qualify"],
-        F::Literal => &["Int", "Float", "Bool", "Text"],
+        F::Literal => &["Int", "Float", "Bool", "Text", "Decimal"],
         F::Join => &[
             "join_rows",
             "match_input",
@@ -665,13 +666,19 @@ pub fn _scalar_key(
         }
         Expr::CastExpr(id) => {
             let target = ast.get(ast.get(id).target).name.as_str();
-            if operands != [Some("Int")] || !matches!(target, "Float" | "Text") || result != target
+            let [Some(source)] = operands[..] else {
+                return Ok(None);
+            };
+            if !matches!(
+                (source, target),
+                ("Int", "Float" | "Text" | "Decimal") | ("Decimal", "Float" | "Decimal")
+            ) || result != target
             {
                 return Ok(None);
             }
             return key(
                 D::Conversion,
-                "Int",
+                source,
                 "cast",
                 &[target, "unknown"],
                 "expression",
@@ -998,7 +1005,9 @@ pub fn build_propositions(
         add(K::Window, key, gap);
     }
     if let ProjectSQLDemand::ProjectSQLLiteralDemand(d) = demand {
-        add(K::Literal, _literal_key(&d.r#use.slot.value_type)?, None);
+        let key = _literal_key(&d.r#use.slot.value_type)?;
+        let gap = unmodeled(&key, MappingGap::ScalarUnmodeled);
+        add(K::Literal, key, gap);
         for requirement in LITERAL_GAPS {
             add(
                 K::Residual,
@@ -1144,10 +1153,17 @@ pub fn _valid_scalar_key(
         Expr::CastExpr(id) => {
             // Unlike the builder, an unmodeled cast never validates (Python's conjunction).
             let target = ast.get(ast.get(id).target).name.as_str();
-            return Ok(matches!(target, "Float" | "Text")
-                && values == [Some("Int")]
+            let source = if values == [Some("Decimal")] {
+                "Decimal"
+            } else {
+                "Int"
+            };
+            return Ok((target == "Float"
+                || target == "Decimal"
+                || source == "Int" && target == "Text")
+                && values == [Some(source)]
                 && result == target
-                && expression_key(D::Conversion, "Int", "cast", &[target, "unknown"]));
+                && expression_key(D::Conversion, source, "cast", &[target, "unknown"]));
         }
         _ => {}
     }
@@ -1373,7 +1389,7 @@ pub fn check_propositions(
         }
         let gap = match kind {
             K::Type => Some(MappingGap::TypeUnmodeled),
-            K::Scalar => Some(MappingGap::ScalarUnmodeled),
+            K::Scalar | K::Literal => Some(MappingGap::ScalarUnmodeled),
             K::Aggregate => Some(MappingGap::AggregateUnmodeled),
             K::Window => Some(MappingGap::WindowUnmodeled),
             _ => None,

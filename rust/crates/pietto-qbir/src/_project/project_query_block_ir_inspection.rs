@@ -80,7 +80,6 @@ use pietto_project_core::py::ProjectCompletedOutputFieldOrProjectRowEquivalenceI
 use pietto_semantic::semantic::existence_generators::{AnyUseInfo, AnyValueInfo};
 use pietto_semantic::semantic::model::RelationshipCallInfo;
 use pyvalue::PyError;
-use pyvalue::decimal::PyDecimal;
 use pyvalue::json;
 use pyvalue::json_read::{self, Hooks};
 
@@ -2459,6 +2458,9 @@ pub fn _base_factor_identity(
             B::ProjectDistinctGrainFactorIdentity(i.clone())
         }
         I::ProjectSetGrainFactorIdentity(i) => B::ProjectSetGrainFactorIdentity(i.clone()),
+        I::ProjectRelationGrainFactorIdentity(i) => {
+            B::ProjectRelationGrainFactorIdentity(i.clone())
+        }
         I::CompiledGrainFactorIdentity(_) => {
             panic!("AttributeError: a compiled grain factor has no base owner")
         }
@@ -2473,6 +2475,7 @@ fn base_owner(base: &ProjectBaseGrainFactorIdentity) -> &Arc<ProjectDeclarationO
         B::ProjectGroupedGrainFactorIdentity(i) => &i.owner,
         B::ProjectDistinctGrainFactorIdentity(i) => &i.owner,
         B::ProjectSetGrainFactorIdentity(i) => &i.owner,
+        B::ProjectRelationGrainFactorIdentity(i) => &i.owner,
     }
 }
 
@@ -3301,17 +3304,8 @@ fn authored(
                     }
                     J::Object(out)
                 }
-                // A number written with a dot has the value of its binary64.
-                Some("decimal") => {
-                    let J::Str(digits) = tag else {
-                        return Err(not_closed());
-                    };
-                    let value = digits
-                        .as_str()
-                        .and_then(PyDecimal::from_literal)
-                        .ok_or_else(not_closed)?;
-                    authored(&J::Float(value.to_f64()), None, nodes, module_path, false)?
-                }
+                // A number written with a dot: its digits.
+                Some("decimal") => J::Object(vec![(str_key("decimal_text"), tag.clone())]),
                 // A date or datetime literal: not a closed AST value.
                 _ => return Err(not_closed()),
             }

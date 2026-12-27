@@ -80,6 +80,10 @@ fn opt(value: &Value) -> Option<SQLiteExpression> {
 
 fn column(p: &[Value]) -> Arc<SQLiteColumn> {
     Arc::new(SQLiteColumn {
+        units: None,
+        average: None,
+        epoch: false,
+        time: false,
         field: int(&p[1]),
         subject: sub(&p[2]),
         input: int(&p[3]),
@@ -88,10 +92,14 @@ fn column(p: &[Value]) -> Arc<SQLiteColumn> {
 
 fn key(value: &Value) -> Arc<SQLiteKey> {
     let p = arr(value);
+    // 0.2.3 put None last under `asc` and first under `desc`.
+    let descending = (!matches!(p[2], Value::Null)).then(|| b(&p[2]));
     Arc::new(SQLiteKey {
         value: expr(&p[0]),
         collate: b(&p[1]),
-        descending: (!matches!(p[2], Value::Null)).then(|| b(&p[2])),
+        descending,
+        nulls_first: descending == Some(true),
+        nullable: false,
         subject: sub(&p[3]),
     })
 }
@@ -161,6 +169,7 @@ fn expr(value: &Value) -> SQLiteExpression {
             remaining_arguments: vec![],
             order_by: vec![],
             collate: b(&p[3]),
+            or_zero: false,
             subject: sub(&p[4]),
         })),
         "win" => E::SQLiteWindow(Arc::new(SQLiteWindow {
@@ -179,6 +188,8 @@ fn expr(value: &Value) -> SQLiteExpression {
                     subject: sub(&f[3]),
                 })
             }),
+            collate: false,
+            or_zero: false,
             subject: sub(&p[6]),
         })),
         other => panic!("unknown node {other}"),
@@ -188,8 +199,13 @@ fn expr(value: &Value) -> SQLiteExpression {
 fn select(value: &Value) -> SQLiteSelect {
     let strings = |v: &Value| arr(v).iter().map(s).collect::<Vec<_>>();
     SQLiteSelect {
+        float_keys: Default::default(),
+        known: Default::default(),
+        unique: Default::default(),
+        float_picks: Default::default(),
         qualify: None,
         values: Default::default(),
+        set: None,
         distinct: None,
         table: s(get(value, "table")),
         columns: strings(get(value, "columns")),
@@ -198,6 +214,7 @@ fn select(value: &Value) -> SQLiteSelect {
             .map(|r| {
                 let p = arr(r);
                 Arc::new(SQLiteResult {
+                    decimal: None,
                     collate: false,
                     value: expr(&p[0]),
                     label: s(&p[1]),
@@ -208,7 +225,10 @@ fn select(value: &Value) -> SQLiteSelect {
             .collect(),
         r#where: opt(get(value, "where")),
         group_by: arr(get(value, "group_by")).iter().map(key).collect(),
+        grouping_sets: Vec::new(),
         having: opt(get(value, "having")),
+        planned_having: None,
+        alone: false,
         order_by: arr(get(value, "order_by")).iter().map(key).collect(),
         limit: match get(value, "limit") {
             Value::Null => None,
@@ -228,12 +248,15 @@ fn select(value: &Value) -> SQLiteSelect {
                     table: s(&p[1]),
                     columns: strings(&p[2]),
                     on: Some(expr(&p[3])),
+                    latest: vec![],
                     subject: sub(&p[4]),
                     source: sub(&p[5]),
                 })
             })
             .collect(),
         nested: vec![],
+        relations: vec![],
+        reads: Default::default(),
     }
 }
 
@@ -276,6 +299,46 @@ fn median_control(value: &mut Value) {
         Value::Object(fields) => fields.iter_mut().for_each(|(_, v)| median_control(v)),
         _ => {}
     }
+}
+
+/// `ast` with a running frame in place of each frame that the old oracle refused for an `Int` sum,
+/// since a partial sum over it can fail. The rules take any frame there that a `count` takes.
+fn running_sums(ast: &SQLiteSelect, fields: &BTreeSet<(i64, i64)>) -> Option<SQLiteSelect> {
+    use SQLiteExpression as E;
+    let text = |e: &E| matches!(e, E::SQLiteColumn(c) if fields.contains(&(c.input, c.field)));
+    let mut control = ast.clone();
+    let mut moved = false;
+    for result in &mut control.results {
+        let E::SQLiteWindow(window) = &result.value else {
+            continue;
+        };
+        let Some(frame) = window.frame.as_ref().filter(|_| window.function == "sum") else {
+            continue;
+        };
+        let (start, end) = (frame.start.0.as_str(), frame.end.0.as_str());
+        let running =
+            start == "unbounded_preceding" && matches!(end, "current_row" | "unbounded_following");
+        let finite = frame.unit == "rows"
+            && !start.starts_with("unbounded")
+            && !end.starts_with("unbounded");
+        if running || finite {
+            continue;
+        }
+        let mut count = (**window).clone();
+        count.function = "count".into();
+        if !_window_holds(&count, &text) {
+            return None;
+        }
+        count.function = "sum".into();
+        count.frame = Some(Arc::new(SQLiteFrame {
+            start: ("unbounded_preceding".into(), None),
+            end: ("current_row".into(), None),
+            ..(**frame).clone()
+        }));
+        Arc::make_mut(result).value = E::SQLiteWindow(Arc::new(count));
+        moved = true;
+    }
+    moved.then_some(control)
 }
 
 /// A joined window obeys the window rules independently of the underlying
@@ -352,7 +415,9 @@ fn sqlite_sql_matches_oracle() {
         );
         use SQLiteExpression as E;
         let nodes = nodes(&ast);
-        let holds = |a: &SQLiteSelect| ast_rules_hold(a, &labels, &fields, &parameters);
+        let holds = |a: &SQLiteSelect| {
+            ast_rules_hold(a, &labels, std::slice::from_ref(&fields), &parameters)
+        };
         let recorded = b(get(&record, "rules"));
         let medians: Vec<_> = nodes
             .iter()
@@ -385,6 +450,9 @@ fn sqlite_sql_matches_oracle() {
         {
             assert!(!recorded);
             joined_windows(&ast, &nodes, &fields, holds)
+        } else if let Some(control) = running_sums(&ast, &fields) {
+            assert!(!recorded);
+            holds(&control)
         } else {
             // A positional key is one-based. The old dump allowed ORDER BY 0.
             recorded && !ast.order_by.iter().any(|k| matches!(&k.value,
@@ -393,7 +461,7 @@ fn sqlite_sql_matches_oracle() {
         let rules = holds(&ast);
         assert_eq!(rules, expected, "rules, case {number}: {line}");
         if rules && !medians.is_empty() {
-            let sql = String::from_utf8(render(&ast).0).unwrap();
+            let sql = String::from_utf8(render(&ast, true).0).unwrap();
             assert_eq!(sql.matches("PERCENTILE_CONT(CAST(").count(), medians.len());
             assert_eq!(sql.matches(" AS REAL), 0.5)").count(), medians.len());
         }
@@ -416,7 +484,7 @@ fn sqlite_sql_matches_oracle() {
             .collect();
         assert_eq!(literals, expected, "literals, case {number}");
         if let Value::Array(render_expected) = get(&record, "render") {
-            let (sql, tokens) = render(&ast);
+            let (sql, tokens) = render(&ast, true);
             let sql_expected: Vec<u8> = arr(&render_expected[0])
                 .iter()
                 .map(|b| int(b) as u8)
@@ -443,4 +511,97 @@ fn sqlite_sql_matches_oracle() {
     }
     eprintln!("{cases} cases equal: {rendered} rendered, {held} hold the rules");
     assert!(cases > 0 && rendered > 0 && held > 0);
+}
+
+/// The rule set takes a calendar call in its own shape alone: a unit that the type has, both
+/// operands, and a result that is text for a civil value and not for a part.
+#[test]
+fn a_calendar_call_of_another_shape_breaks_the_rules() {
+    use SQLiteExpression as E;
+    let ast = |function: &str, arguments: Vec<E>, text| SQLiteSelect {
+        float_keys: Default::default(),
+        known: Default::default(),
+        unique: Default::default(),
+        float_picks: Default::default(),
+        qualify: None,
+        values: Default::default(),
+        set: None,
+        distinct: None,
+        table: "t".to_owned(),
+        columns: vec!["d".to_owned()],
+        results: vec![Arc::new(SQLiteResult {
+            decimal: None,
+            collate: false,
+            value: E::SQLiteScalar(Arc::new(SQLiteScalar {
+                function: function.to_owned(),
+                arguments,
+                text,
+                subject: 0,
+            })),
+            label: "v".to_owned(),
+            subject: 0,
+            export: 0,
+        })],
+        r#where: None,
+        group_by: vec![],
+        grouping_sets: Vec::new(),
+        having: None,
+        planned_having: None,
+        alone: false,
+        order_by: vec![],
+        limit: None,
+        subject: 0,
+        source: 0,
+        joins: vec![],
+        nested: vec![],
+        relations: vec![],
+        reads: Default::default(),
+    };
+    let field = || {
+        E::SQLiteColumn(Arc::new(SQLiteColumn {
+            units: None,
+            average: None,
+            epoch: false,
+            time: false,
+            input: 0,
+            field: 0,
+            subject: 0,
+        }))
+    };
+    let literal = |value| E::SQLiteLiteral(Arc::new(SQLiteLiteral { value, subject: 0 }));
+    let unit = |text: &str| literal(LiteralValue::Str(text.into()));
+    let holds = |ast: SQLiteSelect| {
+        ast_rules_hold(
+            &ast,
+            &["v".to_owned()],
+            &[BTreeSet::from([(0, 0)])],
+            &BTreeSet::new(),
+        )
+    };
+    for (function, arguments, text) in [
+        ("quarter", vec![field()], false),
+        ("months_between", vec![field(), field()], false),
+        (
+            "add_months",
+            vec![field(), literal(LiteralValue::None)],
+            true,
+        ),
+        ("date_trunc", vec![unit("quarter"), field()], true),
+        ("date_trunc_timestamp", vec![unit("second"), field()], true),
+        ("week", vec![unit("week"), field()], true),
+    ] {
+        assert!(holds(ast(function, arguments, text)), "{function}");
+    }
+    for (function, arguments, text) in [
+        ("quarter", vec![field()], true),
+        ("add_months", vec![field()], true),
+        ("add_months", vec![field(), field()], false),
+        ("date_trunc", vec![unit("second"), field()], true),
+        ("date_trunc", vec![unit("week"), field()], true),
+        ("date_trunc", vec![field(), field()], true),
+        ("date_trunc_timestamp", vec![unit("century"), field()], true),
+        ("century", vec![field()], false),
+    ] {
+        assert!(!holds(ast(function, arguments, text)), "{function}");
+    }
 }

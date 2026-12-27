@@ -29,7 +29,6 @@ T = "    let t:\n        from rhs\n        select:\n            rid = id\n"
 JOIN = "    from lhs\n    let r = rhs\n    inner join r on lhs.id == r.id\n"
 SET = "query both:\n    union all:\n        from lhs\n        from rhs\n"
 OVER = "query over:\n    from both\n    select:\n        id\n"
-LATER = "are not known before completion."
 
 
 def _check(tmp_path: Path, body: str, *, schema: int = 2):
@@ -58,18 +57,44 @@ def _position(where: str, line: int, column: int):
     )
 
 
-def _later(read: str, line: int, column: int):
-    relation = read.split(".")[0]
-    return (
-        "PIE-S2348",
-        f"Scalar relation read {read} is not yet available: the columns of "
-        f"{relation} {LATER}",
-        line,
-        column,
-    )
-
-
 ACCEPTED = {
+    # A relation over a JOIN, a set, a VALUES body or a table function, and one over it.
+    "set_block": (
+        "query both:\n    union all:\n        from lhs\n        from rhs\n"
+        "query q:\n    from lhs\n    where id == scalar both.id\n    select:\n"
+        "        id\n"
+    ),
+    "join_block": (
+        "query pairs:\n    from lhs\n    let r = rhs\n"
+        "    inner join r on lhs.id == r.id\n    select:\n        a = lhs.id\n"
+        "query q:\n    from lhs\n    select:\n        id\n        b = scalar pairs.a\n"
+    ),
+    "let_over_set_block": (
+        "query q:\n    let s:\n        union all:\n            from lhs\n"
+        "            from rhs\n    let o:\n        from s\n        select:\n"
+        "            id\n    from lhs\n    where id == scalar o.id\n"
+        "    select:\n        id\n"
+    ),
+    "let_over_table_function": (
+        "query q:\n    let s:\n        from generate_series(1, 3, 1) as n\n"
+        "        select:\n            n\n    from lhs\n    where id == scalar s.n\n"
+        "    select:\n        id\n"
+    ),
+    "join_set_block": (
+        SET + "query q:\n" + JOIN + "    where lhs.id == scalar both.id\n"
+        "    select:\n        a = lhs.id\n"
+    ),
+    "join_join_block": (
+        "query pairs:\n" + JOIN + "    select:\n        a = lhs.id\n"
+        "query q:\n" + JOIN + "    where lhs.id == scalar pairs.a\n"
+        "    select:\n        a = lhs.id\n"
+    ),
+    "over_values": (
+        "query seeds:\n    values(rid: Int):\n        1\n"
+        "query over:\n    from seeds\n    select:\n        rid\n"
+        "query q:\n    from lhs\n    where id == scalar over.rid\n    select:\n"
+        "        id\n"
+    ),
     "where_and_select": "query q:\n"
     + T
     + "    from lhs\n    where id == scalar t.rid\n"
@@ -202,7 +227,14 @@ REFUSED = {
     "not_bool": (
         "query q:\n" + T + "    from lhs\n    where scalar t.rid\n    select:\n"
         "        id\n",
-        [("PIE-S2202", "Expected Bool expression in where clause", 12, 11)],
+        [
+            (
+                "PIE-S2202",
+                "Expected Bool expression in where clause; a condition is a test: write `x != 0`",
+                12,
+                11,
+            )
+        ],
     ),
     "operands": (
         "query q:\n    from lhs\n    where id + scalar rhs.id > 'x'\n"
@@ -214,32 +246,6 @@ REFUSED = {
                 "Int and Text; compare a number with a number, such as an unquoted literal",
                 8,
                 11,
-            )
-        ],
-    ),
-    "set_block": (
-        "query both:\n    union all:\n        from lhs\n        from rhs\n"
-        "query q:\n    from lhs\n    where id == scalar both.id\n    select:\n"
-        "        id\n",
-        [
-            (
-                "PIE-S2348",
-                f"Scalar relation read both.id is not yet available: the columns of both {LATER}",
-                12,
-                17,
-            )
-        ],
-    ),
-    "join_block": (
-        "query pairs:\n    from lhs\n    let r = rhs\n"
-        "    inner join r on lhs.id == r.id\n    select:\n        a = lhs.id\n"
-        "query q:\n    from lhs\n    select:\n        id\n        b = scalar pairs.a\n",
-        [
-            (
-                "PIE-S2348",
-                f"Scalar relation read pairs.a is not yet available: the columns of pairs {LATER}",
-                16,
-                13,
             )
         ],
     ),
@@ -255,43 +261,19 @@ REFUSED = {
                 10,
                 15,
             ),
-            (
-                "PIE-S2348",
-                f"Scalar relation read t.rid is not yet available: the columns of t {LATER}",
-                13,
-                17,
-            ),
         ],
     ),
-    # A relation over a set has no columns before completion either, whether
-    # it is a module relation or a let, and whatever column the read names.
+    # A relation over a set has the set's columns, as a module relation and as a let.
     "over_set_block": (
         SET + OVER + "query q:\n    from lhs\n    where id == scalar over.nope\n"
         "    select:\n        id\n",
-        [_later("over.nope", 16, 17)],
-    ),
-    "let_over_set_block": (
-        "query q:\n    let s:\n        union all:\n            from lhs\n"
-        "            from rhs\n    let o:\n        from s\n        select:\n"
-        "            id\n    from lhs\n    where id == scalar o.id\n"
-        "    select:\n        id\n",
-        [_later("o.id", 16, 17)],
-    ),
-    # A relation over a table function has no columns before completion.
-    "let_over_table_function": (
-        "query q:\n    let s:\n        from generate_series(1, 3, 1) as n\n"
-        "        select:\n            n\n    from lhs\n    where id == scalar s.n\n"
-        "    select:\n        id\n",
-        [_later("s.n", 12, 17)],
+        [("PIE-S2102", "Unknown field: over.nope", 16, 17)],
     ),
     "unresolved_block": (
         "query t:\n    from nowhere\n    select:\n        rid = id\n"
         "query q:\n    from lhs\n    where id == scalar t.rid\n    select:\n"
         "        id\n",
-        [
-            ("PIE-S2301", "Unknown relation: nowhere", 7, 5),
-            _later("t.rid", 12, 17),
-        ],
+        [("PIE-S2301", "Unknown relation: nowhere", 7, 5)],
     ),
     # An error that leaves the read relation's columns known is its own only.
     "block_where_error": (
@@ -311,17 +293,6 @@ REFUSED = {
         "        b = scalar rhs.nope\n",
         [("PIE-S2102", "Unknown field: rhs.nope", 12, 13)],
     ),
-    "join_set_block": (
-        SET + "query q:\n" + JOIN + "    where lhs.id == scalar both.id\n"
-        "    select:\n        a = lhs.id\n",
-        [_later("both.id", 14, 21)],
-    ),
-    "join_join_block": (
-        "query pairs:\n" + JOIN + "    select:\n        a = lhs.id\n"
-        "query q:\n" + JOIN + "    where lhs.id == scalar pairs.a\n"
-        "    select:\n        a = lhs.id\n",
-        [_later("pairs.a", 16, 21)],
-    ),
     "set_reader_unknown_column": (
         SET + "query q:\n    from both\n    where id == scalar rhs.nope\n"
         "    select:\n        id\n",
@@ -333,22 +304,6 @@ REFUSED = {
         "        select:\n            rid = id\n    from t\n    select:\n"
         "        rid\n",
         [("PIE-S2302", "Relation cycle detected: t -> t", 9, 21)],
-    ),
-    # A relation over a VALUES body, like one over a set, completes its row.
-    "over_values": (
-        "query seeds:\n    values(rid: Int):\n        1\n"
-        "query over:\n    from seeds\n    select:\n        rid\n"
-        "query q:\n    from lhs\n    where id == scalar over.rid\n    select:\n"
-        "        id\n",
-        [
-            (
-                "PIE-S2348",
-                "Scalar relation read over.rid is not yet available: the columns "
-                "of over " + LATER,
-                15,
-                17,
-            )
-        ],
     ),
     "values_unknown_column": (
         "query q:\n    let v:\n        values(rid: Int):\n            1\n"

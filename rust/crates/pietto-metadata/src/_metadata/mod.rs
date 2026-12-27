@@ -3,6 +3,8 @@
 pub mod builder;
 pub mod lineage;
 pub mod lineage_document;
+pub mod lineage_premises;
+pub mod lineage_words;
 pub mod model;
 pub mod serializer;
 pub mod text;

@@ -1,6 +1,7 @@
 //! Re-read of Collect and Unnest.
 
 use super::*;
+use crate::_project::project_sql_emission_nested::element_cast;
 
 impl RowBytes<'_> {
     /// A nested group: its count, then each array, all under one scope.
@@ -35,8 +36,8 @@ impl RowBytes<'_> {
         Ok(())
     }
 
-    /// ROW_NUMBER over exactly the keys, one per ORDER item, no NULLS.
-    pub(super) fn ordinal(&mut self, value: &CollectOrdinal) -> Check<()> {
+    /// ROW_NUMBER over exactly the keys, one per ORDER item.
+    pub(super) fn ordinal(&mut self, value: &CollectOrdinal, rows: &RowBody) -> Check<()> {
         let reference = sub(&value.order.order.r#ref());
         if value.keys.is_empty() {
             return Err("ValueError: ordinal without keys");
@@ -47,14 +48,24 @@ impl RowBytes<'_> {
             if position > 0 {
                 self.syn("order_separator", &item_ref, ", ")?;
             }
-            self.ident(
-                "order_scope",
-                &sub(&item.port.plan_ref()),
-                &value.scope.name,
+            self.sort_key(
+                &mut |this| {
+                    this.ident(
+                        "order_scope",
+                        &sub(&item.port.plan_ref()),
+                        &value.scope.name,
+                    )?;
+                    this.syn("order_qualifier", &item_ref, ".")?;
+                    this.ident("order_column", &sub(&item.read.terminal), name)
+                },
+                (
+                    Some(item.read.realization()),
+                    rows.tested_not_none(self.ast, &item.read),
+                ),
+                (direction(item_direction)?, "order_direction"),
+                item.nulls.is_first(),
+                &item_ref,
             )?;
-            self.syn("order_qualifier", &item_ref, ".")?;
-            self.ident("order_column", &sub(&item.read.terminal), name)?;
-            self.syn("order_direction", &item_ref, direction(item_direction)?)?;
         }
         self.syn("ordinal_window", &reference, ")")?;
         self.syn("alias", &reference, " AS ")?;
@@ -68,8 +79,10 @@ impl RowBytes<'_> {
         let target = &lateral.target;
         let use_ref = sub(&target.r#use.r#ref());
         let scope = target.symbol.name.as_str();
-        let unit = match &target.producer {
-            Producer::Unit(unit @ Unit::Result(_)) if !lateral.arrays.is_empty() => unit,
+        let (unit, terminal) = match &target.producer {
+            Producer::Unit(unit @ Unit::Result(terminal)) if !lateral.arrays.is_empty() => {
+                (unit, terminal)
+            }
             _ => return Err("ValueError: collect lateral shape"),
         };
         self.syn("collect_lateral_open", &reference, " LEFT JOIN LATERAL (")?;
@@ -77,13 +90,16 @@ impl RowBytes<'_> {
         self.syn("collect_count", &reference, "COUNT(*)")?;
         self.syn("alias", &reference, " AS ")?;
         self.ident("label", &reference, "n")?;
-        for (child, read, order, alias) in &lateral.arrays {
+        for (position, (child, read, order, alias)) in lateral.arrays.iter().enumerate() {
+            let cast = element_cast(terminal, position);
             let child = sub(child);
             self.syn("separator", &child, ", ")?;
             self.syn("collect_array", &child, "ARRAY_AGG(")?;
+            self.char_open(cast, &child)?;
             self.ident("collect_reference", &use_ref, scope)?;
             self.syn("qualifier", &child, ".")?;
             self.ident("collect_array", &child, read)?;
+            self.char_close(cast, &child)?;
             self.syn("collect_array_order", &child, " ORDER BY ")?;
             self.ident("collect_reference", &use_ref, scope)?;
             self.syn("qualifier", &child, ".")?;
@@ -114,7 +130,7 @@ impl RowBytes<'_> {
             }
             let order = sub(&lateral.ordinal.order.order.r#ref());
             self.syn("separator", &order, ", ")?;
-            self.ordinal(&lateral.ordinal)?;
+            self.ordinal(&lateral.ordinal, &terminal.scan.body)?;
             self.syn("from", &reference, " FROM ")?;
         }
         let block = unit_subject(unit)?;

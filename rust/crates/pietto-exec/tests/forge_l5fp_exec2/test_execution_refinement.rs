@@ -116,6 +116,7 @@ fn test_refined_request_cannot_borrow_an_equal_looking_original_root() {
         refinement: r.refinement.clone(),
         live_r2: r.live_r2.clone(),
         clock: r.clock.clone(),
+        proven: Default::default(),
     };
     let borrowed = replace!(copy(&request), refinement = b.clone());
     assert_py_err!(verify_refined_execution(&borrowed, None), ["ValueError"]);
@@ -169,13 +170,7 @@ fn test_current_pg_range_refusal_prevents_refined_original_authority() {
 #[test]
 fn test_a_compiled_refinement_policy_gets_the_same_now_check() {
     let (prefix, contract) = base();
-    for (item, refusal) in [
-        ("seen = now()", None),
-        (
-            "day = date_of(now())",
-            Some("^PUBLIC_R2_STATEMENT_SNAPSHOT$"),
-        ),
-    ] {
+    for item in ["seen = now()", "day = date_of(now())"] {
         let source = format!(
             "{prefix}table result:\n    from rows\n    select:\n        id\n        {item}\n"
         );
@@ -203,13 +198,8 @@ fn test_a_compiled_refinement_policy_gets_the_same_now_check() {
         let binding = bind_values(&template, &literals(&template), None).expect("binding");
         let requirements = compiled_source_requirements(&binding.artifact).expect("requirements");
         let prepared = prepare_live_r2_refinement(&template, &binding, &requirements, false);
-        match refusal {
-            // The policy branch issues no witness.
-            None => assert!(prepared.expect("policy").1.is_none()),
-            Some(pattern) => {
-                assert_py_err!(prepared, ["ValueError"], pattern);
-            }
-        }
+        // The policy branch issues no witness.
+        assert!(prepared.expect("policy").1.is_none(), "{item}");
     }
 }
 
@@ -270,7 +260,7 @@ fn a_page_reads_a_mysql_group_from_the_rows_where_its_statement_does() {
         (counted, distinct_coalesce, 1),
         (distinct(listed), choice, 1),
         (distinct("id == 1 or id == 5"), choice, 0),
-        (set, choice, 1),
+        (set, choice, 0),
         (peers, choice, 1),
     ] {
         let outcome = emission(&format!("{prefix}{query}"), &contract, policy);

@@ -5,8 +5,8 @@
 and on a `schema_version = 4` package root those of the root package's
 modules ([Package roots](#package-roots)). The JSON document is `pietto.project-relation-columns.v1`. It is frozen from
 the freeze release `0.2.3` as this page states it, with nothing narrowed:
-within `0.2.x` its fields stay, with the type kinds `type_alias` and
-`unknown`, which no project produces today, and the `module` field of an
+within `0.2.x` its fields stay, with the type kind `type_alias`, which
+no project produces today, and the `module` field of an
 `enum` or `shape` type. A new member comes only in a parallel new version
 that a caller chooses, while v1 stays as it is.
 
@@ -100,7 +100,7 @@ source, relation `let`, Unnest or table-function input. Their identity is
 | `type` | type object |
 
 `unknown` nullability is kept: an expression whose nullability the check does
-not compute, such as `total + 1`, says `unknown`, not `nullable`.
+not compute, such as `matches(name, "a")`, says `unknown`, not `nullable`.
 
 ### Type object
 
@@ -110,7 +110,7 @@ not compute, such as `total + 1`, says `unknown`, not `nullable`.
 | `type_alias` | alias name | none |
 | `enum` | enum name | `module`: the module that declares the enum |
 | `shape` | shape name | `module`: the module that declares the shape |
-| `unknown` | the authored type name | none |
+| `unknown` | `"None"`: an output that is `None` in every row (PIE-S2385) or reads one, whose type [a set operation](../language.md#types-of-set-columns) gives in its own columns | none |
 | `collection` | `null` | `element`: column objects of the collected `let`, in its output order |
 
 A `collection` is the value of a `name = collect r` column; it has exactly one
@@ -133,7 +133,7 @@ columns is refused with PIE-S2343), and their type objects differ in
 declaring module for an `enum` or `shape` column, the column fact is
 unavailable (see [States](#states)).
 
-No project produces `type_alias` or `unknown` today. The check resolves a column
+No project produces `type_alias` today. The check resolves a column
 whose declared type is an alias to the type the alias names: with
 `type Money = Int`, a column `total: Money` is `{"kind": "builtin", "name":
 "Int"}`, while single-file `explain` reports the same column as `{"kind":
@@ -163,10 +163,7 @@ for a table or query, a column's type is one no v1 type object describes, or
 an `enum` or `shape` column has no declaring module among the project's
 modules.
 The CLI error is `{"kind": "project_resource", "message": "Project relation
-columns are unavailable.", "path": null}`. One such case is reachable today: an
-output whose value is an untyped `None` (`x = None`), which the check reports
-with the warning PIE-S2385 and `emit-sql --project` refuses. The whole
-document fails, with that warning among its diagnostics.
+columns are unavailable.", "path": null}`. No such case is known today.
 
 ## Text
 

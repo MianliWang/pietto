@@ -17,8 +17,10 @@ on:
       - rust/crates/pietto-capability/**
       - rust/crates/pietto-cli-core/**
       - rust/crates/pietto-cli-text/**
+      - rust/crates/pietto-contract/**
       - rust/crates/pietto-diag/**
       - rust/crates/pietto-emit/**
+      - rust/crates/pietto-import/**
       - rust/crates/pietto-ir/**
       - rust/crates/pietto-lsp/**
       - rust/crates/pietto-metadata/**

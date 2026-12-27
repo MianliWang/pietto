@@ -30,6 +30,7 @@ CONFIG = 'schema_version = 2\n\n[sources]\ninclude = ["*.pietto"]\n'
 SOURCE = """shape Item:
     id: Int
     label: Text
+    id_key = unique(id)
     qty: Int
     price: Float
 

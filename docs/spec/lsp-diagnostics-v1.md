@@ -3,17 +3,19 @@
 `pietto lsp` is a Language Server Protocol server whose protocol is frozen and
 whose editor features are alpha ([Stability](#stability)). This page specifies
 its diagnostic protocol; [editor facts v1](lsp-editor-facts-v1.md) specifies
-hover, definition, document symbols, workspace symbols, document links,
-formatting and completion. Neither contract adds
+hover, definition, references, document symbols, workspace symbols, document
+links, code actions, formatting and completion. Neither contract adds
 an editor facts format, a CLI JSON command, or any compiler semantics.
 
 The server checks a document or project for editor diagnostics and facts,
-formats an open buffer, and offers a fixed completion vocabulary with the
-identifiers of the open buffer. It has no context-aware completion,
-references, code actions, range or on-type formatting, SQL preview,
-execution, package, compiled-build, workspace-edit or configuration-update
-operation. A request for an unsupported method receives JSON-RPC `-32601`
-after initialization.
+formats an open buffer, completes the names that a place can read, a fixed
+vocabulary and the identifiers of the open buffer, and answers a code action at a `source` with
+the edit that writes its [emission contract
+entry](lsp-editor-facts-v1.md#contract-help), which the client applies. It has
+no signature help, rename, range or on-type formatting, SQL
+preview, execution, package, compiled-build or configuration-update
+operation, and sends no `workspace/applyEdit` request. A request for an
+unsupported method receives JSON-RPC `-32601` after initialization.
 
 ## Stability
 
@@ -89,6 +91,12 @@ may change:
 It also includes `serverInfo` with name `pietto` and the running package
 version. `change: 1` means full-document synchronization. The empty
 `completionProvider` declares no trigger characters and no resolve request.
+A later release adds `"codeActionProvider": true`, for the
+[contract help](lsp-editor-facts-v1.md#contract-help), and
+`"referencesProvider": true`, for the readers of a source field in the
+[column lineage](lsp-editor-facts-v1.md#column-lineage). After `0.2.8`,
+`completionProvider` is `{"triggerCharacters": ["."]}`: a dot asks for the
+[columns of the input before it](lsp-editor-facts-v1.md#names-of-the-place).
 
 ## Initialization and roots
 
@@ -140,7 +148,11 @@ diagnostic below, and one open under several URIs the URI-alias rule below.
 ## Documents, paths, and freshness
 
 The server consumes `textDocument/didOpen`, `textDocument/didChange`, and
-`textDocument/didClose`. `languageId` is not an admission check. A supported
+`textDocument/didClose`. `languageId` is not an admission check, but a contract
+or a snapshot that the [`[contract]` table](pietto-config-v1.md#contract-table)
+of a root names is not checked as Pietto source, as [contract
+help](lsp-editor-facts-v1.md#contract-help) states. That section also has the
+only requests that the server sends to the client. A supported
 change has exactly one `contentChanges` item with a string `text` and no
 `range`; an empty text string is valid. A ranged change, an empty or multi-item
 `contentChanges` list, or another malformed change refuses the document until
@@ -148,10 +160,14 @@ a new `didOpen` arrives. The refusal publishes the editor-only message in the
 table below.
 
 When document versions are integers, a change whose version is no newer than
-the stored version is ignored. A diagnostic set calculated for an older
-document epoch is dropped, rather than published after a newer open, change,
-or close. Each published set for a versioned open document carries that
-document version.
+the stored version is ignored. A change of a document that is not open is
+ignored too, unless one of the next 100 document events opens that document:
+some clients send the first change before the open, that of each file where one
+edit changes several. The last such change then applies to the opened text under
+the same version rule. A close of the document drops it. A diagnostic set
+calculated for an older document epoch is dropped, rather than published after a
+newer open, change, or close. Each published set for a versioned open document
+carries that document version.
 
 Positions use zero-based UTF-16 code units. Pietto source locations are
 converted from their one-based source positions; CRLF, CR, and LF are line
@@ -212,8 +228,10 @@ as the CLI and its JSON `suggestion` field.
 
 If the client sets
 `capabilities.textDocument.publishDiagnostics.relatedInformation` to `true`, a
-project diagnostic with related locations includes ordered
-`relatedInformation` items. Without that capability the field is omitted.
+diagnostic with related locations includes ordered
+`relatedInformation` items: in a project those of its JSON document, and in a single file the
+JOIN or the window that repeats the rows of an aggregate (PIE-S2381). Without that
+capability the field is omitted.
 
 Project loading/configuration errors are not compiler `PIE-*` diagnostics.
 They are the CLI's input errors, published as
@@ -253,13 +271,15 @@ the ordinary English list form.
 The server reads and analyzes input for diagnostics and detached editor facts. It
 does not write documents or files, open database connections, emit SQL,
 compile, package, execute, discover a workspace root, or use editor text as
-trusted bytes. Formatting proposes one edit of an open buffer and applies
-none. A selected project still applies its normal source-selection,
+trusted bytes. Formatting proposes one edit of an open buffer, and a code
+action one edit of the contract file that `pietto.toml` names; the server
+applies neither. A selected project still applies its normal source-selection,
 read, parse, semantic, and import rules to every non-overlay input.
 
 The fact requests use detached facts from the same analysis, formatting uses
-only the buffer it formats, and completion a fixed vocabulary and the open
-buffer, under [their contract](lsp-editor-facts-v1.md). The protocol provides
+only the buffer it formats, completion a fixed vocabulary, the open
+buffer and its last facts, and contract help the contract and the catalog snapshot that
+`pietto.toml` names, under [their contract](lsp-editor-facts-v1.md). The protocol provides
 no general editor-model artifact, semantic-metadata dump or backend capability
 state.
 Consumers must not depend on private server implementation details.

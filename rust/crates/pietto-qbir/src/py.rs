@@ -222,7 +222,8 @@ py_id_union! {
     pietto_project_core::_project::project_grain::ProjectGrainFactorIdentity {
         ProjectSourceGrainFactorIdentity, ProjectGroupedGrainFactorIdentity,
         ProjectDistinctGrainFactorIdentity, ProjectSetGrainFactorIdentity,
-        ProjectJoinGrainFactorIdentity, CompiledGrainFactorIdentity,
+        ProjectRelationGrainFactorIdentity, ProjectJoinGrainFactorIdentity,
+        CompiledGrainFactorIdentity,
     }
     pietto_project_core::_project::project_ir_relational_properties::ProjectIRRelationalRowOutput {
         ProjectIRRelationRowOutput, ProjectIRJoinRowOutput, ProjectIRRelationalRowOutputExtension,

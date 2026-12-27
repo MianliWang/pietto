@@ -189,6 +189,7 @@ pub fn dec_AggregateCallIR(v: &V) -> AggregateCallIR {
         function: (s)(get(v, "function")),
         arguments: (|v| list(v, expr))(get(v, "arguments")),
         order_by: (|v| list(v, |v| Arc::new(dec_OrderItemIR(v))))(get(v, "order_by")),
+        or_zero: lookup(v, "or_zero").is_some_and(b), // since 0.2.9
     }
 }
 
@@ -579,6 +580,7 @@ pub fn dec_WindowOrderItemIR(v: &V) -> WindowOrderItemIR {
         expression: (expr)(get(v, "expression")),
         direction: (|v| en(OrderDirectionIR::ALL, OrderDirectionIR::value, v))(get(v, "direction")),
         direction_is_explicit: (b)(get(v, "direction_is_explicit")),
+        nulls_first: lookup(v, "nulls_first").is_some_and(b),
         span: (|v| Arc::new(dec_SourceSpan(v)))(get(v, "span")),
     }
 }
@@ -725,6 +727,7 @@ pub fn dec_AggregateWindowCallIR(v: &V) -> AggregateWindowCallIR {
         arguments: (|v| list(v, expr))(get(v, "arguments")),
         spec: (|v| Arc::new(dec_WindowSpecIR(v)))(get(v, "spec")),
         named_use: (|v| opt(v, |v| Arc::new(dec_NamedWindowUseIR(v))))(get(v, "named_use")),
+        or_zero: lookup(v, "or_zero").is_some_and(b), // since 0.2.9
     }
 }
 
@@ -733,6 +736,7 @@ pub fn dec_OrderItemIR(v: &V) -> OrderItemIR {
     OrderItemIR {
         expression: (expr)(get(v, "expression")),
         direction: (|v| en(OrderDirectionIR::ALL, OrderDirectionIR::value, v))(get(v, "direction")),
+        nulls_first: lookup(v, "nulls_first").is_some_and(b),
         span: (|v| Arc::new(dec_SourceSpan(v)))(get(v, "span")),
     }
 }
@@ -761,6 +765,8 @@ pub fn dec_RelationIR(v: &V) -> RelationIR {
         order_by: (|v| list(v, |v| Arc::new(dec_OrderItemIR(v))))(get(v, "order_by")),
         limit: (|v| opt(v, |v| Arc::new(dec_LimitIR(v))))(get(v, "limit")),
         group_keys: (|v| list(v, expr))(get(v, "group_keys")),
+        // Older IR witnesses predate grouping sets.
+        grouping_sets: Vec::new(),
         result_predicate: (|v| opt(v, |v| Arc::new(dec_ResultPredicateIR(v))))(get(
             v,
             "result_predicate",
@@ -772,6 +778,8 @@ pub fn dec_RelationIR(v: &V) -> RelationIR {
         )),
         inputs: (|v| list(v, |v| Arc::new(dec_RelationInputIR(v))))(get(v, "inputs")),
         joins: (|v| list(v, |v| Arc::new(dec_JoinIR(v))))(get(v, "joins")),
+        // Older IR witnesses predate single-file set operations.
+        set: None,
     }
 }
 

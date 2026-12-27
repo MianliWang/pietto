@@ -9,12 +9,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use pietto_exec::_project::project_execution::ExecutionLimits as PrivateLimits;
-use pietto_exec::_project::project_execution_nested::{
-    CollectionReply, collection_operations, run_collection_preflight, verify_collection_preflight,
+use pietto_exec::_project::project_execution::{
+    ExecutionLimits as PrivateLimits, ExecutionRequest,
 };
-use pietto_exec::_project::project_execution_source::ConnectionIdentity;
-use pietto_exec::_project::project_postgres_source_assurance::SourceQualification;
+use pietto_exec::_project::project_execution_nested::{
+    collection_operations, reads_collection, returns_collection,
+};
 use pietto_exec::_project::project_public_execution::prepare_attempt;
 use pietto_exec::_project::project_public_r2_proposal::R2SourceInput;
 use pietto_execution::execution::_access::{
@@ -28,7 +28,6 @@ use pietto_execution::execution::_relay::{RelayError, relay_live};
 use pietto_execution::execution::_saved::save;
 use pietto_execution::execution::_workspace::{WorkspaceRef, new_operation};
 use pietto_execution::py::{Instance, Value};
-use pietto_plan::_project::project_sql_plan::Raised;
 use pyvalue::PyStr;
 
 use super::test_execution_api_postgres_adbc::{example, supported};
@@ -87,6 +86,11 @@ pub fn flat(name: &str, extra: &str) -> Arc<CompiledQuery> {
 /// The recorded project `key` (pietto-exec's `forge_l5fp_exec1_nested.json`) compiled as its
 /// query `result`.
 pub fn nested(key: &str) -> Arc<CompiledQuery> {
+    edited(key, "", "")
+}
+
+/// `nested` of the project whose source text has `new` in place of `old`.
+fn edited(key: &str, old: &str, new: &str) -> Arc<CompiledQuery> {
     use pyvalue::json::{Key, Value as J};
     let text = include_str!("../../../pietto-exec/tests/fixtures/forge_l5fp_exec1_nested.json");
     let all = pyvalue::json_read::loads(&PyStr::from(text), &mut Default::default()).expect("JSON");
@@ -109,11 +113,13 @@ pub fn nested(key: &str) -> Arc<CompiledQuery> {
         let (Key::Str(name), J::Str(content)) = (name, content) else {
             panic!("a file")
         };
-        std::fs::write(
-            root.join(name.as_str().expect("UTF-8")),
-            content.as_str().expect("UTF-8"),
-        )
-        .expect("file");
+        let name = name.as_str().expect("UTF-8");
+        let mut content = content.as_str().expect("UTF-8").to_owned();
+        if name == "main.pietto" && !old.is_empty() {
+            assert!(content.contains(old), "{content}");
+            content = content.replace(old, new);
+        }
+        std::fs::write(root.join(name), content).expect("file");
     }
     compiled(&root, "query", "result")
 }
@@ -160,7 +166,7 @@ fn premise(schema: &str) -> Value {
     Value::Object(Instance::PostgresDeploymentPremise(Arc::new(
         PostgresDeploymentPremise {
             schemas: Value::Tuple(vec![s(schema), s("pg_catalog")]),
-            verify_keys: pietto_execution::py::Value::Bool(false),
+            verify: pietto_execution::py::Value::Str("trust".into()),
         },
     )))
 }
@@ -192,6 +198,7 @@ fn run(query: &Arc<CompiledQuery>, route: &str, schema: &str) -> Result<(), Requ
         &premise(schema),
         &limits(),
         &s("stable"),
+        &Value::None,
         &Value::None,
         &Value::None,
         &supported(),
@@ -357,7 +364,7 @@ fn records_of(query: &CompiledQuery) -> std::collections::BTreeSet<String> {
         panic!("a compiled artifact")
     };
     let records = &artifact.request.verification.completed.root.records;
-    collection_operations(records.iter().map(|(a, r)| (&**a, &**r)))
+    collection_operations(records)
 }
 
 /// tests/test_execution_nested_relations_admission.py::test_flat_compiled_roots_have_no_collection_operation
@@ -461,11 +468,60 @@ fn test_r2_refuses_a_collection_before_its_other_shape_checks() {
     untouched(&tmp);
 }
 
+/// The request of the owner that `execute` composes for `postgres_rows`.
+fn request_of(query: &CompiledQuery) -> Arc<ExecutionRequest> {
+    let Template::Live(template) = &query._template else {
+        panic!("a live template")
+    };
+    let owner = prepare_attempt(
+        template,
+        Arc::new(public_access().private()),
+        "postgres_rows",
+        vec!["public".into(), "pg_catalog".into()],
+        pietto_exec::_project::project_execution::Verify::Trust,
+        Arc::new(PrivateLimits::default()),
+        "stable",
+        None,
+        None,
+        &supported(),
+    );
+    (owner.unwrap_or_else(|_| panic!("the private owner")))
+        .request
+        .clone()
+}
+
+/// A statement reads a collection whatever stands beside it, such as a Decimal that an `Int` and a
+/// literal give, and wherever it reads the list.
+#[test]
+fn a_collection_is_admitted_beside_each_computed_decimal() {
+    let unnested = "        v = o.v\n";
+    let read = "    let o = unnest(with_orders.recent)\n    cross join o\n    select:\n        id\n        v = o.v\n        k = o.k\n        flag = o.flag\n        note = o.note\n";
+    for (old, new) in [
+        (unnested, "        v = o.v * 0.5\n"),
+        (unnested, "        v = 0.25 if o.v > 1 else 1\n"),
+        (
+            read,
+            "    select id, n = len(with_orders.recent), h = id / 0.5\n",
+        ),
+        (
+            read,
+            "    select id, h = any(o.v * 1.50 > 3 for o in with_orders.recent)\n",
+        ),
+        (
+            read,
+            "    where any(o.id == with_orders.id and o.v * 0.5 > 1 for o in orders)\n    select id, n = len(with_orders.recent)\n",
+        ),
+    ] {
+        let query = edited("unnest/U1_cross", old, new);
+        assert!(reads_collection(&request_of(&query)), "{new}");
+    }
+}
+
 /// tests/test_execution_nested_relations_admission.py::test_actual_flat_unnest_opens_save_but_keeps_other_collection_refusals
 ///
 /// `handle._owner.request` is the request of the owner `execute` composes
 /// (`prepare_attempt` with the public layer's conversions); the forbidden `_connect` is an access
-/// on a port nothing listens on, which the preflight here never reaches.
+/// on a port nothing listens on.
 #[test]
 fn test_actual_flat_unnest_opens_save_but_keeps_other_collection_refusals() {
     if crate::clean::rerun_clean() {
@@ -478,93 +534,11 @@ fn test_actual_flat_unnest_opens_save_but_keeps_other_collection_refusals() {
             ["collect".to_owned(), "unnest".to_owned()].into()
         );
         run(&query, "postgres_rows", "public").expect("a ResultHandle");
-        let Template::Live(template) = &query._template else {
-            panic!("a live template")
-        };
-        let owner = prepare_attempt(
-            template,
-            Arc::new(public_access().private()),
-            "postgres_rows",
-            vec!["public".into(), "pg_catalog".into()],
-            false,
-            Arc::new(PrivateLimits::default()),
-            "stable",
-            None,
-            None,
-            &supported(),
-        )
-        .unwrap_or_else(|_| panic!("the private owner"));
-        let request = owner.request.clone();
-        let connection = ConnectionIdentity::fresh();
-        let qualification = Arc::new(SourceQualification {
-            owner: 0,
-            request: request.clone(),
-            context: Vec::new(),
-            roots: Vec::new(),
-            replies: Vec::new(),
-            paths: Vec::new(),
-            definition_stability: "",
-            premise_compliance: "",
-            native_lifetime_protection: "",
-            relation_roots: String::new(),
-            relation_catalog: String::new(),
-            function_identity: String::new(),
-            function_catalog: String::new(),
-        });
-        let profile = vec![pietto_drivers::Value::Str(PyStr::from("snapshot"))];
-        let mut answers = [
-            pietto_drivers::Value::Str(PyStr::from("UTF8")),
-            pietto_drivers::Value::Int(6.into()),
-            pietto_drivers::Value::Int(11.into()),
-            pietto_drivers::Value::Int(25.into()),
-        ]
-        .into_iter();
-        let mut calls = 0;
-        let receipt = run_collection_preflight(
-            &request,
-            |sql: &str, arguments: &[i64]| -> Result<Arc<CollectionReply>, Raised> {
-                calls += 1;
-                let oid = if arguments.is_empty() {
-                    25
-                } else if sql.contains("octet_length") {
-                    23
-                } else {
-                    20
-                };
-                Ok(Arc::new(CollectionReply {
-                    connection: connection.clone(),
-                    sql: sql.to_owned(),
-                    arguments: arguments.to_vec(),
-                    metadata: vec![(0, "bound".to_owned(), oid)],
-                    rows: vec![vec![answers.next().expect("StopIteration")]],
-                    status: 2,
-                }))
-            },
-            Some(&connection),
-            Some(&qualification),
-            Some(&profile),
-        )
-        .unwrap_or_else(|e| panic!("{name}: run_collection_preflight: {e:?}"))
-        .expect("a receipt");
-        assert_eq!(
-            (
-                receipt.parents,
-                receipt.children,
-                receipt.row_bytes,
-                receipt.total_bytes
-            ),
-            (6, 11, 217, 14322),
+        let request = request_of(&query);
+        assert!(
+            reads_collection(&request) && !returns_collection(&request),
             "{name}"
         );
-        verify_collection_preflight(
-            &request,
-            Some(&receipt),
-            Some(&connection),
-            Some(&qualification),
-            Some(&profile),
-        )
-        .unwrap_or_else(|e| panic!("{name}: verify_collection_preflight: {e:?}"));
-        assert_eq!(calls, 4);
         assert_eq!(
             rejected(run(&query, "postgres_adbc", "public")),
             pair("PIE-R1003", "collection_route_not_admitted")

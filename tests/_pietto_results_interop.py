@@ -48,7 +48,7 @@ from uuid import UUID
 ROOT = Path(__file__).resolve().parents[1]
 FORMAT = "pietto.interop-consumer.v1"
 # The PyArrow that the arrow extra pins (pyproject.toml).
-PYARROW = "26.0.1"
+PYARROW = "27.0.0"
 # A literal reader of the five interop extras' pins: it changes with them.
 PINS = {
     "pandas": "3.1.2",
@@ -159,11 +159,11 @@ POLARS = {
 }
 # The frame functions' rules (PL.47): only to_pandas admits decimal256.
 PANDAS_ADMITS = (
-    "admits only Int, Bool, Float, Text, Decimal, Date, Timestamp, UUID or nested"
+    "admits only Int, Bool, Float, Text, Decimal, Date, Timestamp, Instant, Duration, UUID or nested"
     " fields (a nested field is a list of non-null structs of the other types)"
 )
 POLARS_ADMITS = (
-    "admits only Int, Bool, Float, Text, Decimal, Date, Timestamp, UUID or"
+    "admits only Int, Bool, Float, Text, Decimal, Date, Timestamp, Instant, Duration, UUID or"
     " nested fields (Decimal up to precision 38; a nested field is a list of"
     " non-null structs of the other types)"
 )

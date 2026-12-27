@@ -22,7 +22,7 @@ query sales_totals:
     select:
         category_key
         units = sum(qty)
-        average_amount = avg(amount)
+        average_amount = round(avg(amount), 2)
         signed_amount = sum(amount * qty)
 
 query sales_summary_two_queries:
@@ -30,5 +30,5 @@ query sales_summary_two_queries:
     select:
         category_key
         units = coalesce(units, 0)
-        average_amount = round(average_amount, 2)
+        average_amount
         signed_amount = -signed_amount

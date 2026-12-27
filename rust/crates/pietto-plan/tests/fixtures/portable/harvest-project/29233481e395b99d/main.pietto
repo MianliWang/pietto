@@ -1,5 +1,6 @@
 shape Item:
     id: Int
+    id_key = unique(id)
 source a: Item = postgres.table("a")
 source b: Item = postgres.table("b")
 def dbl(v: Int) -> Int | None: return v + v

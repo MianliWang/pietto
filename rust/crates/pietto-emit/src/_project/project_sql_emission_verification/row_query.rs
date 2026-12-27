@@ -703,7 +703,9 @@ pub fn _row_reads(
                 reads.push(Some(Readable::Column(Arc::new(read))));
             }
             // Python asserts a stage use here; its caller admits only the four scans above.
-            Scan::Result(_) => panic!("AssertionError: a stage body scans a RowStageUse"),
+            Scan::Result(_) | Scan::Input(_) => {
+                panic!("AssertionError: a stage body scans a RowStageUse")
+            }
         }
     }
     Ok(reads)

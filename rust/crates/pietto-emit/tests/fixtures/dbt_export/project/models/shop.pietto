@@ -2,7 +2,7 @@ shape Customer:
     id: Int
     name: Text
     region: Text | None
-
+    id_key = unique(id)
 shape Order:
     id: Int
     customer_id: Int
@@ -13,11 +13,11 @@ shape Order:
     weight: Float | None
     quantity: Int
     priority: Int
-
+    id_key = unique(id)
 shape Audit:
     id: Int
     note: Text
-
+    id_key = unique(id)
 source customers: Customer = postgres.table("sales.customers")
 source orders: Order = postgres.table("sales.orders")
 source audits: Audit = postgres.table("sales.audits")

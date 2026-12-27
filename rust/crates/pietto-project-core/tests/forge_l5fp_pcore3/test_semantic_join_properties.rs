@@ -150,8 +150,8 @@ fn test_current_properties_reject_foreign_roots_and_field_grafts() {
 /// `4 * depth * sum(sizes)`, against 2,630,440 for the quadratic scan). That count is a Python
 /// performance law with no Rust seam (ruling D-l5fx-pcore-2 (a): `retired: Python performance
 /// law, public half ported`). The public half: the project completes with no diagnostic and
-/// every layer's active grain has the 0.2.3 oracle's size
-/// (`stage2/prep/l5fp-pcore3/join_dag_oracle.py`: Fibonacci 2..377).
+/// every layer's active grain has one factor for each of its
+/// two reads, where 0.2.3 had one for each path to `items` (Fibonacci 2..377).
 #[test]
 fn test_a_layered_join_dag_matches_grain_factors_without_a_quadratic_scan() {
     let depth = 12;
@@ -188,5 +188,5 @@ fn test_a_layered_join_dag_matches_grain_factors_without_a_quadratic_scan() {
                 .len()
         })
         .collect();
-    assert_eq!(sizes, [2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233, 377]);
+    assert_eq!(sizes, [2; 12]);
 }

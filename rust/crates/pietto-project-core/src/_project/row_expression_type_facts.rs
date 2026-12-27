@@ -21,10 +21,12 @@ use pietto_ast::ast_nodes::{
 };
 use pietto_diag::errors::{Diagnostic, Severity, SourceLocation};
 use pietto_semantic::semantic::aggregates::{
-    child_expressions, contains_semantic_aggregate, list_generator_of,
+    child_expressions, contains_semantic_aggregate, expressions_below, list_generator_of,
 };
+use pietto_semantic::semantic::decimal_types::Digits;
 use pietto_semantic::semantic::expressions::{
-    _reads_only_null, NameExprs, NameTypes, TypeMap, always_null, infer_row_expression,
+    _builtin_value_type, _reads_only_null, NameExprs, NameTypes, TypeMap, always_null,
+    infer_row_expression,
 };
 use pietto_semantic::semantic::model::{
     EffectiveNullability, ResolvedType, RowField, RowSchema, TypeKind, ValueType, ValueTypeKind,
@@ -97,7 +99,9 @@ pub const _PROJECT_BUILTIN_TYPE_NAMES: &[&str] = &[
     "Bytes",
     "Date",
     "Decimal",
+    "Duration",
     "Float",
+    "Instant",
     "Int",
     "Json",
     "Text",
@@ -763,14 +767,13 @@ pub fn _error(
 
 /// py: `_project/row_expression_type_facts.py:648`
 pub fn scalar_field_reference_leaves(ast: &Ast, expression: Expr) -> Vec<NameExprOrDottedNameExpr> {
-    match expression {
-        Expr::NameExpr(id) => vec![NameExprOrDottedNameExpr::NameExpr(id)],
-        Expr::DottedNameExpr(id) => vec![NameExprOrDottedNameExpr::DottedNameExpr(id)],
-        _ => child_expressions(ast, expression)
-            .into_iter()
-            .flat_map(|child| scalar_field_reference_leaves(ast, child))
-            .collect(),
-    }
+    expressions_below(ast, expression)
+        .filter_map(|node| match node {
+            Expr::NameExpr(id) => Some(NameExprOrDottedNameExpr::NameExpr(id)),
+            Expr::DottedNameExpr(id) => Some(NameExprOrDottedNameExpr::DottedNameExpr(id)),
+            _ => None,
+        })
+        .collect()
 }
 
 /// py: `_project/row_expression_type_facts.py:665`
@@ -783,14 +786,12 @@ pub fn scalar_read_types_within(
     let Some(read_types) = read_types.filter(|types| !types.is_empty()) else {
         return result;
     };
-    let mut pending = vec![expression];
-    while let Some(node) = pending.pop() {
+    for node in expressions_below(ast, expression) {
         if matches!(node, Expr::RelationScalarExpr(_))
             && let Some(typed) = read_types.get(&node)
         {
             result.insert(node, Arc::clone(typed));
         }
-        pending.extend(child_expressions(ast, node));
     }
     result
 }
@@ -809,7 +810,7 @@ pub fn project_row_field_to_semantic_value_type(
         resolved_type,
         nullability: _semantic_nullability(effective_nullability),
         kind: ValueTypeKind::Known,
-        digits: Default::default(),
+        digits: field.resolved_type.digits,
     })
 }
 
@@ -931,6 +932,17 @@ pub fn untyped_null_parts(
     untyped
 }
 
+/// A type for each part of an output that is only None. Nothing but a set operation reads that
+/// output, and it writes a NULL of its column's type, so any type does here.
+pub fn type_unread_none(value_types: &mut TypeMap) {
+    let some = _builtin_value_type("Bool", EffectiveNullability::Nullable);
+    for value in value_types.values_mut() {
+        if value.kind != ValueTypeKind::Known {
+            *value = Arc::clone(&some);
+        }
+    }
+}
+
 /// py: `_project/row_expression_type_facts.py:792`
 pub fn untyped_null_type(
     ast: &Ast,
@@ -980,6 +992,7 @@ pub fn untyped_null_type(
                 kind: ProjectResolvedTypeKind::Unknown,
                 symbol: None,
                 nested: None,
+                digits: Digits::default(),
             }),
             ProjectRowFieldNullability::Nullable,
         ));
@@ -1001,6 +1014,7 @@ pub fn untyped_null_type(
             kind: ProjectResolvedTypeKind::Builtin,
             symbol: None,
             nested: None,
+            digits: value_type.column_digits(),
         }),
         nullability,
     ))
@@ -1053,7 +1067,7 @@ pub fn project_row_schema_to_semantic_row_schema(
             nullability: _semantic_nullability(nullability),
             definition: field.field_def,
             elements,
-            digits: Default::default(),
+            digits: field.resolved_type.digits,
         })
     };
     let fields = input_schema
@@ -1119,6 +1133,15 @@ pub fn add_shape_typed_diagnostics(
     );
 }
 
+/// Drops each repeat of a diagnostic and gives the number left. A record and an `any(...)` within
+/// it hold the diagnostics of one failed call, and inference leaves each once, so what it adds
+/// starts at this number.
+pub(crate) fn each_diagnostic_once(diagnostics: &mut Vec<Arc<Diagnostic>>) -> usize {
+    let mut seen = std::collections::HashSet::new();
+    diagnostics.retain(|diagnostic| seen.insert(Arc::as_ptr(diagnostic)));
+    diagnostics.len()
+}
+
 /// py: `_project/row_expression_type_facts.py:956`
 pub fn merge_shape_typed_diagnostics(
     reported: &mut Vec<Arc<Diagnostic>>,
@@ -1150,6 +1173,7 @@ fn symbol_definition(definition: &SymbolDefinition) -> NodeId {
         SymbolDefinition::UnnestRelationDef(id) => id.raw(),
         SymbolDefinition::RelationshipTemplate(id) => id.raw(),
         SymbolDefinition::ConstantDef(id) => id.raw(),
+        SymbolDefinition::ModelDef(id) => id.raw(),
     }
 }
 

@@ -1,3 +1,125 @@
+diff --git a/src/arrow_interop/mod.rs b/src/arrow_interop/mod.rs
+index fd8eebe..f5e243d 100644
+--- a/src/arrow_interop/mod.rs
++++ b/src/arrow_interop/mod.rs
+@@ -18,4 +18,5 @@ pub(crate) const UUID_BYTE_WIDTH: i32 = 16;
+ 
+ pub use from_duckdb::{data_chunk_to_arrow, flat_vector_to_arrow_array};
+ pub use schema::{to_duckdb_logical_type, to_duckdb_logical_type_for_field, to_duckdb_type_id};
++pub(crate) use to_duckdb::record_batch_to_borrowing_data_chunk;
+ pub use to_duckdb::{WritableVector, record_batch_to_duckdb_data_chunk, write_arrow_array_to_vector};
+diff --git a/src/arrow_interop/to_duckdb.rs b/src/arrow_interop/to_duckdb.rs
+index fe1dc78..fdd2831 100644
+--- a/src/arrow_interop/to_duckdb.rs
++++ b/src/arrow_interop/to_duckdb.rs
+@@ -12,7 +12,10 @@ use arrow::{
+     datatypes::*,
+     record_batch::RecordBatch,
+ };
+-use libduckdb_sys::v1::duckdb_vector;
++use libduckdb_sys::v1::{
++    duckdb_string_t, duckdb_string_t__bindgen_ty_1, duckdb_string_t__bindgen_ty_1__bindgen_ty_1,
++    duckdb_string_t__bindgen_ty_1__bindgen_ty_2, duckdb_vector,
++};
+ use num::{ToPrimitive, cast::AsPrimitive};
+ 
+ use crate::{
+@@ -302,6 +305,78 @@ pub fn record_batch_to_duckdb_data_chunk(
+     Ok(())
+ }
+ 
++/// Like [`record_batch_to_duckdb_data_chunk`], but the strings and blobs of the chunk point into the `Utf8`,
++/// `Binary` (each also `Large`) and `FixedSizeBinary` columns of `batch`, as in DuckDB's own Arrow scan. The
++/// other function copies them into the vector's string heap, whose allocation counts against `memory_limit`
++/// and throws beyond it: a C++ exception, which aborts the process when it unwinds into Rust.
++///
++/// # Safety
++/// The buffers of `batch` must live, unchanged, as long as `chunk` and each vector that refers to its values.
++pub(crate) unsafe fn record_batch_to_borrowing_data_chunk(
++    batch: &RecordBatch,
++    chunk: &mut DataChunkHandle,
++) -> Result<(), Box<dyn std::error::Error>> {
++    assert_eq!(batch.num_columns(), chunk.num_columns());
++    for (i, col) in batch.columns().iter().enumerate() {
++        let mut slice = DataChunkHandleSlice::new(chunk, i);
++        let uuid = slice.flat_vector().logical_type().id() == LogicalTypeId::Uuid;
++        let out = &mut slice.flat_vector();
++        // SAFETY: the caller keeps the buffers, and these columns, but for a UUID, fill VARCHAR and BLOB vectors.
++        unsafe {
++            match col.data_type() {
++                DataType::Utf8 => borrow_values(col.as_string::<i32>().iter(), out)?,
++                DataType::LargeUtf8 => borrow_values(col.as_string::<i64>().iter(), out)?,
++                DataType::Binary => borrow_values(col.as_binary::<i32>().iter(), out)?,
++                DataType::LargeBinary => borrow_values(col.as_binary::<i64>().iter(), out)?,
++                DataType::FixedSizeBinary(_) if !uuid => borrow_values(col.as_fixed_size_binary().iter(), out)?,
++                _ => write_arrow_array_to_vector(col, &mut slice)?,
++            }
++        }
++    }
++    chunk.set_len(batch.num_rows());
++    Ok(())
++}
++
++/// Writes each value as DuckDB's `string_t`: its length, then its bytes up to 12, else the first 4 and a pointer
++/// to all of them.
++///
++/// # Safety
++/// The bytes must live, unchanged, as long as `out` and each vector that refers to its values, and `out` must
++/// hold `string_t`, as a VARCHAR and a BLOB vector do.
++unsafe fn borrow_values<'b, B: AsRef<[u8]> + ?Sized + 'b>(
++    values: impl ExactSizeIterator<Item = Option<&'b B>>,
++    out: &mut FlatVector<'_>,
++) -> Result<(), Box<dyn std::error::Error>> {
++    assert!(values.len() <= out.capacity());
++    for (i, value) in values.enumerate() {
++        let Some(bytes) = value.map(B::as_ref) else {
++            out.set_null(i);
++            continue;
++        };
++        let length = u32::try_from(bytes.len())?;
++        let value = if bytes.len() <= 12 {
++            let mut inlined = [0; 12];
++            for (to, from) in inlined.iter_mut().zip(bytes) {
++                *to = *from as _;
++            }
++            duckdb_string_t__bindgen_ty_1 {
++                inlined: duckdb_string_t__bindgen_ty_1__bindgen_ty_2 { length, inlined },
++            }
++        } else {
++            duckdb_string_t__bindgen_ty_1 {
++                pointer: duckdb_string_t__bindgen_ty_1__bindgen_ty_1 {
++                    length,
++                    prefix: [0, 1, 2, 3].map(|at| bytes[at] as _),
++                    ptr: bytes.as_ptr().cast_mut().cast(),
++                },
++            }
++        };
++        // SAFETY: `i` is below the vector's capacity.
++        unsafe { out.as_mut_ptr::<duckdb_string_t>().add(i).write(duckdb_string_t { value }) };
++    }
++    Ok(())
++}
++
+ fn primitive_array_to_flat_vector<T: ArrowPrimitiveType>(array: &PrimitiveArray<T>, out_vector: &mut FlatVector<'_>) {
+     // assert!(array.len() <= out_vector.capacity());
+     unsafe { out_vector.copy::<T::Native>(array.values()) };
+diff --git a/src/core/data_chunk.rs b/src/core/data_chunk.rs
+index 079d0b1..b4c081f 100644
+--- a/src/core/data_chunk.rs
++++ b/src/core/data_chunk.rs
+@@ -44,6 +44,12 @@ impl DataChunkHandle {
+         Self { ptr, owned: false }
+     }
+ 
++    /// Whether DuckDB owns the chunk, as it does the one that it passes to a callback.
++    #[cfg(feature = "vtab-arrow")]
++    pub(crate) fn is_unowned(&self) -> bool {
++        !self.owned
++    }
++
+     /// Create a new [DataChunkHandle] with the given [LogicalTypeHandle]s.
+     pub fn new(logical_types: &[LogicalTypeHandle]) -> Self {
+         let num_columns = logical_types.len();
 diff --git a/src/raw_statement.rs b/src/raw_statement.rs
 index 0cdd5cf..db4a4c6 100644
 --- a/src/raw_statement.rs
@@ -78,3 +200,35 @@ index 23406f3..e675013 100644
      /// Execute the prepared statement, returning a handle to the resulting
      /// vector of polars DataFrame.
      ///
+diff --git a/src/vtab/arrow/mod.rs b/src/vtab/arrow/mod.rs
+index c977503..a1c4bb3 100644
+--- a/src/vtab/arrow/mod.rs
++++ b/src/vtab/arrow/mod.rs
+@@ -152,6 +152,27 @@ impl VTab for ArrowVTab {
+     }
+ }
+ 
++impl<V: VTab<BindData = RecordBatch>> TableFunctionInfo<V> {
++    /// Writes `len` rows of the bound batch from row `offset` on, its columns `columns` only, to `output`, the
++    /// chunk of this call. The strings and blobs of the chunk point into the batch.
++    ///
++    /// # Panics
++    /// Panics if `output` is not a chunk that DuckDB passed to a callback, or has other columns.
++    pub fn write_bound_rows(
++        &self,
++        columns: &[usize],
++        offset: usize,
++        len: usize,
++        output: &mut DataChunkHandle,
++    ) -> Result<(), Box<dyn std::error::Error>> {
++        assert!(output.is_unowned());
++        let rows = self.get_bind_data().project(columns)?.slice(offset, len);
++        // SAFETY: DuckDB keeps the bind data, which nothing changes, in the statement's plan, longer than the
++        // chunks that run through it; what outlives a pipeline (a sink, a result) copies the values.
++        unsafe { record_batch_to_borrowing_data_chunk(&rows, output) }
++    }
++}
++
+ /// An Arrow [`RecordBatch`] registration for [`ArrowVTab`].
+ ///
+ /// Pass a reference as one element of a parameter list, such as

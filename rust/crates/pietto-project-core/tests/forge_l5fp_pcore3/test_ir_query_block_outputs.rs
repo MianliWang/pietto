@@ -32,7 +32,7 @@ use pietto_project_core::_project::project_joined_row_filter::build_project_join
 use pietto_project_core::_project::project_joined_windows::build_project_joined_window_stages;
 use pietto_project_core::py::{
     NameExprOrDottedNameExpr,
-    ProjectModuleOrderReferenceFactOrProjectScalarReferenceResolutionEtc47d45b as Resolution,
+    ProjectModuleExpressionReferenceFactOrProjectScalarReferenceResolutionEtc47d45b as Resolution,
 };
 use pyvalue::PyError;
 

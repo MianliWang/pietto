@@ -18,7 +18,7 @@ CONFIG = 'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n'
 # How a hint names the single file as a way past what a project refuses.
 SINGLE_FILE = (
     "emit from a single file, unless the source uses a form that it refuses, such as"
-    " an imported name, a header parameter or a set operation"
+    " an imported name, a header parameter or `in` a relation"
 )
 # What a hint adds for a query with header parameters and something that no `let` block holds.
 BESIDE_BLOCKS = (
@@ -120,9 +120,7 @@ VARIANTS = {
         "result_null_label",
         "let_bind",
         # Decimal, Date and Timestamp, then UUID, header
-        # parameters over the Q1 meaning sources (PostgreSQL; MySQL refuses
-        # them: `date_of(ratio) == day` and `unset is None` sit outside the
-        # MySQL typed cells).
+        # parameters over the Q1 meaning sources.
         "typed_timestamp",
         "typed_uuid",
     ),
@@ -256,6 +254,7 @@ VARIANTS = {
         "two_column_intersect_distinct",
         "two_column_except_all",
         "renamed_labels_union_all",
+        "sizes_and_none",
     ),
     "S_set_domains": (
         "text_union_distinct",
@@ -292,7 +291,6 @@ VARIANTS = {
     ),
     "S_set_literals": ("preserve", "bind"),
     "V_set_blocked": (
-        "physical_mismatch",
         "float_intersect_all",
         "arity_mismatch",
         "type_mismatch",
@@ -498,39 +496,6 @@ MYSQL_SPREAD_FUNCTIONS = {
     "VAR_POP(": "pvariance",
     "STDDEV_POP(": "pstdev",
 }
-MYSQL_GLOBAL_CELL_ROLES = (
-    "with",
-    "cte_name",
-    "cte_columns_open",
-    "terminal_column",
-    "cte_body_open",
-    "select",
-    "aggregate_open",
-    "value_scope",
-    "value_qualifier",
-    "value_column",
-    "aggregate_close",
-    "alias",
-    "label",
-    "from",
-    "relation",
-    "alias",
-    "relation_scope",
-    "cte_body_close",
-    "with_body",
-    "select",
-    "result_scope",
-    "result_qualifier",
-    "result_column",
-    "alias",
-    "label",
-    "from",
-    "stage_reference",
-    "alias",
-    "stage_scope",
-    "reference",
-    "aggregate",
-)
 WINDOW_NUMERIC_AGGREGATES = frozenset({"sum", "avg", "min", "max", "count"})
 WINDOW_SPELLINGS = {
     **{name.upper() + "(": name for name in WINDOW_NUMERIC_AGGREGATES},
@@ -557,6 +522,22 @@ SIGNED_BITS = {
     "my_bigint": 64,
     "my_signed_int": 64,
 }
+
+
+def never_none(column) -> bool:
+    """Whether a carried column is never None: its realization says it, or for a
+    computed value, whose realization says nothing, its producer's proof."""
+    nullable = column["realization"]["nullable"]
+    return nullable is False or nullable is None and column.get("proof", False)
+
+
+def holds_its_row(frame) -> bool:
+    """Whether the frame of each row, as SQL spells it, holds that row."""
+    return frame is None or (
+        (frame["start"] == "0 FOLLOWING" or not frame["start"].endswith("FOLLOWING"))
+        and (frame["end"] == "0 PRECEDING" or not frame["end"].endswith("PRECEDING"))
+        and frame["exclusion"] not in {" EXCLUDE CURRENT ROW", " EXCLUDE GROUP"}
+    )
 
 
 def range_thresholds_exact(realization, direction, offsets):
@@ -586,6 +567,16 @@ def range_thresholds_exact(realization, direction, offsets):
 GROUPING_TAGS = frozenset(
     {"Int", "Bool", "Text", "Decimal", "Timestamp", "Date", "UUID", "Float"}
 )
+# The types of a key and of a comparison that MySQL may be kept from answering from an index.
+HIDDEN_KEYS = frozenset({"Int", "Decimal"})
+HIDDEN_COMPARISONS = HIDDEN_KEYS | {
+    "Date",
+    "Timestamp",
+    "Instant",
+    "Text",
+    "UUID",
+    "Bool",
+}
 FINITE_FLOAT = {"kind": "finite_float", "format": "binary64"}
 
 
@@ -760,6 +751,7 @@ def fixture(target, case="G_emission_table_bag", variant="bag"):
     text: Text
     money: Decimal(9, 2)
     ratio: Float
+    id_key = unique(id)
 source rows: Row = {target}.table("opaque.locator.not.sql")
 {kind} result:
     from rows
@@ -1187,7 +1179,7 @@ def scalar_words_world(target, body, policy="preserve_literals"):
         field["ordinal"] = ordinal
     source["selector"]["name"] = "words"
     header = (
-        "shape Word:\n    id: Int\n    text: Text\n    ntext: Text | None\n"
+        "shape Word:\n    id: Int\n    text: Text\n    ntext: Text | None\n    id_key = unique(id)\n"
         f'source words: Word = {target}.table("opaque.locator.not.sql")\n'
     )
     return header + body, encoded(contract).decode()
@@ -1220,7 +1212,7 @@ def scalar_pair_world(target, body, policy="preserve_literals"):
         sources.append(source)
     contract["sources"] = sources
     header = (
-        "shape Row:\n    id: Int\n    key: Int | None\n    label: Text | None\n"
+        "shape Row:\n    id: Int\n    key: Int | None\n    id_key = unique(id)\n    label: Text | None\n"
         "    row_key = unique(id)\n"
         f'source lhs: Row = {target}.table("lhs.locator.not.sql")\n'
         f'source rhs: Row = {target}.table("rhs.locator.not.sql")\n'
@@ -1469,11 +1461,15 @@ LPAD_NOW_CASES = {
         _PRESERVE,
         _rows("id", f"p = {_L}", tail="    order by p\n"),
     ),
-    "limit_only": ("rows", _PRESERVE, _rows("id", f"p = {_L}", tail="    limit 2\n")),
+    "limit_only": (
+        "rows",
+        _PRESERVE,
+        _rows("id", f"p = {_L}", tail="    order by id\n    limit 2\n"),
+    ),
     "limit_only_now": (
         "rows",
         _PRESERVE,
-        _rows("id", "t = now()", tail="    limit 2\n"),
+        _rows("id", "t = now()", tail="    order by id\n    limit 2\n"),
     ),
     "distinct": (
         "rows",
@@ -1946,9 +1942,7 @@ def metamorphic_fixture(target, variant):
         source["relation"]["name"] = "phase66_rows"
         source["fields"] = source["fields"][:1]
         source["fields"][0]["column"] = "id"
-        header = (
-            f'shape One:\n    id: Int\nsource rows: One = {target}.table("opaque")\n'
-        )
+        header = f'shape One:\n    id: Int\n    id_key = unique(id)\nsource rows: One = {target}.table("opaque")\n'
     return {
         "source": header + METAMORPHIC_BODIES[variant],
         "contract": encoded(contract).decode(),
@@ -2028,13 +2022,13 @@ def fixed_fixture(target, case, variant):
             "True",
             "False",
             "1",
-            "1.0",
+            "Float(1.0)",
             "0",
             "+2",
             "-2",
-            "+0.0",
-            "-0.0",
-            "-1.5",
+            "+Float(0.0)",
+            "-Float(0.0)",
+            "-Float(1.5)",
             "9007199254740993",
             "17",
             "17",
@@ -2058,7 +2052,7 @@ def fixed_fixture(target, case, variant):
         neighbor
         base = 17
         unused = True
-        zero = -0.0
+        zero = -Float(0.0)
 """
         second = """table second:
     from first
@@ -2067,7 +2061,7 @@ def fixed_fixture(target, case, variant):
         neighbor
         renamed = base
         repeated = base
-        ratio = 1.5
+        ratio = Float(1.5)
         zero
 """
         final = """query result:
@@ -2702,6 +2696,7 @@ def mysql_analytics(variant):
     qty: Int | None
     flag: Bool | None
     text: Text
+    id_key = unique(id)
 source rows: Row = mysql.table("phase66.analytics")
 query result:
     from rows
@@ -2761,6 +2756,7 @@ query result:
     g: Int
     amount: Int | None
     ratio: Float | None
+    id_key = unique(id)
 source rows: Row = mysql.table("phase66.measures")
 query result:
     from rows
@@ -2778,7 +2774,8 @@ query result:
             "numeric_signed_bound": "g == 1 or g == 2",
             "numeric_sums_bound": "g == 1 or g == 2",
             "numeric_abs_overflow": "id == 1",
-            "numeric_key_overflow": "id == 2",
+            # MySQL computes no key of a window over one row.
+            "numeric_key_overflow": "id < 3",
             "numeric_sum_overflow": "g == 3",
             "numeric_negated_overflow": "g == 3",
         }[variant]
@@ -2961,7 +2958,8 @@ def mysql_arithmetic(policy: str):
 
 
 def mysql_equality(variant: str):
-    """An equality of a Decimal(12, 0) and a Decimal(12, 2) that MySQL reads by a hash join."""
+    """An equality of a Decimal(12, 0) and a Decimal(12, 2) that MySQL reads by a hash join, or
+    `key`: of the Int key of a table and of a stored relation with a bound Decimal."""
     form, _, stored = variant.partition("_")
     source, contract = mysql_decimal_sum(12, 2, relation="equality_" + stored)
     fields = contract["sources"][0]["fields"]
@@ -2990,8 +2988,32 @@ def mysql_equality(variant: str):
         partner = id
     order by id
 """,
+        "key": """    let some:
+        from rows
+        select id
+        order by id
+        limit 3
+    from rows
+    let keyed = rows
+    let held = some
+    let found = some
+    left join keyed on keyed.id == near
+    left join held on held.id == near
+    inner join found on found.id == same
+    where rows.id in (same,) or rows.id == near
+    select:
+        id = rows.id
+        partner = found.id
+        rounded = coalesce(keyed.id, held.id)
+""",
     }[form]
     head = source.partition("    from rows\n")[0]
+    if form == "key":
+        contract["environment"].append(
+            dict(key="parameter_protocol", scope="statement", value="mysql_prepared")
+        )
+        typed = "(near: Decimal(12, 2), same: Decimal(12, 2)):"
+        head = head.replace("query result:", "query result" + typed)
     return head + body, contract
 
 
@@ -3013,8 +3035,8 @@ def mysql_rounding(policy: str):
         tens = round(money, -1)
         cents = round(money, 30)
         nearest = round(ratio)
-        lower_tie = round(-2.5)
-        upper_tie = round(+3.5)
+        lower_tie = round(Float(-2.5))
+        upper_tie = round(Float(3.5))
     order by id
 """
     return source.replace("    select total = sum(money)\n", body), contract
@@ -3608,25 +3630,6 @@ def mysql_values_only(variant):
     select id, label
     order by id
 """,
-        # MySQL 8.4 numbers the tied rows in another order for each read that it computes.
-        "tied_twice": "table base:\n    values(id: Int, tie: Int, part: Int):\n"
-        + "".join(f"        {n}, {n * n % 7 % 2}, {n % 5 % 2}\n" for n in range(24))
-        + """table tied:
-    from base
-    select:
-        id
-        part
-        n = row_number() window(partition by part order by tie)
-        total = sum(part) window(partition by part)
-query result:
-    from tied
-    let again = tied
-    left join again on again.id == tied.id
-    where tied.part == 1
-    select:
-        id = tied.id
-        same = tied.n == again.n
-""",
     }
     contract = json.loads(parameterized_fixture("mysql", bodies[variant])["contract"])
     contract["sources"] = []
@@ -3801,6 +3804,7 @@ def membership_fixture(target, variant):
 COLLECT_HEADER = """shape Customer:
     id: Int
     name: Text
+    id_key = unique(id)
 shape Order:
     id: Int
     customer_id: Int | None
@@ -3809,9 +3813,11 @@ shape Order:
     note: Text | None
     price: Decimal(9, 2) | None
     small: Int | None
+    id_key = unique(id)
 shape Payment:
     id: Int
     customer_id: Int | None
+    id_key = unique(id)
 source customers: Customer = {target}.table("customers")
 source orders: Order = {target}.table("orders")
 source payments: Payment = {target}.table("payments")
@@ -3865,7 +3871,7 @@ COLLECT_BODIES = {
         [_captured_let("top", "orders", ["v"], ["v desc"], limit=2)], ["top"]
     ),
     "ties": _collect_query(
-        [_closed_let("tied", ["id", "k"], ["k"], limit=3)], ["tied"]
+        [_closed_let("tied", ["id", "k"], ["k", "id"], limit=3)], ["tied"]
     ),
     "hidden_nullable_key": _collect_query(
         [
@@ -3937,11 +3943,13 @@ def retained_collection_fixture(target, variant):
     parent = f"""shape Row:
     id: Int
     other: Int | None
+    id_key = unique(id)
 shape Order:
     id: Int
     customer_id: Int
     total: Int
     created_at: Int
+    id_key = unique(id)
 source rows: Row = {target}.table("rows")
 source orders: Order = {target}.table("orders")
 query parent:
@@ -4336,9 +4344,7 @@ def window_fixture(target, case, variant):
         # G8: the same selected/hidden QUALIFY decides outer membership.
         # Both sources read only id from the unchanged four physical rows.
         contract["sources"][0]["fields"] = contract["sources"][0]["fields"][:1]
-        header = (
-            f'shape One:\n    id: Int\nsource rows: One = {target}.table("opaque")\n'
-        )
+        header = f'shape One:\n    id: Int\n    id_key = unique(id)\nsource rows: One = {target}.table("opaque")\n'
         negation = "" if variant == "selected" else "not "
         body = body.replace("query result:", "table ranked:", 1) + (
             "query result:\n    from rows\n"
@@ -4357,7 +4363,7 @@ def window_fixture(target, case, variant):
             "domain": {"kind": "int_range", "min": "0", "max": "5"},
         }
         header = (
-            "shape One:\n    id: Int\n"
+            "shape One:\n    id: Int\n    id_key = unique(id)\n"
             f'source rows: One = {target}.table("opaque")\n'
             "table input:\n    from rows\n    select:\n        id\n        one = 1\n"
         )
@@ -4664,6 +4670,14 @@ SET_BODIES = {
         "table b:\n    from sb\n    select:\n        n = key\n        s = label\n"
         "query result:\n    union all:\n        from a\n        from b\n",
     ),
+    ("S_set_positions", "sizes_and_none"): (
+        ("sa",),
+        "table a:\n    from sa\n    select:\n        k = key\n"
+        "        m = Decimal(value, 10, 2)\n        t = None\n"
+        "table b:\n    from sa\n    select:\n        k = key\n        m = value\n"
+        "        t = label\n"
+        "query result:\n    union all:\n        from a\n        from b\n",
+    ),
     ("S_set_domains", "text_union_distinct"): (
         (),
         "table a:\n    from rows\n    select:\n        t = text\n"
@@ -4786,12 +4800,6 @@ SET_BODIES = {
         (),
         "table lit:\n    from rows\n    select:\n        k = id\n        m = 1\n"
         "query result:\n    union all:\n        from lit\n        from lit\n",
-    ),
-    ("V_set_blocked", "physical_mismatch"): (
-        ("second",),
-        "table a:\n    from rows\n    select:\n        k = id\n"
-        "table b:\n    from second\n    select:\n        k = id\n"
-        "query result:\n    union all:\n        from a\n        from b\n",
     ),
     ("V_set_blocked", "float_intersect_all"): (
         (),
@@ -4919,19 +4927,6 @@ def set_fixture(target, case, variant):
             else "lower_case_table_names=0",
         }
     )
-    if sources == ("second",):
-        # A second physical relation whose Int field is a narrower valid
-        # representation: each operand is admitted alone, the pair is not.
-        second = deepcopy(contract["sources"][0])
-        second["selector"]["name"] = "second"
-        second["relation"]["name"] = "p0"
-        second["fields"][0]["representation"] = {
-            "storage": {"kind": "pg_int4" if target == "postgres" else "my_int"},
-            "nullable": False,
-            "domain": {"kind": "int_range", "min": "-2147483648", "max": "2147483647"},
-        }
-        contract["sources"].append(second)
-        header += f'source second: Row = {target}.table("second.locator.not.sql")\n'
     if variant == "bind":
         contract["environment"].append(
             {
@@ -5064,7 +5059,7 @@ FLOAT_BODIES = {
         for name, direction, limit in (
             ("fo_ascending", "", ""),
             ("fo_descending", " desc", ""),
-            ("fo_limit", "", "    limit 2\n"),
+            ("fo_limit", "", "        id\n    limit 2\n"),
         )
     },
     "fd_rows": (
@@ -5121,7 +5116,7 @@ FLOAT_BODIES = {
     ),
     "fg_signed_let": (
         (),
-        "query result:\n    from rows\n    let k = -0.0 if id > 1 else 0.0\n"
+        "query result:\n    from rows\n    let k = -Float(0.0) if id > 1 else Float(0.0)\n"
         "    group by:\n        k\n    select:\n        k\n        n = count()\n",
     ),
     "fg_widened": (
@@ -5534,6 +5529,7 @@ def corrective_fixture(target, case, variant):
         header = (
             "shape Keyed:\n    key: Int | None\n    value: Int | None\n"
             "    rid: Int\n"
+            "    rid_key = unique(rid)\n"
             f'source agg: Keyed = {target}.table("aggregate.locator.not.sql")\n'
         )
         sources = [
@@ -5592,7 +5588,7 @@ def corrective_fixture(target, case, variant):
         ]
     else:
         header = (
-            "shape One:\n    id: Int\n"
+            "shape One:\n    id: Int\n    id_key = unique(id)\n"
             f'source rows: One = {target}.table("row.domain.locator.not.sql")\n'
         )
         width = 16 if variant == "partitioned_root" else 64
@@ -5667,6 +5663,7 @@ def join_fixture(target, case, variant):
 JOIN_WITNESS_HEADER = """shape Row:
     id: Int
     key: Int | None
+    id_key = unique(id)
 source lhs: Row = {target}.table("lhs")
 source rhs: Row = {target}.table("rhs")
 """
@@ -5730,6 +5727,7 @@ def join_witness(target, body, *, link=False, policy="preserve_literals", module
 LABELLED_HEADER = """shape Row:
     id: Int
     key: Int | None
+    id_key = unique(id)
     label: Text | None
     row_key = unique(id)
 source lhs: Row = {target}.table("lhs")
@@ -5821,7 +5819,7 @@ PER_TARGET_STATUS = {
     # R15 admits GROUPS and its exclusion on PostgreSQL only; MySQL keeps a
     # typed blocker and is never given an emulation.
     ("A_window_groups", "exclude"): {"postgres": "VERIFIED", "mysql": "BLOCKED"},
-    # S02: a direct sum of a nullable BIGINT field is a MySQL cell.
+    # MySQL checks the total of any Int sum.
     ("V_aggregate_blocked", "sum_direct"): {
         "postgres": "VERIFIED",
         "mysql": "VERIFIED",
@@ -5852,7 +5850,7 @@ PER_TARGET_STATUS = {
     },
     ("V_aggregate_blocked", "sum_hidden_right"): {
         "postgres": "VERIFIED",
-        "mysql": "BLOCKED",
+        "mysql": "VERIFIED",
     },
     # D70.05: generate_series is PostgreSQL only, alone or joined.
     ("Q_table_function_series", "ascending"): {
@@ -6103,6 +6101,7 @@ def temporal_project(
             f"    {name}: {kind}{' | None' if nullable else ''}\n"
             for name, kind, nullable in fields
         )
+        + ("    row_key = unique(id)\n" if any(f[0] == "id" for f in fields) else "")
         + f'source rows: Row = {target}.table("opaque.locator.not.sql")\n'
         + entry
         + "\n"

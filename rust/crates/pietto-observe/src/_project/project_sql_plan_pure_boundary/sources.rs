@@ -92,6 +92,21 @@ fn ints(cx: &Cx<'_>, refs: &[O], name: &str) -> P<Vec<PInt>> {
     refs.iter().map(|r| cx.g(r, name)?.int()).collect()
 }
 
+/// Whether one of the several grouping `sets` over `keys` keys has none: each of them comes once, with
+/// places of keys in rising order, and each key is in one.
+fn grouping_sets(sets: &O, keys: usize) -> P<bool> {
+    let mut seen: Vec<Vec<PInt>> = Vec::new();
+    for set in sets.items()?.iter() {
+        let places = set.items()?.iter().map(O::int).collect::<P<Vec<_>>>()?;
+        req(places.windows(2).all(|pair| pair[0] < pair[1]) && !seen.contains(&places))?;
+        seen.push(places);
+    }
+    let held = |place: usize| seen.iter().any(|set| set.contains(&PInt::of(place)));
+    let known = |place: &PInt| PInt::of(0) <= *place && *place < PInt::of(keys);
+    req(seen.len() > 1 && (0..keys).all(held) && seen.iter().flatten().all(known))?;
+    Ok(seen.iter().any(Vec::is_empty))
+}
+
 #[allow(clippy::too_many_lines)]
 pub(super) fn rest(cx: &Cx<'_>, s: &Shared<'_>) -> P<()> {
     let (p, primary) = (s.p, &s.primary);
@@ -122,7 +137,10 @@ pub(super) fn rest(cx: &Cx<'_>, s: &Shared<'_>) -> P<()> {
         let item = cx.f(r)?;
         let authority = cx.f(item.at("authority")?)?;
         req(item.at("mode")? == authority.at("mode")?)?;
-        let empty = if item.at("mode")?.is("global") { "one_global_row" } else { "no_groups" };
+        let sets = item.get("sets");
+        let set_of_no_key = !sets.none() && grouping_sets(sets, item.at("keys")?.size()?)?;
+        req(sets.none() || item.at("mode")?.is("grouped"))?;
+        let empty = if item.at("mode")?.is("global") || set_of_no_key { "one_global_row" } else { "no_groups" };
         req(item.at("empty_input")?.is(empty))?;
         req(O::tup(column(cx, group(&s.aggregate_groups, item.at("ref")?), "ref")?) == *item.at("aggregates")?)?;
         req(O::tup(column(cx, group(&s.group_key_groups, item.at("ref")?), "ref")?) == *item.at("keys")?)?;
@@ -130,6 +148,13 @@ pub(super) fn rest(cx: &Cx<'_>, s: &Shared<'_>) -> P<()> {
             let refs = item.at(name)?.items()?;
             Ok(O::tup(refs.iter().map(|r| cx.g(pr(primary, r)?, "source").cloned()).collect::<P<_>>()?))
         };
+        for output in authority.at("outputs")?.items()?.iter() {
+            let output = cx.f(output)?;
+            for name in ["fact", "aggregate_fact", "composition"] {
+                let fact = output.get(name);
+                req(fact.none() || cx.g(fact, "grouped")?.truthy() == item.at("mode")?.is("grouped"))?;
+            }
+        }
         req(sources("keys")? == *authority.at("keys")?)?;
         req(sources("aggregates")? == *authority.at("aggregates")?)?;
         req(O::tup(column(cx, group(&s.risk_groups, item.at("ref")?), "source")?) == *authority.at("risks")?)?;

@@ -133,7 +133,10 @@ impl<'a> Tokens<'a> {
                     false,
                 )?;
                 let decoded = decode_literal(&token, tag, family)?;
-                if !parameters::same_value(&decoded, &literal.value).map_err(|_| "TypeError")? {
+                if !parameters::same_value(&decoded, &literal.value).map_err(|_| "TypeError")?
+                    || decimals::literal_digits(&decoded)
+                        != decimals::literal_digits(&literal.value)
+                {
                     return Err("ValueError: literal payload mismatch");
                 }
             }
@@ -143,6 +146,10 @@ impl<'a> Tokens<'a> {
             let subject = RenderSubject::from(node.original().r#ref());
             let (role, close) = match node {
                 ValueNode::SQLUnary(_) => ("unary", ")".to_owned()),
+                ValueNode::SQLAnchor(_) if tag == "Decimal" => {
+                    let close = decimals::leaf_close(family, leaf);
+                    ("anchor", close.ok_or("ValueError: decimal digits")?)
+                }
                 ValueNode::SQLAnchor(anchor) => {
                     let sql_type = parameters::SQL_TYPES
                         .iter()
@@ -193,6 +200,17 @@ fn decode_literal(token: &str, tag: &str, family: &str) -> Check<PyValue> {
                 .map(PyValue::Int)
                 .map_err(|_| "ValueError")
         }
+        "Decimal" => {
+            let digits = token.strip_prefix('-').unwrap_or(token);
+            let (whole, places) = digits.split_once('.').unwrap_or((digits, "0"));
+            let canonical = ([whole, places].iter())
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+                && (whole == "0" || !whole.starts_with('0'));
+            pyvalue::decimal::PyDecimal::from_literal(token)
+                .filter(|_| canonical)
+                .map(|value| PyValue::Decimal(parameters::DecimalValue::Finite(value)))
+                .ok_or("ValueError: decimal literal token")
+        }
         "Float" => {
             let spelling = if family == "postgres" {
                 token
@@ -219,6 +237,11 @@ fn decode_literal(token: &str, tag: &str, family: &str) -> Check<PyValue> {
             parameters::parameter_value(tag, &PyValue::Str(pyvalue::PyStr::from(text)))
                 .map_err(|_| "ValueError")
         }
+        _ if let Some(text) = quoted(token, family) => {
+            let text =
+                (plain_literal(text).then_some(text)).ok_or("ValueError: plain text literal")?;
+            Ok(PyValue::Str(pyvalue::PyStr::from(text)))
+        }
         _ if family == "postgres" => {
             let body = token
                 .strip_prefix("E'")
@@ -239,8 +262,7 @@ fn decode_literal(token: &str, tag: &str, family: &str) -> Check<PyValue> {
                 }
                 decoded.push((chunk[1] - b'0') * 64 + (chunk[2] - b'0') * 8 + (chunk[3] - b'0'));
             }
-            let text = String::from_utf8(decoded).map_err(|_| "UnicodeError")?;
-            Ok(PyValue::Str(pyvalue::PyStr::from(text.as_str())))
+            escaped_text(decoded)
         }
         _ => {
             let body = token
@@ -268,10 +290,38 @@ fn decode_literal(token: &str, tag: &str, family: &str) -> Check<PyValue> {
                     nibble(pair[0]) * 16 + nibble(pair[1])
                 })
                 .collect();
-            let text = String::from_utf8(decoded).map_err(|_| "UnicodeError")?;
-            Ok(PyValue::Str(pyvalue::PyStr::from(text.as_str())))
+            escaped_text(decoded)
         }
     }
+}
+
+/// What stands between the quotes of a text that is not escaped. A MySQL one that differs from
+/// another in case or in the spaces at its end alone is binary: MySQL compares the literals of two
+/// expressions of a statement under its connection's collation.
+fn quoted<'a>(token: &'a str, family: &str) -> Option<&'a str> {
+    let binary = token.strip_prefix("_binary");
+    let text = (binary.unwrap_or(token).strip_prefix('\'')?).strip_suffix('\'')?;
+    let folds = |c: char| c.is_ascii_lowercase() || c.is_ascii_uppercase();
+    let twins = family == "mysql" && (text.contains(folds) || text.ends_with(' '));
+    (binary.is_some() == twins).then_some(text)
+}
+
+/// Whether every character of a text means itself to all that reads SQL: a letter, a digit, a
+/// space or one of `_-.,/+()&#=`.
+fn plain_literal(text: &str) -> bool {
+    text.chars().all(|c| {
+        matches!(c, 'a'..='z' | 'A'..='Z' | '0'..='9' | ' ' | '_' | '-' | '.' | ',' | '/')
+            || matches!(c, '+' | '(' | ')' | '&' | '#' | '=')
+    })
+}
+
+/// The text of a literal that is written by its bytes, which is none that could stand plainly.
+fn escaped_text(bytes: Vec<u8>) -> Check<PyValue> {
+    let text = String::from_utf8(bytes).map_err(|_| "UnicodeError")?;
+    if plain_literal(&text) {
+        return Err("ValueError: escaped plain text");
+    }
+    Ok(PyValue::Str(pyvalue::PyStr::from(text.as_str())))
 }
 
 /// `leaf.original.use.slot` of a bound literal leaf, or `leaf.original.parameter` of a

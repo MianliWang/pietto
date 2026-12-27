@@ -23,7 +23,7 @@ import pietto.cli as cli
         (
             "mysql",
             "mysql.table",
-            "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    COUNT(*) AS `total`\nFROM `orders`\nWHERE `status` = 'paid'\n",
+            "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    COUNT(*) AS `total`\nFROM `orders`\nWHERE `status` = 'paid' COLLATE utf8mb4_0900_bin\n",
         ),
     ],
 )

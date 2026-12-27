@@ -246,6 +246,7 @@ fn observation(value: &Value) -> ProducerObservation {
             collation: "C".into(),
             padding: "NO PAD".into(),
             storage_length: opt_int(&items(t)[1]),
+            labels: None,
         }),
     };
     o.decimal = decimal(field(value, "decimal"));
@@ -376,4 +377,65 @@ fn arrow_value_laws_match_oracle() {
     eprintln!("arrow value laws: {equal} / {total} equal");
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     assert!(total > 0);
+}
+
+/// A `Duration` arrives as a count of microseconds no longer than the longest one, either way.
+#[test]
+fn a_duration_is_held_to_its_range() {
+    let mut observation = ProducerObservation::new(0, "v", "postgres", "pg_int8");
+    observation.domain = "duration".to_owned();
+    let bound = Leaf {
+        kind: "Duration",
+        nullable: true,
+        observation: &observation,
+    };
+    let most = 999_999_999_999_999_999_i64;
+    for (value, held) in [
+        (V::Int(PyInt::from(most)), true),
+        (V::Int(PyInt::from(-most)), true),
+        (V::Int(PyInt::from(most + 1)), false),
+        (V::Int(PyInt::from(-most - 1)), false),
+        (V::Bool(true), false),
+        (V::None, true),
+    ] {
+        for logical in [false, true] {
+            match _value(&value, &bound, logical) {
+                Ok(given) => assert!(held && encode(&given) == encode(&value)),
+                Err(Raise::Result(error)) => {
+                    assert_eq!((held, &*error.category), (false, "VALUE_DOMAIN"))
+                }
+                Err(_) => panic!("another error"),
+            }
+        }
+    }
+}
+
+/// The text of an `enum` is one of its labels: MySQL stores `''` for a text that is none of them.
+#[test]
+fn a_text_that_is_no_label_is_refused() {
+    let mut observation = ProducerObservation::new(0, "v", "mysql", "my_utf8mb4_text");
+    observation.domain = "text".to_owned();
+    observation.text = Some(TextObservation {
+        max_characters: Some(5),
+        encoding: "utf8mb4".into(),
+        collation: "utf8mb4_0900_bin".into(),
+        padding: "NO PAD".into(),
+        storage_length: None,
+        labels: Some(vec!["sad".to_owned(), "ok".to_owned()]),
+    });
+    let bound = Leaf {
+        kind: "Text",
+        nullable: true,
+        observation: &observation,
+    };
+    for (text, held) in [("ok", true), ("", false), ("OK", false), ("happy", false)] {
+        let value = V::Str(PyStr::from(text));
+        match _value(&value, &bound, false) {
+            Ok(given) => assert!(held && encode(&given) == encode(&value), "{text}"),
+            Err(Raise::Result(error)) => {
+                assert_eq!((held, &*error.category), (false, "VALUE_DOMAIN"), "{text}")
+            }
+            Err(_) => panic!("another error"),
+        }
+    }
 }

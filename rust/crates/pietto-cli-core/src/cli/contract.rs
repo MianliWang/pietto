@@ -16,8 +16,12 @@ use pietto_contract::columnar::{self, Format};
 use pietto_contract::{catalog, check, dbt, draft, dump, inventory, project, snapshot};
 use pietto_diag::errors::Diagnostic;
 use pietto_emit::_project::project_sql_emission::EmissionOutcome;
+use pietto_emit::_project::project_sql_emission_contract::MAX_INPUT_BYTES;
+use pietto_project_base::_project::path_trust::{_open_pinned_file, ProjectPinnedRoot};
+use pietto_project_core::_project::model::ProjectConfig;
+use pietto_project_core::_project::module_carrier::ProjectCompilationMode;
 use pyvalue::PyStr;
-use pyvalue::json::{DumpsOptions, Key, Value};
+use pyvalue::json::Value;
 
 use super::{
     _EXIT_DIAGNOSTIC_ERROR, _EXIT_USAGE_ERROR, _render_diagnostics, _write_stderr, _write_stdout,
@@ -132,14 +136,15 @@ pub(super) fn configure(parser: &mut ArgumentParser, columns: i64) {
 }
 
 /// An input error: CLI JSON's `{"kind", "message", "path"}`.
-struct Failure {
-    kind: String,
-    message: String,
-    path: Option<String>,
+#[derive(Clone)]
+pub(super) struct Failure {
+    pub(super) kind: String,
+    pub(super) message: String,
+    pub(super) path: Option<String>,
 }
 
 impl Failure {
-    fn new(kind: &str, message: impl Into<String>, path: Option<&str>) -> Self {
+    pub(super) fn new(kind: &str, message: impl Into<String>, path: Option<&str>) -> Self {
         Self {
             kind: kind.to_owned(),
             message: message.into(),
@@ -147,7 +152,7 @@ impl Failure {
         }
     }
 
-    fn json(&self) -> Value {
+    pub(super) fn json(&self) -> Value {
         json_object([
             ("kind", json_str(self.kind.as_str())),
             ("message", json_str(self.message.as_str())),
@@ -157,9 +162,9 @@ impl Failure {
 }
 
 /// What a command could not get past: input errors, or the project's diagnostics.
-struct Stop {
-    errors: Vec<Failure>,
-    diagnostics: Vec<Arc<Diagnostic>>,
+pub(super) struct Stop {
+    pub(super) errors: Vec<Failure>,
+    pub(super) diagnostics: Vec<Arc<Diagnostic>>,
 }
 
 impl From<Failure> for Stop {
@@ -249,8 +254,12 @@ fn usage(command: &str, message: &str) -> Out<i64> {
 
 /// A file outside the project: at most `limit` bytes.
 fn read_input(path: &str, limit: usize) -> Result<Vec<u8>, Failure> {
+    read_opened(std::fs::File::open(path).ok(), path, limit)
+}
+
+fn read_opened(file: Option<std::fs::File>, path: &str, limit: usize) -> Result<Vec<u8>, Failure> {
     let fail = |message: &str| Failure::new("snapshot_format_mismatch", message, Some(path));
-    let file = std::fs::File::open(path).map_err(|_| fail("The file could not be opened."))?;
+    let file = file.ok_or_else(|| fail("The file could not be opened."))?;
     if !file.metadata().is_ok_and(|m| m.is_file()) {
         return Err(fail("The path is not a regular file."));
     }
@@ -262,9 +271,31 @@ fn read_input(path: &str, limit: usize) -> Result<Vec<u8>, Failure> {
 }
 
 fn read_snapshot(path: &str, dialect: Option<&str>) -> Result<snapshot::Snapshot, Failure> {
-    let data = read_input(path, snapshot::MAX_BYTES)?;
-    snapshot::read_snapshot(&data, dialect)
+    snapshot_of(&read_input(path, snapshot::MAX_BYTES)?, path, dialect)
+}
+
+fn snapshot_of(
+    data: &[u8],
+    path: &str,
+    dialect: Option<&str>,
+) -> Result<snapshot::Snapshot, Failure> {
+    snapshot::read_snapshot(data, dialect)
         .map_err(|error| Failure::new(error.kind(), error.message(), Some(path)))
+}
+
+/// The snapshot `name` that `[contract.FAMILY]` of the project at `pinned` names, read as the
+/// editor reads it: beneath the pinned root and through no link.
+pub(super) fn configured_snapshot(
+    pinned: &Arc<ProjectPinnedRoot>,
+    name: &str,
+    family: &str,
+) -> Result<snapshot::Snapshot, Failure> {
+    let file = _open_pinned_file(pinned, &pinned.canonical_path.join(name)).ok();
+    snapshot_of(
+        &read_opened(file, name, snapshot::MAX_BYTES)?,
+        name,
+        Some(family),
+    )
 }
 
 /// The format of an Arrow or Parquet file; None for any other file.
@@ -294,18 +325,22 @@ fn read_columnar(path: &str, dialect: &str) -> Result<snapshot::Snapshot, Failur
     columnar::read_columns(path, &columns).map_err(|e| Failure::new(e.kind, e.message, Some(path)))
 }
 
-/// The `--from` files, each recognized by its content, as snapshots with their paths.
-fn read_inputs(
+/// The `--from` files, each recognized by its content, as snapshots with their paths. Without
+/// `artifacts` those of dbt are refused, whose tests a database does not enforce.
+pub(super) fn read_inputs(
     args: &Namespace,
     dialect: &str,
-) -> Result<Vec<(String, snapshot::Snapshot)>, Failure> {
+    artifacts: bool,
+) -> Result<Vec<(draft::InputPath, snapshot::Snapshot)>, Failure> {
     let mut inputs = Vec::new();
-    let mut artifacts = Vec::new();
-    for from in ns_list(args, "from") {
+    let mut files = Vec::new();
+    let mut last_artifact = None;
+    for (position, from) in ns_list(args, "from").into_iter().enumerate() {
+        let source = |label| draft::InputPath { label, position };
         let path = text_of(&path_of(&from), "--from")?;
         if columnar_format(&path).is_some() {
             let read = read_columnar(&path, dialect)?;
-            inputs.push((path, read));
+            inputs.push((source(path), read));
             continue;
         }
         let data = read_input(&path, snapshot::MAX_BYTES)?;
@@ -317,20 +352,30 @@ fn read_inputs(
         if !matches!(first, Some(b'{' | b'[')) {
             let read = dump::read_dump(&data, dialect)
                 .map_err(|e| Failure::new(e.kind, e.message, Some(&path)))?;
-            inputs.push((path, read));
+            inputs.push((source(path), read));
         } else if dbt::recognized(&data) {
-            artifacts.push((path, data));
+            if !artifacts {
+                return Err(Failure::new(
+                    "draft_input_not_admitted",
+                    "A dbt artifact states tests, and no database enforces the keys of a test: name a catalog snapshot or a schema dump.",
+                    Some(&path),
+                ));
+            }
+            files.push((path, data));
+            last_artifact = Some(position);
         } else {
             let read = snapshot::read_snapshot(&data, Some(dialect))
                 .map_err(|e| Failure::new(e.kind(), e.message(), Some(&path)))?;
-            inputs.push((path, read));
+            inputs.push((source(path), read));
         }
     }
-    if !artifacts.is_empty() {
-        let read = dbt::read_artifacts(&artifacts, dialect)
+    // Merge dbt last to preserve review order and conflict selection. Only messages use its position.
+    if let Some(position) = last_artifact {
+        let read = dbt::read_artifacts(&files, dialect)
             .map_err(|e| Failure::new(e.kind, e.message, None))?;
-        let paths: Vec<String> = artifacts.into_iter().map(|(path, _)| path).collect();
-        inputs.push((paths.join(" with "), read));
+        let paths: Vec<String> = files.into_iter().map(|(path, _)| path).collect();
+        let label = paths.join(" with ");
+        inputs.push((draft::InputPath { label, position }, read));
     }
     Ok(inputs)
 }
@@ -362,7 +407,7 @@ fn read_queries(
 }
 
 /// A normalized project-relative path, as `_read_contract` admits one.
-fn relative(text: &str, option: &str) -> Result<PathBuf, Failure> {
+pub(super) fn relative(text: &str, option: &str) -> Result<PathBuf, Failure> {
     let parts: Vec<&str> = text.split('/').collect();
     if text.is_empty()
         || text.starts_with('/')
@@ -382,16 +427,36 @@ fn relative(text: &str, option: &str) -> Result<PathBuf, Failure> {
     Ok(parts.iter().collect())
 }
 
-fn read_project(
+pub(super) fn read_project(
     root: &Path,
     contract: Option<&PyStr>,
     dialect: &str,
 ) -> Result<project::Project, Stop> {
-    project::read_project(root, contract, dialect).map_err(Stop::from)
+    project::read_project(root, contract, dialect, &Default::default()).map_err(Stop::from)
 }
 
-fn contract_of(project: &project::Project, dialect: &str) -> Result<project::Contract, Stop> {
-    project.contract(dialect).map_err(|errors| Stop {
+/// The contract, where the entries that do not read of the sources `again` names are set aside:
+/// `draft` writes those anew.
+pub(super) fn contract_of(
+    project: &project::Project,
+    dialect: &str,
+    again: &[String],
+) -> Result<project::Contract, Stop> {
+    contract_but(project, dialect, |source| {
+        let source = source.and_then(|index| project.sources.get(index));
+        source.is_some_and(|s| s.family == Some(dialect) && again.contains(&s.name))
+    })
+}
+
+/// The contract, where the entries that do not read and that `aside` admits are set aside.
+pub(super) fn contract_but(
+    project: &project::Project,
+    dialect: &str,
+    aside: impl Fn(Option<usize>) -> bool,
+) -> Result<project::Contract, Stop> {
+    let bytes = &project.context.contract_bytes;
+    let bound = project.bind_but(bytes, dialect, aside);
+    bound.map_err(|errors| Stop {
         errors: errors
             .iter()
             .map(|e| {
@@ -406,57 +471,13 @@ fn contract_of(project: &project::Project, dialect: &str) -> Result<project::Con
     })
 }
 
-fn root_of(args: &Namespace) -> Result<PathBuf, Failure> {
+pub(super) fn root_of(args: &Namespace) -> Result<PathBuf, Failure> {
     let root = path_of(&ns_str(args, "project").unwrap_or_default());
     super::fs_path(&root)
         .map_err(|_| Failure::new("project_root", "Project root could not be pinned.", None))
 }
 
-/// The contract file as JSON a reader can follow: two spaces a level, members in their order.
-fn pretty(value: &Value, indent: usize, out: &mut String) {
-    let pad = "  ".repeat(indent + 1);
-    match value {
-        Value::Object(items) if !items.is_empty() => {
-            out.push_str("{\n");
-            for (i, (key, item)) in items.iter().enumerate() {
-                out.push_str(&pad);
-                pretty(
-                    &match key {
-                        Key::Str(text) => Value::Str(text.clone()),
-                        _ => Value::Null,
-                    },
-                    indent + 1,
-                    out,
-                );
-                out.push_str(": ");
-                pretty(item, indent + 1, out);
-                out.push_str(if i + 1 < items.len() { ",\n" } else { "\n" });
-            }
-            out.push_str(&"  ".repeat(indent));
-            out.push('}');
-        }
-        Value::Array(items) if !items.is_empty() => {
-            out.push_str("[\n");
-            for (i, item) in items.iter().enumerate() {
-                out.push_str(&pad);
-                pretty(item, indent + 1, out);
-                out.push_str(if i + 1 < items.len() { ",\n" } else { "\n" });
-            }
-            out.push_str(&"  ".repeat(indent));
-            out.push(']');
-        }
-        _ => {
-            let options = DumpsOptions {
-                ensure_ascii: false,
-                ..DumpsOptions::default()
-            };
-            let text = pyvalue::json::dumps(value, &options).unwrap_or_default();
-            out.push_str(text.as_str().unwrap_or_default());
-        }
-    }
-}
-
-fn print_document(document: &Value) -> Out<()> {
+pub(super) fn print_document(document: &Value) -> Out<()> {
     match render_json_document(document) {
         Ok(text) => _write_stdout(text.as_bytes()),
         Err(error) => super::uncaught(error),
@@ -477,22 +498,29 @@ struct Drafted {
     written: Vec<String>,
 }
 
+/// Whether the native shell reads the schemas of the Arrow and Parquet files of `--from` first
+/// and calls the command again.
+pub(super) fn await_schemas(args: &Namespace, dialect: &str) -> bool {
+    if dialect != "duckdb" {
+        return false;
+    }
+    let files = ns_list(args, "from")
+        .iter()
+        .filter_map(|from| {
+            let path = path_of(from).as_str()?.to_owned();
+            let format = columnar_format(&path)?;
+            Some((path, format))
+        })
+        .collect();
+    super::_await_schemas(files)
+}
+
 fn run_draft(args: &Namespace) -> Out<i64> {
     let dialect = ns_str(args, "dialect")
         .and_then(|d| d.as_str().map(str::to_owned))
         .unwrap_or_default();
-    if dialect == "duckdb" {
-        let files = ns_list(args, "from")
-            .iter()
-            .filter_map(|from| {
-                let path = path_of(from).as_str()?.to_owned();
-                let format = columnar_format(&path)?;
-                Some((path, format))
-            })
-            .collect();
-        if super::_await_schemas(files) {
-            return Ok(0);
-        }
+    if await_schemas(args, &dialect) {
+        return Ok(0);
     }
     let result = drafted(args, &dialect);
     let (code, drafted, stop) = match result {
@@ -543,6 +571,23 @@ fn run_draft(args: &Namespace) -> Out<i64> {
     Ok(code)
 }
 
+/// The `--module` file, which must not exist yet.
+pub(super) fn new_module(args: &Namespace, root: &Path) -> Result<Option<String>, Failure> {
+    let Some(module) = ns_str(args, "module") else {
+        return Ok(None);
+    };
+    let text = text_of(&module, "--module")?;
+    let path = relative(&text, "--module")?;
+    let refused = |message| Err(Failure::new("output_path", message, Some(&text)));
+    if !text.ends_with(".pietto") {
+        return refused("--module must name a .pietto file.");
+    }
+    if root.join(&path).symlink_metadata().is_ok() {
+        return refused("--module names a file that exists.");
+    }
+    Ok(Some(text))
+}
+
 fn drafted(args: &Namespace, dialect: &str) -> Result<Drafted, Stop> {
     let root = root_of(args)?;
     let contract_text = text_of(
@@ -550,93 +595,102 @@ fn drafted(args: &Namespace, dialect: &str) -> Result<Drafted, Stop> {
         "--emission-contract",
     )?;
     let contract_relative = relative(&contract_text, "--emission-contract")?;
-    let module = match ns_str(args, "module") {
-        Some(module) => {
-            let text = text_of(&module, "--module")?;
-            let path = relative(&text, "--module")?;
-            if !text.ends_with(".pietto") {
-                return Err(Failure::new(
-                    "output_path",
-                    "--module must name a .pietto file.",
-                    Some(&text),
-                )
-                .into());
-            }
-            if root.join(&path).symlink_metadata().is_ok() {
-                return Err(Failure::new(
-                    "output_path",
-                    "--module names a file that exists.",
-                    Some(&text),
-                )
-                .into());
-            }
-            Some(text)
-        }
-        None => None,
-    };
-    let merged = draft::merge(read_inputs(args, dialect)?)
+    let module = new_module(args, &root)?;
+    let merged = draft::merge(read_inputs(args, dialect, true)?)
         .map_err(|e| Failure::new(e.kind, e.message, None))?
         .ok_or_else(|| Failure::new("usage", "Name at least one input with --from.", None))?;
     let reads = read_queries(args, &merged)?;
     let contract_path = root.join(&contract_relative);
     let exists = contract_path.symlink_metadata().is_ok();
     let contract_arg = PyStr::from(contract_text.as_str());
-    let project = read_project(&root, exists.then_some(&contract_arg), dialect)?;
+    let project = match read_project(&root, exists.then_some(&contract_arg), dialect) {
+        Ok(project) => Some(project),
+        // The new module is the project's first file.
+        Err(stop) if module.is_some() && !exists && selects_nothing(&root, &stop) => None,
+        Err(mut stop) => {
+            if selects_nothing(&root, &stop) {
+                stop.errors[0].message.push_str(
+                    " --module PATH writes the project's first file, with a shape and a source for \
+                     each relation of the snapshot",
+                );
+                stop.errors[0].message.push_str(if exists {
+                    ", beside a new contract: name a file that does not exist with \
+                     --emission-contract."
+                } else {
+                    "."
+                });
+            }
+            return Err(stop);
+        }
+    };
     if let Some(text) = &module {
         selected(&root, text)?;
     }
-    let existing = if exists {
-        Some(contract_of(&project, dialect)?)
-    } else {
-        None
-    };
     let replace: Vec<String> = ns_list(args, "replace")
         .iter()
         .map(|r| r.as_str().unwrap_or_default().to_owned())
         .collect();
+    let existing = match &project {
+        Some(project) if exists => Some(contract_of(project, dialect, &replace)?),
+        _ => None,
+    };
     let result = draft::draft(
         &merged,
-        &project,
+        project.as_ref().map_or(&[], |project| &project.sources),
         existing.as_ref(),
         &replace,
         module.as_deref(),
+        None,
         reads.as_ref(),
     )
     .map_err(|e| Failure::new(e.kind, e.message, None))?;
     let mut written = Vec::new();
     if ns_bool(args, "write") {
-        let mut text = String::new();
-        pretty(&result.contract, 0, &mut text);
-        text.push('\n');
-        let original = exists.then(|| project.context.contract_bytes.as_slice());
-        let created = match &result.module {
-            Some((path, source)) => {
-                let target = root.join(relative(path, "--module")?);
-                create_new(&root, &target, source.as_bytes())
-                    .map_err(|m| Failure::new("output_write", m, Some(path)))?;
-                written.push(path.clone());
-                Some(target)
-            }
-            None => None,
-        };
-        let wrote = match original {
-            Some(original) => inside(&root, &contract_path).and_then(|()| {
-                super::_replace_file(
-                    &contract_path,
-                    text.as_bytes(),
-                    "emission contract",
-                    Some(original),
-                )
-                .map_err(|error| super::_cli_error_message(&error, None))
-            }),
-            None => create_new(&root, &contract_path, text.as_bytes()),
-        };
-        if let Err(message) = wrote {
-            if let Some(created) = created {
-                let _ = std::fs::remove_file(created);
-            }
+        let text = draft::contract_text(&result.contract);
+        if text.len() as i64 > MAX_INPUT_BYTES {
+            let message = format!(
+                "The drafted contract has {} bytes; a contract has at most {MAX_INPUT_BYTES}.",
+                text.len()
+            );
             return Err(Failure::new("output_write", message, Some(&contract_text)).into());
         }
+        let original = (project.as_ref())
+            .filter(|_| exists)
+            .map(|project| project.context.contract_bytes.as_slice());
+        let module = match &result.module {
+            Some((path, source)) => Some((path, root.join(relative(path, "--module")?), source)),
+            None => None,
+        };
+        let files = module.iter().map(|(_, target, _)| target);
+        let added = missing_directories(files.chain([&contract_path]));
+        let create = || {
+            if let Some((path, target, source)) = &module {
+                create_new(&root, target, source.as_bytes())
+                    .map_err(|m| Failure::new("output_write", m, Some(path)))?;
+            }
+            let wrote = match original {
+                Some(original) => inside(&root, &contract_path).and_then(|()| {
+                    let changed = "emission contract changed while it was drafted; \
+                                   the emission contract was not changed";
+                    super::_replace_file(
+                        &contract_path,
+                        text.as_bytes(),
+                        "emission contract",
+                        Some((original, changed)),
+                    )
+                    .map_err(|error| super::_cli_error_message(&error, None))
+                }),
+                None => create_new(&root, &contract_path, text.as_bytes()),
+            };
+            wrote.map_err(|message| {
+                if let Some((_, target, _)) = &module {
+                    let _ = std::fs::remove_file(target);
+                }
+                Failure::new("output_write", message, Some(&contract_text))
+            })
+        };
+        create().inspect_err(|_| remove_directories(&added))?;
+        written.extend(module.map(|(path, ..)| path.clone()));
         written.push(contract_text);
     }
     Ok(Drafted {
@@ -645,15 +699,29 @@ fn drafted(args: &Namespace, dialect: &str) -> Result<Drafted, Stop> {
     })
 }
 
+fn config_of(root: &Path) -> Option<Arc<ProjectConfig>> {
+    pietto_package::_project::config::load_project_config(
+        &pietto_package::py::StrOrPath::Path(root.to_path_buf()),
+        1000 - 7,
+    )
+    .config
+    .clone()
+}
+
+/// Whether the project did not read only because its `[sources]` select no file yet.
+pub(super) fn selects_nothing(root: &Path, stop: &Stop) -> bool {
+    matches!(&stop.errors[..], [only] if only.kind == "project_glob"
+        && only.path.as_deref() == Some("pietto.toml"))
+        && config_of(root)
+            .is_some_and(|c| c.compilation_mode == ProjectCompilationMode::ExplicitModules)
+}
+
 /// `--module` names a file that the project selects, so that its sources join the project:
 /// `[sources]` includes it and excludes it not, and no directory on its way is a link, which
 /// selection does not enter. A package-root project selects the modules its manifest lists.
-fn selected(root: &Path, text: &str) -> Result<(), Failure> {
+pub(super) fn selected(root: &Path, text: &str) -> Result<(), Failure> {
     use pietto_project::_project::source_selection::_matches_any;
-    let loaded = pietto_package::_project::config::load_project_config(
-        &pietto_package::py::StrOrPath::Path(root.to_path_buf()),
-        1000 - 7,
-    );
+    let config = config_of(root);
     let path = PyStr::from(text);
     let parts: Vec<&str> = text.split('/').collect();
     let linked = (1..parts.len()).any(|n| {
@@ -662,8 +730,7 @@ fn selected(root: &Path, text: &str) -> Result<(), Failure> {
             .is_ok_and(|m| m.file_type().is_symlink())
     });
     let selects = !linked
-        && loaded
-            .config
+        && config
             .as_ref()
             .and_then(|config| config.sources.as_ref())
             .is_some_and(|sources| {
@@ -684,7 +751,7 @@ fn selected(root: &Path, text: &str) -> Result<(), Failure> {
 }
 
 /// `path`'s directory is the project root or inside it, and `path` is no link.
-fn inside(root: &Path, path: &Path) -> Result<(), String> {
+pub(super) fn inside(root: &Path, path: &Path) -> Result<(), String> {
     let root = std::fs::canonicalize(root)
         .map_err(|_| "The project root could not be resolved.".to_owned())?;
     let parent = path
@@ -703,16 +770,49 @@ fn inside(root: &Path, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Write a file that must not exist yet, inside the project root.
-fn create_new(root: &Path, path: &Path, data: &[u8]) -> Result<(), String> {
+/// The directories on the way to the files that are missing, each before the one that holds it.
+pub(super) fn missing_directories<'f>(
+    files: impl IntoIterator<Item = &'f PathBuf>,
+) -> Vec<PathBuf> {
+    let above = |file: &'f PathBuf| {
+        let above = file.ancestors().skip(1);
+        above.take_while(|d| d.symlink_metadata().is_err())
+    };
+    let missing = files.into_iter().flat_map(above);
+    missing.map(Path::to_path_buf).collect()
+}
+
+/// Takes back the directories of files that are gone again; one that holds a file stays.
+pub(super) fn remove_directories(added: &[PathBuf]) {
+    for directory in added {
+        let _ = std::fs::remove_dir(directory);
+    }
+}
+
+/// Write a file that must not exist yet, inside the project root, with the directories on its way
+/// that are missing.
+pub(super) fn create_new(root: &Path, path: &Path, data: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && let Some(found) = (parent.ancestors()).find(|p| p.symlink_metadata().is_ok())
+        && found != parent
+    {
+        inside(root, &found.join("new"))?;
+        std::fs::create_dir_all(parent)
+            .map_err(|_| "The file's directory could not be created.".to_owned())?;
+    }
     inside(root, path)?;
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(path)
         .map_err(|_| "The file exists or could not be created.".to_owned())?;
-    file.write_all(data)
-        .map_err(|_| "The file could not be written.".to_owned())
+    let written = file.write_all(data);
+    drop(file);
+    written.map_err(|_| {
+        // A part of it would stand there as the whole file.
+        let _ = std::fs::remove_file(path);
+        "The file could not be written.".to_owned()
+    })
 }
 
 fn run_check(args: &Namespace) -> Out<i64> {
@@ -743,7 +843,7 @@ fn run_check(args: &Namespace) -> Out<i64> {
             )
             .into());
         }
-        let bound = contract_of(&project, &snapshot.dialect)?;
+        let bound = contract_of(&project, &snapshot.dialect, &[])?;
         Ok(check::check(&snapshot, &project, &bound))
     })();
     let (findings, stop) = match result {
@@ -805,7 +905,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn relative_paths_and_pretty_json() {
+    fn relative_paths() {
         assert!(relative("contracts/pg.json", "x").is_ok());
         for bad in [
             "",
@@ -817,19 +917,5 @@ mod tests {
         ] {
             assert!(relative(bad, "x").is_err(), "{bad}");
         }
-        let value = json_object([
-            (
-                "a",
-                Value::Array(vec![json_str("x"), Value::Array(Vec::new())]),
-            ),
-            ("b", json_object([])),
-            ("é", Value::Bool(true)),
-        ]);
-        let mut text = String::new();
-        pretty(&value, 0, &mut text);
-        assert_eq!(
-            text,
-            "{\n  \"a\": [\n    \"x\",\n    []\n  ],\n  \"b\": {},\n  \"é\": true\n}"
-        );
     }
 }

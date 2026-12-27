@@ -41,7 +41,7 @@ fn results_source(body: &str) -> String {
 /// `_pietto_project_join._source(predicate)` (an inner join of `rhs` as `r`).
 pub fn join_source(predicate: &str) -> String {
     format!(
-        "shape Row:\n    id: Int\n    key: Int | None\n    allow_any: Bool | None\nsource lhs: Row = postgres.table(\"lhs\")\nsource rhs: Row = postgres.table(\"rhs\")\nrelationship Link(l: Row, r: Row):\n    l.id == r.id\nquery result:\n    from lhs\n    let r = rhs\n    inner join r on {predicate}\n    select:\n        id = lhs.id\n"
+        "shape Row:\n    id: Int\n    key: Int | None\n    id_key = unique(id)\n    allow_any: Bool | None\nsource lhs: Row = postgres.table(\"lhs\")\nsource rhs: Row = postgres.table(\"rhs\")\nrelationship Link(l: Row, r: Row):\n    l.id == r.id\nquery result:\n    from lhs\n    let r = rhs\n    inner join r on {predicate}\n    select:\n        id = lhs.id\n"
     )
 }
 
@@ -557,7 +557,7 @@ fn product(name: &str, source: &str) -> (Roots, Arc<ProjectSQLPlan>) {
 
 /// `_ordered_limited_result(tmp_path)`'s source.
 const ORDERED_LIMITED: &str =
-    "    select:\n        value\n    order by:\n        hidden\n    limit 1\n";
+    "    select:\n        value\n    order by:\n        hidden\n        value\n    limit 1\n";
 
 /// tests/test_plan_result_bounds.py::test_unknown_result_build_definition_fails_closed
 #[test]

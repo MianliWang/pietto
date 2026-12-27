@@ -1156,7 +1156,10 @@ impl Enc for ast::LiteralValue {
             Self::Bool(flag) => flag.enc(e, depth),
             Self::Int(number) => e.integer(number.decimal_unlimited()),
             Self::Float(number) => number.enc(e, depth),
-            Self::Decimal(number) => number.to_f64().enc(e, depth),
+            Self::Decimal(number) => Ok(value_of(
+                Tag::Decimal,
+                Data::Text(PyStr::from(number.format_f())),
+            )),
             Self::Str(text) => e.text(text),
             // `datetime.date` is no `_ADAPTERS` class.
             Self::Date(_) | Self::DateTime(_) => e.unsupported_ref(),
@@ -1227,6 +1230,15 @@ pub(crate) fn kind_join_clause(ast: &Ast, raw: NodeId) -> R<&'static str> {
         "named_join_clause"
     } else {
         "join_clause"
+    })
+}
+
+pub(crate) fn kind_order_item(ast: &Ast, raw: NodeId) -> R<&'static str> {
+    let node = ast.get(ast.cast::<ast::OrderItem>(raw).ok_or_else(unsupported)?);
+    Ok(if node.nulls.is_some() {
+        "placed_order_item"
+    } else {
+        "order_item"
     })
 }
 

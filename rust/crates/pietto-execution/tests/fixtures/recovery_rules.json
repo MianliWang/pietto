@@ -1,8 +1,8 @@
 {
-  "module": "shape Row:\n    row_key = unique(id)\n    id: Int\n    a: Int | None\n    b: Int | None\n    m: Decimal(6, 2) | None\n    n: Decimal(6, 2) | None\n    x: Float | None\n    y: Float | None\n    s: Text | None\n    d: Date | None\n    p: Timestamp | None\n    h: Text | None\n    g: Decimal(20, 10) | None\nsource t: Row = {target}.table(\"app.t\")\nsource u: Row = {target}.table(\"app.u\")\n",
+  "module": "shape Row:\n    row_key = unique(id)\n    id: Int\n    a: Int | None\n    b: Int | None\n    m: Decimal(6, 2) | None\n    n: Decimal(6, 2) | None\n    x: Float | None\n    y: Float | None\n    s: Text | None\n    d: Date | None\n    p: Timestamp | None\n    h: Text | None\n    g: Decimal(20, 10) | None\n    i: Instant | None\nsource t: Row = {target}.table(\"app.t\")\nsource u: Row = {target}.table(\"app.u\")\n",
   "contracts": {
-    "mysql": {"format":"pietto.emission-contract.v1","target":{"family":"mysql","release":"8.4.12"},"sources":[{"selector":{"module":"main.pietto","kind":"source","name":"t"},"relation":{"namespace":"app","name":"t"},"scan":"relation_rows","fields":[{"ordinal":0,"name":"id","column":"id","representation":{"storage":{"kind":"my_bigint"},"domain":{"kind":"int_range","min":"-9223372036854775808","max":"9223372036854775807"},"nullable":false}},{"ordinal":1,"name":"a","column":"a","representation":{"storage":{"kind":"my_bigint"},"domain":{"kind":"int_range","min":"-9223372036854775808","max":"9223372036854775807"},"nullable":true}},{"ordinal":2,"name":"b","column":"b","representation":{"storage":{"kind":"my_bigint"},"domain":{"kind":"int_range","min":"-9223372036854775808","max":"9223372036854775807"},"nullable":true}},{"ordinal":3,"name":"m","column":"m","representation":{"storage":{"kind":"my_decimal","precision":6,"scale":2},"domain":{"kind":"decimal","precision":6,"scale":2},"nullable":true}},{"ordinal":4,"name":"n","column":"n","representation":{"storage":{"kind":"my_decimal","precision":6,"scale":2},"domain":{"kind":"decimal","precision":6,"scale":2},"nullable":true}},{"ordinal":5,"name":"x","column":"x","representation":{"storage":{"kind":"my_double"},"domain":{"kind":"finite_float","format":"binary64"},"nullable":true}},{"ordinal":6,"name":"y","column":"y","representation":{"storage":{"kind":"my_double"},"domain":{"kind":"finite_float","format":"binary64"},"nullable":true}},{"ordinal":7,"name":"s","column":"s","representation":{"storage":{"kind":"my_varchar","length":8},"domain":{"kind":"text","max_characters":8,"padding":"NO PAD","encoding":"utf8mb4","collation":"utf8mb4_0900_bin"},"nullable":true}},{"ordinal":8,"name":"d","column":"d","representation":{"storage":{"kind":"my_date"},"domain":{"kind":"date"},"nullable":true}},{"ordinal":9,"name":"p","column":"p","representation":{"storage":{"kind":"my_datetime","fractional_seconds":6},"domain":{"kind":"timestamp"},"nullable":true}},{"ordinal":10,"name":"h","column":"h","representation":{"storage":{"kind":"my_char","length":5},"domain":{"kind":"text","max_characters":5,"padding":"NO PAD","encoding":"utf8mb4","collation":"utf8mb4_0900_bin"},"nullable":true}},{"ordinal":11,"name":"g","column":"g","representation":{"storage":{"kind":"my_decimal","precision":20,"scale":10},"domain":{"kind":"decimal","precision":20,"scale":10},"nullable":true}}],"premises":[{"key":"row_domain_matches","scope":"source","value":true},{"key":"read_only_object","scope":"source","value":true}]},{"selector":{"module":"main.pietto","kind":"source","name":"u"},"relation":{"namespace":"app","name":"u"},"scan":"relation_rows","fields":[{"ordinal":0,"name":"id","column":"id","representation":{"storage":{"kind":"my_bigint"},"domain":{"kind":"int_range","min":"-9223372036854775808","max":"9223372036854775807"},"nullable":false}},{"ordinal":1,"name":"a","column":"a","representation":{"storage":{"kind":"my_bigint"},"domain":{"kind":"int_range","min":"-9223372036854775808","max":"9223372036854775807"},"nullable":true}},{"ordinal":2,"name":"b","column":"b","representation":{"storage":{"kind":"my_bigint"},"domain":{"kind":"int_range","min":"-9223372036854775808","max":"9223372036854775807"},"nullable":true}},{"ordinal":3,"name":"m","column":"m","representation":{"storage":{"kind":"my_decimal","precision":6,"scale":2},"domain":{"kind":"decimal","precision":6,"scale":2},"nullable":true}},{"ordinal":4,"name":"n","column":"n","representation":{"storage":{"kind":"my_decimal","precision":6,"scale":2},"domain":{"kind":"decimal","precision":6,"scale":2},"nullable":true}},{"ordinal":5,"name":"x","column":"x","representation":{"storage":{"kind":"my_double"},"domain":{"kind":"finite_float","format":"binary64"},"nullable":true}},{"ordinal":6,"name":"y","column":"y","representation":{"storage":{"kind":"my_double"},"domain":{"kind":"finite_float","format":"binary64"},"nullable":true}},{"ordinal":7,"name":"s","column":"s","representation":{"storage":{"kind":"my_varchar","length":8},"domain":{"kind":"text","max_characters":8,"padding":"NO PAD","encoding":"utf8mb4","collation":"utf8mb4_0900_bin"},"nullable":true}},{"ordinal":8,"name":"d","column":"d","representation":{"storage":{"kind":"my_date"},"domain":{"kind":"date"},"nullable":true}},{"ordinal":9,"name":"p","column":"p","representation":{"storage":{"kind":"my_datetime","fractional_seconds":6},"domain":{"kind":"timestamp"},"nullable":true}},{"ordinal":10,"name":"h","column":"h","representation":{"storage":{"kind":"my_char","length":5},"domain":{"kind":"text","max_characters":5,"padding":"NO PAD","encoding":"utf8mb4","collation":"utf8mb4_0900_bin"},"nullable":true}},{"ordinal":11,"name":"g","column":"g","representation":{"storage":{"kind":"my_decimal","precision":20,"scale":10},"domain":{"kind":"decimal","precision":20,"scale":10},"nullable":true}}],"premises":[{"key":"row_domain_matches","scope":"source","value":true},{"key":"read_only_object","scope":"source","value":true}]}],"environment":[{"key":"client_encoding","scope":"statement","value":"utf8mb4"},{"key":"operator_environment","scope":"statement","value":"builtin_only"},{"key":"identifier_case","scope":"statement","value":"lower_case_table_names=0"},{"key":"parameter_protocol","scope":"statement","value":"mysql_prepared"}]},
-    "postgres": {"format":"pietto.emission-contract.v1","target":{"family":"postgres","release":"18.6"},"sources":[{"selector":{"module":"main.pietto","kind":"source","name":"t"},"relation":{"namespace":"app","name":"t"},"scan":"relation_rows","fields":[{"ordinal":0,"name":"id","column":"id","representation":{"storage":{"kind":"pg_int8"},"domain":{"kind":"int_range","min":"-9223372036854775808","max":"9223372036854775807"},"nullable":false}},{"ordinal":1,"name":"a","column":"a","representation":{"storage":{"kind":"pg_int8"},"domain":{"kind":"int_range","min":"-9223372036854775808","max":"9223372036854775807"},"nullable":true}},{"ordinal":2,"name":"b","column":"b","representation":{"storage":{"kind":"pg_int8"},"domain":{"kind":"int_range","min":"-9223372036854775808","max":"9223372036854775807"},"nullable":true}},{"ordinal":3,"name":"m","column":"m","representation":{"storage":{"kind":"pg_numeric","precision":6,"scale":2},"domain":{"kind":"decimal","precision":6,"scale":2},"nullable":true}},{"ordinal":4,"name":"n","column":"n","representation":{"storage":{"kind":"pg_numeric","precision":6,"scale":2},"domain":{"kind":"decimal","precision":6,"scale":2},"nullable":true}},{"ordinal":5,"name":"x","column":"x","representation":{"storage":{"kind":"pg_float8"},"domain":{"kind":"finite_float","format":"binary64"},"nullable":true}},{"ordinal":6,"name":"y","column":"y","representation":{"storage":{"kind":"pg_float8"},"domain":{"kind":"finite_float","format":"binary64"},"nullable":true}},{"ordinal":7,"name":"s","column":"s","representation":{"storage":{"kind":"pg_text"},"domain":{"kind":"text","max_characters":8,"padding":"NO PAD","encoding":"UTF8","collation":"C"},"nullable":true}},{"ordinal":8,"name":"d","column":"d","representation":{"storage":{"kind":"pg_date"},"domain":{"kind":"date"},"nullable":true}},{"ordinal":9,"name":"p","column":"p","representation":{"storage":{"kind":"pg_timestamp","fractional_seconds":6},"domain":{"kind":"timestamp"},"nullable":true}},{"ordinal":10,"name":"h","column":"h","representation":{"storage":{"kind":"pg_char","length":5},"domain":{"kind":"text","max_characters":5,"padding":"NO PAD","encoding":"UTF8","collation":"C"},"nullable":true}},{"ordinal":11,"name":"g","column":"g","representation":{"storage":{"kind":"pg_numeric","precision":20,"scale":10},"domain":{"kind":"decimal","precision":20,"scale":10},"nullable":true}}],"premises":[{"key":"row_domain_matches","scope":"source","value":true},{"key":"read_only_object","scope":"source","value":true}]},{"selector":{"module":"main.pietto","kind":"source","name":"u"},"relation":{"namespace":"app","name":"u"},"scan":"relation_rows","fields":[{"ordinal":0,"name":"id","column":"id","representation":{"storage":{"kind":"pg_int8"},"domain":{"kind":"int_range","min":"-9223372036854775808","max":"9223372036854775807"},"nullable":false}},{"ordinal":1,"name":"a","column":"a","representation":{"storage":{"kind":"pg_int8"},"domain":{"kind":"int_range","min":"-9223372036854775808","max":"9223372036854775807"},"nullable":true}},{"ordinal":2,"name":"b","column":"b","representation":{"storage":{"kind":"pg_int8"},"domain":{"kind":"int_range","min":"-9223372036854775808","max":"9223372036854775807"},"nullable":true}},{"ordinal":3,"name":"m","column":"m","representation":{"storage":{"kind":"pg_numeric","precision":6,"scale":2},"domain":{"kind":"decimal","precision":6,"scale":2},"nullable":true}},{"ordinal":4,"name":"n","column":"n","representation":{"storage":{"kind":"pg_numeric","precision":6,"scale":2},"domain":{"kind":"decimal","precision":6,"scale":2},"nullable":true}},{"ordinal":5,"name":"x","column":"x","representation":{"storage":{"kind":"pg_float8"},"domain":{"kind":"finite_float","format":"binary64"},"nullable":true}},{"ordinal":6,"name":"y","column":"y","representation":{"storage":{"kind":"pg_float8"},"domain":{"kind":"finite_float","format":"binary64"},"nullable":true}},{"ordinal":7,"name":"s","column":"s","representation":{"storage":{"kind":"pg_text"},"domain":{"kind":"text","max_characters":8,"padding":"NO PAD","encoding":"UTF8","collation":"C"},"nullable":true}},{"ordinal":8,"name":"d","column":"d","representation":{"storage":{"kind":"pg_date"},"domain":{"kind":"date"},"nullable":true}},{"ordinal":9,"name":"p","column":"p","representation":{"storage":{"kind":"pg_timestamp","fractional_seconds":6},"domain":{"kind":"timestamp"},"nullable":true}},{"ordinal":10,"name":"h","column":"h","representation":{"storage":{"kind":"pg_char","length":5},"domain":{"kind":"text","max_characters":5,"padding":"NO PAD","encoding":"UTF8","collation":"C"},"nullable":true}},{"ordinal":11,"name":"g","column":"g","representation":{"storage":{"kind":"pg_numeric","precision":20,"scale":10},"domain":{"kind":"decimal","precision":20,"scale":10},"nullable":true}}],"premises":[{"key":"row_domain_matches","scope":"source","value":true},{"key":"read_only_object","scope":"source","value":true}]}],"environment":[{"key":"client_encoding","scope":"statement","value":"UTF8"},{"key":"operator_environment","scope":"statement","value":"builtin_only"},{"key":"identifier_case","scope":"statement","value":"quoted_exact"},{"key":"parameter_protocol","scope":"statement","value":"postgres_extended"}]}
+    "mysql": {"format":"pietto.emission-contract.v1","target":{"family":"mysql","release":"8.4.12"},"sources":[{"selector":{"module":"main.pietto","kind":"source","name":"t"},"relation":{"namespace":"app","name":"t"},"scan":"relation_rows","fields":[{"ordinal":0,"name":"id","column":"id","representation":{"storage":{"kind":"my_bigint"},"domain":{"kind":"int_range","min":"-9223372036854775808","max":"9223372036854775807"},"nullable":false}},{"ordinal":1,"name":"a","column":"a","representation":{"storage":{"kind":"my_bigint"},"domain":{"kind":"int_range","min":"-9223372036854775808","max":"9223372036854775807"},"nullable":true}},{"ordinal":2,"name":"b","column":"b","representation":{"storage":{"kind":"my_bigint"},"domain":{"kind":"int_range","min":"-9223372036854775808","max":"9223372036854775807"},"nullable":true}},{"ordinal":3,"name":"m","column":"m","representation":{"storage":{"kind":"my_decimal","precision":6,"scale":2},"domain":{"kind":"decimal","precision":6,"scale":2},"nullable":true}},{"ordinal":4,"name":"n","column":"n","representation":{"storage":{"kind":"my_decimal","precision":6,"scale":2},"domain":{"kind":"decimal","precision":6,"scale":2},"nullable":true}},{"ordinal":5,"name":"x","column":"x","representation":{"storage":{"kind":"my_double"},"domain":{"kind":"finite_float","format":"binary64"},"nullable":true}},{"ordinal":6,"name":"y","column":"y","representation":{"storage":{"kind":"my_double"},"domain":{"kind":"finite_float","format":"binary64"},"nullable":true}},{"ordinal":7,"name":"s","column":"s","representation":{"storage":{"kind":"my_varchar","length":8},"domain":{"kind":"text","max_characters":8,"padding":"NO PAD","encoding":"utf8mb4","collation":"utf8mb4_0900_bin"},"nullable":true}},{"ordinal":8,"name":"d","column":"d","representation":{"storage":{"kind":"my_date"},"domain":{"kind":"date"},"nullable":true}},{"ordinal":9,"name":"p","column":"p","representation":{"storage":{"kind":"my_datetime","fractional_seconds":6},"domain":{"kind":"timestamp"},"nullable":true}},{"ordinal":10,"name":"h","column":"h","representation":{"storage":{"kind":"my_char","length":5},"domain":{"kind":"text","max_characters":5,"padding":"NO PAD","encoding":"utf8mb4","collation":"utf8mb4_0900_bin"},"nullable":true}},{"ordinal":11,"name":"g","column":"g","representation":{"storage":{"kind":"my_decimal","precision":20,"scale":10},"domain":{"kind":"decimal","precision":20,"scale":10},"nullable":true}},{"ordinal":12,"name":"i","column":"i","representation":{"storage":{"kind":"my_datetime","fractional_seconds":6},"domain":{"kind":"instant"},"nullable":true}}],"premises":[{"key":"row_domain_matches","scope":"source","value":true},{"key":"read_only_object","scope":"source","value":true}]},{"selector":{"module":"main.pietto","kind":"source","name":"u"},"relation":{"namespace":"app","name":"u"},"scan":"relation_rows","fields":[{"ordinal":0,"name":"id","column":"id","representation":{"storage":{"kind":"my_bigint"},"domain":{"kind":"int_range","min":"-9223372036854775808","max":"9223372036854775807"},"nullable":false}},{"ordinal":1,"name":"a","column":"a","representation":{"storage":{"kind":"my_bigint"},"domain":{"kind":"int_range","min":"-9223372036854775808","max":"9223372036854775807"},"nullable":true}},{"ordinal":2,"name":"b","column":"b","representation":{"storage":{"kind":"my_bigint"},"domain":{"kind":"int_range","min":"-9223372036854775808","max":"9223372036854775807"},"nullable":true}},{"ordinal":3,"name":"m","column":"m","representation":{"storage":{"kind":"my_decimal","precision":6,"scale":2},"domain":{"kind":"decimal","precision":6,"scale":2},"nullable":true}},{"ordinal":4,"name":"n","column":"n","representation":{"storage":{"kind":"my_decimal","precision":6,"scale":2},"domain":{"kind":"decimal","precision":6,"scale":2},"nullable":true}},{"ordinal":5,"name":"x","column":"x","representation":{"storage":{"kind":"my_double"},"domain":{"kind":"finite_float","format":"binary64"},"nullable":true}},{"ordinal":6,"name":"y","column":"y","representation":{"storage":{"kind":"my_double"},"domain":{"kind":"finite_float","format":"binary64"},"nullable":true}},{"ordinal":7,"name":"s","column":"s","representation":{"storage":{"kind":"my_varchar","length":8},"domain":{"kind":"text","max_characters":8,"padding":"NO PAD","encoding":"utf8mb4","collation":"utf8mb4_0900_bin"},"nullable":true}},{"ordinal":8,"name":"d","column":"d","representation":{"storage":{"kind":"my_date"},"domain":{"kind":"date"},"nullable":true}},{"ordinal":9,"name":"p","column":"p","representation":{"storage":{"kind":"my_datetime","fractional_seconds":6},"domain":{"kind":"timestamp"},"nullable":true}},{"ordinal":10,"name":"h","column":"h","representation":{"storage":{"kind":"my_char","length":5},"domain":{"kind":"text","max_characters":5,"padding":"NO PAD","encoding":"utf8mb4","collation":"utf8mb4_0900_bin"},"nullable":true}},{"ordinal":11,"name":"g","column":"g","representation":{"storage":{"kind":"my_decimal","precision":20,"scale":10},"domain":{"kind":"decimal","precision":20,"scale":10},"nullable":true}},{"ordinal":12,"name":"i","column":"i","representation":{"storage":{"kind":"my_datetime","fractional_seconds":6},"domain":{"kind":"instant"},"nullable":true}}],"premises":[{"key":"row_domain_matches","scope":"source","value":true},{"key":"read_only_object","scope":"source","value":true}]}],"environment":[{"key":"client_encoding","scope":"statement","value":"utf8mb4"},{"key":"operator_environment","scope":"statement","value":"builtin_only"},{"key":"identifier_case","scope":"statement","value":"lower_case_table_names=0"},{"key":"parameter_protocol","scope":"statement","value":"mysql_prepared"}]},
+    "postgres": {"format":"pietto.emission-contract.v1","target":{"family":"postgres","release":"18.6"},"sources":[{"selector":{"module":"main.pietto","kind":"source","name":"t"},"relation":{"namespace":"app","name":"t"},"scan":"relation_rows","fields":[{"ordinal":0,"name":"id","column":"id","representation":{"storage":{"kind":"pg_int8"},"domain":{"kind":"int_range","min":"-9223372036854775808","max":"9223372036854775807"},"nullable":false}},{"ordinal":1,"name":"a","column":"a","representation":{"storage":{"kind":"pg_int8"},"domain":{"kind":"int_range","min":"-9223372036854775808","max":"9223372036854775807"},"nullable":true}},{"ordinal":2,"name":"b","column":"b","representation":{"storage":{"kind":"pg_int8"},"domain":{"kind":"int_range","min":"-9223372036854775808","max":"9223372036854775807"},"nullable":true}},{"ordinal":3,"name":"m","column":"m","representation":{"storage":{"kind":"pg_numeric","precision":6,"scale":2},"domain":{"kind":"decimal","precision":6,"scale":2},"nullable":true}},{"ordinal":4,"name":"n","column":"n","representation":{"storage":{"kind":"pg_numeric","precision":6,"scale":2},"domain":{"kind":"decimal","precision":6,"scale":2},"nullable":true}},{"ordinal":5,"name":"x","column":"x","representation":{"storage":{"kind":"pg_float8"},"domain":{"kind":"finite_float","format":"binary64"},"nullable":true}},{"ordinal":6,"name":"y","column":"y","representation":{"storage":{"kind":"pg_float8"},"domain":{"kind":"finite_float","format":"binary64"},"nullable":true}},{"ordinal":7,"name":"s","column":"s","representation":{"storage":{"kind":"pg_text"},"domain":{"kind":"text","max_characters":8,"padding":"NO PAD","encoding":"UTF8","collation":"C"},"nullable":true}},{"ordinal":8,"name":"d","column":"d","representation":{"storage":{"kind":"pg_date"},"domain":{"kind":"date"},"nullable":true}},{"ordinal":9,"name":"p","column":"p","representation":{"storage":{"kind":"pg_timestamp","fractional_seconds":6},"domain":{"kind":"timestamp"},"nullable":true}},{"ordinal":10,"name":"h","column":"h","representation":{"storage":{"kind":"pg_char","length":5},"domain":{"kind":"text","max_characters":5,"padding":"NO PAD","encoding":"UTF8","collation":"C"},"nullable":true}},{"ordinal":11,"name":"g","column":"g","representation":{"storage":{"kind":"pg_numeric","precision":20,"scale":10},"domain":{"kind":"decimal","precision":20,"scale":10},"nullable":true}},{"ordinal":12,"name":"i","column":"i","representation":{"storage":{"kind":"pg_timestamptz","fractional_seconds":6},"domain":{"kind":"instant"},"nullable":true}}],"premises":[{"key":"row_domain_matches","scope":"source","value":true},{"key":"read_only_object","scope":"source","value":true}]},{"selector":{"module":"main.pietto","kind":"source","name":"u"},"relation":{"namespace":"app","name":"u"},"scan":"relation_rows","fields":[{"ordinal":0,"name":"id","column":"id","representation":{"storage":{"kind":"pg_int8"},"domain":{"kind":"int_range","min":"-9223372036854775808","max":"9223372036854775807"},"nullable":false}},{"ordinal":1,"name":"a","column":"a","representation":{"storage":{"kind":"pg_int8"},"domain":{"kind":"int_range","min":"-9223372036854775808","max":"9223372036854775807"},"nullable":true}},{"ordinal":2,"name":"b","column":"b","representation":{"storage":{"kind":"pg_int8"},"domain":{"kind":"int_range","min":"-9223372036854775808","max":"9223372036854775807"},"nullable":true}},{"ordinal":3,"name":"m","column":"m","representation":{"storage":{"kind":"pg_numeric","precision":6,"scale":2},"domain":{"kind":"decimal","precision":6,"scale":2},"nullable":true}},{"ordinal":4,"name":"n","column":"n","representation":{"storage":{"kind":"pg_numeric","precision":6,"scale":2},"domain":{"kind":"decimal","precision":6,"scale":2},"nullable":true}},{"ordinal":5,"name":"x","column":"x","representation":{"storage":{"kind":"pg_float8"},"domain":{"kind":"finite_float","format":"binary64"},"nullable":true}},{"ordinal":6,"name":"y","column":"y","representation":{"storage":{"kind":"pg_float8"},"domain":{"kind":"finite_float","format":"binary64"},"nullable":true}},{"ordinal":7,"name":"s","column":"s","representation":{"storage":{"kind":"pg_text"},"domain":{"kind":"text","max_characters":8,"padding":"NO PAD","encoding":"UTF8","collation":"C"},"nullable":true}},{"ordinal":8,"name":"d","column":"d","representation":{"storage":{"kind":"pg_date"},"domain":{"kind":"date"},"nullable":true}},{"ordinal":9,"name":"p","column":"p","representation":{"storage":{"kind":"pg_timestamp","fractional_seconds":6},"domain":{"kind":"timestamp"},"nullable":true}},{"ordinal":10,"name":"h","column":"h","representation":{"storage":{"kind":"pg_char","length":5},"domain":{"kind":"text","max_characters":5,"padding":"NO PAD","encoding":"UTF8","collation":"C"},"nullable":true}},{"ordinal":11,"name":"g","column":"g","representation":{"storage":{"kind":"pg_numeric","precision":20,"scale":10},"domain":{"kind":"decimal","precision":20,"scale":10},"nullable":true}},{"ordinal":12,"name":"i","column":"i","representation":{"storage":{"kind":"pg_timestamptz","fractional_seconds":6},"domain":{"kind":"instant"},"nullable":true}}],"premises":[{"key":"row_domain_matches","scope":"source","value":true},{"key":"read_only_object","scope":"source","value":true}]}],"environment":[{"key":"client_encoding","scope":"statement","value":"UTF8"},{"key":"operator_environment","scope":"statement","value":"builtin_only"},{"key":"identifier_case","scope":"statement","value":"quoted_exact"},{"key":"parameter_protocol","scope":"statement","value":"postgres_extended"}]}
   },
   "rules": [
     {
@@ -22,7 +22,7 @@
       },
       "postgres": {
         "emitted": " IS NULL) = (",
-        "refused": "refinement_sql_not_admitted"
+        "page": " IS NULL) = ("
       }
     },
     {
@@ -30,11 +30,11 @@
       "program": "query q:\n    from t\n    where same_value(a, b)\n    select id\n",
       "mysql": {
         "emitted": " <=> ",
-        "refused": "refinement_sql_not_admitted"
+        "page": " <=> "
       },
       "postgres": {
         "emitted": "IS NOT DISTINCT FROM",
-        "refused": "refinement_sql_not_admitted"
+        "page": "IS NOT DISTINCT FROM"
       }
     },
     {
@@ -114,7 +114,7 @@
       "program": "query q:\n    from t\n    select:\n        id\n        low = min(a) window(order by a rows unbounded preceding)\n",
       "mysql": {
         "emitted": "MIN(COALESCE(",
-        "refused": "internal_refinement_window_function"
+        "refused": "refinement_sql_not_admitted"
       }
     },
     {
@@ -146,23 +146,23 @@
       "program": "table one:\n    from t\n    select a, b\ntable two:\n    from u\n    select a, b\ntable both:\n    intersect all:\n        from one\n        from two\nquery q:\n    from both\n    select a, b\n",
       "mysql": {
         "emitted": "ROW_NUMBER() OVER (PARTITION BY ",
-        "page": "WITH RECURSIVE "
+        "page": "ROW_NUMBER() OVER (PARTITION BY `s`."
       }
     },
     {
-      "rule": "the copies of a value that can be None in INTERSECT ALL, by a recursion over stored rows",
+      "rule": "the copies of a value that can be None in INTERSECT ALL",
       "program": "table one:\n    from t\n    select s\ntable two:\n    from u\n    select s\nquery q:\n    intersect all:\n        from one\n        from two\n",
       "mysql": {
         "emitted": "ROW_NUMBER() OVER (PARTITION BY ",
-        "page": " LIMIT 9223372036854775807), `__pietto_r2_unit2fold0pairs` ("
+        "page": "ROW_NUMBER() OVER (PARTITION BY `s`."
       }
     },
     {
-      "rule": "the copies of a value that can be None in EXCEPT ALL, by a recursion over stored rows",
+      "rule": "the copies of a value that can be None in EXCEPT ALL",
       "program": "table one:\n    from t\n    select s\ntable two:\n    from u\n    select s\nquery q:\n    except all:\n        from one\n        from two\n",
       "mysql": {
         "emitted": "ROW_NUMBER() OVER (PARTITION BY ",
-        "page": " LIMIT 9223372036854775807), `__pietto_r2_unit2fold0pairs` ("
+        "page": "ROW_NUMBER() OVER (PARTITION BY `s`."
       }
     },
     {
@@ -203,6 +203,14 @@
       "mysql": {
         "emitted": " LIMIT 18446744073709551615",
         "page": "SELECT DISTINCT "
+      }
+    },
+    {
+      "rule": "a relation that lost the column that kept MySQL from merging it",
+      "program": "table step:\n    from t\n    let r = u\n    inner join r on r.a == t.a\n    select:\n        id = t.id\n        b = r.b\n        place = row_number() window(order by t.id, r.id)\nquery q:\n    from t\n    where any(s.b == t.b for s in step)\n    select id\n",
+      "mysql": {
+        "emitted": " HAVING TRUE",
+        "page": " LIMIT 9223372036854775807"
       }
     },
     {
@@ -261,8 +269,16 @@
         "page": " AS DECIMAL("
       },
       "postgres": {
-        "emitted": " AS pg_catalog.numeric(",
-        "page": " AS pg_catalog.numeric("
+        "emitted": "((\"s0\".\"m\" + \"s0\".\"n\") = ",
+        "page": "\"n\") = "
+      }
+    },
+    {
+      "rule": "a computed Decimal that only the order reads",
+      "program": "query s:\n    from t\n    select id, v = m * n\nquery q:\n    from s\n    select id\n    order by v, id\n",
+      "postgres": {
+        "emitted": " AS pg_catalog.numeric(12, 4)) AS \"c1\"",
+        "page": " AS pg_catalog.numeric(12, 4)) AS \"c1\""
       }
     },
     {
@@ -318,7 +334,7 @@
       },
       "postgres": {
         "emitted": " WINDOW ",
-        "page": " DESC, "
+        "page": " DESC NULLS LAST, "
       }
     },
     {
@@ -345,8 +361,8 @@
       "rule": "a char(n) column of a source that no relation reads",
       "program": "table some:\n    from t\n    where a > 0\n    select id, s\nquery q:\n    from some\n    select id, s\n",
       "postgres": {
-        "emitted": ".\"h\" AS pg_catalog.text)",
-        "page": " AS pg_catalog.text)"
+        "emitted": "\"s0\".\"s\" AS \"c7\"",
+        "page": "\"s0\".\"s\" AS \"c7\""
       }
     },
     {
@@ -357,8 +373,8 @@
         "page": " AS DECIMAL(12,4)) > "
       },
       "postgres": {
-        "emitted": " AS pg_catalog.numeric(12, 4)) > ",
-        "page": " AS pg_catalog.numeric(12, 4)) > "
+        "emitted": "((\"s0\".\"m\" * \"s0\".\"n\") > ",
+        "page": "\"n\") > "
       }
     },
     {
@@ -411,6 +427,178 @@
       "mysql": {
         "emitted": "IF(`t1`.`kept`, JSON_VALUE(",
         "page": "JSON_VALUE("
+      }
+    },
+    {
+      "rule": "a list in a filter",
+      "program": "query q:\n    from t\n    where a in (1, 2)\n    select id\n",
+      "mysql": {
+        "emitted": " IN (",
+        "page": " IN ("
+      },
+      "postgres": {
+        "emitted": " IN (",
+        "page": " IN ("
+      }
+    },
+    {
+      "rule": "a list that a filter excludes, inside not",
+      "program": "query q:\n    from t\n    where not (a not in (1, 2))\n    select id\n",
+      "mysql": {
+        "emitted": " NOT IN (",
+        "page": " NOT IN ("
+      },
+      "postgres": {
+        "emitted": " NOT IN (",
+        "page": " NOT IN ("
+      }
+    },
+    {
+      "rule": "a chained comparison",
+      "program": "query q:\n    from t\n    where 1 <= a <= b\n    select id\n",
+      "mysql": {
+        "emitted": " BETWEEN ",
+        "page": " BETWEEN "
+      },
+      "postgres": {
+        "emitted": " BETWEEN ",
+        "page": " BETWEEN "
+      }
+    },
+    {
+      "rule": "a conditional",
+      "program": "query q:\n    from t\n    select id, v = a if a > 1 else b\n",
+      "mysql": {
+        "emitted": "CASE WHEN ",
+        "page": "CASE WHEN "
+      },
+      "postgres": {
+        "emitted": "CASE WHEN ",
+        "page": "CASE WHEN "
+      }
+    },
+    {
+      "rule": "coalesce and nullif",
+      "program": "query q:\n    from t\n    select id, v = coalesce(nullif(a, 1), b)\n",
+      "mysql": {
+        "emitted": "NULLIF(",
+        "page": "NULLIF("
+      },
+      "postgres": {
+        "emitted": "NULLIF(",
+        "page": "NULLIF("
+      }
+    },
+    {
+      "rule": "the copies of a row of four inputs",
+      "program": "table p0:\n    from t\n    select a, b\n\ntable p1:\n    from u\n    select a, b\n\ntable p2:\n    from t\n    select a, b\n\ntable p3:\n    from u\n    select a, b\n\nquery q:\n    except all:\n        from p0\n        from p1\n        from p2\n        from p3\n",
+      "mysql": {
+        "emitted": "ROW_NUMBER() OVER (PARTITION BY ",
+        "page": "ROW_NUMBER() OVER (PARTITION BY `s`."
+      }
+    },
+    {
+      "rule": "same_value of two columns beside an equality of two",
+      "program": "query q:\n    from t\n    where same_value(id, b) or not (a == b)\n    select id\n",
+      "mysql": {
+        "emitted": "(COALESCE(`s0`.`id`) <=> `s0`.`b` AND ",
+        "page": "(COALESCE(`s0`.`id`) <=> `s0`.`b` AND "
+      }
+    },
+    {
+      "rule": "a frame that leaves out its row",
+      "program": "query q:\n    from t\n    select:\n        id\n        v = first_value(a) window(partition by b order by id rows between 3 preceding and 1 preceding)\n",
+      "mysql": {
+        "emitted": "CASE WHEN ROW_NUMBER() OVER ",
+        "page": " OFFSET 2"
+      },
+      "postgres": {
+        "emitted": " 1 PRECEDING",
+        "page": " OFFSET 2"
+      }
+    },
+    {
+      "rule": "a Duration",
+      "program": "query q:\n    from t\n    select:\n        id\n        v = hours(a)\n",
+      "mysql": {
+        "emitted": "3600000000",
+        "refused": "recovery_form_not_admitted"
+      },
+      "postgres": {
+        "emitted": " * 3600000000",
+        "page": " * 3600000000"
+      }
+    },
+    {
+      "rule": "an Instant",
+      "program": "query q:\n    from t\n    select id, i\n",
+      "mysql": {
+        "emitted": "`i`",
+        "refused": "recovery_form_not_admitted"
+      },
+      "postgres": {
+        "emitted": "\"i\"",
+        "page": "\"i\""
+      }
+    },
+    {
+      "rule": "a filter with an Instant",
+      "program": "query q:\n    from t\n    where i + hours(1) > instant(p, \"UTC\")\n    select id\n",
+      "mysql": {
+        "emitted": "`i`",
+        "refused": "recovery_form_not_admitted"
+      },
+      "postgres": {
+        "emitted": " AT TIME ZONE 'UTC'",
+        "page": " AT TIME ZONE 'UTC'"
+      }
+    },
+    {
+      "rule": "a window over an Instant",
+      "program": "query q:\n    from t\n    select:\n        id\n        v = lag(i) window(order by id)\n",
+      "mysql": {
+        "emitted": "LAG(`s0`.`i`)",
+        "refused": "recovery_form_not_admitted"
+      },
+      "postgres": {
+        "emitted": "LAG(\"s0\".\"i\")",
+        "page": "LAG("
+      }
+    },
+    {
+      "rule": "a window in the order of an Instant",
+      "program": "query q:\n    from t\n    select:\n        id\n        v = row_number() window(order by i, id)\n",
+      "mysql": {
+        "emitted": "ORDER BY `s0`.`i` IS NULL",
+        "refused": "recovery_form_not_admitted"
+      },
+      "postgres": {
+        "emitted": "ORDER BY \"s0\".\"i\"",
+        "page": "ROW_NUMBER() OVER (ORDER BY "
+      }
+    },
+    {
+      "rule": "a window over the rows of an Instant",
+      "program": "query q:\n    from t\n    select:\n        id\n        v = row_number() window(partition by i order by id)\n",
+      "mysql": {
+        "emitted": "PARTITION BY `s0`.`i`",
+        "refused": "recovery_form_not_admitted"
+      },
+      "postgres": {
+        "emitted": "PARTITION BY \"s0\".\"i\"",
+        "page": "PARTITION BY "
+      }
+    },
+    {
+      "rule": "an Instant that only the SQL names",
+      "program": "table a:\n    from t\n    let o = u\n    inner join o on t.id == o.id\n    select id = t.id, n = o.id\n\ntable b:\n    from u\n    select id, n = id\n\ntable s:\n    intersect distinct a, b\n\ntable ranked:\n    from s\n    select id, n, w = rank() window(order by id)\n\nquery q:\n    from ranked\n    let k = ranked\n    inner join k on ranked.id == k.n\n    select x = ranked.id, y = k.n\n",
+      "mysql": {
+        "emitted": "`m0`.`i` AS `c12`",
+        "refused": "recovery_form_not_admitted"
+      },
+      "postgres": {
+        "emitted": "INTERSECT DISTINCT",
+        "page": "INTERSECT DISTINCT"
       }
     }
   ]

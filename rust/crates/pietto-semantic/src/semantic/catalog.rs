@@ -11,13 +11,19 @@ pub const BUILTIN_TYPE_NAMES: &[&str] = &[
     "Bytes",
     "Date",
     "Decimal",
+    "Duration",
     "Float",
+    "Instant",
     "Int",
     "Json",
     "Text",
     "Timestamp",
     "UUID",
 ];
+
+/// The built-in types that a `type`, `enum` or `shape` of the same name replaces: a program could
+/// declare one before they were built in, and read as the built-in it would change without an error.
+pub const REPLACEABLE_TYPE_NAMES: &[&str] = &["Duration", "Instant"];
 
 /// py: `semantic/catalog.py:25`
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -36,6 +42,17 @@ impl BuiltinFunction {
         })
     }
 }
+
+/// The functions that make a `Duration` of a count, each with the microseconds of one unit.
+pub const DURATION_UNITS: &[(&str, i128)] = &[
+    ("microseconds", 1),
+    ("milliseconds", 1_000),
+    ("seconds", 1_000_000),
+    ("minutes", 60_000_000),
+    ("hours", 3_600_000_000),
+    ("days", 86_400_000_000),
+    ("weeks", 604_800_000_000),
+];
 
 /// py: `semantic/catalog.py:33`
 pub static BUILTIN_FUNCTIONS: LazyLock<IndexMap<String, Arc<BuiltinFunction>>> =
@@ -59,6 +76,15 @@ pub static BUILTIN_FUNCTIONS: LazyLock<IndexMap<String, Arc<BuiltinFunction>>> =
             BuiltinFunction::of("microsecond", &["Timestamp"], "Int"),
             BuiltinFunction::of("add_months", &["Date", "Int"], "Date"),
             BuiltinFunction::of("matches", &["Text", "Text"], "Bool"),
+            BuiltinFunction::of("microseconds", &["Int"], "Duration"),
+            BuiltinFunction::of("milliseconds", &["Int"], "Duration"),
+            BuiltinFunction::of("seconds", &["Int"], "Duration"),
+            BuiltinFunction::of("minutes", &["Int"], "Duration"),
+            BuiltinFunction::of("hours", &["Int"], "Duration"),
+            BuiltinFunction::of("days", &["Int"], "Duration"),
+            BuiltinFunction::of("weeks", &["Int"], "Duration"),
+            BuiltinFunction::of("total_seconds", &["Duration"], "Decimal"),
+            BuiltinFunction::of("local", &["Instant", "Text"], "Timestamp"),
         ]
         .into_iter()
         .map(|function| (function.name.clone(), function))
@@ -84,7 +110,15 @@ pub const SPECIAL_BUILTIN_FUNCTION_NAMES: &[&str] = &[
     "concat",
     "same_value",
     "now",
+    "instant",
+    "date_bin",
+    "grouping",
+    "grouping_id",
 ];
+
+/// The flags of a GROUP BY key that a row totals away. A `def` of the same name keeps its calls,
+/// as it is written out before any call is read.
+pub const GROUPING_FLAG_NAMES: &[&str] = &["grouping", "grouping_id"];
 
 /// The calendar parts of a Date or a Timestamp, each an Int (Python's meanings: `weekday` is
 /// Monday 0 to Sunday 6, `iso_year` and `iso_week` are `isocalendar()`'s year and week).
@@ -131,6 +165,16 @@ pub fn builtin_signature(name: &str, arity: i64) -> Option<Arc<BuiltinFunction>>
             parameter_types: vec!["Text".to_owned(); arity],
             return_type: "Text".to_owned(),
         }));
+    }
+    // The policy of `instant` and the origin of `date_bin` may be left out.
+    let optional = match name {
+        "instant" => Some((["Timestamp", "Text", "Text"], "Instant")),
+        "date_bin" => Some((["Duration", "Timestamp", "Timestamp"], "Timestamp")),
+        _ => None,
+    };
+    if let Some((parameters, result)) = optional {
+        let count = if arity >= 3 { 3 } else { 2 };
+        return Some(BuiltinFunction::of(name, &parameters[..count], result));
     }
     BUILTIN_FUNCTIONS.get(name).cloned()
 }

@@ -3,7 +3,8 @@
 //! every PostgreSQL VERIFIED emission of the forge fixtures turned into a model file.
 
 use crate::export_cases::{
-    INT8, ITEMS, SHAPE, TEXT, fixture, module, project, rows, scratch, source,
+    INT8, ITEMS, SHAPE, TEXT, covered_modules, fixture, module, project, rows, scratch, source,
+    two_modules,
 };
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -13,12 +14,14 @@ use pietto_emit::_project::project_dbt_export::{
     self as dbt, _export_dbt_at, ExportRequest, TREE_LIMIT,
 };
 use pietto_emit::_project::project_sql_emission::serialize_project_sql_emission;
-use pietto_emit::_project::project_sql_emission_cli::MAX_BATCH_BYTES;
+use pietto_emit::_project::project_sql_emission_cli::{MAX_BATCH_BYTES, run_project_emit_sql};
+use pietto_plan::_project::project_sql_plan::ANALYSIS_BUNDLE_CHECK;
+use pietto_project_base::_project::project_verification_scope::audit::audited;
 use pyvalue::PyStr;
 use pyvalue::json::{Key, Value};
 use pyvalue::json_read::{Hooks, loads};
 
-const PLATFORM: &str = "pietto.sql-emission.v1 INPUT_REJECTED\nerror batch_output_platform: Safe batch directory output requires Windows with CPython 3.12.4 or later or a supported Linux filesystem; use stdout instead.\n";
+const PLATFORM: &str = "pietto.sql-emission.v1 INPUT_REJECTED\nerror batch_output_platform: Safe directory output requires Windows with CPython 3.12.4 or later or a supported Linux filesystem; name a directory there.\n";
 
 /// Whether this platform has the batch writer (macOS refuses every export before reading).
 fn writable() -> bool {
@@ -35,7 +38,7 @@ struct Run {
 /// `pietto export-dbt --project ROOT --emission-contract contract.json --prefix PREFIX
 /// --output <new dir> [--name NAME]` with the tree limit given.
 fn export(root: &Path, prefix: &str, name: Option<&str>, limit: usize) -> Run {
-    export_with_checks(root, prefix, name, limit, false)
+    export_with(root, prefix, name, limit, &[])
 }
 
 fn export_with_checks(
@@ -45,19 +48,45 @@ fn export_with_checks(
     limit: usize,
     model_checks: bool,
 ) -> Run {
+    let options: &[&str] = if model_checks {
+        &["--model-checks"]
+    } else {
+        &[]
+    };
+    export_with(root, prefix, name, limit, options)
+}
+
+fn data_tests(root: &Path, prefix: &str, name: Option<&str>) -> Run {
+    export_with(root, prefix, name, MAX_BATCH_BYTES, &["--data-tests"])
+}
+
+fn export_with(
+    root: &Path,
+    prefix: &str,
+    name: Option<&str>,
+    limit: usize,
+    options: &[&str],
+) -> Run {
     let out = scratch().join("out");
     let shown = PyStr::from(out.to_str().expect("UTF-8"));
     let name = name.map(PyStr::from);
+    let value = |option: &str| {
+        let at = options.iter().position(|found| *found == option)?;
+        Some(options[at + 1])
+    };
+    let module = value("--module").map(PyStr::from);
     let result = _export_dbt_at(
         &ExportRequest {
-            model_checks,
+            model_checks: options.contains(&"--model-checks"),
+            data_tests: options.contains(&"--data-tests"),
+            lineage: options.contains(&"--lineage"),
             project: &PyStr::from(root.to_str().expect("UTF-8")),
             contract: &PyStr::from("contract.json"),
             settings: &[],
             prefix: &PyStr::from(prefix),
             output: (&shown, &out),
-            module: None,
-            kind: None,
+            module: module.as_ref(),
+            kind: value("--kind"),
             name: name.as_ref(),
         },
         Version::ANCHOR,
@@ -500,7 +529,7 @@ fn the_pipelines_own_failures_keep_their_presentation() {
         1,
         &[
             "pietto.sql-emission.v1 BLOCKED",
-            "blocker PIE-B1002 REPRESENTATION: contract_nullability_mismatch (m.pietto:2:5)\n  hint: Use an expression whose result fits its actual source carrier, logical type and nullability. Keep unsupported expressions in check/plan; changing the contract or forcing a cast does not establish that proof.",
+            "blocker PIE-B1002 REPRESENTATION: contract_nullability_mismatch (m.pietto:2:5)\n  hint: Set \"nullable\" of this field in the emission contract to true where its shape says `| None`, and to false where it does not. If the column can hold None and the shape does not say so, add `| None` to the field of the shape. `pietto contract draft --replace NAME` writes the entry of a source again.",
         ],
     );
     let selector = export(
@@ -526,6 +555,8 @@ fn the_pipelines_own_failures_keep_their_presentation() {
     let result = _export_dbt_at(
         &ExportRequest {
             model_checks: false,
+            data_tests: false,
+            lineage: false,
             project: &PyStr::from(fixture("project").to_str().expect("UTF-8")),
             contract: &PyStr::from("contract.json"),
             settings: &[],
@@ -557,28 +588,28 @@ fn an_ordered_or_limited_statement_records_its_keys() {
         std::fs::read_to_string(run.out.join("models/_pietto_models.yml")).expect("models")
     };
     let limited = case(
-        &module("query l:\n    from rows\n    select id, name\n    limit 3\n"),
+        &module("query l:\n    from rows\n    select id, name\n    limit 0\n"),
         &[rows("m.pietto", ITEMS)],
         "shop",
     );
-    assert!(models(&limited).contains("  - name: \"shop_l\"\n    description: \"Rows of the Pietto-verified SQL. Which rows the LIMIT keeps is PostgreSQL's choice at each build.\"\n"));
+    assert!(models(&limited).contains("  - name: \"shop_l\"\n    config:"));
     assert!(models(&limited).contains("          order_by: []\n"));
     // Keys through a renamed output, an aggregate, a let and a GROUP BY key.
     for (body, keys) in [
         (
             "select n = name, id\n    order by name, id desc",
-            [("n", "asc", "last"), ("id", "desc", "first")],
+            [("n", "asc", "last"), ("id", "desc", "last")],
         ),
         (
             "select opposite = -id, name\n    order by opposite desc, name",
-            [("opposite", "desc", "first"), ("name", "asc", "last")],
+            [("opposite", "desc", "last"), ("name", "asc", "last")],
         ),
         (
             "group by name\n    select name, total = count()\n    order by total desc, name",
-            [("total", "desc", "first"), ("name", "asc", "last")],
+            [("total", "desc", "last"), ("name", "asc", "last")],
         ),
         (
-            "let t = id * 2\n    select t, name\n    order by t desc, name",
+            "let t = id * 2\n    select t, name\n    order by t desc nulls first, name",
             [("t", "desc", "first"), ("name", "asc", "last")],
         ),
     ] {
@@ -652,7 +683,9 @@ fn the_name_character_and_type_rules() {
     }
     let representation = |storage: &str| {
         loads(
-            &PyStr::from(format!(r#"{{"storage":{storage}}}"#)),
+            &PyStr::from(format!(
+                r#"{{"storage":{storage},"domain":{{"precision":20,"scale":4}}}}"#
+            )),
             &mut Hooks::default(),
         )
         .expect("json")
@@ -669,8 +702,16 @@ fn the_name_character_and_type_rules() {
             Ok("numeric(12,2)"),
         ),
         (
+            r#"{"kind":"pg_numeric","precision":null,"scale":null}"#,
+            Ok("numeric(20,4)"),
+        ),
+        (
             r#"{"kind":"pg_timestamp","fractional_seconds":6}"#,
             Ok("timestamp without time zone"),
+        ),
+        (
+            r#"{"kind":"pg_timestamptz","fractional_seconds":3}"#,
+            Ok("timestamp with time zone"),
         ),
         (r#"{"kind":"pg_date"}"#, Ok("date")),
         (r#"{"kind":"pg_uuid"}"#, Err("pg_uuid")),
@@ -678,21 +719,18 @@ fn the_name_character_and_type_rules() {
         let want = data_type.map(str::to_owned).map_err(str::to_owned);
         assert_eq!(dbt::data_type(&representation(storage)), want, "{storage}");
     }
-    let keys = [
-        ("a".to_owned(), "desc".to_owned()),
-        ("b".to_owned(), "asc".to_owned()),
-    ];
-    assert_eq!(dbt::description(&[], false, false), None);
+    let keys = ["a desc nulls last".to_owned(), "b asc".to_owned()];
+    assert_eq!(dbt::description(&[], false), None);
     assert_eq!(
-        dbt::description(&keys, false, false).as_deref(),
+        dbt::description(&keys, false).as_deref(),
         Some(
-            "Rows of the Pietto-verified SQL. Order by a desc, then b asc to read them in its order; rows equal on every key have no promised order."
+            "Rows of the Pietto-verified SQL. Order by a desc nulls last, then b asc to read them in its order; rows equal on every key have no promised order."
         )
     );
     assert_eq!(
-        dbt::description(&keys[..1], true, true).as_deref(),
+        dbt::description(&keys[..1], true).as_deref(),
         Some(
-            "Rows of the Pietto-verified SQL. Order by a desc to read them in its order, comparing text keys in the C collation; rows equal on every key have no promised order, and which tied rows the LIMIT keeps is PostgreSQL's choice."
+            "Rows of the Pietto-verified SQL. Order by a desc nulls last to read them in its order, comparing text keys in the C collation; rows equal on every key have no promised order."
         )
     );
 }
@@ -807,6 +845,178 @@ fn every_verified_postgres_fixture_becomes_its_model_file() {
 }
 
 #[test]
+fn lineage_adds_only_what_each_model_column_reads() {
+    if !writable() {
+        return;
+    }
+    let run = export_with(
+        &fixture("project"),
+        "shop",
+        None,
+        MAX_BATCH_BYTES,
+        &["--lineage"],
+    );
+    assert_eq!((run.exit, run.stderr.as_str()), (0, ""));
+    let mut golden = tree(&fixture("golden"));
+    for (path, data) in &mut golden {
+        if path == "models/_pietto_models.yml" {
+            *data = std::fs::read(fixture("golden_lineage_models.yml")).expect("golden");
+        }
+    }
+    let written = tree(&run.out);
+    assert_eq!(written.len(), golden.len());
+    for ((path, data), (golden_path, want)) in written.iter().zip(&golden) {
+        assert_eq!(path, golden_path);
+        assert_eq!(
+            String::from_utf8_lossy(data),
+            String::from_utf8_lossy(want),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn lineage_reaches_the_source_fields_of_other_modules() {
+    if !writable() {
+        return;
+    }
+    let (modules, sources) = two_modules("base.pietto");
+    let root = project(&modules, &sources);
+    let run = export_with(
+        &root,
+        "shop",
+        None,
+        MAX_BATCH_BYTES,
+        &["--model-checks", "--lineage"],
+    );
+    assert_eq!((run.exit, run.stderr.as_str()), (0, ""));
+    let yaml = std::fs::read_to_string(run.out.join("models/_pietto_models.yml")).unwrap();
+    let column = |name: &str| {
+        let (_, column) = yaml
+            .split_once(&format!("      - name: \"{name}\"\n"))
+            .unwrap();
+        let end = column.find("\n  - name: ").unwrap_or(column.len());
+        let column = &column[..end];
+        let (_, column) = column.split_once("        config:\n").expect(name);
+        // The model checks' tests come after it.
+        let column = column.split("      - name: ").next().unwrap();
+        let column = column.split("\n        data_tests:").next().unwrap();
+        column.trim_end().to_owned()
+    };
+    let read = |field: &str, how: &str| {
+        format!(
+            "\n                  - module: \"base.pietto\"\n                    source: \"rows\"\n                    field: \"{field}\"\n                    {how}"
+        )
+    };
+    let lineage = |values: &str, rows: &str| {
+        format!(
+            "          meta:\n            pietto:\n              lineage:\n                values:{values}\n                rows:{rows}"
+        )
+    };
+    // The WHERE is the statement's row role, not a column's: `explain --lineage` names it.
+    for (name, values, rows) in [
+        (
+            "shown",
+            read("name", "transform: \"rename\""),
+            " []".to_owned(),
+        ),
+        // Two reads of one leaf with one transform are one entry.
+        (
+            "both",
+            read("id", "transform: \"computed\""),
+            " []".to_owned(),
+        ),
+        (
+            "place",
+            "\n                  - transform: \"window\"\n                    function: \"row_number\"".to_owned(),
+            read("name", "role: \"window_partition\"")
+                + &read("id", "role: \"window_order\"")
+                + &read("name", "role: \"window_order\""),
+        ),
+        (
+            "fixed",
+            "\n                  - transform: \"literal\"".to_owned(),
+            " []".to_owned(),
+        ),
+        (
+            "label",
+            read("name", "transform: \"rename\""),
+            " []".to_owned(),
+        ),
+        (
+            "total",
+            read(
+                "id",
+                "transform: \"aggregate\"\n                    function: \"sum\"",
+            ),
+            " []".to_owned(),
+        ),
+    ] {
+        assert_eq!(column(name), lineage(&values, &rows), "{name}");
+    }
+}
+
+#[test]
+fn a_lineage_module_path_that_dbt_would_render_is_refused() {
+    let (modules, sources) = two_modules("a{{b.pietto");
+    let root = project(&modules, &sources);
+    let run =
+        |options: &[&str]| export_with(&root, "shop", Some("report"), MAX_BATCH_BYTES, options);
+    if writable() {
+        assert_eq!(run(&[]).exit, 0);
+    }
+    refused(
+        &run(&["--lineage"]),
+        1,
+        &[
+            "dbt_statement: query report in m.pietto: module path a{{b.pietto contains {{, which export-dbt does not write.",
+        ],
+    );
+}
+
+#[test]
+fn a_model_names_the_keys_and_the_checks_that_it_relies_on() {
+    if !writable() {
+        return;
+    }
+    let run = |checks, options: &[&str]| {
+        let (modules, sources) = covered_modules(checks);
+        export_with(
+            &project(&modules, &sources),
+            "shop",
+            Some("joined"),
+            MAX_BATCH_BYTES,
+            options,
+        )
+    };
+    let written = run("checks.pietto", &["--lineage"]);
+    assert_eq!((written.exit, written.stderr.as_str()), (0, ""));
+    let yaml = std::fs::read_to_string(written.out.join("models/_pietto_models.yml")).unwrap();
+    let premise = |kind: &str, rule: &str, module: &str, proof: &str| {
+        format!(
+            "            - kind: \"{kind}\"\n              rule: \"{rule}\"\n              module: \"{module}\"\n              subject: \"rows\"\n              fields: [\"id\"]\n              proofs: [\"{proof}\"]\n"
+        )
+    };
+    let premises = [
+        "          order_by: []\n          premises:\n".to_owned(),
+        premise("not_null", "rows.id.not_null", "base.pietto", "read"),
+        premise("unique", "rows.row_key", "base.pietto", "fan_out"),
+        premise("check", "matched", "checks.pietto", "row_preservation"),
+        "    columns:\n".to_owned(),
+    ];
+    assert!(yaml.contains(&premises.concat()), "{yaml}");
+    // A module that a premise alone names is judged as those of the columns are.
+    assert_eq!(run("a{{b.pietto", &[]).exit, 0);
+    refused(
+        &run("a{{b.pietto", &["--lineage"]),
+        1,
+        &[
+            "dbt_statement: query joined in m.pietto: module path a{{b.pietto contains {{, which export-dbt does not write.",
+        ],
+    );
+}
+
+#[test]
 fn selected_model_dependencies_and_data_tests_preserve_the_verified_body() {
     if !writable() {
         return;
@@ -841,6 +1051,62 @@ fn selected_model_dependencies_and_data_tests_preserve_the_verified_body() {
     let small = export_with_checks(&root, "sales", None, 1, true);
     assert_ne!(small.exit, 0);
     assert!(!small.out.exists());
+}
+
+/// A model names no table that only a column without a reader reads: a scalar or an `any` of the
+/// table that it selects from.
+#[test]
+fn a_model_leaves_out_the_source_of_a_column_that_nothing_reads() {
+    if !writable() {
+        return;
+    }
+    let modules = module(
+        "source lines: Row = postgres.table(\"app.lines\")
+
+table facts:
+    let newest:
+        capture rows
+        from lines
+        where lines.id >= rows.id
+        select name, id
+        order by id
+        limit 1
+    from rows
+    select:
+        id = rows.id
+        name = rows.name
+        last = scalar newest.name
+
+table flagged:
+    from rows
+    select id, name, hit = any(l.name == rows.name for l in lines)
+
+query names:
+    from facts
+    inner join flagged on facts.id == flagged.id
+    select id = facts.id, name = flagged.name
+
+query hits:
+    from flagged
+    select id, hit
+",
+    );
+    let fields = [("id", "id", INT8), ("name", "name", TEXT)];
+    let sources = [
+        rows("m.pietto", ITEMS),
+        source("m.pietto", "lines", ("app", "lines"), &fields),
+    ];
+    let run = export(&project(&modules, &sources), "sales", None, MAX_BATCH_BYTES);
+    assert_eq!(run.exit, 0, "{}", run.stderr);
+    for (name, lines) in [("names", false), ("hits", true)] {
+        let path = run.out.join(format!("models/sales_{name}.sql"));
+        let sql = std::fs::read_to_string(path).expect("model");
+        let named = [
+            sql.contains("source('sales_app', 'lines')"),
+            sql.contains("\"lines\""),
+        ];
+        assert_eq!(named, [lines; 2], "{sql}");
+    }
 }
 
 #[test]
@@ -910,6 +1176,83 @@ query report:
 }
 
 #[test]
+fn model_checks_follow_the_selected_input_of_generated_rows() {
+    if !writable() {
+        return;
+    }
+    let mut modules = module(
+        "table kept:
+    from rows
+    select id
+
+model kept:
+    doubled = id * 2
+
+query filtered:
+    from kept
+    where id > 1
+    select id
+
+export query filtered
+",
+    );
+    modules.push((
+        "report.pietto",
+        "from \"m.pietto\" import query filtered as chosen
+
+model chosen:
+    tripled = sum(id * 3)
+
+query report:
+    from chosen
+    select id
+"
+        .to_owned(),
+    ));
+    let sources = [rows("m.pietto", ITEMS)];
+    let root = project(&modules, &sources);
+    let plain = export(&root, "shop", None, MAX_BATCH_BYTES);
+    let checked = export_with(
+        &root,
+        "shop",
+        None,
+        MAX_BATCH_BYTES,
+        &["--model-checks", "--lineage"],
+    );
+    let read = |run: &Run, name: &str| {
+        assert_eq!(run.exit, 0, "{}", run.stderr);
+        std::fs::read_to_string(run.out.join(format!("models/{name}.sql"))).expect("model")
+    };
+    for (name, parent) in [
+        ("shop__kept", "shop_kept"),
+        ("shop_filtered", "shop_kept"),
+        ("shop__chosen", "shop_filtered"),
+        ("shop_report", "shop_filtered"),
+    ] {
+        let body = read(&plain, name);
+        assert!(body.starts_with("-- depends_on: {{ source("), "{body}");
+        assert_eq!(
+            read(&checked, name),
+            format!("-- depends_on: {{{{ ref('{parent}') }}}}\n{body}"),
+            "{name}"
+        );
+    }
+    // A selected declaration with the same name as the unselected input is unrelated.
+    modules[1]
+        .1
+        .push_str("\nquery filtered:\n    from chosen\n    select id\n");
+    let alone = export_with(
+        &project(&modules, &sources),
+        "shop",
+        None,
+        MAX_BATCH_BYTES,
+        &["--model-checks", "--module", "report.pietto"],
+    );
+    assert_eq!(read(&alone, "shop_report"), read(&plain, "shop_report"));
+    assert!(!alone.out.join("models/shop__chosen.sql").exists());
+}
+
+#[test]
 fn model_checks_use_output_nullability_and_only_single_column_group_keys() {
     if !writable() {
         return;
@@ -952,4 +1295,876 @@ query repeated:
     assert!(!optional.contains("data_tests"), "{joined}");
     assert!(!model("composite").contains("- unique"), "{yaml}");
     assert_eq!(model("repeated").matches("- unique").count(), 2, "{yaml}");
+}
+
+/// The files of an export as text.
+fn texts(run: &Run) -> Vec<(String, String)> {
+    assert_eq!((run.exit, run.stderr.as_str()), (0, ""));
+    (tree(&run.out).into_iter())
+        .map(|(path, data)| (path, String::from_utf8(data).expect("UTF-8")))
+        .collect()
+}
+
+const SOURCES: &str = "models/_pietto_sources.yml";
+
+#[test]
+fn data_tests_add_the_rules_of_the_sources_and_the_declared_checks() {
+    let root = fixture("data_tests/project");
+    let run = data_tests(&root, "shop", None);
+    if !writable() {
+        assert_eq!((run.exit, run.stderr.as_str()), (2, PLATFORM));
+        return;
+    }
+    let written = texts(&run);
+    let golden = (tree(&fixture("data_tests/golden")).into_iter())
+        .map(|(path, data)| (path, String::from_utf8(data).expect("UTF-8")))
+        .collect::<Vec<_>>();
+    assert_eq!(written, golden);
+    let again = texts(&data_tests(&root, "shop", None));
+    assert_eq!(again, written, "two runs, one tree");
+    // The option adds the files of `tests/`, and nothing else: dbt's own tests would follow a source
+    // of the user's project to another table.
+    let plain = texts(&export(&root, "shop", None, MAX_BATCH_BYTES));
+    let kept = (written.iter()).filter(|(path, _)| !path.starts_with("tests/"));
+    assert!(kept.eq(&plain));
+
+    // Each rule that `emit-sql --all --kind check` writes has one file, with its rows statement.
+    let checks = |select: &[&str]| {
+        let mut arguments = vec!["--project", root.to_str().expect("UTF-8"), "--all"];
+        arguments.extend(["--kind", "check", "--dialect", "postgres"]);
+        arguments.extend(["--emission-contract", "contract.json"]);
+        arguments.extend(select);
+        let arguments: Vec<_> = arguments.into_iter().map(PyStr::from).collect();
+        let batch = run_project_emit_sql(&arguments).expect("no UnicodeEncodeError");
+        let batch = String::from_utf8(batch.stdout.clone()).expect("UTF-8");
+        loads(&PyStr::from(batch), &mut Hooks::default()).expect("JSON")
+    };
+    let batch = checks(&[]);
+    let Value::Array(items) = get(&batch, "items") else {
+        panic!("items")
+    };
+    let mut files = BTreeSet::new();
+    let mut kinds = BTreeSet::new();
+    for item in items {
+        let Value::Array(checks) = get(get(item, "document"), "checks") else {
+            panic!("checks")
+        };
+        let (kind, name) = (text(get(&checks[0], "kind")), text(get(&checks[0], "name")));
+        let path = format!("tests/shop__{name}.sql");
+        let (_, file) = (written.iter().find(|(found, _)| *found == path)).expect("a file");
+        let (first, rows) = file.split_once('\n').expect("a line for the source");
+        assert!(first.starts_with("-- depends_on: {{ source('shop_sales', "));
+        assert_eq!(rows, format!("{}\n", text(get(&checks[0], "rows_sql"))));
+        files.insert(format!("\"{name}\""));
+        kinds.insert(kind.to_owned());
+    }
+    assert!(["check", "not_null", "unique"].map(|kind| kinds.contains(kind)) == [true; 3]);
+    let tests = written
+        .iter()
+        .filter(|(path, _)| path.starts_with("tests/"));
+    // One file is of the collation that `spend` groups by, as the checks of that table have it.
+    assert_eq!(tests.count(), files.len() + 1);
+    let spend = checks(&["--name", "spend"]);
+    let Value::Array(items) = get(&spend, "items") else {
+        panic!("items")
+    };
+    let Value::Array(relied) = get(get(&items[0], "document"), "checks") else {
+        panic!("checks")
+    };
+    let collation = relied.last().expect("a collation");
+    assert_eq!(text(get(collation, "name")), "customers.region.collation");
+    let path = "tests/shop__customers.region.collation.sql";
+    let (_, file) = (written.iter().find(|(found, _)| found == path)).expect("a file");
+    let rows = text(get(collation, "rows_sql"));
+    let line = "-- depends_on: {{ source('shop_sales', 'customers') }}";
+    assert_eq!(*file, format!("{line}\n{rows}\n"));
+
+    // The rules that `--lineage` gives the models are among them.
+    let both = export_with(
+        &root,
+        "shop",
+        None,
+        MAX_BATCH_BYTES,
+        &["--data-tests", "--lineage"],
+    );
+    let both = texts(&both);
+    let models = "models/_pietto_models.yml";
+    for ((path, data), (_, tested)) in both.iter().zip(&written) {
+        assert_eq!(data == tested, path != models, "{path}");
+    }
+    let (_, models) = both
+        .iter()
+        .find(|(path, _)| path == models)
+        .expect("models");
+    let rules: BTreeSet<&str> = (models.lines())
+        .filter_map(|line| line.trim().strip_prefix("rule: "))
+        .collect();
+    assert_eq!(
+        rules,
+        BTreeSet::from([
+            "\"customers.customer_key\"",
+            "\"customers.id.not_null\"",
+            "\"lines.customer_id.not_null\"",
+            "\"lines.line_key\"",
+            "\"lines.line_no.not_null\"",
+            "\"lines.order_id.not_null\"",
+            "\"lines.placed_on.not_null\"",
+            "\"rates.customer_id.not_null\"",
+            "\"rates.rate.not_null\"",
+            "\"rates.rate_key\"",
+            "\"rates.since.not_null\"",
+        ])
+    );
+    assert!(rules.iter().all(|rule| files.contains(*rule)), "{rules:?}");
+}
+
+/// The package's owners share one check of their analysis, and the tests one for each analysis that
+/// holds their queries: the declared checks' and the implied rules'.
+#[test]
+fn the_tests_of_a_package_check_each_analysis_once() {
+    if !writable() {
+        return;
+    }
+    let (run, audit) = audited(|| data_tests(&fixture("data_tests/project"), "shop", None));
+    assert_eq!((run.exit, run.stderr.as_str()), (0, ""));
+    assert!(audit.divergences.is_empty(), "{audit:?}");
+    let checks = (audit.calls.iter()).filter(|&&call| call == (ANALYSIS_BUNDLE_CHECK, false));
+    assert_eq!(checks.count(), 3);
+}
+
+/// Neither the order of the declarations nor that of the SQL chooses the table whose models wait
+/// for a check over a query: it is the one that the query's rows come from.
+#[test]
+fn a_check_over_a_query_belongs_to_the_table_of_its_from() {
+    if !writable() {
+        return;
+    }
+    let (int, shape) = (whole(INT8), "shape Row:\n    id: Int\n    qty: Int\n");
+    let bodies = [
+        (
+            "joined",
+            "    from items\n    inner join orders on items.id == orders.id\n    select qty = items.qty\n",
+        ),
+        // The SQL writes a `let` before the relation that reads it.
+        (
+            "known",
+            "    let some:\n        from orders\n        select id\n    from items\n    where id in some\n    select qty\n",
+        ),
+        (
+            "deeper",
+            "    let some:\n        from orders\n        select id\n    from known\n    inner join some on known.qty == some.id\n    select qty\n",
+        ),
+        // A relation without a table has no models that wait.
+        (
+            "constant",
+            "    let some:\n        values(id: Int):\n            1\n    from some\n    inner join items on some.id == items.id\n    inner join orders on some.id == orders.id\n    select qty = items.qty\n",
+        ),
+    ];
+    for declared in [["items", "orders"], ["orders", "items"]] {
+        let mut module = shape.to_owned();
+        for name in declared {
+            module.push_str(&format!(
+                "\nsource {name}: Row = postgres.table(\"app.{name}\")\n"
+            ));
+        }
+        for (name, body) in bodies {
+            module.push_str(&format!(
+                "\nquery {name}:\n{body}\ncheck {name}_positive:\n    from {name}\n    ensure qty > 0\n"
+            ));
+        }
+        let fields = [("id", "id", int.as_str()), ("qty", "qty", &int)];
+        let sources = declared.map(|name| source("m.pietto", name, ("app", name), &fields));
+        let written = texts(&data_tests(
+            &project(&[("m.pietto", module)], &sources),
+            "shop",
+            None,
+        ));
+        for (name, _) in bodies {
+            let path = format!("tests/shop__{name}_positive.sql");
+            let (_, file) = (written.iter().find(|(found, _)| *found == path)).expect("a file");
+            assert!(
+                file.starts_with("-- depends_on: {{ source('shop_app', 'items') }}\nWITH "),
+                "{declared:?} {name}\n{file}"
+            );
+        }
+    }
+}
+
+/// An `INT8` or `TEXT` with every value of its storage, which implies no `domain` rule.
+fn whole(representation: &str) -> String {
+    let (min, max) = (i64::MIN.to_string(), i64::MAX.to_string());
+    (representation.replace(r#""min":"1""#, &format!(r#""min":"{min}""#)))
+        .replace(r#""max":"1000""#, &format!(r#""max":"{max}""#))
+        .replace("64", "1073741823")
+}
+
+/// A model relies on the collation of a Text that it compares, sorts or groups, and of no other.
+#[test]
+fn a_collation_that_a_model_relies_on_becomes_one_file() {
+    if !writable() {
+        return;
+    }
+    let shape = "shape Row:\n    code: Text\n    note: Text\n    memo: Text\n\n";
+    let module = format!(
+        "{shape}source rows: Row = postgres.table(\"app.items\")\n\nquery sorted:\n    from rows\n    select code, note\n    order by code\n\nquery grouped:\n    from rows\n    group by code\n    select code, n = count()\n\nquery found:\n    from rows\n    where memo == \"it's\"\n    select code\n"
+    );
+    let german = whole(TEXT).replace("\"C\"", "\"de_DE.utf8\"");
+    let fields = [
+        ("code", "Code", german.as_str()),
+        ("note", "note", &german),
+        ("memo", "memo", &whole(TEXT)),
+    ];
+    let root = project(
+        &[("m.pietto", module)],
+        &[source("m.pietto", "rows", ITEMS, &fields)],
+    );
+    let files = |name| {
+        let written = texts(&data_tests(&root, "shop", name)).into_iter();
+        written
+            .filter(|(path, _)| path.ends_with(".collation.sql"))
+            .collect::<Vec<_>>()
+    };
+    let paths = |names: &[&str]| -> Vec<String> {
+        (names.iter())
+            .map(|name| format!("tests/shop__rows.{name}.collation.sql"))
+            .collect()
+    };
+    let all = files(None);
+    let found: Vec<_> = all.iter().map(|(path, _)| path.clone()).collect();
+    assert_eq!(found, paths(&["code", "memo"]));
+    let (first, rows) = all[0].1.split_once('\n').expect("a line for the source");
+    assert_eq!(first, "-- depends_on: {{ source('shop_app', 'items') }}");
+    assert!(
+        rows.starts_with("SELECT 'Code' AS \"column\", 'de_DE.utf8' AS \"collation\" FROM "),
+        "{rows}"
+    );
+    assert!(rows.contains("'\"app\".\"items\"'::pg_catalog.regclass"));
+    let of = |name| {
+        files(Some(name))
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(of("sorted"), paths(&["code"]));
+    assert_eq!(of("found"), paths(&["memo"]));
+}
+
+#[test]
+fn the_selectors_choose_the_checks_and_the_checks_their_sources() {
+    let query = "\nquery names:\n    from rows\n    select name\n";
+    let own = "\ncheck own:\n    from rows\n    ensure id > 0\n";
+    let far = "shape Far:\n    code: Int\n\nsource far: Far = postgres.table(\"app.far\")\n\ncheck distant:\n    from far\n    ensure code > 0\n";
+    let modules = [
+        ("a.pietto", format!("{SHAPE}{query}{own}")),
+        ("b.pietto", far.to_owned()),
+    ];
+    let int = whole(INT8);
+    let contract = |far_columns: &[(&str, &str, &str)]| {
+        let fields = [("id", "id", int.as_str()), ("name", "name", &whole(TEXT))];
+        vec![
+            source("a.pietto", "rows", ITEMS, &fields),
+            source("b.pietto", "far", ("app", "far"), far_columns),
+        ]
+    };
+    let root = project(&modules, &contract(&[("code", "code", &int)]));
+    let run = |name, options: &[&str]| {
+        let options = [&["--data-tests"], options].concat();
+        export_with(&root, "shop", name, MAX_BATCH_BYTES, &options)
+    };
+    if writable() {
+        let files = |run: Run| -> Vec<String> {
+            let written = texts(&run);
+            let (_, yaml) = (written.iter())
+                .find(|(path, _)| path == SOURCES)
+                .expect("sources");
+            let tests: Vec<_> = (written.iter())
+                .filter_map(|(path, _)| path.strip_prefix("tests/shop__")?.strip_suffix(".sql"))
+                .map(str::to_owned)
+                .collect();
+            // The implied rules of a source follow it.
+            let far = tests.iter().any(|rule| rule == "far.code.not_null");
+            assert_eq!(far, yaml.contains("identifier: \"far\""));
+            tests
+        };
+        let implied = ["rows.id.not_null", "rows.id_key", "rows.name.not_null"];
+        assert_eq!(
+            files(run(None, &[])),
+            [&["distant", "far.code.not_null", "own"], &implied[..]].concat()
+        );
+        let module = run(None, &["--module", "a.pietto"]);
+        assert_eq!(files(module), [&["own"], &implied[..]].concat());
+        assert_eq!(files(run(Some("names"), &[])), implied);
+        assert_eq!(files(run(None, &["--kind", "query"])), implied);
+    }
+    // A check is no model: alone it gives no package.
+    let alone = run(Some("own"), &[]);
+    if writable() {
+        assert_eq!(alone.exit, 2);
+        assert!(
+            alone.stderr.contains("emission_selector"),
+            "{}",
+            alone.stderr
+        );
+    }
+    // The names of its table are read by dbt as those of a model's are.
+    refused(
+        &data_tests(
+            &project(&modules, &contract(&[("code", "c {{", &int)])),
+            "shop",
+            None,
+        ),
+        2,
+        &[
+            "dbt_input: column app.far.c {{ is not an ASCII identifier.",
+            "dbt_input: column app.far.c {{ contains {{, which export-dbt does not write.",
+        ],
+    );
+    // A rule without a statement stops the package and is named.
+    let undescribed = project(&modules, &contract(&[("code", "code", &int)])[..1]);
+    let run = data_tests(&undescribed, "shop", None);
+    if writable() {
+        assert_eq!(run.exit, 1);
+        let line = "pietto export-dbt: error: dbt_statement: check distant in b.pietto has no SQL, so it cannot become a data test:\npietto.sql-emission.v1 BLOCKED\n";
+        assert!(run.stderr.starts_with(line), "{}", run.stderr);
+        assert!(!run.out.exists());
+    }
+}
+
+fn keyed(sources: [&str; 2], key: &str) -> Vec<(&'static str, String)> {
+    let body = |source: &str| {
+        format!(
+            "shape Row:\n    id: Int\n    name: Text\n    {key} = unique(id, name)\n\nsource {source}: Row = postgres.table(\"app.items\")\n\nquery {}_names:\n    from {source}\n    group by id\n    select id, name = first(name, order by name)\n",
+            source.to_lowercase()
+        )
+    };
+    let [a, b] = sources;
+    vec![("a.pietto", body(a)), ("b.pietto", body(b))]
+}
+
+#[test]
+fn a_data_test_has_one_name_for_one_rule() {
+    let fields = &[("id", "id", &*whole(INT8)), ("name", "name", &*whole(TEXT))];
+    let rows = |names: [&str; 2], relations: [&str; 2]| {
+        let of = |at: usize, module| source(module, names[at], ("app", relations[at]), fields);
+        vec![of(0, "a.pietto"), of(1, "b.pietto")]
+    };
+    let run = |names: [&str; 2], relations, key: &str| {
+        let mut modules = keyed(names, key);
+        // Two models of one name are a refusal of their own.
+        modules[1].1 = modules[1].1.replace("query ", "query other_");
+        let root = project(&modules, &rows(names, relations));
+        data_tests(&root, "sales", None)
+    };
+    let same = run(["rows", "rows"], ["items", "items"], "pair");
+    if writable() {
+        assert_eq!((same.exit, same.stderr.as_str()), (0, ""));
+        let tree = tree(&same.out).into_iter().map(|(path, _)| path);
+        let names: Vec<_> = tree.filter(|path| path.starts_with("tests/")).collect();
+        let expected = ["id.not_null", "name.collation", "name.not_null", "pair"]
+            .map(|rule| format!("tests/sales__rows.{rule}.sql"));
+        assert_eq!(names, expected);
+    }
+    refused(
+        &run(["rows", "rows"], ["items", "others"], "pair"),
+        1,
+        &[
+            "dbt_statement: not_null rows.id.not_null in a.pietto, not_null rows.id.not_null in b.pietto all become data test sales__rows.id.not_null.",
+            "dbt_statement: not_null rows.name.not_null in a.pietto, not_null rows.name.not_null in b.pietto all become data test sales__rows.name.not_null.",
+            "dbt_statement: unique rows.pair in a.pietto, unique rows.pair in b.pietto all become data test sales__rows.pair.",
+            "dbt_statement: collation rows.name.collation in a.pietto, collation rows.name.collation in b.pietto all become data test sales__rows.name.collation.",
+        ],
+    );
+    refused(
+        &run(["rows", "Rows"], ["items", "items"], "pair"),
+        1,
+        &[
+            "dbt_statement: not_null rows.id.not_null in a.pietto, not_null Rows.id.not_null in b.pietto all become data test sales__rows.id.not_null.",
+            "dbt_statement: not_null rows.name.not_null in a.pietto, not_null Rows.name.not_null in b.pietto all become data test sales__rows.name.not_null.",
+            "dbt_statement: unique rows.pair in a.pietto, unique Rows.pair in b.pietto all become data test sales__rows.pair.",
+            "dbt_statement: collation rows.name.collation in a.pietto, collation Rows.name.collation in b.pietto all become data test sales__rows.name.collation.",
+        ],
+    );
+    // A check takes its name in the same way.
+    let own = |table: &str, key: &str| {
+        format!(
+            "{SHAPE}\nsource others: Row = postgres.table(\"app.others\")\n\nrelationship Same(a: Row, b: Row):\n    a.id == b.id\n\nquery {table}:\n    from rows\n    select id\n\ncheck {key}:\n    from rows\n    ensure any(Same(rows, o) for o in others)\n"
+        )
+    };
+    let modules = [
+        ("a.pietto", own("first", "known")),
+        ("b.pietto", own("second", "Known")),
+    ];
+    let sources: Vec<_> = (["a.pietto", "b.pietto"].iter())
+        .flat_map(|module| {
+            [("rows", "items"), ("others", "others")]
+                .map(|(name, relation)| source(module, name, ("app", relation), fields))
+        })
+        .collect();
+    refused(
+        &data_tests(&project(&modules, &sources), "sales", None),
+        1,
+        &[
+            "dbt_statement: check known in a.pietto, check Known in b.pietto all become data test sales__known.",
+        ],
+    );
+    // `sales__rows.` and `.sql` take 16 of the 255 bytes.
+    let longest = "k".repeat(239);
+    let written = run(["rows", "rows"], ["items", "items"], &longest);
+    assert_eq!(written.exit, if writable() { 0 } else { 2 });
+    let long = "k".repeat(240);
+    let line = format!(
+        "dbt_statement: unique rows.{long} in a.pietto becomes data test sales__rows.{long}, whose file name is longer than 255 bytes."
+    );
+    refused(
+        &run(["rows", "rows"], ["items", "items"], &long),
+        1,
+        &[&line],
+    );
+}
+
+/// The YAML of the semantic models of an export, `""` where it has none.
+fn semantics(run: &Run) -> String {
+    let path = run.out.join("models/semantic/shop__semantic_models.yml");
+    std::fs::read_to_string(path).unwrap_or_default()
+}
+
+/// The members that a semantic model leaves out, each with its reason.
+fn left_out(yaml: &str) -> Vec<(&str, &str)> {
+    let value = |line: &'_ str, key: &str| -> Option<(usize, usize)> {
+        let at = line.find(key)? + key.len();
+        Some((at, line.len() - 1))
+    };
+    let lines: Vec<&str> = yaml.lines().collect();
+    (lines.windows(2))
+        .filter_map(|pair| {
+            let (from, to) = value(pair[0], "- member: \"")?;
+            let member = &pair[0][from..to];
+            let (from, to) = value(pair[1], "reason: \"")?;
+            Some((member, &pair[1][from..to]))
+        })
+        .collect()
+}
+
+/// `m.pietto`: orders by day, keyed by `id`, with a text and a time, and `body`.
+fn timed(body: &str) -> (Vec<(&'static str, String)>, Vec<String>) {
+    let shape = "shape Sale:\n    id: Int\n    buyer: Int\n    name: Text\n    sold: Date\n    id_key = unique(id)\n\nshape Buyer:\n    id: Int\n    name: Text\n    buyer_key = unique(id)\n\nsource sales: Sale = postgres.table(\"app.sales\")\nsource buyers: Buyer = postgres.table(\"app.buyers\")\n\n";
+    let date = r#"{"storage":{"kind":"pg_date"},"nullable":false,"domain":{"kind":"date"}}"#;
+    let sales = source(
+        "m.pietto",
+        "sales",
+        ("app", "sales"),
+        &[
+            ("id", "id", INT8),
+            ("buyer", "buyer", INT8),
+            ("name", "name", TEXT),
+            ("sold", "sold", date),
+        ],
+    );
+    let buyers = source(
+        "m.pietto",
+        "buyers",
+        ("app", "buyers"),
+        &[("id", "id", INT8), ("name", "name", TEXT)],
+    );
+    (
+        vec![("m.pietto", format!("{shape}{body}"))],
+        vec![sales, buyers],
+    )
+}
+
+fn timed_export(body: &str, options: &[&str]) -> Run {
+    let (modules, sources) = timed(body);
+    export_with(
+        &project(&modules, &sources),
+        "shop",
+        None,
+        MAX_BATCH_BYTES,
+        options,
+    )
+}
+
+#[test]
+fn the_models_of_a_project_become_semantic_models() {
+    let run = export(&fixture("semantic/project"), "shop", None, MAX_BATCH_BYTES);
+    if !writable() {
+        return;
+    }
+    assert_eq!((run.exit, run.stderr.as_str()), (0, ""));
+    let counts = "8 models, 4 source tables, 4 semantic models, 10 metrics, 11 omitted members.\n";
+    assert!(run.stdout.ends_with(counts), "{}", run.stdout);
+    let (golden, written) = (tree(&fixture("semantic/golden")), tree(&run.out));
+    let texts = |tree: &[(String, Vec<u8>)]| -> Vec<(String, String)> {
+        (tree.iter())
+            .map(|(path, data)| (path.clone(), String::from_utf8_lossy(data).into_owned()))
+            .collect()
+    };
+    assert_eq!(texts(&written), texts(&golden));
+}
+
+#[test]
+fn a_project_without_a_model_has_no_semantic_file() {
+    if !writable() {
+        return;
+    }
+    let run = timed_export("query all_sales:\n    from sales\n    select id\n", &[]);
+    assert_eq!(run.exit, 0, "{}", run.stderr);
+    assert!(run.stdout.ends_with(": 1 model, 1 source table.\n"));
+    assert_eq!(semantics(&run), "");
+}
+
+#[test]
+fn a_model_of_an_exported_query_reads_its_dbt_model() {
+    if !writable() {
+        return;
+    }
+    let daily = "query daily:\n    from sales\n    group by sold\n    select:\n        sold\n        number = count()\n\n";
+    let plain = format!("{daily}model daily:\n    all_sales = sum(number)\n");
+    let run = timed_export(&plain, &[]);
+    let yaml = semantics(&run);
+    assert!(yaml.contains("model: \"ref('shop_daily')\""), "{yaml}");
+    // The key is a time as well, along which the measure is summed.
+    assert!(yaml.contains("agg_time_dimension: \"sold\""), "{yaml}");
+    assert!(!run.out.join("models/shop__daily.sql").exists());
+    // A computed value needs rows of its own.
+    let computed = format!("{daily}model daily:\n    twice = sum(number * 2)\n");
+    let run = timed_export(&computed, &[]);
+    assert!(semantics(&run).contains("model: \"ref('shop__daily')\""));
+    let sql = std::fs::read_to_string(run.out.join("models/shop__daily.sql")).expect("rows");
+    assert!(sql.contains("AS \"twice\""), "{sql}");
+}
+
+#[test]
+fn what_metricflow_cannot_hold_is_left_out_with_its_reason() {
+    if !writable() {
+        return;
+    }
+    let body = "relationship Bought(s: Sale, b: Buyer):\n    s.buyer == b.id\n\nmodel buyers:\n    sales = sales on Bought(sales, buyers)\n    people = count()\n\nmodel sales:\n    first_buyer = buyers on Bought(sales, first_buyer)\n    second_buyer = buyers on Bought(sales, second_buyer)\n    named = buyers on sales.buyer == named.id and sales.name == named.name\n    week = sold\n    number = count()\n    largest = max(id)\n    mean = avg(id)\n    ratio = largest / number\n    some = any(s.id > 1 for s in group)\n    unnamed = max(id) - min(id)\n    after_mean = mean + 1\n    doubled = 2 * largest - number\n";
+    let run = timed_export(body, &[]);
+    assert_eq!(run.exit, 0, "{}", run.stderr);
+    let yaml = semantics(&run);
+    let name = "MetricFlow takes no such name";
+    let same = "another path has the same target; give the second role its own table with one path";
+    let digits = "MetricFlow averages and divides in other digits";
+    let expected = [
+        ("sales", "MetricFlow joins no path to several rows"),
+        (
+            "people",
+            "MetricFlow needs a time dimension, a Date or a Timestamp, beside a measure",
+        ),
+        ("first_buyer", same),
+        ("second_buyer", same),
+        ("named", same),
+        ("week", name),
+        ("mean", digits),
+        ("ratio", digits),
+        (
+            "some",
+            "MetricFlow has no such aggregate with Pietto's value",
+        ),
+        (
+            "unnamed",
+            "a metric adds, subtracts and multiplies measures of its model and numbers; give each aggregate a name",
+        ),
+        ("after_mean", "it reads a member that is left out"),
+    ];
+    assert_eq!(left_out(&yaml), expected);
+    let doubled = "expr: \"((2 * shop_sales_largest) - shop_sales_number)\"";
+    assert!(yaml.contains(doubled), "{yaml}");
+}
+
+#[test]
+fn a_name_is_one_kind_of_thing_in_all_semantic_models() {
+    if !writable() {
+        return;
+    }
+    let body =
+        "model sales:\n    seen = sold\n    number = count()\n\nmodel buyers:\n    seen = name\n";
+    let run = timed_export(body, &[]);
+    let reason = "the name is one of another kind in the exported models";
+    let yaml = semantics(&run);
+    assert_eq!(left_out(&yaml), [("seen", reason), ("seen", reason)]);
+}
+
+#[test]
+fn the_selectors_choose_the_models_with_their_relations() {
+    if !writable() {
+        return;
+    }
+    let body = "query ids:\n    from sales\n    select id\n\nmodel ids:\n    many = count()\n\nmodel sales:\n    number = count()\n";
+    let models = |options: &[&str]| -> Vec<String> {
+        let run = timed_export(body, options);
+        assert_eq!(run.exit, 0, "{}", run.stderr);
+        (semantics(&run).lines())
+            .filter_map(|line| Some(line.strip_prefix("    model: \"ref('")?.replace("')\"", "")))
+            .collect()
+    };
+    assert_eq!(models(&[]), ["shop_ids", "shop__sales"]);
+    assert_eq!(models(&["--kind", "query"]), ["shop_ids"]);
+    // Without a time dimension dbt still asks for a time spine: one without a day.
+    let run = timed_export(body, &["--kind", "query"]);
+    let spine = std::fs::read_to_string(run.out.join("models/shop__time_spine.sql"));
+    let empty = "SELECT CAST(NULL AS date) AS \"date_day\" WHERE false\n";
+    assert_eq!(spine.expect("a spine"), empty);
+    // A model of a source is no table or query.
+    let alone = "model sales:\n    number = count()\n";
+    let run = timed_export(alone, &["--kind", "query"]);
+    assert_eq!(run.exit, 2);
+    assert!(run.stderr.contains("emission_selector"), "{}", run.stderr);
+}
+
+#[test]
+fn the_rows_of_a_model_keep_the_rules_of_a_dbt_model() {
+    if !writable() {
+        return;
+    }
+    let long = "a".repeat(46);
+    let body = format!(
+        "query {long}:\n    from sales\n    select id\n\nmodel {long}:\n    twice = sum(id * 2)\n"
+    );
+    let run = timed_export(&body, &[]);
+    // `shop_` and the name have 51 bytes, `shop__` and the name 52.
+    let line = format!(
+        "pietto export-dbt: error: dbt_statement: model {long} in m.pietto becomes model shop__{long}, which is longer than 51 bytes.\n"
+    );
+    assert_eq!((run.exit, run.stderr.as_str()), (1, line.as_str()));
+    let body = "model sales:\n    twice = sum(id * 2)\n    number = count()\n";
+    let run = timed_export(body, &["--lineage", "--data-tests", "--model-checks"]);
+    assert_eq!(run.exit, 0, "{}", run.stderr);
+    let models = std::fs::read_to_string(run.out.join("models/_pietto_models.yml"));
+    assert!(models.expect("models").contains("kind: \"model\""));
+    assert!(run.out.join("tests/shop__sales.id_key.sql").exists());
+}
+
+#[test]
+fn the_time_spine_cannot_replace_another_relation() {
+    if !writable() {
+        return;
+    }
+    let body = "model sales:\n    number = count()\n";
+    let (modules, sources) = timed(body);
+    let long = "a".repeat(40);
+    let run = export(&project(&modules, &sources), &long, None, MAX_BATCH_BYTES);
+    assert!(
+        run.stderr
+            .contains("__time_spine, which is longer than 51 bytes."),
+        "{}",
+        run.stderr
+    );
+    assert!(!run.out.exists());
+    for suffix in ["", "__dbt_tmp", "__dbt_backup"] {
+        let relation = format!("SHOP__TIME_SPINE{suffix}");
+        let (mut modules, mut sources) = timed(body);
+        modules[0].1 = modules[0]
+            .1
+            .replace("app.buyers", &format!("app.{relation}"));
+        sources[1] = sources[1].replace(
+            r#""relation":{"namespace":"app","name":"buyers""#,
+            &format!(r#""relation":{{"namespace":"app","name":"{relation}""#),
+        );
+        let run = export(&project(&modules, &sources), "shop", None, MAX_BATCH_BYTES);
+        assert!(
+            run.stderr
+                .contains(&format!("would build over relation app.{relation} ")),
+            "{}",
+            run.stderr
+        );
+        assert!(!run.out.exists());
+    }
+}
+
+#[test]
+fn the_time_spine_and_the_rows_of_a_model_need_different_names() {
+    if !writable() {
+        return;
+    }
+    let (mut modules, mut sources) = timed("model sales:\n    number = count()\n");
+    modules[0].1 = modules[0].1.replace("sales", "time_spine");
+    sources[0] = sources[0].replace("sales", "time_spine");
+    let run = export(&project(&modules, &sources), "shop", None, MAX_BATCH_BYTES);
+    assert!(
+        run.stderr.contains("all become model shop__time_spine."),
+        "{}",
+        run.stderr
+    );
+    assert!(!run.out.exists());
+}
+
+#[test]
+fn a_foreign_entity_uses_the_bound_fields_of_one_equality() {
+    if !writable() {
+        return;
+    }
+    let (mut modules, mut sources) = timed("export source sales\n");
+    modules.push((
+        "people.pietto",
+        "shape Person:\n    person_id: Int\n    alias_id: Int\n    first_key = unique(person_id)\n    other_key = unique(alias_id)\nsource people: Person = postgres.table(\"app.people\")\nexport source people\n".to_owned(),
+    ));
+    sources.push(source(
+        "people.pietto",
+        "people",
+        ("app", "people"),
+        &[
+            ("person_id", "person_id", INT8),
+            ("alias_id", "alias_id", INT8),
+        ],
+    ));
+    let read = |condition: &str, selection: Option<&str>| {
+        let mut modules = modules.clone();
+        modules.push((
+            "report.pietto",
+            format!("from \"m.pietto\" import source sales as orders\nfrom \"people.pietto\" import source people as buyers\n\nmodel orders:\n    person = buyers on {condition}\n\nmodel buyers:\n    copies = person_id\n"),
+        ));
+        let run = export(
+            &project(&modules, &sources),
+            "shop",
+            selection,
+            MAX_BATCH_BYTES,
+        );
+        assert_eq!(run.exit, 0, "{condition}: {}", run.stderr);
+        semantics(&run)
+    };
+    let qualified = read("orders.buyer == person.person_id", None);
+    assert!(
+        qualified.contains(
+            "name: \"shop_buyers\"\n        type: \"foreign\"\n        expr: \"\\\"buyer\\\"\""
+        ),
+        "{qualified}"
+    );
+    for condition in [
+        "buyer == person_id",
+        "person_id == buyer",
+        "person.person_id == buyer",
+        "orders.buyer == person_id",
+    ] {
+        assert_eq!(read(condition, None), qualified, "{condition}");
+    }
+    let no_key = "its target has no exported model with the joined field as its key";
+    for (condition, selection, reason) in [
+        ("buyer == alias_id", None, no_key),
+        ("buyer == person_id", Some("orders"), no_key),
+        (
+            "buyer == person_id and orders.id > 0",
+            None,
+            "MetricFlow joins on one equality of two fields",
+        ),
+    ] {
+        let yaml = read(condition, selection);
+        assert_eq!(left_out(&yaml), [("person", reason)], "{yaml}");
+        assert!(!yaml.contains("type: \"foreign\""), "{yaml}");
+    }
+}
+
+#[test]
+fn two_paths_to_one_relation_are_both_left_out_even_if_only_one_is_an_equality() {
+    if !writable() {
+        return;
+    }
+    let run = timed_export(
+        "model buyers:\n    people = count()\n\nmodel sales:\n    buyer_one = buyers on sales.buyer == buyer_one.id\n    same_name = buyers on sales.buyer == same_name.id and sales.name == same_name.name\n    number = count()\n",
+        &[],
+    );
+    assert_eq!(run.exit, 0, "{}", run.stderr);
+    let yaml = semantics(&run);
+    assert!(!yaml.contains("type: \"foreign\""), "{yaml}");
+    for path in ["buyer_one", "same_name"] {
+        assert!(
+            left_out(&yaml)
+                .iter()
+                .any(|(name, reason)| *name == path && reason.contains("table")),
+            "{yaml}"
+        );
+    }
+}
+
+#[test]
+fn a_model_in_a_second_module_keeps_its_own_yaml_checks() {
+    if !writable() {
+        return;
+    }
+    let (mut modules, sources) =
+        timed("query daily:\n    from sales\n    select id, sold\n\nexport query daily\n");
+    modules.push((
+        "{{.pietto",
+        "from \"m.pietto\" import query daily\n\nmodel daily:\n    number = count()\n".to_owned(),
+    ));
+    let run = export(&project(&modules, &sources), "shop", None, MAX_BATCH_BYTES);
+    assert!(
+        run.stderr.contains("module path {{.pietto contains {{"),
+        "{}",
+        run.stderr
+    );
+    assert!(!run.out.exists());
+}
+
+#[test]
+fn metric_names_do_not_hide_entities_or_each_other() {
+    if !writable() {
+        return;
+    }
+    let run = timed_export(
+        "query sales_number:\n    from sales\n    group by sold\n    select sold, orders = count()\n\nmodel sales_number:\n    days = count()\n\nmodel sales:\n    number = count()\n    twice = number * 2\n",
+        &[],
+    );
+    assert_eq!(run.exit, 0, "{}", run.stderr);
+    let yaml = semantics(&run);
+    assert_eq!(
+        left_out(&yaml)
+            .iter()
+            .map(|(name, _)| *name)
+            .collect::<Vec<_>>(),
+        ["number", "twice"],
+        "{yaml}"
+    );
+}
+
+#[test]
+fn a_constant_is_a_computed_column_and_a_qualified_measure_is_a_metric() {
+    if !writable() {
+        return;
+    }
+    let run = timed_export(
+        "RATE: Int = 2\n\nmodel sales:\n    amount = sum(id * RATE)\n    number = count()\n    twice = sales.number * 2\n",
+        &[],
+    );
+    assert_eq!(run.exit, 0, "{}", run.stderr);
+    let yaml = semantics(&run);
+    assert!(yaml.contains("expr: \"(shop_sales_number * 2)\""), "{yaml}");
+    assert!(yaml.contains("expr: \"\\\"amount\\\"\""), "{yaml}");
+}
+
+#[test]
+fn columns_without_a_dbt_type_leave_the_others_intact() {
+    if !writable() {
+        return;
+    }
+    let uuid = r#"{"storage":{"kind":"pg_uuid"},"nullable":false,"domain":{"kind":"uuid","encoding":"standard_bytes"}}"#;
+    let (mut modules, mut sources) =
+        timed("model sales:\n    buyers = count_distinct(buyer)\n    number = count()\n");
+    modules[0].1 = modules[0].1.replace("buyer: Int", "buyer: UUID");
+    sources[0] = sources[0].replace(
+        &format!("\"column\":\"buyer\",\"representation\":{INT8}"),
+        &format!("\"column\":\"buyer\",\"representation\":{uuid}"),
+    );
+    let run = export(&project(&modules, &sources), "shop", None, MAX_BATCH_BYTES);
+    assert_eq!(run.exit, 0, "{}", run.stderr);
+    let yaml = semantics(&run);
+    assert_eq!(
+        left_out(&yaml),
+        [
+            ("buyer", "export-dbt does not qualify its storage"),
+            ("buyers", "it reads a member that is left out")
+        ]
+    );
+    assert!(yaml.contains("shop_sales_number"));
+    let root = project(
+        &[("m.pietto", "shape K:\n    id: UUID\n\nsource keys: K = postgres.table(\"app.keys\")\n\nmodel keys:\n    number = count()\n".to_owned())],
+        &[source("m.pietto", "keys", ("app", "keys"), &[("id", "id", uuid)])],
+    );
+    let run = export(&root, "shop", None, MAX_BATCH_BYTES);
+    assert!(
+        run.stderr.contains("has column id of storage pg_uuid"),
+        "{}",
+        run.stderr
+    );
+    assert!(!run.out.exists());
 }

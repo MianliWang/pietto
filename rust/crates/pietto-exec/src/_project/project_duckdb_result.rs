@@ -12,12 +12,14 @@
 
 use std::sync::Arc;
 
+use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, RecordBatch, make_array};
 use arrow_data::ArrayData;
 use arrow_data::transform::{Capacities, MutableArrayData};
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef, TimeUnit};
-use pietto_emit::_project::project_duckdb_emission::DuckDBExecutionFacts;
+use pietto_emit::_project::project_duckdb_emission::{DuckDBExecutionFacts, ResultField};
 use pietto_plan::_project::project_sql_plan::Raised;
+use pietto_results::_project::project_arrow_result::utc_timestamp;
 use pietto_results::_project::project_result_binding::_storages;
 use pietto_results::_project::project_result_contract::{Raise, fail};
 
@@ -37,12 +39,13 @@ pub const ARROW: &[(&str, &[&str])] = &[
     ("arrow_float64", &["float64"]),
     ("arrow_date32", &["date32"]),
     ("arrow_timestamp_us", &["timestamp", "us"]),
+    ("arrow_timestamp_us_utc", &["timestamp", "us", "UTC"]),
     ("arrow_decimal128", &["decimal128"]),
 ];
 
 /// py: `_project/project_duckdb_result.py:36`
 /// The Arrow type of one admitted logical type's DuckDB storage kind; a `Decimal` has its
-/// (precision, scale), a `Timestamp` no time zone.
+/// (precision, scale), a `Timestamp` no time zone and an `Instant` UTC.
 ///
 /// # Errors
 /// Python's class for a tag outside the family (`KeyError`), arguments the type constructor does
@@ -58,6 +61,8 @@ pub fn arrow_type(tag: &str, decimal: Option<(i64, i64)>) -> Result<DataType, Ra
         ));
     };
     Ok(match (kind, decimal) {
+        // DuckDB computes with a BIGINT of microseconds.
+        ("arrow_int64", None) if tag == "Duration" => DataType::Duration(TimeUnit::Microsecond),
         ("arrow_int64", None) => DataType::Int64,
         ("arrow_string" | "arrow_json_utf8", None) => DataType::Utf8,
         ("arrow_binary", None) => DataType::Binary,
@@ -66,6 +71,7 @@ pub fn arrow_type(tag: &str, decimal: Option<(i64, i64)>) -> Result<DataType, Ra
         ("arrow_float64", None) => DataType::Float64,
         ("arrow_date32", None) => DataType::Date32,
         ("arrow_timestamp_us", None) => DataType::Timestamp(TimeUnit::Microsecond, None),
+        ("arrow_timestamp_us_utc", None) => utc_timestamp(),
         ("arrow_decimal128", Some((precision, scale))) => {
             let Ok(p @ 1..=38) = u8::try_from(precision) else {
                 return Err(Raised::value_error("precision should be between 1 and 38"));
@@ -86,6 +92,27 @@ pub fn arrow_type(tag: &str, decimal: Option<(i64, i64)>) -> Result<DataType, Ra
     })
 }
 
+/// `str()` of a type of [`arrow_type`] as PyArrow gives it.
+#[must_use]
+pub fn arrow_name(kind: &DataType) -> String {
+    match kind {
+        DataType::Int64 => "int64".to_owned(),
+        DataType::Utf8 => "string".to_owned(),
+        DataType::Binary => "binary".to_owned(),
+        DataType::FixedSizeBinary(size) => format!("fixed_size_binary[{size}]"),
+        DataType::Boolean => "bool".to_owned(),
+        DataType::Float64 => "double".to_owned(),
+        DataType::Date32 => "date32[day]".to_owned(),
+        DataType::Timestamp(TimeUnit::Microsecond, None) => "timestamp[us]".to_owned(),
+        DataType::Timestamp(TimeUnit::Microsecond, Some(zone)) => {
+            format!("timestamp[us, tz={zone}]")
+        }
+        DataType::Duration(TimeUnit::Microsecond) => "duration[us]".to_owned(),
+        DataType::Decimal128(p, s) => format!("decimal128({p}, {s})"),
+        other => other.to_string(),
+    }
+}
+
 /// py: `_project/project_duckdb_result.py:44`
 /// The compiled result: its labels in result order, each with its logical type's Arrow type and
 /// its nullability.
@@ -93,17 +120,30 @@ pub fn arrow_type(tag: &str, decimal: Option<(i64, i64)>) -> Result<DataType, Ra
 /// # Errors
 /// [`arrow_type`]'s.
 pub fn result_schema(facts: &DuckDBExecutionFacts) -> Result<SchemaRef, Raised> {
-    let fields = (facts.result.iter())
-        .map(|(label, tag, nullable, decimal)| {
-            let field = Field::new(label, arrow_type(tag, *decimal)?, *nullable);
-            Ok(if tag == "UUID" {
-                field.with_metadata(pietto_results::_project::project_arrow_result::uuid_metadata())
-            } else {
-                field
-            })
-        })
+    let fields = (facts.result.iter().enumerate())
+        .map(|(at, column)| result_field(column, facts.elements.get(&at)))
         .collect::<Result<Vec<_>, Raised>>()?;
     Ok(Arc::new(Schema::new(fields)))
+}
+
+/// A list is `list<item: struct<...> not null>`, as `postgres_rows` returns it.
+fn result_field(
+    (label, tag, nullable, decimal): &ResultField,
+    element: Option<&Vec<ResultField>>,
+) -> Result<Field, Raised> {
+    if let Some(element) = element {
+        let fields = (element.iter())
+            .map(|field| result_field(field, None))
+            .collect::<Result<Vec<_>, Raised>>()?;
+        let item = Field::new("item", DataType::Struct(fields.into()), false);
+        return Ok(Field::new(label, DataType::List(Arc::new(item)), *nullable));
+    }
+    let field = Field::new(label, arrow_type(tag, *decimal)?, *nullable);
+    Ok(if tag == "UUID" {
+        field.with_metadata(pietto_results::_project::project_arrow_result::uuid_metadata())
+    } else {
+        field
+    })
 }
 
 /// A `pyarrow.Table`: one schema and its chunks (record batches of that schema), in order.
@@ -192,8 +232,13 @@ fn referenced(array: &ArrayRef) -> usize {
             let offsets = data.buffer::<i64>(0);
             8 * length + (offsets[length] - offsets[0]) as usize
         }
-        // shortcut: flat fixed-width types only (all result_schema and the SQLite route build);
-        // a nested type needs its children's ranges, add them when a route delivers one.
+        DataType::List(_) => {
+            let list = array.as_list::<i32>();
+            let (first, last) = (list.offsets()[0], list.offsets()[length]);
+            4 * length + referenced(&list.values().slice(first as usize, (last - first) as usize))
+        }
+        DataType::Struct(_) => array.as_struct().columns().iter().map(referenced).sum(),
+        // shortcut: fixed-width types only (all else that result_schema and the SQLite route build).
         other => other.primitive_width().unwrap_or(0) * length,
     };
     validity + values

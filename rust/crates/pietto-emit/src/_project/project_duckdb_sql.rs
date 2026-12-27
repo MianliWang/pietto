@@ -9,10 +9,17 @@ use std::sync::Arc;
 use pietto_plan::_project::project_sql_emission_parameters::{
     Date, Datetime, DecimalValue, PyValue,
 };
+use pietto_sql::sql::null_order::{NullOrderDialect, null_order_sql};
+use pietto_sql::sql::render::ONE_ZERO;
 
+use pietto_sql::sql::failures::{DATE_OUT_OF_RANGE, TIMESTAMP_OUT_OF_RANGE};
+
+use pietto_semantic::semantic::decimal_quotients::{Core, Fraction};
+use pietto_semantic::semantic::decimal_rounding::Rounding;
 use pietto_semantic::semantic::decimal_types::{self, DecimalType};
-use pietto_sql::sql::failures::DATE_OUT_OF_RANGE;
 
+use crate::_project::project_duckdb_times::DAY;
+use crate::_project::project_scalar_meaning::MIN_TIMESTAMP_TICKS;
 use crate::_project::project_sql_emission_contract::MAX_SQL_BYTES;
 use crate::py::DuckDBReadOrDuckDBLiteralOrDuckDBParameter as Term;
 
@@ -40,8 +47,11 @@ pub const CASTS: &[(&str, &str)] = &[
     ("Bool", "BOOLEAN"),
     ("Date", "DATE"),
     ("Timestamp", "TIMESTAMP"),
+    ("Instant", "TIMESTAMPTZ"),
     ("Decimal", "DECIMAL"),
     ("UUID", "BLOB"),
+    // Microseconds.
+    ("Duration", "BIGINT"),
 ];
 
 /// py: `_project/project_duckdb_sql.py:40`
@@ -80,8 +90,13 @@ pub fn _value(tag: &str, value: &PyValue) -> bool {
     }
 }
 
-/// py: `_project/project_duckdb_sql.py:47`
-pub const DIRECTIONS: &[(bool, &str)] = &[(false, " ASC NULLS LAST"), (true, " DESC NULLS FIRST")];
+/// What follows an ORDER BY key: its direction and the place of None, which DuckDB SQL always
+/// writes, as `default_null_order` is a setting.
+pub fn sort_order(descending: bool, nulls_first: bool) -> String {
+    let direction = if descending { " DESC" } else { " ASC" };
+    let order = null_order_sql(NullOrderDialect::Written, descending, nulls_first, true);
+    format!("{direction}{}", order.place)
+}
 
 /// py: `_project/project_duckdb_sql.py:49`
 pub const MAX_LIMIT: i64 = i64::MAX;
@@ -108,6 +123,19 @@ const FLOAT_AGGREGATES: &[(&str, &[&str])] = &[
 
 /// py: `_project/project_duckdb_sql.py:59`
 pub const FLOAT_OVERFLOW: &str = "Pietto Float overflow: the result is outside binary64";
+
+/// What closes the `coalesce(` around a sum of the type `tag`, or of a Decimal of these digits: its
+/// zero, which DuckDB would give ten digits of its own.
+pub(super) fn zero_close(tag: &str, decimal: Option<(i64, i64)>) -> String {
+    match decimal {
+        Some((precision, scale)) => format!(", CAST(0 AS DECIMAL({precision},{scale})))"),
+        None if tag == "Float" => ", 0.0)".to_owned(),
+        None => ", 0)".to_owned(),
+    }
+}
+
+/// The total of [`SumForm::Halves`] past the 38 digits that DuckDB holds.
+pub const DECIMAL_OVERFLOW: &str = "Pietto Decimal overflow: the sum has more than 38 digits";
 
 /// py: `_project/project_duckdb_sql.py:60`
 pub const FLOAT_UNDERFLOW: &str = "Pietto Float underflow: a product of two non-zero Float values rounded to 0; use Int or scale the values";
@@ -206,6 +234,15 @@ pub fn null(term: &Term) -> bool {
     matches!(term, Term::DuckDBLiteral(l) if matches!(l.value, PyValue::None))
 }
 
+/// The NULL that a scalar call takes. DuckDB reads an untyped one beside `||` as a list.
+pub(super) fn null_argument(operator: &str) -> &'static str {
+    if operator == "concat" {
+        "CAST(NULL AS VARCHAR)"
+    } else {
+        "NULL"
+    }
+}
+
 fn uuid_parameter(term: &Term) -> bool {
     matches!(term, Term::DuckDBParameter(p) if p.tag == "UUID")
 }
@@ -228,6 +265,40 @@ pub struct DecimalRules {
     pub(super) rounded: fn(Digits, i64) -> Option<Digits>,
 }
 
+/// The texts before, between and after the operands of a Decimal `+`, `-` or `*` of these digits,
+/// where an Int literal is marked, so that DuckDB computes it exactly in the type `result`.
+pub(super) fn decimal_operation(
+    operator: &str,
+    inputs: [(i64, i64); 2],
+    literals: [bool; 2],
+    result: (i64, i64),
+) -> [String; 3] {
+    // DuckDB's own type has the digits of `EMISSION`, but it multiplies two factors of at
+    // most 18 digits in 64 bits and fails past 18 digits. One of 19 takes it to 128 bits. It
+    // reads a BIGINT as DECIMAL(19,0), so only a literal of fewer digits needs a cast to them.
+    let mut casts = [0, 1].map(|i| (literals[i] && inputs[i].0 < 19).then_some(inputs[i]));
+    if operator == "*" && result.0 > 18 && inputs.iter().all(|(digits, _)| *digits <= 18) {
+        casts[0] = Some((19, inputs[0].1));
+    }
+    let own = (EMISSION.arithmetic)(operator, [casts[0].unwrap_or(inputs[0]), inputs[1]]);
+    let before = casts.map(|cast| if cast.is_some() { "CAST(" } else { "" });
+    let [left, right] = casts.map(|cast| {
+        cast.map_or(String::new(), |digits| {
+            format!(" AS DECIMAL{})", _pair(&digits))
+        })
+    });
+    let (open, close) = if own == Some(result) {
+        ("(", ")".to_owned())
+    } else {
+        ("CAST(", format!(" AS DECIMAL{})", _pair(&result)))
+    };
+    [
+        format!("{open}{}", before[0]),
+        format!("{left} {operator} {}", before[1]),
+        format!("{right}{close}"),
+    ]
+}
+
 /// The rules of emission. A result of more than 38 digits has 38, and DuckDB fails the statement
 /// for a value past them.
 pub(super) const EMISSION: DecimalRules = DecimalRules {
@@ -240,68 +311,357 @@ pub(super) const EMISSION: DecimalRules = DecimalRules {
         Some(pair(decimal_types::branches(&values).digits))
     },
     rounded: |value, places| {
-        let rounded = decimal_types::rounded(digits(value), i128::from(places))?;
-        rounded.ok().map(|rounded| pair(rounded.digits))
+        let value = Fraction {
+            core: Core::Value(digits(value)),
+            steps: Vec::new(),
+        };
+        let rounded = value.at(places, Rounding::HalfAwayFromZero).ok()?;
+        Some(pair(rounded.digits))
     },
 };
 
-fn digits((precision, scale): (i64, i64)) -> DecimalType {
+pub(super) fn digits((precision, scale): (i64, i64)) -> DecimalType {
     DecimalType { precision, scale }
 }
 
-fn pair(digits: DecimalType) -> (i64, i64) {
+pub(super) fn pair(digits: DecimalType) -> (i64, i64) {
     (digits.precision, digits.scale)
 }
 
-/// The flat and staged paths use identical calendar conversions.
+/// What ends a LIMIT where relations meet other than by an inner or cross JOIN or a set operation.
+/// DuckDB 2.0.1 takes a JOIN that keeps rows without a partner, as each `not any` and scalar read
+/// becomes one, for one of 0 rows at most where a side has none by the statistics, as under
+/// `k = 9` over a column that ends at 5, or is a stored CTE over an empty table, and the groups of
+/// several grouping sets for no more than the rows of their input. It then drops a
+/// LIMIT without an OFFSET, that of its own in an `EXISTS` too, and takes a sum for 0: it decides
+/// the conditions on it, cuts it to a byte in an ORDER BY and adds without a check of the overflow.
+/// `LIMIT 3 OFFSET 0` takes the time of `LIMIT 3`, but not in a list whose rows read the
+/// outer row, where `Builder::collect` leaves the plain form.
+pub(super) const NO_BOUND: &str = " OFFSET 0";
+
+/// The texts around the two reads of a summed value whose bounds DuckDB is not to know. It has none
+/// for a CASE that can give NULL; those of a function it computes where the value is a constant.
+pub(super) const UNBOUNDED: [&str; 3] = ["CASE WHEN ", " IS NOT NULL THEN ", " END"];
+
+/// How DuckDB sums a Decimal: the type of the total, and its form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecimalSum {
+    pub precision: i64,
+    pub scale: i64,
+    pub form: SumForm,
+}
+/// DuckDB's own `sum` fails where a running total leaves 128 bits, also where the total does not,
+/// so on values of both signs its order of the rows decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SumForm {
+    /// DuckDB's `sum`, where no running total can leave 128 bits before the total has 39 digits.
+    Own,
+    /// The sum of the positive values and that of the negative ones, of this many digits each.
+    /// The running totals of one sign only grow, so whether one fails depends on no order.
+    Signs(i64),
+    /// The sums of the upper and of the lower 64 bits of each value, for a window that DuckDB
+    /// computes from rows that no frame holds together. Outside a window it is far slower.
+    Halves,
+}
+/// One part of a sum's SQL.
+pub(super) enum SumPart {
+    Open(String),
+    Argument,
+    /// The argument where the sum adds it up.
+    Summed,
+    /// The aggregate's `)`, or a window's `) OVER (...)`.
+    Close,
+    Text(String),
+}
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+impl DecimalSum {
+    /// The sum of values of these digits that all lie in `units` (of the last place), of at
+    /// most `rows` of them, or of any number. With `parts` DuckDB also adds rows that no total
+    /// of the result holds together, as in a moving window.
+    pub(super) fn new(
+        value: (i64, i64),
+        units: (i128, i128),
+        rows: Option<i128>,
+        parts: bool,
+    ) -> Self {
+        let sum = pair(decimal_types::sum(digits(value)).digits);
+        let most = units.0.saturating_abs().max(units.1.saturating_abs());
+        let rows = rows.unwrap_or_else(|| i64::MAX.into());
+        // Of values of one sign, every running total lies between 0 and the total, which
+        // DuckDB checks against 38 digits.
+        let one_sign = units.0 >= 0 || units.1 <= 0;
+        let form = if most.checked_mul(rows).is_some() || one_sign && !parts {
+            SumForm::Own
+        } else if parts {
+            SumForm::Halves
+        } else {
+            SumForm::Signs(value.0)
+        };
+        Self {
+            precision: sum.0,
+            scale: sum.1,
+            form,
+        }
+    }
+
+    /// The type that every sum of this form has: past 19 digits DuckDB holds the total in all 38.
+    fn holds(&self) -> bool {
+        (1..=MAX_PRECISION).contains(&self.precision)
+            && (0..=self.precision).contains(&self.scale)
+            && match self.form {
+                SumForm::Own => self.precision > 19,
+                SumForm::Signs(digits) => {
+                    self.precision == MAX_PRECISION
+                        && (self.scale.max(20)..=MAX_PRECISION).contains(&digits)
+                }
+                SumForm::Halves => self.precision == MAX_PRECISION,
+            }
+    }
+
+    pub(super) fn parts(&self) -> Vec<SumPart> {
+        use SumPart::{Argument, Close, Open, Summed, Text};
+        match self.form {
+            SumForm::Own if self.precision == MAX_PRECISION => {
+                return vec![Open("sum(".to_owned()), Summed, Close];
+            }
+            SumForm::Own => {
+                let cast = format!(" AS DECIMAL({},{}))", self.precision, self.scale);
+                return vec![
+                    Text("CAST(".to_owned()),
+                    Open("sum(".to_owned()),
+                    Summed,
+                    Close,
+                    Text(cast),
+                ];
+            }
+            SumForm::Signs(digits) => {
+                // A NULL stands in both sums, so a group without a value has no total. DuckDB
+                // gives a bare 0 ten digits, and the CASE with it.
+                let zero = format!("CAST(0 AS DECIMAL({digits},{}))", self.scale);
+                let mut parts = vec![Text("(".to_owned())];
+                for (other, after) in [("<", " + "), (">", ")")] {
+                    parts.extend([
+                        Open("sum(CASE WHEN ".to_owned()),
+                        Argument,
+                        Text(format!(" {other} {zero} THEN {zero} ELSE ")),
+                        Summed,
+                        Text(" END".to_owned()),
+                        Close,
+                        Text(after.to_owned()),
+                    ]);
+                }
+                return parts;
+            }
+            SumForm::Halves => {}
+        }
+        // `{upper}` and `{lower}` are the sums of the halves of the value's digits, read as one
+        // integer; `{total}` is `{high} * 2^64 + {low}`. The first test keeps it in 128 bits.
+        let high = "({upper} + ({lower} >> 64))";
+        let total = format!("({high} * 18446744073709551616 + ({{lower}} & 18446744073709551615))");
+        let place = match self.scale {
+            0 => String::new(),
+            scale => {
+                let zeros = "0".repeat(usize::try_from(scale - 1).unwrap_or(0));
+                format!(" * CAST('0.{zeros}1' AS DECIMAL({scale},{scale}))")
+            }
+        };
+        let text = format!(
+            "CASE WHEN {{upper}} IS NULL THEN NULL WHEN {high} BETWEEN -5421010862427522171 AND \
+             5421010862427522170 AND abs({total}) <= 99999999999999999999999999999999999999 THEN \
+             CAST(CAST({total} AS VARCHAR) AS DECIMAL(38,0)){place} ELSE error({}) END",
+            _text(DECIMAL_OVERFLOW)
+        );
+        let mut parts = Vec::new();
+        for piece in text.split_inclusive('}') {
+            let (before, half) = match piece.rsplit_once('{') {
+                Some((before, "upper}")) => (before, " >> 64"),
+                Some((before, _)) => (before, " & 18446744073709551615"),
+                None => {
+                    parts.push(Text(piece.to_owned()));
+                    break;
+                }
+            };
+            parts.extend([
+                Text(before.to_owned()),
+                Open("sum(CAST(replace(CAST(".to_owned()),
+                Summed,
+                Text(format!(" AS VARCHAR), '.', '') AS HUGEINT){half}")),
+                Close,
+            ]);
+        }
+        parts
+    }
+}
+
+/// The (precision, scale) of `Decimal(value)`, or of `Decimal(value, p, s)` whose digits
+/// `declared` names; None where a decimal place of the value would be lost.
+pub(super) fn decimal_converted(
+    value: (i64, i64),
+    declared: Option<(i64, i64)>,
+) -> Option<(i64, i64)> {
+    let computed = decimal_types::converted(digits(value), declared.map(digits)).ok()?;
+    Some(pair(computed.digits)).filter(|(precision, _)| *precision <= MAX_PRECISION)
+}
+
+/// A calendar call as the flat and the staged path write it: the text before each read of an
+/// operand, with the operand's position, and the closing text.
+pub(super) struct CalendarForm {
+    pub(super) reads: Vec<(String, usize)>,
+    pub(super) close: String,
+}
+
+/// How a form tests its result.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Guard {
+    /// Not at all: this is a second read of a value that the first one tests.
+    Read,
+    Plain,
+    /// Out of DuckDB's sight, since the test alone reads an operand with the guards inside it.
+    /// DuckDB takes a test away where the range that it knows of the value decides it, as that of
+    /// `CASE WHEN .. THEN 1 ELSE 2 END`, and it knows none of an `xor`, which changes no value.
+    Nested,
+}
+impl Guard {
+    /// The text on both sides of the tested number.
+    pub(super) fn around(self) -> [&'static str; 2] {
+        if self == Self::Nested {
+            ["xor(", ", 0)"]
+        } else {
+            ["", ""]
+        }
+    }
+}
+
+/// The form of a calendar call; `unit` is the one of a `date_trunc`. DuckDB's own dates go past
+/// 9999-12-31 and before 1000-01-01, so an `add_months` and a week hold a guard, which a second
+/// read of their value leaves to the first. DuckDB computes an expression that it reads twice
+/// before the CASE around it, so months that no result has wrap instead of failing.
 pub(super) fn calendar_form(
     operator: &str,
     count: usize,
     tag: &str,
-) -> Option<(&'static str, &'static str, &'static str)> {
-    Some(match (operator, count, tag) {
-        // As `month_shift` reads a date again. DuckDB computes an expression that it reads twice
-        // before the CASE around it, so months that no result has wrap here instead of failing.
-        ("add_months", 2, "Date") => (
-            "CAST((",
-            " + to_months(CAST(",
+    unit: Option<&str>,
+    guard: Guard,
+) -> Option<CalendarForm> {
+    let guarded = guard != Guard::Read;
+    let [open, end] = guard.around();
+    let year = format!(" + to_months(CAST(CASE WHEN {open}year(");
+    let form = |reads: &[(&str, usize)], close: &'static str| {
+        let reads = reads.iter().map(|(text, at)| ((*text).to_owned(), *at));
+        Some(CalendarForm {
+            reads: reads.collect(),
+            close: close.to_owned(),
+        })
+    };
+    let raise = |text: &str| format!(" THEN error({}) ELSE ", _text(text));
+    match (operator, count, tag) {
+        ("add_months", 2, "Date") if guarded => {
+            let raise = format!(
+                " AS HUGEINT){end} NOT BETWEEN 12001 AND 120000{}",
+                raise(DATE_OUT_OF_RANGE)
+            );
+            form(
+                &[
+                    ("CAST((", 0),
+                    (&year, 0),
+                    (") * 12 + month(", 0),
+                    (") + CAST(", 1),
+                    (&raise, 1),
+                ],
+                " % 108000 END AS INTEGER))) AS DATE)",
+            )
+        }
+        ("add_months", 2, "Date") => form(
+            &[("CAST((", 0), (" + to_months(CAST(", 1)],
             " % 108000 AS INTEGER))) AS DATE)",
         ),
-        ("year", 1, "Int") => ("year(", "", ")"),
-        ("month", 1, "Int") => ("month(", "", ")"),
-        ("day", 1, "Int") => ("day(", "", ")"),
-        ("hour", 1, "Int") => ("hour(", "", ")"),
-        ("minute", 1, "Int") => ("minute(", "", ")"),
-        ("date_of", 1, "Date") => ("CAST(", "", " AS DATE)"),
-        ("date_trunc", 2, "Date") => ("CAST(date_trunc(", ", ", ") AS DATE)"),
-        ("date_trunc", 2, "Timestamp") => ("date_trunc(", ", ", ")"),
-        _ => return None,
-    })
-}
-
-/// `add_months` under its guard: the text before each read of the date (0) or the months (1),
-/// and the closing text. DuckDB's own dates go past 9999-12-31 and before 1000-01-01.
-pub(super) fn month_shift() -> ([(String, usize); 5], &'static str) {
-    let raise = format!(
-        " AS HUGEINT) NOT BETWEEN 12001 AND 120000 THEN error({}) ELSE ",
-        _text(DATE_OUT_OF_RANGE)
-    );
-    (
-        [
-            ("CAST((".to_owned(), 0),
-            (" + to_months(CAST(CASE WHEN year(".to_owned(), 0),
-            (") * 12 + month(".to_owned(), 0),
-            (") + CAST(".to_owned(), 1),
-            (raise, 1),
-        ],
-        " % 108000 END AS INTEGER))) AS DATE)",
-    )
+        ("add_months", 2, "Timestamp") if guarded => {
+            // The last day of the range ends half a second early.
+            let raise = format!(
+                " % 108000 AS INTEGER)) > TIMESTAMP '9999-12-31 23:59:59.499999'{}",
+                raise(TIMESTAMP_OUT_OF_RANGE)
+            );
+            let range = format!(" AS HUGEINT){end} NOT BETWEEN 12001 AND 120000 OR ");
+            form(
+                &[
+                    ("(", 0),
+                    (&year, 0),
+                    (") * 12 + month(", 0),
+                    (") + CAST(", 1),
+                    (&range, 0),
+                    (" + to_months(CAST(", 1),
+                    (&raise, 1),
+                ],
+                " % 108000 END AS INTEGER)))",
+            )
+        }
+        ("add_months", 2, "Timestamp") => form(
+            &[("(", 0), (" + to_months(CAST(", 1)],
+            " % 108000 AS INTEGER)))",
+        ),
+        // Only the week of the first five days starts before the range.
+        ("date_trunc", 2, "Date") if guarded && unit == Some("week") => {
+            let raise = raise(DATE_OUT_OF_RANGE);
+            let (test, raise) = if guard == Guard::Nested {
+                let days = format!(" - DATE '1000-01-01'{end} < 5{raise}CAST(date_trunc(");
+                (format!("CASE WHEN {open}"), days)
+            } else {
+                let day = format!(" < DATE '1000-01-06'{raise}CAST(date_trunc(");
+                ("CASE WHEN ".to_owned(), day)
+            };
+            form(&[(&test, 1), (&raise, 0), (", ", 1)], ") AS DATE) END")
+        }
+        ("date_trunc", 2, "Timestamp") if guarded && unit == Some("week") => {
+            let raise = raise(TIMESTAMP_OUT_OF_RANGE);
+            let (test, raise) = if guard == Guard::Nested {
+                let first = MIN_TIMESTAMP_TICKS + 5 * DAY;
+                let ticks = format!("){end} < {first}{raise}date_trunc(");
+                (format!("CASE WHEN {open}epoch_us("), ticks)
+            } else {
+                let day = format!(" < TIMESTAMP '1000-01-06 00:00:00'{raise}date_trunc(");
+                ("CASE WHEN ".to_owned(), day)
+            };
+            form(&[(&test, 1), (&raise, 0), (", ", 1)], ") END")
+        }
+        ("date_trunc", 2, "Date") => form(&[("CAST(date_trunc(", 0), (", ", 1)], ") AS DATE)"),
+        ("date_trunc", 2, "Timestamp") => form(&[("date_trunc(", 0), (", ", 1)], ")"),
+        // The difference of the two calendar months, less one where the first value moved by it
+        // is after the second.
+        ("months_between", 2, "Int") => form(
+            &[
+                ("(datediff('month', ", 0),
+                (", ", 1),
+                (") - CASE WHEN ", 0),
+                (" + to_months(CAST(datediff('month', ", 0),
+                (", ", 1),
+                (") AS INTEGER)) > ", 1),
+            ],
+            " THEN 1 ELSE 0 END)",
+        ),
+        ("date_of", 1, "Date") => form(&[("CAST(", 0)], " AS DATE)"),
+        ("year", 1, "Int") => form(&[("year(", 0)], ")"),
+        ("month", 1, "Int") => form(&[("month(", 0)], ")"),
+        ("day", 1, "Int") => form(&[("day(", 0)], ")"),
+        ("hour", 1, "Int") => form(&[("hour(", 0)], ")"),
+        ("minute", 1, "Int") => form(&[("minute(", 0)], ")"),
+        ("second", 1, "Int") => form(&[("second(", 0)], ")"),
+        // DuckDB's holds the seconds.
+        ("microsecond", 1, "Int") => form(&[("(microsecond(", 0)], ") % 1000000)"),
+        ("quarter", 1, "Int") => form(&[("quarter(", 0)], ")"),
+        ("weekday", 1, "Int") => form(&[("(isodow(", 0)], ") - 1)"),
+        ("day_of_year", 1, "Int") => form(&[("dayofyear(", 0)], ")"),
+        ("iso_year", 1, "Int") => form(&[("isoyear(", 0)], ")"),
+        ("iso_week", 1, "Int") => form(&[("weekofyear(", 0)], ")"),
+        _ => None,
+    }
 }
 
 impl DuckDBComputed {
+    /// Whether the node reads a value. A conversion, and `coalesce` and `nullif` of an `Int`, may
+    /// have only the numbers that stand for the `let` names of constants.
     pub(super) fn has_input(&self) -> bool {
-        self.operator == "now"
-            || self.operator == "parameter"
+        matches!(self.operator.as_str(), "now" | "parameter" | "cast")
+            || matches!(self.operator.as_str(), "coalesce" | "nullif") && self.tag == "Int"
             || matches!(self.operator.as_str(), "is_null" | "is_not_null")
                 && matches!(self.operands.as_slice(), [arg] if uuid_parameter(arg))
             || self
@@ -380,6 +740,45 @@ impl DuckDBComputed {
         matches!(self.operator.as_str(), "+" | "-" | "*" | "//" | "%")
     }
 
+    /// The form of a calendar call, whose operands are fields, literals and parameters.
+    pub(super) fn calendar(&self) -> Option<CalendarForm> {
+        let unit = match self.operands.first() {
+            Some(Term::DuckDBLiteral(literal)) => match &literal.value {
+                PyValue::Str(text) => text.as_str(),
+                _ => None,
+            },
+            _ => None,
+        };
+        let uuid = self.operands.iter().any(uuid_parameter);
+        (self.decimal_inputs.is_empty() && !uuid)
+            .then(|| {
+                calendar_form(
+                    &self.operator,
+                    self.operands.len(),
+                    &self.tag,
+                    unit,
+                    Guard::Plain,
+                )
+            })
+            .flatten()
+    }
+
+    /// Whether the node is a scalar call or test that has a form.
+    pub fn is_scalar(&self) -> bool {
+        self.scalar_form().is_some() || self.calendar().is_some()
+    }
+
+    /// DuckDB's LIKE has no escape character of its own. With the clause it is the function
+    /// `like_escape`, which DuckDB neither moves below a JOIN nor runs with its fast search.
+    fn like_close(&self) -> &'static str {
+        match self.operands.get(1) {
+            Some(Term::DuckDBLiteral(pattern)) if matches!(&pattern.value, PyValue::Str(text) if text.as_str().is_some_and(|text| !text.contains('!'))) => {
+                ")"
+            }
+            _ => " ESCAPE '!')",
+        }
+    }
+
     /// SQL punctuation belongs to the renderer. A plan name never becomes SQL.
     pub fn scalar_form(&self) -> Option<(&'static str, &'static str, &'static str)> {
         let result = self.tag.as_str();
@@ -393,15 +792,14 @@ impl DuckDBComputed {
         if !self.decimal_inputs.is_empty() || lookup(CASTS, result).is_none() {
             return None;
         }
-        // The BLOB cast represents a UUID only in these parameter positions.
+        // The BLOB cast represents a UUID only in these positions.
         // The plan separately checks the domain of every field read.
-        if result == "UUID" && self.operator != "parameter"
-            || self.operands.iter().any(uuid_parameter)
-                && !matches!(
-                    self.operator.as_str(),
-                    "parameter" | "==" | "!=" | "is_null" | "is_not_null"
-                )
-        {
+        let admitted = match (result, self.operator.as_str()) {
+            ("UUID", operator) => matches!(operator, "parameter" | "coalesce" | "nullif"),
+            (_, "==" | "!=" | "same_value" | "is_null" | "is_not_null") => true,
+            _ => !self.operands.iter().any(uuid_parameter),
+        };
+        if !admitted {
             return None;
         }
         Some(
@@ -423,8 +821,8 @@ impl DuckDBComputed {
                 ("concat", 2.., "Text") => ("(", " || ", ")"),
                 ("contains", 2, "Bool") => ("contains(", ", ", ")"),
                 ("matches", 2, "Bool") => ("regexp_matches(", ", ", ")"),
-                ("like", 2, "Bool") => ("(", " LIKE ", " ESCAPE '!')"),
-                ("not like", 2, "Bool") => ("(", " NOT LIKE ", " ESCAPE '!')"),
+                ("like", 2, "Bool") => ("(", " LIKE ", self.like_close()),
+                ("not like", 2, "Bool") => ("(", " NOT LIKE ", self.like_close()),
                 ("starts_with", 2, "Bool") => ("starts_with(", ", ", ")"),
                 ("ends_with", 2, "Bool") => ("ends_with(", ", ", ")"),
                 ("==", 2, "Bool") => ("(", " = ", ")"),
@@ -445,7 +843,7 @@ impl DuckDBComputed {
                 ("positive", 1, "Int") => ("(", "", ")"),
                 ("abs", 1, "Int" | "Float" | "Decimal") => ("abs(", "", ")"),
                 ("sign", 1, "Int") => ("CAST(sign(", "", ") AS BIGINT)"),
-                (operator, count, tag) => return calendar_form(operator, count, tag),
+                _ => return None,
             },
         )
     }
@@ -496,13 +894,24 @@ pub enum Predicate {
     DuckDBLogic(std::sync::Arc<crate::_project::project_duckdb_sql::DuckDBLogic>),
 }
 
+/// The computed value that an ORDER BY key reads.
+#[derive(Debug, Clone)]
+pub enum DuckDBOrderValue {
+    /// Of the output at this position.
+    Output(usize),
+    /// Of no output.
+    Hidden(Arc<DuckDBComputed>),
+}
+
 /// py: `_project/project_duckdb_sql.py:153`
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone)]
 pub struct DuckDBOrderKey {
     pub field: Option<i64>,
     pub function: Option<String>,
     pub extra_fields: Vec<i64>,
+    pub computed: Option<DuckDBOrderValue>,
     pub descending: bool,
+    pub nulls_first: bool,
 }
 
 /// py: `_project/project_duckdb_sql.py:163`
@@ -519,13 +928,21 @@ pub struct DuckDBJoin {
 /// py: `_project/project_duckdb_sql.py:174`
 #[derive(Debug, Clone)]
 pub struct DuckDBSelect {
+    /// Whether it may have tests earlier than the query, some of which stand there again.
+    pub early: bool,
     pub stages: Option<Arc<super::project_duckdb_emission::DuckDBStages>>,
     pub distinct: bool,
     pub relation: String,
     pub columns: Vec<std::sync::Arc<crate::_project::project_duckdb_sql::DuckDBColumn>>,
-    /// Source ordinal to scale for native Decimal sums, including order-key restatements.
-    pub decimal_sums: std::collections::BTreeMap<i64, i64>,
+    /// Each source ordinal whose Decimal sum is an output, including order-key restatements.
+    pub decimal_sums: std::collections::BTreeMap<i64, DecimalSum>,
+    /// Each source ordinal whose sum can find nothing to add: its SQL gives 0 there.
+    pub zero_sums: std::collections::BTreeSet<i64>,
     pub float_aggregates: std::collections::BTreeSet<(i64, String)>,
+    /// The `Float` keys of `group_by`, which computed outputs read with [`ONE_ZERO`].
+    pub float_keys: std::collections::BTreeSet<i64>,
+    /// The positions of the outputs that end with [`ONE_ZERO`].
+    pub float_picks: std::collections::BTreeSet<usize>,
     pub r#where: Option<crate::_project::project_duckdb_sql::Predicate>,
     pub group_by: Vec<i64>,
     pub having: Option<crate::_project::project_duckdb_sql::Predicate>,
@@ -536,6 +953,14 @@ pub struct DuckDBSelect {
     pub joins: Vec<std::sync::Arc<crate::_project::project_duckdb_sql::DuckDBJoin>>,
 }
 impl DuckDBSelect {
+    /// The values that ORDER BY computes, in order.
+    fn hidden(&self) -> impl Iterator<Item = &Arc<DuckDBComputed>> {
+        self.order_by.iter().filter_map(|key| match &key.computed {
+            Some(DuckDBOrderValue::Hidden(value)) => Some(value),
+            _ => None,
+        })
+    }
+
     /// py: line 185
     pub fn nodes(&self) -> i64 {
         if let Some(stages) = &self.stages {
@@ -551,6 +976,7 @@ impl DuckDBSelect {
                 .columns
                 .iter()
                 .filter_map(|c| c.value.as_ref())
+                .chain(self.hidden())
                 .map(|v| v.operands.len())
                 .sum::<usize>();
         i64::from(self.distinct)
@@ -658,6 +1084,10 @@ struct Renderer<'a> {
     ast: &'a DuckDBSelect,
     chunks: Vec<u8>,
     tokens: Vec<Arc<Token>>,
+    /// Inside a computed output.
+    computing: bool,
+    /// Inside a computed key of ORDER BY, where a bare name is an output's first.
+    ordering: bool,
 }
 
 impl Renderer<'_> {
@@ -774,6 +1204,29 @@ impl Renderer<'_> {
             self.value(Some(*earlier), None, &[], false, &[], &read);
             self.emit(" IS NOT NULL", "syntax", "null_test", &any);
         }
+        // DuckDB takes a test of the WHERE to the earlier rows, but not to this second read of them. A
+        // RIGHT or FULL JOIN after this one also returns rows without them.
+        let extends = |join: &Arc<DuckDBJoin>| matches!(join.kind.as_str(), "RIGHT" | "FULL");
+        let extended = ast.joins.iter().skip(position as usize + 1).any(extends);
+        let tests: Vec<(&Predicate, Vec<SubjectPart>)> = match &ast.r#where {
+            Some(Predicate::DuckDBLogic(logic)) if logic.operator == "AND" => {
+                let at = |n| vec![N("predicate"), I(n as i64)];
+                (logic.operands.iter().enumerate())
+                    .map(|(n, test)| (test, at(n)))
+                    .collect()
+            }
+            Some(test) => vec![(test, vec![N("predicate")])],
+            None => Vec::new(),
+        };
+        // None beside one that can fail, which DuckDB could then run for other rows.
+        let certain = tests.iter().all(|(test, _)| reads_before(test, i64::MAX));
+        for (test, subject) in &tests {
+            if ast.early && !extended && certain && reads_before(test, join.start) {
+                self.emit(" AND (", "syntax", "logical_operator", &any);
+                self.predicate(test, false, subject);
+                self.emit(")", "syntax", "group_close", &any);
+            }
+        }
         if last > 0 {
             self.emit(" GROUP BY ", "syntax", "group_by", &any);
             for (pair, (earlier, _, _)) in sides[..last].iter().enumerate() {
@@ -862,13 +1315,22 @@ impl Renderer<'_> {
             self.emit("count(*)", "syntax", "aggregate", outer);
             return;
         };
-        let prefix = if qualified {
+        let prefix = if qualified || self.ordering {
             self.qualifier(field)
         } else {
             String::new()
         };
         let column = prefix + &_quoted(&format!("c{field}"));
+        let zero = function == Some("sum") && self.ast.zero_sums.contains(&field);
+        if zero {
+            self.emit("coalesce(", "syntax", "guard", outer);
+        }
         match function {
+            None if self.computing && self.ast.float_keys.contains(&field) => {
+                self.emit("(", "syntax", "guard", inner);
+                self.emit(&column, "identifier", "column", inner);
+                self.emit(&format!("{ONE_ZERO})"), "syntax", "guard", inner);
+            }
             None => self.emit(&column, "identifier", "column", inner),
             Some("count_distinct") if !extra.is_empty() => {
                 // A DuckDB row with a NULL component is itself non-null.
@@ -927,17 +1389,54 @@ impl Renderer<'_> {
                 }
                 self.emit(" END", "syntax", "guard", outer);
             }
+            Some("sum") if self.ast.decimal_sums.contains_key(&field) => {
+                for part in self.ast.decimal_sums[&field].parts() {
+                    match part {
+                        SumPart::Open(text) => {
+                            self.emit(&text, "syntax", "aggregate_open", outer);
+                        }
+                        SumPart::Argument => self.emit(&column, "identifier", "column", inner),
+                        SumPart::Summed => self.summed(&column, outer, inner),
+                        SumPart::Close => self.emit(")", "syntax", "aggregate_close", outer),
+                        SumPart::Text(text) => self.emit(&text, "syntax", "guard", outer),
+                    }
+                }
+            }
             Some(function) => {
-                let texts: &[&str] =
-                    if function == "sum" && self.ast.decimal_sums.contains_key(&field) {
-                        &["sum(", ")"]
-                    } else {
-                        aggregate(function).unwrap_or_else(|| panic!("KeyError: {function:?}"))
-                    };
+                let texts = aggregate(function).unwrap_or_else(|| panic!("KeyError: {function:?}"));
                 self.emit(texts[0], "syntax", "aggregate_open", outer);
-                self.emit(&column, "identifier", "column", inner);
+                if function == "sum" {
+                    self.summed(&column, outer, inner);
+                } else {
+                    self.emit(&column, "identifier", "column", inner);
+                }
                 self.emit(texts[1], "syntax", "aggregate_close", outer);
             }
+        }
+        if zero {
+            let sum = self.ast.decimal_sums.get(&field);
+            let float = (self.ast.float_aggregates).contains(&(field, "sum".to_owned()));
+            let tag = if float { "Float" } else { "Int" };
+            let close = zero_close(tag, sum.map(|sum| (sum.precision, sum.scale)));
+            self.emit(&close, "syntax", "guard", outer);
+        }
+    }
+
+    /// Whether DuckDB can take the rows of a JOIN for none: see [`NO_BOUND`].
+    fn miscounted(&self) -> bool {
+        (self.ast.joins.iter()).any(|join| !matches!(join.kind.as_str(), "INNER" | "CROSS"))
+    }
+
+    /// The column that a sum adds up.
+    fn summed(&mut self, column: &str, outer: &[SubjectPart], inner: &[SubjectPart]) {
+        if !self.miscounted() {
+            return self.emit(column, "identifier", "column", inner);
+        }
+        for (position, text) in UNBOUNDED.iter().enumerate() {
+            if position > 0 {
+                self.emit(column, "identifier", "column", inner);
+            }
+            self.emit(text, "syntax", "guard", outer);
         }
     }
 
@@ -999,50 +1498,40 @@ impl Renderer<'_> {
             if node.operands.len() == 1 {
                 self.operation(node, subject);
             } else {
-                // In DuckDB two DECIMAL(12,2) factors otherwise multiply in
-                // DECIMAL(18,4), even when the result needs all 24 digits.
-                self.emit("CAST(", "syntax", "anchor_open", subject);
-                for (i, (operand, (_, scale))) in
-                    node.operands.iter().zip(&node.decimal_inputs).enumerate()
-                {
-                    if i > 0 {
-                        self.emit(
-                            &format!(" {} ", node.operator),
-                            "syntax",
-                            "operator",
-                            subject,
-                        );
-                    }
-                    let key = with(subject, I(i as i64));
-                    self.emit("CAST(", "syntax", "anchor_open", &key);
-                    self.term(operand, false, &key);
-                    self.emit(
-                        &format!(" AS DECIMAL(38,{scale}))"),
-                        "syntax",
-                        "anchor_close",
-                        &key,
-                    );
-                }
-                self.emit(
-                    &format!(" AS DECIMAL{})", _pair(&result)),
-                    "syntax",
-                    "anchor_close",
-                    subject,
+                let [left, right] = [&node.operands[0], &node.operands[1]];
+                let texts = decimal_operation(
+                    &node.operator,
+                    [node.decimal_inputs[0], node.decimal_inputs[1]],
+                    [left, right].map(|operand| {
+                        matches!(operand, Term::DuckDBLiteral(l) if matches!(l.value, PyValue::Int(_)))
+                    }),
+                    result,
                 );
+                self.emit(&texts[0], "syntax", "anchor_open", subject);
+                self.term(left, false, &with(subject, I(0)));
+                self.emit(&texts[1], "syntax", "operator", subject);
+                self.term(right, false, &with(subject, I(1)));
+                self.emit(&texts[2], "syntax", "anchor_close", subject);
             }
             return;
         }
-        if let Some((open, separator, close)) = node.form() {
-            if node.operator == "add_months" {
-                let (reads, close) = month_shift();
-                for (text, position) in &reads {
-                    self.emit(text, "syntax", "guard", subject);
-                    let key = with(subject, I(*position as i64));
-                    self.term(&node.operands[*position], false, &key);
-                }
-                self.emit(close, "syntax", "guard", subject);
-                return;
+        if let Some(CalendarForm { reads, close }) = node.calendar() {
+            let once = reads.len() == node.operands.len();
+            for (i, (text, position)) in reads.iter().enumerate() {
+                let role = match i {
+                    _ if !once => "guard",
+                    0 => "scalar_open",
+                    _ => "separator",
+                };
+                self.emit(text, "syntax", role, subject);
+                let key = with(subject, I(*position as i64));
+                self.term(&node.operands[*position], false, &key);
             }
+            let role = if once { "scalar_close" } else { "guard" };
+            self.emit(&close, "syntax", role, subject);
+            return;
+        }
+        if let Some((open, separator, close)) = node.form() {
             if !open.is_empty() {
                 self.emit(&open, "syntax", "scalar_open", subject);
             }
@@ -1063,13 +1552,7 @@ impl Renderer<'_> {
                     self.term(term, false, &key);
                     self.emit(") AS INTEGER)", "syntax", "guard", subject);
                 } else if null(term) {
-                    // DuckDB reads an untyped NULL beside `||` as a list.
-                    let null = if node.operator == "concat" {
-                        "CAST(NULL AS VARCHAR)"
-                    } else {
-                        "NULL"
-                    };
-                    self.emit(null, "literal", "literal", &key);
+                    self.emit(null_argument(&node.operator), "literal", "literal", &key);
                 } else {
                     self.term(term, false, &key);
                 }
@@ -1198,6 +1681,35 @@ impl Renderer<'_> {
     }
 }
 
+/// Whether a condition tests only fields before the field `start`, and cannot fail.
+fn reads_before(test: &Predicate, start: i64) -> bool {
+    let read = |read: &DuckDBRead| {
+        read.function.is_none()
+            && read.extra_fields.is_empty()
+            && read.field.is_some_and(|field| field < start)
+    };
+    let term = |term: &Term| match term {
+        Term::DuckDBRead(item) => read(item),
+        _ => true,
+    };
+    match test {
+        Predicate::Scalar(_) => false,
+        Predicate::FieldTest {
+            read: item,
+            options,
+            ..
+        } => read(item) && options.iter().flatten().all(term),
+        Predicate::DuckDBNullTest(test) => read(&test.read),
+        Predicate::DuckDBComparison(test) => {
+            let reads = |term: &Term| matches!(term, Term::DuckDBRead(_));
+            term(&test.left) && term(&test.right) && (reads(&test.left) || reads(&test.right))
+        }
+        Predicate::DuckDBLogic(logic) => {
+            (logic.operands.iter()).all(|operand| reads_before(operand, start))
+        }
+    }
+}
+
 /// py: `_project/project_duckdb_sql.py:251`
 pub fn render(
     ast: &DuckDBSelect,
@@ -1209,6 +1721,8 @@ pub fn render(
         ast,
         chunks: Vec::new(),
         tokens: Vec::new(),
+        computing: false,
+        ordering: false,
     };
     if let Some(stages) = &ast.stages {
         for (i, (text, kind, role)) in stages.tokens().enumerate() {
@@ -1221,12 +1735,15 @@ pub fn render(
         r.emit("DISTINCT ", "syntax", "distinct", &[N("distinct")]);
     }
     for (position, column) in ast.columns.iter().enumerate() {
+        let pick = ast.float_picks.contains(&position);
         let position = position as i64;
         if position > 0 {
             r.emit(", ", "syntax", "separator", &[N("statement")]);
         }
         if let Some(value) = &column.value {
+            r.computing = true;
             r.computed(value, &[N("computed"), I(position)]);
+            r.computing = false;
         } else {
             let read = if column.function.is_none() {
                 "projection"
@@ -1241,6 +1758,9 @@ pub fn render(
                 &[N("aggregate"), I(position)],
                 &[N(read), I(position)],
             );
+        }
+        if pick {
+            r.emit(ONE_ZERO, "syntax", "guard", &[N("projection"), I(position)]);
         }
         r.emit(" AS ", "syntax", "alias", &[N("projection"), I(position)]);
         let label = _quoted(&column.label);
@@ -1291,16 +1811,26 @@ pub fn render(
             if position > 0 {
                 r.emit(", ", "syntax", "order_separator", &item);
             }
-            r.value(
-                key.field,
-                key.function.as_deref(),
-                &key.extra_fields,
-                true,
-                &item,
-                &item,
-            );
-            let direction = DIRECTIONS[usize::from(key.descending)].1;
-            r.emit(direction, "syntax", "order_direction", &item);
+            match &key.computed {
+                Some(DuckDBOrderValue::Output(n)) => {
+                    r.emit(&(n + 1).to_string(), "literal", "order_key", &item);
+                }
+                Some(DuckDBOrderValue::Hidden(value)) => {
+                    r.ordering = true;
+                    r.computed(value, &[N("order_value"), I(position as i64)]);
+                    r.ordering = false;
+                }
+                None => r.value(
+                    key.field,
+                    key.function.as_deref(),
+                    &key.extra_fields,
+                    true,
+                    &item,
+                    &item,
+                ),
+            }
+            let direction = sort_order(key.descending, key.nulls_first);
+            r.emit(&direction, "syntax", "order_direction", &item);
         }
     }
     if let Some(limit) = &ast.limit {
@@ -1313,6 +1843,9 @@ pub fn render(
             DuckDBLimit::Parameter(p) => {
                 r.term(&Term::DuckDBParameter(p.clone()), false, &subject);
             }
+        }
+        if r.miscounted() {
+            r.emit(NO_BOUND, "syntax", "limit", &subject);
         }
     }
     (r.chunks, r.tokens)
@@ -1362,19 +1895,6 @@ fn decimal_f(value: &DecimalValue) -> String {
     }
 }
 
-/// `str(uuid.UUID)`.
-fn uuid_text(value: u128) -> String {
-    let hex = format!("{value:032x}");
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..]
-    )
-}
-
 /// py: `_project/project_duckdb_sql.py:430`
 pub fn _literal(value: &PyValue) -> (String, String, String) {
     let cast = |text: String, sql: &str| ("CAST(".to_owned(), text, format!(" AS {sql})"));
@@ -1400,7 +1920,10 @@ pub fn _literal(value: &PyValue) -> (String, String, String) {
         // Python encodes the SQL text as UTF-8, which fails on a lone surrogate.
         PyValue::Str(text) => quoted(text.as_str().expect("UTF-8 SQL text")),
         PyValue::None => quoted("None"),
-        PyValue::Uuid(uuid) => quoted(&uuid_text(*uuid)),
+        PyValue::Uuid(uuid) => {
+            let bytes = uuid.to_be_bytes().map(|byte| format!("\\x{byte:02X}"));
+            cast(format!("'{}'", bytes.concat()), "BLOB")
+        }
         PyValue::Other => unreachable!("not a literal value"),
     }
 }
@@ -1522,7 +2045,7 @@ pub(super) fn checked_bounds(operator: &str, ranges: &[(i128, i128)]) -> Option<
 
 /// py: `_project/project_duckdb_sql.py:500`
 pub fn written(node: &std::sync::Arc<crate::_project::project_duckdb_sql::DuckDBComputed>) -> i64 {
-    if node.scalar_form().is_some() || node.tag != "Float" || node.operands.len() == 1 {
+    if node.is_scalar() || node.tag != "Float" || node.operands.len() == 1 {
         return 1;
     }
     if node.operator == "*" { 4 } else { 2 }
@@ -1544,7 +2067,7 @@ pub fn literal_holds(value: &PyValue) -> bool {
             decimal.is_finite() && literal_decimal(decimal).0 <= MAX_PRECISION
         }
         PyValue::Str(text) => !text.has_surrogates() && !text.code_points().any(|c| c == 0),
-        PyValue::Bool(_) => true,
+        PyValue::Bool(_) | PyValue::Uuid(_) => true,
         _ => false,
     }
 }
@@ -1599,6 +2122,11 @@ pub fn ast_rules_hold(ast: &DuckDBSelect, fields: i64, labels: &[String]) -> boo
     if let Some(stages) = &ast.stages {
         return stages.holds(ast, fields);
     }
+    let picks = |k: &usize| *k < ast.columns.len();
+    let keys = |k: &i64| ast.group_by.contains(k);
+    if !ast.float_picks.iter().all(picks) || !ast.float_keys.iter().all(keys) {
+        return false;
+    }
     if !ast.float_aggregates.is_empty() {
         let selected: std::collections::BTreeSet<_> = ast
             .columns
@@ -1613,25 +2141,23 @@ pub fn ast_rules_hold(ast: &DuckDBSelect, fields: i64, labels: &[String]) -> boo
             return false;
         }
     }
-    if !ast.decimal_sums.is_empty() {
+    if !ast.decimal_sums.is_empty() || !ast.zero_sums.is_empty() {
         let sums: std::collections::BTreeSet<_> = ast
             .columns
             .iter()
             .filter(|column| column.function.as_deref() == Some("sum"))
             .filter_map(|column| column.field)
             .collect();
-        if !ast.joins.is_empty()
-            || ast
-                .decimal_sums
-                .iter()
-                .any(|(field, scale)| !sums.contains(field) || !(0..=MAX_PRECISION).contains(scale))
+        if (ast.decimal_sums.iter()).any(|(field, sum)| !sums.contains(field) || !sum.holds())
+            || !ast.zero_sums.is_subset(&sums)
         {
             return false;
         }
     }
+    let computed = |v: &DuckDBComputed| arithmetic_holds(v) || (v.has_input() && v.is_scalar());
     if ast.columns.iter().any(|c| {
         c.value.as_ref().is_some_and(|v| {
-            !(arithmetic_holds(v) || (v.has_input() && v.scalar_form().is_some()))
+            !computed(v)
                 || ast.distinct && v.tag == "UUID"
                 || c.field.is_some()
                 || c.function.is_some()
@@ -1649,6 +2175,18 @@ pub fn ast_rules_hold(ast: &DuckDBSelect, fields: i64, labels: &[String]) -> boo
         .iter()
         .any(|c| !valid_args(c.field, c.function.as_deref(), &c.extra_fields, fields))
         || ast.order_by.iter().any(|key| {
+            if let Some(read) = &key.computed {
+                return key.field.is_some()
+                    || key.function.is_some()
+                    || !match read {
+                        DuckDBOrderValue::Output(n) => (ast.columns.get(*n))
+                            .and_then(|c| c.value.as_ref())
+                            .is_some_and(|v| v.tag != "UUID"),
+                        DuckDBOrderValue::Hidden(v) => {
+                            !ast.distinct && computed(v) && v.tag != "UUID"
+                        }
+                    };
+            }
             !valid_args(
                 key.field,
                 key.function.as_deref(),
@@ -1676,44 +2214,11 @@ pub fn ast_rules_hold(ast: &DuckDBSelect, fields: i64, labels: &[String]) -> boo
         placeholders: Vec::new(),
     };
     let grouped = !ast.group_by.is_empty() || ast.columns.iter().any(|c| c.function.is_some());
-    for node in ast.columns.iter().filter_map(|c| c.value.as_ref()) {
-        for operand in &node.operands {
-            match operand {
-                Term::StatementTime if !node.is_arithmetic() => {}
-                Term::StatementDate | Term::StatementTime => return false,
-                Term::DuckDBRead(read) => {
-                    if read.function.is_some() || !read.extra_fields.is_empty() {
-                        return false;
-                    }
-                    rules.values.push((read.field, None));
-                }
-                Term::DuckDBLiteral(literal) => {
-                    if node.is_arithmetic()
-                        && !_value(
-                            if node.tag == "Decimal" {
-                                "Int"
-                            } else {
-                                &node.tag
-                            },
-                            &literal.value,
-                        )
-                        || !literal_holds(&literal.value)
-                            && (node.is_arithmetic() || !null(operand))
-                    {
-                        return false;
-                    }
-                }
-                Term::DuckDBParameter(parameter) => {
-                    if node.is_arithmetic()
-                        && parameter.tag != node.tag
-                        && !(node.tag == "Decimal" && parameter.tag == "Int")
-                        || rules.term(operand, false).is_none()
-                    {
-                        return false;
-                    }
-                }
-            }
-        }
+    if !(ast.columns.iter())
+        .filter_map(|c| c.value.as_ref())
+        .all(|value| rules.computed(value))
+    {
+        return false;
     }
     if let Some(r#where) = &ast.r#where
         && !rules.holds(r#where, false)
@@ -1723,6 +2228,9 @@ pub fn ast_rules_hold(ast: &DuckDBSelect, fields: i64, labels: &[String]) -> boo
     if let Some(having) = &ast.having
         && (!grouped || !rules.holds(having, true))
     {
+        return false;
+    }
+    if !ast.hidden().all(|value| rules.computed(value)) {
         return false;
     }
     if let Some(DuckDBLimit::Parameter(p)) = &ast.limit
@@ -1743,7 +2251,11 @@ pub fn ast_rules_hold(ast: &DuckDBSelect, fields: i64, labels: &[String]) -> boo
         }
     }
     let mut values = rules.values;
-    values.extend(ast.order_by.iter().map(|k| (k.field, k.function.clone())));
+    values.extend(
+        (ast.order_by.iter())
+            .filter(|k| k.computed.is_none())
+            .map(|k| (k.field, k.function.clone())),
+    );
     let mut reads = rules.reads;
     for (field, function) in values {
         match function {
@@ -1797,6 +2309,33 @@ struct Rules {
 }
 
 impl Rules {
+    /// Whether each operand of a computed value fits its operation.
+    fn computed(&mut self, node: &DuckDBComputed) -> bool {
+        node.operands.iter().all(|operand| match operand {
+            Term::StatementTime => !node.is_arithmetic(),
+            Term::StatementDate => false,
+            Term::DuckDBRead(read) => {
+                self.values.push((read.field, None));
+                read.function.is_none() && read.extra_fields.is_empty()
+            }
+            Term::DuckDBLiteral(literal) => {
+                let number = |value: &PyValue| match value {
+                    PyValue::Decimal(_) => node.tag == "Decimal",
+                    value if node.tag == "Decimal" => _value("Int", value),
+                    value => _value(&node.tag, value),
+                };
+                (!node.is_arithmetic() || number(&literal.value))
+                    && (literal_holds(&literal.value) || !node.is_arithmetic() && null(operand))
+            }
+            Term::DuckDBParameter(parameter) => {
+                (!node.is_arithmetic()
+                    || parameter.tag == node.tag
+                    || node.tag == "Decimal" && parameter.tag == "Int")
+                    && self.term(operand, false).is_some()
+            }
+        })
+    }
+
     /// One comparison side: "read", "constant", or None for no term.
     fn term(&mut self, node: &Term, having: bool) -> Option<&'static str> {
         match node {
@@ -1850,7 +2389,7 @@ impl Rules {
             Predicate::Scalar(c) => {
                 !having
                     && c.tag == "Bool"
-                    && c.scalar_form().is_some()
+                    && c.is_scalar()
                     && c.has_input()
                     && c.operands
                         .iter()

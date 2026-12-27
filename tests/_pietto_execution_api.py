@@ -14,8 +14,11 @@
 
 from __future__ import annotations
 
+import base64
 from datetime import date, datetime
 from decimal import Decimal
+import hashlib
+import hmac
 import json
 from pathlib import Path
 import re
@@ -71,14 +74,28 @@ def statements(block):
     return [s.strip() for s in block.split(";") if s.strip()]
 
 
-def write_example(directory, *, relation="items"):
+def reloaded(query):
+    """`query` as its own bundle gives it."""
+    from pietto import execution
+
+    bundle = execution.export_bundle(query)
+    return execution.load_bundle(
+        bundle.payload,
+        expected_pin=bundle.pin,
+        accepted_producer=bundle.producer,
+        accepted_compatibility=bundle.compatibility,
+    )
+
+
+def write_example(directory, *, relation="items", tail=""):
     """Write the documented project and its three scripts into `directory`;
-    `relation` renames the physical relation only."""
+    `relation` renames the physical relation only, `tail` follows the `select`."""
     blocks = example_blocks()
     project = Path(directory) / "demo-exec"
     project.mkdir(parents=True)
     (project / "pietto.toml").write_text(blocks["toml"], encoding="utf-8")
-    (project / "main.pietto").write_text(blocks["pietto"], encoding="utf-8")
+    source = blocks["pietto"].replace("        label\n", "        label\n" + tail)
+    (project / "main.pietto").write_text(source, encoding="utf-8")
     physical = '"namespace": "fixture", "name": "items"}'
     assert blocks["json"].count(physical) == 1
     contract = blocks["json"].replace(
@@ -168,6 +185,27 @@ def write_nested_collect(directory, *, closed=False, temporal=False):
     )
     (project / "main.pietto").write_text(text, encoding="utf-8")
     (project / "contract.json").write_bytes(contract)
+    return project
+
+
+def write_nested_long(directory):
+    """The captured Collect over the long tables, and a query that reads its lists
+    behind an ``any``."""
+    project = write_nested_collect(directory)
+    contract = json.loads((project / "contract.json").read_bytes())
+    for source in contract["sources"]:
+        source["relation"]["name"] = "long_" + source["relation"]["name"]
+        for field in source["fields"]:
+            if field["name"] == "t":
+                field["representation"]["domain"]["max_characters"] = 500_000
+    (project / "contract.json").write_text(json.dumps(contract), encoding="utf-8")
+    with (project / "main.pietto").open("a", encoding="utf-8") as main:
+        main.write(
+            "\nquery counted:\n    from result\n    select renamed, n = len(result.c)\n"
+            "\nquery behind:\n    from rows\n"
+            "    where any(o.renamed == rows.id and o.n > 1499 for o in counted)\n"
+            "    select id\n"
+        )
     return project
 
 
@@ -631,6 +669,79 @@ class PostgresStub:
     def replied(self):
         """Whether the client sent any message after the authentication request."""
         return any(event[0] == "reply" for event in self.events)
+
+
+class SilentPostgres(PostgresStub):
+    """A PostgreSQL server that lets its client in with SCRAM-SHA-256, over TLS
+    with a `tls` server context, and answers its first statement only when a
+    second connection cancels it, as a server ends a canceled statement."""
+
+    def __init__(self, password, *, tls=None):
+        self.password = password.encode()
+        super().__init__(tls=tls)
+
+    def _accept(self):
+        """The next connection, and the code and body of its first packet."""
+        connection, _ = self.listener.accept()
+        connection.settimeout(20)
+        while True:
+            length, code = struct.unpack("!ii", self._exact(connection, 8))
+            body = self._exact(connection, length - 8)
+            if code != SSL_REQUEST:
+                return connection, code, body
+            assert self.tls is not None
+            connection.sendall(b"S")
+            connection = self.tls.wrap_socket(connection, server_side=True)
+
+    def _receive(self, connection):
+        kind, length = struct.unpack("!ci", self._exact(connection, 5))
+        return kind, self._exact(connection, length - 4)
+
+    @staticmethod
+    def _message(kind, body):
+        return kind + struct.pack("!i", len(body) + 4) + body
+
+    def _authenticate(self, connection):
+        def ask(code, data=b""):
+            connection.sendall(self._message(b"R", struct.pack("!i", code) + data))
+
+        def sign(key, data):
+            return hmac.digest(key, data, "sha256")
+
+        plus = b"SCRAM-SHA-256-PLUS\0" if self.tls is not None else b""
+        ask(10, plus + b"SCRAM-SHA-256\0\0")
+        _, body = self._receive(connection)
+        first = body.split(b"\0", 1)[1][4:].split(b",", 2)[2]
+        nonce, salt = first.split(b",r=", 1)[1] + b"stub", b"a stub's salt"
+        reply = b"r=%b,s=%b,i=4096" % (nonce, base64.b64encode(salt))
+        ask(11, reply)
+        _, final = self._receive(connection)
+        signed = b",".join((first, reply, final.rsplit(b",p=", 1)[0]))
+        salted = hashlib.pbkdf2_hmac("sha256", self.password, salt, 4096)
+        signature = sign(sign(salted, b"Server Key"), signed)
+        ask(12, b"v=" + base64.b64encode(signature))
+        ask(0)
+
+    def _serve(self):
+        try:
+            connection, _, _ = self._accept()
+            self._authenticate(connection)
+            connection.sendall(
+                self._message(b"S", b"server_version\x0018.7\0")
+                + self._message(b"K", struct.pack("!ii", 7, 11))
+                + self._message(b"Z", b"I")
+            )
+            _, sql = self._receive(connection)
+            self.events.append(("statement", sql[:-1].decode()))
+            canceller, _, body = self._accept()
+            self.events.append(("cancel", *struct.unpack("!ii", body)))
+            canceller.close()
+            text = b"canceling statement due to user request"
+            fields = b"SERROR\0VERROR\0C57014\0M" + text + b"\0\0"
+            connection.sendall(self._message(b"E", fields) + self._message(b"Z", b"I"))
+            connection.close()
+        except (EOFError, OSError) as error:
+            self.events.append(("closed", type(error).__name__))
 
 
 # A MySQL 8.4 HandshakeV10 that offers TLS (capabilities 0xdfffffff, utf8mb4)

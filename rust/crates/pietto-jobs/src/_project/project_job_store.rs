@@ -7,11 +7,12 @@
 
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use indexmap::IndexMap;
 use pietto_exec::_project::project_execution::{
-    CompiledOwner, compiled_attempt_outcome, compiled_closing_facts, verify_compiled_owner,
+    CompiledOwner, RowSecurity, compiled_attempt_outcome, compiled_closing_facts,
+    verify_compiled_owner,
 };
 use pietto_exec::_project::project_execution_binding_verification::{
     verify_binding, verify_template,
@@ -23,7 +24,7 @@ use pietto_exec::_project::project_execution_template::{
 use pietto_exec::_project::project_public_execution::load_template;
 use pietto_exec::py::{ArtifactFields, EmissionArtifactOrCompiledEmissionArtifact as Artifact};
 use pietto_plan::_project::project_sql_emission_parameters::{
-    PARAMETER_VALUE_TYPES, PyValue, parameter_text, parameter_value, value_valid,
+    DecimalValue, PARAMETER_VALUE_TYPES, PyValue, parameter_text, parameter_value, value_valid,
 };
 use pietto_plan::_project::project_sql_plan::Raised;
 use pietto_project_base::_project::project_compiled_schema::{
@@ -372,6 +373,15 @@ impl Publisher {
     }
 }
 
+/// Why an attempt's run failed, for its terminal to record.
+#[derive(Debug, Default)]
+pub struct Reason {
+    /// The caller's operation that this workspace holds for the run.
+    pub operation: Option<String>,
+    /// The failure's JSON, as `Unit.classify` gives it.
+    pub failure: Option<String>,
+}
+
 /// py: `_project/project_job_store.py:173`
 pub struct AttemptHandle {
     pub publisher: Arc<Publisher>,
@@ -381,6 +391,12 @@ pub struct AttemptHandle {
     pub route: String,
     pub isolation: String,
     pub binding: Arc<ExecutionBinding>,
+    pub reason: Mutex<Reason>,
+}
+impl AttemptHandle {
+    pub fn _reason(&self) -> MutexGuard<'_, Reason> {
+        self.reason.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 impl std::fmt::Debug for AttemptHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -427,6 +443,59 @@ pub struct AttemptRecord {
     pub terminal: Option<String>,
     pub terminal_epoch: Option<i64>,
     pub outcome: Option<Pairs>,
+}
+impl AttemptRecord {
+    /// The `notes` that [`record_attempt`] stored of the outcome.
+    #[must_use]
+    pub fn notes(&self) -> Vec<String> {
+        let stored = self.outcome.iter().flatten();
+        let notes = stored.filter_map(|(name, value)| match value {
+            Json::Array(notes) if name.as_str() == Some("notes") => Some(notes),
+            _ => None,
+        });
+        (notes.flatten())
+            .filter_map(|note| match note {
+                Json::Str(note) => note.as_str().map(str::to_owned),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The `row_security` that [`record_attempt`] stored of the outcome.
+    #[must_use]
+    pub fn row_security(&self) -> Vec<RowSecurity> {
+        let string = |value: &Json| match value {
+            Json::Str(value) => value.as_str().map(str::to_owned),
+            _ => None,
+        };
+        let row = |row: &Json| {
+            let Json::Object(members) = row else {
+                return None;
+            };
+            let member = |name: &str| {
+                let is = |key: &Key| matches!(key, Key::Str(key) if key.as_str() == Some(name));
+                (members.iter()).find_map(|(key, value)| is(key).then_some(value))
+            };
+            let Json::Array(relation) = member("relation")? else {
+                return None;
+            };
+            let [namespace, name] = &relation[..] else {
+                return None;
+            };
+            Some(RowSecurity {
+                relation: (string(namespace)?, string(name)?),
+                role: string(member("role")?)?,
+                policies_of: member("policies_of").and_then(string),
+                active: *member("active")? == Json::Bool(true),
+            })
+        };
+        let stored = self.outcome.iter().flatten();
+        let rows = stored.filter_map(|(name, value)| match value {
+            Json::Array(rows) if name.as_str() == Some("row_security") => Some(rows),
+            _ => None,
+        });
+        rows.flatten().filter_map(row).collect()
+    }
 }
 
 /// py: `_project/project_job_store.py:204`
@@ -821,7 +890,8 @@ pub fn _binding_row(
 }
 
 /// py: `_project/project_job_store.py:835`
-/// `observation` (v6 OUTCOME only) is written with the terminal, never alone.
+/// `observation` (v6 OUTCOME only) and `reason` (from v8, of a failed run) are written with the
+/// terminal, never alone.
 pub fn _terminal(
     publisher: &Publisher,
     attempt: &str,
@@ -829,8 +899,11 @@ pub fn _terminal(
     outcome: &Json,
     operation: &str,
     observation: Option<&Json>,
+    reason: Option<&Reason>,
 ) -> JobResult<OperationResult> {
     let workspace = publisher.r#use()?;
+    let reason = (reason.filter(|_| supports(workspace, "attempt-failure")))
+        .and_then(|r| Some((r.operation.as_deref(), r.failure.as_deref()?)));
     let stored = utf8(&_json(outcome)?)?;
     if stored.len() as i64 > MAX_OUTCOME_BYTES {
         return Err(JobError::store("ATTEMPT_OUTCOME"));
@@ -842,6 +915,10 @@ pub fn _terminal(
     ];
     if let Some(observation) = observation {
         values.push(("observation", observation.clone()));
+    }
+    if let Some((caller, failure)) = reason {
+        let caller = caller.map_or(Json::Null, text);
+        values.push(("reason", Json::Array(vec![caller, text(failure)])));
     }
     let request = _identity_request(publisher, values);
     let effect = |connection: &Connection| {
@@ -900,6 +977,12 @@ pub fn _terminal(
                 params![attempt, generation, publisher.job, closed, rows, failure, cleanup, publisher.epoch],
             )?;
         }
+        if let Some((caller, failure)) = reason {
+            connection.execute(
+                "INSERT INTO attempt_failure(attempt, operation, failure) VALUES (?, ?, ?)",
+                params![attempt, caller, failure],
+            )?;
+        }
         Ok((
             publisher.job.clone(),
             object(vec![
@@ -943,7 +1026,24 @@ pub fn interrupt_attempt(
         &interrupted(),
         operation,
         None,
+        None,
     )
+}
+
+/// Why the run of the caller's `operation` failed, as its attempt's terminal recorded it. `None`
+/// for a run that did not fail or whose reason was not recorded, as in a workspace before v8.
+pub fn recorded_failure(workspace: &Workspace, operation: &str) -> JobResult<Option<String>> {
+    if !supports(workspace, "attempt-failure") {
+        return Ok(None);
+    }
+    read(workspace, |c| {
+        Ok(c.query_row(
+            "SELECT failure FROM attempt_failure WHERE operation = ?",
+            [operation],
+            |r| r.get(0),
+        )
+        .optional()?)
+    })
 }
 
 /// py: `_project/project_job_store.py:965`
@@ -1290,7 +1390,7 @@ pub fn job_record(workspace: &Workspace, job: &str) -> JobResult<JobRecord> {
 fn value_or_type_error(error: &JobError) -> bool {
     match error {
         JobError::Store(_) | JobError::Compiled(_) => true,
-        JobError::Raised(raised) => matches!(
+        JobError::Raised(raised) | JobError::Driver { error: raised, .. } => matches!(
             raised.class,
             "ValueError"
                 | "TypeError"
@@ -1407,6 +1507,7 @@ fn scalar_of(tag: &str, value: &PyValue) -> JobResult<schema::Scalar> {
         },
         PyValue::Float(f) => schema::ScalarValue::Float(*f),
         PyValue::Str(s) => schema::ScalarValue::Str(utf8(s)?),
+        PyValue::Decimal(DecimalValue::Finite(d)) => schema::ScalarValue::Decimal(d.clone()),
         _ => {
             return Err(JobError::Compiled(schema::CompiledError::new(
                 "COMPILED_SCALAR",
@@ -1425,6 +1526,7 @@ fn py_value(value: &schema::ScalarValue) -> PyValue {
         schema::ScalarValue::Bool(b) => PyValue::Bool(*b),
         schema::ScalarValue::Int(i) => PyValue::Int(PyInt::from(*i)),
         schema::ScalarValue::Float(f) => PyValue::Float(*f),
+        schema::ScalarValue::Decimal(d) => PyValue::Decimal(DecimalValue::Finite(d.clone())),
         schema::ScalarValue::Str(s) => PyValue::Str(PyStr::from(s.as_str())),
     }
 }
@@ -1814,7 +1916,7 @@ pub fn open_attempt(
             |r| r.get::<_, i64>(0),
         )? + 1;
         if ordinal > MAX_ATTEMPT_ORDINAL {
-            return Err(JobError::store("STORE_LIMIT"));
+            return Err(JobError::store("GENERATION_ATTEMPT_LIMIT"));
         }
         let identity = new_identity("att");
         connection.execute(
@@ -1862,6 +1964,7 @@ pub fn open_attempt(
         route,
         isolation,
         binding: binding.clone(),
+        reason: Default::default(),
     })
 }
 
@@ -1898,8 +2001,9 @@ pub fn record_attempt(
     }
     let texts = |items: &[String]| Json::Array(items.iter().map(|t| text(t)).collect());
     let pair = |(a, b): &(String, String)| Json::Array(vec![text(a), text(b)]);
-    // `asdict(compiled_attempt_outcome(owner))`, in field order.
-    let outcome = object(vec![
+    // `asdict(compiled_attempt_outcome(owner))`, in field order; `notes` and `row_security` only
+    // where there are any.
+    let mut outcome = vec![
         ("binding_reference", text(&o.binding_reference)),
         ("route", text(&o.route)),
         ("structure", text(&o.structure)),
@@ -1926,7 +2030,27 @@ pub fn record_attempt(
             text(&o.native_definition_lifetime_exclusion),
         ),
         ("local_durable_result", text(&o.local_durable_result)),
-    ]);
+    ];
+    if !o.notes.is_empty() {
+        let notes = o.notes.iter().map(|note| text(note)).collect();
+        outcome.push(("notes", Json::Array(notes)));
+    }
+    if !o.row_security.is_empty() {
+        let row = |row: &RowSecurity| {
+            object(vec![
+                ("relation", pair(&row.relation)),
+                ("role", text(&row.role)),
+                (
+                    "policies_of",
+                    row.policies_of.as_deref().map_or(Json::Null, text),
+                ),
+                ("active", Json::Bool(row.active)),
+            ])
+        };
+        let rows = o.row_security.iter().map(row).collect();
+        outcome.push(("row_security", Json::Array(rows)));
+    }
+    let outcome = object(outcome);
     let observation = if supports(workspace, "complete-publication") {
         let facts = compiled_closing_facts(owner)?;
         Some(object(vec![
@@ -1948,6 +2072,7 @@ pub fn record_attempt(
         &outcome,
         operation,
         observation.as_ref(),
+        Some(&*attempt._reason()),
     )
 }
 
@@ -1976,6 +2101,7 @@ pub fn record_not_executed(
         &outcome,
         operation,
         None,
+        Some(&*attempt._reason()),
     )
 }
 

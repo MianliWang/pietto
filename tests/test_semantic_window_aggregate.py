@@ -62,7 +62,7 @@ def test_grouped_window_sees_complete_string_agg_inputs_regardless_of_select_ord
     picked = "        picked = first_value(summary) window(order by category)\n"
     summary = '        summary = string_agg(label, ",", order by id)\n'
     source = (
-        "shape Row:\n    id: Int\n    category: Int\n    label: Text\n"
+        "shape Row:\n    id: Int\n    category: Int\n    label: Text\n    id_key = unique(id)\n"
         'source rows: Row = postgres.table("rows")\n'
         "table totals:\n    from rows\n    group by category\n    select:\n"
         "        category\n" + (picked + summary if window_first else summary + picked)
@@ -76,7 +76,7 @@ def test_aggregate_windows_reuse_ordinary_result_contracts_and_allow_default_fra
     tmp_path,
 ):
     assert _projections(tmp_path, SOURCE) == [
-        ("running", "Int", "nullable"),
+        ("running", "Int", "non_null"),
         ("all_rows", "Int", "non_null"),
     ]
 
@@ -84,7 +84,7 @@ def test_aggregate_windows_reuse_ordinary_result_contracts_and_allow_default_fra
 @pytest.mark.parametrize(
     ("call", "result"),
     (
-        ("sum(value)", ("Int", "nullable")),
+        ("sum(value)", ("Int", "non_null")),
         ("count()", ("Int", "non_null")),
         ("count(value)", ("Int", "non_null")),
         ("avg(value)", ("Float", "nullable")),
@@ -145,40 +145,28 @@ def test_aggregate_window_in_a_hidden_qualify_keeps_the_selected_outputs(tmp_pat
     assert _projections(tmp_path, source) == [("id", "Int", "non_null")]
 
 
-def test_aggregate_window_keeps_single_file_admission_and_ordinary_let_contracts(
+def test_an_aggregate_window_reads_a_computed_let_in_both_modes(
     tmp_path,
 ):
     source = TOTALS + (
         "    let shifted = id + 1\n"
         "    select:\n        value = sum(shifted) window(order by id)\n"
     )
-    assert _projections(tmp_path, source) == [("value", "Int", "nullable")]
+    assert _projections(tmp_path, source) == [("value", "Int", "non_null")]
     (tmp_path / "pietto.toml").write_text(
         'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n', encoding="utf-8"
     )
     project = run("check", "--project", ".", "--format", "json", cwd=tmp_path)
-    assert (project.code, _found(project)) == (
-        1,
-        [
-            (
-                "PIE-S2103",
-                "Unsupported window computation for function sum: argument must "
-                "be a direct field in a project",
-                8,
-                17,
-            )
-        ],
-    )
+    assert (project.code, _found(project)) == (0, [])
 
 
 @pytest.mark.parametrize(
     ("body", "codes"),
     (
-        # A window's `min` or `max` reads no `let:` name (PIE-S2104), as in a
-        # project, although an ordinary `min(alias)` does (PL.48 (3)).
+        # A `let` that renames a field, as in an ordinary `min(alias)`.
         (
             "    let alias = id\n    select:\n        value = min(alias) window(order by id)\n",
-            ["PIE-S2104"],
+            [],
         ),
         # As in every window: a key may name a `let` computed from input fields.
         (
@@ -238,13 +226,13 @@ _UNADMITTED = (
             "PIE-S2315",
             aggregate_argument("sum", ""),
         ),
-        ("count(None) window()", 0, "PIE-S2315", _UNADMITTED.format("count")),
+        ("count(None) window()", 0, "PIE-S2315", aggregate_argument("count", "")),
         ("max(None) window(partition by g)", 0, "PIE-S2315", _UNADMITTED.format("max")),
         ("min(None) window()", 0, "PIE-S2315", _UNADMITTED.format("min")),
         ("avg(None) window()", 0, "PIE-S2315", aggregate_argument("avg", "")),
         # A name bound to None reads as `None`: no way, as for `sum(None)`.
         ("sum(nz) window(order by id)", 0, "PIE-S2315", aggregate_argument("sum", "")),
-        ("count(nz) window()", 0, "PIE-S2315", _UNADMITTED.format("count")),
+        ("count(nz) window()", 0, "PIE-S2315", aggregate_argument("count", "")),
         # A `let:` name whose value is a bare literal is no window key.
         (
             "sum(n) window(partition by kc)",
@@ -477,8 +465,8 @@ def test_a_project_admits_the_aggregate_windows_a_single_file_admits(tmp_path):
 
 def test_an_aggregate_window_over_groups_reads_a_key_by_its_qualified_name(tmp_path):
     """`rows.amount` is the key `amount` for a selected and a hidden aggregate
-    window, also where a `let` names it. An output that is no key has no such name,
-    nor has a field that is no key; the window's other errors stay beside it."""
+    window, also where a `let` names it. An output that is no field has no such name,
+    and a field that is no key has no one value; the window's other errors stay beside it."""
 
     keyed = "    select:\n        amount = {}\n        n = count()\n"
     selected = "        last = max({}) window(order by {})\n"
@@ -509,26 +497,31 @@ def test_an_aggregate_window_over_groups_reads_a_key_by_its_qualified_name(tmp_p
         + "    qualify:\n        max(rows.n) window(order by amount) > 1\n"
     )
     project, single_file = _project_and_single_file_check(tmp_path, source)
+    # A project reports every unknown name before a field that is no key.
+    in_order = sorted(project[1], key=lambda item: item[2:])
     assert (
-        project
+        (project[0], in_order)
         == single_file
         == (
             1,
             [
                 ("PIE-S2102", "Unknown field: rows.n", 13, 20),
                 ("PIE-S2102", "Unknown field: nothing", 13, 44),
-                ("PIE-S2102", "Unknown field: rows.id", 20, 20),
+                (
+                    "PIE-S2318",
+                    "Grouped projection is not a GROUP BY key: rows.id; add rows.id to "
+                    "`group by`, or select an aggregate of it, such as `max(rows.id)`",
+                    20,
+                    20,
+                ),
                 ("PIE-S2102", "Unknown field: rows.n", 28, 13),
             ],
         )
     )
 
 
-def test_a_project_aggregate_window_reads_only_direct_fields(tmp_path):
-    """A project's aggregate window reads each argument as one input column,
-    so a computed argument, also through a computed `let:` name, is PIE-S2103
-    at the call in a selected, hidden or joined window; a single file admits
-    each."""
+def test_a_project_aggregate_window_reads_computed_values(tmp_path):
+    """Also through a computed `let:` name, in a selected, hidden or joined window."""
 
     source = _PROJECT_HEADER + (
         "query selected:\n    from rows\n    let doubled = amount * 2\n"
@@ -545,22 +538,7 @@ def test_a_project_aggregate_window_reads_only_direct_fields(tmp_path):
         "    select:\n        id\n"
         "    qualify:\n        sum(bumped) window(order by id) > 1\n"
     )
-    message = (
-        "Unsupported window computation for function {}: argument must be a "
-        "direct field in a project"
-    )
-    project, single_file = _project_and_single_file_check(tmp_path, source)
-    assert single_file == (0, [])
-    assert project == (
-        1,
-        [
-            ("PIE-S2103", message.format("sum"), 12, 13),
-            ("PIE-S2103", message.format("sum"), 13, 13),
-            ("PIE-S2103", message.format("count"), 19, 9),
-            ("PIE-S2103", message.format("avg"), 26, 13),
-            ("PIE-S2103", message.format("sum"), 33, 9),
-        ],
-    )
+    assert _project_and_single_file_check(tmp_path, source) == [(0, []), (0, [])]
 
 
 def test_a_project_refuses_what_a_single_file_refuses_at_the_call(tmp_path):
@@ -612,13 +590,19 @@ def test_a_project_refuses_what_a_single_file_refuses_at_the_call(tmp_path):
                 ("PIE-S2311", "Nested aggregate count() is not supported", 36, 17),
                 ("PIE-S2315", aggregate_argument("sum", ""), 41, 13),
                 ("PIE-S2311", "Nested aggregate sum() is not supported", 48, 32),
-                ("PIE-S2315", aggregate_argument("max", ""), 55, 13),
+                (
+                    "PIE-S2105",
+                    "Invalid operands for operator ==: comparison with null is "
+                    "never true; write `is None` instead",
+                    55,
+                    17,
+                ),
             ],
         )
     )
 
 
-def test_a_window_partition_by_a_computed_let_key_names_the_staged_form(tmp_path):
+def test_a_window_over_groups_partitions_by_a_computed_let_key(tmp_path):
     source = (
         "shape Line:\n    flag: Text\n    qty: Int\n    shipped: Date\n"
         'source lines: Line = postgres.table("lines")\n'
@@ -626,15 +610,7 @@ def test_a_window_partition_by_a_computed_let_key_names_the_staged_form(tmp_path
         "    select:\n        yr\n        flag\n        total = sum(qty)\n"
         "        yr_total = sum(total) window(partition by yr)\n"
     )
-    hint = (
-        "yr is a computed `let` GROUP BY key, and a window over the grouped rows "
-        "partitions only by GROUP BY key fields: select yr in one query, then group "
-        "and partition by that field in another that reads it with `from`"
-    )
-    found = check(tmp_path, source).json["diagnostics"]
-    assert [(d["code"], d["message"], d["suggestion"]) for d in found] == [
-        ("PIE-S2102", f"Unknown field: yr; {hint}", hint)
-    ]
+    assert check(tmp_path, source).json["diagnostics"] == []
     staged = (
         "shape Line:\n    flag: Text\n    qty: Int\n    shipped: Date\n"
         'source lines: Line = postgres.table("lines")\n'
@@ -644,11 +620,11 @@ def test_a_window_partition_by_a_computed_let_key_names_the_staged_form(tmp_path
         "        yr_total = sum(total) window(partition by yr)\n"
     )
     assert check(tmp_path, staged).json["diagnostics"] == []
-    # A computed `let` that is no GROUP BY key keeps the bare message.
+    # A computed `let` that is no GROUP BY key has no one value in a group.
     unkeyed = source.replace("group by yr, flag", "group by flag").replace(
         "        yr\n", ""
     )
     found = check(tmp_path, unkeyed).json["diagnostics"]
-    assert [(d["code"], d["message"], d["suggestion"]) for d in found] == [
-        ("PIE-S2102", "Unknown field: yr", None)
+    assert [(d["code"], d["message"]) for d in found] == [
+        ("PIE-S2102", "Unknown field: yr; yr is not a GROUP BY key")
     ]

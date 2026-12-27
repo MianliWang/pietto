@@ -1,10 +1,9 @@
 """`first` and `last`: the value of a direct field at the first or last
 member row of a group in an order that ends in a unique key (Phase74 S12).
 
-Its order is proven total statically: each key is a direct field that is
-never None (by type or a top-level WHERE conjunct `k is not None`), and the
-keys with the field GROUP BY keys that are never None cover one `unique(...)`
-of the FROM source. A single file and a schema_version = 2 project report the
+Its order is proven total statically: each key is a direct field, and the keys
+with the field GROUP BY keys that are never None (by type or a top-level WHERE
+conjunct `k is not None`) cover one `unique(...)` of the FROM source. A single file and a schema_version = 2 project report the
 same diagnostics; a schema_version = 1 project refuses the call."""
 
 from __future__ import annotations
@@ -115,16 +114,19 @@ def test_without_group_by_the_value_may_be_none() -> None:
         ("first(plant, order by seq, sold_at)", "", "shop_id"),
         # A key after a complete unique key never changes the order.
         ("first(plant, order by id, sold_at)", "", "shop_id"),
-        # A top-level WHERE conjunct proves a key never None.
+        # A key that may be None has its place in the order; the unique key decides.
+        ("first(plant, order by weight, id)", "", "shop_id"),
+        ("last(plant, order by weight desc nulls first, id)", "", "shop_id"),
+        # A top-level WHERE conjunct proves that a field of the unique key is never None.
         (
-            "first(plant, order by weight, id)",
-            "    where paid and weight is not None\n",
-            "shop_id",
+            "first(plant, order by customer_id, seq)",
+            "    where paid and customer_id is not None\n",
+            "day",
         ),
         (
-            "first(plant, order by sales.weight desc, sales.id)",
-            "    where sales.weight is not None\n",
-            "shop_id",
+            "first(plant, order by sales.customer_id desc, sales.seq)",
+            "    where sales.customer_id is not None\n",
+            "day",
         ),
         # ... and so a nullable field GROUP BY key.
         (
@@ -160,9 +162,10 @@ _UNIQUE_HINT = (
     "end the `order by` with the fields of a `unique(...)` key of its source, "
     "such as `id`"
 )
+_MAY_TIE = "Order key customer_id of first may be None, and rows with None in a unique key may tie"
 _NONE_HINT = (
-    "add `{key} is not None` to the query's `where` as a top-level `and` test, "
-    "or order by a key that is never None"
+    "add `customer_id is not None` to the query's `where` as a top-level `and` test, "
+    "or end the `order by` with a unique key that is never None"
 )
 
 
@@ -204,29 +207,17 @@ def _refusal(code: str, column: int, message: str, hint: str | None = None):
             _refusal("PIE-S2104", 13, _NOT_UNIQUE.format(name="first"), _UNIQUE_HINT),
         ),
         (
-            "first(plant, order by weight, id)",
+            "first(plant, order by customer_id, seq)",
             "",
-            "shop_id",
-            _refusal(
-                "PIE-S2104",
-                35,
-                "Order key weight of first may be None, and None has no promised "
-                "place in the order",
-                _NONE_HINT.format(key="weight"),
-            ),
+            "day",
+            _refusal("PIE-S2104", 35, _MAY_TIE, _NONE_HINT),
         ),
         # Only a top-level `and` conjunct proves it.
         (
-            "first(plant, order by weight, id)",
-            "    where weight is not None or paid\n",
-            "shop_id",
-            _refusal(
-                "PIE-S2104",
-                35,
-                "Order key weight of first may be None, and None has no promised "
-                "place in the order",
-                _NONE_HINT.format(key="weight"),
-            ),
+            "first(plant, order by customer_id, seq)",
+            "    where customer_id is not None or paid\n",
+            "day",
+            _refusal("PIE-S2104", 35, _MAY_TIE, _NONE_HINT),
         ),
         (
             "first(plant, order by price_cents + 1, id)",
@@ -299,7 +290,7 @@ def test_an_enum_value_is_refused_by_type() -> None:
         (
             "PIE-S2314",
             "Aggregate function first expects Bool, Int, Float, Decimal, Text, "
-            "Date, Timestamp, or UUID field argument, got Size",
+            "Date, Timestamp, Duration, Instant, or UUID field argument, got Size",
         )
     ]
 
@@ -458,20 +449,20 @@ def test_a_first_outside_a_select_item_is_an_aggregate_out_of_place() -> None:
         *(
             (
                 name,
-                "Pietto never picks an arbitrary row; write `first(x, order by k, id)`",
+                "Pietto never picks an arbitrary row; write `first(plant, order by id)` "
+                "(not on MySQL); it leaves out `price_cents`",
             )
             for name in ("any_value", "nth", "head", "ANY_VALUE")
         ),
         *(
             (
                 name,
-                "write `first(x, order by v desc, id)`; numpy and polars `argmax` "
-                "return a position, not a value",
+                "write `first(plant, order by price_cents desc, id)` (not on MySQL)",
             )
             for name in ("arg_max", "argmax", "max_by", "idxmax")
         ),
         *(
-            (name, "write `first(x, order by v, id)`")
+            (name, "write `first(plant, order by price_cents, id)` (not on MySQL)")
             for name in ("arg_min", "argmin", "min_by", "idxmin")
         ),
     ],
@@ -577,11 +568,9 @@ def _whole(source: str, call: str, *, where: str = "") -> str:
 
 PROJECT_BODIES = (
     _grouped("first(plant, order by sold_at, id)")
-    + _grouped(
-        "last(pot, order by weight, id)", where="    where weight is not None\n"
-    ).replace("query q:", "query r:"),
+    + _grouped("last(pot, order by weight, id)").replace("query q:", "query r:"),
     _grouped("first(plant, order by sold_at)"),
-    _grouped("first(plant, order by weight, id)"),
+    _grouped("first(plant, order by customer_id, seq)", key="day"),
     _grouped("first(plant)"),
     _grouped("first(o.plant for o in group)"),
     _joined("first(sales.plant, order by sales.id)"),
@@ -593,7 +582,9 @@ PROJECT_BODIES = (
     "        v = last(k, order by id)\n",
     _grouped("first(plant, order by k, id)", where="    let k = lower(plant)\n"),
     _grouped("last(plant, order by t)", where="    let t = sold_at\n"),
-    _grouped("last(plant, order by w, id)", where="    let w = weight\n"),
+    _grouped(
+        "last(plant, order by c, seq)", where="    let c = customer_id\n", key="day"
+    ),
     # Beside a let/projection name conflict (PIE-S2329): a value that reads a
     # refused binding is that refusal alone; another is typed and proven.
     _grouped("first(k, order by id)", where="    let k = plant\n")
@@ -623,7 +614,9 @@ PROJECT_BODIES = (
     ),
     # A call inside a composed select item is proven as one that stands alone.
     _grouped('coalesce(first(pot, order by sold_at), "none")'),
-    _grouped("last(seq, order by id) + first(seq, order by weight, id)"),
+    _grouped(
+        "last(seq, order by id) + first(seq, order by customer_id, seq)", key="day"
+    ),
     # The rows of VALUES, and of a table over VALUES or a JOIN, have no unique key.
     _SEED + _whole("seed", "first(k, order by n)"),
     _SEED + _whole("seed", "last(k, order by m)"),

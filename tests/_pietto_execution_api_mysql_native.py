@@ -106,7 +106,7 @@ def check(report: Any) -> dict[str, str]:
         and all(type(value) is str and len(value) == 64 for value in origins.values()),
         "ORIGINS",
     )
-    need(identity.get("drivers") == {"pyarrow": "26.0.1"}, "DRIVER_PINS")
+    need(identity.get("drivers") == {"pyarrow": "27.0.0"}, "DRIVER_PINS")
     telemetry = document(report.get("telemetry"), "OTEL")
     witness_wheels = document(report.get("otel_wheels"), "OTEL_WHEELS")
     need(

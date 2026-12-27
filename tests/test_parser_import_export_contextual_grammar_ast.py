@@ -318,7 +318,7 @@ def test_retired_module_blocks_have_precise_modern_spelling_refusals(
             "export (pos)\n",
             9,
             "Missing 'type', 'enum', 'shape', 'source', 'table', 'query', 'def', "
-            "'relationship' or 'constant' before 'pos'.",
+            "'relationship', 'constant' or 'model' before 'pos'.",
         ),
     ),
 )

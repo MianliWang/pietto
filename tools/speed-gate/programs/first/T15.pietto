@@ -1,0 +1,29 @@
+from "binding.pietto" import source lineitem, source supplier
+
+query t15_lines:
+    from lineitem
+    where "1996-01-01" <= l_shipdate < "1996-04-01"
+    select l_suppkey, rev = l_extendedprice * (1 - l_discount)
+
+query t15_revenue:
+    from t15_lines
+    group by l_suppkey
+    select supplier_no = l_suppkey, total_revenue = sum(rev)
+
+query t15_max:
+    from t15_revenue
+    select max_revenue = max(total_revenue)
+
+query t15:
+    from supplier
+    let r = t15_revenue
+    inner join r on r.supplier_no == supplier.s_suppkey
+    let m = t15_max
+    inner join m on m.max_revenue == r.total_revenue
+    select:
+        s_suppkey = supplier.s_suppkey
+        s_name = supplier.s_name
+        s_address = supplier.s_address
+        s_phone = supplier.s_phone
+        total_revenue = r.total_revenue
+    order by s_suppkey

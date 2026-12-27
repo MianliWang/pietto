@@ -30,7 +30,9 @@ fn premise_text(key: &str, scope: &str, value: Value) -> String {
 /// py: `_project/project_sql_emission_suggestions.py:15`
 pub fn _specific_hint(detail: &str, family: &str) -> Option<String> {
     for (key, values) in PREMISE_VALUES {
-        let value = lookup(values, family).expect("PREMISE_VALUES[key][family]");
+        let Some(value) = lookup(values, family) else {
+            continue;
+        };
         let premise = premise_text(key, "statement", Value::Str(PyStr::from(value)));
         if detail == format!("{key}_premise_missing") {
             return Some(format!("add {premise} to \"environment\""));
@@ -43,10 +45,27 @@ pub fn _specific_hint(detail: &str, family: &str) -> Option<String> {
         let premise = premise_text(key, "source", Value::Bool(true));
         return Some(format!("add {premise} to the source's \"premises\""));
     }
+    if (detail, family) == ("measure_plan_not_admitted", "mysql") {
+        return Some(
+            "Each SELECT of this query's measures reads the same INTERSECT or EXCEPT, and MySQL loses rows of one that a statement reads twice. Read it in one relation that MySQL stores, such as `table w:` with `from common` and `select distinct id, key`, and give the model to `w`; over an `intersect all` or `except all`, whose equal rows DISTINCT would merge, select `id`, `key` and `n = row_number() window(order by id, key)` there. Or read this measure in a query of its own, or emit the statement for PostgreSQL.".to_owned(),
+        );
+    }
+    if detail == "enum_labels_mismatch" {
+        // `enums::labels_way` names the labels.
+        return Some("write the enum in the order of the database".to_owned());
+    }
+    if detail == "premise_not_admitted" {
+        return Some(format!(
+            "remove the row_security premise of this source; {family} has no row security"
+        ));
+    }
     if detail == "contract_fields_mismatch" {
         return Some(
             "map every field of the source's shape once in \"fields\", in shape order; related lists the fields left out or out of order".to_owned(),
         );
+    }
+    if let Some(way) = contract_entry_way(detail, family) {
+        return Some(way);
     }
     if detail == "target_release_mismatch" {
         let release = lookup(RELEASES, family).expect("RELEASES[family]");
@@ -54,7 +73,7 @@ pub fn _specific_hint(detail: &str, family: &str) -> Option<String> {
     }
     if detail == "order_by_evidence_missing" {
         return Some(
-            "without GROUP BY, order by an input field or a `let` name, of a type that orders; a value that reads a relation by `scalar`, `exists` or `in`, which no such `let` takes, is selected in an earlier query and ordered by its column".to_owned(),
+            "without GROUP BY, a key must be an input field, an expression, a let name or a SELECT output, with every part of a known type that orders".to_owned(),
         );
     }
     if matches!(
@@ -73,9 +92,51 @@ pub fn _specific_hint(detail: &str, family: &str) -> Option<String> {
     None
 }
 
-/// The action of every `internal_*` detail. Such a check often fails because of what another
-/// blocker of the statement names, a wrong contract entry for one.
-pub const INTERNAL_CHECK: &str = "Repair each blocker beside this one whose detail does not start with internal_, then emit again. If only internal_ details remain, report this code and the whole detail as a defect of Pietto; do not edit generated SQL, ranges or requirements.";
+/// What repairs the contract entry of a field that does not agree with its shape, on every target.
+pub(crate) fn contract_entry_way(detail: &str, family: &str) -> Option<String> {
+    let entry = match detail {
+        "contract_nullability_mismatch" => {
+            "Set \"nullable\" of this field in the emission contract to true where its shape says \
+             `| None`, and to false where it does not. If the column can hold None and the shape \
+             does not say so, add `| None` to the field of the shape."
+                .to_owned()
+        }
+        "contract_storage_mismatch" => {
+            let (column, length) = match family {
+                "postgres" => (
+                    "PostgreSQL",
+                    " For Text, `length` is at most 10485760, `max_characters` is at most `length`, and \
+                     `collation` is the column's as the catalog spells it, such as en_US.utf8.",
+                ),
+                "mysql" => (
+                    "MySQL",
+                    " For Text, `length` is at most 16383 for my_varchar, at most 255 for my_char, and \
+                     255, 65535, 16777215 or 4294967295 for my_text, `max_characters` is at most \
+                     `length`, and `collation` is the column's as the catalog spells it, such as \
+                     utf8mb4_0900_ai_ci.",
+                ),
+                "duckdb" => ("DuckDB", ""),
+                _ => (
+                    "SQLite",
+                    " For Decimal, `precision` is at most 18, and at most 15 for sqlite_decimal_real.",
+                ),
+            };
+            format!(
+                "Give this field in the emission contract the storage of its column and a domain that \
+                 fits the field's type, from the {column} column of \
+                 docs/project-package.md#emission-contract-values.{length}"
+            )
+        }
+        _ => return None,
+    };
+    Some(format!(
+        "{entry} `pietto contract draft --replace NAME` writes the entry of a source again."
+    ))
+}
+
+/// The action of an `internal_*` detail, which no other blocker stands beside
+/// (`EmissionOutcome::failure`).
+pub const INTERNAL_CHECK: &str = "Report this code and the whole detail as a defect of Pietto; do not edit generated SQL, ranges or requirements.";
 
 /// `_ACTIONS[detail]` after the module body merged `_GROUPS` into it (the module asserts the two are disjoint).
 fn action(detail: &str) -> Option<&'static str> {
@@ -91,11 +152,15 @@ fn action(detail: &str) -> Option<&'static str> {
 pub const _GROUPS: &[(&[&str], &str)] = &[
     (
         &["decimal_scale_limit_exceeded"],
-        "Round an operand first: round(x, n) keeps n decimal places. MySQL holds at most 30 decimal places in a Decimal, and a computed Decimal has at most 38 digits.",
+        "Round an operand first: round(x, n) keeps n decimal places, as in round(a * b, 12) * c for a product of three quotients of 12 places each, and round(a / b, n) rounds the exact quotient once. MySQL holds at most 30 decimal places in a Decimal, and a computed Decimal has at most 38 digits.",
     ),
     (
         &["decimal_digits_limit_exceeded"],
-        "Round an operand to fewer decimal places first, such as round(a, 2) * b. MySQL computes +, - and * in nine groups of nine digits, counted apart before and after the decimal point, and past them it drops decimal places without an error; it compares in at most 65 digits, 30 of them decimal places.",
+        "Round an operand to fewer decimal places first, such as round(a, 2) * b or round(a, 2) / b, or keep fewer of a quotient, such as round(a / b, 6). Write an average as sum(x) / count(x) if count(x) > 0 else None. MySQL computes in nine groups of nine digits, counted apart before and after the decimal point, and past them it drops decimal places without an error; it compares in at most 65 digits, 30 of them decimal places.",
+    ),
+    (
+        &["decimal_sum_limit_exceeded"],
+        "Round the values in an earlier query, such as v = round(x, 2), and write sum(v) or avg(v) over that query. Rounding drops decimal places only: where more than 45 digits stand before the decimal point, declare the field and its column, or a view of it, with the digits that the values have, such as Decimal(38, 0). MySQL holds at most 65 digits, and it adds values of at most 46 digits, because the total of 2^63 values can have 19 digits more. A PostgreSQL project adds values of up to 65 digits.",
     ),
     (
         &[
@@ -115,10 +180,7 @@ pub const _GROUPS: &[(&[&str], &str)] = &[
             "literal_unrepresentable",
             "logical_operand_out_of_range",
             "lpad_width_out_of_range",
-            "contract_nullability_mismatch",
-            "contract_storage_mismatch",
             "scalar_read_type_mismatch",
-            "set_column_storage_mismatch",
             "substring_index_out_of_range",
             "text_length_out_of_range",
             "text_replace_result_out_of_range",
@@ -137,7 +199,6 @@ pub const _GROUPS: &[(&[&str], &str)] = &[
     (
         &[
             "avg_range_proof_missing",
-            "decimal_aggregate_range_proof_missing",
             "decimal_field_storage_missing",
             "expression_type_missing",
             "float_aggregate_range_proof_missing",
@@ -181,7 +242,6 @@ pub const _GROUPS: &[(&[&str], &str)] = &[
         &[
             "field_domain_premise_mismatch",
             "declared_scope_conflict",
-            "window_count_limit_exceeded",
             "predicate_retention_conflict",
             "set_column_decimal_parameters_mismatch",
             "set_column_collation_mismatch",
@@ -271,15 +331,19 @@ pub const _GROUPS: &[(&[&str], &str)] = &[
     ),
     (
         &[
-            "aggregate_composition_not_admitted",
-            "collect_not_admitted",
-            "list_operation_not_admitted",
             "parameter_type_not_admitted",
             "table_function_not_admitted",
-            "unnest_not_admitted",
             "physical_source_missing",
         ],
         "Keep this declaration in check/plan or select an artifact using the forms reviewed for the requested target. Do not relabel the target or source carrier to bypass this refusal.",
+    ),
+    (
+        &[
+            "collect_not_admitted",
+            "list_operation_not_admitted",
+            "unnest_not_admitted",
+        ],
+        "A collected list compiles for PostgreSQL and DuckDB projects. For this target join the rows and read them flat: one row for each child, ordered by the parent's key and then by the child's.",
     ),
     (
         &[
@@ -298,15 +362,22 @@ pub const _GROUPS: &[(&[&str], &str)] = &[
         "MySQL computes the bounds of a RANGE frame in the type of the bound value, which its driver sends as UNSIGNED, so a bound below 0 fails. Write the offset as a literal, or emit this query for PostgreSQL. A ROWS frame takes the parameter, but it counts rows, not key values.",
     ),
     (
+        &["set_column_storage_mismatch"],
+        "The database keeps the columns at this place in types that it does not join, such as json beside jsonb, or two enum types. Read one of them from a view that converts it, and describe that view in the contract.",
+    ),
+    (
         &["set_column_parameter_width_not_admitted"],
         "Only the binding of the header parameter fixes the width of this MySQL Text column, and the columns of a set operation need one width. Compute the value in the query that reads the set operation, or emit this query for PostgreSQL.",
+    ),
+    (
+        &["expression_evidence_missing"],
+        "Run check --project and resolve its diagnostics. Where it warns of an output that is only None (PIE-S2385) and only a set operation reads the relation, write that relation as a `let` of the query that has the set: it has no SQL of its own. Keep any other part without a type in check/plan rather than fabricating plan evidence.",
     ),
     (
         &[
             "output_evidence_missing",
             "call_evidence_missing",
             "distinct_evidence_missing",
-            "expression_evidence_missing",
             "group_by_evidence_missing",
             "group_test_evidence_missing",
             "join_evidence_missing",
@@ -350,24 +421,40 @@ pub const _GROUPS: &[(&[&str], &str)] = &[
 /// py: `_project/project_sql_emission_suggestions.py:468`
 pub const _ACTIONS: &[(&str, &str)] = &[
     (
+        "measure_plan_not_admitted",
+        "Read this measure in a query over its own relation, or without what repeats the rows: in one SELECT its rows, or those that the rest of the query aggregates, would repeat.",
+    ),
+    (
+        "time_zone_not_admitted",
+        "convert with \"UTC\", or emit for another target: SQLite has no time zones",
+    ),
+    (
+        "check_condition_not_admitted",
+        "State the rule as a check whose condition this target can write, or select other rules with --name: this target has no statement for a Json key, for a test of this field's contract domain or, on MySQL, for a DECIMAL(65, s) key beside one with more digits before the point: no MySQL type holds both.",
+    ),
+    (
         "window_key_missing",
         "Give this window a partition or order key, or count a field that is never NULL: count() without a key reads no field, and this target has no rule for such a window.",
     ),
     (
         "window_value_not_admitted",
-        "Name a field as the value of this window: this target has no rule for a literal there. To shift or repeat a constant, select it under a name in an earlier table or query and name that column.",
+        "Name a field as the value of this window: this target has no rule for a literal there. To shift or repeat a constant, select it under a name in an earlier table or query and name that column; None needs a type there, so select nullif(3, 3) for a None beside an Int default.",
     ),
     (
         "merged_expression_limit_exceeded",
-        "The server puts each table, query and let into every read of it, so a value that each step reads twice doubles at each step, here past 100000 expression nodes in one SELECT. Read the repeated value once, aggregate between the steps, or split the query.",
+        "One expression has more than 100000 nodes once the server has copied each value that a call or test reads more than once, and each table, query and let that Pietto cannot have it store. Read the repeated value once, compute part of the expression in a let, or store a step in a database table.",
     ),
     (
         "select_nesting_limit_exceeded",
         "MySQL takes at most 64 SELECTs inside one another, and each let, filter, table or query that is read through another is one more. Put several lets into one expression, read fewer tables through one another, or split the query.",
     ),
     (
+        "window_count_limit_exceeded",
+        "MySQL takes at most 127 windows in one SELECT, where calls that name one window read one, and so do calls that write an equal one out. Give more calls the same window, compute some of the windows in another table, or split the query.",
+    ),
+    (
         "relation_copy_limit_exceeded",
-        "MySQL writes a table, query or let again for each read of it, here more than 30000 SELECTs with a JOIN counting as ten; a FULL JOIN reads its inputs twice. Read each relation once at each step, or split the query.",
+        "MySQL writes a table, query or let again for each read of it, here more than 30000 SELECTs with a JOIN counting as ten, or parses one more than 1024 times again; a FULL JOIN reads its inputs twice. Read each relation once at each step, split the query, or store a step in a database table.",
     ),
     (
         "contract_field_missing",
@@ -391,7 +478,7 @@ pub const _ACTIONS: &[(&str, &str)] = &[
     ),
     (
         "source_mapping_missing",
-        "Add the selected source's exact module/kind/name selector and actual physical relation to the emission contract.",
+        "Add this source to the \"sources\" of the emission contract, with its module, kind and name and its actual relation. `pietto contract draft` writes an entry for each source that has none and keeps the others.",
     ),
     (
         "source_family_mismatch",
@@ -415,11 +502,7 @@ pub const _ACTIONS: &[(&str, &str)] = &[
     ),
     (
         "set_row_types_not_admitted",
-        "Use Int, Bool, Text, Decimal or Float with exact matching carriers. Timestamp is limited to UNION ALL/DISTINCT; keep other unreviewed set carriers in check --project.",
-    ),
-    (
-        "set_text_width_limit_exceeded",
-        "MySQL can fail an INTERSECT or EXCEPT over a text that can pass 16,383 characters. Shorten the text in both operands, for example with substr(text, 1, 1000), or compare a key instead.",
+        "Only `union all` takes this column: the other set operations compare rows. Write `union all`, or leave the column out of the operands.",
     ),
     (
         "conditional_count_not_admitted",
@@ -451,7 +534,7 @@ pub const _ACTIONS: &[(&str, &str)] = &[
     ),
     (
         "range_frame_nullable_key_not_admitted",
-        "Use a non-null signed-Int ORDER key for an offset RANGE frame; do not declare a nullable source non-null in the contract.",
+        "Use a never-None signed-Int ORDER key for an offset RANGE frame on MySQL, or emit this frame for PostgreSQL; do not declare a nullable source non-null in the contract.",
     ),
     (
         "range_frame_key_type_not_admitted",
@@ -459,20 +542,16 @@ pub const _ACTIONS: &[(&str, &str)] = &[
     ),
     (
         "count_distinct_tuple_not_admitted",
-        "For a MySQL distinct tuple use direct Int, Bool or binary-collated NO PAD Text fields. Check other tuples for PostgreSQL.",
+        "For a MySQL distinct tuple use direct Int and Bool fields and Text fields of VARCHAR or CHAR columns. Check other tuples for PostgreSQL.",
     ),
     (
         "first_last_not_admitted",
         "Emit this first or last for PostgreSQL, or keep it in check/plan: this first or last form is not admitted on MySQL yet.",
     ),
     (
-        "quantile_not_admitted",
-        "Emit this median or quantile for PostgreSQL, or keep it in check/plan: MySQL has no interpolated percentile.",
-    ),
-    (
         "rewrite_rules_not_admitted",
         concat!(
-            "MySQL emission takes --rewrite-rules off only; rewrite rules are reviewed for PostgreSQL ",
+            "MySQL emission does not take --rewrite-rules v1; leave the option out, as its rules are reviewed for PostgreSQL ",
             crate::postgres_release!()
         ),
     ),
@@ -498,7 +577,7 @@ pub const _ACTIONS: &[(&str, &str)] = &[
     ),
     (
         "relation_read_limit_exceeded",
-        "Read an INTERSECT or EXCEPT whose rows hold no Float once in a statement, where a FULL JOIN reads each of its inputs twice: read it in one relation that MySQL stores, such as `table w:` with `from common` and `select distinct id, key`, and read `w` in its place, or emit the statement for PostgreSQL. Over an `intersect all` or `except all`, whose equal rows DISTINCT would merge, select `id`, `key` and `n = row_number() window(order by id)` in `w` instead. MySQL 8.4.12 and 8.4.13 keep the rows of such a set in one temporary table for the whole statement, and a second read of it lost rows or failed with error 1030, even in memory. If an operand of a Float `*` or `/` reads this relation, MySQL SQL reads it once for each copy of the operand: select the read as a column of a table or a relation `let` first, such as `table w:` with `from t` and `select id, price, rate = scalar r.h`, and compute `price * rate` over `w`. An Int / or % writes each operand twice, and one inside another more often, unless the SQL holds its divisor as a literal such as 7, which bind-safe binds instead: select what an operand reads from this relation as an output of another relation, and use that output in the / or %.",
+        "Read an INTERSECT or EXCEPT whose rows hold no Float once in a statement, where a FULL JOIN reads each of its inputs twice: read it in one relation that MySQL stores, such as `table w:` with `from common` and `select distinct id, key`, and read `w` in its place, or emit the statement for PostgreSQL. Over an `intersect all` or `except all`, whose equal rows DISTINCT would merge, select `id`, `key` and `n = row_number() window(order by id, key)` in `w` instead. MySQL 8.4.12 and 8.4.13 keep the rows of such a set in one temporary table for the whole statement, and a second read of it lost rows or failed with error 1030, even in memory. If an operand of a Float `*` or `/` reads this relation, MySQL SQL reads it once for each copy of the operand: select the read as a column of a table or a relation `let` first, such as `table w:` with `from t` and `select id, price, rate = scalar r.h`, and compute `price * rate` over `w`. An Int / or % writes each operand twice, and one inside another more often, unless the SQL holds its divisor as a literal such as 7, which bind-safe binds instead: select what an operand reads from this relation as an output of another relation, and use that output in the / or %.",
     ),
     (
         "window_aggregate_not_admitted",
@@ -510,21 +589,12 @@ pub const _ACTIONS: &[(&str, &str)] = &[
     ),
 ];
 
-/// py: `_project/project_sql_emission_suggestions.py:506`
-pub const _MYSQL_SUM_INT: &str = "On MySQL, the project sum(Int) forms that emit are listed in docs/language.md#mysql-project-sumint-forms.";
-
-/// The conditional sum that MySQL has no range proof for, in the queries that it checks at run time.
-pub const MYSQL_CONDITIONAL_SUM: &str = "`sum(x.qty for x in group if test)` in three queries (`let` blocks for a header parameter): select `v = qty if test else None`, then `total = sum(v * 1)`, then `coalesce(total, 0)`";
-
-/// The way past a B1003 or B1004 refusal of a project, in user words, and past a storage or
-/// domain (B1002) that is not one of the field's type, which only the contract repairs. Another code
-/// with these details keeps its general action.
+/// The way past a B1003, B1004 or B1005 refusal of a project, in user words. Another code with
+/// these details keeps its general action.
 pub(crate) fn named_way(code: &str, detail: &str, family: &str) -> Option<String> {
     let owner = match detail {
-        "decimal_aggregate_range_proof_missing"
-        | "sum_range_proof_missing"
-        | "text_case_result_bound_missing" => "PIE-B1004",
-        "contract_storage_mismatch" => "PIE-B1002",
+        "sum_range_proof_missing" | "text_case_result_bound_missing" => "PIE-B1004",
+        "text_case_collation_conflict" => "PIE-B1005",
         "merged_expression_limit_exceeded" => "PIE-B1007",
         _ => "PIE-B1003",
     };
@@ -532,22 +602,6 @@ pub(crate) fn named_way(code: &str, detail: &str, family: &str) -> Option<String
         return None;
     }
     let way = match detail {
-        "contract_storage_mismatch" => format!(
-            "Give this field in the contract the storage of its column and a domain that the storage holds, \
-             from the {} column of docs/project-package.md#emission-contract-values. For Text, `length` is {}, \
-             and `max_characters` is at most `length`.",
-            if family == "mysql" {
-                "MySQL"
-            } else {
-                "PostgreSQL"
-            },
-            if family == "mysql" {
-                "at most 16383 for my_varchar, at most 255 for my_char, and 255, 65535, 16777215 or 4294967295 \
-                 for my_text"
-            } else {
-                "at most 10485760"
-            }
-        ),
         // Both only from a MySQL guard, which writes the operands of its operation again.
         "float_operand_parameter_not_admitted" => "MySQL SQL writes each operand of a Float `*` or \
              `/` several times, and a query header parameter or a bind-safe literal is one read: \
@@ -555,7 +609,7 @@ pub(crate) fn named_way(code: &str, detail: &str, family: &str) -> Option<String
              `qualify` and a relation `let` with `capture` lines read no such `let`: select it \
              there as a column of a relation `let`, such as `let w:` with `from t` and `select id, \
              price, r = rate`, and read `w` in place of `t`. A literal can also be a column of a \
-             table. In a `def`, which holds no `let`, take the literal as an argument and pass it \
+             table, as `s = Float(2.0)`. In a `def`, which holds no `let`, take the literal as an argument and pass it \
              `r`. An aggregate takes no such `let` beside it: select it under a name in a \
              relation `let`, such as `let w:` with `from t` and `select s = sum(price)`, and \
              write `s * r` where the query reads `w`."
@@ -563,12 +617,16 @@ pub(crate) fn named_way(code: &str, detail: &str, family: &str) -> Option<String
         "float_operand_relation_not_admitted" => "MySQL SQL writes each operand of a Float `*` or \
              `/` several times, which this read of another relation does not allow: select the \
              read as a column of a table first, such as `table w:` with `from t` and `select id, \
-             price, rate = 0.5 if id in reduced else 1.0`, and compute `price * rate` over `w`. A \
+             price, rate = Float(0.5) if id in reduced else 1.0`, and compute `price * rate` over `w`. A \
              relation `let` can hold it in place of the table, also where the other relation reads \
              a query header parameter, but not an `any(...)` or the read of a relation with \
              `capture` lines. Where one with `capture` lines reads such a parameter, no table can \
              hold it either: write the operation in each branch, such as `price * 0.5 if exists r \
              else price`, or that of a `scalar` inside the relation."
+            .to_owned(),
+        "parameter_type_not_admitted" if family == "mysql" => "MySQL has no DECIMAL of more than 30 \
+             decimal places: declare a parameter of a type that it has, such as `Decimal(38, 30)`, or \
+             emit the query for PostgreSQL."
             .to_owned(),
         "merged_expression_limit_exceeded" if family == "mysql" => format!(
             "{} MySQL SQL also writes each operand of a Float `*` or `/` three or four times: a chain of them \
@@ -576,14 +634,17 @@ pub(crate) fn named_way(code: &str, detail: &str, family: &str) -> Option<String
             action(detail)?
         ),
         "comparison_types_not_admitted" => format!(
-            "Compare two values of one type and carrier, or a Decimal with an Int. A Date or Timestamp also \
-             compares with the other of the two and with a Text literal that writes its value in full, such as \
-             \"2024-03-01\" or \"2024-03-01 12:30:00\". In place of any other Text literal, or a number with a \
-             decimal point, beside a Date or Decimal field, read a header parameter of the field's type, such \
-             as `query q(since: Date):` with `where shipped >= since`; otherwise, {SINGLE_FILE}."
+            "Compare two values of one type and carrier, or two numbers: an Int, a Decimal and a Float \
+             compare with each other. A Date or Timestamp also \
+             compares with the other of the two and with a Text literal that writes its value in full, such \
+             as \"2024-03-01\" or \"2024-03-01 12:30:00\". In place of any other Text literal beside a Date \
+             field, read a header parameter of the field's \
+             type, such as `query q(since: Date):` with `where shipped >= since`; \
+             otherwise, {SINGLE_FILE}."
         ),
         "between_types_not_admitted" => format!(
-            "Give every value of the range one type and carrier, or mix Decimal and Int. Beside a Date or Timestamp, a Text literal \
+            "Give every value of the range one type and carrier, or mix Int, Decimal and Float values; for a parameter, a relation read or another such range between an exact number and a Float \
+             write two comparisons, such as `low <= n and n <= rate`. Beside a Date or Timestamp, a Text literal \
              writes its value in full, such as \"2024-03-01\" or \"2024-03-01 12:30:00\". Otherwise, \
              {SINGLE_FILE}."
         ),
@@ -591,15 +652,25 @@ pub(crate) fn named_way(code: &str, detail: &str, family: &str) -> Option<String
         "membership_types_not_admitted" => format!(
             "Give every value of a list one type and carrier, or mix Decimal and Int. Beside a Date or Timestamp, a Text literal writes \
              its value in full, such as \"2024-03-01\" or \"2024-03-01 12:30:00\". A relation read takes a \
-             value of its column's type: to filter by a literal write `where any(r.day == \"2024-03-01\" for r \
+             value of its column's type: to filter by a literal or to compare a Decimal with an Int write `where any(r.day == \"2024-03-01\" for r \
              in days)`, not `\"2024-03-01\" in days`. Otherwise, {SINGLE_FILE}."
         ),
-        "decimal_aggregate_range_proof_missing" if family == "mysql" => format!(
-            "A MySQL project emits a Decimal sum only of a field read directly, over every row of one source \
-             with a non-null unique Int key and no `where`, `group by` or JOIN, where it can prove that the \
-             total fits, and no Decimal avg; otherwise, {SINGLE_FILE}. A MySQL single file takes a `sum` or \
-             a grouped `avg` of values of at most 46 digits, and another `avg` of at most 61. Do not \
-             invent a range in the contract."
+        "decimal_operand_not_admitted" if family == "mysql" => "A MySQL project writes an operand of a \
+             Decimal computation more than once where it is a divisor, where a result can have more than 38 \
+             digits, and in a `round` whose mode is not `half_away_from_zero` or `toward_zero`. Where such \
+             an operand reads a query parameter or another relation, or holds two \
+             more such computations, one in the other, as in `a / b / c / d`, name it in a `let` and \
+             compute from the name: `let r = a / b / c`, then `r / d`. Or round an operand to fewer digits \
+             first. It also takes no value of `scalar(...)` as an operand: join the one-row query \
+             with `cross join`, and compute with its field. Keep any other such operand in check/plan."
+            .to_owned(),
+        "decimal_operand_not_admitted" if family == "postgres" => format!(
+            "PostgreSQL SQL writes the value of a `round` more than once where the mode is not \
+             `half_away_from_zero` or `toward_zero`. Where that value reads a query parameter, name \
+             the parameter in a `let` and round the name: `let r = rate`, then `round(r, 1, \
+             \"half_even\")`. A Decimal computation also takes no value of `scalar(...)` as an \
+             operand: join the one-row query with `cross join`, and compute with its field. \
+             Otherwise, {SINGLE_FILE}."
         ),
         "text_case_result_bound_missing" if family == "mysql" => {
             "A MySQL project takes `lower` and `upper` of a text of at most 16,777,216 characters in the \
@@ -608,20 +679,13 @@ pub(crate) fn named_way(code: &str, detail: &str, family: &str) -> Option<String
              `lpad(upper(code), width, \"0\")`."
                 .to_owned()
         }
-        // `decimal_sum_parameters` adds 19 digits to the field's own, within 65.
-        "decimal_aggregate_range_proof_missing" => format!(
-            "A PostgreSQL project emits a Decimal sum only of a field read directly with a precision of at \
-             most 46, and no Decimal avg. Select a computed argument as a column of an earlier query (a \
-             `let` block for a header parameter) and sum that column where its precision is at most 46; \
-             otherwise, {SINGLE_FILE}. Do not invent a range in the contract."
-        ),
-        // PostgreSQL emits every Int sum, and a MySQL single file no conditional one.
-        "sum_range_proof_missing" if family == "mysql" => format!(
-            "The compiler cannot prove that this Int total fits a signed 64-bit result. Write `sum(qty)` as \
-             `sum(qty * 1)`, which MySQL checks at run time, and {MYSQL_CONDITIONAL_SUM}. The test may \
-             read a header parameter; a summed value such as `qty + low` may not. Do not invent a range \
-             in the contract. {_MYSQL_SUM_INT}"
-        ),
+        "text_case_collation_conflict" => {
+            "PostgreSQL changes letters by the rules of one collation, and this text can come from \
+             columns with two. Change them before the texts meet, such as \
+             `coalesce(lower(a), lower(b))` in place of `lower(coalesce(a, b))`, or in each query \
+             that a set operation reads."
+                .to_owned()
+        }
         _ => return None,
     };
     Some(way)
@@ -659,12 +723,6 @@ pub fn blocker_suggestion(code: &str, detail: &str, family: Option<&str>) -> Str
     // Only internal checks give PIE-B1008.
     if code == "PIE-B1008" || detail.starts_with("internal_") {
         return INTERNAL_CHECK.to_owned();
-    }
-    if detail == "sum_range_proof_missing" && family == Some("mysql") {
-        return format!(
-            "{} {_MYSQL_SUM_INT}",
-            action(detail).expect("_ACTIONS[detail]")
-        );
     }
     if let Some(action) = action(detail) {
         return action.to_owned();

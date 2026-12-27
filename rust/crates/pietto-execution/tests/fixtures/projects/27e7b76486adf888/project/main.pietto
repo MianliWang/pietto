@@ -13,6 +13,7 @@ shape Order:
     ship_day: Date | None
     seen_at: Timestamp | None
     token: UUID | None
+    id_key = unique(id)
 shape Payment:
     id: Int
     customer_id: Int | None

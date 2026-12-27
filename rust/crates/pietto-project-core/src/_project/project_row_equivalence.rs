@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use pietto_ast::ast_nodes::{Ast, Id, TypeExpr};
+use pietto_semantic::semantic::decimal_types::{self, DecimalType, Digits};
 use pietto_semantic::semantic::model::DecimalPrecisionScale;
 
 use crate::_project::model::{
@@ -139,26 +140,61 @@ pub fn same_canonical_type(left: &ProjectResolvedType, right: &ProjectResolvedTy
     }
 }
 
-/// py: `_project/project_row_equivalence.py:84`: type compatibility is
-/// independent of row-equivalence availability.
+/// Whether this field is only ever None and has no type of its own.
 #[must_use]
-pub fn compatible_row_types(
-    left: &ProjectRowEquivalenceField,
-    right: &ProjectRowEquivalenceField,
-) -> bool {
-    if !left.type_concrete()
-        || !right.type_concrete()
-        || !same_canonical_type(
-            &selected_field(&left.selected).resolved_type,
-            &selected_field(&right.selected).resolved_type,
-        )
-    {
-        return false;
+pub fn untyped_none(field: &ProjectRowEquivalenceField) -> bool {
+    selected_field(&field.selected).is_untyped_none()
+}
+
+/// The type of one column over the values of `inputs`, the type that a conditional over them has
+/// (T4), or the first input that has none beside those before it. An input that is only None takes
+/// the type of the others.
+///
+/// # Errors
+/// The place of that input; the first where every one is None.
+pub fn column_type(
+    inputs: &[Arc<ProjectRowEquivalenceField>],
+) -> Result<ProjectResolvedType, usize> {
+    let builtin = |kind: &ProjectResolvedType, name: &str| {
+        kind.kind == ProjectResolvedTypeKind::Builtin && kind.name == name
+    };
+    let typed = || (inputs.iter().enumerate()).filter(|(_, input)| !untyped_none(input));
+    let mut common: Option<Arc<ProjectResolvedType>> = None;
+    for (place, input) in typed() {
+        let own = &selected_field(&input.selected).resolved_type;
+        let nested = own.kind == ProjectResolvedTypeKind::NestedRelation;
+        if !input.type_concrete() || nested {
+            return Err(place);
+        }
+        let Some(before) = &common else {
+            common = Some(Arc::clone(own));
+            continue;
+        };
+        if same_canonical_type(before, own) || builtin(before, "Decimal") && builtin(own, "Int") {
+            continue;
+        }
+        if !(builtin(before, "Int") && builtin(own, "Decimal")) {
+            return Err(place);
+        }
+        common = Some(Arc::clone(own));
     }
-    match (&left.decimal, &right.decimal) {
-        (Some(left), Some(right)) => left.precision == right.precision && left.scale == right.scale,
-        (left, right) => left.is_none() && right.is_none(),
+    let mut common = (*common.ok_or(0usize)?).clone();
+    if builtin(&common, "Decimal") {
+        let (mut digits, mut parts) = (Vec::new(), Vec::new());
+        for (place, input) in typed() {
+            let kind = &selected_field(&input.selected).resolved_type;
+            let int = builtin(kind, "Int");
+            parts.push(kind.digits);
+            let own = input.decimal.as_ref().map(|own| DecimalType {
+                precision: own.precision,
+                scale: own.scale,
+            });
+            digits.push(own.or(int.then_some(decimal_types::INT)).ok_or(place)?);
+        }
+        let digits = decimal_types::branches(&digits).digits;
+        common.digits = Digits::of(Some(digits), &parts, false);
     }
+    Ok(common)
 }
 
 /// py: `_project/project_row_equivalence.py:104`: the existing capability
@@ -167,7 +203,18 @@ pub fn compatible_row_types(
 pub fn resolved_builtin_equivalence_reason(name: &str) -> Option<ProjectRowEquivalenceReason> {
     if matches!(
         name,
-        "Bool" | "Int" | "Text" | "Date" | "Timestamp" | "UUID" | "Decimal" | "Float"
+        "Bool"
+            | "Int"
+            | "Text"
+            | "Date"
+            | "Timestamp"
+            | "Duration"
+            | "Instant"
+            | "UUID"
+            | "Decimal"
+            | "Float"
+            // The compiled records name each `enum` so.
+            | "Enum"
     ) {
         None
     } else {
@@ -270,12 +317,10 @@ impl ProjectRowEquivalenceField {
         let mut decimal_expr: Option<Id<TypeExpr>> = None;
         let mut decimal: Option<Arc<DecimalPrecisionScale>> = None;
         let mut reason: Option<ProjectRowEquivalenceReason> = None;
-        let parent_mismatch = !parents.is_empty()
-            && (parents.iter().any(|parent| {
-                !same_canonical_type(&resolved, &selected_field(&parent.selected).resolved_type)
-            }) || parents
-                .iter()
-                .any(|parent| !compatible_row_types(&parents[0], parent)));
+        let parent = (!parents.is_empty()).then(|| column_type(&parents));
+        let parent_mismatch = (parent.as_ref()).is_some_and(
+            |parent| !matches!(parent, Ok(own) if same_canonical_type(&resolved, own)),
+        );
         if resolved.kind == ProjectResolvedTypeKind::NestedRelation && parents.is_empty() {
             // A carried nested field (D73.05) compares by its decoded child
             // values; its readers refuse every other nested comparison.
@@ -293,8 +338,16 @@ impl ProjectRowEquivalenceField {
         } else if resolved.kind == ProjectResolvedTypeKind::Builtin {
             reason = resolved_builtin_equivalence_reason(&resolved.name);
             if resolved.name == "Decimal" {
-                if let Some(first) = parents.first() {
-                    decimal = first.decimal.clone();
+                if let Some(Ok(parent)) = &parent {
+                    decimal = parent.digits.0.map(|DecimalType { precision, scale }| {
+                        // One size stays the record of its declaration.
+                        (parents.iter().filter_map(|parent| parent.decimal.as_ref()))
+                            .find(|own| own.precision == precision && own.scale == scale)
+                            .map_or_else(
+                                || Arc::new(DecimalPrecisionScale { precision, scale }),
+                                Arc::clone,
+                            )
+                    });
                 } else if let Some(resolution) = &resolution {
                     decimal_expr = Some(resolution.reference.type_expr);
                     if let Some(terminal) = resolution.alias_chain.last() {
@@ -330,6 +383,11 @@ impl ProjectRowEquivalenceField {
                     } else if decimal.is_none() {
                         reason = Some(ProjectRowEquivalenceReason::DecimalParametersMissing);
                     }
+                } else if let Some(computed) = resolved.digits.0 {
+                    decimal = Some(Arc::new(DecimalPrecisionScale {
+                        precision: computed.precision,
+                        scale: computed.scale,
+                    }));
                 } else {
                     reason = Some(ProjectRowEquivalenceReason::DecimalParametersMissing);
                 }

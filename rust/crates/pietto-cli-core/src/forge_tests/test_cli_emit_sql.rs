@@ -160,3 +160,37 @@ fn test_check_still_does_not_build_ir_or_emit_sql() {
     assert_eq!(result.err, "");
     assert_eq!(result.stages, SEMANTIC);
 }
+
+/// `--kind check` analyses the rules of a file whose rules times fields pass one batch in several
+/// analyses, each of its own copy of the file, and none after the output limit.
+#[test]
+fn check_rules_are_analysed_in_batches_that_the_output_limit_stops() {
+    let emit = |fields: usize| {
+        let shape: String = (0..fields)
+            .map(|field| format!("    f{field:062}: Pos | None\n"))
+            .collect();
+        let source = format!(
+            "type Pos = Int ensure self > 0\nshape S:\n{shape}source s: S = postgres.table(\"s\")\n"
+        );
+        let path = write(&scratch(), "wide.pietto", &source);
+        run(&[
+            "emit-sql",
+            s(&path),
+            "--dialect",
+            "postgres",
+            "--kind",
+            "check",
+        ])
+    };
+    let result = emit(250);
+    assert_eq!((result.code, result.err.as_str()), (0, ""));
+    assert_eq!(result.out.matches(" rows\n").count(), 250);
+    let batches =
+        |result: &super::Run| result.stages.iter().filter(|stage| **stage == "ir").count();
+    assert_eq!(batches(&result), 2, "{:?}", result.stages);
+    let result = emit(700);
+    assert_eq!((result.code, result.out.as_str()), (1, ""));
+    assert_eq!(result.err.matches("output limit").count(), 1);
+    // All 700 rules would take 10.
+    assert!(batches(&result) < 7, "{}", batches(&result));
+}

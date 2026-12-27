@@ -15,18 +15,21 @@ use std::sync::Arc;
 
 use pietto_ast::ast_nodes::Ast;
 use pietto_emit::_project::project_sql_emission_ast::{
-    Producer, Unit, ValueRoot, inline_body, row_value_roots,
+    Producer, Unit, ValueRoot, compiled_statement_units, inline_body, row_value_roots,
+    statement_units as written_units,
 };
 use pietto_emit::_project::project_sql_emission_contract::BoundSource;
+use pietto_emit::_project::project_sql_emission_enums as enums;
 use pietto_emit::_project::project_sql_emission_rows::{RowValue, SQLBlockRead, value_nodes};
 use pietto_emit::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery as Q;
 
 use pietto_emit::_project::project_sql_emission_contract::CompiledPreparedEmission;
 use pietto_plan::_project::project_sql_plan::Raised;
 use pietto_project_base::_project::project_compiled_schema::{
-    Address, NOW_OPERATOR, Record, Records, Value as CompiledValue, at, selected_relations,
+    Address, NOW_OPERATOR, Record, Records, Value as CompiledValue, at, compiled_grouping_sets,
+    selected_relations,
 };
-use pietto_project_core::_project::model::CompiledProjectInput;
+use pietto_semantic::semantic::window_stages::is_measure_part;
 
 use crate::_project::project_execution_binding_verification::verify_binding;
 use crate::_project::project_execution_source::{
@@ -80,7 +83,7 @@ pub struct UnitRefinement {
     pub order_names: Vec<String>,
     pub order_coordinates:
         Vec<std::sync::Arc<crate::_project::project_refinement_order::Coordinate>>,
-    pub directions: Vec<String>,
+    pub orders: Vec<crate::_project::project_refinement_order::KeyOrder>,
     pub capacity: String,
 }
 impl PartialEq for UnitRefinement {
@@ -272,11 +275,9 @@ pub(crate) fn statement_units(artifact: &Artifact) -> &[Unit] {
     match artifact.fields() {
         ArtifactFields::Project(base) => match &base.ast {
             Q::SQLSelect(_) => &[],
-            Q::SQLRowQuery(q) => &q.bodies,
-            Q::SQLJoinQuery(q) => &q.units,
-            Q::CompiledSQLQuery(q) => &q.units,
+            query => written_units(&base.arena, query),
         },
-        ArtifactFields::Compiled(base) => &base.ast.units,
+        ArtifactFields::Compiled(base) => compiled_statement_units(&base.ast),
     }
 }
 
@@ -361,13 +362,6 @@ fn compiled(artifact: &Artifact) -> Option<Arc<CompiledPreparedEmission>> {
     }
 }
 
-/// `root.records` as the schema's own map (the compiled root holds shared entries).
-pub(crate) fn owned(root: &CompiledProjectInput) -> Records {
-    (root.records.iter())
-        .map(|(a, r)| ((**a).clone(), (**r).clone()))
-        .collect()
-}
-
 /// `artifact.request.verification.completed.root` (AttributeError for a live artifact).
 fn compiled_request(artifact: &Artifact) -> Result<Arc<CompiledPreparedEmission>, Raised> {
     compiled(artifact).ok_or_else(|| {
@@ -379,15 +373,16 @@ fn compiled_request(artifact: &Artifact) -> Result<Arc<CompiledPreparedEmission>
 }
 
 /// py: `_project/project_refinement.py:254`
-/// Whether the statement groups by a value that its own `let:` computes. R2 does not take this
-/// shape yet (D70.05), so it is refused before any workspace or connection.
+/// Whether the statement groups by a value that its own `let:` computes, or by several grouping
+/// sets. R2 does not take these shapes yet (D70.05), so they are refused before any workspace or
+/// connection.
 ///
 /// # Errors
 /// A missing record or field (`KeyError`, `ValueError`), or a live artifact.
 pub fn _computed_group_key(artifact: &Artifact) -> Result<bool, Raised> {
     let request = compiled_request(artifact)?;
     let root = &request.verification.completed.root;
-    let records = &owned(root);
+    let records = &root.records;
     let get = |record: &'_ Record, name: &str| record.get(name).cloned().map_err(schema_raised);
     let entry = records
         .get(&root.description.query)
@@ -398,6 +393,11 @@ pub fn _computed_group_key(artifact: &Artifact) -> Result<bool, Raised> {
         };
         if address.kind != "aggregate" {
             continue;
+        }
+        // A total over a key has no value of it by which a page could name the row.
+        let sets = compiled_grouping_sets(records, address).map_err(schema_raised)?;
+        if !sets.is_empty() {
+            return Ok(true);
         }
         let aggregate =
             at(records, &CompiledValue::Address(address.clone())).map_err(schema_raised)?;
@@ -422,6 +422,57 @@ pub fn _computed_group_key(artifact: &Artifact) -> Result<bool, Raised> {
     Ok(false)
 }
 
+/// Whether an ORDER BY key is computed for the order alone: a value that its projection holds
+/// and no output shows. No recovery token has been qualified over such a coordinate.
+fn _hidden_order_key(records: &Records) -> Result<bool, Raised> {
+    let get = |record: &'_ Record, name: &str| record.get(name).cloned().map_err(schema_raised);
+    for (address, record) in records {
+        if address.kind != "result" {
+            continue;
+        }
+        let read_port = |read: &CompiledValue| {
+            let read = at(records, read).map_err(schema_raised)?;
+            get(read, "port")
+        };
+        let listed = |field: &str| {
+            Ok::<_, Raised>(
+                get(record, field)?
+                    .tuple()
+                    .ok_or_else(|| Raised::value_error("COMPILED_RESULT_ORDER"))?
+                    .to_vec(),
+            )
+        };
+        let shown = (listed("projection")?.iter())
+            .map(read_port)
+            .collect::<Result<Vec<_>, _>>()?;
+        for entry in listed("ordering")? {
+            let Some([read, ..]) = entry.tuple() else {
+                return Err(Raised::value_error("COMPILED_RESULT_ORDER"));
+            };
+            let port = read_port(read)?;
+            let source = get(at(records, &port).map_err(schema_raised)?, "source")?;
+            if source.kind().map_err(schema_raised)? != "read" && !shown.contains(&port) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether a query of the statement computes its measures in SELECTs of their own: no recovery token
+/// has been qualified over rows that several aggregated relations join by their group.
+fn _measure_plan(records: &Records) -> Result<bool, Raised> {
+    for (address, record) in records {
+        if address.kind == "declaration"
+            && let CompiledValue::Str(name) = record.get("label").map_err(schema_raised)?
+            && is_measure_part(name)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// py: `_project/project_refinement.py:284`
 /// The R2 checks of the template's own structure, which read no value; a policy refinement's
 /// complete requirements, or None.
@@ -434,10 +485,18 @@ pub fn _live_shape(
     requirements: &[Arc<RetainedSourceRequirement>],
 ) -> Result<Option<Vec<Arc<RetainedSourceRequirement>>>, Raised> {
     let request = compiled_request(artifact)?;
-    let records = &owned(&request.verification.completed.root);
+    let records = &request.verification.completed.root.records;
+    if _measure_plan(records)? {
+        return Err(Raised::value_error("PUBLIC_R2_MEASURE_PLAN"));
+    }
     if pietto_emit::_project::project_sql_emission_paired::compiled_form(records).is_some() {
         // A paired statement opens only as its own form, never refined.
         return Err(Raised::value_error("PUBLIC_R2_PAIRED_FORM"));
+    }
+    let mut fields = request.sources.iter().flat_map(|source| &source.fields);
+    if fields.any(|field| enums::contracted(field).is_some()) {
+        // No page reads an `enum` in the order of its declaration.
+        return Err(Raised::value_error("PUBLIC_R2_UNQUALIFIED_FORM"));
     }
     if !crate::_project::project_execution_nested::collection_operations(records).is_empty() {
         // A collected child row has no recovery coordinate in Phase71.
@@ -450,23 +509,8 @@ pub fn _live_shape(
     if _computed_group_key(artifact)? {
         return Err(Raised::value_error("PUBLIC_R2_COMPUTED_GROUP_KEY"));
     }
-    // R2 carries a projected column as the order coordinate. Substituting
-    // its input for an operation such as -id would change the page order.
-    for (address, record) in records {
-        if address.kind == "result" {
-            let ordering = record.get("ordering").map_err(schema_raised)?;
-            let entries = ordering
-                .tuple()
-                .ok_or_else(|| Raised::value_error("COMPILED_RESULT_ORDER"))?;
-            for entry in entries {
-                if pietto_emit::_project::project_sql_emission_results::compiled_order_key(entry)
-                    .map_err(schema_raised)?
-                    .is_some()
-                {
-                    return Err(Raised::value_error("PUBLIC_R2_ORDER_KEY"));
-                }
-            }
-        }
+    if _hidden_order_key(records)? {
+        return Err(Raised::value_error("PUBLIC_R2_ORDER_KEY"));
     }
     if records.keys().any(|address| address.kind == "values") {
         // A fixed VALUES row has no source position or token column, so no recovery coordinate
@@ -610,26 +654,28 @@ fn is_value_error(class: &str) -> bool {
 }
 
 /// py: `_project/project_refinement.py:390`
-/// Refuse, last in preparation, a query whose first page writes a value of the query otherwise
-/// than the emitted SQL, and a PostgreSQL query whose first page R2 does not read: that page would
-/// fail closed after a workspace and a connection, as it still does on MySQL (PL.106). There a
-/// form that no native qualification covers is refused before this (D77.67), so its caller asks
-/// for it.
+/// Refuse, last in preparation, a query whose first page its server cannot take or writes a value
+/// of the query otherwise than the emitted SQL, and a PostgreSQL query whose first page R2 does not
+/// read: that page would fail closed after a workspace and a connection, as it still does on MySQL
+/// (PL.106). There a form that no native qualification covers is refused before this (D77.67), so
+/// its caller asks for it.
 ///
 /// # Errors
-/// `_compiled_now`'s; `ValueError` PUBLIC_R2_STATEMENT_SNAPSHOT (a `now()` reader) or
-/// REFINEMENT_NATIVE_SQL when the first page does not render, verify or keep the emitted forms
-/// with a `ValueError`; on MySQL also REFINEMENT_RESOURCE_LIMIT.
+/// `reads_now`'s; `ValueError` REFINEMENT_RESOURCE_LIMIT for a page past the limits of its server;
+/// REFINEMENT_NATIVE_SQL when the first page does not render, verify or keep the emitted forms with
+/// a `ValueError`.
 pub fn _readable_first_page(value: &RefinedQuery) -> Result<(), Raised> {
     use crate::_project::project_refinement_forms::same_forms;
     use crate::_project::project_refinement_rendering::render;
-    use crate::_project::project_refinement_verification::{page_syntax, verify_native};
+    use crate::_project::project_refinement_verification::{page_syntax, reads_now, verify_native};
     use pietto_plan::_project::project_sql_emission_parameters::PyValue;
-    // The compiled records, not the statement: a `now()` read the statement does not render as
-    // a clock read must still be refused here.
-    let now = _compiled_now(&value.original)?;
+    use pietto_sql::sql::server_limits::{MAX_NESTING, excess, size};
+    let mysql = value.original.fields().family() == "mysql";
+    // One that the emitted SQL alone holds is a part that no page knows (`same_forms`).
+    let now = !mysql && reads_now(value)?;
     let clock = now.then(|| PyValue::Str(pyvalue::PyStr::from(_TRIAL_CLOCK)));
-    let first = || -> Result<(), Raised> {
+    // Whether the server takes the page.
+    let first = || -> Result<bool, Raised> {
         let (statement, controls) = page_syntax(value, None, 1)?;
         let native = render(
             &Arc::new(statement),
@@ -638,27 +684,34 @@ pub fn _readable_first_page(value: &RefinedQuery) -> Result<(), Raised> {
             None,
             clock.as_ref(),
         )?;
+        // R2 admits no MySQL source but a view, whose own SELECT stands inside those of the page.
+        if excess(&native.sql, mysql).is_some()
+            || mysql && size(&native.sql, mysql).nesting >= MAX_NESTING
+        {
+            return Ok(false);
+        }
         verify_native(&native, value, None, Some(1), clock.as_ref())?;
         same_forms(
             &native.statement,
             &value.original,
             &controls,
             clock.as_ref(),
-        )
+        )?;
+        Ok(true)
     };
-    let mysql = value.original.fields().family() == "mysql";
     match first() {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(Raised::value_error("REFINEMENT_RESOURCE_LIMIT")),
         Err(raised) if mysql && is_value_error(raised.class) => match raised.message.as_str() {
             "REFINEMENT_EMITTED_FORM" => Err(Raised::value_error("REFINEMENT_NATIVE_SQL")),
             "REFINEMENT_RESOURCE_LIMIT" => Err(raised),
+            // A later check or the page itself refuses it.
             _ => Ok(()),
         },
-        Err(raised) if is_value_error(raised.class) => Err(Raised::value_error(if now {
-            "PUBLIC_R2_STATEMENT_SNAPSHOT"
-        } else {
-            "REFINEMENT_NATIVE_SQL"
-        })),
-        other => other,
+        Err(raised) if is_value_error(raised.class) => {
+            Err(Raised::value_error("REFINEMENT_NATIVE_SQL"))
+        }
+        Err(raised) => Err(raised),
     }
 }
 
@@ -756,7 +809,7 @@ pub fn compiled_source_requirements(
         return Err(Raised::value_error("COMPILED_REFINEMENT_ROOT"));
     };
     let root = &request.verification.completed.root;
-    let records = &owned(root);
+    let records = &root.records;
     let get = |record: &'_ Record, name: &str| record.get(name).cloned().map_err(schema_raised);
     let policy =
         at(records, &CompiledValue::Address(Address::new("policy", 0))).map_err(schema_raised)?;
@@ -769,8 +822,8 @@ pub fn compiled_source_requirements(
         .get(&root.description.query)
         .ok_or_else(|| Raised::new("KeyError", "a record address"))?;
     let active = selected_relations(records, entry).map_err(schema_raised)?;
-    let sources: Vec<&Address> = (records.keys())
-        .filter(|a| a.kind == "source" && active.contains(&CompiledValue::Address((*a).clone())))
+    let sources: Vec<&Address> = (records.of("source").map(|record| &record.address))
+        .filter(|a| active.contains(&CompiledValue::Address((*a).clone())))
         .collect();
     if sources.len() != request.sources.len() {
         return Err(Raised::value_error("COMPILED_REFINEMENT_SOURCES"));

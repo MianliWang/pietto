@@ -49,14 +49,20 @@ def test_temporal_filters_compare_one_carrier_and_refuse_other_text(tmp_path, ta
     ) in public["sql"]
     for name, test, detail in (
         ("month", 'd == "2024-1-01"', "comparison"),
-        ("day", 'd < "2023-02-29"', "comparison"),
+        ("day", 'd < "2023-02-1"', "comparison"),
         ("date_text_beside_timestamp", 'ts < "2024-01-01"', "comparison"),
         ("offset", 'ts < "2024-01-01 00:00:00+00"', "comparison"),
         ("named", "d == day", "comparison"),
-        ("uuid", 'u == "00000000-0000-0000-0000-000000000000"', "comparison"),
-        ("bound", '"2024-01-01" <= d < "2024-13-01"', "comparison"),
-        ("inclusive", '"2024-01-01" <= d <= "2024-13-01"', "between"),
-        ("option", 'd in ("2024-01-01", "2024-13-01")', "membership"),
+        ("bound", '"2024-01-01" <= d < "2024-1-31"', "comparison"),
+        ("inclusive", '"2024-01-01" <= d <= "2024-1-31"', "between"),
+        ("null_with_short_date", 'None <= "2024-1-01" <= d', "between"),
+        ("null_with_no_time", 'ts <= "2024-01-01" <= None', "between"),
+        # A literal takes the type of the first of the two in one inclusive chain alone.
+        ("date_first", '"2024-01-01 12:00:00" <= d <= ts', "between"),
+        ("timestamp_first", '"2024-01-01" <= ts <= d', "between"),
+        ("strict", 'd < "2024-01-01" < ts', "comparison"),
+        ("falling", 'ts >= "2024-01-01" >= d', "comparison"),
+        ("option", 'd in ("2024-01-01", "2024-1-31")', "membership"),
     ):
         named = '    let day = "2024-01-01"\n' if name == "named" else ""
         body = f"    from rows\n{named}    where {test}\n    select:\n        t = ts\n"
@@ -104,7 +110,10 @@ CIVIL = {
 
 
 def _text(target, text):
-    """The bytes of `text` as project SQL writes a Text literal."""
+    """A Text literal as project SQL writes it: a colon, which some drivers read,
+    keeps the whole text in its bytes."""
+    if ":" not in text:
+        return f"'{text}'"
     data = text.encode()
     if target == "mysql":
         return f"X'{data.hex()}'"
@@ -145,6 +154,16 @@ def test_a_text_literal_compares_as_the_date_or_timestamp_it_spells(tmp_path, ta
             f"({col('d')} BETWEEN {first} AND {last})",
         ),
         (
+            "null_before_date",
+            'None <= "2024-01-01" <= d2',
+            f"({first} BETWEEN NULL AND {col('d2')})",
+        ),
+        (
+            "null_after_time",
+            'ts2 <= "2024-01-01 12:00:00.5" <= None',
+            f"({noon} BETWEEN {col('ts2')} AND NULL)",
+        ),
+        (
             "half",
             '"2024-01-01" <= d < "2024-02-29"',
             f"(({first} <= {col('d')}) AND ({col('d')} < {last}))",
@@ -182,6 +201,11 @@ def test_a_text_literal_compares_as_the_date_or_timestamp_it_spells(tmp_path, ta
             "mixed_day",
             'ts <= d <= "2024-02-29"',
             f"({day(col('d'))} BETWEEN {col('ts')} AND {day(last)})",
+        ),
+        (
+            "mixed_time",
+            'd <= ts <= "2024-01-01 12:00:00.5"',
+            f"({col('ts')} BETWEEN {day(col('d'))} AND {noon})",
         ),
     ):
         body = f"    from rows\n    where {test}\n    select:\n        t = ts\n"
@@ -259,9 +283,7 @@ def test_a_civil_literal_is_read_in_every_clause_and_replayed(tmp_path, target):
         assert public["sql"].count(first) == count, public["sql"]
     # The same bytes with another type of the same length.
     wrong = "pg_catalog.text" if target == "postgres" else "TIME"
-    selected["sql"] = selected["sql"].replace(
-        first, f"CAST({_text(target, '2024-01-01')} AS {wrong})"
-    )
+    selected["sql"] = selected["sql"].replace(first, f"CAST('2024-01-01' AS {wrong})")
     with pytest.raises(ValueError):
         emission_public.decode_public(probe.encoded(selected))
 
@@ -320,7 +342,7 @@ def test_a_join_matches_a_date_and_a_timestamp_by_same_value(tmp_path, target):
     """Each operand that the null-safe forms repeat keeps its cast."""
     q = '"' if target == "postgres" else "`"
     date, stamp = f"{q}m1{q}.{q}d2{q}", f"{q}m0{q}.{q}ts2{q}"
-    literal = f"CAST({_text(target, '2024-01-01')} AS {CIVIL[target][0]})"
+    literal = f"CAST('2024-01-01' AS {CIVIL[target][0]})"
     if target == "mysql":
         date = f"CAST({date} AS DATETIME(6))"
     for name, on, mysql, postgres in (
@@ -411,6 +433,59 @@ def test_uuid_filters_compare_by_order(tmp_path, target):
         for r in public["requirements"]
         if r["kind"] in {"comparison", "between"}
     ] == [[{"operator": "<"}], [{"operator": ">="}], [{"operator": "between"}]]
+
+
+KEY = "0b7a4f0e-8c7e-4c1a-9f0e-2f1f5f8f7c11"
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+def test_a_text_literal_compares_as_the_uuid_it_spells(tmp_path, target):
+    """The literal is read as a UUID in every test, in any case of its letters, and
+    the replay refuses another reading of it."""
+    q = '"' if target == "postgres" else "`"
+    u = f"{q}s0{q}.{q}u{q}"
+
+    def key(text):
+        if target == "postgres":
+            return f"CAST('{text}' AS pg_catalog.uuid)"
+        # Two texts that differ in the case of a letter are never one to MySQL.
+        binary = "_binary" if re.search("[A-Za-z]", text) else ""
+        return f"UUID_TO_BIN({binary}'{text}', 0)"
+
+    low, high = key(str(UUID_ORDER[0])), key(KEY)
+    null_safe = "IS NOT DISTINCT FROM" if target == "postgres" else "<=>"
+    for name, test, sql in (
+        ("equal", f'u == "{KEY}"', f"({u} = {high})"),
+        ("first", f'"{KEY}" != u', f"({high} <> {u})"),
+        ("capitals", f'u == "{KEY.upper()}"', f"({u} = {key(KEY.upper())})"),
+        ("later", f'u > "{KEY}"', f"({u} > {high})"),
+        (
+            "range",
+            f'"{UUID_ORDER[0]}" <= u <= "{KEY}"',
+            f"({u} BETWEEN {low} AND {high})",
+        ),
+        ("null_low", f'None <= "{KEY}" <= u', f"({high} BETWEEN NULL AND {u})"),
+        ("null_high", f'u <= "{KEY}" <= None', f"({high} BETWEEN {u} AND NULL)"),
+        (
+            "list",
+            f'u in (u, "{KEY}", "{UUID_ORDER[0]}")',
+            f"({u} IN ({u}, {high}, {low}))",
+        ),
+        ("absent", f'u not in ("{KEY}",)', f"({u} NOT IN ({high}))"),
+        ("same", f'same_value(u, "{KEY}")', f"({u} {null_safe} {high})"),
+    ):
+        body = f"    from rows\n    where {test}\n    select:\n        id\n"
+        public = _emitted(tmp_path / name, target, body)
+        assert public["status"] == "VERIFIED", (name, public["blockers"])
+        assert f"WHERE {sql}" in public["sql"], (name, public["sql"])
+    wrong = (
+        ("pg_catalog.uuid", "pg_catalog.text")
+        if target == "postgres"
+        else ("UUID_TO_BIN(", "BIN_TO_UUID(")
+    )
+    public["sql"] = public["sql"].replace(*wrong)
+    with pytest.raises(ValueError):
+        emission_public.decode_public(probe.encoded(public))
 
 
 @pytest.mark.parametrize("target", ("postgres", "mysql"))
@@ -519,8 +594,8 @@ def test_date_join_keys_follow_each_targets_equality_domain(tmp_path, target):
         ]
 
 
-# Only the JOIN ports a relation reads restrict a CROSS JOIN beside a Timestamp or
-# UUID field; a FULL JOIN carries such a column as a LEFT or RIGHT JOIN does.
+# Every JOIN carries a Timestamp or UUID field; a filter before a JOIN does not beside one
+# that a relation reads through a JOIN.
 JOIN_READS = {
     "select_timestamp": (
         "full join r on rows.id == r.id",
@@ -539,15 +614,13 @@ JOIN_READS = {
         "    select:\n        a = rows.id\n"
         "        n = row_number() window(partition by r.ts order by rows.id)\n",
     ),
-    # The rule holds per statement: a FROM input's column, or one an INNER JOIN reads, is
-    # refused beside a CROSS JOIN that reads none.
     "from_side_timestamp": ("cross join r", "    select:\n        b = rows.ts\n"),
     "inner_beside_cross": (
         "inner join r on rows.id == r.id\n    cross join s",
         "    select:\n        b = r.ts\n        c = s.id\n",
     ),
     # A `where any(...)` or `not any(...)` filter before a JOIN is a SEMI or ANTI JOIN,
-    # which the rule refuses as it does a CROSS JOIN, at the filter.
+    # which the rule refuses at the filter.
     "any_before_inner": (
         "where any(o.id == rows.id for o in r)\n    inner join r on rows.id == r.id",
         "    select:\n        b = r.ts\n",
@@ -609,26 +682,20 @@ def _union(left, right, on, read=("id", "ts"), right_read=None):
 def _hinted(join, tail, suggestion):
     """The refused JOIN's hint, checked word for word, and the source that it asks for."""
     head = f"    from rows\n{LETS}"
-    if "any(" in join:
-        *before, test, last = join.split("\n    ")
-        if "right join" not in last:
-            way = WRITE_LAST
-            entry, body = "query result:", f"{head}    {last}\n    {test}\n{tail}"
-        else:
-            way = MOVE_EARLIER
-            kept = "\n    ".join((*before, test))
-            entry = f"table kept:\n{head}    {kept}\n    select id = rows.id, ts = rows.ts\n"
-            entry += "query result:"
-            body = f"{head}    {last}\n{tail}".replace("from rows", "from kept")
-            body = body.replace("rows.", "kept.")
-        refused = "filter before a JOIN"
+    *before, test, last = join.split("\n    ")
+    if "right join" not in last:
+        way = WRITE_LAST
+        entry, body = "query result:", f"{head}    {last}\n    {test}\n{tail}"
     else:
-        (new,) = re.findall(r"`(inner join (?:r|s) on True)`", suggestion)
-        old = new.replace("inner", "cross").removesuffix(" on True")
-        assert old in join
-        refused, way = "CROSS JOIN", f"Write `{new}`, which gives the same rows."
-        entry, body = "query result:", f"{head}    {join.replace(old, new)}\n{tail}"
-    assert suggestion == REFUSED_JOIN.format(refused, way)
+        way = MOVE_EARLIER
+        kept = "\n    ".join((*before, test))
+        entry = (
+            f"table kept:\n{head}    {kept}\n    select id = rows.id, ts = rows.ts\n"
+        )
+        entry += "query result:"
+        body = f"{head}    {last}\n{tail}".replace("from rows", "from kept")
+        body = body.replace("rows.", "kept.")
+    assert suggestion == REFUSED_JOIN.format("filter before a JOIN", way)
     return entry, body
 
 
@@ -674,23 +741,35 @@ def test_full_and_cross_joins_admit_unread_temporal_and_uuid_fields(tmp_path, ta
             assert whole in public["sql"]
             assert public["columns"][0]["nullable"] is True
             continue
+        if "any(" not in join:
+            assert public["status"] == "VERIFIED", public["blockers"]
+            assert " CROSS JOIN " in public["sql"]
+            continue
         assert public["status"] == "BLOCKED", name
         assert _blockers(public) == refused, name
         # At the JOIN or the filter, with the way past it, which the project emits.
         (blocker,) = public["blockers"]
-        assert blocker["location"]["column"] == (11 if "any(" in join else 5), name
+        assert blocker["location"]["column"] == 11, name
         entry, body = _hinted(join, tail, blocker["suggestion"])
         way = _emitted(tmp_path / f"{name}_way", target, body, entry=entry)
         assert way["status"] == "VERIFIED", (name, way["blockers"])
-    # The same filter after the last JOIN is no JOIN of the statement.
-    public = _emitted(
-        tmp_path / "any_after_inner",
-        target,
-        "    from rows\n    let r = rows\n    inner join r on rows.id == r.id\n"
-        "    where any(o.id == rows.id for o in r)\n    select:\n        b = r.ts\n",
-        entry="query result:",
-    )
-    assert public["status"] == "VERIFIED", public["blockers"]
+    # The same filter after the last JOIN is no JOIN of the statement, nor is it where the
+    # value over a window puts the filter into a query of its own.
+    inner = "    inner join r on rows.id == r.id\n"
+    for name, join, window in (
+        ("any_after_inner", inner, ""),
+        ("any_below_a_window", inner, "        w = max(rows.id) window() + 1\n"),
+        ("any_alone", "", "        w = max(rows.id) window() + 1\n"),
+    ):
+        public = _emitted(
+            tmp_path / name,
+            target,
+            f"    from rows\n    let r = rows\n{join}"
+            "    where any(o.id == rows.id for o in r)\n    select:\n"
+            f"        b = {'r' if join else 'rows'}.ts\n{window}",
+            entry="query result:",
+        )
+        assert public["status"] == "VERIFIED", (name, public["blockers"])
 
 
 # Clauses that read a Date, one of each kind.
@@ -702,7 +781,7 @@ DATE_READS = {
     "aggregate": "    select a = max(r.d), b = count_distinct(rows.d)\n",
     "order": "    select a = rows.id\n    order by r.d, rows.id\n",
     "window": "    select:\n        a = rows.id\n"
-    "        n = lag(r.d) window(partition by rows.d2 order by r.d, r.id)\n",
+    "        n = lag(r.d) window(partition by rows.d2 order by r.d, r.id, rows.id)\n",
 }
 DATE_JOINS = {
     "full": "full join r on rows.id == r.id",
@@ -836,8 +915,9 @@ def test_a_second_full_join_reads_the_first_as_numbered_rows(tmp_path):
     assert public["status"] == "VERIFIED", public["blockers"]
 
 
-def test_an_aggregate_over_a_refused_full_join_goes_to_a_later_query(tmp_path):
-    """The pairs have no unique key, so `check` admits no count of a side beside them."""
+def test_an_aggregate_over_a_refused_full_join_reads_each_row_once(tmp_path):
+    """Beside the pairs a side is counted where each of its rows is in one pair, by the
+    unique `id`; pairs on `day` repeat rows, also for a later query, which counts the pairs."""
     sides = (
         "table sides:\n    from rows\n    group by id\n"
         "    select id, day = max(d), at = max(ts)\n"
@@ -857,15 +937,25 @@ def test_an_aggregate_over_a_refused_full_join_goes_to_a_later_query(tmp_path):
     assert blocker["suggestion"].endswith(AS_UNION)
     entry, body = _union("sides", "sides", on, ("id", "day", "at"))
     public = emitted("beside", body + tail.format("l"), f"{entry}query result:")
+    assert public["status"] == "VERIFIED", public["diagnostics"] or public["blockers"]
+    by_day = "{0}.day == {1}.day and {1}.id > 1"
+    entry, body = _union("sides", "sides", by_day, ("id", "day", "at"))
+    public = emitted("repeated", body + tail.format("l"), f"{entry}query result:")
     assert [d["code"] for d in public["diagnostics"]] == ["PIE-S2333"]
-    public = emitted(
-        "later",
-        "    from joined\n    group by day\n"
-        "    select day, n = count(id), latest = max(at)\n",
-        f"{entry}table joined:\n{body}    select day = l.day, id = l.id, at = r.at\n"
-        "query result:",
-    )
-    assert public["status"] == "VERIFIED", public["blockers"]
+    for name, counted, codes in (
+        ("later", "count(id)", ["PIE-S2333"]),
+        ("rows", "count(1 if id is not None else None)", []),
+        ("each", "count_distinct(id)", []),
+    ):
+        public = emitted(
+            name,
+            "    from joined\n    group by day\n"
+            f"    select day, n = {counted}, latest = max(at)\n",
+            f"{entry}table joined:\n{body}    select day = l.day, id = l.id, at = r.at\n"
+            "query result:",
+        )
+        assert [d["code"] for d in public["diagnostics"]] == codes
+        assert codes or public["status"] == "VERIFIED", public["blockers"]
 
 
 # Forms that only a project has, beside a refused JOIN: the lines before the body, what `r`
@@ -887,14 +977,6 @@ PROJECT_ONLY = {
         "query result(low: Int):",
         "rows",
         "rows.id > low",
-        "select b = r.ts",
-        {},
-    ),
-    "set operation": (
-        "table few:\n    from rows\n    select id, ts\n"
-        "table both:\n    union all few, few\nquery result:",
-        "both",
-        "",
         "select b = r.ts",
         {},
     ),
@@ -934,12 +1016,6 @@ def test_a_refused_join_beside_a_project_only_form_gets_a_way_in_the_project(
     """No single file takes the source, so the hint must not send its reader there."""
     test = "any(o.id == rows.id for o in s)"
     refusals = {
-        "cross": (
-            "cross join r",
-            "CROSS JOIN",
-            "Write `inner join r on True`, which gives the same rows.",
-            "",
-        ),
         "filter": (
             f"where {test}\n    inner join r on True",
             "filter before a JOIN",

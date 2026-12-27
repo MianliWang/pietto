@@ -1,6 +1,6 @@
 //! Differential test of the window laws against the oracle dump
-//! (`tools/emit2/dump_window_laws.py`): `frame_problem`, `resource_problem`,
-//! `EXCLUSION_SPELLING`, `_integer_literal`, `_text_literal`.
+//! (`tools/emit2/dump_window_laws.py`): `frame_problem`, `EXCLUSION_SPELLING`,
+//! `_integer_literal`, `_text_literal`.
 
 use pietto_emit::_project::project_sql_emission_paired::closed;
 use pietto_emit::_project::project_sql_emission_rows::{Realization, dict};
@@ -100,18 +100,6 @@ fn window_laws_match_the_oracle() {
             "frame_problem_none" => {
                 assert_eq!(windowing::frame_problem(None, "postgres"), None);
             }
-            "resource_problem" => {
-                let target = text(get(&doc, "target")).expect("target");
-                let Value::Int(count) = get(&doc, "count") else {
-                    panic!("count")
-                };
-                let count: i64 = count.decimal_unlimited().parse().expect("count");
-                assert_eq!(
-                    windowing::resource_problem(&target, count),
-                    problem(get(&doc, "result")),
-                    "{line}"
-                );
-            }
             "exclusion_spelling" => {
                 let name = text(get(&doc, "exclusion")).expect("exclusion");
                 assert_eq!(
@@ -143,7 +131,7 @@ fn window_laws_match_the_oracle() {
         }
         checked += 1;
     }
-    assert_eq!(checked, 229);
+    assert_eq!(checked, 205);
 }
 
 /// MySQL counts no groups: a GROUPS frame with an offset on either side has no RANGE twin.

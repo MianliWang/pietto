@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 use pietto_ast::ast_nodes::Ast;
+use pietto_emit::_project::project_needed_rows::key_name;
 use pietto_emit::_project::project_scalar_meaning::verify_compiled_scalar_meaning;
 use pietto_emit::_project::project_sql_emission::CompiledEmissionArtifactBase;
 use pietto_emit::_project::project_sql_emission_aggregation::{self as grouping, StagePortObject};
@@ -18,6 +19,7 @@ use pietto_emit::_project::project_sql_emission_ast::{
 use pietto_emit::_project::project_sql_emission_contract::{
     BoundSource, CompiledPreparedEmission, PremiseScope,
 };
+use pietto_emit::_project::project_sql_emission_grouping_sets::further_selects;
 use pietto_emit::_project::project_sql_emission_joins::JoinOutput;
 use pietto_emit::_project::project_sql_emission_nested::{self as collecting, CollectColumn};
 use pietto_emit::_project::project_sql_emission_results::PortObject;
@@ -45,8 +47,8 @@ use pietto_plan::_project::project_sql_plan_verification::verify_compiled_sql_pl
 use pietto_plan::py::{SQLAnchorOrSQLUnary, SQLLiteralOrSQLParameter};
 use pietto_project_base::_project::project_compiled_schema::{
     Address, BLOCK_READ_OPERATORS, COLLECT_OPERATOR, CapturedReads, MAX_RECORDS, Record, Records,
-    SchemaError, Value, captured_reads, collection_source, fields_of, selected_relations,
-    unit_position,
+    SchemaError, Value, captured_reads, collection_source, compiled_flag_keys,
+    compiled_grouping_sets, fields_of, selected_relations, unit_position,
 };
 use pietto_project_core::_project::project_completed_semantics::{
     CompiledScalarFact, civil_literals,
@@ -80,7 +82,7 @@ impl EmissionContext<'_> {
         at(self.records, value)
     }
     pub fn rec_at(&self, address: &Address) -> R<&Record> {
-        (self.records.get(address)).ok_or(SchemaError::Python("KeyError"))
+        (self.records.get(address).map(Arc::as_ref)).ok_or(SchemaError::Python("KeyError"))
     }
     pub fn r(&self, address: &Address) -> R<&Ref> {
         (self.plan.references.get(address)).ok_or(SchemaError::Python("KeyError"))
@@ -334,27 +336,12 @@ pub fn _verify_compiled_emission<E: ExecArtifactPort>(
     let plan = &request.verification.plan;
     verify_compiled_sql_plan(&port, plan)?;
     let completed = &plan.ir.completed;
-    let records: Records = (completed.root.description.records())
-        .map(|r| (r.address.clone(), r.clone()))
-        .collect();
-    let records = &records;
+    let records = &completed.root.description.by_address();
     let entry = at(
         records,
         &Value::Address(completed.root.description.query.clone()),
     )?;
     let active = selected_relations(records, entry)?;
-    let mysql = request.family == "mysql";
-    // S02 and S03: the MySQL sum cells, derived once from the records.
-    let mysql_sums = if mysql {
-        rows::mysql_compiled_cells(&completed.root.records, entry)?.1
-    } else {
-        Default::default()
-    };
-    let mysql_s03 = if mysql {
-        rows::mysql_s03_compiled(&completed.root.records, entry)?
-    } else {
-        Default::default()
-    };
     let policy =
         (records.get(&Address::new("policy", 0))).ok_or(SchemaError::Python("KeyError"))?;
     let guarded = truthy(policy.get("guarded")?);
@@ -375,12 +362,6 @@ pub fn _verify_compiled_emission<E: ExecArtifactPort>(
         .collect();
     let target =
         (records.get(&Address::new("target", 0))).ok_or(SchemaError::Python("KeyError"))?;
-    // The S05 cell, derived from the records alone.
-    let spread_cell = if mysql {
-        grouping::mysql_compiled_spread_cell(&completed.root.records, entry)?
-    } else {
-        None
-    };
     let contract = target.get("contract")?;
     need(
         matches!(contract, Value::Str(c) if request.accepted_bytes == c.as_bytes())
@@ -403,7 +384,7 @@ pub fn _verify_compiled_emission<E: ExecArtifactPort>(
             ),
         "EMISSION_CONTRACT",
     )?;
-    let source_records: Vec<&Record> = (records.values())
+    let source_records: Vec<&Record> = (records.values().map(Arc::as_ref))
         .filter(|r| {
             r.address.kind == "source" && active.contains(&Value::Address(r.address.clone()))
         })
@@ -453,9 +434,7 @@ pub fn _verify_compiled_emission<E: ExecArtifactPort>(
         )?;
         let fields = items(record.get("fields")?)?;
         let owner = Value::Address(record.address.clone());
-        let ports: Vec<&Record> = (records.values())
-            .filter(|r| r.address.kind == "port" && r.get("owner").is_ok_and(|o| *o == owner))
-            .collect();
+        let ports = records.with("port", "owner", &owner)?;
         let pyvalue::json::Value::Array(configured_fields) = member(configured, "fields")? else {
             return raise("TypeError");
         };
@@ -508,7 +487,7 @@ pub fn _verify_compiled_emission<E: ExecArtifactPort>(
         }
         sources.insert(record.address.clone(), source.clone());
     }
-    let premise_records: Vec<&Record> = (records.values())
+    let premise_records: Vec<&Record> = (records.values().map(Arc::as_ref))
         .filter(|r| r.address.kind == "premise")
         .collect();
     need(
@@ -558,7 +537,7 @@ pub fn _verify_compiled_emission<E: ExecArtifactPort>(
             "EMISSION_PREMISE",
         )?;
     }
-    let described_uses: Vec<&Record> = (records.values())
+    let described_uses: Vec<&Record> = (records.values().map(Arc::as_ref))
         .filter(|r| r.address.kind == "use" && r.get("consumer").is_ok_and(|c| active.contains(c)))
         .collect();
     need(
@@ -703,9 +682,6 @@ pub fn _verify_compiled_emission<E: ExecArtifactPort>(
     let mut check = Emission {
         cx: &cx,
         entry,
-        mysql_sums,
-        mysql_s03,
-        spread_cell,
         inline_units,
         observed_bodies: HashMap::new(),
         again: false,
@@ -790,20 +766,26 @@ pub fn _verify_compiled_emission<E: ExecArtifactPort>(
 }
 
 /// py: `_project/project_compiled_verification.py:6362`: the complete emission check; repeated
-/// checks of these exact objects inside one top-level call rely on the completed one.
-/// `guard` as for `_verify_compiled_emission`.
+/// checks of these exact objects inside one top-level call rely on the completed one, and an
+/// artifact without a guard is checked once in all. `guard` as for `_verify_compiled_emission`.
 pub fn verify_compiled_emission<E: ExecArtifactPort>(
     artifact: &Arc<CompiledEmissionArtifactBase>,
     request: &Arc<CompiledPreparedEmission>,
     guard: Option<Guard<'_, E>>,
 ) -> R<()> {
-    use pietto_project_base::_project::project_verification_scope::{Subject, once};
+    use pietto_project_base::_project::project_verification_scope::{Subject, entry, once};
+    const CHECK: &str = "project_compiled_verification._verify_compiled_emission";
+    if guard.is_none() && Arc::ptr_eq(&artifact.request, request) {
+        return entry(|| {
+            (artifact.proven).once(CHECK, || {
+                _verify_compiled_emission(artifact, request, guard)
+            })
+        });
+    }
     let subjects: [Subject; 2] = [artifact.clone(), request.clone()];
-    once(
-        "project_compiled_verification._verify_compiled_emission",
-        &subjects,
-        || _verify_compiled_emission(artifact, request, guard),
-    )
+    once(CHECK, &subjects, || {
+        _verify_compiled_emission(artifact, request, guard)
+    })
 }
 
 /// A compiled guarded artifact's scope parts `(obligations, enforcement)` and exec's port.
@@ -817,9 +799,6 @@ pub type Guard<'a, E> = (
 struct Emission<'a> {
     cx: &'a EmissionContext<'a>,
     entry: &'a Record,
-    mysql_sums: std::collections::BTreeSet<Address>,
-    mysql_s03: std::collections::BTreeSet<Address>,
-    spread_cell: Option<Address>,
     inline_units: HashSet<Address>,
     observed_bodies: HashMap<Address, Unit>,
     /// Whether the operand being checked is a further writing of one that is checked.
@@ -939,8 +918,7 @@ impl<'a> Emission<'a> {
         let mut addresses = vec![first.clone()];
         loop {
             let last = Value::Address(addresses.last().expect("non-empty").clone());
-            let inputs: Vec<&Value> = (self.cx.records.values())
-                .filter(|r| r.address.kind == "use" && r.get("consumer").is_ok_and(|c| *c == last))
+            let inputs: Vec<&Value> = (self.cx.records.with("use", "consumer", &last)?.iter())
                 .map(|r| r.get("producer"))
                 .collect::<R<_>>()?;
             need(inputs.len() == 1, "EMISSION_INLINE_USE")?;
@@ -1235,6 +1213,9 @@ impl<'a> Emission<'a> {
                             "Date",
                             "Timestamp",
                             "UUID",
+                            "Duration",
+                            "Instant",
+                            "Enum",
                         ]
                         .contains(&fact.value_type.resolved_type.name.as_str())
                         && fact.value_type.nullability.value() == "nullable"
@@ -1389,15 +1370,24 @@ impl<'a> Emission<'a> {
         let facts = (children.iter())
             .map(|child| cx.fact(child))
             .collect::<R<Vec<_>>>()?;
-        let civil = civil_literals(role, token, &facts);
+        let civil = match token {
+            // Its SQL holds the origin, which stays a `Text` literal here.
+            "date_bin" => vec![None; facts.len()],
+            // The text of a `let` stays a column.
+            "instant" if children.first().is_none_or(|time| time.kind != "literal") => {
+                vec![None; facts.len()]
+            }
+            _ => civil_literals(role, token, &facts),
+        };
         let written = operation.written();
+        let callee = operation.original.callee_name();
         let positions = rows::written_operand_order(
             self.family(),
             kind,
-            operation.original.callee_name(),
+            callee,
             &operation.realization.tag,
             children.len(),
-            rows::constant_width(&operation.operands),
+            rows::written_form(&Ast::default(), callee, &operation.operands),
         );
         let mut repeats = 0;
         for (operand, (position, again)) in written.into_iter().zip(positions) {
@@ -1433,16 +1423,17 @@ impl<'a> Emission<'a> {
         let RowValue::SQLAnchor(anchor) = actual else {
             return need(false, "EMISSION_LITERAL").map_err(Into::into);
         };
+        let labelled = civil == Some("Enum");
         let physical = match civil {
-            Some(tag) => parameters::parameter_physical(self.family(), tag),
-            None => {
-                parameters::literal_physical(self.family(), &fact.value_type.resolved_type.name)
-            }
+            Some(_) if labelled && self.family() == "postgres" => Some("pg_enum"),
+            Some(tag) if !labelled => parameters::parameter_physical(self.family(), tag),
+            _ => parameters::literal_physical(self.family(), &fact.value_type.resolved_type.name),
         }
         .ok_or(SchemaError::Python("KeyError"))?;
         need(
             leaf_original_is(&anchor.original, expected_original)
-                && anchor.physical_type == physical,
+                && anchor.physical_type == physical
+                && anchor.label.is_some() == labelled,
             "EMISSION_LITERAL",
         )?;
         let matches: Vec<_> = (cx.plan.literal_sites.iter())
@@ -1479,7 +1470,9 @@ impl<'a> Emission<'a> {
             }
             SQLLiteralOrSQLParameter::SQLLiteral(leaf) => need(
                 parameters::same_value(&leaf.value, &fact.value)
-                    .map_err(|raised| SchemaError::Python(raised.class))?,
+                    .map_err(|raised| SchemaError::Python(raised.class))?
+                    && parameters::literal_digits(&leaf.value)
+                        == parameters::literal_digits(&fact.value),
                 "EMISSION_LITERAL_VALUE",
             )?,
         }
@@ -1503,12 +1496,9 @@ impl<'a> Emission<'a> {
         let operand_free = role != "relation_membership";
         let predicate_read = role == "exists" && !children.is_empty();
         let this = Value::Address(address.clone());
-        let described: Vec<&Record> = (cx.records.values())
-            .filter(|r| {
-                r.address.kind == "expression_block_use"
-                    && r.get("operation").is_ok_and(|o| *o == this)
-            })
-            .collect();
+        let described = cx
+            .records
+            .with("expression_block_use", "operation", &this)?;
         need(
             described.len() == 1 && children.len() == usize::from(predicate_read || !operand_free),
             "EMISSION_BLOCK_READ",
@@ -1607,12 +1597,9 @@ impl<'a> Emission<'a> {
         let cx = self.cx;
         let expression = addr(cx.rec_at(address)?.get("source")?)?;
         let this = Value::Address(expression.clone());
-        let described: Vec<&Record> = (cx.records.values())
-            .filter(|r| {
-                r.address.kind == "expression_block_use"
-                    && r.get("operation").is_ok_and(|o| *o == this)
-            })
-            .collect();
+        let described = cx
+            .records
+            .with("expression_block_use", "operation", &this)?;
         let RowColumn::Collect(column) = column else {
             return need(false, "EMISSION_COLLECT").map_err(Into::into);
         };
@@ -1673,8 +1660,7 @@ impl<'a> Emission<'a> {
             return raise("AttributeError");
         };
         let owner = Value::Address(producer_address.clone());
-        let children: Vec<&Address> = (cx.records.values())
-            .filter(|r| r.address.kind == "port" && r.get("owner").is_ok_and(|o| *o == owner))
+        let children: Vec<&Address> = (cx.records.with("port", "owner", &owner)?.iter())
             .map(|r| &r.address)
             .collect();
         let width = children.len();
@@ -2022,7 +2008,11 @@ impl<'a> Emission<'a> {
                 row_ordinal(column) == position as i64
                     && row_export_is(column, cx.port(address)?)
                     // A Collect column's labels are checked with its carriers.
-                    && (str_is(port.get("label")?, row_label(column)) || is_nested)
+                    && (is_nested
+                        || str_is(
+                            port.get("label")?,
+                            key_name(column).unwrap_or_else(|| row_label(column)),
+                        ))
                     && ref_is(&row_column(column).terminal, cx.r(address)?)
                     && real_is(row_column(column).realization.as_ref(), cx.fact(address)?.realization.as_ref()),
                 "EMISSION_COLUMN",
@@ -2149,7 +2139,24 @@ impl<'a> Emission<'a> {
                     }
                 }
                 RowColumn::AggregateValue(column) => {
-                    self.check_aggregate_value(column, expression, body, r#use, producer, ranked)?;
+                    // MySQL writes one that binds a value again in each further SELECT of the
+                    // grouping sets.
+                    let further = match &body.aggregation {
+                        Some(stage) if column.holds_placeholder() => {
+                            let of = |value: &Arc<grouping::AggregateValueColumn>| {
+                                value.function.clone()
+                            };
+                            let functions: Vec<String> = stage.values.iter().map(of).collect();
+                            further_selects(&cx.request.family, &stage.sets, &functions)
+                        }
+                        _ => 0,
+                    };
+                    need(column.again.len() == further, "EMISSION_AGGREGATE_WRITINGS")?;
+                    for column in std::iter::once(column).chain(&column.again) {
+                        self.check_aggregate_value(
+                            column, expression, body, r#use, producer, ranked,
+                        )?;
+                    }
                 }
                 RowColumn::Value(column) => {
                     self.scalar(&column.value, expression, Some(producer), Some(r#use), None)?;
@@ -2169,8 +2176,9 @@ impl<'a> Emission<'a> {
                             |(v, c)| matches!(c, RowColumn::AggregateValue(c) if Arc::ptr_eq(c, v)),
                         )
                         && str_is(record.get("mode")?, &stage.mode)
+                        && stage.sets == compiled_grouping_sets(cx.records, &record.address)?
                         && stage.empty_input
-                            == if stage.mode == "grouped" {
+                            == if stage.mode == "grouped" && !stage.sets.iter().any(Vec::is_empty) {
                                 "no_groups"
                             } else {
                                 "one_global_row"
@@ -2227,7 +2235,7 @@ impl<'a> Emission<'a> {
         let read = cx.rec_at(expression)?;
         let kind = record.address.kind.as_str();
         need(
-            matches!(kind, "row" | "aggregate")
+            matches!(kind, "row" | "aggregate" | "window")
                 && !cx.sources.contains_key(producer)
                 && read.address.kind == "read"
                 && read.get("use")?.address() == Some(r#use)
@@ -2372,12 +2380,24 @@ impl<'a> Emission<'a> {
         let value = cx.rec_at(expression)?;
         let function =
             super::text(value.get("function")?).ok_or(SchemaError::Python("TypeError"))?;
+        let (function, carried) =
+            pietto_project_base::_project::project_compiled_schema::aggregate_function(function);
         need(
             expression.kind == "aggregate_value"
+                && column.column.mean.is_some() == carried
                 && matches!(&column.aggregate, OrCompiled::Compiled(a) if Arc::ptr_eq(&a.r#ref, cx.r(expression)?))
                 && column.function == function
-                && column.spelling == grouping::spelling(family, function)
-                && column.distinct == grouping::DISTINCT_FUNCTIONS.contains(&function),
+                && column.spelling
+                    == grouping::spelling(
+                        family,
+                        function,
+                        column
+                            .argument
+                            .as_ref()
+                            .and_then(grouping::node_realization),
+                    )
+                && column.distinct == grouping::DISTINCT_FUNCTIONS.contains(&function)
+                && column.flags == compiled_flag_keys(cx.records, expression)?,
             "EMISSION_AGGREGATE_VALUE",
         )?;
         let arguments: Vec<Address> = (items(value.get("arguments")?)?.iter())
@@ -2399,8 +2419,7 @@ impl<'a> Emission<'a> {
         for (address, extra) in arguments.iter().skip(1).zip(&column.extra_arguments) {
             self.scalar(extra, address, Some(producer), Some(r#use), None)?;
             need(
-                grouping::argument_problem(function, extra, family, false, false, false, false)
-                    .is_none(),
+                grouping::argument_problem(function, extra, family, false).is_none(),
                 "EMISSION_AGGREGATE_ARGUMENT",
             )?;
         }
@@ -2417,27 +2436,9 @@ impl<'a> Emission<'a> {
                     })
             } else if grouping::FILTERED_FUNCTIONS.contains(&function) {
                 let test = column.delimiter.as_ref().unwrap_or(argument);
-                grouping::filtered_problem(
-                    &ast,
-                    function,
-                    argument,
-                    test,
-                    family,
-                    self.mysql_s03.contains(expression),
-                    self.mysql_sums.contains(expression),
-                )
-                .is_none()
+                grouping::filtered_problem(&ast, function, argument, test, family).is_none()
             } else {
-                grouping::argument_problem(
-                    function,
-                    argument,
-                    family,
-                    self.mysql_sums.contains(expression),
-                    self.spread_cell.as_ref() == Some(expression),
-                    ranked,
-                    self.mysql_s03.contains(expression),
-                )
-                .is_none()
+                grouping::argument_problem(function, argument, family, ranked).is_none()
             };
             need(ok, "EMISSION_AGGREGATE_ARGUMENT")?;
             if let Some(delimiter) = &column.delimiter {
@@ -2465,7 +2466,8 @@ impl<'a> Emission<'a> {
             for (order, address) in column.order_by.iter().zip(order_by.iter()) {
                 let described = cx.rec(address)?;
                 need(
-                    str_is(described.get("direction")?, &order.direction),
+                    str_is(described.get("direction")?, &order.direction)
+                        && str_is(described.get("nulls")?, order.nulls.value()),
                     "EMISSION_AGGREGATE_ORDER",
                 )?;
                 self.scalar(
@@ -2481,6 +2483,8 @@ impl<'a> Emission<'a> {
             .argument
             .as_ref()
             .map(|a| rows::realization_of(&ast, a, family));
+        let fraction = (column.delimiter.as_ref().filter(|_| function == "quantile"))
+            .map(|fraction| rows::realization_of(&ast, fraction, family));
         need(
             column.argument_cast
                 == grouping::argument_cast(family, function, argument_realization.as_deref())
@@ -2489,7 +2493,7 @@ impl<'a> Emission<'a> {
                         family,
                         function,
                         argument_realization.as_deref(),
-                        false,
+                        fraction.as_deref(),
                     ),
             "EMISSION_AGGREGATE_CAST",
         )?;

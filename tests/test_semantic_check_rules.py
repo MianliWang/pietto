@@ -292,6 +292,12 @@ check running:
         total = sum(l_discount) window(partition by l_orderkey)
     ensure total < 10.0 and l_discount >= 0.0
 
+check share:
+    from lineitem
+    select:
+        share = l_discount - avg(l_discount * 2.0) window(partition by l_orderkey)
+    ensure share < 10.0 and l_discount >= 0.0
+
 check no_big_discount:
     from lineitem
     group by l_orderkey
@@ -305,7 +311,7 @@ check never:
     from lineitem
     ensure None
 """
-    # No check reports a warning either: no command emits a check's SQL.
+    # No check reports a warning either.
     assert _file(tmp_path, MODEL + text, capsys)["diagnostics"] == []
     assert _project(tmp_path, text, capsys)["diagnostics"] == []
 
@@ -438,10 +444,18 @@ PROJECT_COMMANDS = {
     "emit-sql --all": "emit-sql --project . --all --dialect postgres"
     " --emission-contract contract.json --format json",
     "explain": "explain --project . --format json",
+    "explain --lineage": "explain --lineage --project . --format json",
+    "explain --uses": "explain --lineage --project . --uses lines.qty",
     "capabilities": f"capabilities --project . {_SELECTION}",
     "export-dbt": "export-dbt --project . --emission-contract contract.json"
     " --prefix p --output dbt",
+    "export-dbt --data-tests": "export-dbt --project ."
+    " --emission-contract contract.json --prefix p --output dbt --data-tests",
+    "export-dbt --lineage": "export-dbt --project . --emission-contract contract.json"
+    " --prefix p --output dbt --lineage",
     "export-cube": "export-cube --project . --emission-contract contract.json",
+    "export-cube --lineage": "export-cube --project . --emission-contract contract.json"
+    " --lineage",
     "emit-change": "emit-change --project . --module main.pietto --name planned"
     " --dialect postgres",
 }
@@ -461,7 +475,7 @@ def test_every_project_command_refuses_an_invalid_check(
     assert b"PIE-S2808" in refused.out + refused.err
     if command == "capabilities":
         assert refused.json["check"] == {"ok": False}
-    if command == "export-dbt":
+    if command.startswith("export-dbt"):
         assert not (invalid / "dbt").exists()
 
 
@@ -680,6 +694,57 @@ def test_a_project_past_the_limit_refuses_no_check_of_another_module(
     assert _found(json.loads(capsys.readouterr().out)) == [("PIE-S2006", 1, 1)]
 
 
+@pytest.mark.parametrize("mode", ["file", "schema 1", "schema 2"])
+def test_a_check_warns_at_each_written_sum_test(
+    mode: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    text = (
+        MODEL
+        + """
+check by_order:
+    from orders
+    group by o_orderkey
+    ensure sum(o_total) is not None and coalesce(sum(o_orderkey), 13) > 0
+
+check all_orders:
+    from orders
+    ensure sum(o_total) is None
+
+check alternatives:
+    from orders
+    group by o_orderkey
+    ensure max(o_total) is None or coalesce(sum(o_orderkey), +0) > 0
+"""
+    )
+    document = _checked_as(mode, tmp_path, text, capsys)
+    assert document["ok"] is True
+    assert _found(document) == [
+        ("PIE-S2403", 21, 12),
+        ("PIE-S2403", 21, 41),
+        ("PIE-S2403", 25, 12),
+    ]
+    for warning, expression, replacement in zip(
+        document["diagnostics"],
+        (
+            "sum(o_total) is not None",
+            "coalesce(sum(o_orderkey), 13)",
+            "sum(o_total) is None",
+        ),
+        (
+            "count(o_total) > 0",
+            "sum(o_orderkey) if count(o_orderkey) > 0 else 13",
+            "count(o_total) == 0",
+        ),
+        strict=True,
+    ):
+        assert warning["severity"] == "warning"
+        assert f"`{replacement}`" in warning["message"]
+        place = warning["location"]
+        assert place["line"] == place["end_line"]
+        line = text.splitlines()[place["line"] - 1]
+        assert line[place["column"] - 1 : place["end_column"] - 1] == expression
+
+
 def test_a_grouped_condition_names_what_the_check_wrote(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -726,6 +791,44 @@ def test_a_row_that_a_left_join_did_not_match_is_checked(
         assert _found_in(project, tmp_path, text, capsys) == []
 
 
+AS_OF = """
+shape Price:
+    item: Int
+    at: Timestamp
+    cents: Int
+    price_key = unique(item, at)
+
+source prices: Price = postgres.table("prices")
+
+check c:
+    from prices
+    let old = prices
+    asof left join old on prices.item == old.item and prices.at >= old.at
+"""
+
+
+@pytest.mark.parametrize("project", [False, True])
+@pytest.mark.parametrize(
+    ("tail", "expected"),
+    [
+        ("    select paid = old.cents\n    ensure paid > 10\n", []),
+        ("    where prices.cents > 0\n    ensure old.cents > 10\n", []),
+        (
+            "    select paid = old.cents\n    ensure old.cent > 10\n",
+            [("PIE-S2102", 31, 12)],
+        ),
+    ],
+)
+def test_a_check_reads_an_output_beside_an_asof_join(
+    project: bool,
+    tail: str,
+    expected: list[tuple[str, int, int]],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert _found_in(project, tmp_path, AS_OF + tail, capsys) == expected
+
+
 @pytest.mark.parametrize("project", [False, True])
 def test_a_condition_after_a_window_refuses_what_a_qualify_refuses(
     project: bool, tmp_path: Path, capsys: pytest.CaptureFixture[str]
@@ -734,6 +837,11 @@ def test_a_condition_after_a_window_refuses_what_a_qualify_refuses(
     assert _found_in(project, tmp_path, refused, capsys) == [("PIE-S2808", 22, 24)]
     read = WINDOW + f"        has = {ANY_ORDER}\n    ensure rn == 1 and has\n"
     assert _found_in(project, tmp_path, read, capsys) == [("PIE-S2808", 22, 15)]
+    # An output that computes with the window is such an output too.
+    share = WINDOW.replace("rn = row_number()", "rn = 1 - row_number()")
+    assert _found_in(project, tmp_path, share + "    ensure rn < 0\n", capsys) == []
+    refused = share + f"    ensure rn < 0 and {ANY_ORDER}\n"
+    assert _found_in(project, tmp_path, refused, capsys) == [("PIE-S2808", 22, 23)]
     copied = (
         WINDOW
         + "        twice = l_discount * 2.0\n    ensure rn == 1 and twice > 0.0\n"

@@ -284,6 +284,28 @@ fn json_documents_match_oracle() {
     deep(json_documents_suite);
 }
 
+#[test]
+fn json_sort_checks_all_keys_before_encoding_values() {
+    let doc = Value::Object(vec![(Key::Str(PyStr::from("a")), Value::Float(f64::NAN)), (Key::Null, Value::Null)]);
+    let mut opts = DumpsOptions { sort_keys: true, allow_nan: false, ..Default::default() };
+    let err = json::dumps(&doc, &opts).unwrap_err();
+    assert_eq!(err.kind, pyvalue::PyErrorKind::KitUnsupported);
+    assert_eq!(err.message, "sort_keys over a non-str key");
+    opts.sort_keys = false;
+    assert_eq!(json::dumps(&doc, &opts).unwrap_err().kind, pyvalue::PyErrorKind::ValueError);
+}
+
+#[test]
+fn json_preserves_lone_surrogates_until_strict_encoding() {
+    let value = Value::Str(PyStr::from_code_points([0xE9, 0xD800]).unwrap());
+    let opts = DumpsOptions { ensure_ascii: false, ..Default::default() };
+    assert_eq!(json::dumps(&value, &opts).unwrap().as_surrogatepass_bytes(), b"\"\xc3\xa9\xed\xa0\x80\"");
+    assert_eq!(json::dumps(&value, &DumpsOptions::default()).unwrap(), r#""\u00e9\ud800""#);
+    assert_eq!(json::dumps_canonical(&value).unwrap_err().kind, pyvalue::PyErrorKind::UnicodeEncodeError);
+    let doc = Value::Array(vec![value, Value::Float(f64::NAN)]);
+    assert_eq!(json::dumps_canonical(&doc).unwrap_err().kind, pyvalue::PyErrorKind::ValueError);
+}
+
 fn json_documents_suite() {
     let py = oracle();
     let mut rng = Rng::new(0x5059_4A53_4F4E_3133);

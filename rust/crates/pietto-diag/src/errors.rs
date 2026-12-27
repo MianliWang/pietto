@@ -15,6 +15,7 @@ use std::sync::Arc;
 use pyvalue::PyStr;
 
 use crate::generated::pietto_parser as p;
+use crate::python_words::{self, SyntaxWay};
 
 /// A set of token types (`frozenset[int]`).
 pub type TokenSet = BTreeSet<i32>;
@@ -119,17 +120,90 @@ impl SourceLocation {
     }
 }
 
-/// py: `errors.py:37` — a structured, user-facing parser diagnostic.
+/// One edit that does what a diagnostic says: `text` in place of what stands at `location`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Fix {
+    pub title: String,
+    pub location: Arc<SourceLocation>,
+    pub text: String,
+    /// Each `)` right after `location` belongs to it too: the tree does not keep where a left
+    /// operand in a chain of operators ends.
+    pub open: bool,
+    /// What the source must hold at `location`, but for spaces, quotes and parentheses, where the
+    /// tree alone does not say that it does. The fix is offered nowhere else.
+    pub read: Option<String>,
+    /// The other edits that belong to it.
+    pub also: Vec<Edit>,
+}
+
+/// One more edit of a [`Fix`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Edit {
+    pub location: Arc<SourceLocation>,
+    pub text: Vec<Piece>,
+}
+
+/// What an [`Edit`] writes: a text, or a copy of whole lines of the source.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Piece {
+    Text(String),
+    Lines(i64, i64),
+}
+
+/// py: `errors.py:37` — a structured, user-facing parser diagnostic. Two are equal whatever their
+/// `fixes` are: what is reported twice is one report.
+#[derive(Debug, Clone)]
 pub struct Diagnostic {
     pub code: String,
     pub severity: Severity,
     pub message: PyStr,
     pub location: Arc<SourceLocation>,
     pub suggestion: Option<PyStr>,
+    /// The quick fixes of an editor; no report shows them.
+    pub fixes: Vec<Fix>,
+    /// The places that belong to it, for the documents that show some.
+    pub related: Vec<Arc<SourceLocation>>,
+}
+
+impl PartialEq for Diagnostic {
+    fn eq(&self, other: &Self) -> bool {
+        self.reported() == other.reported()
+    }
+}
+
+impl Eq for Diagnostic {}
+
+impl std::hash::Hash for Diagnostic {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.reported().hash(state);
+    }
+}
+
+impl PartialOrd for Diagnostic {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Diagnostic {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.reported().cmp(&other.reported())
+    }
 }
 
 impl Diagnostic {
+    /// What a report shows.
+    fn reported(&self) -> (&str, Severity, &PyStr, &SourceLocation, Option<&PyStr>) {
+        let suggestion = self.suggestion.as_ref();
+        (
+            &self.code,
+            self.severity,
+            &self.message,
+            &self.location,
+            suggestion,
+        )
+    }
+
     pub fn new(
         code: impl Into<String>,
         severity: Severity,
@@ -143,7 +217,39 @@ impl Diagnostic {
             message: message.into(),
             location,
             suggestion,
+            fixes: Vec::new(),
+            related: Vec::new(),
         }
+    }
+
+    /// This diagnostic with the quick fix that writes `text` at `location`.
+    #[must_use]
+    pub fn with_fix(
+        self: Arc<Self>,
+        title: impl Into<String>,
+        location: Arc<SourceLocation>,
+        text: impl Into<String>,
+    ) -> Arc<Self> {
+        self.fixed(Fix {
+            title: title.into(),
+            location,
+            text: text.into(),
+            open: false,
+            read: None,
+            also: Vec::new(),
+        })
+    }
+
+    /// This diagnostic with `fix` too. What stands on several lines is left to its author, since a
+    /// comment in it would be lost.
+    #[must_use]
+    pub fn fixed(self: Arc<Self>, fix: Fix) -> Arc<Self> {
+        if fix.location.end_line != Some(fix.location.line) {
+            return self;
+        }
+        let mut diagnostic = Arc::unwrap_or_clone(self);
+        diagnostic.fixes.push(fix);
+        Arc::new(diagnostic)
     }
 
     /// `repr(diagnostic)` (also its `str`).
@@ -290,7 +396,7 @@ impl DiagnosticErrorListener {
     }
 }
 
-fn is_layout(token_type: i32) -> bool {
+pub(crate) fn is_layout(token_type: i32) -> bool {
     matches!(token_type, p::EOF | p::NEWLINE | p::INDENT | p::DEDENT)
 }
 
@@ -314,6 +420,7 @@ fn expected_display_name(token_type: i32) -> Option<&'static str> {
         p::NUMBER => Some("a number"),
         p::STRING => Some("a string"),
         p::CONSTANT => Some("'constant'"),
+        p::MODEL => Some("'model'"),
         _ => None,
     }
 }
@@ -385,6 +492,9 @@ fn word_hint(word: &str) -> Option<&'static str> {
         "over" => Some(OVER_HINT),
         "case" => Some(CASE_HINT),
         "with" => Some(WITH_HINT),
+        "offset" => Some(OFFSET_HINT),
+        "ilike" => Some(ILIKE_HINT),
+        "similar" | "rlike" | "regexp" => Some(PATTERN_HINT),
         _ => None,
     }
 }
@@ -405,6 +515,32 @@ fn retired_word(word: &str) -> Option<Option<&'static str>> {
     }
 }
 
+const COMMENT_HINT: &str = "Comments start with `#`.";
+const OFFSET_HINT: &str = "Pietto has no OFFSET: start after the last row of the page before, as \
+`where key > last` with `order by key` and `limit`, or number the rows in one query, \
+`n = row_number() window(order by key)`, and test `n` in another that reads it.";
+const ILIKE_HINT: &str = "For a match without case, write `lower(x) like \"%text%\"`.";
+const PATTERN_HINT: &str = "A regular expression is `matches(x, \"^a\")` (not on SQLite); `x like \"a%\"` takes \
+`%` and `_`.";
+
+/// What reads the `part` of `EXTRACT(part FROM x)`.
+fn extract_hint(part: &str) -> String {
+    let call = match part {
+        "year" | "quarter" | "month" | "day" | "hour" | "minute" | "second" | "microsecond" => part,
+        "week" => "iso_week",
+        "isoyear" => "iso_year",
+        "doy" => "day_of_year",
+        "dow" | "isodow" => {
+            return "Write `weekday(x)`, Monday 0 to Sunday 6, instead of EXTRACT.".to_owned();
+        }
+        _ => {
+            return "Pietto has no EXTRACT: a function such as `year(x)` or `hour(x)` reads one part."
+                .to_owned();
+        }
+    };
+    format!("Write `{call}(x)` instead of EXTRACT.")
+}
+
 const SUBQUERY_HINT: &str = "A subquery is not written in parentheses: declare it as a relation let \
 `let x:` at the start of the body and read it with `in x`, `exists x` or \
 `scalar x.c` (EXPLICIT_MODULES projects).";
@@ -415,6 +551,8 @@ projects).";
 /// single file has only the two-query route, which projects accept too.
 const GROUP_BY_HINT: &str = "`group by` lists names: select the value under a name in one query, then \
 group by that name in another that reads it with `from`.";
+const SUBTOTALS_HINT: &str = "Subtotals are items of `group by` in lower case that hold names: \
+`rollup(a, b)`, `cube(a, b)` or `grouping sets((a, b), (a), ())`.";
 
 fn is_computed_key_token(token_type: i32) -> bool {
     matches!(
@@ -521,7 +659,7 @@ pub struct Token {
 
 impl Token {
     /// `token.text or ""`.
-    fn text_or_empty(&self) -> &str {
+    pub(crate) fn text_or_empty(&self) -> &str {
         self.text.as_deref().unwrap_or("")
     }
 
@@ -590,11 +728,18 @@ fn expected_display(expected: &TokenSet) -> String {
         return "a change literal (an integer, a string, True, False or None)".to_owned();
     }
     let sets = first_sets();
-    // These contextual tokens only start declarations.
+    // These contextual tokens only start declarations, or a `group by` item that is no name;
+    // `model` also names an item's kind, as CONSTANT does.
+    let kinds = expected.contains(&p::CONSTANT);
     let mut rest: TokenSet = expected
         .iter()
         .copied()
-        .filter(|item| !matches!(*item, p::CONSTANT_NAME | p::CHANGE))
+        .filter(|item| {
+            !matches!(
+                *item,
+                p::CONSTANT_NAME | p::CHANGE | p::ROLLUP | p::CUBE | p::GROUPING
+            ) && (kinds || *item != p::MODEL)
+        })
         .collect();
     let mut parts: Vec<String> = Vec::new();
     if sets.operand.is_subset(&rest) {
@@ -706,8 +851,11 @@ pub struct SyntaxErrorReporter<'a> {
     /// `DefaultErrorStrategy.errorRecoveryMode`.
     error_recovery_mode: bool,
     line_starts: OnceCell<Vec<i64>>,
+    sql_comments: OnceCell<Vec<bool>>,
     declares_concat: OnceCell<bool>,
+    defs: OnceCell<BTreeSet<&'a str>>,
     parenthesized: OnceCell<Vec<bool>>,
+    source_keys: OnceCell<python_words::SourceKeys<'a>>,
 }
 
 impl<'a> SyntaxErrorReporter<'a> {
@@ -718,8 +866,11 @@ impl<'a> SyntaxErrorReporter<'a> {
             errors: Vec::new(),
             error_recovery_mode: false,
             line_starts: OnceCell::new(),
+            sql_comments: OnceCell::new(),
             declares_concat: OnceCell::new(),
+            defs: OnceCell::new(),
             parenthesized: OnceCell::new(),
+            source_keys: OnceCell::new(),
         }
     }
 
@@ -823,6 +974,11 @@ impl<'a> SyntaxErrorReporter<'a> {
             expected_display(&expected),
             token_display(&token)
         );
+        let way = self.python_way(&token, &expected, false);
+        if let Some(way) = &way {
+            message += " ";
+            message += &sentence(&way.text);
+        }
         if self.from_parenthesis(recognizer, &token) {
             message += " ";
             message += FROM_HINT;
@@ -831,7 +987,7 @@ impl<'a> SyntaxErrorReporter<'a> {
             message += " ";
             message += &asof;
         }
-        self.append(&token, message);
+        self.append(&token, message, way);
     }
 
     /// py: `errors.py:470` — report a relation step that parses but stands
@@ -841,7 +997,7 @@ impl<'a> SyntaxErrorReporter<'a> {
     /// that the list's order does not admit as the parser reports a clause.
     pub fn report_out_of_order(&mut self, token: &Token) {
         let clause = clause_word(token.token_type).expect("KeyError: not a clause word");
-        self.append(token, out_of_order(clause));
+        self.append(token, out_of_order(clause), None);
     }
 
     /// [`Self::report_out_of_order`] in a check body, whose clauses end with `ensure`.
@@ -850,6 +1006,7 @@ impl<'a> SyntaxErrorReporter<'a> {
         self.append(
             token,
             format!("Clause `{clause}` is out of order or repeated; {CHECK_CLAUSE_ORDER}"),
+            None,
         );
     }
 
@@ -882,6 +1039,51 @@ impl<'a> SyntaxErrorReporter<'a> {
             }
             starts
         })
+    }
+
+    /// Whether an SQL comment, `--`, `/*` or `//`, starts at each token or before it on its line, in
+    /// one pass as `line_starts`.
+    fn sql_comments(&self) -> &[bool] {
+        self.sql_comments.get_or_init(|| {
+            let mut commented = false;
+            (self.tokens.iter().enumerate())
+                .map(|(index, token)| {
+                    let next = self.tokens.get(index + 1);
+                    commented = !is_layout(token.token_type)
+                        && (commented
+                            || next.is_some_and(|next| {
+                                matches!(
+                                    (token.token_type, next.token_type),
+                                    (p::MINUS, p::MINUS)
+                                        | (p::SLASH, p::STAR)
+                                        | (p::SLASH, p::SLASH)
+                                ) && (next.line, next.column) == (token.line, token.column + 1)
+                            }));
+                    commented
+                })
+                .collect()
+        })
+    }
+
+    /// Whether `(` or `sets` at `index` belongs to `rollup(`, `cube(` or `grouping sets(` that is
+    /// in another case than the grammar's, or no item of `group by`.
+    fn writes_subtotals(&self, index: i64) -> bool {
+        let word = |at| {
+            self.token(at)
+                .map_or_else(String::new, |item| lower(item.text_or_empty()))
+        };
+        let previous = word(index - 1);
+        match word(index).as_str() {
+            // A `def` of that name, as it is written, is a value like any other.
+            "(" => {
+                matches!(previous.as_str(), "rollup" | "cube")
+                    && word(index - 2) != "."
+                    && !(self.token(index - 1))
+                        .is_some_and(|name| self.defs().contains(name.text_or_empty()))
+            }
+            "sets" => previous == "grouping" && word(index + 1) == "(",
+            _ => false,
+        }
     }
 
     /// `_asof_hint`: a hint for an asof JOIN line written in another form.
@@ -1016,6 +1218,20 @@ impl<'a> SyntaxErrorReporter<'a> {
             .get_or_init(|| declares_concat(self.tokens))
     }
 
+    /// The names under which the file declares or imports a `def`; the first message that asks
+    /// makes the one pass.
+    fn defs(&self) -> &BTreeSet<&'a str> {
+        self.defs.get_or_init(|| {
+            (self.tokens.windows(4))
+                .filter(|window| window[0].token_type == p::DEF)
+                .map(|window| {
+                    let renamed = window[2].token_type == p::AS;
+                    window[if renamed { 3 } else { 1 }].text_or_empty()
+                })
+                .collect()
+        })
+    }
+
     /// `_parenthesized`: whether a '(' still open on its logical line
     /// precedes each token.
     ///
@@ -1108,20 +1324,32 @@ impl<'a> SyntaxErrorReporter<'a> {
         }
         let body_line = line_start && RELATION_BODY_CONTEXTS.contains(&recognizer.rule_index());
         let mut located = token;
+        let mut way = self.python_way(token, &expected_types, body_line);
+        let hint = |way: Option<&SyntaxWay>, expected: &TokenSet| {
+            way.map(|way| sentence(&way.text))
+                .or_else(|| self.hint(recognizer, token, previous, expected, line_start))
+        };
         let message = if let Some(name) = self.asof_name_step(recognizer, token) {
             located = name;
-            format!("Unknown clause {}; {CLAUSE_ORDER}", token_display(name))
+            way = self.python_way(name, &TokenSet::default(), true);
+            let mut message = format!("Unknown clause {}; {CLAUSE_ORDER}", token_display(name));
+            if let Some(way) = &way {
+                message += " ";
+                message += &sentence(&way.text);
+            }
+            message
         } else if let (true, Some(clause)) = (body_line, clause) {
+            way = None;
             out_of_order(clause)
         } else if body_line && !is_layout(token.token_type) {
             let mut message = format!("Unknown clause {}; {CLAUSE_ORDER}", token_display(token));
-            if let Some(hint) = self.hint(recognizer, token, previous, &expected_types, line_start)
-            {
+            if let Some(hint) = hint(way.as_ref(), &expected_types) {
                 message += " ";
                 message += &hint;
             }
             message
         } else if token.token_type == p::INDENT {
+            way = None;
             let mut message = UNEXPECTED_INDENTATION.to_owned();
             if self.asof_join_line(self.line_start((index_of(token) - 1).max(0))) {
                 message += " ";
@@ -1133,11 +1361,13 @@ impl<'a> SyntaxErrorReporter<'a> {
                 .iter()
                 .all(|item| matches!(*item, p::INDENT | p::NEWLINE))
         {
+            way = None;
             "Expected an indented block after ':'.".to_owned()
         } else if expected_types.contains(&p::SELECT)
             && !expected_types.contains(&p::ENSURE)
             && matches!(token.token_type, p::DEDENT | p::EOF)
         {
+            way = None;
             format!("Missing `select:` clause; {CLAUSE_ORDER}")
         } else {
             if self.asof_kind_slot(token) {
@@ -1148,14 +1378,40 @@ impl<'a> SyntaxErrorReporter<'a> {
                 message += &format!("; expected {}", expected_display(&expected_types));
             }
             message += ".";
-            if let Some(hint) = self.hint(recognizer, token, previous, &expected_types, line_start)
-            {
+            if let Some(hint) = hint(way.as_ref(), &expected_types) {
                 message += " ";
                 message += &hint;
             }
             message
         };
-        self.append(located, message);
+        self.append(located, message, way);
+    }
+
+    /// The way of a word of Python that stands at `token`.
+    fn python_way(
+        &self,
+        token: &Token,
+        expected: &TokenSet,
+        in_relation: bool,
+    ) -> Option<SyntaxWay> {
+        let index = index_of(token);
+        let at = usize::try_from(index).ok()?;
+        let source = python_words::relation_at(self.tokens, at).map(|name| {
+            let keys = self
+                .source_keys
+                .get_or_init(|| python_words::source_keys(self.tokens));
+            (name, keys)
+        });
+        python_words::syntax_way(python_words::Place {
+            tokens: self.tokens,
+            at,
+            start: usize::try_from(self.line_start(index)).ok()?,
+            // Where a name may stand, each word is one.
+            wants_else: expected.contains(&p::ELSE) && !expected.contains(&p::IDENTIFIER),
+            in_relation,
+            in_function: expected.contains(&p::RETURN) && !expected.contains(&p::IDENTIFIER),
+            source,
+        })
     }
 
     /// `_hint`: a hint for a habit from SQL or another language, if one
@@ -1192,8 +1448,20 @@ impl<'a> SyntaxErrorReporter<'a> {
             return Some(asof);
         }
         if ty == p::WINDOW && rule == p::RULE_selectLine {
+            return Some("`window` follows a call, such as `sum(amount) window()`.".to_owned());
+        }
+        if ty == p::WINDOW && previous_is(p::RPAREN) {
             return Some(
-                "A window call is a whole `select:` item on a line of its own.".to_owned(),
+                "A window call stands in `select:` or `qualify`: name it in `select:`, and use \
+                 that name in a query that reads this one with `from`."
+                    .to_owned(),
+            );
+        }
+        if ty == p::COLON && rule == p::RULE_expressionWindow {
+            return Some(
+                "Inside an expression a window is written on one line, such as `window(order by \
+                 id)`."
+                    .to_owned(),
             );
         }
         let let_ = self.token(index - 3);
@@ -1207,13 +1475,33 @@ impl<'a> SyntaxErrorReporter<'a> {
                     .to_owned(),
             );
         }
-        if is_computed_key_token(ty)
-            && matches!(
-                rule,
-                p::RULE_groupByClause | p::RULE_groupByLine | p::RULE_groupByItem
-            )
-        {
-            return Some(GROUP_BY_HINT.to_owned());
+        if index >= 0 && *py_get(self.sql_comments(), index) {
+            return Some(COMMENT_HINT.to_owned());
+        }
+        // The set in the first place of a list of names, where the parser reads a name already.
+        if ty == p::LPAREN && self.writes_subtotals(index - 1) {
+            return Some(SUBTOTALS_HINT.to_owned());
+        }
+        if matches!(
+            rule,
+            p::RULE_groupByClause
+                | p::RULE_groupByLine
+                | p::RULE_groupByItem
+                | p::RULE_groupingSets
+                | p::RULE_groupingSet
+        ) {
+            // The form itself, the form after `(`, `=` or an operator, or a set of names in a list
+            // of names.
+            let form = matches!(rule, p::RULE_groupingSets | p::RULE_groupingSet);
+            if self.writes_subtotals(index)
+                || self.writes_subtotals(index + 2)
+                || form && ty == p::LPAREN && previous_is(p::COMMA)
+            {
+                return Some(SUBTOTALS_HINT.to_owned());
+            }
+            if is_computed_key_token(ty) {
+                return Some(GROUP_BY_HINT.to_owned());
+            }
         }
         if ty == p::ASSIGN && (expected.contains(&p::NEWLINE) || expected.contains(&p::EQ)) {
             if rule == p::RULE_changePredicate {
@@ -1277,9 +1565,27 @@ impl<'a> SyntaxErrorReporter<'a> {
         if ty == p::GT && previous_is(p::LT) {
             return Some("Write `!=` for not-equal.".to_owned());
         }
-        if ty == p::MINUS && line_start && following.is_some_and(|item| item.token_type == p::MINUS)
+        if ty == p::COLON && following.is_some_and(|item| item.token_type == p::COLON) {
+            return Some(format!("{}.", python_words::CAST));
+        }
+        if ty == p::FROM
+            && self
+                .token(index - 3)
+                .is_some_and(|item| lower(item.text_or_empty()) == "extract")
         {
-            return Some("Comments start with `#`.".to_owned());
+            let part = previous.map_or_else(String::new, |item| lower(item.text_or_empty()));
+            return Some(extract_hint(&part));
+        }
+        if text == "["
+            && previous.is_some_and(|item| matches!(item.token_type, p::IDENTIFIER | p::RPAREN))
+        {
+            return Some(
+                "A part of a Text is `substr(x, start, count)`, whose first character is at 1."
+                    .to_owned(),
+            );
+        }
+        if ty == p::COMMA && rule == p::RULE_limitClause {
+            return Some(OFFSET_HINT.to_owned());
         }
         if ty == p::UNKNOWN && text == ";" {
             return Some("Lines do not end with `;`.".to_owned());
@@ -1410,8 +1716,8 @@ impl<'a> SyntaxErrorReporter<'a> {
         None
     }
 
-    /// `_append`.
-    fn append(&mut self, token: &Token, message: String) {
+    /// `_append`, with the way that `message` names.
+    fn append(&mut self, token: &Token, message: String, way: Option<SyntaxWay>) {
         let (mut line, mut column) = (token.line, token.column + 1);
         if matches!(token.token_type, p::DEDENT | p::EOF) {
             // Synthetic block ends sit at the next line's token or past the
@@ -1426,23 +1732,44 @@ impl<'a> SyntaxErrorReporter<'a> {
                 column = last.column + last.text_or_empty().chars().count() as i64 + 1;
             }
         }
-        self.errors.push((
-            index_of(token),
-            Arc::new(Diagnostic::new(
-                "PIE-P1000",
-                Severity::Error,
-                message,
-                Arc::new(SourceLocation::new(
-                    self.path.clone(),
-                    line,
-                    column,
-                    None,
-                    None,
-                )),
-                None,
-            )),
+        let at = |line, column, end: Option<(i64, i64)>| {
+            Arc::new(SourceLocation::new(
+                self.path.clone(),
+                line,
+                column,
+                end.map(|end| end.0),
+                end.map(|end| end.1),
+            ))
+        };
+        let mut diagnostic = Arc::new(Diagnostic::new(
+            "PIE-P1000",
+            Severity::Error,
+            message,
+            at(line, column, None),
+            (way.as_ref())
+                .filter(|way| way.whole)
+                .map(|way| PyStr::from(sentence(&way.text))),
         ));
+        if let Some((first, last, text)) = way.and_then(|way| way.edit)
+            && let (Some(first), Some(last)) = (self.tokens.get(first), self.tokens.get(last))
+        {
+            let end = last.column + last.text_or_empty().chars().count() as i64 + 1;
+            let place = at(first.line, first.column + 1, Some((last.line, end)));
+            diagnostic = diagnostic.with_fix(format!("Write {text}"), place, text);
+        }
+        self.errors.push((index_of(token), diagnostic));
     }
+}
+
+/// A way as a sentence of its own.
+pub fn sentence(way: &str) -> String {
+    let mut letters = way.chars();
+    let first = letters.next().map(|first| first.to_ascii_uppercase());
+    format!(
+        "{}{}.",
+        first.map_or_else(String::new, String::from),
+        letters.as_str()
+    )
 }
 
 /// `str.lower()`.

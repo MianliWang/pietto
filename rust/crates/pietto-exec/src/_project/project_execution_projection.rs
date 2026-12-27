@@ -212,7 +212,7 @@ pub fn _direct_columns(artifact: &Artifact) -> Result<Vec<DirectColumn>, Raise> 
                     Scan::Stage(scan) => staged(&scan.body),
                     Scan::Named(scan) => previous.iter().any(|p| **p == scan.body),
                     Scan::Result(scan) => staged(&scan.body),
-                    Scan::Join(_) => return fail("EXECUTION_PROJECTION_SHAPE"),
+                    Scan::Join(_) | Scan::Input(_) => return fail("EXECUTION_PROJECTION_SHAPE"),
                 };
                 if !scanned {
                     return fail("EXECUTION_PROJECTION_STAGE");

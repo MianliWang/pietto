@@ -450,6 +450,7 @@ fn project_schema() -> Arc<ProjectRowSchema> {
                 kind: ProjectResolvedTypeKind::Builtin,
                 symbol: None,
                 nested: None,
+                digits: Default::default(),
             }),
             nullability,
             field_def: None,
@@ -546,6 +547,7 @@ fn exercise(group: u32, case: usize) {
                         span: span.clone(),
                         expression,
                         direction: None,
+                        nulls: None,
                     },
                 )
                 .unwrap()

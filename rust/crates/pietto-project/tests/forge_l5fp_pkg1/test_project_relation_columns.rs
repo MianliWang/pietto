@@ -5,8 +5,7 @@ use pietto_project::_project_explain::relation_columns::{
     _Unavailable, _column, _relations, build_project_relation_columns,
 };
 use pietto_project_core::_project::model::{
-    ProjectDiscoveryErrorKind, ProjectResolvedType, ProjectRowField, ProjectSymbol,
-    ProjectSymbolKind,
+    ProjectResolvedType, ProjectRowField, ProjectSymbol, ProjectSymbolKind,
 };
 use pietto_project_core::_project::project_final_outputs::ProjectEffectiveOutputCompletionEntry as Entry;
 use pietto_project_core::_project::project_ir_properties::ProjectIRCurrentRowShape as Shape;
@@ -60,8 +59,9 @@ fn test_a_completion_that_raises_is_reported_without_relations() {
 }
 
 /// Native, a case that fuzzing found: an aggregate over a scalar function of a predicate
-/// that reads an unknown relation reports that relation (PIE-S2301, exit 1), as the same
-/// predicate without `lower(...)` does; 0.2.3 raised `ValueError` in the completion.
+/// that reads an unknown relation reports that relation (PIE-S2301, exit 1) and the argument
+/// that `count` does not take, as a single file does; 0.2.3 raised `ValueError` in the
+/// completion.
 #[test]
 fn an_aggregate_over_a_predicate_of_an_unknown_relation_reports_it() {
     let project = Project::new(
@@ -89,7 +89,19 @@ fn an_aggregate_over_a_predicate_of_an_unknown_relation_reports_it() {
         .collect();
     assert_eq!(
         found,
-        [("PIE-S2301", Some("Unknown relation: others"), 9, 25)]
+        [
+            ("PIE-S2301", Some("Unknown relation: others"), 9, 25),
+            (
+                "PIE-S2315",
+                Some(
+                    "Aggregate function count takes a field, fields and constants joined by `+`, `-`, \
+                     `*`, `%`, `and` and `or`, `lower(...)`, `trim(...)` or `len(...)` of these, or a \
+                     conditional of these; the argument has no type, and no count of it exists yet"
+                ),
+                9,
+                13
+            ),
+        ]
     );
 }
 
@@ -179,18 +191,14 @@ fn test_an_enum_whose_declaring_module_is_not_proven_is_unavailable() {
             "{case}"
         );
     }
-    let refused = build_project_relation_columns(flat("        nothing = None\n").path(), &[]);
-    assert_eq!(refused.exit_code, 2);
-    assert!(refused.relations.is_none());
-    let errors: Vec<_> = (refused.cli_errors.iter())
-        .map(|error| (error.kind, error.message.as_str(), error.path.clone()))
-        .collect();
+    // No declaration stands behind an output that is None in every row.
+    let listed = build_project_relation_columns(flat("        nothing = None\n").path(), &[]);
+    assert_eq!(listed.exit_code, 0);
+    let relations = listed.relations.as_ref().expect("the relations");
+    let table = relations.last().expect("the table");
+    let nothing = table.columns.last().expect("a column");
     assert_eq!(
-        errors,
-        [(
-            ProjectDiscoveryErrorKind::ProjectResource,
-            UNAVAILABLE,
-            None
-        )]
+        (nothing.kind.as_str(), nothing.type_name.as_deref()),
+        ("unknown", Some("None"))
     );
 }

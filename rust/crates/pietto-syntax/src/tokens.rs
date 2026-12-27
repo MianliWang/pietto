@@ -139,8 +139,13 @@ pub const RECURSIVE: u16 = 137;
 pub const ANCHOR: u16 = 138;
 pub const STEP: u16 = 139;
 pub const CONSTANT: u16 = 140;
+pub const MODEL: u16 = 141;
+pub const ROLLUP: u16 = 142;
+pub const CUBE: u16 = 143;
+pub const GROUPING: u16 = 144;
+pub const SETS: u16 = 145;
 pub const EOF: u16 = 0xFFFF;
-pub const SYMBOLIC: [&str; 141] = [
+pub const SYMBOLIC: [&str; 146] = [
     "<INVALID>",
     "TYPE",
     "ENUM",
@@ -282,6 +287,11 @@ pub const SYMBOLIC: [&str; 141] = [
     "ANCHOR",
     "STEP",
     "CONSTANT",
+    "MODEL",
+    "ROLLUP",
+    "CUBE",
+    "GROUPING",
+    "SETS",
 ];
 pub const LITERAL: [&str; 113] = [
     "<INVALID>",
@@ -398,7 +408,7 @@ pub const LITERAL: [&str; 113] = [
     "'{'",
     "'}'",
 ];
-pub const RULES: [&str; 159] = [
+pub const RULES: [&str; 165] = [
     "script",
     "definition",
     "constantDefinition",
@@ -535,6 +545,7 @@ pub const RULES: [&str; 159] = [
     "multiplicativeExpression",
     "unaryExpression",
     "primaryExpression",
+    "expressionWindow",
     "anyExpression",
     "callArguments",
     "generatorTail",
@@ -558,6 +569,11 @@ pub const RULES: [&str; 159] = [
     "recursiveValue",
     "checkRuleDefinition",
     "checkBody",
+    "modelDefinition",
+    "modelBody",
+    "modelItem",
+    "groupingSets",
+    "groupingSet",
 ];
 pub fn keyword(s: &str) -> Option<u16> {
     match s {
@@ -792,26 +808,32 @@ pub const RULE_additiveExpression: u16 = 132;
 pub const RULE_multiplicativeExpression: u16 = 133;
 pub const RULE_unaryExpression: u16 = 134;
 pub const RULE_primaryExpression: u16 = 135;
-pub const RULE_anyExpression: u16 = 136;
-pub const RULE_callArguments: u16 = 137;
-pub const RULE_generatorTail: u16 = 138;
-pub const RULE_dottedName: u16 = 139;
-pub const RULE_namePart: u16 = 140;
-pub const RULE_fieldName: u16 = 141;
-pub const RULE_softKeyword: u16 = 142;
-pub const RULE_identifier: u16 = 143;
-pub const RULE_callSuffix: u16 = 144;
-pub const RULE_literal: u16 = 145;
-pub const RULE_changeDefinition: u16 = 146;
-pub const RULE_changeStatement: u16 = 147;
-pub const RULE_changeRelation: u16 = 148;
-pub const RULE_changeColumn: u16 = 149;
-pub const RULE_changeAssignment: u16 = 150;
-pub const RULE_changePredicate: u16 = 151;
-pub const RULE_changeLiteral: u16 = 152;
-pub const RULE_recursiveBody: u16 = 153;
-pub const RULE_recursiveAnchor: u16 = 154;
-pub const RULE_recursiveStep: u16 = 155;
-pub const RULE_recursiveValue: u16 = 156;
-pub const RULE_checkRuleDefinition: u16 = 157;
-pub const RULE_checkBody: u16 = 158;
+pub const RULE_expressionWindow: u16 = 136;
+pub const RULE_anyExpression: u16 = 137;
+pub const RULE_callArguments: u16 = 138;
+pub const RULE_generatorTail: u16 = 139;
+pub const RULE_dottedName: u16 = 140;
+pub const RULE_namePart: u16 = 141;
+pub const RULE_fieldName: u16 = 142;
+pub const RULE_softKeyword: u16 = 143;
+pub const RULE_identifier: u16 = 144;
+pub const RULE_callSuffix: u16 = 145;
+pub const RULE_literal: u16 = 146;
+pub const RULE_changeDefinition: u16 = 147;
+pub const RULE_changeStatement: u16 = 148;
+pub const RULE_changeRelation: u16 = 149;
+pub const RULE_changeColumn: u16 = 150;
+pub const RULE_changeAssignment: u16 = 151;
+pub const RULE_changePredicate: u16 = 152;
+pub const RULE_changeLiteral: u16 = 153;
+pub const RULE_recursiveBody: u16 = 154;
+pub const RULE_recursiveAnchor: u16 = 155;
+pub const RULE_recursiveStep: u16 = 156;
+pub const RULE_recursiveValue: u16 = 157;
+pub const RULE_checkRuleDefinition: u16 = 158;
+pub const RULE_checkBody: u16 = 159;
+pub const RULE_modelDefinition: u16 = 160;
+pub const RULE_modelBody: u16 = 161;
+pub const RULE_modelItem: u16 = 162;
+pub const RULE_groupingSets: u16 = 163;
+pub const RULE_groupingSet: u16 = 164;

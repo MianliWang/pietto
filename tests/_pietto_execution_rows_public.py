@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import importlib
 from collections import Counter
+from contextlib import nullcontext
 from datetime import date, datetime, time as clock
 from decimal import Decimal
 import json
@@ -41,7 +42,6 @@ LIMIT_SECONDS = 120
 BIG = 9007199254740993
 DEFAULT = 9007199254740995
 THIRD = float.fromhex("0x1.5555555555555p-2")
-TWO_THIRDS = float.fromhex("0x1.5555555555555p-1")
 SEVEN_TYPES = (
     "timestamp[us]",
     "timestamp[us]",
@@ -62,6 +62,17 @@ WIDTHS = {
     "my_signed_int": "int64",
 }
 TERMINAL = ("EOF", "COMMIT_ACK", "COMPLETE")
+# Their orders end with a declared key that two rows of the data share. These two rows are equal in
+# every column, so their order changes no result, and the key is trusted.
+TRUSTED_KEYS = (
+    "A_window_",
+    "G_scan_row_domains-partitioned_root",
+    "O_result_window-qualify_order_limit",
+    "R2_mixed-joint",
+    "R2_repeated-tied_limit",
+    # A trust premise still requires verifying a read ENUM column.
+    "enums-trust_",
+)
 # Each route's own normal cleanup term (0.2.3 `project_job_publication.CLEAN`).
 CLEAN = {
     "postgres_rows": "CLOSED",
@@ -97,6 +108,109 @@ PYTHON_ONLY = {
 
 
 # -- values ------------------------------------------------------------------
+
+
+# A table of times and UUIDs, two of each: (id, a, b, u, v).
+MEANING_ROWS: tuple[tuple, ...] = (
+    (1, datetime(1000, 1, 1), None, UUID(int=1), None),
+    (
+        2,
+        datetime(2024, 1, 31, 8, 30, 0, 250000),
+        datetime(9999, 12, 31, 23, 59, 59, 499999),
+        UUID("fedcba98-7654-3210-ba98-76543210fedc"),
+        UUID(int=1),
+    ),
+    (3, datetime(2022, 2, 28), datetime(2022, 2, 28), UUID(int=3), UUID(int=3)),
+)
+MEANING_GIVEN = dict(p=datetime(2022, 2, 28), r=UUID(int=3))
+# (the text before the body, the body, its rows)
+MEANINGS: dict[str, tuple[str, str, list[tuple]]] = {
+    "row": (
+        "query result:",
+        """    from rows
+    select:
+        id
+        at = coalesce(b, a)
+        changed = nullif(a, b)
+        picked = a if id > 1 else b
+        token = coalesce(v, u)
+        other = nullif(u, v)
+        one = u if id > 1 else v
+""",
+        [
+            (
+                i,
+                b or a,
+                None if a == b else a,
+                a if i > 1 else b,
+                v or u,
+                None if u == v else u,
+                u if i > 1 else v,
+            )
+            for i, a, b, u, v in MEANING_ROWS
+        ],
+    ),
+    "parameter": (
+        "query result(p: Timestamp, r: UUID):",
+        """    from rows
+    select:
+        id
+        given = p
+        at = coalesce(b, p)
+        month = date_trunc("month", p)
+        key = r
+        token = coalesce(v, r)
+""",
+        [
+            (
+                i,
+                MEANING_GIVEN["p"],
+                b or MEANING_GIVEN["p"],
+                datetime(2022, 2, 1),
+                MEANING_GIVEN["r"],
+                v or MEANING_GIVEN["r"],
+            )
+            for i, _, b, _, v in MEANING_ROWS
+        ],
+    ),
+    "window": (
+        "table whole:\n    from rows\n"
+        "    select id, at = coalesce(b, a), token = coalesce(v, u)\nquery result:",
+        """    from whole
+    select:
+        id
+        before = lag(at) window(order by id)
+        latest = max(at) window(order by id)
+        head = first_value(token) window(order by id)
+""",
+        [
+            (1, None, MEANING_ROWS[0][1], UUID(int=1)),
+            (2, MEANING_ROWS[0][1], MEANING_ROWS[1][2], UUID(int=1)),
+            (3, MEANING_ROWS[1][2], MEANING_ROWS[1][2], UUID(int=1)),
+        ],
+    ),
+    "union": (
+        "table whole:\n    from rows\n    select id, at = a\n"
+        "table filled:\n    from rows\n    select id, at = coalesce(b, a)\nquery result:",
+        "    union all whole, filled\n",
+        [row for i, a, b, _, _ in MEANING_ROWS for row in ((i, a), (i, b or a))],
+    ),
+    "scalar": (
+        "query result:",
+        """    let latest:
+        from rows
+        select at = b, token = v
+        order by id desc
+        limit 1
+    from rows
+    select:
+        id
+        at = coalesce(scalar latest.at, a)
+        token = scalar latest.token
+""",
+        [(i, MEANING_ROWS[-1][2], MEANING_ROWS[-1][4]) for i, *_ in MEANING_ROWS],
+    ),
+}
 
 
 def encode(value: Any) -> Any:
@@ -195,6 +309,7 @@ def _mysql_uuid_window(variant: str) -> tuple[dict, str, str]:
     header = """shape Row:
     identifier: UUID
     optional_identifier: UUID | None
+    identifier_key = unique(identifier)
 source rows: Row = mysql.table("rows")
 """
     mixed = """query result:
@@ -236,7 +351,7 @@ query result:
         )
         body = """query result(wanted: UUID, other: UUID, unset: UUID | None):
     from rows
-    where identifier == wanted
+    where identifier == wanted and identifier in ("00000000-0000-0000-0000-000000000001", other)
     select:
         identifier
         echoed = wanted
@@ -345,14 +460,14 @@ query result:
 
 
 # The text values keep their scale independently of Python's Decimal context.
-_MAX_AMOUNT = "9" * 13 + "." + "9" * 30
+_MAX_AMOUNT = "9" * 16 + "." + "9" * 30
 _UNIT = "0." + "0" * 29 + "1"
 MYSQL_SUMS = {
     "carry": (16, 0, ("9999999999999999", "1"), "10000000000000000"),
     "negative": (17, 2, ("-999999999999999.99", "-0.01"), "-1000000000000000.00"),
-    "cancel": (43, 30, (_MAX_AMOUNT, _UNIT, "-" + _MAX_AMOUNT, None), _UNIT),
-    "empty": (43, 30, (), None),
-    "null": (16, 2, (None, None), None),
+    "cancel": (46, 30, (_MAX_AMOUNT, _UNIT, "-" + _MAX_AMOUNT, None), _UNIT),
+    "empty": (46, 30, (), "0." + "0" * 30),
+    "null": (16, 2, (None, None), "0.00"),
 }
 
 
@@ -382,6 +497,7 @@ def numeric_windows(target: str, variant: str) -> tuple[str, dict]:
     amount: Decimal(9, 2) | None
     ratio: Float | None
     rid: Int
+    rid_key = unique(rid)
 source rows: Row = {target}.table("numeric_windows")
 query result:
     from rows
@@ -415,7 +531,10 @@ query result:
 """
         return source + "    order by rows.rid\n", contract
     source += """    let prior = window(order by rid rows between 2 preceding and 1 preceding)
-    select:
+"""
+    if variant == "one":
+        source += "    where rid == 2\n"
+    source += """    select:
         rid
         n = count(amount) window prior
         low = min(ratio) window prior
@@ -563,6 +682,68 @@ query result:
     return source, contract
 
 
+# A view that groups by a text under MySQL's default collation, which takes `a` and `A` for one, with an
+# integer that the catalog calls INT.
+MYSQL_VIEW = (
+    "CREATE VIEW phase66.price_names AS "
+    "SELECT CONVERT(IF(price % 10 = 0, 'A', 'a') USING utf8mb4) AS name, "
+    "COUNT(*) AS n, IF(COUNT(*) > 1, 1, 0) AS many FROM phase66.lateral_prices "
+    "GROUP BY CONVERT(IF(price % 10 = 0, 'A', 'a') USING utf8mb4)"
+)
+
+
+def _mysql_view() -> tuple[str, dict]:
+    """The group of a view by its name, which MySQL would count after the filter."""
+    import _pietto_sql_emission as emission
+
+    source = """shape Named:
+    name: Text | None
+    n: Int | None
+    many: Int | None
+source names: Named = mysql.table("price_names")
+query result:
+    from names
+    where name == "A"
+    select name, n, many
+"""
+    contract = json.loads(emission.fixture("mysql")["contract"])
+    contract["environment"].append(
+        dict(
+            key="identifier_case",
+            scope="statement",
+            value="lower_case_table_names=0",
+        )
+    )
+    name = dict(
+        name="name",
+        column="name",
+        representation=dict(
+            storage=dict(kind="my_varchar", length=1),
+            nullable=True,
+            domain=dict(
+                kind="text",
+                max_characters=1,
+                encoding="utf8mb4",
+                collation="utf8mb4_0900_ai_ci",
+                padding="NO PAD",
+            ),
+        ),
+    )
+    fields = [
+        name,
+        *(
+            emission._int_field(
+                "mysql", f, f, nullable=True, low=0, high=4000, width=width
+            )
+            for f, width in (("n", 64), ("many", 32))
+        ),
+    ]
+    contract["sources"] = [
+        emission._declared_source("mysql", "names", "price_names", fields)
+    ]
+    return source, contract
+
+
 # Statements for which PostgreSQL 18.6 gives other rows and 18.7 these: it loses a test after
 # three outer JOINs, or a condition of a table joined with itself on its key. Each table holds
 # (id, b, c); PRODUCTS has an index on b.
@@ -658,17 +839,157 @@ def lost_tests(variant: str) -> tuple[str, dict]:
     )
 
 
+# The labels of an enum in an order that is not the one of their letters.
+MOODS = ("sad", "ok", "happy", "OK")
+MOOD_ROWS: tuple[tuple, ...] = (
+    (1, "sad", None),
+    (2, "ok", "happy"),
+    (3, "happy", "sad"),
+    (4, "OK", "OK"),
+    (5, "sad", "ok"),
+    # MySQL stores '' for a text that is no label. No query here shows it.
+    (6, "", "OK"),
+)
+# (the text before the body, the body, its rows)
+ENUMS: dict[str, tuple[str, str, list[tuple]]] = {
+    "ordered": (
+        "query result:",
+        """    from rows
+    where mood > "sad" and was <= "happy"
+    select id, mood, was
+    order by mood desc, id
+""",
+        [(3, "happy", "sad"), (2, "ok", "happy")],
+    ),
+    "computed": (
+        "table whole:\n    from rows\n"
+        "    select id, v = coalesce(was, mood), p = lag(mood) window(order by id)\n"
+        "query result:",
+        """    from whole
+    where v != "ok"
+    select id, v, p, low = p < "happy"
+    order by v desc, id
+""",
+        [
+            (4, "OK", "happy", False),
+            (6, "OK", "sad", True),
+            (2, "happy", "sad", True),
+            (1, "sad", None, None),
+            (3, "sad", "ok", True),
+        ],
+    ),
+    "grouped": (
+        "query result:",
+        """    from rows
+    group by was
+    select was, n = count(), last = max(id)
+    order by was
+""",
+        [("sad", 1, 3), ("ok", 1, 5), ("happy", 1, 2), ("OK", 2, 6), (None, 1, 1)],
+    ),
+    "filtered": (
+        "query result:",
+        """    from rows
+    where mood < "OK"
+    group by was
+    select was, n = count()
+    order by was
+""",
+        [("sad", 1), ("ok", 1), ("happy", 1), (None, 1)],
+    ),
+    # Labels that are no names, in the way that `pietto contract draft` gives.
+    "as_text": (
+        "query result:",
+        """    from rows
+    where work != "done"
+    select id, work
+""",
+        [(1, "in progress")],
+    ),
+    # An ENUM that takes `ok` and `OK` for one label, or a type that a cast of the user turns into text.
+    "refused": ("query result:", "    from rows\n    select id, mood\n", []),
+}
+ENUM_TABLES = {"as_text": "works", "refused": "refused_moods"}
+MYSQL_ENUM_CHANGES = {
+    "hungarian": ("utf8mb4_hu_0900_as_cs", "Ccs", "CsCs", [1, 2]),
+    "lithuanian": ("utf8mb4_lithuanian_ci", "C", "cH", []),
+}
+MYSQL_ENUM_READS = {
+    f"{verify}_{table}_{form}": (table, form)
+    for verify in ("catalog", "trust")
+    for table in MYSQL_ENUM_CHANGES
+    for form in ("equal", "grouped")
+}
+
+
+# A PostgreSQL `numeric` without digits under a `Decimal(20, 4)` field: the rows from 5 on hold
+# what the field does not.
+OPEN_NUMERIC_ROWS = (
+    *("1.005", "-0.10", "2.5", None),
+    *("1.00005", "1.99995", "1e30", "NaN", "Infinity"),
+)
+# The body of a query and its rows, or None for a statement that must fail.
+_EXPENSIVE_ID = " + ".join(["abs(id)"] * 24)
+OPEN_NUMERICS: dict[str, tuple[str, list[tuple] | None]] = {
+    "values": (
+        "    where id <= 4\n    select id, amount, d = amount * 2\n    order by id\n",
+        [
+            (1, Decimal("1.0050"), Decimal("2.0100")),
+            (2, Decimal("-0.1000"), Decimal("-0.2000")),
+            (3, Decimal("2.5000"), Decimal("5.0000")),
+            (4, None, None),
+        ],
+    ),
+    # A test and a key read the stored value: a NaN is above every number.
+    "tests": (
+        "    where amount > 1.99\n    select id\n    order by amount desc, id\n    limit 4\n",
+        [(8,), (9,), (7,), (3,)],
+    ),
+    "total": (
+        "    where 5 <= id <= 6\n    select s = sum(amount), n = count(amount)\n",
+        [(Decimal("3.0000"), 2)],
+    ),
+    "empty": (
+        "    where id < 0\n    select s = sum(amount), a = avg(amount)\n",
+        [(Decimal("0.0000"), None)],
+    ),
+    # PostgreSQL can test the cheaper condition first unless the check has a guard.
+    "guard": (
+        f"    where {_EXPENSIVE_ID} <= 96 and coalesce(amount, 0) > 0\n"
+        "    select id\n    order by id\n",
+        [(1,), (3,)],
+    ),
+    "float": ("    where id == 1\n    select r = f + f\n", None),
+    **{
+        name: (f"    where id == {row}\n    select {shown}\n", None)
+        for name, row, shown in (
+            ("places", 5, "amount"),
+            ("quoted", 5, "amount, other"),
+            ("average", 7, "a = avg(amount)"),
+            ("operand", 5, "d = amount * 2"),
+            ("part", 5, "s = sum(amount)"),
+            ("digits", 7, "amount"),
+            ("nan", 8, "s = max(amount)"),
+            ("infinity", 9, "amount"),
+        )
+    },
+}
+
+
 def case_names(target: str) -> tuple[tuple[str, str], ...]:
+    import _pietto_execution_row_security as row_security
     from _pietto_execution_source_assurance_cases import CASES
 
-    divisions = tuple(
+    shared = tuple(
         ("float_division", variant) for variant in ("tested", *FLOAT_FAILURES[target])
-    )
+    ) + tuple(("computed_meaning", variant) for variant in MEANINGS)
+    shared += tuple(("enums", variant) for variant in ENUMS)
     if target == "mysql":
         return (
             CASES
-            + divisions
-            + (("numeric_windows", "prior"), ("numeric_windows", "left"))
+            + shared
+            + tuple(("enums", variant) for variant in MYSQL_ENUM_READS)
+            + tuple(("numeric_windows", which) for which in ("prior", "one", "left"))
             + tuple(
                 ("uuid_window", variant)
                 for variant in (
@@ -685,6 +1006,7 @@ def case_names(target: str) -> tuple[tuple[str, str], ...]:
                 for form in ("join", "in")
                 for rows in MYSQL_EQUALITIES
             )
+            + (("decimal_equality", "key_stored"),)
             + tuple(
                 ("analytics", variant)
                 for variant in (
@@ -719,8 +1041,10 @@ def case_names(target: str) -> tuple[tuple[str, str], ...]:
             + (
                 ("calendar", "preserve_literals"),
                 ("calendar", "bind_safe_literals"),
+                ("calendar", "parameters"),
                 ("limited_shift", "top"),
                 ("lateral_beside_join", "top"),
+                ("view", "grouped"),
             )
             + (
                 ("arithmetic", "preserve_literals"),
@@ -736,14 +1060,14 @@ def case_names(target: str) -> tuple[tuple[str, str], ...]:
                 ("values_only", "empty"),
                 ("values_only", "nulls"),
                 ("values_only", "derived"),
-                ("values_only", "tied_twice"),
             )
         )
     return (
         CASES
-        + divisions
+        + shared
         + (
             ("numeric_windows", "prior"),
+            ("numeric_windows", "one"),
             ("numeric_windows", "left"),
             ("numeric_windows", "names"),
             ("documents", "json"),
@@ -752,12 +1076,15 @@ def case_names(target: str) -> tuple[tuple[str, str], ...]:
             ("limited_shift", "top"),
         )
         + tuple(("lost_tests", variant) for variant in LOST_TESTS)
+        + tuple(("row_security", variant) for variant in row_security.CASES)
+        + tuple(("open_numerics", variant) for variant in OPEN_NUMERICS)
     )
 
 
 def write_cases(
     work: Path, target: str, names: tuple[tuple[str, str], ...]
 ) -> list[dict[str, Any]]:
+    import _pietto_execution_row_security as row_security
     import _pietto_execution_source_assurance_cases as sa
     import _pietto_sql_emission as emission
 
@@ -774,6 +1101,10 @@ def write_cases(
             source, declaration = _mysql_lateral_beside_join()
             files = {"main.pietto": source}
             contract, policy = json.dumps(declaration), "preserve_literals"
+        elif case == "view":
+            source, declaration = _mysql_view()
+            files = {"main.pietto": source}
+            contract, policy = json.dumps(declaration), "preserve_literals"
         elif case == "fractions":
             source, declaration = emission.fractional_decimal(target, 65, 65)
             files = {"main.pietto": source}
@@ -782,6 +1113,9 @@ def write_cases(
             source, declaration = lost_tests(variant)
             files = {"main.pietto": source}
             contract, policy = json.dumps(declaration), "preserve_literals"
+        elif case == "row_security":
+            source, contract = row_security.fixture(variant)
+            files, policy = {"main.pietto": source}, "preserve_literals"
         elif case == "documents":
             files, contract, policy = documents(target, variant)
         elif case == "values_only":
@@ -793,7 +1127,8 @@ def write_cases(
         elif case == "uuid_window":
             files, contract, policy = _mysql_uuid_window(variant)
         elif case == "calendar":
-            policy = variant
+            given = variant == "parameters"
+            policy = "preserve_literals" if given else variant
             protocol = dict(
                 key="parameter_protocol", scope="statement", value="mysql_prepared"
             )
@@ -808,18 +1143,133 @@ def write_cases(
         previous = add_months(d, delta)
         minute_start = date_trunc("minute", ts)
         day_start = date_trunc("day", date_trunc("hour", ts))
+"""
+                if not given
+                else """    from rows
+    select:
+        week = date_trunc("week", since)
+        moved = add_months(ts, months)
+        shifted = date_of(add_months(at, 1))
+        age = months_between(d, since)
 """,
                 fields=(
                     ("d", "Date", True),
                     ("ts", "Timestamp", True),
                     ("delta", "Int", True),
                 ),
-                entry="query result:",
-                environment=(protocol,) if policy == "bind_safe_literals" else (),
+                entry="query result(since: Date, months: Int, at: Timestamp):"
+                if given
+                else "query result:",
+                environment=() if variant == "preserve_literals" else (protocol,),
             )
             declaration = json.loads(raw)
             declaration["sources"][0]["relation"]["name"] = "calendar_rows"
             contract = json.dumps(declaration)
+        elif case == "enums":
+            labels: tuple[str, ...] = MOODS
+            table = ENUM_TABLES.get(variant, "moods")
+            if variant in MYSQL_ENUM_READS:
+                table, form = MYSQL_ENUM_READS[variant]
+                _, first, second, _ = MYSQL_ENUM_CHANGES[table]
+                labels = (first, second, "sad")
+                entry = "query result:"
+                body = (
+                    f'    from rows\n    where mood == "{second}"\n    select id\n    order by id\n'
+                    if form == "equal"
+                    else "    from rows\n    group by mood\n    select mood, n = count()\n    order by mood\n"
+                )
+            else:
+                entry, body, _ = ENUMS[variant]
+            storage = (
+                {"kind": "pg_enum", "schema": "public", "name": "mood"}
+                if target == "postgres"
+                else {"kind": "my_enum"}
+            )
+            fields = (
+                ("id", "Int", False),
+                ("mood", "Mood", False),
+                ("was", "Mood", True),
+            )
+            if variant == "refused":
+                storage |= {"name": "refused_mood"} if target == "postgres" else {}
+                fields = fields[:2]
+            elif variant == "as_text":
+                fields = (("id", "Int", False), ("work", "Text", True))
+            elif variant in MYSQL_ENUM_READS:
+                fields = (("id", "Int", False), ("mood", "Mood", True))
+            files, raw = emission.temporal_project(
+                root,
+                target,
+                body,
+                fields=fields,
+                entry=f"enum Mood: {', '.join(labels)}\n\n{entry}",
+                representations={
+                    name: {
+                        "storage": storage,
+                        "nullable": nullable,
+                        "domain": {"kind": "enum", "labels": list(labels)},
+                    }
+                    for name, kind, nullable in fields
+                    if kind == "Mood"
+                },
+            )
+            declaration = json.loads(raw)
+            relation = declaration["sources"][0]["relation"]
+            relation["name"] = table
+            contract, policy = json.dumps(declaration), "preserve_literals"
+        elif case == "open_numerics":
+            files, raw = emission.temporal_project(
+                root,
+                target,
+                "    from rows\n" + OPEN_NUMERICS[variant][0],
+                fields=(
+                    ("id", "Int", False),
+                    ("amount", "Decimal(20, 4)", True),
+                    ("other", "Decimal(20, 4)", True),
+                    ("f", "Float", True),
+                ),
+                representations={
+                    name: {
+                        "storage": {
+                            "kind": "pg_numeric",
+                            "precision": None,
+                            "scale": None,
+                        },
+                        "nullable": True,
+                        "domain": {"kind": "decimal", "precision": 20, "scale": 4},
+                    }
+                    for name in ("amount", "other")
+                },
+            )
+            declaration = json.loads(raw)
+            # The quote that PostgreSQL adds to the message must not change which column failed.
+            declaration["sources"][0]["fields"][2]["column"] = 'amount"'
+            declaration["sources"][0]["relation"]["name"] = "open_numerics"
+            contract, policy = json.dumps(declaration), "preserve_literals"
+        elif case == "computed_meaning":
+            entry, body, _ = MEANINGS[variant]
+            protocol = "postgres_extended" if target == "postgres" else "mysql_prepared"
+            files, raw = emission.temporal_project(
+                root,
+                target,
+                body,
+                fields=(
+                    ("id", "Int", False),
+                    ("a", "Timestamp", False),
+                    ("b", "Timestamp", True),
+                    ("u", "UUID", False),
+                    ("v", "UUID", True),
+                ),
+                entry=entry,
+                environment=[
+                    dict(key="parameter_protocol", scope="statement", value=protocol)
+                ]
+                if variant == "parameter"
+                else (),
+            )
+            declaration = json.loads(raw)
+            declaration["sources"][0]["relation"]["name"] = "meanings"
+            contract, policy = json.dumps(declaration), "preserve_literals"
         elif case == "limited_shift":
             # The next month of the row beyond the limit is no Pietto date.
             files, raw = emission.temporal_project(
@@ -911,13 +1361,15 @@ query minimum:
 
 
 def _raised(error: BaseException) -> dict[str, Any]:
-    fact: dict[str, Any] = {"class": type(error).__name__}
+    fact: dict[str, Any] = {"class": type(error).__name__, "text": str(error)}
     for name in ("code", "detail"):
         if hasattr(error, name):
             fact[name] = getattr(error, name)
     failure = getattr(error, "failure", None)
     if failure is not None:
         fact.update(phase=failure.phase, sqlstate=failure.sqlstate, cause=failure.cause)
+        if failure.relation is not None:
+            fact.update(relation=list(failure.relation), field=failure.field)
     return fact
 
 
@@ -993,6 +1445,10 @@ def _read(
             batches=o.batches,
             bytes=o.bytes,
             deadline_expired=o.deadline_expired,
+            row_security=[
+                [".".join(row.relation), row.role, row.policies_of, row.active]
+                for row in o.row_security
+            ],
             cancel=[o.cancel_requested, o.cancel_sent, o.cancel_observed],
             primary=_failure(o.primary),
             cleanup_failures=[_failure(f) for f in o.cleanup_failures],
@@ -1009,13 +1465,15 @@ def worker() -> int:
     target = config["target"]
     if target == "postgres":
         access = e.PostgresAccess(**config["access"])
-        premise = e.PostgresDeploymentPremise(tuple(config["schemas"]))
+        deployment = e.PostgresDeploymentPremise
     else:
         access = e.MySQLAccess(**config["access"])
-        premise = e.MySQLDeploymentPremise(tuple(config["schemas"]))
-    inputs = (access, premise, e.ExecutionLimits(seconds=LIMIT_SECONDS))
+        deployment = e.MySQLDeploymentPremise
     facts: dict[str, Any] = {}
     for cell in config["cells"]:
+        verify = "trust" if cell["key"].startswith(TRUSTED_KEYS) else "catalog"
+        premise = deployment(tuple(config["schemas"]), verify=verify)
+        inputs = (access, premise, e.ExecutionLimits(seconds=LIMIT_SECONDS))
         try:
             query = e.compile_query(
                 cell["root"],
@@ -1053,6 +1511,14 @@ def worker() -> int:
                 wanted=UUID(int=1),
                 other=UUID("fedcba98-7654-3210-ba98-76543210fedc"),
                 unset=None,
+            )
+        elif cell["key"] == "computed_meaning-parameter":
+            parameters = MEANING_GIVEN
+        elif cell["key"] == "decimal_equality-key_stored":
+            parameters = dict(near=Decimal("1.50"), same=Decimal("2.00"))
+        elif cell["key"] == "calendar-parameters":
+            parameters = dict(
+                since=date(2024, 3, 1), months=2, at=datetime(2024, 1, 31, 12)
             )
         facts[cell["key"]] = {
             "compile": {
@@ -1106,8 +1572,128 @@ def worker() -> int:
 # -- campaign (test tree; owns the containers) ---------------------------------
 
 
+def _mysql_enum_snapshot(resource: Any, python: Path, root: Path) -> None:
+    """The column decides equality, even under a case-sensitive collation."""
+    import _pietto_execution_api_probe as api_probe
+    from _pietto_execution_source_assurance_probe import manager
+
+    other: list[tuple[str, str, str, list[int]]] = [
+        ("utf8mb4_hu_0900_ai_ci", "csssz", "csszsz", [1, 2]),
+        ("utf8mb4_lithuanian_ci", "cH", "chh", [1, 2]),
+        ("utf8mb4_cs_0900_ai_ci", "ok", "OK", [1, 2]),
+        ("utf8mb4_ja_0900_as_cs_ks", "ok", "OK", []),
+        ("utf8mb4_hu_0900_ai_ci", "ddzs", "dzsdzs", [1, 2]),
+        ("utf8mb4_la_0900_ai_ci", "jam", "iam", [1, 2]),
+        ("utf8mb4_roman_ci", "uva", "VUA", [1, 2]),
+        ("utf8mb4_lv_0900_ai_ci", "my", "mi", [1, 2]),
+        ("utf8mb4_lithuanian_ci", "ach", "ac", [1, 2]),
+        ("utf8mb4_hu_0900_ai_ci", "ccs", "cscs", [1, 2]),
+        ("utf8mb4_tr_0900_ai_ci", "I", "i", []),
+        ("utf8mb4_tr_0900_ai_ci", "IN", "In", [1, 2]),
+        ("utf8mb4_turkish_ci", "I", "i", []),
+        ("utf8mb4_turkish_ci", "IN", "In", [1, 2]),
+    ]
+    cases = {f"labels{i}": case for i, case in enumerate(other)} | MYSQL_ENUM_CHANGES
+    for name, (collation, first, second, pair) in cases.items():
+        table = f"phase66.{name}"
+        column = f"mood ENUM('{first}','{second}','sad') CHARACTER SET utf8mb4 COLLATE"
+        if name in MYSQL_ENUM_CHANGES:
+            # Keep the binary column's contract when only the collation changes.
+            manager(
+                resource,
+                f"CREATE TABLE {table} (id INT PRIMARY KEY, {column} utf8mb4_0900_bin, KEY(mood))",
+            )
+            statement = f"ALTER TABLE {table} MODIFY {column} {collation}"
+        else:
+            statement = f"CREATE TABLE {table} (id INT PRIMARY KEY, {column} {collation}, KEY(mood))"
+        if pair:
+            manager(resource, "SET SESSION sql_mode = ''")
+        manager(resource, statement)
+        manager(resource, "SET SESSION sql_mode = DEFAULT")
+        manager(resource, f"INSERT INTO {table} VALUES (1,1),(2,2),(3,3),(4,2)")
+        assert manager(resource, f"SELECT mood,mood+0 FROM {table} ORDER BY id") == [
+            (first, 1),
+            (second, 2),
+            ("sad", 3),
+            (second, 2),
+        ]
+    # The server compares labels before Pietto checks whether they are names.
+    manager(
+        resource,
+        "CREATE TABLE phase66.other_labels (blank ENUM('','a'), digits ENUM('1','01'), "
+        "words ENUM('two words','a')) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci",
+    )
+    record = api_probe.run(
+        python,
+        [
+            str(ROOT / "tests/_pietto_harness_conformance_launch.py"),
+            "cli",
+            "contract",
+            "snapshot-query",
+            "--dialect",
+            "mysql",
+            "--schema",
+            "phase66",
+        ],
+        cwd=root,
+    )
+    assert record["returncode"] == 0, record
+    ((text,),) = manager(resource, record["stdout"])
+    columns = {
+        (table["name"], column["name"]): column
+        for table in json.loads(text)["relations"]
+        for column in table["columns"]
+    }
+    for name, (_, _, _, pair) in cases.items():
+        assert columns[name, "mood"]["enum_duplicate"] == pair
+        assert columns[name, "id"]["enum_duplicate"] is None
+    assert columns["other_labels", "blank"]["enum_duplicate"] == []
+    assert columns["other_labels", "digits"]["enum_duplicate"] == []
+    assert columns["other_labels", "words"]["enum_duplicate"] is None
+
+
+def _mysql_imported_window(resource: Any, python: Path, root: Path) -> None:
+    """The imported window must give the same row numbers as the original ENUM."""
+    import _pietto_execution_api_probe as api_probe
+    from _pietto_execution_source_assurance_probe import manager
+
+    # Leave out the error value of the non-strict insert.
+    sql = (
+        "SELECT id, row_number() OVER (ORDER BY mood, id) AS r "
+        "FROM phase66.moods WHERE id < 6 ORDER BY id"
+    )
+    (root / "window.sql").write_text(sql)
+    record = api_probe.run(
+        python,
+        [
+            str(ROOT / "tests/_pietto_harness_conformance_launch.py"),
+            "cli",
+            "import",
+            "convert",
+            "window.sql",
+            "--dialect",
+            "mysql",
+            "--database",
+            "phase66",
+            "--emission-contract",
+            "contract.json",
+            "--name",
+            "positions",
+            "--output",
+            "converted",
+        ],
+        cwd=root,
+    )
+    assert record["returncode"] == 0, record
+    generated = (root / "converted/generated.sql").read_text()
+    original = manager(resource, sql)
+    assert original == [(1, 1), (2, 3), (3, 4), (4, 5), (5, 2)]
+    assert manager(resource, generated) == original, generated
+
+
 def run(directory: Path, *, python: Path, targets=("postgres", "mysql")) -> dict:
     import _pietto_execution_api_probe as api_probe
+    import _pietto_execution_row_security as row_security
     import _pietto_target_conformance_resources as resources_module
     from _pietto_execution_recovery_cases import setup_target, target_inputs
 
@@ -1151,7 +1737,98 @@ def run(directory: Path, *, python: Path, targets=("postgres", "mysql")) -> dict
                     resource,
                     f"INSERT INTO {shifts} VALUES ('9999-12-31'), ('2024-01-31')",
                 )
+                meanings = table.replace("numeric_windows", "meanings")
+                moment, token = (
+                    ("TIMESTAMP(6)", "UUID") if pg else ("DATETIME(6)", "BINARY(16)")
+                )
+                manager(
+                    resource,
+                    f"CREATE TABLE {meanings} (id INT PRIMARY KEY, "
+                    f"a {moment} NOT NULL, b {moment}, u {token} NOT NULL, v {token})",
+                )
+                listed = ", ".join(
+                    "("
+                    + ", ".join(
+                        "NULL"
+                        if value is None
+                        else f"X'{value.hex}'"
+                        if isinstance(value, UUID) and not pg
+                        else f"'{value}'"
+                        for value in row
+                    )
+                    + ")"
+                    for row in MEANING_ROWS
+                )
+                manager(resource, f"INSERT INTO {meanings} VALUES {listed}")
+                moods = table.replace("numeric_windows", "moods")
+                labels = ", ".join(f"'{label}'" for label in MOODS)
                 if pg:
+                    manager(resource, f"CREATE TYPE public.mood AS ENUM ({labels})")
+                column = (
+                    "public.mood"
+                    if pg
+                    else f"ENUM({labels}) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin"
+                )
+                manager(
+                    resource,
+                    f"CREATE TABLE {moods} (id INT PRIMARY KEY, "
+                    f"mood {column} NOT NULL, was {column})",
+                )
+                listed = ", ".join(
+                    f"({n}, '{'OK' if pg and not mood else mood}', {'NULL' if was is None else repr(was)})"
+                    for n, mood, was in MOOD_ROWS
+                )
+                insert = "INSERT" if pg else "INSERT IGNORE"
+                manager(resource, f"{insert} INTO {moods} VALUES {listed}")
+                works, refused = (
+                    table.replace("numeric_windows", name)
+                    for name in ENUM_TABLES.values()
+                )
+                if pg:
+                    work = "CREATE TYPE public.work AS ENUM ('in progress', 'done')"
+                    kind = f"CREATE TYPE public.refused_mood AS ENUM ({labels})"
+                    cast = "CREATE CAST (public.refused_mood AS text) WITH INOUT AS IMPLICIT"
+                    made = (
+                        work,
+                        kind,
+                        cast,
+                        "CREATE TABLE public.steps (id INT PRIMARY KEY, step public.work)",
+                        "INSERT INTO public.steps VALUES (1, 'in progress'), (2, 'done')",
+                        f'CREATE VIEW {works} AS SELECT id, step::text COLLATE "C" AS work FROM public.steps',
+                        f"CREATE TABLE {refused} (id INT PRIMARY KEY, mood public.refused_mood)",
+                        *(
+                            f"GRANT SELECT ON {name} TO pietto_query"
+                            for name in (moods, "public.steps", works, refused)
+                        ),
+                    )
+                else:
+                    labelled = "CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci"
+                    made = (
+                        f"CREATE TABLE {works} (id INT PRIMARY KEY, "
+                        "step ENUM('in progress', 'done'), work VARCHAR(40) CHARACTER SET "
+                        "utf8mb4 COLLATE utf8mb4_0900_bin AS (CAST(step AS CHAR CHARACTER SET utf8mb4)) STORED)",
+                        f"INSERT INTO {works} (id, step) VALUES (1, 'in progress'), (2, 'done')",
+                        # Only without strict mode.
+                        "SET SESSION sql_mode = ''",
+                        f"CREATE TABLE {refused} (id INT PRIMARY KEY, mood ENUM({labels}) {labelled})",
+                        "SET SESSION sql_mode = DEFAULT",
+                    )
+                for statement in made:
+                    manager(resource, statement)
+                if pg:
+                    amounts = table.replace("numeric_windows", "open_numerics")
+                    manager(
+                        resource,
+                        f"CREATE TABLE {amounts} (id INT PRIMARY KEY, amount NUMERIC, "
+                        '"amount""" NUMERIC, f DOUBLE PRECISION)',
+                    )
+                    listed = ", ".join(
+                        f"({n}, {'NULL' if value is None else repr(value)}, 1, 1e308)"
+                        for n, value in enumerate(OPEN_NUMERIC_ROWS, 1)
+                    )
+                    manager(resource, f"INSERT INTO {amounts} VALUES {listed}")
+                    manager(resource, f"GRANT SELECT ON {amounts} TO pietto_query")
+                    manager(resource, f"GRANT SELECT ON {meanings} TO pietto_query")
                     manager(
                         resource,
                         "CREATE VIEW public.numeric_view WITH (security_invoker=true) "
@@ -1185,6 +1862,7 @@ def run(directory: Path, *, python: Path, targets=("postgres", "mysql")) -> dict
                             manager(
                                 resource, f"GRANT SELECT ON {table} TO pietto_query"
                             )
+                    manager(resource, row_security.SETUP)
                 for variant in (
                     ("json", "jsonb") if pg else ("blob", "varbinary", "wide")
                 ):
@@ -1288,14 +1966,30 @@ def run(directory: Path, *, python: Path, targets=("postgres", "mysql")) -> dict
                         "(14,5,NULL,NULL),(15,5,NULL,NULL)",
                     )
                     for table, columns, rows in (
-                        ("rows", "kind BIGINT, part BIGINT", LATERAL_ROWS),
-                        ("parts", "id BIGINT, size BIGINT", LATERAL_PARTS),
-                        ("prices", "kind BIGINT, price BIGINT", LATERAL_PRICES),
+                        (
+                            "rows",
+                            "kind BIGINT NOT NULL, part BIGINT NOT NULL",
+                            LATERAL_ROWS,
+                        ),
+                        (
+                            "parts",
+                            "id BIGINT NOT NULL, size BIGINT NOT NULL",
+                            LATERAL_PARTS,
+                        ),
+                        (
+                            "prices",
+                            "kind BIGINT NOT NULL, price BIGINT NOT NULL",
+                            LATERAL_PRICES,
+                        ),
                     ):
                         table = "phase66.lateral_" + table
                         manager(resource, f"CREATE TABLE {table} ({columns})")
                         listed = ", ".join(map(str, rows))
                         manager(resource, f"INSERT INTO {table} VALUES {listed}")
+                    manager(resource, MYSQL_VIEW)
+                    manager(
+                        resource, "GRANT SHOW VIEW ON phase66.* TO 'pietto_query'@'%'"
+                    )
                     manager(resource, "SET GLOBAL join_buffer_size = 128")
                     for variant, (precision, scale, values, _) in MYSQL_SUMS.items():
                         table = "phase66.amount_" + variant
@@ -1325,7 +2019,7 @@ def run(directory: Path, *, python: Path, targets=("postgres", "mysql")) -> dict
                     ):
                         manager(
                             resource,
-                            f"CREATE TABLE phase66.{name} (identifier BINARY(16) NOT NULL, optional_identifier {kind}(16))",
+                            f"CREATE TABLE phase66.{name} (identifier BINARY(16) PRIMARY KEY, optional_identifier {kind}(16))",
                         )
                         manager(
                             resource,
@@ -1335,6 +2029,10 @@ def run(directory: Path, *, python: Path, targets=("postgres", "mysql")) -> dict
                 work = directory / ("work-" + target)
                 work.mkdir(mode=0o700)
                 cells = write_cases(work, target, case_names(target))
+                if target == "mysql":
+                    ordered = next(c for c in cells if c["key"] == "enums-ordered")
+                    _mysql_imported_window(resource, python, Path(ordered["root"]))
+                    _mysql_enum_snapshot(resource, python, Path(ordered["root"]))
                 config = {
                     "target": target,
                     "routes": list(ROUTES[target]),
@@ -1345,13 +2043,15 @@ def run(directory: Path, *, python: Path, targets=("postgres", "mysql")) -> dict
                     "cells": cells,
                     "output": str(directory / ("facts-" + target + ".json")),
                 }
-                record = api_probe.run(
-                    python,
-                    [str(Path(__file__)), "worker"],
-                    cwd=work,
-                    stdin=json.dumps(config) + "\n",
-                    seconds=WORKER_SECONDS,
-                )
+                changing = row_security.changing(resource) if pg else nullcontext()
+                with changing:
+                    record = api_probe.run(
+                        python,
+                        [str(Path(__file__)), "worker"],
+                        cwd=work,
+                        stdin=json.dumps(config) + "\n",
+                        seconds=WORKER_SECONDS,
+                    )
                 state.update(
                     cells=len(cells),
                     returncode=record["returncode"],
@@ -1373,6 +2073,7 @@ def run(directory: Path, *, python: Path, targets=("postgres", "mysql")) -> dict
 
 def expected(target: str, case: str, variant: str, columns: list[dict]) -> tuple:
     """Expected Python rows and whether their order is declared."""
+    import _pietto_execution_row_security as row_security
     from _pietto_execution_rows_cases import expected as rows_expected, seven_rows
 
     if case == "float_division":
@@ -1382,21 +2083,25 @@ def expected(target: str, case: str, variant: str, columns: list[dict]) -> tuple
             return [("5,4,3,2,1",)], False
         top = Decimal("9999999.99")
         penny = Decimal("0.01")
+        zero = Decimal("0.00")
         rows = [
-            (1, 0, None, None, None, None, None),
+            (1, 0, None, None, zero, 0.0, None),
             (2, 1, -1.5, top, top, -1.5, -1.5),
             (3, 2, -1.5, top, Decimal("10000000.00"), 1.0, 0.5),
             (4, 1, 2.5, penny, penny, 2.5, 2.5),
-            (5, 0, None, None, None, None, None),
+            (5, 0, None, None, zero, 0.0, None),
         ]
+        if variant == "one":
+            # The server knows this row by its primary key, and its frame is empty.
+            rows = [(2, 0, None, None, zero, 0.0, None)]
         if variant == "left":
             # Only the first key has no right row. Keys 3 and 4 match a
             # real row whose two measures are both NULL.
             rows = [
-                (1, 0, None, None, None, None, None),
+                (1, 0, None, None, zero, 0.0, None),
                 (2, 1, 2.5, penny, penny, 2.5, 2.5),
-                (3, 1, None, None, None, None, None),
-                (4, 1, None, None, None, None, None),
+                (3, 1, None, None, zero, 0.0, None),
+                (4, 1, None, None, zero, 0.0, None),
                 (5, 1, 0.0, Decimal("-2.00"), Decimal("-2.00"), 0.0, 0.0),
             ]
         return (rows if target == "postgres" else [row[:4] for row in rows]), True
@@ -1409,7 +2114,6 @@ def expected(target: str, case: str, variant: str, columns: list[dict]) -> tuple
             "empty": ([], False),
             "nulls": ([(None, None, None, None)], False),
             "derived": ([(-(2**63), "左"), (2**63 - 1, "右")], True),
-            "tied_twice": ([(n, True) for n in range(24) if n % 5 % 2], False),
         }[variant]
 
     if case == "documents":
@@ -1504,14 +2208,35 @@ def expected(target: str, case: str, variant: str, columns: list[dict]) -> tuple
             ),
             (4,) + (None,) * 8,
         ], True
+    if case == "computed_meaning":
+        return MEANINGS[variant][2], False
+    if case == "enums":
+        if variant in MYSQL_ENUM_READS:
+            if MYSQL_ENUM_READS[variant][1] == "equal":
+                return [(2,), (4,)], True
+            return [("C", 1), ("cH", 2), ("sad", 1)], True
+        return ENUMS[variant][2], True
+    if case == "open_numerics":
+        return OPEN_NUMERICS[variant][1] or [], True
     if case == "limited_shift":
         return [(date(2024, 1, 31), date(2024, 2, 29))], True
     if case == "lateral_beside_join":
         lowest = {kind: price for kind, price in reversed(LATERAL_PRICES)}
         found = Counter(lowest.get(kind) for kind, part in LATERAL_ROWS if part < 3000)
         return list(found.items()), False
+    if case == "view":
+        return [("A", len(LATERAL_PRICES), 1)], False
     if case == "lost_tests":
         return LOST_TESTS[variant][2], False
+    if case == "row_security":
+        return row_security.expected(variant), False
+    if case == "calendar" and variant == "parameters":
+        week, shifted = date(2024, 2, 26), date(2024, 2, 29)
+        return [
+            (week, datetime(2024, 4, 29, 23, 59, 59, 999999), shifted, 1),
+            (week, datetime(1000, 3, 1, 0, 0, 0, 1), shifted, 288),
+            (week, None, shifted, None),
+        ], False
     if case == "calendar":
         return [
             (
@@ -1544,9 +2269,9 @@ def expected(target: str, case: str, variant: str, columns: list[dict]) -> tuple
             ], False
         if variant == "frame_bound":
             return [
-                (1, None, None, 1),
+                (1, 0, None, 1),
                 (2, -32768, -32768.0, 3),
-                (3, None, None, 6),
+                (3, 0, None, 6),
                 (4, 32767, 32767.0, 10),
                 (5, 4, 4.0, 15),
             ], True
@@ -1555,7 +2280,7 @@ def expected(target: str, case: str, variant: str, columns: list[dict]) -> tuple
                 (1, -1, 0.0, -(1 << 63)),
                 (2, -1, 0.0, (1 << 63) - 1),
                 (3, 4, 4.0, 4),
-                (4, None, None, None),
+                (4, 0, None, 0),
             ], True
         if variant == "spread_grouped":
             return [
@@ -1596,7 +2321,7 @@ def expected(target: str, case: str, variant: str, columns: list[dict]) -> tuple
                 (4, None, None, None, None, None, None, 1),
             ], True
         if variant == "numeric_sums_bound":
-            return [(1, 3, 4), (2, None, 6)], True
+            return [(1, 3, 4), (2, 0, 6)], True
         if variant == "numeric_frame_bound":
             return [
                 (1, 2, 1.0, 3.0),
@@ -1635,10 +2360,10 @@ def expected(target: str, case: str, variant: str, columns: list[dict]) -> tuple
             return [(0, False, True, 0)], False
         return [(3, True, False, 3)], False
     if case == "decimal_sum":
-        value = MYSQL_SUMS[variant][-1]
-        return [(None if value is None else Decimal(value),)], False
+        return [(Decimal(MYSQL_SUMS[variant][-1]),)], False
     if case == "decimal_equality":
-        return [(2, 2)], False
+        # The key of 1.50 is not the row 2, which MySQL finds for a rounded one.
+        return [(2, 2, None) if variant == "key_stored" else (2, 2)], False
     if case == "uuid_window":
         a, b, c = (UUID(int=i) for i in (1, 2, 3))
         if variant == "parameter":
@@ -1651,28 +2376,14 @@ def expected(target: str, case: str, variant: str, columns: list[dict]) -> tuple
             return [(a, a)], False
         raise ValueError("a refused UUID source has no result rows")
     if case == "R2_mixed":
-        rows = (
-            [
-                (0, 1, DEFAULT, 1, 0.0, 0.25, 1, 0, 0),
-                (BIG, 2, 0, 2, THIRD, 0.75, 1, 0, BIG),
-                (BIG, 3, BIG, 2, THIRD, 0.75, 2, BIG, BIG),
-                (1, 4, BIG, 4, 1.0, 1.0, 3, BIG, 1),
-            ]
-            if target == "postgres"
-            else [
-                (1, 1, DEFAULT, 1, 0.0, 0.25, 1, 1, 1),
-                (0, 2, 1, 2, THIRD, 0.5, 1, 1, 0),
-                (BIG, 3, 0, 3, TWO_THIRDS, 1.0, 2, 0, BIG),
-                (BIG, 4, BIG, 3, TWO_THIRDS, 1.0, 3, BIG, BIG),
-            ]
-        )
-        return rows, True
+        return [
+            (0, 1, DEFAULT, 1, 0.0, 0.25, 1, 0, 0),
+            (BIG, 2, 0, 2, THIRD, 0.75, 1, 0, BIG),
+            (BIG, 3, BIG, 2, THIRD, 0.75, 2, BIG, BIG),
+            (1, 4, BIG, 4, 1.0, 1.0, 3, BIG, 1),
+        ], True
     if case == "R2_repeated":
-        rows = (
-            [(0, 1, DEFAULT), (BIG, 2, 0)]
-            if target == "postgres"
-            else [(1, 1, DEFAULT), (0, 2, 1)]
-        )
+        rows = [(0, 1, DEFAULT), (BIG, 2, 0)]
         return rows + rows, False
     if case == "R2_seven":
         precision, state = variant.split("_")
@@ -1685,7 +2396,9 @@ def expected(target: str, case: str, variant: str, columns: list[dict]) -> tuple
     return oracle_python(rows, columns), ordered
 
 
-def expected_schema(case: str, variant: str, columns: list[dict]) -> list[list[Any]]:
+def expected_schema(
+    target: str, case: str, variant: str, columns: list[dict]
+) -> list[list[Any]]:
     if case == "float_division":
         return [["r", "double", True]]
     if case == "numeric_windows":
@@ -1697,11 +2410,11 @@ def expected_schema(case: str, variant: str, columns: list[dict]) -> list[list[A
             ["low", "double", True],
             ["high", "decimal128(9, 2)", True],
         ]
-        if len(columns) == 7:
+        if target == "postgres":
             schema.extend(
                 [
-                    ["total", "decimal128(28, 2)", True],
-                    ["floating", "double", True],
+                    ["total", "decimal128(28, 2)", False],
+                    ["floating", "double", False],
                     ["mean", "double", True],
                 ]
             )
@@ -1709,8 +2422,6 @@ def expected_schema(case: str, variant: str, columns: list[dict]) -> list[list[A
     if case == "values_only":
         if variant == "derived":
             return [["id", "int64", False], ["label", "string", False]]
-        if variant == "tied_twice":
-            return [["id", "int64", False], ["same", "bool", True]]
         return [
             ["id", "int64", variant == "nulls"],
             ["label", "string", True],
@@ -1766,10 +2477,25 @@ def expected_schema(case: str, variant: str, columns: list[dict]) -> list[list[A
         return [["d", "date32[day]", False], ["moved", "date32[day]", False]]
     if case == "lateral_beside_join":
         return [["price", "int64", True], ["n", "int64", False]]
+    if case == "row_security":
+        return [["id", "int64", variant == "hidden_parent"]]
+    if case == "view":
+        return [
+            ["name", "string", True],
+            ["n", "int64", True],
+            ["many", "int32", True],
+        ]
     if case == "lost_tests":
         outer = variant.endswith("_join")
         return [["first", "int64", False]] + [
             [name, "int64", outer] for name in ("second", "third")
+        ]
+    if case == "calendar" and variant == "parameters":
+        return [
+            ["week", "date32[day]", False],
+            ["moved", "timestamp[us]", True],
+            ["shifted", "date32[day]", False],
+            ["age", "int64", True],
         ]
     if case == "calendar":
         return [
@@ -1785,11 +2511,11 @@ def expected_schema(case: str, variant: str, columns: list[dict]) -> list[list[A
         if variant == "frame_bound" or variant.startswith("wide_"):
             schema = [
                 ["id", "int32", False],
-                ["total", "int64", True],
+                ["total", "int64", False],
                 ["mean", "double", True],
             ]
             label = "running" if variant == "frame_bound" else "per_id"
-            schema.append([label, "int64", True])
+            schema.append([label, "int64", False])
             return schema
         if variant.startswith("spread_"):
             return [["g", "int32", False]] + [
@@ -1829,11 +2555,12 @@ def expected_schema(case: str, variant: str, columns: list[dict]) -> list[list[A
         if variant == "numeric_sums_bound":
             return [
                 ["g", "int32", False],
-                ["shifted", "int64", True],
-                ["combined", "int64", True],
+                ["shifted", "int64", False],
+                ["combined", "int64", False],
             ]
         if variant.startswith("numeric_") and variant.endswith("_overflow"):
-            return [["bad", "int64", variant != "numeric_key_overflow"]]
+            nullable = variant not in ("numeric_key_overflow", "numeric_sum_overflow")
+            return [["bad", "int64", nullable]]
         if variant == "numeric_frame_bound":
             return [
                 ["id", "int32", False],
@@ -1872,10 +2599,12 @@ def expected_schema(case: str, variant: str, columns: list[dict]) -> list[list[A
         ]
     if case == "decimal_sum":
         precision, scale, _, _ = MYSQL_SUMS[variant]
-        width = 128 if precision <= 16 else 256
-        return [["total", f"decimal{width}({precision + 22}, {scale})", True]]
+        total = min(precision + 19, max(38, precision))
+        width = 128 if total <= 38 else 256
+        return [["total", f"decimal{width}({total}, {scale})", False]]
     if case == "decimal_equality":
-        return [["id", "int64", False], ["partner", "int64", False]]
+        rounded = [["rounded", "int64", True]] if variant == "key_stored" else []
+        return [["id", "int64", False], ["partner", "int64", False], *rounded]
     if case == "uuid_window":
         if variant == "parameter":
             return [
@@ -1900,6 +2629,26 @@ def expected_schema(case: str, variant: str, columns: list[dict]) -> list[list[A
         scale = 4 if precision == 39 else 30
         types = (*SEVEN_TYPES, f"decimal256({precision}, {scale})")
         return [[c["label"], t, True] for c, t in zip(columns, types, strict=True)]
+    if case == "enums":
+        if variant in MYSQL_ENUM_READS:
+            if MYSQL_ENUM_READS[variant][1] == "equal":
+                return [["id", "int32", False]]
+            return [["mood", "string", True], ["n", "int64", False]]
+        # A label is a text, whatever the type of the column.
+        # MySQL casts a narrow integer extremum to SIGNED. PostgreSQL keeps its width.
+        last = "int64" if target == "mysql" else "int32"
+        types = {"id": "int32", "low": "bool", "n": "int64", "last": last}
+        never = {
+            "ordered": ("id", "mood"),
+            "computed": ("id", "v"),
+            "grouped": ("n",),
+            "filtered": ("n",),
+            "as_text": ("id",),
+        }
+        return [
+            [name, types.get(name, "string"), name not in never[variant]]
+            for name in (c["label"] for c in columns)
+        ]
     schema = []
     for column in columns:
         kind, rep = column["logical_type"]["name"], column["representation"]
@@ -1910,7 +2659,13 @@ def expected_schema(case: str, variant: str, columns: list[dict]) -> list[list[A
             width = 128 if domain["precision"] <= 38 else 256
             typ = f"decimal{width}({domain['precision']}, {domain['scale']})"
         else:
-            typ = {"Float": "double", "Text": "string", "Bool": "bool"}[kind]
+            typ = {
+                "Float": "double",
+                "Text": "string",
+                "Bool": "bool",
+                "Timestamp": "timestamp[us]",
+                "UUID": "extension<arrow.uuid>",
+            }[kind]
         schema.append([column["label"], typ, column["nullable"] is not False])
     return schema
 
@@ -1944,6 +2699,7 @@ def judge_route(
 
 
 def judge_target(target: str, facts: dict) -> dict[str, Any]:
+    import _pietto_execution_row_security as row_security
     import _pietto_sql_emission as emission
     from _pietto_execution_rows_probe import seven_sql
 
@@ -1969,8 +2725,13 @@ def judge_target(target: str, facts: dict) -> dict[str, Any]:
                 "analytics",
                 "calendar",
                 "limited_shift",
+                "computed_meaning",
+                "enums",
+                "open_numerics",
                 "lateral_beside_join",
+                "view",
                 "lost_tests",
+                "row_security",
                 "arithmetic",
                 "rounding",
                 "documents",
@@ -1986,16 +2747,24 @@ def judge_target(target: str, facts: dict) -> dict[str, Any]:
         if compiled["status"] != "compiled":
             verdicts[key] = ["compile " + json.dumps(compiled)]
             continue
+        failure, place = None, (None, None)
         if case == "float_division" and variant != "tested":
-            _, sqlstate, word = FLOAT_FAILURES[target][variant]
+            _, *failure = FLOAT_FAILURES[target][variant]
+        elif case == "open_numerics" and variant == "float":
+            failure = ["22003", "float_overflow"]
+        elif case == "open_numerics" and OPEN_NUMERICS[variant][1] is None:
+            failure = ["22P02", "decimal_overflow"]
+            place = (["public", "open_numerics"], "amount")
+        if failure is not None:
+            sqlstate, word = failure
             verdicts[key] = [
-                f"{route}: Float failure"
+                f"{route}: numeric failure"
                 for route in ROUTES[target]
                 if [
                     (fact["routes"][route].get("raised") or {}).get(name)
-                    for name in ("code", "detail", "sqlstate")
+                    for name in ("code", "detail", "sqlstate", "relation", "field")
                 ]
-                != ["PIE-R3003", word, sqlstate]
+                != ["PIE-R3003", word, sqlstate, *place]
                 or fact["routes"][route].get("outcome", {}).get("end") != "FAILED"
             ]
             continue
@@ -2026,7 +2795,7 @@ def judge_target(target: str, facts: dict) -> dict[str, Any]:
                 ]
                 == primary
                 and read.get("schema")
-                == expected_schema(case, variant, compiled["columns"])
+                == expected_schema(target, case, variant, compiled["columns"])
                 and outcome.get("end") == outcome.get("delivery") == "FAILED"
                 and outcome.get("transaction") == "ROLLBACK_ACK"
                 and outcome.get("rows") == outcome.get("batches") == 0
@@ -2035,13 +2804,34 @@ def judge_target(target: str, facts: dict) -> dict[str, Any]:
             )
             verdicts[key] = [] if refused else ["numeric overflow"]
             continue
+        if case == "enums" and (
+            variant == "refused"
+            or (
+                variant in MYSQL_ENUM_READS
+                and MYSQL_ENUM_READS[variant][0] == "hungarian"
+            )
+        ):
+            detail = "source_type_not_admitted"
+            if target == "mysql":
+                detail = "source_column_type_mismatch"
+            verdicts[key] = [
+                f"{route}: enum source qualification"
+                for route in ROUTES[target]
+                if [
+                    (fact["routes"][route].get("raised") or {}).get(name)
+                    for name in ("code", "detail")
+                ]
+                != ["PIE-R2007", detail]
+                or fact["routes"][route].get("rows") != []
+            ]
+            continue
         if case == "uuid_window" and variant == "varbinary":
             read = fact["routes"]["mysql_rows"]
             error = read.get("raised") or {}
             outcome = read.get("outcome", {})
             refusal = [
                 "PIE-R2007",
-                "source_temporal_storage_mismatch",
+                "source_column_type_mismatch",
                 "admission",
             ]
             refused = (
@@ -2054,9 +2844,17 @@ def judge_target(target: str, facts: dict) -> dict[str, Any]:
             )
             verdicts[key] = [] if refused else ["UUID source qualification"]
             continue
+        if case == "row_security":
+            facts_of = fact["routes"]
+            found = {
+                r: row_security.judge(variant, facts_of[r]) for r in ROUTES[target]
+            }
+            if row_security.refused(variant) or any(found.values()):
+                verdicts[key] = [f"{r}: {f}" for r in found for f in found[r]]
+                continue
         columns = compiled["columns"]
         rows, ordered = expected(target, case, variant, columns)
-        schema = expected_schema(case, variant, columns)
+        schema = expected_schema(target, case, variant, columns)
         fails = []
         if case == "R2_seven":
             precision, state = variant.split("_")

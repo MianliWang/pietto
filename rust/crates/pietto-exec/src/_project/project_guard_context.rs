@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use pietto_emit::_project::project_premise_proof::POSTGRES_COLLATIONS_SQL;
 use pietto_emit::_project::project_sql_emission_contract::BoundSource;
 use pietto_emit::_project::project_sql_emission_rows::field_realization;
 use pietto_plan::_project::project_sql_emission_parameters::{PyValue, same_value};
@@ -327,7 +328,7 @@ fn admit_source(
             return Err(value_error("GUARD_SOURCE_SCHEMA_ROWS").into());
         }
     }
-    let sql = "SELECT a.attname,c.collname FROM pg_catalog.pg_attribute AS a JOIN pg_catalog.pg_collation AS c ON c.oid=a.attcollation WHERE a.attrelid=$1::oid AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum";
+    let sql = POSTGRES_COLLATIONS_SQL;
     charge_guard(owner, sql.len() as i64 + 8)?;
     checkpoint(owner)?;
     let oid = match &descriptor[0] {
@@ -633,14 +634,8 @@ pub fn verify_guard_source_columns(
                 let Some(collation) = real.domain.get("collation") else {
                     return Err(Raised::new("KeyError", "'collation'"));
                 };
-                let found: Vec<_> = collations.iter().filter(|c| &c.0 == name).collect();
-                let same = match (&found[..], collation) {
-                    ([(_, found)], pyvalue::json::Value::Str(collation)) => {
-                        collation.as_str() == Some(found.as_str())
-                    }
-                    _ => false,
-                };
-                if !same {
+                let same = |found: &str| matches!(collation, pyvalue::json::Value::Str(c) if c.as_str() == Some(found));
+                if !collations.iter().any(|(n, found)| n == name && same(found)) {
                     return Err(value_error("GUARD_SOURCE_COLLATION"));
                 }
             }

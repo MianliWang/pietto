@@ -1,0 +1,113 @@
+shape Nation:
+    n_nationkey: Int
+    n_name: Text
+    nation_key = unique(n_nationkey)
+
+shape Customer:
+    c_custkey: Int
+    c_nationkey: Int
+    c_mktsegment: Text
+    customer_key = unique(c_custkey)
+
+shape Order:
+    o_orderkey: Int
+    o_custkey: Int
+    o_totalprice: Decimal(15, 2)
+    o_orderdate: Date
+    o_orderpriority: Text
+    order_key = unique(o_orderkey)
+
+shape Line:
+    l_orderkey: Int
+    l_linenumber: Int
+    l_quantity: Decimal(15, 2)
+    l_extendedprice: Decimal(15, 2)
+    l_discount: Decimal(15, 2)
+    l_shipmode: Text
+    line_key = unique(l_orderkey, l_linenumber)
+
+source nation: Nation = postgres.table("nation")
+source customer: Customer = postgres.table("customer")
+source orders: Order = postgres.table("orders")
+source lineitem: Line = postgres.table("lineitem")
+
+relationship LineOrder(l: Line, o: Order):
+    l.l_orderkey == o.o_orderkey
+
+relationship OrderCustomer(o: Order, c: Customer):
+    o.o_custkey == c.c_custkey
+
+relationship CustomerNation(c: Customer, n: Nation):
+    c.c_nationkey == n.n_nationkey
+
+model nation:
+    country = upper(n_name)
+
+model customer:
+    nation = nation on CustomerNation(customer, nation)
+    orders = orders on OrderCustomer(orders, customer)
+    customers = count()
+
+model orders:
+    customer = customer on OrderCustomer(orders, customer)
+    lines = lineitem on LineOrder(lines, orders)
+    order_month = date_trunc("month", o_orderdate)
+    year = year(o_orderdate)
+    segment = customer.c_mktsegment
+    order_count = count()
+    order_total = sum(o_totalprice)
+    avg_order = order_total / order_count
+    mean_price = avg(o_totalprice)
+    latest_month = max(order_month)
+    priorities = count_distinct(o_orderpriority)
+    urgent_total = sum(o.o_totalprice for o in group if o.o_orderpriority == "1-URGENT")
+    other_total = order_total - urgent_total
+    twice = 2 * other_total + order_count
+    some_urgent = any(o.o_orderpriority == "1-URGENT" for o in group)
+    spread = max(o_totalprice) - min(o_totalprice)
+    line_total = lines.line_quantity
+    order_share = order_total / total(order_total)
+
+model lineitem:
+    order = orders on LineOrder(lineitem, order)
+    ordered = order.o_orderdate
+    line_count = count()
+    line_quantity = sum(l_quantity)
+    revenue = sum(l_extendedprice * (1 - l_discount))
+
+query q_totals_by_nation:
+    from orders
+    group by customer.nation.n_name
+    select:
+        customer.nation.n_name
+        order_count
+        order_total
+        urgent_total
+        other_total
+        twice
+        latest_month
+        priorities
+
+query q_totals:
+    from orders
+    select:
+        order_count
+        order_total
+        urgent_total
+        twice
+        priorities
+
+query q_by_month:
+    from orders
+    group by order_month
+    select:
+        order_month
+        order_total
+        urgent_total
+
+query q_by_segment:
+    from orders
+    group by segment
+    select:
+        segment
+        order_total

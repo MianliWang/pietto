@@ -1,27 +1,31 @@
 //! Mirror of `pietto.semantic.null_warnings` (`src/pietto/semantic/null_warnings.py`, 363 lines; Pietto 191f0eed).
 //!
-//! Single-file warnings at tests whose SQL None handling a Python reader
+//! Warnings at tests whose SQL None handling a Python reader
 //! does not expect: PIE-S2383 (a WHERE test after a LEFT JOIN that is never
 //! True where the JOIN found no match) and PIE-S2384 (a `not in` whose left
 //! value may be None). A warning whose test holds an ERROR is not reported.
 #![allow(clippy::type_complexity)] // Python signatures kept (RS-6)
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use indexmap::IndexMap;
 use pietto_ast::ast_nodes::{
-    Ast, AuthoredJoinKind, Definition, Expr, Id, LiteralValue, MembershipExpr, NameOrDotted,
-    NodeId, Script, SourceDef,
+    Ast, AuthoredJoinKind, CapturedFieldExpr, Definition, Expr, Id, LiteralValue, MembershipExpr,
+    NodeId, Script, SelectItem, SourceDef,
 };
 use pietto_diag::errors::{Diagnostic, Severity, SourceLocation};
 
 use crate::py::{SourceDefOrTableDefOrQueryDef, TableDefOrQueryDef};
-use crate::semantic::joins::{_conjuncts, _expression_nodes, _location, _text};
+use crate::semantic::expressions::as_written;
+use crate::semantic::joins::{_conjuncts, _expression_nodes, _location};
+use crate::semantic::member_reads::is_path_join;
 use crate::semantic::model::{
     EffectiveNullability, JoinFieldRef, JoinInfo, RelationJoinsInfo, RowSchema, ValueType,
     ValueTypeKind,
 };
+use crate::semantic::relation_schemas::_projection_output_name;
+use crate::semantic::window_stages::{is_test_input, is_window_stage};
 
 /// py: `semantic/null_warnings.py:51`
 pub const _ARITHMETIC: &[&str] = &["+", "-", "*", "/", "%"];
@@ -47,18 +51,33 @@ macro_rules! of_definition {
     };
 }
 
-pub fn leaf_expr(leaf: NameOrDotted) -> Expr {
-    match leaf {
-        NameOrDotted::NameExpr(id) => Expr::NameExpr(id),
-        NameOrDotted::DottedNameExpr(id) => Expr::DottedNameExpr(id),
-    }
+/// Whether `expression` reads one field or name, as does the value that a window split writes in
+/// the place of a `let` name.
+fn is_leaf(ast: &Ast, expression: Expr) -> bool {
+    matches!(
+        expression,
+        Expr::NameExpr(_) | Expr::DottedNameExpr(_) | Expr::CapturedFieldExpr(_)
+    ) || matches!(as_written(ast, expression), Expr::NameExpr(_))
 }
 
-fn as_leaf(expression: Expr) -> Option<NameOrDotted> {
-    match expression {
-        Expr::NameExpr(id) => Some(NameOrDotted::NameExpr(id)),
-        Expr::DottedNameExpr(id) => Some(NameOrDotted::DottedNameExpr(id)),
-        _ => None,
+/// A leaf as its author wrote it: a window split qualifies the names of a relation with an
+/// `any(...)`, whose input it calls by a name that ends in `$N`.
+fn text(ast: &Ast, leaf: Expr) -> String {
+    // The check's own diagnostic pass names its group keys and drops aggregate reads.
+    if let Some(name) = crate::semantic::data_rules::grouped_column(ast, leaf) {
+        return name.to_owned();
+    }
+    match as_written(ast, leaf) {
+        Expr::NameExpr(id) => ast.get(id).name.clone(),
+        Expr::DottedNameExpr(id) => (ast.get(id).parts.iter())
+            .map(|part| match part.split_once('$') {
+                Some((name, _)) if !name.is_empty() => name,
+                _ => part,
+            })
+            .collect::<Vec<_>>()
+            .join("."),
+        Expr::CapturedFieldExpr(id) => format!("{}.{}", ast.get(id).capture, ast.get(id).field),
+        _ => String::new(),
     }
 }
 
@@ -75,6 +94,26 @@ pub fn null_warnings(
     reported: &[Arc<Diagnostic>],
 ) -> Vec<Arc<Diagnostic>> {
     let mut found: Vec<Arc<Diagnostic>> = Vec::new();
+    let joined = |definition: &TableDefOrQueryDef, leaf: Expr| {
+        let info = joins.get(definition)?;
+        let read = info.field_reads.get(&leaf)?;
+        let relation =
+            &info.inputs[usize::try_from(read.input).expect("an input ordinal")].relation;
+        let schema = match relation {
+            SourceDefOrTableDefOrQueryDef::SourceDef(id) => source_row_schemas.get(id),
+            SourceDefOrTableDefOrQueryDef::TableDef(id) => {
+                relation_row_schemas.get(&TableDefOrQueryDef::TableDef(*id))
+            }
+            SourceDefOrTableDefOrQueryDef::QueryDef(id) => {
+                relation_row_schemas.get(&TableDefOrQueryDef::QueryDef(*id))
+            }
+        };
+        let nullable = schema
+            .and_then(|schema| schema.fields.get(&read.field))
+            .is_some_and(|field| field.nullability == EffectiveNullability::Nullable);
+        Some((Arc::clone(read), nullable))
+    };
+    let mut stages = Stages::new();
     for &item in &ast.get(script).definitions {
         let definition = match item {
             Definition::TableDef(id) => TableDefOrQueryDef::TableDef(id),
@@ -88,21 +127,29 @@ pub fn null_warnings(
         if let Some(info) = info {
             found.extend(_left_join_where(ast, &definition, info));
         }
-        found.extend(_nullable_not_in(
+        found.extend(nullable_not_in(
             ast,
             &definition,
-            info,
             expression_value_types,
-            source_row_schemas,
-            relation_row_schemas,
+            &joined,
+            &mut stages,
+            &|_| true,
         ));
     }
+    without_errors(found, reported)
+}
+
+/// The `warnings` whose tests hold no ERROR among `reported`.
+pub fn without_errors(
+    warnings: Vec<Arc<Diagnostic>>,
+    reported: &[Arc<Diagnostic>],
+) -> Vec<Arc<Diagnostic>> {
     let errors: Vec<&Arc<SourceLocation>> = reported
         .iter()
         .filter(|item| item.severity == Severity::Error)
         .map(|item| &item.location)
         .collect();
-    found
+    warnings
         .into_iter()
         .filter(|item| !errors.iter().any(|error| _holds(&item.location, error)))
         .collect()
@@ -134,13 +181,12 @@ pub fn _holds(outer: &Arc<SourceLocation>, inner: &Arc<SourceLocation>) -> bool 
 /// py: `semantic/null_warnings.py:107` — the name reads that make
 /// `expression` None when one is None, in source order: the expression
 /// itself or operands of arithmetic and signs.
-pub fn _strict_leaves(ast: &Ast, expression: Expr) -> Vec<NameOrDotted> {
+pub fn _strict_leaves(ast: &Ast, expression: Expr) -> Vec<Expr> {
     let mut leaves = Vec::new();
     let mut pending = vec![expression];
     while let Some(node) = pending.pop() {
         match node {
-            Expr::NameExpr(id) => leaves.push(NameOrDotted::NameExpr(id)),
-            Expr::DottedNameExpr(id) => leaves.push(NameOrDotted::DottedNameExpr(id)),
+            _ if is_leaf(ast, node) => leaves.push(node),
             Expr::BinaryExpr(id) if _ARITHMETIC.contains(&ast.get(id).operator.as_str()) => {
                 pending.extend([ast.get(id).right, ast.get(id).left]);
             }
@@ -178,9 +224,7 @@ pub fn _match_reads(
     reads.extend(join.equalities.iter().map(|item| item.right.input));
     if let Some(on) = ast.get(join.clause).on_clause {
         for node in _expression_nodes(ast, ast.get(on).expression) {
-            if as_leaf(node).is_some()
-                && let Some(read) = info.field_reads.get(&node)
-            {
+            if let Some(read) = info.field_reads.get(&node) {
                 reads.insert(read.input);
             }
         }
@@ -188,9 +232,53 @@ pub fn _match_reads(
     reads
 }
 
+/// One JOIN of a relation, by the ordinals of its inputs.
+pub struct WarnedJoin {
+    /// Whether it is one that a path of a model stands for, which the author did not write.
+    pub of_path: bool,
+    pub kind: AuthoredJoinKind,
+    pub asof: bool,
+    pub target: i64,
+    /// The name that the relation reads the target by.
+    pub binding: String,
+    /// The inputs that its match condition reads.
+    pub reads: BTreeSet<i64>,
+}
+
 /// py: `semantic/null_warnings.py:154` — PIE-S2383 once per LEFT JOIN target
-/// that a WHERE test rejects, at the first such test in source order.
-pub fn _left_join_where(
+/// that a WHERE test rejects, at the first such test in source order. `input`
+/// is the input whose field a name reads.
+pub fn left_join_where(
+    ast: &Ast,
+    test: Expr,
+    joins: &[WarnedJoin],
+    input: &dyn Fn(Expr) -> Option<i64>,
+) -> Vec<Arc<Diagnostic>> {
+    let mut unmatched: BTreeMap<i64, &WarnedJoin> = BTreeMap::new();
+    for join in joins {
+        if join.kind == AuthoredJoinKind::Left && !join.of_path {
+            unmatched.insert(join.target, join);
+        } else if _MATCH_REQUIRING.contains(&join.kind) {
+            unmatched.retain(|target, _| !join.reads.contains(target));
+        }
+    }
+    let mut first: BTreeMap<i64, (Expr, Expr)> = BTreeMap::new();
+    for (test, leaf) in rejecting_where_reads(ast, test) {
+        if let Some(input) = input(leaf).filter(|input| unmatched.contains_key(input)) {
+            first.entry(input).or_insert((test, leaf));
+        }
+    }
+    first
+        .into_iter()
+        .map(|(target, (test, leaf))| {
+            let join = unmatched[&target];
+            left_join_where_warning(ast, test, leaf, &join.binding, join.asof)
+        })
+        .collect()
+}
+
+/// `left_join_where` of a single file's relation.
+fn _left_join_where(
     ast: &Ast,
     definition: &TableDefOrQueryDef,
     info: &Arc<RelationJoinsInfo>,
@@ -198,42 +286,26 @@ pub fn _left_join_where(
     let Some(where_clause) = of_definition!(ast, definition, |b| b.where_clause) else {
         return Vec::new();
     };
-    let mut unmatched: BTreeSet<i64> = BTreeSet::new();
-    for join in &info.joins {
-        if join.kind == AuthoredJoinKind::Left {
-            unmatched.insert(join.target_input);
-        } else if _MATCH_REQUIRING.contains(&join.kind) {
-            for read in _match_reads(ast, join, info) {
-                unmatched.remove(&read);
-            }
-        }
-    }
-    let mut first: BTreeMap<i64, (Expr, NameOrDotted)> = BTreeMap::new();
-    for (test, leaf) in rejecting_where_reads(ast, ast.get(where_clause).expression) {
-        if let Some(read) = info.field_reads.get(&leaf_expr(leaf))
-            && unmatched.contains(&read.input)
-        {
-            first.entry(read.input).or_insert((test, leaf));
-        }
-    }
-    let mut found = Vec::new();
-    for (target, (test, leaf)) in first {
-        let binding = &info.inputs[usize::try_from(target).expect("an input ordinal")].binding;
-        let asof = info
-            .joins
-            .iter()
-            .any(|join| join.target_input == target && join.latest.is_some());
-        found.push(left_join_where_warning(ast, test, leaf, binding, asof));
-    }
-    found
+    let joins: Vec<WarnedJoin> = (info.joins.iter())
+        .map(|join| WarnedJoin {
+            of_path: is_path_join(ast, join.clause),
+            kind: join.kind,
+            asof: join.latest.is_some(),
+            target: join.target_input,
+            binding: info.inputs[usize::try_from(join.target_input).expect("an input ordinal")]
+                .binding
+                .clone(),
+            reads: _match_reads(ast, join, info),
+        })
+        .collect();
+    left_join_where(ast, ast.get(where_clause).expression, &joins, &|leaf| {
+        info.field_reads.get(&leaf).map(|read| read.input)
+    })
 }
 
 /// Top-level WHERE tests and the reads that make each test never True when
 /// null. Callers resolve these occurrences against their own joined scope.
-pub fn rejecting_where_reads(
-    ast: &Ast,
-    expression: Expr,
-) -> impl Iterator<Item = (Expr, NameOrDotted)> + '_ {
+fn rejecting_where_reads(ast: &Ast, expression: Expr) -> impl Iterator<Item = (Expr, Expr)> + '_ {
     _conjuncts(ast, expression)
         .into_iter()
         .flat_map(move |test| {
@@ -244,14 +316,14 @@ pub fn rejecting_where_reads(
         })
 }
 
-pub fn left_join_where_warning(
+fn left_join_where_warning(
     ast: &Ast,
     test: Expr,
-    leaf: NameOrDotted,
+    leaf: Expr,
     binding: &str,
     asof: bool,
 ) -> Arc<Diagnostic> {
-    let text = _text(ast, leaf);
+    let text = text(ast, leaf);
     let message = if asof {
         format!(
             "`{text}` is None where `asof left join {binding}` finds no match, so this WHERE \
@@ -277,131 +349,261 @@ pub fn left_join_where_warning(
 }
 
 /// py: `semantic/null_warnings.py:209` — the row and result expressions of a
-/// relation's clauses.
-pub fn _clause_roots(ast: &Ast, definition: &TableDefOrQueryDef) -> Vec<Expr> {
+/// relation, by the clause that its author wrote each in: a window split moves an
+/// `any(...)` of the WHERE into the `on` of a JOIN.
+fn _clause_roots(ast: &Ast, definition: &TableDefOrQueryDef) -> Vec<Vec<Expr>> {
     of_definition!(ast, definition, |b| {
-        let mut roots: Vec<Expr> = Vec::new();
+        let mut roots: Vec<Vec<Expr>> = Vec::new();
         if let Some(clause) = b.let_clause {
             roots.extend(
-                ast.get(clause)
-                    .bindings
-                    .iter()
-                    .map(|binding| ast.get(*binding).expression),
+                (ast.get(clause).bindings.iter()).map(|binding| vec![ast.get(*binding).expression]),
             );
         }
-        roots.extend(
-            b.join_clauses
-                .iter()
-                .filter_map(|clause| ast.get(*clause).on_clause)
-                .map(|on| ast.get(on).expression),
-        );
+        let mut filter = Vec::new();
+        for clause in &b.join_clauses {
+            let clause = ast.get(*clause);
+            if let Some(on) = clause.on_clause.map(|on| ast.get(on).expression) {
+                if is_test_input(&clause.target_binding_name) {
+                    filter.push(on);
+                } else {
+                    roots.push(vec![on]);
+                }
+            }
+        }
         if let Some(clause) = b.where_clause {
-            roots.push(ast.get(clause).expression);
+            filter.push(ast.get(clause).expression);
         }
-        roots.extend(b.select_items.iter().map(|item| ast.get(*item).expression));
+        roots.push(filter);
+        roots.extend((b.select_items.iter()).map(|item| vec![ast.get(*item).expression]));
         if let Some(clause) = b.order_by_clause {
-            roots.extend(
-                ast.get(clause)
-                    .items
-                    .iter()
-                    .map(|item| ast.get(*item).expression),
-            );
+            roots
+                .extend((ast.get(clause).items.iter()).map(|item| vec![ast.get(*item).expression]));
         }
         roots
     })
 }
 
-/// The field a read names in `_nullable_not_in` (Python's `JoinFieldRef |
-/// str`): a JOIN read, else the last part of its text.
+/// The field that a name of a relation reads, and whether its input declares it `| None`, where
+/// the reads are known: over JOIN rows, and beside or in an `any(...)`.
+pub type JoinReads<'a> = &'a dyn Fn(&TableDefOrQueryDef, Expr) -> Option<(Arc<JoinFieldRef>, bool)>;
+
+/// The private relations that a window split wrote, by name.
+pub type Stages = HashMap<String, TableDefOrQueryDef>;
+
+/// The field a read names in `nullable_not_in` (Python's `JoinFieldRef |
+/// str`): a JOIN read, else the last part of its text; for a value that a private relation
+/// computes, that value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum ReadIdentity {
+enum ReadIdentity {
     Read(Arc<JoinFieldRef>),
     Name(String),
+    Value(Expr),
+}
+
+/// Whether `definition` holds a JOIN that its author wrote.
+fn joins(ast: &Ast, definition: &TableDefOrQueryDef) -> bool {
+    of_definition!(ast, definition, |b| (b.join_clauses.iter())
+        .any(|join| !is_test_input(&ast.get(*join).target_binding_name)))
+}
+
+/// The `let` values of `definition`, by name.
+fn let_values(ast: &Ast, definition: &TableDefOrQueryDef) -> IndexMap<String, Expr> {
+    (of_definition!(ast, definition, |b| b.let_clause).into_iter())
+        .flat_map(|clause| &ast.get(clause).bindings)
+        .map(|item| (ast.get(*item).name.clone(), ast.get(*item).expression))
+        .collect()
+}
+
+/// A relation, or a private one below it.
+struct Scope {
+    definition: TableDefOrQueryDef,
+    lets: IndexMap<String, Expr>,
+    /// What a private relation computes each output by.
+    outputs: HashMap<String, Expr>,
+}
+
+/// A read in the relation that its author wrote it in, by its place in `Reader::scopes`.
+#[derive(Clone, Copy)]
+struct ScopedRead {
+    scope: usize,
+    /// As written there.
+    leaf: Expr,
+    /// Through the `let` names there.
+    read: Expr,
+}
+
+/// The reads of one relation, as if a query that a window split wrote had stayed whole.
+struct Reader<'a> {
+    ast: &'a Ast,
+    value_types: &'a IndexMap<Expr, Arc<ValueType>>,
+    joined: JoinReads<'a>,
+    /// The relation, then each private one that it reads.
+    scopes: Vec<Scope>,
+}
+
+impl Reader<'_> {
+    /// What `leaf` of the relation at `scope` reads, or the value that a private relation
+    /// computes for it.
+    fn resolved(&self, scope: usize, leaf: Expr) -> Result<ScopedRead, (usize, Expr)> {
+        let mut found = ScopedRead {
+            scope,
+            leaf,
+            // The computed value of a `let` in its place reads that `let`.
+            read: match leaf {
+                Expr::NameExpr(_) | Expr::DottedNameExpr(_) | Expr::CapturedFieldExpr(_) => leaf,
+                _ => as_written(self.ast, leaf),
+            },
+        };
+        let mut seen: HashSet<NodeId> = HashSet::new();
+        while let Expr::NameExpr(id) = found.read
+            && seen.insert(found.read.raw())
+            && (self.joined)(&self.scopes[found.scope].definition, found.read).is_none()
+        {
+            let name = &self.ast.get(id).name;
+            if let Some(value) = self.scopes[found.scope].lets.get(name) {
+                if !is_leaf(self.ast, *value) {
+                    break;
+                }
+                found.read = *value;
+            } else if let Some(value) =
+                (self.scopes.get(found.scope + 1)).and_then(|below| below.outputs.get(name))
+            {
+                let scope = found.scope + 1;
+                if !is_leaf(self.ast, *value) {
+                    return Err((scope, *value));
+                }
+                found = ScopedRead {
+                    scope,
+                    leaf: *value,
+                    read: *value,
+                };
+            } else {
+                break;
+            }
+        }
+        Ok(found)
+    }
+
+    fn identity(&self, scope: usize, leaf: Expr) -> (usize, ReadIdentity) {
+        let found = match self.resolved(scope, leaf) {
+            Ok(found) => found,
+            Err((scope, value)) => return (scope, ReadIdentity::Value(value)),
+        };
+        let definition = &self.scopes[found.scope].definition;
+        let identity = match (self.joined)(definition, found.read) {
+            Some((read, _)) => ReadIdentity::Read(read),
+            None => ReadIdentity::Name(match found.read {
+                Expr::DottedNameExpr(id) => {
+                    self.ast.get(id).parts.last().cloned().unwrap_or_default()
+                }
+                Expr::NameExpr(id) => self.ast.get(id).name.clone(),
+                read => text(self.ast, read),
+            }),
+        };
+        (found.scope, identity)
+    }
+
+    /// The reads that make `value` None when one is None.
+    fn strict_reads(&self, scope: usize, value: Expr) -> Vec<ScopedRead> {
+        (_strict_leaves(self.ast, value).into_iter())
+            .flat_map(|leaf| match self.resolved(scope, leaf) {
+                Ok(read) => vec![read],
+                Err((scope, value)) => self.strict_reads(scope, value),
+            })
+            .collect()
+    }
+
+    /// The identity of each read in `value`.
+    fn reads_in(&self, scope: usize, value: Expr, found: &mut BTreeSet<(usize, ReadIdentity)>) {
+        for leaf in _expression_nodes(self.ast, value) {
+            if is_leaf(self.ast, leaf) {
+                found.insert(self.identity(scope, leaf));
+                if let Err((scope, value)) = self.resolved(scope, leaf) {
+                    self.reads_in(scope, value, found);
+                }
+            }
+        }
+    }
+
+    /// Whether a field that `found` reads is declared `| None`.
+    fn declared_nullable(&self, found: ScopedRead) -> bool {
+        let definition = &self.scopes[found.scope].definition;
+        match (self.joined)(definition, found.leaf) {
+            Some((_, nullable)) => nullable,
+            // Over JOIN rows a value can be None for want of a match alone.
+            None if joins(self.ast, definition)
+                && !matches!(found.leaf, Expr::CapturedFieldExpr(_)) =>
+            {
+                false
+            }
+            None => (self.value_types.get(&found.leaf))
+                .is_some_and(|value| value.nullability == EffectiveNullability::Nullable),
+        }
+    }
 }
 
 /// py: `semantic/null_warnings.py:228` — PIE-S2384 at each `not in` without a
 /// `None` option whose left value may be None because a field it reads has
 /// an input row type `| None`, unless its clause tests that field with `is
 /// None` or `is not None`, or a top-level `and` conjunct of the WHERE, also
-/// through a `let` name, tests it with `is not None`.
-pub fn _nullable_not_in(
+/// through a `let` name, tests it with `is not None`. `stages` holds the private relations below
+/// the relation and gains it where it is one, and `captured` says whether a field of the query
+/// around it counts.
+pub fn nullable_not_in(
     ast: &Ast,
     definition: &TableDefOrQueryDef,
-    info: Option<&Arc<RelationJoinsInfo>>,
     value_types: &IndexMap<Expr, Arc<ValueType>>,
-    source_row_schemas: &IndexMap<Id<SourceDef>, Arc<RowSchema>>,
-    relation_row_schemas: &IndexMap<TableDefOrQueryDef, Arc<RowSchema>>,
+    joined: JoinReads<'_>,
+    stages: &mut Stages,
+    captured: &dyn Fn(&CapturedFieldExpr) -> bool,
 ) -> Vec<Arc<Diagnostic>> {
-    let lets: IndexMap<String, Expr> = of_definition!(ast, definition, |b| b.let_clause)
-        .map(|clause| {
-            ast.get(clause)
-                .bindings
-                .iter()
-                .map(|item| (ast.get(*item).name.clone(), ast.get(*item).expression))
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let declared_nullable = |leaf: NameOrDotted| -> bool {
-        let Some(info) = info else {
-            return value_types
-                .get(&leaf_expr(leaf))
-                .is_some_and(|value| value.nullability == EffectiveNullability::Nullable);
-        };
-        let Some(read) = info.field_reads.get(&leaf_expr(leaf)) else {
-            return false;
-        };
-        let relation =
-            &info.inputs[usize::try_from(read.input).expect("an input ordinal")].relation;
-        let schema = match relation {
-            SourceDefOrTableDefOrQueryDef::SourceDef(id) => source_row_schemas.get(id),
-            SourceDefOrTableDefOrQueryDef::TableDef(id) => {
-                relation_row_schemas.get(&TableDefOrQueryDef::TableDef(*id))
-            }
-            SourceDefOrTableDefOrQueryDef::QueryDef(id) => {
-                relation_row_schemas.get(&TableDefOrQueryDef::QueryDef(*id))
-            }
-        };
-        schema
-            .and_then(|schema| schema.fields.get(&read.field))
-            .is_some_and(|field| field.nullability == EffectiveNullability::Nullable)
+    let name = of_definition!(ast, definition, |b| &b.name);
+    if is_window_stage(name) {
+        stages.insert(name.clone(), *definition);
+    }
+    let mut reader = Reader {
+        ast,
+        value_types,
+        joined,
+        scopes: Vec::new(),
     };
-
-    // The field a read names, through `let` names bound to a read.
-    let identity = |leaf: NameOrDotted| -> ReadIdentity {
-        let mut leaf = leaf;
-        let mut seen: HashSet<NodeId> = HashSet::new();
-        loop {
-            if let Some(read) = info.and_then(|info| info.field_reads.get(&leaf_expr(leaf))) {
-                return ReadIdentity::Read(read.clone());
-            }
-            let value = match leaf {
-                NameOrDotted::NameExpr(id) => lets.get(&ast.get(id).name).copied(),
-                NameOrDotted::DottedNameExpr(_) => None,
-            };
-            match value.and_then(as_leaf) {
-                Some(next) if seen.insert(leaf_expr(next).raw()) => leaf = next,
-                _ => {
-                    let text = _text(ast, leaf);
-                    let last = text.rsplit('.').next().unwrap_or_default().to_owned();
-                    return ReadIdentity::Name(last);
-                }
-            }
-        }
-    };
-
-    let guarded = where_not_none_reads(ast, definition, &lets, &identity);
+    let mut next = Some(*definition);
+    while let Some(definition) = next {
+        let (from, items) = of_definition!(ast, &definition, |b| (
+            &ast.get(b.from_clause).source_name,
+            &b.select_items
+        ));
+        let output = |item: &Id<SelectItem>| {
+            Some((
+                _projection_output_name(ast, *item)?,
+                ast.get(*item).expression,
+            ))
+        };
+        reader.scopes.push(Scope {
+            definition,
+            lets: let_values(ast, &definition),
+            outputs: items.iter().filter_map(output).collect(),
+        });
+        next = stages.get(from).copied();
+    }
+    let mut guarded = BTreeSet::new();
+    for (at, scope) in reader.scopes.iter().enumerate() {
+        guarded.extend(where_not_none_reads(
+            ast,
+            &scope.definition,
+            &scope.lets,
+            &|leaf| reader.identity(at, leaf),
+        ));
+    }
     let mut found = Vec::new();
-    for root in _clause_roots(ast, definition) {
-        let nodes = _expression_nodes(ast, root);
+    for clause in _clause_roots(ast, definition) {
+        let nodes: Vec<Expr> = (clause.into_iter())
+            .flat_map(|root| _expression_nodes(ast, root))
+            .collect();
         let mut tested = guarded.clone();
         for node in &nodes {
             if let Expr::IsNullExpr(id) = node {
-                for leaf in _expression_nodes(ast, ast.get(*id).value) {
-                    if let Some(leaf) = as_leaf(leaf) {
-                        tested.insert(identity(leaf));
-                    }
-                }
+                reader.reads_in(0, ast.get(*id).value, &mut tested);
             }
         }
         for node in &nodes {
@@ -428,17 +630,46 @@ pub fn _nullable_not_in(
             {
                 continue;
             }
-            let leaves: Vec<NameOrDotted> = _strict_leaves(ast, membership.value)
-                .into_iter()
-                .filter(|leaf| declared_nullable(*leaf))
+            let reads: Vec<ScopedRead> = (reader.strict_reads(0, membership.value).into_iter())
+                .filter(|read| match read.read {
+                    Expr::CapturedFieldExpr(id) => captured(ast.get(id)),
+                    _ => true,
+                })
+                .filter(|read| reader.declared_nullable(*read))
                 .collect();
-            if leaves.is_empty() || leaves.iter().any(|leaf| tested.contains(&identity(*leaf))) {
+            let not_none =
+                |read: &ScopedRead| tested.contains(&reader.identity(read.scope, read.leaf));
+            if reads.is_empty() || reads.iter().any(not_none) {
                 continue;
             }
+            let leaves: Vec<Expr> = reads.iter().map(|read| read.leaf).collect();
             found.push(_not_in_warning(ast, id, &leaves));
         }
     }
     found
+}
+
+/// The names that the WHERE of `definition` tests with `is not None`, through its `let` names,
+/// each as written.
+#[must_use]
+pub fn names_not_none(ast: &Ast, definition: &TableDefOrQueryDef) -> BTreeSet<String> {
+    let lets = let_values(ast, definition);
+    let reader = Reader {
+        ast,
+        value_types: &IndexMap::new(),
+        joined: &|_, _| None,
+        scopes: vec![Scope {
+            definition: *definition,
+            lets: lets.clone(),
+            outputs: HashMap::new(),
+        }],
+    };
+    where_not_none_reads(ast, definition, &lets, &|leaf| {
+        reader.resolved(0, leaf).map_or(leaf, |found| found.read)
+    })
+    .into_iter()
+    .map(|leaf| text(ast, leaf))
+    .collect()
 }
 
 /// py: `semantic/null_warnings.py:320` — the `identity` of each read that a
@@ -449,7 +680,7 @@ pub fn where_not_none_reads<T: Ord>(
     ast: &Ast,
     definition: &TableDefOrQueryDef,
     lets: &IndexMap<String, Expr>,
-    identity: &dyn Fn(NameOrDotted) -> T,
+    identity: &dyn Fn(Expr) -> T,
 ) -> BTreeSet<T> {
     let mut guarded = BTreeSet::new();
     let mut pending: Vec<Expr> = of_definition!(ast, definition, |b| b.where_clause)
@@ -461,8 +692,9 @@ pub fn where_not_none_reads<T: Ord>(
         for test in _conjuncts(ast, expression) {
             match test {
                 Expr::IsNullExpr(id) if ast.get(id).negated => {
-                    if let Some(leaf) = as_leaf(ast.get(id).value) {
-                        guarded.insert(identity(leaf));
+                    let value = ast.get(id).value;
+                    if is_leaf(ast, value) {
+                        guarded.insert(identity(value));
                     }
                 }
                 Expr::NameExpr(id) => {
@@ -481,14 +713,10 @@ pub fn where_not_none_reads<T: Ord>(
 }
 
 /// py: `semantic/null_warnings.py:347`
-pub fn _not_in_warning(
-    ast: &Ast,
-    node: Id<MembershipExpr>,
-    leaves: &[NameOrDotted],
-) -> Arc<Diagnostic> {
+pub fn _not_in_warning(ast: &Ast, node: Id<MembershipExpr>, leaves: &[Expr]) -> Arc<Diagnostic> {
     let mut names: Vec<String> = Vec::new();
     for leaf in leaves {
-        let text = _text(ast, *leaf);
+        let text = text(ast, *leaf);
         if !names.contains(&text) {
             names.push(text);
         }

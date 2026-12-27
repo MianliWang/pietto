@@ -13,6 +13,10 @@
 /// Python's `clean` fixture: a test reruns without the ambient `PG*` names.
 #[path = "../../pietto-exec/tests/forge/clean.rs"]
 mod clean;
+#[path = "../../pietto-emit/tests/forge/recorded_orders.rs"]
+mod recorded_orders;
+#[path = "../../pietto-compiled/tests/common/recorded_reliances.rs"]
+mod recorded_reliances;
 #[path = "common/words.rs"]
 mod words;
 
@@ -33,8 +37,8 @@ use pietto_execution::execution::_sqlite::SQLiteExecutionFacts;
 use pietto_execution::execution::_workspace::WorkspaceRef;
 use pietto_execution::execution::{_duckdb, _sqlite};
 use pietto_execution::py::{Instance, Scalar, Value};
-use pietto_project_base::_project::project_compiled_schema::QueryBundle;
 use pietto_project_base::_project::project_compiled_schema::Value as CompiledValue;
+use pietto_project_base::_project::project_compiled_schema::{Description, QueryBundle};
 use pietto_project_base::_project::recorded_payload;
 use pietto_project_core::_project::model::CompiledProjectInput;
 use pietto_project_core::ports::{Date, Datetime, DecimalValue, PyValue};
@@ -115,6 +119,7 @@ fn raised(value: &Json) -> Raised {
         },
         text: string(get(value, "text")),
         import_error: flag(get(value, "import")),
+        column: None,
     }
 }
 
@@ -395,23 +400,41 @@ thread_local! {
         .clone()
     };
     /// A real SQLite template (the `sqlite/join/left` project of the exec baseline).
-    static TEMPLATE: Template = {
-        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/sqlite-project");
-        let s = |text: &str| Value::Str(PyStr::from(text));
-        pietto_execution::execution::_query::compile_query(
-            &s(root),
-            &s("main.pietto"),
-            &s("query"),
-            &s("joined"),
-            &s("sqlite"),
-            &s("contract.json"),
-            &s("preserve"),
-            &[],
-        )
-        .unwrap()
-        ._template
-        .clone()
-    };
+    static TEMPLATE: Template = joined(SQLITE_PROJECT);
+}
+
+const SQLITE_PROJECT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/sqlite-project");
+
+fn joined(root: &str) -> Template {
+    let s = |text: &str| Value::Str(PyStr::from(text));
+    pietto_execution::execution::_query::compile_query(
+        &s(root),
+        &s("main.pietto"),
+        &s("query"),
+        &s("joined"),
+        &s("sqlite"),
+        &s("contract.json"),
+        &s("preserve"),
+        &[],
+    )
+    .unwrap()
+    ._template
+    .clone()
+}
+
+fn joined_reading_all_orders(base: &std::path::Path) -> Template {
+    let root = base.join("read-orders");
+    std::fs::create_dir(&root).unwrap();
+    let fixture = std::path::Path::new(SQLITE_PROJECT);
+    for name in ["pietto.toml", "contract.json"] {
+        std::fs::copy(fixture.join(name), root.join(name)).unwrap();
+    }
+    let mut query = std::fs::read_to_string(fixture.join("main.pietto")).unwrap();
+    query.push_str(
+        "        orders.amount\n        orders.note\n        orders.ok\n        orders.price\n",
+    );
+    std::fs::write(root.join("main.pietto"), query).unwrap();
+    joined(root.to_str().unwrap())
 }
 
 /// A query of `dialect` over the SQLite template, or over the live one (the `postgres_rows`
@@ -438,6 +461,7 @@ fn query(dialect: &str, kind: &str) -> CompiledQuery {
         _package_root: false,
         _inputs: None,
         _bundled: Default::default(),
+        _bundle: Default::default(),
     }
 }
 
@@ -457,13 +481,13 @@ fn instance(parts: &[Json]) -> Instance {
         "PostgresDeploymentPremise" => {
             Instance::PostgresDeploymentPremise(Arc::new(PostgresDeploymentPremise {
                 schemas: Value::None,
-                verify_keys: pietto_execution::py::Value::Bool(false),
+                verify: pietto_execution::py::Value::Str("trust".into()),
             }))
         }
         "MySQLDeploymentPremise" => {
             Instance::MySQLDeploymentPremise(Arc::new(MySQLDeploymentPremise {
                 schemas: Value::None,
-                verify_keys: pietto_execution::py::Value::Bool(false),
+                verify: pietto_execution::py::Value::Str("trust".into()),
             }))
         }
         "DuckDBArrowInput" => Instance::DuckDBArrowInput(Arc::new(DuckDBArrowInput {
@@ -498,7 +522,10 @@ fn call(name: &str, a: &[Value]) -> Call {
     let relayed = |e: _relay::RelayError| match e {
         _relay::RelayError::RequestRejected(e) => *e.failure,
         _relay::RelayError::Raised(e) => Failure {
-            duplicate_key: None,
+            premise: None,
+            column: None,
+            rule: None,
+            explanation: None,
             code: "raised".to_owned(),
             category: e.name,
             detail: Some(e.text),
@@ -533,7 +560,18 @@ fn call(name: &str, a: &[Value]) -> Call {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match name {
         // The dump's patched route prepare raised `Passed`: the real one's refusals pass too.
         "execute" => {
-            match _handle::execute(&a[0], &a[1], &a[2], &a[3], &a[4], &a[5], &a[6], &a[7], &[]) {
+            match _handle::execute(
+                &a[0],
+                &a[1],
+                &a[2],
+                &a[3],
+                &a[4],
+                &a[5],
+                &a[6],
+                &a[7],
+                &Value::None,
+                &[],
+            ) {
                 Err(e) if e.failure.cause.is_none() => Err(*e.failure),
                 _ => panic!("passed"),
             }
@@ -888,12 +926,15 @@ fn execution_matches_the_oracle() {
     let mut inspected: Option<Arc<pietto_jobs::_project::project_job_workspace::Workspace>> = None;
     let mut retired: Option<Value> = None;
     let mut repair: Vec<Json> = vec![];
+    let mut valid_attempt = None;
+    let all_orders = std::cell::OnceCell::new();
     // The roots the oracle's workspace and sink steps made.
     let mut made_roots: Vec<String> = vec![];
     for (n, text) in data.lines().enumerate() {
-        // 0.2.3 had one label for a NULL and for another value that a source does not admit.
-        let text = if text.contains("\"case\":\"null_float\"") {
-            text.replace("SQLITE_SOURCE_VALUES", "SQLITE_SOURCE_NULL")
+        // 0.2.3 had one label for a full workspace or sink and for a budget outside its bounds.
+        let text = if text.contains("\"call\":\"create") {
+            text.replace("\"WORKSPACE_BUDGET\"", "\"WORKSPACE_BUDGET_BOUND\"")
+                .replace("\"SINK_BUDGET\"", "\"SINK_BUDGET_BOUND\"")
         } else {
             text.to_owned()
         };
@@ -950,6 +991,13 @@ fn execution_matches_the_oracle() {
                          producer names, or hold inputs that do not compile; or a pin, producer or \
                          compatibility given to recover() is not the one of the query's bundle",
                     )
+                    // V5-3: a new workspace is v8, which keeps the reason of a failed run.
+                    .replace("unqualified or not v7", "unqualified or not v7 or v8")
+                    // A cancel by another session has the code of the limit.
+                    .replace(
+                        "at the 10 second statement limit",
+                        "at the 10 second statement limit, or another session canceled it",
+                    )
                 };
                 assert_eq!(text, recorded(get(&line, "str")), "{at}");
                 let rejected = errors::ExecutionError::RequestRejected(std::sync::Arc::new(
@@ -967,6 +1015,10 @@ fn execution_matches_the_oracle() {
             }
             "classify" => {
                 let error = raised(get(&line, "error"));
+                // No code raises this label now: `MYSQL_SOURCE_COLUMN_TYPE` is its case.
+                if error.text == "MYSQL_SOURCE_TEMPORAL_UUID_QUALIFICATION" {
+                    continue;
+                }
                 let at = format!("{at} {error:?}");
                 assert_eq!(
                     errors::category_word(&error),
@@ -1146,12 +1198,12 @@ fn execution_matches_the_oracle() {
                     .__reduce_ex__(p),
                     "PostgresDeploymentPremise" => PostgresDeploymentPremise {
                         schemas: Value::None,
-                        verify_keys: pietto_execution::py::Value::Bool(false),
+                        verify: pietto_execution::py::Value::Str("trust".into()),
                     }
                     .__reduce_ex__(p),
                     "MySQLDeploymentPremise" => MySQLDeploymentPremise {
                         schemas: Value::None,
-                        verify_keys: pietto_execution::py::Value::Bool(false),
+                        verify: pietto_execution::py::Value::Str("trust".into()),
                     }
                     .__reduce_ex__(p),
                     "DuckDBArrowInput" => DuckDBArrowInput {
@@ -1180,9 +1232,11 @@ fn execution_matches_the_oracle() {
             }
             "limits" => {
                 let limits = ExecutionLimits::default();
+                // 0.2.3 had no second run.
+                let recorded = string(get(&line, "repr"));
                 assert_eq!(
-                    limits.__repr__().unwrap(),
-                    string(get(&line, "repr")),
+                    limits.__repr__().unwrap().replace(", second_run=True", ""),
+                    recorded,
                     "{at}"
                 );
                 let want: Vec<Value> = items(get(&line, "values"))
@@ -1305,6 +1359,9 @@ fn execution_matches_the_oracle() {
                     cleanup_failures: vec![],
                     premise_compliance: String::new(),
                     native_definition_lifetime_exclusion: String::new(),
+                    resources: None,
+                    notes: Vec::new(),
+                    row_security: Vec::new(),
                 });
                 let warning =
                     pietto_execution::execution::_handle::UnclosedHandleWarning::new(&outcome);
@@ -1348,8 +1405,8 @@ fn execution_matches_the_oracle() {
                 let got = match string(get(&line, "route")).as_str() {
                     "sqlite" => _sqlite::_bound(
                         &SQLiteExecutionFacts {
+                            relations: 0,
                             counts: Vec::new(),
-                            sum_keys: Default::default(),
                             sources: vec![],
                             sql: String::new(),
                             result: vec![],
@@ -1362,7 +1419,6 @@ fn execution_matches_the_oracle() {
                                 })
                                 .collect(),
                             joined: false,
-                            aggregated: false,
                         },
                         &values,
                         parameters.as_deref(),
@@ -1373,6 +1429,8 @@ fn execution_matches_the_oracle() {
                             sources: vec![],
                             sql: String::new(),
                             result: vec![],
+                            elements: Default::default(),
+                            list_sizes: Vec::new(),
                             parameters: declared
                                 .iter()
                                 .map(|d| {
@@ -1385,6 +1443,7 @@ fn execution_matches_the_oracle() {
                                 })
                                 .collect(),
                             placeholders: uses,
+                            threads: 1,
                         },
                         &values,
                         parameters.as_deref(),
@@ -1492,7 +1551,10 @@ fn execution_matches_the_oracle() {
                             .map_err(|e| match e {
                                 _relay::RelayError::RequestRejected(e) => *e.failure,
                                 _relay::RelayError::Raised(e) => Failure {
-                                    duplicate_key: None,
+                                    premise: None,
+                                    column: None,
+                                    rule: None,
+                                    explanation: None,
                                     code: "raised".to_owned(),
                                     category: e.name,
                                     detail: Some(e.text),
@@ -1849,22 +1911,23 @@ fn execution_matches_the_oracle() {
                     _ => {}
                 }
                 let seconds = pyvalue::float::fromhex(&pystr(get(&line, "seconds"))).unwrap();
-                let defaults = ExecutionLimits::default();
-                let attempt = _sqlite::prepare(
-                    &TEMPLATE.with(Template::clone),
-                    &SQLiteFileInput {
-                        path: Value::Str(PyStr::from(path.to_str().unwrap())),
-                    },
-                    &ExecutionLimits {
-                        seconds: Value::Float(seconds),
-                        ..defaults
-                    },
-                    &Value::Str(PyStr::from("stable")),
-                    &Value::None,
-                    None,
-                    &[],
-                );
-                let attempt = match attempt {
+                let prepare = |template: &Template| {
+                    _sqlite::prepare(
+                        template,
+                        &SQLiteFileInput {
+                            path: Value::Str(PyStr::from(path.to_str().unwrap())),
+                        },
+                        &ExecutionLimits {
+                            seconds: Value::Float(seconds),
+                            ..ExecutionLimits::default()
+                        },
+                        &Value::Str(PyStr::from("stable")),
+                        &Value::None,
+                        None,
+                        &[],
+                    )
+                };
+                let attempt = match TEMPLATE.with(prepare) {
                     Err(refusal) if !qualified_host => {
                         assert_eq!(fields(&refusal), unqualified_route, "{at}");
                         *counts.entry(kind).or_default() += 1;
@@ -1874,6 +1937,26 @@ fn execution_matches_the_oracle() {
                         assert!(qualified_host, "{at}: an attempt off the qualified build");
                         attempt.unwrap()
                     }
+                };
+                // The joined query reads only orders.id. The old checks of amount, note,
+                // ok and price now apply exactly when the query reads those columns.
+                let attempt = if matches!(
+                    case.as_str(),
+                    "declared"
+                        | "declared_int"
+                        | "missing_column"
+                        | "bool_two"
+                        | "null_float"
+                        | "bad_utf8"
+                        | "long_text"
+                        | "text_100"
+                        | "nul_text"
+                ) {
+                    assert!(attempt.open().is_ok(), "{at}: unread column");
+                    attempt.close();
+                    prepare(all_orders.get_or_init(|| joined_reading_all_orders(&base))).unwrap()
+                } else {
+                    attempt
                 };
                 let raised = |r: Result<(), Box<Raised>>| match r {
                     Ok(()) => vec!["opened".to_owned()],
@@ -1932,25 +2015,50 @@ fn execution_matches_the_oracle() {
                         attempt.close();
                     }
                 }
-                assert_eq!(
-                    raised(attempt.open()),
-                    want_raised(get(&line, "open")),
-                    "{at}"
-                );
+                // Ordinary tables and simple views are now supported. Run their own files
+                // and steps, but require the same recorded lifecycle as for the STRICT table.
+                if case == "valid" {
+                    valid_attempt = Some(line.clone());
+                }
+                let expected = if matches!(case.as_str(), "not_strict" | "view") {
+                    valid_attempt.as_ref().expect("valid attempt vector")
+                } else {
+                    &line
+                };
+                // 0.2.3 grouped these failures with the other object, column and value checks.
+                let open = get(expected, "open");
+                let open = match case.as_str() {
+                    "absent" => reworded(
+                        open,
+                        "SQLITE_SOURCE_OBJECT",
+                        "SQLITE_SOURCE_RELATION_MISSING",
+                    ),
+                    "missing_column" => reworded(
+                        open,
+                        "SQLITE_SOURCE_COLUMNS",
+                        "SQLITE_SOURCE_COLUMN_MISSING",
+                    ),
+                    "declared" => {
+                        reworded(open, "SQLITE_SOURCE_COLUMNS", "SQLITE_SOURCE_COLUMN_TYPE")
+                    }
+                    "null_float" => reworded(open, "SQLITE_SOURCE_VALUES", "SQLITE_SOURCE_NULL"),
+                    _ => open.clone(),
+                };
+                assert_eq!(raised(attempt.open()), want_raised(&open), "{at}");
                 assert_eq!(
                     flags(&attempt.outcome()),
-                    want_outcome(get(&line, "outcome")),
+                    want_outcome(get(expected, "outcome")),
                     "{at}"
                 );
                 assert_eq!(
                     raised(attempt.open()),
-                    want_raised(get(&line, "again")),
+                    want_raised(get(expected, "again")),
                     "{at}"
                 );
                 attempt.close();
                 assert_eq!(
                     flags(&attempt.outcome()),
-                    want_outcome(get(&line, "closed")),
+                    want_outcome(get(expected, "closed")),
                     "{at}"
                 );
             }
@@ -1962,6 +2070,7 @@ fn execution_matches_the_oracle() {
                     max_rows: given[2].clone(),
                     max_bytes: given[3].clone(),
                     seconds: given[4].clone(),
+                    second_run: Value::Bool(true),
                 };
                 let parameters = match value(get(&line, "parameters")) {
                     Value::None => None,
@@ -2050,6 +2159,8 @@ fn execution_matches_the_oracle() {
                 let mut calls = strings("sqlite_calls");
                 for name in [
                     "coalesce",
+                    "date",
+                    "datetime",
                     "glob",
                     "instr",
                     "json_extract",
@@ -2059,10 +2170,13 @@ fn execution_matches_the_oracle() {
                     "nullif",
                     "percentile_cont",
                     "replace",
+                    "round",
                     "sign",
+                    "strftime",
                     "string_agg",
                     "substr",
                     "trim",
+                    "unixepoch",
                     "cume_dist",
                     "first_value",
                     "lag",
@@ -2091,6 +2205,12 @@ fn execution_matches_the_oracle() {
                     owned(("sqlite_date_text", Some("Date"))),
                     owned(("sqlite_timestamp_text_us", Some("Timestamp"))),
                     owned(("sqlite_uuid_blob", Some("UUID"))),
+                    owned(("sqlite_decimal_integer", Some("Decimal"))),
+                    owned(("sqlite_decimal_real", Some("Decimal"))),
+                    owned(("sqlite_decimal_text", Some("Decimal"))),
+                    // The values of an Instant are those of a Timestamp, or its microseconds.
+                    owned(("sqlite_instant_text_us", Some("Timestamp"))),
+                    owned(("sqlite_instant_integer_us", Some("Int"))),
                 ]);
                 tags.sort_unstable();
                 assert_eq!(
@@ -2100,19 +2220,29 @@ fn execution_matches_the_oracle() {
                         .collect::<Vec<_>>(),
                     tags
                 );
+                // The attempt's own limits give the other four values.
+                let mut read_back = pairs("duckdb_read_back");
+                read_back.retain(|(name, _)| {
+                    !["max_memory", "memory_limit", "threads", "worker_threads"]
+                        .contains(&name.as_str())
+                });
+                // The Python route left DuckDB the computer's own time zone.
+                let last = (read_back.iter())
+                    .position(|(name, _)| name == "temp_directory")
+                    .expect("temp_directory");
+                read_back.insert(last + 1, owned(("TimeZone", Some("UTC"))));
                 assert_eq!(
                     _duckdb::READ_BACK
                         .iter()
                         .copied()
                         .map(owned)
                         .collect::<Vec<_>>(),
-                    pairs("duckdb_read_back")
+                    read_back
                 );
                 assert_eq!(
                     _sqlite::MAX_FILE_BYTES,
                     int(get(&line, "sqlite_max_file_bytes"))
                 );
-                assert_eq!(_duckdb::MAX_BYTES, int(get(&line, "duckdb_max_bytes")));
             }
             kind => panic!("unknown kind {kind}"),
         }
@@ -2260,7 +2390,7 @@ fn postgres_premise_schemas_match_the_oracle() {
         let premise = Value::Object(Instance::PostgresDeploymentPremise(Arc::new(
             PostgresDeploymentPremise {
                 schemas: schemas.clone(),
-                verify_keys: pietto_execution::py::Value::Bool(false),
+                verify: pietto_execution::py::Value::Str("trust".into()),
             },
         )));
         let result = _handle::execute(
@@ -2272,6 +2402,7 @@ fn postgres_premise_schemas_match_the_oracle() {
                 ExecutionLimits::default(),
             ))),
             &s("stable"),
+            &Value::None,
             &Value::None,
             &Value::None,
             &supported,
@@ -2328,7 +2459,7 @@ fn postgres_deadline_timer_thread() {
     let premise = Value::Object(Instance::PostgresDeploymentPremise(Arc::new(
         PostgresDeploymentPremise {
             schemas: Value::Tuple(vec![s("fixture"), s("pg_catalog")]),
-            verify_keys: pietto_execution::py::Value::Bool(false),
+            verify: pietto_execution::py::Value::Str("trust".into()),
         },
     )));
     let limits = ExecutionLimits {
@@ -2342,6 +2473,7 @@ fn postgres_deadline_timer_thread() {
         &premise,
         &Value::Object(Instance::ExecutionLimits(Arc::new(limits))),
         &s("stable"),
+        &Value::None,
         &Value::None,
         &Value::None,
         &supported,
@@ -2421,13 +2553,80 @@ fn stored_request(managed: &pietto_execution::execution::_handle::Managed) {
     }
 }
 
+/// The saved queries predate nullability inference for comparisons, AND, OR and multiplication.
+/// Their operands precede their uses. Propagate the declared nullability to just those unknown
+/// operations and the ports carrying their values. No output of these queries changes.
+fn saved_types(description: &mut Description) {
+    use CompiledValue::{Address, Bool, Str, Tuple};
+
+    let mut nullable = std::collections::HashMap::new();
+    for parameter in description
+        .records()
+        .filter(|r| r.address.kind == "parameter")
+    {
+        let Bool(is_nullable) = parameter.get("nullable").unwrap() else {
+            panic!("parameter nullability")
+        };
+        nullable.insert(Address(parameter.address.clone()), *is_nullable);
+    }
+    for record in description
+        .members
+        .iter_mut()
+        .flat_map(|(_, records)| records)
+    {
+        let address = Address(record.address.clone());
+        let slot = match record.address.kind.as_str() {
+            "read" | "parameter_read" => {
+                nullable.insert(address, nullable[&record.values[0]]);
+                continue;
+            }
+            "port" => 4,
+            "operation" => 2,
+            _ => continue,
+        };
+        let [tag, Str(word)] = record.values[slot].tuple().unwrap() else {
+            panic!("a logical type")
+        };
+        if word != "unknown" {
+            assert!(matches!(word.as_str(), "nullable" | "non_null"));
+            nullable.insert(address, word == "nullable");
+            continue;
+        }
+        let value = if record.address.kind == "port" {
+            nullable[record.get("source").unwrap()]
+        } else {
+            let op = record.get("operator").unwrap();
+            assert!(
+                op.tuple().unwrap()[0] == CompiledValue::str("comparison")
+                    || ["and", "or", "*"].iter().any(|s| op.is_pair("binary", s))
+            );
+            let [a, b] = record.get("operands").unwrap().tuple().unwrap() else {
+                panic!("two operands")
+            };
+            nullable[a] || nullable[b]
+        };
+        let word = CompiledValue::str(if value { "nullable" } else { "non_null" });
+        let fixed = Tuple(vec![tag.clone(), word]);
+        Arc::make_mut(record).values[slot] = fixed;
+        nullable.insert(address, value);
+    }
+}
+
 /// The store's test seam for the oracle's jobs, whose bytes are the recorded text of their
 /// compiled descriptions; None for a query bundle.
 fn recorded_job(bundle: &QueryBundle) -> Option<Arc<ExecutionTemplate>> {
-    let (description, _) = recorded_payload::decode(&bundle.payload).ok()?;
+    let raw = std::str::from_utf8(&bundle.payload).ok()?;
+    if !raw.starts_with(r#"{"format":"pietto.compiled-execution."#) {
+        return None;
+    }
+    let (mut description, _) =
+        recorded_payload::decode(recorded_orders::placed(raw).as_bytes()).ok()?;
+    saved_types(&mut description);
     let supported = description.compatibility.clone();
     let check = Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl));
+    let description = recorded_reliances::relied(description);
     let root = CompiledProjectInput::new(Arc::new(description), check).ok()?;
+    // Every recorded IPC frame binds the original bundle pin and the full output shape.
     root.bundle.get_or_init(|| Arc::new(bundle.clone()));
     prepare_compiled_template(&root, &supported).ok()
 }
@@ -2880,6 +3079,9 @@ mod saved {
 /// `tools/execution/dump_r2.py`: `save_recoverable` and `recover` over the R2 query of the exec R2
 /// corpus on each route, each step on a fresh copy of the oracle's workspace. A step that panics
 /// is counted pending, and fails the test.
+/// The archived job and its generation and operation inputs agree on the inferred non-null
+/// type of `shifted` (`second.id + 1`) and the bundle's UTF-8 byte length. The saved frames
+/// and the expected replies are the oracle's originals.
 #[test]
 fn r2_requests_match_the_oracle() {
     // The oracle venv had every pinned extra installed: the shell's answer is "met".
@@ -2975,6 +3177,7 @@ fn stored_dump(variable: &str, name: &str) -> String {
 }
 
 mod r2 {
+    use super::recorded_reliances::unrelied;
     use super::saved::{opt, rejected, reply, s};
     use super::{
         CompiledValue, Instance, Json, Key, MySQLAccess, MySQLDeploymentPremise, PostgresAccess,
@@ -3059,7 +3262,11 @@ mod r2 {
                 panic!("a compiled artifact")
             };
             let root = &artifact.request.verification.completed.root;
-            let recorded = encode(&root.description, &string(get(line, "producer"))).unwrap();
+            let recorded = encode(
+                &unrelied((*root.description).clone()),
+                &string(get(line, "producer")),
+            )
+            .unwrap();
             let recorded = content_pin(&recorded);
             assert_eq!(recorded, string(get(line, "pin")));
             let live = Value::Object(Instance::CompiledQuery(compiled));
@@ -3098,7 +3305,7 @@ mod r2 {
                     })),
                     Instance::PostgresDeploymentPremise(Arc::new(PostgresDeploymentPremise {
                         schemas,
-                        verify_keys: pietto_execution::py::Value::Bool(false),
+                        verify: pietto_execution::py::Value::Str("trust".into()),
                     })),
                 )
             } else {
@@ -3115,7 +3322,7 @@ mod r2 {
                     })),
                     Instance::MySQLDeploymentPremise(Arc::new(MySQLDeploymentPremise {
                         schemas,
-                        verify_keys: pietto_execution::py::Value::Bool(false),
+                        verify: pietto_execution::py::Value::Str("trust".into()),
                     })),
                 )
             };

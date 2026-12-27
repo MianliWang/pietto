@@ -83,6 +83,8 @@ pub enum ProjectSQLExpressionRole {
     Satisfying,
     /// `QUALIFY`
     Qualify,
+    /// `ORDER`: a computed ORDER BY key, a hidden value of its relation's projection.
+    Order,
 }
 impl ProjectSQLExpressionRole {
     pub const ALL: &'static [Self] = &[
@@ -93,6 +95,7 @@ impl ProjectSQLExpressionRole {
         Self::AggregateArgument,
         Self::Satisfying,
         Self::Qualify,
+        Self::Order,
     ];
     pub fn value(self) -> &'static str {
         match self {
@@ -103,6 +106,7 @@ impl ProjectSQLExpressionRole {
             Self::AggregateArgument => "aggregate_argument",
             Self::Satisfying => "satisfying",
             Self::Qualify => "qualify",
+            Self::Order => "order",
         }
     }
 }
@@ -206,7 +210,7 @@ pub struct ProjectSQLExpressionSite {
     pub block: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
     pub role: crate::_project::project_sql_plan_expressions::ProjectSQLExpressionRole,
     pub ordinal: i64,
-    pub occurrence: crate::py::LetBindingOrWhereClauseOrSelectItem,
+    pub occurrence: crate::py::LetBindingOrWhereClauseOrSelectItemOrOrderItem,
     pub input_schema: std::sync::Arc<pietto_project_core::_project::model::ProjectRowSchema>,
     pub let_scope: std::sync::Arc<pietto_project_core::_project::let_scope_facts::ProjectRelationLetScopeFacts>,
     pub let_prefix: Vec<pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::LetBinding>>,
@@ -233,7 +237,7 @@ pub struct ProjectSQLJoinedSite {
     pub block: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
     pub role: crate::_project::project_sql_plan_expressions::ProjectSQLExpressionRole,
     pub ordinal: i64,
-    pub occurrence: crate::py::LetBindingOrWhereClauseOrSelectItem,
+    pub occurrence: crate::py::LetBindingOrWhereClauseOrSelectItemOrOrderItem,
     pub namespace: std::sync::Arc<pietto_project_core::_project::project_scalar_namespaces::ProjectJoinedScalarNamespace>,
     pub evidence: crate::py::ProjectJoinedLetValueOrProjectConcreteJoinedNamespaceExpressionEtcf43155,
     pub references: Vec<crate::py::ProjectJoinedNamespaceReferenceResolutionOrProjectScalarReferenceResolutionEtc63aa29>,
@@ -311,6 +315,16 @@ impl ProjectSQLSite {
             Self::ProjectSQLMatchSite(v) => &v.r#ref,
             Self::ProjectSQLAggregateSite(v) => &v.r#ref,
             Self::ProjectSQLQualifySite(v) => &v.r#ref,
+        }
+    }
+    /// `site.block`.
+    pub fn block(&self) -> &std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef> {
+        match self {
+            Self::ProjectSQLExpressionSite(v) => &v.block,
+            Self::ProjectSQLJoinedSite(v) => &v.block,
+            Self::ProjectSQLMatchSite(v) => &v.block,
+            Self::ProjectSQLAggregateSite(v) => &v.block,
+            Self::ProjectSQLQualifySite(v) => &v.block,
         }
     }
     /// `site.owner`.
@@ -2155,10 +2169,11 @@ pub fn scalar_nodes(
 
 /// py: `_project/project_sql_plan_expressions.py:986`
 ///
-/// Keyed by the read's node identity (Python's `id(leaf)`).
+/// Keyed by the read's node identity (Python's `id(leaf)`). `leaves` are not walked into.
 pub fn element_reads(
     ast: &pietto_ast::ast_nodes::Ast,
     expression: pietto_ast::ast_nodes::Expr,
+    leaves: &[pietto_ast::ast_nodes::Expr],
     nested: &dyn Fn(pietto_ast::ast_nodes::Expr) -> bool,
 ) -> Result<
     indexmap::IndexMap<pietto_ast::ast_nodes::NodeId, (pietto_ast::ast_nodes::Expr, String)>,
@@ -2166,7 +2181,7 @@ pub fn element_reads(
 > {
     use pietto_ast::ast_nodes::Expr;
     let mut found = indexmap::IndexMap::new();
-    for node in scalar_nodes(ast, expression, &[], nested)? {
+    for node in scalar_nodes(ast, expression, leaves, nested)? {
         let parts = list_parts(ast, node, nested);
         let generator = pietto_semantic::semantic::aggregates::list_generator_of(ast, node);
         let (Some((_, _, body, condition)), Some(generator)) = (parts, generator) else {

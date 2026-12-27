@@ -11,6 +11,21 @@ use crate::sql::postgres::OUTPUT_LIMIT_BYTES;
 /// is measured.
 pub const EXPRESSION_OVER_LIMIT: &str = "One expression exceeds the 64 MiB output limit, as nested calls repeat their operands; compute a part of it in another table";
 
+/// What a `Float` that stands for rows that compare equal adds: the sum is `0.0` for `-0.0` and
+/// for `0.0`, and every other value as it is. A key, an extreme and a merged row are written so, as
+/// a database shows the zero of whichever of those rows it met. MySQL 8.4 also keeps the two zeros
+/// of a key apart in some temporary tables, beside a wide key and in the MEMORY engine.
+// server fault: two-zeros-as-keys
+pub const ONE_ZERO: &str = " + 0e0";
+
+/// `ONE_ZERO` in the SQL of a file, which cannot see the type of a column: with an integer zero a
+/// number that the database keeps exactly, such as a DECIMAL or a BIGINT, stays exact.
+pub const FILE_ONE_ZERO: &str = " + 0";
+
+/// Why the SQL of a file longer than `OUTPUT_LIMIT_BYTES` is refused.
+pub const OUTPUT_OVER_LIMIT: &str =
+    "Emitted SQL exceeds the 64 MiB output limit; split the file so that it emits less SQL";
+
 /// The Python exception class an emitter raises; `postgres.py` and `mysql.py` turn a
 /// `TypeError` or `ValueError` into a backend diagnostic carrying `str(error)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -218,6 +233,27 @@ pub fn quote_qualified_identifier(parts: &[String]) -> SqlResultOf<String> {
     Ok(quoted.join("."))
 }
 
+/// The digits of a Decimal literal, under a CAST where a target would read them as an integer: to
+/// the `precision` of a constant's type, else to that of the digits.
+pub(crate) fn decimal_literal(
+    value: &pyvalue::decimal::PyDecimal,
+    precision: Option<i64>,
+    decimal: &str,
+) -> String {
+    let text = value.format_f();
+    if text.parse::<i64>().is_err() {
+        return text;
+    }
+    let written = text.trim_start_matches(['-', '0']).len().max(1);
+    let precision = precision.map_or_else(|| written.to_string(), |digits| digits.to_string());
+    format!("CAST({text} AS {decimal}({precision}, 0))")
+}
+
+/// The precision that [`decimal_literal`] writes for `literal`: that of its type.
+pub(crate) fn literal_precision(literal: &pietto_ir::ir::model::LiteralIR) -> Option<i64> {
+    literal.value_type.digits.0.map(|digits| digits.precision)
+}
+
 /// py: `sql/render.py:41`
 pub fn render_literal(value: &StaticValue) -> SqlResultOf<String> {
     Ok(match value {
@@ -228,11 +264,13 @@ pub fn render_literal(value: &StaticValue) -> SqlResultOf<String> {
             if !value.is_finite() {
                 return Err(value_error("PostgreSQL float literals must be finite"));
             }
-            pyvalue::float::repr(*value)
+            // The text of a binary64: PostgreSQL reads a bare `0.1` as a numeric.
+            format!(
+                "CAST('{}' AS pg_catalog.float8)",
+                pyvalue::float::repr(*value)
+            )
         }
-        StaticValue::Decimal(value) => {
-            return render_literal(&StaticValue::Float(value.to_f64()));
-        }
+        StaticValue::Decimal(value) => decimal_literal(value, None, "pg_catalog.numeric"),
         StaticValue::DateTime(value) => {
             format!("TIMESTAMP '{}'", StaticValue::datetime_str(value))
         }

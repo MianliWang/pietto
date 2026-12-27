@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 
 import pytest
 
@@ -48,7 +49,7 @@ def _items(text: str, relation: str = "projected") -> dict[str, tuple[str, str, 
 
 @pytest.mark.parametrize(
     ("literal", "type_name"),
-    [('"hello"', "Text"), ("42", "Int"), ("1.5", "Float"), ("True", "Bool")],
+    [('"hello"', "Text"), ("42", "Int"), ("1.5", "Decimal"), ("True", "Bool")],
 )
 def test_literal_expression_maps_to_builtin_type(literal: str, type_name: str) -> None:
     items = _items(
@@ -114,7 +115,7 @@ def test_simple_comparison_maps_to_bool_and_types_operands() -> None:
         '        value = email >= "m"\n'
         "        email\n"
     )
-    assert items["value"] == ("Bool", "unknown", "known")
+    assert items["value"] == ("Bool", "nullable", "known")
     assert items["email"] == ("Text", "nullable", "known")
 
 
@@ -242,6 +243,28 @@ def test_a_case_coalesce_or_nullif_of_only_nulls_takes_the_type_beside_it() -> N
         ),
     ]
     assert _items(projected)["v"] == ("Text", "nullable", "known")
+
+
+def test_a_call_over_a_row_of_unknown_type_counts_its_arguments() -> None:
+    result = check(
+        'source items = postgres.table("items")\n'
+        "query q:\n    from items\n    select:\n"
+        "        a = nullif(x, 1, 2)\n        b = coalesce(x)\n        c = lower(x, 1)\n"
+        "        d = nullif(x, 1)\n        e = coalesce(x, y, None)\n"
+    )
+    assert [
+        (d.code, d.message, d.location.line)
+        for d in result.diagnostics
+        if d.severity == "error"
+    ] == [
+        ("PIE-S2104", "Invalid arguments for function nullif: expected 2, got 3", 5),
+        (
+            "PIE-S2104",
+            "Invalid arguments for function coalesce: expected at least 2, got 1",
+            6,
+        ),
+        ("PIE-S2104", "Invalid arguments for function lower: expected 1, got 2", 7),
+    ]
 
 
 def test_null_value_reads_bound_shared_dags_by_identity() -> None:
@@ -587,7 +610,7 @@ def test_let_bound_null_cast_is_refused_like_the_null_literal(body: str) -> None
     ] == [
         (
             "PIE-S2105",
-            "Invalid cast from null to Float: only Int-to-Float conversion is supported",
+            "Invalid cast from null to Float: Float takes an Int or a Decimal",
         )
     ]
 
@@ -595,7 +618,7 @@ def test_let_bound_null_cast_is_refused_like_the_null_literal(body: str) -> None
 @pytest.mark.parametrize(
     ("expression", "attempted"),
     [
-        ("Float(1.5)", "Float to Float"),
+        ("Float(Float(count))", "Float to Float"),
         ("Float(None)", "null to Float"),
     ],
 )
@@ -624,17 +647,17 @@ def test_invalid_cast_echoes_the_attempted_pair(
     ] == [
         (
             "PIE-S2105",
-            f"Invalid cast from {attempted}: only Int-to-Float conversion is supported",
+            f"Invalid cast from {attempted}: Float takes an Int or a Decimal",
             17,
         )
     ]
 
 
 _WINDOW_HINT = "in a SELECT item)"
-_CAST_HINT = "only Int-to-Float conversion is supported"
+_CAST_HINT = "Float takes an Int or a Decimal"
 _SUBSTR_BOUNDS_MESSAGE = (
     "Invalid arguments for function substr: start must be a positive Int literal "
-    "and count must be a non-negative Int literal"
+    "(the first character is at 1) and count must be a non-negative Int literal"
 )
 
 
@@ -671,10 +694,8 @@ _SUBSTR_BOUNDS_MESSAGE = (
             "Window function needs a `window` specification: first_value (write "
             f"`first_value(...) window(order by ...)` {_WINDOW_HINT}",
         ),
-        ("substr(price / 2, 0, 2)", "PIE-S2104", _SUBSTR_BOUNDS_MESSAGE),
-        ("Float(price / 2)", None, None),
+        ("substr(coalesce(None, None), 0, 2)", "PIE-S2104", _SUBSTR_BOUNDS_MESSAGE),
         ("lower(None)", None, None),
-        # A quotient fits no `Text` parameter, whatever number it is.
         ("substr(coalesce(None, None), 1, 2)", None, None),
     ],
 )
@@ -692,8 +713,6 @@ def test_type_independent_call_and_cast_checks_ignore_unknown_operands(
         f"        value = {expression}\n"
     )
 
-    # Decimal division has no result type yet, so `price / 2` is an operand
-    # of unknown type, which these checks do not read.
     assert [
         (diagnostic.code, diagnostic.message, diagnostic.location.column)
         for diagnostic in result.diagnostics
@@ -934,7 +953,20 @@ def test_a_conditional_condition_known_not_to_be_bool_is_refused_beside_unknowns
         (d.code, d.message, d.location.line, d.location.column)
         for d in (*unknown_row.diagnostics, *known_row.diagnostics)
     ] == [
-        *(("PIE-S2105", condition, line, 13) for line in (7, 8, 9, 10)),
+        *(
+            (
+                "PIE-S2105",
+                f"{condition}; a condition is a test: write `{way}`",
+                line,
+                13,
+            )
+            for line, way in (
+                (7, "x != 0"),
+                (8, "x != 0"),
+                (9, 'x != ""'),
+                (10, "c != 0"),
+            )
+        ),
         ("PIE-S2102", "Unknown field: missing", 7, 13),
         ("PIE-S2102", "Unknown field: missing", 8, 29),
     ]
@@ -1184,7 +1216,9 @@ def test_comparable_or_unchecked_operands_keep_bool(predicate: str) -> None:
     items = _items(
         f"{COMPARISON_SOURCE}    select:\n        count\n        value = {predicate}\n"
     )
-    assert items["value"] == ("Bool", "unknown", "known")
+    may_be_none = {"email", "payload", "anything", "home", "blob", "None"}
+    nullable = may_be_none & set(re.findall(r"\w+", predicate))
+    assert items["value"] == ("Bool", "nullable" if nullable else "non_null", "known")
 
 
 @pytest.mark.parametrize(
@@ -1703,7 +1737,7 @@ def test_float_constructor_uses_existing_cast_type_and_argument_identity(
     assert _items(source) == {"value": ("Float", nullability, "known")}
 
 
-@pytest.mark.parametrize("operand", ['"text"', "True", "1.5", "None", "Float(1)"])
+@pytest.mark.parametrize("operand", ['"text"', "True", "None", "Float(1)"])
 def test_float_constructor_retains_existing_conversion_boundary(operand: str) -> None:
     result = check(
         "shape Row:\n    id: Int\n"
@@ -1712,9 +1746,7 @@ def test_float_constructor_retains_existing_conversion_boundary(operand: str) ->
         f"        value = Float({operand})\n"
     )
     assert [diagnostic.code for diagnostic in result.diagnostics] == ["PIE-S2105"]
-    assert result.diagnostics[0].message.endswith(
-        ": only Int-to-Float conversion is supported"
-    )
+    assert result.diagnostics[0].message.endswith(": Float takes an Int or a Decimal")
     assert result.diagnostics[0].location.column == 17
 
 
@@ -1924,54 +1956,56 @@ LINES = (
     "    from lines\n"
 )
 TIMESTAMP_PARTS = (
-    "read its parts with year, quarter, month, day, hour, minute, second, "
-    "microsecond, weekday, day_of_year, iso_year, iso_week, date_trunc or date_of, "
-    "move it by months with add_months, or count the whole months between two "
-    "with months_between"
+    "write `ts + minutes(n)` to move it, add_months to move it by months, or read "
+    "its parts with year, quarter, month, day, hour, minute, second, microsecond, "
+    "weekday, day_of_year, iso_year, iso_week, date_trunc or date_of"
 )
 TEXT_WITH_TEXT = "compare a Text with a Text, such as a quoted literal"
-NO_DECIMAL_LITERAL = (
-    "there is no Decimal literal: rewrite the algebra with Int numbers, such as "
-    "`x * 10000 > y` for `x > y * 0.0001`"
-)
-NO_DECIMAL_FLOAT = (
-    "no form mixes a Decimal with a Float today, and neither converts to the other"
-)
 
 
 @pytest.mark.parametrize(
     ("body", "expected"),
     [
         (
-            "    select id, v = price * 1.5\n",
+            "    select id, v = price * Float(1.5)\n",
             (
                 "PIE-S2105",
                 "Invalid operands for operator *: a Decimal does not mix with a Float "
-                "in `+`, `-` or `*`, here Decimal and Float; " + NO_DECIMAL_LITERAL,
-                NO_DECIMAL_LITERAL,
+                "in `+`, `-` or `*`, here Decimal and Float; write "
+                "Float(price) * Float(1.5)",
+                "write Float(price) * Float(1.5)",
             ),
         ),
-        # Beside a Float that is no literal, no Int rewrite exists.
         (
             "    let rate = Float(qty)\n    select id, v = price * rate\n",
             (
                 "PIE-S2105",
                 "Invalid operands for operator *: a Decimal does not mix with a Float "
-                "in `+`, `-` or `*`, here Decimal and Float; " + NO_DECIMAL_FLOAT,
-                NO_DECIMAL_FLOAT,
+                "in `+`, `-` or `*`, here Decimal and Float; write Float(price) * rate",
+                "write Float(price) * rate",
             ),
         ),
         (
-            "    let rate = 1.5\n    select id, v = price * rate\n",
+            "    group by id\n    select id\n    having sum(price) * avg(Float(qty)) > 1\n",
             (
                 "PIE-S2105",
                 "Invalid operands for operator *: a Decimal does not mix with a Float "
-                "in `+`, `-` or `*`, here Decimal and Float; " + NO_DECIMAL_LITERAL,
-                NO_DECIMAL_LITERAL,
+                "in `+`, `-` or `*`, here Decimal and Float; write "
+                "Float(sum(price)) * avg(Float(qty))",
+                "write Float(sum(price)) * avg(Float(qty))",
             ),
         ),
         (
-            "    select id, v = Float(qty) if qty > 1 else 0\n",
+            "    let rate = Float(1.5)\n    select id, v = price * rate\n",
+            (
+                "PIE-S2105",
+                "Invalid operands for operator *: a Decimal does not mix with a Float "
+                "in `+`, `-` or `*`, here Decimal and Float; write Float(price) * rate",
+                "write Float(price) * rate",
+            ),
+        ),
+        (
+            "    select id, v = Float(qty) if qty > 1 else qty\n",
             (
                 "PIE-S2105",
                 "Invalid operands for operator conditional: expected same canonical "
@@ -1980,19 +2014,19 @@ NO_DECIMAL_FLOAT = (
             ),
         ),
         (
-            "    select id, v = Float(price)\n",
+            "    select id, v = Float(note)\n",
             (
                 "PIE-S2105",
-                "Invalid cast from Decimal to Float: no conversion from Decimal exists",
+                "Invalid cast from Text to Float: Float takes an Int or a Decimal",
                 None,
             ),
         ),
         (
-            "    select id, d = seen - seen\n",
+            "    select id, d = seen + seen\n",
             (
                 "PIE-S2105",
-                "Invalid operands for operator -: a Timestamp takes no arithmetic, and "
-                "no Timestamp interval exists; " + TIMESTAMP_PARTS,
+                "Invalid operands for operator +: a Timestamp takes only `+` and `-` of "
+                "a Duration, and `-` of another Timestamp; " + TIMESTAMP_PARTS,
                 TIMESTAMP_PARTS,
             ),
         ),
@@ -2019,19 +2053,17 @@ NO_DECIMAL_FLOAT = (
             (
                 "PIE-S2103",
                 "Unknown function: SECOND; write `second(ts)` in lowercase",
-                None,
+                "write `second(ts)` in lowercase",
             ),
         ),
         (
             "    select id, s = epoch(seen)\n",
             (
                 "PIE-S2103",
-                "Unknown function: epoch; year, quarter, month, day, hour, minute, "
-                "second, microsecond, weekday, day_of_year, iso_year, iso_week, "
-                "date_trunc and date_of read a Timestamp's parts, months_between counts "
-                "the whole months between two, and no other Timestamp difference or "
-                "interval exists",
-                None,
+                "Unknown function: epoch; write `total_seconds(ts - start)`, the "
+                "seconds from a Timestamp `start` to `ts`",
+                "write `total_seconds(ts - start)`, the seconds from a Timestamp "
+                "`start` to `ts`",
             ),
         ),
         (
@@ -2082,9 +2114,11 @@ NO_DECIMAL_FLOAT = (
             "    select id, v = cast(qty)\n",
             (
                 "PIE-S2103",
-                "Unknown function: cast; Pietto has no cast: `Float(n)` and `Text(n)` "
-                "convert an Int, and `date_of(ts)` gives a Timestamp's Date",
-                None,
+                "Unknown function: cast; Pietto has no cast: `Float(n)` and "
+                "`Decimal(n, p, s)` convert a number, `Text(n)` writes an Int as Text, "
+                "and `date_of(ts)` gives a Timestamp's Date",
+                "Pietto has no cast: `Float(n)` and `Decimal(n, p, s)` convert a number, "
+                "`Text(n)` writes an Int as Text, and `date_of(ts)` gives a Timestamp's Date",
             ),
         ),
         (
@@ -2093,7 +2127,7 @@ NO_DECIMAL_FLOAT = (
                 "PIE-S2103",
                 "Unknown function: mid; write `substr(s, start, count)`, which counts "
                 "from 1",
-                None,
+                "write `substr(s, start, count)`, which counts from 1",
             ),
         ),
         (
@@ -2101,7 +2135,7 @@ NO_DECIMAL_FLOAT = (
             (
                 "PIE-S2103",
                 "Unknown function: btrim; write `trim(s)`, which trims both ends",
-                None,
+                "write `trim(s)`, which trims both ends",
             ),
         ),
     ],

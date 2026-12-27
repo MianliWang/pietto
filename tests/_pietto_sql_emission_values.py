@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import math
-import re
 from typing import Any, cast
 
 from _pietto_sql_emission import _need, encoded
-from _pietto_sql_emission_document import _keys
+from _pietto_sql_emission_document import _keys, _text_token
 from _pietto_sql_emission_parameters import _fixed_payload, _fixed_physical
 from _pietto_sql_emission_state import _State
 
@@ -32,15 +31,9 @@ class _Values(_State):
             value = float(spelling)
             _need(math.isfinite(value) and repr(value) == spelling, "VALUES Float")
             return value
-        if self.family == "postgres":
-            _need(re.fullmatch(r"E'(?:\\[0-3][0-7]{2})*'", token) is not None)
-            value = bytes(
-                int(token[i + 1 : i + 4], 8) for i in range(2, len(token) - 1, 4)
-            ).decode()
-            _need("\0" not in value, "VALUES PostgreSQL text NUL")
-            return value
-        _need(re.fullmatch(r"X'(?:[0-9a-f]{2})*'", token) is not None)
-        return bytes.fromhex(token[2:-1]).decode()
+        value = _text_token(token, self.family)
+        _need(self.family == "mysql" or "\0" not in value, "VALUES PostgreSQL text NUL")
+        return value
 
     def values_anchor_close(self, tag):
         physical = _fixed_physical(self.family, tag)
@@ -189,6 +182,7 @@ class _Values(_State):
             "header": cte_terminals,
             "deferred": [],
             "helpers": 0,
+            "width": 1,
             "values": True,
             "stored": True,
         }
@@ -461,6 +455,7 @@ class _Values(_State):
             "header": cte_terminals,
             "deferred": [],
             "helpers": 0,
+            "width": width,
             "values": True,
             "stored": bool(rows),
         }

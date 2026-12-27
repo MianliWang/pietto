@@ -1,0 +1,21 @@
+from "binding.pietto" import source supplier, source lineitem, source orders, source nation
+from "types.pietto" import relationship LineSupplier, relationship LineOrder, relationship SupplierNation
+
+query t21:
+    from lineitem
+    let s = supplier
+    inner join s on LineSupplier(lineitem, s)
+    let o = orders
+    inner join o on LineOrder(lineitem, o)
+    let n = nation
+    inner join n on SupplierNation(s, n)
+    where:
+        o.o_orderstatus == "F"
+        lineitem.l_receiptdate > lineitem.l_commitdate
+        any(l2.l_orderkey == lineitem.l_orderkey and l2.l_suppkey != lineitem.l_suppkey for l2 in lineitem)
+        not any(l3.l_orderkey == lineitem.l_orderkey and l3.l_suppkey != lineitem.l_suppkey and l3.l_receiptdate > l3.l_commitdate for l3 in lineitem)
+        n.n_name == "SAUDI ARABIA"
+    group by s.s_name
+    select s_name = s.s_name, numwait = count()
+    order by numwait desc, s_name
+    limit 100

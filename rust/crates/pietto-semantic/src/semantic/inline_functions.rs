@@ -21,13 +21,21 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 use pietto_ast::ast_nodes::{
-    Ast, CallExpr, Definition, Expr, FieldValue, FunctionDef, Id, ModuleDeclarationKind,
+    Ast, CallExpr, CastExpr, Definition, Expr, FieldValue, FunctionDef, Id, ModuleDeclarationKind,
     ModuleStatement, NameOrDotted, NodeId, NodeKind, Nullability, Script, Span, TypeExpr,
+    WindowExpr,
 };
 use pietto_ast::inline_argument::InlinedArgument;
 use pietto_diag::errors::Diagnostic;
 
 use crate::_builtin_shadows::{ShadowScope, copy_imported};
+use crate::semantic::analyzer::_decimal_precision_scale_fact;
+use crate::semantic::constant_expressions::{
+    as_float, constant_value, fold_constants, fold_expression, free_constant,
+};
+use crate::semantic::decimal_types::{DecimalType, Digits};
+use crate::semantic::expressions::{_is_null_literal, declaring_digits};
+use crate::semantic::window_stages::is_window_value;
 
 /// py: `semantic/inline_functions.py:84`
 pub const _SCALAR_TYPES: &[&str] = &[
@@ -38,12 +46,14 @@ pub const _SCALAR_TYPES: &[&str] = &[
     "Text",
     "Date",
     "Timestamp",
+    "Duration",
+    "Instant",
     "UUID",
 ];
 
 /// py: `semantic/inline_functions.py:88` — every name a call may already
 /// denote; a def never shadows one, except `concat`, which a `def concat`
-/// keeps, as `def Float` does (`shadowed_builtin_names`).
+/// keeps, as `def Float` does (`shadowed_builtin_names`), and the grouping flags.
 pub static _RESERVED_NAMES: std::sync::LazyLock<std::collections::BTreeSet<String>> =
     std::sync::LazyLock::new(|| {
         use crate::semantic::{aggregates, catalog, window_semantics};
@@ -55,7 +65,7 @@ pub static _RESERVED_NAMES: std::sync::LazyLock<std::collections::BTreeSet<Strin
             .chain(aggregates::GROUP_TEST_AGGREGATE_NAMES.iter().copied())
             .chain(window_semantics::WINDOW_FUNCTION_NAMES.iter().copied())
             .chain(["generate_series"])
-            .filter(|name| *name != "concat")
+            .filter(|name| *name != "concat" && !catalog::GROUPING_FLAG_NAMES.contains(name))
             .map(str::to_owned)
             .collect()
     });
@@ -107,6 +117,50 @@ pub const _NEW_BUILTIN_RENAMES: &[(&str, &str)] = &[
         "Rename this def: `months_between` is now the built-in count of whole months between two Dates or two Timestamps, and a call to months_between always means it.",
     ),
     (
+        "microseconds",
+        "Rename this def: `microseconds` is now the built-in Duration of a number of microseconds, and a call to microseconds always means it.",
+    ),
+    (
+        "milliseconds",
+        "Rename this def: `milliseconds` is now the built-in Duration of a number of milliseconds, and a call to milliseconds always means it.",
+    ),
+    (
+        "seconds",
+        "Rename this def: `seconds` is now the built-in Duration of a number of seconds, and a call to seconds always means it.",
+    ),
+    (
+        "minutes",
+        "Rename this def: `minutes` is now the built-in Duration of a number of minutes, and a call to minutes always means it.",
+    ),
+    (
+        "hours",
+        "Rename this def: `hours` is now the built-in Duration of a number of hours, and a call to hours always means it.",
+    ),
+    (
+        "days",
+        "Rename this def: `days` is now the built-in Duration of a number of days, and a call to days always means it.",
+    ),
+    (
+        "weeks",
+        "Rename this def: `weeks` is now the built-in Duration of a number of weeks, and a call to weeks always means it.",
+    ),
+    (
+        "total_seconds",
+        "Rename this def: `total_seconds` is now the built-in number of seconds of a Duration, and a call to total_seconds always means it.",
+    ),
+    (
+        "local",
+        "Rename this def: `local` is now the built-in Timestamp of an Instant in a time zone, and a call to local always means it.",
+    ),
+    (
+        "instant",
+        "Rename this def: `instant` is now the built-in Instant of a Timestamp in a time zone, and a call to instant always means it.",
+    ),
+    (
+        "date_bin",
+        "Rename this def: `date_bin` is now the built-in fixed-width bucket of a Timestamp, and a call to date_bin always means it.",
+    ),
+    (
         "median",
         "Rename this def: `median` is now the built-in interpolated median aggregate, and a call to median always means it.",
     ),
@@ -149,7 +203,7 @@ pub const _NEW_BUILTIN_RENAMES: &[(&str, &str)] = &[
 ];
 
 /// py: `semantic/inline_functions.py:130`
-pub const _SHADOWABLE_NAMES: &[&str] = &["Float", "Text", "concat"];
+pub const _SHADOWABLE_NAMES: &[&str] = &["Decimal", "Float", "Text", "concat"];
 
 /// py: `semantic/inline_functions.py:133`
 pub const _MAX_EXPANSION_NODES: i64 = 1000;
@@ -259,6 +313,22 @@ pub fn inline_functions(
     if !constructor_diagnostics.is_empty() {
         return (script, constructor_diagnostics);
     }
+    // A `def` body and argument hold their constants as one literal, as each expression does.
+    let callables: BTreeSet<String> = (ast.get(script).definitions.iter())
+        .filter_map(|item| match item {
+            Definition::FunctionDef(id) => Some(ast.get(*id).name.clone()),
+            _ => None,
+        })
+        .chain(imported.keys().cloned())
+        .collect();
+    let script = fold_constants(
+        ast,
+        script,
+        &callables,
+        occurrence_observer
+            .as_mut()
+            .map(|observer| &mut **observer as OccurrenceObserver<'_>),
+    );
     let deferred = deferred_row_calls(ast, script);
     let definitions = ast.get(script).definitions.clone();
     if imported.is_empty()
@@ -294,8 +364,11 @@ pub fn inline_functions(
     }
     let shapes = _shape_names(ast, script);
     let aliases = _scalar_aliases(ast, script);
+    let replaced = replaced_types(ast, script);
     for &function in defined.values() {
-        found.extend(_signature_diagnostics(ast, function, &shapes, &aliases));
+        found.extend(_signature_diagnostics(
+            ast, function, &shapes, &aliases, &replaced,
+        ));
         found.extend(_body_form_diagnostics(ast, function));
     }
     found.extend(_recursion_diagnostics(ast, &defined));
@@ -368,6 +441,9 @@ pub fn inline_functions(
         if expansion.failed {
             continue;
         }
+        // The body of a def that calls another folds with what the call stands for.
+        let body = fold_expression(ast, body, false);
+        let body = declared_constant(ast, body, ast.get(function).return_type);
         let size = _measure(ast, body);
         if size.nodes > _MAX_EXPANSION_NODES || size.depth > _MAX_EXPANSION_DEPTH {
             found.push(_size_diagnostic(
@@ -457,7 +533,59 @@ pub fn inline_functions(
     let script = ast
         .push_checked(node)
         .unwrap_or_else(|error| panic!("replace() raised: {error}"));
+    let mut watch = observing(&observer);
+    let script = fold_constants(ast, script, &BTreeSet::new(), Some(&mut watch));
     (script, Vec::new())
+}
+
+/// A number constant `value` in a place that declares its type: beside a Float it would be a
+/// Float, so a `Float` place reads it as one, and a `Decimal` one names its type.
+fn declared_constant(ast: &mut Ast, value: Expr, declared: Id<TypeExpr>) -> Expr {
+    match ast.get(declared).name.as_str() {
+        "Float" => as_float(ast, value),
+        "Decimal" if free_constant(ast, value).is_some() => decimal_of(ast, value, declared),
+        _ => value,
+    }
+}
+
+/// `argument` as a parameter of the type `declared` reads it; a parameter that names its digits
+/// reads any argument but null as `Decimal(argument, p, s)`.
+///
+/// # Errors
+/// What a constant needs that the digits of the parameter do not hold.
+fn parameter_argument(
+    ast: &mut Ast,
+    argument: Expr,
+    declared: Id<TypeExpr>,
+) -> Result<Expr, String> {
+    let (Some(digits), _) = _decimal_precision_scale_fact(ast, declared) else {
+        return Ok(declared_constant(ast, argument, declared));
+    };
+    if _is_null_literal(ast, argument) {
+        return Ok(argument);
+    }
+    if let Some(value) = constant_value(ast, argument)
+        && let Some(needs) = value.misfit(digits.precision, digits.scale)
+    {
+        return Err(needs);
+    }
+    Ok(decimal_of(ast, argument, declared))
+}
+
+/// `value` as the `Decimal` or `Decimal(p, s)` that `declared` writes.
+fn decimal_of(ast: &mut Ast, value: Expr, declared: Id<TypeExpr>) -> Expr {
+    let span = span_of(ast, value.raw());
+    let mut target = ast.get(declared).clone();
+    target.nullability = Nullability::Implicit;
+    let target = checked(ast, target);
+    Expr::CastExpr(checked(
+        ast,
+        CastExpr {
+            span,
+            value,
+            target,
+        },
+    ))
 }
 
 /// The span of the node `raw` names.
@@ -725,6 +853,17 @@ impl<'a, 'o> _Expansion<'a, 'o> {
             return self._refuse(call);
         }
         let call_span = ast.get(call).span.clone();
+        // Syntax admission knows the spelling `total`. Only after binding
+        // can we tell that this call names a def, which takes no group keys.
+        if let Some(by) = ast.get(call).by {
+            self.found.push(_diagnostic(
+                ast,
+                "PIE-S2908",
+                pietto_ast::syntax_admission::BY_OUTSIDE_TOTAL,
+                ast.get(by).span.clone(),
+            ));
+            return self._refuse(call);
+        }
         if !ast.get(call).aggregate_order_by.is_empty() {
             self._refuse(call);
             self.found.push(_diagnostic(
@@ -793,6 +932,22 @@ impl<'a, 'o> _Expansion<'a, 'o> {
         // expansion is typed, the argument is checked against it.
         let mut annotated_arguments: IndexMap<String, Expr> = IndexMap::new();
         for (index, (parameter, argument)) in parameters.iter().zip(&arguments).enumerate() {
+            let declared = ast.get(*parameter).r#type;
+            let argument = match parameter_argument(ast, *argument, declared) {
+                Ok(argument) => argument,
+                Err(needs) => {
+                    let parameter = &ast.get(*parameter).name;
+                    let message = format!(
+                        "Invalid argument for def {name} at position {} ({parameter}): it {needs}",
+                        index + 1
+                    );
+                    let span = span_of(ast, argument.raw());
+                    let refusal = _diagnostic(ast, "PIE-S2395", &message, span);
+                    self.found
+                        .push(declaring_digits(ast, refusal, &needs, declared));
+                    return self._refuse(call);
+                }
+            };
             let parameter = ast.get(*parameter);
             let type_expr = ast.get(parameter.r#type);
             let slot = InlinedArgument {
@@ -804,7 +959,7 @@ impl<'a, 'o> _Expansion<'a, 'o> {
                 nullable: type_expr.nullability == Nullability::Nullable,
             };
             let parameter_name = parameter.name.clone();
-            let annotated = ast.with_inlined_argument(*argument, slot);
+            let annotated = ast.with_inlined_argument(argument, slot);
             if let Some(observer) = self.occurrence_observer.borrow_mut().as_mut() {
                 observer(ast, argument.raw(), annotated.raw());
             }
@@ -1035,26 +1190,28 @@ pub fn _rebuild(
     ) -> pietto_ast::ast_nodes::NodeId,
     mut occurrence_observer: Option<OccurrenceObserver<'_>>,
 ) -> pietto_ast::ast_nodes::NodeId {
-    use pietto_ast::ast_nodes::NodeId;
-
+    let mut children = Vec::new();
     let mut done: Vec<NodeId> = Vec::new();
-    let mut pending: Vec<(NodeId, Option<Vec<NodeId>>)> = vec![(root, None)];
-    while let Some((value, children)) = pending.pop() {
-        let Some(children) = children else {
-            let children = _children(ast, value);
-            pending.push((value, Some(children.clone())));
-            pending.extend(children.into_iter().rev().map(|child| (child, None)));
+    let mut pending = vec![(root, None)];
+    while let Some((value, start)) = pending.pop() {
+        let Some(start) = start else {
+            let start = children.len();
+            append_children(ast, value, &mut children);
+            pending.push((value, Some(start)));
+            pending.extend(children[start..].iter().rev().map(|&child| (child, None)));
             continue;
         };
-        let start = done.len() - children.len();
-        let rebuilt_children = done.split_off(start);
-        let rebuilt = if rebuilt_children == children {
+        // Each child leaves one result in field order and removes its own children.
+        let originals = &children[start..];
+        let first = done.len() - originals.len();
+        let rebuilt_children = &done[first..];
+        let rebuilt = if rebuilt_children == originals {
             value
         } else {
-            let mut next = rebuilt_children.into_iter();
-            let callee = ast.kind(value) == pietto_ast::ast_nodes::NodeKind::CallExpr;
+            let mut next = rebuilt_children.iter().copied();
+            let kind = ast.kind(value);
             ast.replace_children(value, &mut |field, old| {
-                if callee && field == "callee" {
+                if is_callee(kind, field) {
                     old
                 } else {
                     next.next().expect("one rebuilt child per child")
@@ -1062,6 +1219,8 @@ pub fn _rebuild(
             })
             .unwrap_or_else(|error| panic!("replace() raised: {error}"))
         };
+        children.truncate(start);
+        done.truncate(first);
         let result = visit(ast, value, rebuilt);
         if let Some(observer) = occurrence_observer.as_mut() {
             observer(ast, value, result);
@@ -1076,13 +1235,19 @@ pub fn _rebuild(
 
 /// py: `semantic/inline_functions.py:744` — the child nodes `_rebuild`
 /// visits, in field order (tuples flattened).
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 pub fn _children(
     ast: &pietto_ast::ast_nodes::Ast,
     value: pietto_ast::ast_nodes::NodeId,
 ) -> Vec<pietto_ast::ast_nodes::NodeId> {
-    use pietto_ast::ast_nodes::FieldValue;
+    let mut out = Vec::new();
+    append_children(ast, value, &mut out);
+    out
+}
 
-    fn flatten(value: FieldValue, out: &mut Vec<pietto_ast::ast_nodes::NodeId>) {
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+fn append_children(ast: &Ast, value: NodeId, out: &mut Vec<NodeId>) {
+    fn flatten(value: FieldValue, out: &mut Vec<NodeId>) {
         match value {
             FieldValue::Leaf => {}
             FieldValue::Node(raw) => out.push(raw),
@@ -1094,29 +1259,19 @@ pub fn _children(
         }
     }
 
-    let names = _child_names(ast, value);
-    let mut out = Vec::new();
-    for (name, field) in ast.fields(value) {
-        if names.contains(&name) {
-            flatten(field, &mut out);
+    let node = ast.node(value);
+    let kind = node.kind();
+    node.visit_fields(&mut |name, field| {
+        if !is_callee(kind, name) {
+            flatten(field, out);
         }
-    }
-    out
+    });
 }
 
-/// py: `semantic/inline_functions.py:753` — a node's fields, except a call's
-/// callee: a name that is called is never a value, so a parameter of the
-/// same name does not replace it.
-pub fn _child_names(
-    ast: &pietto_ast::ast_nodes::Ast,
-    value: pietto_ast::ast_nodes::NodeId,
-) -> Vec<&'static str> {
-    let call = ast.kind(value) == pietto_ast::ast_nodes::NodeKind::CallExpr;
-    ast.fields(value)
-        .into_iter()
-        .map(|(name, _)| name)
-        .filter(|name| !(call && *name == "callee"))
-        .collect()
+/// A called name is never a value, so a parameter of the same name cannot replace it.
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+pub(super) fn is_callee(kind: NodeKind, field: &str) -> bool {
+    kind == NodeKind::CallExpr && field == "callee"
 }
 
 /// py: `semantic/inline_functions.py:764` — `root` and every AST node below it
@@ -1131,6 +1286,7 @@ pub fn _tree_nodes(
 }
 
 /// py: `semantic/inline_functions.py:779`
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 pub fn _walk(
     ast: &pietto_ast::ast_nodes::Ast,
     root: pietto_ast::ast_nodes::NodeId,
@@ -1139,7 +1295,9 @@ pub fn _walk(
     let mut pending = vec![root];
     while let Some(value) = pending.pop() {
         found.push(value);
-        pending.extend(_children(ast, value).into_iter().rev());
+        let start = pending.len();
+        append_children(ast, value, &mut pending);
+        pending[start..].reverse();
     }
     found
 }
@@ -1250,6 +1408,36 @@ pub fn _shape_names(ast: &Ast, script: Id<Script>) -> BTreeSet<String> {
     names
 }
 
+/// The names of built-in types that the file declares or imports as types of its own.
+fn replaced_types(ast: &Ast, script: Id<Script>) -> Vec<&'static str> {
+    let script = ast.get(script);
+    let declares = |name: &str| {
+        (script.definitions.iter()).any(|definition| match definition {
+            Definition::TypeDef(id) => ast.get(*id).name == name,
+            Definition::EnumDef(id) => ast.get(*id).name == name,
+            Definition::ShapeDef(id) => ast.get(*id).name == name,
+            _ => false,
+        }) || (script.module_statements.iter()).any(|statement| match statement {
+            ModuleStatement::ImportStatement(id) => ast.get(*id).items.iter().any(|item| {
+                let item = ast.get(*item);
+                let local = item.local_name.as_deref().filter(|name| !name.is_empty());
+                matches!(
+                    item.declaration_kind,
+                    ModuleDeclarationKind::Type
+                        | ModuleDeclarationKind::Enum
+                        | ModuleDeclarationKind::Shape
+                ) && local.unwrap_or(&item.exported_name) == name
+            }),
+            _ => false,
+        })
+    };
+    (crate::semantic::catalog::REPLACEABLE_TYPE_NAMES
+        .iter()
+        .copied())
+    .filter(|name| declares(name))
+    .collect()
+}
+
 /// py: `semantic/inline_functions.py:870`
 pub fn _scalar_aliases(
     ast: &pietto_ast::ast_nodes::Ast,
@@ -1257,6 +1445,7 @@ pub fn _scalar_aliases(
 ) -> indexmap::IndexMap<String, String> {
     use pietto_ast::ast_nodes::{Definition, ModuleStatement};
     use std::collections::{HashMap, HashSet};
+    let replaced = replaced_types(ast, script);
     let script = ast.get(script);
     let mut counts: HashMap<&str, usize> = HashMap::new();
     for definition in &script.definitions {
@@ -1309,9 +1498,9 @@ pub fn _scalar_aliases(
             Some(current) if chain.contains(current) => None,
             Some(current) => match decided.get(current) {
                 Some(base) => base.clone(),
-                None => _SCALAR_TYPES
-                    .contains(&current.as_str())
-                    .then(|| current.clone()),
+                None => (_SCALAR_TYPES.contains(&current.as_str())
+                    && !replaced.contains(&current.as_str()))
+                .then(|| current.clone()),
             },
         };
         for name in chain {
@@ -1371,6 +1560,7 @@ pub fn _signature_diagnostics(
     function: Id<FunctionDef>,
     shapes: &BTreeSet<String>,
     aliases: &IndexMap<String, String>,
+    replaced: &[&str],
 ) -> Vec<Arc<Diagnostic>> {
     let node = ast.get(function);
     let mut found = Vec::new();
@@ -1412,6 +1602,7 @@ pub fn _signature_diagnostics(
             &format!("parameter {}", parameter.name),
             shapes,
             aliases,
+            replaced,
         ));
     }
     found.extend(_type_diagnostics(
@@ -1421,6 +1612,7 @@ pub fn _signature_diagnostics(
         "result",
         shapes,
         aliases,
+        replaced,
     ));
     found
 }
@@ -1433,12 +1625,19 @@ pub fn _type_diagnostics(
     role: &str,
     shapes: &BTreeSet<String>,
     aliases: &IndexMap<String, String>,
+    replaced: &[&str],
 ) -> Vec<Arc<Diagnostic>> {
     let node = ast.get(type_expr);
-    if (_SCALAR_TYPES.contains(&node.name.as_str()) || aliases.contains_key(&node.name))
-        && node.arguments.is_empty()
-    {
+    let builtin =
+        _SCALAR_TYPES.contains(&node.name.as_str()) && !replaced.contains(&node.name.as_str());
+    if (builtin || aliases.contains_key(&node.name)) && node.arguments.is_empty() {
         return Vec::new();
+    }
+    let parameter = role != "result";
+    if parameter && node.name == "Decimal" {
+        return (_decimal_precision_scale_fact(ast, type_expr).1)
+            .into_iter()
+            .collect();
     }
     let name = &ast.get(function).name;
     let message = if shapes.contains(&node.name) {
@@ -1454,7 +1653,7 @@ pub fn _type_diagnostics(
         };
         let (last, rest) = _SCALAR_TYPES.split_last().expect("scalar types");
         format!(
-            "Def {name} {role} has type {written}; a def parameter or result type is exactly {} or {last}, without arguments, or an alias of one declared in this file without arguments or `ensure`",
+            "Def {name} {role} has type {written}; a def parameter or result type is exactly {} or {last}, without arguments, or an alias of one declared in this file without arguments or `ensure`; a parameter may also be a Decimal(p, s)",
             rest.join(", ")
         )
     };
@@ -1529,15 +1728,15 @@ pub fn _position_diagnostics(
     defined: &IndexMap<String, Id<FunctionDef>>,
 ) -> Vec<Arc<Diagnostic>> {
     let mut found = Vec::new();
-    let mut pending: Vec<(FieldValue, Option<&'static str>, bool)> = roots
+    let mut pending: Vec<(FieldValue, Option<&'static str>)> = roots
         .iter()
-        .map(|root| (FieldValue::Node(*root), None, false))
+        .map(|root| (FieldValue::Node(*root), None))
         .collect();
-    while let Some((value, position, row_keys)) = pending.pop() {
+    while let Some((value, position)) = pending.pop() {
         let raw = match value {
             FieldValue::Leaf => continue,
             FieldValue::Tuple(items) => {
-                pending.extend(items.into_iter().map(|item| (item, position, row_keys)));
+                pending.extend(items.into_iter().map(|item| (item, position)));
                 continue;
             }
             FieldValue::Node(raw) => raw,
@@ -1559,6 +1758,26 @@ pub fn _position_diagnostics(
             // The table function's own arguments are its input.
             position = refused_position(NodeKind::TableFunctionFromClause);
         }
+        if let Some(window) = ast.cast::<WindowExpr>(raw) {
+            let window = ast.get(window);
+            if let Some(name) = _def_call_name(ast, window.call.raw(), defined) {
+                found.push(_diagnostic(
+                    ast,
+                    "PIE-S2397",
+                    &format!("A def call is not available in a window computation: {name}"),
+                    span_of(ast, window.call.raw()),
+                ));
+                continue;
+            }
+            pending.push((FieldValue::Node(window.spec.raw()), position));
+            // A value is a value of the row; an offset, a count and a position are literals.
+            for (index, argument) in ast.get(window.call).arguments.iter().enumerate() {
+                let value = is_window_value(&window.identity.name, index);
+                let label = position.filter(|_| !value);
+                pending.push((FieldValue::Node(argument.raw()), label));
+            }
+            continue;
+        }
         let fields = ast.fields(raw);
         let body = matches!(
             kind,
@@ -1568,36 +1787,20 @@ pub fn _position_diagnostics(
             && fields.iter().any(|(name, value)| {
                 *name == "group_by_clause" && !matches!(value, FieldValue::Leaf)
             });
-        let joined = body
-            && fields.iter().any(|(name, value)| {
-                *name == "join_clauses"
-                    && matches!(value, FieldValue::Tuple(items) if !items.is_empty())
-            });
         for (name, child) in fields {
-            let row_keys = if body {
-                !joined
-                    && !grouped
-                    && matches!(name, "select_items" | "qualify_clause" | "named_windows")
-            } else {
-                row_keys
-            };
             if kind == NodeKind::CallExpr && name == "callee" {
                 continue;
             }
             let label = if kind == NodeKind::TableFunctionFromClause && name == "call" {
                 Some(_AS_TABLE_FUNCTION)
-            } else if row_keys
-                && kind == NodeKind::WindowSpec
-                && matches!(name, "partition_by" | "order_by")
-                && position == Some("in a window computation")
-            {
+            } else if kind == NodeKind::WindowSpec && matches!(name, "partition_by" | "order_by") {
                 None
             } else if name == "order_by_clause" && grouped {
                 Some("in the ORDER BY of a grouped relation")
             } else {
                 position
             };
-            pending.push((child, label, row_keys));
+            pending.push((child, label));
         }
     }
     found
@@ -1782,21 +1985,16 @@ pub fn _callee_order(
 pub fn def_body_schemas(
     ast: &pietto_ast::ast_nodes::Ast,
     script: pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::Script>,
+    functions: &[pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::FunctionDef>],
 ) -> Vec<(
     pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::FunctionDef>,
     std::sync::Arc<crate::semantic::model::RowSchema>,
 )> {
-    use pietto_ast::ast_nodes::Definition;
     let aliases = _scalar_aliases(ast, script);
-    ast.get(script)
-        .definitions
-        .iter()
-        .filter_map(|definition| match definition {
-            // `_parameter_schema(_with_alias_bases(definition, aliases))`,
-            // without building the rebased copy that only this row reads.
-            Definition::FunctionDef(id) => Some((*id, parameter_schema(ast, *id, &aliases))),
-            _ => None,
-        })
+    // `_parameter_schema(_with_alias_bases(definition, aliases))`,
+    // without building the rebased copy that only this row reads.
+    (functions.iter())
+        .map(|id| (*id, parameter_schema(ast, *id, &aliases)))
         .collect()
 }
 
@@ -1836,7 +2034,15 @@ fn parameter_schema(
                     nullability: _NULLABILITY(r#type.nullability),
                     definition: None,
                     elements: None,
-                    digits: Default::default(),
+                    digits: Digits(
+                        _decimal_precision_scale_fact(ast, parameter.r#type)
+                            .0
+                            .map(|digits| DecimalType {
+                                precision: digits.precision,
+                                scale: digits.scale,
+                            }),
+                        false,
+                    ),
                 }),
             )
         })
@@ -1851,7 +2057,7 @@ fn parameter_schema(
 /// py: `semantic/inline_functions.py:1233` — type the expanded body over the
 /// declared parameters, each argument of a call in it fitting its parameter
 /// as it does anywhere else. Its canonical type is the declared result type,
-/// and it is never null when that says so (`DefBodyTypes`). A body that is
+/// and it is never null when that says so. A body that is
 /// always null fits only a nullable result; a body whose type stays unknown
 /// without an error fits none. `scope` is the caller's `builtin_shadows`.
 pub fn _check_body(
@@ -1904,17 +2110,6 @@ pub fn _check_body(
         )
     } else if expected.nullability == EffectiveNullability::NonNull
         && actual.nullability != EffectiveNullability::NonNull
-        && infer_row_expression_in(
-            ast,
-            body,
-            &cx,
-            &mut ValueTypes::def_body(),
-            &mut Vec::new(),
-            None,
-            &[],
-        )
-        .nullability
-            != EffectiveNullability::NonNull
     {
         if actual.nullability == EffectiveNullability::Nullable && always_null(ast, body, None) {
             // Such as `x + null`, typed as `x + x` is.
@@ -1928,18 +2123,15 @@ pub fn _check_body(
             ));
             return;
         }
-        let mut message = if actual.nullability == EffectiveNullability::Nullable {
-            format!("Def {name} body may be null, but its declared return type is not null")
+        let found = if actual.nullability == EffectiveNullability::Nullable {
+            "may be null"
         } else {
             // Unknown nullability: the checker does not prove it either way.
-            format!(
-                "Def {name} body is not proven non-null, but its declared return type is not null; add `| None` to the result type"
-            )
+            "is not proven non-null"
         };
-        message.push_str(
-            "; a body is proven non-null when every value it reads is non-null, except through `/`, `%`, `and`, `or`, `nullif` or `matches`",
-        );
-        message
+        format!(
+            "Def {name} body {found}, but its declared return type is not null; add `| None` to the result type; a body is proven non-null when every value it reads is non-null, except through `nullif`, `matches`, and `/` or `%` by anything but a written number other than 0"
+        )
     } else {
         return;
     };

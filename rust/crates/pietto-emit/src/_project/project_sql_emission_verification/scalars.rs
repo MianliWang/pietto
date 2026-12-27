@@ -13,9 +13,48 @@ pub(super) fn same_chain(a: &Chain, b: &Chain) -> bool {
     }
 }
 
+/// The literals that the query reads twice, and each literal that stands for a constant or for a
+/// literal of a `def` which another read has in the text: no slot holds one.
+fn repeated_literals(ast: &Ast, plan: &ProjectSQLPlan) -> HashSet<NodeId> {
+    use pietto_plan::_project::project_sql_plan_literals::{ProjectSQLLiteralTag, text_places};
+    use pietto_plan::_project::project_sql_plan_verification::_numeric_reason;
+    let positions = || plan.literal_sites.iter().map(|site| &site.position);
+    let mut reads = std::collections::BTreeMap::new();
+    for position in positions() {
+        let read = ast.written_literal(position.literal);
+        *reads.entry(read).or_insert(0) += 1;
+    }
+    let twice = |literal| reads.get(&ast.written_literal(literal)) > Some(&1);
+    let mut kept: std::collections::BTreeSet<_> = text_places(ast, plan).collect();
+    for site in &plan.literal_sites {
+        let position = &site.position;
+        // The expressions around the number say it again, and not only the plan.
+        let counted = || {
+            let name = &position.value_type.as_ref()?.resolved_type.name;
+            let tag = (ProjectSQLLiteralTag::ALL.iter()).find(|tag| tag.value() == *name)?;
+            _numeric_reason(ast, position, *tag)
+        };
+        if (site.reason).is_some_and(|reason| reason.value() != "repeated_operand")
+            || twice(position.literal)
+            || counted().is_some()
+        {
+            kept.extend(ast.declared_places(position.literal));
+        }
+    }
+    positions()
+        .map(|position| position.literal)
+        .filter(|literal| {
+            let mut declared = ast.declared_places(*literal).iter();
+            twice(*literal) || declared.any(|place| kept.contains(place))
+        })
+        .map(|literal| literal.raw())
+        .collect()
+}
+
 /// py: `_project/project_sql_emission_verification.py:600`
 /// `civil`: the `Date` or `Timestamp` that a `Text` literal compares as in its test.
-#[allow(clippy::ptr_arg)] // the body appends to both (Python passes the state lists)
+/// `repeated`: [`repeated_literals`] of the plan, once a value asks for them.
+#[allow(clippy::ptr_arg, clippy::too_many_arguments)] // appends to both lists of the state
 pub fn _verify_value(
     ast: &Ast,
     request: &PreparedEmission,
@@ -24,8 +63,11 @@ pub fn _verify_value(
     civil: Option<&str>,
     expressions_seen: &mut Vec<ProjectSQLExpression>,
     nodes: &mut Vec<ValueNode>,
+    repeated: &OnceCell<HashSet<NodeId>>,
 ) -> Check<bool> {
     use pietto_ast::ast_nodes::Expr as Node;
+    use pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralTag as Tag;
+    use pietto_plan::_project::project_sql_plan_verification::_numeric_reason;
     use pietto_plan::py::{SQLAnchorOrSQLUnary as A, SQLLiteralOrSQLParameter as L};
     let plan = request.plan().map_err(|_| "ValueError")?;
     let is_original = |item: &Original, expected: &ProjectSQLExpression| matches!(item, Original::Expression(e) if e == expected);
@@ -104,12 +146,20 @@ pub fn _verify_value(
         return Ok(false);
     };
     let physical = parameters::literal_physical(&request.family, &tag);
+    let labelled = civil == Some(enums::TAG);
     let cast = match civil {
+        Some(_) if labelled && tag == "Text" => match request.family.as_str() {
+            "postgres" => Some("pg_enum"),
+            _ => physical,
+        },
         Some(civil) if tag == "Text" => parameters::parameter_physical(&request.family, civil),
         Some(_) => None,
         None => physical,
     };
-    if !is_original(&anchor.original, &original) || Some(anchor.physical_type.as_str()) != cast {
+    if !is_original(&anchor.original, &original)
+        || Some(anchor.physical_type.as_str()) != cast
+        || anchor.label.is_some() != labelled
+    {
         return Ok(false);
     }
     nodes.push(value.clone());
@@ -142,6 +192,7 @@ pub fn _verify_value(
             "aggregate_argument",
             "satisfying",
             "qualify",
+            "relation_order",
         ]
         .contains(&role)
     {
@@ -161,14 +212,49 @@ pub fn _verify_value(
             let E::ProjectSQLLiteral(literal) = &original else {
                 return Ok(false);
             };
-            let authored = PyValue::from(&ast.get(literal.expression).value);
+            let read = &ast.get(literal.expression).value;
+            let authored = PyValue::from(&read.typed(&tag));
+            // No slot holds an Int that a Float beside it makes a Float.
+            let slotless =
+                tag == "Float" && matches!(read, pietto_ast::ast_nodes::LiteralValue::Int(_));
+            // Nor a number that its neighbours count or can write twice.
+            let numeric = (Tag::ALL.iter().find(|kind| kind.value() == tag))
+                .and_then(|kind| _numeric_reason(ast, &site.position, *kind));
+            let twice = || {
+                let literals = repeated.get_or_init(|| repeated_literals(ast, &plan));
+                literals.contains(&site.position.literal.raw())
+            };
             Ok(
                 parameters::same_value(&leaf.value, &authored).map_err(|_| "TypeError")?
                     && site.disposition.value() == "preserved_with_reason"
+                    && (tag != "Decimal" || decimals::literal_digits(&authored).is_some())
                     && ((reason == Some("preserve_policy") && policy == "preserve_literals")
+                        || (slotless
+                            && policy == "bind_safe_literals"
+                            && reason == Some("original_scalar_representation_unavailable"))
+                        || (policy == "bind_safe_literals"
+                            && (numeric.is_some_and(|why| reason == Some(why.value()))
+                                || reason == Some("repeated_operand") && twice()))
+                        // An `Int` constant that a Decimal operation takes as any `Int`.
+                        || (reason == Some("declared_constant_type")
+                            && matches!(authored, PyValue::Int(_))
+                            && ast.literal_origin(literal.expression.raw()).is_some_and(pietto_ast::ast_nodes::LiteralOrigin::is_declared)
+                            && (site.position.ancestry.iter().rev())
+                                .map(|(parent, _)| parent)
+                                .find(|parent| !matches!(parent, Node::UnaryExpr(_)))
+                                .is_some_and(|parent| {
+                                    matches!(
+                                        parent,
+                                        Node::BinaryExpr(_)
+                                            | Node::ConditionalExpr(_)
+                                            | Node::CallExpr(_)
+                                            | Node::CastExpr(_)
+                                    )
+                                }))
                         || (reason == Some("specialized_or_structural_context")
                             && policy == "bind_safe_literals"
                             && (!["select", "let", "where", "on", "unknown"].contains(&role)
+                                || ast.literal_origin(literal.expression.raw()).is_some_and(pietto_ast::ast_nodes::LiteralOrigin::is_fixed)
                                 || (matches!(&authored, PyValue::Int(n) if n.digit_count() == 19 && *n == i64::MIN.into())
                                     && ast.replaced_literal(literal.expression.raw()).is_none())
                                 || _active_specialized_literal(
@@ -211,7 +297,7 @@ pub fn _verify_value(
                 && fixed.tag == slot.tag
                 && parameters::same_value(
                     &leaf.fixed.value(),
-                    &PyValue::from(&ast.get(bound.expression).value),
+                    &PyValue::from(&ast.get(bound.expression).value.typed(&tag)),
                 )
                 .map_err(|_| "TypeError")?
                 && policy == "bind_safe_literals")
@@ -261,10 +347,11 @@ pub fn _decimal_operand_origin(ast: &Ast, value: &RowValue, family: &str) -> Opt
         RowValue::SQLStageReference(r) if r.column.field.is_some() && r.column.source_port.is_some()
     );
     let computed = matches!(family, "postgres" | "mysql")
-        && matches!(
-            value,
-            RowValue::SQLStageReference(_) | RowValue::SQLOperation(_)
-        );
+        && match value {
+            RowValue::SQLStageReference(_) | RowValue::SQLOperation(_) => true,
+            RowValue::SQLAnchor(_) | RowValue::SQLUnary(_) => realization.tag == "Decimal",
+            _ => false,
+        };
     let parameter = matches!(value, RowValue::SQLParameterRead(_));
     match realization.tag.as_str() {
         "Decimal" if parameter => Some("decimal_parameter"),
@@ -363,6 +450,15 @@ pub fn _row_realization(
                 _ => unreachable!("a scalar call"),
             };
             let statics = rows::scalar_call_literals(ast, &symbol.name, operand_values);
+            if symbol.name == "round" && tag == "Decimal" {
+                let rounded = fractions::round_of(ast, operand_values);
+                let rounded = rounded.ok_or("decimal round arguments")?;
+                let (digits, _) = rounded.result(ast, family).ok_or("decimal round digits")?;
+                if mysql && !rounded.native() && rounded.past_mysql(ast) != Some(false) {
+                    return Err("decimal round outside MySQL's words");
+                }
+                return Ok(Arc::new(decimal_carrier(family, &nullable, digits)?));
+            }
             // S01: emission's blockers, which verification re-derives first, leave a MySQL
             // target-checked `abs` only in its cell.
             rows::resolved_scalar_call_realization(
@@ -376,7 +472,7 @@ pub fn _row_realization(
                     || symbol.name == "round"
                         && operand_values
                             .iter()
-                            .all(|value| _round_repeatable(value, 0)),
+                            .all(|value| _round_repeatable(ast, value, 0)),
                 mysql,
             )
         }
@@ -388,7 +484,19 @@ pub fn _row_realization(
             rows::resolved_conditional_realization(family, tag, &nullable, operands, &statics)
         }
         "membership" => rows::resolved_membership_realization(family, tag, &nullable, operands),
-        "cast" => rows::resolved_cast_realization(family, tag, &nullable, at(0)?),
+        "cast" => {
+            let E::ProjectSQLCast(cast) = expression else {
+                return Err("logical expression kind");
+            };
+            rows::resolved_cast_realization(
+                family,
+                tag,
+                declared_decimal(ast, ast.get(cast.expression).target),
+                &nullable,
+                at(0)?,
+                _decimal_operand_origin(ast, operand_values.first().ok_or("IndexError")?, family),
+            )
+        }
         "unary" if operator == Some("not") => {
             if tag != "Bool"
                 || operands.len() != 1
@@ -473,14 +581,56 @@ pub fn _row_realization(
     resolved.map_err(|problem| problem.1)
 }
 
-/// A Decimal operation has the digits that its operands give it here.
+/// The carrier of a Decimal of these digits.
+fn decimal_carrier(
+    family: &str,
+    nullable: &pietto_project_core::py::BoolOrStr,
+    (precision, scale): decimals::Digits,
+) -> Check<Realization> {
+    let kind = match family {
+        "postgres" => "pg_numeric",
+        "mysql" if scale <= 30 => "my_decimal",
+        "mysql" => return Err("decimal scale outside MySQL's range"),
+        _ => return Err("decimal target"),
+    };
+    let carrier = |kind: &str| {
+        dict_pairs(&[
+            ("kind", rows::str_value(kind)),
+            ("precision", Value::Int(PyInt::from(precision))),
+            ("scale", Value::Int(PyInt::from(scale))),
+        ])
+    };
+    Ok(Realization::new(
+        "Decimal",
+        carrier(kind),
+        nullable.clone(),
+        carrier("decimal"),
+        None,
+    ))
+}
+
+/// The carrier of the average of a Decimal, which an empty group or frame does not have.
+pub(super) fn _decimal_mean(family: &str, value: &Realization) -> Check<Realization> {
+    let digits = rows::_decimal_parameters(family, value).ok_or("decimal average argument")?;
+    if family == "mysql" && fractions::mean_past_mysql(digits) {
+        return Err("decimal average outside MySQL's digits");
+    }
+    let (mean, _) = fractions::mean_digits(digits).ok_or("decimal average digits")?;
+    let nullable = pietto_project_core::py::BoolOrStr::Bool(true);
+    decimal_carrier(family, &nullable, mean)
+}
+
+/// A Decimal operation has the digits that its operands give it here, and MySQL's guards write
+/// again only operands that they may.
 pub(super) fn _verify_decimal(ast: &Ast, family: &str, operation: &SQLOperation) -> Check<()> {
     let typed = operation.realization.tag == "Decimal"
-        && (matches!(operation.kind.as_str(), "arithmetic" | "conditional")
-            || matches!(
-                operation.original.callee_name(),
-                Some("coalesce" | "nullif" | "round")
-            ));
+        && (matches!(
+            operation.kind.as_str(),
+            "arithmetic" | "conditional" | "cast"
+        ) || matches!(
+            operation.original.callee_name(),
+            Some("coalesce" | "nullif" | "round")
+        ));
     if !typed {
         return Ok(());
     }
@@ -490,6 +640,21 @@ pub(super) fn _verify_decimal(ast: &Ast, family: &str, operation: &SQLOperation)
         || family == "mysql" && digits.1 > 30
     {
         return Err("decimal operation carrier");
+    }
+    let rounded = fractions::rounded(ast, operation);
+    let repeated: Vec<&RowValue> = match &rounded {
+        Some(rounded) => rounded.repeated(ast, family),
+        None if operator(ast, &operation.original) == Some("%") => {
+            fractions::remainder_repeated(ast, family, operation)
+        }
+        None => Vec::new(),
+    };
+    if family == "mysql"
+        && !repeated
+            .into_iter()
+            .all(|value| _round_repeatable(ast, value, 0))
+    {
+        return Err("decimal guard operands");
     }
     Ok(())
 }
@@ -516,15 +681,46 @@ pub(super) fn is_float(ast: &Ast, value: &RowValue) -> bool {
     rows::realization_of(ast, value, "mysql").tag == "Float"
 }
 
-/// How a MySQL statement that `reads_in_order` writes an equality or a range of Floats in a place
-/// where rows are `kept`.
+/// Whether the SQL of a range is two tests, as each pair of its values compares by itself: its value
+/// and one bound are exact, the other is a Float, and as Floats two of the exact values could be one.
+pub(super) fn splits(ast: &Ast, family: &str, value: &rows::SQLOperation) -> bool {
+    let ("between", [tested, low, high]) = (value.kind.as_str(), &value.operands[..]) else {
+        return false;
+    };
+    let tag = |value| rows::realization_of(ast, value, family).tag.clone();
+    let exact = match (tag(low).as_str(), tag(high).as_str()) {
+        ("Float", "Int" | "Decimal") => high,
+        ("Int" | "Decimal", "Float") => low,
+        _ => return false,
+    };
+    let null = |value| rows::_typed_null(&rows::realization_of(ast, value, family));
+    if !matches!(tag(tested).as_str(), "Int" | "Decimal") || null(exact) || null(tested) {
+        return false;
+    }
+    let digits = |value| decimals::digits_of(ast, family, value);
+    let Some((left, right)) = digits(tested).zip(digits(exact)) else {
+        return true;
+    };
+    floats_can_tie(left, right)
+}
+
+// A whole number and one of 15 digits are never one Float, nor are two that need 15 together.
+fn floats_can_tie((whole, places): decimals::Digits, (other, others): decimals::Digits) -> bool {
+    (whole - places).max(other - others) + places.max(others) > 15
+        && (places > 0 || other > 15)
+        && (others > 0 || whole > 15)
+}
+
+/// How a MySQL statement that `reads_in_order` writes an equality or a range that compares Floats in
+/// a place where rows are `kept`.
 pub fn _zero_test(ast: &Ast, kept: Kept, value: &rows::SQLOperation) -> ZeroTest {
     let operands = &value.operands[..];
-    if !(operands.first()).is_some_and(|operand| is_float(ast, operand)) {
+    if !operands.iter().any(|operand| is_float(ast, operand)) {
         return ZeroTest::Plain;
     }
     let kind = |operand| zero_operand(ast, operand);
     let (operator, left, right) = match (value.kind.as_str(), operands) {
+        ("between", _) if splits(ast, "mysql", value) => return ZeroTest::Plain,
         ("between", [value, low, high]) => {
             return range_test(kept, kind(value), kind(low), kind(high));
         }
@@ -678,16 +874,33 @@ pub(super) fn chain_of(value: &RowValue) -> Option<Chain> {
     }
 }
 
-/// Whether MySQL's Float `round` may write this operand again: no `?`, no read of another relation
-/// and at most one `round` of an operation above any of its leaves.
-fn _round_repeatable(value: &RowValue, rounds: usize) -> bool {
+/// Whether MySQL's guard of a zero divisor, a `round` that names its mode or a Float `round` may
+/// write this operand again: no `?`, no read of another relation and at most one of these above any
+/// of its leaves.
+fn _round_repeatable(ast: &Ast, value: &RowValue, rounds: usize) -> bool {
     if let RowValue::SQLOperation(operation) = value {
         let copies = operation.realization.tag == "Float"
             && operation.original.callee_name() == Some("round")
             && matches!(operation.operands.first(), Some(RowValue::SQLOperation(_)));
+        let rounded =
+            fractions::rounded(ast, operation).filter(|_| operation.realization.tag == "Decimal");
+        let copies = copies
+            || match &rounded {
+                Some(rounded) => !rounded.repeated(ast, "mysql").is_empty(),
+                None => {
+                    operation.realization.tag == "Decimal"
+                        && operator(ast, &operation.original) == Some("%")
+                        && !fractions::remainder_repeated(ast, "mysql", operation).is_empty()
+                }
+            };
+        // The SQL of a `round` over a quotient writes the quotient's operands, not the quotient.
+        let operands = rounded.map_or_else(
+            || operation.operands.iter().collect(),
+            |rounded| rounded.values,
+        );
         return !(copies && rounds > 0)
-            && (operation.operands.iter())
-                .all(|operand| _round_repeatable(operand, rounds + usize::from(copies)));
+            && (operands.into_iter())
+                .all(|operand| _round_repeatable(ast, operand, rounds + usize::from(copies)));
     }
     if let Some(chain) = chain_of(value) {
         let nodes = parameters::value_nodes(&chain);
@@ -783,7 +996,6 @@ pub fn resolved_row_realization(
     // A MySQL Int `/` or `%` over signed operands, bound or not, or a typed NULL, under a guard.
     let division = || {
         family == "mysql"
-            && !nullable_false
             && operands.len() == 2
             && (operands.iter())
                 .all(|item| rows::_typed_null(item) || grouping::mysql_summed_int(item))
@@ -836,16 +1048,23 @@ pub fn resolved_row_realization(
         let [first, lower, upper] = operands else {
             return Err("unpack");
         };
-        let civil = |v: &Realization| v.tag != first.tag && rows::civil_pair(family, first, v);
         let digits = |item: &&Realization| decimals::operand_digits(family, item, None);
-        let exact = operands.iter().any(|item| item.tag == "Decimal")
-            && operands.iter().all(|item| digits(item).is_some());
+        // Decimals beside Ints compare exactly, and both beside a Float as Floats.
+        let any = |tag: &str| operands.iter().any(|item| item.tag == tag);
+        let number = |item: &&Realization| match item.tag.as_str() {
+            "Int" => rows::_typed_null(item) || rows::proven_int_bounds(item).is_some(),
+            tag => matches!(tag, "Decimal" | "Float"),
+        };
+        let exact = any("Decimal") && operands.iter().all(|item| digits(item).is_some())
+            || any("Float") && operands.iter().all(number);
+        let civil = |v: &Realization| v.tag != first.tag && rows::civil_pair(family, first, v);
         if tag != "Bool"
             || !rows::COMPARABLE.contains(&first.tag.as_str())
                 && !matches!(first.tag.as_str(), "UUID" | "Bool")
             || !exact
-                && (lower.tag != first.tag && !civil(lower)
-                    || upper.tag != first.tag && !civil(upper))
+                && [lower, upper]
+                    .iter()
+                    .any(|v| v.tag != first.tag && !civil(v))
             || rows::_typed_null(first)
             || rows::_typed_null(lower) && rows::_typed_null(upper)
         {
@@ -861,14 +1080,12 @@ pub fn resolved_row_realization(
         {
             return Err("between domain");
         }
-        let keys = |r: &Realization, names: &[&str]| -> Vec<Option<Value>> {
-            names.iter().map(|k| r.domain.get(*k).cloned()).collect()
-        };
-        let text = ["encoding", "collation", "padding"];
-        if first.tag == "Text" && bounds.iter().any(|v| keys(first, &text) != keys(v, &text)) {
+        let profile = rows::_text_domain(first);
+        if first.tag == "Text" && bounds.iter().any(|v| rows::_text_domain(v) != profile) {
             return Err("text between domain");
         }
-        if ["Timestamp", "Date", "UUID"].contains(&first.tag.as_str())
+        if ["Timestamp", "Date", "UUID", "Duration", "Instant", "Enum"]
+            .contains(&first.tag.as_str())
             && bounds.iter().any(|v| {
                 !civil(v)
                     && (!dict_eq(&first.storage, &v.storage) || !dict_eq(&first.domain, &v.domain))
@@ -876,10 +1093,9 @@ pub fn resolved_row_realization(
         {
             return Err("temporal or UUID between carrier");
         }
-        if first.tag == "Float"
-            && !std::iter::once(first)
-                .chain(bounds.iter().copied())
-                .all(|v| _float_carrier(v, Some(family), true))
+        if operands.iter().any(|item| item.tag == "Float")
+            && !(std::iter::once(first).chain(bounds.iter().copied()))
+                .all(|v| v.tag != "Float" || _float_carrier(v, Some(family), true))
         {
             return Err("float between carrier");
         }
@@ -898,6 +1114,11 @@ pub fn resolved_row_realization(
             return Err("logical domain");
         }
         return boolean();
+    }
+    if (binary || kind == "unary")
+        && let Some(result) = durations::arithmetic(family, operator, tag, nullable, operands)
+    {
+        return Ok(result);
     }
     if binary
         && tag == "Decimal"
@@ -928,6 +1149,8 @@ pub fn resolved_row_realization(
         for (item, origin) in [(left, left_origin), (right, right_origin)] {
             let written = if origin == "int_literal" {
                 match rows::proven_int_bounds(item) {
+                    // An Int constant is any Int, and has the digits of one.
+                    Some((i64::MIN, i64::MAX)) => None,
                     Some((low, high)) if low == high => Some(low.to_string()),
                     _ => return Err("decimal literal operand"),
                 }
@@ -939,36 +1162,24 @@ pub fn resolved_row_realization(
             words.push((digits, item.tag == "Int", origin == "decimal_column"));
         }
         let words: [_; 2] = words.try_into().map_err(|_| "decimal operand count")?;
-        if family == "mysql" && decimals::mysql_words(operator, words) > 9 {
+        if family == "mysql"
+            && !matches!(operator, Some("/" | "%"))
+            && decimals::mysql_words(operator, words) > 9
+        {
             return Err("decimal arithmetic outside MySQL's words");
         }
         let ((precision, scale), _) =
             decimals::arithmetic_digits(operator, words.map(|(digits, ..)| digits))
                 .ok_or("decimal operator or scale")?;
-        if family == "mysql" && scale > 30 {
-            return Err("decimal scale outside MySQL's range");
-        }
-        let storage_kind = if family == "postgres" {
-            "pg_numeric"
-        } else {
-            "my_decimal"
+        let limited = match operator {
+            Some("/") => fractions::quotient_past_mysql(words.map(|(digits, ..)| digits), scale),
+            Some("%") => fractions::remainder_past_mysql(words.map(|(digits, ..)| digits)),
+            _ => false,
         };
-        let number = |n: i64| Value::Int(PyInt::from(n));
-        return Ok(Realization::new(
-            "Decimal",
-            dict_pairs(&[
-                ("kind", rows::str_value(storage_kind)),
-                ("precision", number(precision)),
-                ("scale", number(scale)),
-            ]),
-            nullable.clone(),
-            dict_pairs(&[
-                ("kind", rows::str_value("decimal")),
-                ("precision", number(precision)),
-                ("scale", number(scale)),
-            ]),
-            None,
-        ));
+        if family == "mysql" && limited {
+            return Err("decimal division outside MySQL's words");
+        }
+        return decimal_carrier(family, nullable, (precision, scale));
     }
     if kind == "unary" && tag == "Decimal" {
         let inner = match operands {
@@ -989,6 +1200,22 @@ pub fn resolved_row_realization(
             None,
         ));
     }
+    // An Int beside a Float in arithmetic is its CAST.
+    let cast = float_result();
+    let read: Vec<&Realization> = match operands {
+        [left, right]
+            if binary && tag == "Float" && (left.tag == "Float" || right.tag == "Float") =>
+        {
+            let int = |item: &Realization| {
+                !rows::_typed_null(item) && rows::proven_int_bounds(item).is_some()
+            };
+            (operands.iter())
+                .map(|item| if int(item) { &cast } else { *item })
+                .collect()
+        }
+        _ => operands.to_vec(),
+    };
+    let operands = read.as_slice();
     if matches!(kind, "binary" | "unary")
         && tag == "Float"
         && operands.iter().all(|item| item.tag == "Float")
@@ -1104,9 +1331,15 @@ pub fn resolved_row_realization(
         ));
     }
     let mut bounds: Vec<(i128, i128)> = Vec::new();
+    // None beside any value is None, which 0 stands for.
+    let absent = operands.iter().any(|item| item.absent);
     for item in operands {
         let (low, high) = rows::proven_int_bounds(item).ok_or("int range proof")?;
-        bounds.push((low.into(), high.into()));
+        bounds.push(if absent {
+            (0, 0)
+        } else {
+            (low.into(), high.into())
+        });
     }
     let operand = |k: usize| operands.get(k).copied().ok_or("IndexError");
     let bound = |k: usize| bounds.get(k).copied().ok_or("IndexError");
@@ -1213,8 +1446,24 @@ pub fn _order_key(realization: &Realization, family: &str) -> bool {
             rows::extended_expressions(family) && _float_carrier(realization, Some(family), true)
         }
         "UUID" => _uuid_carrier(realization, family),
+        "Duration" | "Instant" => durations::carried(family, realization),
+        "Enum" => _enum_carrier(realization, family),
         _ => _temporal_carrier(realization),
     }
+}
+
+/// Whether `realization` holds each label of an `enum` as `family` has it: PostgreSQL in the type of
+/// the column, MySQL as a text of the binary collation.
+fn _enum_carrier(realization: &Realization, family: &str) -> bool {
+    let kind = if family == "postgres" {
+        "pg_enum"
+    } else {
+        "my_utf8mb4_text"
+    };
+    let is = |held: &rows::Dict, key: &str, kind: &str| {
+        held.get(key).is_some_and(|value| rows::str_is(value, kind))
+    };
+    is(&realization.storage, "kind", kind) && is(&realization.domain, "kind", "enum")
 }
 
 /// py: `_project/project_sql_emission_verification.py:2125`
@@ -1305,6 +1554,20 @@ pub(super) fn _failure_evidence(ast: &Ast, family: &str, value: &RowValue) -> Ve
     let RowValue::SQLOperation(operation) = value else {
         return Vec::new();
     };
+    if operation.realization.tag == "Decimal" {
+        let checked = decimals::computed(ast, family, operation).is_some_and(|(_, held)| held);
+        let divided = match fractions::rounded(ast, operation) {
+            Some(rounded) => rounded.zero(ast),
+            None => fractions::remainder_zero(ast, operation),
+        };
+        let kinds = [
+            (checked, "target_checked_decimal_overflow"),
+            (divided, "target_checked_decimal_division"),
+        ];
+        return (kinds.into_iter())
+            .filter_map(|(found, kind)| found.then_some(kind))
+            .collect();
+    }
     // A MySQL `lpad` to more characters than the smallest packet holds.
     if family == "mysql"
         && operation.kind == "scalar_call"
@@ -1317,9 +1580,6 @@ pub(super) fn _failure_evidence(ast: &Ast, family: &str, value: &RowValue) -> Ve
             Some((_, high)) if high <= 256 => Vec::new(),
             _ => vec!["target_checked_text_packet"],
         };
-    }
-    if decimals::computed(ast, family, operation).is_some_and(|(_, checked)| checked) {
-        return vec!["target_checked_decimal_overflow"];
     }
     if operation.kind != "arithmetic" {
         return Vec::new();
@@ -1339,7 +1599,8 @@ pub(super) fn _failure_evidence(ast: &Ast, family: &str, value: &RowValue) -> Ve
             evidence.push("target_checked_binary64_underflow");
         }
     }
-    let divides = matches!(written, Some("/" | "%"));
+    // The SQL of a `Duration` names the zero divisor itself.
+    let divides = matches!(written, Some("/" | "%")) && operation.realization.tag != "Duration";
     if divides && (family == "postgres" || !float && _divides_guarded(ast, operation))
         || float && written == Some("/")
     {
@@ -1366,6 +1627,9 @@ pub fn _target_checked(ast: &Ast, family: &str, value: &RowValue) -> bool {
         "mysql" => "my_signed_int",
         _ => return false,
     };
+    if value.realization.tag == "Duration" {
+        return durations::may_pass(value);
+    }
     if value.realization.tag != "Int"
         || value.realization.binding
         || !dict_eq(&value.realization.storage, &dict(&[("kind", storage)]))
@@ -1407,15 +1671,47 @@ pub fn _target_checked(ast: &Ast, family: &str, value: &RowValue) -> bool {
 }
 
 /// py: `_project/project_sql_emission_verification.py:2242`
-/// An Int arithmetic operand that is a typed NULL: rendered as a CAST to the target's Int
-/// carrier, as the checked realization requires.
-pub fn _null_cast(value: &RowValue, position: usize) -> bool {
+/// A typed NULL operand of Int arithmetic or of `abs`, or the first of a MySQL `nullif` that is no
+/// `Date` or `Timestamp`: rendered as a CAST to the target's carrier of the checked realization.
+/// MySQL also needs an integer NULL beside two exact numbers it could otherwise round together.
+pub fn _null_cast(ast: &Ast, family: &str, value: &RowValue, position: usize) -> bool {
     let RowValue::SQLOperation(value) = value else {
         return false;
     };
-    value.kind == "arithmetic"
-        && value.realization.tag == "Int"
-        && matches!(value.operands.get(position), Some(RowValue::SQLNull(_)))
+    if !matches!(value.operands.get(position), Some(RowValue::SQLNull(_))) {
+        return false;
+    }
+    if family == "mysql" && value.kind == "between" {
+        let [tested, low, high] = &value.operands[..] else {
+            return false;
+        };
+        let bound = if position == 1 { high } else { low };
+        let digits = |operand| decimals::digits_of(ast, family, operand);
+        let Some((a, b)) = digits(tested).zip(digits(bound)) else {
+            return false;
+        };
+        if a.1 == 0 && b.1 == 0 {
+            for operand in [tested, bound] {
+                let item = rows::realization_of(ast, operand, family);
+                if !item.varies
+                    && rows::proven_int_bounds(&item).is_some_and(|(lo, hi)| {
+                        lo.unsigned_abs().max(hi.unsigned_abs()) < 1 << f64::MANTISSA_DIGITS
+                    })
+                {
+                    return false;
+                }
+            }
+        }
+        return floats_can_tie(a, b);
+    }
+    let tag = value.realization.tag.as_str();
+    let first = family == "mysql"
+        && position == 0
+        && value.original.callee_name() == Some("nullif")
+        && ["Bool", "Int", "Float", "Decimal", "Text", "Duration"].contains(&tag);
+    first
+        || value.kind == "arithmetic" && tag == "Int"
+        || value.original.callee_name() == Some("abs")
 }
 
 /// Check that MySQL compares the `Date` at `position` as a DATETIME(6), for a `Timestamp` beside it.
@@ -1611,10 +1907,10 @@ pub fn _verify_row_value(
             let read = column.realization.clone().ok_or("AttributeError")?;
             let mut expected = read.clone();
             if expected.nullable == BoolOrStr::Bool(false)
-                && let Some(wider) = &nullable
+                && let Some(nullable) = &nullable
             {
                 expected = Arc::new(Realization {
-                    nullable: wider.clone(),
+                    nullable: nullable.clone(),
                     ..(*expected).clone()
                 });
             }
@@ -1684,13 +1980,16 @@ pub fn _verify_row_value(
                         if tag.as_ref() == Some(&column.tag)
                             && nullable == Some(BoolOrStr::Bool(true)) =>
                     {
-                        Arc::new(Realization::new(
-                            &column.tag,
-                            column.storage.clone(),
-                            BoolOrStr::Bool(true),
-                            column.domain.clone(),
-                            column.proven_int_range,
-                        ))
+                        Arc::new(
+                            Realization::new(
+                                &column.tag,
+                                column.storage.clone(),
+                                BoolOrStr::Bool(true),
+                                column.domain.clone(),
+                                column.proven_int_range,
+                            )
+                            .from_texts([&*column]),
+                        )
                     }
                     _ => return Err("scalar read"),
                 }
@@ -1953,10 +2252,7 @@ pub fn _verify_row_value(
                 return Err("parameter read correspondence");
             }
             // A Decimal carrier is re-read from the authored declaration.
-            let decimal = pietto_project_core::_project::query_parameters::declared_decimal(
-                ast,
-                ast.get(parameter.declaration).r#type,
-            );
+            let decimal = declared_decimal(ast, ast.get(parameter.declaration).r#type);
             let Some(BoolOrStr::Bool(nullable)) = nullable else {
                 unreachable!("checked")
             };
@@ -2052,8 +2348,13 @@ pub fn _verify_row_value(
                     reference_type,
                 )?);
             }
-            let expected =
+            let mut expected =
                 _row_realization(ast, request, &expression, &operands, &operation.operands)?;
+            let held = &operation.realization;
+            if let Some(written) = held.proven_most.filter(|_| !held.binding) {
+                // A binding has the CAST of its query, which the check of its bytes compares.
+                expected = rows::cast_text(&expected, written).ok_or("text width")?;
+            }
             if !_same_realization(&operation.realization, &expected) {
                 return Err("operator realization");
             }
@@ -2065,7 +2366,7 @@ pub fn _verify_row_value(
                 rows::callee_name(&expression),
                 &expected.tag,
                 links.len(),
-                rows::constant_width(&operation.operands),
+                rows::written_form(ast, rows::callee_name(&expression), &operation.operands),
             ) {
                 if !again || !rows::holds_placeholder(&operation.operands[position]) {
                     continue;
@@ -2111,6 +2412,7 @@ fn constant(
         civil,
         &mut state.expressions,
         &mut state.value_nodes,
+        &state.repeated,
     )? {
         return Err("constant chain");
     }
@@ -2119,13 +2421,22 @@ fn constant(
 }
 
 /// The operands of `expression` that are `Text` literals of a test beside a `Date` or a
-/// `Timestamp`, each with the type it compares as, read again from the plan.
+/// `Timestamp`, each with the type it compares as, or the one of an `instant`, read again from the
+/// plan.
 fn civil_literals(
     ast: &Ast,
     request: &PreparedEmission,
     expression: &ProjectSQLExpression,
     operands: &[&ProjectSQLExpression],
 ) -> Vec<Option<&'static str>> {
+    if rows::callee_name(expression) == Some("instant") {
+        // The time that `instant` reads may be the text of one.
+        let mut read = vec![None; operands.len()];
+        if let (Some(first), Some(time)) = (read.first_mut(), operands.first()) {
+            *first = rows::authored_text(ast, time).map(|_| "Timestamp");
+        }
+        return read;
+    }
     let test = match expression {
         E::ProjectSQLComparison(_) | E::ProjectSQLBetween(_) | E::ProjectSQLMembership(_) => true,
         E::ProjectSQLScalarCall(call) => call.callee_symbol.name == "same_value",

@@ -41,7 +41,7 @@ pub const _OTHER: &str = "An asof `on` takes only field `==` keys and one time t
 pub const _FLIPPED: &[(&str, &str)] = &[(">=", "<="), (">", "<"), ("<=", ">="), ("<", ">")];
 
 /// py: `_asof_join.py:56`
-pub const TIME_TYPES: &[&str] = &["Date", "Timestamp"];
+pub const TIME_TYPES: &[&str] = &["Date", "Timestamp", "Instant"];
 
 /// py: `_asof_join.py:57`
 pub const _LATER: &str = "_pietto_asof_later";
@@ -140,9 +140,9 @@ pub fn asof_form(
     let node = ast.get(clause);
     let on = ast.get(node.on_clause.expect("an asof JOIN with `on`"));
     let target = node.target_binding_name.as_str();
-    // A check's second query holds a copy of the whole JOIN: what is copied in `on` is a later
-    // occurrence than the JOIN.
-    let own = node.span.occurrence;
+    // A check's second query and a part of a measure plan hold a copy of the whole JOIN: what is
+    // copied in `on` is a later occurrence than `on`.
+    let own = on.span.occurrence;
     let parts: Vec<Expr> = conjuncts(ast, on.expression)
         .into_iter()
         .filter(|item| !_latest(ast, *item))
@@ -677,7 +677,7 @@ pub fn time_type_message(earlier: Option<&str>, target: Option<&str>) -> Option<
         return None;
     }
     Some(format!(
-        "The time test needs Date on both sides or Timestamp on both sides; got {} and {}.",
+        "The time test needs two values of one type, Date, Timestamp or Instant; got {} and {}.",
         earlier
             .filter(|name| !name.is_empty())
             .unwrap_or("an unknown type"),
@@ -693,9 +693,12 @@ pub fn key_type_message(name: Option<&str>) -> Option<String> {
     (name == Some("Float")).then(|| "An asof key cannot be Float.".to_owned())
 }
 
-/// py: `_asof_join.py:423` (`ast` added: the form holds node ids)
-#[must_use]
-pub fn unique_message(
+/// py: `_asof_join.py:423` (`ast` added: the form holds node ids): the first of `uniques` whose
+/// fields are all keys of the JOIN or its time, by its position.
+///
+/// # Errors
+/// The message of a JOIN that may leave several rows.
+pub fn unique_key(
     ast: &Ast,
     form: &Arc<AsofForm>,
     first: &str,
@@ -704,16 +707,16 @@ pub fn unique_message(
     uniques: &[(String, Vec<String>)],
     earlier_fields: &[(String, Vec<String>)],
     items: &[String],
-) -> Option<String> {
+) -> Result<usize, String> {
     let joined = |id: Id<DottedNameExpr>| ast.get(id).parts[1].clone();
     let mut written: Vec<String> = form.keys.iter().map(|(_, right)| joined(*right)).collect();
     written.push(joined(form.time.1));
     let matched: HashSet<&str> = written.iter().map(String::as_str).collect();
-    if uniques
+    let covered = uniques
         .iter()
-        .any(|(_, fields)| fields.iter().all(|field| matched.contains(field.as_str())))
-    {
-        return None;
+        .position(|(_, fields)| fields.iter().all(|field| matched.contains(field.as_str())));
+    if let Some(key) = covered {
+        return Ok(key);
     }
     let head = format!(
         "Several rows of {target} may be the latest for one {first} row; Pietto does not pick one."
@@ -750,7 +753,7 @@ pub fn unique_message(
             &mut declared,
         )
         .expect("an endless supply of names");
-        return Some(format!(
+        return Err(format!(
             "{head} If the data has one row per {}, declare `{key} = unique({})` in shape {shape}.",
             _and(&names),
             names.join(", ")
@@ -782,7 +785,7 @@ pub fn unique_message(
             }
         })
         .collect();
-    Some(format!(
+    Err(format!(
         "{head} {shape}.{name} = unique({}) has {}, which `on` does not match: {}.",
         fields.join(", "),
         _and(&missing),
@@ -790,7 +793,7 @@ pub fn unique_message(
     ))
 }
 
-/// py: `_asof_join.py:484`; `own` is the occurrence of the JOIN.
+/// py: `_asof_join.py:484`; `own` is the occurrence of `on`.
 #[must_use]
 pub fn _classify(ast: &Ast, node: Expr, earlier: &[String], target: &str, own: u32) -> Kind {
     let occurrence = |item: Expr| span(ast, item.raw()).occurrence != own;
@@ -1029,7 +1032,7 @@ pub fn _render(ast: &Ast, node: Expr) -> Option<String> {
                 Some(value.repr().unwrap_or_else(|error| panic!("{error}")))
             }
             LiteralValue::Float(value) => Some(pyvalue::float::repr(*value)),
-            LiteralValue::Decimal(value) => Some(pyvalue::float::repr(value.to_f64())),
+            LiteralValue::Decimal(value) => Some(pyvalue::float::repr(value.binary64())),
             LiteralValue::Date(value) => Some(value.isoformat()),
             LiteralValue::DateTime(value) => Some(value.isoformat().replacen('T', " ", 1)),
         },

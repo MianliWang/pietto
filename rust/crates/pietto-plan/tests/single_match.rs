@@ -42,6 +42,7 @@ use pyvalue::json_read::{Hooks, loads};
 const BASE: &str = "shape Row:
     id: Int
     key: Int | None
+    id_key = unique(id)
     allow_any: Bool | None
 source lhs: Row = postgres.table(\"lhs\")
 source rhs: Row = postgres.table(\"rhs\")

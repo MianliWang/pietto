@@ -275,7 +275,7 @@ export (
     type Shared)
 "#,
         &[
-            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected 'a'; expected a string.", location=SourceLocation(path=None, line=1, column=8, end_line=None, end_column=None), suggestion=None)"#,
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message='Unexpected \'a\'; expected a string. Names come from a file of the project, `from "file.pietto" import (name)`.', location=SourceLocation(path=None, line=1, column=8, end_line=None, end_column=None), suggestion='Names come from a file of the project, `from "file.pietto" import (name)`.')"#,
             r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected '('; expected end of block.", location=SourceLocation(path=None, line=3, column=8, end_line=None, end_column=None), suggestion=None)"#,
         ],
     );
@@ -286,7 +286,7 @@ fn import_body_sync_raises() {
     check(
         "import a.b: *\n    from input_relation\nselect:\n        total = 1\n",
         &[
-            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected 'a'; expected a string.", location=SourceLocation(path=None, line=1, column=8, end_line=None, end_column=None), suggestion=None)"#,
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message='Unexpected \'a\'; expected a string. Names come from a file of the project, `from "file.pietto" import (name)`.', location=SourceLocation(path=None, line=1, column=8, end_line=None, end_column=None), suggestion='Names come from a file of the project, `from "file.pietto" import (name)`.')"#,
             r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message='Unexpected indentation.', location=SourceLocation(path=None, line=4, column=9, end_line=None, end_column=None), suggestion=None)"#,
         ],
     );
@@ -1044,7 +1044,14 @@ fn p1000(message: &str, line: u32, column: u32) -> String {
 fn long_and_nested_recovery_diagnostics() {
     // The oracle's diagnostics (0.2.3, CPython 3.13.13) for fuzzdiff's F2 cases at 30 KB
     // and depth 30 (12 for the any and cast nests).
-    let window = p1000("Unexpected 'window'; expected end of line.", 5, 20);
+    // The hint for `window` is later than the oracle.
+    let window = p1000(
+        "Unexpected 'window'; expected end of line. A window call stands in `select:` or \
+         `qualify`: name it in `select:`, and use that name in a query that reads this one with \
+         `from`.",
+        5,
+        20,
+    );
     assert_eq!(
         first(&format!("{}\n", vec!["table"; 5001].join(" "))),
         (1, p1000("Unexpected 'table'; expected a name.", 1, 7))

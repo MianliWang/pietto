@@ -17,10 +17,12 @@ use pietto_drivers::Value as Native;
 use pietto_drivers::postgres::adapt::Param;
 use pietto_drivers::postgres::conn::{Connection, Cursor};
 use pietto_drivers::postgres::errors::PgError;
+use pietto_emit::_project::project_premise_proof::POSTGRES_COLLATIONS_SQL;
 use pietto_emit::_project::project_sql_emission_contract::BoundSource;
 use pietto_emit::_project::project_sql_emission_rows::field_realization;
 use pietto_plan::_project::project_sql_emission_parameters::PyValue;
 use pietto_plan::_project::project_sql_plan::Raised;
+use pietto_sql::sql::mysql_render::MYSQL_IDENTIFIER_MAX_CHARACTERS;
 use pyvalue::PyStr;
 
 use crate::_project::project_execution_reader::{NativeMeta, PgColumnMeta};
@@ -37,87 +39,6 @@ impl From<SourceAdmissionError> for crate::py::ValueError {
     fn from(error: SourceAdmissionError) -> Self {
         Self(error.0)
     }
-}
-
-/// py: `_project/project_execution_source.py:17`
-/// Whether this source has a Q3 physical type that cursor metadata cannot prove.
-pub fn requires_temporal_uuid_catalog(source: &BoundSource) -> bool {
-    source
-        .fields
-        .iter()
-        .any(|f| field_realization(f).is_some_and(|r| r.tag == "Timestamp" || r.tag == "UUID"))
-}
-
-/// `observed == expected` for a catalog row's tail (Python `==`: `True == 1`).
-fn same_catalog(observed: &[PyValue], expected: &[PyValue]) -> bool {
-    let int = |v: &PyValue| match v {
-        PyValue::Int(i) => i.decimal_unlimited().parse::<i128>().ok(),
-        PyValue::Bool(b) => Some(i128::from(*b)),
-        _ => None,
-    };
-    observed.len() == expected.len()
-        && observed.iter().zip(expected).all(|(o, e)| match (o, e) {
-            (PyValue::Str(a), PyValue::Str(b)) => a == b,
-            _ => int(e).is_some() && int(o) == int(e),
-        })
-}
-
-/// The catalog type a Timestamp (else UUID) column must have: PostgreSQL's `(type oid, type
-/// modifier)` and MySQL's `COLUMN_TYPE` (`pietto contract`'s type table is tested against it).
-#[must_use]
-pub const fn temporal_uuid_catalog(timestamp: bool) -> ((i64, i64), &'static str) {
-    if timestamp {
-        ((1114, 6), "datetime(6)")
-    } else {
-        ((2950, -1), "binary(16)")
-    }
-}
-
-/// py: `_project/project_execution_source.py:28`
-/// Require actual catalog types for every Timestamp/UUID source occurrence: each row is
-/// `(column, type oid, type modifier)` on PostgreSQL and `(column, COLUMN_TYPE)` on MySQL.
-pub fn verify_temporal_uuid_catalog(
-    source: &BoundSource,
-    rows: &[Vec<PyValue>],
-    family: &str,
-) -> Result<(), SourceAdmissionError> {
-    let refuse = || SourceAdmissionError::new("SOURCE_TEMPORAL_UUID_CATALOG");
-    if family != "postgres" && family != "mysql" {
-        return Err(refuse());
-    }
-    let mut catalog: indexmap::IndexMap<&PyStr, &[PyValue]> = indexmap::IndexMap::new();
-    for row in rows {
-        let width = if family == "postgres" { 3 } else { 2 };
-        match row.first() {
-            Some(PyValue::Str(column)) if row.len() == width && !catalog.contains_key(column) => {
-                catalog.insert(column, &row[1..]);
-            }
-            _ => return Err(refuse()),
-        }
-    }
-    for source_field in &source.fields {
-        let Some(realization) = field_realization(source_field) else {
-            continue;
-        };
-        let timestamp = realization.tag == "Timestamp";
-        if !timestamp && realization.tag != "UUID" {
-            continue;
-        }
-        let ((oid, typmod), column_type) = temporal_uuid_catalog(timestamp);
-        let expected = if family == "postgres" {
-            vec![PyValue::Int(oid.into()), PyValue::Int(typmod.into())]
-        } else {
-            vec![PyValue::Str(PyStr::from(column_type))]
-        };
-        let column = PyStr::from(source_field.column.as_str());
-        if !catalog
-            .get(&column)
-            .is_some_and(|o| same_catalog(o, &expected))
-        {
-            return Err(refuse());
-        }
-    }
-    Ok(())
 }
 
 /// py: `_project/project_execution_source.py:66`
@@ -149,11 +70,12 @@ impl std::hash::Hash for RetainedSourceRequirement {
 
 /// py: `_project/project_execution_source.py:79`
 pub fn identifier(value: &str, family: &str) -> Result<String, SourceAdmissionError> {
-    if (family != "postgres" && family != "mysql")
-        || value.is_empty()
-        || value.contains('\0')
-        || value.len() > if family == "postgres" { 63 } else { 64 }
-    {
+    let long = match family {
+        "postgres" => value.len() > 63,
+        "mysql" => value.chars().count() > MYSQL_IDENTIFIER_MAX_CHARACTERS,
+        _ => true,
+    };
+    if long || value.is_empty() || value.contains('\0') {
         return Err(SourceAdmissionError::new("SOURCE_IDENTIFIER"));
     }
     let quote = if family == "postgres" { "\"" } else { "`" };
@@ -682,10 +604,8 @@ pub fn verify_source_observations(
                         Some(_) => None,
                         None => return Err(Raised::new("KeyError", "collation")),
                     };
-                    let selected: Vec<_> = (observed.collations.iter())
-                        .filter(|c| c.0 == *name)
-                        .collect();
-                    if !matches!(selected.as_slice(), [(n, c)] if n == name && Some(c) == collation.as_ref())
+                    if !(observed.collations.iter())
+                        .any(|(n, c)| n == name && Some(c) == collation.as_ref())
                     {
                         return refused("SOURCE_COLLATION");
                     }
@@ -955,7 +875,7 @@ pub fn admit_postgres_sources(
         }
         cursor.execute(
             connection,
-            "SELECT a.attname,c.collname FROM pg_catalog.pg_attribute AS a JOIN pg_catalog.pg_collation AS c ON c.oid=a.attcollation WHERE a.attrelid=$1::regclass AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum",
+            &POSTGRES_COLLATIONS_SQL.replace("$1::oid", "$1::regclass"),
             Some(&[Param::Str(PyStr::from(relation.as_str()))]),
             None,
         )?;

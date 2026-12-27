@@ -18,8 +18,8 @@ use pietto_results::_project::project_result_output::{Column, source_read_column
 use pyvalue::hashlib::sha256_hexdigest;
 
 use super::common::{
-    copy_native, copy_query, copy_unit, keys, refined, refined_of, render_of, rewrite_cte,
-    select_of, with_select,
+    copy_native, copy_query, copy_unit, dumped, keys, refined, refined_from, refined_of, render_of,
+    rewrite_cte, select_of, with_select,
 };
 use crate::forge::{artifact, capabilities, fixture};
 
@@ -56,6 +56,7 @@ fn test_complete_admitted_family_correspondence() {
                 &PyStr::from("contract.json"),
                 &[],
                 "preserve",
+                "v2",
             )
             .expect("live emission");
             let template = live_template(&outcome, &crate::forge::supported())
@@ -232,7 +233,7 @@ fn test_actual_native_bytes_and_parameter_occurrences_are_checked() {
 #[test]
 fn test_mysql_refinement_moves_a_copied_value_off_an_earlier_ones_offset() {
     let key = "rows/T_row_direct/query_bind/mysql";
-    let mut item = super::common::dumped(key);
+    let mut item = dumped(key);
     for (name, text) in &mut item.files {
         if name == "main.pietto" {
             let (header, _) = text.split_once("query result:").expect("a query");
@@ -298,6 +299,46 @@ fn test_mysql_refinement_moves_a_copied_value_off_an_earlier_ones_offset() {
     }
 }
 
+/// R2 reads an IN list and a range as the emitter writes them, and nothing else in their place.
+#[test]
+fn a_list_and_a_range_are_read_as_they_are_written() {
+    for family in ["mysql", "postgres"] {
+        let key = format!("rows/T_row_direct/query_bind/{family}");
+        for (condition, written, other) in [
+            ("id in (1, 2)", " IN (", " NOT IN ("),
+            ("id not in (1, 2)", " NOT IN (", " IN ("),
+            ("1 <= id <= 2", " BETWEEN ", " NOT BETWEEN "),
+        ] {
+            let mut item = dumped(&key);
+            for (name, text) in &mut item.files {
+                if name == "main.pietto" {
+                    let (header, _) = text.split_once("query result:").expect("a query");
+                    *text = format!(
+                        "{header}query result:\n    from rows\n    where {condition}\n    select:\n        id\n"
+                    );
+                }
+            }
+            let artifact = artifact(&super::common::built_from(&key, item).1);
+            let tie = Arc::new(TieRefinement::default());
+            let query =
+                prepare_refinement(&artifact, &capabilities(&artifact, 1), &tie, None, None)
+                    .expect("prepare_refinement");
+            let whole = render_of(&query.statement, &query.original);
+            let read = verify_native(&whole, &query, None, None, None);
+            assert!(read.is_ok(), "{family} {condition}: {read:?}");
+            let mut forged = render_of(&query.statement, &query.original);
+            let sql = String::from_utf8(forged.sql).expect("UTF-8");
+            assert_eq!(sql.matches(written).count(), 1, "{sql}");
+            forged.sql = sql.replace(written, other).into_bytes();
+            assert_py_err!(
+                verify_native(&forged, &query, None, None, None),
+                ["ValueError"],
+                "^REFINEMENT_NATIVE_SQL$"
+            );
+        }
+    }
+}
+
 /// R2 reads the sign of an `Int` as the renderer writes it: MySQL subtracts all but a literal
 /// from zero.
 #[test]
@@ -313,19 +354,19 @@ fn test_mysql_refinement_reads_a_negation_from_zero() {
             "(CAST(0 AS SIGNED) - (-CAST(3 AS SIGNED)))",
         ),
         (
-            "from rows\n    where id > -(1 - 3)\n    select id",
-            "(CAST(0 AS SIGNED) - (CAST(1 AS SIGNED) - CAST(3 AS SIGNED)))",
+            "from rows\n    where id > -(id - 3)\n    select id",
+            " - CAST(3 AS SIGNED)))",
         ),
         (
-            "from rows\n    select id, v = -(1 - 3)",
-            "(CAST(0 AS SIGNED) - (CAST(1 AS SIGNED) - CAST(3 AS SIGNED)))",
+            "from rows\n    select id, v = -(id - 3)",
+            " - CAST(3 AS SIGNED)))",
         ),
         (
             "let c:\n        from rows\n        select id, z = 1 - 3\n    from c\n    select id, v = -z",
             "(CAST(0 AS SIGNED) - `",
         ),
     ] {
-        let mut item = super::common::dumped(key);
+        let mut item = dumped(key);
         for (name, text) in &mut item.files {
             if name == "main.pietto" {
                 let (header, _) = text.split_once("query result:").expect("a query");
@@ -429,7 +470,8 @@ fn test_mysql_nullable_join_input_retains_bijective_materialization() {
 
 /// MySQL drops the test of an outer JOIN beside an equality of two columns that it pushes into a
 /// relation over that JOIN. A page coalesces one of the two where its own relations need that: it
-/// stores the NULL-extended input of a JOIN, and computes some windows beside the rows.
+/// stores the NULL-extended input of a JOIN, and computes some windows beside the rows. So it does
+/// in the ON of an outer JOIN that stands in an antijoin.
 #[test]
 fn a_mysql_page_coalesces_a_column_of_an_equality_that_mysql_pushes() {
     let (base, contract, policy) = fixture("bag/mysql");
@@ -448,11 +490,39 @@ fn a_mysql_page_coalesces_a_column_of_an_equality_that_mysql_pushes() {
     let extended = "table result:\n    from rows\n    let z = s\n    left join z on z.a == rows.id\n    \
                     where z.x == z.y\n    select:\n        a = rows.id\n        b = z.a\n";
     let window = "        n = first_value(rows.id) window(partition by rows.id order by rows.id)\n";
+    // An outer JOIN on two columns of the row before it, inside an antijoin or another one.
+    let counted = format!(
+        "{head}table c:\n    from rows\n    group by id\n    select:\n        i = id\n        \
+         n = count()\ntable s:\n    from c\n    let r = rows\n    \
+         left join r on r.id == c.i and r.id == c.n\n    select:\n        i = c.i\n        \
+         n = c.n\n        y = r.id\n"
+    );
+    // A value of two tables, one column of which another ON compares too, that only the reader of
+    // the stored relation compares.
+    let summed = format!(
+        "{}table s:\n    from c\n    let r = c\n    inner join r on r.i == c.i\n    let d = c\n    \
+         left join d on d.i == c.i and d.i == r.n\n    select distinct:\n        a = c.i\n        \
+         v = r.i + c.n\n        y = d.i\ntable result:\n    from s\n    where v == a\n    \
+         select:\n        a\n",
+        counted.split("table s:").next().expect("prefix")
+    );
+    let lost = "        o = rank() window(order by c.i)\n";
+    let tested = "table result:\n    from rows\n    where not any(z.n == rows.id for z in s)\n    \
+                  select:\n        a = rows.id\n";
+    let joined = "table result:\n    from rows\n    let z = s\n    left join z on z.n == rows.id\n    \
+                  select:\n        a = rows.id\n        b = z.y\n";
     for (source, emitted, page) in [
         (relation("select distinct", "") + read, 1, 1),
         (relation("select", "") + extended, 0, 1),
-        (relation("select", window) + read, 0, 1),
+        (relation("select", window) + read + "        n\n", 0, 1),
+        // Nothing reads `n`, so that the statement leaves its window out.
+        (relation("select", window) + read, 0, 0),
         (relation("select", "") + read, 0, 0),
+        (counted.clone() + tested, 1, 1),
+        // The statement and the page store the relation that lost its window (`RowBody::apart`).
+        (counted.clone() + lost + tested, 0, 0),
+        (counted + joined, 1, 0),
+        (summed, 1, 1),
     ] {
         let query = refined(&source, &contract, policy);
         let rendered = match query.original.fields() {
@@ -480,10 +550,11 @@ fn a_mysql_page_coalesces_a_column_of_an_equality_that_mysql_pushes() {
 
 /// The refined statement of a MySQL DISTINCT set whose column may be NULL, against 0.2.3's by its
 /// SHA-256 (RG-P49-2): a UNION is a UNION ALL, an INTERSECT or EXCEPT reads the column through
-/// `CASE WHEN (TRUE)`, the set's one reader takes DISTINCT, and a hint pins the switches (RG-P95-1)
-/// and turns the hashed set operations off for an INTERSECT or EXCEPT.
+/// `CASE WHEN (TRUE)`, the set's one reader takes DISTINCT, a hint pins the switches (RG-P95-1) and
+/// turns the hashed set operations off for an INTERSECT or EXCEPT, and NULL sorts last.
 #[test]
 fn test_mysql_distinct_sets_with_a_nullable_column_beside_0_2_3() {
+    let nulls_last = "`__pietto_r2_result`.`__pietto_r2_k1` IS NULL, ";
     let (bare, through) = (
         "SELECT `s`.`k` AS `k` ",
         "SELECT CASE WHEN (TRUE) THEN `s`.`k` ELSE NULL END AS `k` ",
@@ -519,12 +590,27 @@ fn test_mysql_distinct_sets_with_a_nullable_column_beside_0_2_3() {
             }
         };
         assert_eq!(sql.matches(hint).count(), 1, "{sql}");
-        let sql = sql.replace(hint, "");
+        assert_eq!(sql.matches(nulls_last).count(), 1, "{sql}");
+        let sql = sql.replace(hint, "").replace(nulls_last, "");
         assert!(sql.contains(now), "{sql}");
         assert_eq!(sql.matches("SELECT DISTINCT ").count(), 1, "{sql}");
         let undone = (sql.replace(now, older)).replace("SELECT DISTINCT ", "SELECT ");
         assert_eq!(sha256_hexdigest(undone.as_bytes()), digest, "{sql}");
     }
+}
+
+/// So is that of a MySQL UNION whose column is never NULL: once its table is on disk, a semijoin
+/// takes different rows of a UNION DISTINCT for one.
+#[test]
+fn test_a_mysql_union_that_is_never_null_is_a_union_all_too() {
+    let mut item = dumped("rows/S_set_forms/union_distinct/mysql");
+    let text = &mut item.files[0].1;
+    *text = text.replace("k = key", "k = rid");
+    let (artifact, query) = refined_from("union of rid", item, 1);
+    let sql = String::from_utf8(render_of(&query.statement, &artifact).sql).expect("UTF-8");
+    assert!(!sql.contains(" IS NULL"), "{sql}");
+    assert!(sql.contains(" UNION ALL "), "{sql}");
+    assert_eq!(sql.matches("SELECT DISTINCT ").count(), 1, "{sql}");
 }
 
 /// tests/test_execution_refinement_conformance.py::test_mysql_internal_case_collision_preserves_exact_public_columns

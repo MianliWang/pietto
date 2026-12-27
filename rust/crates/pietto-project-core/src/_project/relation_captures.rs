@@ -66,11 +66,8 @@ pub const _READS: [NodeKind; 3] = [
 /// py: `_project/relation_captures.py:76`
 pub const _ORDER_HINT: &str = " A let read by `collect`, `scalar`, `in` or `not in`, or joined, may also end in ORDER BY and LIMIT.";
 
-/// The way past a relation whose columns are known only after completion (PIE-S2369, PIE-S2803).
-pub const KNOWN_COLUMNS_HINT: &str = "Read a source there, or a relation over sources without an \
-    authored JOIN, set operation, typed VALUES body or table function, whose columns are known \
-    before completion; a JOIN that only filters such a relation's rows can become `any(...)` in \
-    its WHERE.";
+/// The way past a let with capture lines whose body is more than rows that a WHERE chooses.
+pub const _OWN_QUERY_HINT: &str = " Write the rest, such as a JOIN, a GROUP BY or a window, as a query of its own, and read that query here with `from`.";
 
 /// py: `_project/relation_captures.py:82`
 #[must_use]
@@ -89,8 +86,8 @@ pub fn _diagnostic(key: &str, message: &str, span: &Span) -> Arc<Diagnostic> {
 }
 
 /// py: `_project/relation_captures.py:97` — the semantic refusal of a field
-/// its captured outer input does not have, or of any field of an input whose
-/// columns are not known before completion.
+/// its captured outer input does not have, or of one that is not known before
+/// completion.
 #[must_use]
 pub fn captured_field_diagnostic(
     capture: &str,
@@ -102,8 +99,8 @@ pub fn captured_field_diagnostic(
         format!("Captured input {capture} has no row field {field}.")
     } else {
         format!(
-            "Captured field {capture}.{field} is not yet available: the columns \
-             of {capture} are not known before completion. {KNOWN_COLUMNS_HINT}"
+            "Captured field {capture}.{field} is not yet available: the column {field} of \
+             {capture} is not known before completion."
         )
     };
     _diagnostic("field", &message, span)
@@ -186,6 +183,12 @@ pub fn null_extended_bindings(
         Some(lateral) => &body.join_clauses[..lateral as usize],
         None => &body.join_clauses[..],
     };
+    null_extended_positions(ast, joins)
+}
+
+/// The inputs that `joins` may null-extend: 0 is the FROM input, `k + 1` that of JOIN `k`.
+#[must_use]
+pub fn null_extended_positions(ast: &Ast, joins: &[Id<JoinClause>]) -> BTreeSet<i64> {
     let mut nulled = BTreeSet::new();
     for (position, join) in joins.iter().enumerate() {
         let kind = ast.get(*join).kind;
@@ -327,16 +330,11 @@ pub fn admitted_capture_body(
     let Some(body) = select_body(ast, ast.get(r#let).body) else {
         return Ok(false);
     };
-    // Python walks each item inside an `any(...)` genexpr, one frame below this one.
-    let item_frames = frames.saturating_sub(2);
-    if !(matches!(body.from_clause, SelectFrom::FromClause(_))
-        && body.join_clauses.is_empty()
-        && body.let_clause.is_none()
-        && body.group_by_clause.is_none())
-    {
+    if !ordered && body.limit_clause.is_some() {
         return Ok(false);
     }
     if let Some(order_by) = body.order_by_clause {
+        let item_frames = frames.saturating_sub(2);
         if !ordered || !_captured_reads(ast, &[order_by.raw()]).is_empty() {
             return Ok(false);
         }
@@ -346,7 +344,24 @@ pub fn admitted_capture_body(
             }
         }
     }
-    if !((ordered || body.limit_clause.is_none())
+    plain_capture_body(ast, r#let, frames)
+}
+
+/// [`admitted_capture_body`] but for the let's ORDER BY and LIMIT.
+fn plain_capture_body(
+    ast: &Ast,
+    r#let: Id<LetRelationDef>,
+    frames: u32,
+) -> Result<bool, DepthExceeded> {
+    let Some(body) = select_body(ast, ast.get(r#let).body) else {
+        return Ok(false);
+    };
+    // Python walks each item inside an `any(...)` genexpr, one frame below this one.
+    let item_frames = frames.saturating_sub(2);
+    if !(matches!(body.from_clause, SelectFrom::FromClause(_))
+        && body.join_clauses.is_empty()
+        && body.let_clause.is_none()
+        && body.group_by_clause.is_none()
         && body.satisfying_clause.is_none()
         && body.qualify_clause.is_none()
         && body.named_windows.is_empty()
@@ -473,6 +488,11 @@ pub fn _block_diagnostics(
         let ordered = takes_order_and_limit(ast, block_id, *let_id);
         let callee_frames = frames.saturating_sub(1);
         if !gated && !admitted_capture_body(ast, *let_id, ordered, callee_frames)? {
+            let own_query = if plain_capture_body(ast, *let_id, callee_frames)? {
+                ""
+            } else {
+                _OWN_QUERY_HINT
+            };
             let message = if table_function {
                 format!(
                     "Let {} with capture lines reads a table function; \
@@ -482,7 +502,7 @@ pub fn _block_diagnostics(
             } else if ordered {
                 format!(
                     "Let {} with capture lines may use only FROM, WHERE, an ungrouped SELECT, \
-                     an ungrouped ORDER BY without captured fields and LIMIT.",
+                     an ungrouped ORDER BY without captured fields and LIMIT.{own_query}",
                     r#let.name
                 )
             } else {
@@ -492,7 +512,7 @@ pub fn _block_diagnostics(
                     if admitted_capture_body(ast, *let_id, true, callee_frames)? {
                         _ORDER_HINT
                     } else {
-                        ""
+                        own_query
                     }
                 )
             };

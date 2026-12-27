@@ -212,6 +212,7 @@ impl Doc {
                         kind: find(ProjectResolvedTypeKind::ALL, &text(kind), |k| k.value()),
                         symbol: self.symbol(ast, symbol),
                         nested: None,
+                        digits: Default::default(),
                     }),
                     nullability: find(ProjectRowFieldNullability::ALL, &text(nullability), |k| {
                         k.value()

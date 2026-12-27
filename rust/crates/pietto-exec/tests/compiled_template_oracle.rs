@@ -22,7 +22,8 @@
 //! copy of the relation for each read, which these oracle facts do not hold.
 //! The MySQL `LOWER` and `UPPER` calls of the binding fixture were changed by hand to return the
 //! whole text.
-//! The fixtures' MySQL texts carry the statement's optimizer hint, added by hand.
+//! The fixtures' MySQL texts carry the statement's optimizer hint and the names of equal windows, added
+//! by hand.
 #![recursion_limit = "1024"]
 
 use std::path::PathBuf;
@@ -54,6 +55,11 @@ use pietto_project_base::_project::recorded_payload::encode as encode_descriptio
 use pyvalue::json::{Key, Value};
 use pyvalue::json_read::{Hooks, loads};
 use pyvalue::{PyInt, PyStr};
+
+#[path = "../../pietto-emit/tests/forge/recorded_orders.rs"]
+mod recorded_orders;
+#[path = "../../pietto-compiled/tests/common/recorded_reliances.rs"]
+mod recorded_reliances;
 
 fn get<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
     let Value::Object(pairs) = value else {
@@ -248,6 +254,7 @@ fn r2_facts(template: &ExecutionTemplate) -> Value {
 
 #[test]
 fn compiled_templates_match_the_oracle() {
+    let _floats = pietto_syntax::forge_float_literals::read();
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let path = std::env::var("PIETTO_COMPILED_TEMPLATE").map_or_else(
         |_| manifest.join("tests/fixtures/compiled_template.jsonl"),
@@ -256,7 +263,7 @@ fn compiled_templates_match_the_oracle() {
     let data = std::fs::read_to_string(&path).expect("fixture");
     let inputs = std::env::var("PIETTO_CORPUS_INPUTS")
         .map_or_else(|_| manifest.join("tests/fixtures/corpus"), PathBuf::from);
-    std::env::set_current_dir(&inputs).expect("inputs");
+    std::env::set_current_dir(recorded_orders::tree(&inputs)).expect("inputs");
     let (mut cells, mut failures) = (0, Vec::new());
     let mut pending: std::collections::BTreeMap<String, usize> = Default::default();
     std::panic::set_hook(Box::new(|_| {}));
@@ -412,7 +419,7 @@ fn execution(
 ) -> Value {
     use pietto_exec::_project::project_execution::{
         CompiledExecution, ExecutionLimits, MySQLAccess, MySQLDeploymentPremise, PostgresAccess,
-        PostgresDeploymentPremise, prepare_compiled_execution, verify_unbound_request,
+        PostgresDeploymentPremise, Verify, prepare_compiled_execution, verify_unbound_request,
     };
     use pietto_exec::py::PostgresAccessOrMySQLAccess as Access;
 
@@ -463,7 +470,7 @@ fn execution(
                     route: "postgres_rows".to_owned(),
                     profile: "finite_pg_v1".to_owned(),
                     basis: "EXPLICIT_MANAGED_DEPLOYMENT_PREMISE".to_owned(),
-                    verify_keys: false,
+                    verify: Verify::Trust,
                 })),
                 None,
             )
@@ -475,7 +482,7 @@ fn execution(
                 sources: sources.clone(),
                 schemas: names.clone(),
                 basis: "EXPLICIT_MANAGED_DEPLOYMENT_PREMISE".to_owned(),
-                verify_keys: false,
+                verify: Verify::Trust,
             })),
         ),
     };
@@ -718,7 +725,8 @@ fn project_template(
         let Key::Str(file) = file else { panic!("name") };
         let path = root.join(file.as_str().expect("UTF-8"));
         std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
-        std::fs::write(&path, s(content)).expect("file");
+        let content = recorded_orders::source(&s(content), name.ends_with("mysql"));
+        std::fs::write(&path, content).expect("file");
     }
     let field = |key: &str| s(get(record, key).expect(key));
     let policy = (POLICIES.iter())
@@ -843,6 +851,7 @@ fn checked_mysql_binding(id: &str, cases: &Value, case: &Value) -> Option<Value>
 
 #[test]
 fn compiled_bindings_match_the_oracle() {
+    let _floats = pietto_syntax::forge_float_literals::read();
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let path = std::env::var("PIETTO_COMPILED_BINDING").map_or_else(
         |_| manifest.join("tests/fixtures/compiled_binding.jsonl"),
@@ -851,7 +860,7 @@ fn compiled_bindings_match_the_oracle() {
     let data = std::fs::read_to_string(&path).expect("fixture");
     let inputs = std::env::var("PIETTO_CORPUS_INPUTS")
         .map_or_else(|_| manifest.join("tests/fixtures/corpus"), PathBuf::from);
-    std::env::set_current_dir(&inputs).expect("inputs");
+    std::env::set_current_dir(recorded_orders::tree(&inputs)).expect("inputs");
     let projects: Vec<Value> =
         std::fs::read_to_string(manifest.join("tests/fixtures/compiled_binding_projects.jsonl"))
             .expect("projects")
@@ -890,7 +899,8 @@ fn compiled_bindings_match_the_oracle() {
         let root = &fields.request.verification.completed.root;
         let producer = member(expected, "producer").unwrap_or_default();
         root.bundle.get_or_init(|| {
-            let payload = encode_description(&root.description, &producer).expect("the text");
+            let description = recorded_reliances::unrelied((*root.description).clone());
+            let payload = encode_description(&description, &producer).expect("the text");
             Arc::new(QueryBundle {
                 pin: content_pin(&payload),
                 payload,

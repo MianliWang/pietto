@@ -1,6 +1,7 @@
 shape Row:
     id: Int
     other: Int | None
+    id_key = unique(id)
 shape Order:
     id: Int
     customer_id: Int

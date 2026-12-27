@@ -1,20 +1,68 @@
 //! Project blocks whose values must be evaluated once before a later stage reads them.
 //! Only checked references identify fields. User labels appear at the final boundary.
 use super::*;
-use crate::_project::project_asof_joins::{join_tests, latest_row};
-use crate::_project::project_duckdb_sql as sql;
-use crate::_project::project_sql_emission_results::{IntKey, bound_int_key};
+use crate::_project::project_asof_joins::{conjuncts, latest_row};
+use crate::_project::project_duckdb_sql::{self as sql, Guard};
+use crate::_project::project_duckdb_times::{DAY, DAYS, TimeForm, time_form};
+use crate::_project::project_grouping_sets as grouping;
+use crate::_project::project_scalar_meaning::{
+    MAX_TIMESTAMP_TICKS, MIN_TIMESTAMP_TICKS, civil_ticks,
+};
+use crate::_project::project_sql_emission_durations::{is_utc, named_zone, written_time};
+use crate::_project::project_sql_emission_first::CALLS;
+use crate::_project::project_sql_emission_grouping_sets::sets_spelling;
+use crate::_project::project_sql_emission_joins::{EXPECTED_ROWS, MEMBERSHIP};
+use crate::_project::project_sql_emission_rows::{
+    StaticValue, calendar_types, callee_name, child_fields, leaf_mark, nonzero, recipe_parts,
+    round_arguments,
+};
 use crate::_project::project_sql_emission_windows as frames;
-use pietto_ast::ast_nodes::Expr;
+use pietto_ast::ast_nodes::{AuthoredJoinKind, Expr, LiteralExpr};
 use pietto_plan::_project::project_sql_plan::{ProjectSQLDefinition, ProjectSQLSelectBlock};
+use pietto_plan::_project::project_sql_plan_aggregation::{
+    aggregate_key, sum_or_zero, window_sum_or_zero,
+};
+use pietto_plan::_project::project_sql_plan_expressions::{
+    ProjectSQLCapturedField, ProjectSQLFilter, ProjectSQLLetValue, ProjectSQLListOperation,
+};
+use pietto_plan::_project::project_sql_plan_nested::{ProjectSQLCollect, ProjectSQLUnnest};
+use pietto_plan::_project::project_sql_plan_reads::{
+    Branches, Edges, ListReads, branch_values, edges, read_values, read_values_of_lists,
+};
+use pietto_plan::_project::project_sql_plan_results::{
+    ProjectSQLResultLimit, projected_key_values,
+};
 use pietto_plan::_project::project_sql_plan_windows::ProjectSQLWindow;
+use pietto_project_core::_project::model::ProjectResolvedTypeKind;
+use pietto_project_core::_project::project_row_equivalence::untyped_none;
+use pietto_project_core::_project::query_parameters::declared_decimal;
 use pietto_project_core::_project::window_semantics::WindowDependencyRole as Role;
+use pietto_semantic::semantic::aggregates::fraction_places;
+use pietto_semantic::semantic::catalog::DURATION_UNITS;
+use pietto_semantic::semantic::constants::{civil_literals, minimum_magnitude};
+use pietto_semantic::semantic::decimal_quotients::{self, Core, Fraction, Part, default_places};
+use pietto_semantic::semantic::decimal_rounding::Rounding;
+use pietto_semantic::semantic::decimal_types::{self, DecimalType};
+use pietto_semantic::semantic::times::{MAX_DURATION, arithmetic};
+use pietto_sql::sql::decimal_recipes::{self, Engine, Leaf, Recipe};
+use pietto_sql::sql::early_tests::COUNTS;
+use pietto_sql::sql::render::ONE_ZERO;
+use pietto_sql::sql::sqlite_calendar::calendar_range;
+use pietto_sql::sql::time_zones::far_inside;
+use std::cell::OnceCell;
+use std::ops::Range;
 
 /// The most columns that a condition reads once it is written over the stages that DuckDB
 /// inlines. 256 reads cost a million rows about 0.1 s, and storing two columns 0.01 s.
 const INLINED_READS: usize = 100;
 
+/// The tests of two values, as `same_value` and [`OPERATORS`] write them.
+const COMPARISONS: [&str; 7] = ["=", "<>", "<", "<=", ">", ">=", "IS NOT DISTINCT FROM"];
+
 type IdRef = Arc<Ref>;
+
+/// The largest `Duration` in microseconds, whose negative is the smallest.
+const LONGEST: i64 = MAX_DURATION as i64;
 
 #[derive(PartialEq, Eq, Clone)]
 struct Shape {
@@ -24,10 +72,31 @@ struct Shape {
     // The digits that an Int literal writes, which it has beside a Decimal.
     written: Option<(i64, i64)>,
     bounds: Option<(i64, i64)>,
+    // The values of a Decimal in units of its last place, where they are closer than its digits.
+    units: Option<(i128, i128)>,
     // A direct aggregate argument has an origin even when the aggregate
     // changes its type or range. Only value-preserving reads reuse the domain.
     source: Option<i64>,
     source_domain: bool,
+    // The averaged values of an `avg` inside an expression: its column carries their sum and
+    // their count as `s` and `n`, so that a `round` around it rounds once.
+    mean: Option<(i64, i64)>,
+    // The rows of a collected list.
+    list: Option<Arc<List>>,
+}
+/// A collected list: its read, and each field of its rows.
+#[derive(PartialEq, Eq)]
+struct List {
+    collect: IdRef,
+    // One for each field of the let: None for one that the statement does not read.
+    fields: Vec<Option<ListField>>,
+}
+#[derive(PartialEq, Eq)]
+struct ListField {
+    label: String,
+    // Its key in the list's structs.
+    key: String,
+    shape: Shape,
 }
 impl Shape {
     fn new(tag: &str, nullable: bool) -> Self {
@@ -37,8 +106,11 @@ impl Shape {
             decimal: None,
             written: None,
             bounds: None,
+            units: None,
             source: None,
             source_domain: false,
+            mean: None,
+            list: None,
         }
     }
     fn compatible(&self, other: &Self) -> bool {
@@ -52,11 +124,56 @@ impl Shape {
             _ => None,
         }
     }
+    /// The least and the greatest value of an exact number in units of 10^-`scale`.
+    fn units(&self, scale: i64) -> Option<(i128, i128)> {
+        let ((low, high), own) = match self.decimal {
+            Some((precision, own)) => {
+                let most = decimal_most(precision);
+                (self.units.unwrap_or((-most, most)), own)
+            }
+            None if self.tag == "Int" => {
+                let (low, high) = self.bounds.unwrap_or(sql::SIGNED64);
+                ((low.into(), high.into()), 0)
+            }
+            None => return None,
+        };
+        let factor = 10_i128.checked_pow(u32::try_from(scale - own).ok()?)?;
+        Some((low.checked_mul(factor)?, high.checked_mul(factor)?))
+    }
+    /// The least and the greatest value of an Int, or of a Duration in microseconds.
+    fn range(&self) -> (i128, i128) {
+        let (low, high) = self.bounds.unwrap_or(match self.tag.as_str() {
+            "Duration" => (-LONGEST, LONGEST),
+            _ => sql::SIGNED64,
+        });
+        (low.into(), high.into())
+    }
+    /// The bytes that DuckDB and Arrow take for a value, a `Text` without its characters.
+    fn width(&self) -> i64 {
+        match self.tag.as_str() {
+            "Bool" => 1,
+            "Date" => 4,
+            "Int" | "Float" | "Timestamp" | "Instant" | "Duration" => 8,
+            // A BLOB of 16 bytes, which DuckDB keeps outside its 16 bytes of a string.
+            "UUID" => 32,
+            _ => 16,
+        }
+    }
     fn kind(&self) -> FieldKind {
         match self.decimal {
             Some((p, s)) => FieldKind::Decimal(p, s),
             None => FieldKind::Name(self.tag.clone()),
         }
+    }
+    fn logical_type(&self) -> Value {
+        let parameters = self.decimal.map_or(Value::Null, |(p, s)| {
+            object([("precision", int(p)), ("scale", int(s))])
+        });
+        object([
+            ("kind", string("builtin")),
+            ("name", string(&self.tag)),
+            ("parameters", parameters),
+        ])
     }
     fn representation(&self) -> Raises<Value> {
         let (storage, domain) = match self.tag.as_str() {
@@ -94,7 +211,29 @@ impl Shape {
                 "arrow_timestamp_us",
                 object([("kind", string("timestamp"))]),
             ),
+            "Instant" => (
+                "arrow_timestamp_us_utc",
+                object([("kind", string("instant"))]),
+            ),
+            "Duration" => (
+                "arrow_int64",
+                object([
+                    ("kind", string("duration")),
+                    ("unit", string("microsecond")),
+                ]),
+            ),
             "Decimal" => ("arrow_decimal128", object([("kind", string("decimal"))])),
+            // A parameter or a field of a list: an input's column keeps the domain of its source.
+            "UUID" => (
+                "arrow_uuid_fixed_size_binary_16",
+                object([
+                    ("kind", string("uuid")),
+                    ("encoding", string("standard_bytes")),
+                ]),
+            ),
+            // A column of a UNION ALL.
+            "Bytes" => ("arrow_binary", object([("kind", string("bytes"))])),
+            "Json" => ("arrow_json_utf8", object([("kind", string("json"))])),
             _ => return Err(Raised::value_error("unsupported stage type")),
         };
         let mut storage = object([("kind", string(storage))]);
@@ -112,6 +251,35 @@ impl Shape {
             ("storage", storage),
             ("domain", domain),
             ("nullable", Value::Bool(self.nullable)),
+        ]))
+    }
+}
+
+impl List {
+    /// As on PostgreSQL, whose list is several columns.
+    fn logical_type(&self) -> Value {
+        let element = self.fields.iter().flatten().enumerate().map(|(i, field)| {
+            object([
+                ("ordinal", int(i as i64)),
+                ("label", string(&field.label)),
+                ("logical_type", field.shape.logical_type()),
+                ("nullable", Value::Bool(field.shape.nullable)),
+            ])
+        });
+        object([
+            ("kind", string("collection")),
+            ("name", Value::Null),
+            ("parameters", Value::Null),
+            ("element", Value::Array(element.collect())),
+        ])
+    }
+    fn representation(&self) -> Raises<Value> {
+        let fields = (self.fields.iter().flatten())
+            .map(|field| field.shape.representation())
+            .collect::<Raises<_>>()?;
+        Ok(object([
+            ("carrier", string("arrow_list_of_structs_v1")),
+            ("fields", Value::Array(fields)),
         ]))
     }
 }
@@ -135,6 +303,10 @@ struct Fragment {
     kind: &'static str,
     role: &'static str,
     owner: IdRef,
+    // A DECIMAL cast whose operand may exceed the available digits.
+    narrowing: bool,
+    // Each possible product fits the result's precision and scale.
+    exact_product: bool,
 }
 
 /// The ordered, typed lowering of the verified blocks. Only the builder below
@@ -191,8 +363,13 @@ impl DuckDBStages {
             })
             .collect()
     }
-    pub(super) fn select(self: &Arc<Self>, plan: &ProjectSQLPlan) -> Arc<DuckDBSelect> {
+    pub(super) fn select(
+        self: &Arc<Self>,
+        plan: &ProjectSQLPlan,
+        early: bool,
+    ) -> Arc<DuckDBSelect> {
         Arc::new(DuckDBSelect {
+            early,
             stages: Some(self.clone()),
             relation: RELATION.into(),
             columns: _labels(plan)
@@ -209,7 +386,10 @@ impl DuckDBStages {
                 .collect(),
             distinct: false,
             decimal_sums: Default::default(),
+            zero_sums: Default::default(),
             float_aggregates: Default::default(),
+            float_keys: Default::default(),
+            float_picks: Default::default(),
             r#where: None,
             group_by: vec![],
             having: None,
@@ -243,7 +423,10 @@ impl DuckDBStages {
             && select.order_by.is_empty()
             && select.limit.is_none()
             && select.decimal_sums.is_empty()
+            && select.zero_sums.is_empty()
             && select.float_aggregates.is_empty()
+            && select.float_keys.is_empty()
+            && select.float_picks.is_empty()
     }
     pub(super) fn column(
         &self,
@@ -280,11 +463,21 @@ impl DuckDBStages {
                 correspondence.push(("function", string(name)));
             }
         }
-        let parameters = c.shape.decimal.map_or(Value::Null, |(p, s)| {
-            object([("precision", int(p)), ("scale", int(s))])
-        });
+        if let Some(list) = &c.shape.list {
+            correspondence.push(("collect", _ref(Some(&list.collect))));
+            return Ok(object([
+                ("ordinal", int(position as i64)),
+                ("label", string(&export.identity.name)),
+                ("logical_type", list.logical_type()),
+                ("nullable", Value::Bool(c.shape.nullable)),
+                ("representation", list.representation()?),
+                ("correspondence", object_of(correspondence)),
+            ]));
+        }
         let representation = if let Some((_, _, field)) = origin.filter(|_| c.shape.source_domain) {
-            let mut repr = field.representation.clone();
+            let mut repr = crate::_project::project_sql_emission_contract::without_decimal_bounds(
+                &field.representation,
+            );
             set(&mut repr, "nullable", Value::Bool(c.shape.nullable));
             repr
         } else {
@@ -293,14 +486,7 @@ impl DuckDBStages {
         Ok(object([
             ("ordinal", int(position as i64)),
             ("label", string(&export.identity.name)),
-            (
-                "logical_type",
-                object([
-                    ("kind", string("builtin")),
-                    ("name", string(&c.shape.tag)),
-                    ("parameters", parameters),
-                ]),
-            ),
+            ("logical_type", c.shape.logical_type()),
             ("nullable", Value::Bool(c.shape.nullable)),
             ("representation", representation),
             ("correspondence", object_of(correspondence)),
@@ -313,33 +499,75 @@ impl DuckDBStages {
 #[derive(Clone)]
 pub(super) struct Refusal {
     pub(super) rule: f64,
+    pub(super) code: &'static str,
     pub(super) detail: &'static str,
     pub(super) subject: IdRef,
     pub(super) location: Option<Span>,
+    /// A suggestion other than that of the detail.
+    pub(super) way: Option<String>,
 }
 /// The rule of a Decimal operation whose exact result has too many decimal places.
 pub(super) const TOO_FINE: f64 = 8.3;
 impl Refusal {
     fn new(rule: f64, subject: &IdRef, location: Option<Span>) -> Self {
-        let detail = match (rule * 10.0).round() as u32 {
+        let detail = match rule_key(rule) {
             70 => "select_expression_not_admitted",
             71 => "aggregate_not_admitted",
             72 => "group_key_not_admitted",
             80 => "filter_predicate_not_admitted",
             81 => "order_key_not_admitted",
             82 => "text_literal_nul_not_admitted",
-            83 => "decimal_scale_limit_exceeded",
             160 => "generated_structure_limit_exceeded",
             _ => "query_shape_not_admitted",
         };
         Self {
             rule,
+            code: "PIE-B1003",
             detail,
             subject: subject.clone(),
             location,
+            way: None,
         }
     }
 }
+
+/// Later conditions that a value has to come after (`late_tests`).
+#[derive(Default)]
+struct Late {
+    /// Those that a stage before the value tests in place of the later one: each that only compares fields
+    /// or reads another relation, and, where no condition reads the value, each other one that cannot
+    /// fail, or that no JOIN and no other condition stands before.
+    early: Vec<IdRef>,
+    /// Those that such a stage tests beside the later one, for a CASE around the value.
+    held: Vec<IdRef>,
+    /// Whether a condition of a later query is one that the value has to come after.
+    is_later: bool,
+}
+
+impl Late {
+    fn is_empty(&self) -> bool {
+        self.early.is_empty() && self.held.is_empty()
+    }
+}
+
+/// What stands between a stage and a later condition.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum After {
+    /// Stages of the same query alone.
+    Own,
+    Query,
+    Join,
+    /// DuckDB takes no condition below it.
+    Asof,
+}
+
+/// A Decimal result with more decimal places than a value holds.
+const SCALE_LIMIT: Limit = (Some(TOO_FINE), "PIE-B1002", "decimal_scale_limit_exceeded");
+/// A Decimal result with more digits than DuckDB computes in.
+const DIGITS_LIMIT: Limit = (None, "PIE-B1004", "decimal_digits_limit_exceeded");
+/// A time zone that no SQL is written for.
+/// The rule, or None for that of the clause, the code and the detail of a limit.
+type Limit = (Option<f64>, &'static str, &'static str);
 
 struct Builder<'a> {
     values: &'a _Values<'a>,
@@ -349,16 +577,9 @@ struct Builder<'a> {
     // Each CTE: its name, the index of its fence fragment and, for a JOIN stage, the
     // names of the relations it joins.
     ctes: Vec<(String, usize, Vec<String>)>,
-    // The second pass writes only the stage columns in `keep`. The first writes them all
-    // and records each read with the stage column that makes it (`None` in a clause or a
-    // stage that keeps its columns; an ordering by position reads every column of its
-    // stage), and the columns of each stage that may drop some.
+    // What the statement reads (`read_values`): the second pass writes only these definitions
+    // and stage columns. The first writes them all.
     keep: Option<HashSet<IdRef>>,
-    column: Option<IdRef>,
-    reads: Vec<(Option<IdRef>, IdRef)>,
-    stages: Vec<Vec<IdRef>>,
-    // Each header parameter's placeholder.
-    numbers: IndexMap<i64, i64>,
     // The clause being built, and the first node refused in it.
     clause: Option<Refusal>,
     refused: Option<Refusal>,
@@ -366,16 +587,169 @@ struct Builder<'a> {
     // Decimal and Float arithmetic. A single query that takes one keeps its one-stage SQL
     // when one stage writes it.
     wider: bool,
-    // A read, since the flag was last cleared, of a Decimal that an earlier block computed.
-    computed: bool,
+    // The most rows of each relation, where one is known.
+    rows: HashMap<IdRef, i128>,
     // Whether an operand is written again, after the read that raises its own failures.
     unguarded: bool,
+    // Whether DuckDB may take the rows of a relation for none (`sql::NO_BOUND`).
+    miscounted: bool,
+    // The `where` stages whose condition stands in an earlier stage (`early_filter`), the `let`
+    // values that the condition of the last one looked at reads, and the columns between the two
+    // stages that only the condition read.
+    filtered: HashSet<IdRef>,
+    tested: Option<(IdRef, Vec<&'a Arc<ProjectSQLLetValue>>)>,
+    spared: HashSet<IdRef>,
+    // The definition and the port of each `let` that a stage before its own computed (`early_let`),
+    // which the stages between the two carry on.
+    moved: Vec<(IdRef, IdRef)>,
+    edges: Option<Edges<'a>>,
+    // The conditional reads of this statement and the values already guarded for them.
+    asked: HashMap<IdRef, Vec<Branches>>,
+    left_out: HashSet<IdRef>,
+    testing: bool,
+    // The port that each output hands on, while the conditions of later queries are written before the
+    // stage that they read (`late_tests`).
+    passed: HashMap<IdRef, IdRef>,
+    // Those of these conditions that an earlier stage tests in their place.
+    early: HashSet<IdRef>,
+    // Inner joins of two sources, through filters and projections of bare columns.
+    joined: HashSet<IdRef>,
+    // The relations that such a condition reads and that have no stage yet, each after the definition
+    // that they have to stand before.
+    wanted: Vec<(IdRef, IdRef)>,
+    // Whether an ORDER BY value is being written, where a name alone, also in parentheses,
+    // means a SELECT output first.
+    ordering: bool,
+    // An order probe only needs to know whether a conjunct reads a relation or can fail.
+    // Probing the predicates of nested ANYs again would double the work at each level.
+    probing: bool,
     // The SQL of each text that was read: every call of a `def` shares its texts, and so do their
     // fragments, which are all built before the limit of the SQL is tested. A text is checked and
     // written once.
     texts: HashMap<*const str, Arc<str>>,
+    // The columns that a block adds to its input, each with its value: the computed arguments that
+    // its aggregates read twice, and where a Float is -0.0.
+    arguments: Vec<(String, Vec<Fragment>)>,
+    // Those that a captured let adds to the input of the block that reads it.
+    captured: Vec<(String, Vec<Fragment>)>,
+    // The alias of the rows that a stage reads. A captured let is written inside its read, where
+    // it has another, so that `"r"` is the outer row.
+    alias: &'static str,
+    // Whether a `lambda` is being written, in which DuckDB takes no subquery.
+    element: bool,
+    // The ORDER BY of each collected let, for its list.
+    orders: HashMap<IdRef, Sorted>,
+    // The later tests that a stage before an asof JOIN holds.
+    placed: HashSet<IdRef>,
+    // The expression that computes each output and each `let`.
+    computed: HashMap<IdRef, IdRef>,
+    // Whether the statement is `settled`, once asked.
+    settled: OnceCell<bool>,
+    // The fields that the statement reads of each collected list: the last pass writes no other.
+    used: ListReads,
+    // The field that each port of an Unnest is.
+    items: HashMap<IdRef, (IdRef, usize)>,
+    // The statements of `list_sizes` so far, in the pass that writes them. There each list has a
+    // column beside it with its bytes.
+    sizes: Option<Vec<ListSizes>>,
+    // The bytes of the list that this block collected last.
+    size: Vec<Fragment>,
+    // The columns so far that hold a list or the bytes of one: where the code has the value, the
+    // name, and whether it is the list.
+    lists: Vec<(Range<usize>, String, bool)>,
 }
-impl Builder<'_> {
+/// A statement that gives the bytes of the lists of each row of a stage, the
+/// ordinal of the parameter of each of its placeholders, and how many lists a row has where the
+/// stage collects none of them itself, or 0.
+pub(super) type ListSizes = (String, Vec<i64>, i64);
+/// The order of a collected list: the column of each key and its direction.
+#[derive(Clone)]
+struct Sorted {
+    keys: Vec<(String, String)>,
+    // The columns that have a column beside them that says where they are -0.0.
+    signed: Vec<String>,
+}
+/// Where a block's SELECT stands: the statement's own, a CTE, or inside the stage that reads it,
+/// with the block before it, if any.
+enum Place {
+    Last,
+    Stage,
+    Inside(Option<Vec<Fragment>>),
+}
+/// A CTE, or the SELECT that reads them all.
+struct Stage<'s> {
+    name: &'s str,
+    /// Each label with the fragments of its value, for every operand of a set operation.
+    values: Vec<(&'s str, Vec<&'s Fragment>)>,
+    /// What follows the last label, up to an ORDER BY: the FROM, its JOIN and the conditions.
+    rest: Vec<&'s Fragment>,
+    is_set: bool,
+}
+
+impl<'a> Builder<'a> {
+    fn new(values: &'a _Values<'a>, keep: Option<HashSet<IdRef>>) -> Self {
+        Self {
+            values,
+            slots: HashMap::new(),
+            tables: HashMap::new(),
+            statement: DuckDBStages {
+                code: vec![],
+                columns: vec![],
+                width: 0,
+                fields: values.width,
+                parameters: vec![],
+                counts: vec![],
+            },
+            ctes: vec![],
+            clause: None,
+            refused: None,
+            wider: false,
+            unguarded: false,
+            miscounted: miscounted(&values.plan),
+            filtered: HashSet::new(),
+            tested: None,
+            spared: HashSet::new(),
+            moved: Vec::new(),
+            edges: None,
+            asked: if keep.is_some() {
+                branch_values(&values.plan)
+            } else {
+                HashMap::new()
+            },
+            left_out: HashSet::new(),
+            testing: false,
+            keep,
+            passed: HashMap::new(),
+            early: HashSet::new(),
+            joined: HashSet::new(),
+            wanted: Vec::new(),
+            ordering: false,
+            probing: false,
+            arguments: Vec::new(),
+            captured: Vec::new(),
+            alias: "r",
+            element: false,
+            orders: HashMap::new(),
+            placed: HashSet::new(),
+            computed: (values.plan.projections.iter())
+                .map(|row| (row.export.clone(), row.expression.clone()))
+                .chain(
+                    (values.plan.let_values.iter())
+                        .map(|value| (value.port.clone(), value.expression.clone())),
+                )
+                .collect(),
+            settled: OnceCell::new(),
+            used: HashMap::new(),
+            items: HashMap::new(),
+            sizes: None,
+            size: Vec::new(),
+            lists: Vec::new(),
+            rows: HashMap::new(),
+            texts: HashMap::new(),
+        }
+    }
+}
+impl<'a> Builder<'a> {
     /// Build one clause. A refusal inside it names the clause's rule.
     fn within<T>(
         &mut self,
@@ -384,10 +758,10 @@ impl Builder<'_> {
         location: Option<Span>,
         build: impl FnOnce(&mut Self) -> Option<T>,
     ) -> Option<T> {
-        self.clause = Some(Refusal::new(rule, subject, location));
+        let outer = (self.clause).replace(Refusal::new(rule, subject, location));
         let built = build(self);
         if built.is_some() {
-            self.clause = None;
+            self.clause = outer;
             self.refused = None;
         }
         built
@@ -397,6 +771,11 @@ impl Builder<'_> {
             self.refused = Some(Refusal::new(rule, subject, location));
         }
     }
+    /// Whether the statement is past its limit. The size statements hold more than the emitted one,
+    /// which its own passes tested.
+    fn full(&self) -> bool {
+        self.sizes.is_none() && self.statement.nodes() > MAX_NODES
+    }
     fn part(
         &mut self,
         owner: &IdRef,
@@ -404,8 +783,10 @@ impl Builder<'_> {
         role: &'static str,
         text: impl Into<Arc<str>>,
     ) {
-        if self.statement.nodes() <= MAX_NODES {
+        if !self.full() {
             self.statement.code.push(Fragment {
+                narrowing: false,
+                exact_product: false,
                 owner: owner.clone(),
                 kind,
                 role,
@@ -416,35 +797,192 @@ impl Builder<'_> {
     fn syntax(&mut self, owner: &IdRef, text: &str) {
         self.part(owner, "syntax", "operator", text);
     }
+    /// After a value that stands for rows that compare equal.
+    fn one_zero(&mut self, owner: &IdRef, shape: &Shape) {
+        if shape.tag == "Float" {
+            self.part(owner, "syntax", "guard", ONE_ZERO);
+        }
+    }
     fn comma(&mut self, owner: &IdRef, i: usize) {
         if i > 0 {
             self.syntax(owner, ", ");
         }
     }
+    /// Whether the Float in `column` is -0.0, for `signed` to read.
+    fn negative_zero(&mut self, owner: &IdRef, column: &str) {
+        self.part(owner, "identifier", "column", column);
+        self.syntax(owner, " = 0 AND signbit(");
+        self.part(owner, "identifier", "column", column);
+        self.syntax(owner, ")");
+    }
+    /// A Float read where DuckDB may have made 0.0 of a -0.0, which the column `sign` tells.
+    fn signed<T>(
+        &mut self,
+        owner: &IdRef,
+        sign: &str,
+        read: impl FnOnce(&mut Self) -> Option<T>,
+    ) -> Option<T> {
+        self.syntax(owner, "CASE WHEN ");
+        self.part(owner, "identifier", "column", sign);
+        self.syntax(owner, " THEN -0e0 ELSE ");
+        let value = read(self)?;
+        self.syntax(owner, " END");
+        Some(value)
+    }
+    /// The column beside `column` for `signed`, as a column that a block adds to its input.
+    fn sign_column(&mut self, owner: &IdRef, column: &str) -> (String, Vec<Fragment>) {
+        let at = self.statement.code.len();
+        self.negative_zero(owner, column);
+        let value = self.statement.code.split_off(at);
+        (beside(column, 'z'), value)
+    }
+    /// Whether a filter may follow the row numbers of a stage. DuckDB may then take the first rows
+    /// of each partition by `arg_min` over structs, which makes 0.0 of a -0.0.
+    fn numbered(&self, block: &IdRef) -> bool {
+        let p = &self.values.plan;
+        let place = |def: &IdRef| p.bindings.definitions.iter().position(|d| d.r#ref == *def);
+        let Some(at) = p.blocks.iter().position(|b| b.r#ref == *block) else {
+            return false;
+        };
+        (p.windows.iter()).any(|w| w.block == *block && w.function.name == "row_number")
+            && ((p.blocks[at..].iter())
+                .any(|b| matches!(b.kind.value(), "where" | "satisfying" | "qualify"))
+                || (p.joins.iter()).any(|j| {
+                    j.on.is_some() && place(&j.definition) > place(&p.blocks[at].definition)
+                }))
+    }
+    /// The bytes of the list that the output `label` holds, as the column beside it: those of a
+    /// list that the block collected, or those that came with the list, whose read starts at `at`.
+    fn list_size(
+        &mut self,
+        owner: &IdRef,
+        at: usize,
+        label: &str,
+        grouped: bool,
+    ) -> Option<String> {
+        // The value ends before ` AS ` and the label.
+        let list = at..self.statement.code.len().saturating_sub(2);
+        let mut size = std::mem::take(&mut self.size);
+        if size.is_empty() {
+            let mut read = self.statement.code.get(at)?.clone();
+            read.text = beside(&read.text, 'n').into();
+            size.push(read);
+        }
+        self.syntax(owner, if grouped { ", any_value(" } else { ", (" });
+        let at = self.statement.code.len();
+        self.copy(&size);
+        let name = beside(label, 'n');
+        let bytes = at..self.statement.code.len();
+        self.lists
+            .extend([(list, label.into(), true), (bytes, name.clone(), false)]);
+        self.syntax(owner, ")");
+        self.syntax(owner, " AS ");
+        self.part(owner, "identifier", "label", name.as_str());
+        Some(name)
+    }
+    /// The size statement of the stage `table`, whose rows end the code so far, before its
+    /// DISTINCT, which stands at `distinct`, its ORDER BY and its LIMIT.
+    fn list_sizes(
+        &mut self,
+        id: &IdRef,
+        table: &str,
+        sizes: &[String],
+        carried: i64,
+        distinct: Option<usize>,
+    ) -> Option<()> {
+        if sizes.is_empty() {
+            return Some(());
+        }
+        let code = self.statement.code.clone();
+        if let Some(distinct) = distinct.and_then(|at| self.statement.code.get_mut(at)) {
+            distinct.text = "".into();
+        }
+        self.syntax(id, ") SELECT ");
+        for (i, size) in sizes.iter().enumerate() {
+            self.syntax(id, if i == 0 { "coalesce(" } else { " + coalesce(" });
+            self.part(id, "identifier", "column", size.as_str());
+            self.syntax(id, ", 0)");
+        }
+        self.syntax(id, " AS \"n\" FROM ");
+        self.part(id, "identifier", "relation", table);
+        self.syntax(id, " ORDER BY 1 DESC");
+        // DuckDB joins the rows of a subquery also where nothing reads its column, so the statement
+        // has no bytes that it does not read, nor the lists of its own stage. An earlier DISTINCT
+        // reads its lists.
+        let stage = self.ctes.last()?.1;
+        for (value, name, list) in self.lists.iter().rev() {
+            let code = &mut self.statement.code;
+            let read = |f: &Fragment| f.role != "label" && f.text.contains(name.as_str());
+            if (!list || value.start > stage) && !code.iter().skip(value.end).any(read) {
+                for (i, f) in code.get_mut(value.clone())?.iter_mut().enumerate() {
+                    (f.kind, f.role) = ("syntax", "operator");
+                    f.text = if i == 0 { "NULL" } else { "" }.into();
+                }
+            }
+        }
+        self.fence();
+        self.placeholders()?;
+        let parameters = std::mem::take(&mut self.statement.parameters);
+        let stage = std::mem::replace(&mut self.statement.code, code);
+        if let Some(statements) = &mut self.sizes {
+            let statement = stage.iter().map(|f| &*f.text).collect();
+            statements.push((statement, parameters, carried));
+        }
+        Some(())
+    }
+    /// The ports that pass a value on, back to its producer.
+    #[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+    fn carried_ports<'p>(&'p self, id: &'p IdRef) -> impl Iterator<Item = &'p IdRef> {
+        std::iter::successors(Some(id), |&port| {
+            self.values
+                .carried
+                .get(port)
+                .or_else(|| self.passed.get(port))
+        })
+        .take(self.values.carried.len() + self.passed.len() + 1)
+    }
     /// The slot that holds a value, and the port it is held under.
     fn slot(&self, id: &IdRef) -> Option<(IdRef, Slot)> {
-        let mut current = id;
-        for _ in 0..=self.values.carried.len() {
-            if let Some(slot) = self.slots.get(current) {
-                return Some((current.clone(), slot.clone()));
-            }
-            current = self.values.carried.get(current)?;
-        }
-        None
+        self.carried_ports(id).find_map(|port| {
+            let slot = self.slots.get(port)?;
+            Some((port.clone(), slot.clone()))
+        })
     }
-    fn writes(&self, column: &IdRef) -> bool {
-        self.keep.as_ref().is_none_or(|keep| keep.contains(column))
+    /// The field of the outer row that a let reads.
+    fn captured_port(&self, c: &ProjectSQLCapturedField) -> Option<&'a IdRef> {
+        let mut captures = self.values.plan.captures.iter();
+        let capture = captures.find(|x| x.r#ref == c.capture)?;
+        let field = (capture.edge.fields.iter()).position(|f| *f == c.position)?;
+        capture.ports.get(field)
+    }
+    /// Whether this pass writes a stage column or a definition.
+    fn writes(&self, id: &IdRef) -> bool {
+        self.keep.as_ref().is_none_or(|keep| keep.contains(id))
+    }
+    /// Whether this pass writes `id` in the stage that exports it.
+    fn selects(&self, id: &IdRef) -> bool {
+        self.writes(id) && !self.spared.contains(id)
     }
     fn read(&mut self, id: &IdRef, subject: &IdRef) -> Option<Shape> {
-        let (key, slot) = self.slot(id)?;
-        self.reads.push((self.column.clone(), key));
-        // A staged Decimal with no source field is one that an earlier block computed.
-        self.computed |= slot.shape.tag == "Decimal" && slot.shape.source.is_none();
+        // Written SQL reads nothing beyond the fact, or the statement is refused.
+        if !self.writes(id) {
+            return None;
+        }
+        let (port, slot) = self.slot(id)?;
+        if let Some((list, i)) = self.items.get(&port) {
+            self.used.entry(list.clone()).or_default().insert(*i);
+        }
         self.part(subject, "identifier", "column", slot.name);
         // A value that is read by a name, also a literal's, has the digits of its type.
         let mut shape = slot.shape;
         shape.written = None;
         Some(shape)
+    }
+    /// A read of every field of a list: a result, a key or a DISTINCT row.
+    fn whole(&mut self, shape: &Shape) {
+        if let Some(list) = &shape.list {
+            (self.used.entry(list.collect.clone()).or_default()).extend(0..list.fields.len());
+        }
     }
     fn relation(&mut self, producer: &IdRef) -> Option<()> {
         // All reads of a physical table name point to its definition, even
@@ -457,12 +995,13 @@ impl Builder<'_> {
         );
         Some(())
     }
-    fn literal(&mut self, owner: &IdRef, expr: Expr) -> Option<Shape> {
+    /// The literal `expr`, a value of the type `tag`.
+    fn literal(&mut self, owner: &IdRef, expr: Expr, tag: &str) -> Option<Shape> {
         let Expr::LiteralExpr(id) = expr else {
             return None;
         };
         let literal = self.values.ast.get(id);
-        let value = &literal.value;
+        let value = &literal.value.typed(tag);
         if let LiteralValue::Str(text) = value
             && let Some(known) = self.texts.get(&Arc::as_ptr(text)).cloned()
         {
@@ -488,6 +1027,9 @@ impl Builder<'_> {
             shape.bounds = Some((n, n));
             shape.written = Some(sql::written_digits(&val));
         }
+        if let PyValue::Decimal(number) = &val {
+            shape.decimal = Some(literal_decimal(number));
+        }
         let (start, text, end) = sql::_literal(&val);
         let written: Arc<str> = format!("{start}{text}{end}").into();
         if let LiteralValue::Str(text) = value {
@@ -496,16 +1038,23 @@ impl Builder<'_> {
         self.part(owner, "literal", "literal", written);
         Some(shape)
     }
-    fn parameter(&mut self, owner: &IdRef, parameter: &ProjectSQLQueryParameter) -> Option<Shape> {
-        let node = placeholder(parameter, &mut self.numbers)?;
-        if data_column(&node.tag) {
+    /// A header parameter; `placeholders` numbers the reads.
+    fn parameter(&mut self, id: &IdRef, parameter: &ProjectSQLQueryParameter) -> Option<Shape> {
+        let mut shape = Shape::new(
+            &parameter.tag,
+            parameter.value_type.nullability == EffectiveNullability::Nullable,
+        );
+        shape.decimal = _admitted_decimal(parameter);
+        if !parameter_type(&parameter.tag)
+            || (parameter.tag == "Decimal") != shape.decimal.is_some()
+        {
             return None;
         }
-        for (text, kind, role) in node.fragments() {
-            self.part(owner, kind, role, text);
-        }
-        let mut shape = Shape::new(&node.tag, node.nullable);
-        shape.decimal = node.decimal;
+        let cast = sql::CASTS.iter().find(|(tag, _)| *tag == shape.tag)?.1;
+        let digits = shape.decimal.as_ref().map(sql::_pair).unwrap_or_default();
+        self.part(id, "syntax", "anchor_open", "CAST(");
+        self.part(id, "parameter", "parameter", parameter.ordinal.to_string());
+        self.part(id, "syntax", "anchor_close", format!(" AS {cast}{digits})"));
         Some(shape)
     }
     /// A parameter that gives a count between `least` and `most`.
@@ -519,6 +1068,17 @@ impl Builder<'_> {
         self.parameter(owner, parameter)
             .filter(|shape| shape.tag == "Int" && !shape.nullable)
     }
+    /// `$1` for the parameter that the SQL reads first, as one stage numbers them.
+    fn placeholders(&mut self) -> Option<()> {
+        let mut numbers: IndexMap<i64, i64> = IndexMap::new();
+        for fragment in (self.statement.code.iter_mut()).filter(|f| f.kind == "parameter") {
+            let next = numbers.len() as i64 + 1;
+            let number = *numbers.entry(fragment.text.parse().ok()?).or_insert(next);
+            fragment.text = format!("${number}").into();
+        }
+        self.statement.parameters = numbers.into_keys().collect();
+        Some(())
+    }
     fn int_unary(&mut self, id: &IdRef, arg: &IdRef, depth: usize, op: &str) -> Option<Shape> {
         let prefix = match op {
             "abs" => "abs(",
@@ -526,6 +1086,18 @@ impl Builder<'_> {
             "positive" => "(",
             _ => return None,
         };
+        let digits = self.values.expression(arg);
+        if op == "negate"
+            && digits.value_type().resolved_type.name == "Int"
+            && minimum_magnitude(self.values.ast, digits.expression().raw())
+        {
+            // These digits are an Int only with their sign, so both are one literal.
+            let written = format!("CAST({} AS BIGINT)", i64::MIN);
+            self.part(id, "literal", "literal", written);
+            let mut out = Shape::new("Int", false);
+            out.bounds = Some((i64::MIN, i64::MIN));
+            return Some(out);
+        }
         let start = self.statement.code.len();
         self.syntax(id, prefix);
         let input = self.expression(arg, depth + 1)?;
@@ -535,6 +1107,24 @@ impl Builder<'_> {
             self.syntax(id, ")");
             let mut out = Shape::new(&input.tag, input.nullable);
             out.decimal = input.decimal;
+            out.units = input.units.map(|(low, high)| match op {
+                "abs" if low < 0 => (0, high.max(-low)),
+                "negate" => (-high, -low),
+                _ => (low, high),
+            });
+            return Some(out);
+        }
+        if input.tag == "Duration" {
+            // As large as its negative: no sign leaves the range.
+            self.wider = true;
+            self.syntax(id, ")");
+            let (low, high) = input.bounds.unwrap_or((-LONGEST, LONGEST));
+            let mut out = Shape::new("Duration", input.nullable);
+            out.bounds = Some(match op {
+                "abs" => (0, high.max(-low)),
+                "negate" => (-high, -low),
+                _ => (low, high),
+            });
             return Some(out);
         }
         if input.tag != "Int" {
@@ -557,48 +1147,131 @@ impl Builder<'_> {
     fn expression(&mut self, id: &IdRef, depth: usize) -> Option<Shape> {
         let shape = self.node(id, depth);
         if shape.is_none() {
-            let rule = if self.statement.nodes() > MAX_NODES {
-                16.0
-            } else {
-                self.clause.as_ref().map_or(5.0, |c| c.rule)
-            };
-            let node = self.values.expression(id).node();
-            let location = self.values.ast.node(node).span().cloned();
-            self.refuse(rule, id, location);
+            self.refuse_node(id);
         }
         shape
     }
+    fn refuse_node(&mut self, id: &IdRef) {
+        let rule = if self.statement.nodes() > MAX_NODES {
+            16.0
+        } else {
+            self.clause.as_ref().map_or(5.0, |c| c.rule)
+        };
+        let node = self.values.expression(id).node();
+        let location = self.values.ast.node(node).span().cloned();
+        self.refuse(rule, id, location);
+    }
+    /// The refusal of an operation past a limit, by the name that it has on every target;
+    /// `id` is the operation, or None for the aggregate that the clause names.
+    fn past_limit(&mut self, id: Option<&IdRef>, (rule, code, detail): Limit) -> Option<Shape> {
+        if self.refused.is_none() && self.statement.nodes() <= MAX_NODES {
+            match id {
+                Some(id) => self.refuse_node(id),
+                None => self.refused = self.clause.clone(),
+            }
+            if let Some(refused) = &mut self.refused {
+                (refused.code, refused.detail) = (code, detail);
+                refused.rule = rule.unwrap_or(refused.rule);
+            }
+        }
+        None
+    }
     fn node(&mut self, id: &IdRef, depth: usize) -> Option<Shape> {
-        if depth > 64 || self.statement.nodes() > MAX_NODES {
+        if depth > 64 || self.full() {
             return None;
         }
         let values = self.values;
         let e = values.expression(id);
-        if matches!(e, E::ProjectSQLListOperation(_)) {
-            return None;
+        if let E::ProjectSQLListOperation(list) = e {
+            return self.list(id, list, depth);
         }
         let ast = values.ast;
         if let Some(port) = e.port() {
-            if matches!(e, E::ProjectSQLAnyReference(_)) {
-                self.syntax(id, "\"r\".");
+            // In `on` the name of a field already holds its input's.
+            let joined = (self.slot(port))
+                .is_some_and(|(_, s)| s.name.starts_with("\"l\".") || s.name.starts_with("\"r\"."));
+            if !joined && (self.ordering || matches!(e, E::ProjectSQLAnyReference(_))) {
+                self.syntax(id, &format!("\"{}\".", self.alias));
             }
-            return self.read(port, id);
+            if self.testing
+                && let Some(value) = self.beneath(port, |value| self.slots.contains_key(value))
+            {
+                if self.slots.contains_key(&value) {
+                    return self.read(&value, id);
+                }
+                return self.expression(&value, depth + 1);
+            }
+            let start = self.statement.code.len();
+            let shape = self.read(port, id)?;
+            let Some(value) = shape.mean else {
+                return Some(shape);
+            };
+            let parts = self.carried_parts(id, start);
+            return self.decimal_mean(id, parts, value);
         }
         match e {
             E::ProjectSQLLiteral(_) | E::ProjectSQLBoundLiteral(_) => {
-                self.literal(id, e.expression())
+                let mut shape =
+                    self.literal(id, e.expression(), &e.value_type().resolved_type.name)?;
+                if e.value_type().digits.0 == Some(decimal_types::INT) {
+                    shape.written = None;
+                }
+                Some(shape)
             }
             E::ProjectSQLParameterRead(read) => self.parameter(id, &read.parameter),
+            E::ProjectSQLRelationExists(_)
+            | E::ProjectSQLRelationScalar(_)
+            | E::ProjectSQLRelationMembership(_)
+            | E::ProjectSQLAny(_)
+                if self.element =>
+            {
+                None
+            }
+            E::ProjectSQLCapturedField(c) => {
+                let port = self.captured_port(c)?;
+                let Slot { name, shape } = self.slot(port)?.1;
+                let read = |s: &mut Self| {
+                    s.syntax(id, "\"r\".");
+                    s.read(port, id)
+                };
+                // DuckDB joins the let's rows back by the captured values, of which 0.0 and -0.0
+                // are one. A filter tells them apart nowhere, and an equality keeps its hash JOIN.
+                let filter = self
+                    .clause
+                    .as_ref()
+                    .is_some_and(|clause| clause.rule == 8.0);
+                if shape.tag != "Float" || filter || !self.writes(port) {
+                    return read(self);
+                }
+                let sign = self.sign_column(id, &name);
+                let column = format!("\"r\".{}", sign.0);
+                self.captured.push(sign);
+                self.signed(id, &column, read)
+            }
+            E::ProjectSQLElementReference(r) => {
+                let E::ProjectSQLListOperation(o) = values.expression(&r.operation) else {
+                    return None;
+                };
+                let list = self.slot(&o.port)?.1.shape.list?;
+                let i = usize::try_from(r.position).ok()?;
+                let field = list.fields.get(i)?.as_ref()?;
+                self.used.entry(list.collect.clone()).or_default().insert(i);
+                self.part(id, "identifier", "column", element(field));
+                Some(field.shape.clone())
+            }
             E::ProjectSQLRelationExists(e) => {
+                let start = self.statement.code.len();
                 self.syntax(id, "EXISTS (SELECT 1 FROM ");
                 self.relation(&self.target(&e.r#use)?.0.r#ref.clone())?;
-                self.syntax(id, ")");
+                self.exists_end(id, start);
                 Some(Shape::new("Bool", false))
             }
-            E::ProjectSQLRelationScalar(e) => self.subquery(&e.r#use, false),
+            E::ProjectSQLRelationScalar(e) => self.subquery(&e.r#use, None),
             E::ProjectSQLRelationMembership(e) => {
                 self.syntax(id, "(");
+                let start = self.statement.code.len();
                 let left = self.expression(&e.value, depth + 1)?;
+                let end = self.statement.code.len();
                 self.syntax(
                     id,
                     if ast.get(e.expression).negated {
@@ -607,19 +1280,26 @@ impl Builder<'_> {
                         " IN "
                     },
                 );
-                let right = self.subquery(&e.r#use, true)?;
+                let right = self.subquery(&e.r#use, Some(&left))?;
+                if let Some(scale) = apart(&self.values.decimal_rules, &left, &right) {
+                    self.split(id, &[(start..end, left)], scale);
+                } else if !comparable(&left.kind(), &right.kind(), &mut (0, 0))
+                    || left.tag == "Json"
+                {
+                    return None;
+                }
                 self.syntax(id, ")");
-                (comparable(&left.kind(), &right.kind(), &mut (0, 0)) && !data_column(&left.tag))
-                    .then(|| Shape::new("Bool", true))
+                Some(Shape::new("Bool", true))
             }
             E::ProjectSQLAny(a) => {
                 self.syntax(id, "EXISTS (SELECT 1 FROM ");
                 self.relation(&self.target(&a.r#use)?.0.r#ref.clone())?;
+                let start = self.statement.code.len();
                 self.syntax(id, &format!(" AS \"u{}\" WHERE ", a.r#use.position));
-                if self.expression(&a.predicate, depth + 1)?.tag != "Bool" {
+                if self.condition(&a.predicate, depth + 1)?.tag != "Bool" {
                     return None;
                 }
-                self.syntax(id, ")");
+                self.exists_end(id, start);
                 Some(Shape::new("Bool", false))
             }
             E::ProjectSQLAnyReference(a) => {
@@ -636,60 +1316,85 @@ impl Builder<'_> {
                     return self.call(id, operator, "Bool", &operands, depth);
                 }
                 let op = OPERATORS.iter().find(|(op, _)| *op == operator)?.1;
-                self.syntax(id, "(");
-                let left = self.statement.code.len();
-                let mut l = self.expression(&c.left, depth + 1)?;
-                let middle = self.statement.code.len();
-                self.syntax(id, &format!(" {op} "));
-                let right = self.statement.code.len();
-                let mut r = self.expression(&c.right, depth + 1)?;
-                if !l.compatible(&r) {
-                    let end = self.statement.code.len();
-                    if let Some(typed) = self.typed(&c.right, right..end, &l, &mut carrier(&l)) {
-                        r = typed;
-                    } else if let Some(typed) =
-                        self.typed(&c.left, left..middle, &r, &mut carrier(&r))
-                    {
-                        l = typed;
-                    }
-                }
-                self.syntax(id, ")");
-                if !comparable(&l.kind(), &r.kind(), &mut (0, 0)) || data_column(&l.tag) {
-                    return None;
-                }
-                Some(Shape::new("Bool", l.nullable || r.nullable))
+                let equality = matches!(operator, "==" | "!=");
+                self.comparison(id, op, equality, [&c.left, &c.right], depth)
             }
             E::ProjectSQLBetween(b) => {
                 self.wider = true;
-                self.syntax(id, "(");
-                let value = self.expression(&b.value, depth + 1)?;
-                let mut width = carrier(&value);
-                let (mut nullable, mut typed) = (value.nullable, false);
-                for (i, bound) in [&b.lower, &b.upper].into_iter().enumerate() {
-                    self.syntax(id, if i == 0 { " BETWEEN " } else { " AND " });
-                    let shape = self.option(bound, &value, &mut width, depth)?;
-                    nullable |= shape.as_ref().is_none_or(|s| s.nullable);
-                    typed |= shape.is_some();
+                let operands = [&b.value, &b.lower, &b.upper];
+                let common = self.common_type(&operands);
+                let civil = self.civil(&operands);
+                let separate =
+                    common == Some("Float") && self.two_tests(&b.value, [&b.lower, &b.upper]);
+                let guarded = !null_literal(values, &b.lower) && self.needs_guard(&b.upper);
+                if separate || guarded {
+                    // The SQL holds the value twice.
+                    if separate && !self.calculated(&b.value) {
+                        return None;
+                    }
+                    let start = self.statement.code.len();
+                    self.syntax(id, "(");
+                    let low = self.comparison(id, ">=", false, [&b.value, &b.lower], depth)?;
+                    let middle = self.statement.code.len();
+                    self.syntax(id, " AND ");
+                    let high = self.comparison(id, "<=", false, [&b.value, &b.upper], depth)?;
+                    if guarded {
+                        self.logical(id, start, middle, " AND ", low.nullable)?;
+                    } else {
+                        self.syntax(id, ")");
+                    }
+                    return Some(Shape::new("Bool", low.nullable || high.nullable));
                 }
+                self.syntax(id, "(");
+                let start = self.statement.code.len();
+                let value = self.civil_operand((&b.value, civil[0]), common, depth)?;
+                let ordered = !unordered(&value.tag);
+                let mut options = vec![(start..self.statement.code.len(), value)];
+                let mut absent = false;
+                for (i, bound) in operands.into_iter().zip(civil).skip(1).enumerate() {
+                    self.syntax(id, if i == 0 { " BETWEEN " } else { " AND " });
+                    absent |= self.option(&b.value, bound, common, &mut options, depth)?;
+                }
+                let tested = self.tested(id, &options, absent);
                 self.syntax(id, ")");
-                (typed && !data_column(&value.tag)).then(|| Shape::new("Bool", nullable))
+                tested.filter(|_| ordered)
             }
-            E::ProjectSQLMembership(m) if !m.options.is_empty() => {
+            E::ProjectSQLMembership(m) if m.options.is_empty() => {
+                // A UUID field follows the empty-list rule even when the field is NULL.
+                let port = values.expression(&m.value).port()?;
+                if !self.writes(port) || self.slot(port)?.1.shape.tag != "UUID" {
+                    return None;
+                }
+                self.wider = true;
+                let truth = if ast.get(m.expression).negated {
+                    "TRUE"
+                } else {
+                    "FALSE"
+                };
+                self.part(id, "literal", "literal", truth);
+                Some(Shape::new("Bool", false))
+            }
+            E::ProjectSQLMembership(m) => {
                 self.wider = true;
                 self.syntax(id, "(");
-                let value = self.expression(&m.value, depth + 1)?;
+                let start = self.statement.code.len();
+                // PostgreSQL's emission takes no list of a Date beside a Timestamp.
+                let common = (self.common_type(&[&m.value])).filter(|tag| *tag == "Float");
+                let operands: Vec<_> = std::iter::once(&m.value).chain(&m.options).collect();
+                let civil = self.civil(&operands);
+                let value = self.civil_operand((&m.value, civil[0]), None, depth)?;
+                let json = value.tag == "Json";
                 let negated = ast.get(m.expression).negated;
+                let mut options = vec![(start..self.statement.code.len(), value)];
+                let mut absent = false;
                 self.syntax(id, if negated { " NOT IN (" } else { " IN (" });
-                let mut width = carrier(&value);
-                let (mut nullable, mut typed) = (value.nullable, false);
-                for (i, option) in m.options.iter().enumerate() {
+                for (i, option) in operands.into_iter().zip(civil).skip(1).enumerate() {
                     self.comma(id, i);
-                    let shape = self.option(option, &value, &mut width, depth)?;
-                    nullable |= shape.as_ref().is_none_or(|s| s.nullable);
-                    typed |= shape.is_some();
+                    absent |= self.option(&m.value, option, common, &mut options, depth)?;
                 }
+                let tested = self.tested(id, &options, absent);
                 self.syntax(id, "))");
-                (typed && !data_column(&value.tag)).then(|| Shape::new("Bool", nullable))
+                tested.filter(|_| !json)
             }
             E::ProjectSQLConditional(c) => {
                 // Two-argument min/max are conditionals. Keep the first value
@@ -722,85 +1427,74 @@ impl Builder<'_> {
                     }
                     (None, None) => return None,
                 };
-                if !yes.compatible(&no) || data_column(&yes.tag) {
+                if !yes.compatible(&no) || data_column(&yes.tag) && yes.tag != "UUID" {
                     return None;
                 }
                 let mut out = Shape::new(&yes.tag, yes.nullable || no.nullable);
                 out.decimal = yes.decimal;
+                out.units = hull([&yes, &no]);
                 if let (Some((lo, hi)), Some((a, b))) = (yes.bounds, no.bounds) {
                     out.bounds = Some((lo.min(a), hi.max(b)));
                 }
                 Some(out)
             }
-            E::ProjectSQLScalarCall(c) => {
-                let name = c.callee_symbol.name.as_str();
-                let tag = c.value_type.resolved_type.name.as_str();
-                let args = &c.arguments;
+            E::ProjectSQLScalarCall(_) | E::ProjectSQLAggregateArgumentCall(_) => {
+                let name = callee_name(e)?;
+                let tag = e.value_type().resolved_type.name.as_str();
+                // A `let` name of digits, a mode or a unit stands for the literal that it holds.
+                let fixed = |at: usize| match name {
+                    "round" => at > 0,
+                    "date_trunc" => at == 0,
+                    _ => false,
+                };
+                let written: Vec<_> = (_operands(ast, e).into_iter().enumerate())
+                    .map(|(at, arg)| if fixed(at) { self.held(&arg) } else { arg })
+                    .collect();
+                let mut args = &written[..];
                 if name == "abs"
-                    && matches!(tag, "Int" | "Float" | "Decimal")
-                    && let [arg] = args.as_slice()
+                    && matches!(tag, "Int" | "Float" | "Decimal" | "Duration")
+                    && let [arg] = args
                 {
                     return self.int_unary(id, arg, depth, "abs");
                 }
-                if let ("add_months", "Date", [date, months], false) =
-                    (name, tag, args.as_slice(), self.unguarded)
+                let unit = args.first().and_then(|unit| {
+                    let Expr::LiteralExpr(unit) = values.expression(unit).expression() else {
+                        return None;
+                    };
+                    match &ast.get(unit).value {
+                        LiteralValue::Str(unit) => Some(&**unit),
+                        _ => None,
+                    }
+                });
+                if name == "round" && tag == "Decimal" {
+                    let statics: Vec<_> = args[1..].iter().map(|arg| self.constant(arg)).collect();
+                    let (places, rounding) = round_arguments(&statics)?;
+                    let part = |value: &IdRef| self.decimal_part(value);
+                    let fraction = decimal_quotients::fraction(args[0].clone(), &part);
+                    if fraction.divides() || rounding != Rounding::HalfAwayFromZero {
+                        return self.rounded(id, &fraction, Some((places, rounding)), depth);
+                    }
+                    args = &args[..args.len().min(2)];
+                }
+                if let ("same_value", [left, right]) = (name, args)
+                    && !null_literal(values, left)
+                    && !null_literal(values, right)
                 {
-                    return self.month_shift(id, date, months, depth);
+                    self.wider = true;
+                    let op = "IS NOT DISTINCT FROM";
+                    let tested = self.comparison(id, op, true, [left, right], depth);
+                    return tested.map(|_| Shape::new("Bool", false));
                 }
-                let Some((open, separator, close)) = sql::calendar_form(name, args.len(), tag)
-                else {
-                    return self.call(id, name, tag, args, depth);
-                };
-                self.syntax(id, open);
-                let first = self.expression(&args[0], depth + 1)?;
-                let mut out = Shape::new(tag, first.nullable);
-                match name {
-                    "add_months" if first.tag == "Date" => {
-                        self.syntax(id, separator);
-                        let offset = self.expression(&args[1], depth + 1)?;
-                        if offset.tag != "Int" {
-                            return None;
-                        }
-                        out.nullable |= offset.nullable;
-                    }
-                    "date_trunc" => {
-                        let Expr::LiteralExpr(unit) = values.expression(&args[0]).expression()
-                        else {
-                            return None;
-                        };
-                        let PyValue::Str(unit) = py_value(&ast.get(unit).value) else {
-                            return None;
-                        };
-                        match unit.as_str()? {
-                            "year" | "month" | "day" => {}
-                            "hour" | "minute" if tag == "Timestamp" => {}
-                            _ => return None,
-                        }
-                        self.syntax(id, separator);
-                        let value = self.expression(&args[1], depth + 1)?;
-                        if value.tag != tag {
-                            return None;
-                        }
-                        out.nullable = value.nullable;
-                    }
-                    "date_of" if first.tag == "Timestamp" => {}
-                    "hour" | "minute" if first.tag == "Timestamp" => {
-                        out.bounds = Some((0, if name == "hour" { 23 } else { 59 }));
-                    }
-                    "year" | "month" | "day"
-                        if matches!(first.tag.as_str(), "Date" | "Timestamp") =>
-                    {
-                        // An Arrow date and an unguarded shift can leave the civil range.
-                        out.bounds = Some(match name {
-                            "month" => (1, 12),
-                            "day" => (1, 31),
-                            _ => (i64::from(i32::MIN), i64::from(i32::MAX)),
-                        });
-                    }
-                    _ => return None,
+                if matches!(name, "date_bin" | "total_seconds" | "local" | "instant")
+                    || DURATION_UNITS.iter().any(|(unit, _)| *unit == name)
+                {
+                    return self.time_call(id, name, tag, args, depth);
                 }
-                self.syntax(id, close);
-                Some(out)
+                if sql::calendar_form(name, args.len(), tag, unit, Guard::Plain).is_some() {
+                    self.calendar(id, name, tag, args, unit, depth)
+                } else {
+                    self.call(id, name, tag, args, depth)
+                }
             }
             E::ProjectSQLBinary(b) => {
                 let tag = e.value_type().resolved_type.name.as_str();
@@ -815,24 +1509,58 @@ impl Builder<'_> {
                     "%" => " % ",
                     _ => return None,
                 };
+                if tag == "Decimal" && op == " // " {
+                    let fraction = Fraction {
+                        core: Core::Quotient(b.left.clone(), b.right.clone()),
+                        steps: Vec::new(),
+                    };
+                    return self.rounded(id, &fraction, None, depth);
+                }
+                if tag == "Decimal" && op == " % " {
+                    return self.remainder(id, &b.left, &b.right, depth);
+                }
+                if matches!(tag, "Duration" | "Timestamp" | "Date" | "Instant") {
+                    let op = if op == " // " { "/" } else { op.trim() };
+                    return self.time_binary(id, op, tag, [&b.left, &b.right], depth);
+                }
+                let common = (tag == "Float").then_some("Float");
                 let start = self.statement.code.len();
                 self.syntax(id, "(");
-                let l = self.expression(&b.left, depth + 1)?;
+                let l = self.compared(&b.left, common, depth)?;
                 let middle = self.statement.code.len();
                 self.syntax(id, op);
-                let r = self.expression(&b.right, depth + 1)?;
+                let r = if op == " / " {
+                    let at = self.statement.code.len();
+                    let shape = self.divisor(&b.right, depth)?;
+                    self.in_type(&b.right, at, shape, common)
+                } else {
+                    self.compared(&b.right, common, depth)?
+                };
                 if tag == "Decimal" {
-                    return self.exact(id, op, start, middle, &l, &r);
+                    let out = self.exact(id, op, start, middle, &l, &r)?;
+                    // An operation of 38 digits has them whatever the digits of its operands.
+                    if out.decimal.is_some_and(|(digits, _)| digits == 38) {
+                        let close = self.statement.code.len() - 1;
+                        self.uncast(&b.left, start + 1..middle);
+                        self.uncast(&b.right, middle + 1..close);
+                    }
+                    return Some(out);
                 }
                 if tag == "Float" && l.tag == "Float" && r.tag == "Float" {
-                    return self.float(id, op, start, middle, l.nullable || r.nullable);
+                    let none = nullif_zero(values, &b.right).is_some();
+                    let nullable = l.nullable || r.nullable;
+                    return self.float(id, op, start..middle, none, nullable);
                 }
                 if !l.compatible(&r) {
                     return None;
                 }
                 let mut out = Shape::new(&l.tag, l.nullable || r.nullable);
                 if matches!(op, " AND " | " OR ") {
-                    self.syntax(id, ")");
+                    if !self.needs_guard(&b.right) {
+                        self.syntax(id, ")");
+                    } else {
+                        self.logical(id, start, middle, op, l.nullable)?;
+                    }
                     return (l.tag == "Bool").then_some(out);
                 }
                 if l.tag != "Int" {
@@ -884,25 +1612,154 @@ impl Builder<'_> {
             }
             E::ProjectSQLCast(c) => {
                 let tag = c.value_type.resolved_type.name.as_str();
-                self.call(id, "cast", tag, std::slice::from_ref(&c.value), depth)
+                if tag != "Decimal" {
+                    return self.call(id, "cast", tag, std::slice::from_ref(&c.value), depth);
+                }
+                // DuckDB fails the statement for a value past the digits of a DECIMAL.
+                let start = self.statement.code.len();
+                let mut shape = self.expression(&c.value, depth + 1)?;
+                let target = declared_decimal(ast, ast.get(c.expression).target);
+                let common = sql::decimal_converted(shape.digits()?, target)?;
+                self.converted(id, start, &mut shape, Some(common), "CAST(");
+                Some(shape)
             }
             _ => None,
         }
     }
-    /// A literal beside a `Date`, `Timestamp` or `Decimal` value takes its type, as in
-    /// one stage (`_Values::constant`): a `Text` literal its civil spelling, a number the
-    /// exact decimal it writes. Its fragments are replaced; `width` collects the common
-    /// Decimal carrier, which must fit 38 digits.
+    /// The operands of a comparison already have their types here, including
+    /// a literal typed by its neighbour. Only the operands can still fail.
+    fn needs_guard(&self, id: &IdRef) -> bool {
+        let value = self.values.expression(id);
+        let parts = match value {
+            E::ProjectSQLAny(_) => return !self.certain(value, &mut |_| true),
+            // As in `in_type`, converting an Int or Decimal to Float cannot fail.
+            // Its operand can still fail, for example in Float(100 / n).
+            E::ProjectSQLCast(c) if c.value_type.resolved_type.name == "Float" => {
+                return self.needs_guard(&c.value);
+            }
+            E::ProjectSQLComparison(_)
+            | E::ProjectSQLBetween(_)
+            | E::ProjectSQLMembership(_)
+            | E::ProjectSQLConditional(_) => child_fields(value),
+            _ if self.sound(value)
+                || callee_name(value).is_some_and(|name| CALLS.contains(&name)) =>
+            {
+                _operands(self.values.ast, value)
+            }
+            _ => return true,
+        };
+        parts.iter().any(|part| self.needs_guard(part))
+    }
+
+    /// DuckDB evaluates both sides of a Boolean value. Only a decisive left
+    /// operand skips the right one. NULL needs the ordinary three-valued result.
+    fn logical(
+        &mut self,
+        id: &IdRef,
+        start: usize,
+        middle: usize,
+        op: &str,
+        nullable: bool,
+    ) -> Option<()> {
+        if self.full() {
+            return None;
+        }
+        let stop = if op == " AND " { "FALSE" } else { "TRUE" };
+        let right = self.statement.code.split_off(middle + 1);
+        self.statement.code.truncate(middle);
+        // DuckDB expands a simple CASE into one copy of its input per WHEN.
+        // Bind a longer left side once. A lambda takes no subquery.
+        let bind = nullable
+            && middle - start > right.len()
+            && !right
+                .iter()
+                .any(|part| part.kind == "syntax" && part.text.contains("SELECT "));
+        if bind {
+            self.statement.code.get_mut(start)?.text = "list_transform([".into();
+            self.syntax(id, "], lambda \"g\": CASE WHEN \"g\"");
+        } else {
+            self.statement.code.get_mut(start)?.text = "CASE WHEN (".into();
+            self.syntax(id, ")");
+        }
+        self.syntax(id, &format!(" IS {stop} THEN {stop} ELSE "));
+        if nullable {
+            if bind {
+                self.syntax(id, "\"g\"");
+            } else {
+                let left = self.statement.code.get(start + 1..middle)?.to_vec();
+                self.copy(&left);
+            }
+            self.syntax(id, op);
+        }
+        self.statement.code.extend(right);
+        self.syntax(id, if bind { " END)[1]" } else { " END" });
+        Some(())
+    }
+
+    /// `left op right` of two values that are not None literals.
+    fn comparison(
+        &mut self,
+        id: &IdRef,
+        op: &str,
+        equality: bool,
+        [left_id, right_id]: [&IdRef; 2],
+        depth: usize,
+    ) -> Option<Shape> {
+        // Both tests of a chain type a civil literal beside the whole chain.
+        // A Float, in contrast, widens only its own pair.
+        let mut common = self.common_type(&[left_id, right_id]);
+        let mut civil = [None, None];
+        if let E::ProjectSQLBetween(b) = self.values.expression(id) {
+            let operands = [&b.value, &b.lower, &b.upper];
+            let types = self.civil(&operands);
+            civil = [types[0], types[if op == ">=" { 1 } else { 2 }]];
+            if self.common_type(&operands) == Some("Timestamp") {
+                common = Some("Timestamp");
+            }
+        }
+        self.syntax(id, "(");
+        let left = self.statement.code.len();
+        let mut l = self.civil_operand((left_id, civil[0]), common, depth)?;
+        let middle = self.statement.code.len();
+        self.syntax(id, &format!(" {op} "));
+        let right = self.statement.code.len();
+        let mut r = self.civil_operand((right_id, civil[1]), common, depth)?;
+        if !l.compatible(&r) {
+            let end = self.statement.code.len();
+            if let Some(typed) = self.typed(right_id, right..end, &l) {
+                r = typed;
+            } else if let Some(typed) = self.typed(left_id, left..middle, &r) {
+                l = typed;
+            }
+        }
+        // The bytes of a `Bytes` value are equal or not, and have no order.
+        let admitted = match l.tag.as_str() {
+            "UUID" => true,
+            "Bytes" => equality,
+            tag => !data_column(tag),
+        };
+        if let Some(scale) = apart(&self.values.decimal_rules, &l, &r) {
+            let end = self.statement.code.len();
+            let parts = [(left..middle, l.clone()), (right..end, r.clone())];
+            self.split(id, &parts, scale);
+        } else if !comparable(&l.kind(), &r.kind(), &mut (0, 0)) || !admitted {
+            return None;
+        }
+        self.syntax(id, ")");
+        Some(Shape::new("Bool", l.nullable || r.nullable))
+    }
+    /// A literal beside a `Date`, `Timestamp`, `UUID` or `Decimal` value takes its type, as in
+    /// one stage (`_Values::constant`): a `Text` literal the value it spells, a number the
+    /// exact decimal it writes. Its fragments are replaced.
     fn typed(
         &mut self,
         id: &IdRef,
         written: std::ops::Range<usize>,
         against: &Shape,
-        width: &mut (i64, i64),
     ) -> Option<Shape> {
         let kind = match (against.tag.as_str(), against.decimal) {
             ("Decimal", Some((p, s))) => FieldKind::Decimal(p, s),
-            ("Date" | "Timestamp", _) => FieldKind::Name(against.tag.clone()),
+            ("Date" | "Timestamp" | "UUID", _) => FieldKind::Name(against.tag.clone()),
             _ => return None,
         };
         let constant = self.values.constant(id, &mut IndexMap::new(), Some(&kind));
@@ -912,15 +1769,14 @@ impl Builder<'_> {
         if found != kind || !literal_holds(&literal.value) {
             return None;
         }
+        let mut shape = Shape::new(&against.tag, false);
         if let PyValue::Decimal(value) = &literal.value {
-            let (p, s) = literal_decimal(value);
-            *width = (width.0.max(p - s), width.1.max(s));
-            if width.0 + width.1 > MAX_PRECISION {
-                return None;
-            }
+            shape.decimal = Some(literal_decimal(value));
         }
         let (start, text, end) = sql::_literal(&literal.value);
         let fragment = Fragment {
+            narrowing: false,
+            exact_product: false,
             text: format!("{start}{text}{end}").into(),
             kind: "literal",
             role: "literal",
@@ -928,31 +1784,219 @@ impl Builder<'_> {
         };
         self.statement.code.splice(written, [fragment]);
         self.wider = true;
-        let mut shape = Shape::new(&against.tag, false);
-        shape.decimal = against.decimal;
         Some(shape)
     }
-    /// An `in` option or a chain bound: a None, or a value of the tested value's type.
+    /// An `in` option or a chain bound, added to `parts`, whose first is the value `tested`; whether
+    /// it is a None, which has no part.
     fn option(
         &mut self,
-        id: &IdRef,
-        value: &Shape,
-        width: &mut (i64, i64),
+        tested: &IdRef,
+        (id, civil): (&IdRef, Option<&str>),
+        common: Option<&str>,
+        parts: &mut Vec<(std::ops::Range<usize>, Shape)>,
         depth: usize,
-    ) -> Option<Option<Shape>> {
+    ) -> Option<bool> {
         if null_literal(self.values, id) {
             self.part(id, "literal", "literal", "NULL");
-            return Some(None);
+            return Some(true);
         }
         let start = self.statement.code.len();
-        let shape = self.expression(id, depth + 1)?;
+        let mut shape = self.civil_operand((id, civil), common, depth)?;
         let end = self.statement.code.len();
-        if !shape.compatible(value)
-            && let Some(typed) = self.typed(id, start..end, value, width)
-        {
-            return Some(Some(typed));
+        let (written, value) = parts.first_mut()?;
+        if !shape.compatible(value) {
+            if let Some(typed) = self.typed(id, start..end, value) {
+                shape = typed;
+            } else if value.tag == "Text"
+                && written.len() == 1
+                && let Some(typed) = self.typed(tested, written.clone(), &shape)
+            {
+                *value = typed;
+            }
         }
-        comparable(&value.kind(), &shape.kind(), width).then_some(Some(shape))
+        parts.push((start..self.statement.code.len(), shape));
+        Some(false)
+    }
+    /// The test of the first of these parts against the others, each of its type or, as two exact
+    /// numbers are, comparable with it; `absent` for a None among them.
+    fn tested(
+        &mut self,
+        id: &IdRef,
+        parts: &[(std::ops::Range<usize>, Shape)],
+        absent: bool,
+    ) -> Option<Shape> {
+        let ((_, value), options) = parts.split_first()?;
+        if options.is_empty() {
+            return None;
+        }
+        let mut width = (0, 0);
+        let mut kinds = options.iter().map(|(_, option)| option.kind());
+        if !kinds.all(|kind| comparable(&value.kind(), &kind, &mut width)) {
+            let (_, scale) = decimal_branches(
+                &self.values.decimal_rules,
+                parts.iter().map(|(_, shape)| shape),
+            )?;
+            self.split(id, parts, scale);
+        }
+        let nullable = absent || parts.iter().any(|(_, shape)| shape.nullable);
+        Some(Shape::new("Bool", nullable))
+    }
+    /// Exact numbers that no type of 38 digits holds together, such as a sum and a quotient,
+    /// compare as pairs: first the digits before the point, then the rest at the `scale` of the
+    /// finest. DuckDB's own common type would drop decimal places.
+    fn split(&mut self, id: &IdRef, parts: &[(std::ops::Range<usize>, Shape)], scale: i64) {
+        self.wider = true;
+        let Some(first) = parts.first().map(|(range, _)| range.start) else {
+            return;
+        };
+        let mut rest = self.statement.code.split_off(first).into_iter();
+        let mut at = first;
+        for (range, shape) in parts {
+            let between = rest.by_ref().take(range.start - at);
+            self.statement.code.extend(between);
+            let mut value: Vec<_> = rest.by_ref().take(range.len()).collect();
+            at = range.end;
+            if shape.tag == "Int" {
+                // The trunc of a BIGINT is a BIGINT, whose rest has no type of decimal places.
+                let start = self.statement.code.len();
+                self.statement.code.extend(value);
+                self.converted(
+                    id,
+                    start,
+                    &mut shape.clone(),
+                    Some((MAX_PRECISION, 0)),
+                    "CAST(",
+                );
+                value = self.statement.code.split_off(start);
+            }
+            for text in [
+                "CASE WHEN (",
+                ") IS NOT NULL THEN row(CAST(trunc(",
+                ") AS DECIMAL(38,0)), CAST((",
+                ") - trunc(",
+            ] {
+                self.syntax(id, text);
+                self.copy(&value);
+            }
+            self.syntax(id, &format!(") AS DECIMAL(38,{scale}))) END"));
+        }
+        self.statement.code.extend(rest);
+    }
+    /// The type of a comparison of values of two types: a Float beside a Decimal (rule D7), a
+    /// Timestamp beside a Date.
+    fn common_type(&self, ids: &[&IdRef]) -> Option<&'static str> {
+        let holds = |tag: &str| {
+            (ids.iter()).any(|id| self.values.expression(id).value_type().resolved_type.name == tag)
+        };
+        (["Float", "Timestamp"].into_iter()).find(|tag| holds(tag))
+    }
+    /// Whether a value is a column or a literal, or calculated from such values alone.
+    fn calculated(&self, id: &IdRef) -> bool {
+        match self.values.expression(id) {
+            e @ (E::ProjectSQLCast(_) | E::ProjectSQLUnary(_) | E::ProjectSQLBinary(_)) => {
+                child_fields(e).iter().all(|child| self.calculated(child))
+            }
+            E::ProjectSQLLiteral(_) | E::ProjectSQLAnyReference(_) => true,
+            e => e.port().is_some(),
+        }
+    }
+    /// Whether a chain with a Float is a test for each of its `bounds`: its value and one of them are
+    /// exact, and as Floats two of their values could be one.
+    fn two_tests(&self, value: &IdRef, bounds: [&IdRef; 2]) -> bool {
+        let digits = |id: &IdRef| {
+            let value = self.values.expression(id);
+            if let Some((_, slot)) = value.port().and_then(|port| self.slot(port)) {
+                return slot.shape.digits().map(sql::digits);
+            }
+            let known = value.value_type();
+            let int = known.resolved_type.name == "Int";
+            (known.digits.0).or_else(|| int.then_some(decimal_types::INT))
+        };
+        let exact = |id: &IdRef| {
+            let tag = &self.values.expression(id).value_type().resolved_type.name;
+            matches!(tag.as_str(), "Int" | "Decimal") && !null_literal(self.values, id)
+        };
+        let alike = |bound: &IdRef| {
+            let digits = [value, bound].map(digits);
+            matches!(digits, [Some(value), Some(bound)] if decimal_types::compare_as_floats(value, bound))
+        };
+        exact(value) && (bounds.into_iter()).any(|bound| exact(bound) && !alike(bound))
+    }
+    /// One side of a comparison or of arithmetic, in the type `common` where it has another of its
+    /// types. Rule D7: an exact number beside a Float stands as `Float(value)`.
+    fn compared(&mut self, id: &IdRef, common: Option<&str>, depth: usize) -> Option<Shape> {
+        let start = self.statement.code.len();
+        let shape = self.expression(id, depth + 1)?;
+        Some(self.in_type(id, start, shape, common))
+    }
+    /// The value written from `start` on, in the type `common` as [`Self::compared`] gives it.
+    fn in_type(&mut self, id: &IdRef, start: usize, shape: Shape, common: Option<&str>) -> Shape {
+        let (tag, target) = match (common, shape.tag.as_str()) {
+            (Some("Float"), "Int" | "Decimal") => ("Float", "DOUBLE"),
+            (Some("Timestamp"), "Date") => ("Timestamp", "TIMESTAMP"),
+            _ => return shape,
+        };
+        self.cast(id, start, target);
+        Shape::new(tag, shape.nullable)
+    }
+    /// A divisor, and of `nullif(b, 0)` only `b`, in the type of the call: DuckDB reads `b` twice in
+    /// that call, so the quotient itself is None where `b` is 0.
+    fn divisor(&mut self, id: &IdRef, depth: usize) -> Option<Shape> {
+        let Some([value, zero]) = nullif_zero(self.values, id) else {
+            return self.expression(id, depth + 1);
+        };
+        let start = self.statement.code.len();
+        let zero = self.expression(&zero, depth + 2)?;
+        self.statement.code.truncate(start);
+        let mut shape = self.expression(&value, depth + 2)?;
+        let common = decimal_branches(&self.values.decimal_rules, [&shape, &zero]);
+        self.converted(id, start, &mut shape, common, "CAST(");
+        shape.nullable = true;
+        Some(shape)
+    }
+    /// The type that each `Text` literal of one range or list takes from the others, as on
+    /// PostgreSQL: that of the first `Date` or `Timestamp`, where it spells one.
+    fn civil(&self, ids: &[&IdRef]) -> Vec<Option<&'static str>> {
+        let operands: Vec<_> = (ids.iter())
+            .map(|id| {
+                let node = self.values.expression(id);
+                let text = match node {
+                    E::ProjectSQLLiteral(literal) => {
+                        match &self.values.ast.get(literal.expression).value {
+                            LiteralValue::Str(text) => Some(&**text),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                (node.value_type().resolved_type.name.as_str(), text)
+            })
+            .collect();
+        civil_literals(&operands)
+    }
+    fn is_text(&self, id: &IdRef) -> bool {
+        self.values.expression(id).value_type().resolved_type.name == "Text"
+    }
+    /// One side of a range or a list, as [`Self::compared`] writes it, where `civil` is the type
+    /// that it takes as a literal: a `Date` beside a `Timestamp` is the midnight that begins it.
+    fn civil_operand(
+        &mut self,
+        (id, civil): (&IdRef, Option<&str>),
+        common: Option<&str>,
+        depth: usize,
+    ) -> Option<Shape> {
+        let start = self.statement.code.len();
+        let shape = self.compared(id, common, depth)?;
+        let Some(tag) = civil else {
+            return Some(shape);
+        };
+        let end = self.statement.code.len();
+        let typed = self.typed(id, start..end, &Shape::new(tag, false))?;
+        if (common, tag) != (Some("Timestamp"), "Date") {
+            return Some(typed);
+        }
+        self.cast(id, start, "TIMESTAMP");
+        Some(Shape::new("Timestamp", false))
     }
     /// A conditional's branch: a None, or a value.
     fn branch(&mut self, id: &IdRef, depth: usize) -> Option<Option<Shape>> {
@@ -981,49 +2025,410 @@ impl Builder<'_> {
         self.syntax(id, cast);
         self.statement.code.extend(value);
         self.syntax(id, &format!(" AS DECIMAL{})", sql::_pair(&common)));
+        let units = shape.units(common.1);
+        let most = decimal_most(common.0);
+        if let Some(cast) = self.statement.code.get_mut(start) {
+            cast.narrowing = units.is_none_or(|(lo, hi)| lo < -most || hi > most);
+        }
         *shape = Shape::new("Decimal", shape.nullable);
         shape.decimal = Some(common);
+        // The input decides whether the cast can fail. Only values that fit reach a later sum.
+        shape.units = units.and_then(|(low, high)| {
+            let low = low.max(-most);
+            let high = high.min(most);
+            (low <= high).then_some((low, high))
+        });
+    }
+    /// Writes a CAST to `target` around what is written from `start` on.
+    fn cast(&mut self, id: &IdRef, start: usize, target: &str) {
+        self.wider = true;
+        let value = self.statement.code.split_off(start);
+        self.syntax(id, "CAST(");
+        self.statement.code.extend(value);
+        self.syntax(id, &format!(" AS {target})"));
     }
     fn copy(&mut self, fragments: &[Fragment]) {
         for f in fragments {
-            if self.statement.nodes() <= MAX_NODES {
+            if !self.full() {
                 self.statement.code.push(f.clone());
             }
         }
     }
-    /// `add_months` under its guard, which only the first read of an operand keeps inside it.
-    fn month_shift(
+    /// A calendar call. Only the first read of an operand holds the guards inside it.
+    fn calendar(
         &mut self,
         id: &IdRef,
-        date: &IdRef,
-        months: &IdRef,
+        name: &str,
+        tag: &str,
+        args: &[IdRef],
+        unit: Option<&str>,
         depth: usize,
     ) -> Option<Shape> {
-        let mut out = Shape::new("Date", false);
-        let mut written = Vec::new();
-        for (operand, tag) in [(date, "Date"), (months, "Int")] {
-            let start = self.statement.code.len();
-            let shape = self.expression(operand, depth + 1)?;
-            if shape.tag != tag {
+        let args: Vec<_> = args.iter().map(|arg| (arg, None)).collect();
+        self.read_operands(id, &args, depth, |shapes, guard| {
+            let form = sql::calendar_form(name, args.len(), tag, unit, guard)?;
+            let tags: Vec<&str> = shapes.iter().map(|shape| shape.tag.as_str()).collect();
+            if !calendar_types(name, tag, &tags, unit) {
                 return None;
             }
-            out.nullable |= shape.nullable;
-            let first = self.statement.code.split_off(start);
-            self.unguarded = true;
-            self.expression(operand, depth + 1)?;
-            self.unguarded = false;
-            written.push((first, self.statement.code.split_off(start)));
+            let mut out = Shape::new(tag, shapes.iter().any(|shape| shape.nullable));
+            out.bounds = match name {
+                // An Arrow date and an unguarded shift can leave the civil range.
+                "year" | "iso_year" | "months_between" => {
+                    Some((i64::from(i32::MIN), i64::from(i32::MAX)))
+                }
+                _ => calendar_range(name),
+            };
+            Some((form, out))
+        })
+    }
+    /// Writes the form that `asked` gives for operands of these shapes, which has as many reads
+    /// under each guard but `Guard::Read`. An operand with a type may be a None, which takes that
+    /// type.
+    fn read_operands(
+        &mut self,
+        id: &IdRef,
+        args: &[(&IdRef, Option<&str>)],
+        depth: usize,
+        asked: impl Fn(&[Shape], Guard) -> Option<(sql::CalendarForm, Shape)>,
+    ) -> Option<Shape> {
+        let (mut shapes, mut written) = (Vec::new(), Vec::new());
+        for (operand, tag) in args {
+            let start = self.statement.code.len();
+            shapes.push(match tag {
+                Some(tag) if null_literal(self.values, operand) => {
+                    let (_, cast) = sql::CASTS.iter().find(|(name, _)| name == tag)?;
+                    let null = format!("CAST(NULL AS {cast})");
+                    self.part(operand, "literal", "literal", null);
+                    Shape::new(tag, true)
+                }
+                // The text that spells the time of an `instant`.
+                Some(tag @ "Timestamp") if self.is_text(operand) => {
+                    self.civil_operand((operand, Some(tag)), None, depth)?
+                }
+                _ => self.expression(operand, depth + 1)?,
+            });
+            written.push(self.statement.code.split_off(start));
         }
-        let (reads, close) = sql::month_shift();
-        for (i, (text, operand)) in reads.iter().enumerate() {
-            self.syntax(id, text);
-            let (first, again) = &written[*operand];
-            let read_before = reads[..i].iter().any(|(_, before)| before == operand);
-            self.copy(if read_before { again } else { first });
+        let guard = if self.unguarded {
+            Guard::Read
+        } else {
+            Guard::Plain
+        };
+        let (mut form, out) = asked(&shapes, guard)?;
+        let mut again = Vec::new();
+        for (position, (operand, _)) in args.iter().enumerate() {
+            let count = (form.reads.iter()).filter(|(_, at)| *at == position);
+            again.push(
+                if count.count() > 1
+                    && !self.unguarded
+                    && !null_literal(self.values, operand)
+                    && !self.is_text(operand)
+                {
+                    let start = self.statement.code.len();
+                    self.unguarded = true;
+                    self.expression(operand, depth + 1)?;
+                    self.unguarded = false;
+                    self.statement.code.split_off(start)
+                } else {
+                    written.get(position)?.clone()
+                },
+            );
         }
-        self.syntax(id, close);
+        if written != again {
+            form = asked(&shapes, Guard::Nested)?.0;
+        }
+        self.write_form(id, &form, &written, &again)?;
         Some(out)
     }
+    /// Writes `form`, whose first read of each operand is that of `written`, and a later one that
+    /// of `again`.
+    fn write_form(
+        &mut self,
+        id: &IdRef,
+        form: &sql::CalendarForm,
+        written: &[Vec<Fragment>],
+        again: &[Vec<Fragment>],
+    ) -> Option<()> {
+        for (i, (text, position)) in form.reads.iter().enumerate() {
+            self.syntax(id, text);
+            let read_before = form.reads[..i].iter().any(|(_, at)| at == position);
+            self.copy(if read_before { again } else { written }.get(*position)?);
+        }
+        // An outer call would take the parts out and fill the statement again.
+        if self.full() {
+            return None;
+        }
+        self.syntax(id, form.close.as_str());
+        Some(())
+    }
+    /// `+`, `-`, `*` or `/` with a Duration, or `-` of two times, whose result is a `tag`.
+    fn time_binary(
+        &mut self,
+        id: &IdRef,
+        op: &str,
+        tag: &str,
+        operands: [&IdRef; 2],
+        depth: usize,
+    ) -> Option<Shape> {
+        let values = self.values;
+        // A None has the one type that gives this result.
+        let types = operands.map(|operand| {
+            let own = values.expression(operand).value_type();
+            let null = null_literal(values, operand);
+            ["Duration", "Timestamp", "Instant", "Date", "Int"]
+                .into_iter()
+                .filter(move |name| null || own.resolved_type.name == *name)
+        });
+        let [left, right] = types;
+        let (left, right) = left
+            .flat_map(|left| right.clone().map(move |right| (left, right)))
+            .find(|(left, right)| arithmetic(op, left, right) == Some(tag))?;
+        let [a, b] = operands;
+        let (form, args) = match (op, left, right) {
+            ("-", "Timestamp", "Timestamp") | ("-", "Instant", "Instant") => {
+                (TimeForm::BetweenTimestamps, [a, b])
+            }
+            ("-", "Date", "Date") => (TimeForm::BetweenDates, [a, b]),
+            ("+" | "-", "Duration", "Duration") => (TimeForm::Sum(op), [a, b]),
+            ("*", "Duration", _) => (TimeForm::Product, [a, b]),
+            ("*", _, "Duration") => (TimeForm::Product, [b, a]),
+            ("/", "Duration", _) => {
+                let zero = self.can_be_zero(b);
+                (TimeForm::Quotient { zero }, [a, b])
+            }
+            ("+" | "-", "Timestamp", _) => (TimeForm::Moved(op), [a, b]),
+            ("+" | "-", "Instant", _) => (TimeForm::MovedInstant(op), [a, b]),
+            ("+" | "-", "Date", _) => (TimeForm::MovedDate(op), [a, b]),
+            ("+", _, "Timestamp") => (TimeForm::Moved(op), [b, a]),
+            ("+", _, "Instant") => (TimeForm::MovedInstant(op), [b, a]),
+            ("+", _, "Date") => (TimeForm::MovedDate(op), [b, a]),
+            _ => return None,
+        };
+        let types = if args == [a, b] {
+            [left, right]
+        } else {
+            [right, left]
+        };
+        self.timed(
+            id,
+            form,
+            tag,
+            &[(args[0], types[0]), (args[1], types[1])],
+            depth,
+        )
+    }
+    /// A call that makes or reads a Duration or an Instant, or `date_bin`.
+    fn time_call(
+        &mut self,
+        id: &IdRef,
+        name: &str,
+        tag: &str,
+        args: &[IdRef],
+        depth: usize,
+    ) -> Option<Shape> {
+        match (name, args) {
+            ("total_seconds", [value]) => self.timed(
+                id,
+                TimeForm::TotalSeconds,
+                tag,
+                &[(value, "Duration")],
+                depth,
+            ),
+            ("local", [value, _]) => {
+                let form = self.conversion(name, args)?;
+                self.timed(id, form, tag, &[(value, "Instant")], depth)
+            }
+            ("instant", [value, ..]) => {
+                let form = self.conversion(name, args)?;
+                // The text of a time may stand in a `let`, which writes no time.
+                let text = Some(self.held(value)).filter(|held| self.is_text(held));
+                let value = text.as_ref().unwrap_or(value);
+                self.timed(id, form, tag, &[(value, "Timestamp")], depth)
+            }
+            ("date_bin", [width, value, origin @ ..]) => {
+                let width = i64::try_from(self.width(width)?).ok()?;
+                let start = match origin {
+                    [] => LiteralValue::Str("2000-01-03 00:00:00".into()),
+                    [origin] => match self.values.expression(&self.held(origin)).expression() {
+                        Expr::LiteralExpr(id) => self.values.ast.get(id).value.clone(),
+                        _ => return None,
+                    },
+                    _ => return None,
+                };
+                let start = match start {
+                    LiteralValue::Str(text) => _temporal("Timestamp", &text)?,
+                    start => start,
+                };
+                let PyValue::Datetime(start) = py_value(&start) else {
+                    return None;
+                };
+                let (open, text, close) = sql::_literal(&PyValue::Datetime(start));
+                let form = TimeForm::Bucket {
+                    width,
+                    first: MIN_TIMESTAMP_TICKS
+                        + (civil_ticks(&start) - MIN_TIMESTAMP_TICKS).rem_euclid(width),
+                    origin: &format!("{open}{text}{close}"),
+                };
+                self.timed(id, form, tag, &[(value, "Timestamp")], depth)
+            }
+            (_, [count]) => {
+                let (_, unit) = DURATION_UNITS.iter().find(|(unit, _)| *unit == name)?;
+                let form = TimeForm::Unit(i64::try_from(*unit).ok()?);
+                self.timed(id, form, tag, &[(count, "Int")], depth)
+            }
+            _ => None,
+        }
+    }
+    /// The form of a `local` or an `instant`, by its zone and its policy.
+    fn conversion(&self, name: &str, args: &[IdRef]) -> Option<TimeForm<'static>> {
+        let statics: Vec<_> = args.iter().map(|id| self.constant(id)).collect();
+        if is_utc(statics.get(1)) {
+            return Some(if name == "local" {
+                TimeForm::Local
+            } else {
+                TimeForm::Instant
+            });
+        }
+        let mut zoned = named_zone(name, &statics)?;
+        let written = statics.first().and_then(written_time);
+        zoned.fits = name == "instant" && written.is_some_and(|time| far_inside(&time));
+        Some(TimeForm::Zoned(zoned))
+    }
+    /// The microseconds of a `date_bin` width: units of Int literals and sums of such.
+    fn width(&self, id: &IdRef) -> Option<i128> {
+        let id = self.held(id);
+        match self.values.expression(&id) {
+            E::ProjectSQLBinary(sum) => {
+                (self.width(&sum.left)?).checked_add(self.width(&sum.right)?)
+            }
+            call => {
+                let name = callee_name(call)?;
+                let (_, unit) = DURATION_UNITS.iter().find(|(unit, _)| *unit == name)?;
+                let (_, PyValue::Int(count)) =
+                    self.constant(_operands(self.values.ast, call).first()?)?
+                else {
+                    return None;
+                };
+                let count: i128 = count.decimal_unlimited().parse().ok()?;
+                count.checked_mul(*unit)
+            }
+        }
+    }
+    /// `asked` over operands of these types, which a None takes.
+    fn timed(
+        &mut self,
+        id: &IdRef,
+        asked: TimeForm<'_>,
+        tag: &str,
+        args: &[(&IdRef, &str)],
+        depth: usize,
+    ) -> Option<Shape> {
+        self.wider = true;
+        let operands: Vec<_> = args.iter().map(|(id, tag)| (*id, Some(*tag))).collect();
+        self.read_operands(id, &operands, depth, |shapes, guard| {
+            if !(shapes.iter().zip(args)).all(|(shape, (_, tag))| shape.tag == *tag) {
+                return None;
+            }
+            let span = |most: i64| (-i128::from(most), i128::from(most));
+            let products = |(low, high): (i128, i128), (a, b): (i128, i128)| {
+                let ends = [low * a, low * b, high * a, high * b];
+                ends.into_iter()
+                    .fold((i128::MAX, i128::MIN), |(low, high), end| {
+                        (low.min(end), high.max(end))
+                    })
+            };
+            let ranges: Vec<_> = shapes.iter().map(Shape::range).collect();
+            let range = match (asked, &ranges[..]) {
+                (TimeForm::BetweenTimestamps, _) => {
+                    Some(span(MAX_TIMESTAMP_TICKS - MIN_TIMESTAMP_TICKS))
+                }
+                (TimeForm::BetweenDates, _) => Some(span(DAYS * DAY)),
+                (TimeForm::Sum("-"), [(a, b), (c, d)]) => Some((a - d, b - c)),
+                (TimeForm::Sum(_), [(a, b), (c, d)]) => Some((a + c, b + d)),
+                (TimeForm::Product, [a, b]) => Some(products(*a, *b)),
+                (TimeForm::Quotient { .. }, [(a, b), (least, _)]) => {
+                    let (a, b) = (0.min(*a), 0.max(*b));
+                    // A divisor below 0 turns the sign.
+                    let turned = if *least < 0 { (-b, -a) } else { (a, b) };
+                    Some((a.min(turned.0), b.max(turned.1)))
+                }
+                (TimeForm::Unit(unit), [count]) => {
+                    Some(products(*count, (unit.into(), unit.into())))
+                }
+                _ => None,
+            };
+            let (least, most) = span(LONGEST);
+            let fits = range.is_some_and(|(low, high)| low >= least && high <= most);
+            let mut out = Shape::new(tag, shapes.iter().any(|shape| shape.nullable));
+            out.bounds = range.and_then(|(low, high)| {
+                let within = |end: i128| i64::try_from(end.clamp(least, most)).ok();
+                Some((within(low)?, within(high)?))
+            });
+            if asked == TimeForm::TotalSeconds {
+                out.decimal = Some((18, 6));
+            }
+            Some((time_form(asked, fits, guard), out))
+        })
+    }
+    /// Checks the range of the sum of Durations that is written from `start` on.
+    fn duration_total(&mut self, id: &IdRef, start: usize) -> Option<()> {
+        let sum = [self.statement.code.split_off(start)];
+        self.write_form(
+            id,
+            &time_form(TimeForm::Total, false, Guard::Plain),
+            &sum,
+            &sum,
+        )
+    }
+    /// The average of the Durations whose sum is written from `start` on: over the count of the
+    /// same rows.
+    fn duration_mean(&mut self, id: &IdRef, start: usize) -> Option<()> {
+        let sum = self.statement.code.split_off(start);
+        let mut count = sum.clone();
+        count.first_mut()?.text = "count(".into();
+        let parts = [sum, count];
+        let form = time_form(TimeForm::Mean, true, Guard::Plain);
+        self.write_form(id, &form, &parts, &parts)
+    }
+    /// DuckDB can extract repeated arithmetic, for example a division in
+    /// a rounded product, from a later COALESCE argument. CASE keeps it
+    /// inside the branch. Bind a long operand once as in `logical`.
+    fn guarded_coalesce(&mut self, id: &IdRef, written: &[Vec<Fragment>]) -> Option<()> {
+        let (last, earlier) = written.split_last()?;
+        let mut remaining = written.iter().map(Vec::len).sum::<usize>();
+        let subquery = written.iter().rposition(|value| {
+            value
+                .iter()
+                .any(|part| part.kind == "syntax" && part.text.contains("SELECT "))
+        });
+        let mut ends = Vec::new();
+        for (position, value) in earlier.iter().enumerate() {
+            remaining -= value.len();
+            if value.len() > remaining && subquery.is_none_or(|last| last <= position) {
+                self.syntax(id, "list_transform([");
+                self.copy(value);
+                self.syntax(
+                    id,
+                    "], lambda \"g\": CASE WHEN \"g\" IS NOT NULL THEN \"g\" ELSE ",
+                );
+                ends.push(" END)[1]");
+            } else {
+                self.syntax(id, "CASE WHEN (");
+                self.copy(value);
+                self.syntax(id, ") IS NOT NULL THEN ");
+                self.copy(value);
+                self.syntax(id, " ELSE ");
+                ends.push(" END");
+            }
+        }
+        self.copy(last);
+        for end in ends.into_iter().rev() {
+            self.syntax(id, end);
+        }
+        Some(())
+    }
+
     /// One call of the single-stage table over staged operands: the spellings of
     /// `DuckDBComputed::scalar_form` and the argument rules of `scalar_types`.
     fn call(
@@ -1040,7 +2445,7 @@ impl Builder<'_> {
         for (position, arg) in args.iter().enumerate() {
             let start = self.statement.code.len();
             if null_literal(values, arg) {
-                self.part(arg, "literal", "literal", "NULL");
+                self.part(arg, "literal", "literal", sql::null_argument(operator));
                 operands.push(Term::DuckDBLiteral(Arc::new(DuckDBLiteral {
                     value: PyValue::None,
                 })));
@@ -1072,6 +2477,22 @@ impl Builder<'_> {
             }
             written.push(self.statement.code.split_off(start));
         }
+        // DuckDB gives `nullif` the type of its first value: a None takes that of the second.
+        if operator == "nullif"
+            && let [None, Some(second)] = &shapes[..]
+        {
+            let digits = second.decimal.as_ref().map(sql::_pair).unwrap_or_default();
+            let (_, cast) = sql::CASTS.iter().find(|(name, _)| *name == tag)?;
+            let first = Shape {
+                nullable: true,
+                ..second.clone()
+            };
+            let start = self.statement.code.len();
+            let null = format!("CAST(NULL AS {cast}{digits})");
+            self.part(args.first()?, "literal", "literal", null);
+            *written.first_mut()? = self.statement.code.split_off(start);
+            *shapes.first_mut()? = Some(first);
+        }
         if matches!(operator, "coalesce" | "nullif") {
             let common = decimal_branches(&values.decimal_rules, shapes.iter().flatten());
             for (i, (shape, value)) in shapes.iter_mut().zip(&mut written).enumerate() {
@@ -1090,6 +2511,20 @@ impl Builder<'_> {
                     self.converted(id, start, shape, common, cast);
                     *value = self.statement.code.split_off(start);
                 }
+            }
+        }
+        if operator == "same_value"
+            && let [Some(left), Some(right)] = &shapes[..]
+            && let Some(scale) = apart(&values.decimal_rules, left, right)
+        {
+            for (shape, value) in shapes.iter_mut().flatten().zip(&mut written) {
+                let start = self.statement.code.len();
+                self.statement.code.append(value);
+                let end = self.statement.code.len();
+                self.split(id, &[(start..end, shape.clone())], scale);
+                *value = self.statement.code.split_off(start);
+                *shape = Shape::new("Decimal", shape.nullable);
+                shape.decimal = Some((MAX_PRECISION, scale));
             }
         }
         let kinds: Vec<_> = (shapes.iter())
@@ -1114,29 +2549,33 @@ impl Builder<'_> {
         if !scalar_types(&node, &kinds) {
             return None;
         }
-        if !open.is_empty() {
-            self.syntax(id, &open);
-        }
-        for (i, fragments) in written.iter().enumerate() {
-            if i > 0 && !separator.is_empty() {
-                self.syntax(id, separator);
+        if operator == "coalesce" && args.iter().skip(1).any(|arg| self.needs_guard(arg)) {
+            self.guarded_coalesce(id, &written)?;
+        } else {
+            if !open.is_empty() {
+                self.syntax(id, &open);
             }
-            if operator == "lpad"
-                && i == 1
-                && let Some(first) = written.first()
-            {
-                // SQL lpad shortens a longer value: pad to the greater length.
-                self.syntax(id, "CAST(greatest(length(");
-                self.copy(first);
-                self.syntax(id, "), ");
-                self.copy(fragments);
-                self.syntax(id, ") AS INTEGER)");
-            } else {
-                self.copy(fragments);
+            for (i, fragments) in written.iter().enumerate() {
+                if i > 0 && !separator.is_empty() {
+                    self.syntax(id, separator);
+                }
+                if operator == "lpad"
+                    && i == 1
+                    && let Some(first) = written.first()
+                {
+                    // SQL lpad shortens a longer value: pad to the greater length.
+                    self.syntax(id, "CAST(greatest(length(");
+                    self.copy(first);
+                    self.syntax(id, "), ");
+                    self.copy(fragments);
+                    self.syntax(id, ") AS INTEGER)");
+                } else {
+                    self.copy(fragments);
+                }
             }
-        }
-        if !close.is_empty() {
-            self.syntax(id, &close);
+            if !close.is_empty() {
+                self.syntax(id, &close);
+            }
         }
         let nullable = match operator {
             "same_value" | "now" => false,
@@ -1147,14 +2586,19 @@ impl Builder<'_> {
         let mut out = Shape::new(tag, nullable);
         if tag == "Decimal" {
             out.decimal = node.rounded_decimal().or(decimal);
+            out.units = match operator {
+                "coalesce" => hull(shapes.iter().flatten()),
+                "nullif" => shapes.first()?.as_ref().and_then(|value| value.units),
+                _ => None,
+            };
         }
         if operator == "sign" {
             out.bounds = Some((-1, 1));
         }
         Some(out)
     }
-    /// Decimal `+`, `-` and `*` as one stage writes them: each operand widened to 38
-    /// digits at its own scale, the result cast to its shape, past which it fails.
+    /// Decimal `+`, `-` and `*` as one stage writes them: a result past the 38 digits of its
+    /// type fails.
     fn exact(
         &mut self,
         id: &IdRef,
@@ -1171,35 +2615,340 @@ impl Builder<'_> {
         }
         let operator = op.trim();
         let Some(result) = (self.values.decimal_rules.arithmetic)(operator, inputs) else {
-            if matches!(operator, "+" | "-" | "*") {
-                let node = self.values.expression(id).node();
-                let location = self.values.ast.node(node).span().cloned();
-                self.refuse(TOO_FINE, id, location);
-            }
-            return None;
+            return matches!(operator, "+" | "-" | "*")
+                .then(|| self.past_limit(Some(id), SCALE_LIMIT))
+                .flatten();
         };
-        self.statement.code.get_mut(start)?.text = "CAST(CAST(".into();
-        self.statement.code.get_mut(middle)?.text =
-            format!(" AS DECIMAL(38,{})){op}CAST(", inputs[0].1).into();
-        let close = format!(
-            " AS DECIMAL(38,{})) AS DECIMAL{})",
-            inputs[1].1,
-            sql::_pair(&result)
-        );
+        let literals = [l, r].map(|shape| shape.written.is_some());
+        let [open, between, close] = sql::decimal_operation(op.trim(), inputs, literals, result);
+        self.statement.code.get_mut(start)?.text = open.into();
+        self.statement.code.get_mut(middle)?.text = between.into();
         self.syntax(id, &close);
         let mut out = Shape::new("Decimal", l.nullable || r.nullable);
         out.decimal = Some(result);
+        // A value outside the result's digits fails.
+        out.units = computed_units(op.trim(), l, r, result.1);
+        if operator == "*"
+            && let Some((low, high)) = out.units
+        {
+            let most = decimal_most(result.0);
+            self.statement.code.get_mut(middle)?.exact_product = low >= -most && high <= most;
+        }
         Some(out)
+    }
+    /// Leave out the cast of a Decimal product, these fragments, to its own type. DuckDB gives it
+    /// more digits than that, so the cast changes no value and what reads one does not need it.
+    fn uncast(&mut self, id: &IdRef, product: std::ops::Range<usize>) {
+        if let E::ProjectSQLBinary(b) = self.values.expression(id)
+            && self.values.ast.get(b.expression).operator.as_str() == "*"
+            && let Some([open, .., close]) = self.statement.code.get_mut(product)
+            && open.text.starts_with("CAST(")
+            && let Some(cast) = close.text.rfind(" AS DECIMAL(")
+        {
+            open.text = format!("({}", &open.text[5..]).into();
+            close.text = format!("{})", &close.text[..cast]).into();
+        }
+    }
+    /// The end of an `EXISTS` whose relation has its name and its condition from `start` on. DuckDB
+    /// reads one row of a relation that reads no outer row, by a LIMIT of its own.
+    fn exists_end(&mut self, id: &IdRef, start: usize) {
+        let code = self.statement.code.get(start..).unwrap_or_default();
+        let named = |name: &str| {
+            (code.iter()).any(|f| f.text.strip_prefix(" AS ") == Some(&format!("{name} WHERE ")))
+        };
+        // The name of the row stands before the column, in its text or as a fragment of its own.
+        let outer = code.windows(2).any(|read| match read {
+            [before, column] if column.role == "column" => (column.text.split_once(".\""))
+                .map(|(name, _)| name)
+                .or_else(|| before.text.strip_suffix('.'))
+                .is_some_and(|name| !named(name)),
+            _ => false,
+        });
+        if self.miscounted && !outer {
+            self.syntax(id, " LIMIT 1");
+            self.syntax(id, sql::NO_BOUND);
+        }
+        self.syntax(id, ")");
+    }
+    /// Write the argument of a sum, from `start` on, as a value of which DuckDB knows no bounds, so
+    /// that it knows none of the sum (`sql::NO_BOUND`).
+    fn unbounded(&mut self, id: &IdRef, start: usize) {
+        let value = self.statement.code.split_off(start);
+        for (text, part) in sql::UNBOUNDED.iter().zip([&value[..], &value[..], &[]]) {
+            self.syntax(id, text);
+            self.copy(part);
+        }
+    }
+    /// What one value is to the search for the quotient that a `round` takes.
+    fn decimal_part(&self, id: &IdRef) -> Part<IdRef> {
+        let ast = self.values.ast;
+        let expression = self.values.expression(id);
+        if expression.value_type().resolved_type.name != "Decimal" {
+            return Part::Whole;
+        }
+        if let Some(port) = expression.port() {
+            let carried = self
+                .slot(port)
+                .is_some_and(|(_, slot)| slot.shape.mean.is_some());
+            return if carried {
+                Part::Average(id.clone())
+            } else {
+                Part::Whole
+            };
+        }
+        match expression {
+            E::ProjectSQLBinary(b) => {
+                let (left, right) = (b.left.clone(), b.right.clone());
+                match ast.get(b.expression).operator.as_str() {
+                    "/" => Part::Quotient(left, right),
+                    "*" => Part::Times(left, right),
+                    "+" => Part::Plus(left, right),
+                    "-" => Part::Minus(left, right),
+                    _ => Part::Of(vec![left, right]),
+                }
+            }
+            E::ProjectSQLUnary(u) if ast.get(u.expression).operator == "-" => {
+                Part::Negated(u.operand.clone())
+            }
+            E::ProjectSQLUnary(u) => Part::Signed(u.operand.clone()),
+            E::ProjectSQLConditional(c) => {
+                Part::Of(vec![c.when_true.clone(), c.when_false.clone()])
+            }
+            E::ProjectSQLCast(c) => Part::Of(vec![c.value.clone()]),
+            E::ProjectSQLScalarCall(c) if c.callee_symbol.name != "round" => {
+                Part::Of(c.arguments.clone())
+            }
+            _ => Part::Whole,
+        }
+    }
+    /// The value of the `let` name that `id` reads, through each further name; else `id` itself.
+    fn held(&self, id: &IdRef) -> IdRef {
+        let values = self.values;
+        let mut port = values.expression(id).port();
+        while let Some(read) = port {
+            if let Some(value) = values
+                .plan
+                .let_values
+                .iter()
+                .find(|value| value.port == *read)
+            {
+                return self.held(&value.expression);
+            }
+            port = values.carried.get(read);
+        }
+        id.clone()
+    }
+    /// The type and value of an Int, Decimal or Text literal, or of a `let` name that holds one.
+    fn constant(&self, id: &IdRef) -> StaticValue {
+        match self
+            .values
+            .constant(&self.held(id), &mut IndexMap::new(), None)
+        {
+            Ok(Some((Constant::DuckDBLiteral(literal), kind))) => {
+                let tag = match (kind, &literal.value) {
+                    (FieldKind::Decimal(..), PyValue::Decimal(_)) => "Decimal".to_owned(),
+                    (FieldKind::Name(tag), PyValue::Int(_) | PyValue::Str(_)) => tag,
+                    _ => return None,
+                };
+                Some((tag, literal.value.clone()))
+            }
+            _ => None,
+        }
+    }
+    /// Whether a divisor can be zero: a literal and `nullif(b, 0)` show that it is not.
+    fn can_be_zero(&self, id: &IdRef) -> bool {
+        !nonzero(&self.constant(id)) && nullif_zero(self.values, id).is_none()
+    }
+    /// One value of a Decimal recipe, taken out of the statement; `divides` says that it is the
+    /// divisor.
+    fn leaf(
+        &mut self,
+        id: &IdRef,
+        divides: bool,
+        depth: usize,
+        written: &mut Vec<(Vec<Fragment>, Shape)>,
+    ) -> Option<Leaf> {
+        let start = self.statement.code.len();
+        let shape = if divides {
+            self.divisor(id, depth)?
+        } else {
+            self.expression(id, depth + 1)?
+        };
+        let leaf = Leaf {
+            sql: leaf_mark(written.len())?.to_string(),
+            digits: sql::digits(shape.digits()?),
+            int: shape.tag == "Int",
+            nullable: shape.nullable,
+        };
+        written.push((self.statement.code.split_off(start), shape));
+        Some(leaf)
+    }
+    /// A recipe with its values at their marks, as a Decimal of its own type.
+    fn recipe(
+        &mut self,
+        id: &IdRef,
+        recipe: &str,
+        digits: DecimalType,
+        written: &[(Vec<Fragment>, Shape)],
+    ) -> Option<Shape> {
+        self.wider = true;
+        let digits = sql::pair(digits);
+        self.syntax(id, "CAST(");
+        for (text, value) in recipe_parts(recipe) {
+            if !text.is_empty() {
+                self.syntax(id, text);
+            }
+            if let Some(value) = value {
+                self.copy(&written.get(value)?.0);
+            }
+        }
+        self.syntax(id, &format!(" AS DECIMAL{})", sql::_pair(&digits)));
+        let mut out = Shape::new("Decimal", written.iter().any(|(_, value)| value.nullable));
+        out.decimal = Some(digits);
+        Some(out)
+    }
+    /// One exact fraction rounded once, or for no `rounding` where a quotient's own type is.
+    fn rounded(
+        &mut self,
+        id: &IdRef,
+        fraction: &Fraction<IdRef>,
+        rounding: Option<(i64, Rounding)>,
+        depth: usize,
+    ) -> Option<Shape> {
+        let mut written = Vec::new();
+        // An average stands first among the values.
+        if let Core::Average(value) = &fraction.core {
+            let port = self.values.expression(value).port()?.clone();
+            let start = self.statement.code.len();
+            let averaged = self.read(&port, value)?.mean?;
+            let [sum, count] = self.carried_parts(value, start);
+            let mut total = Shape::new("Decimal", true);
+            total.decimal = Some(averaged);
+            written = vec![(sum, total), (count, Shape::new("Int", false))];
+        }
+        let total = _totals(written.first().and_then(|(_, sum)| sum.decimal));
+        let quotient = matches!(fraction.core, Core::Quotient(..));
+        let recipe = Recipe::of(
+            fraction,
+            |value| {
+                // The divisor comes second.
+                let divides = quotient && written.len() == 1;
+                self.leaf(value, divides, depth, &mut written).ok_or(())
+            },
+            |_| total.ok_or(()),
+        );
+        let mut recipe = recipe.ok()?;
+        let mut none = false;
+        if let Core::Quotient(_, divisor) = &fraction.core {
+            recipe.guarded = self.can_be_zero(divisor);
+            none = nullif_zero(self.values, divisor).is_some();
+        }
+        // The count of an average is no value of the fraction.
+        let averages = matches!(fraction.core, Core::Average(_));
+        let shapes = written
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| !averages || *at != 1);
+        let mut digits = shapes.map(|(_, (_, shape))| shape.digits());
+        let fraction = fraction.read(|_| digits.next().flatten().map(sql::digits).ok_or(()));
+        let fraction = fraction.ok()?;
+        let (places, rounding) =
+            rounding.unwrap_or((default_places(&fraction.core), Rounding::HalfAwayFromZero));
+        let Ok(computed) = fraction.at(places, rounding) else {
+            return self.past_limit(Some(id), SCALE_LIMIT);
+        };
+        if !decimal_recipes::duckdb_fits(&fraction, places, rounding) {
+            return self.past_limit(Some(id), DIGITS_LIMIT);
+        }
+        let digits = computed.digits;
+        let recipe = recipe.rounded(Engine::DuckDb, places, rounding);
+        self.recipe(id, &none_at_zero(recipe, none)?, digits, &written)
+    }
+    /// The `sum(` written from `start` on, as in `decimal_total`, and the count of the rows that
+    /// it adds up.
+    fn summed_parts(
+        &mut self,
+        id: &IdRef,
+        role: &'static str,
+        start: usize,
+        close: usize,
+        sum: sql::DecimalSum,
+    ) -> Option<[Vec<Fragment>; 2]> {
+        let mut count = self.statement.code.get(start..)?.to_vec();
+        count.first_mut()?.text = "count(".into();
+        // The recipe takes DuckDB's own total in the type that DuckDB gives it.
+        if sum.form != sql::SumForm::Own {
+            self.decimal_total(id, role, start, close, sum);
+        }
+        Some([self.statement.code.split_off(start), count])
+    }
+    /// The sum and the count in the column that is written from `start` on.
+    fn carried_parts(&mut self, id: &IdRef, start: usize) -> [Vec<Fragment>; 2] {
+        let column = self.statement.code.split_off(start);
+        ["s", "n"].map(|part| {
+            self.copy(&column);
+            self.syntax(id, &format!(".{part}"));
+            self.statement.code.split_off(start)
+        })
+    }
+    /// The average of a Decimal of `value` digits over its sum and its count.
+    fn decimal_mean(
+        &mut self,
+        id: &IdRef,
+        [sum, count]: [Vec<Fragment>; 2],
+        value: (i64, i64),
+    ) -> Option<Shape> {
+        let core = Core::Average(sql::digits(value));
+        let [dividend, divisor] = _totals(Some(value))?;
+        let recipe = Recipe {
+            dividend,
+            divisor: Some(divisor),
+            steps: Vec::new(),
+            // The count is zero only where the sum is NULL.
+            guarded: false,
+            counts: false,
+        };
+        let places = default_places(&core);
+        let recipe = recipe.rounded(Engine::DuckDb, places, Rounding::HalfAwayFromZero);
+        let Ok(mean) = decimal_quotients::unrounded(core) else {
+            return self.past_limit(None, SCALE_LIMIT);
+        };
+        let digits = mean.digits;
+        let written = [
+            (sum, Shape::new("Decimal", true)),
+            (count, Shape::new("Int", false)),
+        ];
+        self.recipe(id, &recipe, digits, &written)
+    }
+    /// The exact remainder of a Decimal division.
+    fn remainder(
+        &mut self,
+        id: &IdRef,
+        dividend: &IdRef,
+        divisor: &IdRef,
+        depth: usize,
+    ) -> Option<Shape> {
+        let mut written = Vec::new();
+        let left = self.leaf(dividend, false, depth, &mut written)?;
+        let right = self.leaf(divisor, true, depth, &mut written)?;
+        let digits = decimal_quotients::remainder(left.digits, right.digits)
+            .ok()?
+            .digits;
+        let zero = self.can_be_zero(divisor);
+        let recipe = decimal_recipes::remainder(Engine::DuckDb, &left, &right, digits, zero);
+        let none = nullif_zero(self.values, divisor).is_some();
+        self.recipe(id, &none_at_zero(recipe, none)?, digits, &written)
     }
     /// Float `+`, `-`, `*` and `/` with the checks of one stage, so that a result outside
     /// binary64, a product or quotient of non-zero values that rounds to 0 and a zero
-    /// divisor fail the statement where PostgreSQL's float8 operators fail it.
+    /// divisor fail the statement where PostgreSQL's float8 operators fail it. `left` is where the
+    /// first operand stands, and `none` says that a quotient is None at a zero divisor instead.
     fn float(
         &mut self,
         id: &IdRef,
         op: &str,
-        start: usize,
-        middle: usize,
+        left: Range<usize>,
+        none: bool,
         nullable: bool,
     ) -> Option<Shape> {
         if !matches!(op, " + " | " - " | " * " | " / ") {
@@ -1207,20 +2956,24 @@ impl Builder<'_> {
         }
         self.wider = true;
         self.syntax(id, ")");
-        let value = self.statement.code.split_off(start);
-        let split = middle - start;
+        let value = self.statement.code.split_off(left.start);
+        let split = left.len();
         let left = value.get(1..split)?.to_vec();
         let right = value.get(split + 1..value.len() - 1)?.to_vec();
         let error = |text: &str| format!(" THEN error({})", sql::_text(text));
         if op == " / " {
             self.syntax(id, "CASE WHEN ");
             self.copy(&right);
-            self.syntax(id, " = 0 AND ");
-            self.copy(&left);
-            self.syntax(
-                id,
-                &format!(" IS NOT NULL{} WHEN isinf(", error(sql::FLOAT_ZERO_DIVISOR)),
-            );
+            if none {
+                self.syntax(id, " = 0 THEN NULL WHEN isinf(");
+            } else {
+                self.syntax(id, " = 0 AND ");
+                self.copy(&left);
+                self.syntax(
+                    id,
+                    &format!(" IS NOT NULL{} WHEN isinf(", error(sql::FLOAT_ZERO_DIVISOR)),
+                );
+            }
         } else {
             self.syntax(id, "CASE WHEN isinf(");
         }
@@ -1247,7 +3000,7 @@ impl Builder<'_> {
         self.syntax(id, " END");
         Some(Shape::new("Float", nullable))
     }
-    fn window(&mut self, w: &ProjectSQLWindow) -> Option<Shape> {
+    fn window(&mut self, w: &ProjectSQLWindow, from: &IdRef) -> Option<Shape> {
         let values = self.values;
         let plan = &values.plan;
         let ast = values.ast;
@@ -1267,10 +3020,11 @@ impl Builder<'_> {
             value_type.nullability = EffectiveNullability::NonNull;
         }
         let (tag, nullable) = _logical(&value_type)?;
-        if !TYPES.contains(&tag.as_str()) {
+        if !computed_type(&tag) {
             return None;
         }
         let mut result = Shape::new(&tag, nullable);
+        let mut sum = None;
         let mut value_shape: Option<Shape> = None;
         let mut order = Vec::new();
         let mut partition = Vec::new();
@@ -1308,12 +3062,18 @@ impl Builder<'_> {
         let misread = resolved.unit.is_some_and(|unit| unit.value() == "range")
             && kinds == [Some("unbounded_preceding"), Some("offset_preceding")];
         let reversed = misread && name != "nth_value";
+        let whole = self.statement.code.len();
         let guard = self.finite_start(id, tag == "Float" && matches!(name, "avg" | "sum"));
         let int_sum = tag == "Int" && name == "sum";
         if int_sum {
             self.syntax(id, "CAST(");
         }
+        let start = self.statement.code.len();
+        let mut averaged = None;
+        let decimal_mean = name == "avg" && tag == "Decimal";
+        let float_mean = name == "avg" && tag == "Float";
         let called = match name {
+            "avg" if !float_mean => "sum",
             "first_value" if reversed => "last_value",
             "last_value" if reversed => "first_value",
             _ => name,
@@ -1329,7 +3089,7 @@ impl Builder<'_> {
                 .iter()
                 .find(|a| a.r#ref == *key && a.window == *id)?;
             self.comma(key, i);
-            if name == "avg" {
+            if float_mean {
                 self.syntax(key, "CAST(");
             }
             let shape = if let Some(p) = &a.parameter {
@@ -1350,13 +3110,15 @@ impl Builder<'_> {
                 self.part(key, "literal", "literal", "NULL");
                 value_shape.clone()?
             } else {
-                self.literal(key, a.expression)?
+                let tag = value_shape.as_ref().map_or("", |value| value.tag.as_str());
+                let tag = if a.role.value() == "default" { tag } else { "" };
+                self.literal(key, a.expression, tag)?
             };
-            if data_column(&shape.tag) {
+            if data_column(&shape.tag) && (name, shape.tag.as_str()) != ("count", "UUID") {
                 return None;
             }
             result.nullable |= by_operands && shape.nullable;
-            if name == "avg" {
+            if float_mean {
                 if !matches!(shape.tag.as_str(), "Int" | "Float") {
                     return None;
                 }
@@ -1370,12 +3132,22 @@ impl Builder<'_> {
         }
         if let Some(value) = value_shape {
             result.source = value.source;
-            if name == "sum" && tag == "Decimal" {
-                if !self.values.single_decimal_input() || value.source.is_none() {
-                    return None;
+            if matches!(name, "sum" | "avg") && tag == "Decimal" {
+                // Where no bound or exclusion leaves rows out, the frame of a partition's first
+                // or last row holds the whole partition, and DuckDB adds no part with more rows.
+                let whole = match kinds {
+                    [Some("unbounded_preceding"), end] => end != Some("offset_preceding"),
+                    [start, Some("unbounded_following")] => start != Some("offset_following"),
+                    _ => resolved.unit.is_none(),
+                };
+                let excluded = resolved.exclusion.and_then(frames::EXCLUSION_SPELLING);
+                let total = self.decimal_sum(&value, from, !whole || excluded.is_some())?;
+                if decimal_mean {
+                    averaged = Some((value.decimal?, total.0));
+                } else {
+                    sum = Some(total);
                 }
-                result.decimal = Some((38, value.decimal?.1));
-            } else if !matches!(name, "avg" | "count") {
+            } else if !float_mean && name != "count" {
                 if tag != value.tag {
                     return None;
                 }
@@ -1383,10 +3155,18 @@ impl Builder<'_> {
                 // A navigation default can fall outside the field's domain.
                 if !matches!(name, "sum" | "lag" | "lead") {
                     result.bounds = value.bounds;
+                    result.units = value.units;
                     result.source_domain = value.source_domain;
                 }
             }
         }
+        // DuckDB gives a sum over a window no bounds, and adds 128 bits always with a check.
+        let own = |sum: sql::DecimalSum| sum.form == sql::SumForm::Own;
+        let small = sum.map(|(sum, _)| sum).or(averaged.map(|(_, sum)| sum));
+        if self.miscounted && called == "sum" && tag != "Float" && small.is_none_or(own) {
+            self.unbounded(id, start + 1);
+        }
+        let close = self.statement.code.len();
         self.syntax(id, ") OVER (");
         for u in uses.iter().filter(|u| u.window == *id) {
             match u.role {
@@ -1404,7 +3184,7 @@ impl Builder<'_> {
             } else {
                 self.syntax(id, ", ");
             }
-            if data_column(&self.read(u.input.as_ref()?, &u.r#ref)?.tag) {
+            if unordered(&self.read(u.input.as_ref()?, &u.r#ref)?.tag) {
                 return None;
             }
         }
@@ -1421,19 +3201,17 @@ impl Builder<'_> {
             } else {
                 self.syntax(id, ", ");
             }
-            if data_column(&self.read(u.input.as_ref()?, &u.r#ref)?.tag) {
+            if unordered(&self.read(u.input.as_ref()?, &u.r#ref)?.tag) {
                 return None;
             }
-            let desc = policy
-                .orders
-                .get(u.role_position as usize)?
-                .effective_direction
-                == "desc";
+            let key = policy.orders.get(u.role_position as usize)?;
+            let desc = key.effective_direction == "desc";
+            let nulls_first = ast.get(key.order_item).null_order().is_first();
             self.part(
                 &u.r#ref,
                 "syntax",
                 "order_direction",
-                sql::DIRECTIONS[usize::from(desc != reversed)].1,
+                sql::sort_order(desc != reversed, nulls_first != reversed),
             );
         }
         if let Some(unit) = resolved.unit {
@@ -1490,12 +3268,12 @@ impl Builder<'_> {
                     let mut most = i64::MAX;
                     if unit == "RANGE" {
                         // As on the other project targets, prove every offset
-                        // against a single non-null signed ordering domain.
+                        // against a single signed ordering domain.
                         let [key] = order.as_slice() else {
                             return None;
                         };
                         let input = self.slot(key.input.as_ref()?)?.1.shape;
-                        if input.tag != "Int" || input.nullable {
+                        if input.tag != "Int" {
                             return None;
                         }
                         let (low, high) = input.bounds?;
@@ -1525,8 +3303,37 @@ impl Builder<'_> {
             }
         }
         self.syntax(id, if int_sum { ") AS BIGINT)" } else { ")" });
+        if let Some((value, sum)) = averaged {
+            let parts = self.summed_parts(id, "window_function", start, close, sum)?;
+            let mut mean = self.decimal_mean(id, parts, value)?;
+            mean.source = result.source;
+            return Some(mean);
+        }
+        if let Some((sum, units)) = sum {
+            self.decimal_total(id, "window_function", start, close, sum);
+            result.decimal = Some((sum.precision, sum.scale));
+            result.units = units;
+        }
+        match name {
+            "sum" if tag == "Duration" => self.duration_total(id, start)?,
+            "avg" if tag == "Duration" => self.duration_mean(id, start)?,
+            _ => {}
+        }
         self.finite_end(id, guard);
+        if name == "sum" && window_sum_or_zero(ast, plan, w) {
+            self.or_zero(id, whole, &result);
+        }
+        if matches!(name, "min" | "max") {
+            self.one_zero(id, &result);
+        }
         Some(result)
+    }
+    /// Make the sum written from `start` on give 0 where it finds nothing to add.
+    fn or_zero(&mut self, id: &IdRef, start: usize, sum: &Shape) {
+        let written = self.statement.code.split_off(start);
+        self.syntax(id, "coalesce(");
+        self.statement.code.extend(written);
+        self.syntax(id, &sql::zero_close(&sum.tag, sum.decimal));
     }
     fn cte(&mut self, id: &IdRef, name: &str, joined: Vec<String>) {
         self.syntax(id, if self.ctes.is_empty() { "WITH " } else { ", " });
@@ -1535,44 +3342,161 @@ impl Builder<'_> {
         self.ctes.push((name.into(), at, joined));
         self.syntax(id, " AS MATERIALIZED (");
     }
-    /// Adds to `stored` the CTEs that a `where` reads by a value which would hold more than
-    /// `INLINED_READS` columns with the stages below it written out. DuckDB pushes the condition
-    /// down through each stage that it inlines and writes the stage's value for each read of
-    /// it, so a chain of stages that each read the value before twice doubles it at each.
-    fn store_deep(&self, stored: &mut HashSet<usize>) {
-        // The stage of each column, and how many columns its value reads in full.
-        let mut held: HashMap<&str, (usize, usize)> = HashMap::new();
-        for (stage, (_, at, _)) in self.ctes.iter().enumerate() {
-            let mut depth = 0;
-            let body = self.statement.code.iter().skip(*at).take_while(|f| {
+    /// The CTEs of the statement and then the SELECT that reads them.
+    fn stages(&self) -> Vec<Stage<'_>> {
+        let mut stages = Vec::new();
+        let mut end = 0;
+        let ctes = (self.ctes.iter()).map(|(name, at, _)| (name.as_str(), Some(*at)));
+        for (name, at) in ctes.chain([("", None)]) {
+            let (mut depth, own) = (0, usize::from(at.is_some()));
+            let start = at.unwrap_or(end);
+            let body = self.statement.code.iter().skip(start).map(|f| {
                 if f.kind == "syntax" {
                     depth += f.text.matches('(').count();
                     depth = depth.saturating_sub(f.text.matches(')').count());
                 }
-                depth > 0
+                (depth, f)
             });
-            let body: Vec<&Fragment> = body.collect();
-            let clause = body.iter().position(|f| f.role == "where");
-            let (outputs, clause) = body.split_at(clause.unwrap_or(body.len()));
+            let body: Vec<_> = body.take_while(|(depth, _)| *depth >= own).collect();
+            end = start + body.len();
+            let is_set = body.iter().any(|(_, f)| f.role == "set_operation");
+            let (mut values, mut rest) = (Vec::new(), Vec::new());
+            let mut again = false;
+            for (depth, f) in body {
+                // The second read of a summed value (`unbounded`) is the first one again.
+                if std::mem::replace(&mut again, *f.text == *sql::UNBOUNDED[1]) {
+                    continue;
+                }
+                // No condition reads the keys of an ORDER BY, and none of them reads a relation.
+                if f.role == "order_by" && depth == own {
+                    break;
+                }
+                if f.role == "label" && (is_set || depth == own) {
+                    values.push((&*f.text, std::mem::take(&mut rest)));
+                } else {
+                    rest.push(f);
+                }
+            }
+            stages.push(Stage {
+                name,
+                values,
+                rest,
+                is_set,
+            });
+        }
+        stages
+    }
+    /// Adds to `stored` the CTEs that a condition, or an aggregate above a JOIN, reads by values
+    /// which would hold more than `INLINED_READS` columns with the stages below it written out.
+    /// DuckDB pushes a condition down through each stage that it inlines, and a part of the
+    /// aggregate down to the lowest JOIN with what the JOINs on its way compare, and writes the
+    /// stage's value for each read of it, so a chain of stages that each read the value before
+    /// twice doubles it at each. It tests what a JOIN compares by each condition on the other
+    /// side, wherever in the statement that stands, and joins the relation that a value reads. A
+    /// collected list is an aggregate of what it holds and is sorted by.
+    fn store_deep(&self, stored: &mut HashSet<usize>) {
+        let stages = self.stages();
+        // Where JOINs only compare a column of the one side to one of the other, and nothing else
+        // tests a row, it has no condition to push down.
+        let filtered = stages.iter().any(|Stage { rest, .. }| {
+            let has = |text| (rest.iter()).any(|f| f.kind == "syntax" && f.text.contains(text));
+            let columns = rest.iter().filter(|f| f.role == "column").count();
+            let compared = rest.windows(3).filter(|test| match test {
+                [one, test, other] => {
+                    let side = |f: &Fragment| f.text.starts_with("\"l\".");
+                    one.role == "column"
+                        && other.role == "column"
+                        && side(one) != side(other)
+                        && COMPARISONS.contains(&test.text.trim())
+                }
+                _ => false,
+            });
+            has(" WHERE ") || has(" ON ") && 2 * compared.count() < columns
+        });
+        // The stage of each column, and how many columns its value reads in full and above the
+        // lowest JOIN.
+        let mut held: HashMap<&str, (usize, [usize; 2])> = HashMap::new();
+        // The stages that hold a JOIN, or another read of a relation, once inlined, with the
+        // columns that it compares.
+        let mut joined: HashMap<&str, (usize, Vec<&Fragment>)> = HashMap::new();
+        for (stage, this) in stages.iter().enumerate() {
+            let values = || this.values.iter().flat_map(|(_, value)| value);
+            let body = || values().chain(&this.rest);
+            // DuckDB pushes no part of an aggregate into a set operation.
+            let relations = || body().filter(|f| f.role == "relation" && !this.is_set);
+            let below: Vec<_> = relations()
+                .filter_map(|f| joined.get(&*f.text))
+                .filter(|(stage, _)| !stored.contains(stage))
+                .collect();
+            let over = !below.is_empty();
+            let mut compared: Vec<_> = below.into_iter().flat_map(|(_, on)| on).copied().collect();
+            // An asof JOIN has a GROUP BY of its own.
+            let has = |text| body().any(|f| f.kind == "syntax" && f.text.contains(text));
+            let grouped =
+                body().any(|f| f.role == "aggregate_open") || has(" GROUP BY ") && !has(" JOIN ");
             let read = |held: &HashMap<_, _>, stored: &HashSet<_>, f: &Fragment| {
                 let name = f.text.rsplit('.').next().unwrap_or_default();
-                let (from, reads) = held.get(name).copied().unwrap_or((stage, 1));
-                (from, if stored.contains(&from) { 1 } else { reads })
+                let (from, reads) = held.get(name).copied().unwrap_or((stage, [1; 2]));
+                (
+                    from,
+                    if stored.contains(&from) {
+                        [1; 2]
+                    } else {
+                        reads
+                    },
+                )
             };
-            let columns = clause.iter().filter(|f| f.role == "column");
-            let tested: Vec<_> = columns.map(|f| read(&held, stored, f)).collect();
+            // Each tested column, and whether its value counts in full (0) or above the lowest JOIN.
+            let mut tested: Vec<(usize, &Fragment)> = Vec::new();
+            if grouped {
+                tested.extend(body().map(|f| (1, *f)));
+                tested.extend(compared.drain(..).map(|f| (1, f)));
+            } else {
+                if filtered {
+                    tested.extend(this.rest.iter().map(|f| (0, *f)));
+                }
+                for (_, value) in this.values.iter().filter(|_| !this.is_set) {
+                    let inputs = value.iter().filter(|f| f.role == "relation");
+                    let inputs: Vec<_> = inputs.map(|f| &*f.text).collect();
+                    // What stands before the FROM no condition tests, but that of an `in`.
+                    let from = (value.iter())
+                        .position(|f| f.role == "relation" || f.text.ends_with(" IN "));
+                    let read_there = value.iter().enumerate().filter(|(_, f)| {
+                        let from = stages.get(read(&held, stored, f).0);
+                        from.is_some_and(|from| inputs.contains(&from.name))
+                    });
+                    tested.extend(read_there.map(|(at, f)| (usize::from(Some(at) < from), *f)));
+                }
+                if over || relations().nth(1).is_some() {
+                    compared.extend(&this.rest);
+                    joined.insert(this.name, (stage, compared));
+                }
+            }
+            let columns = tested.iter().filter(|(_, f)| f.role == "column");
+            let tested: Vec<_> = columns
+                .map(|(part, f)| {
+                    let (from, reads) = read(&held, stored, f);
+                    (from, reads[*part])
+                })
+                .collect();
             let all = (tested.iter()).fold(0_usize, |all, (_, reads)| all.saturating_add(*reads));
             if all > INLINED_READS.max(2 * tested.len()) {
                 stored.extend((tested.iter()).filter_map(|(from, n)| (*n > 1).then_some(*from)));
             }
-            let mut reads = 0_usize;
-            for f in outputs {
-                if f.role == "column" {
-                    reads = reads.saturating_add(read(&held, stored, f).1);
-                } else if f.role == "label" {
-                    held.insert(&f.text, (stage, reads.max(1)));
-                    reads = 0;
-                }
+            for (label, value) in &this.values {
+                let columns = value.iter().filter(|f| f.role == "column");
+                let [all, above] = columns.fold([0_usize; 2], |[all, above], f| {
+                    let (_, reads) = read(&held, stored, f);
+                    [all.saturating_add(reads[0]), above.saturating_add(reads[1])]
+                });
+                // No condition on an aggregate goes below it, as one on a key does.
+                let total = value.iter().any(|f| f.role == "aggregate_open");
+                let all = if total { 1 } else { all };
+                let above = if over && !grouped { above } else { 1 };
+                // Each operand of a set operation has the labels of the first.
+                let known = held.get(label).filter(|(from, _)| *from == stage);
+                let [a, b] = known.map_or([1; 2], |(_, reads)| *reads);
+                held.insert(label, (stage, [all.max(a), above.max(b)]));
             }
         }
     }
@@ -1610,35 +3534,20 @@ impl Builder<'_> {
             }
         }
     }
-    /// The stage columns to write: those that a clause, a stage that keeps its columns or a
-    /// written column reads, and the first column of a stage that no read keeps, since
-    /// DuckDB refuses a relation with no column. Reads point only to earlier stages.
-    fn live(&self) -> HashSet<IdRef> {
-        let mut edges: HashMap<&IdRef, Vec<&IdRef>> = HashMap::new();
-        let mut todo = Vec::new();
-        for (reader, read) in &self.reads {
-            match reader {
-                Some(reader) => edges.entry(reader).or_default().push(read),
-                None => todo.push(read),
-            }
-        }
-        let mut live = HashSet::new();
-        let mut stages = self.stages.iter().rev();
-        loop {
-            while let Some(id) = todo.pop() {
-                if live.insert(id.clone()) {
-                    todo.extend(edges.get(id).into_iter().flatten().copied());
-                }
-            }
-            let Some(columns) = stages.next() else {
-                return live;
-            };
-            if !columns.iter().any(|c| live.contains(c)) {
-                todo.extend(columns.first());
-            }
+    /// A stage with no written column selects one that nothing reads, since DuckDB refuses a
+    /// relation with no column; an aggregate without keys still gives its one row.
+    fn rows_only(&mut self, id: &IdRef, written: usize, aggregate: bool) {
+        if written == 0 {
+            let value = if aggregate { "count(*)" } else { "TRUE" };
+            self.syntax(id, &format!("{value} AS \"row\""));
         }
     }
-    fn stage_value(&mut self, b: &ProjectSQLSelectBlock, out: &IdRef) -> Option<Shape> {
+    fn stage_value(
+        &mut self,
+        b: &ProjectSQLSelectBlock,
+        from: &IdRef,
+        out: &IdRef,
+    ) -> Option<Shape> {
         let v = self.values;
         let p = &v.plan;
         let source = v.carried.get(out)?;
@@ -1648,7 +3557,7 @@ impl Builder<'_> {
             .find(|w| w.r#ref == *source && w.block == b.r#ref && w.result == *out)
         {
             let site = Some(v.ast.get(w.authored).span.clone());
-            return self.within(5.0, &w.r#ref, site, |s| s.window(w));
+            return self.within(5.0, &w.r#ref, site, |s| s.window(w, from));
         }
         if let Some(a) = p
             .aggregates
@@ -1656,14 +3565,20 @@ impl Builder<'_> {
             .find(|a| a.r#ref == *source && a.result == *out)
         {
             let site = Some(v.ast.get(aggregate_call(v.ast, &a.source)).span.clone());
-            return self.within(7.1, &a.r#ref, site, |s| s.aggregate(a));
+            return self.within(7.1, &a.r#ref, site, |s| s.aggregate(a, from));
         }
         if let Some(k) = p
             .group_keys
             .iter()
             .find(|k| k.r#ref == *source && k.result == *out)
         {
-            return self.read(&k.input, &k.r#ref);
+            let mut shape = self.read(&k.input, &k.r#ref)?;
+            self.one_zero(&k.r#ref, &shape);
+            let stage = p.aggregations.iter().find(|a| a.r#ref == k.aggregation)?;
+            let place = stage.keys.iter().position(|key| *key == k.r#ref)?;
+            // NULL in the rows of a set that totals it.
+            shape.nullable |= (stage.sets.iter()).any(|set| !set.contains(&place));
+            return Some(shape);
         }
         if let Some(l) = p
             .let_values
@@ -1675,26 +3590,446 @@ impl Builder<'_> {
                 .node(v.expression(&l.expression).node())
                 .span()
                 .cloned();
-            return self.within(7.0, &l.r#ref, site, |s| s.expression(&l.expression, 0));
+            return self.within(7.0, &l.r#ref, site, |s| {
+                s.asked(&l.expression, &b.exports, |s| {
+                    s.expression(&l.expression, 0)
+                })
+            });
         }
-        self.read(source, out)
+        let Slot { name, shape } = self.slot(source)?.1;
+        if shape.tag != "Float" || !self.numbered(&b.r#ref) {
+            return self.read(source, out);
+        }
+        let sign = self.sign_column(out, &name);
+        let column = sign.0.clone();
+        self.arguments.push(sign);
+        self.signed(out, &column, |s| s.read(source, out))
+    }
+    /// A value that `write` writes, only for the rows that ask for it where it can fail: DuckDB
+    /// computes a stage also for the rows for which a later conditional takes its other branch. The
+    /// SELECT that computes it cannot read the ports of its `own` stage.
+    fn asked(
+        &mut self,
+        id: &IdRef,
+        own: &[IdRef],
+        write: impl FnOnce(&mut Self) -> Option<Shape>,
+    ) -> Option<Shape> {
+        let start = self.statement.code.len();
+        let shape = write(self)?;
+        let Some(reads) = self.asked.get(id).cloned() else {
+            return Some(shape);
+        };
+        if !fails(&self.statement.code[start..]) {
+            return Some(shape);
+        }
+        if self.none_beside(id, &reads) {
+            self.left_out.insert(id.clone());
+            return Some(shape);
+        }
+        let own = Vec::from_iter(own.iter().filter_map(|out| self.slots.remove_entry(out)));
+        let mut left = crate::_project::project_sql_emission_guards::GUARD_SIZE;
+        if (reads.iter().flatten()).all(|(test, _)| self.knows(test, 0, &mut left)) {
+            self.left_out.insert(id.clone());
+            let value = self.statement.code.split_off(start);
+            if let [branches] = &reads[..] {
+                self.branch_of(id, branches, |s| s.copy(&value))?;
+            } else {
+                self.syntax(id, "CASE WHEN ");
+                for (i, branches) in reads.iter().enumerate() {
+                    if i > 0 {
+                        self.syntax(id, " OR ");
+                    }
+                    self.branch_of(id, branches, |s| s.syntax(id, "TRUE"))?;
+                }
+                self.syntax(id, " THEN ");
+                self.copy(&value);
+                self.syntax(id, " END");
+            }
+        }
+        self.slots.extend(own);
+        // No reader sees the None of a row that does not ask.
+        Some(shape)
+    }
+    /// What `write` writes, where a row takes each of the `branches`. A test that is None takes the
+    /// second branch, as in the conditional itself.
+    fn branch_of(
+        &mut self,
+        id: &IdRef,
+        branches: &[(IdRef, bool)],
+        write: impl FnOnce(&mut Self),
+    ) -> Option<()> {
+        for (test, taken) in branches {
+            self.syntax(id, "CASE WHEN ");
+            self.testing = true;
+            let tested = self.expression(test, 0);
+            self.testing = false;
+            tested?;
+            self.syntax(id, if *taken { " THEN " } else { " THEN NULL ELSE " });
+        }
+        write(self);
+        branches.iter().for_each(|_| self.syntax(id, " END"));
+        Some(())
+    }
+    /// The expression that computes what a port of a later stage or relation carries, or the port on
+    /// the way there that `known` holds.
+    fn beneath(&self, port: &IdRef, known: impl Fn(&IdRef) -> bool) -> Option<IdRef> {
+        let v = self.values;
+        let p = &v.plan;
+        let computes = |value: &IdRef| {
+            let e = usize::try_from(value.position).ok();
+            e.and_then(|at| p.expressions.get(at))
+                .filter(|e| e.r#ref() == value)
+        };
+        let mut value = port;
+        for _ in 0..=v.carried.len() + p.projections.len() + p.expressions.len() {
+            if known(value) {
+                return Some(value.clone());
+            }
+            value = if let Some(e) = computes(value) {
+                match e.port() {
+                    Some(port) => port,
+                    None => return Some(value.clone()),
+                }
+            } else {
+                v.carried.get(value).or_else(|| self.computed.get(value))?
+            };
+        }
+        None
+    }
+    /// Whether a test of a later stage can stand here: over the columns of the stage before this one
+    /// and the values of the `let`s between the two.
+    fn knows(&self, id: &IdRef, depth: usize, left: &mut usize) -> bool {
+        if depth > 64 || *left == 0 {
+            return false;
+        }
+        *left -= 1;
+        let e = self.values.expression(id);
+        if let Some(port) = e.port() {
+            let value = self.beneath(port, |value| self.slots.contains_key(value));
+            return value.is_some_and(|value| match self.slots.get(&value) {
+                Some(slot) => slot.shape.list.is_none() && slot.shape.mean.is_none(),
+                None => {
+                    !matches!(e, E::ProjectSQLAnyReference(_))
+                        && self.knows(&value, depth + 1, left)
+                }
+            });
+        }
+        let available = |key: &IdRef| {
+            self.target(key)
+                .is_some_and(|(target, _)| self.tables.contains_key(&target.r#ref))
+        };
+        match e {
+            E::ProjectSQLAny(a) => {
+                return available(&a.r#use) && self.knows(&a.predicate, depth + 1, left);
+            }
+            E::ProjectSQLAnyReference(a) => return a.r#use.as_ref().is_some_and(available),
+            E::ProjectSQLRelationExists(r) => return available(&r.r#use),
+            E::ProjectSQLRelationScalar(r) => return available(&r.r#use),
+            E::ProjectSQLRelationMembership(r) => {
+                return available(&r.r#use) && self.knows(&r.value, depth + 1, left);
+            }
+            _ => {}
+        }
+        matches!(
+            e,
+            E::ProjectSQLLiteral(_)
+                | E::ProjectSQLBoundLiteral(_)
+                | E::ProjectSQLParameterRead(_)
+                | E::ProjectSQLUnary(_)
+                | E::ProjectSQLBinary(_)
+                | E::ProjectSQLComparison(_)
+                | E::ProjectSQLIsNull(_)
+                | E::ProjectSQLBetween(_)
+                | E::ProjectSQLConditional(_)
+                | E::ProjectSQLMembership(_)
+                | E::ProjectSQLCast(_)
+                | E::ProjectSQLScalarCall(_)
+        ) && (self.values.plan.operands.iter().filter(|o| o.parent == *id))
+            .all(|o| self.knows(&o.child, depth + 1, left))
+    }
+    /// Whether each operation of a value has an operand that is None for a row that does not ask: one
+    /// that only the same branches read, and that stands under their tests itself.
+    fn none_beside(&self, id: &IdRef, reads: &[Branches]) -> bool {
+        let v = self.values;
+        let operands = _arithmetic(v.ast, v.expression(id));
+        if operands.is_empty() {
+            return false;
+        }
+        let known = |operand: &IdRef| {
+            let port = v.expression(operand).port();
+            port.and_then(|port| self.beneath(port, |_| false))
+                .is_some_and(|value| {
+                    self.left_out.contains(&value)
+                        && self.asked.get(&value).is_some_and(|own| own[..] == *reads)
+                })
+        };
+        let mut omitted = false;
+        for operand in &operands {
+            let e = v.expression(operand);
+            if e.port().is_some() {
+                omitted |= known(operand);
+            } else if self.none_beside(operand, reads) {
+                omitted = true;
+            } else if !matches!(e, E::ProjectSQLLiteral(_) | E::ProjectSQLBoundLiteral(_)) {
+                return false;
+            }
+        }
+        omitted
+    }
+    /// A captured let's query as its read writes it, each block inside the next.
+    fn inside(
+        &mut self,
+        blocks: &[&Arc<ProjectSQLSelectBlock>],
+        def: &ProjectSQLDefinition,
+    ) -> Option<()> {
+        let (block, before) = blocks.split_last()?;
+        let at = self.statement.code.len();
+        let place = if before.is_empty() {
+            None
+        } else {
+            self.inside(before, def)?;
+            Some(self.statement.code.split_off(at))
+        };
+        self.syntax(&block.r#ref, "(");
+        self.block(block, def, Place::Inside(place))?;
+        self.syntax(&block.r#ref, ")");
+        Some(())
+    }
+    /// The parameter that limits a captured let. DuckDB takes no such LIMIT in a query that reads
+    /// an outer row, so the list numbers the rows that it reads.
+    fn counted(
+        &self,
+        def: &IdRef,
+    ) -> Option<(&'a ProjectSQLResultLimit, &'a ProjectSQLQueryParameter)> {
+        let values = self.values;
+        let p = &values.plan;
+        (p.collects.iter()).find(|c| c.producer == *def && !c.captures.is_empty())?;
+        let limit = p.result_limits.iter().find(|l| {
+            (p.result_boundaries.iter()).any(|b| b.r#ref == l.boundary && b.definition == *def)
+        })?;
+        Some((limit, &limit.parameter.as_ref()?.parameter))
+    }
+    /// The rows of a let as one list, in the let's order; no row is an empty list. The rows are
+    /// built first, which names their columns.
+    fn collect(&mut self, c: &ProjectSQLCollect) -> Option<Shape> {
+        let p = &self.values.plan;
+        let id = &c.r#ref;
+        let def = (p.bindings.definitions.iter()).find(|d| d.r#ref == c.producer)?;
+        let at = self.statement.code.len();
+        if c.captures.is_empty() {
+            self.relation(&def.r#ref)?;
+        } else {
+            let blocks = p.blocks.iter().filter(|b| b.definition == def.r#ref);
+            let outer = std::mem::replace(&mut self.alias, "x");
+            self.inside(&Vec::from_iter(blocks), def)?;
+            self.alias = outer;
+            self.arguments.append(&mut self.captured);
+        }
+        let mut rows = self.statement.code.split_off(at);
+        // DuckDB numbers the rows of a query that reads the outer row (`"r"`), so it drops no limit
+        // there, and an OFFSET would have it sort them all to find the first ones.
+        if rows.iter().any(|f| f.text.starts_with("\"r\".")) {
+            rows.retain(|f| f.role != "limit" || *f.text != *sql::NO_BOUND);
+        }
+        let most = match self.counted(&def.r#ref) {
+            Some((limit, parameter)) => {
+                self.count(&limit.r#ref, parameter, (0, i64::MAX))?;
+                Some(self.statement.code.split_off(at))
+            }
+            None => None,
+        };
+        let sorted = self.orders.get(&def.r#ref)?.clone();
+        let names = Vec::from_iter(def.exports.iter().map(|e| &e.identity.name));
+        // DuckDB takes two keys that differ only in the case of ASCII letters for one.
+        let folded: HashSet<_> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
+        let mut fields = Vec::new();
+        self.syntax(id, "(SELECT coalesce(list({");
+        let (mut written, mut width, mut texts) = (0, 0, Vec::new());
+        for (i, (child, name)) in c.children.iter().zip(&names).enumerate() {
+            if !self.writes(child) {
+                fields.push(None);
+                continue;
+            }
+            self.comma(child, written);
+            written += 1;
+            let key = if folded.len() == names.len() {
+                (*name).to_string()
+            } else {
+                format!("f{i}")
+            };
+            self.part(child, "literal", "label", sql::_text(&key));
+            self.syntax(child, ": ");
+            let column = self.slot(child)?.1.name;
+            let shape = if sorted.signed.contains(&column) {
+                self.signed(child, &beside(&column, 'z'), |s| s.read(child, child))?
+            } else {
+                self.read(child, child)?
+            };
+            if shape.tag == "Text" {
+                texts.push(column);
+            }
+            width += shape.width();
+            fields.push(Some(ListField {
+                label: (*name).to_string(),
+                key,
+                shape,
+            }));
+        }
+        let order = |s: &mut Self| {
+            for (i, (name, direction)) in sorted.keys.iter().enumerate() {
+                s.syntax(id, if i == 0 { " ORDER BY " } else { ", " });
+                s.part(id, "identifier", "column", name.as_str());
+                s.part(id, "syntax", "order_direction", direction.as_str());
+            }
+        };
+        self.syntax(id, "}");
+        order(self);
+        self.syntax(id, "), []) FROM ");
+        if let Some(most) = &most {
+            self.syntax(id, "(SELECT * FROM ");
+            self.copy(&rows);
+            self.syntax(id, " AS \"x\" QUALIFY row_number() OVER (");
+            order(self);
+            self.syntax(id, ") <= ");
+            self.copy(most);
+            self.syntax(id, ")");
+        } else {
+            self.copy(&rows);
+        }
+        self.syntax(id, " AS \"x\")");
+        if self.sizes.is_some() {
+            let at = self.statement.code.len();
+            // To find the first rows of each outer row takes as long as the list, so all its rows
+            // bound the size of a limited one.
+            let last = |role| {
+                rows.iter()
+                    .rposition(|f| f.role == role && !c.captures.is_empty())
+            };
+            let written = last("order_by").zip(last("limit_value"));
+            let (read, limit) = match (written, &most) {
+                (Some((order, limit)), _) => (&rows[..order], Some(&rows[limit..=limit])),
+                (None, most) => (&rows[..], most.as_deref()),
+            };
+            let count = |s: &mut Self| {
+                let Some(limit) = limit else {
+                    return s.syntax(id, "count(*)");
+                };
+                s.syntax(id, "least(count(*), ");
+                s.copy(limit);
+                s.syntax(id, ")");
+            };
+            self.syntax(id, "(SELECT ");
+            count(self);
+            self.syntax(id, &format!(" * {width}"));
+            for text in texts {
+                self.syntax(id, " + ");
+                let total = if limit.is_some() {
+                    count(self);
+                    " * coalesce(max(strlen("
+                } else {
+                    "coalesce(sum(strlen("
+                };
+                self.syntax(id, total);
+                self.part(id, "identifier", "column", text);
+                self.syntax(id, ")), 0)");
+            }
+            self.syntax(id, " FROM ");
+            self.copy(read);
+            if written.is_some() {
+                self.syntax(id, ")");
+            }
+            self.syntax(id, " AS \"x\")");
+            self.size = self.statement.code.split_off(at);
+        }
+        let mut shape = Shape::new(COLLECTION, false);
+        shape.list = Some(Arc::new(List {
+            collect: id.clone(),
+            fields,
+        }));
+        Some(shape)
+    }
+    /// `len`, `sum` or `any` over a collected list: None for a missing list.
+    fn list(&mut self, id: &IdRef, o: &ProjectSQLListOperation, depth: usize) -> Option<Shape> {
+        self.wider = true;
+        let list = self.slot(&o.port)?.1.shape;
+        list.list.as_ref()?;
+        let mut out = Shape::new(&o.value_type.resolved_type.name, list.nullable);
+        if o.operation == "len" {
+            self.syntax(id, "len(");
+            self.read(&o.port, id)?;
+            self.syntax(id, ")");
+            out.bounds = Some((0, i64::MAX));
+            return (out.tag == "Int").then_some(out);
+        }
+        if list.nullable {
+            self.syntax(id, "CASE WHEN ");
+            self.read(&o.port, id)?;
+            self.syntax(id, " IS NULL THEN NULL ELSE ");
+        }
+        let (open, tag, close) = match o.operation.as_str() {
+            "sum" => ("CAST(coalesce(list_sum(", "Int", "), 0) AS BIGINT)"),
+            "any" => ("coalesce(list_bool_or(", "Bool", "), FALSE)"),
+            _ => return None,
+        };
+        self.syntax(id, open);
+        self.syntax(id, "list_transform(");
+        match &o.condition {
+            Some(test) => self.kept(id, &o.port, test, depth)?,
+            None => {
+                self.read(&o.port, id)?;
+            }
+        }
+        if self.each(id, o.body.as_ref()?, depth)? != tag || out.tag != tag {
+            return None;
+        }
+        self.syntax(id, close);
+        if list.nullable {
+            self.syntax(id, " END");
+        }
+        Some(out)
+    }
+    /// The rows of the list at `port` for which `test` is True.
+    fn kept(&mut self, id: &IdRef, port: &IdRef, test: &IdRef, depth: usize) -> Option<()> {
+        self.syntax(id, "list_filter(");
+        self.read(port, id)?;
+        (self.each(id, test, depth)? == "Bool").then_some(())
+    }
+    /// The last argument of a list function: `value` for each row of its list.
+    fn each(&mut self, id: &IdRef, value: &IdRef, depth: usize) -> Option<String> {
+        self.syntax(id, ", lambda \"x\": ");
+        let outer = std::mem::replace(&mut self.element, true);
+        let shape = self.expression(value, depth + 1);
+        self.element = outer;
+        self.syntax(id, ")");
+        Some(shape?.tag)
+    }
+    /// The value of an output. One that is only None is read by nothing but set operations.
+    fn output(&mut self, id: &IdRef) -> Option<Shape> {
+        if null_literal(self.values, id) {
+            self.part(id, "literal", "literal", "NULL");
+            return Some(Shape::new("Bool", true));
+        }
+        self.expression(id, 0)
     }
     fn projection(&mut self, out: &IdRef) -> Option<OutputColumn> {
         let v = self.values;
         let p = &v.plan;
+        if let Some(c) = p.collects.iter().find(|c| c.export == *out) {
+            let site = v.ast.get(c.semantic.item).expression;
+            let site = v.ast.node(site.raw()).span().cloned();
+            return Some(OutputColumn {
+                shape: self.within(7.0, &c.r#ref, site, |s| s.collect(c))?,
+                projection: c.r#ref.clone(),
+                input: None,
+                producer: None,
+            });
+        }
         if let Some(row) = p.projections.iter().find(|row| row.export == *out) {
-            let start = self.statement.code.len();
             let site = projection_site_span(v.ast, &row.site);
+            let own = p.projections.iter().filter(|own| own.block == row.block);
+            let own: Vec<_> = own.map(|own| own.export.clone()).collect();
             let shape = self.within(7.0, &row.r#ref, site, |s| {
-                let shape = s.expression(&row.expression, 0)?;
-                // A nested constant is still a constant. The flat projection rule
-                // requires an input, even in the company of other expressions.
-                (staged_inputs(p)
-                    || !p.expression_block_uses.is_empty()
-                    || s.statement.code[start..]
-                        .iter()
-                        .any(|part| part.role == "column"))
-                .then_some(shape)
+                s.asked(&row.expression, &own, |s| s.output(&row.expression))
             })?;
             let input = row
                 .input_port
@@ -1775,7 +4110,15 @@ impl Builder<'_> {
                 .iter()
                 .find(|c| c.r#ref == *key && c.body == *id)?
                 .source;
-            types.push(Shape::new(&field.logical_type, field.nullable));
+            let mut shape = Shape::new(&field.logical_type, field.nullable);
+            shape.decimal = field.decimal;
+            if shape
+                .decimal
+                .is_some_and(|(precision, _)| precision > MAX_PRECISION)
+            {
+                return None;
+            }
+            types.push(shape);
         }
         for (i, row) in body.rows.iter().enumerate() {
             if row.len() != types.len() {
@@ -1800,12 +4143,24 @@ impl Builder<'_> {
                     V::Str(s) if shape.tag == "Text" => PyValue::Str(PyStr::from(s.as_str())),
                     V::Bool(b) if shape.tag == "Bool" => PyValue::Bool(*b),
                     V::Float(f) if shape.tag == "Float" => PyValue::Float(*f),
+                    V::Decimal(d) if shape.tag == "Decimal" => {
+                        let digits = shape.decimal?;
+                        let kind = format!("DECIMAL{}", sql::_pair(&digits));
+                        let value = DecimalValue::Finite(d.clone());
+                        if literal_decimal(&value).0 > digits.0 {
+                            return None;
+                        }
+                        let text = format!("CAST('{}' AS {kind})", d.format_f());
+                        self.part(key, "literal", "literal", text);
+                        continue;
+                    }
                     V::None if shape.nullable => {
-                        let kind = match shape.tag.as_str() {
-                            "Int" => "BIGINT",
-                            "Text" => "VARCHAR",
-                            "Bool" => "BOOLEAN",
-                            "Float" => "DOUBLE",
+                        let kind = match (shape.tag.as_str(), shape.decimal) {
+                            ("Int", _) => "BIGINT".to_owned(),
+                            ("Text", _) => "VARCHAR".to_owned(),
+                            ("Bool", _) => "BOOLEAN".to_owned(),
+                            ("Float", _) => "DOUBLE".to_owned(),
+                            (_, Some(digits)) => format!("DECIMAL{}", sql::_pair(&digits)),
                             _ => return None,
                         };
                         self.part(key, "literal", "literal", format!("CAST(NULL AS {kind})"));
@@ -1847,14 +4202,32 @@ impl Builder<'_> {
     fn join(&mut self, j: &ProjectSQLJoin) -> Option<()> {
         let v = self.values;
         let p = &v.plan;
-        let kind = _JOINS.iter().find(|(name, _)| *name == j.kind.value())?.1;
-        if j.rows.value() != kind[1] || !j.equalities.is_empty() {
+        // A `where any(...)` or `not any(...)` before a JOIN is a semi or anti JOIN: `EXISTS`, as
+        // the same filter after the last JOIN is written, which keeps each row once.
+        let filter = match MEMBERSHIP(j.kind) {
+            Some("exists") => Some(" WHERE EXISTS (SELECT 1 FROM "),
+            Some(_) => Some(" WHERE NOT EXISTS (SELECT 1 FROM "),
+            None => None,
+        };
+        let kind = match filter {
+            Some(_) => "",
+            None => _JOINS.iter().find(|(name, _)| *name == j.kind.value())?.1[0],
+        };
+        if j.rows != EXPECTED_ROWS(j.kind) || !j.equalities.is_empty() {
             return None;
+        }
+        if let Some(unnest) = p.unnests.iter().find(|u| u.join == j.r#ref) {
+            return self.unnest(j, unnest);
         }
         let asof = v.ast.get(j.source.source.r#use.clause).asof;
         let id = &j.r#ref;
         let left = v.inputs.get(&j.inputs.0)?;
         let right = v.inputs.get(&j.inputs.1)?;
+        let first = if asof {
+            self.first_stage(j, left)?
+        } else {
+            None
+        };
         let table = format!("\"j{}\"", id.position);
         let mut sources = Vec::new();
         // The column that holds each written input field, for the asof JOIN's other scopes.
@@ -1866,9 +4239,7 @@ impl Builder<'_> {
                 if !self.writes(field) {
                     continue;
                 }
-                let (held, Slot { name, shape }) = self.slot(field)?;
-                // A read of the input's field is a read of the column that holds it.
-                self.reads.push((Some(field.clone()), held));
+                let (_, Slot { name, shape }) = self.slot(field)?;
                 columns.insert(field.clone(), name.clone());
                 self.slots.insert(
                     field.clone(),
@@ -1879,14 +4250,532 @@ impl Builder<'_> {
                 );
             }
         }
+        if let Some(first) = &first {
+            sources[0] = first;
+        }
         let joined = sources
             .iter()
             .map(|s| self.tables.get(*s).cloned())
             .collect::<Option<_>>()?;
         self.cte(id, &table, joined);
         self.statement.width = self.statement.width.max(j.outputs.len() as i64);
+        let sizes = self.join_outputs(j)?;
+        self.syntax(id, " FROM ");
+        self.relation(sources[0])?;
+        if asof {
+            self.syntax(id, " AS \"l\"");
+            self.asof(j, kind, (sources[0], sources[1]), &columns)?;
+        } else if let Some(filter) = filter {
+            self.syntax(id, &format!(" AS \"l\"{filter}"));
+            self.relation(sources[1])?;
+            let start = self.statement.code.len();
+            self.syntax(id, " AS \"r\" WHERE ");
+            if self.expression(j.on.as_ref()?, 0)?.tag != "Bool" {
+                return None;
+            }
+            self.exists_end(id, start);
+        } else {
+            self.syntax(id, &format!(" AS \"l\" {kind} JOIN "));
+            self.relation(sources[1])?;
+            self.syntax(id, " AS \"r\"");
+            if let Some(on) = &j.on {
+                if kind == "CROSS" {
+                    return None;
+                }
+                self.syntax(id, " ON ");
+                let shared = self.shared_tests(on);
+                for test in &shared {
+                    self.expression(test, 1)?;
+                    self.syntax(id, " AND ");
+                }
+                if self.condition(on, usize::from(!shared.is_empty()))?.tag != "Bool" {
+                    return None;
+                }
+            } else if kind != "CROSS" {
+                return None;
+            }
+        }
+        self.list_sizes(id, &table, &sizes, sizes.len() as i64, None)?;
+        self.syntax(id, ")");
+        if self.keep.is_some()
+            && !asof
+            && j.kind == AuthoredJoinKind::Inner
+            && sources
+                .iter()
+                .all(|s| p.sources.iter().any(|t| t.r#ref == **s))
+        {
+            self.joined.insert(id.clone());
+        }
+        let rows = v.join_rows(j, &self.rows);
+        self.rows.extend(rows.map(|rows| (id.clone(), rows)));
+        self.tables.insert(id.clone(), table);
+        Some(())
+    }
+    /// A stage of the rows before an asof JOIN that pass the later tests of these alone
+    /// (`later_tests`), and the ref under which `tables` has it. DuckDB takes no test of the
+    /// JOIN's rows into the relation that finds the latest ones, nor below a stage that it
+    /// computes once, as the earlier relation is. None over a source, which it reads fast enough.
+    fn first_stage(
+        &mut self,
+        j: &ProjectSQLJoin,
+        left: &ProjectSQLJoinInput,
+    ) -> Option<Option<IdRef>> {
+        let sources = &self.values.plan.sources;
+        let source = |producer: &IdRef| sources.iter().any(|source| source.r#ref == *producer);
+        if !self.values.early || left.producer.as_ref().is_some_and(source) {
+            return Some(None);
+        }
+        let (mut tests, shown) = self.later_tests(j, left);
+        // One that an asof JOIN below has before it already holds here.
+        tests.retain(|(_, test)| !self.placed.contains(test));
+        let few = (tests.iter()).any(|(_, test)| self.finds_few(self.values.expression(test)));
+        if !few || !self.settled() {
+            return Some(None);
+        }
+        (self.placed).extend(tests.iter().map(|(_, test)| test.clone()));
+        let id = &j.r#ref;
+        let key = &j.inputs.0;
+        let name = format!("\"b{}\"", id.position);
+        self.cte(id, &name, Vec::new());
         self.syntax(id, "SELECT ");
-        let mut n = 0;
+        let mut written = 0;
+        for field in &left.ports {
+            if !self.writes(field) {
+                continue;
+            }
+            self.comma(id, written);
+            written += 1;
+            let column = self.slot(field)?.1.name;
+            self.part(field, "identifier", "column", column);
+        }
+        self.rows_only(id, written, false);
+        let over_window = self.over_window(left);
+        self.syntax(
+            id,
+            if over_window {
+                " FROM (SELECT * FROM "
+            } else {
+                " FROM "
+            },
+        );
+        self.relation(left.producer.as_ref().or(left.predecessor.as_ref())?)?;
+        self.syntax(
+            id,
+            if over_window {
+                " OFFSET 0) AS \"r\""
+            } else {
+                " AS \"r\""
+            },
+        );
+        // Until the JOIN's outputs have names, each later column is the field that it shows.
+        for (port, field) in &shown {
+            // A field that nothing reads has none.
+            if let Some((_, slot)) = self.slot(field) {
+                self.slots.insert(port.clone(), slot);
+            }
+        }
+        for (n, (filter, test)) in tests.iter().enumerate() {
+            if n == 0 {
+                self.part(filter, "syntax", "where", " WHERE ");
+            } else {
+                self.syntax(filter, " AND ");
+            }
+            if self.expression(test, 1)?.tag != "Bool" {
+                return None;
+            }
+        }
+        for port in shown.keys() {
+            self.slots.remove(port);
+        }
+        self.syntax(id, ")");
+        self.tables.insert(key.clone(), name);
+        Some(Some(key.clone()))
+    }
+    /// Whether a window stands below the rows of a JOIN's input. DuckDB finds the first rows of each
+    /// key by an aggregate where their number alone is tested, and computes the whole window
+    /// where it takes another test down beside that one: a test of these rows stands above
+    /// `OFFSET 0`, which it takes none below.
+    fn over_window(&self, input: &ProjectSQLJoinInput) -> bool {
+        let p = &self.values.plan;
+        let mut input = input;
+        while let Some(join) = &input.predecessor {
+            let below = p.joins.iter().find(|j| j.r#ref == *join);
+            match below.and_then(|j| self.values.inputs.get(&j.inputs.0)) {
+                Some(left) => input = left,
+                None => return false,
+            }
+        }
+        let joined = (self.values.inputs.values()).filter(|input| input.ordinal > 0);
+        let joined: HashSet<_> = joined
+            .filter_map(|input| input.binding_use.as_ref())
+            .collect();
+        let first = p
+            .input_uses
+            .iter()
+            .find(|u| input.binding_use.as_ref() == Some(&u.r#ref));
+        let mut pending: Vec<_> = first.map(|u| &u.producer).into_iter().collect();
+        let mut seen = HashSet::new();
+        while let Some(definition) = pending.pop() {
+            if p.windows.iter().any(|w| w.definition == *definition) {
+                return true;
+            }
+            if seen.insert(definition) {
+                let below = p.input_uses.iter().filter(|u| u.consumer == *definition);
+                pending.extend(
+                    below
+                        .filter(|u| !joined.contains(&u.r#ref))
+                        .map(|u| &u.producer),
+                );
+            }
+        }
+        false
+    }
+    /// The tests of later filters that read only the fields of `left`, the earlier input of an asof
+    /// JOIN, each with its filter, and the field that each later export shows: of this query and of
+    /// those above it, as far as each of their rows is one of the JOIN's and nothing else reads
+    /// these. Only a test that cannot fail is one, with every value that it reads: another test may
+    /// leave its row out. An `any(...)` is none: it stands after the JOIN too, where DuckDB would look
+    /// for its rows a second time.
+    fn later_tests(
+        &self,
+        j: &ProjectSQLJoin,
+        left: &ProjectSQLJoinInput,
+    ) -> (Vec<(IdRef, IdRef)>, HashMap<IdRef, IdRef>) {
+        let v = self.values;
+        let p = &v.plan;
+        let (mut found, mut shown) = (Vec::new(), HashMap::new());
+        let (mut at, mut definition) = (&j.r#ref, &j.definition);
+        let keeps = |kind| !matches!(kind, AuthoredJoinKind::Right | AuthoredJoinKind::Full);
+        loop {
+            while let Some(next) = (p.joins.iter()).find(|next| {
+                let input = v.inputs.get(&next.inputs.0);
+                input.is_some_and(|input| input.predecessor.as_ref() == Some(at))
+            }) {
+                if !keeps(next.kind) {
+                    return (found, shown);
+                }
+                at = &next.r#ref;
+            }
+            for block in p.blocks.iter().filter(|b| b.definition == *definition) {
+                match block.kind.value() {
+                    "let" => {}
+                    "where" => {
+                        for filter in &p.filters {
+                            if filter_block(filter) == &block.r#ref {
+                                let tests = conjuncts(v.ast, p, &filter.predicate);
+                                let tests = tests.into_iter().flatten().filter(|test| {
+                                    let mut reads = false;
+                                    let certain = self.certain(test, &mut |port| {
+                                        reads = true;
+                                        self.field(port, left, &shown).is_some()
+                                    });
+                                    certain && reads && !self.holds_any(test.r#ref())
+                                });
+                                found.extend(
+                                    tests.map(|test| (filter.r#ref.clone(), test.r#ref().clone())),
+                                );
+                            }
+                        }
+                    }
+                    "projection" => {
+                        for row in p.projections.iter().filter(|row| row.block == block.r#ref) {
+                            let port = v.expression(&row.expression).port();
+                            if let Some(field) =
+                                port.and_then(|port| self.field(port, left, &shown))
+                            {
+                                shown.insert(row.export.clone(), field);
+                            }
+                        }
+                    }
+                    _ => return (found, shown),
+                }
+            }
+            let bounded = (p.result_boundaries.iter())
+                .any(|b| b.definition == *definition && b.kind.value() != "order");
+            let nested = p
+                .expression_block_uses
+                .iter()
+                .any(|u| u.producer == *definition)
+                || p.collects.iter().any(|c| c.producer == *definition);
+            let mut uses = p.input_uses.iter().filter(|u| u.producer == *definition);
+            let (Some(read), None) = (uses.next(), uses.next()) else {
+                return (found, shown);
+            };
+            if bounded || nested {
+                return (found, shown);
+            }
+            definition = &read.consumer;
+            let joined =
+                (v.inputs.values()).any(|input| input.binding_use.as_ref() == Some(&read.r#ref));
+            if joined {
+                let next = p.joins.iter().find(|next| {
+                    let input = v.inputs.get(&next.inputs.0);
+                    input.is_some_and(|input| input.binding_use.as_ref() == Some(&read.r#ref))
+                });
+                match next {
+                    Some(next) if keeps(next.kind) => at = &next.r#ref,
+                    _ => return (found, shown),
+                }
+            } else if p.blocks.iter().any(|block| block.predecessor == read.r#ref) {
+                at = &read.r#ref;
+            } else {
+                return (found, shown);
+            }
+        }
+    }
+    /// The tests that every branch of an `or` in a condition holds word for word. DuckDB finds no row
+    /// of an `on` by one of these, as it does in a WHERE. None in a statement with a test that can fail,
+    /// which it could then run for other rows.
+    fn shared_tests(&mut self, on: &IdRef) -> Vec<IdRef> {
+        let mut found = Vec::new();
+        if !self.values.early {
+            return found;
+        }
+        for test in self.operands(on, "and") {
+            let branches = self.operands(&test, "or");
+            if branches.len() < 2 || !self.settled() {
+                continue;
+            }
+            let mut branches: Vec<Vec<(IdRef, Option<String>)>> = (branches.iter())
+                .map(|branch| {
+                    let tests = self.operands(branch, "and").into_iter();
+                    tests
+                        .map(|test| (test.clone(), self.words(&test)))
+                        .collect()
+                })
+                .collect();
+            let first = branches.remove(0);
+            found.extend((first.into_iter()).filter_map(|(test, words)| {
+                let words = Some(words?);
+                let holds = |branch: &Vec<_>| branch.iter().any(|(_, own)| *own == words);
+                branches.iter().all(holds).then_some(test)
+            }));
+        }
+        found
+    }
+    /// The operands of a chain of one operator, in their order.
+    fn operands(&self, id: &IdRef, operator: &str) -> Vec<IdRef> {
+        let (mut found, mut pending) = (Vec::new(), vec![id.clone()]);
+        while let Some(id) = pending.pop() {
+            match self.values.expression(&id) {
+                E::ProjectSQLBinary(b)
+                    if self.values.ast.get(b.expression).operator == operator =>
+                {
+                    pending.extend([b.right.clone(), b.left.clone()]);
+                }
+                _ => found.push(id),
+            }
+        }
+        found
+    }
+    /// Whether a test can run earlier in the statement, and no row fails it that did not: no test in it
+    /// can fail, of a filter, of a JOIN or of an `any(...)`, by itself or by a value that it reads, and
+    /// nor can a value of a relation that it reads beside its first rows. DuckDB looks up a key that is
+    /// tested for a constant by that constant in the other relations too: after a move it can compute
+    /// what it had left out.
+    fn settled(&self) -> bool {
+        *self.settled.get_or_init(|| {
+            let v = self.values;
+            let filters = v.plan.filters.iter().map(|filter| &filter.predicate);
+            let on = v.plan.joins.iter().filter_map(|join| join.on.as_ref());
+            let any = v.plan.expressions.iter().filter_map(|value| match value {
+                E::ProjectSQLAny(any) => Some(&any.predicate),
+                _ => None,
+            });
+            let mut reads = Vec::new();
+            let mut tests = filters.chain(on).chain(any);
+            tests.all(|test| {
+                self.certain(v.expression(test), &mut |port| {
+                    reads.push(port.clone());
+                    true
+                })
+            }) && self.sure(reads)
+                && self.sure_beside()
+        })
+    }
+    /// Whether the values of these ports cannot fail for a row that a test would leave out. An
+    /// aggregate and a window have computed theirs before any test of them.
+    fn sure(&self, mut open: Vec<IdRef>) -> bool {
+        let v = self.values;
+        let grouped: HashMap<_, _> = (v.plan.aggregate_projections.iter())
+            .map(|row| (&row.export, &row.input))
+            .collect();
+        let mut seen = HashSet::new();
+        while let Some(port) = open.pop() {
+            if !seen.insert(port.clone()) {
+                continue;
+            }
+            // The port of a `let` carries it too.
+            if let Some(value) = self.computed.get(&port) {
+                let certain = self.certain(v.expression(value), &mut |port| {
+                    open.push(port.clone());
+                    true
+                });
+                if !certain {
+                    return false;
+                }
+            } else if let Some(Owner::Key(key)) = v.owners.get(&port) {
+                open.push(key.input.clone());
+            } else if let Some(below) = v.carried.get(&port).or(grouped.get(&port).copied()) {
+                open.push(below.clone());
+            } else if let Some(result) = v.results.get(&port) {
+                open.push(result.source.clone());
+            } else if let Some(column) = v.plan.set_columns.iter().find(|c| c.output == port) {
+                open.extend(column.inputs.iter().cloned());
+            }
+        }
+        true
+    }
+    /// Whether no value can fail of a relation that the statement reads beside its first rows.
+    fn sure_beside(&self) -> bool {
+        let p = &self.values.plan;
+        let joined = (self.values.inputs.values()).filter(|input| input.ordinal > 0);
+        let joined: HashSet<_> = joined
+            .filter_map(|input| input.binding_use.as_ref())
+            .collect();
+        let mut readers: HashMap<&IdRef, usize> = HashMap::new();
+        let mut from: HashMap<&IdRef, Vec<&IdRef>> = HashMap::new();
+        for read in &p.input_uses {
+            *readers.entry(&read.producer).or_default() += 1;
+            if !joined.contains(&read.r#ref) {
+                from.entry(&read.consumer).or_default().push(&read.producer);
+            }
+        }
+        let nested = p.expression_block_uses.iter().map(|read| &read.producer);
+        for producer in nested.chain(p.collects.iter().map(|collect| &collect.producer)) {
+            *readers.entry(producer).or_default() += 1;
+        }
+        let mut first = HashSet::new();
+        let mut next = p.exports.first().map(|export| &export.owner);
+        while let Some(definition) = next {
+            first.insert(definition);
+            next = match from.get(definition).map(Vec::as_slice) {
+                Some([below]) if readers.get(below) == Some(&1) => Some(below),
+                _ => None,
+            };
+        }
+        let beside: HashSet<_> = (p.blocks.iter())
+            .filter(|block| !first.contains(&block.definition))
+            .map(|block| &block.r#ref)
+            .collect();
+        let call = |value: &E| match value {
+            E::ProjectSQLScalarCall(call) => CALLS.contains(&&*call.callee_symbol.name),
+            E::ProjectSQLAggregateArgumentCall(call) => CALLS.contains(&&*call.callee_symbol.name),
+            _ => false,
+        };
+        let aggregates = (p.aggregations.iter())
+            .filter(|aggregation| beside.contains(&aggregation.block))
+            .flat_map(|aggregation| &aggregation.aggregates);
+        let aggregates: HashSet<_> = aggregates.collect();
+        let ast = self.values.ast;
+        let mut values = (p.expressions.iter()).filter(|v| beside.contains(v.site().block()));
+        let mut totals = (p.aggregates.iter()).filter(|total| aggregates.contains(&total.r#ref));
+        let mut windows = (p.windows.iter()).filter(|w| !first.contains(&w.definition));
+        values.all(|value| self.sound(value) || call(value))
+            && totals.all(|total| COUNTS.contains(&&*aggregate_name(ast, total)))
+            && windows.all(|window| COUNTS.contains(&&*window.function.name))
+    }
+    fn holds_any(&self, test: &IdRef) -> bool {
+        let test = self.values.expression(test);
+        matches!(test, E::ProjectSQLAny(_))
+            || (_operands(self.values.ast, test).iter()).any(|part| self.holds_any(part))
+    }
+    /// Whether a test looks for given values. A range or a `!=` can keep most rows, and a stage with a
+    /// copy of these costs more than it saves.
+    fn finds_few(&self, test: &E) -> bool {
+        let ast = self.values.ast;
+        match test {
+            E::ProjectSQLComparison(c) => ast.get(c.expression).operator == "==",
+            E::ProjectSQLMembership(m) => !ast.get(m.expression).negated,
+            _ => false,
+        }
+    }
+    /// The SQL of a test.
+    fn words(&mut self, id: &IdRef) -> Option<String> {
+        let start = self.statement.code.len();
+        self.expression(id, 1)?;
+        let words = self.statement.code.drain(start..);
+        Some(words.map(|fragment| fragment.text.to_string()).collect())
+    }
+    /// The field of `left` that a later port shows.
+    fn field(
+        &self,
+        port: &IdRef,
+        left: &ProjectSQLJoinInput,
+        shown: &HashMap<IdRef, IdRef>,
+    ) -> Option<IdRef> {
+        let mut current = port;
+        for _ in 0..=self.values.carried.len() + self.values.results.len() {
+            if left.ports.contains(current) {
+                return Some(current.clone());
+            }
+            if let Some(field) = shown.get(current) {
+                return Some(field.clone());
+            }
+            let result = || {
+                self.values
+                    .results
+                    .get(current)
+                    .map(|result| &result.source)
+            };
+            current = self.values.carried.get(current).or_else(result)?;
+        }
+        None
+    }
+    /// Whether a test has a value for each row, from fields of it that `reads` takes: each operation
+    /// of it is `sound`, and it reads no query.
+    fn certain(&self, test: &E, reads: &mut dyn FnMut(&IdRef) -> bool) -> bool {
+        let v = self.values;
+        if !self.sound(test) {
+            return false;
+        }
+        if let Some(port) = test.port() {
+            return reads(port);
+        }
+        if let E::ProjectSQLAny(any) = test {
+            let table =
+                (self.target(&any.r#use)).is_some_and(|(target, _)| is_source_definition(target));
+            return table && self.certain(v.expression(&any.predicate), reads);
+        }
+        (_operands(v.ast, test).iter()).all(|id| self.certain(v.expression(id), &mut *reads))
+    }
+    /// Whether the operation of a value itself, and not of what it holds, cannot fail: it reads a
+    /// field or a constant, compares values of one type or tests them.
+    fn sound(&self, value: &E) -> bool {
+        let v = self.values;
+        let name = |id: &IdRef| &v.expression(id).value_type().resolved_type.name;
+        match value {
+            E::ProjectSQLLiteral(_)
+            | E::ProjectSQLBoundLiteral(_)
+            | E::ProjectSQLParameterRead(_)
+            | E::ProjectSQLReference(_)
+            | E::ProjectSQLJoinedReference(_)
+            | E::ProjectSQLMatchReference(_)
+            | E::ProjectSQLAnyReference(_)
+            | E::ProjectSQLResultReference(_)
+            | E::ProjectSQLWindowReference(_)
+            | E::ProjectSQLIsNull(_)
+            | E::ProjectSQLAny(_) => true,
+            E::ProjectSQLComparison(c) => name(&c.left) == name(&c.right),
+            E::ProjectSQLBetween(b) => {
+                name(&b.value) == name(&b.lower) && name(&b.value) == name(&b.upper)
+            }
+            E::ProjectSQLMembership(m) => {
+                (m.options.iter()).all(|option| name(option) == name(&m.value))
+            }
+            E::ProjectSQLUnary(u) => v.ast.get(u.expression).operator == "not",
+            E::ProjectSQLBinary(b) => {
+                matches!(v.ast.get(b.expression).operator.as_str(), "and" | "or")
+            }
+            _ => false,
+        }
+    }
+    /// The outputs of a JOIN. In the pass of the sizes, returns the column of each list's bytes.
+    fn join_outputs(&mut self, j: &ProjectSQLJoin) -> Option<Vec<String>> {
+        let p = &self.values.plan;
+        let id = &j.r#ref;
+        self.syntax(id, "SELECT ");
+        let (mut n, mut sizes) = (0, Vec::new());
         for key in &j.outputs {
             let port = p
                 .join_ports
@@ -1897,48 +4786,74 @@ impl Builder<'_> {
             }
             self.comma(id, n);
             n += 1;
-            self.column = Some(key.clone());
+            let at = self.statement.code.len();
             let mut shape = self.read(&port.source, key)?;
-            self.column = None;
             shape.nullable |= !port.nulling.is_empty();
             let name = format!("\"j{}\"", key.position);
             self.syntax(key, " AS ");
             self.part(key, "identifier", "label", name.as_str());
+            if self.sizes.is_some() && shape.list.is_some() {
+                sizes.push(self.list_size(key, at, &name, false)?);
+            }
             self.slots.insert(key.clone(), Slot { name, shape });
         }
-        self.stages.push(j.outputs.clone());
-        self.syntax(id, " FROM ");
-        self.relation(sources[0])?;
-        if asof {
-            self.syntax(id, " AS \"l\"");
-            self.asof(j, kind[0], (sources[0], sources[1]), &columns)?;
-        } else {
-            self.syntax(id, &format!(" AS \"l\" {} JOIN ", kind[0]));
-            self.relation(sources[1])?;
-            self.syntax(id, " AS \"r\"");
-            if let Some(on) = &j.on {
-                if kind[0] == "CROSS" {
-                    return None;
-                }
-                let fields = |arg: &IdRef| v.expression(arg).port();
-                for test in join_tests(v.ast, &v.plan, on)? {
-                    let a = fields(&test.left)?;
-                    let b = fields(&test.right)?;
-                    if !matches!(test.operator.as_str(), "==" | "same_value")
-                        || !(left.ports.contains(a) && right.ports.contains(b)
-                            || left.ports.contains(b) && right.ports.contains(a))
-                    {
-                        return None;
+        self.rows_only(id, n, false);
+        Some(sizes)
+    }
+    /// The JOIN of an Unnest: `unnest` in a SELECT list, which gives one row for each row of the
+    /// list. A LEFT one first takes the rows that `on` keeps, or one missing row for none. A
+    /// LATERAL join could find the rows of an equal list, whose zeros may have other signs.
+    fn unnest(&mut self, j: &ProjectSQLJoin, unnest: &ProjectSQLUnnest) -> Option<()> {
+        let v = self.values;
+        let id = &j.r#ref;
+        let (left, right) = (v.inputs.get(&j.inputs.0)?, v.inputs.get(&j.inputs.1)?);
+        let source = left.producer.as_ref().or(left.predecessor.as_ref())?;
+        let list = self.slot(&unnest.source)?.1.shape.list?;
+        for (i, (field, port)) in list.fields.iter().zip(&right.ports).enumerate() {
+            let Some(field) = field else { continue };
+            let slot = Slot {
+                name: element(field),
+                shape: field.shape.clone(),
+            };
+            self.slots.insert(port.clone(), slot);
+            (self.items).insert(port.clone(), (list.collect.clone(), i));
+        }
+        let table = format!("\"j{}\"", id.position);
+        self.cte(id, &table, vec![self.tables.get(source)?.clone()]);
+        self.statement.width = self.statement.width.max(j.outputs.len() as i64);
+        let sizes = self.join_outputs(j)?;
+        self.syntax(id, " FROM (SELECT *, unnest(");
+        // `on True` keeps every row.
+        let test = j.on.as_ref().filter(|on| {
+            !matches!(v.expression(on).expression(), Expr::LiteralExpr(literal)
+                if matches!(v.ast.get(literal).value, LiteralValue::Bool(true)))
+        });
+        match (j.kind.value(), test) {
+            ("left", test) => {
+                self.syntax(id, "coalesce(nullif(");
+                match test {
+                    Some(test) => self.kept(id, &unnest.source, test, 0)?,
+                    None => {
+                        self.read(&unnest.source, id)?;
                     }
                 }
-                self.syntax(id, " ON ");
-                if self.expression(on, 0)?.tag != "Bool" {
-                    return None;
-                }
-            } else if kind[0] != "CROSS" {
+                self.syntax(id, ", []), [NULL])");
+            }
+            ("inner" | "cross", _) => {
+                self.read(&unnest.source, id)?;
+            }
+            _ => return None,
+        }
+        self.syntax(id, ") AS \"x\" FROM ");
+        self.relation(source)?;
+        self.syntax(id, " AS \"l\") AS \"r\"");
+        if let Some(test) = test.filter(|_| j.kind.value() == "inner") {
+            self.syntax(id, " WHERE ");
+            if self.expression(test, 0)?.tag != "Bool" {
                 return None;
             }
         }
+        self.list_sizes(id, &table, &sizes, sizes.len() as i64, None)?;
         self.syntax(id, ")");
         self.tables.insert(id.clone(), table);
         Some(())
@@ -1970,7 +4885,7 @@ impl Builder<'_> {
             let (a, b) = (self.slot(e)?.1.shape, self.slot(r)?.1.shape);
             if !a.compatible(&b)
                 || data_column(&a.tag)
-                || (n == keys.len() && !matches!(a.tag.as_str(), "Date" | "Timestamp"))
+                || (n == keys.len() && !matches!(a.tag.as_str(), "Date" | "Timestamp" | "Instant"))
             {
                 return None;
             }
@@ -2079,7 +4994,6 @@ impl Builder<'_> {
         columns: &HashMap<IdRef, String>,
     ) -> Option<()> {
         let name = columns.get(field)?;
-        self.reads.push((self.column.clone(), field.clone()));
         self.part(owner, "identifier", "column", format!("\"{alias}\".{name}"));
         Some(())
     }
@@ -2101,10 +5015,7 @@ impl Builder<'_> {
         } else if !self.ctes.is_empty() {
             self.syntax(id, " ");
         }
-        // INTERSECT, EXCEPT and UNION DISTINCT compare every column; UNION ALL compares none.
-        let prunable = !last && body.kind == K::Union && body.quantifier == Q::All;
-        let columns: Vec<IdRef> = def.exports.iter().map(|out| out.r#ref.clone()).collect();
-        let mut shapes: Vec<Option<Shape>> = vec![None; columns.len()];
+        let mut shapes: Vec<Option<Shape>> = vec![None; def.exports.len()];
         self.statement.width = self.statement.width.max(def.exports.len() as i64);
         for _ in 2..body.operands.len() {
             self.syntax(id, "(");
@@ -2132,7 +5043,7 @@ impl Builder<'_> {
             self.syntax(key, "SELECT ");
             let mut written = 0;
             for (n, (input, out)) in op.fields.iter().zip(&def.exports).enumerate() {
-                if prunable && !self.writes(&out.r#ref) {
+                if !self.writes(&out.r#ref) {
                     continue;
                 }
                 let f = p
@@ -2141,14 +5052,45 @@ impl Builder<'_> {
                     .find(|f| f.r#ref == *input && f.operand == *key && f.position == n as i64)?;
                 self.comma(key, written);
                 written += 1;
-                self.column = prunable.then(|| out.r#ref.clone());
-                let mut shape = self.read(&f.binding.r#ref, input)?;
-                self.column = None;
-                if shape.tag != out.field.evidence.resolved_type.name || data_column(&shape.tag) {
+                let start = self.statement.code.len();
+                // An Int, or a Decimal of other places, in the type of its column (T4).
+                let column = out.field.evidence.resolved_type.digits.0;
+                let column = column.map(|own| (own.precision, own.scale));
+                // An operand that is only None there gives a NULL, which DuckDB types as the
+                // column of the others.
+                let mut shape = if untyped_none(&f.evidence) {
+                    self.part(input, "literal", "literal", "NULL");
+                    let mut none = Shape::new(&out.field.evidence.resolved_type.name, true);
+                    none.decimal = column;
+                    none
+                } else {
+                    self.read(&f.binding.r#ref, input)?
+                };
+                if column.map(|(_, scale)| scale) != shape.decimal.map(|(_, scale)| scale) {
+                    self.converted(input, start, &mut shape, column, "CAST(");
+                }
+                let compares = (body.kind, body.quantifier) != (K::Union, Q::All);
+                if shape.tag != out.field.evidence.resolved_type.name
+                    || shape.tag == COLLECTION
+                    || compares && unordered(&shape.tag)
+                {
                     return None;
+                }
+                if compares {
+                    self.one_zero(input, &shape);
                 }
                 match shapes.get_mut(n)? {
                     Some(current) => {
+                        // Decimals of one scale take the size of the widest, as DuckDB types them.
+                        if let (Some((own, scale)), Some((other, same))) =
+                            (current.decimal, shape.decimal)
+                            && scale == same
+                        {
+                            (current.units, shape.units) =
+                                (current.units(scale), shape.units(scale));
+                            current.decimal = Some((own.max(other), scale));
+                            shape.decimal = current.decimal;
+                        }
                         if !current.compatible(&shape) {
                             return None;
                         }
@@ -2157,6 +5099,7 @@ impl Builder<'_> {
                             K::Except => current.nullable,
                             K::Intersect => current.nullable && shape.nullable,
                         };
+                        current.units = hull([&*current, &shape]);
                         current.bounds = current
                             .bounds
                             .zip(shape.bounds)
@@ -2176,17 +5119,27 @@ impl Builder<'_> {
                 };
                 self.part(input, "identifier", "label", label);
             }
+            self.rows_only(key, written, false);
             self.syntax(key, " FROM ");
             self.relation(&op.producer)?;
             if i > 0 && i + 1 < body.operands.len() {
                 self.syntax(id, ")");
             }
         }
+        // No set operation keeps more rows than all of its operands hold.
+        let mut rows = Some(0_i128);
+        for op in p.set_operands.iter().filter(|o| o.body == *id) {
+            let operand = self.rows.get(&op.producer);
+            rows = rows.and_then(|rows| rows.checked_add(*operand?));
+        }
+        self.rows.extend(rows.map(|rows| (def.r#ref.clone(), rows)));
+        let mut selected = Vec::new();
         for ((out, key), shape) in def.exports.iter().zip(&body.columns).zip(shapes) {
             // A column that the second pass drops has no shape.
             let Some(shape) = shape else {
                 continue;
             };
+            selected.push(key.clone());
             if last {
                 self.statement.columns.push(OutputColumn {
                     shape,
@@ -2204,10 +5157,7 @@ impl Builder<'_> {
                 );
             }
         }
-        self.boundaries(&def.r#ref, &body.columns, &columns)?;
-        if prunable {
-            self.stages.push(columns);
-        }
+        self.boundaries(&def.r#ref, &selected)?;
         if !last {
             self.syntax(id, ")");
             self.tables.insert(def.r#ref.clone(), table);
@@ -2225,15 +5175,23 @@ impl Builder<'_> {
             edge.edge.column,
         ))
     }
-    fn subquery(&mut self, key: &IdRef, member: bool) -> Option<Shape> {
+    /// The one column of a relation read; `member` is the value that an `in` looks for there.
+    fn subquery(&mut self, key: &IdRef, member: Option<&Shape>) -> Option<Shape> {
         let (target, index) = self.target(key)?;
-        if member && target.exports.len() != 1 {
+        if member.is_some() && target.exports.len() != 1 {
             return None;
         }
         let export = target.exports.get(index? as usize)?.r#ref.clone();
         let producer = target.r#ref.clone();
         self.syntax(key, "(SELECT ");
+        let start = self.statement.code.len();
         let mut shape = self.read(&export, key)?;
+        if let Some(scale) =
+            member.and_then(|value| apart(&self.values.decimal_rules, value, &shape))
+        {
+            let end = self.statement.code.len();
+            self.split(key, &[(start..end, shape.clone())], scale);
+        }
         self.syntax(key, " FROM ");
         self.relation(&producer)?;
         self.syntax(key, ")");
@@ -2244,14 +5202,16 @@ impl Builder<'_> {
         &mut self,
         b: &ProjectSQLSelectBlock,
         def: &ProjectSQLDefinition,
-        last: bool,
+        place: Place,
     ) -> Option<()> {
         let v = self.values;
         let p = &v.plan;
         let id = &b.r#ref;
+        let last = matches!(place, Place::Last);
+        let outer = std::mem::take(&mut self.arguments);
         let projection = b.kind.value() == "projection";
         let name = format!("\"p{}\"", id.position);
-        let from = if let Some(input) = p
+        let mut from = if let Some(input) = p
             .input_uses
             .iter()
             .find(|i| i.r#ref == b.predecessor && i.consumer == def.r#ref)
@@ -2260,19 +5220,68 @@ impl Builder<'_> {
         } else {
             &b.predecessor
         };
-        if !last {
-            // Above an inlined `row_number() = 1` DuckDB reads the table a second time and joins
-            // it to the kept rows, which is dearer when most rows are kept: its own name keeps
-            // the fence of the stage that numbers.
-            let numbers = self
-                .values
-                .plan
-                .windows
-                .iter()
-                .any(|w| w.block == b.r#ref && w.function.name == "row_number");
-            self.cte(id, &name, if numbers { vec![name.clone()] } else { vec![] });
-        } else if !self.ctes.is_empty() {
-            self.syntax(id, " ");
+        // The value of a `let` is written before its stage, whose place depends on it.
+        let mut value = None;
+        let mut early = None;
+        // The column that tells the rows that later conditions keep, for the values that can fail.
+        let mut held = None;
+        if let Some(l) = self.own_let(b).filter(|_| self.keep.is_some()) {
+            let start = self.statement.code.len();
+            let moved = self.moved.iter().position(|(_, port)| *port == l.port);
+            let shape = match moved.map(|at| self.moved.remove(at)) {
+                Some((_, port)) => self.read(&port, &l.r#ref)?,
+                None => self.stage_value(b, from, &l.port)?,
+            };
+            let mut code = self.statement.code.split_off(start);
+            let tests = match fails(&code) && !matches!(place, Place::Inside(_)) {
+                true => self.late_tests(b, def)?,
+                false => Late::default(),
+            };
+            // The conditions of the query itself stand in the SELECT of the value, where they can.
+            let own =
+                tests.held.is_empty() && !tests.is_later && (can_fail(&code) || !tests.is_empty());
+            let own = own.then(|| self.early_filter(b, &place));
+            if let Some((filter, lets)) = own.flatten() {
+                self.passed.clear();
+                for l in lets {
+                    self.early_let(l, from)?;
+                    from = &l.port;
+                    if self.selects(from) {
+                        self.moved.push((def.r#ref.clone(), from.clone()));
+                    }
+                }
+                early = Some(filter);
+            } else if !tests.is_empty() {
+                let column = self.hold(id, &tests, from)?;
+                from = id;
+                if let Some(column) = column {
+                    code = self.where_held(id, &column, code);
+                }
+            }
+            value = Some((l.port.clone(), code, shape));
+        } else if projection
+            && self.keep.is_some()
+            && !matches!(place, Place::Inside(_))
+            && self.projects_failing(b)?
+        {
+            let tests = self.late_tests(b, def)?;
+            if !tests.is_empty() {
+                held = self.hold(id, &tests, from)?;
+                from = id;
+            }
+        }
+        match place {
+            Place::Stage => {
+                // Above an inlined `row_number() = 1` DuckDB reads the table a second time and joins
+                // it to the kept rows, which is dearer when most rows are kept: its own name keeps
+                // the fence of the stage that numbers.
+                let numbers = (p.windows.iter()).any(|w| {
+                    w.block == *id && w.function.name == "row_number" && self.writes(&w.result)
+                });
+                self.cte(id, &name, if numbers { vec![name.clone()] } else { vec![] });
+            }
+            Place::Last if !self.ctes.is_empty() => self.syntax(id, " "),
+            _ => {}
         }
         self.part(id, "syntax", "select", "SELECT ");
         let boundaries: Vec<_> = p
@@ -2281,35 +5290,65 @@ impl Builder<'_> {
             .filter(|b| b.definition == def.r#ref)
             .collect();
         let distinct = boundaries.iter().find(|b| b.kind.value() == "distinct");
+        let mut repeats = None;
         if projection && let Some(d) = distinct {
+            repeats = Some(self.statement.code.len());
             self.part(&d.r#ref, "syntax", "distinct", "DISTINCT ");
         }
-        let mut selected = Vec::new();
+        let (mut selected, mut shown) = (Vec::new(), Vec::new());
+        let (mut sizes, mut collects) = (Vec::new(), false);
         self.statement.width = self
             .statement
             .width
             .max(b.exports.len().max(b.inputs.len()) as i64);
-        // DISTINCT reads every column of its stage.
-        let prunable = !last && !(projection && distinct.is_some());
         let mut written = 0;
         for (i, out) in b.exports.iter().enumerate() {
-            if prunable && !self.writes(out) {
+            if !self.selects(out) {
                 continue;
             }
             self.comma(id, written);
             written += 1;
-            self.column = prunable.then(|| out.clone());
-            let (shape, label) = if projection {
+            let at = self.statement.code.len();
+            let (shape, label, read) = if projection {
                 let export = def.exports.get(i)?;
                 if export.r#ref != *out {
                     return None;
                 }
-                let col = self.projection(out)?;
+                let mut col = self.projection(out)?;
+                if let Some(column) = &held
+                    && fails(&self.statement.code[at..])
+                {
+                    let code = self.statement.code.split_off(at);
+                    let code = self.where_held(id, column, code);
+                    self.statement.code.extend(code);
+                }
+                // An equality of the `on` of an INNER JOIN keeps no NULL of the fields it compares.
+                col.shape.nullable &=
+                    export.field.effective_nullability != ProjectRowFieldNullability::NonNull;
                 let shape = col.shape.clone();
-                if shape.tag != export.field.evidence.resolved_type.name
+                let read = match &self.statement.code[at..] {
+                    [column] if column.role == "column" => Some(column.text.to_string()),
+                    _ => None,
+                };
+                let expected = &export.field.evidence.resolved_type;
+                if shape.list.is_some() != expected.nested.is_some()
+                    || shape.list.is_none()
+                        && shape.tag != expected.name
+                        && expected.kind != ProjectResolvedTypeKind::Unknown
                     || (shape.tag == "Decimal") != shape.decimal.is_some()
                 {
                     return None;
+                }
+                if distinct.is_some() {
+                    if shape.list.is_none() && unordered(&shape.tag) {
+                        let row = p.projections.iter().find(|row| row.export == *out);
+                        let site = row.and_then(|row| projection_site_span(v.ast, &row.site));
+                        return self.within(7.0, &col.projection, site, |_| None);
+                    }
+                    self.one_zero(out, &shape);
+                }
+                if last || distinct.is_some() {
+                    self.whole(&shape);
                 }
                 selected.push(col.projection.clone());
                 if last {
@@ -2322,65 +5361,794 @@ impl Builder<'_> {
                     } else {
                         format!("\"e{}\"", out.position)
                     },
+                    read,
                 )
             } else {
-                (self.stage_value(b, out)?, format!("\"f{}\"", out.position))
+                let shape = match value.take_if(|(port, ..)| port == out) {
+                    Some((_, code, shape)) => {
+                        self.statement.code.extend(code);
+                        shape
+                    }
+                    None => self.stage_value(b, from, out)?,
+                };
+                (shape, format!("\"f{}\"", out.position), None)
             };
-            self.column = None;
+            let float = (shape.tag == "Float").then(|| self.statement.code[at..].to_vec());
             self.syntax(out, " AS ");
             self.part(out, "identifier", "label", label.as_str());
+            if self.sizes.is_some() && shape.list.is_some() {
+                collects |= !self.size.is_empty();
+                sizes.push(self.list_size(out, at, &label, b.kind.value() == "aggregate")?);
+            }
+            shown.push((label.clone(), read, float));
             self.slots.insert(out.clone(), Slot { name: label, shape });
         }
-        if prunable {
-            self.stages.push(b.exports.clone());
+        if collects && let Some((_, _, joined)) = self.ctes.last_mut() {
+            // A size statement reads the stage before this one for the list and again for the
+            // bytes: inlined, each more stage that collects would double the work. Any other
+            // stage has the fence of the emitted statement, or a row that a later query leaves
+            // out could take memory or fail here and not there.
+            joined.push(name.clone());
+        }
+        let moved = self.moved.clone();
+        for (_, port) in moved.iter().filter(|(own, _)| *own == def.r#ref) {
+            self.comma(id, written);
+            written += 1;
+            self.read(port, id)?;
+            self.syntax(id, " AS ");
+            let label = format!("\"f{}\"", port.position);
+            self.part(id, "identifier", "label", label);
+        }
+        self.rows_only(id, written, b.kind.value() == "aggregate");
+        if projection && p.collects.iter().any(|c| c.producer == def.r#ref) {
+            let inside = matches!(place, Place::Inside(_));
+            self.collected_order(&def.r#ref, &selected, &shown, inside)?;
         }
         self.syntax(id, " FROM ");
-        self.relation(from)?;
-        self.syntax(from, " AS \"r\"");
-        let filter = matches!(b.kind.value(), "where" | "satisfying" | "qualify");
-        if filter {
-            use pietto_plan::py::ProjectSQLExpressionSiteOrProjectSQLJoinedSiteEtceee0e2 as Site;
-            let mut matches = p.filters.iter().filter(|f| match &f.site {
-                Site::ProjectSQLExpressionSite(s) => s.block == *id,
-                Site::ProjectSQLQualifySite(s) => s.block == *id,
-                Site::ProjectSQLAggregateSite(s) => s.block == *id,
-                Site::ProjectSQLJoinedSite(s) => s.block == *id,
-            });
-            let f = matches.next()?;
-            if matches.next().is_some() {
-                return None;
+        let alias = format!(" AS \"{}\"", self.alias);
+        let arguments = std::mem::replace(&mut self.arguments, outer);
+        for (i, (name, argument)) in arguments.iter().enumerate() {
+            // Two reads of a Float ask for its sign.
+            if arguments[..i].iter().any(|(known, _)| known == name) {
+                continue;
             }
-            self.part(&f.r#ref, "syntax", "where", " WHERE ");
-            self.within(8.0, &f.r#ref, filter_site_span(v.ast, f), |s| {
-                (s.expression(&f.predicate, 0)?.tag == "Bool").then_some(())
-            })?;
+            self.syntax(id, if i == 0 { "(SELECT *, " } else { ", " });
+            self.copy(argument);
+            self.syntax(id, " AS ");
+            self.part(id, "identifier", "label", name.as_str());
+        }
+        if !arguments.is_empty() {
+            self.syntax(id, " FROM ");
+        }
+        if let Place::Inside(Some(before)) = &place {
+            self.copy(before);
+        } else {
+            self.relation(from)?;
+        }
+        if !arguments.is_empty() {
+            self.syntax(from, &format!("{alias})"));
+        }
+        self.syntax(from, &alias);
+        if let Some(filter) = early {
+            // The condition reads the stage before, not the columns of this one.
+            let own = b.exports.iter();
+            let own = Vec::from_iter(own.filter_map(|out| self.slots.remove_entry(out)));
+            self.filter(&filter)?;
+            self.slots.extend(own);
+            self.filtered.insert(filter);
+        }
+        if matches!(b.kind.value(), "where" | "satisfying" | "qualify")
+            && !self.filtered.contains(id)
+        {
+            self.filter(id)?;
         }
         for a in p.aggregations.iter().filter(|a| a.block == *id) {
+            let sets = &a.sets[..];
+            let (open, apart) = sets_spelling(a.keys.len(), sets);
             for (i, key) in a.keys.iter().enumerate() {
                 if i == 0 {
                     self.syntax(id, " GROUP BY ");
-                } else {
+                    if !sets.is_empty() {
+                        self.syntax(id, open);
+                    }
+                } else if sets.is_empty() || !apart {
                     self.syntax(id, ", ");
                 }
                 let k = p.group_keys.iter().find(|k| k.r#ref == *key)?;
+                let at = self.statement.code.len();
                 self.within(7.2, key, group_key_site(v.ast, k), |s| {
-                    (!data_column(&s.read(&k.input, key)?.tag)).then_some(())
+                    let shape = s.read(&k.input, key)?;
+                    s.whole(&shape);
+                    (shape.list.is_some() || !unordered(&shape.tag)).then_some(())
                 })?;
+                if !sets.is_empty() && apart {
+                    self.statement.code.truncate(at);
+                }
+            }
+            for (i, set) in sets.iter().enumerate().filter(|_| apart) {
+                self.syntax(id, if i == 0 { "(" } else { ", (" });
+                for (i, place) in set.iter().enumerate() {
+                    self.comma(id, i);
+                    let key = a.keys.get(*place)?;
+                    let k = p.group_keys.iter().find(|k| k.r#ref == *key)?;
+                    self.read(&k.input, key)?;
+                }
+                self.syntax(id, ")");
+            }
+            if !sets.is_empty() {
+                self.syntax(id, ")");
             }
         }
-        if projection {
-            self.boundaries(&def.r#ref, &selected, &b.exports)?;
+        // A stage that only reads one list on holds no more of it than the stage before.
+        if collects || sizes.len() > 1 {
+            let carried = if collects { 0 } else { sizes.len() as i64 };
+            self.list_sizes(id, &name, &sizes, carried, repeats)?;
         }
-        if !last {
+        if projection {
+            self.boundaries(&def.r#ref, &selected)?;
+        }
+        if matches!(place, Place::Stage) {
             self.syntax(id, ")");
         }
+        let stage = p.aggregations.iter().find(|a| a.block == *id);
+        let sets = stage.map_or(&[][..], |stage| &stage.sets);
+        if matches!(place, Place::Stage) && self.joined.contains(from) {
+            let bare = shown.iter().all(|(_, read, _)| read.is_some());
+            if projection && boundaries.is_empty() && bare {
+                self.joined.insert(def.r#ref.clone());
+            } else if b.kind.value() == "where" {
+                self.joined.insert(id.clone());
+            }
+        }
+        let rows = (self.rows.get(from)).map(|rows| grouping::most_groups(sets, *rows));
+        self.rows.extend(rows.map(|rows| (id.clone(), rows)));
         self.tables.insert(id.clone(), name.clone());
         if projection {
+            self.rows.extend(rows.map(|rows| (def.r#ref.clone(), rows)));
             self.tables.insert(def.r#ref.clone(), name);
         }
         Some(())
     }
-    fn boundaries(&mut self, def: &IdRef, selected: &[IdRef], columns: &[IdRef]) -> Option<()> {
+    /// The SQL of a value, which stands nowhere yet.
+    fn apart(&mut self, id: &IdRef) -> Option<Vec<Fragment>> {
+        let start = self.statement.code.len();
+        self.expression(id, 1)?;
+        Some(self.statement.code.split_off(start))
+    }
+    /// A condition. DuckDB tests one that reads another relation after one that can fail, whose value it
+    /// then computes for a row that the first removes. So the first stands in a CASE around it, beside
+    /// those that only compare fields, which can still come first.
+    fn condition(&mut self, id: &IdRef, depth: usize) -> Option<Shape> {
+        let tests = self.operands(id, "and");
+        if !self.is_ordered(&tests)? {
+            return self.expression(id, depth);
+        }
+        self.ordered(id, &tests)
+    }
+    /// Whether DuckDB would test one of these that can fail before one that reads another relation.
+    fn is_ordered(&mut self, tests: &[IdRef]) -> Option<bool> {
+        if self.probing || tests.len() < 2 {
+            return Some(false);
+        }
+        let mut reads = false;
+        for test in tests {
+            self.probing = true;
+            let code = self.apart(test);
+            self.probing = false;
+            let code = code?;
+            if reads && fails(&code) {
+                return Some(true);
+            }
+            reads |= reads_query(&code);
+        }
+        Some(false)
+    }
+    /// The conjuncts of a condition that no earlier stage tests in its place.
+    fn rest(&self, predicate: &IdRef) -> Vec<IdRef> {
+        let mut tests = self.operands(predicate, "and");
+        tests.retain(|test| !self.early.contains(test));
+        tests
+    }
+    fn all_of(&mut self, id: &IdRef, tests: &[IdRef]) -> Option<Shape> {
+        if self.is_ordered(tests)? {
+            return self.ordered(id, tests);
+        }
+        for (i, test) in tests.iter().enumerate() {
+            if i > 0 {
+                self.syntax(id, " AND ");
+            }
+            if self.expression(test, 1)?.tag != "Bool" {
+                return None;
+            }
+        }
+        Some(Shape::new("Bool", true))
+    }
+    fn ordered(&mut self, id: &IdRef, tests: &[IdRef]) -> Option<Shape> {
+        for test in tests {
+            if self.is_plain(test) {
+                self.expression(test, 1)?;
+                self.syntax(id, " AND ");
+            }
+        }
+        self.in_order(id, tests, false)?;
+        Some(Shape::new("Bool", true))
+    }
+    /// All of `tests`, each that can fail in a CASE of those before it. `tried`: in a TRY where that takes
+    /// it, for a row that an earlier condition removes: it is NULL for one that fails the test, but
+    /// reads no relation and has no error of Pietto's in it.
+    fn in_order(&mut self, owner: &IdRef, tests: &[IdRef], tried: bool) -> Option<()> {
+        let start = self.statement.code.len();
+        for (i, test) in tests.iter().enumerate() {
+            let mut own = self.apart(test)?;
+            if tried && fails(&own) && takes_try(&own) {
+                let at = self.statement.code.len();
+                self.syntax(owner, "TRY(");
+                self.statement.code.extend(own);
+                self.syntax(owner, ")");
+                own = self.statement.code.split_off(at);
+            } else if i > 0 && fails(&own) {
+                let before = self.statement.code.split_off(start);
+                self.syntax(owner, "CASE WHEN ");
+                self.statement.code.extend(before);
+                self.syntax(owner, " THEN ");
+                self.statement.code.extend(own);
+                self.syntax(owner, " END");
+                continue;
+            }
+            if i > 0 {
+                self.syntax(owner, " AND ");
+            }
+            self.statement.code.extend(own);
+        }
+        Some(())
+    }
+    /// Whether a test only compares fields of the row.
+    fn is_plain(&self, test: &IdRef) -> bool {
+        let mut pending = vec![test.clone()];
+        while let Some(id) = pending.pop() {
+            if matches!(self.values.expression(&id), E::ProjectSQLAny(_)) {
+                return false;
+            }
+            pending.extend(self.parts(&id));
+        }
+        self.certain(self.values.expression(test), &mut |_| true)
+    }
+    fn parts(&self, id: &IdRef) -> impl Iterator<Item = IdRef> {
+        let operands = self.values.plan.operands.iter();
+        let test = match self.values.expression(id) {
+            E::ProjectSQLAny(any) => Some(any.predicate.clone()),
+            _ => None,
+        };
+        (operands
+            .filter(|o| o.parent == *id)
+            .map(|o| o.child.clone()))
+        .chain(test)
+    }
+    /// The conditions of later stages that hold for each row of the stage `b` that the statement
+    /// shows, and that read what the stage reads. DuckDB can compute a value of `b` that can fail before
+    /// one that can fail itself or that reads another relation; there are none where it does not.
+    fn late_tests(
+        &mut self,
+        b: &ProjectSQLSelectBlock,
+        def: &ProjectSQLDefinition,
+    ) -> Option<Late> {
+        // Two reads of a relation share a slot. Only one passes through this stage's input.
+        let inputs = b.inputs.iter().filter(|port| self.slot(port).is_some());
+        let inputs: HashSet<_> = inputs.cloned().collect();
+        let (mut found, mut is_late, mut is_next) = (Late::default(), false, true);
+        let (later, is_whole) = self.later_conditions(b, def);
+        if !later.is_empty() && self.passed.is_empty() {
+            let p = &self.values.plan;
+            let rows = p.projections.iter().filter_map(|row| {
+                let read = self.values.expression(&row.expression).port()?;
+                Some((row.export.clone(), read.clone()))
+            });
+            let groups = p.aggregate_projections.iter();
+            let groups = groups.map(|row| (row.export.clone(), row.input.clone()));
+            let windows = p.window_projections.iter();
+            let windows = windows.map(|row| (row.export.clone(), row.input.clone()));
+            self.passed = rows.chain(groups).chain(windows).collect();
+        }
+        let mut unwritten = Vec::new();
+        let tests: Vec<_> = (later.into_iter())
+            .map(|(test, after)| {
+                let mut reads = Vec::new();
+                let is_known = self.reads_only(&test, &inputs, &mut reads);
+                let is_written = reads.is_empty();
+                unwritten.append(&mut reads);
+                (test, after, is_known, is_known && is_written)
+            })
+            .collect();
+        let first = unwritten.into_iter().map(|read| (def.r#ref.clone(), read));
+        self.wanted.extend(first);
+        // DuckDB takes a condition on the value itself down to one that can fail, and tests either first.
+        let is_free = is_whole && tests.iter().all(|(_, _, is_known, _)| *is_known);
+        for (test, after, _, is_usable) in tests {
+            // No row is gone between the stage and the test but by the tests before it.
+            is_next &= is_usable && after <= After::Query;
+            if !is_usable {
+                continue;
+            }
+            let code = self.apart(&test)?;
+            let is_plain = self.is_plain(&test);
+            if after == After::Asof || !is_plain {
+                is_late = true;
+                found.is_later |= after > After::Own;
+            }
+            // To DuckDB, any that calculates can fail.
+            // Even a non-failing IN or ANY beside a let can run after the reader's
+            // condition on that let. Have the CASE ask the test before computing it.
+            let beside = after == After::Own && !is_free;
+            let is_sure = is_plain || !beside && reads_query(&code) && !fails(&code);
+            if is_sure || is_free && (is_next || !fails(&code)) {
+                found.early.push(test);
+            } else if is_next || takes_try(&code) {
+                found.held.push(test);
+            }
+        }
+        if !is_late {
+            found = Late::default();
+        }
+        if found.is_empty() {
+            self.passed.clear();
+        }
+        Some(found)
+    }
+    /// Whether a test reads no field of its row but these, by the ports that hold them. `unwritten` takes
+    /// the relations that it reads and that the statement does not have yet.
+    fn reads_only(
+        &self,
+        test: &IdRef,
+        inputs: &HashSet<IdRef>,
+        unwritten: &mut Vec<IdRef>,
+    ) -> bool {
+        let mut pending = vec![test.clone()];
+        while let Some(id) = pending.pop() {
+            let expression = self.values.expression(&id);
+            let read = match expression {
+                E::ProjectSQLAny(e) => Some(&e.r#use),
+                E::ProjectSQLRelationExists(e) => Some(&e.r#use),
+                E::ProjectSQLRelationScalar(e) => Some(&e.r#use),
+                E::ProjectSQLRelationMembership(e) => Some(&e.r#use),
+                _ => None,
+            };
+            if let Some((read, _)) = read.and_then(|read| self.target(read))
+                && !self.tables.contains_key(&read.r#ref)
+            {
+                unwritten.push(read.r#ref.clone());
+            }
+            match expression {
+                E::ProjectSQLAnyReference(field) if field.port.is_none() => {}
+                E::ProjectSQLCapturedField(_) => return false,
+                _ => match expression.port() {
+                    Some(port) => {
+                        if !self.carried_ports(port).any(|p| inputs.contains(p)) {
+                            return false;
+                        }
+                    }
+                    None => pending.extend(self.parts(&id)),
+                },
+            }
+        }
+        true
+    }
+    /// The conditions after the stage `b` of `def`, down to one whose rows are no longer those of `b`:
+    /// groups, windows, a `distinct`, a `limit`, a set, a relation that is read twice or whose row an
+    /// outer JOIN can leave out. With them, whether they are all that the statement has.
+    fn later_conditions(
+        &self,
+        b: &ProjectSQLSelectBlock,
+        def: &ProjectSQLDefinition,
+    ) -> (Vec<(IdRef, After)>, bool) {
+        let v = self.values;
+        let p = &v.plan;
+        let (mut place, mut is_whole) = (After::Own, true);
+        let (mut found, mut definition, mut start) = (Vec::new(), &def.r#ref, Some(&b.r#ref));
+        loop {
+            let blocks = (p.blocks.iter()).filter(|block| block.definition == *definition);
+            let after = blocks.skip_while(|block| start.is_some_and(|start| block.r#ref != *start));
+            for block in after.skip(usize::from(start.is_some())) {
+                match block.kind.value() {
+                    "where" => {
+                        // A let can drop columns after filtering. Across a JOIN the other input
+                        // may have applied the filter, so this input still needs its own guard.
+                        let same_path = place < After::Join;
+                        if same_path && self.filtered.contains(&block.r#ref) {
+                            continue;
+                        }
+                        let filter = filter_of(p, &block.r#ref);
+                        let tests = filter.iter().flat_map(|f| {
+                            if same_path {
+                                self.rest(&f.predicate)
+                            } else {
+                                self.operands(&f.predicate, "and")
+                            }
+                        });
+                        found.extend(tests.map(|test| (test, place)));
+                    }
+                    "let" | "projection" => {}
+                    _ => return (found, false),
+                }
+            }
+            // A subquery's predicate can be the only reader, with no input use.
+            if (p.expression_block_uses.iter()).any(|u| u.producer == *definition) {
+                return (found, false);
+            }
+            let uses = p.input_uses.iter().filter(|i| i.producer == *definition);
+            let input = match uses.collect::<Vec<_>>()[..] {
+                [] => return (found, is_whole),
+                [input] => input,
+                _ => return (found, false),
+            };
+            let consumer = &input.consumer;
+            let ends = p
+                .result_boundaries
+                .iter()
+                .any(|b| b.definition == *definition)
+                || p.set_bodies.iter().any(|set| set.definition == *consumer)
+                || p.unnests
+                    .iter()
+                    .any(|unnest| unnest.definition == *consumer)
+                || p.collects
+                    .iter()
+                    .any(|c| c.producer == *definition || c.producer == *consumer);
+            let joins = p.joins.iter().filter(|j| j.definition == *consumer);
+            let is_asof = |j: &ProjectSQLJoin| v.ast.get(j.source.source.r#use.clause).asof;
+            // A LEFT or an asof JOIN keeps or drops a row of an earlier input as it is.
+            let (outer, inner): (Vec<_>, Vec<_>) = (joins.map(|j| &**j))
+                .partition(|j| is_asof(j) || !matches!(j.kind.value(), "inner" | "cross"));
+            let loses = |j: &&ProjectSQLJoin| {
+                let joined = v.inputs.get(&j.inputs.1);
+                joined.is_none_or(|joined| joined.binding_use.as_ref() == Some(&input.r#ref))
+                    || !matches!(j.kind.value(), "inner" | "left")
+            };
+            if ends || outer.iter().any(loses) {
+                return (found, false);
+            }
+            is_whole &= outer.is_empty();
+            place = place.max(match (&outer[..], &inner[..]) {
+                ([], []) => After::Query,
+                (outer, _) if outer.iter().any(|j| is_asof(j)) => After::Asof,
+                _ => After::Join,
+            });
+            (definition, start) = (consumer, None);
+            let on = inner.into_iter().filter_map(|j| j.on.as_ref());
+            let tests = on.flat_map(|on| self.operands(on, "and"));
+            found.extend(tests.map(|test| (test, place)));
+        }
+    }
+    /// Whether an output of the projection `b` holds an operation that can fail.
+    fn projects_failing(&mut self, b: &ProjectSQLSelectBlock) -> Option<bool> {
+        for out in &b.exports {
+            let start = self.statement.code.len();
+            if self.selects(out) {
+                self.projection(out)?;
+            }
+            if fails(&self.statement.code.split_off(start)) {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+    /// Writes a stage with the rows of `from` that the early conditions keep, under the ref `id`, and
+    /// gives its last column, which tells whether the others hold.
+    fn hold(&mut self, id: &IdRef, late: &Late, from: &IdRef) -> Option<Option<String>> {
+        let [table, column] = ["h", "held"].map(|name| format!("\"{name}{}\"", id.position));
+        self.cte(id, &table, vec![]);
+        self.part(id, "syntax", "select", "SELECT ");
+        self.syntax(id, "*");
+        if !late.held.is_empty() {
+            self.syntax(id, ", (");
+            self.in_order(id, &late.held, true)?;
+            self.syntax(id, ") IS TRUE AS ");
+            self.part(id, "identifier", "label", column.as_str());
+        }
+        // A moved ANY can run on the whole source before the join removes rows.
+        // Keep it above the join and below the value, only over safe inputs and tests.
+        let joined = self.joined.contains(from)
+            && late.is_later
+            && late.held.is_empty()
+            && late.early.iter().any(|test| self.holds_any(test))
+            && self.settled();
+        self.syntax(id, " FROM ");
+        if joined {
+            self.syntax(id, "(SELECT * FROM ");
+        }
+        self.relation(from)?;
+        if joined {
+            self.syntax(id, " OFFSET 0)");
+        }
+        self.syntax(from, &format!(" AS \"{}\"", self.alias));
+        if !late.early.is_empty() {
+            self.part(id, "syntax", "where", " WHERE ");
+            self.all_of(id, &late.early)?;
+        }
+        self.passed.clear();
+        self.syntax(id, ")");
+        // The later stage has those conditions no more.
+        self.early.extend(late.early.iter().cloned());
+        let filters = self.values.plan.filters.iter();
+        let moved = filters.filter(|f| self.rest(&f.predicate).is_empty());
+        let moved: Vec<_> = moved.map(|f| filter_block(f).clone()).collect();
+        self.filtered.extend(moved);
+        let rows = self.rows.get(from).copied();
+        self.rows.extend(rows.map(|rows| (id.clone(), rows)));
+        self.tables.insert(id.clone(), table);
+        Some((!late.held.is_empty()).then_some(column))
+    }
+    /// A value that is computed only where the column of `hold` says so.
+    fn where_held(&mut self, id: &IdRef, column: &str, value: Vec<Fragment>) -> Vec<Fragment> {
+        let start = self.statement.code.len();
+        self.syntax(id, "CASE WHEN ");
+        self.part(id, "identifier", "column", column);
+        self.syntax(id, " THEN ");
+        self.statement.code.extend(value);
+        self.syntax(id, " END");
+        self.statement.code.split_off(start)
+    }
+    /// The condition of the filter stage `id`.
+    fn filter(&mut self, id: &IdRef) -> Option<()> {
+        let v = self.values;
+        let p = &v.plan;
+        let f = filter_of(p, id)?;
+        self.part(&f.r#ref, "syntax", "where", " WHERE ");
+        // A let's rows equal a field of the outer row. DuckDB takes this JOIN away and builds the
+        // list of every group that it reads, unless the filter also tests the field alone. That
+        // is worth its time where the outer rows are not all those of a table.
+        let captured = (conjuncts(v.ast, p, &f.predicate)?.into_iter())
+            .filter_map(|test| match test {
+                E::ProjectSQLComparison(c) if v.ast.get(c.expression).operator == "==" => {
+                    Some([&c.left, &c.right])
+                }
+                _ => None,
+            })
+            .flatten()
+            .find(|side| match v.expression(side) {
+                E::ProjectSQLCapturedField(c) => (self.captured_port(c))
+                    .and_then(|port| self.slot(port))
+                    .is_some_and(|(_, slot)| !slot.name.starts_with("\"c")),
+                _ => false,
+            });
+        self.within(8.0, &f.r#ref, filter_site_span(v.ast, f), |s| {
+            let rest = s.rest(&f.predicate);
+            let tested = if rest.len() == s.operands(&f.predicate, "and").len() {
+                s.condition(&f.predicate, 0)?
+            } else {
+                s.all_of(&f.r#ref, &rest)?
+            };
+            let tested = tested.tag == "Bool";
+            if let Some(field) = captured {
+                s.syntax(&f.r#ref, " AND ");
+                s.expression(field, 0)?;
+                s.syntax(&f.r#ref, " IS NOT NULL");
+            }
+            tested.then_some(())
+        })
+    }
+    /// The `let` that the stage `b` computes, unless it is a list, which only its own stage builds.
+    fn own_let(&self, b: &ProjectSQLSelectBlock) -> Option<&'a Arc<ProjectSQLLetValue>> {
+        let p = &self.values.plan;
+        (p.let_values.iter().find(|l| *let_block(l) == b.r#ref))
+            .filter(|l| self.selects(&l.port))
+            .filter(|l| p.collects.iter().all(|c| c.r#ref != l.expression))
+    }
+    /// The `where` stage of the query whose condition stands in the SELECT of the `let` of `b`, which
+    /// can fail, and the later `let` values that it reads. DuckDB computes a stage before a condition
+    /// over it that can fail itself, as any that calculates, also for the rows that it removes.
+    fn early_filter(
+        &mut self,
+        b: &ProjectSQLSelectBlock,
+        place: &Place,
+    ) -> Option<(IdRef, Vec<&'a Arc<ProjectSQLLetValue>>)> {
+        let p = &self.values.plan;
+        let later = (p.blocks.iter().skip_while(|w| w.r#ref != b.r#ref))
+            .take_while(|w| w.definition == b.definition);
+        let filter = later.clone().find(|w| w.kind.value() == "where")?;
+        if self.filtered.contains(&filter.r#ref) {
+            return None;
+        }
+        if self.edges.is_none() {
+            self.edges = Some(edges(p, None));
+        }
+        let edges = self.edges.as_ref()?;
+        let known = |value: &IdRef| self.slots.contains_key(value);
+        if (self.tested.as_ref()).is_none_or(|(known, _)| *known != filter.r#ref) {
+            let read = edges.read([&filter_of(p, &filter.r#ref)?.predicate], known);
+            let lets = (p.let_values.iter()).filter(|l| read.contains(&l.expression));
+            self.tested = Some((filter.r#ref.clone(), lets.collect()));
+        }
+        let (_, tested) = self.tested.as_ref()?;
+        if tested.iter().any(|l| *let_block(l) == b.r#ref) {
+            return None;
+        }
+        let stages = later.take_while(|w| w.r#ref != filter.r#ref);
+        let mut lets = Vec::new();
+        for stage in stages.clone() {
+            if tested.iter().any(|l| *let_block(l) == stage.r#ref) {
+                lets.push(self.own_let(stage)?);
+            }
+        }
+        // No stage stands before one inside another.
+        if !lets.is_empty() && !matches!(place, Place::Stage) {
+            return None;
+        }
+        // The columns that only the condition read, or a value that a stage before computes, end
+        // here.
+        let known = |value: &IdRef| known(value) || lets.iter().any(|l| l.expression == *value);
+        let kept = edges.read(filter.exports.iter().filter(|out| self.writes(out)), known);
+        let spared = (stages.flat_map(|stage| &stage.exports)).filter(|out| !kept.contains(*out));
+        self.spared.extend(spared.cloned());
+        Some((filter.r#ref.clone(), lets))
+    }
+    /// Writes a stage that computes `l` beside the columns of the stage `from`.
+    fn early_let(&mut self, l: &ProjectSQLLetValue, from: &IdRef) -> Option<()> {
+        let (id, table) = (&l.r#ref, format!("\"w{}\"", l.port.position));
+        let name = format!("\"f{}\"", l.port.position);
+        self.cte(id, &table, vec![]);
+        self.part(id, "syntax", "select", "SELECT ");
+        self.syntax(id, "*, ");
+        let shape = self.expression(&l.expression, 0)?;
+        self.syntax(id, " AS ");
+        self.part(id, "identifier", "label", name.as_str());
+        self.syntax(id, " FROM ");
+        self.relation(from)?;
+        self.syntax(from, &format!(" AS \"{}\")", self.alias));
+        self.slots.insert(l.port.clone(), Slot { name, shape });
+        let rows = self.rows.get(from).copied();
+        self.rows.extend(rows.map(|rows| (l.port.clone(), rows)));
+        self.tables.insert(l.port.clone(), table);
+        Some(())
+    }
+    /// The value that a result port carries through the boundaries.
+    fn carried(&self, port: &IdRef) -> Option<IdRef> {
+        let v = self.values;
+        let mut port = port;
+        for _ in 0..v.results.len() {
+            let Some(r) = v.results.get(port) else {
+                break;
+            };
+            port = &r.source;
+        }
+        (!v.results.contains_key(port)).then(|| port.clone())
+    }
+    /// The one value that an ORDER BY name reads.
+    fn order_field(&self, item: &ProjectSQLOrderItem) -> Option<IdRef> {
+        let v = self.values;
+        if item.projected() {
+            return self.carried(&item.value);
+        }
+        let root = v.roots.get(&item.expression)?;
+        if root.r#ref != item.value || !root.operands.is_empty() {
+            return None;
+        }
+        let ends = (v.uses.get(root.r#use.as_ref()?)?.ports.iter())
+            .map(|port| self.carried(port))
+            .collect::<Option<Vec<_>>>()?;
+        let end = ends.first()?;
+        ends.iter().all(|f| f == end).then(|| end.clone())
+    }
+    /// The position of the output that an ORDER BY key names.
+    fn order_output(&self, item: &ProjectSQLOrderItem, selected: &[IdRef]) -> Option<usize> {
+        if self.values.hidden.contains_key(&item.source.item) {
+            return None;
+        }
+        let end = self.order_field(item)?;
+        selected.iter().position(|x| *x == end)
+    }
+    /// An ORDER BY key that no output shows, which a DISTINCT has none of.
+    fn order_value(&mut self, item: &ProjectSQLOrderItem, distinct: bool) -> Option<()> {
+        let v = self.values;
+        let shape = if let Some(value) = v.hidden.get(&item.source.item) {
+            // DuckDB takes no bare constant but a number as a key.
+            let cast = match v.expression(value) {
+                key @ (E::ProjectSQLLiteral(_) | E::ProjectSQLBoundLiteral(_)) => {
+                    match key.value_type().resolved_type.name.as_str() {
+                        "Text" => Some(" AS VARCHAR)"),
+                        "Bool" => Some(" AS BOOLEAN)"),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if cast.is_some() {
+                self.part(value, "syntax", "anchor_open", "CAST(");
+            }
+            self.ordering = true;
+            let shape = self.expression(value, 0);
+            self.ordering = false;
+            if let Some(close) = cast {
+                self.part(value, "syntax", "anchor_close", close);
+            }
+            shape?
+        } else {
+            let end = self.order_field(item)?;
+            if distinct {
+                return None;
+            }
+            self.syntax(&item.r#ref, &format!("\"{}\".", self.alias));
+            self.read(&end, &item.r#ref)?
+        };
+        (!unordered(&shape.tag)).then_some(())
+    }
+    fn sort_order(&self, item: &ProjectSQLOrderItem) -> String {
+        sql::sort_order(
+            item.source.direction.value() == "desc",
+            self.values
+                .ast
+                .get(item.source.item)
+                .null_order()
+                .is_first(),
+        )
+    }
+    /// The ORDER BY keys of a collected let as columns, for the list to sort by: the outputs
+    /// that they name or that show their field, and each other one written here.
+    fn collected_order(
+        &mut self,
+        def: &IdRef,
+        selected: &[IdRef],
+        shown: &[(String, Option<String>, Option<Vec<Fragment>>)],
+        inside: bool,
+    ) -> Option<()> {
+        let v = self.values;
+        let p = &v.plan;
+        let boundary = |kind: &str| {
+            (p.result_boundaries.iter()).find(|b| b.definition == *def && b.kind.value() == kind)
+        };
+        let ordering = boundary("relation_ordering")?;
+        let order = p.orders.iter().find(|o| o.boundary == ordering.r#ref)?;
+        let mut keys = Vec::new();
+        for id in &order.items {
+            let item = p.order_items.iter().find(|x| x.r#ref == *id)?;
+            let site = Some(v.ast.get(item.source.item).span.clone());
+            let name = self.within(8.1, id, site, |s| {
+                let output = s.order_output(item, selected).or_else(|| {
+                    if v.hidden.contains_key(&item.source.item) {
+                        return None;
+                    }
+                    let column = s.slot(&s.order_field(item)?)?.1.name;
+                    (shown.iter()).position(|(_, read, _)| read.as_ref() == Some(&column))
+                });
+                if let Some(n) = output {
+                    return shown.get(n).map(|(label, ..)| label.clone());
+                }
+                s.syntax(id, ", ");
+                s.order_value(item, boundary("distinct").is_some())?;
+                let name = format!("\"k{}\"", id.position);
+                s.syntax(id, " AS ");
+                s.part(id, "identifier", "label", name.as_str());
+                Some(name)
+            })?;
+            keys.push((name, self.sort_order(item)));
+        }
+        // DuckDB may take the first rows of each outer row by `arg_min` of a struct, which gives
+        // 0.0 for a -0.0, or by a window, which keeps it. A DISTINCT row has no -0.0.
+        let mut signed = Vec::new();
+        if inside && boundary("limit").is_some() && boundary("distinct").is_none() {
+            let id = &ordering.r#ref;
+            for (label, read, float) in shown {
+                let Some(value) = float else {
+                    continue;
+                };
+                self.syntax(id, ", ");
+                if read.is_some() {
+                    self.negative_zero(id, label);
+                } else {
+                    // DuckDB refuses a second read, by its name, of a value that can fail.
+                    self.syntax(id, "(");
+                    self.copy(value);
+                    self.syntax(id, ") = 0 AND signbit(");
+                    self.copy(value);
+                    self.syntax(id, ")");
+                }
+                self.syntax(id, " AS ");
+                self.part(id, "identifier", "label", beside(label, 'z'));
+                signed.push(label.clone());
+            }
+        }
+        self.orders.insert(def.clone(), Sorted { keys, signed });
+        Some(())
+    }
+    fn boundaries(&mut self, def: &IdRef, selected: &[IdRef]) -> Option<()> {
         let v = self.values;
         let p = &v.plan;
         let boundaries: Vec<_> = p
@@ -2393,9 +6161,14 @@ impl Builder<'_> {
         if !_RESULTS.contains(&ordered) {
             return None;
         }
+        // The list sorts its rows itself.
+        let collected = self.orders.contains_key(def);
+        let counted = self.counted(def).is_some();
+        let sorted = kinds.contains(&"limit") && !counted || !collected;
         for b in boundaries {
             match b.kind.value() {
                 "distinct" => {}
+                "relation_ordering" if !sorted => {}
                 "relation_ordering" => {
                     let order = p.orders.iter().find(|o| o.boundary == b.r#ref)?;
                     self.part(&order.r#ref, "syntax", "order_by", " ORDER BY ");
@@ -2404,82 +6177,17 @@ impl Builder<'_> {
                         let item = p.order_items.iter().find(|x| x.r#ref == *id)?;
                         let site = Some(v.ast.get(item.source.item).span.clone());
                         self.within(8.1, id, site, |s| {
-                            let root = v.roots.get(&item.expression)?;
-                            let operation = bound_int_key(v.ast, p, item);
-                            let u = match operation {
-                                Some((_, usage)) => usage,
-                                None if root.r#ref == item.value && root.operands.is_empty() => {
-                                    v.uses.get(root.r#use.as_ref()?)?
-                                }
-                                _ => return None,
-                            };
-                            let mut ends = Vec::new();
-                            for port in &u.ports {
-                                let mut port = port;
-                                for _ in 0..v.results.len() {
-                                    let Some(r) = v.results.get(port) else {
-                                        break;
-                                    };
-                                    port = &r.source;
-                                }
-                                if v.results.contains_key(port) {
-                                    return None;
-                                }
-                                ends.push(port);
-                            }
-                            let end = *ends.first()?;
-                            if !ends.iter().all(|f| *f == end) {
-                                return None;
-                            }
-                            if let Some((op, _)) = operation {
-                                s.syntax(
-                                    id,
-                                    match op {
-                                        IntKey::Negate => "CAST(-CAST(",
-                                        IntKey::Binary(..) => "CAST(CAST(",
-                                    },
-                                );
-                                s.syntax(id, "\"r\".");
-                                if s.read(end, id)?.tag != "Int" {
-                                    return None;
-                                }
-                                s.syntax(id, " AS HUGEINT)");
-                                if let IntKey::Binary(op, amount) = op {
-                                    s.syntax(id, &format!(" {op} "));
-                                    s.part(
-                                        id,
-                                        "literal",
-                                        "literal",
-                                        format!("CAST({amount} AS BIGINT)"),
-                                    );
-                                }
-                                s.syntax(id, " AS BIGINT)");
-                            } else if let Some(n) = selected.iter().position(|x| x == end) {
+                            if let Some(n) = s.order_output(item, selected) {
                                 s.part(id, "literal", "order_key", (n + 1).to_string());
-                                // A position names a place in the select list, so the
-                                // stage keeps every column.
-                                s.reads.extend(columns.iter().map(|c| (None, c.clone())));
                             } else {
-                                if ordered.len() != kinds.len() {
-                                    return None;
-                                }
-                                s.syntax(id, "\"r\".");
-                                if data_column(&s.read(end, id)?.tag) {
-                                    return None;
-                                }
+                                s.order_value(item, ordered.len() != kinds.len())?;
                             }
-                            s.part(
-                                id,
-                                "syntax",
-                                "order_direction",
-                                sql::DIRECTIONS
-                                    [usize::from(item.source.direction.value() == "desc")]
-                                .1,
-                            );
+                            s.part(id, "syntax", "order_direction", s.sort_order(item));
                             Some(())
                         })?;
                     }
                 }
+                "limit" if counted => {}
                 "limit" => {
                     let l = p.result_limits.iter().find(|l| l.boundary == b.r#ref)?;
                     self.part(&l.r#ref, "syntax", "limit", " LIMIT ");
@@ -2490,6 +6198,9 @@ impl Builder<'_> {
                         (None, value) => {
                             self.part(&l.r#ref, "literal", "limit_value", value?.to_string());
                         }
+                    }
+                    if self.miscounted {
+                        self.part(&l.r#ref, "syntax", "limit", sql::NO_BOUND);
                     }
                 }
                 _ => return None,
@@ -2517,16 +6228,186 @@ impl Builder<'_> {
             self.part(id, "syntax", "guard", " END");
         }
     }
-    fn aggregate(&mut self, a: &ProjectSQLAggregate) -> Option<Shape> {
+    /// How a sum of these values over the rows of `from` is written, and the units of its totals.
+    fn decimal_sum(
+        &self,
+        value: &Shape,
+        from: &IdRef,
+        parts: bool,
+    ) -> Option<(sql::DecimalSum, Option<(i128, i128)>)> {
+        let digits = value.decimal?;
+        let units = value.units(digits.1)?;
+        let sum = sql::DecimalSum::new(digits, units, self.rows.get(from).copied(), parts);
+        let most = decimal_most(sum.precision);
+        let totals = match units {
+            (0.., _) => Some((0, most)),
+            (_, ..=0) => Some((-most, 0)),
+            _ => None,
+        };
+        Some((sum, totals))
+    }
+    /// Give the `sum(` written from `start` on, whose `)` stands at `close`, its form.
+    fn decimal_total(
+        &mut self,
+        id: &IdRef,
+        role: &'static str,
+        start: usize,
+        close: usize,
+        sum: sql::DecimalSum,
+    ) {
+        let closing = self.statement.code.split_off(close);
+        let written = self.statement.code.split_off(start);
+        let argument: Vec<_> = written.into_iter().skip(1).collect();
+        for part in sum.parts() {
+            match part {
+                sql::SumPart::Open(text) => self.part(id, "syntax", role, text),
+                sql::SumPart::Argument | sql::SumPart::Summed => self.copy(&argument),
+                sql::SumPart::Close => self.copy(&closing),
+                sql::SumPart::Text(text) => self.part(id, "syntax", "guard", text),
+            }
+        }
+    }
+    /// The fractions that the quantiles of the value of `a`, a field or its conversion to Float, read
+    /// together in one relation.
+    fn quantile_reads(&self, a: &ProjectSQLAggregate, tag: &str) -> Vec<String> {
+        let v = self.values;
+        let value = |a: &ProjectSQLAggregate| {
+            let (field, _) = measured(v, &a.arguments)?;
+            match v.expression(field) {
+                ProjectSQLExpression::ProjectSQLCast(cast) => {
+                    Some((expression_port(v.expression(&cast.value))?, true))
+                }
+                field => Some((expression_port(field)?, false)),
+            }
+        };
+        let own = value(a);
+        let mut reads: Vec<String> = Vec::new();
+        for other in v.plan.aggregates.iter().filter(|other| {
+            other.r#ref == a.r#ref
+                || own.is_some()
+                    && other.aggregation == a.aggregation
+                    && matches!(&*aggregate_name(v.ast, other), "median" | "quantile")
+                    && value(other) == own
+        }) {
+            let written = measured(v, &other.arguments).and_then(|(_, q)| q);
+            let more = match written.map(|literal| &literal.value) {
+                None if tag == "Decimal" => quantiles::decimal_reads("0.5", 1),
+                None => quantiles::binary64_reads(tag == "Int", 0.5),
+                Some(q) if tag == "Decimal" => match (q, fraction_places(q)) {
+                    (LiteralValue::Decimal(number), Some(places)) => {
+                        quantiles::decimal_reads(&number.format_f(), places)
+                    }
+                    _ => Vec::new(),
+                },
+                Some(q) => (q.binary64())
+                    .map_or_else(Vec::new, |q| quantiles::binary64_reads(tag == "Int", q)),
+            };
+            for read in more {
+                if !reads.contains(&read) {
+                    reads.push(read);
+                }
+            }
+        }
+        reads
+    }
+    /// A `median` or a `quantile`, whose type gives `result`.
+    fn quantile(&mut self, a: &ProjectSQLAggregate, mut result: Shape) -> Option<Shape> {
+        let id = &a.r#ref;
+        let (field, written) = measured(self.values, &a.arguments)?;
+        let start = self.statement.code.len();
+        let input = self.expression(field, 0)?;
+        let argument = self.statement.code.split_off(start);
+        result.source = input.source;
+        let reads = self.quantile_reads(a, &input.tag);
+        let text = match (input.tag.as_str(), result.tag.as_str()) {
+            ("Decimal", "Decimal") => {
+                let digits = input.decimal?;
+                let half = LiteralValue::Decimal(PyDecimal::from_literal("0.5")?.into());
+                let fraction = written.map_or(&half, |literal| &literal.value);
+                let places = fraction_places(fraction)?;
+                let LiteralValue::Decimal(number) = fraction else {
+                    return None;
+                };
+                let Some(text) = quantiles::decimal(digits, &number.format_f(), places, &reads)
+                else {
+                    let refused = self.past_limit(None, DIGITS_LIMIT);
+                    if let Some(refusal) = &mut self.refused {
+                        refusal.way = Some(quantiles::refusal(digits, places, written.is_some()));
+                        if let Some(literal) = written {
+                            refusal.location = Some(literal.span.clone());
+                        }
+                    }
+                    return refused;
+                };
+                result.decimal = Some((digits.0 + places, digits.1 + places));
+                result.units = input.units(digits.1 + places);
+                text
+            }
+            (tag @ ("Int" | "Float"), "Float") => {
+                let fraction = written.map_or(Some(0.5), |literal| literal.value.binary64())?;
+                (0.0..=1.0)
+                    .contains(&fraction)
+                    .then(|| quantiles::binary64(tag == "Int", fraction, &reads))?
+            }
+            _ => return None,
+        };
+        for (at, piece) in text.split("{x}").enumerate() {
+            if at > 0 {
+                self.copy(&argument);
+            }
+            self.syntax(id, piece);
+        }
+        if input.tag == "Float" {
+            self.one_zero(id, &result);
+        }
+        Some(result)
+    }
+    /// Compute the argument `key` of the aggregate `id`, written from `start` on, in a column of the
+    /// input, so that its text can stand more than once.
+    fn once(&mut self, id: &IdRef, key: &IdRef, start: usize) {
+        if self.statement.code.len() > start + 1 {
+            let name = format!("\"a{}\"", id.position);
+            let argument = self.statement.code.split_off(start);
+            self.part(key, "identifier", "column", name.as_str());
+            self.arguments.push((name, argument));
+        }
+    }
+    /// The flag of a key, or those of several as one number, whose type gives `result`.
+    fn flag(&mut self, a: &ProjectSQLAggregate, mut result: Shape) -> Option<Shape> {
+        let p = &self.values.plan;
+        let id = &a.r#ref;
+        let stage = p.aggregations.iter().find(|s| s.r#ref == a.aggregation)?;
+        let places = grouping::flag_places(self.values.ast, p, a)?;
+        if result.nullable || places.is_empty() {
+            return None;
+        }
+        let test = result.tag == "Bool";
+        self.syntax(id, if test { "(GROUPING(" } else { "GROUPING(" });
+        for (i, place) in places.iter().enumerate() {
+            self.comma(id, i);
+            let key = stage.keys.get(*place)?;
+            let k = p.group_keys.iter().find(|k| k.r#ref == *key)?;
+            self.read(&k.input, id)?;
+        }
+        self.syntax(id, if test { ") = 1)" } else { ")" });
+        if !test {
+            result.bounds = Some((0, grouping::most(places.len())?));
+        }
+        Some(result)
+    }
+    fn aggregate(&mut self, a: &ProjectSQLAggregate, from: &IdRef) -> Option<Shape> {
         let ast = self.values.ast;
         let id = &a.r#ref;
         let function = aggregate_name(ast, a);
         let name = function.as_str();
         let (tag, nullable) = _logical(&a.value_type)?;
-        if !TYPES.contains(&tag.as_str()) {
+        if !computed_type(&tag) {
             return None;
         }
         let mut result = Shape::new(&tag, nullable);
+        if grouping::is_flag(name) {
+            return self.flag(a, result);
+        }
         let args = &a.arguments;
         let order = &ast.get(aggregate_call(ast, &a.source)).aggregate_order_by;
         if order.len() != a.order_by.len()
@@ -2535,40 +6416,7 @@ impl Builder<'_> {
             return None;
         }
         let call = match name {
-            "median" | "quantile" if tag == "Float" && nullable => {
-                let field = match (name, args.as_slice()) {
-                    ("median", [field]) => field,
-                    ("quantile", [field, q]) => {
-                        let Expr::LiteralExpr(l) = self.values.expression(q).expression() else {
-                            return None;
-                        };
-                        if ast.get(l).value.binary64() != Some(0.5) {
-                            return None;
-                        }
-                        field
-                    }
-                    _ => return None,
-                };
-                let port = self.values.expression(field).port()?;
-                // Native quantile_cont uses a weighted sum. Read the lower
-                // and upper central images instead, then interpolate in the
-                // specified order, even when the two extremes nearly cancel.
-                for prefix in [
-                    "(quantile_disc(CAST(",
-                    " + (-quantile_disc(-CAST(",
-                    " - quantile_disc(CAST(",
-                ] {
-                    self.syntax(id, prefix);
-                    let input = self.read(port, field)?;
-                    if input.tag != "Int" {
-                        return None;
-                    }
-                    result.source = input.source;
-                    self.syntax(id, " AS DOUBLE), 0.5)");
-                }
-                self.syntax(id, ") * CAST(0.5 AS DOUBLE))");
-                return Some(result);
-            }
+            "median" | "quantile" if nullable => return self.quantile(a, result),
             "filtered_count" | "filtered_sum" | "group_any" | "group_all" => {
                 let is_sum = name == "filtered_sum";
                 if args.len() != 1 + usize::from(is_sum) || nullable {
@@ -2583,9 +6431,14 @@ impl Builder<'_> {
                     }
                     "filtered_sum" if tag == "Int" => {
                         self.syntax(id, "CAST(coalesce(sum(");
+                        let start = self.statement.code.len();
                         let value = self.expression(&args[0], 0)?;
                         if value.tag != "Int" {
                             return None;
+                        }
+                        if self.miscounted {
+                            self.once(id, &args[0], start);
+                            self.unbounded(id, start);
                         }
                         result.source = value.source;
                         (") FILTER (WHERE ", "), 0) AS BIGINT)")
@@ -2600,8 +6453,13 @@ impl Builder<'_> {
                 return Some(result);
             }
             "count" if tag == "Int" && args.len() <= 1 => "count",
-            "count_distinct" if tag == "Int" && args.len() == 1 => "count",
+            "count_distinct" if tag == "Int" && !args.is_empty() => "count",
+            "avg" if matches!(&*tag, "Decimal" | "Duration") && args.len() == 1 => "sum",
             "sum" | "avg" | "first" | "last" | "min" | "max" if args.len() == 1 => name,
+            "variance" if tag == "Float" && args.len() == 1 => "var_samp",
+            "pvariance" if tag == "Float" && args.len() == 1 => "var_pop",
+            "stddev" if tag == "Float" && args.len() == 1 => "stddev_samp",
+            "pstdev" if tag == "Float" && args.len() == 1 => "stddev_pop",
             "string_agg"
                 if args.len() == 2
                     && tag == "Text"
@@ -2616,50 +6474,66 @@ impl Builder<'_> {
             }
             _ => return None,
         };
-        let guard = self.finite_start(id, tag == "Float" && matches!(name, "avg" | "sum"));
+        let spread = matches!(name, "variance" | "pvariance" | "stddev" | "pstdev");
+        let whole = self.statement.code.len();
+        let guard = self.finite_start(
+            id,
+            tag == "Float" && (spread || matches!(name, "avg" | "sum")),
+        );
         let int_sum = name == "sum" && tag == "Int";
         if int_sum {
             self.syntax(id, "CAST(");
         }
+        let start = self.statement.code.len();
+        let mut averaged = None;
+        let mut sum = None;
         self.part(id, "syntax", "aggregate_open", format!("{call}("));
+        let fields = name == "count_distinct" && args.len() > 1;
         if name == "count_distinct" {
-            self.syntax(id, "DISTINCT ");
+            self.syntax(id, if fields { "DISTINCT row(" } else { "DISTINCT " });
         }
+        let mut tested = Vec::new();
         if call == "count" {
             if args.is_empty() {
                 self.syntax(id, "*");
             }
             result.bounds = Some((0, i64::MAX));
         }
-        if name == "avg" {
+        if name == "avg" && tag == "Float" {
             self.syntax(id, "CAST(");
         }
         for (i, key) in args.iter().enumerate() {
             self.comma(id, i);
-            self.computed = false;
+            let argument = self.statement.code.len();
             let shape = self.expression(key, 0)?;
-            if i == 0 {
+            if matches!(name, "sum" | "avg") && tag == "Decimal" {
+                self.uncast(key, argument..self.statement.code.len());
+            }
+            if fields {
+                tested.push(self.statement.code.get(argument..)?.to_vec());
+            } else if i == 0 {
                 result.source = shape.source;
             }
             match name {
-                "count" | "count_distinct" if TYPES.contains(&shape.tag.as_str()) => {}
+                "count" | "count_distinct" if computed_type(&shape.tag) || shape.tag == "UUID" => {}
                 "avg" if tag == "Float" && matches!(shape.tag.as_str(), "Float" | "Int") => {
                     self.syntax(id, " AS DOUBLE)");
                 }
+                "avg" if shape.tag == "Decimal" => {
+                    averaged = Some((shape.decimal?, self.decimal_sum(&shape, from, false)?.0));
+                }
+                "avg" if tag == "Duration" && shape.tag == tag => result.bounds = shape.bounds,
                 "sum"
-                    if tag == shape.tag && matches!(tag.as_str(), "Float" | "Int" | "Decimal") =>
+                    if tag == shape.tag
+                        && matches!(tag.as_str(), "Float" | "Int" | "Decimal" | "Duration") =>
                 {
-                    // A Decimal sum reads one source, and no Decimal that an earlier block
-                    // computed; it may compute its own argument.
                     if tag == "Decimal" {
-                        if !self.values.single_decimal_input() || self.computed {
-                            return None;
-                        }
-                        result.decimal = Some((38, shape.decimal?.1));
+                        sum = Some(self.decimal_sum(&shape, from, false)?);
                     }
                 }
                 "string_agg" if shape.tag == "Text" => {}
-                "first" | "last" | "min" | "max" if tag == shape.tag => {
+                _ if spread && shape.tag == "Float" => {}
+                "first" | "last" | "min" | "max" if tag == shape.tag && !data_column(&tag) => {
                     result = shape;
                     result.written = None;
                     result.nullable = nullable;
@@ -2669,27 +6543,185 @@ impl Builder<'_> {
         }
         for (i, (key, item)) in a.order_by.iter().zip(order).enumerate() {
             self.syntax(id, if i == 0 { " ORDER BY " } else { ", " });
-            if data_column(&self.expression(key, 0)?.tag) {
+            if unordered(&self.expression(key, 0)?.tag) {
                 return None;
             }
-            let desc = ast.get(*item).direction.as_deref() == Some("desc");
+            let item = ast.get(*item);
             self.part(
                 key,
                 "syntax",
                 "order_direction",
-                sql::DIRECTIONS[usize::from(desc)].1,
+                sql::sort_order(
+                    item.direction.as_deref() == Some("desc"),
+                    item.null_order().is_first(),
+                ),
             );
         }
+        if fields {
+            // A DuckDB row with a NULL component is itself non-null.
+            self.syntax(id, ")) FILTER (WHERE ");
+            for (i, argument) in tested.iter().enumerate() {
+                self.syntax(id, if i > 0 { " AND (" } else { "(" });
+                self.copy(argument);
+                self.syntax(id, ") IS NOT NULL");
+            }
+        }
+        let once = sum.is_none_or(|(sum, _)| sum.form == sql::SumForm::Own)
+            && averaged.is_none()
+            && !(name == "avg" && tag == "Duration");
+        let unbounded = self.miscounted && call == "sum" && tag != "Float";
+        if unbounded && !once {
+            self.unbounded(id, start + 1);
+        }
+        if unbounded || !once {
+            self.once(id, args.first()?, start + 1);
+        }
+        if unbounded && once {
+            self.unbounded(id, start + 1);
+        }
+        let close = self.statement.code.len();
         self.part(
             id,
             "syntax",
             "aggregate_close",
             if int_sum { ") AS BIGINT)" } else { ")" },
         );
+        if let Some((value, sum)) = averaged {
+            let parts = self.summed_parts(id, "aggregate_open", start, close, sum)?;
+            // An `avg` that is not the whole select item is rounded with what stands around it.
+            let inside = matches!(
+                aggregate_key(ast, &a.source),
+                pietto_plan::py::SelectItemOrCallExpr::CallExpr(_)
+            );
+            if inside {
+                for (text, part) in ["struct_pack(s := ", ", n := "].into_iter().zip(&parts) {
+                    self.syntax(id, text);
+                    self.copy(part);
+                }
+                self.syntax(id, ")");
+                let Ok(mean) = decimal_quotients::unrounded(Core::Average(sql::digits(value)))
+                else {
+                    return self.past_limit(None, SCALE_LIMIT);
+                };
+                result.decimal = Some(sql::pair(mean.digits));
+                result.mean = Some(value);
+                return Some(result);
+            }
+            let mut mean = self.decimal_mean(id, parts, value)?;
+            mean.source = result.source;
+            return Some(mean);
+        }
+        if let Some((sum, units)) = sum {
+            self.decimal_total(id, "aggregate_open", start, close, sum);
+            result.decimal = Some((sum.precision, sum.scale));
+            result.units = units;
+        }
+        match name {
+            "sum" if tag == "Duration" => self.duration_total(id, start)?,
+            "avg" if tag == "Duration" => self.duration_mean(id, start)?,
+            _ => {}
+        }
         self.finite_end(id, guard);
+        if name == "sum" && sum_or_zero(&self.values.plan, a) {
+            self.or_zero(id, whole, &result);
+        }
+        if matches!(name, "min" | "max") {
+            self.one_zero(id, &result);
+        }
         Some(result)
     }
 }
+/// Whether relations meet in the statement other than by an inner or cross JOIN or a set operation,
+/// so that DuckDB can take the rows of one for none, or the rows of an input stand in several
+/// grouping sets, of which it expects no more groups than rows (`sql::NO_BOUND`).
+fn miscounted(plan: &ProjectSQLPlan) -> bool {
+    use AuthoredJoinKind::{Cross, Inner};
+    (plan.joins.iter()).any(|join| !matches!(join.kind, Inner | Cross))
+        || !plan.expression_block_uses.is_empty()
+        || !plan.collects.is_empty()
+        || plan.aggregations.iter().any(|stage| !stage.sets.is_empty())
+}
+/// The one filter of the block `id`.
+fn filter_of<'p>(plan: &'p ProjectSQLPlan, id: &IdRef) -> Option<&'p Arc<ProjectSQLFilter>> {
+    let mut matches = plan.filters.iter().filter(|f| filter_block(f) == id);
+    matches.next().filter(|_| matches.next().is_none())
+}
+/// The stage that computes `value`.
+fn let_block(value: &ProjectSQLLetValue) -> &IdRef {
+    use pietto_plan::py::ProjectSQLExpressionSiteOrProjectSQLJoinedSite as Site;
+    match &value.site {
+        Site::ProjectSQLExpressionSite(s) => &s.block,
+        Site::ProjectSQLJoinedSite(s) => &s.block,
+    }
+}
+/// Whether a row can fail the statement in this SQL: at a guard, or at the range of an `Int`.
+fn can_fail(code: &[Fragment]) -> bool {
+    (code.iter().filter(|part| part.kind == "syntax")).any(|part| {
+        part.narrowing
+            || ["error(", " AS HUGEINT)"]
+                .iter()
+                .any(|text| part.text.contains(text))
+    })
+}
+/// The same with what DuckDB fails on by itself: a zero divisor, and a product of Decimals past its
+/// digits.
+fn fails(code: &[Fragment]) -> bool {
+    let operators = [" // ", " % ", " * "];
+    can_fail(code)
+        || (code.iter().enumerate()).any(|(i, part)| {
+            let is_written = || {
+                // A literal inside a compound divisor says nothing about its value.
+                let next = code.get(i + 1).filter(|part| part.kind == "literal");
+                next.is_some_and(|part| part.text.chars().any(|digit| ('1'..='9').contains(&digit)))
+            };
+            part.kind == "syntax"
+                && !part.exact_product
+                && operators.iter().any(|text| part.text.contains(text))
+                && (part.text.contains(" * ") || !is_written())
+        })
+}
+/// Whether SQL can stand in a TRY: DuckDB takes there no relation and no `error`.
+fn takes_try(code: &[Fragment]) -> bool {
+    !reads_query(code) && !code.iter().any(|part| part.text.contains("error("))
+}
+/// Whether SQL reads a relation.
+fn reads_query(code: &[Fragment]) -> bool {
+    code.iter().any(|part| part.role == "relation")
+}
+/// The block of a filter.
+fn filter_block(filter: &ProjectSQLFilter) -> &IdRef {
+    use pietto_plan::py::ProjectSQLExpressionSiteOrProjectSQLJoinedSiteEtceee0e2 as Site;
+    match &filter.site {
+        Site::ProjectSQLExpressionSite(s) => &s.block,
+        Site::ProjectSQLQualifySite(s) => &s.block,
+        Site::ProjectSQLAggregateSite(s) => &s.block,
+        Site::ProjectSQLJoinedSite(s) => &s.block,
+    }
+}
+/// The column beside `column`, such as `"r"."c5"`, whose name starts with `letter`: `"z5"` says where
+/// a Float is -0.0, and `"n5"` has the bytes of a list.
+fn beside(column: &str, letter: char) -> String {
+    let at = column.rfind(".\"").map_or(1, |dot| dot + 2);
+    format!("{}{letter}{}", &column[..at], &column[at + 1..])
+}
+/// A field of the row `"x"` of a list.
+fn element(field: &ListField) -> String {
+    format!("\"x\".{}", sql::_quoted(&field.key))
+}
+/// The sum and the count of an average as the first two values of its recipe.
+fn _totals(value: Option<(i64, i64)>) -> Option<[Leaf; 2]> {
+    let total = decimal_types::sum(sql::digits(value?)).digits;
+    let leaf = |at: usize, digits: DecimalType| {
+        Some(Leaf {
+            sql: leaf_mark(at)?.to_string(),
+            digits,
+            int: at == 1,
+            nullable: at == 0,
+        })
+    };
+    Some([leaf(0, total)?, leaf(1, decimal_types::INT)?])
+}
+
 /// The common type of a Decimal's branches; None where none of them is a Decimal, or one is no
 /// exact number.
 fn decimal_branches<'s>(
@@ -2701,14 +6733,81 @@ fn decimal_branches<'s>(
     let decimal = values.iter().any(|s| s.tag == "Decimal");
     (rules.branches)(&digits).filter(|_| decimal)
 }
+/// The decimal places of two exact numbers that no type of 38 digits holds.
+fn apart(rules: &sql::DecimalRules, l: &Shape, r: &Shape) -> Option<i64> {
+    let (_, scale) = decimal_branches(rules, [l, r])?;
+    (!comparable(&l.kind(), &r.kind(), &mut (0, 0))).then_some(scale)
+}
+/// The units that hold every one of these Decimals of one type.
+fn hull<'s>(values: impl IntoIterator<Item = &'s Shape>) -> Option<(i128, i128)> {
+    let units = values.into_iter().map(|value| value.units);
+    units.reduce(|a, b| {
+        let ((low, high), (other, most)) = (a?, b?);
+        Some((low.min(other), high.max(most)))
+    })?
+}
+/// The units of `l op r` at the result's scale.
+fn computed_units(op: &str, l: &Shape, r: &Shape, scale: i64) -> Option<(i128, i128)> {
+    if op != "*" {
+        let ((a, b), (c, d)) = (l.units(scale)?, r.units(scale)?);
+        return if op == "+" {
+            Some((a.checked_add(c)?, b.checked_add(d)?))
+        } else {
+            Some((a.checked_sub(d)?, b.checked_sub(c)?))
+        };
+    }
+    let (left, right) = (l.digits()?.1, r.digits()?.1);
+    let ((a, b), (c, d)) = (l.units(left)?, r.units(right)?);
+    let corners = [(a, c), (a, d), (b, c), (b, d)].map(|(x, y)| x.checked_mul(y));
+    let [w, x, y, z] = corners;
+    let corners = [w?, x?, y?, z?];
+    (left + right == scale)
+        .then(|| (corners.iter().min().copied()).zip(corners.iter().max().copied()))?
+}
 fn null_literal(values: &_Values<'_>, id: &Ref) -> bool {
     matches!(values.expression(id), E::ProjectSQLLiteral(l)
         if matches!(values.ast.get(l.expression).value, LiteralValue::None))
 }
 
-/// The whole and fractional digits of a value's Decimal carrier.
-fn carrier(shape: &Shape) -> (i64, i64) {
-    shape.decimal.map_or((0, 0), |(p, s)| (p - s, s))
+/// The value and the 0 of a `nullif(b, 0)`.
+fn nullif_zero(values: &_Values<'_>, id: &Ref) -> Option<[IdRef; 2]> {
+    let call = values.expression(id);
+    if callee_name(call) != Some("nullif") {
+        return None;
+    }
+    let operands: [IdRef; 2] = _operands(values.ast, call).try_into().ok()?;
+    let zero = matches!(values.expression(&operands[1]), E::ProjectSQLLiteral(l)
+        if values.ast.get(l.expression).value.typed("Float").binary64() == Some(0.0));
+    (zero && !null_literal(values, &operands[0])).then_some(operands)
+}
+
+/// `recipe`, or where `none` says so None where its second value, the divisor, is 0 or None: no
+/// dividend is too large for the recipe there.
+fn none_at_zero(recipe: String, none: bool) -> Option<String> {
+    if !none {
+        return Some(recipe);
+    }
+    let divisor = leaf_mark(1)?;
+    Some(format!(
+        "CASE WHEN {divisor} <> 0 THEN {recipe} ELSE NULL END"
+    ))
+}
+
+/// The value of a `median` or, with a fraction, of a `quantile`, and that fraction.
+fn measured<'a>(
+    v: &_Values<'a>,
+    args: &'a [IdRef],
+) -> Option<(&'a IdRef, Option<&'a LiteralExpr>)> {
+    match args {
+        [field] => Some((field, None)),
+        [field, fraction] => {
+            let Expr::LiteralExpr(literal) = v.expression(fraction).expression() else {
+                return None;
+            };
+            Some((field, Some(v.ast.get(literal))))
+        }
+        _ => None,
+    }
 }
 
 pub(super) fn aggregate_name(ast: &Ast, aggregate: &ProjectSQLAggregate) -> String {
@@ -2811,7 +6910,7 @@ fn covered(p: &ProjectSQLPlan) -> bool {
     }
     true
 }
-pub(super) fn staged_inputs(plan: &ProjectSQLPlan) -> bool {
+pub(super) fn staged_inputs(ast: &Ast, plan: &ProjectSQLPlan) -> bool {
     !plan.windows.is_empty()
         || plan
             .bindings
@@ -2820,13 +6919,29 @@ pub(super) fn staged_inputs(plan: &ProjectSQLPlan) -> bool {
             .filter(|d| !is_source_definition(d))
             .nth(1)
             .is_some()
+        // A quotient reads its operands more than once, which only a stage writes.
+        || plan.expressions.iter().any(|value| {
+            matches!(value, E::ProjectSQLBinary(b)
+                if b.value_type.resolved_type.name == "Decimal"
+                    && matches!(ast.get(b.expression).operator.as_str(), "/" | "%"))
+        })
+        // So does the average of a Decimal; the total of a computed one adds up a stage's column.
+        || plan.aggregates.iter().any(|a| {
+            let computed = |value: &E| {
+                a.arguments.first() == Some(value.r#ref()) && value.port().is_none()
+            };
+            a.value_type.resolved_type.name == "Decimal"
+                && (aggregate_name(ast, a) == "avg" || plan.expressions.iter().any(computed))
+        })
 }
 
 // Keep the flat emitter's SQL for single-operation projections. Nested
 // calls and expressions need the intermediate types and ranges of a stage.
 fn composed_projection(values: &_Values<'_>) -> bool {
-    values.plan.projections.iter().any(|p| {
-        let expr = values.expression(&p.expression);
+    let hidden = projected_key_values(&values.plan);
+    let selected = values.plan.projections.iter().map(|p| &p.expression);
+    selected.chain(hidden.values()).any(|value| {
+        let expr = values.expression(value);
         matches!(
             expr,
             E::ProjectSQLConditional(_)
@@ -2849,6 +6964,24 @@ fn composed_projection(values: &_Values<'_>) -> bool {
                 }
         })
     })
+}
+
+// `-field`, or a field `+`, `-` or `*` a literal.
+fn field_and_literal(ast: &Ast, expression: Expr) -> bool {
+    let field = |e: Expr| matches!(e, Expr::NameExpr(_) | Expr::DottedNameExpr(_));
+    let literal = |e: Expr| {
+        matches!(e, Expr::LiteralExpr(id)
+            if matches!(&ast.get(id).value, LiteralValue::Int(n)
+                if n.decimal_unlimited().parse::<i64>().is_ok()))
+    };
+    match expression {
+        Expr::UnaryExpr(id) => ast.get(id).operator == "-" && field(ast.get(id).operand),
+        Expr::BinaryExpr(id) => {
+            let e = ast.get(id);
+            matches!(e.operator.as_str(), "+" | "-" | "*") && field(e.left) && literal(e.right)
+        }
+        _ => false,
+    }
 }
 
 // Restrict the additional staged route to arithmetic over one source.
@@ -2877,7 +7010,7 @@ fn checked_filter(values: &_Values<'_>) -> bool {
         if values.direct(value).is_some() || matches!(value, E::ProjectSQLLiteral(_)) {
             continue;
         }
-        if IntKey::parse(values.ast, value.expression()).is_none()
+        if !field_and_literal(values.ast, value.expression())
             || !_arithmetic(values.ast, value)
                 .iter()
                 .any(|operand| values.direct(values.expression(operand)).is_some())
@@ -2889,39 +7022,25 @@ fn checked_filter(values: &_Values<'_>) -> bool {
     computed
 }
 
-// A new sort key must not turn an unsupported filter into a supported
+// A checked filter must not turn an unsupported output or sort key into a supported
 // one merely because the staged renderer accepts more expression shapes.
 fn checked_row(values: &_Values<'_>) -> bool {
-    use pietto_project_core::_project::project_final_outputs::ProjectRelationOrderSource;
-    let plan = &values.plan;
-    let filter = checked_filter(values);
-    let order = plan.order_items.iter().any(|item| {
-        matches!(
-            item.source.source,
-            ProjectRelationOrderSource::ProjectModuleSelectFact(_)
-        ) || bound_int_key(values.ast, plan, item).is_some()
-    });
-    if !filter && !order {
-        return false;
-    }
-    if !filter
-        && plan.filters.iter().any(|f| {
-            !matches!(
-                values.predicate(&f.predicate, None, &mut IndexMap::new()),
+    let outputs = values.outputs();
+    checked_filter(values)
+        && outputs.iter().all(|(projection, port, owner)| {
+            port.is_some()
+                || owner.is_some()
+                || matches!(
+                    values.computed(projection.as_ref(), &mut IndexMap::new()),
+                    Ok(Some(_))
+                )
+        })
+        && (values.plan.order_items.iter()).all(|item| {
+            matches!(
+                values.order(item, &outputs, &mut IndexMap::new()),
                 Ok(Some(_))
             )
         })
-    {
-        return false;
-    }
-    values.outputs().iter().all(|(projection, port, owner)| {
-        port.is_some()
-            || owner.is_some()
-            || matches!(
-                values.computed(projection.as_ref(), &mut IndexMap::new()),
-                Ok(Some(_))
-            )
-    })
 }
 
 // A Decimal computation, or a test of Decimals: one stage writes only a part of them.
@@ -2935,8 +7054,15 @@ fn decimal_value(values: &_Values<'_>) -> bool {
         E::ProjectSQLComparison(_) | E::ProjectSQLBetween(_) | E::ProjectSQLMembership(_) => {
             (_operands(values.ast, e).iter()).any(|v| decimal(values.expression(v)))
         }
+        E::ProjectSQLCast(c) => decimal(e) || decimal(values.expression(&c.value)),
         _ => false,
     })
+}
+
+/// Whether a call reads a time in a time zone, which one stage does not write.
+fn zone_conversion(values: &_Values<'_>) -> bool {
+    let mut names = values.plan.expressions.iter().filter_map(callee_name);
+    names.any(|name| matches!(name, "local" | "instant"))
 }
 
 // A Float quotient always needs a stage: one stage writes no Float `/`.
@@ -2948,27 +7074,27 @@ fn float_division(values: &_Values<'_>) -> bool {
 }
 
 /// The staged statement, or why it is refused (`None` leaves the statement to the
-/// one-stage rules), and whether that stands without asking the one-stage rules first:
+/// one-stage rules), whether that stands without asking the one-stage rules first:
 /// they refuse every statement of more than one query, and a single query keeps stages
-/// that take only the first staged forms.
+/// that take only the first staged forms, and whether a refusal stands for theirs in any case.
 pub(super) fn build(
     values: &_Values<'_>,
     contract: &DuckDBContract,
-) -> (Result<Arc<DuckDBStages>, Option<Refusal>>, bool) {
+) -> (Result<Arc<DuckDBStages>, Option<Refusal>>, bool, bool) {
     let plan = &values.plan;
-    if (!plan.joins.is_empty() && !staged_inputs(plan))
+    if !values.staged
         || (plan.sources.is_empty() && plan.values_bodies.is_empty())
         || !plan.relationship_matches.is_empty()
         || !plan.single_matches.is_empty()
-        || !plan.collects.is_empty()
-        || !plan.unnests.is_empty()
-        || !plan.captures.is_empty()
+        // A captured let has a form only where `collect` reads it.
+        || !(plan.captures.iter())
+            .all(|capture| (plan.collects.iter()).any(|c| c.captures.contains(&capture.r#ref)))
         || !plan.literal_slots.is_empty()
         || !plan.bind_uses.is_empty()
     {
-        return (Err(None), false);
+        return (Err(None), false, false);
     }
-    let defs: Vec<_> = plan
+    let mut defs: Vec<_> = plan
         .bindings
         .definitions
         .iter()
@@ -2987,59 +7113,145 @@ pub(super) fn build(
             .any(|a| values.aggregate(a).is_none())
         || composed_projection(values)
         || checked_row(values);
-    if !first && plan.let_values.is_empty() && !float_division(values) && !decimal_value(values) {
-        return (Err(None), false);
-    }
+    // Any other statement is refused in the words of the one-stage rules where they name the
+    // refused clause.
+    let named = first
+        || !plan.let_values.is_empty()
+        || float_division(values)
+        || decimal_value(values)
+        || zone_conversion(values);
     let Some(selected) = plan.exports.first().map(|e| &e.owner) else {
-        return (Err(None), false);
+        return (Err(None), false, false);
     };
     if defs.last().is_none_or(|d| d.r#ref != *selected) || !covered(plan) {
-        return (Err(None), false);
+        return (Err(None), false, false);
     }
-    let pass = |keep| Builder {
-        values,
-        slots: HashMap::new(),
-        tables: HashMap::new(),
-        statement: DuckDBStages {
-            code: vec![],
-            columns: vec![],
-            width: 0,
-            fields: values.width,
-            parameters: vec![],
-            counts: vec![],
-        },
-        ctes: vec![],
-        keep,
-        column: None,
-        reads: vec![],
-        stages: vec![],
-        numbers: IndexMap::new(),
-        clause: None,
-        refused: None,
-        wider: false,
-        unguarded: false,
-        computed: false,
-        texts: HashMap::new(),
-    };
-    // The first pass decides admission and finds the stage columns that are read; the
-    // second, a subset of the first, writes only those.
-    let mut builder = pass(None);
-    let mut built = builder.definitions(contract, &defs, selected);
+    // The first pass decides admission; the second, a subset of it, writes only the definitions
+    // and stage columns that the statement reads.
+    let mut builder = Builder::new(values, None);
+    let mut built = builder.definitions(contract, &defs, Some(selected));
     let wider = builder.wider;
     if built.is_some() && builder.statement.columns.len() == plan.exports.len() {
-        builder = pass(Some(builder.live()));
-        built = builder.definitions(contract, &defs, selected);
+        (builder, defs, built) = second_pass(values, contract, defs, selected);
+        // A pass more writes the lists with the fields that this one read.
+        if built.is_some() && !plan.collects.is_empty() {
+            builder = Builder::new(values, Some(read_values_of_lists(plan, &builder.used)));
+            built = builder.definitions(contract, &defs, Some(selected));
+        }
     }
     match built {
         Some(()) if builder.statement.columns.len() == plan.exports.len() => {
             builder.fence();
-            builder.statement.parameters = builder.numbers.into_keys().collect();
             // One stage keeps its SQL for a statement with parameters.
             let settled = defs.len() > 1 || (first && !wider && plan.parameters.is_empty());
-            (Ok(Arc::new(builder.statement)), settled)
+            if builder.placeholders().is_none() {
+                return (Err(None), settled, named);
+            }
+            (Ok(Arc::new(builder.statement)), settled, named)
         }
-        _ => (Err(builder.refused.or(builder.clause)), defs.len() > 1),
+        _ => (
+            Err(builder.refused.or(builder.clause)),
+            defs.len() > 1,
+            named,
+        ),
     }
+}
+
+/// The items by the place of their definition.
+fn in_order<T>(
+    items: &[Arc<T>],
+    place: impl Fn(&T) -> Option<usize>,
+) -> std::iter::Peekable<std::vec::IntoIter<&Arc<T>>> {
+    let mut items = Vec::from_iter(items);
+    items.sort_by_key(|item| place(item));
+    items.into_iter().peekable()
+}
+
+type Definitions<'a> = Vec<&'a Arc<ProjectSQLDefinition>>;
+
+/// The pass that writes only what the statement reads, with the order of its definitions: `defs`, but
+/// for the relations that a later condition reads, which stand before a value that it keeps from
+/// failing.
+fn second_pass<'a>(
+    values: &'a _Values<'a>,
+    contract: &DuckDBContract,
+    mut defs: Definitions<'a>,
+    selected: &IdRef,
+) -> (Builder<'a>, Definitions<'a>, Option<()>) {
+    let pass = |defs: &[_]| {
+        let mut builder = Builder::new(values, Some(read_values(&values.plan)));
+        let built = builder.definitions(contract, defs, Some(selected));
+        (builder, built)
+    };
+    let (mut builder, mut built) = pass(&defs);
+    // Each round can show relations that the one before had not reached.
+    for _ in 0..3 {
+        let Some(order) = built.and_then(|()| reordered(&values.plan, &defs, &builder.wanted))
+        else {
+            break;
+        };
+        let next = pass(&order);
+        if next.1.is_none() {
+            break;
+        }
+        (defs, (builder, built)) = (order, next);
+    }
+    (builder, defs, built)
+}
+
+/// `defs` with each relation of `wanted`, and what it reads, before the definition that wants it; None
+/// where none can move, as one that reads that definition cannot.
+fn reordered<'a>(
+    plan: &ProjectSQLPlan,
+    defs: &[&'a Arc<ProjectSQLDefinition>],
+    wanted: &[(IdRef, IdRef)],
+) -> Option<Definitions<'a>> {
+    let mut order = defs.to_vec();
+    for (before, relation) in wanted {
+        let mut reads = HashSet::new();
+        let mut pending = vec![relation];
+        while let Some(read) = pending.pop() {
+            if reads.insert(read) {
+                let rows = (plan.input_uses.iter()).filter(|u| u.consumer == *read);
+                let tests = (plan.expression_block_uses.iter()).filter(|u| u.consumer == *read);
+                pending.extend(rows.map(|u| &u.producer).chain(tests.map(|u| &u.producer)));
+            }
+        }
+        let at = order.iter().position(|def| def.r#ref == *before);
+        let Some(at) = at.filter(|_| !reads.contains(before)) else {
+            continue;
+        };
+        let (first, rest): (Vec<_>, Vec<_>) =
+            (order.split_off(at).into_iter()).partition(|def| reads.contains(&def.r#ref));
+        order.extend(first.into_iter().chain(rest));
+    }
+    let is_new = order
+        .iter()
+        .zip(defs)
+        .any(|(new, old)| new.r#ref != old.r#ref);
+    is_new.then_some(order)
+}
+
+/// A statement for each stage of an emitted statement that collects lists or joins them, in the order
+/// of the stages: DuckDB copies a list for each row of such a stage, outside its `memory_limit`.
+/// None of them builds the lists that it measures.
+pub(super) fn list_sizes(
+    values: &_Values<'_>,
+    contract: &DuckDBContract,
+) -> Option<Vec<ListSizes>> {
+    let plan = &values.plan;
+    if plan.collects.is_empty() {
+        return Some(Vec::new());
+    }
+    let defs =
+        Vec::from_iter((plan.bindings.definitions.iter()).filter(|d| !is_source_definition(d)));
+    let selected = &plan.exports.first()?.owner;
+    let (mut builder, defs, built) = second_pass(values, contract, defs, selected);
+    built?;
+    builder = Builder::new(values, Some(read_values_of_lists(plan, &builder.used)));
+    builder.sizes = Some(Vec::new());
+    builder.definitions(contract, &defs, None)?;
+    builder.sizes
 }
 
 impl Builder<'_> {
@@ -3047,12 +7259,14 @@ impl Builder<'_> {
         &mut self,
         contract: &DuckDBContract,
         defs: &[&Arc<ProjectSQLDefinition>],
-        selected: &IdRef,
+        selected: Option<&IdRef>,
     ) -> Option<()> {
         let values = self.values;
         let plan = &values.plan;
         let builder = self;
         let bounds = _bounds(contract, values);
+        let units = _decimal_units(contract, values);
+        builder.rows = values.source_rows();
         for (i, (_, s, ports)) in values.chain.as_ref()?.iter().enumerate() {
             builder.tables.insert(
                 s.r#ref.clone(),
@@ -3064,7 +7278,7 @@ impl Builder<'_> {
                     &_type_name(port)?,
                     port_nullability(port) == ProjectRowFieldNullability::Nullable,
                 );
-                if !TYPES.contains(&shape.tag.as_str()) {
+                if !TYPES.contains(&shape.tag.as_str()) && !data_column(&shape.tag) {
                     return None;
                 }
                 if shape.tag == "Decimal" {
@@ -3073,6 +7287,7 @@ impl Builder<'_> {
                 shape.source = Some(n);
                 shape.source_domain = true;
                 shape.bounds = bounds.get(&n).copied();
+                shape.units = units.get(&n).copied();
                 builder.slots.insert(
                     port.r#ref().clone(),
                     Slot {
@@ -3082,12 +7297,29 @@ impl Builder<'_> {
                 );
             }
         }
-        let mut remaining = plan.blocks.iter().peekable();
-        let mut sets = plan.set_bodies.iter().peekable();
-        let mut literals = plan.values_bodies.iter().peekable();
-        let mut joins = plan.joins.iter().peekable();
+        let places = defs.iter().enumerate().map(|(at, def)| (&def.r#ref, at));
+        let places: HashMap<_, _> = places.collect();
+        let place = |def: &IdRef| places.get(def).copied();
+        let mut remaining = in_order(&plan.blocks, |b| place(&b.definition));
+        let mut sets = in_order(&plan.set_bodies, |s| place(&s.definition));
+        let mut literals = in_order(&plan.values_bodies, |s| place(&s.definition));
+        let mut joins = in_order(&plan.joins, |j| place(&j.definition));
         for def in defs.iter().copied() {
-            let last = def.r#ref == *selected;
+            let last = selected == Some(&def.r#ref);
+            if plan.unnests.iter().any(|u| u.definition == def.r#ref) {
+                // Its JOIN writes it.
+                continue;
+            }
+            let captured =
+                (plan.collects.iter()).any(|c| c.producer == def.r#ref && !c.captures.is_empty());
+            if captured || !builder.writes(&def.r#ref) {
+                // A let that its read writes, or a query that only an unread expression names.
+                while literals.next_if(|s| s.definition == def.r#ref).is_some() {}
+                while sets.next_if(|s| s.definition == def.r#ref).is_some() {}
+                while joins.next_if(|j| j.definition == def.r#ref).is_some() {}
+                while remaining.next_if(|b| b.definition == def.r#ref).is_some() {}
+                continue;
+            }
             if literals.next_if(|s| s.definition == def.r#ref).is_some() {
                 if plan
                     .result_boundaries
@@ -3133,7 +7365,12 @@ impl Builder<'_> {
                     return None;
                 }
                 let projection = block.kind.value() == "projection";
-                builder.block(block, def, last && projection)?;
+                let place = if last && projection {
+                    Place::Last
+                } else {
+                    Place::Stage
+                };
+                builder.block(block, def, place)?;
                 if projection {
                     break;
                 }

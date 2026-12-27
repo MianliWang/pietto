@@ -12,7 +12,7 @@ use crate::common;
 use common::Exec;
 
 use pietto_compiled::_project::project_compiled_verification::{
-    CompiledPremise, DescriptionLaws, Laws, verify_description_with,
+    CompiledPremise, DescriptionLaws, Laws, verify_description, verify_description_with,
 };
 use pietto_project_base::_project::project_compiled_schema::{
     self as wire, Address, Description, Records, ScalarValue, SchemaError, Value,
@@ -173,13 +173,14 @@ impl DescriptionLaws for Replay<'_> {
     fn values_column_physical(
         &self,
         tag: &str,
+        decimal: Option<(i64, i64)>,
         nullable: bool,
         cells: &[Option<ScalarValue>],
         family: &str,
     ) -> R<String> {
         let ported = self
             .ported
-            .values_column_physical(tag, nullable, cells, family);
+            .values_column_physical(tag, decimal, nullable, cells, family);
         let cells = cells
             .iter()
             .map(|cell| match cell {
@@ -191,6 +192,9 @@ impl DescriptionLaws for Replay<'_> {
                     Key::Str(PyStr::from("float")),
                     text(&pyvalue::float::hex(*f)),
                 )]),
+                Some(ScalarValue::Decimal(_)) => {
+                    unreachable!("the recorded columns have no Decimal")
+                }
             })
             .collect();
         let arguments = Json::Array(vec![
@@ -327,7 +331,8 @@ fn patched(base: &Description, patch: &Json) -> Description {
         let m = as_int(get(patch, "member").expect("member")) as usize;
         let i = as_int(get(patch, "record").expect("record")) as usize;
         let f = as_int(get(patch, "field").expect("field")) as usize;
-        description.members[m].1[i].values[f] = read(get(patch, "value").expect("value"));
+        std::sync::Arc::make_mut(&mut description.members[m].1[i]).values[f] =
+            read(get(patch, "value").expect("value"));
     }
     description
 }
@@ -369,7 +374,9 @@ fn verify_description_matches_the_oracle() {
         )
         .expect("line");
         if let Some(raw) = get(&line, "raw") {
-            payloads.push(decode(as_text(raw).as_bytes()).expect("payload decodes").0);
+            let raw = crate::recorded_orders::placed(as_text(raw));
+            let (payload, _) = decode(raw.as_bytes()).expect("payload decodes");
+            payloads.push(crate::common::recorded_reliances::relied(payload));
             continue;
         }
         let base = &payloads[as_int(get(&line, "cell").expect("cell")) as usize];
@@ -410,4 +417,37 @@ fn verify_description_matches_the_oracle() {
         eprintln!("{failure}");
     }
     assert!(failures.is_empty(), "{} cells differ", failures.len());
+}
+
+/// 0.2.3 recorded an order without the place of None, which today's reader does not guess.
+#[test]
+fn an_order_without_the_place_of_none_is_refused() {
+    let data = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/description.vectors"
+    ))
+    .expect("vectors");
+    let mut refusals = std::collections::BTreeSet::new();
+    for line in data.lines() {
+        let line = pyvalue::json_read::loads(
+            &PyStr::from(line),
+            &mut pyvalue::json_read::Hooks::default(),
+        )
+        .expect("line");
+        let Some(raw) = get(&line, "raw").map(as_text) else {
+            continue;
+        };
+        if !raw.contains("\"asc\"") && !raw.contains("\"desc\"") {
+            continue;
+        }
+        let (description, _) = decode(raw.as_bytes()).expect("payload decodes");
+        refusals.insert(rendered(&verify_description(&description, &Exec)));
+    }
+    assert_eq!(
+        refusals.into_iter().collect::<Vec<_>>(),
+        [
+            "CompiledError:COMPILED_RESULT_ORDER",
+            "CompiledError:COMPILED_WINDOW_ORDER_ITEM"
+        ]
+    );
 }

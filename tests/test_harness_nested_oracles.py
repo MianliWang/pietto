@@ -214,7 +214,7 @@ def _groups(name: str, parent_id: int):
     raise AssertionError(parent_id)
 
 
-def test_postgresql_null_posture_and_closed_order_key_types():
+def test_none_sorts_last_and_order_key_types_are_closed():
     assert _groups("C5_hidden_nullable_key_asc", 3) == [
         ["11"],
         ["13", "14"],
@@ -222,10 +222,10 @@ def test_postgresql_null_posture_and_closed_order_key_types():
         ["12", "None"],
     ]
     assert _groups("C5_hidden_nullable_key_desc", 3) == [
-        ["12", "None"],
         ["15"],
         ["13", "14"],
         ["11"],
+        ["12", "None"],
     ]
     tables = oracle.seed("FULL", oracle.LEAVES)
     for key in ("note", "ratio", "ship_day", "seen_at", "token"):

@@ -13,12 +13,14 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
+from decimal import Decimal
 from typing import Any
 
 import pytest
 
 import _pietto_execution_api as api
 import _pietto_sql_emission as emission_cases
+import _pietto_sql_enums as enums
 import pietto.execution as execution
 
 PASSWORD = "pw-8c41d2-never-shown"
@@ -151,6 +153,302 @@ def test_public_compile_and_bundle_accept_a_captured_computed_column(tmp_path):
 
         assert query.origin == "live" and loaded.origin == "bundle"
         assert facts(loaded) == facts(query)
+
+
+KEYED = """table named:
+    from items
+    select key = id if label != "x" else None, label
+
+table numbered:
+    from items
+    select:
+        id
+        label
+        place = row_number() window(partition by label order by id)
+
+table one:
+    from items
+    where Float(id) == 1.0
+    select id, label
+
+table active_items:
+    from items
+"""
+
+
+@pytest.mark.parametrize(
+    "rows",
+    (
+        "    inner join named on named.key == items.id\n    select total = sum(items.id)\n",
+        "    left join numbered on numbered.label == items.label and numbered.place == 1\n"
+        "    group by items.label\n"
+        "    select total = sum(items.id), other = max(numbered.id)\n",
+        "    cross join one\n    inner join named on named.key == items.id\n"
+        "    select a = sum(items.id * one.id), n = count(named.label)\n",
+    ),
+    ids=("optional-key", "first-of-a-partition", "a-value-and-a-key"),
+)
+def test_a_total_proved_by_facts_of_other_rows_compiles_and_loads(tmp_path, rows):
+    """Its records say only that each row is read once, which a load takes from them."""
+    project, text = project_with(tmp_path / "keyed", KEYED + rows)
+    keyed = text.replace(
+        "    label: Text\n", "    label: Text\n    key = unique(id)\n", 1
+    )
+    (project / "main.pietto").write_text(keyed, encoding="utf-8")
+    for policy in ("preserve", "bind-safe"):
+        query = compiled(project, policy)
+        bundle = execution.export_bundle(query)
+        assert facts(load(bundle)) == facts(query)
+    if "cross join one" in rows:
+        # The count rests on the number: 2.0**53 is equal to two Ints, so `one` may have two rows.
+        assert literals(query, keyed) == ['"x"', "1.0"]
+        run(query, ("x", 2.0))
+        assert refused(run, query, ("x", 2.0**53)) == (
+            "PIE-R1004",
+            "slot_value_out_of_range",
+        )
+
+
+@pytest.mark.parametrize(
+    ("column", "slot", "kept"),
+    (
+        ("1 if items.id > 3 else 0", 2, True),
+        ("0 if items.id is None else 1", 0, True),
+        # A constant beside a value of the row counts the rows of the table, whatever it is.
+        ("items.id if items.id > 3 else 0", 1, False),
+    ),
+)
+@pytest.mark.parametrize(
+    "between",
+    (
+        "    from flags\n    select shown = coalesce(flag, 0)\n",
+        "    union all flags, flags\n",
+        "    from flags\n    inner join one on one.w == flags.w\n    select shown = flags.flag\n",
+    ),
+    ids=("table", "union", "join"),
+)
+@pytest.mark.parametrize(
+    "reader", ("sum({})", "sum(row.{} for row in group if row.{} > 3)")
+)
+def test_a_binding_keeps_the_zero_that_a_sum_takes_for_no_row(
+    tmp_path, column, slot, kept, between, reader
+):
+    """`one` has rows without an item, whose 0 adds nothing; another number there would count."""
+    added = "shown" if "shown" in between else "flag"
+    rows = (
+        "table one:\n    values(w: Int):\n        1\n        2\n\n"
+        "table flags:\n    from one\n    left join items on items.id == one.w\n"
+        f"    select w = one.w, flag = {column}\n\ntable again:\n{between}\n"
+        f"table active_items:\n    from again\n    select total = {reader.format(added, added)}\n"
+    )
+    project, text = project_with(tmp_path, rows)
+    path = project / "main.pietto"
+    path.write_text(
+        text.replace("    label: Text\n", "    label: Text\n    key = unique(id)\n", 1),
+        encoding="utf-8",
+    )
+    query = compiled(project)
+    written = {"0": 0, "1": 1, "3": 3}
+    values = [written[text] for text in literals(query, path.read_text("utf-8"))]
+    assert values[slot] == 0
+    for held in (query, load(execution.export_bundle(query))):
+        run(held, tuple(value or 0 for value in values))
+        run(held, tuple(value and value + 4 for value in values))
+        changed = tuple(5 if at == slot else value for at, value in enumerate(values))
+        if kept:
+            code = ("PIE-R1004", "slot_value_out_of_range")
+            assert refused(run, held, changed) == code
+        else:
+            run(held, changed)
+
+
+@pytest.mark.parametrize(
+    ("source", "condition", "value", "kept"),
+    (
+        ("items.id", "n is None", "n", True),
+        ("items.id", "n is None and w > 1", "n", True),
+        ("items.id", "n is not None", "n", False),
+        ("items.id", "w > 1", "n", False),
+        ("items.id", "w > 1", "n + None", True),
+        ("items.id + None", "w > 1", "n", True),
+        ("1 + None", "w > 1", "n + 2", True),
+    ),
+)
+def test_a_binding_keeps_zero_beside_a_field_fixed_to_none(
+    tmp_path, source, condition, value, kept
+):
+    rows = (
+        "table one:\n    values(w: Int):\n        1\n        4\n\n"
+        "table sales:\n    from one\n    left join items on items.id == one.w\n"
+        f"    select w = one.w, n = {source}\n\n"
+        f"table flags:\n    from sales\n    where {condition}\n"
+        f"    select flag = {value} if w > 3 else 0\n\n"
+        "table active_items:\n    from flags\n    select total = sum(flag)\n"
+    )
+    project, text = project_with(tmp_path, rows)
+    path = project / "main.pietto"
+    text = text.replace(
+        "    label: Text\n", "    label: Text\n    key = unique(id)\n", 1
+    )
+    path.write_text(text, encoding="utf-8")
+    query = compiled(project)
+    values = tuple(int(value) for value in literals(query, text))
+    assert values[-1] == 0
+    for held in (query, load(execution.export_bundle(query))):
+        run(held, values)
+        changed = (*values[:-1], 5)
+        if kept:
+            assert refused(run, held, changed) == (
+                "PIE-R1004",
+                "slot_value_out_of_range",
+            )
+        else:
+            run(held, changed)
+
+
+@pytest.mark.parametrize(
+    "reader", ("sum(flag)", "sum(r.flag for r in group if r.w > 2)")
+)
+@pytest.mark.parametrize(
+    ("value", "kept"),
+    (
+        ("1 if items.id > 3 else 2", True),
+        ("items.id if items.id > 3 else 2", False),
+    ),
+)
+def test_a_binding_follows_a_let_beside_zero(tmp_path, reader, value, kept):
+    rows = (
+        "table one:\n    values(w: Int):\n        1\n        4\n\n"
+        "table flags:\n    from one\n    left join items on items.id == one.w\n"
+        f"    let choice = {value}\n    let shown = choice\n"
+        "    select w = one.w, flag = shown if items.id is not None else 0\n\n"
+        f"table active_items:\n    from flags\n    select total = {reader}\n"
+    )
+    project, text = project_with(tmp_path, rows)
+    text = text.replace(
+        "    label: Text\n", "    label: Text\n    key = unique(id)\n", 1
+    )
+    (project / "main.pietto").write_text(text, encoding="utf-8")
+    query = compiled(project)
+    values = tuple(int(value) for value in literals(query, text))
+    slot = values.index(0)
+    changed = tuple(5 if i == slot else v for i, v in enumerate(values))
+    for held in (query, load(execution.export_bundle(query))):
+        run(held, values)
+        if kept:
+            assert refused(run, held, changed) == (
+                "PIE-R1004",
+                "slot_value_out_of_range",
+            )
+        else:
+            run(held, changed)
+
+
+def test_a_binding_can_change_a_zero_projected_alone(tmp_path):
+    project, text = project_with(
+        tmp_path,
+        "table flags:\n    from items\n    select flag = 0\n\n"
+        "table active_items:\n    from flags\n    select total = sum(flag)\n",
+    )
+    query = compiled(project)
+    assert literals(query, text) == ["0"]
+    for held in (query, load(execution.export_bundle(query))):
+        run(held, (5,))
+
+
+def test_a_binding_keeps_a_constant_zero_even_without_a_join(tmp_path):
+    project, text = project_with(
+        tmp_path,
+        "table flags:\n    from items\n"
+        "    select flag = 1 if id > 3 else 0, keep = 1 if id > 4 else 0\n\n"
+        "table active_items:\n    from flags\n"
+        "    select total = sum(row.flag for row in group if row.keep > 1)\n",
+    )
+    query = compiled(project)
+    values = tuple(int(value) for value in literals(query, text))
+    value, test = (i for i, number in enumerate(values) if number == 0)
+    for held in (query, load(execution.export_bundle(query))):
+        # Only the value is added. Its filter may change.
+        run(held, tuple(5 if i == test else v for i, v in enumerate(values)))
+        changed = tuple(5 if i == value else v for i, v in enumerate(values))
+        assert refused(run, held, changed) == ("PIE-R1004", "slot_value_out_of_range")
+
+
+def test_a_total_whose_proof_needs_the_value_of_a_literal_does_not_compile(tmp_path):
+    """No number is above 5 and below 3, but one is above 0 and below 100, which a caller of the
+    saved query may bind: then the JOIN shows a row of `one` for each item."""
+    rows = (
+        "table one:\n    values(w: Int):\n        1\n        2\n\n"
+        "table active_items:\n    from one\n    left join items on items.id == one.w\n"
+        "    where {test}items.id is None\n    select total = sum(one.w)\n"
+    )
+    project, _ = project_with(tmp_path / "none", rows.format(test=""))
+    compiled(project)
+    test = "(items.id > 5 and items.id < 3) or "
+    project, _ = project_with(tmp_path / "bound", rows.format(test=test))
+    for policy in ("preserve", "bind-safe"):
+        with pytest.raises(execution.CompileRejected):
+            compiled(project, policy)
+
+
+@pytest.mark.parametrize(
+    ("test", "slots", "taken", "refusals"),
+    (
+        (
+            "(more.id > 5 and more.id < 3) or more.id is None",
+            2,
+            ((5, 3), (9, 9)),
+            ((0, 100), (3, 5)),
+        ),
+        ("more.id == 5", 1, ((7,), (0,)), ()),
+        ("(1 == 2 and more.id > 0) or more.id is None", 3, ((3, 4, 0),), ((2, 2, 0),)),
+    ),
+    ids=("no-number", "a-key", "two-constants"),
+)
+def test_a_binding_takes_no_value_that_makes_a_total_add_a_row_twice(
+    tmp_path, test, slots, taken, refusals
+):
+    """The rows of the JOIN are one for each of `items` by the values of the literals, so a binding
+    is held against what these prove with the bound ones."""
+    rows = (
+        "table active_items:\n    from items\n    let more = items\n"
+        f"    left join more on more.label == items.label\n    where {test}\n"
+        "    select total = sum(items.id)\n"
+    )
+    project, text = project_with(tmp_path / "bound", rows)
+    keyed = "    label: Text\n    key = unique(id)\n"
+    (project / "main.pietto").write_text(
+        text.replace("    label: Text\n", keyed, 1), encoding="utf-8"
+    )
+    query = compiled(project)
+    loaded = load(execution.export_bundle(query))
+    for each in (query, loaded):
+        assert each.slots == ("Int",) * slots
+        for values in (None, *taken):
+            run(each, values)
+        for values in refusals:
+            found = refused(run, each, values)
+            assert found == ("PIE-R1004", "slot_value_out_of_range"), values
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+def test_a_total_that_rests_on_keys_of_other_modules_compiles_and_loads(
+    tmp_path, target
+):
+    """One JOIN by a part of a key that `on` completes, and one that a table hides."""
+    import _pietto_sql_check_project as checked
+
+    root = checked.relied(tmp_path, target)
+    for name in ("priced", "facts_mean"):
+        query = execution.compile_query(
+            root,
+            module="main.pietto",
+            kind="query",
+            name=name,
+            dialect=target,
+            emission_contract="contract.json",
+        )
+        assert facts(load(execution.export_bundle(query))) == facts(query)
 
 
 def test_a_mysql_bundle_loads_the_spaced_text_it_was_compiled_with(tmp_path):
@@ -295,6 +593,461 @@ def test_only_postgresql_refuses_a_text_value_with_nul(tmp_path, target):
         ) == ("PIE-R1006", detail)
 
 
+def attempt_inputs(target, contract) -> dict[str, Any]:
+    """What `run` needs for a query of `contract`'s relation, on no server."""
+    schema = contract["sources"][0]["relation"]["namespace"]
+    if target == "postgres":
+        premise = execution.PostgresDeploymentPremise((schema, "pg_catalog"))
+        return dict(premise=premise)
+    return dict(
+        route="mysql_rows",
+        access=execution.MySQLAccess(
+            "mysql.example.test", 3306, "app", "reader", PASSWORD, "/ca", "r"
+        ),
+        premise=execution.MySQLDeploymentPremise((schema,)),
+    )
+
+
+def slot_query(directory, target, source, policy="bind-safe"):
+    """The query `result` of `source` over `probe`'s rows and its attempt's inputs."""
+    import _pietto_sql_emission as probe
+
+    item = probe.parameterized_fixture(target, source, "bind_safe_literals")
+    probe.write_case(directory, item["source"])
+    (directory / "contract.json").write_text(item["contract"], encoding="utf-8")
+    query = execution.compile_query(
+        directory,
+        module="main.pietto",
+        kind="query",
+        name="result",
+        dialect=target,
+        emission_contract="contract.json",
+        literal_policy=policy,
+    )
+    return query, attempt_inputs(target, json.loads(item["contract"]))
+
+
+RATES = """query result:
+    from rows
+    where money * 0.0001 > 1.50 and id > 3
+    select id
+"""
+FIRST = """table ranked:
+    from rows
+    select:
+        id
+        place = row_number() window(order by id)
+        word = "ab"
+
+query result:
+    from ranked
+    where place == 1 or lower(word) == word
+    select id, raised = upper(word)
+"""
+# MySQL reads the groups from an index where the type of a column holds the constant beside it.
+COUNTED = """query result:
+    from rows
+    where not (money <= 5)
+    group by flag
+    select flag, k = count_distinct(id)
+"""
+WORDS = COUNTED.replace("money <= 5", 'text <= "a"')
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+@pytest.mark.parametrize(
+    ("source", "tags", "bindings"),
+    (
+        (
+            RATES,
+            ("Decimal", "Decimal", "Int"),
+            (
+                (Decimal("-0.9999"), Decimal("1E+34"), 7),
+                (0, 10**34, 7),
+                (Decimal("0.10000000"), Decimal("-0." + "0" * 29 + "1"), 7),
+                (Decimal("-0.0"), Decimal("0E+99"), 7),
+            ),
+        ),
+        # `place == 1` and the letters of "ab" have shorter MySQL texts than others.
+        (FIRST, ("Text", "Int"), (("ab", 2), ("\u0250\u023a", 1))),
+        (COUNTED, ("Int",), ((6,), (2**40,), (-(2**63),))),
+        (WORDS, ("Text",), (("b",), ("x" * 300,), (" ",))),
+    ),
+    ids=("decimal", "shorter_text", "counted", "words"),
+)
+def test_every_binding_sends_the_same_statement(
+    tmp_path, target, source, tags, bindings
+):
+    """An attempt whose values write another SQL text is refused before it connects."""
+    query, inputs = slot_query(tmp_path, target, source)
+    loaded = load(execution.export_bundle(query))
+    assert query.slots == loaded.slots == tags
+    for compiled_query in (query, loaded):
+        for values in (None, *bindings):
+            run(compiled_query, values=values, **inputs).close()
+
+
+@pytest.mark.parametrize("policy", ("preserve", "bind-safe"))
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+def test_medians_and_float_conversions_of_totals_compile_and_load(
+    tmp_path, target, policy
+):
+    query, inputs = slot_query(
+        tmp_path,
+        target,
+        """query result:
+    from rows
+    let rate = Float(money)
+    group by flag
+    select:
+        flag
+        exact = quantile(money, 0.33333)
+        above = round(median(money), 2) - 0.5
+        middle = median(rate)
+        doubled = sum(Float(money) * 2.0)
+        counted = count(Float(money) * 2.0)
+        some = avg(Float(money) if id > 3 else None)
+        spread = stddev(Float(id))
+        share = Float(sum(money)) / Float(count())
+    having share > 0.25
+""",
+        policy,
+    )
+    loaded = load(execution.export_bundle(query))
+    assert query.slots == loaded.slots
+    for compiled_query in (query, loaded):
+        run(compiled_query, **inputs).close()
+
+
+HELD = "    from rows\n    select id, text, money, held = {held}\n"
+STAGES = {
+    "table": "table stage:\n" + HELD + "\nquery result:\n    from stage\n",
+    "let": "query result:\n    let stage:\n"
+    + HELD.replace("    ", "        ")
+    + "    from stage\n",
+    "limit": "table stage:\n"
+    + HELD
+    + "    order by id\n    limit 5\n\nquery result:\n    from stage\n",
+}
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+@pytest.mark.parametrize("stage", STAGES)
+@pytest.mark.parametrize(
+    ("held", "reads", "values"),
+    (
+        # The digits of a `Decimal` column are those of its slot, whatever number stands there.
+        (
+            "1.50",
+            "a = money * held, b = held - money, c = round(money * held, 1)",
+            (Decimal("1.5"), Decimal("9.99"), Decimal("0.1"), 0, 3),
+        ),
+        ("0.0", "a = money / held, b = money % held", (Decimal("0.5"), 0)),
+        ("2.25", "a = money / held", (0, Decimal("-0.01"))),
+        ("3", "a = money * held, b = money / held, c = id * held", (12, 0, -(2**31))),
+        # A width guards what LPAD() cannot give, and the cast around CONCAT() and REPLACE()
+        # has the widest text.
+        ("3", 'a = lpad(text, held, "0")', (0, 300, 2**31 - 1, -5)),
+        (
+            '"ab"',
+            'a = concat(text, held), b = concat(upper(held), "x")',
+            ("", "x", "abcdefgh", "x" * 300),
+        ),
+        ('"a"', 'a = replace(text, "b", held)', ("", "xyz", "a" * 40)),
+        ('""', 'a = replace(held, "b", "xyz")', ("b", "xyz")),
+        ('"ab" if id > 3 else text', "a = concat(held, text)", (("x" * 300, 3),)),
+    ),
+)
+def test_a_later_stage_reads_any_value_of_a_slot(
+    tmp_path, target, stage, held, reads, values
+):
+    """A table, a relation `let` or a page holds a slot, and no value of it changes the SQL of the
+    stage that reads its column."""
+    source = STAGES[stage].format(held=held) + f"    select id, {reads}\n"
+    query, inputs = slot_query(tmp_path, target, source)
+    loaded = load(execution.export_bundle(query))
+    assert query.slots
+    for compiled_query in (query, loaded):
+        for value in (None, *values):
+            bound = value if value is None or isinstance(value, tuple) else (value,)
+            run(compiled_query, values=bound, **inputs).close()
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+def test_a_value_that_its_decimal_slot_cannot_hold_is_refused(tmp_path, target):
+    query, inputs = slot_query(tmp_path, target, RATES.replace(" and id > 3", ""))
+    good = (Decimal("0.0001"), Decimal("1.5"))
+    for slot, value, needs in (
+        (0, Decimal("0.00015"), "5 decimal places"),
+        (0, Decimal("1.0"), "1 digit before the decimal point"),
+        (0, 12, "2 digits before the decimal point"),
+        (0, Decimal("1E-999999"), "999999 decimal places"),
+        (1, Decimal("0." + "1" * 31), "31 decimal places"),
+        (1, 10**35, "36 digits before the decimal point"),
+        (1, Decimal("1E+999999"), "1000000 digits before the decimal point"),
+    ):
+        values = tuple(value if i == slot else good[i] for i in range(2))
+        with pytest.raises(execution.RequestRejected) as error:
+            run(query, values=values, **inputs)
+        failure = error.value.failure
+        kind = "Decimal(4, 4)" if slot == 0 else "Decimal(65, 30)"
+        assert (failure.code, failure.detail) == (
+            "PIE-R1004",
+            "slot_value_out_of_range",
+        )
+        explanation = f"slot {slot} holds {kind}; the value needs {needs}"
+        assert failure.explanation == explanation
+        assert explanation in str(error.value)
+        assert str(value) not in str(error.value)
+    for value in (
+        0.5,
+        True,
+        "0.5",
+        None,
+        Decimal("NaN"),
+        Decimal("sNaN"),
+        Decimal("Infinity"),
+    ):
+        assert refused(run, query, values=(good[0], value), **inputs) == (
+            "PIE-R1006",
+            "slot_value_mismatch:1:Decimal",
+        )
+
+
+# No reader reads `place`, and the statement keeps it only where the key of the last ORDER BY can
+# leave the range of an Int for a row that the JOIN drops.
+UNREAD = """table paired:
+    from rows
+    let other = rows
+    inner join other on other.id == rows.id
+    select id = rows.id, text = rows.text
+
+table numbered:
+    from paired
+    select:
+        id
+        text
+        place = row_number() window(order by id)
+
+query result{header}:
+    from numbered
+    let key = {key}
+    select id, shown = key
+    order by key
+"""
+# PostgreSQL SQL tests such a row before it computes a value that can fail.
+FILTERED = """table paired:
+    from rows
+    select id
+
+query result{header}:
+    from rows
+    where any(z.id == rows.id for z in paired)
+    select id, shown = {key}
+    order by shown, id
+"""
+# The rows of a collected list have the range of a slot that their column reads.
+LISTED = """table numbered:
+    from rows
+    select id, next = id + 1
+
+table listed:
+    let found:
+        capture rows
+        from numbered
+        where numbered.id == rows.id
+        select next
+        order by next
+    from rows
+    select:
+        id
+        found = collect found
+
+query result:
+    from listed
+    let item = unnest(listed.found)
+    cross join item
+    select id = listed.id, next = item.next
+"""
+LEAST, MOST = -(2**63), 2**63 - 1
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+@pytest.mark.parametrize(
+    ("key", "names", "bindings"),
+    (
+        ("id + a", "a: Int | None", tuple({"a": n} for n in (0, 1, -7, 10**9, None))),
+        ("-(id * a)", "a: Int", tuple({"a": n} for n in (0, 1, -1, 3))),
+        ("abs(id - a) - b", "a: Int, b: Int", tuple({"a": n, "b": 0} for n in (0, 5))),
+        ("len(concat(text, a)) + 1", "a: Text", tuple({"a": n} for n in ("", "ab"))),
+        # None beside any number is None, and no range of an Int.
+        (
+            "a - b",
+            "a: Int | None, b: Int | None",
+            (
+                {"a": None, "b": LEAST},
+                {"a": LEAST, "b": None},
+                {"a": None, "b": None},
+                {"a": MOST, "b": 1},
+            ),
+        ),
+        (
+            "a + b + c",
+            "a: Int | None, b: Int, c: Int",
+            ({"a": None, "b": MOST, "c": MOST}, {"a": 1, "b": 2, "c": MOST - 3}),
+        ),
+    ),
+    ids=("sum", "sign", "abs", "len", "none", "none_first"),
+)
+@pytest.mark.parametrize("policy", ("preserve", "bind-safe"))
+@pytest.mark.parametrize("form", (UNREAD, FILTERED), ids=("unread", "filtered"))
+def test_a_parameter_takes_each_value_whose_result_is_an_int(
+    tmp_path, target, key, names, bindings, form, policy
+):
+    """The statement follows no range of a value: that of each binding is the template's."""
+    source = form.format(header=f"({names})", key=key)
+    query, inputs = slot_query(tmp_path, target, source, policy)
+    loaded = load(execution.export_bundle(query))
+    for parameters in bindings:
+        for compiled_query in (query, loaded):
+            run(compiled_query, parameters=parameters, **inputs).close()
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+@pytest.mark.parametrize(
+    ("source", "bindings"),
+    (
+        (UNREAD.format(header="", key="id + 1"), ((0,), (7,), (10**9,))),
+        (UNREAD.format(header="", key="id + 0"), ((1,), (7,))),
+        (LISTED, ((0,), (10**6,), (MOST,))),
+        # MySQL reads the rows of a DISTINCT another way behind an equality with a text that a
+        # column holds, as both of these are.
+        (
+            """query result:
+    from rows
+    where text not in ("ab", "ab")
+    select distinct text, money
+""",
+            (("a" * 300, "é"), ("ab ", "b" * 65)),
+        ),
+    ),
+    ids=("range", "no_range", "listed", "distinct"),
+)
+def test_a_slot_takes_each_value_of_its_type(tmp_path, target, source, bindings):
+    if source is LISTED and target == "mysql":
+        pytest.skip("MySQL collects no list")
+    query, inputs = slot_query(tmp_path, target, source)
+    loaded = load(execution.export_bundle(query))
+    for values in (None, *bindings):
+        for compiled_query in (query, loaded):
+            run(compiled_query, values=values, **inputs).close()
+
+
+HELD = """table stage:
+    from rows
+    select id, text, held = {held}
+
+query result{header}:
+    from stage
+    select id, shown = {shown}
+"""
+VARCHAR, LONG = "y" * 16383, "y" * 20000
+
+
+@pytest.mark.parametrize(
+    ("held", "shown", "taken", "past"),
+    (
+        ('"ab"', "concat(held, text)", ("", "a" * 16000), VARCHAR),
+        ('"ab"', 'replace(held, "b", "xyz")', ("", "b" * 5461), "b" * 5462),
+        ('"ab"', 'replace(text, "b", held)', ("", "b" * 60), "b" * 3000),
+        ("5", 'concat(lpad(text, held, "0"), text)', (0, 16000), 16383),
+        # What the query itself needs is the cast of each binding.
+        (f'"{LONG}"', "concat(held, text)", ("", "a", LONG + "yy"), "y" * 16777216),
+        ("20000", 'concat(lpad(text, held, "0"), text)', (0, 5, 2**24 - 999), 2**24),
+    ),
+    ids=("concat", "replaced", "replacement", "width", "long", "long_width"),
+)
+def test_a_text_slot_takes_what_the_cast_of_its_query_holds(
+    tmp_path, held, shown, taken, past
+):
+    """MySQL writes the width of a `concat` and a `replace`, one for every binding."""
+    source = HELD.format(held=held, header="", shown=shown)
+    query, inputs = slot_query(tmp_path, "mysql", source)
+    loaded = load(execution.export_bundle(query))
+    for compiled_query in (query, loaded):
+        for value in taken:
+            run(compiled_query, values=(value,), **inputs).close()
+        assert refused(run, compiled_query, values=(past,), **inputs) == (
+            "PIE-R1004",
+            "slot_value_out_of_range",
+        )
+
+
+@pytest.mark.parametrize("policy", ("preserve", "bind-safe"))
+@pytest.mark.parametrize(
+    ("shown", "taken"),
+    (
+        ("concat({wide}, a)", ("", "a", VARCHAR, LONG)),
+        ('replace({wide}, a, "b")', ("", "a", LONG)),
+        ('replace({wide}, "a", a)', ("", "a")),
+        ('replace(a, "a", {wide})', ("", "a")),
+        ('concat(lpad(a, 20000, "0"), text)', ("", LONG)),
+        ("lower(concat(coalesce({wide}, a), a))", ("", "a", LONG)),
+        ("concat({wide} if id > 1 else a, a)", ("", "a", LONG)),
+        ("len(concat({wide}, a))", ("", LONG)),
+        ('concat(lpad(text, 16383, "0"), a)', ("", "a", LONG)),
+        ('concat(lpad(text, coalesce(n, 20000), "0"), a)', ("", LONG)),
+        ('concat(lpad(text, n if id > 1 else 20000, "0"), a)', ("", LONG)),
+    ),
+    ids=(
+        "concat",
+        "searched",
+        "replacement",
+        "replaced",
+        "padded",
+        "coalesce",
+        "conditional",
+        "len",
+        "one_more",
+        "width_by_default",
+        "width_by_condition",
+    ),
+)
+def test_a_parameter_binds_beside_a_text_past_a_varchar(tmp_path, shown, taken, policy):
+    """The other operands alone need the wider cast, so the template of the query has it."""
+    shown = shown.format(wide='lpad(text, 20000, "0")')
+    source = f"query result(a: Text | None, n: Int):\n    from rows\n    select id, shown = {shown}\n"
+    query, inputs = slot_query(tmp_path, "mysql", source, policy)
+    assert query.emission is not None
+    sql = json.loads(query.emission)["sql"]
+    assert "AS CHAR(16777216)" in sql and "AS CHAR(16383)" not in sql
+    loaded = load(execution.export_bundle(query))
+    for value in (*taken, None):
+        for compiled_query in (query, loaded):
+            given = {"a": value, "n": 5}
+            run(compiled_query, parameters=given, **inputs).close()
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+@pytest.mark.parametrize(
+    "where",
+    (
+        "9007199254740993 <= id <= Float(id)",
+        "not (-9007199254740993 <= id + 7 <= Float(id))",
+        "Float(id) <= id <= 9007199254740993",
+    ),
+)
+def test_a_slot_of_a_chain_beside_a_float_takes_each_int(tmp_path, target, where):
+    """How the statement compares the slot follows its type, and no number of digits."""
+    source = f"query result:\n    from rows\n    where {where}\n    select id\n"
+    query, inputs = slot_query(tmp_path, target, source)
+    loaded = load(execution.export_bundle(query))
+    assert query.slots == ("Int",)
+    for value in (0, 1, -1, 2**53, 2**53 + 1, MOST):
+        for compiled_query in (query, loaded):
+            run(compiled_query, values=(value,), **inputs).close()
+
+
 def temporal_query(directory, target, where, policy):
     """The compiled query over `temporal_project`'s Date and Timestamp fields with
     the filter `where`, and its contract."""
@@ -348,26 +1101,26 @@ def test_a_list_of_a_date_literal_and_none_compiles_and_loads(tmp_path, target, 
 
 
 @pytest.mark.parametrize("target", ("postgres", "mysql"))
-def test_a_date_literal_slot_takes_only_text_that_spells_a_date(tmp_path, target):
+@pytest.mark.parametrize(
+    "where",
+    (
+        'd >= "2024-01-01" and ts < "2024-03-01 00:00:00"',
+        # The NULL of the list has the type that the text beside it spells.
+        'd in ("2024-01-01", None) or ts not in (None, "2024-03-01 00:00:00")',
+        'd <= "2024-01-01" <= None or None <= "2024-03-01 00:00:00" <= ts',
+    ),
+    ids=("compared", "listed_beside_none", "range_beside_none"),
+)
+def test_a_date_literal_slot_takes_only_text_that_spells_a_date(
+    tmp_path, target, where
+):
     """The slot stays `Text` and its SQL casts it, so a bound value is read as
     the literal is, in a live query and in its bundle."""
-    where = 'd >= "2024-01-01" and ts < "2024-03-01 00:00:00"'
     query, contract = temporal_query(tmp_path, target, where, "bind-safe")
     loaded = load(execution.export_bundle(query))
     assert query.slots == loaded.slots == ("Text", "Text")
     assert facts(loaded) == facts(query)
-    schema = contract["sources"][0]["relation"]["namespace"]
-    inputs: dict[str, Any] = (
-        dict(premise=execution.PostgresDeploymentPremise((schema, "pg_catalog")))
-        if target == "postgres"
-        else dict(
-            route="mysql_rows",
-            access=execution.MySQLAccess(
-                "mysql.example.test", 3306, "app", "reader", PASSWORD, "/ca", "r"
-            ),
-            premise=execution.MySQLDeploymentPremise((schema,)),
-        )
-    )
+    inputs = attempt_inputs(target, contract)
     for compiled_query in (query, loaded):
         values = ("2024-02-29", "2024-02-29 23:59:59.999999")
         handle = run(compiled_query, values=values, **inputs)
@@ -377,6 +1130,81 @@ def test_a_date_literal_slot_takes_only_text_that_spells_a_date(tmp_path, target
             assert refused(
                 run, compiled_query, values=(wrong, values[1]), **inputs
             ) == ("PIE-R1004", "slot_value_out_of_range")
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+@pytest.mark.parametrize(
+    "where", ('u == "{}"', 'None <= "{}" <= u', 'u <= "{}" <= None')
+)
+def test_a_uuid_literal_slot_takes_only_text_that_spells_a_uuid(
+    tmp_path, target, where
+):
+    """As the slot beside a Date does: a live query and its bundle read the bound text."""
+    key = "0b7a4f0e-8c7e-4c1a-9f0e-2f1f5f8f7c11"
+    query, contract = temporal_query(tmp_path, target, where.format(key), "bind-safe")
+    loaded = load(execution.export_bundle(query))
+    assert query.slots == loaded.slots == ("Text",)
+    assert facts(loaded) == facts(query)
+    inputs = attempt_inputs(target, contract)
+    for compiled_query in (query, loaded):
+        handle = run(compiled_query, values=(key.upper(),), **inputs)
+        assert handle.outcome.end == "NOT_STARTED"
+        handle.close()
+        for wrong in ("today", "", key.replace("-", ""), "{" + key + "}", key[:-1]):
+            assert refused(run, compiled_query, values=(wrong,), **inputs) == (
+                "PIE-R1004",
+                "slot_value_out_of_range",
+            )
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+def test_an_enum_literal_slot_takes_only_a_declared_label(tmp_path, target):
+    """Each comparison reads the bound label in the enum of its own operands."""
+    labels = (*enums.LABELS, "OK")
+    contract = enums.contract(target, labels)
+    project = enums.write(
+        tmp_path,
+        target,
+        """query result:
+    from people
+    select:
+        earlier = mood < "ok"
+        alike = "ok" == was
+        within = None <= "ok" <= mood
+        listed = was in ("ok", "sad")
+        absent = "ok" not in (None, mood)
+        word = "ok"
+""",
+        labels=labels,
+        document=contract,
+    )
+    query = execution.compile_query(
+        project,
+        module="main.pietto",
+        kind="query",
+        name="result",
+        dialect=target,
+        emission_contract="contract.json",
+        literal_policy="bind-safe",
+    )
+    loaded = load(execution.export_bundle(query))
+    inputs = attempt_inputs(target, contract)
+    # Only the last slot is plain Text. The enum distinguishes ok and OK.
+    valid = ("OK", "happy", "sad", "OK", "ok", "happy", "outside")
+    assert query.slots == loaded.slots == ("Text",) * len(valid)
+    for held in (query, loaded):
+        for values in (None, valid):
+            run(held, values=values, **inputs).close()
+        for slot, wrong in enumerate(("Ok", "outside", "ok ", "", "Sad", "outside")):
+            changed = (*valid[:slot], wrong, *valid[slot + 1 :])
+            assert refused(run, held, changed, **inputs) == (
+                "PIE-R1004",
+                "slot_value_out_of_range",
+            ), slot
+        assert refused(run, held, (9, *valid[1:]), **inputs) == (
+            "PIE-R1006",
+            "slot_value_mismatch:0:Text",
+        )
 
 
 def test_change_cannot_be_compiled_as_an_executable_query(tmp_path):

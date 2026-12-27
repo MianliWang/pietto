@@ -77,6 +77,11 @@ neither side wins.
 
 ## Owner selection and compilation
 
+For a [model request](request-v1.md#the-result), `--request FILE|-`
+replaces the three declaration selectors below. The request path and
+the model identify the owner. `--output` protects a named request file,
+but cannot identify the file behind standard input.
+
 The selected owner is the unique current declaration occurrence whose logical
 module path, nominal declaration kind (`table`/`query`, including a
 TABLE/QUERY SET body) and declared name equal `--module`, `--kind` and
@@ -99,7 +104,7 @@ error, is the serializer's bytes.
 
 | Outcome | JSON (default) | Text | `--output FILE` | Exit |
 | --- | --- | --- | --- | --- |
-| VERIFIED | the serializer bytes, one document with its final newline, on stdout; stderr empty | labeled presentation on stdout: format/status, target and environment, owner, literal policy, sources, the accepted contract (canonical JSON), the complete verbatim SQL between `sql:` and `end sql`, then every `fixed_values`, `parameter_uses`, `columns`, `requirements` and `ranges` record as one canonical JSON line, and diagnostics | the same complete JSON artifact bytes as JSON stdout, in either format | 0 only when every requested channel succeeded |
+| VERIFIED | the serializer bytes, one document with its final newline, on stdout; stderr empty | labeled presentation on stdout: format/status, target and environment, owner, literal policy, sources, the accepted contract (canonical JSON), the complete verbatim SQL between `sql:` and `end sql`, then every `fixed_values`, `parameter_uses`, `columns`, `requirements` and `ranges` record as one canonical JSON line, then [`measures`](project-cli-json-v2.md#measures) and [`grouping_sets`](project-cli-json-v2.md#grouping-sets) when present, and diagnostics | the same complete JSON artifact bytes as JSON stdout, in either format | 0 only when every requested channel succeeded |
 | BLOCKED | document on stdout, stderr empty | document rendered on stderr, stdout empty | nothing written | 1 |
 | INPUT_REJECTED | document on stdout, stderr empty | document rendered on stderr, stdout empty (usage: banner form) | nothing written | 2 |
 

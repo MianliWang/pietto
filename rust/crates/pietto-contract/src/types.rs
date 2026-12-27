@@ -1,97 +1,9 @@
-//! The one table of each target from a catalog column type to the contract storages that
-//! describe it, shared by `draft` and `check`. A type with no storage kind gets none: the draft
-//! never substitutes another type.
+//! What `draft` writes for a column that a storage of the type table describes.
 
-use crate::snapshot::{Column, ColumnType};
+use pietto_emit::_project::project_catalog_storage::{Affinity, ColumnType, affinity};
+pub use pietto_emit::_project::project_catalog_storage::{Logical, Storage, storage_for, storages};
 
-/// A contract storage: its kind and members.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Storage {
-    pub kind: &'static str,
-    pub length: Option<i64>,
-    pub precision: Option<i64>,
-    pub scale: Option<i64>,
-}
-
-impl Storage {
-    fn plain(kind: &'static str) -> Self {
-        Self {
-            kind,
-            length: None,
-            precision: None,
-            scale: None,
-        }
-    }
-
-    /// As the contract writes it, `my_varchar(40)` or `pg_numeric(15, 2)`.
-    #[must_use]
-    pub fn text(&self) -> String {
-        match (self.length, self.precision, self.scale) {
-            (Some(length), _, _) => format!("{}({length})", self.kind),
-            (_, Some(p), Some(s)) => format!("{}({p}, {s})", self.kind),
-            _ => self.kind.to_owned(),
-        }
-    }
-}
-
-/// A logical field type of the language.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Logical {
-    Int,
-    Bool,
-    Text,
-    Decimal(i64, i64),
-    Float,
-    Timestamp,
-    Date,
-    Uuid,
-    Bytes,
-    Json,
-}
-
-impl Logical {
-    /// Whether `==` compares a column of each type, as `pietto check` decides it.
-    #[must_use]
-    pub fn compares(self, other: Self) -> bool {
-        let class = |one| match one {
-            Self::Int | Self::Decimal(..) | Self::Float => 0,
-            Self::Timestamp | Self::Date => 1,
-            Self::Bool => 2,
-            Self::Text => 3,
-            Self::Uuid => 4,
-            Self::Bytes => 5,
-            Self::Json => 6,
-        };
-        class(self) == class(other)
-    }
-
-    /// As Pietto source writes it.
-    #[must_use]
-    pub fn text(self) -> String {
-        match self {
-            Self::Int => "Int".to_owned(),
-            Self::Bool => "Bool".to_owned(),
-            Self::Text => "Text".to_owned(),
-            Self::Decimal(p, s) => format!("Decimal({p}, {s})"),
-            Self::Float => "Float".to_owned(),
-            Self::Timestamp => "Timestamp".to_owned(),
-            Self::Date => "Date".to_owned(),
-            Self::Uuid => "UUID".to_owned(),
-            Self::Bytes => "Bytes".to_owned(),
-            Self::Json => "Json".to_owned(),
-        }
-    }
-}
-
-/// A Text storage that names its column's length.
-fn sized(kind: &'static str, length: i64) -> Vec<(Storage, Logical)> {
-    let length = Some(length);
-    let storage = Storage {
-        length,
-        ..Storage::plain(kind)
-    };
-    vec![(storage, Logical::Text)]
-}
+use crate::snapshot::Column;
 
 /// The largest Text length of a column whose type states none.
 #[must_use]
@@ -109,11 +21,20 @@ pub fn int_range(kind: &str) -> (&'static str, &'static str) {
     match kind {
         "pg_int2" | "my_smallint" => ("-32768", "32767"),
         "pg_int4" | "my_int" => ("-2147483648", "2147483647"),
+        "my_tinyint" => ("-128", "127"),
+        "my_mediumint" => ("-8388608", "8388607"),
+        "my_utinyint" => ("0", "255"),
+        "my_usmallint" => ("0", "65535"),
+        "my_umediumint" => ("0", "16777215"),
+        "my_uint" => ("0", "4294967295"),
+        // An Int is no larger; a value that is fails where a statement reads it.
+        "my_ubigint" => ("0", "9223372036854775807"),
+        "my_year" => ("0", "2155"),
         _ => ("-9223372036854775808", "9223372036854775807"),
     }
 }
 
-/// The Text domain values each target's emission accepts: encoding, collation, padding.
+/// The Text domain that each target's SQL compares by: encoding, collation, padding.
 #[must_use]
 pub fn text_domain(dialect: &str) -> (&'static str, &'static str, &'static str) {
     match dialect {
@@ -124,185 +45,29 @@ pub fn text_domain(dialect: &str) -> (&'static str, &'static str, &'static str) 
     }
 }
 
-/// `numeric(p, s)` from PostgreSQL's typmod; `None` when unconstrained.
-fn numeric_typmod(typmod: i64) -> Option<(i64, i64)> {
-    if typmod < 4 {
+/// The type that a new shape gives `column`, if a storage describes it. None for a SQLite column
+/// whose declared type names none of the types that it can keep, such as `NUMERIC` or no type, or
+/// that a view computes. None also for a SQLite column whose name is empty, which no contract names.
+#[must_use]
+pub fn shape_type(column: &Column) -> Option<Logical> {
+    if matches!(column.sql_type, ColumnType::SqliteComputed { .. }) || column.name.is_empty() {
         return None;
     }
-    let packed = typmod - 4;
-    // PostgreSQL 15 and later keep the scale as an 11-bit signed number.
-    Some(((packed >> 16) & 0xffff, ((packed & 0x7ff) ^ 1024) - 1024))
-}
-
-/// A Decimal the language admits, `1 <= p <= 65` and `0 <= s <= p`, that the target holds.
-fn decimal(kind: &'static str, p: i64, s: i64, limit: i64) -> Option<(Storage, Logical)> {
-    ((1..=limit.min(65)).contains(&p) && (0..=p).contains(&s)).then_some((
-        Storage {
-            kind,
-            length: None,
-            precision: Some(p),
-            scale: Some(s),
-        },
-        Logical::Decimal(p, s),
-    ))
-}
-
-/// Every storage that describes `column`, first the one a new shape takes; empty when none.
-#[must_use]
-pub fn storages(column: &Column) -> Vec<(Storage, Logical)> {
-    let one = |kind, logical| vec![(Storage::plain(kind), logical)];
-    match &column.sql_type {
-        ColumnType::Postgres {
-            oid,
-            typmod,
-            namespace,
-            ..
-        } if namespace == "pg_catalog" => match oid {
-            21 => one("pg_int2", Logical::Int),
-            23 => one("pg_int4", Logical::Int),
-            20 => one("pg_int8", Logical::Int),
-            16 => one("pg_bool", Logical::Bool),
-            25 => one("pg_text", Logical::Text),
-            1043 if *typmod == -1 => one("pg_varchar", Logical::Text),
-            1043 if *typmod > 4 => sized("pg_varchar", typmod - 4),
-            // `bpchar` without a length is no `char(n)`.
-            1042 if *typmod > 4 => sized("pg_char", typmod - 4),
-            701 => one("pg_float8", Logical::Float),
-            1700 => numeric_typmod(*typmod)
-                .and_then(|(p, s)| decimal("pg_numeric", p, s, 65))
-                .into_iter()
-                .collect(),
-            1082 => one("pg_date", Logical::Date),
-            // The routes read only `timestamp(6)`: `timestamp` states no precision, and
-            // `timestamp(p)` with p < 6 rounds microseconds away.
-            1114 if *typmod == 6 => one("pg_timestamp", Logical::Timestamp),
-            2950 if *typmod == -1 => one("pg_uuid", Logical::Uuid),
-            17 => one("pg_bytea", Logical::Bytes),
-            114 => one("pg_json", Logical::Json),
-            3802 => one("pg_jsonb", Logical::Json),
-            _ => Vec::new(),
-        },
-        ColumnType::Mysql {
-            data_type,
-            column_type,
-            max_characters,
-            precision,
-            scale,
-            character_set,
-            ..
-        } => {
-            if column_type.contains("unsigned") {
-                return Vec::new();
-            }
-            match data_type.as_str() {
-                "smallint" => one("my_smallint", Logical::Int),
-                "int" => one("my_int", Logical::Int),
-                "bigint" => one("my_bigint", Logical::Int),
-                "tinyint" if column_type == "tinyint(1)" => one("my_bool01", Logical::Bool),
-                "double" => one("my_double", Logical::Float),
-                "decimal" => match (precision, scale) {
-                    (Some(p), Some(s)) => decimal("my_decimal", *p, *s, 65).into_iter().collect(),
-                    _ => Vec::new(),
-                },
-                "date" => one("my_date", Logical::Date),
-                // The route compares COLUMN_TYPE, as for `binary(16)` below.
-                "datetime" if column_type == "datetime(6)" => {
-                    one("my_datetime", Logical::Timestamp)
-                }
-                "json" => one("my_json", Logical::Json),
-                "tinyblob" | "blob" | "mediumblob" | "longblob" => one("my_blob", Logical::Bytes),
-                "varchar" if character_set.as_deref() == Some("utf8mb4") => match max_characters {
-                    Some(n @ 1..=16383) => sized("my_varchar", *n),
-                    _ => Vec::new(),
-                },
-                "char" if character_set.as_deref() == Some("utf8mb4") => match max_characters {
-                    Some(n @ 1..=255) => sized("my_char", *n),
-                    _ => Vec::new(),
-                },
-                // The length of these four is in bytes.
-                "tinytext" | "text" | "mediumtext" | "longtext"
-                    if character_set.as_deref() == Some("utf8mb4") =>
-                {
-                    let bytes = match data_type.as_str() {
-                        "tinytext" => 255,
-                        "text" => 65_535,
-                        "mediumtext" => 16_777_215,
-                        _ => 4_294_967_295,
-                    };
-                    sized("my_text", bytes)
-                }
-                "varbinary" => match max_characters {
-                    Some(n @ 1..=65535) => vec![(
-                        Storage {
-                            kind: "my_varbinary",
-                            length: Some(*n),
-                            precision: None,
-                            scale: None,
-                        },
-                        Logical::Bytes,
-                    )],
-                    _ => Vec::new(),
-                },
-                "binary" if column_type == "binary(16)" => one("my_uuid_bytes", Logical::Uuid),
-                _ => Vec::new(),
-            }
-        }
-        // The Arrow types DuckDB 2.0.1 exports these as (`to_arrow_table`); UUID exports as a
-        // string and INTEGER as int32, which no Arrow storage describes.
-        ColumnType::Duckdb {
-            name,
-            precision,
-            scale,
-        } => match name.as_str() {
-            "BIGINT" => one("arrow_int64", Logical::Int),
-            "BOOLEAN" => one("arrow_bool", Logical::Bool),
-            "VARCHAR" => one("arrow_string", Logical::Text),
-            "DOUBLE" => one("arrow_float64", Logical::Float),
-            "DATE" => one("arrow_date32", Logical::Date),
-            "TIMESTAMP" => one("arrow_timestamp_us", Logical::Timestamp),
-            "BLOB" => one("arrow_binary", Logical::Bytes),
-            "JSON" => one("arrow_json_utf8", Logical::Json),
-            _ if name.starts_with("DECIMAL(") => match (precision, scale) {
-                (Some(p), Some(s)) => decimal("arrow_decimal128", *p, *s, 38)
-                    .into_iter()
-                    .collect(),
-                _ => Vec::new(),
-            },
-            _ => Vec::new(),
-        },
-        // A column of a STRICT table (the snapshot reader marks any other relation unreadable),
-        // declared as `sqlite_file` admits it; each row's value is checked when the route reads it.
-        ColumnType::Sqlite { declared } => match declared.to_ascii_uppercase().as_str() {
-            "INT" | "INTEGER" => vec![
-                (Storage::plain("sqlite_integer"), Logical::Int),
-                (Storage::plain("sqlite_bool01"), Logical::Bool),
-            ],
-            "REAL" => one("sqlite_real", Logical::Float),
-            "TEXT" => vec![
-                (Storage::plain("sqlite_text"), Logical::Text),
-                (Storage::plain("sqlite_date_text"), Logical::Date),
-                (
-                    Storage::plain("sqlite_timestamp_text_us"),
-                    Logical::Timestamp,
-                ),
-            ],
-            "BLOB" => vec![
-                (Storage::plain("sqlite_blob"), Logical::Bytes),
-                (Storage::plain("sqlite_uuid_blob"), Logical::Uuid),
-            ],
-            _ => Vec::new(),
-        },
-        ColumnType::Postgres { .. } => Vec::new(),
-    }
-}
-
-/// The storage for a field of type `logical` over `column`, if one describes both.
-#[must_use]
-pub fn storage_for(column: &Column, logical: Logical) -> Option<Storage> {
-    storages(column)
+    if let ColumnType::Sqlite { declared } = &column.sql_type
+        && (declared.is_empty() || affinity(declared) == Affinity::Numeric)
+    {
+        let declared = declared.to_ascii_uppercase();
+        return [
+            ("DATETIME", Logical::Timestamp),
+            ("TIMESTAMP", Logical::Timestamp),
+            ("DATE", Logical::Date),
+            ("BOOL", Logical::Bool),
+        ]
         .into_iter()
-        .find(|(_, l)| *l == logical)
-        .map(|(storage, _)| storage)
+        .find_map(|(word, logical)| declared.contains(word).then_some(logical));
+    }
+    let (_, logical) = storages(&column.sql_type).into_iter().next()?;
+    Some(logical)
 }
 
 #[cfg(test)]
@@ -310,27 +75,13 @@ pub fn storage_for(column: &Column, logical: Logical) -> Option<Storage> {
 mod tests {
     use super::*;
 
-    fn column(sql_type: ColumnType) -> Column {
-        Column {
-            ordinal: 1,
-            name: "c".to_owned(),
-            type_text: String::new(),
-            sql_type,
-            not_null: false,
-            collation: None,
-            generated: false,
-            invisible: false,
-        }
-    }
-
     fn pg(oid: i64, typmod: i64) -> Vec<String> {
-        storages(&column(ColumnType::Postgres {
+        storages(&ColumnType::Postgres {
             oid,
             typmod,
             namespace: "pg_catalog".to_owned(),
-            name: String::new(),
-            typtype: "b".to_owned(),
-        }))
+            enumeration: None,
+        })
         .iter()
         .map(|(s, l)| format!("{} {}", s.text(), l.text()))
         .collect()
@@ -343,70 +94,246 @@ mod tests {
         assert!(pg(1700, 4_325_380).is_empty(), "numeric(66): no Decimal");
         assert!(pg(1700, -1).is_empty(), "unconstrained numeric");
         assert!(pg(1700, 329_730).is_empty(), "numeric(5, -2)");
-        assert_eq!(pg(1114, 6), ["pg_timestamp Timestamp"]);
-        assert!(pg(1114, -1).is_empty(), "timestamp without a precision");
-        assert!(pg(1114, 0).is_empty(), "timestamp(0)");
+        assert_eq!(pg(1114, 6), ["pg_timestamp(6) Timestamp"]);
+        assert_eq!(pg(1114, -1), ["pg_timestamp(6) Timestamp"]);
+        assert_eq!(pg(1114, 0), ["pg_timestamp(0) Timestamp"]);
+        assert_eq!(pg(1184, 3), ["pg_timestamptz(3) Instant"]);
+        assert_eq!(pg(1184, -1), ["pg_timestamptz(6) Instant"]);
+        assert!(pg(1184, 7).is_empty(), "no such precision");
         assert_eq!(pg(1043, 14), ["pg_varchar(10) Text"]);
         assert_eq!(pg(1043, -1), ["pg_varchar Text"]);
         assert_eq!(pg(1042, 14), ["pg_char(10) Text"]);
         assert!(pg(1042, -1).is_empty(), "bpchar without a length");
     }
 
+    /// A `numeric` whose own digits no Decimal has takes a field declared Decimal, whatever its digits,
+    /// and no new shape.
+    #[test]
+    fn a_numeric_without_digits_takes_the_digits_of_the_field() {
+        use pietto_emit::_project::project_catalog_storage::storage_mismatch;
+        use pietto_emit::_project::project_sql_emission_contract::read_contract;
+        let numeric = |typmod: i64| ColumnType::Postgres {
+            oid: 1700,
+            typmod,
+            namespace: "pg_catalog".to_owned(),
+            enumeration: None,
+        };
+        let stated = |digits: &str| {
+            let text = format!(
+                r#"{{"storage":{{"kind":"pg_numeric",{digits}}},"nullable":true,"domain":{{}}}}"#
+            );
+            read_contract(text.as_bytes()).unwrap().0
+        };
+        let open = stated(r#""precision":null,"scale":null"#);
+        let sized = stated(r#""precision":10,"scale":3"#);
+        // No digits, numeric(66), numeric(5, -2).
+        for typmod in [-1, 4_325_380, 329_730] {
+            let found = storage_for(&numeric(typmod), Logical::Decimal(20, 4)).unwrap();
+            assert_eq!(
+                (found.text(), found.precision),
+                ("pg_numeric".to_owned(), None)
+            );
+            assert_eq!(storage_for(&numeric(typmod), Logical::Int), None);
+            assert_eq!(storage_for(&numeric(typmod), Logical::Decimal(66, 0)), None);
+            assert_eq!(storage_mismatch(&open, &numeric(typmod)), None);
+            let told = storage_mismatch(&sized, &numeric(typmod));
+            assert_eq!(told.as_deref(), Some("pg_numeric(10, 3)"));
+        }
+        let ten = numeric(655_367);
+        assert_eq!(storage_for(&ten, Logical::Decimal(20, 4)), None);
+        assert_eq!(storage_mismatch(&open, &ten).as_deref(), Some("pg_numeric"));
+        assert_eq!(storage_mismatch(&sized, &ten), None);
+    }
+
+    /// The text of the stated storage has every member that the column can differ in.
+    #[test]
+    fn a_stated_storage_is_told_with_its_members() {
+        use pietto_emit::_project::project_catalog_storage::storage_mismatch;
+        use pietto_emit::_project::project_sql_emission_contract::read_contract;
+        let milliseconds = ColumnType::Postgres {
+            oid: 1114,
+            typmod: 3,
+            namespace: "pg_catalog".to_owned(),
+            enumeration: None,
+        };
+        for (storage, text) in [
+            (r#""kind":"pg_int8""#, "pg_int8"),
+            (r#""kind":"pg_varchar","length":20"#, "pg_varchar(20)"),
+            (
+                r#""kind":"pg_numeric","precision":18,"scale":2"#,
+                "pg_numeric(18, 2)",
+            ),
+            (
+                r#""kind":"pg_timestamp","fractional_seconds":6"#,
+                "pg_timestamp(6)",
+            ),
+        ] {
+            let stated = format!(r#"{{"storage":{{{storage}}},"nullable":true,"domain":{{}}}}"#);
+            let (stated, _) = read_contract(stated.as_bytes()).unwrap();
+            assert_eq!(
+                storage_mismatch(&stated, &milliseconds).as_deref(),
+                Some(text)
+            );
+        }
+    }
+
     fn lite(declared: &str) -> Vec<(&'static str, String)> {
-        storages(&column(ColumnType::Sqlite {
+        storages(&ColumnType::Sqlite {
             declared: declared.to_owned(),
-        }))
+        })
         .into_iter()
         .map(|(s, l)| (s.kind, l.text()))
         .collect()
     }
 
     #[test]
-    fn sqlite_strict_declared_types() {
-        assert_eq!(lite("integer")[0], ("sqlite_integer", "Int".to_owned()));
-        assert_eq!(lite("TEXT")[0], ("sqlite_text", "Text".to_owned()));
-        for declared in [
-            "ANY",
-            "BIGINT",
-            "VARCHAR(25)",
-            "DATE",
-            "BOOLEAN",
-            "NUMERIC",
-            "",
+    fn sqlite_decimal_storage_follows_the_declared_type() {
+        let stored = |declared: &str, precision| {
+            let declared = declared.to_owned();
+            storage_for(
+                &ColumnType::Sqlite { declared },
+                Logical::Decimal(precision, 2),
+            )
+            .map(|storage| storage.kind)
+        };
+        assert_eq!(stored("INT", 18), Some("sqlite_decimal_integer"));
+        assert_eq!(stored("text", 18), Some("sqlite_decimal_text"));
+        assert_eq!(stored("REAL", 15), Some("sqlite_decimal_real"));
+        assert_eq!(stored("bigint", 18), Some("sqlite_decimal_integer"));
+        assert_eq!(stored("varchar(20)", 18), Some("sqlite_decimal_text"));
+        assert_eq!(stored("DOUBLE PRECISION", 15), Some("sqlite_decimal_real"));
+        for (declared, precision) in [
+            ("INTEGER", 19),
+            ("REAL", 16),
+            ("BLOB", 4),
+            ("DECIMAL(10,2)", 10),
+            ("", 4),
         ] {
-            assert!(lite(declared).is_empty(), "{declared}");
+            assert_eq!(stored(declared, precision), None, "{declared}");
         }
     }
 
+    /// Each declared type with the affinity that SQLite 3.53.1 gave the column: what it stored of
+    /// '10', 5 and 7.0.
+    #[test]
+    fn sqlite_storages_follow_the_affinity() {
+        let whole = ["Int", "Bool", "Instant"].as_slice();
+        let text = ["Text", "Date", "Timestamp", "Instant"].as_slice();
+        let bytes = ["Bytes", "UUID"].as_slice();
+        let any = ["Date", "Timestamp", "Instant", "Instant", "Bool", "Int"].as_slice();
+        for (declared, fields, shape) in [
+            ("integer", whole, Some("Int")),
+            ("BIGINT UNSIGNED", whole, Some("Int")),
+            ("TINYINT(1)", whole, Some("Int")),
+            // `INT` stands in both, and comes first.
+            ("FLOATING POINT", whole, Some("Int")),
+            ("CHARINT", whole, Some("Int")),
+            ("TEXT", text, Some("Text")),
+            ("NVARCHAR(25)", text, Some("Text")),
+            ("clob", text, Some("Text")),
+            ("BLOBCHAR", text, Some("Text")),
+            ("BLOB", bytes, Some("Bytes")),
+            ("REALBLOB", bytes, Some("Bytes")),
+            ("", bytes, None),
+            ("REAL", &["Float"], Some("Float")),
+            ("DOUBLE PRECISION", &["Float"], Some("Float")),
+            ("float", &["Float"], Some("Float")),
+            ("DATETIME", any, Some("Timestamp")),
+            ("timestamp", any, Some("Timestamp")),
+            ("DATE", any, Some("Date")),
+            ("BOOLEAN", any, Some("Bool")),
+            ("DECIMAL(10,2)", any, None),
+            ("NUM", any, None),
+            ("STRING", any, None),
+            ("ANY", &[], None),
+        ] {
+            let kept: Vec<String> = lite(declared).into_iter().map(|(_, t)| t).collect();
+            assert_eq!(kept, fields, "{declared}");
+            let column = Column {
+                ordinal: 1,
+                name: "x".to_owned(),
+                type_text: declared.to_owned(),
+                sql_type: ColumnType::Sqlite {
+                    declared: declared.to_owned(),
+                },
+                not_null: false,
+                collation: None,
+                collation_names: Vec::new(),
+                generated: false,
+                invisible: None,
+            };
+            let named = shape_type(&column).map(|logical| logical.text());
+            assert_eq!(named.as_deref(), shape, "{declared}");
+        }
+    }
+
+    /// SQLite converts nothing beside a value that a view computes, so each storage can name it, and
+    /// nothing says which of the three a `Decimal` has.
+    #[test]
+    fn a_computed_column_of_a_sqlite_view_takes_a_field_of_each_type() {
+        use pietto_emit::_project::project_catalog_storage::{storage_mismatch, view_column};
+        use pietto_emit::_project::project_sql_emission_contract::read_contract;
+        let computed = ColumnType::SqliteComputed { numeric: false };
+        let fields: std::collections::BTreeSet<String> =
+            storages(&computed).iter().map(|(_, t)| t.text()).collect();
+        let each = [
+            "Bool",
+            "Bytes",
+            "Date",
+            "Float",
+            "Instant",
+            "Int",
+            "Text",
+            "Timestamp",
+            "UUID",
+        ];
+        assert_eq!(fields.iter().collect::<Vec<_>>(), each);
+        assert_eq!(storage_for(&computed, Logical::Decimal(9, 2)), None);
+        for kind in ["integer", "text", "real"] {
+            let stated = format!(
+                r#"{{"storage":{{"kind":"sqlite_decimal_{kind}"}},"nullable":true,"domain":{{}}}}"#
+            );
+            let (stated, _) = read_contract(stated.as_bytes()).unwrap();
+            assert_eq!(storage_mismatch(&stated, &computed), None, "{kind}");
+            // Beside a column of type NUM SQLite reads the text '10' as a number.
+            let mismatch = storage_mismatch(&stated, &view_column("NUM"));
+            assert_eq!(mismatch.is_some(), kind == "text", "{kind}");
+        }
+        let fields: std::collections::BTreeSet<String> = (storages(&view_column("NUM")).iter())
+            .map(|(_, t)| t.text())
+            .collect();
+        let numbers = each
+            .into_iter()
+            .filter(|t| !["Bytes", "Text", "UUID"].contains(t));
+        assert!(fields.iter().eq(numbers), "{fields:?}");
+        let declared = "num".to_owned();
+        assert_eq!(view_column("num"), ColumnType::Sqlite { declared });
+    }
+
     fn mysql(data_type: &str, column_type: &str) -> Vec<(&'static str, Logical)> {
-        storages(&column(ColumnType::Mysql {
+        storages(&ColumnType::Mysql {
             data_type: data_type.to_owned(),
             column_type: column_type.to_owned(),
             max_characters: Some(16),
             precision: Some(10),
             scale: Some(2),
-            datetime_precision: None,
             character_set: Some("utf8mb4".to_owned()),
-        }))
+            enum_comparison: pietto_emit::_project::project_mysql_enum::Comparison::Unproved,
+        })
         .into_iter()
         .map(|(s, l)| (s.kind, l))
         .collect()
     }
 
     /// The table agrees with the routes' own rules: each PostgreSQL and MySQL storage it gives
-    /// is one whose result type code the rows reader expects of that column, a Timestamp or UUID
-    /// storage only a column of the catalog type the routes require, and each SQLite storage a
-    /// column declared as `sqlite_file` admits for its logical type.
+    /// is one whose result type code the rows reader expects of that column, and a UUID storage only
+    /// a column of the one type whose values they read. `sqlite_file` reads the table itself.
     #[test]
     fn agrees_with_the_routes() {
-        use pietto_emit::_project::project_sqlite_emission::STORAGES;
         use pietto_exec::_project::project_execution_reader::CODES;
-        use pietto_exec::_project::project_execution_source::temporal_uuid_catalog;
-        use pietto_execution::execution::_sqlite::DECLARED;
         let code = |kind: &str| CODES.iter().find(|(k, _)| *k == kind).map(|(_, c)| *c);
         let catalog = |logical: Logical| match logical {
-            Logical::Timestamp => Some(temporal_uuid_catalog(true)),
-            Logical::Uuid => Some(temporal_uuid_catalog(false)),
+            Logical::Uuid => Some(((2950, -1), "binary(16)")),
             _ => None,
         };
         // PostgreSQL: the routes' type oids and others, under each kind of type modifier.
@@ -418,13 +345,12 @@ mod tests {
             .chain([700, 1042, 1043, 1083, 1184, 1266]);
         for oid in oids {
             for typmod in [-1, 0, 3, 6, 14, 655_367, 4_259_844, 4_325_380] {
-                let found = storages(&column(ColumnType::Postgres {
+                let found = storages(&ColumnType::Postgres {
                     oid,
                     typmod,
                     namespace: "pg_catalog".to_owned(),
-                    name: String::new(),
-                    typtype: "b".to_owned(),
-                }));
+                    enumeration: None,
+                });
                 for (storage, logical) in found {
                     assert_eq!(code(storage.kind), Some(oid), "{}", storage.kind);
                     if let Some(((want, modifier), _)) = catalog(logical) {
@@ -443,12 +369,15 @@ mod tests {
         // MySQL: the protocol type code of each information_schema DATA_TYPE.
         const PROTOCOL: &[(&str, i64)] = &[
             ("tinyint", 1),
+            ("mediumint", 9),
+            ("year", 13),
             ("smallint", 2),
             ("int", 3),
             ("double", 5),
             ("bigint", 8),
             ("date", 10),
             ("datetime", 12),
+            ("timestamp", 7),
             ("json", 245),
             ("decimal", 246),
             ("tinyblob", 252),
@@ -465,8 +394,13 @@ mod tests {
             ("binary", 254),
         ];
         let column_types = |data_type: &'static str| match data_type {
-            "tinyint" => vec!["tinyint(1)", "tinyint(4)"],
+            "tinyint" => vec!["tinyint", "tinyint(1)", "tinyint unsigned"],
+            "smallint" => vec!["smallint", "smallint unsigned"],
+            "mediumint" => vec!["mediumint", "mediumint(5) unsigned zerofill"],
+            "int" => vec!["int", "int unsigned"],
+            "bigint" => vec!["bigint", "bigint unsigned"],
             "datetime" => vec!["datetime", "datetime(3)", "datetime(6)"],
+            "timestamp" => vec!["timestamp", "timestamp(3)", "timestamp(6)"],
             "binary" => vec!["binary(15)", "binary(16)"],
             other => vec![other],
         };
@@ -479,33 +413,9 @@ mod tests {
                     }
                 }
             }
-            assert!(mysql(data_type, &format!("{data_type} unsigned")).is_empty());
-        }
-        // SQLite: the declared types of a STRICT table, and some only another table may have.
-        for declared in [
-            "INT",
-            "integer",
-            "REAL",
-            "Text",
-            "BLOB",
-            "ANY",
-            "NUMERIC",
-            "BIGINT",
-            "VARCHAR(25)",
-            "DATE",
-            "DATETIME",
-            "BOOLEAN",
-            "",
-        ] {
-            let admitted: Vec<(&str, String)> = DECLARED
-                .iter()
-                .filter(|(_, kinds)| kinds.contains(&declared.to_ascii_uppercase().as_str()))
-                .filter_map(|(tag, _)| {
-                    let (_, kind) = STORAGES.iter().find(|(t, _)| t == tag)?;
-                    Some((*kind, (*tag).to_owned()))
-                })
-                .collect();
-            assert_eq!(lite(declared), admitted, "{declared}");
+            if !data_type.ends_with("int") {
+                assert!(mysql(data_type, &format!("{data_type} unsigned")).is_empty());
+            }
         }
     }
 }

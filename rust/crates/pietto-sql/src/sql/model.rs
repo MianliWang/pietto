@@ -16,12 +16,18 @@
 pub enum SqlArtifactKind {
     /// `RELATION`
     Relation,
+    /// native: the count of a data rule's violations (`check_shapes`).
+    Check,
+    /// native: the rows that violate a data rule.
+    CheckRows,
 }
 impl SqlArtifactKind {
-    pub const ALL: &'static [Self] = &[Self::Relation];
+    pub const ALL: &'static [Self] = &[Self::Relation, Self::Check, Self::CheckRows];
     pub fn value(self) -> &'static str {
         match self {
             Self::Relation => "relation",
+            Self::Check => "check",
+            Self::CheckRows => "check_rows",
         }
     }
 }

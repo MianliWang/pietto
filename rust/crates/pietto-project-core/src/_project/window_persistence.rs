@@ -508,6 +508,7 @@ pub fn _window_result_type(
                 kind: ProjectResolvedTypeKind::Builtin,
                 symbol: None,
                 nested: None,
+                digits: value_type.column_digits(),
             }));
         }
         TypeKind::Enum => ProjectResolvedTypeKind::Enum,

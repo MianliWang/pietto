@@ -7,16 +7,22 @@
 //! reads the open one ([`ShadowScope::current`], the `ContextVar` read);
 //! outside a `with` block that is [`ShadowScope::default`].
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use indexmap::IndexSet;
-use pietto_ast::ast_nodes::{Ast, Definition, FunctionDef, Id, NodeId, Script, Span};
+use pietto_ast::ast_nodes::{
+    Ast, Definition, FunctionDef, Id, ImportItem, ModuleDeclarationKind, NodeId,
+    RelationshipTemplate, Script, Span,
+};
 
 /// py: `_builtin_shadows.py:22`
-pub const _SHADOWABLE: &[&str] = &["Float", "Text", "concat", "max", "min"];
+pub const _SHADOWABLE: &[&str] = &["Decimal", "Float", "Text", "concat", "max", "min"];
+
+/// A file, and what it imports or a relationship that it declares, by the name read there.
+pub type Import = (Option<Arc<pyvalue::PyStr>>, ModuleDeclarationKind, String);
 
 /// The state of `_CONCAT_FILES` and `_IMPORTED` for one analysis.
 #[derive(Debug, Clone, Default)]
@@ -30,6 +36,8 @@ pub struct ShadowScope {
     /// The defs the analyzed scripts declare, by name and span, which a misspelled call in the
     /// same file may mean (`expressions::near_name`).
     pub callables: Vec<(String, Span)>,
+    /// The list of [`Self::imports`], which an open scope makes once.
+    pub imports: Option<Rc<OnceCell<Rc<Vec<Import>>>>>,
 }
 
 thread_local! {
@@ -48,6 +56,33 @@ impl ShadowScope {
     #[must_use]
     pub fn enter(&self) -> ShadowGuard {
         ShadowGuard(Some(CURRENT.with(|scope| scope.replace(self.clone()))))
+    }
+
+    /// The imports and the relationships of each file, in the order of the arena. They stay there
+    /// as written, where a project analysis reads its modules without them.
+    #[must_use]
+    pub fn imports(&self, ast: &Ast) -> Rc<Vec<Import>> {
+        let list = || {
+            let import = |raw| {
+                if let Some(id) = ast.cast::<RelationshipTemplate>(raw) {
+                    let (path, name) = (ast.get(id).span.path.clone(), ast.get(id).name.clone());
+                    return Some((path, ModuleDeclarationKind::Relationship, name));
+                }
+                let item = ast.get(ast.cast::<ImportItem>(raw)?);
+                let local = item.local_name.as_ref().filter(|name| !name.is_empty());
+                let name = local.unwrap_or(&item.exported_name).clone();
+                Some((
+                    item.exported_name_span.path.clone(),
+                    item.declaration_kind,
+                    name,
+                ))
+            };
+            Rc::new(ast.ids().filter_map(import).collect())
+        };
+        match &self.imports {
+            Some(once) => Rc::clone(once.get_or_init(list)),
+            None => list(),
+        }
     }
 }
 
@@ -133,6 +168,7 @@ pub fn builtin_shadows(
         concat_files,
         imported: Some(Rc::new(RefCell::new(imported.into_iter().collect()))),
         callables,
+        imports: Some(Rc::default()),
     }
 }
 

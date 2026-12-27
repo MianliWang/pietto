@@ -1,0 +1,29 @@
+# Users, event deliveries (an event may come twice) and exchange rates.
+export shape User, shape Event, shape Rate
+
+type PerUnit = Decimal(12, 6)
+
+# table users
+shape User:
+    user_id: Int
+    signup_time: Timestamp
+    country: Text | None  # 2
+    user_key = unique(user_id)
+
+# table events
+shape Event:
+    event_id: Int
+    user_id: Int
+    event_time: Timestamp
+    kind: Text  # 4
+    amount_cents: Int | None
+    currency: Text | None  # 3
+    ingest_id: Int
+    delivery_key = unique(ingest_id)
+
+# table rates
+shape Rate:
+    currency: Text  # 3
+    rate_time: Timestamp
+    usd_per_unit: PerUnit
+    rate_key = unique(currency, rate_time)

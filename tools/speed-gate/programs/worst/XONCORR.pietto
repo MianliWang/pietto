@@ -1,0 +1,10 @@
+from "binding.pietto" import source people, source visits
+
+query xoncorr:
+    from people
+    left join visits on visits.person_id == people.person_id
+    let m = visits.amount if visits.campaign == "p3" and visits.channel == "web" and visits.device == "phone" and visits.status == "done" and visits.segment == "new" else None
+    let d = visits.day if visits.campaign == "p3" and visits.channel == "web" and visits.device == "phone" and visits.status == "done" and visits.segment == "new" else None
+    group by people.city
+    select people.city, spent = sum(m), last_day = max(d), n = count(m)
+    order by city

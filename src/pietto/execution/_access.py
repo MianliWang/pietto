@@ -5,10 +5,11 @@ environment. The call checks them, never a constructor."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 __all__ = [
     "DuckDBArrowInput",
+    "DuckDBArrowResources",
     "ExecutionLimits",
     "MySQLAccess",
     "MySQLDeploymentPremise",
@@ -74,27 +75,29 @@ class PostgresDeploymentPremise:
     compiled query's own sources and requalifies them on every attempt; it
     does not verify the commitment.
 
-    ``verify_keys`` (keyword-only, default ``False``) checks the data against
-    the declared keys: with it ``True``, an execute() attempt of a statement
-    that joins sources and aggregates checks every declared ``unique(...)``
-    key of each source it reads under Pietto's ``==``, in its own READ ONLY
-    transaction as it opens, before any statement or batch; two equal rows
-    fail it with PIE-R2007 (``source_key_duplicate``). A value that is not
-    exactly a bool is PIE-R1002, and save(), save_recoverable(), recover()
-    and relay_live() refuse ``True`` (PIE-R1002 ``premise_verify_not_admitted``).
+    ``verify`` (keyword-only) says how an attempt verifies, as it opens and
+    before any statement or batch, the facts that the shapes declare and the
+    query relies on: each field it reads that is never None, each
+    ``unique(...)`` key that a proof of the compiler uses, and the contract's
+    collation of each Text field that it compares, orders or groups.
+    ``"catalog"``, the default, asks the database's catalog and refuses with
+    PIE-R2007 what it does not prove (``source_null_unproven``,
+    ``source_key_unproven``, ``source_collation_mismatch``). ``"data"`` scans
+    the data for the NULLs and duplicates that the catalog leaves
+    (``source_null_found``, ``source_key_duplicate``). ``"trust"`` verifies
+    nothing. Any other value is PIE-R1002, and save(), save_recoverable(),
+    recover() and relay_live() refuse ``"data"`` (PIE-R1002
+    ``premise_verify_not_admitted``).
 
     Managed operator compliance: NOT_INDEPENDENTLY_VERIFIED
     """
 
     schemas: tuple[str, ...]
-    verify_keys: bool = field(default=False, kw_only=True)
+    verify: Literal["catalog", "data", "trust"] = field(default="catalog", kw_only=True)
 
     def __repr__(self) -> str:
-        # While verify_keys is False the text stays what it was before the field existed.
-        keys = (
-            "" if self.verify_keys is False else f", verify_keys={self.verify_keys!r}"
-        )
-        return f"{type(self).__qualname__}(schemas={self.schemas!r}{keys})"
+        verify = "" if self.verify == "catalog" else f", verify={self.verify!r}"
+        return f"{type(self).__qualname__}(schemas={self.schemas!r}{verify})"
 
     def __reduce_ex__(self, protocol):
         raise TypeError(
@@ -147,27 +150,29 @@ class MySQLDeploymentPremise:
     compiled query's own sources and requalifies them on every attempt; it
     does not verify the commitment.
 
-    ``verify_keys`` (keyword-only, default ``False``) checks the data against
-    the declared keys: with it ``True``, an execute() attempt of a statement
-    that joins sources and aggregates checks every declared ``unique(...)``
-    key of each source it reads under Pietto's ``==``, in its own READ ONLY
-    transaction as it opens, before any statement or batch; two equal rows
-    fail it with PIE-R2007 (``source_key_duplicate``). A value that is not
-    exactly a bool is PIE-R1002, and save(), save_recoverable(), recover()
-    and relay_live() refuse ``True`` (PIE-R1002 ``premise_verify_not_admitted``).
+    ``verify`` (keyword-only) says how an attempt verifies, as it opens and
+    before any statement or batch, the facts that the shapes declare and the
+    query relies on: each field it reads that is never None, each
+    ``unique(...)`` key that a proof of the compiler uses, and the contract's
+    collation of each Text field that it compares, orders or groups.
+    ``"catalog"``, the default, asks the database's catalog and refuses with
+    PIE-R2007 what it does not prove (``source_null_unproven``,
+    ``source_key_unproven``, ``source_collation_mismatch``). ``"data"`` scans
+    the data for the NULLs and duplicates that the catalog leaves
+    (``source_null_found``, ``source_key_duplicate``). ``"trust"`` verifies
+    nothing. Any other value is PIE-R1002, and save(), save_recoverable(),
+    recover() and relay_live() refuse ``"data"`` (PIE-R1002
+    ``premise_verify_not_admitted``).
 
     Managed operator compliance: NOT_INDEPENDENTLY_VERIFIED
     """
 
     schemas: tuple[str, ...]
-    verify_keys: bool = field(default=False, kw_only=True)
+    verify: Literal["catalog", "data", "trust"] = field(default="catalog", kw_only=True)
 
     def __repr__(self) -> str:
-        # While verify_keys is False the text stays what it was before the field existed.
-        keys = (
-            "" if self.verify_keys is False else f", verify_keys={self.verify_keys!r}"
-        )
-        return f"{type(self).__qualname__}(schemas={self.schemas!r}{keys})"
+        verify = "" if self.verify == "catalog" else f", verify={self.verify!r}"
+        return f"{type(self).__qualname__}(schemas={self.schemas!r}{verify})"
 
     def __reduce_ex__(self, protocol):
         raise TypeError(
@@ -204,6 +209,28 @@ class DuckDBArrowInput:
         )
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class DuckDBArrowResources:
+    """What one ``duckdb_arrow`` attempt may use; a field left ``None`` keeps
+    its default.
+
+    ``input_bytes`` bounds the Arrow bytes of the columns that the query
+    reads, which execute() copies: 1 GiB, at most 16 GiB. ``memory_bytes`` is
+    DuckDB's ``memory_limit``, a whole number of GiB: 2 GiB, at most 32 GiB.
+    ``threads`` is DuckDB's: 1 for a query with an ``avg`` or a ``Float``
+    ``sum``, variance or standard deviation, whose last bits depend on the
+    order in which the rows are added, else 4, at most 16. With more, the
+    order of rows that no ``order by`` decides, and window values such as
+    ``row_number`` over tied rows, change from run to run; with 1 thread two
+    runs over the same input give the same rows in the same order. execute()
+    checks the values, and ``outcome.resources`` holds what the attempt used.
+    """
+
+    input_bytes: int | None = None
+    memory_bytes: int | None = None
+    threads: int | None = None
+
+
 @dataclass(frozen=True, slots=True, eq=False)
 class SQLiteFileInput:
     """The one SQLite database file of one ``sqlite_file`` execute() call.
@@ -229,15 +256,22 @@ class ExecutionLimits:
     each batch; ``max_rows`` and ``max_bytes`` bound what is delivered;
     ``max_bytes`` also counts the route's qualifying profile and catalog
     reads. ``seconds`` is the attempt's deadline. Each PostgreSQL statement is
-    also limited to 10 seconds by the server. They bound delivery, not what a
+    also limited to 10 seconds by the server, but for one that returns lists,
+    which has the time left of ``seconds``. They bound delivery, not what a
     driver receives: the PostgreSQL rows route receives the whole native
-    result at the first batch, so bound the query itself with ``limit``."""
+    result at the first batch, so bound the query itself with ``limit``. Only
+    a result with lists arrives as its batches are read.
+    ``second_run`` is whether a ``mysql_rows`` attempt may run its statement
+    once more, with its temporary tables on disk, when the server had no
+    memory left for them and no row was handed out; the other routes have no
+    such run."""
 
     batch_rows: int = 256
     batch_bytes: int = 1024 * 1024
     max_rows: int = 1048576
     max_bytes: int = 64 * 1024 * 1024
     seconds: float = 20.0
+    second_run: bool = True
 
 
 @dataclass(frozen=True, slots=True)

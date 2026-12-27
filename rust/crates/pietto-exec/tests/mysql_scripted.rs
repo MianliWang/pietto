@@ -14,20 +14,24 @@ use std::sync::{Arc, OnceLock};
 
 use pietto_drivers::Value as Native;
 use pietto_drivers::mysql::conn::{ConnectParams, Connection};
+use pietto_emit::_project::project_premise_proof::RelationPremises;
 use pietto_emit::_project::project_sql_emission_cli::{_emit_owner, _prepare_emission_context};
-use pietto_emit::_project::project_sql_emission_rendering::{MysqlNeeds, mysql_hint, plans_again};
+use pietto_emit::_project::project_sql_emission_rendering::{MysqlNeeds, mysql_hint};
 use pietto_emit::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome;
+use pietto_exec::_project::project_check_execution::{
+    CheckRun, CheckedRule, ServerStatement, run_checks,
+};
 use pietto_exec::_project::project_execution::{
     CompiledExecution, ExecutionFailure, ExecutionLimits, ExecutionRequest, MySQLAccess,
-    MySQLDeploymentPremise, PIN_CHECK, PostgresAccess, prepare_execution,
+    MySQLDeploymentPremise, PIN_CHECK, PostgresAccess, SECOND_RUN, Verify, prepare_execution,
 };
-use pietto_exec::_project::project_execution_mysql::MySQLExecution;
+use pietto_exec::_project::project_execution_mysql::{MySQLExecution, MySQLShared};
 use pietto_exec::_project::project_execution_mysql_context::{
-    CONTEXT_SQL, MySQLSourceQualification, mysql_text_packet_requirements,
+    CONTEXT_SQL, MySQLSourceQualification, admit_view_reads, mysql_text_packet_requirements,
 };
 use pietto_exec::_project::project_execution_mysql_control::MySQLControl;
 use pietto_exec::_project::project_execution_mysql_native::{
-    Channel, MySQLError, NativeStatement, failure, read_control,
+    Channel, Control, MySQLError, NativeStatement, failure, read_control,
 };
 use pietto_exec::_project::project_execution_postgres::{OwnerError, PostgresExecution};
 use pietto_exec::_project::project_execution_source::RetainedSourceRequirement;
@@ -36,6 +40,7 @@ use pietto_exec::_project::project_guard_preparation::prepare_guarded_output;
 use pietto_exec::_project::project_guard_program::statement_for;
 use pietto_exec::_project::project_guard_rendering::render_guard;
 use pietto_exec::_project::project_guard_runtime::prepare_guarded_execution;
+use pietto_exec::_project::project_premise_verification::{FailedPremise, PremiseSubject};
 use pietto_exec::_project::project_public_execution::prepare_mysql_attempt;
 use pietto_exec::_project::project_refinement::{RefinedQuery, TieRefinement, prepare_refinement};
 use pietto_exec::_project::project_refinement_enumeration::prepare_refined_execution;
@@ -46,10 +51,11 @@ use pietto_exec::py::{
 };
 use pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralPolicy;
 use pietto_project_base::_project::project_compiled_schema::{VERSIONS, Value as CompiledValue};
+use pietto_sql::sql::mysql_render::MYSQL_PINS;
 use scripted::mysql::{
-    BINARY, Bin, Cmd, DOUBLE, Event, IN_TRANS, LONGLONG, NEWDECIMAL, NOT_NULL, READ_ONLY, Relation,
-    Reply, Server, Session, TINY, UTF8MB4_BIN, VAR_STRING, World, binary_head, binary_row, col,
-    eof, err, ok, simple_result,
+    BINARY, Bin, Cmd, DATE, DOUBLE, Event, IN_TRANS, LONGLONG, NEWDECIMAL, NOT_NULL, READ_ONLY,
+    Relation, Reply, Server, Session, TINY, UTF8MB4_BIN, VAR_STRING, World, binary_head,
+    binary_row, col, eof, err, ok, simple_result, text_result,
 };
 
 const SOURCE: (&str, &str) = ("phase66", "phase66 source é");
@@ -136,7 +142,7 @@ fn premise(access: &Arc<MySQLAccess>, artifact: &Artifact) -> Arc<MySQLDeploymen
         sources: artifact.fields().sources().to_vec(),
         schemas: vec!["phase66".to_owned()],
         basis: "EXPLICIT_MANAGED_DEPLOYMENT_PREMISE".to_owned(),
-        verify_keys: false,
+        verify: Verify::Trust,
     })
 }
 
@@ -469,10 +475,15 @@ fn guarded_run_verifies_its_own_context_and_delivers_rows() {
         vec![Bin::Int(1), Bin::Int(10)],
         vec![Bin::Int(2), Bin::Null],
     ];
-    let server = Server::start(w, healthy());
-    let request = guarded(&access(server.port));
-    let mut owner = MySQLExecution::new(CompiledExecution::Guarded(request)).expect("an owner");
-    delivers_two_rows(&mut owner, &server);
+    // Also where the first run of the guarded statement ends without memory for its tables.
+    for failed in [0, 1] {
+        let script = without_memory(OWN_TABLE, failed, Vec::new());
+        let server = Server::start(w.clone(), script);
+        let request = guarded(&access(server.port));
+        let mut owner = MySQLExecution::new(CompiledExecution::Guarded(request)).expect("an owner");
+        delivers_two_rows(&mut owner, &server);
+        assert_eq!(owner.outcome().notes.len(), failed);
+    }
 }
 
 /// A CTE whose last column tells its readers which rows it keeps has it in a guard statement
@@ -481,7 +492,7 @@ fn guarded_run_verifies_its_own_context_and_delivers_rows() {
 fn a_guard_statement_names_the_kept_column_of_a_cte() {
     let preparation = guard_fixture::edited(27, "right_limit_1", "mysql", "kept", |line| {
         let value = line.replace(
-            r"    from rhs\n    select:\n        id\n        key\n    limit 1\n",
+            r"    from rhs\n    select:\n        id\n        key\n    order by id\n    limit 1\n",
             r"    from rhs\n    where key != 0\n    select:\n        id\n        key = 100 / key\n",
         );
         let on = r"inner join r on lhs.id == r.id\n";
@@ -505,7 +516,7 @@ fn a_guard_statement_names_the_kept_column_of_a_cte() {
     .expect("a guarded request");
     let written = preparation.artifact.fields().rendered().sql.clone();
     let written = String::from_utf8(written).expect("UTF-8");
-    assert_eq!(written.matches("`kept`) AS (").count(), 1, "{written}");
+    assert_eq!(written.matches(" AS `kept` FROM ").count(), 1, "{written}");
     for kind in ["data", "guard", "combined"] {
         let guard = statement_for(&request.program, kind, None).and_then(|s| render_guard(&s));
         let sql = String::from_utf8(guard.expect(kind).sql).expect("UTF-8");
@@ -617,6 +628,11 @@ fn only_explain_plan_note_has_a_purpose_bound_exception() {
         (true, ("Note", 9999, "unknown"), false),
     ];
     for (explain, (level, code, message), accepted) in cases {
+        let control = if explain {
+            Control::Explain
+        } else {
+            Control::Read
+        };
         let artifact = bag();
         let script = move |s: &mut Session, cmd: &Cmd| match cmd {
             Cmd::Query(sql) if sql.starts_with("EXPLAIN SELECT ") => {
@@ -656,8 +672,7 @@ fn only_explain_plan_note_has_a_purpose_bound_exception() {
             Channel::Data,
             "EXPLAIN SELECT * FROM `v`",
             &[],
-            false,
-            explain,
+            control,
         );
         if accepted {
             let (metadata, rows) = read.map_err(|e| raised(&e)).expect("accepted");
@@ -727,7 +742,8 @@ fn unstarted_control_thread_can_be_cleaned_without_a_join_error() {
     let artifact = bag();
     let owner = owner(&artifact, 3306, ExecutionLimits::default());
     let mut control = MySQLControl::new(owner.control(), "offline");
-    control.join().expect("an unstarted join");
+    control.interrupted().expect("an unstarted interrupt");
+    control.join();
     assert!(control.thread.is_none() && control.joined());
 }
 
@@ -777,6 +793,42 @@ fn native_epoch_requires_same_server_and_explicit_control_context() {
             data_epochs >= 1,
             "{changed}: the data epoch was admitted first"
         );
+    }
+}
+
+/// The control connection finds no transaction of the data session: the server ended the session
+/// where it has no thread of it or the transaction is over, and otherwise does not record
+/// transactions.
+#[test]
+fn a_session_that_the_server_ended_is_missing() {
+    for (state, thread, label) in [
+        (None, false, "MYSQL_SESSION_MISSING"),
+        (Some("ROLLED BACK"), true, "MYSQL_SESSION_MISSING"),
+        (None, true, "MYSQL_TRANSACTION_OBSERVATION_REQUIRED"),
+    ] {
+        let artifact = bag();
+        let w = world(&artifact);
+        let epoch = state.map(|state| {
+            let mut epoch = w.epoch("REPEATABLE READ");
+            epoch[2] = Some(state.to_owned());
+            epoch
+        });
+        let script = move |s: &mut Session, cmd: &Cmd| match cmd {
+            Cmd::Query(sql) if s.conn == 1 && sql.starts_with("SELECT t.THREAD_ID") => {
+                let names: Vec<String> = (0..10).map(|i| format!("c{i}")).collect();
+                let names: Vec<&str> = names.iter().map(String::as_str).collect();
+                let rows: Vec<_> = epoch.clone().into_iter().collect();
+                Some(Reply::Packets(simple_result(&names, &rows, s.status())))
+            }
+            Cmd::Query(sql) if sql.starts_with("SELECT THREAD_ID") => {
+                let rows = Vec::from_iter(thread.then(|| vec![Some("107".to_owned())]));
+                Some(Reply::Packets(simple_result(&["id"], &rows, s.status())))
+            }
+            _ => None,
+        };
+        let server = Server::start(w, script);
+        let mut owner = owner(&artifact, server.port, ExecutionLimits::default());
+        assert_eq!(code(owner.open()), exec(label), "{state:?} {thread}");
     }
 }
 
@@ -927,7 +979,7 @@ fn catalog_reads(server: &Server) -> Vec<String> {
 
 /// `test_explicit_premise_reaches_metadata_but_does_not_replace_qualification`: with the
 /// premise, the reader still needs the catalog: a source the catalog does not list is
-/// `MYSQL_SOURCE_METADATA_REQUIRED` after one TABLES read, and no qualification exists.
+/// `MYSQL_SOURCE_RELATION_MISSING` after one TABLES read, and no qualification exists.
 #[test]
 fn explicit_premise_reaches_metadata_but_does_not_replace_qualification() {
     let artifact = bag();
@@ -935,7 +987,7 @@ fn explicit_premise_reaches_metadata_but_does_not_replace_qualification() {
     w.relations.clear();
     let server = Server::start(w, healthy());
     let mut owner = owner(&artifact, server.port, ExecutionLimits::default());
-    assert_eq!(code(owner.open()), exec("MYSQL_SOURCE_METADATA_REQUIRED"));
+    assert_eq!(code(owner.open()), exec("MYSQL_SOURCE_RELATION_MISSING"));
     let reads = catalog_reads(&server);
     assert!(reads[0].contains("information_schema.TABLES"), "{reads:?}");
     assert!(
@@ -1036,48 +1088,530 @@ fn discovered_dependency_cannot_widen_accepted_scope() {
     assert!(owner.qualification().is_none());
 }
 
-/// A source view with a column that MySQL may compute for a row that an outer JOIN adds without a
-/// partner, such as `cast(1 as signed)` or a NULL test, is `MYSQL_VIEW_COMPUTED_COLUMN` as the
-/// attempt opens; a view whose column is a bare literal or an operation over a column delivers.
-#[test]
-fn source_view_with_a_computed_column_is_refused() {
-    let artifact = bag();
-    let columns = world(&artifact).relations[&source_key()].columns.clone();
+/// A source view over `phase66`.`t` whose first column is `form`, and that table.
+fn computing_world(artifact: &Artifact, form: &str, tail: &str) -> World {
+    let columns = world(artifact).relations[&source_key()].columns.clone();
     let quoted = |name: &str| format!("`{}`", name.replace('`', "``"));
-    for (form, refused) in [
-        ("cast(1 as signed)", true),
-        ("(`x`.`order.id` is null)", true),
-        ("(`x`.`order.id` + 1)", false),
-        ("1", false),
+    let select: Vec<String> = (columns.iter().enumerate())
+        .map(|(i, c)| {
+            let read = if i == 0 {
+                form.to_owned()
+            } else {
+                format!("`x`.{}", quoted(&c.name))
+            };
+            format!("{read} AS {}", quoted(&c.name))
+        })
+        .collect();
+    let body = format!("select {} from `phase66`.`t` `x`{tail}", select.join(","));
+    let mut w = view_world(artifact, "INVOKER", &body);
+    let table = Relation {
+        kind: "BASE TABLE".to_owned(),
+        engine: Some("InnoDB".to_owned()),
+        show: vec!["CREATE TABLE `t` (`id` bigint) ENGINE=InnoDB".to_owned()],
+        columns,
+    };
+    w.relations
+        .insert(("phase66".to_owned(), "t".to_owned()), table);
+    w
+}
+
+/// A source view with a computed column, a LIMIT or a GROUP BY delivers where the statement reads it
+/// once and has no outer JOIN; the session has the optimizer switches off that the view needs off, and
+/// for a view that needs none it is left alone.
+#[test]
+fn source_view_that_computes_delivers_in_a_statement_without_an_outer_join() {
+    let artifact = bag();
+    let exists = " where exists(select 1 from `phase66`.`t` `y` where (`y`.`order.id` = 1))";
+    for (form, tail, off) in [
+        (
+            "`x`.`order.id`",
+            " where (current_user() = 'pietto_query@%')",
+            Some("'index_merge_intersection=off'"),
+        ),
+        ("cast(1 as signed)", "", None),
+        ("(`x`.`order.id` is null)", "", None),
+        ("(`x`.`order.id` + 1)", "", None),
+        ("1", "", None),
+        (
+            "(case when (`x`.`order.id` > 1) then 1 else 0 end)",
+            "",
+            None,
+        ),
+        ("coalesce(`x`.`order.id`,0)", " limit 3", None),
+        ("count(0)", " group by `x`.`order.id`", None),
+        (
+            "count(0)",
+            " group by (`x`.`order.id` + 1e0)",
+            Some("'derived_condition_pushdown=off'"),
+        ),
+        (
+            "(`x`.`order.id` + 1)",
+            " where (`x`.`order.id` in (1,2))",
+            Some("'index_merge_intersection=off'"),
+        ),
+        (
+            "`x`.`order.id`",
+            exists,
+            Some(
+                "'index_merge_intersection=off,materialization=off,duplicateweedout=off,block_nested_loop=off',\
+                 optimizer_search_depth=62",
+            ),
+        ),
     ] {
-        let select: Vec<String> = (columns.iter().enumerate())
-            .map(|(i, c)| {
-                let read = if i == 0 {
-                    form.to_owned()
-                } else {
-                    format!("`x`.{}", quoted(&c.name))
-                };
-                format!("{read} AS {}", quoted(&c.name))
-            })
+        let server = Server::start(computing_world(&artifact, form, tail), healthy());
+        let mut owner = owner(&artifact, server.port, ExecutionLimits::default());
+        delivers_two_rows(&mut owner, &server);
+        let queries = server.queries(0);
+        let set: Vec<&str> = (queries.iter())
+            .filter_map(|q| q.strip_prefix("SET SESSION optimizer_switch="))
             .collect();
-        let body = format!("select {} from `phase66`.`t` `x`", select.join(","));
-        let mut w = view_world(&artifact, "INVOKER", &body);
-        let table = Relation {
-            kind: "BASE TABLE".to_owned(),
-            engine: Some("InnoDB".to_owned()),
-            show: vec!["CREATE TABLE `t` (`id` bigint) ENGINE=InnoDB".to_owned()],
-            columns: columns.clone(),
+        assert_eq!(set, off.into_iter().collect::<Vec<_>>(), "{form}{tail}");
+    }
+}
+
+/// A lower view supplies the month. Only a comparison relying on its English
+/// spelling needs the language of the data session, once for the whole attempt.
+#[test]
+fn a_view_reads_the_date_language_only_for_a_comparison_that_needs_it() {
+    const READ: &str = "SELECT @@SESSION.lc_time_names";
+    let artifact = bag();
+    let mut base = computing_world(&artifact, "`x`.`order.id`", "");
+    let outer = base.relations.get_mut(&source_key()).expect("outer");
+    let mut below = outer.clone();
+    below.show[0] = below.show[0].replace(SOURCE.1, "below").replacen(
+        " AS select ",
+        " AS select monthname(date'2024-03-05') AS `m`,",
+        1,
+    );
+    below
+        .columns
+        .insert(0, col("m", VAR_STRING, 0, UTF8MB4_BIN));
+    outer.show[0] = outer.show[0].replace("`phase66`.`t`", "`phase66`.`below`");
+    base.relations
+        .insert(("phase66".to_owned(), "below".to_owned()), below);
+
+    let ai = "utf8mb4_0900_ai_ci";
+    let de = Some("de_DE");
+    let lexical = Some(("ViewSourceError", "MYSQL_VIEW_LEXICAL_CONTEXT"));
+    let invalid = Some(("ExecutionError", "MYSQL_NATIVE_CONTEXT"));
+    let twice = " where ((`x`.`m` = 'Marz') or (`x`.`m` = 'April'))";
+    let fixed = " where ((`x`.`m` collate utf8mb4_0900_ai_ci) = 'Marz')";
+    let year = " where (date_format(date'2024-03-05','%Y') = '2024')";
+    let both = " where (`x`.`m` = 'MARCH')";
+    for (tail, made, locale, reads, error) in [
+        ("", ai, de, 0, None),
+        (year, ai, de, 0, None),
+        (fixed, ai, de, 0, None),
+        (twice, "utf8mb4_0900_bin", de, 0, None),
+        (" where (`x`.`m` = 'MARZ')", ai, de, 0, lexical),
+        (twice, ai, Some("en_US"), 1, None),
+        (twice, ai, de, 1, lexical),
+        (" where (lower(`x`.`m`) = 'marz')", ai, de, 1, lexical),
+        (twice, ai, None, 1, invalid),
+        (both, ai, Some("en_US"), 1, lexical),
+        (both, ai, de, 1, lexical),
+    ] {
+        let mut world = base.clone();
+        if tail == both {
+            // Either way we must refuse. The language decides which view fails first.
+            let key = ("phase66".to_owned(), "below".to_owned());
+            let inner = world.relations.get_mut(&key).expect("below");
+            inner.show[0].push_str(" where (monthname(date'2024-03-05') = 'March')");
+            inner.show[2] = made.to_owned();
+        }
+        let view = world.relations.get_mut(&source_key()).expect("outer");
+        view.show[0].push_str(tail);
+        view.show[2] = made.to_owned();
+        let server = Server::start(world, move |s: &mut Session, cmd: &Cmd| match cmd {
+            Cmd::Query(sql) if sql == READ => Some(Reply::Packets(simple_result(
+                &["@@SESSION.lc_time_names"],
+                &[vec![locale.map(str::to_owned)]],
+                s.status(),
+            ))),
+            _ => None,
+        });
+        let mut owner = owner(&artifact, server.port, ExecutionLimits::default());
+        if let Some((class, label)) = error {
+            assert_eq!(
+                code(owner.open()),
+                (class.to_owned(), label.to_owned()),
+                "{tail}"
+            );
+            assert!(owner.qualification().is_none());
+            if error == lexical {
+                let source = owner.failed_premise().expect("the outer view");
+                assert_eq!((&*source.namespace, &*source.name), SOURCE);
+                let refused = source.view.as_ref().expect("a view");
+                let why = refused.explanation.as_deref().expect("reason");
+                let first = if tail == both && locale == de {
+                    "below"
+                } else {
+                    SOURCE.1
+                };
+                assert!(why.starts_with(&format!("view phase66.{first} ")), "{why}");
+            }
+        } else {
+            owner.open().map_err(|e| raised(&e)).expect(tail);
+            owner.close();
+        }
+        let mut seen = Vec::new();
+        for event in server.events() {
+            if let Event::Cmd(conn, Cmd::Query(sql)) = event
+                && sql.to_ascii_lowercase().contains("lc_time_names")
+            {
+                seen.push((conn, sql));
+            }
+        }
+        assert_eq!(seen, vec![(0, READ.to_owned()); reads], "{made} {tail}");
+    }
+}
+
+/// The catalog derives IS_NULLABLE for expressions too. Only direct projections down to a table
+/// may use it as evidence, including a projection through another projection.
+#[test]
+fn a_mysql_view_proves_only_plain_projections() {
+    use pietto_exec::_project::project_premise_verification::mysql_facts;
+
+    let artifact = bag();
+    for (form, nested, proven) in [
+        ("`x`.`order.id`", false, true),
+        ("ifnull(`x`.`order.id`,1)", false, false),
+        ("`x`.`order.id`", true, true),
+        ("ifnull(`x`.`order.id`,1)", true, false),
+    ] {
+        let mut world = computing_world(&artifact, form, "");
+        if nested {
+            let mut root = computing_world(&artifact, "`x`.`order.id`", "");
+            let outer = root.relations.get_mut(&source_key()).expect("outer");
+            outer.show[0] = outer.show[0].replace("`phase66`.`t`", "`phase66`.`below`");
+            let mut below = world
+                .relations
+                .insert(source_key(), outer.clone())
+                .expect("inner");
+            below.show[0] = below.show[0].replace(SOURCE.1, "below");
+            world
+                .relations
+                .insert(("phase66".to_owned(), "below".to_owned()), below);
+        }
+        let server = Server::start(world, |session: &mut Session, cmd: &Cmd| {
+            if let Cmd::Query(sql) = cmd
+                && sql.contains("IS_NULLABLE")
+            {
+                let rows = ["order.id", "amount value"]
+                    .map(|name| vec![Some(name.to_owned()), Some("NO".to_owned())]);
+                return Some(Reply::Packets(simple_result(
+                    &["COLUMN_NAME", "IS_NULLABLE"],
+                    &rows,
+                    session.status(),
+                )));
+            }
+            if let Cmd::Query(sql) = cmd
+                && sql.starts_with("SELECT COLUMN_NAME,COLLATION_NAME ")
+            {
+                let rows = [vec![
+                    Some("text `\"é".to_owned()),
+                    Some("utf8mb4_0900_bin".to_owned()),
+                ]];
+                return Some(Reply::Packets(simple_result(
+                    &["COLUMN_NAME", "COLLATION_NAME"],
+                    &rows,
+                    session.status(),
+                )));
+            }
+            None
+        });
+        let mut owner = owner(&artifact, server.port, ExecutionLimits::default());
+        owner.open().map_err(|e| raised(&e)).expect(form);
+        let facts = mysql_facts(
+            &owner,
+            &RelationPremises {
+                namespace: SOURCE.0.into(),
+                name: SOURCE.1.into(),
+                non_null: vec!["order.id".into(), "amount value".into()],
+                keys: Vec::new(),
+                collations: vec![("text `\"é".to_owned(), "utf8mb4_0900_bin".to_owned())],
+            },
+        )
+        .map_err(|e| raised(&e))
+        .expect("facts");
+        assert!(
+            facts
+                .collations
+                .contains(&("text `\"é".to_owned(), "utf8mb4_0900_bin".to_owned()))
+        );
+        assert!(
+            facts.not_null.iter().any(|name| name == "amount value"),
+            "{form} {nested}"
+        );
+        assert_eq!(
+            facts.not_null.iter().any(|name| name == "order.id"),
+            proven,
+            "{form} {nested}"
+        );
+    }
+}
+
+/// What a view holds decides which statements may read it: one that reads it again, one that reads a
+/// computed column behind an outer JOIN, and a count or a test over a subquery.
+#[test]
+fn a_statement_is_refused_by_how_it_reads_a_source_view() {
+    let artifact = bag();
+    let exists = " where exists(select 1 from `phase66`.`t` `y`)";
+    let left = "SELECT 1 FROM `phase66`.`t` AS `a` LEFT JOIN VIEW AS `b` ON (1)";
+    let right = "SELECT 1 FROM VIEW AS `a` LEFT JOIN `phase66`.`t` AS `b` ON (1)";
+    let twice = "SELECT 1 FROM VIEW AS `a` INNER JOIN VIEW AS `b` ON (1)";
+    let both = "SELECT 1 FROM `phase66`.`t` AS `a` WHERE NOT EXISTS (SELECT 1 FROM VIEW AS `b`) AND EXISTS (SELECT 1 FROM VIEW AS `c`)";
+    let none = "SELECT 1 FROM `phase66`.`t` AS `a` WHERE NOT EXISTS (SELECT 1 FROM VIEW AS `b`)";
+    let on = " left join `phase66`.`t` `z` on((`z`.`order.id` = (select max(`y`.`order.id`) from `phase66`.`t` `y`)))";
+    let counted = "SELECT COUNT(DISTINCT `a`.`order.id`) FROM VIEW AS `a`";
+    let highest = "(select max(`y`.`order.id`) from `phase66`.`t` `y`)";
+    let union = " union select `y`.* from `phase66`.`t` `y`";
+    let all = " union all select `y`.* from `phase66`.`t` `y`";
+    let equal =
+        "SELECT 1 FROM `phase66`.`t` AS `a` JOIN VIEW AS `b` ON (`b`.`order.id` = `a`.`order.id`)";
+    let lookup = "SELECT 1 FROM `phase66`.`t` AS `a` JOIN VIEW AS `b` ON (`b`.`order.id` = `a`.`order.id` OR `b`.`order.id` IS NULL)";
+    let member = "SELECT 5 IN (SELECT `b`.`order.id` FROM VIEW AS `b`)";
+    let absent = "SELECT 1 WHERE 5 NOT IN (SELECT `b`.`order.id` FROM VIEW AS `b`)";
+    let miss = Some(("VIEW_EXPRESSION", "UNION DISTINCT"));
+    for (form, tail, sql, refused) in [
+        ("`x`.`order.id`", union, equal, None),
+        ("`x`.`order.id`", all, lookup, None),
+        ("`x`.`order.id`", union, lookup, miss),
+        ("`x`.`order.id`", union, member, miss),
+        ("`x`.`order.id`", union, absent, miss),
+        (
+            "`x`.`order.id`",
+            union,
+            "SELECT ' OR x IS NULL' FROM VIEW",
+            None,
+        ),
+        (
+            "1",
+            "",
+            left,
+            Some(("VIEW_COMPUTED_COLUMN", "computes order.id")),
+        ),
+        (
+            "cast(1 as signed)",
+            "",
+            left,
+            Some(("VIEW_COMPUTED_COLUMN", "computes order.id")),
+        ),
+        (
+            "(`x`.`order.id` is null)",
+            "",
+            left,
+            Some(("VIEW_COMPUTED_COLUMN", "computes order.id")),
+        ),
+        ("(`x`.`order.id` + 1)", "", left, None),
+        ("1", "", right, None),
+        ("1", " limit 9", left, None),
+        (
+            "1",
+            " limit 9",
+            twice,
+            Some(("VIEW_READ_TWICE", "its LIMIT may choose")),
+        ),
+        ("1", "", twice, None),
+        ("abs(`x`.`order.id`)", exists, left, None),
+        (
+            "abs(`x`.`order.id`)",
+            on,
+            both,
+            Some(("VIEW_EXPRESSION", "has a LEFT JOIN whose condition holds")),
+        ),
+        ("abs(`x`.`order.id`)", on, none, None),
+        ("abs(`x`.`order.id`)", exists, both, None),
+        ("abs(`x`.`order.id`)", "", counted, None),
+        (
+            highest,
+            "",
+            counted,
+            Some(("VIEW_COMPUTED_COLUMN", "computes order.id in a subquery")),
+        ),
+        (highest, " limit 9", counted, None),
+        (highest, "", right, None),
+    ] {
+        let server = Server::start(computing_world(&artifact, form, tail), healthy());
+        let mut owner = owner(&artifact, server.port, ExecutionLimits::default());
+        owner.open().map_err(|e| raised(&e)).expect(form);
+        let name = format!("`{}`.`{}`", SOURCE.0, SOURCE.1.replace('`', "``"));
+        let read = admit_view_reads(&mut owner, &sql.replace("VIEW", &name));
+        match refused {
+            None => read.map_err(|e| raised(&e)).expect(sql),
+            Some((label, says)) => {
+                assert_eq!(code(read), exec(&format!("MYSQL_SOURCE_{label}")), "{sql}");
+                let premise = owner.failed_premise().expect("a source");
+                let sentence = premise
+                    .view
+                    .as_ref()
+                    .and_then(|view| view.explanation.clone());
+                assert!(sentence.is_some_and(|text| text.contains(says)), "{sql}");
+            }
+        }
+    }
+}
+
+/// MySQL shows a view over a table that is gone with a warning, which is no unknown failure.
+#[test]
+fn a_source_view_over_a_table_that_is_gone_names_the_view() {
+    let artifact = bag();
+    let script = |s: &mut Session, cmd: &Cmd| {
+        let shown = matches!(cmd, Cmd::Query(sql) if sql.starts_with("SHOW CREATE VIEW "));
+        shown.then(|| {
+            let names = [
+                "View",
+                "Create View",
+                "character_set_client",
+                "collation_connection",
+            ];
+            let row = names.map(|_| Some(SOURCE.1.to_owned())).to_vec();
+            let mut packets = simple_result(&names, &[row], s.status());
+            packets.pop();
+            packets.push(eof(s.status(), 1));
+            Reply::Packets(packets)
+        })
+    };
+    let server = Server::start(computing_world(&artifact, "1", ""), script);
+    let mut owner = owner(&artifact, server.port, ExecutionLimits::default());
+    assert_eq!(code(owner.open()), exec("MYSQL_SOURCE_METADATA_REQUIRED"));
+    let premise = owner.failed_premise().expect("a source");
+    assert_eq!((&*premise.namespace, &*premise.name), SOURCE);
+    let sentence = premise
+        .view
+        .as_ref()
+        .and_then(|view| view.explanation.clone());
+    assert!(sentence.is_some_and(|text| text.contains("cannot open view")));
+}
+
+/// MySQL merges a view and sends the integers that it computes in the type of the expression, which need
+/// not be the catalog's: read from a view, not from a table.
+#[test]
+fn an_integer_of_a_source_view_has_any_width() {
+    let artifact = bag();
+    for view in [true, false] {
+        let mut world = if view {
+            computing_world(&artifact, "if((`x`.`order.id` > 1),1,2)", "")
+        } else {
+            world(&artifact)
         };
-        w.relations
-            .insert(("phase66".to_owned(), "t".to_owned()), table);
+        world.result[0] = col("record_id", TINY, NOT_NULL, BINARY);
+        for row in &mut world.rows {
+            row[0] = Bin::Tiny(1);
+        }
+        let server = Server::start(world, healthy());
+        let mut owner = owner(&artifact, server.port, ExecutionLimits::default());
+        if view {
+            delivers_two_rows(&mut owner, &server);
+        } else {
+            let refused = owner.__next__().map(|_| ()).expect_err("a changed type");
+            assert_eq!(raised(&refused).1, "EXECUTION_METADATA");
+        }
+    }
+}
+
+/// A call that is not in the lists ends the attempt with the function's name and a sentence that
+/// names the view; so does a form that the reader does not know.
+#[test]
+fn source_view_with_a_refused_call_or_form_names_it() {
+    let artifact = bag();
+    for (form, tail, label, function, says) in [
+        (
+            "current_user()",
+            "",
+            "MYSQL_VIEW_UNQUALIFIED_CALL",
+            Some("current_user"),
+            "reads the server",
+        ),
+        (
+            "1",
+            " where exists(select current_user() from `phase66`.`t` `y`)",
+            "MYSQL_VIEW_UNQUALIFIED_CALL",
+            Some("current_user"),
+            "reads the server",
+        ),
+        (
+            "rand()",
+            "",
+            "MYSQL_VIEW_UNQUALIFIED_CALL",
+            Some("rand"),
+            "another value at each call",
+        ),
+        (
+            "`phase66`.`twice`(1)",
+            "",
+            "MYSQL_VIEW_UNQUALIFIED_CALL",
+            Some("phase66.twice"),
+            "not MySQL's own",
+        ),
+        (
+            "get_lock('a',0)",
+            "",
+            "MYSQL_VIEW_UNQUALIFIED_CALL",
+            Some("get_lock"),
+            "reads the server",
+        ),
+        (
+            "1",
+            " group by `x`.`order.id` with rollup",
+            "MYSQL_VIEW_TRAILING_SYNTAX",
+            None,
+            "at WITH ROLLUP",
+        ),
+    ] {
+        let server = Server::start(computing_world(&artifact, form, tail), healthy());
+        let mut owner = owner(&artifact, server.port, ExecutionLimits::default());
+        assert_eq!(code(owner.open()).1, label, "{form}");
+        let premise = owner.failed_premise().expect("a source");
+        assert_eq!((&*premise.namespace, &*premise.name), SOURCE);
+        let view = premise.view.as_ref().expect("a view");
+        assert_eq!(view.function.as_deref(), function);
+        let sentence = view.explanation.as_deref().expect("a sentence");
+        assert!(sentence.contains(says), "{sentence}");
+        assert!(owner.qualification().is_none());
+    }
+}
+
+/// MySQL reads an indexed generated column in place of its expression. One that does not hold the
+/// value ends an attempt that names what the expression reads, before any row is asked for; the
+/// failure names it, though the statement does not. The same holds for an index over an expression.
+#[test]
+fn an_indexed_generated_column_that_rounds_what_the_statement_reads_is_refused() {
+    let artifact = bag();
+    let (column, index) = ("the generated column balance of ", "the index b of ");
+    for (balance, key, refused) in [
+        ("float", "`balance`", Some(column)),
+        ("bigint", "`balance`", None),
+        ("bigint", "(cast(`order.id` as float))", Some(index)),
+        ("bigint", "(cast(`order.id` as double))", None),
+    ] {
+        let mut w = world(&artifact);
+        let source = w.relations.get_mut(&source_key()).expect("source");
+        let mut column = col("balance", DOUBLE, 0, BINARY);
+        column.extra = "STORED GENERATED";
+        source.columns.push(column);
+        source.show = vec![format!(
+            "CREATE TABLE `{}` (\n  `order.id` bigint NOT NULL,\n  `balance` {balance} \
+             GENERATED ALWAYS AS (abs(`order.id`)) STORED,\n  KEY `b` ({key})\n) \
+             ENGINE=InnoDB",
+            SOURCE.1
+        )];
         let server = Server::start(w, healthy());
         let mut owner = owner(&artifact, server.port, ExecutionLimits::default());
-        if refused {
-            assert_eq!(code(owner.open()).1, "MYSQL_VIEW_COMPUTED_COLUMN", "{form}");
-            assert!(owner.qualification().is_none());
-        } else {
+        let Some(named) = refused else {
             delivers_two_rows(&mut owner, &server);
-        }
+            continue;
+        };
+        assert_eq!(code(owner.open()).1, "MYSQL_SOURCE_READ_TIME_GENERATED");
+        let premise = owner.failed_premise().expect("the source");
+        assert_eq!(
+            (&*premise.namespace, &*premise.name),
+            (SOURCE.0, SOURCE.1),
+            "{premise:?}"
+        );
+        let view = premise.view.as_ref().expect("why");
+        let why = view.explanation.as_deref().unwrap_or_default();
+        assert!(why.starts_with(&format!("{named}phase66.")), "{why}");
     }
 }
 
@@ -1184,6 +1718,233 @@ fn a_statement_error_keeps_the_transaction_and_is_rolled_back() {
     assert_eq!(
         (primary.0.as_str(), primary.2.as_deref()),
         ("query", Some("21000"))
+    );
+}
+
+/// The file by which MySQL names a temporary table of its own.
+const OWN_TABLE: &str = "./tmp/#sql1_d_1fc3";
+
+/// The first `failed` statements end with MySQL's error 1146 for `table`, each after `rows`.
+fn without_memory(
+    table: &'static str,
+    failed: usize,
+    rows: Vec<Vec<u8>>,
+) -> impl Fn(&mut Session, &Cmd) -> Option<Reply> + Send + Sync + 'static {
+    let left = std::sync::atomic::AtomicUsize::new(failed);
+    let missing = err(1146, "42S02", &format!("Table '{table}' doesn't exist"));
+    let result = result_cols(&bag());
+    move |s: &mut Session, cmd: &Cmd| {
+        use std::sync::atomic::Ordering;
+        let fails = matches!(cmd, Cmd::Execute(_))
+            && (left.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))).is_ok();
+        fails.then(|| {
+            let mut out = Vec::new();
+            if !rows.is_empty() {
+                out = binary_head(&result, s.status());
+                out.extend(rows.iter().cloned());
+            }
+            out.push(missing.clone());
+            Reply::Packets(out)
+        })
+    }
+}
+
+/// How many statements the data connection sent that `are` such.
+fn sent(server: &Server, are: impl Fn(&Cmd) -> bool) -> usize {
+    server.commands(0).iter().filter(|cmd| are(cmd)).count()
+}
+
+/// The attempt ends with MySQL's error 1146 of its first run and is rolled back.
+fn runs_once(owner: &mut MySQLExecution, server: &Server) {
+    assert_eq!(next_err(owner).errno(), Some(1146));
+    assert_eq!(sent(server, |cmd| matches!(cmd, Cmd::Execute(_))), 1);
+    assert!(
+        !server
+            .queries(0)
+            .iter()
+            .any(|sql| sql.contains("big_tables"))
+    );
+    let o = owner.outcome();
+    assert_eq!(
+        (o.transaction.as_str(), o.delivery.as_str(), &*o.notes),
+        ("ROLLBACK_ACK", "FAILED", &[][..])
+    );
+}
+
+/// The server had no memory for a temporary table of its own: before any batch the attempt runs
+/// once more in its own session, in a new transaction and with every check, and says so.
+#[test]
+fn a_statement_without_memory_for_its_tables_runs_a_second_time() {
+    let artifact = bag();
+    // At once, or after rows that the client had received and handed to nobody.
+    for rows in [Vec::new(), vec![binary_row(&row(7)); 3]] {
+        let script = without_memory(OWN_TABLE, 1, rows);
+        let server = Server::start(world(&artifact), script);
+        let mut owner = owner(&artifact, server.port, ExecutionLimits::default());
+        delivers_two_rows(&mut owner, &server);
+        assert_eq!(owner.outcome().notes, [SECOND_RUN]);
+        assert_eq!(owner.outcome().cleanup_failures, []);
+        assert_eq!(server.logins().len(), 2);
+        let own = ["ROLLBACK", "SET ", "START ", "COMMIT"];
+        let own: Vec<_> = (server.queries(0).into_iter())
+            .skip_while(|sql| !sql.contains("time_zone="))
+            .skip(1)
+            .filter(|sql| own.iter().any(|word| sql.starts_with(word)))
+            .collect();
+        let begin = [
+            "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+            "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY",
+        ];
+        let again = ["ROLLBACK", "SET SESSION big_tables=ON"];
+        assert_eq!(own, [&begin[..], &again, &begin, &["COMMIT"]].concat());
+        let queries = server.queries(0);
+        let catalog = |run: &[String]| {
+            let reads = |sql: &&String| sql.starts_with("SHOW") || sql.contains("information_");
+            run.iter().filter(reads).cloned().collect::<Vec<_>>()
+        };
+        let runs: Vec<_> = (queries.split(|sql| sql.starts_with("START ")))
+            .map(catalog)
+            .collect();
+        assert!(!runs[1].is_empty() && runs[1] == runs[2], "{queries:#?}");
+    }
+}
+
+/// A second failure of the same kind is the attempt's own.
+#[test]
+fn a_statement_runs_at_most_twice() {
+    let artifact = bag();
+    let server = Server::start(
+        world(&artifact),
+        without_memory(OWN_TABLE, usize::MAX, vec![]),
+    );
+    let mut owner = owner(&artifact, server.port, ExecutionLimits::default());
+    assert_eq!(next_err(&mut owner).errno(), Some(1146));
+    assert_eq!(sent(&server, |cmd| matches!(cmd, Cmd::Execute(_))), 2);
+    let o = owner.outcome();
+    assert_eq!(
+        (o.transaction.as_str(), o.delivery.as_str(), &*o.notes),
+        ("ROLLBACK_ACK", "FAILED", &[SECOND_RUN][..])
+    );
+}
+
+/// No second run where the limits turn it off, a table of the user is missing or a batch was
+/// handed out.
+#[test]
+fn a_statement_runs_once_where_a_second_run_does_not_help_or_is_too_late() {
+    let artifact = bag();
+    let off = ExecutionLimits {
+        second_run: false,
+        ..ExecutionLimits::default()
+    };
+    for (table, limits) in [
+        (OWN_TABLE, off),
+        ("phase66.#sql1_d_1fc3", ExecutionLimits::default()),
+        ("phase66.orders", ExecutionLimits::default()),
+    ] {
+        let server = Server::start(world(&artifact), without_memory(table, 1, vec![]));
+        runs_once(&mut owner(&artifact, server.port, limits), &server);
+    }
+    let rows = vec![binary_row(&row(7)); 2];
+    let server = Server::start(world(&artifact), without_memory(OWN_TABLE, 1, rows));
+    let limits = ExecutionLimits {
+        batch_rows: 1,
+        ..ExecutionLimits::default()
+    };
+    let mut owner = owner(&artifact, server.port, limits);
+    assert!(
+        owner
+            .__next__()
+            .map_err(|e| raised(&e))
+            .expect("a batch")
+            .is_some()
+    );
+    assert!(
+        owner
+            .__next__()
+            .map_err(|e| raised(&e))
+            .expect("a batch")
+            .is_some()
+    );
+    runs_once(&mut owner, &server);
+    assert_eq!(owner.outcome().rows, 2);
+}
+
+/// Where the account may not change the setting, the first run's failure stands.
+#[test]
+fn a_refused_setting_leaves_the_failure_of_the_first_run() {
+    let artifact = bag();
+    let first = without_memory(OWN_TABLE, 1, vec![]);
+    let script = move |s: &mut Session, cmd: &Cmd| match cmd {
+        Cmd::Query(sql) if sql.contains("big_tables") => {
+            Some(Reply::Packets(vec![err(1227, "42000", "Access denied")]))
+        }
+        cmd => first(s, cmd),
+    };
+    let server = Server::start(world(&artifact), script);
+    let mut owner = owner(&artifact, server.port, ExecutionLimits::default());
+    assert_eq!(next_err(&mut owner).errno(), Some(1146));
+    let o = owner.outcome();
+    assert_eq!(
+        (o.transaction.as_str(), &*o.notes, o.cleanup_failures.len()),
+        ("ROLLBACK_ACK", &[][..], 0)
+    );
+}
+
+/// Both runs share the deadline of the attempt, and a cancel ends the second as it ends the first.
+#[test]
+fn a_second_run_has_the_deadline_and_the_cancel_of_the_attempt() {
+    for cancels in [false, true] {
+        let artifact = bag();
+        let owned = Arc::new(OnceLock::<Arc<MySQLShared>>::new());
+        let (control, first) = (owned.clone(), without_memory(OWN_TABLE, 1, vec![]));
+        let script = move |s: &mut Session, cmd: &Cmd| {
+            first(s, cmd).or_else(|| {
+                let second = matches!(cmd, Cmd::Execute(_));
+                if second && cancels {
+                    control.get().expect("the control").cancel(false);
+                }
+                second.then_some(Reply::Silent)
+            })
+        };
+        let server = Server::start(world(&artifact), script);
+        let limits = ExecutionLimits {
+            seconds: if cancels { 30.0 } else { 3.0 },
+            ..ExecutionLimits::default()
+        };
+        let mut owner = owner(&artifact, server.port, limits);
+        let _ = owned.set(owner.control());
+        let since = std::time::Instant::now();
+        next_err(&mut owner);
+        assert!(since.elapsed() < std::time::Duration::from_secs(8));
+        let terminal = if cancels { "CANCELLED" } else { "DEADLINE" };
+        assert_eq!(owner.terminal(), Some(terminal));
+        assert_eq!(owner.outcome().notes, [SECOND_RUN]);
+        assert_eq!(sent(&server, |cmd| matches!(cmd, Cmd::Execute(_))), 2);
+    }
+}
+
+/// A read past the route's 10 seconds leaves the session busy: the attempt closes the connection
+/// and sends it no other command, for a ping or a ROLLBACK would wait another 10 seconds.
+#[test]
+fn a_read_past_its_wait_closes_the_connection() {
+    let artifact = bag();
+    let script =
+        |_: &mut Session, cmd: &Cmd| matches!(cmd, Cmd::Execute(_)).then_some(Reply::Silent);
+    let server = Server::start(world(&artifact), script);
+    let mut owner = owner(&artifact, server.port, ExecutionLimits::default());
+    let error = next_err(&mut owner);
+    assert_eq!(raised(&error).0, "ReadTimeoutError");
+    let sent = server.commands(0);
+    assert!(matches!(sent.last(), Some(Cmd::Execute(_))), "{sent:#?}");
+    let o = owner.outcome();
+    assert_eq!(
+        (
+            o.transaction.as_str(),
+            o.delivery.as_str(),
+            o.cleanup.as_str(),
+            o.cleanup_failures.len()
+        ),
+        ("UNKNOWN", "FAILED", "LOCAL_CLOSED_REMOTE_UNOBSERVED", 0)
     );
 }
 
@@ -1378,11 +2139,7 @@ fn source_reader_bounds_hold_at_the_documented_numbers() {
         let refused = raised(&owner.open().expect_err("refused"));
         match expected {
             Ok(objects) => {
-                assert_eq!(
-                    refused,
-                    exec("MYSQL_SOURCE_COLUMN_METADATA_REQUIRED"),
-                    "{shape:?}"
-                );
+                assert_eq!(refused, exec("MYSQL_SOURCE_COLUMN_MISSING"), "{shape:?}");
                 let qualified = owner.qualification().map(|q| q.objects.len());
                 assert_eq!(qualified, Some(objects), "{shape:?}");
             }
@@ -1474,7 +2231,7 @@ fn source_reader_reads_sources_then_registry_relations_in_contract_order() {
             .chain(std::iter::once(&"t".to_owned()))
             .map(|n| (n.clone(), None))
             .collect();
-        let w = closure_world(&artifact, &views, &tables, "utf8mb4_0900_ai_ci", &engines);
+        let w = closure_world(&artifact, &views, &tables, "latin1_bin", &engines);
         let server = Server::start(w, healthy());
         let a = access(server.port);
         let requirements: Vec<Arc<RetainedSourceRequirement>> = (capabilities(&artifact)
@@ -1529,7 +2286,7 @@ fn source_reader_reads_sources_then_registry_relations_in_contract_order() {
             assert_eq!(refused.1, "MYSQL_VIEW_LEXICAL_CONTEXT");
             assert!(owner.qualification().is_none());
         } else {
-            assert_eq!(refused, exec("MYSQL_SOURCE_COLUMN_METADATA_REQUIRED"));
+            assert_eq!(refused, exec("MYSQL_SOURCE_COLUMN_MISSING"));
             assert_eq!(owner.qualification().map(|q| q.objects.len()), Some(4));
         }
     }
@@ -1548,11 +2305,7 @@ fn pinned_reads(commands: &[Cmd]) -> usize {
         .filter(|sql| sql.contains(&source) && !sql.ends_with(" LIMIT 0"))
         .collect();
     for sql in &reads {
-        let again = plans_again(sql.as_bytes());
-        let hint = mysql_hint(MysqlNeeds {
-            again,
-            ..MysqlNeeds::default()
-        });
+        let hint = mysql_hint(MysqlNeeds::default().read_in(sql.as_bytes()));
         let pins = hint.strip_prefix("/*+ ").expect("a hint");
         assert_eq!(sql.matches("SET_VAR(").count(), 1, "{sql}");
         assert!(sql.contains(pins), "{sql}");
@@ -1625,19 +2378,44 @@ fn retained_source_admission_completes_and_pages_rows() {
     w.rows = (1..=2)
         .map(|id| [id, id, id, 0, id].map(Bin::Int).to_vec())
         .collect();
+    let refined = |server: &Server| {
+        let a = access(server.port);
+        let request = prepare_refined_execution(
+            &q,
+            PostgresAccessOrMySQLAccess::MySQLAccess(a.clone()),
+            Arc::new(limits.clone()),
+            "stable",
+            Some(premise(&a, &artifact)),
+            "",
+            None,
+        )
+        .expect("a refined request");
+        MySQLExecution::new(CompiledExecution::Refined(request)).expect("an owner")
+    };
+    // The registry is a source too. Qualification must fail before reading its row. Subsequent
+    // pages may see another choice or clock. The page's own outer join can miss the row.
+    for (form, tail, label) in [
+        ("`x`.`order.id`", " limit 1", "VIEW_READ_TWICE"),
+        ("`x`.`order.id`", " where (now() is not null)", "VIEW_CALL"),
+        ("coalesce(`x`.`order.id`,1)", "", "VIEW_COMPUTED_COLUMN"),
+    ] {
+        let mut changed = w.clone();
+        let view = computing_world(&artifact, form, tail);
+        changed
+            .relations
+            .insert(source_key(), view.relations[&source_key()].clone());
+        let server = Server::start(changed, healthy());
+        assert_eq!(
+            code(refined(&server).open()),
+            exec(&format!("MYSQL_SOURCE_{label}")),
+            "{form}{tail}"
+        );
+    }
+    // What a refined attempt stores names its snapshot, so it never runs a second time.
+    let server = Server::start(w.clone(), without_memory(OWN_TABLE, 1, Vec::new()));
+    runs_once(&mut refined(&server), &server);
     let server = Server::start(w, healthy());
-    let a = access(server.port);
-    let request = prepare_refined_execution(
-        &q,
-        PostgresAccessOrMySQLAccess::MySQLAccess(a.clone()),
-        Arc::new(limits),
-        "stable",
-        Some(premise(&a, &artifact)),
-        "",
-        None,
-    )
-    .expect("a refined request");
-    let mut owner = MySQLExecution::new(CompiledExecution::Refined(request)).expect("an owner");
+    let mut owner = refined(&server);
     delivers_two_rows(&mut owner, &server);
     let progress = owner.enumeration.as_ref().map(|e| e.progress());
     assert_eq!(progress, Some((2, 1, true, false)));
@@ -1784,6 +2562,135 @@ fn cancel_after_request_verification_precedes_connection() {
     owner.cancel(false);
     assert_eq!(code(owner.open()), exec("EXECUTION_CANCELED"));
     assert!(owner.outcome().delivery == "FAILED" && server.logins().is_empty());
+}
+
+/// What the server does with the statements of an attempt.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Late {
+    /// The control connection's own statement gets no answer.
+    Statement,
+    /// The ping before `COMMIT` gets none.
+    Ping,
+    /// Each answer to the attempt's end and to the cancel takes 0.9 s.
+    Each,
+}
+
+/// A deadline or a cancel ends an attempt within one bound of about two seconds, whatever still
+/// waits for the server: a statement of the control connection, the statements of the cancel or
+/// those of the attempt's end, one after the other. One that comes during the attempt's end
+/// settles no other end.
+#[test]
+fn a_cancel_or_a_deadline_ends_an_attempt_on_a_silent_or_slow_server() {
+    let cases = [
+        (Late::Statement, false, false),
+        (Late::Ping, true, false),
+        (Late::Ping, true, true),
+        (Late::Each, false, false),
+        (Late::Each, true, false),
+        (Late::Each, true, true),
+    ];
+    std::thread::scope(|scope| {
+        for (late, ends, deadline) in cases {
+            scope.spawn(move || late_answers(late, ends, deadline));
+        }
+    });
+}
+
+fn late_answers(late: Late, ends: bool, deadline: bool) {
+    let case = format!("{late:?}, in the end {ends}, by the deadline {deadline}");
+    let artifact = bag();
+    let owned = Arc::new(OnceLock::<Arc<MySQLShared>>::new());
+    let (control, (reached, wait)) = (owned.clone(), std::sync::mpsc::channel());
+    let script = move |s: &mut Session, cmd: &Cmd| {
+        let shared = control.get().expect("the control");
+        let ending = shared.state().finalizing;
+        let own =
+            matches!(cmd, Cmd::Query(sql) if s.conn == 1 && sql.contains("performance_schema"));
+        let hit = match late {
+            Late::Statement => own,
+            Late::Ping => matches!(cmd, Cmd::Ping) && s.conn == 0 && ending,
+            Late::Each if ends => ending,
+            Late::Each => own || shared.is_set(),
+        };
+        if hit {
+            let _ = reached.send(());
+        }
+        if hit && late == Late::Each {
+            std::thread::sleep(std::time::Duration::from_millis(900));
+        }
+        (hit && late != Late::Each).then_some(Reply::Silent)
+    };
+    let server = Server::start(bigint_world(&artifact, &[1]), script);
+    let limits = ExecutionLimits {
+        seconds: if deadline { 6.0 } else { 30.0 },
+        ..ExecutionLimits::default()
+    };
+    let mut owner = owner(&artifact, server.port, limits);
+    let _ = owned.set(owner.control());
+    let control = owner.control();
+    let since = std::time::Instant::now();
+    let (signal, ended) = std::thread::scope(|scope| {
+        let canceller = scope.spawn(move || {
+            wait.recv().expect("a late answer");
+            let since = std::time::Instant::now();
+            ((!deadline).then(|| control.cancel(false)), since)
+        });
+        let mut read = 0;
+        while matches!(owner.__next__(), Ok(Some(_))) {
+            read += 1;
+            // The end of the attempt meets its deadline.
+            if deadline && read == 1 {
+                std::thread::sleep(
+                    std::time::Duration::from_millis(5000).saturating_sub(since.elapsed()),
+                );
+            }
+        }
+        let (signal, cancelled) = canceller.join().expect("the canceller");
+        let from = if deadline {
+            since + std::time::Duration::from_secs(6)
+        } else {
+            cancelled
+        };
+        (signal, from.elapsed())
+    });
+    assert!(
+        ended < std::time::Duration::from_secs(3),
+        "{case}: {ended:?}"
+    );
+    if let Some(signal) = signal {
+        assert_eq!((signal.requested, signal.late), (!ends, ends), "{case}");
+    }
+    let terminal = if ends { "COMPLETE" } else { "CANCELLED" };
+    assert_eq!(owner.terminal(), Some(terminal), "{case}");
+    let outcome = owner.outcome();
+    assert_eq!(outcome.transaction, "UNKNOWN", "{case}: {outcome:?}");
+    assert!(outcome.primary.is_some(), "{case}: {outcome:?}");
+    // A handle that its caller keeps holds no socket.
+    let state = format!("{:?}", owner.control().state());
+    let sockets = "data_socket: None, control_socket: None";
+    assert!(state.contains(sockets), "{case}: {state}");
+}
+
+/// Without a cancel each statement of the end has the time that every read has.
+#[test]
+fn a_slow_end_of_a_complete_attempt_is_no_failure() {
+    let artifact = bag();
+    let owned = Arc::new(OnceLock::<Arc<MySQLShared>>::new());
+    let control = owned.clone();
+    let slow = move |s: &mut Session, cmd: &Cmd| {
+        let ending = control.get().expect("the control").state().finalizing;
+        if ending && matches!((s.conn, cmd), (0 | 1, Cmd::Ping)) {
+            std::thread::sleep(std::time::Duration::from_millis(2500));
+        }
+        None
+    };
+    let server = Server::start(bigint_world(&artifact, &[1]), slow);
+    let mut owner = owner(&artifact, server.port, ExecutionLimits::default());
+    let _ = owned.set(owner.control());
+    while matches!(owner.__next__(), Ok(Some(_))) {}
+    let outcome = owner.outcome();
+    assert_eq!(outcome.transaction, "COMMIT_ACK", "{outcome:?}");
+    assert!(outcome.primary.is_none(), "{outcome:?}");
 }
 
 /// `test_registered_partial_control_connection_is_closed`: a control handshake cut after TLS
@@ -2082,6 +2989,11 @@ fn unquoted_show_create_is_a_refused_setting() {
 
 /// A Text operation whose result can grow past its input.
 fn growing_text_artifact(expression: &str) -> Artifact {
+    text_artifact(expression, ProjectSQLLiteralPolicy::PreserveLiterals)
+}
+
+/// `growing_text_artifact` under `policy`: under bind-safe over a column `held` that a slot fills.
+fn text_artifact(expression: &str, policy: ProjectSQLLiteralPolicy) -> Artifact {
     let from = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/corpus/project/A_window_frame/rows/mysql");
     // A directory for each test: they run at the same time.
@@ -2091,25 +3003,35 @@ fn growing_text_artifact(expression: &str) -> Artifact {
     let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(test.expect("a named test thread"));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).expect("project dir");
-    for name in ["contract.json", "pietto.toml"] {
-        std::fs::copy(from.join(name), root.join(name)).expect(name);
+    let read = |name: &str| std::fs::read_to_string(from.join(name)).expect(name);
+    let mut contract = read("contract.json");
+    let mut main = read("main.pietto") + &format!("        shout = {expression}\n");
+    if policy == ProjectSQLLiteralPolicy::BindSafeLiterals {
+        let protocol =
+            r#"{"key":"parameter_protocol","scope":"statement","value":"mysql_prepared"}"#;
+        contract = contract.replacen(
+            "\"environment\":[",
+            &format!("\"environment\":[{protocol},"),
+            1,
+        );
+        let stage = "table stage:\n    from rows\n    select id, text, held = \"ab\"\n\n";
+        let query = "query result:\n    from ";
+        main = main.replacen(&format!("{query}rows"), &format!("{stage}{query}stage"), 1);
     }
-    let main = std::fs::read_to_string(from.join("main.pietto")).expect("main");
-    std::fs::write(
-        root.join("main.pietto"),
-        format!("{main}        shout = {expression}\n"),
-    )
-    .expect("main");
+    let files = [
+        ("contract.json", contract),
+        ("pietto.toml", read("pietto.toml")),
+        ("main.pietto", main),
+    ];
+    for (name, text) in files {
+        std::fs::write(root.join(name), text).expect(name);
+    }
     let Ok(context) = _prepare_emission_context(&root, &"contract.json".into()) else {
         panic!("no emission context")
     };
-    let Outcome::EmissionOutcome(outcome) = _emit_owner(
-        &context,
-        result_owner(&context),
-        "mysql",
-        ProjectSQLLiteralPolicy::PreserveLiterals,
-        false,
-    ) else {
+    let Outcome::EmissionOutcome(outcome) =
+        _emit_owner(&context, result_owner(&context), "mysql", policy, false)
+    else {
         panic!("not an emission outcome")
     };
     Artifact::EmissionArtifact(outcome.artifact.clone().expect("verified"))
@@ -2163,6 +3085,22 @@ fn packet_premise_holds_a_text_past_a_varchar() {
     let mut needs: Vec<i64> = needs.iter().map(|(_, need)| *need).collect();
     needs.sort_unstable();
     assert_eq!(needs, [64 * 64 * 4, 64 * 64 * 64 * 4]);
+}
+
+/// MySQL gives NULL for a CAST to more characters than a packet has bytes, and beside a slot the
+/// CAST is wider than the text.
+#[test]
+fn packet_premise_holds_the_cast_of_a_slot() {
+    let policy = ProjectSQLLiteralPolicy::BindSafeLiterals;
+    let artifact = text_artifact("concat(held, text)", policy);
+    let probe = owner(&artifact, 3306, ExecutionLimits::default());
+    let needs = mysql_text_packet_requirements(&probe)
+        .map_err(|e| raised(&e))
+        .expect("needs");
+    assert_eq!(
+        needs.iter().map(|(_, need)| *need).collect::<Vec<_>>(),
+        [16383]
+    );
 }
 
 /// `test_access_and_value_mutation_precede_any_connection` and
@@ -2354,7 +3292,7 @@ fn mysql_finalizer_rechecks_original_epoch_after_primary() {
     }
 }
 
-// ---- Phase87 S2: `verify_keys`, the owner's statement order ----
+// ---- the premises' verification, the owner's statement order ----
 
 fn supported() -> Vec<CompiledValue> {
     let mut values: Vec<CompiledValue> = VERSIONS.iter().map(|v| CompiledValue::Int(*v)).collect();
@@ -2362,19 +3300,25 @@ fn supported() -> Vec<CompiledValue> {
     values
 }
 
-/// [`bag`]'s source with `unique(id)` and `unique(text, ratio)` declared, and `result` counting
-/// its self-join's rows per `id`: a joined aggregation, so `verify_keys` checks both keys.
+/// [`bag`]'s source with `unique(ratio)` declared, and `result` summing its rows joined with
+/// themselves in the groups of that key: it relies on `id` and `ratio` holding no NULL and on the key.
 fn keyed_template() -> Arc<ExecutionTemplate> {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
-    let dir = DIR.get_or_init(|| {
-        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("mysql_scripted_keys");
+    keyed_template_in(&DIR, "ratio")
+}
+
+/// [`keyed_template`] whose key and groups are the field `key`, over a project in `dir`.
+fn keyed_template_in(dir: &'static OnceLock<PathBuf>, key: &str) -> Arc<ExecutionTemplate> {
+    let dir = dir.get_or_init(|| {
+        let name = format!("mysql_scripted_keys_{key}");
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("dir");
         let from = corpus("A_window_frame/rows");
         for file in ["contract.json", "pietto.toml"] {
             std::fs::copy(from.join(file), dir.join(file)).expect("copy");
         }
-        let main = "shape Row:\n    id: Int\n    flag: Bool | None\n    text: Text\n    money: Decimal(9, 2)\n    ratio: Float\n    row_id = unique(id)\n    row_text_ratio = unique(text, ratio)\nsource rows: Row = mysql.table(\"opaque.locator.not.sql\")\nquery result:\n    from rows\n    let r2 = rows\n    inner join r2 on rows.id == r2.id\n    group by:\n        rows.id\n    select:\n        i = rows.id\n        n = count()\n";
+        let main = format!("shape Row:\n    id: Int\n    flag: Bool | None\n    text: Text\n    money: Decimal(9, 2)\n    ratio: Float\n    row_key = unique({key})\nsource rows: Row = mysql.table(\"opaque.locator.not.sql\")\nquery result:\n    from rows\n    let r2 = rows\n    inner join r2 on rows.id == r2.id\n    group by:\n        rows.{key}\n    select:\n        i = max(rows.id)\n        n = sum(r2.id * 2)\n");
         std::fs::write(dir.join("main.pietto"), main).expect("main");
         dir
     });
@@ -2382,27 +3326,51 @@ fn keyed_template() -> Arc<ExecutionTemplate> {
     prepare_live_template(&artifact_in(dir), None, None, &supported()).expect("a template")
 }
 
-/// [`keyed_template`]'s scans with the default limits' 20 s (the hint's 10 s cap), in key order.
-const KEY_SCANS: [&str; 2] = [
-    "SELECT /*+ MAX_EXECUTION_TIME(10000) SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ SQL_BIG_RESULT 1 FROM `phase66`.`phase66 source é` WHERE (`order.id` IS NOT NULL) GROUP BY `order.id` HAVING (count(*) > 1) LIMIT 1",
-    "SELECT /*+ MAX_EXECUTION_TIME(10000) SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */ SQL_BIG_RESULT 1 FROM `phase66`.`phase66 source é` WHERE (`text ``\"é` IS NOT NULL) AND (`ratio value` IS NOT NULL) GROUP BY `text ``\"é` COLLATE utf8mb4_0900_bin, CASE WHEN `ratio value` = 0 THEN 0e0 ELSE `ratio value` END HAVING (count(*) > 1) LIMIT 1",
-];
+/// [`keyed_template`]'s tests with the default limits' 20 s (the hint's 10 s cap): its NULL count,
+/// its key's scan and the count that follows a duplicate.
+const HEAD: &str = "SELECT /*+ MAX_EXECUTION_TIME(10000) SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */";
+const NULL_COUNT: &str = " COUNT(CASE WHEN `order.id` IS NULL THEN 1 END), COUNT(CASE WHEN `ratio value` IS NULL THEN 1 END) FROM `phase66`.`phase66 source é`";
+const KEY_GROUPS: &str = "FROM `phase66`.`phase66 source é` WHERE (`ratio value` IS NOT NULL) GROUP BY CASE WHEN `ratio value` = 0 THEN 0e0 ELSE `ratio value` END HAVING (count(*) > 1)";
 
-/// What the scripted server answers a key scan.
-#[derive(Clone, Copy)]
-enum Scan {
-    /// A row: two rows are equal under the key.
-    Found,
-    Clean,
-    /// Error 3024: the scan's own `MAX_EXECUTION_TIME` ended it.
-    Bound,
+/// What the scripted catalog proves of the source, and what its rows hold.
+#[derive(Clone, Copy, Default)]
+struct Held {
+    not_null: bool,
+    nulls: i64,
+    duplicates: i64,
+    /// Error 3024: its own `MAX_EXECUTION_TIME` ends each test of the data.
+    bound: bool,
+    stale: Option<Stale>,
 }
 
-/// One attempt of [`keyed_template`] with the switch `on`, as `execute()` prepares it, against a
-/// healthy session that answers each key scan with `scan`: the rows read or the raise, the data
-/// connection's commands and the owner's `key_scan_bound`.
-fn keyed_attempt(on: bool, scan: Scan) -> (Result<usize, (String, String)>, Vec<Cmd>, bool) {
-    let template = keyed_template();
+/// How the catalog differs from the contract: no source, one without a column, as MySQL shows it
+/// to a user who may read none, or a column of another name or type.
+#[derive(Clone, Copy, Debug)]
+enum Stale {
+    Relation,
+    Columns,
+    Column(&'static str),
+    Type(&'static str),
+}
+
+/// The rows that an attempt read, or its raise.
+type Read = Result<usize, (String, String)>;
+
+/// The parts of the source's one unique index, or none: the column and the length of a prefix.
+type Index = &'static [(Option<&'static str>, Option<&'static str>)];
+
+/// An index of the whole key of [`keyed_template`], which proves no `Float` key.
+const RATIO: Index = &[(Some("ratio value"), None)];
+
+/// A healthy session for `template`, a [`keyed_template`] whose source has the unique index
+/// `index`, and its unopened owner; `script` answers a query first.
+fn keyed_owner(
+    template: &Arc<ExecutionTemplate>,
+    index: Index,
+    verify: Verify,
+    held: Held,
+    script: impl Fn(&mut Session, &str) -> Option<Reply> + Send + Sync + 'static,
+) -> (Server, MySQLExecution) {
     let mut w = world(&template.artifact);
     w.result = vec![
         col("i", LONGLONG, NOT_NULL, BINARY),
@@ -2412,33 +3380,101 @@ fn keyed_attempt(on: bool, scan: Scan) -> (Result<usize, (String, String)>, Vec<
         vec![Bin::Int(1), Bin::Int(1)],
         vec![Bin::Int(2), Bin::Int(1)],
     ];
-    let server = Server::start(w, move |session: &mut Session, cmd: &Cmd| match cmd {
-        Cmd::Query(sql) if sql.starts_with("SELECT /*+ MAX_EXECUTION_TIME(") => {
-            let status = session.status();
-            Some(Reply::Packets(match scan {
-                Scan::Found => simple_result(&["1"], &[vec![Some("1".to_owned())]], status),
-                Scan::Clean => simple_result(&["1"], &[], status),
-                Scan::Bound => vec![err(
-                    3024,
-                    "HY000",
-                    "Query execution was interrupted, maximum statement execution time exceeded",
-                )],
-            }))
+    match held.stale {
+        Some(Stale::Relation) => w.relations.clear(),
+        Some(Stale::Columns) => w.relations.values_mut().for_each(|r| r.columns.clear()),
+        Some(Stale::Column(name) | Stale::Type(name)) => {
+            for column in w.relations.values_mut().flat_map(|r| &mut r.columns) {
+                match held.stale {
+                    Some(Stale::Column(_)) if column.name == name => {
+                        column.name = "renamed".to_owned();
+                    }
+                    Some(_) if column.name == name => {
+                        (column.catalog[0], column.catalog[1]) = (Some("float"), Some("float"));
+                    }
+                    _ => {}
+                }
+            }
         }
-        _ => None,
+        None => {}
+    }
+    let server = Server::start(w, move |session: &mut Session, cmd: &Cmd| {
+        let Cmd::Query(sql) = cmd else {
+            return None;
+        };
+        if let Some(reply) = script(session, sql) {
+            return Some(reply);
+        }
+        let cell = |value: &str| Some(value.to_owned());
+        let (columns, rows): (&[&str], Vec<Vec<Option<String>>>) = if sql.contains("IS_NULLABLE") {
+            let null = if held.not_null { "NO" } else { "YES" };
+            let rows = ["order.id", "ratio value"]
+                .map(|column| vec![cell(column), cell(null)])
+                .to_vec();
+            (&["COLUMN_NAME", "IS_NULLABLE"], rows)
+        } else if sql.contains("NON_UNIQUE=0") {
+            let part = |(column, length): &(Option<&str>, Option<&str>)| {
+                vec![
+                    cell("row_key"),
+                    column.and_then(cell),
+                    length.and_then(cell),
+                ]
+            };
+            let rows = index.iter().map(part).collect();
+            (&["INDEX_NAME", "COLUMN_NAME", "SUB_PART"], rows)
+        } else if !sql.starts_with(HEAD) {
+            return None;
+        } else if held.bound {
+            return Some(Reply::Packets(vec![err(
+                3024,
+                "HY000",
+                "Query execution was interrupted, maximum statement execution time exceeded",
+            )]));
+        } else if sql.ends_with(" LIMIT 1") {
+            let rows = vec![vec![cell("1")]; usize::from(held.duplicates > 0)];
+            (&["1"], rows)
+        } else if sql.contains(" COUNT(*) ") {
+            (&["COUNT(*)"], vec![vec![Some(held.duplicates.to_string())]])
+        } else {
+            // The last field is the one that holds NULL.
+            let counts = vec![cell("0"), Some(held.nulls.to_string())];
+            (&["a", "b"], vec![counts])
+        };
+        Some(Reply::Packets(simple_result(
+            columns,
+            &rows,
+            session.status(),
+        )))
     });
-    let mut owner = prepare_mysql_attempt(
-        &template,
+    let owner = prepare_mysql_attempt(
+        template,
         access(server.port),
         vec!["phase66".to_owned()],
-        on,
+        verify,
         Arc::new(ExecutionLimits::default()),
         "stable",
         None,
         None,
         &supported(),
-    )
-    .expect("an owner");
+    );
+    (server, owner.expect("an owner"))
+}
+
+/// One attempt of [`keyed_template`], as `execute()` prepares it, against a healthy session: the
+/// rows read or the raise, the premise that failed, the data connection's commands and the owner's
+/// `premise_scan_bound`.
+fn keyed_attempt(verify: Verify, held: Held) -> (Read, Option<FailedPremise>, Vec<Cmd>, bool) {
+    keyed_attempt_over(&keyed_template(), RATIO, verify, held)
+}
+
+/// [`keyed_attempt`] of `template`, whose source has the unique index `index`.
+fn keyed_attempt_over(
+    template: &Arc<ExecutionTemplate>,
+    index: Index,
+    verify: Verify,
+    held: Held,
+) -> (Read, Option<FailedPremise>, Vec<Cmd>, bool) {
+    let (server, mut owner) = keyed_owner(template, index, verify, held, |_, _| None);
     let mut rows = 0;
     let result = owner.open().and_then(|()| {
         while let Some(batch) = owner.__next__()? {
@@ -2446,81 +3482,407 @@ fn keyed_attempt(on: bool, scan: Scan) -> (Result<usize, (String, String)>, Vec<
         }
         Ok(rows)
     });
-    let bound = owner.key_scan_bound;
+    let bound = owner.premise_scan_bound;
     owner.close();
-    (result.map_err(|e| raised(&e)), server.commands(0), bound)
+    let premise = owner.failed_premise().cloned();
+    let result = result.map_err(|e| raised(&e));
+    (result, premise, server.commands(0), bound)
 }
 
-/// Phase87 S2 on the `mysql_rows` owner. Off, an attempt sends no scan, even over a duplicate.
-/// On, it sends each key's scan (`unique(id)`, then `unique(text, ratio)` with its `COLLATE` and
-/// `CASE`), each on its own cursor (a ping first), as the last step of opening: after every
-/// qualifying read and before the statement, and otherwise what it sends off. A row back fails
-/// the attempt as it opens with `MYSQL_SOURCE_UNIQUE`: after that scan the data connection sends
-/// no statement, only its rollback. The server's error 3024 (the scan's own bound) fails it too
-/// and leaves `key_scan_bound` set, which the public layer reports as PIE-R3002.
+/// Under `trust` a `mysql_rows` attempt sends no premise statement, whatever the data holds. Under
+/// the other modes the catalog's reads, and under `data` the tests of what they leave, each on its
+/// own cursor (a ping first), are the last step of opening: after every qualifying read and before
+/// the statement. A premise that fails ends the attempt as it opens, with only a rollback after
+/// it; so does error 3024, the test's own bound, which leaves `premise_scan_bound` set (the public
+/// layer's PIE-R3002).
 #[test]
-fn verify_keys_scans_last_as_a_mysql_rows_attempt_opens() {
+fn premises_verify_last_as_a_mysql_rows_attempt_opens() {
     let statement = String::from_utf8(keyed_template().artifact.fields().rendered().sql.clone())
         .expect("UTF-8");
-    let scan =
-        |c: &Cmd| matches!(c, Cmd::Query(sql) if sql.starts_with("SELECT /*+ MAX_EXECUTION_TIME("));
+    let premise = |c: &Cmd| {
+        matches!(c, Cmd::Query(sql) if sql.starts_with("SELECT /*+ MAX_EXECUTION_TIME(")
+            || sql.contains("IS_NULLABLE") || sql.contains("NON_UNIQUE=0"))
+    };
     let prepared = |c: &Cmd| matches!(c, Cmd::Prepare(sql) if *sql == statement);
-
-    let (off, off_sent, bound) = keyed_attempt(false, Scan::Found);
-    assert_eq!((off, bound), (Ok(2), false), "{off_sent:#?}");
-    assert!(!off_sent.iter().any(scan), "{off_sent:#?}");
-
-    let (on, on_sent, bound) = keyed_attempt(true, Scan::Clean);
-    assert_eq!((on, bound), (Ok(2), false), "{on_sent:#?}");
-    let first = on_sent.iter().position(scan).expect("a scan") - 1;
-    let block: Vec<Cmd> = KEY_SCANS
-        .iter()
-        .flat_map(|sql| [Cmd::Ping, Cmd::Query((*sql).to_owned())])
-        .collect();
-    let last = first + block.len() - 1;
-    assert_eq!(on_sent[first..=last], block, "{on_sent:#?}");
-    assert_eq!(pinned_reads(&on_sent), KEY_SCANS.len() + 1);
-    let mut without = on_sent.clone();
-    without.drain(first..=last);
-    assert_eq!(without, off_sent);
-    let catalog = |c: &Cmd| matches!(c, Cmd::Query(sql) if sql.contains("information_schema") || sql.starts_with("SHOW CREATE "));
-    assert!(on_sent[..first].iter().any(catalog), "{on_sent:#?}");
-    assert!(!on_sent[last..].iter().any(catalog), "{on_sent:#?}");
-    assert!(
-        on_sent.iter().position(prepared) > Some(last),
-        "{on_sent:#?}"
+    let (null_count, scan, count) = (
+        format!("{HEAD}{NULL_COUNT}"),
+        format!("{HEAD} SQL_BIG_RESULT 1 {KEY_GROUPS} LIMIT 1"),
+        format!("{HEAD} COUNT(*) FROM (SELECT SQL_BIG_RESULT 1 AS `one` {KEY_GROUPS}) AS `d`"),
     );
+    let (null_count, scan, count) = (null_count.as_str(), scan.as_str(), count.as_str());
 
-    let (refused, refused_sent, bound) = keyed_attempt(true, Scan::Found);
+    let broken = Held {
+        nulls: 2,
+        duplicates: 3,
+        ..Held::default()
+    };
+    let (read, failed, trust_sent, bound) = keyed_attempt(Verify::Trust, broken);
     assert_eq!(
-        (refused, bound),
-        (Err(exec("MYSQL_SOURCE_UNIQUE")), false),
-        "{refused_sent:#?}"
+        (read, failed, bound),
+        (Ok(2), None, false),
+        "{trust_sent:#?}"
     );
-    assert_eq!(refused_sent[..first + 2], on_sent[..first + 2]);
-    let after = &refused_sent[first + 2..];
-    assert!(
-        after.contains(&Cmd::Query("ROLLBACK".to_owned())),
-        "{after:#?}"
-    );
-    assert!(
-        !after
-            .iter()
-            .any(|c| prepared(c) || scan(c) || matches!(c, Cmd::Execute(_))),
-        "{after:#?}"
-    );
+    assert!(!trust_sent.iter().any(premise), "{trust_sent:#?}");
 
-    let (ended, ended_sent, bound) = keyed_attempt(true, Scan::Bound);
+    let not_null = Held {
+        not_null: true,
+        ..Held::default()
+    };
+    let duplicates = Held {
+        duplicates: 3,
+        ..not_null
+    };
+    let ratio = |count| Some((PremiseSubject::Field("ratio value".to_owned()), count));
+    let id = Some((PremiseSubject::Field("order.id".to_owned()), None));
+    let columns = vec!["ratio value".to_owned()];
+    let key = |count| Some((PremiseSubject::Key(columns.clone()), count));
+    // (mode, what the relation holds, the label and premise that fail, the data statements)
+    type Case<'a> = (
+        Verify,
+        Held,
+        Option<&'a str>,
+        Option<(PremiseSubject, Option<i64>)>,
+        Vec<&'a str>,
+    );
+    let cases: Vec<Case> = vec![
+        (
+            Verify::Catalog,
+            Held::default(),
+            Some("NULL_UNPROVEN"),
+            id,
+            vec![],
+        ),
+        (
+            Verify::Catalog,
+            not_null,
+            Some("KEY_UNPROVEN"),
+            key(None),
+            vec![],
+        ),
+        (
+            Verify::Data,
+            Held::default(),
+            None,
+            None,
+            vec![null_count, scan],
+        ),
+        (Verify::Data, not_null, None, None, vec![scan]),
+        (
+            Verify::Data,
+            broken,
+            Some("NULL_FOUND"),
+            ratio(Some(2)),
+            vec![null_count],
+        ),
+        (
+            Verify::Data,
+            duplicates,
+            Some("UNIQUE"),
+            key(Some(3)),
+            vec![scan, count],
+        ),
+    ];
+    for (verify, held, label, failed, data) in cases {
+        let (read, premise_failed, sent, bound) = keyed_attempt(verify, held);
+        let expected = label.map_or(Ok(2), |l| Err(exec(&format!("MYSQL_SOURCE_{l}"))));
+        assert_eq!((read, bound), (expected, false), "{verify:?} {sent:#?}");
+        let premise_failed = premise_failed.map(|p| (p.subject, p.count));
+        assert_eq!(premise_failed, failed, "{verify:?}");
+        let first = sent.iter().position(premise).expect("a premise read") - 1;
+        // A ping and a statement each: the catalog's two reads, then `data`.
+        let last = first + 2 * (2 + data.len());
+        let tests: Vec<&Cmd> = sent[first..last].iter().skip(5).step_by(2).collect();
+        let expected: Vec<Cmd> = (data.iter())
+            .map(|sql| Cmd::Query((*sql).to_owned()))
+            .collect();
+        assert_eq!(tests, expected.iter().collect::<Vec<_>>(), "{sent:#?}");
+        assert!(
+            (sent[first..last].iter().step_by(2)).all(|c| *c == Cmd::Ping),
+            "{sent:#?}"
+        );
+        assert_eq!(sent[..first], trust_sent[..first], "{verify:?}");
+        let after = &sent[last..];
+        assert!(!after.iter().any(premise), "{sent:#?}");
+        if label.is_none() {
+            assert_eq!(after, &trust_sent[first..], "{verify:?}");
+            assert!(after.iter().any(prepared), "{after:#?}");
+        } else {
+            assert!(
+                after.contains(&Cmd::Query("ROLLBACK".to_owned())),
+                "{after:#?}"
+            );
+            assert!(
+                !(after.iter()).any(|c| prepared(c) || matches!(c, Cmd::Execute(_))),
+                "{after:#?}"
+            );
+        }
+    }
+
+    let held = Held {
+        bound: true,
+        ..Held::default()
+    };
+    let (ended, failed, sent, bound) = keyed_attempt(Verify::Data, held);
     assert_eq!(
-        (ended.map_err(|e| e.0), bound),
-        (Err("DatabaseError".to_owned()), true),
-        "{ended_sent:#?}"
+        (ended.map_err(|e| e.0), failed, bound),
+        (Err("DatabaseError".to_owned()), None, true),
+        "{sent:#?}"
     );
-    assert_eq!(ended_sent[..first + 2], on_sent[..first + 2]);
-    assert!(
-        !ended_sent[first + 2..]
-            .iter()
-            .any(|c| prepared(c) || scan(c)),
-        "{ended_sent:#?}"
-    );
+    assert_eq!(sent.iter().filter(|c| premise(c)).count(), 3, "{sent:#?}");
+    assert!(!sent.iter().any(prepared), "{sent:#?}");
+}
+
+/// A key is proven by a unique index of whole columns of the key: in `STATISTICS` the part of a
+/// prefix has a length, that of an expression no column, and one more column makes the index wider.
+#[test]
+fn a_mysql_key_is_proven_by_an_index_of_whole_columns_within_it() {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    const ID: (Option<&str>, Option<&str>) = (Some("order.id"), None);
+    let template = keyed_template_in(&DIR, "id");
+    let not_null = Held {
+        not_null: true,
+        ..Held::default()
+    };
+    let indexes: [(Index, bool); 6] = [
+        (&[ID], true),
+        (&[(Some("order.id"), Some("4"))], false),
+        (&[(None, None)], false),
+        (&[ID, (None, None)], false),
+        (&[ID, (Some("ratio value"), None)], false),
+        (&[], false),
+    ];
+    for (index, proven) in indexes {
+        let (read, premise, sent, _) =
+            keyed_attempt_over(&template, index, Verify::Catalog, not_null);
+        let key = PremiseSubject::Key(vec!["order.id".to_owned()]);
+        let expected = if proven {
+            (Ok(2), None)
+        } else {
+            (Err(exec("MYSQL_SOURCE_KEY_UNPROVEN")), Some(key))
+        };
+        let got = (read, premise.map(|p| p.subject));
+        assert_eq!(got, expected, "{index:?} {sent:#?}");
+    }
+}
+
+/// A source that the catalog no longer has as the contract states it ends the attempt as it opens,
+/// in every mode, before a probe of its columns or the statement; a trusted column's type is not
+/// tested.
+#[test]
+fn stale_sources_end_a_mysql_rows_attempt() {
+    let statement = String::from_utf8(keyed_template().artifact.fields().rendered().sql.clone())
+        .expect("UTF-8");
+    let ratio = "ratio value";
+    let field = || PremiseSubject::Field(ratio.to_owned());
+    for (stale, subject, label) in [
+        (
+            Stale::Relation,
+            PremiseSubject::Relation,
+            "RELATION_MISSING",
+        ),
+        (Stale::Columns, PremiseSubject::Relation, "RELATION_MISSING"),
+        (Stale::Column(ratio), field(), "COLUMN_MISSING"),
+        (Stale::Type(ratio), field(), "COLUMN_TYPE"),
+    ] {
+        for verify in [Verify::Data, Verify::Trust] {
+            let held = Held {
+                stale: Some(stale),
+                ..Held::default()
+            };
+            let (read, premise, sent, _) = keyed_attempt(verify, held);
+            if label == "COLUMN_TYPE" && verify == Verify::Trust {
+                assert_eq!((read, premise), (Ok(2), None), "{sent:#?}");
+                continue;
+            }
+            let refused = exec(&format!("MYSQL_SOURCE_{label}"));
+            assert_eq!(read, Err(refused), "{stale:?} {verify:?}");
+            let mut expected = FailedPremise::new("phase66", SOURCE.1, subject.clone());
+            expected.types = (premise.as_ref()).and_then(|found| found.types.clone());
+            assert_eq!(
+                expected.types.is_some(),
+                label == "COLUMN_TYPE",
+                "{premise:?}"
+            );
+            assert_eq!(premise, Some(expected), "{stale:?} {verify:?}");
+            assert!(
+                !(sent.iter()).any(|c| matches!(c, Cmd::Prepare(sql) if *sql == statement)
+                    || matches!(c, Cmd::Query(sql) if sql.ends_with(" LIMIT 0"))),
+                "{sent:#?}"
+            );
+            assert!(
+                sent.contains(&Cmd::Query("ROLLBACK".to_owned())),
+                "{sent:#?}"
+            );
+        }
+    }
+}
+
+/// [`keyed_template`] of an attempt whose rules read `columns`.
+fn ruled_template(columns: &[&str]) -> Arc<ExecutionTemplate> {
+    let mut template = keyed_template();
+    let relation = (SOURCE.0.to_owned(), SOURCE.1.to_owned());
+    let columns = columns.iter().map(|&column| column.to_owned()).collect();
+    let found = Arc::get_mut(&mut template).expect("its only owner");
+    found.rule_reads = vec![(relation, columns)];
+    template
+}
+
+/// The columns that the rules read are compared with the catalog as their attempt opens, and no
+/// other; what a rule relies on is not verified there.
+#[test]
+fn a_column_that_a_rule_reads_is_compared_as_a_mysql_rows_attempt_opens() {
+    let amount = "amount value";
+    let refused = Err(exec("MYSQL_SOURCE_COLUMN_TYPE"));
+    for (read, expected) in [
+        (&["order.id"][..], Ok(())),
+        (&["order.id", amount], refused),
+    ] {
+        let held = Held {
+            stale: Some(Stale::Type(amount)),
+            ..Held::default()
+        };
+        let template = ruled_template(read);
+        let (_server, mut owner) =
+            keyed_owner(&template, RATIO, Verify::Catalog, held, |_, _| None);
+        let opened = owner.open().map_err(|e| raised(&e));
+        owner.close();
+        assert_eq!(opened, expected, "{read:?}");
+    }
+}
+
+/// The rules of `check()` in one attempt, whose request only names their source: each statement
+/// follows the tests of what it relies on, and only the rows of a violated rule have a LIMIT. A
+/// rule that breaks a premise, one whose statement reaches its own bound, one whose statement
+/// gives a warning and one whose statement the server refuses fail alone, and the next rule runs
+/// in the same transaction. A sampled date that no calendar has is the server's text. An error
+/// that is no rule's own ends the attempt, whose failure names the rule.
+#[test]
+fn rules_run_in_one_transaction_of_mysql_rows() {
+    let own = String::from_utf8(keyed_template().artifact.fields().rendered().sql.clone())
+        .expect("UTF-8");
+    let answer = |session: &mut Session, sql: &str| {
+        let number = |n: &[&str]| {
+            let rows: Vec<_> = n.iter().map(|n| vec![Some((*n).to_owned())]).collect();
+            Reply::Packets(simple_result(&["n"], &rows, session.status()))
+        };
+        let refused = |code, text| Some(Reply::Packets(vec![err(code, "HY000", text)]));
+        match sql.split_once(HEAD)?.1 {
+            " none" => Some(number(&["0"])),
+            " some" => Some(number(&["7"])),
+            " warned" => {
+                let Reply::Packets(mut packets) = number(&["0"]) else {
+                    unreachable!("the packets of a result");
+                };
+                // The warnings of the last EOF packet.
+                packets.last_mut().expect("an EOF")[1] = 1;
+                Some(Reply::Packets(packets))
+            }
+            " rows LIMIT 2" => {
+                let rows = ["2024-02-31", "2024-02-29"].map(|day| vec![Some(day.to_owned())]);
+                let columns = [col("day", DATE, 0, BINARY)];
+                Some(Reply::Packets(text_result(
+                    &columns,
+                    &rows,
+                    session.status(),
+                )))
+            }
+            " late" => refused(3024, "maximum statement execution time exceeded"),
+            " refused" => refused(1690, "BIGINT value is out of range"),
+            _ => None,
+        }
+    };
+    let attempt = |names: &[&str], takes: bool| {
+        let held = Held {
+            nulls: 2,
+            ..Held::default()
+        };
+        let template = ruled_template(&["order.id"]);
+        let (server, mut owner) = keyed_owner(&template, RATIO, Verify::Data, held, answer);
+        let ctes = "WITH `p0` (`c0`) AS (SELECT 'SELECT /*+ ') ";
+        let statement = |name: &str, relies: bool| ServerStatement {
+            sql: format!("{ctes}SELECT /*+ {MYSQL_PINS} */ {name}"),
+            columns: vec![("day".to_owned(), "Date".to_owned())],
+            relied: (relies.then(|| RelationPremises {
+                namespace: SOURCE.0.to_owned(),
+                name: SOURCE.1.to_owned(),
+                non_null: vec!["order.id".to_owned(), "ratio value".to_owned()],
+                keys: Vec::new(),
+                collations: Vec::new(),
+            }))
+            .into_iter()
+            .collect(),
+            reads: Vec::new(),
+            evidence: Vec::new(),
+        };
+        let rules = names.iter().map(|name| CheckedRule {
+            name: (*name).to_owned(),
+            kind: "check".to_owned(),
+            count: statement(name.trim_end_matches('!'), name.ends_with('!')),
+            rows: statement("rows", false),
+        });
+        let run = CheckRun::new(rules.collect(), 2);
+        let ended = owner.open().and_then(|()| {
+            run_checks(&mut owner, &run, Verify::Data, |owner, _, _, error| {
+                takes.then(|| (raised(error).1, owner.premise_scan_bound))
+            })
+        });
+        owner.close();
+        let transaction = owner.outcome().transaction;
+        let sent = server.commands(0);
+        assert!(!sent.contains(&Cmd::Prepare(own.clone())), "{sent:#?}");
+        let sent: Vec<String> = (sent.into_iter())
+            .filter_map(|cmd| match cmd {
+                Cmd::Query(sql) if ["COMMIT", "ROLLBACK"].contains(&sql.as_str()) => Some(sql),
+                Cmd::Query(sql) => {
+                    let (before, rest) = sql.split_once(HEAD)?;
+                    assert!(before.is_empty() || before == ctes, "{sql}");
+                    Some(rest.to_owned())
+                }
+                _ => None,
+            })
+            .collect();
+        let counted: Vec<_> = (run.counted().into_iter())
+            .map(|found| (found.violations, found.samples, found.failure))
+            .collect();
+        (ended, transaction, counted, run.running(), sent)
+    };
+
+    let names = ["none!", "late", "none", "warned", "refused", "some"];
+    let (ended, transaction, counted, running, sent) = attempt(&names, true);
+    assert!(ended.is_ok(), "{ended:?} {sent:#?}");
+    assert_eq!((transaction.as_str(), running), ("COMMIT_ACK", None));
+    let failure = |at: usize| counted[at].2.clone().expect("a failure");
+    assert_eq!(failure(0), ("MYSQL_SOURCE_NULL_FOUND".to_owned(), false));
+    assert!(failure(1).1 && !failure(4).1, "{counted:?}");
+    assert_eq!(failure(3), ("MYSQL_SCAN_WARNING".to_owned(), false));
+    let shown: Vec<_> = counted.iter().map(|found| found.0).collect();
+    assert_eq!(shown, [None, None, Some(0), None, None, Some(7)]);
+    let leap = pyvalue::datetime::Date {
+        year: 2024,
+        month: 2,
+        day: 29,
+    };
+    let days = [
+        vec![Native::Str("2024-02-31".into())],
+        vec![Native::Date(leap)],
+    ];
+    assert_eq!(counted[5].1, days);
+    let expected = [
+        NULL_COUNT,
+        " late",
+        " none",
+        " warned",
+        " refused",
+        " some",
+        " rows LIMIT 2",
+        "COMMIT",
+    ];
+    assert_eq!(sent, expected);
+
+    let (ended, transaction, counted, running, sent) = attempt(&["none", "refused", "some"], false);
+    assert!(ended.is_err(), "{sent:#?}");
+    assert_eq!(transaction, "ROLLBACK_ACK");
+    assert_eq!(running, Some(("refused".to_owned(), "check".to_owned())));
+    assert_eq!(counted, [(Some(0), Vec::new(), None)]);
+    assert_eq!(sent, [" none", " refused", "ROLLBACK"]);
 }

@@ -121,6 +121,8 @@ fn test_independent_correspondence_corruptions() {
             blockers: outcome.blockers.clone(),
             cli_errors: outcome.cli_errors.clone(),
             family: outcome.family.clone(),
+            written: Default::default(),
+            changed: Default::default(),
         });
         let public = document(&Case {
             ast: case.ast.clone(),
@@ -239,7 +241,7 @@ fn test_a_blocked_document_lists_each_blocker_once_at_its_first_position() {
             .map(|(code, detail)| (code.to_owned(), detail.to_owned()))
     );
     assert!(text(field(&blockers[0], "suggestion")).contains("check --project"));
-    assert!(text(field(&blockers[1], "suggestion")).contains("selector"));
+    assert!(text(field(&blockers[1], "suggestion")).contains("module, kind and name"));
 }
 
 /// tests/test_sql_source_scan.py::test_json_escaping_preserves_sql_byte_ranges_and_decoder_independence

@@ -30,14 +30,19 @@ use pietto_plan::_project::project_sql_plan_joins::{
     ProjectSQLJoin, ProjectSQLJoinInput, ProjectSQLJoinPort, ProjectSQLRelationshipMatch,
 };
 use pietto_plan::_project::project_sql_plan_nested::{ProjectSQLCollect, ProjectSQLUnnest};
-use pietto_plan::_project::project_sql_plan_results::ProjectSQLResultBoundary;
+use pietto_plan::_project::project_sql_plan_results::{
+    ProjectSQLResultBoundary, ProjectSQLResultPort, ProjectSQLResultPortKey as Key,
+};
 use pietto_plan::_project::project_sql_plan_windows::{
     ProjectSQLWindow, ProjectSQLWindowArgument, ProjectSQLWindowPolicy, ProjectSQLWindowProjection,
     ProjectSQLWindowUse,
 };
 
+use crate::_project::project_asof_joins::latest_tests;
 use crate::_project::project_sql_emission_contract::site_block;
+use crate::_project::project_sql_emission_enums as enums;
 use crate::_project::project_sql_emission_nested::GroupColumn;
+use crate::_project::project_sql_emission_rendering::WriterRequest;
 use crate::_project::project_sql_emission_results::PortObject;
 use crate::_project::project_sql_emission_scopes::ScopeUse;
 pub use crate::moved::_project::project_compiled_lowering::{CompiledBlock, CompiledSubject};
@@ -59,8 +64,9 @@ use pietto_plan::_project::project_sql_plan_joins::ProjectSQLJoinTail;
 use crate::_project::project_sql_emission_aggregation as grouping;
 use crate::_project::project_sql_emission_contract::{
     Blocker, BlockerSubject, BoundField, BoundSource, Premise, PremiseScope, PreparedEmission,
-    retained_json,
+    ROW_SECURITY, retained_json,
 };
+use crate::_project::project_sql_emission_durations as durations;
 use crate::_project::project_sql_emission_joins as joining;
 use crate::_project::project_sql_emission_nested as collecting;
 use crate::_project::project_sql_emission_results as resulting;
@@ -288,6 +294,26 @@ pub fn problem(code: &str, detail: &str, subject: &Ref, location: Option<Span>) 
     hinted_problem(code, detail, subject, location, None)
 }
 
+/// The refusal of a literal sign chain at `place`, or, of a number whose own decimal places are too
+/// many for MySQL, at that number, the `leaf`.
+fn chain_refusal(
+    ast: &Ast,
+    (code, detail): (&str, &str),
+    subject: &Ref,
+    leaf: Option<&pietto_plan::_project::project_sql_emission_parameters::Original>,
+    place: Option<Span>,
+) -> Arc<Blocker> {
+    let Some(Original::Expression(number)) =
+        leaf.filter(|_| detail == "decimal_scale_limit_exceeded")
+    else {
+        return problem(code, detail, subject, place);
+    };
+    let place = ast.node(number.expression().raw()).span().cloned();
+    let way =
+        "Write the number with fewer digits: MySQL holds at most 30 decimal places in a Decimal.";
+    hinted_problem(code, detail, subject, place, Some(way.to_owned()))
+}
+
 /// `problem` with the suggestion that the refused node's place decides, if it does.
 pub(super) fn hinted_problem(
     code: &str,
@@ -415,7 +441,11 @@ impl Unit {
     /// The ref naming this unit (`unit.join.ref` for a JOIN unit, else `unit.block.ref`).
     pub fn block_ref(&self) -> PlanRef {
         match self {
-            Self::Row(u) => u.block.r#ref(),
+            // A stage of first tests stands beside the stage of their filter.
+            Self::Row(u) => match (&u.scan, &u.predicate) {
+                (Scan::Input(_), Some(predicate)) => predicate.expression.clone(),
+                _ => u.block.r#ref(),
+            },
             Self::Result(u) => u.boundaries[0].r#ref(),
             Self::Join(u) => u.join.r#ref(),
             Self::Set(u) => u.body.r#ref(),
@@ -462,13 +492,17 @@ pub enum Scan {
     Stage(Arc<RowStageUse>),
     Join(Arc<RowJoinUse>),
     Result(Arc<resulting::RowResultUse>),
+    /// The left input of an asof JOIN, as the JOIN reads it, in the stage of its first tests
+    /// (`project_sql_emission_first`).
+    Input(Arc<joining::JoinInput>),
 }
 identity_enum!(Scan {
     Source,
     Named,
     Stage,
     Join,
-    Result
+    Result,
+    Input
 });
 impl Scan {
     /// `scan.symbol`: the body's own row alias.
@@ -479,6 +513,95 @@ impl Scan {
             Self::Stage(s) => &s.symbol,
             Self::Join(s) => &s.symbol,
             Self::Result(s) => &s.symbol,
+            Self::Input(s) => &s.symbol,
+        }
+    }
+    /// `RowBody::tested_not_none` of the stage that this scan reads.
+    pub(crate) fn tested_not_none(&self, ast: &Ast, read: &StageColumn) -> bool {
+        matches!(self, Self::Stage(stage) if stage.body.tested_not_none(ast, read))
+    }
+}
+
+impl RowBody {
+    /// Whether the query's own WHERE proves that this body's output `read` is never None: one of
+    /// its top-level `and` tests is `is not None` on the field that `read` copies. The test and
+    /// either field may be a `let` name. It ends at the query's first input, so no other query's
+    /// test counts.
+    pub(crate) fn tested_not_none(&self, ast: &Ast, read: &StageColumn) -> bool {
+        let (mut body, mut read) = (self, read);
+        // Outputs of `body` that are True, or not None, in every row that the WHERE keeps.
+        let (mut held, mut present) = (Vec::<&StageColumn>::new(), Vec::<&StageColumn>::new());
+        loop {
+            let output = |read: &StageColumn| {
+                (body.columns.iter()).find(|column| column.column().name == read.name)
+            };
+            let Some(input) = output(read).and_then(RowColumn::copied) else {
+                return false;
+            };
+            let mut tests: Vec<&RowValue> = (body.predicate.iter())
+                .filter(|_| body.block.kind().value() == "where")
+                .map(|predicate| &predicate.value)
+                .collect();
+            let mut below = Vec::new();
+            present = (present.into_iter())
+                .filter_map(|tested| output(tested).and_then(RowColumn::copied))
+                .collect();
+            for test in held {
+                match output(test) {
+                    Some(RowColumn::Value(column)) => tests.push(&column.value),
+                    column => below.extend(column.and_then(RowColumn::copied)),
+                }
+            }
+            while let Some(test) = tests.pop() {
+                match test {
+                    RowValue::SQLStageReference(test) => below.push(&*test.column),
+                    RowValue::SQLOperation(test)
+                        if test.kind == "logical" && test.original.operator(ast) == Some("and") =>
+                    {
+                        tests.extend(&test.operands);
+                    }
+                    RowValue::SQLOperation(test)
+                        if test.kind == "null_test" && test.original.negated(ast) =>
+                    {
+                        if let [RowValue::SQLStageReference(tested)] = &test.operands[..] {
+                            present.push(&tested.column);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if (present.iter())
+                .any(|tested| tested.name == input.name && tested.terminal == input.terminal)
+            {
+                return true;
+            }
+            // Each column once: a `let` that reads another twice must not double the walk.
+            let mut seen = HashSet::new();
+            below.retain(|test| seen.insert(&test.name));
+            let first = match &body.scan {
+                Scan::Stage(stage) => {
+                    (body, read, held) = (&stage.body, input, below);
+                    continue;
+                }
+                Scan::Join(scan) => scan.body.first_tests(),
+                _ => None,
+            };
+            // The tests that an asof JOIN has before it, in the columns that it reads from them.
+            let Some((first, join)) = first else {
+                return false;
+            };
+            let through = |read: &StageColumn| {
+                (join.columns.iter()).find_map(|column| match column {
+                    joining::JoinOutput::Column(c) if c.label == read.name => Some(&*c.read),
+                    _ => None,
+                })
+            };
+            let Some(input) = through(input) else {
+                return false;
+            };
+            present = present.into_iter().filter_map(through).collect();
+            held = below.into_iter().filter_map(through).collect();
+            (body, read) = (first, input);
         }
     }
 }
@@ -523,6 +646,20 @@ impl RowColumn {
             Self::ResultGroup(c) => &c.column,
         }
     }
+    /// The scanned column that this output copies, or None for a value of its own.
+    pub(crate) fn copied(&self) -> Option<&StageColumn> {
+        match self {
+            Self::Carry(c) => Some(&c.read),
+            Self::Value(c) => match &c.value {
+                RowValue::SQLStageReference(read) => Some(&read.column),
+                _ => None,
+            },
+            Self::AggregateKey(c) => Some(&c.read),
+            Self::AggregateProjection(c) => Some(&c.read),
+            Self::WindowProjection(c) => Some(&c.read),
+            _ => None,
+        }
+    }
 }
 
 /// `producer.columns[position].column` of a named producer (IndexError past the end; a JOIN
@@ -541,17 +678,20 @@ pub fn unit_column(unit: &Unit, position: usize) -> Arc<StageColumn> {
     }
 }
 
-/// The plan item a value column realizes: `item` is a projection or a let value.
+/// The plan item a value column realizes: a projection, a let value or a computed ORDER BY key.
 #[derive(Clone)]
 pub enum ValueItem {
     Projection(Arc<ProjectSQLProjection>),
     Let(Arc<ProjectSQLLetValue>),
+    /// The site of a computed ORDER BY key.
+    OrderKey(ProjectSQLSite),
 }
 impl std::fmt::Debug for ValueItem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Projection(_) => "ValueItem::Projection",
             Self::Let(_) => "ValueItem::Let",
+            Self::OrderKey(_) => "ValueItem::OrderKey",
         })
     }
 }
@@ -678,6 +818,14 @@ pub struct SQLSelect {
     pub columns: Vec<crate::py::SQLColumnOrSQLLiteralColumn>,
     pub definition: std::sync::Arc<crate::_project::project_sql_emission_scopes::ScopeDefinition>,
     pub ctes: Vec<std::sync::Arc<crate::_project::project_sql_emission_ast::SQLCTE>>,
+    /// `written_select` of this one, which the statement writes.
+    pub written: std::sync::OnceLock<Arc<SQLSelect>>,
+}
+impl SQLSelect {
+    /// The SELECT that the statement of `select` writes.
+    pub fn written(select: &Arc<Self>) -> &Arc<Self> {
+        (select.written).get_or_init(|| super::project_sql_emission_unread::written_select(select))
+    }
 }
 impl PartialEq for SQLSelect {
     /// Python identity (`eq=False` or a plain class).
@@ -1023,7 +1171,11 @@ impl EmissionRequest for PreparedEmission {
             // A project request's sources name project declarations only.
             panic!("a compiled owner in a project request");
         };
-        let sites: Vec<ProjectSQLSite> = match field {
+        // Most requests have no premise about an expression: none then asks where the field is read.
+        let asked = (request.premises.iter()).any(
+            |p| matches!(&p.scope, PremiseScope::Expression(scope, _) if Arc::ptr_eq(scope, owner)),
+        );
+        let sites: Vec<ProjectSQLSite> = match field.filter(|_| asked) {
             None => Vec::new(),
             Some(field) => {
                 let plan = request
@@ -1069,9 +1221,12 @@ impl EmissionRequest for crate::_project::project_sql_emission_contract::Compile
         };
         let plan = &self.verification.plan;
         let records = &plan.ir.completed.root.records;
+        let asked = (self.premises.iter()).any(|p| {
+            matches!(&p.scope, PremiseScope::CompiledExpression(scope, _) if Arc::ptr_eq(scope, owner))
+        });
         let contexts: Vec<
             &Arc<pietto_project_core::moved::_project::project_query_block_ir::CompiledIRReference>,
-        > = match field {
+        > = match field.filter(|_| asked) {
             None => Vec::new(),
             Some(field) => {
                 let owns = |position: i64| {
@@ -1163,11 +1318,20 @@ pub fn representation_problem(
     field: &BoundField,
     family: &str,
 ) -> Option<(String, String)> {
-    use pietto_project_core::_project::model::{
-        ProjectResolvedTypeKind, ProjectRowFieldNullability,
-    };
+    let value = retained_json(&field.representation);
+    check_representation(ast, field, family, value.as_ref())
+}
+
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+fn check_representation(
+    ast: &Ast,
+    field: &BoundField,
+    family: &str,
+    value: Option<&pyvalue::json::Value>,
+) -> Option<(String, String)> {
+    use pietto_project_core::_project::model::ProjectRowFieldNullability;
     let problem = |code: &str, detail: &str| Some((code.to_owned(), detail.to_owned()));
-    let Some(value) = retained_json(&field.representation) else {
+    let Some(value) = value else {
         return problem("PIE-B1002", "contract_storage_mismatch");
     };
     let Some(project_field) = field.field.as_project() else {
@@ -1186,10 +1350,10 @@ pub fn representation_problem(
                 && resolution.canonical_name == logical.name => {}
         _ => return problem("PIE-B1004", "logical_type_missing"),
     }
-    if logical.kind != ProjectResolvedTypeKind::Builtin {
+    let Some(tag) = enums::field_tag(logical) else {
         return problem("PIE-B1003", "field_storage_not_admitted");
-    }
-    if matches!(logical.name.as_str(), "Timestamp" | "UUID")
+    };
+    if matches!(tag, "Timestamp" | "UUID")
         && !matches!(
             crate::_project::project_scalar_meaning::_source_entry(
                 field.scalar_meaning.as_deref(),
@@ -1205,13 +1369,12 @@ pub fn representation_problem(
         ProjectRowFieldNullability::Nullable => crate::py::BoolOrStr::Bool(true),
         ProjectRowFieldNullability::Unknown => crate::py::BoolOrStr::Str("unknown".to_owned()),
     };
-    resolved_representation_problem(
-        &logical.name,
-        &nullability,
-        &value,
-        family,
-        field.decimal.as_ref().map(|d| (d.precision, d.scale)),
-    )
+    let digits = field.decimal.as_ref().map(|d| (d.precision, d.scale));
+    let found = resolved_representation_problem(tag, &nullability, value, family, digits);
+    if found.is_none() && !enums::states(ast, field.enumeration, value) {
+        return problem("PIE-B1001", "enum_labels_mismatch");
+    }
+    found
 }
 
 /// py: `_project/project_sql_emission_ast.py:305`
@@ -1263,25 +1426,28 @@ pub fn resolved_representation_problem(
         )
     };
     let s = |text: &str| rows::str_value(text);
+    // A column may keep fewer decimal places of the seconds than a value has.
+    let timed = |kind: &str| {
+        let places = (storage.get("fractional_seconds").and_then(rows::int_of))
+            .filter(|places| (0..=6).contains(places));
+        let places = rows::int_value(places.unwrap_or(6));
+        [("kind", s(kind)), ("fractional_seconds", places)]
+    };
     match tag {
         "Int" => {
-            let bits = match kind {
-                "pg_int2" | "my_smallint" => Some(16),
-                "pg_int4" | "my_int" => Some(32),
-                "pg_int8" | "my_bigint" => Some(64),
-                _ => None,
-            };
-            valid = valid && bits.is_some() && is("kind", "int_range");
-            if let (true, Some(bits)) = (valid, bits) {
-                let bound = 1i128 << (bits - 1);
-                valid = match (
+            let range = rows::stored_range(&storage).filter(|_| kind != "my_signed_int");
+            valid = valid
+                && is("kind", "int_range")
+                && match (
+                    range,
                     domain.get("min").and_then(int),
                     domain.get("max").and_then(int),
                 ) {
-                    (Some(min), Some(max)) => -bound <= min && min <= max && max < bound,
+                    (Some((least, most)), Some(min), Some(max)) => {
+                        i128::from(least) <= min && min <= max && max <= i128::from(most)
+                    }
                     _ => false,
                 };
-            }
         }
         "Bool" => {
             valid = valid && matches!(kind, "pg_bool" | "my_bool01") && is("kind", "bool01");
@@ -1294,15 +1460,7 @@ pub fn resolved_representation_problem(
                 )
                 && is("kind", "text");
             if valid {
-                let expected = if family == "postgres" {
-                    ["UTF8", "C", "NO PAD"]
-                } else {
-                    ["utf8mb4", "utf8mb4_0900_bin", "NO PAD"]
-                };
-                valid = ["encoding", "collation", "padding"]
-                    .into_iter()
-                    .zip(expected)
-                    .all(|(key, want)| is(key, want));
+                valid = rows::declared_text(family, &domain);
                 valid = valid
                     && match (kind, domain.get("max_characters"), storage.get("length")) {
                         ("pg_text", ..) | ("pg_varchar", _, Some(V::Null)) => true,
@@ -1329,13 +1487,14 @@ pub fn resolved_representation_problem(
             };
             valid = valid && matches!(kind, "pg_numeric" | "my_decimal") && is("kind", "decimal");
             if valid {
+                let open = rows::open_digits(&storage);
                 valid = [("precision", pair.0), ("scale", pair.1)].into_iter().all(
                     |(key, expected)| {
-                        let Some(actual) = storage.get(key) else {
-                            return false;
+                        let is = |part: &rows::Dict| {
+                            (part.get(key))
+                                .is_some_and(|v| rows::py_eq(&rows::int_value(expected), v))
                         };
-                        rows::py_eq(&rows::int_value(expected), actual)
-                            && domain.get(key).is_some_and(|v| rows::py_eq(actual, v))
+                        is(&domain) && (open || is(&storage))
                     },
                 ) && rows::decimal_fits_target(family, pair.0, pair.1);
             }
@@ -1347,14 +1506,21 @@ pub fn resolved_representation_problem(
                 "my_datetime"
             };
             valid = valid
-                && exact(
-                    &storage,
-                    &[
-                        ("kind", s(storage_kind)),
-                        ("fractional_seconds", rows::int_value(6)),
-                    ],
-                )
+                && exact(&storage, &timed(storage_kind))
                 && exact(&domain, &[("kind", s("timestamp"))]);
+        }
+        "Instant" => {
+            // UTC: `row_domain_matches` promises it of a DATETIME, the session's time zone of a
+            // TIMESTAMP.
+            let kinds: &[&str] = if family == "postgres" {
+                &["pg_timestamptz"]
+            } else {
+                &["my_datetime", "my_timestamp"]
+            };
+            valid = valid
+                && kinds.contains(&kind)
+                && exact(&storage, &timed(kind))
+                && exact(&domain, &[("kind", s("instant"))]);
         }
         "Bytes" | "Json" => {
             valid = valid
@@ -1390,6 +1556,7 @@ pub fn resolved_representation_problem(
             valid =
                 valid && matches!(kind, "pg_float8" | "my_double") && is("kind", "finite_float");
         }
+        enums::TAG => valid = valid && matches!(kind, "pg_enum" | "my_enum") && is("kind", "enum"),
         _ => return problem("PIE-B1003", "field_storage_not_admitted"),
     }
     if valid { None } else { mismatch() }
@@ -1419,6 +1586,8 @@ pub const PREMISE_VALUES: &[(&str, &[(&str, &str)])] = &[
             ("mysql", "mysql_prepared"),
         ],
     ),
+    // MySQL reads a TIMESTAMP in the session's time zone.
+    ("session_time_zone", &[("mysql", "+00:00")]),
 ];
 
 /// The premises that each source declares `true`, with the detail of a missing one.
@@ -1508,6 +1677,9 @@ pub fn source_premise_problems(premises: &[Arc<Premise>], family: &str) -> Vec<(
             result.push(("PIE-B1001".to_owned(), (*detail).to_owned()));
         }
     }
+    if family != "postgres" && premises.iter().any(|p| p.key == ROW_SECURITY) {
+        result.push(("PIE-B1003".to_owned(), "premise_not_admitted".to_owned()));
+    }
     let clients: Vec<&Arc<Premise>> = premises
         .iter()
         .filter(|p| p.key == "client_encoding")
@@ -1535,6 +1707,14 @@ pub fn field_premise_problems(
     premises: &[Arc<Premise>],
     representation: &[u8],
 ) -> Vec<(String, String)> {
+    check_field_premises(premises, retained_json(representation).as_ref())
+}
+
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+fn check_field_premises(
+    premises: &[Arc<Premise>],
+    value: Option<&pyvalue::json::Value>,
+) -> Vec<(String, String)> {
     use crate::_project::project_sql_emission_contract::get_member;
     let mismatch = || {
         (
@@ -1542,9 +1722,8 @@ pub fn field_premise_problems(
             "field_domain_premise_mismatch".to_owned(),
         )
     };
-    let value = retained_json(representation);
     let Some(domain @ pyvalue::json::Value::Object(_)) =
-        value.as_ref().and_then(|v| get_member(v, "domain"))
+        value.and_then(|v| get_member(v, "domain"))
     else {
         return vec![mismatch()];
     };
@@ -1559,6 +1738,21 @@ pub fn field_premise_problems(
             && !retained_json(&premise.value).is_some_and(|v| rows::py_eq(&v, expected))
         {
             result.push(mismatch());
+        }
+    }
+    let storage = (value.and_then(|v| get_member(v, "storage")))
+        .and_then(|storage| get_member(storage, "kind"));
+    if storage.is_some_and(|kind| rows::str_is(kind, "my_timestamp")) {
+        let mut zones = (premises.iter())
+            .filter(|p| p.key == "session_time_zone")
+            .peekable();
+        let expected = premise_value("session_time_zone", "mysql");
+        if zones.peek().is_none() {
+            let detail = "session_time_zone_premise_missing";
+            result.push(("PIE-B1004".to_owned(), detail.to_owned()));
+        } else if zones.any(|p| !premise_value_is(p, expected)) {
+            let detail = "session_time_zone_premise_mismatch";
+            result.push(("PIE-B1005".to_owned(), detail.to_owned()));
         }
     }
     result
@@ -1712,7 +1906,7 @@ pub fn _emission_blockers(
             };
             if let Some(fact) = fact {
                 let span = node_span(ast, fact.expression.raw());
-                let detail = "aggregate_composition_not_admitted";
+                let detail = "internal_recovery_aggregate_composition";
                 nested.push((
                     span.clone(),
                     problem("PIE-B1003", detail, &projection.r#ref, Some(span)),
@@ -1758,7 +1952,7 @@ pub fn _emission_blockers(
             join.map(|join| ast.get(join.source.source.r#use.clause).span.clone()),
         );
         blocker.suggestion = join.map(|join| {
-            crate::_project::project_scalar_meaning::refused_join_way(ast, &plan, join, family)
+            crate::_project::project_scalar_meaning::refused_join_way(ast, &plan, join)
         });
         result.push(Arc::new(blocker));
         return result;
@@ -1950,7 +2144,15 @@ pub fn _emission_blockers(
             match parameters::chain_problem(ast, &plan, &projection.expression, family) {
                 Some((code, detail)) => {
                     let span = projection_occurrence_span(ast, projection);
-                    add(&mut result, code, detail, &projection.r#ref, span);
+                    let chain = parameters::original_chain(ast, &plan, &projection.expression);
+                    let leaf = chain.as_ref().map(|(_, leaf)| leaf);
+                    result.push(chain_refusal(
+                        ast,
+                        (code, detail),
+                        &projection.r#ref,
+                        leaf,
+                        span,
+                    ));
                 }
                 None => {
                     let chain = parameters::original_chain(ast, &plan, &projection.expression)
@@ -2259,16 +2461,18 @@ pub fn _emission_blockers(
                 add(&mut result, "PIE-B1001", detail, subject, None);
             }
             columns.insert(column_key);
-            if let Some((code, detail)) = representation_problem(ast, field, family) {
+            let value = retained_json(&field.representation);
+            if let Some((code, detail)) = check_representation(ast, field, family, value.as_ref()) {
                 let span = field
                     .field
                     .evidence
                     .field_def
                     .map(|d| ast.get(d).span.clone());
-                add(&mut result, &code, &detail, subject, span);
+                let way = (detail == "enum_labels_mismatch").then(|| enums::labels_way(ast, field));
+                result.push(hinted_problem(&code, &detail, subject, span, way.flatten()));
             }
             let premises = applicable_premises(request, &bound.owner, Some(field));
-            for (code, detail) in field_premise_problems(&premises, &field.representation) {
+            for (code, detail) in check_field_premises(&premises, value.as_ref()) {
                 add(&mut result, &code, &detail, subject, None);
             }
         }
@@ -2530,6 +2734,7 @@ pub fn build_sql_ast(ast: &Ast, request: &Arc<PreparedEmission>) -> Arc<SQLSelec
             columns,
             definition: definition.clone(),
             ctes: Vec::new(),
+            written: Default::default(),
         });
         if r#final {
             selected = Some(body);
@@ -2558,6 +2763,7 @@ pub fn build_sql_ast(ast: &Ast, request: &Arc<PreparedEmission>) -> Arc<SQLSelec
         columns: selected.columns.clone(),
         definition: selected.definition.clone(),
         ctes: ctes.into_values().collect(),
+        written: Default::default(),
     })
 }
 
@@ -2652,19 +2858,25 @@ pub fn build_requirements(
         GeneratedRequirement::new(kind, subject, "R03", naming.clone())
     };
     let mut generated = Vec::new();
-    for cte in &select.ctes {
+    let written = SQLSelect::written(select);
+    let columns = |cte: &SQLCTE| {
+        (cte.columns.iter())
+            .map(|symbol| symbol.binding.clone())
+            .collect::<HashSet<_>>()
+    };
+    for cte in &written.ctes {
         generated.push(named(
             "cte_definition",
             (&cte.definition.original.r#ref).into(),
         ));
+        let columns = columns(cte);
         generated.extend(
-            cte.definition
-                .terminals
-                .iter()
+            (cte.definition.terminals.iter())
+                .filter(|terminal| columns.contains(&terminal_plan_ref(terminal)))
                 .map(|terminal| named("terminal_column", terminal_ref(terminal).into())),
         );
     }
-    for body in select.ctes.iter().map(|cte| &cte.body).chain([select]) {
+    for body in (written.ctes.iter().map(|cte| &cte.body)).chain([written]) {
         match &body.scan {
             Scanned::SQLScan(scan) => {
                 generated.push(GeneratedRequirement::new(
@@ -2677,10 +2889,13 @@ pub fn build_requirements(
             }
             Scanned::SQLNamedUse(scan) => {
                 generated.push(named("named_use", (&scan.r#use.r#ref).into()));
+                let columns = columns(&scan.cte);
                 generated.extend(
-                    scan.binding.bindings.iter().map(|link| {
-                        named("immediate_terminal", terminal_ref(&link.terminal).into())
-                    }),
+                    (scan.binding.bindings.iter())
+                        .filter(|link| columns.contains(&terminal_plan_ref(&link.terminal)))
+                        .map(|link| {
+                            named("immediate_terminal", terminal_ref(&link.terminal).into())
+                        }),
                 );
             }
         }
@@ -2803,6 +3018,7 @@ pub use crate::_project::project_sql_emission_aggregation::STAGE_KINDS;
 pub const RETENTION: &[(&str, bool)] = &[("true", true), ("false", false), ("unknown", false)];
 
 /// py: `_project/project_sql_emission_ast.py:1244`
+#[derive(Clone)]
 pub struct RowScan {
     pub source: OrCompiled<ProjectSQLSourceBinding, CompiledSQLSource>,
     pub realization: std::sync::Arc<crate::_project::project_sql_emission_contract::BoundSource>,
@@ -2824,6 +3040,7 @@ impl std::hash::Hash for RowScan {
 }
 
 /// py: `_project/project_sql_emission_ast.py:1253`
+#[derive(Clone)]
 pub struct RowNamedUse {
     /// The named producer: a projection body, a result body, a VALUES or a SET unit.
     pub body: Unit,
@@ -2845,6 +3062,7 @@ impl std::hash::Hash for RowNamedUse {
 }
 
 /// py: `_project/project_sql_emission_ast.py:1261`
+#[derive(Clone)]
 pub struct RowStageUse {
     pub body: Arc<RowBody>,
     pub block: RowBlock,
@@ -2888,11 +3106,12 @@ impl std::hash::Hash for RowCarryColumn {
 }
 
 /// py: `_project/project_sql_emission_ast.py:1279`
+#[derive(Clone)]
 pub struct RowValueColumn {
     pub ordinal: i64,
     /// A canonical port (projection) or a stage port (let).
     pub export: PortObject,
-    /// None for a let's value; the compiled path's `CompiledSubject` of the expression.
+    /// None for a let's value or an ORDER BY key; the compiled path's `CompiledSubject` of the expression.
     pub projection: Option<OrCompiled<ProjectSQLProjection>>,
     /// The item whose `.site` Python keeps here (no reader reads it); None on the compiled path.
     pub site: Option<ValueItem>,
@@ -2917,6 +3136,7 @@ impl std::hash::Hash for RowValueColumn {
 }
 
 /// py: `_project/project_sql_emission_ast.py:1293`
+#[derive(Clone)]
 pub struct RowPredicate {
     pub original: OrCompiled<ProjectSQLFilter>,
     pub expression: PlanRef,
@@ -2936,6 +3156,7 @@ impl std::hash::Hash for RowPredicate {
 }
 
 /// py: `_project/project_sql_emission_ast.py:1300`
+#[derive(Clone)]
 pub struct RowBody {
     pub definition: std::sync::Arc<crate::_project::project_sql_emission_scopes::ScopeDefinition>,
     pub block: RowBlock,
@@ -2952,6 +3173,19 @@ pub struct RowBody {
     pub aggregation: Option<Arc<grouping::AggregateStage>>,
     pub window: Option<Arc<windowing::WindowStage>>,
     pub laterals: Vec<Arc<collecting::CollectLateral>>,
+    /// What kept MySQL from merging the stage before the statement left it out, where MySQL has to
+    /// store the stage still: its SELECT ends in `HAVING TRUE`, or in a LIMIT for a `Lost::Value`.
+    pub apart: Option<Lost>,
+}
+/// The columns of a stage that MySQL merges into no reader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lost {
+    /// A window, or one that MySQL could not read beside a LATERAL table.
+    Window,
+    /// Reads of other relations: the JOINs of a reader count those of such a stage.
+    Subquery,
+    /// A value that a JOIN reads from a missing row, where nothing tells such a row.
+    Value,
 }
 impl PartialEq for RowBody {
     /// Python identity (`eq=False` or a plain class).
@@ -3013,6 +3247,7 @@ pub fn inline_chain(unit: &Unit) -> Vec<Unit> {
 }
 
 /// py: `_project/project_sql_emission_ast.py:1348`
+#[derive(Clone)]
 pub struct RowJoinUse {
     pub body: Arc<joining::JoinBody>,
     pub tail: OrCompiled<ProjectSQLJoinTail>,
@@ -3037,6 +3272,8 @@ pub struct SQLRowQuery {
     /// Stage and result bodies (`RowBody`, `RowResultBody`), in order.
     pub bodies: Vec<Unit>,
     pub nodes: i64,
+    /// `written_units` of the bodies, which the statement writes.
+    pub written: std::sync::OnceLock<Vec<Unit>>,
 }
 impl PartialEq for SQLRowQuery {
     /// Python identity (`eq=False` or a plain class).
@@ -3056,6 +3293,8 @@ pub struct SQLJoinQuery {
     pub request: std::sync::Arc<crate::_project::project_sql_emission_contract::PreparedEmission>,
     pub units: Vec<Unit>,
     pub nodes: i64,
+    /// `written_units` of the units, which the statement writes.
+    pub written: std::sync::OnceLock<Vec<Unit>>,
 }
 impl PartialEq for SQLJoinQuery {
     /// Python identity (`eq=False` or a plain class).
@@ -3367,6 +3606,7 @@ pub fn _stage_read(
                 format!("c{position}"),
             ))))
         }
+        Scan::Input(_) => None,
         Scan::Join(scan) => {
             let reference = &scan.tail.project().ports[position];
             let matches: Vec<_> = scan
@@ -3666,6 +3906,7 @@ pub fn _join_input(
         columns,
         ports: original.ports.iter().map(|p| p.clone().into()).collect(),
         source: source_ref.map(Into::into),
+        lost_field: false,
     }))
 }
 
@@ -3825,6 +4066,7 @@ pub fn _join_body(
                 columns,
                 ports: original.ports.iter().map(|p| p.clone().into()).collect(),
                 source: None,
+                lost_field: false,
             }));
             continue;
         }
@@ -4104,12 +4346,17 @@ pub fn _join_body(
             )),
         })
         .collect();
+    let latest = (predicate.as_ref())
+        .filter(|_| ast.get(join.source.source.r#use.clause).asof)
+        .and_then(|on| latest_tests(ast, left, right, on));
     Ok(Arc::new(joining::JoinBody {
+        narrowed: None,
         join: join.clone().into(),
         index,
         inputs: (left.clone(), right.clone()),
         equalities: matches,
         predicate,
+        latest,
         columns,
         symbol: SQLSymbol::new(index, join.r#ref.clone(), format!("p{index}")),
         cte_columns,
@@ -4306,6 +4553,8 @@ enum Item {
     Aggregate(Arc<ProjectSQLAggregateProjection>),
     Window(Arc<ProjectSQLWindowProjection>),
     Collect(Arc<ProjectSQLCollect>),
+    /// The hidden port of a computed ORDER BY key.
+    OrderKey(Arc<ProjectSQLResultPort>),
 }
 impl Item {
     /// `getattr(item, "expression", None)`.
@@ -4313,6 +4562,7 @@ impl Item {
         match self {
             Self::Projection(p) => Some(&p.expression),
             Self::Let(l) => Some(&l.expression),
+            Self::OrderKey(p) => Some(&p.source),
             _ => None,
         }
     }
@@ -4348,12 +4598,13 @@ struct Out {
 
 /// The span of a plan expression site's occurrence (`site.occurrence.span`).
 pub fn site_span(ast: &Ast, site: &ProjectSQLSite) -> Span {
-    use pietto_plan::py::LetBindingOrWhereClauseOrSelectItem as O;
+    use pietto_plan::py::LetBindingOrWhereClauseOrSelectItemOrOrderItem as O;
     use pietto_plan::py::SelectItemOrSatisfyingClause as A;
     let occurrence = |o: &O| match o {
         O::LetBinding(id) => ast.get(*id).span.clone(),
         O::WhereClause(id) => ast.get(*id).span.clone(),
         O::SelectItem(id) => ast.get(*id).span.clone(),
+        O::OrderItem(id) => ast.get(*id).span.clone(),
     };
     match site {
         ProjectSQLSite::ProjectSQLExpressionSite(s) => occurrence(&s.occurrence),
@@ -4529,10 +4780,17 @@ impl Realizer<'_> {
                 )),
                 "aggregate" => {
                     let stage = stage.expect("AssertionError: an aggregate block has its stage");
-                    let arguments = self
-                        .aggregate_values
-                        .get(&stage.r#ref)
-                        .into_iter()
+                    let values = self.aggregate_values.get(&stage.r#ref);
+                    let values = values.map_or(&[][..], Vec::as_slice);
+                    // Each SELECT of MySQL's grouping sets writes every operand.
+                    let selects =
+                        crate::_project::project_sql_emission_grouping_sets::planned_selects(
+                            self.ast,
+                            self.family,
+                            stage,
+                            values,
+                        );
+                    let arguments = std::iter::repeat_n(values, selects)
                         .flatten()
                         .flat_map(|value| {
                             // MySQL's guarded sum and a Float total write their operands again.
@@ -4543,7 +4801,9 @@ impl Realizer<'_> {
                             let function = function.as_deref().unwrap_or_default();
                             let writings =
                                 1 + grouping::sum_repeats(self.family, function, tag.as_deref());
-                            std::iter::repeat_n(value.arguments.iter().cloned(), writings).flatten()
+                            std::iter::repeat_n(value.arguments.iter().cloned(), writings)
+                                .flatten()
+                                .chain(value.order_by.iter().cloned())
                         })
                         .map(Root::Expression)
                         .collect();
@@ -4592,6 +4852,12 @@ impl Realizer<'_> {
                         .flatten()
                         .map(|p| Root::Expression(p.expression.clone()))
                         .collect();
+                    // The computed ORDER BY keys follow the exports in the SELECT list.
+                    roots.extend(
+                        (resulting::projection_terminals(&self.plan, &block.r#ref).into_iter())
+                            .filter(|port| matches!(port.key, Key::OrderKey(_)))
+                            .map(|port| Root::Expression(port.source.clone())),
+                    );
                     for value in self.collect_reads.get(&block.r#ref).into_iter().flatten() {
                         if self.inline.contains(&value.producer) {
                             roots.extend(self.let_roots(&value.producer));
@@ -4638,7 +4904,9 @@ impl Realizer<'_> {
         {
             size.add(match root {
                 Root::Expression(root) => {
-                    rows::written_size(&self.plan, self.family, &root, &|node| self.let_size(node))?
+                    rows::written_size(self.ast, &self.plan, self.family, &root, &|node| {
+                        self.let_size(node)
+                    })?
                 }
                 Root::Window(_) | Root::Count(_) => rows::WrittenSize {
                     placeholders: 1,
@@ -4661,7 +4929,7 @@ impl Realizer<'_> {
         (nested_roots(&parts, parts.len()).iter())
             .filter_map(|root| match root {
                 Root::Expression(root) => {
-                    rows::rendered_tree_nodes(&self.plan, self.family, root, &|node| {
+                    rows::rendered_tree_nodes(self.ast, &self.plan, self.family, root, &|node| {
                         self.let_size(node)
                     })
                     .ok()
@@ -4693,8 +4961,8 @@ impl Realizer<'_> {
         // The size comes first: calls that repeat an argument multiply it at each level, so the
         // walks below stay within the limits.
         let let_size = |node: &ProjectSQLExpression| self.let_size(node);
-        let walked =
-            rows::written_size(&self.plan, self.family, reference, &let_size).and_then(|size| {
+        let walked = rows::written_size(self.ast, &self.plan, self.family, reference, &let_size)
+            .and_then(|size| {
                 let limits = resource_limits(self.request);
                 let mut acc = self.acc.borrow_mut();
                 acc.repeated = acc.repeated.saturating_add(size.repeated);
@@ -4718,7 +4986,13 @@ impl Realizer<'_> {
                         reference,
                         &let_size,
                     )?,
-                    rows::rendered_tree_nodes(&self.plan, self.family, reference, &let_size)?,
+                    rows::rendered_tree_nodes(
+                        self.ast,
+                        &self.plan,
+                        self.family,
+                        reference,
+                        &let_size,
+                    )?,
                 )))
             });
         let (chains, rendered) = match walked {
@@ -4750,7 +5024,7 @@ impl Realizer<'_> {
             };
             let end = start
                 + value.map_or(0, |value| {
-                    rows::rendered_tree_nodes(&self.plan, self.family, value, &let_size)
+                    rows::rendered_tree_nodes(self.ast, &self.plan, self.family, value, &let_size)
                         .unwrap_or_else(|raised| panic!("{}: {}", raised.class, raised.message))
                         .len()
                 });
@@ -4798,8 +5072,14 @@ impl Realizer<'_> {
                         let Original::Expression(expression) = &leaf else {
                             unreachable!("a project chain leaf is a plan expression")
                         };
-                        let site = site_span(self.ast, &expression.site());
-                        self.add(code, detail, &chain, Some(site));
+                        let site = Some(site_span(self.ast, &expression.site()));
+                        self.push(chain_refusal(
+                            self.ast,
+                            (code, detail),
+                            &chain,
+                            Some(&leaf),
+                            site,
+                        ));
                     } else if let Original::Expression(E::ProjectSQLBoundLiteral(_)) = &leaf {
                         let tag = parameters::tag_of(self.ast, &leaf)
                             .expect("AssertionError: a bound literal has its tag")
@@ -5247,6 +5527,14 @@ impl Realizer<'_> {
                         };
                         items.push(item.clone());
                     }
+                    for port in &projection_terminals {
+                        if let Terminal::ProjectSQLResultPort(port) = port
+                            && matches!(port.key, Key::OrderKey(_))
+                        {
+                            items.push(Item::OrderKey(port.clone()));
+                            exports.push(PortObject::Result(port.clone()));
+                        }
+                    }
                 } else {
                     if kind == "let" {
                         items.push(Item::Let(self.lets[&block.r#ref].clone()));
@@ -5398,7 +5686,7 @@ impl Realizer<'_> {
                         columns.push(RowColumn::WindowProjection(built));
                         continue;
                     }
-                    Item::Projection(_) | Item::Let(_) => {}
+                    Item::Projection(_) | Item::Let(_) | Item::OrderKey(_) => {}
                 }
                 let (expression_ref, site, value_item) = match item {
                     Item::Projection(p) => (
@@ -5407,11 +5695,16 @@ impl Realizer<'_> {
                         ValueItem::Projection(p.clone()),
                     ),
                     Item::Let(l) => (&l.expression, let_site(l), ValueItem::Let(l.clone())),
+                    Item::OrderKey(p) => {
+                        let site = self.expression_by_ref[&p.source].site();
+                        (&p.source, site.clone(), ValueItem::OrderKey(site))
+                    }
                     _ => unreachable!("dispatched above"),
                 };
                 let item_ref = match item {
                     Item::Projection(p) => &p.r#ref,
                     Item::Let(l) => &l.r#ref,
+                    Item::OrderKey(p) => &p.r#ref,
                     _ => unreachable!("dispatched above"),
                 };
                 if kind == "projection"
@@ -5623,8 +5916,8 @@ impl Realizer<'_> {
                 }));
             }
             if kind == "projection" && !result_boundaries.is_empty() {
-                // ORDER without DISTINCT reads pre-projection values through hidden helper
-                // ports; each one is carried as its own column of this closed stage and never
+                // ORDER without DISTINCT reads the pre-projection values that its names name
+                // through hidden helper ports; each one is carried as its own column of this closed stage and never
                 // reaches the visible tuple.
                 for helper in projection_terminals.iter().skip(columns.len()) {
                     let Terminal::ProjectSQLResultPort(helper) = helper else {
@@ -5735,6 +6028,7 @@ impl Realizer<'_> {
                 aggregation: aggregate_stage,
                 window: window_stage,
                 laterals,
+                apart: None,
             });
             previous = Some(body.clone());
             let ordinal = self.collected.contains(definition_ref);
@@ -6346,6 +6640,7 @@ pub fn realize_rows(ast: &Ast, request: &Arc<PreparedEmission>) -> Realized {
                 request: request.clone(),
                 units: out.units,
                 nodes: acc.nodes,
+                written: Default::default(),
             })),
             fieldless: acc.fieldless,
         }));
@@ -6356,6 +6651,7 @@ pub fn realize_rows(ast: &Ast, request: &Arc<PreparedEmission>) -> Realized {
             request: request.clone(),
             bodies: out.bodies,
             nodes: acc.nodes,
+            written: Default::default(),
         })),
         fieldless: acc.fieldless,
     }))
@@ -6847,7 +7143,7 @@ pub fn join_requirements<R: EmissionRequest + ?Sized>(
     let mut result = vec![named(
         "join",
         (&join).into(),
-        joining::join_rule(unit.kind()),
+        joining::join_rule(unit.authored_kind()),
     )];
     for item in [&unit.inputs.0, &unit.inputs.1] {
         result.push(named("join_input", (&item.original.r#ref()).into(), "R07"));
@@ -6892,7 +7188,7 @@ pub fn join_requirements<R: EmissionRequest + ?Sized>(
         ));
         result.extend(value_requirements(ast, request, predicate));
     }
-    if unit.kind() == AuthoredJoinKind::Full {
+    if unit.authored_kind() == AuthoredJoinKind::Full {
         result.push(named("full_condition", (&join).into(), "R09"));
     }
     if unit.membership.is_some() {
@@ -6943,6 +7239,108 @@ pub fn query_units(query: &crate::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery) -> &
     }
 }
 
+/// The units that the statement of a row or JOIN query writes: `query_units` without the columns
+/// that nothing reads (`project_sql_emission_unread`).
+pub fn statement_units<'q>(
+    ast: &Ast,
+    query: &'q crate::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery,
+) -> &'q [Unit] {
+    prepare_statement(ast, query, &mut false)
+}
+
+/// Only the call that fills the cache can certify that neither test pass changed its input.
+pub(super) fn prepare_statement<'q>(
+    ast: &Ast,
+    query: &'q crate::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery,
+    same_tests: &mut bool,
+) -> &'q [Unit] {
+    use crate::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery as Q;
+    *same_tests = false;
+    let units = query_units(query);
+    let (written, request) = match query {
+        Q::SQLRowQuery(query) => (&query.written, &query.request),
+        Q::SQLJoinQuery(query) => (&query.written, &query.request),
+        Q::CompiledSQLQuery(query) => return compiled_statement_units(query),
+        Q::SQLSelect(_) => return units,
+    };
+    written.get_or_init(|| written_units(ast, WriterRequest::Project(request), units, same_tests))
+}
+
+/// `statement_units` of a compiled query, whose originals read no project arena.
+pub fn compiled_statement_units(query: &CompiledSQLQuery) -> &[Unit] {
+    let request = WriterRequest::Compiled(&query.request);
+    (query.written)
+        .get_or_init(|| written_units(&Ast::default(), request, query.bodies(), &mut false))
+}
+
+/// The most columns that the stages of a statement with earlier tests (`tests_first`) have together.
+const STAGED_COLUMNS: usize = 1_000;
+
+fn written_units(
+    ast: &Ast,
+    request: WriterRequest<'_>,
+    units: &[Unit],
+    same_tests: &mut bool,
+) -> Vec<Unit> {
+    let family = match request {
+        WriterRequest::Project(request) => &request.family,
+        WriterRequest::Compiled(request) => &request.family,
+    };
+    let narrowed;
+    let units = if family == "postgres" {
+        narrowed = super::project_sql_emission_unread::without_orphans(ast, units);
+        &narrowed[..]
+    } else {
+        units
+    };
+    let read = |units: &[Unit]| {
+        super::project_sql_emission_unread::written_units(
+            ast,
+            family,
+            units,
+            &super::project_sql_emission_rendering::missing_row_marks(ast, family, units),
+            |units| super::project_sql_emission_rendering::cut_relations(ast, request, units),
+        )
+    };
+    let apart = |written: Vec<Unit>| match family.as_str() {
+        "mysql" => super::project_sql_emission_unread::inputs_apart(ast, &written),
+        _ => written,
+    };
+    if matches!(request, WriterRequest::Project(request) if !request.early) {
+        return apart(read(units));
+    }
+    let first = super::project_sql_emission_first::tests_first(ast, family, units);
+    let mut written = read(&first);
+    // The document of an emission has some 9 KB for each column of a stage, and at most 16 MiB.
+    let columns = |units: &[Unit]| {
+        units
+            .iter()
+            .map(|unit| unit.cte_columns().len())
+            .sum::<usize>()
+    };
+    // shortcut: bound values have the numbers of the complete query, so no test moves where another
+    // order of them would follow; when that costs time, number them over the written units.
+    let bound = |units: &[Unit]| -> Vec<_> {
+        let leaves = row_parameter_leaves(units);
+        leaves.iter().map(|leaf| leaf.r#use().ordinal).collect()
+    };
+    let moved = first != units;
+    if moved && (columns(&written) > STAGED_COLUMNS || bound(&first) != bound(units)) {
+        written = read(units);
+    }
+    let copied = super::project_sql_emission_first::tests_copied(ast, family, &written);
+    let copies = copied != written;
+    if copies && super::project_sql_emission_rendering::stores_for_size(ast, request, &written) {
+        written = copied;
+    }
+    let written = apart(written);
+    // A retry can also omit tests around a value read only inside a conditional.
+    *same_tests = !moved
+        && !copies
+        && super::project_sql_emission_branches::branch_outputs(ast, family, &written).is_empty();
+    written
+}
+
 /// py: `_project/project_sql_emission_ast.py:3490`
 pub fn build_row_requirements(
     ast: &Ast,
@@ -6975,7 +7373,7 @@ pub fn row_generated_requirements<R: EmissionRequest + ?Sized>(
     request: &R,
     query: &crate::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery,
 ) -> Vec<GeneratedRequirement> {
-    let units = query_units(query);
+    let units = statement_units(ast, query);
     let generated_scopes = units.len() > 1;
     let naming = _naming(request);
     let named = |kind: &str, subject: Subject, rule: &str| {
@@ -7047,6 +7445,16 @@ pub fn row_generated_requirements<R: EmissionRequest + ?Sized>(
     generated
 }
 
+/// The terminals of the relation that a use names, without those that the relation leaves out.
+fn written_terminals(scan: &RowNamedUse) -> impl Iterator<Item = PlanRef> {
+    let columns: HashSet<&PlanRef> = (scan.body.cte_columns().iter())
+        .map(|symbol| &symbol.binding)
+        .collect();
+    (scan.binding.bindings.iter())
+        .map(|link| terminal_plan_ref(&link.terminal))
+        .filter(move |terminal| columns.contains(terminal))
+}
+
 /// py: `_project/project_sql_emission_ast.py:3568`
 /// Every requirement one stage body's own structure and values introduce.
 pub fn _row_body_requirements<R: EmissionRequest + ?Sized>(
@@ -7072,13 +7480,10 @@ pub fn _row_body_requirements<R: EmissionRequest + ?Sized>(
         }
         Scan::Named(scan) => {
             result.push(named("named_use", (&scan.r#use.r#ref()).into(), "R03"));
-            result.extend(scan.binding.bindings.iter().map(|link| {
-                named(
-                    "immediate_terminal",
-                    (&terminal_plan_ref(&link.terminal)).into(),
-                    "R03",
-                )
-            }));
+            result.extend(
+                written_terminals(scan)
+                    .map(|terminal| named("immediate_terminal", (&terminal).into(), "R03")),
+            );
         }
         Scan::Join(scan) => {
             result.push(named("join_use", (&scan.tail.r#ref()).into(), "R07"));
@@ -7104,6 +7509,18 @@ pub fn _row_body_requirements<R: EmissionRequest + ?Sized>(
                     .iter()
                     .map(|symbol| named("stage_terminal", (&symbol.binding).into(), "R03")),
             );
+        }
+        Scan::Input(input) => {
+            result.push(named("stage_use", (&body.block.r#ref()).into(), "R03"));
+            if let Producer::Source(producer) = &input.producer {
+                result.push(GeneratedRequirement::new(
+                    "qualified_scan",
+                    Subject::Input(input.clone()),
+                    "R01",
+                    applicable_premises(request, &producer.owner, None),
+                ));
+                result.extend(source_representations(request, producer));
+            }
         }
         Scan::Result(_) => panic!("AttributeError: a stage body never scans a result use"),
     }
@@ -7144,19 +7561,17 @@ pub fn _row_body_requirements<R: EmissionRequest + ?Sized>(
                 result.push(operated("group_key", (&column.key.r#ref()).into(), "R12"));
             }
             RowColumn::AggregateValue(column) => {
-                let tag = column
-                    .argument
-                    .as_ref()
-                    .map(|argument| rows::realization_of(ast, argument, family).tag.clone());
-                let evidence = if family == "mysql"
-                    && column.function == "sum"
-                    && tag.as_deref() == Some("Decimal")
-                {
-                    // The source key proves SUM's bound. MySQL does no checked narrowing.
-                    Vec::new()
-                } else {
-                    grouping::aggregate_evidence(family, &column.function, tag.as_deref())
-                };
+                let argument = (column.argument.as_ref())
+                    .map(|argument| rows::realization_of(ast, argument, family));
+                let fraction = (column.delimiter.as_ref())
+                    .filter(|_| column.function == "quantile")
+                    .map(|fraction| rows::realization_of(ast, fraction, family));
+                let evidence = grouping::aggregate_evidence(
+                    family,
+                    &column.function,
+                    argument.as_deref(),
+                    fraction.as_deref(),
+                );
                 result.push(
                     operated("aggregate", (&column.aggregate.r#ref()).into(), "R13")
                         .with_evidence(evidence),
@@ -7367,22 +7782,31 @@ pub fn row_parameter_leaves(units: &[Unit]) -> Vec<ParameterLeaf> {
             }
             ValueRoot::Value(value) | ValueRoot::Again(value) => value,
         };
-        for node in spliced_value_nodes(std::slice::from_ref(&value)) {
-            match &node {
-                RowValue::SQLParameterRead(read) => result.push(ParameterLeaf::Read(read.clone())),
-                RowValue::SQLNull(_) | RowValue::SQLAnchor(_) | RowValue::SQLUnary(_) => {
-                    let constant = rows::constant_of(&node).expect("a constant chain");
-                    result.extend(parameters::value_nodes(&constant).into_iter().filter_map(
-                        |leaf| match leaf {
+        result.extend(value_parameters(&value));
+    }
+    result
+}
+
+/// The parameter leaves of one value, in rendering order.
+pub(super) fn value_parameters(value: &RowValue) -> Vec<ParameterLeaf> {
+    let mut result = Vec::new();
+    for node in spliced_value_nodes(std::slice::from_ref(value)) {
+        match &node {
+            RowValue::SQLParameterRead(read) => result.push(ParameterLeaf::Read(read.clone())),
+            RowValue::SQLNull(_) | RowValue::SQLAnchor(_) | RowValue::SQLUnary(_) => {
+                let constant = rows::constant_of(&node).expect("a constant chain");
+                result.extend(
+                    parameters::value_nodes(&constant)
+                        .into_iter()
+                        .filter_map(|leaf| match leaf {
                             parameters::ValueNode::SQLParameter(leaf) => {
                                 Some(ParameterLeaf::Leaf(leaf))
                             }
                             _ => None,
-                        },
-                    ));
-                }
-                _ => {}
+                        }),
+                );
             }
+            _ => {}
         }
     }
     result
@@ -7482,23 +7906,16 @@ pub fn row_value_roots(units: &[Unit]) -> Vec<ValueRoot> {
             }
         };
         let mut last = Vec::new();
+        // The further SELECTs of grouping sets, each with all values.
+        let mut again: Vec<Vec<ValueRoot>> = Vec::new();
         for column in &body.columns {
             match column {
                 RowColumn::Value(c) => result.push(ValueRoot::Value(c.value.clone())),
                 RowColumn::AggregateValue(c) => {
-                    if let Some(argument) = &c.argument {
-                        result.push(ValueRoot::Value(argument.clone()));
-                        result.extend(c.delimiter.iter().cloned().map(ValueRoot::Value));
-                        result.extend(c.extra_arguments.iter().cloned().map(ValueRoot::Value));
-                        for (argument, test) in &c.repeats {
-                            result.push(ValueRoot::Again(argument.clone()));
-                            result.extend(test.iter().cloned().map(ValueRoot::Again));
-                        }
-                        result.extend(
-                            c.order_by
-                                .iter()
-                                .map(|order| ValueRoot::Value(order.value.clone())),
-                        );
+                    aggregate_roots(c, ValueRoot::Value, &mut result);
+                    again.resize_with(again.len().max(c.again.len()), Vec::new);
+                    for (written, roots) in c.again.iter().zip(&mut again) {
+                        aggregate_roots(written, ValueRoot::Again, roots);
                     }
                 }
                 RowColumn::Window(c) => {
@@ -7519,6 +7936,7 @@ pub fn row_value_roots(units: &[Unit]) -> Vec<ValueRoot> {
                 _ => {}
             }
         }
+        result.extend(again.into_iter().flatten());
         result.extend(lateral_values(unit).into_iter().map(ValueRoot::Value));
         if let Some(predicate) = &body.predicate {
             result.push(ValueRoot::Value(predicate.value.clone()));
@@ -7528,7 +7946,32 @@ pub fn row_value_roots(units: &[Unit]) -> Vec<ValueRoot> {
     result
 }
 
-/// The realization of a read of one column, below any unary plus, which MySQL leaves out.
+/// What one writing of an aggregate reads, in the order of its SQL.
+fn aggregate_roots(
+    column: &grouping::AggregateValueColumn,
+    root: fn(RowValue) -> ValueRoot,
+    result: &mut Vec<ValueRoot>,
+) {
+    let Some(argument) = &column.argument else {
+        return;
+    };
+    result.push(root(argument.clone()));
+    result.extend(column.delimiter.iter().cloned().map(root));
+    result.extend(column.extra_arguments.iter().cloned().map(root));
+    for (argument, test) in &column.repeats {
+        result.push(ValueRoot::Again(argument.clone()));
+        result.extend(test.iter().cloned().map(ValueRoot::Again));
+    }
+    result.extend(
+        column
+            .order_by
+            .iter()
+            .map(|order| root(order.value.clone())),
+    );
+}
+
+/// The realization of a read of one column, below any unary plus and any `local` or `instant` in
+/// `"UTC"`, which leave no trace in the SQL of MySQL.
 fn column_read<'a>(ast: &Ast, value: &'a RowValue) -> Option<&'a rows::Realization> {
     match value {
         RowValue::SQLStageReference(read) => Some(&read.realization),
@@ -7538,6 +7981,9 @@ fn column_read<'a>(ast: &Ast, value: &'a RowValue) -> Option<&'a rows::Realizati
         {
             column_read(ast, sign.operands.first()?)
         }
+        RowValue::SQLOperation(call) if durations::in_utc(ast, call) => {
+            column_read(ast, call.operands.first()?)
+        }
         _ => None,
     }
 }
@@ -7546,18 +7992,27 @@ fn column_read<'a>(ast: &Ast, value: &'a RowValue) -> Option<&'a rows::Realizati
 /// `equated_types`. That it reads them as never NULL can rest on the equality that MySQL drops.
 pub(super) fn beside_equality(ast: &Ast, types: &HashSet<String>, operands: &[RowValue]) -> bool {
     let reads: Option<Vec<_>> = operands.iter().map(|v| column_read(ast, v)).collect();
-    reads.is_some_and(|reads| reads.iter().any(|read| types.contains(&read.tag)))
+    reads.is_some_and(|reads| reads.iter().any(|read| types.contains(held_type(read))))
+}
+
+/// The type of a column as MySQL holds it: one column can be read as an `Instant` and as a `Timestamp`.
+fn held_type(read: &rows::Realization) -> &str {
+    match read.tag.as_str() {
+        "Instant" => "Timestamp",
+        tag => tag,
+    }
 }
 
 /// The types of each two columns, one of which can be NULL, that a statement compares by `=`, or
 /// by `<>`, which NOT makes `=`. Where an index lookup by `a <=> b` serves a table, MySQL drops
 /// `a = b` there and keeps two NULLs, or with batched key access pairs a NULL with a 0, so that a
 /// `same_value` of two columns of such a type gives it no column to look up by.
+// server fault: equality-beside-a-null-safe-one
 pub(super) fn equated_types(ast: &Ast, units: &[Unit]) -> HashSet<String> {
     let mut types = HashSet::new();
     let mut equated = |left: &rows::Realization, right: &rows::Realization| {
         if rows::truthy(&left.nullable) || rows::truthy(&right.nullable) {
-            types.extend([left.tag.clone(), right.tag.clone()]);
+            types.extend([left, right].map(|side| held_type(side).to_owned()));
         }
     };
     for unit in units {
@@ -7626,6 +8081,8 @@ pub struct CompiledSQLQuery {
         std::sync::Arc<crate::_project::project_sql_emission_contract::CompiledPreparedEmission>,
     pub units: Vec<Unit>,
     pub nodes: i64,
+    /// `written_units` of the units, which the statement writes.
+    pub written: std::sync::OnceLock<Vec<Unit>>,
 }
 impl PartialEq for CompiledSQLQuery {
     /// Python identity (`eq=False` or a plain class).

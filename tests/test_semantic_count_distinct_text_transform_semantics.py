@@ -9,6 +9,7 @@ import pytest
 from _pietto_sql_mysql_case import mysql_lower
 import pietto.cli as cli
 
+from _pietto_semantic_messages import aggregate_argument
 from _pietto_semantic_public import Checked, checked, output_types, relation
 
 SOURCE_PREFIX = (
@@ -156,24 +157,21 @@ def test_satisfying_resolves_count_distinct_transform_projection_alias() -> None
             "value = count(1)",
             (
                 "PIE-S2315",
-                "Aggregate function count requires a direct field argument; "
-                "expression arguments are not supported yet",
+                aggregate_argument("count"),
             ),
         ),
         (
             "value = min(amount % tax)",
             (
                 "PIE-S2315",
-                "Aggregate function min requires a direct field argument; "
-                "expression arguments are not supported yet",
+                aggregate_argument("min"),
             ),
         ),
         (
             "value = max(score / score)",
             (
                 "PIE-S2315",
-                "Aggregate function max requires a direct field argument; "
-                "expression arguments are not supported yet",
+                aggregate_argument("max"),
             ),
         ),
     ],
@@ -216,10 +214,10 @@ def test_unsupported_count_distinct_transform_shapes_use_s2315(
             ("PIE-S2311", "Nested aggregate avg() is not supported"),
         ),
         (
-            "value = count_distinct(lower(status)) if True else 1",
+            'value = count_distinct(lower(status)) if any(o.status == "x" for o in orders) else 1',
             (
                 "PIE-S2310",
-                "Aggregate composition requires scalar calls or arithmetic over direct aggregates, group keys and literals; invalid composition around count_distinct(); select the count_distinct() under a name in one query, then compute with that name in another that reads it with `from`",
+                "An output that computes over count_distinct() cannot hold `any(...)` over a relation; select the count_distinct() under a name in one query, then compute with that name in another that reads it with `from`",
             ),
         ),
     ],
@@ -260,7 +258,7 @@ def test_unknown_transform_leaf_suppresses_count_distinct_cascade(
     assert _errors(result) == [("PIE-S2102", expected_message)]
 
 
-def test_direct_count_distinct_inside_satisfying_still_uses_s2308() -> None:
+def test_having_takes_a_count_distinct_of_a_transform() -> None:
     result = checked(
         SOURCE_PREFIX + "table status_by_region:\n"
         "    from orders\n"
@@ -273,12 +271,7 @@ def test_direct_count_distinct_inside_satisfying_still_uses_s2308() -> None:
         "        count_distinct(lower(status)) > 10\n"
     )
 
-    assert _errors(result) == [
-        (
-            "PIE-S2308",
-            "Aggregate count_distinct() is not allowed in having clause; use it only as a direct aliased select projection; `having` reads it by the name its select item gives it in a query with `group by`, such as `having total > 0` after `total = count_distinct(x)`",
-        )
-    ]
+    assert _errors(result) == []
 
 
 @pytest.mark.parametrize(
@@ -295,7 +288,7 @@ def test_direct_count_distinct_inside_satisfying_still_uses_s2308() -> None:
             "mysql",
             "mysql.table",
             "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
-            f"    COUNT(DISTINCT {mysql_lower('`status`')}) AS `normalized`\n"
+            f"    COUNT(DISTINCT {mysql_lower('`status`')} COLLATE utf8mb4_0900_bin) AS `normalized`\n"
             "FROM `orders`",
         ),
     ],

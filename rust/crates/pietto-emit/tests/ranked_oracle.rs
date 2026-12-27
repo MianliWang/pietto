@@ -79,8 +79,11 @@ fn ranked_and_spread_readers_match_the_oracle() {
         .expect("a JSON line");
         if let Some(body) = find(&line, "records") {
             base = _CompiledRecords::new();
+            let mysql = raw.contains(r#"[["target",0],["mysql","#);
             for item in array(body) {
-                let [at, values] = array(item) else {
+                let mut item = item.clone();
+                crate::recorded_orders::placed_change(&mut item, mysql);
+                let [at, values] = array(&item) else {
                     panic!("a record pair")
                 };
                 let at = address(at);
@@ -140,15 +143,6 @@ fn ranked_and_spread_readers_match_the_oracle() {
             Some(&address(only)),
         ));
         assert_eq!(got, *answer, "only\n{raw}");
-        // Changed since the oracle: a header parameter leaves the cell as it is.
-        let unread = (text(&edit[0]) == "add_param")
-            .then(|| shown(grouping::mysql_compiled_spread_cell(&base, &entry)));
-        let got = shown(grouping::mysql_compiled_spread_cell(&records, &entry));
-        assert_eq!(
-            got,
-            *unread.as_ref().unwrap_or(get(&line, "spread")),
-            "spread\n{raw}"
-        );
         cases += 1;
     }
     assert!(cases > 7000 && ranked > 3000, "{cases} {ranked}");

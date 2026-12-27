@@ -55,10 +55,22 @@ use crate::forge::{
 };
 use crate::forge_l5fp_results::common::{At, at};
 
+impl Graft for CompiledSQLQuery {
+    /// The copy writes its own units.
+    fn forge_copy(&self) -> Self {
+        Self {
+            request: self.request.clone(),
+            units: self.units.clone(),
+            nodes: self.nodes,
+            written: Default::default(),
+        }
+    }
+}
+
 graftable! {
     NestedShape { collect, roots, fields }
     ProducerNestedBinding { field, column, count, children, nullable }
-    GeneralOutput { artifact, contract, binding, units, columns, guarded }
+    GeneralOutput { artifact, contract, binding, units, columns, guarded, proven }
     NestedOutputColumn {
         original, field, ordinal, label, export, terminal, carrier, aliases, children
     }
@@ -71,16 +83,15 @@ graftable! {
         definition, boundaries, index, scan, columns, terminals, distinct, order, limit, r#final,
         symbol, cte_columns, predicate, aggregation, window, ordinal
     }
-    CompiledSQLQuery { request, units, nodes }
     CompiledEmissionArtifactBase {
         request, ast, rendered, original_requirements, generated_requirements, fixed_values,
-        parameter_uses
+        parameter_uses, proven
     }
 }
 
 const BASE: &str = "type Code = Text\ntype Note = Text\nshape Row:\n    id: Int\n    created: Int\n    note: Note | None\n    amount: Decimal(18, 4)\n    stamp: Timestamp\n    later: Timestamp | None\n    code: Code\nsource rows: Row = postgres.table(\"rows\")\ntable result:\n    from rows\n    select:\n        id\n        note\n        amount\n        stamp\n        later\n        code\n    order by created desc, id\n";
 
-const NESTED: &str = "type Code = Text\nshape Row:\n    id: Int\n    created: Int\n    note: Text | None\n    amount: Decimal(18, 4)\n    stamp: Timestamp\n    code: Code\nsource rows: Row = postgres.table(\"rows\")\nsource others: Row = postgres.table(\"others\")\nquery result:\n    let recent:\n        capture rows\n        from others\n        where others.id == rows.id\n        select:\n            note\n            amount\n            stamp\n            code\n        order by created desc, id\n        limit 3\n    let ids:\n        from others\n        select id\n        order by id\n    from rows\n    select:\n        id\n        recent_rows = collect recent\n        all_ids = collect ids\n        again = collect ids\n";
+const NESTED: &str = "type Code = Text\nshape Row:\n    id: Int\n    created: Int\n    note: Text | None\n    amount: Decimal(18, 4)\n    stamp: Timestamp\n    code: Code\n    id_key = unique(id)\nsource rows: Row = postgres.table(\"rows\")\nsource others: Row = postgres.table(\"others\")\nquery result:\n    let recent:\n        capture rows\n        from others\n        where others.id == rows.id\n        select:\n            note\n            amount\n            stamp\n            code\n        order by created desc, id\n        limit 3\n    let ids:\n        from others\n        select id\n        order by id\n    from rows\n    select:\n        id\n        recent_rows = collect recent\n        all_ids = collect ids\n        again = collect ids\n";
 
 type Built = (Arc<Ast>, Verification, Arc<PiettoResultContract>);
 
@@ -438,7 +449,7 @@ impl UpwardObjectMethods for Opaque {
 /// `closed`) in `seq` order; `ordered` adds the parent's own ORDER BY and LIMIT.
 fn collected(name: &str, closed: bool, ordered: bool) -> Arc<GeneralOutput> {
     use At::{I, K};
-    let mut text = "shape Kid:\n    parent: Int\n    seq: Int\n    i: Int\n    b: Bool | None\n    t: Text | None\nshape Row:\n    id: Int\nsource rows: Row = postgres.table(\"opaque.result.fixture\")\nsource kids: Kid = postgres.table(\"opaque.result.kids\")\nquery result:\n    let members:\n".to_owned();
+    let mut text = "shape Kid:\n    parent: Int\n    seq: Int\n    i: Int\n    b: Bool | None\n    t: Text | None\n    seq_key = unique(seq)\nshape Row:\n    id: Int\nsource rows: Row = postgres.table(\"opaque.result.fixture\")\nsource kids: Kid = postgres.table(\"opaque.result.kids\")\nquery result:\n    let members:\n".to_owned();
     if !closed {
         text += "        capture rows\n";
     }
@@ -1054,12 +1065,12 @@ impl ExecArtifactPort for Exec {
         Ok(view_labels(artifact))
     }
     fn identifier(&self, value: &str, family: &str) -> Result<String, String> {
-        let limit = if family == "postgres" { 63 } else { 64 };
-        if !matches!(family, "postgres" | "mysql")
-            || value.is_empty()
-            || value.contains('\0')
-            || value.len() > limit
-        {
+        let long = match family {
+            "postgres" => value.len() > 63,
+            "mysql" => value.chars().count() > 64,
+            _ => true,
+        };
+        if long || value.is_empty() || value.contains('\0') {
             return Err("SOURCE_IDENTIFIER".into());
         }
         let quote = if family == "postgres" { "\"" } else { "`" };

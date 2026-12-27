@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use pietto_emit::_project::project_premise_proof::POSTGRES_COLLATIONS_SQL;
 use pietto_emit::_project::project_sql_emission_cli::{_emit_owner, _prepare_emission_context};
 use pietto_emit::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome;
 use pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralPolicy;
@@ -188,7 +189,7 @@ fn live_enumeration(ids: Vec<i64>) -> Arc<Enumeration> {
             ints(&["__pietto_source_0"], vec![]),
         ),
         (
-            "SELECT a.attname,c.collname FROM pg_catalog.pg_attribute AS a JOIN pg_catalog.pg_collation AS c ON c.oid=a.attcollation WHERE a.attrelid=$1::regclass AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum".to_owned(),
+            POSTGRES_COLLATIONS_SQL.replace("$1::oid", "$1::regclass"),
             None,
             texts(&["attname", "collname"], &[]),
         ),
@@ -301,7 +302,7 @@ fn test_new_pg_metadata_shares_the_existing_result_budget() {
 
 /// A catalog or key-scan cell longer than the whole `max_bytes`, which off `postgres_rows` is the
 /// only bound of those reads, is that budget's `EXECUTION_RESOURCE_LIMIT` (PIE-R3004), never R2's
-/// `REFINEMENT_RESOURCE_LIMIT` (PIE-R3999 at the attempt); a cell of exactly the budget is read.
+/// `REFINEMENT_RESOURCE_LIMIT`; a cell of exactly the budget is read.
 #[cfg(unix)] // the route needs the null character device
 #[test]
 fn a_catalog_cell_longer_than_max_bytes_is_the_budget_refusal() {
@@ -442,4 +443,36 @@ fn test_row_order_limit_and_complete_correspondence() {
         "{:#?}",
         server.sql()
     );
+}
+
+/// A server's 57014 is the deadline's when the attempt's time is up, whether or not the timer has
+/// fired, and the statement limit's before that. A cancel that came first stays one.
+#[test]
+fn a_statement_that_the_time_left_ended_ended_at_the_deadline() {
+    use super::OwnerError;
+    use crate::_project::project_public_execution::AttemptOwner;
+    use pietto_drivers::postgres::errors::PgError;
+    for (past, cancelled, expected) in [
+        (true, false, (true, Some("DEADLINE"))),
+        (false, false, (false, Some("FAILED"))),
+        (true, true, (false, Some("CANCELLED"))),
+    ] {
+        let error = OwnerError::Driver(PgError {
+            class: "QueryCanceled",
+            sqlstate: Some("57014".to_owned()),
+            message: "canceling statement due to statement timeout".to_owned(),
+        });
+        let bound = forge::bind(&forge::template(), &[2]);
+        let request = forge::prepare_bound(&bound, forge::pg_access()).expect("accepted");
+        let mut owner = PostgresExecution::new(CompiledExecution::Plain(request)).expect("owner");
+        let taken = owner.request.limits.seconds + if past { 1.0 } else { -5.0 };
+        owner._started = Instant::now().checked_sub(Duration::from_secs_f64(taken));
+        assert!(owner._started.is_some());
+        if cancelled {
+            owner.control.cancel(false);
+        }
+        owner.fail(&error, "read", &[]);
+        let (deadline, _, terminal) = owner.attempt_state();
+        assert_eq!((deadline, terminal), expected);
+    }
 }

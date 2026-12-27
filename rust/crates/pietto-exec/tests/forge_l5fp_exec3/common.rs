@@ -149,14 +149,25 @@ pub fn observed_enumerator(
     environment: Option<Vec<PyValue>>,
     clock: Option<&str>,
 ) -> Result<Enumeration, Raised> {
+    let limits = ExecutionLimits {
+        batch_rows: size,
+        ..ExecutionLimits::default()
+    };
+    observed_within(query, limits, environment, clock)
+}
+
+/// `observed_enumerator` with other limits.
+pub fn observed_within(
+    query: &Arc<RefinedQuery>,
+    limits: ExecutionLimits,
+    environment: Option<Vec<PyValue>>,
+    clock: Option<&str>,
+) -> Result<Enumeration, Raised> {
     let admission = admission(query, &environment.unwrap_or_else(self::environment))?;
     Enumeration::new(
         query.clone(),
         admission,
-        Arc::new(ExecutionLimits {
-            batch_rows: size,
-            ..ExecutionLimits::default()
-        }),
+        Arc::new(limits),
         None,
         clock.map(str::to_owned),
         None,
@@ -219,6 +230,7 @@ pub fn sql_truth(expression: &Expr, row: &HashMap<(&str, &str), Option<i64>>) ->
                 })
                 .collect();
             match kind {
+                "cast_integer" => values[0],
                 "is_null" => Truth::Bool(values[0] == Truth::Null),
                 "is_not_null" => Truth::Bool(values[0] != Truth::Null),
                 "and" if values.contains(&Truth::Bool(false)) => Truth::Bool(false),
@@ -236,9 +248,13 @@ pub fn sql_truth(expression: &Expr, row: &HashMap<(&str, &str), Option<i64>>) ->
                         panic!("{op} of {values:?}")
                     };
                     Truth::Bool(match op {
+                        "+" => return Truth::Int(a + b),
+                        "-" => return Truth::Int(a - b),
                         "=" => a == b,
                         "<" => a < b,
                         ">" => a > b,
+                        "<=" => a <= b,
+                        ">=" => a >= b,
                         other => panic!("kind {other}"),
                     })
                 }
@@ -347,7 +363,12 @@ pub fn built_from(key: &str, item: Dumped) -> (std::path::PathBuf, Arc<EmissionO
 
 /// `_pietto_execution_refinement.refined`-style preparation of a dumped VERIFIED fixture.
 pub fn refined_of(key: &str, width: usize) -> (Artifact, Arc<RefinedQuery>) {
-    let artifact = artifact(&built(key));
+    refined_from(key, dumped(key), width)
+}
+
+/// [`refined_of`] for `item`, a case named `key`.
+pub fn refined_from(key: &str, item: Dumped, width: usize) -> (Artifact, Arc<RefinedQuery>) {
+    let artifact = artifact(&built_from(key, item).1);
     let query = prepare_refinement(
         &artifact,
         &capabilities(&artifact, width),
@@ -388,7 +409,7 @@ pub fn copy_unit(u: &UnitRefinement) -> UnitRefinement {
         coordinates: u.coordinates.clone(),
         order_names: u.order_names.clone(),
         order_coordinates: u.order_coordinates.clone(),
-        directions: u.directions.clone(),
+        orders: u.orders.clone(),
         capacity: u.capacity.clone(),
     }
 }
@@ -413,7 +434,6 @@ pub fn rewrite_cte(query: &RefinedQuery, position: usize, replacement: CTE) -> R
     forged.statement = Arc::new(Statement {
         ctes: swap(&query.statement.ctes),
         query: query.statement.query.clone(),
-        recursive: query.statement.recursive,
     });
     forged.units = (query.units.iter())
         .map(|u| {

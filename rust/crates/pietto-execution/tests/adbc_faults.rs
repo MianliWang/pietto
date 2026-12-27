@@ -82,6 +82,7 @@ fn run(fault: &'static str, query: &Value, access: &Value, premise: &Value) -> V
         &text("stable"),
         &Value::None,
         &Value::None,
+        &Value::None,
         &supported,
     )
     .unwrap_or_else(|e| panic!("{fault}: refused {:?}", e.failure));
@@ -184,7 +185,7 @@ fn adbc_faults_match_the_oracle() {
     let premise = Value::Object(Instance::PostgresDeploymentPremise(Arc::new(
         PostgresDeploymentPremise {
             schemas: Value::Tuple(vec![text("fixture"), text("pg_catalog")]),
-            verify_keys: pietto_execution::py::Value::Bool(false),
+            verify: pietto_execution::py::Value::Str("trust".into()),
         },
     )));
     let oracle = std::fs::read_to_string(path).expect("the oracle's lines");

@@ -258,6 +258,7 @@ fn signed_minimum_stays_inline_when_an_ordinary_slot_binds_the_same_value() {
 /// tests/test_execution_compiled_source_free.py::test_all_bindable_tags_a_b_a_current_evidence
 #[test]
 fn test_all_bindable_tags_a_b_a_current_evidence() {
+    let _floats = pietto_syntax::forge_float_literals::read();
     let lone_surrogate = PyStr::from_code_points([0xD800]).expect("str");
     let seeds: [(&str, [PyValue; 3], Vec<PyValue>); 4] = [
         (

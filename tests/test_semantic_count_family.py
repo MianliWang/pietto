@@ -100,7 +100,7 @@ MYSQL_COUNT_FAMILY_FRAGMENTS = (
     "COUNT((`active` AND TRUE)) AS `active_expr`",
     "COUNT((`active` OR `optional_active`)) AS `optional_active_expr`",
     "COUNT(DISTINCT `id`) AS `unique_ids`",
-    f"COUNT(DISTINCT {mysql_lower('TRIM(`status`)')}) AS `unique_normalized`",
+    f"COUNT(DISTINCT {mysql_lower('TRIM(`status`)')} COLLATE utf8mb4_0900_bin) AS `unique_normalized`",
 )
 
 
@@ -200,7 +200,10 @@ def test_count_family_cli_json_artifact_success_remains_generic(
         ("value = min(amount % tax)", "PIE-S2315"),
         ("value = max(amount % tax)", "PIE-S2315"),
         ("value = count(count())", "PIE-S2311"),
-        ("value = count(amount) if True else 1", "PIE-S2310"),
+        (
+            "value = count(amount) if any(o.amount > 0 for o in orders) else 1",
+            "PIE-S2310",
+        ),
     ],
 )
 def test_count_family_rejected_semantic_matrix_remains_fail_closed(

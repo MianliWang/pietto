@@ -110,7 +110,10 @@ const WHERE_LINE_THEN_BLOCK: &str = "A `where` condition ends with its line; wri
 const TRAILING_COMMA: &str =
     "A trailing comma does not continue a list on the next line; remove the comma.";
 const WINDOW_ITEM_LINE: &str = "A window item must be on its own line in a `select:` block.";
+const NESTED_WINDOW: &str = "A window call cannot stand in another window call: name the inner one in a query, and use that name in a query that reads the first with `from`.";
+const GENERATOR_WINDOW: &str = "A generator has no window: name the call in a query, and use that name in a query that reads the first with `from`.";
 const COMPOUND_SAME_LINE: &str = "A compound clause cannot follow ':' on the same line; put the window clauses in an indented block.";
+const REPEATED_BY: &str = "Write `by` once, before the first key: `by a, b`.";
 const CHECK_DISTINCT: &str = "A check reads every row of its body; remove `distinct`, or group by the fields whose values must not repeat.";
 const PREDICATE_LINE_OPERATOR: &str = "A condition line cannot start with `and` or `or`; the lines of a condition block are joined with `and`, and parentheses continue one condition across lines.";
 
@@ -133,10 +136,36 @@ fn type_of(j: &J) -> &str {
         _ => "",
     }
 }
+/// The precision and scale of the type `Decimal(precision, scale)`, as a header parameter
+/// declares it (`query_parameters::declared_decimal`); null for another type.
+fn declared_decimal(declared: &J) -> J {
+    let number = |argument: &J| match (get(argument, "name"), get(argument, "value")) {
+        (Some(J::Null), Some(value)) if type_of(value) == "LiteralExpr" => {
+            match get(value, "value") {
+                Some(J::Int(number)) => number.decimal_unlimited().parse::<i64>().ok(),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    if let (Some(J::Str(name)), Some(J::Arr(arguments))) =
+        (get(declared, "name"), get(declared, "arguments"))
+        && name == "Decimal"
+        && let [precision, scale] = &arguments[..]
+        && let (Some(precision), Some(scale)) = (number(precision), number(scale))
+        && (1..=65).contains(&precision)
+        && (0..=precision).contains(&scale)
+    {
+        return J::Arr(vec![J::int(precision), J::int(scale)]);
+    }
+    J::Null
+}
+#[derive(Clone)]
 struct Param {
     ordinal: usize,
     type_name: String,
     nullability: J,
+    decimal: J,
 }
 
 pub struct B<'c, 'a> {
@@ -159,6 +188,8 @@ pub struct B<'c, 'a> {
     recursive_budget: recursive::Budget,
     /// The private 0.1.4 reader: a bare type is IMPLICIT and a `def` type states it.
     legacy: bool,
+    /// Whether the visit is inside a window call, whose arguments and keys hold no other one.
+    in_window: bool,
     /// The oracle's Python depth at the visit being built (0: no visit yet).
     frames: usize,
     /// The start token of the visit that passed [`MAX_VISIT_DEPTH`]
@@ -176,6 +207,7 @@ impl<'c, 'a> B<'c, 'a> {
         B {
             c,
             legacy,
+            in_window: false,
             frames: 0,
             deep: None,
             path: path.cloned(),
@@ -314,6 +346,7 @@ impl<'c, 'a> B<'c, 'a> {
         let mut tmpls = Vec::new();
         let mut mods = Vec::new();
         let mut consts = Vec::new();
+        let mut models = Vec::new();
         for ch in self.c.n(n).kids.clone() {
             if let Ch::N(k) = ch {
                 match self.c.rule_of(k) {
@@ -322,19 +355,57 @@ impl<'c, 'a> B<'c, 'a> {
                     RULE_relationshipTemplate => tmpls.push(self.relationship_template(k)?),
                     RULE_moduleStatement => mods.push(self.module_statement(k)?),
                     RULE_constantDefinition => consts.push(self.constant_definition(k)?),
+                    RULE_modelDefinition => models.push(self.model_definition(k)?),
                     _ => {}
                 }
             }
         }
+        let mut fields = vec![
+            ("span", self.span(n)),
+            ("definitions", J::Arr(defs)),
+            ("relationships", J::Arr(rels)),
+            ("module_statements", J::Arr(mods)),
+            ("relationship_templates", J::Arr(tmpls)),
+            ("constants", J::Arr(consts)),
+        ];
+        // The codec reads no key as no models.
+        if !models.is_empty() {
+            fields.push(("models", J::Arr(models)));
+        }
+        Ok(obj("Script", fields))
+    }
+    /// `model NAME:`: a path has `on`; the expression of any other item decides its kind.
+    fn model_definition(&mut self, n: u32) -> BR<J> {
+        let name = self.required(n, RULE_identifier)?;
+        let body = self.required(n, RULE_modelBody)?;
+        let mut items = Vec::new();
+        for item in self.rs(body, RULE_modelItem) {
+            let member = self.required(item, RULE_fieldName)?;
+            let expression = self.required(item, RULE_expression)?;
+            let mut fields = vec![
+                ("span", self.span(item)),
+                ("name", J::s(self.text(member))),
+                ("name_span", self.span(member)),
+            ];
+            let kind = if self.t(item, ON).is_some() {
+                let relation = self.required(item, RULE_identifier)?;
+                fields.push(("relation_name", J::s(self.text(relation))));
+                fields.push(("relation_span", self.span(relation)));
+                fields.push(("predicate", self.visit(expression)?));
+                "ModelPathDef"
+            } else {
+                fields.push(("expression", self.visit(expression)?));
+                "ModelMemberDef"
+            };
+            items.push(obj(kind, fields));
+        }
         Ok(obj(
-            "Script",
+            "ModelDef",
             vec![
                 ("span", self.span(n)),
-                ("definitions", J::Arr(defs)),
-                ("relationships", J::Arr(rels)),
-                ("module_statements", J::Arr(mods)),
-                ("relationship_templates", J::Arr(tmpls)),
-                ("constants", J::Arr(consts)),
+                ("name", J::s(self.text(name))),
+                ("name_span", self.span(name)),
+                ("items", J::Arr(items)),
             ],
         ))
     }
@@ -980,6 +1051,7 @@ impl<'c, 'a> B<'c, 'a> {
                     ordinal,
                     type_name,
                     nullability,
+                    decimal: declared_decimal(t),
                 },
             ));
         }
@@ -1444,20 +1516,62 @@ impl<'c, 'a> B<'c, 'a> {
     fn group_by_clause(&mut self, n: u32) -> BR<J> {
         let span = self.span(n);
         let mut items = Vec::new();
+        let mut grouping_sets = Vec::new();
         self.clause_lines(n, RULE_groupByLine, RULE_groupByBody, |b, line| {
             for item in b.rs(line, RULE_groupByItem) {
                 if let Some(k) = b.t(item, NUMBER) {
                     return Err(b.err("Ordinal GROUP BY expressions are not supported.", k));
                 }
-                let span = b.span(item);
-                let key = b.dotted_name_expr(b.required(item, RULE_dottedName)?)?;
-                items.push(obj("GroupByItem", vec![("span", span), ("key", key)]));
+                if let Some(form) = b.r(item, RULE_groupingSets) {
+                    grouping_sets.push(b.grouping_sets(form, &mut items)?);
+                } else {
+                    items.push(b.group_by_item(b.required(item, RULE_dottedName)?)?);
+                }
             }
             Ok(())
         })?;
+        let mut fields = vec![("span", span), ("items", J::Arr(items))];
+        if !grouping_sets.is_empty() {
+            fields.push(("grouping_sets", J::Arr(grouping_sets)));
+        }
+        Ok(obj("GroupByClause", fields))
+    }
+    fn group_by_item(&self, name: u32) -> BR<J> {
+        let key = self.dotted_name_expr(name)?;
         Ok(obj(
-            "GroupByClause",
-            vec![("span", span), ("items", J::Arr(items))],
+            "GroupByItem",
+            vec![("span", self.span(name)), ("key", key)],
+        ))
+    }
+    /// `rollup(...)`, `cube(...)` or `grouping sets(...)`; its names join `items`, where each of
+    /// its sets reads them by position.
+    fn grouping_sets(&self, n: u32, items: &mut Vec<J>) -> BR<J> {
+        let (kind, written) = if self.t(n, ROLLUP).is_some() {
+            ("rollup", vec![n])
+        } else if self.t(n, CUBE).is_some() {
+            ("cube", vec![n])
+        } else {
+            ("sets", self.rs(n, RULE_groupingSet))
+        };
+        let mut sets = Vec::new();
+        for set in written {
+            let mut keys = Vec::new();
+            for name in self.rs(set, RULE_dottedName) {
+                keys.push(J::int(items.len()));
+                items.push(self.group_by_item(name)?);
+            }
+            sets.push(obj(
+                "GroupingSet",
+                vec![("span", self.span(set)), ("keys", J::Arr(keys))],
+            ));
+        }
+        Ok(obj(
+            "GroupingSets",
+            vec![
+                ("span", self.span(n)),
+                ("kind", J::s(kind)),
+                ("sets", J::Arr(sets)),
+            ],
         ))
     }
     fn select_items(&mut self, n: u32) -> BR<J> {
@@ -1468,11 +1582,7 @@ impl<'c, 'a> B<'c, 'a> {
             if let Some(w) = window
                 && Some(line) == header
             {
-                let we = b.required(w, RULE_windowExpression)?;
-                let spec = b.required(we, RULE_windowSpec)?;
-                if b.t(spec, LPAREN).is_none() {
-                    return Err(b.err(WINDOW_ITEM_LINE, b.c.n(w).start));
-                }
+                return Err(b.err(WINDOW_ITEM_LINE, b.c.n(w).start));
             }
             for item in b.rs(line, RULE_selectItem) {
                 let built = b.select_item(item)?;
@@ -1518,8 +1628,12 @@ impl<'c, 'a> B<'c, 'a> {
             ],
         ))
     }
+    /// A `selectWindowItem`'s call with its window block, or a call with an `expressionWindow`.
     fn window_expression(&mut self, n: u32) -> BR<J> {
-        let use_ = self.required(n, RULE_windowSpec)?;
+        let use_ = match self.r(n, RULE_expressionWindow) {
+            Some(tail) => tail,
+            None => self.required(n, RULE_windowSpec)?,
+        };
         let identifier = self.r(use_, RULE_identifier);
         let base = identifier.map(|i| {
             obj(
@@ -1543,13 +1657,34 @@ impl<'c, 'a> B<'c, 'a> {
         use_kind: &str,
         base: Option<J>,
     ) -> BR<J> {
+        if self.in_window {
+            let at = self.t(spec_ctx, WINDOW).ok_or_else(|| self.incomplete(n))?;
+            return Err(self.err(NESTED_WINDOW, at));
+        }
+        self.in_window = true;
+        let built = self.window_expr_parts(n, spec_ctx, use_kind, base);
+        self.in_window = false;
+        built
+    }
+    fn window_expr_parts(
+        &mut self,
+        n: u32,
+        spec_ctx: u32,
+        use_kind: &str,
+        base: Option<J>,
+    ) -> BR<J> {
         // py: its tail's token lookups climb 13 frames above its visit.
         self.touch(n, 13)?;
         let dotted = self.required(n, RULE_dottedName)?;
-        let call = self.call_expr(dotted, self.required(n, RULE_callSuffix)?, 0)?;
+        // A call inside an expression keeps its arguments beside its window part.
+        let (suffix, tail) = match self.r(n, RULE_callArguments) {
+            Some(arguments) => (arguments, spec_ctx),
+            None => (self.required(n, RULE_callSuffix)?, n),
+        };
+        let call = self.call_expr(dotted, suffix, 0)?;
         let parts = self.rs(dotted, RULE_namePart);
         let (name, namespace) = parts.split_last().ok_or_else(|| self.incomplete(dotted))?;
-        let nth = self.r(n, RULE_nthValueDirection).map(|d| {
+        let nth = self.r(tail, RULE_nthValueDirection).map(|d| {
             let first = self.t(d, FIRST).is_some();
             obj(
                 "AuthoredWindowNthDirection",
@@ -1559,7 +1694,7 @@ impl<'c, 'a> B<'c, 'a> {
                 ],
             )
         });
-        let nulls = self.r(n, RULE_nullTreatment).map(|d| {
+        let nulls = self.r(tail, RULE_nullTreatment).map(|d| {
             let respect = self.t(d, RESPECT).is_some();
             obj(
                 "AuthoredWindowNullTreatment",
@@ -1581,12 +1716,17 @@ impl<'c, 'a> B<'c, 'a> {
         }
         // py: the spec is a visit of its own, 4 frames below the window
         // expression's and 6 above its expressions; the call's are 7 below.
-        let spec = self.deeper(3, |b| {
-            if b.c.rule_of(spec_ctx) == RULE_windowSpec {
-                b.window_spec(spec_ctx)
-            } else {
-                b.qualify_inline_window_spec(spec_ctx)
+        let spec = self.deeper(3, |b| match b.c.rule_of(spec_ctx) {
+            RULE_windowSpec => {
+                let span = b.span(spec_ctx);
+                b.window_spec_from_body(b.required(spec_ctx, RULE_windowSpecBody)?, span)
             }
+            RULE_expressionWindow => {
+                let start = b.t(spec_ctx, WINDOW).ok_or_else(|| b.incomplete(n))?;
+                let span = b.span_from_token(start, spec_ctx)?;
+                b.compact_window_spec(b.r(spec_ctx, RULE_compactWindowSpec), span)
+            }
+            _ => b.qualify_inline_window_spec(spec_ctx),
         })?;
         let identity = obj(
             "WindowFunctionIdentity",
@@ -1671,28 +1811,6 @@ impl<'c, 'a> B<'c, 'a> {
             return Err(self.err(COMPOUND_SAME_LINE, self.c.n(i).start));
         }
         Ok(())
-    }
-    fn window_spec(&mut self, n: u32) -> BR<J> {
-        let body = self.r(n, RULE_windowSpecBody);
-        if self.t(n, LPAREN).is_some() {
-            let span = self.span(n);
-            return self.compact_window_spec(self.r(n, RULE_compactWindowSpec), span);
-        }
-        match body {
-            None => Ok(obj(
-                "WindowSpec",
-                vec![
-                    ("span", self.span(n)),
-                    ("partition_by", J::Arr(vec![])),
-                    ("order_by", J::Arr(vec![])),
-                    ("frame", omitted_frame()),
-                ],
-            )),
-            Some(b) => {
-                let span = self.span(n);
-                self.window_spec_from_body(b, span)
-            }
-        }
     }
     fn qualify_inline_window_spec(&mut self, n: u32) -> BR<J> {
         let span = self.span(n);
@@ -2004,14 +2122,17 @@ impl<'c, 'a> B<'c, 'a> {
         } else {
             J::Null
         };
-        Ok(obj(
-            "OrderItem",
-            vec![
-                ("span", self.span(n)),
-                ("expression", expression),
-                ("direction", direction),
-            ],
-        ))
+        let mut fields = vec![
+            ("span", self.span(n)),
+            ("expression", expression),
+            ("direction", direction),
+        ];
+        for (token, word) in [(FIRST, "first"), (LAST, "last")] {
+            if self.t(n, token).is_some() {
+                fields.push(("nulls", J::s(word)));
+            }
+        }
+        Ok(obj("OrderItem", fields))
     }
     #[allow(clippy::type_complexity)]
     fn relation_body(&mut self, n: u32) -> BR<[J; 12]> {
@@ -2548,7 +2669,11 @@ impl<'c, 'a> B<'c, 'a> {
             None => return self.value_name(dotted, callee),
             Some(a) => a,
         };
+        let window = self.r(n, RULE_expressionWindow);
         if self.r(arguments, RULE_generatorTail).is_some() {
+            if let Some(window) = window {
+                return Err(self.err(GENERATOR_WINDOW, self.c.n(window).start));
+            }
             let span = self.span_between(dotted, arguments)?;
             let generator = self.deeper(1, |b| b.generator(arguments))?;
             return Ok(obj(
@@ -2561,6 +2686,9 @@ impl<'c, 'a> B<'c, 'a> {
                 ],
             ));
         }
+        if window.is_some() {
+            return self.window_expression(n);
+        }
         self.call_expr(dotted, arguments, 3)
     }
     /// `deeper`: the oracle's frames to the arguments' visits past the caller's
@@ -2569,40 +2697,50 @@ impl<'c, 'a> B<'c, 'a> {
         let span = self.span_between(dotted, suffix)?;
         let callee = self.dotted_name_expr(dotted)?;
         let mut args = Vec::new();
-        for e in self.rs(suffix, RULE_expression) {
-            args.push(self.deeper(deeper, |b| b.visit(e))?);
+        let mut by: Option<(u32, u32, Vec<J>)> = None;
+        let mut after = None;
+        for ch in self.c.n(suffix).kids.clone() {
+            match ch {
+                Ch::T(k) => after = Some(k),
+                Ch::N(e) if self.c.rule_of(e) == RULE_expression => {
+                    // ORDER BY holds order items, so the token BY before an expression is
+                    // the one that starts the keys.
+                    let key = after.filter(|&k| self.c.tk(k).ty == BY);
+                    let value = self.deeper(deeper, |b| b.visit(e))?;
+                    match (&mut by, key) {
+                        (Some(_), Some(again)) => return Err(self.err(REPEATED_BY, again)),
+                        (Some((_, last, keys)), None) => {
+                            *last = e;
+                            keys.push(value);
+                        }
+                        (None, Some(start)) => by = Some((start, e, vec![value])),
+                        (None, None) => args.push(value),
+                    }
+                }
+                Ch::N(_) => {}
+            }
         }
         let mut order = Vec::new();
         for o in self.rs(suffix, RULE_orderItem) {
             order.push(self.deeper(deeper + 1, |b| b.order_item(o, true))?);
         }
-        Ok(obj(
-            "CallExpr",
-            vec![
-                ("span", span),
-                ("callee", callee),
-                ("arguments", J::Arr(args)),
-                ("aggregate_order_by", J::Arr(order)),
-            ],
-        ))
+        let mut fields = vec![
+            ("span", span),
+            ("callee", callee),
+            ("arguments", J::Arr(args)),
+            ("aggregate_order_by", J::Arr(order)),
+        ];
+        if let Some((start, last, keys)) = by {
+            let span = self.span_from_token(start, last)?;
+            let keys = vec![("span", span), ("keys", J::Arr(keys))];
+            fields.push(("by", obj("CallKeys", keys)));
+        }
+        Ok(obj("CallExpr", fields))
     }
     fn hide(&mut self, name: &str) -> (Vec<(String, Param)>, Vec<(String, usize)>) {
         let header = std::mem::take(&mut self.header);
         let captures = std::mem::take(&mut self.captures);
-        self.header = header
-            .iter()
-            .filter(|(k, _)| k != name)
-            .map(|(k, p)| {
-                (
-                    k.clone(),
-                    Param {
-                        ordinal: p.ordinal,
-                        type_name: p.type_name.clone(),
-                        nullability: p.nullability.clone(),
-                    },
-                )
-            })
-            .collect();
+        self.header = header.iter().filter(|(k, _)| k != name).cloned().collect();
         self.captures = captures
             .iter()
             .filter(|(k, _)| k != name)
@@ -2699,16 +2837,19 @@ impl<'c, 'a> B<'c, 'a> {
         let n = self.field_text(dotted, &name, "name")?;
         Ok(match self.header.iter().find(|(k, _)| *k == n) {
             None => name,
-            Some((_, p)) => obj(
-                "ParameterRefExpr",
-                vec![
+            Some((_, p)) => {
+                let mut fields = vec![
                     ("span", self.field(dotted, &name, "span")?.clone()),
                     ("name", J::s(n.clone())),
                     ("ordinal", J::int(p.ordinal)),
                     ("type_name", J::s(p.type_name.clone())),
                     ("nullability", p.nullability.clone()),
-                ],
-            ),
+                ];
+                if !matches!(p.decimal, J::Null) {
+                    fields.push(("decimal", p.decimal.clone()));
+                }
+                obj("ParameterRefExpr", fields)
+            }
         })
     }
     fn dotted_name_expr(&self, n: u32) -> BR<J> {

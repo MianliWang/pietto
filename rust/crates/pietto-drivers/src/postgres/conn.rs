@@ -15,6 +15,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -22,7 +23,7 @@ use std::time::{Duration, Instant};
 use bytes::BytesMut;
 use postgres_protocol::IsNull;
 use postgres_protocol::authentication::sasl::{ChannelBinding, ScramSha256};
-use postgres_protocol::message::backend::{ErrorFields, Message};
+use postgres_protocol::message::backend::{ErrorFields, Message, ParameterStatusBody};
 use postgres_protocol::message::frontend;
 use rustls::{ClientConnection, StreamOwned};
 
@@ -30,6 +31,7 @@ use super::adapt::{self, Dumped, Param, Tz, Value};
 use super::errors::PgError;
 use super::preparing::{Key, Outcome, Prepare, PrepareManager};
 use super::tls;
+use crate::handshake::{Until, handshake, read_tls};
 
 /// The `sslmode` values Pietto passes (`require`, `disable`; `verify-full`
 /// when the caller gives a CA file).
@@ -192,13 +194,12 @@ impl Stream {
             Stream::Tls(s) => &s.sock,
         }
     }
-}
 
-impl Read for Stream {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    /// One read that waits as long as the socket's timeout, or until `deadline`.
+    fn read(&mut self, buf: &mut [u8], deadline: Option<Instant>) -> io::Result<usize> {
         match self {
-            Stream::Plain(s) => s.read(buf),
-            Stream::Tls(s) => s.read(buf),
+            Stream::Plain(s) => Until(s, deadline).read(buf),
+            Stream::Tls(s) => read_tls(s, buf, deadline),
         }
     }
 }
@@ -229,6 +230,10 @@ pub struct CancelHandle {
     key: i32,
     closed: Arc<AtomicBool>,
     socket: Mutex<Option<TcpStream>>,
+    /// A call on the connection has sent a statement and not read all of its answer.
+    waiting: AtomicBool,
+    /// The rows of [`Cursor::execute_rows`] are not all read.
+    rows_open: AtomicBool,
 }
 
 fn operational(message: impl Into<String>) -> PgError {
@@ -291,6 +296,58 @@ pub struct Connection {
     cancel: Arc<CancelHandle>,
     closed: Arc<AtomicBool>,
     tls_in_use: bool,
+    /// The bytes that the values of a result may hold ([`Cursor::execute_within`]).
+    most_bytes: Option<usize>,
+    /// When a call gives the server up ([`Connection::answer_by`]).
+    until: Option<Instant>,
+}
+
+/// A row of [`Cursor::execute_rows`] as the server sent it; [`Cursor::value`] and
+/// [`Cursor::elements`] load its cells.
+#[derive(Debug)]
+pub struct Row {
+    data: Vec<u8>,
+    cells: Vec<Option<Range<usize>>>,
+}
+
+impl Row {
+    /// The cells of the message that `data` is without its length; `None` for a malformed one.
+    fn of(data: Vec<u8>) -> Option<Self> {
+        let count = u16::from_be_bytes(data.get(..2)?.try_into().ok()?);
+        let mut at = 2;
+        let mut cells = Vec::with_capacity(count.into());
+        for _ in 0..count {
+            let length = i32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?);
+            at += 4;
+            cells.push(if length == -1 {
+                None
+            } else {
+                let cell = at..at + usize::try_from(length).ok()?;
+                data.get(cell.clone())?;
+                at = cell.end;
+                Some(cell)
+            });
+        }
+        (at == data.len()).then_some(Self { data, cells })
+    }
+
+    /// The bytes of the message, as [`Connection::row_size`] tells them.
+    #[must_use]
+    pub fn size(&self) -> usize {
+        self.data.len()
+    }
+
+    /// The number of cells.
+    #[must_use]
+    pub fn width(&self) -> usize {
+        self.cells.len()
+    }
+
+    /// The text of a cell; `None` is NULL.
+    #[must_use]
+    pub fn cell(&self, index: usize) -> Option<&[u8]> {
+        self.cells.get(index)?.clone().map(|cell| &self.data[cell])
+    }
 }
 
 impl std::fmt::Debug for Connection {
@@ -302,13 +359,18 @@ impl std::fmt::Debug for Connection {
     }
 }
 
-fn read_message(stream: &mut Stream, buf: &mut BytesMut) -> io::Result<Message> {
+/// The next message; each read waits as long as the socket's timeout, or until `deadline`.
+fn read_message(
+    stream: &mut Stream,
+    buf: &mut BytesMut,
+    deadline: Option<Instant>,
+) -> io::Result<Message> {
     loop {
         if let Some(message) = Message::parse(buf)? {
             return Ok(message);
         }
         let mut chunk = [0u8; 16 * 1024];
-        let n = stream.read(&mut chunk)?;
+        let n = stream.read(&mut chunk, deadline)?;
         if n == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -336,7 +398,7 @@ fn open_stream(
     tls: Option<&TlsSetup>,
     deadline: Option<Instant>,
 ) -> Result<Stream, PgError> {
-    let tcp = match remaining(deadline)? {
+    let mut tcp = match remaining(deadline)? {
         Some(left) => TcpStream::connect_timeout(&addr, left),
         None => TcpStream::connect(addr),
     }
@@ -351,17 +413,12 @@ fn open_stream(
         )
     })?;
     let _ = tcp.set_nodelay(true);
-    let set_timeouts = |tcp: &TcpStream| -> Result<(), PgError> {
-        let left = remaining(deadline)?;
-        let _ = tcp.set_read_timeout(left);
-        let _ = tcp.set_write_timeout(left);
-        Ok(())
-    };
-    set_timeouts(&tcp)?;
+    let left = remaining(deadline)?;
+    let _ = tcp.set_read_timeout(left);
+    let _ = tcp.set_write_timeout(left);
     let Some(config) = tls else {
         return Ok(Stream::Plain(tcp));
     };
-    let mut tcp = tcp;
     let mut request = BytesMut::new();
     frontend::ssl_request(&mut request);
     tcp.write_all(&request)
@@ -396,12 +453,8 @@ fn open_stream(
             return Err(error);
         }
     };
-    while client.is_handshaking() {
-        set_timeouts(&tcp)?;
-        client
-            .complete_io(&mut tcp)
-            .map_err(|e| io_failed("connection failed: SSL error", &e))?;
-    }
+    handshake(&mut client, &tcp, deadline)
+        .map_err(|e| io_failed("connection failed: SSL error", &e))?;
     Ok(Stream::Tls(Box::new(StreamOwned::new(client, tcp))))
 }
 
@@ -525,9 +578,7 @@ impl Connection {
             ))
         };
         loop {
-            let left = remaining(deadline)?;
-            let _ = stream.socket().set_read_timeout(left);
-            let message = read_message(stream, &mut buf).map_err(failed)?;
+            let message = read_message(stream, &mut buf, deadline).map_err(failed)?;
             out.clear();
             match message {
                 Message::AuthenticationOk => {
@@ -649,9 +700,13 @@ impl Connection {
                             key,
                             closed: closed.clone(),
                             socket: Mutex::new(None),
+                            waiting: AtomicBool::new(false),
+                            rows_open: AtomicBool::new(false),
                         }),
                         closed,
                         tls_in_use,
+                        most_bytes: None,
+                        until: None,
                     });
                 }
                 Message::ErrorResponse(body) => {
@@ -717,6 +772,12 @@ impl Connection {
         self.cancel.clone()
     }
 
+    /// From here on a call that waits for the server at `until` gives it up and closes the
+    /// connection.
+    pub fn answer_by(&mut self, until: Instant) {
+        self.until = Some(until);
+    }
+
     /// The zone psycopg's `get_tzinfo` reads from `TimeZone`.
     #[must_use]
     pub fn timezone(&self) -> Tz {
@@ -729,8 +790,7 @@ impl Connection {
 
     /// `connection.close()` (`pgconn.finish()`): `Terminate`, TLS close_notify, socket closed.
     pub fn close(&mut self) {
-        self.closed.store(true, Ordering::SeqCst);
-        if let Some(mut stream) = self.stream.take() {
+        if let Some(mut stream) = self.release() {
             let mut out = BytesMut::new();
             frontend::terminate(&mut out);
             let _ = stream.write_all(&out);
@@ -743,37 +803,194 @@ impl Connection {
     }
 
     fn lost(&mut self, error: &io::Error) -> PgError {
-        self.stream = None;
-        self.closed.store(true, Ordering::SeqCst);
+        self.release();
         operational(format!("consuming input failed: {error}"))
+    }
+
+    /// Takes the stream out of the connection and its handle, whose own descriptor would hold the
+    /// socket open: the server hears of the end once the stream is dropped.
+    fn release(&mut self) -> Option<Stream> {
+        self.closed.store(true, Ordering::SeqCst);
+        if let Ok(mut socket) = self.cancel.socket.lock() {
+            *socket = None;
+        }
+        self.stream.take()
     }
 
     pub(crate) fn send(&mut self, out: &BytesMut) -> Result<(), PgError> {
         let Some(stream) = self.stream.as_mut() else {
             return Err(operational("the connection is closed"));
         };
+        self.cancel.waiting.store(true, Ordering::SeqCst);
         if let Err(error) = stream.write_all(out).and_then(|()| stream.flush()) {
-            self.stream = None;
-            self.closed.store(true, Ordering::SeqCst);
+            self.cancel.waiting.store(false, Ordering::SeqCst);
+            self.release();
             return Err(operational(format!("sending query failed: {error}")));
         }
         self.status = TransactionStatus::Active;
         Ok(())
     }
 
-    /// Every result until `ReadyForQuery` (`generators.execute`).
-    pub(crate) fn results(&mut self) -> Result<Vec<PgResult>, PgError> {
-        self.results_until(false)
+    fn set_parameter(&mut self, body: &ParameterStatusBody) {
+        if let (Ok(name), Ok(value)) = (body.name(), body.value()) {
+            let (name, value) = (name.to_owned(), value.to_owned());
+            self.parameters.retain(|(n, _)| *n != name);
+            self.parameters.push((name, value));
+        }
     }
 
-    fn results_until(&mut self, stop_at_copy_out: bool) -> Result<Vec<PgResult>, PgError> {
+    /// Reads until `count` bytes of the answer are at hand.
+    fn fill(&mut self, count: usize) -> Result<(), PgError> {
+        while self.buf.len() < count {
+            let mut chunk = [0u8; 16 * 1024];
+            let n = self.read(&mut chunk)?;
+            self.buf.extend_from_slice(&chunk[..n]);
+        }
+        Ok(())
+    }
+
+    /// One read of the open answer. A connection that fails has none any more.
+    fn read(&mut self, into: &mut [u8]) -> Result<usize, PgError> {
+        let Some(stream) = self.stream.as_mut() else {
+            return Err(operational("the connection is closed"));
+        };
+        let error = match stream.read(into, self.until) {
+            Ok(0) => io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "server closed the connection unexpectedly",
+            ),
+            // Another thread reads too once it has given the connection up.
+            Ok(_) if self.closed.load(Ordering::SeqCst) => io::ErrorKind::ConnectionAborted.into(),
+            Ok(n) => return Ok(n),
+            Err(error) => error,
+        };
+        self.end_rows();
+        Err(self.lost(&error))
+    }
+
+    fn end_rows(&self) {
+        self.cancel.rows_open.store(false, Ordering::SeqCst);
+        self.cancel.waiting.store(false, Ordering::SeqCst);
+    }
+
+    /// Whether the server still sends the rows of [`Cursor::execute_rows`]. No other statement
+    /// runs until then.
+    #[must_use]
+    pub fn rows_open(&self) -> bool {
+        self.cancel.rows_open.load(Ordering::SeqCst)
+    }
+
+    /// The bytes of the next row of [`Cursor::execute_rows`], before any of them is held; `None`
+    /// at the end of the rows.
+    ///
+    /// # Errors
+    /// The server's, after which the rows have ended; the connection's.
+    pub fn row_size(&mut self) -> Result<Option<usize>, PgError> {
+        let mut failed = None;
+        while self.rows_open() {
+            // A server that ends the session says why before it closes the connection.
+            if let Err(lost) = self.fill(5) {
+                return Err(failed.unwrap_or(lost));
+            }
+            let length = [self.buf[1], self.buf[2], self.buf[3], self.buf[4]];
+            let length = u32::from_be_bytes(length) as usize;
+            if self.buf[0] == b'D' {
+                let size = length.checked_sub(4);
+                return Ok(Some(size.ok_or_else(|| operational("invalid message"))?));
+            }
+            if let Err(lost) = self.fill(length.saturating_add(1)) {
+                return Err(failed.unwrap_or(lost));
+            }
+            match Message::parse(&mut self.buf) {
+                Ok(Some(Message::ReadyForQuery(body))) => {
+                    self.status = status_of(body.status());
+                    self.end_rows();
+                }
+                Ok(Some(Message::ErrorResponse(body))) => {
+                    let (code, text) = error_text(&mut body.fields());
+                    failed.get_or_insert(PgError::from_server(&code, text));
+                }
+                Ok(Some(Message::ParameterStatus(body))) => self.set_parameter(&body),
+                Ok(_) => {}
+                Err(error) => {
+                    self.end_rows();
+                    let lost = self.lost(&error);
+                    return Err(failed.unwrap_or(lost));
+                }
+            }
+        }
+        failed.map_or(Ok(None), Err)
+    }
+
+    /// The next row, whose size [`Self::row_size`] told.
+    ///
+    /// # Errors
+    /// The connection's; `OperationalError` for a message that is no row.
+    pub fn row(&mut self) -> Result<Row, PgError> {
+        let Some(size) = self.row_size()? else {
+            return Err(operational("the rows have ended"));
+        };
+        let _ = self.buf.split_to(5);
+        // The room of the row alone, which it gives back when it is dropped.
+        let mut data = vec![0; size];
+        let mut at = size.min(self.buf.len());
+        data[..at].copy_from_slice(&self.buf.split_to(at));
+        while at < size {
+            at += self.read(&mut data[at..])?;
+        }
+        Row::of(data).ok_or_else(|| operational("invalid message"))
+    }
+
+    /// Ends rows that nobody reads any more, and tells whether there were any: the statement is
+    /// canceled, and what the server has sent of it is read and dropped. A server that has not
+    /// ended it within `wait` loses the connection.
+    pub fn stop_rows(&mut self, wait: Duration) -> bool {
+        if !self.rows_open() {
+            return false;
+        }
+        let until = Instant::now() + wait;
+        let before = self.until;
+        self.until = Some(before.map_or(until, |before| before.min(until)));
+        // Without a cancel the statement runs to its end, or to the end of the wait.
+        let _ = self.cancel.cancel_safe(wait);
+        while let Ok(Some(size)) = self.row_size() {
+            if self.skip(size + 5).is_err() {
+                break;
+            }
+        }
+        self.until = before;
+        true
+    }
+
+    fn skip(&mut self, mut size: usize) -> Result<(), PgError> {
+        loop {
+            let held = size.min(self.buf.len());
+            let _ = self.buf.split_to(held);
+            size -= held;
+            if size == 0 {
+                return Ok(());
+            }
+            self.fill(1)?;
+        }
+    }
+
+    /// Every result until `ReadyForQuery` (`generators.execute`).
+    pub(crate) fn results(&mut self) -> Result<Vec<PgResult>, PgError> {
+        let results = self.read_results(false);
+        self.cancel.waiting.store(false, Ordering::SeqCst);
+        results
+    }
+
+    /// With `rows` it stops where the first row can come, which opens them ([`Self::row_size`]).
+    fn read_results(&mut self, rows: bool) -> Result<Vec<PgResult>, PgError> {
         let mut results = Vec::new();
         let mut current: Option<PgResult> = None;
+        let mut held = 0;
         loop {
             let Some(stream) = self.stream.as_mut() else {
                 return Err(operational("the connection is closed"));
             };
-            let message = match read_message(stream, &mut self.buf) {
+            let message = match read_message(stream, &mut self.buf, self.until) {
                 Ok(m) => m,
                 // A server error then the close (a FATAL such as 57P01): libpq
                 // returns the error result and the connection is BAD.
@@ -789,13 +1006,7 @@ impl Connection {
                 | Message::CloseComplete
                 | Message::NoticeResponse(_) => {}
                 Message::ParameterDescription(_) | Message::NotificationResponse(_) => {}
-                Message::ParameterStatus(body) => {
-                    if let (Ok(name), Ok(value)) = (body.name(), body.value()) {
-                        let (name, value) = (name.to_owned(), value.to_owned());
-                        self.parameters.retain(|(n, _)| *n != name);
-                        self.parameters.push((name, value));
-                    }
-                }
+                Message::ParameterStatus(body) => self.set_parameter(&body),
                 Message::RowDescription(body) => {
                     use fallible_iterator::FallibleIterator;
                     let mut result = PgResult::new(TUPLES_OK);
@@ -808,6 +1019,11 @@ impl Connection {
                             type_modifier: f.type_modifier(),
                         });
                     }
+                    if rows {
+                        self.cancel.rows_open.store(true, Ordering::SeqCst);
+                        results.push(result);
+                        return Ok(results);
+                    }
                     current = Some(result);
                 }
                 Message::NoData => current = Some(PgResult::new(COMMAND_OK)),
@@ -816,13 +1032,19 @@ impl Connection {
                     let buffer = body.buffer();
                     let mut row = Vec::new();
                     let mut ranges = body.ranges();
+                    let result = current.get_or_insert_with(|| PgResult::new(TUPLES_OK));
+                    held += buffer.len();
+                    if self.most_bytes.is_some_and(|most| held > most) {
+                        // The rest of the result is read and dropped: the session stays usable.
+                        result.rows = Vec::new();
+                        result.status = FATAL_ERROR;
+                        result.error = Some(PgError::client(RESULT_SIZE, "too large a result"));
+                        continue;
+                    }
                     while let Ok(Some(range)) = ranges.next() {
                         row.push(range.map(|r| buffer[r].to_vec()));
                     }
-                    current
-                        .get_or_insert_with(|| PgResult::new(TUPLES_OK))
-                        .rows
-                        .push(row);
+                    result.rows.push(row);
                 }
                 Message::CommandComplete(body) => {
                     let mut result = current.take().unwrap_or_else(|| PgResult::new(COMMAND_OK));
@@ -845,12 +1067,7 @@ impl Connection {
                     results.push(result);
                 }
                 Message::CopyInResponse(_) => results.push(PgResult::new(COPY_IN)),
-                Message::CopyOutResponse(_) => {
-                    results.push(PgResult::new(COPY_OUT));
-                    if stop_at_copy_out {
-                        return Ok(results);
-                    }
-                }
+                Message::CopyOutResponse(_) => results.push(PgResult::new(COPY_OUT)),
                 Message::ReadyForQuery(body) => {
                     self.status = status_of(body.status());
                     // A `Describe` without `Execute` (`PQdescribePrepared`):
@@ -982,9 +1199,7 @@ impl CancelHandle {
             .map_err(|e| expired(io_failed("cancellation failed", &e)))?;
         let mut sink = [0u8; 64];
         loop {
-            let left = remaining(deadline).map_err(expired)?;
-            let _ = stream.socket().set_read_timeout(left);
-            match stream.read(&mut sink) {
+            match stream.read(&mut sink, deadline) {
                 Ok(0) => return Ok(()),
                 Ok(_) => {}
                 // A TLS peer that closes without close_notify is still a close.
@@ -994,15 +1209,40 @@ impl CancelHandle {
         }
     }
 
-    /// Shut the connection's socket down from another thread (unblocks a reader).
-    pub fn shutdown(&self) {
+    /// Whether a call on the connection waits for the server at this moment.
+    #[must_use]
+    pub fn waiting(&self) -> bool {
+        self.waiting.load(Ordering::SeqCst)
+    }
+
+    /// Give the connection up from another thread: a call that waits for the server fails, and so
+    /// does every later one.
+    ///
+    /// A server that sends rows which nobody reads waits in its send, where it heeds neither a
+    /// cancel nor a closed connection. So what it still sends is read and dropped, until it ends
+    /// or pauses.
+    pub fn give_up(&self) {
+        self.closed.store(true, Ordering::SeqCst);
         if let Ok(guard) = self.socket.lock()
-            && let Some(socket) = guard.as_ref()
+            && let Some(mut socket) = guard.as_ref()
         {
+            if self.rows_open.load(Ordering::SeqCst) && socket.set_read_timeout(Some(PAUSE)).is_ok()
+            {
+                let _ = socket.shutdown(Shutdown::Write);
+                let (since, mut dropped) = (Instant::now(), [0; 64 * 1024]);
+                while since.elapsed() < DROPPING && matches!(socket.read(&mut dropped), Ok(1..)) {}
+            }
             let _ = socket.shutdown(Shutdown::Both);
         }
     }
 }
+
+/// How long [`CancelHandle::give_up`] waits for more of the rows, and how long it drops them.
+const PAUSE: Duration = Duration::from_millis(100);
+const DROPPING: Duration = Duration::from_millis(500);
+
+/// The class of the error of a result that [`Cursor::execute_within`] does not hold.
+pub const RESULT_SIZE: &str = "ResultSizeError";
 
 /// A `psycopg.RawCursor` on a connection: results are fully buffered at
 /// `execute`, rows are loaded from text when fetched.
@@ -1044,11 +1284,42 @@ impl Cursor {
         params: Option<&[Param]>,
         prepare: Option<bool>,
     ) -> Result<(), PgError> {
+        self.run(conn, sql, params, prepare, false)?;
+        conn.maintain()
+    }
+
+    /// [`Self::execute`] of a query whose rows are read one by one ([`Connection::row_size`],
+    /// [`Connection::row`]) while the server sends them: none is held here. The connection runs
+    /// nothing else until they end.
+    ///
+    /// # Errors
+    /// As [`Self::execute`]'s; what the server meets later comes with the rows.
+    pub fn execute_rows(
+        &mut self,
+        conn: &mut Connection,
+        sql: &str,
+        params: Option<&[Param]>,
+        prepare: Option<bool>,
+    ) -> Result<(), PgError> {
+        self.run(conn, sql, params, prepare, true)
+    }
+
+    fn run(
+        &mut self,
+        conn: &mut Connection,
+        sql: &str,
+        params: Option<&[Param]>,
+        prepare: Option<bool>,
+        rows: bool,
+    ) -> Result<(), PgError> {
         if conn.stream.is_none() {
             return Err(operational("the connection is closed"));
         }
         if self.closed {
             return Err(PgError::client("InterfaceError", "the cursor is closed"));
+        }
+        if conn.rows_open() {
+            return Err(operational("another command is already in progress"));
         }
         self.results.clear();
         self.pos = 0;
@@ -1086,7 +1357,15 @@ impl Cursor {
         }
         conn.send(&out)?;
         let added = conn.prepared.maybe_add_to_cache(&key, prep, &name);
-        let results = conn.results()?;
+        let results = if rows {
+            let results = conn.read_results(true);
+            if !conn.rows_open() {
+                conn.end_rows();
+            }
+            results?
+        } else {
+            conn.results()?
+        };
         if added {
             let outcomes: Vec<Outcome<'_>> = results
                 .iter()
@@ -1120,7 +1399,61 @@ impl Cursor {
         }
         self.results = results;
         self.tz = Some(conn.timezone());
-        conn.maintain()
+        Ok(())
+    }
+
+    /// A cell of a row of [`Self::execute_rows`], loaded.
+    ///
+    /// # Errors
+    /// A loader's.
+    pub fn value(&self, row: &Row, index: usize) -> Result<Value, PgError> {
+        match row.cell(index) {
+            None => Ok(Value::None),
+            Some(data) => adapt::load(self.type_oid(index)?, data, self.tz()),
+        }
+    }
+
+    /// The elements of a cell that holds an array of one dimension; `None` for NULL.
+    ///
+    /// # Errors
+    /// `DataError` for a cell that holds none.
+    pub fn elements<'a>(
+        &'a self,
+        row: &'a Row,
+        index: usize,
+    ) -> Result<Option<adapt::Elements<'a>>, PgError> {
+        (row.cell(index))
+            .map(|data| adapt::elements(self.type_oid(index)?, data, self.tz()))
+            .transpose()
+    }
+
+    fn type_oid(&self, index: usize) -> Result<u32, PgError> {
+        let field = self.pgresult().and_then(|result| result.fields.get(index));
+        field
+            .map(|field| field.type_oid)
+            .ok_or_else(|| PgError::client("ProgrammingError", "no result available"))
+    }
+
+    fn tz(&self) -> &Tz {
+        self.tz.as_ref().unwrap_or(&Tz::Utc)
+    }
+
+    /// [`Self::execute`] without a parameter, whose result is held to `most` bytes; the row that
+    /// passes them is the last one held.
+    ///
+    /// # Errors
+    /// As [`Self::execute`]'s; [`RESULT_SIZE`] for a larger result, with the session as usable as
+    /// after a result.
+    pub fn execute_within(
+        &mut self,
+        conn: &mut Connection,
+        sql: &str,
+        most: usize,
+    ) -> Result<(), PgError> {
+        conn.most_bytes = Some(most);
+        let ran = self.execute(conn, sql, None, None);
+        conn.most_bytes = None;
+        ran
     }
 
     /// `cursor.pgresult`.
@@ -1179,8 +1512,9 @@ impl Cursor {
         result: &PgResult,
         start: usize,
         end: usize,
+        stored: bool,
     ) -> Result<Vec<Vec<Value>>, PgError> {
-        let tz = self.tz.clone().unwrap_or(Tz::Utc);
+        let tz = self.tz();
         result.rows[start..end]
             .iter()
             .map(|row| {
@@ -1188,7 +1522,13 @@ impl Cursor {
                     .zip(&result.fields)
                     .map(|(cell, field)| match cell {
                         None => Ok(Value::None),
-                        Some(data) => adapt::load(field.type_oid, data, &tz),
+                        Some(data) => match adapt::load(field.type_oid, data, tz) {
+                            Err(error) if stored && error.class == "DataError" => {
+                                let text = std::str::from_utf8(data).map_err(|_| error)?;
+                                Ok(Value::Str(text.into()))
+                            }
+                            loaded => loaded,
+                        },
                     })
                     .collect()
             })
@@ -1204,7 +1544,7 @@ impl Cursor {
         if self.pos >= result.rows.len() {
             return Ok(None);
         }
-        let mut rows = self.load_rows(result, self.pos, self.pos + 1)?;
+        let mut rows = self.load_rows(result, self.pos, self.pos + 1, false)?;
         self.pos += 1;
         Ok(rows.pop())
     }
@@ -1216,7 +1556,7 @@ impl Cursor {
     pub fn fetchmany(&mut self, size: usize) -> Result<Vec<Vec<Value>>, PgError> {
         let result = self.check_fetch()?;
         let end = (self.pos + size).min(result.rows.len());
-        let rows = self.load_rows(result, self.pos, end)?;
+        let rows = self.load_rows(result, self.pos, end, false)?;
         self.pos = end;
         Ok(rows)
     }
@@ -1226,10 +1566,133 @@ impl Cursor {
     /// # Errors
     /// As `fetchone`.
     pub fn fetchall(&mut self) -> Result<Vec<Vec<Value>>, PgError> {
+        self.rest(false)
+    }
+
+    /// [`Self::fetchall`], with the server's text for a value that Python's type does not hold,
+    /// such as an infinite date.
+    ///
+    /// # Errors
+    /// As `fetchone`, but for such a value.
+    pub fn fetchall_stored(&mut self) -> Result<Vec<Vec<Value>>, PgError> {
+        self.rest(true)
+    }
+
+    fn rest(&mut self, stored: bool) -> Result<Vec<Vec<Value>>, PgError> {
         let result = self.check_fetch()?;
         let end = result.rows.len();
-        let rows = self.load_rows(result, self.pos, end)?;
+        let rows = self.load_rows(result, self.pos, end, stored)?;
         self.pos = end;
         Ok(rows)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::handshake::scripted::late_record;
+
+    /// The parameters of a connection to a scripted server on `port`.
+    fn to(port: u16, sslmode: SslMode, require_scram: bool) -> ConnectParams {
+        ConnectParams {
+            host: "127.0.0.1".to_owned(),
+            port,
+            dbname: "d".to_owned(),
+            user: "u".to_owned(),
+            password: "p".to_owned(),
+            sslmode,
+            ca_file: None,
+            channel_binding_required: false,
+            require_scram,
+            connect_timeout: 2,
+            options: String::new(),
+            application_name: String::new(),
+        }
+    }
+
+    /// Lets one client in: AuthenticationOk, BackendKeyData, ReadyForQuery.
+    fn let_in(peer: &std::net::TcpListener) -> TcpStream {
+        let (mut tcp, _) = peer.accept().unwrap();
+        tcp.write_all(b"R\0\0\0\x08\0\0\0\0K\0\0\0\x0c\0\0\0\x01\0\0\0\x02Z\0\0\0\x05I")
+            .unwrap();
+        tcp
+    }
+
+    /// Two threads that read one socket each get a part of what comes, so the rows of a connection
+    /// that another thread has given up are none, although more bytes arrive.
+    #[test]
+    fn a_connection_that_is_given_up_has_no_rows() {
+        let peer = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = peer.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut tcp = let_in(&peer);
+            while tcp.write_all(b"D\0\0\0\x06\0\0").is_ok() {}
+        });
+        let mut connection = Connection::connect(&to(port, SslMode::Disable, false)).unwrap();
+        connection.cancel.rows_open.store(true, Ordering::SeqCst);
+        assert_eq!(connection.row_size().unwrap(), Some(2));
+        connection.closed.store(true, Ordering::SeqCst);
+        let ended = (0..100_000).any(|_| connection.row().is_err());
+        assert!(ended && connection.closed() && !connection.rows_open());
+        server.join().unwrap();
+    }
+
+    /// The end of a connection reaches the server although its handle lives on, which others keep:
+    /// one that is lost, and one that is closed while the server's send waits for a reader.
+    #[test]
+    fn the_handle_of_an_ended_connection_holds_no_socket() {
+        for lost in [true, false] {
+            let peer = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = peer.local_addr().unwrap().port();
+            let (ended, end) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut tcp = let_in(&peer);
+                if lost {
+                    let _ = tcp.read_to_end(&mut Vec::new());
+                } else {
+                    while tcp.write_all(&[0; 64 * 1024]).is_ok() {}
+                }
+                ended.send(()).unwrap();
+            });
+            let mut connection = Connection::connect(&to(port, SslMode::Disable, false)).unwrap();
+            let handle = connection.cancel_handle();
+            std::thread::sleep(Duration::from_millis(500));
+            if lost {
+                connection.lost(&io::ErrorKind::TimedOut.into());
+            } else {
+                connection.close();
+            }
+            let heard = end.recv_timeout(Duration::from_secs(2));
+            assert!(heard.is_ok(), "lost: {lost}");
+            drop(handle);
+        }
+    }
+
+    /// A server that stops in the middle of a message, or of the TLS record that holds one, just
+    /// before the end of the wait: one deadline, not one wait for each part.
+    #[test]
+    fn a_message_that_stops_half_way_ends_at_the_deadline() {
+        for sslmode in [SslMode::Disable, SslMode::Require] {
+            let peer = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = peer.local_addr().unwrap().port();
+            let server = std::thread::spawn(move || {
+                let (mut tcp, _) = peer.accept().unwrap();
+                if sslmode == SslMode::Require {
+                    tcp.read_exact(&mut [0; 8]).unwrap();
+                    tcp.write_all(b"S").unwrap();
+                    late_record(&mut tcp, b"R\0\0\0\x08\0\0\0\0", Some(20));
+                } else {
+                    std::thread::sleep(Duration::from_millis(1500));
+                    tcp.write_all(&[b'R', 0, 0, 0, 8, 0]).unwrap();
+                }
+                let _ = tcp.read_to_end(&mut Vec::new());
+            });
+            let since = Instant::now();
+            let refused = Connection::connect(&to(port, sslmode, true));
+            assert!(since.elapsed() < Duration::from_secs(3), "{sslmode:?}");
+            assert_eq!(refused.err().map(|e| e.class), Some("ConnectionTimeout"));
+            server.join().unwrap();
+        }
     }
 }

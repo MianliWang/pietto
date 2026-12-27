@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -402,6 +403,105 @@ def test_committed_query_example_emits_ordered_sql_to_file(
     assert sql.startswith("-- active_users\nSELECT\n")
     assert ';\n\n-- active_user_emails\nWITH "active_users" AS (\nSELECT\n' in sql
     assert sql.endswith('FROM "active_users";\n')
+
+
+CHECKS = (
+    "shape User:\n"
+    "    id: Int\n"
+    "    user_key = unique(id)\n"
+    'source users: User = postgres.table("users")\n'
+    "query ids:\n"
+    "    from users\n"
+    "    select id\n"
+)
+KEY_SQL = """-- unique users.user_key
+SELECT COUNT(*) AS "violations"
+FROM (
+SELECT
+    "s"."id" AS "id",
+    COUNT(*) AS "rows"
+FROM "users" AS "s"
+WHERE "s"."id" IS NOT NULL
+GROUP BY
+    "s"."id"
+HAVING COUNT(*) > 1
+) AS "d";
+
+-- unique users.user_key rows
+SELECT
+    "s"."id" AS "id",
+    COUNT(*) AS "rows"
+FROM "users" AS "s"
+WHERE "s"."id" IS NOT NULL
+GROUP BY
+    "s"."id"
+HAVING COUNT(*) > 1;
+"""
+
+
+def test_kind_check_emits_the_data_rules_in_place_of_the_queries(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Both statements of each rule, or of the rule `--name` names, to stdout or a file."""
+    path = _write(tmp_path, "users.pietto", CHECKS)
+    emit = ["emit-sql", str(path), "--dialect", "postgres"]
+
+    assert cli.main([*emit, "--kind", "check"]) == 0
+    both = capsys.readouterr()
+    assert both.err == ""
+    absent = both.out.removesuffix(KEY_SQL)
+    assert absent != both.out
+    assert [line for line in absent.splitlines() if line.startswith("--")] == [
+        "-- not_null users.id.not_null",
+        "-- not_null users.id.not_null rows",
+    ]
+
+    output = tmp_path / "users.sql"
+    named = [*emit, "--kind", "check", "--name", "users.user_key"]
+    assert cli.main([*named, "--output", str(output)]) == 0
+    assert capsys.readouterr() == ("", "")
+    assert output.read_text(encoding="utf-8") == KEY_SQL
+
+    # A file with no rule has nothing to emit, as one with no table or query.
+    path.write_text("type Name = Text\n", encoding="utf-8")
+    assert cli.main([*emit, "--kind", "check"]) == 0
+    assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize(
+    ("options", "error"),
+    [
+        (["--name", "ids"], "--name needs --kind check"),
+        (
+            ["--kind", "check", "--name", "id"],
+            "--name id: the file has no data rule, table or query of this name",
+        ),
+        (
+            ["--kind", "table"],
+            "argument --kind: invalid choice: 'table' (choose from check)",
+        ),
+    ],
+)
+def test_the_rule_options_are_usage_errors_where_they_select_nothing(
+    options: list[str],
+    error: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    path = _write(tmp_path, "users.pietto", CHECKS)
+    emit = ["emit-sql", str(path), "--dialect", "postgres"]
+
+    assert cli.main([*emit, *options]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith("usage: pietto emit-sql [-h] --dialect ")
+    assert captured.err.endswith(f"\npietto emit-sql: error: {error}\n")
+
+    assert cli.main([*emit, *options, "--format", "json"]) == 2
+    document = json.loads(capsys.readouterr().out)
+    assert document["ok"] is False
+    assert document["artifacts"] == []
+    assert document["cli_errors"] == [{"kind": "usage", "message": error, "path": None}]
 
 
 def _write(tmp_path: Path, name: str, source: str) -> Path:

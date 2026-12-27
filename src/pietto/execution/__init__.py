@@ -15,14 +15,15 @@ and execute(..., parameters=...) binds a query's declared parameters by name.
 A ``duckdb`` query runs in process over the Arrow tables you pass, with
 execute(query, route="duckdb_arrow", access=DuckDBArrowInput(name, table),
 premise=None), or a tuple of such inputs, one for each ``duckdb.arrow`` key
-(relation name) that the query reads, and a ``sqlite`` query in process over
+(relation name) that the query reads (resources=DuckDBArrowResources(...)
+raises its memory, input and thread limits), and a ``sqlite`` query over
 one SQLite file you name, opened read-only, with execute(query,
 route="sqlite_file", access=SQLiteFileInput(path), premise=None).
 
 From 0.2.3 the query, bundle, result and error names, the PostgreSQL and
 MySQL access and premise classes and ExecutionLimits are frozen;
-DuckDBArrowInput, SQLiteFileInput and the saved-result, relay, job and R2
-names stay alpha under the change clauses of docs/execution.md. Importing it
+DuckDBArrowInput, DuckDBArrowResources, SQLiteFileInput and the saved-result,
+relay, job and R2 names stay alpha under the change clauses of docs/execution.md. Importing it
 loads no database driver, no PyArrow and no saved-result job module, which
 the saved-result calls import when first named; compiling, exporting,
 loading and execute() make no connection.
@@ -36,6 +37,7 @@ import importlib
 
 from pietto.execution._access import (
     DuckDBArrowInput,
+    DuckDBArrowResources,
     ExecutionLimits,
     MySQLAccess,
     MySQLDeploymentPremise,
@@ -45,6 +47,13 @@ from pietto.execution._access import (
 )
 
 if TYPE_CHECKING:
+    from pietto.execution._check import (
+        CheckReport,
+        CheckResult,
+        CompiledChecks,
+        check,
+        compile_checks,
+    )
     from pietto.execution._errors import (
         AttemptFailed,
         CompileRejected,
@@ -57,6 +66,7 @@ if TYPE_CHECKING:
         Outcome,
         ResultBatch,
         ResultHandle,
+        RowSecurity,
         UnclosedHandleWarning,
         execute,
     )
@@ -107,6 +117,11 @@ if TYPE_CHECKING:
 # so importing this package loads only the access, input, premise and limit
 # classes.
 _COMPILER_OWNERS = {
+    "CheckReport": "_check",
+    "CheckResult": "_check",
+    "CompiledChecks": "_check",
+    "check": "_check",
+    "compile_checks": "_check",
     "AttemptFailed": "_errors",
     "CompileRejected": "_errors",
     "ExecutionError": "_errors",
@@ -116,6 +131,7 @@ _COMPILER_OWNERS = {
     "Outcome": "_handle",
     "ResultBatch": "_handle",
     "ResultHandle": "_handle",
+    "RowSecurity": "_handle",
     "UnclosedHandleWarning": "_handle",
     "execute": "_handle",
     "CompiledQuery": "_query",
@@ -227,9 +243,13 @@ def __dir__() -> list[str]:
 
 __all__ = [
     "AttemptFailed",
+    "CheckReport",
+    "CheckResult",
     "CompileRejected",
+    "CompiledChecks",
     "CompiledQuery",
     "DuckDBArrowInput",
+    "DuckDBArrowResources",
     "ExecutionError",
     "ExecutionLimits",
     "Failure",
@@ -251,6 +271,7 @@ __all__ = [
     "RequestRejected",
     "ResultBatch",
     "ResultHandle",
+    "RowSecurity",
     "SQLiteFileInput",
     "SaveCloseHandle",
     "SaveReply",
@@ -260,6 +281,8 @@ __all__ = [
     "UnclosedHandleWarning",
     "VerifiedExport",
     "WorkspaceRef",
+    "check",
+    "compile_checks",
     "compile_query",
     "create_reference_sink",
     "create_workspace",

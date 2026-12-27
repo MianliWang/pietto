@@ -16,7 +16,7 @@
 
 use std::net::SocketAddr;
 
-use pietto_cli_core::cli::{self, Chunk, FetchRequest};
+use pietto_cli_core::cli::{self, Chunk, FetchRequest, UpdateRequest};
 use pyvalue::PyStr;
 
 pub use https::Resolve;
@@ -51,9 +51,13 @@ fn refusal(kind: &'static str, parts: &[&PyStr]) -> Refusal {
     Refusal { kind, text }
 }
 
-/// Prints one refusal on stderr: `pietto fetch: error: <kind>: <text>`.
-fn print_refusal(refusal: &Refusal) {
-    let mut line = PyStr::from(format!("pietto fetch: error: {}: ", refusal.kind));
+/// The commands of this crate, as a refusal names them.
+const FETCH: &str = "fetch";
+const UPDATE: &str = "package update";
+
+/// Prints one refusal of `command` on stderr: `pietto fetch: error: <kind>: <text>`.
+fn print_refusal(command: &str, refusal: &Refusal) {
+    let mut line = PyStr::from(format!("pietto {command}: error: {}: ", refusal.kind));
     line.push_pystr(&refusal.text);
     line.push_str("\n");
     cli::_write_stderr_py(&line);
@@ -79,7 +83,22 @@ pub fn run(
     interrupted: &dyn Fn() -> bool,
     resolve: &Resolve,
 ) -> (i64, Vec<Chunk>) {
-    let (code, stdout, stderr) = cli::capture(|| fetch(request, interrupted, resolve));
+    captured(|| fetch(request, interrupted, resolve))
+}
+
+/// Runs `pietto package update` for `request` as [`run`] runs a fetch: once `interrupted` answers
+/// true, every byte and name is as it was before the run, and it exits 2.
+#[must_use]
+pub fn run_update(
+    request: &UpdateRequest,
+    interrupted: &dyn Fn() -> bool,
+    resolve: &Resolve,
+) -> (i64, Vec<Chunk>) {
+    captured(|| update(request, interrupted, resolve))
+}
+
+fn captured(command: impl FnOnce() -> i64) -> (i64, Vec<Chunk>) {
+    let (code, stdout, stderr) = cli::capture(command);
     let mut chunks = Vec::new();
     if !stdout.is_empty() {
         chunks.push(Chunk::Text(stdout));
@@ -95,14 +114,30 @@ fn fetch(request: &FetchRequest, interrupted: &dyn Fn() -> bool, resolve: &Resol
     walk::run(request, interrupted, resolve, walk::LIMITS)
 }
 
+#[cfg(unix)]
+fn update(request: &UpdateRequest, interrupted: &dyn Fn() -> bool, resolve: &Resolve) -> i64 {
+    walk::update::run(request, interrupted, resolve, walk::LIMITS)
+}
+
 /// TD5, before any location or CA file is read: Windows has no directory-relative create route.
 #[cfg(not(unix))]
 fn fetch(_request: &FetchRequest, _interrupted: &dyn Fn() -> bool, _resolve: &Resolve) -> i64 {
-    print_refusal(&refusal(
-        "fetch_destination",
-        &[&PyStr::from(
-            "pietto fetch is unavailable on Windows; place each package directory by hand.",
-        )],
-    ));
+    unavailable(FETCH)
+}
+
+#[cfg(not(unix))]
+fn update(_request: &UpdateRequest, _interrupted: &dyn Fn() -> bool, _resolve: &Resolve) -> i64 {
+    unavailable(UPDATE)
+}
+
+#[cfg(not(unix))]
+fn unavailable(command: &str) -> i64 {
+    let text = format!(
+        "pietto {command} is unavailable on Windows; place each package directory by hand."
+    );
+    print_refusal(
+        command,
+        &refusal("fetch_destination", &[&PyStr::from(text)]),
+    );
     REFUSED
 }

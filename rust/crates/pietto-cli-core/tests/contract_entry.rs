@@ -14,11 +14,14 @@ fn shell(args: &[&str], schemas: Vec<FileSchema>) -> (ShellEnd, String) {
         version: "0.0.0".to_owned(),
         python: pietto_argparse::Version(3, 13, 13),
         schemas,
+        compared: None,
+        input: None,
     };
     let (end, chunks) = on_command_stack(move || run_in_shell(&args, shell));
     let text = chunks
         .iter()
         .map(|chunk| match chunk {
+            Chunk::Lineage(_) => unreachable!("contract writes no lineage"),
             Chunk::Text(bytes) | Chunk::Bytes(bytes, _) | Chunk::Stderr(bytes) => {
                 String::from_utf8_lossy(bytes)
             }

@@ -17,8 +17,10 @@ use std::sync::Arc;
 use pietto_ast::ast_nodes::{Ast, FieldValue, LiteralExpr, LiteralValue, NodeId, Script};
 use pietto_emit::_project::project_scalar_meaning::acquire_scalar_meaning;
 use pietto_emit::_project::project_sql_emission::emit_project_sql;
+use pietto_emit::_project::project_sql_emission_contract::BoundSource;
 use pietto_plan::_project::project_sql_emission_parameters::{
-    Parameter, PyValue, Slot, parameter_valid, value_valid,
+    DecimalValue, Parameter, PyValue, Slot, decimal_fits, parameter_text, parameter_valid,
+    value_valid,
 };
 use pietto_plan::_project::project_sql_plan::{Raised, build_project_sql_plan};
 use pietto_plan::_project::project_sql_plan_verification::verify_project_sql_plan;
@@ -37,6 +39,7 @@ use pietto_qbir::_project::project_query_block_ir_verification::{
     build_project_query_block_ir_analysis_bundle, verify_project_query_block_ir,
 };
 
+use crate::_project::project_check_execution::RelationColumns;
 use crate::_project::project_execution_binding_verification::{self as check, State};
 use crate::_project::project_guard_preparation::GuardedPreparation;
 use crate::py::{ArtifactFields, EmissionArtifactOrCompiledEmissionArtifact as Artifact};
@@ -101,12 +104,18 @@ impl std::hash::Hash for ExecutionParameter {
 }
 
 /// py: `_project/project_execution_template.py:60`
+#[derive(Clone)]
 pub struct ExecutionTemplate {
     pub artifact: Artifact,
     pub slots: Vec<Arc<ExecutionSlot>>,
     pub _state: State,
     pub guarded: Option<Arc<GuardedPreparation>>,
     pub parameters: Vec<Arc<ExecutionParameter>>,
+    /// The sources that only the other statements of its attempt read.
+    pub also_read: Vec<Arc<BoundSource>>,
+    /// The columns that those statements read of each relation, where they are the rules of
+    /// `check()` and run in place of its own; else empty.
+    pub rule_reads: Vec<RelationColumns>,
 }
 impl std::fmt::Debug for ExecutionTemplate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -151,6 +160,7 @@ impl std::hash::Hash for ExecutionBinding {
     }
 }
 
+use pyvalue::decimal::PyDecimal;
 use pyvalue::uuid::uuid4_hex;
 
 /// py: `_project/project_execution_template.py:83`
@@ -221,12 +231,14 @@ pub fn prepare_template(artifact: &Artifact) -> Result<Arc<ExecutionTemplate>, R
         slots,
         guarded: None,
         parameters: header,
+        also_read: Vec::new(),
+        rule_reads: Vec::new(),
     });
     check::verify_template(&result)?;
     Ok(result)
 }
 
-/// `value` as a source literal's value (a slot's tag is Bool, Int, Text or Float).
+/// `value` as a source literal's value (a slot's tag is Bool, Int, Text, Float or Decimal).
 fn literal_value(value: &PyValue) -> Result<LiteralValue, Raised> {
     Ok(match value {
         PyValue::Bool(v) => LiteralValue::Bool(*v),
@@ -237,6 +249,7 @@ fn literal_value(value: &PyValue) -> Result<LiteralValue, Raised> {
                 .ok_or_else(|| Raised::new("UnicodeEncodeError", "surrogates not allowed"))?
                 .into(),
         ),
+        PyValue::Decimal(DecimalValue::Finite(v)) => LiteralValue::Decimal(v.clone().into()),
         _ => return Err(Raised::new("TypeError", "not a slot value")),
     })
 }
@@ -563,6 +576,46 @@ pub fn parameter_values(
     Ok(values)
 }
 
+/// The value of `slot`: a Decimal slot takes an `int` or a finite `Decimal` that its type holds
+/// exactly, in the one form of each number.
+fn slot_value(slot: &ExecutionSlot, value: &PyValue, family: &str) -> Result<PyValue, Raised> {
+    let refused = || binding_raised(&format!("BINDING_VALUE:{}:{}", slot.ordinal, slot.tag));
+    let Some((precision, scale)) = slot.original.digits() else {
+        return value_valid(&slot.tag, value, family)
+            .then(|| value.clone())
+            .ok_or_else(refused);
+    };
+    let decimal = |text: &str| {
+        PyDecimal::from_literal(text).map(|number| PyValue::Decimal(DecimalValue::Finite(number)))
+    };
+    let number = match value {
+        PyValue::Int(number) => decimal(&number.decimal_unlimited()).ok_or_else(refused)?,
+        PyValue::Decimal(DecimalValue::Finite(_)) => value.clone(),
+        _ => return Err(refused()),
+    };
+    if decimal_fits(&number, precision, scale) {
+        return decimal(&parameter_text(&slot.tag, &number)?).ok_or_else(refused);
+    }
+    // The digits that the value needs, but not the value: a message can reach a log.
+    let PyValue::Decimal(DecimalValue::Finite(number)) = &number else {
+        return Err(refused());
+    };
+    let (_, digits, exponent) = number.as_tuple();
+    let zeros = digits.iter().rev().take_while(|digit| **digit == 0).count();
+    let places = -exponent.saturating_add(zeros as i64);
+    let s = |count: i64| if count == 1 { "" } else { "s" };
+    let needs = if places > scale {
+        format!("{places} decimal place{}", s(places))
+    } else {
+        let whole = (digits.len() as i64).saturating_add(exponent);
+        format!("{whole} digit{} before the decimal point", s(whole))
+    };
+    Err(binding_raised(&format!(
+        "BINDING_INVALID: slot {} holds Decimal({precision}, {scale}); the value needs {needs}",
+        slot.ordinal
+    )))
+}
+
 /// py: `_project/project_execution_template.py:296`
 /// Capture a complete ordered sequence of (exact slot, exact builtin value) and, for a template
 /// with a header, of (exact parameter, value or None).
@@ -582,13 +635,7 @@ pub fn bind_values(
             if !Arc::ptr_eq(given, slot) {
                 return Err(binding_raised("BINDING_SLOTS"));
             }
-            if !value_valid(&slot.tag, value, family) {
-                return Err(binding_raised(&format!(
-                    "BINDING_VALUE:{}:{}",
-                    slot.ordinal, slot.tag
-                )));
-            }
-            values.push(value.clone());
+            values.push(slot_value(slot, value, family)?);
         }
         let bound = parameter_values(template, named)?;
         let compiled = matches!(template.artifact.fields(), ArtifactFields::Compiled(_));
@@ -596,12 +643,32 @@ pub fn bind_values(
             // Only a compiled template re-derives its facts per binding.
             return Err(binding_raised("BINDING_PARAMETERS"));
         }
-        // Python's `except (ValueError, TypeError, AttributeError, KeyError, IndexError)`.
         _bind(template, values, bound, compiled).map_err(|raised| match raised.class {
             "RecursionError" => raised,
+            // The template passed the check that has this label: no fault of the values.
+            "BindingError" | "CompiledError" if !values_decide(&raised.message) => {
+                binding_raised(&raised.message)
+            }
             _ => binding_raised("BINDING_INVALID"),
         })
     })
+}
+
+/// Whether a value can fail the check with this label: the range or the width of a result, a fact of
+/// a key that it takes away, the day or the time that a text spells, or, for a template of the live
+/// syntax, the check or the emission of the query that has the value written in.
+fn values_decide(label: &str) -> bool {
+    label.ends_with("_DOMAIN")
+        || matches!(
+            label,
+            "BINDING_INVALID"
+                | "BINDING_OBLIGATION"
+                | "BINDING_REPRESENTATION"
+                | "BINDING_SEMANTICS"
+                | "COMPILED_BINDING_VALUE"
+                | "COMPILED_NULL_CONTEXT"
+                | "COMPILED_OPERATOR_TYPE"
+        )
 }
 
 /// The `try` body of `bind_values`.
@@ -753,7 +820,7 @@ pub fn describe_compiled_binding(
             return Err(binding_raised("COMPILED_DESCRIPTION_ROUTE"));
         }
         let root = &request.verification.completed.root;
-        let records = &crate::_project::project_refinement::owned(root);
+        let records = &root.records;
         let record = |address: &Address| {
             (records.get(address)).ok_or_else(|| Raised::new("KeyError", &format!("{address:?}")))
         };
@@ -833,9 +900,7 @@ pub fn describe_compiled_binding(
         }
 
         let active = selected_relations(records, entry).map_err(schema_raised)?;
-        let header: Vec<&Record> = (records.values())
-            .filter(|r| r.address.kind == "parameter")
-            .collect();
+        let header: Vec<_> = records.of("parameter").collect();
         let mut placeholders: Vec<(CompiledValue, Vec<CompiledValue>)> = Vec::new();
         for r in records.values().filter(|r| r.address.kind == "native_use") {
             let slot = get(r, "slot")?;
@@ -1002,6 +1067,7 @@ pub fn prepare_compiled_template(
                 ScalarValue::Bool(b) => PyValue::Bool(*b),
                 ScalarValue::Int(i) => PyValue::Int(pyvalue::PyInt::from(*i)),
                 ScalarValue::Float(f) => PyValue::Float(*f),
+                ScalarValue::Decimal(d) => PyValue::Decimal(DecimalValue::Finite(d.clone())),
                 ScalarValue::Str(text) => PyValue::Str(pyvalue::PyStr::from(text.as_str())),
             });
         }

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use pietto_exec::_project::project_refinement_order::{
-    Coordinate, CoordinateAddress, before, check_coordinates, compare, equality, null_first,
+    Coordinate, CoordinateAddress, KeyOrder, before, check_coordinates, compare, equality,
 };
 use pietto_exec::_project::project_refinement_rendering::{
     Arg, CTE, Expr, Join, Order, Relation, Select, SetQuery, Source, Statement, Syntax, syntax_work,
@@ -94,8 +94,25 @@ fn arg(value: &Value) -> Arg {
 fn order(value: &Value) -> Arc<Order> {
     Arc::new(Order {
         value: expr(get(value, "O")),
-        direction: text(get(value, "d")),
+        order: recorded(&text(get(value, "d")), "postgres"),
     })
+}
+
+/// The order that 0.2.3 gave a key: None went where the server's own order puts it.
+fn recorded(direction: &str, family: &str) -> KeyOrder {
+    let descending = direction == "desc";
+    KeyOrder {
+        descending,
+        nulls_first: descending == (family == "postgres"),
+        nullable: true,
+    }
+}
+
+fn orders(case: &Value) -> Vec<KeyOrder> {
+    let family = text(get(case, "family"));
+    (strs(get(case, "directions")).iter())
+        .map(|direction| recorded(direction, &family))
+        .collect()
 }
 
 fn source(value: &Value) -> Source {
@@ -168,7 +185,6 @@ fn statement(value: &Value) -> Statement {
             })
             .collect(),
         query: select(get(value, "q")),
-        recursive: boolean(get(value, "r")),
     }
 }
 
@@ -291,23 +307,23 @@ fn refinement_order_matches_the_oracle() {
         PathBuf::from,
     );
     let data = std::fs::read_to_string(&path).expect("fixture");
-    let (mut total, mut failed) = (0, Vec::new());
+    let (mut total, mut unrepresentable, mut failed) = (0, 0, Vec::new());
     for (line, raw) in data.lines().enumerate() {
         let case = loads(&PyStr::from(raw), &mut Hooks::default()).expect("JSON");
-        let family = || text(get(&case, "family"));
+        // A `KeyOrder` holds no misspelled direction or family and says itself where None goes.
+        let policy = Value::Str(PyStr::from("REFINEMENT_ORDER_POLICY"));
+        let out = get(&case, "out");
+        if text(get(&case, "fn")) == "null_first" || has(out, "msg") && *get(out, "msg") == policy {
+            unrepresentable += 1;
+            continue;
+        }
         let equal = match text(get(&case, "fn")).as_str() {
-            "null_first" => check(
-                &case,
-                null_first(&family(), &text(get(&case, "direction"))),
-                |e, v| boolean(e) == *v,
-            ),
             "before" => check(
                 &case,
                 before(
                     &exprs(get(&case, "left")),
                     &exprs(get(&case, "right")),
-                    &strs(get(&case, "directions")),
-                    &family(),
+                    &orders(&case),
                 ),
                 |e, v| *expr(e) == **v,
             ),
@@ -333,8 +349,7 @@ fn refinement_order_matches_the_oracle() {
                     &values(get(&case, "left")),
                     &values(get(&case, "right")),
                     &coordinates(get(&case, "coordinates")),
-                    &strs(get(&case, "directions")),
-                    &family(),
+                    &orders(&case),
                 ),
                 |e, v| int(e) == i64::from(*v),
             ),
@@ -359,5 +374,7 @@ fn refinement_order_matches_the_oracle() {
         failed.len(),
         &failed[..failed.len().min(20)]
     );
-    eprintln!("refinement_order: {total}/{total} oracle cases equal");
+    eprintln!(
+        "refinement_order: {total}/{total} oracle cases equal, {unrepresentable} unrepresentable"
+    );
 }

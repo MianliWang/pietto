@@ -1,0 +1,27 @@
+from "binding.pietto" import source orders, source customer, source nation, source lineitem
+
+query a11_orders:
+    from orders
+    where any(c.c_custkey == orders.o_custkey and any(n.n_nationkey == c.c_nationkey and n.n_name == "GERMANY" for n in nation) for c in customer)
+    select:
+        c_custkey = o_custkey
+        o_orderkey
+        o_orderdate
+        order_rank = row_number() window(partition by o_custkey order by o_orderdate desc, o_orderkey desc)
+    qualify order_rank <= 3
+
+query a11:
+    let lines:
+        capture a11_orders
+        from lineitem
+        where lineitem.l_orderkey == a11_orders.o_orderkey
+        select l_linenumber, l_quantity, l_extendedprice
+        order by l_linenumber
+    from a11_orders
+    select:
+        c_custkey
+        order_rank
+        o_orderkey
+        o_orderdate
+        lines = collect lines
+    order by c_custkey, order_rank

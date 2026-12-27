@@ -1,6 +1,7 @@
 //! Mirror of `pietto._project.project_guard_rendering` (`src/pietto/_project/project_guard_rendering.py`, 413 lines; Pietto 191f0eed).
 //! Closed guarded statements linked from verified typed original fragments.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use pietto_ast::ast_nodes::Ast;
@@ -9,10 +10,13 @@ use pietto_emit::_project::project_sql_emission_joins::{JoinBody, JoinInput};
 use pietto_emit::_project::project_sql_emission_rendering::{
     _Writer, _join_condition, RenderingEvent, Subject, spaced,
 };
-use pietto_emit::_project::project_sql_emission_rows::char_column;
+use pietto_emit::_project::project_sql_emission_rows::{
+    binary_collate, char_column, collated_column,
+};
 use pietto_plan::_project::project_sql_emission_parameters::{NativeUse, PyValue};
 use pietto_plan::_project::project_sql_plan::Raised;
 use pietto_project_base::_project::project_verification_scope::entry;
+use pietto_sql::sql::null_order::NullPlace;
 use pyvalue::PyInt;
 
 use crate::_project::project_execution_binding_verification::{artifact_arguments, use_owner};
@@ -24,8 +28,9 @@ use crate::_project::project_guard_program::{
     final_labels, producer_name, source_ref, unit_cte, value_error,
 };
 use crate::_project::project_guard_verification::{strict, verify_native_guard, verify_statement};
+use crate::_project::project_refinement_order::KeyOrder;
 use crate::_project::project_refinement_rendering::{
-    _parameters, ParameterLeaf, ParameterUse, UseOwnerValue, render, text_suffix,
+    _parameters, Leaves, ParameterLeaf, ParameterUse, UseOwnerValue, render, text_suffix,
 };
 use crate::py::ArtifactFields;
 
@@ -56,7 +61,8 @@ struct Out {
     limit: i64,
     chunks: Vec<u8>,
     uses: Vec<Arc<GuardParameterUse>>,
-    assigned: Vec<(String, UseOwnerValue)>,
+    /// The index of each `(domain, owner)` on PostgreSQL.
+    assigned: HashMap<(String, UseOwnerValue), usize>,
 }
 impl Out {
     fn emit(&mut self, data: &[u8]) -> Result<(), Raised> {
@@ -82,13 +88,8 @@ impl Out {
         original: Option<Arc<NativeUse>>,
     ) -> Result<(), Raised> {
         let index = if self.postgres {
-            match (self.assigned.iter()).position(|(d, o)| d == domain && *o == owner) {
-                Some(index) => index,
-                None => {
-                    self.assigned.push((domain.to_owned(), owner.clone()));
-                    self.assigned.len() - 1
-                }
-            }
+            let next = self.assigned.len();
+            *(self.assigned.entry((domain.to_owned(), owner.clone()))).or_insert(next)
         } else {
             self.uses.len()
         } as i64;
@@ -127,6 +128,16 @@ impl Out {
             " AS SIGNED)"
         };
         self.text(&format!("CAST({value}{suffix}"))
+    }
+    fn key(&mut self, name: &str, order: KeyOrder) -> Result<(), Raised> {
+        let NullPlace { test, place } = order.place(!self.postgres);
+        self.identifier(name)?;
+        if let Some(test) = test {
+            self.text(&format!("{test}, "))?;
+            self.identifier(name)?;
+        }
+        let direction = if order.descending { "DESC" } else { "ASC" };
+        self.text(&format!(" {direction}{place}"))
     }
     fn column(&mut self, alias: &str, name: &str) -> Result<(), Raised> {
         self.identifier(alias)?;
@@ -206,18 +217,17 @@ pub fn render_guard(statement: &Arc<GuardStatement>) -> Result<NativeGuardStatem
             limit: limits.sql_bytes,
             chunks: Vec::new(),
             uses: Vec::new(),
-            assigned: Vec::new(),
+            assigned: HashMap::new(),
         };
         let original_values = artifact_arguments(artifact)?;
         let parameter_events: Vec<&Arc<RenderingEvent>> = (fields.rendered().events.iter())
             .filter(|e| e.kind == "parameter")
             .collect();
         strict(parameter_events.len(), fields.parameter_uses().len())?;
-        let original_uses: Vec<(*const RenderingEvent, &Arc<NativeUse>)> = (parameter_events
-            .iter())
-        .map(|e| Arc::as_ptr(e))
-        .zip(fields.parameter_uses())
-        .collect();
+        let original_uses: HashMap<*const RenderingEvent, &Arc<NativeUse>> =
+            (parameter_events.iter().map(|e| Arc::as_ptr(e)))
+                .zip(fields.parameter_uses())
+                .collect();
         let mut references: Vec<(Subject, String)> = Vec::new();
         for (i, source) in sources.iter().enumerate() {
             references.push((
@@ -251,45 +261,22 @@ pub fn render_guard(statement: &Arc<GuardStatement>) -> Result<NativeGuardStatem
             // Not `in_order`: no index of a table answers a test here, for every relation that the
             // statement reads is stored whole by its `MAX(1) OVER ()`.
             _join_condition(&mut writer, unit)?;
-            let leaves = match &unit.predicate {
-                Some(predicate) => _parameters(predicate)?,
-                None => Vec::new(),
-            };
-            let mut pending = leaves.iter();
+            let leaves = unit.predicate.as_ref().map(_parameters).unwrap_or_default();
+            let leaves = Leaves::new(leaves);
             for event in &writer.events {
                 if event.kind != "parameter" {
                     out.emit(&writer.chunks[event.start as usize..event.end as usize])?;
                     continue;
                 }
-                let Some(leaf) = pending.next() else {
-                    return Err(Raised::new("StopIteration", ""));
-                };
-                let (subject, r#use) = match leaf {
-                    ParameterLeaf::Read(read) => {
-                        (Subject::from(read.original.r#ref()), &read.r#use)
-                    }
-                    ParameterLeaf::Parameter(parameter) => {
-                        (Subject::from(&parameter.site), &parameter.r#use)
-                    }
-                    ParameterLeaf::Now(_) => {
-                        return Err(Raised::new(
-                            "AttributeError",
-                            "'SQLOperation' object has no attribute 'site'",
-                        ));
-                    }
-                };
-                if event.subject != subject {
+                let Some(r#use) = leaves.of(event).and_then(ParameterLeaf::r#use) else {
                     return Err(value_error("GUARD_PARAMETER_SOURCE"));
-                }
+                };
                 out.parameter(
                     "original",
                     UseOwnerValue::Original(use_owner(r#use)),
                     value_at(&original_values, r#use)?,
                     Some(r#use.clone()),
                 )?;
-            }
-            if pending.next().is_some() {
-                return Err(value_error("GUARD_PARAMETER_DENOMINATOR"));
             }
             Ok(())
         };
@@ -337,6 +324,9 @@ pub fn render_guard(statement: &Arc<GuardStatement>) -> Result<NativeGuardStatem
                     out.text(text_suffix(postgres))?;
                 } else {
                     out.column("s", name)?;
+                }
+                if collated_column(source, name) {
+                    out.text(binary_collate(fields.family()))?;
                 }
             }
             if !postgres || reads.is_empty() {
@@ -413,8 +403,7 @@ pub fn render_guard(statement: &Arc<GuardStatement>) -> Result<NativeGuardStatem
                 };
                 let role = event.role.as_str();
                 if event.kind == "parameter" {
-                    let (_, r#use) = (original_uses.iter())
-                        .find(|(e, _)| std::ptr::eq(*e, Arc::as_ptr(event)))
+                    let r#use = (original_uses.get(&Arc::as_ptr(event)))
                         .expect("every parameter event has its use");
                     out.parameter(
                         "original",
@@ -472,7 +461,7 @@ pub fn render_guard(statement: &Arc<GuardStatement>) -> Result<NativeGuardStatem
             out.text(")")?;
         }
         // The statement's own SELECT.
-        let select = &format!("SELECT {}", original_hint(p)?);
+        let select = &format!("SELECT {}", original_hint(statement)?);
         if statement.kind == "guard" {
             out.text(" ")?;
             out.text(select)?;
@@ -546,10 +535,9 @@ pub fn render_guard(statement: &Arc<GuardStatement>) -> Result<NativeGuardStatem
             out.text(" ORDER BY ")?;
             out.identifier(&channel)?;
             out.text(" ASC")?;
-            for (name, direction) in &ordering {
+            for (name, order) in &ordering {
                 out.text(", ")?;
-                out.identifier(name)?;
-                out.text(&format!(" {}", direction.to_uppercase()))?;
+                out.key(name, *order)?;
             }
         } else {
             out.text(" ")?;
@@ -566,12 +554,11 @@ pub fn render_guard(statement: &Arc<GuardStatement>) -> Result<NativeGuardStatem
             out.identifier(&data_name)?;
             if !ordering.is_empty() {
                 out.text(" ORDER BY ")?;
-                for (i, (name, direction)) in ordering.iter().enumerate() {
+                for (i, (name, order)) in ordering.iter().enumerate() {
                     if i > 0 {
                         out.text(", ")?;
                     }
-                    out.identifier(name)?;
-                    out.text(&format!(" {}", direction.to_uppercase()))?;
+                    out.key(name, *order)?;
                 }
             }
         }

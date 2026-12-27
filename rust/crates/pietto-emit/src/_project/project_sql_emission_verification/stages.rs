@@ -58,6 +58,8 @@ enum StageItem {
     Collect(Arc<pietto_plan::_project::project_sql_plan_nested::ProjectSQLCollect>),
     Let(Arc<pietto_plan::_project::project_sql_plan_expressions::ProjectSQLLetValue>),
     Window(Arc<pietto_plan::_project::project_sql_plan_windows::ProjectSQLWindow>),
+    /// The hidden port of a computed ORDER BY key.
+    OrderKey(Arc<ProjectSQLResultPort>),
 }
 impl StageItem {
     /// `item.expression` (AttributeError for an item without one).
@@ -65,6 +67,7 @@ impl StageItem {
         match self {
             Self::Projection(p) => Ok(&p.expression),
             Self::Let(l) => Ok(&l.expression),
+            Self::OrderKey(p) => Ok(&p.source),
             _ => Err("AttributeError"),
         }
     }
@@ -436,9 +439,20 @@ impl RowCheck<'_> {
         let projection_ports = (kind == "projection" && !result_boundaries.is_empty())
             .then(|| projection_terminals(plan, &block.r#ref));
         let visible = definition.original.exports.len();
+        // The computed ORDER BY keys follow the exports as values of this stage, and the
+        // carried helpers follow them.
+        items.extend(
+            (projection_ports.iter().flatten().skip(visible))
+                .filter(|port| matches!(
+                    port.key,
+                    pietto_plan::_project::project_sql_plan_results::ProjectSQLResultPortKey::OrderKey(_)
+                ))
+                .cloned()
+                .map(StageItem::OrderKey),
+        );
         let helper_width = projection_ports
             .as_ref()
-            .map_or(0, |p| p.len() as i64 - visible as i64);
+            .map_or(0, |p| p.len() as i64 - items.len() as i64);
         ensure(
             body.columns.len() as i64 == (carries + items.len()) as i64 + helper_width,
             "stage width",
@@ -451,6 +465,10 @@ impl RowCheck<'_> {
         let terminals: Vec<PortObject> = if kind == "projection" {
             (definition.original.exports.iter())
                 .map(|p| PortObject::Port(p.clone()))
+                .chain((items.iter()).filter_map(|item| match item {
+                    StageItem::OrderKey(port) => Some(PortObject::Result(port.clone())),
+                    _ => None,
+                }))
                 .collect()
         } else {
             block_exports.clone()
@@ -475,7 +493,7 @@ impl RowCheck<'_> {
                     && body.columns.len() == projection_ports.len(),
                 "projection terminals",
             )?;
-            helpers = &projection_ports[visible..];
+            helpers = &projection_ports[terminals.len()..];
         } else {
             let expected: Vec<PortObject> = if kind == "projection" {
                 definition.terminals.iter().map(terminal_port).collect()
@@ -692,10 +710,19 @@ impl RowCheck<'_> {
             let site_is = match (&column.site, item) {
                 (Some(ValueItem::Projection(a)), StageItem::Projection(b)) => Arc::ptr_eq(a, b),
                 (Some(ValueItem::Let(a)), StageItem::Let(b)) => Arc::ptr_eq(a, b),
+                (Some(ValueItem::OrderKey(site)), StageItem::OrderKey(port)) => (plan
+                    .expressions
+                    .iter()
+                    .find(|e| Arc::ptr_eq(e.r#ref(), &port.source)))
+                .is_some_and(|e| e.site() == *site),
                 _ => false,
             };
             let projection_is = if kind == "projection" {
-                matches!((&column.projection, item), (Some(p), StageItem::Projection(i)) if p.is(i))
+                match (&column.projection, item) {
+                    (Some(p), StageItem::Projection(i)) => p.is(i),
+                    (None, StageItem::OrderKey(_)) => true,
+                    _ => false,
+                }
             } else {
                 column.projection.is_none()
             };

@@ -25,6 +25,19 @@ mod forge_l5fx_pcore;
 #[path = "nonutf8_paths.rs"]
 mod nonutf8_paths;
 
+/// A line of an oracle dump with today's hint for a part without a type: a set operation gives a
+/// None output its type since the dumps.
+fn with_the_hint_of_today(line: &str) -> String {
+    line.replace(
+        "Run check --project and resolve the declaration diagnostics or missing planning \
+         prerequisite, then emit again. Keep a still-unsupported declaration in check/plan",
+        "Run check --project and resolve its diagnostics. Where it warns of an output that is \
+         only None (PIE-S2385) and only a set operation reads the relation, write that relation \
+         as a `let` of the query that has the set: it has no SQL of its own. Keep any other part \
+         without a type in check/plan",
+    )
+}
+
 /// Every `tests/*.rs` file is a module here or a `[[test]]` target of its own, so a file added
 /// later cannot silently stop running.
 #[test]

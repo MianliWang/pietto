@@ -20,6 +20,9 @@ from _pietto_sql_emission_document import (
 )
 
 
+_DECIMAL = r"-?(0|[1-9][0-9]*)(\.[0-9]+)?"
+
+
 def _fixed_payload(tag, value):
     if value is None:
         _need(
@@ -40,6 +43,14 @@ def _fixed_payload(tag, value):
         result = int(value)
         _need(str(result) == value and -(1 << 63) <= result < 1 << 63)
         return result
+    if tag == "Decimal":
+        # The digits of an exact literal as it is written, which are its type: 0 or 1 where a
+        # `quantile` writes a whole fraction.
+        _need(
+            type(value) is str
+            and re.fullmatch(r"(0|[1-9][0-9]*)\.[0-9]+|[01]", value) is not None
+        )
+        return value
     if tag == "Float":
         _need(type(value) is str)
         try:
@@ -53,17 +64,45 @@ def _fixed_payload(tag, value):
     return value
 
 
+def _fixed_value(value, position):
+    """One fixed value as data: a Decimal's type holds it exactly."""
+    decimal = value.get("tag") == "Decimal"
+    keys = ("slot", "reference", "site", "tag", "value")
+    _keys(value, (*keys, "parameters") if decimal else keys)
+    _need(type(value["slot"]) is int and value["slot"] == position)
+    _reference(value["reference"])
+    _reference(value["site"])
+    _need(
+        value["reference"] == {"kind": "literal_slot", "position": position}
+        and value["site"]["kind"] == "literal_site"
+    )
+    if decimal:
+        digits = value["parameters"]
+        _keys(digits, ("precision", "scale"))
+        precision, scale = digits["precision"], digits["scale"]
+        _need(type(precision) is int and type(scale) is int)
+        _need(0 <= scale <= precision <= 65)
+        text = value["value"]
+        _need(type(text) is str and re.fullmatch(_DECIMAL, text) is not None)
+        whole, _, places = text.removeprefix("-").partition(".")
+        _need(len(places) <= scale and len(whole.lstrip("0")) <= precision - scale)
+    else:
+        _fixed_payload(value["tag"], value["value"])
+
+
 def _fixed_physical(family, tag):
     return {
         "postgres": {
             "Bool": "pg_bool",
             "Int": "pg_int8",
+            "Decimal": "pg_numeric",
             "Float": "pg_float8",
             "Text": "pg_text",
         },
         "mysql": {
             "Bool": "my_signed_bool",
             "Int": "my_signed_int",
+            "Decimal": "my_decimal",
             "Float": "my_double",
             "Text": "my_utf8mb4_text",
         },
@@ -142,7 +181,9 @@ def decoded_arguments(document, bindings=None):
             key = ("slot", owner["slot"])
             value = document["fixed_values"][owner["slot"]]
             tag = value["tag"]
-            decoded = _fixed_payload(tag, value["value"])
+            decoded = value["value"]
+            if tag != "Decimal":
+                decoded = _fixed_payload(tag, decoded)
         else:
             _need(owner["kind"] == "parameter" and bindings is not None)
             assert bindings is not None
@@ -235,15 +276,7 @@ def _decode_parameterized_public(document, limits):
     _need(offset == len(sql))
     fixed = document["fixed_values"]
     for i, value in enumerate(_records(fixed)):
-        _keys(value, ("slot", "reference", "site", "tag", "value"))
-        _need(type(value["slot"]) is int and value["slot"] == i)
-        _reference(value["reference"])
-        _reference(value["site"])
-        _need(
-            value["reference"] == {"kind": "literal_slot", "position": i}
-            and value["site"]["kind"] == "literal_site"
-        )
-        _fixed_payload(value["tag"], value["value"])
+        _fixed_value(value, i)
     _need(not fixed or document["request"]["literal_policy"] == "bind_safe_literals")
     header = _records(document["parameters"])
     _need(bool(header))

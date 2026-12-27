@@ -183,7 +183,9 @@ pub fn _same_order_expression(ast: &Ast, left: Expr, right: Expr) -> Result<bool
                 (L::Str(a), L::Str(b)) => a == b,
                 (L::Date(a), L::Date(b)) => a == b,
                 (L::DateTime(a), L::DateTime(b)) => a == b,
-                (a, b) => a.binary64().is_some_and(|a| b.binary64() == Some(a)),
+                (L::Decimal(a), L::Decimal(b)) => a == b,
+                (L::Float(a), L::Float(b)) => a == b,
+                _ => false,
             }
         }
         // Matching only: one header parameter is one value, never a new use.
@@ -238,57 +240,6 @@ pub fn _same_order_expression(ast: &Ast, left: Expr, right: Expr) -> Result<bool
     })
 }
 
-/// py: `_project/project_sql_emission_verification.py:4990`: independently require every
-/// computed key leaf to be result-visible. `expressions` is keyed by each ref's identity.
-pub fn _computed_order_inputs_visible(
-    ast: &Ast,
-    root: &Arc<pietto_plan::_project::project_sql_plan_results::ProjectSQLOrderExpression>,
-    expressions: &IndexMap<
-        *const Ref,
-        Arc<pietto_plan::_project::project_sql_plan_results::ProjectSQLOrderExpression>,
-    >,
-    previous: &crate::_project::project_sql_emission_ast::RowBody,
-    plan: &ProjectSQLPlan,
-) -> Result<bool, &'static str> {
-    use crate::_project::project_sql_emission_ast::RowColumn;
-    let mut pending = vec![Some(root.clone())];
-    let mut seen = HashSet::new();
-    while let Some(node) = pending.pop() {
-        let Some(node) = node else {
-            return Ok(false);
-        };
-        if !seen.insert(Arc::as_ptr(&node.r#ref)) {
-            return Ok(false);
-        }
-        if node.r#use.is_some() {
-            let mut visible = false;
-            for column in &previous.columns {
-                if let RowColumn::Value(column) = column {
-                    let position = usize::try_from(column.expression.position()).expect("position");
-                    if _same_order_expression(
-                        ast,
-                        plan.expressions[position].expression(),
-                        node.expression,
-                    )? {
-                        visible = true;
-                        break;
-                    }
-                }
-            }
-            if !visible {
-                return Ok(false);
-            }
-            continue;
-        }
-        pending.extend(
-            node.operands
-                .iter()
-                .map(|operand| expressions.get(&Arc::as_ptr(operand)).cloned()),
-        );
-    }
-    Ok(true)
-}
-
 /// One ResultStage a terminal column's trace expects: (boundary, input port, output port,
 /// quotient field).
 type ResultTrace = (
@@ -307,6 +258,7 @@ fn same_result_key(
     match (a, b) {
         (Key::Port(a), Key::Port(b)) => Arc::ptr_eq(a, b),
         (Key::Stage(a), Key::Stage(b)) => a == b,
+        (Key::OrderKey(a), Key::OrderKey(b)) => a == b,
         (Key::ValuesField(a), Key::ValuesField(b)) => Arc::ptr_eq(a, b),
         (Key::SetField(a), Key::SetField(b)) => Arc::ptr_eq(a, b),
         _ => false,
@@ -336,9 +288,11 @@ pub fn _verify_result_body(
     use crate::_project::project_sql_emission_scopes::Terminal as T;
     use crate::py::ResultColumnOrResultGroupColumn as R;
     use pietto_ast::ast_nodes::Definition as D;
+    use pietto_plan::_project::project_sql_plan_results::ProjectSQLResultPortKey as Key;
     use pietto_plan::_project::project_sql_plan_results::{
         ProjectSQLResultKind as Kind, ProjectSQLResultPortRole as Role,
     };
+    use pietto_project_core::_project::project_final_outputs::ProjectRelationOrderSource as OrderSource;
     use pietto_project_core::py::DefinitionOrValuesRelationDefEtcab6652 as O;
     use pietto_semantic::semantic::relation_limits::resolved_limit;
     use pietto_semantic::semantic::source_connectors::identifier_valid;
@@ -553,96 +507,79 @@ pub fn _verify_result_body(
                 for (position_, (item, realized)) in items.iter().zip(&image.items).enumerate() {
                     let at = position_ as i64;
                     let root = expressions.get(&by(&item.expression));
-                    let mut r#use = root
+                    let r#use = root
                         .and_then(|root| root.r#use.as_ref())
                         .and_then(|reference| uses.get(&by(reference)).copied());
-                    let mut operation = None;
-                    let mut computed_position = None;
-                    if let Some(root) = root
-                        && (root.r#use.is_none() || !root.operands.is_empty())
-                    {
-                        let mut matches = Vec::new();
-                        for (index, column) in previous.columns.iter().enumerate() {
+                    // A key that the projection holds is the hidden value of this item, or the
+                    // SELECT item that the key names or repeats.
+                    let computed = by_ref.get(&by(&item.value)).copied();
+                    let key_ok = match computed.map(|port| (&port.key, port.position)) {
+                        None => true,
+                        Some((Key::OrderKey(key), _)) => *key == item.source.item,
+                        Some((Key::Port(output), position))
+                            if matches!(
+                                item.source.source,
+                                OrderSource::ProjectModuleSelectFact(_)
+                            ) =>
+                        {
+                            matches!(item.source.expression, Expr::NameExpr(name)
+                                if ast.get(name).name == output.identity.name)
+                                && matches!(&item.source.source, OrderSource::ProjectModuleSelectFact(fact)
+                                    if fact.selected_output_ordinal == position)
+                        }
+                        Some((Key::Port(_), position)) => {
+                            let column = (usize::try_from(position).ok())
+                                .and_then(|p| previous.columns.get(p))
+                                .ok_or("IndexError")?;
                             let RowColumn::Value(column) = column else {
-                                continue;
+                                return Err("order item authority");
                             };
                             let expression = (usize::try_from(column.expression.position()).ok())
                                 .and_then(|p| plan.expressions.get(p))
                                 .ok_or("IndexError")?;
-                            if _same_order_expression(
+                            _same_order_expression(
                                 ast,
                                 expression.expression(),
                                 item.source.expression,
-                            )? {
-                                matches.push(index);
-                            }
+                            )?
                         }
-                        if let [only] = matches[..] {
-                            computed_position = Some(only);
-                        } else if matches.is_empty()
-                            && !inline
-                            && last
-                            && let Some((op, usage)) = resulting::bound_int_key(ast, &plan, item)
-                        {
-                            operation = Some(op);
-                            r#use = Some(usage);
-                        }
-                    }
-                    if let (Some(_), Some(root)) = (computed_position, root)
-                        && !_computed_order_inputs_visible(
-                            ast,
-                            root,
-                            &expressions,
-                            previous,
-                            &plan,
-                        )?
-                    {
-                        computed_position = None;
-                    }
+                        Some(_) => false,
+                    };
                     let authority = (|| {
                         let Some(root) = root else {
                             return false;
                         };
-                        let use_ok = |r#use: Option<
-                            &&Arc<
-                                pietto_plan::_project::project_sql_plan_results::ProjectSQLOrderUse,
-                            >,
-                        >| {
-                            r#use.is_some_and(|u| {
-                                Arc::ptr_eq(&u.item, &item.r#ref)
-                                    && Arc::ptr_eq(&u.scope, &boundary.r#ref)
-                                    && u.requirement.is_none()
-                                    && (operation.is_some()
-                                        || u.source.expression == root.expression)
-                            })
-                        };
                         realized.item.is(item)
                             && realized.position == at
                             && item.position == at
-                            && Arc::ptr_eq(&item.value, &item.expression)
                             && !hidden.contains(&by(&item.r#ref))
                             && Arc::ptr_eq(&root.item, &item.r#ref)
                             && root.expression == item.source.expression
-                            && (computed_position.is_some()
-                                || (operation.is_some() || root.operands.is_empty())
-                                    && use_ok(r#use.as_ref()))
+                            && root.operands.is_empty()
                             && realized.expression.is(root)
-                            && realized.integer_key == operation
                             && match (&realized.r#use, r#use) {
                                 (Some(a), Some(b)) => a.is(b),
                                 (a, b) => a.is_none() && b.is_none(),
                             }
-                            && (computed_position.is_some()
-                                || r#use.is_some_and(|u| {
-                                    !u.ports.is_empty()
+                            && match (computed, r#use) {
+                                (Some(_), None) => key_ok,
+                                (None, Some(u)) => {
+                                    Arc::ptr_eq(&item.value, &item.expression)
+                                        && Arc::ptr_eq(&u.item, &item.r#ref)
+                                        && Arc::ptr_eq(&u.scope, &boundary.r#ref)
+                                        && u.requirement.is_none()
+                                        && u.source.expression == root.expression
+                                        && !u.ports.is_empty()
                                         && u.ports.iter().all(|r| by_ref.contains_key(&by(r)))
-                                }))
+                                }
+                                _ => false,
+                            }
                     })();
                     if !authority {
                         return Err("order item authority");
                     }
-                    let port: Port = match computed_position {
-                        Some(index) => inputs[index].clone(),
+                    let port: Port = match computed {
+                        Some(port) => port.clone(),
                         None => {
                             let r#use = r#use.expect("AssertionError: use is not None");
                             (r#use.ports.iter())
@@ -656,11 +593,10 @@ pub fn _verify_result_body(
                     let realization = read.realization.as_ref().ok_or("AttributeError")?;
                     let direction = item.source.direction.value();
                     let tag = {
-                        use pietto_semantic::semantic::model::{TypeKind, ValueTypeKind};
-                        let value_type = &item.source.value_type;
-                        (value_type.kind == ValueTypeKind::Known
-                            && value_type.resolved_type.kind == TypeKind::Builtin)
-                            .then_some(value_type.resolved_type.name.as_str())
+                        use pietto_semantic::semantic::model::ValueTypeKind;
+                        Some(&item.source.value_type)
+                            .filter(|value_type| value_type.kind == ValueTypeKind::Known)
+                            .and_then(|value_type| enums::value_tag(&value_type.resolved_type))
                     };
                     if !realized.port.is_result(&port)
                         || !_same_read(&realized.read, &read)
@@ -668,7 +604,7 @@ pub fn _verify_result_body(
                         || !["asc", "desc"].contains(&direction)
                         || (ast.get(item.source.item).direction.as_deref())
                             .is_some_and(|authored| authored != direction)
-                        || realized.nulls.is_some()
+                        || realized.nulls != ast.get(item.source.item).null_order()
                         || realized.carrier != carrier
                         // MySQL still refuses a relation ordered by a distribution result.
                         || !(if realization.tag == "Float" {
@@ -847,6 +783,9 @@ pub fn _verify_result_body(
             image.position = at;
             image.name = label.clone();
             image.terminal = port.r#ref.clone().into();
+            if body.distinct.is_some() {
+                image.realization = (image.realization).map(|key| _shown_key(family, &key));
+            }
             image
         };
         if c_ordinal != at

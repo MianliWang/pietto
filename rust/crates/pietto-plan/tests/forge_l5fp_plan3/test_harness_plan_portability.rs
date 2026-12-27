@@ -295,7 +295,7 @@ fn test_minimal_normal_source_vertical_and_mandatory_terminal() {
 }
 
 /// `LET_ORDER`.
-const LET_ORDER: &str = "shape Row:\n    id: Int\n    key: Int | None\nsource lhs: Row = postgres.table(\"lhs\")\nquery result:\n    let o:\n        from lhs\n        select:\n            id\n            key\n        order by:\n            id desc\n    from o\n    select:\n        id\n";
+const LET_ORDER: &str = "shape Row:\n    id: Int\n    key: Int | None\n    id_key = unique(id)\nsource lhs: Row = postgres.table(\"lhs\")\nquery result:\n    let o:\n        from lhs\n        select:\n            id\n            key\n        order by:\n            id desc\n    from o\n    select:\n        id\n";
 
 /// `OCCURRENCE_KINDS`.
 const OCCURRENCE_KINDS: [&str; 2] = [
@@ -424,6 +424,7 @@ fn test_coherent_document_is_not_runtime_authentication() {
 /// tests/test_harness_plan_portability.py::test_bound_literals_preserve_typed_values_and_complete_uses
 #[test]
 fn test_bound_literals_preserve_typed_values_and_complete_uses() {
+    let _floats = pietto_syntax::forge_float_literals::read();
     let verified = construction("bound_values", BOUND_SOURCE, P::BindSafeLiterals);
     let product = portable(&verified);
     let checked =
@@ -793,7 +794,7 @@ fn test_bound_predicate_literals_keep_normalized_context_paths() {
 }
 
 /// `_pietto_plan_differential.STAGED_SOURCE` (`CORPUS[3]`, preserved).
-const STAGED_SOURCE: &str = "shape Row:\n    id: Int\n    value: Int | None\n    flag: Bool | None\nsource rows: Row = postgres.table(\"rows\")\nquery result:\n    from rows\n    group by:\n        id\n    select:\n        total = count()\n        w = rank() window(order by total)\n    having:\n        total > 0\n    qualify:\n        w <= 3\n    order by:\n        total\n    limit 2\n";
+const STAGED_SOURCE: &str = "shape Row:\n    id: Int\n    value: Int | None\n    flag: Bool | None\n    id_key = unique(id)\nsource rows: Row = postgres.table(\"rows\")\nquery result:\n    from rows\n    group by:\n        id\n    select:\n        total = count()\n        w = rank() window(order by total)\n    having:\n        total > 0\n    qualify:\n        w <= 3\n    order by:\n        total\n    limit 2\n";
 
 /// `_pietto_plan_differential.assessment(verified)` (mode `partial`: a PostgreSQL 18 base
 /// profile with no fact).
@@ -1055,7 +1056,7 @@ fn test_proof_premises_and_shared_imported_nominal_identity() {
         let roots = match case {
             "right_limit" => {
                 let source = join_head("True")
-                    + "table right_named:\n    from rhs\n    select:\n        id\n    limit 1\nquery result:\n    from lhs\n    let r = right_named\n    inner join r on True\n    select:\n        id = lhs.id\n";
+                    + "table right_named:\n    from rhs\n    select:\n        id\n    order by id\n    limit 1\nquery result:\n    from lhs\n    let r = right_named\n    inner join r on True\n    select:\n        id = lhs.id\n";
                 forge::joined_roots(&name, &source)
             }
             "right_global" => {

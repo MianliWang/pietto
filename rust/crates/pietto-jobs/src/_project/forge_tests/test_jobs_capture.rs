@@ -144,6 +144,31 @@ fn test_required_hole_history_and_immutable_checkpoints() {
     }
 }
 
+/// A generation's chunks have a bound of their own: past it the workspace is not full.
+#[test]
+fn a_chunk_past_the_bound_of_its_generation_is_refused_as_that() {
+    let st = forge::small_store("capture-chunk-limit");
+    let session = forge::capture_of(&st);
+    let [first, last, past] = [(); 3].map(|()| staged(&session, 2));
+    session.publish(&first, &forge::op()).unwrap();
+    // Copies of the first chunk, far behind it, up to one below the bound.
+    w::write(&st.workspace, |c| {
+        Ok(c.execute(
+            "WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i + 1 FROM n WHERE i < ?) \
+             INSERT INTO chunk SELECT identity || i, job, generation, attempt, 1000 + i, 1001 + i, \
+             batches, file || i, bytes, digest, descriptor, publisher_epoch, publisher_instance \
+             FROM chunk, n",
+            [c::MAX_CHUNKS_PER_GENERATION - 2],
+        )?)
+    })
+    .unwrap();
+    session.publish(&last, &forge::op()).unwrap();
+    raises_store(
+        session.publish(&past, &forge::op()),
+        "GENERATION_CHUNK_LIMIT",
+    );
+}
+
 /// tests/test_jobs_capture.py::test_schema_only_chunk_stands_alone_and_extents_never_overlap
 #[test]
 fn test_schema_only_chunk_stands_alone_and_extents_never_overlap() {
@@ -244,6 +269,7 @@ fn test_one_original_capture_attempt_per_generation() {
         route: "postgres_rows".to_owned(),
         isolation: "stable".to_owned(),
         binding: Arc::clone(&st.binding),
+        reason: Default::default(),
     });
     raises_store(
         c::begin_capture(&st.publisher, &fake, &forge::as_owner(&owner), &forge::op()),

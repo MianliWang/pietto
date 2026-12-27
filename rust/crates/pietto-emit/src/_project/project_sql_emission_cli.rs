@@ -11,9 +11,11 @@
     clippy::enum_variant_names
 )] // Python names kept (RS-6)
 
+use std::cell::OnceCell;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
+use indexmap::IndexMap;
 use pietto_argparse::Version;
 use pietto_argparse::argparse::{
     Action, Arg, ArgumentParser, Exit, Namespace, Nargs, Type, TypeError, Value as ArgValue,
@@ -31,10 +33,13 @@ use pyvalue::{PyStr, pycat};
 
 use pietto_ast::ast_nodes::{Ast, Id, Script, Span};
 use pietto_diag::errors::{Diagnostic, Severity};
-use pietto_plan::_project::project_sql_plan::build_project_sql_plan;
-use pietto_plan::_project::project_sql_plan_verification::verify_project_sql_plan;
+use pietto_plan::_project::project_sql_plan::{_closure, build_project_sql_plan};
+use pietto_plan::_project::project_sql_plan_verification::{
+    ProjectSQLPlanVerification, verify_project_sql_plan,
+};
 use pietto_project::_project::check::{
-    CheckInputs, ProjectAdmission, SignedInputs, parse_for_sql, read_memory_project,
+    CheckInputs, ProjectAdmission, RuleInputs, SignedInputs, last_completed, parse_for_sql,
+    read_memory_project,
 };
 use pietto_project::_project::constants::ConstantSetting;
 use pietto_project::_project_explain::lineage::AuthoredLineage;
@@ -47,7 +52,7 @@ use pietto_project_core::_project::module_carrier::{ProjectCompilationMode, Proj
 use pietto_project_core::_project::module_catalog::{
     ProjectDeclarationOccurrence, occ_def_name, occ_def_raw,
 };
-use pietto_project_core::_project::module_graph::module_import_closure;
+use pietto_project_core::_project::module_graph::{REQUEST_MODULE, module_import_closure};
 use pietto_project_core::_project::module_package_compilation::{
     _dependency_package, ProjectPackageCompilation,
 };
@@ -55,6 +60,7 @@ use pietto_project_core::_project::project_completed_semantics::{
     ProjectCompletedSemanticResult, ProjectConcreteCompletedSemanticResult,
     build_project_completed_semantic_result_at,
 };
+use pietto_project_core::_project::project_once::model_reads;
 use pietto_project_core::_project::trusted_source::{ProjectSource, ProjectTrustedSourceSnapshot};
 use pietto_qbir::_project::project_query_block_ir::build_project_query_block_ir;
 use pietto_qbir::_project::project_query_block_ir_verification::{
@@ -62,22 +68,28 @@ use pietto_qbir::_project::project_query_block_ir_verification::{
     verify_project_query_block_ir,
 };
 use pietto_semantic::semantic::analyzer::recursion_limit_diagnostic;
+use pietto_semantic::semantic::models::ModelFact;
+use pietto_semantic::semantic::needed_rows::Declarations;
 use pietto_semantic::semantic::type_aliases::caller_frames;
 use pyvalue::{PyError, PyErrorKind, catch_type_or_value_error};
 
+use crate::_project::project_check_emission as checks;
 use crate::_project::project_duckdb_emission::{
     DuckDBEmission, emit_duckdb_sql, serialize_duckdb_emission,
 };
+use crate::_project::project_needed_rows::needed;
 use crate::_project::project_sql_emission::{
-    EmissionOutcome, object, realize_project_sql, realize_project_sql_rewritten,
-    serialize_project_sql_emission,
+    EmissionOutcome, checked_diagnostics, measure_apart, object, realize_project_sql,
+    realize_project_sql_rewritten, serialize_project_sql_emission, serialize_with_verification,
+    unplanned_diagnostics,
 };
 use crate::_project::project_sql_emission_contract::{
     Blocker, ContractInput, InputError, MAX_INPUT_BYTES, Preparation, RELEASES, bounded_listing,
-    canonical, canonical_bytes, prepare_contract,
+    canonical, canonical_bytes, get_member, is_str, prepare_contract, read_contract, str_of,
 };
 use crate::_project::project_sql_emission_lineage::lineage_blocker;
 use crate::_project::project_sql_emission_paired as pairing;
+use crate::_project::project_sql_emission_request::{self as request, Request};
 use crate::_project::project_sqlite_emission::emit_sqlite_sql;
 use crate::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome;
 
@@ -91,15 +103,17 @@ pub const _DIALECT_CHOICES: &str = "{postgres,mysql,duckdb,sqlite}";
 
 /// py: `_project/project_sql_emission_cli.py:91`
 pub const USAGE: &str =
-    "usage: pietto emit-sql --project PATH --module LOGICAL_MODULE --kind {table,query}
-                       --name NAME --dialect {postgres,mysql,duckdb,sqlite} --emission-contract FILE
-                       [--literal-policy {preserve,bind-safe}] [--rewrite-rules {off,v1}]
+    "usage: pietto emit-sql --project PATH
+                       (--module LOGICAL_MODULE --kind {table,query,check} --name NAME | --request FILE)
+                       --dialect {postgres,mysql,duckdb,sqlite} --emission-contract FILE
+                       [--literal-policy {preserve,bind-safe}] [--rewrite-rules {off,v1,v2}]
                        [--set NAME=VALUE] [--format {text,json}] [--output FILE]";
 
 /// py: `_project/project_sql_emission_cli.py:100`
 pub const BATCH_USAGE: &str = "usage: pietto emit-sql --project PATH --all --dialect {postgres,mysql,duckdb,sqlite}
-                       --emission-contract FILE [--module LOGICAL_MODULE] [--kind {table,query}] [--name NAME]
-                       [--literal-policy {preserve,bind-safe}] [--rewrite-rules {off,v1}]
+                       --emission-contract FILE [--module LOGICAL_MODULE] [--kind {table,query,check}]
+                       [--name NAME]
+                       [--literal-policy {preserve,bind-safe}] [--rewrite-rules {off,v1,v2}]
                        [--set NAME=VALUE] [--format {text,json}] [--output DIR]
 ";
 
@@ -109,15 +123,19 @@ pub const POLICIES: &[(&str, ProjectSQLLiteralPolicy)] = &[
     ("bind-safe", ProjectSQLLiteralPolicy::BindSafeLiterals),
 ];
 
-/// `--rewrite-rules` (PL.161 (6)): `off`, the default, or a rule set, which only a PostgreSQL
-/// emission admits; any other target refuses every value but `off`.
-pub const REWRITE_RULES: &[&str] = &["off", "v1"];
+/// `--rewrite-rules`: `off` gives the statement as authored; `v1` (PL.161 (6)) is a rule set that
+/// only a PostgreSQL emission admits; `v2` (V5-20), the default, has rules for PostgreSQL and
+/// MySQL, and gives any other target the statement as authored.
+pub const REWRITE_RULES: &[&str] = &["off", "v1", DEFAULT_RULES];
 
-/// The PIE-B1003 detail of a rule set on a target other than PostgreSQL.
+/// The rule set of a compile that names none.
+pub const DEFAULT_RULES: &str = "v2";
+
+/// The PIE-B1003 detail of `v1` on a target other than PostgreSQL.
 pub const REWRITE_RULES_REFUSED: &str = "rewrite_rules_not_admitted";
 
 /// py: `_project/project_sql_emission_cli.py:111`
-pub const KINDS: &[&str] = &["table", "query"];
+pub const KINDS: &[&str] = &["table", "query", checks::KIND];
 
 /// py: `_project/project_sql_emission_cli.py:112`
 pub const EXITS: &[(&str, i64)] = &[("VERIFIED", 0), ("BLOCKED", 1), ("INPUT_REJECTED", 2)];
@@ -244,6 +262,11 @@ pub fn _build_parser(batch: bool) -> _Parser {
     );
     parser.add_argument(once("--kind").choices(KINDS));
     parser.add_argument(once("--name").help("declaration name"));
+    if !batch {
+        parser.add_argument(once("--request").help(
+            "query over one model as a pietto.request.v1 JSON file (- reads standard input)",
+        ));
+    }
     parser.add_argument(once("--dialect").choices(DIALECTS));
     parser.add_argument(once("--emission-contract").help("project-relative contract file"));
     let policies: Vec<&str> = POLICIES.iter().map(|(name, _)| *name).collect();
@@ -363,6 +386,26 @@ pub fn run_project_emit_sql_at(
     columns: i64,
     python: Version,
 ) -> Result<Arc<ProjectEmitResult>, PyError> {
+    run_project_emit_sql_reading(arguments, columns, python, &mut || {
+        read_request(std::io::stdin())
+    })
+}
+
+/// The bytes of a request, at most one more than it may have; None where they cannot be read.
+pub fn read_request(input: impl std::io::Read) -> Option<Vec<u8>> {
+    let mut data = Vec::new();
+    let mut input = std::io::Read::take(input, MAX_INPUT_BYTES as u64 + 1);
+    std::io::Read::read_to_end(&mut input, &mut data).ok()?;
+    Some(data)
+}
+
+/// [`run_project_emit_sql_at`], where `input` gives what `--request -` reads.
+pub fn run_project_emit_sql_reading(
+    arguments: &[PyStr],
+    columns: i64,
+    python: Version,
+    input: &mut dyn FnMut() -> Option<Vec<u8>>,
+) -> Result<Arc<ProjectEmitResult>, PyError> {
     let text = text_presentation_requested(arguments);
     let options = match arguments.iter().position(|a| *a == "--") {
         Some(end) => &arguments[..end],
@@ -393,7 +436,13 @@ pub fn run_project_emit_sql_at(
             all,
         );
     }
-    let required: &[&str] = if all {
+    let request = option(&namespace, "request");
+    let selects = |name| option(&namespace, name).is_some();
+    if request.is_some() && ["module", "kind", "name"].into_iter().any(selects) {
+        let message = "--request names its own query; leave out --module, --kind and --name";
+        return _usage(&PyStr::from(message), text, all);
+    }
+    let required: &[&str] = if all || request.is_some() {
         &["--dialect", "--emission-contract"]
     } else {
         &[
@@ -410,14 +459,15 @@ pub fn run_project_emit_sql_at(
         .filter(|name| option(&namespace, &name[2..].replace('-', "_")).is_none())
         .collect();
     if !missing.is_empty() {
-        return _usage(
-            &PyStr::from(format!(
-                "the following arguments are required: {}",
-                missing.join(", ")
-            )),
-            text,
-            all,
+        let mut message = format!(
+            "the following arguments are required: {}",
+            missing.join(", ")
         );
+        if missing.contains(&"--emission-contract") {
+            let dialect = choice(&namespace, "dialect");
+            message += &format!("; {}", drafted_by(dialect.as_deref(), "contract.json"));
+        }
+        return _usage(&PyStr::from(message), text, all);
     }
     let set = settings(&namespace);
     if let Some(repeated) = settings_error(&set) {
@@ -431,7 +481,7 @@ pub fn run_project_emit_sql_at(
         .find(|(name, _)| *name == policy_name)
         .map(|(_, policy)| *policy)
         .expect("a parsed choice");
-    let rewrite_rules = choice(&namespace, "rewrite_rules").unwrap_or_else(|| "off".into());
+    let rewrite_rules = choice(&namespace, "rewrite_rules").unwrap_or_else(|| DEFAULT_RULES.into());
     let output = option(&namespace, "output")
         .map(|path| pyvalue::os::fsencode(&path))
         .transpose()?;
@@ -460,6 +510,7 @@ pub fn run_project_emit_sql_at(
         &rewrite_rules,
         &set,
         output.as_deref(),
+        input,
     ))
 }
 
@@ -472,6 +523,7 @@ pub fn _run_project_emit_sql_single(
     rewrite_rules: &str,
     settings: &[ConstantSetting],
     output: Option<&Path>,
+    input: &mut dyn FnMut() -> Option<Vec<u8>>,
 ) -> Arc<ProjectEmitResult> {
     entry(|| {
         let dialect = choice(namespace, "dialect");
@@ -485,14 +537,61 @@ pub fn _run_project_emit_sql_single(
                 text,
                 dialect.as_deref(),
                 rewrite_rules,
+                None,
             );
         }
+        let request = match option(namespace, "request")
+            .map(|path| opened_request(&path, output, input))
+            .transpose()
+        {
+            Ok(request) => request,
+            Err(refused) => {
+                let outcome = Outcome::EmissionOutcome(refused);
+                let dialect = dialect.as_deref();
+                return _finish(&outcome, &[], output, text, dialect, rewrite_rules, None);
+            }
+        };
         let required = |name: &str| option(namespace, name).expect("required");
+        if choice(namespace, "kind").as_deref() == Some(checks::KIND) {
+            let dialect = choice(namespace, "dialect").expect("required");
+            let (data, protected, diagnostics) = emit_check(
+                &required("project"),
+                &required("module"),
+                &required("name"),
+                &dialect,
+                &required("emission_contract"),
+                settings,
+                policy,
+                rewrite_rules,
+            );
+            return finish_document(
+                data,
+                &diagnostics,
+                &protected,
+                output,
+                text,
+                Some(&dialect),
+                rewrite_rules,
+                None,
+            );
+        }
+        let (module, kind, name) = match &request {
+            Some(request) => (
+                PyStr::from(REQUEST_MODULE),
+                "query".to_owned(),
+                PyStr::from(&request.name),
+            ),
+            None => (
+                required("module"),
+                choice(namespace, "kind").expect("required"),
+                required("name"),
+            ),
+        };
         let (outcome, protected, ..) = _emit_selected(
             &required("project"),
-            &required("module"),
-            &choice(namespace, "kind").expect("required"),
-            &required("name"),
+            &module,
+            &kind,
+            &name,
             &choice(namespace, "dialect").expect("required"),
             &required("emission_contract"),
             settings,
@@ -500,6 +599,7 @@ pub fn _run_project_emit_sql_single(
             rewrite_rules,
             false,
             false,
+            request.as_ref(),
         );
         _finish(
             &outcome,
@@ -508,8 +608,38 @@ pub fn _run_project_emit_sql_single(
             text,
             dialect.as_deref(),
             rewrite_rules,
+            request.as_ref(),
         )
     })
+}
+
+/// The request at `path`, which `output` must not replace; `input` gives what `-` reads.
+fn opened_request(
+    path: &PyStr,
+    output: Option<&Path>,
+    input: &mut dyn FnMut() -> Option<Vec<u8>>,
+) -> Result<Request, Arc<EmissionOutcome>> {
+    let rejected = |error| _emission_failure("INPUT_REJECTED", &[], &[error]);
+    let Some(text) = path.as_str() else {
+        let message = "Request path must be valid UTF-8 to emit SQL.";
+        return Err(rejected(input_error("request_input", message)));
+    };
+    if text == request::STANDARD_INPUT {
+        let unread = || request::refused(text, "Standard input could not be read.".to_owned());
+        return Request::read(text, &input().ok_or_else(unread)?);
+    }
+    let file = Path::new(text);
+    if output.is_some_and(|output| {
+        identity(output)
+            .ok()
+            .is_some_and(|own| identity(file).is_ok_and(|read| read == own))
+    }) {
+        let message = "Output path must differ from the request.";
+        return Err(rejected(input_error("output_path", message)));
+    }
+    let data = std::fs::File::open(file).ok().and_then(read_request);
+    let unread = || request::refused(text, "Request file could not be read.".to_owned());
+    Request::read(text, &data.ok_or_else(unread)?)
 }
 
 /// `finish` of `_run_project_emit_sql_single`.
@@ -520,21 +650,63 @@ fn _finish(
     text: bool,
     dialect: Option<&str>,
     rewrite_rules: &str,
+    request: Option<&Request>,
 ) -> Arc<ProjectEmitResult> {
-    let data = serialize_emission(outcome);
-    let document = loads(&data);
+    let (serialized, verified) = serialize_for_cli(outcome);
+    if verified && !text && request.is_none() && output.is_none() {
+        return Arc::new(ProjectEmitResult {
+            exit_code: exit_code("VERIFIED"),
+            stdout: serialized,
+            stderr: PyStr::new(),
+            written: false,
+        });
+    }
+    let diagnostics = match outcome {
+        Outcome::EmissionOutcome(outcome) => &outcome.diagnostics,
+        Outcome::SQLiteEmission(outcome) => &outcome.diagnostics,
+        Outcome::DuckDBEmission(outcome, _) => &outcome.diagnostics,
+    };
+    finish_document(
+        serialized,
+        diagnostics,
+        protected,
+        output,
+        text,
+        dialect,
+        rewrite_rules,
+        request,
+    )
+}
+
+/// `_finish` of the document `serialized`, whose project gave `diagnostics` and which is
+/// about `request`.
+fn finish_document(
+    serialized: Vec<u8>,
+    diagnostics: &[Arc<Diagnostic>],
+    protected: &[(PathBuf, (u64, u128))],
+    output: Option<&Path>,
+    text: bool,
+    dialect: Option<&str>,
+    rewrite_rules: &str,
+    request: Option<&Request>,
+) -> Arc<ProjectEmitResult> {
+    let mut document = loads(&serialized);
+    let data = match request {
+        Some(request) => request.document(&mut document),
+        None => serialized,
+    };
     let status = py_str(at(&document, "status"));
     let mut written = false;
     if let (Some(path), "VERIFIED") = (output, status.as_str()) {
         let errors = _publish(path, &data, protected);
         if !errors.is_empty() {
-            let diagnostics = match outcome {
-                Outcome::EmissionOutcome(outcome) => outcome.diagnostics.clone(),
-                Outcome::SQLiteEmission(outcome) => outcome.diagnostics.clone(),
-                Outcome::DuckDBEmission(outcome, _) => outcome.diagnostics.clone(),
-            };
-            let failure =
-                EmissionOutcome::failure("INPUT_REJECTED", diagnostics, vec![], errors, None);
+            let failure = EmissionOutcome::failure(
+                "INPUT_REJECTED",
+                diagnostics.to_vec(),
+                vec![],
+                errors,
+                None,
+            );
             return _finish(
                 &Outcome::EmissionOutcome(Arc::new(failure)),
                 &[],
@@ -542,6 +714,7 @@ fn _finish(
                 text,
                 dialect,
                 rewrite_rules,
+                request,
             );
         }
         written = true;
@@ -561,7 +734,7 @@ fn _finish(
     if code == 0 {
         return result(
             _render_verified(&document, rewrite_rules).into_bytes(),
-            String::new(),
+            check_notes(&document),
         );
     }
     result(Vec::new(), _render_failure(&document, dialect))
@@ -577,7 +750,7 @@ fn exit_code(status: &str) -> i64 {
 }
 
 /// `outcome.status` of any of the three outcome classes.
-fn status(outcome: &Outcome) -> &str {
+pub(super) fn status(outcome: &Outcome) -> &str {
     match outcome {
         Outcome::EmissionOutcome(outcome) => &outcome.status,
         Outcome::DuckDBEmission(outcome, _) => &outcome.status,
@@ -586,7 +759,7 @@ fn status(outcome: &Outcome) -> &str {
 }
 
 /// `json.loads(data)` of a serialized document.
-fn loads(data: &[u8]) -> Value {
+pub(super) fn loads(data: &[u8]) -> Value {
     let text = std::str::from_utf8(data).expect("a document is UTF-8");
     pyvalue::json_read::loads(
         &PyStr::from(text),
@@ -702,9 +875,10 @@ pub fn emit_project(
         contract,
         &[],
         policy,
-        "off",
+        DEFAULT_RULES,
         read_sources_only,
         false,
+        None,
     );
     (outcome, protected)
 }
@@ -731,9 +905,10 @@ pub fn emit_project_as_main(
         contract,
         &[],
         policy,
-        "off",
+        DEFAULT_RULES,
         true,
         true,
+        None,
     );
     (outcome, main_emits, package_root)
 }
@@ -749,18 +924,38 @@ pub fn emit_project_with_inputs(
     contract: &PyStr,
     settings: &[(PyStr, PyStr)],
     policy: ProjectSQLLiteralPolicy,
+    rewrite_rules: &str,
 ) -> (Outcome, Option<bool>, bool, Option<CompileInputs>) {
     let (at, frames) = selection_depth(true);
     let settings = ConstantSetting::of(settings);
-    let context = match selected_context(project, dialect, contract, &settings, frames, true) {
+    let context = match selected_context(project, dialect, contract, &settings, frames, true, None)
+    {
         Ok(context) => context,
         Err(common) => return (Outcome::EmissionOutcome(common), None, false, None),
     };
     let (outcome, _, main_emits, package_root) = emit_from_context(
-        &context, module, kind, name, dialect, policy, "off", true, true, at,
+        &context,
+        module,
+        kind,
+        name,
+        dialect,
+        policy,
+        rewrite_rules,
+        true,
+        true,
+        at,
     );
-    let inputs = verified_inputs(&context, &outcome, module, kind, name, dialect, policy)
-        .filter(|_| !package_root);
+    let inputs = verified_inputs(
+        &context,
+        &outcome,
+        module,
+        kind,
+        name,
+        dialect,
+        policy,
+        rewrite_rules,
+    )
+    .filter(|_| !package_root);
     (outcome, main_emits, package_root, inputs)
 }
 
@@ -774,6 +969,7 @@ fn verified_inputs(
     name: &PyStr,
     dialect: &str,
     policy: ProjectSQLLiteralPolicy,
+    rewrite_rules: &str,
 ) -> Option<CompileInputs> {
     let sources = closure_sources(context, module)?;
     let set = |source: &Arc<ProjectTrustedSourceSnapshot>| {
@@ -796,6 +992,7 @@ fn verified_inputs(
             .find(|(_, value)| *value == policy)?
             .0
             .to_owned(),
+        rewrite_rules: rewrite_rules.to_owned(),
     })
 }
 
@@ -831,19 +1028,11 @@ fn closure_sources(
         .collect()
 }
 
-/// Native only (Q17): [`emit_project_with_inputs`] of the project that is exactly `inputs`, with no
-/// root, configuration or file. The inputs it returns hold no module and no part of the contract
-/// that the query does not read.
-pub fn emit_inputs_as_main(
+/// The checked project that is exactly the modules, constants and contract of `inputs`.
+fn memory_context(
     inputs: &CompileInputs,
-) -> (Outcome, Option<bool>, Option<CompileInputs>) {
-    let Some((_, policy)) = (POLICIES.iter()).find(|(name, _)| *name == inputs.literal_policy)
-    else {
-        let error = input_error("literal_policy", "Unknown literal policy.");
-        let failure = _emission_failure("INPUT_REJECTED", &[], &[error]);
-        return (Outcome::EmissionOutcome(failure), None, None);
-    };
-    let (at, frames) = selection_depth(true);
+    frames: u32,
+) -> Result<Arc<_EmissionContext>, Arc<EmissionOutcome>> {
     let mut ast = Ast::new();
     let anchor_ints = matches!(inputs.dialect.as_str(), "postgres" | "mysql");
     let settings: Vec<ConstantSetting> = (inputs.constants.iter())
@@ -853,12 +1042,12 @@ pub fn emit_inputs_as_main(
             value: PyStr::from(value),
         })
         .collect();
-    let context = read_memory_project(&mut ast, &inputs.modules, &settings, frames, anchor_ints)
+    read_memory_project(&mut ast, &inputs.modules, &settings, frames, anchor_ints)
         .map_err(|error| {
             let error = input_error("project_path", error.message);
             _emission_failure("INPUT_REJECTED", &[], &[error])
         })
-        .and_then(|(parsed, signed, checks)| {
+        .and_then(|(parsed, signed, checks, rules)| {
             if !parsed.errors.is_empty() {
                 let errors: Vec<_> = (parsed.errors.iter())
                     .map(|error| input_error(error.kind.value(), PyStr::from(&error.message)))
@@ -870,14 +1059,73 @@ pub fn emit_inputs_as_main(
                 &parsed,
                 signed,
                 checks,
+                rules,
+                anchor_ints,
                 inputs.contract.clone(),
                 vec![],
                 frames,
                 inputs.dialect == "mysql",
                 &mut None,
             )
-        });
-    let context = match context {
+        })
+}
+
+/// Native only: the documents of `emit-sql --kind check` for the data rules `names` of
+/// `inputs.module` in the project that is exactly `inputs`, from one analysis.
+#[must_use]
+pub fn checks_of_inputs(inputs: &CompileInputs, names: &[String]) -> Vec<Vec<u8>> {
+    let failed = |outcome| serialize_emission(&Outcome::EmissionOutcome(outcome));
+    let (_, frames) = selection_depth(false);
+    let context = match memory_context(inputs, frames) {
+        Ok(context) => context,
+        Err(common) => return vec![failed(common); names.len()],
+    };
+    let rules = checks::catalog(&context);
+    let document = |name: &String| {
+        let named =
+            |rule: &&checks::ProjectRule| rule.module == inputs.module && *name == *rule.rule.name;
+        if let Some(rule) = rules.iter().find(named) {
+            let (dialect, rewrites) = (&inputs.dialect, &inputs.rewrite_rules);
+            let checks = checks::Checks::new(&context, vec![rule], dialect, rewrites);
+            return checks.emit(0).1;
+        }
+        let message = PyStr::from("No data rule matches the supplied selectors.");
+        let error = input_error("emission_selector", message);
+        let refused = _emission_failure("INPUT_REJECTED", &context.diagnostics, &[error]);
+        failed(refused)
+    };
+    names.iter().map(document).collect()
+}
+
+/// Native only (Q16d): [`_prepare_contract_context`] of the project that is exactly `inputs`, whose
+/// query, kind and literal policy it does not read.
+///
+/// # Errors
+/// The input errors or the diagnostics of the modules.
+pub fn inputs_context(
+    inputs: &CompileInputs,
+) -> Result<Arc<_EmissionContext>, Arc<EmissionOutcome>> {
+    memory_context(inputs, 1000 - 7)
+}
+
+/// The outcome of the query of `inputs` over its checked project, as the public compile entry gives
+/// it (`compiled`) or as `emit-sql` does.
+fn emit_memory(
+    inputs: &CompileInputs,
+    compiled: bool,
+) -> (
+    Outcome,
+    Option<bool>,
+    Option<(Arc<_EmissionContext>, ProjectSQLLiteralPolicy)>,
+) {
+    let Some((_, policy)) = (POLICIES.iter()).find(|(name, _)| *name == inputs.literal_policy)
+    else {
+        let error = input_error("literal_policy", "Unknown literal policy.");
+        let failure = _emission_failure("INPUT_REJECTED", &[], &[error]);
+        return (Outcome::EmissionOutcome(failure), None, None);
+    };
+    let (at, frames) = selection_depth(compiled);
+    let context = match memory_context(inputs, frames) {
         Ok(context) => context,
         Err(common) => return (Outcome::EmissionOutcome(common), None, None),
     };
@@ -888,20 +1136,40 @@ pub fn emit_inputs_as_main(
         &inputs.name,
         &inputs.dialect,
         *policy,
-        "off",
-        true,
-        true,
+        &inputs.rewrite_rules,
+        compiled,
+        compiled,
         at,
     );
-    let read = verified_inputs(
-        &context,
-        &outcome,
-        &inputs.module,
-        &inputs.kind,
-        &inputs.name,
-        &inputs.dialect,
-        *policy,
-    );
+    (outcome, main_emits, Some((context, *policy)))
+}
+
+/// Native only (Q16d): the outcome of `emit-sql --project` for the project that is exactly
+/// `inputs`. A source that the query does not read can change its text, unlike
+/// [`emit_inputs_as_main`]'s.
+pub fn emit_inputs(inputs: &CompileInputs) -> Outcome {
+    emit_memory(inputs, false).0
+}
+
+/// Native only (Q17): [`emit_project_with_inputs`] of the project that is exactly `inputs`, with no
+/// root, configuration or file. The inputs it returns hold no module and no part of the contract
+/// that the query does not read.
+pub fn emit_inputs_as_main(
+    inputs: &CompileInputs,
+) -> (Outcome, Option<bool>, Option<CompileInputs>) {
+    let (outcome, main_emits, context) = emit_memory(inputs, true);
+    let read = context.and_then(|(context, policy)| {
+        verified_inputs(
+            &context,
+            &outcome,
+            &inputs.module,
+            &inputs.kind,
+            &inputs.name,
+            &inputs.dialect,
+            policy,
+            &inputs.rewrite_rules,
+        )
+    });
     (outcome, main_emits, read)
 }
 
@@ -919,7 +1187,7 @@ pub(crate) fn owner_name<'a>(ast: &'a Ast, owner: &ProjectDeclarationOccurrence)
 }
 
 /// py: `_project/project_sql_emission_cli.py:484`; `rewrite_rules` is `--rewrite-rules`, which
-/// only the command and the compile API pass.
+/// only the command and the compile API pass. The module of `request` is in the project too.
 pub fn _emit_selected(
     project: &PyStr,
     module: &PyStr,
@@ -932,9 +1200,17 @@ pub fn _emit_selected(
     rewrite_rules: &str,
     read_sources_only: bool,
     as_main: bool,
+    request: Option<&Request>,
 ) -> (Outcome, _Protected, Option<bool>, bool) {
     let (at, frames) = selection_depth(as_main);
-    let context = match selected_context(project, dialect, contract, settings, frames, as_main) {
+    let context = selected_context(
+        project, dialect, contract, settings, frames, as_main, request,
+    );
+    let context = match request {
+        Some(request) => request.aggregated(context),
+        None => context,
+    };
+    let context = match context {
         Ok(context) => context,
         Err(common) => return (Outcome::EmissionOutcome(common), vec![], None, false),
     };
@@ -959,17 +1235,154 @@ fn selected_context(
     settings: &[ConstantSetting],
     frames: u32,
     as_main: bool,
+    request: Option<&Request>,
 ) -> Result<Arc<_EmissionContext>, Arc<EmissionOutcome>> {
     prepare_context(
         &encoded_project(project)?,
         Some(contract),
+        &IndexMap::new(),
+        request,
         settings,
         frames,
         ProjectAdmission::PackageRoot,
-        matches!(dialect, "postgres" | "mysql"),
+        Some(dialect),
         as_main && dialect == "mysql",
         &mut None,
     )
+    .and_then(|context| for_dialect(context, dialect, contract))
+}
+
+/// The document of the data rule `name`, or else of the rules that the table or query `name` relies
+/// on, what its output may not replace, and the project's diagnostics.
+fn emit_check(
+    project: &PyStr,
+    module: &PyStr,
+    name: &PyStr,
+    dialect: &str,
+    contract: &PyStr,
+    settings: &[ConstantSetting],
+    policy: ProjectSQLLiteralPolicy,
+    rewrite_rules: &str,
+) -> (Vec<u8>, _Protected, Vec<Arc<Diagnostic>>) {
+    let failed = |outcome: Arc<EmissionOutcome>| {
+        let diagnostics = outcome.diagnostics.clone();
+        let data = serialize_emission(&Outcome::EmissionOutcome(outcome));
+        (data, vec![], diagnostics)
+    };
+    let (_, frames) = selection_depth(false);
+    let context = match _prepared(project, contract, settings, frames, dialect) {
+        Ok(context) => context,
+        Err(common) => return failed(common),
+    };
+    let rules = checks::catalog(&context);
+    let mut declared = rules.iter().filter(|rule| rule.module == *module);
+    let owners = ["table", "query"].map(|kind| matching_owners(&context, module, kind, name));
+    let (_, document) = if let Some(rule) = declared.clone().find(|rule| *name == *rule.rule.name) {
+        checks::Checks::new(&context, vec![rule], dialect, rewrite_rules).emit(0)
+    } else if let [owner] = owners.concat()[..] {
+        checks::relied(&context, owner, &rules, dialect, policy, rewrite_rules)
+    } else {
+        let known = declared.next().is_some();
+        let names = (rules.iter().filter(|rule| rule.module == *module))
+            .map(|rule| PyStr::from(&rule.rule.name));
+        let relations = (context.owners.iter())
+            .filter(|owner| module_path(&context.modules, owner) == module)
+            .map(|owner| PyStr::from(owner_name(&context.ast, owner)));
+        let message = absent(
+            &context.modules,
+            module,
+            checks::KIND,
+            names.chain(relations),
+            // A dependency's module has rules to select, as the root package's have.
+            context.package_compilation.as_deref().filter(|_| !known),
+        );
+        let error = input_error("emission_selector", message);
+        return failed(_emission_failure(
+            "INPUT_REJECTED",
+            &context.diagnostics,
+            &[error],
+        ));
+    };
+    let diagnostics = context.diagnostics.clone();
+    (document, context.protected.clone(), diagnostics)
+}
+
+/// The data rules that `module` and `name` select, in the order of `emit-sql --project --kind
+/// check`: every rule of the root package without a module. `take` gets each one as soon as it is
+/// compiled, so that no two of their emissions are held together. For a server, gives what an
+/// attempt of all of them opens with.
+///
+/// # Errors
+/// The failure document, and the heading of the rule that it refuses, the first that the target
+/// refuses; empty where it is no rule's.
+pub fn compile_project_checks(
+    project: &PyStr,
+    module: Option<&PyStr>,
+    name: Option<&PyStr>,
+    dialect: &str,
+    contract: &PyStr,
+    settings: &[(PyStr, PyStr)],
+    take: &mut dyn FnMut(checks::ProjectCheck),
+) -> Result<Option<checks::Carrier>, (String, Arc<EmissionOutcome>)> {
+    let of_none = |outcome| (String::new(), outcome);
+    let (_, frames) = selection_depth(true);
+    let settings = ConstantSetting::of(settings);
+    let context = selected_context(project, dialect, contract, &settings, frames, false, None)
+        .map_err(of_none)?;
+    let catalog = checks::catalog(&context);
+    let rules: Vec<&checks::ProjectRule> = (catalog.iter())
+        .filter(|rule| {
+            module.map_or(!rule.dependency, |module| rule.module == *module)
+                && name.is_none_or(|name| *name == *rule.rule.name)
+        })
+        .collect();
+    if rules.is_empty() {
+        let message = PyStr::from("No data rule matches the supplied selectors.");
+        let error = input_error("emission_selector", message);
+        let refused = _emission_failure("INPUT_REJECTED", &context.diagnostics, &[error]);
+        return Err(of_none(refused));
+    }
+    let checks = checks::Checks::new(&context, rules.clone(), dialect, "off");
+    let server = RELEASES.iter().any(|(family, _)| *family == dialect);
+    let mut tables = Vec::new();
+    for (at, found) in rules.iter().enumerate() {
+        item(|| {
+            let check = checks.compiled(at).map_err(|refused| {
+                let (rule, module) = (&found.rule, py_str(&Value::Str(found.module.clone())));
+                let heading = rule_heading(rule.kind.value(), &rule.name, "", &module);
+                (heading, refused)
+            })?;
+            if server {
+                tables.extend(check.tables());
+            }
+            take(check);
+            Ok(())
+        })?;
+    }
+    if !server {
+        return Ok(None);
+    }
+    // A plain read of one field: a route admits it whatever the rules hold, such as a collection.
+    let opening = (tables.first()).and_then(|table| checks::opening(&context, table));
+    let carrier = match &opening {
+        Some(rule) => checks::Checks::new(&context, vec![rule], dialect, "off").carrier(&tables),
+        None => checks.carrier(&tables),
+    };
+    carrier.map(Some).map_err(of_none)
+}
+
+impl _EmissionContext {
+    /// The table or query `name` of the module at `position`.
+    pub(super) fn owner(
+        &self,
+        position: usize,
+        name: &str,
+    ) -> Option<&Arc<ProjectDeclarationOccurrence>> {
+        self.owners.iter().find(|owner| {
+            usize::try_from(owner.module_position) == Ok(position)
+                && owner_name(&self.ast, owner) == name
+        })
+    }
 }
 
 fn selection_depth(as_main: bool) -> (u32, u32) {
@@ -1088,18 +1501,28 @@ fn emit_from_context(
                 let [owner] = selected.as_slice() else {
                     return None;
                 };
-                Some(_emit_owner_at(
+                let again = _emit_owner_at(
                     owner_frames,
                     context,
                     owner,
                     dialect,
                     policy,
-                    rewrite_rules,
+                    // A job runs the statement as authored.
+                    if rewrite_rules == DEFAULT_RULES {
+                        "off"
+                    } else {
+                        rewrite_rules
+                    },
                     true,
-                ))
+                );
+                let Outcome::EmissionOutcome(again) = &again else {
+                    return None;
+                };
+                (again.artifact.as_ref()?.fields())
+                    .map(|artifact| !pairing::refused_since(artifact))
             })
         }))
-        .is_ok_and(|again| again.is_some_and(|outcome| status(&outcome) == "VERIFIED"))
+        .is_ok_and(|again| again == Some(true))
     });
     (outcome, context.protected.clone(), main_emits, package_root)
 }
@@ -1121,13 +1544,16 @@ pub fn query_capabilities(
             prepare_context(
                 &root,
                 Some(contract),
+                &IndexMap::new(),
+                None,
                 settings,
                 frames,
                 ProjectAdmission::Default,
-                matches!(dialect, "postgres" | "mysql"),
+                Some(dialect),
                 false,
                 &mut checked,
             )
+            .and_then(|context| for_dialect(context, dialect, contract))
         });
         let outcome = match selected {
             Ok(context) => {
@@ -1207,6 +1633,14 @@ pub fn query_capabilities(
             ("dialect", string(dialect)),
         ]);
         let unknown = || object(vec![("limitation", string("unknown"))]);
+        let mut emission = vec![
+            ("status", string(&status)),
+            ("limitation", limitation),
+            ("blockers", Value::Array(reasons)),
+        ];
+        if has(&document, "grouping_sets") {
+            emission.push(("grouping_sets", at(&document, "grouping_sets").clone()));
+        }
         let report = object(vec![
             ("format", string("pietto.capabilities.v1")),
             ("selection", selection),
@@ -1214,14 +1648,7 @@ pub fn query_capabilities(
                 "check",
                 object(vec![("ok", checked.map_or(Value::Null, Value::Bool))]),
             ),
-            (
-                "sql_emission",
-                object(vec![
-                    ("status", string(&status)),
-                    ("limitation", limitation),
-                    ("blockers", Value::Array(reasons)),
-                ]),
-            ),
+            ("sql_emission", object(emission)),
             ("execution", unknown()),
             ("result_reading", unknown()),
             (
@@ -1257,6 +1684,17 @@ pub struct _EmissionContext {
     /// once when the first plan verifies (Q16b).
     pub(super) parsed: Arc<ProjectParseCheckResult>,
     pub(super) lineage: Arc<OnceLock<Option<AuthoredLineage>>>,
+    /// The opened modules that [`with_scripts`] analyses again, and how they were analysed.
+    pub(super) rules: Option<Arc<RuleInputs>>,
+    /// The models of the opened modules, in module order.
+    pub(super) models: Arc<Vec<ModelFact>>,
+    /// The sources, by module and name, that a contract trimmed to a statement's own keeps beside
+    /// them: those of the other rules of one attempt of `check()`.
+    pub(super) also_read: Vec<(PyStr, String)>,
+    /// What the search of rule set `v2` keeps of each declaration between the statements.
+    pub(super) declarations: Arc<Mutex<Declarations>>,
+    anchor_ints: bool,
+    depth: u32,
 }
 
 /// py: `_project/project_sql_emission_cli.py:560`
@@ -1357,10 +1795,12 @@ pub fn _prepare_emission_context(
     prepare_context(
         project,
         Some(contract),
+        &IndexMap::new(),
+        None,
         &[],
         1000 - 7,
         ProjectAdmission::PackageRoot,
-        false,
+        None,
         false,
         &mut None,
     )
@@ -1378,29 +1818,94 @@ pub fn _prepare_emission_context_at(
     prepare_context(
         project,
         Some(contract),
+        &IndexMap::new(),
+        None,
         settings,
         frames,
         ProjectAdmission::PackageRoot,
-        matches!(dialect, "postgres" | "mysql"),
+        Some(dialect),
         false,
         &mut None,
+    )
+    .and_then(|context| for_dialect(context, dialect, contract))
+}
+
+/// The target family that the contract `data` names, when it names one of the four.
+#[must_use]
+pub fn contract_family(data: &[u8]) -> Option<&'static str> {
+    let (document, _) = read_contract(data).ok()?;
+    let family = str_of(get_member(get_member(&document, "target")?, "family")?)?;
+    DIALECTS.iter().copied().find(|known| *known == family)
+}
+
+/// `context`, unless its contract is one for another target: that one answer stands for every
+/// member that reads differently there.
+fn for_dialect(
+    context: Arc<_EmissionContext>,
+    dialect: &str,
+    contract: &PyStr,
+) -> Result<Arc<_EmissionContext>, Arc<EmissionOutcome>> {
+    match contract_family(&context.contract_bytes) {
+        Some(family) if family != dialect => {
+            let error = InputError {
+                kind: "emission_contract_schema".to_owned(),
+                message: format!(
+                    "Emission contract {} is for {family}, not for {dialect}: `pietto emit-sql \
+                     --dialect {family}` takes it. For {dialect}, {}.",
+                    _escaped(contract),
+                    drafted_by(Some(dialect), "FILE")
+                )
+                .into(),
+                path: Some("target/family".into()),
+            };
+            Err(_emission_failure(
+                "INPUT_REJECTED",
+                &context.diagnostics,
+                &[Arc::new(error)],
+            ))
+        }
+        _ => Ok(context),
+    }
+}
+
+/// How to get a first contract `file` for `dialect`.
+#[must_use]
+pub fn drafted_by(dialect: Option<&str>, file: &str) -> String {
+    let dialect = dialect.unwrap_or("DIALECT");
+    // One word of a shell's command line.
+    let plain = |c: char| c.is_alphanumeric() || "/._-+=@%:,".contains(c);
+    let file = if file.chars().all(plain) {
+        file.to_owned()
+    } else if cfg!(windows) {
+        format!("\"{file}\"")
+    } else {
+        format!("'{}'", file.replace('\'', r"'\''"))
+    };
+    format!(
+        "`pietto contract draft --project ROOT --dialect {dialect} --from catalog.json \
+         --emission-contract {file} --write` writes one from catalog.json, the result of the query \
+         that `pietto contract snapshot-query --dialect {dialect}` prints"
     )
 }
 
 /// [`_prepare_emission_context_at`] for `pietto contract draft` and `check`: the contract file
-/// is optional, since a draft may write the first one.
+/// is optional, since a draft may write the first one, and an editor's text stands in for each
+/// module in `overlays`.
 pub fn _prepare_contract_context(
     project: &Path,
     contract: Option<&PyStr>,
     dialect: &str,
+    overlays: &IndexMap<PyStr, String>,
 ) -> Result<Arc<_EmissionContext>, Arc<EmissionOutcome>> {
     prepare_context(
         project,
         contract,
+        overlays,
+        None,
         &[],
         1000 - 7,
         ProjectAdmission::PackageRoot,
-        matches!(dialect, "postgres" | "mysql"),
+        Some(dialect),
         false,
         &mut None,
     )
@@ -1409,13 +1914,16 @@ pub fn _prepare_contract_context(
 fn prepare_context(
     project: &Path,
     contract: Option<&PyStr>,
+    overlays: &IndexMap<PyStr, String>,
+    request: Option<&Request>,
     settings: &[ConstantSetting],
     frames: u32,
     admission: ProjectAdmission,
-    anchor_ints: bool,
+    dialect: Option<&str>,
     retain_mysql_original: bool,
     checked: &mut Option<bool>,
 ) -> Result<Arc<_EmissionContext>, Arc<EmissionOutcome>> {
+    let anchor_ints = matches!(dialect, Some("postgres" | "mysql"));
     let rejected = |diagnostics: &[Arc<Diagnostic>], error: InputError| {
         _emission_failure("INPUT_REJECTED", diagnostics, &[Arc::new(error)])
     };
@@ -1427,9 +1935,11 @@ fn prepare_context(
     let mut ast = Ast::new();
     // shortcut: check_project_parse_only does not raise (Python's OSError and ValueError, which
     // this maps to project_root "Project root could not be pinned."): no Rust path fails there.
-    let (parsed, signed, checks) = parse_for_sql(
+    let (parsed, signed, checks, rules) = parse_for_sql(
         &mut ast,
         &pietto_project::py::StrOrPath::Path(project.to_path_buf()),
+        overlays,
+        request.map(|request| (REQUEST_MODULE, request.text.as_str())),
         frames,
         admission,
         settings,
@@ -1474,7 +1984,7 @@ fn prepare_context(
             ),
         ));
     };
-    let read = contract.map(|contract| _read_contract(pinned_root, contract));
+    let read = contract.map(|contract| _read_contract(pinned_root, contract, dialect));
     let (contract_bytes, contract_file) = match read.transpose().map_err(|read| {
         _emission_failure("INPUT_REJECTED", &diagnostics, std::slice::from_ref(&read))
     })? {
@@ -1515,6 +2025,8 @@ fn prepare_context(
         &parsed,
         signed,
         checks,
+        rules,
+        anchor_ints,
         contract_bytes,
         protected,
         frames,
@@ -1529,6 +2041,8 @@ fn analyzed_context(
     parsed: &Arc<ProjectParseCheckResult>,
     signed: Option<SignedInputs>,
     checks: Option<CheckInputs>,
+    rules: Option<RuleInputs>,
+    anchor_ints: bool,
     contract_bytes: Vec<u8>,
     protected: _Protected,
     frames: u32,
@@ -1546,49 +2060,32 @@ fn analyzed_context(
         *checked = Some(false);
         return Err(_normalized_failure("BLOCKED", &diagnostics, &[], &[], None));
     }
-    let scripts: Vec<Id<Script>> = parsed
-        .parsed_inputs
-        .iter()
-        .map(|item| item.script)
-        .collect();
     // Python's depth at `build_empty_project_semantic_result` and
     // `build_project_completed_semantic_result`: a frame below this function, whose
     // `_check_project_parse_only` (2 below) is at `1000 - frames`.
     let depth = 999 - frames;
-    // The `except (TypeError, ValueError)` also catches what a step raises as a panic.
-    let analyze = |ast: &mut Ast,
-                   inputs: &Arc<ProjectParseCheckResult>,
-                   status: &mut Option<bool>| {
-        let result = catch_type_or_value_error(|| {
-            #[cfg(feature = "forge-hooks")]
-            crate::_project::forge_hooks::called("cli.build_empty_project_semantic_result");
-            let semantic = build_empty_project_semantic_result_at(ast, inputs, i64::from(depth))?;
-            build_project_completed_semantic_result_at(ast, &semantic, depth as usize)
-        })
-        .map_err(|raised| planning_failure(ast, raised, &diagnostics, &scripts))?;
-        let errors = match result {
-            ProjectCompletedSemanticResult::ProjectConcreteCompletedSemanticResult(x) if x.ok => {
-                *status = Some(true);
-                return Ok(x);
-            }
-            ProjectCompletedSemanticResult::ProjectConcreteCompletedSemanticResult(x) => {
-                x.diagnostics.clone()
-            }
-            ProjectCompletedSemanticResult::ProjectNonConcreteCompletedSemanticResult(x) => {
-                x.diagnostics.clone()
-            }
-        };
-        *status = Some(false);
-        Err(_normalized_failure("BLOCKED", &errors, &[], &[], None))
+    let mut completed = match analyze(&mut ast, parsed, depth, checked) {
+        Ok(completed) => completed,
+        // An error of a model may be all that is wrong with a query that reads it.
+        Err(failed) => {
+            let Some(checks) = checks.filter(CheckInputs::has_models) else {
+                return Err(failed);
+            };
+            let mut diagnostics = failed.diagnostics.clone();
+            let (found, _) = checks.diagnostics(&mut ast, &mut diagnostics);
+            diagnostics.extend(found);
+            return Err(_normalized_failure("BLOCKED", &diagnostics, &[], &[], None));
+        }
     };
-    let mut completed = analyze(&mut ast, parsed, checked)?;
     // The first check owns public diagnostics. Rebuild the lowered plan's
     // semantic identities using the same opened inputs, without further I/O.
     let mut diagnostics = completed.diagnostics.clone();
     // A project's check blocks are checked with it: one that is not valid blocks every owner, as
     // `check --project` refuses it, and their warnings join the project's.
+    let mut models = Vec::new();
     if let Some(checks) = checks {
-        let found = checks.diagnostics(&mut ast, &diagnostics);
+        let (found, read) = checks.diagnostics(&mut ast, &mut diagnostics);
+        models = read;
         let refused = found.iter().any(|item| item.severity == Severity::Error);
         diagnostics.extend(found);
         if refused {
@@ -1609,11 +2106,11 @@ fn analyzed_context(
                 None,
             ));
         }
-        completed = analyze(&mut ast, &lowered, &mut None)?;
+        completed = analyze(&mut ast, &lowered, depth, &mut None)?;
     }
     let ast = Arc::new(ast);
     let bundle = plan_bundle(&ast, &completed)
-        .map_err(|raised| planning_failure(&ast, raised, &diagnostics, &scripts))?;
+        .map_err(|raised| planning_failure(&ast, raised, &diagnostics, &scripts_of(parsed)))?;
     let package_compilation = parsed.package_compilation.clone();
     let owners = exposed_owners(&completed, &bundle, package_compilation.as_deref());
     Ok(Arc::new(_EmissionContext {
@@ -1630,7 +2127,99 @@ fn analyzed_context(
         package_compilation,
         parsed: Arc::clone(parsed),
         lineage: Arc::default(),
+        rules: rules.map(Arc::new),
+        models: Arc::new(models),
+        also_read: Vec::new(),
+        declarations: Arc::default(),
+        anchor_ints,
+        depth,
     }))
+}
+
+fn scripts_of(inputs: &ProjectParseCheckResult) -> Vec<Id<Script>> {
+    inputs
+        .parsed_inputs
+        .iter()
+        .map(|item| item.script)
+        .collect()
+}
+
+/// The completed semantics of the parsed `inputs`; `depth` is Python's at the two steps.
+fn analyze(
+    ast: &mut Ast,
+    inputs: &Arc<ProjectParseCheckResult>,
+    depth: u32,
+    status: &mut Option<bool>,
+) -> Result<Arc<ProjectConcreteCompletedSemanticResult>, Arc<EmissionOutcome>> {
+    if let Some(completed) = last_completed(inputs) {
+        *status = Some(true);
+        return Ok(completed);
+    }
+    // The `except (TypeError, ValueError)` also catches what a step raises as a panic.
+    let result = catch_type_or_value_error(|| {
+        #[cfg(feature = "forge-hooks")]
+        crate::_project::forge_hooks::called("cli.build_empty_project_semantic_result");
+        let semantic = build_empty_project_semantic_result_at(ast, inputs, i64::from(depth))?;
+        build_project_completed_semantic_result_at(ast, &semantic, depth as usize)
+    })
+    .map_err(|raised| planning_failure(ast, raised, &inputs.diagnostics, &scripts_of(inputs)))?;
+    let errors = match result {
+        ProjectCompletedSemanticResult::ProjectConcreteCompletedSemanticResult(x) if x.ok => {
+            *status = Some(true);
+            return Ok(x);
+        }
+        ProjectCompletedSemanticResult::ProjectConcreteCompletedSemanticResult(x) => {
+            x.diagnostics.clone()
+        }
+        ProjectCompletedSemanticResult::ProjectNonConcreteCompletedSemanticResult(x) => {
+            x.diagnostics.clone()
+        }
+    };
+    *status = Some(false);
+    Err(_normalized_failure("BLOCKED", &errors, &[], &[], None))
+}
+
+/// The project of `context`'s opened modules where `scripts`, nodes of `ast`, are the scripts of
+/// some of them; its owners are the tables and queries of every module. No file is read again.
+pub(super) fn with_scripts(
+    context: &_EmissionContext,
+    rules: &RuleInputs,
+    mut ast: Ast,
+    scripts: &IndexMap<PyStr, Id<Script>>,
+) -> Result<_EmissionContext, Arc<EmissionOutcome>> {
+    let parsed = rules.project(&mut ast, scripts, context.anchor_ints);
+    if !parsed.ok() {
+        let found = &parsed.diagnostics;
+        return Err(_normalized_failure("BLOCKED", found, &[], &[], None));
+    }
+    let completed = analyze(&mut ast, &parsed, context.depth, &mut None)?;
+    let bundle = plan_bundle(&ast, &completed).map_err(|raised| {
+        planning_failure(&ast, raised, &parsed.diagnostics, &scripts_of(&parsed))
+    })?;
+    // The opened text holds none of the added queries, so their lineage is that of the scripts.
+    let modules = completed.semantic_result.modules.clone();
+    let scripts = (modules.iter())
+        .filter_map(|module| {
+            let script = scripts.get(&module.path).copied();
+            Some((
+                module.path.clone(),
+                script.or_else(|| rules.parsed(&module.path))?,
+            ))
+        })
+        .collect();
+    let (ast, lineage) = AuthoredLineage::of_scripts(ast, scripts, &parsed, &completed);
+    Ok(_EmissionContext {
+        modules,
+        owners: exposed_owners(&completed, &bundle, None),
+        ast,
+        completed,
+        mysql_original: None,
+        bundle,
+        parsed,
+        lineage: Arc::new(OnceLock::from(lineage.ok())),
+        declarations: Arc::default(),
+        ..context.clone()
+    })
 }
 
 pub(super) fn plan_bundle(
@@ -1664,7 +2253,7 @@ fn exposed_owners(
         .iter()
         .filter(|owner| {
             !owner.block_local()
-                && KINDS.contains(&owner.identity.declaration_kind.value())
+                && matches!(owner.identity.declaration_kind.value(), "table" | "query")
                 && _dependency_package(package_compilation, module_path(modules, owner)).is_none()
         })
         .cloned()
@@ -1679,7 +2268,13 @@ fn raise(raised: &pietto_plan::_project::project_sql_plan::Raised) -> ! {
 /// py: `_project/project_sql_emission_cli.py:691`: the document of an outcome; AD78.03: a
 /// DuckDB or SQLite outcome has its own adapter's serializer.
 pub fn serialize_emission(outcome: &Outcome) -> Vec<u8> {
-    match outcome {
+    serialize_for_cli(outcome).0
+}
+
+/// Only the PostgreSQL and MySQL serializer confirms success here. Otherwise the CLI
+/// reads the status from the document.
+fn serialize_for_cli(outcome: &Outcome) -> (Vec<u8>, bool) {
+    let data = match outcome {
         Outcome::EmissionOutcome(outcome) => match outcome.family.as_deref() {
             Some("duckdb") => {
                 // A normalized failure: it holds no artifact, so the serializer reads no arena.
@@ -1704,8 +2299,10 @@ pub fn serialize_emission(outcome: &Outcome) -> Vec<u8> {
                 &outcome.blockers,
                 &outcome.cli_errors,
             ),
-            _ => serialize_project_sql_emission(outcome)
-                .expect("a document normalized by `_normalized_failure`"),
+            _ => {
+                return serialize_with_verification(outcome)
+                    .expect("a document normalized by `_normalized_failure`");
+            }
         },
         Outcome::DuckDBEmission(outcome, ast) => {
             serialize_duckdb_emission(ast, outcome).unwrap_or_else(|r| raise(&r))
@@ -1713,7 +2310,8 @@ pub fn serialize_emission(outcome: &Outcome) -> Vec<u8> {
         Outcome::SQLiteEmission(outcome) => {
             crate::_project::project_sqlite_emission::serialize_sqlite_emission(outcome)
         }
-    }
+    };
+    (data, false)
 }
 
 /// The depth of `_emit_owner`'s Python frame in the oracle's CLI (`<module>` 1, `main` 2, ...,
@@ -1745,6 +2343,53 @@ pub fn _emit_owner(
     )
 }
 
+/// `failed` with those of its diagnostics that `own` gives for its statement. All of them decide
+/// its status: one in a module whose path is not UTF-8 rejects it wherever it stands.
+pub(super) fn listed(
+    mut failed: Arc<EmissionOutcome>,
+    own: &dyn Fn(&[Arc<Diagnostic>]) -> Vec<Arc<Diagnostic>>,
+) -> Arc<EmissionOutcome> {
+    if let Some(outcome) = Arc::get_mut(&mut failed) {
+        outcome.diagnostics = own(&outcome.diagnostics);
+    }
+    failed
+}
+
+/// A measure that would read repeated rows, that `owner` or another relation of its statement reads: the
+/// first of the first such relation. The check gives each of these a SELECT of its own, so none should be
+/// there.
+fn measure_blocker(
+    context: &_EmissionContext,
+    owner: &Arc<ProjectDeclarationOccurrence>,
+) -> Option<Arc<Blocker>> {
+    let outputs = &context.completed.effective_outputs;
+    let completion = &outputs.base;
+    let reads = |owner: &ProjectDeclarationOccurrence| model_reads(completion, owner);
+    if (context.modules.iter()).all(|module| {
+        let parsed = module.parsed_input.as_ref();
+        parsed.is_none_or(|parsed| parsed.model_reads.calls.is_empty())
+    }) {
+        return None;
+    }
+    // What a test, a scalar read or a JOIN reads is no dependency, but its SQL is in the statement.
+    let behind =
+        (_closure(&context.bundle, owner).into_iter().flatten()).map(|entry| entry.owner());
+    let behind = behind.filter(|own| !Arc::ptr_eq(own, owner));
+    for own in std::iter::once(Arc::clone(owner)).chain(behind) {
+        let entry = (outputs.entries.iter())
+            .filter_map(|entry| entry.concrete())
+            .find(|entry| Arc::ptr_eq(&entry.owner(), &own));
+        if let Some(entry) = entry {
+            let apart = completion.reads().apart(&context.ast, completion, &entry);
+            let reads = reads(&own);
+            if let Some((_, read)) = apart.iter().min().and_then(|key| reads.reads_at(*key)) {
+                return Some(Arc::new(measure_apart(read, None)));
+            }
+        }
+    }
+    None
+}
+
 /// `_emit_owner` with its Python frame `frames` deep in the oracle's CLI, and `--rewrite-rules`.
 pub fn _emit_owner_at(
     frames: i64,
@@ -1755,7 +2400,7 @@ pub fn _emit_owner_at(
     rewrite_rules: &str,
     read_sources_only: bool,
 ) -> Outcome {
-    let rewrites = rewrite_rules != "off";
+    let rewrites = rewrite_rules == "v1";
     if rewrites && dialect == "mysql" {
         let outcome = _emit_owner_at(
             frames,
@@ -1769,18 +2414,18 @@ pub fn _emit_owner_at(
         return _rewrites_refused(context, owner, outcome);
     }
     let ast = &context.ast;
+    let planned: OnceCell<Arc<ProjectSQLPlanVerification>> = OnceCell::new();
+    let own = |found: &[Arc<Diagnostic>]| match planned.get() {
+        Some(checked) => checked_diagnostics(ast, checked, found),
+        None => unplanned_diagnostics(ast, &context.bundle, owner, found),
+    };
     let failure = |status: &str,
                    diagnostics: &[Arc<Diagnostic>],
                    errors: &[Arc<InputError>],
                    blockers: &[Arc<Blocker>],
                    family: Option<&str>| {
-        Outcome::EmissionOutcome(_normalized_failure(
-            status,
-            diagnostics,
-            errors,
-            blockers,
-            family,
-        ))
+        let failed = _normalized_failure(status, diagnostics, errors, blockers, family);
+        Outcome::EmissionOutcome(listed(failed, &own))
     };
     let rejected = |kind: &str, message: &str, path: Option<&str>| {
         let error = Arc::new(InputError {
@@ -1788,11 +2433,8 @@ pub fn _emit_owner_at(
             message: message.into(),
             path: path.map(PyStr::from),
         });
-        Outcome::EmissionOutcome(_emission_failure(
-            "INPUT_REJECTED",
-            &context.diagnostics,
-            &[error],
-        ))
+        let failed = _emission_failure("INPUT_REJECTED", &context.diagnostics, &[error]);
+        Outcome::EmissionOutcome(listed(failed, &own))
     };
     // `except RecursionError` around the whole tail.
     let recursion = |raised: &pietto_plan::_project::project_sql_plan::Raised| {
@@ -1813,6 +2455,15 @@ pub fn _emit_owner_at(
             None,
         )
     };
+    if let Some(blocker) = measure_blocker(context, owner) {
+        return failure(
+            "BLOCKED",
+            &context.diagnostics,
+            &[],
+            &[blocker],
+            Some(dialect),
+        );
+    }
     // The `except (TypeError, ValueError)` also catches what a step raises as a panic.
     let checked = catch_type_or_value_error(|| {
         Ok(
@@ -1861,8 +2512,9 @@ pub fn _emit_owner_at(
         }
         Err(raised) => return recursion(&raised),
     };
+    let checked = planned.get_or_init(|| checked);
     let mismatch = || {
-        let blocker = lineage_blocker(context, owner, &checked)?;
+        let blocker = lineage_blocker(context, owner, checked)?;
         let diagnostics = &context.diagnostics;
         Some(failure(
             "BLOCKED",
@@ -1876,7 +2528,7 @@ pub fn _emit_owner_at(
     match dialect {
         "duckdb" => {
             let adapted =
-                match emit_duckdb_sql(ast, &checked, data, policy, rewrites, read_sources_only) {
+                match emit_duckdb_sql(ast, checked, data, policy, rewrites, read_sources_only) {
                     Ok(adapted) => adapted,
                     Err(raised) => return recursion(&raised),
                 };
@@ -1892,7 +2544,7 @@ pub fn _emit_owner_at(
             );
         }
         "sqlite" => {
-            let adapted = emit_sqlite_sql(ast, &checked, data, policy, rewrites, read_sources_only);
+            let adapted = emit_sqlite_sql(ast, checked, data, policy, rewrites, read_sources_only);
             if adapted.status == "VERIFIED" {
                 return mismatch().unwrap_or_else(|| Outcome::SQLiteEmission(adapted));
             }
@@ -1916,8 +2568,8 @@ pub fn _emit_owner_at(
     }
     let prepared = match prepare_contract(
         ast,
-        &checked,
-        ContractInput::Opened(data),
+        checked,
+        ContractInput::Opened(data, &context.also_read),
         None,
         None,
         read_sources_only,
@@ -1970,13 +2622,30 @@ pub fn _emit_owner_at(
     };
     if outcome.status == "VERIFIED" {
         if let Some(unnamed) = context.unnamed.first() {
-            return Outcome::EmissionOutcome(_emission_failure(
-                "INPUT_REJECTED",
-                &context.diagnostics,
-                &[_unnamed_path(unnamed)],
-            ));
+            let error = _unnamed_path(unnamed);
+            let failed = _emission_failure("INPUT_REJECTED", &context.diagnostics, &[error]);
+            return Outcome::EmissionOutcome(listed(failed, &own));
         }
-        return mismatch().unwrap_or_else(|| Outcome::EmissionOutcome(outcome));
+        let authored = mismatch().unwrap_or_else(|| Outcome::EmissionOutcome(outcome));
+        // A literal of the program is one slot of a bind-safe statement, so it stands there once.
+        if rewrite_rules != DEFAULT_RULES
+            || policy == ProjectSQLLiteralPolicy::BindSafeLiterals
+            || status(&authored) != "VERIFIED"
+        {
+            return authored;
+        }
+        let emit = |context: &_EmissionContext, owner: &Arc<ProjectDeclarationOccurrence>| {
+            _emit_owner_at(
+                frames,
+                context,
+                owner,
+                dialect,
+                policy,
+                "off",
+                read_sources_only,
+            )
+        };
+        return needed(context, owner, dialect, &authored, emit).unwrap_or(authored);
     }
     failure(
         &outcome.status,
@@ -1995,7 +2664,7 @@ pub fn _emit_owner_at(
 /// limit's diagnostic), stays the default's.
 fn _rewrites_refused(
     context: &_EmissionContext,
-    owner: &ProjectDeclarationOccurrence,
+    owner: &Arc<ProjectDeclarationOccurrence>,
     outcome: Outcome,
 ) -> Outcome {
     let Outcome::EmissionOutcome(default) = &outcome else {
@@ -2030,7 +2699,7 @@ fn _rewrites_refused(
     );
     Outcome::EmissionOutcome(_normalized_failure(
         "BLOCKED",
-        &default.diagnostics,
+        &unplanned_diagnostics(&context.ast, &context.bundle, owner, &default.diagnostics),
         &[],
         &blockers,
         default.family.as_deref(),
@@ -2354,26 +3023,44 @@ fn emit_batch(
             ),
         })
     };
-    if let Some(problem) = output.and_then(|output| _validate_batch_output(output, python)) {
+    if let Some(problem) =
+        output.and_then(|output| _validate_batch_output(output, python, BATCH_PLATFORM))
+    {
         return failed(&_emission_failure("INPUT_REJECTED", &[], &[problem]), false);
     }
     let context = match prepare() {
         Ok(context) => context,
         Err(common) => return failed(&common, true),
     };
-    let owners: Vec<&Arc<ProjectDeclarationOccurrence>> = context
-        .owners
+    // Every rule for `--kind check`, and beside the tables and queries the checks that the root
+    // package declares.
+    let catalog = match kind {
+        None | Some(checks::KIND) => checks::catalog(&context),
+        Some(_) => Vec::new(),
+    };
+    let rules: Vec<&checks::ProjectRule> = catalog
         .iter()
+        .filter(|rule| {
+            module.map_or(!rule.dependency, |module| rule.module == *module)
+                && name.is_none_or(|name| *name == *rule.rule.name)
+                && (kind.is_some() || (!rule.dependency && rule.rule.form.is_some()))
+        })
+        .collect();
+    // A name that no rule has selects the rules that the tables and queries of this name rely on.
+    let relied = kind == Some(checks::KIND) && name.is_some() && rules.is_empty();
+    let owners: Vec<&Arc<ProjectDeclarationOccurrence>> = (context.owners.iter())
         .filter(|owner| {
             module.is_none_or(|module| module_path(&context.modules, owner) == module)
-                && kind.is_none_or(|kind| owner.identity.declaration_kind.value() == kind)
+                && (relied
+                    || kind.is_none_or(|kind| owner.identity.declaration_kind.value() == kind))
                 && name.is_none_or(|name| *name == owner_name(&context.ast, owner))
         })
         .collect();
-    if owners.is_empty() {
+    if owners.is_empty() && rules.is_empty() {
         let error = input_error(
             "emission_selector",
             module
+                .filter(|_| kind != Some(checks::KIND))
                 .and_then(|module| {
                     _dependency_module(context.package_compilation.as_deref(), module)
                 })
@@ -2382,6 +3069,7 @@ fn emit_batch(
         let outcome = _emission_failure("INPUT_REJECTED", &context.diagnostics, &[error]);
         return failed(&outcome, false);
     }
+    let first_rule = owners.len();
     let mut items: Vec<_BatchItem> = Vec::new();
     let mut statuses = std::collections::BTreeSet::new();
     let mut item_bytes = 0;
@@ -2390,20 +3078,17 @@ fn emit_batch(
     entry(|| -> Result<(), _BatchStop> {
         // A failed check records no mark: each owner then fails it again as before.
         let _ = pietto_plan::_project::project_sql_plan::check_analysis_bundle(&context.bundle);
-        for (index, owner) in owners.into_iter().enumerate() {
-            let module = Value::Str(module_path(&context.modules, owner).clone());
-            let (owner_status, document) =
-                _emit_batch_owner(&context, owner, dialect, policy, rewrite_rules);
-            statuses.insert(owner_status);
+        let mut add = |(status, document), kind: &str, module: &PyStr, name: &str| {
+            statuses.insert(status);
             let item = _BatchItem {
                 document,
                 owner: canonical(&object(vec![
-                    ("kind", string(owner.identity.declaration_kind.value())),
-                    ("module", module),
-                    ("name", string(owner_name(&context.ast, owner))),
+                    ("kind", string(kind)),
+                    ("module", Value::Str(module.clone())),
+                    ("name", string(name)),
                 ]))
                 .map_err(_BatchStop::Unencodable)?,
-                path: canonical_bytes(&string(&_artifact_path(index))),
+                path: canonical_bytes(&string(&_artifact_path(items.len()))),
             };
             item_bytes += item.parts().iter().map(|part| part.len()).sum::<usize>()
                 + usize::from(!items.is_empty());
@@ -2412,6 +3097,29 @@ fn emit_batch(
                 return Err(_BatchStop::Limit);
             }
             items.push(item);
+            Ok(())
+        };
+        for owner in owners {
+            let emitted = if relied {
+                checks::relied(&context, owner, &catalog, dialect, policy, rewrite_rules)
+            } else {
+                _emit_batch_owner(&context, owner, dialect, policy, rewrite_rules)
+            };
+            add(
+                emitted,
+                owner.identity.declaration_kind.value(),
+                module_path(&context.modules, owner),
+                owner_name(&context.ast, owner),
+            )?;
+        }
+        let checks = checks::Checks::new(&context, rules.clone(), dialect, rewrite_rules);
+        for (index, rule) in rules.iter().enumerate() {
+            add(
+                checks.emit(index),
+                checks::KIND,
+                &rule.module,
+                &rule.rule.name,
+            )?;
         }
         Ok(())
     })?;
@@ -2429,15 +3137,28 @@ fn emit_batch(
     if !text {
         return Ok(result(code, data, String::new(), written));
     }
-    let (mut stdout, mut stderr) = (String::new(), String::new());
-    for item in &items {
+    let (mut stdout, mut stderr, mut notes) = (String::new(), String::new(), String::new());
+    for (index, item) in items.iter().enumerate() {
         let document = loads(&item.document);
         if py_str(at(&document, "status")) == "VERIFIED" {
             stdout.push_str(&_render_verified(&document, rewrite_rules));
+            if notes.is_empty() {
+                notes = check_notes(&document);
+            }
         } else {
+            // A blocker of an implied rule stands at the shape, which other sources may have.
+            let rule = index.checked_sub(first_rule).and_then(|at| rules.get(at));
+            if relied || rule.is_some() {
+                let owner = loads(&item.owner);
+                let member = |key| py_str(at(&owner, key));
+                let kind =
+                    rule.map_or_else(|| member("kind"), |rule| rule.rule.kind.value().into());
+                stderr += &rule_heading(&kind, &member("name"), "", &member("module"));
+            }
             stderr.push_str(&_render_failure(&document, Some(dialect)));
         }
     }
+    stderr.push_str(&notes);
     Ok(result(code, stdout.into_bytes(), stderr, written))
 }
 
@@ -2498,9 +3219,14 @@ fn ignorable(error: &std::io::Error) -> bool {
 }
 
 /// py: `_project/project_sql_emission_cli.py:1003`
-pub fn _validate_batch_output(output: &Path, python: Version) -> Option<Arc<InputError>> {
+/// `platform` is the message where no directory can be written.
+pub fn _validate_batch_output(
+    output: &Path,
+    python: Version,
+    platform: &str,
+) -> Option<Arc<InputError>> {
     if !pietto_cli_text::_batch_output::supported(python) {
-        return Some(input_error("batch_output_platform", BATCH_PLATFORM));
+        return Some(input_error("batch_output_platform", platform));
     }
     let output = pathlib(output);
     match stat_file_type(output, false) {
@@ -2544,7 +3270,10 @@ pub fn _protected_current(protected: &[(PathBuf, (u64, u128))]) -> bool {
         .all(|(path, expected)| identity(path).is_ok_and(|found| found == *expected))
 }
 
-pub(crate) const BATCH_PLATFORM: &str = "Safe batch directory output requires Windows with CPython 3.12.4 or later or a supported Linux filesystem; use stdout instead.";
+pub const BATCH_PLATFORM: &str = "Safe batch directory output requires Windows with CPython 3.12.4 or later or a supported Linux filesystem; use stdout instead.";
+
+/// [`BATCH_PLATFORM`] of a command that prints no other output.
+pub const DIRECTORY_PLATFORM: &str = "Safe directory output requires Windows with CPython 3.12.4 or later or a supported Linux filesystem; name a directory there.";
 
 /// Artifact `index`'s path in the batch directory: the manifest names it, the writer makes it.
 fn _artifact_path(index: usize) -> String {
@@ -2629,6 +3358,23 @@ pub fn _absent_owner(
     owners: &[Arc<ProjectDeclarationOccurrence>],
     compilation: Option<&ProjectPackageCompilation>,
 ) -> PyStr {
+    let names = owners
+        .iter()
+        .filter(|owner| {
+            module_path(modules, owner) == module && owner.identity.declaration_kind.value() == kind
+        })
+        .map(|owner| PyStr::from(owner_name(ast, owner)));
+    absent(modules, module, kind, names, compilation)
+}
+
+/// [`_absent_owner`], where `module` declares `names` of this kind.
+fn absent(
+    modules: &[Arc<ProjectLogicalModule>],
+    module: &PyStr,
+    kind: &str,
+    names: impl Iterator<Item = PyStr>,
+    compilation: Option<&ProjectPackageCompilation>,
+) -> PyStr {
     let paths: Vec<&PyStr> = modules
         .iter()
         .map(|current| &current.path)
@@ -2645,15 +3391,10 @@ pub fn _absent_owner(
         }
         return message;
     }
-    let names = owners
-        .iter()
-        .filter(|owner| {
-            module_path(modules, owner) == module && owner.identity.declaration_kind.value() == kind
-        })
-        .map(|owner| PyStr::from(owner_name(ast, owner)));
-    let plural = match kind {
-        "table" => "tables",
-        "query" => "queries",
+    let (kind, plural) = match kind {
+        "table" => (kind, "tables"),
+        "query" => (kind, "queries"),
+        checks::KIND => ("check, table or query", "checks, tables and queries"),
         _ => panic!("KeyError: {kind:?}"),
     };
     pycat!(
@@ -2709,9 +3450,12 @@ pub fn _usage(
 ///
 /// shortcut: `Path(argument).parts` with POSIX rules (`/` alone separates); a Windows build
 /// needs pathlib's drive and backslash rules here.
+///
+/// `dialect` is the target that the command names, for what a missing file needs.
 pub fn _read_contract(
     pinned_root: &ProjectPinnedRoot,
     argument: &PyStr,
+    dialect: Option<&str>,
 ) -> Result<(Vec<u8>, PathBuf, ProjectFilesystemState), Arc<InputError>> {
     // `Path(argument)`: on Windows `\\` separates too, and a drive or UNC share anchors.
     let path = PurePath::new(argument);
@@ -2782,6 +3526,15 @@ pub fn _read_contract(
         }
         Err(PathTrustError::OpenedFileChanged { .. }) => {
             return Err(fail("Emission contract file changed while being read."));
+        }
+        Err(PathTrustError::Os(error))
+            if error.kind() == std::io::ErrorKind::NotFound && argument.as_str().is_some() =>
+        {
+            let file = _escaped(argument);
+            return Err(fail(&format!(
+                "The project has no file {file}. For a first contract, {}.",
+                drafted_by(dialect, &file)
+            )));
         }
         Err(_) => {
             return Err(fail(
@@ -3060,8 +3813,11 @@ pub fn _records(label: &str, records: &[Value]) -> Vec<String> {
 }
 
 /// py: `_project/project_sql_emission_cli.py:1351`; a rule set other than `off` is echoed after
-/// the literal policy (the document holds no member for it).
+/// the literal policy (the document holds no member for it), but for the default.
 pub fn _render_verified(document: &Value, rewrite_rules: &str) -> String {
+    if is_str(at(document, "format"), checks::FORMAT) {
+        return render_checks(document);
+    }
     let (target, request) = (at(document, "target"), at(document, "request"));
     let owner = at(request, "owner");
     let records = |key: &str| _records(key, list(at(document, key)));
@@ -3078,17 +3834,28 @@ pub fn _render_verified(document: &Value, rewrite_rules: &str) -> String {
         ),
     ];
     lines.extend(_records("environment", list(at(target, "environment"))));
-    lines.push(format!(
-        "owner: {} {} {}",
-        _escape_text(&text(at(owner, "module"))),
-        _escape_text(&text(at(owner, "kind"))),
-        _escape_text(&text(at(owner, "name")))
-    ));
+    let member = |value: &Value, key: &str| _escape_text(&text(at(value, key)));
+    lines.push(if has(owner, "request") {
+        let model = at(owner, "model");
+        format!(
+            "owner: request {} model {} {}",
+            member(owner, "request"),
+            member(model, "module"),
+            member(model, "name")
+        )
+    } else {
+        format!(
+            "owner: {} {} {}",
+            member(owner, "module"),
+            member(owner, "kind"),
+            member(owner, "name")
+        )
+    });
     lines.push(format!(
         "literal_policy: {}",
         py_str(at(request, "literal_policy"))
     ));
-    if rewrite_rules != "off" {
+    if !matches!(rewrite_rules, "off" | DEFAULT_RULES) {
         lines.push(format!("rewrite_rules: {rewrite_rules}"));
     }
     lines.extend(_records("sources", list(at(request, "sources"))));
@@ -3107,6 +3874,14 @@ pub fn _render_verified(document: &Value, rewrite_rules: &str) -> String {
     lines.extend(records("columns"));
     lines.extend(records("requirements"));
     lines.extend(records("ranges"));
+    for key in ["measures", "grouping_sets"] {
+        if has(document, key) {
+            let text = crate::_project::project_sql_emission_suggestions::canonical_text(at(
+                document, key,
+            ));
+            lines.push(format!("{key}: {text}"));
+        }
+    }
     let diagnostics = list(at(document, "diagnostics"));
     lines.push(format!("diagnostics ({}):", diagnostics.len()));
     lines.extend(
@@ -3115,6 +3890,58 @@ pub fn _render_verified(document: &Value, rewrite_rules: &str) -> String {
             .map(|d| format!("  {}", _diagnostic_line(d))),
     );
     lines.join("\n") + "\n"
+}
+
+/// The project's diagnostics that a rule's document holds, which stand beside its SQL; empty for
+/// any other document, whose text holds its own.
+fn check_notes(document: &Value) -> String {
+    if !is_str(at(document, "format"), checks::FORMAT) {
+        return String::new();
+    }
+    (list(at(document, "diagnostics")).iter())
+        .map(|found| _diagnostic_line(found) + "\n")
+        .collect()
+}
+
+/// The heading of a rule, or of its `rows`, in a text: its kind and name, and its module.
+fn rule_heading(kind: &str, name: &str, rows: &str, module: &str) -> String {
+    let (name, module) = (_escape_text(name), _escape_text(module));
+    format!("-- {kind} {name}{rows}\n-- module: {module}\n")
+}
+
+/// The statements of a rule as SQL: a heading of comments and the statement, for its count and
+/// then for its rows.
+fn render_checks(document: &Value) -> String {
+    let mut text = String::new();
+    let owner = at(document, "owner");
+    for check in list(at(document, "checks")) {
+        let member = |key| py_str(at(check, key));
+        // A rule that a table or query relies on stands in the module of its one source.
+        let declared = match list(at(check, "sources")) {
+            [source, ..] if !is_str(at(owner, "kind"), checks::KIND) => source,
+            _ => owner,
+        };
+        let module = py_str(at(declared, "module"));
+        for (sql, sources, rows) in [
+            ("sql", "sources", ""),
+            ("rows_sql", "rows_sources", " rows"),
+        ] {
+            text += &rule_heading(&member("kind"), &member("name"), rows, &module);
+            for source in list(at(check, sources)) {
+                let member = |value, key| _escape_text(&py_str(at(value, key)));
+                let relation = at(source, "relation");
+                text += &format!(
+                    "-- source: {} {} ({}.{})\n",
+                    member(source, "module"),
+                    member(source, "name"),
+                    member(relation, "namespace"),
+                    member(relation, "name")
+                );
+            }
+            text += &format!("{};\n\n", py_str(at(check, sql)));
+        }
+    }
+    text
 }
 
 /// py: `_project/project_sql_emission_cli.py:1389`: errors and each blocker's serialized

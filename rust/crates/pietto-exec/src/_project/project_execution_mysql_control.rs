@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use pietto_drivers::Value as Native;
 use pietto_plan::_project::project_sql_plan::Raised;
 
-use crate::_project::project_execution_mysql::MySQLShared;
+use crate::_project::project_execution_mysql::{ANSWER, MySQLShared};
 use crate::_project::project_execution_mysql_context::EPOCH_SQL;
 use crate::_project::project_execution_mysql_native::{Channel, MySQLError, failure, text};
 
@@ -63,8 +63,6 @@ impl MySQLControl {
             .spawn(move || {
                 let _end = end;
                 Self::_run(&owner);
-                owner.flags().2 = true;
-                owner.signal.notify_all();
             })
             .map_err(|_| Raised::new("RuntimeError", "can't start new thread"))?;
         self.thread = Some(handle);
@@ -85,8 +83,20 @@ impl MySQLControl {
             if remaining <= 0.0 {
                 owner.cancel(true);
             }
-            if owner.is_set() {
-                Self::_interrupt(owner);
+            if let Some(since) = owner.cancelled() {
+                let interrupt = || {
+                    Self::_interrupt(owner);
+                    owner.flags().2 = true;
+                    owner.signal.notify_all();
+                };
+                std::thread::scope(|scope| {
+                    // The statements of the interrupt wait for the server too.
+                    let asking = std::thread::Builder::new().spawn_scoped(scope, interrupt);
+                    if asking.is_err() {
+                        interrupt();
+                    }
+                    owner.give_up(since, false);
+                });
                 return;
             }
             let wait = Duration::from_secs_f64(remaining.clamp(0.001, 0.05));
@@ -102,6 +112,7 @@ impl MySQLControl {
     /// Pin transition/release, not the blocked data call. Cancellation closes this attempt to
     /// every subsequent submission before inspecting its id.
     pub fn _interrupt(owner: &MySQLShared) {
+        // A statement on the control connection holds the gate until the server answers.
         let mut gate = owner.gate();
         let (session_id, epoch, active, socket, registered, transports) = {
             let s = owner.state();
@@ -124,7 +135,11 @@ impl MySQLControl {
         if !registered {
             return;
         }
-        if let (Some(control), Some(epoch), true) = (gate.as_mut(), epoch, transports) {
+        let lost = owner
+            .cancelled()
+            .is_none_or(|since| since.elapsed() >= ANSWER);
+        let control = gate.as_mut().filter(|_| !lost);
+        if let (Some(control), Some(epoch), true) = (control, epoch, transports) {
             let id = session_id.map_or(Native::None, |id| Native::Int(id.into()));
             match control.cursor(Some(2), Some(2)) {
                 Err(error) => owner.cleanup_error(failure(&error.into(), "cancel")),
@@ -162,26 +177,14 @@ impl MySQLControl {
         owner.event("owned_socket_shutdown", vec![id]);
     }
 
-    /// py: line 94
+    /// Waits for the statements of the interrupt, which `give_up` bounds.
     ///
     /// # Errors
-    /// `TimeoutError` `MYSQL_CONTROL_JOIN` when the thread is still alive after 10 seconds.
-    pub fn join(&mut self) -> Result<(), Raised> {
-        {
-            let mut flags = self.owner.flags();
-            flags.1 = true;
-            flags.0 = true;
-        }
-        self.owner.signal.notify_all();
-        let Some(handle) = &self.thread else {
-            return Ok(());
-        };
-        if std::thread::current().id() == handle.thread().id() {
-            return Ok(());
-        }
+    /// `TimeoutError` `MYSQL_CONTROL_JOIN` when they still run after 10 seconds.
+    pub fn interrupted(&self) -> Result<(), Raised> {
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut flags = self.owner.flags();
-        while !flags.2 {
+        while self.thread.is_some() && !flags.2 {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Err(Raised::new("TimeoutError", "MYSQL_CONTROL_JOIN"));
@@ -191,16 +194,26 @@ impl MySQLControl {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .0;
         }
-        drop(flags);
+        Ok(())
+    }
+
+    /// py: line 94
+    /// Ends the thread of an attempt that is closed.
+    pub fn join(&mut self) {
+        {
+            let mut flags = self.owner.flags();
+            flags.1 = true;
+            flags.0 = true;
+        }
+        self.owner.signal.notify_all();
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
-        Ok(())
     }
 
     /// `not self.thread.is_alive()`.
     #[must_use]
     pub fn joined(&self) -> bool {
-        self.thread.is_none() || self.owner.flags().2
+        self.thread.as_ref().is_none_or(JoinHandle::is_finished)
     }
 }

@@ -12,6 +12,7 @@
 )] // Python names kept (RS-6)
 
 pub mod _access;
+pub mod _check;
 pub mod _duckdb;
 pub mod _errors;
 pub mod _handle;
@@ -23,6 +24,8 @@ pub mod _publication;
 pub mod _query;
 #[cfg(unix)] // imports fcntl through the job store
 pub mod _r2;
+#[cfg(unix)] // imports fcntl through the job store
+mod _reason;
 pub mod _reference_sink;
 #[cfg(unix)] // imports fcntl through the job store
 pub mod _relay;
@@ -40,6 +43,11 @@ pub mod _workspace;
 
 /// py: `execution/__init__.py:107`
 pub const _COMPILER_OWNERS: &[(&str, &str)] = &[
+    ("CheckReport", "_check"),
+    ("CheckResult", "_check"),
+    ("CompiledChecks", "_check"),
+    ("check", "_check"),
+    ("compile_checks", "_check"),
     ("AttemptFailed", "_errors"),
     ("CompileRejected", "_errors"),
     ("ExecutionError", "_errors"),
@@ -49,6 +57,7 @@ pub const _COMPILER_OWNERS: &[(&str, &str)] = &[
     ("Outcome", "_handle"),
     ("ResultBatch", "_handle"),
     ("ResultHandle", "_handle"),
+    ("RowSecurity", "_handle"),
     ("UnclosedHandleWarning", "_handle"),
     ("execute", "_handle"),
     ("CompiledQuery", "_query"),

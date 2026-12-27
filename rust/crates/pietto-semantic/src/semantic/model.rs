@@ -172,6 +172,18 @@ pub struct DecimalPrecisionScale {
     pub scale: i64,
 }
 
+impl ValueType {
+    /// The digits of a column that holds this value: an `Int` column, that of a literal
+    /// included, is any `Int`.
+    #[must_use]
+    pub fn column_digits(&self) -> crate::semantic::decimal_types::Digits {
+        if self.resolved_type.name == "Int" {
+            return crate::semantic::decimal_types::Digits::default();
+        }
+        self.digits
+    }
+}
+
 /// py: `semantic/model.py:110`
 /// (`MappingProxyType(dict(values or {}))`: Rust's ownership already makes the copy read-only)
 pub fn _readonly_mapping<Key: Clone + std::hash::Hash + Eq, Value: Clone>(
@@ -381,6 +393,8 @@ pub struct SemanticModel {
         pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::FromClause>,
         crate::py::SourceDefOrTableDefOrQueryDef,
     >,
+    /// The set operations of a single file, by the source that stands for each.
+    pub set_inputs: crate::semantic::set_operations::SetSources,
     pub relation_row_schemas: indexmap::IndexMap<
         crate::py::TableDefOrQueryDef,
         std::sync::Arc<crate::semantic::model::RowSchema>,
@@ -423,6 +437,14 @@ pub struct SemanticModel {
         pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::AnyExpr>,
         std::sync::Arc<crate::semantic::model::AnyValueSemanticInfo>,
     >,
+    /// The keys that the proofs of each table and query rely on (a file's; a project keeps its
+    /// own).
+    pub reliances: indexmap::IndexMap<
+        crate::py::TableDefOrQueryDef,
+        Vec<crate::semantic::premises::Reliance<crate::semantic::premises::SourceKey>>,
+    >,
+    /// What the queries of a file read of its models.
+    pub model_reads: std::sync::Arc<crate::semantic::member_reads::ModelReads>,
 }
 impl SemanticModel {
     /// py: line 411 — the window-analysis invariants the constructor checks
@@ -514,7 +536,9 @@ impl SemanticModel {
         &self,
         expression: pietto_ast::ast_nodes::Expr,
     ) -> Option<crate::semantic::decimal_types::DecimalType> {
-        (self.expression_value_types.get(&expression))?.digits.0
+        (self.expression_value_types.get(&expression))
+            .filter(|value_type| value_type.resolved_type.name != "Int")
+            .and_then(|value_type| value_type.digits.0)
     }
     /// native: the digits each declared field of each source holds, by the source's name and
     /// the field's, which the IR does not carry: a `Decimal(p, s)` field, also through type
@@ -576,4 +600,6 @@ pub struct SemanticResult {
     pub model: std::sync::Arc<crate::semantic::model::SemanticModel>,
     pub diagnostics: Vec<std::sync::Arc<pietto_diag::errors::Diagnostic>>,
     pub script: Option<pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::Script>>,
+    /// The file's models without a refusal, in source order.
+    pub models: Vec<crate::semantic::models::ModelFact>,
 }

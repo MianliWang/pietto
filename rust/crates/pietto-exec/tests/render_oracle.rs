@@ -2,7 +2,8 @@
 //! original values of each artifact's last unit) rendered over every VERIFIED PostgreSQL/MySQL
 //! emission of every owner of pietto-emit's `verification_mutants.jsonl` projects and of
 //! `render_projects.jsonl` (`tools/exec1/render_projects.py`: original parameter uses, `now()`),
-//! plain, with a statement clock and in eight refusals, and `_Bytes(...).run()` (refinement
+//! plain, with a statement clock and in seven refusals (0.2.3 had an eighth, of a misspelled order
+//! direction, which `KeyOrder` cannot hold), and `_Bytes(...).run()` (refinement
 //! verification's byte recognizer) over each rendered native statement and six mutants of it;
 //! the oracle facts are
 //! `tools/exec1/dump_render.py` (191f0eed). SQL text, uses (domain, index, owner, value repr) and arguments, or the error.
@@ -21,11 +22,12 @@ use pietto_emit::_project::project_sql_emission_cli::{_emit_owner, _prepare_emis
 use pietto_emit::_project::project_sql_emission_inspection::{
     InspectionArtifact, InspectionColumn, InspectionRequest, inspect_project_sql_emission,
 };
-use pietto_emit::_project::project_sql_emission_rendering::{MysqlNeeds, mysql_hint, plans_again};
+use pietto_emit::_project::project_sql_emission_rendering::{MysqlNeeds, mysql_hint};
 use pietto_emit::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome;
 use pietto_emit::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery as Ast;
 use pietto_exec::_project::project_execution_binding_verification::UseOwner;
 use pietto_exec::_project::project_refinement::{existence_reads, refuse_block_reads};
+use pietto_exec::_project::project_refinement_order::KeyOrder;
 use pietto_exec::_project::project_refinement_rendering::{
     Arg, CTE, Expr, Join, NativeStatement, Order, ParameterUse, Relation, Select, SetQuery, Source,
     Statement, UseOwnerValue, conjunction, integer, null_equal, r#ref, render,
@@ -166,7 +168,7 @@ fn originals(
                     }),
                     Arg::Orders(vec![Arc::new(Order {
                         value: r#ref("t", "o"),
-                        direction: "desc".to_owned(),
+                        order: descending(true),
                     })]),
                     Arg::Bool(i % 3 == 0),
                 ],
@@ -178,8 +180,16 @@ fn originals(
     found
 }
 
+/// PostgreSQL's and MySQL's plain orders: these keys are never None.
+fn descending(descending: bool) -> KeyOrder {
+    KeyOrder {
+        descending,
+        nulls_first: false,
+        nullable: false,
+    }
+}
+
 struct Options {
-    direction: &'static str,
     join: &'static str,
     set_kind: &'static str,
     tag: &'static str,
@@ -192,7 +202,6 @@ struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
-            direction: "desc",
             join: "LEFT",
             set_kind: "UNION",
             tag: "Text",
@@ -293,10 +302,13 @@ fn statement(values: &[(String, Arc<Expr>)], o: Options) -> Arc<Statement> {
     ]));
     query.groups = vec![a.clone(), b.clone()];
     query.orders = vec![
-        Arc::new(Order::new(a.clone())),
+        Arc::new(Order {
+            value: a.clone(),
+            order: descending(false),
+        }),
         Arc::new(Order {
             value: b.clone(),
-            direction: o.direction.to_owned(),
+            order: descending(true),
         }),
     ];
     query.limit = Some(IntOrExpr::Expr(page(0, "Int", None, None, "page_limit")));
@@ -326,7 +338,6 @@ fn statement(values: &[(String, Arc<Expr>)], o: Options) -> Arc<Statement> {
     Arc::new(Statement {
         ctes: vec![Arc::new(cte)],
         query: Arc::new(query),
-        recursive: !values.is_empty() && values.len() % 2 == 1,
     })
 }
 
@@ -447,9 +458,9 @@ fn unpinned(sql: &[u8]) -> Vec<Vec<u8>> {
         let needs = MysqlNeeds {
             windows: false,
             sets,
-            again: plans_again(sql.as_bytes()),
+            ..MysqlNeeds::default()
         };
-        format!("{} ", mysql_hint(needs))
+        format!("{} ", mysql_hint(needs.read_in(sql.as_bytes())))
     };
     let (hint, other) = (&hint_of(sets), &hint_of(!sets));
     assert_eq!(sql.matches(hint).count(), 1, "{sql}");
@@ -636,14 +647,6 @@ fn render_matches_the_oracle() {
                 ("plain", Options::default(), false),
                 ("clock", Options::default(), true),
                 (
-                    "direction",
-                    Options {
-                        direction: "up",
-                        ..Default::default()
-                    },
-                    false,
-                ),
-                (
                     "join",
                     Options {
                         join: "OUTER",
@@ -722,5 +725,5 @@ fn render_matches_the_oracle() {
         failures.len(),
         failures[..failures.len().min(5)].join("\n")
     );
-    assert_eq!(cases, 2090); // 190 artifacts x (10 render cases + block reads)
+    assert_eq!(cases, 1900); // 190 artifacts x (9 render cases + block reads)
 }

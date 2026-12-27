@@ -40,7 +40,7 @@ def test_sum_and_avg_are_no_group_aggregates_not_scalar_functions() -> None:
 
     assert _errors(source) == []
     assert output_types(source, "paid_order_stats") == {
-        "revenue": ("Int", "nullable"),
+        "revenue": ("Int", "non_null"),
         "average": ("Float", "nullable"),
     }
 
@@ -108,10 +108,10 @@ def test_sum_and_avg_are_no_group_aggregates_not_scalar_functions() -> None:
         ),
         (
             SOURCE_PREFIX
-            + "table paid_order_stats:\n    from orders\n    select:\n        total = count() if True else 1\n",
+            + 'table paid_order_stats:\n    from orders\n    select:\n        total = count() if any(o.status == "x" for o in orders) else 1\n',
             (
                 "PIE-S2310",
-                "Aggregate composition requires scalar calls or arithmetic over direct aggregates, group keys and literals; invalid composition around count(); select the count() under a name in one query, then compute with that name in another that reads it with `from`",
+                "An output that computes over count() cannot hold `any(...)` over a relation; select the count() under a name in one query, then compute with that name in another that reads it with `from`",
             ),
         ),
         (
@@ -147,7 +147,7 @@ def test_sum_and_avg_are_no_group_aggregates_not_scalar_functions() -> None:
             (
                 "PIE-S2312",
                 "Aggregate projections cannot be mixed with non-aggregate "
-                "projections without GROUP BY; group by the other fields, or select only aggregates here and add the other columns, such as a constant, in another query that reads this one with `from`",
+                "projections without GROUP BY; group by the other fields, or select only aggregates here and add the other columns in another query that reads this one with `from`",
             ),
         ),
         (
@@ -181,7 +181,7 @@ def test_count_aggregate_diagnostics(
                 (
                     "PIE-S2106",
                     "`/` of two Int values truncates in SQL (`7 / 2` is 3, not 3.5); "
-                    "write `Float(x) / y` for a fractional result",
+                    "write `Float(x) / y`, or `Decimal(x) / y` except on SQLite, for a fractional result",
                 )
             ],
         ),

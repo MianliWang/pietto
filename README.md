@@ -70,12 +70,12 @@ pietto emit-sql shop.pietto --dialect postgres
 `check` validates the query. `emit-sql` prints SQL. Both work offline.
 
 The `left join` keeps customers without orders. `count(orders.id)` skips
-NULLs. With no amounts to sum, SQL returns `NULL`.
+NULLs. With no amounts to sum, the total is 0.
 
 | Customer | Orders in cents | `order_count` | `total_amount` |
 | --- | --- | ---: | ---: |
 | 1 | 1200, 800 | 2 | 2000 |
-| 2 | None | 0 | NULL |
+| 2 | None | 0 | 0 |
 
 [Try two mistakes](https://github.com/MianliWang/pietto/blob/main/examples/README.md#which-customers-should-stay)
 that drop customers or double-count credit.

@@ -606,9 +606,21 @@ fn signature_keys_end_in_result_type_and_nullability() {
     }
 }
 
-/// The closed builtins that `check` admits and no target lowers yet: no fact claims them, so a
-/// capability lookup finds them absent, as emission blocks them.
-const CHECK_ONLY: [&str; 2] = ["second", "microsecond"];
+/// The closed builtins that no fact claims, so a capability lookup finds them absent. Emission does
+/// not read the facts: each target's own renderer admits or refuses the calls.
+const CHECK_ONLY: [&str; 11] = [
+    "second",
+    "microsecond",
+    "microseconds",
+    "milliseconds",
+    "seconds",
+    "minutes",
+    "hours",
+    "days",
+    "weeks",
+    "total_seconds",
+    "local",
+];
 
 /// py: `test_scalar_function_facts_cover_the_closed_builtin_catalog`
 #[test]
@@ -647,6 +659,7 @@ fn scalar_function_facts_cover_the_closed_builtin_catalog() {
         ("Decimal", "sign", &["Int", "unknown"]),
         ("Decimal", "round", &["Decimal", "unknown"]),
         ("Decimal", "round", &["Int", "Decimal", "unknown"]),
+        ("Decimal", "round", &["Int", "Text", "Decimal", "unknown"]),
         ("Float", "round", &["Float", "unknown"]),
         ("Text", "date_trunc", &["Date", "Date", "unknown"]),
         ("Text", "date_trunc", &["Timestamp", "Timestamp", "unknown"]),
@@ -696,10 +709,10 @@ fn scalar_function_facts_cover_the_closed_builtin_catalog() {
         "matches",
         "lpad",
         "add_months",
-        "second",
-        "microsecond",
     ]
-    .into();
+    .into_iter()
+    .chain(CHECK_ONLY)
+    .collect();
     assert_eq!(builtins, catalog);
     assert!(
         actual
@@ -732,7 +745,7 @@ fn unary_operator_facts_are_exact() {
 /// py: `test_binary_operator_fact_is_exact`
 #[test]
 fn binary_operator_facts_are_exact() {
-    let rows: [(&str, &str, &str, &str); 29] = [
+    let rows: [(&str, &str, &str, &str); 35] = [
         ("Int", "+", "Int", "Int"),
         ("Int", "+", "Float", "Float"),
         ("Float", "+", "Int", "Float"),
@@ -754,10 +767,16 @@ fn binary_operator_facts_are_exact() {
         ("Decimal", "*", "Decimal", "Decimal"),
         ("Int", "%", "Int", "Int"),
         ("Float", "%", "Float", "Float"),
+        ("Decimal", "%", "Decimal", "Decimal"),
+        ("Decimal", "%", "Int", "Decimal"),
+        ("Int", "%", "Decimal", "Decimal"),
         ("Int", "/", "Int", "Int"),
         ("Int", "/", "Float", "Float"),
         ("Float", "/", "Int", "Float"),
         ("Float", "/", "Float", "Float"),
+        ("Decimal", "/", "Decimal", "Decimal"),
+        ("Decimal", "/", "Int", "Decimal"),
+        ("Int", "/", "Decimal", "Decimal"),
         ("Bool", "and", "Bool", "Bool"),
         ("Bool", "or", "Bool", "Bool"),
         ("Decimal", "*", "Int", "Decimal"),
@@ -908,7 +927,7 @@ fn like_and_matches_backend_ledgers_are_scoped() {
 /// py: `test_omitted_operator_family_remains_incomplete`
 #[test]
 fn omitted_operator_families_stay_incomplete() {
-    for (subject, operation) in [("Decimal", "/"), ("Text", "+")] {
+    for (subject, operation) in [("Bool", "/"), ("Text", "+")] {
         let key = expr(
             D::BinaryOperator,
             subject,

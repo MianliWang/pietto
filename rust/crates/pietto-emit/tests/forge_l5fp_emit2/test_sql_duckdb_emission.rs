@@ -15,13 +15,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use pietto_ast::ast_nodes::Ast;
 use pietto_emit::_project::project_duckdb_emission::{
-    _chain, _document, _labels, DuckDBArtifact, DuckDBEmission, prepare_duckdb_live_template,
-    verify_artifact,
+    _chain, _document, _labels, DuckDBArtifact, DuckDBEmission, DuckDBExecutionFacts,
+    execution_facts, prepare_duckdb_live_template, verify_artifact,
 };
 use pietto_emit::_project::project_duckdb_sql::{
-    DuckDBColumn, DuckDBComparison, DuckDBComputed, DuckDBJoin, DuckDBLimit, DuckDBLiteral,
-    DuckDBLogic, DuckDBNullTest, DuckDBOrderKey, DuckDBParameter, DuckDBRead, DuckDBSelect,
-    Predicate, RELATION, ast_rules_hold, render,
+    DecimalSum, DuckDBColumn, DuckDBComparison, DuckDBComputed, DuckDBJoin, DuckDBLimit,
+    DuckDBLiteral, DuckDBLogic, DuckDBNullTest, DuckDBOrderKey, DuckDBParameter, DuckDBRead,
+    DuckDBSelect, Predicate, RELATION, SumForm, ast_rules_hold, render,
 };
 use pietto_emit::_project::project_sql_emission_cli::{POLICIES, emit_project, serialize_emission};
 use pietto_emit::py::DuckDBReadOrDuckDBLiteralOrDuckDBParameter as Operand;
@@ -116,6 +116,7 @@ fn copy(a: &DuckDBArtifact) -> DuckDBArtifact {
         sql: a.sql.clone(),
         tokens: a.tokens.clone(),
         document: a.document.clone(),
+        proven: Default::default(),
     }
 }
 
@@ -226,12 +227,16 @@ fn column(field: i64, label: &str) -> Arc<DuckDBColumn> {
 
 fn select(columns: Vec<Arc<DuckDBColumn>>, r#where: Option<Predicate>) -> DuckDBSelect {
     DuckDBSelect {
+        early: true,
         stages: None,
         relation: RELATION.into(),
         columns,
         distinct: false,
         decimal_sums: Default::default(),
+        zero_sums: Default::default(),
         float_aggregates: Default::default(),
+        float_keys: Default::default(),
+        float_picks: Default::default(),
         r#where,
         group_by: Vec::new(),
         having: None,
@@ -334,8 +339,10 @@ fn distinct_tuples_order_keys_and_bounds_keep_their_structure() {
     query.order_by.push(Arc::new(DuckDBOrderKey {
         field: Some(1),
         descending: false,
+        nulls_first: false,
         function: None,
         extra_fields: vec![],
+        computed: None,
     }));
     assert!(holds(query.clone(), 2, &names));
     query.distinct = true;
@@ -390,7 +397,9 @@ fn uuid_parameters_keep_blob_operations_out_of_the_sql_tree() {
     let column = |op, kind| computed(vec![read(1), uuid()], op, kind, None, None);
     assert!(holds(column("!=", "Bool"), 2, &names));
     assert!(!holds(column("<", "Bool"), 2, &names));
-    assert!(!holds(column("coalesce", "UUID"), 2, &names));
+    assert!(holds(column("same_value", "Bool"), 2, &names));
+    assert!(holds(column("coalesce", "UUID"), 2, &names));
+    assert!(!holds(column("coalesce", "Text"), 2, &names));
     assert!(!holds(column("concat", "Text"), 2, &names));
     let predicate = |op| where_(comparison(uuid(), op, read(1)));
     assert!(holds(predicate("="), 2, &labels(&["id"])));
@@ -661,6 +670,31 @@ fn staged_emission_binds_the_exact_plan_and_token_origins() {
     edited.document = replace_once(&edited.document, b"row_number", b"dense_rank");
     assert!(!first.verifies(&edited));
     first.assert_binding_refused(edited);
+}
+
+/// The marks of a `Float` that stands for equal rows are the plan's: a key marked or unmarked is
+/// refused also where no calculation reads it, so that the SQL does not show the mark.
+#[test]
+fn the_marks_of_one_zero_bind_the_plan() {
+    let body = "    from orders\n    group by price\n    select price, n = count()\n";
+    let emitted = emit_with_body("literal_price", Some(body));
+    let ast = &emitted.artifact().ast;
+    assert_eq!((ast.float_keys.len(), ast.float_picks.len()), (1, 1));
+    let (keys, picks) = (ast.float_keys.clone(), ast.float_picks.clone());
+    for (float_keys, float_picks, shown) in [
+        (keys.clone(), picks.clone(), true),
+        (Default::default(), picks, true),
+        (keys, Default::default(), false),
+    ] {
+        let genuine = float_keys == ast.float_keys && float_picks == ast.float_picks;
+        let forged = emitted.rendered(DuckDBSelect {
+            float_keys,
+            float_picks,
+            ..(**ast).clone()
+        });
+        assert_eq!(forged.sql == emitted.artifact().sql, shown);
+        assert_eq!(emitted.verifies(&forged), genuine);
+    }
 }
 
 /// A stage read twice is fenced and one read once is not, and the stage that `where`
@@ -1010,10 +1044,12 @@ fn order_key(
     descending: Option<bool>,
 ) -> Arc<DuckDBOrderKey> {
     Arc::new(DuckDBOrderKey {
+        computed: None,
         extra_fields: Vec::new(),
         field: field.or(base.field),
         function: function.map_or_else(|| base.function.clone(), |f| f.map(Into::into)),
         descending: descending.unwrap_or(base.descending),
+        nulls_first: base.nulls_first,
     })
 }
 
@@ -1059,9 +1095,14 @@ fn test_a_forged_grouped_artifact_is_refused() {
     reversed_groups.reverse();
     let mut reversed_order = ast.order_by.clone();
     reversed_order.reverse();
+    let total = |scale| DecimalSum {
+        precision: 38,
+        scale,
+        form: SumForm::Own,
+    };
     // A plausible Decimal scale cannot turn the checked Int sum into a native one.
     let uncast = DuckDBSelect {
-        decimal_sums: [(1, 2)].into(),
+        decimal_sums: [(1, total(2))].into(),
         ..ast.clone()
     };
     assert!(holds(uncast.clone(), fields, &names));
@@ -1109,6 +1150,11 @@ fn test_a_forged_grouped_artifact_is_refused() {
             limit: None,
             ..ast.clone()
         },
+        // The zero of a Float that no rule of the plan asks to write as one.
+        DuckDBSelect {
+            float_picks: [0].into(),
+            ..ast.clone()
+        },
     ];
     for (index, select) in forged.into_iter().enumerate() {
         assert!(holds(select.clone(), fields, &names), "forgery {index}");
@@ -1119,11 +1165,11 @@ fn test_a_forged_grouped_artifact_is_refused() {
     }
     let broken = [
         DuckDBSelect {
-            decimal_sums: [(1, 39)].into(),
+            decimal_sums: [(1, total(39))].into(),
             ..ast.clone()
         },
         DuckDBSelect {
-            decimal_sums: [(2, 2)].into(),
+            decimal_sums: [(2, total(2))].into(),
             ..ast.clone()
         },
         DuckDBSelect {
@@ -1159,6 +1205,14 @@ fn test_a_forged_grouped_artifact_is_refused() {
             limit: Some(DuckDBLimit::Static(-1)),
             ..ast.clone()
         },
+        DuckDBSelect {
+            float_picks: [ast.columns.len()].into(),
+            ..ast.clone()
+        },
+        DuckDBSelect {
+            float_keys: [fields].into(),
+            ..ast.clone()
+        },
     ];
     for (index, select) in broken.into_iter().enumerate() {
         assert!(!holds(select, fields, &names), "broken {index}");
@@ -1170,13 +1224,55 @@ fn test_a_forged_grouped_artifact_is_refused() {
     };
     let id = labels(&["id"]);
     let key = |function: Option<&str>, descending| DuckDBOrderKey {
+        computed: None,
         extra_fields: Vec::new(),
         field: Some(0),
         function: function.map(Into::into),
         descending,
+        nulls_first: false,
     };
     assert!(!holds(ungrouped(key(Some("max"), false)), fields, &id));
     assert!(holds(ungrouped(key(None, true)), fields, &id));
+}
+
+/// The type and the form of each Decimal sum follow from the digits, the declared bounds and the
+/// rows of its field: a wide sum of both signs in DuckDB's own `sum`, or any other type, binds no
+/// plan, though the statement and its document agree with each other.
+#[test]
+fn a_forged_decimal_sum_is_refused() {
+    let emitted = emit("decimal_sums");
+    let ast = &*emitted.artifact().ast;
+    let sum = |precision, scale, form| DecimalSum {
+        precision,
+        scale,
+        form,
+    };
+    let proved = [
+        (1, sum(38, 2, SumForm::Signs(30))),
+        (2, sum(31, 2, SumForm::Own)),
+        (3, sum(38, 2, SumForm::Own)),
+    ];
+    assert_eq!(ast.decimal_sums, proved.into());
+    let forged = [
+        (1, sum(38, 2, SumForm::Own)),
+        (1, sum(38, 2, SumForm::Halves)),
+        (1, sum(38, 2, SumForm::Signs(38))),
+        (1, sum(38, 3, SumForm::Signs(30))),
+        (2, sum(38, 2, SumForm::Signs(38))),
+        (2, sum(38, 2, SumForm::Own)),
+        (2, sum(32, 2, SumForm::Own)),
+        (3, sum(38, 2, SumForm::Signs(38))),
+    ];
+    for (field, other) in forged {
+        let mut decimal_sums = ast.decimal_sums.clone();
+        decimal_sums.insert(field, other);
+        let forged = emitted.rendered(DuckDBSelect {
+            decimal_sums,
+            ..ast.clone()
+        });
+        assert!(!emitted.verifies(&forged), "{field}: {other:?}");
+        emitted.assert_binding_refused(forged);
+    }
 }
 
 /// tests/test_sql_duckdb_emission.py::test_a_read_whose_ports_do_not_carry_its_fields_chains_nothing
@@ -1187,7 +1283,7 @@ fn test_a_forged_grouped_artifact_is_refused() {
 fn test_a_read_whose_ports_do_not_carry_its_fields_chains_nothing() {
     let emitted = emit("twin_joined");
     let plan = emitted.plan();
-    assert!(_chain(&plan).is_some());
+    assert!(_chain(&emitted.ast, &plan).is_some());
     let [first, read] = plan.join_inputs.as_slice() else {
         panic!("two join inputs")
     };
@@ -1221,7 +1317,7 @@ fn test_a_read_whose_ports_do_not_carry_its_fields_chains_nothing() {
         ),
     ];
     for (index, forged) in forged.iter().enumerate() {
-        assert!(_chain(forged).is_none(), "forgery {index}");
+        assert!(_chain(&emitted.ast, forged).is_none(), "forgery {index}");
     }
 }
 
@@ -1262,7 +1358,6 @@ impl Graft for ProjectSQLJoinPort {
 /// (`stage2/prep/mutgap-core3/dump_duckdb_facts.py` -> `duckdb_execution_facts.json`).
 #[test]
 fn execution_facts_match_the_oracle() {
-    use pietto_emit::_project::project_duckdb_emission::execution_facts;
     type Column = (String, String, bool, Option<(i64, i64)>);
     let columns = |items: &[Column]| -> String {
         (items.iter())
@@ -1284,11 +1379,7 @@ fn execution_facts_match_the_oracle() {
     for (case, want) in cases {
         let Key::Str(case) = case else { panic!("case") };
         let case = case.as_str().expect("UTF-8");
-        let emitted = emit(case);
-        let template = prepare_duckdb_live_template(&emitted.ast, &emitted.outcome, &[])
-            .expect("a live template")
-            .expect("VERIFIED");
-        let facts = execution_facts(&emitted.ast, &template).expect("the facts");
+        let facts = facts(&emit(case));
         let placeholders: Vec<String> = facts.placeholders.iter().map(i64::to_string).collect();
         let got = [
             columns(&facts.result),
@@ -1300,19 +1391,126 @@ fn execution_facts_match_the_oracle() {
     }
 }
 
-/// The sources of a joined aggregate carry each declared key's positions, which the runtime
-/// key check reads: the 0.2.3 oracle gives `orders` none and `customers` `((0,),)`
-/// (`stage2/prep/mutgap-core4/probe_duckdb_keys.py`, variant g2).
-#[test]
-fn execution_facts_carry_the_declared_keys_of_a_joined_aggregates_sources() {
-    use pietto_emit::_project::project_duckdb_emission::execution_facts;
-    let emitted = emit("joined_aggregate");
+/// `execution_facts` of an emission's live template.
+fn facts(emitted: &Emitted) -> Arc<DuckDBExecutionFacts> {
     let template = prepare_duckdb_live_template(&emitted.ast, &emitted.outcome, &[])
         .expect("a live template")
         .expect("VERIFIED");
-    let facts = execution_facts(&emitted.ast, &template).expect("the facts");
-    let got: Vec<(&str, &[Vec<i64>])> = (facts.sources.iter())
-        .map(|source| (source.key.as_str(), source.unique.as_slice()))
+    execution_facts(&emitted.ast, &template).expect("the facts")
+}
+
+/// The numbers k of the columns `"c<k>"` that `sql` names, in order and once each.
+fn captured(sql: &str) -> Vec<i64> {
+    let numbers: std::collections::BTreeSet<i64> = (sql.split('"'))
+        .filter_map(|name| name.strip_prefix('c')?.parse().ok())
         .collect();
-    assert_eq!(got, [("orders", &[][..]), ("customers", &[vec![0]][..])]);
+    numbers.into_iter().collect()
+}
+
+/// Each source's facts hold the fields that the statement reads and no other, whether the SQL
+/// has one stage or several: their numbers are those of the captured columns that it names.
+#[test]
+fn execution_facts_hold_the_fields_that_the_statement_reads() {
+    /// A case, the body that replaces its query's, and the fields read of each source.
+    type Body = (
+        &'static str,
+        Option<&'static str>,
+        &'static [&'static [&'static str]],
+    );
+    let bodies: [Body; 9] = [
+        (
+            "joined",
+            None,
+            &[&["id", "amount", "note"], &["id", "name"], &["id", "rate"]],
+        ),
+        ("verified", None, &[&["id", "amount", "price"]]),
+        (
+            "literal_amount",
+            Some("    from orders\n    select note\n"),
+            &[&["note"]],
+        ),
+        (
+            "literal_amount",
+            Some("    from orders\n    select n = count()\n"),
+            &[&[]],
+        ),
+        (
+            "literal_amount",
+            Some(
+                "    from wide\n    select id\n\ntable wide:\n    from orders\n    where ok\n    select id, note, price\n",
+            ),
+            &[&["id", "ok"]],
+        ),
+        (
+            "literal_amount",
+            Some(
+                "    from wide\n    select n = count()\n\ntable wide:\n    from orders\n    select id, note\n",
+            ),
+            &[&[]],
+        ),
+        (
+            "literal_amount",
+            Some(
+                "    from wide\n    select n = count()\n\ntable wide:\n    from orders\n    select distinct ok, note\n",
+            ),
+            &[&["note", "ok"]],
+        ),
+        (
+            "literal_amount",
+            Some(
+                "    from top\n    select id\n\ntable top:\n    from orders\n    select id, note\n    order by price, id\n    limit 2\n",
+            ),
+            &[&["id", "price"]],
+        ),
+        (
+            "literal_amount",
+            Some(
+                "    from both\n    select id\n\ntable both:\n    union all one, one\n\ntable one:\n    from orders\n    select id, amount\n",
+            ),
+            &[&["id"]],
+        ),
+    ];
+    for (case, body, want) in bodies {
+        let emitted = emit_with_body(case, body);
+        let sql = String::from_utf8(emitted.artifact().sql.clone()).expect("UTF-8");
+        let facts = facts(&emitted);
+        let columns: Vec<Vec<&str>> = (facts.sources.iter())
+            .map(|source| source.fields.iter().map(|f| f.column.as_str()).collect())
+            .collect();
+        assert_eq!(columns, want, "{sql}");
+        // The order of a limit relies on the key that ends it.
+        let keys: Vec<_> = facts.sources.iter().flat_map(|s| &s.unique).collect();
+        let id = vec![facts.sources[0].fields.first().map_or(-1, |f| f.number)];
+        let relied = if sql.contains(" LIMIT ") {
+            vec![&id]
+        } else {
+            vec![]
+        };
+        assert_eq!(keys, relied, "{sql}");
+        let numbers: Vec<i64> = (facts.sources.iter())
+            .flat_map(|source| source.fields.iter().map(|f| f.number))
+            .collect();
+        assert_eq!(numbers, captured(&sql), "{sql}");
+    }
+}
+
+/// A source carries the declared keys on which the statement relies, which the runtime key
+/// check reads, as their fields' numbers: `customers.id` follows the five declared fields of
+/// `orders`. `count()` counts the joined rows themselves, so it relies on none.
+#[test]
+fn execution_facts_carry_the_keys_on_which_the_statement_relies() {
+    let body = "    from orders\n    inner join customers on orders.amount == customers.id\n    select n = ";
+    let relied: [(&str, &[Vec<i64>]); 2] = [("count(orders.id)", &[vec![5]]), ("count()", &[])];
+    for (aggregate, customers) in relied {
+        let emitted = emit_with_body("twin_joined", Some(&format!("{body}{aggregate}\n")));
+        let facts = facts(&emitted);
+        let got: Vec<(&str, &[Vec<i64>])> = (facts.sources.iter())
+            .map(|source| (source.key.as_str(), source.unique.as_slice()))
+            .collect();
+        assert_eq!(
+            got,
+            [("orders", &[][..]), ("customers", customers)],
+            "{aggregate}"
+        );
+    }
 }

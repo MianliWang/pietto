@@ -83,6 +83,7 @@ fn _verify_sql_ast(
     let mut available: HashMap<*const Ref, &Arc<SQLCTE>> = HashMap::new();
     let mut provenance: HashMap<*const Ref, ColumnProvenance> = HashMap::new();
     let mut expressions_seen: Vec<ProjectSQLExpression> = Vec::new();
+    let repeated = OnceCell::new();
     let mut symbols: Vec<*const SQLSymbol> = Vec::new();
     let mut value_nodes: Vec<ValueNode> = Vec::new();
     let mut nodes = 0usize;
@@ -228,6 +229,7 @@ fn _verify_sql_ast(
                         None,
                         &mut expressions_seen,
                         &mut value_nodes,
+                        &repeated,
                     )?
                 {
                     return Ok(false);
@@ -500,149 +502,192 @@ fn _verify_sql_bytes(
         return Ok(false);
     }
     let family = request.family.as_str();
+    if !left_out::select_columns_alone(select, SQLSelect::written(select))
+        || !names::resolve(family == "mysql", &rendered.sql)
+    {
+        return Ok(false);
+    }
     let plan = request.plan().map_err(|_| "ValueError")?;
     let scope = RenderSubject::Scope(plan.scope.clone());
     let mut tokens = Tokens::new(request, rendered);
-    let select_body = |tokens: &mut Tokens<'_>,
-                       body: &SQLSelect,
-                       owner: &RenderSubject|
-     -> Check<()> {
-        let scan = &body.scan;
-        let (scan_use, scan_symbol) = match scan {
-            Scanned::SQLScan(s) => (&s.r#use, &s.symbol),
-            Scanned::SQLNamedUse(s) => (&s.r#use, &s.symbol),
-        };
-        tokens.take("syntax", "select", owner, Some("SELECT "), false)?;
-        if family == "mysql"
-            && matches!(owner, RenderSubject::Scope(_))
-            && tokens.statement_hint(owner)? != MysqlNeeds::default()
-        {
-            return Err("ValueError: SQL token");
-        }
-        for (position, column) in body.columns.iter().enumerate() {
-            let (projection, export, label, symbol) = match column {
-                C::SQLColumn(c) => (&c.projection, &c.export, &c.label, &c.symbol),
-                C::SQLLiteralColumn(c) => (&c.projection, &c.export, &c.label, &c.symbol),
+    // PostgreSQL's `char(n)` column is read as text, without its padding, and MySQL's TIMESTAMP as
+    // a DATETIME. Each target gives a label as a text.
+    let source_cast = |cast: ReadCast<'_>| {
+        Some(match cast {
+            // `decimal_open` reads its text.
+            ReadCast::Digits(..) => return None,
+            // An integer has the type of its column in a result.
+            ReadCast::Signed | ReadCast::Checked => return None,
+            ReadCast::Time => ["timestamp_open", "timestamp_close", " AS DATETIME(6))"],
+            ReadCast::Text => ["char_text_open", "char_text_close", " AS pg_catalog.text)"],
+            ReadCast::Label if family == "mysql" => [
+                "enum_label_open",
+                "enum_label_close",
+                " AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_0900_bin",
+            ],
+            ReadCast::Label => [
+                "enum_label_open",
+                "enum_label_close",
+                " AS pg_catalog.text)",
+            ],
+        })
+    };
+    let select_body =
+        |tokens: &mut Tokens<'_>, body: &SQLSelect, owner: &RenderSubject| -> Check<()> {
+            let scan = &body.scan;
+            let (scan_use, scan_symbol) = match scan {
+                Scanned::SQLScan(s) => (&s.r#use, &s.symbol),
+                Scanned::SQLNamedUse(s) => (&s.r#use, &s.symbol),
             };
-            let projection_ref = RenderSubject::from(&projection.r#ref);
-            if position > 0 {
-                tokens.take("syntax", "separator", &projection_ref, Some(", "), false)?;
+            tokens.take("syntax", "select", owner, Some("SELECT "), false)?;
+            if family == "mysql"
+                && matches!(owner, RenderSubject::Scope(_))
+                && tokens.statement_hint(owner)? != MysqlNeeds::default()
+            {
+                return Err("ValueError: SQL token");
             }
-            match column {
-                C::SQLLiteralColumn(c) if c.value.is_some() => {
-                    tokens.scalar(ast, family, c.value.as_ref().expect("checked"))?;
+            for (position, column) in body.columns.iter().enumerate() {
+                let (projection, export, label, symbol) = match column {
+                    C::SQLColumn(c) => (&c.projection, &c.export, &c.label, &c.symbol),
+                    C::SQLLiteralColumn(c) => (&c.projection, &c.export, &c.label, &c.symbol),
+                };
+                let projection_ref = RenderSubject::from(&projection.r#ref);
+                if position > 0 {
+                    tokens.take("syntax", "separator", &projection_ref, Some(", "), false)?;
                 }
-                _ => {
-                    let (input_port, port) = match column {
-                        C::SQLLiteralColumn(c) => {
-                            let producer = c
-                                .producer
-                                .as_ref()
-                                .ok_or("ValueError: literal terminal link missing")?;
-                            (
-                                producer.input_port.project().r#ref.clone(),
-                                crate::_project::project_sql_emission_ast::terminal_ref(
-                                    &producer.terminal,
-                                )
-                                .clone(),
-                            )
-                        }
-                        C::SQLColumn(c) => (
-                            c.input_port.r#ref.clone(),
-                            match scan {
-                                Scanned::SQLScan(_) => c.source_port.r#ref.clone(),
-                                Scanned::SQLNamedUse(_) => {
+                match column {
+                    C::SQLLiteralColumn(c) if c.value.is_some() => {
+                        tokens.scalar(ast, family, c.value.as_ref().expect("checked"))?;
+                    }
+                    _ => {
+                        let (input_port, port) = match column {
+                            C::SQLLiteralColumn(c) => {
+                                let producer = c
+                                    .producer
+                                    .as_ref()
+                                    .ok_or("ValueError: literal terminal link missing")?;
+                                (
+                                    producer.input_port.project().r#ref.clone(),
                                     crate::_project::project_sql_emission_ast::terminal_ref(
-                                        &c.producer.terminal,
+                                        &producer.terminal,
                                     )
-                                    .clone()
-                                }
-                            },
-                        ),
-                    };
-                    // A source's `char(n)` column is read as text, without its padding.
-                    let char = matches!((column, scan), (C::SQLColumn(c), Scanned::SQLScan(_))
-                            if rows::char_field(&c.source_field));
-                    if char {
-                        let open = Some("CAST(");
-                        tokens.take("syntax", "char_text_open", &projection_ref, open, false)?;
-                    }
-                    tokens.take(
-                        "identifier",
-                        "column_scope",
-                        &RenderSubject::from(&input_port),
-                        Some(&scan_symbol.name),
-                        true,
-                    )?;
-                    tokens.take("syntax", "qualifier", &projection_ref, Some("."), false)?;
-                    tokens.take(
-                        "identifier",
-                        "column",
-                        &RenderSubject::from(&port),
-                        Some(&symbol.name),
-                        true,
-                    )?;
-                    if char {
-                        let close = Some(" AS pg_catalog.text)");
-                        tokens.take("syntax", "char_text_close", &projection_ref, close, false)?;
+                                    .clone(),
+                                )
+                            }
+                            C::SQLColumn(c) => (
+                                c.input_port.r#ref.clone(),
+                                match scan {
+                                    Scanned::SQLScan(_) => c.source_port.r#ref.clone(),
+                                    Scanned::SQLNamedUse(_) => {
+                                        crate::_project::project_sql_emission_ast::terminal_ref(
+                                            &c.producer.terminal,
+                                        )
+                                        .clone()
+                                    }
+                                },
+                            ),
+                        };
+                        let cast = match (column, scan) {
+                            (C::SQLColumn(c), Scanned::SQLScan(_)) => {
+                                let kind = rows::declared_storage(&c.source_field);
+                                (kind.as_deref() == Some("pg_enum"))
+                                    .then_some(ReadCast::Label)
+                                    .or(rows::char_field(&c.source_field))
+                            }
+                            _ => None,
+                        };
+                        let opened = match cast {
+                            Some(ReadCast::Digits(field, digits)) => {
+                                Some((tokens.decimal_open(&projection_ref)?, field, digits))
+                            }
+                            _ => None,
+                        };
+                        let cast = cast.and_then(source_cast);
+                        if let Some([open, ..]) = cast {
+                            tokens.take("syntax", open, &projection_ref, Some("CAST("), false)?;
+                        }
+                        tokens.take(
+                            "identifier",
+                            "column_scope",
+                            &RenderSubject::from(&input_port),
+                            Some(&scan_symbol.name),
+                            true,
+                        )?;
+                        tokens.take("syntax", "qualifier", &projection_ref, Some("."), false)?;
+                        tokens.take(
+                            "identifier",
+                            "column",
+                            &RenderSubject::from(&port),
+                            Some(&symbol.name),
+                            true,
+                        )?;
+                        if let Some((opened, field, digits)) = opened {
+                            let of = rows::decimal_site(&request.sources, field)
+                                .ok_or("numeric source")?;
+                            let digits = (digits.precision, digits.scale);
+                            tokens.decimal_close(&opened, digits, of, &projection_ref)?;
+                        }
+                        if let Some([_, role, close]) = cast {
+                            tokens.take("syntax", role, &projection_ref, Some(close), false)?;
+                        }
                     }
                 }
+                tokens.take("syntax", "alias", &projection_ref, Some(" AS "), false)?;
+                tokens.take(
+                    "identifier",
+                    "label",
+                    &RenderSubject::from(&export.r#ref),
+                    Some(label),
+                    true,
+                )?;
             }
-            tokens.take("syntax", "alias", &projection_ref, Some(" AS "), false)?;
+            match scan {
+                Scanned::SQLScan(scanned) => {
+                    let reference = RenderSubject::from(&scanned.source.r#ref);
+                    tokens.take("syntax", "from", &reference, Some(" FROM "), false)?;
+                    tokens.take(
+                        "identifier",
+                        "namespace",
+                        &reference,
+                        Some(&scanned.realization.namespace),
+                        true,
+                    )?;
+                    tokens.take("syntax", "qualifier", &reference, Some("."), false)?;
+                    tokens.take(
+                        "identifier",
+                        "relation",
+                        &reference,
+                        Some(&scanned.realization.name),
+                        true,
+                    )?;
+                }
+                Scanned::SQLNamedUse(named) => {
+                    let reference = RenderSubject::from(&named.cte.definition.original.r#ref);
+                    tokens.take("syntax", "from", &reference, Some(" FROM "), false)?;
+                    tokens.take(
+                        "identifier",
+                        "cte_reference",
+                        &reference,
+                        Some(&named.cte.symbol.name),
+                        true,
+                    )?;
+                }
+            }
+            let use_ref = RenderSubject::from(&scan_use.r#ref);
+            tokens.take("syntax", "alias", &use_ref, Some(" AS "), false)?;
             tokens.take(
                 "identifier",
-                "label",
-                &RenderSubject::from(&export.r#ref),
-                Some(label),
+                "relation_scope",
+                &use_ref,
+                Some(&scan_symbol.name),
                 true,
             )?;
-        }
-        match scan {
-            Scanned::SQLScan(scanned) => {
-                let reference = RenderSubject::from(&scanned.source.r#ref);
-                tokens.take("syntax", "from", &reference, Some(" FROM "), false)?;
-                tokens.take(
-                    "identifier",
-                    "namespace",
-                    &reference,
-                    Some(&scanned.realization.namespace),
-                    true,
-                )?;
-                tokens.take("syntax", "qualifier", &reference, Some("."), false)?;
-                tokens.take(
-                    "identifier",
-                    "relation",
-                    &reference,
-                    Some(&scanned.realization.name),
-                    true,
-                )?;
-            }
-            Scanned::SQLNamedUse(named) => {
-                let reference = RenderSubject::from(&named.cte.definition.original.r#ref);
-                tokens.take("syntax", "from", &reference, Some(" FROM "), false)?;
-                tokens.take(
-                    "identifier",
-                    "cte_reference",
-                    &reference,
-                    Some(&named.cte.symbol.name),
-                    true,
-                )?;
-            }
-        }
-        let use_ref = RenderSubject::from(&scan_use.r#ref);
-        tokens.take("syntax", "alias", &use_ref, Some(" AS "), false)?;
-        tokens.take(
-            "identifier",
-            "relation_scope",
-            &use_ref,
-            Some(&scan_symbol.name),
-            true,
-        )?;
-        Ok(())
-    };
-    if !select.ctes.is_empty() {
+            Ok(())
+        };
+    let written = SQLSelect::written(select);
+    if !written.ctes.is_empty() {
         tokens.take("syntax", "with", &scope, Some("WITH "), false)?;
-        for (i, cte) in select.ctes.iter().enumerate() {
+        for (i, cte) in written.ctes.iter().enumerate() {
             let reference = RenderSubject::from(&cte.definition.original.r#ref);
             if i > 0 {
                 tokens.take("syntax", "cte_separator", &reference, Some(", "), false)?;
@@ -654,21 +699,17 @@ fn _verify_sql_bytes(
                 Some(&cte.symbol.name),
                 true,
             )?;
-            tokens.take("syntax", "cte_columns_open", &reference, Some(" ("), false)?;
-            for (j, symbol) in cte.columns.iter().enumerate() {
-                let binding = RenderSubject::from(&symbol.binding);
-                if j > 0 {
-                    tokens.take("syntax", "terminal_separator", &binding, Some(", "), false)?;
-                }
-                tokens.take(
-                    "identifier",
-                    "terminal_column",
-                    &binding,
-                    Some(&symbol.name),
-                    true,
-                )?;
+            // The SELECT of each CTE gives its columns the names that the readers use.
+            if cte.columns.len() != cte.body.columns.len()
+                || !(cte.columns.iter().zip(&cte.body.columns)).all(|(symbol, column)| match column
+                {
+                    C::SQLColumn(c) => symbol.name == c.label,
+                    C::SQLLiteralColumn(c) => symbol.name == c.label,
+                })
+            {
+                return Ok(false);
             }
-            tokens.take("syntax", "cte_body_open", &reference, Some(") AS ("), false)?;
+            tokens.take("syntax", "cte_body_open", &reference, Some(" AS ("), false)?;
             select_body(&mut tokens, &cte.body, &reference)?;
             tokens.take("syntax", "cte_body_close", &reference, Some(")"), false)?;
         }
@@ -680,7 +721,7 @@ fn _verify_sql_bytes(
             false,
         )?;
     }
-    select_body(&mut tokens, select, &scope)?;
+    select_body(&mut tokens, written, &scope)?;
     Ok(tokens.finished() && tokens.ranges_match(rendered))
 }
 
@@ -692,7 +733,7 @@ pub fn verify_requirements(
     original: &[OriginalRequirement],
     generated: &[GeneratedRequirement],
 ) -> Check<bool> {
-    use crate::_project::project_sql_emission_ast::{Subject, applicable_premises};
+    use crate::_project::project_sql_emission_ast::{SQLSelect, Subject, applicable_premises};
     use crate::_project::project_sql_emission_contract::{Premise, PremiseScope};
     use crate::py::{
         SQLColumnOrSQLLiteralColumn as C, SQLScanOrSQLNamedUse as Scanned,
@@ -743,7 +784,8 @@ pub fn verify_requirements(
     };
     let naming = statement(&["identifier_case"]);
     let mut expected: Vec<(&str, Subject, &str, Vec<Arc<Premise>>)> = Vec::new();
-    for cte in &select.ctes {
+    let written = SQLSelect::written(select);
+    for cte in &written.ctes {
         expected.push((
             "cte_definition",
             (&cte.definition.original.r#ref).into(),
@@ -759,12 +801,7 @@ pub fn verify_requirements(
             ));
         }
     }
-    for body in select
-        .ctes
-        .iter()
-        .map(|cte| &cte.body)
-        .chain(std::iter::once(select))
-    {
+    for body in (written.ctes.iter().map(|cte| &cte.body)).chain([written]) {
         match &body.scan {
             Scanned::SQLScan(scan) => {
                 let owner = &scan.realization.owner;

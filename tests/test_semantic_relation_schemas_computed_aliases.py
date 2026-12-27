@@ -55,9 +55,9 @@ def test_mixed_relation_chain_preserves_semantic_and_ir_row_schema() -> None:
     assert _schema_facts(source, "final") == [
         ("id", "UUID", "builtin", "non_null"),
         ("output_label", "Text", "builtin", "nullable"),
-        ("next_value", "Int", "builtin", "unknown"),
-        ("score", "Float", "builtin", "unknown"),
-        ("active_value", "Bool", "builtin", "unknown"),
+        ("next_value", "Int", "builtin", "non_null"),
+        ("score", "Float", "builtin", "nullable"),
+        ("active_value", "Bool", "builtin", "non_null"),
         ("negative_count", "Int", "builtin", "non_null"),
     ]
     sql = emitted_sql(source)
@@ -213,7 +213,7 @@ def test_relationship_metadata_remains_outside_schema_ir_and_sql_behavior() -> N
     ]
     assert _schema_facts(source, "selected") == [
         ("id", "UUID", "builtin", "non_null"),
-        ("value", "Int", "builtin", "unknown"),
+        ("value", "Int", "builtin", "non_null"),
     ]
     assert emitted_sql(source)["selected"] == (
         "SELECT\n"

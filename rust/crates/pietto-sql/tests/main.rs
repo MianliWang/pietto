@@ -3,9 +3,13 @@
 //! its own `mod` declarations resolve as they did at a crate root.
 #![forbid(clippy::disallowed_types, clippy::disallowed_methods)]
 
+#[path = "../../pietto-emit/tests/forge/recorded_orders.rs"]
+mod recorded_orders;
 #[path = "../../pietto-ast/tests/thread_hook.rs"]
 mod thread_hook;
 
+#[path = "check_shapes.rs"]
+mod check_shapes;
 #[path = "forge_l5fp_emit1.rs"]
 mod forge_l5fp_emit1;
 #[path = "forge_l5fp_emit2.rs"]
@@ -16,6 +20,8 @@ mod forge_l5fp_front1;
 mod forge_l5fp_qbir2;
 #[path = "forge_l5fx_front.rs"]
 mod forge_l5fx_front;
+#[path = "grouping_sets.rs"]
+mod grouping_sets;
 #[path = "literals.rs"]
 mod literals;
 #[path = "mysql_ctes.rs"]

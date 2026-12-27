@@ -1,0 +1,22 @@
+from "binding.pietto" import source orders, source lineitem
+from "types.pietto" import relationship LineOrder
+
+query t12_lines:
+    from lineitem
+    let o = orders
+    inner join o on LineOrder(lineitem, o)
+    where:
+        lineitem.l_shipmode in ("MAIL", "SHIP")
+        lineitem.l_commitdate < lineitem.l_receiptdate
+        lineitem.l_shipdate < lineitem.l_commitdate
+        "1994-01-01" <= lineitem.l_receiptdate < "1995-01-01"
+    select l_shipmode = lineitem.l_shipmode, prio = o.o_orderpriority
+
+query t12:
+    from t12_lines
+    group by l_shipmode
+    select:
+        l_shipmode
+        high_line_count = sum(1 for x in group if x.prio in ("1-URGENT", "2-HIGH"))
+        low_line_count = sum(1 for x in group if x.prio not in ("1-URGENT", "2-HIGH"))
+    order by l_shipmode

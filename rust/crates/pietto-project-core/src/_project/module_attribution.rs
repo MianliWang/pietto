@@ -18,7 +18,8 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 use pietto_ast::ast_nodes::{
-    Ast, Definition, Expr, FieldDef, FromClause, Id, LetClause, SelectItem, SourceDef, TypeExpr,
+    Ast, Definition, Expr, FieldDef, FromClause, Id, LetClause, SelectItem, ShapeDef, SourceDef,
+    TypeExpr,
 };
 use pietto_diag::errors::Diagnostic;
 use pietto_project_base::_project::project_compiled_schema::{
@@ -56,7 +57,7 @@ use crate::_project::module_resolution::{
     _build_project_type_source_resolution_set, _dependency_first_vertices,
     ProjectModuleSourceShapeReference, ProjectModuleTypeReference, ProjectModuleTypeReferenceRole,
     ProjectResolvedModuleTypeReference, ProjectResolvedNominalSymbol,
-    ProjectTypeSourceResolutionSet,
+    ProjectTypeSourceResolutionSet, shape_fields, shape_type_at,
 };
 use crate::_project::module_semantic_fact_preservation::{
     ProjectModuleRelationSemanticFacts, ProjectModuleSemanticFactSet,
@@ -437,13 +438,14 @@ pub struct ProjectModuleReferenceAttribution {
 }
 py_eq!(ProjectModuleReferenceAttribution; hash; identity);
 impl ProjectModuleReferenceAttribution {
-    pub fn new(
+    fn new(
         ast: &Ast,
         owner: &Arc<ProjectDeclarationOccurrenceIdentity>,
         role: ProjectModuleReferenceRole,
         member_position: i64,
         owner_occurrence: &Arc<ProjectDeclarationOccurrence>,
         site: _ReferenceSite,
+        fields: &[Id<FieldDef>],
     ) -> Result<Arc<Self>, PyError> {
         let value = Self {
             identity: ProjectModuleReferenceOccurrenceIdentity::new(
@@ -454,17 +456,26 @@ impl ProjectModuleReferenceAttribution {
             owner_occurrence: owner_occurrence.clone(),
             site,
         };
-        value.__post_init__(ast)?;
+        value.validate(ast, Some(fields))?;
         Ok(Arc::new(value))
     }
     /// py: line 365
     pub fn __post_init__(&self, ast: &Ast) -> Result<(), PyError> {
+        self.validate(ast, None)
+    }
+    fn validate(&self, ast: &Ast, fields: Option<&[Id<FieldDef>]>) -> Result<(), PyError> {
         if _declaration_identity(&self.owner_occurrence) != self.identity.owner {
             return Err(attribution_error(
                 "Reference attribution owner evidence does not match.",
             ));
         }
-        _validate_reference_site(ast, &self.identity, &self.owner_occurrence, &self.site)
+        _validate_reference_site(
+            ast,
+            &self.identity,
+            &self.owner_occurrence,
+            &self.site,
+            fields,
+        )
     }
 }
 
@@ -2440,14 +2451,15 @@ pub fn _validate_resolution_identity_closure(
         .filter_map(|occurrence| _select_relation(ast, &occurrence.definition))
         .flat_map(|(_, items, _)| items.iter().copied())
         .collect();
-    let shape_field_defs: HashSet<Id<FieldDef>> = (catalogs.catalogs.iter())
+    let fields_by_shape: HashMap<_, _> = (catalogs.catalogs.iter())
         .flat_map(|catalog| catalog.occurrences.iter())
         .filter_map(|occurrence| match &occurrence.definition {
-            OccDef::Definition(Definition::ShapeDef(id)) => Some(ast.get(*id).fields()),
+            OccDef::Definition(Definition::ShapeDef(id)) => Some((*id, ast.get(*id).fields())),
             _ => None,
         })
-        .flatten()
         .collect();
+    let shape_field_defs: HashSet<Id<FieldDef>> =
+        fields_by_shape.values().flatten().copied().collect();
     let imported_bindings_by_path: HashMap<&PyStr, HashSet<*const ProjectResolvedImportedBinding>> =
         (bindings.environments.iter())
             .map(|environment| (&environment.module.path, _exact_set(&environment.bindings)))
@@ -2523,7 +2535,7 @@ pub fn _validate_resolution_identity_closure(
         for resolution in &environment.type_resolutions {
             type_references.insert(Arc::as_ptr(&resolution.reference));
             if !_has(&occurrences, &resolution.reference.owner)
-                || !_type_reference_retains_exact_ast(ast, &resolution.reference)
+                || !_type_reference_retains_exact_ast(ast, &resolution.reference, &fields_by_shape)
                 || (resolution.direct_symbol.as_ref()).is_some_and(|s| !_has(&symbols, s))
                 || (resolution.canonical_target_identity.as_ref())
                     .is_some_and(|identity| !_has(&occurrence_identities, identity))
@@ -2713,7 +2725,11 @@ pub fn _validate_resolution_identity_closure(
 }
 
 /// py: `_project/module_attribution.py:3131`
-fn _type_reference_retains_exact_ast(ast: &Ast, reference: &ProjectModuleTypeReference) -> bool {
+fn _type_reference_retains_exact_ast(
+    ast: &Ast,
+    reference: &ProjectModuleTypeReference,
+    fields_by_shape: &HashMap<Id<ShapeDef>, Vec<Id<FieldDef>>>,
+) -> bool {
     match (&reference.owner.definition, reference.role) {
         (
             OccDef::Definition(Definition::TypeDef(id)),
@@ -2723,8 +2739,8 @@ fn _type_reference_retains_exact_ast(ast: &Ast, reference: &ProjectModuleTypeRef
             OccDef::Definition(Definition::ShapeDef(id)),
             ProjectModuleTypeReferenceRole::ShapeFieldType,
         ) => (usize::try_from(reference.member_position).ok())
-            .and_then(|position| ast.get(*id).fields().get(position).copied())
-            .is_some_and(|field| ast.get(field).type_expr == reference.type_expr),
+            .and_then(|position| fields_by_shape.get(id)?.get(position))
+            .is_some_and(|field| ast.get(*field).type_expr == reference.type_expr),
         _ => false,
     }
 }
@@ -2821,6 +2837,7 @@ pub fn _collect_reference_attributions(
     for catalog in &catalogs.catalogs {
         for occurrence in catalog.relation_owners() {
             let owner = _declaration_identity(&occurrence);
+            let fields = shape_fields(ast, &occurrence.definition);
             let mut push = |role, position: usize, site| -> Result<(), PyError> {
                 attributions.push(ProjectModuleReferenceAttribution::new(
                     ast,
@@ -2829,6 +2846,7 @@ pub fn _collect_reference_attributions(
                     position as i64,
                     &occurrence,
                     site,
+                    &fields,
                 )?);
                 Ok(())
             };
@@ -2840,9 +2858,9 @@ pub fn _collect_reference_attributions(
                         _ReferenceSite::TypeExpr(ast.get(*id).base),
                     )?;
                 }
-                OccDef::Definition(Definition::ShapeDef(id)) => {
-                    for (position, field_def) in ast.get(*id).fields().into_iter().enumerate() {
-                        let site = _ReferenceSite::TypeExpr(ast.get(field_def).type_expr);
+                OccDef::Definition(Definition::ShapeDef(_)) => {
+                    for (position, field_def) in fields.iter().enumerate() {
+                        let site = _ReferenceSite::TypeExpr(ast.get(*field_def).type_expr);
                         push(Role::ShapeFieldType, position, site)?;
                     }
                 }
@@ -3715,11 +3733,12 @@ pub fn _dependency_kind(
 }
 
 /// py: `_project/module_attribution.py:3385`
-pub fn _validate_reference_site(
+fn _validate_reference_site(
     ast: &Ast,
     identity: &ProjectModuleReferenceOccurrenceIdentity,
     owner_occurrence: &ProjectDeclarationOccurrence,
     site: &_ReferenceSite,
+    fields: Option<&[Id<FieldDef>]>,
 ) -> Result<(), PyError> {
     let definition = &owner_occurrence.definition;
     let position = identity.member_position as usize;
@@ -3733,11 +3752,7 @@ pub fn _validate_reference_site(
             ProjectModuleReferenceRole::ShapeFieldType,
             OccDef::Definition(Definition::ShapeDef(id)),
             _ReferenceSite::TypeExpr(site),
-        ) => ast
-            .get(*id)
-            .fields()
-            .get(position)
-            .is_some_and(|field| ast.get(*field).type_expr == *site),
+        ) => shape_type_at(ast, *id, fields, position) == Some(*site),
         (
             ProjectModuleReferenceRole::SourceShape,
             OccDef::Definition(Definition::SourceDef(id)),

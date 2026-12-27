@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use indexmap::{IndexMap, IndexSet};
 use pietto_ast::ast_nodes::{Ast, AuthoredJoinKind};
+use pietto_emit::_project::project_needed_rows::is_key_name;
 use pietto_emit::_project::project_scalar_meaning::{
     CompiledMeaningError, ScalarMeaningBundle, acquire_compiled_scalar_meaning,
 };
@@ -26,11 +27,11 @@ use pietto_emit::_project::project_sql_emission_ast::{
     SQLSymbol, Scan, Unit, compiled_original_rule, row_generated_requirements, terminal_plan_ref,
 };
 use pietto_emit::_project::project_sql_emission_contract::{
-    BoundField, BoundSource, CompiledPreparedEmission, Premise, PremiseScope,
+    BoundField, BoundSource, CompiledPreparedEmission, Premise, PremiseScope, row_security_role,
 };
 use pietto_emit::_project::project_sql_emission_joins::{self as joining, JoinOutput};
 use pietto_emit::_project::project_sql_emission_nested::{self as collecting, GroupColumn};
-use pietto_emit::_project::project_sql_emission_rendering::render_row_sql;
+use pietto_emit::_project::project_sql_emission_rendering::{Access, render_row_sql};
 use pietto_emit::_project::project_sql_emission_results::{
     PortObject, ResultGroupColumn, RowResultBody, build_compiled_result_body,
 };
@@ -64,7 +65,8 @@ use pietto_plan::py::{
 };
 use pietto_project_base::_project::project_compiled_schema::{
     Address, BLOCK_READ_OPERATORS, COLLECT_OPERATOR, CapturedReads, CompiledError, MAX_RECORDS,
-    Record, Records, SchemaError, Value, at, captured_reads, collection_source, selected_relations,
+    Record, Records, SchemaError, Value, at, captured_reads, collection_source,
+    compiled_grouping_sets, selected_relations,
 };
 use pietto_project_core::_project::model::CompiledProjectInput;
 use pietto_project_core::_project::module_attribution::CompiledDeclarationOccurrence;
@@ -191,6 +193,7 @@ fn fresh(
         scope: None,
         aggregate: None,
         window: None,
+        mean: None,
     }
 }
 
@@ -386,10 +389,7 @@ pub fn _emit_compiled(
     let plan = build_compiled_sql_plan(&port, &ir)?;
     let verification = verify_compiled_sql_plan(&port, &plan)?;
     let report = build_compiled_requirement_report(&port, &verification)?;
-    let records: Records = (root.description.records())
-        .map(|r| (r.address.clone(), r.clone()))
-        .collect();
-    let records = &records;
+    let records = &root.description.by_address();
     let entry = at(records, &Value::Address(root.description.query.clone()))?;
     let active = selected_relations(records, entry)?;
     let captured = captured_reads(records)?;
@@ -445,9 +445,10 @@ pub fn _emit_compiled(
         subject_records: IndexSet::new(),
         result_subjects: HashMap::new(),
     };
-    let sources = lowering.sources(&active, &document, meaning.as_ref())?;
-    lowering.bind_uses(&active)?;
     let premises = lowering.premises()?;
+    let sources = lowering.sources(&active, &document, meaning.as_ref(), &premises)?;
+    let access = lowering.access()?;
+    lowering.bind_uses(&active)?;
     lowering
         .subject_records
         .extend(plan.references.values().cloned());
@@ -474,6 +475,7 @@ pub fn _emit_compiled(
             premises: premises.clone(),
             bindings: bindings.clone(),
             origin_subjects: subjects.clone(),
+            access: access.clone(),
             scalar_meaning: meaning.clone(),
             report: Some(report.clone()),
         })
@@ -482,7 +484,7 @@ pub fn _emit_compiled(
     // while it is built; no builder reads it, so the final request is built after the units.
     lowering.request = Some(request(&lowering.subject_records));
     lowering.index_uses()?;
-    let units: Vec<&Record> = (records.values())
+    let units: Vec<&Record> = (records.values().map(Arc::as_ref))
         .filter(|r| {
             matches!(
                 r.address.kind.as_str(),
@@ -527,6 +529,7 @@ pub fn _emit_compiled(
         request: request.clone(),
         units: lowering.bodies.values().cloned().collect(),
         nodes: records.len() as i64,
+        written: Default::default(),
     });
     let rendered = render_row_sql(
         &Ast::default(),
@@ -568,6 +571,7 @@ pub fn _emit_compiled(
         generated_requirements: generated_requirements.into_iter().map(Arc::new).collect(),
         fixed_values: plan.fixed_envelope.values.clone(),
         parameter_uses: plan.parameter_uses.clone(),
+        proven: Default::default(),
     });
     crate::_project::project_compiled_verification::verify_compiled_emission(
         &artifact,
@@ -619,7 +623,7 @@ impl<'a> Lowering<'a> {
     }
 
     fn rec_at(&self, address: &Address) -> R<&'a Record> {
-        (self.records.get(address)).ok_or(SchemaError::Python("KeyError"))
+        (self.records.get(address).map(Arc::as_ref)).ok_or(SchemaError::Python("KeyError"))
     }
 
     fn r(&self, address: &Address) -> R<Arc<CompiledIRReference>> {
@@ -714,8 +718,9 @@ impl<'a> Lowering<'a> {
         active: &HashSet<Value>,
         document: &Json,
         meaning: Option<&Arc<ScalarMeaningBundle>>,
+        premises: &[Arc<Premise>],
     ) -> R<Vec<Arc<BoundSource>>> {
-        let source_records: Vec<&'a Record> = (self.records.values())
+        let source_records: Vec<&'a Record> = (self.records.values().map(Arc::as_ref))
             .filter(|r| {
                 r.address.kind == "source" && active.contains(&Value::Address(r.address.clone()))
             })
@@ -729,9 +734,7 @@ impl<'a> Lowering<'a> {
         let mut sources = Vec::new();
         for (source_record, described) in source_records.iter().zip(described) {
             let owner = Value::Address(source_record.address.clone());
-            let ports: Vec<&Record> = (self.records.values())
-                .filter(|r| r.address.kind == "port" && r.get("owner").is_ok_and(|o| *o == owner))
-                .collect();
+            let ports = self.records.with("port", "owner", &owner)?;
             let field_refs = items(source_record.get("fields")?)?;
             if field_refs.len() != ports.len() {
                 return py("ValueError");
@@ -759,20 +762,24 @@ impl<'a> Lowering<'a> {
                     resolution: None,
                     decimal_expression: None,
                     decimal,
+                    enumeration: None,
                     scalar_meaning: meaning.cloned(),
                 }));
             }
             let declaration = addr(source_record.get("declaration")?)?;
+            let owner =
+                (self.declarations.get(declaration)).ok_or(SchemaError::Python("KeyError"))?;
             let source = Arc::new(BoundSource {
-                owner: OrCompiled::Compiled(
-                    (self.declarations.get(declaration).cloned())
-                        .ok_or(SchemaError::Python("KeyError"))?,
-                ),
+                owner: OrCompiled::Compiled(owner.clone()),
                 selector: canonical(member(described, "selector")?)?,
                 namespace: text(source_record.get("namespace")?)?.to_owned(),
                 name: text(source_record.get("name")?)?.to_owned(),
                 fields: fields.clone(),
                 position: source_record.address.position,
+                row_security: row_security_role(
+                    premises,
+                    |scope| matches!(scope, PremiseScope::CompiledSource(o) if Arc::ptr_eq(o, owner)),
+                ),
             });
             sources.push(source.clone());
             let mut columns = Vec::new();
@@ -792,6 +799,43 @@ impl<'a> Lowering<'a> {
             (self.source_by_ref).insert(source_record.address.clone(), source);
         }
         Ok(sources)
+    }
+
+    /// The declared indexes and parents of the sources (`access` records).
+    fn access(&self) -> R<Vec<Access>> {
+        let mut found = Vec::new();
+        for record in self.records.values() {
+            if record.address.kind != "access" {
+                continue;
+            }
+            let position =
+                |of: &Value| -> R<Option<usize>> { Ok(self.source_by_ref.get_index_of(addr(of)?)) };
+            let ordinals = |fields: &Value| -> R<Vec<i64>> {
+                let fields = items(fields)?.iter();
+                fields
+                    .map(|field| int(self.rec(field)?.get("ordinal")?))
+                    .collect()
+            };
+            let parent = record.get("parent")?;
+            let (parent, known) = if parent.is_none() {
+                (None, true)
+            } else {
+                let at = position(parent)?;
+                let matches = ordinals(record.get("matches")?)?;
+                (at.map(|at| (at, matches)), at.is_some())
+            };
+            if let Some(source) = position(record.get("source")?)?
+                && known
+            {
+                let fields = ordinals(record.get("fields")?)?;
+                found.push(Access {
+                    source,
+                    fields,
+                    parent,
+                });
+            }
+        }
+        Ok(found)
     }
 
     /// py lines 168-194: each active use's fresh input ports.
@@ -1026,6 +1070,11 @@ impl<'a> Lowering<'a> {
         if matches!(role, "comparison" | "between" | "membership") || token == "same_value" {
             operands = rows::civil_operands(&Ast::default(), &self.family, operands);
         }
+        if (role, token) == ("scalar_call", "instant")
+            && let Some(time) = operands.first_mut()
+        {
+            *time = rows::timestamp_text(&Ast::default(), &self.family, time);
+        }
         if role == "unary" {
             let operand = match operands.first() {
                 Some(RowValue::SQLAnchor(a)) => Some(SQLAnchorOrSQLUnary::SQLAnchor(a.clone())),
@@ -1058,10 +1107,10 @@ impl<'a> Lowering<'a> {
         let original = RowOriginal::Identity(identity);
         let mut repeats = Vec::new();
         let tag = &fact.value_type.resolved_type.name;
-        let constant = rows::constant_width(&operands);
         let (callee, count) = (original.callee_name(), operands.len());
+        let form = rows::written_form(&Ast::default(), callee, &operands);
         for (position, again) in
-            rows::written_operand_order(&self.family, kind, callee, tag, count, constant)
+            rows::written_operand_order(&self.family, kind, callee, tag, count, form)
         {
             if again && rows::holds_placeholder(&operands[position]) {
                 let argument = addr(&arguments[position])?;
@@ -1253,6 +1302,7 @@ impl<'a> Lowering<'a> {
             original: Original::Compiled(original),
             physical_type: physical.to_owned(),
             operand: leaf,
+            label: None,
         })))
     }
 
@@ -1415,8 +1465,7 @@ impl<'a> Lowering<'a> {
         let mut chain = vec![producer_address.clone()];
         loop {
             let last = Value::Address(chain.last().expect("non-empty").clone());
-            let inputs: Vec<&Value> = (self.records.values())
-                .filter(|r| r.address.kind == "use" && r.get("consumer").is_ok_and(|c| *c == last))
+            let inputs: Vec<&Value> = (self.records.with("use", "consumer", &last)?.iter())
                 .map(|r| r.get("producer"))
                 .collect::<R<_>>()?;
             let [input] = inputs.as_slice() else {
@@ -1735,6 +1784,7 @@ impl<'a> Lowering<'a> {
                 .map(|b| b.input_port.r#ref())
                 .collect(),
             source: source.clone().map(Into::into),
+            lost_field: false,
         };
         let source_ref = PlanRef::from(item.source.clone());
         let at: Vec<usize> = (r#use.bindings.iter().enumerate())
@@ -1812,6 +1862,7 @@ impl<'a> Lowering<'a> {
                 .map(|b| b.input_port.r#ref())
                 .collect(),
             source: None,
+            lost_field: false,
         };
         let subject = Arc::new(joining::CompiledJoinSubject {
             r#ref: self.r(&record.address)?,
@@ -1918,10 +1969,12 @@ impl<'a> Lowering<'a> {
         let layout = items(record.get("layout")?)?;
         let name = text(layout.first().ok_or(SchemaError::Python("IndexError"))?)?;
         Ok(Arc::new(joining::JoinBody {
+            narrowed: None,
             index,
             inputs: (Arc::new(left), Arc::new(right)),
             equalities: Vec::new(),
             predicate,
+            latest: None,
             columns,
             symbol: SQLSymbol::new(index, subject.r#ref.clone(), name),
             cte_columns,
@@ -1987,10 +2040,13 @@ impl<'a> Lowering<'a> {
     fn windows(&mut self, record: &'a Record, r#use: &Address, producer: &Address) -> R<Windows> {
         let mut reads = IndexMap::new();
         let use_value = Value::Address(r#use.clone());
-        for (a, r) in self.records {
-            if a.kind == "read" && r.get("use").is_ok_and(|u| *u == use_value) {
-                reads.insert(a.clone(), self.read_column(a, r#use, producer)?);
+        for r in self.records.with("read", "use", &use_value)? {
+            // No window reads a collected list, which has no one column: `output` hands it on.
+            if collection_logical(self.rec(r.get("port")?)?.get("logical")?)? {
+                continue;
             }
+            let a = &r.address;
+            reads.insert(a.clone(), self.read_column(a, r#use, producer)?);
         }
         let plan = self.plan;
         windowing::build_compiled_stage(plan, record, &reads, &mut |address: &Address| match self
@@ -2001,15 +2057,20 @@ impl<'a> Lowering<'a> {
         })
     }
 
-    /// py lines 1118-1173: an aggregate record's lowered arguments.
+    /// py lines 1118-1173: an aggregate record's lowered arguments, and those of its aggregates in
+    /// each further SELECT.
     fn aggregate_arguments(
         &mut self,
         record: &Record,
         r#use: &Address,
         producer: &Address,
         scan_symbol: &Arc<SQLSymbol>,
-    ) -> R<Vec<CompiledAggregateArgument>> {
+    ) -> R<(
+        Vec<CompiledAggregateArgument>,
+        Vec<Vec<CompiledAggregateArgument>>,
+    )> {
         let mut arguments: Vec<CompiledAggregateArgument> = Vec::new();
+        let mut values = Vec::new();
         for address in items(record.get("outputs")?)? {
             let output = self.rec(address)?;
             let expression = self.rec(output.get("source")?)?;
@@ -2040,44 +2101,72 @@ impl<'a> Lowering<'a> {
             if expression.address.kind != "aggregate_value" {
                 return fail("COMPILED_AGGREGATE_OUTPUT");
             }
-            let children = items(expression.get("arguments")?)?;
-            let order_by = items(expression.get("order_by")?)?;
-            let first = match children.first() {
-                None => None,
-                Some(child) => {
-                    Some(self.scalar(addr(child)?, Some(r#use), Some(producer), None)?)
-                }
-            };
-            let mut rest = Vec::new();
-            for child in children.iter().skip(1) {
-                rest.push(self.scalar(addr(child)?, Some(r#use), Some(producer), None)?);
-            }
-            let function = text(expression.get("function")?)?;
-            let writings =
-                grouping::operand_repeats(&self.family, function, first.as_ref(), rest.first());
-            let mut repeats = Vec::new();
-            for _ in 0..writings {
-                let mut again = Vec::new();
-                for child in children {
-                    again.push(self.scalar(addr(child)?, Some(r#use), Some(producer), None)?);
-                }
-                let mut again = again.into_iter();
-                repeats.extend(again.next().map(|argument| (argument, again.next())));
-            }
-            let mut orders = Vec::new();
-            for order in order_by {
-                let order = self.rec(order)?;
-                let value = self.scalar(
-                    addr(order.get("value")?)?,
-                    Some(r#use),
-                    Some(producer),
-                    None,
-                )?;
-                orders.push((value, text(order.get("direction")?)?.to_owned()));
-            }
-            arguments.push((first.map(CompiledArgument::Value), rest, orders, repeats));
+            values.push(expression.clone());
+            arguments.push(self.aggregate_operands(expression, r#use, producer)?);
         }
-        Ok(arguments)
+        // MySQL writes each operand again in every further SELECT of the grouping sets.
+        let sets = compiled_grouping_sets(self.records, &record.address)?;
+        let functions = (values.iter())
+            .map(|value| text(value.get("function")?).map(str::to_owned))
+            .collect::<R<Vec<_>>>()?;
+        let selects = pietto_emit::_project::project_sql_emission_grouping_sets::further_selects(
+            &self.family,
+            &sets,
+            &functions,
+        );
+        let mut again = Vec::new();
+        for _ in 0..selects {
+            let operands = (values.iter())
+                .map(|value| self.aggregate_operands(value, r#use, producer))
+                .collect::<R<Vec<_>>>()?;
+            again.push(operands);
+        }
+        Ok((arguments, again))
+    }
+
+    /// The operands of one writing of an aggregate.
+    fn aggregate_operands(
+        &mut self,
+        expression: &Record,
+        r#use: &Address,
+        producer: &Address,
+    ) -> R<CompiledAggregateArgument> {
+        let children = items(expression.get("arguments")?)?;
+        let order_by = items(expression.get("order_by")?)?;
+        let first = match children.first() {
+            None => None,
+            Some(child) => Some(self.scalar(addr(child)?, Some(r#use), Some(producer), None)?),
+        };
+        let mut rest = Vec::new();
+        for child in children.iter().skip(1) {
+            rest.push(self.scalar(addr(child)?, Some(r#use), Some(producer), None)?);
+        }
+        let function = text(expression.get("function")?)?;
+        let writings =
+            grouping::operand_repeats(&self.family, function, first.as_ref(), rest.first());
+        let mut repeats = Vec::new();
+        for _ in 0..writings {
+            let mut again = Vec::new();
+            for child in children {
+                again.push(self.scalar(addr(child)?, Some(r#use), Some(producer), None)?);
+            }
+            let mut again = again.into_iter();
+            repeats.extend(again.next().map(|argument| (argument, again.next())));
+        }
+        let mut orders = Vec::new();
+        for order in order_by {
+            let order = self.rec(order)?;
+            let value = self.scalar(
+                addr(order.get("value")?)?,
+                Some(r#use),
+                Some(producer),
+                None,
+            )?;
+            let nulls = windowing::compiled_nulls(order.get("nulls")?)
+                .ok_or(SchemaError::Python("ValueError"))?;
+            orders.push((value, text(order.get("direction")?)?.to_owned(), nulls));
+        }
+        Ok((first.map(CompiledArgument::Value), rest, orders, repeats))
     }
 
     /// py line 525: one Collect read: the parent column and its lateral over the let's
@@ -2169,7 +2258,7 @@ impl<'a> Lowering<'a> {
             let column = self.collect_column(&expression, &port, position, r#final)?;
             return Ok(RowColumn::Collect(column));
         }
-        if record.address.kind == "row"
+        if matches!(&*record.address.kind, "row" | "window")
             && self.rec_at(&expression)?.address.kind == "read"
             && collection_logical(port_record.get("logical")?)?
         {
@@ -2188,7 +2277,8 @@ impl<'a> Lowering<'a> {
                 return fail("COMPILED_COLLECT_READ");
             };
             // A carried nested GROUP BY key is no expression.
-            let carried = matches!(record.get("stage")?, Value::Str(s) if s == "projection")
+            let carried = record.address.kind == "row"
+                && matches!(record.get("stage")?, Value::Str(s) if s == "projection")
                 && producer.kind != "aggregate";
             let expression = if carried {
                 Some(self.r(&expression)?.into())
@@ -2205,9 +2295,10 @@ impl<'a> Lowering<'a> {
                 expression,
             )));
         }
-        // A collected terminal's port names its let's field; it renders as `c<i>`, as every
-        // non-final result column does (S09).
-        let label = if self.collected.contains(&record.address) {
+        // A collected terminal's port names its let's field, and one of keys has their mark; both
+        // render as `c<i>`, as every non-final result column does (S09).
+        let label = if self.collected.contains(&record.address) || is_key_name(&port.identity.name)
+        {
             format!("c{position}")
         } else {
             port.identity.name.clone()
@@ -2292,9 +2383,7 @@ impl<'a> Lowering<'a> {
         let r#final = truthy(r#final);
         let alias = text(alias)?;
         let this = Value::Address(record.address.clone());
-        let uses: Vec<&Record> = (self.records.values())
-            .filter(|r| r.address.kind == "use" && r.get("consumer").is_ok_and(|c| *c == this))
-            .collect();
+        let uses = self.records.with("use", "consumer", &this)?;
         let [use_record] = uses.as_slice() else {
             return fail("COMPILED_UNIT_USE");
         };
@@ -2327,8 +2416,10 @@ impl<'a> Lowering<'a> {
             window_stage = Some(stage);
         }
         if record.address.kind == "aggregate" {
-            let arguments = self.aggregate_arguments(record, &r#use, &producer, &scan_symbol)?;
-            let (built, stage) = grouping::build_compiled_stage(self.plan, record, &arguments)?;
+            let (arguments, again) =
+                self.aggregate_arguments(record, &r#use, &producer, &scan_symbol)?;
+            let (built, stage) =
+                grouping::build_compiled_stage(self.plan, record, &arguments, &again)?;
             columns.extend(built);
             aggregation = Some(stage);
         } else {
@@ -2450,6 +2541,7 @@ impl<'a> Lowering<'a> {
                 aggregation,
                 window: window_stage,
                 laterals,
+                apart: None,
             }))
         };
         self.scopes.pop();

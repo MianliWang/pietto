@@ -4,7 +4,7 @@ shape Row:
     f1: Float | None
     f2: Int
     f3: Float
-
+    id_key = unique(id)
 source t: Row = postgres.table("app.t")
 source u: Row = postgres.table("app.u")
 
@@ -21,4 +21,5 @@ query q:
     order by:
         t.f2 desc
         t.id
+        r.id
     limit 2

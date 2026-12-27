@@ -27,15 +27,18 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use crate::_project::project_execution_source::LiveConnection;
-use pietto_emit::_project::project_sql_emission_rows::{Dict, Realization, dict};
+use pietto_emit::_project::project_sql_emission_rows::{Dict, NARROW_INTS, Realization, dict};
 use pietto_plan::_project::project_sql_emission_parameters::{
     Date, Datetime, DecimalValue, PyValue, parameter_value,
 };
 use pietto_plan::_project::project_sql_plan::Raised;
+use pietto_project_base::_project::project_verification_scope::Proven;
 use pietto_project_core::py::BoolOrStr;
 use pietto_results::_project::project_arrow_result::Value;
 use pietto_results::_project::project_result_binding::ProducerResultBinding;
-use pietto_results::_project::project_result_output::{Upward, same_upward, source_read_columns};
+use pietto_results::_project::project_result_output::{
+    GeneralOutput, Upward, same_upward, source_read_columns,
+};
 use pyvalue::PyStr;
 use pyvalue::json::Value as Json;
 
@@ -59,7 +62,7 @@ use crate::_project::project_guard_runtime::{
     GuardRequest, GuardRun, GuardedExecutionRequest, verify_guarded_execution,
 };
 use crate::_project::project_refinement::RefinedQuery;
-use crate::_project::project_refinement_order::{Coordinate, check_coordinates, compare};
+use crate::_project::project_refinement_order::{Coordinate, KeyOrder, check_coordinates, compare};
 use crate::_project::project_refinement_rendering::{NativeStatement, render};
 use crate::_project::project_refinement_verification::{
     _page_coordinates, page_syntax, reads_now, verify_native, verify_refinement,
@@ -92,6 +95,8 @@ pub struct RefinedExecutionRequest {
     pub live_r2: Option<Arc<crate::_project::project_refinement::LiveR2Witness>>,
     /// A recovery's recorded statement time, from the accepted specification.
     pub clock: Option<String>,
+    /// Its own part passed the complete check: all but its `execution` and the guard.
+    pub proven: Proven,
 }
 impl PartialEq for RefinedExecutionRequest {
     /// Python identity (`eq=False` or a plain class).
@@ -106,9 +111,11 @@ impl std::hash::Hash for RefinedExecutionRequest {
     }
 }
 
-/// `query.output.binding` as the execution binding it is.
-fn output_binding(query: &RefinedQuery) -> Result<Option<Arc<ExecutionBinding>>, Raised> {
-    let Some(binding) = &query.output.binding else {
+/// `output.binding` as the execution binding it is.
+pub(crate) fn output_binding(
+    output: &GeneralOutput,
+) -> Result<Option<Arc<ExecutionBinding>>, Raised> {
+    let Some(binding) = &output.binding else {
         return Ok(None);
     };
     let any: Arc<dyn std::any::Any + Send + Sync> = binding.clone();
@@ -139,7 +146,7 @@ pub fn prepare_refined_execution(
         limits,
         isolation,
         None,
-        output_binding(refinement)?,
+        output_binding(&refinement.output)?,
         Some(refinement.output.clone()),
         mysql_deployment,
         route,
@@ -151,6 +158,7 @@ pub fn prepare_refined_execution(
         refinement: refinement.clone(),
         live_r2: None,
         clock: None,
+        proven: Default::default(),
     });
     verify_refined_execution(&request, None)?;
     Ok(request)
@@ -179,26 +187,32 @@ pub fn verify_refined_execution(
             }
         }
     }
-    verify_refinement(&request.refinement)?;
-    let (e, q) = (&request.execution, &request.refinement);
-    let binding = e.binding.clone().map(|b| b as Upward);
-    if !e.artifact.same(&q.original)
-        || !(e.output.as_ref()).is_some_and(|o| Arc::ptr_eq(o, &q.output))
-        || !same_upward(binding.as_ref(), q.output.binding.as_ref())
-        || e.source_requirement.is_some()
-    {
-        return Err(value_error("REFINEMENT_EXECUTION_CORRESPONDENCE"));
-    }
-    if let Some(witness) = &request.live_r2 {
-        crate::_project::project_refinement::verify_live_r2_witness(witness, request)?;
-    }
-    if let Some(clock) = &request.clock
-        && (parameter_value("Timestamp", &PyValue::Str(PyStr::from(clock.as_str()))).is_err()
-            || !reads_now(q)?)
-    {
-        return Err(value_error("REFINEMENT_STATEMENT_CLOCK"));
-    }
-    Ok(())
+    (request.proven).once(
+        "project_refinement_enumeration.verify_refined_execution",
+        || {
+            verify_refinement(&request.refinement)?;
+            let (e, q) = (&request.execution, &request.refinement);
+            let binding = e.binding.clone().map(|b| b as Upward);
+            if !e.artifact.same(&q.original)
+                || !(e.output.as_ref()).is_some_and(|o| Arc::ptr_eq(o, &q.output))
+                || !same_upward(binding.as_ref(), q.output.binding.as_ref())
+                || e.source_requirement.is_some()
+            {
+                return Err(value_error("REFINEMENT_EXECUTION_CORRESPONDENCE"));
+            }
+            if let Some(witness) = &request.live_r2 {
+                crate::_project::project_refinement::verify_live_r2_witness(witness, request)?;
+            }
+            if let Some(clock) = &request.clock
+                && (parameter_value("Timestamp", &PyValue::Str(PyStr::from(clock.as_str())))
+                    .is_err()
+                    || !reads_now(q)?)
+            {
+                return Err(value_error("REFINEMENT_STATEMENT_CLOCK"));
+            }
+            Ok(())
+        },
+    )
 }
 
 /// py: `_project/project_refinement_enumeration.py:124`
@@ -317,7 +331,7 @@ pub fn refinement_state(query: &RefinedQuery) -> Result<RefinementState, Raised>
         .map_err(|e| value_error(&e.0))?;
     Ok(RefinementState {
         literals,
-        binding: output_binding(query)?.map(|b| binding_state(&b)),
+        binding: output_binding(&query.output)?.map(|b| binding_state(&b)),
         sources: (query.sources.iter())
             .map(|r| requirement_state(Some(r)))
             .collect(),
@@ -368,7 +382,7 @@ pub fn _size(value: &PyValue, limit: i64) -> Result<i64, crate::py::ValueError> 
 ///
 /// # Errors
 /// `_size`'s.
-pub fn value_size(value: &Value, limit: i64) -> Result<i64, Raised> {
+pub fn value_size(value: &Value) -> Result<i64, Raised> {
     let value = match value {
         Value::Bytes(bytes) => return Ok(bytes.len() as i64),
         Value::Date(_) | Value::Datetime { .. } | Value::Uuid(_) => return Ok(16),
@@ -378,7 +392,7 @@ pub fn value_size(value: &Value, limit: i64) -> Result<i64, Raised> {
         Value::Decimal(decimal) => PyValue::Decimal(decimal.clone()),
         Value::Tuple(_) | Value::List(_) | Value::Other => PyValue::Other,
     };
-    _size(&value, limit).map_err(|error| value_error(&error.0))
+    _size(&value, i64::MAX).map_err(|error| value_error(&error.0))
 }
 
 /// A native row value as the coordinate checks read it (`bytes`, a sequence or another object
@@ -552,6 +566,55 @@ fn release(fields: ArtifactFields<'_>) -> &str {
         ArtifactFields::Project(a) => &a.request.release,
         ArtifactFields::Compiled(a) => &a.request.release,
     }
+}
+
+/// The type of an order key or a unique key of a page.
+///
+/// # Errors
+/// `check_native_column`'s.
+pub fn check_key(
+    output: &GeneralOutput,
+    route: &str,
+    coordinate: &Coordinate,
+    meta: &NativeMeta,
+    name: &str,
+    ordinal: i64,
+) -> Result<(), Raised> {
+    let signed64 = (coordinate.storage.iter())
+        .any(|(k, v)| k == "kind" && *v == Json::Str(PyStr::from("signed64")));
+    let storage: Dict = if signed64 {
+        let kind = if route == "mysql_rows" {
+            "my_signed_int"
+        } else {
+            "pg_int8"
+        };
+        dict(&[("kind", kind)])
+    } else {
+        coordinate.storage.iter().cloned().collect()
+    };
+    let realization = Realization::new(
+        &coordinate.tag,
+        storage,
+        BoolOrStr::Bool(coordinate.nullable),
+        coordinate.domain.iter().cloned().collect(),
+        None,
+    );
+    let check =
+        |real: &Realization| check_native_column(real, route, meta, name, ordinal, None, None);
+    let mut observed = check(&realization);
+    // A Text key that reads a varchar or TEXT column has the type of that column, and so has
+    // an Int key that reads one of MySQL's other integers.
+    let texts = ["pg_varchar", "my_text"].map(|kind| ("Text", kind));
+    let ints = NARROW_INTS.iter().map(|(kind, _)| ("Int", *kind));
+    for (tag, kind) in texts.into_iter().chain(ints) {
+        if observed.is_err() && realization.tag == tag && declares(output, kind) {
+            let mut column = realization.clone();
+            column.storage = dict(&[("kind", kind)]);
+            observed = check(&column);
+        }
+    }
+    observed.map_err(results_raised)?;
+    Ok(())
 }
 
 impl Enumeration {
@@ -798,8 +861,8 @@ impl Enumeration {
     ///
     /// # Errors
     /// `_verify_page`'s, `REFINEMENT_PAGE_TERMINAL`, `REFINEMENT_METADATA`,
-    /// `check_native_column`'s, `REFINEMENT_ROW_ARITY`, `_size`'s, `REFINEMENT_RESOURCE_LIMIT`,
-    /// `REFINEMENT_CARRIER`, `check_coordinates`', `REFINEMENT_PAGE_ORDER_OR_OVERLAP`,
+    /// `check_native_column`'s, `REFINEMENT_ROW_ARITY`, `_size`'s, `REFINEMENT_BATCH_LIMIT`,
+    /// `REFINEMENT_RESOURCE_LIMIT`, `REFINEMENT_CARRIER`, `check_coordinates`', `REFINEMENT_PAGE_ORDER_OR_OVERLAP`,
     /// `decode_native_rows`'.
     pub fn check_page(
         &self,
@@ -859,48 +922,16 @@ impl Enumeration {
             .zip(&metadata[public_count..]))
         .enumerate()
         {
-            let signed64 = (coordinate.storage.iter())
-                .any(|(k, v)| k == "kind" && *v == Json::Str(PyStr::from("signed64")));
-            let storage: Dict = if signed64 {
-                let kind = if route == "mysql_rows" {
-                    "my_signed_int"
-                } else {
-                    "pg_int8"
-                };
-                dict(&[("kind", kind)])
-            } else {
-                coordinate.storage.iter().cloned().collect()
-            };
-            let realization = Realization::new(
-                &coordinate.tag,
-                storage,
-                BoolOrStr::Bool(coordinate.nullable),
-                coordinate.domain.iter().cloned().collect(),
-                None,
-            );
             let ordinal = (public_count + i) as i64;
-            let check = |real: &Realization| {
-                check_native_column(real, route, meta, name, ordinal, None, None)
-            };
-            let mut observed = check(&realization);
-            // A Text key that reads a varchar or TEXT column has the type of that column.
-            for kind in ["pg_varchar", "my_text"] {
-                if observed.is_err() && realization.tag == "Text" && declares(&query.output, kind) {
-                    let mut column = realization.clone();
-                    column.storage = dict(&[("kind", kind)]);
-                    observed = check(&column);
-                }
-            }
-            observed.map_err(results_raised)?;
+            check_key(&query.output, route, coordinate, meta, name, ordinal)?;
         }
         let (mut previous, committed_rows, committed_bytes) = {
             let s = self.state();
             (s.frontier.clone(), s.rows, s.bytes)
         };
-        let directions: Vec<&str> = (unit.directions.iter().map(String::as_str))
-            .chain(std::iter::repeat_n("asc", unit.key_names.len()))
+        let orders: Vec<KeyOrder> = (unit.orders.iter().copied())
+            .chain(std::iter::repeat_n(KeyOrder::ADDED, unit.key_names.len()))
             .collect();
-        let family = query.original.fields().family();
         let order_count = unit.order_coordinates.len();
         let mut charged = 0;
         let mut public_rows = Vec::with_capacity(rows.len());
@@ -908,16 +939,20 @@ impl Enumeration {
         // This set is bounded by one requested page. Global uniqueness follows from the
         // verified transfer, not a growing identity map.
         let mut page_keys = HashSet::new();
+        if committed_rows + rows.len() as i64 > self.limits.max_rows {
+            return Err(value_error("REFINEMENT_RESOURCE_LIMIT"));
+        }
         for row in rows {
             if row.len() != count {
                 return Err(value_error("REFINEMENT_ROW_ARITY"));
             }
             for value in row {
-                charged += value_size(value, self.limits.batch_bytes)? + 8;
+                charged += value_size(value)? + 8;
             }
-            if charged > self.limits.batch_bytes
-                || committed_bytes + charged > self.limits.max_bytes
-            {
+            if charged > self.limits.batch_bytes {
+                return Err(value_error("REFINEMENT_BATCH_LIMIT"));
+            }
+            if committed_bytes + charged > self.limits.max_bytes {
                 return Err(value_error("REFINEMENT_RESOURCE_LIMIT"));
             }
             let internal = (row[public_count..].iter().zip(&coordinates))
@@ -930,9 +965,7 @@ impl Enumeration {
             let overlap = page_keys.contains(&occurrence)
                 || match &previous {
                     Some(previous) => {
-                        compare(previous, &key, &coordinates, &directions, family)
-                            .map_err(order_error)?
-                            >= 0
+                        compare(previous, &key, &coordinates, &orders).map_err(order_error)? >= 0
                     }
                     None => false,
                 };
@@ -947,9 +980,6 @@ impl Enumeration {
                     .map(|(position, _)| row[*position as usize].clone())
                     .collect::<Vec<_>>(),
             );
-        }
-        if committed_rows + rows.len() as i64 > self.limits.max_rows {
-            return Err(value_error("REFINEMENT_RESOURCE_LIMIT"));
         }
         let public_metadata: Vec<NativeMeta> = (query.erasure.iter())
             .map(|(position, _)| metadata[*position as usize].clone())

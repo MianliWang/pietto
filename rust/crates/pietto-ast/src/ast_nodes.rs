@@ -17,7 +17,7 @@
 //! ([`Ast::inlined_arguments`]); the `_nodes_below` cache of a script is a
 //! reader's cache and is not kept here.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -76,7 +76,7 @@ impl std::error::Error for AstError {}
 
 /// A closed `StrEnum`: each variant has its Python value.
 macro_rules! str_enum {
-    ($(#[$m:meta])* $name:ident { $( $variant:ident = $value:literal ),* $(,)? }) => {
+    ($(#[$m:meta])* $name:ident { $( $variant:ident = $value:literal ),* $(,)? } $($newer:ident)?) => {
         $(#[$m])*
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub enum $name {
@@ -109,6 +109,8 @@ macro_rules! str_enum {
         }
 
         impl $crate::codec::Field for $name {
+            $(const $newer: bool = true;)?
+
             fn encode(&self, _: &mut $crate::codec::Encoder<'_>) -> pyvalue::json::Value {
                 $crate::codec::text(self.value())
             }
@@ -375,6 +377,15 @@ macro_rules! nodes {
                 out
             }
 
+            /// Visit each entry of [`fields`](Self::fields) in order without collecting the list.
+            #[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+            pub fn visit_fields(&self, visit: &mut impl FnMut(&'static str, FieldValue)) {
+                match self {
+                    $( Self::$name(node) => node.visit_fields(visit), )*
+                    $( Self::$pname(node) => node.visit_fields(visit), )*
+                }
+            }
+
             /// A copy with every node a field holds replaced by `map(field
             /// name, node)`, in [`fields`](Self::fields) order.
             #[must_use]
@@ -435,6 +446,15 @@ macro_rules! nodes {
             }
         }
 
+        impl $name {
+            #[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+            fn visit_fields(&self, visit: &mut impl FnMut(&'static str, FieldValue)) {
+                use $crate::codec::Field;
+                $( visit("span", self.$span.walk()); )?
+                $( visit($crate::codec::field_name(stringify!($field)), self.$field.walk()); )*
+            }
+        }
+
         impl $crate::codec::NodeFields for $name {
             fn encode_fields(
                 &self,
@@ -443,10 +463,12 @@ macro_rules! nodes {
             ) {
                 use $crate::codec::Field;
                 $( out.push(($crate::codec::key("span"), self.$span.encode(encoder))); )?
-                $( out.push((
-                    $crate::codec::key($crate::codec::field_name(stringify!($field))),
-                    self.$field.encode(encoder),
-                )); )*
+                $( if !self.$field.omitted() {
+                    out.push((
+                        $crate::codec::key($crate::codec::field_name(stringify!($field))),
+                        self.$field.encode(encoder),
+                    ));
+                } )*
             }
 
             fn decode_fields(
@@ -468,10 +490,9 @@ macro_rules! nodes {
                 None
             }
 
+            #[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
             fn walk_fields(&self, out: &mut Vec<(&'static str, FieldValue)>) {
-                use $crate::codec::Field;
-                $( out.push(("span", self.$span.walk())); )?
-                $( out.push(($crate::codec::field_name(stringify!($field)), self.$field.walk())); )*
+                self.visit_fields(&mut |name, value| out.push((name, value)));
             }
 
             #[allow(unused_variables, unused_imports)] // a node without fields
@@ -579,6 +600,98 @@ macro_rules! category {
 
 pub(crate) use category;
 
+/// The digits of a number with a dot, and the constant quotient that they round, if they do.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DecimalLiteral {
+    digits: PyDecimal,
+    quotient: Option<Arc<ConstantQuotient>>,
+    /// What a Float beside it reads, where that is not the binary64 nearest its digits.
+    binary64: Option<f64>,
+}
+
+/// The exact value of a constant expression that no digits of its scale hold, such as `2.0 / 3`,
+/// for the readers that round it once: a Float beside it and a `round` around it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConstantQuotient {
+    /// The dividend: a whole number where it has no decimal places.
+    pub dividend: PyDecimal,
+    /// The divisor, above zero.
+    pub divisor: PyDecimal,
+}
+
+impl DecimalLiteral {
+    /// `digits`, which round `quotient`, whose nearest binary64, ties to even, is `binary64`.
+    #[must_use]
+    pub fn rounded(digits: PyDecimal, quotient: ConstantQuotient, binary64: f64) -> Self {
+        Self {
+            digits,
+            quotient: Some(Arc::new(quotient)),
+            binary64: Some(binary64),
+        }
+    }
+
+    /// `digits`, which are `binary64` beside a Float: one part of a constant quotient.
+    #[must_use]
+    pub fn read_as(digits: PyDecimal, binary64: f64) -> Self {
+        Self {
+            digits,
+            quotient: None,
+            binary64: Some(binary64),
+        }
+    }
+
+    /// The value with the other sign.
+    #[must_use]
+    pub fn negated(&self) -> Self {
+        Self {
+            digits: self.digits.negated(),
+            quotient: self.quotient().map(|quotient| {
+                Arc::new(ConstantQuotient {
+                    dividend: quotient.dividend.negated(),
+                    divisor: quotient.divisor.clone(),
+                })
+            }),
+            binary64: self.binary64.map(|value| -value),
+        }
+    }
+
+    /// The constant quotient that the digits round.
+    #[must_use]
+    pub fn quotient(&self) -> Option<&ConstantQuotient> {
+        self.quotient.as_deref()
+    }
+
+    /// The value beside a Float.
+    #[must_use]
+    pub fn binary64(&self) -> f64 {
+        self.binary64.unwrap_or_else(|| self.digits.to_f64())
+    }
+
+    /// The value beside a Float, where that is not the binary64 nearest its digits.
+    #[must_use]
+    pub fn own_binary64(&self) -> Option<f64> {
+        self.binary64
+    }
+}
+
+impl From<PyDecimal> for DecimalLiteral {
+    fn from(digits: PyDecimal) -> Self {
+        Self {
+            digits,
+            quotient: None,
+            binary64: None,
+        }
+    }
+}
+
+impl std::ops::Deref for DecimalLiteral {
+    type Target = PyDecimal;
+
+    fn deref(&self) -> &PyDecimal {
+        &self.digits
+    }
+}
+
 /// The value of a [`LiteralExpr`]: `str | int | float | bool | date | None`
 /// (`date` includes `datetime`), and the digits of a number written with a dot.
 /// Parsed source writes `str`, `int`, `Decimal`, `bool` and `None`; a read of a
@@ -594,8 +707,8 @@ pub enum LiteralValue {
     /// `float`.
     Float(f64),
     /// A number written with a dot, its digits and scale as written: `0.10` is (10, 2).
-    /// Its type is `Float`, and its value [`LiteralValue::binary64`].
-    Decimal(PyDecimal),
+    /// Its type is `Decimal`, or `Float` beside a Float ([`LiteralValue::typed`]).
+    Decimal(DecimalLiteral),
     /// `str`, which every read of one constant and every copy of a `def` body share.
     Str(Arc<str>),
     /// `datetime.date`.
@@ -611,8 +724,29 @@ impl LiteralValue {
     pub fn binary64(&self) -> Option<f64> {
         match self {
             Self::Float(value) => Some(*value),
-            Self::Decimal(value) => Some(value.to_f64()),
+            Self::Decimal(value) => Some(value.binary64()),
             _ => None,
+        }
+    }
+
+    /// The value of a literal of the type `type_name`: an `Int` or dotted literal beside a Float
+    /// is the nearest binary64, ties to even, an `Int` one read as a Decimal its exact digits,
+    /// and any other literal its own value.
+    #[must_use]
+    pub fn typed(&self, type_name: &str) -> Self {
+        match (type_name, self) {
+            ("Float", Self::Int(value)) => {
+                // Decimal digits always parse; a number past binary64 is its infinity.
+                Self::Float(value.decimal_unlimited().parse().unwrap_or(f64::NAN))
+            }
+            ("Float", Self::Decimal(value)) => Self::Float(value.binary64()),
+            ("Decimal", Self::Int(value)) => {
+                let text = value.decimal_unlimited();
+                let digits = text.trim_start_matches('-');
+                PyDecimal::from_tuple(text.starts_with('-'), digits, 0)
+                    .map_or_else(|| self.clone(), |value| Self::Decimal(value.into()))
+            }
+            _ => self.clone(),
         }
     }
 }
@@ -743,6 +877,39 @@ fn digits(text: &str) -> Option<u32> {
 }
 
 str_enum! {
+    /// How the key lists of a [`GroupingSets`] give its sets.
+    GroupingSetsKind {
+        Rollup = "rollup",
+        Cube = "cube",
+        Sets = "sets",
+    }
+}
+
+str_enum! {
+    /// Where an [`OrderItem`] puts `None`; one that writes neither puts it last.
+    NullOrder {
+        First = "first",
+        Last = "last",
+    } NEWER
+}
+
+impl NullOrder {
+    /// Whether `None` sorts first.
+    #[must_use]
+    pub const fn is_first(self) -> bool {
+        matches!(self, Self::First)
+    }
+}
+
+impl OrderItem {
+    /// Where `None` sorts.
+    #[must_use]
+    pub fn null_order(&self) -> NullOrder {
+        self.nulls.unwrap_or(NullOrder::Last)
+    }
+}
+
+str_enum! {
     /// Closed frame units shared by authored AST and semantic stages.
     WindowFrameUnit { Rows = "rows", Range = "range", Groups = "groups" }
 }
@@ -814,6 +981,7 @@ str_enum! {
         Def = "def",
         Relationship = "relationship",
         Constant = "constant",
+        Model = "model",
     }
 }
 
@@ -868,6 +1036,13 @@ nodes! {
             arguments: Vec<Expr>,
             /// `aggregate_order_by` (default `()`).
             aggregate_order_by: Vec<Id<OrderItem>>,
+            /// `by` (default `None`): the keys of `total(m, by a, b)`.
+            by: Option<Id<CallKeys>>,
+        }
+        /// The keys a call names after `by`; the span starts at `by`.
+        CallKeys {
+            /// `keys`.
+            keys: Vec<Expr>,
         }
         /// Contextual SELECT-only read of an authored relation name.
         CollectRelationExpr {
@@ -957,7 +1132,7 @@ nodes! {
         /// A bare-name read of one header parameter of the enclosing entry query.
         ///
         /// `ordinal` is the header position of the first parameter with `name`;
-        /// `type_name` and `nullability` repeat that declaration's authored
+        /// `type_name`, `nullability` and `decimal` repeat that declaration's authored
         /// type, so a reader types the read without a scope lookup.
         ParameterRefExpr {
             /// `name`.
@@ -968,6 +1143,8 @@ nodes! {
             type_name: String,
             /// `nullability`.
             nullability: Nullability,
+            /// The precision and scale of a `Decimal(precision, scale)`.
+            decimal: Option<(i64, i64)>,
         }
         /// A qualified read `capture.field` of one captured outer row input.
         ///
@@ -1342,8 +1519,23 @@ nodes! {
         }
         /// A non-empty parse-only relation grouping block.
         GroupByClause {
-            /// `items`.
+            /// Each key name as written, also those inside `grouping_sets`.
             items: Vec<Id<GroupByItem>>,
+            /// The `rollup`, `cube` and `grouping sets` items (default `()`); an item that none
+            /// of them reads is a key of every set.
+            grouping_sets: Vec<Id<GroupingSets>>,
+        }
+        /// One `rollup(...)`, `cube(...)` or `grouping sets(...)` item of a GROUP BY.
+        GroupingSets {
+            /// `kind`.
+            kind: GroupingSetsKind,
+            /// The sets that `grouping sets` lists; the one key list of `rollup` or `cube`.
+            sets: Vec<Id<GroupingSet>>,
+        }
+        /// One key list of a [`GroupingSets`]: positions in the clause's `items`.
+        GroupingSet {
+            /// `keys`.
+            keys: Vec<i64>,
         }
         /// An ordered relation projection with an optional local alias.
         SelectItem {
@@ -1362,12 +1554,14 @@ nodes! {
             /// `expression`.
             expression: Expr,
         }
-        /// One source-ordered sorting expression and optional direction.
+        /// One source-ordered sorting expression with its optional direction and NULL placement.
         OrderItem {
             /// `expression`.
             expression: Expr,
             /// `direction`.
             direction: Option<String>,
+            /// `nulls`: where the item puts `None`, when written.
+            nulls: Option<NullOrder>,
         }
         /// A source-located authored window-component bundle.
         WindowSpec {
@@ -1652,6 +1846,37 @@ nodes! {
             /// `value`.
             value: Expr,
         }
+        /// A path of a model, `name = RELATION on PREDICATE`.
+        ModelPathDef {
+            /// `name`.
+            name: String,
+            /// `name_span`.
+            name_span: Span,
+            /// `relation_name`.
+            relation_name: String,
+            /// `relation_span`.
+            relation_span: Span,
+            /// `predicate`.
+            predicate: Expr,
+        }
+        /// A dimension or a measure of a model, which its expression decides.
+        ModelMemberDef {
+            /// `name`.
+            name: String,
+            /// `name_span`.
+            name_span: Span,
+            /// `expression`.
+            expression: Expr,
+        }
+        /// The members a `model NAME:` block gives the relation it names.
+        ModelDef {
+            /// `name`.
+            name: String,
+            /// `name_span`.
+            name_span: Span,
+            /// `items`.
+            items: Vec<ModelItem>,
+        }
         /// The root node for one parsed Pietto source file.
         Script {
             /// `definitions`.
@@ -1664,6 +1889,8 @@ nodes! {
             relationship_templates: Vec<Id<RelationshipTemplate>>,
             /// `constants` (default `()`).
             constants: Vec<Id<ConstantDef>>,
+            /// `models` (default `()`).
+            models: Vec<Id<ModelDef>>,
         }
     }
     plain {
@@ -1733,6 +1960,11 @@ category! {
 }
 
 category! {
+    /// `ModelItem = ModelPathDef | ModelMemberDef`.
+    ModelItem { ModelPathDef, ModelMemberDef }
+}
+
+category! {
     /// `FromClause | TableFunctionFromClause` (a `SelectBody` input).
     SelectFrom { FromClause, TableFunctionFromClause }
 }
@@ -1769,26 +2001,77 @@ impl NodeKind {
 }
 
 /// The arena that owns a tree's nodes; one per public call (blueprint 3.6). A clone shares the
-/// nodes until either arena pushes one: an arena only grows (each change pushes a node, whose
-/// inlined arguments are set as it is pushed), and most clones, the scratch arenas of type
-/// inference, push none, so cloning no longer copies the whole arena each time (X1).
+/// nodes: an arena only grows (each change pushes a node, whose inlined arguments are set as it
+/// is pushed), and what it pushes while another arena shares them stands in a list of its own, so
+/// that the scratch arenas of type inference copy no whole arena (X1).
 #[derive(Clone, Debug, Default)]
 pub struct Ast {
     nodes: Arc<Vec<Node>>,
+    // The nodes after `nodes`, pushed while another arena shared those.
+    tail: Arc<Vec<Node>>,
     inlined: Arc<BTreeMap<NodeId, Vec<InlinedArgument>>>,
+    // Independent inlined calls checked against the same staged expression.
+    shared_arguments: Option<Arc<BTreeMap<NodeId, Vec<NodeId>>>>,
     // Only execution images replace a literal's value. Source arenas allocate
     // nothing for this map. A matching span or value does not identify a slot.
     replacements: Option<Arc<BTreeMap<NodeId, Id<LiteralExpr>>>>,
-    /// The literals that stand where the source reads a constant.
-    constant_reads: Option<Arc<BTreeSet<NodeId>>>,
+    // The literals that the source writes under a name.
+    origins: Option<Arc<BTreeMap<NodeId, LiteralOrigin>>>,
+    // The literals whose values the source writes at another place.
+    declared: Option<Arc<BTreeMap<NodeId, Arc<[Span]>>>>,
+    // The names that the source does not write, and what it writes there.
+    written: Option<Arc<BTreeMap<NodeId, NodeId>>>,
+    // Whether the target takes the smallest Int as one literal and not as a minus and its digits.
+    signs_least_int: bool,
+}
+
+/// What a literal is, where it is no literal that the source writes in its place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiteralOrigin {
+    /// A top-level constant, whose declared type neither its digits nor a value beside it changes.
+    Constant,
+    /// The number of a `let` where the name is read, a number that Pietto computes, or a literal
+    /// whose value also stands in such a number.
+    Fixed,
+    /// A [`Self::Fixed`] `Int` that a `let` or a top-level constant gives, which counts as any
+    /// `Int` beside a Decimal.
+    FixedInt,
+    /// A top-level constant whose value also stands in a number that Pietto computes.
+    FixedConstant,
+    /// A `Decimal(...)` of a number, whose type `Decimal(precision, scale)` it is: the default of a
+    /// `lag` or `lead`, which is one literal.
+    Decimal(i64, i64),
+}
+
+impl LiteralOrigin {
+    /// Whether the type is that of the name, not of the digits.
+    #[must_use]
+    pub fn is_declared(self) -> bool {
+        self != Self::Fixed
+    }
+
+    /// Whether the source writes the name of a top-level constant in the place of the literal.
+    #[must_use]
+    pub fn is_constant(self) -> bool {
+        matches!(self, Self::Constant | Self::FixedConstant)
+    }
+
+    /// Whether SQL holds the number itself: another value in its place would not reach each
+    /// place that has the number.
+    #[must_use]
+    pub fn is_fixed(self) -> bool {
+        self != Self::Constant
+    }
 }
 
 #[cfg(feature = "forge-counters")]
 thread_local! {
     static NODES_COPIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static NODES_LISTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static NODES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The nodes that arenas have copied on this thread so far, each shared arena's on its first push:
+/// The nodes that arenas have copied on this thread so far, each shared list's on its first push:
 /// the work count that tests compare at two input sizes (X1).
 #[cfg(feature = "forge-counters")]
 #[must_use]
@@ -1796,14 +2079,41 @@ pub fn nodes_copied() -> usize {
     NODES_COPIED.get()
 }
 
+/// The nodes that [`Ast::ids`] has listed on this thread so far.
+#[cfg(feature = "forge-counters")]
+#[must_use]
+pub fn nodes_listed() -> usize {
+    NODES_LISTED.get()
+}
+
+/// How often a node of an arena has been read on this thread so far.
+#[cfg(feature = "forge-counters")]
+#[must_use]
+pub fn nodes_read() -> usize {
+    NODES_READ.get()
+}
+
+/// A list of nodes, to push to: copied first while another arena shares it.
+fn own(nodes: &mut Arc<Vec<Node>>) -> &mut Vec<Node> {
+    #[cfg(feature = "forge-counters")]
+    if Arc::get_mut(nodes).is_none() {
+        NODES_COPIED.set(nodes_copied() + nodes.len());
+    }
+    Arc::make_mut(nodes)
+}
+
 impl Ast {
-    /// The nodes, to push to: copied first while another arena shares them.
+    /// The list to push to. A tail joins the nodes once no other arena shares them, or once it is
+    /// longer than they are, so that a node is copied no more often than in a list that doubles.
     fn own_nodes(&mut self) -> &mut Vec<Node> {
-        #[cfg(feature = "forge-counters")]
-        if Arc::get_mut(&mut self.nodes).is_none() {
-            NODES_COPIED.set(nodes_copied() + self.nodes.len());
+        if self.tail.len() <= self.nodes.len() && Arc::get_mut(&mut self.nodes).is_none() {
+            return own(&mut self.tail);
         }
-        Arc::make_mut(&mut self.nodes)
+        if !self.tail.is_empty() {
+            let mut tail = std::mem::take(&mut self.tail);
+            own(&mut self.nodes).append(own(&mut tail));
+        }
+        own(&mut self.nodes)
     }
 
     /// The inlined arguments, to insert into: copied first while another arena shares them.
@@ -1822,19 +2132,25 @@ impl Ast {
     /// The number of nodes.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.nodes.len()
+        self.nodes.len() + self.tail.len()
     }
 
     /// Every node's identity, in arena order.
     pub fn ids(&self) -> impl Iterator<Item = NodeId> + use<> {
-        (0..u32::try_from(self.nodes.len()).expect("an AST arena holds under 2**32 nodes"))
-            .map(NodeId)
+        #[cfg(feature = "forge-counters")]
+        NODES_LISTED.set(nodes_listed() + self.len());
+        (0..u32::try_from(self.len()).expect("an AST arena holds under 2**32 nodes")).map(NodeId)
+    }
+
+    /// The nodes behind `raw`, in arena order: a node stands behind each of its children.
+    pub fn ids_after(&self, raw: NodeId) -> impl Iterator<Item = NodeId> + use<> {
+        (raw.0 + 1..u32::try_from(self.len()).unwrap_or(u32::MAX)).map(NodeId)
     }
 
     /// Whether the arena holds no node.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
+        self.len() == 0
     }
 
     /// Add a node whose `__post_init__` checks are known to hold.
@@ -1879,23 +2195,87 @@ impl Ast {
         self.replacements.as_ref()?.get(&raw).copied()
     }
 
-    /// Record that `literal` stands where the source reads a constant.
-    pub fn mark_constant_read(&mut self, literal: Id<LiteralExpr>) {
-        Arc::make_mut(self.constant_reads.get_or_insert_with(Arc::default)).insert(literal.raw());
+    /// What the source writes for a literal: its place, whichever copy of it this is, and its
+    /// value, since each literal in the body of a `def` stands at the place of the call.
+    /// As the key of an ordered map it compares a long text only with one at the same place.
+    #[must_use]
+    pub fn written_literal(&self, literal: Id<LiteralExpr>) -> (Span, Option<Arc<str>>, String) {
+        let node = self.get(self.replaced_literal(literal.raw()).unwrap_or(literal));
+        let place = Span {
+            occurrence: 0,
+            ..node.span.clone()
+        };
+        match &node.value {
+            LiteralValue::Str(text) => (place, Some(text.clone()), String::new()),
+            // One copy of a number can be read as a Float and another as it is.
+            value => (place, None, format!("{:?}", value.typed("Float"))),
+        }
     }
 
-    /// Whether `literal`, or the literal that it copies, stands where the source reads a constant.
+    /// Note that a number which a pass writes for the smallest Int holds its sign.
+    pub fn sign_least_int(&mut self) {
+        self.signs_least_int = true;
+    }
+
+    /// Whether the smallest Int is one literal with its sign.
     #[must_use]
-    pub fn reads_constant(&self, literal: Id<LiteralExpr>) -> bool {
-        (self.constant_reads.as_ref()).is_some_and(|reads| reads.contains(&literal.raw()))
+    pub fn signs_least_int(&self) -> bool {
+        self.signs_least_int
+    }
+
+    /// Note what the literal `raw`, and a copy of it, is.
+    pub fn name_literal(&mut self, raw: NodeId, origin: LiteralOrigin) {
+        Arc::make_mut(self.origins.get_or_insert_with(Arc::default)).insert(raw, origin);
+    }
+
+    /// What the literal `raw` is, where it is no literal of the source.
+    #[must_use]
+    pub fn literal_origin(&self, raw: NodeId) -> Option<LiteralOrigin> {
+        self.origins.as_ref()?.get(&raw).copied()
+    }
+
+    /// Where the source writes the value of a literal that stands at another place: the value of a
+    /// top-level constant, the literal in the body of a `def`, or each of them that a number which
+    /// Pietto computes comes from.
+    #[must_use]
+    pub fn declared_places(&self, literal: Id<LiteralExpr>) -> &[Span] {
+        let literal = self.replaced_literal(literal.raw()).unwrap_or(literal);
+        let places = self
+            .declared
+            .as_ref()
+            .and_then(|map| map.get(&literal.raw()));
+        places.map_or(&[], |places| places)
+    }
+
+    /// Note the [`declared_places`](Self::declared_places) of the literal `raw` and its copies.
+    pub fn declare_literal(&mut self, raw: NodeId, places: Arc<[Span]>) {
+        Arc::make_mut(self.declared.get_or_insert_with(Arc::default)).insert(raw, places);
+    }
+
+    /// Note that the name or value `raw`, and a copy of it, stands where the source writes `written`.
+    pub fn note_written(&mut self, raw: NodeId, written: NodeId) {
+        Arc::make_mut(self.written.get_or_insert_with(Arc::default)).insert(raw, written);
+    }
+
+    /// What the source writes where a pass put `raw`: the name of a column that it made, the value of
+    /// a `let` or the number of a calculation.
+    #[must_use]
+    pub fn written(&self, raw: NodeId) -> Option<NodeId> {
+        self.written.as_ref()?.get(&raw).copied()
     }
 
     fn push_copy(&mut self, original: NodeId, node: Node) -> NodeId {
         let copy = self.push_node(node);
-        if let Some(reads) = &mut self.constant_reads
-            && reads.contains(&original)
+        if let Some(written) = self.written(original) {
+            self.note_written(copy, written);
+        }
+        if let Some(origin) = self.literal_origin(original) {
+            self.name_literal(copy, origin);
+        }
+        if let Some(map) = &mut self.declared
+            && let Some(places) = map.get(&original).cloned()
         {
-            Arc::make_mut(reads).insert(copy);
+            Arc::make_mut(map).insert(copy, places);
         }
         if let Some(map) = &mut self.replacements
             && let Some(&source) = map.get(&original)
@@ -1934,8 +2314,24 @@ impl Ast {
     /// When `raw` is one of the two classes that are not a `Node`.
     pub fn replace_span(&mut self, raw: NodeId, span: Span) -> Result<NodeId, AstError> {
         let mut node = self.node(raw).clone();
-        *node.span_mut().expect("a Node has a span") = span;
+        let at = node.span_mut().expect("a Node has a span");
+        let from = Span {
+            occurrence: 0,
+            ..std::mem::replace(at, span)
+        };
+        let moved = from
+            != Span {
+                occurrence: 0,
+                ..at.clone()
+            };
         check(&node, self)?;
+        // The body of a `def` stands at the place of each call.
+        if moved
+            && let Some(literal) = self.cast::<LiteralExpr>(raw)
+            && self.declared_places(literal).is_empty()
+        {
+            self.declare_literal(raw, Arc::new([from]));
+        }
         Ok(self.push_copy(raw, node))
     }
 
@@ -1948,14 +2344,21 @@ impl Ast {
     /// # Panics
     /// When the arenas together hold `u32::MAX` nodes or more.
     pub fn append(&mut self, other: Self) -> u32 {
-        let offset = u32::try_from(self.nodes.len()).expect("an AST arena holds under 2**32 nodes");
-        self.own_nodes().reserve(other.nodes.len());
-        for node in other.nodes.iter() {
+        let offset = u32::try_from(self.len()).expect("an AST arena holds under 2**32 nodes");
+        self.own_nodes().reserve(other.len());
+        for node in other.nodes.iter().chain(&*other.tail) {
             let node = node.map_fields(self, &mut |_, raw| raw.rebased(offset));
             self.push_node(node);
         }
         for (raw, arguments) in Arc::unwrap_or_clone(other.inlined) {
             self.own_inlined().insert(raw.rebased(offset), arguments);
+        }
+        if let Some(map) = other.shared_arguments {
+            let dest = Arc::make_mut(self.shared_arguments.get_or_insert_with(Arc::default));
+            for (raw, arguments) in Arc::unwrap_or_clone(map) {
+                let arguments = arguments.into_iter().map(|id| id.rebased(offset)).collect();
+                dest.insert(raw.rebased(offset), arguments);
+            }
         }
         if let Some(map) = other.replacements {
             let dest = Arc::make_mut(self.replacements.get_or_insert_with(Arc::default));
@@ -1963,15 +2366,20 @@ impl Ast {
                 dest.insert(raw.rebased(offset), source.rebased(offset));
             }
         }
-        if let Some(reads) = other.constant_reads {
-            let dest = Arc::make_mut(self.constant_reads.get_or_insert_with(Arc::default));
-            dest.extend(reads.iter().map(|raw| raw.rebased(offset)));
+        for (raw, origin) in other.origins.iter().flat_map(|origins| origins.iter()) {
+            self.name_literal(raw.rebased(offset), *origin);
+        }
+        for (raw, places) in other.declared.iter().flat_map(|declared| declared.iter()) {
+            self.declare_literal(raw.rebased(offset), places.clone());
+        }
+        for (raw, written) in other.written.iter().flat_map(|written| written.iter()) {
+            self.note_written(raw.rebased(offset), written.rebased(offset));
         }
         offset
     }
 
     pub(crate) fn push_node(&mut self, node: Node) -> NodeId {
-        let index = u32::try_from(self.nodes.len()).expect("an AST arena holds under 2**32 nodes");
+        let index = u32::try_from(self.len()).expect("an AST arena holds under 2**32 nodes");
         self.own_nodes().push(node);
         NodeId(index)
     }
@@ -1991,7 +2399,10 @@ impl Ast {
     /// When `raw` comes from another arena.
     #[must_use]
     pub fn node(&self, raw: NodeId) -> &Node {
-        &self.nodes[raw.index()]
+        #[cfg(feature = "forge-counters")]
+        NODES_READ.set(nodes_read() + 1);
+        let at = raw.index();
+        (self.nodes.get(at)).unwrap_or_else(|| &self.tail[at - self.nodes.len()])
     }
 
     /// `raw` as a `T`, when it names one (`type(node) is T`).
@@ -2012,14 +2423,65 @@ impl Ast {
         self.node(raw).fields()
     }
 
+    /// A shared column has one type, but each use has its own parameter contracts.
+    pub fn share_argument(&mut self, held: Expr, argument: Expr) {
+        if held != argument
+            && (!self.inlined_arguments_raw(argument.raw()).is_empty()
+                || !self.inlined_arguments_raw(held.raw()).is_empty())
+        {
+            Arc::make_mut(self.shared_arguments.get_or_insert_with(Arc::default))
+                .entry(held.raw())
+                .or_default()
+                .push(argument.raw());
+        }
+    }
+
+    /// Check each call independently, from its innermost parameter outwards.
+    pub fn argument_checks(
+        &self,
+        expression: Expr,
+    ) -> impl Iterator<Item = (NodeId, &[InlinedArgument])> {
+        let others = self
+            .shared_arguments
+            .as_ref()
+            .and_then(|map| map.get(&expression.raw()));
+        std::iter::once(expression.raw())
+            .chain(others.into_iter().flatten().copied())
+            .map(|id| (id, self.inlined_arguments_raw(id)))
+    }
+
+    /// The original expressions and parameters, including those now read
+    /// through a private column in another query.
+    pub fn parameter_origins(&self) -> impl Iterator<Item = (NodeId, &InlinedArgument)> {
+        self.inlined
+            .iter()
+            .flat_map(|(&id, slots)| slots.iter().map(move |slot| (id, slot)))
+    }
+
+    /// The occurrences which share the type of a projection.
+    pub fn shared_origins(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.shared_arguments.iter().flat_map(|columns| {
+            columns
+                .iter()
+                .flat_map(|(&held, uses)| std::iter::once(held).chain(uses.iter().copied()))
+        })
+    }
+
+    /// The parameters on this spelling alone, before sharing a projection.
+    #[must_use]
+    pub fn own_inlined_arguments(&self, expression: Expr) -> &[InlinedArgument] {
+        self.inlined_arguments_raw(expression.raw())
+    }
+
     /// `inlined_arguments`: the `def` parameters `expression` is the inlined
     /// argument of; empty for parsed source and for every node `replace()`
     /// builds.
     #[must_use]
     pub fn inlined_arguments(&self, expression: Expr) -> &[InlinedArgument] {
-        self.inlined
-            .get(&expression.raw())
-            .map_or(&[], Vec::as_slice)
+        // A plain first projection can also be the argument of a later call.
+        self.argument_checks(expression)
+            .find_map(|(_, slots)| (!slots.is_empty()).then_some(slots))
+            .unwrap_or_default()
     }
 
     /// `with_inlined_argument`: a new expression equal to `expression` (its

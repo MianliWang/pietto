@@ -149,7 +149,7 @@ def test_invalid_count_shape_stops_before_sql_without_artifacts(
 ) -> None:
     path = tmp_path / "invalid-count.pietto"
     path.write_text(
-        'shape Order:\n    status: Text\nsource orders: Order = postgres.table("orders")\ntable paid_order_stats:\n    from orders\n    select:\n        total = count() if True else 1\n',
+        'shape Order:\n    status: Text\nsource orders: Order = postgres.table("orders")\ntable paid_order_stats:\n    from orders\n    select:\n        total = count() if any(o.status == "x" for o in orders) else 1\n',
         encoding="utf-8",
     )
 

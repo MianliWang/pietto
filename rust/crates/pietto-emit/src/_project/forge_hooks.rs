@@ -34,6 +34,12 @@ impl Drop for Patch {
     }
 }
 
+/// Whether any function answers through a replacement.
+#[must_use]
+pub fn patched() -> bool {
+    PATCHES.with(|patches| !patches.borrow().is_empty())
+}
+
 /// A forbidden stage's entry (Python's `monkeypatch.setattr(module, name, forbidden)`): runs
 /// the `fn()` installed under `name`, a test's panic.
 pub fn called(name: &str) {

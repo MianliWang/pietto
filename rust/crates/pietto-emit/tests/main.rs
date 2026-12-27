@@ -6,6 +6,7 @@
 
 #[allow(clippy::arc_with_non_send_sync)] // the plan and emission types are not `Send`/`Sync`
 mod forge;
+use forge::recorded_orders;
 
 #[path = "../../pietto-ast/tests/thread_hook.rs"]
 mod thread_hook;
@@ -58,8 +59,6 @@ mod forge_l5fx_qbir;
 mod inspection;
 #[path = "laws_oracle.rs"]
 mod laws_oracle;
-#[path = "levels.rs"]
-mod levels;
 #[path = "lineage.rs"]
 mod lineage;
 #[path = "memory_project.rs"]

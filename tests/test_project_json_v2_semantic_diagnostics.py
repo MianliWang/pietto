@@ -157,6 +157,7 @@ _FLAT_HEAD = (
     "    id: Int\n"
     "    n: Int | None\n"
     "    t: Text | None\n"
+    "    id_key = unique(id)\n"
     'source src: T = postgres.table("src")\n'
 )
 _FLAT_EXPRESSION_ERRORS = (
@@ -174,7 +175,7 @@ _FLAT_EXPRESSION_ERRORS = (
 @pytest.mark.parametrize(
     ("files", "path", "line"),
     (
-        ({"main.pietto": _FLAT_HEAD + _FLAT_EXPRESSION_ERRORS}, "main.pietto", 10),
+        ({"main.pietto": _FLAT_HEAD + _FLAT_EXPRESSION_ERRORS}, "main.pietto", 11),
         (
             {
                 "a.pietto": _FLAT_HEAD.replace("    t:", "    x: Int\n    t:")
@@ -215,8 +216,7 @@ def test_a_legacy_flat_check_reports_each_expression_error_as_a_single_file_does
         (
             "PIE-S2105",
             (path, line + 1, 13, line + 1, 21),
-            "Invalid cast from Text to Float: "
-            "only Int-to-Float conversion is supported",
+            "Invalid cast from Text to Float: Float takes an Int or a Decimal",
         ),
         ("PIE-S2102", (path, line + 2, 13, line + 2, 19), "Unknown field: nosuch"),
         (
@@ -367,10 +367,10 @@ def test_a_legacy_flat_check_reports_its_model_errors_first_and_once(
     assert cli.main(["check", "--project", str(root), "--format", "json"]) == 1
 
     assert _located(_read_json_document(capsys)) == [
-        ("PIE-S2301", ("main.pietto", 11, 5, 11, 17), "Unknown relation: nowhere"),
+        ("PIE-S2301", ("main.pietto", 12, 5, 12, 17), "Unknown relation: nowhere"),
         (
             "PIE-S2105",
-            ("main.pietto", 9, 13, 9, 19),
+            ("main.pietto", 10, 13, 10, 19),
             ANY,
         ),
     ]
@@ -394,7 +394,7 @@ def test_a_legacy_flat_check_past_the_expression_bound_reports_its_limit(
     command = ["check", "--project", str(root), "--format", "json"]
     unknown_relation = (
         "PIE-S2301",
-        ("a.pietto", 11, 5, 11, 17),
+        ("a.pietto", 12, 5, 12, 17),
         "Unknown relation: nowhere",
     )
 
@@ -403,7 +403,7 @@ def test_a_legacy_flat_check_past_the_expression_bound_reports_its_limit(
         unknown_relation,
         (
             "PIE-S2105",
-            ("a.pietto", 9, 13, 9, 19),
+            ("a.pietto", 10, 13, 10, 19),
             ANY,
         ),
     ]
@@ -446,7 +446,7 @@ _LEGACY_FLAT_JOIN_WINDOWS = _FLAT_HEAD + (
 )
 _LEGACY_FLAT_SINGLE_FILE_SQL_LIMITS = (
     "enum Status:\n    active\n    closed\ntype A = Status\n"
-    "shape T:\n    id: Int\n    n: Int | None\n    t: Text | None\n"
+    "shape T:\n    id: Int\n    n: Int | None\n    t: Text | None\n    id_key = unique(id)\n"
     "    s: A\n"
     'source src: T = postgres.table("app.src.x")\n'
     "query lets:\n    from src\n    let lo = lower(t)\n    let a0 = n + n\n"
@@ -467,7 +467,7 @@ _LEGACY_FLAT_CONNECTORS = (
 _LEGACY_FLAT_SHARED_REFUSALS = (
     "enum Status:\n    active\n    closed\ntype A = Status\n"
     "shape T:\n    id: Int\n    n: Int | None\n    m: Int\n"
-    "    u: Text\n    s: A\n    e: Status\n"
+    "    u: Text\n    s: A\n    e: Status\n    k_id = unique(id)\n"
     'source src: T = postgres.table("src")\n'
     "query conflict:\n    from src\n    let k = n + 1\n    select:\n"
     "        k = id\n"
@@ -551,7 +551,7 @@ _LEGACY_FLAT_JOIN_REFUSALS = {
             "JOIN r: a schema_version = 1 project has no JOIN in the current "
             "syntax; set schema_version = 2 to check it.",
         )
-        for line in (14, 22)
+        for line in (15, 23)
     ],
 }
 
@@ -561,15 +561,15 @@ _LEGACY_FLAT_JOIN_REFUSALS = {
     (
         (
             _LEGACY_FLAT_JOIN_WINDOWS,
-            [("PIE-S2105", ("main.pietto", 34, 13, 34, 19), _PLUS_TEXT)],
+            [("PIE-S2105", ("main.pietto", 35, 13, 35, 19), _PLUS_TEXT)],
         ),
         (
             _LEGACY_FLAT_SINGLE_FILE_SQL_LIMITS,
-            [("PIE-S2105", ("main.pietto", 51, 13, 51, 19), _PLUS_TEXT)],
+            [("PIE-S2105", ("main.pietto", 52, 13, 52, 19), _PLUS_TEXT)],
         ),
         (
             _LEGACY_FLAT_GROUPED_LET,
-            [("PIE-S2105", ("main.pietto", 22, 13, 22, 19), _PLUS_TEXT)],
+            [("PIE-S2105", ("main.pietto", 23, 13, 23, 19), _PLUS_TEXT)],
         ),
         (
             _LEGACY_FLAT_CONNECTORS,
@@ -591,12 +591,12 @@ _LEGACY_FLAT_JOIN_REFUSALS = {
             [
                 (
                     "PIE-S2329",
-                    ("main.pietto", 15, 5, 15, 18),
+                    ("main.pietto", 16, 5, 16, 18),
                     "Let binding conflicts with projection output name: k",
                 ),
                 (
                     "PIE-S2104",
-                    ("main.pietto", 32, 13, 32, 25),
+                    ("main.pietto", 33, 13, 33, 25),
                     "Invalid arguments for function lag: "
                     "value and default must have the same exact type",
                 ),
@@ -604,11 +604,11 @@ _LEGACY_FLAT_JOIN_REFUSALS = {
         ),
         (
             _LEGACY_FLAT_LET_EXTREMA,
-            [("PIE-S2105", ("main.pietto", 9, 13, 9, 19), _PLUS_TEXT)],
+            [("PIE-S2105", ("main.pietto", 10, 13, 10, 19), _PLUS_TEXT)],
         ),
         (
             _LEGACY_FLAT_LET_EXTREMA_READ,
-            [("PIE-S2105", ("main.pietto", 14, 13, 14, 20), _PLUS_TEXT)],
+            [("PIE-S2105", ("main.pietto", 15, 13, 15, 20), _PLUS_TEXT)],
         ),
         (
             _LEGACY_FLAT_LET_TEMPORAL_EXTREMA,
@@ -625,12 +625,12 @@ _LEGACY_FLAT_JOIN_REFUSALS = {
                     "9223372036854775807",
                 )
                 for line, unit in (
-                    (10, "RANGE"),
-                    (11, "ROWS"),
-                    (12, "GROUPS"),
-                    (13, "ROWS"),
+                    (11, "RANGE"),
+                    (12, "ROWS"),
+                    (13, "GROUPS"),
                     (14, "ROWS"),
-                    (19, "ROWS"),
+                    (15, "ROWS"),
+                    (20, "ROWS"),
                 )
             ],
         ),
@@ -644,11 +644,11 @@ _LEGACY_FLAT_JOIN_REFUSALS = {
                     "must not exceed 9223372036854775807",
                 )
                 for line, end, name in (
-                    (11, 39, "ntile"),
-                    (12, 40, "lag"),
-                    (13, 44, "lead"),
-                    (14, 46, "nth_value"),
-                    (20, 39, "ntile"),
+                    (12, 39, "ntile"),
+                    (13, 40, "lag"),
+                    (14, 44, "lead"),
+                    (15, 46, "nth_value"),
+                    (21, 39, "ntile"),
                 )
             ],
         ),
@@ -658,9 +658,7 @@ _LEGACY_FLAT_JOIN_REFUSALS = {
                 (
                     "PIE-S2104",
                     ("main.pietto", line, 18, line, 33),
-                    "Invalid arguments for function round: write round(value) "
-                    "with a Decimal or Float value, or round(value, digits) with "
-                    "a Decimal value and digits an Int literal from -30 to 30",
+                    "Invalid arguments for function round: write round(value) with a Decimal or Float value, or round(value, digits) with a Decimal value and digits an Int literal from -30 to 30; write `round(ratio * 100.0) / 100.0` (not on SQLite), or declare the field a Decimal",
                 )
                 for line in (7, 11)
             ],
@@ -727,7 +725,7 @@ _EXPLICIT_MODULE_REFUSALS = {
     _LEGACY_FLAT_SINGLE_FILE_SQL_LIMITS: [
         (
             "PIE-S2380",
-            ("main.pietto", 47, 9, 47, 11),
+            ("main.pietto", 48, 9, 48, 11),
             "Constant ORDER BY key: a target reads a bare constant key as a "
             "column position or rejects it",
         )
@@ -758,11 +756,11 @@ def test_a_legacy_flat_check_reads_ungrouped_order_by_keys_as_a_single_file_does
     # could not name a SELECT output) and `n` silently sorted by the input
     # field.
     expected = [
-        ("PIE-S2102", ("main.pietto", 20, 9, 20, 10), "Unknown field: x"),
-        ("PIE-S2102", ("main.pietto", 21, 10, 21, 11), "Unknown field: x"),
+        ("PIE-S2102", ("main.pietto", 21, 9, 21, 10), "Unknown field: x"),
+        ("PIE-S2102", ("main.pietto", 22, 10, 22, 11), "Unknown field: x"),
         (
             "PIE-S2102",
-            ("main.pietto", 27, 9, 27, 10),
+            ("main.pietto", 28, 9, 28, 10),
             "Ambiguous field: n is both the input field src.n and a SELECT "
             "output; write src.n, or give the output another name",
         ),
@@ -790,15 +788,15 @@ def test_unknown_order_names_are_independent_of_failed_projection_types(
     _write(root, "main.pietto", source)
     assert cli.main(["check", "--project", str(root), "--format", "json"]) == 1
     assert _located(_read_json_document(capsys)) == [
-        ("PIE-S2102", ("main.pietto", 8, 20, 8, 26), "Unknown field: nosuch"),
-        ("PIE-S2102", ("main.pietto", 9, 17, 9, 18), "Unknown field: k"),
-        ("PIE-S2102", ("main.pietto", 9, 28, 9, 33), "Unknown field: other"),
+        ("PIE-S2102", ("main.pietto", 9, 20, 9, 26), "Unknown field: nosuch"),
+        ("PIE-S2102", ("main.pietto", 10, 17, 10, 18), "Unknown field: k"),
+        ("PIE-S2102", ("main.pietto", 10, 28, 10, 33), "Unknown field: other"),
     ]
     assert cli.main(["check", "--project", str(root)]) == 1
     assert capsys.readouterr().err == (
-        "main.pietto:8:20 PIE-S2102 error: Unknown field: nosuch\n"
-        "main.pietto:9:17 PIE-S2102 error: Unknown field: k\n"
-        "main.pietto:9:28 PIE-S2102 error: Unknown field: other\n"
+        "main.pietto:9:20 PIE-S2102 error: Unknown field: nosuch\n"
+        "main.pietto:10:17 PIE-S2102 error: Unknown field: k\n"
+        "main.pietto:10:28 PIE-S2102 error: Unknown field: other\n"
     )
 
 
@@ -807,19 +805,19 @@ def test_unknown_order_names_are_independent_of_failed_projection_types(
     (
         (
             "select id, y = nosuch + 1\n    order by y, k + 1",
-            [("PIE-S2102", 8, 20)],
+            [("PIE-S2102", 9, 20)],
         ),
         (
             "select id, nosuch + 1\n    order by k",
-            [("PIE-S2102", 8, 16)],
+            [("PIE-S2304", 9, 16), ("PIE-S2102", 9, 16)],
         ),
         (
             "select id, y = nosuch + 1, y = 1\n    order by k",
-            [("PIE-S2102", 8, 20), ("PIE-S2305", 8, 32)],
+            [("PIE-S2102", 9, 20), ("PIE-S2305", 9, 32)],
         ),
         (
             "where id > 1\n    select y = nosuch + 1\n    order by k",
-            [("PIE-S2102", 9, 16)],
+            [("PIE-S2102", 10, 16)],
         ),
     ),
 )
@@ -843,25 +841,25 @@ def test_project_failed_select_does_not_guess_order_keys(
     (
         (
             "    select:\n        id\n        nosuch\n        nosuch\n",
-            [("PIE-S2102", 10, 9), ("PIE-S2305", 11, 9)],
+            [("PIE-S2102", 11, 9), ("PIE-S2305", 12, 9)],
         ),
         (
             "    select:\n        x = nosuch\n        x = nosuch\n",
-            [("PIE-S2102", 9, 13), ("PIE-S2305", 10, 9)],
+            [("PIE-S2102", 10, 13), ("PIE-S2305", 11, 9)],
         ),
-        ("    select:\n        x = id\n        x = nosuch\n", [("PIE-S2305", 10, 9)]),
+        ("    select:\n        x = id\n        x = nosuch\n", [("PIE-S2305", 11, 9)]),
         (
             "    group by:\n        id\n    select:\n        id\n        nosuch\n"
             "        nosuch\n",
-            [("PIE-S2102", 12, 9), ("PIE-S2305", 13, 9)],
+            [("PIE-S2102", 13, 9), ("PIE-S2305", 14, 9)],
         ),
         (
             "    select:\n        src.nosuch\n        src.nosuch\n",
-            [("PIE-S2102", 9, 9), ("PIE-S2102", 10, 9), ("PIE-S2305", 10, 9)],
+            [("PIE-S2102", 10, 9), ("PIE-S2102", 11, 9), ("PIE-S2305", 11, 9)],
         ),
         (
             "    select:\n        x = nosuch + 1\n        x = nosuch + 1\n",
-            [("PIE-S2102", 9, 13), ("PIE-S2305", 10, 9), ("PIE-S2102", 10, 13)],
+            [("PIE-S2102", 10, 13), ("PIE-S2305", 11, 9), ("PIE-S2102", 11, 13)],
         ),
     ),
     ids=("bare", "renamed", "known", "grouped", "dotted", "computed"),

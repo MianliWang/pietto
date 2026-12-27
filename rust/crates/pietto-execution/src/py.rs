@@ -120,6 +120,7 @@ pub enum Instance {
     MySQLDeploymentPremise(std::sync::Arc<crate::execution::_access::MySQLDeploymentPremise>),
     DuckDBArrowInput(std::sync::Arc<crate::execution::_access::DuckDBArrowInput>),
     SQLiteFileInput(std::sync::Arc<crate::execution::_access::SQLiteFileInput>),
+    DuckDBArrowResources(std::sync::Arc<crate::execution::_access::DuckDBArrowResources>),
     ExecutionLimits(std::sync::Arc<crate::execution::_access::ExecutionLimits>),
     #[cfg(unix)]
     WorkspaceRef(std::sync::Arc<crate::execution::_workspace::WorkspaceRef>),
@@ -147,6 +148,7 @@ impl Value {
                 Instance::MySQLAccess(_) => "MySQLAccess",
                 Instance::MySQLDeploymentPremise(_) => "MySQLDeploymentPremise",
                 Instance::DuckDBArrowInput(_) => "DuckDBArrowInput",
+                Instance::DuckDBArrowResources(_) => "DuckDBArrowResources",
                 Instance::SQLiteFileInput(_) => "SQLiteFileInput",
                 Instance::ExecutionLimits(_) => "ExecutionLimits",
                 #[cfg(unix)]
@@ -255,6 +257,7 @@ impl Value {
                 Instance::PostgresAccess(a) => a.__repr__()?,
                 Instance::MySQLAccess(a) => a.__repr__()?,
                 Instance::DuckDBArrowInput(a) => a.__repr__()?,
+                Instance::DuckDBArrowResources(r) => r.__repr__()?,
                 Instance::ExecutionLimits(l) => l.__repr__()?,
                 #[cfg(unix)]
                 Instance::WorkspaceRef(w) => w.__repr__(),

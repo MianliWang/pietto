@@ -148,14 +148,15 @@ fn distinct_keeps_text_and_nullable_keys_on_each_matching_connector() {
         };
         assert!(result.diagnostics.is_empty(), "{family}: {result:?}");
         let sql = &result.artifacts[0].sql;
-        let select = match family {
-            "mysql" => format!(
-                "SELECT {} DISTINCT\n",
-                pietto_sql::sql::mysql_render::MYSQL_HINT
+        // MySQL keeps the rows apart by the bytes of `v`, whatever its collation.
+        let (select, key) = match family {
+            "mysql" => (
+                format!("SELECT {}\n", pietto_sql::sql::mysql_render::MYSQL_HINT),
+                "GROUP BY\n    `data`.`v` COLLATE utf8mb4_0900_bin,\n    `b`\n",
             ),
-            _ => "SELECT DISTINCT\n".into(),
+            _ => ("SELECT DISTINCT\n".into(), "SELECT DISTINCT\n"),
         };
-        assert!(sql.starts_with(&select), "{sql}");
+        assert!(sql.starts_with(&select) && sql.contains(key), "{sql}");
         assert!(
             sql.contains("WHERE ") && sql.contains("ORDER BY\n"),
             "{sql}"

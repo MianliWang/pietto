@@ -2,8 +2,8 @@
 //!
 //! The order of `first` and `last`: a single file's static determinism
 //! proof. The order must name one row, so Pietto never picks a winner: every
-//! key is a direct field of the FROM input that is never None on a member
-//! row, and the keys with the GROUP BY keys cover one `unique(...)` of the
+//! key is a direct field of the FROM input, and the keys that are never None
+//! on a member row cover, with such GROUP BY keys, one `unique(...)` of the
 //! FROM source's shape.
 #![allow(clippy::too_many_arguments)] // Python signatures kept (RS-6)
 
@@ -20,8 +20,11 @@ use crate::py::TableDefOrQueryDef;
 use crate::semantic::aggregates::{
     ORDERED_VALUE_AGGREGATE_NAMES, aggregate_composition_leaves, semantic_aggregate_call_name,
 };
+use crate::semantic::grouping_sets::{keys_of_groups, sets_of};
+use crate::semantic::member_reads::{CallKey, ModelReads, call_key};
 use crate::semantic::model::{EffectiveNullability, RowSchema, ValueType, ValueTypeKind};
 use crate::semantic::null_warnings::where_not_none_reads;
+use crate::semantic::premises::{PremiseRole, Reliance, SourceKey, rely};
 use crate::semantic::relations::RelationDefinition;
 
 /// `definition.<field>` of a `TableDef` or `QueryDef`.
@@ -47,7 +50,8 @@ fn call_name(ast: &Ast, call: Id<CallExpr>) -> String {
 /// py: `semantic/ordered_values.py:58` — PIE-S2334 at a `first` or `last`
 /// over JOIN rows and PIE-S2104 at the first key of its order that fails the
 /// proof, for each such call that is a direct SELECT aggregate leaf whose
-/// typing admitted it and has no error in `reported`.
+/// typing admitted it and has no error in `reported`. One that waits for the plan of its query goes
+/// to `apart` instead.
 pub fn ordered_value_diagnostics(
     ast: &Ast,
     script: Id<Script>,
@@ -58,6 +62,8 @@ pub fn ordered_value_diagnostics(
     expression_value_types: &IndexMap<Expr, Arc<ValueType>>,
     let_expressions: &IndexMap<TableDefOrQueryDef, IndexMap<String, Expr>>,
     reported: &[Arc<Diagnostic>],
+    reliances: &mut IndexMap<TableDefOrQueryDef, Vec<Reliance<SourceKey>>>,
+    (models, apart): (&ModelReads, &mut Vec<CallKey>),
 ) -> Vec<Arc<Diagnostic>> {
     let empty_lets = IndexMap::new();
     let mut found = Vec::new();
@@ -65,7 +71,7 @@ pub fn ordered_value_diagnostics(
         let Some(definition) = TableDefOrQueryDef::of(item) else {
             continue;
         };
-        let (select_items, joined, from_clause, group_keys) =
+        let (select_items, joined, from_clause, group_keys, sets) =
             of_definition!(ast, definition, |b| (
                 b.select_items.clone(),
                 !b.join_clauses.is_empty() || !b.join_filters.is_empty(),
@@ -80,7 +86,9 @@ pub fn ordered_value_diagnostics(
                         })
                         .collect::<Vec<_>>()
                 }),
+                sets_of(ast, b.group_by_clause),
             ));
+        let groups = keys_of_groups(ast, &group_keys.unwrap_or_default(), &sets);
         for item in select_items {
             let leaves =
                 aggregate_composition_leaves(ast, ast.get(item).expression).unwrap_or_default();
@@ -100,7 +108,12 @@ pub fn ordered_value_diagnostics(
                     continue;
                 }
                 if joined {
-                    found.push(ordered_value_join_diagnostic(ast, call));
+                    let key = call_key(&ast.get(call).span);
+                    if models.joinless(key) {
+                        apart.push(key);
+                    } else {
+                        found.push(ordered_value_join_diagnostic(ast, call));
+                    }
                     continue;
                 }
                 let source = from_resolutions.get(&from_clause);
@@ -129,12 +142,16 @@ pub fn ordered_value_diagnostics(
                         .get(*id)
                         .shape_name
                         .as_ref()
-                        .and_then(|name| type_symbols.get(name)),
+                        .and_then(|name| type_symbols.get(name))
+                        .and_then(|item| match item {
+                            Definition::ShapeDef(shape) => Some(*shape),
+                            _ => None,
+                        }),
                     _ => None,
                 };
                 let unique_keys: Vec<Vec<String>> = match shape {
-                    Some(Definition::ShapeDef(shape)) => ast
-                        .get(*shape)
+                    Some(shape) => ast
+                        .get(shape)
                         .uniques()
                         .into_iter()
                         .map(|unique| ast.get(unique).field_names.clone())
@@ -160,18 +177,32 @@ pub fn ordered_value_diagnostics(
                     Some(name) if !name.is_empty() => name.clone(),
                     _ => from.source_name.clone(),
                 };
-                if let Some(problem) = ordered_value_order_diagnostic(
-                    ast,
-                    call,
-                    &fields,
-                    &qualifier,
-                    let_expressions.get(&definition).unwrap_or(&empty_lets),
-                    &definition,
-                    group_keys.as_deref().unwrap_or_default(),
-                    &unique_keys,
-                    source_keys,
-                ) {
-                    found.push(problem);
+                for group in &groups {
+                    match ordered_value_order_diagnostic(
+                        ast,
+                        call,
+                        &fields,
+                        &qualifier,
+                        let_expressions.get(&definition).unwrap_or(&empty_lets),
+                        &definition,
+                        &group.keys,
+                        &unique_keys,
+                        source_keys,
+                    ) {
+                        Err(problem) => {
+                            found.push(group.named(problem));
+                            break;
+                        }
+                        Ok(key) => {
+                            if let (Some(RelationDefinition::SourceDef(source)), Some(shape)) =
+                                (source, shape)
+                            {
+                                let key = ast.get(shape).uniques()[key];
+                                let relied = reliances.entry(definition).or_default();
+                                rely(relied, (*source, key), PremiseRole::OrderedValue);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -181,7 +212,7 @@ pub fn ordered_value_diagnostics(
 
 /// py: `semantic/ordered_values.py:140` — whether an error of `reported`
 /// lies inside `call`: its value or an order key failed to type, or the call
-/// itself was refused.
+/// itself was refused. A project's PIE-S2333 at the call speaks of its relation.
 pub fn ordered_value_reported(ast: &Ast, call: Id<CallExpr>, reported: &[Arc<Diagnostic>]) -> bool {
     let span = &ast.get(call).span;
     let start = (i64::from(span.line), i64::from(span.column));
@@ -190,6 +221,7 @@ pub fn ordered_value_reported(ast: &Ast, call: Id<CallExpr>, reported: &[Arc<Dia
         let location = &diagnostic.location;
         let at = (location.line, location.column);
         diagnostic.severity == Severity::Error
+            && diagnostic.code != "PIE-S2333"
             && location.path.as_ref() == span.path.as_deref()
             && start <= at
             && at < end
@@ -221,10 +253,12 @@ pub fn ordered_value_join_diagnostic(ast: &Ast, call: Id<CallExpr>) -> Arc<Diagn
     )
 }
 
-/// py: `semantic/ordered_values.py:168` — PIE-S2104 at the first failure of
-/// the order proof of `call`, a `first` or `last` over one input whose
-/// fields `fields` maps to whether it may be None, or None when its order
-/// ends in a unique key.
+/// py: `semantic/ordered_values.py:168` — the order proof of `call`, a `first`
+/// or `last` over one input whose fields `fields` maps to whether it may be
+/// None: the position of the first of `unique_keys` that the order covers.
+///
+/// # Errors
+/// PIE-S2104 at the first failure.
 pub fn ordered_value_order_diagnostic(
     ast: &Ast,
     call: Id<CallExpr>,
@@ -235,7 +269,7 @@ pub fn ordered_value_order_diagnostic(
     group_keys: &[Expr],
     unique_keys: &[Vec<String>],
     source_keys: bool,
-) -> Option<Arc<Diagnostic>> {
+) -> Result<usize, Arc<Diagnostic>> {
     let name = call_name(ast, call);
     let field = |expression: Expr| -> Option<String> {
         let mut expression = expression;
@@ -263,18 +297,14 @@ pub fn ordered_value_order_diagnostic(
             _ => None,
         }
     };
-    let tested: BTreeSet<Option<String>> = where_not_none_reads(ast, r#where, lets, &|leaf| {
-        field(match leaf {
-            NameOrDotted::NameExpr(id) => Expr::NameExpr(id),
-            NameOrDotted::DottedNameExpr(id) => Expr::DottedNameExpr(id),
-        })
-    });
+    let tested: BTreeSet<Option<String>> = where_not_none_reads(ast, r#where, lets, &field);
     let never_none = |key: &str| !fields[key] || tested.contains(&Some(key.to_owned()));
     let mut covered: HashSet<String> = HashSet::new();
+    let mut nullable: Vec<(Expr, String)> = Vec::new();
     for item in &ast.get(call).aggregate_order_by {
         let expression = ast.get(*item).expression;
         let Some(key) = field(expression) else {
-            return Some(_diagnostic(
+            return Err(_diagnostic(
                 ast,
                 expression,
                 &format!("Order key of {name} must be a direct field"),
@@ -282,22 +312,11 @@ pub fn ordered_value_order_diagnostic(
                 "PIE-S2104",
             ));
         };
-        if !never_none(&key) {
-            return Some(_diagnostic(
-                ast,
-                expression,
-                &format!(
-                    "Order key {key} of {name} may be None, and None has no promised place in \
-                     the order"
-                ),
-                Some(&format!(
-                    "add `{key} is not None` to the query's `where` as a top-level `and` test, or \
-                     order by a key that is never None"
-                )),
-                "PIE-S2104",
-            ));
+        if never_none(&key) {
+            covered.insert(key);
+        } else {
+            nullable.push((expression, key));
         }
-        covered.insert(key);
     }
     covered.extend(
         group_keys
@@ -305,11 +324,32 @@ pub fn ordered_value_order_diagnostic(
             .filter_map(|group| field(*group))
             .filter(|key| never_none(key)),
     );
-    if unique_keys
+    let covering = unique_keys
         .iter()
-        .any(|unique| unique.iter().all(|key| covered.contains(key)))
+        .position(|unique| unique.iter().all(|key| covered.contains(key)));
+    if let Some(key) = covering {
+        return Ok(key);
+    }
+    // `unique` admits more than one row with None in its key.
+    let is_nullable = |key: &String| nullable.iter().any(|(_, name)| name == key);
+    let nearly = unique_keys
+        .iter()
+        .find(|unique| (unique.iter()).all(|key| covered.contains(key) || is_nullable(key)));
+    if let Some((expression, key)) =
+        nearly.and_then(|unique| nullable.iter().find(|(_, name)| unique.contains(name)))
     {
-        return None;
+        return Err(_diagnostic(
+            ast,
+            *expression,
+            &format!(
+                "Order key {key} of {name} may be None, and rows with None in a unique key may tie"
+            ),
+            Some(&format!(
+                "add `{key} is not None` to the query's `where` as a top-level `and` test, or \
+                 end the `order by` with a unique key that is never None"
+            )),
+            "PIE-S2104",
+        ));
     }
     let hint = if let Some(first) = unique_keys.first() {
         format!(
@@ -326,7 +366,7 @@ pub fn ordered_value_order_diagnostic(
              table or query"
         )
     };
-    Some(_diagnostic(
+    Err(_diagnostic(
         ast,
         Expr::CallExpr(call),
         &format!(

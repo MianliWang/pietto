@@ -388,6 +388,28 @@ fn test_current_and_retained_base_portable_coordinate_contracts_are_explicit() {
     assert_eq!(shifted.canonical_bytes, None);
 }
 
+/// The closed document shows the rows of a joined relation as one factor, at that relation's
+/// output and under each read of it.
+#[test]
+fn test_a_joined_relation_is_one_factor_of_the_document() {
+    let built = roots_of("grouped_join_chain");
+    let product = product(&built);
+    assert_eq!(evaluate(&product.document).status, Pure::Ok);
+    let uses: Vec<_> = (product.document.records.iter())
+        .filter(|record| record.kind == Record::GrainFactor)
+        .map(|record| {
+            ["kind", "use_kind"].map(|key| {
+                (record.fields.iter())
+                    .find(|field| field.key == *key)
+                    .and_then(|field| field.value.enumeration.as_ref()?.as_str())
+            })
+        })
+        .filter(|[kind, _]| *kind == Some("relation_domain"))
+        .map(|[_, use_kind]| use_kind)
+        .collect();
+    assert!(uses.contains(&Some("direct")) && uses.contains(&Some("join")));
+}
+
 /// tests/test_ir_project_query_inspection.py::test_pure_evaluator_normalizes_malformed_documents_without_text_echo
 #[test]
 fn test_pure_evaluator_normalizes_malformed_documents_without_text_echo() {

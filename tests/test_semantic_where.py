@@ -16,6 +16,10 @@ SOURCE = (
 EXPECTED_BOOL = "Expected Bool expression in where clause"
 
 
+def _not_a_test(way: str) -> str:
+    return f"{EXPECTED_BOOL}; a condition is a test: write `{way}`"
+
+
 def _diagnostics(tmp_path: Path, source: str, *options: str) -> list[dict]:
     return cli.check(tmp_path, source, *options).json["diagnostics"]
 
@@ -46,14 +50,16 @@ def test_simple_comparison_where_expression_is_bool(tmp_path: Path) -> None:
     assert _diagnostics(tmp_path, _filtered("count >= 1")) == []
 
 
-@pytest.mark.parametrize("field_name", ["text", "count"])
+@pytest.mark.parametrize(
+    ("field_name", "way"), [("text", 'text != ""'), ("count", "count != 0")]
+)
 def test_known_non_bool_table_where_reports_pie_s2202(
-    tmp_path: Path, field_name: str
+    tmp_path: Path, field_name: str, way: str
 ) -> None:
     diagnostics = _diagnostics(tmp_path, _filtered(field_name))
 
     assert [(d["code"], d["severity"], d["message"]) for d in diagnostics] == [
-        ("PIE-S2202", "error", EXPECTED_BOOL)
+        ("PIE-S2202", "error", _not_a_test(way))
     ]
 
 
@@ -130,9 +136,9 @@ def test_a_built_in_call_over_an_unknown_row_is_a_condition_of_its_result_type(
 
     assert _errors(tmp_path, source) == [
         ("PIE-S2303", 1, 1, "Source raw has no bound shape; row schema is unknown"),
-        ("PIE-S2202", 4, 11, EXPECTED_BOOL),
-        ("PIE-S2202", 9, 11, EXPECTED_BOOL),
-        ("PIE-S2202", 16, 11, EXPECTED_BOOL),
+        ("PIE-S2202", 4, 11, _not_a_test("x != 0")),
+        ("PIE-S2202", 9, 11, _not_a_test('x != ""')),
+        ("PIE-S2202", 16, 11, _not_a_test("v != 0")),
         (
             "PIE-S2105",
             22,
@@ -143,13 +149,13 @@ def test_a_built_in_call_over_an_unknown_row_is_a_condition_of_its_result_type(
             "PIE-S2105",
             28,
             11,
-            "Invalid operands for operator or: expected Bool operands",
+            'Invalid operands for operator or: expected Bool operands; a condition is a test: write `x != ""`',
         ),
         (
             "PIE-S2105",
             33,
             11,
-            "Invalid operands for operator not: expected Bool operand",
+            'Invalid operands for operator not: expected Bool operand; a condition is a test: write `x != ""`',
         ),
     ]
 
@@ -173,8 +179,8 @@ def test_a_built_in_call_of_null_values_is_a_condition_of_its_result_type(
     )
 
     assert _errors(tmp_path, source) == [
-        ("PIE-S2202", 8, 11, EXPECTED_BOOL),
-        ("PIE-S2202", 15, 11, EXPECTED_BOOL),
+        ("PIE-S2202", 8, 11, _not_a_test('x != ""')),
+        ("PIE-S2202", 15, 11, _not_a_test("j != 0")),
         ("PIE-S2102", 20, 15, "Unknown field: missing"),
         ("PIE-S2102", 25, 11, "Unknown field: missing"),
         (
@@ -230,7 +236,7 @@ def test_a_built_in_call_over_an_unknown_row_has_its_result_type_everywhere(
 
     assert _errors(tmp_path, source) == [
         ("PIE-S2303", 1, 1, "Source raw has no bound shape; row schema is unknown"),
-        ("PIE-S2202", 4, 11, EXPECTED_BOOL),
+        ("PIE-S2202", 4, 11, _not_a_test("x != 0")),
         ("PIE-S2105", 10, 13, plus),
         (
             "PIE-S2104",
@@ -253,7 +259,7 @@ def test_a_built_in_call_over_an_unknown_row_has_its_result_type_everywhere(
             16,
             13,
             "`/` of two Int values truncates in SQL (`7 / 2` is 3, not 3.5); "
-            "write `Float(x) / y` for a fractional result",
+            "write `Float(x) / y`, or `Decimal(x) / y` except on SQLite, for a fractional result",
         ),
         (
             "PIE-S2104",
@@ -266,7 +272,7 @@ def test_a_built_in_call_over_an_unknown_row_has_its_result_type_everywhere(
             "PIE-S2105",
             27,
             12,
-            "Invalid operands for operator and: expected Bool operands",
+            "Invalid operands for operator and: expected Bool operands; a condition is a test: write `n != 0`",
         ),
         ("PIE-S2330", 30, 19, "Let binding cannot reference a later binding: k"),
     ]

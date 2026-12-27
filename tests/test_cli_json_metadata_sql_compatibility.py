@@ -160,12 +160,12 @@ def test_combined_phase43_check_json_and_explain_shapes_remain_stable(
                 "SUM((`amount` + `tax`)) AS `total_amounts`",
                 f"CASE WHEN ABS(SUM({WEIGHTED})) < 1e300 THEN SUM({WEIGHTED}) + 0e0 ELSE SUM({WEIGHTED} * 0.5e0) * 2e0 END / COUNT({WEIGHTED}) AS `average_score`",
                 "COUNT((`amount` + `tax`)) AS `known_rows`",
-                f"COUNT(DISTINCT {mysql_lower('TRIM(`status`)')}) AS `unique_labels`",
+                f"COUNT(DISTINCT {mysql_lower('TRIM(`status`)')} COLLATE utf8mb4_0900_bin) AS `unique_labels`",
                 "GROUP BY\n    `orders`.`status`",
                 "HAVING",
                 "SUM((`amount` + `tax`)) > 10",
                 "COUNT((`amount` + `tax`)) > 0",
-                "ORDER BY\n    `orders`.`status` DESC",
+                "ORDER BY\n    ANY_VALUE(`orders`.`status`) COLLATE utf8mb4_0900_bin DESC",
             ),
             ("`gross`", "`weighted`", "`normalized`", "`key`"),
         ),
@@ -369,8 +369,8 @@ def test_emit_sql_output_writes_only_expanded_sql(
             "        status\n"
             "        total = count()\n"
             "    having:\n"
-            "        sum(gross) > 10\n",
-            "PIE-S2308",
+            "        gross > 10\n",
+            "PIE-S2324",
         ),
         (
             "    from orders\n"
@@ -381,8 +381,8 @@ def test_emit_sql_output_writes_only_expanded_sql(
             "        status\n"
             "        total = sum(gross)\n"
             "    having:\n"
-            "        sum(amount + tax) > 10\n",
-            "PIE-S2308",
+            "        sum(sum(gross)) > 10\n",
+            "PIE-S2311",
         ),
     ],
 )
@@ -465,7 +465,7 @@ def test_failed_explain_json_keeps_artifact_error_envelope_without_metadata(
         "        status\n"
         "        total = count()\n"
         "    having:\n"
-        "        sum(gross) > 10\n",
+        "        gross > 10\n",
     )
 
     assert cli.main(["explain", str(path), "--format", "json"]) == 1
@@ -478,7 +478,7 @@ def test_failed_explain_json_keeps_artifact_error_envelope_without_metadata(
     assert document["ok"] is False
     assert "metadata" not in document
     assert cast(dict[str, object], document["error"])["stage"] == "semantic"
-    assert "PIE-S2308" in [diagnostic["code"] for diagnostic in diagnostics]
+    assert "PIE-S2324" in [diagnostic["code"] for diagnostic in diagnostics]
     _assert_no_public_let_or_precision_surface(document)
 
 
@@ -487,7 +487,8 @@ def test_failed_explain_json_keeps_artifact_error_envelope_without_metadata(
     [
         (
             "avg(weighted) > 1.5",
-            'HAVING\n    (SUM(("score" * "weight") + 0.0) / COUNT(("score" * "weight"))) > 1.5',
+            'HAVING\n    (SUM(("score" * "weight") + 0.0) / COUNT(("score" * "weight")))'
+            " > CAST('1.5' AS pg_catalog.float8)",
         ),
         (
             "count(gross) > 0",

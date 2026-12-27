@@ -22,38 +22,42 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_array::builder::{
-    Decimal128Builder, Decimal256Builder, FixedSizeBinaryBuilder, PrimitiveBuilder,
+    Decimal128Builder, Decimal256Builder, FixedSizeBinaryBuilder, GenericStringBuilder,
+    PrimitiveBuilder,
 };
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
-    ArrowPrimitiveType, Date32Type, Decimal128Type, Decimal256Type, Float64Type, Int8Type,
-    Int16Type, Int32Type, Int64Type, TimestampMicrosecondType,
+    ArrowPrimitiveType, Date32Type, Decimal128Type, Decimal256Type, DurationMicrosecondType,
+    Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, TimestampMicrosecondType,
 };
 use arrow_array::{
-    Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Float64Array, LargeStringArray,
-    ListArray, RecordBatch, StringArray, StructArray, new_empty_array,
+    Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Float64Array, ListArray,
+    OffsetSizeTrait, RecordBatch, StructArray, make_array, new_empty_array,
 };
 use arrow_buffer::{Buffer, NullBuffer, OffsetBuffer, ScalarBuffer, i256};
 use arrow_data::ArrayData;
-use arrow_schema::{DataType, Field, Fields, Schema, SchemaRef, TimeUnit};
+use arrow_data::transform::{Capacities, MutableArrayData};
+use arrow_schema::{DataType, Field, FieldRef, Fields, Schema, SchemaRef, TimeUnit};
 use pietto_emit::_project::project_scalar_meaning::{
     MAX_TIMESTAMP_TICKS, MIN_TIMESTAMP_TICKS, TIMESTAMP_LOWER, TIMESTAMP_UPPER, civil_ticks,
 };
 use pietto_emit::_project::project_sql_emission_rows::INT_WIDTHS;
 use pietto_plan::_project::project_sql_emission_parameters::{Date, Datetime, DecimalValue};
 use pietto_plan::_project::project_sql_plan::Raised;
+use pietto_project_base::_project::project_verification_scope::Proven;
+use pietto_semantic::semantic::times::MAX_DURATION;
 use pyvalue::decimal::PyDecimal;
 use pyvalue::{PyInt, PyStr};
 
 use crate::_project::project_result_binding::{
     Bound, CHILD_KINDS, DecimalObservation, Leaf, MAX_CHILD_ROWS, ProducerFieldBinding,
-    ProducerResultBinding, verify_producer_binding,
+    ProducerResultBinding, scalar_name, verify_producer_binding,
 };
 use crate::_project::project_result_contract::{Raise, ResultError, ResultField, Shape, fail};
 
 /// py: `_project/project_arrow_result.py:40` (the pinned Arrow package of every public
 /// Arrow-producing flow)
-pub const PYARROW: (&str, &str, Option<&str>) = ("pyarrow", "26.0.1", Some("pyarrow"));
+pub const PYARROW: (&str, &str, Option<&str>) = ("pyarrow", "27.0.0", Some("pyarrow"));
 
 /// py: `_project/project_arrow_result.py:41`
 pub const DATE_LOWER: Date = Date {
@@ -133,6 +137,8 @@ pub struct ArrowResultBinding {
     pub decimal_widths: Requests<DecimalWidthRequest>,
     pub uuid_representations: Requests<UUIDRepresentationRequest>,
     pub field_labels: Requests<ArrowFieldLabelRequest>,
+    /// It passed the complete check beside its own producer: each batch asks for it.
+    pub proven: Proven,
 }
 
 /// A Python value a producer row or an Arrow scalar hands this module (exact types only: a
@@ -183,7 +189,7 @@ fn int_width(storage: &str) -> Option<i64> {
 
 /// The canonical name a scalar binding reads (`bound.field.shape.canonical.name`).
 fn kind_of(field: &ResultField) -> &str {
-    field.canonical().map_or("", |c| c.name.as_str())
+    field.canonical().map_or("", |c| scalar_name(c))
 }
 
 /// py: `_project/project_arrow_result.py:110`
@@ -525,6 +531,15 @@ pub fn _base_charge(
     rows: i64,
     limits: &BatchLimits,
 ) -> Result<i64, Raise> {
+    let charge = rows_charge(binding, rows)?;
+    if charge > limits.bytes.min(8 * 1024 * 1024) {
+        return fail("LIMIT");
+    }
+    Ok(charge)
+}
+
+/// What `rows` rows cost without their texts and the elements of their collections.
+fn rows_charge(binding: &ArrowResultBinding, rows: i64) -> Result<i64, Raise> {
     let producer = &binding.producer;
     let widths = _text_widths(producer, &binding.text_offset_widths)?;
     let decimals = _decimal_widths(producer, &binding.decimal_widths)?;
@@ -540,9 +555,6 @@ pub fn _base_charge(
             } else {
                 rows * _value_bytes(kind_of(bound.field()), decimal_width)
             };
-    }
-    if charge > limits.bytes.min(8 * 1024 * 1024) {
-        return fail("LIMIT");
     }
     Ok(charge)
 }
@@ -661,11 +673,21 @@ fn moment(value: &Datetime) -> (Date, u32, u32, u32, u32) {
 
 /// py: `_project/project_arrow_result.py:579`
 pub fn _value(value: &Value, bound: &Leaf<'_>, logical: bool) -> Result<Value, Raise> {
+    Ok(checked(value, bound, logical)?.unwrap_or_else(|| value.clone()))
+}
+
+/// [`_value`] of a value that its caller gives up, which is copied only where it changes.
+fn owned(value: Value, bound: &Leaf<'_>, logical: bool) -> Result<Value, Raise> {
+    Ok(checked(&value, bound, logical)?.unwrap_or(value))
+}
+
+/// The check of [`_value`]: `None` for a value that stays as it is.
+fn checked(value: &Value, bound: &Leaf<'_>, logical: bool) -> Result<Option<Value>, Raise> {
     if let Value::None = value {
         if !bound.nullable {
             return fail("NULL");
         }
-        return Ok(Value::None);
+        return Ok(None);
     }
     let observation = bound.observation;
     match bound.kind {
@@ -694,7 +716,7 @@ pub fn _value(value: &Value, bound: &Leaf<'_>, logical: bool) -> Result<Value, R
                     return fail("VALUE_DOMAIN");
                 };
                 return match int_order(int) {
-                    v @ (0 | 1) => Ok(Value::Bool(v == 1)),
+                    v @ (0 | 1) => Ok(Some(Value::Bool(v == 1))),
                     _ => fail("VALUE_DOMAIN"),
                 };
             }
@@ -722,23 +744,36 @@ pub fn _value(value: &Value, bound: &Leaf<'_>, logical: bool) -> Result<Value, R
                 .text
                 .as_ref()
                 .ok_or_else(|| none_attribute("max_characters"))?;
+            let named = |labels: &Vec<String>| {
+                string
+                    .as_str()
+                    .is_some_and(|text| labels.iter().any(|label| label == text))
+            };
             if text.max_characters.is_some_and(|m| string.len() as i64 > m)
+                || text.labels.as_ref().is_some_and(|labels| !named(labels))
                 || (observation.storage == "pg_text" && string.code_points().any(|cp| cp == 0))
             {
                 return fail("VALUE_DOMAIN");
             }
         }
+        "Duration" => match value {
+            Value::Int(int) if (-MAX_DURATION..=MAX_DURATION).contains(&int_order(int)) => {}
+            _ => return fail("VALUE_DOMAIN"),
+        },
         "Date" => match value {
             Value::Date(date) if DATE_LOWER <= *date && *date <= DATE_UPPER => {}
             _ => return fail("VALUE_DOMAIN"),
         },
-        "Timestamp" => {
+        "Timestamp" | "Instant" => {
+            // Only PostgreSQL's drivers give the zone of a `timestamptz`, which the session has set
+            // to UTC.
+            let offset = (observation.storage == "pg_timestamptz").then_some(0);
             let ticks = if logical {
                 value.clone()
             } else {
                 match value {
                     Value::Datetime { value, fold: 0 }
-                        if value.utcoffset.is_none()
+                        if value.utcoffset == offset
                             && moment(&TIMESTAMP_LOWER) <= moment(value)
                             && moment(value) <= moment(&TIMESTAMP_UPPER) =>
                     {
@@ -754,7 +789,7 @@ pub fn _value(value: &Value, bound: &Leaf<'_>, logical: bool) -> Result<Value, R
             if !ticks_range.contains(&int_order(int)) {
                 return fail("VALUE_DOMAIN");
             }
-            return Ok(ticks);
+            return Ok(Some(ticks));
         }
         "UUID" => {
             let raw = if !logical && observation.carrier == "uuid" {
@@ -766,18 +801,18 @@ pub fn _value(value: &Value, bound: &Leaf<'_>, logical: bool) -> Result<Value, R
                 value.clone()
             };
             return match &raw {
-                Value::Bytes(bytes) if bytes.len() == 16 => Ok(raw),
+                Value::Bytes(bytes) if bytes.len() == 16 => Ok(Some(raw)),
                 _ => fail("VALUE_DOMAIN"),
             };
         }
-        "Decimal" => return _decimal_value(value, observation.decimal.as_ref()),
+        "Decimal" => return _decimal_value(value, observation.decimal.as_ref()).map(Some),
         "Float" => match value {
             Value::Float(float) if float.is_finite() => {}
             _ => return fail("VALUE_DOMAIN"),
         },
         _ => return fail("PRODUCER_UNSUPPORTED"),
     }
-    Ok(value.clone())
+    Ok(None)
 }
 
 /// py: `_project/project_arrow_result.py:633`
@@ -813,13 +848,71 @@ pub fn _container(
     Ok(Some(sequences))
 }
 
+/// The values that a [`_Column`] holds before it makes an array of them: a value takes many times
+/// the room that it has in an array.
+const HELD_VALUES: usize = 1024;
+/// The bytes of text that it holds likewise.
+const HELD_TEXT: usize = 64 * 1024;
+
+/// One child of a collected field: an array for each run of its values, and the values since.
+#[derive(Debug, Default)]
+pub struct _Column {
+    held: Vec<Value>,
+    text: usize,
+    built: Vec<ArrayData>,
+}
+impl _Column {
+    fn push(&mut self, value: Value, field: &Field) -> Result<(), Raise> {
+        if self.held.len() == HELD_VALUES || self.text >= HELD_TEXT {
+            self.build(field)?;
+        }
+        if let Value::Str(text) = &value {
+            self.text += text.as_surrogatepass_bytes().len();
+        }
+        self.held.push(value);
+        Ok(())
+    }
+
+    fn build(&mut self, field: &Field) -> Result<(), Raise> {
+        let array = array_of(&self.held.iter().collect::<Vec<_>>(), field)?;
+        self.built.push(array.to_data());
+        self.held.clear();
+        self.text = 0;
+        Ok(())
+    }
+
+    fn finish(mut self, field: &Field) -> Result<ArrayRef, Raise> {
+        if self.built.is_empty() || !self.held.is_empty() {
+            self.build(field)?;
+        }
+        self.held = Vec::new();
+        if let [built] = &self.built[..] {
+            return Ok(make_array(built.clone()));
+        }
+        let count = self.built.iter().map(ArrayData::len).sum();
+        let capacity = match field.data_type() {
+            DataType::Utf8 => {
+                let texts = self.built.iter().map(|part| part.buffers()[1].len()).sum();
+                Capacities::Binary(count, Some(texts))
+            }
+            _ => Capacities::Array(count),
+        };
+        let parts = self.built.iter().collect();
+        let mut joined = MutableArrayData::with_capacities(parts, false, capacity);
+        for (index, part) in self.built.iter().enumerate() {
+            (joined.try_extend(index, 0, part.len())).map_err(|_| overflow())?;
+        }
+        Ok(make_array(joined.freeze()))
+    }
+}
+
 /// py: `_project/project_arrow_result.py:653`
-/// Checked child columns of one nested field, before any Arrow allocation.
+/// Checked child columns of one nested field.
 #[derive(Debug)]
 pub struct _Collected {
     pub offsets: Vec<i64>,
     pub nulls: Vec<bool>,
-    pub columns: Vec<Vec<Value>>,
+    pub columns: Vec<_Column>,
     pub text: Vec<i64>,
 }
 impl _Collected {
@@ -828,9 +921,14 @@ impl _Collected {
         Self {
             offsets: vec![0],
             nulls: Vec::new(),
-            columns: vec![Vec::new(); children],
+            columns: (0..children).map(|_| _Column::default()).collect(),
             text: vec![0; children],
         }
+    }
+
+    /// The elements of all rows.
+    fn elements(&self) -> i64 {
+        self.offsets.last().copied().unwrap_or(0)
     }
 }
 
@@ -922,6 +1020,8 @@ pub fn _arrow_type(
         }
         "Date" => DataType::Date32,
         "Timestamp" => DataType::Timestamp(TimeUnit::Microsecond, None),
+        "Instant" => utc_timestamp(),
+        "Duration" => DataType::Duration(TimeUnit::Microsecond),
         "UUID" => {
             return Ok((
                 DataType::FixedSizeBinary(16),
@@ -933,6 +1033,12 @@ pub fn _arrow_type(
         _ => return fail("PRODUCER_UNSUPPORTED"),
     };
     Ok((kind, false))
+}
+
+/// `pa.timestamp("us", tz="UTC")`, the Arrow type of an `Instant`.
+#[must_use]
+pub fn utc_timestamp() -> DataType {
+    DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
 }
 
 /// `str(value)` of an optional int.
@@ -987,6 +1093,7 @@ pub fn bind_arrow(
         decimal_widths,
         uuid_representations,
         field_labels,
+        proven: Default::default(),
     });
     verify_arrow_binding(&binding, producer)?;
     Ok(binding)
@@ -996,6 +1103,17 @@ pub fn bind_arrow(
 /// `_child_classes` (line 477) has no arrow-rs counterpart: an extension type is its field's
 /// metadata, which `Field` equality compares, so a foreign class named uuid cannot pass.
 pub fn verify_arrow_binding(
+    binding: &ArrowResultBinding,
+    producer: &Arc<ProducerResultBinding>,
+) -> Result<(), Raise> {
+    let check = || _verify_arrow_binding(binding, producer);
+    if !Arc::ptr_eq(&binding.producer, producer) {
+        return check();
+    }
+    (binding.proven).once("project_arrow_result.verify_arrow_binding", check)
+}
+
+fn _verify_arrow_binding(
     binding: &ArrowResultBinding,
     producer: &Arc<ProducerResultBinding>,
 ) -> Result<(), Raise> {
@@ -1094,6 +1212,24 @@ fn array_of(values: &[&Value], field: &Field) -> Result<ArrayRef, Raise> {
         }
         Ok(Arc::new(builder.finish()))
     }
+    /// The array has the room of its texts at once: a large one is not copied as it grows.
+    fn texts<O: OffsetSizeTrait>(values: &[&Value]) -> ArrayRef {
+        let size = |value: &&Value| match value {
+            Value::Str(text) => text.as_surrogatepass_bytes().len(),
+            _ => 0,
+        };
+        let size = values.iter().map(size).sum();
+        let mut builder = GenericStringBuilder::<O>::with_capacity(values.len(), size);
+        for value in values {
+            match value {
+                Value::Str(text) => {
+                    builder.append_value(String::from_utf8_lossy(text.as_surrogatepass_bytes()));
+                }
+                _ => builder.append_null(),
+            }
+        }
+        Arc::new(builder.finish())
+    }
     Ok(match field.data_type() {
         DataType::Int8 => ints::<Int8Type>(values)?,
         DataType::Int16 => ints::<Int16Type>(values)?,
@@ -1102,6 +1238,13 @@ fn array_of(values: &[&Value], field: &Field) -> Result<ArrayRef, Raise> {
         DataType::Timestamp(TimeUnit::Microsecond, None) => {
             ints::<TimestampMicrosecondType>(values)?
         }
+        kind if *kind == utc_timestamp() => {
+            let civil = ints::<TimestampMicrosecondType>(values)?;
+            Arc::new(
+                (civil.as_primitive::<TimestampMicrosecondType>().clone()).with_timezone("UTC"),
+            )
+        }
+        DataType::Duration(TimeUnit::Microsecond) => ints::<DurationMicrosecondType>(values)?,
         DataType::Boolean => Arc::new(
             values
                 .iter()
@@ -1130,14 +1273,10 @@ fn array_of(values: &[&Value], field: &Field) -> Result<ArrayRef, Raise> {
                 .collect::<Date32Array>(),
         ),
         DataType::Utf8 | DataType::LargeUtf8 => {
-            let texts = values.iter().map(|v| match v {
-                Value::Str(text) => Some(label_text(text)),
-                _ => None,
-            });
             if *field.data_type() == DataType::Utf8 {
-                Arc::new(texts.collect::<StringArray>())
+                texts::<i32>(values)
             } else {
-                Arc::new(texts.collect::<LargeStringArray>())
+                texts::<i64>(values)
             }
         }
         DataType::Binary => Arc::new(
@@ -1191,21 +1330,26 @@ fn array_of(values: &[&Value], field: &Field) -> Result<ArrayRef, Raise> {
     })
 }
 
+/// The item of a `list<item: struct<...> not null>` field and the item's fields.
+fn item_of(field: &Field) -> Result<(&FieldRef, &Fields), Raise> {
+    if let DataType::List(item) = field.data_type()
+        && let DataType::Struct(children) = item.data_type()
+    {
+        return Ok((item, children));
+    }
+    fail("ARROW_BINDING")
+}
+
 /// A collected field's checked children as one `list<item: struct<...> not null>` column.
-fn list_of(state: &_Collected, field: &Field) -> Result<ArrayRef, Raise> {
-    let DataType::List(item) = field.data_type() else {
-        return fail("ARROW_BINDING");
-    };
-    let DataType::Struct(children) = item.data_type() else {
-        return fail("ARROW_BINDING");
-    };
+fn list_of(state: _Collected, field: &Field) -> Result<ArrayRef, Raise> {
+    let (item, children) = item_of(field)?;
+    let rows = state.elements() as usize;
     let mut columns = Vec::new();
-    for (column, child) in state.columns.iter().zip(children) {
-        columns.push(array_of(&column.iter().collect::<Vec<_>>(), child)?);
+    for (column, child) in state.columns.into_iter().zip(children) {
+        columns.push(column.finish(child)?);
     }
     // Columnar: a null container owns an empty segment and no struct validity is allocated.
     let error = |_| Raise::from(Raised::new("ArrowInvalid", "invalid nested arrays"));
-    let rows = state.offsets.last().copied().unwrap_or(0) as usize;
     let structs =
         StructArray::try_new_with_length(children.clone(), columns, None, rows).map_err(error)?;
     let offsets = state
@@ -1243,51 +1387,154 @@ pub fn _build_owned_batch_with_usage(
     rows: &Value,
     limits: &BatchLimits,
 ) -> Result<(RecordBatch, (i64, i64)), Raise> {
-    let producer = &binding.producer;
-    verify_arrow_binding(binding, producer)?;
+    let mut batch = BatchBuilder::new(binding, limits)?;
     let (Value::Tuple(rows) | Value::List(rows)) = rows else {
         return fail("ROWS");
     };
-    let fields = &producer.fields;
-    let mut nested = Vec::new();
-    for bound in fields {
-        nested.push(_children(bound)?.map(|c| c.iter().map(|c| c.leaf()).collect::<Vec<_>>()));
-    }
-    _dimensions(_width(fields)?, rows.len() as i64, limits)?;
-    let mut charge = _base_charge(binding, rows.len() as i64, limits)?;
-    let limit = limits.bytes.min(8 * 1024 * 1024);
-    // Each row below charges only its children's growth, so the struct and child arrays'
-    // zero-row part (a Text child's first offset) is charged here, before any Arrow
-    // allocation, as the verifier charges it.
-    for children in nested.iter().flatten() {
-        charge += _child_charge(children, 0)?;
-    }
-    if charge > limit {
-        return fail("LIMIT");
-    }
-    let mut text_sizes = vec![0; fields.len()];
-    let text_widths = _text_widths(producer, &binding.text_offset_widths)?;
-    let mut collected: Vec<Option<_Collected>> = nested
-        .iter()
-        .map(|c| c.as_ref().map(|c| _Collected::new(c.len())))
-        .collect();
-    let mut child_rows = 0;
-    let mut copied: Vec<Vec<Value>> = Vec::new();
+    batch.reserve(rows.len() as i64)?;
+    let fields = &binding.producer.fields;
     for row in rows {
         let row = match row {
             Value::Tuple(row) | Value::List(row) if row.len() == fields.len() => row,
             _ => return fail("ROW_ARITY"),
         };
+        batch.push(row.iter().zip(fields).map(|(value, bound)| {
+            let Some(children) = _children(bound)? else {
+                return Ok(Cell::Value(value.clone()));
+            };
+            let checked = _container(value, bound.nullable(), children.len())
+                .map_err(|e| e.of_column(&bound.field().label))?;
+            Ok(Cell::Collection(checked.map(|children| {
+                let elements = |child: Vec<Value>| Box::new(child.into_iter().map(Ok)) as Elements;
+                let count = children[0].len() as i64;
+                (count, children.into_iter().map(elements).collect())
+            })))
+        }))?;
+    }
+    batch.finish()
+}
+
+/// One cell of a row of a [`BatchBuilder`].
+pub enum Cell<'c> {
+    Value(Value),
+    /// The number of elements and those of each child; `None` for a missing collection.
+    Collection(Option<(i64, Vec<Elements<'c>>)>),
+}
+
+/// The values of one child of a collection, each read when the batch takes it.
+pub type Elements<'c> = Box<dyn Iterator<Item = Result<Value, Raise>> + 'c>;
+
+/// An owned batch in the making. It takes a row at a time and holds the elements of its
+/// collections as Arrow arrays, so it needs little more room than the batch.
+pub struct BatchBuilder<'b> {
+    binding: &'b Arc<ArrowResultBinding>,
+    limits: BatchLimits,
+    children: Vec<Option<Vec<Leaf<'b>>>>,
+    text_widths: Vec<Option<i64>>,
+    text_sizes: Vec<i64>,
+    /// The rows that the charge holds, and their part of it.
+    reserved: (i64, i64),
+    charge: i64,
+    child_rows: i64,
+    copied: Vec<Vec<Value>>,
+    collected: Vec<Option<_Collected>>,
+}
+impl<'b> BatchBuilder<'b> {
+    /// A batch without a row.
+    ///
+    /// # Errors
+    /// The binding's refusals.
+    pub fn new(binding: &'b Arc<ArrowResultBinding>, limits: &BatchLimits) -> Result<Self, Raise> {
+        let producer = &binding.producer;
+        verify_arrow_binding(binding, producer)?;
+        let mut nested = Vec::new();
+        let mut charge = 0;
+        for bound in &producer.fields {
+            let children =
+                _children(bound)?.map(|c| c.iter().map(|c| c.leaf()).collect::<Vec<_>>());
+            // Each row charges only its children's growth, so the struct and child arrays'
+            // zero-row part (a Text child's first offset) is charged here, before any Arrow
+            // allocation, as the verifier charges it.
+            charge += (children.as_ref()).map_or(Ok(0), |children| _child_charge(children, 0))?;
+            nested.push(children);
+        }
+        let collected = |c: &Option<Vec<_>>| c.as_ref().map(|c| _Collected::new(c.len()));
+        Ok(Self {
+            binding,
+            limits: BatchLimits {
+                bytes: limits.bytes.min(8 * 1024 * 1024),
+                ..*limits
+            },
+            collected: nested.iter().map(collected).collect(),
+            children: nested,
+            text_widths: _text_widths(producer, &binding.text_offset_widths)?,
+            text_sizes: vec![0; producer.fields.len()],
+            reserved: (0, 0),
+            charge,
+            child_rows: 0,
+            copied: Vec::new(),
+        })
+    }
+
+    /// The rows that the batch holds.
+    #[must_use]
+    pub fn rows(&self) -> i64 {
+        self.copied.len() as i64
+    }
+
+    /// Charges the batch for `rows` rows, without their texts and elements.
+    fn reserve(&mut self, rows: i64) -> Result<(), Raise> {
+        _dimensions(_width(&self.binding.producer.fields)?, rows, &self.limits)?;
+        let base = _base_charge(self.binding, rows, &self.limits)?;
+        self.charge += base - self.reserved.1;
+        self.reserved = (rows, base);
+        if self.charge > self.limits.bytes {
+            return fail("LIMIT");
+        }
+        Ok(())
+    }
+
+    /// The bytes of the batch with one more row, whose collections hold `elements` in their order
+    /// and whose texts take `texts` bytes.
+    ///
+    /// # Errors
+    /// The binding's refusals.
+    pub fn bytes_with(&self, elements: &[i64], texts: i64) -> Result<i64, Raise> {
+        let rows = rows_charge(self.binding, self.rows() + 1)?;
+        let mut charge = self.charge - self.reserved.1 + rows + texts;
+        let collected = (self.children.iter().flatten()).zip(self.collected.iter().flatten());
+        for ((children, state), count) in collected.zip(elements) {
+            let before = state.elements();
+            charge += _child_charge(children, before + count)? - _child_charge(children, before)?;
+        }
+        Ok(charge)
+    }
+
+    /// Takes one row, a cell for each field of the producer.
+    ///
+    /// # Errors
+    /// `LIMIT` for a batch past its bytes, a value's refusal, `EXECUTION_CARRIER` for a child
+    /// without the elements that its collection counts.
+    pub fn push<'c>(
+        &mut self,
+        row: impl Iterator<Item = Result<Cell<'c>, Raise>>,
+    ) -> Result<(), Raise> {
+        if self.rows() == self.reserved.0 {
+            self.reserve(self.rows() + 1)?;
+        }
+        let fields = &self.binding.producer.fields;
+        let limit = self.limits.bytes;
         let mut values = Vec::new();
         let mut containers = Vec::new();
         // Unlike Text, binary and JSON fields have no general source length
         // bound. Check their row total before copying or scanning documents.
-        let mut remaining = limit - charge;
-        for ((value, bound), children) in row.iter().zip(fields).zip(&nested) {
-            match children {
-                None => {
+        let mut remaining = limit - self.charge;
+        for (cell, bound) in row.zip(fields) {
+            let named = |error: Raise| error.of_column(&bound.field().label);
+            match cell? {
+                Cell::Value(value) => {
                     let leaf = scalar(bound).leaf();
-                    remaining -= match (leaf.kind, value) {
+                    remaining -= match (leaf.kind, &value) {
                         ("Json", Value::Str(text)) => text.as_surrogatepass_bytes().len() as i64,
                         ("Bytes", Value::Bytes(bytes)) => bytes.len() as i64,
                         _ => 0,
@@ -1295,71 +1542,98 @@ pub fn _build_owned_batch_with_usage(
                     if remaining < 0 {
                         return fail("LIMIT");
                     }
-                    values.push(_value(value, &leaf, false)?);
+                    values.push(owned(value, &leaf, false).map_err(named)?);
                     containers.push(None);
                 }
-                Some(children) => {
-                    containers.push(_container(value, bound.nullable(), children.len())?);
+                Cell::Collection(None) if !bound.nullable() => return fail("NULL").map_err(named),
+                Cell::Collection(children) => {
+                    containers.push(children);
                     values.push(Value::None);
                 }
             }
         }
-        for (i, width) in text_widths.iter().enumerate() {
-            if let (Some(children), Some(state)) = (&nested[i], &mut collected[i]) {
-                let value = &containers[i];
+        let schema = &self.binding.schema;
+        for (i, container) in containers.into_iter().enumerate() {
+            if let (Some(children), Some(state)) = (&self.children[i], &mut self.collected[i]) {
+                let (_, child_fields) = item_of(schema.field(i))?;
+                let missing = container.is_none();
                 // Count and charge the children before checking their values.
-                let count = value.as_ref().map_or(0, |v| v[0].len() as i64);
-                child_rows += count;
-                if child_rows > MAX_CHILD_ROWS {
+                let (count, elements) = container.unwrap_or_default();
+                self.child_rows += count;
+                if self.child_rows > MAX_CHILD_ROWS {
                     return fail("LIMIT");
                 }
-                let before = *state.offsets.last().expect("offsets start at 0");
-                charge += _child_charge(children, before + count)?;
-                charge -= _child_charge(children, before)?;
-                if charge > limit {
+                let before = state.elements();
+                self.charge += _child_charge(children, before + count)?;
+                self.charge -= _child_charge(children, before)?;
+                if self.charge > limit {
                     return fail("LIMIT");
                 }
-                for (k, child) in children.iter().enumerate() {
-                    let is_text = child.kind == "Text";
-                    for element in value.as_ref().map_or(&[][..], |v| &v[k][..]) {
-                        let checked = _value(element, child, false)?;
-                        if let (true, Value::Str(text)) = (is_text, &checked) {
-                            let size = _text_bytes(text, limit - charge)?;
+                for (k, mut elements) in elements.into_iter().enumerate() {
+                    let child = &children[k];
+                    for _ in 0..count {
+                        let Some(element) = elements.next() else {
+                            return fail("EXECUTION_CARRIER")
+                                .map_err(|e: Raise| e.of_column(&fields[i].field().label));
+                        };
+                        let checked = element
+                            .and_then(|element| owned(element, child, false))
+                            .map_err(|e| e.of_column(&fields[i].field().label))?;
+                        if let ("Text", Value::Str(text)) = (child.kind, &checked) {
+                            let size = _text_bytes(text, limit - self.charge)?;
                             state.text[k] += size;
                             if state.text[k] >= 1 << 31 {
                                 return fail("LIMIT");
                             }
-                            charge += size;
+                            self.charge += size;
                         }
-                        state.columns[k].push(checked);
+                        state.columns[k].push(checked, &child_fields[k])?;
+                    }
+                    if elements.next().is_some() {
+                        return fail("EXECUTION_CARRIER")
+                            .map_err(|e: Raise| e.of_column(&fields[i].field().label));
                     }
                 }
                 state.offsets.push(before + count);
-                state.nulls.push(value.is_none());
-            } else if let Some(width) = width {
-                let size = variable_size(&values[i], limit - charge)?;
-                text_sizes[i] += size;
-                if text_sizes[i] >= 1 << (width - 1) {
+                state.nulls.push(missing);
+            } else if let Some(width) = self.text_widths[i] {
+                let size = variable_size(&values[i], limit - self.charge)?;
+                self.text_sizes[i] += size;
+                if self.text_sizes[i] >= 1 << (width - 1) {
                     return fail("LIMIT");
                 }
-                charge += size;
+                self.charge += size;
             }
         }
-        copied.push(values);
+        self.copied.push(values);
+        Ok(())
     }
-    let schema = &binding.schema;
-    let mut arrays = Vec::new();
-    for (i, state) in collected.iter().enumerate() {
-        let field = schema.field(i);
-        arrays.push(match state {
-            None => array_of(&copied.iter().map(|row| &row[i]).collect::<Vec<_>>(), field)?,
-            Some(state) => list_of(state, field)?,
-        });
+
+    /// The batch and its usage, checked as any batch is.
+    ///
+    /// # Errors
+    /// `LIMIT`, and what the check of a batch refuses.
+    pub fn finish(self) -> Result<(RecordBatch, (i64, i64)), Raise> {
+        let schema = &self.binding.schema;
+        let mut arrays = Vec::new();
+        for (i, state) in self.collected.into_iter().enumerate() {
+            let field = schema.field(i);
+            arrays.push(match state {
+                None => array_of(
+                    &self.copied.iter().map(|row| &row[i]).collect::<Vec<_>>(),
+                    field,
+                )?,
+                Some(state) => list_of(state, field)?,
+            });
+        }
+        drop(self.copied);
+        let batch = RecordBatch::try_new(schema.clone(), arrays)
+            .map_err(|e| Raise::from(Raised::new("ArrowInvalid", &e.to_string())))?;
+        let (binding, limits) = (self.binding, &self.limits);
+        let usage =
+            _checked_batch_usage(&Carrier::from(&batch), binding, &binding.producer, limits)?;
+        Ok((batch, usage))
     }
-    let batch = RecordBatch::try_new(schema.clone(), arrays)
-        .map_err(|e| Raise::from(Raised::new("ArrowInvalid", &e.to_string())))?;
-    let usage = _checked_batch_usage(&Carrier::from(&batch), binding, producer, limits)?;
-    Ok((batch, usage))
 }
 
 /// py: `_project/project_arrow_result.py:767`
@@ -1526,6 +1800,11 @@ fn py_value(array: &dyn Array, position: usize) -> Result<Value, Raise> {
         DataType::Int64 => Value::Int(PyInt::from(
             array.as_primitive::<Int64Type>().value(position),
         )),
+        DataType::Duration(TimeUnit::Microsecond) => Value::Int(PyInt::from(
+            array
+                .as_primitive::<DurationMicrosecondType>()
+                .value(position),
+        )),
         DataType::Boolean => Value::Bool(array.as_boolean().value(position)),
         DataType::Float64 => Value::Float(array.as_primitive::<Float64Type>().value(position)),
         DataType::Binary => Value::Bytes(array.as_binary::<i32>().value(position).to_vec()),
@@ -1605,22 +1884,25 @@ pub fn _checked_batch_counts(
     let widths = _text_widths(producer, &binding.text_offset_widths)?;
     let mut child_rows = 0;
     for (i, bound) in producer.fields.iter().enumerate() {
+        let named = |error: Raise| error.of_column(&bound.field().label);
         let mut text_size = 0;
         let column = checked[i].as_ref();
         if let Some(children) = _children(bound)? {
             let leaves: Vec<_> = children.iter().map(|c| c.leaf()).collect();
             let count;
-            (charge, count) = _nested_usage(column, bound, &leaves, charge, limit, child_rows)?;
+            (charge, count) =
+                _nested_usage(column, bound, &leaves, charge, limit, child_rows).map_err(named)?;
             child_rows += count;
             continue;
         }
         let leaf = scalar(bound).leaf();
-        if matches!(leaf.kind, "Timestamp" | "UUID") {
-            _raw_values(column, &leaf)?;
+        if matches!(leaf.kind, "Timestamp" | "Instant" | "UUID") {
+            _raw_values(column, &leaf).map_err(named)?;
             continue;
         }
         for position in 0..column.len() {
-            let value = _value(&py_value(column, position)?, &leaf, true)?;
+            let value = py_value(column, position)?;
+            let value = owned(value, &leaf, true).map_err(named)?;
             if let Some(width) = widths[i] {
                 let size = variable_size(&value, limit - charge)?;
                 text_size += size;
@@ -1635,14 +1917,14 @@ pub fn _checked_batch_counts(
 }
 
 /// py: `_project/project_arrow_result.py:895`
-/// Check Timestamp ticks or UUID bytes at the array's own offset.
+/// Check Timestamp or Instant ticks or UUID bytes at the array's own offset.
 pub fn _raw_values(array: &dyn Array, bound: &Leaf<'_>) -> Result<(), Raise> {
     for position in 0..array.len() {
         if array.is_null(position) {
             _value(&Value::None, bound, true)?;
             continue;
         }
-        let value = if bound.kind == "Timestamp" {
+        let value = if matches!(bound.kind, "Timestamp" | "Instant") {
             let ticks = array
                 .as_primitive_opt::<TimestampMicrosecondType>()
                 .ok_or_else(|| invalid(()))?;
@@ -1710,16 +1992,12 @@ pub fn _nested_usage(
     for (k, child) in children.iter().enumerate() {
         let mut text_size = 0;
         let values = referenced.column(k).as_ref();
-        if matches!(child.kind, "Timestamp" | "UUID") {
+        if matches!(child.kind, "Timestamp" | "Instant" | "UUID") {
             _raw_values(values, child)?;
             continue;
         }
-        // `to_pylist()` converts the whole child before any value is checked.
-        let values = (0..values.len())
-            .map(|position| py_value(values, position))
-            .collect::<Result<Vec<_>, _>>()?;
-        for value in &values {
-            let value = _value(value, child, true)?;
+        for position in 0..values.len() {
+            let value = owned(py_value(values, position)?, child, true)?;
             if let (true, Value::Str(text)) = (child.kind == "Text", &value) {
                 let size = _text_bytes(text, limit - charge)?;
                 text_size += size;
@@ -1731,4 +2009,59 @@ pub fn _nested_usage(
         }
     }
     Ok((charge, count))
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    /// A column that is built in runs is the array of all its values at once, and holds no more.
+    #[test]
+    fn a_column_built_in_runs_is_the_array_of_its_values() {
+        let some = |n: i64, value: Value| if n % 7 == 3 { Value::None } else { value };
+        let int = |n: i64| Value::Int(PyInt::from(n));
+        // Runs end at 1,024 values and at 64 KiB of text; the longest text is a run of its own.
+        let text = |n: i64| Value::Str(PyStr::from("é".repeat(n as usize * n as usize).as_str()));
+        let columns: [(DataType, Vec<Value>); 6] = [
+            (DataType::Int64, Vec::new()),
+            (DataType::Int64, (0..1024).map(int).collect()),
+            (
+                DataType::Int64,
+                (0..5000).map(|n| some(n, int(n))).collect(),
+            ),
+            (
+                DataType::Boolean,
+                (0..5001)
+                    .map(|n| some(n, Value::Bool(n % 2 == 0)))
+                    .collect(),
+            ),
+            (
+                DataType::FixedSizeBinary(16),
+                (0..2500)
+                    .map(|n| some(n, Value::Bytes(vec![n as u8; 16])))
+                    .collect(),
+            ),
+            (
+                DataType::Utf8,
+                (0..200).chain(0..20).map(|n| some(n, text(n))).collect(),
+            ),
+        ];
+        for (kind, values) in columns {
+            let field = Field::new("x", kind, true);
+            let mut column = _Column::default();
+            for value in &values {
+                column.push(value.clone(), &field).expect("a value");
+                assert!(column.held.len() <= HELD_VALUES);
+            }
+            let built = column.finish(&field).expect("an array");
+            let whole = array_of(&values.iter().collect::<Vec<_>>(), &field).expect("an array");
+            assert_eq!(&built, &whole, "{field}");
+            assert_eq!(
+                retained(&built.to_data()),
+                retained(&whole.to_data()),
+                "{field}"
+            );
+        }
+    }
 }

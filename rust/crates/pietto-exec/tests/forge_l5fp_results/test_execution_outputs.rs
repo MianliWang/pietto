@@ -1,6 +1,6 @@
 //! `tests/test_execution_outputs.py` (base `c32efdd`): a general output's columns, units and
-//! original realizations cannot be replaced by a matching shape; the PostgreSQL carrier of a
-//! collected field is decoded strictly and its child rows are charged per execution.
+//! original realizations cannot be replaced by a matching shape. The rows of a collected field are
+//! `postgres_scripted.rs`'s.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -24,26 +24,22 @@ use pietto_emit::py::{
 };
 use pietto_exec::_project::project_execution::{ExecutionLimits, prepare_bound_execution};
 use pietto_exec::_project::project_execution_reader::{
-    ExecutionPayloads, NativeMeta, PgColumnMeta, bind_postgres_output, decode_carrier_rows,
+    NativeMeta, PgColumnMeta, bind_postgres_output,
 };
 use pietto_exec::_project::project_execution_template::{ExecutionBinding, prepare_template};
 use pietto_exec::py::EmissionArtifactOrCompiledEmissionArtifact as Artifact;
 use pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralPolicy;
 use pietto_project_core::_project::model::ProjectRowFieldNullability;
 use pietto_project_core::py::BoolOrStr;
-use pietto_results::_project::project_arrow_result::{_value, Value, bind_arrow};
-use pietto_results::_project::project_result_binding::{
-    Bound, Observed, ProducerNestedBinding, ProducerResultBinding, bind_producer,
-};
+use pietto_results::_project::project_arrow_result::{_value, Value};
+use pietto_results::_project::project_result_binding::{Bound, Observed, bind_producer};
 use pietto_results::_project::project_result_output::{
     Column, GeneralOutput, OutputColumn, OutputUnit, Upward, prepare_output, verify_output,
 };
 use pyvalue::json::{Key, Value as Json};
 use pyvalue::{PyInt, PyStr};
 
-use crate::forge::{
-    artifact, bind, drop_last, emission, pg_access, prepare_bound, reversed, template,
-};
+use crate::forge::{artifact, bind, drop_last, emission, pg_access, reversed};
 
 /// `_pietto_execution_rows_cases.build(directory, "postgres", case, variant)`: the corpus project
 /// of the case (`stage2/prep/l5fp-results/dump_cases.py` checked that its source and contract are
@@ -105,13 +101,6 @@ fn text(value: &Json) -> String {
     text.as_str().expect("UTF-8").to_owned()
 }
 
-fn number(value: &Json) -> i64 {
-    let Json::Int(n) = value else {
-        panic!("not an int")
-    };
-    n.decimal_unlimited().parse().expect("i64")
-}
-
 /// A psycopg `Column(name, type_code, null_ok=None)`.
 fn pg_column(name: &str, type_code: i64) -> NativeMeta {
     NativeMeta::Postgres(PgColumnMeta {
@@ -134,6 +123,7 @@ fn copy_output(o: &GeneralOutput) -> GeneralOutput {
         units: o.units.clone(),
         columns: o.columns.clone(),
         guarded: o.guarded.clone(),
+        proven: Default::default(),
     }
 }
 
@@ -160,18 +150,6 @@ fn scalar(column: &Column) -> &Arc<OutputColumn> {
 
 fn int(value: i64) -> Value {
     Value::Int(PyInt::from(value))
-}
-
-fn s(value: &str) -> Value {
-    Value::Str(PyStr::from(value))
-}
-
-fn list(items: impl IntoIterator<Item = Value>) -> Value {
-    Value::List(items.into_iter().collect())
-}
-
-fn tuple(items: impl IntoIterator<Item = Value>) -> Value {
-    Value::Tuple(items.into_iter().collect())
 }
 
 /// tests/test_execution_outputs.py::test_outer_join_and_set_have_result_authority
@@ -203,134 +181,6 @@ fn test_outer_join_and_set_have_result_authority() {
         ["ResultError"],
         "^OUTPUT_INVENTORY$"
     );
-}
-
-/// `nested.real(probe, directory)`: the rows reader's binding of a real Collect output (`renamed`,
-/// then `c(i, b, t)`), bound with `metadata(output)`'s description.
-fn collect_producer() -> Arc<ProducerResultBinding> {
-    let item = fixture("collect");
-    let outcome = emission(
-        &text(get(&item, "source")),
-        &text(get(&item, "contract")),
-        ProjectSQLLiteralPolicy::PreserveLiterals,
-    );
-    assert_eq!(outcome.status, "VERIFIED", "{:?}", outcome.diagnostics);
-    let output = output(&artifact(&outcome));
-    let Json::Array(columns) = get(&item, "description") else {
-        panic!("description")
-    };
-    let description: Vec<NativeMeta> = (columns.iter())
-        .map(|c| {
-            let Json::Array(pair) = c else { panic!("pair") };
-            pg_column(&text(&pair[0]), number(&pair[1]))
-        })
-        .collect();
-    bind_postgres_output(&output, Some(&description)).expect("the rows reader's binding")
-}
-
-/// tests/test_execution_outputs.py::test_an_absent_container_has_only_null_arrays
-///
-/// S16's NULLABLE container: the count and every array are NULL together.
-#[test]
-fn test_an_absent_container_has_only_null_arrays() {
-    let producer = collect_producer();
-    let Bound::Nested(bound) = &producer.fields[1] else {
-        panic!("a collected field")
-    };
-    let optional = ProducerResultBinding {
-        contract: producer.contract.clone(),
-        artifact: producer.artifact.clone(),
-        fields: vec![
-            producer.fields[0].clone(),
-            Bound::Nested(Arc::new(ProducerNestedBinding {
-                field: bound.field.clone(),
-                column: bound.column.clone(),
-                count: bound.count.clone(),
-                children: bound.children.clone(),
-                nullable: true,
-            })),
-        ],
-        projection: producer.projection.clone(),
-        output: producer.output.clone(),
-    };
-    let row = |count: Value, i: Value| tuple([int(7), count, i, Value::None, Value::None]);
-    let (decoded, children) =
-        decode_carrier_rows(&optional, &[row(Value::None, Value::None)], 0).expect("decoded");
-    assert_eq!(
-        format!("{:?}", (decoded, children)),
-        format!("{:?}", (vec![vec![int(7), Value::None]], 0))
-    );
-    assert_py_err!(
-        decode_carrier_rows(&optional, &[row(Value::None, list([int(7)]))], 1),
-        ["ResultError"],
-        "^EXECUTION_CARRIER$"
-    );
-}
-
-/// tests/test_execution_outputs.py::test_child_rows_are_counted_per_execution_before_allocation
-///
-/// Python assembles the payloads with `object.__new__` and stubs `build_managed_batch`, so its
-/// first chunk's 2**20 - 1 child rows allocate nothing. The real batch builder admits at most
-/// 8 MiB per batch (`_base_charge`), so no real batch holds them: the first chunk is charged
-/// where `accept` charges it before any allocation (`decode_carrier_rows` under the full child
-/// cap), and the payloads are assembled from their fields in the state the stubbed first `accept`
-/// leaves (one parent row, one batch of the stub's usage 1, 2**20 - 1 child rows) around a real
-/// request, binding and batch builder. `len(built)` is `batches`.
-#[test]
-fn test_child_rows_are_counted_per_execution_before_allocation() {
-    let producer = collect_producer();
-    let cap: i64 = 1 << 20;
-    let n = usize::try_from(cap - 1).expect("size");
-    let first = tuple([
-        int(1),
-        int(cap - 1),
-        list(std::iter::repeat_n(int(0), n)),
-        list(std::iter::repeat_n(Value::None, n)),
-        list(std::iter::repeat_n(Value::None, n)),
-    ]);
-    let (decoded, children) = decode_carrier_rows(&producer, &[first], cap).expect("decoded");
-    assert_eq!((decoded.len(), children), (1, cap - 1));
-    let request = prepare_bound(&bind(&template(), &[2]), pg_access()).expect("a request");
-    let mut payloads = ExecutionPayloads {
-        request,
-        binding: bind_arrow(&producer, None, None, None, None, None).expect("binding"),
-        producer,
-        nested: true,
-        rows: 1,
-        batches: 1,
-        bytes: 1,
-        children: cap - 1,
-    };
-    // Parents stay the only row unit; the child rows have their own counter.
-    let second = tuple([
-        int(2),
-        int(2),
-        list([int(1), int(2)]),
-        list([Value::Bool(true), Value::Bool(false)]),
-        list([s("x"), s("y")]),
-    ]);
-    assert_py_err!(
-        payloads.accept(&[second]),
-        ["ResultError"],
-        "^COLLECTION_RESOURCE_LIMIT$"
-    );
-    assert_eq!(
-        (payloads.rows, payloads.children, payloads.batches),
-        (1, cap - 1, 1)
-    );
-    let third = tuple([
-        int(3),
-        int(1),
-        list([int(3)]),
-        list([Value::Bool(false)]),
-        list([s("z")]),
-    ]);
-    let mut batch = payloads.accept(&[third]).expect("the last child row");
-    assert_eq!(
-        (payloads.rows, payloads.children, payloads.batches),
-        (2, cap, 2)
-    );
-    batch.close();
 }
 
 /// tests/test_execution_outputs.py::test_value_sensitive_fact_root_and_same_type_swap
@@ -427,12 +277,33 @@ trait Graft {
     fn forge_copy(&self) -> Self;
 }
 
+impl Graft for SQLRowQuery {
+    /// The copy writes its own units.
+    fn forge_copy(&self) -> Self {
+        Self {
+            request: self.request.clone(),
+            bodies: self.bodies.clone(),
+            nodes: self.nodes,
+            written: Default::default(),
+        }
+    }
+}
+impl Graft for SQLJoinQuery {
+    /// The copy writes its own units.
+    fn forge_copy(&self) -> Self {
+        Self {
+            request: self.request.clone(),
+            units: self.units.clone(),
+            nodes: self.nodes,
+            written: Default::default(),
+        }
+    }
+}
+
 graftable! {
-    SQLRowQuery { request, bodies, nodes }
-    SQLJoinQuery { request, units, nodes }
     RowBody {
         definition, block, index, scan, columns, terminals, predicate, r#final, symbol,
-        cte_columns, aggregation, window, laterals
+        cte_columns, aggregation, window, laterals, apart
     }
     SetBody {
         definition, body, index, kind, quantifier, operands, columns, terminals, r#final, symbol,
@@ -496,6 +367,7 @@ fn regrafted(
         generated_requirements,
         fixed_values: base.fixed_values.clone(),
         parameter_uses,
+        proven: Default::default(),
     });
     let mut columns = output.columns.clone();
     if let Some((i, realization)) = column {
@@ -510,6 +382,19 @@ fn regrafted(
         columns,
         ..copy_output(output)
     }
+}
+
+/// The last unit of the query, whose units keep every column.
+fn last_unit(output: &GeneralOutput) -> &Unit {
+    let InspectionArtifact::Project(project) = &output.artifact else {
+        panic!("a project artifact")
+    };
+    let units = match &project.base().expect("an artifact").ast {
+        Q::SQLRowQuery(query) => &query.bodies,
+        Q::SQLJoinQuery(query) => &query.units,
+        _ => panic!("a generated statement"),
+    };
+    units.last().expect("a unit")
 }
 
 /// `realization.<field> = <changed>` on the realization of the last unit's row column `i`
@@ -541,7 +426,7 @@ fn realization_changed(
             stage.clone()
         }
     };
-    let OutputUnit::Unit(Unit::Row(body)) = output.units.last().expect("a unit") else {
+    let Unit::Row(body) = last_unit(output) else {
         panic!("a row body")
     };
     let row = match &body.columns[i] {
@@ -594,11 +479,11 @@ fn test_computed_metadata_and_original_damage() {
     let Bound::Field(second) = &binding.fields[1] else {
         panic!("a scalar binding")
     };
-    // The original UNKNOWN is retained, never non-null proof.
-    assert!(second.nullable);
+    // Arithmetic over a field and parameters that are never None is never None.
+    assert!(!second.nullable);
     assert_eq!(
         second.field.nullability,
-        ProjectRowFieldNullability::Unknown
+        ProjectRowFieldNullability::NonNull
     );
     let leaf = second.leaf();
     let value = _value(&int(2_147_483_648), &leaf, false).expect("in the domain");
@@ -718,7 +603,7 @@ fn test_family_authority_cannot_be_replaced_by_matching_shape() {
             }
             "outer" => realization_changed(&output, 1, |r| r.nullable = BoolOrStr::Bool(false)),
             _ => {
-                let OutputUnit::Unit(Unit::Set(body)) = output.units.last().expect("a unit") else {
+                let Unit::Set(body) = last_unit(&output) else {
                     panic!("a set body")
                 };
                 let original = &body.columns[0];

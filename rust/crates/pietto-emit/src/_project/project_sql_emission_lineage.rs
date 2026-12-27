@@ -378,7 +378,8 @@ pub fn physical_columns(
             "Project trust facts are unavailable.",
         ));
     };
-    let (bytes, _, _) = _read_contract(root, argument).map_err(|error| refusals(vec![error]))?;
+    let (bytes, _, _) =
+        _read_contract(root, argument, None).map_err(|error| refusals(vec![error]))?;
     let (document, _) = contract::read_contract(&bytes)
         .map_err(|message| one("emission_contract_schema", &message))?;
     let bundle = plan_bundle(ast, completed).map_err(|_| {

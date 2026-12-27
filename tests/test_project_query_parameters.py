@@ -15,6 +15,7 @@ HEADER = """shape Row:
     id: Int
     plain: Int
     label: Text
+    id_key = unique(id)
 source rows: Row = postgres.table("rows")
 """
 FIRST = HEADER.count("\n") + 1
@@ -209,7 +210,7 @@ ADMITTED = {
         "    select:\n        id\n        r = row_number() window(order by id)\n    qualify:\n        r <= cutoff + 1\n"
     ),
     "order_key_through_let": (
-        "    let s = id * cutoff\n    select:\n        id\n    order by:\n        s desc\n    limit 2\n"
+        "    let s = id * cutoff\n    select:\n        id\n    order by:\n        s desc\n        id\n    limit 2\n"
     ),
     "order_key_matching_output": (
         "    select:\n        id\n        k = id + cutoff\n"
@@ -287,7 +288,7 @@ REFUSED = {
 }
 # Positions where a literal of the parameter's type stands, or where it is refused as here.
 FILLED = {
-    "limit": ("    select:\n        id\n    limit cutoff\n", []),
+    "limit": ("    select:\n        id\n    order by id\n    limit cutoff\n", []),
     "call_argument": ("    where id > abs(cutoff)\n    select:\n        id\n", []),
     "fixed_value_argument": (
         "    select:\n        id\n        s = substr(label, 1, cutoff)\n",
@@ -380,7 +381,7 @@ FILLED = {
     ),
     "aggregate_without_group_by": (
         "    select:\n        n = count()\n        v = cutoff\n",
-        [("PIE-S2312", 4, 13)],
+        [],
     ),
     "named_window": (
         "    let w = window(order by cutoff)\n    select:\n        id\n        r = row_number() window w\n",
@@ -399,7 +400,7 @@ FILLED = {
         [],
     ),
     "named_window_through_let": (
-        "    let s = id + cutoff\n    let ordered = window(order by s)\n    select:\n        id\n        r = row_number() window ordered\n",
+        "    let s = id + cutoff\n    let ordered = window(order by s)\n    select:\n        id\n        r = rank() window ordered\n",
         [],
     ),
 }
@@ -440,6 +441,41 @@ def test_a_refused_count_in_a_def_argument_used_twice_is_reported_once(
         "def dbl(v: Int) -> Int | None: return v + v\n"
     )
     assert _check(_project(tmp_path, body)) == (1, [(COUNT, 5, 35)])
+
+
+@pytest.mark.parametrize(
+    "clauses",
+    [
+        "    from rows\n    select x = quantile(plain, cut)\n",
+        "    from rows\n    let w = plain\n    group by label\n"
+        "    select label, x = quantile(w, cut)\n",
+        "    from rows\n    select x = Float(quantile(plain, cut)) * 2.0\n",
+        "    from rows\n    inner join more on more.id == rows.id\n"
+        "    select x = quantile(rows.plain, cut)\n",
+    ],
+    ids=["whole", "grouped", "inside", "join"],
+)
+def test_no_parameter_gives_the_fraction_of_a_decimal_quantile(
+    tmp_path: Path, clauses: str
+) -> None:
+    """The result has the decimal places of the fraction, which only the program tells."""
+
+    def check(name: str, body: str) -> tuple[int, list[tuple]]:
+        root = _project(tmp_path / name, body)
+        source = root / "main.pietto"
+        text = source.read_text().replace("plain: Int", "plain: Decimal(9, 2)")
+        more = 'source more: Row = postgres.table("more")\n'
+        source.write_text(text.replace("source rows", more + "source rows"))
+        return _check(root, messages=True)
+
+    body = "query q(cut: Float):\n" + clauses
+    _, [(code, message, line, _)] = check("parameter", body)
+    assert (code, line) == ("PIE-S2104", body.count("\n") + 1)
+    assert "no parameter gives q for a Decimal" in message
+    # No other way: SQL that computes the place takes no parameter for a Float either.
+    assert message.endswith("; write a literal")
+    written = body.replace("(cut: Float)", "").replace(", cut", ", 0.25")
+    assert check("written", written) == (0, [])
 
 
 @pytest.mark.parametrize(
@@ -854,7 +890,7 @@ def test_a_window_reads_a_parameter_wherever_it_reads_a_literal(
         "    select:\n"
         "        id\n"
         "        f = first_value(id) window(order by id rows between cutoff preceding and current row)\n"
-        "        p = row_number() window(partition by id * cutoff order by s)\n"
+        "        p = row_number() window(partition by id * cutoff order by s, id)\n"
         "        g = first_value(id) window base\n"
     )
     written = body.replace("q(cutoff: Int)", "q").replace("cutoff", "3")
@@ -889,6 +925,37 @@ def test_a_count_parameter_is_int_not_null(
     assert _check(_project(tmp_path, body), messages=True) == (
         1,
         [(COUNT, message, line, column)],
+    )
+
+
+@pytest.mark.parametrize(
+    ("order", "message"),
+    [
+        (
+            "    order by plain\n",
+            "Rows that tie on `order by plain` can change which rows `limit most` "
+            "keeps: the order ends in no unique key of its rows; end it with `id`, "
+            "keep the rows that tie with `rank() <= most`, or order by every "
+            "selected column",
+        ),
+        (
+            "",
+            "No `order by` says which rows `limit most` keeps, so two runs may "
+            "keep other rows; add an `order by`: end it with `id`, or name "
+            "every selected column in it",
+        ),
+    ],
+)
+def test_a_limit_parameter_may_keep_only_some_rows(
+    tmp_path: Path, order: str, message: str
+) -> None:
+    body = (
+        "query q(most: Int):\n    from rows\n    select id, plain\n"
+        f"{order}    limit most\n"
+    )
+    assert _check(_project(tmp_path, body), messages=True) == (
+        1,
+        [("PIE-S2389", message, 4, 5)],
     )
 
 
@@ -1050,11 +1117,8 @@ def test_a_query_whose_lets_read_its_header_is_never_an_input(
     assert _check(_project(tmp_path, body)) == (1, [(INPUT, 12, 9)])
 
 
-def test_a_grouped_window_reads_a_parameter_but_no_computed_key(
-    tmp_path: Path,
-) -> None:
-    """A window over the grouped output reads the parameter where it reads a
-    literal; a key it orders by is a field for both."""
+def test_a_grouped_window_reads_a_parameter_and_a_computed_key(tmp_path: Path) -> None:
+    """Each where it reads a literal, also in the key itself."""
     computed = (
         "    from rows\n"
         "    let k = id * step\n"
@@ -1065,17 +1129,15 @@ def test_a_grouped_window_reads_a_parameter_but_no_computed_key(
         "        n = count()\n"
         "        a = lag(n, step) window(order by k)\n"
     )
-    field = computed.replace("id * step", "id")
-    for name, body, expected in (
-        ("computed", computed, [("PIE-S2103", 9, 13)]),
-        ("field", field, []),
+    for name, body in (
+        ("computed", computed),
+        ("field", computed.replace("id * step", "id")),
     ):
         for value, text in (
             ("parameter", "query q(step: Int):\n" + body),
             ("literal", "query q:\n" + body.replace("step", "1")),
         ):
-            root = _project(tmp_path / name / value, text)
-            assert _check(root) == (int(bool(expected)), expected)
+            assert _check(_project(tmp_path / name / value, text)) == (0, [])
 
 
 def test_gate_diagnostics_precede_header_diagnostics_in_each_file(

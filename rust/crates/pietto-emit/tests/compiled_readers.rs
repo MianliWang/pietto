@@ -126,12 +126,7 @@ fn readers_match_the_oracle() {
         let entry = &map[&address(get(&line, "entry").expect("entry"))];
         let got = match function.as_str() {
             "mysql_compiled_cells" => shown(rows::mysql_compiled_cells(map, entry), |cells| {
-                format!(
-                    "[{},{},{}]",
-                    shown_set(&cells.0),
-                    shown_set(&cells.1),
-                    shown_set(&cells.2)
-                )
+                format!("[{},{}]", shown_set(&cells.0), shown_set(&cells.1))
             }),
             "mysql_compiled_float_statement" => {
                 shown(rows::mysql_compiled_float_statement(map, entry), shown_set)
@@ -140,9 +135,6 @@ fn readers_match_the_oracle() {
                 rows::mysql_compiled_float_join_statement(map, entry),
                 shown_set,
             ),
-            "mysql_s03_compiled" => shown(rows::mysql_s03_compiled(map, entry), shown_set),
-            "_mysql_s03_compiled" => shown(rows::_mysql_s03_compiled(map, entry), shown_set),
-            "mysql_g8_compiled" => shown(rows::mysql_g8_compiled(map, entry), shown_set),
             _ => {
                 skipped += 1;
                 continue;

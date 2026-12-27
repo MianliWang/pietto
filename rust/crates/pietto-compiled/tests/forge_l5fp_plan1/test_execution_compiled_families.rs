@@ -191,6 +191,7 @@ fn test_original_maximum_static_limit_round_trip() {
 /// tests/test_execution_compiled_families.py::test_original_named_family_closure
 #[test]
 fn test_original_named_family_closure() {
+    let _floats = pietto_syntax::forge_float_literals::read();
     compare("test_original_named_family_closure");
 }
 
@@ -233,12 +234,14 @@ fn test_postgresql_group_tests_replay_from_compiled_input() {
 /// tests/test_execution_compiled_families.py::test_postgresql_median_and_quantile_replay_from_compiled_input
 #[test]
 fn test_postgresql_median_and_quantile_replay_from_compiled_input() {
+    let _floats = pietto_syntax::forge_float_literals::read();
     compare("test_postgresql_median_and_quantile_replay_from_compiled_input");
 }
 
 /// tests/test_execution_compiled_families.py::test_postgresql_quantile_over_join_rows_replays_from_compiled_input
 #[test]
 fn test_postgresql_quantile_over_join_rows_replays_from_compiled_input() {
+    let _floats = pietto_syntax::forge_float_literals::read();
     compare("test_postgresql_quantile_over_join_rows_replays_from_compiled_input");
 }
 
@@ -359,6 +362,7 @@ fn test_compiled_global_aggregate_rejects_zero_leaf_projection() {
 /// tests/test_execution_compiled_families.py::test_compiled_premises_preserve_original_admission
 #[test]
 fn test_compiled_premises_preserve_original_admission() {
+    let _floats = pietto_syntax::forge_float_literals::read();
     replayed("test_compiled_premises_preserve_original_admission");
 }
 
@@ -781,7 +785,10 @@ mod grain {
     use std::sync::Arc;
 
     use pietto_project_base::_project::project_compiled_schema::SchemaError;
-    use pietto_project_core::_project::project_grain::ProjectGrainDependencyFact;
+    use pietto_project_core::_project::project_grain::{
+        CompiledGrainFactorIdentity, ProjectGrainDependencyFact, ProjectGrainDomainFactor,
+        ProjectGrainFactorIdentity as Factor, ProjectGrainFactorKind as Kind,
+    };
     use pietto_project_core::_project::project_ir_relational_properties::{
         _frontier, ProjectIRFactProvenance, ProjectIROutputCandidateKey,
         ProjectIROutputRelationalProperties,
@@ -790,7 +797,7 @@ mod grain {
         CompiledBuiltOperators, CompiledIROperator, CompiledIRProperties, CompiledQueryBlockIR,
     };
     use pietto_qbir::_project::project_query_block_ir_verification::{
-        verify_compiled_join_grain, verify_compiled_property_laws,
+        self as verification, verify_compiled_property_laws,
     };
 
     use crate::forge_l5fp_plan1::lane::{get, text};
@@ -853,6 +860,38 @@ mod grain {
         with_relational(operator, relational)
     }
 
+    fn verify_compiled_join_grain(
+        ir: &CompiledQueryBlockIR,
+        operator: &CompiledIROperator,
+        parents: &CompiledBuiltOperators,
+    ) -> Result<(), SchemaError> {
+        verification::verify_compiled_join_grain(ir, &ir.completed.root.records, operator, parents)
+    }
+
+    /// `ir` with `operator` replaced by `forged`.
+    fn with_operator(
+        ir: &CompiledQueryBlockIR,
+        operator: &Arc<CompiledIROperator>,
+        forged: &Arc<CompiledIROperator>,
+    ) -> CompiledQueryBlockIR {
+        CompiledQueryBlockIR {
+            completed: ir.completed.clone(),
+            scope: ir.scope,
+            references: ir.references.clone(),
+            operators: (ir.operators.iter())
+                .map(|item| {
+                    if Arc::ptr_eq(item, operator) {
+                        forged.clone()
+                    } else {
+                        item.clone()
+                    }
+                })
+                .collect(),
+            selected: ir.selected.clone(),
+            grain_origin: ir.grain_origin.clone(),
+        }
+    }
+
     /// `{item.record.address: item for item in ir.operators}`.
     fn parents(ir: &CompiledQueryBlockIR) -> CompiledBuiltOperators {
         (ir.operators.iter())
@@ -891,6 +930,7 @@ mod grain {
             assert!(grain.active == [lhs.clone(), groups.clone()]);
             let fact = |determinant: &_, dependent: &_| {
                 Arc::new(ProjectGrainDependencyFact {
+                    relied: Default::default(),
                     determinants: vec![Clone::clone(determinant)],
                     dependents: vec![Clone::clone(dependent)],
                 })
@@ -917,6 +957,7 @@ mod grain {
                 .rfind(|item| !left_key.determinants.contains(item))
                 .expect("a non-key value class");
             let wide = Arc::new(ProjectIROutputCandidateKey {
+                relied: Default::default(),
                 output: left_key.output.clone(),
                 determinants: vec![other.clone()],
                 strength: left_key.strength,
@@ -927,26 +968,114 @@ mod grain {
             let mut relational = (**properties).clone();
             relational.keys = _frontier(&[left_key.clone(), wide]);
             let forged = with_relational(operator, relational);
-            let forged_ir = CompiledQueryBlockIR {
-                completed: ir.completed.clone(),
-                scope: ir.scope,
-                references: ir.references.clone(),
-                operators: (ir.operators.iter())
-                    .map(|item| {
-                        if Arc::ptr_eq(item, operator) {
-                            forged.clone()
-                        } else {
-                            item.clone()
-                        }
-                    })
-                    .collect(),
-                selected: ir.selected.clone(),
-                grain_origin: ir.grain_origin.clone(),
-            };
             assert_eq!(
-                category(verify_compiled_property_laws(&forged_ir)).as_deref(),
+                category(verify_compiled_property_laws(&with_operator(
+                    ir, operator, &forged
+                )))
+                .as_deref(),
                 Some("COMPILED_PROPERTY_KEY_FD_DERIVATION")
             );
+        }
+    }
+
+    /// The replay's one factor for the joined rows of a unit is checked at the projection that
+    /// ends the unit: the factors of its JOIN, no factor, a factor of another operator or kind, a
+    /// second factor and a dependency of the JOIN are each refused there.
+    #[test]
+    fn test_a_replayed_projection_of_a_join_leaves_exactly_its_one_factor() {
+        let counts =
+            replayed("test_a_replayed_join_onto_a_grouped_input_refuses_facts_beyond_its_law");
+        for candidate in &counts.emitted {
+            let ir = &candidate.request.plan().ir;
+            let joins: Vec<_> = (ir.operators.iter()).filter(|o| o.kind == "join").collect();
+            let [join] = joins[..] else {
+                panic!("one join")
+            };
+            let inside = &join.properties.relational.grain;
+            let units: Vec<_> = (ir.operators.iter())
+                .filter_map(|o| match &o.properties.relational.grain.active[..] {
+                    [Factor::CompiledGrainFactorIdentity(factor)]
+                        if o.kind == "row" && factor.kind == Kind::RelationDomain =>
+                    {
+                        Some((o, factor))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let (operator, factor) = units[0];
+            let forged_factor = |operator: &Arc<CompiledIROperator>, kind| {
+                Factor::CompiledGrainFactorIdentity(Arc::new(CompiledGrainFactorIdentity {
+                    origin: factor.origin.clone(),
+                    r#ref: operator.r#ref.clone(),
+                    kind,
+                    base: None,
+                    introduction_use: None,
+                    nulling_joins: Vec::new(),
+                    source_factor: None,
+                }))
+            };
+            let own = Factor::CompiledGrainFactorIdentity(factor.clone());
+            let below = inside.active[0].clone();
+            let other = forged_factor(join, Kind::RelationDomain);
+            let source = forged_factor(operator, Kind::SourceDomain);
+            // (universe, active factors, dependencies) and the refusal
+            for (universe, active, dependencies, refused) in [
+                (
+                    (inside.factors.iter())
+                        .map(|f| f.identity.clone())
+                        .collect(),
+                    inside.active.clone(),
+                    Vec::new(),
+                    "COMPILED_PROPERTY_BASE_GRAIN",
+                ),
+                (
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    "COMPILED_PROPERTY_BASE_GRAIN",
+                ),
+                (
+                    vec![other.clone()],
+                    vec![other],
+                    Vec::new(),
+                    "COMPILED_PROPERTY_BASE_FACTOR",
+                ),
+                (
+                    vec![source.clone()],
+                    vec![source],
+                    Vec::new(),
+                    "COMPILED_PROPERTY_BASE_FACTOR",
+                ),
+                (
+                    vec![below, own.clone()],
+                    vec![own.clone()],
+                    Vec::new(),
+                    "COMPILED_PROPERTY_BASE_FACTORS",
+                ),
+                (
+                    vec![own.clone()],
+                    vec![own.clone()],
+                    inside.dependencies.clone(),
+                    "COMPILED_PROPERTY_IMAGE_GRAIN",
+                ),
+            ] {
+                let mut relational = (*operator.properties.relational).clone();
+                let mut grain = (*relational.grain).clone();
+                grain.factors = (universe.into_iter())
+                    .map(|identity| Arc::new(ProjectGrainDomainFactor { identity }))
+                    .collect();
+                grain.active = active;
+                grain.dependencies = dependencies;
+                relational.grain = Arc::new(grain);
+                let forged = with_relational(operator, relational);
+                assert_eq!(
+                    category(verify_compiled_property_laws(&with_operator(
+                        ir, operator, &forged
+                    )))
+                    .as_deref(),
+                    Some(refused)
+                );
+            }
         }
     }
 
@@ -997,6 +1126,7 @@ mod grain {
             );
             let fact = |determinants: Vec<_>, dependents: Vec<_>| {
                 Arc::new(ProjectGrainDependencyFact {
+                    relied: Default::default(),
                     determinants,
                     dependents,
                 })
@@ -1289,6 +1419,7 @@ mod grain {
             // A local match cannot determine the unmatched event or the whole left row.
             let fact = |dependents: Vec<_>| {
                 Arc::new(ProjectGrainDependencyFact {
+                    relied: Default::default(),
                     determinants: vec![grain.active[3].clone()],
                     dependents,
                 })
@@ -1331,7 +1462,7 @@ mod left_join_pin {
     use indexmap::IndexMap;
     use pietto_plan::py::ProjectAggregateGroupedClauseReadinessOrProjectConcreteJoinedAggregationEtc15dfb4 as Source;
     use pietto_project_base::_project::project_compiled_schema::{
-        Address, Record, Records, Value, fields_of, predicate_equalities,
+        Address, Record, Value, fields_of, predicate_equalities,
     };
     use pietto_project_core::_project::model::CompiledProjectInput;
     use pietto_project_core::_project::project_completed_semantics::CompiledCompletedSemanticResult;
@@ -1475,16 +1606,13 @@ mod left_join_pin {
             };
             let root = &plan.ir.completed.root;
             let mut records = root.records.clone();
-            let schema: Records = (records.iter())
-                .map(|(a, r)| ((**a).clone(), (**r).clone()))
-                .collect();
             let joins: Vec<_> = (plan.ir.operators.iter())
                 .filter(|o| o.kind == "join")
                 .collect();
             let [join] = &joins[..] else {
                 panic!("{params:?}: one join")
             };
-            let equalities = predicate_equalities(&schema, &join.record).expect("equalities");
+            let equalities = predicate_equalities(&root.records, &join.record).expect("equalities");
             let [equality] = &equalities[..] else {
                 panic!("{params:?}: one equality")
             };
@@ -1535,8 +1663,11 @@ mod left_join_pin {
                 ir: plan.ir.clone(),
                 completed: Arc::new(CompiledCompletedSemanticResult {
                     root: Arc::new(CompiledProjectInput {
+                        proven: Default::default(),
                         description: root.description.clone(),
                         bundle: root.bundle.clone(),
+                        changed: Default::default(),
+                        texts: Default::default(),
                         check: root.check.clone(),
                         records,
                     }),
@@ -1752,80 +1883,13 @@ fn test_a_retained_order_with_a_hidden_key_is_refused() {
 mod semantic_verifier {
     use std::sync::Arc;
 
-    use pietto_emit::_project::forge_hooks::original;
-    use pietto_emit::_project::project_sql_emission_aggregation::{
-        AggregateStage, CompiledAggregateArgument, build_compiled_stage,
-    };
-    use pietto_emit::_project::project_sql_emission_ast::RowColumn;
-    use pietto_plan::_project::project_sql_plan::CompiledSQLPlan;
-    use pietto_project_base::_project::project_compiled_schema::{Address, Record, Value};
-    use pietto_project_core::_project::project_completed_semantics::{_Compiled, _CompiledRecords};
-    use pietto_project_core::ports::CompletionPort;
     use pyvalue::json::Value as Json;
 
     use crate::forge_l5fp_plan1::hooks::{emission, hooked, none, semantics};
 
-    /// The address of the grouped Decimal MAX renamed SUM.
-    fn grouped_sum(records: &_CompiledRecords) -> _Compiled<Option<Address>> {
-        Ok((records.values())
-            .find(|r| {
-                r.address.kind == "aggregate_value"
-                    && matches!(r.get("function"), Ok(Value::Str(f)) if f == "sum")
-            })
-            .map(|r| r.address.clone()))
-    }
-
-    fn spread_cell(
-        _: &dyn CompletionPort,
-        records: &_CompiledRecords,
-        _: &Record,
-        _: &str,
-    ) -> _Compiled<Option<Address>> {
-        grouped_sum(records)
-    }
-
-    fn mysql_spread_cell(records: &_CompiledRecords, _: &Record) -> _Compiled<Option<Address>> {
-        grouped_sum(records)
-    }
-
-    /// `accepting_stage`: the stage built with `mysql_compiled_spread_cell` accepting the cell.
-    fn accepting_stage(
-        plan: &CompiledSQLPlan,
-        record: &Record,
-        arguments: &[CompiledAggregateArgument],
-    ) -> _Compiled<(Vec<RowColumn>, Arc<AggregateStage>)> {
-        let _inner = emission(
-            "aggregation.mysql_compiled_spread_cell",
-            mysql_spread_cell as fn(&_CompiledRecords, &Record) -> _Compiled<Option<Address>>,
-        );
-        original("aggregation.build_compiled_stage", || {
-            build_compiled_stage(plan, record, arguments)
-        })
-    }
-
-    /// tests/test_execution_compiled_families.py::test_each_compiled_reader_refuses_a_renamed_statistic_on_its_own
     #[test]
-    fn test_each_compiled_reader_refuses_a_renamed_statistic_on_its_own() {
-        type Stage = fn(
-            &CompiledSQLPlan,
-            &Record,
-            &[CompiledAggregateArgument],
-        ) -> _Compiled<(Vec<RowColumn>, Arc<AggregateStage>)>;
-        type Spread =
-            fn(&dyn CompletionPort, &_CompiledRecords, &Record, &str) -> _Compiled<Option<Address>>;
-        hooked(
-            "test_each_compiled_reader_refuses_a_renamed_statistic_on_its_own",
-            &|_, name| match name {
-                "project_completed_semantics._spread_cell" => {
-                    Some(semantics("semantics._spread_cell", spread_cell as Spread))
-                }
-                "project_sql_emission_aggregation.build_compiled_stage" => Some(emission(
-                    "aggregation.build_compiled_stage",
-                    accepting_stage as Stage,
-                )),
-                _ => None,
-            },
-        );
+    fn each_compiled_reader_refuses_a_sum_wider_than_mysql_adds() {
+        crate::forge_l5fp_plan1::replay::renamed_wide_sum_is_refused();
     }
 
     /// tests/test_execution_compiled_families.py::test_the_compiled_semantic_verifier_keeps_the_argument_law_on_its_own
@@ -1837,7 +1901,7 @@ mod semantic_verifier {
         );
     }
 
-    /// `lambda *_: unchecked`: a Bool of unknown nullability, no problem.
+    /// `lambda *_: unchecked`: a Bool that is never None, no problem.
     fn unchecked(
         _: &pietto_semantic::semantic::model::ValueType,
         _: &pietto_semantic::semantic::model::ValueType,
@@ -1853,7 +1917,7 @@ mod semantic_verifier {
             kind: TypeKind::Builtin,
             definition: None,
         });
-        let nullability = EffectiveNullability::Unknown;
+        let nullability = EffectiveNullability::NonNull;
         let kind = ValueTypeKind::Known;
         (
             Arc::new(ValueType {
@@ -2010,6 +2074,7 @@ fn test_two_lateral_lets_capturing_one_source_replay_by_their_reads() {
                 request: artifact.ast.request.clone(),
                 units,
                 nodes: artifact.ast.nodes,
+                written: Default::default(),
             });
             // The rendering's tree and the generated requirements hold the rebuilt nodes (Python
             // forges the one object each holds): the requirements are the builder's over it.
@@ -2064,10 +2129,12 @@ mod argument_law {
 
     use indexmap::IndexMap;
     use pietto_ast::ast_nodes::{
-        Ast, BinaryExpr, CallExpr, ComparisonExpr, Expr, LiteralExpr, LiteralValue, NameExpr,
-        NameOrDotted, Nullability, ParameterRefExpr, Span, UnaryExpr,
+        Ast, BinaryExpr, CallExpr, CastExpr, ComparisonExpr, Expr, LiteralExpr, LiteralValue,
+        NameExpr, NameOrDotted, Nullability, ParameterRefExpr, Span, TypeExpr, UnaryExpr,
     };
-    use pietto_emit::_project::project_sql_emission_aggregation::{FILTERED_FUNCTIONS, SPELLING};
+    use pietto_emit::_project::project_sql_emission_aggregation::{
+        FILTERED_FUNCTIONS, FLAG_FUNCTIONS, SPELLING,
+    };
     use pietto_project_base::_project::project_compiled_schema::{
         Address, Description, Record, Scalar, ScalarValue, SchemaError, Value,
     };
@@ -2077,8 +2144,8 @@ mod argument_law {
     };
     use pietto_project_core::ports::{DescriptionCheck, PyValue};
     use pietto_semantic::semantic::aggregates::{
-        LET_EXPANDABLE_AGGREGATE_ARGUMENT_NAMES, accepts_projection_argument,
-        is_supported_semantic_aggregate_argument,
+        FLOAT_STATISTIC_AGGREGATE_NAMES, LET_EXPANDABLE_AGGREGATE_ARGUMENT_NAMES,
+        accepts_projection_argument, is_supported_semantic_aggregate_argument,
     };
     use pietto_semantic::semantic::model::{
         EffectiveNullability, ResolvedType, TypeKind, ValueType, ValueTypeKind,
@@ -2097,6 +2164,8 @@ mod argument_law {
         Unary(&'static str, Box<F>),
         Binary(&'static str, Box<F>, Box<F>),
         Call(&'static str, Vec<F>),
+        /// `Float(...)`.
+        Convert(Box<F>),
     }
     use F::*;
 
@@ -2135,6 +2204,7 @@ mod argument_law {
                 ordinal: 0,
                 type_name: (*tag).into(),
                 nullability: Nullability::Nullable,
+                decimal: None,
             })),
             Unary(operator, operand) => {
                 let operand = lower(ast, operand);
@@ -2163,6 +2233,20 @@ mod argument_law {
                     }))
                 }
             }
+            Convert(value) => {
+                let value = lower(ast, value);
+                let target = ast.push(TypeExpr {
+                    span: span.clone(),
+                    name: "Float".into(),
+                    arguments: Vec::new(),
+                    nullability: Nullability::NotNull,
+                });
+                Expr::CastExpr(ast.push(CastExpr {
+                    span,
+                    target,
+                    value,
+                }))
+            }
             Call(name, arguments) => {
                 let callee = NameOrDotted::NameExpr(ast.push(NameExpr {
                     span: span.clone(),
@@ -2174,6 +2258,7 @@ mod argument_law {
                     callee,
                     arguments,
                     aggregate_order_by: Vec::new(),
+                    by: None,
                 }))
             }
         }
@@ -2245,11 +2330,12 @@ mod argument_law {
             Float(v) => ("literal", literal("Float", ScalarValue::Float(*v))),
             Text(v) => ("literal", literal("Text", ScalarValue::Str((*v).into()))),
             Bool(v) => ("literal", literal("Bool", ScalarValue::Bool(*v))),
-            Unary(..) | Binary(..) | Call(..) => {
+            Unary(..) | Binary(..) | Call(..) | Convert(_) => {
                 let (operator, children): ((&str, &str), Vec<&F>) = match form {
                     Unary("not", operand) => (("not", "not"), vec![operand]),
                     Unary(o, operand) => (("unary", o), vec![operand]),
                     Call(name, arguments) => (("scalar_call", name), arguments.iter().collect()),
+                    Convert(value) => (("cast", "decimal_to_float"), vec![value]),
                     Binary(o, left, right) => (
                         (if *o == "==" { "comparison" } else { "binary" }, o),
                         vec![left, right],
@@ -2382,7 +2468,7 @@ mod argument_law {
 
     fn kids(form: &F) -> Vec<&F> {
         match form {
-            Unary(_, operand) => vec![operand],
+            Unary(_, operand) | Convert(operand) => vec![operand],
             Binary(_, left, right) => vec![left, right],
             Call(_, arguments) => arguments.iter().collect(),
             _ => Vec::new(),
@@ -2393,6 +2479,7 @@ mod argument_law {
     fn with(form: &F, i: usize, child: F) -> F {
         match (form, i) {
             (Unary(o, _), 0) => Unary(o, Box::new(child)),
+            (Convert(_), 0) => Convert(Box::new(child)),
             (Binary(o, _, right), 0) => Binary(o, Box::new(child), right.clone()),
             (Binary(o, left, _), 1) => Binary(o, left.clone(), Box::new(child)),
             (Call(name, arguments), i) => {
@@ -2449,6 +2536,7 @@ mod argument_law {
             depth_one.extend(leaves.iter().map(|leaf| Call(n, vec![leaf.clone()])));
         }
         depth_one.push(Call("lower", vec![Name("x"), Name("x")]));
+        depth_one.extend(leaves.iter().map(|leaf| Convert(b(leaf))));
         let mut forms = leaves.clone();
         forms.extend(depth_one.iter().cloned());
         for form in &depth_one {
@@ -2457,6 +2545,7 @@ mod argument_law {
                 Binary("*", b(&leaves[0]), b(form)),
                 Binary("%", b(form), b(&leaves[1])),
                 Call("len", vec![form.clone()]),
+                Convert(b(form)),
             ]);
         }
         forms
@@ -2466,19 +2555,24 @@ mod argument_law {
     #[test]
     fn test_the_compiled_argument_law_is_the_semantic_one() {
         let root = Arc::new(CompiledProjectInput {
+            proven: Default::default(),
             description: Arc::new(Description {
                 compatibility: Vec::new(),
                 query: Address::new("query", 0),
                 members: Vec::new(),
             }),
             bundle: Default::default(),
+            changed: Default::default(),
+            texts: Default::default(),
             check: Arc::new(Unchecked),
-            records: IndexMap::new(),
+            records: Default::default(),
         });
         let mut functions: Vec<&str> = SPELLING
             .iter()
             .map(|(name, _)| *name)
-            .filter(|name| !FILTERED_FUNCTIONS.contains(name) && *name != "count_distinct_tuple")
+            // A flag has no argument.
+            .filter(|name| !FILTERED_FUNCTIONS.contains(name) && !FLAG_FUNCTIONS.contains(name))
+            .filter(|name| *name != "count_distinct_tuple")
             .collect();
         functions.sort_unstable();
         functions.dedup();
@@ -2508,6 +2602,10 @@ mod argument_law {
                 }
                 let name = &value_type.resolved_type.name;
                 for form in &forms {
+                    // A statistic computes a `let:` value that `Float(...)` converts.
+                    let expandable = expandable
+                        || FLOAT_STATISTIC_AGGREGATE_NAMES.contains(function)
+                            && matches!(form, Convert(_));
                     let mut cases = vec![(false, semantic(function, form, value_type, None))];
                     if expandable {
                         cases.push((true, semantic(function, &Name("t"), value_type, Some(form))));

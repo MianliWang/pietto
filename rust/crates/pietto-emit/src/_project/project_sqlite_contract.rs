@@ -14,7 +14,7 @@ use pietto_project_core::_project::module_catalog::ProjectDeclarationOccurrence;
 use pyvalue::json::{Key, Value};
 
 use crate::_project::project_sql_emission_contract::{
-    _domain, _error, _object, _text, InputError, MAX_INPUT_BYTES, Premise, bind_contract,
+    _error, _object, _text, InputError, MAX_INPUT_BYTES, Premise, bind_contract, bounded_domain,
     canonical_bytes, is_str, member, read_contract, str_of, trimmed_contract,
 };
 use crate::py::SQLiteContractOrList;
@@ -35,6 +35,11 @@ pub const STORAGES: &[&str] = &[
     "sqlite_date_text",
     "sqlite_timestamp_text_us",
     "sqlite_uuid_blob",
+    "sqlite_decimal_integer",
+    "sqlite_decimal_text",
+    "sqlite_decimal_real",
+    "sqlite_instant_text_us",
+    "sqlite_instant_integer_us",
 ];
 /// py: `_project/project_sqlite_contract.py:51`
 #[derive(Debug)]
@@ -153,7 +158,7 @@ pub fn _representation(value: &Value, path: &str, errors: &mut Vec<Arc<InputErro
     if !matches!(nullable, Value::Bool(_)) && !is_str(nullable, "unknown") {
         _error(errors, Some(&format!("{path}/nullable")), INVALID, false);
     }
-    _domain(member(value, "domain"), &format!("{path}/domain"), errors);
+    bounded_domain(member(value, "domain"), &format!("{path}/domain"), errors);
     errors.len() == count
 }
 

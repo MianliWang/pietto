@@ -3,6 +3,7 @@
 //! `job_with_generation` and `tamper` of `tests/test_jobs_store.py`.
 #![allow(dead_code)]
 
+use pietto_exec::_project::project_execution::Verify;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
@@ -292,7 +293,7 @@ pub fn open_owner(binding: &Arc<ExecutionBinding>, route: &str, password: &str) 
                 route: route.to_owned(),
                 profile: "finite_pg_v1".to_owned(),
                 basis,
-                verify_keys: false,
+                verify: Verify::Trust,
             });
             let request = prepare(Access::PostgresAccess(access), Some(premise), None, None);
             Owner::Postgres(PostgresExecution::new(request).expect("PostgresExecution"))
@@ -305,7 +306,7 @@ pub fn open_owner(binding: &Arc<ExecutionBinding>, route: &str, password: &str) 
                 schemas: schemas(),
                 route: route.to_owned(),
                 basis,
-                verify_keys: false,
+                verify: Verify::Trust,
             });
             let request = prepare(Access::PostgresAccess(access), None, Some(premise), None);
             Owner::Adbc(PostgresADBCExecution::new(request).expect("PostgresADBCExecution"))
@@ -329,7 +330,7 @@ pub fn open_owner(binding: &Arc<ExecutionBinding>, route: &str, password: &str) 
                 sources,
                 schemas: vec!["phase66".to_owned()],
                 basis,
-                verify_keys: false,
+                verify: Verify::Trust,
             });
             let request = prepare(Access::MySQLAccess(access), None, None, Some(premise));
             Owner::MySQL(MySQLExecution::new(request).expect("MySQLExecution"))

@@ -16,12 +16,16 @@
 //! does not have: [`shared`] computes a result at most once for the same exact argument objects
 //! inside one top-level call, every item of its batch reuses it, and it ends with the call; an
 //! attempt boundary starts without results.
+//!
+//! [`Proven`] is the one mark that outlives a call: an immutable value holds it itself, so it is
+//! about that value alone and ends with it (the roadmap's policy: a verification result is reused
+//! only for the same immutable input).
 
 use std::any::Any;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// A check's identity (`check` in the mark): its Python qualified name.
 pub type Check = &'static str;
@@ -141,6 +145,39 @@ pub fn once<E>(
         }
     });
     Ok(())
+}
+
+/// The mark that an immutable value carries once its complete check passed: each later check of the
+/// same value is this mark, in whatever call and on whatever thread. It belongs in a value whose
+/// check reads nothing but the value itself. A copy of the value starts without the mark.
+#[derive(Default)]
+pub struct Proven(OnceLock<()>);
+
+impl Clone for Proven {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl Proven {
+    /// Run the complete `check` unless it already passed for the value that holds this mark. A
+    /// failed check leaves no mark.
+    ///
+    /// # Errors
+    /// The check's own.
+    pub fn once<E>(&self, check: Check, run: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
+        if self.0.get().is_some() {
+            #[cfg(feature = "forge-counters")]
+            audit::shadow(check, run);
+            return Ok(());
+        }
+        #[cfg(feature = "forge-counters")]
+        audit::record(|a| a.calls.push((check, false)));
+        let _ = check;
+        run()?;
+        let _ = self.0.set(());
+        Ok(())
+    }
 }
 
 /// The call's result of `compute` for these exact objects (owner 2026-12-12, X1 A; PL.161):
@@ -332,6 +369,22 @@ mod tests {
             (Arc::strong_count(&result), Arc::strong_count(&subject)),
             (1, 1)
         );
+    }
+
+    #[test]
+    fn a_proven_value_is_checked_once_and_its_copy_again() {
+        let runs = Cell::new(0);
+        let check = |passes: bool| {
+            runs.set(runs.get() + 1);
+            if passes { Ok(()) } else { Err("no") }
+        };
+        let value = Proven::default();
+        assert_eq!(value.once("c", || check(false)), Err("no"));
+        assert_eq!(value.once("c", || check(true)), Ok(()));
+        boundary(|| assert_eq!(value.once("c", || check(false)), Ok(())));
+        assert_eq!(runs.get(), 2);
+        assert_eq!(value.clone().once("c", || check(false)), Err("no"));
+        assert_eq!(runs.get(), 3);
     }
 
     #[test]

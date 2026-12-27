@@ -34,6 +34,7 @@ CHECKS = (
     "tests/test_repo_release_notes_fragments.py",
     "tests/test_repo_crate_graph.py",
     "tests/test_repo_static_checks.py",
+    "tests/test_repo_time_zones.py",
     "tests/test_release_native_build.py",
 )
 

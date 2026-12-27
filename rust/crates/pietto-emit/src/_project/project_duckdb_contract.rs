@@ -14,8 +14,9 @@ use pietto_project_core::_project::module_catalog::ProjectDeclarationOccurrence;
 use pyvalue::json::{Key, Value};
 
 use crate::_project::project_sql_emission_contract::{
-    _domain, _error, _integer, _object, _text, InputError, MAX_INPUT_BYTES, Premise, bind_contract,
-    canonical_bytes, int_cmp, is_str, member, read_contract, str_of, trimmed_contract,
+    _error, _integer, _object, _text, InputError, MAX_INPUT_BYTES, Premise, bind_contract,
+    bounded_domain, canonical_bytes, int_cmp, is_str, member, read_contract, str_of,
+    trimmed_contract,
 };
 use crate::py::DuckDBContractOrList;
 
@@ -27,6 +28,16 @@ pub const RELEASE: &str = "2.0.1";
 
 /// py: `_project/project_duckdb_contract.py:46`
 pub const SCAN: &str = "arrow_registration";
+
+/// The limits of one `duckdb_arrow` attempt: the Arrow bytes of the captured columns, DuckDB's
+/// `memory_limit` and its `threads`. A call may raise each up to its ceiling, which the receipt
+/// of docs/spec/support-matrix-v1.md ran.
+pub const INPUT_BYTES_DEFAULT: i64 = 1 << 30;
+pub const INPUT_BYTES_CEILING: i64 = 16 << 30;
+pub const MEMORY_BYTES_DEFAULT: i64 = 2 << 30;
+pub const MEMORY_BYTES_CEILING: i64 = 32 << 30;
+pub const THREADS_DEFAULT: i64 = 4;
+pub const THREADS_CEILING: i64 = 16;
 
 /// py: `_project/project_duckdb_contract.py:48`
 pub const STORAGES: &[(&str, &[&str])] = &[
@@ -40,6 +51,7 @@ pub const STORAGES: &[(&str, &[&str])] = &[
     ("arrow_binary", &["kind"]),
     ("arrow_json_utf8", &["kind"]),
     ("arrow_uuid_fixed_size_binary_16", &["kind"]),
+    ("arrow_timestamp_us_utc", &["kind"]),
 ];
 
 /// py: `_project/project_duckdb_contract.py:60`
@@ -177,7 +189,7 @@ pub fn _representation(value: &Value, path: &str, errors: &mut Vec<Arc<InputErro
     if !matches!(nullable, Value::Bool(_)) && !is_str(nullable, "unknown") {
         _error(errors, Some(&format!("{path}/nullable")), INVALID, false);
     }
-    _domain(member(value, "domain"), &format!("{path}/domain"), errors);
+    bounded_domain(member(value, "domain"), &format!("{path}/domain"), errors);
     errors.len() == count
 }
 

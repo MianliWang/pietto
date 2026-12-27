@@ -298,8 +298,21 @@ fn test_a_capturing_let_is_emitted_inside_its_exists_read() {
         let references = (plan.expressions.iter())
             .filter(|e| matches!(e, E::ProjectSQLCapturedField(_)))
             .count();
-        assert!(references > 0, "{id}");
-        assert_eq!(requirement_count(artifact, "capture", "R11"), references);
+        // An item of the let that nothing reads is left out with its captured column.
+        let quote = if target == "mysql" { '`' } else { '"' };
+        let from = rendered.find("EXISTS (").expect("the read");
+        let to = rendered
+            .find(&format!("{quote}e0{quote}"))
+            .expect("its alias");
+        let read = &rendered[from..to];
+        let written: usize = ["s0", "s1", "s2", "t0", "t1", "t2", "t3", "t4"]
+            .iter()
+            .map(|name| format!("{quote}{name}{quote}"))
+            .filter(|name| !read.contains(&format!(" AS {name}")))
+            .map(|name| read.matches(&format!("{name}.")).count())
+            .sum();
+        assert!(0 < written && written <= references, "{id}");
+        assert_eq!(requirement_count(artifact, "capture", "R11"), written);
         assert_eq!(requirement_count(artifact, "inline_stage_use", "R11"), 1);
         if policy == "bind_safe_literals" && shape == "select" {
             // Native placeholders follow the text: the inner literal renders second.

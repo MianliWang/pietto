@@ -13,6 +13,7 @@
 
 use crate::execution::_errors::{Raised, RequestRejected, failure, workspace_failure};
 use crate::py::{Instance, Value};
+use pietto_exec::_project::project_execution::RowSecurity;
 use pietto_jobs::_project::project_job_capture as capture;
 use pietto_jobs::_project::project_job_store as store;
 use pietto_jobs::_project::project_job_workspace::{
@@ -31,6 +32,10 @@ pub struct GenerationObservation {
     pub holes: Vec<(i64, i64)>,
     pub observed_end: Option<i64>,
     pub closings: Vec<String>,
+    /// The notes of the outcomes that those attempts recorded, each once.
+    pub notes: Vec<String>,
+    /// The `row_security` of the same outcomes, each once.
+    pub row_security: Vec<RowSecurity>,
 }
 
 /// py: `execution/_inspection.py:32`
@@ -58,14 +63,24 @@ pub fn _observe(workspace: &private_workspace::Workspace, job: &str) -> JobResul
     let before = store::job_record(workspace, job)?;
     let mut generations = Vec::new();
     for generation in &before.generations {
-        let closings = before
-            .attempts
-            .iter()
-            .filter(|attempt| {
+        let closed = || {
+            (before.attempts.iter()).filter(|attempt| {
                 attempt.generation == generation.identity && attempt.terminal.is_some()
             })
-            .map(|attempt| attempt.identity.clone())
-            .collect();
+        };
+        let closings = closed().map(|attempt| attempt.identity.clone()).collect();
+        let mut notes: Vec<String> = Vec::new();
+        for note in closed().flat_map(store::AttemptRecord::notes) {
+            if !notes.contains(&note) {
+                notes.push(note);
+            }
+        }
+        let mut row_security: Vec<RowSecurity> = Vec::new();
+        for row in closed().flat_map(store::AttemptRecord::row_security) {
+            if !row_security.contains(&row) {
+                row_security.push(row);
+            }
+        }
         let (checkpoint, frontier, committed, holes, observed_end) =
             match _snapshot(workspace, job, &generation.identity)? {
                 None => (None, 0, vec![], vec![], None),
@@ -87,6 +102,8 @@ pub fn _observe(workspace: &private_workspace::Workspace, job: &str) -> JobResul
             holes,
             observed_end,
             closings,
+            notes,
+            row_security,
         }));
     }
     let after = store::job_record(workspace, job)?;

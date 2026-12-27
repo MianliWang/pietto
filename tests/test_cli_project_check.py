@@ -252,6 +252,91 @@ def test_project_check_json_root_and_config_errors_are_json_v2(
     assert str(tmp_path) not in json.dumps(document)
 
 
+@pytest.mark.parametrize("schema", [1, 2])
+def test_contract_tables_name_a_family_and_project_relative_files(
+    schema: int, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = f'schema_version = {schema}\n[sources]\ninclude = ["*.pietto"]\n'
+    tables = "".join(
+        f'[contract.{family}]\nemission_contract = "contracts/{family}.json"\n'
+        f'snapshot = "snapshots/{family}.json"\n'
+        for family in ("postgres", "mysql", "duckdb", "sqlite")
+    )
+    root = _project_root(tmp_path, config_text=config + tables)
+    _write(root, "row.pietto", "shape Row:\n    id: Int\n")
+
+    # `check` opens none of the files; schema 1 has no contract.
+    code = cli.main(["check", "--project", str(root), "--format", "json"])
+    document = _read_json_document(capsys)
+    if schema == 1:
+        assert (code, document["cli_errors"]) == (
+            2,
+            [
+                {
+                    "kind": "config_schema",
+                    "message": "Project configuration contains unsupported top-level "
+                    "key: contract.",
+                    "path": "pietto.toml",
+                }
+            ],
+        )
+        return
+    assert (code, document["cli_errors"]) == (0, [])
+    for table, kind, message, path in [
+        (
+            '[contract]\nsnapshot = "a.json"\n',
+            "config_schema",
+            "Project [contract] contains unsupported key: snapshot. It holds one table "
+            "for each database family: [contract.postgres], [contract.mysql], "
+            "[contract.duckdb] or [contract.sqlite].",
+            "pietto.toml",
+        ),
+        (
+            '[contract.oracle]\nsnapshot = "a.json"\n',
+            "config_schema",
+            "Project [contract] contains unsupported key: oracle. It holds one table "
+            "for each database family: [contract.postgres], [contract.mysql], "
+            "[contract.duckdb] or [contract.sqlite].",
+            "pietto.toml",
+        ),
+        (
+            '[contract.mysql]\nsnapshots = "a.json"\n',
+            "config_schema",
+            "Project [contract.mysql] contains unsupported key: snapshots.",
+            "pietto.toml",
+        ),
+        (
+            '[[contract.mysql]]\nsnapshot = "a.json"\n',
+            "config_schema",
+            "Project [contract.mysql] must be a table.",
+            "pietto.toml",
+        ),
+        (
+            '[contract.mysql]\nsnapshot = ["a.json"]\n',
+            "config_schema",
+            "Project [contract.mysql].snapshot must be a non-empty string.",
+            "pietto.toml",
+        ),
+        *(
+            (
+                f"[contract.sqlite]\nemission_contract = {json.dumps(bad)}\n",
+                "project_path",
+                "Project [contract.sqlite].emission_contract must be a normalized "
+                "project-relative file path.",
+                bad,
+            )
+            for bad in ("/a.json", "../a.json", "a//b.json", ".", "a\\b.json", "a/")
+        ),
+    ]:
+        (root / "pietto.toml").write_text(config + table, encoding="utf-8")
+        code = cli.main(["check", "--project", str(root), "--format", "json"])
+        document = _read_json_document(capsys)
+        assert (code, document["cli_errors"]) == (
+            2,
+            [{"kind": kind, "message": message, "path": path}],
+        )
+
+
 @pytest.mark.parametrize("schema", [1, 2], ids=["legacy_flat", "explicit_modules"])
 def test_project_check_json_reports_gate_diagnostics_beside_parse_errors(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], schema: int

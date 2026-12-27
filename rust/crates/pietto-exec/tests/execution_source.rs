@@ -1,5 +1,6 @@
 //! `_project.project_execution_source.identifier` against the oracle: the cases of
-//! `tools/exec1/dump_identifier.py` (oracle 191f0eed), also through `ExecArtifactPort`.
+//! `tools/exec1/dump_identifier.py` (oracle 191f0eed), also through `ExecArtifactPort`; MySQL
+//! counts characters where the oracle counted bytes, so its names of up to 64 characters pass.
 
 use pietto_compiled::ports::ExecArtifactPort;
 use pietto_exec::_project::project_execution_source::identifier;

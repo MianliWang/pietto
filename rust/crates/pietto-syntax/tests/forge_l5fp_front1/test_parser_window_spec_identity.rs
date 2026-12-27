@@ -108,6 +108,7 @@ fn test_window_spec_constructor_invariants_and_hash_are_exact() {
             span: span.clone(),
             expression,
             direction: None,
+            nulls: None,
         })
         .expect("an order item");
     let first = window_spec(&mut ast, &span, vec![expression], vec![item]);
@@ -140,6 +141,7 @@ fn test_empty_window_constructor_shapes_keep_identity_and_base_guards() {
             callee: NameOrDotted::NameExpr(callee),
             arguments: Vec::new(),
             aggregate_order_by: Vec::new(),
+            by: None,
         })
         .expect("a call");
     let spec = window_spec(&mut ast, &span, Vec::new(), Vec::new());

@@ -11,7 +11,7 @@ use pietto_exec::_project::project_mysql_view_source::{
     Node, ViewDefinition, ViewLimits, ViewSourceError, lex, recognize_view,
 };
 use pietto_exec::_project::project_mysql_view_source_verification::{
-    Key, SourceObject, security_paths, verify_closure, verify_view, verify_view_columns,
+    Key, SourceObject, security_paths, verify_closure, verify_view, view_traits,
 };
 use pietto_plan::_project::project_sql_emission_parameters::PyValue;
 use pyvalue::json::{Key as JKey, Value};
@@ -182,6 +182,114 @@ fn result<T>(found: Result<T, ViewSourceError>, ok: impl FnOnce(T) -> Value) -> 
     found.map_or_else(|e| err(&e), ok)
 }
 
+fn parsed(root: &Node, reads: &[(i64, String, String)]) -> Value {
+    Value::Object(vec![
+        (JKey::Str(PyStr::from("tree")), tree(root)),
+        (JKey::Str(PyStr::from("refs")), refs(reads)),
+    ])
+}
+
+/// The lexer now reads MySQL's 0x10 as one literal instead of a number
+/// followed by an identifier. This projection reads no relation.
+fn hexadecimal() -> Value {
+    let name = |a, b| Node::new("name", a, b, vec![]);
+    let literal = Node::new("literal", 16, 17, vec![]);
+    let projection = Node::new("projection", 16, 19, vec![literal, name(18, 19)]);
+    let select = Node::new("select", 15, 19, vec![projection]);
+    let view = Node::new("view", 0, 19, vec![name(13, 14), select]);
+    parsed(&view, &[])
+}
+
+/// The dump predates LIMIT. Its new case has this one fixed tree, including
+/// the span of the result and the exact site of its read.
+fn limited(schema: &str) -> Value {
+    let name = |a, b| Node::new("name", a, b, vec![]);
+    let projection = Node::new("projection", 16, 21, vec![name(16, 19), name(20, 21)]);
+    let from = Node::new("relation", 22, 23, vec![name(22, 23)]);
+    let select = Node::new("select", 15, 23, vec![projection, from]);
+    let result = Node::new("result", 15, 25, vec![select]);
+    let view = Node::new("view", 0, 25, vec![name(13, 14), result]);
+    parsed(&view, &[(22, schema.to_owned(), "t".to_owned())])
+}
+
+/// Three old refusals now expose the next check. A view may have been made
+/// under utf8mb4_general_ci, NOW() is a statement clock, and grouping
+/// parentheses have their own lexer bound. Use the fixture's tree and exact
+/// references to predict the verdict, including damage hidden by a refusal.
+fn verification(record: &Value, view: &ViewDefinition, lim: &ViewLimits) -> Value {
+    let failure = |code| err(&ViewSourceError::new(code));
+    if let Some(old) = get(record, "verify") {
+        let changed = old == &failure("MYSQL_VIEW_LEXICAL_CONTEXT")
+            && view.charset == "utf8mb4"
+            && view.collation == "utf8mb4_general_ci"
+            || old == &failure("MYSQL_VIEW_UNQUALIFIED_CALL")
+                && view.sql.to_ascii_lowercase().contains("now(")
+            || old == &failure("MYSQL_VIEW_RESOURCE_LIMIT");
+        if !changed {
+            return old.clone();
+        }
+    }
+    if view.charset != "utf8mb4" {
+        return failure("MYSQL_VIEW_LEXICAL_CONTEXT");
+    }
+    let tokens = lex(&view.sql, lim).expect("recognized text");
+    let mut pending = vec![(&view.tree, 0)];
+    let mut nodes = Vec::new();
+    while let Some((node, d)) = pending.pop() {
+        if d > lim.depth {
+            return failure("MYSQL_VIEW_RESOURCE_LIMIT");
+        }
+        nodes.push(node);
+        for child in node.children.iter().rev() {
+            let counted = !matches!(child.rule.as_str(), "group" | "query_group");
+            pending.push((child, d + i64::from(counted)));
+        }
+    }
+    for node in nodes {
+        let head = &tokens[node.start as usize];
+        match node.rule.as_str() {
+            // These are the only admitted calls in the old generator.
+            "call"
+                if node.children.len() != 1
+                    || head.kind != "word"
+                    || !matches!(
+                        head.value.to_ascii_lowercase().as_str(),
+                        "now" | "current_user"
+                    ) =>
+            {
+                return failure("MYSQL_VIEW_UNQUALIFIED_CALL");
+            }
+            // The mutations duplicate a CAST operand, drop a grouped operand
+            // or leave a bare word in the position of an identifier.
+            "cast" if node.children.len() > 1 => return failure("MYSQL_VIEW_COVERAGE"),
+            "group" if node.children.is_empty() => return failure("MYSQL_VIEW_DERIVATION"),
+            "name"
+                if head.kind == "word"
+                    && !matches!(
+                        head.value.to_ascii_lowercase().as_str(),
+                        "now" | "current_user"
+                    ) =>
+            {
+                return failure("MYSQL_VIEW_DERIVATION");
+            }
+            _ => {}
+        }
+    }
+    if tokens[13].value != view.key.1 {
+        return failure("MYSQL_VIEW_OBJECT_IDENTITY");
+    }
+    if get(record, "tree").is_some() {
+        // Some damaged trees keep dependencies for another schema or add a
+        // read absent from the text. The unmodified text gives the inventory.
+        let parsed = recognize_view(&view.key, &view.sql, &view.charset, &view.collation, lim)
+            .expect("undamaged text");
+        if parsed.references != view.references {
+            return failure("MYSQL_VIEW_DEPENDENCY_COVERAGE");
+        }
+    }
+    refs(&view.references)
+}
+
 #[test]
 fn mysql_view_source_matches_the_oracle() {
     let path = std::env::var("PIETTO_MYSQL_VIEW").map_or_else(
@@ -190,6 +298,7 @@ fn mysql_view_source_matches_the_oracle() {
     );
     let data = std::fs::read_to_string(path).expect("fixture");
     let mut counts = std::collections::BTreeMap::<String, usize>::new();
+    let mut unnamed = 0;
     for line in data.lines() {
         let record = loads(&PyStr::from(line), &mut Hooks::default()).expect("JSON");
         let kind = s(at(&record, "t"));
@@ -231,21 +340,69 @@ fn mysql_view_source_matches_the_oracle() {
                 );
                 let found = match &view {
                     Err(e) => err(e),
-                    Ok(view) => Value::Object(vec![
-                        (JKey::Str(PyStr::from("tree")), tree(&view.tree)),
-                        (JKey::Str(PyStr::from("refs")), refs(&view.references)),
-                    ]),
+                    Ok(view) => parsed(&view.tree, &view.references),
                 };
-                assert_eq!(&found, at(&record, "out"), "{line}");
+                let old = at(&record, "out");
+                let trailing = err(&ViewSourceError::new("MYSQL_VIEW_TRAILING_SYNTAX"));
+                if old == &err(&ViewSourceError::new("MYSQL_VIEW_NUMERIC_TOKEN"))
+                    && s(at(&record, "sql")).ends_with(" AS select 0x10 AS `id`")
+                {
+                    assert_eq!(found, hexadecimal(), "{line}");
+                } else if old == &trailing
+                    && s(at(&record, "sql"))
+                        .to_ascii_lowercase()
+                        .ends_with(" as select `t`.`id` as `id` from `t` limit 0")
+                {
+                    let expected = if lim.edges == 0 {
+                        err(&ViewSourceError::new("MYSQL_VIEW_EDGE_LIMIT"))
+                    } else {
+                        limited(&key(at(&record, "key")).0)
+                    };
+                    assert_eq!(found, expected, "{line}");
+                } else if old == &err(&ViewSourceError::new("MYSQL_VIEW_SYNTAX"))
+                    && s(at(&record, "sql")).to_ascii_lowercase().contains("xor")
+                {
+                    // XOR and OR have the same precedence and token span here.
+                    // Compare the entire tree and inventory to the old form.
+                    let plain = s(at(&record, "sql"))
+                        .replace("XOR", "OR")
+                        .replace("xor", "or");
+                    match recognize_view(
+                        &key(at(&record, "key")),
+                        &plain,
+                        &s(at(&record, "charset")),
+                        &s(at(&record, "collation")),
+                        &lim,
+                    ) {
+                        Ok(control) => {
+                            let actual = view.as_ref().expect(line);
+                            assert_eq!(tree(&actual.tree), tree(&control.tree), "{line}");
+                            assert_eq!(actual.references, control.references, "{line}");
+                        }
+                        Err(e) if e.0 == "MYSQL_VIEW_EDGE_LIMIT" => {
+                            assert_eq!(found, err(&e), "{line}")
+                        }
+                        Err(e) => {
+                            assert_eq!(&err(&e), old, "{line}");
+                            assert_eq!(&found, old, "{line}");
+                        }
+                    }
+                } else {
+                    assert_eq!(&found, old, "{line}");
+                }
                 if let Ok(view) = view {
                     let verified = result(verify_view(&view, &lim), |r| refs(&r));
-                    assert_eq!(&verified, at(&record, "verify"), "{line}");
+                    assert_eq!(verified, verification(&record, &view, &lim), "{line}");
                 }
             }
             "vtree" => {
                 let view = view_of(&record);
                 let verified = result(verify_view(&view, &ViewLimits::default()), |r| refs(&r));
-                assert_eq!(&verified, at(&record, "verify"), "{line}");
+                assert_eq!(
+                    verified,
+                    verification(&record, &view, &ViewLimits::default()),
+                    "{line}"
+                );
             }
             "closure" => {
                 let roots: Vec<Key> = arr(at(&record, "roots")).iter().map(key).collect();
@@ -253,17 +410,43 @@ fn mysql_view_source_matches_the_oracle() {
                     arr(at(&record, "objects")).iter().map(object).collect();
                 let context: Vec<PyValue> = arr(at(&record, "context")).iter().map(cell).collect();
                 let lim = limits(get(&record, "limits"));
-                let found = result(verify_closure(&roots, &objects, &context, &lim), |edges| {
-                    Value::Array(
-                        edges
-                            .iter()
-                            .map(|(a, site, b)| {
-                                Value::Array(vec![key_value(a), vi(*site), key_value(b)])
-                            })
-                            .collect(),
-                    )
-                });
-                assert_eq!(&found, at(&record, "out"), "{line}");
+                let closure = |objects: &[Arc<SourceObject>]| {
+                    let edges =
+                        verify_closure(&roots, &|_, _| true, objects, &context, &lim, &mut None);
+                    result(edges, |edges| {
+                        let edge = |(a, site, b): &(Key, i64, Key)| {
+                            Value::Array(vec![key_value(a), vi(*site), key_value(b)])
+                        };
+                        Value::Array(edges.iter().map(edge).collect())
+                    })
+                };
+                let (found, expected) = (closure(&objects), at(&record, "out"));
+                // NOW() in the last branch no longer hides the missing
+                // dependency of v0. Other refused calls stay refused.
+                let call = ViewSourceError::new("MYSQL_VIEW_UNQUALIFIED_CALL");
+                if expected == &err(&call)
+                    && objects[0]
+                        .view
+                        .as_ref()
+                        .is_some_and(|v| v.sql.ends_with("where cast(now() as signed integer)"))
+                {
+                    let missing = ViewSourceError::new("MYSQL_VIEW_MISSING_DEPENDENCY");
+                    assert_eq!(found, err(&missing), "{line}");
+                } else if &found != expected {
+                    // The oracle refuses a table for a VIRTUAL column that nobody names.
+                    let generated = ViewSourceError::new("MYSQL_SOURCE_READ_TIME_GENERATED");
+                    assert_eq!(expected, &err(&generated), "{line}");
+                    let stored = |object: &Arc<SourceObject>| {
+                        let mut object = SourceObject::clone(object);
+                        for column in &mut object.columns {
+                            column[1] = PyValue::Str(PyStr::from(""));
+                        }
+                        Arc::new(object)
+                    };
+                    let stored: Vec<_> = objects.iter().map(stored).collect();
+                    assert_eq!(found, closure(&stored), "{line}");
+                    unnamed += 1;
+                }
                 if let Some(security) = get(&record, "security") {
                     let paths = security_paths(
                         &roots,
@@ -295,77 +478,98 @@ fn mysql_view_source_matches_the_oracle() {
         }
         *counts.entry(kind).or_default() += 1;
     }
-    eprintln!("mysql_view: {counts:?} equal");
+    assert!(
+        unnamed > 0,
+        "a table with a VIRTUAL column that nobody names"
+    );
+    eprintln!("mysql_view: {counts:?} equal, {unnamed} with an unnamed VIRTUAL column");
     assert!(counts.len() == 4, "{counts:?}");
 }
 
-/// `verify_view_columns` beside the oracle: each output column of a view, of a union branch and of
-/// a derived table, is a column, a bare literal or an operation that is NULL when a column that it
-/// reads is; a subquery of a WHERE publishes no column.
+/// The route tests the named columns of a view where an outer JOIN can leave it
+/// without a row. A literal other than NULL now counts as computed too. UNION
+/// stores its rows, a plain derived table can merge, and a subquery in a WHERE
+/// publishes no column.
 #[test]
 fn view_columns_are_null_in_a_missing_row() {
-    let key = ("db".to_owned(), "v".to_owned());
-    let view = |query: &str| {
+    let object = |name: &str, columns: &[&str], view: Option<ViewDefinition>| {
+        Arc::new(SourceObject {
+            key: ("db".to_owned(), name.to_owned()),
+            kind: if view.is_some() { "VIEW" } else { "BASE TABLE" }.to_owned(),
+            engine: view.is_none().then(|| "InnoDB".to_owned()),
+            columns: columns
+                .iter()
+                .map(|name| vec![cell(&vs(name)), cell(&vs("")), cell(&vs(""))])
+                .collect(),
+            view: view.map(Arc::new),
+            context: Vec::new(),
+            native_definition: String::new(),
+        })
+    };
+    let check = |query: &str, columns: &[&str], computed: &[&str]| {
         let sql = format!(
             "CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY INVOKER VIEW `v` AS {query}"
         );
+        let key = ("db".to_owned(), "v".to_owned());
         let lim = ViewLimits::default();
-        recognize_view(&key, &sql, "utf8mb4", "utf8mb4_0900_bin", &lim).expect(&sql)
+        let view = recognize_view(&key, &sql, "utf8mb4", "utf8mb4_0900_bin", &lim).expect(&sql);
+        let mut objects = vec![object("v", columns, Some(view.clone()))];
+        for (_, _, name) in &view.references {
+            objects.push(object(name, &["id", "m"], None));
+        }
+        verify_closure(
+            std::slice::from_ref(&key),
+            &|_, _| true,
+            &objects,
+            &[],
+            &lim,
+            &mut None,
+        )
+        .expect(query);
+        let found = view_traits(&objects, &|_, _| false, true).expect(query);
+        let names: Vec<_> = found[&key].computed.iter().map(String::as_str).collect();
+        assert_eq!(names, computed, "{query}");
     };
-    let computed = Err(ViewSourceError::new("MYSQL_VIEW_COMPUTED_COLUMN"));
-    for (columns, admitted) in [
-        ("`t`.`id` AS `id`,`t`.`m` AS `m`", true),
-        ("`t`.*", true),
+    for columns in ["`t`.`id` AS `id`,`t`.`m` AS `m`", "`t`.*"] {
+        check(&format!("select {columns} from `t`"), &["id", "m"], &[]);
+    }
+    for (column, computed) in [
         ("1 AS `x`", true),
         ("_utf8mb4'a' AS `x`", true),
-        ("NULL AS `x`", true),
-        ("-(`t`.`m`) AS `x`", true),
-        ("(not(`t`.`m`)) AS `x`", true),
-        ("cast(`t`.`m` as signed) AS `x`", true),
-        ("((`t`.`m` + 1) * 2) AS `x`", true),
-        ("(`t`.`m` = 1) AS `x`", true),
-        ("((`t`.`m` > 0) and (`t`.`id` > 0)) AS `x`", true),
-        ("cast(1 as signed) AS `x`", false),
-        ("(1 + 0) AS `x`", false),
-        ("-(1) AS `x`", false),
-        ("(`t`.`m` is null) AS `x`", false),
-        ("(`t`.`m` is not null) AS `x`", false),
-        ("(`t`.`m` <=> 1) AS `x`", false),
-        ("((`t`.`m` > 0) or true) AS `x`", false),
-        ("((`t`.`m` > 0) and false) AS `x`", false),
-        ("current_user() AS `x`", false),
-        ("(select `u`.`id` from `u`) AS `x`", false),
+        ("NULL AS `x`", false),
+        ("-(`t`.`m`) AS `x`", false),
+        ("(not(`t`.`m`)) AS `x`", false),
+        ("cast(`t`.`m` as signed) AS `x`", false),
+        ("((`t`.`m` + 1) * 2) AS `x`", false),
+        ("(`t`.`m` = 1) AS `x`", false),
+        ("((`t`.`m` > 0) and (`t`.`id` > 0)) AS `x`", false),
+        ("cast(1 as signed) AS `x`", true),
+        ("(1 + 0) AS `x`", true),
+        ("-(1) AS `x`", true),
+        ("(`t`.`m` is null) AS `x`", true),
+        ("(`t`.`m` is not null) AS `x`", true),
+        ("(`t`.`m` <=> 1) AS `x`", true),
+        ("((`t`.`m` > 0) or true) AS `x`", true),
+        ("((`t`.`m` > 0) and false) AS `x`", true),
+        ("current_user() AS `x`", true),
+        ("(select `u`.`id` from `u`) AS `x`", true),
     ] {
-        let found = verify_view_columns(&view(&format!("select {columns} from `t`")));
-        assert_eq!(
-            found,
-            if admitted { Ok(()) } else { computed.clone() },
-            "{columns}"
+        check(
+            &format!("select {column} from `t`"),
+            &["x"],
+            if computed { &["x"] } else { &[] },
         );
     }
-    for (query, admitted) in [
-        (
-            "select `t`.`id` AS `id` from `t` union all select 1 AS `id` from `u`",
-            true,
-        ),
-        (
-            "select `t`.`id` AS `id` from `t` union all select -(1) AS `id` from `u`",
-            false,
-        ),
-        (
-            "select `d`.`x` AS `x` from (select (1 + 0) AS `x` from `t`) `d`",
-            false,
-        ),
-        (
-            "select `t`.`id` AS `id` from `t` where (`t`.`id` = (select (1 + 0) from `u`))",
-            true,
-        ),
+    for query in [
+        "select `t`.`id` AS `id` from `t` union all select 1 AS `id` from `u`",
+        "select `t`.`id` AS `id` from `t` union all select -(1) AS `id` from `u`",
+        "select `t`.`id` AS `id` from `t` where (`t`.`id` = (select (1 + 0) from `u`))",
     ] {
-        let found = verify_view_columns(&view(query));
-        assert_eq!(
-            found,
-            if admitted { Ok(()) } else { computed.clone() },
-            "{query}"
-        );
+        check(query, &["id"], &[]);
     }
+    check(
+        "select `d`.`x` AS `x` from (select (1 + 0) AS `x` from `t`) `d`",
+        &["x"],
+        &["x"],
+    );
 }

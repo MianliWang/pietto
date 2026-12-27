@@ -76,13 +76,10 @@ Operator result `UNKNOWN` below means Pietto
 `EffectiveNullability.UNKNOWN`: the value type is known, but compile-time
 nullability is not proven. It is not SQL three-valued logic `UNKNOWN`.
 
-A later change proves more in one place: when typing does not prove a `def`
-body whose result has no `| None` non-null, the body check types it again, and
-there binary `+`, `-` and `*`, a comparison and `between` whose operands are
-all `NON_NULL` record `NON_NULL`, while `/`, `%`, `and` and `or` keep the
-results below (see Result under Inline functions in the
-[language reference](../language.md)). Every other typing, a def call's
-arguments included, records the results below and in the comparison matrix.
+The tables below keep the `UNKNOWN` of this phase. A binary operator, a comparison
+and `between` now join the nullabilities of their operands, in every place: the
+[propagation rules](nullability-propagation-contract-v1.md#propagation-rules) have
+the current result, and that of `/` and `%`.
 
 | Operator area | Operand area | Current result / status |
 |---|---|---|
@@ -95,7 +92,7 @@ arguments included, records the results below and in the comparison matrix.
 | Binary `+` / `-` / `*` | `Decimal` / `Decimal` | currently accepted as `Decimal UNKNOWN` |
 | Binary `+` / `-` | `Decimal` / `Int`, `Int` / `Decimal` | currently accepted as `Decimal UNKNOWN`; an integer literal such as `2` is an `Int` operand |
 | Binary `*` | `Decimal` / `Int`, `Int` / `Decimal` | currently accepted as `Decimal UNKNOWN`; PostgreSQL projects use `Decimal(p+19,s)` while `p+19 <= 65`; MySQL projects remain refused, except in a statement that is one of fourteen paired forms with only its names changed ([0.1.12](../release-notes-archive.md#decimal-and-int-arithmetic-and-signs-in-fourteen-mysql-project-forms)) |
-| Binary `+` / `-` / `*` | `Decimal` / `Float`, `Float` / `Decimal` | currently rejected with existing `PIE-S2105` (`` a Decimal does not mix with a Float in `+`, `-` or `*` ``, also as the JSON `suggestion`); a dotted literal such as `1.5` is a `Float` operand |
+| Binary `+` / `-` / `*` | `Decimal` / `Float`, `Float` / `Decimal` | currently rejected with existing `PIE-S2105` (`` a Decimal does not mix with a Float in `+`, `-` or `*` ``, also as the JSON `suggestion`); a dotted literal such as `1.5` is a `Decimal` operand, and beside a `Float` it is a `Float` |
 | Modulo `%` | `Int` / `Int` | currently accepted as `Int UNKNOWN` |
 | Modulo `%` | `Float` / `Float` | currently accepted as `Float UNKNOWN`; truncating-quotient remainder (`math.fmod`), with the dividend sign including zero; PostgreSQL project emission requires its exact binary64 lowering; single-file emission and MySQL remain refused, apart from the `0.1.12` (Phase77 S15) MySQL cell that the [language reference](../language.md) states |
 | Modulo `%` | all other known operand pairs | currently rejected with existing `PIE-S2105`; `%` requires two Int operands or two Float operands |
@@ -143,17 +140,15 @@ the PostgreSQL product rule. MySQL Decimal/Int and
 different-scale Decimal project forms remain refused, except in a statement
 that is one of fourteen paired forms with only its names changed
 ([0.1.12](../release-notes-archive.md#decimal-and-int-arithmetic-and-signs-in-fourteen-mysql-project-forms)).
-Decimal division stays deferred, there are no Decimal literals, and no cast
-reads or produces a Decimal (`cast(Int as Float)` is the only cast).
+Decimal division stays deferred. A dotted literal is an exact Decimal, and
+`Decimal(value, p, s)` and `Float(value)` convert to and from one
+([Number literals](../language.md#number-literals)).
 Inside `sum` and `avg`, a `Decimal * Decimal` or `Decimal * Int` argument passes `check`, and
 single-file `emit-sql` renders it on both targets as it renders a `Decimal`
 `+` or `-` argument, with no inserted cast: `sum(a * b)` emits
 `SUM(("a" * "b"))` on PostgreSQL and the same SQL with backtick-quoted names
-on MySQL. For direct `sum(Decimal(p,s))`, `emit-sql --project` admits
-the E10 checked PostgreSQL cast and the
-[whole-source MySQL sum](../numeric-types.md#summing-money) under their
-respective conditions. A computed Decimal sum such as `sum(a * b)` and
-every Decimal `avg` remain BLOCKED in a project. Each target computes a `Decimal * Decimal` product,
+on MySQL. A project emits the [exact sum](../numeric-types.md#summing-money) of a
+Decimal, computed or not, and every Decimal `avg` remains BLOCKED there. Each target computes a `Decimal * Decimal` product,
 alone or inside `sum` and `avg`, with its own decimal arithmetic, so the two
 targets can return different values: MySQL rounds the product to at most 30
 fractional digits and, without a warning, can drop fractional digits of

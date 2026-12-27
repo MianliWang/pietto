@@ -6,10 +6,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 
 use indexmap::IndexMap;
 use pietto_ast::ast_nodes::{Date, DateTime};
+use pyvalue::decimal::PyDecimal;
 use pyvalue::json::{Key, Value as Json, dumps_canonical};
 use pyvalue::json_read::{HookCost, Hooks};
 use pyvalue::{PyInt, PyStr};
@@ -34,22 +35,36 @@ pub const MEMBERS: [&str; 5] = [
 pub const MAX_BYTES: usize = 32 * 1024 * 1024;
 /// py: `_project/project_compiled_schema.py:32`
 pub const MAX_VALUES: usize = 1 << 20;
-/// py: `_project/project_compiled_schema.py:33`
-pub const MAX_RECORDS: usize = 1 << 17;
-/// py: `_project/project_compiled_schema.py:34`
-pub const MAX_EDGES: usize = 1 << 19;
+/// The records and the references of a compiled query, more than any plan that emission takes has
+/// (`project_compiled_verification` compares this limit and the next ones with emission's).
+pub const MAX_RECORDS: usize = 1 << 20;
+pub const MAX_EDGES: usize = 1 << 22;
 /// py: `_project/project_compiled_schema.py:35`
 pub const MAX_DEPTH: usize = 32;
-/// py: `_project/project_compiled_schema.py:36`
-pub const MAX_EXPRESSION_DEPTH: usize = 256;
-/// py: `_project/project_compiled_schema.py:37`
-pub const MAX_FIELDS: usize = 512;
+/// The levels of an expression, for each of which emission holds a frame or more.
+pub const MAX_EXPRESSION_DEPTH: usize = 1000;
+/// The fields of a relation.
+pub const MAX_FIELDS: usize = 32768;
 /// py: `_project/project_compiled_schema.py:38`
 pub const MAX_TEXT_BYTES: usize = 1024 * 1024;
 /// py: `_project/project_compiled_schema.py:39`
 pub const CONTENT_DOMAIN: &[u8] = b"pietto.compiled-execution.content.v1\0";
 /// The hash domain of a producer record.
 pub const BUILD_DOMAIN: &[u8] = b"pietto.compiled-build.v2\0";
+
+/// The laws of a compiled JOIN: an asof JOIN keeps `latest_row`, so its SQL finds the latest rows
+/// with a window.
+pub const JOIN_LAWS: &[&str] = &["current", LATEST_ROW];
+pub const LATEST_ROW: &str = "latest_row";
+
+/// The law of a compiled aggregate over JOIN rows whose proof reads the relations beyond them,
+/// which the records do not have.
+pub const READ_ONCE: &str = "read_once";
+
+/// Whether a compiled JOIN's law is one of `JOIN_LAWS`.
+pub fn is_join_law(law: &Value) -> bool {
+    matches!(law, Value::Str(law) if JOIN_LAWS.contains(&law.as_str()))
+}
 
 pub const FIELDS: &[(&str, &[&str])] = &[
     (
@@ -102,6 +117,11 @@ pub const FIELDS: &[(&str, &[&str])] = &[
             "enforcement",
         ],
     ),
+    ("reliance", &["kind", "source", "subject", "roles"]),
+    // An index of a source, or a check that each of its rows has one in a parent.
+    ("access", &["source", "fields", "parent", "matches"]),
+    // A named time zone, not `"UTC"`, in which the statement converts.
+    ("time_zone", &["name"]),
     (
         "field",
         &[
@@ -216,11 +236,15 @@ pub const FIELDS: &[(&str, &[&str])] = &[
             "owner", "use", "input", "mode", "risk_law", "keys", "values", "outputs", "layout",
         ],
     ),
+    // One of the several grouping sets of an aggregate: the places of its keys among those.
+    ("grouping_set", &["aggregate", "position", "keys"]),
+    // The keys that a flag of an aggregate names, by their places.
+    ("grouping_flag", &["value", "keys"]),
     (
         "aggregate_value",
         &["function", "arguments", "order_by", "logical"],
     ),
-    ("aggregate_order", &["value", "direction"]),
+    ("aggregate_order", &["value", "direction", "nulls"]),
     (
         "window",
         &[
@@ -415,12 +439,14 @@ impl Address {
     }
 }
 
-/// A `Scalar` payload: `bool | int | float | str`; a Date or Timestamp is its `isoformat` text.
+/// A `Scalar` payload: `bool | int | float | str`, or the exact digits of a Decimal; a Date or
+/// Timestamp is its `isoformat` text.
 #[derive(Debug, Clone)]
 pub enum ScalarValue {
     Bool(bool),
     Int(i64),
     Float(f64),
+    Decimal(PyDecimal),
     Str(String),
 }
 
@@ -480,7 +506,7 @@ impl ScalarValue {
             Self::Bool(b) => Some(Number::Int(i64::from(*b))),
             Self::Int(i) => Some(Number::Int(*i)),
             Self::Float(f) => Some(Number::Float(*f)),
-            Self::Str(_) => None,
+            Self::Decimal(_) | Self::Str(_) => None,
         }
     }
 }
@@ -489,6 +515,7 @@ impl PartialEq for ScalarValue {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Str(a), Self::Str(b)) => a == b,
+            (Self::Decimal(a), Self::Decimal(b)) => a == b,
             _ => match (self.number(), other.number()) {
                 (Some(a), Some(b)) => numbers_equal(a, b),
                 _ => false,
@@ -502,6 +529,7 @@ impl Hash for ScalarValue {
     fn hash<H: Hasher>(&self, state: &mut H) {
         match (self, self.number()) {
             (Self::Str(s), _) => s.hash(state),
+            (Self::Decimal(d), _) => d.as_tuple().hash(state),
             (_, Some(n)) => hash_number(n, state),
             _ => {}
         }
@@ -617,6 +645,8 @@ pub struct Record {
 impl Record {
     /// py: line 278: `self.values[FIELDS[self.address.kind].index(name)]`.
     pub fn get(&self, name: &str) -> Result<&Value, SchemaError> {
+        #[cfg(feature = "forge-counters")]
+        visits::add(1);
         fields_of(&self.address.kind)
             .and_then(|fields| fields.iter().position(|f| *f == name))
             .ok_or(SchemaError::Python("ValueError"))
@@ -629,31 +659,250 @@ impl Record {
 pub struct Description {
     pub compatibility: Vec<Value>,
     pub query: Address,
-    pub members: Vec<(String, Vec<Record>)>,
+    pub members: Vec<(String, Vec<Arc<Record>>)>,
 }
 
 impl Description {
     /// py: line 290
     pub fn records(&self) -> impl Iterator<Item = &Record> {
-        self.members.iter().flat_map(|(_, records)| records)
+        self.members
+            .iter()
+            .flat_map(|(_, records)| records.iter().map(Arc::as_ref))
+    }
+
+    /// The records by address, each one shared.
+    pub fn by_address(&self) -> Records {
+        (self.members.iter().flat_map(|(_, records)| records))
+            .map(|r| (Arc::new(r.address.clone()), Arc::clone(r)))
+            .collect()
     }
 }
 
-/// The `records` dict the verifiers build: address to record, in description order.
-pub type Records = IndexMap<Address, Record>;
+/// The conversion of a `cast` operation, as its operator names it: `int_to_float`, or
+/// `decimal_to_decimal(12,4)` for `Decimal(x, 12, 4)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Conversion {
+    pub source: &'static str,
+    pub target: &'static str,
+    /// The precision and scale that `Decimal(x, p, s)` writes.
+    pub decimal: Option<(i64, i64)>,
+}
+
+impl Conversion {
+    const ALL: [(&'static str, &'static str, &'static str); 5] = [
+        ("int_to_float", "Int", "Float"),
+        ("int_to_text", "Int", "Text"),
+        ("int_to_decimal", "Int", "Decimal"),
+        ("decimal_to_float", "Decimal", "Float"),
+        ("decimal_to_decimal", "Decimal", "Decimal"),
+    ];
+
+    /// The conversion of a `source` value to `target`; None for one that does not exist.
+    #[must_use]
+    pub fn new(source: &str, target: &str, decimal: Option<(i64, i64)>) -> Option<Self> {
+        let (_, source, target) =
+            *(Self::ALL.iter()).find(|(_, from, to)| *from == source && *to == target)?;
+        let valid = decimal.is_none_or(|(precision, scale)| {
+            target == "Decimal" && (1..=65).contains(&precision) && (0..=precision).contains(&scale)
+        });
+        valid.then_some(Self {
+            source,
+            target,
+            decimal,
+        })
+    }
+
+    #[must_use]
+    pub fn token(&self) -> String {
+        let name = (Self::ALL.iter())
+            .find(|(_, source, target)| *source == self.source && *target == self.target)
+            .map_or("", |(name, ..)| *name);
+        match self.decimal {
+            None => name.to_owned(),
+            Some((precision, scale)) => format!("{name}({precision},{scale})"),
+        }
+    }
+
+    /// The conversion that `token` names, in its one spelling.
+    #[must_use]
+    pub fn read(token: &str) -> Option<Self> {
+        let (name, decimal) = match token.split_once('(') {
+            None => (token, None),
+            Some((name, digits)) => {
+                let (precision, scale) = digits.strip_suffix(')')?.split_once(',')?;
+                (name, Some((precision.parse().ok()?, scale.parse().ok()?)))
+            }
+        };
+        let (_, source, target) = Self::ALL.iter().find(|(known, ..)| *known == name)?;
+        Self::new(source, target, decimal).filter(|found| found.token() == token)
+    }
+}
+
+/// The places of the records of one kind, by the value of one field.
+type FieldIndex = Arc<HashMap<Value, Vec<usize>>>;
+
+/// The `records` dict the verifiers build: address to record, in description order. [`of`] and
+/// [`with`] read an index, made at the first question: a walk that asks for the parts of each
+/// unit is as long as the query, not the units times all records.
+///
+/// [`of`]: Self::of
+/// [`with`]: Self::with
+#[derive(Debug, Default)]
+pub struct Records {
+    map: IndexMap<Arc<Address>, Arc<Record>>,
+    kinds: OnceLock<HashMap<String, Vec<usize>>>,
+    fields: Mutex<HashMap<(&'static str, &'static str), FieldIndex>>,
+}
+
+/// Test seam (feature `forge-counters`; dev-dependencies only): the records that this thread read a
+/// field of or walked over, the measure of how the compiler's work grows with the query.
+#[cfg(feature = "forge-counters")]
+pub mod visits {
+    use std::cell::Cell;
+    thread_local!(static VISITS: Cell<usize> = const { Cell::new(0) });
+
+    pub(super) fn add(records: usize) {
+        VISITS.set(VISITS.get() + records);
+    }
+
+    #[must_use]
+    pub fn count() -> usize {
+        VISITS.get()
+    }
+}
+
+impl Records {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Every record, in record order.
+    pub fn values(&self) -> indexmap::map::Values<'_, Arc<Address>, Arc<Record>> {
+        #[cfg(feature = "forge-counters")]
+        visits::add(self.map.len());
+        self.map.values()
+    }
+
+    fn at(&self, positions: &[usize]) -> impl Iterator<Item = &Arc<Record>> {
+        (positions.iter()).filter_map(|i| self.map.get_index(*i).map(|(_, record)| record))
+    }
+
+    fn places(&self, kind: &str) -> &[usize] {
+        let kinds = self.kinds.get_or_init(|| {
+            let mut kinds: HashMap<String, Vec<usize>> = HashMap::new();
+            for (i, record) in self.map.values().enumerate() {
+                match kinds.get_mut(&record.address.kind) {
+                    Some(places) => places.push(i),
+                    None => {
+                        kinds.insert(record.address.kind.clone(), vec![i]);
+                    }
+                }
+            }
+            kinds
+        });
+        kinds.get(kind).map_or(&[], Vec::as_slice)
+    }
+
+    /// The records of `kind`, in record order.
+    pub fn of(&self, kind: &str) -> impl Iterator<Item = &Arc<Record>> {
+        self.at(self.places(kind))
+    }
+
+    /// The records of `kind` whose `field` equals `value`, in record order.
+    ///
+    /// # Errors
+    /// `Record::get`'s for the first record of `kind` without that field.
+    pub fn with(
+        &self,
+        kind: &'static str,
+        field: &'static str,
+        value: &Value,
+    ) -> Result<Vec<&Arc<Record>>, SchemaError> {
+        let known = || self.fields.lock().unwrap_or_else(PoisonError::into_inner);
+        let index = known().get(&(kind, field)).cloned();
+        let index = match index {
+            Some(index) => index,
+            None => {
+                let mut places: HashMap<Value, Vec<usize>> = HashMap::new();
+                for i in self.places(kind) {
+                    let value = self.map[*i].get(field)?;
+                    places.entry(value.clone()).or_default().push(*i);
+                }
+                let index = Arc::new(places);
+                known().insert((kind, field), index.clone());
+                index
+            }
+        };
+        Ok(index
+            .get(value)
+            .map_or_else(Vec::new, |i| self.at(i).collect()))
+    }
+}
+
+impl std::ops::Deref for Records {
+    type Target = IndexMap<Arc<Address>, Arc<Record>>;
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
+/// A change of the map forgets the index.
+impl std::ops::DerefMut for Records {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        (self.kinds, self.fields) = Default::default();
+        &mut self.map
+    }
+}
+
+impl Clone for Records {
+    fn clone(&self) -> Self {
+        self.map.clone().into_iter().collect()
+    }
+}
+
+impl PartialEq for Records {
+    fn eq(&self, other: &Self) -> bool {
+        self.map == other.map
+    }
+}
+impl Eq for Records {}
+
+impl<A: Into<Arc<Address>>, R: Into<Arc<Record>>> FromIterator<(A, R)> for Records {
+    fn from_iter<T: IntoIterator<Item = (A, R)>>(items: T) -> Self {
+        Self {
+            map: (items.into_iter())
+                .map(|(address, record)| (address.into(), record.into()))
+                .collect(),
+            ..Self::default()
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a Records {
+    type Item = (&'a Arc<Address>, &'a Arc<Record>);
+    type IntoIter = indexmap::map::Iter<'a, Arc<Address>, Arc<Record>>;
+    fn into_iter(self) -> Self::IntoIter {
+        #[cfg(feature = "forge-counters")]
+        visits::add(self.map.len());
+        self.map.iter()
+    }
+}
 
 /// `records[value]`: a `KeyError` unless `value` is the address of a record.
 pub fn at<'a>(records: &'a Records, value: &Value) -> Result<&'a Record, SchemaError> {
     value
         .address()
         .and_then(|a| records.get(a))
+        .map(Arc::as_ref)
         .ok_or(SchemaError::Python("KeyError"))
 }
 
 /// `value_valid(tag, value, "mysql")` of `project_sql_emission_parameters` over a scalar's
-/// `bool | int | float | str` payload: a Decimal or UUID never has such a payload, and a Rust
-/// `str` always encodes. The text of a Date or Timestamp constant is its one `isoformat`
-/// spelling; the range of the civil value is checked where the value is read.
+/// `bool | int | float | Decimal | str` payload: a UUID never has such a payload, and a Rust
+/// `str` always encodes. A Decimal has at most 65 digits, a scale from zero up and no negative
+/// zero. The text of a Date or Timestamp constant is its one `isoformat` spelling; the range of
+/// the civil value is checked where the value is read.
 #[doc(hidden)] // public only for pietto-plan's cross-check against `value_valid`
 pub fn scalar_valid(tag: &str, value: &ScalarValue) -> bool {
     match (tag, value) {
@@ -663,6 +912,10 @@ pub fn scalar_valid(tag: &str, value: &ScalarValue) -> bool {
         ("Date", ScalarValue::Str(text)) => Date::from_isoformat(text).is_some(),
         ("Timestamp", ScalarValue::Str(text)) => DateTime::from_isoformat(text).is_some(),
         ("Float", ScalarValue::Float(f)) => f.is_finite(),
+        ("Decimal", ScalarValue::Decimal(d)) => {
+            let (sign, digits, exponent) = d.as_tuple();
+            (-65..=0).contains(&exponent) && digits.len() <= 65 && (sign == 0 || digits != [0])
+        }
         _ => false,
     }
 }
@@ -675,6 +928,7 @@ pub fn scalar_wire(value: &Scalar) -> Result<Json, CompiledError> {
     let payload = match &value.value {
         ScalarValue::Int(i) => Json::Str(PyStr::from(i.to_string())),
         ScalarValue::Float(f) => Json::Str(PyStr::from(pyvalue::float::hex(*f))),
+        ScalarValue::Decimal(d) => Json::Str(PyStr::from(d.format_f())),
         ScalarValue::Bool(b) => Json::Bool(*b),
         ScalarValue::Str(s) => Json::Str(PyStr::from(s.as_str())),
     };
@@ -732,6 +986,13 @@ pub fn scalar_read(value: &Json) -> Result<Scalar, CompiledError> {
             }
             ScalarValue::Float(parsed)
         }
+        // A sign, a zero and a point beside the 65 digits; the spelling below is the only one.
+        "Decimal" => ScalarValue::Decimal(
+            json_str(payload)
+                .filter(|t| t.len() <= 68)
+                .and_then(PyDecimal::from_literal)
+                .ok_or_else(|| CompiledError::new("COMPILED_SCALAR"))?,
+        ),
         _ => match payload {
             Json::Bool(b) => ScalarValue::Bool(*b),
             Json::Str(s) => ScalarValue::Str(
@@ -981,7 +1242,12 @@ pub struct CompileInputs {
     pub name: PyStr,
     pub dialect: String,
     pub literal_policy: String,
+    /// `v2`, the default, or `off`.
+    pub rewrite_rules: String,
 }
+
+/// The rule set that the bytes of [`CompileInputs`] leave out.
+const DEFAULT_RULES: &str = "v2";
 
 impl CompileInputs {
     /// The canonical JSON of the inputs, with the code identity that compiles them.
@@ -1013,7 +1279,7 @@ impl CompileInputs {
                 object(members)
             })
             .collect();
-        let document = object(vec![
+        let mut members = vec![
             ("compatibility", text(compatibility)),
             (
                 "contract",
@@ -1031,8 +1297,11 @@ impl CompileInputs {
                     ("name", Json::Str(self.name.clone())),
                 ]),
             ),
-        ]);
-        let raw = dumps_canonical(&document).map_err(|_| unrepresentable())?;
+        ];
+        if self.rewrite_rules != DEFAULT_RULES {
+            members.push(("rewrite_rules", text(&self.rewrite_rules)));
+        }
+        let raw = dumps_canonical(&object(members)).map_err(|_| unrepresentable())?;
         match Self::decode(&raw) {
             Ok((inputs, _)) if inputs == *self => Ok(raw),
             _ => Err(unrepresentable()),
@@ -1051,6 +1320,25 @@ impl CompileInputs {
         let value = json_value(raw).ok()?;
         let owned = |value: &Json| json_str(value).map(str::to_owned);
         let path = |value: &Json| owned(value).map(PyStr::from);
+        const MEMBERS: [&str; 7] = [
+            "compatibility",
+            "contract",
+            "dialect",
+            "format",
+            "literal_policy",
+            "modules",
+            "query",
+        ];
+        let (members, rewrite_rules) = match members_of(&value, &MEMBERS) {
+            Some(members) => (members, DEFAULT_RULES.to_owned()),
+            None => {
+                let [a, b, c, d, e, f, g] = MEMBERS;
+                let [a, b, c, d, e, f, g, rules] =
+                    members_of(&value, &[a, b, c, d, e, f, g, "rewrite_rules"])?;
+                let rules = owned(rules).filter(|rules| rules == "off")?;
+                ([a, b, c, d, e, f, g], rules)
+            }
+        };
         let [
             compatibility,
             contract @ Json::Object(_),
@@ -1059,18 +1347,7 @@ impl CompileInputs {
             literal_policy,
             Json::Array(modules),
             query,
-        ] = members_of(
-            &value,
-            &[
-                "compatibility",
-                "contract",
-                "dialect",
-                "format",
-                "literal_policy",
-                "modules",
-                "query",
-            ],
-        )?
+        ] = members
         else {
             return None;
         };
@@ -1110,11 +1387,15 @@ impl CompileInputs {
             name: path(name)?,
             dialect: owned(dialect)?,
             literal_policy: owned(literal_policy)?,
+            rewrite_rules,
         };
         // One text for one set of inputs, so the producer names exactly one.
         (json_str(format) == Some(FORMAT)
             && matches!(inputs.kind.as_str(), "table" | "query")
-            && matches!(inputs.dialect.as_str(), "postgres" | "mysql")
+            && matches!(
+                inputs.dialect.as_str(),
+                "postgres" | "mysql" | "duckdb" | "sqlite"
+            )
             && matches!(inputs.literal_policy.as_str(), "preserve" | "bind-safe")
             && inputs.modules.windows(2).all(|pair| pair[0].0 < pair[1].0)
             && dumps_canonical(&value).ok()? == raw)
@@ -1216,6 +1497,20 @@ pub const _SCALAR_CONTAINERS: [&str; 5] = [
     "set_value",
 ];
 
+/// How a compiled description records a Decimal `avg` whose column carries the SUM and the COUNT of
+/// its values to the expression around it.
+pub const AVERAGE_PARTS: &str = "avg_parts";
+
+/// The function of a recorded aggregate, and whether it is `AVERAGE_PARTS`.
+#[must_use]
+pub fn aggregate_function(recorded: &str) -> (&str, bool) {
+    if recorded == AVERAGE_PARTS {
+        ("avg", true)
+    } else {
+        (recorded, false)
+    }
+}
+
 /// py: `_project/project_compiled_schema.py:607`: operations reachable from one relation's own
 /// values, never across uses.
 pub fn executed_operations(
@@ -1266,12 +1561,7 @@ pub fn scalar_read_port(
     records: &Records,
     operation: &Value,
 ) -> Result<Option<Address>, SchemaError> {
-    let mut uses = Vec::new();
-    for r in records.values() {
-        if kind_is(r, "expression_block_use") && r.get("operation")? == operation {
-            uses.push(r);
-        }
-    }
+    let uses = records.with("expression_block_use", "operation", operation)?;
     if uses.len() != 1
         || !at(records, operation)?
             .get("operator")?
@@ -1281,8 +1571,8 @@ pub fn scalar_read_port(
     }
     let (producer, column) = (uses[0].get("producer")?, uses[0].get("column")?);
     let mut ports = Vec::new();
-    for r in records.values() {
-        if kind_is(r, "port") && r.get("owner")? == producer && r.get("ordinal")? == column {
+    for r in records.with("port", "owner", producer)? {
+        if r.get("ordinal")? == column {
             ports.push(&r.address);
         }
     }
@@ -1318,10 +1608,8 @@ pub fn reads_inline_limit(records: &Records, unit: &Value) -> Result<bool, Schem
         {
             return Ok(true);
         }
-        for r in records.values() {
-            if (kind_is(r, "use") || kind_is(r, "expression_block_use"))
-                && *r.get("consumer")? == current
-            {
+        for kind in ["use", "expression_block_use"] {
+            for r in records.with(kind, "consumer", &current)? {
                 pending.push(r.get("producer")?.clone());
             }
         }
@@ -1339,21 +1627,16 @@ pub fn inline_units(records: &Records, block_use: &Value) -> Result<Vec<Address>
         .contains(&"layout")
         && unit_position(at(records, &current)?)?.is_none()
     {
-        let mut producers = Vec::new();
-        for r in records.values() {
-            if kind_is(r, "use") && *r.get("consumer")? == current {
-                producers.push(r.get("producer")?);
-            }
-        }
+        let uses = records.with("use", "consumer", &current)?;
         let address = current
             .address()
             .cloned()
             .ok_or(SchemaError::Python("AttributeError"))?;
-        if chain.contains(&address) || producers.len() != 1 {
+        if chain.contains(&address) || uses.len() != 1 {
             return Err(CompiledError::new("COMPILED_INLINE_CHAIN").into());
         }
         chain.push(address);
-        current = producers[0].clone();
+        current = uses[0].get("producer")?.clone();
     }
     Ok(chain)
 }
@@ -1364,19 +1647,7 @@ pub fn row_bindings(records: &Records, r#use: &Address) -> Result<Vec<Vec<Addres
     let use_value = Value::Address(r#use.clone());
     if r#use.kind == "expression_block_use" {
         let producer = at(records, &use_value)?.get("producer")?;
-        let mut ports = Vec::new();
-        for (address, record) in records {
-            if address.kind != "port" {
-                continue;
-            }
-            if record.address != *address {
-                return Err(CompiledError::new("COMPILED_ROW_BINDING_PORT").into());
-            }
-            if record.get("owner")? == producer {
-                ports.push(address.clone());
-            }
-        }
-        return Ok(vec![ports]);
+        return Ok(vec![owned_ports(records, producer)?]);
     }
     let owner = at(records, at(records, &use_value)?.get("consumer")?)?.get("owner")?;
     let mut groups: IndexMap<Value, IndexMap<Address, Address>> = IndexMap::new();
@@ -1447,41 +1718,57 @@ pub fn _carried<'a>(
     Ok((binding, chain))
 }
 
-/// `logical[1] == "nullable"`, with Python's indexing errors.
-fn second_is_nullable(value: &Value) -> Result<bool, SchemaError> {
+/// `logical[1] == nullability`, with Python's indexing errors.
+fn second_is(value: &Value, nullability: &str) -> Result<bool, SchemaError> {
     match value {
         Value::Tuple(items) => items
             .get(1)
-            .map(|v| *v == Value::str("nullable"))
+            .map(|v| *v == Value::str(nullability))
             .ok_or(SchemaError::Python("IndexError")),
-        // One character never equals "nullable".
+        // One character never equals a nullability.
         Value::Str(s) if s.chars().count() > 1 => Ok(false),
         Value::Str(_) => Err(SchemaError::Python("IndexError")),
         _ => Err(SchemaError::Python("TypeError")),
     }
 }
 
+/// Where `record` takes a value that it carries unchanged from, or None where it computes one.
+fn carrier(record: &Record) -> Result<Option<&Value>, SchemaError> {
+    let field = match record.address.kind.as_str() {
+        "port" => "source",
+        "read" => "port",
+        "join_value" => "input",
+        _ => return Ok(None),
+    };
+    record.get(field).map(Some)
+}
+
 /// py: `_project/project_compiled_schema.py:752`: a captured field read's type: its port's,
-/// nullable, else unknown, when any port that carries the field from its binding's input is: no
-/// JOIN condition narrows a captured field.
+/// nullable, else unknown, when any port that carries the field from the value it was computed as
+/// is. Check types the field before it knows the rows of a JOIN, whose condition can prove that
+/// the field is not None there (`_output_field`).
 pub fn captured_logical(records: &Records, read: &Value) -> Result<(Value, Value), SchemaError> {
-    let read_record = at(records, read)?;
-    let used = at(records, read_record.get("use")?)?;
-    let owner = at(records, used.get("consumer")?)?.get("owner")?;
-    let (_, chain) = _carried(records, owner, read_record.get("port")?)?;
-    let (tag, mut nullability) = match at(records, read_record.get("port")?)?.get("logical")? {
+    let mut current = at(records, read)?;
+    let (tag, mut nullability) = match at(records, current.get("port")?)?.get("logical")? {
         Value::Tuple(pair) if pair.len() == 2 => (pair[0].clone(), pair[1].clone()),
         _ => return Err(SchemaError::Python("ValueError")),
     };
-    for p in chain {
-        let logical = p.get("logical")?;
-        if second_is_nullable(logical)? {
-            nullability = Value::str("nullable");
+    let mut seen: HashSet<&Address> = HashSet::new();
+    while seen.insert(&current.address) {
+        if current.address.kind == "port" {
+            let logical = current.get("logical")?;
+            if second_is(logical, "nullable")? {
+                nullability = Value::str("nullable");
+                break;
+            }
+            if second_is(logical, "unknown")? {
+                nullability = Value::str("unknown");
+            }
+        }
+        let Some(source) = carrier(current)?.filter(|source| !source.is_none()) else {
             break;
-        }
-        if logical.tuple().and_then(|pair| pair.get(1)) == Some(&Value::str("unknown")) {
-            nullability = Value::str("unknown");
-        }
+        };
+        current = at(records, source)?;
     }
     Ok((tag, nullability))
 }
@@ -1567,19 +1854,17 @@ pub fn collection_source<'a>(
         let Some(record) = port.address().and_then(|a| records.get(a)) else {
             return Ok(None);
         };
-        port = match record.address.kind.as_str() {
-            "operation"
-                if record
-                    .get("operator")?
-                    .is_pair(COLLECT_OPERATOR.0, COLLECT_OPERATOR.1) =>
-            {
-                return Ok(Some(record));
-            }
-            "port" => record.get("source")?.clone(),
-            "read" => record.get("port")?.clone(),
-            "join_value" => record.get("input")?.clone(),
-            _ => return Ok(None),
+        if record.address.kind == "operation"
+            && record
+                .get("operator")?
+                .is_pair(COLLECT_OPERATOR.0, COLLECT_OPERATOR.1)
+        {
+            return Ok(Some(record));
+        }
+        let Some(source) = carrier(record)? else {
+            return Ok(None);
         };
+        port = source.clone();
     }
     Ok(None)
 }
@@ -1590,23 +1875,17 @@ pub fn unnest_child_ports(records: &Records, record: &Record) -> Result<Vec<Addr
         return Err(CompiledError::new("COMPILED_UNNEST_COLLECT").into());
     };
     let collect = Value::Address(collect.address.clone());
-    let mut uses = Vec::new();
-    for r in records.values() {
-        if kind_is(r, "expression_block_use") && *r.get("operation")? == collect {
-            uses.push(r);
-        }
-    }
+    let uses = records.with("expression_block_use", "operation", &collect)?;
     let [only] = uses.as_slice() else {
         return Err(CompiledError::new("COMPILED_UNNEST_COLLECT").into());
     };
-    let producer = only.get("producer")?;
-    let mut ports = Vec::new();
-    for r in records.values() {
-        if kind_is(r, "port") && r.get("owner")? == producer {
-            ports.push(r.address.clone());
-        }
-    }
-    Ok(ports)
+    owned_ports(records, only.get("producer")?)
+}
+
+/// The ports of one unit, in port order.
+pub fn owned_ports(records: &Records, owner: &Value) -> Result<Vec<Address>, SchemaError> {
+    let ports = records.with("port", "owner", owner)?;
+    Ok(ports.iter().map(|r| r.address.clone()).collect())
 }
 
 /// py: `_project/project_compiled_schema.py:848`: an Unnest field forwards one exact collected
@@ -1723,7 +2002,7 @@ pub fn predicate_calls<'a>(
     let mut position = 0;
     while let Some(record) = records.get(&Address::new("predicate_call", position)) {
         if *record.get("owner")? == owner {
-            calls.push(record);
+            calls.push(record.as_ref());
         }
         position += 1;
     }
@@ -1735,6 +2014,15 @@ pub fn predicate_calls<'a>(
 pub fn positive_equalities<'a>(
     records: &'a Records,
     root: &Value,
+) -> Result<Vec<&'a Record>, SchemaError> {
+    positive_comparisons(records, root, &["=="])
+}
+
+/// [`positive_equalities`] for comparisons by any of `tokens`.
+pub fn positive_comparisons<'a>(
+    records: &'a Records,
+    root: &Value,
+    tokens: &[&str],
 ) -> Result<Vec<&'a Record>, SchemaError> {
     let (mut result, mut seen) = (Vec::new(), HashSet::new());
     let mut pending = vec![root.clone()];
@@ -1752,7 +2040,7 @@ pub fn positive_equalities<'a>(
         };
         if operator.is_pair("binary", "and") {
             pending.extend(operands()?.iter().rev().cloned());
-        } else if operator.is_pair("comparison", "==") {
+        } else if (tokens.iter()).any(|token| operator.is_pair("comparison", token)) {
             let mut all_reads = true;
             for child in operands()? {
                 if child.kind()? != "read" {
@@ -1766,6 +2054,46 @@ pub fn positive_equalities<'a>(
         }
     }
     Ok(result)
+}
+
+/// The several grouping sets of the compiled `aggregate`, each as places among its keys; none for one
+/// GROUP BY.
+///
+/// # Errors
+/// A record without its fields, or with other values in them.
+pub fn compiled_grouping_sets(
+    records: &Records,
+    aggregate: &Address,
+) -> Result<Vec<Vec<usize>>, SchemaError> {
+    (records.with(
+        "grouping_set",
+        "aggregate",
+        &Value::Address(aggregate.clone()),
+    )?)
+    .into_iter()
+    .map(|set| key_places(set))
+    .collect()
+}
+
+/// The places of the keys that the flag `value` names; none for another aggregate.
+///
+/// # Errors
+/// A record without its fields, or with other values in them.
+pub fn compiled_flag_keys(records: &Records, value: &Address) -> Result<Vec<usize>, SchemaError> {
+    let flags = records.with("grouping_flag", "value", &Value::Address(value.clone()))?;
+    flags
+        .first()
+        .map_or(Ok(Vec::new()), |flag| key_places(flag))
+}
+
+fn key_places(record: &Record) -> Result<Vec<usize>, SchemaError> {
+    let place = |key: &Value| match key {
+        Value::Int(place) => usize::try_from(*place).ok(),
+        _ => None,
+    };
+    let keys = record.get("keys")?.tuple();
+    let keys: Option<Vec<usize>> = keys.and_then(|keys| keys.iter().map(place).collect());
+    Ok(keys.ok_or(CompiledError::new("COMPILED_GROUPING_KEYS"))?)
 }
 
 /// `compiled_group_key_links`' result: each key's source port, its first equal
@@ -2005,12 +2333,9 @@ pub fn compiled_group_key_links(
         .collect::<R<_>>()?;
     let origins: Vec<Value> = keys.iter().map(&origin).collect::<R<_>>()?;
     let input = aggregate.get("input")?;
-    let mut ports: Vec<Value> = Vec::new();
-    for record in records.values() {
-        if kind_is(record, "port") && record.get("owner")? == input {
-            ports.push(Value::Address(record.address.clone()));
-        }
-    }
+    let ports: Vec<Value> = (owned_ports(records, input)?.into_iter())
+        .map(Value::Address)
+        .collect();
     let mut sources: Vec<Option<Value>> = Vec::new();
     for port in &keys {
         let target = image(port, &origin, &computed, records, zero)?;
@@ -2035,11 +2360,8 @@ pub fn compiled_group_key_links(
         address = record.get("input")?.clone();
     }
     let aggregate_address = Value::Address(aggregate.address.clone());
-    for record in records.values() {
-        if kind_is(record, "row")
-            && *record.get("stage")? == Value::str("satisfying")
-            && *record.get("input")? == aggregate_address
-        {
+    for record in records.with("row", "input", &aggregate_address)? {
+        if *record.get("stage")? == Value::str("satisfying") {
             predicates.push(record.get("predicate")?.clone());
         }
     }
@@ -2128,9 +2450,11 @@ pub fn compiled_group_key_links(
             plain.insert(item.clone());
         }
     }
+    // `known` holds the answer of each operation, false while the walk is in it: a chain of `let`
+    // values that each read the last twice has a path to the first for each of 2^n readings.
     fn reads_plain(
         address: &Value,
-        seen: &HashSet<Value>,
+        known: &mut HashMap<Value, bool>,
         plain: &HashSet<Value>,
         origin: &dyn Fn(&Value) -> R<Value>,
         computed: &dyn Fn(&Value) -> R<Option<Value>>,
@@ -2141,8 +2465,11 @@ pub fn compiled_group_key_links(
         if plain.contains(&address) || matches!(address.kind()?, "literal" | "null_literal") {
             return Ok(true);
         }
-        if address.kind()? != "operation" || seen.contains(&address) {
+        if address.kind()? != "operation" {
             return Ok(false);
+        }
+        if let Some(&answer) = known.get(&address) {
+            return Ok(answer);
         }
         let mut operands = Vec::new();
         let mut pending: Vec<Value> = at(records, &address)?
@@ -2156,20 +2483,27 @@ pub fn compiled_group_key_links(
                 other => operands.push(other),
             }
         }
-        let mut seen = seen.clone();
-        seen.insert(address);
+        known.insert(address.clone(), false);
         for item in &operands {
-            if !reads_plain(item, &seen, plain, origin, computed, records)? {
+            if !reads_plain(item, known, plain, origin, computed, records)? {
                 return Ok(false);
             }
         }
+        known.insert(address, true);
         Ok(true)
     }
     for (position, item) in origins.iter().enumerate() {
         if computed(item)?.is_some()
             && sources[position].is_none()
             && equal.iter().filter(|e| **e == equal[position]).count() == 1
-            && reads_plain(item, &HashSet::new(), &plain, &origin, &computed, records)?
+            && reads_plain(
+                item,
+                &mut HashMap::new(),
+                &plain,
+                &origin,
+                &computed,
+                records,
+            )?
         {
             fixed[position] = true;
         }

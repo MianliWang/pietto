@@ -19,7 +19,7 @@ workspace = true
 forge-seam = []
 
 [dependencies]
-indexmap = "=2.14.2"
+indexmap = "=2.15.0"
 # SQLite 3.53.1, the bundled build QUALIFIED_SQLITE names (options set in rust/.cargo/config.toml)
 rusqlite = { version = "=0.40.0", default-features = false, features = ["bundled", "limits"] }
 libsqlite3-sys = { version = "=0.38.0", default-features = false, features = ["bundled"] }
@@ -51,6 +51,8 @@ pietto-observe = { path = "../pietto-observe", features = ["forge-release"] }
 pietto-jobs = { path = ".", features = ["forge-seam"] }
 # The recorded compiled descriptions of the fixtures (`recorded_payload`).
 pietto-project-base = { path = "../pietto-project-base", features = ["forge-records"] }
+# The recorded answers read a dotted number as a Float (`forge_float_literals`, test-only).
+pietto-syntax = { path = "../pietto-syntax", features = ["forge-float-literals"] }
 # Only payloads_match_the_oracle: the oracle's batches arrive as IPC stream bytes.
 arrow-ipc = { version = "=60.2.0", default-features = false }
 # The forge ports' `match=` patterns (already in the lock).

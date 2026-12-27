@@ -3,6 +3,7 @@ from __future__ import annotations
 import pytest
 
 from _pietto_semantic_expressions import Analysis, ValueFacts, analysis
+from _pietto_semantic_messages import aggregate_argument, untyped
 
 SOURCE_PREFIX = (
     "shape Order:\n"
@@ -138,13 +139,15 @@ def test_min_max_reject_unsupported_direct_field_argument_types(
     hint = (
         f"; for a test of the group write `any(o.{field_name} for o in group)`"
         if actual_type == "Bool"
+        else "; write `first(status, order by status, ...)` (not on MySQL); the order has to end in a unique key"
+        if actual_type == "Text"
         else ""
     )
     assert _errors(result) == [
         (
             "PIE-S2314",
             f"Aggregate function {function_name} expects Int, Float, Decimal, "
-            f"Date, or Timestamp field argument, got {actual_type}{hint}",
+            f"Date, Timestamp, Duration, or Instant field argument, got {actual_type}{hint}",
         )
     ]
 
@@ -166,11 +169,7 @@ def test_min_max_reject_unsupported_direct_field_argument_types(
         ),
         (
             "value = min(amount % amount)",
-            (
-                "PIE-S2315",
-                "Aggregate function min requires a direct field argument; "
-                "expression arguments are not supported yet",
-            ),
+            ("PIE-S2315", aggregate_argument("min")),
         ),
         (
             "value = min(max(amount))",
@@ -181,10 +180,10 @@ def test_min_max_reject_unsupported_direct_field_argument_types(
             ("PIE-S2313", "Aggregate min() projection requires an explicit alias"),
         ),
         (
-            "value = min(amount) if True else 1",
+            "value = min(amount) if any(o.amount > 0 for o in orders) else 1",
             (
                 "PIE-S2310",
-                "Aggregate composition requires scalar calls or arithmetic over direct aggregates, group keys and literals; invalid composition around min(); select the min() under a name in one query, then compute with that name in another that reads it with `from`",
+                "An output that computes over min() cannot hold `any(...)` over a relation; select the min() under a name in one query, then compute with that name in another that reads it with `from`",
             ),
         ),
         (
@@ -225,11 +224,9 @@ def test_projection_alias_is_not_a_min_max_argument() -> None:
     assert field.nullability == "unknown"
 
 
-_DIRECT_FIELD_ONLY = (
-    "requires a direct field argument; expression arguments are not supported yet"
-)
 _TEXT_EXTREMUM = (
-    "expects Int, Float, Decimal, Date, or Timestamp field argument, got Text"
+    "expects Int, Float, Decimal, Date, Timestamp, Duration, or Instant field argument, "
+    "got Text"
 )
 
 
@@ -245,14 +242,23 @@ _TEXT_EXTREMUM = (
             "w = None",
             "o = max(w)",
             False,
-            [("PIE-S2315", 18, 13, f"Aggregate function max {_DIRECT_FIELD_ONLY}")],
+            [("PIE-S2315", 18, 13, aggregate_argument("max", ""))],
             id="none_value",
         ),
         pytest.param(
             "w = amount",
             "o = max(not w)",
             False,
-            [("PIE-S2315", 18, 13, f"Aggregate function max {_DIRECT_FIELD_ONLY}")],
+            [
+                (
+                    "PIE-S2315",
+                    18,
+                    13,
+                    aggregate_argument(
+                        "max", untyped("max", "`not` of Int has no type")
+                    ),
+                )
+            ],
             id="inside_an_expression",
         ),
         pytest.param(
@@ -266,21 +272,38 @@ _TEXT_EXTREMUM = (
             "w = status",
             "o = max(w)",
             False,
-            [("PIE-S2314", 18, 13, f"Aggregate function max {_TEXT_EXTREMUM}")],
+            [
+                (
+                    "PIE-S2314",
+                    18,
+                    13,
+                    f"Aggregate function max {_TEXT_EXTREMUM}; write "
+                    "`first(w, order by w desc, ...)` (not on MySQL); the order has to end in a unique key",
+                )
+            ],
             id="unsupported_type",
         ),
         pytest.param(
             "w = lower(status)",
             "o = min(w)",
             False,
-            [("PIE-S2314", 18, 13, f"Aggregate function min {_TEXT_EXTREMUM}")],
+            [
+                (
+                    "PIE-S2314",
+                    18,
+                    13,
+                    # `first` reads a field, and `w` is computed.
+                    f"Aggregate function min {_TEXT_EXTREMUM}; write "
+                    "`first(x, order by x, ...)` (not on MySQL); the order has to end in a unique key",
+                )
+            ],
             id="computed_unsupported_type",
         ),
         pytest.param(
             "w = None",
             "o = max(w)",
             False,
-            [("PIE-S2315", 18, 13, f"Aggregate function max {_DIRECT_FIELD_ONLY}")],
+            [("PIE-S2315", 18, 13, aggregate_argument("max", ""))],
             id="null",
         ),
         pytest.param(
@@ -303,7 +326,7 @@ _TEXT_EXTREMUM = (
             "w = None",
             "o = max(w)",
             True,
-            [("PIE-S2315", 21, 13, f"Aggregate function max {_DIRECT_FIELD_ONLY}")],
+            [("PIE-S2315", 21, 13, aggregate_argument("max", ""))],
             id="grouped_none",
         ),
     ),
@@ -380,7 +403,7 @@ def test_single_file_min_max_reads_a_let_name_by_the_shape_of_its_input_row() ->
             "all-None output that another relation reads; this warning does not "
             "change check's exit status, but emit-sql will refuse this relation.",
         ),
-        ("PIE-S2315", 31, 13, f"Aggregate function max {_DIRECT_FIELD_ONLY}"),
+        ("PIE-S2315", 31, 13, aggregate_argument("max", untyped("max"))),
     ]
 
 
@@ -418,7 +441,7 @@ def test_single_file_grouped_window_input_reads_min_max_of_a_let_name_as_its_sch
             for d in result.diagnostics
         ]
 
-    refused = f"Aggregate function min {_DIRECT_FIELD_ONLY}"
+    refused = aggregate_argument("min", "")
     assert (
         diagnostics("    let k2 = amount + 1\n", "k2")
         == diagnostics("    let k2 = order_date\n", "k2")
@@ -458,12 +481,9 @@ def test_invalid_min_max_projection_aliases_keep_unknown_schema() -> None:
     )
     field = result.schema()["value"]
 
+    way = "write `first(status, order by status desc, ...)` (not on MySQL); the order has to end in a unique key"
     assert _errors(result) == [
-        (
-            "PIE-S2314",
-            "Aggregate function max expects Int, Float, Decimal, Date, or "
-            "Timestamp field argument, got Text",
-        )
+        ("PIE-S2314", f"Aggregate function max {_TEXT_EXTREMUM}; {way}")
     ]
     assert field.resolved_type.kind == "unknown"
     assert field.nullability == "unknown"
@@ -482,7 +502,7 @@ def test_count_sum_and_avg_semantics_remain_unchanged() -> None:
 
     assert _errors(result) == []
     _assert_field(schema["total"], "Int", "non_null")
-    _assert_field(schema["amount_total"], "Int", "nullable")
+    _assert_field(schema["amount_total"], "Int", "non_null")
     _assert_field(schema["average_score"], "Float", "nullable")
 
 

@@ -20,11 +20,16 @@ impl RowBytes<'_> {
         }
         let reference = sub(value.original.original_ref());
         let target = &value.target;
-        let (Some((name, _)), [operand]) =
+        let (Some((name, column)), [operand]) =
             (rows::block_read_column(target), value.operands.as_slice())
         else {
             return Err("ValueError: membership read shape");
         };
+        let names = [
+            self.operand_collation(operand),
+            Self::collation_of(Some(&column)),
+        ];
+        let collates = self.collated(true, false, &names);
         let use_ref = sub(&target.r#use.r#ref());
         let (open, close) = if self.compares(value) {
             ("((", ")) <> 0)")
@@ -33,8 +38,12 @@ impl RowBytes<'_> {
         };
         let zeroed = self.float(operand);
         let casts = self.membership_casts(value, operand)?;
+        let bare = rows::whole_members(self.ast, operand, target);
         self.syn("in_open", &reference, open)?;
-        self.equality_side(casts[0], &reference, |r| r.scalar(operand, alias))?;
+        self.whole = bare[0];
+        self.equality_side(casts[0], &reference, |r| r.member(value, operand, alias))?;
+        self.whole = false;
+        self.collate(collates[0], &reference)?;
         self.zero(zeroed, &reference)?;
         let operator = if value.kind == "not_in" {
             " NOT IN ("
@@ -57,7 +66,7 @@ impl RowBytes<'_> {
             }
             _ => return Err("AttributeError: producer"),
         };
-        let char = rows::block_char_source(target, 0);
+        let char = rows::block_char_source(target, 0).filter(|_| !bare[1]);
         self.equality_side(casts[1], &reference, |r| {
             r.char_open(char, &use_ref)?;
             r.ident("in_column_scope", &use_ref, &target.symbol.name)?;
@@ -65,6 +74,7 @@ impl RowBytes<'_> {
             r.ident(role, &subject, &name)?;
             r.char_close(char, &use_ref)
         })?;
+        self.collate(collates[1], &reference)?;
         self.zero(zeroed, &reference)?;
         self.syn("in_from", &reference, " FROM ")?;
         let mut copied = false;
@@ -108,14 +118,26 @@ impl RowBytes<'_> {
         };
         let zeroed = self.float(operand);
         let casts = self.membership_casts(value, operand)?;
+        let bare = rows::whole_members(self.ast, operand, &value.target);
         self.syn("not_in_match_open", &reference, "(NOT EXISTS (SELECT ")?;
-        self.guarded_read(value, &reference, Some(casts[1]))?;
+        self.guarded_read(value, &reference, Some(casts[1]), bare[1])?;
+        let (_, column) =
+            rows::block_read_column(&value.target).ok_or("ValueError: membership read shape")?;
+        let names = [
+            self.operand_collation(operand),
+            Self::collation_of(Some(&column)),
+        ];
+        let collates = self.collated(true, false, &names);
+        self.collate(collates[1], &reference)?;
         self.zero(zeroed, &reference)?;
         self.syn("not_in_match_equal", &reference, " = ")?;
-        self.equality_side(casts[0], &reference, |r| r.scalar(operand, alias))?;
+        self.whole = bare[0];
+        self.equality_side(casts[0], &reference, |r| r.member(value, operand, alias))?;
+        self.whole = false;
+        self.collate(collates[0], &reference)?;
         self.zero(zeroed, &reference)?;
         self.syn("not_in_null_open", &reference, ") AND NOT EXISTS (SELECT ")?;
-        self.guarded_read(value, &reference, Some(None))?;
+        self.guarded_read(value, &reference, Some(None), bare[1])?;
         self.syn("not_in_null_close", &reference, " IS NULL) AND (")?;
         self.scalar(operand, alias)?;
         self.syn(
@@ -123,9 +145,24 @@ impl RowBytes<'_> {
             &reference,
             " IS NOT NULL OR NOT EXISTS (SELECT ",
         )?;
-        self.guarded_read(value, &reference, None)?;
+        self.guarded_read(value, &reference, None, bare[1])?;
         self.syn("not_in_close", &reference, ")))")?;
         self.span("relation_membership", &reference, start);
+        Ok(())
+    }
+
+    /// The value of `v NOT IN`, in a COALESCE where an outer JOIN inside the antijoin would lose
+    /// its ON by an equality with the bare column.
+    fn member(&mut self, read: &SQLBlockRead, operand: &RowValue, alias: &str) -> Check<()> {
+        if !self.members.contains(read) {
+            return self.scalar(operand, alias);
+        }
+        let reference = sub(read.original.original_ref());
+        let start = self.t.offset;
+        self.syn("equality_coalesce_open", &reference, "COALESCE(")?;
+        self.scalar(operand, alias)?;
+        self.syn("equality_coalesce_close", &reference, ")")?;
+        self.span("equality_coalesce", &reference, start);
         Ok(())
     }
 
@@ -142,12 +179,14 @@ impl RowBytes<'_> {
     }
 
     /// One read of R1's form: `1 FROM <producer> AS <e>`, then ` WHERE <e>.<c>` when it
-    /// tests the column, under its CAST; a correlated (inline) producer has no such form.
+    /// tests the column, under its CAST but where it stands `bare`; a correlated (inline) producer
+    /// has no such form.
     fn guarded_read(
         &mut self,
         value: &SQLBlockRead,
         reference: &RenderSubject,
         column: Option<Option<decimals::Digits>>,
+        bare: bool,
     ) -> Check<()> {
         let target = &value.target;
         let use_ref = sub(&target.r#use.r#ref());
@@ -181,7 +220,7 @@ impl RowBytes<'_> {
         self.ident("in_scope", &use_ref, &target.symbol.name)?;
         if let Some(cast) = column {
             self.syn("not_in_where", reference, " WHERE ")?;
-            let char = rows::block_char_source(target, 0);
+            let char = rows::block_char_source(target, 0).filter(|_| !bare);
             self.equality_side(cast, reference, |r| {
                 r.char_open(char, &use_ref)?;
                 r.ident("in_column_scope", &use_ref, &target.symbol.name)?;
@@ -272,7 +311,9 @@ impl RowBytes<'_> {
             self.syn("exists_where", &reference, " WHERE ")?;
             let kept = self.reads_kept_input(&target.producer);
             let outside = self.enter(kept, Some(Tested::Read(target.symbol.clone())));
+            let asking = std::mem::take(&mut self.asking);
             self.condition(predicate, alias, Of::Test)?;
+            self.asking = asking;
             (self.kept_here, self.kept_outside, self.tested) = outside;
         }
         self.syn(&format!("{kind}_close"), &reference, close)?;

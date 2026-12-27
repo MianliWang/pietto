@@ -4,16 +4,21 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 use pietto_ast::ast_nodes::{
-    Ast, CallExpr, Definition, Expr, Id, LiteralValue, NameOrDotted, NodeId, Script,
+    Ast, CallExpr, Definition, Expr, Id, LiteralValue, NameOrDotted, NodeId, Script, SourceDef,
 };
 use pietto_diag::errors::{Diagnostic, Severity};
 
 use crate::semantic::model::{TypeKind, ValueType, ValueTypeKind};
 use crate::semantic::shapes::span_location;
 
-/// Internal row type carrier for an already checked VALUES body. Neither a
-/// connector spelling the parser can produce nor a physical table.
+/// Internal row type carrier for an already checked VALUES body, called with
+/// its number of rows. Neither a connector spelling the parser can produce nor
+/// a physical table.
 pub const FILE_VALUES: &str = "pietto$values";
+
+/// The same for a set operation, called with the places of its operation and quantifier
+/// (`set_operations::operation`) and the names of its operands.
+pub const FILE_SET: &str = "pietto$set";
 
 pub const _POSTGRES_TABLE: &str = "postgres.table";
 
@@ -80,7 +85,7 @@ pub fn check_table_names(
         };
         let connector_name = _callee_name(ast, connector);
         let arguments = &ast.get(connector).arguments;
-        if connector_name == FILE_VALUES && arguments.is_empty() {
+        if matches!(connector_name.as_str(), FILE_VALUES | FILE_SET) {
             continue;
         }
         let known = SINGLE_FILE_CONNECTORS.contains(&connector_name.as_str());
@@ -161,7 +166,8 @@ pub fn identifier_valid(name: &str, family: &str, label: bool, relation: bool) -
     {
         return false;
     }
-    if !label && name.ends_with(' ') {
+    // MySQL counts vertical tab as space here, but not non-breaking space.
+    if !label && name.ends_with(|c| matches!(c, ' ' | '\t'..='\r')) {
         return false;
     }
     !relation || !name.chars().any(|c| matches!(c, '.' | '/' | '\\'))
@@ -232,7 +238,8 @@ pub fn _check_connector(
         return None;
     }
     let connector_name = _callee_name(ast, call);
-    if connector_name == FILE_VALUES && connectors == SINGLE_FILE_CONNECTORS && arguments.is_empty()
+    if matches!(connector_name.as_str(), FILE_VALUES | FILE_SET)
+        && connectors == SINGLE_FILE_CONNECTORS
     {
         return None;
     }
@@ -269,12 +276,50 @@ pub fn _check_connector(
     None
 }
 
+/// The database family of a source's connector call, and the string it is called with: a table
+/// name, or an Arrow key. `None` for a connector of no family and for an argument that is no
+/// string literal.
+pub fn connector_target(ast: &Ast, connector: Expr) -> (Option<&'static str>, Option<String>) {
+    let Expr::CallExpr(call) = connector else {
+        return (None, None);
+    };
+    let family = match _callee_name(ast, call).as_str() {
+        _POSTGRES_TABLE => Some("postgres"),
+        _MYSQL_TABLE => Some("mysql"),
+        _SQLITE_TABLE => Some("sqlite"),
+        _DUCKDB_ARROW => Some("duckdb"),
+        _ => None,
+    };
+    let text = match ast.get(call).arguments.first() {
+        Some(Expr::LiteralExpr(literal)) => match &ast.get(*literal).value {
+            LiteralValue::Str(text) => Some(text.to_string()),
+            _ => None,
+        },
+        _ => None,
+    };
+    (family, text)
+}
+
 /// py: `semantic/source_connectors.py:255`: the source-level name of a connector call target.
 pub fn _callee_name(ast: &Ast, expression: Id<CallExpr>) -> String {
     match ast.get(expression).callee {
         NameOrDotted::NameExpr(name) => ast.get(name).name.clone(),
         NameOrDotted::DottedNameExpr(dotted) => ast.get(dotted).parts.join("."),
     }
+}
+
+/// Whether `source` holds the rows of a VALUES body of a single file, and no stored data.
+pub fn is_values(ast: &Ast, source: Id<SourceDef>) -> bool {
+    is_called(ast, source, FILE_VALUES)
+}
+
+/// Whether `source` stands for a set operation of a single file.
+pub fn is_set(ast: &Ast, source: Id<SourceDef>) -> bool {
+    is_called(ast, source, FILE_SET)
+}
+
+fn is_called(ast: &Ast, source: Id<SourceDef>, connector: &str) -> bool {
+    matches!(ast.get(source).connector, Expr::CallExpr(call) if _callee_name(ast, call) == connector)
 }
 
 /// py: `semantic/source_connectors.py:264`: a known connector call with incompatible arguments.

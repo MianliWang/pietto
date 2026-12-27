@@ -6,8 +6,52 @@ use indexmap::IndexMap;
 use pietto_ast::ast_nodes::{Definition, Expr, LiteralValue, Node};
 use pietto_semantic::semantic::constants::substitute_constants;
 use pietto_semantic::semantic::inline_functions::{
-    _MAX_EXPANDED_NODES, _tree_nodes, inline_functions,
+    _MAX_EXPANDED_NODES, _children, _rebuild, _tree_nodes, inline_functions,
 };
+
+#[test]
+fn call_children_skip_only_the_callee_and_keep_shared_arguments_in_order() {
+    use crate::forge::{name, order, span};
+    use pietto_ast::ast_nodes::{Ast, CallExpr, NameOrDotted};
+
+    let mut ast = Ast::new();
+    let f = name(&mut ast, span(None, 1, 1, 1, 2), "f");
+    let v = name(&mut ast, span(None, 1, 6, 1, 7), "v");
+    let key = order(&mut ast, Expr::NameExpr(v));
+    let call = ast.push(CallExpr {
+        span: span(None, 1, 1, 1, 22),
+        callee: NameOrDotted::NameExpr(f),
+        arguments: vec![Expr::NameExpr(f), Expr::NameExpr(v), Expr::NameExpr(f)],
+        aggregate_order_by: vec![key],
+        by: None,
+    });
+    let (f, v, key, call) = (f.raw(), v.raw(), key.raw(), call.raw());
+    assert_eq!(_children(&ast, call), [f, v, f, key]);
+    assert_eq!(_tree_nodes(&ast, call), [call, f, v, f, key, v]);
+
+    let mut observed = Vec::new();
+    let mut first = true;
+    let result = _rebuild(
+        &mut ast,
+        call,
+        &mut |_, original, rebuilt| {
+            if original == f && first {
+                first = false;
+                v
+            } else {
+                rebuilt
+            }
+        },
+        Some(&mut |_, original, result| observed.push((original, result))),
+    );
+    assert_eq!(
+        observed,
+        [(f, v), (v, v), (f, f), (v, v), (key, key), (call, result)]
+    );
+    assert!(matches!(ast.node(result), Node::CallExpr(node) if node.callee.raw() == f));
+    assert_eq!(_children(&ast, result), [v, v, f, key]);
+    assert_ne!(result, call);
+}
 
 /// tests/test_semantic_inline_functions.py::test_scalar_def_does_not_consume_same_named_row_predicate
 ///

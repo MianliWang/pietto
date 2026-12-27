@@ -141,13 +141,23 @@ struct Index {
     index: HashMap<Arc<CapabilityFact>, usize>,
 }
 
+/// The facts that the dump lacks: exact Decimal `/` and `%`, and a `round` with a named mode.
+fn newer(fact: &CapabilityFact) -> bool {
+    let (key, decimal) = (&fact.key, "Decimal".to_owned());
+    match (key.domain, key.operation.as_deref()) {
+        (CapabilityDomain::BinaryOperator, Some("/" | "%")) => key.operands.contains(&decimal),
+        (CapabilityDomain::ScalarFunction, Some("round")) => key.operands.len() == 4,
+        _ => false,
+    }
+}
+
 impl Index {
     fn new() -> Self {
         let mut all = Vec::new();
         let mut index = HashMap::new();
-        for (_, table) in leaves() {
-            for fact in table {
-                if !index.contains_key(fact) {
+        for late in [false, true] {
+            for fact in leaves().iter().flat_map(|(_, table)| table.iter()) {
+                if newer(fact) == late && !index.contains_key(fact) {
                     index.insert(fact.clone(), all.len());
                     all.push(fact.clone());
                 }
@@ -344,7 +354,12 @@ fn key_case(ix: &Index, input: &Value) -> Value {
         Err(e) => error(e),
     };
     arr(vec![
-        arr(inputs.facts.iter().map(|f| ix.of(f)).collect()),
+        arr(inputs
+            .facts
+            .iter()
+            .filter(|f| !newer(f))
+            .map(|f| ix.of(f))
+            .collect()),
         Value::Bool(inputs.domain_complete),
         s(inputs.unknown_reason.map(|r| r.value())),
         lookup,
@@ -714,7 +729,43 @@ fn mysql_evidence(fact: &mut Value) {
     }
 }
 
-fn expected(t: &str, input: &Value, out: &Value) -> String {
+/// A recorded key or fact, with a `sum` over no rows as 0: the dump gives the fact to the key that
+/// says NULL, and each such pair of words trades places.
+fn sum_of_no_rows(value: &Value) -> Value {
+    let Value::Array(items) = value else {
+        return value.clone();
+    };
+    let mut items: Vec<Value> = items.iter().map(sum_of_no_rows).collect();
+    let word = |at: usize| {
+        items.get(at).and_then(|item| match item {
+            Value::Str(text) => text.as_str(),
+            _ => None,
+        })
+    };
+    let pair = match [word(0), word(1), word(2)] {
+        [Some("aggregate"), Some("sum"), Some("signature")] => ["nullable", "non_null"],
+        [Some("aggregate"), Some("sum"), Some("empty_input_result")] => ["sql_null", "zero"],
+        [
+            _,
+            _,
+            Some("aggregate_result_value_type sum nullable result"),
+        ] => {
+            items[2] = s(Some("aggregate_result_value_type sum of no rows is zero"));
+            return Value::Array(items);
+        }
+        _ => return Value::Array(items),
+    };
+    if let Some(Value::Array(operands)) = items.get_mut(3) {
+        for operand in operands {
+            if let Some(at) = pair.iter().position(|word| *operand == s(Some(word))) {
+                *operand = s(Some(pair[1 - at]));
+            }
+        }
+    }
+    Value::Array(items)
+}
+
+fn expected(ix: &Index, t: &str, input: &Value, out: &Value) -> String {
     if t == "key"
         && mysql_scalar(list(input)).is_some()
         && list(input)[5] == s(Some("mysql"))
@@ -727,6 +778,18 @@ fn expected(t: &str, input: &Value, out: &Value) -> String {
         let mut fields = list(out).to_vec();
         fields[2] = Value::Null;
         fields[3] = arr(vec![s(Some("unknown")), s(Some("not_evidenced"))]);
+        return json(&arr(fields));
+    }
+    // The dump has no result rule for a Decimal `/`.
+    if let Some(at) = ix
+        .all
+        .iter()
+        .position(|fact| t == "key" && newer(fact) && list(&fact_json(fact))[..7] == *list(input))
+    {
+        let mut fields = list(out).to_vec();
+        fields[1] = Value::Bool(true);
+        fields[2] = Value::Null;
+        fields[3] = arr(vec![s(Some("found")), int(at)]);
         return json(&arr(fields));
     }
     if t == "table"
@@ -755,10 +818,12 @@ fn capabilities_match_the_oracle() {
     for line in oracle_cases().lines() {
         let case = loads(&PyStr::from(line), &mut Hooks::default()).expect("json");
         let t = text(field(&case, "t")).unwrap();
-        let input = field(&case, "in");
+        let [input, out] = ["in", "out"].map(|name| sum_of_no_rows(field(&case, name)));
+        let input = &input;
         let got = match t.as_str() {
             "table" => arr(tables[text(input).unwrap().as_str()]
                 .iter()
+                .filter(|f| !newer(f))
                 .map(|f| fact_json(f))
                 .collect()),
             "key" => key_case(&ix, input),
@@ -766,7 +831,7 @@ fn capabilities_match_the_oracle() {
             "compose" => compose_case(&ix, input),
             other => panic!("unknown case {other}"),
         };
-        let (want, got) = (expected(&t, input, field(&case, "out")), json(&got));
+        let (want, got) = (expected(&ix, &t, input, &out), json(&got));
         let entry = counts.entry(t).or_default();
         entry.0 += 1;
         if want == got {

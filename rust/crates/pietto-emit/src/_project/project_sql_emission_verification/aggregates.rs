@@ -3,32 +3,51 @@
 use super::*;
 
 /// py: `_project/project_sql_emission_verification.py:2537`
-/// Independent image of a MySQL guarded SUM's argument: a BIGINT or INT of a source field
-/// (MC G1), a count, a guarded SUM or an operation, whose range a binding may check;
-/// emission's blockers, which verification re-derives first, pin each cell's own.
+/// Independent image of a MySQL guarded SUM's argument: a signed integer column or value, with a
+/// binding only where the value is an operation's, whose range a binding may check.
 pub fn _mysql_guarded_argument(realization: &Realization) -> bool {
-    let kinds: &[&str] = if realization.binding {
-        &["my_signed_int"]
-    } else {
-        &["my_bigint", "my_int", "my_signed_int"]
-    };
     realization.tag == "Int"
-        && (kinds.iter()).any(|kind| dict_eq(&realization.storage, &dict(&[("kind", kind)])))
+        && ["my_bigint", "my_int", "my_smallint", "my_signed_int"]
+            .iter()
+            .any(|kind| dict_eq(&realization.storage, &dict(&[("kind", kind)])))
+}
+
+/// The realization of an aggregate of Decimals that has these digits, None of no value.
+fn decimal_result(family: &str, (precision, scale): decimals::Digits) -> Realization {
+    let digits = |kind: &str| {
+        let mut value = dict(&[("kind", kind)]);
+        value.insert("precision".to_owned(), rows::int_value(precision));
+        value.insert("scale".to_owned(), rows::int_value(scale));
+        value
+    };
+    let kind = if family == "postgres" {
+        "pg_numeric"
+    } else {
+        "my_decimal"
+    };
+    let nullable = BoolOrStr::Bool(true);
+    Realization::new("Decimal", digits(kind), nullable, digits("decimal"), None)
 }
 
 /// py: `_project/project_sql_emission_verification.py:2550`
-/// Independently re-derive one aggregate result's own physical realization; `window`: it is an
-/// aggregate over a window, not a grouped one. `argument` is the argument's realization.
+/// Independently re-derive one aggregate result's own physical realization, grouped or over a
+/// window. `argument` is the argument's realization, and `fraction` that of a `quantile`.
 pub fn _aggregate_result_realization(
     family: &str,
     function: &str,
     argument: Option<&Realization>,
+    fraction: Option<&Realization>,
     retained: &(String, BoolOrStr),
-    window: bool,
 ) -> Result<Realization, &'static str> {
     let (tag, nullable) = (retained.0.as_str(), &retained.1);
     let nullable_true = matches!(nullable, BoolOrStr::Bool(true));
     let nullable_false = matches!(nullable, BoolOrStr::Bool(false));
+    // A sum over no rows is 0, and no other of these totals has a value there.
+    let total_nullable = if function == "sum" {
+        nullable_false
+    } else {
+        nullable_true
+    };
     let float = || {
         dict_pairs(&[
             ("kind", Value::Str("finite_float".into())),
@@ -48,6 +67,32 @@ pub fn _aggregate_result_realization(
             .map(|(_, kind)| *kind)
     };
     let int_tag = |r: Option<&Realization>, want: &str| r.is_some_and(|r| r.tag == want);
+    if grouping::FLAG_FUNCTIONS.contains(&function) {
+        let flag = function == "grouping";
+        if !nullable_false || tag != (if flag { "Bool" } else { "Int" }) {
+            return Err("grouping flag result domain");
+        }
+        let kind = lookup(if flag {
+            rows::BOOL_RESULT
+        } else {
+            grouping::COUNT_STORAGE
+        });
+        let (domain, range) = if flag {
+            (dict(&[("kind", "bool01")]), None)
+        } else {
+            (
+                int_range(0, grouping::FLAGS_MAX),
+                Some((0, grouping::FLAGS_MAX)),
+            )
+        };
+        return Ok(Realization::new(
+            tag,
+            dict(&[("kind", kind.ok_or("KeyError")?)]),
+            BoolOrStr::Bool(false),
+            domain,
+            range,
+        ));
+    }
     if grouping::ORDERED_VALUE_FUNCTIONS.contains(&function) {
         // One row's value as it is: the argument's carrier, NULL where that value is or,
         // without GROUP BY, for an empty input; on MySQL only a carrier the S13 qualification
@@ -67,12 +112,13 @@ pub fn _aggregate_result_realization(
             nullable.clone(),
             carrier.domain.clone(),
             carrier.proven_int_range,
-        );
+        )
+        .from_texts([carrier]);
         result.binding = carrier.binding;
         return Ok(result);
     }
     if function == "string_agg" {
-        if family != "postgres" || argument.is_none() || tag != "Text" || !nullable_true {
+        if family != "postgres" || tag != "Text" || !nullable_true {
             return Err("string_agg result domain");
         }
         let domain = dict_pairs(&[
@@ -151,7 +197,7 @@ pub fn _aggregate_result_realization(
     }
     if matches!(function, "sum" | "avg") && grouping::float_argument(argument) {
         // A Float total, checked for overflow by the target or by its SQL.
-        if tag != "Float" || !nullable_true {
+        if tag != "Float" || !total_nullable {
             return Err("float sum or avg result domain");
         }
         let kind = if family == "postgres" {
@@ -162,38 +208,65 @@ pub fn _aggregate_result_realization(
         return Ok(Realization::new(
             "Float",
             dict(&[("kind", kind)]),
-            BoolOrStr::Bool(true),
+            nullable.clone(),
             float(),
             None,
         ));
     }
+    if let Some(argument) = argument.filter(|_| function == "avg" && int_tag(argument, "Decimal")) {
+        if tag != "Decimal" || !nullable_true {
+            return Err("avg result domain");
+        }
+        return scalars::_decimal_mean(family, argument);
+    }
+    if let Some(argument) = argument.filter(|argument| argument.tag == "Duration")
+        && function == "avg"
+    {
+        // No average is outside the range of its values.
+        if !durations::carried(family, argument) || tag != "Duration" || !nullable_true {
+            return Err("duration avg result domain");
+        }
+        return Ok(Realization::new(
+            tag,
+            argument.storage.clone(),
+            nullable.clone(),
+            argument.domain.clone(),
+            argument.proven_int_range,
+        ));
+    }
     if function == "sum" {
-        // Q1: a PostgreSQL bigint narrowed by its checked CAST, NULL when empty.
-        if (family == "postgres" || family == "mysql" && !window)
-            && int_tag(argument, "Decimal")
-            && tag == "Decimal"
-            && nullable_true
-        {
-            let argument = argument.expect("checked");
-            if let Some(result) =
-                rows::decimal_sum_realization(family, argument, &BoolOrStr::Bool(true))
-            {
-                return Ok((*result).clone());
-            }
-            if family == "postgres" {
+        if let Some(argument) = argument.filter(|argument| argument.tag == "Decimal") {
+            let Some((digits, _)) = decimals::total(family, argument) else {
+                return Err("decimal sum result domain");
+            };
+            if tag != "Decimal" || !total_nullable {
                 return Err("decimal sum result domain");
             }
+            let mut result = decimal_result(family, digits);
+            result.nullable = nullable.clone();
+            return Ok(result);
         }
+        if let Some(argument) = argument.filter(|argument| argument.tag == "Duration") {
+            // Held to the longest Duration.
+            if !durations::carried(family, argument) || tag != "Duration" || !total_nullable {
+                return Err("duration sum result domain");
+            }
+            let (storage, domain) = (argument.storage.clone(), argument.domain.clone());
+            return Ok(Realization::new(
+                tag,
+                storage,
+                nullable.clone(),
+                domain,
+                None,
+            ));
+        }
+        // Q1: a PostgreSQL bigint narrowed by its checked CAST.
         if !int_tag(argument, "Int")
             || tag != "Int"
-            || !nullable_true
+            || !total_nullable
             || family != "postgres"
-                // S02, S03: the guarded SUM of a BIGINT or INT (MC G1); over a window also of
-                // a SMALLINT and of what a binding computes in a field's storage.
-                && !(family == "mysql" && argument.is_some_and(|a| _mysql_guarded_argument(a)
-                    || window && ["my_smallint", "my_int", "my_bigint"]
-                        .iter()
-                        .any(|kind| a.storage == dict(&[("kind", kind)]))))
+                // S02, S03: the guarded SUM of a BIGINT or INT (MC G1).
+                && !(family == "mysql" && argument.is_some_and(_mysql_guarded_argument))
         {
             return Err("sum result domain");
         }
@@ -205,7 +278,7 @@ pub fn _aggregate_result_realization(
         return Ok(Realization::new(
             "Int",
             dict(&[("kind", kind)]),
-            BoolOrStr::Bool(true),
+            nullable.clone(),
             int_range(i64::MIN, i64::MAX),
             Some((i64::MIN, i64::MAX)),
         ));
@@ -238,11 +311,21 @@ pub fn _aggregate_result_realization(
         return float_result(pg_or_my);
     }
     if grouping::QUANTILE_FUNCTIONS.contains(&function) {
-        // PERCENTILE_CONT between float8 images of signed 64-bit values.
-        if family != "postgres" || !int_tag(argument, "Int") || tag != "Float" || !nullable_true {
+        if let Some(argument) = argument.filter(|argument| argument.tag == "Decimal") {
+            let digits = quantiles::digits(family, argument, fraction)
+                .filter(|_| tag == "Decimal" && nullable_true)
+                .ok_or("quantile result domain")?;
+            return Ok(decimal_result(family, digits.0));
+        }
+        // Between the binary64 images of signed 64-bit values, or a mean of two Floats.
+        if !(int_tag(argument, "Int")
+            || argument.is_some_and(|a| rows::float_carrier(a, Some(family), false)))
+            || tag != "Float"
+            || !nullable_true
+        {
             return Err("quantile result domain");
         }
-        return float_result("pg_float8");
+        return float_result(pg_or_my);
     }
     if function == "avg" {
         if !int_tag(argument, "Int") || tag != "Float" || !nullable_true {
@@ -272,7 +355,8 @@ pub fn _aggregate_result_realization(
         BoolOrStr::Bool(true),
         carrier.domain.clone(),
         carrier.proven_int_range,
-    );
+    )
+    .from_texts([carrier]);
     result.binding = carrier.binding;
     Ok(result)
 }
@@ -409,6 +493,7 @@ pub fn _verify_aggregate_body(
     if !Arc::ptr_eq(&realized.aggregation, stage)
         || realized.mode != stage.mode.value()
         || realized.empty_input != stage.empty_input.value()
+        || realized.sets != stage.sets
         || body.columns.len() != keys.len() + values.len()
         || realized.keys.len() != split
         || (body.columns[..split].iter().zip(&realized.keys)).any(|pair| match pair {
@@ -510,8 +595,12 @@ pub fn _verify_aggregate_body(
             return Err("group determinant");
         };
         let realization = read.realization.as_ref().ok_or("AttributeError")?;
-        let mut expected =
-            StageColumn::new(at, &label, export.r#ref.clone().into(), realization.clone());
+        let mut expected = StageColumn::new(
+            at,
+            &label,
+            export.r#ref.clone().into(),
+            _shown_key(family, realization),
+        );
         expected.field = read.field.clone();
         expected.source_port = read.source_port.clone();
         expected.literal = read.literal.clone();
@@ -526,6 +615,14 @@ pub fn _verify_aggregate_body(
         }));
         // A key over another relation's window result is still it.
         expected.window = read.window.clone();
+        if stage.totals(index) {
+            expected.literal = None;
+            if let Some(shown) = &expected.realization {
+                let mut shown = (**shown).clone();
+                shown.nullable = BoolOrStr::Bool(true);
+                expected.realization = Some(Arc::new(shown));
+            }
+        }
         if column.ordinal != at
             || !Arc::ptr_eq(&column.key, key)
             || !column.input_port.is(&key.input)
@@ -599,7 +696,18 @@ pub fn _verify_aggregate_body(
             return Err("aggregate argument signature");
         }
         let argument = column.argument.as_ref();
-        if function == "count_distinct_tuple" {
+        if grouping::FLAG_FUNCTIONS.contains(&function) {
+            let call = plan_aggregation::aggregate_call(ast, &value.source);
+            let items: Vec<_> = keys
+                .iter()
+                .map(|key| grouping::group_key_item(&key.source))
+                .collect();
+            let places = pietto_semantic::semantic::grouping_sets::flag_places(ast, &items, call);
+            if argument.is_some() || stage.sets.is_empty() || places.as_ref() != Some(&column.flags)
+            {
+                return Err("flag arguments");
+            }
+        } else if function == "count_distinct_tuple" {
             let Some(argument) = argument else {
                 return Err("AttributeError");
             };
@@ -611,9 +719,7 @@ pub fn _verify_aggregate_body(
             }
             for (member, expected) in members.iter().zip(&value.arguments) {
                 verify(state, member, expected)?;
-                if grouping::argument_problem(function, member, family, false, false, false, false)
-                    .is_some()
-                {
+                if grouping::argument_problem(function, member, family, false).is_some() {
                     return Err("count_distinct_tuple argument domain");
                 }
             }
@@ -648,25 +754,9 @@ pub fn _verify_aggregate_body(
                     argument,
                     column.delimiter.as_ref().unwrap_or(argument),
                     family,
-                    // S03: emission's blockers, which verification re-derives first, leave a
-                    // MySQL conditional sum only in its cell.
-                    family == "mysql",
-                    false,
                 )
             } else {
-                let mysql_sum = family == "mysql" && function == "sum";
-                // S02, S03: emission's blockers, which verification re-derives first, leave a
-                // MySQL sum(Int) only in its cell.
-                grouping::argument_problem(
-                    function,
-                    argument,
-                    family,
-                    mysql_sum,
-                    family == "mysql"
-                        && grouping::mysql_global_cell(ast, &plan, value, function, argument),
-                    ranked,
-                    mysql_sum,
-                )
+                grouping::argument_problem(function, argument, family, ranked)
             };
             if problem.is_some() {
                 return Err("aggregate argument outside its admitted domain");
@@ -677,7 +767,8 @@ pub fn _verify_aggregate_body(
                 };
                 verify(state, delimiter, argument_at(value, 1)?)?;
                 if !grouping::_input_terminals(delimiter).is_empty()
-                    || rows::realization_of(ast, delimiter, family).tag != "Float"
+                    || (rows::realization_of(ast, delimiter, family).tag == "Decimal")
+                        != (value_realization(argument).is_some_and(|value| value.tag == "Decimal"))
                 {
                     return Err("quantile fraction domain");
                 }
@@ -718,6 +809,7 @@ pub fn _verify_aggregate_body(
             verify(state, &actual.value, expected)?;
             let direction = ast.get(*authored).direction.as_deref().unwrap_or("asc");
             if actual.direction != direction
+                || actual.nulls != ast.get(*authored).null_order()
                 || grouping::order_key_problem(
                     function,
                     family,
@@ -731,12 +823,15 @@ pub fn _verify_aggregate_body(
         let retained = grouping::result_value(&value.source)
             .ok_or("aggregate result logical type evidence")?;
         let argument_realization = argument.and_then(value_realization);
+        let fraction = (column.delimiter.as_ref().filter(|_| function == "quantile"))
+            .map(|fraction| rows::realization_of(ast, fraction, family));
+        let fraction = fraction.as_deref();
         let expected = _aggregate_result_realization(
             family,
             function,
             argument_realization,
+            fraction,
             &retained,
-            false,
         )?;
         let Some(export) = export else {
             return Err("aggregate occurrence");
@@ -773,17 +868,43 @@ pub fn _verify_aggregate_body(
             aggregate: Some(value.clone().into()),
             function: Some(function.to_owned()),
         }));
+        // An `avg` that is not the whole select item is rounded with what stands around it.
+        let call = plan_aggregation::aggregate_call(ast, &value.source);
+        let item = match &value.source {
+            plan_aggregation::Aggregate::ProjectAggregateExpressionAnalysis(source) => source.item,
+            plan_aggregation::Aggregate::ProjectJoinedAggregateOccurrence(source) => source.item,
+        };
+        if function == "avg" && ast.get(item).expression.raw() != call.raw() {
+            image.mean = argument_realization
+                .filter(|argument| argument.tag == "Decimal")
+                .map(|argument| Arc::new(argument.clone()));
+        }
         if column.ordinal != at
             || !Arc::ptr_eq(&column.aggregate, value)
             || !aggregate_is(&value.source, &stage.authority.aggregates[offset])
             || column.function != function
-            || column.spelling != grouping::spelling(family, function)
+            || column.spelling != grouping::spelling(family, function, argument_realization)
             || column.distinct != grouping::DISTINCT_FUNCTIONS.contains(&function)
             || column.argument_cast != grouping::argument_cast(family, function, argument_realization)
             // Q1: SUM(Int) is cast to bigint before and after it accumulates; a VAR_SAMP is
             // cast to float8 once, under its SQRT; a float8 SUM is not cast.
             || column.result_cast
-                != grouping::result_cast(family, function, argument_realization, false)
+                != match function {
+                    "sum" => decimals::total_cast(family, argument_realization),
+                    "median" | "quantile" => {
+                        quantiles::cast(family, argument_realization, fraction)
+                    }
+                    _ => None,
+                }
+                .or_else(|| grouping::result_cast(family, function, argument_realization, None))
+            || !column.flags.is_empty() != grouping::FLAG_FUNCTIONS.contains(&function)
+            // A sum that has a value in each row of each group finds one to add. The total of all
+            // rows is one group, also where there is none.
+            || column.or_zero
+                != (function == "sum"
+                    && (stage.keys.is_empty()
+                        || stage.sets.iter().any(Vec::is_empty)
+                        || !argument_realization.is_some_and(Realization::nullable_false)))
             || column.delimiter.is_some()
                 != ["string_agg", "quantile", "filtered_sum"].contains(&function)
             || !column.order_by.is_empty() != grouping::ORDERED_FUNCTIONS.contains(&function)

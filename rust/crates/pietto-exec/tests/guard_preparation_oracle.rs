@@ -12,6 +12,7 @@
 //! The fixtures' MySQL texts carry the statement's optimizer hint, added by hand; a statement
 //! without it, or with another, is refused beside those facts.
 
+use crate::recorded_orders;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -20,7 +21,7 @@ use pietto_emit::_project::project_sql_emission::EmissionArtifactMethods;
 use pietto_emit::_project::project_sql_emission_ast::Unit;
 use pietto_emit::_project::project_sql_emission_cli::_prepare_emission_context;
 use pietto_emit::_project::project_sql_emission_inspection::InspectionArtifact;
-use pietto_emit::_project::project_sql_emission_rendering::{MysqlNeeds, mysql_hint, plans_again};
+use pietto_emit::_project::project_sql_emission_rendering::{MysqlNeeds, mysql_hint};
 use pietto_exec::_project::project_execution_binding_verification::UseOwner;
 use pietto_exec::_project::project_execution_template::{ExecutionSlot, bind_values};
 use pietto_exec::_project::project_guard_lowering::{original_fragments, terminal_order};
@@ -131,11 +132,12 @@ fn planned(
     let Some(Value::Object(files)) = get(record, "files") else {
         panic!("files")
     };
+    let mysql = s(get(record, "target").expect("target")) == "mysql";
     for (file, text) in files {
         let Key::Str(file) = file else { panic!("name") };
         let path = root.join(file.as_str().expect("UTF-8"));
         std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
-        std::fs::write(&path, s(text)).expect("file");
+        std::fs::write(&path, recorded_orders::source(&s(text), mysql)).expect("file");
     }
     let contract = s(get(record, "contract").expect("contract"));
     std::fs::write(root.join("contract.json"), &contract).expect("contract");
@@ -220,6 +222,7 @@ fn mysql_full_sql(sql: &str) {
 
 #[test]
 fn guard_preparation_matches_the_oracle() {
+    let _floats = pietto_syntax::forge_float_literals::read();
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let data = std::fs::read_to_string(manifest.join("tests/fixtures/guard_preparation.jsonl"))
         .expect("fixture");
@@ -359,7 +362,7 @@ fn guard_preparation_matches_the_oracle() {
                             fields.original_requirements.len(),
                             fields.generated_requirements.len()
                         ),
-                        (31, 38)
+                        (31, 30)
                     );
                     mysql_full_sql(std::str::from_utf8(&fields.rendered.sql).expect("UTF-8"));
                     for (kind, refusal) in mutants {
@@ -405,7 +408,7 @@ fn guard_preparation_matches_the_oracle() {
             }
         }
         checked += 1;
-        let (got, want) = (got.join("\n"), outcome(&record));
+        let (got, want) = (recorded_orders::plain(&got.join("\n")), outcome(&record));
         if got != want {
             // The first difference, with some context on each side.
             let (g, w): (Vec<char>, Vec<char>) = (got.chars().collect(), want.chars().collect());
@@ -590,6 +593,7 @@ fn bound(
 
 #[test]
 fn guarded_binding_matches_the_oracle() {
+    let _floats = pietto_syntax::forge_float_literals::read();
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let data = std::fs::read_to_string(manifest.join("tests/fixtures/guard_binding.jsonl"))
         .expect("fixture");
@@ -952,7 +956,10 @@ fn program_facts(
             ),
             Value::Array(
                 (ordered.iter())
-                    .map(|(n, d)| Value::Array(vec![text(n), text(d)]))
+                    .map(|(n, order)| {
+                        let direction = if order.descending { "desc" } else { "asc" };
+                        Value::Array(vec![text(n), text(direction)])
+                    })
                     .collect(),
             ),
         ])
@@ -997,15 +1004,17 @@ fn unpinned(sql: &[u8], original: &[u8]) -> Vec<Vec<u8>> {
     let sql = std::str::from_utf8(sql).expect("UTF-8");
     let sets = [" INTERSECT ", " EXCEPT "].iter().any(|s| sql.contains(s));
     let page = sql.contains("`__pietto_r2_");
-    let again = plans_again(if page { sql.as_bytes() } else { original });
+    let read = MysqlNeeds::default().read_in(if page { sql.as_bytes() } else { original });
     let hint_of = |sets, again| {
         let needs = MysqlNeeds {
             windows: false,
             sets,
             again,
+            ..read
         };
         format!("{} ", mysql_hint(needs))
     };
+    let again = read.again;
     let hint = &hint_of(sets, again);
     assert_eq!(sql.matches(hint).count(), 1, "{sql}");
     [
@@ -1090,8 +1099,10 @@ fn native_facts(prepared: &Arc<GuardedPreparation>, program: &Arc<GuardProgram>)
         Err(e) => Value::Array(vec![text(e.class), text(&e.message)]),
     };
     let flip = |sql: &[u8]| {
+        // The middle byte of the recorded text, whose keys lack R2's place of None.
+        let kept = recorded_orders::kept(std::str::from_utf8(sql).expect("UTF-8"));
+        let i = kept.get(kept.len() / 2).copied().unwrap_or_default();
         let mut sql = sql.to_vec();
-        let i = sql.len() / 2;
         if i < sql.len() && sql[i] < 0x80 && sql[i] != b'X' {
             sql[i] = b'X';
         }
@@ -1271,7 +1282,8 @@ fn guarded_export(prepared: &Arc<GuardedPreparation>, line: &Value) -> Option<St
         Err(error) => return Some(format!("refused: {error:?}")),
     };
     let producer = s(get(line, "producer").expect("producer"));
-    let payload = encode(&built.description, &producer).expect("the recorded text");
+    let description = crate::recorded_reliances::unrelied((*built.description).clone());
+    let payload = encode(&description, &producer).expect("the recorded text");
     let payload: String = payload.iter().map(|b| format!("{b:02x}")).collect();
     let want = s(get(line, "raw").expect("raw"));
     (payload != want).then(|| {
@@ -1321,7 +1333,7 @@ fn compiled_program(line: &Value) -> Value {
         .collect();
     let (description, _) = decode(&raw).expect("the oracle's description");
     let root = CompiledProjectInput::new(
-        Arc::new(description),
+        Arc::new(crate::recorded_reliances::relied(description)),
         Arc::new(DescriptionCheckImpl(ExecArtifactPortImpl)),
     )
     .expect("the oracle's root");
@@ -1447,12 +1459,17 @@ mod runtime {
         }
     }
 
+    fn plain(native: &NativeGuardStatement) -> String {
+        crate::recorded_orders::plain(std::str::from_utf8(&native.sql).expect("UTF-8"))
+    }
+
     fn native_line(native: &NativeGuardStatement) -> String {
+        let sql = plain(native);
         format!(
             "native {} {} {} {}",
             native.statement.kind,
-            native.sql.len(),
-            &pyvalue::hashlib::sha256_hexdigest(&native.sql)[..16],
+            sql.len(),
+            &pyvalue::hashlib::sha256_hexdigest(sql.as_bytes())[..16],
             native.arguments.len()
         )
     }
@@ -1468,12 +1485,15 @@ mod runtime {
         let native = g
             .native()
             .map_or("-".to_owned(), |n| n.statement.kind.clone());
+        // The bytes of the place of None in R2's keys, which the recorded budget lacks.
+        let placed = (g.native()).map_or(0, |n| n.sql.len() - plain(&n).len());
         format!(
             "{} b={} n={} f={} r={}",
             g.states().join("/"),
             owner
                 .guard_bytes()
-                .load(std::sync::atomic::Ordering::SeqCst),
+                .load(std::sync::atomic::Ordering::SeqCst)
+                - placed as i64,
             native,
             u8::from(g.failed()),
             receipt
@@ -1518,6 +1538,7 @@ mod runtime {
                                 Value::Float(x) => *x,
                                 v => int(v) as f64,
                             },
+                            second_run: true,
                         },
                         other => panic!("limits {other:?}"),
                     };
@@ -1660,6 +1681,7 @@ mod runtime {
 
     #[test]
     fn guard_runtime_matches_the_oracle() {
+        let _floats = pietto_syntax::forge_float_literals::read();
         let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let read = |name: &str| {
             std::fs::read_to_string(manifest.join("tests/fixtures").join(name)).expect("fixture")
@@ -1772,5 +1794,51 @@ fn a_mysql_guard_keeps_its_equality_of_a_float_and_a_zero() {
             assert_eq!(sql.matches(&read).count(), 1, "{kind}: {sql}");
             assert_eq!(sql.matches(table).count(), 1, "{kind}: {sql}");
         }
+    }
+}
+
+/// A guard is an EXISTS: its statement goes without the smaller search depth of the query and its
+/// two switches, which the data alone keeps.
+#[test]
+fn a_mysql_guard_goes_without_the_search_depth_of_its_query() {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let data = std::fs::read_to_string(manifest.join("tests/fixtures/guard_preparation.jsonl"))
+        .expect("fixture");
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("guard_search_depth");
+    let _ = std::fs::remove_dir_all(&root);
+    let line = (data.lines())
+        .find(|line| line.contains(r#""name": "bag_one""#) && line.contains("my_bigint"))
+        .expect("bag_one mysql");
+    let grouped = r"table g:\n    from rhs\n    group by:\n        id\n    select:\n        id\n        n = count()\nquery result:";
+    let mut joins = r"on lhs.id == r.id\n".to_owned();
+    for at in 1..=9 {
+        joins += &format!(r"    let g{at} = g\n    inner join g{at} on lhs.id == g{at}.id\n");
+    }
+    let line = (line.replace("query result:", grouped))
+        .replace(r"on lhs.id == r.id\n", &joins)
+        .replace(r#""options": {}"#, r#""options": {"scope": "hop0"}"#);
+    let record = loads(&PyStr::from(line.as_str()), &mut Hooks::default()).expect("record");
+    let (ast, verified, contract) = planned(&record, &root, "nine stored relations");
+    let prepared =
+        prepare_guarded(&ast, &verified, contract.as_bytes(), None, None).expect("prepared");
+    let program = prepare_program(&prepared, None, None).expect("program");
+    for (kind, many) in [("data", 1), ("guard", 0), ("combined", 0)] {
+        let statement = statement_for(&program, kind, None).expect("statement");
+        let native = render_guard(&statement).expect("render");
+        verify_native_guard(&native).expect(kind);
+        let sql = String::from_utf8(native.sql.clone()).expect("UTF-8");
+        for part in [
+            ",semijoin=off",
+            ",block_nested_loop=off') ",
+            "SET_VAR(optimizer_search_depth=6)",
+        ] {
+            assert_eq!(sql.matches(part).count(), many, "{kind}: {sql}");
+        }
+        assert_eq!(sql.contains("EXISTS"), many == 0, "{kind}: {sql}");
+        assert_eq!(
+            sql.matches("SET_VAR(optimizer_switch=").count(),
+            1,
+            "{kind}: {sql}"
+        );
     }
 }

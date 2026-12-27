@@ -42,7 +42,11 @@ def test_known_non_bool_shape_check_reports_pie_s2202(tmp_path: Path) -> None:
     )
 
     assert [(d["code"], d["severity"], d["message"]) for d in diagnostics] == [
-        ("PIE-S2202", "error", "Expected Bool expression in shape check")
+        (
+            "PIE-S2202",
+            "error",
+            'Expected Bool expression in shape check; a condition is a test: write `label != ""`',
+        )
     ]
 
 
@@ -63,7 +67,11 @@ def test_known_non_bool_index_predicate_reports_pie_s2202(tmp_path: Path) -> Non
     )
 
     assert [(d["code"], d["severity"], d["message"]) for d in diagnostics] == [
-        ("PIE-S2202", "error", "Expected Bool expression in index predicate")
+        (
+            "PIE-S2202",
+            "error",
+            'Expected Bool expression in index predicate; a condition is a test: write `label != ""`',
+        )
     ]
 
 
@@ -125,8 +133,16 @@ def test_shape_predicate_diagnostics_follow_source_order(tmp_path: Path) -> None
     )
 
     assert [(d["location"]["line"], d["code"], d["message"]) for d in diagnostics] == [
-        (4, "PIE-S2202", "Expected Bool expression in shape check"),
-        (5, "PIE-S2202", "Expected Bool expression in index predicate"),
+        (
+            4,
+            "PIE-S2202",
+            'Expected Bool expression in shape check; a condition is a test: write `label != ""`',
+        ),
+        (
+            5,
+            "PIE-S2202",
+            "Expected Bool expression in index predicate; a condition is a test: write `amount != 0`",
+        ),
     ]
 
 
@@ -150,9 +166,19 @@ def test_a_built_in_call_of_null_values_is_a_shape_condition_of_its_type(
         (d["code"], d["location"]["line"], d["location"]["column"], d["message"])
         for d in diagnostics
     ] == [
-        ("PIE-S2202", 4, 19, "Expected Bool expression in shape check"),
+        (
+            "PIE-S2202",
+            4,
+            19,
+            "Expected Bool expression in shape check; a condition is a test: write `x != 0`",
+        ),
         ("PIE-S2102", 5, 25, "Unknown field: missing"),
-        ("PIE-S2202", 6, 34, "Expected Bool expression in index predicate"),
+        (
+            "PIE-S2202",
+            6,
+            34,
+            'Expected Bool expression in index predicate; a condition is a test: write `x != ""`',
+        ),
     ]
 
 
@@ -166,8 +192,9 @@ def test_shape_predicates_mix_decimal_with_int_membership_as_queries_do(
         "shape Record:\n"
         "    amount: Decimal(12, 2)\n"
         "    n: Int\n"
-        "    listed = check(amount in (1, 2))\n"
-        "    fractional = check(amount in (2.5))\n"
+        "    f: Float\n"
+        "    listed = check(amount in (1, 2.5))\n"
+        "    mixed = check(amount in (f, 1))\n"
         "    listed_ix = index(amount) when n not in (amount, 3)\n",
     )
 
@@ -177,10 +204,10 @@ def test_shape_predicates_mix_decimal_with_int_membership_as_queries_do(
     ] == [
         (
             "PIE-S2105",
-            "Invalid operands for operator in: "
-            "expected same canonical membership operands",
-            5,
-            24,
+            "Invalid operands for operator in: a Decimal does not mix with a Float, "
+            "here Decimal and Float; write Float(amount) for amount",
+            6,
+            19,
         )
     ]
 

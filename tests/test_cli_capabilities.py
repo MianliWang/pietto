@@ -10,6 +10,7 @@ import pytest
 import _pietto_cli_public as cli
 from _pietto_project_package import _TreePackage, _write_package_tree
 import _pietto_sql_emission as probe
+import _pietto_sql_instants as instants
 from _pietto_sql_query_parameters import typed_case
 
 BODY = """    from rows
@@ -106,6 +107,20 @@ def test_check_and_emission_are_separate_per_target(tmp_path: Path) -> None:
     _report(tmp_path, "mysql", "VERIFIED", True, None)
 
 
+@pytest.mark.parametrize("dialect", instants.STORAGES)
+def test_the_report_covers_durations_and_instants(tmp_path: Path, dialect: str) -> None:
+    body = "    from rows\n    select:\n        idle = at + hours(n) - bt\n        day = {}\n"
+    instants.project(tmp_path / "utc", dialect, body.format('local(at, "UTC")'))
+    _report(tmp_path / "utc", dialect, "VERIFIED", True, None)
+    if dialect == "sqlite":  # it has no time zones of its own
+        zoned = body.format('local(at, "America/New_York")')
+        instants.project(tmp_path / "zoned", dialect, zoned)
+        report = _report(tmp_path / "zoned", dialect, "BLOCKED", True, "unknown")
+        assert [b["detail"] for b in report["sql_emission"]["blockers"]] == [
+            "time_zone_not_admitted"
+        ]
+
+
 def test_verification_keeps_warnings(tmp_path: Path) -> None:
     body = BODY.replace("full join", "left join").replace(
         "    select:", "    where r.id > 0\n    select:"
@@ -198,9 +213,8 @@ def test_identical_query_in_another_module_needs_its_own_mapping(
         tmp_path, "postgres", "BLOCKED", True, "unknown", module="other.pietto"
     )
     blockers = result["sql_emission"]["blockers"]
-    assert [b["detail"] for b in blockers] == ["source_mapping_missing"] * 2
-    assert blockers[0]["location"] is None
-    assert blockers[1]["location"]["path"] == "other.pietto"
+    assert [b["detail"] for b in blockers] == ["source_mapping_missing"]
+    assert blockers[0]["location"]["path"] == "other.pietto"
 
 
 @pytest.mark.parametrize(

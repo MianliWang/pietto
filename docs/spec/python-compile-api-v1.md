@@ -10,24 +10,38 @@ these change only as the compatibility policy allows: its names
 [Raised Exceptions](#raised-exceptions), `TypeError` and
 `UnicodeEncodeError`. By the equality law each document is a
 [project CLI JSON v2](project-cli-json-v2.md#emit-sql-result) emission
-document, whose own contract is unchanged. An executable batch,
+document, whose own contract is unchanged. `compile_request`, whose
+document is about a [request](request-v1.md#the-result), and `lineage` are kept alpha. An executable batch,
 `compile_queries(...)`, is not part of it; it may come later as a
 compatible addition.
 
 ## Entry Points
 
 ```python
-from pietto.compiler import SqlEmission, compile_all_sql, compile_sql
+from pietto.compiler import (
+    SqlEmission,
+    compile_all_sql,
+    compile_request,
+    compile_sql,
+)
 
 compile_sql(project, *, module, kind, name, dialect, emission_contract,
-            literal_policy="preserve", rewrite_rules="off",
+            literal_policy="preserve", rewrite_rules="v2",
             constants=None) -> SqlEmission
 compile_all_sql(project, *, dialect, emission_contract, module=None,
                 kind=None, name=None, literal_policy="preserve",
-                rewrite_rules="off", constants=None) -> SqlEmission
+                rewrite_rules="v2", constants=None) -> SqlEmission
+compile_request(project, *, request, dialect, emission_contract,
+                literal_policy="preserve", rewrite_rules="v2",
+                constants=None) -> SqlEmission
 ```
 
-`rewrite_rules` is `--rewrite-rules`, alpha
+`compile_request` (alpha) compiles a query over one model that a JSON document asks for, as
+`emit-sql --request` does ([Request v1](request-v1.md#python)); the laws below hold for it with
+`--request REQUEST` in place of the selectors.
+
+`rewrite_rules` is `--rewrite-rules`, alpha: `"v2"`, the default since the
+release after `0.2.8`, `"off"` or `"v1"`
 ([rewrite rules](../language.md#rewrite-rules)). `constants`, added after
 `0.2.7`, maps the name of each top-level constant to change to the text that
 `--set NAME=VALUE` gives it, such as `constants={"cutoff": "2024-02-29"}`
@@ -60,8 +74,16 @@ returns the `INPUT_REJECTED` document that the in-process CLI prints for
 it. `status` is the document's top-level `status`, and
 the command's exit code is 0, 1 or 2 for `VERIFIED`, `BLOCKED` and
 `INPUT_REJECTED`. `compile_sql` gives `pietto.sql-emission.v1`, or
-`pietto.sql-emission.v2` for a VERIFIED query with header parameters, and
-`compile_all_sql` gives `pietto.sql-emission.batch.v1`.
+`pietto.sql-emission.v2` for a VERIFIED query with header parameters, or
+`pietto.check-emission.v1` for a VERIFIED
+[data rule](../language.md#data-rules-of-a-project), whose `kind` is `"check"`, or
+for `kind="check"` with the name of a table or query, the
+[rules that it relies on](../language.md#the-rules-that-a-query-relies-on), and
+`compile_all_sql` gives `pietto.sql-emission.batch.v1`. A document lists the
+warnings of the tables and queries whose SQL it holds, not those of every
+other one of the project
+([emission documents](project-cli-json-v2.md#emit-sql-result)); `check
+--project` lists them all.
 
 Each value is passed as its string value (a `str` subclass included) in one
 `--option=value` argument, so a value that looks like an option, such as
@@ -85,7 +107,8 @@ documents, and a batch over 64 MiB (`batch_output_limit`).
 
 - `TypeError` when `project` is not a `str` or `os.PathLike[str]` (a `bytes`
   path included), or another argument is not a `str`; `compile_all_sql` also
-  accepts `None` for `module`, `kind` and `name`. A missing keyword argument
+  accepts `None` for `module`, `kind` and `name`, and the `request` of
+  `compile_request` may be an `os.PathLike[str]` or `bytes`. A missing keyword argument
   is Python's own `TypeError`. Nothing is read first.
 - `UnicodeEncodeError` when the document cannot be encoded. The command then
   prints `pietto: error: terminal output could not be encoded` on stderr and
@@ -121,9 +144,7 @@ each owner take longer as the project grows.
   From `0.2.5` a query of a package-root project (`schema_version = 4`)
   compiles as one of an explicit-module project, and `execute()` runs it;
   `export_bundle`, `save`, `save_recoverable`, `recover` and `relay_live`
-  refuse it with PIE-R1004 `package_root_query_not_admitted` before any effect
-  (`export_bundle` of a DuckDB or SQLite query gives
-  `bundle_dialect_not_admitted` first).
+  refuse it with PIE-R1004 `package_root_query_not_admitted` before any effect.
 - A single file is compiled with the CLI, `pietto emit-sql FILE --dialect ...`.
 - `pietto.compiler.lineage(path=None, *, project=None, module=None, uses=None,
   emission_contract=None)` returns the `bytes` of

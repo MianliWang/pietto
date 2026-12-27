@@ -4319,7 +4319,7 @@ the text or the copy that passes it is made, and its message names it.
 
 `window_value_not_admitted` is a new detail word: give the window a field, or
 select the literal under a name in an earlier table or query and read that
-column.
+column. A `None` needs a type there, as `v = nullif(3, 3)` has for `lag(v, 1, 3)`.
 
 A SQLite project statement whose `where` nests 981 to 1,000 levels together
 with the JOIN conditions and key tests that SQLite adds to it ran before and
@@ -4597,7 +4597,7 @@ is costly to test, such as `matches`, is tested once more for each such value.
 
 At its default settings, a MySQL 8.4 statement with an INTERSECT or EXCEPT
 can fail with error 1037 or lose its connection, by chance, once the set is
-larger than 256 KiB and its texts have very different lengths: 48 of 6,117
+larger than 256 KiB and its texts have very different lengths: 48 of 6,114
 statements did. Earlier releases of Pietto write such statements for `intersect`
 and `except` relations.
 
@@ -5161,10 +5161,13 @@ So `coalesce(price <= 5, False)`, `price <= 5 or item == 7`, `price == cost`,
 `kind % 2 == 1` and a `Bool` column that a relation computes from a comparison count,
 whichever column they read. A long chain such as `x != 1 and x != 2` and so on
 counts too: 500 of them lost groups with one such index, and 64 with 60 indexes. A
-long `in` or `not in` list did not. So does a list with a text that is longer than the
-column. A single file does not know the column, so there each `or` or list counts that
-has a text of more than one character, or a number such as `25.1`, which a `FLOAT`
-column rounds. A query with another
+long `in` or `not in` list did not. A list with a text that is longer than the column
+counts as well, and so does a range `low <= x <= high` whose `low` the column does not
+hold. A single file does not know the column, so there each `or` or list counts that
+has a number such as `25.1`, which a `FLOAT` column rounds, a time with a fraction of a
+second, or any text but the empty one and one of a single ASCII character other than a
+space or a point. So does each range there whose `low` is a negative number or, for a
+`Timestamp`, a time before 1971 or from 2038 on. A query with another
 aggregate, such as `count()` or `sum`, a `min` or `max` without `group by`, and a
 query over a join were right.
 
@@ -5286,7 +5289,7 @@ same in each but the last, which it refused:
 - **Two texts of a single file that differ only in case or accents**, as in
   `x = coalesce(b, "a")` and `y = coalesce(b, "A")` before `group by x, y`, or in
   `"A" <= a <= "a"` where `a` has an index, over a connection whose collation ignores case
-  ([what to set](language.md#mysql-texts-of-one-statement)).
+  ([what to set with 0.2.8](https://github.com/MianliWang/pietto/blob/v0.2.8/docs/language.md#mysql-texts-of-one-statement)).
 - **`replace` by a longer text** in a single file, below a `group by` or a window:
   MySQL cuts the text. [Use a project](language.md#expressions).
 - **A total past 65 digits** in a single file, of a bare `Decimal` field, or of a

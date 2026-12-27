@@ -1,0 +1,27 @@
+from "binding.pietto" import source customer, source orders, source lineitem, source supplier, source nation, source region
+from "types.pietto" import relationship LineOrder, relationship OrderCustomer, relationship LineSupplier, relationship SupplierNation, relationship NationRegion
+
+query t05_lines:
+    from lineitem
+    let o = orders
+    inner join o on LineOrder(lineitem, o)
+    let c = customer
+    inner join c on OrderCustomer(o, c)
+    let s = supplier
+    inner join s on LineSupplier(lineitem, s) and c.c_nationkey == s.s_nationkey
+    let n = nation
+    inner join n on SupplierNation(s, n)
+    let r = region
+    inner join r on NationRegion(n, r)
+    where:
+        r.r_name == "ASIA"
+        "1994-01-01" <= o.o_orderdate < "1995-01-01"
+    select:
+        n_name = n.n_name
+        rev = lineitem.l_extendedprice * (1 - lineitem.l_discount)
+
+query t05:
+    from t05_lines
+    group by n_name
+    select n_name, revenue = sum(rev)
+    order by revenue desc

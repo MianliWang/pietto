@@ -165,7 +165,7 @@ def test_scalar_multiline_continuation_is_joined_like_where() -> None:
 @pytest.mark.parametrize("dialect", ("postgres", "mysql"))
 @pytest.mark.parametrize("mode", ("loose", "checked", "strict"))
 @pytest.mark.parametrize("source", NEW_SOURCES)
-def test_public_join_emission_and_set_refusal_follow_dialect_support(
+def test_public_joins_and_sets_are_emitted_and_a_set_needs_its_quantifier(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     dialect: str,
@@ -178,7 +178,7 @@ def test_public_join_emission_and_set_refusal_follow_dialect_support(
         ["check", str(path), "--format", "json"],
         ["emit-sql", str(path), "--dialect", dialect, "--format", "json"],
     ):
-        refused = source in NEW_SOURCES[4:]
+        refused = source is NEW_SOURCES[5]
         assert cli.main([*command, "--check-mode", mode]) == int(refused)
         captured = capsys.readouterr()
         assert not captured.err
@@ -186,7 +186,7 @@ def test_public_join_emission_and_set_refusal_follow_dialect_support(
         assert document["ok"] is not refused
         if refused:
             assert any(
-                d["code"] == "PIE-S2334" and d["severity"] == "error"
+                d["code"] == "PIE-S2341" and d["severity"] == "error"
                 for d in document["diagnostics"]
             )
             assert not document.get("artifacts", [])

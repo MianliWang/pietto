@@ -43,6 +43,10 @@ REPRESENTATIONS = {
         "storage": {"kind": "arrow_timestamp_us"},
         "domain": {"kind": "timestamp"},
     },
+    "Instant": {
+        "storage": {"kind": "arrow_timestamp_us_utc"},
+        "domain": {"kind": "instant"},
+    },
 }
 FIELDS = (
     ("id", "Int", False),
@@ -57,7 +61,7 @@ HEADER = """shape Order:
     note: Text | None
     ok: Bool
     price: Float
-
+    id_key = unique(id)
 source orders: Order = duckdb.arrow("orders")
 """
 PROJECTION = """table result:
@@ -84,7 +88,7 @@ GROUPED = """query result(min_total: Int):
 """
 GROUPED_SQL = (
     'SELECT "c2" AS "note", "c3" AS "ok", count(*) AS "n", count("c2") AS "filled",'
-    ' CAST(sum("c1") AS BIGINT) AS "c1", min("c4") AS "low", max("c0") AS "high"'
+    ' CAST(sum("c1") AS BIGINT) AS "c1", min("c4") + 0e0 AS "low", max("c0") AS "high"'
     ' FROM temp.main."pietto_arrow_0"'
     ' GROUP BY "pietto_arrow_0"."c2", "pietto_arrow_0"."c3"'
     ' HAVING CAST(sum("pietto_arrow_0"."c1") AS BIGINT) >= CAST($1 AS BIGINT)'
@@ -92,12 +96,13 @@ GROUPED_SQL = (
 
 # GROUPED ordered by two aggregates and a key, each restated, then limited.
 ORDERED = (
-    GROUPED + "    order by:\n        c1 desc\n        low\n        note\n    limit 4\n"
+    GROUPED
+    + "    order by:\n        c1 desc\n        low\n        note\n        ok\n    limit 4\n"
 )
 ORDERED_SQL = GROUPED_SQL + (
-    ' ORDER BY CAST(sum("pietto_arrow_0"."c1") AS BIGINT) DESC NULLS FIRST,'
-    ' min("pietto_arrow_0"."c4") ASC NULLS LAST, "pietto_arrow_0"."c2" ASC NULLS LAST'
-    " LIMIT 4"
+    ' ORDER BY CAST(sum("pietto_arrow_0"."c1") AS BIGINT) DESC NULLS LAST,'
+    ' min("pietto_arrow_0"."c4") ASC NULLS LAST, "pietto_arrow_0"."c2" ASC NULLS LAST,'
+    ' "pietto_arrow_0"."c3" ASC NULLS LAST LIMIT 4'
 )
 # Parameters of the four types, first read in another order than declared and
 # one read twice, beside a signed literal, a null test and and, or and not.
@@ -131,7 +136,7 @@ TYPED_HEADER = """shape Event:
     at: Timestamp
     cost: Decimal(12, 2) | None
     big: Decimal(38, 10)
-
+    id_key = unique(id)
 source orders: Event = duckdb.arrow("orders")
 """
 
@@ -464,9 +469,10 @@ def fenced_ctes(document: dict[str, Any]) -> dict[str, bool]:
     """Each CTE of a staged statement, read from its tokens alone, and whether
     it is `AS MATERIALIZED (`. Asserts the route page's rules for multiple
     stages: a CTE that two or more later tokens read, a JOIN stage over one,
-    a stage that numbers its rows, and one that a `where` reads by a value of more
-    than 100 columns is fenced, and no other is; and a later token reads every column of
-    a stage, but in a stage of one column and in one that keeps its columns:
+    a stage that numbers its rows, and one that a condition, or an aggregate above a
+    JOIN, reads by values of more than 100 columns is fenced, and no other is; and a
+    later token reads every column of a stage, but in a stage of one column and in one
+    that keeps its columns:
     DISTINCT, an ordering by position, a set other than UNION ALL, VALUES."""
     sql = document["sql"].encode()
     tokens = [
@@ -493,29 +499,101 @@ def fenced_ctes(document: dict[str, Any]) -> dict[str, bool]:
         shared = reads[name] > 1 or joined and any(reads.get(t, 0) > 1 for t in inputs)
         if shared or any(t.startswith("row_number(") for t, _, _ in body):
             stored.add(name)
-    # The stage of a column, and the columns of the stored stages that its value reads.
-    held: dict[str, tuple[str, int]] = {}
+    # The stage of a column, and the columns of the stored stages that its value reads, in
+    # all and above the lowest JOIN; and the stages with a JOIN in what DuckDB inlines, with
+    # the columns that it compares.
+    held: dict[str, tuple[str, int, int]] = {}
+    over: dict[str, list[str]] = {}
 
-    def width(column: str) -> int:
-        stage, columns = held.get(column.split(".")[-1], ("", 1))
-        return 1 if stage in stored else columns
+    def width(column: str, above: bool) -> int:
+        stage, *columns = held.get(column.split(".")[-1], ("", 1, 1))
+        return 1 if stage in stored else columns[above]
 
-    for name, (_, body, _) in found.items():
-        where = (
-            [r for _, _, r in body].index("where")
-            if ("where" in {r for _, _, r in body})
-            else len(body)
+    # What stands before each label of a stage, and after the last: its FROM, its JOIN and
+    # its conditions, but no ORDER BY, whose keys DuckDB tests by no condition. A nested
+    # SELECT has labels of its own.
+    stages = {}
+    final = tokens[max(end for _, _, end in found.values()) + 1 :]
+    for name, body in [*((n, body) for n, (_, body, _) in found.items()), ("", final)]:
+        is_set = any(r == "set_operation" for _, _, r in body)
+        values: list[tuple[str, list[tuple[str, str, str]]]] = []
+        rest: list[tuple[str, str, str]] = []
+        depth = 0
+        # A sum over rows without a partner reads its value twice, which counts once.
+        body = [
+            token
+            for before, token in zip([("", "", ""), *body], body)
+            if before[0] != " IS NOT NULL THEN "
+        ]
+        for at, token in enumerate(body):
+            text, kind, role = token
+            if text == " ORDER BY " and not depth:
+                body = body[:at]
+                break
+            if kind == "syntax":
+                depth += text.count("(") - text.count(")")
+            if role == "label" and (is_set or not depth):
+                values.append((text, rest))
+                rest = []
+            else:
+                rest.append(token)
+        stages[name] = (is_set, body, values, rest)
+    # DuckDB has a condition to push down where a stage has a `where`, or where a JOIN tests
+    # anything but a column of the one side against one of the other.
+    pair = r'"l"\.\S+ (?:=|<>|<=?|>=?|IS NOT DISTINCT FROM) "r"\.\S+'
+    pair += "|" + pair.replace('"l"', '"_"').replace('"r"', '"l"').replace('"_"', '"r"')
+    filtered = False
+    for _, _, _, rest in stages.values():
+        syntax = "|".join(t for t, k, _ in rest if k == "syntax")
+        test = re.sub(pair, "", "".join(t for t, _, _ in rest).partition(" ON ")[2])
+        filtered |= " WHERE " in syntax or re.search(r'"[lr]"\.', test) is not None
+    for name, (is_set, body, values, rest) in stages.items():
+        roles = [r for _, _, r in body]
+        # DuckDB pushes no part of an aggregate into a set operation.
+        inputs = [t for t, _, r in body if r == "relation" and not is_set]
+        joins = [t for t in inputs if t in over and t not in stored]
+        compared = [t for below in joins for t in over[below]]
+        syntax = "|".join(t for t, k, _ in body if k == "syntax")
+        # An asof JOIN has a GROUP BY of its own.
+        grouped = "aggregate_open" in roles or (
+            " GROUP BY " in syntax and " JOIN " not in syntax
         )
-        tested = [t for t, _, r in body[where:] if r == "column"]
-        if sum(map(width, tested)) > max(100, 2 * len(tested)):
-            deep = {held[t.split(".")[-1]][0] for t in tested if width(t) > 1}
-            stored |= deep
-        columns = 0
-        for text, _, role in body[:where]:
-            if role == "column":
-                columns += width(text)
-            elif role == "label":
-                held[text], columns = (name, max(columns, 1)), 0
+        after = [t for t, _, r in rest if r == "column"]
+        # Each tested column, and whether it counts above the lowest JOIN alone.
+        tested: list[tuple[str, bool]] = []
+        if grouped:
+            columns = [t for t, _, r in body if r == "column"] + compared
+            tested = [(t, True) for t in columns]
+        else:
+            if filtered:
+                tested = [(t, False) for t in after]
+            if joins or len(inputs) > 1:
+                over[name] = compared + after
+        # DuckDB joins the relation that a value reads, such as that of an `any`, and tests
+        # what stands after its FROM or beside `in`. A list aggregates what stands before.
+        for _, value in [] if grouped or is_set else values:
+            inner = {t for t, _, r in value if r == "relation"}
+            listed = bool(inner)
+            for text, _, role in value:
+                listed &= role != "relation" and not text.endswith(" IN ")
+                if (
+                    role == "column"
+                    and held.get(text.split(".")[-1], ("",))[0] in inner
+                ):
+                    tested.append((text, listed))
+        if sum(width(*read) for read in tested) > max(100, 2 * len(tested)):
+            deep = [read[0] for read in tested if width(*read) > 1]
+            stored |= {held[t.split(".")[-1]][0] for t in deep}
+        for label, value in values:
+            # No condition on an aggregate goes below it, as one on a key does.
+            total = any(r == "aggregate_open" for _, _, r in value)
+            columns = [] if total else [t for t, _, r in value if r == "column"]
+            every = sum(width(t, False) for t in columns)
+            above = sum(width(t, True) for t in columns) if joins and not grouped else 1
+            # Each operand of a set operation has the labels of the first.
+            same = [held[label]] if label in held and held[label][0] == name else []
+            every = max(1, every, *(known[1] for known in same))
+            held[label] = (name, every, max(1, above, *(known[2] for known in same)))
     for name, (fenced, body, end) in found.items():
         assert fenced == (name in stored), (name, document["sql"])
         keeps = any(
@@ -524,7 +602,15 @@ def fenced_ctes(document: dict[str, Any]) -> dict[str, bool]:
             or "(VALUES " in t
             for t, _, r in body
         )
-        labels = {t for t, _, r in body if r == "label"}
+        # A column that a nested SELECT computes for its own stage is read there.
+        labels, depth = set(), 0
+        own = {t.split(".")[-1] for t, _, r in body if r == "column"}
+        for text, kind, role in body:
+            if kind == "syntax":
+                depth += text.count("(") - text.count(")")
+            elif (role, kind) == ("label", "identifier"):
+                if not depth or text not in own:
+                    labels.add(text)
         later = {t.split(".")[-1] for t, _, r in tokens[end:] if r == "column"}
         assert keeps or len(labels) < 2 or labels <= later, (name, document["sql"])
     return {name: fenced for name, (fenced, _, _) in found.items()}
@@ -535,7 +621,7 @@ _ASOF = re.compile(
     r" ASOF (INNER|LEFT) JOIN \(SELECT DISTINCT (.*?)"
     r' FROM ((?:temp\.main\.)?"[^"]+")(?: AS "x")? INNER JOIN \(SELECT (.*?)'
     rf'max\(({_NAME})\) AS "hi" FROM (.*?) WHERE ((?:{_NAME} IS NOT NULL(?: AND )?)+)'
-    r'(?: GROUP BY (.*?))?\) AS "lb" ON (.*?)\) AS "m" ON (.*?)'
+    r'((?:\(.*?\)(?: AND )?)*)(?: GROUP BY (.*?))?\) AS "lb" ON (.*?)\) AS "m" ON (.*?)'
     rf' \1 JOIN \3(?: AS "r")? ON ((?:{_NAME} = {_NAME}(?: AND )?)+)'
 )
 
@@ -546,7 +632,8 @@ def asof_joins(document: dict[str, Any]) -> int:
     DISTINCT keys and time of the joined capture, each bounded by `"lb"` (`=`
     its key, `<=` the latest earlier time), which reads the earlier rows again
     (the FROM relation and the JOINs before, or in stages the earlier input,
-    as `"e"`), whose reads each skip NULL and group by the keys; the ASOF `ON`
+    as `"e"`), whose reads each skip NULL and group by the keys, and with a WHERE of
+    the statement its tests of these rows; the ASOF `ON`
     tests each column of `"m"` once, its time by `>=` or `<=`; the JOIN back,
     of the same kind and capture, tests each with `=` against the joined field
     that `"m"` reads."""
@@ -554,7 +641,11 @@ def asof_joins(document: dict[str, Any]) -> int:
     found = list(_ASOF.finditer(sql))
     assert len(found) == sql.count(" ASOF "), sql
     for match in found:
-        _, m, _, keys, time, rows, nulls, group, bound, on, back = match.groups()
+        _, m, _, keys, time, rows, nulls, tests, group, bound, on, back = match.groups()
+        assert nulls.endswith(" AND ") == bool(tests), sql
+        nulls = nulls.removesuffix(" AND ")
+        for test in tests[1:-1].split(") AND ("):
+            assert test in sql[match.end() :].partition(" WHERE ")[2], sql
         before = sql[: match.start()].rsplit(" FROM ", 1)[-1]
         assert rows == before.replace(' AS "l"', ' AS "e"'), sql
         reads = [item.rsplit(" AS ", 1) for item in m.split(", ")]

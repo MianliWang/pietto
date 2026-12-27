@@ -1,0 +1,20 @@
+from "binding.pietto" import source orders
+
+query running:
+    from orders
+    let ranked = window(partition by o_custkey order by o_orderpriority)
+    let dated = window(partition by o_custkey order by o_orderdate)
+    select:
+        o_custkey
+        low = min(o_totalprice) window ranked
+        high = max(o_totalprice) window ranked
+        least = min(o_shippriority) window ranked
+        most = max(o_shippriority) window ranked
+        first_low = min(o_totalprice) window dated
+        first_high = max(o_totalprice) window dated
+
+query xties:
+    from running
+    group by least, most
+    select least, most, spread = sum(high - low), dated = sum(first_high - first_low)
+    order by least, most

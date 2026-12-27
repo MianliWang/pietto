@@ -32,6 +32,8 @@ from _pietto_harness_conformance_compare import (
     api_frames,
     bundle_digest,
     diff,
+    evidence,
+    holders,
     judge,
     masked_digest,
     outcome,
@@ -492,7 +494,8 @@ def compare_cells(
     (``companions``) that only the anchor run changed, since the refusal opens no file, its
     other parts compared; the verdict names those cells (``refused_by_admission``). The
     verdict's ``outcomes`` are this run's records and masked stdout digests, an ``against``
-    for the other platforms. ``moved`` is ``run_cell``'s."""
+    for the other platforms; without ``against`` the record of a cell that a row holds also has
+    the row's evidence (``compare.evidence``). ``moved`` is ``run_cell``'s."""
 
     runtime, extras = probe(python)
     if not extras and any(corpus.argv(i)[0] == "exec" for i in ids):
@@ -514,6 +517,7 @@ def compare_cells(
             )
     stored = {ident: row["masked_sha256"] for ident, row in corpus.masks.items()}
     nothing = lambda digest: None  # noqa: E731
+    held = holders(register.get("row", []), ids) if against is None else {}
     records, masks, refused = {}, {}, []
 
     def one(item: tuple[int, str]):
@@ -521,6 +525,16 @@ def compare_cells(
         current, blobs = run_cell(corpus, python, ident, work / str(n), moved=moved)
         records[ident] = current
         stdout = blobs.get(current["stdout"]["sha256"])
+        if ident in held:  # in the record, so that ``changed`` has it from a stored run
+            current |= evidence(held[ident], current, blobs)
+            # A build that is not the release recipe's: that route refuses its cells by design,
+            # so they show nothing of their rows.
+            if (
+                stdout
+                and corpus.argv(ident)[0] == "exec"
+                and ADMISSION[3].encode() in stdout
+            ):
+                current["misfits"] = []
         # A bundle of the reference release has another format: its other frames are compared.
         masks[ident] = masked_digest(stdout) or bundle_digest(stdout)
         if against is None:
@@ -547,7 +561,7 @@ def compare_cells(
     else:
         findings = dict(map(one, enumerate(ids)))
     between = "anchor~current" if against is None else "linux~platform"
-    verdict = judge(register, between, all_ids, findings)
+    verdict = judge(register, between, all_ids, findings, records)
     verdict["seconds"] = round(time.monotonic() - started, 1)
     if refused:
         verdict["refused_by_admission"] = sorted(refused, key=utf8)

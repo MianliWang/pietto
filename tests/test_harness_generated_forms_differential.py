@@ -2,8 +2,8 @@
 
 The campaign of tests/_pietto_harness_generated_forms_differential.py runs only
 explicitly, under the engine slots, against owned PostgreSQL and MySQL
-containers and, for the decimal profile, DuckDB in process. These tests open no database and need no Docker: they keep the
-registered corpus, the domains of its rows, the SQL that loads them, which
+containers and, for the decimal and time profiles, DuckDB in process. These tests
+open no database and need no Docker: they keep the registered corpus, the domains of its rows, the SQL that loads them, which
 row orders the language promises, and that the comparison reports each kind
 of disagreement, holds each result to the generator's oracle and accepts
 what the language leaves to the target.
@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import replace
-from datetime import date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 import json
 import math
@@ -24,6 +24,7 @@ import sys
 import time
 import types
 
+import _pietto_harness_engine_oracle as engines
 import _pietto_harness_generated_forms as forms
 import _pietto_harness_generated_forms_differential as diff
 import pytest
@@ -76,6 +77,7 @@ def both(pg, my=None):
 def test_registered_corpus_is_the_same_on_every_python() -> None:
     assert diff.corpus_digest(diff.SEEDS) == diff.CORPUS_SHA256
     assert diff.corpus_digest(diff.SEEDS, forms.DECIMAL) == diff.DECIMAL_SHA256
+    assert diff.corpus_digest(diff.SEEDS, forms.TIME) == diff.TIME_SHA256
 
 
 def test_rows_keep_the_contract_domains() -> None:
@@ -93,7 +95,7 @@ def test_rows_keep_the_contract_domains() -> None:
     cases = [
         forms.generate(seed, profile)
         for seed in diff.SEEDS
-        for profile in (diff.PROFILE, forms.DECIMAL)
+        for profile in (diff.PROFILE, forms.DECIMAL, forms.TIME)
     ]
     for current in cases:
         for source in ("t", "u"):
@@ -142,6 +144,37 @@ def test_a_decimal_keeps_its_digits_in_every_storage() -> None:
     assert encoded[0] != encoded[1]
 
 
+def test_an_instant_is_loaded_in_utc_and_a_duration_keeps_its_microseconds() -> None:
+    at = datetime(2024, 3, 10, 7, tzinfo=UTC)
+    zoned = "TIMESTAMPTZ '2024-03-10 07:00:00+00:00'"
+    assert diff._literal(at, "postgres") == zoned
+    assert diff._literal(at, "mysql") == "TIMESTAMP '2024-03-10 07:00:00'"
+    assert diff.encode(timedelta(days=-1, microseconds=1)) == {
+        "microseconds": 1 - 86_400_000_000
+    }
+    # A Timestamp and an Instant of one text are two results.
+    assert diff.encode(at) != diff.encode(at.replace(tzinfo=None))
+
+
+def test_python_answers_the_time_profile() -> None:
+    """Each registered case accepts Python's own rows and refuses others."""
+    refused = 0
+    for seed in forms.TIME_SEEDS:
+        current = forms.generate(seed, forms.TIME)
+        answers = engines.answers(
+            current, diff.rows(current, "t"), diff.rows(current, "u")
+        )
+        given = [[diff.encode(value) for value in row] for row in answers]
+        given = given[: current.limit]
+        assert diff.against_python(current, both(seen(given))) == []
+        if given:
+            missing = both(seen(given), seen(given[1:]))
+            (problem,) = diff.against_python(current, missing)
+            assert problem.startswith("mysql: ")
+            refused += 1
+    assert refused > 60
+
+
 def test_comparison_holds_every_target_to_the_first() -> None:
     rows, other = seen([[1], [2]]), seen([[1], [3]])
     third = {"postgres": rows, "mysql": rows, "duckdb": other}
@@ -150,8 +183,11 @@ def test_comparison_holds_every_target_to_the_first() -> None:
     assert diff.compare(case(), third | {"duckdb": rows}) == []
 
 
-def test_duckdb_says_whether_an_unknown_column_can_be_null() -> None:
-    """Only where Nullability v1 says nothing, and it then holds no NULL."""
+def test_duckdb_says_whether_an_unknown_column_can_be_null(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only where the oracle says nothing, and it then holds no NULL."""
+    monkeypatch.setattr(diff.forms, "typed", lambda *_: ("Int", diff.forms.UNKNOWN))
     unknown = case(items=(("v", ("arith", "+", ("field", "id"), ("field", "id"))),))
     nullable = seen([[2]], schema=(("v", "int64", True),))
     proved = seen([[2]], schema=(("v", "int64", False),))
@@ -160,6 +196,7 @@ def test_duckdb_says_whether_an_unknown_column_can_be_null() -> None:
     assert diff.compare(unknown, both(nullable, proved))
     null = seen([[None]], schema=(("v", "int64", False),))
     assert diff.compare(unknown, observed | {"duckdb": null})
+    monkeypatch.undo()
     declared = replace(unknown, items=(("v", ("field", "id")),))
     assert diff.compare(declared, both(proved) | {"duckdb": nullable})
 
@@ -188,10 +225,15 @@ def test_full_width_columns_hold_their_contract() -> None:
     domain that the emission contract states for it."""
     columns = {
         kind: [diff._column(kind, target) for target in diff.TARGETS]
-        for kind in ("Int64", "Int32", "Text(1000)", "Timestamp", "Decimal(12, 2)")
+        for kind in (
+            *("Int64", "Int32", "IntU64", "IntYear"),
+            *("Text(1000)", "Timestamp", "Decimal(12, 2)"),
+        )
     }
     assert columns["Int64"] == ["BIGINT", "BIGINT"]
     assert columns["Int32"] == ["INTEGER", "INT"]
+    assert columns["IntU64"] == ["BIGINT", "BIGINT UNSIGNED"]
+    assert columns["IntYear"] == ["BIGINT", "YEAR"]
     assert columns["Text(1000)"][1].startswith("VARCHAR(1000) CHARACTER SET utf8mb4")
     assert columns["Timestamp"] == ["TIMESTAMP(6)", "DATETIME(6)"]
     assert columns["Decimal(12, 2)"] == ["NUMERIC(12, 2)", "DECIMAL(12, 2)"]

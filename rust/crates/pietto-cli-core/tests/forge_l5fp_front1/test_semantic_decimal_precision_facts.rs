@@ -24,12 +24,14 @@ fn check_aggregates(source: &str, path: &str, connector: &str, relation: &str, k
     let (ast, script, semantic, ir) = &compiled;
     let model = &semantic.model;
     let schema = &model.relation_row_schemas[&relation_key(ast, *script, relation)];
+    // An average of no rows is None, a sum is 0.
     for name in names {
         assert_eq!(schema.fields[name].resolved_type.name, "Decimal");
-        assert_eq!(
-            schema.fields[name].nullability,
-            EffectiveNullability::Nullable
-        );
+        let nullability = match name {
+            "average" => EffectiveNullability::Nullable,
+            _ => EffectiveNullability::NonNull,
+        };
+        assert_eq!(schema.fields[name].nullability, nullability, "{name}");
     }
     assert_eq!(schema.fields[known].resolved_type.name, "Int");
     assert_eq!(
@@ -37,11 +39,12 @@ fn check_aggregates(source: &str, path: &str, connector: &str, relation: &str, k
         EffectiveNullability::NonNull
     );
 
-    // The digits of each aggregate and of its argument: a sum has 19 more, at most 38.
+    // The digits of each aggregate and of its argument: a sum has 19 more, at most 38; an average
+    // keeps at least 12 of them behind the point.
     let digits = |precision, scale| Some(DecimalType { precision, scale });
     for (name, result, argument) in [
         ("total", digits(31, 2), digits(12, 2)),
-        ("average", None, digits(15, 4)),
+        ("average", digits(23, 12), digits(15, 4)),
         ("decimal_int_total", digits(38, 2), digits(22, 2)),
         (known, None, digits(15, 4)),
     ] {
@@ -66,7 +69,11 @@ fn check_aggregates(source: &str, path: &str, connector: &str, relation: &str, k
     };
     for name in names {
         assert_eq!(ir_field(name).type_ref.canonical_name, "Decimal");
-        assert_eq!(ir_field(name).type_ref.nullability, NullabilityIR::Nullable);
+        let nullability = match name {
+            "average" => NullabilityIR::Nullable,
+            _ => NullabilityIR::NonNull,
+        };
+        assert_eq!(ir_field(name).type_ref.nullability, nullability, "{name}");
     }
     assert_eq!(ir_field(known).type_ref.canonical_name, "Int");
     assert_eq!(ir_field(known).type_ref.nullability, NullabilityIR::NonNull);
@@ -87,10 +94,13 @@ fn check_aggregates(source: &str, path: &str, connector: &str, relation: &str, k
     let (dialect, total) = if connector == "postgres.table" {
         (
             "postgresql",
-            "CAST(SUM(\"price\") AS pg_catalog.numeric(31, 2)) AS \"total\"",
+            "CAST(COALESCE(SUM(\"price\"), 0) AS pg_catalog.numeric(31, 2)) AS \"total\"",
         )
     } else {
-        ("mysql", "CAST(SUM(`price`) AS DECIMAL(31, 2)) AS `total`")
+        (
+            "mysql",
+            "CAST(COALESCE(SUM(`price`), 0) AS DECIMAL(31, 2)) AS `total`",
+        )
     };
     assert!(text.join("\n").contains(total), "{text:?}");
     let (documents, _) = public_documents(path, dialect, &compiled, &sql, &semantic.diagnostics);

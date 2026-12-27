@@ -19,7 +19,7 @@ use pietto_diag::errors::{Diagnostic, Severity, SourceLocation};
 
 use crate::_builtin_shadows::ShadowScope;
 use crate::py::FromClauseOrJoinClauseOrAnyExpr as Occurrence;
-use crate::semantic::existence_generators::{AnyUseInfo, AnyValueInfo};
+use crate::semantic::existence_generators::{AnyUseInfo, AnyValueInfo, written_binding};
 use crate::semantic::joins::JoinStructure;
 use crate::semantic::model::{
     AnyFieldReadInfo, AnyValueSemanticInfo, EffectiveNullability, LetScopeSemanticInfo,
@@ -175,8 +175,8 @@ pub fn resolve_any_inputs(
 /// py: `semantic/any_values.py:109` — validate every occurrence; only
 /// completely checked bodies acquire facts.
 ///
-/// `any_binders` (`existence_generators.any_binders`) lets a diagnostic name
-/// the binder of an `any` before a later JOIN as written; `errors` locates
+/// `any_binders` gives the written names of the rows that an `any` before
+/// a later JOIN binds, for shadowing and diagnostics; `errors` locates
 /// the errors reported before. `expression_value_types` receives each
 /// body's types (Python updates the dict it is given); `shadows` is the
 /// caller's `builtin_shadows` scope.
@@ -333,16 +333,18 @@ impl Checker<'_> {
             };
             let on = ast.kind(item.context) == NodeKind::JoinOnClause;
             let prefix = item.join_prefix_count;
-            let row = if on {
+            let (row, hidden) = if on {
                 // `rows.on[prefix - 1]`: Python counts a negative index from the end.
                 let index = if prefix >= 1 {
                     usize::try_from(prefix - 1).expect("an index")
                 } else {
                     rows.on.len() - usize::try_from(1 - prefix).expect("an index")
                 };
-                rows.on[index].clone()
+                // A lowered outer ANY hides an earlier input of its written name.
+                let binding = &ast.get(join_clauses[index]).target_binding_name;
+                (&rows.on[index], self.any_binders.get(binding))
             } else {
-                rows.tail.clone()
+                (&rows.tail, None)
             };
             let mut inputs = Vec::new();
             for input in &structure.inputs {
@@ -351,7 +353,7 @@ impl Checker<'_> {
                 } else {
                     input.visible
                 };
-                if !visible {
+                if !visible || Some(&input.binding) == hidden {
                     continue;
                 }
                 let mark = format!("{}.", input.binding);
@@ -429,7 +431,7 @@ impl Checker<'_> {
         let node = ast.get(expression).clone();
         let mut visible: Vec<Input> = outer
             .into_iter()
-            .filter(|input| input.2 != node.binding_name)
+            .filter(|input| written_binding(&input.2, self.any_binders) != node.binding_name)
             .collect();
         if let Some(target) = &target {
             visible.push((
@@ -556,7 +558,7 @@ impl Checker<'_> {
         // by the existing LET pass. Do not duplicate their already owned failures.
         let predicate_location = _location(&predicate_span);
         let expansion: Vec<Arc<Diagnostic>> =
-            let_expansion_diagnostics(ast, &owner, &body.let_types, &[node.predicate])
+            let_expansion_diagnostics(ast, &owner, &body.let_types, &[node.predicate], true)
                 .into_iter()
                 .filter(|diagnostic| diagnostic.location == predicate_location)
                 .collect();
@@ -816,15 +818,16 @@ impl Checker<'_> {
             if unavailable {
                 return;
             }
-            let kind = if candidates.is_empty() {
-                "Unknown or unavailable"
-            } else {
-                "Ambiguous"
-            };
+            let names: Vec<String> = (candidates.iter())
+                .map(|input| {
+                    let written = written_binding(&input.2, self.any_binders);
+                    format!("{written}.{name}")
+                })
+                .collect();
             self.diagnostics.push(_diagnostic(
                 span_of(ast, node.raw()),
                 "PIE-S2102",
-                &format!("{kind} field in ANY predicate: {spelling}"),
+                &unread_field_message(&spelling, &names),
             ));
             return;
         }
@@ -871,6 +874,19 @@ impl Checker<'_> {
         if occurrence != Occurrence::AnyExpr(body.expression) {
             body.captures.push(read_info);
         }
+    }
+}
+
+/// Why the field that `spelling` writes is not read; `names` are those that it may mean.
+#[must_use]
+pub fn unread_field_message(spelling: &str, names: &[String]) -> String {
+    if names.is_empty() {
+        format!("Unknown or unavailable field in ANY predicate: {spelling}")
+    } else {
+        format!(
+            "Ambiguous field in ANY predicate: {spelling}; write {}",
+            crate::semantic::joins::_or_names(names)
+        )
     }
 }
 

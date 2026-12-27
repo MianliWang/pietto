@@ -50,6 +50,9 @@ SAVED = frozenset(
 PRODUCER = frozenset({"compile_query", "load_bundle"})
 NO_SHAPE = frozenset(
     {
+        # A rule selects no collection, and its rows are flat.
+        "check",
+        "compile_checks",
         "create_reference_sink",
         "create_workspace",
         "open_workspace",

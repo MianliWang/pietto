@@ -5,6 +5,7 @@
 //!   time by its offset from UTC.
 //!
 //! DATE '...' and TIMESTAMP '...' have neither fault.
+// server fault: time-literals-compared-as-texts
 
 #![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
@@ -40,7 +41,13 @@ pub fn spellings(relation: &RelationIR) -> Spellings {
         let Some((value, others)) = operands.split_first() else {
             continue;
         };
-        for (literal, beside) in (others.iter()).flat_map(|other| [(value, other), (other, value)])
+        // Two texts beside one time both have its type.
+        let typed = match value {
+            ExpressionIR::LiteralIR(_) => others.iter().find(|other| is_time(other)),
+            _ => None,
+        }
+        .unwrap_or(value);
+        for (literal, beside) in (others.iter()).flat_map(|other| [(value, other), (other, typed)])
         {
             let ExpressionIR::LiteralIR(literal) = literal else {
                 continue;
@@ -59,6 +66,11 @@ pub fn spellings(relation: &RelationIR) -> Spellings {
         }
     }
     found
+}
+
+/// Whether a value is a `Date` or a `Timestamp`.
+pub fn is_time(value: &ExpressionIR) -> bool {
+    matches!(_builtin_type_name(value), Some("Date" | "Timestamp"))
 }
 
 /// The length of a text that writes a value of `kind` in full: a date, or a date and a time with

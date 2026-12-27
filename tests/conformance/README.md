@@ -25,7 +25,9 @@ read the files here.
   that comparison skips. An exec cell runs only in an install with the
   `execute-duckdb` extra. The version the install prints (`pietto
   --version`, the LSP `serverInfo`) is compared as `0.2.3`'s, a masked
-  difference that only a `MASKED` row naming `producer.version` passes.
+  difference that only a `MASKED` row naming `producer.version` passes. The capabilities that the LSP
+  `initialize` answer advertises since `0.2.3` are taken out for the comparison, a
+  masked difference named `initialize.capabilities`.
 - `masks.jsonl`: for each of the 580 cells that print a query bundle, the digest
   of the reference release's stdout with its four `bundle.*` frames empty. The
   release's bundles have another format, so no install prints the same frames;
@@ -37,3 +39,24 @@ read the files here.
   its selectors, so a row whose match set moves, or that matches a cell that
   no longer differs, fails; a row with no cells names its reproducer
   instead, a test node or a script in the tree, which the loader checks.
+  `tests/_pietto_harness_conformance_shows.py` says what the cells of each row
+  show, and a cell that shows something else fails too
+  ([development](../../docs/development.md#native-validation)).
+- `sum-outcomes.json` binds the three sum rows to the expected process
+  outcome of each input. A non-null field elsewhere in a result, a
+  different default in SQL, or a failed read after a valid schema can
+  all match a row's text pattern. The comparator also checks the exit,
+  both streams and file changes with the pack's
+  `pietto-conformance-outcome-1` digest.
+
+  To review these outcomes, first reproduce the anchor bytes. Derive
+  `explain` with the reference implementation's aggregate and window
+  sum types set to non-null, including all dependent fields. Keep its
+  other types and warnings. For SQL, give a possibly empty sum a typed
+  zero and omit null ordering on sum keys. Retain the separate integer,
+  date and percentile changes in the overlapping rows. For execution,
+  use the original tables and calls. Make the sum field required, replace
+  missing sums by zero, evaluate group filters again and account for the
+  resulting batch sizes. Retain the existing errors and file effects.
+  Verify those predictions against the release build. Never regenerate
+  this reference from the build under test.

@@ -9,7 +9,11 @@ from pathlib import Path
 import pytest
 
 from _pietto_cli_public import project, run
-from _pietto_semantic_expressions import Diagnostic, diagnostics
+from _pietto_semantic_expressions import (
+    Diagnostic,
+    diagnostics,
+    project_diagnostics,
+)
 from _pietto_semantic_joins import left_join_warning
 
 _SHAPES = """shape Order:
@@ -83,9 +87,14 @@ def _located(source: str, diagnostics: tuple[Diagnostic, ...]) -> list[tuple]:
 
 
 def _check(body: str, mode: str | None = None) -> list[tuple]:
+    """The diagnostics of a file of `body`; a project of it gives them too, in source order."""
     source = _SHAPES + body
     options = () if mode is None else ("--check-mode", mode)
-    return _located(source, diagnostics(source, *options))
+    found = diagnostics(source, *options)
+    assert project_diagnostics(source) == tuple(
+        sorted(found, key=lambda item: item.location[:2])
+    )
+    return _located(source, found)
 
 
 @pytest.mark.parametrize("mode", [None, "loose", "checked", "strict"])
@@ -119,6 +128,38 @@ def test_each_left_join_target_is_reported_once_at_its_first_rejecting_test() ->
     assert _check(body) == [
         ("PIE-S2383", "warning", "r.name == o.status", left_join_warning("r.name")),
         ("PIE-S2383", "warning", "r.name == o.status", left_join_warning("o.status")),
+    ]
+
+
+def test_a_self_join_warns_for_the_input_that_a_test_reads() -> None:
+    joined = (
+        "    from orders\n"
+        "    let other = orders\n"
+        "    left join other on other.id == orders.customer_id\n"
+        "    where {}.amount > 0\n"
+        "    select id = orders.id\n"
+    )
+
+    assert _check(_query("kept", joined.format("orders"))) == []
+    assert _check(_query("dropped", joined.format("other"))) == [
+        (
+            "PIE-S2383",
+            "warning",
+            "other.amount > 0",
+            left_join_warning("other.amount"),
+        )
+    ]
+
+
+def test_an_any_filter_beside_the_test_does_not_silence_it() -> None:
+    body = _query(
+        "both",
+        _LEFT_O + "    where any(x.customer_id == o.customer_id for x in orders) and "
+        "o.amount > 1\n    select customer_id = customers.id\n",
+    )
+
+    assert _check(body) == [
+        ("PIE-S2383", "warning", "o.amount > 1", left_join_warning("o.amount"))
     ]
 
 
@@ -166,7 +207,7 @@ def test_project_left_join_warnings_match_the_file_in_source_order(
     assert checked.code == 0 and checked.err.count(b"PIE-S2383") == 3
 
 
-def test_project_left_join_warning_requires_a_rejecting_where_on_one_target(
+def test_project_left_join_warning_requires_a_rejecting_where(
     tmp_path: Path,
 ) -> None:
     source = (
@@ -184,13 +225,6 @@ def test_project_left_join_warning_requires_a_rejecting_where_on_one_target(
                 (
                     "matched",
                     _LEFT_O.replace("left join", "inner join") + "    where o.id > 0\n",
-                ),
-                (
-                    "multiple",
-                    _LEFT_O
-                    + "    let r = regions\n"
-                    + "    left join r on customers.region_id == r.id\n"
-                    + "    where o.id > 0 and r.id > 1\n",
                 ),
             )
         )
@@ -525,7 +559,8 @@ def test_a_where_test_of_an_asof_left_join_target_names_the_asof_remedies(
     )
     root = project(tmp_path, {"main.pietto": source})
     checked = run("check", "--project", root, "--format", "json")
-    assert (checked.code, checked.codes) == (0, [])
+    assert (checked.code, checked.codes) == (0, ["PIE-S2383"])
+    assert project_diagnostics(source) == diagnostics(source)
     assert [
         (item.code, item.severity, item.message) for item in diagnostics(source)
     ] == [

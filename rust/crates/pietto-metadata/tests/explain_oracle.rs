@@ -111,7 +111,11 @@ fn explain_metadata_matches_the_oracle() {
             .expect("a Script root");
         let ir = dec_ScriptIR(&irs[&id]);
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let semantic = pietto_semantic::semantic::analyzer::analyze(&mut ast, script, None);
+            let mut semantic = pietto_semantic::semantic::analyzer::analyze(&mut ast, script, None);
+            // The tie rule came after the oracle: a file that only it refuses has its metadata.
+            std::sync::Arc::make_mut(&mut semantic)
+                .diagnostics
+                .retain(|found| found.code != "PIE-S2389");
             (semantic.script.unwrap_or(script), semantic)
         }));
         let Ok((script, semantic)) = outcome else {

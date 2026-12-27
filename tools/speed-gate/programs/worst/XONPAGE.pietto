@@ -1,0 +1,14 @@
+from "binding.pietto" import source users, source events
+
+query spent:
+    from users
+    left join events on events.user_id == users.user_id
+    let paid = amount_cents if kind == "buy" else None
+    group by users.user_id, country
+    select users.user_id, country, n = count(paid), total = sum(paid)
+
+query xonpage:
+    from spent
+    select user_id, country, n, total
+    order by user_id
+    limit 10

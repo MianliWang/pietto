@@ -94,6 +94,7 @@ fn order_item(
         expression: expression.unwrap_or_else(|| field("id")),
         direction,
         direction_is_explicit: explicit,
+        nulls_first: false,
         span: span(),
     }
 }
@@ -167,6 +168,7 @@ fn test_window_ir_carrier_fields_frozen_slots_equality_and_hashing_are_exact() {
         expression: _,
         direction: _,
         direction_is_explicit: _,
+        nulls_first: _,
         span: _,
     } = order_item(None, OrderDirectionIR::Asc, false);
     let WindowSpecIR {

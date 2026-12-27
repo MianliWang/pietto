@@ -1,0 +1,16 @@
+from "binding.pietto" import source lineitem
+
+query numbered:
+    from lineitem
+    select:
+        l_partkey
+        l_quantity
+        place = row_number() window(partition by l_partkey order by l_orderkey, l_linenumber)
+
+query xunread:
+    from numbered
+    where numbered.l_quantity > 45
+    group by l_partkey
+    select l_partkey, n = count()
+    order by l_partkey
+    limit 10

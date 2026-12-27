@@ -23,12 +23,13 @@ use pietto_drivers::Value as Sql;
 use pietto_drivers::sqlite::{AuthCall, Config, Connection};
 use pietto_emit::_project::forge_hooks::{Patch, patch};
 use pietto_exec::_project::project_duckdb_result::nbytes;
+use pietto_exec::_project::project_premise_verification::{FailedPremise, PremiseSubject};
 use pietto_execution::execution::_access::{ExecutionLimits, PostgresAccess, SQLiteFileInput};
 use pietto_execution::execution::_errors::{AttemptFailed, ExecutionError, RequestRejected};
 use pietto_execution::execution::_handle::{ResultHandle, execute};
 use pietto_execution::execution::_query::{CompiledQuery, Template, compile_query};
 use pietto_execution::execution::_sqlite::{
-    AttemptState, SQLiteAttempt, SQLiteTemplate, execution_facts,
+    AttemptState, SQLiteAttempt, SQLiteExecutionFacts, SQLiteTemplate, ViewReads, execution_facts,
 };
 use pietto_execution::py::{Instance, Value};
 use pietto_project_base::_project::project_compiled_schema::{VERSIONS, Value as CompiledValue};
@@ -90,7 +91,7 @@ const GROUPED_COLUMNS: &[(&str, &str, bool)] = &[
     ("n", "int64", false),
     ("d", "int64", false),
     ("a", "double", true),
-    ("s", "int64", true),
+    ("s", "int64", false),
     ("low", "double", true),
 ];
 const JOINED_COLUMNS: &[(&str, &str, bool)] = &[("id", "int64", false), ("name", "string", true)];
@@ -104,7 +105,7 @@ const HEADER: &str = "shape Order:
     note: Text | None
     ok: Bool
     price: Float
-
+    id_key = unique(id)
 source orders: Order = sqlite.table(\"orders\")
 ";
 const CUSTOMER_HEADER: &str = "
@@ -369,6 +370,7 @@ impl Call {
             &self.isolation,
             &self.values,
             &self.parameters,
+            &Value::None,
             supported(),
         )
     }
@@ -539,9 +541,6 @@ fn size(path: &Path) -> i64 {
     i64::try_from(std::fs::metadata(path).expect("stat").len()).expect("size")
 }
 
-/// A source's unique keys: field positions and whether NULLs are distinct.
-type Keys = Vec<(Vec<i64>, bool)>;
-
 /// An edit of the default limits.
 type LimitsEdit = Box<dyn Fn(&mut ExecutionLimits)>;
 
@@ -612,6 +611,7 @@ fn test_a_forged_template_or_another_code_identity_is_refused() {
         _package_root: query._package_root,
         _inputs: None,
         _bundled: Default::default(),
+        _bundle: Default::default(),
     };
     let x = Path::new("x.db");
     assert!(Call::good(&query, x).run().is_ok(), "the genuine template");
@@ -619,6 +619,22 @@ fn test_a_forged_template_or_another_code_identity_is_refused() {
         refusal(Call::good(&Arc::new(forged), x).run()),
         pair("PIE-R1005", "code_identity_mismatch")
     );
+}
+
+/// Each table that the attempt checks: its fields, then its keys.
+fn checked(facts: &SQLiteExecutionFacts) -> Vec<String> {
+    (facts.sources.iter())
+        .map(|source| {
+            let columns: Vec<&str> = source.fields.iter().map(|f| f.column.as_str()).collect();
+            let keys: Vec<String> = (source.keys.iter())
+                .map(|key| {
+                    let key: Vec<&str> = key.iter().map(|&at| columns[at]).collect();
+                    format!(" unique({})", key.join(", "))
+                })
+                .collect();
+            format!("{}({}){}", source.name, columns.join(", "), keys.concat())
+        })
+        .collect()
 }
 
 /// tests/test_execution_api_sqlite_file.py::test_compile_query_compiles_a_join
@@ -637,14 +653,8 @@ fn test_compile_query_compiles_a_join() {
     let sql: &[u8] = b"\"sql\":\"SELECT `s0`.`id` AS `id`, `s1`.`name` AS `name` FROM";
     assert!(emission.windows(sql.len()).any(|window| window == sql));
     let facts = execution_facts(&query._template).unwrap_or_else(|_| panic!("facts"));
-    let sources: Vec<(&str, Keys)> = (facts.sources.iter())
-        .map(|source| (source.name.as_str(), source.keys.clone()))
-        .collect();
-    assert_eq!(
-        sources,
-        [("orders", vec![]), ("customers", vec![(vec![0], true)])]
-    );
-    assert_eq!((facts.joined, facts.aggregated), (true, false));
+    assert_eq!(checked(&facts), ["orders(id)", "customers(id, name)"]);
+    assert!(facts.joined);
     // Defence 9 refuses a JOIN as any query, before any file (Windows CI).
     let missing = tmp.join("absent.db");
     let _build = measured_build();
@@ -664,7 +674,7 @@ fn test_compile_query_compiles_a_join() {
         );
     }
     assert!(!missing.exists());
-    // The authorizer allows each source's contract columns, and nothing else.
+    // The authorizer allows the columns that the statement reads, and nothing else.
     let limits = ExecutionLimits::default()
         .verified()
         .unwrap_or_else(|_| panic!("limits"));
@@ -678,15 +688,16 @@ fn test_compile_query_compiles_a_join() {
         inner: None,
     };
     let allowed = [
-        call(read, "orders", Some("note"), Some("main")),
-        call(read, "customers", Some("rate"), Some("main")),
+        call(read, "orders", Some("id"), Some("main")),
+        call(read, "customers", Some("name"), Some("main")),
         call(read, "customers", Some(""), Some("main")),
         call(pragma, "table_list", Some("customers"), None),
         call(pragma, "integrity_check", Some("orders"), None),
     ];
     let denied = [
-        call(read, "customers", Some("note"), Some("main")),
-        call(read, "orders", Some("rate"), Some("main")),
+        call(read, "customers", Some("rate"), Some("main")),
+        call(read, "orders", Some("name"), Some("main")),
+        call(read, "orders", Some("note"), Some("main")),
         call(read, "spare", Some("id"), Some("main")),
         call(pragma, "table_list", Some("spare"), None),
     ];
@@ -745,6 +756,37 @@ fn test_compile_query_compiles_a_join() {
             &function(name, None)
         ));
     }
+    // The read of a view's rows stays within the names that its walk gave.
+    locked(&attempt.state).view = Some(ViewReads {
+        walked: true,
+        tables: ["stored".to_owned()].into(),
+        functions: ["sum".to_owned()].into(),
+        ..ViewReads::default()
+    });
+    // A table of the copy that holds the rows of a view below it.
+    locked(&attempt.state).shared = ["pietto_0".to_owned()].into();
+    let inner = Some("orders");
+    for (allows, c) in [
+        (true, call(read, "Stored", Some("any"), Some("main"))),
+        (true, call(read, "cte", Some(""), None)),
+        (true, call(read, "pietto_0", Some("c0"), Some("main"))),
+        (true, function("sum", inner)),
+        (false, function("pietto_0", inner)),
+        (false, call(read, "orders", Some("id"), Some("main"))),
+        (false, call(read, "stored", Some("any"), None)),
+        (false, call(pragma, "table_list", Some("orders"), None)),
+        (false, function("length", inner)),
+    ] {
+        let allowed = SQLiteAttempt::_authorize(&attempt.state, &facts, &c);
+        assert_eq!(allowed, allows, "{c:?}");
+    }
+    // The walk writes down each view that reads, also one of which only the rows count.
+    locked(&attempt.state).view = Some(ViewReads::default());
+    let c = function("count", Some("Low"));
+    assert!(SQLiteAttempt::_authorize(&attempt.state, &facts, &c));
+    let walked = locked(&attempt.state).view.take().unwrap_or_default();
+    assert!(walked.within.contains("low") && walked.functions.contains("count"));
+    assert!(walked.tables.is_empty());
 }
 
 /// tests/test_execution_api_sqlite_file.py::test_request_checks_refuse_in_order_before_any_file_opens
@@ -1013,7 +1055,7 @@ fn stop_checkpoint(attempt: &SQLiteAttempt) {
 }
 
 #[test]
-fn mixed_sum_checks_each_key_that_proves_its_partial_sums() {
+fn mixed_sum_checks_the_first_key_that_proves_its_partial_sums() {
     let _build = measured_build();
     let tmp = scratch("sum-keys");
     let header = HEADER.replace(
@@ -1035,7 +1077,7 @@ fn mixed_sum_checks_each_key_that_proves_its_partial_sums() {
     let valid = rows("valid.db", "(2, -10, 'a', 0, 0.0)");
     let run =
         |query: &Arc<CompiledQuery>, path: &Path| handle(query, path, dict(&[]), limits(|_| ()));
-    let columns = &[("s", "int64", true)];
+    let columns = &[("s", "int64", false)];
     for (name, window) in [("group", ""), ("window", " window()")] {
         let query = compiled(
             &tmp.join(name),
@@ -1044,19 +1086,22 @@ fn mixed_sum_checks_each_key_that_proves_its_partial_sums() {
             &header,
         );
         let facts = execution_facts(&query._template).unwrap_or_else(|_| panic!("verified"));
-        assert_eq!(facts.sum_keys.iter().copied().collect::<Vec<_>>(), [0, 1]);
-        for path in [&by_id, &by_flag] {
-            assert_eq!(
-                coded(&failed(&run(&query, path))),
-                pair("PIE-R2007", "source_key_duplicate")
-            );
-        }
+        assert_eq!(checked(&facts), ["orders(id, amount) unique(id)"]);
+        let failed = failed(&run(&query, &by_id));
+        assert_eq!(coded(&failed), pair("PIE-R2007", "source_key_duplicate"));
+        let premise = FailedPremise {
+            count: Some(1),
+            ..FailedPremise::new("main", "orders", PremiseSubject::Key(vec!["id".to_owned()]))
+        };
+        assert_eq!(failed.failure.premise.as_deref(), Some(&premise));
         let expected: &[&str] = if window.is_empty() {
             &["0"]
         } else {
             &["0", "0"]
         };
-        judged(&run(&query, &valid), expected, columns, false);
+        for path in [&valid, &by_flag] {
+            judged(&run(&query, path), expected, columns, false);
+        }
     }
     // Without a cardinality proof these declarations were never obligations.
     let positive = compiled(
@@ -1065,12 +1110,8 @@ fn mixed_sum_checks_each_key_that_proves_its_partial_sums() {
         &document,
         &header,
     );
-    assert!(
-        execution_facts(&positive._template)
-            .unwrap_or_else(|_| panic!("verified"))
-            .sum_keys
-            .is_empty()
-    );
+    let facts = execution_facts(&positive._template).unwrap_or_else(|_| panic!("verified"));
+    assert_eq!(checked(&facts), ["orders(amount)"]);
     judged(&run(&positive, &by_id), &["10"], columns, false);
     // A table that only an EXISTS reads gives no proof: only the FROM table's keys are checked.
     let exists = compiled(
@@ -1083,8 +1124,10 @@ fn mixed_sum_checks_each_key_that_proves_its_partial_sums() {
         &format!("{header}{CUSTOMER_HEADER}"),
     );
     let facts = execution_facts(&exists._template).unwrap_or_else(|_| panic!("verified"));
-    assert_eq!(facts.sources.len(), 2);
-    assert_eq!(facts.sum_keys.iter().copied().collect::<Vec<_>>(), [0, 1]);
+    assert_eq!(
+        checked(&facts),
+        ["orders(id, amount) unique(id)", "customers(id)"]
+    );
     let customers = |path: &Path| {
         let connection = rusqlite::Connection::open(path).expect("connect");
         connection.execute_batch(CUSTOMERS).expect("schema");
@@ -1098,6 +1141,142 @@ fn mixed_sum_checks_each_key_that_proves_its_partial_sums() {
         coded(&failed(&run(&exists, &customers(&by_id)))),
         pair("PIE-R2007", "source_key_duplicate")
     );
+}
+
+/// The authorizer admits the relations of a statement, and the checks of each source stay.
+#[test]
+fn a_query_over_queries_runs_with_the_checks_of_its_sources() {
+    let _build = measured_build();
+    let tmp = scratch("relations");
+    let header = format!("{HEADER}{CUSTOMER_HEADER}");
+    let document = contract(&[
+        orders(&[("id", 1, 3), ("amount", -10, 10)]),
+        entry("customers", CUSTOMER_FIELDS, &[]),
+    ]);
+    let rows = |name: &str, third: &str| {
+        let customers = ["(1, 'a', 1, 0.5)", "(2, 'b', NULL, 1.0)"];
+        let path = joined_database(&tmp.join(name), &customers);
+        let connection = rusqlite::Connection::open(&path).expect("connect");
+        let sql = format!(
+            "DELETE FROM orders; INSERT INTO orders VALUES (1, 10, 'a', 1, 1.5), \
+             (2, -4, 'A', 0, 0.5), {third}"
+        );
+        connection.execute_batch(&sql).expect("rows");
+        path
+    };
+    // No statement here reads `ok`, so its bad value is not checked.
+    let valid = rows("valid.db", "(3, 5, NULL, 7, 2.0)");
+    let duplicate = rows("duplicate.db", "(2, 5, NULL, 1, 2.0)");
+    let planted = rows("planted.db", "(9, 5, NULL, 1, 2.0)");
+    let below = "
+query sums:
+    from kept
+    group by note
+    select:
+        note
+        s = sum(amount)
+        n = count()
+
+table kept:
+    from orders
+    where any(k.id == orders.id for k in known) or note is None
+    select:
+        note
+        amount
+";
+    let known = "\ntable known:\n    from customers\n    where id > 0\n    select id\n";
+    // SQLite names `sums` alone where only its rows are read.
+    let count = "query q:\n    from sums\n    select c = count()\n";
+    let values = "query q(low: Int):
+    from sums
+    where s != low
+    select:
+        note
+        s
+        place = rank() window(order by s)
+";
+    let joined = "query q(low: Int):
+    let other = sums
+    from sums
+    inner join other on same_value(other.note, sums.note)
+    where other.s != low
+    select:
+        sums.note
+        sums.s
+        place = other.n
+";
+    let tested = "query q(low: Int):
+    from sums
+    where s != low and n in known and exists known
+    select:
+        note
+        s
+        place = n
+";
+    let c: &[(&str, &str, bool)] = &[("c", "int64", false)];
+    let read: &[(&str, &str, bool)] = &[
+        ("note", "string", true),
+        ("s", "int64", false),
+        ("place", "int64", false),
+    ];
+    let low = || dict(&[("low", int(6))]);
+    let groups = &["'A'|-4|1", "'a'|10|3", "None|5|2"][..];
+    let ones = &["'A'|-4|1", "'a'|10|1", "None|5|1"][..];
+    for (name, body, limit, parameters, columns, expected) in [
+        ("count", count, "", dict(&[]), c, &["3"][..]),
+        ("values", values, "", low(), read, groups),
+        (
+            "limited",
+            values,
+            "    order by note, amount\n    limit 3\n",
+            low(),
+            read,
+            groups,
+        ),
+        ("joined", joined, "", low(), read, ones),
+        ("tested", tested, "", low(), read, ones),
+    ] {
+        let body = format!("{body}{below}{limit}{known}");
+        let query = compiled(&tmp.join(name), &body, &document, &header);
+        let facts = execution_facts(&query._template).unwrap_or_else(|_| panic!("verified"));
+        assert_eq!((facts.sources.len(), facts.relations), (2, 3));
+        let verified = ExecutionLimits::default().verified();
+        let verified = verified.unwrap_or_else(|_| panic!("limits"));
+        let attempt = SQLiteAttempt::new(facts.clone(), PyStr::from("x.db"), vec![], verified);
+        let admits = |arg1, arg2, database, inner| {
+            let action = rusqlite::ffi::SQLITE_READ;
+            let call = AuthCall {
+                action,
+                arg1: Some(arg1),
+                arg2: Some(arg2),
+                database,
+                inner,
+            };
+            SQLiteAttempt::_authorize(&attempt.state, &facts, &call)
+        };
+        assert!(admits("q1", "", None, None));
+        assert!(admits("orders", "note", Some("main"), Some("q0")));
+        assert!(!admits("q3", "", None, None));
+        assert!(!admits("q1", "", Some("main"), None));
+        assert!(!admits("q1", "note", None, None));
+        assert!(!admits("orders", "note", Some("main"), Some("q3")));
+        let run = |path: &Path| handle(&query, path, parameters.clone(), limits(|_| ()));
+        judged(&run(&valid), expected, columns, false);
+        assert_eq!(
+            coded(&failed(&run(&planted))),
+            pair("PIE-R2007", "source_value_out_of_range")
+        );
+        // A unique id bounds the partial sums, wherever the sum stands; so does a limit, whose
+        // tied rows are equal here. The count leaves the sum out, and relies on no key.
+        if limit.is_empty() && name != "count" {
+            assert_eq!(
+                coded(&failed(&run(&duplicate))),
+                pair("PIE-R2007", "source_key_duplicate")
+            );
+        } else {
+            judged(&run(&duplicate), expected, columns, false);
+        }
+    }
 }
 
 /// tests/test_execution_api_sqlite_file.py::test_an_any_reads_its_checked_source_through_exists
@@ -1131,18 +1310,18 @@ fn test_an_any_reads_its_checked_source_through_exists() {
     for (name, rows, detail) in [
         (
             "null",
-            "(1, 'a', 1, NULL), (2, 'b', 2, 0.5)",
+            "(NULL, 'a', 1, 0.5), (2, 'b', 2, 0.5)",
             "source_null_found",
         ),
         (
             "value",
-            "(1, 'a', 2, 0.5), (2, 'b', 1, NULL)",
+            "(1, 'a', 2, 0.5), (NULL, 'b', 1, 0.5)",
             "source_value_out_of_range",
         ),
     ] {
         let path = database(&tmp.join(name), ROWS, SCHEMA, &[]);
         let connection = rusqlite::Connection::open(&path).expect("connect");
-        let nullable = CUSTOMERS.replace("rate REAL NOT NULL", "rate REAL");
+        let nullable = CUSTOMERS.replace("id INTEGER NOT NULL", "id INTEGER");
         let sql = format!("{nullable}; INSERT INTO customers VALUES {rows}");
         connection.execute_batch(&sql).expect("rows");
         // The route refuses a file that this process holds open.
@@ -1208,7 +1387,9 @@ fn writer_checkpoint(attempt: &SQLiteAttempt) {
         let written = (|| -> rusqlite::Result<()> {
             let connection = rusqlite::Connection::open(&writer.0)?;
             connection.busy_timeout(std::time::Duration::ZERO)?;
-            connection.execute_batch("DROP TABLE orders")?;
+            let kind = "SELECT type FROM sqlite_schema WHERE name = 'orders'";
+            let kind: String = connection.query_row(kind, [], |row| row.get(0))?;
+            connection.execute_batch(&format!("DROP {kind} orders"))?;
             connection.execute_batch(TYPED)?;
             connection
                 .execute_batch("BEGIN; INSERT INTO orders VALUES (1, 'x', 'a', 2, 'y'); COMMIT")
@@ -1226,7 +1407,12 @@ fn writer_checkpoint(attempt: &SQLiteAttempt) {
 #[test]
 fn test_a_writer_during_the_attempt_changes_nothing_it_reads() {
     let _build = measured_build();
-    for mode in ["delete", "wal"] {
+    for (mode, view) in [
+        ("delete", false),
+        ("wal", false),
+        ("delete", true),
+        ("wal", true),
+    ] {
         let tmp = scratch("writer");
         let path = database(
             &tmp.join("orders.db"),
@@ -1234,6 +1420,12 @@ fn test_a_writer_during_the_attempt_changes_nothing_it_reads() {
             SCHEMA,
             &[&format!("PRAGMA journal_mode = {mode}")],
         );
+        if view {
+            let connection = rusqlite::Connection::open(&path).expect("connect");
+            let below = "ALTER TABLE orders RENAME TO stored;
+                CREATE VIEW orders AS SELECT * FROM stored WHERE id > 0";
+            connection.execute_batch(below).expect("view");
+        }
         let query = filtered(&tmp.join("p"));
         WRITER.with(|writer| *writer.borrow_mut() = (path.clone(), vec![]));
         {
@@ -1255,9 +1447,10 @@ fn test_a_writer_during_the_attempt_changes_nothing_it_reads() {
             judged(&next, &[FIRST], COLUMNS, true);
         } else {
             assert_eq!(writes, ["COMMIT"]);
+            // The writer's table is not STRICT and keeps the text in `amount`.
             assert_eq!(
                 coded(&failed(&next)),
-                pair("PIE-R2007", "source_object_mismatch")
+                pair("PIE-R2007", "source_value_out_of_range")
             );
         }
     }
@@ -1484,9 +1677,35 @@ fn a_source_refused_past_the_deadline_is_a_failure() {
 }
 
 /// Marks a child run of [`a_lock_released_before_a_far_deadline_is_waited_for`] that holds the
-/// file's lock: a writer in this process would make the native route refuse
+/// file's lock until its input ends: a writer in this process would make the native route refuse
 /// `SQLITE_FILE_IN_PROCESS` (two SQLite copies in one process drop each other's locks).
 const LOCKER: &str = "PIETTO_FORGE_SQLITE_LOCKER";
+
+/// A child process that holds the exclusive lock of `path` until its standard input closes.
+fn locker(path: &Path) -> std::process::Child {
+    use std::io::BufRead;
+    let mut locker = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .env(LOCKER, path)
+        .args([
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+            "forge_l5fp_exec2::test_execution_api_sqlite_file::\
+             a_lock_released_before_a_far_deadline_is_waited_for",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("the locker");
+    let stdout = locker.stdout.as_mut().expect("its stdout");
+    let mut lines = std::io::BufReader::new(stdout).lines();
+    // libtest prints the child's line after its `test ... ` prefix.
+    assert!(
+        lines.any(|line| line.expect("a line").ends_with("LOCKED")),
+        "the locker never locked"
+    );
+    locker
+}
 
 /// A time limit past `2**31 - 1` ms still waits for a writer's lock: 0.2.3 sets `PRAGMA
 /// busy_timeout = min(2**31 - 1, ...)` and delivers the row once the writer commits
@@ -1494,12 +1713,11 @@ const LOCKER: &str = "PIETTO_FORGE_SQLITE_LOCKER";
 /// busy timeout past `i32::MAX` as 0, which fails at once with SQLITE_BUSY.
 #[test]
 fn a_lock_released_before_a_far_deadline_is_waited_for() {
-    use std::io::BufRead;
     if let Some(path) = std::env::var_os(LOCKER) {
         let writer = rusqlite::Connection::open(path).expect("the writer");
         writer.execute_batch("BEGIN EXCLUSIVE").expect("the lock");
         println!("LOCKED");
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        let _ = std::io::stdin().read_line(&mut String::new());
         writer.execute_batch("COMMIT").expect("the release");
         return;
     }
@@ -1509,29 +1727,62 @@ fn a_lock_released_before_a_far_deadline_is_waited_for() {
     let query = filtered(&tmp.join("p"));
     let far = limits(|l| l.seconds = int(30 * 86_400));
     let handle = handle(&query, &path, arguments(), far);
-    let mut locker = std::process::Command::new(std::env::current_exe().expect("test binary"))
-        .env(LOCKER, &path)
-        .args([
-            "--exact",
-            "--nocapture",
-            "--test-threads=1",
-            "forge_l5fp_exec2::test_execution_api_sqlite_file::\
-             a_lock_released_before_a_far_deadline_is_waited_for",
-        ])
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .expect("the locker");
-    let stdout = locker.stdout.take().expect("its stdout");
-    let mut lines = std::io::BufReader::new(stdout).lines();
-    // libtest prints the child's line after its `test ... ` prefix.
-    assert!(
-        lines.any(|line| line.expect("a line").ends_with("LOCKED")),
-        "the locker never locked"
-    );
+    let mut locker = locker(&path);
+    let held = locker.stdin.take();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        drop(held);
+    });
     judged(&handle, &[FIRST], COLUMNS, true);
-    drop(lines);
+    release.join().expect("the release");
     assert!(locker.wait().expect("the locker").success());
     assert_eq!(handle.outcome().end, "COMPLETE");
+}
+
+thread_local! {
+    /// How often the attempt looked at its deadline while it waited for the lock.
+    static WAITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The deadline check of an attempt that waits for the file's lock: its second look cancels.
+fn waiting_cancel(state: &Arc<Mutex<AttemptState>>) -> bool {
+    if locked(state).transaction == "UNKNOWN" {
+        WAITS.set(WAITS.get() + 1);
+        if WAITS.get() == 2 {
+            cancel_handle();
+        }
+    }
+    false
+}
+
+/// A cancel ends an attempt that waits for the lock of another process: SQLite's own busy wait
+/// looks at none, so one wait to the deadline would end only there, `FAILED`.
+#[test]
+fn a_cancel_ends_the_wait_for_a_lock() {
+    let _build = measured_build();
+    let tmp = scratch("locked-cancel");
+    let path = database(&tmp.join("orders.db"), ROWS, SCHEMA, &[]);
+    let query = filtered(&tmp.join("p"));
+    let handle = handle(&query, &path, arguments(), limits(|_| ()));
+    HANDLE.with(|h| *h.borrow_mut() = Some(handle.clone()));
+    let mut locker = locker(&path);
+    let waiting = patch(
+        "SQLiteAttempt._expired",
+        waiting_cancel as fn(&Arc<Mutex<AttemptState>>) -> bool,
+    );
+    assert_eq!(failed(&handle).failure.code, "PIE-R3009");
+    drop(waiting);
+    assert!(WAITS.get() < 5, "it waited on: {} looks", WAITS.get());
+    assert_eq!(
+        locker.try_wait().expect("the locker"),
+        None,
+        "the lock is held"
+    );
+    let outcome = handle.outcome();
+    assert!(outcome.end == "CANCELLED" && !outcome.deadline_expired);
+    HANDLE.with(|h| *h.borrow_mut() = None);
+    drop(locker.stdin.take());
+    assert!(locker.wait().expect("the locker").success());
 }
 
 /// `Ignoring`: a library that ignored the request for defensive mode.
@@ -1601,4 +1852,103 @@ fn test_the_session_is_hardened_and_checks_before_it_reads() {
         HARDENED.take(),
         Some((vec![true, false, false], vec![rows(1), rows(0), rows(1)]))
     );
+}
+
+/// The authorizer refuses a read of any other column, so each statement also runs on an empty file.
+#[test]
+fn the_facts_hold_the_fields_that_the_statement_reads() {
+    let _build = measured_build();
+    let tmp = scratch("reads");
+    let empty = database(&tmp.join("e.db"), &[], SCHEMA, &[CUSTOMERS]);
+    let wide = "table t:\n    from orders\n    where amount > 0\n    select id, note, ok, price\n";
+    let header = format!("{HEADER}{CUSTOMER_HEADER}{wide}");
+    let join = "    from orders\n    let c = customers\n    inner join c on orders.id == c.id\n";
+    for (name, body, expected) in [
+        (
+            "count",
+            "query q:\n    from orders\n    select n = count()\n".to_owned(),
+            vec!["orders()"],
+        ),
+        (
+            "filter",
+            "query q:\n    from orders\n    where price > 0.0\n    select id\n    order by note, id\n".to_owned(),
+            vec!["orders(id, note, price)"],
+        ),
+        (
+            "stage",
+            "query q:\n    from t\n    select n = count(note)\n".to_owned(),
+            vec!["orders(amount, note)"],
+        ),
+        (
+            "window",
+            "query q:\n    from orders\n    select:\n        ok\n        r = rank() window(order by amount)\n"
+                .to_owned(),
+            vec!["orders(amount, ok)"],
+        ),
+        (
+            "any",
+            "query q:\n    from orders\n    where any(c.id == orders.id and c.vip for c in customers)\n    select n = count()\n"
+                .to_owned(),
+            vec!["orders(id)", "customers(id, vip)"],
+        ),
+        (
+            "join",
+            format!("query q:\n{join}    select orders.note\n"),
+            vec!["orders(id, note)", "customers(id)"],
+        ),
+        (
+            "joined aggregate",
+            format!("query q:\n{join}    select s = sum(orders.amount)\n"),
+            vec!["orders(id, amount)", "customers(id) unique(id)"],
+        ),
+        (
+            "ranked",
+            "query q:\n    from customers\n    select n = first(name, order by id)\n".to_owned(),
+            vec!["customers(id, name) unique(id)"],
+        ),
+    ] {
+        let narrow = orders(&[("amount", 0, 100)]);
+        let document = contract(&[narrow, entry("customers", CUSTOMER_FIELDS, &[])]);
+        let query = compiled(&tmp.join(name), &body, &document, &header);
+        let facts = execution_facts(&query._template).unwrap_or_else(|_| panic!("facts"));
+        assert_eq!(checked(&facts), expected, "{name}");
+        let run = handle(&query, &empty, dict(&[]), limits(|_| ()));
+        run.__enter__()
+            .unwrap_or_else(|error| panic!("{name}: {}", described(&error)));
+        assert!(!run.__exit__(None));
+    }
+}
+
+/// A NULL, another value or another type in a field that the statement does not read changes
+/// nothing; the same in a field that it reads ends the attempt.
+#[test]
+fn a_field_that_the_statement_does_not_read_is_not_checked() {
+    let _build = measured_build();
+    let tmp = scratch("unread");
+    let body = |field: &str| format!("query q:\n    from orders\n    select {field}\n");
+    let read = |field: &str| {
+        let document = contract(&[orders(&[("amount", 0, 10)])]);
+        compiled(&tmp.join(field), &body(field), &document, HEADER)
+    };
+    let schema = "CREATE TABLE orders (id INTEGER, amount INTEGER, ok INTEGER, price TEXT) STRICT";
+    let path = database(
+        &tmp.join("o.db"),
+        &["(1, NULL, 2, 'x')", "(2, 99, 1, NULL)"],
+        schema,
+        &[],
+    );
+    let run = |field: &str| handle(&read(field), &path, dict(&[]), limits(|_| ()));
+    judged(&run("id"), &["1", "2"], &[("id", "int64", false)], false);
+    for (field, detail) in [
+        ("amount", "source_null_found"),
+        ("ok", "source_value_out_of_range"),
+        ("price", "source_column_type_mismatch"),
+        ("note", "source_column_missing"),
+    ] {
+        assert_eq!(
+            coded(&failed(&run(field))),
+            pair("PIE-R2007", detail),
+            "{field}"
+        );
+    }
 }

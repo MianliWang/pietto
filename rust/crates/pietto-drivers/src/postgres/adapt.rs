@@ -500,6 +500,112 @@ fn build(arena: &mut [Vec<Slot>], at: usize) -> Value {
     )
 }
 
+/// The text between the quotes of an array's element, without its escapes.
+fn unescaped(inner: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(inner.len());
+    let mut k = 0;
+    while k < inner.len() {
+        if inner[k] == b'\\' && k + 1 < inner.len() && inner[k + 1] != b'\n' {
+            k += 1;
+        }
+        out.push(inner[k]);
+        k += 1;
+    }
+    out
+}
+
+/// The elements of an array of one dimension, each loaded when it is asked for: a whole list of
+/// values takes many times the room of its text.
+#[derive(Debug)]
+pub struct Elements<'a> {
+    /// What is left: a separator, or the brace that ends the array, comes first.
+    rest: &'a [u8],
+    element: u32,
+    tz: &'a Tz,
+}
+
+/// The elements of the array `data` of the type `oid`.
+///
+/// # Errors
+/// `DataError` for another type, or for a text that does not begin as an array.
+pub fn elements<'a>(oid: u32, data: &'a [u8], tz: &'a Tz) -> Result<Elements<'a>, PgError> {
+    let malformed = || data_error("malformed array");
+    let element = element_of(oid).ok_or_else(malformed)?;
+    if data.first() != Some(&b'{') || data.len() < 2 {
+        return Err(malformed());
+    }
+    Ok(Elements {
+        rest: data,
+        element,
+        tz,
+    })
+}
+
+impl Elements<'_> {
+    fn load_next(&mut self) -> Result<Option<Value>, PgError> {
+        let malformed = || data_error("malformed array");
+        if matches!(self.rest, b"}" | b"{}") {
+            self.rest = b"";
+            return Ok(None);
+        }
+        // Behind the opening brace or a comma stands an element.
+        let text = match self.rest {
+            [b'{' | b',', text @ ..] => text,
+            _ => return Err(malformed()),
+        };
+        let quoted = text.first() == Some(&b'"');
+        let end = if quoted {
+            let mut end = 1;
+            while *text.get(end).ok_or_else(malformed)? != b'"' {
+                end += if text[end] == b'\\' { 2 } else { 1 };
+            }
+            end + 1
+        } else {
+            let end = text.iter().position(|c| b"\"{},\\".contains(c));
+            end.filter(|end| *end > 0).ok_or_else(malformed)?
+        };
+        let (token, rest) = text.split_at(end);
+        if !matches!(rest.first(), Some(b',' | b'}')) {
+            return Err(malformed());
+        }
+        self.rest = rest;
+        if !quoted {
+            return Ok(Some(if token == b"NULL" {
+                Value::None
+            } else {
+                load(self.element, token, self.tz)?
+            }));
+        }
+        let inner = &token[1..end - 1];
+        if !inner.contains(&b'\\') {
+            return load(self.element, inner, self.tz).map(Some);
+        }
+        let inner = unescaped(inner);
+        if text_loaded(self.element) {
+            // Its own bytes, not a copy: one text can be as long as a row.
+            let text = String::from_utf8(inner).map_err(|_| data_error("invalid UTF-8"))?;
+            return Ok(Some(Value::Str(PyStr::from(text))));
+        }
+        load(self.element, &inner, self.tz).map(Some)
+    }
+}
+
+impl Iterator for Elements<'_> {
+    type Item = Result<Value, PgError>;
+
+    /// After an error the array has ended.
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.rest.is_empty() {
+            return None;
+        }
+        let next = self.load_next().transpose();
+        if matches!(next, Some(Err(_))) {
+            self.rest = b"";
+        }
+        next
+    }
+}
+
 /// `psycopg.types.array._load_text` with `,` as the delimiter: the lists are
 /// shared exactly as the Python code shares them (an arena stands for the
 /// references), tokens come from its regexp under `finditer`.
@@ -578,19 +684,7 @@ fn load_array(data: &[u8], element: u32, tz: &Tz) -> Result<Value, PgError> {
                 let v = if t == b"NULL" {
                     Value::None
                 } else if t.first() == Some(&b'"') {
-                    let inner = &t[1..t.len() - 1];
-                    let mut out = Vec::with_capacity(inner.len());
-                    let mut k = 0;
-                    while k < inner.len() {
-                        if inner[k] == b'\\' && k + 1 < inner.len() && inner[k + 1] != b'\n' {
-                            out.push(inner[k + 1]);
-                            k += 2;
-                        } else {
-                            out.push(inner[k]);
-                            k += 1;
-                        }
-                    }
-                    load(element, &out, tz)?
+                    load(element, &unescaped(&t[1..t.len() - 1]), tz)?
                 } else {
                     load(element, t, tz)?
                 };
@@ -646,4 +740,64 @@ pub fn scale(oid: u32, fmod: i32) -> Option<i32> {
 #[must_use]
 pub fn internal_size(fsize: i16) -> Option<i16> {
     (fsize >= 0).then_some(fsize)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// The elements come one by one as the whole array's list holds them, and a text that is no
+    /// array of one dimension ends with an error, never with fewer elements.
+    #[test]
+    fn elements_are_those_of_the_loaded_array() {
+        for (oid, text) in [
+            (1016, "{}"),
+            (1016, "{1}"),
+            (1016, "{1,-2,NULL,9223372036854775807}"),
+            (1009, r#"{a,"b,c","","NULL",NULL,"{}","q\"\\","é\\n",null}"#),
+            (1009, "{\"two\nlines\",\"back\\\\\nslash\"}"),
+            (1000, "{t,f,NULL}"),
+            (1022, "{1.5,-0,1e+300}"),
+            (1231, "{1.50,NaN,-0.10}"),
+            (1182, "{2024-02-29,NULL}"),
+            (1115, r#"{"2024-02-29 23:59:59.5"}"#),
+            (2951, "{00000000-0000-0000-0000-000000000001}"),
+        ] {
+            let Value::List(list) = load(oid, text.as_bytes(), &Tz::Utc).unwrap() else {
+                panic!("{text}")
+            };
+            let elements = elements(oid, text.as_bytes(), &Tz::Utc).unwrap();
+            let elements: Vec<_> = elements.map(Result::unwrap).collect();
+            // A NaN is not itself.
+            assert_eq!(format!("{elements:?}"), format!("{list:?}"), "{text}");
+        }
+        for text in [
+            "",
+            "{",
+            "}",
+            "1",
+            "{1",
+            "{1,",
+            "{1,}",
+            "{,1}",
+            "{1}2",
+            "{1}}",
+            "{1,,2}",
+            "{{1},{2}}",
+            "[0:1]={1,2}",
+            "{\"1}",
+            "{\"1\"2}",
+            "{\"1\\\"}",
+            "{1\"}",
+            "{1\\}",
+            "{x}",
+            "{}{}",
+        ] {
+            let failed = elements(1016, text.as_bytes(), &Tz::Utc)
+                .map_or(true, |elements| elements.into_iter().any(|e| e.is_err()));
+            assert!(failed, "{text}");
+        }
+        assert!(elements(20, b"{1}", &Tz::Utc).is_err());
+    }
 }

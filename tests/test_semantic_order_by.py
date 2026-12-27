@@ -10,7 +10,7 @@ from _pietto_sql_mysql_case import mysql_lower
 import pietto.cli as cli
 import pietto.sql as sql_api
 from _pietto_semantic_expressions import analysis, diagnostics, emitted_sql, run_json
-from _pietto_sql_emission_document import MYSQL_HINT
+from _pietto_sql_emission_document import MYSQL_HINT, without_alias_digest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 POSTGRES_PREFIX = (
@@ -19,6 +19,7 @@ POSTGRES_PREFIX = (
     "    created_at: Int\n"
     "    email: Text\n"
     "    active: Bool\n"
+    "    id_key = unique(id)\n"
     'source users: User = postgres.table("users")\n'
 )
 MYSQL_PREFIX = POSTGRES_PREFIX.replace("postgres.table", "mysql.table")
@@ -83,19 +84,13 @@ def test_parser_preserves_multiple_order_items_in_source_order() -> None:
             "    order by:\n"
             "        id sideways\n"
         ),
+        ("    from users\n    select:\n        id\n    order by:\n        id nulls\n"),
         (
             "    from users\n"
             "    select:\n"
             "        id\n"
             "    order by:\n"
-            "        id nulls first\n"
-        ),
-        (
-            "    from users\n"
-            "    select:\n"
-            "        id\n"
-            "    order by:\n"
-            "        id nulls last\n"
+            "        id nulls first desc\n"
         ),
         ("    from users\n    select:\n        id\n    order by:\n        1\n"),
     ],
@@ -131,8 +126,140 @@ def test_grammar_keeps_relation_order_surface_narrow() -> None:
     )
     assert order_item is not None
     assert identifier is not None
-    assert " ".join(order_item.group("body").split()) == "expression (ASC | DESC)?"
+    assert (
+        " ".join(order_item.group("body").split())
+        == "expression (ASC | DESC)? (NULLS (FIRST | LAST))?"
+    )
     assert "| NULLS" in identifier.group("body")
+
+
+# Every place an order is written, each query with one key that may be None.
+_ORDER_SITES = {
+    "relation": "    from items\n    select:\n        id\n    order by {key}\n",
+    "window": "    from items\n    select:\n        id\n"
+    "        n = row_number() window(order by {key}, id)\n",
+    "string_agg": "    from items\n    group by id\n    select:\n        id\n"
+    '        n = string_agg(name, ",", order by {key})\n',
+    "first": "    from items\n    group by id\n    select:\n        id\n"
+    "        n = first(name, order by {key}, id)\n",
+    "last": "    from items\n    group by id\n    select:\n        id\n"
+    "        n = last(name, order by {key}, id)\n",
+}
+# None sorts after every value in either direction, or before where the key says so; a target
+# gets words only where its own order does otherwise.
+_NONE_PLACED = {
+    "postgres": (
+        '"score" ASC',
+        '"score" DESC NULLS LAST',
+        '"score" ASC NULLS FIRST',
+        '"score" DESC',
+    ),
+    "mysql": (
+        "`score` IS NULL, `score` ASC",
+        "`score` DESC",
+        "`score` ASC",
+        "`score` IS NULL DESC, `score` DESC",
+    ),
+    "sqlite": (
+        "`items`.`score` ASC NULLS LAST",
+        "`items`.`score` DESC NULLS LAST",
+        "`items`.`score` ASC NULLS FIRST",
+        "`items`.`score` DESC NULLS FIRST",
+    ),
+}
+_KEYS = ("asc nulls last", "desc", "nulls first", "desc nulls first")
+
+
+@pytest.mark.parametrize(
+    ("dialect", "sites"),
+    [
+        ("postgres", ("relation", "window", "string_agg", "first", "last")),
+        ("mysql", ("relation", "window")),
+        ("sqlite", ("relation", "string_agg")),
+    ],
+)
+def test_none_has_one_place_at_every_order(
+    dialect: str, sites: tuple[str, ...]
+) -> None:
+    def emitted(field: str, where: str = "") -> dict[str, str]:
+        source = (
+            "shape Item:\n    id: Int\n    place: Int\n    score: Int | None\n"
+            "    name: Text\n    item_key = unique(id)\n"
+            f'source items: Item = {dialect}.table("items")\n'
+        )
+        for site in sites:
+            for at, key in enumerate(_KEYS):
+                body = _ORDER_SITES[site].format(key=f"{field} {key}")
+                body = body.replace("    from items\n", "    from items\n" + where)
+                source += f"query {site}_{at}:\n{body}"
+        return emitted_sql(source, dialect)
+
+    may_be_none, never_none = emitted("score"), emitted("place")
+    # The query's own WHERE proves a key as well, itself or through a `let` name; a test that
+    # keeps a row with None, or one of another field, proves nothing.
+    proved = [
+        emitted("score", "    where id > 0 and score is not None\n"),
+        emitted(
+            "score",
+            "    let scored = score is not None and id > 0\n    where scored\n",
+        ),
+    ]
+    unproved = [
+        emitted("score", "    where score is not None or id > 0\n"),
+        emitted("score", "    where id is not None and score is None\n"),
+    ]
+
+    placed = _NONE_PLACED[dialect]
+    for site in sites:
+        for at in range(len(_KEYS)):
+            # `last` reads its order backwards, so None goes to the other end too.
+            key = placed[3 - at] if site == "last" else placed[at]
+            order = re.split(r"ORDER BY\s+", may_be_none[f"{site}_{at}"])[1]
+            assert order.startswith(key) and not order.startswith(f"{key} NULLS")
+            # A key that is never None keeps the plain form; SQLite's is always written.
+            order = re.split(r"ORDER BY\s+", never_none[f"{site}_{at}"])[1]
+            if dialect == "sqlite":
+                assert order.startswith(key.replace("score", "place"))
+            else:
+                assert "NULL" not in order
+            name = f"{site}_{at}"
+            for query in proved:
+                order = re.split(r"ORDER BY\s+", query[name])[1]
+                if dialect == "sqlite":
+                    assert order.startswith(key)
+                else:
+                    assert not re.search("NULLS|IS NULL", order)
+            for query in unproved:
+                order = re.split(r"ORDER BY\s+", query[name])[1]
+                assert order.startswith(key) and not order.startswith(f"{key} NULLS")
+
+
+def test_a_where_proves_the_field_that_it_reads_and_not_an_output_of_its_name() -> None:
+    source = (
+        "shape Item:\n    id: Int\n    score: Int | None\n    other: Int | None\n"
+        'source items: Item = postgres.table("items")\n'
+        "query grouped:\n    from items\n    where score is not None\n"
+        "    group by other\n    select score = other, n = count()\n"
+        "    order by score desc\n"
+        "query renamed:\n    from items\n    where score is not None\n"
+        "    group by score\n    select other = score, n = count()\n"
+        "    order by other desc\n"
+        "query read:\n    from proved\n    select score\n    order by score desc\n"
+        "table proved:\n    from items\n    where score is not None\n    select score\n"
+    )
+
+    orders = {
+        name: sql.split("ORDER BY")[1].split()
+        for name, sql in emitted_sql(source, "postgres").items()
+        if "ORDER BY" in sql
+    }
+
+    assert orders == {
+        "grouped": ['"other"', "DESC", "NULLS", "LAST"],
+        "renamed": ['"score"', "DESC"],
+        # The `where` of a relation that the query reads is another query's.
+        "read": ['"score"', "DESC", "NULLS", "LAST"],
+    }
 
 
 def test_new_order_keywords_remain_valid_in_identifier_positions() -> None:
@@ -183,7 +310,7 @@ def test_order_key_named_alone_reads_a_select_output() -> None:
         'ORDER BY\n    lower("email") DESC,\n    "id" ASC'
     )
     assert mysql["artifacts"][0]["sql"].endswith(
-        f"ORDER BY\n    {mysql_lower('`email`')} DESC,\n    `id` ASC"
+        f"ORDER BY\n    {mysql_lower('`email`')} COLLATE utf8mb4_0900_bin DESC,\n    `id` ASC"
     )
 
 
@@ -230,12 +357,14 @@ def test_aggregate_output_key_orders_with_or_without_group_by(
 
     # Before: without GROUP BY the key was PIE-S2102.
     for source in (ungrouped, grouped):
+        if source == ungrouped and output == "sum(id)":  # over no rows it is 0
+            keys = [f"COALESCE({key}, 0)" for key in (postgres_key, mysql_key)]
+        else:
+            keys = [postgres_key, mysql_key]
         postgres = _emit_postgres(_compile_ir(POSTGRES_PREFIX + source))
         mysql = _emit_mysql(_compile_ir(MYSQL_PREFIX + source))
-        assert postgres["artifacts"][0]["sql"].endswith(
-            f"ORDER BY\n    {postgres_key} ASC"
-        )
-        assert mysql["artifacts"][0]["sql"].endswith(f"ORDER BY\n    {mysql_key} ASC")
+        assert postgres["artifacts"][0]["sql"].endswith(f"ORDER BY\n    {keys[0]} ASC")
+        assert mysql["artifacts"][0]["sql"].endswith(f"ORDER BY\n    {keys[1]} ASC")
 
 
 @pytest.mark.parametrize(
@@ -267,7 +396,7 @@ def test_output_key_whose_value_is_a_bare_constant_is_refused(
             "PIE-S2380",
             "Constant ORDER BY key: a target reads a bare constant key as a "
             "column position or rejects it",
-            12 if let_line is None else 13,
+            13 if let_line is None else 14,
             9,
         )
     ]
@@ -300,7 +429,7 @@ def test_order_key_naming_an_input_field_and_another_output_is_ambiguous(
         (d.code, d.message, d.location.line, d.location.column)
         for d in result.diagnostics
         if d.location is not None
-    ] == [("PIE-S2102", _AMBIGUOUS_CREATED_AT, 11 + len(projections), 9)]
+    ] == [("PIE-S2102", _AMBIGUOUS_CREATED_AT, 12 + len(projections), 9)]
 
 
 def test_qualified_key_reads_the_input_field_beside_an_output_of_its_name() -> None:
@@ -444,6 +573,7 @@ def test_let_key_of_an_input_field_beside_an_output_of_its_name_reads_the_field(
             "        created_at = lower(email)\n"
             "    order by:\n"
             "        created_on desc\n"
+            "        id\n"
             "    limit 3\n",
             '"users"."created_at" DESC',
             "`users`.`created_at` DESC",
@@ -471,7 +601,8 @@ def test_let_key_of_an_input_field_beside_an_output_of_its_name_reads_the_field(
         (
             "    select:\n        Created_At = id\n    order by:\n        created_at\n",
             '"created_at" ASC',
-            "`users`.`created_at` ASC",
+            # The table can be a view, whose own table has its name.
+            "`__pietto_input1`.`created_at` ASC",
         ),
         (
             "    let later = created_at + 1\n"
@@ -491,7 +622,7 @@ def test_let_key_of_an_input_field_beside_an_output_of_its_name_reads_the_field(
             "    group by:\n        email\n    select:\n        Email = count()\n"
             "        email\n    order by:\n        email\n",
             '"email" ASC',
-            "`users`.`email` ASC",
+            "ANY_VALUE(`users`.`email`) COLLATE utf8mb4_0900_bin ASC",
         ),
     ],
     ids=(
@@ -519,8 +650,10 @@ def test_input_order_key_that_a_select_item_would_capture_is_qualified(
         (postgres["artifacts"][0]["sql"], '"', postgres_order),
         (mysql["artifacts"][0]["sql"], "`", mysql_order),
     ):
+        sql = without_alias_digest(sql)
         assert f"ORDER BY\n    {order}" in sql
-        assert f"\nFROM {quote}users{quote}\n" in sql
+        alias = " AS `__pietto_input1`" if "`__pietto_input1`" in order else ""
+        assert f"\nFROM {quote}users{quote}{alias}\n" in sql
 
 
 # A key that reads an output by its name alone sorts by the output's position
@@ -573,19 +706,21 @@ def test_mysql_qualifies_a_captured_field_inside_an_order_key() -> None:
     # PostgreSQL reads an input column for a name inside an expression.
     assert [artifact["sql"] for artifact in postgres["artifacts"]] == [
         'SELECT\n    "id" AS "id",\n    "id" AS "created_at"\nFROM "users"\n'
-        'ORDER BY\n    CAST("created_at" AS bigint) + 1 DESC,\n    lower("email") ASC',
+        'ORDER BY\n    CAST("created_at" AS bigint) + 1 DESC,\n'
+        '    lower("email") ASC',
         'SELECT\n    "email" AS "email",\n'
         '    CAST(SUM(CAST("created_at" AS pg_catalog.int8)) AS pg_catalog.int8) AS "created_at"\n'
         'FROM "users"\nGROUP BY\n    "email"\nORDER BY\n'
-        '    CAST(SUM(CAST("created_at" AS pg_catalog.int8)) AS pg_catalog.int8) DESC',
+        '    CAST(SUM(CAST("created_at" AS pg_catalog.int8)) AS pg_catalog.int8)'
+        " DESC",
     ]
     # Before: MySQL emitted `created_at` + 1 and SUM(`created_at`), names that
     # MySQL documents it looks up among the SELECT aliases first.
     assert [artifact["sql"] for artifact in mysql["artifacts"]] == [
         "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    `id` AS `id`,\n    `id` AS `created_at`\nFROM `users`\n"
-        f"ORDER BY\n    `users`.`created_at` + 1 DESC,\n    {mysql_lower('`email`')} ASC",
-        "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    `email` AS `email`,\n    SUM(`created_at`) AS `created_at`\n"
-        "FROM `users`\nGROUP BY\n    `email`\n"
+        f"ORDER BY\n    `users`.`created_at` + 1 DESC,\n    {mysql_lower('`email`')} COLLATE utf8mb4_0900_bin ASC",
+        "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n    ANY_VALUE(`email`) AS `email`,\n    SUM(`created_at`) AS `created_at`\n"
+        "FROM `users`\nGROUP BY\n    `email` COLLATE utf8mb4_0900_bin\n"
         "ORDER BY\n    SUM(`users`.`created_at`) DESC",
     ]
 
@@ -712,13 +847,27 @@ def test_no_order_key_binds_by_the_name_of_an_unaliased_item(
     # A key that reads the input field of the name.
     fields = _ROW_FIELDS if name in _ROW_FIELDS else (*_ROW_FIELDS, name)
     sql = emit(fields, "", name)
-    assert sql.endswith(f"ORDER BY\n    {quote}items{quote}.{quote}{name}{quote} ASC")
+    order = f"{quote}items{quote}.{quote}{name}{quote} ASC"
+    if not shaped and dialect == "mysql":
+        order = f"`items`.`{name}` IS NULL, {order}"
+    assert sql.endswith(f"ORDER BY\n    {order}")
 
     # A key that reads the output of the name, which no input field has.
     if shaped and name in _ROW_FIELDS:
         return
     value = "row_number() window(order by id)" if shaped else "cost * 2"
     sql = emit(_ROW_FIELDS, f"        {name} = {value}\n", name)
+    if not shaped and dialect == "mysql":
+        # MySQL tests the output for None in an outer SELECT: a position is no operand, and
+        # inside `IS NULL` the name may be a column's.
+        assert sql.startswith(
+            f"SELECT {MYSQL_HINT}\n    `id`,\n    `__pietto_order_0`,\n    `{name}`\n"
+            "FROM (\nSELECT\n"
+        )
+        assert sql.endswith(
+            f"\n) AS `__pietto_order`\nORDER BY\n    `{name}` IS NULL, `{name}` ASC"
+        )
+        return
     assert sql.endswith("ORDER BY\n    3 ASC")
     selected = sql.split("\nFROM ", 1)[0].split(",\n    ")
     assert selected[2].endswith(f" AS {quote}{name}{quote}")
@@ -748,14 +897,19 @@ def test_captured_key_uses_the_name_from_already_gives_the_input() -> None:
 
         # Before: FROM gained `AS <70-character source name>`, which both
         # targets refused as an identifier over their limit.
-        assert unaliased["artifacts"][0]["sql"].endswith(
-            f"FROM {q('sales')}.{q('orders')}\n"
-            f"ORDER BY\n    {q('orders')}.{q('amount')} ASC"
+        # On MySQL the table can be a view, whose own table has its name.
+        mysql = connector == "mysql"
+        alias = q("__pietto_input1" if mysql else "orders")
+        named = f" AS {alias}" if mysql else ""
+        assert without_alias_digest(unaliased["artifacts"][0]["sql"]).endswith(
+            f"FROM {q('sales')}.{q('orders')}{named}\n"
+            f"ORDER BY\n    {alias}.{q('amount')} ASC"
         )
         # An authored qualified field already aliases FROM; the key reuses it.
-        assert aliased["artifacts"][0]["sql"].endswith(
-            f"FROM {q('sales')}.{q('orders')} AS {q('o')}\n"
-            f"ORDER BY\n    {q('o')}.{q('amount')} ASC"
+        alias = alias if mysql else q("o")
+        assert without_alias_digest(aliased["artifacts"][0]["sql"]).endswith(
+            f"FROM {q('sales')}.{q('orders')} AS {alias}\n"
+            f"ORDER BY\n    {alias}.{q('amount')} ASC"
         )
 
 
@@ -821,6 +975,7 @@ def test_input_key_is_never_captured_with_or_without_a_shape(
             (
                 "shape Item:\n    id: Int\n    price: Int\n    email: Text\n"
                 "    lower: Int\n"
+                "    id_key = unique(id)\n"
                 f'source items: Item = {connector}.table("items")\n'
             )
             if shaped
@@ -828,8 +983,9 @@ def test_input_key_is_never_captured_with_or_without_a_shape(
         )
         source += "query q:\n    from items\n" + (f"    let {let}\n" if let else "")
         source += f"    select:\n        id\n        {item}\n    order by {key}\n"
+        computed = order.endswith("+ 1")
 
-        emitted = emitter(_compile_ir(source + "    limit 1\n"))
+        emitted = emitter(_compile_ir(source))
 
         if shaped and connector == "postgres":
             projection = projection.replace(
@@ -837,11 +993,18 @@ def test_input_key_is_never_captured_with_or_without_a_shape(
             )
             if order == '"price" + 1':
                 order = 'CAST("price" AS bigint) + 1'
+        # Nothing says that a field without a shape, or an addition over one, is never None.
+        if connector == "mysql" and not shaped:
+            order = (
+                f"({order}) IS NULL, {order}"
+                if computed
+                else f"{order} IS NULL, {order}"
+            )
         assert emitted["diagnostics"] == []
         select = f"SELECT {MYSQL_HINT}" if connector == "mysql" else "SELECT"
         assert [artifact["sql"] for artifact in emitted["artifacts"]] == [
             f"{select}\n    {quote}id{quote} AS {quote}id{quote},\n    {projection}\n"
-            f"FROM {quote}items{quote}\nORDER BY\n    {order} ASC\nLIMIT 1"
+            f"FROM {quote}items{quote}\nORDER BY\n    {order} ASC"
         ]
 
 
@@ -983,7 +1146,7 @@ def test_bare_constant_order_key_is_refused_at_check(
     body = _keyed_body(key, let_lines)
     result = analysis(POSTGRES_PREFIX + body)
 
-    key_line = 12 + len(let_lines)
+    key_line = 13 + len(let_lines)
     assert [
         (diagnostic.code, diagnostic.location and diagnostic.location.line)
         for diagnostic in result.diagnostics
@@ -1066,8 +1229,18 @@ def test_key_over_the_let_inline_limit_reports_only_that_error() -> None:
     ("let_lines", "key", "postgres_key", "mysql_key"),
     [
         ((), "1 + 1", "CAST(1 AS bigint) + 1", "1 + 1"),
-        ((), 'lower("x")', "lower('x')", "LOWER('x')"),
-        (("base = 2", "next = base + 1"), "next", "CAST(2 AS bigint) + 1", "2 + 1"),
+        (
+            (),
+            'lower("x")',
+            "lower('x')",
+            "LOWER('x') COLLATE utf8mb4_0900_bin",
+        ),
+        (
+            ("base = 2", "next = base + 1"),
+            "next",
+            "CAST(2 AS bigint) + 1",
+            "2 + 1",
+        ),
         ((), "id in ()", "COALESCE(FALSE, FALSE)", "COALESCE(FALSE, FALSE)"),
     ],
 )

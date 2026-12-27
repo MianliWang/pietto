@@ -43,7 +43,7 @@ fn in_child(name: &str) -> bool {
     false
 }
 
-/// The `setup` fixture: a v7 workspace of the small bundle template, its publisher closed;
+/// The `setup` fixture: a v8 workspace of the small bundle template, its publisher closed;
 /// `None` where the file system is not qualified (Python returned early too).
 struct Setup {
     store: forge::Store,
@@ -60,7 +60,7 @@ fn setup(tag: &str) -> Option<Setup> {
         &root.join("workspace"),
         &built.template,
         &[PyValue::Int(1.into())],
-        w::FORMAT_V7,
+        w::FORMAT_V8,
     );
     store.publisher.close().expect("publisher closes");
     let trust = rt::Trust {
@@ -97,6 +97,7 @@ fn source(route: &str) -> Arc<rt::NativeSource> {
             sslmode: "disable".to_owned(),
             ca_file: None,
         })),
+        verify: pietto_exec::_project::project_execution::Verify::Trust,
         schemas: vec!["public".to_owned(), "pg_catalog".to_owned()],
         limits: ExecutionLimits {
             batch_rows: 2,

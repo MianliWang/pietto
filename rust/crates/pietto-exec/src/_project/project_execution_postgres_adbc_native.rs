@@ -30,6 +30,7 @@ use pietto_plan::_project::project_sql_plan::Raised;
 use crate::_project::project_execution::{
     ExecutionError, ExecutionFailure, PostgresAccess, refuse_ambient,
 };
+use crate::_project::project_execution_interrupt::connecting;
 use crate::_project::project_execution_postgres::{
     OwnerError, failure as owner_failure, int, null_device,
 };
@@ -43,11 +44,24 @@ use crate::py::PostgresAccessOrMySQLAccess as Access;
 /// adbc-driver-manager distribution is checked or imported (ALPHA-COMPAT 5, lane l5depsdrop).
 pub const DRIVERS: &[(&str, &str, Option<&str>)] = &[
     ("adbc-driver-postgresql", "1.13.0", None),
-    ("pyarrow", "26.0.1", Some("pyarrow")),
+    ("pyarrow", "27.0.0", Some("pyarrow")),
 ];
 
 /// py: `_project/project_execution_postgres_adbc_native.py:29`
-pub const CONTEXT_SQL: &str = "SELECT current_setting('server_version_num')::integer,current_database()::text,current_user::text,session_user::text,(SELECT oid::bigint FROM pg_catalog.pg_roles WHERE rolname=current_user),(SELECT oid::bigint FROM pg_catalog.pg_database WHERE datname=current_database()),pg_backend_pid(),pg_current_xact_id()::text,current_setting('transaction_isolation'),current_setting('transaction_read_only'),current_setting('client_encoding'),current_setting('search_path'),current_setting('TimeZone'),current_setting('extra_float_digits'),current_setting('DateStyle'),current_setting('standard_conforming_strings'),inet_server_addr()::text,inet_server_port(),pg_postmaster_start_time()::text";
+/// It sets the style of dates to ISO for the transaction. The order of day and month stays the
+/// server's: a view that casts a text to a date follows it, and no text that Pietto writes does.
+pub const CONTEXT_SQL: &str = "SELECT current_setting('server_version_num')::integer,current_database()::text,current_user::text,session_user::text,(SELECT oid::bigint FROM pg_catalog.pg_roles WHERE rolname=current_user),(SELECT oid::bigint FROM pg_catalog.pg_database WHERE datname=current_database()),pg_backend_pid(),pg_current_xact_id()::text,current_setting('transaction_isolation'),current_setting('transaction_read_only'),current_setting('client_encoding'),current_setting('search_path'),current_setting('TimeZone'),current_setting('extra_float_digits'),set_config('DateStyle','ISO',true),current_setting('standard_conforming_strings'),inet_server_addr()::text,inet_server_port(),pg_postmaster_start_time()::text";
+
+/// What [`CONTEXT_SQL`] finds from `transaction_read_only` on, any of each.
+pub const SETTINGS: [&[&str]; 7] = [
+    &["on"],
+    &["UTF8"],
+    &["pg_catalog"],
+    &["UTC"],
+    &["1"],
+    &["ISO, MDY", "ISO, DMY", "ISO, YMD"],
+    &["on"],
+];
 
 /// py: `_project/project_execution_postgres_adbc_native.py:31`
 /// Generated refinement pages, and the statements that `outgrows_jit` names, run with JIT off for
@@ -131,7 +145,7 @@ pub fn connection_uri(a: &PostgresAccess, timeout: &str) -> String {
         ("passfile", "/dev/null"),
         ("connect_timeout", timeout),
         ("application_name", "pietto_postgres_adbc"),
-        ("options", "-c statement_timeout=10000 -c client_encoding=UTF8 -c search_path=pg_catalog -c timezone=UTC -c extra_float_digits=1 -c DateStyle=ISO,MDY -c standard_conforming_strings=on"),
+        ("options", "-c statement_timeout=10000 -c client_encoding=UTF8 -c search_path=pg_catalog -c timezone=UTC -c extra_float_digits=1 -c standard_conforming_strings=on"),
     ]
     .map(|(k, v)| format!("{}={}", quote(k), quote(v)));
     format!("postgresql:///?{}", settings.join("&"))
@@ -156,13 +170,21 @@ pub fn connect(owner: &mut PostgresADBCExecution) -> Result<(), OwnerError> {
     }
     let uri = connection_uri(a, &ceil(owner._remaining()?).clamp(2, 10).to_string());
     owner._checkpoint()?;
-    let database = Database::new(&library, &uri).map_err(adbc_error)?;
+    let control = owner.control();
+    let opened = connecting(
+        || control.is_set(),
+        move || {
+            Database::new(&library, &uri).map(|database| {
+                let connection = Connection::new(&database);
+                (database, connection)
+            })
+        },
+    )?;
+    let (database, connection) = opened.map_err(adbc_error)?;
     owner._database = Some(database);
     owner.event("database_registered", Fact::Str(owner.attempt.clone()));
     owner._checkpoint()?;
-    let connection =
-        Connection::new(owner._database.as_ref().expect("registered")).map_err(adbc_error)?;
-    owner.register_connection(connection);
+    owner.register_connection(connection.map_err(adbc_error)?);
     owner.event("connection_registered", Fact::Str(owner.attempt.clone()));
     let status = owner.transaction_status().unwrap_or("unknown");
     owner.event("initial_transaction_status", Fact::Str(status.to_owned()));
@@ -462,6 +484,23 @@ impl NativeStatement {
         owner: &PostgresADBCExecution,
         count: usize,
     ) -> Result<Vec<Vec<Native>>, OwnerError> {
+        self.fetch_rows(owner, count, Batch::row)
+    }
+
+    fn fetch_stored(
+        &mut self,
+        owner: &PostgresADBCExecution,
+        count: usize,
+    ) -> Result<Vec<Vec<Native>>, OwnerError> {
+        self.fetch_rows(owner, count, Batch::stored_row)
+    }
+
+    fn fetch_rows(
+        &mut self,
+        owner: &PostgresADBCExecution,
+        count: usize,
+        row: fn(&Batch, usize) -> Result<Vec<Native>, &'static str>,
+    ) -> Result<Vec<Vec<Native>>, OwnerError> {
         owner._checkpoint()?;
         let mut rows = Vec::new();
         while let Some(batch) = self.batches.front() {
@@ -470,7 +509,7 @@ impl NativeStatement {
             }
             let length = (count - rows.len()).min(batch.num_rows - self.offset);
             for j in self.offset..self.offset + length {
-                rows.push(batch.row(j).map_err(|class| Raised::new(class, ""))?);
+                rows.push(row(batch, j).map_err(|class| Raised::new(class, ""))?);
             }
             self.offset += length;
             self.delivered += length as i64;
@@ -481,6 +520,21 @@ impl NativeStatement {
         }
         owner._checkpoint()?;
         Ok(rows)
+    }
+
+    /// The whole result of an unsent statement, at most `maximum` rows.
+    fn read(
+        &mut self,
+        owner: &PostgresADBCExecution,
+        maximum: i64,
+        fetch: fn(&mut Self, &PostgresADBCExecution, usize) -> Result<Vec<Vec<Native>>, OwnerError>,
+    ) -> Result<(Vec<AdbcColumnMeta>, Vec<Vec<Native>>), OwnerError> {
+        let schema = self.execute(owner, maximum, false)?;
+        let rows = fetch(self, owner, usize::try_from(maximum + 1).unwrap_or(0))?;
+        if !self.exhausted() || rows.len() as i64 > maximum {
+            return Err(ExecutionError::new("POSTGRES_ADBC_CONTROL_TERMINAL").into());
+        }
+        Ok((schema, rows))
     }
 
     /// py: line 279
@@ -529,11 +583,7 @@ pub fn read_control(
     );
     let old = owner.set_finalizing(finalizing);
     let read = (|| {
-        let schema = statement.execute(owner, maximum, false)?;
-        let rows = statement.fetch(owner, usize::try_from(maximum + 1).unwrap_or(0))?;
-        if !statement.exhausted() || rows.len() as i64 > maximum {
-            return Err(ExecutionError::new("POSTGRES_ADBC_CONTROL_TERMINAL").into());
-        }
+        let (schema, rows) = statement.read(owner, maximum, NativeStatement::fetch)?;
         if !finalizing {
             owner._charge_internal(&rows, statement.bytes)?;
         }
@@ -550,4 +600,24 @@ pub fn read_control(
     statement.close(owner);
     owner.set_finalizing(old);
     read
+}
+
+/// The rows of a rule's statement, at most `maximum`, each value as [`Batch::stored_row`]
+/// gives it. They come through COPY, batch by batch under `max_bytes`: libpq holds any other
+/// result whole.
+///
+/// # Errors
+/// As [`read_control`]'s.
+pub fn read_stored(
+    owner: &PostgresADBCExecution,
+    sql: &str,
+    maximum: i64,
+) -> Result<Vec<Vec<Native>>, OwnerError> {
+    let mut statement =
+        NativeStatement::new(sql.as_bytes(), Vec::new(), Vec::new(), "control", true);
+    let read = statement.read(owner, maximum, NativeStatement::fetch_stored);
+    statement.close(owner);
+    let (_, rows) = read?;
+    owner._charge_internal(&rows, statement.bytes)?;
+    Ok(rows)
 }

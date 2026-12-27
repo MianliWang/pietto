@@ -15,8 +15,9 @@ use std::ops::ControlFlow;
 use std::sync::{Arc, PoisonError};
 
 use crate::execution::_errors::{
-    Raised, RequestRejected, failure, sink_failure, workspace_failure,
+    Failure, Raised, RequestRejected, failure, sink_failure, workspace_failure,
 };
+use crate::execution::_reason;
 use crate::execution::_saved;
 use crate::execution::_workspace::_store_root;
 use crate::py::Value;
@@ -103,6 +104,8 @@ pub struct RelayReply {
     pub terminal: Option<String>,
     pub settlement: Option<String>,
     pub cleanup: Option<std::sync::Arc<crate::execution::_relay::RelayCloseHandle>>,
+    /// As in [`_saved::SaveReply`].
+    pub failure: Option<Failure>,
 }
 
 /// py: `execution/_relay.py:69`
@@ -263,8 +266,6 @@ pub fn relay_live(
         isolation.text().unwrap_or_default(),
         None,
         &binding,
-        &supplied,
-        _saved::_named(named.as_deref()).as_ref(),
         supported,
     )? {
         ControlFlow::Break(reply) => {
@@ -277,9 +278,10 @@ pub fn relay_live(
                 terminal: Some(reply.terminal),
                 settlement: None,
                 cleanup: None,
+                failure: reply.failure,
             }));
         }
-        ControlFlow::Continue((_, job, generation)) => (job, generation),
+        ControlFlow::Continue(registered) => registered,
     };
     let trust = _saved::_trust(template, supported);
     let ran = jobs::relay(
@@ -291,6 +293,7 @@ pub fn relay_live(
         route.text().unwrap_or_default(),
         private_access,
         _saved::_schemas(&schemas),
+        _saved::_verify(premise),
         _saved::_limits(&private_limits),
         isolation.text().unwrap_or_default(),
         supplied,
@@ -301,6 +304,8 @@ pub fn relay_live(
         private_limits.batch_rows,
         private_limits.batch_rows,
         supported.to_vec(),
+        operation.text().map(str::to_owned),
+        Some(_reason::_classify),
     );
     let (state, pending) =
         ran.map_err(|error| RequestRejected::new(workspace_failure(&Raised::from(&error))))?;
@@ -313,5 +318,6 @@ pub fn relay_live(
         terminal: state.terminal,
         settlement: Some(state.settlement),
         cleanup: pending.map(|pending| Arc::new(RelayCloseHandle::new(pending))),
+        failure: (state.reason).and_then(|record| _reason::_read(&record, template)),
     }))
 }

@@ -19,7 +19,7 @@ fault-seam = []
 forge-hooks = ["pietto-emit/forge-hooks"]
 
 [dependencies]
-indexmap = "=2.14.2"
+indexmap = "=2.15.0"
 pietto-plan = { path = "../pietto-plan" }
 pietto-emit = { path = "../pietto-emit" }
 pietto-sql = { path = "../pietto-sql" }
@@ -43,9 +43,9 @@ arrow-schema = { version = "=60.2.0", default-features = false }
 
 [dev-dependencies]
 # The scripted MySQL and PostgreSQL test servers' TLS (tests/scripted): the version pietto-drivers pins.
-rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+rustls = { version = "=0.23.49", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 # The scripted PostgreSQL server's SCRAM-SHA-256: the version pietto-drivers pins.
-aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["aws-lc-sys"] }
+aws-lc-rs = { version = "=1.20.0", default-features = false, features = ["aws-lc-sys"] }
 base64 = "=0.23.1"
 # Forge ports (L5-FORGE-INDEX §3): `match=` patterns as regexes; regex 1.13.2 is in Cargo.lock.
 regex = "=1.13.2"
@@ -58,6 +58,8 @@ pietto-exec = { path = ".", features = ["forge-hooks"] }
 # The call-scope audit of the l5fp-plan2 forge ports (`project_verification_scope::audit`); the
 # recorded compiled descriptions of the fixtures (`recorded_payload`).
 pietto-project-base = { path = "../pietto-project-base", features = ["forge-counters", "forge-records"] }
+# The recorded answers read a dotted number as a Float (`forge_float_literals`, test-only).
+pietto-syntax = { path = "../pietto-syntax", features = ["forge-float-literals"] }
 
 [[test]]
 name = "integration"
@@ -74,9 +76,9 @@ name = "pg_admissions_oracle"
 [[test]]
 name = "my_owner_oracle"
 
-# Phase87's declared-key verification (`verify_keys`).
+# The verification of a statement's premises (`verify`).
 [[test]]
-name = "key_verification"
+name = "premise_verification"
 
 # These set the process's working directory, so each keeps a process of its own.
 [[test]]

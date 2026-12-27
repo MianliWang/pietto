@@ -13,6 +13,8 @@
 //! select all rows of the relation by its name for each read, which these oracle facts do not hold.
 
 mod common;
+#[path = "../../pietto-emit/tests/forge/recorded_orders.rs"]
+mod recorded_orders;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -223,7 +225,7 @@ fn owners(line: &Json) -> Option<Vec<(usize, Plan)>> {
                                 for (_, group) in &mut mutated.members {
                                     for record in group.iter_mut() {
                                         if record.address == records[a].address {
-                                            record.values[j] = value.clone();
+                                            Arc::make_mut(record).values[j] = value.clone();
                                         }
                                     }
                                 }
@@ -231,7 +233,9 @@ fn owners(line: &Json) -> Option<Vec<(usize, Plan)>> {
                             })
                             .collect();
                         Ok(Child {
-                            bytes: String::from_utf8(raw).expect("utf-8"),
+                            bytes: recorded_orders::unplaced(
+                                std::str::from_utf8(&raw).expect("utf-8"),
+                            ),
                             check: verdict(&child),
                             mutants,
                         })
@@ -285,6 +289,7 @@ fn difference(mine: &Plan, theirs: &Plan) -> String {
 
 #[test]
 fn retained_owners_match_the_oracle() {
+    let _floats = pietto_syntax::forge_float_literals::read();
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let path = std::env::var("PIETTO_COMPILED_LOGICAL").map_or_else(
         |_| manifest.join("tests/fixtures/logical.jsonl"),

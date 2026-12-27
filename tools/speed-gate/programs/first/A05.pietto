@@ -1,0 +1,7 @@
+from "binding.pietto" import source events
+
+query a05:
+    from events
+    select user_id, event_id, event_time, kind
+    qualify row_number() window(partition by user_id order by event_time desc, event_id desc, ingest_id) == 1
+    order by user_id

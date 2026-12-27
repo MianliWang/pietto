@@ -11,6 +11,7 @@ from pietto.execution._access import (
     PostgresAccess,
     PostgresDeploymentPremise,
 )
+from pietto.execution._errors import Failure
 from pietto.execution._query import CompiledQuery
 from pietto.execution._workspace import (
     OperationReply,
@@ -57,14 +58,15 @@ class SaveReply:
     terminal: str
     settlement: str | None
     cleanup: SaveCloseHandle | None = None
+    # What execute() gives for the same cause; None where nothing failed.
+    failure: Failure | None = None
 
 
 def _native_saved(reply, handle, fields):
     """A SaveReply or RelayReply of the extension's fields, its cleanup around the
     extension's pending close."""
-    workspace, operation, job, generation, admission, terminal, settlement, cleanup = (
-        fields
-    )
+    workspace, operation, job, generation, admission, terminal, settlement = fields[:7]
+    cleanup, failure = fields[7:]
     return reply(
         workspace,
         None if operation is None else _native_reply(operation),
@@ -74,6 +76,7 @@ def _native_saved(reply, handle, fields):
         terminal,
         settlement,
         None if cleanup is None else handle(cleanup),
+        failure,
     )
 
 

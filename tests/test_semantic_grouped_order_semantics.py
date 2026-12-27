@@ -184,7 +184,7 @@ def test_grouped_order_preserves_invalid_aggregate_primary_diagnostic() -> None:
     assert _errors(result) == [
         (
             "PIE-S2314",
-            "Aggregate function sum expects Int, Float, or Decimal field argument, "
+            "Aggregate function sum expects Int, Float, Decimal, or Duration field argument, "
             "got Text",
         ),
         (
@@ -203,10 +203,13 @@ def test_grouped_order_rejects_unsupported_computed_projection_output() -> None:
     )
 
     assert _errors(result) == [
-        (
-            "PIE-S2319",
-            "Grouped scalar projection expressions are not supported yet; select the GROUP BY keys and aggregates by name here, then compute or add the column in another query that reads this one with `from` and has no `group by`",
-        ),
+        *[
+            (
+                "PIE-S2318",
+                "Grouped projection is not a GROUP BY key: amount; add amount to `group by`, or select an aggregate of it, such as `max(amount)`",
+            )
+        ]
+        * 2,
         (
             "PIE-S2321",
             "Unsupported grouped ORDER BY item; expected a supported select output name",
@@ -293,7 +296,7 @@ def test_an_order_by_of_an_output_its_aggregate_refuses_adds_no_error(
         "shape Line:\n    flag: Text\n    price: Decimal(12, 2)\n    discount: Decimal(12, 2)\n"
         'source lines: Line = postgres.table("lines")\n'
         "query q:\n    from lines\n    group by flag\n"
-        "    select flag, revenue = sum(price * (1 - discount))\n"
+        "    select flag, revenue = sum(price / discount)\n"
         "    order by revenue desc\n"
     )
     (tmp_path / "main.pietto").write_text(source, encoding="utf-8")

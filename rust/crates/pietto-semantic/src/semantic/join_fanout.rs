@@ -14,13 +14,13 @@
     clippy::enum_variant_names
 )] // Python names kept (RS-6)
 
-use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::cell::{OnceCell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use indexmap::{IndexMap, IndexSet};
 use pietto_ast::ast_nodes::{
-    Ast, AuthoredJoinKind, CallExpr, Definition, Expr, Id, NameOrDotted, NodeId, SelectItem,
+    Ast, AuthoredJoinKind, Definition, Expr, Id, NameOrDotted, NodeId, SelectItem, ShapeDef,
     SourceDef, TypeDef, TypeExpr,
 };
 use pietto_diag::errors::{Diagnostic, Severity};
@@ -28,18 +28,20 @@ use pyvalue::PyError;
 
 use crate::py::{NameExprOrDottedNameExpr, SourceDefOrTableDefOrQueryDef, TableDefOrQueryDef};
 use crate::semantic::aggregates::{
-    COUNT_AGGREGATE_NAME, COUNT_DISTINCT_AGGREGATE_NAME, MAX_AGGREGATE_NAME, MIN_AGGREGATE_NAME,
-    ORDERED_VALUE_AGGREGATE_NAMES, aggregate_composition_leaves, child_expressions,
-    semantic_aggregate_call_name,
+    COUNT_AGGREGATE_NAME, aggregate_composition_leaves, branch_values, child_expressions,
+    contains_semantic_aggregate, counts_each_row, semantic_aggregate_call_name,
 };
+use crate::semantic::grouping_sets::{keys_of_every_set, sets_of};
 use crate::semantic::join_rows::{
-    _held, _only_null, _unknown, Answer, Atom, JoinSide, KeyMatch, LeafKey, OrphanFree, RegionJoin,
-    SourceMatch, UseSet, Values, always_null, never_true, orphan_free_dependencies, written_answer,
+    _held, _only_null, _unknown, Answer, Atom, JoinSide, KeyMatch, LeafKey, OrphanFree, OrphanRows,
+    RegionJoin, SourceMatch, UseSet, Values, always_null, never_true, orphan_free_dependencies,
+    written_answer,
 };
 use crate::semantic::model::{
     EffectiveNullability, JoinFieldRef, JoinInfo, RelationJoinsInfo, RelationshipCallInfo,
     ResolvedType, RowSchema, TypeKind,
 };
+use crate::semantic::premises::{Relied, SourceKey};
 use crate::semantic::relationship_predicates::mandatory_field_equalities;
 
 /// `JoinFieldRef` pairs of one `on`.
@@ -48,23 +50,17 @@ type Pairs = Vec<(Arc<JoinFieldRef>, Arc<JoinFieldRef>)>;
 /// py: `semantic/join_fanout.py:53`
 pub const _NOT_FACTORS: &[AuthoredJoinKind] = &[AuthoredJoinKind::Semi, AuthoredJoinKind::Anti];
 
-/// py: `semantic/join_fanout.py:58` — the aggregates whose value is a
-/// function of the set of non-NULL argument values of a group.
-pub const _SET_INSENSITIVE: &[&str] = &[
-    MIN_AGGREGATE_NAME,
-    MAX_AGGREGATE_NAME,
-    COUNT_DISTINCT_AGGREGATE_NAME,
-];
-
 /// py: `semantic/join_fanout.py:82` — the end of every PIE-S2381 message.
-pub const TWO_LEVEL_ROUTE: &str = "; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it";
+pub const TWO_LEVEL_ROUTE: &str = "; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it; to add a value once for each joined row instead, select `lines = count()` in that first query and sum the value times `lines`";
 
 /// py: `semantic/join_fanout.py:90` — each key field needs one reached
 /// determinant.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct _KeyDependency {
     pub determinants: Vec<BTreeSet<i64>>,
     pub target: i64,
+    /// The declared keys that prove it.
+    pub relied: Relied,
 }
 impl _KeyDependency {
     /// py: line 102
@@ -115,9 +111,17 @@ fn field_read(info: &RelationJoinsInfo, node: Expr) -> Option<&Arc<JoinFieldRef>
         .flatten()
 }
 
-/// py: `semantic/join_fanout.py:105` — one PIE-S2381 per refused aggregate
-/// call, one inside a scalar composition included, in select order.
-pub fn join_fanout_diagnostics(
+/// The declared keys that admit an aggregate, or its refusal.
+pub type FanOutProof = Result<Vec<SourceKey>, Arc<Diagnostic>>;
+
+/// The declared keys by which an aggregate reads each row once where one value of its argument, the
+/// argument itself or a branch of it, reads the inputs at these places alone.
+pub type OfValue<'o> = dyn Fn(Expr, Expr, &BTreeSet<usize>) -> Option<Vec<SourceKey>> + 'o;
+
+/// py: `semantic/join_fanout.py:105` — what `then` makes of one PIE-S2381 per
+/// refused aggregate call, one inside a scalar composition included, in select
+/// order, of the keys that admit each other one, and of [`OfValue`].
+pub fn join_fanout_proofs<T>(
     ast: &Ast,
     definition: &TableDefOrQueryDef,
     info: &Arc<RelationJoinsInfo>,
@@ -127,7 +131,8 @@ pub fn join_fanout_diagnostics(
     let_expressions: &IndexMap<String, Expr>,
     type_expansions: &IndexMap<Id<TypeExpr>, Arc<ResolvedType>>,
     relationship_calls: &[Arc<RelationshipCallInfo>],
-) -> Vec<Arc<Diagnostic>> {
+    then: impl FnOnce(Vec<(Expr, FanOutProof)>, &OfValue<'_>) -> T,
+) -> T {
     // Factors: the FROM input and every JOIN target other than SEMI and ANTI.
     let mut factors: BTreeSet<i64> = BTreeSet::from([0]);
     factors.extend(
@@ -141,6 +146,11 @@ pub fn join_fanout_diagnostics(
         .iter()
         .map(|item| _declared_keys(ast, &item.relation, type_symbols))
         .collect();
+    let relied: Vec<Vec<Relied>> = info
+        .inputs
+        .iter()
+        .map(|item| _declarations(ast, &item.relation, type_symbols))
+        .collect();
     let on_pairs = _on_pairs(ast, info);
     let types = _field_types(ast, info, type_expansions);
     let anti_joins = _anti_join_dependencies(ast, definition, info, source_row_schemas);
@@ -148,12 +158,13 @@ pub fn join_fanout_diagnostics(
         ast,
         definition,
         info,
-        &keys,
+        (&keys, &relied),
         &on_pairs,
         &types,
         relationship_calls,
     );
     key_dependencies.extend(anti_joins.iter().cloned());
+    key_dependencies.extend(_one_row_dependencies(info, &keys));
     // The inputs NULL-extended on every row WHERE keeps.
     let nulled = _null_followers(
         &anti_joins
@@ -164,7 +175,7 @@ pub fn join_fanout_diagnostics(
         &on_pairs,
     );
     let grouped = _grouped_fields(ast, definition, info, let_expressions);
-    let protected = _group_protection(info, &keys, &factors, source_row_schemas, &grouped);
+    let protected = _group_protection(info, &keys, &relied, &factors, source_row_schemas, &grouped);
     let rows = _JoinedRows {
         ast,
         info,
@@ -184,9 +195,29 @@ pub fn join_fanout_diagnostics(
         let_expressions,
         where_expression: where_expression(ast, definition).map(|(_, expression)| expression),
         answers: RefCell::default(),
+        orphans: OrphanRows::default(),
     };
-    let mut joins: Option<Vec<RegionJoin<'_>>> = None;
-    let mut diagnostics = Vec::new();
+    let joins: OnceCell<Vec<RegionJoin<'_>>> = OnceCell::new();
+    let admits = |seed: &BTreeSet<i64>, dependencies: &[Arc<_KeyDependency>]| {
+        let used = _witness(seed, dependencies, &protected, &factors)?;
+        Some(used.keys().to_vec())
+    };
+    // What holds only on the rows that an aggregate of `value`, a branch of `argument`, reads, as a
+    // project proves it. An error in that evidence proves nothing, so the aggregate stays refused.
+    let more = |value: Expr, argument: Expr| {
+        let joins = joins.get_or_init(|| _region_joins(&rows, &keys, &relied, &on_pairs, &types));
+        let proved = |value| {
+            _orphan_free_dependencies(&rows, joins, &keys, &grouped, value).unwrap_or_default()
+        };
+        let own = proved(value);
+        let mut usable = key_dependencies.clone();
+        usable.extend(_input_dependencies(joins, &own));
+        if value != argument {
+            usable.extend(_input_dependencies(joins, &proved(argument)));
+        }
+        (own, usable)
+    };
+    let mut proofs = Vec::new();
     let select_items = of_definition!(ast, definition, |b| b.select_items.clone());
     // An aggregate inside a composition reads the same JOIN rows as one alone.
     let leaves = select_items
@@ -206,55 +237,83 @@ pub fn join_fanout_diagnostics(
             // count() counts JOIN rows by definition.
             continue;
         }
-        if _SET_INSENSITIVE.contains(&name.as_str()) {
+        // `first` and `last` are PIE-S2334 over any JOIN rows, so no remedy here could admit them.
+        if !counts_each_row(&name) {
             continue;
         }
-        if ORDERED_VALUE_AGGREGATE_NAMES.contains(&name.as_str()) {
-            // A single file refuses `first` and `last` over any JOIN rows (PIE-S2334 of
-            // ordered_values.rs), so no remedy here could admit them; judge them again once a
-            // single file admits them over JOIN rows, as a project does.
+        let Some(&argument) = arguments.first() else {
             continue;
+        };
+        // Each value of a conditional is judged as an argument of its own; its test decides which
+        // value a row gives, as WHERE decides which rows there are.
+        let values = branch_values(ast, argument, |value| match value {
+            Expr::NameExpr(id) if !info.field_reads.contains_key(&value) => {
+                let_expressions.get(&ast.get(id).name).copied()
+            }
+            _ => None,
+        });
+        let conditional = values.is_some();
+        let mut proof = Ok(Vec::new());
+        for value in values.unwrap_or_else(|| vec![argument]) {
+            let read = _argument_fields(ast, value, info, let_expressions);
+            let mut seed: BTreeSet<i64> = read.iter().map(|(input, _)| *input).collect();
+            if conditional && seed.is_empty() {
+                // A constant counts JOIN rows, as `count()` does.
+                continue;
+            }
+            let mut is_admitted = |dependencies: &[Arc<_KeyDependency>]| {
+                let used = admits(&seed, dependencies);
+                if let (Ok(keys), Some(used)) = (&mut proof, &used) {
+                    keys.extend_from_slice(used);
+                }
+                used.is_some()
+            };
+            if is_admitted(&key_dependencies) {
+                continue;
+            }
+            let (own, usable) = more(value, argument);
+            if is_admitted(&usable) {
+                continue;
+            }
+            seed.extend(protected.keys().copied());
+            let named: IndexSet<String> = (read.into_iter())
+                .filter(|_| conditional)
+                .map(|(_, field)| _field_text(ast, field))
+                .collect();
+            let message = _message(
+                ast,
+                info,
+                &Vec::from_iter(named),
+                &factors,
+                &seed,
+                &usable,
+                &keys,
+                &on_pairs,
+                &types,
+                &own.matched,
+                &nulled,
+            );
+            proof = Err(Arc::new(crate::py::diagnostic(
+                &ast.get(call).span,
+                "PIE-S2381",
+                Severity::Error,
+                message + TWO_LEVEL_ROUTE,
+                None,
+            )));
+            break;
         }
-        let mut seed = _argument_inputs(ast, call, info, let_expressions);
-        seed.extend(protected.iter().copied());
-        if factors.is_subset(&_closure(&seed, &key_dependencies)) {
-            continue;
-        }
-        // What holds only on the rows this aggregate reads, as a project proves it. An error
-        // in that evidence proves nothing, so the aggregate stays refused.
-        let joins = joins.get_or_insert_with(|| _region_joins(&rows, &keys, &on_pairs, &types));
-        let own = arguments
-            .first()
-            .and_then(|&argument| {
-                _orphan_free_dependencies(&rows, joins, &keys, &grouped, argument).ok()
-            })
-            .unwrap_or_default();
-        let mut usable = key_dependencies.clone();
-        usable.extend(_input_dependencies(joins, &own));
-        if factors.is_subset(&_closure(&seed, &usable)) {
-            continue;
-        }
-        let message = _message(
-            ast,
-            info,
-            &factors,
-            &seed,
-            &usable,
-            &keys,
-            &on_pairs,
-            &types,
-            &own.matched,
-            &nulled,
-        );
-        diagnostics.push(Arc::new(crate::py::diagnostic(
-            &ast.get(call).span,
-            "PIE-S2381",
-            Severity::Error,
-            message + TWO_LEVEL_ROUTE,
-            None,
-        )));
+        proofs.push((leaf, proof));
     }
-    diagnostics
+    then(proofs, &|site, value, places| {
+        let Expr::CallExpr(call) = site else {
+            return None;
+        };
+        let argument = *ast.get(call).arguments.first()?;
+        let seed = (places.iter())
+            .map(|place| i64::try_from(*place).ok())
+            .collect::<Option<_>>()?;
+        admits(&seed, &key_dependencies).or_else(|| admits(&seed, &more(value, argument).1))
+    })
 }
 
 /// The joined rows of one relation as [`written_answer`] reads them. An input's identity is
@@ -266,6 +325,7 @@ struct _JoinedRows<'a> {
     let_expressions: &'a IndexMap<String, Expr>,
     where_expression: Option<Expr>,
     answers: RefCell<HashMap<Expr, _Answers<'a>>>,
+    orphans: OrphanRows,
 }
 
 /// What one expression reads, its `let` values followed, and what it can be for each choice of
@@ -380,6 +440,7 @@ impl<'a> _JoinedRows<'a> {
 fn _region_joins<'a>(
     rows: &'a _JoinedRows<'_>,
     keys: &'a [Vec<Vec<String>>],
+    relied: &'a [Vec<Relied>],
     on_pairs: &IndexMap<i64, Pairs>,
     types: &HashMap<JoinFieldRef, String>,
 ) -> Vec<RegionJoin<'a>> {
@@ -397,7 +458,7 @@ fn _region_joins<'a>(
             let pairs = on_pairs.get(&join.ordinal).map_or(&[][..], Vec::as_slice);
             let mut key_matches = Vec::new();
             for &input in left_inputs.iter().chain([&target]) {
-                for key in &keys[input] {
+                for (index, key) in keys[input].iter().enumerate() {
                     if let Some(determinants) =
                         _key_determinants(pairs, info.inputs[input].ordinal, key, types)
                     {
@@ -407,29 +468,34 @@ fn _region_joins<'a>(
                                 .iter()
                                 .map(|inputs| inputs.iter().map(|&item| position(item)).collect())
                                 .collect(),
+                            relied: relied_key(relied, input, index),
                         });
                     }
                 }
             }
             RegionJoin {
                 kind: join.kind.value(),
-                forward_one: key_matches.iter().any(|item| item.input == target),
+                // An asof JOIN keeps at most one target row per earlier row.
+                forward_one: (key_matches.iter())
+                    .find(|item| item.input == target)
+                    .map(|item| item.relied.clone())
+                    .or_else(|| join.latest.is_some().then(Relied::default)),
                 target,
                 rejects: Box::new(move |nulls, maybe| match join.condition {
                     Some(condition) => Ok(never_true(&rows.answer(condition, nulls, maybe)?.0)),
                     None => Ok(false),
                 }),
-                pins: key_matches
-                    .iter()
+                // The first key of an input that pins it.
+                pins: (key_matches.iter().rev())
                     .filter(|item| {
                         item.input != target
                             && item.fields.iter().all(|inputs| inputs.contains(&target))
                     })
-                    .map(|item| item.input)
+                    .map(|item| (item.input, item.relied.clone()))
                     .collect(),
                 source_match: _source_match(rows, join, pairs, types),
                 holds_one: Box::new(move |held| {
-                    keys[target].iter().any(|key| {
+                    let index = keys[target].iter().position(|key| {
                         !key.is_empty()
                             && key.iter().all(|field| {
                                 let read = JoinFieldRef {
@@ -438,7 +504,8 @@ fn _region_joins<'a>(
                                 };
                                 rows.leaf_key(&read).is_some_and(|key| held.contains(&key))
                             })
-                    })
+                    })?;
+                    Some(relied_key(relied, target, index))
                 }),
                 key_matches,
                 left_inputs,
@@ -531,6 +598,7 @@ fn _orphan_free_dependencies(
     };
     orphan_free_dependencies(
         &joins.iter().collect::<Vec<_>>(),
+        &rows.orphans,
         &mut unread,
         &mut grouped_holder,
         &mut held,
@@ -567,14 +635,15 @@ fn _input_dependencies(joins: &[RegionJoin<'_>], own: &OrphanFree) -> Vec<Arc<_K
             Arc::new(_KeyDependency {
                 determinants,
                 target: ordinal(dependency.dependent),
+                relied: dependency.relied.clone(),
             })
         })
         .collect()
 }
 
 /// py: `semantic/join_fanout.py:184` — the field sets of a source shape's
-/// `unique` items in declaration order, or the output keys of a grouped
-/// table or query.
+/// `unique` items in declaration order, or the output keys of a table or
+/// query that aggregates.
 pub fn _declared_keys(
     ast: &Ast,
     relation: &SourceDefOrTableDefOrQueryDef,
@@ -589,29 +658,69 @@ pub fn _declared_keys(
             return _grouped_keys(ast, &TableDefOrQueryDef::QueryDef(*id));
         }
     };
-    let Some(shape_name) = &ast.get(source).shape_name else {
+    let Some(shape) = _source_shape(ast, source, type_symbols) else {
         return Vec::new();
     };
-    let Some(Definition::ShapeDef(shape)) = type_symbols.get(shape_name) else {
-        return Vec::new();
-    };
-    ast.get(*shape)
+    ast.get(shape)
         .uniques()
         .into_iter()
         .map(|unique| ast.get(unique).field_names.clone())
         .collect()
 }
 
+/// The declaration behind each of the `_declared_keys` of a source; none for those of a relation
+/// that aggregates, which hold in every state of the data.
+fn _declarations(
+    ast: &Ast,
+    relation: &SourceDefOrTableDefOrQueryDef,
+    type_symbols: &IndexMap<String, Definition>,
+) -> Vec<Relied> {
+    let Some((source, shape)) = source_of(relation)
+        .and_then(|source| Some((source, _source_shape(ast, source, type_symbols)?)))
+    else {
+        return Vec::new();
+    };
+    (ast.get(shape).uniques().into_iter())
+        .map(|unique| Relied::from((source, unique)))
+        .collect()
+}
+
+fn relied_key(relied: &[Vec<Relied>], input: usize, key: usize) -> Relied {
+    relied[input].get(key).cloned().unwrap_or_default()
+}
+
+fn _source_shape(
+    ast: &Ast,
+    source: Id<SourceDef>,
+    type_symbols: &IndexMap<String, Definition>,
+) -> Option<Id<ShapeDef>> {
+    match type_symbols.get(ast.get(source).shape_name.as_ref()?)? {
+        Definition::ShapeDef(shape) => Some(*shape),
+        _ => None,
+    }
+}
+
 /// py: `semantic/join_fanout.py:201` — the output names of every GROUP BY
-/// key of a grouped relation, each key selected as its plain read.
+/// key of a grouped relation, each key selected as its plain read; the key of
+/// no field where aggregates without GROUP BY make one row.
 pub fn _grouped_keys(ast: &Ast, relation: &TableDefOrQueryDef) -> Vec<Vec<String>> {
     let (clause, select_items) = of_definition!(ast, relation, |b| (
         b.group_by_clause,
         b.select_items.clone()
     ));
     let Some(clause) = clause else {
-        return Vec::new();
+        let one_row = (select_items.iter())
+            .any(|item| contains_semantic_aggregate(ast, ast.get(*item).expression));
+        return if one_row {
+            vec![Vec::new()]
+        } else {
+            Vec::new()
+        };
     };
+    if !sets_of(ast, Some(clause)).is_empty() {
+        // A total has None for a key, as the group of None has.
+        return Vec::new();
+    }
     let mut names: IndexSet<String> = IndexSet::new();
     for &group in &ast.get(clause).items {
         let written = _field_text(ast, ast.get(group).key);
@@ -621,7 +730,7 @@ pub fn _grouped_keys(ast: &Ast, relation: &TableDefOrQueryDef) -> Vec<Vec<String
                 NameOrDotted::of(ast, ast.get(item).expression.raw())
                     .is_some_and(|read| _field_text(ast, read) == written)
             })
-            .filter_map(|&item| _output_name(ast, item))
+            .filter_map(|&item| Some(_output_name(ast, item)?.to_owned()))
             .collect();
         if selected.is_empty() {
             return Vec::new();
@@ -640,14 +749,14 @@ pub fn _field_text(ast: &Ast, expression: NameOrDotted) -> String {
 }
 
 /// py: `semantic/join_fanout.py:236`
-pub fn _output_name(ast: &Ast, item: Id<SelectItem>) -> Option<String> {
+pub fn _output_name(ast: &Ast, item: Id<SelectItem>) -> Option<&str> {
     let item = ast.get(item);
     if let Some(alias) = &item.alias {
-        return Some(alias.clone());
+        return Some(alias);
     }
     match item.expression {
-        Expr::NameExpr(id) => Some(ast.get(id).name.clone()),
-        Expr::DottedNameExpr(id) => ast.get(id).parts.last().cloned(),
+        Expr::NameExpr(id) => Some(&ast.get(id).name),
+        Expr::DottedNameExpr(id) => ast.get(id).parts.last().map(String::as_str),
         _ => None,
     }
 }
@@ -772,7 +881,7 @@ pub fn _predicate_key_dependencies(
     ast: &Ast,
     definition: &TableDefOrQueryDef,
     info: &Arc<RelationJoinsInfo>,
-    keys: &[Vec<Vec<String>>],
+    (keys, relied): (&[Vec<Vec<String>>], &[Vec<Relied>]),
     on_pairs: &IndexMap<i64, Pairs>,
     types: &HashMap<JoinFieldRef, String>,
     calls: &[Arc<RelationshipCallInfo>],
@@ -880,11 +989,12 @@ pub fn _predicate_key_dependencies(
             }
         };
         for target in targets {
-            for key in &keys[position(target)] {
+            for (index, key) in keys[position(target)].iter().enumerate() {
                 if let Some(determinants) = _key_determinants(pairs, target, key, types) {
                     dependencies.push(Arc::new(_KeyDependency {
                         determinants,
                         target,
+                        relied: relied_key(relied, position(target), index),
                     }));
                 }
             }
@@ -900,10 +1010,63 @@ pub fn _predicate_key_dependencies(
                     .map(|item| BTreeSet::from([item]))
                     .collect(),
                 target: join.target_input,
+                relied: Relied::default(),
             }));
         }
     }
     dependencies
+}
+
+/// What tells, for each input that has one row, whether a joined row has it: nothing where every
+/// JOIN keeps it. Its own LEFT or FULL JOIN leaves it out of a left row that it does not match,
+/// and a later RIGHT or FULL JOIN out of a row without a left row, which the input of that JOIN
+/// tells, or an input that each left row has.
+fn _one_row_dependencies(
+    info: &RelationJoinsInfo,
+    keys: &[Vec<Vec<String>>],
+) -> Vec<Arc<_KeyDependency>> {
+    let one_row = |input: i64| keys[position(input)].iter().any(Vec::is_empty);
+    let mut told: Vec<(i64, Vec<BTreeSet<i64>>)> = Vec::new();
+    let (mut left, mut present) = (vec![0], BTreeSet::from([0]));
+    if one_row(0) {
+        told.push((0, Vec::new()));
+    }
+    for join in &info.joins {
+        let target = join.target_input;
+        let (extends_left, extends_own) = match join.kind {
+            AuthoredJoinKind::Semi | AuthoredJoinKind::Anti => continue,
+            AuthoredJoinKind::Inner | AuthoredJoinKind::Cross => (false, false),
+            AuthoredJoinKind::Left => (false, true),
+            AuthoredJoinKind::Right => (true, false),
+            AuthoredJoinKind::Full => (true, true),
+        };
+        if extends_left {
+            for (input, tells) in &mut told {
+                let mut any = present.clone();
+                any.remove(input);
+                any.insert(target);
+                tells.push(any);
+            }
+            present.clear();
+        }
+        if one_row(target) {
+            let own = left.iter().filter(|_| extends_own);
+            told.push((target, own.map(|&input| BTreeSet::from([input])).collect()));
+        }
+        if !extends_own {
+            present.insert(target);
+        }
+        left.push(target);
+    }
+    (told.into_iter())
+        .map(|(target, determinants)| {
+            Arc::new(_KeyDependency {
+                determinants,
+                target,
+                relied: Relied::default(),
+            })
+        })
+        .collect()
 }
 
 /// The inputs before `join`'s own that its condition reads.
@@ -974,6 +1137,7 @@ pub fn _anti_join_dependencies(
             Arc::new(_KeyDependency {
                 determinants: Vec::new(),
                 target,
+                relied: Relied::default(),
             })
         })
         .collect()
@@ -1031,7 +1195,7 @@ fn _grouped_fields(
 ) -> HashSet<(i64, String)> {
     let mut grouped: HashSet<(i64, String)> = HashSet::new();
     if let Some(clause) = of_definition!(ast, definition, |b| b.group_by_clause) {
-        for &item in &ast.get(clause).items {
+        for item in keys_of_every_set(ast, clause) {
             let key = match ast.get(item).key {
                 NameOrDotted::NameExpr(id) => Expr::NameExpr(id),
                 NameOrDotted::DottedNameExpr(id) => Expr::DottedNameExpr(id),
@@ -1045,22 +1209,23 @@ fn _grouped_fields(
 }
 
 /// py: `semantic/join_fanout.py:535` — every factor with a strict key whose
-/// fields are all GROUP BY keys.
+/// fields are all GROUP BY keys, and the first such key.
 pub fn _group_protection(
     info: &Arc<RelationJoinsInfo>,
     keys: &[Vec<Vec<String>>],
+    relied: &[Vec<Relied>],
     factors: &BTreeSet<i64>,
     source_row_schemas: &IndexMap<Id<SourceDef>, Arc<RowSchema>>,
     grouped: &HashSet<(i64, String)>,
-) -> BTreeSet<i64> {
-    let mut protected = BTreeSet::new();
+) -> BTreeMap<i64, Relied> {
+    let mut protected = BTreeMap::new();
     for &factor in factors {
         let Some(schema) = source_of(&info.inputs[position(factor)].relation)
             .and_then(|source| source_row_schemas.get(&source))
         else {
             continue;
         };
-        for key in &keys[position(factor)] {
+        for (index, key) in keys[position(factor)].iter().enumerate() {
             if key
                 .iter()
                 .all(|name| grouped.contains(&(factor, name.clone())))
@@ -1071,7 +1236,7 @@ pub fn _group_protection(
                         .is_some_and(|field| field.nullability == EffectiveNullability::NonNull)
                 })
             {
-                protected.insert(factor);
+                protected.insert(factor, relied_key(relied, position(factor), index));
                 break;
             }
         }
@@ -1108,28 +1273,27 @@ pub fn _renamed_field(
 
 /// Only the aggregated value identifies the rows at risk of repetition.
 /// A delimiter or an internal ordering key can read a different input.
-pub fn _argument_inputs(
+/// Each field that the value reads, in source order, with the input it is of.
+fn _argument_fields(
     ast: &Ast,
-    call: Id<CallExpr>,
+    value: Expr,
     info: &Arc<RelationJoinsInfo>,
     let_expressions: &IndexMap<String, Expr>,
-) -> BTreeSet<i64> {
-    let mut inputs = BTreeSet::new();
+) -> Vec<(i64, NameOrDotted)> {
+    let mut fields = Vec::new();
     let mut followed: HashSet<String> = HashSet::new();
-    let mut pending: Vec<Expr> = ast
-        .get(call)
-        .arguments
-        .first()
-        .copied()
-        .into_iter()
-        .collect();
+    let mut pending = vec![value];
     while let Some(node) = pending.pop() {
-        if !matches!(node, Expr::NameExpr(_) | Expr::DottedNameExpr(_)) {
-            pending.extend(child_expressions(ast, node));
-            continue;
-        }
+        let name = match node {
+            Expr::NameExpr(id) => NameOrDotted::NameExpr(id),
+            Expr::DottedNameExpr(id) => NameOrDotted::DottedNameExpr(id),
+            _ => {
+                pending.extend(child_expressions(ast, node).into_iter().rev());
+                continue;
+            }
+        };
         if let Some(read) = info.field_reads.get(&node) {
-            inputs.insert(read.input);
+            fields.push((read.input, name));
         } else if let Expr::NameExpr(id) = node {
             let name = &ast.get(id).name;
             if let Some(&next) = let_expressions.get(name)
@@ -1139,7 +1303,35 @@ pub fn _argument_inputs(
             }
         }
     }
-    inputs
+    fields
+}
+
+/// The keys that lead from the inputs of an argument to every factor: the first
+/// ready dependency each time, and a GROUP BY key only for a factor that no
+/// dependency reaches; None when a factor stays out of reach.
+fn _witness(
+    argument: &BTreeSet<i64>,
+    dependencies: &[Arc<_KeyDependency>],
+    protected: &BTreeMap<i64, Relied>,
+    factors: &BTreeSet<i64>,
+) -> Option<Relied> {
+    let mut reached = argument.clone();
+    let mut used = Relied::default();
+    let mut groups = protected.iter();
+    loop {
+        while let Some(dependency) = dependencies
+            .iter()
+            .find(|item| !reached.contains(&item.target) && item.ready(&reached))
+        {
+            reached.insert(dependency.target);
+            used = used.and(&dependency.relied);
+        }
+        let Some((&factor, key)) = groups.find(|(factor, _)| !reached.contains(factor)) else {
+            return factors.is_subset(&reached).then_some(used);
+        };
+        reached.insert(factor);
+        used = used.and(key);
+    }
 }
 
 /// py: `semantic/join_fanout.py:624`
@@ -1158,11 +1350,24 @@ pub fn _closure(seed: &BTreeSet<i64>, key_dependencies: &[Arc<_KeyDependency>]) 
     closed
 }
 
+/// The fields of the value of a conditional that a JOIN may repeat, before the rows it reads them
+/// from; nothing for another argument.
+#[must_use]
+pub fn _read_from(read: &[String]) -> String {
+    if read.is_empty() {
+        return String::new();
+    }
+    let names: Vec<String> = read.iter().map(|name| format!("`{name}`")).collect();
+    format!("{} from ", _and_list(&names))
+}
+
 /// py: `semantic/join_fanout.py:639` — why the aggregate may read repeated
-/// rows, then the inputs whose grouping would close the rule.
-pub fn _message(
+/// rows, then the inputs whose grouping would close the rule. `read` names the fields of the
+/// value of a conditional that the rule refuses.
+fn _message(
     ast: &Ast,
     info: &Arc<RelationJoinsInfo>,
+    read: &[String],
     factors: &BTreeSet<i64>,
     seed: &BTreeSet<i64>,
     key_dependencies: &[Arc<_KeyDependency>],
@@ -1222,10 +1427,14 @@ pub fn _message(
     }
 
     let cause = if repeated.is_empty() {
-        "An aggregate may read rows that a JOIN repeats".to_owned()
+        format!(
+            "An aggregate may read {}rows that a JOIN repeats",
+            _read_from(read)
+        )
     } else {
         format!(
-            "An aggregate may read rows repeated by {}",
+            "An aggregate may read {}rows repeated by {}",
+            _read_from(read),
             _and_list(&repeated)
         )
     };

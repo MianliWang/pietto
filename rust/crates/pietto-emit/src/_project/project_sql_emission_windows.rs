@@ -16,7 +16,9 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
-use pietto_ast::ast_nodes::{Ast, Expr, Id, NamedWindowDeclaration, NodeId, WindowFrameBound};
+use pietto_ast::ast_nodes::{
+    Ast, Expr, Id, NamedWindowDeclaration, NodeId, NullOrder, WindowFrameBound,
+};
 use pietto_plan::_project::project_sql_emission_parameters::{
     self as parameters, Original, OriginalRef, Parameter, PyValue, Uses,
 };
@@ -38,7 +40,8 @@ use pietto_semantic::semantic::model::{EffectiveNullability, TypeKind, ValueType
 use pietto_semantic::semantic::window_semantics::{
     FrameSide, NavigationOffsetFact, NthValuePositionFact, ResolvedNamedWindowUse,
     ResolvedWindowFunctionModifiers, WindowFrameExclusion, WindowNthDirection, WindowNullTreatment,
-    WindowOrderFieldBinding, WindowPartitionFieldBinding, frame_side, postgres_misreads_ties,
+    WindowOrderFieldBinding, WindowPartitionFieldBinding, frame_holds_its_row, frame_side,
+    postgres_misreads_ties,
 };
 use pyvalue::PyInt;
 
@@ -49,12 +52,14 @@ use pietto_plan::_project::project_sql_plan_windows::CompiledWindowPolicy;
 use pietto_project_core::moved::_project::project_query_block_ir::CompiledIRReference;
 
 use crate::_project::project_sql_emission_aggregation as grouping;
+use crate::_project::project_sql_emission_enums as enums;
 use crate::_project::project_sql_emission_rows::{self as rows, Realization};
 use crate::py::BoolOrStr;
 use pietto_plan::_project::project_sql_plan::CompiledSQLPlan;
 use pietto_project_base::_project::project_compiled_schema::{Address, SchemaError, Value};
 use pietto_project_core::_project::project_completed_semantics::{_Compiled, _CompiledRecords};
 use pietto_project_core::ports::WindowStatic;
+use pietto_sql::sql::mysql_edges;
 
 /// py: `_project/project_sql_emission_windows.py:36`
 pub const SPELLING: &[(&str, &str)] = &[
@@ -196,11 +201,18 @@ pub fn EXCLUSION_SPELLING(exclusion: WindowFrameExclusion) -> Option<&'static st
     }
 }
 
-/// py: `_project/project_sql_emission_windows.py:127`
-pub const MYSQL_WINDOW_LIMIT: i64 = 127;
-
 /// py: `_project/project_sql_emission_windows.py:131`
-pub const ORDER_TAGS: &[&str] = &["Int", "Bool", "Text", "Decimal", "Timestamp", "Date"];
+pub const ORDER_TAGS: &[&str] = &[
+    "Int",
+    "Bool",
+    "Text",
+    "Decimal",
+    "Timestamp",
+    "Date",
+    "Duration",
+    "Instant",
+    enums::TAG,
+];
 
 /// py: `_project/project_sql_emission_windows.py:134`
 pub fn order_key_admitted(realization: &Realization, family: &str) -> bool {
@@ -479,13 +491,6 @@ pub struct WindowFrameSpec {
     pub parameters: [Option<Arc<rows::SQLParameterRead>>; 2],
 }
 impl WindowFrameSpec {
-    /// The start's and the end's offset that a binding proves of a header parameter.
-    pub fn bound_offsets(&self) -> [Option<i64>; 2] {
-        let proven = |read: &Option<Arc<rows::SQLParameterRead>>| {
-            rows::bound_count(&read.as_ref()?.realization)
-        };
-        [proven(&self.parameters[0]), proven(&self.parameters[1])]
-    }
     /// py: line 333
     pub fn __repr__(&self) -> String {
         format!(
@@ -503,7 +508,7 @@ pub struct WindowOrderItem {
     pub position: i64,
     pub read: Arc<rows::StageColumn>,
     pub direction: String,
-    pub nulls: Option<String>,
+    pub nulls: NullOrder,
     pub binding: OrCompiled<WindowOrderFieldBinding, CompiledWindowSubject>,
 }
 impl WindowOrderItem {
@@ -513,8 +518,16 @@ impl WindowOrderItem {
             "WindowOrderItem(position={}, direction={}, nulls={}, read=..., binding=...)",
             self.position,
             _scalar(Some(&self.direction)),
-            _scalar(self.nulls.as_deref()),
+            _scalar(Some(self.nulls.value())),
         )
+    }
+}
+
+/// Where an order record of a compiled artifact puts None.
+pub fn compiled_nulls(value: &Value) -> Option<NullOrder> {
+    match value {
+        Value::Str(word) => NullOrder::from_value(word),
+        _ => None,
     }
 }
 
@@ -533,6 +546,28 @@ pub struct WindowSpecification {
     pub parent: Option<Arc<WindowSpecification>>,
 }
 impl WindowSpecification {
+    /// The cast of an order key. An integer sorts alike without it, but MySQL computes the bounds of a
+    /// RANGE frame in the type of the key.
+    pub fn order_cast<'a>(&self, read: &'a rows::StageColumn) -> Option<rows::ReadCast<'a>> {
+        let range = (self.frame.as_ref()).is_some_and(|frame| frame.unit == "range");
+        match read.char_source() {
+            Some(cast) if range && cast.whole() => Some(cast),
+            _ => read.partition_cast(),
+        }
+    }
+    /// Whether the window of a MySQL statement has no order and the frame that it has without one:
+    /// all rows of its partition. MySQL computes that once where the text has no frame, and for
+    /// each row again where it says `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`.
+    pub fn whole_partition(&self, family: &str) -> bool {
+        family == "mysql"
+            && self.orders.is_empty()
+            && self.frame.as_ref().is_some_and(|frame| {
+                frame.unit != "rows"
+                    && frame.start.0 == "unbounded_preceding"
+                    && ["current_row", "unbounded_following"].contains(&frame.end.0.as_str())
+                    && frame.exclusion.and_then(EXCLUSION_SPELLING).is_none()
+            })
+    }
     /// py: line 369
     pub fn __repr__(&self) -> String {
         format!(
@@ -583,6 +618,8 @@ pub struct WindowColumn {
     pub argument_cast: Option<String>,
     pub result_cast: Option<String>,
     pub guard: Option<FrameGuard>,
+    /// Whether a `sum` can find nothing to add in a frame: its SQL gives 0 there.
+    pub or_zero: bool,
 }
 
 /// What MySQL asks before the calls of a window whose frame leaves out the current row: whether a
@@ -612,6 +649,7 @@ impl WindowColumn {
 
 /// py: `_project/project_sql_emission_windows.py:426`
 /// One realized window stage: its generated definitions and its result columns.
+#[derive(Clone)]
 pub struct WindowStage {
     pub r#ref: rows::PlanRef,
     pub definitions: Vec<Arc<WindowDefinition>>,
@@ -757,10 +795,12 @@ pub fn excluded_ties_problem(
 }
 
 /// py: `_project/project_sql_emission_windows.py:484`: R15: an offset RANGE frame needs its
-/// exact single-key arithmetic premise (one non-null signed Int ORDER key).
+/// exact single-key arithmetic premise (one signed Int ORDER key, never None on MySQL, whose
+/// frame admits no second key that would place None).
 pub fn offset_range_problem(
     frame: Option<&WindowFrameSpec>,
     orders: &[Arc<WindowOrderItem>],
+    target: &str,
 ) -> Option<(String, String)> {
     let frame = frame.filter(|frame| frame.unit == "range")?;
     let offset = |kind: &str| OFFSET_BOUNDS.iter().any(|(k, _)| *k == kind);
@@ -774,7 +814,7 @@ pub fn offset_range_problem(
     if realization.tag != "Int" {
         return problem("PIE-B1003", "range_frame_key_type_not_admitted");
     }
-    if !matches!(realization.nullable, BoolOrStr::Bool(false)) {
+    if target == "mysql" && !matches!(realization.nullable, BoolOrStr::Bool(false)) {
         return problem("PIE-B1003", "range_frame_nullable_key_not_admitted");
     }
     None
@@ -867,15 +907,6 @@ pub fn _frame_identity(
             frame.exclusion,
         )
     })
-}
-
-/// py: `_project/project_sql_emission_windows.py:560`: R15: MySQL refuses more than 127
-/// windows in one SELECT.
-pub fn resource_problem(target: &str, count: i64) -> Option<(String, String)> {
-    if target == "mysql" && count > MYSQL_WINDOW_LIMIT {
-        return problem("PIE-B1005", "window_count_limit_exceeded");
-    }
-    None
 }
 
 /// py: `_project/project_sql_emission_windows.py:568`
@@ -999,6 +1030,12 @@ pub fn _text_literal(value: Option<&PyValue>, family: Option<&str>) -> Option<St
     }
 }
 
+/// The text of a default that `parameters::plain_text` lets stand between quotes.
+fn plain_default(token: &str) -> Option<&str> {
+    let quoted = token.strip_prefix("_binary").unwrap_or(token);
+    (quoted.strip_prefix('\'')?.strip_suffix('\'')).filter(|text| parameters::plain_text(text))
+}
+
 /// py: `_project/project_sql_emission_windows.py:660`
 pub fn text_default_width(default: Option<&str>, family: &str) -> Option<i64> {
     let default = default.filter(|d| *d != "NULL")?;
@@ -1007,6 +1044,9 @@ pub fn text_default_width(default: Option<&str>, family: &str) -> Option<i64> {
             .ok()
             .map(|text| text.chars().count() as i64)
     };
+    if let Some(text) = plain_default(default) {
+        return count(text.as_bytes());
+    }
     if family == "mysql" {
         let hex = default.strip_prefix("X'")?.strip_suffix('\'')?;
         if hex.len() % 2 != 0
@@ -1261,7 +1301,13 @@ pub fn independent_arguments(
                             NameExprOrDottedNameExprOrLiteralExprOrParameterRefExpr::LiteralExpr(
                                 id,
                             ),
-                        ) => Some((&ast.get(id).value).into()),
+                        ) => {
+                            let tag = fact
+                                .value_type
+                                .as_ref()
+                                .map_or("", |known| known.resolved_type.name.as_str());
+                            Some((&ast.get(id).value.typed(tag)).into())
+                        }
                         _ => None,
                     };
                     let literal = _integer_literal(raw.as_ref()).or_else(|| {
@@ -1347,12 +1393,12 @@ pub fn _specification(
             position: i64::try_from(position).expect("an ORDER position fits i64"),
             read: read.clone(),
             direction: direction.to_owned(),
-            nulls: None,
+            nulls: ast.get(binding.order_item).null_order(),
             binding: binding.clone().into(),
         }));
     }
     let (frame, offsets) = _frame(ast, policy, target, native)?;
-    if let Some(problem) = offset_range_problem(frame.as_deref(), &orders)
+    if let Some(problem) = offset_range_problem(frame.as_deref(), &orders, target)
         .or_else(|| range_arithmetic_problem(frame.as_deref(), &offsets, &orders))
     {
         return Err(problem);
@@ -1408,14 +1454,6 @@ pub fn required_guard<'a>(
     column: &'a WindowColumn,
 ) -> Option<(FrameSide, Option<&'a Arc<rows::SQLParameterRead>>)> {
     let frame = column.specification.frame.as_deref()?;
-    // A header parameter's bound has no number.
-    let bound = |(kind, text): &(String, String)| {
-        let number = text
-            .split(' ')
-            .next()
-            .filter(|text| text.parse::<i64>().is_ok());
-        distance(kind, number)
-    };
     let side = guarded_side(
         family,
         &column.function,
@@ -1439,6 +1477,130 @@ pub fn guard_agrees(family: &str, column: &WindowColumn) -> bool {
     }
 }
 
+/// `distance` of a frame's realized bound.
+fn bound((kind, text): &(String, String)) -> Option<i128> {
+    // A header parameter's bound has no number.
+    let number = (text.split(' ').next()).filter(|text| text.parse::<i64>().is_ok());
+    distance(kind, number)
+}
+
+/// The frame of a MIN or MAX on MySQL over `specification`.
+pub fn extreme_frame(
+    column: &WindowColumn,
+    specification: &WindowSpecification,
+) -> mysql_edges::Frame {
+    use mysql_edges::Bound::{At, Given, Unbounded};
+    let frame = specification.frame.as_deref();
+    let end = |at: &(String, String), given: bool| match bound(at) {
+        _ if given => Given,
+        distance => distance.map_or(Unbounded, At),
+    };
+    mysql_edges::Frame {
+        rows: !specification.orders.is_empty() && frame.is_some_and(|frame| frame.unit == "rows"),
+        ends: frame.map_or([Unbounded, At(0)], |frame| {
+            let [start, given] = &frame.parameters;
+            [
+                end(&frame.start, start.is_some()),
+                end(&frame.end, given.is_some()),
+            ]
+        }),
+        empty: column.guard.is_some(),
+    }
+}
+
+/// What a MIN or MAX over a window reads.
+pub fn extreme_read(column: &WindowColumn) -> Option<&Arc<rows::StageColumn>> {
+    match column.arguments.as_slice() {
+        [argument] if matches!(&*column.function, "min" | "max") => argument.read.as_ref(),
+        _ => None,
+    }
+}
+
+/// The window that a MIN or MAX of `read` on MySQL has in place of its own (`mysql_edges::running`),
+/// and whether rows that tie on its keys and that the frame holds can have other values.
+pub fn running_window(
+    column: &WindowColumn,
+    read: &rows::StageColumn,
+) -> Option<(WindowSpecification, bool)> {
+    let specification = &column.specification;
+    if specification.orders.is_empty() {
+        return None;
+    }
+    let frame = extreme_frame(column, specification);
+    let mysql_edges::Running { reversed, peers } = mysql_edges::running(frame.rows, frame.ends)?;
+    let turned = |key: &Arc<WindowOrderItem>| {
+        let descending = (key.direction == "desc") != reversed;
+        let first_none = key.nulls.is_first() != reversed;
+        order_item(key, (key.position, &key.read), descending, first_none)
+    };
+    let orders: Vec<_> = specification.orders.iter().map(turned).collect();
+    let other = orders.iter().all(|key| key.read.name != read.name);
+    let bound = |kind: &str, text: &str| (kind.to_owned(), text.to_owned());
+    let window = WindowSpecification {
+        partitions: specification.partitions.clone(),
+        orders,
+        frame: Some(Arc::new(WindowFrameSpec {
+            unit: "rows".to_owned(),
+            start: bound("unbounded_preceding", "UNBOUNDED PRECEDING"),
+            end: bound("current_row", "CURRENT ROW"),
+            exclusion: None,
+            parameters: [None, None],
+        })),
+        symbol: None,
+        parent: None,
+    };
+    Some((window, peers && other))
+}
+
+/// `window` with the value `read` of a MIN or MAX as its last key.
+pub fn sorted_ties(
+    mut window: WindowSpecification,
+    column: &WindowColumn,
+    read: &Arc<rows::StageColumn>,
+) -> WindowSpecification {
+    let last = window.orders.last().map(|key| {
+        let maximum = column.function == "max";
+        order_item(key, (key.position + 1, read), maximum, false)
+    });
+    window.orders.extend(last);
+    window
+}
+
+/// `grouping::or_zero` of the aggregate `function` over the frames of `window`.
+fn or_zero(
+    function: &str,
+    arguments: &[Arc<WindowArgument>],
+    window: &WindowSpecification,
+) -> bool {
+    let value = (arguments.first())
+        .and_then(|argument| argument.read.as_ref())
+        .map(|read| &**read.realization());
+    let has_row = (window.frame.as_ref()).is_some_and(|frame| {
+        frame_holds_its_row(bound(&frame.start), bound(&frame.end), frame.exclusion)
+    });
+    grouping::or_zero(function, value, has_row)
+}
+
+/// A key of `read` at a position of the window of `key`.
+fn order_item(
+    key: &WindowOrderItem,
+    (position, read): (i64, &Arc<rows::StageColumn>),
+    descending: bool,
+    first_none: bool,
+) -> Arc<WindowOrderItem> {
+    Arc::new(WindowOrderItem {
+        position,
+        read: Arc::clone(read),
+        direction: if descending { "desc" } else { "asc" }.to_owned(),
+        nulls: if first_none {
+            NullOrder::First
+        } else {
+            NullOrder::Last
+        },
+        binding: key.binding.clone(),
+    })
+}
+
 /// A frame bound's distance from the current row, None where it is unbounded; 1 stands for the
 /// offset of a header parameter, which has no text.
 fn distance(kind: &str, offset: Option<&str>) -> Option<i128> {
@@ -1452,6 +1614,7 @@ fn distance(kind: &str, offset: Option<&str>) -> Option<i128> {
 }
 
 /// `frame_side` where MySQL would take the current row all the same.
+// server fault: frame-of-one-constant-row
 fn guarded_side(
     family: &str,
     function: &str,
@@ -1580,10 +1743,6 @@ pub fn build_stage(
             &block.r#ref,
             None,
         ));
-    }
-    let count = i64::try_from(occurrences.len()).expect("a window count fits i64");
-    if let Some((code, detail)) = resource_problem(target, count) {
-        return Err(blocker(&code, &detail, &block.r#ref, None));
     }
     let (no_uses, no_arguments) = (Vec::new(), Vec::new());
     for (offset, window) in occurrences.iter().enumerate() {
@@ -1760,6 +1919,7 @@ pub fn build_stage(
             policy: Some(policy.clone().into()),
         });
         columns.push(Arc::new(WindowColumn {
+            or_zero: or_zero(&function, &realized, &specification),
             ordinal: position,
             export: export.clone().into(),
             window: window.clone().into(),
@@ -1872,7 +2032,7 @@ pub fn argument_read_problem(
             return problem(
                 "PIE-B1004",
                 if decimal {
-                    "decimal_aggregate_range_proof_missing"
+                    "decimal_sum_limit_exceeded"
                 } else {
                     "float_aggregate_range_proof_missing"
                 },
@@ -1892,16 +2052,7 @@ pub fn argument_read_problem(
     {
         return problem("PIE-B1003", "count_argument_type_not_admitted");
     }
-    grouping::resolved_argument_problem(
-        function,
-        true,
-        realization,
-        family,
-        false,
-        false,
-        false,
-        false,
-    )
+    grouping::resolved_argument_problem(function, true, realization, family, false)
 }
 
 /// py: `_project/project_sql_emission_windows.py:1145`: an aggregate's argument and result
@@ -1928,17 +2079,13 @@ pub fn aggregate_casts(
         .read
         .as_ref()
         .and_then(|read| read.realization.as_deref());
-    if family == "mysql" && function == "sum" && read.is_some_and(grouping::mysql_summed_int) {
-        // A separate projection checks the exact frame sum before the cast.
-        return (None, None);
-    }
     (
         if matches!(function, "sum" | "avg") {
             grouping::argument_cast(family, function, read)
         } else {
             None
         },
-        grouping::result_cast(family, function, read, true),
+        grouping::result_cast(family, function, read, None),
     )
 }
 
@@ -1956,7 +2103,7 @@ pub fn aggregate_evidence(
         .read
         .as_ref()
         .expect("AttributeError: 'NoneType' object has no attribute 'realization'");
-    grouping::aggregate_evidence(family, function, Some(&read.realization().tag))
+    grouping::aggregate_evidence(family, function, Some(read.realization()), None)
 }
 
 /// Whether a window column is a `grouping::float_total`.
@@ -1967,6 +2114,46 @@ pub fn totals_float(column: &WindowColumn) -> bool {
             .is_some_and(|read| grouping::float_argument(read.realization.as_deref()))
 }
 
+/// `rows::exact_mean_recipe` of a window column that is the average of a Decimal or a `Duration`.
+pub fn exact_mean(family: &str, column: &WindowColumn) -> Option<String> {
+    let read = (column.arguments.first()).and_then(|argument| argument.read.as_ref())?;
+    let value = read.realization.as_deref();
+    rows::exact_mean_recipe(family, value.filter(|_| column.function == "avg")?, None)
+}
+
+/// Whether MySQL checks a window in the projection around its SELECT: the `sum` of an Int.
+pub fn checked_outside(column: &WindowColumn) -> bool {
+    column.function == "sum" && column.column.realization().tag == "Int"
+}
+
+/// `rows::mysql_sum_guard` of a window's total.
+pub fn sum_guard(family: &str, column: &WindowColumn) -> Option<[String; 2]> {
+    let read = column.arguments.first()?.read.as_ref()?.realization();
+    (column.function == "sum")
+        .then(|| rows::mysql_sum_guard(family, read))
+        .flatten()
+}
+
+/// Whether the SQL of a MySQL window column has several calls over its window.
+pub fn several_calls(column: &WindowColumn) -> bool {
+    totals_float(column) || column.guard.is_some() || exact_mean("mysql", column).is_some()
+}
+
+/// Whether a window column is `function` over a ROWS frame that starts at the current row. Where
+/// a FIRST_VALUE and a LAST_VALUE read one name over such a frame, MySQL 8.4.12 gives the frame's
+/// last row as its first.
+// server fault: first-value-beside-last-value
+pub fn reads_edge(column: &WindowColumn, function: &str) -> bool {
+    column.function == function && starts_at_current_row(column)
+}
+
+/// Whether a window column has a ROWS frame that starts at the current row.
+pub fn starts_at_current_row(column: &WindowColumn) -> bool {
+    let starts = |text: &str| matches!(text, "CURRENT ROW" | "0 PRECEDING" | "0 FOLLOWING");
+    (column.specification.frame.as_ref())
+        .is_some_and(|frame| frame.unit == "rows" && starts(&frame.start.1))
+}
+
 /// Whether a window column adds up DOUBLE values on MySQL, an average of Int among them, for
 /// which its statement takes the hint of `MysqlNeeds::windows`.
 pub fn adds_doubles(column: &WindowColumn) -> bool {
@@ -1974,54 +2161,45 @@ pub fn adds_doubles(column: &WindowColumn) -> bool {
 }
 
 /// Whether the frame of a window reads a header parameter.
-fn reads_parameter(column: &WindowColumn) -> bool {
+pub fn reads_parameter(column: &WindowColumn) -> bool {
     let frame = column.specification.frame.as_ref();
     frame.is_some_and(|frame| frame.parameters.iter().any(Option::is_some))
 }
 
 /// Whether the SQL writes the parameters of a window's frame in the WINDOW clause, after the
-/// SELECT list: those of a window of `shared_windows`.
+/// SELECT list: those of `several_totals` and of a value under a `FrameGuard`, which can
+/// have several calls, where each writing of a parameter would bind again.
 pub fn frame_last(column: &WindowColumn) -> bool {
-    (totals_float(column) || column.guard.is_some()) && reads_parameter(column)
+    let read = (column.arguments.first()).and_then(|argument| argument.read.as_ref());
+    let total = read.is_some_and(|read| several_totals(&column.function, &read.realization().tag));
+    reads_parameter(column) && (total || column.guard.is_some())
 }
 
-/// `frame_last` of a window of the plan whose frame reads a header parameter.
+/// Whether the SQL of a window of this type can have several calls: a Float or Decimal total, and
+/// the average of a `Duration`.
+fn several_totals(function: &str, tag: &str) -> bool {
+    match function {
+        "avg" => matches!(tag, "Float" | "Decimal" | "Duration"),
+        "sum" => matches!(tag, "Float" | "Decimal"),
+        _ => false,
+    }
+}
+
+/// Whether a window of the plan whose frame reads a header parameter is one of `frame_last`: one of
+/// `several_totals`, or a value that is `guarded`.
 pub fn planned_frame_last(
     function: &str,
     guarded: bool,
     arguments: &[Arc<ProjectSQLWindowArgument>],
 ) -> bool {
     guarded
-        || matches!(function, "sum" | "avg")
-            && (arguments.first())
-                .and_then(|argument| argument.value_type.as_ref())
-                .is_some_and(|value| {
-                    value.kind == ValueTypeKind::Known
-                        && value.resolved_type.kind == TypeKind::Builtin
-                        && value.resolved_type.name == "Float"
-                })
-}
-
-/// The inline windows of values with several calls, a Float total or a `FrameGuard`'s, each with
-/// the name under which the WINDOW clause defines that window after the authored ones: MySQL
-/// computes each OVER clause that repeats a window's text apart, and each writing of a parameter
-/// would bind again, so PostgreSQL's Float totals are among them when the frame reads one.
-pub fn shared_windows(
-    family: &str,
-    stage: Option<&WindowStage>,
-) -> Vec<(Arc<WindowColumn>, String)> {
-    let Some(stage) = stage else {
-        return Vec::new();
-    };
-    (stage.columns.iter())
-        .filter(|column| column.specification.symbol.is_none())
-        .filter(|column| {
-            column.guard.is_some()
-                || totals_float(column) && (family == "mysql" || reads_parameter(column))
-        })
-        .zip(stage.definitions.len()..)
-        .map(|(column, index)| (column.clone(), format!("w{index}")))
-        .collect()
+        || (arguments.first())
+            .and_then(|argument| argument.value_type.as_ref())
+            .is_some_and(|value| {
+                value.kind == ValueTypeKind::Known
+                    && value.resolved_type.kind == TypeKind::Builtin
+                    && several_totals(function, &value.resolved_type.name)
+            })
 }
 
 /// py: `_project/project_sql_emission_windows.py:1173`
@@ -2058,6 +2236,7 @@ pub fn stage_column(
         source_port: None,
         literal: None,
         aggregate: None,
+        mean: None,
     })
 }
 
@@ -2066,14 +2245,7 @@ pub fn stage_column(
 pub fn result_value(window: &ProjectSQLWindow) -> Option<(String, BoolOrStr)> {
     let value_type = plan_windows::result_type(&window.source)
         .unwrap_or_else(|raised| panic!("{}: {}", raised.class, raised.message));
-    if value_type.kind != ValueTypeKind::Known || value_type.resolved_type.kind != TypeKind::Builtin
-    {
-        return None;
-    }
-    Some((
-        value_type.resolved_type.name.clone(),
-        VALUE_NULLABILITY(value_type.nullability),
-    ))
+    grouping::known_type(&value_type)
 }
 
 /// py: `_project/project_sql_emission_windows.py:1218`: one window result's independently
@@ -2112,7 +2284,7 @@ pub fn result_realization(
             return missing();
         }
         let argument = reads.first().and_then(|read| read.realization.as_deref());
-        return grouping::result_realization(family, function, argument, retained, true);
+        return grouping::result_realization(family, function, argument, None, retained);
     }
     if RANKING.contains(&function) || function == "ntile" {
         if tag != "Int" || !matches!(nullable, BoolOrStr::Bool(false)) {
@@ -2227,11 +2399,15 @@ pub fn default_interval(default: Option<&str>) -> Option<(i128, i128)> {
 }
 
 // MySQL widens a VARCHAR window result to accommodate the byte length of
-// an X'...' literal. A CTE reports BLOB above 512. The logical domain
+// its default. A CTE reports BLOB above 512. The logical domain
 // continues to count Unicode characters, independently of this width.
 pub(super) fn mysql_default_length(carrier: &Realization, token: &str) -> Option<i64> {
     let length = rows::int_of(carrier.storage.get("length")?)?;
-    let octets = i64::try_from(token.strip_prefix("X'")?.strip_suffix('\'')?.len() / 2).ok()?;
+    let octets = match plain_default(token) {
+        Some(text) => text.len(),
+        None => token.strip_prefix("X'")?.strip_suffix('\'')?.len() / 2,
+    };
+    let octets = i64::try_from(octets).ok()?;
     let width = length.max(octets);
     if !(1..=512).contains(&width) || carrier.binding {
         return None;
@@ -2262,7 +2438,12 @@ pub(super) fn binding_default_text(
     default: &str,
     nullable: &BoolOrStr,
 ) -> Option<Realization> {
-    let mut result = (*rows::deferred_text(family, carrier, nullable)?).clone();
+    let most = rows::written_most(carrier);
+    // As beside a literal (`mysql_default_length`), the value must be a VARCHAR or a CHAR.
+    if family == "mysql" && !carrier.storage.contains_key("length") {
+        return None;
+    }
+    let mut result = (*rows::deferred_text(family, carrier, nullable, most)?).clone();
     result.obligation = None;
     let width = |map: &rows::Dict, key: &str| map.get(key).and_then(rows::int_of);
     let held = width(&carrier.domain, "max_characters");
@@ -2281,7 +2462,7 @@ pub(super) fn binding_default_text(
             (result.storage).insert("length".to_owned(), rows::int_value(length));
         }
     }
-    Some(result)
+    Some(result.from_texts([carrier]))
 }
 
 /// py: `_project/project_sql_emission_windows.py:1302`
@@ -2344,13 +2525,10 @@ pub fn resolved_value_result(
             );
         }
         return (
-            Some(Arc::new(Realization::new(
-                tag,
-                storage,
-                nullable.clone(),
-                domain,
-                None,
-            ))),
+            Some(Arc::new(
+                Realization::new(tag, storage, nullable.clone(), domain, None)
+                    .from_texts([carrier]),
+            )),
             None,
         );
     }
@@ -2375,16 +2553,9 @@ pub fn resolved_value_result(
         // resolved_integer_value_result refused a default outside signed 64 bits.
         proof = (proof.0.min(low as i64), proof.1.max(high as i64));
     }
-    (
-        Some(Arc::new(Realization::new(
-            "Int",
-            storage,
-            nullable.clone(),
-            domain,
-            Some(proof),
-        ))),
-        None,
-    )
+    let mut result = Realization::new("Int", storage, nullable.clone(), domain, Some(proof));
+    result.varies = carrier.varies;
+    (Some(Arc::new(result)), None)
 }
 
 /// py: `_project/project_sql_emission_windows.py:1341`: one Int navigation or frame-value
@@ -2746,6 +2917,7 @@ pub fn resolved_arguments(
             Some(ScalarValue::Bool(flag)) => L::Bool(*flag),
             Some(ScalarValue::Int(number)) => L::Int(pyvalue::PyInt::from(*number)),
             Some(ScalarValue::Float(number)) => L::Float(*number),
+            Some(ScalarValue::Decimal(number)) => L::Decimal(number.clone().into()),
             Some(ScalarValue::Str(text)) => L::Str(text.as_str().into()),
         };
         result.push((role.clone(), WindowStatic::Literal(value)));
@@ -2866,7 +3038,7 @@ pub fn compiled_specification(
         partitions.push((OrCompiled::Compiled(subject(&a)?), read(&a)?));
     }
     let mut orders = Vec::new();
-    // A non-str direction or a NULLS placement fails the comparison law below.
+    // A non-str direction or place of None fails the comparison law below.
     let mut comparable = true;
     for (i, item) in grouping::_py_iter(record.get("ordering")?)?
         .iter()
@@ -2881,12 +3053,13 @@ pub fn compiled_specification(
                 String::new()
             }
         };
-        comparable &= nulls == Value::None;
+        let nulls = compiled_nulls(&nulls);
+        comparable &= nulls.is_some();
         orders.push(Arc::new(WindowOrderItem {
             position: i as i64,
             read: read(&a)?,
             direction,
-            nulls: None,
+            nulls: nulls.unwrap_or(NullOrder::Last),
             binding: OrCompiled::Compiled(subject(&a)?),
         }));
     }
@@ -3003,7 +3176,7 @@ pub fn compiled_specification(
             parameters,
         });
         if frame_problem(Some(&built), target).is_some()
-            || offset_range_problem(Some(&built), &orders).is_some()
+            || offset_range_problem(Some(&built), &orders, target).is_some()
             || range_arithmetic_problem(Some(&built), &offsets, &orders).is_some()
         {
             return fail("COMPILED_WINDOW_FRAME_DOMAIN");
@@ -3043,7 +3216,7 @@ pub fn static_text(value: &pietto_ast::ast_nodes::LiteralValue) -> String {
         L::Bool(flag) => if *flag { "True" } else { "False" }.to_owned(),
         L::Int(number) => number.decimal_unlimited(),
         L::Float(number) => pyvalue::float::repr(*number),
-        L::Decimal(number) => pyvalue::float::repr(number.to_f64()),
+        L::Decimal(number) => number.format_f(),
         L::Str(text) => text.to_string(),
         L::Date(_) | L::DateTime(_) => unreachable!("a record scalar is never a date"),
     }
@@ -3268,6 +3441,7 @@ pub fn build_compiled_stage(
         columns.insert(
             address.clone(),
             Arc::new(WindowColumn {
+                or_zero: or_zero(function, &arguments, &specification),
                 ordinal: position,
                 export: OrCompiled::Compiled(port.clone()),
                 window: subject,
@@ -3284,9 +3458,6 @@ pub fn build_compiled_stage(
                 guard,
             }),
         );
-    }
-    if resource_problem(family, columns.len() as i64).is_some() {
-        return fail("COMPILED_WINDOW_RESOURCE");
     }
     let stage = Arc::new(WindowStage {
         r#ref: reference(&record.address)?.into(),

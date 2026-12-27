@@ -112,10 +112,23 @@ fn proposal_matches_the_manual_conversion_and_recovery_checks_the_exact_output()
     let block = &report["outline"]["blocks"][0];
     assert_eq!(block["group_by"], json!(["l.order_id"]));
     assert_eq!(block["select"], json!(["l.order_id", "COUNT(*) AS n"]));
-    let mut manual = PLAN;
-    manual[0] = "postgres";
-    manual[5] = "work/manual";
-    w.invoke(&manual, None);
+    // `pietto import convert` writes the same files; its report names the input by its path.
+    let path = |name: &str| w.0.join(name).to_str().unwrap().to_owned();
+    let (sql, contract, manual) = (path(PLAN[1]), path(PLAN[3]), path("work/manual"));
+    let convert = ["import", "convert", &sql, "--dialect", "postgres"];
+    let options = [
+        ["--database", PLAN[2]],
+        ["--emission-contract", &contract],
+        ["--name", PLAN[4]],
+        ["--output", &manual],
+    ];
+    let command = [&convert[..], &options.concat()].concat();
+    assert_eq!(pietto_review::run(&command).0, 0);
+    let read = |text: &str| {
+        let mut report: Value = serde_json::from_str(text).unwrap();
+        report["source"]["input_path_sha256"] = Value::Null;
+        report
+    };
     let output = w.0.join(PLAN[5]);
     assert_eq!(w.invoke(&apply(sha), None)["operation"], "applied");
     assert_eq!(fs::read_dir(&output).unwrap().count(), files.len());
@@ -123,10 +136,12 @@ fn proposal_matches_the_manual_conversion_and_recovery_checks_the_exact_output()
         let actual = fs::read_to_string(output.join(name)).unwrap();
         assert_eq!(&actual, expected.as_str().unwrap());
         if name != "approval.json" {
-            assert_eq!(
-                actual,
-                fs::read_to_string(w.0.join(manual[5]).join(name)).unwrap()
-            );
+            let converted = fs::read_to_string(w.0.join(&manual).join(name)).unwrap();
+            if name == "review.json" {
+                assert_eq!(read(&actual), read(&converted));
+            } else {
+                assert_eq!(actual, converted);
+            }
             assert_eq!(doc["files"][name], digest(&actual));
         }
     }
@@ -209,13 +224,16 @@ fn a_postfix_null_test_cannot_be_approved_as_an_integer_rename() {
         serde_json::from_str(preview["files"]["review.json"].as_str().unwrap()).unwrap();
     assert_eq!(report["columns"][0]["label"], "isnull");
     let approved = apply(preview["sha256"].as_str().unwrap());
-    for sql in [
-        "SELECT qty ISNULL FROM app.lines",
-        r#"WITH r AS (SELECT qty NOTNULL FROM app.lines) SELECT "notnull" FROM r"#,
+    for (sql, word) in [
+        ("SELECT qty ISNULL FROM app.lines", "sql_unsupported"),
+        (
+            r#"WITH r AS (SELECT qty NOTNULL FROM app.lines) SELECT "notnull" FROM r"#,
+            "sql_column",
+        ),
     ] {
         fs::write(&source, sql).unwrap();
-        w.invoke(&PLAN, Some("sql_unsupported"));
-        w.invoke(&approved, Some("sql_unsupported"));
+        w.invoke(&PLAN, Some(word));
+        w.invoke(&approved, Some(word));
         w.empty();
     }
 }
@@ -273,11 +291,9 @@ fn interrupted_or_occupied_destinations_are_never_adopted() {
     fs::write(&other, "retain").unwrap();
     w.invoke(&verify, Some("action_staged"));
     w.invoke(&apply(sha), Some("action_staged"));
-    let mut manual = PLAN;
-    manual[0] = "postgres";
-    w.invoke(&manual, Some("action_staged"));
-    manual[5] = "work/.pietto-reserved";
-    w.invoke(&manual, Some("output_path"));
+    let mut reserved = PLAN;
+    reserved[5] = "work/.pietto-reserved";
+    w.invoke(&reserved, Some("output_path"));
     assert_eq!(fs::read_to_string(other).unwrap(), "retain");
     fs::rename(stage, w.0.join("preserved")).unwrap();
     symlink("../legacy", w.0.join(PLAN[5])).unwrap();
@@ -387,7 +403,7 @@ fn postgres_approval_keeps_typed_slots_and_refuses_silent_renumbering() {
     let program = preview["files"]["main.pietto"].as_str().unwrap();
     assert!(
         program.contains("query report(arg1: Int | None, arg2: Int | None):")
-            && program.contains("where qty >= arg1 and order_id < arg2 or qty == arg1")
+            && program.contains("where (qty >= arg1 and order_id < arg2 or qty == arg1)")
     );
     let sha = preview["sha256"].as_str().unwrap();
     let mut execute = apply(sha).to_vec();

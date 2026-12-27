@@ -9,8 +9,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 import os
 import re
+from typing import Any
 
-from pietto.execution._errors import CompileRejected, Failure, RequestRejected, failure
+from pietto.execution._errors import CompileRejected, RequestRejected, failure
 
 __all__ = [
     "CompiledQuery",
@@ -24,6 +25,7 @@ _CHOICES = {
     "kind": ("table", "query"),
     "dialect": ("postgres", "mysql", "duckdb", "sqlite"),
     "literal_policy": ("preserve", "bind-safe"),
+    "rewrite_rules": ("off", "v2"),
 }
 _RECORD = re.compile("[0-9a-f]{64}")
 _KEY = "project.emit.bundle"
@@ -166,6 +168,7 @@ def compile_query(
     dialect: str,
     emission_contract: str,
     literal_policy: str = "preserve",
+    rewrite_rules: str = "v2",
     constants: Mapping[str, str] | None = None,
 ) -> CompiledQuery:
     """Compile one ``table`` or ``query`` of an explicit-module project.
@@ -173,7 +176,8 @@ def compile_query(
     The arguments are those of ``pietto emit-sql --project``: the project
     root, the logical module, the declaration kind and name, the dialect
     (``postgres``, ``mysql``, ``duckdb`` or ``sqlite``), the project-relative emission
-    contract and the literal policy (``preserve`` or ``bind-safe``).
+    contract, the literal policy (``preserve`` or ``bind-safe``) and the
+    rewrite rules (``v2``, or ``off`` for the statement as authored).
     ``constants`` gives top-level constants of the project the values that
     the command's ``--set NAME=VALUE`` gives them, each as that option's text.
     Compiling reads the project files and the installed Pietto code.
@@ -197,16 +201,17 @@ def compile_query(
             dialect,
             emission_contract,
             literal_policy,
+            rewrite_rules,
             constants,
         )
     )
 
 
-def _native_result(result):
+def _native_result(result) -> list[Any]:
     """The extension's ``("ok", *values)``, or its refusal raised as Python raises it."""
     tag, *values = result
     if tag == "request":
-        raise RequestRejected(Failure(*values))
+        raise RequestRejected(*values)
     if tag == "compile":
         raise CompileRejected(*values)
     return values
@@ -235,9 +240,9 @@ def export_bundle(query: CompiledQuery) -> QueryBundle:
     same bundle wherever the project directory is. An export compiles the
     bundle again and compares it with the query. Raises RequestRejected for
     a query that is None (PIE-R1001) or not a CompiledQuery (PIE-R1002), for
-    a ``duckdb`` or ``sqlite`` query, which has no bundle (PIE-R1004), and
-    for inputs over the limits of the bundle, or of the emission document in
-    the bundle's layout (PIE-R1004).
+    a query of a package root (PIE-R1004), and for inputs over the limits of
+    the bundle, or of the emission document in the bundle's layout
+    (PIE-R1004).
     """
     if query is None:
         raise RequestRejected(failure("PIE-R1001", "query_missing"))

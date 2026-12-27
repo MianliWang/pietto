@@ -5,19 +5,25 @@ use std::sync::Arc;
 
 use pietto_ir::ir::model::{
     AggregateCallIR, AggregateWindowCallIR, CallIR, ExpressionIR, FILTERED_AGGREGATE_ARITIES,
-    GROUP_TEST_AGGREGATE_FUNCTIONS, NullabilityIR, ORDERED_VALUE_FUNCTIONS, OrderDirectionIR,
-    StaticValue, SymbolId, SymbolNamespace, TypeKindIR, TypeRefIR, WindowCallIR,
-    WindowFrameBoundIR, WindowFrameBoundKindIR, WindowFrameIR, WindowFrameUnitIR,
-    WindowFunctionRoleIR, WindowOrderItemIR, aggregate_call_contract,
+    GROUP_TEST_AGGREGATE_FUNCTIONS, GROUPING_FLAG_FUNCTIONS, NullabilityIR,
+    ORDERED_VALUE_FUNCTIONS, OrderDirectionIR, StaticValue, SymbolId, SymbolNamespace, TypeKindIR,
+    TypeRefIR, WindowCallIR, WindowFrameBoundIR, WindowFrameBoundKindIR, WindowFrameIR,
+    WindowFrameUnitIR, WindowFunctionRoleIR, WindowOrderItemIR, aggregate_call_contract,
+    literal_is, quantile_places,
 };
+
+use crate::sql::failures::{DATE_OUT_OF_RANGE, TIMESTAMP_OUT_OF_RANGE};
+use crate::sql::null_order::{NullOrderDialect, order_key_sql};
 use pietto_semantic::semantic::decimal_types::DecimalType;
 
+use crate::sql::decimal_recipes::{Engine, remainder};
 use crate::sql::decimals;
-use crate::sql::failures::DATE_OUT_OF_RANGE;
-use crate::sql::relations::is_window;
+use crate::sql::postgres_durations;
+use crate::sql::quantiles::{self, Between};
+use crate::sql::relations::{_render_group_key, is_window};
 use crate::sql::render::{
-    self, EXPRESSION_OVER_LIMIT, SqlError, SqlResultOf, quote_identifier,
-    quote_qualified_identifier, render_literal, value_error,
+    self, EXPRESSION_OVER_LIMIT, FILE_ONE_ZERO, SqlError, SqlResultOf, decimal_literal,
+    literal_precision, quote_identifier, quote_qualified_identifier, render_literal, value_error,
 };
 use crate::sql::window_strategy::{
     WindowTargetDialect, decide_inline_window_target, range_offset_refusal,
@@ -74,8 +80,16 @@ pub const _FUNCTION_ARITIES: &[(&str, i64)] = &[
     ("day", 1),
     ("hour", 1),
     ("minute", 1),
+    ("second", 1),
+    ("microsecond", 1),
+    ("quarter", 1),
+    ("weekday", 1),
+    ("day_of_year", 1),
+    ("iso_year", 1),
+    ("iso_week", 1),
     ("lpad", 3),
     ("add_months", 2),
+    ("months_between", 2),
 ];
 
 /// Functions whose PostgreSQL form takes no text argument.
@@ -88,6 +102,14 @@ pub const _NON_TEXT_FUNCTIONS: &[&str] = &[
     "hour",
     "minute",
     "add_months",
+    "second",
+    "microsecond",
+    "quarter",
+    "weekday",
+    "day_of_year",
+    "iso_year",
+    "iso_week",
+    "months_between",
 ];
 
 pub const _NUMERIC_AGGREGATE_NAMES: &[(&str, &str)] = &[("sum", "SUM"), ("avg", "AVG")];
@@ -96,8 +118,15 @@ pub const _SUPPORTED_NUMERIC_AGGREGATE_ARGUMENT_TYPES: &[&str] = &["Int", "Float
 
 pub const _EXTREMA_AGGREGATE_NAMES: &[(&str, &str)] = &[("min", "MIN"), ("max", "MAX")];
 
-pub const _SUPPORTED_EXTREMA_AGGREGATE_ARGUMENT_TYPES: &[&str] =
-    &["Int", "Float", "Decimal", "Date", "Timestamp"];
+pub const _SUPPORTED_EXTREMA_AGGREGATE_ARGUMENT_TYPES: &[&str] = &[
+    "Int",
+    "Float",
+    "Decimal",
+    "Date",
+    "Timestamp",
+    "Instant",
+    "Duration",
+];
 
 pub const _SUPPORTED_COUNT_DISTINCT_ARGUMENT_TYPES: &[&str] = &[
     "Bool",
@@ -107,7 +136,9 @@ pub const _SUPPORTED_COUNT_DISTINCT_ARGUMENT_TYPES: &[&str] = &[
     "Text",
     "Date",
     "Timestamp",
+    "Instant",
     "UUID",
+    "Duration",
 ];
 
 pub const _COUNT_DISTINCT_TRANSFORM_NAMES: &[&str] = &["lower", "trim"];
@@ -136,7 +167,24 @@ pub const _ZERO_ARGUMENT_WINDOW_FUNCTIONS: &[&str] = &[
     "cume_dist",
 ];
 
-pub const _DATE_PARTS: &[&str] = &["year", "month", "day", "hour", "minute"];
+/// The number each calendar part reads: the text before its value and after it. `date_part` gives
+/// a double precision, which holds each whole field exactly and reads in half the time of the
+/// numeric of EXTRACT; the two parts of a second keep EXTRACT.
+pub const _DATE_PARTS: &[(&str, (&str, &str))] = &[
+    ("year", ("date_part('year', ", ")")),
+    ("month", ("date_part('month', ", ")")),
+    ("day", ("date_part('day', ", ")")),
+    ("hour", ("date_part('hour', ", ")")),
+    ("minute", ("date_part('minute', ", ")")),
+    // PostgreSQL's SECOND holds the fraction, and its MICROSECONDS the seconds.
+    ("second", ("floor(EXTRACT(SECOND FROM ", "))")),
+    ("microsecond", ("EXTRACT(MICROSECONDS FROM ", ") % 1000000")),
+    ("quarter", ("date_part('quarter', ", ")")),
+    ("weekday", ("date_part('isodow', ", ") - 1")),
+    ("day_of_year", ("date_part('doy', ", ")")),
+    ("iso_year", ("date_part('isoyear', ", ")")),
+    ("iso_week", ("date_part('week', ", ")")),
+];
 
 pub const _COMPOUND_CALLS: &[&str] = &["matches", "contains", "starts_with", "ends_with"];
 
@@ -158,7 +206,7 @@ pub(crate) fn int_value(expression: &ExpressionIR) -> Option<i128> {
     }
 }
 
-fn str_value(expression: &ExpressionIR) -> Option<&str> {
+pub(crate) fn str_value(expression: &ExpressionIR) -> Option<&str> {
     match expression {
         ExpressionIR::LiteralIR(literal) => match &literal.value {
             StaticValue::Str(value) => Some(value),
@@ -273,9 +321,99 @@ pub(crate) fn output_sql(expression: &ExpressionIR, sql: String) -> String {
 /// alone, which `output_sql` converts.
 fn converted(expression: &ExpressionIR) -> bool {
     !is_window(expression) && decimals::checked(expression).is_some()
+        || matches!(expression, ExpressionIR::CallIR(call) if call.callee == "total_seconds")
+}
+
+/// The exact SQL of a Decimal `/`, `%`, `avg` or `round`, which PostgreSQL's own operators round
+/// before Pietto does; None for any other value. `over` is the window of an average.
+fn exact_fraction(expression: &ExpressionIR, over: &str) -> SqlResultOf<Option<String>> {
+    let write = |value: &ExpressionIR| _render_expression_sql(value, true);
+    if let Some(([left, right], digits)) = decimals::remainder(expression) {
+        let zero = decimals::can_be_zero(right);
+        let [left, right] = [left, right].map(|value| decimals::leaf(value, write(value)?));
+        return Ok(Some(remainder(
+            Engine::Postgres,
+            &left?,
+            &right?,
+            digits,
+            zero,
+        )));
+    }
+    // A window that is a column of its own comes back with its OVER text.
+    let direct = is_window(expression) && over.is_empty();
+    let Some(rounded) = decimals::postgres_rounding(expression).filter(|_| !direct) else {
+        return Ok(None);
+    };
+    let recipe = rounded.recipe(write, |average| {
+        let window = is_window(average);
+        if window && over.is_empty() {
+            return Err(value_error(
+                "PostgreSQL aggregate windows are direct projections",
+            ));
+        }
+        let sum = decimals::sum_of(average).ok_or_else(decimals::uncounted)?;
+        let count = format!("COUNT({}){over}", write(&sum.arguments[0])?);
+        let sum = _render_aggregate_call(&sum, window, true)?;
+        Ok([format!("{sum}{over}"), count])
+    })?;
+    let sql = recipe.rounded(Engine::Postgres, rounded.places, rounded.rounding);
+    Ok(Some(sql))
+}
+
+/// One operand of a comparison of `operands`.
+fn compared_sql(operand: &ExpressionIR, operands: &[&ExpressionIR]) -> SqlResultOf<String> {
+    let float = decimals::compares_as_float(operand, operands);
+    let sql = _render_expression_sql(operand, !float)?;
+    Ok(if float {
+        format!("CAST({sql} AS double precision)")
+    } else {
+        sql
+    })
+}
+
+/// Two written texts in a range or a list take the server type of the other operand.
+/// COALESCE types the first text. Bind a computed operand once, or each enclosing test
+/// would double its SQL. Spaces keep the binding out of the author's names.
+fn text_test(
+    operands: &[&ExpressionIR],
+    sql: &mut [String],
+    write: impl FnOnce(&[String]) -> String,
+) -> String {
+    let text = |operand: &ExpressionIR| {
+        matches!(operand, ExpressionIR::LiteralIR(literal)
+            if matches!(literal.value, StaticValue::Str(_)))
+    };
+    if !text(operands[0]) || !operands[1..].iter().any(|other| text(other)) {
+        return write(sql);
+    }
+    let Some(at) = operands.iter().position(|operand| {
+        !operand.is_null_literal() && !matches!(_builtin_type_name(operand), Some("Text" | "Any"))
+    }) else {
+        return write(sql);
+    };
+    let bound = match operands[at] {
+        ExpressionIR::FieldRefIR(_) | ExpressionIR::AnyFieldIR(_) | ExpressionIR::LiteralIR(_) => {
+            None
+        }
+        _ => Some(std::mem::replace(
+            &mut sql[at],
+            r#""typed value""#.to_owned(),
+        )),
+    };
+    sql[0] = format!("COALESCE({}, {})", sql[0], sql[at]);
+    let test = write(sql);
+    match bound {
+        Some(value) => {
+            format!(r#"(SELECT {test} FROM (VALUES ({value})) AS "one row"("typed value"))"#)
+        }
+        None => test,
+    }
 }
 
 fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String> {
+    if let Some(sql) = exact_fraction(expression, "")? {
+        return Ok(if nested { format!("({sql})") } else { sql });
+    }
     let sql = match expression {
         ExpressionIR::AnyFieldIR(field) => {
             return quote_qualified_identifier(&[field.binding.clone(), field.name.clone()]);
@@ -308,7 +446,16 @@ fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String
                 quote_identifier(&exists.binding)?
             ));
         }
-        ExpressionIR::LiteralIR(literal) => return render_literal(&literal.value),
+        ExpressionIR::LiteralIR(literal) => {
+            return match &literal.value {
+                StaticValue::Decimal(value) => Ok(decimal_literal(
+                    value,
+                    literal_precision(literal),
+                    "pg_catalog.numeric",
+                )),
+                value => render_literal(value),
+            };
+        }
         ExpressionIR::FieldRefIR(reference) => {
             if !reference.qualifier.is_empty() {
                 let mut parts = reference.qualifier.clone();
@@ -319,8 +466,9 @@ fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String
         }
         ExpressionIR::AggregateCallIR(call) => {
             let sql = _render_aggregate_call(call, false, false)?;
-            let mean = call.function == "avg" && totals_float(&call.function, &call.arguments);
-            return Ok(if nested && mean {
+            let sum = call.function == "one_zero"
+                || call.function == "avg" && totals_float(&call.function, &call.arguments);
+            return Ok(if nested && sum {
                 format!("({sql})")
             } else {
                 sql
@@ -380,36 +528,44 @@ fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String
                 },
                 &operands,
             )?;
-            let options = node
-                .options
-                .iter()
-                .map(|option| _render_expression_sql(option, true))
-                .collect::<SqlResultOf<Vec<_>>>()?
-                .join(", ");
-            format!("{value_sql} {operator} ({options})")
+            let mut sql = Vec::with_capacity(operands.len());
+            sql.push(value_sql);
+            for option in &node.options {
+                sql.push(_render_expression_sql(option, true)?);
+            }
+            text_test(&operands, &mut sql, |sql| {
+                format!("{} {operator} ({})", sql[0], sql[1..].join(", "))
+            })
         }
         ExpressionIR::CastIR(node) => {
             let source = node.value.value_type();
-            let int_source =
-                source.canonical_kind == TypeKindIR::Builtin && source.canonical_name == "Int";
+            let from = |name: &str| {
+                source.canonical_kind == TypeKindIR::Builtin && source.canonical_name == name
+            };
             let target_is = |name: &str| {
                 node.target.canonical_kind == TypeKindIR::Builtin
                     && node.target.canonical_name == name
             };
-            if int_source && target_is("Float") {
+            if (from("Int") || from("Decimal")) && target_is("Decimal") {
+                let Some(digits) = decimals::conversion(node).map_err(value_error)? else {
+                    return _render_expression_sql(&node.value, nested);
+                };
+                return Ok(numeric_cast(
+                    &_render_expression_sql(&node.value, false)?,
+                    digits,
+                ));
+            } else if (from("Int") || from("Decimal")) && target_is("Float") {
                 format!(
                     "CAST({} AS double precision)",
                     _render_expression_sql(&node.value, true)?
                 )
-            } else if int_source && target_is("Text") {
+            } else if from("Int") && target_is("Text") {
                 format!(
                     "CAST({} AS text)",
                     _render_expression_sql(&node.value, true)?
                 )
             } else {
-                return Err(value_error(
-                    "PostgreSQL supports only explicit Int to Float or Text casts",
-                ));
+                return Err(value_error("PostgreSQL SQL has no such conversion yet"));
             }
         }
         ExpressionIR::ComparisonIR(node) => {
@@ -422,10 +578,11 @@ fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String
                     &[&node.left, &node.right],
                 )?;
             }
+            let operands = [&node.left, &node.right];
             let mut sql = format!(
                 "{} {operator} {}",
-                _render_expression_sql(&node.left, true)?,
-                _render_expression_sql(&node.right, true)?
+                compared_sql(&node.left, &operands)?,
+                compared_sql(&node.right, &operands)?
             );
             if like {
                 sql.push_str(" ESCAPE '!'");
@@ -445,12 +602,22 @@ fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String
                 "operator between",
                 &[&node.value, &node.lower, &node.upper],
             )?;
-            format!(
-                "{} BETWEEN {} AND {}",
-                _render_expression_sql(&node.value, true)?,
-                _render_expression_sql(&node.lower, true)?,
-                _render_expression_sql(&node.upper, true)?
-            )
+            let operands = [&node.value, &node.lower, &node.upper];
+            // PostgreSQL's BETWEEN is a test for each bound, whose operator converts a numeric
+            // beside a double precision.
+            let beside = if decimals::two_tests(node) {
+                &[]
+            } else {
+                &operands[..]
+            };
+            let mut sql = [
+                compared_sql(&node.value, beside)?,
+                compared_sql(&node.lower, beside)?,
+                compared_sql(&node.upper, beside)?,
+            ];
+            text_test(&operands, &mut sql, |sql| {
+                format!("{} BETWEEN {} AND {}", sql[0], sql[1], sql[2])
+            })
         }
         ExpressionIR::UnaryIR(node) => {
             let operator = _supported_operator(_UNARY_OPERATORS, &node.operator, "unary")?;
@@ -476,6 +643,9 @@ fn expression_sql(expression: &ExpressionIR, nested: bool) -> SqlResultOf<String
             sql
         }
         ExpressionIR::BinaryIR(node) => {
+            if let Some(sql) = postgres_durations::binary(node)? {
+                return Ok(sql);
+            }
             if node.operator == "%" && _builtin_type_name(expression) == Some("Float") {
                 // E5's exact binary64 lowering is a PostgreSQL project feature;
                 // single-file emitters must never output unsupported float8 `%`.
@@ -523,6 +693,7 @@ pub const _NUMBER_SQL_TYPES: &[(&str, &str)] = &[
     ("Int", "bigint"),
     ("Decimal", "numeric"),
     ("Float", "double precision"),
+    ("Duration", "bigint"),
 ];
 
 pub const _ARITHMETIC_OPERATORS: &[&str] = &["+", "-", "*", "/", "%"];
@@ -637,9 +808,12 @@ pub fn _is_always_null(expression: &ExpressionIR) -> bool {
         ExpressionIR::CallIR(call) if call.callee == "coalesce" => {
             call.arguments.iter().all(_is_always_null)
         }
-        // A computed GROUP BY key (`mysql_relations::read_group_keys`).
+        // A GROUP BY key (`mysql_relations::read_group_keys` and `relations::one_zero`).
         ExpressionIR::AggregateCallIR(call)
-            if matches!(call.function.as_str(), "group_key" | "any_value") =>
+            if matches!(
+                call.function.as_str(),
+                "group_key" | "any_value" | "one_zero"
+            ) =>
         {
             call.arguments.iter().all(_is_always_null)
         }
@@ -858,7 +1032,11 @@ pub fn render_aggregate_window_call_sql(
         function: expression.function.clone(),
         arguments: expression.arguments.clone(),
         order_by: Vec::new(),
+        or_zero: false,
     });
+    if let Some(refusal) = range_offset_refusal(&expression.spec, WindowTargetDialect::Postgresql) {
+        return Err(value_error(refusal));
+    }
     let aggregate_sql = _render_aggregate_call(&aggregate, true, true)?;
     let over_sql = match over_sql {
         Some(over_sql) => over_sql.to_owned(),
@@ -878,18 +1056,61 @@ pub fn render_aggregate_window_call_sql(
             "PostgreSQL aggregate window OVER SQL must be nonempty",
         ));
     }
+    let window = ExpressionIR::AggregateWindowCallIR(expression.clone());
+    if let Some(sql) = exact_fraction(&window, &format!(" OVER {over_sql}"))? {
+        return Ok(sql);
+    }
+    let filled = |sum| or_zero(sum, expression.or_zero, &expression.arguments, "0.0");
     if totals_float(&expression.function, &expression.arguments) {
-        return Ok(float_total(
+        return Ok(filled(float_total(
             &expression.function,
             &_render_expression_sql(&expression.arguments[0], true)?,
             &format!(" OVER {over_sql}"),
-        ));
+        )));
     }
     let sql = format!("{aggregate_sql} OVER {over_sql}");
     if _is_checked_int_sum(expression) {
-        return Ok(format!("CAST({sql} AS pg_catalog.int8)"));
+        return Ok(filled(format!("CAST({sql} AS pg_catalog.int8)")));
     }
-    Ok(sql)
+    let argument = expression.arguments.first();
+    if let Some(value) = argument.filter(|a| _builtin_type_name(a) == Some("Duration")) {
+        match &*expression.function {
+            "sum" => return Ok(filled(postgres_durations::total(&sql))),
+            "avg" => {
+                let value = _render_expression_sql(value, true)?;
+                let over = format!(" OVER {over_sql}");
+                return Ok(postgres_durations::average(&value, &over));
+            }
+            _ => {}
+        }
+    }
+    Ok(filled(sql) + extreme_zero(&expression.function, &expression.arguments))
+}
+
+/// `sum`, the SQL of a `sum` of `arguments`, that gives 0 where it finds nothing to add. `float` is
+/// the zero of a Float.
+pub(crate) fn or_zero(
+    sum: String,
+    or_zero: bool,
+    arguments: &[ExpressionIR],
+    float: &str,
+) -> String {
+    if !or_zero {
+        return sum;
+    }
+    let of_float =
+        (arguments.first()).is_some_and(|value| _builtin_type_name(value) == Some("Float"));
+    format!("COALESCE({sum}, {})", if of_float { float } else { "0" })
+}
+
+/// The end of a window that is a MIN or MAX: `FILE_ONE_ZERO` for `Float`s.
+pub(crate) fn extreme_zero(function: &str, arguments: &[ExpressionIR]) -> &'static str {
+    let float = (arguments.first()).is_some_and(|value| _builtin_type_name(value) == Some("Float"));
+    if float && matches!(function, "min" | "max") {
+        FILE_ONE_ZERO
+    } else {
+        ""
+    }
 }
 
 /// py: `sql/expressions.py:758`
@@ -944,9 +1165,6 @@ pub fn _render_window_frame(frame: &Arc<WindowFrameIR>) -> SqlResultOf<String> {
         .into_iter()
         .filter(|bound| is_offset_bound(bound))
         .collect();
-    if frame.unit == WindowFrameUnitIR::Range && !offset_bounds.is_empty() {
-        return Err(value_error(range_offset_refusal("PostgreSQL")));
-    }
     if offset_bounds.iter().any(|bound| {
         !bound
             .offset
@@ -1004,11 +1222,14 @@ pub fn _validate_window_order_items(order_by: &[Arc<WindowOrderItemIR>]) -> SqlR
 
 /// py: `sql/expressions.py:876`
 pub fn _render_window_order_item(item: &Arc<WindowOrderItemIR>) -> SqlResultOf<String> {
-    Ok(format!(
-        "{} {}",
-        _render_expression_sql(&item.expression, true)?,
-        item.direction.value()
-    ))
+    order_key_sql(
+        NullOrderDialect::PostgreSql,
+        &item.expression,
+        &_render_expression_sql(&item.expression, true)?,
+        true,
+        item.direction,
+        item.nulls_first,
+    )
 }
 
 /// py: `sql/expressions.py:882`
@@ -1018,7 +1239,26 @@ pub fn _render_aggregate_call(
     defer_int_sum_result_cast: bool,
 ) -> SqlResultOf<String> {
     let function = expression.function.as_str();
-    let sql = if function == "string_agg" {
+    if function == "group_key" {
+        // A GROUP BY key that a call reads (`relations::read_group_keys`).
+        return _render_expression_sql(&expression.arguments[0], true);
+    }
+    if function == "one_zero" {
+        // A Float of an output (`relations::one_zero`).
+        let sql = _render_expression_sql(&expression.arguments[0], true)?;
+        return Ok(format!("{sql}{FILE_ONE_ZERO}"));
+    }
+    let sql = if GROUPING_FLAG_FUNCTIONS.contains(&function) {
+        let keys = (expression.arguments.iter().map(_render_group_key))
+            .collect::<SqlResultOf<Vec<_>>>()?;
+        let flags = format!("GROUPING({})", keys.join(", "));
+        if function == "grouping" {
+            format!("({flags} = 1)")
+        } else {
+            // GROUPING is an integer; Pietto's Int is bigint.
+            format!("CAST({flags} AS bigint)")
+        }
+    } else if function == "string_agg" {
         _render_string_agg(expression)?
     } else if function == "count" {
         _render_count_aggregate(expression, allow_grouped_aggregate)?
@@ -1065,27 +1305,32 @@ pub fn _render_aggregate_call(
             "PostgreSQL aggregate call violates its IR contract",
         ));
     }
-    Ok(sql)
+    Ok(or_zero(
+        sql,
+        expression.or_zero,
+        &expression.arguments,
+        "0.0",
+    ))
 }
 
 fn order_sql(expression: &AggregateCallIR, flip: bool) -> SqlResultOf<String> {
-    let items = expression
-        .order_by
-        .iter()
-        .map(|item| {
-            let direction = if !flip {
-                item.direction.value()
-            } else if item.direction == OrderDirectionIR::Asc {
-                "DESC"
-            } else {
-                "ASC"
-            };
-            Ok(format!(
-                "{} {direction}",
-                _render_expression_sql(&item.expression, true)?
-            ))
-        })
-        .collect::<SqlResultOf<Vec<_>>>()?;
+    let items = (expression.order_by.iter().map(|item| {
+        let direction = match (item.direction, flip) {
+            (OrderDirectionIR::Asc, false) | (OrderDirectionIR::Desc, true) => {
+                OrderDirectionIR::Asc
+            }
+            _ => OrderDirectionIR::Desc,
+        };
+        order_key_sql(
+            NullOrderDialect::PostgreSql,
+            &item.expression,
+            &_render_expression_sql(&item.expression, true)?,
+            true,
+            direction,
+            item.nulls_first != flip,
+        )
+    }))
+    .collect::<SqlResultOf<Vec<_>>>()?;
     Ok(items.join(", "))
 }
 
@@ -1127,7 +1372,7 @@ pub fn _render_string_agg(expression: &Arc<AggregateCallIR>) -> SqlResultOf<Stri
 pub fn _render_ordered_value_aggregate(expression: &Arc<AggregateCallIR>) -> SqlResultOf<String> {
     // ARRAY_AGG keeps a NULL value and is NULL for no row; its first element
     // is the value at the first row of the total order, which `last` reverses
-    // by flipping every key (no key is NULL).
+    // by flipping every key and its place of NULL.
     let order_sql = order_sql(expression, expression.function == "last")?;
     let value = _render_expression_sql(&expression.arguments[0], true)?;
     Ok(format!("(ARRAY_AGG({value} ORDER BY {order_sql}))[1]"))
@@ -1207,7 +1452,9 @@ pub fn _render_count_distinct_aggregate(expression: &Arc<AggregateCallIR>) -> Sq
                 "PostgreSQL aggregate count_distinct supports only Bool, Int, Float, Decimal, Text, Date, Timestamp, or UUID field arguments",
             ));
         }
-    } else if !_is_count_distinct_text_transform_argument(argument) {
+    } else if !matches!(argument, ExpressionIR::ConditionalIR(_))
+        && !_is_count_distinct_text_transform_argument(argument)
+    {
         return Err(value_error(
             "PostgreSQL aggregate count_distinct expects a direct field or lower/trim Text transform argument",
         ));
@@ -1235,11 +1482,11 @@ pub fn _render_count_distinct_tuple_aggregate(
             "PostgreSQL aggregate count_distinct_tuple violates its IR contract",
         ));
     }
-    let fields = expression
+    let fields = (expression
         .arguments
         .iter()
-        .map(|argument| _render_expression_sql(argument, true))
-        .collect::<SqlResultOf<Vec<_>>>()?;
+        .map(|argument| _render_expression_sql(argument, true)))
+    .collect::<SqlResultOf<Vec<_>>>()?;
     let tests = fields
         .iter()
         .map(|field| format!("{field} IS NOT NULL"))
@@ -1265,6 +1512,18 @@ pub fn _render_numeric_aggregate(
         )));
     }
     let argument = &expression.arguments[0];
+    if _builtin_type_name(argument) == Some("Duration") {
+        let argument_sql = _render_expression_sql(argument, true)?;
+        if function == "avg" {
+            return Ok(postgres_durations::average(&argument_sql, ""));
+        }
+        let sum = format!("{function_name}({argument_sql})");
+        return Ok(if defer_int_sum_result_cast {
+            sum
+        } else {
+            postgres_durations::total(&sum)
+        });
+    }
     let Some(argument_type) = _numeric_aggregate_argument_type(argument, allow_grouped_aggregate)
     else {
         return Err(value_error(format!(
@@ -1278,11 +1537,11 @@ pub fn _render_numeric_aggregate(
     } else {
         "Float"
     };
-    if !_has_builtin_type(
-        &expression.value_type,
-        expected_result_type,
-        NullabilityIR::Nullable,
-    ) {
+    let result = &expression.value_type;
+    if !_has_builtin_type(result, expected_result_type, NullabilityIR::Nullable)
+        && !(function == "sum"
+            && _has_builtin_type(result, expected_result_type, NullabilityIR::NonNull))
+    {
         return Err(value_error(format!(
             "PostgreSQL aggregate {function} result type does not match approved logical shape"
         )));
@@ -1318,6 +1577,7 @@ pub(crate) fn totals_float(function: &str, arguments: &[ExpressionIR]) -> bool {
 /// added to each value, as a file cannot see the type of its column: SUM of a `real` adds in
 /// `real`, which stops growing at 2^24 rows of 1, while `real + 0.0` is a double precision
 /// value and `numeric + 0.0` stays exact.
+// server fault: average-fails-by-its-squares
 fn float_total(function: &str, argument: &str, over: &str) -> String {
     let sum = format!("SUM({argument} + 0.0){over}");
     if function == "sum" {
@@ -1340,14 +1600,10 @@ pub fn _numeric_aggregate_argument_type(
 ) -> Option<&str> {
     let (expression_type, has_field, has_literal) =
         _numeric_aggregate_argument_shape(expression, allow_grouped_aggregate);
-    let expression_type = expression_type?;
-    if has_literal && (!has_field || !["Int", "Float"].contains(&expression_type)) {
-        return None;
-    }
-    Some(expression_type)
+    expression_type.filter(|_| has_field || !has_literal)
 }
 
-/// py: `sql/expressions.py:1149`: (builtin type, has resolved field, has Int/Float literal).
+/// py: `sql/expressions.py:1149`: (builtin type, has resolved field, has number literal).
 pub fn _numeric_aggregate_argument_shape(
     expression: &ExpressionIR,
     allow_grouped_aggregate: bool,
@@ -1369,13 +1625,22 @@ pub fn _numeric_aggregate_argument_shape(
         ExpressionIR::AggregateCallIR(_) if allow_grouped_aggregate => {
             (Some(expression_type), true, false)
         }
-        ExpressionIR::LiteralIR(literal) => match literal.value {
-            StaticValue::Int(_) if expression_type == "Int" => (Some(expression_type), false, true),
-            StaticValue::Float(_) | StaticValue::Decimal(_) if expression_type == "Float" => {
-                (Some(expression_type), false, true)
+        // The IR contract of the call checks each branch.
+        ExpressionIR::ConditionalIR(_) if !allow_grouped_aggregate => {
+            (Some(expression_type), true, false)
+        }
+        ExpressionIR::LiteralIR(literal) if literal_is(&literal.value, expression_type) => {
+            (Some(expression_type), false, true)
+        }
+        // `Float(...)` of what a total reads.
+        ExpressionIR::CastIR(cast) if expression_type == "Float" => {
+            let (operand_type, has_field, has_literal) =
+                _numeric_aggregate_argument_shape(&cast.value, allow_grouped_aggregate);
+            if operand_type.is_none() {
+                return none;
             }
-            _ => none,
-        },
+            (Some(expression_type), has_field, has_literal)
+        }
         ExpressionIR::UnaryIR(unary) => {
             if lookup(_UNARY_OPERATORS, &unary.operator).is_none() {
                 return none;
@@ -1480,7 +1745,12 @@ pub fn _count_argument_expression_shape(
             (reference.field.is_some(), reference.field.is_some())
         }
         ExpressionIR::AggregateCallIR(_) if allow_grouped_aggregate => (true, true),
+        // The IR contract of the call checks each branch.
+        ExpressionIR::ConditionalIR(_) if !allow_grouped_aggregate => (true, true),
         ExpressionIR::LiteralIR(_) => (true, false),
+        ExpressionIR::CastIR(cast) if _builtin_type_name(expression) == Some("Float") => {
+            _count_argument_expression_shape(&cast.value, allow_grouped_aggregate)
+        }
         ExpressionIR::UnaryIR(unary) => {
             if lookup(_UNARY_OPERATORS, &unary.operator).is_none() {
                 return (false, false);
@@ -1636,13 +1906,25 @@ pub fn _render_quantile_aggregate(expression: &Arc<AggregateCallIR>) -> SqlResul
     contract_or(expression)?;
     let argument = &expression.arguments[0];
     let mut argument_sql = _render_expression_sql(argument, true)?;
-    if argument.value_type().canonical_name == "Int" {
-        argument_sql = format!("CAST({argument_sql} AS double precision)");
-    }
     let fraction_sql = match expression.arguments.get(1) {
         Some(fraction) => _render_expression_sql(fraction, true)?,
         None => "0.5".to_owned(),
     };
+    match _builtin_type_name(argument) {
+        Some("Decimal") => {
+            let places = quantile_places(&expression.arguments)
+                .ok_or_else(|| value_error("PostgreSQL quantile of an unknown fraction"))?;
+            let between = Between::Exact(places);
+            return Ok(quantiles::postgres(
+                between,
+                &argument_sql,
+                &fraction_sql,
+                "",
+            ));
+        }
+        Some("Int") => argument_sql = format!("CAST({argument_sql} AS double precision)"),
+        _ => {}
+    }
     Ok(format!(
         "PERCENTILE_CONT({fraction_sql}) WITHIN GROUP (ORDER BY {argument_sql})"
     ))
@@ -1657,6 +1939,37 @@ pub fn _has_builtin_type(
     value_type.canonical_kind == TypeKindIR::Builtin
         && value_type.canonical_name == canonical_name
         && value_type.nullability == nullability
+}
+
+/// A time as a second read of it stands: the calls in it that read a value twice have
+/// no guards, which the first read holds, so nested calls do not multiply their SQL at each step.
+/// A GROUP BY key stands whole (`relations::read_group_keys`). A shifted Date reads its date once and stands whole. PostgreSQL computes a call of literals
+/// while it plans, so months that no result has wrap here instead of failing.
+pub(crate) fn unguarded(expression: &ExpressionIR) -> SqlResultOf<String> {
+    if let Some(sql) = postgres_durations::read_again(expression)? {
+        return Ok(sql);
+    }
+    let timestamp = _builtin_type_name(expression) == Some("Timestamp");
+    match expression {
+        ExpressionIR::CallIR(call) if timestamp && call.callee == "add_months" => {
+            let months = _render_expression_sql(&call.arguments[1], true)?;
+            Ok(format!(
+                "({} + make_interval(months => CAST({months} % 108000 AS integer)))",
+                unguarded(&call.arguments[0])?
+            ))
+        }
+        ExpressionIR::CallIR(call) if call.callee == "date_trunc" => {
+            _render_date_trunc_call(call, false)
+        }
+        ExpressionIR::CallIR(call) if call.callee == "date_of" => {
+            Ok(format!("CAST({} AS date)", unguarded(&call.arguments[0])?))
+        }
+        _ if expression.is_null_literal() => Ok(format!(
+            "CAST(NULL AS {})",
+            if timestamp { "timestamp" } else { "date" }
+        )),
+        _ => _render_expression_sql(expression, true),
+    }
 }
 
 /// py: `sql/expressions.py:1444`
@@ -1678,16 +1991,14 @@ pub fn _render_call(expression: &Arc<CallIR>) -> SqlResultOf<String> {
                 ));
             }
             _refuse_text_null_beside_typed("coalesce", &all_arguments)?;
-            let parts = arguments_ir
-                .iter()
-                .map(|argument| {
-                    Ok(_number_operand(
-                        &parent,
-                        argument,
-                        _render_expression_sql(argument, true)?,
-                    ))
-                })
-                .collect::<SqlResultOf<Vec<_>>>()?;
+            let parts = (arguments_ir.iter().map(|argument| {
+                Ok(_number_operand(
+                    &parent,
+                    argument,
+                    _render_expression_sql(argument, true)?,
+                ))
+            }))
+            .collect::<SqlResultOf<Vec<_>>>()?;
             return Ok(format!("COALESCE({})", parts.join(", ")));
         }
         "concat" => {
@@ -1697,26 +2008,24 @@ pub fn _render_call(expression: &Arc<CallIR>) -> SqlResultOf<String> {
                 ));
             }
             // PostgreSQL concat() skips NULL; `||` is NULL when any argument is.
-            let parts = arguments_ir
-                .iter()
-                .map(|argument| {
-                    let sql = _render_expression_sql(argument, true)?;
-                    let value_type = argument.value_type();
-                    Ok(
-                        if value_type.canonical_kind == TypeKindIR::Builtin
-                            && value_type.canonical_name == "Text"
-                        {
-                            sql
-                        } else {
-                            format!("CAST({sql} AS text)")
-                        },
-                    )
-                })
-                .collect::<SqlResultOf<Vec<_>>>()?;
+            let parts = (arguments_ir.iter().map(|argument| {
+                let sql = _render_expression_sql(argument, true)?;
+                let value_type = argument.value_type();
+                Ok(
+                    if value_type.canonical_kind == TypeKindIR::Builtin
+                        && value_type.canonical_name == "Text"
+                    {
+                        sql
+                    } else {
+                        format!("CAST({sql} AS text)")
+                    },
+                )
+            }))
+            .collect::<SqlResultOf<Vec<_>>>()?;
             return Ok(format!("({})", parts.join(" || ")));
         }
         "round" => return _render_round_call(expression),
-        "date_trunc" => return _render_date_trunc_call(expression),
+        "date_trunc" => return _render_date_trunc_call(expression, true),
         "same_value" => {
             if arguments_ir.len() != 2 {
                 return Err(value_error(
@@ -1724,8 +2033,9 @@ pub fn _render_call(expression: &Arc<CallIR>) -> SqlResultOf<String> {
                 ));
             }
             _refuse_text_null_beside_typed("same_value", &all_arguments)?;
-            let left = _render_expression_sql(&arguments_ir[0], true)?;
-            let right = _render_expression_sql(&arguments_ir[1], true)?;
+            let operands = [&arguments_ir[0], &arguments_ir[1]];
+            let left = compared_sql(operands[0], &operands)?;
+            let right = compared_sql(operands[1], &operands)?;
             return Ok(format!("({left} IS NOT DISTINCT FROM {right})"));
         }
         "now" => {
@@ -1736,6 +2046,9 @@ pub fn _render_call(expression: &Arc<CallIR>) -> SqlResultOf<String> {
             return Ok("(statement_timestamp() AT TIME ZONE 'UTC')".to_owned());
         }
         _ => {}
+    }
+    if let Some(sql) = postgres_durations::call(expression)? {
+        return Ok(sql);
     }
     let Some(expected_arity) = lookup(_FUNCTION_ARITIES, callee) else {
         return Err(value_error(format!(
@@ -1761,6 +2074,8 @@ pub fn _render_call(expression: &Arc<CallIR>) -> SqlResultOf<String> {
         {
             format!("abs(CAST({} AS bigint))", arguments[0])
         }
+        // PostgreSQL computes the abs of a bare NULL in binary64.
+        "abs" if arguments_ir[0].is_null_literal() => "abs(CAST(NULL AS numeric))".to_owned(),
         "matches" => format!("{} ~ {}", arguments[0], arguments[1]),
         "nullif" => {
             _refuse_text_null_beside_typed("nullif", &all_arguments)?;
@@ -1813,11 +2128,9 @@ pub fn _render_call(expression: &Arc<CallIR>) -> SqlResultOf<String> {
             )
         }
         "add_months" => {
-            // A Timestamp's month arithmetic has no form here yet.
-            if [&parent, &arguments_ir[0]]
-                .into_iter()
-                .any(|value| _builtin_type_name(value) == Some("Timestamp"))
-            {
+            let [timestamp, other] = [&arguments_ir[0], &parent]
+                .map(|value| _builtin_type_name(value) == Some("Timestamp"));
+            if timestamp != other {
                 return Err(value_error(
                     "PostgreSQL function add_months has an invalid typed shape",
                 ));
@@ -1834,25 +2147,42 @@ pub fn _render_call(expression: &Arc<CallIR>) -> SqlResultOf<String> {
             // it (or each parallel worker) keeps: `|| ''`, which only a failure runs, is the
             // guard's eleventh.
             let (date, months) = (&arguments[0], &arguments[1]);
-            let date = if arguments_ir[0].is_null_literal() {
-                "CAST(NULL AS date)"
-            } else {
-                date
+            let date = match arguments_ir[0].is_null_literal() {
+                true if timestamp => "CAST(NULL AS timestamp)",
+                true => "CAST(NULL AS date)",
+                false => date,
             };
+            if timestamp {
+                let again = unguarded(&arguments_ir[0])?;
+                // The last timestamp moved back is no bound: it would refuse the last half
+                // second of a shorter month. The result itself, which PostgreSQL has, is one.
+                return Ok(format!(
+                    "({date} + make_interval(months => CASE WHEN {months} NOT BETWEEN -107999 AND 107999 OR {again} + make_interval(months => CAST(GREATEST({months}, 0) AS integer)) NOT BETWEEN TIMESTAMP '1000-01-01' - make_interval(months => CAST(LEAST({months}, 0) AS integer)) AND TIMESTAMP '9999-12-31 23:59:59.499999' THEN CAST('{TIMESTAMP_OUT_OF_RANGE}' || substr(CAST({again} AS text) || CAST({months} AS text), 1, 0) AS integer) ELSE CAST({months} AS integer) END))"
+                ));
+            }
             format!(
                 "(CAST(NULLIF(COALESCE(NULLIF(NULLIF(GREATEST(LEAST(COALESCE({date} + make_interval(years => 8000, months => CASE WHEN {months} NOT BETWEEN -108000 AND 108000 THEN 1200000 ELSE CAST({months} AS integer) END), TIMESTAMP '9000-01-01 12:00:00'), TIMESTAMP '18000-01-01'), TIMESTAMP '8999-12-31'), TIMESTAMP '18000-01-01'), TIMESTAMP '8999-12-31'), CAST((SELECT '{DATE_OUT_OF_RANGE}') || '' AS timestamp)), TIMESTAMP '9000-01-01 12:00:00') AS date) - 2921940)"
             )
         }
-        part if _DATE_PARTS.contains(&part) => {
-            if arguments_ir[0].is_null_literal() {
-                // PostgreSQL resolves no EXTRACT of an untyped NULL; the part is NULL.
+        "months_between" => {
+            if arguments_ir.iter().any(ExpressionIR::is_null_literal) {
                 return Ok("CAST(NULL AS bigint)".to_owned());
             }
+            // The months between the two calendar months, less one where so many months put the
+            // first value after the second. date_part() is exact here, and half the time of
+            // EXTRACT, whose numeric arithmetic the statement does not need.
+            let (a, b) = (&arguments[0], &arguments[1]);
+            let (c, d) = (unguarded(&arguments_ir[0])?, unguarded(&arguments_ir[1])?);
             format!(
-                "CAST(EXTRACT({} FROM {}) AS bigint)",
-                part.to_uppercase(),
-                arguments[0]
+                "CAST(12 * (date_part('year', {b}) - date_part('year', {a})) + date_part('month', {d}) - date_part('month', {c}) - CASE WHEN {c} + make_interval(years => CAST(date_part('year', {d}) - date_part('year', {c}) AS integer), months => CAST(date_part('month', {d}) - date_part('month', {c}) AS integer)) > {d} THEN 1 ELSE 0 END AS bigint)"
             )
+        }
+        part if let Some((open, close)) = lookup(_DATE_PARTS, part) => {
+            if arguments_ir[0].is_null_literal() {
+                // PostgreSQL resolves no date_part() of an untyped NULL; the part is NULL.
+                return Ok("CAST(NULL AS bigint)".to_owned());
+            }
+            format!("CAST({open}{}{close} AS bigint)", arguments[0])
         }
         // PostgreSQL sign() returns double precision or numeric; Pietto says Int.
         "sign" => format!("CAST(sign({}) AS bigint)", arguments[0]),
@@ -1963,8 +2293,9 @@ pub fn _render_typed_null(expression: &ExpressionIR, sql_type: &str) -> SqlResul
     _render_expression_sql(expression, true)
 }
 
-/// py: `sql/expressions.py:1678`
-pub fn _render_date_trunc_call(expression: &Arc<CallIR>) -> SqlResultOf<String> {
+/// py: `sql/expressions.py:1678`. `guarded`: the call fails where its week starts before the
+/// first date; else it is a second read of the value, as [`unguarded`] says.
+pub fn _render_date_trunc_call(expression: &Arc<CallIR>, guarded: bool) -> SqlResultOf<String> {
     if expression.arguments.len() != 2 {
         return Err(value_error(
             "PostgreSQL function date_trunc expects 2 argument(s)",
@@ -1984,9 +2315,9 @@ pub fn _render_date_trunc_call(expression: &Arc<CallIR>) -> SqlResultOf<String> 
             "PostgreSQL function date_trunc has an invalid typed shape",
         ));
     }
-    let mut units = vec!["year", "month", "day"];
+    let mut units = vec!["year", "quarter", "month", "week", "day"];
     if value_kind == Some("Timestamp") {
-        units.extend(["hour", "minute"]);
+        units.extend(["hour", "minute", "second"]);
     }
     if !units.contains(&unit_value) {
         return Err(value_error(
@@ -1994,20 +2325,39 @@ pub fn _render_date_trunc_call(expression: &Arc<CallIR>) -> SqlResultOf<String> 
         ));
     }
     let unit_sql = _render_expression_sql(unit, true)?;
-    if value_kind == Some("Date") {
-        let value_sql = if value.is_null_literal() {
-            "CAST(NULL AS timestamp)".to_owned()
+    let date = value_kind == Some("Date");
+    let truncated = |value_sql: &str| {
+        if date {
+            format!("CAST(date_trunc({unit_sql}, CAST({value_sql} AS timestamp)) AS date)")
         } else {
-            format!(
-                "CAST({} AS timestamp)",
-                _render_expression_sql(value, true)?
-            )
-        };
-        return Ok(format!("CAST(date_trunc({unit_sql}, {value_sql}) AS date)"));
+            format!("date_trunc({unit_sql}, {value_sql})")
+        }
+    };
+    if value.is_null_literal() {
+        return Ok(if date {
+            truncated("NULL")
+        } else {
+            truncated("CAST(NULL AS timestamp)")
+        });
     }
+    if !guarded {
+        return Ok(truncated(&unguarded(value)?));
+    }
+    let value_sql = _render_expression_sql(value, true)?;
+    if unit_value != "week" {
+        return Ok(truncated(&value_sql));
+    }
+    // Only the week of 1000-01-01 starts before the first date.
+    let (kind, failure) = if date {
+        ("date", DATE_OUT_OF_RANGE)
+    } else {
+        ("timestamp", TIMESTAMP_OUT_OF_RANGE)
+    };
+    let again = unguarded(value)?;
     Ok(format!(
-        "date_trunc({unit_sql}, {})",
-        _render_typed_null(value, "timestamp")?
+        "CASE WHEN {value_sql} < {} '1000-01-06' THEN CAST('{failure}' || substr(CAST({again} AS text), 1, 0) AS {kind}) ELSE {} END",
+        kind.to_uppercase(),
+        truncated(&again)
     ))
 }
 

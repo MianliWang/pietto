@@ -240,7 +240,10 @@ fn test_plan_ast_corruptions_are_rejected_independently() {
                 body,
                 order = with_items(vec![
                     items[0].clone(),
-                    Arc::new(graft!(items[1], nulls = Some("first".into()))),
+                    Arc::new(graft!(
+                        items[1],
+                        nulls = pietto_ast::ast_nodes::NullOrder::First
+                    )),
                 ])
             ),
             "port_rebound" => graft!(

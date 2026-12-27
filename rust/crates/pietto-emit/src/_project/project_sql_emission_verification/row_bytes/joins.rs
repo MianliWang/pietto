@@ -2,6 +2,12 @@
 
 use super::*;
 
+/// The columns that a JOIN publishes, each with its position among them.
+pub(super) fn shown_columns(unit: &JoinBody) -> impl Iterator<Item = (usize, &JoinOutput)> {
+    let shown = unit.columns.iter();
+    (shown.filter(|c| !matches!(c, JoinOutput::Withheld(_)))).enumerate()
+}
+
 impl RowBytes<'_> {
     fn join_output(&mut self, unit: &Unit, c: &JoinColumn, position: usize) -> Check<()> {
         let port = sub(&c.port.r#ref());
@@ -15,18 +21,19 @@ impl RowBytes<'_> {
             self.ident("null_extension_column", &read, &marker.name)?;
             self.syn("null_extension_then", &port, " IS NULL, NULL, ")?;
         }
-        self.char_open(c.read.char_source(), &port)?;
+        let char = rows::shown_cast(unit, &c.read, &c.column);
+        self.char_open(char, &port)?;
         self.ident("join_column_scope", &sub(&c.r#match.r#ref()), &scope.name)?;
         self.syn("join_column_qualifier", &port, ".")?;
         self.passed("join_column", unit, position, &c.read)?;
-        self.char_close(c.read.char_source(), &port)?;
+        self.char_close(char, &port)?;
         if marker.is_some() {
             self.syn("null_extension_close", &port, ")")?;
         }
         Ok(())
     }
 
-    fn join_relation(&mut self, item: &JoinInput) -> Check<()> {
+    pub(super) fn join_relation(&mut self, item: &JoinInput) -> Check<()> {
         let reference = sub(&item.original.r#ref());
         let mut copied = false;
         match &item.producer {
@@ -63,6 +70,9 @@ impl RowBytes<'_> {
                 self.syn("equality_separator", &reference, " AND ")?;
             }
             let start = self.t.offset;
+            let names = [&item.left, &item.right]
+                .map(|read| Self::collation_of(read.realization.as_deref()));
+            let collates = self.collated(true, false, &names);
             let casts = decimals::equality(
                 self.family,
                 &[item.left.realization(), item.right.realization()],
@@ -80,18 +90,68 @@ impl RowBytes<'_> {
                 ZeroTest::Plain
             };
             self.syn("equality_open", &reference, "(")?;
+            let exact_keys = holds_exact(&item.left) && holds_exact(&item.right);
+            let mut hidden = [false; 2];
             let role = "equality_operator";
-            self.float_equality(test, "==", role, &reference, |r, side| {
-                let (scope, port, read) = sides[side];
+            let form = if test == ZeroTest::Plain {
+                self.looked.pair(item)
+            } else {
+                Form::Plain
+            };
+            let turned = usize::from(form == Form::Turned);
+            let bare = rows::whole_sides(&item.left, &item.right);
+            let times = rows::time_places(&item.left, &item.right);
+            let mut read = |r: &mut Self, side: usize, coalesced: bool| {
+                let begin = r.t.offset;
+                if coalesced {
+                    r.syn("equality_coalesce_open", &reference, "COALESCE(")?;
+                }
+                let (scope, port, column) = sides[side];
                 let scope = scope.as_ref().ok_or("AttributeError: scope")?;
-                r.equality_side(casts[side], &reference, |r| {
-                    r.char_open(read.char_source(), &reference)?;
-                    r.ident("equality_scope", &sub(port), &scope.name)?;
-                    r.syn("equality_qualifier", &reference, ".")?;
-                    r.ident("equality_column", &sub(&read.terminal), &read.name)?;
-                    r.char_close(read.char_source(), &reference)
-                })
-            })?;
+                let exact = form == Form::Twice && rows::holds_other(times, side);
+                let whole = std::mem::take(&mut r.whole) || bare[side] || exact;
+                let char = column.char_source().filter(|_| !whole);
+                let site = (Arc::as_ptr(item) as usize, side);
+                let tests = r.guards.checked.get(&site).cloned();
+                hidden[side] = r.lookup_key(exact_keys, &reference, &mut |r| {
+                    r.equality_side(casts[side], &reference, |r| {
+                        r.kept_case(tests.as_ref(), "", &reference, |r| {
+                            r.char_open(char, &reference)?;
+                            r.ident("equality_scope", &sub(port), &scope.name)?;
+                            r.syn("equality_qualifier", &reference, ".")?;
+                            r.ident("equality_column", &sub(&column.terminal), &column.name)?;
+                            r.char_close(char, &reference)
+                        })
+                    })
+                })?;
+                if coalesced {
+                    r.syn("equality_coalesce_close", &reference, ")")?;
+                    r.span("equality_coalesce", &reference, begin);
+                }
+                r.collate(collates[side], &reference)
+            };
+            match times {
+                Some(places) if form != Form::Twice => {
+                    let places = [places[turned], places[1 - turned]];
+                    self.twice(places, role, &reference, |r, at| {
+                        read(r, at ^ turned, false)
+                    })?;
+                }
+                _ => {
+                    let twice = form == Form::Twice;
+                    for half in 0..=usize::from(twice) {
+                        if half == 1 {
+                            self.syn("float_comparison_bound", &reference, " AND ")?;
+                        }
+                        self.float_equality(test, "==", role, &reference, |r, at| {
+                            read(r, at ^ turned, twice && at == half)
+                        })?;
+                    }
+                }
+            }
+            if hidden[0] != hidden[1] {
+                return Err("ValueError: an equality hides one of its columns");
+            }
             self.syn("equality_close", &reference, ")")?;
             self.span("relationship_equality", &reference, start);
             written += 1;
@@ -169,6 +229,58 @@ impl RowBytes<'_> {
         self.syn("lateral_row_close", &reference, ") IS NULL")
     }
 
+    /// The SELECT items of a JOIN. Where an asof window holds the rows of the input `earlier`, the
+    /// items of that input are read from the window.
+    pub(super) fn join_items<'u>(
+        &mut self,
+        joined: &Unit,
+        columns: impl Iterator<Item = (usize, &'u JoinOutput)>,
+        earlier: Option<&Arc<SQLSymbol>>,
+    ) -> Check<()> {
+        let windowed = |scope: &Arc<SQLSymbol>| earlier.is_some_and(|e| Arc::ptr_eq(e, scope));
+        for (index, (position, column)) in columns.enumerate() {
+            match column {
+                // A withheld nested port has no SELECT item.
+                JoinOutput::Withheld(_) => {}
+                JoinOutput::Group(c) => {
+                    if index > 0 {
+                        self.syn("separator", &sub(&c.port().plan_ref()), ", ")?;
+                    }
+                    let scope = c.scope().ok_or("AttributeError: scope")?;
+                    let subject = sub(&c.projection_port.plan_ref());
+                    if windowed(scope) {
+                        return Err("ValueError: asof JOIN columns");
+                    }
+                    let role = "join_column_scope";
+                    self.carriers(&c.carriers, &scope.name, role, &subject, None)?;
+                }
+                JoinOutput::Column(c) => {
+                    let port = sub(&c.port.r#ref());
+                    if index > 0 {
+                        self.syn("separator", &port, ", ")?;
+                    }
+                    let scope = c.scope.as_ref().ok_or("AttributeError: scope")?;
+                    if windowed(scope) {
+                        self.ident("asof_scope", &port, "w")?;
+                        self.syn("asof_qualifier", &port, ".")?;
+                        self.ident("asof_column", &port, &c.label)?;
+                        self.syn("alias", &port, " AS ")?;
+                        self.ident("label", &port, &c.label)?;
+                        continue;
+                    }
+                    let tests = self.guards.outputs.get(&(joined.clone(), position));
+                    let tests = tests.cloned();
+                    self.kept_case(tests.as_ref(), "", &port, |r| {
+                        r.join_output(joined, c, position)
+                    })?;
+                    self.syn("alias", &port, " AS ")?;
+                    self.ident("label", &port, &c.label)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn join_arm(&mut self, unit: &Arc<JoinBody>, kind: AuthoredJoinKind) -> Check<()> {
         let reference = sub(&unit.join.r#ref());
         let (left, right) = &unit.inputs;
@@ -180,47 +292,28 @@ impl RowBytes<'_> {
         {
             return Err("ValueError: Unnest JOIN shape");
         }
+        // MySQL may keep the latest-row test of an asof JOIN: `reads_hold` counts what each form reads.
+        let window = match &unit.latest {
+            Some(_) if !self.pg() && !self.asof_windows.contains(&reference) => None,
+            Some(_) if !self.pg() && unit.mysql_keeps_test() => {
+                return Err("asof window where MySQL keeps the test");
+            }
+            latest => latest.as_ref(),
+        };
         self.syn("select", &reference, "SELECT ")?;
         let joined = Unit::Join(unit.clone());
-        let mut written = 0;
-        for column in &unit.columns {
-            match column {
-                // A withheld nested port has no SELECT item.
-                JoinOutput::Withheld(_) => {}
-                JoinOutput::Group(c) => {
-                    if written > 0 {
-                        self.syn("separator", &sub(&c.port().plan_ref()), ", ")?;
-                    }
-                    written += 1;
-                    let scope = c.scope().ok_or("AttributeError: scope")?;
-                    let subject = sub(&c.projection_port.plan_ref());
-                    let role = "join_column_scope";
-                    self.carriers(&c.carriers, &scope.name, role, &subject, None)?;
-                }
-                JoinOutput::Column(c) => {
-                    let port = sub(&c.port.r#ref());
-                    if written > 0 {
-                        self.syn("separator", &port, ", ")?;
-                    }
-                    written += 1;
-                    let tests = self.guards.outputs.get(&(joined.clone(), written - 1));
-                    let tests = tests.cloned();
-                    self.kept_case(tests.as_ref(), "", &port, |r| {
-                        r.join_output(&joined, c, written - 1)
-                    })?;
-                    self.syn("alias", &port, " AS ")?;
-                    self.ident("label", &port, &c.label)?;
-                }
-            }
-        }
+        self.join_items(&joined, shown_columns(unit), window.map(|_| &left.symbol))?;
         self.told_items(&joined, "", |r, position| {
-            let columns = unit.columns.iter();
-            let mut columns = columns.filter(|c| !matches!(c, JoinOutput::Withheld(_)));
-            match columns.nth(position) {
-                Some(JoinOutput::Column(c)) => r.join_output(&joined, c, position),
+            match shown_columns(unit).nth(position) {
+                Some((_, JoinOutput::Column(c))) => r.join_output(&joined, c, position),
                 _ => Err("ValueError: bare JOIN output"),
             }
         })?;
+        if let Some(latest) = window {
+            self.syn("from", &reference, " FROM ")?;
+            let kind = NATIVE_KINDS(kind).ok_or("KeyError: join kind")?;
+            return self.latest_rows(unit, latest, kind);
+        }
         self.syn("from", &reference, " FROM ")?;
         self.join_relation(left)?;
         let Some(membership) = unit.membership else {

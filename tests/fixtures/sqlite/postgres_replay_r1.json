@@ -34,7 +34,135 @@
   "psycopg": "3.3.8 binary",
   "libpq": 180006,
   "runtime": "Docker Desktop 4.99.0 (245822), Engine 29.9.3, kernel 6.18.58.1-microsoft-standard-WSL2",
-  "container": "--pull=never --network none, under PostgreSQL slot lock 2 of 3, removed by its label after the run"
+  "container": "--pull=never --network none, under PostgreSQL slot lock 2 of 3, removed by its label after the run",
+  "total_order_run": {
+   "what": "Ties are refused or total (slice P7): the two cells order by `b` too, since an order with ties under a LIMIT is refused; their rows are the same. One run of both statements on the pinned image.",
+   "changed": ["t2-having-where-order-limit"],
+   "new": [],
+   "started_utc": "2026-12-22T16:33:04.435900Z",
+   "finished_utc": "2026-12-22T16:33:07.217124Z",
+   "status": "PASS",
+   "preregistration_delta_sha256": "12b48f730f9fc5f38b279ce030aba04671035e524e9771bf7be473c76cbc91dc",
+   "driver_sha256": "00f412a458378de6c0445e2c20078ea6f0c625341f8832e33dafee0453bf791e",
+   "subjects_sha256": "c450d1715f442fcc18facd884272a3312bfda5c3dbf99c870d4413a940109ae8",
+   "image": "docker.io/library/postgres:18.6-bookworm@sha256:a10c981235b4f635e65df0cfb66a5598064628128505dbc6a3ed4ca303717521",
+   "server_version": "18.6 (Debian 18.6-1.pgdg12+2)",
+   "server_version_num": "180006",
+   "server_encoding": "UTF8",
+   "timezone": "UTC",
+   "psycopg": "3.3.10 binary",
+   "libpq": 180007,
+   "container": "--pull=never --network none, under PostgreSQL slot lock 3 of 6 held by engine-slot, removed after the run"
+  },
+  "number_literal_run": {
+   "what": "A number with a dot is an exact decimal (slice n07): a literal beside a Float is written as a binary64 of a named type, and a cell that wants a Float alone writes Float(0.5). One run of every statement whose text changed on the pinned image; the rows are the same.",
+   "changed": ["t2-having-avg-and-count-distinct"],
+   "new": [],
+   "started_utc": "2026-12-23T02:33:07.353293Z",
+   "finished_utc": "2026-12-23T02:33:11.669975Z",
+   "status": "PASS",
+   "preregistration_delta_sha256": "895016dacdbc238c9a393bd86f92da833e2dd92a260a976c8b6d8f731767ee75",
+   "driver_sha256": "c28f8a6c396ea16a8491e1bcc1a5fabbe6eda462776a68fd8aecf644c6b737bd",
+   "subjects_sha256": "4e0048ec9692059c136dcf9a2786ae8698ddee0cff110e89b47116ade9134703",
+   "image": "docker.io/library/postgres:18.6-bookworm@sha256:a10c981235b4f635e65df0cfb66a5598064628128505dbc6a3ed4ca303717521",
+   "server_version": "18.6 (Debian 18.6-1.pgdg12+2)",
+   "server_version_num": "180006",
+   "server_encoding": "UTF8",
+   "timezone": "UTC",
+   "psycopg": "3.3.10 binary",
+   "libpq": 180007,
+   "container": "--pull=never --network none, under PostgreSQL slot lock 2 of 6 held by engine-slot, removed after the run"
+  },
+  "number_literal_one_zero_run": {
+   "what": "Both of a number with a dot as an exact decimal (slice n07) and the one zero of a file as + 0 (slice EN-13, round 2) are in the PostgreSQL bytes of the entry `changed`. This run replaced it; the rows are the same.",
+   "changed": ["t2-having-float-comparisons"],
+   "started_utc": "2026-12-23T06:56:10.163500Z",
+   "finished_utc": "2026-12-23T06:56:13.740033Z",
+   "status": "PASS",
+   "preregistration_delta_sha256": "219509ae431420781fc930538d09a9d07689316414523a94a94c4ce78a2d9c78",
+   "driver_sha256": "c28f8a6c396ea16a8491e1bcc1a5fabbe6eda462776a68fd8aecf644c6b737bd",
+   "subjects_sha256": "4532feec518f7abe104386577d476973bf511f559a5ca9de44a9f1579098a1b8",
+   "image": "docker.io/library/postgres:18.6-bookworm@sha256:a10c981235b4f635e65df0cfb66a5598064628128505dbc6a3ed4ca303717521",
+   "server_version": "18.6 (Debian 18.6-1.pgdg12+2)",
+   "server_version_num": "180006",
+   "server_encoding": "UTF8",
+   "timezone": "UTC",
+   "psycopg": "3.3.10 binary",
+   "libpq": 180007,
+   "container": "--pull=never --network none, under PostgreSQL slot lock 5 held by engine-slot, removed after the run"
+  },
+  "en36_run": {
+   "what": "the statements whose column lists and text literals changed (EN-36)",
+   "changed": ["project-order-int-asc", "project-order-int-desc", "project-order-text-asc", "project-order-text-desc", "project-order-bool-asc", "project-order-bool-desc", "project-order-float-asc", "project-order-float-desc", "project-order-int-nulls-first", "project-order-int-desc-nulls-first", "project-order-text-nulls-first", "project-order-text-desc-nulls-first", "project-order-bool-nulls-first", "project-order-bool-desc-nulls-first", "project-order-float-nulls-first", "project-order-float-desc-nulls-first", "project-order-two-keys", "project-order-id-desc", "project-order-field-not-output", "project-limit-three", "project-limit-zero", "project-limit-nulls-first", "project-limit-nulls-last", "project-limit-max", "project-count-each-type", "project-min-max-extremes", "project-group-text", "project-group-bool", "project-group-float-zero", "project-group-int-null-key", "project-group-two-keys", "project-group-order-by-max", "project-group-order-by-key-desc", "project-group-limit", "project-t2-count-distinct-every-type", "project-t2-count-distinct-grouped-ordered", "project-t2-avg-int-grouped", "project-t2-avg-int-cancelling", "project-t2-having-outputs-named-like-columns", "project-t2-having-int-comparisons", "project-t2-having-float-comparisons", "project-t2-having-avg-and-count-distinct"],
+   "started_utc": "2026-12-23T08:48:30.035765Z",
+   "finished_utc": "2026-12-23T08:48:40.781734Z",
+   "status": "PASS",
+   "preregistration_delta_sha256": "cc4456c8b4806e0efcf8f4e3a99b494e2c7b9956f0acc34fd37d757b247f9891",
+   "driver_sha256": "f55da342a22809fc2a1e228af7f5f3711b3de663262eea176be651da32219497",
+   "subjects_sha256": "a6c10be70c6c0e5765864e56f6b7502215302e1a2d8c69a520021bbe734b67ab",
+   "image": "docker.io/library/postgres@sha256:a10c981235b4f635e65df0cfb66a5598064628128505dbc6a3ed4ca303717521",
+   "server_version": "18.6 (Debian 18.6-1.pgdg12+2)",
+   "server_version_num": "180006",
+   "server_encoding": "UTF8",
+   "timezone": "UTC",
+   "psycopg": "3.3.10 binary",
+   "libpq": 180007,
+   "container": "one server on a cluster node, on a loopback port, removed after the run"
+  },
+  "en36_unread_run": {
+   "what": "the statements that leave out the columns that nothing reads (EN-36)",
+   "changed": ["project-select-literals", "project-where-int-ne", "project-where-int-lt", "project-where-int-le", "project-where-int-gt", "project-where-int-ge-max", "project-where-bool-bare", "project-where-bool-not", "project-where-bool-none", "project-where-bool-not-none", "project-where-int-not-none", "project-where-text-none", "project-where-text-not-none", "project-where-float-none", "project-where-float-not-none", "project-where-float-eq-zero", "project-where-float-lt", "project-where-float-le-zero", "project-where-float-gt-zero", "project-where-float-ge", "project-where-float-ne", "project-where-or-none", "project-limit-keeps-duplicates", "project-aggregate-no-rows", "project-group-no-rows", "project-aggregate-only-nulls", "project-group-order-by-count", "project-oracle-eq-n-0", "project-oracle-not-eq-n-0", "project-oracle-eq-n-1", "project-oracle-not-eq-n-1", "project-oracle-eq-n-2", "project-oracle-not-eq-n-2", "project-t2-empty-input", "project-t2-all-null-input", "project-t2-having-where-order-limit", "project-parameter-where-int", "project-parameter-where-float", "project-parameter-numbered-by-first-read", "project-parameter-int-extremes", "project-aliased-group-order-by-min"],
+   "started_utc": "2026-12-23T13:59:10.442881Z",
+   "finished_utc": "2026-12-23T13:59:20.591954Z",
+   "status": "PASS",
+   "preregistration_delta_sha256": "18512c37c8be17a881e07b365ea0aeb926fc2dd6c7a6e1a0edaff33da3358779",
+   "driver_sha256": "f55da342a22809fc2a1e228af7f5f3711b3de663262eea176be651da32219497",
+   "subjects_sha256": "95de5bf85c3c7b8c0b25f516d298cceadb66b1b792f64bbaf6183769b2c2fec9",
+   "image": "docker.io/library/postgres@sha256:a10c981235b4f635e65df0cfb66a5598064628128505dbc6a3ed4ca303717521",
+   "server_version": "18.6 (Debian 18.6-1.pgdg12+2)",
+   "server_version_num": "180006",
+   "server_encoding": "UTF8",
+   "timezone": "UTC",
+   "psycopg": "3.3.10 binary",
+   "libpq": 180007,
+   "container": "one server on a cluster node, on a loopback port, removed after the run"
+  },
+  "en53_run": {
+   "what": "the statements whose calendar parts, Text constants or Decimal conversions changed (EN-53)",
+   "changed": ["project-where-text-lt-case", "project-where-text-gt-non-ascii", "project-where-text-ge-combining", "project-where-text-le-empty", "project-where-text-ne", "project-where-not-or", "project-oracle-eq-s-3", "project-oracle-not-eq-s-3", "project-oracle-eq-s-4", "project-oracle-not-eq-s-4", "project-oracle-eq-s-5", "project-oracle-not-eq-s-5", "project-oracle-eq-s-6", "project-oracle-not-eq-s-6", "project-oracle-eq-s-7", "project-oracle-not-eq-s-7", "project-python-select-text", "project-t2-having-text-comparisons", "project-parameter-select-text", "project-parameter-where-text", "project-parameter-optional-null", "project-parameter-optional-bound", "project-parameter-text-decomposed", "project-parameter-where-grouped", "project-aliased-read"],
+   "started_utc": "2026-12-24T06:40:25.871817Z",
+   "finished_utc": "2026-12-24T06:40:28.663617Z",
+   "status": "PASS",
+   "preregistration_delta_sha256": "808ae6ad2a5e6a7ca3416b18b6ac0f1ad436240c55af31cb602731297c9fe0b9",
+   "driver_sha256": "ae6bc93616bdd4f4d45e865e604845ffa79517bbf3f08aaa6a636e3a1f44edfa",
+   "subjects_sha256": "7fd30045d2d4435a9fbab557ec32ff650163fa35bb0227bcc401a994978b0dc2",
+   "image": "docker.io/library/postgres@sha256:6cac465fdb2d06f43c6ea5460c735aeab0040349dde4999a13b5f50ac48cf774",
+   "server_version": "18.7 (Debian 18.7-1.pgdg12+5)",
+   "server_version_num": "180007",
+   "server_encoding": "UTF8",
+   "timezone": "UTC",
+   "psycopg": "3.3.10 binary",
+   "libpq": 180007,
+   "container": "one server on a cluster node, on a loopback port, removed after the run"
+  },
+  "empty_sums_run": {
+   "what": "The statements whose sum can have nothing to add, which is 0 since 0.2.9: a None there in the rows saved before is 0 now.",
+   "changed": ["project-t2-sum-up-to-the-bound", "project-t2-sum-down-to-the-bound", "project-t2-sum-having-order", "project-t2-sum-empty-input"],
+   "started_utc": "2026-12-25T05:08:25.136028Z",
+   "finished_utc": "2026-12-25T05:08:28.825521Z",
+   "status": "PASS",
+   "preregistration_delta_sha256": "f1b861826cbc142b4efee28fd514138bdf7993abaa8bffa7c16ab4fb5400a0ef",
+   "driver_sha256": "68f7736cb49ed890cbd6fd2ec5114e1144fdba272aade44898bea9f2f019ac10",
+   "subjects_sha256": "5069fa66210ef48744ef520999a68d4ec52feef4a6214c693548582677ff9050",
+   "image": "docker.io/library/postgres@sha256:6cac465fdb2d06f43c6ea5460c735aeab0040349dde4999a13b5f50ac48cf774",
+   "server_version": "18.7 (Debian 18.7-1.pgdg12+5)",
+   "server_version_num": "180007",
+   "server_encoding": "UTF8",
+   "timezone": "UTC",
+   "psycopg": "3.3.10 binary",
+   "libpq": 180007,
+   "container": "one server on a cluster node, on a loopback port, removed after the run"
+  }
  },
  "regeneration": "No command regenerates this file (golden-fixture policy). The replay driver wrote records.jsonl and result.json; each entry here copies, in manifest order, its record's sql_sha256, sent, columns, type_oids and rows verbatim (a value is [type, text] as the replay driver wrote it: repr for int, float, str and bool; null is NULL; sent is each argument's type OID, format and bytes in hex as psycopg sent them), the manifest's parameters (physical type and value) and AVG_ORDER candidates, and the judge's divergences; fixtures copy the manifest's tables and PostgreSQL contracts. When an entry's PostgreSQL bytes, arguments, fixture rows, contract, prewritten oracle or carriers change, or a refused cell starts to emit, test_each_r1_postgres_replay_binds_the_bytes_it_ran in tests/test_sql_sqlite_native.py fails. Then the manifest is generated again from the tree, the changed or new entries run under a reviewed preregistration delta and D78.08's conditions, and a reviewed edit replaces only those entries and the source block; every unchanged entry keeps its saved rows (docs/development.md, SQLite target validation).",
  "not_verified": [
@@ -945,7 +1073,7 @@
   {
    "id": "t2-having-float-comparisons",
    "fixture": "rows",
-   "postgres_sql_sha256": "2c0f3bcec8a1f2a43ce46be9eff184b9b93ebaf430887f64ba28524ab8d8f1da",
+   "postgres_sql_sha256": "8ef87582a0e850ea515eb3eb3ffdfc229bf4ce3f2ad6ed5cbe98780c5025054b",
    "parameters": [],
    "sent": [],
    "columns": ["b", "hi"],
@@ -1000,7 +1128,7 @@
   {
    "id": "t2-having-avg-and-count-distinct",
    "fixture": "rows",
-   "postgres_sql_sha256": "00f33065b3ccd0cd527da87ba0454b8ee12698e7b1aefe087364c8b58e78f7f9",
+   "postgres_sql_sha256": "567bb79ff52b3fe508e5813573f3cc6e5d4654012a1428a690aff396a36bd2a1",
    "parameters": [],
    "sent": [],
    "columns": ["b", "a", "d"],
@@ -1014,7 +1142,7 @@
   {
    "id": "t2-having-where-order-limit",
    "fixture": "rows",
-   "postgres_sql_sha256": "e1a5f3002671ee916072afe7d0520960f3b7da62f25d5bb4678d0aefdab7ea6d",
+   "postgres_sql_sha256": "aa77b8d6f2693d099d35202b9510889c17a334b1e1abc0968a9f44e7b1d33044",
    "parameters": [],
    "sent": [],
    "columns": ["b", "c"],
@@ -1048,7 +1176,7 @@
   {
    "id": "project-select-literals",
    "fixture": "rows",
-   "postgres_sql_sha256": "ad362c5f940c235f419e6c9ec4325d9463179066a1988251879e816941c67a30",
+   "postgres_sql_sha256": "e030b75fec478f76b1536a5c0bca0fb3d417d00b27a504e5d027055095bd800a",
    "parameters": [],
    "sent": [],
    "columns": ["id", "big", "zero", "half", "nought", "quote", "wide", "truth", "falsity"],
@@ -1103,7 +1231,7 @@
   {
    "id": "project-where-int-ne",
    "fixture": "rows",
-   "postgres_sql_sha256": "ca8d5a4c0321c538f362f6a8c22cb6747c99ad6c2ea60f054af92b3aee1f8240",
+   "postgres_sql_sha256": "1b90ad51e8a11863a473cd7c4323fba58fd039e18ba1f1f297991313168fee70",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -1119,7 +1247,7 @@
   {
    "id": "project-where-int-lt",
    "fixture": "rows",
-   "postgres_sql_sha256": "bf6c9522d8a4ad0106f6cca214123adf1dc391a2e8ecf6cdfddcb022e760ca19",
+   "postgres_sql_sha256": "589418e22d4b72dd61da26d4b5d48dc050bff3f1b47a61a73802bae269094ead",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -1132,7 +1260,7 @@
   {
    "id": "project-where-int-le",
    "fixture": "rows",
-   "postgres_sql_sha256": "d9e004cc4df1aafe30c5c8b4324005b50447c9f46693cb30942bbbfeb7f13a49",
+   "postgres_sql_sha256": "a045f826a33cf1c6dd2dd56bf0e238aa802c5fc22efa994f4b4aae27e10a962b",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -1146,7 +1274,7 @@
   {
    "id": "project-where-int-gt",
    "fixture": "rows",
-   "postgres_sql_sha256": "6fe03278a4a190ca4e55c16a06e142515c70b300e5935a7ba9339b07a8c21148",
+   "postgres_sql_sha256": "c7c4c0738f431836d030c74aa6dc75bab8bcdb19d9b0165834a30190fad6da55",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -1159,7 +1287,7 @@
   {
    "id": "project-where-int-ge-max",
    "fixture": "rows",
-   "postgres_sql_sha256": "ad0e914a8248b3e6dfc634beaa232bf7587ca3413cb599eb9218b5df7374edbd",
+   "postgres_sql_sha256": "a0a43a4a07ecb875254e7a0185b1993a52ba7ef7370f8bdf14c82d338cdd6398",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -1172,7 +1300,7 @@
   {
    "id": "project-where-text-lt-case",
    "fixture": "rows",
-   "postgres_sql_sha256": "7421ae39a218339c2078c32486a3521fb63b12c44b219c80dbf925d6264bbfd6",
+   "postgres_sql_sha256": "4d080205f9117ed1f6a0e2ec86f3179b50e677f6750717bbe356be89bcd40d1d",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -1186,7 +1314,7 @@
   {
    "id": "project-where-text-gt-non-ascii",
    "fixture": "rows",
-   "postgres_sql_sha256": "4483714ee3090fbdc72cf53a771e137c3ba111b91409cb3ce151bfa775b950c4",
+   "postgres_sql_sha256": "3607ae1c5da4a7fd055520abb9c93812d895d87eb59b221b57aef50b6e128eb1",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -1202,7 +1330,7 @@
   {
    "id": "project-where-text-ge-combining",
    "fixture": "rows",
-   "postgres_sql_sha256": "f21f13813909f8e49b20f7bf6e1049b68049207124f5cd8c876a9ff2f0ceb8c1",
+   "postgres_sql_sha256": "b1f4b81204273bfc49636d4b0a6ef4cf0c1aa43987c0eea8ab102eec11f62a32",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -1219,7 +1347,7 @@
   {
    "id": "project-where-text-le-empty",
    "fixture": "rows",
-   "postgres_sql_sha256": "cd4eb1b859b1e56cc34444951c8b91a940e1bc5bd2324d03098aefad906ac925",
+   "postgres_sql_sha256": "39677f8f2e74ba79a0c6a40eea05ea1cb5611a07cddf24efe4dda5730d1990cc",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -1232,7 +1360,7 @@
   {
    "id": "project-where-text-ne",
    "fixture": "rows",
-   "postgres_sql_sha256": "1ef699c08e19d0f857eaa1039337fcab6e3413285aea78e91eae28c1a82147fb",
+   "postgres_sql_sha256": "e5ca817a2d031ff7cdcf967944e6a883fcbb94b428caf009adf972c3ac7288e0",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -1251,7 +1379,7 @@
   {
    "id": "project-where-bool-bare",
    "fixture": "rows",
-   "postgres_sql_sha256": "6fc772235bedc7567266169b7b96593cc5d895a3a59b4f6f7e2975396e284853",
+   "postgres_sql_sha256": "4a87ec7b57b421954fb26e938cf8a67ee6828242841c5d5b474f79b243179f5f",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -1267,7 +1395,7 @@
   {
    "id": "project-where-bool-not",
    "fixture": "rows",
-   "postgres_sql_sha256": "e07de71d4d701d0a9b1d4e1f35ddbeeec16d8ed6eeb92b36f1216ce78a3b72af",
+   "postgres_sql_sha256": "f6744b9b2345ba16f70d40138caefb634d03dc3bb7909c8e7928fa2512f11530",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -1282,7 +1410,7 @@
   {
    "id": "project-where-bool-none",
    "fixture": "rows",
-   "postgres_sql_sha256": "cd550c30fd1c6cd37b7e34680e5994839c1f18432ddf17578c555bbcbb19d80e",
+   "postgres_sql_sha256": "688aa147b0ee173d9c8a2a7611e9121678cbba36ee116c432ebe69079152d3f1",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -1296,7 +1424,7 @@
   {
    "id": "project-where-bool-not-none",
    "fixture": "rows",
-   "postgres_sql_sha256": "0a82a823df5682fb05989062d94aa41f48036cb209e800c92242f5ba20894bef",
+   "postgres_sql_sha256": "452c97f7450d57ff28b9de97cc68c1f198f0f19b433f63b56e1f29762e393ce3",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -1315,7 +1443,7 @@
   {
    "id": "project-where-int-not-none",
    "fixture": "rows",
-   "postgres_sql_sha256": "1da496bdaf9f2629faf725bcd561a989d5f37bb0fb9d81b922aeedb603aec3fc",
+   "postgres_sql_sha256": "3a042d1b94b158efef87e448b69d65cfe6ad6dd1ee5d4463527da1494cf737cc",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -1334,7 +1462,7 @@
   {
    "id": "project-where-text-none",
    "fixture": "rows",
-   "postgres_sql_sha256": "84dbb728449d3f2042249b4ffe0c9ccceb28be2c35000a261a8927374fb940ea",
+   "postgres_sql_sha256": "04b89337e76be9853b4e5f7a248078d8ed25f03f2dea636a02be9ba57226f9b3",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -1347,7 +1475,7 @@
   {
    "id": "project-where-text-not-none",
    "fixture": "rows",
-   "postgres_sql_sha256": "40a165036e611518223b8a36e3428656d48af6bb797cff47b46fd71fb2b278dd",
+   "postgres_sql_sha256": "c347c3044c3318ea9a9ad4f532b88ea601003e0aba60cb9114d398740837185d",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -1367,7 +1495,7 @@
   {
    "id": "project-where-float-none",
    "fixture": "rows",
-   "postgres_sql_sha256": "117f6c96692a48e023df9d233c658cb20ce9ed63506d2a7292a24f39bdeda6c6",
+   "postgres_sql_sha256": "55db0f915ad849c0380389b9465011ecd09a3c74f24d0f302bab68cc28b7a99f",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -1381,7 +1509,7 @@
   {
    "id": "project-where-float-not-none",
    "fixture": "rows",
-   "postgres_sql_sha256": "356ce81cdc8eb1c2f5924044a9af3bd7689ec5ac16d102e13e746045621f7f42",
+   "postgres_sql_sha256": "ecbd1a9364d413275c090ea7c2b77a5e757669f8e429ddd5b404ec35d69c8360",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -1400,7 +1528,7 @@
   {
    "id": "project-where-float-eq-zero",
    "fixture": "rows",
-   "postgres_sql_sha256": "5a9e22cc70d1e84c0f2aa13e8501c649190675006522fea080e970c3faed8fe0",
+   "postgres_sql_sha256": "f8639213c33a70fc7e9aacc8baf0ae337a6b4beb119e05d64ca725667c589ca2",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -1414,7 +1542,7 @@
   {
    "id": "project-where-float-lt",
    "fixture": "rows",
-   "postgres_sql_sha256": "73fad57ac904308fadc9ac0dbee808ee92382e18c776635740006d6b09b593a4",
+   "postgres_sql_sha256": "0a87288e8d6a7fb736f91783da52ce793e0941b6b873e7636ea2b73d8e23d7ec",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -1429,7 +1557,7 @@
   {
    "id": "project-where-float-le-zero",
    "fixture": "rows",
-   "postgres_sql_sha256": "8a7dae70a0bc9181bfbc8a66ba9719cae2a1331484f1151d29bc903112b7cfa2",
+   "postgres_sql_sha256": "046d2ec73f22ccf967cc508d134b2ab8ded3246ef8989bd1774d90f075aa7a54",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -1444,7 +1572,7 @@
   {
    "id": "project-where-float-gt-zero",
    "fixture": "rows",
-   "postgres_sql_sha256": "60f3ce79a224ee3be7cd73ec63835d7460930fc4803bd640d6afa7e31d1d754f",
+   "postgres_sql_sha256": "eeabcb3fe14dd8ee3c8356cc3d26b41197bf425591508172f1968ab2570997c3",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -1460,7 +1588,7 @@
   {
    "id": "project-where-float-ge",
    "fixture": "rows",
-   "postgres_sql_sha256": "93f2c39362c3ae77872f37851ecc1aa4369210106a70aea2a034dfab0cb23cbc",
+   "postgres_sql_sha256": "0b84dd121360fe8a2ab700ddabf8ee853ad1e3a4d0c29198fab0dd61019ce74e",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -1475,7 +1603,7 @@
   {
    "id": "project-where-float-ne",
    "fixture": "rows",
-   "postgres_sql_sha256": "074698b0477774ff4016401a1a05c24e6d730495dc8ec86e5f1f9a5824667694",
+   "postgres_sql_sha256": "00a0436403a9665cfd47497d76b7f9634c5c7bbfadbaabbb7ba2886daf1f11a2",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -1493,7 +1621,7 @@
   {
    "id": "project-where-or-none",
    "fixture": "rows",
-   "postgres_sql_sha256": "186ed535d0c7b463e707c359dc65fbd922b16038c6f537da1ac37285efdfee71",
+   "postgres_sql_sha256": "645da1f6575d224983914b2351c80856ea4e073f64ba181ef0b9cf9a58d6e11e",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -1511,7 +1639,7 @@
   {
    "id": "project-where-not-or",
    "fixture": "rows",
-   "postgres_sql_sha256": "07322436fde55f95a4ef9b1c9ab6cae440bcbbc7ade0a58afce5f324640bfcc0",
+   "postgres_sql_sha256": "65e2090177ddfc5b1ca61c5c5ae6ac0c23d96ae0f5918c57331282a5e9570a7d",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -1528,7 +1656,7 @@
   {
    "id": "project-order-int-asc",
    "fixture": "rows",
-   "postgres_sql_sha256": "65f91eeca5bdf55990ed03b83e5cb382f11067c17fb69a7d4ef2cf315d25fe2c",
+   "postgres_sql_sha256": "dbefa2d8d5dd09da3a237c14f458cc43a4e41859331560527b5d424390f91d7a",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -1549,28 +1677,28 @@
   {
    "id": "project-order-int-desc",
    "fixture": "rows",
-   "postgres_sql_sha256": "38eb5146b09162669d2f51ba5342da6042063d30fc38966a7ae31da248297743",
+   "postgres_sql_sha256": "719dabc011bccc8b0268fa4e881f7f05390bb9df38b6e7d2c7406d5598bc6972",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
    "type_oids": [20],
    "divergences": [],
    "rows": [
-    [["int", "4"]],
-    [["int", "8"]],
     [["int", "2"]],
     [["int", "5"]],
     [["int", "6"]],
     [["int", "7"]],
     [["int", "9"]],
     [["int", "3"]],
-    [["int", "1"]]
+    [["int", "1"]],
+    [["int", "4"]],
+    [["int", "8"]]
    ]
   },
   {
    "id": "project-order-text-asc",
    "fixture": "rows",
-   "postgres_sql_sha256": "89317aef53c1053605ad3b432357f88d48dccef33945ca97d8465d63ee4241be",
+   "postgres_sql_sha256": "62b63732f0ef9ce007eb318b7040c581ed85a98d24710bfaf9be7e826c9cff36",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -1591,14 +1719,13 @@
   {
    "id": "project-order-text-desc",
    "fixture": "rows",
-   "postgres_sql_sha256": "71a05daa2686168dbef3f5fd42fcfd39197fcb94f1b6c24bdf2e4f3e73a2d273",
+   "postgres_sql_sha256": "3963cc8b2622e8a6ca4aa19181fd4aefcda1f0c20c441e813fedac6439240217",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
    "type_oids": [20],
    "divergences": [],
    "rows": [
-    [["int", "5"]],
     [["int", "8"]],
     [["int", "6"]],
     [["int", "7"]],
@@ -1606,13 +1733,14 @@
     [["int", "4"]],
     [["int", "1"]],
     [["int", "2"]],
-    [["int", "9"]]
+    [["int", "9"]],
+    [["int", "5"]]
    ]
   },
   {
    "id": "project-order-bool-asc",
    "fixture": "rows",
-   "postgres_sql_sha256": "1007e7665bcd2321df519f35c3f6d8a37024c7587021e82c01fc4a332d0a3f47",
+   "postgres_sql_sha256": "d3e126f64795f595d08936969fd5c54ba5f891fde5a02a831b5686dec12e859e",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -1633,28 +1761,28 @@
   {
    "id": "project-order-bool-desc",
    "fixture": "rows",
-   "postgres_sql_sha256": "18d67e00f6327986aeefa7196a951de2d4485265c9d288e32a8331eff110623a",
+   "postgres_sql_sha256": "57b34aaeff4e7693dc0a9b293e4c03261e7664cf757ae690b773062ac972f1d0",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
    "type_oids": [20],
    "divergences": [],
    "rows": [
-    [["int", "3"]],
-    [["int", "8"]],
     [["int", "1"]],
     [["int", "4"]],
     [["int", "6"]],
     [["int", "7"]],
     [["int", "2"]],
     [["int", "5"]],
-    [["int", "9"]]
+    [["int", "9"]],
+    [["int", "3"]],
+    [["int", "8"]]
    ]
   },
   {
    "id": "project-order-float-asc",
    "fixture": "rows",
-   "postgres_sql_sha256": "85aa4fff302cadc274b8c0156e8552ee06521cb5dc8ea92ccb228c259eedbc67",
+   "postgres_sql_sha256": "191a3f1cd7a1f628e6cdbf0ed4915548bb47ccd63b75fb3ac1cfa56e07154e3d",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -1675,7 +1803,175 @@
   {
    "id": "project-order-float-desc",
    "fixture": "rows",
-   "postgres_sql_sha256": "3d5d89bed7bf3b8cdb75e53bd61fca4995fdcae1352f6067d3d81ac4587b3a1b",
+   "postgres_sql_sha256": "23804c756071555ed0789f2c046550b14820b3e63aeec126bfa5849dc6c07d95",
+   "parameters": [],
+   "sent": [],
+   "columns": ["id"],
+   "type_oids": [20],
+   "divergences": [],
+   "rows": [
+    [["int", "2"]],
+    [["int", "6"]],
+    [["int", "7"]],
+    [["int", "9"]],
+    [["int", "3"]],
+    [["int", "4"]],
+    [["int", "1"]],
+    [["int", "5"]],
+    [["int", "8"]]
+   ]
+  },
+  {
+   "id": "project-order-int-nulls-first",
+   "fixture": "rows",
+   "postgres_sql_sha256": "93e71644222402e2a04c06943c75eeb7d058b5af8212755a74e8993bc55357e0",
+   "parameters": [],
+   "sent": [],
+   "columns": ["id"],
+   "type_oids": [20],
+   "divergences": [],
+   "rows": [
+    [["int", "4"]],
+    [["int", "8"]],
+    [["int", "1"]],
+    [["int", "3"]],
+    [["int", "9"]],
+    [["int", "5"]],
+    [["int", "6"]],
+    [["int", "7"]],
+    [["int", "2"]]
+   ]
+  },
+  {
+   "id": "project-order-int-desc-nulls-first",
+   "fixture": "rows",
+   "postgres_sql_sha256": "6cbf09dc535e0ca6818e00bcb2ce4d00da15bf3548edffc4e0f37b158d37b60d",
+   "parameters": [],
+   "sent": [],
+   "columns": ["id"],
+   "type_oids": [20],
+   "divergences": [],
+   "rows": [
+    [["int", "4"]],
+    [["int", "8"]],
+    [["int", "2"]],
+    [["int", "5"]],
+    [["int", "6"]],
+    [["int", "7"]],
+    [["int", "9"]],
+    [["int", "3"]],
+    [["int", "1"]]
+   ]
+  },
+  {
+   "id": "project-order-text-nulls-first",
+   "fixture": "rows",
+   "postgres_sql_sha256": "64193926297a610298abbb6239732da090078abda86ff5769030ba942ea990dd",
+   "parameters": [],
+   "sent": [],
+   "columns": ["id"],
+   "type_oids": [20],
+   "divergences": [],
+   "rows": [
+    [["int", "5"]],
+    [["int", "9"]],
+    [["int", "2"]],
+    [["int", "1"]],
+    [["int", "4"]],
+    [["int", "3"]],
+    [["int", "6"]],
+    [["int", "7"]],
+    [["int", "8"]]
+   ]
+  },
+  {
+   "id": "project-order-text-desc-nulls-first",
+   "fixture": "rows",
+   "postgres_sql_sha256": "1f53a9e396be536f95fd1f7ac7a2349517c8dcfb2f4ce0c206de1ff2932324f8",
+   "parameters": [],
+   "sent": [],
+   "columns": ["id"],
+   "type_oids": [20],
+   "divergences": [],
+   "rows": [
+    [["int", "5"]],
+    [["int", "8"]],
+    [["int", "6"]],
+    [["int", "7"]],
+    [["int", "3"]],
+    [["int", "4"]],
+    [["int", "1"]],
+    [["int", "2"]],
+    [["int", "9"]]
+   ]
+  },
+  {
+   "id": "project-order-bool-nulls-first",
+   "fixture": "rows",
+   "postgres_sql_sha256": "3c99e89d492b9f1711f02287209059d0bb399895b86942985feac325a72185df",
+   "parameters": [],
+   "sent": [],
+   "columns": ["id"],
+   "type_oids": [20],
+   "divergences": [],
+   "rows": [
+    [["int", "3"]],
+    [["int", "8"]],
+    [["int", "2"]],
+    [["int", "5"]],
+    [["int", "9"]],
+    [["int", "1"]],
+    [["int", "4"]],
+    [["int", "6"]],
+    [["int", "7"]]
+   ]
+  },
+  {
+   "id": "project-order-bool-desc-nulls-first",
+   "fixture": "rows",
+   "postgres_sql_sha256": "ee6de1dc4941341bee08d8586521b92b76a33ebc5981044568e7866d950c662e",
+   "parameters": [],
+   "sent": [],
+   "columns": ["id"],
+   "type_oids": [20],
+   "divergences": [],
+   "rows": [
+    [["int", "3"]],
+    [["int", "8"]],
+    [["int", "1"]],
+    [["int", "4"]],
+    [["int", "6"]],
+    [["int", "7"]],
+    [["int", "2"]],
+    [["int", "5"]],
+    [["int", "9"]]
+   ]
+  },
+  {
+   "id": "project-order-float-nulls-first",
+   "fixture": "rows",
+   "postgres_sql_sha256": "e3b60a41f0d07ecfcf1bb56d4fc6b3245bf860dde51e6f482dc0d66a6c883fa3",
+   "parameters": [],
+   "sent": [],
+   "columns": ["id"],
+   "type_oids": [20],
+   "divergences": [],
+   "rows": [
+    [["int", "5"]],
+    [["int", "8"]],
+    [["int", "1"]],
+    [["int", "3"]],
+    [["int", "4"]],
+    [["int", "9"]],
+    [["int", "6"]],
+    [["int", "7"]],
+    [["int", "2"]]
+   ]
+  },
+  {
+   "id": "project-order-float-desc-nulls-first",
+   "fixture": "rows",
+   "postgres_sql_sha256": "1a894876a9ddd839bdaea4c0cdd645580674a6d58060d36243040b359df71396",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -1696,28 +1992,28 @@
   {
    "id": "project-order-two-keys",
    "fixture": "rows",
-   "postgres_sql_sha256": "1868516c9677fd0529d56a37cc7a9c4b30dde22014e72e3ac7053b4fddea884d",
+   "postgres_sql_sha256": "534711c21bb145a800ca9ccc23ff94938f312d91605ea494a8b78483c384ad62",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
    "type_oids": [20],
    "divergences": [],
    "rows": [
-    [["int", "5"]],
     [["int", "2"]],
     [["int", "9"]],
+    [["int", "5"]],
     [["int", "6"]],
     [["int", "7"]],
     [["int", "4"]],
     [["int", "1"]],
-    [["int", "8"]],
-    [["int", "3"]]
+    [["int", "3"]],
+    [["int", "8"]]
    ]
   },
   {
    "id": "project-order-id-desc",
    "fixture": "rows",
-   "postgres_sql_sha256": "7114263cb3c21a646a40546a08c31cb6c35505c83c132b84bd47f70e83a0a20b",
+   "postgres_sql_sha256": "fc238bcb7793ebc0c1c15f730ef78d4a91fe19d361777ba02772fcdf6b4405fe",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -1738,7 +2034,7 @@
   {
    "id": "project-order-field-not-output",
    "fixture": "rows",
-   "postgres_sql_sha256": "e4aa7b95c5f4445204942314f98b243e43e91875858e365a3e1fb4a88357cede",
+   "postgres_sql_sha256": "647d66b0d6cf2d428efab2b53ff191341f4c63e6a20db9ee4f2d80d7b8ddfffa",
    "parameters": [],
    "sent": [],
    "columns": ["id", "N"],
@@ -1759,7 +2055,7 @@
   {
    "id": "project-limit-three",
    "fixture": "rows",
-   "postgres_sql_sha256": "060c7d6d4c136eb610a3c2cb3995bc54eaf7de6a3fc7d71955f1541fd40f2626",
+   "postgres_sql_sha256": "4e6ee3937769342715ea23e36b5007c7a460a5814eb9e5b8445f0e4adb31eca9",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -1774,7 +2070,7 @@
   {
    "id": "project-limit-zero",
    "fixture": "rows",
-   "postgres_sql_sha256": "211f69dc402f135ea1fb7ff4e767611632e95aa1696ed2c95f5d7b8a6acc0e01",
+   "postgres_sql_sha256": "25814ed8eca4d59667057bb520cefb75683fd9ad6351f45e69d78f36b89263e3",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -1785,7 +2081,7 @@
   {
    "id": "project-limit-keeps-duplicates",
    "fixture": "rows",
-   "postgres_sql_sha256": "0869808d38a4d60035ffb44ed763eb09ca66400fc9d15adf02d751e123139afe",
+   "postgres_sql_sha256": "640d37e86b185677e635e0109c0e6e4be8edd87bfd46c604cac196b5093b5c7d",
    "parameters": [],
    "sent": [],
    "columns": ["n", "s"],
@@ -1799,7 +2095,7 @@
   {
    "id": "project-limit-nulls-first",
    "fixture": "rows",
-   "postgres_sql_sha256": "832a1bc756e412254e04c92096df65d9cded0e67e5d6a84f5601576911527027",
+   "postgres_sql_sha256": "a5b30656682a177f63270a65988f09578ca0af5b60d05c7f4ffbeb1a1d358c7a",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -1810,9 +2106,22 @@
    ]
   },
   {
+   "id": "project-limit-nulls-last",
+   "fixture": "rows",
+   "postgres_sql_sha256": "b6f7fec6ddcdf581c078cae919727c8bab6a499c83fba407692625bd1e5809eb",
+   "parameters": [],
+   "sent": [],
+   "columns": ["id"],
+   "type_oids": [20],
+   "divergences": [],
+   "rows": [
+    [["int", "2"]]
+   ]
+  },
+  {
    "id": "project-limit-max",
    "fixture": "rows",
-   "postgres_sql_sha256": "0e2bd68d529bf5516537aa912fe40c7c598b5f5aa09fe2032aec461fac023ac1",
+   "postgres_sql_sha256": "1f456ed2e9af7adf2f19898e69bca9d3da64049729440ea515794ca54625b2a5",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -1833,7 +2142,7 @@
   {
    "id": "project-count-each-type",
    "fixture": "rows",
-   "postgres_sql_sha256": "82062d6cd00831c9310cf25278be667d13b93365eb4550e28356b7bfe1880382",
+   "postgres_sql_sha256": "b1c91641f5df140360d26326873a20a4ce1f5fe1e564068e4dbaa266c1b23e9e",
    "parameters": [],
    "sent": [],
    "columns": ["rows", "ns", "ss", "bs", "xs"],
@@ -1846,7 +2155,7 @@
   {
    "id": "project-min-max-extremes",
    "fixture": "rows",
-   "postgres_sql_sha256": "2d00ce02bc50fc610c5950a93ae86edc451c9275181be6659ce9fd49b92325e7",
+   "postgres_sql_sha256": "6b126aaa0d09beb9087255fe6f384d89daa2361e3bae5bbe9f0833f7c4a28c65",
    "parameters": [],
    "sent": [],
    "columns": ["lo", "hi", "flo", "fhi"],
@@ -1859,7 +2168,7 @@
   {
    "id": "project-aggregate-no-rows",
    "fixture": "rows",
-   "postgres_sql_sha256": "8edc3d65cd23892e73e5083338c9df1ecf0bc165b56226bca3b50c909c6a46d9",
+   "postgres_sql_sha256": "9d0cfaecbfd3b5ffd984f4c26b09b1adead5e2b06aec9f0b5c05590788848e19",
    "parameters": [],
    "sent": [],
    "columns": ["rows", "seen", "lo", "hi"],
@@ -1872,7 +2181,7 @@
   {
    "id": "project-group-no-rows",
    "fixture": "rows",
-   "postgres_sql_sha256": "2db498b02aecc0bc200cf834465b76212401e0ab2376baf85e2141f05c7a0729",
+   "postgres_sql_sha256": "4f552659d18b9ee9444f50bdfaa318baf2612f07c9e8fe41e00ffaba7325b64f",
    "parameters": [],
    "sent": [],
    "columns": ["s", "rows"],
@@ -1883,7 +2192,7 @@
   {
    "id": "project-aggregate-only-nulls",
    "fixture": "rows",
-   "postgres_sql_sha256": "071e5e4d7b9d6b2328a3e04a5a8fd244eddabd3433e14255451a0ced63aaa5c1",
+   "postgres_sql_sha256": "a88f62460ddce14353fa4fa80061da26150d3c8742caa2a252124c5425fd37f8",
    "parameters": [],
    "sent": [],
    "columns": ["rows", "lo", "hi", "top"],
@@ -1896,7 +2205,7 @@
   {
    "id": "project-group-text",
    "fixture": "rows",
-   "postgres_sql_sha256": "6e80d100d236267f0ba6a225e8fd80b4fdf79a8b13c3b732ff9e521a1bb3f8a5",
+   "postgres_sql_sha256": "118d083464ecbc98505ec15a738b702f40c3558e71634e3b815a67155f7d86c8",
    "parameters": [],
    "sent": [],
    "columns": ["s", "rows", "hi"],
@@ -1916,7 +2225,7 @@
   {
    "id": "project-group-bool",
    "fixture": "rows",
-   "postgres_sql_sha256": "116965c03c74eaa8719de7ccdfdaf7ae4b7b5b3ec96cb0271229f07ad2b2ad15",
+   "postgres_sql_sha256": "444baf3171b0893513740bf4b1dedbdb3097bff62a2e0320dfc2afd9186e0958",
    "parameters": [],
    "sent": [],
    "columns": ["b", "rows", "lo"],
@@ -1931,7 +2240,7 @@
   {
    "id": "project-group-float-zero",
    "fixture": "rows",
-   "postgres_sql_sha256": "2894f699360ab29c516744e47f42421111405a3b0fcb40eca5a99e818f8eca40",
+   "postgres_sql_sha256": "3da418b9198ef13eedb869e4a1a2494ea1c7da70ed13ea17a49e5546d5cb8d1a",
    "parameters": [],
    "sent": [],
    "columns": ["x", "rows"],
@@ -1949,7 +2258,7 @@
   {
    "id": "project-group-int-null-key",
    "fixture": "rows",
-   "postgres_sql_sha256": "be97c9d1c6e843a12f191338f318fcf78602d40265fdaabb555e07d637c8f112",
+   "postgres_sql_sha256": "e8cae0d625f05d33eb5819d448404928d001931b0741292c0e177646026c6b32",
    "parameters": [],
    "sent": [],
    "columns": ["n", "rows", "xs"],
@@ -1967,7 +2276,7 @@
   {
    "id": "project-group-two-keys",
    "fixture": "rows",
-   "postgres_sql_sha256": "8b67b597067e94ffab50e5212e7ff14b6669881cf680910d45c7b7594e14f3c6",
+   "postgres_sql_sha256": "d50dab40f28e0dc6784b536bfb3805ac47c7e182d0891995eab6f0e0408a7cec",
    "parameters": [],
    "sent": [],
    "columns": ["b", "n", "rows"],
@@ -1987,7 +2296,7 @@
   {
    "id": "project-group-order-by-count",
    "fixture": "rows",
-   "postgres_sql_sha256": "d50642fcea1815480c43a0e11794df4dc4a623f458dd9b4daa2e1e3678b11679",
+   "postgres_sql_sha256": "91067d63d18047be414e6703b61b4405c1c3c69b080af61c14ab37b716258bde",
    "parameters": [],
    "sent": [],
    "columns": ["b", "tag", "rows", "lo"],
@@ -2002,42 +2311,42 @@
   {
    "id": "project-group-order-by-max",
    "fixture": "rows",
-   "postgres_sql_sha256": "f90ddd2550937d0d6af1cb36fb7bb49a4bcb2200598c6cfbcce7a514f6f54384",
+   "postgres_sql_sha256": "e626e11caa287f6b9aca493106f12e153d1578f81f0a59d7d744833e9dfe1eed",
    "parameters": [],
    "sent": [],
    "columns": ["s", "hi"],
    "type_oids": [25, 701],
-   "divergences": ["ZERO_SIGN"],
+   "divergences": [],
    "rows": [
-    [["str", "'\ud83d\ude00'"], null],
-    [null, null],
     [["str", "'A'"], ["float", "1e+300"]],
     [["str", "'\u4e2d'"], ["float", "2.5"]],
     [["str", "''"], ["float", "1.0"]],
-    [["str", "'e\u0301'"], ["float", "-0.0"]],
+    [["str", "'e\u0301'"], ["float", "0.0"]],
     [["str", "'\u00e9'"], ["float", "0.0"]],
-    [["str", "'a'"], ["float", "-0.5"]]
+    [["str", "'a'"], ["float", "-0.5"]],
+    [["str", "'\ud83d\ude00'"], null],
+    [null, null]
    ]
   },
   {
    "id": "project-group-order-by-key-desc",
    "fixture": "rows",
-   "postgres_sql_sha256": "39407959637202672607919b55e3989b8df97adbc50708c0f11c25c2dab72039",
+   "postgres_sql_sha256": "20f872cbea0fc2b98248ebefe8a44499e28755d600b4352db92d1030fd57c928",
    "parameters": [],
    "sent": [],
    "columns": ["b", "rows"],
    "type_oids": [16, 20],
    "divergences": [],
    "rows": [
-    [null, ["int", "2"]],
     [["bool", "True"], ["int", "4"]],
-    [["bool", "False"], ["int", "3"]]
+    [["bool", "False"], ["int", "3"]],
+    [null, ["int", "2"]]
    ]
   },
   {
    "id": "project-group-limit",
    "fixture": "rows",
-   "postgres_sql_sha256": "c9c57022a2b779b5934dca7c92eab12cd088984b5eed0b03a3e8ba2be5ed4ffe",
+   "postgres_sql_sha256": "d2b2b1122e705c102428945d4345c45f30de2352efc1e78c488ca4face110ca4",
    "parameters": [],
    "sent": [],
    "columns": ["n", "rows"],
@@ -2051,7 +2360,7 @@
   {
    "id": "project-oracle-eq-n-0",
    "fixture": "rows",
-   "postgres_sql_sha256": "31af71c884d04e56a958403e758e042f4ee39b71d1a1fddeb4ae9b2e0f44d8e5",
+   "postgres_sql_sha256": "9812341d22c8448b55ccca765be6a55d9000ebb2ba50b49bd3c929e7f27504cc",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -2066,7 +2375,7 @@
   {
    "id": "project-oracle-not-eq-n-0",
    "fixture": "rows",
-   "postgres_sql_sha256": "87b4f49a3a9ca5053cf8d68a927b2d19d4bca9a234d71b51793c3de05b1cc485",
+   "postgres_sql_sha256": "36d1a0b871923fbd0853e371d5081a6dee06ad9ca5a04b609b5546b5cf8b7db9",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -2082,7 +2391,7 @@
   {
    "id": "project-oracle-eq-n-1",
    "fixture": "rows",
-   "postgres_sql_sha256": "03e959d253773f7f233ae2a38acba9cec98d792ef26aacb50ea853333cf28c4c",
+   "postgres_sql_sha256": "33f73f69978f3331e7fd390f70427ba55fca92e3534422380879de11dd4a838f",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -2095,7 +2404,7 @@
   {
    "id": "project-oracle-not-eq-n-1",
    "fixture": "rows",
-   "postgres_sql_sha256": "8bb4fbf94c47a6d864a0743aa6f66f48756c9941db209b6e30993061e1787730",
+   "postgres_sql_sha256": "2ae77c8180f82d404b7747f72b1d5d0a704821e6cd5f8f21cb7c4cd1e7fe7176",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -2113,7 +2422,7 @@
   {
    "id": "project-oracle-eq-n-2",
    "fixture": "rows",
-   "postgres_sql_sha256": "9686bfda5014229848b2613a86d24bf097fc6137a927d6c4fd51b279358453a1",
+   "postgres_sql_sha256": "91922994c78126f6d8ea6c1f0f78de75e0d8bb65572e140d6554b8e1d19db4d1",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -2126,7 +2435,7 @@
   {
    "id": "project-oracle-not-eq-n-2",
    "fixture": "rows",
-   "postgres_sql_sha256": "4788c6c0cd6641c7e237293c20fcac8695094b703c2e86423b3afae03f716677",
+   "postgres_sql_sha256": "b341a9267a763e286864be77307d892f689e9d0eea9d5e41837c2813ea0fc044",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -2144,7 +2453,7 @@
   {
    "id": "project-oracle-eq-s-3",
    "fixture": "rows",
-   "postgres_sql_sha256": "d0c7606c693efd13ceaa1ac25f6b54a9e996c43a7f9e92cb468a117f4c547549",
+   "postgres_sql_sha256": "afc3b2af74faf560e738168e6cd9fac1b24ac067a5fa04d6e470996d0d620e0a",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -2157,7 +2466,7 @@
   {
    "id": "project-oracle-not-eq-s-3",
    "fixture": "rows",
-   "postgres_sql_sha256": "47030ca34865b40461fd2c82c386d8d20f247f1f2423c118b1174a99a43bc811",
+   "postgres_sql_sha256": "1c2b284b7b3a2480870adae648246251c1c46c485e43cc65e4dc3f2647f41337",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -2176,7 +2485,7 @@
   {
    "id": "project-oracle-eq-s-4",
    "fixture": "rows",
-   "postgres_sql_sha256": "b812804f7a6ee050a2ce2bb81c3a0af2155a4f44b121ccf4b3686c26d061c722",
+   "postgres_sql_sha256": "b39996a7924e4374a40e0dd5de929e366ae48c9da246db0c7644a6e25dce22fd",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -2189,7 +2498,7 @@
   {
    "id": "project-oracle-not-eq-s-4",
    "fixture": "rows",
-   "postgres_sql_sha256": "00fe1f8670e59af203292eab9017086a7162c1bbc91d3f393b8158cc3d0ee104",
+   "postgres_sql_sha256": "99ae0a1bacc7d1c6b8acfc7cee78023123cac0ef7f89dfe6449cb8553264a05f",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -2208,7 +2517,7 @@
   {
    "id": "project-oracle-eq-s-5",
    "fixture": "rows",
-   "postgres_sql_sha256": "eb2b521adfce9047390c5081f71b5a80a9258b51321e03d827b85b898bac8155",
+   "postgres_sql_sha256": "8fd81c9072932068355e41f5de31e2fa8a71cdb884bc3ad20aa12cb6c35d63be",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -2221,7 +2530,7 @@
   {
    "id": "project-oracle-not-eq-s-5",
    "fixture": "rows",
-   "postgres_sql_sha256": "c8e1f493c7bba2fa415b238f79406b3a81a7a98ebf8e0110cc896b27d1497173",
+   "postgres_sql_sha256": "b21c1ddb275ad248dfab92d4d0dc701ef29565c2fd4f9873a0b773f44098506b",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -2240,7 +2549,7 @@
   {
    "id": "project-oracle-eq-s-6",
    "fixture": "rows",
-   "postgres_sql_sha256": "33040068d18f1c48c6f4c7ae2f5b7e9a0f7b3dd18f29c9e1cfc6621f57d2da77",
+   "postgres_sql_sha256": "cde2cfb1b44fbe73bfa452899aabd8ff8cf63aabb97cd3f912df2912a88ee36b",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -2253,7 +2562,7 @@
   {
    "id": "project-oracle-not-eq-s-6",
    "fixture": "rows",
-   "postgres_sql_sha256": "1edbcbff7a5cbf6ac8400c0e23627b2e477e1675136dd574fe8b7a92e71674a9",
+   "postgres_sql_sha256": "afbfe07501194fef7b4edfba3a9de14d02c7781803bcf571e15a5975cce3ee5d",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -2272,7 +2581,7 @@
   {
    "id": "project-oracle-eq-s-7",
    "fixture": "rows",
-   "postgres_sql_sha256": "d36dae7f16977d6cf6b5f5146589cfcfec769658a979f2a2287113064fbcee79",
+   "postgres_sql_sha256": "82711361e4af3788ce53a28c884fb671d20c2895279ccb1883676ca8e72275ce",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -2285,7 +2594,7 @@
   {
    "id": "project-oracle-not-eq-s-7",
    "fixture": "rows",
-   "postgres_sql_sha256": "2910e96f0f0ce2eed32b6288a8070a15fcbdcf8841808b7b4290ba4040ec17fd",
+   "postgres_sql_sha256": "3b5422b800c3f0b07358efbca2aab8765db630a30390e2143b3bd3518935515a",
    "parameters": [],
    "sent": [],
    "columns": ["id"],
@@ -2325,7 +2634,7 @@
   {
    "id": "project-python-select-text",
    "fixture": "rows",
-   "postgres_sql_sha256": "60f33cb619637c81ff8300cfc0a82e49308ad9b0e0a372915f806e1e6c809f43",
+   "postgres_sql_sha256": "1f668011fcfb057a6b90a9edcb8eb597370e64ea20b6ffea8c2e2f4dbd40b988",
    "parameters": [],
    "sent": [],
    "columns": ["id", "eq", "ne", "lt", "le", "gt", "ge", "missing", "present"],
@@ -2367,7 +2676,7 @@
   {
    "id": "project-t2-count-distinct-every-type",
    "fixture": "rows",
-   "postgres_sql_sha256": "db30462a43f88a3ba1e9d2e1bae3ea754fd9119dc59773b0feec3c29ee01b3d5",
+   "postgres_sql_sha256": "212c078158fd4cb0d20c9b9447500750dfe9281d6e08f2a3fb15d9efc443326c",
    "parameters": [],
    "sent": [],
    "columns": ["did", "dn", "ds", "db"],
@@ -2380,7 +2689,7 @@
   {
    "id": "project-t2-count-distinct-grouped-ordered",
    "fixture": "rows",
-   "postgres_sql_sha256": "964a28815434f759da9b1186181af819eeb92da423d09bfb9484716a55747152",
+   "postgres_sql_sha256": "2e0f13136d7f6f1aa0a3f6ec8f4bc45b2c6c8f654263566443a2a6245424f1f5",
    "parameters": [],
    "sent": [],
    "columns": ["b", "ds"],
@@ -2395,7 +2704,7 @@
   {
    "id": "project-t2-avg-int-grouped",
    "fixture": "rows",
-   "postgres_sql_sha256": "6a44b036598fe91088a5546c595423cbb6d54d4c9b9b2ba1fec17d0c15fd069a",
+   "postgres_sql_sha256": "7221d25e1ec97521b2d6d26afec84940dfeb80c833b57b0d51790390e6652d8d",
    "parameters": [],
    "sent": [],
    "columns": ["b", "a", "e"],
@@ -2410,7 +2719,7 @@
   {
    "id": "project-t2-avg-int-cancelling",
    "fixture": "cancel",
-   "postgres_sql_sha256": "74560f9132ea9f35c7970a06f5c7ad1546cc9ab288d6601b5be4c450ba924519",
+   "postgres_sql_sha256": "5c01ec642d57d83cdf33f98aebef5867fb6c9b3dd769d3d2f5513ff3a0eebc38",
    "parameters": [],
    "sent": [],
    "columns": ["b", "a"],
@@ -2432,7 +2741,7 @@
   {
    "id": "project-t2-empty-input",
    "fixture": "rows",
-   "postgres_sql_sha256": "89c7bbee5d9f1a3b129941a57f171b4878d720bb92dd2ef4ebb18024e4410df1",
+   "postgres_sql_sha256": "3e163106ea2d0ac9ecd37cd43562f20f3e47f0d24ac79554ba93d93ae84f011e",
    "parameters": [],
    "sent": [],
    "columns": ["a", "d", "c"],
@@ -2445,7 +2754,7 @@
   {
    "id": "project-t2-all-null-input",
    "fixture": "rows",
-   "postgres_sql_sha256": "59d9ebcfbf35b87ec31ef3e7ac2e395cb830ddfb71f7c84b9540b31fcf709c2f",
+   "postgres_sql_sha256": "04d94134802c8784ea246574f603d254140250e98278775be5fca2cb1c4dc2fa",
    "parameters": [],
    "sent": [],
    "columns": ["a", "d"],
@@ -2458,7 +2767,7 @@
   {
    "id": "project-t2-having-outputs-named-like-columns",
    "fixture": "rows",
-   "postgres_sql_sha256": "6fe71738ca70c133104a8bd78d094102215abfb9a77d8fbe46ba17eaedc464ce",
+   "postgres_sql_sha256": "fe66b608892cb0faa83e3ced110fd8828fbf4f94193ee5af57ecb1929fab0535",
    "parameters": [],
    "sent": [],
    "columns": ["s", "n", "x"],
@@ -2472,7 +2781,7 @@
   {
    "id": "project-t2-having-int-comparisons",
    "fixture": "rows",
-   "postgres_sql_sha256": "69f5df0594ae72ef4ef36d80898403f67c99e47074ebac11769907d4009f621c",
+   "postgres_sql_sha256": "4e36943ba81a7852f10ef8575e2f40d4b29a156cc25e72bd7e16129b885b1ffd",
    "parameters": [],
    "sent": [],
    "columns": ["b", "c"],
@@ -2486,7 +2795,7 @@
   {
    "id": "project-t2-having-float-comparisons",
    "fixture": "rows",
-   "postgres_sql_sha256": "14c540177cb25f21af95f2dfd0b22f6e3485cace5f82e122a8121e568082b613",
+   "postgres_sql_sha256": "bcba7776ba3e18b72ad720378d579f70a2478de4d11869d615b66393925929db",
    "parameters": [],
    "sent": [],
    "columns": ["b", "hi"],
@@ -2500,7 +2809,7 @@
   {
    "id": "project-t2-having-text-comparisons",
    "fixture": "rows",
-   "postgres_sql_sha256": "d2c00eeb1f3346c1e156f3fbb7a7fa1bce695f853a95219e6771235c22e74103",
+   "postgres_sql_sha256": "710a5506847ce6d115d4ed3769d293d7d9d2642fcfbd331e77f5b0d8a74a0d77",
    "parameters": [],
    "sent": [],
    "columns": ["s", "c"],
@@ -2514,7 +2823,7 @@
   {
    "id": "project-t2-having-avg-and-count-distinct",
    "fixture": "rows",
-   "postgres_sql_sha256": "b52133272f3dc964a707bbc30455f916d9e81d11412e41e2905a6222de4908b6",
+   "postgres_sql_sha256": "00ea87ce61129ea76f207b74fe1bf744d41c9c6ea52d0bd6c94370c5a6687b2a",
    "parameters": [],
    "sent": [],
    "columns": ["b", "a", "d"],
@@ -2528,7 +2837,7 @@
   {
    "id": "project-t2-having-where-order-limit",
    "fixture": "rows",
-   "postgres_sql_sha256": "df516de9b0665f3fc40ffacda47f10b6b0309b73595103088b72ad7cb9eb495b",
+   "postgres_sql_sha256": "94c3df37a26d00bc08f946ee964034c00fe2169e965494b6638c1ed7fe4f02ce",
    "parameters": [],
    "sent": [],
    "columns": ["b", "c"],
@@ -2564,7 +2873,7 @@
   {
    "id": "project-parameter-where-int",
    "fixture": "rows",
-   "postgres_sql_sha256": "0969b212e5b352225da25895868937aea420e5d1e57398aca449ccf6510c95aa",
+   "postgres_sql_sha256": "01d798aa4db3ba288f88a5a0633d77c387af78a8fc46ef27768876fa3e73bab9",
    "parameters": [
     ["pg_int8", ["int", "7"]]
    ],
@@ -2582,7 +2891,7 @@
   {
    "id": "project-parameter-select-text",
    "fixture": "rows",
-   "postgres_sql_sha256": "e43ee65b60036e746b298e371db7fd9fe675d7286f9595ad3215a28538b5040e",
+   "postgres_sql_sha256": "e87778bda65b6362ce55aee56c2bc98fbacc3020f1dddd8228f4d63a9e86faac",
    "parameters": [
     ["pg_text", ["str", "'a'"]]
    ],
@@ -2605,7 +2914,7 @@
   {
    "id": "project-parameter-where-text",
    "fixture": "rows",
-   "postgres_sql_sha256": "bd20c107dbaff293d81bb471994ed70737eceb0980e084926c516609d17a0a50",
+   "postgres_sql_sha256": "83ca97c8fde0f156eb1f22d2f2e86618939caf914e44b7970df47935c84fa4ac",
    "parameters": [
     ["pg_text", ["str", "'a'"]]
    ],
@@ -2648,7 +2957,7 @@
   {
    "id": "project-parameter-where-float",
    "fixture": "rows",
-   "postgres_sql_sha256": "3b7574fc5443f6065fcaf2cfd16d95a19a0dc296542a8ae2e1775cdc8eb093ca",
+   "postgres_sql_sha256": "092fdae501ad8c25dd7526fbab44c9388a4a1832a17f961a9d1b81ceea4f533a",
    "parameters": [
     ["pg_float8", ["float", "-0.0"]]
    ],
@@ -2668,7 +2977,7 @@
   {
    "id": "project-parameter-optional-null",
    "fixture": "rows",
-   "postgres_sql_sha256": "dbd365755d8b1a0220b78ca51f20d6ad62e770dfd8b0bc771d965ca8c0b99d28",
+   "postgres_sql_sha256": "85ec5f98c053220029301d5afe021f2cbdd2d8759a8a5c13c49d125cdb58431e",
    "parameters": [
     ["pg_text", null]
    ],
@@ -2693,7 +3002,7 @@
   {
    "id": "project-parameter-optional-bound",
    "fixture": "rows",
-   "postgres_sql_sha256": "dbd365755d8b1a0220b78ca51f20d6ad62e770dfd8b0bc771d965ca8c0b99d28",
+   "postgres_sql_sha256": "85ec5f98c053220029301d5afe021f2cbdd2d8759a8a5c13c49d125cdb58431e",
    "parameters": [
     ["pg_text", ["str", "'a'"]]
    ],
@@ -2716,7 +3025,7 @@
   {
    "id": "project-parameter-numbered-by-first-read",
    "fixture": "rows",
-   "postgres_sql_sha256": "ffdb34b573309b070cd5e6f4582fec9fe8b95919c56a918e2e0de8ac3d6974d3",
+   "postgres_sql_sha256": "7d2d87df59c8cfdee5ccac64e828b3fcad0a543614d5ef7ad709406d0f48feaf",
    "parameters": [
     ["pg_int8", ["int", "0"]],
     ["pg_int8", ["int", "7"]]
@@ -2736,7 +3045,7 @@
   {
    "id": "project-parameter-int-extremes",
    "fixture": "rows",
-   "postgres_sql_sha256": "c961b77eac69b24b01c626f97fa5c5159779f0ca7aee97c24148da5962a0fbec",
+   "postgres_sql_sha256": "a06e6235704f52e9632bc0e71694806f31d2be0574f9dce8c628bc0c8ee9232e",
    "parameters": [
     ["pg_int8", ["int", "-9223372036854775808"]],
     ["pg_int8", ["int", "9223372036854775807"]]
@@ -2753,7 +3062,7 @@
   {
    "id": "project-parameter-text-decomposed",
    "fixture": "rows",
-   "postgres_sql_sha256": "decf3abba59de6638fe72047a4a5ff60d8aa695001ddbf88f6c4e91cc93a2c9d",
+   "postgres_sql_sha256": "01789b3c714389892db66495ceff5fa1800707fd3e74a7c83f4ca948c7f84346",
    "parameters": [
     ["pg_text", ["str", "'e\u0301'"]]
    ],
@@ -2768,7 +3077,7 @@
   {
    "id": "project-parameter-where-grouped",
    "fixture": "rows",
-   "postgres_sql_sha256": "22b37ca2edfb6e08f82e292f8e439d3db2706737a5315ed32b69f33029536ef2",
+   "postgres_sql_sha256": "8b8e952341e756db76f36e5a6a60f2b2289ccf38cf46ea3af0a4e03dea1acdd6",
    "parameters": [
     ["pg_text", ["str", "'a'"]]
    ],
@@ -2785,14 +3094,14 @@
   {
    "id": "project-t2-sum-up-to-the-bound",
    "fixture": "sum-up",
-   "postgres_sql_sha256": "a7acbff6cd6c730428867fa99305a657d083fe8256a4c2f2b3a55ec869113433",
+   "postgres_sql_sha256": "dfbfc0eea80731234090ac2f37c8d6137cad65c3ee7628ba2dc8456058d0dc37",
    "parameters": [],
    "sent": [],
    "columns": ["b", "s", "c"],
    "type_oids": [16, 20, 20],
    "divergences": [],
    "rows": [
-    [null, null, ["int", "0"]],
+    [null, ["int", "0"], ["int", "0"]],
     [["bool", "False"], ["int", "5"], ["int", "2"]],
     [["bool", "True"], ["int", "9223372036854775807"], ["int", "3"]]
    ]
@@ -2800,7 +3109,7 @@
   {
    "id": "project-t2-sum-down-to-the-bound",
    "fixture": "sum-down",
-   "postgres_sql_sha256": "9508f7e77737049bb4c12896fb71fff7f968b5afee47cbcba944b0bf7ea3abd0",
+   "postgres_sql_sha256": "e3908d5f8b876d117e762b371020290ed077eddbf76be33e8dbdd36477ec0419",
    "parameters": [],
    "sent": [],
    "columns": ["b", "s"],
@@ -2814,7 +3123,7 @@
   {
    "id": "project-t2-sum-having-order",
    "fixture": "sum-up",
-   "postgres_sql_sha256": "6467be2e21c499163bff0b5589ba60409eccee7aca618084815112f9c2ebdb70",
+   "postgres_sql_sha256": "c547f04b90130e9c3cca3616e0fa6e58cb1c8f59ce357a47a5f295d34f50f39f",
    "parameters": [],
    "sent": [],
    "columns": ["b", "s"],
@@ -2828,20 +3137,20 @@
   {
    "id": "project-t2-sum-empty-input",
    "fixture": "sum-up",
-   "postgres_sql_sha256": "05974ff9425734e2cc045ae8f9c01edf1f7b242b658eec7a558b39fe426aa1d1",
+   "postgres_sql_sha256": "2920af972c49e97c404b8c77feeb2f4b8ff794aca9e52be0214e38581655eb01",
    "parameters": [],
    "sent": [],
    "columns": ["s"],
    "type_oids": [20],
    "divergences": [],
    "rows": [
-    [null]
+    [["int", "0"]]
    ]
   },
   {
    "id": "project-aliased-read",
    "fixture": "aliased",
-   "postgres_sql_sha256": "50755d59618c9ca76db972e45fed146444b3ab5eb9c87881fcdc51f501a8aa14",
+   "postgres_sql_sha256": "26e8d00b28d401852e03565ac75e8a92de19e6763fa8c0aeaaa51dbc42645af9",
    "parameters": [],
    "sent": [],
    "columns": ["id", "n", "s", "b", "x", "low"],
@@ -2858,7 +3167,7 @@
   {
    "id": "project-aliased-group-order-by-min",
    "fixture": "aliased",
-   "postgres_sql_sha256": "b0109af362318a6afa00363167acb68185f72dec2fc981485cc8b87aeb317f98",
+   "postgres_sql_sha256": "528e17257e4faa5ab30a583949e8b8fab0116347c336957ecf3c5c793a0ec759",
    "parameters": [],
    "sent": [],
    "columns": ["b", "rows", "lo", "hi"],

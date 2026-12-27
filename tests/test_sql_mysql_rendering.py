@@ -92,6 +92,32 @@ def test_a_mysql_statement_pins_its_switches_after_its_own_select(
 
 
 @pytest.mark.parametrize(
+    ("test", "batched"),
+    [("u.age is None", True), ("u.age == 7", False)],
+    ids=["none", "literal"],
+)
+def test_a_mysql_file_looks_no_none_up_in_batches(
+    tmp_path: Path, test: str, batched: bool
+) -> None:
+    """With `batched_key_access` MySQL takes the None of `users.age` for another value where the
+    table declares its column NOT NULL, and tests the `on` no more."""
+
+    source = f"""{SOURCE}query result:
+    from users
+    let u = users
+    left join u on (u.age == users.age or {test}) and u.id > 0
+    select:
+        id = users.id
+        other = u.id
+"""
+    run = cli_public.emit_sql(tmp_path, source, "mysql", "--format", "json")
+
+    assert run.code == 0, run.json
+    (statement,) = run.json["artifacts"]
+    assert statement["sql"].count(",batched_key_access=off')") == batched
+
+
+@pytest.mark.parametrize(
     ("bound", "switch"),
     [
         ("<= v.age", ",index_merge_intersection=off"),
@@ -123,3 +149,36 @@ def test_a_mysql_file_intersects_no_indexes_beside_a_bound_that_can_be_an_equali
     (statement,) = run.json["artifacts"]
     assert statement["sql"].count("SET_VAR(") == 1
     assert HINT.replace("firstmatch=on", f"firstmatch=on{switch}") in statement["sql"]
+
+
+@pytest.mark.parametrize(
+    ("joins", "test", "many"),
+    [
+        (9, "", 7),
+        (8, "", 0),
+        (11, "", 5),
+        (9, "    where any(u.age == counts.n for u in users)\n", 0),
+    ],
+    ids=["ten", "nine", "twelve", "any"],
+)
+def test_a_mysql_file_that_joins_many_stored_relations_is_planned_in_time(
+    tmp_path: Path, joins: int, test: str, many: int
+) -> None:
+    """MySQL tries each order of the relations that it stores, for too long from ten on,
+    so the statement has it try fewer, but not beside a test over a query."""
+
+    lets = "".join(f"    let c{at} = counts\n" for at in range(joins))
+    on = "".join(
+        f"    inner join c{at} on counts.n == c{at}.n\n" for at in range(joins)
+    )
+    source = (
+        f"{SOURCE}{COUNTS}query result:\n{lets}    from counts\n{on}{test}"
+        "    select:\n        n = counts.n\n"
+    )
+    run = cli_public.emit_sql(tmp_path, source, "mysql", "--format", "json")
+
+    assert run.code == 0, run.json
+    sql = run.json["artifacts"][-1]["sql"]
+    depth = f" SET_VAR(optimizer_search_depth={many})" if many else ""
+    switch = ",semijoin=off,block_nested_loop=off" if many else ""
+    assert sql.count(HINT.replace("') */", f"{switch}'){depth} */")) == 1

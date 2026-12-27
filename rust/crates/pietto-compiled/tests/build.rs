@@ -11,6 +11,8 @@
 //! as equal.
 
 mod common;
+#[path = "../../pietto-emit/tests/forge/recorded_orders.rs"]
+mod recorded_orders;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -100,13 +102,16 @@ fn export(line: &Json) -> Option<Result<String, String>> {
             encode(&description, &producer).map_err(SchemaError::from)
         });
     Some(match result {
-        Ok(raw) => Ok(String::from_utf8(raw).expect("utf-8")),
+        Ok(raw) => Ok(recorded_orders::unplaced(
+            std::str::from_utf8(&raw).expect("utf-8"),
+        )),
         Err(error) => Err(rendered(&error)),
     })
 }
 
 #[test]
 fn export_matches_the_oracle() {
+    let _floats = pietto_syntax::forge_float_literals::read();
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let path = std::env::var("PIETTO_COMPILED_BUILD").map_or_else(
         |_| manifest.join("tests/fixtures/build.jsonl"),

@@ -9,6 +9,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::sync::Mutex;
 
+mod typed_since;
+#[allow(unused_imports)] // not every crate that includes this file compares types
+pub use typed_since::typed_since;
+
 fn unzstd(path: &str) -> String {
     let file = std::fs::File::open(path).unwrap_or_else(|error| panic!("{path}: {error}"));
     let mut text = String::new();

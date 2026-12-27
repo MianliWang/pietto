@@ -25,14 +25,20 @@ pub const CLIENTS: &[(&str, &str)] = &[
     ),
 ];
 
-const POSTGRES: &str = r"SELECT pg_catalog.json_build_object(
+const POSTGRES: &str = concat!(
+    pietto_emit::postgres_collation_names!(),
+    r", collations AS MATERIALIZED (
+  SELECT n.oid, pg_catalog.json_agg(n.collname ORDER BY n.last, n.spelled DESC, n.collname) AS names
+  FROM names n GROUP BY n.oid)
+SELECT pg_catalog.json_build_object(
   'format', 'pietto.catalog-snapshot.v1',
   'dialect', 'postgres',
   'server', pg_catalog.json_build_object(
     'version_num', pg_catalog.current_setting('server_version_num')::pg_catalog.int8,
     'server_encoding', pg_catalog.current_setting('server_encoding'),
     'datcollate', d.datcollate, 'datctype', d.datctype,
-    'datlocprovider', d.datlocprovider, 'datlocale', d.datlocale),
+    'datlocprovider', d.datlocprovider, 'datlocale', COALESCE(
+      pg_catalog.to_jsonb(d)->>'datlocale', pg_catalog.to_jsonb(d)->>'daticulocale')),
   'relations', COALESCE((
     SELECT pg_catalog.json_agg(pg_catalog.json_build_object(
       'namespace', n.nspname, 'name', c.relname, 'kind', c.relkind, 'has_children', c.relhassubclass,
@@ -47,22 +53,35 @@ const POSTGRES: &str = r"SELECT pg_catalog.json_build_object(
           'type', pg_catalog.format_type(a.atttypid, a.atttypmod),
           'type_oid', a.atttypid::pg_catalog.int8, 'typmod', a.atttypmod,
           'type_name', t.typname, 'type_namespace', tn.nspname, 'type_type', t.typtype,
+          'enum_labels', (SELECT pg_catalog.json_agg(e.enumlabel ORDER BY e.enumsortorder)
+                          FROM pg_catalog.pg_enum e WHERE e.enumtypid = t.oid),
           'collation', co.collname, 'collation_namespace', cn.nspname,
+          'collation_names', COALESCE(cs.names, '[]'::pg_catalog.json),
           'not_null', a.attnotnull,
-          'not_null_valid', (SELECT pg_catalog.bool_and(k.convalidated) FROM pg_catalog.pg_constraint k
-                             WHERE k.conrelid = a.attrelid AND k.contype = 'n' AND a.attnum = ANY (k.conkey)),
-          'not_null_no_inherit', (SELECT pg_catalog.bool_or(k.connoinherit) FROM pg_catalog.pg_constraint k
-                                  WHERE k.conrelid = a.attrelid AND k.contype = 'n' AND a.attnum = ANY (k.conkey)),
+          'not_null_valid', CASE WHEN v.before_18 AND a.attnotnull THEN true ELSE (
+            SELECT pg_catalog.bool_and(k.convalidated) FROM pg_catalog.pg_constraint k
+            WHERE k.conrelid = a.attrelid AND k.contype = 'n' AND a.attnum = ANY (k.conkey)) END,
+          'not_null_no_inherit', CASE WHEN v.before_18 AND a.attnotnull THEN c.relhassubclass AND EXISTS (
+            WITH RECURSIVE d(relid) AS (
+              SELECT i.inhrelid FROM pg_catalog.pg_inherits i WHERE i.inhparent = c.oid
+              UNION SELECT i.inhrelid FROM pg_catalog.pg_inherits i JOIN d ON i.inhparent = d.relid)
+            SELECT 1 FROM d WHERE (
+              SELECT NOT da.attnotnull FROM pg_catalog.pg_attribute da
+              WHERE da.attrelid = d.relid AND da.attname = a.attname AND NOT da.attisdropped)) ELSE (
+            SELECT pg_catalog.bool_or(k.connoinherit) FROM pg_catalog.pg_constraint k
+            WHERE k.conrelid = a.attrelid AND k.contype = 'n' AND a.attnum = ANY (k.conkey)) END,
           'identity', a.attidentity, 'generated', a.attgenerated) ORDER BY a.attnum)
         FROM pg_catalog.pg_attribute a
         JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
         JOIN pg_catalog.pg_namespace tn ON tn.oid = t.typnamespace
         LEFT JOIN pg_catalog.pg_collation co ON co.oid = a.attcollation
         LEFT JOIN pg_catalog.pg_namespace cn ON cn.oid = co.collnamespace
+        LEFT JOIN collations cs ON cs.oid = a.attcollation
         WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped), '[]'::pg_catalog.json),
       'constraints', COALESCE((
         SELECT pg_catalog.json_agg(pg_catalog.json_build_object(
-          'name', k.conname, 'type', k.contype, 'valid', k.convalidated, 'enforced', k.conenforced,
+          'name', k.conname, 'type', k.contype, 'valid', k.convalidated,
+          'enforced', COALESCE((pg_catalog.to_jsonb(k)->>'conenforced')::pg_catalog.bool, true),
           'index_valid', CASE WHEN k.contype IN ('p', 'u') THEN (SELECT i.indisvalid FROM pg_catalog.pg_index i
                                                                 WHERE i.indexrelid = k.conindid) END,
           'columns', (SELECT pg_catalog.json_agg(a.attname ORDER BY u.ord)
@@ -97,8 +116,11 @@ const POSTGRES: &str = r"SELECT pg_catalog.json_build_object(
     ) ORDER BY n.nspname, c.relname)
     FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
     WHERE {schemas} AND c.relkind IN ('r', 'p', 'v', 'm', 'f')), '[]'::pg_catalog.json))
-FROM pg_catalog.pg_database d WHERE d.datname = pg_catalog.current_database();
-";
+FROM pg_catalog.pg_database d CROSS JOIN (
+  SELECT pg_catalog.current_setting('server_version_num')::pg_catalog.int4 < 180000 AS before_18) v
+WHERE d.datname = pg_catalog.current_database();
+"
+);
 
 const MYSQL: &str = r"SELECT JSON_OBJECT(
   'format', 'pietto.catalog-snapshot.v1',
@@ -118,6 +140,7 @@ const MYSQL: &str = r"SELECT JSON_OBJECT(
           'precision', c.NUMERIC_PRECISION, 'scale', c.NUMERIC_SCALE,
           'datetime_precision', c.DATETIME_PRECISION,
           'character_set', c.CHARACTER_SET_NAME, 'collation', c.COLLATION_NAME,
+          'enum_duplicate', {enum_duplicate},
           'not_null', c.IS_NULLABLE = 'NO', 'extra', c.EXTRA))
         FROM information_schema.COLUMNS c
         WHERE c.TABLE_SCHEMA = t.TABLE_SCHEMA AND c.TABLE_NAME = t.TABLE_NAME), JSON_ARRAY()),
@@ -250,6 +273,14 @@ pub fn snapshot_query(dialect: &str, schemas: &[String]) -> Result<String, Strin
     } else {
         format!("{column} IN ({})", literals.join(", "))
     };
+    let mysql;
+    let template = if dialect == "mysql" {
+        use pietto_emit::_project::project_mysql_enum::DUPLICATE_SQL;
+        mysql = template.replace("{enum_duplicate}", &DUPLICATE_SQL);
+        &mysql
+    } else {
+        template
+    };
     Ok(template.replace("{schemas}", &filter))
 }
 
@@ -267,6 +298,8 @@ mod tests {
         assert!(pg.contains("n.nspname IN ('o''k', 'tpch')"), "{pg}");
         let odd = query("postgres", &["a\\b"]).unwrap_or_default();
         assert!(odd.contains(r"n.nspname IN (E'\141\134\142')"), "{odd}");
+        let literal = query("mysql", &["{enum_duplicate}"]).unwrap();
+        assert!(literal.contains("t.TABLE_SCHEMA IN ('{enum_duplicate}')"));
         let my = query("mysql", &["é"]).unwrap_or_default();
         assert!(
             my.contains("CAST(X'C3A9' AS CHAR CHARACTER SET utf8mb4)"),

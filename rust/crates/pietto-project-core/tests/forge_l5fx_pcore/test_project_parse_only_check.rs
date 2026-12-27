@@ -106,7 +106,7 @@ fn test_a_retired_cast_type_argument_is_refused_before_any_def_check() {
     let stages = Project::new("parse_only_retired_cast", &[("a.pietto", &source)]).parse();
     assert!(stages.parsed.errors.is_empty());
     assert_eq!(stages.parsed.inputs, [input("a.pietto", "error")]);
-    let suggestion = "Use 'Float(value)' for the supported Int-to-Float conversion; \
+    let suggestion = "Use 'Float(value)' or 'Decimal(value, precision, scale)'; \
                       other conversions remain unsupported.";
     let expected = Diagnostic {
         code: "PIE-P1000".to_owned(),
@@ -122,6 +122,8 @@ fn test_a_retired_cast_type_argument_is_refused_before_any_def_check() {
             end_column: None,
         }),
         suggestion: Some(PyStr::from(suggestion)),
+        fixes: Vec::new(),
+        related: Vec::new(),
     };
     assert_eq!(stages.parsed.diagnostics, [Arc::new(expected)]);
 }
@@ -166,6 +168,8 @@ fn test_parse_only_project_check_bounds_recursion_per_module() {
             end_column: Some(20),
         }),
         suggestion: None,
+        fixes: Vec::new(),
+        related: Vec::new(),
     };
     assert_eq!(stages.parsed.diagnostics, [Arc::new(expected)]);
 }

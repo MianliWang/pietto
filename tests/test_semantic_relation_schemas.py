@@ -121,6 +121,7 @@ _UNKNOWN_TYPED_INPUT = (
     "    amount: Int\n"
     "    price: Float\n"
     "    qty: Float\n"
+    "    id_key = unique(id)\n"
     'source rows: Row = postgres.table("rows")\n'
     "table rates:\n"
     "    from rows\n"
@@ -183,8 +184,8 @@ def test_aliased_read_of_an_input_field_of_unknown_type_is_a_computed_output(
             "PIE-S2106",
             "warning",
             "`/` of two Int values truncates in SQL (`7 / 2` is 3, not 3.5); "
-            "write `Float(x) / y` for a fractional result",
-            11,
+            "write `Float(x) / y`, or `Decimal(x) / y` except on SQLite, for a fractional result",
+            12,
         ),
     ]
     assert output in schema
@@ -335,7 +336,7 @@ def test_a_long_chain_of_computed_tables_is_refined_in_linear_work(
 
     for index in range(1, count + 1):
         field = result.schema(f"t{index}")["a"]
-        assert (field.resolved_type.name, field.nullability) == ("Int", "unknown")
+        assert (field.resolved_type.name, field.nullability) == ("Int", "non_null")
     found = analysis(
         source + f"table last:\n    from t{count}\n    select:\n        b = missing\n"
     ).diagnostics

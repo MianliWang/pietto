@@ -681,6 +681,8 @@ pub struct ProjectSQLTargetAssessment {
     pub by_demand: IndexMap<Ref, Arc<ProjectSQLTargetDemand>>,
     pub uses: IndexMap<Arc<ProjectSQLTargetLookup>, Vec<Arc<ProjectSQLTargetAspect>>>,
     pub summary: Arc<ProjectSQLTargetSummary>,
+    /// Set once its complete check passed against its own `source_verification` and `request`.
+    pub proven: pietto_project_base::_project::project_verification_scope::Proven,
 }
 impl PartialEq for ProjectSQLTargetAssessment {
     /// Python identity (`eq=False` or a plain class).
@@ -1013,6 +1015,7 @@ pub fn _build_assessment(
         by_demand,
         uses,
         summary: Arc::new(summary),
+        proven: Default::default(),
     })
 }
 
@@ -1436,11 +1439,16 @@ pub fn verify_project_sql_target_assessment(
     source_verification: &Arc<ProjectSQLPlanVerification>,
     request: &Arc<ProjectSQLTargetRequest>,
 ) -> Result<Arc<ProjectSQLTargetAssessmentVerification>, Raised> {
-    let issues = match _verify(ast, assessment, source_verification, request) {
-        Ok(issues) => issues,
-        Err(raised) if caught(&raised) => vec![TargetAssessmentIssue::Structure],
-        Err(raised) => return Err(raised),
-    };
+    let own = Arc::ptr_eq(&assessment.source_verification, source_verification)
+        && Arc::ptr_eq(&assessment.request, request);
+    let issues = reports::issues_once(
+        own.then_some(&assessment.proven),
+        "project_sql_plan_target_assessment._verify",
+        || match _verify(ast, assessment, source_verification, request) {
+            Err(raised) if caught(&raised) => Ok(vec![TargetAssessmentIssue::Structure]),
+            checked => checked,
+        },
+    )?;
     Ok(Arc::new(ProjectSQLTargetAssessmentVerification {
         assessment: assessment.clone(),
         source_verification: source_verification.clone(),

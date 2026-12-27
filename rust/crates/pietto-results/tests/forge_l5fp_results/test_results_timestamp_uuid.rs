@@ -550,6 +550,28 @@ fn test_conditional_meaning_codec_and_independent_live_correspondence() {
     }
 }
 
+/// A Timestamp that `local` or `now()` gives has the word of its meaning in the document, beside a
+/// law of its own.
+#[test]
+fn a_computed_meaning_is_a_word_and_a_law_of_the_document() {
+    let source = "shape Row:\n    at: Instant\nsource rows: Row = postgres.table(\"t\")\n\
+                  table result:\n    from rows\n    select:\n        shown = local(at, \"UTC\")\n        seen = now()\n";
+    let (ast, checked) = build_neutral("computed_meaning", source);
+    let bundle = acquire_scalar_meaning(&ast, &checked).expect("meaning");
+    let verification = Verification::ProjectSQLPlanVerification(checked);
+    let contract = build_result_contract(&ast, &verification, Some(&bundle)).expect("contract");
+    let limits = DocumentLimits::default();
+    let exported = export_result_contract(&ast, &contract, &verification, limits).expect("export");
+    let document = decode_contract(exported.canonical_bytes(), limits)
+        .and_then(|view| view.document())
+        .expect("document");
+    let fields = items(get(&document, "fields").expect("fields"));
+    for (field, word) in fields.iter().zip(["zone_conversion", "statement_clock"]) {
+        assert_eq!(get(field, "meaning"), Some(&Json::Str(PyStr::from(word))));
+        assert!(get(&document, word).is_some(), "{word}");
+    }
+}
+
 /// tests/test_results_timestamp_uuid.py::test_clock_and_source_meanings_are_not_grafted
 #[test]
 fn test_clock_and_source_meanings_are_not_grafted() {

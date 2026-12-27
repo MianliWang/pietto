@@ -9,6 +9,8 @@
 
 #[path = "common/projects.rs"]
 mod projects;
+#[path = "../../pietto-emit/tests/forge/recorded_orders.rs"]
+mod recorded_orders;
 #[path = "common/words.rs"]
 mod words;
 
@@ -19,9 +21,10 @@ use arrow_array::types::{
     Date32Type, Decimal128Type, Float64Type, Int64Type, TimestampMicrosecondType,
 };
 use arrow_array::{Array, ArrayRef, RecordBatch};
-use arrow_schema::{DataType, SchemaRef, TimeUnit};
+use arrow_schema::{DataType, SchemaRef};
+use pietto_exec::_project::project_duckdb_result::arrow_name;
 use pietto_execution::execution::_access::{
-    ArrowTable, CallerTable, DuckDBArrowInput, ExecutionLimits,
+    ArrowTable, CallerTable, DuckDBArrowInput, DuckDBArrowResources, ExecutionLimits,
 };
 use pietto_execution::execution::_errors::Failure;
 use pietto_execution::execution::{_duckdb, _query};
@@ -191,6 +194,9 @@ impl CallerTable for FileTable {
             })
             .collect()
     }
+    fn type_name(&self, index: usize) -> String {
+        arrow_name(self.schema.field(index).data_type())
+    }
     fn nbytes(&self, index: usize) -> i64 {
         self.nbytes[index]
     }
@@ -219,20 +225,6 @@ fn read_table(path: &std::path::Path, nbytes: Vec<i64>) -> FileTable {
         schema,
         batches,
         nbytes,
-    }
-}
-
-/// PyArrow's `str(type)` of the route's types.
-fn type_text(kind: &DataType) -> String {
-    match kind {
-        DataType::Int64 => "int64".to_owned(),
-        DataType::Utf8 => "string".to_owned(),
-        DataType::Boolean => "bool".to_owned(),
-        DataType::Float64 => "double".to_owned(),
-        DataType::Date32 => "date32[day]".to_owned(),
-        DataType::Timestamp(TimeUnit::Microsecond, None) => "timestamp[us]".to_owned(),
-        DataType::Decimal128(p, s) => format!("decimal128({p}, {s})"),
-        other => panic!("type {other:?}"),
     }
 }
 
@@ -306,7 +298,7 @@ fn captured(batches: &[RecordBatch]) -> Json {
                     Json::Array(schema.fields().iter().map(|f| text(f.name())).collect()),
                     Json::Array(
                         (batch.columns().iter())
-                            .map(|c| text(&type_text(c.data_type())))
+                            .map(|c| text(&arrow_name(c.data_type())))
                             .collect(),
                     ),
                     Json::Int(pyvalue::PyInt::from(batch.num_rows() as i64)),
@@ -315,6 +307,110 @@ fn captured(batches: &[RecordBatch]) -> Json {
             })
             .collect(),
     )
+}
+
+/// The oracle's capture without the declared columns that `got` leaves out: the oracle held them
+/// all, the port holds those that the statement reads. A relation of no read column has its
+/// rows alone.
+fn read_columns(oracle: &Json, got: &[RecordBatch]) -> Json {
+    let relation = |(batch, got): (&Json, &RecordBatch)| {
+        let [names, types, rows, columns] = items(batch) else {
+            panic!("a relation: {batch:?}")
+        };
+        let schema = got.schema();
+        let read = |values: &Json| {
+            Json::Array(
+                (items(names).iter().zip(items(values)))
+                    .filter(|(name, _)| schema.field_with_name(&string(name)).is_ok())
+                    .map(|(_, value)| value.clone())
+                    .collect(),
+            )
+        };
+        Json::Array(vec![read(names), read(types), rows.clone(), read(columns)])
+    };
+    Json::Array(items(oracle).iter().zip(got).map(relation).collect())
+}
+
+/// Each captured column is one that the SQL names, or one of a declared key that the attempt
+/// checks.
+fn names_what_it_reads(attempt: &_duckdb::DuckDBAttempt, capture: &[RecordBatch]) -> bool {
+    let sources = &attempt.facts.sources;
+    let keys = || {
+        sources
+            .iter()
+            .flat_map(|source| source.unique.iter().flatten())
+    };
+    capture.iter().all(|batch| {
+        (batch.schema().fields().iter()).all(|field| {
+            let name = field.name();
+            attempt._sql.contains(&format!("\"{name}\""))
+                || keys().any(|number| *name == format!("c{number}"))
+        })
+    })
+}
+
+/// In the recorded inputs all direct integer sums read Order.amount (c1).
+/// Infer the required zero from the input declaration and the recorded grouping.
+/// Check every occurrence, including the qualified ones in HAVING and ORDER BY.
+fn expected_sql(sql: String, project: &std::path::Path) -> String {
+    if !sql.contains(r#"CAST(sum("c1") AS BIGINT)"#) {
+        return sql;
+    }
+    if sql.contains(" GROUP BY ") {
+        let source = std::fs::read_to_string(project.join("project/main.pietto")).unwrap();
+        // A matching pair cannot have a null operand of this inner equality.
+        if source
+            .lines()
+            .any(|line| line.trim() == "inner join customers on orders.amount == customers.id")
+        {
+            return sql;
+        }
+        match source
+            .lines()
+            .map(str::trim)
+            .find(|s| s.starts_with("amount:"))
+        {
+            Some("amount: Int") => return sql,
+            Some("amount: Int | None") => {}
+            other => panic!("unexpected amount declaration {other:?}"),
+        }
+    }
+    ["", r#""pietto_arrow_0"."#]
+        .into_iter()
+        .fold(sql, |sql, table| {
+            let sum = format!(r#"CAST(sum({table}"c1") AS BIGINT)"#);
+            sql.replace(&sum, &format!("coalesce({sum}, 0)"))
+        })
+}
+
+/// The old SQL omits the addition that gives a picked Float one zero.
+fn without_float_zero(sql: &str) -> String {
+    (0..64)
+        .fold(sql.to_owned(), |sql, k| {
+            sql.replace(&format!(r#"("c{k}" + 0e0)"#), &format!(r#""c{k}""#))
+        })
+        .replace(" + 0e0", "")
+}
+
+/// The engine built into the wheel converts every zone name that `check` will accept, so the
+/// route needs no check of its own at run time.
+#[cfg(feature = "duckdb")]
+#[test]
+fn the_engine_knows_every_listed_time_zone() {
+    let conn = pietto_drivers::duckdb::Connection::connect(":memory:").expect("connect");
+    let convert = |zones: &[&str]| {
+        let zones = zones.join("', '");
+        conn.fetchall(&format!(
+            "SELECT count(timezone(z, make_timestamptz(0))) FROM unnest(['{zones}']) AS t(z)"
+        ))
+    };
+    convert(pietto_semantic::generated::time_zones::TIME_ZONES).expect("every listed name");
+    let error = convert(&["UTC", "Nowhere/Nowhere"]).expect_err("an unknown name");
+    assert!(
+        error.message.contains("Unknown TimeZone 'Nowhere/Nowhere'"),
+        "{}",
+        error.message
+    );
 }
 
 #[test]
@@ -331,25 +427,368 @@ fn duckdb_big_tables_match_the_oracle() {
     )));
 }
 
+/// The calls that the oracle's capture refuses and the port's admits, by input: a column that the
+/// statement does not read breaks its declaration, or a declared key repeats, which the attempt
+/// finds (`source_key_duplicate`).
+const ADMITTED: &[(&str, usize)] = &[
+    ("duckdb/joins/keys-grouped", 1),
+    ("duckdb/joins/keys-other", 1),
+    ("duckdb/joins/later-inputs", 3),
+    ("duckdb/joins/self-grouped", 1),
+    ("duckdb/typed/capture", 16),
+    ("qualification/C06/note-101-NULs", 1),
+    ("qualification/C06/note-101-characters", 1),
+    ("qualification/C06/note-binary", 1),
+    ("qualification/C06/note-dictionary", 1),
+    ("qualification/C06/note-invalid-UTF-8", 1),
+    ("qualification/C06/note-large_string", 1),
+    ("qualification/C06/note-null", 1),
+    ("qualification/C06/note-string_view", 1),
+    ("qualification/C26/key-repeated-forward", 1),
+    ("qualification/C26/key-shared-input-forward", 1),
+    ("qualification/C26/key-zeros-forward", 1),
+    ("qualification/C26/self-join-key-repeated-forward", 1),
+];
+/// The same of the big tables: the columns that are read stay below the byte limit, and an input
+/// has no limit of rows.
+const BIG_ADMITTED: &[(&str, usize)] = &[
+    ("qualification/C27/bytes-over-all-inputs", 1),
+    ("qualification/C27/rows-one-input-beyond", 1),
+];
+
 /// The words of a value that the source's schema admits and the read refuses, and the lines of
-/// `duckdb.vectors` that hold each: 0.2.3 gave them the word of another schema.
-const SPLIT: [&str; 3] = [
+/// `duckdb.vectors` that hold each in a column that the statement reads: 0.2.3 gave them the word of
+/// another schema.
+const SPLIT: [&str; 5] = [
     "source_null_found",
     "source_value_out_of_range",
-    "source_key_duplicate",
+    "source_relation_missing",
+    "source_column_missing",
+    "source_column_type_mismatch",
 ];
-const SPLIT_LINES: [&[usize]; 3] = [
-    &[346, 541, 584],
+const SPLIT_LINES: [&[usize]; 5] = [
+    &[346, 584],
     &[
-        223, 224, 225, 226, 344, 345, 347, 348, 349, 353, 354, 355, 548, 549, 550, 551, 552, 553,
-        583, 588, 589, 592, 596, 597, 599, 1062, 1064, 1067, 1068, 1073, 1076,
+        223, 224, 225, 226, 344, 345, 349, 353, 354, 355, 583, 596, 597, 599, 1062, 1064, 1067,
+        1068, 1073, 1076,
     ],
-    &[336, 338, 361, 1022, 1023, 1026, 1040],
+    &[186, 188, 271, 272, 275, 1055, 1057],
+    &[600, 601],
+    &[
+        191, 341, 342, 351, 352, 585, 586, 587, 598, 1063, 1065, 1066, 1069, 1070, 1071, 1074,
+        1075, 1077,
+    ],
 ];
 
 /// The lines whose first batch passes `batch_bytes`, which 0.2.3 gave the label of `max_rows` and
 /// `max_bytes`.
 const BATCH_BYTES_LINES: [usize; 3] = [293, 496, 994];
+
+/// Rows, bytes and digest of the one batch of each call that adds up the qualification table or its
+/// groups, by the rules that a sum of nothing is 0, as that of the group `"a\0"`, that a sum is never
+/// None, and that `Float` has one zero. Plain Python made them from the caller's table; by the rules of
+/// 0.2.3 it makes each recorded batch.
+#[cfg(feature = "duckdb")]
+type Batch = (i64, i64, &'static str);
+#[cfg(feature = "duckdb")]
+const SUMMED: &[(&[&str], Batch)] = &[
+    (
+        &["C17/all-null-forward"],
+        (
+            1,
+            45,
+            "sha256:2af4b00755d2d1a4159eaea720be47df813df986edca34611ed2c21d8ed4e405",
+        ),
+    ),
+    (
+        &["C17/bool-key-forward"],
+        (
+            3,
+            102,
+            "sha256:d2868c12b9822bb5ecf456bf4b6eb6cd7d454c5ce0c8c267454a93d778b18752",
+        ),
+    ),
+    (
+        &["C17/bool-key-reversed"],
+        (
+            3,
+            102,
+            "sha256:74d794593487c1ba233821a7441e0e80ddb85ef18b06ee4844b42e611c4d8538",
+        ),
+    ),
+    (
+        &["C17/filtered-overflow-forward"],
+        (
+            2,
+            45,
+            "sha256:890a9070814ac67852f42acb3c03e658a0788b0c8825f07ddf81b3e37b163468",
+        ),
+    ),
+    (
+        &["C17/float-key-forward"],
+        (
+            5,
+            123,
+            "sha256:53bd9af9a15b30b1f39bc2e827573b13f07c0eceede2d459216fbe8d15b6a34f",
+        ),
+    ),
+    (
+        &["C17/float-key-reversed"],
+        (
+            5,
+            123,
+            "sha256:fc9a96584b5990196f235659c29d0dc65e788e738b2091c47f4f7d36413b87f6",
+        ),
+    ),
+    (
+        &["C17/global-empty-forward"],
+        (
+            1,
+            36,
+            "sha256:68e6ee92c48013529b865abb86cafb1cc5abe5c372d7f273b2b6dce439f9e72a",
+        ),
+    ),
+    (
+        &["C17/global-forward", "C17/global-reversed"],
+        (
+            1,
+            45,
+            "sha256:1eee504614fc4ba4f4045883e6a1997702146003f8e92242ab5dcc31a336098e",
+        ),
+    ),
+    (
+        &["C17/keys-forward"],
+        (
+            10,
+            469,
+            "sha256:79f32a26ee14615300eda6d43abaf231b2dddf7140821a7e4e44e25a5ee3734c",
+        ),
+    ),
+    (
+        &["C17/keys-reversed"],
+        (
+            10,
+            469,
+            "sha256:a14920455f8b1b6fb0e1c62136e07b12c754a8709330ffb2ce086af629cf05c8",
+        ),
+    ),
+    (
+        &["C17/labels-forward"],
+        (
+            8,
+            238,
+            "sha256:ff85abf39d1905a7080b5abc33e1694ee206045cc5049c06d8e5125072a63e9a",
+        ),
+    ),
+    (
+        &["C17/labels-reversed"],
+        (
+            8,
+            238,
+            "sha256:ed0f0eeaa5d4f0bfd7868c1e2d51b6ee40e52436f3df3a7bdb994e1f997a908c",
+        ),
+    ),
+    (
+        &["C17/narrow-forward"],
+        (
+            3,
+            69,
+            "sha256:e5326b858b7008d8481ae2bc8db04d086dda425b84d4829309be4e8204cb8206",
+        ),
+    ),
+    (
+        &["C17/narrow-reversed"],
+        (
+            3,
+            69,
+            "sha256:c6f339623bb14e254b2e0ee7d213b1a66e1cd2623ef44e17d73d3c827e38828f",
+        ),
+    ),
+    (
+        &[
+            "C17/sum-back-forward",
+            "C17/sum-back-reversed",
+            "C17/sum-max-forward",
+            "C17/sum-max-reversed",
+        ],
+        (
+            1,
+            9,
+            "sha256:3b871ba108fcc97ee85850b7d5aa8eefb99eb03e97f52cfc68b2a02cb7b041ab",
+        ),
+    ),
+    (
+        &["C17/sum-min-forward", "C17/sum-min-reversed"],
+        (
+            1,
+            9,
+            "sha256:c310b7525916fd43f101eac879756ee7e795fe55c206be586bfe196818a590c3",
+        ),
+    ),
+    (
+        &["C18/labels-forward", "C18/labels-reversed"],
+        (
+            2,
+            44,
+            "sha256:8073a0c986357be73a91e72168723eb00b41eea2fb1ba3dfb694e400eb4f3816",
+        ),
+    ),
+    (
+        &["C18/logic-forward"],
+        (
+            6,
+            131,
+            "sha256:3e441b159df3ac871c975a11dfa390f621b4f92fafa0c5bbe17f491a1c7c3aeb",
+        ),
+    ),
+    (
+        &["C18/logic-reversed"],
+        (
+            6,
+            131,
+            "sha256:f653c7b3d06247579065d93a4f5fb2f6f5ecf1859aafeefbf11d33f9700154e5",
+        ),
+    ),
+    (
+        &["C18/n-eq-literal-forward", "C18/n-eq-param-forward"],
+        (
+            2,
+            45,
+            "sha256:6f590b9642af65d651d704f3f88aa99c4b62f2124f7eb3cbacda55974272e76b",
+        ),
+    ),
+    (
+        &["C18/n-ge-literal-forward", "C18/n-ge-param-forward"],
+        (
+            3,
+            66,
+            "sha256:5f9eb01fb0f2eb7cabc6341cd1b7d6cfcade86451fbacbc33604dc4eb5c8d790",
+        ),
+    ),
+    (
+        &["C18/n-gt-literal-forward", "C18/n-gt-param-forward"],
+        (
+            1,
+            24,
+            "sha256:57ec07ef2cf6d3d2cd2c388690528e042e3b669ec0c3752b26cebcdea2d680ec",
+        ),
+    ),
+    (
+        &["C18/n-le-literal-forward", "C18/n-le-param-forward"],
+        (
+            7,
+            152,
+            "sha256:25568bbd0c0b197b71568bd88c44e2ca39d6d1c3f3884b8f58b7a2b43a9f1d85",
+        ),
+    ),
+    (
+        &["C18/n-lt-literal-forward", "C18/n-lt-param-forward"],
+        (
+            5,
+            110,
+            "sha256:43ca1ca33cd37da94054b63928188f6c52e9459182873f9c190e7ccd009dfe43",
+        ),
+    ),
+    (
+        &["C18/n-ne-literal-forward", "C18/n-ne-param-forward"],
+        (
+            6,
+            131,
+            "sha256:19e2e8f783a97ddce8f3bc78855e80b747233c7d2d3d689b1e92139487384234",
+        ),
+    ),
+    (
+        &["C18/note-gt-literal-forward"],
+        (
+            4,
+            91,
+            "sha256:f5b51c03272188049d6f464d9600c313b1ad5b54913c7e490e0fc191670ecc67",
+        ),
+    ),
+    (
+        &["C18/note-gt-literal-reversed"],
+        (
+            4,
+            91,
+            "sha256:e3c80746361cbbc69a01d6ea6f37da7910ae448207857b1c78e9599e5705fcf0",
+        ),
+    ),
+    (
+        &[
+            "C18/total-ge-literal-forward",
+            "C18/total-ge-param-forward",
+            "C18/total-gt-literal-forward",
+            "C18/total-gt-param-forward",
+        ],
+        (
+            2,
+            45,
+            "sha256:70e0534793f7fe46de8788713144320d170bcf290b990157978e9bf034fe6e76",
+        ),
+    ),
+    (
+        &[
+            "C18/total-le-literal-forward",
+            "C18/total-le-param-forward",
+            "C18/total-lt-literal-forward",
+            "C18/total-lt-param-forward",
+        ],
+        (
+            6,
+            131,
+            "sha256:83ef3691c411c5ceff0dfb5a45a5bf26464816dcb6360fffff181cf33226addb",
+        ),
+    ),
+    (
+        &["C18/total-ne-literal-forward", "C18/total-ne-param-forward"],
+        (
+            8,
+            173,
+            "sha256:a2ee9ecf66d01784ecdfa56e0286b928d269ca5c785dc734ebcf80896285e416",
+        ),
+    ),
+    (
+        &["C19/grouped-forward", "C19/grouped-reversed"],
+        (
+            5,
+            109,
+            "sha256:9c5dae269ba9611cdffbdf6c950ac1c503c4661a51b4c858974970e1a20433e8",
+        ),
+    ),
+    (
+        &["C19/labels-forward", "C19/labels-reversed"],
+        (
+            8,
+            173,
+            "sha256:75a936c8acedfc602ee31d3f1f5f8cbd2790fe6a30a267c4fdd46a2d5b1cec5d",
+        ),
+    ),
+];
+
+/// The SQL that an error of the engine quotes, by input: a sum stands in a COALESCE. The marks below it
+/// are under the cast that fails.
+#[cfg(feature = "duckdb")]
+const QUOTED: &[(&[&str], &str)] = &[
+    (
+        &["C17/sum-over-forward", "C17/sum-under-forward"],
+        "SELECT coalesce(CAST(sum(\"c1\") AS BIGINT), 0) AS \"total\" FROM temp.main...",
+    ),
+    (
+        &["C17/sum-grouped-over-forward", "C17/cut-overflow-forward"],
+        "SELECT \"c2\" AS \"note\", count(*) AS \"n\", coalesce(CAST(sum(\"c1\") AS BIGINT), 0) AS \"total\" FROM temp.main...",
+    ),
+];
+
+/// The entry of a call in a table by inputs.
+#[cfg(feature = "duckdb")]
+fn of_call<T: Copy>(table: &[(&[&str], T)], input: &str) -> Option<T> {
+    let of = |names: &&[&str]| {
+        names
+            .iter()
+            .any(|name| input.ends_with(&format!("/{name}")))
+    };
+    (table.iter().find(|(names, _)| of(names))).map(|(_, entry)| *entry)
+}
 
 /// Without `big`, the lines that need a big table are left out (counted); with it, only they run.
 fn duckdb_prepare(big: Option<std::path::PathBuf>) {
@@ -360,15 +799,27 @@ fn duckdb_prepare(big: Option<std::path::PathBuf>) {
     let path = std::env::var("PIETTO_DUCKDB_VECTORS")
         .map_or_else(|_| fixtures.join("duckdb.vectors"), Into::into);
     let projects = projects::Projects::read();
+    let spelled = recorded_orders::tree(&fixtures.join("projects"));
     let text = std::fs::read_to_string(&path).unwrap();
     let supported: Vec<CompiledValue> = (VERSIONS.iter())
         .map(|v| CompiledValue::Int(*v))
         .chain([CompiledValue::Str("0".repeat(64))])
         .collect();
     let other = [CompiledValue::Str("x".to_owned())];
+    // The limits that the oracle's attempts had.
+    let frozen = DuckDBArrowResources {
+        input_bytes: Value::Int((256 << 20).into()),
+        memory_bytes: Value::Int((1 << 30).into()),
+        threads: Value::Int(1.into()),
+    };
     let mut queries = std::collections::BTreeMap::<String, Arc<_query::CompiledQuery>>::new();
     let mut tables = std::collections::BTreeMap::<String, Arc<dyn CallerTable>>::new();
     let (mut equal, mut skipped, mut differ) = (0, 0, Vec::new());
+    let mut admitted = std::collections::BTreeMap::<String, usize>::new();
+    let (refusal, expected) = match big {
+        None => ("source_schema_mismatch", ADMITTED),
+        Some(_) => ("capture_limit_exceeded", BIG_ADMITTED),
+    };
     let mut splits = Vec::<(usize, String)>::new();
     #[cfg(feature = "duckdb")]
     let (mut run_equal, mut run_differ) = (0, Vec::<String>::new());
@@ -423,7 +874,8 @@ fn duckdb_prepare(big: Option<std::path::PathBuf>) {
                 Value::Str(PyStr::from("preserve"))
             };
             // The harness's exec driver compiles with the input directory as the working directory.
-            std::env::set_current_dir(projects.join(&input)).unwrap();
+            let project = projects.join(&input).file_name().unwrap();
+            std::env::set_current_dir(spelled.join(project)).unwrap();
             _query::compile_query(
                 &arg("project"),
                 &arg("module"),
@@ -443,6 +895,7 @@ fn duckdb_prepare(big: Option<std::path::PathBuf>) {
             max_rows: given[2].clone(),
             max_bytes: given[3].clone(),
             seconds: given[4].clone(),
+            second_run: Value::Bool(true),
         };
         let parameters = match value(get(&line, "parameters")) {
             Value::None => None,
@@ -457,6 +910,7 @@ fn duckdb_prepare(big: Option<std::path::PathBuf>) {
             &value(get(&line, "isolation")),
             &value(get(&line, "values")),
             parameters.as_deref(),
+            Some(&frozen),
             if compatible { &supported } else { &other },
         );
         let out = items(get(&line, "out"));
@@ -499,8 +953,13 @@ fn duckdb_prepare(big: Option<std::path::PathBuf>) {
                     })
                     && l.seconds.to_bits()
                         == pyvalue::float::fromhex(&pystr(&want[4])).unwrap().to_bits()
-                    && attempt._sql == string(&out[3])
-                    && captured(attempt._capture.lock().unwrap().as_deref().unwrap()) == out[4]
+                    && without_float_zero(&attempt._sql) == expected_sql(string(&out[3]), projects.join(&input))
+                    && {
+                        let capture = attempt._capture.lock().unwrap();
+                        let capture = capture.as_deref().unwrap();
+                        captured(capture) == read_columns(&out[4], capture)
+                            && names_what_it_reads(attempt, capture)
+                    }
             }
             _ => false,
         };
@@ -533,6 +992,9 @@ fn duckdb_prepare(big: Option<std::path::PathBuf>) {
             // A handle run of a line whose attempt runs show a pietto-drivers difference shows it
             // too (the handle reads the same attempt).
             let mut line_drivers: Option<&str> = None;
+            let batch = of_call(SUMMED, &input);
+            let quoted = of_call(QUOTED, &input);
+            let exact = batch.is_some() || quoted.is_some();
             for name in runs::NAMES.iter().filter(|name| has(runs, name)) {
                 let run = get(runs, name);
                 let attempt = _duckdb::prepare(
@@ -542,30 +1004,38 @@ fn duckdb_prepare(big: Option<std::path::PathBuf>) {
                     &value(get(&line, "isolation")),
                     &value(get(&line, "values")),
                     parameters.as_deref(),
+                    Some(&frozen),
                     &supported,
                 )
                 .unwrap();
-                match runs::scenario(attempt, name) {
+                let zeros = attempt._sql.contains(" + 0e0");
+                let sums = runs::sums(&attempt._sql);
+                let run = &runs::now(run, &sums, batch, quoted);
+                match runs::scenario(attempt, name, if batch.is_some() { &[] } else { &sums }) {
                     got if &got == run => run_equal += 1,
-                    got => match runs::drivers(run, &got)
-                        .or(line_drivers.filter(|_| name.starts_with("handle")))
-                    {
+                    got => match runs::allowed(run, &got, (name, exact), zeros, line_drivers) {
                         Some(class) => {
                             *run_drivers.entry(class).or_insert(0) += 1;
-                            line_drivers = Some(class);
+                            line_drivers = Some(class).filter(|class| *class != "zero");
                         }
                         None => run_differ.push(format!("{at} {name}: want {run:?}, got {got:?}")),
                     },
                 }
             }
         }
+        let word = matches!(&out[3], Json::Str(s) if s.as_str() == Some(refusal));
         if same {
             equal += 1;
+        } else if word && got.is_ok() {
+            let (_, name) = input.split_once("/inputs/").expect("a corpus input");
+            *admitted.entry(name.to_owned()).or_insert(0) += 1;
         } else {
             let shown = match &got {
+                // Opening without the bundled engine can already have consumed the capture.
                 Ok(a) => format!(
-                    "attempt {:?}",
-                    captured(a._capture.lock().unwrap().as_deref().unwrap())
+                    "attempt {} {:?}",
+                    a._sql,
+                    a._capture.lock().unwrap().as_deref().map(captured)
                 ),
                 Err(f) => format!("refused {:?}", fields(f)),
             };
@@ -597,6 +1067,8 @@ fn duckdb_prepare(big: Option<std::path::PathBuf>) {
     }
     assert!(equal > 0, "no line ran");
     assert!(differ.is_empty());
+    let admitted: Vec<(&str, usize)> = admitted.iter().map(|(k, n)| (k.as_str(), *n)).collect();
+    assert_eq!(admitted, expected);
     if big.is_none() {
         let of = |word: &str| -> Vec<usize> {
             (splits.iter().filter(|(_, got)| got == word))
@@ -675,8 +1147,104 @@ mod runs {
         ])
     }
 
-    /// The dump's `Content`: a digest of every delivered batch in order.
-    struct Content(Sha256);
+    /// The columns of `sql` that are a sum, which 0.2.3 called nullable.
+    pub fn sums(sql: &str) -> Vec<String> {
+        let list = sql.strip_prefix("SELECT ").unwrap_or(sql);
+        let (mut depth, mut items) = (0, vec![String::new()]);
+        for c in list[..list.find(" FROM ").unwrap_or(list.len())].chars() {
+            depth += i32::from(c == '(') - i32::from(c == ')');
+            match items.last_mut() {
+                Some(item) if c != ',' || depth > 0 => item.push(c),
+                _ => items.push(String::new()),
+            }
+        }
+        let of = ["CAST(sum(", "coalesce(CAST(sum("];
+        (items.iter().map(|item| item.trim_start()))
+            .filter(|item| of.iter().any(|call| item.starts_with(call)))
+            .filter_map(|item| {
+                Some(
+                    item.rsplit_once(" AS \"")?
+                        .1
+                        .trim_end_matches('"')
+                        .to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    /// The recorded `run` as it is now that a sum is never None: its columns are not nullable, `batch`
+    /// is what it delivers where it delivered one, and an error has the line `quoted`.
+    pub fn now(
+        run: &Json,
+        sums: &[String],
+        batch: Option<super::Batch>,
+        quoted: Option<&str>,
+    ) -> Json {
+        let step = |step: &Json| {
+            let mut parts = items(step).to_vec();
+            let label = (string(&parts[0]), string(&parts[1]));
+            match ((label.0.as_str(), label.1.as_str()), batch) {
+                (("schema", "ok"), _) => {
+                    let field = |field: &Json| {
+                        let mut field = items(field).to_vec();
+                        if sums.contains(&string(&field[0])) {
+                            assert_eq!(field[2], Json::Bool(true));
+                            field[2] = Json::Bool(false);
+                        }
+                        Json::Array(field)
+                    };
+                    parts[2] = Json::Array(items(&parts[2]).iter().map(field).collect());
+                }
+                (("next" | "read", "ok"), Some((rows, ..))) => {
+                    let mut shown = items(&parts[2]).to_vec();
+                    let old = super::int(&shown[1]);
+                    for part in &mut shown {
+                        if let Json::Str(text) = part {
+                            let text = text.as_str().unwrap();
+                            let count = |rows| format!("num_rows={rows}");
+                            *part = self::text(&text.replace(&count(old), &count(rows)));
+                        }
+                    }
+                    shown[1] = int(rows);
+                    parts[2] = Json::Array(shown);
+                }
+                ((_, "raised"), _) if quoted.is_some() && parts.len() == 5 => {
+                    let message = string(&parts[4]);
+                    let (error, _) = message.split_once("LINE 1: ").expect("the quoted SQL");
+                    let sql = quoted.unwrap();
+                    let cast = "CAST(sum(\"c1\") AS BIGINT)";
+                    let marks = " ".repeat("LINE 1: ".len() + sql.find(cast).expect("the cast"));
+                    let marks = marks + &"^".repeat(cast.len());
+                    parts[4] = text(&format!("{error}LINE 1: {sql}\n{marks}"));
+                }
+                _ => {}
+            }
+            Json::Array(parts)
+        };
+        let steps = (items(get(run, "steps")).iter())
+            .map(|counted| {
+                let pair = items(counted);
+                Json::Array(vec![pair[0].clone(), step(&pair[1])])
+            })
+            .collect();
+        let mut outcome = items(get(run, "outcome")).to_vec();
+        // An attempt's rows and bytes are fields 4 and 6, a handle's 7 and 9.
+        let rows = if outcome.len() == 13 { 4 } else { 7 };
+        let mut content = get(run, "content").clone();
+        if let Some((new, bytes, digest)) = batch {
+            if outcome[rows] != int(0) {
+                (outcome[rows], outcome[rows + 2]) = (int(new), int(bytes));
+            }
+            if content != Content(Sha256::new(), Vec::new()).shown() {
+                content = text(digest);
+            }
+        }
+        keys(content, Json::Array(outcome), Json::Array(steps))
+    }
+
+    /// The dump's `Content`: a digest of every delivered batch in order. The columns of the second part
+    /// are nullable in it, as 0.2.3 called them.
+    struct Content(Sha256, Vec<String>);
 
     impl Content {
         fn text(&mut self, value: &str) {
@@ -688,8 +1256,11 @@ mod runs {
             for f in batch.schema().fields() {
                 self.0.update(b"F");
                 self.text(f.name());
-                self.text(&super::type_text(f.data_type()));
-                self.0.update(if f.is_nullable() { b"1" } else { b"0" });
+                self.text(&super::arrow_name(f.data_type()));
+                let was = self.1.contains(f.name());
+                assert!(!was || !f.is_nullable(), "a sum is never None: {f:?}");
+                self.0
+                    .update(if was || f.is_nullable() { b"1" } else { b"0" });
             }
             for c in batch.columns() {
                 self.0.update(b"C");
@@ -795,6 +1366,64 @@ mod runs {
             .collect()
     }
 
+    /// How the run `name` may differ from `want`, or `None`. One that a table of this file states
+    /// (`exact`) has no other form. `read` shows its counts alone, `next` and the handle the values too.
+    pub fn allowed(
+        want: &Json,
+        got: &Json,
+        (name, exact): (&str, bool),
+        zeros: bool,
+        line_drivers: Option<&'static str>,
+    ) -> Option<&'static str> {
+        if exact {
+            return None;
+        }
+        drivers(want, got)
+            .or_else(|| (zeros && same_but_content(want, got)).then_some("zero"))
+            .or(line_drivers.filter(|_| name.starts_with("handle")))
+    }
+
+    /// The recorded runs of a call that `SUMMED` states: another value in a batch of two parts, and a
+    /// handle with another flag after it, are what `pietto-drivers`' differences would let pass.
+    #[test]
+    fn a_stated_call_has_no_other_run() {
+        let vectors = include_str!("fixtures/duckdb.vectors");
+        let input = "C19/grouped-forward";
+        let line = (vectors.lines())
+            .find(|line| line.contains(&format!("/{input}\"")))
+            .expect("the call");
+        let line = pyvalue::json_read::loads(&PyStr::from(line), &mut Default::default()).unwrap();
+        let batch = super::of_call(super::SUMMED, &format!("/{input}"));
+        let sums = ["total".to_owned()];
+        let of = |name| now(get(get(&line, "runs"), name), &sums, batch, None);
+        let (next, handle) = (of("next"), of("handle"));
+
+        let part = |rows| {
+            let step = vec![text("batch"), int(rows)];
+            let step = Json::Array(vec![text("next"), text("ok"), Json::Array(step)]);
+            Json::Array(vec![int(1), step])
+        };
+        let steps = (items(get(&next, "steps")).iter())
+            .flat_map(|step| match *step == part(5) {
+                true => vec![part(2), part(3)],
+                false => vec![step.clone()],
+            })
+            .collect();
+        let mut outcome = items(get(&next, "outcome")).to_vec();
+        outcome[5] = int(2);
+        let split = keys(text("sha256:"), Json::Array(outcome), Json::Array(steps));
+        let old = get(get(&line, "runs"), "handle").clone();
+        for (want, got, name) in [(&next, &split, "next"), (&handle, &old, "handle")] {
+            assert_ne!(want, got);
+            let class = |exact| allowed(want, got, (name, exact), false, Some("batches"));
+            assert_eq!(
+                (class(false), class(true)),
+                (Some("batches"), None),
+                "{name}"
+            );
+        }
+    }
+
     /// pietto-drivers' known duckdb differences (its lane's, not this crate's), or `None`:
     /// `"batches"`, the package delivers a streaming JOIN's result in the engine's chunks, here in
     /// `batch_rows` rows (other batch sizes, the same rows; the other steps and the outcome but
@@ -858,13 +1487,20 @@ mod runs {
         }
     }
 
+    /// Whether two runs differ at most in the values they delivered.
+    pub fn same_but_content(want: &Json, got: &Json) -> bool {
+        ["outcome", "steps"]
+            .iter()
+            .all(|key| get(want, key) == get(got, key))
+    }
+
     fn fields(schema: &arrow_schema::Schema) -> Json {
         Json::Array(
             (schema.fields().iter())
                 .map(|f| {
                     Json::Array(vec![
                         text(f.name()),
-                        text(&super::type_text(f.data_type())),
+                        text(&super::arrow_name(f.data_type())),
                         Json::Bool(f.is_nullable()),
                     ])
                 })
@@ -929,19 +1565,23 @@ mod runs {
     }
 
     fn keyed(outcome: Json, s: Steps) -> Json {
+        keys(s.1.shown(), outcome, counted(s.0))
+    }
+
+    fn keys(content: Json, outcome: Json, steps: Json) -> Json {
         let key = |k: &str| pyvalue::json::Key::Str(PyStr::from(k));
         Json::Object(vec![
-            (key("content"), s.1.shown()),
+            (key("content"), content),
             (key("outcome"), outcome),
-            (key("steps"), counted(s.0)),
+            (key("steps"), steps),
         ])
     }
 
     /// The dump's `handled`: the attempt read through its ResultHandle.
-    pub fn handled(a: DuckDBAttempt, name: &str) -> Json {
+    pub fn handled(a: DuckDBAttempt, name: &str, sums: &[String]) -> Json {
         let handle = _handle::_handle(std::sync::Arc::new(a), "duckdb_arrow");
         let attempt = handle.attempt();
-        let mut s = Steps(Vec::new(), Content(Sha256::new()));
+        let mut s = Steps(Vec::new(), Content(Sha256::new(), sums.to_vec()));
         let raised = |s: &mut Steps, label: &str, e: &ExecutionError| {
             let (class, failure, owner, outcome) = match e {
                 ExecutionError::AttemptFailed(e) => {
@@ -1012,11 +1652,11 @@ mod runs {
     }
 
     /// `{"outcome", "steps"}` as the dump writes them (keys sorted).
-    pub fn scenario(a: DuckDBAttempt, name: &str) -> Json {
+    pub fn scenario(a: DuckDBAttempt, name: &str, sums: &[String]) -> Json {
         if name.starts_with("handle") {
-            return handled(a, name);
+            return handled(a, name, sums);
         }
-        let mut s = Steps(Vec::new(), Content(Sha256::new()));
+        let mut s = Steps(Vec::new(), Content(Sha256::new(), sums.to_vec()));
         match name {
             "next" => {
                 if s.open(&a) {

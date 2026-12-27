@@ -43,9 +43,8 @@ use pietto_project_core::_project::project_ir_properties::{
     ProjectIRJoinRowOutput, ProjectIRJoinedRowField, ProjectIRJoinedRowShape,
 };
 use pietto_project_core::_project::project_ir_relational_properties::{
-    ProjectIROutputCandidateKey, ProjectIROutputFDIndex, ProjectIROutputFieldOccurrence,
-    ProjectIROutputRelationalProperties, ProjectIROutputValueClass, ProjectIROutputValueFD,
-    ProjectIRProvidedIntrinsicGrain, ProjectIRRelationalRowOutput,
+    ProjectIROutputRelationalProperties, ProjectIRProvidedIntrinsicGrain,
+    ProjectIRRelationalRowOutput, imaged_join_properties,
 };
 use pietto_project_core::_project::project_join_conditions::ProjectJoinCondition;
 use pietto_project_core::py::ProjectJoinConditionSetOrProjectJoinConditionCompletion as OperativeConditions;
@@ -516,35 +515,16 @@ pub fn build_project_ir_join_prefix(
 
 /// py: `_project/project_query_block_ir_algebra.py:330`
 ///
-/// Image one JOIN input's historical factors, and the base and source factors nested in them,
-/// to the factors of the input's active producer.
+/// Image one JOIN input's historical factors to the factors of the input's active producer. An
+/// input is a finished relation, so none of them is a JOIN factor with a factor inside it.
 pub fn input_factor_images(
     old: &[Arc<ProjectGrainDomainFactor>],
     new: &[Arc<ProjectGrainDomainFactor>],
 ) -> Result<HashMap<usize, ProjectGrainFactorIdentity>, PyError> {
-    let mut images: HashMap<usize, ProjectGrainFactorIdentity> = HashMap::new();
-    let mut pending: Vec<(ProjectGrainFactorIdentity, ProjectGrainFactorIdentity)> =
-        zip_strict(old, new)?
-            .into_iter()
-            .map(|(a, b)| (a.identity.clone(), b.identity.clone()))
-            .collect();
-    while let Some((before, after)) = pending.pop() {
-        images.insert(before.py_id(), after.clone());
-        if let (
-            ProjectGrainFactorIdentity::ProjectJoinGrainFactorIdentity(before),
-            ProjectGrainFactorIdentity::ProjectJoinGrainFactorIdentity(after),
-        ) = (&before, &after)
-        {
-            pending.push((base_identity(&before.base), base_identity(&after.base)));
-            if let (Some(b), Some(a)) = (&before.source_factor, &after.source_factor) {
-                pending.push((
-                    ProjectGrainFactorIdentity::ProjectJoinGrainFactorIdentity(b.clone()),
-                    ProjectGrainFactorIdentity::ProjectJoinGrainFactorIdentity(a.clone()),
-                ));
-            }
-        }
-    }
-    Ok(images)
+    Ok(zip_strict(old, new)?
+        .into_iter()
+        .map(|(old, new)| (old.identity.py_id(), new.identity.clone()))
+        .collect())
 }
 
 /// A base factor as the factor union (the same object).
@@ -558,6 +538,9 @@ pub(crate) fn base_identity(base: &ProjectBaseGrainFactorIdentity) -> ProjectGra
             F::ProjectDistinctGrainFactorIdentity(x.clone())
         }
         B::ProjectSetGrainFactorIdentity(x) => F::ProjectSetGrainFactorIdentity(x.clone()),
+        B::ProjectRelationGrainFactorIdentity(x) => {
+            F::ProjectRelationGrainFactorIdentity(x.clone())
+        }
     }
 }
 
@@ -573,6 +556,7 @@ fn as_base(
         F::ProjectGroupedGrainFactorIdentity(x) => B::ProjectGroupedGrainFactorIdentity(x),
         F::ProjectDistinctGrainFactorIdentity(x) => B::ProjectDistinctGrainFactorIdentity(x),
         F::ProjectSetGrainFactorIdentity(x) => B::ProjectSetGrainFactorIdentity(x),
+        F::ProjectRelationGrainFactorIdentity(x) => B::ProjectRelationGrainFactorIdentity(x),
         _ => return Err(type_error("JOIN grain factor requires a base factor.")),
     })
 }
@@ -644,6 +628,7 @@ impl FactorImager<'_> {
                     nulling_joins,
                     source_factor,
                     kind: join.kind,
+                    hashed: Default::default(),
                 };
                 imaged.__post_init__();
                 ProjectGrainFactorIdentity::ProjectJoinGrainFactorIdentity(Arc::new(imaged))
@@ -667,36 +652,6 @@ impl FactorImager<'_> {
     }
 }
 
-/// The field/key/FD kernels of `project_ir_relational_properties` over one JOIN output:
-/// `_field_occurrences`, `_preserving_classes`, `_image_keys_and_fds(support=source)` and
-/// `_compile_output_fd_index`.
-fn join_kernels(
-    source: &Arc<ProjectIROutputRelationalProperties>,
-    output: &ProjectIRRelationalRowOutput,
-) -> (
-    Vec<Arc<ProjectIROutputFieldOccurrence>>,
-    Vec<Arc<ProjectIROutputValueClass>>,
-    Vec<Arc<ProjectIROutputCandidateKey>>,
-    Vec<Arc<ProjectIROutputValueFD>>,
-    Arc<ProjectIROutputFDIndex>,
-) {
-    use pietto_project_core::_project::project_ir_relational_properties::{
-        _compile_output_fd_index, _field_occurrences, _image_keys_and_fds, _preserving_classes,
-    };
-    let fields = _field_occurrences(output);
-    let (classes, images) = _preserving_classes(source, output, &fields);
-    let (keys, fds) = _image_keys_and_fds(
-        source,
-        output,
-        &classes,
-        &images,
-        Some(pietto_project_core::py::Witness::of(source)),
-        false,
-    );
-    let fd_index = _compile_output_fd_index(output, &classes, &fds);
-    (fields, classes, keys, fds, fd_index)
-}
-
 /// py: `_project/project_query_block_ir_algebra.py:351`
 ///
 /// Use existing field/key/FD kernels and mechanically image grain coordinates. A factor that a
@@ -712,7 +667,6 @@ pub fn image_project_ir_join_properties(
     input_images: &HashMap<usize, HashMap<usize, ProjectGrainFactorIdentity>>,
 ) -> Result<Arc<ProjectIROutputRelationalProperties>, PyError> {
     let row_output = ProjectIRRelationalRowOutput::ProjectIRJoinRowOutput(output.clone());
-    let (fields, classes, keys, fds, fd_index) = join_kernels(source, &row_output);
     let old = &source.grain;
     let mut imager = FactorImager {
         ref_images,
@@ -749,6 +703,7 @@ pub fn image_project_ir_join_properties(
         dependencies.push(Arc::new(ProjectGrainDependencyFact {
             determinants,
             dependents,
+            relied: d.relied.clone(),
         }));
     }
     let grain = ProjectIRProvidedIntrinsicGrain::make(
@@ -760,13 +715,5 @@ pub fn image_project_ir_join_properties(
         origins.clone(),
         pietto_project_core::py::Witness::of(source),
     );
-    Ok(ProjectIROutputRelationalProperties::indexed(
-        &row_output,
-        fields,
-        classes,
-        keys,
-        fds,
-        fd_index,
-        grain,
-    ))
+    Ok(imaged_join_properties(source, &row_output, grain))
 }

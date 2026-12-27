@@ -17,16 +17,24 @@ use std::sync::Arc;
 use indexmap::IndexMap;
 use pietto_ast::ast_nodes::{
     AnyExpr, Ast, AuthoredJoinKind, BlockRelationDef, Definition, Expr, FieldValue, FromClause, Id,
-    JoinClause, LetClause, LimitClause, NamedWindowDeclaration, NodeId, NodeKind, Nullability,
-    OrderByClause, QualifyClause, RelationBody, SatisfyingClause, SelectItem, Span, WhereClause,
+    JoinClause, LetBinding, LetClause, LetRelationDef, LimitClause, NamedWindowDeclaration, NodeId,
+    NodeKind, Nullability, OrderByClause, QualifyClause, RelationBody, SatisfyingClause,
+    SelectItem, Span, WhereClause,
 };
-use pietto_ast::syntax_admission::{Body, recursive_let_owner, unnest_lets};
+use pietto_ast::syntax_admission::{Body, recursive_let_owner, text_membership_way, unnest_lets};
 use pietto_diag::errors::{Diagnostic, Severity, SourceLocation};
-use pietto_semantic::semantic::aggregates::contains_semantic_aggregate;
-use pietto_semantic::semantic::generators::{BEFORE_GROUPS_HINT, GROUP_SOURCE};
+use pietto_diag::python_words;
+use pietto_semantic::semantic::aggregates::{
+    contains_semantic_aggregate, semantic_aggregate_call_name,
+};
+use pietto_semantic::semantic::analyzer::_decimal_precision_scale_fact;
+use pietto_semantic::semantic::decimal_types::{DecimalType, Digits};
+use pietto_semantic::semantic::expressions::read_way;
+use pietto_semantic::semantic::generators::{BEFORE_GROUPS_HINT, GROUP_SOURCE, is_argument_let};
 use pietto_semantic::semantic::modern_inputs::_lexical_any_scopes;
 use pietto_semantic::semantic::type_aliases::caller_frames;
 use pietto_semantic::semantic::window_input_analysis::_projection_output_name;
+use pietto_semantic::semantic::window_stages::totals::checks_unused_total;
 use pyvalue::{PyError, PyErrorKind};
 
 use crate::_project::model::{
@@ -866,12 +874,14 @@ impl ProjectModuleRelationResolutionIssue {
             Some(diagnostic) => check(
                 diagnostic.severity == Severity::Error
                     && *diagnostic.location == *self.location
-                    // Only a Collect read refusal and an unknown `group` read by
-                    // `any` say how to write it instead.
+                    // Only a Collect read refusal, an unknown relation that an expression reads
+                    // and an unknown field say how to write it instead.
                     && (diagnostic.suggestion.is_none()
                         || diagnostic.code == "PIE-S2803"
-                        || (self.status == Status::UnknownRelationExpressionRead
-                            && self.local_name.as_deref() == Some(GROUP_SOURCE)))
+                        || matches!(
+                            self.status,
+                            Status::UnknownRelationExpressionRead | Status::UnknownDirectField
+                        ))
                     && self.suppressing_diagnostics.is_empty(),
                 "Emitted relation diagnostic must be exact.",
             )?,
@@ -1946,6 +1956,17 @@ pub(super) fn let_issue_text<'a>(
     (message, at)
 }
 
+/// PIE-S2359 of the relation `let` that nothing reads, before its module is resolved.
+pub fn unread_let_diagnostic(
+    ast: &Ast,
+    id: Id<LetRelationDef>,
+    path: &pyvalue::PyStr,
+) -> Arc<Diagnostic> {
+    let node = ast.get(id);
+    let (message, at) = let_issue_text(ast, None, &node.span, &node.name, 1);
+    _diagnostic(LET_UNREAD_CODE, &message, &_location(at, path), None)
+}
+
 /// py: `_project/module_relation_resolution.py:1433`
 pub fn _collect_let_symbols(
     ast: &Ast,
@@ -2071,7 +2092,7 @@ pub fn _collect_let_symbols(
                 .unwrap_or(0);
             let status = if depth > LET_NESTING_LIMIT {
                 Status::LetRelationNestingLimit
-            } else if !reads.iter().any(|(_, read)| read == name) {
+            } else if !checks_unused_total(name) && !reads.iter().any(|(_, read)| read == name) {
                 Status::LetRelationUnread
             } else {
                 continue;
@@ -2678,7 +2699,19 @@ pub fn _refused_read_positions(
         || d.select_items
             .iter()
             .any(|item| contains_semantic_aggregate(ast, ast.get(*item).expression));
-    let windowed = _reads_under_windows(ast, d.select_items);
+    let items = d.select_items.iter().map(|item| item.raw());
+    let windowed = _reads_under(ast, items.clone().collect(), &|node| {
+        ast.kind(node) == NodeKind::WindowExpr
+    });
+    let having = d.satisfying_clause.map(|clause| clause.raw());
+    // An argument that holds an `any(...)` stands in a `let` by now.
+    let lets = d.let_clause.map(|clause| clause.raw());
+    let aggregated = _reads_under(ast, items.chain(having).chain(lets).collect(), &|node| {
+        ast.cast::<LetBinding>(node)
+            .is_some_and(|binding| is_argument_let(ast, binding))
+            || Expr::of(ast, node)
+                .is_some_and(|node| semantic_aggregate_call_name(ast, node).is_some())
+    });
     for read in reads {
         let position = read.position;
         let raw = read.expression.raw();
@@ -2695,7 +2728,7 @@ pub fn _refused_read_positions(
             if owner.let_position.is_some() {
                 refused.insert(raw, "a relation let".to_owned());
             } else if grouped {
-                refused.insert(raw, "the SELECT of a grouped query".to_owned());
+                refused.insert(raw, _GROUPED_SELECT.to_owned());
             }
             continue;
         }
@@ -2710,11 +2743,19 @@ pub fn _refused_read_positions(
         if position == Position::Where {
             continue;
         }
+        if position == Position::Select && windowed.contains(&raw) {
+            refused.insert(raw, "a window".to_owned());
+            continue;
+        }
+        if aggregated.contains(&raw)
+            && !matches!(read.expression, RelationReadExpression::AnyExpr(_))
+        {
+            refused.insert(raw, _AGGREGATE_ARGUMENT.to_owned());
+            continue;
+        }
         if position == Position::Select {
-            if windowed.contains(&raw) {
-                refused.insert(raw, "a window".to_owned());
-            } else if grouped {
-                refused.insert(raw, "the SELECT of a grouped query".to_owned());
+            if grouped {
+                refused.insert(raw, _GROUPED_SELECT.to_owned());
             }
             continue;
         }
@@ -2792,11 +2833,17 @@ pub fn _append_collect_issue(
     Ok(())
 }
 
+const _GROUPED_SELECT: &str = "the SELECT of a grouped query";
+
+/// With the way that keeps the value of every read, also of `not in` beside None.
+const _AGGREGATE_ARGUMENT: &str = "an aggregate's argument: select the value under a name in \
+     one query and aggregate that name in another that reads it with `from`";
+
 /// py: `_project/module_relation_resolution.py:2096`: where a Collect read stands
 /// outside the SELECT of an ungrouped table or query, and how to write it there.
 pub const _COLLECT_POSITION_SUGGESTIONS: &[(&str, &str)] = &[
     (
-        "the SELECT of a grouped query",
+        _GROUPED_SELECT,
         "Group the rows in another table or query g, read it here with `from g`, and collect \
          a let that captures g, reads the same input as g and matches each group key, if any, \
          with `where same_value(input.k, g.k)`, so a None key keeps its rows.",
@@ -2807,15 +2854,13 @@ pub const _COLLECT_POSITION_SUGGESTIONS: &[(&str, &str)] = &[
     ),
 ];
 
-/// py: `_project/module_relation_resolution.py:2105`
-pub fn _reads_under_windows(
-    ast: &pietto_ast::ast_nodes::Ast,
-    items: &[pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::SelectItem>],
-) -> std::collections::BTreeSet<NodeId> {
+/// py: `_project/module_relation_resolution.py:2105`: the relation reads below `roots` that stand
+/// in a node that `holds` names.
+fn _reads_under(ast: &Ast, roots: Vec<NodeId>, holds: &dyn Fn(NodeId) -> bool) -> BTreeSet<NodeId> {
     let mut found = BTreeSet::new();
-    let mut pending: Vec<(FieldValue, bool)> = items
-        .iter()
-        .map(|item| (FieldValue::Node(item.raw()), false))
+    let mut pending: Vec<(FieldValue, bool)> = roots
+        .into_iter()
+        .map(|root| (FieldValue::Node(root), false))
         .collect();
     while let Some((value, inside)) = pending.pop() {
         match value {
@@ -2825,7 +2870,7 @@ pub fn _reads_under_windows(
             }
             FieldValue::Node(raw) => {
                 let kind = ast.kind(raw);
-                let inside = inside || kind == NodeKind::WindowExpr;
+                let inside = inside || holds(raw);
                 if inside && RELATION_READ_EXPRESSIONS.contains(&kind) {
                     found.insert(raw);
                 }
@@ -2867,25 +2912,9 @@ pub fn _append_expression_position_issue(
             suggestion,
         );
     }
-    let raw = read.expression.raw();
-    let (code, label) = _READ_POSITION_DIAGNOSTICS
-        .iter()
-        .find(|(kind, _, _)| *kind == ast.kind(raw))
-        .map(|(_, code, label)| (*code, *label))
-        .expect("a relation read family");
     let path = draft.module.path.clone();
-    let location = _location(&node_span(ast, raw), &path);
-    let message = if matches!(read.expression, RelationReadExpression::AnyExpr(_)) {
-        format!(
-            "{label} is available only in JOIN ON, WHERE, SELECT and scalar LET, not in {where}."
-        )
-    } else {
-        format!(
-            "{label} is available only in WHERE and in the SELECT of an ungrouped query, \
-             not in {where}."
-        )
-    };
-    let diagnostic = _diagnostic(code, &message, &location, None);
+    let diagnostic = read_position_diagnostic(ast, read.expression.raw(), &path, r#where);
+    let location = Arc::clone(&diagnostic.location);
     draft
         .issues
         .push(checked_issue(ProjectModuleRelationResolutionIssue {
@@ -2899,6 +2928,33 @@ pub fn _append_expression_position_issue(
             )
         })?);
     Ok(())
+}
+
+/// The refusal of `raw`, a read of another relation that is no Collect, in the clause `where` of
+/// the module `path`.
+pub fn read_position_diagnostic(
+    ast: &Ast,
+    raw: NodeId,
+    path: &pyvalue::PyStr,
+    r#where: &str,
+) -> Arc<Diagnostic> {
+    let (code, label) = _READ_POSITION_DIAGNOSTICS
+        .iter()
+        .find(|(kind, _, _)| *kind == ast.kind(raw))
+        .map(|(_, code, label)| (*code, *label))
+        .expect("a relation read family");
+    let location = _location(&node_span(ast, raw), path);
+    let message = if ast.kind(raw) == NodeKind::AnyExpr {
+        format!(
+            "{label} is available only in JOIN ON, WHERE, SELECT and scalar LET, not in {where}."
+        )
+    } else {
+        format!(
+            "{label} is available only in WHERE and in the SELECT of an ungrouped query, \
+             not in {where}."
+        )
+    };
+    _diagnostic(code, &message, &location, None)
 }
 
 /// py: `_project/module_relation_resolution.py:2169`
@@ -3075,12 +3131,16 @@ pub fn _resolve_expression_read(
         && name == GROUP_SOURCE
         && !shadowed)
         .then_some(BEFORE_GROUPS_HINT);
-    let diagnostic = _diagnostic(
-        "PIE-S2301",
-        &format!("Unknown relation: {name}"),
-        &location,
-        suggestion,
+    let way = draft.module.parsed_input.as_ref().and_then(|parsed| {
+        let body = Body::of(ast, occ_def_raw(&read.owner.definition)).filter(|_| !shadowed);
+        text_membership_way(ast, parsed.script, body, read.expression.raw())
+    });
+    let message = way.as_ref().map_or_else(
+        || format!("Unknown relation: {name}"),
+        |way| format!("Unknown relation: {name}; {way}"),
     );
+    let suggestion = suggestion.or(way.as_deref().and_then(python_words::suggestion));
+    let diagnostic = _diagnostic("PIE-S2301", &message, &location, suggestion);
     draft
         .issues
         .push(checked_issue(ProjectModuleRelationResolutionIssue {
@@ -3828,6 +3888,7 @@ pub fn _resolved_row_type(
             kind: ProjectResolvedTypeKind::Builtin,
             symbol: None,
             nested: None,
+            digits: declared_digits(ast, resolution, catalogs),
         });
     }
     let identity = resolution
@@ -3852,7 +3913,34 @@ pub fn _resolved_row_type(
             definition: occurrence.definition.clone(),
         })),
         nested: None,
+        digits: Digits::default(),
     })
+}
+
+/// The digits that a declared type writes, itself or through its type aliases.
+fn declared_digits(
+    ast: &Ast,
+    resolution: &crate::_project::module_resolution::ProjectResolvedModuleTypeReference,
+    catalogs: &crate::_project::module_catalog::ProjectModuleCatalogSet,
+) -> Digits {
+    let written = match resolution.alias_chain.last() {
+        None => Some(resolution.reference.type_expr),
+        Some(alias) => match catalogs.find_identity(alias).as_slice() {
+            [occurrence] => match occurrence.definition {
+                OccDef::Definition(Definition::TypeDef(alias)) => Some(ast.get(alias).base),
+                _ => None,
+            },
+            _ => None,
+        },
+    };
+    let declared = written.and_then(|written| _decimal_precision_scale_fact(ast, written).0);
+    Digits(
+        declared.map(|declared| DecimalType {
+            precision: declared.precision,
+            scale: declared.scale,
+        }),
+        false,
+    )
 }
 
 /// py: `_project/module_relation_resolution.py:2899`
@@ -3995,12 +4083,25 @@ pub fn _relation_row_state(
         let (Some((output_name, _)), Some(source_field)) = (&decoded, source_field) else {
             let field_text = _field_text(ast, *item)?;
             let location = _location(&node_span(ast, expression.raw()), &path);
-            let diagnostic = _diagnostic(
-                "PIE-S2102",
-                &format!("Unknown field: {field_text}"),
-                &location,
-                None,
+            // Python's `ts.year`, and `len(group)` in a `having`.
+            let parts = match expression {
+                Expr::NameExpr(id) => std::slice::from_ref(&ast.get(id).name),
+                Expr::DottedNameExpr(id) => ast.get(id).parts.as_slice(),
+                _ => &[],
+            };
+            let way = read_way(parts, |receiver| {
+                let field = match receiver {
+                    [name] => name,
+                    [source, name] if source == source_name => name,
+                    _ => return None,
+                };
+                Some(source_schema.fields.get(field)?.resolved_type.name.clone())
+            });
+            let message = way.as_ref().map_or_else(
+                || format!("Unknown field: {field_text}"),
+                |way| format!("Unknown field: {field_text}; {way}"),
             );
+            let diagnostic = _diagnostic("PIE-S2102", &message, &location, way.as_deref());
             diagnostics.push(checked_issue(ProjectModuleRelationResolutionIssue {
                 diagnostic: Some(diagnostic),
                 reference: Some(resolution.reference.clone()),

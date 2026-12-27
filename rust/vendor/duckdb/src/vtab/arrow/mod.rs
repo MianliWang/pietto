@@ -152,6 +152,27 @@ impl VTab for ArrowVTab {
     }
 }
 
+impl<V: VTab<BindData = RecordBatch>> TableFunctionInfo<V> {
+    /// Writes `len` rows of the bound batch from row `offset` on, its columns `columns` only, to `output`, the
+    /// chunk of this call. The strings and blobs of the chunk point into the batch.
+    ///
+    /// # Panics
+    /// Panics if `output` is not a chunk that DuckDB passed to a callback, or has other columns.
+    pub fn write_bound_rows(
+        &self,
+        columns: &[usize],
+        offset: usize,
+        len: usize,
+        output: &mut DataChunkHandle,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        assert!(output.is_unowned());
+        let rows = self.get_bind_data().project(columns)?.slice(offset, len);
+        // SAFETY: DuckDB keeps the bind data, which nothing changes, in the statement's plan, longer than the
+        // chunks that run through it; what outlives a pipeline (a sink, a result) copies the values.
+        unsafe { record_batch_to_borrowing_data_chunk(&rows, output) }
+    }
+}
+
 /// An Arrow [`RecordBatch`] registration for [`ArrowVTab`].
 ///
 /// Pass a reference as one element of a parameter list, such as

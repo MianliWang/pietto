@@ -1,0 +1,11 @@
+from "binding.pietto" import source customer, source orders, source lineitem
+
+query t18:
+    from lineitem
+    inner join orders on lineitem.l_orderkey == orders.o_orderkey
+    inner join customer on orders.o_custkey == customer.c_custkey
+    group by c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice
+    select c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice, sum_qty = sum(l_quantity)
+    having sum_qty > 300.0
+    order by o_totalprice desc, o_orderdate, o_orderkey
+    limit 100

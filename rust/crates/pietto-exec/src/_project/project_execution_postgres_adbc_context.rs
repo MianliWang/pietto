@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use pietto_drivers::Value as Native;
+use pietto_emit::_project::project_premise_proof::POSTGRES_COLLATIONS_SQL;
 use pietto_emit::_project::project_sql_emission_contract::BoundSource;
 use pietto_plan::_project::project_sql_emission_parameters::PyValue;
 use pietto_plan::_project::project_sql_plan::Raised;
@@ -15,7 +16,7 @@ use crate::_project::project_execution::{ExecutionError, results_raised};
 use crate::_project::project_execution_postgres::{OwnerError, int};
 use crate::_project::project_execution_postgres_adbc::{PostgresADBCExecution, release};
 use crate::_project::project_execution_postgres_adbc_native::{
-    CONTEXT_SQL, NativeReply, py_value, read_control,
+    CONTEXT_SQL, NativeReply, SETTINGS, py_value, read_control,
 };
 use crate::_project::project_execution_reader::{AdbcColumnMeta, NativeMeta};
 use crate::_project::project_execution_source::{
@@ -109,22 +110,13 @@ pub fn native_context(
         // The driver does not know the server's types under `quote_all_identifiers=on`.
         None => return Err(refused()),
     }
-    let expected = [
-        isolation,
-        "on",
-        "UTF8",
-        "pg_catalog",
-        "UTC",
-        "1",
-        "ISO, MDY",
-        "on",
-    ];
     let ok = text(&row[1]) == Some(a.database.as_str())
         && text(&row[2]) == Some(a.user.as_str())
         && text(&row[3]) == Some(a.user.as_str())
         && row[4..7].iter().all(|v| integer(v).is_some_and(|v| v > 0))
         && text(&row[7]).is_some_and(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
-        && (row[8..16].iter().zip(expected)).all(|(v, e)| text(v) == Some(e))
+        && text(&row[8]) == Some(isolation)
+        && (row[9..16].iter().zip(SETTINGS)).all(|(v, e)| text(v).is_some_and(|v| e.contains(&v)))
         && matches!(row[16], Native::Str(_))
         && matches!(row[17], Native::Int(_))
         && !matches!(&row[18], Native::None)
@@ -372,10 +364,7 @@ pub fn admit_sources(
     }))
 }
 
-/// The collation catalog read of one relation's columns.
-const COLLATION_SQL: &str = "SELECT a.attname::text,c.collname::text FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_collation c ON c.oid=a.attcollation WHERE a.attrelid=$1::regclass AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum";
-
-/// A source's selected-column metadata and its `(column, collation)` pairs.
+/// A source's selected-column metadata and its Text columns with each name of their collation.
 pub type SourceSchema = (Vec<AdbcColumnMeta>, Vec<(String, String)>);
 
 /// py: `_project/project_execution_postgres_adbc_context.py:169`
@@ -411,10 +400,10 @@ pub fn source_schema(
         + &identifier(&source.name, "postgres").map_err(admission)?;
     let (_, rows, _) = read_control(
         owner,
-        COLLATION_SQL,
+        &POSTGRES_COLLATIONS_SQL.replace("$1::oid", "$1::regclass"),
         &[PyValue::Str(PyStr::from(relation.as_str()))],
         &["Text"],
-        1024,
+        16 * 1024,
         false,
     )?;
     let collations = (rows.iter())
@@ -424,7 +413,7 @@ pub fn source_schema(
                 b.as_str().unwrap_or_default().to_owned(),
             )),
             _ => Err(OwnerError::from(Raised::value_error(
-                "GUARD_SOURCE_COLLATION",
+                "GUARD_SOURCE_METADATA",
             ))),
         })
         .collect::<Result<Vec<_>, _>>()?;

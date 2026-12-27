@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 
 import pytest
+from _pietto_semantic_messages import aggregate_argument
 
 
 _STRING_AGG_HEAD = """shape Customer:
@@ -13,6 +14,7 @@ shape Order:
     id: Int
     customer_id: Int
     status: Text
+    id_key = unique(id)
 source customers: Customer = postgres.table("shop.customers")
 source orders: Order = postgres.table("shop.orders")
 """
@@ -30,17 +32,17 @@ _JOINED_NOTES = (
         (
             "query q:\n    from orders\n    group by customer_id\n"
             '    select customer_id, notes = string_agg(status, ", ")\n',
-            [("PIE-S2104", _UNORDERED, 14, 33)],
+            [("PIE-S2104", _UNORDERED, 15, 33)],
         ),
         (
             'query q:\n    from orders\n    select notes = string_agg(status, ", ")\n',
-            [("PIE-S2104", _UNORDERED, 13, 20)],
+            [("PIE-S2104", _UNORDERED, 14, 20)],
         ),
         (
             "query q:\n    from orders\n    let c = customers\n"
             "    inner join c on c.id == orders.customer_id\n    group by c.name\n"
             '    select name = c.name, notes = string_agg(orders.status, ", ")\n',
-            [("PIE-S2104", _UNORDERED, 16, 35)],
+            [("PIE-S2104", _UNORDERED, 17, 35)],
         ),
         (_JOINED_NOTES + "string_agg(orders.status, c.name, order by orders.id)\n", []),
         (
@@ -50,29 +52,33 @@ _JOINED_NOTES = (
         ),
         (
             _JOINED_NOTES + "string_agg(orders.id, c.name, order by orders.id)\n",
-            [("PIE-S2104", _TWO_TEXT, 15, 20)],
+            [("PIE-S2104", _TWO_TEXT, 16, 20)],
         ),
         (
             _JOINED_NOTES
             + "lower(string_agg(orders.status, c.id, order by orders.id))\n",
-            [("PIE-S2104", _TWO_TEXT, 15, 26)],
+            [("PIE-S2104", _TWO_TEXT, 16, 26)],
         ),
         (
             _JOINED_NOTES + "string_agg(orders.status, None, order by orders.id)\n",
-            [("PIE-S2104", _TWO_TEXT, 15, 20)],
+            [("PIE-S2104", _TWO_TEXT, 16, 20)],
         ),
         (
             _JOINED_NOTES + "string_agg(orders.status, missing, order by orders.id)\n",
-            [("PIE-S2102", "Unknown field: missing", 15, 46)],
+            [("PIE-S2102", "Unknown field: missing", 16, 46)],
         ),
         (
             _JOINED_NOTES + "string_agg(orders.status, missing, order by no_key)\n",
             [
-                ("PIE-S2102", "Unknown field: missing", 15, 46),
-                ("PIE-S2102", "Unknown field: no_key", 15, 64),
+                ("PIE-S2102", "Unknown field: missing", 16, 46),
+                ("PIE-S2102", "Unknown field: no_key", 16, 64),
             ],
         ),
-        (_JOINED_NOTES + "string_agg(orders.status, c.name, order by None)\n", []),
+        (
+            _JOINED_NOTES
+            + "string_agg(orders.status, c.name, order by None, orders.id)\n",
+            [],
+        ),
         (
             "query q:\n    from orders\n    group by customer_id\n"
             "    select customer_id, n = count(status, order by id)\n",
@@ -80,7 +86,7 @@ _JOINED_NOTES = (
                 (
                     "PIE-S2104",
                     "Internal ORDER BY is only supported by string_agg, first and last",
-                    14,
+                    15,
                     29,
                 )
             ],
@@ -108,7 +114,7 @@ _JOINED_NOTES = (
                     "Invalid arguments for aggregate quantile: q 1.5 is outside "
                     "0.0 to 1.0; write a fraction such as 0.9 for the 90th "
                     "percentile",
-                    16,
+                    17,
                     51,
                 )
             ],
@@ -195,40 +201,40 @@ _TUPLE_FIELDS = (
         (
             "query q:\n    from orders\n    group by customer_id\n"
             "    select customer_id, n = count_distinct(status, status)\n",
-            [("PIE-S2104", _TWICE.format(name="status"), 14, 52)],
+            [("PIE-S2104", _TWICE.format(name="status"), 15, 52)],
         ),
         (
             "query q:\n    from orders\n    select n = count_distinct(status, "
             "orders.status)\n",
-            [("PIE-S2104", _TWICE.format(name="status"), 13, 39)],
+            [("PIE-S2104", _TWICE.format(name="status"), 14, 39)],
         ),
         (
             "query q:\n    from orders\n    group by customer_id\n"
             "    select customer_id, n = count_distinct(lower(status), id)\n",
-            [("PIE-S2315", _TUPLE_FIELDS, 14, 44)],
+            [("PIE-S2315", _TUPLE_FIELDS, 15, 44)],
         ),
         (
             "query q:\n    from orders\n    let c = customers\n"
             "    inner join c on c.id == orders.customer_id\n    group by c.name\n"
             "    select name = c.name, n = count_distinct(orders.id, orders.id)\n",
-            [("PIE-S2104", _TWICE.format(name="orders.id"), 16, 57)],
+            [("PIE-S2104", _TWICE.format(name="orders.id"), 17, 57)],
         ),
         (
             "query q:\n    from orders\n    let c = customers\n"
             "    inner join c on c.id == orders.customer_id\n    group by c.name\n"
             "    select name = c.name, n = count_distinct(lower(c.name), c.id)\n",
-            [("PIE-S2315", _TUPLE_FIELDS, 16, 46)],
+            [("PIE-S2315", _TUPLE_FIELDS, 17, 46)],
         ),
         (
             "query q:\n    from orders\n    let s = status\n"
             "    select n = count_distinct(s, status)\n",
-            [("PIE-S2104", _TWICE.format(name="status"), 14, 34)],
+            [("PIE-S2104", _TWICE.format(name="status"), 15, 34)],
         ),
         (
             "query q:\n    from orders\n    let s = lower(status)\n"
             "    group by customer_id\n"
             "    select customer_id, n = count_distinct(id, s)\n",
-            [("PIE-S2315", _TUPLE_FIELDS, 15, 48)],
+            [("PIE-S2315", _TUPLE_FIELDS, 16, 48)],
         ),
     ],
     ids=[
@@ -301,7 +307,7 @@ def test_a_legacy_flat_project_refuses_a_count_distinct_tuple(tmp_path, capsys):
             "count_distinct(a, b, ...): a schema_version = 1 project has no "
             "count_distinct of several columns in the current syntax; set "
             "schema_version = 2 to check it.",
-            14,
+            15,
             29,
         )
     ]
@@ -316,9 +322,15 @@ source items: Item = postgres.table("items")
 query q:
     from items
 """
+_FLOAT_CAST = "Invalid cast from Float to Float: Float takes an Int or a Decimal"
+_LABEL_SUM = (
+    "Invalid operands for operator +: expected numeric operands; use `concat(...)` with "
+    "`Text(n)` to join Text values"
+)
+_STAGED_SUM = aggregate_argument("sum")
 _QUANTILE_FRACTION = (
-    "Invalid arguments for aggregate quantile: q must be a Float literal from "
-    "0.0 to 1.0, written in the call, such as quantile(x, 0.9)"
+    "Invalid arguments for aggregate quantile: q must be a number with a dot from "
+    "0.0 to 1.0, or a `let` of one, such as quantile(x, 0.9)"
 )
 
 
@@ -342,7 +354,7 @@ _QUANTILE_FRACTION = (
                 (
                     "PIE-S2312",
                     "Aggregate projections cannot be mixed with non-aggregate "
-                    "projections without GROUP BY; group by the other fields, or select only aggregates here and add the other columns, such as a constant, in another query that reads this one with `from`",
+                    "projections without GROUP BY; group by the other fields, or select only aggregates here and add the other columns in another query that reads this one with `from`",
                     10,
                     13,
                 )
@@ -366,7 +378,7 @@ _QUANTILE_FRACTION = (
             [
                 (
                     "PIE-S2314",
-                    "Aggregate function sum expects Int, Float, or Decimal field "
+                    "Aggregate function sum expects Int, Float, Decimal, or Duration field "
                     "argument, got Text",
                     8,
                     16,
@@ -378,8 +390,7 @@ _QUANTILE_FRACTION = (
             [
                 (
                     "PIE-S2315",
-                    "Aggregate function max requires a direct field argument; "
-                    "expression arguments are not supported yet",
+                    aggregate_argument("max"),
                     8,
                     16,
                 )
@@ -403,8 +414,7 @@ _QUANTILE_FRACTION = (
             [
                 (
                     "PIE-S2315",
-                    "Aggregate function stddev requires a direct field argument; "
-                    "expression arguments are not supported yet",
+                    aggregate_argument("stddev"),
                     9,
                     16,
                 )
@@ -416,20 +426,19 @@ _QUANTILE_FRACTION = (
             [
                 (
                     "PIE-S2315",
-                    "Aggregate function pvariance requires a direct field argument; "
-                    "expression arguments are not supported yet",
+                    aggregate_argument("pvariance"),
                     9,
                     16,
                 )
             ],
         ),
-        # A `quantile` fraction that reads a `let` name is reported at it.
+        # A `quantile` fraction that reads the name of no constant is reported at it.
         (
-            "    let f = 0.9\n    select m = quantile(qty, f)\n",
+            "    let f = Float(qty)\n    select m = quantile(qty, f)\n",
             [("PIE-S2104", _QUANTILE_FRACTION, 9, 30)],
         ),
         (
-            "    let f = 0.9\n    group by label\n    select:\n        label\n"
+            "    let f = Float(qty)\n    group by label\n    select:\n        label\n"
             "        m = quantile(qty, f + 0.0)\n",
             [("PIE-S2104", _QUANTILE_FRACTION, 12, 27)],
         ),
@@ -441,10 +450,10 @@ _QUANTILE_FRACTION = (
             "    group by qty\n    select:\n        qty\n        h = qty + 1\n",
             [
                 (
-                    "PIE-S2319",
-                    "Grouped scalar projection expressions are not supported yet; select the GROUP BY keys and aggregates by name here, then compute or add the column in another query that reads this one with `from` and has no `group by`",
-                    11,
-                    13,
+                    "PIE-S2320",
+                    "Grouped output without an aggregate is not supported yet",
+                    8,
+                    5,
                 )
             ],
         ),
@@ -487,20 +496,19 @@ _QUANTILE_FRACTION = (
         (
             "    group by label\n    select:\n        label\n        n = count()\n"
             "    having count(qty) > 1\n",
-            [
-                (
-                    "PIE-S2308",
-                    "Aggregate count() is not allowed in having clause; use it only "
-                    "as a direct aliased select projection; `having` reads it by the name its select item gives it in a query with `group by`, such as `having total > 0` after `total = count(x)`",
-                    12,
-                    12,
-                )
-            ],
+            [],
         ),
         (
             "    group by label\n    select:\n        label\n        n = count()\n"
             "    having n\n",
-            [("PIE-S2202", "Expected Bool expression in having clause", 12, 12)],
+            [
+                (
+                    "PIE-S2202",
+                    "Expected Bool expression in having clause; a condition is a test: write `n != 0`",
+                    12,
+                    12,
+                )
+            ],
         ),
         (
             "    group by label\n    select:\n        label\n        n = count()\n"
@@ -568,18 +576,7 @@ _QUANTILE_FRACTION = (
         ),
         (
             "    select t = sum(qty) + nosuch\n",
-            [
-                (
-                    "PIE-S2310",
-                    "Aggregate composition requires scalar calls or arithmetic over "
-                    "direct aggregates, group keys and literals; invalid composition around sum(); select the sum() "
-                    "under a name in one query, then compute with that name in "
-                    "another that reads it with `from`",
-                    8,
-                    16,
-                ),
-                ("PIE-S2102", "Unknown field: nosuch", 8, 27),
-            ],
+            [("PIE-S2102", "Unknown field: nosuch", 8, 27)],
         ),
         (
             "    group by label\n    select:\n        label\n        n = count()\n"
@@ -615,6 +612,90 @@ _QUANTILE_FRACTION = (
             "    group by labl\n    select:\n        labl\n        n = count()\n",
             [("PIE-S2102", "Unknown field: labl", 8, 14)],
         ),
+        (
+            # An error around an aggregate, whichever other error stands beside it.
+            "    select a = Float(avg(qty)) / 2.0\n",
+            [("PIE-S2105", _FLOAT_CAST, 8, 16)],
+        ),
+        (
+            "    group by label\n    select label, a = Text(sum(qty / 2.0))\n",
+            [("PIE-S2315", _STAGED_SUM, 9, 28)],
+        ),
+        (
+            "    group by label\n    select label, a = round(Float(avg(qty)), 2)\n",
+            [
+                ("PIE-S2104", "Invalid arguments for function round", 9, 23),
+                ("PIE-S2105", _FLOAT_CAST, 9, 29),
+            ],
+        ),
+        (
+            "    select a = median(Float(qty * 2)) + Float(max(label))\n",
+            [
+                (
+                    "PIE-S2314",
+                    "Aggregate function max expects Int, Float, Decimal, Date, Timestamp, Duration, or Instant field argument, got Text; write `first(label, order by label desc, ...)` (not on MySQL); the order has to end in a unique key",
+                    8,
+                    47,
+                )
+            ],
+        ),
+        (
+            "    select a = nosuch(sum(qty))\n",
+            [("PIE-S2103", "Unknown function: nosuch", 8, 16)],
+        ),
+        (
+            # That of its own argument is one error, at the call.
+            "    select a = stddev(Float(Float(qty)))\n",
+            [
+                (
+                    "PIE-S2315",
+                    "Aggregate function stddev takes a field or `Float(...)`; no "
+                    "conversion from Float to Float exists, and no stddev of it exists yet",
+                    8,
+                    16,
+                )
+            ],
+        ),
+        # An error inside a direct call that is not refused itself: a test of the group, a joined
+        # text, a wrong number of arguments; and beside a refusal of one argument.
+        (
+            "    select a = any(o.label + o.qty > 1 for o in group), b = count()\n",
+            [("PIE-S2105", _LABEL_SUM, 8, 20)],
+        ),
+        (
+            "    group by label\n    select label, a = all(nosuch(o.qty) > 1 for o in group)\n",
+            [("PIE-S2103", "Unknown function: nosuch", 9, 27)],
+        ),
+        (
+            '    select a = string_agg(Text(Float(qty)), ",", order by id)\n',
+            [
+                (
+                    "PIE-S2105",
+                    "Invalid cast from Float to Text: only Int-to-Text conversion is supported; `Text(n)` writes an Int only; select another value and let your program write it",
+                    8,
+                    27,
+                )
+            ],
+        ),
+        (
+            "    select a = median(Float(Float(qty)), 0.5), b = max(label)\n",
+            [
+                ("PIE-S2105", _FLOAT_CAST, 8, 23),
+                (
+                    "PIE-S2314",
+                    "Aggregate function max expects Int, Float, Decimal, Date, Timestamp, Duration, or Instant field argument, got Text; write `first(label, order by label desc, ...)` (not on MySQL); the order has to end in a unique key",
+                    8,
+                    52,
+                ),
+            ],
+        ),
+        (
+            "    select a = any(o.nope > o.label + o.qty for o in group)\n",
+            [
+                ("PIE-S2102", "Unknown field: nope", 8, 20),
+                ("PIE-S2105", _LABEL_SUM, 8, 29),
+            ],
+        ),
     ],
     ids=[
         "non_key",
@@ -648,6 +729,17 @@ _QUANTILE_FRACTION = (
         "grouped_error_and_limit",
         "grouped_select_unknown",
         "selected_unknown_group_key",
+        "cast_around",
+        "argument_in_a_cast",
+        "cast_in_a_call",
+        "cast_beside_an_argument",
+        "unknown_function_around",
+        "cast_in_an_argument",
+        "operator_in_a_group_test",
+        "unknown_function_in_a_group_test",
+        "cast_in_a_joined_text",
+        "cast_in_a_call_of_two",
+        "operator_beside_an_unknown_field",
     ],
 )
 def test_project_check_reports_grouping_errors_without_joins_as_a_file_does(
@@ -731,9 +823,8 @@ def test_project_check_names_an_aggregate_field_argument_by_its_declared_type(
 def test_a_decimal_alias_argument_names_its_precision_as_a_single_file_does(
     tmp_path, capsys
 ):
-    # The alias with the type its definition writes, also over JOIN rows, for the
-    # first argument of `quantile`, through a `let` name bound to the field and with
-    # the alias declared in another module.
+    # The alias with the type its definition writes, also over JOIN rows, through a
+    # `let` name bound to the field and with the alias declared in another module.
     from pietto import cli
 
     root = tmp_path / "project"
@@ -749,16 +840,16 @@ def test_a_decimal_alias_argument_names_its_precision_as_a_single_file_does(
         "    order_key = unique(id)\n"
         'source orders: Order = postgres.table("orders")\n'
         "query plain:\n    from orders\n    group by segment\n"
-        "    select segment, m = median(total)\n"
+        "    select segment, m = stddev(total)\n"
         "query joined:\n    from orders\n    let o = orders\n"
         "    inner join o on o.id == orders.id\n    group by o.segment\n"
-        "    select segment = o.segment, m = median(orders.total)\n"
-        "query quartile:\n    from orders\n    group by segment\n"
-        "    select segment, q = quantile(total, 0.25)\n"
+        "    select segment = o.segment, m = stddev(orders.total)\n"
+        "query spread:\n    from orders\n    group by segment\n"
+        "    select segment, q = variance(total)\n"
         "query named:\n    from orders\n    let t = total\n    group by segment\n"
-        "    select segment, m = median(t)\n"
-        "query named_quartile:\n    from orders\n    let t = orders.total\n"
-        "    let u = t\n    group by segment\n    select segment, q = quantile(u, 0.25)\n"
+        "    select segment, m = stddev(t)\n"
+        "query named_spread:\n    from orders\n    let t = orders.total\n"
+        "    let u = t\n    group by segment\n    select segment, q = variance(u)\n"
     )
     (root / "main.pietto").write_text('from "money.pietto" import type Money\n' + body)
     single = tmp_path / "main.pietto"
@@ -775,7 +866,17 @@ def test_a_decimal_alias_argument_names_its_precision_as_a_single_file_does(
                 for d in json.loads(capsys.readouterr().out)["diagnostics"]
             ]
         )
-    assert found == [[("PIE-S2314", "Money (Decimal(15, 2))")] * 5] * 2
+    hints = [
+        f"Money (Decimal(15, 2)); compute it in Float with `{call})`"
+        for call in (
+            "stddev(Float(total)",
+            "stddev(Float(orders.total)",
+            "variance(Float(total)",
+            "stddev(Float(t)",
+            "variance(Float(u)",
+        )
+    ]
+    assert found == [[("PIE-S2314", hint) for hint in hints]] * 2
 
 
 def _project_and_file_diagnostics(root, capsys, schema_version, body):
@@ -868,7 +969,13 @@ def test_a_schema_version_1_project_has_no_generator(tmp_path, capsys):
         ),
         (
             "s = sum(1 for o in group if o.qty)",
-            ("PIE-S2202", "Expected Bool expression in generator test", 37, None),
+            (
+                "PIE-S2202",
+                "Expected Bool expression in generator test; a condition is a test: write "
+                "`qty != 0`",
+                37,
+                "a condition is a test: write `qty != 0`",
+            ),
         ),
         (
             "s = sum(1 for o in group if o.nope)",
@@ -1136,8 +1243,8 @@ _FAILING_TEST = "        n = sum(1 for o in group if o.label > 1)\n"
         ),
         (
             "    group by label\n    select:\n        label\n"
-            "        m = round(avg(qty), 2) if True else 0\n",
-            ["PIE-S2310"],
+            "        m = round(avg(qty), 2) if count() > 1 else 0\n",
+            ["PIE-S2104"],
         ),
         ("    where round(avg(qty), 2) > 1\n    select:\n        id\n", ["PIE-S2308"]),
         # A `let` name in an aggregate's expression argument is read as its
@@ -1166,6 +1273,11 @@ _FAILING_TEST = "        n = sum(1 for o in group if o.label > 1)\n"
             "        m = count()\n        c = sum(nope)\n",
             ["PIE-S2102"],
         ),
+        (
+            "    let k = qty\n    group by label\n    select:\n        label\n"
+            "        m = max(k)\n        c = sum(nope)\n",
+            ["PIE-S2102"],
+        ),
     ),
     ids=(
         "count_unknown_field",
@@ -1191,13 +1303,14 @@ _FAILING_TEST = "        n = sum(1 for o in group if o.label > 1)\n"
         "min_of_a_bool_let",
         "max_of_a_computed_text_let",
         "round_of_a_refused_argument",
-        "round_of_a_refused_composition",
+        "round_in_a_conditional",
         "round_in_where",
         "expression_argument",
         "expression_argument_beside_an_error",
         "min_expression_argument",
         "selected_let_key",
         "projected_let_of_a_field_key",
+        "max_of_a_let_beside_an_error",
     ),
 )
 def test_a_relation_with_aggregates_reports_what_a_file_does(
@@ -1217,8 +1330,6 @@ _NOPE = "        c = sum(nope)\n"
 @pytest.mark.parametrize(
     "body",
     (
-        # A `let` name in `max`, which a project admits and a file refuses.
-        _LET_Q2 + _BY_LABEL + "        m = max(q2)\n" + _NOPE,
         # A grouped `let` name selected or projected that is no key, which a
         # file refuses (PIE-S2329, PIE-S2102).
         "    let k = qty\n    group by label\n    select:\n        k\n"
@@ -1227,18 +1338,17 @@ _NOPE = "        c = sum(nope)\n"
         "        m = count()\n" + _NOPE,
     ),
     ids=(
-        "max_beside_an_error",
         "selected_non_key_let",
         "projected_non_key_let",
     ),
 )
-def test_a_let_read_a_file_checks_otherwise_keeps_the_bare_fallback(
+def test_a_grouped_let_that_is_no_key_is_the_error_that_a_file_reports_first(
     tmp_path, capsys, body
 ):
-    """A relation that reads a `let` name where a single file does not read
-    it as its value reports the bare PIE-S2333 alone."""
-    project, _ = _project_and_file_diagnostics(tmp_path, capsys, 2, body)
-    assert [row[0] for row in project[1]] == ["PIE-S2333"]
+    """The error of the aggregate beside it follows once this one is repaired."""
+    project, single = _project_and_file_diagnostics(tmp_path, capsys, 2, body)
+    assert project[1] == single[1][:1]
+    assert "k is not a GROUP BY key" in project[1][0][1]
 
 
 @pytest.mark.parametrize("schema_version", (1, 2))
@@ -1305,12 +1415,12 @@ def test_a_generator_test_error_is_reported_beside_a_parameter(tmp_path, capsys)
         assert (code, found) == expected
 
 
-def test_a_project_refuses_a_generator_over_join_rows_with_a_hint(tmp_path, capsys):
+def test_a_project_refuses_a_group_test_over_join_rows_with_a_hint(tmp_path, capsys):
     hint = "join in one query, then group it in another that reads it with `from`"
     body = (
         "    let other = items\n    inner join other on other.id == items.id\n"
         "    group by items.label\n    select:\n        label = items.label\n"
-        "        n = sum(1 for o in group if o.qty > 1)\n"
+        "        n = any(o.qty > 1 for o in group)\n"
     )
     assert (
         _project_and_file_diagnostics(tmp_path, capsys, 2, body)
@@ -1320,7 +1430,7 @@ def test_a_project_refuses_a_generator_over_join_rows_with_a_hint(tmp_path, caps
                 [
                     (
                         "PIE-S2334",
-                        "sum(... for o in group ...) over JOIN rows is not available "
+                        "any(... for o in group ...) over JOIN rows is not available "
                         f"yet; {hint}",
                         13,
                         13,

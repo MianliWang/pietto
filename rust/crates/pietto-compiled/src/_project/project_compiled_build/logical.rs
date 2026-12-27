@@ -6,8 +6,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use indexmap::IndexMap;
-use pietto_ast::ast_nodes::Ast;
+use pietto_ast::ast_nodes::{Ast, Expr};
 use pietto_emit::_project::project_sql_emission::EmissionArtifactBase;
+use pietto_emit::_project::project_sql_emission_aggregation::group_key_item;
+use pietto_emit::_project::project_sql_emission_enums as enums;
 use pietto_plan::_project::project_sql_plan::{
     ProjectSQLDefinition, ProjectSQLPlan, ProjectSQLPlanRef, ProjectSQLPort,
 };
@@ -18,8 +20,12 @@ use pietto_plan::_project::project_sql_plan_joins::{ProjectSQLJoin, ProjectSQLJo
 use pietto_plan::_project::project_sql_plan_results::ProjectSQLResultPort;
 use pietto_plan::_project::project_sql_plan_verification::ProjectSQLPlanVerification;
 use pietto_plan::py::ProjectIROutputFieldOccurrenceOrProjectIRJoinedRowField as JoinedField;
+use pietto_project_base::_project::project_compiled_schema::CompiledError;
 use pietto_project_base::moved::_project::project_compiled_verification::RELATIONS;
+use pietto_semantic::semantic::grouping_sets::{flag_places, is_flag};
+use pietto_semantic::semantic::model::EffectiveNullability;
 
+use super::cast_token;
 use super::{
     _Export, _logical, Address, Description, MEMBER_KINDS, MEMBERS, R, Record, SchemaError, Value,
     addrs, at, fail, key, key_error, opt, s, tuple,
@@ -38,14 +44,14 @@ fn joined_field(field: &JoinedField) -> (Value, String) {
     match field {
         JoinedField::ProjectIROutputFieldOccurrence(f) => (
             tuple(vec![
-                s(&f.evidence.resolved_type.name),
+                s(enums::recorded_field(&f.evidence.resolved_type)),
                 s(f.effective_nullability.value()),
             ]),
             f.evidence.name.clone(),
         ),
         JoinedField::ProjectIRJoinedRowField(f) => (
             tuple(vec![
-                s(&f.evidence.resolved_type.name),
+                s(enums::recorded_field(&f.evidence.resolved_type)),
                 s(f.effective_nullability.value()),
             ]),
             f.evidence.name.clone(),
@@ -135,7 +141,7 @@ impl<'a, E: ExecArtifactPort> _LogicalExport<'a, E> {
             literals: self.base.literals.clone(),
             requests: self.base.requests.clone(),
             match_uses: self.base.match_uses.clone(),
-            description,
+            description: Arc::new(description),
         }
     }
 
@@ -398,10 +404,10 @@ impl<'a, E: ExecArtifactPort> _LogicalExport<'a, E> {
             ),
             X::ProjectSQLCast(o) => (
                 "cast",
-                format!(
-                    "int_to_{}",
-                    ast.get(ast.get(o.expression).target).name.to_lowercase()
-                ),
+                {
+                    let value = self.expressions.get(&k(&o.value)).ok_or_else(key_error)?;
+                    cast_token(ast, o, &value.value_type().resolved_type.name)?
+                },
                 vec![o.value.clone()],
             ),
             X::ProjectSQLRelationExists(_) => ("exists", "exists".to_owned(), vec![]),
@@ -605,12 +611,12 @@ impl<'a, E: ExecArtifactPort> _LogicalExport<'a, E> {
                 (plan.source_ports.iter()).filter(|p| Arc::ptr_eq(&p.owner, &source.r#ref));
             for (i, port) in originals.enumerate() {
                 let field = &port.field;
-                let name = &field.evidence.resolved_type.name;
+                let name = enums::recorded_field(&field.evidence.resolved_type);
                 let logical = tuple(vec![s(name), s(field.effective_nullability.value())]);
                 let types = (self.checked.completed.semantic_result)
                     .module_type_source_resolutions
                     .as_ref();
-                let (_, _, decimal) = _logical_evidence(ast, field, types);
+                let (_, _, decimal, _) = _logical_evidence(ast, field, types);
                 if decimal.is_none() && name == "Decimal" {
                     // `self.checked.sources`: a plan verification has no `sources`.
                     return Err(SchemaError::Python("AttributeError"));
@@ -627,7 +633,7 @@ impl<'a, E: ExecArtifactPort> _LogicalExport<'a, E> {
                         opt(decimal, |d| {
                             tuple(vec![Value::Int(d.precision), Value::Int(d.scale)])
                         }),
-                        if matches!(name.as_str(), "Timestamp" | "UUID") {
+                        if matches!(name, "Timestamp" | "UUID") {
                             s(name)
                         } else {
                             Value::None
@@ -792,7 +798,7 @@ impl<'a, E: ExecArtifactPort> _LogicalExport<'a, E> {
             self.ports.insert(k(reference), port.clone());
             outputs.push(port);
         }
-        let (law, positions) = super::join_law(join)?;
+        let (law, positions) = super::join_law(self.ast(), join)?;
         let layout = self.scoped_layout(&address, outputs.len(), uses.len());
         let declaration = self.definition_declaration(definition)?;
         self.base.finish(
@@ -857,7 +863,7 @@ impl<'a, E: ExecArtifactPort> _LogicalExport<'a, E> {
             }
             let field = &column.field;
             let logical = tuple(vec![
-                s(&field.evidence.resolved_type.name),
+                s(enums::recorded_field(&field.evidence.resolved_type)),
                 s(field.effective_nullability.value()),
             ]);
             let value = self.base.add(
@@ -930,7 +936,14 @@ impl<'a, E: ExecArtifactPort> _LogicalExport<'a, E> {
             (plan.group_keys.iter()).filter(|g| Arc::ptr_eq(&g.aggregation, &original.r#ref))
         {
             let value = self.read_port(Some(&group.input), &uses)?;
-            let logical = self.read_logical(&value)?;
+            let mut logical = self.read_logical(&value)?;
+            if original.totals(keys.len())
+                && let Value::Tuple(logical) = &mut logical
+                && let [_, nullability] = &mut logical[..]
+            {
+                // None in the rows that total the key.
+                *nullability = s(EffectiveNullability::Nullable.value());
+            }
             keys.push(value.clone());
             let port = self.base.add(
                 "port",
@@ -959,12 +972,15 @@ impl<'a, E: ExecArtifactPort> _LogicalExport<'a, E> {
             let mut order_by = Vec::new();
             for (position, order) in item.order_by.iter().enumerate() {
                 let value = self.expression(order, &uses)?;
-                let direction =
-                    (authored.get(position)).ok_or(SchemaError::Python("IndexError"))?;
-                let direction = ast.get(*direction).direction.clone();
+                let item = (authored.get(position)).ok_or(SchemaError::Python("IndexError"))?;
+                let item = ast.get(*item);
                 order_by.push(self.base.add(
                     "aggregate_order",
-                    vec![at(value), s(direction.as_deref().unwrap_or("asc"))],
+                    vec![
+                        at(value),
+                        s(item.direction.as_deref().unwrap_or("asc")),
+                        s(item.null_order().value()),
+                    ],
                 )?);
             }
             let logical = _logical(&item.value_type);
@@ -1018,6 +1034,23 @@ impl<'a, E: ExecArtifactPort> _LogicalExport<'a, E> {
                 layout,
             ],
         )?;
+        let items: Vec<_> = (plan.group_keys.iter())
+            .filter(|g| Arc::ptr_eq(&g.aggregation, &original.r#ref))
+            .map(|group| group_key_item(&group.source))
+            .collect();
+        let flags = (plan.aggregates.iter())
+            .filter(|a| Arc::ptr_eq(&a.aggregation, &original.r#ref))
+            .map(|item| {
+                let call = aggregate_call(ast, &item.source);
+                if is_flag(ast, Expr::CallExpr(call)) {
+                    let places = flag_places(ast, &items, call);
+                    places.ok_or(SchemaError::from(CompiledError::new("COMPILED_FLAG")))
+                } else {
+                    Ok(Vec::new())
+                }
+            })
+            .collect::<R<Vec<_>>>()?;
+        (self.base).grouping_sets(&address, &original.sets, values.iter().zip(&flags))?;
         self.references.insert(k(&block.r#ref), address.clone());
         Ok(address)
     }
@@ -1083,12 +1116,11 @@ impl<'a, E: ExecArtifactPort> _LogicalExport<'a, E> {
             let mut orders = Vec::new();
             for item in actual.iter().filter(|u| u.role.value() == "window_order") {
                 let value = self.read_port(item.input.as_ref(), &uses)?;
-                let direction = (usize::try_from(item.role_position).ok())
+                let binding = (usize::try_from(item.role_position).ok())
                     .and_then(|p| policy.orders.get(p))
-                    .ok_or(SchemaError::Python("IndexError"))?
-                    .effective_direction
-                    .clone();
-                orders.push((value, direction));
+                    .ok_or(SchemaError::Python("IndexError"))?;
+                let nulls = ast.get(binding.order_item).null_order().value();
+                orders.push((value, binding.effective_direction.clone(), nulls));
             }
             let resolved = match &policy.specification.frame {
                 F::ValidatedFrame(frame) => frame.resolved.clone(),
@@ -1121,7 +1153,7 @@ impl<'a, E: ExecArtifactPort> _LogicalExport<'a, E> {
             let partition_values = addrs(&partitions);
             let order_values = tuple(
                 (orders.iter())
-                    .map(|(v, d)| tuple(vec![at(v.clone()), s(d), Value::None]))
+                    .map(|(v, d, nulls)| tuple(vec![at(v.clone()), s(d), s(nulls)]))
                     .collect(),
             );
             let mut named_ref = Value::None;
@@ -1132,11 +1164,11 @@ impl<'a, E: ExecArtifactPort> _LogicalExport<'a, E> {
                     partition_ports.push(self.get(value, "port")?);
                 }
                 let mut order_ports = Vec::new();
-                for (value, direction) in &orders {
+                for (value, direction, nulls) in &orders {
                     order_ports.push(tuple(vec![
                         self.get(value, "port")?,
                         s(direction),
-                        Value::None,
+                        s(nulls),
                     ]));
                 }
                 let key = tuple(vec![
@@ -1260,7 +1292,6 @@ impl<'a, E: ExecArtifactPort> _LogicalExport<'a, E> {
         >],
         previous: &Address,
     ) -> R<Address> {
-        use pietto_emit::_project::project_sql_emission_results::_same_order_expression;
         let ast = self.ast();
         let plan = self.plan.clone();
         // An ORDER BY without DISTINCT carries its keys beside the projection; a retained result
@@ -1314,41 +1345,17 @@ impl<'a, E: ExecArtifactPort> _LogicalExport<'a, E> {
                         return fail("COMPILED_RETAINED_ORDER");
                     }
                     input.ports[0].clone()
+                } else if item.projected() {
+                    item.value.clone()
                 } else {
-                    let mut matches = Vec::new();
-                    for projection in &plan.projections {
-                        let value = (self.expressions.get(&k(&projection.expression)))
-                            .ok_or_else(key_error)?;
-                        match _same_order_expression(ast, value.expression(), expression.expression)
-                        {
-                            Ok(false) => (),
-                            Ok(true) => matches.push(projection.clone()),
-                            Err(_) => return fail("COMPILED_RETAINED_ORDER"),
-                        }
-                    }
-                    let boundary: Vec<_> = (plan.result_boundaries.iter())
-                        .filter(|b| Arc::ptr_eq(&b.r#ref, &order.boundary))
-                        .collect();
-                    let source = |mut reference: Arc<Ref>| {
-                        while let Some(port) = self.result_ports.get(&k(&reference)) {
-                            reference = port.source.clone();
-                        }
-                        reference
-                    };
-                    let inputs: Vec<_> = match (boundary.as_slice(), matches.as_slice()) {
-                        ([boundary], [projection]) => (boundary.inputs.iter())
-                            .filter(|v| Arc::ptr_eq(&source((*v).clone()), &projection.r#ref))
-                            .cloned()
-                            .collect(),
-                        _ => Vec::new(),
-                    };
-                    let [input] = inputs.as_slice() else {
-                        return fail("COMPILED_RETAINED_ORDER");
-                    };
-                    input.clone()
+                    return fail("COMPILED_RETAINED_ORDER");
                 };
                 let read = self.read_port(Some(&order_port), &uses)?;
-                ordering.push(tuple(vec![at(read), s(item.source.direction.value())]));
+                ordering.push(tuple(vec![
+                    at(read),
+                    s(item.source.direction.value()),
+                    s(ast.get(item.source.item).null_order().value()),
+                ]));
             }
         }
         let (mut values, mut ports) = (Vec::new(), Vec::new());
@@ -1660,14 +1667,13 @@ impl<'a, E: ExecArtifactPort> _LogicalExport<'a, E> {
                 tuple(vec![]),
             ],
         )?;
-        let mut records: Vec<Record> = Vec::new();
+        let mut records: Vec<Arc<Record>> = Vec::new();
         for record in self.base.records.values() {
             // `r.address` of an unfinished record.
-            records.push(
-                record
-                    .clone()
-                    .ok_or(SchemaError::Python("AttributeError"))?,
-            );
+            let record = record.clone();
+            records.push(Arc::new(
+                record.ok_or(SchemaError::Python("AttributeError"))?,
+            ));
         }
         let members = MEMBERS
             .iter()

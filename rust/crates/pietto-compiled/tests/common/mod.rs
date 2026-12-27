@@ -2,6 +2,8 @@
 
 use pietto_compiled::ports::ExecArtifactPort;
 
+pub mod recorded_reliances;
+
 /// `pietto-exec`'s port for the ported `identifier` law (its own test covers it there).
 pub struct Exec;
 impl ExecArtifactPort for Exec {
@@ -21,12 +23,12 @@ impl ExecArtifactPort for Exec {
         Ok(pietto_compiled::_project::project_compiled_build::view_labels(artifact))
     }
     fn identifier(&self, value: &str, family: &str) -> Result<String, String> {
-        let limit = if family == "postgres" { 63 } else { 64 };
-        if !matches!(family, "postgres" | "mysql")
-            || value.is_empty()
-            || value.contains('\0')
-            || value.len() > limit
-        {
+        let long = match family {
+            "postgres" => value.len() > 63,
+            "mysql" => value.chars().count() > 64,
+            _ => true,
+        };
+        if long || value.is_empty() || value.contains('\0') {
             return Err("SOURCE_IDENTIFIER".into());
         }
         let quote = if family == "postgres" { "\"" } else { "`" };

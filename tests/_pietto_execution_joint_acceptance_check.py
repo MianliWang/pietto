@@ -44,8 +44,7 @@ VALUES_BASIS = ("PIE-R1004", "recovery_values_not_admitted")
 SERIES_BASIS = ("PIE-R1004", "recovery_table_function_not_admitted")
 BLOCK_READ = ("PIE-R1004", "refinement_relation_read_not_admitted")
 LATERAL = ("PIE-R1004", "refinement_lateral_join_not_admitted")
-# PostgreSQL R2 refuses a query whose first page it does not read.
-NATIVE_SQL = ("PIE-R1004", "refinement_sql_not_admitted")
+LATER_FORM = ("PIE-R1004", "recovery_form_not_admitted")
 # R2 accepts the shape before any workspace, but it has fewer than nine rows,
 # so no prefix fails to recover: only the probes run.
 PROBED = "probed"
@@ -75,6 +74,7 @@ ORDERED_READS = "S14 docs/language.md ORDER BY/LIMIT reads"
 SERIES = "S15 docs/language.md generate_series; docs/execution.md R2 and MySQL"
 SAVED_PARAMETERS = "S11 docs/execution.md#parameters (saved bindings, R2)"
 SETS = "docs/language.md set operations ALL; docs/execution.md R2"
+TIMES = "t12 docs/language.md#duration-sql, #instant-sql; docs/execution.md"
 CAPTURED_PARAMETERS = "S11 docs/language.md header reads in lets with capture lines"
 # A scalar read of more than one row (docs/execution.md Errors) on every
 # route, and the attempt the server's error ends (docs/execution.md Terminal
@@ -94,22 +94,16 @@ def _cell(expected: Any, authority: str) -> tuple:
     return expected, authority
 
 
-def _plain_routes(
-    authority: str, r2: Any = OK, postgres_r2: Any = None
-) -> dict[str, dict[str, tuple]]:
-    """Every operation on every route, R2 as given (``postgres_r2`` on the
-    PostgreSQL routes, if given)."""
+def _plain_routes(authority: str, r2: Any = OK) -> dict[str, dict[str, tuple]]:
+    """Every operation on every route, R2 as given."""
     return {
         route: {
             "execute": _cell(OK, authority),
             "save": _cell(OK, authority),
-            "r2": _cell(
-                r2 if postgres_r2 is None or owner == "mysql" else postgres_r2,
-                authority,
-            ),
+            "r2": _cell(r2, authority),
             "relay_live": _cell(OK, authority),
         }
-        for route, owner in ROUTES.items()
+        for route in ROUTES
     }
 
 
@@ -119,6 +113,33 @@ def _row(*values: Any) -> list[Any]:
 
 def _times(count: int, *values: Any) -> list[list[Any]]:
     return [list(values) for _ in range(count)]
+
+
+def _span(text: str) -> dict[str, str]:
+    return {"type": "timedelta", "text": text}
+
+
+def _instant(text: str) -> dict[str, str]:
+    return {"type": "datetime", "text": text + "+00:00"}
+
+
+# (d, n, i, m) of the shape `time_types` beside a row of p0 whose flag is true,
+# and beside the two others.
+TRUE_TIMES = (
+    _span("104249 days, 23:47:33.740993"),
+    _span("104249 days, 23:47:34.740993"),
+    _instant("2309-08-04 23:47:34.240993"),
+    _instant("2024-02-29 23:59:59.500000"),
+)
+OTHER_TIMES = (
+    (_span("-1 day, 23:59:59"), None, _instant("2024-02-29 23:59:59.500000"), None),
+    (
+        _span("-1 day, 23:59:59.000001"),
+        None,
+        _instant("2024-02-29 23:59:59.500001"),
+        None,
+    ),
+)
 
 
 # Literal oracles per shape: compile (format, parameters, slots, distinct
@@ -221,7 +242,7 @@ ORACLES: dict[str, dict[str, Any]] = {
     "param_result": {
         "compile": (V2, [["low", "Int", False], ["label", "Text", True]], [], 2, 4),
         "bundle": _cell(OK, POSITIONS),
-        "routes": _plain_routes(POSITIONS, r2=PROBED, postgres_r2=NATIVE_SQL),
+        "routes": _plain_routes(POSITIONS, r2=PROBED),
         "rows": [[_row(1, 1, "a", 1), _row(BIG, BIG, "a", 2)], []],
         "negatives": {"obligation": BINDING_INVALID},
         "vectors": {},
@@ -242,7 +263,7 @@ ORACLES: dict[str, dict[str, Any]] = {
             4,
         ),
         "bundle": _cell(OK, WINDOWS),
-        "routes": _plain_routes(WINDOWS, r2=PROBED, postgres_r2=NATIVE_SQL),
+        "routes": _plain_routes(WINDOWS, r2=PROBED),
         "rows": [
             [
                 _row(0, -1, 1, 1),
@@ -492,6 +513,24 @@ ORACLES: dict[str, dict[str, Any]] = {
             + _times(2, True, "a ")
             + _times(1, False, "a ")
             + _times(1, None, "a ")
+        ],
+        "negatives": {},
+        "vectors": {},
+    },
+    # Each of rows' four ids beside p0's ids BIG, BIG, 0 and 1: their microseconds
+    # less one second, the same if the flag is true, and the Instant that many
+    # microseconds after 2024-02-29 23:59:59.5 UTC.
+    "time_types": {
+        "compile": (V1, [], [], 0, 0),
+        "bundle": _cell(OK, TIMES),
+        "routes": _plain_routes(TIMES)
+        | {"mysql_rows": _plain_routes(TIMES, r2=LATER_FORM)["mysql_rows"]},
+        "rows": [
+            [
+                _row(a, *times)
+                for a in (BIG, BIG, 0, 1)
+                for times in (*_times(2, *TRUE_TIMES), *OTHER_TIMES)
+            ]
         ],
         "negatives": {},
         "vectors": {},

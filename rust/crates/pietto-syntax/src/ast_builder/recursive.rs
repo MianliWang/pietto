@@ -382,13 +382,23 @@ impl B<'_, '_> {
     }
 
     fn graph_read(&mut self, at: u32, table: &str, name: &str) -> J {
-        obj(
-            "DottedNameExpr",
-            vec![
-                ("span", self.graph_span(at)),
-                ("parts", J::Arr(vec![J::s(table), J::s(name)])),
-            ],
-        )
+        let span = self.graph_span(at);
+        Self::read(span, table, name)
+    }
+
+    fn read(span: J, table: &str, name: &str) -> J {
+        let parts = J::Arr(vec![J::s(table), J::s(name)]);
+        obj("DottedNameExpr", vec![("span", span), ("parts", parts)])
+    }
+
+    /// The read of `field` that the author wrote, in the first layer that has it; a copy of it in
+    /// the others.
+    fn field_read(&mut self, field: &Field, first: bool) -> J {
+        let span = match first {
+            true => self.span(field.at),
+            false => self.graph_span(field.at),
+        };
+        Self::read(span, &field.source, &field.name)
     }
 
     fn graph_item(&mut self, at: u32, name: &str, expression: J) -> J {
@@ -451,7 +461,7 @@ impl B<'_, '_> {
         )
     }
 
-    fn graph_join(&mut self, previous: &str, from: &Field) -> J {
+    fn graph_join(&mut self, previous: &str, from: &Field, first: bool) -> J {
         let at = from.at;
         let test = obj(
             "ComparisonExpr",
@@ -459,7 +469,7 @@ impl B<'_, '_> {
                 ("span", self.graph_span(at)),
                 ("left", self.graph_read(at, previous, "vertex")),
                 ("operator", J::s("==")),
-                ("right", self.graph_read(at, &from.source, &from.name)),
+                ("right", self.field_read(from, first)),
             ],
         );
         let on = obj(
@@ -497,7 +507,7 @@ impl B<'_, '_> {
         for depth in 0..=limit.max(1) {
             let field = if depth == 0 { &anchor } else { &to };
             let at = field.at;
-            let read = self.graph_read(at, &field.source, &field.name);
+            let read = self.field_read(field, depth <= 1);
             let number = self.graph_literal(at, J::int(depth));
             let items = vec![
                 self.graph_item(at, "vertex", read),
@@ -506,7 +516,7 @@ impl B<'_, '_> {
             let joins = if depth == 0 {
                 vec![]
             } else {
-                vec![self.graph_join(&previous, &from)]
+                vec![self.graph_join(&previous, &from, depth == 1)]
             };
             // Even a zero-step request must bind the declared edge source.
             let relation = self.graph_select(at, &previous, items, joins, depth > limit);

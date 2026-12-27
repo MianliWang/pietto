@@ -148,18 +148,29 @@ fn run_case(case: &Value) -> Result<Vec<String>, String> {
             relationship_templates: wrapper.relationship_templates[templates..templates + t]
                 .to_vec(),
             constants: Vec::new(),
+            models: Vec::new(),
         });
         statements += s;
         templates += t;
+        let def_bodies = (scalar_callables.iter())
+            .map(|id| (*id, ast.get(*id).body))
+            .collect();
         parsed.push(Arc::new(ProjectParsedInput {
             path: text(field(module, "path")).into(),
             script,
+            written: script,
             scalar_callables,
             exported_defs: strings(field(module, "exported_defs")),
             exported_relationships: strings(field(module, "exported_relationships")),
             constants: Vec::new(),
+            models: Vec::new(),
             imported_relationships: Vec::new(),
+            imported_models: Vec::new(),
+            model_reads: Default::default(),
             imported_nodes: Default::default(),
+            def_calls: Default::default(),
+            def_bodies,
+            rule_texts: Default::default(),
             existence_generators: Vec::new(),
             existence_values: Vec::new(),
             authored_script: None,

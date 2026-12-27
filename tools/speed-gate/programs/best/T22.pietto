@@ -1,0 +1,24 @@
+from "binding.pietto" import source customer, source orders
+
+query buyers:
+    from customer
+    let cntrycode = substr(c_phone, 1, 2)
+    where cntrycode in ("13", "31", "23", "29", "30", "18", "17")
+    select c_custkey, c_acctbal, cntrycode
+
+query mean:
+    from buyers
+    where c_acctbal > 0
+    select balance = avg(c_acctbal)
+
+query idle:
+    from buyers
+    cross join mean
+    where c_acctbal > balance and not any(o.o_custkey == c_custkey for o in orders)
+    select cntrycode, c_acctbal
+
+query t22:
+    from idle
+    group by cntrycode
+    select cntrycode, numcust = count(), totacctbal = sum(c_acctbal)
+    order by cntrycode

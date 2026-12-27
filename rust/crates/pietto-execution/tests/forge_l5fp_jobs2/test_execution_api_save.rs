@@ -4,7 +4,9 @@
 
 use std::sync::OnceLock;
 
-use pietto_execution::execution::_errors::RequestRejected;
+use pietto_exec::_project::project_execution::RowSecurity;
+use pietto_execution::execution::_errors::{ExecutionError, Failure, RequestRejected};
+use pietto_execution::execution::_handle::execute;
 use pietto_execution::execution::_r2::save_recoverable;
 use pietto_execution::execution::_relay::{RelayError, relay_live};
 use pietto_execution::execution::_saved::save;
@@ -365,7 +367,7 @@ fn postgres_request(schemas: &[&str]) -> (Value, Value, Value) {
     let premise = Value::Object(Instance::PostgresDeploymentPremise(std::sync::Arc::new(
         PostgresDeploymentPremise {
             schemas: Value::Tuple(schemas.iter().map(|name| s(name)).collect()),
-            verify_keys: pietto_execution::py::Value::Bool(false),
+            verify: pietto_execution::py::Value::Str("trust".into()),
         },
     )));
     (s("postgres_rows"), access(None), premise)
@@ -517,11 +519,11 @@ pub(super) fn mysql_values_join() -> Value {
 fn test_values_rows_save_ordinarily_but_have_no_recovery_coordinates() {
     use pietto_execution::execution::_access::{MySQLAccess, MySQLDeploymentPremise};
     use pietto_execution::py::Instance;
-    let mysql_premise = |verify_keys| {
+    let mysql_premise = |verify| {
         Value::Object(Instance::MySQLDeploymentPremise(std::sync::Arc::new(
             MySQLDeploymentPremise {
                 schemas: Value::Tuple(vec![s("phase66")]),
-                verify_keys: Value::Bool(verify_keys),
+                verify: s(verify),
             },
         )))
     };
@@ -537,7 +539,7 @@ fn test_values_rows_save_ordinarily_but_have_no_recovery_coordinates() {
             account: s("u"),
             roles: s("NONE"),
         }))),
-        mysql_premise(false),
+        mysql_premise("catalog"),
     );
     // Even an unopened workspace must not be inspected before this refusal.
     let query = mysql_values_join();
@@ -547,7 +549,7 @@ fn test_values_rows_save_ordinarily_but_have_no_recovery_coordinates() {
         &op(),
         &mysql.0,
         &mysql.1,
-        &mysql_premise(true),
+        &mysql_premise("data"),
         &limits(),
         &s("stable"),
         &Value::None,
@@ -660,7 +662,7 @@ fn test_public_save_runs_the_real_runtime_capture_path() {
     let premise = Value::Object(Instance::PostgresDeploymentPremise(Arc::new(
         PostgresDeploymentPremise {
             schemas: Value::Tuple(vec![s("public"), s("pg_catalog")]),
-            verify_keys: pietto_execution::py::Value::Bool(false),
+            verify: pietto_execution::py::Value::Str("trust".into()),
         },
     )));
     let operation = op();
@@ -688,6 +690,7 @@ fn test_public_save_runs_the_real_runtime_capture_path() {
         ),
         ("COMPLETED", Some("RELEASED"), true)
     );
+    assert_eq!(reply.failure, None);
     let recorded = operation_result(&workspace, &operation)
         .expect("operation_result")
         .expect("a recorded reply");
@@ -718,18 +721,35 @@ struct AdbcPending {
     closed: bool,
 }
 
+/// Whose rows the owner of [`adbc_pending`] says that it saw.
+fn secured_rows() -> Vec<RowSecurity> {
+    let row = |relation: &str, policies_of: Option<&str>, active| RowSecurity {
+        relation: ("app".to_owned(), relation.to_owned()),
+        role: "app_reader".to_owned(),
+        policies_of: policies_of.map(str::to_owned),
+        active,
+    };
+    vec![
+        row("orders", Some("app_owner"), false),
+        row("mine", None, true),
+    ]
+}
+
 mod adbc_pending {
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
 
     use pietto_exec::_project::project_execution::{
         CompiledOwner, ExecutionFailure, ExecutionFailureBase, ExecutionOutcome, ExecutionRequest,
+        RowSecurity, SECOND_RUN,
     };
     use pietto_exec::_project::project_execution_binding_verification::State;
     use pietto_exec::_project::project_execution_postgres::OwnerError;
     use pietto_exec::_project::project_execution_reader::{ExecutionPayloads, bind_stored_output};
     use pietto_exec::_project::project_execution_source::SourceAdmissions;
     use pietto_exec::_project::project_guard_runtime::GuardedExecutionRequest;
+    use pietto_exec::_project::project_premise_verification::FailedPremise;
+    use pietto_exec::_project::project_public_execution::AttemptOwner;
     use pietto_exec::_project::project_refinement_enumeration::{
         Enumeration, RefinedExecutionRequest,
     };
@@ -767,6 +787,24 @@ mod adbc_pending {
         }
     }
 
+    fn timed_out(phase: &str) -> ExecutionFailure {
+        ExecutionFailure::ExecutionFailureBase(Arc::new(ExecutionFailureBase {
+            phase: phase.to_owned(),
+            kind: "TimeoutError".to_owned(),
+            sqlstate: None,
+            detail: None,
+        }))
+    }
+
+    impl AttemptOwner for AdbcPending {
+        fn attempt_state(&self) -> (bool, bool, Option<&'static str>) {
+            (false, self.payloads.is_some(), None)
+        }
+        fn failed_premise(&self) -> Option<&FailedPremise> {
+            None
+        }
+    }
+
     impl CompiledOwner for AdbcPending {
         fn owner_route(&self) -> &'static str {
             "postgres_adbc"
@@ -788,20 +826,20 @@ mod adbc_pending {
                 rows: payloads.map_or(0, |p| p.rows),
                 batches: payloads.map_or(0, |p| p.batches),
                 bytes: payloads.map_or(0, |p| p.bytes),
-                primary: self.pending.then(|| {
-                    ExecutionFailure::ExecutionFailureBase(Arc::new(ExecutionFailureBase {
-                        phase: "cleanup".to_owned(),
-                        kind: "TimeoutError".to_owned(),
-                        sqlstate: None,
-                        detail: None,
-                    }))
-                }),
+                primary: self.pending.then(|| timed_out("cleanup")),
+                cleanup_failures: (self.pending.then(|| timed_out("control_join")))
+                    .into_iter()
+                    .collect(),
+                notes: vec![SECOND_RUN],
                 ..self.owner.outcome()
             }
         }
         /// `_qualification = "CONTROLLED"` at `open`.
         fn qualified(&self) -> bool {
             self.payloads.is_some()
+        }
+        fn row_security(&self) -> Vec<RowSecurity> {
+            super::secured_rows()
         }
         /// `context = ("CONTROLLED",)` at `open`.
         fn context_open(&self) -> bool {
@@ -828,6 +866,9 @@ mod adbc_pending {
     }
 
     impl CaptureOwner for AdbcPending {
+        fn attempt_owner(&self) -> Option<&dyn AttemptOwner> {
+            Some(self)
+        }
         fn payloads(&self) -> Option<(i64, i64, Arc<ArrowResultBinding>)> {
             (self.payloads.as_ref()).map(|p| (p.rows, p.batches, Arc::clone(&p.binding)))
         }
@@ -890,6 +931,7 @@ mod adbc_pending {
 #[test]
 fn test_adbc_save_cleanup_is_retained_until_explicit_retry() {
     use pietto_execution::execution::_access::{PostgresAccess, PostgresDeploymentPremise};
+    use pietto_execution::execution::_inspection::inspect_job;
     use pietto_execution::execution::_query::{_query, Template};
     use pietto_execution::execution::_workspace::create_workspace;
     use pietto_execution::py::Instance;
@@ -949,31 +991,47 @@ fn test_adbc_save_cleanup_is_retained_until_explicit_retry() {
     let premise = Value::Object(Instance::PostgresDeploymentPremise(Arc::new(
         PostgresDeploymentPremise {
             schemas: Value::Tuple(vec![s("public"), s("pg_catalog")]),
-            verify_keys: pietto_execution::py::Value::Bool(false),
+            verify: pietto_execution::py::Value::Str("trust".into()),
         },
     )));
-    let reply = save(
-        &workspace,
-        &query,
-        &op(),
-        &s("postgres_adbc"),
-        &access,
-        &premise,
-        &limits(),
-        &s("stable"),
-        &Value::None,
-        &Value::None,
-        &Value::None,
-        super::forge::supported(),
-    )
-    .expect("save");
+    let operation = op();
+    let call = || {
+        save(
+            &workspace,
+            &query,
+            &operation,
+            &s("postgres_adbc"),
+            &access,
+            &premise,
+            &limits(),
+            &s("stable"),
+            &Value::None,
+            &Value::None,
+            &Value::None,
+            super::forge::supported(),
+        )
+        .expect("save")
+    };
+    let reply = call();
     assert_eq!(reply.terminal, "FAILED_REMOTE_UNOBSERVED");
+    let failure = reply.failure.clone().expect("a failure");
+    assert_eq!(
+        (
+            failure.code.as_str(),
+            failure.phase.as_deref(),
+            failure.cause.as_deref()
+        ),
+        ("PIE-R5001", Some("control_join"), Some("TimeoutError"))
+    );
     let cleanup = reply.cleanup.as_ref().expect("a cleanup handle");
     assert!(!cleanup.closed());
     ADBC_RELEASE.store(true, Ordering::SeqCst);
     cleanup.close().expect("cleanup close");
     assert!(cleanup.closed());
     assert_eq!(ADBC_CLOSES.load(Ordering::SeqCst), 2);
+    let again = call();
+    assert_eq!(again.terminal, "REPLY_LOST_OR_PARTIAL");
+    assert_eq!(again.failure, Some(failure));
     let job = reply.job.as_deref().expect("a job");
     let opened = super::forge::open_workspace(&created.root, &created.identity).expect("open");
     let record =
@@ -986,6 +1044,13 @@ fn test_adbc_save_cleanup_is_retained_until_explicit_retry() {
         .find(|(key, _)| key.as_str() == Some("transaction"))
         .map(|(_, value)| value.clone());
     assert_eq!(transaction, Some(super::forge::str_json("UNKNOWN")));
+    // The end of the attempt keeps the notes of its outcome.
+    let observed = inspect_job(&workspace, &s(job)).expect("inspect_job");
+    assert_eq!(
+        observed.generations[0].notes,
+        ["second_run_with_big_tables"]
+    );
+    assert_eq!(observed.generations[0].row_security, secured_rows());
 }
 
 /// tests/test_execution_api_save.py::test_saved_operations_report_a_query_too_deep_to_prepare
@@ -1168,7 +1233,7 @@ fn a_package_root_query_reaches_no_saved_route() {
         let premise = Value::Object(Instance::MySQLDeploymentPremise(Arc::new(
             MySQLDeploymentPremise {
                 schemas: Value::Tuple(vec![s("phase66")]),
-                verify_keys: pietto_execution::py::Value::Bool(false),
+                verify: pietto_execution::py::Value::Str("trust".into()),
             },
         )));
         save(
@@ -1195,5 +1260,252 @@ fn a_package_root_query_reaches_no_saved_route() {
             "PIE-R1002".to_owned(),
             "access_profile_not_admitted".to_owned()
         )
+    );
+}
+
+/// What `execute()` raises for `query` over `access`.
+pub(super) fn raised_by_execute(query: &Value, access: &Value) -> Failure {
+    let handle = execute(
+        query,
+        &s("postgres_rows"),
+        access,
+        &premise(),
+        &limits(),
+        &s("stable"),
+        &Value::None,
+        &Value::None,
+        &Value::None,
+        supported(),
+    )
+    .unwrap_or_else(|refused| panic!("refused: {:?}", refused.failure));
+    match handle.__enter__() {
+        Err(ExecutionError::AttemptFailed(failed)) => (*failed.failure).clone(),
+        Err(other) => panic!("not an AttemptFailed: {:?}", other.failure()),
+        Ok(_) => panic!("the attempt opened"),
+    }
+}
+
+const PASSWORD: &str = "pw-5b20c7-never-shown";
+
+/// Access to a port of this host that nothing listens on.
+pub(super) fn unreachable_access() -> Value {
+    use pietto_execution::execution::_access::PostgresAccess;
+    use pietto_execution::py::Instance;
+    let _ = pietto_exec::_project::project_execution::PIN_CHECK.set(|_, _, _| Ok(()));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+    let port = listener.local_addr().expect("address").port();
+    Value::Object(Instance::PostgresAccess(std::sync::Arc::new(
+        PostgresAccess {
+            host: s("127.0.0.1"),
+            port: int(port.into()),
+            database: s("app"),
+            user: s("reader"),
+            password: s(PASSWORD),
+            sslmode: s("disable"),
+            ca_file: Value::None,
+        },
+    )))
+}
+
+/// A run that fails says in its reply what `execute()` raises for the same cause. The same call
+/// says it again from the workspace, which every call opens anew as a later process does; a v7
+/// workspace has no record of it. A record that Pietto did not write is refused, not shown.
+#[test]
+fn a_failed_run_says_what_execute_raises() {
+    use super::jobs::_project::project_job_workspace as w;
+    let directory = super::forge::scratch("save-reason");
+    if !super::forge::qualified(&directory) {
+        return;
+    }
+    let (query, access) = (query(), unreachable_access());
+    let expected = raised_by_execute(query, &access);
+    assert_eq!(expected.code, "PIE-R2004");
+    assert_eq!(expected.cause.as_deref(), Some("OperationalError"));
+    for (format, recorded) in [(w::FORMAT_V8, true), (w::FORMAT_V7, false)] {
+        let created =
+            super::forge::create_workspace(&directory.join(format), w::MIN_BUDGET, format)
+                .expect("create_workspace");
+        created.close().expect("close");
+        let workspace = super::reference(&created);
+        let sources = declarations(query).expect("a live query");
+        for recoverable in [false, true] {
+            let operation = op();
+            let call = || {
+                let route = s("postgres_rows");
+                let (premise, limits, isolation) = (premise(), limits(), s("stable"));
+                if recoverable {
+                    save_recoverable(
+                        &workspace,
+                        query,
+                        &sources,
+                        &operation,
+                        &route,
+                        &access,
+                        &premise,
+                        &limits,
+                        &isolation,
+                        &Value::None,
+                        &Value::None,
+                        &Value::None,
+                        supported(),
+                    )
+                } else {
+                    save(
+                        &workspace,
+                        query,
+                        &operation,
+                        &route,
+                        &access,
+                        &premise,
+                        &limits,
+                        &isolation,
+                        &Value::None,
+                        &Value::None,
+                        &Value::None,
+                        supported(),
+                    )
+                }
+            };
+            let reply = call().expect("a reply");
+            assert_eq!(reply.terminal, "FAILED");
+            assert_eq!(reply.failure.as_ref(), Some(&expected));
+            assert!(!format!("{reply:?}").contains(PASSWORD));
+            let again = call().expect("a reply");
+            assert_eq!(again.terminal, "REPLY_LOST_OR_PARTIAL");
+            assert_eq!(again.failure, recorded.then(|| expected.clone()));
+            if !recorded {
+                continue;
+            }
+            let path = format!("{}/{}", created.root, w::DATABASE);
+            let held =
+                pietto_drivers::in_process::admit(std::path::Path::new(&path)).expect("admit");
+            let store = rusqlite::Connection::open(&path).expect("connect");
+            let written = store
+                .execute(
+                    "UPDATE attempt_failure SET failure = ? WHERE operation = ?",
+                    rusqlite::params![
+                        r#"["PIE-R2004","row_7_holds_a_secret",null,null,null,null,null]"#,
+                        operation.text()
+                    ],
+                )
+                .expect("write");
+            assert_eq!(written, 1);
+            drop(store);
+            drop(held);
+            let refused = call().expect_err("a refusal").failure;
+            assert_eq!(refused.code, "PIE-R1009");
+            assert_eq!(refused.detail.as_deref(), Some("internal_attempt_failure"));
+            assert!(!format!("{refused:?}").contains("secret"));
+        }
+    }
+}
+
+/// A further run of a job reaches the source, whichever kind of run registered the job.
+#[test]
+fn a_further_run_of_a_job_says_what_execute_raises() {
+    use super::jobs::_project::project_job_workspace as w;
+    let directory = super::forge::scratch("save-job");
+    if !super::forge::qualified(&directory) {
+        return;
+    }
+    let (query, access) = (query(), unreachable_access());
+    let expected = raised_by_execute(query, &access);
+    let created = super::forge::create_workspace(&directory.join("w"), w::MIN_BUDGET, w::FORMAT_V8)
+        .expect("create_workspace");
+    created.close().expect("close");
+    let workspace = super::reference(&created);
+    let sources = declarations(query).expect("a live query");
+    let run = |recoverable, job: &Value| {
+        let (operation, route) = (op(), s("postgres_rows"));
+        let (premise, limits, isolation) = (premise(), limits(), s("stable"));
+        let (values, parameters) = (Value::None, Value::None);
+        let reply = if recoverable {
+            save_recoverable(
+                &workspace,
+                query,
+                &sources,
+                &operation,
+                &route,
+                &access,
+                &premise,
+                &limits,
+                &isolation,
+                &values,
+                job,
+                &parameters,
+                supported(),
+            )
+        } else {
+            save(
+                &workspace,
+                query,
+                &operation,
+                &route,
+                &access,
+                &premise,
+                &limits,
+                &isolation,
+                &values,
+                job,
+                &parameters,
+                supported(),
+            )
+        };
+        let reply = reply.expect("a reply");
+        assert_eq!(reply.failure.as_ref(), Some(&expected), "{recoverable}");
+        reply.job.clone().expect("a job")
+    };
+    for first in [false, true] {
+        let job = run(first, &Value::None);
+        for next in [false, true] {
+            assert_eq!(run(next, &s(&job)), job);
+        }
+    }
+}
+
+/// A save into a workspace without room for a run says so at once, and does not reach its source.
+#[test]
+fn a_save_into_a_full_workspace_says_so_at_once() {
+    use super::jobs::_project::project_job_workspace as w;
+    let directory = super::forge::scratch("save-full");
+    if !super::forge::qualified(&directory) {
+        return;
+    }
+    let created = super::forge::create_workspace(&directory.join("w"), w::MIN_BUDGET, w::FORMAT_V8)
+        .expect("create_workspace");
+    created.close().expect("close");
+    let workspace = super::reference(&created);
+    // Free pages of the database: the budget counts its file.
+    let path = std::path::Path::new(&created.root).join(w::DATABASE);
+    let held = pietto_drivers::in_process::admit(&path).expect("admit");
+    let other = rusqlite::Connection::open(&path).expect("connect");
+    let filler = (w::MIN_BUDGET - w::CONTROL_RESERVE) * 3 / 4;
+    let fill = format!(
+        "CREATE TABLE filler (bytes); INSERT INTO filler VALUES (zeroblob({filler})); DROP TABLE filler"
+    );
+    other.execute_batch(&fill).expect("filler");
+    drop((other, held));
+    let start = std::time::Instant::now();
+    let reply = save(
+        &workspace,
+        query(),
+        &op(),
+        &s("postgres_rows"),
+        &unreachable_access(),
+        &premise(),
+        &limits(),
+        &s("stable"),
+        &Value::None,
+        &Value::None,
+        &Value::None,
+        supported(),
+    )
+    .expect("a reply");
+    assert!(start.elapsed().as_secs() < 15, "it waited for its deadline");
+    assert_eq!(reply.terminal, "REFUSED");
+    let failure = reply.failure.as_ref().expect("a failure");
+    assert_eq!(
+        (failure.code.as_str(), failure.detail.as_deref()),
+        ("PIE-R1009", Some("workspace_budget_limit_exceeded"))
     );
 }

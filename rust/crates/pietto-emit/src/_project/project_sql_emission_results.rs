@@ -16,6 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use indexmap::IndexMap;
+use pietto_ast::ast_nodes::NullOrder;
 use pietto_plan::_project::project_sql_plan::ProjectSQLPort;
 use pietto_plan::_project::project_sql_plan::{
     ProjectSQLPlan, ProjectSQLPlanRef as Ref, ProjectSQLSelectBlock,
@@ -40,6 +41,7 @@ use pietto_project_core::_project::project_completed_semantics::_Compiled;
 use pietto_project_core::moved::_project::project_query_block_ir::CompiledIRReference;
 
 use crate::_project::project_sql_emission_aggregation as grouping;
+use crate::_project::project_sql_emission_enums as enums;
 use crate::_project::project_sql_emission_rows::{self as rows, SQLParameterRead};
 use crate::_project::project_sql_emission_windows::{WindowSpecification, count_parameter};
 use pietto_plan::_project::project_sql_emission_parameters::Uses;
@@ -60,9 +62,6 @@ pub const CARRIERS: &[&str] = &[ORDINARY, REBOUND, COMPLETED];
 /// py: `_project/project_sql_emission_results.py:75`
 pub const DIRECTIONS: &[(&str, &str)] = &[("asc", "ASC"), ("desc", "DESC")];
 
-/// py: `_project/project_sql_emission_results.py:79`
-pub const NULL_POSTURE: &str = "target_defined";
-
 /// py: `_project/project_sql_emission_results.py:85`
 pub const ORDER_TAGS: &[&str] = &[
     "Int",
@@ -72,6 +71,9 @@ pub const ORDER_TAGS: &[&str] = &[
     "Timestamp",
     "Date",
     "Float",
+    "Duration",
+    "Instant",
+    enums::TAG,
 ];
 
 /// py: `_project/project_sql_emission_results.py:86`
@@ -84,6 +86,9 @@ pub const DISTINCT_TAGS: &[&str] = &[
     "Date",
     "Float",
     "UUID",
+    "Duration",
+    "Instant",
+    enums::TAG,
 ];
 
 /// py: `_project/project_sql_emission_results.py:89`
@@ -179,6 +184,7 @@ pub fn distinct_problem(
         {
             Some(temporal)
         }
+        "Instant" if grouping::grouping_problem(realization).is_some() => Some(temporal),
         "UUID"
             if !carrier(
                 dict(&[("kind", if postgres { "pg_uuid" } else { "my_uuid_bytes" })]),
@@ -279,6 +285,7 @@ has_plan_ref!(
 
 /// py: `_project/project_sql_emission_results.py:161`
 /// The result body's scan: this definition's own closed projection stage.
+#[derive(Clone)]
 pub struct RowResultUse {
     pub body: std::sync::Arc<crate::_project::project_sql_emission_ast::RowBody>,
     pub boundary: ResultBlock,
@@ -409,11 +416,8 @@ pub struct ResultOrderItem {
     pub port: PortObject,
     pub read: Arc<StageColumn>,
     pub direction: String,
-    pub nulls: Option<String>,
+    pub nulls: NullOrder,
     pub carrier: String,
-    /// A direct operation on the carried Int. Reading a computed projection
-    /// already gives its final value, so that case has no operation here.
-    pub integer_key: Option<IntKey>,
 }
 impl ResultOrderItem {
     /// py: line 274
@@ -422,7 +426,7 @@ impl ResultOrderItem {
             "ResultOrderItem(position={}, direction={}, nulls={}, carrier={}, read=..., port=...)",
             self.position,
             self.direction,
-            self.nulls.as_deref().unwrap_or("None"),
+            self.nulls.value(),
             self.carrier
         )
     }
@@ -447,6 +451,63 @@ impl ResultOrder {
     }
 }
 
+/// The table that the last SELECT of a MySQL statement sorts once more, whose columns are `c0`, `c1`
+/// and so on: the DISTINCT rows of `body`, with its ORDER BY and LIMIT. MySQL may read the rows in
+/// the order of an index, drop the equal ones in a temporary table and sort no more; once that table
+/// is on disk (`tmp_table_size`, 16 MiB) it gives them in the order of its own key (8.4.13.1,
+/// b-mydist/REPORT.md). MySQL always sorts the groups of a GROUP BY too, but reads every row for
+/// them, where a DISTINCT needs one row of a JOIN's other table or skips through an index. Without
+/// the ORDER BY inside, it drops the equal rows of one table in a temporary table, not by the sort.
+/// Such a table without an ORDER BY only casts the DISTINCT times that MySQL found along an index.
+pub const SORTED: &str = "__pietto_order";
+
+/// Whether the outputs of `body`, a DISTINCT, hold a key of the one source of its rows. Then no two
+/// rows are equal, and MySQL groups them along an index, without a table that it sorts.
+pub fn keyed_rows(body: &RowResultBody) -> bool {
+    let rows = &body.scan.body;
+    hold_key(
+        rows,
+        &mut (body.columns.iter()).map(|column| match column {
+            R::ResultColumn(c) => shown_field(rows, &c.read),
+            R::ResultGroupColumn(_) => None,
+        }),
+    )
+}
+
+/// The output that a key of the ORDER BY of `body`, a DISTINCT, reads.
+pub fn sorted_output(body: &RowResultBody, item: &ResultOrderItem) -> Option<usize> {
+    let reads = |column: &R| matches!(column, R::ResultColumn(c) if c.read.name == item.read.name);
+    body.columns.iter().position(reads)
+}
+
+/// The cast of a key of the ORDER BY of `body`, a DISTINCT, which PostgreSQL takes only as the SELECT
+/// writes it: that of a `numeric` without digits.
+pub fn distinct_order_cast<'a>(
+    unit: &crate::_project::project_sql_emission_ast::Unit,
+    body: &'a RowResultBody,
+    item: &ResultOrderItem,
+) -> Option<rows::ReadCast<'a>> {
+    let R::ResultColumn(c) = body.columns.get(sorted_output(body, item)?)? else {
+        return None;
+    };
+    rows::shown_cast(unit, &c.read, &c.column).filter(|cast| cast.digits())
+}
+
+/// The outputs of `body`, a DISTINCT, in the order of its GROUP BY. Where that takes the place of a
+/// plain DISTINCT for the ORDER BY, the outputs that the rows are `sorted` by come first, so
+/// that MySQL still groups along an index that begins with them.
+pub fn grouped_outputs(body: &RowResultBody, sorted: bool) -> Vec<usize> {
+    let order = body.order.iter().filter(|_| sorted);
+    let mut outputs: Vec<_> = order
+        .flat_map(|order| &order.items)
+        .filter_map(|item| sorted_output(body, item))
+        .chain(0..body.columns.len())
+        .collect();
+    let mut seen = HashSet::new();
+    outputs.retain(|output| seen.insert(*output));
+    outputs
+}
+
 /// Whether the LIMIT of `body` keeps the same rows each time that the server computes it, as no two
 /// of the rows that it sorts are equal on every ORDER BY key (`hold_key`).
 pub fn settled_limit(body: &RowResultBody) -> bool {
@@ -454,10 +515,9 @@ pub fn settled_limit(body: &RowResultBody) -> bool {
         return false;
     };
     let rows = &body.scan.body;
-    let direct = |item: &&Arc<ResultOrderItem>| item.integer_key.is_none();
     hold_key(
         rows,
-        &mut (order.items.iter().filter(direct)).map(|item| shown_field(rows, &item.read)),
+        &mut (order.items.iter()).map(|item| shown_field(rows, &item.read)),
     )
 }
 
@@ -605,6 +665,7 @@ name_debug!(
 
 /// py: `_project/project_sql_emission_results.py:311`
 /// One generated SELECT realizing every result boundary of one definition.
+#[derive(Clone)]
 pub struct RowResultBody {
     pub definition: Arc<crate::_project::project_sql_emission_scopes::ScopeDefinition>,
     pub boundaries: Vec<ResultBlock>,
@@ -869,298 +930,6 @@ pub fn bound_port(
         .cloned()
 }
 
-/// py: `_project/project_sql_emission_results.py:502`
-/// Match one authored computed ORDER key to one visible projection value. `Err` is the raised
-/// `ValueError` for an expression outside `_KNOWN_EXPRESSIONS`: a projection may hold one,
-/// such as `any(...)`, so every caller refuses instead of unwinding.
-pub fn _same_order_expression(
-    ast: &pietto_ast::ast_nodes::Ast,
-    left: pietto_ast::ast_nodes::Expr,
-    right: pietto_ast::ast_nodes::Expr,
-) -> Result<bool, &'static str> {
-    use pietto_ast::ast_nodes::Expr as X;
-    let known = |e: &X| {
-        matches!(
-            e,
-            X::LiteralExpr(_)
-                | X::ParameterRefExpr(_)
-                | X::NameExpr(_)
-                | X::DottedNameExpr(_)
-                | X::CallExpr(_)
-                | X::UnaryExpr(_)
-                | X::ConditionalExpr(_)
-                | X::MembershipExpr(_)
-                | X::RelationExistsExpr(_)
-                | X::RelationScalarExpr(_)
-                | X::RelationMembershipExpr(_)
-                | X::CastExpr(_)
-                | X::BinaryExpr(_)
-                | X::ComparisonExpr(_)
-                | X::BetweenExpr(_)
-                | X::IsNullExpr(_)
-                | X::WindowExpr(_)
-        )
-    };
-    if !known(&left) || !known(&right) {
-        return Err("Unknown ORDER expression");
-    }
-    let same = |a: X, b: X| _same_order_expression(ast, a, b);
-    let all = |a: &[X], b: &[X]| -> Result<bool, &'static str> {
-        if a.len() != b.len() {
-            return Ok(false);
-        }
-        for (a, b) in a.iter().zip(b) {
-            if !same(*a, *b)? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    };
-    Ok(match (left, right) {
-        (X::NameExpr(l), X::NameExpr(r)) => ast.get(l).name == ast.get(r).name,
-        (X::DottedNameExpr(l), X::DottedNameExpr(r)) => ast.get(l).parts == ast.get(r).parts,
-        (X::LiteralExpr(l), X::LiteralExpr(r)) => {
-            use pietto_ast::ast_nodes::LiteralValue as V;
-            // `type(l.value) is type(r.value) and l.value == r.value`.
-            match (&ast.get(l).value, &ast.get(r).value) {
-                (V::None, V::None) => true,
-                (V::Bool(a), V::Bool(b)) => a == b,
-                (V::Int(a), V::Int(b)) => a == b,
-                (V::Str(a), V::Str(b)) => a == b,
-                (V::Date(a), V::Date(b)) => a == b,
-                (V::DateTime(a), V::DateTime(b)) => a == b,
-                (a, b) => a.binary64().is_some_and(|a| b.binary64() == Some(a)),
-            }
-        }
-        (X::ParameterRefExpr(l), X::ParameterRefExpr(r)) => {
-            // Matching only: one header parameter is one value, never a new use.
-            let (l, r) = (ast.get(l), ast.get(r));
-            l.name == r.name && l.ordinal == r.ordinal
-        }
-        (X::UnaryExpr(l), X::UnaryExpr(r)) => {
-            let (l, r) = (ast.get(l), ast.get(r));
-            l.operator == r.operator && same(l.operand, r.operand)?
-        }
-        (X::BinaryExpr(l), X::BinaryExpr(r)) => {
-            let (l, r) = (ast.get(l), ast.get(r));
-            l.operator == r.operator && same(l.left, r.left)? && same(l.right, r.right)?
-        }
-        (X::ComparisonExpr(l), X::ComparisonExpr(r)) => {
-            let (l, r) = (ast.get(l), ast.get(r));
-            l.operator == r.operator && same(l.left, r.left)? && same(l.right, r.right)?
-        }
-        (X::IsNullExpr(l), X::IsNullExpr(r)) => {
-            let (l, r) = (ast.get(l), ast.get(r));
-            l.negated == r.negated && same(l.value, r.value)?
-        }
-        (X::BetweenExpr(l), X::BetweenExpr(r)) => {
-            let (l, r) = (ast.get(l), ast.get(r));
-            same(l.value, r.value)? && same(l.lower, r.lower)? && same(l.upper, r.upper)?
-        }
-        (X::CallExpr(l), X::CallExpr(r)) => {
-            let (l, r) = (ast.get(l), ast.get(r));
-            let callee = |c: pietto_ast::ast_nodes::NameOrDotted| match c {
-                pietto_ast::ast_nodes::NameOrDotted::NameExpr(i) => X::NameExpr(i),
-                pietto_ast::ast_nodes::NameOrDotted::DottedNameExpr(i) => X::DottedNameExpr(i),
-            };
-            same(callee(l.callee), callee(r.callee))? && all(&l.arguments, &r.arguments)?
-        }
-        (X::ConditionalExpr(l), X::ConditionalExpr(r)) => {
-            let (l, r) = (ast.get(l), ast.get(r));
-            same(l.when_true, r.when_true)?
-                && same(l.condition, r.condition)?
-                && same(l.when_false, r.when_false)?
-        }
-        (X::MembershipExpr(l), X::MembershipExpr(r)) => {
-            let (l, r) = (ast.get(l), ast.get(r));
-            l.negated == r.negated && same(l.value, r.value)? && all(&l.options, &r.options)?
-        }
-        (X::CastExpr(l), X::CastExpr(r)) => {
-            let (l, r) = (ast.get(l), ast.get(r));
-            l.target == r.target && same(l.value, r.value)?
-        }
-        _ => false,
-    })
-}
-
-pub use pietto_project_core::_project::project_final_outputs::ProjectIntKey as IntKey;
-
-/// Preserve the original two-field record for a plain port. The only
-/// additional fields are structural operators and unsigned Int literals.
-/// No source text or new bind slot is needed to replay the order.
-pub fn compiled_order_key(entry: &Value) -> _Compiled<Option<IntKey>> {
-    use pietto_project_base::_project::project_compiled_schema::CompiledError;
-    let reject = || SchemaError::Compiled(CompiledError::new("COMPILED_RESULT_ORDER"));
-    match entry.tuple() {
-        Some([_, _]) => Ok(None),
-        Some([_, _, Value::Str(op)]) if op == "negate" => Ok(Some(IntKey::Negate)),
-        Some([_, _, Value::Str(op), Value::Int(n)]) if *n >= 0 => {
-            let token = match op.as_str() {
-                "+" => "+",
-                "-" => "-",
-                "*" => "*",
-                _ => return Err(reject()),
-            };
-            Ok(Some(IntKey::Binary(token, *n)))
-        }
-        _ => Err(reject()),
-    }
-}
-
-pub(super) fn key_tokens(
-    op: IntKey,
-    family: &str,
-) -> (&'static str, Option<(String, i64)>, String) {
-    let ty = if family == "postgres" {
-        "BIGINT"
-    } else {
-        "SIGNED"
-    };
-    let close = format!(" AS {ty}))");
-    match op {
-        IntKey::Negate if family == "postgres" => ("(-CAST(", None, close),
-        // `parameters::sign_open`: the port may be a constant below zero to MySQL.
-        IntKey::Negate => ("(CAST(0 AS SIGNED) - CAST(", None, close),
-        IntKey::Binary(op, n) => ("(CAST(", Some((format!(" AS {ty}) {op} CAST("), n)), close),
-    }
-}
-
-/// Locate the unique typed leaf of the authored key. Its port must have
-/// survived the projection. A missing or duplicate binding is not evidence.
-pub fn bound_int_key<'a>(
-    ast: &pietto_ast::ast_nodes::Ast,
-    plan: &'a ProjectSQLPlan,
-    item: &ProjectSQLOrderItem,
-) -> Option<(IntKey, &'a Arc<ProjectSQLOrderUse>)> {
-    use pietto_ast::ast_nodes::Expr;
-    use pietto_semantic::semantic::model::{TypeKind, ValueTypeKind};
-    let [input] = item.uses.as_slice() else {
-        return None;
-    };
-    let (op, read) = IntKey::parse(ast, item.source.expression)?;
-    if !plan.let_values.is_empty()
-        || !plan.expression_block_uses.is_empty()
-        || plan.sources.len() != 1
-        || !plan.joins.is_empty()
-        || !plan.aggregations.is_empty()
-        || !plan.distincts.is_empty()
-        || !plan.windows.is_empty()
-        || !plan.collects.is_empty()
-        || !plan.captures.is_empty()
-        || !plan.set_bodies.is_empty()
-        || !plan.values_bodies.is_empty()
-        || !Arc::ptr_eq(&item.value, &item.expression)
-    {
-        return None;
-    }
-    let same = |a: &Arc<Ref>, b: &Arc<Ref>| Arc::ptr_eq(a, b);
-    let node = |r: &Arc<Ref>| {
-        plan.order_expressions
-            .get(usize::try_from(r.position).ok()?)
-            .filter(|e| {
-                same(&e.r#ref, r)
-                    && same(&e.item, &item.r#ref)
-                    && e.value_type.kind == ValueTypeKind::Known
-                    && e.value_type.resolved_type.kind == TypeKind::Builtin
-                    && e.value_type.resolved_type.name == "Int"
-            })
-    };
-    let root = node(&item.expression)?;
-    if root.r#use.is_some() || root.expression != item.source.expression {
-        return None;
-    }
-    let first = node(root.operands.first()?)?;
-    if !first.operands.is_empty() || first.expression != read || !same(first.r#use.as_ref()?, input)
-    {
-        return None;
-    }
-    match (root.operands.as_slice(), op, item.source.expression) {
-        ([_], IntKey::Negate, _) => (),
-        ([_, r], IntKey::Binary(..), Expr::BinaryExpr(b)) => {
-            let literal = node(r)?;
-            if !literal.operands.is_empty()
-                || literal.r#use.is_some()
-                || literal.expression != ast.get(b).right
-            {
-                return None;
-            }
-        }
-        _ => return None,
-    }
-    let usage = plan.order_uses.get(usize::try_from(input.position).ok()?)?;
-    if !same(&usage.r#ref, input)
-        || !same(&usage.item, &item.r#ref)
-        || usage.source.expression != read
-        || usage.ports.len() != 1
-        || usage.requirement.is_some()
-    {
-        return None;
-    }
-    let mut visible = false;
-    for p in &plan.projections {
-        let Some(e) = usize::try_from(p.expression.position)
-            .ok()
-            .and_then(|i| plan.expressions.get(i))
-        else {
-            continue;
-        };
-        // A projection of an unknown class is no evidence either way: refuse.
-        if _same_order_expression(ast, e.expression(), read).ok()? {
-            visible = true;
-            break;
-        }
-    }
-    if !visible {
-        return None;
-    }
-    Some((op, usage))
-}
-
-/// py: `_project/project_sql_emission_results.py:569`
-/// Require each computed-key leaf to have a visible result-scope port.
-pub fn _computed_order_inputs_visible(
-    ast: &pietto_ast::ast_nodes::Ast,
-    root: &Arc<ProjectSQLOrderExpression>,
-    expressions: &HashMap<&Arc<Ref>, &Arc<ProjectSQLOrderExpression>>,
-    projection: &crate::_project::project_sql_emission_ast::RowBody,
-    plan: &ProjectSQLPlan,
-) -> bool {
-    use crate::_project::project_sql_emission_ast::RowColumn;
-    let mut pending = vec![Some(root)];
-    let mut seen = HashSet::new();
-    while let Some(node) = pending.pop() {
-        let Some(node) = node.filter(|node| seen.insert(Arc::as_ptr(&node.r#ref))) else {
-            return false;
-        };
-        if node.r#use.is_some() {
-            let mut visible = false;
-            for column in &projection.columns {
-                let RowColumn::Value(column) = column else {
-                    continue;
-                };
-                match _same_order_expression(
-                    ast,
-                    plan.expressions[column.expression.position() as usize].expression(),
-                    node.expression,
-                ) {
-                    Ok(false) => (),
-                    Ok(true) => {
-                        visible = true;
-                        break;
-                    }
-                    Err(_) => return false,
-                }
-            }
-            if !visible {
-                return false;
-            }
-            continue;
-        }
-        pending.extend(node.operands.iter().map(|r| expressions.get(r).copied()));
-    }
-    true
-}
-
 /// py: `_project/project_sql_emission_results.py:595`
 /// Realize one definition's result boundaries as its terminal SELECT. `inline`: the definition
 /// is a let with capture lines (never CTEs). `ordinal`: a Collect reads this terminal, so
@@ -1253,6 +1022,7 @@ pub fn build_result_body(
         (Key::Stage(a), Key::Stage(b)) => a == b,
         (Key::ValuesField(a), Key::ValuesField(b)) => Arc::ptr_eq(a, b),
         (Key::SetField(a), Key::SetField(b)) => Arc::ptr_eq(a, b),
+        (Key::OrderKey(a), Key::OrderKey(b)) => a == b,
         _ => false,
     };
     let same_port = |a: &Option<Arc<ProjectSQLPort>>, b: &Option<Arc<ProjectSQLPort>>| match (a, b)
@@ -1488,7 +1258,7 @@ pub fn build_result_body(
                         );
                     };
                     let location = Some(ast.get(item.source.item).span.clone());
-                    if !Arc::ptr_eq(&item.value, &item.expression)
+                    if !(item.projected() || Arc::ptr_eq(&item.value, &item.expression))
                         || hidden.contains(&by_ref(&item.r#ref))
                     {
                         return problem(
@@ -1509,98 +1279,64 @@ pub fn build_result_body(
                             location,
                         );
                     };
-                    let (r#use, port, integer_key) = match root
-                        .r#use
-                        .as_ref()
-                        .filter(|_| root.operands.is_empty())
-                    {
-                        Some(use_ref) => {
-                            if !rows::extended_expressions(&request.family)
-                                && matches!(
-                                    item.source.source,
-                                    pietto_project_core::_project::project_final_outputs::ProjectRelationOrderSource::ProjectModuleSelectFact(_)
-                                )
-                            {
-                                return problem(
-                                    "PIE-B1003",
-                                    "order_expression_not_admitted",
-                                    &item.r#ref,
-                                    location,
-                                );
-                            }
-                            let Some(r#use) = uses.get(&by_ref(use_ref)).filter(|u| {
-                                Arc::ptr_eq(&u.item, &item.r#ref)
-                                    && Arc::ptr_eq(&u.scope, &boundary.r#ref)
-                                    && u.requirement.is_none()
-                                    && u.source.expression == root.expression
-                            }) else {
-                                return problem(
-                                    "PIE-B1001",
-                                    "internal_order_use_inventory_drift",
-                                    &item.r#ref,
-                                    location,
-                                );
-                            };
-                            let Some(port) = bound_port(r#use, &inputs) else {
-                                return problem(
-                                    "PIE-B1001",
-                                    "internal_order_value_port_missing",
-                                    &item.r#ref,
-                                    location,
-                                );
-                            };
-                            (Some((*r#use).clone()), port, None)
-                        }
-                        None => {
-                            let refused = "order_expression_not_admitted";
-                            if !_computed_order_inputs_visible(
-                                ast,
-                                root,
-                                &expressions,
-                                projection,
-                                &plan,
-                            ) {
-                                return problem("PIE-B1003", refused, &item.r#ref, location);
-                            }
-                            let mut matches: Vec<usize> = Vec::new();
-                            for (position, column) in projection.columns.iter().enumerate() {
-                                let RowColumn::Value(column) = column else {
-                                    continue;
-                                };
-                                match _same_order_expression(
-                                    ast,
-                                    plan.expressions[column.expression.position() as usize]
-                                        .expression(),
-                                    item.source.expression,
-                                ) {
-                                    Ok(false) => (),
-                                    Ok(true) => matches.push(position),
-                                    Err(_) => {
-                                        return problem(
-                                            "PIE-B1003",
-                                            refused,
-                                            &item.r#ref,
-                                            location,
-                                        );
-                                    }
-                                }
-                            }
-                            if let [only] = matches[..] {
-                                (None, inputs[only].clone(), None)
-                            } else if matches.is_empty()
-                                && rows::extended_expressions(&request.family)
-                                && !inline
-                                && r#final
-                                && let Some((operation, usage)) = bound_int_key(ast, &plan, item)
-                                && Arc::ptr_eq(&usage.scope, &boundary.r#ref)
-                                && let Some(port) = bound_port(usage, &inputs)
-                            {
-                                (Some(usage.clone()), port, Some(operation))
-                            } else {
-                                return problem("PIE-B1003", refused, &item.r#ref, location);
-                            }
-                        }
+                    let refused = || {
+                        problem(
+                            "PIE-B1003",
+                            "order_expression_not_admitted",
+                            &item.r#ref,
+                            location.clone(),
+                        )
                     };
+                    let missing_port = || {
+                        problem(
+                            "PIE-B1001",
+                            "internal_order_value_port_missing",
+                            &item.r#ref,
+                            location.clone(),
+                        )
+                    };
+                    let (r#use, port) = if item.projected() {
+                        // The projection stage has computed this key.
+                        let Some(port) =
+                            (inputs.iter()).find(|port| Arc::ptr_eq(&port.r#ref, &item.value))
+                        else {
+                            return missing_port();
+                        };
+                        (None, port.clone())
+                    } else {
+                        let Some(use_ref) =
+                            root.r#use.as_ref().filter(|_| root.operands.is_empty())
+                        else {
+                            return refused();
+                        };
+                        let Some(r#use) = uses.get(&by_ref(use_ref)).filter(|u| {
+                            Arc::ptr_eq(&u.item, &item.r#ref)
+                                && Arc::ptr_eq(&u.scope, &boundary.r#ref)
+                                && u.requirement.is_none()
+                                && u.source.expression == root.expression
+                        }) else {
+                            return problem(
+                                "PIE-B1001",
+                                "internal_order_use_inventory_drift",
+                                &item.r#ref,
+                                location,
+                            );
+                        };
+                        let Some(port) = bound_port(r#use, &inputs) else {
+                            return missing_port();
+                        };
+                        (Some((*r#use).clone()), port)
+                    };
+                    // The recovery profile holds a key that is a field or a SELECT item's text.
+                    if !rows::extended_expressions(&request.family)
+                        && (matches!(port.key, Key::OrderKey(_))
+                            || matches!(
+                                item.source.source,
+                                pietto_project_core::_project::project_final_outputs::ProjectRelationOrderSource::ProjectModuleSelectFact(_)
+                            ))
+                    {
+                        return refused();
+                    }
                     let read = origin[&by_ref(&port.r#ref)].1.clone();
                     if group_of(&read).is_some() {
                         return problem(
@@ -1626,11 +1362,10 @@ pub fn build_result_body(
                         );
                     }
                     let tag = {
-                        use pietto_semantic::semantic::model::{TypeKind, ValueTypeKind};
-                        let value_type = &item.source.value_type;
-                        (value_type.kind == ValueTypeKind::Known
-                            && value_type.resolved_type.kind == TypeKind::Builtin)
-                            .then_some(value_type.resolved_type.name.as_str())
+                        use pietto_semantic::semantic::model::ValueTypeKind;
+                        Some(&item.source.value_type)
+                            .filter(|value_type| value_type.kind == ValueTypeKind::Known)
+                            .and_then(|value_type| enums::value_tag(&value_type.resolved_type))
                     };
                     if !order_admitted(&request.family, read.realization())
                         || tag != Some(read.realization().tag.as_str())
@@ -1643,7 +1378,6 @@ pub fn build_result_body(
                         );
                     }
                     realized.push(Arc::new(ResultOrderItem {
-                        integer_key,
                         position: position as i64,
                         item: (*item).clone().into(),
                         expression: (*root).clone().into(),
@@ -1651,7 +1385,7 @@ pub fn build_result_body(
                         port: PortObject::Result(port),
                         read,
                         direction: direction.to_owned(),
-                        nulls: None,
+                        nulls: ast.get(item.source.item).null_order(),
                         carrier: carrier.to_owned(),
                     }));
                 }
@@ -1781,6 +1515,10 @@ pub fn build_result_body(
             column.position = position as i64;
             column.name = label.clone();
             column.terminal = port.r#ref.clone().into();
+            if distinct.is_some() {
+                let shown = column.realization.as_ref();
+                column.realization = shown.map(rows::binary_realization);
+            }
             Arc::new(column)
         };
         let symbol = SQLSymbol::new(position as i64 + 1, export.r#ref.clone(), label.as_str());
@@ -2072,7 +1810,7 @@ pub fn requirement_evidence(
                         ("carrier", str_value(&item.carrier)),
                         ("position", int_value(item.position)),
                         ("direction", str_value(&item.direction)),
-                        ("nulls", str_value(NULL_POSTURE)),
+                        ("nulls", str_value(item.nulls.value())),
                         ("value_port", at(item.port.r#ref())),
                         ("expression", at(&item.expression.project().r#ref)),
                     ]);
@@ -2289,14 +2027,17 @@ pub fn build_compiled_result_body(
                 }
                 _ => return fail("COMPILED_ORDER_DOMAIN"),
             };
+            let Some(nulls) =
+                super::project_sql_emission_windows::compiled_nulls(item(described, 2)?)
+            else {
+                return fail("COMPILED_ORDER_DOMAIN");
+            };
             let realization =
                 (read.realization.as_ref()).ok_or(SchemaError::Python("AttributeError"))?;
             if !order_admitted(&request.family, realization) {
                 return fail("COMPILED_ORDER_DOMAIN");
             }
-            let integer_key = compiled_order_key(described)?;
-            if integer_key.is_some() && (realization.tag != "Int" || distinct.is_some() || !r#final)
-            {
+            if described.tuple().is_none_or(|record| record.len() != 3) {
                 return fail("COMPILED_ORDER_DOMAIN");
             }
             let order_item = boundary("result_order_item", position, None);
@@ -2308,7 +2049,6 @@ pub fn build_compiled_result_body(
                 .and_then(|address| plan.ports.get(address))
                 .ok_or(SchemaError::Python("KeyError"))?;
             ordered.push(Arc::new(ResultOrderItem {
-                integer_key,
                 position,
                 item: OrCompiled::Compiled(order_item),
                 expression: OrCompiled::Compiled(expression),
@@ -2316,7 +2056,7 @@ pub fn build_compiled_result_body(
                 port: PortObject::Compiled(port.clone()),
                 read: read.clone(),
                 direction: direction.clone(),
-                nulls: None,
+                nulls,
                 carrier: COMPLETED.to_owned(),
             }));
         }

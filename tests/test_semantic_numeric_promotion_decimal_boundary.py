@@ -37,7 +37,8 @@ def test_semantic_numeric_promotion_matrix_is_locked() -> None:
         "    from orders\n"
         "    select:\n"
         "        int_literal = 1\n"
-        "        float_literal = 1.5\n"
+        "        decimal_literal = 1.5\n"
+        "        float_literal = Float(1.5)\n"
         "        plus_amount = +amount\n"
         "        minus_weight = -weight\n"
         "        int_total = amount + tax\n"
@@ -55,18 +56,19 @@ def test_semantic_numeric_promotion_matrix_is_locked() -> None:
     assert error_codes(source) == []
     expected = {
         "int_literal": ("Int", "non_null", "literal"),
+        "decimal_literal": ("Decimal", "non_null", "literal"),
         "float_literal": ("Float", "non_null", "literal"),
         "plus_amount": ("Int", "non_null", "bounded_expression"),
         "minus_weight": ("Float", "nullable", "bounded_expression"),
-        "int_total": ("Int", "unknown", "bounded_expression"),
-        "int_delta": ("Int", "unknown", "bounded_expression"),
-        "int_product": ("Int", "unknown", "bounded_expression"),
-        "mixed_total": ("Float", "unknown", "bounded_expression"),
-        "mixed_product": ("Float", "unknown", "bounded_expression"),
-        "float_total": ("Float", "unknown", "bounded_expression"),
-        "decimal_total": ("Decimal", "unknown", "bounded_expression"),
-        "decimal_delta": ("Decimal", "unknown", "bounded_expression"),
-        "modulo": ("Int", "unknown", "bounded_expression"),
+        "int_total": ("Int", "non_null", "bounded_expression"),
+        "int_delta": ("Int", "non_null", "bounded_expression"),
+        "int_product": ("Int", "non_null", "bounded_expression"),
+        "mixed_total": ("Float", "non_null", "bounded_expression"),
+        "mixed_product": ("Float", "non_null", "bounded_expression"),
+        "float_total": ("Float", "nullable", "bounded_expression"),
+        "decimal_total": ("Decimal", "nullable", "bounded_expression"),
+        "decimal_delta": ("Decimal", "nullable", "bounded_expression"),
+        "modulo": ("Int", "nullable", "bounded_expression"),
     }
     fields = {field["name"]: field for field in relation["output_schema"]["fields"]}
     projections = {item["name"]: item for item in relation["projections"]}
@@ -104,20 +106,27 @@ def test_decimal_and_unsupported_numeric_boundaries_fail_closed(
         "value = price / discount",
         "value = price / amount",
         "value = amount / price",
-        "value = price / score",
-        "value = score / price",
+        "value = price % amount",
     ],
 )
-def test_decimal_division_remains_deferred_unknown_without_new_diagnostic(
-    projection: str,
-) -> None:
+def test_decimal_division_is_a_decimal(projection: str) -> None:
     source = _projected_source("postgres.table", projection)
     relation = _explained(source, "projected")
     (field,) = relation["output_schema"]["fields"]
 
-    assert diagnostics(source) == ()
-    assert field["type"]["status"] == "unknown"
-    assert field["nullability"] == "unknown"
+    warned = ["PIE-S2114"] if "/" in projection else []
+    assert [code for code, *_ in diagnostics(source)] == warned
+    _assert_semantic_type(field, "Decimal", "nullable")
+    assert value_facts(source, "projected", "value").kind == "known"
+
+
+@pytest.mark.parametrize(
+    "projection", ["value = price / score", "value = score / price"]
+)
+def test_decimal_division_by_a_float_is_refused(projection: str) -> None:
+    source = _projected_source("postgres.table", projection)
+
+    assert error_codes(source) == ["PIE-S2105"]
     assert value_facts(source, "projected", "value").kind == "unknown"
 
 
@@ -157,9 +166,11 @@ def test_postgres_and_private_mysql_sql_for_accepted_expressions_is_stable() -> 
                 '"price" + "discount" AS "decimal_total"',
                 '"price" - "discount" AS "decimal_delta"',
                 'CAST("amount" AS bigint) % "tax" AS "modulo"',
-                'CAST(SUM(CAST((CAST("amount" AS bigint) + 1) AS pg_catalog.int8)) AS pg_catalog.int8) AS "literal_total"',
-                'SUM(("score" * 2) + 0.0) / COUNT(("score" * 2)) AS "literal_average"',
-                'SUM(("price" + "discount")) AS "decimal_total"',
+                'COALESCE(CAST(SUM(CAST((CAST("amount" AS bigint) + 1) AS pg_catalog.int8)) AS pg_catalog.int8), 0) AS "literal_total"',
+                "SUM((\"score\" * CAST('2.0' AS pg_catalog.float8)) + 0.0) / "
+                "COUNT((\"score\" * CAST('2.0' AS pg_catalog.float8))) AS "
+                '"literal_average"',
+                'COALESCE(SUM(("price" + "discount")), 0) AS "decimal_total"',
                 'AVG(("price" - "discount")) AS "decimal_average"',
             ),
         ),
@@ -172,9 +183,9 @@ def test_postgres_and_private_mysql_sql_for_accepted_expressions_is_stable() -> 
                 "`price` + `discount` AS `decimal_total`",
                 "`price` - `discount` AS `decimal_delta`",
                 "`amount` % `tax` END AS `modulo`",
-                "SUM((`amount` + 1)) AS `literal_total`",
-                "CASE WHEN ABS(SUM((`score` * 2))) < 1e300 THEN SUM((`score` * 2)) + 0e0 ELSE SUM((`score` * 2) * 0.5e0) * 2e0 END / COUNT((`score` * 2)) AS `literal_average`",
-                "SUM((`price` + `discount`)) AS `decimal_total`",
+                "COALESCE(SUM((`amount` + 1)), 0) AS `literal_total`",
+                "CASE WHEN ABS(SUM((`score` * 2.0e0))) < 1e300 THEN SUM((`score` * 2.0e0)) + 0e0 ELSE SUM((`score` * 2.0e0) * 0.5e0) * 2e0 END / COUNT((`score` * 2.0e0)) AS `literal_average`",
+                "COALESCE(SUM((`price` + `discount`)), 0) AS `decimal_total`",
                 "AVG((`price` - `discount`)) AS `decimal_average`",
             ),
         ),
@@ -219,7 +230,8 @@ def test_sum_avg_numeric_expression_boundaries_are_locked() -> None:
         ("literal_total", "Int"),
         ("literal_average", "Float"),
     ):
-        _assert_semantic_type(fields[name], expected_type, "nullable")
+        nullability = "non_null" if name.endswith("total") else "nullable"
+        _assert_semantic_type(fields[name], expected_type, nullability)
 
     (sql,) = emitted_sql(
         _aggregate_source(
@@ -241,7 +253,6 @@ def test_sum_avg_numeric_expression_boundaries_are_locked() -> None:
         "value = avg(1)",
         "value = sum(1 + 2)",
         "value = avg(1.5 * 2)",
-        "value = sum(price + 1)",
         "value = sum(price + score)",
         "value = sum(amount / tax)",
         "value = sum(amount % tax)",
@@ -259,7 +270,7 @@ def test_unsupported_sum_avg_literal_and_expression_boundaries_fail_closed(
     assert run_json("emit-sql", source, "--dialect", "postgres")["artifacts"] == []
 
 
-def test_decimal_value_facts_keep_logical_types_and_deferred_operators() -> None:
+def test_decimal_value_facts_keep_logical_types() -> None:
     source = (
         "shape PricedOrder:\n"
         "    price: Decimal(12, 2)\n"
@@ -281,9 +292,10 @@ def test_decimal_value_facts_keep_logical_types_and_deferred_operators() -> None
     assert "Decimal(12, 2)" not in str(metadata)
 
     divided, division_diagnostics = expression_facts("price / price")
-    assert divided.kind == "unknown"
-    assert divided.nullability == "unknown"
-    assert division_diagnostics == ()
+    assert divided.kind == "known"
+    assert divided.resolved_type.name == "Decimal"
+    assert divided.nullability == "nullable"
+    assert [code for code, *_ in division_diagnostics] == ["PIE-S2114"]
     unary, unary_diagnostics = expression_facts("+price")
     assert unary.kind == "known"
     assert unary.resolved_type.name == "Decimal"

@@ -10,7 +10,6 @@ import pytest
 
 import _pietto_semantic_public as single_file
 from _pietto_semantic_relationship_rows import MODULES, ROWS
-from _pietto_sql_emission import SINGLE_FILE
 
 import pietto.cli as cli
 
@@ -138,7 +137,7 @@ def test_explicit_project_cli_shares_the_comparison_family_check(
         (
             "    select:\n        id\n        c = Float(None)\n",
             "main.pietto:9:13 PIE-S2105 error: Invalid cast from null to Float: "
-            "only Int-to-Float conversion is supported\n",
+            "Float takes an Int or a Decimal\n",
         ),
     ],
     ids=(
@@ -177,9 +176,8 @@ _LIKE_PATTERN = (
     "that does not end in the escape character ! (write !! for a literal !)\n"
 )
 _UNAVAILABLE = (
-    "main.pietto:5:1 PIE-S2333 error: Project relation semantic completion is "
-    "unavailable: result; a None output has no type in a project: select a typed "
-    "value that may be None instead, such as `x if test else None` with a typed "
+    "PIE-S2333 error: A None output has no type in a project: "
+    "select a typed value that may be None instead, such as `x if test else None` with a typed "
     "`x`, or a field of a typed VALUES let\n"
 )
 
@@ -189,11 +187,11 @@ _UNAVAILABLE = (
     [
         (
             "\n    let n = None\n    select:\n        id\n        f = n\n",
-            _UNAVAILABLE,
+            "main.pietto:11:13 " + _UNAVAILABLE,
         ),
         (
             "\n    let n = None\n    select:\n        id\n        n\n",
-            _UNAVAILABLE,
+            "main.pietto:11:9 " + _UNAVAILABLE,
         ),
         (
             '\n    let m = name like "a!"\n    select:\n        id\n        mm = m\n',
@@ -216,7 +214,7 @@ _UNAVAILABLE = (
             "        id\n"
             "        cc = c\n",
             "main.pietto:9:13 PIE-S2105 error: Invalid cast from null to Float: "
-            "only Int-to-Float conversion is supported\n",
+            "Float takes an Int or a Decimal\n",
         ),
         (
             "\n"
@@ -351,25 +349,74 @@ def test_explicit_project_order_keys_follow_the_name_rule_after_select(
         "another name\n"
     )
 
-    # Before: both `kind` keys silently sorted by the input field, and `who`
-    # after a JOIN said an ORDER BY key cannot name a SELECT output. A key that
-    # names only an output passes without JOIN inputs; project SQL does not yet
-    # order by one.
+    # Before: both `kind` keys silently sorted by the input field. A key that
+    # names only an output reads it, with JOIN inputs too.
     assert cli.main(["check", "--project", str(root)]) == 1
     text = capsys.readouterr()
     assert text.out == ""
-    assert text.err == (
-        f"main.pietto:18:14 {ambiguous}"
-        "main.pietto:23:14 PIE-S2102 error: Unknown field: who; a project relation "
-        "with JOIN inputs cannot order by a SELECT output yet (compute it in an "
-        "earlier query, or in a `let` block where it reads a header parameter, and order "
-        "by it in a query that reads that one with `from`)\n"
-        f"main.pietto:28:14 {ambiguous}"
+    assert text.err == (f"main.pietto:18:14 {ambiguous}main.pietto:28:14 {ambiguous}")
+
+
+@pytest.mark.parametrize("joined", (False, True), ids=("one", "joined"))
+@pytest.mark.parametrize(
+    ("output", "read", "problem"),
+    [
+        ("day = r.kind", "day", None),
+        ("day = short", "day", None),
+        # The name of an output that shows the same input field.
+        ("kind = r.kind", "kind", None),
+        ("kind = short", "kind", None),
+        ("day = lower(r.kind)", "day", None),
+        ("other = r.kind", "day", "Unknown"),
+        ("kind = r.note", "kind", "Ambiguous"),
+        ("kind = lower(r.kind)", "kind", "Ambiguous"),
+    ],
+)
+def test_explicit_project_qualify_reads_a_plain_output_by_its_name(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    joined: bool,
+    output: str,
+    read: str,
+    problem: str | None,
+) -> None:
+    """QUALIFY reads an output, computed or not, by its name, which is ambiguous
+    where an input field of that name has another value."""
+    prefix = "events." if joined else ""
+    join = "    inner join sides on events.id == sides.side\n" if joined else ""
+    root = _project(
+        tmp_path / "qualify-names",
+        "shape EventRow:\n    id: Int\n    kind: Text\n    note: Text\n"
+        "    event_key = unique(id)\n"
+        "shape SideRow:\n    side: Int\n    side_key = unique(side)\n"
+        'source events: EventRow = postgres.table("events")\n'
+        'source sides: SideRow = postgres.table("sides")\n'
+        f"query q:\n    from events\n{join}    let short = {prefix}kind\n    select:\n"
+        f"        {output.replace('r.', prefix)}\n"
+        f"        n = row_number() window(order by {prefix}id)\n"
+        f'    qualify n == 1 and {read} == "a"\n',
     )
+
+    assert cli.main(["check", "--project", str(root)]) == (problem is not None)
+    text = capsys.readouterr().err
+    if problem is None:
+        assert text == ""
+    else:
+        way = "; write the input before a field, or give the output a name that no field has"
+        way = way if problem == "Ambiguous" else ""
+        assert f"PIE-S2332 error: {problem} QUALIFY reference: {read}{way}\n" in text
+        assert text.count("error: ") == 1
+
+    # A single file reads the name of an unchanged field alike, and refuses another value.
+    if read == "kind":
+        assert cli.main(["check", str(root / "main.pietto")]) == (problem is not None)
+        text = capsys.readouterr().err
+        assert ("PIE-S2102 error: Ambiguous field: kind is both" in text) == bool(
+            problem
+        )
 
 
 _SPEC_JOIN = "    let p = oth\n\n    inner join p on src.id == p.ref\n"
-_UNSUPPORTED_WINDOW = "PIE-S2103 error: Unsupported window computation for function"
 
 
 def test_explicit_project_window_specification_read_of_a_computed_let(
@@ -377,10 +424,9 @@ def test_explicit_project_window_specification_read_of_a_computed_let(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """A PARTITION BY or ORDER BY name of a scalar `let` binding whose value is
-    computed from input fields reads that value without JOIN inputs, selected
-    (`plain`) and in QUALIFY (`hidden`); with JOIN inputs and grouped it is
-    refused as that value written in its place is, at the window call; a
-    binding that names a field stays a field (`alias`)."""
+    computed from input fields reads that value, selected (`plain`) and in
+    QUALIFY (`hidden`), with JOIN inputs and grouped; a binding that names a
+    field stays a field (`alias`)."""
 
     root = _project(
         tmp_path / "windows",
@@ -404,7 +450,7 @@ table plain:
         id
         r = first_value(u) window(
             order by
-                k)
+                k, id)
 table joined:
     from src
 """
@@ -428,7 +474,7 @@ table alias:
         id = src.id
         r = first_value(src.u) window(
             order by
-                k)
+                k, src.id, p.oid)
 query grouped:
     from src
 
@@ -450,7 +496,7 @@ query hidden:
     qualify:
         row_number() window(
             order by
-                k
+                k, id
         ) <= 3
 query hidden_joined:
     from src
@@ -463,32 +509,24 @@ query hidden_joined:
     qualify:
         row_number() window(
             order by
-                k
+                k, src.id, p.oid
         ) <= 3
 query inline:
     from src
     select:
         id
-        r = row_number() window(order by lower(t))
+        r = row_number() window(order by lower(t), id)
 query inline_hidden:
     from src
     select:
         id
-    qualify row_number() window(order by lower(t)) <= 3
+    qualify row_number() window(order by lower(t), id) <= 3
 """,
     )
 
     # The inline row keys are valid in SELECT and QUALIFY.
-    assert cli.main(["check", "--project", str(root)]) == 1
-    text = capsys.readouterr()
-    assert text.out == ""
-    order = "window order expression must be a direct field"
-    assert text.err == (
-        f"main.pietto:31:13 {_UNSUPPORTED_WINDOW} first_value: window partition "
-        "expression must be a direct field\n"
-        f"main.pietto:57:13 {_UNSUPPORTED_WINDOW} rank: {order}\n"
-        f"main.pietto:81:9 {_UNSUPPORTED_WINDOW} row_number: {order}\n"
-    )
+    assert cli.main(["check", "--project", str(root)]) == 0
+    assert capsys.readouterr().err == ""
 
 
 _NEVER_TRUE = "comparison with null is never true"
@@ -649,6 +687,7 @@ def _public_facts(items: object) -> list[tuple[object, ...]]:
 _CHAIN_HEAD = (
     "shape Item:\n"
     "    id: Int\n"
+    "    id_key = unique(id)\n"
     'source a: Item = postgres.table("a")\n'
     'source b: Item = postgres.table("b")\n'
     "def dbl(v: Int) -> Int | None: return v + v\n"
@@ -665,7 +704,7 @@ CHAIN_CHECKS = {
     "join_on": ("    inner join b on a.id < b.id < 10\n" + _SELECT_A, []),
     "qualify": (_QUALIFY + "0 < row_number() window(order by a.id) < 3\n", []),
     "join_qualify": (
-        _CROSS + _QUALIFY + "0 < row_number() window(order by a.id) < 3\n",
+        _CROSS + _QUALIFY + "0 < row_number() window(order by a.id, b.id) < 3\n",
         [],
     ),
     "any_operand": (
@@ -676,7 +715,7 @@ CHAIN_CHECKS = {
     # An error in an inner operand is reported once, before analysis too.
     "unknown_operand": (
         _CROSS + "    select x = 0 < a.id < nope < 10\n",
-        [("PIE-S2102", "error", "Unknown field: nope", 9, 27)],
+        [("PIE-S2102", "error", "Unknown field: nope", 10, 27)],
     ),
     "def_call_check": (
         "    select x = 0 < dbl(1, 2) < 10\n",
@@ -685,14 +724,14 @@ CHAIN_CHECKS = {
                 "PIE-S2395",
                 "error",
                 "Invalid arguments for def dbl: expected 1, got 2",
-                8,
+                9,
                 20,
             )
         ],
     ),
     "any_check": (
         _QUALIFY + "False == any(z.id > 0 for z in b) == True\n",
-        [("PIE-S2334", "error", "ANY is not supported in this context", 11, 18)],
+        [("PIE-S2334", "error", "ANY is not supported in this context", 12, 18)],
     ),
 }
 
@@ -797,7 +836,6 @@ def test_project_and_single_file_checks_refuse_frame_offsets_alike(
 ) -> None:
     # Both checks reject invalid ROWS, GROUPS and RANGE offsets in selected,
     # JOIN and QUALIFY windows; before, the project passed ROWS and GROUPS.
-    # A well-typed RANGE offset also gives the single-file emission warning.
     root = _project(
         tmp_path / "frame-offsets",
         "shape Order:\n"
@@ -887,30 +925,15 @@ def test_project_and_single_file_checks_refuse_frame_offsets_alike(
             ("RANGE", 59, 18),
         )
     ]
-    assert single_file == [
-        *refusals[:2],
-        (
-            "PIE-S2385",
-            "warning",
-            "Single-file SQL emission is unavailable because this RANGE window "
-            "frame has an offset; this warning does not change check's exit "
-            "status, but emit-sql will refuse this relation.",
-            24,
-            13,
-        ),
-        *refusals[2:],
-    ]
-    assert project == refusals
+    assert single_file == project == refusals
 
 
 def test_project_and_single_file_checks_refuse_decimal_quotient_uses_alike(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    # Before: a single file passed every query, and the project passed
-    # `where a / 2` and gave a bare PIE-S2333 for the SELECT uses. A quotient
-    # with a Decimal operand has no type yet but is a number, so a use that
-    # takes no number is refused alike, and a use beside numbers passes.
+    # A quotient with a Decimal operand is a Decimal, so a use that takes no
+    # number is refused alike, and a use beside exact numbers passes.
     root = _project(
         tmp_path / "decimal-quotient",
         "shape Row:\n"
@@ -941,7 +964,7 @@ def test_project_and_single_file_checks_refuse_decimal_quotient_uses_alike(
         '        z = coalesce("x", a / 2, None)\n'
         "query accepted:\n"
         "    from rows\n"
-        "    where a / 2 > 1 and (a / 2) % 2.5 > 0\n"
+        "    where a / 2 > 1 and (a / 2) % 3 > 0\n"
         "    select:\n"
         "        id\n",
     )
@@ -950,21 +973,29 @@ def test_project_and_single_file_checks_refuse_decimal_quotient_uses_alike(
     project = _public_facts(_read_json(capsys)["diagnostics"])
     assert cli.main(["check", str(root / "main.pietto"), "--format", "json"]) == 1
     single_file = _public_facts(_read_json(capsys)["diagnostics"])
-    where = "Expected Bool expression in where clause"
+    where = "Expected Bool expression in where clause; a condition is a test: write `{} != 0`"
     operands = "Invalid operands for operator {}: expected {} operands"
     expected = [
-        ("PIE-S2202", "error", where, 7, 11),
-        ("PIE-S2202", "error", where, 14, 11),
+        ("PIE-S2202", "error", where.format("x"), 7, 11),
+        ("PIE-S2202", "error", where.format("q"), 14, 11),
         ("PIE-S2105", "error", operands.format("-", "numeric"), 21, 13),
         (
             "PIE-S2104",
             "error",
             "Invalid argument type for function lower at position 1: "
-            "expected Text, got numeric",
+            "expected Text, got Decimal",
             22,
             13,
         ),
-        ("PIE-S2105", "error", operands.format("==", "comparable"), 23, 13),
+        (
+            "PIE-S2105",
+            "error",
+            operands.format("==", "comparable")
+            + ", got Decimal and Text; compare a number with a number, such as an "
+            "unquoted literal",
+            23,
+            13,
+        ),
         (
             "PIE-S2105",
             "error",
@@ -1274,9 +1305,8 @@ def test_table_and_query_row_arguments_check_as_in_a_single_file(
         # A project refuses the repeated rows at the relation, as it does
         # for the same `on` written out.
         assert lines == [
-            "main.pietto:31:1 PIE-S2333 error: Project relation semantic "
-            "completion is unavailable: result (an aggregate may read rows "
-            "repeated by JOIN s; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it)"
+            "main.pietto:36:59 PIE-S2333 error: An aggregate may read rows "
+            "repeated by JOIN s; two-level route: group a first query by a unique key of each input the aggregate reads and by every other field that query selects, select an aggregate such as `count()` in it too, then aggregate in a second query that reads `from` it; to add a value once for each joined row instead, select `lines = count()` in that first query and sum the value times `lines`"
         ]
     else:
         assert lines == [
@@ -1306,11 +1336,7 @@ def test_table_and_query_rows_bind_across_modules(
     ]
 
 
-def test_a_project_names_a_decimal_quotient_that_leaves_its_relation_untyped(
-    tmp_path: Path,
-) -> None:
-    """The way that the message names emits the target's own division as a single file:
-    the same source, or the quotient of aggregates written in a later query."""
+def test_a_project_types_a_decimal_quotient(tmp_path: Path) -> None:
     head = (
         "shape Row:\n"
         "    id: Int\n"
@@ -1318,84 +1344,30 @@ def test_a_project_names_a_decimal_quotient_that_leaves_its_relation_untyped(
         "    b: Decimal(10, 2)\n"
         'source rows: Row = postgres.table("app.rows")\n'
     )
-    fields = "query ratio:\n    from rows\n    select id, r = a / b\n"
     grouped = "    from rows\n    group by id\n    select id, "
-    quotient = f"query ratio:\n{grouped}r = sum(a) / sum(b)\n"
-    staged = (
-        f"query sums:\n{grouped}s = sum(a), t = sum(b)\n"
-        "query ratio:\n    from sums\n    select id, r = s / t\n"
-    )
-    # Over JOIN rows a field is read through its input or by its name alone.
     joined = (
         "query other:\n    from rows\n    select other_id = id, c = b\n"
         "query ratio:\n    from rows\n    let o = other\n"
         "    left join o on rows.id == o.other_id\n    select id = rows.id, r = {}\n"
     )
-    through, alone = joined.format("rows.a / o.c"), joined.format("a / c")
-    step = (
-        "select the aggregates in one query, divide them in another that reads it, and "
-    )
-    for number, (source, first, way, division) in enumerate(
+    for number, (source, digits) in enumerate(
         (
-            (fields, "", fields, '"a" / "b"'),
-            (quotient, step, staged, '"s" / "t"'),
-            (through, "", through, '"rows"."a" / "o"."c"'),
-            (alone, "", alone, '"rows"."a" / "o"."c"'),
+            ("query ratio:\n    from rows\n    select id, r = a / b\n", "22, 12"),
+            (f"query ratio:\n{grouped}r = sum(a) / sum(b)\n", "38, 12"),
+            (
+                f"query sums:\n{grouped}s = sum(a), t = sum(b)\n"
+                "query ratio:\n    from sums\n    select id, r = s / t\n",
+                "38, 12",
+            ),
+            # Over JOIN rows a field is read through its input or by its name alone.
+            (joined.format("rows.a / o.c"), "22, 12"),
+            (joined.format("a / c"), "22, 12"),
         )
     ):
         root = _project(tmp_path / f"decimal-division{number}", head + source)
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            assert cli.main(["check", "--project", str(root), "--format", "json"]) == 1
-        assert [
-            (d["code"], d["message"]) for d in json.loads(out.getvalue())["diagnostics"]
-        ] == [
-            (
-                "PIE-S2333",
-                "Project relation semantic completion is unavailable: ratio; a `/` that "
-                "reads a Decimal has no result type in a project; for the target's own "
-                f"division, {first}{SINGLE_FILE}",
-            )
-        ]
-        assert division in single_file.sql(head + way)["ratio"]
-    # A single file refuses the quotient of two aggregates in one item too.
-    assert single_file.run("emit-sql", head + quotient, "--dialect", "postgres")[0] == 1
-
-
-@pytest.mark.parametrize(
-    ("value", "other"),
-    (
-        ("c", "`v`, Decimal(12, 2)"),
-        (
-            "c + 1",
-            "`v`, a computed Decimal, whose digits a set operation does not read",
-        ),
-    ),
-)
-def test_a_set_operand_type_refusal_names_both_types(
-    tmp_path: Path, value: str, other: str
-) -> None:
-    root = _project(
-        tmp_path / "set-decimals",
-        "shape Row:\n"
-        "    id: Int\n"
-        "    a: Decimal(10, 2)\n"
-        "    c: Decimal(12, 2)\n"
-        'source rows: Row = postgres.table("app.rows")\n'
-        "query left:\n    from rows\n    select id, v = a\n"
-        f"query right:\n    from rows\n    select id, v = {value}\n"
-        "query both:\n    union all left, right\n",
-    )
-    out = io.StringIO()
-    with contextlib.redirect_stdout(out):
-        assert cli.main(["check", "--project", str(root), "--format", "json"]) == 1
-    assert [
-        (d["code"], d["message"]) for d in json.loads(out.getvalue())["diagnostics"]
-    ] == [
-        (
-            "PIE-S2343",
-            "Set operand 2, field 2 requires exact compatible types and validated "
-            "identical Decimal precision/scale; operand 1 has `v`, Decimal(10, 2), "
-            f"and this one {other}.",
-        )
-    ]
+            code = cli.main(["check", "--project", str(root), "--format", "json"])
+        assert (code, json.loads(out.getvalue())["diagnostics"]) == (0, [])
+        single = single_file.sql(head + source)["ratio"]
+        assert f' AS pg_catalog.numeric({digits})) AS "r"' in single

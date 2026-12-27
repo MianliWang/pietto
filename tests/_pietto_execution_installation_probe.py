@@ -20,7 +20,7 @@ PREFIX = "pietto-phase68-slice18-"
 # The exact CPython 3.13 Linux x86-64 artifact of each selected distribution.
 WHEELHOUSE = {
     "antlr4-python3-runtime": "antlr4_python3_runtime-4.13.2-py3-none-any.whl",
-    "pyarrow": "pyarrow-26.0.1-cp313-cp313-manylinux_2_28_x86_64.whl",
+    "pyarrow": "pyarrow-27.0.0-cp313-cp313-manylinux_2_28_x86_64.whl",
     "psycopg": "psycopg-3.3.10-py3-none-any.whl",
     "psycopg-binary": "psycopg_binary-3.3.10-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
     "mysql-connector-python": "mysql_connector_python-26.10.0-cp313-cp313-manylinux_2_28_x86_64.whl",

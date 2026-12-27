@@ -3,11 +3,11 @@
 //! reported them. The tests `not_null`, `unique` and `relationships` of the manifest become facts
 //! that the database does not enforce, and the review names each as a promise.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use pyvalue::json::{Key, Value};
 
-use crate::draft::{DraftError, Item};
+use crate::draft::{DraftError, Item, find, same_name};
 use crate::dump::{MAX_MEMBERS, MAX_RELATIONS, named_type, not_admitted};
 use crate::lex::{Lexer, Token};
 use crate::snapshot::{
@@ -70,12 +70,27 @@ fn depends<'v>(node: &'v Value, on: &str) -> Vec<&'v str> {
 ///
 /// # Errors
 /// `draft_input_not_admitted` for anything but one manifest and one catalog of the release, of
-/// one project and of `dialect`'s adapter.
+/// one project and of `dialect`'s adapter, and `draft_input_mismatch` where the catalog lists a
+/// relation of another name than the manifest's.
 pub fn read_artifacts(files: &[(String, Vec<u8>)], dialect: &str) -> Result<Snapshot, DraftError> {
+    read(files, dialect, None).map(|artifacts| artifacts.snapshot)
+}
+
+/// The artifacts among `files`, as [`read_artifacts`] reads them. What `known`, a snapshot or a
+/// dump of the same database, states of a relation takes the place of the catalog's entry, which
+/// has no collation, no NOT NULL and no key.
+///
+/// # Errors
+/// As [`read_artifacts`], and `draft_input_mismatch` where `known` has other columns.
+pub fn read(
+    files: &[(String, Vec<u8>)],
+    dialect: &str,
+    known: Option<Snapshot>,
+) -> Result<Artifacts, DraftError> {
     if dialect == "sqlite" {
         return Err(not_admitted(
-            "A dbt catalog does not state whether a SQLite table is STRICT; name a catalog \
-             snapshot or a schema dump.",
+            "A dbt catalog does not state the indexes and the generated columns of a SQLite \
+             table; name a catalog snapshot or a schema dump.",
         ));
     }
     let (mut manifest, mut catalog) = (None, None);
@@ -130,34 +145,72 @@ pub fn read_artifacts(files: &[(String, Vec<u8>)], dialect: &str) -> Result<Snap
     }
     let mut reader = Reader {
         dialect,
+        own: own_macros(&manifest, dialect),
         relations: BTreeMap::new(),
         ids: HashMap::new(),
+        inline: HashSet::new(),
     };
     for part in ["nodes", "sources"] {
         let known: HashMap<&str, &Value> = members(get(&manifest, part)).collect();
         for (id, entry) in members(get(&catalog, part)) {
-            if !known.contains_key(id) {
+            let Some(node) = known.get(id) else {
                 return Err(not_admitted(format!(
                     "The dbt catalog lists {id}, which the manifest does not; write both with one \
                      `dbt docs generate`."
                 )));
-            }
+            };
             reader.relation(id, entry)?;
+            named_alike(id, node, get(entry, "metadata"), dialect)?;
         }
+    }
+    let mut server = Vec::new();
+    let mut stated = Vec::new();
+    let mut model_columns = BTreeMap::new();
+    if let Some(known) = known {
+        if dialect == "mysql" {
+            model_columns = reader.model_columns(&manifest, &known)?;
+        }
+        for relation in known.relations.into_iter().filter(|r| !r.unstated()) {
+            let name = (relation.namespace.clone(), relation.name.clone());
+            let Some((_, listed)) = reader.relations.get_mut(&name) else {
+                continue;
+            };
+            let names = |r: &Relation| -> Vec<String> {
+                r.columns.iter().map(|c| c.name.clone()).collect()
+            };
+            if names(listed) != names(&relation) {
+                return Err(DraftError {
+                    kind: "draft_input_mismatch",
+                    message: format!(
+                        "The dbt catalog and the --from files give {}.{} other columns.",
+                        name.0, name.1
+                    ),
+                });
+            }
+            *listed = relation;
+        }
+        (server, stated) = (known.server, known.review);
     }
     let mut review = vec![Item::detail(
         "source_null_unproven",
         "a dbt catalog states no constraint: a column without a not_null test is drafted nullable \
          and a key without a unique test is left out",
     )];
-    let mut unread: Vec<&str> = Vec::new();
+    // The tests that no draft states as a promise, and those of them that claim nothing read here.
+    let mut unread: Vec<String> = Vec::new();
+    let mut unclaimed = Vec::new();
     let mut absent: Vec<&str> = Vec::new();
     for part in ["nodes", "sources"] {
         for (id, node) in members(get(&manifest, part)) {
             let related = match text(get(node, "resource_type")) {
                 // An ephemeral model has no relation.
                 Some("model" | "seed" | "snapshot") => {
-                    text(get(get(node, "config"), "materialized")) != Some("ephemeral")
+                    let inline =
+                        text(get(get(node, "config"), "materialized")) == Some("ephemeral");
+                    if inline {
+                        reader.inline.insert(id);
+                    }
+                    !inline
                 }
                 Some("source") => true,
                 _ => false,
@@ -179,20 +232,34 @@ pub fn read_artifacts(files: &[(String, Vec<u8>)], dialect: &str) -> Result<Snap
         ));
     }
     let mut lost: Vec<&str> = Vec::new();
+    let mut tests = Vec::new();
     for (id, node) in members(get(&manifest, "nodes")) {
         if text(get(node, "resource_type")) == Some("test") {
             if depends(node, "nodes")
                 .iter()
                 .any(|on| !reader.ids.contains_key(on))
             {
-                lost.push(text(get(node, "name")).unwrap_or(id));
+                // No draft declares an ephemeral model, but its tests claim something of its query.
+                let name = text(get(node, "name")).unwrap_or(id);
+                lost.push(name);
+                match reader.claim(node) {
+                    Some(test) => tests.push(test),
+                    None => unclaimed.push((name.to_owned(), reader.replaced(node))),
+                }
                 continue;
             }
-            match reader.test(node) {
+            let Some(test) = reader.claim(node) else {
+                let name = text(get(node, "name")).unwrap_or(id).to_owned();
+                unread.push(name.clone());
+                unclaimed.push((name, reader.replaced(node)));
+                continue;
+            };
+            match reader.promise(&test) {
                 Some(Some(item)) => review.push(item),
                 Some(None) => {}
-                None => unread.push(text(get(node, "name")).unwrap_or(id)),
+                None => unread.push(test.name.clone()),
             }
+            tests.push(test);
         }
     }
     if let Some(first) = lost.first() {
@@ -216,25 +283,167 @@ pub fn read_artifacts(files: &[(String, Vec<u8>)], dialect: &str) -> Result<Snap
             ),
         ));
     }
-    Ok(Snapshot {
+    let relations = reader.ids.into_iter();
+    let relations = relations.map(|(id, name)| (id.to_owned(), name)).collect();
+    review.extend(stated);
+    let snapshot = Snapshot {
         dialect: dialect.to_owned(),
-        server: Vec::new(),
+        server,
         relations: reader.relations.into_values().map(|(_, r)| r).collect(),
         review,
+    };
+    Ok(Artifacts {
+        manifest,
+        snapshot,
+        relations,
+        model_columns,
+        tests,
+        unread: unclaimed,
     })
 }
 
-type Name = (String, String);
+/// A relation by its schema and name.
+pub type Name = (String, String);
+
+/// What one of dbt's own generic tests claims of the rows of a column.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Claim {
+    NotNull,
+    /// No two rows share a value; NULLs do not count.
+    Unique,
+    /// Each value but NULL is a value of `field` of the node or source `parent`.
+    Relationships {
+        parent: String,
+        field: String,
+    },
+    /// Each value but NULL is one of `values`, which dbt writes between quotes or as they are.
+    AcceptedValues {
+        values: Vec<Value>,
+        quoted: bool,
+    },
+}
+
+/// A generic test that fails on any row that breaks its claim.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Test {
+    pub name: String,
+    /// The node or source that the test is of.
+    pub on: String,
+    /// The column, as the catalog names it.
+    pub column: String,
+    pub claim: Claim,
+}
+
+/// What the artifacts of one dbt project state.
+#[derive(Debug)]
+pub struct Artifacts {
+    pub manifest: Value,
+    pub snapshot: Snapshot,
+    /// The relation of each node and source that the catalog lists.
+    pub relations: BTreeMap<String, Name>,
+    /// Physical columns of MySQL models missing from the catalog. These do not declare a
+    /// source or turn an unlisted model's tests into promises.
+    pub model_columns: BTreeMap<String, Vec<Column>>,
+    pub tests: Vec<Test>,
+    /// The names of the tests that claim nothing that is read, or of a relation that the catalog
+    /// does not list, each with the macro of dbt that the project replaces where that is why.
+    pub unread: Vec<(String, Option<String>)>,
+}
+
+/// The macros of the project and its packages, but for dbt's and its adapter's, by the name under
+/// which dbt calls them: `test_unique` also of `default__test_unique`. One of them can stand in the
+/// place of dbt's.
+#[must_use]
+pub fn own_macros<'v>(manifest: &'v Value, dialect: &str) -> HashSet<&'v str> {
+    let adapter = format!("dbt_{dialect}");
+    let own = members(get(manifest, "macros")).filter_map(|(id, _)| {
+        let (package, name) = id.strip_prefix("macro.")?.split_once('.')?;
+        let called = name.rsplit_once("__").map_or(name, |(_, called)| called);
+        (package != "dbt" && package != adapter).then_some(called)
+    });
+    own.collect()
+}
+
+/// The macro that runs dbt's own test `kind` and that is one of [`own_macros`]: the test can pass
+/// over a row then.
+#[must_use]
+pub fn replaced(own: &HashSet<&str>, kind: &str, dialect: &str) -> Option<String> {
+    const KINDS: [&str; 4] = ["not_null", "unique", "relationships", "accepted_values"];
+    let parts = [
+        format!("test_{kind}"),
+        format!("materialization_test_{dialect}"),
+        "materialization_test_default".to_owned(),
+        "get_test_sql".to_owned(),
+        "get_where_subquery".to_owned(),
+    ];
+    let mut parts = parts.into_iter().filter(|_| KINDS.contains(&kind));
+    parts.find(|name| own.contains(name.as_str()))
+}
 
 struct Reader<'a> {
     dialect: &'a str,
+    /// [`own_macros`].
+    own: HashSet<&'a str>,
     /// Each relation with its database.
     relations: BTreeMap<Name, (String, Relation)>,
     /// The relation of a dbt node or source.
     ids: HashMap<&'a str, Name>,
+    /// The ephemeral models, whose columns the catalog does not list.
+    inline: HashSet<&'a str>,
 }
 
 impl<'a> Reader<'a> {
+    /// Only the stored relation can hide a model output from a reader's star.
+    fn model_columns(
+        &self,
+        manifest: &Value,
+        known: &Snapshot,
+    ) -> Result<BTreeMap<String, Vec<Column>>, DraftError> {
+        let mut columns = BTreeMap::new();
+        let mut seen = HashSet::new();
+        for (id, node) in members(get(manifest, "nodes")) {
+            if self.ids.contains_key(id)
+                || text(get(node, "resource_type")) != Some("model")
+                || text(get(get(node, "config"), "materialized")) == Some("ephemeral")
+            {
+                continue;
+            }
+            let mismatch = || DraftError {
+                kind: "draft_input_mismatch",
+                message: format!("The dbt model {id} does not identify one MySQL relation."),
+            };
+            let schema = text(get(node, "schema")).ok_or_else(mismatch)?;
+            let alias = text(get(node, "alias")).ok_or_else(mismatch)?;
+            if let Some(written) = text(get(node, "relation_name")) {
+                let mut lexer = Lexer::new(written, self.dialect);
+                let statement = lexer.statement().ok().flatten().ok_or_else(mismatch)?;
+                let [namespace, Token::Mark('.'), table] = &statement.tokens[..] else {
+                    return Err(mismatch());
+                };
+                let names = |token: &Token<'_>, wanted: &str| match token {
+                    Token::Word(word) => same_name(known, word, wanted, true),
+                    Token::Name(name) => same_name(known, name, wanted, true),
+                    _ => false,
+                };
+                if !names(namespace, schema)
+                    || !names(table, alias)
+                    || !matches!(lexer.statement(), Ok(None))
+                {
+                    return Err(mismatch());
+                }
+            }
+            match find(known, Some(schema), alias).as_slice() {
+                [] => {}
+                [relation] if relation.unstated() => {}
+                [relation] if seen.insert((&relation.namespace, &relation.name)) => {
+                    columns.insert(id.to_owned(), relation.columns.clone());
+                }
+                _ => return Err(mismatch()),
+            }
+        }
+        Ok(columns)
+    }
+
     /// The catalog's `entry` of the node or source `id`.
     fn relation(&mut self, id: &'a str, entry: &'a Value) -> Result<(), DraftError> {
         let bad = |what: &str| not_admitted(format!("The dbt catalog's entry {id} {what}."));
@@ -270,8 +479,9 @@ impl<'a> Reader<'a> {
                 sql_type,
                 not_null: false,
                 collation: None,
+                collation_names: Vec::new(),
                 generated: false,
-                invisible: false,
+                invisible: None,
             });
         }
         if columns.is_empty() || columns.len() > MAX_MEMBERS {
@@ -310,8 +520,9 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    /// The catalog's name of the one column that a test names, as the target resolves it.
-    fn column(&self, relation: &Name, written: Option<&str>) -> Option<String> {
+    /// The catalog's name of the one column of a node that a test names, as the target resolves
+    /// it; of an ephemeral model the name as the target reads it.
+    fn column(&self, node: &str, written: Option<&str>) -> Option<String> {
         let statement = Lexer::new(written?, self.dialect).statement().ok()??;
         let postgres = self.dialect == "postgres";
         let name = match &statement.tokens[..] {
@@ -320,7 +531,10 @@ impl<'a> Reader<'a> {
             [Token::Name(name)] => name.to_string(),
             _ => return None,
         };
-        let (_, relation) = self.relations.get(relation)?;
+        if self.inline.contains(node) {
+            return Some(name);
+        }
+        let (_, relation) = self.relations.get(self.ids.get(node)?)?;
         let mut found = relation
             .columns
             .iter()
@@ -332,57 +546,109 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Read a test as a promise: `None` when it is no promise that a draft states, `Some(None)`
-    /// for one whose relationship the draft reports itself or that repeats another.
-    fn test(&mut self, node: &Value) -> Option<Option<Item>> {
+    /// Whether a test is one that dbt brings and fails on any row that it finds.
+    fn plain(node: &Value) -> bool {
         let metadata = get(node, "test_metadata");
         let config = get(node, "config");
         // Any other setting lets the test pass over rows that break the promise.
-        let plain = matches!(get(metadata, "namespace"), Value::Null)
+        matches!(get(metadata, "namespace"), Value::Null)
             && matches!(get(config, "enabled"), Value::Bool(true))
             && text(get(config, "severity")).is_some_and(|s| s.eq_ignore_ascii_case("error"))
             && matches!(get(config, "where"), Value::Null)
             && matches!(get(config, "limit"), Value::Null)
             && text(get(config, "fail_calc")) == Some("count(*)")
-            && text(get(config, "error_if")) == Some("!= 0");
-        if !plain {
+            && text(get(config, "error_if")) == Some("!= 0")
+    }
+
+    /// [`replaced`] for a plain test of dbt.
+    fn replaced(&self, node: &Value) -> Option<String> {
+        let kind = text(get(get(node, "test_metadata"), "name")).filter(|_| Self::plain(node))?;
+        replaced(&self.own, kind, self.dialect)
+    }
+
+    /// What a test claims; `None` when it is none of dbt's own four or can pass over rows that
+    /// break the claim.
+    fn claim(&self, node: &Value) -> Option<Test> {
+        let metadata = get(node, "test_metadata");
+        let kind = text(get(metadata, "name")).filter(|_| Self::plain(node))?;
+        if !depends(node, "macros").contains(&format!("macro.dbt.test_{kind}").as_str())
+            || self.replaced(node).is_some()
+        {
             return None;
         }
-        let kind = text(get(metadata, "name"))?;
-        // A project may define its own test of the same name.
-        if !depends(node, "macros").contains(&format!("macro.dbt.test_{kind}").as_str()) {
-            return None;
-        }
+        let kwargs = get(metadata, "kwargs");
         let nodes = depends(node, "nodes");
-        // A source's test names no attached node.
-        let (own, other) = match (text(get(node, "attached_node")), &nodes[..]) {
-            (Some(own), [one]) | (Some(own), [one, _]) if kind == "relationships" => (
+        let attached = text(get(node, "attached_node"));
+        // A source's test names no attached node, and one of two sources tells them apart only by
+        // its argument `to`.
+        let (own, other) = match (attached, &nodes[..], kind) {
+            (Some(own), [one] | [one, _], "relationships") => (
                 own,
                 nodes.iter().find(|n| **n != own).copied().unwrap_or(one),
             ),
-            (None, [own]) if kind != "relationships" => (*own, *own),
-            (Some(own), [_]) if kind != "relationships" => (own, own),
+            (None, [_] | [_, _], "relationships") => {
+                let to = text(get(kwargs, "to"))?;
+                let mut parents = nodes.iter().filter(|id| calls(to, id));
+                let (Some(parent), None) = (parents.next(), parents.next()) else {
+                    return None;
+                };
+                let own = nodes.iter().find(|n| *n != parent).unwrap_or(parent);
+                (*own, *parent)
+            }
+            (_, [_, _], _) => return None,
+            (Some(own), [_], _) => (own, own),
+            (None, [own], _) => (*own, *own),
             _ => return None,
         };
-        let key = self.ids.get(own)?.clone();
-        let parent = self.ids.get(other)?.clone();
-        let kwargs = get(metadata, "kwargs");
-        let column = self.column(&key, text(get(kwargs, "column_name")))?;
-        let referenced = match kind {
-            "relationships" => Some(self.column(&parent, text(get(kwargs, "field")))?),
+        let column = self.column(own, text(get(kwargs, "column_name")))?;
+        let claim = match kind {
+            "not_null" => Claim::NotNull,
+            "unique" => Claim::Unique,
+            "relationships" => Claim::Relationships {
+                field: self.column(other, text(get(kwargs, "field")))?,
+                parent: other.to_owned(),
+            },
+            "accepted_values" => Claim::AcceptedValues {
+                values: match get(kwargs, "values") {
+                    Value::Array(values) => values.clone(),
+                    _ => return None,
+                },
+                quoted: match get(kwargs, "quote") {
+                    Value::Null | Value::Bool(true) => true,
+                    Value::Bool(false) => false,
+                    _ => return None,
+                },
+            },
+            _ => return None,
+        };
+        Some(Test {
+            name: text(get(node, "name")).unwrap_or(kind).to_owned(),
+            on: own.to_owned(),
+            column,
+            claim,
+        })
+    }
+
+    /// State a test as a promise: `None` when it is no promise that a draft states, `Some(None)`
+    /// for one whose relationship the draft reports itself or that repeats another.
+    fn promise(&mut self, test: &Test) -> Option<Option<Item>> {
+        let key = self.ids.get(test.on.as_str())?.clone();
+        let column = test.column.clone();
+        let parent = match &test.claim {
+            Claim::Relationships { parent, .. } => Some(self.ids.get(parent.as_str())?.clone()),
             _ => None,
         };
-        let name = text(get(node, "name")).unwrap_or(kind).to_owned();
         let (_, relation) = self.relations.get_mut(&key)?;
-        match (kind, referenced) {
-            ("not_null", _) => {
+        let kind = match (&test.claim, parent) {
+            (Claim::NotNull, _) => {
                 let known = relation.columns.iter_mut().find(|c| c.name == column)?;
                 if std::mem::replace(&mut known.not_null, true) {
                     return Some(None);
                 }
+                "not_null"
             }
-            ("unique", _) => {
-                if relation.keys.iter().any(|k| k.columns == [column.as_str()]) {
+            (Claim::Unique, _) => {
+                if relation.unique(&column) {
                     return Some(None);
                 }
                 relation.keys.push(UniqueKey {
@@ -391,30 +657,32 @@ impl<'a> Reader<'a> {
                     columns: vec![column.clone()],
                     unproven: None,
                 });
+                "unique"
             }
-            ("relationships", Some(referenced)) => {
+            (Claim::Relationships { field, .. }, Some(parent)) => {
                 let known = &mut relation.foreign_keys;
                 if known.len() == MAX_MEMBERS {
                     return None;
                 }
                 if !known.iter().any(|k| {
                     k.columns == [column.as_str()]
-                        && k.referenced == [referenced.as_str()]
+                        && k.referenced == [field.as_str()]
                         && (&k.namespace, &k.relation) == (&parent.0, &parent.1)
                 }) {
                     known.push(ForeignKey {
-                        name,
+                        name: test.name.clone(),
                         columns: vec![column],
                         namespace: parent.0,
                         relation: parent.1,
-                        referenced: vec![referenced],
+                        referenced: vec![field.clone()],
                         unproven: Some("a dbt test, which the database does not enforce"),
                     });
                 }
                 return Some(None);
             }
             _ => return None,
-        }
+        };
+        let name = &test.name;
         Some(Some(
             Item::detail(
                 "premise_unproven",
@@ -423,5 +691,95 @@ impl<'a> Reader<'a> {
             .at(relation)
             .field(None, Some(&column)),
         ))
+    }
+}
+
+/// `dbt build` writes the manifest again and leaves the catalog, which can be of another target
+/// then: the relation that it lists has to be the one of the manifest's `node`. dbt pairs the two
+/// without letter case.
+fn named_alike(id: &str, node: &Value, listed: &Value, dialect: &str) -> Result<(), DraftError> {
+    let own = match id.starts_with("source.") {
+        true => "identifier",
+        false => "alias",
+    };
+    let name = |value: &Value, keys: [&str; 3]| -> Vec<String> {
+        let names = keys.iter().filter_map(|key| text(get(value, key)));
+        names.map(str::to_owned).collect()
+    };
+    // A MySQL relation has no database beside its schema.
+    let database = match dialect {
+        "mysql" => "",
+        _ => "database",
+    };
+    let wanted = name(node, [database, "schema", own]);
+    let found = name(listed, [database, "schema", "name"]);
+    let folded = |names: &[String]| -> Vec<String> {
+        names.iter().map(|name| name.to_lowercase()).collect()
+    };
+    if folded(&wanted) == folded(&found) {
+        return Ok(());
+    }
+    Err(DraftError {
+        kind: "draft_input_mismatch",
+        message: format!(
+            "The dbt catalog lists {id} as {}, and the manifest names it {}: the two are of \
+             different targets or runs. Write both with one `dbt docs generate`.",
+            found.join("."),
+            wanted.join(".")
+        ),
+    })
+}
+
+/// Whether `call`, such as `source('raw', 'orders')` or `ref('orders')`, names the node `id`.
+fn calls(call: &str, id: &str) -> bool {
+    let arguments = |function: &str| {
+        let rest = call.trim().strip_prefix(function)?.trim_start();
+        let inner = rest.strip_prefix('(')?.strip_suffix(')')?;
+        let literal = |part: &str| {
+            let part = part.trim();
+            let quote = part.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+            let text = part.strip_prefix(quote)?.strip_suffix(quote)?;
+            (!text.contains([quote, '\\'])).then(|| text.to_owned())
+        };
+        inner.split(',').map(literal).collect::<Option<Vec<_>>>()
+    };
+    let mut parts = id.splitn(3, '.');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some("source"), Some(_), Some(name)) => {
+            arguments("source").is_some_and(|a| a.len() == 2 && a.join(".") == name)
+        }
+        (Some(_), Some(package), Some(name)) => arguments("ref").is_some_and(|a| match &a[..] {
+            [one] => one == name,
+            [of, one] => of == package && one == name,
+            _ => false,
+        }),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::calls;
+
+    #[test]
+    fn a_call_names_one_node() {
+        for (call, id, named) in [
+            ("source('raw', 'orders')", "source.shop.raw.orders", true),
+            ("source(\"raw\",\"orders\")", "source.shop.raw.orders", true),
+            (
+                "source('raw', 'orders')",
+                "source.shop.raw.orders_old",
+                false,
+            ),
+            ("source('orders')", "source.shop.raw.orders", false),
+            ("ref('orders')", "model.shop.orders", true),
+            ("ref('shop', 'orders')", "model.shop.orders", true),
+            ("ref('base', 'orders')", "model.shop.orders", false),
+            ("ref('orders', v=2)", "model.shop.orders.v2", false),
+            ("ref(var('x'))", "model.shop.orders", false),
+            ("raw.orders", "source.shop.raw.orders", false),
+        ] {
+            assert_eq!(calls(call, id), named, "{call} {id}");
+        }
     }
 }

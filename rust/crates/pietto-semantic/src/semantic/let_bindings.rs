@@ -68,17 +68,18 @@ use pietto_ast::ast_nodes::{
     Ast, Definition, Expr, FromClause, Id, JoinClause, LetBinding, LetClause, NameExpr,
     NameOrDotted, NodeId, SelectItem, SourceDef, TypeExpr,
 };
-use pietto_diag::errors::{Diagnostic, Severity};
+use pietto_diag::errors::{Diagnostic, Severity, SourceLocation};
 
 use crate::_builtin_shadows::ShadowScope;
 use crate::py::{
     DerivedRelationOrSetRelationDef, DerivedRelationOrSetRelationDefEtc85880b,
     DerivedRelationOrSetRelationDefOrValuesRelationDef, LetBindingOrSelectItem,
 };
-use crate::semantic::aggregates::{contains_semantic_aggregate, invalid_context_diagnostic};
+use crate::semantic::aggregates::contains_semantic_aggregate;
 use crate::semantic::expressions::{
     Infer, LetValues, Lets, NameTypes, ValueTypes, infer_row_expression_in,
 };
+use crate::semantic::generators::aggregate_in_let;
 use crate::semantic::model::{LetScopeSemanticInfo, ResolvedType, RowSchema, ValueType};
 use crate::semantic::relationship_predicates::RelationshipCallFailure;
 use crate::semantic::row_lookup::has_bare_field;
@@ -324,11 +325,18 @@ pub const _MAX_INLINE_LEVELS: i64 = 768;
 
 /// Per binding read: (inlined node count, inlined levels including the
 /// substitution, the first binding on its read path past a limit, if any).
-type Measured = HashMap<String, (i64, i64, Option<String>)>;
+pub(crate) type Measured = HashMap<String, (i64, i64, Option<String>)>;
 
 /// `measure` of `let_expansion_diagnostics`: the inlined node count,
-/// levels, first culprit and whether a let is read (iterative).
-fn measure(ast: &Ast, expression: Expr, measured: &Measured) -> (i64, i64, Option<String>, bool) {
+/// levels, first culprit and whether a let is read (iterative). With `tests`,
+/// an `any(...)` counts the nodes of its test, which is a query of its own and
+/// adds no levels here.
+pub(crate) fn measure(
+    ast: &Ast,
+    expression: Expr,
+    measured: &Measured,
+    tests: bool,
+) -> (i64, i64, Option<String>, bool) {
     enum Frame {
         Enter(Expr),
         Exit(Expr, usize),
@@ -344,7 +352,10 @@ fn measure(ast: &Ast, expression: Expr, measured: &Measured) -> (i64, i64, Optio
                     results.push((*size, *levels, culprit.clone(), true));
                     continue;
                 }
-                let operands = _operands(ast, node);
+                let operands = match node {
+                    Expr::AnyExpr(id) if tests => vec![ast.get(id).predicate],
+                    _ => _operands(ast, node),
+                };
                 stack.push(Frame::Exit(node, operands.len()));
                 stack.extend(operands.into_iter().rev().map(Frame::Enter));
             }
@@ -355,7 +366,9 @@ fn measure(ast: &Ast, expression: Expr, measured: &Measured) -> (i64, i64, Optio
                     // Each let that reads the one before twice doubles the count: Python's
                     // integer grows, and a wrapped i64 would pass the limit.
                     size = size.saturating_add(part_size);
-                    levels = levels.max(part_levels);
+                    if !matches!(node, Expr::AnyExpr(_)) {
+                        levels = levels.max(part_levels);
+                    }
                     if culprit.is_none() {
                         culprit = part_culprit;
                     }
@@ -372,11 +385,15 @@ fn measure(ast: &Ast, expression: Expr, measured: &Measured) -> (i64, i64, Optio
 /// single-file let inlining is too big (PIE-S2328, at the reading
 /// expression); a binding that nothing reads is never inlined and never
 /// refused. Each let substitution, a plain alias included, adds one level.
+/// With `tests`, a binding counts the test of each `any(...)` in it, which only
+/// a single file inlines too; the test of an `any(...)` in the expression
+/// itself is one of its own.
 pub fn let_expansion_diagnostics(
     ast: &Ast,
     definition: &DerivedRelation,
     admitted: &IndexMap<String, Arc<ValueType>>,
     extra_expressions: &[Expr],
+    tests: bool,
 ) -> Vec<Arc<Diagnostic>> {
     if let_clause(ast, definition).is_none() {
         return Vec::new();
@@ -385,7 +402,8 @@ pub fn let_expansion_diagnostics(
     for binding in bindings(ast, definition) {
         let node = ast.get(binding);
         if admitted.contains_key(&node.name) && !measured.contains_key(&node.name) {
-            let (size, mut levels, mut culprit, _) = measure(ast, node.expression, &measured);
+            let (size, mut levels, mut culprit, _) =
+                measure(ast, node.expression, &measured, tests);
             levels += 1;
             if culprit.is_none() && _exceeds(size, levels) {
                 culprit = Some(node.name.clone());
@@ -398,7 +416,7 @@ pub fn let_expansion_diagnostics(
         .into_iter()
         .chain(extra_expressions.iter().copied())
     {
-        let (size, levels, culprit, inlined) = measure(ast, expression, &measured);
+        let (size, levels, culprit, inlined) = measure(ast, expression, &measured, false);
         if inlined && _exceeds(size, levels) {
             diagnostics.push(_inline_expansion_diagnostic(
                 ast,
@@ -542,6 +560,53 @@ pub fn _inline_expansion_diagnostic(
     ))
 }
 
+/// Leaves out of `found` each PIE-S2328 of an expression that reads a `let` whose own `any(...)`
+/// has one: a chain of such `let`s is told where it first is too long.
+pub fn drop_repeated_expansions(
+    ast: &Ast,
+    definitions: &[Definition],
+    found: &mut Vec<Arc<Diagnostic>>,
+) {
+    let refused: HashSet<Arc<SourceLocation>> = (found.iter())
+        .filter(|item| item.code == "PIE-S2328")
+        .map(|item| Arc::clone(&item.location))
+        .collect();
+    if refused.is_empty() {
+        return;
+    }
+    let place = |expression: Expr| crate::py::location(crate::py::span(ast, expression.raw()));
+    let mut repeated: HashSet<Arc<SourceLocation>> = HashSet::new();
+    for definition in definitions.iter().copied().filter_map(DerivedRelation::of) {
+        let mut told: HashSet<&str> = HashSet::new();
+        let bindings = bindings(ast, &definition).into_iter().map(|id| ast.get(id));
+        let roots = bindings
+            .map(|item| (item.expression, Some(item.name.as_str())))
+            .chain((_relation_expressions(ast, &definition).into_iter()).map(|item| (item, None)));
+        for (root, name) in roots {
+            let mut is_told = false;
+            // Each test is an expression of its own, and a part of the one that it stands in.
+            let mut tests = vec![root];
+            while let Some(test) = tests.pop() {
+                let (mut reads, mut pending) = (false, vec![test]);
+                while let Some(node) = pending.pop() {
+                    match node {
+                        Expr::NameExpr(id) => reads |= told.contains(ast.get(id).name.as_str()),
+                        Expr::AnyExpr(id) => tests.push(ast.get(id).predicate),
+                        _ => pending.extend(_operands(ast, node)),
+                    }
+                }
+                let place = place(test);
+                is_told |= reads || test != root && refused.contains(&place);
+                if reads {
+                    repeated.insert(place);
+                }
+            }
+            told.extend(name.filter(|_| is_told));
+        }
+    }
+    found.retain(|item| item.code != "PIE-S2328" || !repeated.contains(&item.location));
+}
+
 /// py: `semantic/let_bindings.py:366` — projection output names that
 /// collide with relation let names.
 pub fn let_projection_conflict_diagnostics(
@@ -627,7 +692,7 @@ pub fn _analyze_relation_let_clause(
         };
         let reported = diagnostics.len();
         if contains_semantic_aggregate(ast, authored) {
-            diagnostics.push(invalid_context_diagnostic(ast, authored, "let binding"));
+            diagnostics.push(aggregate_in_let(ast, binding));
         }
         let prior_names: BTreeSet<String> = scope_values.keys().cloned().collect();
         let suppressed_unknown_names = _dependency_diagnostics(

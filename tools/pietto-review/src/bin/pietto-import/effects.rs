@@ -1,6 +1,7 @@
 //! Offline statement review. A target is an authored name, never a binding.
 //! Keep the parser's order and refuse to publish a partial script.
-use super::{R, SQL, digest, evidence, files, frontend};
+use super::{R, SQL, digest, evidence, files};
+use pietto_import::parse::{parser_error, with_parser};
 use serde_json::{Value, json};
 use sqlparser::{
     ast::{
@@ -34,7 +35,9 @@ pub(super) fn review(file: &Path, dialect: &str) -> R<Value> {
         "binding":"unknown", "read_only":"unknown", "affected_rows":"unknown",
         "transaction_outcome":"unknown", "execution":"not_run"
     });
-    match frontend::with_parser(&sql, dialect, |parser| Ok(script(parser, dialect))) {
+    match with_parser(&sql, dialect, |parser| -> super::R<_> {
+        Ok(script(parser, dialect))
+    }) {
         Ok(Ok(entries)) => {
             report["statements"] = Value::Array(entries);
             report["status"] = json!("parsed_unbound");
@@ -81,7 +84,7 @@ fn script(parser: &mut Parser<'_>, dialect: &str) -> Result<Vec<Value>, Value> {
         let first = parser.index();
         let stmt = parser
             .parse_statement()
-            .map_err(|err| problem(frontend::parser_error(err)))?;
+            .map_err(|err| problem(parser_error(err)))?;
         if uses_stdin(&stmt) {
             return Err(problem("copy_stdin"));
         }

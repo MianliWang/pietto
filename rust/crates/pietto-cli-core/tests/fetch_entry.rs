@@ -18,6 +18,8 @@ fn shell(args: &[&str]) -> (ShellEnd, Vec<Chunk>) {
         version: "0.0.0".to_owned(),
         python: pietto_argparse::Version(3, 13, 13),
         schemas: Vec::new(),
+        compared: None,
+        input: None,
     };
     on_command_stack(move || run_in_shell(&args, shell))
 }

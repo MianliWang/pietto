@@ -85,6 +85,11 @@ fn nullable(value: &Value) -> BoolOrStr {
     }
 }
 
+/// A cast of an Int source column, as the oracle recorded them.
+fn cast(family: &str, tag: &str, nullable: &BoolOrStr, value: Arc<Realization>) -> rows::Resolved {
+    rows::resolved_cast_realization(family, tag, None, nullable, &value, Some("int"))
+}
+
 fn decode(value: &Value) -> Arc<Realization> {
     let proven = match field(value, "proven") {
         Value::Null => None,
@@ -237,6 +242,26 @@ pub(crate) fn comparison_bool(
     ))
 }
 
+/// `operands` that hold an Int beside a Float, each number as the `Float(value)` that the SQL
+/// writes. The oracles refused them.
+pub(crate) fn floated(
+    family: &str,
+    operands: &[Arc<Realization>],
+) -> Option<Vec<Arc<Realization>>> {
+    let any = |tag: &str| operands.iter().any(|value| value.tag == tag);
+    if !any("Int") || !any("Float") {
+        return None;
+    }
+    (operands.iter())
+        .map(|value| match value.tag.as_str() {
+            "Int" | "Decimal" if !rows::_typed_null(value) => {
+                cast(family, "Float", &value.nullable, value.clone()).ok()
+            }
+            _ => Some(value.clone()),
+        })
+        .collect()
+}
+
 /// A window distribution in PostgreSQL as the finite Float it is. The oracles refused to
 /// compute with one.
 pub(crate) fn finite(value: &Realization) -> Option<Arc<Realization>> {
@@ -264,6 +289,7 @@ pub(crate) fn distribution_sign(value: &Realization, nullable: BoolOrStr) -> Opt
 
 #[test]
 fn rows_carrier_laws_match_the_oracle() {
+    let _floats = pietto_syntax::forge_float_literals::read();
     let data = match std::env::var("ROWS_CARRIERS_VECTORS") {
         Ok(path) => std::fs::read_to_string(path).unwrap(),
         Err(_) => include_str!("fixtures/rows_carriers.vectors").to_owned(),
@@ -325,10 +351,10 @@ fn rows_carrier_laws_match_the_oracle() {
             name.as_str(),
             "MYSQL_SCALAR_CELLS"
                 | "_mysql_cell_admits"
+                | "mysql_float_key_carrier"
                 | "mysql_float_cell_carrier"
                 | "mysql_float_cell_items"
                 | "MYSQL_FLOAT_ROW_CELLS"
-                | "mysql_float_key_carrier"
         ) {
             continue;
         }
@@ -441,8 +467,7 @@ fn rows_carrier_laws_match_the_oracle() {
         } else if name == "resolved_cast_realization"
             && a[..2] == [s("mysql"), s("Text")]
             && real(&a[3]).tag == "Int"
-            && rows::resolved_cast_realization("mysql", "Float", &nullable(&a[2]), &real(&a[3]))
-                .is_ok()
+            && cast("mysql", "Float", &nullable(&a[2]), real(&a[3])).is_ok()
         {
             // MySQL's text of an Int, of which the oracle cast only a Float.
             let mut storage = rows::dict(&[("kind", "my_varchar")]);
@@ -489,6 +514,41 @@ fn rows_carrier_laws_match_the_oracle() {
             let plain = |value: Arc<Realization>| finite(&value).unwrap_or(value);
             updated = binary(a, &plain(real(&a[4])), &plain(real(&a[5])));
             &updated
+        } else if name == "resolved_binary_realization"
+            && let Some(pair) = floated(&text(&a[0]), &[real(&a[4]), real(&a[5])])
+        {
+            updated = binary(a, &pair[0], &pair[1]);
+            &updated
+        } else if name == "resolved_comparison_realization"
+            && let Some(pair) = floated(&text(&a[0]), &[real(&a[3]), real(&a[4])])
+        {
+            updated = law(rows::resolved_comparison_realization(
+                &text(&a[0]),
+                &text(&a[1]),
+                &nullable(&a[2]),
+                &pair[0],
+                &pair[1],
+                opt_text(&a[5]).as_deref(),
+            ));
+            &updated
+        } else if name == "resolved_between_realization"
+            && let Some(values) = floated(&text(&a[0]), &group(&a[3]))
+        {
+            updated = law(rows::resolved_between_realization(
+                &text(&a[0]),
+                &text(&a[1]),
+                &nullable(&a[2]),
+                &values,
+            ));
+            &updated
+        } else if name == "resolved_between_realization"
+            && let values = group(&a[3])
+            && values.len() == 3
+            && (["Int", "Float"].iter()).all(|tag| values.iter().any(|value| value.tag == *tag))
+        {
+            // One of them is an Int without a range, which nothing converts.
+            updated = law(Err(("PIE-B1003", "comparison_types_not_admitted")));
+            &updated
         } else if name == "resolved_scalar_call_realization"
             && a[0..4] == [s("mysql"), s("CALLABLE"), s("now"), s("Timestamp")]
             && a[4] == Value::Bool(false)
@@ -517,28 +577,6 @@ fn rows_carrier_laws_match_the_oracle() {
                 real(date).storage.clone(),
                 nullable(&a[4]),
                 real(date).domain.clone(),
-                None,
-            ))));
-            &updated
-        } else if name == "resolved_scalar_call_realization"
-            && a[0..3] == [s("mysql"), s("CALLABLE"), s("round")]
-            && a[3] == s("Decimal")
-            && let [index] = items(&a[5])
-            && let Some((p, scale)) = mysql_decimal_input(&real(index))
-        {
-            let width = p - scale + i128::from(scale > 0);
-            let decimal = |kind| {
-                Dict::from([
-                    ("kind".to_owned(), s(kind)),
-                    ("precision".to_owned(), big(width)),
-                    ("scale".to_owned(), big(0)),
-                ])
-            };
-            updated = law(Ok(Arc::new(Realization::new(
-                "Decimal",
-                decimal("my_decimal"),
-                nullable(&a[4]),
-                decimal("decimal"),
                 None,
             ))));
             &updated
@@ -681,7 +719,7 @@ fn rows_carrier_laws_match_the_oracle() {
                     }
                 }
             }
-            "null_cast_close" => s(&rows::null_cast_close(&text(&a[0]))),
+            "null_cast_close" => s(&rows::null_cast_close(&text(&a[0]), "Int")),
             "resolved_binary_realization" => binary(a, &real(&a[4]), &real(&a[5])),
             "_null_int_arithmetic" => law(rows::_null_int_arithmetic(
                 &text(&a[0]),
@@ -722,11 +760,11 @@ fn rows_carrier_laws_match_the_oracle() {
                 &nullable(&a[2]),
                 &group(&a[3]),
             )),
-            "resolved_cast_realization" => law(rows::resolved_cast_realization(
+            "resolved_cast_realization" => law(cast(
                 &text(&a[0]),
                 &text(&a[1]),
                 &nullable(&a[2]),
-                &real(&a[3]),
+                real(&a[3]),
             )),
             "resolved_scalar_call_realization" => {
                 use pietto_ir::ir::model::{SymbolId, SymbolNamespace};
@@ -784,8 +822,13 @@ fn rows_carrier_laws_match_the_oracle() {
         };
         cases += 1;
         // Changed since the oracle: `substr` reads the bounds of its start and count, which a
-        // parameter gives, and not only their literals.
-        let since = name == "resolved_scalar_call_realization" && text(&a[2]) == "substr";
+        // parameter gives, and not only their literals. A MySQL `/` or `%` by a number that the
+        // query writes is never None.
+        let since = name == "resolved_scalar_call_realization" && text(&a[2]) == "substr"
+            || name == "resolved_binary_realization"
+                && text(&a[0]) == "mysql"
+                && matches!(&*text(&a[1]), "/" | "%")
+                && nullable(&a[3]) == pietto_emit::py::BoolOrStr::Bool(false);
         if !same && since {
             changed += 1;
         } else if !same && failures.len() < 20 {
@@ -806,8 +849,8 @@ fn rows_carrier_laws_match_the_oracle() {
         failures.len(),
         &failures[..failures.len().min(20)]
     );
-    // Four `substr` calls.
-    assert_eq!(changed, 4);
+    // Four `substr` calls and one remainder.
+    assert_eq!(changed, 5);
 }
 
 #[test]

@@ -7,7 +7,7 @@
 //! thread's stack (release builds; 10,000 terms in a debug build).
 
 use pietto_diag::errors::StrOrPath;
-use pietto_syntax::parser_api::parse_source;
+use pietto_syntax::parser_api::{on_parse_stack, parse_source};
 
 const RECURSION: &str = "Parser recursion limit exceeded while processing source.";
 
@@ -89,8 +89,9 @@ const CONTEXTS: &[(&str, &str, usize, usize)] = &[
     ("sel", "cond", 241, 241),
     ("order", "cond", 240, 240),
     ("order", "c-cond", 239, 239),
-    ("part", "cond", 239, 239),
-    ("word", "cond", 239, 239),
+    // 0.2.3 accepts 239: a window on one line stood one rule deeper there than in an expression.
+    ("part", "cond", 240, 240),
+    ("word", "cond", 240, 240),
     ("where", "not", 242, 242),
     ("on", "not", 241, 241),
     ("letv", "neg", 324, 324),
@@ -148,6 +149,28 @@ fn rust_refuses_where_the_oracle_does() {
         }
     }
     assert!(wrong.is_empty(), "edges moved: {wrong:?}");
+}
+
+/// The parses of one run share its thread, whose stack takes what that of a parse alone does.
+#[test]
+fn a_run_of_parses_goes_as_deep_as_each_alone() {
+    let terms = if cfg!(debug_assertions) {
+        10_000
+    } else {
+        99_000
+    };
+    let chain = format!(
+        "table t:\n    from r\n    select:\n        v = id{}\n",
+        " + 1".repeat(terms)
+    );
+    let sources = [chain.as_str(), "table t:\n    from\n", chain.as_str()];
+    let found = on_parse_stack(|| sources.map(|source| parse_source(source, None)));
+    for (source, found) in sources.iter().zip(&found) {
+        let alone = parse_source(source, None);
+        assert_eq!(found.ast.is_some(), alone.ast.is_some());
+        assert_eq!(found.diagnostics, alone.diagnostics);
+    }
+    assert!(found[0].ast.is_some() && found[1].ast.is_none());
 }
 
 #[test]

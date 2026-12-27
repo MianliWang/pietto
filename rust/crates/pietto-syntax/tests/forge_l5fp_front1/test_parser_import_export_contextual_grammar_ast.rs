@@ -21,6 +21,7 @@ fn test_script_without_module_syntax_keeps_empty_module_statements_and_equal_exi
             module_statements: Vec::new(),
             relationship_templates: Vec::new(),
             constants: Vec::new(),
+            models: Vec::new(),
         })
         .expect("a Script");
     let root = result.ast.expect("an AST").raw();

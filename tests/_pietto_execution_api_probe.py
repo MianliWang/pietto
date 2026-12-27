@@ -59,6 +59,11 @@ AMBIENT = (
 )
 ROWS = ((0, "zero"), (1, "one"), (2, "two"), (2, "two"), (3, "three"), (5, "five"))
 WIDE_ROWS = ((2, "two"), (1000, "out of domain"))
+# What the two ordered programs add to the documented one: id 2 repeats, so a limit asks for the label too.
+ORDERED = "    order by:\n        id\n"
+LIMITED = ORDERED + "        label\n    limit 1\n"
+# A held lock on an index stops the planner of a query; the route locks the table itself as it opens.
+HOLD = "REINDEX INDEX fixture.items_lock"
 # Roles of the PostgreSQL fixture and the pg_hba.conf method each one meets.
 ROLES = {
     "pietto_reader": "scram-sha-256",
@@ -433,6 +438,23 @@ elif case in ("nested_rows", "unnest_rows"):
         result["binding"] = {"parameters": [list(p) for p in query.parameters],
             "slots": list(query.slots)}
 
+elif case == "nested_long":
+    import pyarrow as pa
+
+    # Each list by its rule: the table is generate_series.
+    def item(parent, n):
+        text = "é" * 400_000 if (parent, n) == (1, 1) else f"{parent}-{n}"
+        return {"i": n, "b": n % 2 == 0, "t": text}
+
+    rows = []
+    with handle:
+        for batch in handle:
+            with batch:
+                for row in pa.record_batch(batch).to_pylist():
+                    parent = row["renamed"]
+                    whole = row["c"] == [item(parent, n) for n in range(1, 1501)]
+                    rows.append([parent, whole])
+    result.update(rows=sorted(rows), outcome=facts(handle.outcome))
 elif case == "nested_stopped":
     import pyarrow as pa
 
@@ -462,8 +484,12 @@ elif case in ("nested_refused", "unnest_refused"):
     try:
         with handle:
             result["opened"] = True
+            for batch in handle:
+                batch.close()
     except pe.AttemptFailed as error:
         result.update(refusal(error))
+        if case == "nested_refused":
+            result["explained"] = "bytes, more than batch_bytes (1): raise" in str(error)
 elif case == "early_stop":
     result["before"] = effects()
     with handle:
@@ -1311,6 +1337,7 @@ def statements(passwords):
     assert len(database) == 1, role
     return (
         *documented(example_blocks()["sql"]),
+        "CREATE INDEX items_lock ON fixture.items (item_id)",
         *unnest_setup_statements(),
         *nested_oracle_setup_statements(),
         *composed_setup_statements(),
@@ -1321,14 +1348,43 @@ def statements(passwords):
         "INSERT INTO public.kids VALUES "
         "(0,1,7,true,'a'),(0,2,7,true,'a'),(2,1,5,NULL,NULL),"
         "(5,1,-9223372036854775808,false,',{}\"\\'),"
-        "(5,2,9223372036854775807,true,''),(5,2,0,false,'NULL'),"
-        "(5,3,4,false,'é'),(99,1,1,true,'x')",
+        "(5,2,9223372036854775807,true,''),(5,3,0,false,'NULL'),"
+        "(5,4,4,false,'é'),(99,1,1,true,'x')",
+        # 70 parents, a list of 1,500 for each, and one text of 800,000 bytes.
+        "CREATE TABLE public.long_rows (id int8 NOT NULL)",
+        "INSERT INTO public.long_rows SELECT generate_series(1, 70)",
+        "CREATE TABLE public.long_kids (LIKE public.kids)",
+        "INSERT INTO public.long_kids SELECT parent, seq, seq, seq % 2 = 0,"
+        " CASE WHEN parent = 1 AND seq = 1 THEN repeat('é', 400000)"
+        " ELSE parent || '-' || seq END"
+        " FROM generate_series(1, 70) AS parent, generate_series(1, 1500) AS seq",
         'CREATE TABLE fixture.items_wide (item_id int8 NOT NULL, item_label text COLLATE "C" NOT NULL)',
         "INSERT INTO fixture.items_wide VALUES " + wide,
         *(s.replace(" DATABASE app ", " DATABASE phase66 ") for s in role),
+        # The programs that order by an id declare it as a key, which the catalog has to prove (PIE-R2007).
+        *(
+            f"ALTER TABLE {table} ADD UNIQUE ({column})"
+            for table, column in (
+                ("public.orders", "id"),
+                ("public.orders_decimal256", "id"),
+                ("public.kids", "parent, seq"),
+                ("public.long_rows", "id"),
+                ("public.long_kids", "parent, seq"),
+                *(
+                    (f"public.pietto_s16_{size}{name}", "id")
+                    for size in ("", "outer_")
+                    for name in ("rows", "orders")
+                ),
+                *(
+                    (f"public.pietto_s21_{size}_{name}", "id")
+                    for size in ("minimal", "full")
+                    for name in ("orders", "payments")
+                ),
+            )
+        ),
         "GRANT SELECT ON fixture.items_wide TO pietto_reader",
         "GRANT SELECT ON public.customers, public.orders, public.orders_decimal256 TO pietto_reader",
-        "GRANT SELECT ON TABLE public.rows, public.kids TO pietto_reader",
+        "GRANT SELECT ON TABLE public.rows, public.kids, public.long_rows, public.long_kids TO pietto_reader",
         "GRANT SELECT ON public.pietto_s21_minimal_customers, public.pietto_s21_minimal_orders, public.pietto_s21_minimal_payments, public.pietto_s21_full_customers, public.pietto_s21_full_orders, public.pietto_s21_full_payments TO pietto_reader",
         "GRANT SELECT ON public.pietto_s16_rows, public.pietto_s16_orders, public.pietto_s16_tags, public.pietto_s16_outer_rows, public.pietto_s16_outer_orders, public.pietto_s16_outer_tags TO pietto_reader",
         # Only Pietto's own statement limit applies to the reader's sessions.
@@ -1539,6 +1595,7 @@ def postgres(directory, *, wheel, interpreter, house_root=None, cache=None):
     from _pietto_execution_api import (
         write_example,
         write_nested_collect,
+        write_nested_long,
         write_nested_unnest,
         write_composed_nested,
         write_grouped_composed_nested,
@@ -1587,22 +1644,8 @@ def postgres(directory, *, wheel, interpreter, house_root=None, cache=None):
         'schema_version = 2\n\n[sources]\ninclude = ["*.pietto", "deps/model/*.pietto"]\n',
         encoding="utf-8",
     )
-    ordered = write_example(work / "ordered")
-    path = ordered / "main.pietto"
-    path.write_text(
-        path.read_text(encoding="utf-8").replace(
-            "        label\n", "        label\n    order by:\n        id\n"
-        ),
-        encoding="utf-8",
-    )
-    limited = write_example(work / "limited")
-    path = limited / "main.pietto"
-    path.write_text(
-        path.read_text(encoding="utf-8").replace(
-            "        label\n", "        label\n    order by:\n        id\n    limit 1\n"
-        ),
-        encoding="utf-8",
-    )
+    ordered = write_example(work / "ordered", tail=ORDERED)
+    limited = write_example(work / "limited", tail=LIMITED)
     wide = write_example(work / "wide", relation="items_wide")
     minimum = write_example(work / "minimum")
     with (minimum / "main.pietto").open("a", encoding="utf-8") as main:
@@ -1612,6 +1655,7 @@ def postgres(directory, *, wheel, interpreter, house_root=None, cache=None):
         )
     nested_captured = write_nested_collect(work / "nested", closed=False)
     nested_closed = write_nested_collect(work / "nested", closed=True)
+    nested_long = write_nested_long(work / "nested-long")
     unnest_projects = {
         name: write_nested_unnest(work / name, program)
         for name, program in (
@@ -1884,7 +1928,7 @@ def postgres(directory, *, wheel, interpreter, house_root=None, cache=None):
                 "case": "unnest_refused",
                 "project": str(unnest_projects["unnest_cross"]),
                 "query": nested,
-                "limits": {"max_rows": 64},
+                "limits": {"max_rows": 5},
             },
             extra=quiet,
         )
@@ -1924,6 +1968,21 @@ def postgres(directory, *, wheel, interpreter, house_root=None, cache=None):
                 },
                 extra=quiet,
             )
+        for key, name, entry in (
+            ("nested_long", "nested_long", "result"),
+            ("nested_behind", "nested_rows", "behind"),
+        ):
+            report[key] = case(
+                python,
+                work,
+                {
+                    **reader,
+                    "case": name,
+                    "project": str(nested_long),
+                    "query": {**nested, "name": entry},
+                },
+                extra=quiet,
+            )
         report["nested_stopped"] = case(
             python,
             work,
@@ -1954,7 +2013,7 @@ def postgres(directory, *, wheel, interpreter, house_root=None, cache=None):
                 "case": "nested_refused",
                 "project": str(nested_captured),
                 "query": nested,
-                "limits": {"batch_bytes": 64},
+                "limits": {"batch_bytes": 1},
             },
             extra=quiet,
         )
@@ -2016,7 +2075,7 @@ def postgres(directory, *, wheel, interpreter, house_root=None, cache=None):
         }
         with manager.cursor() as cursor:
             cursor.execute("BEGIN")
-            cursor.execute("LOCK TABLE fixture.items IN ACCESS EXCLUSIVE MODE")
+            cursor.execute(HOLD)
         try:
             # The deadline is far beyond 10 s and the role has no server-side
             # limit, so only Pietto's own statement limit can end it.
@@ -2031,7 +2090,7 @@ def postgres(directory, *, wheel, interpreter, house_root=None, cache=None):
                 cursor.execute("ROLLBACK")
         with manager.cursor() as cursor:
             cursor.execute("BEGIN")
-            cursor.execute("LOCK TABLE fixture.items IN ACCESS EXCLUSIVE MODE")
+            cursor.execute(HOLD)
         try:
             report["manual_cancel"] = manual_cancel(
                 python, work, reader, manager, quiet
@@ -2042,7 +2101,7 @@ def postgres(directory, *, wheel, interpreter, house_root=None, cache=None):
         # The same cancel through the relay: the frontend's CancelRequest.
         with manager.cursor() as cursor:
             cursor.execute("BEGIN")
-            cursor.execute("LOCK TABLE fixture.items IN ACCESS EXCLUSIVE MODE")
+            cursor.execute(HOLD)
         try:
             report["manual_cancel_wire"] = WITNESS.observe(
                 lambda c: manual_cancel(python, work, c, manager, quiet), reader
@@ -2423,7 +2482,7 @@ def adbc_active_cancel(python, cwd, config, manager, quiet, *, deadline=False):
             return failed("READY_SHAPE", raw_ready)
         with manager.cursor() as cursor:
             cursor.execute("BEGIN")
-            cursor.execute("LOCK TABLE fixture.items IN ACCESS EXCLUSIVE MODE")
+            cursor.execute(HOLD)
             process.stdin.write("go\n")
             process.stdin.flush()
             raw_active = process.stdout.readline()
@@ -2500,23 +2559,9 @@ def postgres_adbc_native(directory, *, wheel, interpreter, house_root=None, cach
     }
     work = directory / "work"
     work.mkdir()
-    project = write_example(work / "ordered")
-    path = project / "main.pietto"
-    path.write_text(
-        path.read_text(encoding="utf-8").replace(
-            "        label\n", "        label\n    order by:\n        id\n"
-        ),
-        encoding="utf-8",
-    )
+    project = write_example(work / "ordered", tail=ORDERED)
     empty = write_example(work / "empty")
-    limited = write_example(work / "limited")
-    path = limited / "main.pietto"
-    path.write_text(
-        path.read_text(encoding="utf-8").replace(
-            "        label\n", "        label\n    order by:\n        id\n    limit 1\n"
-        ),
-        encoding="utf-8",
-    )
+    limited = write_example(work / "limited", tail=LIMITED)
     pins = json.loads((ROOT / "tests/phase66_target_pins.json").read_text())
     (directory / "resources").mkdir()
     resources = resources_module.Resources(

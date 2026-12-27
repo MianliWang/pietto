@@ -7,6 +7,8 @@
 
 use std::convert::Infallible;
 
+use pietto_exec::_project::project_execution::Verify;
+
 use crate::py::Value;
 
 /// `@dataclass(eq=False)`: equality and hash are identity.
@@ -126,31 +128,34 @@ fn private_port(value: &Value) -> i64 {
 #[derive(Debug)]
 pub struct PostgresDeploymentPremise {
     pub schemas: Value,
-    /// Keyword-only, default `False`.
-    pub verify_keys: Value,
+    /// Keyword-only, default `"catalog"`.
+    pub verify: Value,
 }
-/// A deployment premise's dataclass `repr()`: while `verify_keys` is `False` the text before the
-/// field existed.
-fn premise_repr(
-    class: &str,
-    schemas: &Value,
-    verify_keys: &Value,
-) -> Result<String, pyvalue::PyError> {
-    let keys = match verify_keys {
-        Value::Bool(false) => String::new(),
-        other => format!(", verify_keys={}", other.repr()?),
+/// A deployment premise's dataclass `repr()`, which leaves `verify` out at its default.
+fn premise_repr(class: &str, schemas: &Value, verify: &Value) -> Result<String, pyvalue::PyError> {
+    let shown = match verify_value(verify) {
+        Some(Verify::Catalog) => String::new(),
+        _ => format!(", verify={}", verify.repr()?),
     };
-    Ok(format!("{class}(schemas={}{keys})", schemas.repr()?))
+    Ok(format!("{class}(schemas={}{shown})", schemas.repr()?))
 }
 
-/// A deployment premise as the execute path hands it on: [`private_schemas`] and `verify_keys`. A
-/// `verify_keys` that is not exactly a `bool` gives no schemas, which the private verifier
+/// The meaning of a `verify` that is exactly one of its three texts.
+pub(crate) fn verify_value(verify: &Value) -> Option<Verify> {
+    match verify {
+        Value::Str(text) => Verify::of(text.as_str()?),
+        _ => None,
+    }
+}
+
+/// A deployment premise as the execute path hands it on: [`private_schemas`] and `verify`. A
+/// `verify` that is not one of its three texts gives no schemas, which the private verifier
 /// refuses with the route's `*_DEPLOYMENT_PREMISE_SCOPE` (PIE-R1002) at the premise's step,
 /// before any connection (P87-6: the premise's existing input word).
-fn premise_private(schemas: &Value, verify_keys: &Value) -> (Vec<String>, bool) {
-    match verify_keys {
-        Value::Bool(on) => (private_schemas(schemas), *on),
-        _ => (Vec::new(), false),
+fn premise_private(schemas: &Value, verify: &Value) -> (Vec<String>, Verify) {
+    match verify_value(verify) {
+        Some(verify) => (private_schemas(schemas), verify),
+        None => (Vec::new(), Verify::Catalog),
     }
 }
 
@@ -160,15 +165,11 @@ impl PostgresDeploymentPremise {
     /// # Errors
     /// What `repr()` of a field raises.
     pub fn __repr__(&self) -> Result<String, pyvalue::PyError> {
-        premise_repr(
-            "PostgresDeploymentPremise",
-            &self.schemas,
-            &self.verify_keys,
-        )
+        premise_repr("PostgresDeploymentPremise", &self.schemas, &self.verify)
     }
     /// [`premise_private`].
-    pub(crate) fn private(&self) -> (Vec<String>, bool) {
-        premise_private(&self.schemas, &self.verify_keys)
+    pub(crate) fn private(&self) -> (Vec<String>, Verify) {
+        premise_private(&self.schemas, &self.verify)
     }
     /// py: line 81
     pub fn __reduce_ex__(&self, _protocol: &Value) -> Result<Infallible, String> {
@@ -238,8 +239,8 @@ impl MySQLAccess {
 #[derive(Debug)]
 pub struct MySQLDeploymentPremise {
     pub schemas: Value,
-    /// Keyword-only, default `False`.
-    pub verify_keys: Value,
+    /// Keyword-only, default `"catalog"`.
+    pub verify: Value,
 }
 impl MySQLDeploymentPremise {
     /// The dataclass `repr()` ([`premise_repr`]).
@@ -247,11 +248,11 @@ impl MySQLDeploymentPremise {
     /// # Errors
     /// What `repr()` of a field raises.
     pub fn __repr__(&self) -> Result<String, pyvalue::PyError> {
-        premise_repr("MySQLDeploymentPremise", &self.schemas, &self.verify_keys)
+        premise_repr("MySQLDeploymentPremise", &self.schemas, &self.verify)
     }
     /// [`premise_private`].
-    pub(crate) fn private(&self) -> (Vec<String>, bool) {
-        premise_private(&self.schemas, &self.verify_keys)
+    pub(crate) fn private(&self) -> (Vec<String>, Verify) {
+        premise_private(&self.schemas, &self.verify)
     }
     /// py: line 137
     pub fn __reduce_ex__(&self, _protocol: &Value) -> Result<Infallible, String> {
@@ -317,6 +318,8 @@ pub trait CallerTable: Send + Sync {
     /// Arrow type (`None` for an extension type or one arrow-rs cannot import, which equals no
     /// type the route expects).
     fn fields(&self) -> Vec<(Option<String>, Option<arrow_schema::DataType>)>;
+    /// `str(table.schema.field(index).type)`, for the message about a column of another type.
+    fn type_name(&self, index: usize) -> String;
     /// `table.column(index).nbytes` as the caller's PyArrow counts it (the capture's byte limit).
     fn nbytes(&self, index: usize) -> i64;
     /// `table.column(index).chunks`, imported as they are: no validation beyond the import's own.
@@ -349,6 +352,28 @@ impl SQLiteFileInput {
     }
 }
 
+/// The explicit limits of one `duckdb_arrow` call; a `None` field keeps its default.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DuckDBArrowResources {
+    pub input_bytes: Value,
+    pub memory_bytes: Value,
+    pub threads: Value,
+}
+impl DuckDBArrowResources {
+    /// The dataclass `repr()`.
+    ///
+    /// # Errors
+    /// What `repr()` of a field raises.
+    pub fn __repr__(&self) -> Result<String, pyvalue::PyError> {
+        Ok(format!(
+            "DuckDBArrowResources(input_bytes={}, memory_bytes={}, threads={})",
+            self.input_bytes.repr()?,
+            self.memory_bytes.repr()?,
+            self.threads.repr()?,
+        ))
+    }
+}
+
 /// py: `execution/_access.py:191` (a frozen dataclass with value equality).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExecutionLimits {
@@ -357,6 +382,7 @@ pub struct ExecutionLimits {
     pub max_rows: Value,
     pub max_bytes: Value,
     pub seconds: Value,
+    pub second_run: Value,
 }
 impl Default for ExecutionLimits {
     fn default() -> Self {
@@ -367,6 +393,7 @@ impl Default for ExecutionLimits {
             max_rows: int(1_048_576),
             max_bytes: int(64 * 1024 * 1024),
             seconds: Value::Float(20.0),
+            second_run: Value::Bool(true),
         }
     }
 }
@@ -377,20 +404,22 @@ impl ExecutionLimits {
     /// What `repr()` of a field raises.
     pub fn __repr__(&self) -> Result<String, pyvalue::PyError> {
         Ok(format!(
-            "ExecutionLimits(batch_rows={}, batch_bytes={}, max_rows={}, max_bytes={}, seconds={})",
+            "ExecutionLimits(batch_rows={}, batch_bytes={}, max_rows={}, max_bytes={}, seconds={}, second_run={})",
             self.batch_rows.repr()?,
             self.batch_bytes.repr()?,
             self.max_rows.repr()?,
             self.max_bytes.repr()?,
             self.seconds.repr()?,
+            self.second_run.repr()?,
         ))
     }
 
     /// `ex.ExecutionLimits(*fields)` of the caller's values, unchecked (a live request checks them
-    /// last, in `verify_execution_limits`): a count that is not an exact `int` becomes 0 and a
-    /// `seconds` that is not an `int` or `float` NaN, which that check refuses with the same
-    /// EXECUTION_LIMITS. The flag: `seconds` is an `int` past the float range (inf here), where
-    /// Python's check raises `math.isfinite`'s OverflowError once the counts pass.
+    /// last, in `verify_execution_limits`): a count that is not an exact `int` becomes 0, as
+    /// `max_bytes` does beside a `second_run` that is no `bool`, and a `seconds` that is not an
+    /// `int` or `float` NaN, which that check refuses with the same EXECUTION_LIMITS. The flag:
+    /// `seconds` is an `int` past the float range (inf here), where Python's check raises
+    /// `math.isfinite`'s OverflowError once the counts pass.
     pub fn private(
         &self,
     ) -> (
@@ -409,8 +438,13 @@ impl ExecutionLimits {
             batch_rows: count(&self.batch_rows),
             batch_bytes: count(&self.batch_bytes),
             max_rows: count(&self.max_rows),
-            max_bytes: count(&self.max_bytes),
+            max_bytes: if matches!(self.second_run, Value::Bool(_)) {
+                count(&self.max_bytes)
+            } else {
+                0
+            },
             seconds,
+            second_run: matches!(self.second_run, Value::Bool(true)),
         };
         (limits, overflow)
     }
@@ -452,6 +486,9 @@ impl ExecutionLimits {
         else {
             return Err(refused());
         };
+        let Value::Bool(second_run) = self.second_run else {
+            return Err(refused());
+        };
         if [batch_rows, batch_bytes, max_rows, max_bytes]
             .iter()
             .any(|&v| v <= 0)
@@ -478,6 +515,7 @@ impl ExecutionLimits {
             max_rows,
             max_bytes,
             seconds,
+            second_run,
         };
         verify_execution_limits(&limits).map_err(|error| {
             Box::new(Raised::from(

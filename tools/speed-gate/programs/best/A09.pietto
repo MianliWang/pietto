@@ -1,0 +1,28 @@
+from "binding.pietto" import source events
+
+def micros(t: Timestamp) -> Int | None: return ((((year(t) - 1) * 365 + (year(t) - 1) / 4 - (year(t) - 1) / 100 + (year(t) - 1) / 400 + day_of_year(t)) * 24 + hour(t)) * 60 + minute(t)) * 60000000 + second(t) * 1000000 + microsecond(t)
+
+query a09_times:
+    from events
+    select user_id, ingest_id, t = micros(event_time)
+
+query a09_events:
+    from a09_times
+    select:
+        user_id
+        t
+        previous = lag(t) window(partition by user_id order by t, ingest_id)
+
+query a09_gaps:
+    from a09_events
+    select user_id, gap = t - previous if t - previous <= 1800000000 else None
+
+query a09_users:
+    from a09_gaps
+    group by user_id
+    select user_id, sessions = count() - count(gap), total = coalesce(sum(gap), 0)
+
+query a09:
+    from a09_users
+    select user_id, sessions, avg_session_seconds = Float(total) / Float(sessions) / 1000000.0
+    order by user_id

@@ -28,6 +28,9 @@ use pyvalue::json::{Key, Value};
 use pyvalue::json_read::{Hooks, loads};
 use pyvalue::{PyInt, PyStr};
 
+#[path = "../../pietto-emit/tests/forge/recorded_orders.rs"]
+mod recorded_orders;
+
 fn get<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
     let Value::Object(pairs) = value else {
         panic!("not an object")
@@ -99,15 +102,15 @@ fn admitted_mysql(id: &str) -> Option<Value> {
     let (kind, length, pin, producer, parameters) = match id {
         "project/V_row_blocked/bool_comparison/mysql" => (
             "table",
-            17559,
-            "583a0d920bc980d0aaa8ff4f37ea931288c100c3c26e947da4f6bd376a3f3d5e",
+            17562,
+            "72adadc29d52e59868be832e01666c78362ab84967d8d61cd6e38bad4d6a65d1",
             "92bdcb9e29c6922b038f87b6365069210920fd5e80665fcc86654ac995e9c05e",
             "",
         ),
         "project/V_row_blocked/modulo/mysql" => (
             "table",
-            17801,
-            "1f4fa0998a683d2fb3485aac94d7767efc910d0bd2f5931e4b418b6f255bebc1",
+            17804,
+            "279718ed383b6b793c131a1b21820da0b097b8d194fe5aa85429fea897e06d27",
             "b8e01e8875c0bc2abe4f886c937bb819e25caa730c586c89e97a64aa204f7ea0",
             "",
         ),
@@ -120,10 +123,17 @@ fn admitted_mysql(id: &str) -> Option<Value> {
         ),
         "project/Q_query_parameters/typed_timestamp/mysql" => (
             "query",
-            33058,
-            "ba7008138f94e07799c1c65d556b2f94157a22c8191fbc2c8f0016d922bbddb7",
+            33063,
+            "87ab3f17347df9ac3d78d8b455e48fdbae32d0fccdb2be3a9dd77b29b9918cb8",
             "2c970535861da3c18fbb6cd756b18ccdf0834de52ad7249e3526d4de3c94acc9",
             r#"["since","Timestamp",false],["day","Date",false],["floor","Decimal",false]"#,
+        ),
+        "project/F_float_values/fg_widened/mysql" => (
+            "query",
+            33671,
+            "c26d21161c96cf20203fbcce51419b9e690c94c2ec1935b88f216ad99097d61f",
+            "3a8666dea3e6c2944854b0f67a001d968de6f1be3c36d7ac5dc9a7a5f532031f",
+            "",
         ),
         "project/F_float_values/fe_all/mysql" => (
             "query",
@@ -134,8 +144,8 @@ fn admitted_mysql(id: &str) -> Option<Value> {
         ),
         "project/F_float_values/fi_negative/mysql" => (
             "query",
-            34184,
-            "065d37b592db02834c0120a3c28bd84e1d30d2e787a2ed47fda9a98fe2b2b19f",
+            34185,
+            "4156f722aa08d0eb973e2378ba0443cb1d362ef5fdc72260e70090f2a8d1b021",
             "f82f1c1ae2750d693fae8ee3173da0dc266a9bf4968640b02992baf2f635ac6b",
             "",
         ),
@@ -144,13 +154,6 @@ fn admitted_mysql(id: &str) -> Option<Value> {
             15239,
             "2fae9a38557147fbe7db5163e880e5e8958ba272c42ac0c856b46e774fbe37c8",
             "b27bf81440fd0c2d44ae750e527a1ed1be697955771c7abb4786c691ca9dd69f",
-            "",
-        ),
-        "project/F_float_values/fg_widened/mysql" => (
-            "query",
-            33671,
-            "c26d21161c96cf20203fbcce51419b9e690c94c2ec1935b88f216ad99097d61f",
-            "3a8666dea3e6c2944854b0f67a001d968de6f1be3c36d7ac5dc9a7a5f532031f",
             "",
         ),
         _ => return None,
@@ -187,6 +190,7 @@ fn stages(line: &Value) -> Vec<(&'static str, Value, Value)> {
         &"contract.json".into(),
         &[],
         &field("policy"),
+        "v2",
     )
     .expect("a POLICIES name");
     let status = match &outcome {
@@ -221,12 +225,14 @@ fn stages(line: &Value) -> Vec<(&'static str, Value, Value)> {
     };
     let root = &artifact.request.verification.completed.root;
     let recorded = encode(&root.description, &s(&exported[2])).expect("the recorded text");
+    // The recorded payload says nothing of None in an order.
+    let recorded = recorded_orders::unplaced(std::str::from_utf8(&recorded).expect("UTF-8"));
     let length = i64::try_from(recorded.len()).expect("length");
     out.push((
         "description",
         list([
             Value::Int(PyInt::from(length)),
-            text(&content_pin(&recorded)),
+            text(&content_pin(recorded.as_bytes())),
         ]),
         list(exported[..2].iter().cloned()),
     ));
@@ -275,6 +281,7 @@ fn stages(line: &Value) -> Vec<(&'static str, Value, Value)> {
 
 #[test]
 fn bundle_facts_match_the_oracle() {
+    let _floats = pietto_syntax::forge_float_literals::read();
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let path = std::env::var("PIETTO_BUNDLE_FACTS").map_or_else(
         |_| manifest.join("tests/fixtures/bundle_facts.jsonl"),

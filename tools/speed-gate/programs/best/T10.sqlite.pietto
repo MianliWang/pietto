@@ -1,0 +1,12 @@
+from "binding.pietto" import source customer, source orders, source lineitem, source nation
+
+query t10:
+    from lineitem
+    inner join orders on l_orderkey == o_orderkey
+    inner join customer on o_custkey == c_custkey
+    inner join nation on customer.c_nationkey == nation.n_nationkey
+    where "1993-10-01" <= o_orderdate < "1994-01-01" and l_returnflag == "R"
+    group by c_custkey, c_name, c_acctbal, c_phone, n_name, c_address, c_comment
+    select c_custkey, c_name, revenue = sum(l_extendedprice * (1.0 - l_discount)), c_acctbal, n_name, c_address, c_phone, c_comment
+    order by revenue desc, c_custkey
+    limit 20

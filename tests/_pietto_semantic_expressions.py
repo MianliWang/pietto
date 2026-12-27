@@ -14,6 +14,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, NamedTuple
 
+from _pietto_cli_public import project, run
 import pietto.cli as cli
 
 
@@ -83,6 +84,13 @@ def run_json(
 def diagnostics(source: str, *options: str) -> tuple[Diagnostic, ...]:
     """`check`'s diagnostics, in its order."""
     return _diagnostics(run_json("check", source, *options))
+
+
+def project_diagnostics(source: str) -> tuple[Diagnostic, ...]:
+    """`check --project`'s diagnostics of an EXPLICIT_MODULES project of `source` alone."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = project(Path(directory), {"main.pietto": source})
+        return _diagnostics(run("check", "--project", root, "--format=json").json)
 
 
 def error_codes(source: str, *options: str) -> list[str]:

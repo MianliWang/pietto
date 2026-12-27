@@ -19,6 +19,8 @@ pub mod ast_builder;
 pub mod change;
 pub mod cst;
 pub mod follow;
+#[cfg(feature = "forge-float-literals")]
+pub mod forge_float_literals;
 pub mod frames;
 mod frames_bases;
 mod frames_table;

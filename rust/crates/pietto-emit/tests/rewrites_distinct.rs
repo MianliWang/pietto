@@ -39,6 +39,7 @@ const SOURCE: &str = "shape Keyed:
 shape Row:
     id: Int
     v: Int | None
+    id_key = unique(id)
 source others: Keyed = postgres.table(\"others\")
 source rows: Row = postgres.table(\"rows\")
 table by_v:

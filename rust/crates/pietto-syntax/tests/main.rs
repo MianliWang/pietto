@@ -20,10 +20,14 @@ mod fmtmig_oracle;
 mod forge_l5fp_front1;
 #[path = "forge_l5fx_front.rs"]
 mod forge_l5fx_front;
+#[path = "grouping_sets.rs"]
+mod grouping_sets;
 #[path = "h1_trace.rs"]
 mod h1_trace;
 #[path = "header_lines.rs"]
 mod header_lines;
+#[path = "model_blocks.rs"]
+mod model_blocks;
 #[path = "recovery.rs"]
 mod recovery;
 

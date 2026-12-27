@@ -31,6 +31,7 @@ pub fn row_field(
             kind: ProjectResolvedTypeKind::Builtin,
             symbol: None,
             nested: None,
+            digits: Default::default(),
         }),
         nullability: ProjectRowFieldNullability::NonNull,
         field_def: None,

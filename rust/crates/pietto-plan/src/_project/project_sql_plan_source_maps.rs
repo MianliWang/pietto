@@ -55,6 +55,7 @@ use crate::_project::project_sql_plan_expressions as row;
 use crate::_project::project_sql_plan_literals::{
     ProjectSQLFixedEnvelope, ProjectSQLLiteralPolicy, Witness as LiteralWitness,
 };
+use crate::_project::project_sql_plan_requirements::issues_once;
 use crate::_project::project_sql_plan_verification::{
     ProjectSQLPlanVerification, cause_raw, evidence_id, verify_project_sql_plan,
 };
@@ -127,6 +128,8 @@ pub const _KNOWN_NODES: &[NodeKind] = &[
     NodeKind::WhereClause,
     NodeKind::GroupByItem,
     NodeKind::GroupByClause,
+    NodeKind::GroupingSets,
+    NodeKind::GroupingSet,
     NodeKind::SelectItem,
     NodeKind::SatisfyingClause,
     NodeKind::QualifyClause,
@@ -763,6 +766,8 @@ pub struct ProjectSQLSourceMap {
     pub legacy_positions: Vec<Arc<ProjectSQLLegacySourcePosition>>,
     pub links: Vec<Arc<ProjectSQLSourceLink>>,
     pub indexes: Arc<ProjectSQLSourceMapIndexes>,
+    /// Set once its complete check passed against its own `source_verification`.
+    pub proven: pietto_project_base::_project::project_verification_scope::Proven,
 }
 
 /// The exception classes every `except` in this module names.
@@ -1310,9 +1315,8 @@ pub fn _predicate_source_routes(
             if let Some(n) = normalized_node
                 && !visited.insert((node_key(&authored), n))
             {
-                return Err(Raised::value_error(
-                    "Predicate normalization requires distinct tree occurrences.",
-                ));
+                // `max(a, b)` holds each argument twice, in its test and in its value.
+                continue;
             }
             let call = node_key(&normalized).and_then(|n| calls.get(&n));
             if let Some(call) = call {
@@ -2229,6 +2233,7 @@ pub fn _build_map(
         legacy_positions: legacy,
         links,
         indexes,
+        proven: Default::default(),
     }))
 }
 
@@ -2617,11 +2622,15 @@ impl ProjectSQLSourceMapVerification {
         source_map: &Arc<ProjectSQLSourceMap>,
         source_verification: &Arc<ProjectSQLPlanVerification>,
     ) -> Result<Self, Raised> {
-        let issues = match _verify_map(ast, source_map, source_verification) {
-            Ok(issues) => issues,
-            Err(raised) if caught(&raised) => vec![ProjectSQLSourceMapIssue::Structure],
-            Err(raised) => return Err(raised),
-        };
+        let own = Arc::ptr_eq(&source_map.source_verification, source_verification);
+        let issues = issues_once(
+            own.then_some(&source_map.proven),
+            "project_sql_plan_source_maps._verify_map",
+            || match _verify_map(ast, source_map, source_verification) {
+                Err(raised) if caught(&raised) => Ok(vec![ProjectSQLSourceMapIssue::Structure]),
+                checked => checked,
+            },
+        )?;
         Ok(Self {
             source_map: source_map.clone(),
             source_verification: source_verification.clone(),
@@ -2992,7 +3001,8 @@ mod tests {
 
     #[test]
     fn known_nodes_are_every_node_class_but_constant_def() {
-        // No check block reaches a plan: a project's module scripts leave checks out.
+        // No check block and no model reaches a plan: a project's module scripts leave them out. Nor
+        // do the keys of `total(m, by k)`, which only a model's measure takes.
         let expected: Vec<NodeKind> = NodeKind::ALL
             .iter()
             .copied()
@@ -3001,6 +3011,10 @@ mod tests {
                     kind,
                     NodeKind::ConstantDef
                         | NodeKind::CheckRuleDef
+                        | NodeKind::ModelDef
+                        | NodeKind::ModelPathDef
+                        | NodeKind::ModelMemberDef
+                        | NodeKind::CallKeys
                         | NodeKind::AuthoredWindowFrame
                         | NodeKind::WindowFrameBound
                 )

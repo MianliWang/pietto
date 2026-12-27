@@ -32,6 +32,8 @@ pub enum DataType {
     Date32,
     /// `pa.timestamp(unit, tz)`.
     Timestamp(String, Option<String>),
+    /// `pa.duration(unit)`.
+    Duration(String),
     /// `pa.uuid()`, the `arrow.uuid` extension type.
     Uuid,
     /// `pa.binary(width)`.
@@ -77,6 +79,7 @@ impl fmt::Display for DataType {
             Self::Date32 => f.write_str("date32[day]"),
             Self::Timestamp(unit, None) => write!(f, "timestamp[{unit}]"),
             Self::Timestamp(unit, Some(tz)) => write!(f, "timestamp[{unit}, tz={tz}]"),
+            Self::Duration(unit) => write!(f, "duration[{unit}]"),
             Self::Uuid => f.write_str("extension<arrow.uuid>"),
             Self::FixedSizeBinary(width) => write!(f, "fixed_size_binary[{width}]"),
             Self::List(item) => write!(f, "list<{item}>"),

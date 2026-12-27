@@ -413,17 +413,22 @@ impl Drop for X {
     }
 }
 
-/// `setup`: a v7 store over the small bundle template (its publisher closed), or None where
+/// `setup`: a v8 store over the small bundle template (its publisher closed), or None where
 /// the host's storage is not qualified.
 pub(super) fn setup(tag: &str) -> Option<X> {
     setup_with(tag, w::DEFAULT_BUDGET)
 }
 
 fn setup_with(tag: &str, budget: i64) -> Option<X> {
-    setup_over(tag, budget, &forge::small().template)
+    setup_over(tag, budget, &forge::small().template, w::FORMAT_V8)
 }
 
-fn setup_over(tag: &str, budget: i64, template: &Arc<ExecutionTemplate>) -> Option<X> {
+fn setup_over(
+    tag: &str,
+    budget: i64,
+    template: &Arc<ExecutionTemplate>,
+    format: &str,
+) -> Option<X> {
     let root = forge::scratch(tag);
     if !forge::qualified(&root) {
         return None;
@@ -431,7 +436,7 @@ fn setup_over(tag: &str, budget: i64, template: &Arc<ExecutionTemplate>) -> Opti
     // Python's fixture skips without the pinned extras; here they are the shell's answer.
     let _ = ex::PIN_CHECK.set(|_, _, _| Ok(()));
     let workspace =
-        forge::create_workspace(&root.join("workspace"), budget, w::FORMAT_V7).expect("create");
+        forge::create_workspace(&root.join("workspace"), budget, format).expect("create");
     let job = forge::text(
         &s::register_job(&workspace, template, &forge::op()).expect("job"),
         "job",
@@ -507,6 +512,7 @@ fn source(generation: &str, batch_rows: i64) -> Arc<rt::NativeSource> {
             sslmode: "disable".to_owned(),
             ca_file: None,
         })),
+        verify: pietto_exec::_project::project_execution::Verify::Trust,
         schemas: vec!["public".to_owned(), "pg_catalog".to_owned()],
         limits: ex::ExecutionLimits {
             batch_rows,
@@ -742,7 +748,8 @@ fn a_worker_loads_a_job_of_a_deep_query() {
     let run = || {
         let deep = "where id > 1".to_owned() + &" and other is None".repeat(200);
         let built = forge::compiled_template(&forge::SMALL_SOURCE.replace("where id > 1", &deep));
-        let Some(x) = setup_over("rt-deep", w::DEFAULT_BUDGET, &built.template) else {
+        let Some(x) = setup_over("rt-deep", w::DEFAULT_BUDGET, &built.template, w::FORMAT_V8)
+        else {
             return;
         };
         plan(&x.store.generation, vec![rows(1)]);
@@ -996,13 +1003,17 @@ fn test_partial_failure_rolls_back_the_whole_vector() {
 
 /// `s15.sink(x.root / "sink")`, closed.
 fn sink(x: &X) -> k::Sink {
+    sink_of(x, w::DEFAULT_BUDGET)
+}
+
+fn sink_of(x: &X, budget: i64) -> k::Sink {
     let root = x.root.join("sink");
     let handle = k::create_sink(
         root.to_str().expect("UTF-8"),
         "s15.reference",
         1,
         86400,
-        w::DEFAULT_BUDGET,
+        budget,
         w::Number::Float(5.0),
     )
     .expect("create_sink");
@@ -1033,15 +1044,19 @@ struct SinkLock {
 /// `sqlite3.connect(root + "/sink.sqlite", isolation_level=None, timeout=5)` holding
 /// `BEGIN IMMEDIATE`: the sink is busy.
 fn lock_sink(handle: &k::Sink) -> SinkLock {
+    let lock = beside(handle);
+    (lock.connection.execute_batch("BEGIN IMMEDIATE")).expect("BEGIN IMMEDIATE");
+    lock
+}
+
+/// A second connection to the sink's database.
+fn beside(handle: &k::Sink) -> SinkLock {
     let path = format!("{}/sink.sqlite", handle.root);
     let held = pietto_drivers::in_process::admit(std::path::Path::new(&path)).expect("admit");
     let connection = rusqlite::Connection::open(&path).expect("open");
     connection
         .busy_timeout(Duration::from_secs(5))
         .expect("timeout");
-    connection
-        .execute_batch("BEGIN IMMEDIATE")
-        .expect("BEGIN IMMEDIATE");
     SinkLock {
         connection,
         _held: held,
@@ -1987,4 +2002,378 @@ fn test_a_unit_ends_whatever_its_worker_raises_at_its_end() {
         .map(|(_, text)| text.clone())
         .collect();
     assert_eq!(excepthook, ["RUNTIME_ACCOUNTING"]);
+}
+
+// --- why a run failed ------------------------------------------------------------------------
+
+/// What a `Unit.classify` is given, in words.
+pub(super) fn told(ended: &rt::Ended<'_>) -> Option<String> {
+    let error = (ended.error).map_or_else(|| "no error".to_owned(), ToString::to_string);
+    let owner = ended.owner.is_some();
+    Some(format!(
+        "{error} owner={owner} deadline={} cancelled={}",
+        ended.deadline, ended.cancelled
+    ))
+}
+
+/// A capture for an operation of the caller's, which the workspace holds, and that operation.
+fn asked(x: &X) -> (String, rt::Unit) {
+    let operation = forge::op();
+    s::register_job(&x.store.workspace, &forge::small().template, &operation).expect("job");
+    let unit = rt::Unit {
+        operation: Some(operation.clone()),
+        classify: Some(told),
+        ..unit_of(x, "CAPTURE", None)
+    };
+    (operation, unit)
+}
+
+/// What a later process reads of `operation`'s run.
+fn later(x: &X, operation: &str) -> Option<String> {
+    let workspace = &x.store.workspace;
+    let opened = forge::open_workspace(&workspace.root, &workspace.identity).expect("open");
+    let read = s::recorded_failure(&opened, operation).expect("recorded_failure");
+    opened.close().expect("close");
+    read
+}
+
+/// The reason of a failed run is its reply's, and is recorded with the end of its attempt for the
+/// caller's operation. A v7 workspace has no place for it.
+#[test]
+fn a_failed_runs_reason_is_recorded_for_its_operation() {
+    let failed =
+        "JobStoreError: SIMULATED_NATIVE_FAILURE owner=false deadline=false cancelled=false";
+    for (tag, format, recorded) in [
+        ("rt-reason-v8", w::FORMAT_V8, Some(failed)),
+        ("rt-reason-v7", w::FORMAT_V7, None),
+    ] {
+        let template = &forge::small().template;
+        let Some(x) = setup_over(tag, w::DEFAULT_BUDGET, template, format) else {
+            return;
+        };
+        let opened = runtime(&x, policy());
+        let run = |unit| terminal(&opened, &opened.submit(Arc::new(unit)).expect("submit"));
+        plan(&x.store.generation, vec![rows(1), Item::Fail]);
+        let (operation, unit) = asked(&x);
+        let state = run(unit);
+        assert_eq!(terminal_of(&state), "FAILED");
+        assert_eq!(state.reason.as_deref(), Some(failed));
+        assert_eq!(later(&x, &operation).as_deref(), recorded, "{format}");
+        let held = record(&x, &x.store.job);
+        assert_eq!(held.attempts[0].terminal.as_deref(), Some("OUTCOME"));
+        // An operation whose run has not failed has none, nor has a run before its attempt.
+        assert_eq!(later(&x, &forge::op()), None);
+        let (other, generation) = job(&x);
+        plan(&generation, vec![rows(1)]);
+        let (operation, unit) = asked(&x);
+        let state = run(rt::Unit {
+            job: other,
+            generation,
+            ..unit
+        });
+        assert_eq!(terminal_of(&state), "COMPLETED");
+        assert_eq!((state.reason, later(&x, &operation)), (None, None));
+        let (operation, unit) = asked(&x);
+        let state = run(rt::Unit {
+            trust: Some(trust(&"0".repeat(64))),
+            ..unit
+        });
+        assert_eq!(terminal_of(&state), "FAILED");
+        let reason = state.reason.unwrap_or_default();
+        assert!(
+            reason.starts_with("JobStoreError: JOB_TRUST_INPUT"),
+            "{reason}"
+        );
+        assert_eq!(later(&x, &operation), None);
+        verified(&x);
+    }
+}
+
+/// A run that the runtime stopped says at what: its deadline or a cancel.
+#[test]
+fn a_stopped_runs_reason_names_the_deadline_or_the_cancel() {
+    for cancel in [false, true] {
+        let Some(x) = setup(&format!("rt-reason-stopped-{cancel}")) else {
+            return;
+        };
+        let opened = runtime(&x, policy());
+        let (held, item) = gate();
+        plan(&x.store.generation, vec![rows(1), item]);
+        let (operation, unit) = asked(&x);
+        let seconds = if cancel { 600 } else { 10 };
+        let handle = (opened.submit(Arc::new(rt::Unit { seconds, ..unit }))).expect("submit");
+        assert!(held.entered());
+        if cancel {
+            opened.cancel(&handle).expect("cancel");
+        }
+        let state = terminal(&opened, &handle);
+        let (word, why) = if cancel {
+            ("CANCELLED", "deadline=false cancelled=true")
+        } else {
+            ("STOPPED", "deadline=true cancelled=false")
+        };
+        assert_eq!(terminal_of(&state), word);
+        let reason = state.reason.unwrap_or_default();
+        assert!(reason.ends_with(why), "{reason}");
+        assert_eq!(later(&x, &operation), Some(reason));
+        verified(&x);
+    }
+}
+
+/// A run whose rows were all read, but whose end the store could not record, says so.
+#[test]
+fn a_completed_run_whose_end_is_not_recorded_has_a_reason() {
+    let Some(x) = setup("rt-reason-closure") else {
+        return;
+    };
+    let opened = runtime(&x, policy());
+    plan(&x.store.generation, vec![rows(1)]);
+    let (operation, unit) = asked(&x);
+    hook(&x, "commit", |connection| {
+        let ended = connection.is_some_and(|c| {
+            c.query_row("SELECT count(*) FROM attempt_terminal", [], |r| r.get(0)) == Ok(1)
+        });
+        ended.then(|| JobError::Sqlite(rusqlite::Error::QueryReturnedNoRows))
+    });
+    let state = terminal(&opened, &opened.submit(Arc::new(unit)).expect("submit"));
+    assert_eq!(terminal_of(&state), "COMPLETED");
+    let reason = state.reason.unwrap_or_default();
+    assert!(reason.contains("owner=false deadline=false"), "{reason}");
+    assert_eq!(later(&x, &operation), None);
+}
+
+/// A run whose cleanup is not finished has its reason while it waits, as its reply is given then.
+#[test]
+fn a_run_that_waits_for_its_cleanup_has_a_reason() {
+    let Some(x) = setup("rt-reason-cleanup") else {
+        return;
+    };
+    let opened = runtime(&x, policy());
+    cleanup(
+        &plan(&x.store.generation, vec![rows(1)]),
+        vec![Cleanup::Fail],
+    );
+    let (operation, unit) = asked(&x);
+    let handle = opened.submit(Arc::new(unit)).expect("submit");
+    let waits = || {
+        let state = opened.wait(&handle, 0.0).expect("wait");
+        state.activity.as_deref() == Some("WAITING_FOR_CLEANUP")
+    };
+    assert!(wait_for(waits, TIMEOUT));
+    let waiting = opened.query(&handle).expect("query");
+    let reason = "no error owner=false deadline=false cancelled=false";
+    assert_eq!(
+        (waiting.terminal, waiting.reason.as_deref()),
+        (None, Some(reason))
+    );
+    opened.resume(&handle).expect("resume");
+    let state = terminal(&opened, &handle);
+    assert_eq!(
+        (terminal_of(&state), state.reason.as_deref()),
+        ("COMPLETED", Some(reason))
+    );
+    assert_eq!(later(&x, &operation).as_deref(), Some(reason));
+}
+
+/// The only unit of its runtime waits for no room, which nothing can give it: it is refused at
+/// once, with that as its reason.
+#[test]
+fn a_lone_run_without_room_is_refused_at_once() {
+    for full in ["WORKSPACE_BUDGET", "STORE_LIMIT"] {
+        let Some(x) = setup(&format!("rt-reason-{full}")) else {
+            return;
+        };
+        let opened = runtime(&x, policy());
+        hook(&x, "_insert_admission", move |_| {
+            Some(JobError::store(full))
+        });
+        let (_, unit) = asked(&x);
+        let unit = rt::Unit {
+            alone: true,
+            seconds: 2 * TIMEOUT as i64,
+            ..unit
+        };
+        let state = terminal(&opened, &opened.submit(Arc::new(unit)).expect("submit"));
+        assert_eq!(terminal_of(&state), "REFUSED");
+        let reason = format!("JobStoreError: {full} owner=false deadline=false cancelled=false");
+        assert_eq!(state.reason, Some(reason));
+    }
+}
+
+/// A relay that its sink refuses in the middle of a batch has the refusal as its reason while it
+/// waits and, when it ends there, in its record. When the sink takes the row it goes on, and a
+/// later failure has a reason of its own.
+#[test]
+fn a_relay_that_its_sink_refuses_says_so_until_it_goes_on() {
+    let full = "JobStoreError: SINK_SPACE owner=false deadline=false cancelled=false";
+    for room in [true, false] {
+        let Some(x) = setup(&format!("rt-reason-sink-{room}")) else {
+            return;
+        };
+        let opened = runtime(&x, policy());
+        let handle = sink(&x);
+        // The disk is full after three rows, until there is room.
+        let freed = Arc::new(AtomicBool::new(false));
+        let (seen, rows_in) = (Arc::clone(&freed), AtomicUsize::new(0));
+        w::fault::install("_sink_admit", &handle.root, move |_| {
+            (rows_in.fetch_add(1, Ordering::SeqCst) >= 3 && !seen.load(Ordering::SeqCst))
+                .then(|| JobError::store("SINK_SPACE"))
+        });
+        plan(&x.store.generation, vec![rows(64), Item::Fail]);
+        let (operation, unit) = asked(&x);
+        let relay = opened
+            .submit(Arc::new(rt::Unit {
+                mode: "RELAY".to_owned(),
+                sink: Some(sink_target(&handle)),
+                source: Some(source(&x.store.generation, 64)),
+                rows: 64,
+                seconds: if room { 600 } else { 20 },
+                ..unit
+            }))
+            .expect("submit");
+        let waits = |state: &rt::UnitState| {
+            assert_eq!(
+                (state.terminal.as_deref(), state.reason.as_deref()),
+                (None, Some(full)),
+                "{state:?}"
+            );
+        };
+        waits(&(opened.wait_activity(&relay, "WAITING_FOR_DOWNSTREAM", TIMEOUT)).expect("wait"));
+        let seen = |sql| count(&x.store.workspace, sql, &[]);
+        assert_eq!(seen("SELECT count(*) FROM sink_observation"), 3);
+        // Another try finds the sink as it was.
+        waits(&opened.relieve(&relay, TIMEOUT).expect("relieve"));
+        if room {
+            freed.store(true, Ordering::SeqCst);
+            opened.resume(&relay).expect("resume");
+        }
+        let state = terminal(&opened, &relay);
+        let (word, reason) = if room {
+            let failed = full.replace("SINK_SPACE", "SIMULATED_NATIVE_FAILURE");
+            ("FAILED", failed)
+        } else {
+            ("STOPPED", full.to_owned())
+        };
+        assert_eq!(
+            (terminal_of(&state), state.reason.as_ref()),
+            (word, Some(&reason)),
+            "{state:?}"
+        );
+        assert_eq!(later(&x, &operation), Some(reason));
+        let rows = if room { 64 } else { 3 };
+        assert_eq!(seen("SELECT count(*) FROM sink_observation"), rows);
+        verified(&x);
+    }
+}
+
+/// A relay whose deadline comes while the busy sink makes it wait ends with the refusal, and does
+/// not say that it waits once more: in its own step and in the one that a resume starts, also when
+/// the rows that the sink took before cannot be confirmed any more.
+#[test]
+fn a_relay_that_ends_at_a_busy_sink_says_so() {
+    let expired = Some("JobStoreError:ACCEPTANCE_EXPIRED");
+    // The try that is refused at once, before a resume; the one that waits; how often it says so.
+    'ends: for (refused, last, failure, waits) in [
+        (None, 3, expired, 0),
+        (Some(3), 7, expired, 1),
+        (Some(0), 1, None, 1),
+    ] {
+        // Seconds that end before the last try, on a slow host, show nothing.
+        for seconds in [4, 12, 40] {
+            let Some(x) = setup(&format!("rt-reason-sink-busy-{last}-{seconds}")) else {
+                return;
+            };
+            let opened = runtime(&x, policy());
+            let handle = sink(&x);
+            let tries = Arc::new(AtomicUsize::new(0));
+            let seen = Arc::clone(&tries);
+            w::fault::install("_sink_admit", &handle.root, move |_| {
+                let row = seen.fetch_add(1, Ordering::SeqCst);
+                if row == last {
+                    std::thread::sleep(Duration::from_millis(seconds * 1000 + 500));
+                }
+                (row == last || Some(row) == refused).then(|| JobError::store("SINK_BUSY"))
+            });
+            plan(&x.store.generation, vec![rows(64)]);
+            let (operation, unit) = asked(&x);
+            let relay = opened
+                .submit(Arc::new(rt::Unit {
+                    mode: "RELAY".to_owned(),
+                    sink: Some(sink_target(&handle)),
+                    source: Some(source(&x.store.generation, 64)),
+                    rows: 64,
+                    seconds: seconds as i64,
+                    ..unit
+                }))
+                .expect("submit");
+            if refused.is_some() {
+                (opened.wait_activity(&relay, "WAITING_FOR_DOWNSTREAM", TIMEOUT)).expect("wait");
+                opened.resume(&relay).expect("resume");
+            }
+            let state = terminal(&opened, &relay);
+            if tries.load(Ordering::SeqCst) <= last {
+                continue;
+            }
+            assert_eq!(
+                (terminal_of(&state), state.failure.as_deref()),
+                ("STOPPED", failure),
+                "{state:?}"
+            );
+            let reason = state.reason.as_deref().expect("a reason");
+            assert!(reason.starts_with("JobStoreError: SINK_BUSY "), "{state:?}");
+            assert_eq!(events(&state, "WAITING_FOR_DOWNSTREAM").len(), waits);
+            assert_eq!(later(&x, &operation).as_deref(), Some(reason));
+            verified(&x);
+            continue 'ends;
+        }
+        panic!("the seconds ended before try {last}");
+    }
+}
+
+/// A sink without room keeps what it has: the relay ends with that, and waits for nothing.
+#[test]
+fn a_relay_into_a_sink_without_room_ends_with_that() {
+    const RESERVE: i64 = w::MIN_BUDGET - w::CONTROL_RESERVE;
+    let Some(x) = setup("rt-reason-sink-full") else {
+        return;
+    };
+    let opened = runtime(&x, policy());
+    let handle = sink_of(&x, w::MIN_BUDGET);
+    let other = beside(&handle);
+    // Room for some of the 64 rows: each commit takes several pages.
+    (other.connection)
+        .execute(
+            "INSERT INTO effect VALUES ('filler', '', 0, '', ?, '', 'filler', 1, 0)",
+            ["x".repeat(usize::try_from(RESERVE - 256 * 1024).expect("size"))],
+        )
+        .expect("filler");
+    (other.connection)
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+        .expect("checkpoint");
+    plan(&x.store.generation, vec![rows(64)]);
+    let (operation, unit) = asked(&x);
+    let relay = opened
+        .submit(Arc::new(rt::Unit {
+            mode: "RELAY".to_owned(),
+            sink: Some(sink_target(&handle)),
+            source: Some(source(&x.store.generation, 64)),
+            rows: 64,
+            ..unit
+        }))
+        .expect("submit");
+    let state = terminal(&opened, &relay);
+    let full = "JobStoreError: SINK_BUDGET owner=false deadline=false cancelled=false";
+    assert_eq!(
+        (terminal_of(&state), state.reason.as_deref()),
+        ("FAILED", Some(full)),
+        "{state:?}"
+    );
+    assert_eq!(later(&x, &operation).as_deref(), Some(full));
+    let confirmed = count(
+        &x.store.workspace,
+        "SELECT count(*) FROM sink_observation",
+        &[],
+    );
+    assert!((1..64).contains(&confirmed), "{confirmed}");
+    verified(&x);
 }

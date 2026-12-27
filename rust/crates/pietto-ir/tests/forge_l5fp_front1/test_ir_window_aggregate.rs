@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
 use pietto_ir::ir::model::{
-    AggregateCallIR, AggregateWindowCallIR, BinaryIR, ExpressionIR, LiteralIR, StaticValue,
-    TypeRefIR, WindowFrameBoundIR, WindowFrameBoundKindIR, WindowFrameExclusionIR, WindowFrameIR,
-    WindowFrameUnitIR, WindowSpecIR,
+    AggregateCallIR, AggregateWindowCallIR, BinaryIR, ExpressionIR, LiteralIR, NullabilityIR,
+    StaticValue, TypeRefIR, WindowFrameBoundIR, WindowFrameBoundKindIR, WindowFrameExclusionIR,
+    WindowFrameIR, WindowFrameUnitIR, WindowSpecIR,
 };
 
 use crate::forge::build;
@@ -107,19 +107,29 @@ fn test_aggregate_window_carrier_rejects_forged_argument_and_result_contracts() 
         ValueError,
         contract
     );
-    let decimal_with_literal = binary(
-        decimal_total.arguments[0].clone(),
-        "+",
-        literal.clone(),
-        decimal_total,
-        decimal_total.value_type.clone(),
-    );
-    assert_py_err!(
-        forged!(**decimal_total, arguments = vec![decimal_with_literal]),
-        ValueError,
-        contract
-    );
+    // Beside a Decimal an Int literal is an exact number of known digits, and a Float is not.
+    let decimal_with = |literal: ExpressionIR| {
+        let argument = binary(
+            decimal_total.arguments[0].clone(),
+            "+",
+            literal,
+            decimal_total,
+            decimal_total.value_type.clone(),
+        );
+        forged!(**decimal_total, arguments = vec![argument])
+    };
+    decimal_with(literal.clone()).expect("a Decimal and an Int literal");
+    let float = ExpressionIR::LiteralIR(Arc::new(LiteralIR {
+        span: total.span.clone(),
+        value_type: Arc::new(TypeRefIR {
+            canonical_name: "Float".to_owned(),
+            ..(*value_type(&id)).clone()
+        }),
+        value: StaticValue::Float(1.5),
+    }));
+    assert_py_err!(decimal_with(float), ValueError, contract);
     let forged_grouped_value = ExpressionIR::AggregateCallIR(Arc::new(AggregateCallIR {
+        or_zero: false,
         span: total.span.clone(),
         value_type: value_type(&id),
         function: "bogus".to_owned(),
@@ -132,10 +142,11 @@ fn test_aggregate_window_carrier_rejects_forged_argument_and_result_contracts() 
         contract
     );
     // A window's min reads a field or a grouped value, never another value.
+    let least = with!(*total.value_type, nullability = NullabilityIR::Nullable);
     let int_min = forged!(
         **earliest,
         arguments = total.arguments.clone(),
-        value_type = total.value_type.clone()
+        value_type = Arc::new(least)
     )
     .expect("an Int min");
     let id_plus_one = binary(id.clone(), "+", literal.clone(), total, value_type(&id));

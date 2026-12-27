@@ -5,8 +5,9 @@ use std::process::Command;
 use pietto_ast::ast_nodes::Ast;
 use pietto_cli_core::cli::main;
 use pietto_project::_project::check::{
-    _check_project_semantics_with_facts, check_project_parse_only,
+    _check_project_semantics_with_facts, EditorPass, check_project_parse_only,
 };
+use pietto_project::_project_explain::lineage::EditorModule;
 use pietto_project::forge_counters::PROJECTED;
 use pietto_project::py::StrOrPath;
 use pyvalue::PyStr;
@@ -74,7 +75,19 @@ fn test_cli_project_checks_do_not_build_editor_facts() {
         None,
         &BTreeSet::new(),
     );
-    let (_, _, _, _, facts) = _check_project_semantics_with_facts(&mut ast, &parsed, true);
+    let modules: Vec<_> = (parsed.parsed_inputs.iter())
+        .map(|input| EditorModule {
+            path: input.path.clone(),
+            script: input.script,
+            changes: Vec::new(),
+        })
+        .collect();
+    let (_, _, _, _, facts) = _check_project_semantics_with_facts(
+        &mut ast,
+        &parsed,
+        Some(&mut EditorPass::of(&modules, &mut Default::default())),
+        None,
+    );
     assert_eq!((facts.len(), PROJECTED.with_borrow(Vec::len)), (2, 1));
     let _ = std::fs::remove_dir_all(root.parent().expect("parent"));
 }

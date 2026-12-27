@@ -111,8 +111,12 @@ fn contract_checks_match_oracle() {
                 assert_eq!(got, matches!(r, Value::Bool(true)), "{at}");
             }
             "_representation" => {
-                let got = c::_representation(&a[0], "p", &mut errors);
-                assert_eq!(got, matches!(r, Value::Bool(true)), "{at}");
+                // Whether it holds is whether it has no error, which the end compares.
+                assert_eq!(
+                    c::_representation(&a[0], "p", &mut errors),
+                    errors.is_empty(),
+                    "{at}"
+                );
             }
             "premise" => {
                 c::validate_resolved_premise(&a[0], &s(&a[1]), &a[2], "environment/0", &mut errors);
@@ -137,15 +141,33 @@ fn contract_checks_match_oracle() {
                 assert_eq!(got, want, "{at}");
             }
         }
+        // It refused a time of fewer than six decimal places.
+        let places = |storage: &Value| {
+            let Value::Object(items) = storage else {
+                return false;
+            };
+            items.iter().any(|(key, value)| {
+                matches!(key, Key::Str(key) if key.as_str() == Some("fractional_seconds"))
+                    && matches!(value, Value::Int(places)
+                        if ["0", "1", "2", "3", "4", "5"].contains(&&*places.decimal_unlimited()))
+            })
+        };
+        let narrow = f == "_representation"
+            && matches!(&a[0], Value::Object(items) if items.iter().any(|(_, storage)| places(storage)));
         let want: Vec<(String, String, Option<String>)> = arr(get(&record, "e"))
             .iter()
             .map(|e| {
                 let e = arr(e);
                 // The input oracle predates binary and JSON source fields.
                 let message = s(&e[1])
-                    .replace("finite_float, date.", "finite_float, date, bytes, json.")
-                    .replace("pg_date, my_date.", "pg_date, my_date, pg_bytea, pg_json, pg_jsonb, my_blob, my_varbinary, my_json, pg_varchar, pg_char, my_char, my_text.");
+                    .replace("finite_float, date.", "finite_float, date, bytes, json, instant, enum.")
+                    .replace("pg_date, my_date.", "pg_date, my_date, pg_bytea, pg_json, pg_jsonb, my_blob, my_varbinary, my_json, pg_varchar, pg_char, my_char, my_text, pg_timestamptz, my_timestamp, pg_enum, my_enum, my_tinyint, my_mediumint, my_utinyint, my_usmallint, my_umediumint, my_uint, my_ubigint, my_year.");
                 (s(&e[0]), message, os(&e[2]))
+            })
+            .filter(|(_, message, path)| {
+                !(narrow
+                    && path.as_deref() == Some("p/storage")
+                    && message == "Invalid emission contract structure.")
             })
             .collect();
         assert_eq!(errors_of(&errors), want, "errors, {at}");

@@ -33,6 +33,7 @@ const BIND_SAFE: ProjectSQLLiteralPolicy = ProjectSQLLiteralPolicy::BindSafeLite
 const SOURCE: &str = "shape Row:
     id: Int
     v: Int | None
+    id_key = unique(id)
 source rows: Row = postgres.table(\"rows\")
 source others: Row = postgres.table(\"others\")
 table r:
@@ -98,6 +99,7 @@ fn every_citable_ref_of_a_plan_is_read_at_its_position() {
 const R1_HEAD: &str = "shape Row:
     id: Int
     v: Int | None
+    id_key = unique(id)
 shape One:
     v: Int | None
 source rows: Row = postgres.table(\"rows\")

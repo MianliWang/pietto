@@ -69,7 +69,9 @@ fn semantic(ast: &Ast, script: pietto_ast::ast_nodes::Id<Script>) -> Vec<String>
     }
     let found = rc::capture_diagnostics(ast, script, FRAMES).expect("in bounds");
     for (index, diagnostic) in found.iter().enumerate() {
-        lines.push(format!("Z D{index:04} {}", diagnostic.repr()));
+        // Python's message names no way out.
+        let known = diagnostic.repr().replace(rc::_OWN_QUERY_HINT, "");
+        lines.push(format!("Z D{index:04} {known}"));
     }
     lines
 }

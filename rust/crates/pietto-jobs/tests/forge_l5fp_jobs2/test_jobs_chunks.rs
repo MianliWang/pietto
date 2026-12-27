@@ -27,7 +27,7 @@ fn test_mismatched_or_future_versions_refuse_before_sqlite() {
     let rewrites = [
         ("features", "[]"),
         ("format", "\"pietto.job-workspace.v1\""),
-        ("format", "\"pietto.job-workspace.v8\""),
+        ("format", "\"pietto.job-workspace.v9\""),
         ("features", "[\"result-chunks\",\"gc\"]"),
     ];
     for (name, value) in rewrites {
@@ -50,7 +50,7 @@ fn test_mismatched_or_future_versions_refuse_before_sqlite() {
         // `None` and `bytes` are type-enforced (`&str`).
         let other = tmp.join("other");
         raises_store(
-            forge::create_workspace(&other, w::DEFAULT_BUDGET, "pietto.job-workspace.v8"),
+            forge::create_workspace(&other, w::DEFAULT_BUDGET, "pietto.job-workspace.v9"),
             "WORKSPACE_FORMAT",
         );
         assert!(!other.exists());

@@ -11,6 +11,7 @@ import warnings
 
 from pietto.execution._access import (
     DuckDBArrowInput,
+    DuckDBArrowResources,
     ExecutionLimits,
     MySQLAccess,
     MySQLDeploymentPremise,
@@ -31,11 +32,31 @@ __all__ = [
     "Outcome",
     "ResultBatch",
     "ResultHandle",
+    "RowSecurity",
     "UnclosedHandleWarning",
     "execute",
 ]
 
 ROUTES = ("postgres_rows", "postgres_adbc", "mysql_rows", "duckdb_arrow", "sqlite_file")
+
+
+@dataclass(frozen=True, slots=True)
+class RowSecurity:
+    """Whose rows a PostgreSQL attempt saw of one relation.
+
+    ``relation`` is a table with row security, or a view that tests
+    ``current_user`` itself. ``role`` is the connection's role.
+    ``policies_of`` is the role whose policies the server applies to the table:
+    the same one, or the owner of the view through which the query reads it; it
+    is None for a view that tests ``current_user``. ``active`` is False where
+    that role reads past the policies, as the table's owner, a superuser and a
+    role with BYPASSRLS do.
+    """
+
+    relation: tuple[str, str]
+    role: str
+    policies_of: str | None
+    active: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,8 +72,15 @@ class Outcome:
     acknowledged it, and UNKNOWN stays UNKNOWN. ``remote_source_use_end`` is
     TRANSACTION_ACK only then, otherwise REMOTE_QUIESCENCE_UNCONFIRMED.
     ``primary`` is the failure that ended the attempt and ``cleanup_failures``
-    the cleanup steps that failed after it. Once the attempt is closed, its
-    outcome no longer changes.
+    the cleanup steps that failed after it. ``resources`` holds the limits
+    that a ``duckdb_arrow`` attempt runs under, each field set, and is None on
+    the other routes. ``notes`` holds a word for each thing that a reader of
+    the rows should know of how the attempt went, and is empty else:
+    ``second_run_with_big_tables``, of a ``mysql_rows`` attempt whose rows are
+    those of the moment of its second run (``ExecutionLimits.second_run``).
+    ``row_security`` says whose rows a PostgreSQL attempt saw, with one
+    RowSecurity for each relation whose rows depend on the role.
+    Once the attempt is closed, its outcome no longer changes.
     """
 
     attempt: str
@@ -74,6 +102,9 @@ class Outcome:
     cleanup_failures: tuple[Failure, ...]
     premise_compliance: str = "NOT_INDEPENDENTLY_VERIFIED"
     native_definition_lifetime_exclusion: str = "NOT_DEMONSTRATED"
+    resources: DuckDBArrowResources | None = None
+    notes: tuple[str, ...] = ()
+    row_security: tuple[RowSecurity, ...] = ()
 
 
 class UnclosedHandleWarning(ResourceWarning):
@@ -96,10 +127,6 @@ class UnclosedHandleWarning(ResourceWarning):
 # (pietto-native's Dropped); it never calls it, so _outcome is only its name.
 # fmt: off
 def _outcome(*arguments, **keywords): ...
-
-
-
-
 
 
 
@@ -268,7 +295,7 @@ class ResultHandle:
         """Request cancellation; the sole cross-thread handle operation.
 
         It returns ``None``. Its settled requested/sent/observed facts and
-        terminal winner are in ``outcome``; a late request is a no-op.
+        terminal winner are in ``outcome``; a late request selects no other terminal.
         """
         raise NotImplementedError
 
@@ -287,6 +314,7 @@ def execute(
     isolation: str = "stable",
     values: tuple | None = None,
     parameters: dict[str, object] | None = None,
+    resources: DuckDBArrowResources | None = None,
 ) -> ResultHandle:
     """Prepare one attempt of ``query`` and return its unopened ResultHandle.
 
@@ -297,15 +325,19 @@ def execute(
     ``stable`` (REPEATABLE READ READ ONLY on the PostgreSQL and MySQL routes)
     or ``serializable``. ``values`` is None, which binds the values the query
     was compiled with, or a tuple with exactly one value of its slot's exact
-    type for each of ``query.slots``; nothing is converted. ``parameters``
+    type for each of ``query.slots``; nothing is converted, but a ``Decimal``
+    slot takes an int too, and only a number that its type holds exactly.
+    ``parameters``
     gives the query's declared parameters (``query.parameters``) by name: a
     dict with exactly one entry for each, whose value has the parameter's
     exact type, or is None for a nullable parameter; nothing is converted.
-    None is an empty dict. Every request
+    None is an empty dict. ``resources`` is None or, on ``duckdb_arrow`` only,
+    a DuckDBArrowResources that changes what the attempt may use. Every request
     check runs here, before any connection: first query, route, access,
     premise and limits are given and of the right type and isolation is
     given, in that order, with the route's availability for the query
-    checked right after its type (PIE-R1003); then ``values`` is None or a
+    checked right after its type (PIE-R1003), and ``resources`` after limits;
+    then ``values`` is None or a
     tuple and ``parameters`` is None or a dict with string keys
     (PIE-R1002); then the query is bound afresh to the values and
     parameters (PIE-R1006, PIE-R1004) and the installed code identity is
@@ -325,10 +357,11 @@ def execute(
     limits values, in this order: each input's name is a non-empty string
     and its table a ``pyarrow.Table`` already loaded, the names are distinct
     and are exactly the contract's ``relation.name`` values that the query
-    reads, then isolation and limits; then the loaded PyArrow is the pinned
-    distribution (PIE-R2001 when it is not installed, otherwise PIE-R2002,
-    raised here as RequestRejected), and each table's selected columns are
-    admitted and copied (PIE-R1002 ``source_*``, ``capture_*``). The handle
+    reads, then isolation, limits and resources; then the loaded PyArrow is
+    the pinned distribution (PIE-R2001 when it is not installed, otherwise
+    PIE-R2002, raised here as RequestRejected), and each table's selected
+    columns are admitted and copied (PIE-R1002 ``source_*``, ``capture_*``),
+    1 GiB of them unless ``resources`` raises the limit. The handle
     is returned only after those copies exist. The pinned duckdb and the
     session are checked when the attempt opens.
 
@@ -362,6 +395,7 @@ def execute(
             isolation,
             values,
             parameters,
+            resources,
         )
     )
     _native_classes(ResultHandle, ResultBatch)

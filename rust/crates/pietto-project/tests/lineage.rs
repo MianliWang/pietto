@@ -15,14 +15,16 @@ use pietto_diag::errors::{Severity, StrOrPath};
 use pietto_ir::ir::model::{DefinitionIR, ExpressionIR};
 use pietto_metadata::_metadata::lineage::{
     Field, FieldSet, FieldSets, FileFacts, HopKind, Leaf, LineageBuilder, Place, Relation, Role,
-    Row, Target, Transform, file_relations,
+    Row, Target, Transform, file_relations, member_fields,
 };
 use pietto_metadata::_metadata::lineage_document::{Body, Reader, lineage_json, lineage_text};
+use pietto_metadata::_metadata::lineage_premises::PremiseFacts;
 use pietto_project::_project_explain::lineage::{
     AuthoredLineage, ProjectLineage, build_project_lineage,
 };
 use pietto_project::_project_explain::relation_columns::checked_project;
 use pietto_project_core::_project::file_relations::lower_file_relations;
+use pietto_semantic::semantic::model::SemanticResult;
 use pietto_syntax::parser_api::parse_source;
 use pyvalue::PyStr;
 
@@ -33,8 +35,9 @@ mod vectors;
 /// A field read's span and the relation and field it names.
 type FieldRead = ((i64, i64, i64, i64), String, String);
 
-/// The single file the CLI checks: lowered relation blocks, then analysis.
-fn check_file(ast: &mut Ast, script: Id<Script>) -> Option<Id<Script>> {
+/// The single file the CLI checks: lowered relation blocks, then analysis; the script it analyses
+/// and what it found, but for a file with an error.
+fn check_file(ast: &mut Ast, script: Id<Script>) -> Option<(Id<Script>, Arc<SemanticResult>)> {
     let lowered = lower_file_relations(ast, script).ok()?;
     let analysed = lowered.script;
     let semantic = pietto_semantic::semantic::analyzer::analyze(ast, analysed, None);
@@ -46,7 +49,7 @@ fn check_file(ast: &mut Ast, script: Id<Script>) -> Option<Id<Script>> {
     {
         return None;
     }
-    Some(analysed)
+    Some((analysed, semantic))
 }
 
 /// Every field reference of an IR expression with its span and owner.
@@ -159,16 +162,29 @@ fn every_accepted_corpus_file_has_complete_lineage() {
         let Some(script) = ast.cast::<Script>(root) else {
             continue;
         };
-        let Some(analysed) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            check_file(&mut ast, script)
-        }))
-        .ok()
-        .flatten() else {
+        let Some((analysed, semantic)) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                check_file(&mut ast, script)
+            }))
+            .ok()
+            .flatten()
+        else {
             continue;
         };
         files += 1;
-        let facts = FileFacts { ast: &ast, script };
-        let mut builder = LineageBuilder::new(&ast, &facts);
+        let facts = FileFacts {
+            ast: &ast,
+            script,
+            members: member_fields(&semantic.model.model_reads),
+        };
+        let premises = match PremiseFacts::of_file(&ast, script, &semantic.model) {
+            Ok(premises) => premises,
+            Err(incomplete) => {
+                failures.push(format!("{name}: {}", incomplete.0));
+                continue;
+            }
+        };
+        let mut builder = LineageBuilder::new(&ast, &facts).premised(&premises);
         let mut built = Vec::new();
         for node in file_relations(&ast, script) {
             match builder.relation(node, &Place::default()) {
@@ -180,7 +196,6 @@ fn every_accepted_corpus_file_has_complete_lineage() {
         let differing = file_field_set_failures(&facts, &built);
         failures.extend(differing.iter().map(|item| format!("{name}: {item}")));
         // The IR's resolution of each field read, where the IR builds.
-        let semantic = pietto_semantic::semantic::analyzer::analyze(&mut ast, analysed, None);
         let ir = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             pietto_ir::ir::builder::build_ir(
                 &ast,
@@ -345,9 +360,17 @@ fn checked_file_lineage(text: &str) -> Option<Result<Vec<Arc<Relation>>, String>
     }
     let mut ast = parsed.nodes;
     let script = parsed.ast?;
-    check_file(&mut ast, script)?;
-    let facts = FileFacts { ast: &ast, script };
-    let mut builder = LineageBuilder::new(&ast, &facts);
+    let (_, semantic) = check_file(&mut ast, script)?;
+    let facts = FileFacts {
+        ast: &ast,
+        script,
+        members: member_fields(&semantic.model.model_reads),
+    };
+    let premises = match PremiseFacts::of_file(&ast, script, &semantic.model) {
+        Ok(premises) => premises,
+        Err(incomplete) => return Some(Err(incomplete.0)),
+    };
+    let mut builder = LineageBuilder::new(&ast, &facts).premised(&premises);
     Some(
         file_relations(&ast, script)
             .into_iter()
@@ -423,7 +446,7 @@ fn relation<'r>(relations: &'r [Arc<Relation>], name: &str) -> &'r Relation {
 
 /// The text form and the read targets, without places: equal in a file and in a project.
 fn summary(relations: &[Arc<Relation>]) -> String {
-    let mut out: Vec<String> = lineage_text(relations, None)
+    let mut out: Vec<String> = lineage_text(relations, None, &HashMap::new())
         .iter()
         .map(|line| line.trim_start_matches("main.pietto ").to_owned())
         .collect();
@@ -554,9 +577,26 @@ fn values(relation: &Relation, output: &str) -> Vec<Summary> {
         .collect()
 }
 
-const ORDERS: &str = "shape Order:\n    id: Int\n    customer_id: Int\n    amount: Int\n    order_key = unique(id)\n\n\
-shape Customer:\n    id: Int\n    region: Text\n    customer_key = unique(id)\n\n\
+const ORDERS: &str = "shape Order:\n    id: Int\n    customer_id: Int\n    amount: Int\n    order_key = unique(id)\n    customer_id_key = unique(customer_id)\nshape Customer:\n    id: Int\n    region: Text\n    customer_key = unique(id)\n\n\
 source orders: Order = postgres.table(\"orders\")\n\nsource customers: Customer = postgres.table(\"customers\")\n";
+
+#[test]
+fn grouping_lists_have_the_same_bytes_in_a_fixed_buffer_and_a_vector() {
+    let text = format!(
+        "{ORDERS}\nquery grouped:\n    from orders\n    group by rollup(customer_id)\n    select n = count()\n"
+    );
+    let result = project_lineage("grouped-json", &[("main.pietto", &text)], None);
+    assert!(result.document.ok());
+    let json = lineage_json(&result.document).expect("encode lineage");
+    let mut buffer = vec![0u8; json.byte_len().expect("size")];
+    let error = json.write_to(&mut buffer[1..]).expect_err("short buffer");
+    assert_eq!(error.kind(), std::io::ErrorKind::WriteZero);
+    json.write_to(buffer.as_mut_slice()).expect("exact buffer");
+    assert_eq!(buffer, json.into_bytes().expect("vector"));
+    assert!(String::from_utf8(buffer).expect("ASCII JSON").contains(
+        r#""grouping_sets":{"groups":[["customer_id"]],"key":"customer_id","totals":[[]]}"#
+    ));
+}
 
 /// A chain of `tables` tables, each `f = f + h` and `h = h + f` over the one before, and each
 /// filtered by its input's two columns: 2^n paths to each leaf, n filters upstream of the last.
@@ -796,7 +836,10 @@ fn every_hop_is_reachable_through_the_output_it_names() {
     }
     // The JSON form writes it on each hop (keys sorted: `name`, then `output`).
     let json =
-        lineage_json(&project_lineage("chain16-json", &[("main.pietto", &text)], None).document);
+        lineage_json(&project_lineage("chain16-json", &[("main.pietto", &text)], None).document)
+            .expect("encode lineage")
+            .into_bytes()
+            .expect("lineage bytes");
     let json = String::from_utf8(json).expect("ASCII JSON");
     assert!(json.contains("\"name\":\"t8\",\"output\":\"g\""));
     // A let's path goes on in the same list: a relation let's hop names no output.
@@ -1031,7 +1074,7 @@ fn a_def_and_a_relationship_of_one_name_bind_where_the_check_binds_them() {
     // A call that names an `any` binder's row is the relationship in every clause, a WHERE
     // before a JOIN and a value let included; a single file's value let binds an input's row
     // too (its check moves the let into the `let:` block first), a project module's does not.
-    let head = "shape Row:\n    id: Int\n    other: Int\nshape More:\n    id: Int\n    other: Int\n    o: Int\n\
+    let head = "shape Row:\n    id: Int\n    id_key = unique(id)\n    other: Int\nshape More:\n    id: Int\n    other: Int\n    o: Int\n\
 source rows: Row = postgres.table(\"rows\")\nsource more: More = postgres.table(\"more\")\n\
 def Key(x: Int) -> Bool: return x > 1\nrelationship Key(row: More):\n    row.other > 0\n";
     let joined = format!(
@@ -1042,7 +1085,7 @@ query q:\n    from rows\n    where any(Key(o) for o in more)\n    inner join mor
         "{head}query q:\n    from rows\n    let p = any(Key(o) for o in more)\n    where p\n    select:\n        id\n"
     );
     // The WHERE before a JOIN binds the FROM row too.
-    let from = "shape Row:\n    id: Int\n    other: Int\nshape More:\n    id: Int\n    other: Int\n\
+    let from = "shape Row:\n    id: Int\n    id_key = unique(id)\n    other: Int\nshape More:\n    id: Int\n    other: Int\n\
 source rows: Row = postgres.table(\"rows\")\nsource more: More = postgres.table(\"more\")\n\
 def Active(x: Int) -> Bool: return x > 1\nrelationship Active(row: Row):\n    row.other > 0\n\
 relationship Same(a: Row, b: More):\n    a.id == b.id\n\
@@ -1070,7 +1113,7 @@ query q:\n    from rows\n    where any(Active(rows) and o.id == rows.id for o in
             );
         }
     }
-    let input = "shape Row:\n    id: Int\n    other: Int\nsource rows: Row = postgres.table(\"rows\")\n\
+    let input = "shape Row:\n    id: Int\n    id_key = unique(id)\n    other: Int\nsource rows: Row = postgres.table(\"rows\")\n\
 def Key(x: Int) -> Int: return x + 1\nrelationship Key(row: Row):\n    row.other > 0\n\
 query q:\n    from rows\n    let p = Key(rows)\n    where p\n    select:\n        id\n";
     let rows: Vec<String> = relation(&file_lineage(input), "q")
@@ -1092,7 +1135,7 @@ query q:\n    from rows\n    let p = Key(rows)\n    where p\n    select:\n      
         1
     );
     // A captured row is no row of the call: the def reads the let's field orders.rows.
-    let captured = "shape Row:\n    id: Int\n    other: Int\nshape Order:\n    id: Int\n    total: Int\n    rows: Int\n    order_key = unique(id)\n\
+    let captured = "shape Row:\n    id: Int\n    id_key = unique(id)\n    other: Int\nshape Order:\n    id: Int\n    total: Int\n    id_key = unique(id)\n    rows: Int\n    order_key = unique(id)\n\
 source rows: Row = postgres.table(\"rows\")\nsource orders: Order = postgres.table(\"orders\")\n\
 def Key(x: Int) -> Bool: return x > 1\nrelationship Key(row: Row):\n    row.other > 0\n\
 query parent:\n    let recent:\n        capture rows\n        from orders\n        where Key(rows)\n        select:\n            total\n        order by id\n    from rows\n    select:\n        id\n        totals = collect recent\n";
@@ -1106,7 +1149,7 @@ query parent:\n    let recent:\n        capture rows\n        from orders\n     
     assert_eq!(filters, ["orders.rows"]);
     // A project module's table or query with relation lets: its check inlines every def call
     // before it lowers the block, in the body and in its lets; a file lowers the block first.
-    let block = "shape Row:\n    id: Int\n    other: Int\nshape Order:\n    id: Int\n    total: Int\n    rows: Int\n\
+    let block = "shape Row:\n    id: Int\n    id_key = unique(id)\n    other: Int\nshape Order:\n    id: Int\n    total: Int\n    id_key = unique(id)\n    rows: Int\n\
 source rows: Row = postgres.table(\"rows\")\nsource orders: Order = postgres.table(\"orders\")\n\
 def Key(x: Int) -> Bool: return x > 1\nrelationship Key(row: Row):\n    row.other > 0\nquery q:\n";
     let body = format!(
@@ -1137,7 +1180,7 @@ def Key(x: Int) -> Bool: return x > 1\nrelationship Key(row: Row):\n    row.othe
 fn a_let_comes_before_a_binder_rows_field_of_its_name() {
     // In an `any` test the check reads the let `qty`, not the field orders.qty
     // (`any_values.rs`), also through a nested test whose two binders both have the field.
-    let head = "shape Row:\n    id: Int\n    price: Int\nshape Ord:\n    id: Int\n    item_id: Int\n    qty: Int\n\
+    let head = "shape Row:\n    id: Int\n    id_key = unique(id)\n    price: Int\nshape Ord:\n    id: Int\n    item_id: Int\n    qty: Int\n\
 source items: Row = postgres.table(\"items\")\nsource orders: Ord = postgres.table(\"orders\")\n\
 query q:\n    from items\n    let qty = price + 1\n";
     let single =
@@ -1148,7 +1191,7 @@ query q:\n    from items\n    let qty = price + 1\n";
     for (name, text) in [("single", &single), ("nested", &nested)] {
         for relations in [file_lineage(text), project_relations(name, text)] {
             let q = relation(&relations, "q");
-            let read = q.reads.iter().find(|read| read.location.line == 13);
+            let read = q.reads.iter().find(|read| read.location.line == 14);
             assert_eq!(
                 read.map(|read| &read.target),
                 Some(&Target::Let("qty".to_owned())),
@@ -1302,9 +1345,9 @@ query joined:\n    let own:\n        capture c\n        from a\n        where a.
 #[test]
 fn a_collect_keeps_the_order_of_the_relation_it_collects() {
     // The collected value keeps the ORDER BY of the relation it collects (PIE-S2804).
-    let text = "shape Row:\n    id: Int\nshape Order:\n    id: Int\n    total: Int\n    created_at: Int\n\
+    let text = "shape Row:\n    id: Int\n    id_key = unique(id)\nshape Order:\n    id: Int\n    total: Int\n    id_key = unique(id)\n    created_at: Int\n\
 source rows: Row = postgres.table(\"rows\")\nsource orders: Order = postgres.table(\"orders\")\n\
-query parent:\n    let recent:\n        from orders\n        select:\n            total\n        order by created_at\n    from rows\n    select:\n        id\n        nested = collect recent\n";
+query parent:\n    let recent:\n        from orders\n        select:\n            total\n        order by created_at, id\n    from rows\n    select:\n        id\n        nested = collect recent\n";
     let found: Vec<(String, Option<String>, Result<Transform, Role>)> =
         project_readers("collect", text, "orders.created_at")
             .into_iter()
@@ -1324,7 +1367,7 @@ query parent:\n    let recent:\n        from orders\n        select:\n          
 fn a_read_that_reaches_a_leaf_twice_in_one_role_is_one_row() {
     // A later WHERE reads a collected value whose let is ordered by a field it collects: the
     // value and its order reach orders.id at one read, one filter row.
-    let collected = "shape Row:\n    id: Int\nshape Order:\n    id: Int\n    total: Int\n\
+    let collected = "shape Row:\n    id: Int\n    id_key = unique(id)\nshape Order:\n    id: Int\n    total: Int\n    id_key = unique(id)\n\
 source rows: Row = postgres.table(\"rows\")\nsource orders: Order = postgres.table(\"orders\")\n\
 query parent:\n    let recent:\n        from orders\n        select:\n            id\n            total\n        order by id\n    from rows\n    select:\n        id\n        nested = collect recent\n\
 query result:\n    from parent\n    where len(parent.nested) > 1\n    select:\n        id\n";
@@ -1348,9 +1391,9 @@ query result:\n    from parent\n    where len(parent.nested) > 1\n    select:\n 
     );
     // The same for a window key that reads an upstream window's value and its order, and for
     // two outputs that read one leaf of a `select distinct`.
-    let text = "shape Order:\n    id: Int\n    total: Int\nsource orders: Order = postgres.table(\"orders\")\n\
+    let text = "shape Order:\n    id: Int\n    total: Int\n    id_key = unique(id)\nsource orders: Order = postgres.table(\"orders\")\n\
 query per:\n    from orders\n    select:\n        id\n        s = sum(total) window(order by total)\n\
-query ranked:\n    from per\n    select:\n        id\n        w = row_number() window(order by s)\n\
+query ranked:\n    from per\n    select:\n        id\n        w = rank() window(order by s)\n\
 query kept:\n    from orders\n    select distinct:\n        id\n        again = id\n";
     for relations in [file_lineage(text), project_relations("twice", text)] {
         let roles = |rows: &[pietto_metadata::_metadata::lineage::Row]| -> Vec<String> {
@@ -1440,7 +1483,7 @@ fn accepted_programs_the_walk_refused_have_lineage() {
             .collect()
     };
     // An unqualified field of an `any` binder's row.
-    let binder = "shape Row:\n    id: Int\n    price: Int\nshape Ord:\n    id: Int\n    price: Int\n    qty: Int\n\
+    let binder = "shape Row:\n    id: Int\n    id_key = unique(id)\n    price: Int\nshape Ord:\n    id: Int\n    price: Int\n    qty: Int\n\
 source items: Row = postgres.table(\"items\")\nsource orders: Ord = postgres.table(\"orders\")\n\
 query q:\n    from items\n    where any(qty == 1 for o in orders)\n    select:\n        id\n";
     let rows: Vec<String> = relation(&file_lineage(binder), "q")
@@ -1475,13 +1518,14 @@ query implicit:\n    from base\n    select:\n        id\n        x = lower\n";
         ["relation_field_unrepresentable"]
     );
     assert!(values(relation(&relations, "implicit"), "x").is_empty());
-    // A table function's column beside an Unnest, and an `in` test of a two-column relation.
-    let series = "shape Row:\n    id: Int\nshape Order:\n    id: Int\n    total: Int\n\
+    // A table function's column beside an Unnest, and an `in` test of a set's column.
+    let series = "shape Row:\n    id: Int\n    id_key = unique(id)\nshape Order:\n    id: Int\n    total: Int\n    id_key = unique(id)\n\
 source rows: Row = postgres.table(\"rows\")\nsource orders: Order = postgres.table(\"orders\")\n\
 query parent:\n    let recent:\n        from orders\n        select:\n            id\n            total\n        order by id\n    from rows\n    select:\n        id\n        nested = collect recent\n\
 query result:\n    from generate_series(1, 3, 1) as g\n    cross join parent\n    let o = unnest(parent.nested)\n    cross join o\n    select:\n        g\n        total = o.total\n\
 shape Pair:\n    id: Int\n    key: Int | None\nsource lhs: Pair = postgres.table(\"lhs\")\nsource rhs: Pair = postgres.table(\"rhs\")\n\
-query u:\n    union all:\n        from rhs\n        from rhs\n\
+query ids:\n    from rhs\n    select id\n\
+query u:\n    union all:\n        from ids\n        from ids\n\
 query member:\n    from lhs\n    where id in u\n    select:\n        a = lhs.id\n";
     let relations = project_relations("series", series);
     assert_eq!(
@@ -1491,12 +1535,9 @@ query member:\n    from lhs\n    where id in u\n    select:\n        a = lhs.id\
             "collection_field_unrepresentable"
         ]
     );
-    assert_eq!(
-        unknown(&relations, "member"),
-        ["membership_column_unrepresentable"]
-    );
+    assert!(unknown(&relations, "member").is_empty());
     // A QUALIFY window with a computed partition key.
-    let qualify = "shape Row:\n    id: Int\n    other: Int\nsource rows: Row = postgres.table(\"rows\")\n\
+    let qualify = "shape Row:\n    id: Int\n    id_key = unique(id)\n    other: Int\nsource rows: Row = postgres.table(\"rows\")\n\
 query result:\n    from rows\n    select:\n        id\n    qualify:\n        row_number() window(partition by other + 1 order by id) <= 3\n";
     assert_eq!(
         summary(&file_lineage(qualify)),

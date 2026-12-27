@@ -22,7 +22,12 @@ SOURCE_SHAPE = (
     ("connector", "dialect", "expected_order", "forbidden_order_sql"),
     [
         ("postgres.table", "postgres", '    "region" ASC', '"total"'),
-        ("mysql.table", "mysql", "    `region` ASC", "`total`"),
+        (
+            "mysql.table",
+            "mysql",
+            "    ANY_VALUE(`orders`.`region`) COLLATE utf8mb4_0900_bin ASC",
+            "`total`",
+        ),
     ],
 )
 def test_grouped_order_by_bare_group_key_output_renders_field_expression(
@@ -59,7 +64,7 @@ def test_grouped_order_by_bare_group_key_output_renders_field_expression(
         (
             "mysql.table",
             "mysql",
-            "    `orders`.`region` DESC",
+            "    ANY_VALUE(`orders`.`region`) COLLATE utf8mb4_0900_bin DESC",
             "`r`",
         ),
     ],
@@ -108,7 +113,7 @@ def test_grouped_order_by_aliased_group_key_renders_underlying_field(
             "average_score = avg(score)",
             "average_score asc",
             'SUM("score" + 0.0) / COUNT("score") ASC',
-            "CASE WHEN ABS(SUM(`score`)) < 1e300 THEN SUM(`score`) + 0e0 ELSE SUM(`score` * 0.5e0) * 2e0 END / COUNT(`score`) ASC",
+            "(CASE WHEN ABS(SUM(`score`)) < 1e300 THEN SUM(`score`) + 0e0 ELSE SUM(`score` * 0.5e0) * 2e0 END / COUNT(`score`)) IS NULL, CASE WHEN ABS(SUM(`score`)) < 1e300 THEN SUM(`score`) + 0e0 ELSE SUM(`score` * 0.5e0) * 2e0 END / COUNT(`score`) ASC",
             "average_score",
         ),
         (
@@ -122,7 +127,7 @@ def test_grouped_order_by_aliased_group_key_renders_underlying_field(
             "normalized = count_distinct(lower(trim(status)))",
             "normalized desc",
             'COUNT(DISTINCT lower(trim("status"))) DESC',
-            f"COUNT(DISTINCT {mysql_lower('TRIM(`status`)')}) DESC",
+            f"COUNT(DISTINCT {mysql_lower('TRIM(`status`)')} COLLATE utf8mb4_0900_bin) DESC",
             "normalized",
         ),
     ],
@@ -177,16 +182,16 @@ def test_grouped_order_by_aggregate_outputs_render_underlying_expressions(
             "mysql.table",
             "mysql",
             "SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */\n"
-            "    `region` AS `region`,\n"
+            "    ANY_VALUE(`region`) AS `region`,\n"
             "    SUM((`amount` + `tax`)) AS `total`\n"
             "FROM `orders`\n"
             "GROUP BY\n"
-            "    `region`\n"
+            "    `region` COLLATE utf8mb4_0900_bin\n"
             "HAVING\n"
             "    SUM((`amount` + `tax`)) > 1000\n"
             "ORDER BY\n"
             "    SUM((`amount` + `tax`)) DESC,\n"
-            "    `region` ASC\n"
+            "    ANY_VALUE(`orders`.`region`) COLLATE utf8mb4_0900_bin ASC\n"
             "LIMIT 10",
         ),
     ],
@@ -225,7 +230,9 @@ def test_grouped_satisfying_order_by_and_limit_render_in_clause_order(
         (
             "mysql.table",
             "mysql",
-            "    COUNT(*) DESC,\n    `region` ASC,\n    COUNT(*) ASC",
+            "    COUNT(*) DESC,\n"
+            "    ANY_VALUE(`orders`.`region`) COLLATE utf8mb4_0900_bin ASC,\n"
+            "    COUNT(*) ASC",
         ),
     ],
 )
@@ -294,7 +301,10 @@ def test_no_group_projection_alias_order_restates_the_output_expression(
     # name a SELECT output. The key now reads the output, and the SQL
     # restates its expression instead of naming the alias.
     assert _order_by_clause(postgres) == '    lower("status") ASC'
-    assert _order_by_clause(mysql) == f"    {mysql_lower('`status`')} ASC"
+    assert (
+        _order_by_clause(mysql)
+        == f"    {mysql_lower('`status`')} COLLATE utf8mb4_0900_bin ASC"
+    )
 
 
 def test_unsupported_grouped_order_source_fails_semantically_before_sql(

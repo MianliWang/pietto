@@ -46,6 +46,13 @@ For input pairs `(customer_id, amount_cents)` of `(1, 50)`, `(1, 50)`,
 | 2 | 1 | 0 |
 | 3 | 1 | 1 |
 
+When several reports use the same two counts, give them names in a
+[model](../models.md) of `payments`. Each report can then select
+`payments_seen` and `priced` directly. If a second relation can match a
+payment several times, the model needs a key that distinguishes payments
+to count each one once. This example has no such key. Group the second
+relation by `customer_id` first so it has at most one row per customer.
+
 Duplicate payments count twice. The refund has a known amount. A customer
 without any payments has no group. [Start from customers and left join
 payments](../../examples/README.md#which-customers-should-stay) to keep that

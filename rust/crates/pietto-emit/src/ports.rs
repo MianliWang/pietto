@@ -16,9 +16,10 @@ use pietto_project_core::_project::project_completed_semantics::{
     _Compiled, _CompiledRecords, CompiledScalarFact,
 };
 use pietto_project_core::ports::{
-    PyValue, Realization, RealizationDict, RowResolved, WindowStatic,
+    DecimalLeaf, PyValue, Realization, RealizationDict, RowResolved, WindowStatic,
 };
 use pietto_project_core::py::BoolOrStr;
+use pietto_semantic::semantic::decimal_quotients::Fraction;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
@@ -63,6 +64,7 @@ fn fact_arguments(
                 scope: None,
                 aggregate: None,
                 window: None,
+                mean: None,
             };
             Arc::new(
                 crate::_project::project_sql_emission_windows::WindowArgument {
@@ -81,17 +83,6 @@ fn fact_arguments(
 /// Implements `pietto_project_core::ports::CompletionPort`.
 pub struct CompletionPortImpl;
 impl pietto_project_core::ports::CompletionPort for CompletionPortImpl {
-    fn mysql_compiled_spread_cell(
-        &self,
-        records: &pietto_project_core::_project::project_completed_semantics::_CompiledRecords,
-        entry: &pietto_project_base::_project::project_compiled_schema::Record,
-    ) -> pietto_project_core::_project::project_completed_semantics::_Compiled<
-        Option<pietto_project_base::_project::project_compiled_schema::Address>,
-    > {
-        crate::_project::project_sql_emission_aggregation::mysql_compiled_spread_cell(
-            records, entry,
-        )
-    }
     fn ranked_records(
         &self,
         records: &pietto_project_core::_project::project_completed_semantics::_CompiledRecords,
@@ -108,20 +99,14 @@ impl pietto_project_core::ports::CompletionPort for CompletionPortImpl {
         direct_reference: bool,
         realization: Option<&Realization>,
         family: &str,
-        mysql_sum: bool,
-        cell: bool,
         ranked: bool,
-        mysql_s03: bool,
     ) -> Option<(String, String)> {
         crate::_project::project_sql_emission_aggregation::resolved_argument_problem(
             function,
             direct_reference,
             realization,
             family,
-            mysql_sum,
-            cell,
             ranked,
-            mysql_s03,
         )
     }
     fn resolved_filtered_problem(
@@ -129,11 +114,9 @@ impl pietto_project_core::ports::CompletionPort for CompletionPortImpl {
         function: &str,
         inputs: &[(String, Option<Arc<Realization>>)],
         family: &str,
-        mysql_s03: bool,
-        mysql_sum: bool,
     ) -> Option<(String, String)> {
         crate::_project::project_sql_emission_aggregation::resolved_filtered_problem(
-            function, inputs, family, mysql_s03, mysql_sum,
+            function, inputs, family,
         )
     }
     fn result_realization(
@@ -141,11 +124,11 @@ impl pietto_project_core::ports::CompletionPort for CompletionPortImpl {
         family: &str,
         function: &str,
         argument: Option<&Realization>,
+        fraction: Option<&Realization>,
         retained: &(String, BoolOrStr),
-        window: bool,
     ) -> (Option<Arc<Realization>>, Option<(String, String)>) {
         crate::_project::project_sql_emission_aggregation::result_realization(
-            family, function, argument, retained, window,
+            family, function, argument, fraction, retained,
         )
     }
     fn signature_arity(&self, function: &str, count: i64) -> bool {
@@ -179,9 +162,10 @@ impl pietto_project_core::ports::CompletionPort for CompletionPortImpl {
         tag: &str,
         result: &PyValue,
         family: &str,
+        digits: Option<(i64, i64)>,
     ) -> _Compiled<pyvalue::json::Value> {
         pietto_plan::_project::project_sql_emission_parameters::literal_representation(
-            tag, result, family,
+            tag, result, family, digits,
         )
         .map_err(|raised| SchemaError::Python(raised.class))
     }
@@ -256,11 +240,19 @@ impl pietto_project_core::ports::CompletionPort for CompletionPortImpl {
     ) -> Option<Arc<Realization>> {
         crate::_project::project_sql_emission_rows::float_sign(family, inner, nullable)
     }
+    fn duration_sign(
+        &self,
+        operator: &str,
+        inner: &Arc<Realization>,
+        nullable: &BoolOrStr,
+    ) -> RowResolved {
+        crate::_project::project_sql_emission_durations::resolved_sign(operator, nullable, inner)
+    }
     fn mysql_compiled_cells(
         &self,
         records: &_CompiledRecords,
         entry: &Record,
-    ) -> _Compiled<(BTreeSet<Address>, BTreeSet<Address>, BTreeSet<Address>)> {
+    ) -> _Compiled<(BTreeSet<Address>, BTreeSet<Address>)> {
         crate::_project::project_sql_emission_rows::mysql_compiled_cells(records, entry)
     }
     fn mysql_compiled_float_join_statement(
@@ -273,13 +265,6 @@ impl pietto_project_core::ports::CompletionPort for CompletionPortImpl {
         crate::_project::project_sql_emission_rows::mysql_compiled_float_join_statement(
             records, entry,
         )
-    }
-    fn mysql_s03_compiled(
-        &self,
-        records: &_CompiledRecords,
-        entry: &Record,
-    ) -> _Compiled<BTreeSet<Address>> {
-        crate::_project::project_sql_emission_rows::mysql_s03_compiled(records, entry)
     }
     fn parameter_realization(
         &self,
@@ -344,11 +329,13 @@ impl pietto_project_core::ports::CompletionPort for CompletionPortImpl {
         &self,
         family: &str,
         tag: &str,
+        decimal: Option<(i64, i64)>,
         nullable: &BoolOrStr,
-        value: &Realization,
+        value: &std::sync::Arc<Realization>,
+        origin: Option<&str>,
     ) -> RowResolved {
         crate::_project::project_sql_emission_rows::resolved_cast_realization(
-            family, tag, nullable, value,
+            family, tag, decimal, nullable, value, origin,
         )
     }
     fn resolved_comparison_realization(
@@ -403,6 +390,17 @@ impl pietto_project_core::ports::CompletionPort for CompletionPortImpl {
             family, tag, nullable, values,
         )
     }
+    fn resolved_decimal_rounding(
+        &self,
+        family: &str,
+        nullable: &BoolOrStr,
+        fraction: &Fraction<DecimalLeaf>,
+        arguments: &[Option<(String, PyValue)>],
+    ) -> RowResolved {
+        crate::_project::project_sql_emission_rows::resolved_decimal_rounding(
+            family, nullable, fraction, arguments,
+        )
+    }
     fn resolved_scalar_call_realization(
         &self,
         family: &str,
@@ -429,6 +427,19 @@ impl pietto_project_core::ports::CompletionPort for CompletionPortImpl {
             mysql_checked,
         )
     }
+    fn written_most(
+        &self,
+        value: &crate::_project::project_sql_emission_rows::Realization,
+    ) -> Option<i128> {
+        crate::_project::project_sql_emission_rows::written_most(value)
+    }
+    fn cast_text(
+        &self,
+        text: &std::sync::Arc<crate::_project::project_sql_emission_rows::Realization>,
+        written: i128,
+    ) -> Option<std::sync::Arc<crate::_project::project_sql_emission_rows::Realization>> {
+        crate::_project::project_sql_emission_rows::cast_text(text, written)
+    }
     fn scalar_read_realization(
         &self,
         read: &std::sync::Arc<crate::_project::project_sql_emission_rows::Realization>,
@@ -440,6 +451,12 @@ impl pietto_project_core::ports::CompletionPort for CompletionPortImpl {
         realization: &std::sync::Arc<crate::_project::project_sql_emission_rows::Realization>,
     ) -> Option<std::sync::Arc<crate::_project::project_sql_emission_rows::Realization>> {
         crate::_project::project_sql_emission_rows::source_realization(realization)
+    }
+    fn binary_realization(
+        &self,
+        realization: &std::sync::Arc<crate::_project::project_sql_emission_rows::Realization>,
+    ) -> std::sync::Arc<crate::_project::project_sql_emission_rows::Realization> {
+        crate::_project::project_sql_emission_rows::binary_realization(realization)
     }
     fn resolved_column_realization(
         &self,
@@ -485,11 +502,11 @@ impl pietto_project_core::ports::CompletionPort for CompletionPortImpl {
         family: &str,
         function: &str,
         argument: Option<&Realization>,
+        fraction: Option<&Realization>,
         retained: &(String, BoolOrStr),
-        window: bool,
     ) -> Result<Arc<Realization>, &'static str> {
         crate::_project::project_sql_emission_verification::_aggregate_result_realization(
-            family, function, argument, retained, window,
+            family, function, argument, fraction, retained,
         )
         .map(Arc::new)
     }

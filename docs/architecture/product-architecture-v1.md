@@ -20,12 +20,13 @@ execution. Pietto is not itself a:
 - DML, DDL, or migration runtime.
 
 Compiler core has no ambient network, database, credential, transaction,
-installation-discovery, or remote-loading authority. `pietto fetch` is the one
-command that contacts a package host: it runs in the runtime layer only when
-invoked, contacts only https locations named on its command line or, when the
-user passes `--sources`, in the `source` of the root manifest or of a manifest
-verified against its pin, trusts only the CA file it is given, and writes only
-bytes that match their pins; compile layers contain and call no network code.
+installation-discovery, or remote-loading authority. `pietto fetch` and
+`pietto package update` are the only commands that contact a package host: each
+runs in the runtime layer only when invoked, contacts only https locations named
+on its command line or, when the user passes `--sources` to `fetch`, in the
+`source` of the root manifest or of a manifest verified against its pin, trusts
+only the CA file it is given, and writes only package bytes that match their
+pins; compile layers contain and call no network code.
 Any future execution or adapter boundary must be explicit and separately
 authorized.
 

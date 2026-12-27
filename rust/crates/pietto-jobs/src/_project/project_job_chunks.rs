@@ -122,6 +122,10 @@ pub enum Coordinate {
         value: pyvalue::datetime::Datetime,
         fold: u8,
     },
+    /// An `Instant`: its time in UTC, without an offset.
+    Instant(pyvalue::datetime::Datetime),
+    /// A `Duration` in microseconds.
+    Duration(i64),
     Uuid(u128),
 }
 
@@ -171,6 +175,14 @@ pub fn coordinate_wire(value: &Coordinate) -> Value {
             s(&value.isoformat('T', pyvalue::datetime::Timespec::Auto)),
             int(i64::from(*fold)),
         ],
+        Coordinate::Instant(value) => vec![
+            s("datetime_utc"),
+            s(&format!(
+                "{}+00:00",
+                value.isoformat('T', pyvalue::datetime::Timespec::Auto)
+            )),
+        ],
+        Coordinate::Duration(microseconds) => vec![s("timedelta"), int(*microseconds)],
         Coordinate::Uuid(u) => vec![s("uuid"), s(&hex_text(&u.to_be_bytes()))],
         Coordinate::Bytes(b) => vec![s("bytes"), s(&hex_text(b))],
         Coordinate::Int(i) => vec![s("int"), Value::Int(i.clone())],
@@ -351,6 +363,22 @@ pub fn read_coordinate(wire: &Value) -> JobResult<Coordinate> {
             };
             Coordinate::Datetime { value, fold }
         }
+        ("datetime_utc", 2) => Coordinate::Instant(
+            text(1)
+                .and_then(|t| {
+                    let naive = t.as_str()?.strip_suffix("+00:00")?;
+                    pyvalue::datetime::Datetime::fromisoformat(&naive.into()).ok()
+                })
+                .filter(|time| time.utcoffset.is_none())
+                .ok_or_else(refused)?,
+        ),
+        ("timedelta", 2) => match &items[1] {
+            Value::Int(microseconds) => {
+                let microseconds = microseconds.decimal_unlimited().parse();
+                Coordinate::Duration(microseconds.map_err(|_| refused())?)
+            }
+            _ => return Err(refused()),
+        },
         ("date", 2) => Coordinate::Date(
             text(1)
                 .and_then(|t| pyvalue::datetime::Date::fromisoformat(&t).ok())
